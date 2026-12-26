@@ -74,6 +74,8 @@ class Worker(unittest.TestCase):
             address="10.128.0.44",
             serverCA=pem(root[0]),
             controllerSHA256="ab" * 32,
+            sentinelName="inventory-marker",
+            sentinelId="realm-marker-a",
             clientCA=pem(certificate("clients")[0]),
             serverCert=pem(server),
             serverKey=key.private_bytes(
@@ -188,6 +190,10 @@ class Worker(unittest.TestCase):
             ("serverKey", self.bundle["serverKey"] * 2),
             ("serverKey", self.bundle["serverKey"] + self.bundle["clientCA"]),
             ("controllerSHA256", "wrong"),
+            ("sentinelName", "default"),
+            ("sentinelName", "ocw-" + "a" * 15),
+            ("sentinelId", ""),
+            ("sentinelId", "another/realm"),
             ("clientCA", self.bundle["serverCert"]),
             ("serverCA", pem(certificate("other")[0])),
             ("startup-script", "anything"),
@@ -846,7 +852,8 @@ class Worker(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         data_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, data_fd)
-        runtime_fd = 99
+        runtime_fd = os.open(__file__, os.O_RDONLY)
+        self.addCleanup(os.close, runtime_fd)
         seals_op = getattr(fcntl, "F_ADD_SEALS", 1033)
         seal_seal = getattr(fcntl, "F_SEAL_SEAL", 1)
         seal_shrink = getattr(fcntl, "F_SEAL_SHRINK", 2)
@@ -896,11 +903,12 @@ class Worker(unittest.TestCase):
                 return 0
 
             def execve(exe_fd, argv, env):
-                self.assertEqual(exe_fd, runtime_fd)
+                self.assertEqual(exe_fd, "/usr/bin/python3")
+                self.assertTrue(os.get_inheritable(runtime_fd))
                 self.assertEqual(
                     argv,
                     [
-                        str(worker.RUNTIME),
+                        "/usr/bin/python3", "-IBS", f"/proc/self/fd/{runtime_fd}",
                         "--bootstrap-fd",
                         str(memfd),
                         "--listen",

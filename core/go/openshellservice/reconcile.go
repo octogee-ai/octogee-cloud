@@ -180,6 +180,9 @@ func (s *Service) guardWriteUsing(ctx context.Context, id string, run admissionT
 				return pool.ErrStale
 			}
 		}
+		if err == nil {
+			_, err = tx.Exec(admission, allocationAttempt, id, creating)
+		}
 		owned = err == nil
 		return err
 	})
@@ -546,7 +549,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		// even if PostgreSQL's wall clock stalls before expiry.
 		finishLease := func(c pool.Command) error {
 			leaseTx = tx
-			r, err := transitionAt(lease, tx, c, func(now time.Time) {
+			r, err := s.transitionAt(lease, tx, c, func(now time.Time) {
 				expired = expired || !now.Before(p.ExpiresAt)
 			})
 			if err != nil {
@@ -571,6 +574,9 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			if err := finishLease(pool.Command{Op: "confirm", WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch, PlacementID: id, WorkspaceID: uid}); err != nil {
 				return err
 			}
+			if err := recordAllocation(lease, tx, id, true, result.Placement.ConfirmedAt); err != nil {
+				return err
+			}
 			// Confirmation must never outlive its guard release, even if
 			// the controller exits as soon as PostgreSQL commits.
 			released = true
@@ -583,7 +589,11 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			if err := r.client.Remove(ctx, t); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, "UPDATE openshell_test.placements SET removed_at=clock_timestamp() WHERE id=$1", id); err != nil {
+			var at time.Time
+			if err := tx.QueryRow(ctx, "UPDATE openshell_test.placements SET removed_at=clock_timestamp() WHERE id=$1 RETURNING removed_at", id).Scan(&at); err != nil {
+				return err
+			}
+			if err := recordAllocation(ctx, tx, id, false, at); err != nil {
 				return err
 			}
 			released = true

@@ -21,6 +21,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
 import workspace_runtime as worker
+import worker_runtime
 from workspace_runtime import api
 
 ADDRESS = "127.0.0.1:36547"
@@ -128,14 +129,9 @@ class Qualification(unittest.TestCase):
                 if stage == "keep":
                     startup = identity
                     # Provision the memberless sentinel once via private bootstrap.
-                    create = channel.unary_unary(
-                        worker.PREFIX + "CreateWorkspace",
-                        response_deserializer=api.CreateWorkspaceResponse.FromString,
-                    )
-                    marker = create(
-                        api.CreateWorkspaceRequest(name="inventory-marker").SerializeToString(), timeout=5
-                    ).workspace.metadata.id
+                    marker = worker_runtime.create_marker(channel, "inventory-marker", check)
                     self.assertTrue(marker)
+                    bundle.update(sentinelName="inventory-marker", sentinelId=marker)
                     baseline = records(state / "gateway.db")
                     (root / "marker").write_text(json.dumps({"id": marker}))
                     wrong = bundle | {"controllerSHA256": "0" * 64}
@@ -147,6 +143,8 @@ class Qualification(unittest.TestCase):
                 else:
                     # Compare persisted IDs, payloads and grants before any repair.
                     self.assertTrue(records(state / "gateway.db") == active, "restart changed the active inventory")
+                    with self.assertRaisesRegex(ValueError, "sentinel"):
+                        worker.expose(ADDRESS, bundle | {"sentinelId": "changed"}, channel, state / "gateway.db", startup)
                 self.assertEqual(identity, startup)
                 listener = worker.expose(ADDRESS, bundle, channel, state / "gateway.db", startup)
                 try:

@@ -1,0 +1,176 @@
+package openshellservice
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
+)
+
+func TestControllerAllocationLifecycle(t *testing.T) {
+	ctx := t.Context()
+	base := configured(t)
+	s, err := NewWithAllocationMeter(ctx, base.db, testRoutes(), true)
+	requireOK(t, err)
+	dir := t.TempDir()
+	attachFixture(t, s, dir)
+	c := request(1)
+	s.mustCommand(t, ctx, c)
+	st, err := s.Inspect(ctx, c.PlacementID)
+	requireOK(t, err)
+	p := st.Placement
+	q := usage.Query{Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, FromMS: p.ReservedAt.UnixMilli(), ToMS: p.ExpiresAt.Add(time.Minute).UnixMilli()}
+	check := func(s *Service, q usage.Query, pending int, allocated int64) {
+		t.Helper()
+		r, err := s.Report(ctx, q)
+		if err != nil || r.Pending != pending || r.AllocatedMS != allocated || r.SessionMS != 0 || r.RunningMS != 0 || r.BuilderMS != 0 {
+			t.Fatalf("expected pending %d allocated %d, got %+v err %v", pending, allocated, r, err)
+		}
+	}
+	check(s, q, 0, 0)
+	external := usage.Event{Version: 1, Environment: q.Environment, TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: p.WorkerID, PlacementID: p.PlacementID, Epoch: int64(p.Epoch), AttemptID: "outside", BootID: "boot", Sequence: 1, UnixMS: q.FromMS, Kind: usage.AllocationStart}
+	if err := base.Collect(ctx, p.WorkerID, []usage.Event{external}); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("a second source could meter the same reservation", err)
+	}
+	requireOK(t, s.Reconcile(ctx, p.PlacementID))
+	check(s, q, 1, 0)
+	other := q
+	other.TenantID = "another"
+	check(s, other, 0, 0)
+	other = q
+	other.BuilderID = "another"
+	check(s, other, 0, 0)
+	// An ordinary restart must finish existing intervals even if switched off.
+	resumed, err := New(ctx, base.db, testRoutes())
+	requireOK(t, err)
+	attachFixture(t, resumed, dir)
+	resumed.mustCommand(t, ctx, c)
+	requireOK(t, resumed.Reconcile(ctx, p.PlacementID))
+	resumed.mustCommand(t, ctx, pool.Command{Op: "release", PlacementID: p.PlacementID, WorkerID: p.WorkerID, Realm: p.Realm, Epoch: p.Epoch})
+	check(resumed, q, 1, 0)
+	st, err = resumed.Inspect(ctx, p.PlacementID)
+	requireOK(t, err)
+	awaitDBTime(t, ctx, resumed, st.Placement.FencedAt.Add(3*time.Millisecond))
+	for range 2 {
+		requireOK(t, resumed.Reconcile(ctx, p.PlacementID))
+	}
+	st, err = resumed.Inspect(ctx, p.PlacementID)
+	requireOK(t, err)
+	start, stop := st.Placement.ConfirmedAt.UnixMilli(), st.RemovedAt.UnixMilli()
+	check(resumed, q, 0, stop-start)
+	clipped := q
+	clipped.FromMS, clipped.ToMS = stop-2, stop+1
+	check(resumed, clipped, 0, 2)
+	clipped.FromMS = stop
+	check(resumed, clipped, 0, 0)
+	// A retracted stop must not turn an interval of unknown occupancy into usage.
+	requireOK(t, resumed.Recheck(ctx, p.PlacementID, 0))
+	check(resumed, q, 1, 0)
+
+	// A downlevel collector has no source check. A retry from the
+	// previous binary must never add time on this controller's placement.
+	resumed.mustExec(t, ctx, "INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest) VALUES ('node', 'boot', $1, 2, 2)", external.UnixMS)
+	last := external
+	last.Sequence, last.Kind, last.UnixMS, last.MonotonicMS = 2, usage.AllocationStop, external.UnixMS+1, 1
+	resumed.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
+	VALUES('node','boot',1,'owner','builder',0,$1),('node','boot',2,'owner','builder',1,$2)`, external, last)
+	if _, err := resumed.Report(ctx, q); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("legacy collector overrode controller evidence", err)
+	}
+}
+
+func TestAllocationOptInNeverReassignsLegacyPlacement(t *testing.T) {
+	s := configured(t)
+	c := request(1)
+	ctx := t.Context()
+	r, err := s.Command(ctx, c)
+	requireOK(t, err)
+	p := r.Placement
+	upgraded, err := NewWithAllocationMeter(ctx, s.db, testRoutes(), true)
+	requireOK(t, err)
+	upgraded.mustCommand(t, ctx, c)
+	first := usage.Event{Version: 1, Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, WorkerID: p.WorkerID, PlacementID: p.PlacementID, Epoch: int64(p.Epoch), AttemptID: "provider", BootID: "boot", Sequence: 1, UnixMS: p.ReservedAt.UnixMilli(), Kind: usage.AllocationStart}
+	last := first
+	last.Kind, last.Sequence, last.MonotonicMS, last.UnixMS = usage.AllocationStop, 2, 3, first.UnixMS+3
+	awaitDBTime(t, ctx, s, time.UnixMilli(last.UnixMS))
+	requireOK(t, upgraded.Collect(ctx, p.WorkerID, []usage.Event{first, last}))
+	q := usage.Query{Environment: "test", TenantID: c.TenantID, BuilderID: c.BuilderID, FromMS: first.UnixMS, ToMS: last.UnixMS}
+	if report, err := upgraded.Report(ctx, q); err != nil || report.AllocatedMS != 3 || report.Pending != 0 {
+		t.Fatal(report, err)
+	}
+}
+
+// Ambiguous provider retries and implausible removal clocks must not turn
+// later observations of an empty inventory into retained runtime.
+func TestAllocationUncertainRemoval(t *testing.T) {
+	for _, mode := range []string{"clock", "retry", "identity"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			base := configured(t)
+			s, err := NewWithAllocationMeter(ctx, base.db, testRoutes(), true)
+			requireOK(t, err)
+			resume := make(chan struct{})
+			close(resume)
+			b := &heldCleanup{started: make(chan string, 1), resume: resume}
+			s.routes["node"] = route{"realm", b}
+			c := request(2)
+			s.mustCommand(t, ctx, c)
+			requireOK(t, s.Reconcile(ctx, c.PlacementID))
+			s.mustCommand(t, ctx, pool.Command{Op: "release", PlacementID: c.PlacementID, WorkerID: "node", Realm: "realm", Epoch: c.Epoch})
+			st, err := s.Inspect(ctx, c.PlacementID)
+			requireOK(t, err)
+			p := st.Placement
+			awaitDBTime(t, ctx, s, p.ConfirmedAt.Add(3*time.Millisecond))
+			switch mode {
+			case "clock":
+				// An independent controller clock must catch a forward step even if
+				// the cleanup transaction and the reporting query see the same time.
+				s = shiftedClock(t, s, p.ConfirmedAt.Add(time.Hour))
+			case "retry":
+				// Simulate a lost cleanup commit after the provider call returned.
+				s.mustExec(t, ctx, `CREATE FUNCTION openshell_test.lost_removal() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN RAISE EXCEPTION 'lost'; END $$;
+ CREATE CONSTRAINT TRIGGER lost AFTER UPDATE ON openshell_test.placements DEFERRABLE INITIALLY DEFERRED
+ FOR EACH ROW WHEN (NEW.removed_at IS NOT NULL) EXECUTE FUNCTION openshell_test.lost_removal()`)
+				if err := s.Reconcile(ctx, c.PlacementID); err == nil {
+					t.Fatal("expected rejected commit")
+				}
+				<-b.started
+				s.mustExec(t, ctx, "DROP TRIGGER lost ON openshell_test.placements")
+			}
+			requireOK(t, s.Reconcile(ctx, c.PlacementID))
+			if mode == "identity" {
+				s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=jsonb_set(body,'{epoch}','999') WHERE id=$1", c.PlacementID)
+			}
+			q := usage.Query{Environment: "test", TenantID: c.TenantID, BuilderID: c.BuilderID, FromMS: p.ReservedAt.UnixMilli(), ToMS: p.ExpiresAt.UnixMilli()}
+			if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.AllocatedMS != 0 {
+				t.Fatal("uncertain occupancy counted", r, err)
+			}
+		})
+	}
+}
+
+func TestAllocationSharesReportLimit(t *testing.T) {
+	s, q, events := journal(t)
+	ctx := t.Context()
+	// 24,999 pairs plus one session consume the complete 50,000 fact budget.
+	s.mustExec(t, ctx, `WITH create_rows AS (
+ INSERT INTO openshell_test.placements(id,body,removed_at)
+ SELECT 'managed-'||i,jsonb_build_object('placementId','managed-'||i,'tenantId','owner','builderId','builder',
+ 'workerId','node','epoch',i,'confirmedAt',$1::timestamptz,'fencedAt',$2::timestamptz,'expiresAt',$2::timestamptz), $2
+ FROM generate_series(1,24999) i RETURNING id,body)
+ INSERT INTO openshell_test.allocations(placement,tenant,builder,worker,epoch,creating,removing,started_at,stopped_at)
+ SELECT id,'owner','builder','node',(body->>'epoch')::bigint,true,true,$1,$2 FROM create_rows`, time.UnixMilli(q.FromMS), time.UnixMilli(q.FromMS+10))
+	requireOK(t, s.Collect(ctx, "node", events))
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.AllocatedMS != 249990 || r.BuilderMS != 1250 {
+		t.Fatal("combined owner projection", r, err)
+	}
+	extra := events[0]
+	extra.AttemptID, extra.BootID = "other", "other"
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{extra}))
+	if _, err := s.Report(ctx, q); !errors.Is(err, ErrReportLimit) {
+		t.Fatal("combined report exceeded budget", err)
+	}
+}

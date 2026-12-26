@@ -1,0 +1,336 @@
+package openshellproducer
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
+)
+
+// Transition is supplied only by a trusted lifecycle owner after it has
+// verified the placement and witnessed a session or workload state change.
+type Transition struct {
+	TenantID, BuilderID, PlacementID       string
+	Epoch                                  int64
+	WorkloadID, SessionID, AttemptID, Kind string
+}
+
+type Source struct {
+	journal *Journal
+	ready   chan struct{}
+}
+
+func bootID() (string, error) {
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	id := strings.TrimSpace(string(b))
+	if err != nil || len(id) != 36 || !bootIDPattern.MatchString(id) {
+		return "", errInvalid
+	}
+	return id, nil
+}
+
+// CLOCK_BOOTTIME includes suspend and survives process restarts. Bound the
+// time spent sampling both clocks. Never silently adopt a new UTC offset.
+func sample() (elapsed, anchor int64, err error) {
+	var stamp syscall.Timespec
+	before := time.Now().UnixMilli()
+	const clockBoottime = 7
+	_, _, errno := syscall.Syscall(syscall.SYS_CLOCK_GETTIME, clockBoottime, uintptr(unsafe.Pointer(&stamp)), 0)
+	now := time.Now().UnixMilli()
+	if errno != 0 || now < before || now-before > 50 {
+		return 0, 0, errInvalid
+	}
+	elapsed = stamp.Nano() / 1e6
+	return elapsed, now - elapsed, nil
+}
+
+func matchesClock(anchor, observed int64) bool {
+	return anchor >= observed-1000 && anchor <= observed+1000
+}
+
+func activity(kind string) bool {
+	switch kind {
+	case usage.SessionStart, usage.SessionStop, usage.WorkloadStart, usage.WorkloadStop:
+		return true
+	}
+	return false
+}
+
+// OpenSource binds an exclusive source journal to the actual Linux boot.
+// Use a fresh persistent directory per boot and a different volume from
+// the forwarder. Source restart on the same boot recovers pending records.
+func OpenSource(dir, workerID string) (*Source, error) {
+	boot, err := bootID()
+	if err != nil {
+		return nil, err
+	}
+	j, err := Open(dir, workerID, boot)
+	if err != nil {
+		return nil, err
+	}
+	return &Source{journal: j, ready: make(chan struct{}, 1)}, nil
+}
+
+func (s *Source) Close() error { return s.journal.Close() }
+
+// Record sequences confirmed transitions in the journal's critical section.
+// A storage error can be ambiguous. Retain the returned observation and
+// reconcile it before recording any further activity. Never restamp a retry.
+func (s *Source) Record(t Transition) (usage.Event, error) {
+	var row usage.Event
+	if !activity(t.Kind) {
+		return row, errInvalid
+	}
+	j := s.journal
+	j.mu <- struct{}{}
+	defer j.unlock()
+	elapsed, anchor, err := sample()
+	last := j.tail()
+	if err != nil || last.Last > 0 && !matchesClock(last.Anchor, anchor) {
+		return row, errInvalid
+	}
+	if last.Last > 0 {
+		anchor = last.Anchor
+	}
+	row = usage.Event{Version: 1, Environment: "test", WorkerID: last.Worker, BootID: last.Boot, Sequence: last.Last + 1,
+		UnixMS: anchor + elapsed, MonotonicMS: elapsed, TenantID: t.TenantID, BuilderID: t.BuilderID, Epoch: t.Epoch, PlacementID: t.PlacementID,
+		WorkloadID: t.WorkloadID, SessionID: t.SessionID, AttemptID: t.AttemptID, Kind: t.Kind}
+	return row, s.save(row)
+}
+
+func (s *Source) save(row usage.Event) error {
+	if err := s.journal.appendLocked([]usage.Event{row}); err != nil {
+		return err
+	}
+	select {
+	case s.ready <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// Retry preserves the time and sequence of an interrupted Record. The
+// journal checks every field on replay, including after acknowledgment.
+func (s *Source) Retry(row usage.Event) error {
+	s.journal.mu <- struct{}{}
+	defer s.journal.unlock()
+	if !activity(row.Kind) || !current(row) {
+		return errInvalid
+	}
+	return s.save(row)
+}
+
+func current(e usage.Event) bool {
+	elapsed, anchor, err := sample()
+	return err == nil && e.MonotonicMS <= elapsed && matchesClock(e.UnixMS-e.MonotonicMS, anchor)
+}
+
+// Verify kernel credentials on the connected socket at both endpoints.
+// The overflow UID cannot distinguish unmapped user namespace identities.
+func peer(c *net.UnixConn, uid uint32) error {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var cred *syscall.Ucred
+	if err = raw.Control(func(fd uintptr) { cred, _ = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED) }); err != nil || cred == nil || cred.Uid != uid || uid == 0 || uid == 65534 {
+		return errInvalid
+	}
+	return nil
+}
+
+// Deliver serves one accepted private Unix stream. The caller owns the
+// listener and accepts another connection after disconnect. An empty
+// keepalive exercises the channel only, never the journal or the collector.
+func (s *Source) Deliver(ctx context.Context, c *net.UnixConn, meterUID uint32) error {
+	if err := peer(c, meterUID); err != nil {
+		return err
+	}
+	defer context.AfterFunc(ctx, func() { c.Close() })()
+	send := func(_ context.Context, body []byte) error {
+		if err := c.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+			return err
+		}
+		if _, err := c.Write(append(body, '\n')); err != nil {
+			return err
+		}
+		var receipt [sha256.Size]byte
+		if _, err := io.ReadFull(c, receipt[:]); err != nil {
+			return err
+		}
+		if receipt != sha256.Sum256(body) {
+			return errInvalid
+		}
+		return nil
+	}
+	j := s.journal
+	for {
+		if err := j.lockContext(ctx); err != nil {
+			return err
+		}
+		last := j.tail()
+		j.unlock()
+		if _, err := j.flush(ctx, destination{last.Worker, send}, last.Last); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(30 * time.Second):
+			if err := send(ctx, nil); err != nil {
+				return err
+			}
+		case <-s.ready:
+		}
+	}
+}
+
+// Require a real socket in a private source-owned or root-owned directory.
+// A sticky ancestor (e.g. /tmp) may protect an owned child, never the socket.
+func checkSocket(path string, uid uint32) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return errInvalid
+	}
+	for p := path; ; p = filepath.Dir(p) {
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		owner := info.Sys().(*syscall.Stat_t).Uid
+		if p == path {
+			if owner != uid || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm()&0007 != 0 {
+				return errInvalid
+			}
+		} else if !info.IsDir() || owner != 0 && owner != uid || info.Mode().Perm()&0022 != 0 && (p == filepath.Dir(path) || info.Mode()&os.ModeSticky == 0) {
+			return errInvalid
+		}
+		if p == "/" {
+			return nil
+		}
+	}
+}
+
+func (j *Journal) receive(ctx context.Context, path string, uid uint32, wake chan<- struct{}) error {
+	if err := checkSocket(path, uid); err != nil {
+		return err
+	}
+	conn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", path)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := peer(conn.(*net.UnixConn), uid); err != nil {
+		return err
+	}
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
+	reader := bufio.NewReaderSize(conn, 16<<10)
+	for {
+		if err := conn.SetReadDeadline(time.Now().Add(60 * time.Second)); err != nil {
+			return err
+		}
+		frame, err := reader.ReadSlice('\n')
+		if err != nil {
+			return err
+		}
+		body := frame[:len(frame)-1]
+		if len(body) > 0 {
+			var batch []usage.Event
+			if json.Unmarshal(body, &batch) != nil || len(batch) != 1 || !activity(batch[0].Kind) || !current(batch[0]) {
+				return errInvalid
+			}
+			// No unknown fields, duplicate keys or alternate wire encodings.
+			canonical, err := json.Marshal(batch)
+			if err != nil || !bytes.Equal(body, canonical) {
+				return errInvalid
+			}
+			if err := j.Append(batch); err != nil {
+				return err
+			}
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
+		receipt := sha256.Sum256(body)
+		if err := conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			return err
+		}
+		if _, err := conn.Write(receipt[:]); err != nil {
+			return err
+		}
+	}
+}
+
+// Observe reconnects to one local trusted source. Drain independently so
+// pending events survive source outages and unavailable collectors never
+// block ingestion until the disk queue itself applies backpressure.
+func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint32) error {
+	boot, err := bootID()
+	if err != nil || !filepath.IsAbs(path) || uid == 0 || uid == 65534 {
+		return errInvalid
+	}
+	if err := j.lockContext(ctx); err != nil {
+		return err
+	}
+	ok := j.ack.Boot == boot && s != nil && s.worker == j.ack.Worker
+	j.unlock()
+	if !ok {
+		return errInvalid
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	wake := make(chan struct{}, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		for {
+			err := j.receive(ctx, path, uid, wake)
+			if errors.Is(err, errStorage) || errors.Is(err, ErrRetryExpired) || errors.Is(err, errInvalid) || errors.Is(err, bufio.ErrBufferFull) || errors.Is(err, os.ErrPermission) {
+				cancel(err)
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}()
+	defer func() { cancel(nil); <-finished }()
+	delay := time.Second
+	for {
+		_, err := j.Flush(ctx, s)
+		if errors.Is(err, errStorage) || errors.Is(err, errInvalid) {
+			return err
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			case <-time.After(delay):
+			}
+			delay = min(30*time.Second, delay*2)
+			continue
+		}
+		delay = time.Second
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-wake:
+		}
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	service "github.com/octogee-ai/octogee-cloud/core/go/openshellservice"
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
 )
 
@@ -37,7 +38,7 @@ func main() {
 	check(err)
 	check(json.Unmarshal(data, &marker))
 	route := worker.Config{Realm: "test-alpha", Binary: filepath.Join(root, "openshell"), Gateway: "openshell", Endpoint: "https://127.0.0.1:36547", ClientTLSDir: filepath.Join(root, "xdg"), AdminSubject: "openshell-pool-alpha", AdminRole: "operator", IdentityProvider: "mtls", SentinelName: "inventory-marker", SentinelID: marker.ID}
-	s, err := service.New(ctx, db, map[string]worker.Config{"alpha": route})
+	s, err := service.NewWithAllocationMeter(ctx, db, map[string]worker.Config{"alpha": route}, true)
 	check(err)
 	cap := pool.Resources{MilliCPU: 2000, MemoryMiB: 4096, Tasks: 2048, Slots: 4, DiskMiB: 2048, Inodes: 20000}
 	cmd := func(c pool.Command) pool.Placement {
@@ -80,6 +81,19 @@ func main() {
 	}
 	b.ExpiresAt = active.ExpiresAt
 	check(s.Reconcile(ctx, id))
+	report := func() usage.Report {
+		now := time.Now()
+		out, err := s.Report(ctx, usage.Query{Environment: "test", TenantID: c.TenantID, BuilderID: c.BuilderID,
+			FromMS: now.Add(-time.Hour).UnixMilli(), ToMS: now.Add(time.Second).UnixMilli()})
+		check(err)
+		if out.BuilderMS != 0 || out.SessionMS != 0 || out.RunningMS != 0 {
+			panic("empty workspace counted as active usage")
+		}
+		return out
+	}
+	if open := report(); open.Pending != 1 || open.AllocatedMS != 0 {
+		panic("unpaired allocation must remain pending across restart")
+	}
 	if os.Args[1] == "keep" {
 		subject := worker.MemberSubject(worker.Target{Realm: active.Realm, Workspace: active.WorkspaceName,
 			Subject: active.GatewayID, PlacementID: id, Generation: active.Epoch})
@@ -95,6 +109,9 @@ func main() {
 	check(err)
 	if st.RemovedAt == nil {
 		panic("not removed")
+	}
+	if closed := report(); closed.Pending != 0 || closed.AllocatedMS <= 0 {
+		panic("confirmed workspace removal did not close its allocation")
 	}
 	fmt.Println("provider removal observed; independent verification still required")
 }

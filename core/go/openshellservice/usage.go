@@ -167,11 +167,7 @@ func (s *Service) collectTx(ctx context.Context, fn func(pgx.Tx) error) error {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		defer cancel()
-		_ = tx.Rollback(cleanup)
-	}()
+	defer rollbackUsage(ctx, tx)
 	if err := fn(tx); err != nil {
 		return err
 	}
@@ -179,6 +175,12 @@ func (s *Service) collectTx(ctx context.Context, fn func(pgx.Tx) error) error {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func rollbackUsage(ctx context.Context, tx pgx.Tx) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	_ = tx.Rollback(cleanup)
 }
 
 // Collect appends authenticated TEST facts for one boot, numbered from one.
@@ -349,21 +351,24 @@ type sequenceMarkers struct{ lateStarts, postReceipt []usage.Event }
 // Historical leases remain authoritative after a move or retirement. Use
 // the database clock and lock the relevant rows against concurrent fencing.
 func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usage.Event) (*sequenceMarkers, error) {
-	rows, err := tx.Query(ctx, `SELECT id,body,statement_timestamp() FROM openshell_test.placements
+	rows, err := tx.Query(ctx, `SELECT id,body,statement_timestamp(),EXISTS(SELECT FROM openshell_test.allocations WHERE placement=id) FROM openshell_test.placements
         WHERE id=ANY($1) ORDER BY id COLLATE "C" FOR SHARE`, ids)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	placements := make(map[string]pool.Placement)
+	managed := make(map[string]bool)
 	var now time.Time
 	for rows.Next() {
 		var id string
 		var p pool.Placement
-		if err := rows.Scan(&id, &p, &now); err != nil {
+		var metered bool
+		if err := rows.Scan(&id, &p, &now, &metered); err != nil {
 			return nil, err
 		}
 		placements[id] = p
+		managed[id] = metered
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -379,6 +384,9 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 		}
 		switch e.Kind {
 		case usage.AllocationStart, usage.AllocationStop:
+			if managed[e.PlacementID] {
+				return nil, pool.ErrConflict
+			}
 		default:
 			if p.WorkspaceID == "" || p.ConfirmedAt.IsZero() || e.UnixMS < p.ConfirmedAt.UnixMilli() {
 				return nil, pool.ErrStale
@@ -438,7 +446,17 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	if _, err := usage.Project(nil, q); err != nil || q.Environment != "test" || q.ToMS-q.FromMS > int64(31*24*time.Hour/time.Millisecond) {
 		return empty, pool.ErrInvalid
 	}
-	const maxEvents = 50000
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return empty, err
+	}
+	defer rollbackUsage(ctx, tx)
+	const historyLimit = 50000
+	owned, err := readAllocations(ctx, tx, q, historyLimit)
+	if err != nil {
+		return empty, err
+	}
+	maxEvents := historyLimit - owned.facts
 	// Resolve stop eligibility against the placement in this snapshot,
 	// including a concurrent fence which committed after ingestion.
 	// Count on the same snapshot to reserve a single contiguous replay
@@ -446,7 +464,7 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	// The losing owner of a sequence collision may have no primary event.
 	// Ingestion deduplicates each disputed batch and excludes primary
 	// copies. Both scans can stop at the visible replay budget.
-	rows, err := s.db.Query(ctx, `WITH evidence AS NOT MATERIALIZED (
+	rows, err := tx.Query(ctx, `WITH evidence AS NOT MATERIALIZED (
         SELECT worker,boot,body,coalesce((
             SELECT true FROM openshell_test.usage_late_starts l
             WHERE (l.worker,l.boot,l.seq)=(u.worker,u.boot,u.seq)
@@ -462,11 +480,14 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
     ), budget AS MATERIALIZED (
         SELECT count(*) AS n FROM (SELECT 1 FROM evidence LIMIT $3) bounded
     )
-    SELECT n,'{}'::jsonb,false,false,false,'','' FROM budget WHERE n=$3
+    SELECT n,'{}'::jsonb,false,false,false,'','',false FROM budget WHERE n=$3
     UNION ALL
     SELECT (SELECT n FROM budget),
         e.body, s.conflict IS NOT NULL, s.recorded<>s.highest,
-        e.late_start,coalesce(p.body->>'expiresAt',''),coalesce(p.body->>'fencedAt','')
+        e.late_start,coalesce(p.body->>'expiresAt',''),coalesce(p.body->>'fencedAt',''),
+        CASE WHEN e.body->>'kind' IN ('allocation_start','allocation_stop')
+             THEN EXISTS (SELECT FROM openshell_test.allocations WHERE placement=e.body->>'placementId')
+             ELSE false END
         FROM evidence e JOIN openshell_test.usage_sources s USING(worker,boot)
         LEFT JOIN openshell_test.placements p ON e.body->>'kind'='session_stop' AND p.id=e.body->>'placementId'
         WHERE (SELECT n FROM budget)<$3
@@ -476,7 +497,7 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	}
 	defer rows.Close()
 	var events []usage.Event
-	var blocked, gap, lateStart bool
+	var blocked, gap, lateStart, duplicateSource bool
 	var expiry, fence string
 	var count int
 	pending := usage.Quarantine{
@@ -488,11 +509,16 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	for rows.Next() {
 		events = append(events, usage.Event{})
 		event := &events[len(events)-1]
-		if err := rows.Scan(&count, event, &blocked, &gap, &lateStart, &expiry, &fence); err != nil {
+		if err := rows.Scan(&count, event, &blocked, &gap, &lateStart, &expiry, &fence, &duplicateSource); err != nil {
 			return empty, err
 		}
 		if count > maxEvents || len(events) > count {
 			return empty, ErrReportLimit
+		}
+		// A downlevel writer can bypass Collect's observer check during a
+		// rollout. Never sum both clocks for the same placement.
+		if duplicateSource {
+			return empty, pool.ErrConflict
 		}
 		if len(events) == 1 && count > 1 {
 			events = make([]usage.Event, 1, count)
@@ -517,5 +543,12 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	if len(events) != count {
 		return empty, pool.ErrConflict
 	}
-	return usage.ProjectWithQuarantine(events, q, pending)
+	r, err := usage.ProjectWithQuarantine(events, q, pending)
+	if err != nil {
+		return empty, err
+	}
+	// At most 50,000 spans clipped to 31 days each fit in int64.
+	r.AllocatedMS += owned.allocatedMS
+	r.Pending += owned.pending
+	return r, nil
 }

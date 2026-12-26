@@ -33,13 +33,14 @@ type route struct {
 	client backend
 }
 type Service struct {
-	foreground sync.RWMutex
-	stopped    bool
-	releases   sync.Map // token -> completedWrite, only after provider return or failed admission
-	db         *pgxpool.Pool
-	routes     map[string]route
-	provider   chan struct{}
-	renewal    map[string]chan struct{}
+	meterAllocations bool
+	foreground       sync.RWMutex
+	stopped          bool
+	releases         sync.Map // token -> completedWrite, only after provider return or failed admission
+	db               *pgxpool.Pool
+	routes           map[string]route
+	provider         chan struct{}
+	renewal          map[string]chan struct{}
 }
 
 const controlSchema = `
@@ -195,7 +196,13 @@ func normalizeExistingRoutes(ctx context.Context, tx pgx.Tx) error {
 }
 
 func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config) (*Service, error) {
-	s := &Service{db: db, routes: make(map[string]route), provider: make(chan struct{}, 2), renewal: make(map[string]chan struct{})}
+	return NewWithAllocationMeter(ctx, db, routes, false)
+}
+
+// NewWithAllocationMeter chooses the allocation observer on new reservations.
+// Disabling the option leaves prior observations and open intervals intact.
+func NewWithAllocationMeter(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config, enabled bool) (*Service, error) {
+	s := &Service{db: db, meterAllocations: enabled, routes: make(map[string]route), provider: make(chan struct{}, 2), renewal: make(map[string]chan struct{})}
 	// A long-running reconciliation holds one connection. Keep room
 	// for one renewal per realm and at least one control operation even with
 	// both regular provider slots occupied.
@@ -238,7 +245,7 @@ func New(ctx context.Context, db *pgxpool.Pool, routes map[string]worker.Config)
 		if err := tx.QueryRow(ctx, "SELECT body FROM openshell_test.control WHERE singleton FOR UPDATE").Scan(&state); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, placementSchema+usageSchema+`
+		if _, err := tx.Exec(ctx, placementSchema+usageSchema+allocationSchema+`
  CREATE INDEX IF NOT EXISTS os_usage_placement_time ON openshell_test.usage_events
  ((body->>'placementId'), ((body->>'unixMs')::bigint));`); err != nil {
 			return err
@@ -369,7 +376,7 @@ func observeClock(ctx context.Context, tx interface {
 func (s *Service) apply(ctx context.Context, c pool.Command) (result pool.Result, err error) {
 	err = s.lifecycleTx(ctx, func(tx *lifecycleTransaction) error {
 		var e error
-		result, e = transition(ctx, tx, c)
+		result, e = s.transition(ctx, tx, c)
 		if e == nil && c.Op == "reserve" && result.Placement != nil &&
 			s.routes[result.Placement.WorkerID].realm != result.Placement.Realm {
 			return pool.ErrStale
@@ -384,11 +391,11 @@ func (s *Service) apply(ctx context.Context, c pool.Command) (result pool.Result
 
 // Serialize the small worker/tenant counters. Load only the placements
 // affected by this command, keeping receipt history out of the hot row.
-func transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, error) {
-	return transitionAt(ctx, tx, c, nil)
+func (s *Service) transition(ctx context.Context, tx pgx.Tx, c pool.Command) (pool.Result, error) {
+	return s.transitionAt(ctx, tx, c, nil)
 }
 
-func transitionAt(ctx context.Context, tx pgx.Tx, c pool.Command, observe func(time.Time)) (pool.Result, error) {
+func (s *Service) transitionAt(ctx context.Context, tx pgx.Tx, c pool.Command, observe func(time.Time)) (pool.Result, error) {
 	var state pool.State
 	var now time.Time
 	var empty pool.Result
@@ -518,6 +525,13 @@ func transitionAt(ctx context.Context, tx pgx.Tx, c pool.Command, observe func(t
 		}
 		batch.Queue(`INSERT INTO openshell_test.placements(id,body) VALUES($1,$2)
  ON CONFLICT(id) DO UPDATE SET body=excluded.body,retry_after='-infinity'`, id, p)
+	}
+	if c.Op == "reserve" && s.meterAllocations {
+		// Only a new placement reaches this branch. Retries never change
+		// who owns the allocation stream, even after a configuration change.
+		p := r.Placement
+		batch.Queue(`INSERT INTO openshell_test.allocations(placement,tenant,builder,worker,epoch)
+		VALUES($1,$2,$3,$4,$5)`, p.PlacementID, p.TenantID, p.BuilderID, p.WorkerID, p.Epoch)
 	}
 	state.Placements = nil
 	state.Latest = nil

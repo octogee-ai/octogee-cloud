@@ -535,7 +535,7 @@ func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) 
 	if errors.Is(err, ErrFull) && head > 0 {
 		// Free one slot before retrying Append so a later delivery failure
 		// cannot strand new evidence outside the journal.
-		drained, err = j.flush(ctx, s, head)
+		drained, err = j.flush(ctx, s.destination(), head)
 		if err == nil {
 			_, err = j.appendWithHead(ctx, events)
 		}
@@ -543,7 +543,7 @@ func (j *Journal) Forward(ctx context.Context, s *Sender, events []usage.Event) 
 	if err != nil {
 		return drained, err
 	}
-	n, err := j.flush(ctx, s, events[len(events)-1].Sequence)
+	n, err := j.flush(ctx, s.destination(), events[len(events)-1].Sequence)
 	return drained + n, err
 }
 
@@ -558,7 +558,7 @@ func (j *Journal) Flush(ctx context.Context, s *Sender) (int, error) {
 	}
 	through := j.tail().Last
 	j.unlock()
-	return j.flush(ctx, s, through)
+	return j.flush(ctx, s.destination(), through)
 }
 
 func (j *Journal) pendingBody(c cursor) ([]byte, error) {
@@ -570,14 +570,28 @@ func (j *Journal) pendingBody(c cursor) ([]byte, error) {
 	return body, nil
 }
 
-func (j *Journal) checkDeliveryLocked(ctx context.Context, s *Sender) error {
+// Both transports acknowledge only after committing the exact batch. Keep
+// checkpoint ordering and disk-pressure recovery identical across the hops.
+type destination struct {
+	worker string
+	send   func(context.Context, []byte) error
+}
+
+func (s *Sender) destination() destination {
+	if s == nil {
+		return destination{}
+	}
+	return destination{s.worker, s.send}
+}
+
+func (j *Journal) checkDeliveryLocked(ctx context.Context, s destination) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if j.failed {
 		return errStorage
 	}
-	if s == nil || s.worker != j.ack.Worker {
+	if s.send == nil || s.worker != j.ack.Worker {
 		return errInvalid
 	}
 	return nil
@@ -632,7 +646,7 @@ func (j *Journal) commitDelivery(ack acknowledgment) error {
 	return nil
 }
 
-func (j *Journal) flush(ctx context.Context, s *Sender, through int64) (int, error) {
+func (j *Journal) flush(ctx context.Context, s destination, through int64) (int, error) {
 	// Append has already verified the exact payload and retry history.
 	// A later in-flight POST cannot change a durable acknowledgment.
 	for {

@@ -1,6 +1,6 @@
 # TEST OpenShell observation forwarder
 
-The forwarder journals confirmed transitions from a trusted observer. It has no execution, pricing or settlement API. Shared execution stays disabled. The application still needs an authenticated source of real observations and an independent clock reconciliation process.
+The forwarder journals confirmed transitions from a trusted observer. It has no execution, pricing or settlement API. Shared execution stays disabled. An opt-in Linux transport accepts transitions over an authenticated local stream. The workspace-only service has no execution backend and emits no session or workload events. Keep this transport off until a trusted producer and its route to the collector are qualified.
 
 ## Observer contract
 
@@ -9,6 +9,26 @@ Run one observer per worker. Validate the source, immutable placement, tenant, B
 - Use version 1 and environment `test`. Assign a stable boot ID to each actual worker boot. Begin sequence numbers at one and increase by one across **all** tenants and event types on that boot. Persist sequence assignment with the observations upstream. A forwarder restart keeps the boot ID.
 - Derive `unixMs` from a verified UTC anchor plus nondecreasing `monotonicMs`. Pair each confirmed start and stop with the same attempt ID. Use a fresh attempt on resume. Never synthesize a stop from a lease timeout, a heartbeat or a disconnected client.
 - Use `session_start` and `session_stop` for acknowledged execution, with both session and workload identifiers. Use `workload_start` and `workload_stop` for running resources with only a workload identifier. Use `allocation_start` and `allocation_stop` for retained resource observations with neither identifier. These quantities stay separate in the [usage report](openshell-pool.md#usage-and-reporting).
+
+## Trusted Linux observer
+
+The optional [Linux source](../core/go/openshellproducer/observer_linux.go) and meter run on the same host in a common user and time namespace. Use two dedicated non-root UIDs, a different private 0700 persistent journal for each process per boot, and a Unix stream socket inside a source-controlled directory. For example, group the source and meter into a dedicated observer group, give the directory mode 0750 and the socket mode 0660, both owned by the source. No shared gateway, tenant or workload may join that group, use those UIDs, inherit the descriptors or write the parent directories. Use canonical paths without symlinks. Both endpoints verify the other process's UID via Linux `SO_PEERCRED`.
+
+Use the following procedure in the trusted lifecycle owner only.
+
+1. Call `openshellproducer.OpenSource(dir, workerID)` once per boot or restart. Keep the same source directory across process restarts on that boot. Retain the authoritative lifecycle log separately for reconciliation.
+2. After confirming the immutable placement and actual start or stop, call `source.Record(transition)` once in observation order. The source assigns the worker, Linux boot ID, sequence and clocks under the journal lock. The stream accepts only session and workload transitions. The controller separately records allocation observations when opted in.
+3. Keep one private Unix listener. For each accepted connection call `source.Deliver(ctx, conn, meterUID)`, close that connection on return and accept again on disconnect. Run this alongside the recording loop. Never deliver to a gateway. The meter responds with the SHA-256 of the exact canonical single-event JSON batch after durable append. The source retains the batch until that receipt arrives. Empty transport keepalives contribute no facts.
+4. On storage failure stop admitting new work, preserve the exact returned event and reopen the journal if needed. For an assigned sequence call `source.Retry(event)` before accepting further changes. Do not reconstruct the event by calling Record a second time. On clock or identity failure reconcile the authoritative log first. Never delay necessary cleanup.
+5. Add the following field to the meter configuration below. Set `bootId` to the same host's current `/proc/sys/kernel/random/boot_id`. Omit the observer entirely for the ordinary batch command. Live mode ignores stdin.
+
+```json
+"observer": {"socket": "/run/openshell-observer/events.sock", "uid": 59243}
+```
+
+The source samples UTC against `CLOCK_BOOTTIME` and retains a single offset in its journal. The meter independently checks the offset on receipt. A sample window over 50 ms, a future monotonic timestamp or an offset disagreement over one second blocks new ingestion. This detects discontinuities within a boot. Both processes share the host clock, so an independent trusted time service and controller-side reconciliation remain necessary. Never use these observations for settlement.
+
+The meter independently drains pending records on restart and retries unconfirmed controller delivery with backoff up to 30 seconds. A missing source or disconnected socket is retried each second. Invalid evidence or authorization fails closed. Preserve both journals across a reboot. Review any old boot backlog offline with the original boot identity and replay in order via the batch path. Never mix these journals with manual or allocation batches. The configured sender still requires a permitted private controller route. This change creates no VM upload path, new network listener or infrastructure.
 
 ## Deployment boundaries
 
@@ -20,7 +40,7 @@ Create an empty private directory with mode 0700 on an encrypted persistent Unix
 
 ## Use
 
-Use Linux or macOS for the producer and CLI. Build from `core/go` with `go build -o openshell-meter ./cmd/openshell-meter`. The standalone [scratch image](../core/go/cmd/openshell-meter/Dockerfile) builds from the repository root with no module downloads. It runs one batch as UID and GID 65532, accepts standard input and exits. Provide the journal on a writable private persistent mount owned by that UID. Mount the rest read-only. Supply the pin and boot ID in the mounted configuration.
+Use Linux or macOS for the producer and CLI. Build from `core/go` with `go build -o openshell-meter ./cmd/openshell-meter`. The standalone [scratch image](../core/go/cmd/openshell-meter/Dockerfile) builds from the repository root with no module downloads. By default it runs one batch as UID and GID 65532, accepts standard input and exits. Provide the journal on a writable private persistent mount owned by that UID. Mount the rest read-only. Supply the pin and boot ID in the mounted configuration.
 
 ```json
 {

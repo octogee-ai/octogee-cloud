@@ -9,6 +9,7 @@ on:
       - 'core/go/cmd/openshell-pool/**'
       - 'core/go/cmd/openshell-meter/**'
       - 'desktop/image/openshell-worker/**'
+      - 'desktop/image/openshell-quota/**'
       - 'core/go/openshell*/**'
       - 'core/go/go.*'
       - '.dockerignore'
@@ -28,6 +29,12 @@ jobs:
         with:
           go-version: '1.27.5'
           cache-dependency-path: core/go/go.sum
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Test quota admission with a fake daemon
+        working-directory: desktop/image/openshell-quota
+        run: go test -race ./...
       - name: Check non-serving worker bootstrap
         working-directory: desktop/image/openshell-worker
         run: |
@@ -36,6 +43,8 @@ jobs:
           "$RUNNER_TEMP/worker-venv/bin/python" -IB -m unittest discover -s .
           shellcheck stage-image.sh
       - name: Qualify workspace-only lifecycle on loopback
+        env:
+          PACKAGE_FIXTURE: '1'
         run: |
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
           shellcheck desktop/image/openshell-worker/qualification/*.sh

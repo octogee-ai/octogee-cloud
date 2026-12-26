@@ -187,6 +187,14 @@ and per-workspace limits. Operators can evict containers explicitly.
   filesystems with fixed inode capacity. Btrfs with dynamic inode allocation
   still needs the free bytes. Running workloads can consume the reserve.
   These checks do not cap individual writable layers.
+- The optional operator setting `OCTO_OPENSHELL_LAYER_MIB` requests a
+  [Docker writable-layer size](https://docs.docker.com/reference/cli/docker/container/run/#set-storage-driver-options-per-container---storage-opt)
+  on every new container, including helpers. Leave it unset on unqualified
+  hosts. Set a positive integer up to 1048576 MiB, at least the base filesystem
+  size, only after testing the classic Docker Btrfs driver. Snapshotters and
+  other drivers fail the opt-in check. Admission rejects caller storage options
+  and never retries without the requested limit. Test actual exhaustion and
+  recovery on a fresh host. Volumes, binds and existing layers are separate.
 - A lost Docker response or ambiguous create leaves a reservation in
   `/var/lib/octo-openshell-quota/pending.json`. New workloads stay blocked
   across restarts. Drain creates and reconcile the recorded workspace and

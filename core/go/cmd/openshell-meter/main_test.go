@@ -90,3 +90,26 @@ func TestCorrectInitialMeterIdentity(t *testing.T) {
 	}
 	defer j.Close()
 }
+
+func TestObserverNeverAcceptsBatchInput(t *testing.T) {
+	dir := t.TempDir()
+	c := config{WorkerID: "node", BootID: "boot", JournalDir: dir + "/queue", CAFile: dir + "/missing", CertFile: dir + "/cert", KeyFile: dir + "/key", Observer: &observerConfig{Socket: dir + "/socket", UID: 59243}}
+	if err := os.Mkdir(c.JournalDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(dir+"/config", raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := strings.NewReader(first)
+	if err = runInput(dir+"/config", r); err == nil || r.Len() != len(first) {
+		t.Fatal("consumed stdin in live mode", err)
+	}
+	files, err := os.ReadDir(c.JournalDir)
+	if err != nil || len(files) != 0 {
+		t.Fatal(files, err)
+	}
+}

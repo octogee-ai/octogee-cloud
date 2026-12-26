@@ -50,6 +50,15 @@ if (( $# )); then
   venv/bin/python -I -m pip install --only-binary=:all: --disable-pip-version-check \
     grpcio-tools==1.86.1 grpcio==1.86.1 protobuf==7.37.1 cryptography==51.0.1
   venv/bin/python -I -m grpc_tools.protoc -I. --python_out=proto --grpc_python_out=proto ./*.proto
+  if [[ ${PACKAGE_FIXTURE:-} == 1 ]]; then
+    # Exercise the packaged code and native modules entirely on this runner.
+    # No VM, image staging, publish, release pin or external listener.
+    venv/bin/python -I -m pip download --only-binary=:all: --no-deps --require-hashes \
+      --disable-pip-version-check -r "$src/../runtime-requirements.txt"
+    python3 -IBS "$src/../package_runtime.py" . runtime
+    cp "$src/../rollback.py" .
+    python3 -IBS -c 'import sys; sys.path.insert(0, "runtime"); import grpc, openshell_pb2, workspace_driver'
+  fi
   exit 0
 fi
 
@@ -63,7 +72,10 @@ work=$(mktemp -d /tmp/openshell-proof.XXXXXXXX)
 cd "$work"
 work=$PWD
 trap 'rm -rf -- "$work"' EXIT
-export PYTHONPATH="$work/proto:$src"
+export PYTHONPATH="$work/proto:$src:$src/.."
+if [[ ${PACKAGE_FIXTURE:-} == 1 ]]; then
+  export PYTHONPATH="$work/runtime:$src:$src/.."
+fi
 unset PGSERVICE PGHOSTADDR PGOPTIONS PGDATABASE PGUSER
 export PGHOST="$work/socket" PGPORT=54830
 interrupted=0

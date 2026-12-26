@@ -16,8 +16,10 @@ import stat
 import threading
 
 import grpc
+from google.protobuf.message import DecodeError
 import compute_driver_pb2 as pb
 import compute_driver_pb2_grpc as rpc
+import datamodel_pb2 as model
 import extension_pb2 as ext
 
 _CONTRACT = "openshell.compute.contract"
@@ -62,7 +64,28 @@ def private_store(database):
     return info, files
 
 
-def verify_inventory(database: Path, *, context=None) -> tuple[int, int]:
+def verify_sentinel(db, name, expected):
+    # Inspect the same WAL snapshot as the no-workloads proof. The indexed
+    # columns and serialized record must agree with the external pin.
+    rows = db.execute("""SELECT id, workspace, substr(payload,1,65537) FROM objects
+        WHERE object_type='workspace' AND name=? LIMIT 2""", (name,)).fetchall()
+    if len(rows) != 1 or rows[0][:2] != (expected, ""):
+        raise ValueError("missing or replaced sentinel")
+    payload = rows[0][2]
+    if not isinstance(payload, bytes) or len(payload) > 65536:
+        raise ValueError("invalid sentinel size")
+    try:
+        marker = model.Workspace.FromString(payload)
+    except DecodeError as exc:
+        raise ValueError("invalid sentinel") from exc
+    meta = marker.metadata
+    if (meta.id != expected or meta.name != name or meta.workspace or meta.HasField("deletion_time")
+            or marker.status.phase != model.WORKSPACE_PHASE_ACTIVE
+            or db.execute("SELECT 1 FROM objects WHERE workspace=? LIMIT 1", (name,)).fetchone()):
+        raise ValueError("sentinel is inconsistent, inactive or occupied")
+
+
+def verify_inventory(database: Path, *, context=None, sentinel=None) -> tuple[int, int]:
     """Verify a single snapshot of the gateway's live, WAL-aware SQLite store."""
     try:
         before, _ = private_store(database)
@@ -95,6 +118,8 @@ def verify_inventory(database: Path, *, context=None) -> tuple[int, int]:
                 OR object_type NOT IN ('workspace','workspace_member') LIMIT 1""").fetchone()
             if default != (1,) or extra is not None:
                 raise ValueError("unexpected workspace inventory")
+            if sentinel is not None:
+                verify_sentinel(db, *sentinel)
         after, _ = private_store(database)
         if not os.path.samestat(before, after):
             raise ValueError("workspace store changed")

@@ -47,6 +47,13 @@ class PoolChart < Minitest::Test
     assert_equal other.dig('ServiceAccount','metadata','name'), other.dig('Deployment','spec','template','spec','serviceAccountName')
   end
 
+  def test_controller_allocation_meter_requires_explicit_opt_in
+    read = ->(values) { JSON.parse(render(values).fetch('ConfigMap').dig('data','pool.json')) }
+    assert_equal false, read.call(fixture).fetch('observeAllocations')
+    assert_equal true, read.call(fixture.merge('observeAllocations' => true)).fetch('observeAllocations')
+    render(fixture.merge('observeAllocations' => 'true'), reject: true)
+  end
+
   def test_enabled_lint
     out, err, status = Open3.capture3('helm','lint','--strict',ROOT,'--namespace',NS,'--kube-version','1.36.6','-f','-',
       stdin_data: JSON.generate(fixture))

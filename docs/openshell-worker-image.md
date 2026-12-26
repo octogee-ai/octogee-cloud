@@ -1,6 +1,6 @@
 # TEST OpenShell worker image candidate
 
-**Blocked for deployment.** The [offline recipe](../desktop/image/openshell-worker) prepares identity, disk and credential checks. It deliberately ships no listener. The runtime digest is unset, so the service exits before contacting metadata or reading a token. Do not apply worker image labels, activate a route or publish this candidate. Shared exec and process stay disabled.
+**Blocked for deployment.** The [offline recipe](../desktop/image/openshell-worker) stages the launcher separately from the workspace runtime. The reviewed digest is unset, so the service exits before contacting metadata or reading a token. Do not apply worker image labels, activate a route or publish this candidate. Shared exec and process stay disabled.
 
 ## Why the release binary cannot be used directly
 
@@ -12,7 +12,20 @@ The [local fixture](../desktop/image/openshell-worker/qualification/qualify.sh) 
 
 From the repo root run `bash desktop/image/openshell-worker/qualification/qualify.sh` unprivileged on Linux amd64 or macOS arm64 with Go, Python with venv, curl, sha256sum and PostgreSQL server tools on PATH. Leave loopback ports 36545 through 36547 free. A non-listening guard on 36545 serializes the two-stage proof across gateway restarts. The script verifies release archives and protobuf definitions, generates ephemeral credentials and uses a fresh database on a private socket. It runs the real CLI, controller and gateway across a restart and checks denial for an unpinned client, invalid creation and sandbox RPCs. The active workspace and membership rows must survive restart unchanged before reconciliation. After release the persisted workspace and membership records must match the post-sentinel baseline. Provider removal alone cannot free capacity. No independent receipt is issued.
 
-This fixture is excluded from the offline recipe. A deployable build still requires an audited package and digest including the dependencies, a sealed descriptor consumer, an isolated internal listener and a reviewed systemd network policy. Keep private operator material in service-owned volatile storage. Pin the sentinel externally and fail closed on loss across restarts. Verify independent inventory and authorization on the actual image before promotion. The stock binary has no sealed descriptor interface.
+The controller fixture opts into allocation observation. It checks an open interval across restart and positive allocation time after removal, with zero running, session and Builder milliseconds throughout. Linux CI runs the packaged gateway adapter against disposable state. It does not mount a VM disk, apply Terraform or authorize a release.
+
+## Offline runtime package
+
+Use a private input directory on a trusted Linux amd64 build host. Supply the same pinned 0.1.12 Linux gateway archive as `gateway.tgz` and the six original protobuf definitions listed in [proto.sha256](../desktop/image/openshell-worker/qualification/proto.sha256). From the recipe directory, download the locked CPython 3.13 wheels into that directory. Transfer the inputs to an isolated host for assembly as an unprivileged user. Do not share write access to the inputs or output parent.
+
+```sh
+python3.13 -I -m pip download --only-binary=:all: --no-deps --require-hashes -r runtime-requirements.txt -d "$INPUTS"
+python3.13 -IBS package_runtime.py "$INPUTS" "$NEW_DIRECTORY"
+```
+
+The tool hashes every input before use and excludes the compiler from the result. The entry script binds the relative names, permissions and content of runtime files, including native modules and the gateway binary. Record its printed SHA-256 independently. After the base staging step, install the complete output directory as `/usr/lib/openshell-worker/runtime` on the isolated offline volume with root ownership, preserving modes and prohibiting links. The Python interpreter, Debian cryptography dependencies, launcher and rollback library belong to the separately trusted base image. Authenticate the base, package and systemd policy together. A later reviewed change must pin the entry digest in `worker.py`. Never read a pin from metadata or automatically bless a package built by CI.
+
+On a qualified boot the launcher passes sealed credentials and the state directory to the verified entry by descriptor. The runtime rechecks both, the marker and the store before exposing the pinned mTLS workspace API. The internal gateway binds to loopback, with private operator material confined to the service runtime directory. The compute driver handles workspace metadata only. Loss of the marker, unexpected inventory, gateway exit or certificate expiry withdraws service. Independently verify listener isolation and effective firewall and systemd policy on the actual image before promotion.
 
 ## Prepare a non-serving image
 
@@ -37,6 +50,16 @@ python3 -IB worker.py bind-state --project "$TEST_PROJECT" --worker alpha \
 
 The script pins the mount directory by file descriptor, checks the device link, UUID link, mounted device numbers, mount flags and empty filesystem. It leaves a root-owned identity record and a private data directory for UID 59243. The root-owned marker pins the data directory inode in its `user.octogee.data-inode` extended attribute. Preserve extended attributes and filesystem identity during recovery. Startup refuses an absent or mismatched pin. A second initialization of a published identity fails. The binder rejects access and default ACLs. If interrupted before publication, inspect the volume first. A retry requires an exact, synced root-owned `.identity.pending` record and absent or empty private data, or the original blank volume. Preserve ambiguous entries for manual inspection. If the final sync fails, inspect the published identity before taking any further action. Cleanly unmount and detach before provisioning. Never reuse a volume with a different realm.
 
+## Initialize an empty realm offline
+
+After binding the disk and before its first use, mount it on the isolated preparation host at the same path. Run the reviewed package as UID and GID 59243 with umask 0077 and a private mode 0700 volatile directory at `/run/openshell-worker`. Use an isolated network namespace with loopback only.
+
+```sh
+/usr/bin/python3 -IBS /usr/lib/openshell-worker/runtime/entry.py initialize --worker alpha --sentinel-name inventory-marker
+```
+
+Verify the resulting name and ID against the memberless marker independently and retain them outside the disk. The initializer never opens a controller listener. Investigate incomplete provisioning offline. Never recreate a marker to satisfy a failed startup check. The Helm route uses operator subject `openshell-pool-alpha` for worker `alpha`, role `operator` and provider `mtls`.
+
 ## Bootstrap Secret Manager payload
 
 Provision version 1 of a new `openshell-test-<worker>-bootstrap-g<generation>` Secret outside Terraform. Never stage another generation in the same Secret. Use a JSON object with exactly the following string fields.
@@ -45,6 +68,7 @@ Provision version 1 of a new `openshell-test-<worker>-bootstrap-g<generation>` S
 |---|---|
 | project, worker, realm, stateUUID, stateDiskID | Exact disk binding |
 | address | Reserved TEST IPv4 address |
+| sentinelName, sentinelId | Independently recorded memberless marker, identical to that worker’s Helm route pins |
 | serverCA, clientCA | Distinct self-signed, currently valid CA certificates, one PEM each |
 | controllerSHA256 | Lowercase SHA-256 of the exact controller client leaf certificate in DER form, matching that realm’s independently verified Helm `adminSHA256` |
 | serverCert | Directly serverCA-signed non-CA certificate, serverAuth EKU only, sole SAN the reserved IP |

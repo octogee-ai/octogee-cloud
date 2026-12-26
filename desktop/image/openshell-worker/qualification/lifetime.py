@@ -284,7 +284,7 @@ def fixture_run(parent, work, repo, src, *, setup=False):
             with lease("setup.lock") as inherited:
                 for command in (["bash", script, "--prepare"],
                                 ["venv/bin/python", "-B", "-m", "unittest", "--catch",
-                                 "test_workspace_driver", "test_workspace_runtime", "test_qualification"],
+                                 "test_workspace_driver", "test_workspace_runtime", "test_worker_runtime", "test_qualification"],
                                 ["bash", script, "--build"]):
                     if result := run_group(command, inherited, check):
                         return result
