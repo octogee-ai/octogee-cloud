@@ -995,6 +995,7 @@ func (r *RuntimeTracker) UnmarkMounted(slug string) {
 }
 
 type LifecycleService struct {
+	wakeCoach      wakeCoachProbes
 	SyncProfiles   profileSyncFunc
 	mountAnchorOps runtimerestore.AnchorOps
 	mountProfiles  prebootconfig.BrokerProfileSweepOptions

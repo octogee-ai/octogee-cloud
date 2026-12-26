@@ -114,7 +114,6 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 	}
 
 	mux := http.NewServeMux()
-	wakeProbe := make(chan struct{}, 1)
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		status := "booting"
@@ -334,7 +333,7 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 			if l := opts.Lifecycle; rtStatus == "ready" && l != nil && l.RPC != nil &&
 				lookup("GATEWAY_RUNTIME_KIND") == "gce-vm" && identity.IsValidUsername(slug) &&
 				l.IsConfiguredUser(slug) && len(users) == 1 && users[0] == slug {
-				connectedAt = wakeCoachConnectedAt(r.Context(), l.RPC, slug, wakeProbe)
+				connectedAt = l.wakeCoach.connectedAt(r.Context(), l.RPC, slug)
 			}
 			resp["coachConnectedAt"] = connectedAt
 		}
@@ -516,53 +515,84 @@ func mountInternalAuthStatusRoutes(mux *http.ServeMux, internalKey string, call 
 	}
 }
 
-// Allow one in-flight probe per supervisor. Unresponsive gateways must
-// neither stall a five-second Fleet poll nor pile up probe connections.
-func wakeCoachConnectedAt(parent context.Context, rpc GatewayRPCClient, slug string, slot chan struct{}) int64 {
-	select {
-	case slot <- struct{}{}:
-	default:
+// All HTTP handlers for a lifecycle share one live probe. A timed-out RPC
+// keeps its slot until it exits, so a stuck write cannot pile up connections.
+type wakeCoachProbes struct {
+	mu     sync.Mutex
+	active *wakeCoachProbe
+}
+
+type wakeCoachProbe struct {
+	slug     string
+	deadline time.Time
+	done     chan struct{}
+	at       int64
+}
+
+func (p *wakeCoachProbes) connectedAt(parent context.Context, rpc GatewayRPCClient, slug string) int64 {
+	if parent.Err() != nil {
 		return 0
 	}
-	ctx, cancel := context.WithTimeout(parent, wakeProbeTimeout)
+	p.mu.Lock()
+	call := p.active
+	if call == nil {
+		call = &wakeCoachProbe{slug: slug, deadline: time.Now().Add(wakeProbeTimeout), done: make(chan struct{})}
+		p.active = call
+		// A canceled initiating request must not cancel a concurrent Fleet poll.
+		go func() {
+			ctx, cancel := context.WithDeadline(context.WithoutCancel(parent), call.deadline)
+			defer cancel()
+			status, err := rpc.MattermostStatus(ctx)
+			if err == nil && ctx.Err() == nil {
+				call.at = coachConnectedAt(status, slug)
+			}
+			p.mu.Lock()
+			p.active = nil
+			close(call.done)
+			p.mu.Unlock()
+		}()
+	}
+	p.mu.Unlock()
+	if call.slug != slug {
+		return 0
+	}
+	ctx, cancel := context.WithDeadline(parent, call.deadline)
 	defer cancel()
-	result := make(chan any, 1)
-	go func() {
-		status, err := rpc.MattermostStatus(ctx)
-		<-slot
-		if err != nil {
-			status = nil
-		}
-		result <- status
-	}()
 	select {
 	case <-ctx.Done():
 		return 0
-	case status := <-result:
-		if ctx.Err() != nil || asMap(status)["partial"] == true {
+	case <-call.done:
+		if ctx.Err() != nil {
 			return 0
 		}
-		// Require a single live account row, never the channel summary.
-		rows, _ := asMap(asMap(status)["channelAccounts"])["mattermost"].([]any)
-		var account map[string]any
-		for _, row := range rows {
-			if candidate := asMap(row); candidate["accountId"] == slug+"-coach" {
-				if account != nil {
-					return 0
-				}
-				account = candidate
-			}
-		}
-		if account["running"] != true || account["connected"] != true ||
-			account["lifecycle"] != "ready" || account["ingressUnavailable"] == true {
-			return 0
-		}
-		at, ok := jsonNumberFloat(account["lastConnectedAt"])
-		if !ok || at <= 0 || at > 9007199254740991 || at != float64(int64(at)) {
-			return 0
-		}
-		return int64(at)
+		return call.at
 	}
+}
+
+func coachConnectedAt(status any, slug string) int64 {
+	if asMap(status)["partial"] == true {
+		return 0
+	}
+	// Require a single live account row, never the channel summary.
+	rows, _ := asMap(asMap(status)["channelAccounts"])["mattermost"].([]any)
+	var account map[string]any
+	for _, row := range rows {
+		if candidate := asMap(row); candidate["accountId"] == slug+"-coach" {
+			if account != nil {
+				return 0
+			}
+			account = candidate
+		}
+	}
+	if account["running"] != true || account["connected"] != true ||
+		account["lifecycle"] != "ready" || account["ingressUnavailable"] == true {
+		return 0
+	}
+	at, ok := jsonNumberFloat(account["lastConnectedAt"])
+	if !ok || at <= 0 || at > 9007199254740991 || at != float64(int64(at)) {
+		return 0
+	}
+	return int64(at)
 }
 
 func privateProjectCoachWorkspace(config map[string]any, root, slug string) bool {

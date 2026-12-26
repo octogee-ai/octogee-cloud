@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
@@ -54,12 +56,17 @@ func TestFleetStatePrivateCoach(t *testing.T) {
 	}
 }
 
-func readFleetState(t *testing.T, h http.Handler, key ed25519.PrivateKey, raw string, status int) map[string]any {
-	t.Helper()
+func fleetStateRequest(key ed25519.PrivateKey, raw string) *http.Request {
 	req := httptest.NewRequest("POST", "/fleet-state/gw", strings.NewReader(raw))
 	if key != nil {
 		req.Header.Set(SignatureHeader, SignFleetHTTPRequest(key, FleetHTTPRequest{Method: req.Method, Path: req.URL.Path, JobID: "id", RawBody: raw}, time.Now().UnixMilli()))
 	}
+	return req
+}
+
+func readFleetState(t *testing.T, h http.Handler, key ed25519.PrivateKey, raw string, status int) map[string]any {
+	t.Helper()
+	req := fleetStateRequest(key, raw)
 	out := httptest.NewRecorder()
 	h.ServeHTTP(out, req)
 	var state map[string]any
@@ -76,6 +83,18 @@ type wakeStatusRPC struct {
 
 func (r wakeStatusRPC) MattermostStatus(ctx context.Context) (any, error) {
 	return r.status(ctx)
+}
+
+// Hold HTTP delivery until the test allows this poll to complete.
+type heldFleetResponse struct {
+	*httptest.ResponseRecorder
+	writing, deliver chan struct{}
+}
+
+func (r heldFleetResponse) WriteHeader(status int) {
+	close(r.writing)
+	<-r.deliver
+	r.ResponseRecorder.WriteHeader(status)
 }
 
 func TestFleetStateWakeCoach(t *testing.T) {
@@ -100,7 +119,8 @@ func TestFleetStateWakeCoach(t *testing.T) {
 	rt.SetStatus("ready")
 	rpc := wakeStatusRPC{status: func(context.Context) (any, error) { t.Error("unexpected channel probe"); return nil, nil }}
 	l := NewLifecycleService("gw", "isolated", root, true, "alice", nil, rpc, rt, lookup, nil)
-	h := NewHTTPHandler(ServerOptions{GatewayID: "gw", PublicKey: pub, OpenClawDir: root, LookupEnv: lookup, Lifecycle: l, Runtime: rt})
+	opts := ServerOptions{GatewayID: "gw", PublicKey: pub, OpenClawDir: root, LookupEnv: lookup, Lifecycle: l, Runtime: rt}
+	h := NewHTTPHandler(opts)
 	const wake = `{"requestId":"id","gatewayId":"gw","wakeCoachSlug":"alice"}`
 	if state := readFleetState(t, h, key, wake, 200); state["coachConnectedAt"] != float64(0) {
 		t.Errorf("unmounted workspace: %v", state)
@@ -176,6 +196,104 @@ func TestFleetStateWakeCoach(t *testing.T) {
 	}
 	l.RPC = wakeStatusRPC{status: func(context.Context) (any, error) { return snapshot, context.DeadlineExceeded }}
 	check(t, 0)
+
+	for _, tc := range []struct {
+		name                                       string
+		waiterFirst, separateHandler, disconnected bool
+		cancel                                     int
+	}{
+		{name: "leader-first"},
+		{name: "waiter-first", waiterFirst: true},
+		{name: "disconnected", disconnected: true},
+		{name: "shared-lifecycle", separateHandler: true},
+		{name: "cancel-leader", cancel: 1},
+		{name: "cancel-waiter", cancel: 2},
+	} {
+		t.Run("overlap-"+tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				var calls atomic.Int32
+				l.RPC = wakeStatusRPC{status: func(ctx context.Context) (any, error) {
+					calls.Add(1)
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-release:
+						return snapshot, nil
+					}
+				}}
+				coach["connected"] = !tc.disconnected
+				defer func() { coach["connected"] = true }()
+				peer := h
+				if tc.separateHandler {
+					peer = NewHTTPHandler(opts)
+				}
+				type response struct {
+					ready  chan struct{}
+					rec    heldFleetResponse
+					cancel context.CancelFunc
+				}
+				poll := func(handler http.Handler) response {
+					ctx, cancel := context.WithCancel(t.Context())
+					resp := response{make(chan struct{}), heldFleetResponse{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}, cancel}
+					t.Cleanup(cancel)
+					req := fleetStateRequest(key, wake).WithContext(ctx)
+					go func() {
+						handler.ServeHTTP(resp.rec, req)
+						close(resp.ready)
+					}()
+					synctest.Wait()
+					return resp
+				}
+				first, second := poll(h), poll(peer)
+				if state := readFleetState(t, h, key, `{"requestId":"id","gatewayId":"gw","wakeCoachSlug":"bob"}`, 200); state["coachConnectedAt"] != float64(0) {
+					t.Errorf("wrong owner inherited a receipt: %v", state)
+				}
+				if tc.cancel == 1 {
+					first.cancel()
+				}
+				if tc.cancel == 2 {
+					second.cancel()
+				}
+				synctest.Wait()
+				for i, r := range []response{first, second} {
+					select {
+					case <-r.rec.writing:
+						if tc.cancel != i+1 {
+							t.Errorf("poll %d returned before the shared probe", i+1)
+						}
+					default:
+						if tc.cancel == i+1 {
+							t.Errorf("canceled poll %d still waiting", i+1)
+						}
+					}
+				}
+				close(release)
+				verify := func(r response, canceled bool) {
+					close(r.rec.deliver)
+					<-r.ready
+					want := when
+					if canceled || tc.disconnected {
+						want = 0
+					}
+					var s map[string]any
+					if r.rec.Code != 200 || json.Unmarshal(r.rec.Body.Bytes(), &s) != nil || s["coachConnectedAt"] != float64(want) {
+						t.Errorf("want Coach receipt %d, got %s", want, r.rec.Body)
+					}
+				}
+				if tc.waiterFirst {
+					verify(second, tc.cancel == 2)
+					verify(first, tc.cancel == 1)
+				} else {
+					verify(first, tc.cancel == 1)
+					verify(second, tc.cancel == 2)
+				}
+				if calls.Load() != 1 {
+					t.Errorf("made %d channel probes for overlapping Fleet polls", calls.Load())
+				}
+			})
+		})
+	}
 
 	// A stalled write may not acknowledge cancellation before the
 	// heartbeat deadline. Another probe should never pile up behind it.
