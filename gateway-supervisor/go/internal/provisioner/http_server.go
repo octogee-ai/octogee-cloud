@@ -2,6 +2,8 @@ package provisioner
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
@@ -325,16 +328,25 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 			"finishedImports":   finishedImports(opts.OpenClawDir, migrating),
 			"configuredBuilder": configured,
 		}
-		// Only Fleet knows the VM start time. Return the latest confirmed
-		// challenge send time so a delayed pre-suspend reply cannot grant readiness.
-		// Zero is explicit negative evidence. Omission means an older supervisor.
+		// Send the mount identity even on cheap polls without channels.status.
+		var mount string
+		var mountedAt int64
+		if l := opts.Lifecycle; l != nil && lookup("GATEWAY_RUNTIME_KIND") == "gce-vm" {
+			if len(users) == 1 && identity.IsValidUsername(users[0]) && l.IsConfiguredUser(users[0]) {
+				mount, mountedAt = coachMount(l, users[0])
+			}
+			resp["coachMount"] = mount
+		}
+		// Fleet checks the boot boundary. Here both the challenge and
+		// marker are timestamped by the same guest. Recheck after the RPC.
 		if slug, _ := body["wakeCoachSlug"].(string); slug != "" {
 			var connectedAt int64
 			scope, _ := body["wakeCoachScope"].(string)
-			if l := opts.Lifecycle; rtStatus == "ready" && l != nil && l.RPC != nil &&
-				lookup("GATEWAY_RUNTIME_KIND") == "gce-vm" && identity.IsValidUsername(slug) &&
-				len(scope) == 64 && l.IsConfiguredUser(slug) && len(users) == 1 && users[0] == slug {
-				connectedAt = l.wakeCoach.connectedAt(r.Context(), l.RPC, slug, scope)
+			if l := opts.Lifecycle; rtStatus == "ready" && mount != "" && users[0] == slug && len(scope) == 64 && l.RPC != nil {
+				connectedAt = l.wakeCoach.connectedAt(r.Context(), l.RPC, slug, scope+":"+mount)
+				if current, _ := coachMount(l, slug); current != mount || connectedAt <= mountedAt {
+					connectedAt = 0
+				}
 			}
 			resp["coachConfirmedAt"] = connectedAt
 		}
@@ -514,6 +526,24 @@ func mountInternalAuthStatusRoutes(mux *http.ServeMux, internalKey string, call 
 			route("POST "+base+"/submit", "submit")
 		}
 	}
+}
+
+// The mounted marker is atomically replaced at each mount. Bind the
+// receipt to the actual file and supervisor process so a remount between
+// polls or a supervisor restart cannot reuse a previous confirmation.
+var wakeProcess = sync.OnceValue(rand.Text)
+
+func coachMount(l *LifecycleService, slug string) (string, int64) {
+	fi, err := os.Lstat(filepath.Join(l.CustomersDir, slug, MountedMarkerFile))
+	if err != nil || !fi.Mode().IsRegular() {
+		return "", 0
+	}
+	stat, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return "", 0
+	}
+	key := fmt.Sprintf("%s:%s:%d:%d:%d", wakeProcess(), slug, stat.Dev, stat.Ino, fi.ModTime().UnixNano())
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(key))), fi.ModTime().UnixMilli()
 }
 
 // All HTTP handlers for a lifecycle share one live probe. A timed-out RPC

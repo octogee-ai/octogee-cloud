@@ -1,7 +1,9 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -35,6 +37,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 		}))
 	}
 	assign("u", slug)
+	mount := strings.Repeat("a", 64)
 	seen := make(chan [2]string, 2)
 	replies := make(chan any, 1)
 	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +52,9 @@ func TestPostgresWakeCoach(t *testing.T) {
 		seen <- [2]string{probe, scope}
 		result := map[string]any{"status": "ready", "customers": []string{slug}, "gatewayId": id}
 		at := <-replies
+		if at != nil || probe == "" {
+			result["coachMount"] = mount
+		}
 		if probe != "" && at != nil {
 			result["coachConfirmedAt"] = at
 		}
@@ -141,6 +147,8 @@ func TestPostgresWakeCoach(t *testing.T) {
 	}
 	tick(0, slug, float64(0))
 	tick(start-1, slug, float64(0))
+	tick(start+7000, slug, float64(0)) // Three seconds before suspension, guest ten seconds fast.
+	tick(start+15000, slug, float64(0))
 	tick(now.UnixMilli()+15001, slug, float64(0))
 	tick("invalid", slug, float64(0))
 	// The first poll samples a live Coach, then the second finds the
@@ -154,7 +162,8 @@ func TestPostgresWakeCoach(t *testing.T) {
 	for _, confirmationFirst := range []bool{true, false, true} {
 		confirm := snapshot()
 		positive := legacy
-		positive.CoachConfirmedAt = &start
+		positive.CoachConfirmedAt = new(start + 15001)
+		positive.CoachMount = mount
 		lost := snapshot()
 		if confirmationFirst {
 			check(confirm.WriteHeartbeat(ctx, id, positive))
@@ -168,9 +177,57 @@ func TestPostgresWakeCoach(t *testing.T) {
 			t.Errorf("unconfirmed overlap retained readiness (confirmationFirst=%v)", confirmationFirst)
 		}
 	}
-	tick(start, slug, float64(start))
+	tick(start+15001, slug, float64(start))
 	reject("unmount from before first mount", slow, unmounted)
 	tick(nil, "", float64(start))
+
+	// Fleet misses both transitions. The slug, boot and owner did not
+	// change. A cheap poll must revoke the old mount on identity alone.
+	mount = strings.Repeat("b", 64)
+	tick(nil, "", float64(0))
+	tick(0, slug, float64(0))
+	tick(start+16000, slug, float64(start))
+	tick(nil, "", float64(start))
+
+	// A competing transaction can release its lock without changing the
+	// registry. Losing an unmount would let an older ready poll win.
+	for _, table := range []string{"gateways", "gateway_assignments"} {
+		lost, late := snapshot(), snapshot()
+		holder, err := db.Pool().Begin(ctx)
+		check(err)
+		defer holder.Rollback(ctx)
+		_, err = holder.Exec(ctx, "SELECT 1 FROM "+db.Schema()+"."+table+" WHERE gateway_id=$1 FOR UPDATE", id)
+		check(err)
+		tryUnmount := func(ctx context.Context) <-chan error {
+			before := db.Pool().Stat()
+			result := make(chan error, 1)
+			go func() { result <- lost.WriteHeartbeat(ctx, id, unmounted) }()
+			// Wait for an actual transaction to release its connection while
+			// the lock is held. No other worker uses this fixture pool.
+			waitForCondition(t, 4*time.Second, func() bool {
+				now := db.Pool().Stat()
+				return now.AcquireCount() > before.AcquireCount() && now.AcquiredConns() == before.AcquiredConns()
+			}, "unmount did not release locks between attempts")
+			return result
+		}
+		blocked, cancel := context.WithCancel(ctx)
+		cancelled := tryUnmount(blocked)
+		cancel()
+		if err := <-cancelled; !errors.Is(err, context.Canceled) {
+			t.Errorf("cancelled unmount returned %v", err)
+		}
+		retry := tryUnmount(ctx)
+		check(holder.Rollback(ctx))
+		check(<-retry)
+		stale := legacy
+		stale.CoachMount = mount
+		stale.Version = "stale"
+		check(late.WriteHeartbeat(ctx, id, stale))
+		if live := current(); live.Heartbeat["coachReadyForBoot"] != float64(0) || len(live.Heartbeat["mountedCustomers"].([]any)) != 0 {
+			t.Fatalf("lost unmount after competing %s lock rolled back", table)
+		}
+		tick(start+16000, slug, float64(start))
+	}
 	// Two polls saw the same confirmed boot. An unmount must revoke the
 	// receipt in either completion order, even across a version refresh.
 	for _, refreshFirst := range []bool{false, true} {
@@ -179,7 +236,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 		check(err)
 		refresh := func() {
 			check(overlap.WriteHeartbeat(ctx, id, heartbeat.GatewayHeartbeatRecord{
-				Status: "ready", MountedCustomers: []string{slug}, HasAssignment: true, Version: "refreshed"}))
+				Status: "ready", MountedCustomers: []string{slug}, HasAssignment: true, CoachMount: mount, Version: "refreshed"}))
 		}
 		if refreshFirst {
 			refresh()
@@ -196,14 +253,14 @@ func TestPostgresWakeCoach(t *testing.T) {
 		if refreshFirst && live.Heartbeat["version"] != "refreshed" {
 			t.Error("unmount replay overwrote newer runtime version")
 		}
-		tick(start, slug, float64(start))
+		tick(start+15001, slug, float64(start))
 	}
 	// A real remount after the first unmount starts a new confirmation,
 	// even when boot, assignment and connection timestamp are identical.
 	delayed := snapshot()
 	check(snapshot().WriteHeartbeat(ctx, id, unmounted))
 	slow = snapshot()
-	tick(start, slug, float64(start))
+	tick(start+15001, slug, float64(start))
 	timeout := legacy
 	timeout.CoachConfirmedAt = new(int64)
 	reject("delayed Coach timeout", slow, timeout)
@@ -213,7 +270,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 	reboot(start + 1)
 	reject("pre-reboot unmount", oldBoot, unmounted)
 	tick(start, slug, float64(0))
-	tick(start+1, slug, float64(start+1))
+	tick(start+16000, slug, float64(start+1))
 	// Simulate a delayed report from the old assignment arriving after
 	// cutover on a running VM. A newer epoch must probe again.
 	former := snapshot()
@@ -224,7 +281,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 	if oldScope == lastScope {
 		t.Error("new assignment joined previous probe scope")
 	}
-	tick(start+1, slug, float64(start+1))
+	tick(start+16000, slug, float64(start+1))
 	former = snapshot()
 	// A return removes the owner. The empty VM must never wait on Coach.
 	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "wake.return"}, func(tx *platformstate.Store) error {
@@ -246,10 +303,10 @@ func TestPostgresWakeCoach(t *testing.T) {
 		"ownerUid": "v", "builderSlug": "bob", "replicas": 1}}, nil))
 	reject("vacant", vacant, heartbeat.GatewayHeartbeatRecord{Status: "ready"})
 	reject("conflicting owner", conflict, legacy)
-	connected := start + 1
+	connected := start + 16000
 	check(snapshot().WriteHeartbeat(ctx, id, heartbeat.GatewayHeartbeatRecord{
-		Status: "ready", HasAssignment: true, MountedCustomers: []string{"bob"}, CoachConfirmedAt: &connected}))
-	if live := current(); !live.WakeOwnerMatches() || live.Heartbeat["coachReadyForBoot"] != float64(connected) {
+		Status: "ready", HasAssignment: true, MountedCustomers: []string{"bob"}, CoachConfirmedAt: &connected, CoachMount: mount}))
+	if live := current(); !live.WakeOwnerMatches() || live.Heartbeat["coachReadyForBoot"] != float64(start+1) {
 		t.Fatal("replacement owner was not confirmed")
 	}
 	reject("old owner unmount after new confirmation", former, unmounted)

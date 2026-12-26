@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"reflect"
+	"time"
 )
 
 type FleetRegistryRecord struct {
@@ -336,7 +337,14 @@ func (r *FleetRegistryRepo) lockWakeTarget(ctx context.Context, id string) (bool
 func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryRecord, report map[string]any) (bool, error) {
 	var written bool
 	id := observed.GatewayID
-	err := s.Transaction(ctx, TransactionOptions{Label: "fleetRegistry.wakeHeartbeat", readCommitted: true}, func(tx *Store) error {
+	mounted, ok := report["mountedCustomers"].([]any)
+	unmounted := ok && len(mounted) == 0 && report["coachReadyForBoot"] == float64(0)
+	if _, bounded := ctx.Deadline(); unmounted && !bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultRetryBudget)
+		defer cancel()
+	}
+	write := func(tx *Store) error {
 		written = false
 		r := tx.FleetRegistry
 		if locked, err := r.lockWakeTarget(ctx, id); err != nil || !locked {
@@ -352,8 +360,6 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 			}
 		}
 		generation := observed.WakeGeneration()
-		mounted, ok := report["mountedCustomers"].([]any)
-		unmounted := ok && len(mounted) == 0 && report["coachReadyForBoot"] == float64(0)
 		if !reflect.DeepEqual(live.Heartbeat, observed.Heartbeat) {
 			if !unmounted || generation == "" || generation != live.WakeGeneration() ||
 				!live.WakeOwnerMatches() || !live.WakeReceiptCurrent() {
@@ -371,11 +377,24 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 		h["coachGeneration"] = generation
 		written = true
 		return r.writeHeartbeat(ctx, id, h)
-	})
-	if SQLState(err) == sqlStateLockNotAvailable {
-		return false, nil // A competing migration owns the row. Retry next poll.
 	}
-	return written && err == nil, err
+	opts := TransactionOptions{Label: "fleetRegistry.wakeHeartbeat", readCommitted: true}
+	for attempt := 1; ; attempt++ {
+		err := s.Transaction(ctx, opts, write)
+		if SQLState(err) != sqlStateLockNotAvailable {
+			return written && err == nil, err
+		}
+		if !unmounted {
+			return false, nil
+		}
+		// An unmount may be observable for only one poll. Release every
+		// lock before retrying with the original boot and mount fences.
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(contentionBackoff(s.retry, attempt)):
+		}
+	}
 }
 
 func (r *FleetRegistryRepo) Delete(ctx context.Context, gatewayID string) error {

@@ -488,7 +488,7 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 	}{
 		{nil, 120001, false},
 		{json.Number("119999"), 164999, false},
-		{json.Number("120000"), 120001, true},
+		{json.Number("120000"), 120001, false},
 		{120000.5, 120001, false},
 		{json.Number("119999"), 165000, false},
 		{json.Number("119999"), 720000, false},
@@ -498,7 +498,8 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 		{json.Number("735000"), 720000, true},
 		{json.Number("735001"), 720000, false},
 		{json.Number("119999"), 120001, false},
-		{json.Number("120001"), 720000, true},
+		{json.Number("135000"), 720000, false},
+		{json.Number("135001"), 720000, true},
 	} {
 		account["lastConnectedAt"] = tt.connected
 		if got := channelAgentReadyAt(scope, snap, tt.now); got != tt.want {
@@ -512,21 +513,24 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 		login, activity any
 		want            bool
 	}{
-		{119999, json.Number("120000"), true},
+		// Sent three seconds before suspension by a guest ten seconds fast.
+		{119999, 127000, false},
+		{119999, json.Number("135000"), false},
+		{119999, json.Number("135001"), true},
 		{119999, 119999, false},
 		{119999, 735000, true},
 		{119999, 735001, false},
 		{119999, 120000.5, false},
-		{nil, 120001, false},
-		{0, 120001, false},
-		{119999.5, 120001, false},
-		{735001, 120001, false},
-		{120001, 735001, false},
-		{120001, json.Number("9007199254740992"), false},
-		{120001, 119999, true},
-		{120001, 120000.5, true},
-		{120001, "ignored", true},
-		{119999, "120001", false},
+		{nil, 135001, false},
+		{0, 135001, false},
+		{119999.5, 135001, false},
+		{735001, 135001, false},
+		{135001, 735001, false},
+		{135001, json.Number("9007199254740992"), false},
+		{135001, 119999, true},
+		{135001, 120000.5, true},
+		{135001, "ignored", true},
+		{119999, "135001", false},
 	} {
 		account["lastConnectedAt"], account["lastTransportActivityAt"] = tt.login, tt.activity
 		if got := channelAgentReadyAt(scope, snap, now); got != tt.want {
@@ -534,12 +538,12 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 		}
 	}
 	account["lastConnectedAt"] = 119999
-	other := map[string]any{"accountId": "bob-coach", "running": true, "connected": true, "lifecycle": "ready", "lastConnectedAt": 119999, "lastTransportActivityAt": 120001}
+	other := map[string]any{"accountId": "bob-coach", "running": true, "connected": true, "lifecycle": "ready", "lastConnectedAt": 119999, "lastTransportActivityAt": 135001}
 	accounts["mattermost"] = []any{other, account}
 	if channelAgentReadyAt(scope, snap, now) {
 		t.Fatal("borrowed transport proof from another account")
 	}
-	account["lastTransportActivityAt"] = 120001
+	account["lastTransportActivityAt"] = 135001
 	if !channelAgentReadyAt(scope, snap, now) {
 		t.Fatal("current account's post-resume liveness was ignored")
 	}
@@ -557,7 +561,7 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 		account[key] = previous
 	}
 	// OpenClaw reports connected on WebSocket open, before authentication.
-	account["lastConnectedAt"] = json.Number("120001")
+	account["lastConnectedAt"] = json.Number("135001")
 	account["lifecycle"] = "starting"
 	if ChannelAgentReady(scope, snap) {
 		t.Fatal("unauthenticated socket reported ready")

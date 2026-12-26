@@ -127,6 +127,7 @@ func TestFleetStateWakeCoach(t *testing.T) {
 		t.Errorf("unmounted workspace: %v", state)
 	}
 	mountFixtureWorkspace(t, l, "alice")
+	when = time.Now().UnixMilli() + 5 // after the mounted marker
 	for _, c := range []struct {
 		body string
 		key  ed25519.PrivateKey
@@ -348,6 +349,27 @@ func TestFleetStateWakeCoach(t *testing.T) {
 			}
 		})
 	})
+
+	ordinary := `{"requestId":"id","gatewayId":"gw"}`
+	before := readFleetState(t, h, key, ordinary, 200)["coachMount"]
+	if before == nil || before == "" || before != readFleetState(t, h, key, ordinary, 200)["coachMount"] {
+		t.Fatal("missing or unstable mount identity")
+	}
+	l.RPC = wakeStatusRPC{status: func(context.Context) (any, error) {
+		if err := WriteMountedMarker(l.CustomersDir, "alice"); err != nil {
+			return nil, err
+		}
+		return snapshot, nil
+	}}
+	check(t, 0)
+	if after := readFleetState(t, h, key, ordinary, 200)["coachMount"]; after == before || after == "" || after == nil {
+		t.Fatal("reused identity across remount")
+	}
+	l.RPC = wakeStatusRPC{status: func(context.Context) (any, error) { return snapshot, nil }}
+	check(t, 0) // Same channel, but its last challenge predates the new mount.
+	fresh := time.Now().UnixMilli() + 1
+	coach["lastTransportActivityAt"] = fresh
+	check(t, fresh)
 
 	// A stalled write may not acknowledge cancellation before the
 	// heartbeat deadline. Another probe should never pile up behind it.

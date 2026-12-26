@@ -31,6 +31,7 @@ func recordWakeCoach(report map[string]any, rt platformstate.FleetRegistryRecord
 	// A different owner arriving before the next tick must not inherit either.
 	report[field] = nil
 	report["coachAssignment"] = ""
+	report["coachMount"] = ""
 	if !rec.HasAssignment || !rt.HasWakeOwner() || slug == "" {
 		return
 	}
@@ -41,15 +42,27 @@ func recordWakeCoach(report map[string]any, rt platformstate.FleetRegistryRecord
 		report[field] = float64(0)
 		return
 	}
+	report["coachMount"] = rec.CoachMount
 	if wakeCoachSlug(rt) == "" {
-		report[field] = rt.Heartbeat[field]
+		// A fast unmount/remount can occur entirely between two polls.
+		// Require the next poll to probe if this response changed mounts.
+		report[field] = float64(0)
+		if len(rec.CoachMount) == 64 && rec.CoachMount == rt.Heartbeat["coachMount"] {
+			report[field] = rt.Heartbeat[field]
+		}
 		return
 	}
-	if rec.CoachConfirmedAt == nil {
+	if rec.CoachConfirmedAt == nil && rec.CoachMount == "" {
 		return // Legacy guest, scoped to this assignment and boot.
 	}
 	report[field] = float64(0)
-	if at := *rec.CoachConfirmedAt; at >= boot && at <= now+15000 {
+	if rec.CoachConfirmedAt == nil || len(rec.CoachMount) != 64 {
+		return
+	}
+	// As in Edge, a guest up to 15 seconds fast may report a buffered
+	// pre-suspend challenge with a timestamp after the boot boundary.
+	const skew = 15_000
+	if at := *rec.CoachConfirmedAt; at > skew && at-skew > boot && at <= now+skew {
 		report[field] = float64(boot)
 	}
 }

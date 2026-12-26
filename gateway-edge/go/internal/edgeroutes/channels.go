@@ -20,7 +20,8 @@ import (
 
 const maxModelRefLength = 128
 
-// Match Fleet's upper bound for clock skew. Never relax the wake boundary.
+// Apply Fleet's skew bound to both ends. A fast guest can otherwise
+// timestamp a pre-suspend challenge after the VM start time.
 const maxChannelClockSkewMs = 15_000
 
 var validModelRefRe = regexp.MustCompile(`(?i)^[a-z0-9][a-z0-9._:-]*(/[a-z0-9][a-z0-9._:-]*){1,2}$`)
@@ -205,7 +206,7 @@ func channelAgentReadyAt(scope ChannelReadinessScope, snap ReadinessSnapshot, no
 	// its matching reply. A buffered pre-suspend reply cannot prove liveness.
 	login := wholeMillis(account["lastConnectedAt"])
 	proof := max(login, wholeMillis(account["lastTransportActivityAt"]))
-	return login > 0 && proof >= float64(scope.VMStartedAt) && proof <= float64(now+maxChannelClockSkewMs)
+	return login > 0 && proof-maxChannelClockSkewMs > float64(scope.VMStartedAt) && proof <= float64(now+maxChannelClockSkewMs)
 }
 
 func selectedProviders(scope ChannelReadinessScope, snap ReadinessSnapshot, model, fallbacks any) []string {
