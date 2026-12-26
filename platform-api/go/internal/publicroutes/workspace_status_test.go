@@ -110,4 +110,13 @@ func TestWorkspaceBadgeAfterFleetRollback(t *testing.T) {
 	if got := workspaceRuntimeStatus(reg, "vm", 4100); got != "ready" {
 		t.Fatalf("stale receipt survived writer rollback: %s", got)
 	}
+	// After another resume, the legacy writer still has to report this boot.
+	reg.VM["startedAt"] = int64(5000)
+	if got := workspaceRuntimeStatus(reg, "vm", 5100); got != "booting" {
+		t.Fatalf("rollback accepted a heartbeat from the previous boot: %s", got)
+	}
+	reg.Heartbeat["lastHeartbeatAt"] = int64(5050)
+	if got := workspaceRuntimeStatus(reg, "vm", 5100); got != "ready" {
+		t.Fatalf("fresh legacy heartbeat did not restore readiness: %s", got)
+	}
 }

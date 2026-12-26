@@ -657,14 +657,14 @@ func workspaceRuntimeStatus(reg *platformstate.FleetRegistryRecord, id string, n
 		if at <= 0 || at > now+5000 || now-at > 180000 {
 			return "unreachable"
 		}
-		// Mirror the Fleet wake gate on the workspace badge. A running
-		// supervisor alone does not establish current-boot chat readiness.
-		if status == "ready" && reg.Runtime != nil && *reg.Runtime == "gce-vm" && reg.WakeAssignment != "" && reg.WakeReceiptCurrent() {
+		// Match Fleet even after controller rollback. A legacy writer can
+		// omit Coach proof, but must still report the current VM boot.
+		if status == "ready" && reg.Runtime != nil && *reg.Runtime == "gce-vm" {
 			boot := controlMillis(reg.VM["startedAt"])
-			if !reg.WakeOwnerMatches() || reg.VM["status"] != "RUNNING" || boot <= 0 || at < boot {
+			if reg.VM["status"] != "RUNNING" || boot <= 0 || at < boot {
 				return "booting"
 			}
-			if raw := reg.Heartbeat["coachReadyForBoot"]; raw != nil && controlMillis(raw) != boot {
+			if reg.WakeGateActive() && (!reg.WakeOwnerMatches() || controlMillis(reg.Heartbeat["coachReadyForBoot"]) != boot) {
 				return "booting"
 			}
 		}
