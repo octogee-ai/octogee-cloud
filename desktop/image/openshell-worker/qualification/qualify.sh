@@ -56,6 +56,8 @@ if (( $# )); then
     venv/bin/python -I -m pip download --only-binary=:all: --no-deps --require-hashes \
       --disable-pip-version-check -r "$src/../runtime-requirements.txt"
     python3 -IBS "$src/../package_runtime.py" . runtime
+    python3 -IBS "$src/../package_runtime.py" . rebuilt
+    venv/bin/python -IB "$src/../release_kit.py" compare runtime rebuilt
     cp "$src/../rollback.py" .
     python3 -IBS -c 'import sys; sys.path.insert(0, "runtime"); import grpc, openshell_pb2, workspace_driver'
   fi
