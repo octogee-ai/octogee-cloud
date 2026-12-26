@@ -30,6 +30,10 @@ const stagedHeader = "openshell-pending-v1\n"
 // silently treating its reservation time as a confirmed dispatch clock.
 const intentHeader = "openshell-intent-v1\n"
 
+// Readers that do not understand withdrawal generations must not
+// accept a stale direct callback after a same-boot restart.
+const withdrawalHeader = "openshell-withdrawal-v1\n"
+
 type ownerRecord struct {
 	Change  Confirmation
 	Binding pool.Placement
@@ -47,11 +51,12 @@ type ownerHead struct {
 	Count        int64
 	// Offset is committed before the first Witness returns, even when
 	// no confirmation or placement has been committed yet.
-	Offset  int64 `json:"offset,omitempty"`
-	Digest  [32]byte
-	Last    ownerRecord
-	Pending []Confirmation `json:"pending,omitempty"`
-	intent  bool           // encoded by intentHeader, applies only to the last pending entry
+	Offset     int64  `json:"offset,omitempty"`
+	Withdrawal uint64 `json:"withdrawal,omitempty"` // only for Count+len(Pending)+1
+	Digest     [32]byte
+	Last       ownerRecord
+	Pending    []Confirmation `json:"pending,omitempty"`
+	intent     bool           // encoded by intentHeader, applies only to the last pending entry
 }
 
 func (o *Owner) recover(ctx context.Context) error {
@@ -87,11 +92,13 @@ func (o *Owner) recover(ctx context.Context) error {
 		}
 	} else {
 		body, err := loadPrivate(o.root, ledgerHead)
+		body, withdrawn := bytes.CutPrefix(body, []byte(withdrawalHeader))
 		body, staged := bytes.CutPrefix(body, []byte(stagedHeader))
 		if !staged {
 			body, o.head.intent = bytes.CutPrefix(body, []byte(intentHeader))
 		}
-		if err != nil || json.Unmarshal(body, &o.head) != nil || (staged || o.head.intent) != (len(o.head.Pending) > 0) ||
+		if err != nil || json.Unmarshal(body, &o.head) != nil || withdrawn != (o.head.Withdrawal != 0) || withdrawn && o.head.intent ||
+			(staged || o.head.intent) != (len(o.head.Pending) > 0) ||
 			o.head.intent && !isOpening(o.head.Pending[len(o.head.Pending)-1].Kind) ||
 			o.head.Worker != o.cfg.WorkerID || o.head.Boot != o.cfg.BootID || o.head.Count < 0 || o.head.Count > maxRecords {
 			return errStorage
@@ -102,6 +109,7 @@ func (o *Owner) recover(ctx context.Context) error {
 	}
 	// Older heads have no stored offset. For a nonempty log the
 	// first record still establishes it and all others must agree.
+	o.syncWithdrawal(o.head)
 	o.state.offset = o.head.Offset
 	mode := os.O_RDWR | syscall.O_NOFOLLOW
 	if o.head.Count == 0 {
@@ -176,9 +184,13 @@ func (o *Owner) publish(h ownerHead) error {
 	} else if len(h.Pending) > 0 {
 		b = append([]byte(stagedHeader), b...)
 	}
+	if h.Withdrawal != 0 {
+		b = append([]byte(withdrawalHeader), b...)
+	}
 	if err != nil || len(b) > maxBody || writePrivate(o.root, o.lock, ledgerScratch, ledgerHead, b) != nil {
 		return errStorage
 	}
+	o.syncWithdrawal(h)
 	o.dispatchDirty = false
 	return nil
 }
@@ -205,6 +217,8 @@ func (o *Owner) append(r ownerRecord) error {
 	}
 	if len(next.Pending) > 0 {
 		next.Pending = next.Pending[1:]
+	} else {
+		next.Withdrawal = 0
 	}
 	next.Count++
 	next.Last = r

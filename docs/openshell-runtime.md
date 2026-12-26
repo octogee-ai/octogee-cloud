@@ -26,6 +26,10 @@ Use the [meter directory and UID rules](openshell-meter.md#trusted-linux-observe
 
 ## Handle an interruption
 
+The worker checkpoints both stop observations together before either can be confirmed. A historical fence blocks later admissions even if the admission reader still returns active. If the fence predates an accepted start by more than the controller's two-second clock allowance, the worker stops admitting work and leaves the observations unconfirmed for reconciliation. Within that allowance, the collector still applies the actual cutoff.
+
+After a refused reservation the owner retains a withdrawal generation for that ordinal. Old direct observations cannot occupy it after a restart. Retain the current reader for recovery. Older readers cannot interpret checkpoints with a withdrawal marker or pending dispatch.
+
 The final admission runs after the provisional session record is synced. A definite refusal restores the prior checkpoint before another job can write. Only the owner can do this during that dispatch. A crash in this window leaves ambiguous evidence for reconciliation. Keep admission fast. The ordered writer allows up to ten seconds for the provider and lease checks. Other jobs capture their stop timestamps immediately and wait in order for persistence. If a stop arrives during session admission, the writer withdraws the reservation, processes earlier stops and repeats admission before dispatch. A crash before that write requires independent reconciliation.
 
 The owner syncs a provisional reservation before admission. It samples the session clock after the checks and hands off without another blocking write. The next confirmation, staging write or clean close persists the effective timestamp. A crash before that write leaves a provisional tail that cannot become a confirmed observation. Up to 96 observations and 480 KiB of pending JSON can wait for confirmation. Budget for the full boot log and both journals too. Stop before consuming the 100,000-record boot limit. A pending head requires a staging-aware reader. A confirmed prefix remains replayable even when the next observation is unresolved.

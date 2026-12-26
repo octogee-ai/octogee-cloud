@@ -37,6 +37,8 @@ type Confirmation struct {
 	// Keep the intended path separate from the optional identifier. A
 	// missing identifier must never convert a reservation to direct use.
 	RequiresStage bool `json:"requiresStage,omitempty"`
+	// A withdrawal invalidates existing direct witnesses at its ordinal.
+	Withdrawal uint64 `json:"withdrawal,omitempty"`
 }
 
 // LifecycleOwner runs in the same trusted process. Confirmation reads a

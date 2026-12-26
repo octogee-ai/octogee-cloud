@@ -60,7 +60,7 @@ func (o *Owner) CaptureForStage(a Confirmation) (func(int64) (Confirmation, erro
 func (o *Owner) Stage(a Confirmation) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.stage(a, false)
+	return o.stage(false, a)
 }
 
 // StageDispatch reserves a new workload or session on disk before the
@@ -76,23 +76,14 @@ func (o *Owner) StageDispatch(a Confirmation, check func() error, accept func(Co
 		return nil, errInvalid
 	}
 	before := o.head
-	if err := o.stage(a, true); err != nil {
+	if err := o.stage(true, a); err != nil {
 		// No intent was written. A previously observed fence or exhausted
 		// start budget refuses only this submission. Invalidate its stamp
 		// just as for a refusal during the subsequent live check.
 		if err == pool.ErrStale || err == ErrFull {
-			delete(o.issued, a.Sequence)
-			if len(before.Pending) == 0 {
-				o.dispatchEpoch++
-			}
-			return err, nil
+			return o.withdraw(before, err)
 		}
 		return nil, err
-	}
-	// A lookup can only be in flight for the first uncommitted ordinal.
-	// Do not invalidate it when reserving or withdrawing a later tail.
-	if len(before.Pending) == 0 {
-		o.dispatchEpoch++
 	}
 	rejection = check()
 	if rejection == nil {
@@ -104,37 +95,91 @@ func (o *Owner) StageDispatch(a Confirmation, check func() error, accept func(Co
 		rejection = accept(a)
 	}
 	if rejection != nil {
-		if restore := o.publish(before); restore != nil {
-			return nil, o.stop(restore)
-		}
-		o.head = before
-	} else {
-		// Dispatch cannot begin until we return. Never put a synchronous
-		// write between its clock sample and handoff. The next stage,
-		// confirmation or clean close publishes the effective timestamp.
-		// Until then recovery sees an unpromotable intent on disk.
-		o.head.Pending[len(o.head.Pending)-1] = a
-		o.head.intent = false
-		o.dispatchDirty = true
+		return o.withdraw(before, rejection)
 	}
-	return rejection, nil
+	// Dispatch cannot begin until we return. Never put a synchronous
+	// write between its clock sample and handoff. The next stage,
+	// confirmation or clean close publishes the effective timestamp.
+	// Until then recovery sees an unpromotable intent on disk.
+	o.head.Pending[len(o.head.Pending)-1] = a
+	o.head.intent = false
+	o.dispatchDirty = true
+	return nil, nil
 }
 
-func (o *Owner) stage(a Confirmation, intent bool) error {
+// A rejected reservation always owns the ordinal immediately following
+// the retained prefix. One durable generation suffices until a new fact
+// replaces that ordinal, even if earlier pending records are confirmed.
+func (o *Owner) withdraw(before ownerHead, reason error) (error, error) {
+	before.Withdrawal++
+	if before.Withdrawal == 0 {
+		return nil, o.stop(errStorage)
+	}
+	if err := o.publish(before); err != nil {
+		return nil, o.stop(err)
+	}
+	o.head = before
+	delete(o.issued, before.Count+int64(len(before.Pending))+1)
+	return reason, nil
+}
+
+// StageStops retains a completed session and its enclosing workload in a
+// single checkpoint. Confirmation can only see the pair after both stops
+// are durable. A retry may overlap pending or already committed evidence.
+func (o *Owner) StageStops(session, workload Confirmation) error {
+	if session.Kind != usage.SessionStop || workload.Kind != usage.WorkloadStop ||
+		workload.Sequence != session.Sequence+1 || session.PlacementID != workload.PlacementID ||
+		session.WorkloadID != workload.WorkloadID || session.WorkerID != workload.WorkerID ||
+		session.BootID != workload.BootID || session.Epoch != workload.Epoch ||
+		session.Realm != workload.Realm || session.WorkspaceID != workload.WorkspaceID {
+		return errInvalid
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.stage(false, session, workload)
+}
+
+func (o *Owner) stage(intent bool, changes ...Confirmation) error {
 	if o.err != nil {
 		return o.err
 	}
-	if o.head.intent || o.history == nil || a.Sequence <= 0 {
+	if o.head.intent || o.history == nil || len(changes) == 0 {
 		return errInvalid
 	}
-	if a.Sequence <= o.head.Count {
-		return o.replay(a)
-	}
-	index := a.Sequence - o.head.Count - 1
-	if index < int64(len(o.head.Pending)) {
-		if o.head.Pending[index] != a {
+	next := o.head
+	for _, a := range changes {
+		if a.Sequence <= 0 {
 			return errInvalid
 		}
+		if a.Sequence <= next.Count {
+			if err := o.replay(a); err != nil {
+				return err
+			}
+			continue
+		}
+		index := a.Sequence - next.Count - 1
+		if index < int64(len(next.Pending)) {
+			if next.Pending[index] != a {
+				return errInvalid
+			}
+			continue
+		}
+		if index != int64(len(next.Pending)) || o.issued[a.Sequence] != a {
+			return errInvalid
+		}
+		if index >= maxPending {
+			return ErrFull
+		}
+		if isOpening(a.Kind) && o.state.placements[identity(a.PlacementID)].fenced {
+			if intent {
+				return pool.ErrStale
+			}
+			return errInvalid
+		}
+		next.Pending = append(next.Pending, a)
+	}
+	added := next.Pending[len(o.head.Pending):]
+	if len(added) == 0 {
 		// The accepted timestamp can still be in memory while the disk
 		// holds only a provisional intent. Stage promises durability.
 		if o.dispatchDirty {
@@ -144,36 +189,19 @@ func (o *Owner) stage(a Confirmation, intent bool) error {
 		}
 		return nil
 	}
-	if index != int64(len(o.head.Pending)) {
-		return errInvalid
-	}
-	if index >= maxPending {
-		return ErrFull
-	}
-	// A fence discovered while committing an earlier stop must block
-	// new starts, but preserve already-staged evidence for inspection.
-	// Confirmation always checks the authoritative placement again.
-	if o.issued[a.Sequence] != a {
-		return errInvalid
-	}
-	if isOpening(a.Kind) && o.state.placements[identity(a.PlacementID)].fenced {
-		if intent {
-			return pool.ErrStale
-		}
-		return errInvalid
-	}
-	next := o.head
+	next.Withdrawal = 0
 	next.intent = intent
 	next.Offset = o.state.offset
-	next.Pending = append(next.Pending, a)
-	if err := o.validatePending(next.Pending, a.MonotonicMS); err != nil {
+	if err := o.validatePending(next.Pending, added[len(added)-1].MonotonicMS); err != nil {
 		return err
 	}
 	if err := o.publish(next); err != nil {
 		return o.stop(err)
 	}
 	o.head = next
-	delete(o.issued, a.Sequence)
+	for _, a := range added {
+		delete(o.issued, a.Sequence)
+	}
 	return nil
 }
 

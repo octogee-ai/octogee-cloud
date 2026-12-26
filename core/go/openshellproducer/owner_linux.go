@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -36,11 +37,26 @@ type Owner struct {
 	notify        chan struct{}
 	err           error
 	head          ownerHead
-	dispatchEpoch uint64 // reservations of the first uncommitted ordinal
-	dispatchDirty bool   // accepted dispatch awaiting the next atomic checkpoint
+	withdrawal    atomic.Pointer[withdrawalStamp]
+	dispatchDirty bool // accepted dispatch awaiting the next atomic checkpoint
 	index         []recordIndex
 	issued        map[int64]Confirmation
 	state         activityState
+}
+
+// Direct observations sample before taking the admission mutex. Bind the
+// generation to its ordinal so it cannot carry over to a later withdrawal.
+type withdrawalStamp struct {
+	ordinal    int64
+	generation uint64
+}
+
+func (o *Owner) syncWithdrawal(h ownerHead) {
+	if h.Withdrawal == 0 {
+		o.withdrawal.Store(nil)
+		return
+	}
+	o.withdrawal.Store(&withdrawalStamp{h.Count + int64(len(h.Pending)) + 1, h.Withdrawal})
 }
 
 var _ LifecycleOwner = (*Owner)(nil)
@@ -155,6 +171,10 @@ func (o *Owner) WitnessForStage(a Confirmation) (Confirmation, error) {
 }
 
 func (o *Owner) witness(a Confirmation, stage bool) (Confirmation, error) {
+	a.Withdrawal = 0
+	if w := o.withdrawal.Load(); w != nil && w.ordinal == a.Sequence {
+		a.Withdrawal = w.generation
+	}
 	elapsed, offset, err := clockReader(linuxClock).sample()
 	if err != nil {
 		return Confirmation{}, err
@@ -169,6 +189,11 @@ func (o *Owner) witnessAt(a Confirmation, stage bool, elapsed, offset int64) (Co
 		return Confirmation{}, o.err
 	}
 	if o.head.intent || o.history == nil || a.BootID != o.cfg.BootID || a.WorkerID != o.cfg.WorkerID || a.Sequence <= o.head.Count+int64(len(o.head.Pending)) || a.Sequence > maxRecords || a.UnixMS != 0 || a.MonotonicMS != 0 || !activity(a.Kind) {
+		return Confirmation{}, errInvalid
+	}
+	if stage || a.Sequence != o.head.Count+int64(len(o.head.Pending))+1 {
+		a.Withdrawal = 0
+	} else if a.Withdrawal != o.head.Withdrawal {
 		return Confirmation{}, errInvalid
 	}
 	if stage {
@@ -217,7 +242,7 @@ func (o *Owner) witnessAt(a Confirmation, stage bool, elapsed, offset int64) (Co
 func (o *Owner) accepts(a Confirmation) bool {
 	if len(o.head.Pending) == 0 {
 		_, reserved := o.issued[a.Sequence]
-		return !reserved && !a.RequiresStage && a.StageID == ""
+		return !reserved && !a.RequiresStage && a.StageID == "" && a.Withdrawal == o.head.Withdrawal
 	}
 	return o.head.Pending[0] == a && (!o.head.intent || len(o.head.Pending) > 1)
 }
@@ -240,7 +265,6 @@ func (o *Owner) Confirm(ctx context.Context, a Confirmation) error {
 		o.mu.Unlock()
 		return errInvalid
 	}
-	epoch := o.dispatchEpoch
 	o.mu.Unlock()
 
 	p, err := o.history.Placement(ctx, a.PlacementID, a.Epoch, a.Sequence)
@@ -260,11 +284,6 @@ func (o *Owner) Confirm(ctx context.Context, a Confirmation) error {
 	}
 	if o.err != nil || a.Sequence != o.head.Count+1 {
 		return o.replay(a)
-	}
-	// An empty queue before and after the lookup is insufficient proof:
-	// a dispatch may have reserved and then withdrawn this same ordinal.
-	if epoch != o.dispatchEpoch {
-		return errInvalid
 	}
 	elapsed, offset, err := clockReader(linuxClock).sample()
 	if err != nil {

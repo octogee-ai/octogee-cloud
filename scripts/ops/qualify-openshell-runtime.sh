@@ -8,13 +8,53 @@ image=${1:?expected a local Postgres Alpine image pinned by digest}
   echo "Expected a PostgreSQL image pinned by digest" >&2
   exit 2
 }
-arch=$(docker image inspect --format '{{.Architecture}}' "$image")
 work=$(mktemp -d)
+client=''
+cleaning=0
 container=''
 label=''
 owner=''
 collector=''
 credential=''
+# Defer signals only across fork and PID registration. Even a process
+# waiting to open a FIFO must be reachable from the EXIT trap.
+defer_signals() {
+  interrupted=0
+  trap 'interrupted=130' INT
+  trap 'interrupted=143' TERM
+}
+resume_signals() {
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if (( interrupted )); then exit "$interrupted"; fi
+}
+stop_client() {
+  kill -KILL "$1" 2>/dev/null || :
+  wait "$1" 2>/dev/null || :
+}
+# A foreground Docker command defers Bash traps until the client exits.
+# Run each setup/cleanup call as a tracked child of this shell, never in
+# command substitution. These calls are serial and share one output file.
+docker_call() {
+  local deadline=$((SECONDS + $1)) status=0
+  shift
+  if (( ! cleaning )); then defer_signals; fi
+  docker "$@" >"$work/reply" &
+  client=$!
+  if (( ! cleaning )); then resume_signals; fi
+  while kill -0 "$client" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo "Docker $1 timed out" >&2
+      stop_client "$client"
+      client=''
+      return 124
+    fi
+    sleep 0.05
+  done
+  wait "$client" || status=$?
+  client=''
+  return "$status"
+}
 # Docker records the full ID before starting the fixture, even if startup
 # then fails without printing anything. Never accept a name or prefix.
 read_container() {
@@ -33,7 +73,11 @@ recover_container() {
   # seconds of retries for an empty or temporarily unavailable listing.
   for ((attempt=0; attempt<=10; attempt++)); do
     if (( attempt )); then sleep 0.5 || return 1; fi
-    id=$(docker ps --all --quiet --no-trunc --filter "label=$label") || continue
+    docker_call 3 ps --all --quiet --no-trunc --filter "label=$label" || {
+      if (( $? == 124 )); then return 1; fi
+      continue
+    }
+    id=$(<"$work/reply") || return 1
     [[ -n "$id" ]] || continue
     [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
     container=$id
@@ -45,21 +89,20 @@ cleanup() {
   local result=$? failed=0 pid
   trap - EXIT
   trap '' INT TERM
+  cleaning=1
   # Stop only our local Docker clients. A failed collector can strand the
   # owner waiting for a marker, even when the daemon cannot remove the fixture.
-  for pid in "$owner" "$collector" "$credential"; do
-    if [[ -n "$pid" ]]; then
-      kill -KILL "$pid" 2>/dev/null || :
-      wait "$pid" 2>/dev/null || :
-    fi
+  for pid in "$client" "$owner" "$collector" "$credential"; do
+    if [[ -n "$pid" ]]; then stop_client "$pid"; fi
   done
+  client=''
   if [[ -n "$label" && -z "$container" ]]; then
     read_container || recover_container || failed=1
   fi
   if [[ -n "$container" ]]; then
-    docker rm -f -v "$container" >/dev/null || failed=1
+    docker_call 10 rm -f -v "$container" || failed=1
   fi
-  rm -f "$work/cid" "$work/live.test" "$work/owner.log" "$work/collector.log" "$work/password" || failed=1
+  rm -f "$work/reply" "$work/cid" "$work/live.test" "$work/owner.log" "$work/collector.log" "$work/password" || failed=1
   rmdir "$work" || failed=1
   if (( failed )); then
     echo "OpenShell fixture cleanup failed${label:+ for $label}" >&2
@@ -70,6 +113,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+docker_call 10 image inspect --format '{{.Architecture}}' "$image"
+arch=$(<"$work/reply")
 (cd core/go && GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -mod=readonly -c -o "$work/live.test" ./openshellruntime)
 chmod 0555 "$work/live.test"
 nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
@@ -78,7 +123,7 @@ nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
   exit 1
 }
 label="com.octogee.openshell-runtime=$nonce"
-docker run -d --label "$label" --cidfile "$work/cid" --pull=never --read-only --network=none \
+docker_call 30 run -d --label "$label" --cidfile "$work/cid" --pull=never --read-only --network=none \
   --add-host openshell-pool.octogee-openshell-test.svc:127.0.0.1 \
   --user postgres --cap-drop=ALL --security-opt no-new-privileges \
   --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=256m \
@@ -89,16 +134,17 @@ docker run -d --label "$label" --cidfile "$work/cid" --pull=never --read-only --
     head -c 48 /dev/urandom | base64 > /tmp/password
     initdb -D /tmp/db --auth-host=reject --auth-local=scram-sha-256 --pwfile=/tmp/password --no-locale -E UTF8 >/dev/null
     exec postgres -D /tmp/db -k /tmp -h ""
-  ' >/dev/null
+  '
 read_container || { echo "Missing or invalid fixture ID" >&2; exit 1; }
-docker exec --user postgres "$container" sh -ec '
+docker_call 25 exec --user postgres "$container" sh -ec '
   for i in $(seq 1 60); do
     if pg_isready -q -h /tmp; then exit 0; fi
     sleep 0.25
   done
   exit 1
 '
-stamp=$(docker exec --user postgres "$container" date +%s)
+docker_call 10 exec --user postgres "$container" date +%s
+stamp=$(<"$work/reply")
 run_pair() {
   exec docker exec -i --user "$1:65532" -e "OPENSHELL_RUNTIME_FIXTURE=$stamp" "$container" \
     /live.test -test.run '^TestLiveRuntimeCollection$' -test.v -test.timeout=40s
@@ -114,20 +160,14 @@ check_result() {
 # A private FIFO keeps the disposable credential off disk and lets the
 # parent interrupt and reap each client independently.
 mkfifo "$work/password"
-# Defer exit across all three forks. A FIFO writer blocked before exec
-# must be registered before the exit trap can safely unlink its pipe.
-interrupted=0
-trap 'interrupted=130' INT
-trap 'interrupted=143' TERM
+defer_signals
 run_pair 59244 </dev/null >"$work/owner.log" &
 owner=$!
 docker exec --user postgres "$container" cat /tmp/password >"$work/password" &
 credential=$!
 run_pair 65532 <"$work/password" >"$work/collector.log" &
 collector=$!
-trap 'exit 130' INT
-trap 'exit 143' TERM
-if (( interrupted )); then exit "$interrupted"; fi
+resume_signals
 # Bash 3 lacks wait -n. Observe all three clients so a stalled password
 # read cannot mask a failed test, or vice versa. Bound a total stall too.
 deadline=$((SECONDS + 60))

@@ -336,7 +336,8 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		return err
 	}
 	var stopped <-chan error
-	var stopErr error
+	var leaseErr, workerErr, stopErr error
+	var expired bool
 	err = invoke(func() error {
 		session := base
 		session.AttemptID = rand.Text()
@@ -364,14 +365,20 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		checked := make(chan struct{})
 		go func() { defer close(checked); w.watchLease(probe, cancel, q, p, deadline) }()
 		defer func() {
+			// Snapshot completion even on panic or Goexit. A timer can
+			// fire late, and cancellation during persistence must not
+			// retroactively change the outcome of completed work.
+			expired = !time.Now().Before(deadline)
+			leaseErr, workerErr = context.Cause(leased), context.Cause(w.ctx)
 			stop()
 			stopped, stopErr = w.write(leased, p, session, usage.SessionStop, nil, &stopPair{base, checked})
 		}()
-		result := w.execute(leased, deadline, work)
-		// Later caller cancellation during persistence cannot change an
-		// already completed task into an unsuccessful attempt.
-		return combine(combine(result, context.Cause(leased)), context.Cause(w.ctx))
+		return w.execute(leased, deadline, work)
 	})
+	err = combine(combine(err, leaseErr), workerErr)
+	if expired {
+		err = combine(err, pool.ErrStale)
+	}
 	if stopped == nil && stopErr == nil {
 		stopped, stopErr = w.observe(leased, p, base, usage.WorkloadStop, nil)
 	}

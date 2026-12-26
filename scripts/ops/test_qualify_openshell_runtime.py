@@ -16,8 +16,14 @@ RUNNER = Path(
 IMAGE = "postgres@sha256:" + "1" * 64
 DOCKER = """#!/bin/bash
 set -eu
+block_client() {
+  if [[ $BLOCK == "$1" ]]; then
+    echo $$ > blocked.pid
+    exec "$PYTHON" -I -c 'import time; time.sleep(0.8); open("outlived", "w").close(); raise SystemExit(45)'
+  fi
+}
 case "$1" in
-  image) touch inspected; echo amd64 ;;
+  image) touch inspected; block_client inspect; echo amd64 ;;
   run)
     touch launched
     id=$(printf '%064d' 7)
@@ -29,28 +35,32 @@ case "$1" in
       esac
       shift
     done
+    block_client launch
     case "$STARTUP" in
       missing|late|absent|ambiguous) exit 143 ;;
       empty) : > "$cid"; exit 143 ;;
       invalid) id=unrelated ;;
     esac
     printf '%s' "$id" > "$cid"
+    block_client created
     if [[ $STARTUP != ok ]]; then exit 45; fi
     echo "$id" ;;
   ps)
     echo query >> queried
+    block_client lookup
     [[ -s label && "$*" == "ps --all --quiet --no-trunc --filter label=$(cat label)" ]]
     if [[ $STARTUP == absent ]]; then exit 0; fi
     if [[ $STARTUP == late && ! -e visible ]]; then touch visible; exit 0; fi
     printf '%064d\n' 7
     if [[ $STARTUP == ambiguous ]]; then printf '%064d\n' 8; fi ;;
   rm)
+    block_client remove
     echo "${!#}" >> removed
     if [[ " $* " == *" -v "* ]]; then touch volumes-removed; fi
     exit "$REMOVE" ;;
   exec)
     case "$*" in
-      *" date +%s") echo 1 ;;
+      *" date +%s") block_client stamp; echo 1 ;;
       *" cat /tmp/password")
         if [[ $PASSWORD == delayed ]]; then
           echo $$ > password.pid
@@ -59,7 +69,7 @@ case "$1" in
         while [[ ! -s owner.pid ]]; do sleep 0.01; done
         if [[ $PASSWORD == hang ]]; then echo $$ > password.pid; exec sleep 10; fi
         echo fake; exit "$PASSWORD" ;;
-      *" sh -ec "*) ;;
+      *" sh -ec "*) block_client ready ;;
       *"59244:65532"*) role=owner; mode=$OWNER ;;
       *"65532:65532"*) role=collector; mode=$COLLECTOR ;;
       *) exit 98 ;;
@@ -107,6 +117,7 @@ class RunnerTests(unittest.TestCase):
                 PATH=tmp + ":/bin:/usr/bin",
                 TMPDIR=str(root / "temp"),
                 PYTHON=sys.executable,
+                BLOCK="",
                 STARTUP="ok",
                 REMOVE="0",
                 PASSWORD="0",
@@ -114,6 +125,15 @@ class RunnerTests(unittest.TestCase):
                 COLLECTOR="pass",
             )
             env.update(modes)
+            if modes.get("BLOCK") and not interrupt:
+                # Advance Bash's clock only once the offline client has started.
+                clock = root / "clock"
+                clock.write_text(
+                    'sleep() { if [[ -s blocked.pid && ! -f advanced ]]; then '
+                    ': > advanced; SECONDS=$((SECONDS+120)); '
+                    'else command sleep "$@"; fi; }\n'
+                )
+                env["BASH_ENV"] = str(clock)
             runner = RUNNER
             if during_launch:
                 # Signal the parent at the exact boundary between fork and
@@ -134,7 +154,7 @@ class RunnerTests(unittest.TestCase):
             ) as proc:
                 try:
                     if interrupt:
-                        roles = ["owner", "collector"]
+                        roles = ["blocked"] if modes.get("BLOCK") else ["owner", "collector"]
                         if modes.get("PASSWORD") == "hang":
                             roles.append("password")
                         for _ in range(200):
@@ -163,17 +183,25 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual(proc.returncode, expected, out)
                     if modes.get("OWNER") == "hang":
                         self.assertTrue((root / "owner.pid").exists(), out)
+                    blocked = modes.get("BLOCK")
+                    if blocked:
+                        self.assertTrue((root / "blocked.pid").is_file(), out)
+                        self.assertFalse((root / "outlived").exists(), out)
                     startup = modes.get("STARTUP")
-                    if startup in ("build", "bad_nonce"):
+                    if blocked == "inspect" or startup in ("build", "bad_nonce"):
                         self.assertFalse((root / "launched").exists(), out)
-                    if startup in ("invalid", "build", "bad_nonce", "ambiguous", "absent"):
+                    if blocked in ("inspect", "lookup", "remove") or startup in (
+                        "invalid", "build", "bad_nonce", "ambiguous", "absent"
+                    ):
                         self.assertFalse((root / "removed").exists(), out)
                     else:
                         self.assertTrue((root / "removed").exists(), out)
                         self.assertEqual(
                             (root / "removed").read_text().strip(), f"{7:064d}"
                         )
-                    if startup in ("missing", "empty", "ambiguous", "late", "absent"):
+                    if blocked == "launch" or startup in (
+                        "missing", "empty", "ambiguous", "late", "absent"
+                    ):
                         self.assertTrue((root / "queried").exists(), out)
                         self.assertRegex(
                             (root / "label").read_text().strip(),
@@ -183,7 +211,7 @@ class RunnerTests(unittest.TestCase):
                         self.assertFalse((root / "queried").exists(), out)
                     if startup == "late":
                         self.assertEqual((root / "queried").read_text().splitlines(), ["query", "query"])
-                    if startup == "absent":
+                    if blocked in ("lookup", "remove") or startup == "absent":
                         self.assertIn("cleanup failed", out)
                         self.assertIn((root / "label").read_text().strip(), out)
                     if modes.get("VOLUMES"):
@@ -220,6 +248,23 @@ class RunnerTests(unittest.TestCase):
         for state in ("missing", "empty"):
             with self.subTest(state=state):
                 self.invoke(143, STARTUP=state)
+
+    def test_term_during_blocked_launch_recovers_by_label(self):
+        self.invoke(143, BLOCK="launch", interrupt=signal.SIGTERM)
+
+    def test_stalled_launch_times_out_and_recovers_by_label(self):
+        self.invoke(124, BLOCK="launch")
+
+    def test_stalled_cleanup_reports_unresolved_label(self):
+        self.invoke(143, BLOCK="lookup", STARTUP="missing")
+        self.invoke(45, BLOCK="remove", STARTUP="fail")
+        self.invoke(1, BLOCK="remove")
+
+    def test_stalled_readiness_clients_release_fixture(self):
+        for stage in ("inspect", "created", "ready", "stamp"):
+            with self.subTest(stage=stage):
+                self.invoke(143, BLOCK=stage, interrupt=signal.SIGTERM)
+                self.invoke(124, BLOCK=stage)
 
     def test_interrupted_creation_recovers_late_container(self):
         self.invoke(143, STARTUP="late")

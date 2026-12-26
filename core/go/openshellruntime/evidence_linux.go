@@ -27,7 +27,7 @@ type witnessHistory struct {
 	// still reports active. At most one entry per occupied slot.
 	fences   sync.Map // placement ID -> pool.Placement
 	expected pool.Placement
-	admitted bool
+	opening  time.Time
 }
 
 func (h *witnessHistory) Placement(ctx context.Context, id string, epoch uint64, seq int64) (pool.Placement, error) {
@@ -63,14 +63,23 @@ func (h *witnessHistory) Placement(ctx context.Context, id string, epoch uint64,
 	// its reservation was durable. A later fence may reach history before
 	// Confirm. Keep the admitted snapshot for that ordinal only. Stops
 	// still see the fence, and the collector applies its own cutoff.
-	if (p.Phase == "fenced" || p.Phase == "verified") && !p.FencedAt.IsZero() {
+	if p.Phase == "fenced" || p.Phase == "verified" {
+		if p.FencedAt.IsZero() || p.FencedAt.Before(p.ConfirmedAt) {
+			return pool.Placement{}, pool.ErrStale
+		}
 		h.fences.Store(id, p)
-		if h.admitted {
+		if !h.opening.IsZero() {
+			// Match the controller's maximum two-second clock skew.
+			// Compare to dispatch, never the later history read. Older
+			// fences leave disputed evidence for reconciliation.
+			if h.opening.Sub(p.FencedAt) > 2*time.Second {
+				return pool.Placement{}, pool.ErrStale
+			}
 			return h.expected, nil
 		}
 	} else if prior, ok := h.fences.Load(id); ok {
 		fence := prior.(pool.Placement)
-		if !sameBinding(p, fence) || h.admitted || p.Phase != "active" || !p.FencedAt.IsZero() {
+		if !sameBinding(p, fence) || !h.opening.IsZero() || p.Phase != "active" || !p.FencedAt.IsZero() {
 			return pool.Placement{}, pool.ErrStale
 		}
 		// Preserve the observed fence in durable stop evidence, so a
@@ -203,6 +212,7 @@ func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirm
 	}
 	// A failed lookup fences dispatch. Still retain genuine subsequent
 	// stops, even though confirmation must wait for reconciliation.
+	var end producer.Confirmation
 	if opening {
 		var rejected error
 		rejected, err = w.owner.StageDispatch(stamped, validate, func(effective producer.Confirmation) error {
@@ -230,6 +240,11 @@ func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirm
 		if rejected != nil {
 			return nil, rejected
 		}
+	} else if second != nil {
+		end, err = second(w.sequence + 2)
+		if err == nil {
+			err = w.owner.StageStops(stamped, end)
+		}
 	} else {
 		err = w.owner.Stage(stamped)
 	}
@@ -239,14 +254,6 @@ func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirm
 	}
 	ack := w.enqueue(p, stamped)
 	if second != nil {
-		end, err := second(w.sequence + 1)
-		if err == nil {
-			err = w.owner.Stage(end)
-		}
-		if err != nil {
-			w.fail(err)
-			return nil, err
-		}
 		ack = w.enqueue(p, end)
 	}
 	return ack, nil
@@ -266,7 +273,10 @@ func (w *worker) persist() error {
 		if failure == nil {
 			h.expected = r.snapshot
 			// Cancellation fences admissions but must not discard a genuine stop.
-			h.admitted = r.event.Kind == usage.WorkloadStart || r.event.Kind == usage.SessionStart
+			h.opening = time.Time{}
+			if r.event.Kind == usage.WorkloadStart || r.event.Kind == usage.SessionStart {
+				h.opening = time.UnixMilli(r.event.UnixMS)
+			}
 			failure = w.owner.Confirm(context.WithoutCancel(w.ctx), r.event)
 			if failure != nil {
 				w.fail(failure)
