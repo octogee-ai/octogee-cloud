@@ -443,7 +443,28 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 		return empty, err
 	}
 	defer rollbackUsage(ctx, tx)
-	const maxEvents = 50000
+	data, err := readProjection(ctx, tx, q, 50000)
+	if err != nil {
+		return empty, err
+	}
+	// Release the connection and snapshot before sorting and projecting up
+	// to 50,000 observations. The deferred rollback covers early returns.
+	if err := tx.Commit(ctx); err != nil {
+		return empty, err
+	}
+	return data.project(q)
+}
+
+// Both the interactive endpoint and offline revisions replay the same
+// evidence. Only the latter can apply an independent time witness.
+type projectionInput struct {
+	events  []usage.Event
+	pending usage.Quarantine
+	owned   allocations
+}
+
+func readProjection(ctx context.Context, tx pgx.Tx, q usage.Query, maxEvents int) (projectionInput, error) {
+	var empty projectionInput
 	// Resolve stop eligibility against the placement in this snapshot,
 	// including a concurrent fence which committed after ingestion.
 	// Count on the same snapshot to reserve a single contiguous replay
@@ -538,16 +559,16 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 	if err != nil {
 		return empty, err
 	}
-	// Release the connection and snapshot before sorting and projecting up
-	// to 50,000 observations. The deferred rollback covers early returns.
-	if err := tx.Commit(ctx); err != nil {
-		return empty, err
-	}
+	return projectionInput{events, pending, owned}, nil
+}
+
+func (d projectionInput) project(q usage.Query) (usage.Report, error) {
+	events, pending, owned := d.events, d.pending, d.owned
 	r, err := usage.ProjectWithQuarantine(events, q, pending)
 	if err != nil {
-		return empty, err
+		return usage.Report{}, err
 	}
-	// At most 50,000 spans clipped to 31 days each fit in int64.
+	// At most 100,000 spans clipped to 31 days each fit in int64.
 	r.AllocatedMS += owned.allocatedMS
 	r.Pending += owned.pending
 	return r, nil
