@@ -473,12 +473,13 @@ func TestPostgresBuilderSourceRebindAndTargetGoneAndRecoverAck(t *testing.T) {
 	})
 
 	for i, tc := range []struct {
-		name     string
-		finished bool
-		attempts int
+		name             string
+		failed, finished bool
+		attempts         int
 	}{
-		{"uses an import the target finished before the controller stopped listening", true, 1},
-		{"starts a new attempt when the target holds no finished import", false, 2},
+		{"uses an import the target finished before the controller stopped listening", false, true, 1},
+		{"uses a finished import after the controller gave the attempt up", true, true, 1},
+		{"starts a new attempt when the target holds no finished import", false, false, 2},
 	} {
 		t.Run("a retried final transfer "+tc.name, func(t *testing.T) {
 			a := newIsolatedActivation(t, db, 805+i, "cluster")
@@ -486,6 +487,12 @@ func TestPostgresBuilderSourceRebindAndTargetGoneAndRecoverAck(t *testing.T) {
 			a.stopFinal = true
 			if err := a.tick(d, a.move("fleet", dst)); !errors.Is(err, errStopMove) {
 				t.Fatal("move did not leave final running", err)
+			}
+			if tc.failed {
+				task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
+				check(err)
+				reason := "controller stopped during transfer"
+				check(db.MigrationTasks.Finish(ctx, task.ID, platformstate.MigrationTransferClaim{Attempt: task.Attempt, AttemptID: task.AttemptID, LeaseOwner: *task.LeaseOwner}, a.now().UnixMilli(), &reason))
 			}
 			receipts, _ := newItem8Client(a, nil)
 			d.surge = &surge.SurgeRuntimeClient{PrivateKey: a.client.PrivateKey, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
@@ -515,7 +522,7 @@ func TestPostgresBuilderSourceRebindAndTargetGoneAndRecoverAck(t *testing.T) {
 				return rec.Result(), nil
 			})}
 			sm := a.move("fleet", dst)
-			sm.Worker.Client, sm.Worker.Recover = d.surge, d.recoverTransfer
+			sm.Worker.Client, sm.Worker.Recover, sm.Worker.Finished = d.surge, d.recoverTransfer, d.useFinishedImport
 			last := a.drive(t, d, sm, time.Hour)
 			op := a.load()
 			task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))

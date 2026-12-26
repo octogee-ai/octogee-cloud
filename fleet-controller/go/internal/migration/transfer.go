@@ -25,6 +25,7 @@ type TransferWorker struct {
 	Now            func() time.Time
 	Check          func(context.Context, HandoffRequest) error
 	Recover        func(context.Context, platformstate.MigrationTransferTask, surge.SurgePod) error
+	Finished       func(context.Context, platformstate.MigrationTransferTask, surge.SurgePod) error
 	PrepareStores  func(context.Context, HandoffRequest, func(context.Context) error) ([]SourceAnchor, error)
 }
 
@@ -106,6 +107,11 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		}
 		if err := w.Recover(ctx, *prior, target); err != nil {
 			return err
+		}
+		if mode == "final" && in.BuilderLease != "" && w.Finished != nil {
+			if err := w.Finished(ctx, *prior, target); err != nil {
+				return err
+			}
 		}
 		revision = prior.Revision
 		task.CreatedAt = prior.CreatedAt
