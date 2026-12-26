@@ -444,21 +444,25 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if err := store.SleepState.InvalidateSnapshot(ctx, "gw-sleep-1", WakeModeColdUpgrade, 6915); err != nil {
 		t.Fatalf("InvalidateSnapshot cold_upgrade before cleanup: %v", err)
 	}
-	cleanupEpoch, claimedWakeMode, err := store.SleepState.ClaimSleepingCleanup(ctx, "gw-sleep-1", prepClean, TransitionOwnerCleanupScaleDown, 6920, 6990)
+	cleanupOwner := FormatCleanupOwner(CleanupReasonSleepingCleanup, "dep-uid-clean-1")
+	cleanupEpoch, claimedWakeMode, err := store.SleepState.ClaimSleepingCleanup(ctx, "gw-sleep-1", prepClean, cleanupOwner, 6920, 6990)
 	if err != nil || cleanupEpoch != prepClean+1 || claimedWakeMode != WakeModeColdUpgrade {
 		t.Fatalf("ClaimSleepingCleanup: epoch=%d wakeMode=%q err=%v", cleanupEpoch, claimedWakeMode, err)
 	}
 	cleanupRow, err := store.SleepState.Get(ctx, "gw-sleep-1")
 	if err != nil || cleanupRow == nil || cleanupRow.SleepState != SleepStateWaking ||
 		cleanupRow.LastStateChangeAt != 6915 || cleanupRow.WakeMode != WakeModeColdUpgrade ||
-		cleanupRow.TransitionOwner == nil || *cleanupRow.TransitionOwner != TransitionOwnerCleanupScaleDown {
+		cleanupRow.TransitionOwner == nil || !IsCleanupScaleDownOwner(*cleanupRow.TransitionOwner) {
 		t.Fatalf("unexpected cleanup row: %+v err=%v", cleanupRow, err)
+	}
+	if ok, reason, uid := ParseCleanupOwner(*cleanupRow.TransitionOwner); !ok || reason != CleanupReasonSleepingCleanup || uid != "dep-uid-clean-1" {
+		t.Fatalf("ParseCleanupOwner(%q) = (%v, %q, %q), want (true, %q, %q)", *cleanupRow.TransitionOwner, ok, reason, uid, CleanupReasonSleepingCleanup, "dep-uid-clean-1")
 	}
 	if _, err := store.SleepState.BeginWake(ctx, "gw-sleep-1", "leader-c", 6925, 6995); !errors.As(err, &fenceErr) {
 		t.Fatalf("concurrent BeginWake during cleanup expected FenceMismatchError, got %v", err)
 	}
 	if _, err := store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateWaking, cleanupEpoch, "leader-c", 6930, 6995); !errors.As(err, &fenceErr) {
-		t.Fatalf("ClaimRecoveryWake must not steal cleanup row, got %v", err)
+		t.Fatalf("ClaimRecoveryWake must not steal structured cleanup row, got %v", err)
 	}
 	if err := store.SleepState.AbortWake(ctx, "gw-sleep-1", cleanupEpoch, 6940, cleanupRow.WakeMode, "cleanup done"); err != nil {
 		t.Fatalf("AbortWake after cleanup: %v", err)

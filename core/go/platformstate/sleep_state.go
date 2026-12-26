@@ -25,13 +25,69 @@ const (
 	SleepDriverGCESuspend     = "gce-suspend"
 
 	// TransitionOwnerCleanupScaleDown marks a waking row created solely to
-	// scale down a stale compensating restore and revert back to sleeping.
-	// It atomically excludes BeginWake while ScaleGatewayToZero runs and tells
-	// expired-waking reapers never to PostWake or CommitAwake the row.
+	// scale down a stale compensating restore or rollback and revert back to
+	// sleeping. Structured values append ":<reason>" or ":<reason>:<uid>" via
+	// FormatCleanupOwner so crash recovery can revalidate stop intent and
+	// Deployment identity before retrying destructive scale-down.
 	TransitionOwnerCleanupScaleDown = "reaper:cleanup-scale-down"
+
+	// TransitionOwnerRecoveryRestore marks a waking row claimed by stale-Freeze
+	// compensation so crash recovery after a pre-Restore crash resumes Restore
+	// instead of aborting a previously awake gateway to sleeping.
+	TransitionOwnerRecoveryRestore = "reaper:recovery-restore"
+
+	CleanupReasonStopped         = "stopped"
+	CleanupReasonRollback        = "rollback"
+	CleanupReasonSleepingCleanup = "sleeping-cleanup"
 
 	defaultSleepQueryLimit = 100
 )
+
+// FormatCleanupOwner encodes a cleanup reason and optional authorized
+// Deployment UID into transition_owner using the TransitionOwnerCleanupScaleDown
+// prefix (without requiring a DB schema migration).
+func FormatCleanupOwner(reason, deploymentUID string) string {
+	r := strings.TrimSpace(reason)
+	uid := strings.TrimSpace(deploymentUID)
+	if r == "" && uid == "" {
+		return TransitionOwnerCleanupScaleDown
+	}
+	if r == "" {
+		r = CleanupReasonRollback
+	}
+	if uid == "" {
+		return TransitionOwnerCleanupScaleDown + ":" + r
+	}
+	return TransitionOwnerCleanupScaleDown + ":" + r + ":" + uid
+}
+
+// IsCleanupScaleDownOwner reports whether owner carries the cleanup scale-down
+// marker (either legacy bare TransitionOwnerCleanupScaleDown or structured
+// "reaper:cleanup-scale-down:<reason>[:<uid>]").
+func IsCleanupScaleDownOwner(owner string) bool {
+	return owner == TransitionOwnerCleanupScaleDown || strings.HasPrefix(owner, TransitionOwnerCleanupScaleDown+":")
+}
+
+// ParseCleanupOwner parses a cleanup transition_owner into its cleanup marker,
+// reason, and optional authorized Deployment UID.
+func ParseCleanupOwner(owner string) (isCleanup bool, reason string, authorizedUID string) {
+	if owner == TransitionOwnerCleanupScaleDown {
+		return true, "", ""
+	}
+	prefix := TransitionOwnerCleanupScaleDown + ":"
+	if !strings.HasPrefix(owner, prefix) {
+		return false, "", ""
+	}
+	rest := strings.TrimPrefix(owner, prefix)
+	r, uid, _ := strings.Cut(rest, ":")
+	return true, strings.TrimSpace(r), strings.TrimSpace(uid)
+}
+
+// IsRecoveryRestoreOwner reports whether owner marks a stale-Freeze recovery
+// restore claim.
+func IsRecoveryRestoreOwner(owner string) bool {
+	return owner == TransitionOwnerRecoveryRestore
+}
 
 type GatewaySleepState struct {
 	GatewayID            string            `json:"gatewayId"`
@@ -588,6 +644,7 @@ func (r *SleepStateRepo) ClaimRecoveryWake(ctx context.Context, gatewayID, expec
 			   AND sleep_state = $2::text
 			   AND sleep_epoch = $3::bigint
 			   AND COALESCE(transition_owner, '') <> $7::text
+			   AND COALESCE(transition_owner, '') NOT LIKE ($7::text || ':%')
 			 RETURNING sleep_epoch`,
 			gatewayID, expectedState, expectedEpoch, owner, nowMs, deadlineMs, TransitionOwnerCleanupScaleDown,
 		)
