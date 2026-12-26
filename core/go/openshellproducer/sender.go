@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -20,6 +21,13 @@ import (
 )
 
 const poolHost = "openshell-pool.octogee-openshell-test.svc"
+
+// ValidObserverSocket accepts canonical Linux filesystem socket names.
+// The 108-byte sockaddr_un.sun_path includes the trailing NUL.
+func ValidObserverSocket(path string) bool {
+	return len(path) > 1 && len(path) < 108 && filepath.IsAbs(path) &&
+		!strings.ContainsRune(path, 0) && filepath.Clean(path) == path
+}
 
 // ValidPeerUID excludes root, the gateway, nobody and the kernel's live
 // fallback for unmapped credentials. Darwin supports batch mode only.

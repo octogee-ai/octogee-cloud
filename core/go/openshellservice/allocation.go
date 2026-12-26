@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
 
@@ -65,29 +66,33 @@ type allocations struct {
 	pending, facts int
 }
 
+// A malformed JSON timestamp must quarantine only its own allocation.
+// Casting in SQL would abort the entire report. Missing optional fields
+// (confirmation and fence) are normal during provisioning.
+func allocationTime(raw *string) (time.Time, bool) {
+	if raw == nil {
+		return time.Time{}, true
+	}
+	t, err := time.Parse(time.RFC3339Nano, *raw)
+	return t, err == nil && !t.IsZero()
+}
+
 // Never join controller evidence into a worker's clock or deduplication
 // domain. Read both sources in the same snapshot and share the replay cap.
 func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, overlaps []string) (allocations, error) {
 	var a allocations
 	rows, err := tx.Query(ctx, `
  WITH conflicts AS (SELECT DISTINCT unnest($4::text[]) AS placement)
- SELECT (p.body->>'reservedAt')::timestamptz,
-    least(a.started_at, a.stopped_at, p.removed_at, (p.body->>'confirmedAt')::timestamptz,
-          (p.body->>'fencedAt')::timestamptz, (p.body->>'expiresAt')::timestamptz),
-    a.started_at, a.stopped_at,
+ SELECT p.body->>'reservedAt', p.body->>'expiresAt', p.body->>'confirmedAt', p.body->>'fencedAt',
+    a.started_at, a.stopped_at, p.removed_at,
     a.retry_only OR c.placement IS NOT NULL,
     (a.disputed AND NOT a.retry_only) OR
     (a.placement,a.tenant,a.builder,a.worker,a.epoch::text) IS DISTINCT FROM
     (p.body->>'placementId',p.body->>'tenantId',p.body->>'builderId',p.body->>'workerId',p.body->>'epoch') OR
-    (a.started_at IS NOT NULL AND a.started_at IS DISTINCT FROM (p.body->>'confirmedAt')::timestamptz) OR
+    (a.started_at IS NOT NULL AND NOT a.creating) OR
     a.stopped_at IS DISTINCT FROM p.removed_at OR
     coalesce(p.body->>'removalGeneration','0') <> '0' OR
-    (a.started_at IS NOT NULL AND (
-        (p.body->>'expiresAt') IS NULL OR
-        a.started_at >= least((p.body->>'expiresAt')::timestamptz,(p.body->>'fencedAt')::timestamptz))) OR
-    (a.stopped_at IS NOT NULL AND (
-        NOT a.removing OR (p.body->>'fencedAt') IS NULL OR
-        a.stopped_at < (p.body->>'fencedAt')::timestamptz OR a.stopped_at > clock_timestamp()))
+    (a.stopped_at IS NOT NULL AND (NOT a.removing OR a.stopped_at > clock_timestamp()))
  FROM openshell_test.allocations a JOIN openshell_test.placements p ON p.id=a.placement
  LEFT JOIN conflicts c ON c.placement=a.placement
  WHERE a.tenant=$1 AND a.builder=$2
@@ -98,39 +103,55 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var reserved, earliest, start, stop *time.Time
+		var reservation, expiry, confirmation, fence *string
+		var start, stop, removed pgtype.Timestamptz
 		var uncertain, unreliable bool
-		if err := rows.Scan(&reserved, &earliest, &start, &stop, &uncertain, &unreliable); err != nil {
+		if err := rows.Scan(&reservation, &expiry, &confirmation, &fence, &start, &stop, &removed, &uncertain, &unreliable); err != nil {
 			return a, err
 		}
 		a.facts++
-		if stop != nil {
+		if stop.Valid {
 			a.facts++
 		}
 		if a.facts > limit {
 			return a, ErrReportLimit
 		}
-		switch {
+		reserved, okReservation := allocationTime(reservation)
+		expires, okExpiry := allocationTime(expiry)
+		confirmed, okConfirmation := allocationTime(confirmation)
+		fenced, okFence := allocationTime(fence)
+		if !okReservation || !okExpiry || !okConfirmation || !okFence || reserved.IsZero() || !reserved.Before(expires) ||
+			start.InfinityModifier != pgtype.Finite || stop.InfinityModifier != pgtype.Finite || removed.InfinityModifier != pgtype.Finite {
+			a.pending++
+			continue
+		}
 		// Check chronology at database precision before either timestamp
 		// can exclude the interval from the requested millisecond window.
-		case reserved == nil || reserved.IsZero() || earliest == nil || reserved.After(*earliest):
+		if start.Valid && start.Time.Before(reserved) || stop.Valid && stop.Time.Before(reserved) ||
+			removed.Valid && removed.Time.Before(reserved) || !confirmed.IsZero() && confirmed.Before(reserved) ||
+			!fenced.IsZero() && fenced.Before(reserved) || start.Valid && stop.Valid && stop.Time.Before(start.Time) {
 			a.pending++
-		case start != nil && stop != nil && stop.Before(*start):
-			a.pending++
+			continue
+		}
+		if start.Valid && (!start.Time.Equal(confirmed) || !start.Time.Before(expires) ||
+			!fenced.IsZero() && !start.Time.Before(fenced)) || stop.Valid && (fenced.IsZero() || stop.Time.Before(fenced)) {
+			unreliable = true
+		}
+		switch {
 		case reserved.UnixMilli() >= q.ToMS:
 			continue
 		// A retry or second source makes the exact duration uncertain.
 		// A trustworthy removal still bounds the affected periods.
-		case !unreliable && stop != nil && stop.UnixMilli() <= q.FromMS:
+		case !unreliable && stop.Valid && stop.Time.UnixMilli() <= q.FromMS:
 			continue
-		case start == nil || unreliable || uncertain:
+		case !start.Valid || unreliable || uncertain:
 			a.pending++
-		case start.UnixMilli() >= q.ToMS:
+		case start.Time.UnixMilli() >= q.ToMS:
 			continue
-		case stop == nil:
+		case !stop.Valid:
 			a.pending++
 		default:
-			a.allocatedMS += max(int64(0), min(q.ToMS, stop.UnixMilli())-max(q.FromMS, start.UnixMilli()))
+			a.allocatedMS += max(int64(0), min(q.ToMS, stop.Time.UnixMilli())-max(q.FromMS, start.Time.UnixMilli()))
 		}
 	}
 	return a, rows.Err()

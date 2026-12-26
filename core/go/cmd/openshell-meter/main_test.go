@@ -104,7 +104,7 @@ func testObserver(t *testing.T, socket string) *observerConfig {
 
 func TestObserverNeverAcceptsBatchInput(t *testing.T) {
 	dir := t.TempDir()
-	c := config{WorkerID: "node", BootID: "boot", JournalDir: dir + "/queue", CAFile: dir + "/missing", CertFile: dir + "/cert", KeyFile: dir + "/key", Observer: testObserver(t, dir+"/socket")}
+	c := config{WorkerID: "node", BootID: "boot", JournalDir: dir + "/queue", CAFile: dir + "/missing", CertFile: dir + "/cert", KeyFile: dir + "/key", Observer: testObserver(t, "/"+strings.Repeat("é", 53))}
 	if err := os.Mkdir(c.JournalDir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -127,6 +127,14 @@ func TestObserverNeverAcceptsBatchInput(t *testing.T) {
 	if err := runObserver(); !errors.Is(err, errReadCA) {
 		t.Fatal("expected missing CA", err)
 	}
+	valid := c.Observer.Socket
+	for _, path := range []string{valid + "x", "/run/o\x00.sock", "/", "/run/", "/run/../s"} {
+		c.Observer.Socket = path
+		if err := runObserver(); err != invalid {
+			t.Fatalf("invalid socket reached sender for %q: %v", path, err)
+		}
+	}
+	c.Observer.Socket = valid
 	c.Observer.UID = uint32(os.Geteuid())
 	if err := runObserver(); err != invalid {
 		t.Fatal("expected same UID rejection", err)

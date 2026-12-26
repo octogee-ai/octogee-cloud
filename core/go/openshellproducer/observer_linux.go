@@ -321,7 +321,7 @@ func (s *Source) Deliver(ctx context.Context, c *net.UnixConn, meterUID uint32) 
 // Require a real socket in a private source-owned or root-owned directory.
 // A sticky ancestor (e.g. /tmp) may protect an owned child, never the socket.
 func checkSocket(path string, uid uint32) error {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+	if !ValidObserverSocket(path) {
 		return errInvalid
 	}
 	for p := path; ; p = filepath.Dir(p) {
@@ -402,7 +402,7 @@ func (j *Journal) receive(ctx context.Context, path string, uid uint32, wake cha
 // block ingestion until the disk queue itself applies backpressure.
 func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint32) (result error) {
 	boot, err := bootID()
-	if err != nil || !filepath.IsAbs(path) || !ValidPeerUID(uid) {
+	if err != nil || !ValidObserverSocket(path) || !ValidPeerUID(uid) {
 		return errInvalid
 	}
 	if err := j.lockContext(ctx); err != nil {

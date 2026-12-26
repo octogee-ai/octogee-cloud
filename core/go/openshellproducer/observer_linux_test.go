@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -638,5 +639,35 @@ func TestLiveReopenedRetryReservesOnFullJournal(t *testing.T) {
 	}
 	if err := src.Retry(retained); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLiveObserverSocketPath(t *testing.T) {
+	boot, err := bootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	meter, err := Open(privateDir(t), "node", boot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer meter.Close()
+	// Configuration checks precede acquiring the journal or starting delivery.
+	// A canceled caller distinguishes invalid paths without sleeping or dialing.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	uid := uint32(59244)
+	if !ValidPeerUID(uid) {
+		uid++
+	}
+	sender := &Sender{worker: "node"}
+	longest := "/" + strings.Repeat("é", 53)
+	for _, path := range []string{"/run/observer\x00.sock", longest + "x", "/" + strings.Repeat("a", 107), "", "/", "/run/", "/run/.", "/run/..", "/run/../sock", "//run/socket", "@abstract", "relative"} {
+		if err := meter.Observe(ctx, sender, path, uid); err != errInvalid {
+			t.Fatalf("invalid socket reached delivery for %q: %v", path, err)
+		}
+	}
+	if err := meter.Observe(ctx, sender, longest, uid); err != context.Canceled {
+		t.Fatal("rejected representable 107-byte path", err)
 	}
 }

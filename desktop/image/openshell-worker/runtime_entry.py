@@ -15,14 +15,18 @@ def digest(root, owner):
         info = path.lstat()
         if info.st_uid != owner or info.st_mode & 0o022:
             raise ValueError("runtime must be immutable to the service")
-        if stat.S_ISDIR(info.st_mode):
+        directory = stat.S_ISDIR(info.st_mode)
+        if not directory and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+            raise ValueError("expected private runtime files")
+        if not directory and path == root / "entry.py":
+            return
+        result.update(b"D" if directory else b"F")
+        result.update(os.fsencode(path.relative_to(root)) + b"\0")
+        result.update(stat.S_IMODE(info.st_mode).to_bytes(2, "big"))
+        if directory:
             for child in sorted(path.iterdir()):
                 visit(child)
-        elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("expected private runtime files")
-        elif path != root / "entry.py":
-            result.update(os.fsencode(path.relative_to(root)) + b"\0")
-            result.update(stat.S_IMODE(info.st_mode).to_bytes(2, "big"))
+        else:
             with path.open("rb") as stream:
                 result.update(hashlib.file_digest(stream, "sha256").digest())
 
@@ -34,7 +38,8 @@ def start(expected):
     try:
         root = Path(__file__).resolve(strict=True).parent
         if (root != Path("/usr/lib/openshell-worker/runtime") or
-                not sys.flags.isolated or not sys.flags.no_site or sys.version_info[:2] != (3, 13) or
+                not sys.flags.isolated or not sys.flags.no_site or not sys.flags.dont_write_bytecode or
+                sys.version_info[:2] != (3, 13) or
                 digest(root, 0) != expected):
             raise ValueError("unverified runtime")
         # The launcher is the one module we need from the trusted base

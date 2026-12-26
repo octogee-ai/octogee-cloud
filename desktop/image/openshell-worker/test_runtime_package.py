@@ -18,12 +18,31 @@ import runtime_entry
 
 class Payload(unittest.TestCase):
     def test_entry_uses_only_pinned_runtime_and_base_launcher(self):
+        self.invoke_entry("initialize")
+
+    def test_entry_requires_disabled_bytecode(self):
+        self.invoke_entry("write-bytecode")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux descriptor paths")
+    def test_serving_entry_pin_and_descriptor(self):
+        for mode in ("match", "mismatch", "unset", "ordinary-path"):
+            with self.subTest(mode=mode):
+                self.invoke_entry(mode)
+
+    def invoke_entry(self, mode):
         base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         runtime = base / "runtime"
         runtime.mkdir()
         runtime.chmod(0o755)
         shutil.copyfile(Path(runtime_entry.__file__), runtime / "entry.py")
-        (base / "worker.py").write_text("identity = 'trusted base'")
+        pin = hashlib.sha256((runtime / "entry.py").read_bytes()).hexdigest()
+        if mode in ("mismatch", "unset"):
+            pin = None if mode == "unset" else "0" * 64
+        (base / "worker.py").write_text(
+            f"QUALIFIED_SHA256 = {pin!r}\nidentity = 'trusted base'\n"
+            "def require(ok):\n"
+            "    if not ok: raise ValueError('rejected')\n"
+        )
         (runtime / "worker.py").write_text("raise RuntimeError('shadow launcher')")
         for name in ("worker_runtime.py", "workspace_runtime.py"):
             (base / name).write_text("raise RuntimeError('unverified sibling')")
@@ -38,24 +57,62 @@ class Payload(unittest.TestCase):
         # Map the fixed install path and root UID to this unprivileged test
         # directory. Use a fresh isolated interpreter with no cached modules.
         run = """
-import os, runpy, sys
+import errno, fcntl, os, runpy, sys
 from pathlib import Path
 from types import SimpleNamespace
 root = Path(sys.argv[1])
-entry = runpy.run_path(str(root / "entry.py"))
+mode = sys.argv[3]
+path = str(root / "entry.py")
+fd = None
+if mode in ("match", "mismatch", "unset"):
+    with open(path, "rb") as stream:
+        fd = fcntl.fcntl(stream, fcntl.F_DUPFD, 32)
+    path = f"/proc/self/fd/{fd}"
+command = "initialize" if mode in ("initialize", "write-bytecode") else "--bootstrap-fd"
+entry = runpy.run_path(path)
 start, digest = entry["start"], entry["digest"]
 start.__globals__.update(
     Path=lambda p: root if p == "/usr/lib/openshell-worker/runtime" else Path(p),
-    sys=SimpleNamespace(argv=["entry.py", "initialize"], flags=sys.flags, path=sys.path,
+    sys=SimpleNamespace(argv=[path, command], flags=sys.flags, path=sys.path,
                         modules=sys.modules, version_info=(3, 13), exit=sys.exit),
     digest=lambda path, owner: digest(path, os.getuid()),
 )
 start(sys.argv[2])
+if fd is not None:
+    try:
+        os.fstat(fd)
+    except OSError as err:
+        if err.errno != errno.EBADF:
+            raise
+    else:
+        raise AssertionError("entry descriptor leaked")
 """
-        result = subprocess.run([sys.executable, "-IBS", "-c", run, runtime, runtime_entry.digest(runtime, os.getuid())],
+        flags = "-IS" if mode == "write-bytecode" else "-IBS"
+        result = subprocess.run([sys.executable, flags, "-c", run, runtime, runtime_entry.digest(runtime, os.getuid()), mode],
                                 capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "trusted base pinned runtime")
+        if mode in ("initialize", "match"):
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "trusted base pinned runtime")
+        else:
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("refused startup", result.stderr)
+            self.assertEqual(result.stdout, "")
+        self.assertFalse((runtime / "__pycache__").exists())
+
+    def test_digest_binds_directories(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        blank = runtime_entry.digest(root, os.getuid())
+        folder = root / "empty"
+        folder.mkdir()
+        folder.chmod(0o755)
+        pinned = runtime_entry.digest(root, os.getuid())
+        self.assertNotEqual(blank, pinned)
+        for mode in (0o700, 0o750):
+            folder.chmod(mode)
+            self.assertNotEqual(runtime_entry.digest(root, os.getuid()), pinned)
+        folder.chmod(0o755)
+        folder.rename(root / "renamed")
+        self.assertNotEqual(runtime_entry.digest(root, os.getuid()), pinned)
 
     def test_concurrent_destination_is_never_replaced(self):
         self.assemble_fixture(race=True)

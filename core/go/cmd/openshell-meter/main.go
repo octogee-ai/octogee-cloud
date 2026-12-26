@@ -86,7 +86,7 @@ func runInput(path string, input io.Reader) error {
 		}
 	}
 	if o := c.Observer; o != nil {
-		if !filepath.IsAbs(o.Socket) || filepath.Clean(o.Socket) != o.Socket || !producer.ValidPeerUID(o.UID) || o.UID == uint32(os.Geteuid()) {
+		if !producer.ValidObserverSocket(o.Socket) || !producer.ValidPeerUID(o.UID) || o.UID == uint32(os.Geteuid()) {
 			return invalid
 		}
 		shutdown, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -72,9 +72,8 @@ func TestControllerAllocationLifecycle(t *testing.T) {
 	check(resumed, q, 1, 0)
 }
 
-// Two successive reservations belong to one Builder. A downlevel collector
-// persisted a second clock for only the first of them.
-func TestAllocationLegacyConflictWindow(t *testing.T) {
+func completedAllocations(t *testing.T) (*Service, Status, Status) {
+	t.Helper()
 	ctx := t.Context()
 	s, err := NewWithAllocationMeter(ctx, configured(t).db, testRoutes(), true)
 	requireOK(t, err)
@@ -85,6 +84,47 @@ func TestAllocationLegacyConflictWindow(t *testing.T) {
 	requireOK(t, err)
 	second, err := s.Inspect(ctx, request(2).PlacementID)
 	requireOK(t, err)
+	return s, first, second
+}
+
+// Invalid evidence for one placement must not hide unrelated valid usage
+// in the same owner's window.
+func TestInvalidAllocationEvidence(t *testing.T) {
+	ctx := t.Context()
+	s, first, second := completedAllocations(t)
+	p := first.Placement
+	q := usage.Query{Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, FromMS: p.ReservedAt.UnixMilli(), ToMS: second.RemovedAt.UnixMilli() + 1}
+	want := second.RemovedAt.UnixMilli() - second.Placement.ConfirmedAt.UnixMilli()
+	check := func(t *testing.T) {
+		t.Helper()
+		if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.AllocatedMS != want || want <= 0 {
+			t.Fatalf("expected one pending and %d valid ms, got %+v %v", want, r, err)
+		}
+	}
+	for _, field := range []string{"reservedAt", "confirmedAt", "expiresAt", "fencedAt"} {
+		t.Run(field, func(t *testing.T) {
+			s.mustExec(t, ctx, `UPDATE openshell_test.placements SET body=jsonb_set($2::jsonb,ARRAY[$3::text],'"not-a-time"') WHERE id=$1`, p.PlacementID, p, field)
+			check(t)
+		})
+	}
+	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$2 WHERE id=$1", p.PlacementID, p)
+	for _, missing := range []string{"creation", "removal"} {
+		t.Run(missing, func(t *testing.T) {
+			s.mustExec(t, ctx, `UPDATE openshell_test.allocations SET creating=$2,removing=$3 WHERE placement=$1`, p.PlacementID, missing != "creation", missing != "removal")
+			check(t)
+		})
+	}
+	t.Run("infinite", func(t *testing.T) {
+		s.mustExec(t, ctx, `UPDATE openshell_test.allocations SET creating=true,removing=true,stopped_at='infinity' WHERE placement=$1`, p.PlacementID)
+		check(t)
+	})
+}
+
+// Two successive reservations belong to one Builder. A downlevel collector
+// persisted a second clock for only the first of them.
+func TestAllocationLegacyConflictWindow(t *testing.T) {
+	ctx := t.Context()
+	s, first, second := completedAllocations(t)
 	p := first.Placement
 	q := usage.Query{Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, FromMS: first.RemovedAt.UnixMilli(), ToMS: second.RemovedAt.UnixMilli() + 1}
 	external := usage.Event{Version: 1, Environment: q.Environment, TenantID: p.TenantID, BuilderID: p.BuilderID, WorkerID: p.WorkerID, PlacementID: p.PlacementID, Epoch: int64(p.Epoch), AttemptID: "legacy", BootID: "boot", Sequence: 1, Kind: usage.AllocationStart, UnixMS: p.ReservedAt.UnixMilli()}
