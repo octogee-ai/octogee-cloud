@@ -10,6 +10,7 @@ on:
       - 'core/go/cmd/openshell-pool/**'
       - 'core/go/cmd/openshell-meter/**'
       - 'scripts/ops/qualify-openshell-runtime.sh'
+      - 'scripts/ops/test_qualify_openshell_runtime.py'
       - 'desktop/image/openshell-worker/**'
       - 'desktop/image/openshell-quota/**'
       - 'core/go/openshell*/**'
@@ -51,6 +52,7 @@ jobs:
           PG_FIXTURE: postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
         run: |
           shellcheck scripts/ops/qualify-openshell-runtime.sh
+          python3 -I scripts/ops/test_qualify_openshell_runtime.py
           docker pull "$PG_FIXTURE"
           bash scripts/ops/qualify-openshell-runtime.sh "$PG_FIXTURE"
       - name: Check non-serving worker bootstrap

@@ -62,7 +62,7 @@ func (o *Owner) Stage(a Confirmation) error {
 	return o.stage(a)
 }
 
-// StageDispatch reserves the next session transition on disk before the
+// StageDispatch reserves a new workload or session on disk before the
 // final lease check. Only a known refusal before dispatch can discard this
 // provisional tail. On a crash it remains pending for independent review.
 // check must be bounded and must not call back into the owner. A rejection
@@ -70,7 +70,7 @@ func (o *Owner) Stage(a Confirmation) error {
 func (o *Owner) StageDispatch(a Confirmation, check func() error) (rejection, failure error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if check == nil || a.Kind != usage.SessionStart || a.Sequence != o.head.Count+int64(len(o.head.Pending))+1 {
+	if check == nil || !isOpening(a.Kind) || a.Sequence != o.head.Count+int64(len(o.head.Pending))+1 {
 		return nil, errInvalid
 	}
 	before := o.head

@@ -19,17 +19,28 @@ func sameBinding(a, b pool.Placement) bool {
 // the tenant from a request, even if the owner is seeing this ID for the
 // first time. Compare the independent snapshot to the admission decision.
 type witnessHistory struct {
-	history  History
-	expected pool.Placement
+	history   History
+	expected  pool.Placement
+	openingMS int64
 }
 
 func (h *witnessHistory) Placement(ctx context.Context, id string, epoch uint64, seq int64) (pool.Placement, error) {
-	p, err := h.history.Placement(ctx, id, epoch, seq)
+	read, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	p, err := h.history.Placement(read, id, epoch, seq)
 	if err != nil {
 		return pool.Placement{}, err
 	}
 	if !sameBinding(h.expected, p) {
 		return pool.Placement{}, pool.ErrStale
+	}
+	// The ordered writer independently admitted this exact opening after
+	// its timestamp was durable. A later fence may reach history before
+	// Confirm. Keep the admitted snapshot for that ordinal only. Stops
+	// still see the fence, and the collector applies its own cutoff.
+	if h.openingMS != 0 && (p.Phase == "fenced" || p.Phase == "verified") &&
+		!p.FencedAt.IsZero() && p.FencedAt.UnixMilli() >= h.openingMS {
+		return h.expected, nil
 	}
 	return p, nil
 }
@@ -125,7 +136,7 @@ func (w *worker) observe(ctx context.Context, p pool.Placement, c producer.Confi
 	}
 	// A failed lookup fences dispatch. Still retain genuine subsequent
 	// stops, even though confirmation must wait for reconciliation.
-	if kind == usage.SessionStart {
+	if opening {
 		var rejected error
 		rejected, err = w.owner.StageDispatch(stamped, validate)
 		if rejected != nil {
@@ -150,9 +161,11 @@ func (w *worker) persist(h *witnessHistory) error {
 		if failure == nil {
 			h.expected = r.snapshot
 			// Cancellation fences admissions but must not discard a genuine stop.
-			ctx, end := context.WithTimeout(context.WithoutCancel(w.ctx), 5*time.Second)
-			failure = w.owner.Confirm(ctx, r.event)
-			end()
+			h.openingMS = 0
+			if r.event.Kind == usage.WorkloadStart || r.event.Kind == usage.SessionStart {
+				h.openingMS = r.event.UnixMS
+			}
+			failure = w.owner.Confirm(context.WithoutCancel(w.ctx), r.event)
 			if failure != nil {
 				w.fail(failure)
 			}

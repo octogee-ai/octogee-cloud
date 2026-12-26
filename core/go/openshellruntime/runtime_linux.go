@@ -287,19 +287,6 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	leased, expire := context.WithDeadlineCause(job, deadline, pool.ErrStale)
 	defer expire()
 	base := producer.Confirmation{WorkerID: p.WorkerID, BootID: w.cfg.Lifecycle.BootID, PlacementID: p.PlacementID, Epoch: p.Epoch, Realm: p.Realm, WorkspaceID: p.WorkspaceID, WorkloadID: q.WorkloadID, AttemptID: rand.Text()}
-	started, err := w.observe(leased, p, base, usage.WorkloadStart, nil)
-	if err != nil {
-		return err
-	}
-	unused--
-	if err = <-started; err != nil {
-		// A durable start outlives the failed lookup. Preserve the actual
-		// release time too, even though neither can be delivered yet.
-		if _, stopErr := w.observe(leased, p, base, usage.WorkloadStop, nil); stopErr != nil {
-			return errors.Join(err, stopErr)
-		}
-		return err
-	}
 	// Revalidate after all waits for the ordered writer and local sync.
 	validate := func() error {
 		probe, end := context.WithTimeout(leased, 3*time.Second)
@@ -315,6 +302,19 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 			return pool.ErrStale
 		}
 		return nil
+	}
+	started, err := w.observe(leased, p, base, usage.WorkloadStart, validate)
+	if err != nil {
+		return err
+	}
+	unused--
+	if err = <-started; err != nil {
+		// A durable start outlives the failed lookup. Preserve the actual
+		// release time too, even though neither can be delivered yet.
+		if _, stopErr := w.observe(leased, p, base, usage.WorkloadStop, nil); stopErr != nil {
+			return errors.Join(err, stopErr)
+		}
+		return err
 	}
 	err = invoke(func() error {
 		probe, stop := context.WithCancel(leased)
