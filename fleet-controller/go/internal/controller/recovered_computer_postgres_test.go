@@ -320,7 +320,7 @@ func TestPostgresRecoveredGatewayWithoutComputerRetires(t *testing.T) {
 	// Simulate an isolated gce-vm gateway whose first boot failed before any
 	// Compute Engine instance or home disk was created.
 	f.patchRoot(closingRow{"liveRelease": nil, "desiredStatus": "running"})
-	f.patchGuest(closingRow{"lifecycle": "provisioning", "release": 0, "vm": nil, "vmInstance": nil, "vmHome": nil, "heartbeat": closingRow{}})
+	f.patchGuest(closingRow{"lifecycle": "provisioning", "release": 0, "vm": nil, "vmInstance": nil, "vmHome": nil, "vmBootRecovery": nil, "heartbeat": closingRow{}})
 	f.check(f.db.Users.Patch(ctx, f.uid, closingRow{"home": closingRow{"computer": nil, "homeDisk": nil, "homeArchive": nil}}, nil))
 
 	out := f.post("/isolated-gateways/"+f.id+"/recover-unreachable", closingRow{"ownerUid": f.uid, "leaseId": "lease", "generation": 1, "authoritativeGatewayId": f.shared})
