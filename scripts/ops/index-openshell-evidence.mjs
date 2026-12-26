@@ -10,6 +10,33 @@ const check = ok => { if (!ok) throw new Error(); };
 const text = value => typeof value === "string" && value.trim().length > 0;
 const integer = n => Number.isSafeInteger(n) && n >= 0;
 
+// JSON.parse validates the grammar but discards duplicate members.
+// Scan the validated text, comparing decoded names within each object.
+function unambiguousJSON(bytes) {
+  const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  const data = JSON.parse(source);
+  const objects = [];
+  for (let i = 0; i < source.length; i++) {
+    if (source[i] === "{") {
+      check(objects.length < 128);
+      objects.push(new Set());
+    } else if (source[i] === "}") {
+      objects.pop();
+    } else if (source[i] === '"') {
+      const start = i++;
+      while (source[i] !== '"') i += source[i] === "\\" ? 2 : 1;
+      let end = i + 1;
+      while (/\s/.test(source[end])) end++;
+      if (source[end] !== ":") continue;
+      const key = JSON.parse(source.slice(start, i + 1));
+      const names = objects.at(-1);
+      check(!names.has(key));
+      names.add(key);
+    }
+  }
+  return data;
+}
+
 function load(name) {
   const fd = openSync(join(dir, name + ".json"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -18,7 +45,7 @@ function load(name) {
     const bytes = Buffer.alloc(st.size);
     check(readSync(fd, bytes) === st.size && readSync(fd, Buffer.alloc(1)) === 0);
     hashes[name] = sha256Hex(bytes);
-    const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    const data = unambiguousJSON(bytes);
     check(data && typeof data === "object" && !Array.isArray(data));
     return { bytes, data };
   } finally {

@@ -455,6 +455,10 @@ describe("offline OpenShell evidence index", () => {
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ reviewRequired: true, hashes: { receipt: digest, observed: observedTargetSha256 } });
     expect(result.stdout).not.toContain("openclawConfig");
+    // An escaped spelling of a nested key must collide with the plain spelling.
+    const ambiguous = JSON.stringify(withdrawal).replace('"mode":', String.raw`"m\u006fde":"allow","mode":`);
+    writeFileSync(path.join(dir, "withdrawal.json"), ambiguous);
+    expect(run("builder", dir).status).toBe(1);
     for (const change of [
       { timestamp: "2026-12-19T00:00:00Z" }, { activeSandboxContainers: 1 },
       { gatewayId: "different" }, { qualificationReceiptSha256: "e".repeat(64) },
@@ -491,6 +495,8 @@ describe("offline OpenShell evidence index", () => {
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ reviewRequired: true, allocatedMs: 878 });
     expect(result.stdout).not.toContain("private-owner");
+    writeFileSync(path.join(dir, "report.json"), '{"pending":1,' + JSON.stringify(report).slice(1));
+    expect(run("shared-empty", dir).status).toBe(1);
     for (const change of [{ pending: 1 }, { builderMs: 878 }, { sessions: [{}] }, { allocatedMs: 879 },
       { builderId: "wrong" }, { toMs: report.fromMs + 1500 }]) {
       put(dir, "report", { ...report, ...change });
