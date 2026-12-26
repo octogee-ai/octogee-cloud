@@ -335,4 +335,70 @@ func TestWriteFramePreservesCallerWriteDeadlineAndRespectsClosingCap(t *testing.
 			}
 		}
 	})
+
+	t.Run("clearing caller deadline mid-write preserves activeFrameDeadline", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		inWrite := make(chan struct{})
+		rec := &recordingDeadlineConn{
+			Conn:         c1,
+			onFirstWrite: func() { close(inWrite) },
+		}
+		conn := NewConn(rec, true, DefaultMaxPayload)
+
+		writeDone := make(chan error, 1)
+		go func() {
+			writeDone <- conn.WriteText(bytes.Repeat([]byte("m"), 32*1024))
+		}()
+		<-inWrite
+
+		// Clearing userWriteDeadline while writeFrame is active must keep activeFrameDeadline intact.
+		if err := conn.SetWriteDeadline(time.Time{}); err != nil {
+			t.Fatalf("SetWriteDeadline(zero): %v", err)
+		}
+		rec.mu.Lock()
+		if len(rec.deadlines) < 2 {
+			rec.mu.Unlock()
+			t.Fatalf("expected >= 2 SetWriteDeadline calls, got %v", rec.deadlines)
+		}
+		midWriteDeadline := rec.deadlines[len(rec.deadlines)-1]
+		rec.mu.Unlock()
+		if midWriteDeadline.IsZero() {
+			t.Fatalf("SetWriteDeadline(zero) during active write cleared socket deadline to zero: %v", rec.deadlines)
+		}
+
+		// Close pipe so the blocked writer exits promptly.
+		_ = c2.Close()
+		<-writeDone
+	})
+
+	t.Run("WriteClose never extends a shorter caller write deadline", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		rec := &recordingDeadlineConn{Conn: c1}
+		conn := NewConn(rec, true, DefaultMaxPayload)
+
+		shortDeadline := time.Now().Add(120 * time.Millisecond).Truncate(time.Millisecond)
+		if err := conn.SetWriteDeadline(shortDeadline); err != nil {
+			t.Fatalf("SetWriteDeadline: %v", err)
+		}
+
+		// Peer never reads; WriteClose must honor shortDeadline (< closeWriteTimeout) at both assignments.
+		_ = conn.WriteClose(1000, "tight budget")
+
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		if len(rec.deadlines) < 3 {
+			t.Fatalf("expected >= 3 SetWriteDeadline calls, got %v", rec.deadlines)
+		}
+		for i, d := range rec.deadlines {
+			if d.IsZero() || d.After(shortDeadline) {
+				t.Fatalf("deadline[%d] = %v extended past caller shortDeadline %v (all=%v)", i, d, shortDeadline, rec.deadlines)
+			}
+		}
+	})
 }

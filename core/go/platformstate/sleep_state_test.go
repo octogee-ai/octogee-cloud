@@ -172,6 +172,15 @@ func TestSleepStateRepoInputValidation(t *testing.T) {
 	if err := repo.AbortSleepPrep(ctx, "gw-1", -1, 100, "busy"); !errors.As(err, &malformed) {
 		t.Fatalf("AbortSleepPrep negative epoch: got %v", err)
 	}
+	if _, err := repo.ClaimExpiredSleepPrep(ctx, "gw-1", -1, "leader-1", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimExpiredSleepPrep negative epoch: got %v", err)
+	}
+	if _, err := repo.ClaimExpiredSleepPrep(ctx, "gw-1", 1, "", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimExpiredSleepPrep empty owner: got %v", err)
+	}
+	if _, err := repo.ClaimExpiredSleepPrep(ctx, "gw-1", 1, "leader-1", 200, 100); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimExpiredSleepPrep deadline < now: got %v", err)
+	}
 	if err := repo.CommitAwake(ctx, "gw-1", -1, "http://10.0.0.1:3001", 100); !errors.As(err, &malformed) {
 		t.Fatalf("CommitAwake negative epoch: got %v", err)
 	}

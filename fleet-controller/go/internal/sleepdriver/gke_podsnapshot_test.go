@@ -505,7 +505,7 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 		}
 	})
 
-	t.Run("cleans up orphan snapshot only when deployment still has positive replicas", func(t *testing.T) {
+	t.Run("cleans up orphan snapshot only on deterministic 4xx scale rejection", func(t *testing.T) {
 		var mu sync.Mutex
 		var deleted []string
 		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -529,13 +529,8 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 					"status": map[string]any{"ready": true},
 				})
 			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-2":
-				w.WriteHeader(http.StatusInternalServerError)
-				_, _ = w.Write([]byte("scale boom"))
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-2":
-				writeJSONResp(w, http.StatusOK, map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-2"},
-					"spec":     map[string]any{"replicas": 1},
-				})
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte("forbidden"))
 			case r.Method == http.MethodDelete:
 				deleted = append(deleted, r.URL.Path)
 				w.WriteHeader(http.StatusOK)
@@ -554,19 +549,20 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 			GatewayID: "gw-2", Namespace: "prod", PodName: "octogee-gateway-gw-2-abc", PodUID: "uid-2", SleepEpoch: 9,
 		})
 		if err == nil {
-			t.Fatal("expected Freeze to fail on scale error")
+			t.Fatal("expected Freeze to fail on 403 scale rejection")
 		}
 		mu.Lock()
 		defer mu.Unlock()
 		if len(deleted) != 2 {
-			t.Fatalf("expected cleanup of both PodSnapshot and trigger when replicas confirmed > 0, got %v", deleted)
+			t.Fatalf("expected cleanup of both PodSnapshot and trigger on deterministic 403 rejection, got %v", deleted)
 		}
 	})
 
-	t.Run("preserves ready snapshot when scale patch commits replicas=0 before returning error", func(t *testing.T) {
+	t.Run("preserves ready snapshot on ambiguous/timed-out scale error even if GET still sees replicas=1", func(t *testing.T) {
 		var mu sync.Mutex
 		var deleted []string
-		serverReplicas := 1
+		// Server still reports replicas=1 when client times out (simulating a delayed
+		// PATCH that commits at the API server moments later).
 		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -588,13 +584,11 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 					"status": map[string]any{"ready": true},
 				})
 			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-2b":
-				// Simulate Kubernetes applying replicas=0 while the client observes a response error.
-				serverReplicas = 0
 				w.WriteHeader(http.StatusGatewayTimeout)
 			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-2b":
 				writeJSONResp(w, http.StatusOK, map[string]any{
 					"metadata": map[string]any{"name": "octogee-gateway-gw-2b"},
-					"spec":     map[string]any{"replicas": serverReplicas},
+					"spec":     map[string]any{"replicas": 1},
 				})
 			case r.Method == http.MethodDelete:
 				deleted = append(deleted, r.URL.Path)
@@ -614,12 +608,12 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 			GatewayID: "gw-2b", Namespace: "prod", PodName: "octogee-gateway-gw-2b-abc", PodUID: "uid-2b", SleepEpoch: 11,
 		})
 		if err == nil {
-			t.Fatal("expected Freeze to fail on ambiguous scale error")
+			t.Fatal("expected Freeze to fail on ambiguous 504 scale error")
 		}
 		mu.Lock()
 		defer mu.Unlock()
 		if len(deleted) != 0 {
-			t.Fatalf("expected snapshot preserved when deployment re-read shows replicas=0, but deleted %v", deleted)
+			t.Fatalf("expected snapshot preserved on ambiguous 504 scale error, but deleted %v", deleted)
 		}
 	})
 

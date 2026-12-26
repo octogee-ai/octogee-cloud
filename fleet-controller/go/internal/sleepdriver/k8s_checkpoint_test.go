@@ -261,9 +261,7 @@ func TestK8sCheckpointFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 	var mu sync.Mutex
 	var deleteCalls int
 	podUID := "uid-actual"
-	scaleFail := false
-	scaleMutatesBeforeErr := false
-	serverReplicas := 1
+	scaleStatus := http.StatusOK
 
 	k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -281,21 +279,16 @@ func TestK8sCheckpointFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 			deleteCalls++
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/eks/deployments/octogee-gateway-gw-1":
-			if scaleMutatesBeforeErr {
-				serverReplicas = 0
-				w.WriteHeader(http.StatusGatewayTimeout)
+			if scaleStatus != http.StatusOK {
+				w.WriteHeader(scaleStatus)
 				return
 			}
-			if scaleFail {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			serverReplicas = 0
 			writeJSONResp(w, http.StatusOK, map[string]any{})
 		case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/eks/deployments/octogee-gateway-gw-1":
+			// Simulate delayed PATCH commit where an immediate GET would still see replicas=1.
 			writeJSONResp(w, http.StatusOK, map[string]any{
 				"metadata": map[string]any{"name": "octogee-gateway-gw-1"},
-				"spec":     map[string]any{"replicas": serverReplicas},
+				"spec":     map[string]any{"replicas": 1},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/eks/pods":
 			writeJSONResp(w, http.StatusOK, map[string]any{
@@ -327,42 +320,38 @@ func TestK8sCheckpointFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 		t.Fatalf("expected UID mismatch error, got %v", err)
 	}
 
-	// 2. Confirmed scale-to-zero failure (re-read shows replicas=1) cleans up checkpoint.
+	// 2. Deterministic 403 rejection cleans up newly created checkpoint.
 	mu.Lock()
-	scaleFail = true
-	serverReplicas = 1
+	scaleStatus = http.StatusForbidden
 	mu.Unlock()
 	_, err = drv.Freeze(context.Background(), GatewaySleepTarget{
 		GatewayID: "gw-1", Namespace: "eks", PodName: "octogee-gateway-gw-1-p", PodUID: "uid-actual",
 	})
 	if err == nil {
-		t.Fatal("expected Freeze to fail when deployment scale fails")
+		t.Fatal("expected Freeze to fail on 403 rejection")
 	}
 	mu.Lock()
 	if deleteCalls != 1 {
 		mu.Unlock()
 		t.Fatalf("deleteCalls = %d, want 1 orphan checkpoint cleanup", deleteCalls)
 	}
-	// 3. Ambiguous scale-to-zero error where server already mutated replicas=0 preserves checkpoint.
-	scaleFail = false
-	scaleMutatesBeforeErr = true
-	serverReplicas = 1
+	// 3. Ambiguous 504 scale error preserves checkpoint even when GET still sees replicas=1.
+	scaleStatus = http.StatusGatewayTimeout
 	mu.Unlock()
 
 	_, err = drv.Freeze(context.Background(), GatewaySleepTarget{
 		GatewayID: "gw-1", Namespace: "eks", PodName: "octogee-gateway-gw-1-p", PodUID: "uid-actual",
 	})
 	if err == nil {
-		t.Fatal("expected Freeze to fail on ambiguous scale-to-zero error")
+		t.Fatal("expected Freeze to fail on ambiguous 504 scale error")
 	}
 	mu.Lock()
 	if deleteCalls != 1 {
 		mu.Unlock()
-		t.Fatalf("deleteCalls = %d, want 1 (must preserve checkpoint when re-read confirms replicas=0)", deleteCalls)
+		t.Fatalf("deleteCalls = %d, want 1 (must preserve checkpoint on ambiguous scale error)", deleteCalls)
 	}
 	// 4. Once scale-to-zero commits, waitForZeroRunningPods timeout preserves the checkpoint.
-	scaleMutatesBeforeErr = false
-	serverReplicas = 1
+	scaleStatus = http.StatusOK
 	mu.Unlock()
 
 	waitCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)

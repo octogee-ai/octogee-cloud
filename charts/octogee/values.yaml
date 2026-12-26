@@ -300,6 +300,13 @@ gatewayFleet:
   # for sleeping/resuming isolated Builder pods. Defaults off.
   podSnapshots:
     enabled: false
+    # Two-step upgrade guard for isolated-namespace installs:
+    #   1. Upgrade with useGatewayNamespace: false (default) so Helm installs
+    #      podsnapshot.gke.io RBAC onto Role/glm-controller-gateways first.
+    #   2. Set useGatewayNamespace: true alongside enabled: true to render
+    #      PodSnapshotStorageConfig and PodSnapshotPolicy in the isolated
+    #      gateway namespace once the RBAC is live.
+    useGatewayNamespace: false
     storageConfigName: octogee-gateway-snapshots
     policyName: octogee-gateway-sleep-policy
     gcsBucket: ""

@@ -26,6 +26,11 @@ type fakeReaperStore struct {
 	lastCommitSnapRef      string
 	lastCommitPosts        map[string]string
 	abortPrepCalls         int
+	claimPrepCalls         int
+	claimPrepFenceMismatch bool
+	commitAwakeCalls       int
+	lastCommitAwakeEpoch   int64
+	lastCommitAwakeOrigin  string
 	abortWakeCalls         int
 	lastAbortWakeMode      string
 	abortPrepFenceMismatch bool
@@ -75,6 +80,30 @@ func (s *fakeReaperStore) AbortSleepPrep(_ context.Context, gatewayID string, _,
 	return nil
 }
 
+func (s *fakeReaperStore) ClaimExpiredSleepPrep(_ context.Context, gatewayID string, expectedEpoch int64, _ string, _, _ int64) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.claimPrepCalls++
+	if s.claimPrepFenceMismatch {
+		return 0, &platformstate.FenceMismatchError{
+			Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
+			Fence:    "sleepState",
+			Expected: platformstate.SleepStateSleepingPrep,
+			Actual:   platformstate.SleepStateSleeping,
+		}
+	}
+	return expectedEpoch + 1, nil
+}
+
+func (s *fakeReaperStore) CommitAwake(_ context.Context, _ string, expectedEpoch int64, origin string, _ int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.commitAwakeCalls++
+	s.lastCommitAwakeEpoch = expectedEpoch
+	s.lastCommitAwakeOrigin = origin
+	return nil
+}
+
 func (s *fakeReaperStore) AbortWake(_ context.Context, _ string, _, _ int64, wakeMode, _ string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -119,12 +148,12 @@ func (d *mockDriver) Freeze(_ context.Context, target sleepdriver.GatewaySleepTa
 	ref.Release = target.Release
 	return ref, nil
 }
-func (d *mockDriver) Restore(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.SnapshotRef) (sleepdriver.WakeResult, error) {
+func (d *mockDriver) Restore(_ context.Context, target sleepdriver.GatewaySleepTarget, _ sleepdriver.SnapshotRef) (sleepdriver.WakeResult, error) {
 	d.restoreCalls++
 	if d.restoreErr != nil {
 		return sleepdriver.WakeResult{}, d.restoreErr
 	}
-	return sleepdriver.WakeResult{}, nil
+	return sleepdriver.WakeResult{Origin: "http://10.4.2.88:3001", PodName: "restored-" + target.GatewayID}, nil
 }
 func (d *mockDriver) DeleteSnapshot(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.SnapshotRef) error {
 	d.deleteCalls++
@@ -434,22 +463,36 @@ func TestSleepReaperPrunesStaleDeferralsAndAbortsPrepOnCommitFailure(t *testing.
 		t.Fatalf("abortPrepCalls = %d, want 0 (must leave row in sleeping_prep until recovery restores deployment)", store.abortPrepCalls)
 	}
 
-	// 4. Expired sleeping_prep reaper restores the Deployment before aborting
-	// prep, and skips AbortSleepPrep if Restore fails.
+	// 4. Expired sleeping_prep reaper fences via ClaimExpiredSleepPrep BEFORE
+	// calling driver.Restore: if CommitSleeping already won after ListExpiredTransitions,
+	// driver.Restore must NOT be called on the committed sleeping gateway.
 	store.expired = []platformstate.GatewaySleepState{
 		{GatewayID: "gw-leak-1", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 11},
 	}
-	drv.restoreErr = errors.New("kube api unavailable")
+	store.claimPrepFenceMismatch = true
 	reapRes, err := reaper.RunExpiredTransitionReaperTick(context.Background())
-	if err != nil || reapRes.ReapedPrep != 0 || store.abortPrepCalls != 0 || drv.restoreCalls != 1 {
-		t.Fatalf("failed-restore reap = (%+v, %v) abort=%d restore=%d, want ReapedPrep=0 abort=0 restore=1",
-			reapRes, err, store.abortPrepCalls, drv.restoreCalls)
+	if err != nil || reapRes.FenceRaces != 1 || reapRes.ReapedPrep != 0 || drv.restoreCalls != 0 {
+		t.Fatalf("concurrent-commit reap = (%+v, %v) restore=%d, want FenceRaces=1 ReapedPrep=0 restore=0",
+			reapRes, err, drv.restoreCalls)
 	}
 
+	// 5. When ClaimExpiredSleepPrep wins and Restore fails, reaper reverts waking -> sleeping (cold_boot)
+	// via AbortWake and never calls CommitAwake.
+	store.claimPrepFenceMismatch = false
+	drv.restoreErr = errors.New("kube api unavailable")
+	reapRes, err = reaper.RunExpiredTransitionReaperTick(context.Background())
+	if err != nil || reapRes.ReapedPrep != 0 || store.commitAwakeCalls != 0 || store.abortWakeCalls != 1 || drv.restoreCalls != 1 {
+		t.Fatalf("failed-restore reap = (%+v, %v) commitAwake=%d abortWake=%d restore=%d, want ReapedPrep=0 commitAwake=0 abortWake=1 restore=1",
+			reapRes, err, store.commitAwakeCalls, store.abortWakeCalls, drv.restoreCalls)
+	}
+
+	// 6. When ClaimExpiredSleepPrep and Restore both succeed, reaper commits awake
+	// with the fenced epoch (12) and newly restored pod origin.
 	drv.restoreErr = nil
 	reapRes, err = reaper.RunExpiredTransitionReaperTick(context.Background())
-	if err != nil || reapRes.ReapedPrep != 1 || store.abortPrepCalls != 1 || drv.restoreCalls != 2 {
-		t.Fatalf("successful-restore reap = (%+v, %v) abort=%d restore=%d, want ReapedPrep=1 abort=1 restore=2",
-			reapRes, err, store.abortPrepCalls, drv.restoreCalls)
+	if err != nil || reapRes.ReapedPrep != 1 || store.commitAwakeCalls != 1 ||
+		store.lastCommitAwakeEpoch != 12 || store.lastCommitAwakeOrigin != "http://10.4.2.88:3001" || drv.restoreCalls != 2 {
+		t.Fatalf("successful-restore reap = (%+v, %v) commitAwake=%d epoch=%d origin=%q restore=%d",
+			reapRes, err, store.commitAwakeCalls, store.lastCommitAwakeEpoch, store.lastCommitAwakeOrigin, drv.restoreCalls)
 	}
 }

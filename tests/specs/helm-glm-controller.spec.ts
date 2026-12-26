@@ -689,7 +689,9 @@ describe("glm-controller chart", () => {
     const defaultRole = parse(findDoc(helmTemplate(), "Role", "glm-controller") ?? "") as {
       rules: Array<{ apiGroups: string[]; resources: string[]; resourceNames?: string[]; verbs: string[] }>;
     };
-    const psRules = defaultRole.rules.filter((rule) => rule.apiGroups.includes("podsnapshot.gke.io"));
+    const psRules = defaultRole.rules.filter((rule) =>
+      rule.apiGroups.some((group) => group === "podsnapshot.gke.io"),
+    );
 
     expect(psRules).toContainEqual({
       apiGroups: ["podsnapshot.gke.io"],
@@ -715,21 +717,23 @@ describe("glm-controller chart", () => {
     });
 
     const customRole = parse(findDoc(helmTemplate({
-      "global.gatewayFleet.podSnapshots.policyName": "custom-sleep-policy",
-      "global.gatewayFleet.podSnapshots.storageConfigName": "custom-snap-storage",
+      "podSnapshots.policyName": "local-sleep-policy",
+      "podSnapshots.storageConfigName": "local-snap-storage",
+      "global.gatewayFleet.podSnapshots.policyName": "global-sleep-policy",
+      "global.gatewayFleet.podSnapshots.storageConfigName": "global-snap-storage",
     }), "Role", "glm-controller") ?? "") as {
       rules: Array<{ apiGroups: string[]; resources: string[]; resourceNames?: string[]; verbs: string[] }>;
     };
     expect(customRole.rules).toContainEqual({
       apiGroups: ["podsnapshot.gke.io"],
       resources: ["podsnapshotpolicies"],
-      resourceNames: ["custom-sleep-policy"],
+      resourceNames: ["global-sleep-policy"],
       verbs: ["get", "update", "patch", "delete"],
     });
     expect(customRole.rules).toContainEqual({
       apiGroups: ["podsnapshot.gke.io"],
       resources: ["podsnapshotstorageconfigs"],
-      resourceNames: ["custom-snap-storage"],
+      resourceNames: ["global-snap-storage"],
       verbs: ["get", "update", "patch", "delete"],
     });
   });

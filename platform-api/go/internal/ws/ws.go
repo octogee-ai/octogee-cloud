@@ -50,18 +50,19 @@ func (e *CloseError) Error() string {
 }
 
 type Conn struct {
-	raw               net.Conn
-	br                *bufio.Reader
-	bw                *bufio.Writer
-	isServer          bool
-	maxPayload        int64
-	writeMu           sync.Mutex
-	deadlineMu        sync.Mutex
-	userWriteDeadline time.Time
-	closing           bool
-	closeDeadline     time.Time
-	closed            atomic.Bool
-	onPong            func()
+	raw                 net.Conn
+	br                  *bufio.Reader
+	bw                  *bufio.Writer
+	isServer            bool
+	maxPayload          int64
+	writeMu             sync.Mutex
+	deadlineMu          sync.Mutex
+	userWriteDeadline   time.Time
+	activeFrameDeadline time.Time
+	closing             bool
+	closeDeadline       time.Time
+	closed              atomic.Bool
+	onPong              func()
 }
 
 func NewConn(raw net.Conn, isServer bool, maxPayload int64) *Conn {
@@ -98,18 +99,16 @@ func earlierDeadline(a, b time.Time) time.Time {
 	return b
 }
 
-func (c *Conn) effectiveWriteDeadlineLocked(defaultDeadline time.Time) time.Time {
-	d := earlierDeadline(c.userWriteDeadline, defaultDeadline)
-	if c.closing {
-		d = earlierDeadline(d, c.closeDeadline)
-	}
-	return d
+func (c *Conn) applyEffectiveWriteDeadlineLocked() error {
+	d := earlierDeadline(c.userWriteDeadline, c.activeFrameDeadline)
+	d = earlierDeadline(d, c.closeDeadline)
+	return c.raw.SetWriteDeadline(d)
 }
 
 func (c *Conn) SetWriteDeadline(t time.Time) error {
 	c.deadlineMu.Lock()
 	c.userWriteDeadline = t
-	err := c.raw.SetWriteDeadline(c.effectiveWriteDeadlineLocked(time.Time{}))
+	err := c.applyEffectiveWriteDeadlineLocked()
 	c.deadlineMu.Unlock()
 	return err
 }
@@ -470,13 +469,15 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 		c.deadlineMu.Unlock()
 		return net.ErrClosed
 	}
-	_ = c.raw.SetWriteDeadline(c.effectiveWriteDeadlineLocked(time.Now().Add(defaultWriteTimeout)))
+	c.activeFrameDeadline = time.Now().Add(defaultWriteTimeout)
+	_ = c.applyEffectiveWriteDeadlineLocked()
 	c.deadlineMu.Unlock()
 
 	err := c.writeFrameLocked(opcode, payload)
 
 	c.deadlineMu.Lock()
-	_ = c.raw.SetWriteDeadline(c.effectiveWriteDeadlineLocked(time.Time{}))
+	c.activeFrameDeadline = time.Time{}
+	_ = c.applyEffectiveWriteDeadlineLocked()
 	c.deadlineMu.Unlock()
 	return err
 }
@@ -551,11 +552,12 @@ func (c *Conn) WritePing(payload []byte) error {
 func (c *Conn) writeCloseFrame(code int, reason string) error {
 	// Record closing state and shorten the write deadline under deadlineMu
 	// before acquiring writeMu so a stalled or racing writer cannot extend the
-	// deadline past shutdown or deadlock close.
+	// deadline past shutdown or deadlock close, while never extending a shorter
+	// caller-configured userWriteDeadline.
 	c.deadlineMu.Lock()
 	c.closing = true
 	c.closeDeadline = time.Now().Add(closeWriteTimeout)
-	_ = c.raw.SetWriteDeadline(c.closeDeadline)
+	_ = c.applyEffectiveWriteDeadlineLocked()
 	c.deadlineMu.Unlock()
 
 	c.writeMu.Lock()
@@ -563,7 +565,7 @@ func (c *Conn) writeCloseFrame(code int, reason string) error {
 
 	c.deadlineMu.Lock()
 	c.closeDeadline = time.Now().Add(closeWriteTimeout)
-	_ = c.raw.SetWriteDeadline(c.closeDeadline)
+	_ = c.applyEffectiveWriteDeadlineLocked()
 	c.deadlineMu.Unlock()
 	if len(reason) > 123 {
 		cut := 123

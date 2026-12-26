@@ -1712,9 +1712,8 @@ func (c *SleepWakeCoordinator) RecordActivity(gatewayID string) {
 	if c == nil || gatewayID == "" {
 		return
 	}
-	nowMs := c.now().UnixMilli()
 	c.activityMu.Lock()
-	c.recordActivityLocked(gatewayID, nowMs)
+	c.recordActivityLocked(gatewayID, c.now().UnixMilli())
 	c.activityMu.Unlock()
 }
 
@@ -1724,16 +1723,15 @@ func (c *SleepWakeCoordinator) TrackConnection(gatewayID string) func() {
 	if c == nil || gatewayID == "" {
 		return func() {}
 	}
-	nowMs := c.now().UnixMilli()
 	c.activityMu.Lock()
-	entry := c.recordActivityLocked(gatewayID, nowMs)
+	entry := c.recordActivityLocked(gatewayID, c.now().UnixMilli())
 	entry.activeConnections++
 	c.activityMu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			relMs := c.now().UnixMilli()
 			c.activityMu.Lock()
+			relMs := c.now().UnixMilli()
 			if relMs > entry.lastActivityMs {
 				entry.lastActivityMs = relMs
 			}
@@ -1802,8 +1800,6 @@ func (c *SleepWakeCoordinator) FlushActivity(ctx context.Context) error {
 	if c == nil || c.controllerURL == "" {
 		return nil
 	}
-	nowMs := c.now().UnixMilli()
-
 	type pendingEntry struct {
 		gatewayID string
 		tsMs      int64
@@ -1811,6 +1807,7 @@ func (c *SleepWakeCoordinator) FlushActivity(ctx context.Context) error {
 	}
 
 	c.activityMu.Lock()
+	nowMs := c.now().UnixMilli()
 	pending := make([]pendingEntry, 0, len(c.activity))
 	for gwID, entry := range c.activity {
 		if entry.activeConnections > 0 {

@@ -1744,4 +1744,43 @@ func TestSleepWakeActivityConcurrentFlushRemoveStateAndRetryNoLoss(t *testing.T)
 	if err := coord.FlushActivity(context.Background()); err != nil {
 		t.Fatalf("final FlushActivity err = %v", err)
 	}
+
+	// Verify RecordActivity samples c.now() INSIDE activityMu so a caller blocked
+	// behind an eviction never recreates an evicted entry with an older timestamp.
+	var clockMs atomic.Int64
+	clockMs.Store(1000)
+	orderedCoord := NewSleepWakeCoordinator(SleepWakeOptions{
+		ControllerURL: "http://127.0.0.1:1",
+		Now:           func() time.Time { return time.UnixMilli(clockMs.Load()) },
+		HTTPClient: &http.Client{
+			Transport: testSleepRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"accepted":1}`)),
+				}, nil
+			}),
+		},
+	})
+	defer orderedCoord.Close()
+
+	// Hold activityMu while launching RecordActivity, advance the clock to 5000,
+	// then release activityMu: RecordActivity must sample 5000 (not pre-lock 1000).
+	orderedCoord.activityMu.Lock()
+	recDone := make(chan struct{})
+	go func() {
+		defer close(recDone)
+		orderedCoord.RecordActivity("gw-clock-order")
+	}()
+	time.Sleep(10 * time.Millisecond)
+	clockMs.Store(5000)
+	orderedCoord.activityMu.Unlock()
+	<-recDone
+
+	orderedCoord.activityMu.RLock()
+	gotTs := orderedCoord.activity["gw-clock-order"].lastActivityMs
+	orderedCoord.activityMu.RUnlock()
+	if gotTs != 5000 {
+		t.Fatalf("RecordActivity recorded timestamp %d, want 5000 (must sample clock under activityMu)", gotTs)
+	}
 }

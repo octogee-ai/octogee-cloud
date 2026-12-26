@@ -239,11 +239,11 @@ func (d *K8sCheckpointDriver) Freeze(ctx context.Context, target GatewaySleepTar
 	}
 
 	if err := scaleGatewayDeployment(ctx, d.client, ns, target.GatewayID, 0, nil); err != nil {
-		// Only delete the newly created checkpoint when a fresh read confirms
-		// the Deployment still has positive replicas. If the scale-to-zero
-		// patch committed before the response dropped/timed out (or if the
-		// re-read fails), preserve the checkpoint artifact for recovery.
-		if deploymentConfirmedPositiveReplicas(d.client, ns, target.GatewayID) {
+		// Only delete the newly created checkpoint on a deterministic API-server
+		// rejection (400/403/404/422) proving the patch was never applied. On
+		// ambiguous/transient errors (timeout, network error, 5xx), a delayed
+		// PATCH may still scale the Deployment to 0, so preserve the checkpoint.
+		if isDeterministicKubeRejection(err) {
 			cleanupOrphan()
 		}
 		return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)

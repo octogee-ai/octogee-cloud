@@ -284,12 +284,40 @@ describe("umbrella chart security hardening", () => {
     );
     expect((glmIngressRule?.ports ?? []).map((p: Doc) => p.port)).toEqual([3099, 3003]);
 
-    // 2. Both control-plane Role/glm-controller and isolated Role/glm-controller-gateways
-    // grant Helm upgrade permissions scoped via resourceNames to the exact rendered CR names.
-    const policyDoc = findParsed(docs, "PodSnapshotPolicy", "custom-sleep-policy");
-    const storageDoc = findParsed(docs, "PodSnapshotStorageConfig", "custom-snap-storage");
-    expect(policyDoc?.metadata.namespace).toBe("octogee-test-gateways");
-    expect(storageDoc?.metadata.namespace).toBe("octogee-test-gateways");
+    // 2. Step-1 safe upgrade default: useGatewayNamespace defaults to false so
+    // PodSnapshotPolicy and PodSnapshotStorageConfig stay in the control-plane
+    // namespace while Role/glm-controller-gateways installs the new RBAC first.
+    const policyDocDefault = findParsed(docs, "PodSnapshotPolicy", "custom-sleep-policy");
+    const storageDocDefault = findParsed(docs, "PodSnapshotStorageConfig", "custom-snap-storage");
+    expect(policyDocDefault?.metadata.namespace).toBe("octogee-test");
+    expect(storageDocDefault?.metadata.namespace).toBe("octogee-test");
+
+    // Step-2 opt-in: setting useGatewayNamespace=true moves both CRs into the
+    // isolated gateway namespace once Role/glm-controller-gateways RBAC is live.
+    const docsGatewayNs = parseAll(
+      chart.helmTemplate({
+        namespace: "octogee-test",
+        sets: {
+          "networkPolicy.enforceDefaultDeny": "true",
+          "networkPolicy.controlPlaneCidr": "172.16.0.0/28",
+          "networkPolicy.privateServicesCidr": "10.10.0.0/16",
+          "networkPolicy.serviceCidr": "10.96.0.0/12",
+          "projectRunner.apiServerEgressCidrs[0]": "10.0.0.1/32",
+          "gateway-edge.port": "3099",
+          "gatewayFleet.isolatedNamespace.enabled": "true",
+          "global.gatewayFleet.isolatedNamespace.enabled": "true",
+          "gatewayFleet.podSnapshots.enabled": "true",
+          "gatewayFleet.podSnapshots.useGatewayNamespace": "true",
+          "gatewayFleet.podSnapshots.gcsBucket": "gs-test-snapshots",
+          "global.gatewayFleet.podSnapshots.policyName": "custom-sleep-policy",
+          "global.gatewayFleet.podSnapshots.storageConfigName": "custom-snap-storage",
+        },
+      }),
+    );
+    const policyDocGwNs = findParsed(docsGatewayNs, "PodSnapshotPolicy", "custom-sleep-policy");
+    const storageDocGwNs = findParsed(docsGatewayNs, "PodSnapshotStorageConfig", "custom-snap-storage");
+    expect(policyDocGwNs?.metadata.namespace).toBe("octogee-test-gateways");
+    expect(storageDocGwNs?.metadata.namespace).toBe("octogee-test-gateways");
 
     for (const roleName of ["glm-controller", "glm-controller-gateways"]) {
       const role = findParsed(docs, "Role", roleName);
