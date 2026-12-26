@@ -69,7 +69,8 @@ func decode(input io.Reader) (request, error) {
 		}
 		r = read.request
 	}
-	if r.Op != "refresh" && r.Expected != nil || r.Op != "refresh" && r.Op != "reconcile" && r.Proofs != nil ||
+	manual := r.Op == "refresh" || r.Op == "reindex"
+	if !manual && r.Expected != nil || !manual && r.Op != "reconcile" && r.Proofs != nil ||
 		r.Op != "reconcile" && r.Op != "monitor" && r.Lookback != 0 ||
 		r.Op != "prune" && (r.KeepDays != 0 || r.Generation != nil) {
 		return r, pool.ErrInvalid
@@ -79,8 +80,8 @@ func decode(input io.Reader) (request, error) {
 		if r.Query != (usage.Query{Environment: "test"}) {
 			return r, pool.ErrInvalid
 		}
-	case "refresh":
-		if r.Expected == nil {
+	case "refresh", "reindex":
+		if r.Expected == nil || r.Op == "reindex" && (*r.Expected < 1 || *r.Expected > 64) {
 			return r, pool.ErrInvalid
 		}
 	case "reconcile", "monitor":
@@ -143,6 +144,9 @@ func run(ctx context.Context, r request) (any, error) {
 		a.Authority = key
 		if r.Op == "reconcile" {
 			return a.ReconcileDays(ctx, r.TenantID, r.BuilderID, r.Lookback, r.Proofs)
+		}
+		if r.Op == "reindex" {
+			return "indexed", a.Reindex(ctx, r.Query, *r.Expected, r.Proofs)
 		}
 		return a.Refresh(ctx, r.Query, *r.Expected, r.Proofs)
 	}

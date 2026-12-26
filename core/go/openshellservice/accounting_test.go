@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -471,5 +472,77 @@ func TestMonitorUTCOffsetBoundaries(t *testing.T) {
 	}
 	if h.current(start, start.Add(-3*time.Second), start) || h.current(start, start, start.Add(-time.Second)) {
 		t.Fatal("clock rollback went unobserved")
+	}
+}
+
+func TestUsageArchiveReplayLegacyCorrections(t *testing.T) {
+	ctx := t.Context()
+	a, q, samples := legacyCorrectionFixture(t)
+	history, err := a.Read(ctx, q, true)
+	requireOK(t, err)
+	if err := a.Reindex(ctx, q, 2, samples[:1]); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("replayed out of order", err)
+	}
+	if err := a.Reindex(ctx, q, 1, samples[:1]); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("incomplete proof set approved", err)
+	}
+	requireOK(t, a.Reindex(ctx, q, 1, samples))
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, samples[:1]); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("incomplete migration permitted safe-looking bundle", err)
+	}
+	if _, err := a.ReconcileDays(ctx, q.TenantID, "another", 1, nil); err != nil {
+		t.Fatal("migration blocked another owner", err)
+	}
+	for i := 0; i < 2; i++ {
+		requireOK(t, a.Reindex(ctx, q, 2, samples[:1]))
+		requireOK(t, a.Reindex(ctx, q, 1, samples))
+	}
+	got, err := a.Read(ctx, q, true)
+	if err != nil || !slices.Equal(got, history) {
+		t.Fatal("changed original receipts", got, err)
+	}
+	for _, days := range []int{1, 2} {
+		if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, days, samples); !errors.Is(err, pool.ErrConflict) {
+			t.Fatal("replayed withdrawal forgotten", days, err)
+		}
+	}
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 2, samples[:1]); err != nil {
+		t.Fatal("reconciled bundle rejected", err)
+	}
+	if _, err := a.Refresh(ctx, q, 2, samples); err != nil {
+		t.Fatal("manual reapproval rejected", err)
+	}
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 2, samples); err != nil {
+		t.Fatal("reapproved proof rejected", err)
+	}
+}
+
+func TestUsageArchiveReplayAcrossEmptySet(t *testing.T) {
+	ctx := t.Context()
+	a, q, samples := withdrawalFixture(t)
+	revisions := [][]ClockProof{samples, nil, samples[:1]}
+	for i, proofs := range revisions {
+		day, err := a.Refresh(ctx, q, i, proofs)
+		if err != nil || day.Revision != i+1 {
+			t.Fatal("missing revision", day, err)
+		}
+	}
+	_, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, samples[:1])
+	requireOK(t, err)
+	_, err = a.DB.Exec(ctx, `ALTER TABLE openshell_test.usage_days DROP COLUMN witness_index,DROP COLUMN masked_index;
+ DROP TABLE openshell_test.usage_withdrawals`)
+	requireOK(t, err)
+	requireOK(t, a.Install(ctx))
+	if status, err := a.Monitor(ctx, q.TenantID, q.BuilderID, 1); err != nil || status.State != "stale" {
+		t.Fatal("healthy receipt during upgrade", status, err)
+	}
+	for i, proofs := range revisions {
+		requireOK(t, a.Reindex(ctx, q, i+1, proofs))
+	}
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, samples); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("forgot withdrawal on empty set", err)
+	}
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, samples[:1]); err != nil {
+		t.Fatal("lost explicit reinstatement after empty set", err)
 	}
 }

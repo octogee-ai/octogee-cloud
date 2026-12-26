@@ -45,6 +45,8 @@ func (a UsageArchive) Install(ctx context.Context) error {
    PRIMARY KEY(tenant,builder,day_ms,revision)
  );
  ALTER TABLE openshell_test.usage_days ADD COLUMN IF NOT EXISTS witness_index bytea, ADD COLUMN IF NOT EXISTS masked_index bytea;
+ CREATE INDEX IF NOT EXISTS os_unindexed_corrections ON openshell_test.usage_days(tenant,builder,day_ms)
+   WHERE revision>1 AND witness_index IS NULL;
  CREATE TABLE IF NOT EXISTS openshell_test.usage_withdrawals (
    tenant text NOT NULL, builder text NOT NULL, day_ms bigint NOT NULL,
    fingerprint bytea NOT NULL CHECK(octet_length(fingerprint)=32),
@@ -248,11 +250,10 @@ func (d verifiedDay) checkWithdrawals(ctx context.Context, tx pgx.Tx, q usage.Qu
 // removed the last visible observation since the original manual capture.
 func (d verifiedDay) hydrateIndex(ctx context.Context, tx pgx.Tx, latest DailyUsage) ([]byte, error) {
 	empty := sha256.Sum256(nil)
-	if latest.WitnessDigest == hex.EncodeToString(empty[:]) {
-		return nil, nil
-	}
 	var restored []byte
 	switch latest.WitnessDigest {
+	case hex.EncodeToString(empty[:]):
+		restored = []byte{}
 	case d.WitnessDigest:
 		restored = d.witnesses
 	case d.submittedDigest:
@@ -282,10 +283,8 @@ func (d verifiedDay) maskedWitnesses(previous, masked []byte, manual bool) ([]by
 		visible[fingerprint(h)] = true
 	}
 	supplied := make(map[fingerprint]bool)
-	if manual {
-		for h := range slices.Chunk(d.submitted, sha256.Size) {
-			supplied[fingerprint(h)] = true
-		}
+	for h := range slices.Chunk(d.submitted, sha256.Size) {
+		supplied[fingerprint(h)] = true
 	}
 	var keep []byte
 	var removed [][]byte
@@ -294,10 +293,14 @@ func (d verifiedDay) maskedWitnesses(previous, masked []byte, manual bool) ([]by
 			if visible[fingerprint(h)] {
 				continue
 			}
-			if !manual || supplied[fingerprint(h)] {
+			switch {
+			case supplied[fingerprint(h)]:
 				keep = append(keep, h...)
-			} else {
+			case manual:
 				removed = append(removed, h)
+			default:
+				// The visible digest cannot attest to masked evidence.
+				return nil, nil, pool.ErrConflict
 			}
 		}
 	}
@@ -333,7 +336,9 @@ func (d verifiedDay) updateWithdrawals(ctx context.Context, tx pgx.Tx, latest Da
 }
 
 func (v *clockVerifier) totals(r usage.Report) (verifiedDay, error) {
-	day := verifiedDay{authority: v.authority, DailyTotals: DailyTotals{UnverifiedBoots: v.unverified, Pending: r.Pending, BuilderMS: r.BuilderMS, SessionMS: r.SessionMS, RunningMS: r.RunningMS, AllocatedMS: r.AllocatedMS}}
+	// An empty bytea represents a reviewed empty set. NULL identifies
+	// pre-upgrade rows that still have only a digest.
+	day := verifiedDay{witnesses: []byte{}, submitted: []byte{}, authority: v.authority, DailyTotals: DailyTotals{UnverifiedBoots: v.unverified, Pending: r.Pending, BuilderMS: r.BuilderMS, SessionMS: r.SessionMS, RunningMS: r.RunningMS, AllocatedMS: r.AllocatedMS}}
 	digest, all := sha256.New(), sha256.New()
 	for _, proof := range v.proofs {
 		c := proof.Sample
@@ -401,6 +406,69 @@ func (a UsageArchive) maintain(ctx context.Context, fn func(pgx.Tx, time.Time) e
 	})
 }
 
+// Reindex restores a single retained receipt from its exact, independently
+// signed observations. Ordered replay reconstructs withdrawals without
+// recomputing historic totals from today's journal or spending revisions.
+func (a UsageArchive) Reindex(ctx context.Context, q usage.Query, revision int, proofs []ClockProof) error {
+	if !dayQuery(q) || q.ToMS-q.FromMS != dayMS || revision < 1 || revision > 64 ||
+		len(proofs) > MaxClockProofs || len(a.Authority) != ed25519.PublicKeySize {
+		return pool.ErrInvalid
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	return a.maintain(ctx, func(tx pgx.Tx, now time.Time) error {
+		var digest string
+		var current, previous []byte
+		err := tx.QueryRow(ctx, `SELECT d.summary->>'witnessDigest',d.witness_index,p.witness_index
+ FROM openshell_test.usage_days d LEFT JOIN openshell_test.usage_days p
+ ON (p.tenant,p.builder,p.day_ms,p.revision)=(d.tenant,d.builder,d.day_ms,d.revision-1)
+ WHERE d.tenant=$1 AND d.builder=$2 AND d.day_ms=$3 AND d.revision=$4
+ AND NOT EXISTS (SELECT FROM openshell_test.usage_retention WHERE tenant=$1 AND builder=$2 AND floor_ms>$3)`,
+			q.TenantID, q.BuilderID, q.FromMS, revision).Scan(&digest, &current, &previous)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return pool.ErrStale
+		}
+		if err != nil {
+			return err
+		}
+		if revision > 1 && previous == nil {
+			return pool.ErrConflict
+		}
+		v, err := a.verifyClocks(ctx, proofs, now)
+		if err != nil {
+			return err
+		}
+		// The operator supplies the owner-visible subset from this receipt.
+		// The digest, not the current journal, establishes membership.
+		for _, boot := range v.byBoot {
+			boot.seen = true
+		}
+		day, err := v.totals(usage.Report{})
+		if err != nil {
+			return err
+		}
+		if day.WitnessDigest != digest {
+			return pool.ErrConflict
+		}
+		if current != nil {
+			if !bytes.Equal(current, day.witnesses) {
+				return pool.ErrConflict
+			}
+			return nil // A retry must never undo a later withdrawal.
+		}
+		_, removed, err := day.maskedWitnesses(previous, nil, true)
+		if err != nil {
+			return err
+		}
+		if err := day.updateWithdrawals(ctx, tx, DailyUsage{Query: q}, removed); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE openshell_test.usage_days SET witness_index=$5
+ WHERE tenant=$1 AND builder=$2 AND day_ms=$3 AND revision=$4`, q.TenantID, q.BuilderID, q.FromMS, revision, day.witnesses)
+		return err
+	})
+}
+
 // Refresh replays a closed UTC day against fresh controller evidence. Supply
 // zero for the first capture and the latest known revision for corrections.
 // A failed refresh leaves the previous, explicitly dated snapshot intact.
@@ -455,7 +523,12 @@ func (a UsageArchive) refreshDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 		return err
 	}
 	totals := day.DailyTotals
-	if expected != nil && out.Revision > 0 && len(previous) == 0 {
+	if expected != nil && out.Revision > 0 && previous == nil {
+		// A single receipt has no prior evidence to withdraw. Never skip
+		// a legacy correction chain by indexing only its latest digest.
+		if out.Revision > 1 {
+			return pool.ErrConflict
+		}
 		previous, err = day.hydrateIndex(ctx, tx, *out)
 		if err != nil {
 			return err

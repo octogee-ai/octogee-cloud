@@ -110,3 +110,20 @@ func TestScheduledInvocationCannotEscalateToMaintenance(t *testing.T) {
 		t.Fatal("opted-in request rejected", err)
 	}
 }
+
+func TestManualReindex(t *testing.T) {
+	t.Setenv("OCTOGEE_TEST_ACCOUNTING_SCHEDULE", "enabled")
+	job := `{"op":"reindex","environment":"test","tenantId":"owner","builderId":"builder","fromMs":1767225600000,"toMs":1767312000000,"proofs":[]`
+	request := job + `,"expectedRevision":2}`
+	if _, err := invocation(strings.NewReader(request), nil); err != nil {
+		t.Fatal("manual migration rejected", err)
+	}
+	if _, err := invocation(strings.NewReader(request), []string{"--scheduled"}); err == nil {
+		t.Fatal("scheduled migration accepted")
+	}
+	for _, suffix := range []string{`}`, `,"expectedRevision":0}`, `,"expectedRevision":65}`, `,"expectedRevision":1,"lookbackDays":1}`} {
+		if _, err := decode(strings.NewReader(job + suffix)); err == nil {
+			t.Fatal("invalid migration accepted", suffix)
+		}
+	}
+}

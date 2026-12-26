@@ -65,6 +65,12 @@ func (a UsageArchive) scheduledWriter(ctx context.Context, fn func(context.Conte
 	}
 }
 
+// A retained, digest-only correction could have withdrawn a sample that
+// also appears on a different day. Probe the partial index once per owner.
+const legacyCorrections = `EXISTS(SELECT FROM openshell_test.usage_days
+ WHERE tenant=$1 AND builder=$2 AND revision>1 AND witness_index IS NULL
+ AND day_ms>=coalesce((SELECT floor_ms FROM openshell_test.usage_retention WHERE tenant=$1 AND builder=$2),0))`
+
 // ReconcileDays runs one bounded, owner-scoped job. Derive the closed
 // window from both clocks. A failed day rolls back the entire window and
 // the successful-run marker. No pruning or scheduling happens here.
@@ -77,6 +83,13 @@ func (a UsageArchive) ReconcileDays(ctx context.Context, tenant, builder string,
 	defer cancel()
 	sent := time.Now().UTC()
 	err := a.scheduledWriter(ctx, func(ctx context.Context, tx pgx.Tx, now time.Time) error {
+		var unresolved bool
+		if err := tx.QueryRow(ctx, "SELECT "+legacyCorrections, tenant, builder).Scan(&unresolved); err != nil {
+			return err
+		}
+		if unresolved {
+			return pool.ErrConflict
+		}
 		through := min(now.UnixMilli(), time.Now().UnixMilli()) / dayMS * dayMS
 		result = ReconciliationStatus{RanAt: now, ThroughMS: through, LookbackDays: days}
 		revisions := 0
@@ -129,7 +142,7 @@ func (a UsageArchive) Monitor(ctx context.Context, tenant, builder string, days 
 	var now time.Time
 	sent := time.Now().UTC()
 	err := a.DB.QueryRow(ctx, `SELECT through_ms,lookback_days,ran_at,pending_days,max_revision,
- statement_timestamp(), r.invalidated OR (SELECT count(DISTINCT d.day_ms)<>r.lookback_days
+ statement_timestamp(), r.invalidated OR `+legacyCorrections+` OR (SELECT count(DISTINCT d.day_ms)<>r.lookback_days
  OR count(*)<>r.revision_count OR coalesce(bool_or(d.as_of>r.ran_at),false)
  FROM openshell_test.usage_days d WHERE d.tenant=r.tenant AND d.builder=r.builder
  AND d.day_ms>=r.through_ms-r.lookback_days::bigint*86400000 AND d.day_ms<r.through_ms)

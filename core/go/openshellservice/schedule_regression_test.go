@@ -203,7 +203,8 @@ func TestMonitorResponseDelay(t *testing.T) {
 	}
 }
 
-func TestScheduledWithdrawalAcrossDays(t *testing.T) {
+func withdrawalFixture(t *testing.T) (UsageArchive, usage.Query, []ClockProof) {
+	t.Helper()
 	ctx := t.Context()
 	s, q, events := journal(t)
 	today := time.Now().UTC().Truncate(24 * time.Hour).UnixMilli()
@@ -225,6 +226,47 @@ func TestScheduledWithdrawalAcrossDays(t *testing.T) {
 		requireOK(t, err)
 		samples = append(samples, ClockProof{Sample: c, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), b...))})
 	}
+	return a, q, samples
+}
+
+func legacyCorrectionFixture(t *testing.T) (UsageArchive, usage.Query, []ClockProof) {
+	t.Helper()
+	ctx := t.Context()
+	a, q, samples := withdrawalFixture(t)
+	for revision, proofs := range [][]ClockProof{samples, samples[:1]} {
+		day, err := a.Refresh(ctx, q, revision, proofs)
+		if err != nil || day.Revision != revision+1 {
+			t.Fatal("missing correction", day, err)
+		}
+	}
+	_, err := a.DB.Exec(ctx, `ALTER TABLE openshell_test.usage_days DROP COLUMN witness_index,DROP COLUMN masked_index;
+ DROP TABLE openshell_test.usage_withdrawals,openshell_test.usage_runs`)
+	requireOK(t, err)
+	requireOK(t, a.Install(ctx))
+	return a, q, samples
+}
+
+func TestScheduledLegacyWithdrawal(t *testing.T) {
+	ctx := t.Context()
+	a, q, samples := legacyCorrectionFixture(t)
+	_, refreshErr := a.Refresh(ctx, q, 2, samples[:1])
+	for _, days := range []int{1, 2} {
+		if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, days, samples); !errors.Is(err, pool.ErrConflict) {
+			t.Fatalf("legacy correction allowed withdrawn evidence in %d-day window: %v", days, err)
+		}
+	}
+	if !errors.Is(refreshErr, pool.ErrConflict) {
+		t.Fatal("reindexed only latest revision", refreshErr)
+	}
+	if h, err := a.Monitor(ctx, q.TenantID, q.BuilderID, 1); err != nil || h.State != "missing" {
+		t.Fatal("rejected legacy evidence advanced marker", h, err)
+	}
+}
+
+func TestScheduledWithdrawalAcrossDays(t *testing.T) {
+	ctx := t.Context()
+	a, q, samples := withdrawalFixture(t)
+	today := q.ToMS + dayMS
 	refresh := func(r int, proofs []ClockProof) {
 		t.Helper()
 		_, err := a.Refresh(ctx, q, r, proofs)
@@ -338,7 +380,7 @@ func TestScheduledMidnightCommit(t *testing.T) {
 }
 
 func TestScheduledMaskedClockEvidence(t *testing.T) {
-	for _, mode := range []string{"supplied", "withdrawn", "legacy"} {
+	for _, mode := range []string{"supplied", "withdrawn", "legacy", "replacement"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			s, q, session := journal(t)
@@ -389,6 +431,17 @@ func TestScheduledMaskedClockEvidence(t *testing.T) {
 				}
 			}
 			requireOK(t, s.Collect(ctx, "node", session))
+			if mode == "replacement" {
+				c.MonotonicMS++
+				c.UTCMS++
+				raw, err := json.Marshal(c)
+				requireOK(t, err)
+				replacement := ClockProof{Sample: c, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), raw...))}
+				if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, []ClockProof{replacement}); !errors.Is(err, pool.ErrConflict) {
+					t.Fatal("replacement dropped masked clock evidence on reappearance", err)
+				}
+				proofs = append(proofs, replacement)
+			}
 			_, err = a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, proofs)
 			if mode == "withdrawn" {
 				if !errors.Is(err, pool.ErrConflict) {
