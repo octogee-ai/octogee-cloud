@@ -472,13 +472,17 @@ func (m *MigrationHTTPState) retainedAgentDigest(ctx context.Context, tx *public
 	if ops == nil {
 		ops = runtimerestore.NodeAnchorOps{LookupEnv: m.LookupEnv}
 	}
-	handoff := sourcetransferstage.PostgresHandoff{Slug: tx.Slug, Anchors: claim.roster.Anchors, Current: tx.current, Ops: ops}
+	handoff := sourcetransferstage.PostgresHandoff{Slug: tx.Slug, Anchors: claim.roster.Anchors, Current: tx.current, Ops: ops, RefuseUnrecognizedFiles: tx.Retained.First != (firstBuilderHome{})}
 	digest, err := tx.treeDigest(ctx, filepath.Join(tx.root, rel))
 	if err != nil {
 		m.syncFailure("publish-agent-retained-digest", err)
 		return "", errRefuseStage
 	}
 	if reason, err := handoff.VerifyRetainedAgentReason(ctx, tx.root, landing, filepath.Base(rel)); err != nil {
+		var unrecognized *sourcetransferstage.UnrecognizedAgentFileError
+		if errors.As(err, &unrecognized) {
+			m.syncFailure("publish-agent-retained-unrecognized-"+unrecognized.Kind, err)
+		}
 		if reason != "" {
 			m.syncFailure("publish-agent-retained-"+reason, err)
 		}
