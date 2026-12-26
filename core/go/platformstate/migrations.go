@@ -1933,4 +1933,21 @@ CREATE TRIGGER users_openshell_cleanup BEFORE DELETE ON users
   EXECUTE FUNCTION require_openshell_cleanup();
 `,
 	},
+	{
+		Version: 41,
+		Name:    "retired-project-stores",
+		SQL: `
+CREATE TABLE retired_project_stores (
+  uid      text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
+  store_id text NOT NULL,
+  PRIMARY KEY (uid, store_id)
+);
+CREATE TABLE project_store_births (
+  uid        text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
+  agent_id   text NOT NULL,
+  generation text NOT NULL DEFAULT gen_random_uuid()::text,
+  PRIMARY KEY (uid, agent_id)
+);
+`,
+	},
 }

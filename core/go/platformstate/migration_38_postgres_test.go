@@ -93,7 +93,7 @@ func TestPostgresMigration38PruneErasedTransferOrphans(t *testing.T) {
 		DeploymentTargetID: "go-ci-target",
 	})
 	if err != nil {
-		t.Fatalf("Migrate to latest: %v", err)
+		t.Fatalf("Migrate through 38: %v", err)
 	}
 	if res.Version != 38 || !reflect.DeepEqual(res.Applied, []int{38}) {
 		t.Fatalf("expected migration 38 applied, got %+v", res)

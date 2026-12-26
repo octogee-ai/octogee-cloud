@@ -20,6 +20,8 @@ type anchorStore interface {
 	recoveryStore
 	allAssignments(context.Context, string) ([]platformstate.GatewayAssignment, error)
 	anchors(context.Context, string) ([]agentRow, error)
+	retiredProjectStores(context.Context, string, []string) (map[string]bool, error)
+	removedProjectAgents(context.Context, string, []string) (map[string]bool, error)
 	recordAnchor(context.Context, string, agentRow) error
 	deleteAnchor(context.Context, string, string) error
 	patchReceipt(context.Context, *platformstate.OperationRecord, recoveryObject) error
@@ -30,6 +32,12 @@ func (p *PlatformStateFleetStore) allAssignments(ctx context.Context, uid string
 }
 func (p *PlatformStateFleetStore) anchors(ctx context.Context, uid string) ([]agentRow, error) {
 	return p.Store.AgentStores.List(ctx, uid)
+}
+func (p *PlatformStateFleetStore) retiredProjectStores(ctx context.Context, uid string, ids []string) (map[string]bool, error) {
+	return p.Store.AgentStores.RetiredProjectStores(ctx, uid, ids)
+}
+func (p *PlatformStateFleetStore) removedProjectAgents(ctx context.Context, uid string, ids []string) (map[string]bool, error) {
+	return p.Store.AgentStores.RemovedProjectAgents(ctx, uid, ids)
 }
 func (p *PlatformStateFleetStore) recordAnchor(ctx context.Context, uid string, row agentRow) error {
 	return p.Store.AgentStores.Put(ctx, uid, row)
@@ -284,6 +292,44 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 	}
 	if !s.report {
 		result := normalizeAnchors(owned)
+		if ids, _ := s.body["configuredAgentIds"].([]any); len(ids) > 0 {
+			if len(ids) > 512 {
+				return nil, errInvalidAnchor
+			}
+			projects, err := s.projectAgents(ctx, tx)
+			if err != nil {
+				return nil, err
+			}
+			generations := map[string]string{}
+			var absent []string
+			for _, v := range ids {
+				id, _ := v.(string)
+				if !shared && projects[id] == nil && id != "octogee-"+s.slug+"-coach" && ownsAgent(s.slug, id) {
+					absent = append(absent, id)
+				}
+				if p := projects[id]; p != nil && p.OwnerUID == s.uid && p.Agent != nil && str(p.Status) != "archived" && str(p.CommercialLifecycleStatus) != "archived" && (p.PendingDeletion == nil || !*p.PendingDeletion) {
+					generations[id] = p.StoreGeneration
+				}
+			}
+			result["projectStoreGenerations"] = generations
+			// Absence alone is never evidence of a committed deletion. Only
+			// isolated shutdown reads can use the account's retirement record.
+			if len(absent) > 0 {
+				removed, err := tx.removedProjectAgents(ctx, s.uid, absent)
+				if err != nil {
+					return nil, err
+				}
+				var detached []string
+				for _, id := range absent {
+					if removed[id] {
+						detached = append(detached, id)
+					}
+				}
+				if len(detached) > 0 {
+					result["removedProjectAgentIds"] = detached
+				}
+			}
+		}
 		if shared {
 			result["assignment"] = recoveryObject{"uid": s.uid, "epoch": a.Epoch, "state": a.State}
 			result["builderToShared"] = false
@@ -294,10 +340,51 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 	if err != nil {
 		return nil, err
 	}
+	coach := "octogee-" + s.slug + "-coach"
+	isProject := func(row agentRow) bool {
+		return row.Kind == "agent" && row.AgentID != coach && row.AgentID != fallbackAgent
+	}
+	reconcile := a != nil && a.State == "serving" && u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID
+	var projects map[string]*platformstate.WorkspaceProject
+	if slices.ContainsFunc(rows, isProject) || (reconcile && slices.ContainsFunc(owned, isProject)) {
+		projects, err = s.projectAgents(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	// A slug may be reused while a previous gateway report is still in flight.
+	// Only candidate identities need the retirement check, in one bounded query.
+	var candidates, missing []string
+	for _, row := range rows {
+		if !shared && isProject(row) && projects[row.AgentID] == nil {
+			missing = append(missing, row.AgentID)
+		}
+		if isProject(row) && existing[anchorKey(row)].StoreID != row.StoreID {
+			candidates = append(candidates, row.StoreID)
+		}
+	}
+	var retired map[string]bool
+	if len(candidates) != 0 {
+		retired, err = tx.retiredProjectStores(ctx, s.uid, candidates)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var removed map[string]bool
+	if len(missing) > 0 {
+		removed, err = tx.removedProjectAgents(ctx, s.uid, missing)
+		if err != nil {
+			return nil, err
+		}
+	}
+	accepted := rows[:0]
+	registrations := 0
+	births := asObject(s.body["projectStoreBirths"])
 	for _, row := range rows {
 		key := anchorKey(row)
 		prior, known := existing[key]
-		if known && (prior.StoreID != row.StoreID || prior.Schema != row.Schema) || !known && shared && a.State != "serving" {
+		// Withholding a legacy unproven row must not bypass custody fences.
+		if !known && shared && a.State != "serving" {
 			return nil, errAnchorConflict
 		}
 		if !shared && gen == nil && !known {
@@ -307,16 +394,60 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 				}
 			}
 		}
+		if known && (prior.StoreID != row.StoreID || prior.Schema != row.Schema) {
+			return nil, errAnchorConflict
+		}
+		// Shared mounts report the desired snapshot. Builder checkpoints report
+		// the on-disk roster, which may include a project awaiting detachment.
+		if isProject(row) {
+			project := projects[row.AgentID]
+			// An isolated gateway must read back its legacy on-disk roster
+			// before shutdown. A recorded deletion wins even if a delayed
+			// report names a different, previously unregistered store.
+			if project == nil {
+				if !shared && !removed[row.AgentID] && !retired[row.StoreID] {
+					accepted = append(accepted, row)
+				}
+				continue
+			}
+			if project.OwnerUID != s.uid || project.Agent == nil && !known {
+				return nil, errAnchorConflict
+			}
+			// A previously matched binding can outlive agent detachment.
+			// Preserve its identity while accepting the other Shared rows.
+			if shared && project.Agent == nil {
+				continue
+			}
+			if !known && project.PendingDeletion != nil && *project.PendingDeletion {
+				// Isolated supervisors cache successful checkpoints by digest.
+				// Force a retry if deletion is canceled with an unchanged file.
+				if !shared {
+					return nil, errAnchorConflict
+				}
+				continue
+			}
+			refused := retired[row.StoreID]
+			if !refused && !known && project.StoreGeneration != "" {
+				// Older supervisors cannot prove a new binding. Withhold only
+				// that project so the workspace coach remains available.
+				if births[row.StoreID] == nil {
+					continue
+				}
+				refused = births[row.StoreID] != project.StoreGeneration
+				if !refused {
+					registrations++
+				}
+			}
+			if refused {
+				if shared {
+					return nil, errAnchorConflict
+				}
+				continue
+			}
+		}
+		accepted = append(accepted, row)
 	}
-	existingProject, archived, err := s.projectAnchors(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	// An isolated gateway refuses to stop until it reads back every agent it reported.
-	deleted := func(row agentRow) bool {
-		return shared && row.AgentID != "octogee-"+s.slug+"-coach" && !existingProject[row.AgentID]
-	}
-	if a != nil && a.State == "serving" && u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID {
+	if reconcile {
 		fenced, err := checkpointFenced(ctx, tx, u, true)
 		if err != nil {
 			return nil, err
@@ -328,18 +459,19 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 			}
 			fenced = len(moves) > 0
 		}
+		// A missing token or failed activation can temporarily omit a project from
+		// the runtime roster. Keep its store even during pending deletion since
+		// a move can interrupt removal. FinalizeRemoval deletes the anchor and
+		// project together before the slug can be reused.
 		for _, row := range owned {
-			if !fenced && row.Kind == "agent" && (deleted(row) || !configured[row.AgentID] && !archived[row.AgentID]) {
+			if !fenced && row.Kind == "agent" && row.AgentID != coach && (shared || !configured[row.AgentID]) && projects[row.AgentID] == nil {
 				if err := tx.deleteAnchor(ctx, s.uid, anchorKey(row)); err != nil {
 					return nil, err
 				}
 			}
 		}
 	}
-	for _, row := range rows {
-		if deleted(row) {
-			continue
-		}
+	for _, row := range accepted {
 		row.GatewayID = &b.GatewayID
 		row.Generation = gen
 		row.AssignmentEpoch = epoch
@@ -350,6 +482,9 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 		if err := tx.recordAnchor(ctx, s.uid, row); err != nil {
 			return nil, err
 		}
+	}
+	if registrations > 0 {
+		return recoveryObject{"projectRegistrations": registrations, "gatewayClass": root.GatewayClass}, nil
 	}
 	return nil, nil
 }
@@ -398,26 +533,40 @@ func handleAgentAnchors(w http.ResponseWriter, r *http.Request, d FleetDeps, rep
 	case err != nil:
 		server.WriteError(w, 503, "store_unavailable")
 	case report:
+		// A serializable retry replaces the result. Emit only after commit,
+		// without request identity, store identifiers or submitted proofs.
+		if count, _ := result["projectRegistrations"].(int); count > 0 && d.Logger != nil {
+			d.Logger.Info("Project store registration committed", recoveryObject{"gatewayClass": result["gatewayClass"], "count": count})
+		}
 		w.WriteHeader(204)
 	default:
 		server.WriteJSON(w, 200, result)
 	}
 }
 
-// Use the same definition for admission during transfer and retention
-// during later roster reconciliation.
-func (s *anchorSession) projectAnchors(ctx context.Context, tx anchorStore) (existing, archived map[string]bool, err error) {
+func (s *anchorSession) projectAgents(ctx context.Context, tx anchorStore) (map[string]*platformstate.WorkspaceProject, error) {
 	projects, err := tx.ListWorkspaceProjects(ctx, s.slug)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	existing, archived = map[string]bool{}, map[string]bool{}
-	for _, project := range projects {
-		id := "octogee-" + s.slug + "-proj-" + project.ProjectSlug + "-coach"
-		existing[id] = true
+	byID := make(map[string]*platformstate.WorkspaceProject, len(projects))
+	for i := range projects {
+		project := &projects[i]
+		byID["octogee-"+s.slug+"-proj-"+project.ProjectSlug+"-coach"] = project
+	}
+	return byID, nil
+}
+
+func (s *anchorSession) archivedProjectAnchors(ctx context.Context, tx anchorStore) (map[string]bool, error) {
+	projects, err := s.projectAgents(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	archived := map[string]bool{}
+	for id, project := range projects {
 		if project.OwnerUID == s.uid && project.Agent != nil && (str(project.Status) == "archived" || str(project.CommercialLifecycleStatus) == "archived") {
 			archived[id] = true
 		}
 	}
-	return existing, archived, nil
+	return archived, nil
 }

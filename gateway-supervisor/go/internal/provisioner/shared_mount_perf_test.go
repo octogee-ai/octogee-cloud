@@ -14,6 +14,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"golang.org/x/sys/unix"
 )
 
 type countingSharedMountOps struct {
@@ -46,6 +47,9 @@ func (c *countingSharedMountOps) WriteAnchorTempFile(_ context.Context, staged s
 
 func (c *countingSharedMountOps) QueryPostgresStore(_ context.Context, anchor runtimerestore.PostgresAnchor, sql string) ([]map[string]any, error) {
 	c.queries.Add(1)
+	if strings.Contains(sql, "pg_namespace") {
+		return []map[string]any{{"inventory": strings.Repeat("opaque-namespace-hash,", 50000)}}, nil
+	}
 	id := "octogee-alice-coach"
 	if strings.HasPrefix(anchor.Schema, "alice_proj_") {
 		id = "octogee-alice-proj-" + strings.TrimPrefix(anchor.Schema, "alice_proj_") + "-coach"
@@ -128,16 +132,22 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 	}
 
 	var reported bool
+	generations := map[string]string{landedID: "landed", createdID: "fresh"}
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Path {
 		case "/internal/fleet/agent-anchors/read":
 			body, _ := json.Marshal(map[string]any{
-				"anchors":    []fleetbroker.AgentAnchor{existingAnchor, landedAnchor},
-				"assignment": map[string]any{"uid": "u1", "state": "serving", "epoch": 4},
+				"anchors":                 []fleetbroker.AgentAnchor{existingAnchor, landedAnchor},
+				"projectStoreGenerations": generations,
+				"assignment":              map[string]any{"uid": "u1", "state": "serving", "epoch": 4},
 			})
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
 		case "/internal/fleet/agent-anchors/report":
 			reported = true
+			var report fleetbroker.ReportAgentAnchorsInput
+			if err := json.NewDecoder(r.Body).Decode(&report); err != nil || len(report.ProjectStoreBirths) != 1 || report.ProjectStoreBirths[createdAnchor.StoreID] != "fresh" {
+				t.Fatalf("expected proof only for newly created store, got %v (%v)", report.ProjectStoreBirths, err)
+			}
 			return &http.Response{StatusCode: http.StatusNoContent, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
 		default:
 			t.Fatalf("unexpected broker path %s", r.URL.Path)
@@ -160,6 +170,15 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 	rpc := &multiAgentMountRPC{root: root}
 	l := NewLifecycleService("gw", "shared", root, false, "", broker, rpc, NewRuntimeTracker(), lookup, func(string) {})
 	l.mountAnchorOps = ops
+	l.birthInit = func(ctx context.Context, dir, id string) error {
+		if id != createdID {
+			t.Fatal("initialized a registered store")
+		}
+		path := filepath.Join(dir, "openclaw-agent.sqlite")
+		anchor := ops.anchors[runtimerestore.AgentStorePath(root, id)]
+		ops.anchors[path] = anchor
+		return ops.WriteAnchorTempFile(ctx, path, anchor)
+	}
 	if err := os.WriteFile(l.OpenClawConfig, []byte(`{"database":{"families":{"agent":{"engine":"postgres"}}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -169,18 +188,62 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 		{"id": landedID, "workspace": filepath.Join(root, "customers", "alice", "projects", "p1")},
 		{"id": createdID, "workspace": filepath.Join(root, "customers", "alice", "projects", "p2")},
 	}
-	snap := &BrokerUserSnapshot{UID: "u1", Slug: "alice"}
+	token := "project-token"
+	snap := &BrokerUserSnapshot{UID: "u1", Slug: "alice", ProjectAgents: []BrokerProjectAgent{
+		{ProjectID: "p1", Enabled: true, Token: &token, StoreGeneration: "landed"},
+		{ProjectID: "p2", Enabled: true, Token: &token, StoreGeneration: "fresh"},
+	}}
 
-	if err := l.registerSharedAgents(context.Background(), snap, entries, ids, nil); err != nil {
+	initialize := l.birthInit
+	l.birthInit = func(context.Context, string, string) error { return context.DeadlineExceeded }
+	t.Run("bootstrap-failure", func(t *testing.T) {
+		partial, err := l.projectMountSnapshot(t.Context(), snap, true)
+		if err != nil || !partial.ProjectAgents[0].Active() || partial.ProjectAgents[1].Active() || !snap.ProjectAgents[1].Active() {
+			t.Fatalf("local bootstrap failure affected healthy project or mutated snapshot: %v", err)
+		}
+	})
+	l.birthInit = initialize
+	admitted, err := l.projectMountSnapshot(t.Context(), snap, true)
+	if err != nil || !admitted.ProjectAgents[1].Active() {
+		t.Fatal("fresh project unavailable")
+	}
+	if err := l.registerSharedAgents(context.Background(), admitted, entries, ids, nil); err != nil {
 		t.Fatalf("registerSharedAgents failed: %v", err)
 	}
 	if !reported {
 		t.Fatal("expected ReportAgentAnchors to be called")
 	}
-	if got := ops.queries.Load(); got != 6 {
-		t.Fatalf("expected exactly 6 Postgres verification queries (2 per unique anchor x 3 agents), got %d", got)
+	if got := ops.queries.Load(); got != 8 {
+		t.Fatalf("expected 2 staged and 6 normal verification queries, got %d", got)
 	}
-	if got := ops.reads.Load(); got != 6 {
-		t.Fatalf("expected 6 local anchor reads (no redundant post-land re-reads), got %d", got)
+	if got := ops.reads.Load(); got != 11 {
+		t.Fatalf("expected 6 ordinary local reads, one staged read, three mount identity checks and one pre-registration identity check, got %d", got)
+	}
+
+	if err := unix.Setxattr(runtimerestore.AgentStorePath(root, createdID), birthAttr, []byte(strings.Repeat("x", 33)), 0); err != nil {
+		t.Fatal(err)
+	}
+	malformed, err := l.projectMountSnapshot(t.Context(), snap, true)
+	if err != nil || !malformed.ProjectAgents[0].Active() || malformed.ProjectAgents[1].Active() {
+		t.Fatal("oversized receipt affected other projects")
+	}
+	generations[createdID] = "replacement"
+	snap.ProjectAgents[1].StoreGeneration = "replacement"
+	projected, err := l.projectMountSnapshot(t.Context(), snap, true)
+	if err != nil || !projected.ProjectAgents[0].Active() || projected.ProjectAgents[1].Active() || !snap.ProjectAgents[1].Active() {
+		t.Fatal("Shared mount did not isolate stale project")
+	}
+	entries = BuildProjectAgentEntries(snap.Slug, root, l.AgentsDir, projected.ProjectAgents, "model", false, lookup)
+	if len(entries) != 1 || entries[0]["id"] != landedID {
+		t.Fatal("stale project reached the Shared roster")
+	}
+
+	// An older snapshot can no longer use the recorded project with stale credentials.
+	generations[landedID] = "after-removal"
+	for _, generation := range []string{"landed", ""} {
+		snap.ProjectAgents[0].StoreGeneration = generation
+		if _, err := l.projectMountSnapshot(t.Context(), snap, true); err == nil {
+			t.Fatal("stale generation reached a registered store")
+		}
 	}
 }

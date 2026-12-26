@@ -13,7 +13,7 @@ func (r *WorkspacesRepo) ListProjectsMany(ctx context.Context, workspaceSlugs []
 	}
 	rows, err := SelectRecords(
 		ctx, r.session, "workspaces.projects.listMany",
-		"SELECT * FROM $schema.workspace_projects WHERE workspace_slug = ANY($1::text[]) ORDER BY workspace_slug, project_slug",
+		snapshotProjects+"= ANY($1::text[]) ORDER BY workspace_slug, project_slug",
 		workspaceSlugs,
 	)
 	if err != nil {

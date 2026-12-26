@@ -179,13 +179,30 @@ func TestBatchBuildManyUsesBatchedReaderInConstantQueries(t *testing.T) {
 	}
 }
 
+func TestAgentGenerationIsOnlyVisibleToEnabledOwner(t *testing.T) {
+	archived, id := "archived", "sample"
+	project := platformstate.WorkspaceProject{OwnerUID: "u1", ProjectSlug: id, Agent: map[string]any{"status": "ready"}, StoreGeneration: "current"}
+	check := func(owner string, want any) {
+		t.Helper()
+		rows, _ := Agents([]platformstate.WorkspaceProject{project}, []platformstate.UserSecret{{ProjectID: &id, PersonalToken: "token"}}, owner)
+		if len(rows) != 1 || rows[0]["storeGeneration"] != want {
+			t.Fatalf("generation for owner %q, expected %v", owner, want)
+		}
+	}
+	check("u1", "current")
+	check("u2", nil)
+	project.Status = &archived
+	check("u1", nil)
+}
+
 func TestAgentsAcceptsPartialIdentityAndQuarantinesMalformed(t *testing.T) {
 	strPtr := func(s string) *string { return &s }
 	projects := []platformstate.WorkspaceProject{
 		{
-			WorkspaceSlug: "northpole17x",
-			ProjectSlug:   "dispatch",
-			OwnerUID:      "u1",
+			WorkspaceSlug:   "northpole17x",
+			ProjectSlug:     "dispatch",
+			OwnerUID:        "u1",
+			StoreGeneration: "first",
 			Agent: map[string]any{
 				"status":       "ready",
 				"activationId": "act-dispatch",
@@ -196,9 +213,10 @@ func TestAgentsAcceptsPartialIdentityAndQuarantinesMalformed(t *testing.T) {
 			},
 		},
 		{
-			WorkspaceSlug: "northpole17x",
-			ProjectSlug:   "avataronly",
-			OwnerUID:      "u1",
+			WorkspaceSlug:   "northpole17x",
+			ProjectSlug:     "avataronly",
+			OwnerUID:        "u2",
+			StoreGeneration: "foreign",
 			Agent: map[string]any{
 				"status":       "ready",
 				"activationId": "act-avatar",
@@ -219,9 +237,11 @@ func TestAgentsAcceptsPartialIdentityAndQuarantinesMalformed(t *testing.T) {
 			},
 		},
 		{
-			WorkspaceSlug: "northpole17x",
-			ProjectSlug:   "blankname",
-			OwnerUID:      "u1",
+			WorkspaceSlug:   "northpole17x",
+			ProjectSlug:     "blankname",
+			Status:          strPtr("archived"),
+			StoreGeneration: "disabled",
+			OwnerUID:        "u1",
 			Agent: map[string]any{
 				"status":       "ready",
 				"activationId": "act-blank",
@@ -245,6 +265,9 @@ func TestAgentsAcceptsPartialIdentityAndQuarantinesMalformed(t *testing.T) {
 	}
 
 	dispatch := byProject["dispatch"]
+	if dispatch["storeGeneration"] != "first" || byProject["avataronly"]["storeGeneration"] != nil || byProject["blankname"]["storeGeneration"] != nil || byProject["blankname"]["enabled"] != false {
+		t.Fatal("missing or mis-scoped generation")
+	}
 	if dispatch["status"] != "ready" || dispatch["activationId"] != "act-dispatch" {
 		t.Fatalf("dispatch without emoji should remain ready, got status=%v activationId=%v", dispatch["status"], dispatch["activationId"])
 	}

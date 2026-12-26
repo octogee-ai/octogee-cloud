@@ -1808,6 +1808,20 @@ CREATE TRIGGER users_openshell_cleanup BEFORE DELETE ON users
   EXECUTE FUNCTION require_openshell_cleanup();
 `;
 
+const RETIRED_PROJECT_STORES = String.raw`
+CREATE TABLE retired_project_stores (
+  uid      text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
+  store_id text NOT NULL,
+  PRIMARY KEY (uid, store_id)
+);
+CREATE TABLE project_store_births (
+  uid        text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
+  agent_id   text NOT NULL,
+  generation text NOT NULL DEFAULT gen_random_uuid()::text,
+  PRIMARY KEY (uid, agent_id)
+);
+`;
+
 export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 1, name: "core-schema", sql: CORE_SCHEMA },
   { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1849,4 +1863,5 @@ export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 38, name: "prune-erased-transfer-orphans", sql: PRUNE_ERASED_TRANSFER_ORPHANS },
   { version: 39, name: "gateway-sleep-state", sql: GATEWAY_SLEEP_STATE },
   { version: 40, name: "openshell-fleet-enrollment", sql: OPENSHELL_FLEET_ENROLLMENT },
+  { version: 41, name: "retired-project-stores", sql: RETIRED_PROJECT_STORES },
 ];

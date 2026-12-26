@@ -11,6 +11,59 @@ type ProjectGrant struct {
 	ManageGit, ManageChat, RemoveTeam                             bool
 }
 
+// RetireProject records known UUIDs and always rotates the generation.
+// A second store from the same incarnation may still be in flight.
+func (r *AgentStoresRepo) RetireProject(ctx context.Context, uid, agentID string) error {
+	if !r.session.Transactional() {
+		return errors.New("project retirement requires a transaction")
+	}
+	_, err := r.session.Exec(ctx, "project.removal.retireStore", RecordKey{Aggregate: "agent-store", Key: agentID}, `
+ WITH removed AS (
+   DELETE FROM $schema.agent_stores
+   WHERE uid = $1 AND store_key = $2 AND store_kind = 'agent'
+   RETURNING uid, store_id
+ ), retired AS (
+   INSERT INTO $schema.retired_project_stores (uid, store_id)
+   SELECT uid, store_id FROM removed
+   ON CONFLICT DO NOTHING
+ )
+ INSERT INTO $schema.project_store_births (uid, agent_id)
+ VALUES ($1, $2)
+ ON CONFLICT (uid,agent_id) DO UPDATE SET generation=excluded.generation`, uid, agentID)
+	return err
+}
+
+// RemovedProjectAgents distinguishes an isolated gateway's legacy on-disk
+// roster from a deleted project, including one with no prior store UUID.
+// Callers only query agent IDs missing from the current project inventory.
+func (r *AgentStoresRepo) RemovedProjectAgents(ctx context.Context, uid string, ids []string) (map[string]bool, error) {
+	rows, err := SelectRecords(ctx, r.session, "project.removal.removedAgents", `
+ SELECT agent_id FROM $schema.project_store_births
+ WHERE uid = $1 AND agent_id = ANY($2::text[])`, uid, ids)
+	if err != nil {
+		return nil, err
+	}
+	removed := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		removed[row["agent_id"].(string)] = true
+	}
+	return removed, nil
+}
+
+func (r *AgentStoresRepo) RetiredProjectStores(ctx context.Context, uid string, ids []string) (map[string]bool, error) {
+	rows, err := SelectRecords(ctx, r.session, "project.removal.retiredStores", `
+ SELECT store_id FROM $schema.retired_project_stores
+ WHERE uid = $1 AND store_id = ANY($2::text[])`, uid, ids)
+	if err != nil {
+		return nil, err
+	}
+	retired := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		retired[row["store_id"].(string)] = true
+	}
+	return retired, nil
+}
+
 func (r *WorkspacesRepo) RevokeProjectGrants(ctx context.Context, p *WorkspaceProject, revoke func(ProjectGrant) error) error {
 	return r.revokeProjectGrants(ctx, p, nil, revoke)
 }
