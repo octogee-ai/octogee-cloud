@@ -601,11 +601,15 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 				rows, err := a.db.AgentStores.List(ctx, a.uid)
 				check(err)
 				store := rows[0]
-				_, err = admin.Exec(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %[1]s CASCADE; CREATE SCHEMA %[1]s;
-					CREATE TABLE %[1]s.schema_meta (meta_key text,role text,agent_id text); INSERT INTO %[1]s.schema_meta VALUES ('primary','agent','%[2]s');
-					CREATE TABLE %[1]s.openclaw_schema_meta (store text,store_id text); INSERT INTO %[1]s.openclaw_schema_meta VALUES ('agent','%[3]s');
-					ALTER TABLE %[1]s.schema_meta OWNER TO %[4]s; ALTER TABLE %[1]s.openclaw_schema_meta OWNER TO %[4]s; ALTER SCHEMA %[1]s OWNER TO %[4]s`, store.Schema, store.AgentID, store.StoreID, storeRole("builder", scope+":"+a.uid)))
+				_, err = admin.Exec(ctx, "DROP SCHEMA IF EXISTS "+store.Schema+" CASCADE")
 				check(err)
+				check(pgx.BeginFunc(ctx, admin, func(tx pgx.Tx) error {
+					_, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL ROLE %[4]s; CREATE SCHEMA %[1]s;
+						CREATE TABLE %[1]s.schema_meta (meta_key text,role text,agent_id text); INSERT INTO %[1]s.schema_meta VALUES ('primary','agent','%[2]s');
+						CREATE TABLE %[1]s.openclaw_schema_meta (store text,store_id text); INSERT INTO %[1]s.openclaw_schema_meta VALUES ('agent','%[3]s')`,
+						store.Schema, store.AgentID, store.StoreID, storeRole("builder", scope+":"+a.uid)))
+					return err
+				}))
 				last := m.loop(t, time.Hour, true, nil)
 				var owner string
 				check(admin.QueryRow(ctx, "SELECT r.rolname FROM pg_namespace n JOIN pg_roles r ON r.oid=n.nspowner WHERE n.nspname=$1", store.Schema).Scan(&owner))
