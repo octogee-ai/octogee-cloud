@@ -95,7 +95,7 @@ func wsUpgradeResponseWithRemoteAddr(handler http.Handler, method, remoteAddr st
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")
 	req.Header.Set("Sec-WebSocket-Version", "13")
-	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	req.Header.Set("Sec-WebSocket-Key", "YWFhYWFhYWFhYWFhYWFhYQ==")
 	for k, vals := range headers {
 		for _, v := range vals {
 			req.Header.Add(k, v)
