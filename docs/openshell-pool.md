@@ -28,4 +28,11 @@ Late facts must fit historical placement bounds. Gaps keep the boot pending acro
 | allocatedMs | Sum of observed retained allocation time per placement |
 | pending | Number of unresolved attempts that can affect the period |
 
-Reports are provisional. No pricing, billing or credit writer. Never charge TEST or historical usage. Hosted session sources, independent clock evidence, payer mapping, finalization, retention, rollups and corrections remain open. One report at a time. The 50,000-fact replay limit applies to the tenant/Builder’s entire visible history, including controller allocations. Above that limit even an empty recent window returns HTTP 422. Narrowing the window cannot replace compaction because older evidence can still be disputed or retracted. Future settlement requires a prospective metric, stable IDs, explicit authorization and independent reconciliation.
+The controller handles one report at a time. Each tenant and Builder has a shared budget of 50,000 facts per report. Above that limit the service returns HTTP 422 without partial totals.
+
+- Worker events still require the full visible journal for sequence, conflict and clock checks. Worker history alone can exhaust the budget even for a narrow window.
+- Controller allocations count only when they can affect the requested period. A reliable removal at or before `fromMs` or a reliable reservation at or after `toMs` costs nothing. A retained observation counts once, plus one for a recorded stop. Malformed or unreliable evidence stays pending and counts against the budget. Each report rechecks the same snapshot for both sources, so a later dispute can change a previous result.
+
+The controller streams the owner's allocation history with a 30-second scan deadline. Shorter request and database deadlines still apply. Scan cost grows with retained history. A timeout fails the report without partial totals. Indexed rollups and correction handling remain necessary for larger histories.
+
+Reports are provisional. No pricing, billing or credit writer. Never charge TEST or historical usage. Hosted session sources, independent clock evidence, payer mapping, finalization and retention remain open. Future settlement requires a prospective metric, stable IDs, explicit authorization and independent reconciliation.

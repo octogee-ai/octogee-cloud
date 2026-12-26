@@ -117,8 +117,27 @@ func parseEvidenceTime(raw *string) (time.Time, bool) {
 // domain. Read both sources in the same snapshot and share the replay cap.
 func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, overlaps []string) (allocations, error) {
 	var a allocations
-	rows, err := tx.Query(ctx, `
- WITH conflicts AS (SELECT DISTINCT unnest($4::text[]) AS placement)
+	// A raw row limit could hide the only overlapping allocation behind
+	// years of clean removals. Stream the owner snapshot with a separate
+	// time budget of at most half the HTTP request allowance. Also bound
+	// server work before the first row arrives, without raising a shorter
+	// database timeout. SET LOCAL expires with this read-only transaction.
+	const scanBudget = 30 * time.Second
+	ctx, cancel := context.WithTimeout(ctx, scanBudget)
+	defer cancel()
+	var asOf time.Time
+	if err := tx.QueryRow(ctx, `
+ SELECT statement_timestamp(),
+        pg_catalog.set_config('statement_timeout', least(nullif(setting::bigint,0), $1::bigint)::text, true)
+ FROM pg_catalog.pg_settings WHERE name='statement_timeout'`, scanBudget.Milliseconds()).Scan(&asOf, nil); err != nil {
+		return a, err
+	}
+	// The cursor closes at transaction end. Each FETCH can drain cleanly
+	// on budget refusal without canceling the underlying pool connection.
+	// Use one clock cutoff for all batches, even during a slow scan.
+	_, err := tx.Exec(ctx, `
+ DECLARE report_allocations NO SCROLL CURSOR FOR
+ WITH conflicts AS (SELECT DISTINCT unnest($3::text[]) AS placement)
  SELECT p.body->>'reservedAt', p.body->>'expiresAt', p.body->>'confirmedAt', p.body->>'fencedAt',
     a.started_at, a.stopped_at, p.removed_at,
     a.retry_only OR c.placement IS NOT NULL,
@@ -128,29 +147,40 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
     (a.started_at IS NOT NULL AND NOT a.creating) OR
     a.stopped_at IS DISTINCT FROM p.removed_at OR
     coalesce(p.body->>'removalGeneration','0') <> '0' OR
-    (a.stopped_at IS NOT NULL AND (NOT a.removing OR a.stopped_at > clock_timestamp()))
+    (a.stopped_at IS NOT NULL AND (NOT a.removing OR a.stopped_at > $4))
  FROM openshell_test.allocations a JOIN openshell_test.placements p ON p.id=a.placement
  LEFT JOIN conflicts c ON c.placement=a.placement
  WHERE a.tenant=$1 AND a.builder=$2
-    AND (a.creating OR a.started_at IS NOT NULL OR p.body->>'confirmedAt' IS NOT NULL OR c.placement IS NOT NULL)
- LIMIT $3`, q.TenantID, q.BuilderID, limit+1, overlaps)
+    AND (a.creating OR a.started_at IS NOT NULL OR p.body->>'confirmedAt' IS NOT NULL OR c.placement IS NOT NULL)`,
+		q.TenantID, q.BuilderID, overlaps, asOf)
 	if err != nil {
 		return a, err
 	}
+	for {
+		rows, err := tx.Query(ctx, "FETCH FORWARD 2048 FROM report_allocations")
+		if err != nil {
+			return a, err
+		}
+		if err := a.readBatch(ctx, rows, q, limit); err != nil {
+			return a, err
+		}
+		if rows.CommandTag().RowsAffected() == 0 {
+			return a, nil
+		}
+	}
+}
+
+func (a *allocations) readBatch(ctx context.Context, rows pgx.Rows, q usage.Query, limit int) error {
 	defer rows.Close()
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var reservation, expiry, confirmation, fence *string
 		var start, stop, removed pgtype.Timestamptz
 		var uncertain, unreliable bool
 		if err := rows.Scan(&reservation, &expiry, &confirmation, &fence, &start, &stop, &removed, &uncertain, &unreliable); err != nil {
-			return a, err
-		}
-		a.facts++
-		if stop.Valid {
-			a.facts++
-		}
-		if a.facts > limit {
-			return a, ErrReportLimit
+			return err
 		}
 		reserved, okReservation := parseEvidenceTime(reservation)
 		expires, okExpiry := parseEvidenceTime(expiry)
@@ -158,16 +188,14 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
 		fenced, okFence := parseEvidenceTime(fence)
 		if !okReservation || !okExpiry || !okConfirmation || !okFence || reserved.IsZero() || !reserved.Before(expires) ||
 			start.InfinityModifier != pgtype.Finite || stop.InfinityModifier != pgtype.Finite || removed.InfinityModifier != pgtype.Finite {
-			a.pending++
-			continue
+			unreliable = true
 		}
 		// Check chronology at database precision before either timestamp
 		// can exclude the interval from the requested millisecond window.
 		if start.Valid && start.Time.Before(reserved) || stop.Valid && stop.Time.Before(reserved) ||
 			removed.Valid && removed.Time.Before(reserved) || !confirmed.IsZero() && confirmed.Before(reserved) ||
 			!fenced.IsZero() && fenced.Before(reserved) || start.Valid && stop.Valid && stop.Time.Before(start.Time) {
-			a.pending++
-			continue
+			unreliable = true
 		}
 		// A legacy controller may confirm without recording a start. Its
 		// confirmation must still agree with the lease and removal bounds.
@@ -179,13 +207,16 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
 			unreliable = true
 		}
 		switch {
+		case unreliable:
+			// Neither boundary is safe for excluding contradictory evidence.
+			a.pending++
 		case reserved.UnixMilli() >= q.ToMS:
 			continue
 		// A retry or second source makes the exact duration uncertain.
 		// A trustworthy removal still bounds the affected periods.
-		case !unreliable && stop.Valid && stop.Time.UnixMilli() <= q.FromMS:
+		case stop.Valid && stop.Time.UnixMilli() <= q.FromMS:
 			continue
-		case !start.Valid || unreliable || uncertain:
+		case !start.Valid || uncertain:
 			a.pending++
 		case start.Time.UnixMilli() >= q.ToMS:
 			continue
@@ -194,6 +225,14 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
 		default:
 			a.allocatedMS += max(int64(0), min(q.ToMS, stop.Time.UnixMilli())-max(q.FromMS, start.Time.UnixMilli()))
 		}
+		// Pending evidence shares the budget with confirmed intervals.
+		a.facts++
+		if stop.Valid {
+			a.facts++
+		}
+		if a.facts > limit {
+			return ErrReportLimit
+		}
 	}
-	return a, rows.Err()
+	return rows.Err()
 }
