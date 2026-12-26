@@ -26,7 +26,7 @@ Use the [meter directory and UID rules](openshell-meter.md#trusted-linux-observe
 
 ## Handle an interruption
 
-The final admission runs after the provisional session record is synced. A definite refusal restores the prior checkpoint before another job can write. Only the owner can do this during that dispatch. A crash in this window leaves ambiguous evidence for reconciliation. Keep admission fast. The final lookup holds the ordered writer for up to three seconds and can delay other observations.
+The final admission runs after the provisional session record is synced. A definite refusal restores the prior checkpoint before another job can write. Only the owner can do this during that dispatch. A crash in this window leaves ambiguous evidence for reconciliation. Keep admission fast. The final lookup holds the ordered writer for up to three seconds. Other jobs capture their stop timestamps immediately and wait in order for persistence. A crash before that write requires independent reconciliation.
 
 The owner timestamps observations in boot order and syncs them locally before independent history resolution. Up to 96 observations and 480 KiB of pending JSON can wait for confirmation. Budget for the full boot log and both journals too. Stop before consuming the 100,000-record boot limit. A pending head requires a staging-aware reader. A confirmed prefix remains replayable even when the next observation is unresolved.
 

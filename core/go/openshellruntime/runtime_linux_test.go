@@ -99,16 +99,18 @@ func retained(t *testing.T, c live.Config, n int64) []producer.Confirmation {
 
 func TestStalePreflightNeverStarts(t *testing.T) {
 	c, h, q := setupRuntime(t)
-	h.check = func() { h.lease.FencedAt = time.Now(); h.lease.Phase = "fenced" }
 	err := live.Run(t.Context(), c, h, func(ctx context.Context, r *live.Runtime) error {
 		invalid := q
 		invalid.BuilderID = "somebody-else"
-		for _, req := range []live.Request{invalid, q} {
-			called := false
-			err := r.Do(ctx, req, func(context.Context) error { called = true; return nil })
-			if called || err == nil {
-				return errors.New("unexpected dispatch")
-			}
+		checked, called := false, false
+		h.check = func() { checked = true }
+		job := func(context.Context) error { called = true; return nil }
+		if err := r.Do(ctx, invalid, job); !errors.Is(err, pool.ErrStale) || called || checked {
+			return errors.New("wrong Builder reached workspace verification")
+		}
+		h.check = func() { checked = true; h.lease.FencedAt = time.Now(); h.lease.Phase = "fenced" }
+		if err := r.Do(ctx, q, job); !errors.Is(err, pool.ErrStale) || called || !checked {
+			return errors.New("workspace fence was not checked")
 		}
 		return nil
 	})
@@ -116,6 +118,77 @@ func TestStalePreflightNeverStarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	retained(t, c, 0)
+}
+
+func TestStopDuringAnotherAdmission(t *testing.T) {
+	cfg, source, a := setupRuntime(t)
+	b := a
+	b.PlacementID, b.WorkspaceID = "second", "other"
+	p := source.lease
+	p.PlacementID, p.WorkspaceID = b.PlacementID, b.WorkspaceID
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	entered, waiting := make(chan struct{}), make(chan struct{})
+	finished := make(chan time.Time, 1)
+	h := dispatchHistory{inventory{a.PlacementID: source.lease, b.PlacementID: p}, func(ctx context.Context, id string) error {
+		if id != b.PlacementID {
+			return nil
+		}
+		raw, err := os.ReadFile(filepath.Join(cfg.EvidenceDir, "head"))
+		if err != nil {
+			return err
+		}
+		// The session ID appears only once the second dispatch has synced.
+		if strings.Contains(string(raw), "waiting-session") {
+			close(waiting)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		return nil
+	}}
+	b.SessionID = "waiting-session"
+	err := live.Run(ctx, cfg, h, func(ctx context.Context, r *live.Runtime) error {
+		done := make(chan error, 1)
+		go func() {
+			done <- r.Do(ctx, a, func(ctx context.Context) error {
+				close(entered)
+				select {
+				case <-waiting:
+					finished <- time.Now()
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			})
+		}()
+		select {
+		case <-entered:
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if err := r.Do(ctx, b, func(context.Context) error { return nil }); err != nil {
+			return err
+		}
+		return <-done
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	when := <-finished
+	for _, e := range retained(t, cfg, 8) {
+		if e.Kind == usage.SessionStop && e.PlacementID == a.PlacementID {
+			if delay := e.UnixMS - when.UnixMilli(); delay > 200 || delay < -5 {
+				t.Fatalf("session charged another placement's admission delay: %d ms", delay)
+			}
+			return
+		}
+	}
+	t.Fatal("missing session stop")
 }
 func TestCancellationOwnsSlotThroughCleanup(t *testing.T) {
 	c, h, q := setupRuntime(t)

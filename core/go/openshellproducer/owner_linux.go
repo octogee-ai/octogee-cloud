@@ -130,15 +130,28 @@ func (o *Owner) Close() error {
 	return err
 }
 
-// Witness timestamps a confirmed backend transition immediately, before
-// placement lookup or delivery. The backend retains the returned evidence
-// until Confirm succeeds. Retries must not sample a new time. ErrFull
-// returns no stamp until earlier confirmations advance the staging window.
+// Witness timestamps a confirmed backend transition for direct Confirm.
+// The backend must retain the stamp until Confirm succeeds and reuse it
+// on retries. Use WitnessForStage instead when the owner retains evidence.
 func (o *Owner) Witness(a Confirmation) (Confirmation, error) {
+	return o.witness(a, false)
+}
+
+// WitnessForStage timestamps a transition for Stage. ErrFull returns no
+// stamp until earlier confirmations advance the bounded staging window.
+func (o *Owner) WitnessForStage(a Confirmation) (Confirmation, error) {
+	return o.witness(a, true)
+}
+
+func (o *Owner) witness(a Confirmation, stage bool) (Confirmation, error) {
 	elapsed, offset, err := clockReader(linuxClock).sample()
 	if err != nil {
 		return Confirmation{}, err
 	}
+	return o.witnessAt(a, stage, elapsed, offset)
+}
+
+func (o *Owner) witnessAt(a Confirmation, stage bool, elapsed, offset int64) (Confirmation, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.err != nil {
@@ -147,10 +160,15 @@ func (o *Owner) Witness(a Confirmation) (Confirmation, error) {
 	if o.history == nil || a.BootID != o.cfg.BootID || a.WorkerID != o.cfg.WorkerID || a.Sequence <= o.head.Count+int64(len(o.head.Pending)) || a.Sequence > maxRecords || a.UnixMS != 0 || a.MonotonicMS != 0 || !activity(a.Kind) {
 		return Confirmation{}, errInvalid
 	}
-	// Never issue a stamp beyond the bounded issuance map. Otherwise a
-	// retry after the oldest observation commits cannot prove its origin.
-	if a.Sequence > o.head.Count+maxPending {
-		return Confirmation{}, ErrFull
+	if stage {
+		if !validStageIDs(a) {
+			return Confirmation{}, errInvalid
+		}
+		// Every staged stamp must fit the bounded issuance map, even
+		// when earlier observations are awaiting placement lookups.
+		if a.Sequence > o.head.Count+maxPending {
+			return Confirmation{}, ErrFull
+		}
 	}
 	// More transitions may be acknowledged while the first placement
 	// lookup is outstanding. Pin one offset at the first observation,
@@ -170,9 +188,7 @@ func (o *Owner) Witness(a Confirmation) (Confirmation, error) {
 		return Confirmation{}, ErrClockOffset
 	}
 	a.MonotonicMS, a.UnixMS = elapsed, o.state.offset+elapsed
-	// Only remember stageable ordinals and bounded, validated identifiers.
-	// Confirm without staging continues to accept independently retained facts.
-	if validStageIDs(a) {
+	if stage {
 		if o.issued == nil {
 			o.issued = make(map[int64]Confirmation)
 		}

@@ -40,16 +40,63 @@ type record struct {
 	ack      chan error
 }
 
-// Serialize clock sampling and local staging independently of controller
-// lookups. A slot has at most three unconfirmed events after workload start.
-func (w *worker) observe(ctx context.Context, p pool.Placement, c producer.Confirmation, kind string, validate func() error) (<-chan error, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	opening := kind == usage.SessionStart || kind == usage.WorkloadStart
-	if opening {
-		if w.fault != nil {
-			return nil, w.fault
+// Stops take their place immediately. New starts wait outside the clock
+// lock until earlier observations have cleared, so they cannot pass a
+// queued stop or count time waiting for a previous admission.
+func (w *worker) capture(ctx context.Context, c producer.Confirmation, opening bool) (func(int64) (producer.Confirmation, error), chan struct{}, error) {
+	for {
+		w.clock.Lock()
+		prev := w.tail
+		if opening && prev != nil {
+			select {
+			case <-prev:
+			default:
+				w.clock.Unlock()
+				select {
+				case <-prev:
+					continue
+				case <-ctx.Done():
+					return nil, nil, context.Cause(ctx)
+				case <-w.ctx.Done():
+					return nil, nil, context.Cause(w.ctx)
+				}
+			}
 		}
+		next := make(chan struct{})
+		w.tail = next
+		stamp, err := w.owner.CaptureForStage(c)
+		w.clock.Unlock()
+		if prev != nil {
+			<-prev
+		}
+		return stamp, next, err
+	}
+}
+
+// Cancellation precedes all lock waits. A failed confirmation must be
+// visible even to a dispatcher currently inside its final lease check.
+func (w *worker) fail(err error) {
+	w.cancel(err)
+	w.mu.Lock()
+	if w.fault == nil {
+		w.fault = err
+	}
+	w.mu.Unlock()
+}
+
+func (w *worker) observe(ctx context.Context, p pool.Placement, c producer.Confirmation, kind string, validate func() error) (<-chan error, error) {
+	opening := kind == usage.SessionStart || kind == usage.WorkloadStart
+	c.Kind = kind
+	stamp, finished, err := w.capture(ctx, c, opening)
+	if finished == nil {
+		return nil, err
+	}
+	defer close(finished)
+	if err != nil {
+		w.fail(err)
+		return nil, err
+	}
+	if opening {
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
@@ -60,12 +107,9 @@ func (w *worker) observe(ctx context.Context, p pool.Placement, c producer.Confi
 			return nil, pool.ErrStale
 		}
 	}
-	c.Sequence = w.sequence + 1
-	c.Kind = kind
-	stamped, err := w.owner.Witness(c)
+	stamped, err := stamp(w.sequence + 1)
 	if err != nil {
-		w.fault = err
-		w.cancel(err)
+		w.fail(err)
 		return nil, err
 	}
 	if opening {
@@ -91,8 +135,7 @@ func (w *worker) observe(ctx context.Context, p pool.Placement, c producer.Confi
 		err = w.owner.Stage(stamped)
 	}
 	if err != nil {
-		w.fault = err
-		w.cancel(err)
+		w.fail(err)
 		return nil, err
 	}
 	w.sequence = stamped.Sequence
@@ -111,10 +154,7 @@ func (w *worker) persist(h *witnessHistory) error {
 			failure = w.owner.Confirm(ctx, r.event)
 			end()
 			if failure != nil {
-				w.mu.Lock()
-				w.fault = failure
-				w.cancel(failure)
-				w.mu.Unlock()
+				w.fail(failure)
 			}
 		}
 		r.ack <- failure

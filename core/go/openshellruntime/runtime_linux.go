@@ -89,6 +89,8 @@ type worker struct {
 	cancel  context.CancelCauseFunc
 
 	mu        sync.Mutex
+	clock     sync.Mutex
+	tail      chan struct{}
 	active    map[string]string
 	remaining int64
 	jobs      sync.WaitGroup

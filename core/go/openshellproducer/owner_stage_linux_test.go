@@ -23,7 +23,7 @@ func TestLiveStageBeforeHistoryCommit(t *testing.T) {
 		return o
 	}
 	o := open(f)
-	stamped, err := o.Witness(start)
+	stamped, err := o.WitnessForStage(start)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +32,7 @@ func TestLiveStageBeforeHistoryCommit(t *testing.T) {
 	if o.Stage(changed) == nil {
 		t.Fatal("staged an unwitnessed substitution")
 	}
-	last, err := o.Witness(stop)
+	last, err := o.WitnessForStage(stop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestLiveStageBoundsAndRecovery(t *testing.T) {
 	}
 	defer o.Close()
 	stop.Sequence = 1
-	bad, err := o.Witness(stop)
+	bad, err := o.WitnessForStage(stop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestLiveStageBoundsAndRecovery(t *testing.T) {
 		a.Sequence = i
 		a.WorkloadID = fmt.Sprint(i)
 		a.AttemptID = a.WorkloadID
-		a, err = o.Witness(a)
+		a, err = o.WitnessForStage(a)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -137,13 +137,13 @@ func TestLiveStageBoundsAndRecovery(t *testing.T) {
 		t.Fatal(len(pending), err)
 	}
 	stop.Sequence, stop.WorkloadID, stop.AttemptID = 97, "1", "1"
-	if issued, err := o.Witness(stop); !errors.Is(err, ErrFull) || issued != (Confirmation{}) {
+	if issued, err := o.WitnessForStage(stop); !errors.Is(err, ErrFull) || issued != (Confirmation{}) {
 		t.Fatal("issued a stamp outside the staging window", issued, err)
 	}
 	if err := o.Confirm(t.Context(), pending[0]); err != nil {
 		t.Fatal(err)
 	}
-	last, err := o.Witness(stop)
+	last, err := o.WitnessForStage(stop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func TestLiveStageCompetingLookup(t *testing.T) {
 	}
 	defer o.Close()
 	defer cancel()
-	a, err := o.Witness(start)
+	a, err := o.WitnessForStage(start)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func TestLiveStageFenceDuringLookup(t *testing.T) {
 	defer o.Close()
 	stage := func(a Confirmation) Confirmation {
 		t.Helper()
-		w, err := o.Witness(a)
+		w, err := o.WitnessForStage(a)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -254,5 +254,64 @@ func TestLiveStageFenceDuringLookup(t *testing.T) {
 	}
 	if err := o.Confirm(t.Context(), next); err == nil {
 		t.Fatal("promoted an opening after a fence")
+	}
+}
+
+func TestLiveWitnessWithoutStagingDuringLookup(t *testing.T) {
+	f, cfg, start, stop := ownerEdges(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	h := delayedPlacement{f, make(chan struct{}), make(chan struct{})}
+	o, err := OpenOwner(ctx, cfg, privateDir(t), h)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer o.Close()
+	defer cancel()
+	first, err := o.Witness(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Stage(first) == nil {
+		t.Fatal("direct witness was registered for staging")
+	}
+	done := make(chan error, 1)
+	go func() { done <- o.Confirm(ctx, first) }()
+	select {
+	case <-h.entered:
+	case err := <-done:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// The caller retains direct evidence independently of the staging queue.
+	var outstanding []Confirmation
+	for seq := int64(2); seq <= 97; seq++ {
+		a := start
+		a.AttemptID = fmt.Sprint(seq)
+		if seq == 97 {
+			a = stop
+		} else {
+			a.WorkloadID = a.AttemptID
+		}
+		a.Sequence = seq
+		w, err := o.Witness(a)
+		if err != nil {
+			t.Fatalf("direct witness %d: %v", seq, err)
+		}
+		outstanding = append(outstanding, w)
+	}
+	close(h.resume)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range outstanding {
+		if err := o.Confirm(ctx, w); err != nil {
+			t.Fatalf("direct confirmation %d: %v", w.Sequence, err)
+		}
+	}
+	got, err := o.Confirmation(ctx, cfg.BootID, 97)
+	if err != nil || got != outstanding[len(outstanding)-1] {
+		t.Fatal("direct stop was restamped", got, err)
 	}
 }

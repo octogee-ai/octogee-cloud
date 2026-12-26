@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strconv"
+	"sync/atomic"
 
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
@@ -31,7 +32,28 @@ func stageEndpoint(a Confirmation) ownerKey {
 	return identity(a.Realm, a.WorkspaceID, strconv.FormatUint(a.Epoch, 10))
 }
 
-// Stage durably retains a Witness stamp before Confirm needs its independent
+// CaptureForStage takes the actual observation time before waiting for the
+// ordered writer. Only the ordinal is assigned later. The returned closure
+// is single-use and cannot change the activity, owner or clock reading.
+func (o *Owner) CaptureForStage(a Confirmation) (func(int64) (Confirmation, error), error) {
+	if a.Sequence != 0 || !activity(a.Kind) {
+		return nil, errInvalid
+	}
+	elapsed, offset, err := clockReader(linuxClock).sample()
+	if err != nil {
+		return nil, err
+	}
+	var used atomic.Bool
+	return func(seq int64) (Confirmation, error) {
+		if used.Swap(true) {
+			return Confirmation{}, errInvalid
+		}
+		a.Sequence = seq
+		return o.witnessAt(a, true, elapsed, offset)
+	}, nil
+}
+
+// Stage durably retains a WitnessForStage stamp before Confirm needs its independent
 // placement lookup. The observation is never deliverable until Confirm
 // promotes exactly that stamp and its verified binding in one atomic write.
 func (o *Owner) Stage(a Confirmation) error {
