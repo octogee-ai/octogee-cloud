@@ -225,7 +225,7 @@ func (s *fakeReaperStore) ClaimOwnedCleanup(ctx context.Context, id string, ep i
 		if st.TransitionOwner != nil {
 			cur = *st.TransitionOwner
 		}
-		if cur != wantOwner {
+		if cur != wantOwner || isCleanupScaleDownOwner(st.TransitionOwner) {
 			return 0, sleepFenceErr(id, stWaking, st)
 		}
 		st.SleepEpoch++
@@ -1303,23 +1303,27 @@ func TestExpiredSleepPrepRestoreTimeoutAndPostWakeFailureWakingExpiry(t *testing
 		}
 	})
 
-	t.Run("stale Freeze skips Restore when sleeping or already running", func(t *testing.T) {
+	t.Run("stale Freeze skips Restore when sleeping, already running, or awake inspect fails", func(t *testing.T) {
 		for _, tc := range []struct {
 			id, state, mode, actual string
 			ep                      int64
-			withLiveKube            bool
+			withKube                bool
+			getStatus               int
 		}{
-			{"gw-now-sleeping", stSleeping, wmBoot, stWaking, 15, false},
-			{"gw-already-up", stAwake, wmSnap, stAwake, 360, true},
+			{"gw-now-sleeping", stSleeping, wmBoot, stWaking, 15, false, 0},
+			{"gw-already-up", stAwake, wmSnap, stAwake, 360, true, 0},
+			{"gw-awake-503", stAwake, wmSnap, stAwake, 361, true, http.StatusServiceUnavailable},
 		} {
 			now := int64(5_500_000)
 			s, row := staleStore(tc.id, tc.state, tc.ep, tc.mode, tc.actual, now)
 			var kc *kube.Client
-			if tc.withLiveKube {
-				kc = newWK(tc.id, 1, "10.4.2.115").client(t)
+			if tc.withKube {
+				wk := newWK(tc.id, 1, "10.4.2.115")
+				wk.getStatus = tc.getStatus
+				kc = wk.client(t)
 			}
 			drv, sup := &mockDriver{name: "gke-pod-snapshot"}, &mockSupervisor{}
-			if res, err := mkReaper(t, s, drv, kc, sup, &now).RunIdleSleepTick(bg); err != nil || res.Failed != 1 || drv.restoreCalls != 0 || s.claimRecoveryCalls != 0 || sup.postWakeCalls != 0 || row.SleepEpoch != tc.ep || (!tc.withLiveKube && drv.deleteCalls != 1) {
+			if res, err := mkReaper(t, s, drv, kc, sup, &now).RunIdleSleepTick(bg); err != nil || res.Failed != 1 || drv.restoreCalls != 0 || s.claimRecoveryCalls != 0 || sup.postWakeCalls != 0 || row.SleepEpoch != tc.ep || (!tc.withKube && drv.deleteCalls != 1) {
 				t.Fatalf("%s: (%+v,%v) restore=%d rec=%d pw=%d del=%d row=%+v", tc.id, res, err, drv.restoreCalls, s.claimRecoveryCalls, sup.postWakeCalls, drv.deleteCalls, row)
 			}
 		}
@@ -1737,7 +1741,7 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 
 	t.Run("expired cleanup row resumes scale-down without PostWake", func(t *testing.T) {
 		wk := newWK("gw-clean-resume", 1, "10.4.2.81")
-		s, row := liveRow("gw-clean-resume", stWaking, 120, wmBoot, "", platformstate.TransitionOwnerCleanupScaleDown)
+		s, row := liveRow("gw-clean-resume", stWaking, 120, wmBoot, "", platformstate.FormatCleanupOwner(platformstate.CleanupReasonSleepingCleanup, wk.depUID))
 		sup, now := &mockSupervisor{}, int64(9_100_000)
 		res, err := mkReaper(t, s, nil, wk.client(t), sup, &now).RunExpiredTransitionReaperTick(bg)
 		if rep, p, _ := wk.stats(); err != nil || res.ReapedWake != 1 || sup.postWakeCalls != 0 || s.commitAwakeCalls != 0 || p != 1 || rep != 0 || s.abortWakeCalls != 1 || s.lastAbortWakeEpoch != 121 || row.SleepState != stSleeping {
@@ -1802,7 +1806,7 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 			wantReaped, wantP, wantPW, wantCommit, wantAbort int
 			wantMode                                         string
 		}{
-			{"gw-noop-k", wmUpgrade, "", cln, stSleeping, true, false, 0, 1, 1, 0, 0, 1, wmUpgrade},
+			{"gw-noop-k", wmUpgrade, "", platformstate.FormatCleanupOwner(platformstate.CleanupReasonSleepingCleanup, "dep-uid-gw-noop-k"), stSleeping, true, false, 0, 1, 1, 0, 0, 1, wmUpgrade},
 			{"gw-noop-nk", wmUpgrade, "", cln, stWaking, false, false, 0, 0, 0, 0, 0, 0, ""},
 			{"gw-noop-run", wmBoot, "running", "", stAwake, true, false, 0, 1, 0, 1, 1, 0, ""},
 			{"gw-noop-live", wmBoot, "stopped", "", stSleeping, true, true, 0, 1, 1, 0, 0, 1, wmBoot},
@@ -1869,7 +1873,7 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 
 	t.Run("two successive takeovers clean up and preserve cold_upgrade", func(t *testing.T) {
 		wk := newWK("gw-2take", 1, "10.4.2.86")
-		s, row := liveRow("gw-2take", stWaking, 180, wmBoot, "", platformstate.TransitionOwnerCleanupScaleDown)
+		s, row := liveRow("gw-2take", stWaking, 180, wmBoot, "", platformstate.FormatCleanupOwner(platformstate.CleanupReasonSleepingCleanup, wk.depUID))
 		var att atomic.Int32
 		s.abortWakeFn = func(_ context.Context, id string, ep int64, mode string) error {
 			s.mu.Lock()
@@ -1950,7 +1954,7 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 		}
 	})
 
-	t.Run("prep 403 keeps waking on live replica and concurrent sleeping cleans up", func(t *testing.T) {
+	t.Run("prep 403 keeps waking and concurrent sleeping cleans up even on CommitAwake timeout", func(t *testing.T) {
 		wkA := newWK("gw-prep-403", 1, "10.4.2.94")
 		sA, rA := liveRow("gw-prep-403", stPrep, 230, "", "")
 		drvA := &mockDriver{name: "gke-pod-snapshot", restoreErr: &kube.APIError{StatusCode: http.StatusForbidden, Path: "/deployments", Body: "forbidden"}}
@@ -1958,16 +1962,25 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 		if res, err := mkReaper(t, sA, drvA, wkA.client(t), nil, &nA).RunExpiredTransitionReaperTick(bg); err != nil || res.ReapedPrep != 0 || drvA.restoreCalls != 1 || sA.abortWakeCalls != 0 || rA.SleepState != stWaking {
 			t.Fatalf("403=(%+v,%v) r=%d a=%d row=%+v", res, err, drvA.restoreCalls, sA.abortWakeCalls, rA)
 		}
-		wkB := newWK("gw-prep-slp", 1, "10.4.2.95")
-		sB, rB := liveRow("gw-prep-slp", stPrep, 235, "", "")
-		drvB := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
-			setRow(sB, rB, stSleeping, 237, wmUpgrade)
-			return wkB.wakeRes(), nil
-		})
-		nB := int64(9_930_000)
-		resB, err := mkReaper(t, sB, drvB, wkB.client(t), nil, &nB).RunExpiredTransitionReaperTick(bg)
-		if rep, p, _ := wkB.stats(); err != nil || resB.FenceRaces != 1 || sB.claimCleanupCalls != 1 || p != 1 || rep != 0 || sB.abortWakeCalls != 1 || sB.lastAbortWakeMode != wmUpgrade || rB.SleepState != stSleeping {
-			t.Fatalf("slp=(%+v,%v) cln=%d p=%d rep=%d a=%d m=%q row=%+v", resB, err, sB.claimCleanupCalls, p, rep, sB.abortWakeCalls, sB.lastAbortWakeMode, rB)
+		for _, tc := range []struct {
+			id        string
+			commitErr error
+		}{
+			{"gw-prep-slp", nil},
+			{"gw-prep-cto", context.DeadlineExceeded},
+		} {
+			wkB := newWK(tc.id, 1, "10.4.2.95")
+			sB, rB := liveRow(tc.id, stPrep, 235, "", "")
+			sB.commitAwakeErr = tc.commitErr
+			drvB := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
+				setRow(sB, rB, stSleeping, 237, wmUpgrade)
+				return wkB.wakeRes(), nil
+			})
+			nB := int64(9_930_000)
+			resB, err := mkReaper(t, sB, drvB, wkB.client(t), nil, &nB).RunExpiredTransitionReaperTick(bg)
+			if rep, p, _ := wkB.stats(); (tc.commitErr == nil && (err != nil || resB.FenceRaces != 1)) || (tc.commitErr != nil && !errors.Is(err, context.DeadlineExceeded)) || sB.claimCleanupCalls != 1 || p != 1 || rep != 0 || sB.abortWakeCalls != 1 || sB.lastAbortWakeMode != wmUpgrade || rB.SleepState != stSleeping {
+				t.Fatalf("%s=(%+v,%v) cln=%d p=%d rep=%d a=%d m=%q row=%+v", tc.id, resB, err, sB.claimCleanupCalls, p, rep, sB.abortWakeCalls, sB.lastAbortWakeMode, rB)
+			}
 		}
 	})
 
@@ -2007,22 +2020,41 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 		}
 	})
 
-	t.Run("reconcileStaleRestoreOnSleeping records durable claim on 503 inspect and retries", func(t *testing.T) {
-		wk := newWK("gw-insp-fail", 1, "10.4.2.103")
-		wk.getStatus = http.StatusServiceUnavailable
-		s, row := liveRow("gw-insp-fail", stSleeping, 280, wmUpgrade, "")
-		now := int64(9_980_000)
-		r := mkReaper(t, s, nil, wk.client(t), nil, &now)
-		r.reconcileStaleRestoreOnSleeping("gw-insp-fail", 280, wmUpgrade, sleepTgt{GatewayID: "gw-insp-fail", Namespace: "prod"}, defaultMaxTakeoverReconciles)
-		if s.claimCleanupCalls != 1 || row.SleepState != stWaking || row.SleepEpoch != 281 || !isCleanupScaleDownOwner(row.TransitionOwner) {
-			t.Fatalf("after 503: cln=%d row=%+v", s.claimCleanupCalls, row)
+	t.Run("reconcileStaleRestoreOnSleeping fallback claim survives inspect timeout and never blindly scales unbound replacement", func(t *testing.T) {
+		// Case A: K8s inspection times out (consumes recoveryBudget), fallback DB claim uses fresh ctx, then stopped retry scales down.
+		wk1 := newWK("gw-insp-fail", 1, "10.4.2.103")
+		wk1.onDepGet = func(*fakeKubeWorkload) { time.Sleep(40 * time.Millisecond) }
+		wk1.getStatus = http.StatusServiceUnavailable
+		s1, r1 := liveRow("gw-insp-fail", stSleeping, 280, wmUpgrade, "stopped")
+		n1 := int64(9_980_000)
+		rep1 := mkReaper(t, s1, nil, wk1.client(t), nil, &n1, 30)
+		rep1.reconcileStaleRestoreOnSleeping("gw-insp-fail", 280, wmUpgrade, sleepTgt{GatewayID: "gw-insp-fail", Namespace: "prod"}, defaultMaxTakeoverReconciles)
+		if s1.claimCleanupCalls != 1 || r1.SleepState != stWaking || r1.SleepEpoch != 281 || !isCleanupScaleDownOwner(r1.TransitionOwner) {
+			t.Fatalf("after timeout: cln=%d row=%+v", s1.claimCleanupCalls, r1)
 		}
-		wk.setGet(http.StatusOK)
-		now += 120_000
-		s.expired = []sleepRow{*row}
-		res, err := r.RunExpiredTransitionReaperTick(bg)
-		if rep, p, _ := wk.stats(); err != nil || res.ReapedWake != 1 || p != 1 || rep != 0 || s.abortWakeCalls != 1 || row.SleepState != stSleeping || row.WakeMode != wmUpgrade {
-			t.Fatalf("retry=(%+v,%v) p=%d rep=%d a=%d row=%+v", res, err, p, rep, s.abortWakeCalls, row)
+		wk1.onDepGet = nil
+		wk1.setGet(http.StatusOK)
+		n1 += 120_000
+		s1.expired = []sleepRow{*r1}
+		res1, err := mkReaper(t, s1, nil, wk1.client(t), nil, &n1).RunExpiredTransitionReaperTick(bg)
+		if rep, p, _ := wk1.stats(); err != nil || res1.ReapedWake != 1 || p != 1 || rep != 0 || s1.abortWakeCalls != 1 || r1.SleepState != stSleeping || r1.WakeMode != wmUpgrade {
+			t.Fatalf("stopped retry=(%+v,%v) p=%d rep=%d a=%d row=%+v", res1, err, p, rep, s1.abortWakeCalls, r1)
+		}
+
+		// Case B: failed inspection followed by replacement Deployment B on desired-running gateway -> 0 scale PATCHes against B!
+		wk2 := newWK("gw-insp-repl", 1, "10.4.2.104")
+		wk2.depUID, wk2.getStatus = "dep-uid-A", http.StatusServiceUnavailable
+		s2, r2 := liveRow("gw-insp-repl", stSleeping, 285, wmBoot, "running")
+		n2 := int64(9_982_000)
+		rep2 := mkReaper(t, s2, nil, wk2.client(t), &mockSupervisor{}, &n2)
+		rep2.reconcileStaleRestoreOnSleeping("gw-insp-repl", 285, wmBoot, sleepTgt{GatewayID: "gw-insp-repl", Namespace: "prod"}, defaultMaxTakeoverReconciles)
+		wk2.setDep("dep-uid-B", "rv-B-1", 0)
+		wk2.setGet(http.StatusOK)
+		n2 += 120_000
+		s2.expired = []sleepRow{*r2}
+		res2, err := rep2.RunExpiredTransitionReaperTick(bg)
+		if rep, p, _ := wk2.stats(); err != nil || p != 0 || rep != 1 || s2.abortWakeCalls != 0 || res2.ReapedWake != 1 || r2.SleepState != stAwake {
+			t.Fatalf("desired-running replacement=(%+v,%v) p=%d rep=%d a=%d row=%+v", res2, err, p, rep, s2.abortWakeCalls, r2)
 		}
 	})
 
@@ -2135,10 +2167,11 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 	})
 
 	t.Run("post-Restore root read error or parent cancel still runs sleeping cleanup", func(t *testing.T) {
-		// Root read error after Restore.
+		// Root read error after Restore (even when parent ctx is also cancelled).
 		wk1 := newWK("gw-root-err", 0, "10.4.2.114")
 		var rc atomic.Int32
 		s1, r1 := liveRow("gw-root-err", stPrep, 350, "", "")
+		pCtx1, cancel1 := context.WithCancel(bg)
 		s1.getRootFn = func(id string) (*platformstate.GatewayRoot, error) {
 			if rc.Add(1) == 1 {
 				return &platformstate.GatewayRoot{GatewayID: id, DesiredStatus: "running"}, nil
@@ -2148,10 +2181,11 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 		drv1 := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) {
 			wk1.setRep(1)
 			setRow(s1, r1, stSleeping, 352, wmUpgrade)
+			cancel1()
 			return wk1.wakeRes(), nil
 		})
 		n1 := int64(10_030_000)
-		_, err1 := mkReaper(t, s1, drv1, wk1.client(t), nil, &n1).RunExpiredTransitionReaperTick(bg)
+		_, err1 := mkReaper(t, s1, drv1, wk1.client(t), nil, &n1).RunExpiredTransitionReaperTick(pCtx1)
 		if rep, p, _ := wk1.stats(); err1 == nil || s1.claimCleanupCalls != 1 || p != 1 || rep != 0 || s1.abortWakeCalls != 1 || s1.lastAbortWakeMode != wmUpgrade || r1.SleepState != stSleeping {
 			t.Fatalf("rootErr=%v cln=%d p=%d rep=%d a=%d m=%q row=%+v", err1, s1.claimCleanupCalls, p, rep, s1.abortWakeCalls, s1.lastAbortWakeMode, r1)
 		}
@@ -2191,6 +2225,33 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 		res, err := mkReaper(t, s, nil, wk.client(t), &mockSupervisor{}, &now).RunExpiredTransitionReaperTick(bg)
 		if _, p, _ := wk.stats(); err != nil || p != 0 || s.abortWakeCalls != 0 || res.ReapedWake != 1 || s.commitAwakeCalls != 1 || row.SleepState != stAwake {
 			t.Fatalf("(%+v,%v) p=%d a=%d c=%d row=%+v", res, err, p, s.abortWakeCalls, s.commitAwakeCalls, row)
+		}
+	})
+
+	t.Run("stopped cleanup skips AbortWake and recovers when restarted during scale-to-0 wait", func(t *testing.T) {
+		for _, tc := range []struct {
+			id    string
+			owner string
+		}{
+			{"gw-re-scale-cln", platformstate.FormatCleanupOwner(platformstate.CleanupReasonStopped, "dep-uid-gw-re-scale-cln")},
+			{"gw-re-scale-ord", ""},
+		} {
+			wk := newWK(tc.id, 1, "10.4.2.124")
+			rootFn, setSt, _ := mutableRoot("stopped")
+			wk.onDepPatch = func(f *fakeKubeWorkload) bool { setSt("running"); f.setRep(0); return true }
+			s, row := liveRow(tc.id, stWaking, 410, wmBoot, "", tc.owner)
+			s.getRootFn = rootFn
+			drv := restoreDrv(func(context.Context, sleepTgt) (wakeRes, error) { wk.setRep(1); return wk.wakeRes(), nil })
+			sup, now := &mockSupervisor{}, int64(10_090_000)
+			r := mkReaper(t, s, drv, wk.client(t), sup, &now)
+			if r1, err := r.RunExpiredTransitionReaperTick(bg); err != nil || r1.ReapedWake != 0 || s.abortWakeCalls != 0 || row.SleepState != stWaking || !isCleanupScaleDownOwner(row.TransitionOwner) {
+				t.Fatalf("%s t1=(%+v,%v) a=%d row=%+v", tc.id, r1, err, s.abortWakeCalls, row)
+			}
+			now += 120_000
+			s.expired = []sleepRow{*row}
+			if r2, err := r.RunExpiredTransitionReaperTick(bg); err != nil || r2.ReapedWake != 1 || s.abortWakeCalls != 0 || drv.restoreCalls != 1 || sup.postWakeCalls != 1 || s.commitAwakeCalls != 1 || row.SleepState != stAwake {
+				t.Fatalf("%s t2=(%+v,%v) a=%d r=%d pw=%d c=%d row=%+v", tc.id, r2, err, s.abortWakeCalls, drv.restoreCalls, sup.postWakeCalls, s.commitAwakeCalls, row)
+			}
 		}
 	})
 

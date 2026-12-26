@@ -47,7 +47,7 @@ const (
 // Deployment UID into transition_owner using the TransitionOwnerCleanupScaleDown
 // prefix (without requiring a DB schema migration).
 func FormatCleanupOwner(reason, deploymentUID string) string {
-	r := strings.TrimSpace(reason)
+	r := strings.ReplaceAll(strings.TrimSpace(reason), ":", "_")
 	uid := strings.TrimSpace(deploymentUID)
 	if r == "" && uid == "" {
 		return TransitionOwnerCleanupScaleDown
@@ -617,6 +617,9 @@ func (r *SleepStateRepo) ClaimOwnedCleanup(ctx context.Context, gatewayID string
 	if strings.TrimSpace(expectedOwner) == "" {
 		return 0, &MalformedRecordError{Record: key, Detail: "expectedOwner is required"}
 	}
+	if IsCleanupScaleDownOwner(expectedOwner) {
+		return 0, &MalformedRecordError{Record: key, Detail: fmt.Sprintf("expectedOwner %q must not already carry cleanup scale-down prefix", expectedOwner)}
+	}
 	if !IsCleanupScaleDownOwner(cleanupOwner) {
 		return 0, &MalformedRecordError{Record: key, Detail: fmt.Sprintf("cleanupOwner %q must carry cleanup scale-down prefix", cleanupOwner)}
 	}
@@ -641,8 +644,10 @@ func (r *SleepStateRepo) ClaimOwnedCleanup(ctx context.Context, gatewayID string
 			   AND sleep_state = 'waking'
 			   AND sleep_epoch = $2::bigint
 			   AND transition_owner = $3::text
+			   AND transition_owner <> $7::text
+			   AND transition_owner NOT LIKE ($7::text || ':%')
 			 RETURNING sleep_epoch`,
-			gatewayID, expectedEpoch, expectedOwner, cleanupOwner, nowMs, deadlineMs,
+			gatewayID, expectedEpoch, expectedOwner, cleanupOwner, nowMs, deadlineMs, TransitionOwnerCleanupScaleDown,
 		)
 		if err != nil {
 			return TranslateWriteError(err, key)
@@ -750,8 +755,8 @@ func (r *SleepStateRepo) ClaimSleepingCleanup(ctx context.Context, gatewayID str
 	if expectedSleepingEpoch < 0 {
 		return 0, "", &MalformedRecordError{Record: key, Detail: "expectedSleepingEpoch must be non-negative"}
 	}
-	if strings.TrimSpace(owner) == "" {
-		return 0, "", &MalformedRecordError{Record: key, Detail: "transition owner is required"}
+	if !IsCleanupScaleDownOwner(owner) {
+		return 0, "", &MalformedRecordError{Record: key, Detail: fmt.Sprintf("transition owner %q must carry cleanup scale-down prefix", owner)}
 	}
 	if deadlineMs < nowMs {
 		return 0, "", &MalformedRecordError{Record: key, Detail: "transition deadline must not precede nowMs"}
@@ -821,6 +826,9 @@ func (r *SleepStateRepo) BindCleanupOwner(ctx context.Context, gatewayID string,
 	cleanUID := strings.TrimSpace(deploymentUID)
 	if cleanReason == "" {
 		return 0, &MalformedRecordError{Record: key, Detail: "cleanup reason is required"}
+	}
+	if strings.Contains(cleanReason, ":") {
+		return 0, &MalformedRecordError{Record: key, Detail: fmt.Sprintf("cleanup reason %q must not contain ':'", cleanReason)}
 	}
 	if cleanUID == "" {
 		return 0, &MalformedRecordError{Record: key, Detail: "deploymentUID is required"}

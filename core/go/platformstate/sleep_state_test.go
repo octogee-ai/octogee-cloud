@@ -457,9 +457,19 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 		t.Fatalf("InvalidateSnapshot: %v", err)
 	}
 	cleanupOwner := FormatCleanupOwner(CleanupReasonSleepingCleanup, "")
+	var malformedErr *MalformedRecordError
+	if _, _, err := store.SleepState.ClaimSleepingCleanup(ctx, "gw-sleep-1", prepClean, "not-a-cleanup-owner", 6920, 6990); !errors.As(err, &malformedErr) {
+		t.Fatalf("ClaimSleepingCleanup non-cleanup owner expected MalformedRecordError, got %v", err)
+	}
 	cleanupEpoch, claimedMode, err := store.SleepState.ClaimSleepingCleanup(ctx, "gw-sleep-1", prepClean, cleanupOwner, 6920, 6990)
 	if err != nil || cleanupEpoch != prepClean+1 || claimedMode != WakeModeColdUpgrade {
 		t.Fatalf("ClaimSleepingCleanup: ep=%d mode=%q err=%v", cleanupEpoch, claimedMode, err)
+	}
+	if _, err := store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", cleanupEpoch, "bad:reason", "dep-uid-clean-1"); !errors.As(err, &malformedErr) {
+		t.Fatalf("BindCleanupOwner colon reason expected MalformedRecordError, got %v", err)
+	}
+	if ok, r, u := ParseCleanupOwner(FormatCleanupOwner("bad:reason", "uid-1")); !ok || r != "bad_reason" || u != "uid-1" {
+		t.Fatalf("FormatCleanupOwner colon sanitize = (%v,%q,%q)", ok, r, u)
 	}
 	_, err = store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", cleanupEpoch-1, CleanupReasonSleepingCleanup, "dep-uid-clean-1")
 	mustFence("BindCleanupOwner stale", err)
@@ -506,6 +516,9 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	claimedOwnedEpoch, err := store.SleepState.ClaimOwnedCleanup(ctx, "gw-sleep-1", ownedEpoch, "leader-owned", ownedCleanup, 6946, 7060)
 	if err != nil || claimedOwnedEpoch != ownedEpoch+1 {
 		t.Fatalf("ClaimOwnedCleanup: ep=%d err=%v", claimedOwnedEpoch, err)
+	}
+	if _, err := store.SleepState.ClaimOwnedCleanup(ctx, "gw-sleep-1", claimedOwnedEpoch, ownedCleanup, FormatCleanupOwner(CleanupReasonStopped, "dep-other"), 6947, 7070); !errors.As(err, &malformedErr) {
+		t.Fatalf("ClaimOwnedCleanup on already-cleanup owner expected MalformedRecordError, got %v", err)
 	}
 	if err := store.SleepState.AbortWake(ctx, "gw-sleep-1", claimedOwnedEpoch, 6948, WakeModeColdBoot, "owned cleanup done"); err != nil {
 		t.Fatalf("AbortWake owned: %v", err)

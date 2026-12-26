@@ -1087,39 +1087,84 @@ func TestInspectGatewayWorkloadAndScaleToZero(t *testing.T) {
 }
 
 func TestGKEPodSnapshotFreezeRecoversExistingReadyTriggerAfterPodGone(t *testing.T) {
-	var mu sync.Mutex
-	scalePatches, triggerCreates := 0, 0
 	triggerName := manualTriggerName("gw-retry-snap", 9)
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == podSnapshotTriggerPath("prod", triggerName):
-			writeJSONResp(w, http.StatusOK, map[string]any{
-				"metadata": map[string]any{"name": triggerName, "labels": map[string]any{"gateway-id": "gw-retry-snap", "octogee.ai/sleep-epoch": "9"}},
-				"spec":     map[string]any{"targetPod": "octogee-gateway-gw-retry-snap-pod"},
-				"status":   map[string]any{"snapshotName": "snap-gw-retry-9"},
-			})
-		case r.Method == http.MethodGet && r.URL.Path == podSnapshotPath("prod", "snap-gw-retry-9"):
-			writeJSONResp(w, http.StatusOK, map[string]any{"metadata": map[string]any{"name": "snap-gw-retry-9"}, "status": map[string]any{"nodeName": "gke-node-7", "conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}})
-		case r.Method == http.MethodPost && r.URL.Path == podSnapshotTriggerCollectionPath("prod"):
-			triggerCreates++
-			writeJSONResp(w, http.StatusCreated, map[string]any{})
-		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-retry-snap":
-			scalePatches++
-			writeJSONResp(w, http.StatusOK, map[string]any{})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-			writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
-		default:
-			w.WriteHeader(http.StatusNotFound)
+	mkHandler := func(pods []any, patchStatus int, deleted *[]string, scalePatches, triggerCreates *int) http.HandlerFunc {
+		var mu sync.Mutex
+		return func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == podSnapshotTriggerPath("prod", triggerName):
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": map[string]any{
+						"name":        triggerName,
+						"labels":      map[string]any{"gateway-id": "gw-retry-snap", "octogee.ai/sleep-epoch": "9"},
+						"annotations": map[string]any{annotationSourcePodUID: "uid-orig-9"},
+					},
+					"spec":   map[string]any{"targetPod": "octogee-gateway-gw-retry-snap-pod"},
+					"status": map[string]any{"snapshotName": "snap-gw-retry-9"},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == podSnapshotPath("prod", "snap-gw-retry-9"):
+				writeJSONResp(w, http.StatusOK, map[string]any{"metadata": map[string]any{"name": "snap-gw-retry-9"}, "status": map[string]any{"nodeName": "gke-node-7", "conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}})
+			case r.Method == http.MethodPost && r.URL.Path == podSnapshotTriggerCollectionPath("prod"):
+				*triggerCreates++
+				writeJSONResp(w, http.StatusCreated, map[string]any{})
+			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-retry-snap":
+				*scalePatches++
+				if patchStatus == http.StatusOK {
+					writeJSONResp(w, http.StatusOK, map[string]any{})
+				} else {
+					w.WriteHeader(patchStatus)
+				}
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+				writeJSONResp(w, http.StatusOK, map[string]any{"items": pods})
+			case r.Method == http.MethodDelete:
+				*deleted = append(*deleted, r.URL.Path)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}
+	}
+	baseTgt := GatewaySleepTarget{GatewayID: "gw-retry-snap", Namespace: "prod", PodName: "octogee-gateway-gw-retry-snap-pod", PodUID: "uid-orig-9", SleepEpoch: 9, Release: 3, PayloadHash: "hash-3"}
+
+	t.Run("recovers when source pod is gone and matching UID", func(t *testing.T) {
+		var deleted []string
+		var patches, creates int
+		drv, _ := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{Client: newFakeKubeClient(t, mkHandler([]any{}, http.StatusOK, &deleted, &patches, &creates), "prod"), PollInterval: 2 * time.Millisecond, Now: func() time.Time { return time.UnixMilli(1_800_000_000_000) }})
+		ref, err := drv.Freeze(context.Background(), baseTgt)
+		if err != nil || ref.ID != "snap-gw-retry-9" || ref.NodeHint != "gke-node-7" || creates != 0 || patches != 1 {
+			t.Fatalf("ref=(%+v,%v) creates=%d patches=%d", ref, err, creates, patches)
 		}
 	})
-	drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{Client: newFakeKubeClient(t, h, "prod"), PollInterval: 2 * time.Millisecond, Now: func() time.Time { return time.UnixMilli(1_800_000_000_000) }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ref, err := drv.Freeze(context.Background(), GatewaySleepTarget{GatewayID: "gw-retry-snap", Namespace: "prod", PodName: "octogee-gateway-gw-retry-snap-pod", SleepEpoch: 9, Release: 3, PayloadHash: "hash-3"})
-	if err != nil || ref.ID != "snap-gw-retry-9" || ref.NodeHint != "gke-node-7" || triggerCreates != 0 || scalePatches != 1 {
-		t.Fatalf("retry ref=(%+v, %v) triggers=%d patches=%d", ref, err, triggerCreates, scalePatches)
-	}
+
+	t.Run("recovered trigger does not delete snapshot on 403 scale retry", func(t *testing.T) {
+		var deleted []string
+		var patches, creates int
+		drv, _ := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{Client: newFakeKubeClient(t, mkHandler([]any{}, http.StatusForbidden, &deleted, &patches, &creates), "prod"), PollInterval: 2 * time.Millisecond})
+		if _, err := drv.Freeze(context.Background(), baseTgt); err == nil || patches != 1 || creates != 0 || len(deleted) != 0 {
+			t.Fatalf("err=%v patches=%d creates=%d deleted=%v", err, patches, creates, deleted)
+		}
+	})
+
+	t.Run("rejects existing Ready trigger when live replacement pod has different UID or competing pod", func(t *testing.T) {
+		repl := testReadyPodItem("octogee-gateway-gw-retry-snap-new", "uid-repl-9", "10.4.2.99")
+		orig := testReadyPodItem("octogee-gateway-gw-retry-snap-pod", "uid-orig-9", "10.4.2.98")
+		for _, tc := range []struct {
+			name string
+			pods []any
+			tgt  GatewaySleepTarget
+		}{
+			{"replacement-only", []any{repl}, baseTgt},
+			{"competing-ready", []any{orig, repl}, baseTgt},
+			{"replacement-no-target-uid", []any{repl}, GatewaySleepTarget{GatewayID: "gw-retry-snap", Namespace: "prod", SleepEpoch: 9}},
+		} {
+			var deleted []string
+			var patches, creates int
+			drv, _ := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{Client: newFakeKubeClient(t, mkHandler(tc.pods, http.StatusOK, &deleted, &patches, &creates), "prod"), PollInterval: 2 * time.Millisecond})
+			if _, err := drv.Freeze(context.Background(), tc.tgt); err == nil || patches != 0 || creates != 0 {
+				t.Fatalf("%s: err=%v patches=%d creates=%d", tc.name, err, patches, creates)
+			}
+		}
+	})
 }

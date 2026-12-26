@@ -747,6 +747,13 @@ func (r *SleepReaper) completeReadyPodWake(
 		return readyPodWakeDeferred, nil
 	}
 	if commitErr := r.store.CommitAwake(commitCtx, gwID, epoch, confirmedOrigin, r.now().UnixMilli()); commitErr != nil {
+		r.checkSleepingOwnershipLoss(gwID, sleepdriver.GatewaySleepTarget{
+			GatewayID:     gwID,
+			Namespace:     r.namespace,
+			SleepEpoch:    epoch,
+			WakeMode:      wakeMode,
+			LastSeenPosts: lastSeenPosts,
+		}, defaultMaxTakeoverReconciles)
 		return readyPodWakeDeferred, commitErr
 	}
 	return readyPodWakeCommitted, nil
@@ -786,9 +793,7 @@ func (r *SleepReaper) resumeRecoveryRestore(
 	}
 	stillRunning, recheckErr := r.isGatewayDesiredRunningFresh(parentCtx, row.GatewayID)
 	if recheckErr != nil {
-		if parentCtx.Err() == nil {
-			r.checkSleepingOwnershipLoss(row.GatewayID, restoreTarget, defaultMaxTakeoverReconciles)
-		}
+		r.checkSleepingOwnershipLoss(row.GatewayID, restoreTarget, defaultMaxTakeoverReconciles)
 		return false, recheckErr
 	}
 	if !stillRunning {
@@ -878,6 +883,21 @@ func (r *SleepReaper) checkSleepingOwnershipLoss(gwID string, target sleepdriver
 	}
 }
 
+func (r *SleepReaper) shouldSkipStoppedAbort(ctx context.Context, gwID string) bool {
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	nowRunning, err := r.isGatewayDesiredRunning(checkCtx, gwID)
+	if err != nil {
+		r.warn("reaper failed to recheck intent after stopped scale-to-0; retaining stopped cleanup waking state", gwID, err)
+		return true
+	}
+	if nowRunning {
+		r.warn("reaper observed gateway return to desired running during stopped scale-to-0; retaining stopped cleanup owner for recovery", gwID, nil)
+		return true
+	}
+	return false
+}
+
 func (r *SleepReaper) observeDeploymentPrecondition(ctx context.Context, gwID string) (exists bool, uid, rv string, err error) {
 	if r.kubeClient == nil {
 		return false, "", "", nil
@@ -954,7 +974,11 @@ func (r *SleepReaper) reconcileStaleFreezeReplicas(gwID string, target sleepdriv
 		// (avoiding disrupting a gateway whose replicas were already recovered).
 		if live.SleepState == platformstate.SleepStateAwake && r.kubeClient != nil {
 			status, inspectErr := sleepdriver.InspectGatewayWorkload(reconcileCtx, r.kubeClient, r.namespace, gwID, r.edgePort)
-			if inspectErr == nil && !status.IsFullyStopped() && status.Replicas > 0 {
+			if inspectErr != nil {
+				r.warn("reconcile stale freeze failed to inspect awake workload; skipping takeover", gwID, inspectErr)
+				return
+			}
+			if !status.IsFullyStopped() && status.Replicas > 0 {
 				return
 			}
 		}
@@ -1085,14 +1109,7 @@ func (r *SleepReaper) reconcileStaleFreezeReplicas(gwID string, target sleepdriv
 		return
 	}
 	if commitErr := r.store.CommitAwake(commitCtx, gwID, recoveryEpoch, confirmedOrigin, r.now().UnixMilli()); commitErr != nil {
-		var commitFence *platformstate.FenceMismatchError
-		if errors.As(commitErr, &commitFence) && commitFence.Actual == platformstate.SleepStateSleeping && r.kubeClient != nil {
-			live, getErr := r.store.GetSleepState(commitCtx, gwID)
-			if getErr == nil && live != nil && live.SleepState == platformstate.SleepStateSleeping {
-				r.handleSleepingOwnershipLoss(gwID, live, restoreTarget, remainingTakeovers)
-			}
-			return
-		}
+		r.checkSleepingOwnershipLoss(gwID, restoreTarget, remainingTakeovers)
 		r.warn("reconcile stale freeze failed to commit awake", gwID, commitErr)
 	}
 }
@@ -1159,6 +1176,9 @@ func (r *SleepReaper) abortStoppedRecoveryWake(gwID string, recoveryEpoch int64,
 		r.warn("reconcile stale freeze failed to scale stopped gateway to 0; retaining cleanup waking state", gwID, scaleErr)
 		return
 	}
+	if r.shouldSkipStoppedAbort(context.Background(), gwID) {
+		return
+	}
 	abortCtx, cancelAbort := context.WithTimeout(context.Background(), 10*time.Second)
 	abortErr := r.store.AbortWake(abortCtx, gwID, abortEpoch, r.now().UnixMilli(), abortMode, "reconciled: gateway stopped during recovery")
 	cancelAbort()
@@ -1182,12 +1202,15 @@ func (r *SleepReaper) reconcileStaleRestoreOnSleeping(gwID string, expectedSleep
 
 	status, inspectErr := sleepdriver.InspectGatewayWorkload(cleanupCtx, r.kubeClient, r.namespace, gwID, r.edgePort)
 	if inspectErr != nil {
-		// Transient Kubernetes inspection failure: still record a durable
-		// cleanup claim so the sleeping row gains a transition deadline for the
-		// expired-waking reaper to retry once Kubernetes recovers.
+		// Transient Kubernetes inspection failure or timeout: use a fresh
+		// bounded context so an expired inspection budget never prevents
+		// recording the durable cleanup claim.
+		claimCtx, cancelClaim := context.WithTimeout(context.Background(), 10*time.Second)
 		claimNow := r.now().UnixMilli()
 		unboundOwner := platformstate.FormatCleanupOwner(platformstate.CleanupReasonSleepingCleanup, "")
-		if _, _, claimErr := r.store.ClaimSleepingCleanup(cleanupCtx, gwID, expectedSleepingEpoch, unboundOwner, claimNow, claimNow+r.prepLeaseMs); claimErr != nil {
+		_, _, claimErr := r.store.ClaimSleepingCleanup(claimCtx, gwID, expectedSleepingEpoch, unboundOwner, claimNow, claimNow+r.prepLeaseMs)
+		cancelClaim()
+		if claimErr != nil {
 			r.warn("reconcile stale restore failed to record durable sleeping cleanup after inspection error", gwID, claimErr)
 			return
 		}
@@ -1434,9 +1457,7 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 		// a stop or retirement arriving during Restore never dispatches supervisor work.
 		stillRunning, recheckErr := r.isGatewayDesiredRunningFresh(ctx, row.GatewayID)
 		if recheckErr != nil {
-			if ctx.Err() == nil {
-				r.checkSleepingOwnershipLoss(row.GatewayID, restoreTarget, defaultMaxTakeoverReconciles)
-			}
+			r.checkSleepingOwnershipLoss(row.GatewayID, restoreTarget, defaultMaxTakeoverReconciles)
 			return recheckErr
 		}
 		if !stillRunning {
@@ -1485,9 +1506,7 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 		}
 		stillRunning, recheckErr = r.isGatewayDesiredRunningFresh(ctx, row.GatewayID)
 		if recheckErr != nil {
-			if ctx.Err() == nil {
-				r.checkSleepingOwnershipLoss(row.GatewayID, restoreTarget, defaultMaxTakeoverReconciles)
-			}
+			r.checkSleepingOwnershipLoss(row.GatewayID, restoreTarget, defaultMaxTakeoverReconciles)
 			return recheckErr
 		}
 		if !stillRunning {
@@ -1506,17 +1525,10 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 			return nil
 		}
 		reapErr = r.store.CommitAwake(commitCtx, row.GatewayID, wakeEpoch, confirmedOrigin, r.now().UnixMilli())
-		if reapErr != nil {
-			var commitFence *platformstate.FenceMismatchError
-			if errors.As(reapErr, &commitFence) && commitFence.Actual == platformstate.SleepStateSleeping && r.kubeClient != nil {
-				live, getErr := r.store.GetSleepState(commitCtx, row.GatewayID)
-				if getErr == nil && live != nil && live.SleepState == platformstate.SleepStateSleeping {
-					r.handleSleepingOwnershipLoss(row.GatewayID, live, restoreTarget, defaultMaxTakeoverReconciles)
-				}
-			}
-		}
 		cancelCommit()
-		if reapErr == nil {
+		if reapErr != nil {
+			r.checkSleepingOwnershipLoss(row.GatewayID, restoreTarget, defaultMaxTakeoverReconciles)
+		} else {
 			res.ReapedPrep++
 			reaped = true
 		}
@@ -1602,12 +1614,13 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 			// 1. If cleanup was authorized for a stopped/retired gateway and the
 			//    gateway is desired running again, DO NOT scale it down.
 			// 2. If cleanup was bound to an authorized Deployment UID and a
-			//    different replacement Deployment now exists:
-			//    - When desired running, DO NOT scale down the replacement.
-			//    - When stopped/retired, re-authorize cleanup for the stopped
-			//      replacement Deployment instead of looping forever.
+			//    different replacement Deployment now exists, OR if cleanup has
+			//    no bound Deployment UID (e.g. fallback sleeping-cleanup after
+			//    an inspection failure): require independent stop authorization
+			//    before adopting and scaling down the live Deployment.
 			identityReplaced := authorizedUID != "" && status.DeploymentExists && status.DeploymentUID != "" && status.DeploymentUID != authorizedUID
-			if cleanupReason == platformstate.CleanupReasonStopped || identityReplaced {
+			unboundLiveTarget := authorizedUID == "" && status.DeploymentExists
+			if cleanupReason == platformstate.CleanupReasonStopped || identityReplaced || unboundLiveTarget {
 				desiredRunning, rootErr := r.isGatewayDesiredRunning(rowCtx, row.GatewayID)
 				if rootErr != nil {
 					return rootErr
@@ -1626,11 +1639,11 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 							reapErr = wakeErr
 						}
 					} else {
-						r.warn("reaper cancelled cleanup scale-down after intent reversal or deployment replacement; retaining waking state", row.GatewayID, nil)
+						r.warn("reaper cancelled cleanup scale-down after intent reversal, replacement, or unbound target; retaining waking state", row.GatewayID, nil)
 					}
 					break
 				}
-				if identityReplaced {
+				if identityReplaced || unboundLiveTarget {
 					cleanupReason = platformstate.CleanupReasonStopped
 					authorizedUID = status.DeploymentUID
 				}
@@ -1642,7 +1655,7 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 				if bindReason == "" {
 					bindReason = platformstate.CleanupReasonSleepingCleanup
 				}
-				if authorizedUID == "" || identityReplaced {
+				if authorizedUID == "" || identityReplaced || unboundLiveTarget {
 					ownerToClaim = platformstate.FormatCleanupOwner(bindReason, status.DeploymentUID)
 				}
 			}
@@ -1689,6 +1702,9 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 				}
 				r.warn("reaper failed to resume cleanup scale-to-0; retaining cleanup waking state", row.GatewayID, scaleErr)
 				return nil
+			}
+			if cleanupReason == platformstate.CleanupReasonStopped && r.shouldSkipStoppedAbort(ctx, row.GatewayID) {
+				break
 			}
 			abortCtx, cancelAbort := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			reapErr = r.store.AbortWake(abortCtx, row.GatewayID, claimedEpoch, r.now().UnixMilli(), wakeMode, "reaped: completed cleanup scale-to-zero")
@@ -1803,6 +1819,9 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 			if scaleErr := r.scaleToZeroWithObserved(cleanupCtx, row.GatewayID, status.DeploymentExists, status.DeploymentUID, status.DeploymentResourceVersion); scaleErr != nil {
 				r.warn("reaper failed to scale stopped waking workload under noop driver; retaining cleanup waking state", row.GatewayID, scaleErr)
 				return nil
+			}
+			if r.shouldSkipStoppedAbort(ctx, row.GatewayID) {
+				break
 			}
 			abortCtx, cancelAbort := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			reapErr = r.store.AbortWake(abortCtx, row.GatewayID, abortEpoch, r.now().UnixMilli(), wakeMode, "reaped: waking transition deadline expired after scale-to-zero")
@@ -1981,6 +2000,9 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 				}
 				r.warn("reaper failed to scale expired waking deployment to 0; retaining waking state", row.GatewayID, scaleErr)
 				return nil
+			}
+			if cleanupReason == platformstate.CleanupReasonStopped && r.shouldSkipStoppedAbort(ctx, row.GatewayID) {
+				break
 			}
 			abortCtx, cancelAbort := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			reapErr = r.store.AbortWake(abortCtx, row.GatewayID, abortEpoch, r.now().UnixMilli(), wakeMode, "reaped: waking transition deadline expired after scale-to-zero")
