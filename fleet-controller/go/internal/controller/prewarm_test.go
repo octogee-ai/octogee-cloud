@@ -337,7 +337,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	container := func(name, repo string) map[string]any {
 		return map[string]any{"name": name, "running": true, "imageReference": "registry/" + repo + "@" + digest, "digests": []any{"registry/" + repo + "@" + digest}}
 	}
-	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "agent": container("agent", "octogee-gateway-builder"), "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
 	for range 5 {
 		check(tick())
 	}
@@ -802,7 +802,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	}
 	sample["observedAt"], sample["bundleVersion"] = now, bundle["version"]
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
-	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "agent": container("agent", "octogee-gateway-builder"), "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
 	pod, err := d.isolatedMovePod(ctx, *root, true)
 	check(err)
 	if pod.UID != "octogee-gateway-gw-alice-vm-123" || pod.PodIP != guest.state.InternalIP || !pod.Ready {
@@ -1001,7 +1001,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	digest = "sha256:" + strings.Repeat("1", 64)
 	gen, podUID, migrationID := 5, "octogee-gateway-"+id+"-vm-123", ""
 	d.surge = prelaunchClient(t, id, testFleetKey(t), podUID, "aaaaaaa-oc2026.12.13", &gen, &podUID, &migrationID)
-	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": gen}}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": gen}}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "agent": container("agent", "octogee-gateway-builder"), "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
 	for range 2 {
 		check(d.operationTick(ctx))
 	}
@@ -1129,5 +1129,46 @@ func testUnavailableRetryReport(t *testing.T, db *platformstate.Store, op platfo
 	}
 	if _, err := readParkedGuest(ctx, db, op, deadline); !errors.Is(err, errGuestReportOverdue) {
 		t.Fatal("negative boot sample lost rollback deadline", err)
+	}
+}
+
+func TestGuestAgentPublishedWaitsForRestartBeforePrewarmSuspend(t *testing.T) {
+	oldDigest := "sha256:" + strings.Repeat("1", 64)
+	newDigest := "sha256:" + strings.Repeat("2", 64)
+	desired := "registry/octogee-gateway-builder@" + newDigest
+	oldRef := "registry/octogee-gateway-builder@" + oldDigest
+	publishedAt := int64(100_000)
+
+	agentRow := func(ref string, running bool) map[string]any {
+		return map[string]any{"name": "agent", "running": running, "imageReference": ref, "digests": []any{ref}}
+	}
+
+	// Still reporting old agent image after PublishGuestImage must not suspend.
+	if guestAgentPublished(map[string]any{"observedAt": publishedAt + 2_000, "agent": agentRow(oldRef, true)}, desired, publishedAt, publishedAt+2_000) {
+		t.Fatal("allowed suspend while old agent was still running")
+	}
+	// New agent image observed before publishedAt must not suspend.
+	if guestAgentPublished(map[string]any{"observedAt": publishedAt - 1, "agent": agentRow(desired, true)}, desired, publishedAt, publishedAt+2_000) {
+		t.Fatal("allowed suspend on pre-publish agent observation")
+	}
+	// Stopped new agent must not suspend.
+	if guestAgentPublished(map[string]any{"observedAt": publishedAt + 5_000, "agent": agentRow(desired, false)}, desired, publishedAt, publishedAt+5_000) {
+		t.Fatal("allowed suspend while new agent was not running")
+	}
+	// Running new agent observed after publishedAt satisfies the gate immediately.
+	if !guestAgentPublished(map[string]any{"observedAt": publishedAt + 12_000, "agent": agentRow(desired, true)}, desired, publishedAt, publishedAt+12_000) {
+		t.Fatal("did not unblock after restarted agent reported desired image")
+	}
+	// Legacy agent (no agent field) must wait out guestAgentRestartGrace plus a fresh observation.
+	beforeGrace := publishedAt + guestAgentRestartGrace.Milliseconds() - 1
+	if guestAgentPublished(map[string]any{"observedAt": beforeGrace}, desired, publishedAt, beforeGrace) {
+		t.Fatal("allowed legacy agent suspend before restart grace elapsed")
+	}
+	atGrace := publishedAt + guestAgentRestartGrace.Milliseconds()
+	if guestAgentPublished(map[string]any{"observedAt": beforeGrace}, desired, publishedAt, atGrace) {
+		t.Fatal("allowed legacy agent suspend on stale pre-grace observation")
+	}
+	if !guestAgentPublished(map[string]any{"observedAt": atGrace}, desired, publishedAt, atGrace) {
+		t.Fatal("did not unblock legacy agent once fresh post-grace observation arrived")
 	}
 }

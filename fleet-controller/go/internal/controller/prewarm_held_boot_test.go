@@ -168,7 +168,7 @@ func (f *heldGuestFixture) images(release int, at int64, running bool) map[strin
 		ref := "registry/" + repo + "@" + heldDigest(release)
 		return map[string]any{"name": name, "running": running, "imageReference": ref, "digests": []any{ref}}
 	}
-	return map[string]any{"instanceId": "123", "observedAt": at, "containers": []any{
+	return map[string]any{"instanceId": "123", "observedAt": at, "agent": container("agent", "octogee-gateway-builder"), "containers": []any{
 		container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge"),
 	}}
 }
@@ -512,7 +512,15 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 	// Emit fresh held-prelaunch observation for release 3.
 	f.now += 20
 	f.report(3)
-	for range 5 {
+	f.now += 5
+	f.tick(secondOpID)
+	if strings.Join(guest.events, ",") != "resume,publish" || f.op(secondOpID).Output["prewarmState"] != "booting" {
+		t.Fatalf("expected publish without immediate suspend before restarted agent check-in: events=%v op=%+v", guest.events, f.op(secondOpID))
+	}
+	// Simulate the restarted octo-gateway-agent checking in on release 3.
+	f.now += 5
+	f.report(3)
+	for range 4 {
 		f.now += 5
 		f.tick(secondOpID)
 	}
@@ -959,13 +967,27 @@ func testRolledBackPrewarmDrain(t *testing.T, targetless bool) {
 		},
 		"vmImages": rec{
 			"instanceId": "456", "observedAt": now,
+			"agent": container("agent", "octogee-gateway-builder", digest2, true),
 			"containers": []any{
 				container("gateway", "octogee-gateway-builder", digest2, true),
 				container("gateway-edge", "gateway-edge", digest2, true),
 			},
 		},
 	}, nil))
-	for range 5 {
+	now += 5
+	tick("prewarm-after-rollback-1")
+	now += 5
+	check(db.FleetRegistry.Patch(ctx, id, rec{
+		"vmImages": rec{
+			"instanceId": "456", "observedAt": now,
+			"agent": container("agent", "octogee-gateway-builder", digest2, true),
+			"containers": []any{
+				container("gateway", "octogee-gateway-builder", digest2, true),
+				container("gateway-edge", "gateway-edge", digest2, true),
+			},
+		},
+	}, nil))
+	for range 4 {
 		now += 5
 		tick("prewarm-after-rollback-1")
 	}
@@ -1008,13 +1030,27 @@ func testRolledBackPrewarmDrain(t *testing.T, targetless bool) {
 		},
 		"vmImages": rec{
 			"instanceId": "456", "observedAt": now,
+			"agent": container("agent", "octogee-gateway-builder", digest3, true),
 			"containers": []any{
 				container("gateway", "octogee-gateway-builder", digest3, true),
 				container("gateway-edge", "gateway-edge", digest3, true),
 			},
 		},
 	}, nil))
-	for range 5 {
+	now += 5
+	tick("prewarm-after-rollback-2")
+	now += 5
+	check(db.FleetRegistry.Patch(ctx, id, rec{
+		"vmImages": rec{
+			"instanceId": "456", "observedAt": now,
+			"agent": container("agent", "octogee-gateway-builder", digest3, true),
+			"containers": []any{
+				container("gateway", "octogee-gateway-builder", digest3, true),
+				container("gateway-edge", "gateway-edge", digest3, true),
+			},
+		},
+	}, nil))
+	for range 4 {
 		now += 5
 		tick("prewarm-after-rollback-2")
 	}

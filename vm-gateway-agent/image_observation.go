@@ -70,7 +70,33 @@ func ObserveVmImages(ctx context.Context, engine DockerEngine) (GatewayVmImageSa
 	if err := errors.Join(errs...); err != nil {
 		return GatewayVmImageSample{}, err
 	}
-	sample := GatewayVmImageSample{Containers: containers}
+	var agentImg *GatewayVmContainerImage
+	if agent, err := InspectContainer(obsCtx, engine, AgentContainer); err == nil && agent != nil &&
+		agent.Image != "" && containerImageDigestRe.MatchString(agent.Image) &&
+		agent.Config != nil && agent.Config.Image != "" && imageRefRe.MatchString(agent.Config.Image) {
+		if rawDigests, err := InspectImageDigests(obsCtx, engine, agent.Image); err == nil {
+			seen := make(map[string]bool, len(rawDigests))
+			digests := make([]string, 0, len(rawDigests))
+			for _, d := range rawDigests {
+				if len(d) <= 1024 && digestRefRe.MatchString(d) && !seen[d] {
+					seen[d] = true
+					digests = append(digests, d)
+				}
+			}
+			sort.Strings(digests)
+			if len(digests) <= 16 {
+				running := agent.State != nil && agent.State.Running && !agent.State.Paused
+				agentImg = &GatewayVmContainerImage{
+					Name:           "agent",
+					ImageReference: agent.Config.Image,
+					Digests:        digests,
+					Running:        running,
+				}
+			}
+		}
+	}
+
+	sample := GatewayVmImageSample{Agent: agentImg, Containers: containers}
 	if !IsGatewayVmImageSample(&sample) {
 		return GatewayVmImageSample{}, errors.New("invalid Docker image observation")
 	}

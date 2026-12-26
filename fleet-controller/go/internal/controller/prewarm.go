@@ -40,6 +40,7 @@ var guestID = regexp.MustCompile("^[1-9][0-9]{0,19}$")
 
 const retainedPrewarmVersion = "1"
 const guestResumeReportBound = 20 * time.Minute
+const guestAgentRestartGrace = 75 * time.Second
 
 var errOperatorPrewarm = errors.New("environment prewarm is ineligible for an operator allocation")
 var errSupersededByWake = errors.New("requested placement supersedes background prewarm")
@@ -534,6 +535,34 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "running", "startedAt": now, "firstStartedAt": now, "lastProgressAt": now, "output": out}, opFence(op))
 	})
 }
+func guestAgentPublished(vmImages map[string]any, desired string, publishedAt, now int64) bool {
+	observed := number(vmImages["observedAt"])
+	if observed <= 0 || observed > now {
+		return false
+	}
+	if agent := nestedMap(vmImages, "agent"); len(agent) > 0 {
+		if agent["running"] != true || observed < publishedAt || surge.ImmutableImage(textField(agent, "imageReference")) != desired {
+			return false
+		}
+		_, digest, ok := strings.Cut(desired, "@")
+		if !ok || digest == "" {
+			return false
+		}
+		digests, _ := agent["digests"].([]any)
+		if len(digests) > 16 {
+			return false
+		}
+		for _, item := range digests {
+			if d, ok := item.(string); ok && strings.HasSuffix(d, "@"+digest) {
+				return true
+			}
+		}
+		return false
+	}
+	grace := publishedAt + guestAgentRestartGrace.Milliseconds()
+	return now >= grace && observed >= grace
+}
+
 func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, op platformstate.OperationRecord, vm *compute.VmDescription, updater guestUpdater) error {
 	id := s.root.GatewayID
 	payload := nestedMap(op.Input, "payload")
@@ -600,7 +629,14 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 	}
 	desired, _ := adminapi.GuestImageRefs(payload)
 	if surge.ImmutableImage(vm.Metadata["gateway-image"]) != desired {
-		if err := d.guestAuthority(ctx, op, &s, nil); err != nil {
+		if err := d.guestAuthority(ctx, op, &s, func(tx *platformstate.Store, live parkedGuest) error {
+			if !ready(live) {
+				return errors.New("guest proof changed")
+			}
+			output := maps.Clone(op.Output)
+			output["guestImagePublishedAt"] = now
+			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"lastProgressAt": now, "output": output}, opFence(op))
+		}); err != nil {
 			return err
 		}
 		if err := updater.PublishGuestImage(ctx, *vm, id, s.owner.UID, desired); err != nil {
@@ -608,8 +644,12 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 		}
 		return nil
 	}
+	publishedAt := number(op.Output["guestImagePublishedAt"])
+	if publishedAt > 0 && !guestAgentPublished(s.runtime.VMImages, desired, publishedAt, now) {
+		return nil
+	}
 	return d.guestAuthority(ctx, op, &s, func(tx *platformstate.Store, live parkedGuest) error {
-		if !ready(live) {
+		if !ready(live) || (publishedAt > 0 && !guestAgentPublished(live.runtime.VMImages, desired, publishedAt, now)) {
 			return errors.New("guest proof changed")
 		}
 		output := maps.Clone(op.Output)
