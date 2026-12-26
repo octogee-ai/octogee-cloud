@@ -57,7 +57,8 @@ class Maintenance(unittest.TestCase):
         return {"placement": self.status["placement"]}
 
     def check(self, post=None):
-        return verifier.verify(self.disk.copy(), self.marker, "p1", post or self.post)
+        return verifier.verify(self.disk.copy(), self.marker, "p1", post or self.post,
+                               epoch=2, generation=3, removed_at="2026-01-02T00:00:00.000001Z")
 
     def refused(self):
         with self.assertRaises((ValueError, OSError)):
@@ -83,6 +84,34 @@ class Maintenance(unittest.TestCase):
         with patch.dict(self.status["placement"], removalGeneration=4), self.assertRaises(ValueError):
             self.check()
         self.assertEqual(self.calls.count("/v1/verify"), 1)
+
+    def test_retry_refuses_new_removal_after_lost_reply(self):
+        def lose_reply(path, body):
+            result = self.post(path, body)
+            if path == "/v1/verify":
+                raise TimeoutError
+            return result
+
+        with self.assertRaises(TimeoutError):
+            self.check(lose_reply)
+        placement = self.status["placement"]
+        del placement["receipt"]
+        placement.update(phase="fenced", removalGeneration=4)
+        with self.assertRaises(ValueError):
+            self.check()
+        self.assertEqual(self.calls.count("/v1/verify"), 1)
+
+    def test_intent_pins_and_initial_generation(self):
+        placement = self.status["placement"]
+        with patch.dict(placement, epoch=3):
+            self.refused()
+        with patch.dict(self.status, removedAt="2026-01-02T00:00:01Z"):
+            self.refused()
+        del placement["removalGeneration"]
+        self.refused()
+        verifier.verify(self.disk.copy(), self.marker, "p1", self.post, epoch=2,
+                        generation=0, removed_at=self.status["removedAt"])
+        self.assertEqual(placement["receipt"]["removalGeneration"], 0)
 
     def test_retry_rechecks_persisted_inventory(self):
         self.check()

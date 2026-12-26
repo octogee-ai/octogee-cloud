@@ -76,9 +76,12 @@ def audit_store(database, marker):
     return identity
 
 
-def verify(disk, marker, placement, post):
+def verify(disk, marker, placement, post, *, epoch, generation, removed_at):
     worker.validate_sentinel(*marker)
     worker.require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", placement))
+    worker.require(type(epoch) is int and 0 < epoch < 2**64)
+    worker.require(type(generation) is int and 0 <= generation < 2**63)
+    worker.require(isinstance(removed_at, str) and removed_at)
     entry = "realm-" + marker[1]
     state = worker.STATE / "data"
     database = state / entry / "gateway.db"
@@ -91,11 +94,16 @@ def verify(disk, marker, placement, post):
             status = post("/v1/inspect", request)
             p = status["placement"]
             worker.require(p["workerId"] == disk["worker"] and p["realm"] == disk["realm"])
-            worker.require(p["placementId"] == placement and p["epoch"] > 0 and status.get("removedAt"))
+            # Independent pins survive a lost response followed by another
+            # removal that fences the placement and clears its old receipt.
+            worker.require(p["placementId"] == placement and status.get("removedAt") == removed_at)
+            worker.require(type(p["epoch"]) is int and p["epoch"] == epoch)
+            current = p.get("removalGeneration", 0)
+            worker.require(type(current) is int and current == generation)
             workspace = "ocw-" + hashlib.sha256(p["agentId"].encode()).hexdigest()[:15]
             worker.require(p["workspaceName"] == workspace)
             binding = {key: p[key] for key in ("placementId", "epoch", "workerId", "realm", "workspaceName")}
-            binding.update(workspaceId=p.get("workspaceId", ""), removalGeneration=p.get("removalGeneration", 0))
+            binding.update(workspaceId=p.get("workspaceId", ""), removalGeneration=generation)
             # Bind a retry to this exact disk, removal and generation, even
             # after the previous response was lost.
             scope = json.dumps([disk, marker, status["removedAt"], binding], sort_keys=True).encode()
@@ -131,8 +139,11 @@ def main():
     worker.identity(disk["project"], disk["worker"], disk["realm"])
     worker.require(set(disk) == {"project", "worker", "realm", "stateUUID", "stateDiskID"})
     marker = (cfg["sentinelName"], cfg["sentinelId"])
-    _, placement = sys.argv
-    print(verify(disk, marker, placement, client(cfg["serverSHA256"])))
+    _, placement, epoch, generation, removed_at = sys.argv
+    worker.require(re.fullmatch("[1-9][0-9]{0,19}", epoch))
+    worker.require(re.fullmatch("0|[1-9][0-9]{0,18}", generation))
+    print(verify(disk, marker, placement, client(cfg["serverSHA256"]),
+                 epoch=int(epoch), generation=int(generation), removed_at=removed_at))
 
 
 if __name__ == "__main__":
