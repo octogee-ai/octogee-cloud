@@ -352,6 +352,45 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 26 Bun worker clock and transcript recovery
+
+The [Linux x64 archive](https://github.com/octogee-ai/octogee-cloud/actions/runs/51964635551)
+uses Cloud `576b8e4578e3`, stock Bun `1.5.0+9749a871a` and all
+nine [carry patches](aot/patches). The [prerelease](https://github.com/ceckert/openclaw/releases/tag/gateway-da1ebf2d7439-20261226-monotonic)
+reuses the December 25 OpenClaw and Mattermost packages at `da1ebf2d7439`.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-b5573d7d.tgz` | `1798252011291362` | `b5573d7dd4830a540e334942c70fc1de7fedbb157d91c8a2961e11461a2e6452` |
+| `openclaw-mattermost-591c4733.tgz` | `1798251623032999` | `591c47338b2fc3ebc1b98fd07e48560fc3ede0d826e721bcb429b693d111f4f2` |
+| `openclaw-aot-ec9b4265.tgz` | `1798300551547440` | `ec9b426581b93c492b908e977ad6cd33edece1cc9b72b3e3049ce8786b73e374` |
+
+Two failures could interrupt archiving a transcript. If a new agent invalidated
+the database registry during discovery, the pass ended before any writes.
+Patch 0005 repeats discovery once, rechecking cancellation and custody.
+A second invalidation ends the pass. The write loop runs at most once.
+
+Under stock Bun, workers start their elapsed clocks at different times.
+The previous wall-clock fallback could also put a worker checkpoint before
+the mutation it followed. Patch 0006 uses Linux CLOCK_MONOTONIC across
+workers and keeps local waits on thread elapsed time. Workers inherit the
+clock choice. A worker missing that choice refuses shared timestamps.
+The release images require Linux x64 with glibc.
+
+The [Linux clock test](https://console.cloud.google.com/cloud-build/builds;region=us-central1/48235693-99cf-4bc7-b027-1704ba7c48ae?project=octogee)
+interleaved two workers with wall time held fixed. Out-of-order samples fell
+from 64 of 64 to zero. After a five-second wall-clock rollback the compiled
+probe had 999.974 ms left on a one-second deadline, down from 6000 ms.
+It also checked a worker created before clock selection and the fallback
+when libc is unavailable. This probe measures the clock in isolation.
+
+The [installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/195aba1f-e66c-4d4d-86ed-7e24aaa7af1f?project=octogee)
+and [PostgreSQL 16 upgrade](https://console.cloud.google.com/cloud-build/builds;region=us-central1/f50df3f6-327d-4633-bc7f-89958030103d?project=octogee)
+from retained root `openclaw-fork-ff0f8c62.tgz#1794261747834210` passed.
+Both generated routine catalogs matched the checked-in files byte for byte.
+For rollback select the prior complete release with `openclaw-aot-7a1b911d.tgz`.
+Keep its seven patch digests with that archive.
+
 ### December 25 refresh
 
 The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261225)

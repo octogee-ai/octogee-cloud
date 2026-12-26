@@ -1,0 +1,92 @@
+diff --git a/src/config/sessions/session-cold-storage-targets.test.ts b/src/config/sessions/session-cold-storage-targets.test.ts
+index b66fec90bcea1e587cace6e573f88a066e03c6b2..2510e9b3eec51d150e682d45a06e5b4717aab931 100644
+--- a/src/config/sessions/session-cold-storage-targets.test.ts
++++ b/src/config/sessions/session-cold-storage-targets.test.ts
+@@ -1,6 +1,8 @@
+ import { afterEach, expect, it, vi } from "vitest";
++import { openOpenClawAgentDatabase } from "../../state/openclaw-agent-db.js";
+ import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
+ import { prepareSessionColdStorageTargets } from "./session-cold-storage-targets.js";
++import { runSessionColdStorageMaintenance } from "./session-cold-storage.js";
+ import {
+   createSessionColdStorageFixture,
+   maintenanceConfig,
+@@ -37,3 +39,34 @@ it.each(["configured SQLite path", "default session store"] as const)(
+       expect(stores.map(({ databaseOptions }) => databaseOptions.agentId)).toEqual(["main"]);
+     }),
+ );
++
++it.each([1, 2])(
++  "archives only after stable discovery across %i concurrent agent registrations",
++  async (registrations) =>
++    withOpenClawTestState({ scenario: "minimal" }, async (state) => {
++      const storePath = state.statePath("agents", "main", "agent", "openclaw-agent.sqlite");
++      await createSessionColdStorageFixture(storePath);
++      const config = maintenanceConfig(storePath);
++      const prepare = workerResources.prepareSessionStoreCandidatesInWorker;
++      let registered = 0;
++      vi.spyOn(workerResources, "prepareSessionStoreCandidatesInWorker").mockImplementation(
++        async (...args) => {
++          const result = await prepare(...args);
++          if ("validate" in args[0] && registered < registrations) {
++            openOpenClawAgentDatabase({ agentId: `starting-${++registered}` });
++          }
++          return result;
++        },
++      );
++      const first = runSessionColdStorageMaintenance({ config });
++      if (registrations === 2) {
++        await expect(first).rejects.toMatchObject({ name: "AgentDatabaseRegistryChangedError" });
++      } else {
++        await expect(first).resolves.toMatchObject({ archivedTranscripts: 1 });
++      }
++      expect(registered).toBe(registrations);
++      await expect(runSessionColdStorageMaintenance({ config })).resolves.toMatchObject({
++        archivedTranscripts: registrations === 2 ? 1 : 0,
++      });
++    }),
++);
+diff --git a/src/config/sessions/session-cold-storage-targets.ts b/src/config/sessions/session-cold-storage-targets.ts
+index f3419ff7acbb62ac2398d20027139f554d526a6d..c551c95cd5bae8823983ed636b668dd3dddcb961 100644
+--- a/src/config/sessions/session-cold-storage-targets.ts
++++ b/src/config/sessions/session-cold-storage-targets.ts
+@@ -1,5 +1,8 @@
+ import { resolve } from "node:path";
+-import { prepareOpenClawAgentDatabaseRegistrySnapshotRead } from "../../state/openclaw-agent-db-registry-listing.js";
++import {
++  isAgentDatabaseRegistryChangedError,
++  prepareOpenClawAgentDatabaseRegistrySnapshotRead,
++} from "../../state/openclaw-agent-db-registry-listing.js";
+ import { captureOpenClawStateReadWorkerContext } from "../../state/openclaw-state-worker-context.js";
+ import type { OpenClawConfig } from "../types.js";
+ import { resolveUnsuffixedSqliteTargetFromSessionStorePath } from "./session-sqlite-target-paths.js";
+@@ -124,7 +127,7 @@ export async function withSessionColdStorageInventory<T>(
+   return { result, assertCurrent };
+ }
+ 
+-export async function prepareSessionColdStorageTargets(
++async function discoverSessionColdStorageTargets(
+   config: OpenClawConfig,
+   assertCallerCurrent?: () => void,
+   signal?: AbortSignal,
+@@ -160,3 +163,20 @@ export async function prepareSessionColdStorageTargets(
+   );
+   return { stores, assertCurrent };
+ }
++
++export async function prepareSessionColdStorageTargets(
++  config: OpenClawConfig,
++  assertCallerCurrent?: () => void,
++  signal?: AbortSignal,
++) {
++  try {
++    return await discoverSessionColdStorageTargets(config, assertCallerCurrent, signal);
++  } catch (error) {
++    if (!isAgentDatabaseRegistryChangedError(error)) {
++      throw error;
++    }
++    signal?.throwIfAborted();
++    assertCallerCurrent?.();
++    return discoverSessionColdStorageTargets(config, assertCallerCurrent, signal);
++  }
++}
