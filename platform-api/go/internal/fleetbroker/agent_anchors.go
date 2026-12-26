@@ -410,8 +410,13 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 				}
 				continue
 			}
-			if project.OwnerUID != s.uid || project.Agent == nil && (shared || !known) {
+			if project.OwnerUID != s.uid || project.Agent == nil && !known {
 				return nil, errAnchorConflict
+			}
+			// A previously matched binding can outlive agent detachment.
+			// Preserve its identity while accepting the other Shared rows.
+			if shared && project.Agent == nil {
+				continue
 			}
 			if !known && project.PendingDeletion != nil && *project.PendingDeletion {
 				// Isolated supervisors cache successful checkpoints by digest.

@@ -24,7 +24,7 @@ func (ops delayedStoreQuery) QueryPostgresStore(_ context.Context, a runtimerest
 	if ops.onPrimary != nil {
 		ops.onPrimary()
 	}
-	return []map[string]any{{"agent_id": "octogee-alice-proj-app1-coach"}}, nil
+	return []map[string]any{{"agent_id": "octogee-alice-proj-" + a.Schema + "-coach"}}, nil
 }
 
 func TestProjectStoreActivation(t *testing.T) {
@@ -92,6 +92,61 @@ func TestProjectStoreActivation(t *testing.T) {
 			}
 		})
 	}
+	t.Run("removed-legacy", func(t *testing.T) {
+		legacy := *snap
+		legacy.ProjectAgents = append([]BrokerProjectAgent(nil), snap.ProjectAgents...)
+		legacy.ProjectAgents[0].StoreGeneration = ""
+		must(t, checkProjectGenerations(&legacy, registered))
+		gone := registered
+		gone.RemovedProjectAgentIDs = []string{a.AgentID}
+		if checkProjectGenerations(&legacy, gone) == nil {
+			t.Fatal("removed project credentials accepted without generation map")
+		}
+	})
+	t.Run("changed-before-proof", func(t *testing.T) {
+		write(t, path, a.StoreID)
+		defer os.Remove(path)
+		st, err := os.Stat(path)
+		must(t, err)
+		must(t, unix.Setxattr(path, birthAttr, birthTag(st, "generation", a.Schema+"/"+a.StoreID), 0))
+		l.mountAnchorOps = delayedStoreQuery{}
+		prev := filepath.Join(root, "retired")
+		write(t, prev, "22222222-2222-4222-8222-222222222222")
+		b, err := os.ReadFile(prev)
+		must(t, err)
+		must(t, os.WriteFile(path, b, 0600))
+		proofs, err := l.projectStoreBirths(ctx, root, snap, []fleetbroker.AgentAnchor{a}, nil)
+		if err == nil || len(proofs) != 0 {
+			t.Fatal("sealed file changed before registration")
+		}
+	})
+	t.Run("earlier-store", func(t *testing.T) {
+		write(t, path, a.StoreID)
+		defer os.Remove(path)
+		b := fleetbroker.AgentAnchor{AgentID: "octogee-alice-proj-app2-coach", Schema: "app2", StoreID: "22222222-2222-4222-8222-222222222222"}
+		other := runtimerestore.AgentStorePath(root, b.AgentID)
+		must(t, os.MkdirAll(filepath.Dir(other), 0700))
+		must(t, (runtimerestore.NodeAnchorOps{}).WriteAnchorTempFile(ctx, other, runtimerestore.PostgresAnchor{Schema: b.Schema, StoreID: b.StoreID}))
+		defer os.Remove(other)
+		pair := *snap
+		pair.ProjectAgents = []BrokerProjectAgent{snap.ProjectAgents[0], {ProjectID: "app2", Enabled: true, Token: &token, StoreGeneration: "other"}}
+		state := fleetbroker.AgentAnchorsResponse{Anchors: []fleetbroker.AgentAnchor{a, b}}
+		l.mountAnchorOps = delayedStoreQuery{}
+		_, err := l.projectRoster(ctx, &pair, state, false)
+		must(t, err)
+		next := filepath.Join(root, "substitution")
+		write(t, next, a.StoreID)
+		calls := 0
+		l.mountAnchorOps = delayedStoreQuery{onPrimary: func() {
+			calls++
+			if calls == 2 {
+				must(t, os.Rename(next, path))
+			}
+		}}
+		if _, err := l.projectRoster(ctx, &pair, state, false); calls != 2 || err == nil {
+			t.Fatal("first store replaced while checking second")
+		}
+	})
 	t.Run("corrupt", func(t *testing.T) {
 		write(t, path, a.StoreID)
 		bad := fleetbroker.AgentAnchor{AgentID: "octogee-alice-proj-app2-coach", Schema: "app2", StoreID: "22222222-2222-4222-8222-222222222222"}

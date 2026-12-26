@@ -396,6 +396,12 @@ func TestProjectAnchorCustodyAcrossRosterRefresh(t *testing.T) {
 			changed := maps.Clone(app)
 			changed["schema"] = "replacement"
 			report(409, coach, changed)
+			oldAgent := project.Agent
+			project.Agent = nil
+			report(204, coach, app)
+			read(coach, app)
+			report(409, coach, changed)
+			project.Agent = oldAgent
 			archived := "archived"
 			project.CommercialLifecycleStatus = &archived
 			report(204, coach)

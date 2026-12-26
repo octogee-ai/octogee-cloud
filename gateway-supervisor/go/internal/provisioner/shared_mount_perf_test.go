@@ -216,8 +216,8 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 	if got := ops.queries.Load(); got != 8 {
 		t.Fatalf("expected 2 staged and 6 normal verification queries, got %d", got)
 	}
-	if got := ops.reads.Load(); got != 10 {
-		t.Fatalf("expected 6 ordinary local reads, one staged read and three mount identity checks, got %d", got)
+	if got := ops.reads.Load(); got != 11 {
+		t.Fatalf("expected 6 ordinary local reads, one staged read, three mount identity checks and one pre-registration identity check, got %d", got)
 	}
 
 	if err := unix.Setxattr(runtimerestore.AgentStorePath(root, createdID), birthAttr, []byte(strings.Repeat("x", 33)), 0); err != nil {

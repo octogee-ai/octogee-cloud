@@ -53,6 +53,21 @@ func (l *LifecycleService) projectStoreBirths(ctx context.Context, root string, 
 				}
 				return nil
 			}
+			// In-place writes can leave both the inode and seal intact.
+			local, err := l.mountAnchorOps.ReadPostgresAgentAnchor(ctx, store)
+			if err != nil {
+				return err
+			}
+			if local == nil || local.StoreID != a.StoreID || local.Schema != a.Schema {
+				return errRefuseStage
+			}
+			tag, err = l.readBirthReceipt(f)
+			if err != nil || !hmac.Equal(tag, bound) {
+				return errRefuseStage
+			}
+			if live, err := os.Lstat(store); err != nil || !os.SameFile(st, live) {
+				return errRefuseStage
+			}
 			if proofs == nil {
 				proofs = map[string]string{}
 			}
@@ -121,7 +136,11 @@ func checkProjectGenerations(snap *BrokerUserSnapshot, registered fleetbroker.Ag
 		if !p.Active() {
 			continue
 		}
-		current, present := registered.ProjectStoreGenerations["octogee-"+snap.Slug+"-proj-"+p.ProjectID+"-coach"]
+		id := "octogee-" + snap.Slug + "-proj-" + p.ProjectID + "-coach"
+		if slices.Contains(registered.RemovedProjectAgentIDs, id) {
+			return errRefuseStage
+		}
+		current, present := registered.ProjectStoreGenerations[id]
 		// A legacy broker has no generations and must not admit a challenged project.
 		if current != p.StoreGeneration || (!present && registered.ProjectStoreGenerations != nil) {
 			return errRefuseStage
@@ -167,6 +186,12 @@ func (l *LifecycleService) projectRoster(ctx context.Context, snap *BrokerUserSn
 	root := runtimerestore.OpenClawStateRoot(l.LookupEnv)
 	out := *snap
 	out.ProjectAgents = slices.Clone(snap.ProjectAgents)
+	var final []projectStoreCheck
+	defer func() {
+		for _, check := range final {
+			check.file.Close()
+		}
+	}()
 	err := l.visitProjectBirths(root, snap, func(i int, id, path, generation string) error {
 		var recorded *fleetbroker.AgentAnchor
 		if index := slices.IndexFunc(anchors, func(a fleetbroker.AgentAnchor) bool { return a.AgentID == id }); index >= 0 {
@@ -195,7 +220,7 @@ func (l *LifecycleService) projectRoster(ctx context.Context, snap *BrokerUserSn
 				return nil
 			}
 		}
-		allowed, err := l.projectFileMatches(ctx, id, path, generation, recorded, prepare)
+		allowed, err := l.projectFileMatches(ctx, id, path, generation, recorded, prepare, &final)
 		if err != nil {
 			return err
 		}
@@ -210,10 +235,25 @@ func (l *LifecycleService) projectRoster(ctx context.Context, snap *BrokerUserSn
 		}
 		return nil
 	})
-	return &out, err
+	if err != nil {
+		return nil, err
+	}
+	// Perform all slow ownership queries before the last local pass. Keep
+	// descriptors open so a replaced inode cannot be recycled underneath us.
+	for _, check := range final {
+		if err := check.verify(); err != nil {
+			return nil, err
+		}
+	}
+	return &out, nil
 }
 
-func (l *LifecycleService) projectFileMatches(ctx context.Context, id, path, generation string, recorded *fleetbroker.AgentAnchor, prepare bool) (bool, error) {
+type projectStoreCheck struct {
+	file   *os.File
+	verify func() error
+}
+
+func (l *LifecycleService) projectFileMatches(ctx context.Context, id, path, generation string, recorded *fleetbroker.AgentAnchor, prepare bool, final *[]projectStoreCheck) (bool, error) {
 	// Preparation may quarantine a broken local store. Cancellation and
 	// PostgreSQL failures still abort the mount, as does any final mismatch.
 	invalid := func(err error) (bool, error) {
@@ -233,7 +273,12 @@ func (l *LifecycleService) projectFileMatches(ctx context.Context, id, path, gen
 	if err != nil {
 		return invalid(err)
 	}
-	defer f.Close()
+	retained := false
+	defer func() {
+		if !retained {
+			f.Close()
+		}
+	}()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
 		return invalid(errRefuseStage)
@@ -280,20 +325,29 @@ func (l *LifecycleService) projectFileMatches(ctx context.Context, id, path, gen
 		if err := runtimerestore.VerifyAgentAnchorInPostgres(ctx, l.mountAnchorOps, a); err != nil {
 			return false, err
 		}
-		// Keep the descriptor open across both queries. A delayed creator
-		// can replace the file, change its bytes in place or remove its seal.
-		if err := runtimerestore.AssertUserStorePath(runtimerestore.OpenClawStateRoot(l.LookupEnv), path); err != nil {
-			return false, err
+		verify := func() error {
+			if err := runtimerestore.AssertUserStorePath(runtimerestore.OpenClawStateRoot(l.LookupEnv), path); err != nil {
+				return err
+			}
+			if current, err := os.Lstat(path); err != nil || !os.SameFile(st, current) {
+				return errRefuseStage
+			}
+			after, err := read()
+			if err != nil {
+				return err
+			}
+			if after != a {
+				return errRefuseStage
+			}
+			return ctx.Err()
 		}
-		if current, err := os.Lstat(path); err != nil || !os.SameFile(st, current) {
-			return false, nil
-		}
-		after, err := read()
-		if err != nil {
-			return invalid(err)
-		}
-		if after != a {
-			return false, nil
+		if prepare {
+			if err := verify(); err != nil {
+				return invalid(err)
+			}
+		} else {
+			*final = append(*final, projectStoreCheck{file: f, verify: verify})
+			retained = true
 		}
 	}
 	return true, ctx.Err()
