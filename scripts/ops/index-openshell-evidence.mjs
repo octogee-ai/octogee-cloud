@@ -1,11 +1,14 @@
 // Offline consistency check. The output is an index for independent review,
 // never a promotion receipt, authorization, or substitute for original files.
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { evaluateQualificationReceipt, evaluateWithdrawalObservation, sha256Hex } from "./qualify-openshell-canary.mjs";
 
 const [kind, dir, ...extra] = process.argv.slice(2);
 const hashes = {};
+const inputs = [];
+const counts = new Set(["activeSandboxContainers", "passedCount", "totalCount", "epoch", "removalGeneration",
+  "fromMs", "toMs", "pending", "allocatedMs", "sessionMs", "builderMs", "runningMs"]);
 const check = ok => { if (!ok) throw new Error(); };
 const text = value => typeof value === "string" && value.trim().length > 0;
 const integer = n => Number.isSafeInteger(n) && n >= 0;
@@ -14,7 +17,13 @@ const integer = n => Number.isSafeInteger(n) && n >= 0;
 // Scan the validated text, comparing decoded names within each object.
 function unambiguousJSON(bytes) {
   const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  const data = JSON.parse(source);
+  const data = JSON.parse(source, (key, value, context) => {
+    // Compare to the exact JSON token before trusting any rounded JS number.
+    if (counts.has(key) && typeof value === "number") {
+      check(integer(value) && context.source === String(value));
+    }
+    return value;
+  });
   const objects = [];
   for (let i = 0; i < source.length; i++) {
     if (source[i] === "{") {
@@ -38,18 +47,27 @@ function unambiguousJSON(bytes) {
 }
 
 function load(name) {
-  const fd = openSync(join(dir, name + ".json"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const st = fstatSync(fd);
-    check(st.isFile() && st.size > 0 && st.size <= 4 * 1024 * 1024);
-    const bytes = Buffer.alloc(st.size);
-    check(readSync(fd, bytes) === st.size && readSync(fd, Buffer.alloc(1)) === 0);
-    hashes[name] = sha256Hex(bytes);
-    const data = unambiguousJSON(bytes);
-    check(data && typeof data === "object" && !Array.isArray(data));
-    return { bytes, data };
-  } finally {
-    closeSync(fd);
+  const path = join(dir, name + ".json");
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const st = fstatSync(fd, { bigint: true });
+  inputs.push({ fd, path, st });
+  check(st.isFile() && st.size > 0n && st.size <= 4194304n);
+  const bytes = Buffer.alloc(Number(st.size));
+  check(readSync(fd, bytes) === bytes.length && readSync(fd, Buffer.alloc(1)) === 0);
+  hashes[name] = sha256Hex(bytes);
+  const data = unambiguousJSON(bytes);
+  check(data && typeof data === "object" && !Array.isArray(data));
+  return { bytes, data };
+}
+
+// Keep original handles open so inode reuse cannot hide a replacement.
+// A private, quiescent directory remains a prerequisite after this check.
+function recheckInputs() {
+  for (const { fd, path, st } of inputs) {
+    for (const current of [fstatSync(fd, { bigint: true }), lstatSync(path, { bigint: true })]) {
+      check(current.isFile() && current.dev === st.dev && current.ino === st.ino &&
+        current.size === st.size && current.mtimeNs === st.mtimeNs && current.ctimeNs === st.ctimeNs);
+    }
   }
 }
 
@@ -107,9 +125,12 @@ try {
   check(observed.environment === "test" && text(observed.gatewayId));
   for (const field of ["cloudSha", "productSha"]) check(typeof observed[field] === "string" && /^[a-f0-9]{40}$/.test(observed[field]));
   const result = kind === "builder" ? builder(observed) : sharedEmpty(observed);
+  recheckInputs();
   console.log(JSON.stringify({ kind, reviewRequired: true, hashes, ...result }));
 } catch {
   // Never print source JSON, validation errors containing its values or private paths.
   console.error("Evidence missing or inconsistent. Check the original files against docs/openshell-evidence.md.");
   process.exitCode = 1;
+} finally {
+  for (const { fd } of inputs) closeSync(fd);
 }

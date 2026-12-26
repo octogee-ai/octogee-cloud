@@ -455,6 +455,30 @@ describe("offline OpenShell evidence index", () => {
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ reviewRequired: true, hashes: { receipt: digest, observed: observedTargetSha256 } });
     expect(result.stdout).not.toContain("openclawConfig");
+    // Replace an already indexed input when the next one is opened.
+    // Preload only in this child so the filesystem change is deterministic.
+    const replace = path.join(dir, "replace.mjs");
+    writeFileSync(replace, `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      import { join } from "node:path";
+      const open = fs.openSync;
+      fs.openSync = (file, ...args) => {
+        if (typeof file === "string" && file.endsWith("/withdrawal.json")) {
+          const original = join(process.argv.at(-1), "observed.json");
+          fs.copyFileSync(original, original + ".next");
+          fs.renameSync(original + ".next", original);
+          process.stderr.write("swapped");
+        }
+        return open(file, ...args);
+      };
+      syncBuiltinESMExports();
+    `);
+    const swapped = spawnSync(process.execPath, ["--import", replace,
+      path.join(HERE, "../ops/index-openshell-evidence.mjs"), "builder", dir], { encoding: "utf8" });
+    expect(swapped.stderr).toContain("swapped");
+    expect(swapped.status).toBe(1);
+    expect(swapped.stdout).toBe("");
     // An escaped spelling of a nested key must collide with the plain spelling.
     const ambiguous = JSON.stringify(withdrawal).replace('"mode":', String.raw`"m\u006fde":"allow","mode":`);
     writeFileSync(path.join(dir, "withdrawal.json"), ambiguous);
@@ -495,6 +519,14 @@ describe("offline OpenShell evidence index", () => {
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ reviewRequired: true, allocatedMs: 878 });
     expect(result.stdout).not.toContain("private-owner");
+    for (const [file, data, key, token] of [
+      ["report", report, '"pending":0', '"pending":1e-400'],
+      ["inspection", inspection, '"epoch":1', '"epoch":1.0000000000000001'],
+    ] as const) {
+      writeFileSync(path.join(dir, file + ".json"), JSON.stringify(data).replace(key, token));
+      expect(run("shared-empty", dir).status).toBe(1);
+      put(dir, file, data);
+    }
     writeFileSync(path.join(dir, "report.json"), '{"pending":1,' + JSON.stringify(report).slice(1));
     expect(run("shared-empty", dir).status).toBe(1);
     for (const change of [{ pending: 1 }, { builderMs: 878 }, { sessions: [{}] }, { allocatedMs: 879 },

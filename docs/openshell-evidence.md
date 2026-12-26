@@ -6,7 +6,7 @@ This is a review checklist for operators. Keep TEST builds and deployments pause
 
 Retain original, access-controlled artifacts outside Git. Use a new private directory per run. Do not mix retries, revisions, projects, workers or boot identities. Record the operator, independent reviewer, time range, change approval, workflow URLs, observed project and zone, exact image IDs and digests, effective policy hash and rollback owner in the operations journal. Obtain deployed revisions from the target. Keep credentials, raw private configuration, commands and user content out of the packet. Use only disposable identities. Reject ambiguous inputs, duplicate JSON keys, untrusted exports or files changing during review.
 
-The [offline indexer](../scripts/ops/index-openshell-evidence.mjs) reads three regular JSON files from a trusted local directory, each at most 4 MiB. Use UTF-8 and UTC timestamps ending in Z. For either run, include these keys in `observed.json`.
+The [offline indexer](../scripts/ops/index-openshell-evidence.mjs) reads three regular JSON files from a trusted local directory, each at most 4 MiB. Use Node 24, UTF-8, UTC timestamps ending in Z and plain decimal integers for counts, ordinals and milliseconds. Keep inputs immutable through review. The indexer checks file identity and change times again before output. For either run, include these keys in `observed.json`.
 
 | Field | Source |
 | --- | --- |
