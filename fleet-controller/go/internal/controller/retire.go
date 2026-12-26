@@ -113,6 +113,30 @@ func closingOwnerPoweredOff(owner *platformstate.PlatformUserRecord, rt *platfor
 	return closingAccount(owner) && poweredOff(rt.VM["status"])
 }
 
+// recoveredBeforeServing reports a computer that the recovery stopped because it
+// went silent after a start and before its owner moved to it. A computer that is
+// off cannot send a newer health sample. retirementVM asks the provider whether
+// it is really off and still has its disks.
+func recoveredBeforeServing(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, op platformstate.OperationRecord) (bool, error) {
+	if !poweredOff(rt.VM["status"]) || vmhealth.EarlierBootSampleBlocked(rt) || !onlyParkOwner(rt, value(root.BuilderSlug)) {
+		return false, nil
+	}
+	recovered, err := adminapi.RecoveredWithoutWorkload(ctx, tx, root)
+	if err != nil || !recovered {
+		return false, err
+	}
+	move, err := tx.Journal.GetOperation(ctx, fmt.Sprintf("builder-activate-%s-g%d", root.GatewayID, root.Allocation.Generation))
+	if err != nil {
+		return false, err
+	}
+	if move != nil {
+		return move.CutoverCommittedAt == nil, nil
+	}
+	// The record of a completed move expires. Only these reasons say that the
+	// lease was still provisioning.
+	return op.Input["reason"] == "provisioning-timeout" || op.Input["reason"] == "provisioning-target-paused", nil
+}
+
 func closingAccount(owner *platformstate.PlatformUserRecord) bool {
 	return owner != nil && owner.AccountLifecycle != nil && (owner.AccountLifecycle.Status == "deletion_scheduled" || owner.AccountLifecycle.Status == "erasing")
 }
@@ -272,7 +296,13 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 				return invalid("guest")
 			}
 		} else {
-			if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || (vmhealth.BootRecoveryBlocked(rt) && !closingOwnerPoweredOff(owner, rt) && (vmhealth.SuspendedCheckpointBlocked(rt) || !onlyParkOwner(rt, value(root.BuilderSlug)))) || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
+			healthy := !vmhealth.BootRecoveryBlocked(rt) || closingOwnerPoweredOff(owner, rt) || !vmhealth.SuspendedCheckpointBlocked(rt) && onlyParkOwner(rt, value(root.BuilderSlug))
+			if !healthy {
+				if healthy, err = recoveredBeforeServing(ctx, tx, root, rt, op); err != nil {
+					return err
+				}
+			}
+			if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || !healthy || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
 				return invalid("guest")
 			}
 			absent := adminapi.ClosingWithoutComputer(owner, rt)

@@ -19,14 +19,56 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
+// These describe the release, plan and chart that rebind a retained computer.
+func rebindPayload() map[string]any {
+	tag := "aaaaaaa-oc2026.12.13@sha256:" + strings.Repeat("1", 64)
+	image := func(name string) map[string]any {
+		return map[string]any{"imageRepository": "registry/" + name, "imageTag": tag}
+	}
+	payload := image("octogee-gateway")
+	payload["profileImages"] = map[string]any{"isolated": image("octogee-gateway-builder")}
+	payload["gatewayEdgeImage"] = image("gateway-edge")
+	payload["openclawSourceSha"] = strings.Repeat("e", 40)
+	return payload
+}
+
+func rebindSizing() map[string]any {
+	return map[string]any{"sizingProfiles": map[string]any{"pro": map[string]any{"isolation": "isolated", "sizingTier": "m", "computer": map[string]any{"runtime": "gce-vm", "desktop": "omarchy", "machineType": "e2-standard-2", "provisioningModel": "SPOT", "homeSizeGiB": 10, "bootDisk": map[string]any{"type": "pd-ssd", "sizeGb": 80}}}}}
+}
+
+func rebindRegistry(id string) map[string]any {
+	fields := initialRegistry(id, 1)
+	fields["runtime"] = "gce-vm"
+	fields["vmSpec"] = map[string]any{"zones": []string{"zone"}, "machineType": "e2-standard-2", "provisioningModel": "SPOT", "diskSizeGb": 80, "bootDiskType": "pd-ssd", "homeDiskSizeGb": 10, "subnetwork": "fixture", "imageFamily": "family", "desktop": "omarchy", "serviceAccountEmail": "fixture"}
+	return fields
+}
+
+func rebindEnv(t *testing.T) map[string]string {
+	t.Helper()
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("requires Helm")
+	}
+	dir := t.TempDir()
+	ca, values := filepath.Join(dir, "ca"), filepath.Join(dir, "values.yaml")
+	for path, body := range map[string]string{ca: "fixture", values: "gatewayEdge:\n  enabled: true\n  publicAppOrigins: [https://app.example.com]\n"} {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return map[string]string{
+		"GATEWAY_VALUES_FILE":            values,
+		"GATEWAY_VM_KUBERNETES_CA_PATH":  ca,
+		"GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2",
+		"GATEWAY_COMPUTE_PROJECT_ID":     "project",
+		"GATEWAY_VM_SPEC_JSON":           `{"desktop":"omarchy","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`,
+	}
+}
+
 func TestPostgresDetachedHomeCheckpointReactivation(t *testing.T) {
 	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("requires disposable PostgreSQL")
-	}
-	if _, err := exec.LookPath("helm"); err != nil {
-		t.Skip("requires Helm")
 	}
 	type row = map[string]any
 	ctx := t.Context()
@@ -47,11 +89,6 @@ func TestPostgresDetachedHomeCheckpointReactivation(t *testing.T) {
 	defer func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
 	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
 
-	dir := t.TempDir()
-	ca, values := filepath.Join(dir, "ca"), filepath.Join(dir, "values.yaml")
-	check(os.WriteFile(ca, []byte("fixture"), 0600))
-	check(os.WriteFile(values, []byte("gatewayEdge:\n  enabled: true\n  publicAppOrigins: [https://app.example.com]\n"), 0600))
-
 	const uid, slug, source, prior, instance = "u-retained-cp", "retainedcp", "shared-rcp", "gw-old-rcp", "819"
 	home := row{"id": "818", "projectId": "project", "zone": "zone", "name": "rcp-home", "source": "projects/project/zones/zone/disks/rcp-home", "sizeGb": float64(10)}
 	parked := row{"gatewayId": prior, "instanceName": "rcp-vm", "instanceId": instance, "zone": "zone", "parkedAt": 1, "checkpoint": row{"outcome": "stale"}}
@@ -68,20 +105,14 @@ func TestPostgresDetachedHomeCheckpointReactivation(t *testing.T) {
 		}
 	}
 
-	digest := "sha256:" + strings.Repeat("1", 64)
-	tag := "aaaaaaa-oc2026.12.13@" + digest
-	image := func(name string) row { return row{"imageRepository": "registry/" + name, "imageTag": tag} }
-	payload := image("octogee-gateway")
-	payload["profileImages"] = row{"isolated": image("octogee-gateway-builder")}
-	payload["gatewayEdgeImage"] = image("gateway-edge")
-	payload["openclawSourceSha"] = strings.Repeat("e", 40)
+	payload := rebindPayload()
 
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
 	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: row{"name": "RetainedCP"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
 	check(db.Gateways.CreateRoot(ctx, row{"gatewayId": source, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
 	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: source, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: source, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1}))
-	check(db.Config.PatchOrchestrator(ctx, row{"sizingProfiles": row{"pro": row{"isolation": "isolated", "sizingTier": "m", "computer": row{"runtime": "gce-vm", "desktop": "omarchy", "machineType": "e2-standard-2", "provisioningModel": "SPOT", "homeSizeGiB": 10, "bootDisk": row{"type": "pd-ssd", "sizeGb": 80}}}}}, ""))
+	check(db.Config.PatchOrchestrator(ctx, rebindSizing(), ""))
 	check(db.Users.Patch(ctx, uid, row{"gateway": row{"gatewayId": source, "gatewayAssignedAt": 1}, "home": row{"homeDisk": home, "computer": parked, "homeCheckpoint": validCP()}}, nil))
 	check(db.Users.SetActivationLease(ctx, uid, row{"leaseId": "renew", "generation": 2, "sourceGatewayId": source, "sourceAssignmentEpoch": 1, "status": "requested", "entitlementTier": "pro", "sizingTier": "m"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 
@@ -98,13 +129,7 @@ func TestPostgresDetachedHomeCheckpointReactivation(t *testing.T) {
 		store: db, k8s: kube.NewClient("fixture", &vmChartTransport{}), vm: v,
 		chart: "../../../../charts/octogee-gateway", chartFP: strings.Repeat("1", 64),
 		namespace: "fixture", releaseEnvironment: "test", now: now,
-		env: map[string]string{
-			"GATEWAY_VALUES_FILE":            values,
-			"GATEWAY_VM_KUBERNETES_CA_PATH":  ca,
-			"GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2",
-			"GATEWAY_COMPUTE_PROJECT_ID":     "project",
-			"GATEWAY_VM_SPEC_JSON":           `{"desktop":"omarchy","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`,
-		},
+		env: rebindEnv(t),
 	}
 	d.beforeWrite = d.checkWrite
 	handler := adminapi.NewServer(adminapi.ServerDeps{
@@ -187,9 +212,7 @@ func TestPostgresDetachedHomeCheckpointReactivation(t *testing.T) {
 	}
 
 	// Seed the fleet_registry row as the controller reconcile loop does before firstBoot.
-	fields := initialRegistry(alloc.GatewayID, 1)
-	fields["runtime"] = "gce-vm"
-	fields["vmSpec"] = row{"zones": []string{"zone"}, "machineType": "e2-standard-2", "provisioningModel": "SPOT", "diskSizeGb": 80, "bootDiskType": "pd-ssd", "homeDiskSizeGb": 10, "subnetwork": "fixture", "imageFamily": "family", "desktop": "omarchy", "serviceAccountEmail": "fixture"}
+	fields := rebindRegistry(alloc.GatewayID)
 	check(db.FleetRegistry.Create(ctx, fields))
 	root, err := db.Gateways.GetRoot(ctx, alloc.GatewayID)
 	check(err)

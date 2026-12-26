@@ -188,13 +188,14 @@ func (q ownedRetirement) apply(ctx context.Context, tx *platformstate.Store, now
 		}
 	}
 	if q.recovery != "" {
-		rec, err := tx.Journal.GetRecoveryReceipt(ctx, q.recovery)
-		if err != nil {
-			return nil, err
+		recovered := q.recovery == q.canonical("recover")
+		if recovered {
+			var err error
+			if recovered, err = RecoveredWithoutWorkload(ctx, tx, root); err != nil {
+				return nil, err
+			}
 		}
-		in, _ := rec["input"].(map[string]any)
-		proof, _ := rec["recovery_receipt"].(map[string]any)
-		if q.recovery != q.canonical("recover") || rec["kind"] != "recover-unreachable-disposable" || rec["status"] != "succeeded" || in["uid"] != q.uid || in["gatewayId"] != q.target || in["leaseId"] != q.id || rollbackNumber(in["generation"]) != int64(q.generation) || rollbackNumber(proof["schemaVersion"]) != 1 || rollbackNumber(proof["pods"]) != 0 {
+		if !recovered {
 			return block("zero-workload recovery receipt unavailable")
 		}
 	}
@@ -227,6 +228,23 @@ func (q ownedRetirement) apply(ctx context.Context, tx *platformstate.Store, now
 		return nil, err
 	}
 	return result, nil
+}
+
+// RecoveredWithoutWorkload reports that the recovery of an unreachable gateway
+// completed for its current allocation, with no pod left.
+func RecoveredWithoutWorkload(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot) (bool, error) {
+	a := root.Allocation
+	if a == nil || a.Generation < 1 || a.LeaseID == "" || a.ClaimedByUID == "" || a.ClaimedByUID != ptrStringValue(root.OwnerUID) {
+		return false, nil
+	}
+	rec, err := tx.Journal.GetRecoveryReceipt(ctx, leaseCommand{target: root.GatewayID, generation: a.Generation}.canonical("recover"))
+	if err != nil {
+		return false, err
+	}
+	in, _ := rec["input"].(map[string]any)
+	proof, _ := rec["recovery_receipt"].(map[string]any)
+	return rec["kind"] == "recover-unreachable-disposable" && rec["status"] == "succeeded" && in["uid"] == a.ClaimedByUID && in["gatewayId"] == root.GatewayID && in["leaseId"] == a.LeaseID &&
+		rollbackNumber(in["generation"]) == int64(a.Generation) && rollbackNumber(proof["schemaVersion"]) == 1 && rollbackNumber(proof["pods"]) == 0, nil
 }
 
 func verifiedEphemeralReturn(op platformstate.OperationRecord, epoch int) bool {

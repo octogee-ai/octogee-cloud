@@ -3,6 +3,7 @@ package vmhealth
 import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 
+	"maps"
 	"regexp"
 	"strings"
 )
@@ -54,6 +55,18 @@ func baseBootRecoveryBlocked(r *platformstate.FleetRegistryRecord) bool {
 	default:
 		return true
 	}
+}
+
+// EarlierBootSampleBlocked is BootRecoveryBlocked for a guest that is off and
+// never reported after its last start: only the age of the sample is excused.
+func EarlierBootSampleBlocked(r *platformstate.FleetRegistryRecord) bool {
+	if r == nil || integer(r.VM, "startedAt") < 0 {
+		return true
+	}
+	earlier := *r
+	earlier.VM = maps.Clone(r.VM)
+	delete(earlier.VM, "startedAt")
+	return BootRecoveryBlocked(&earlier)
 }
 
 func recoveryBlocked(r *platformstate.FleetRegistryRecord, heldAt int64) bool {

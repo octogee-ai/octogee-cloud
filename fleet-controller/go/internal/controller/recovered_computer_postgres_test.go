@@ -1,0 +1,257 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+)
+
+// recoveredFixture is an owner on Shared whose retained computer resumed for an
+// activation, answered for a while and never sent a health report again.
+type recoveredFixture struct {
+	*closingFixture
+	api http.Handler
+}
+
+func newRecoveredFixture(t *testing.T) *recoveredFixture {
+	f := &recoveredFixture{closingFixture: newClosingFixture(t)}
+	ctx, resumed := t.Context(), f.now+int64(4*time.Minute/time.Millisecond)
+	f.onShared()
+	payload := rebindPayload()
+	for _, id := range []string{f.id, f.shared} {
+		f.check(f.db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
+	}
+	f.check(f.db.Config.PatchOrchestrator(ctx, rebindSizing(), ""))
+	f.patchRoot(closingRow{"sizingTier": "m", "sizingProfile": "pro", "allocation": closingRow{"kind": "disposable-builder", "leaseId": "lease", "generation": 1, "claimedByUid": f.uid}})
+	f.lease(1, "provisioning", closingRow{"targetGatewayId": f.id})
+
+	f.vm.state.LastStartTimestamp = time.UnixMilli(resumed).UTC().Format(time.RFC3339Nano)
+	rt := f.guest()
+	rt.VM["startedAt"] = resumed
+	maps.Copy(rt.Heartbeat, closingRow{"status": "ready", "mountedCustomers": []string{}, "lastHeartbeatAt": resumed + 60_000})
+	f.patchGuest(closingRow{"vm": rt.VM, "heartbeat": rt.Heartbeat})
+	f.now = resumed + int64(time.Hour/time.Millisecond)
+
+	f.api = adminapi.NewServer(adminapi.ServerDeps{
+		Store: f.db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(f.now) },
+		ReadSizingKey: func(context.Context, string) (string, error) { return "pro", nil },
+		VerifyHome: func(ctx context.Context, u platformstate.PlatformUserRecord, computer map[string]any) error {
+			return f.d.verifyHome(ctx, u, computer)
+		},
+		ObserveGatewayPods: func(context.Context, string) (kube.GatewayPodDiagnostics, error) {
+			return kube.GatewayPodDiagnostics{Status: kube.PodStatusMissing}, nil
+		},
+	}).Handler()
+	return f
+}
+
+func (f *recoveredFixture) lease(generation int, status string, extra closingRow) {
+	f.t.Helper()
+	lease := closingRow{"leaseId": "lease", "generation": generation, "sourceGatewayId": f.shared, "sourceAssignmentEpoch": 2, "status": status, "entitlementTier": "pro", "sizingTier": "m", "builderSlug": f.slug}
+	maps.Copy(lease, extra)
+	f.check(f.db.Users.SetActivationLease(f.t.Context(), f.uid, lease, platformstate.ActivationLeaseFence{}))
+}
+
+func (f *recoveredFixture) post(path string, body closingRow) closingRow {
+	f.t.Helper()
+	return f.request("POST", path, body, http.StatusOK)
+}
+
+func (f *recoveredFixture) request(method, path string, body closingRow, want int) closingRow {
+	f.t.Helper()
+	raw, err := json.Marshal(body)
+	f.check(err)
+	r := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(string(raw)))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-Internal-Service-Key", "fixture")
+	w := httptest.NewRecorder()
+	f.api.ServeHTTP(w, r)
+	var out closingRow
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != want {
+		f.t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body.String())
+	}
+	return out
+}
+
+// recover quarantines the silent computer and lets the controller stop it.
+func (f *recoveredFixture) recover() {
+	f.t.Helper()
+	out := f.post("/isolated-gateways/"+f.id+"/recover-unreachable", closingRow{"ownerUid": f.uid, "leaseId": "lease", "generation": 1, "authoritativeGatewayId": f.shared})
+	if out["state"] != "recovered" {
+		f.t.Fatalf("recovery %v", out)
+	}
+	root, err := f.db.Gateways.GetRoot(f.t.Context(), f.id)
+	f.check(err)
+	if handled, err := f.d.parkUnassignedPausedVM(f.t.Context(), *root, f.guest(), &f.vm.state); err != nil || !handled || f.vm.state.Status != "TERMINATED" {
+		f.t.Fatalf("computer %s, handled %v: %v", f.vm.state.Status, handled, err)
+	}
+}
+
+// retire asks for the retirement and returns its operation.
+func (f *recoveredFixture) retire(reason string) string {
+	f.t.Helper()
+	return textField(f.post("/isolated-gateways/"+f.id+"/retire-owned", closingRow{"ownerUid": f.uid, "leaseId": "lease", "generation": 1, "reason": reason,
+		"authoritativeGatewayId": f.shared, "authoritativeLeaseStatus": "provisioning", "zeroWorkloadRecoveryOperationId": fmt.Sprintf("builder-recover-%s-g1", f.id)}), "operationId")
+}
+
+func (f *recoveredFixture) settle(id string) platformstate.OperationRecord {
+	f.t.Helper()
+	for range 4 {
+		if op := f.op(id); op.Status != "pending" && op.Status != "running" {
+			return op
+		}
+		f.check(f.d.advanceOperation(f.t.Context(), f.op(id)))
+	}
+	return f.op(id)
+}
+
+func TestPostgresRecoveredComputerServesTheNextActivation(t *testing.T) {
+	t.Parallel()
+	f := newRecoveredFixture(t)
+	ctx, env := t.Context(), rebindEnv(t)
+	f.recover()
+
+	home := f.vm.disks.Home
+	f.vm.disks.Home = nil
+	if op := f.settle(f.retire("provisioning-target-paused")); op.Status != "failed" || f.guest() == nil {
+		t.Fatalf("retired without its home disk: %s", op.Status)
+	}
+	f.vm.disks.Home = home
+	retried := f.request("DELETE", "/gateways/"+f.id, nil, http.StatusAccepted)
+	if op := f.settle(textField(retried, "operationId")); op.Status != "succeeded" {
+		t.Fatalf("retirement of the recovered computer %s: %v", op.Status, value(op.Error))
+	}
+	owner, err := f.db.Users.Get(ctx, f.uid)
+	f.check(err)
+	if f.guest() != nil || owner.Home.Computer["instanceId"] != f.vm.state.ID || owner.Home.HomeDisk["id"] != home["id"] {
+		t.Fatalf("the owner lost the computer: %v %v", owner.Home.Computer, owner.Home.HomeDisk)
+	}
+
+	vm := &detachedFixture{firstVMFixture: &firstVMFixture{home: home, retained: true}}
+	vm.state = f.vm.state
+	vm.state.MachineType = "e2-standard-2"
+	vm.state.Metadata["octogee-computer-desktop"] = "omarchy"
+	vm.state.ServiceAccounts = []compute.ServiceAccount{{Email: "fixture", Scopes: []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}}}
+	maps.Copy(f.d.env, env)
+	f.d.vm, f.d.k8s = vm, kube.NewClient("fixture", &vmChartTransport{})
+	f.d.chart, f.d.chartFP = "../../../../charts/octogee-gateway", strings.Repeat("1", 64)
+	f.d.beforeWrite = f.d.checkWrite
+
+	f.lease(2, "requested", nil)
+	demand := closingRow{"leaseId": "lease", "generation": 2, "sourceGatewayId": f.shared, "sourceAssignmentEpoch": 2, "sizingKey": "pro", "sizingTier": "m"}
+	if out := f.post("/users/"+f.uid+"/home/prepare", demand); out["state"] != "ready" {
+		t.Fatalf("home %v", out)
+	}
+	next := textField(f.post("/users/"+f.uid+"/isolated-gateway/allocate", demand), "gatewayId")
+	if next == "" || next == f.id {
+		t.Fatalf("allocated %q after %q", next, f.id)
+	}
+	f.check(f.db.FleetRegistry.Create(ctx, rebindRegistry(next)))
+	root, err := f.db.Gateways.GetRoot(ctx, next)
+	f.check(err)
+	rt, err := f.db.FleetRegistry.Get(ctx, next)
+	f.check(err)
+	if err := f.d.firstBoot(ctx, *root, rt); err == nil || vm.bindings != 1 {
+		t.Fatalf("expected the fixture to lose the first binding answer: %v", err)
+	}
+	f.check(f.d.firstBoot(ctx, *root, rt))
+	rt, err = f.db.FleetRegistry.Get(ctx, next)
+	f.check(err)
+	owner, err = f.db.Users.Get(ctx, f.uid)
+	f.check(err)
+	if rt.VM["instanceId"] != f.vm.state.ID || rt.VM["status"] != "RUNNING" || owner.Home.HomeDisk["id"] != home["id"] || owner.Home.Computer != nil {
+		t.Fatalf("activation did not reuse the computer: %v %v", rt.VM, owner.Home)
+	}
+	if rt.VMBootRecovery != nil {
+		t.Fatalf("the health report of the previous gateway survived: %v", rt.VMBootRecovery)
+	}
+	root, err = f.db.Gateways.GetRoot(ctx, next)
+	f.check(err)
+	if _, err := f.d.isolatedMovePod(ctx, *root, false); !errors.Is(err, errIsolatedGuestNotCurrent) {
+		t.Fatalf("the owner could move to a computer that has not reported since its start: %v", err)
+	}
+}
+
+func TestPostgresRecoveredComputerStaysWhenItsOwnerMayLoseWork(t *testing.T) {
+	t.Parallel()
+	const unreached = "provisioning-timeout"
+	moved := func(cutover any) func(*recoveredFixture) {
+		return func(f *recoveredFixture) {
+			f.check(f.db.Journal.CreateOperation(f.t.Context(), closingRow{"id": fmt.Sprintf("builder-activate-%s-g1", f.id), "kind": "migrate-user", "status": "failed", "createdBy": "fixture", "createdAt": 1, "completedAt": f.now, "cutoverCommittedAt": cutover, "steps": []any{},
+				"input": closingRow{"uid": f.uid, "userSlug": f.slug, "fromGatewayId": f.shared, "toGatewayId": f.id}}))
+		}
+	}
+	sample := func(key string, v any) func(*recoveredFixture) {
+		return func(f *recoveredFixture) {
+			boot := f.guest().VMBootRecovery
+			boot[key] = v
+			f.patchGuest(closingRow{"vmBootRecovery": boot})
+		}
+	}
+	receipt := func(change func(closingRow) closingRow) func(*recoveredFixture) {
+		return func(f *recoveredFixture) {
+			id := fmt.Sprintf("builder-recover-%s-g1", f.id)
+			rec, err := f.db.Journal.GetRecoveryReceipt(f.t.Context(), id)
+			f.check(err)
+			f.check(f.db.Journal.PatchRecoveryReceipt(f.t.Context(), id, change(rec), fmt.Sprint(rec["revision"])))
+		}
+	}
+	for name, tc := range map[string]struct {
+		reason string
+		change func(*recoveredFixture)
+		want   string
+	}{
+		"the computer never served its owner":   {reason: unreached, want: "succeeded"},
+		"the move failed before its cutover":    {reason: "activation-failed", change: moved(nil), want: "succeeded"},
+		"the owner had moved to it":             {reason: unreached, change: moved(1), want: "failed"},
+		"the record of the move expired":        {reason: "builder-returned", want: "failed"},
+		"its last report was unhealthy":         {reason: unreached, change: sample("ready", false), want: "failed"},
+		"its last report had no space":          {reason: unreached, change: sample("freeBytes", 1), want: "failed"},
+		"its last report is of another machine": {reason: unreached, change: sample("instanceId", "9"), want: "failed"},
+		"someone was still mounted": {reason: unreached, want: "failed", change: func(f *recoveredFixture) {
+			hb := f.guest().Heartbeat
+			hb["mountedCustomers"] = []string{"other"}
+			f.patchGuest(closingRow{"heartbeat": hb})
+		}},
+		"it runs again": {reason: unreached, want: "failed", change: func(f *recoveredFixture) { f.vm.state.Status = "RUNNING" }},
+		"another home disk is there": {reason: unreached, want: "failed", change: func(f *recoveredFixture) {
+			f.vm.disks.Home = closingRow{"id": "9123", "source": "projects/project/zones/zone/disks/other"}
+		}},
+		"the recovery did not finish": {reason: unreached, want: "failed", change: receipt(func(closingRow) closingRow { return closingRow{"status": "pending"} })},
+		"the recovery was for another lease": {reason: unreached, want: "failed", change: receipt(func(rec closingRow) closingRow {
+			in := rec["input"].(closingRow)
+			in["leaseId"] = "earlier"
+			return closingRow{"input": in}
+		})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newRecoveredFixture(t)
+			f.recover()
+			// The request is accepted first: the retirement must check for itself.
+			id := f.retire(tc.reason)
+			if tc.change != nil {
+				tc.change(f)
+			}
+			op := f.settle(id)
+			owner, err := f.db.Users.Get(t.Context(), f.uid)
+			f.check(err)
+			if op.Status != tc.want || (f.guest() == nil) != (tc.want == "succeeded") || owner.Home.HomeDisk["id"] != "1240" {
+				t.Fatalf("retirement %s (%s), home %v", op.Status, value(op.Error), owner.Home.HomeDisk)
+			}
+		})
+	}
+}
