@@ -166,6 +166,8 @@ describe("OpenClaw AOT carry patches and verifier CLI", () => {
       "0002-bun-standalone-support-staging.patch",
       "0003-bun-plugin-scanner-lazy-imports.patch",
       "0004-node-host-launcher-standalone-entry.patch",
+      "0005-retry-cold-storage-discovery.patch",
+      "0006-bun-worker-checkpoint-clock.patch",
       "0007-release-transcript-planner-admission-turn.patch",
       "0008-log-schema-admission-invalidation.patch",
       "0009-retry-transcript-projection-recovery.patch",

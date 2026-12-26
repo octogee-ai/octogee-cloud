@@ -1,0 +1,568 @@
+diff --git a/src/infra/process-clock-order.bun.test-support.ts b/src/infra/process-clock-order.bun.test-support.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bab255a03c9c6da66d415081a7bf47dff805afb8
+--- /dev/null
++++ b/src/infra/process-clock-order.bun.test-support.ts
+@@ -0,0 +1,61 @@
++import assert from "node:assert/strict";
++import { once } from "node:events";
++import { setTimeout as sleep } from "node:timers/promises";
++import { isMainThread, parentPort, Worker } from "node:worker_threads";
++
++// Simulate equal wall timestamps and a clock correction in each subprocess thread.
++// Keep timers and the actual monotonic clocks running.
++let wallMs = 10_000;
++Date.now = () => wallMs;
++const { readProcessClockNs, readProcessTimeMs, readLocalElapsedNs } =
++  await import("./process-clock.js");
++
++function sample() {
++  return { ns: readProcessClockNs(), ms: readProcessTimeMs() };
++}
++
++if (isMainThread) {
++  if (process.platform === "linux" && process.arch === "x64") {
++    const workers = [0, 1].map(
++      () => new Worker(new URL(import.meta.url), { execArgv: process.execArgv }),
++    );
++    try {
++      await Promise.all(workers.map((worker) => once(worker, "message")));
++      sample();
++      let lower = sample();
++      for (let i = 0; i < 64; i++) {
++        if (i === 32) {
++          wallMs -= 5_000;
++        }
++        const worker = workers[i % 2]!;
++        const reply = once(worker, "message");
++        worker.postMessage(wallMs, []);
++        const [observed] = (await reply) as [ReturnType<typeof sample>];
++        const upper = sample();
++        assert.ok(
++          lower.ns <= observed.ns && observed.ns <= upper.ns,
++          "checkpoint outside owner interval",
++        );
++        assert.ok(
++          lower.ms <= observed.ms && observed.ms <= upper.ms,
++          "worker timing outside owner interval",
++        );
++        lower = upper;
++      }
++    } finally {
++      await Promise.all(workers.map((worker) => worker.terminate()));
++    }
++  }
++
++  const deadline = readLocalElapsedNs() + 5_000_000n;
++  wallMs -= 5_000;
++  await sleep(25);
++  assert.ok(readLocalElapsedNs() >= deadline, "wall clock rollback extended a local grant");
++} else {
++  const port = parentPort!;
++  port.on("message", (stamp: number) => {
++    wallMs = stamp;
++    port.postMessage(sample());
++  });
++  port.postMessage("ready");
++}
+diff --git a/src/infra/process-clock.bun.test.ts b/src/infra/process-clock.bun.test.ts
+index e9da3391ee7421c1d511a577447c4ba388b409c9..6a8760d1903b2557bdbf08f8e381aa301fe522f8 100644
+--- a/src/infra/process-clock.bun.test.ts
++++ b/src/infra/process-clock.bun.test.ts
+@@ -7,6 +7,10 @@ const temp = useAutoCleanupTempDirTracker(afterEach);
+ 
+ it.runIf(process.env.OPENCLAW_TEST_BUN_LAUNCHER === "1").each([
+   ["gives every Bun thread the same process clock", "./process-clock.bun.test-support.ts"],
++  [
++    "orders interleaved Linux checkpoints and expires local grants during rollback",
++    "./process-clock-order.bun.test-support.ts",
++  ],
+   [
+     "expires cross-store writes after delayed Bun worker startup without losing settlement",
+     "./sqlite-source-fence.bun.test-support.ts",
+diff --git a/src/infra/process-clock.ts b/src/infra/process-clock.ts
+index 6c51b36addd82b96183f158ef31b471f646a98c7..2ea2af7f98f779df5e0965296bd8463574be1bfe 100644
+--- a/src/infra/process-clock.ts
++++ b/src/infra/process-clock.ts
+@@ -1,3 +1,5 @@
++import { createRequire } from "node:module";
++
+ // Stock Bun (including 1.4.4) restarts hrtime and performance.now in each worker.
+ // Only the verified fork in scripts/lib/openclaw-bun.json can use native clocks on Bun.
+ function hasSharedBunClock(runtime: unknown): boolean {
+@@ -15,13 +17,55 @@ function hasSharedBunClock(runtime: unknown): boolean {
+ 
+ const threadsShareHostClock = !process.versions.bun || hasSharedBunClock(globalThis);
+ const hostClock = process.hrtime;
++
++function linuxMonotonicReader(): () => bigint {
++  // SAFETY: Linux x64 glibc clock_gettime writes two signed 64-bit longs.
++  // Each worker owns its output buffer. The kernel supplies the common timeline.
++  const ffi = createRequire(import.meta.url)("bun:ffi") as {
++    dlopen(
++      path: string,
++      symbols: Record<string, { args: string[]; returns: string }>,
++    ): {
++      symbols: { clock_gettime(id: number, time: BigInt64Array): number };
++    };
++  };
++  const libc = ffi.dlopen("libc.so.6", {
++    clock_gettime: { args: ["i32", "ptr"], returns: "i32" },
++  });
++  const clockMonotonic = 1;
++  const time = new BigInt64Array(2);
++  return () => {
++    // Switching clock origins after a failed read would invalidate outstanding grants.
++    if (libc.symbols.clock_gettime(clockMonotonic, time) !== 0) {
++      throw new Error("Cannot read CLOCK_MONOTONIC for worker deadlines");
++    }
++    return time[0]! * 1_000_000_000n + time[1]!;
++  };
++}
++
++// The published standalone archive targets Linux x64 with glibc.
++const readLinuxNs =
++  !threadsShareHostClock && process.platform === "linux" && process.arch === "x64"
++    ? linuxMonotonicReader()
++    : undefined;
++
++// Preserve the upstream fallback on other Bun targets.
+ const readWallMs = Date.now;
+ let wallMs = 0;
+ let tick = 0n;
+ 
++// Only compare samples in the same thread. Even when stock Bun starts a
++// separate clock in each worker, its local elapsed time survives wall jumps.
++export function readLocalElapsedNs(): bigint {
++  return hostClock.bigint();
++}
++
+ export function readProcessClockNs(): bigint {
+   if (threadsShareHostClock) {
+-    return hostClock.bigint();
++    return readLocalElapsedNs();
++  }
++  if (readLinuxNs) {
++    return readLinuxNs();
+   }
+   const now = readWallMs();
+   tick = now === wallMs ? tick + 1n : 0n;
+@@ -33,6 +77,9 @@ const MAX_CLOCK_DRIFT_MS = 2;
+ let offsetMs = 0;
+ 
+ export function readProcessTimeMs(): number {
++  if (readLinuxNs) {
++    return Number(readLinuxNs()) / 1_000_000;
++  }
+   const threadMs = performance.now();
+   if (threadsShareHostClock) {
+     return threadMs;
+diff --git a/src/config/sessions/session-accessor.sqlite-reclamation-commit.test.ts b/src/config/sessions/session-accessor.sqlite-reclamation-commit.test.ts
+index 4083fc00172309c93dfe97c703600bde1d793ed6..03b0d6d968188b1b3d16e8ffaee3c6ec9fe31a2a 100644
+--- a/src/config/sessions/session-accessor.sqlite-reclamation-commit.test.ts
++++ b/src/config/sessions/session-accessor.sqlite-reclamation-commit.test.ts
+@@ -6,6 +6,7 @@ import { Worker } from "node:worker_threads";
+ import { afterEach, expect, test, vi } from "vitest";
+ import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+ import { openNodeSqliteDatabase } from "../../infra/node-sqlite.js";
++import * as clock from "../../infra/process-clock.js";
+ import { createDeferredCore } from "../../shared/deferred.js";
+ import {
+   runOpenClawAgentWorkerWrite,
+@@ -76,7 +77,7 @@ function createCommitFixture(options: CommitOptions = {}) {
+               Atomics.store(
+                 new BigInt64Array(gate, 8, 1),
+                 0,
+-                process.hrtime.bigint() + BigInt(options.commitBudgetMs) * 1_000_000n,
++                clock.readProcessClockNs() + BigInt(options.commitBudgetMs) * 1_000_000n,
+               );
+             }
+             if (options.revokeBeforeDecision) {
+@@ -86,7 +87,7 @@ function createCommitFixture(options: CommitOptions = {}) {
+               Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, options.decisionDelayMs);
+             }
+             if (options.expireBeforeDecision) {
+-              Atomics.store(new BigInt64Array(gate, 8, 1), 0, process.hrtime.bigint() - 1n);
++              Atomics.store(new BigInt64Array(gate, 8, 1), 0, clock.readProcessClockNs() - 1n);
+             }
+             gateStateBeforeDecision = Atomics.load(new Int32Array(gate), 0);
+             authorize();
+@@ -198,7 +199,7 @@ test("does not authorize a cancelled request within the decision budget", async
+ });
+ 
+ test("keeps an absolute request cap through queued preparation and bounds the worker wait", () => {
+-  const deadline = process.hrtime.bigint() + 80_000_000n;
++  const deadline = clock.readProcessClockNs() + 80_000_000n;
+   const gate = createSqliteReclamationCommitGate(deadline);
+   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+   const wait = vi.spyOn(Atomics, "wait").mockReturnValue("timed-out");
+@@ -213,7 +214,7 @@ test("keeps an absolute request cap through queued preparation and bounds the wo
+ });
+ 
+ test("refuses an already expired cap without requesting or waiting for authority", () => {
+-  const gate = createSqliteReclamationCommitGate(process.hrtime.bigint() - 1n);
++  const gate = createSqliteReclamationCommitGate(clock.readProcessClockNs() - 1n);
+   const request = vi.fn();
+   const wait = vi.spyOn(Atomics, "wait");
+   try {
+@@ -227,16 +228,41 @@ test("refuses an already expired cap without requesting or waiting for authority
+ 
+ test("bounds an uncapped commit decision by one five-second shared monotonic deadline", () => {
+   const gate = createSqliteReclamationCommitGate();
+-  const before = process.hrtime.bigint();
++  const before = clock.readProcessClockNs();
+   const wait = vi.spyOn(Atomics, "wait").mockReturnValue("timed-out");
+   try {
+     expect(() => waitForSqliteReclamationCommit(gate, () => {})).toThrow("not authorized");
+     const deadline = Atomics.load(new BigInt64Array(gate, 8, 1), 0);
+     expect(deadline).toBeGreaterThan(before);
+-    expect(deadline - process.hrtime.bigint()).toBeLessThanOrEqual(5_000_000_000n);
++    expect(deadline - clock.readProcessClockNs()).toBeLessThanOrEqual(5_000_000_000n);
+     expect(wait.mock.calls[0]?.[3]).toBeGreaterThan(0);
+     expect(wait.mock.calls[0]?.[3]).toBeLessThanOrEqual(5_000);
+   } finally {
+     wait.mockRestore();
+   }
+ });
++
++test("revokes the requested gate when the next clock read fails", async () => {
++  const gate = createSqliteReclamationCommitGate();
++  const spy = vi.spyOn(clock, "readProcessClockNs");
++  try {
++    await withSqliteReclamationAuthorization(
++      gate,
++      "proof.sqlite",
++      () => {},
++      async (authorize) => {
++        expect(() =>
++          waitForSqliteReclamationCommit(gate, () => {
++            spy.mockImplementationOnce(() => {
++              throw new Error("clock unavailable");
++            });
++          }),
++        ).toThrow("clock unavailable");
++        expect(authorize).toThrow("checkpoint expired");
++        expect(Atomics.load(new Int32Array(gate), 0)).toBe(2);
++      },
++    );
++  } finally {
++    spy.mockRestore();
++  }
++});
+diff --git a/src/config/sessions/session-accessor.sqlite-reclamation-commit.ts b/src/config/sessions/session-accessor.sqlite-reclamation-commit.ts
+index 4eeedc59e63181c0674130e868f6e9769b84f163..2a276878adeb51c98652b5b0faf5fedf718d2e92 100644
+--- a/src/config/sessions/session-accessor.sqlite-reclamation-commit.ts
++++ b/src/config/sessions/session-accessor.sqlite-reclamation-commit.ts
+@@ -113,13 +113,19 @@ export function waitForSqliteReclamationCommit(
+   if (Atomics.compareExchange(shared, 0, WAITING, REQUESTED) !== WAITING) {
+     throw new SqliteReclamationRequestRefusedError("SQLite session reclamation commit was revoked");
+   }
+-  request();
+-  Atomics.wait(
+-    shared,
+-    0,
+-    REQUESTED,
+-    Math.max(0, Number(deadline - readProcessClockNs()) / 1_000_000),
+-  );
++  try {
++    request();
++    Atomics.wait(
++      shared,
++      0,
++      REQUESTED,
++      Math.max(0, Number(deadline - readProcessClockNs()) / 1_000_000),
++    );
++  } catch (error) {
++    // A delayed owner must not authorize a worker that has already left.
++    rejectCommit(shared);
++    throw error;
++  }
+   if (Atomics.load(shared, 0) !== COMMITTING) {
+     rejectCommit(shared);
+     throw new SqliteReclamationRequestRefusedError(
+diff --git a/src/config/sessions/session-accessor.sqlite-worker-request.lifetime.test.ts b/src/config/sessions/session-accessor.sqlite-worker-request.lifetime.test.ts
+index 2842b8a55b93949c275330c42c4918c3b68e0cec..a479edaa1d2c40d2cd9c022fb96cf4800a5c13fb 100644
+--- a/src/config/sessions/session-accessor.sqlite-worker-request.lifetime.test.ts
++++ b/src/config/sessions/session-accessor.sqlite-worker-request.lifetime.test.ts
+@@ -1,4 +1,5 @@
+ import { afterEach, expect, it, vi } from "vitest";
++import * as clock from "../../infra/process-clock.js";
+ import { createDeferredCore } from "../../shared/deferred.js";
+ import { waitForSqliteReclamationCommit } from "./session-accessor.sqlite-reclamation-commit.js";
+ import {
+@@ -129,7 +130,7 @@ it.each(["agent", "state", "caller"] as const)(
+     const entered = createDeferredCore<Request>();
+     const release = createDeferredCore();
+     const caller = new AbortController();
+-    const deadline = process.hrtime.bigint() + 1_000_000_000n;
++    const deadline = clock.readProcessClockNs() + 1_000_000_000n;
+     const callerReason = new Error("caller cancelled the mutation");
+     const operation = withSqliteMutationWorkerLifetime(
+       { agentId: "main", path: "/synthetic/agent.sqlite", env: {}, commitDeadlineNs: deadline },
+diff --git a/src/gateway/github-publication-source.ts b/src/gateway/github-publication-source.ts
+index e498221c21aa02da02fb81bba7aa18fa8d5f6724..7f7fef8839f9573fc9c207299e0f957afb7927c2 100644
+--- a/src/gateway/github-publication-source.ts
++++ b/src/gateway/github-publication-source.ts
+@@ -5,7 +5,7 @@ import {
+   type CapturedSessionActorStorageOwner,
+ } from "../config/sessions/session-actor-storage-binding.js";
+ import { getPostgresPhysicalFactsForPath } from "../infra/database-engine/physical-facts.js";
+-import { readProcessClockNs } from "../infra/process-clock.js";
++import { readLocalElapsedNs } from "../infra/process-clock.js";
+ import {
+   createSqliteSourceFenceAdmission,
+   type SqliteSourceFenceOwner,
+@@ -116,7 +116,7 @@ export function bindGitHubPublicationSource(
+         },
+         sources: [binding.source],
+         signal: binding.signal,
+-        deadlineNs: readProcessClockNs() + 120_000_000_000n,
++        deadlineNs: readLocalElapsedNs() + 120_000_000_000n,
+       })(operation);
+     }) satisfies SqliteWorkerAdmissionFactory,
+   };
+diff --git a/src/infra/sqlite-source-fence-admission.ts b/src/infra/sqlite-source-fence-admission.ts
+index 8c7370c2cf366708a76c81de3aa0b5910860953b..1a8a0ca6b0b2826654515cadef759f87c708a900 100644
+--- a/src/infra/sqlite-source-fence-admission.ts
++++ b/src/infra/sqlite-source-fence-admission.ts
+@@ -1,4 +1,4 @@
+-import { readProcessClockNs } from "./process-clock.js";
++import { readLocalElapsedNs } from "./process-clock.js";
+ import {
+   SOURCE_FENCE_ACCEPTED,
+   SOURCE_FENCE_READY,
+@@ -59,7 +59,7 @@ export function createSqliteSourceFenceAdmission(options: {
+       }
+       if (
+         Atomics.load(decision, 0) === SOURCE_FENCE_REVOKED ||
+-        readProcessClockNs() >= options.deadlineNs
++        readLocalElapsedNs() >= options.deadlineNs
+       ) {
+         throw new SqliteWorkerError("SQLite source fence authority expired", "closed");
+       }
+@@ -104,7 +104,7 @@ export function createSqliteSourceFenceAdmission(options: {
+         Atomics.store(
+           new BigInt64Array(attachment.remainingNs),
+           0,
+-          options.deadlineNs - readProcessClockNs(),
++          options.deadlineNs - readLocalElapsedNs(),
+         );
+         if (
+           !grant(() => {
+diff --git a/src/infra/sqlite-source-fence.bun.test-support.ts b/src/infra/sqlite-source-fence.bun.test-support.ts
+index 2484237ae560f51d6a208e3a48ac2a8ffeb2a7fa..f5d06c30bca8125aab97aba97c2d6cd19bdb291f 100644
+--- a/src/infra/sqlite-source-fence.bun.test-support.ts
++++ b/src/infra/sqlite-source-fence.bun.test-support.ts
+@@ -4,7 +4,7 @@ import path from "node:path";
+ import { setTimeout as sleep } from "node:timers/promises";
+ import { setEnvironmentData } from "node:worker_threads";
+ import { openNodeSqliteDatabase } from "./node-sqlite.js";
+-import { readProcessClockNs } from "./process-clock.js";
++import { readLocalElapsedNs } from "./process-clock.js";
+ import { createSqliteSourceFenceAdmission } from "./sqlite-source-fence-admission.js";
+ import {
+   FENCE_FIXTURE_ENV,
+@@ -59,7 +59,7 @@ try {
+     destination: owner(destination.identity),
+     sources: [owner(source.identity)],
+     signal: controller.signal,
+-    deadlineNs: readProcessClockNs() + 200_000_000n,
++    deadlineNs: readLocalElapsedNs() + 200_000_000n,
+   });
+   const operation = broker.runOperation(
+     store,
+diff --git a/src/infra/sqlite-source-fence.test.ts b/src/infra/sqlite-source-fence.test.ts
+index 8926b7e49822d0fbdb2af639158678864ac0d274..7f165cda65ff4874ed635d88eff2db5837f50089 100644
+--- a/src/infra/sqlite-source-fence.test.ts
++++ b/src/infra/sqlite-source-fence.test.ts
+@@ -8,7 +8,7 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+ import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+ import { waitForGate } from "../agents/entered-gate.test-support.js";
+ import { openNodeSqliteDatabase } from "./node-sqlite.js";
+-import { readProcessClockNs } from "./process-clock.js";
++import { readLocalElapsedNs } from "./process-clock.js";
+ import {
+   createSqliteSourceFenceAdmission,
+   type SqliteSourceFenceOwner,
+@@ -180,7 +180,7 @@ function persist(
+     destination: destination.value,
+     sources: [source.value, ...(command.alias ? [source.value] : [])],
+     signal: controller.signal,
+-    deadlineNs: options.deadlineNs ?? readProcessClockNs() + 30_000_000_000n,
++    deadlineNs: options.deadlineNs ?? readLocalElapsedNs() + 30_000_000_000n,
+   });
+   const result = fixture.broker.runOperation(
+     fixture.store,
+diff --git a/src/infra/sqlite-source-fence.ts b/src/infra/sqlite-source-fence.ts
+index 1a680616d20cdcd3810967a87374de027d40fda5..55b24258d2539e64e2ed3c5a544cc0310f973a2e 100644
+--- a/src/infra/sqlite-source-fence.ts
++++ b/src/infra/sqlite-source-fence.ts
+@@ -5,7 +5,7 @@ import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+ import { getPostgresPhysicalFacts } from "./database-engine/physical-facts.js";
+ import { tryReservePostgresTransactionSync } from "./postgres-sync/transaction.js";
+-import { readProcessClockNs } from "./process-clock.js";
++import { readLocalElapsedNs } from "./process-clock.js";
+ import {
+   isPostgresSqlConnection,
+   sqlPublicationAnchor,
+@@ -190,7 +190,7 @@ export async function runSqliteSourceFence<T>(
+   };
+   const decision = new Int32Array(grant.decision);
+   const assertReady = () => {
+-    if (Atomics.load(decision, 0) !== SOURCE_FENCE_READY || readProcessClockNs() >= deadlineNs) {
++    if (Atomics.load(decision, 0) !== SOURCE_FENCE_READY || readLocalElapsedNs() >= deadlineNs) {
+       throw new SqliteWorkerError("SQLite source fence authority expired", "closed");
+     }
+     for (const { database } of captured) {
+@@ -203,7 +203,7 @@ export async function runSqliteSourceFence<T>(
+   inOperation(() =>
+     requestSqliteWorkerOperationAdmission({ stage: "prepare", facts: "sqlite-source-fence" }),
+   );
+-  const deadlineNs = readProcessClockNs() + Atomics.load(new BigInt64Array(grant.remainingNs), 0);
++  const deadlineNs = readLocalElapsedNs() + Atomics.load(new BigInt64Array(grant.remainingNs), 0);
+   for (;;) {
+     let entered = false;
+     try {
+@@ -304,7 +304,7 @@ export async function runSqliteSourceFence<T>(
+         throw error;
+       }
+       assertReady();
+-      const remainingMs = Number(deadlineNs - readProcessClockNs()) / 1_000_000;
++      const remainingMs = Number(deadlineNs - readLocalElapsedNs()) / 1_000_000;
+       await sleep(Math.min(25, Math.max(0, remainingMs)));
+     }
+   }
+diff --git a/src/infra/sqlite-worker-contract.ts b/src/infra/sqlite-worker-contract.ts
+index 2e919de9bc7f90bbddfa3be668c0b1b601ac04ba..8ae6a050f2867b9614052e30e62368c8e72a201d 100644
+--- a/src/infra/sqlite-worker-contract.ts
++++ b/src/infra/sqlite-worker-contract.ts
+@@ -8,7 +8,7 @@ import type {
+ } from "./diagnostic-process-types.js";
+ import type { PostgresTrace } from "./diagnostic-trace-propagation.js";
+ import type { PostgresPoolEndpoints } from "./postgres-sync/pool-state.js";
+-import { readProcessClockNs } from "./process-clock.js";
++import { readLocalElapsedNs } from "./process-clock.js";
+ import type {
+   prepareSqliteDatabaseAdmissionAsync,
+   SqliteDatabaseAdmissions,
+@@ -237,10 +237,10 @@ export function readSqliteWorkerAdmissionDecision(message: unknown):
+   const decision = new Int32Array(message.decision);
+   const deadlineNs =
+     typeof message.deadlineMs === "number" && Number.isFinite(message.deadlineMs)
+-      ? readProcessClockNs() + BigInt(Math.max(0, Math.ceil(message.deadlineMs))) * 1_000_000n
++      ? readLocalElapsedNs() + BigInt(Math.max(0, Math.ceil(message.deadlineMs))) * 1_000_000n
+       : undefined;
+   const expired = () => {
+-    if (deadlineNs !== undefined && readProcessClockNs() >= deadlineNs) {
++    if (deadlineNs !== undefined && readLocalElapsedNs() >= deadlineNs) {
+       if (Atomics.compareExchange(decision, 0, REQUESTED, TIMED_OUT) === REQUESTED) {
+         Atomics.notify(decision, 0);
+       }
+diff --git a/src/infra/sqlite-worker-database-admission-relay.ts b/src/infra/sqlite-worker-database-admission-relay.ts
+index b3f1d55216171f19606110d74c5bf877fb9624f9..e0ed4e3707e6cae1a26f25868ccb43216269d979 100644
+--- a/src/infra/sqlite-worker-database-admission-relay.ts
++++ b/src/infra/sqlite-worker-database-admission-relay.ts
+@@ -3,7 +3,7 @@ import { MessageChannel, receiveMessageOnPort, MessagePort } from "node:worker_t
+ import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+ import { StateDatabaseAdmissionPendingError } from "./gateway-state-owner-errors.js";
+-import { readProcessClockNs } from "./process-clock.js";
++import { readLocalElapsedNs } from "./process-clock.js";
+ import { currentHostedWorkerEndpoint } from "./shared-worker-host-endpoint.js";
+ import { captureSqliteDatabaseAdmissions } from "./sqlite-database-admission-context.js";
+ import {
+@@ -112,10 +112,10 @@ export function exchangeDatabaseAdmissions(
+     deadlineAtMs === undefined
+       ? ADMISSION_PEER_SAFETY_TIMEOUT_MS
+       : Math.max(0, deadlineAtMs - Date.now());
+-  const deadlineNs = readProcessClockNs() + BigInt(Math.ceil(timeoutMs)) * 1_000_000n;
++  const deadlineNs = readLocalElapsedNs() + BigInt(Math.ceil(timeoutMs)) * 1_000_000n;
+   const remaining = () => {
+     assertSqliteDatabaseAdmissionWaitActive();
+-    const remainingMs = Number(deadlineNs - readProcessClockNs()) / 1e6;
++    const remainingMs = Number(deadlineNs - readLocalElapsedNs()) / 1e6;
+     if (remainingMs <= 0) {
+       throw new SqliteDatabaseAdmissionTimeoutError();
+     }
+diff --git a/src/infra/sqlite-worker-operation-admission.timeout.test.ts b/src/infra/sqlite-worker-operation-admission.timeout.test.ts
+index dc7433080e2fa26f1c84fa387972e3b5ead8423d..7cde52dd7832a7789e7d6ca84a98d7a1b5d1814d 100644
+--- a/src/infra/sqlite-worker-operation-admission.timeout.test.ts
++++ b/src/infra/sqlite-worker-operation-admission.timeout.test.ts
+@@ -2,6 +2,7 @@ import path from "node:path";
+ import { DatabaseSync } from "node:sqlite";
+ import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+ import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
++import * as clock from "./process-clock.js";
+ import { withSqlitePostCommitPublications } from "./sqlite-post-commit.js";
+ import { runSqliteImmediateTransactionSync } from "./sqlite-transaction.js";
+ import {
+@@ -214,3 +215,18 @@ it.each(["fake timers", "thread origin"] as const)(
+     }
+   },
+ );
++
++it("withdraws a posted request on a clock failure before a delayed grant", () => {
++  const { admission, admit, request } = admissionFixture();
++  const post = vi.spyOn(admission.port, "postMessage");
++  vi.spyOn(clock, "readLocalElapsedNs")
++    .mockReturnValueOnce(1n)
++    .mockImplementationOnce(() => {
++      throw new Error("clock unavailable");
++    });
++  expect(() => request("commit")).toThrow("clock unavailable");
++  expect(post).toHaveBeenCalledOnce();
++  admission.service();
++  expect(admit).not.toHaveBeenCalled();
++  expect(admission.failure).toBeUndefined();
++});
+diff --git a/src/infra/sqlite-writer-admission-client.ts b/src/infra/sqlite-writer-admission-client.ts
+index ecd414f7da8481389009da4eb81e4871ce9f718e..42b741bcad45189aa23a704fd3c194d672d28a35 100644
+--- a/src/infra/sqlite-writer-admission-client.ts
++++ b/src/infra/sqlite-writer-admission-client.ts
+@@ -2,7 +2,7 @@ import { MessagePort, type Transferable } from "node:worker_threads";
+ import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import { readAgentDatabaseExecutionAuthority } from "../state/openclaw-agent-execution-authority.js";
+ import { StateDatabaseAdmissionPendingError } from "./gateway-state-owner-errors.js";
+-import { readProcessClockNs } from "./process-clock.js";
++import { readLocalElapsedNs } from "./process-clock.js";
+ import { currentSqliteOperationTiming } from "./sqlite-reader-lifecycle.js";
+ import {
+   SqliteWorkerAdmissionTimeoutError,
+@@ -75,7 +75,7 @@ export function requestSqliteWorkerOperationAdmission(
+   const deadlineNs =
+     request.deadlineMs === undefined
+       ? undefined
+-      : readProcessClockNs() + BigInt(request.deadlineMs) * 1_000_000n;
++      : readLocalElapsedNs() + BigInt(request.deadlineMs) * 1_000_000n;
+   scope.port.postMessage(
+     {
+       ...request,
+@@ -84,14 +84,20 @@ export function requestSqliteWorkerOperationAdmission(
+     },
+     transferList,
+   );
+-  while (Atomics.load(decision, 0) === REQUESTED) {
+-    const remainingMs =
+-      deadlineNs === undefined ? undefined : Number(deadlineNs - readProcessClockNs()) / 1e6;
+-    if (remainingMs !== undefined && remainingMs <= 0) {
+-      Atomics.compareExchange(decision, 0, REQUESTED, TIMED_OUT);
+-    } else {
+-      Atomics.wait(decision, 0, REQUESTED, remainingMs);
++  try {
++    while (Atomics.load(decision, 0) === REQUESTED) {
++      const remainingMs =
++        deadlineNs === undefined ? undefined : Number(deadlineNs - readLocalElapsedNs()) / 1e6;
++      if (remainingMs !== undefined && remainingMs <= 0) {
++        Atomics.compareExchange(decision, 0, REQUESTED, TIMED_OUT);
++      } else {
++        Atomics.wait(decision, 0, REQUESTED, remainingMs);
++      }
+     }
++  } catch (error) {
++    // Withdraw only an outstanding request. Never overwrite a host decision.
++    Atomics.compareExchange(decision, 0, REQUESTED, TIMED_OUT);
++    throw error;
+   }
+   const timing = currentSqliteOperationTiming();
+   if (timing) {
