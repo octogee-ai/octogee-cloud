@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -93,6 +94,39 @@ func TestPostgresProjectBirthRejectsRetainedStoreAndSurvivesRestart(t *testing.T
 		}
 		return l.stageProjectBirth(ctx, runtimerestore.AgentStorePath(root, agent), agent, "current", current)
 	}
+	for _, interrupted := range []string{"empty", "unsealed"} {
+		t.Run(interrupted, func(t *testing.T) {
+			other := t.TempDir()
+			dest := runtimerestore.AgentStorePath(other, agent)
+			private := filepath.Join(filepath.Dir(dest), fmt.Sprintf(".octogee-birth-%x", sha256.Sum256([]byte("current"))))
+			must(os.MkdirAll(private, 0700))
+			if interrupted == "unsealed" {
+				candidate := filepath.Join(private, filepath.Base(dest))
+				write(candidate, old)
+				if err := stage(other, ctx.Err); err == nil || !untouchedProjectStore(dest) {
+					t.Fatal("unsealed candidate silently ignored or published")
+				}
+				if _, err := os.Stat(candidate); err != nil {
+					t.Fatal("lost evidence", err)
+				}
+				return
+			}
+			lock, err := os.Open(private)
+			must(err)
+			defer lock.Close()
+			must(unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+			if err := stage(other, ctx.Err); err == nil || !untouchedProjectStore(dest) {
+				t.Error("active initializer was not protected")
+			}
+			must(lock.Close())
+			must(stage(other, ctx.Err))
+			if untouchedProjectStore(dest) {
+				t.Fatal("empty interrupted directory blocked restart")
+			}
+			check(other, fresh, "current")
+		})
+	}
+	starts = 0
 	// A failed generation recheck leaves a sealed result for the next process.
 	if err := stage(root, func() error { return staleSource }); !errors.Is(err, staleSource) || !untouchedProjectStore(path) {
 		t.Fatal("publication after owner drift")

@@ -281,6 +281,11 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	remove()
 	must(db.Workspaces.ReserveProject(ctx, project))
 	// This incarnation is deleted before the gateway's first report arrives.
+	unanchored, err := db.Workspaces.ListProjects(ctx, "alice")
+	must(err)
+	if len(unanchored) != 1 || unanchored[0].StoreGeneration == "" {
+		t.Fatal("missing generation before unanchored removal")
+	}
 	remove()
 	must(db.Workspaces.ReserveProject(ctx, project))
 	const delayed = "44444444-aaaa-bbbb-cccc-dddddddddddd"
@@ -288,7 +293,10 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	if stored() {
 		t.Fatal("legacy report bound an unproven project")
 	}
-	report(delayed, 409, "stale")
+	report(delayed, 409, unanchored[0].StoreGeneration)
+	if stored() {
+		t.Fatal("prior generation bound a store after unanchored deletion")
+	}
 	projects, err := db.Workspaces.ListProjects(ctx, "alice")
 	must(err)
 	if len(projects) != 1 || projects[0].StoreGeneration == "" {

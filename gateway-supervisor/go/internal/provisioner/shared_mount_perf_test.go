@@ -194,6 +194,15 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 		{ProjectID: "p2", Enabled: true, Token: &token, StoreGeneration: "fresh"},
 	}}
 
+	initialize := l.birthInit
+	l.birthInit = func(context.Context, string, string) error { return context.DeadlineExceeded }
+	t.Run("bootstrap-failure", func(t *testing.T) {
+		partial, err := l.projectMountSnapshot(t.Context(), snap, true)
+		if err != nil || !partial.ProjectAgents[0].Active() || partial.ProjectAgents[1].Active() || !snap.ProjectAgents[1].Active() {
+			t.Fatalf("local bootstrap failure affected healthy project or mutated snapshot: %v", err)
+		}
+	})
+	l.birthInit = initialize
 	admitted, err := l.projectMountSnapshot(t.Context(), snap, true)
 	if err != nil || !admitted.ProjectAgents[1].Active() {
 		t.Fatal("fresh project unavailable")

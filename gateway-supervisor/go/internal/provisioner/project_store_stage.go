@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,9 +19,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var errUnsealedProject = errors.New("interrupted project store requires independent recovery")
+
 // Only the agent database may use the deployment's PostgreSQL connection.
 // Private state also prevents agents add from dispatching to the serving daemon.
-func (l *LifecycleService) initializeProjectStore(ctx context.Context, dir, id string) error {
+func (l *LifecycleService) initializeProjectStore(ctx context.Context, dir, id string, lock *os.File) error {
 	dsn := l.LookupEnv("OPENCLAW_AGENT_STORE_DSN")
 	if dsn == "" {
 		return errRefuseStage
@@ -43,6 +46,8 @@ func (l *LifecycleService) initializeProjectStore(ctx context.Context, dir, id s
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "agents", "add", id, "--non-interactive", "--agent-dir", dir, "--workspace", filepath.Join(private, "workspace"), "--json")
 	cmd.Dir = private
+	// Keep the directory locked if the supervisor exits before the CLI.
+	cmd.ExtraFiles = []*os.File{lock}
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + private, "OPENCLAW_HOME=" + private, "OPENCLAW_CONFIG_PATH=" + config, "OPENCLAW_STATE_DIR=" + private, "OPENCLAW_AGENT_STORE_DSN=" + dsn, "OPENCLAW_NO_RESPAWN=1"}
 	return cmd.Run()
 }
@@ -70,20 +75,44 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	}
 	stage := filepath.Join(parent, fmt.Sprintf(".octogee-birth-%x", sha256.Sum256([]byte(generation))))
 	path := filepath.Join(stage, filepath.Base(store))
-	err := os.Mkdir(stage, 0700)
-	fresh := err == nil
-	if !fresh && !errors.Is(err, os.ErrExist) {
+	if err := os.Mkdir(stage, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	if err := runtimerestore.AssertUserStorePath(parent, path); err != nil {
 		return err
+	}
+	lock, err := os.OpenFile(stage, os.O_RDONLY|syscall.O_NOFOLLOW|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return err
+	}
+	info, err := lock.Stat()
+	if err != nil || info.Mode().Perm() != 0700 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return errRefuseStage
+	}
+	liveDir, err := os.Lstat(stage)
+	if err != nil || !os.SameFile(info, liveDir) || !untouchedProjectStore(store) {
+		return errRefuseStage
+	}
+	// Only an empty, exclusively locked directory is safe to reinitialize.
+	// Never mint a new identity over a partial database or its sidecars.
+	files, err := lock.ReadDir(2)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	fresh := len(files) == 0
+	if !fresh && (len(files) != 1 || files[0].Name() != filepath.Base(store)) {
+		return errUnsealedProject
 	}
 	var initErr error
 	if fresh {
 		// Remove an empty directory on an early failure. Never recursively
 		// erase an interrupted store or copy it over a concurrent writer.
 		defer unix.Rmdir(stage)
-		if err := unix.Setxattr(stage, birthAttr, []byte{1}, unix.XATTR_CREATE); err != nil {
+		if err := unix.Fsetxattr(int(lock.Fd()), birthAttr, []byte{1}, 0); err != nil {
 			if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
 				if l.Log != nil {
 					l.Log("[native-mount] project birth attribute unavailable; new project store cannot be registered")
@@ -92,11 +121,11 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 			}
 			return err
 		}
-		initialize := l.birthInit
-		if initialize == nil {
-			initialize = l.initializeProjectStore
+		if l.birthInit == nil {
+			initErr = l.initializeProjectStore(ctx, stage, id, lock)
+		} else {
+			initErr = l.birthInit(ctx, stage, id)
 		}
-		initErr = initialize(ctx, stage, id)
 		if initErr != nil {
 			// The CLI can fail after SQLite commits the anchor. Keep a sealed
 			// candidate for re-verification, but never publish on a failed call.
@@ -110,7 +139,7 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	}
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if !fresh && errors.Is(err, os.ErrNotExist) {
-		return nil
+		return errUnsealedProject
 	}
 	if err != nil {
 		return err
@@ -123,8 +152,11 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	var tag []byte
 	if !fresh {
 		tag, err = l.readBirthReceipt(file)
-		if err != nil || tag == nil {
+		if err != nil {
 			return err
+		}
+		if tag == nil {
+			return errUnsealedProject
 		}
 	}
 	if st.Size() == 0 {
@@ -152,7 +184,7 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 			return err
 		}
 	} else if !hmac.Equal(tag, bound) {
-		return nil
+		return errUnsealedProject
 	}
 	// Both fresh and resumed candidates must match the engine's canonical
 	// PostgreSQL owner before publication. A transient read can now retry.

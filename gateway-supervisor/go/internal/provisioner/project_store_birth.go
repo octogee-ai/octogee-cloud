@@ -172,8 +172,27 @@ func (l *LifecycleService) projectRoster(ctx context.Context, snap *BrokerUserSn
 		if index := slices.IndexFunc(anchors, func(a fleetbroker.AgentAnchor) bool { return a.AgentID == id }); index >= 0 {
 			recorded = &anchors[index]
 		} else if prepare {
-			if err := l.stageProjectBirth(ctx, path, id, generation, func() error { return l.projectGenerationCurrent(ctx, snap, id, registered) }); err != nil {
-				return err
+			var drift error
+			err := l.stageProjectBirth(ctx, path, id, generation, func() error {
+				drift = l.projectGenerationCurrent(ctx, snap, id, registered)
+				return drift
+			})
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if drift != nil {
+				return drift
+			}
+			if err != nil {
+				out.ProjectAgents[i].Enabled = false
+				if l.Log != nil {
+					if errors.Is(err, errUnsealedProject) {
+						l.Log("[native-mount] interrupted project store needs operator recovery for " + id)
+					} else {
+						l.Log("[native-mount] project store initialization failed for " + id)
+					}
+				}
+				return nil
 			}
 		}
 		allowed, err := l.projectFileMatches(ctx, id, path, generation, recorded, prepare)
