@@ -21,11 +21,11 @@ import (
 // sharedPairFake holds the agents each gateway has registered. Like the real
 // gateway, it refuses an unmount that does not name every agent of the tenant.
 type sharedPairFake struct {
-	source, target             []string
-	heldExport, otherCustomers []string
-	jobs, scratch              []any
-	unmounted                  [][]string
-	editExport                 func(snapshot map[string]any)
+	source, target                       []string
+	heldExport, otherCustomers, incoming []string
+	jobs, scratch                        []any
+	unmounted                            [][]string
+	editExport                           func(snapshot map[string]any)
 
 	loseUnmountReply bool
 	onUnmount        func()
@@ -107,7 +107,7 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 			if len(p.source) > 0 {
 				customers = append(customers, f.slug)
 			}
-			out = map[string]any{"gatewayId": f.from, "podUid": f.pods[0].UID, "startedAt": 1, "customers": customers, "migratingIn": []string{}, "status": "ready"}
+			out = map[string]any{"gatewayId": f.from, "podUid": f.pods[0].UID, "startedAt": 1, "customers": customers, "migratingIn": append([]string{}, p.incoming...), "status": "ready"}
 		case "resume-restore":
 			p.restore(t, f, check)
 			out["restored"] = true
@@ -567,11 +567,54 @@ func TestPostgresSharedMoveLegacyUnmountReplay(t *testing.T) {
 				p.refusedUnmount(t, f)
 				return
 			}
+			// The original request is frozen even if a project appears after
+			// detachment. Its agent cannot enroll until the move completes.
+			f.addProjectRow(t, "new")
+			if err := f.db.Users.RegisterAgents(ctx, f.uid, []string{projectCoachID(f.slug, "new")}); !errors.Is(err, platformstate.ErrUserMoving) {
+				t.Fatalf("agent enrollment after detachment: %v", err)
+			}
 			if err := f.d.durableRebuildStep(ctx, f.mustOp(t)); err != nil {
 				t.Fatal(err)
 			}
 			if f.mustOp(t).Output["phase"] != "excluded" || !slices.EqualFunc(p.unmounted, [][]string{held}, slices.Equal) {
 				t.Fatalf("lost unmount not confirmed: %v", p.unmounted)
+			}
+		})
+	}
+}
+
+func TestPostgresSharedMoveRefusesOverlappingOwner(t *testing.T) {
+	t.Parallel()
+	const owner = "resil-proj-gone"
+	for _, when := range []string{"checkpoint", "legacy", "legacy incoming", "before exclusion", "before unmount"} {
+		t.Run(when, func(t *testing.T) {
+			f := newAutoSharedFixture(t, "quiescing")
+			p := &sharedPairFake{source: []string{f.agent, goneCoach}, jobs: []any{}, scratch: []any{}}
+			p.attach(t, f)
+			if when == "checkpoint" {
+				p.otherCustomers = []string{owner}
+				p.refused(t, f, "agent "+goneCoach+" overlaps another tenant")
+				return
+			}
+			f.advance(t, "saved", "prepared")
+			if when == "before exclusion" {
+				p.incoming = []string{owner}
+				p.refused(t, f, "agent "+goneCoach+" overlaps another tenant")
+				return
+			}
+			f.advance(t, "excluding")
+			if when != "before unmount" {
+				f.editTransfer(t, func(export map[string]any) { delete(export, "departedAgentIdsHash") })
+			}
+			if when == "legacy incoming" {
+				p.incoming = []string{owner}
+			} else {
+				p.otherCustomers = []string{owner}
+			}
+			p.refusedUnmount(t, f)
+			tr, err := f.db.ScheduleTransfers.Get(t.Context(), f.uid, f.migID)
+			if err != nil || tr == nil || when != "before unmount" && tr.NativeExport["departedAgentIdsHash"] != nil {
+				t.Fatalf("bound ambiguous transfer: %v, %v", tr, err)
 			}
 		})
 	}

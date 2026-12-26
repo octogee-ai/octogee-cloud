@@ -107,8 +107,8 @@ func (r *rebuildRun) sharedAgents(ctx context.Context, tx *platformstate.Store) 
 // for one replay of an already detached source. Never persist it as a valid
 // fingerprint or admit such an ID for a new unmount.
 type legacyReplay struct {
-	revision string
-	departed []string
+	revision       string
+	departed, held []string
 }
 
 var legacyProjectID = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)+$`)
@@ -120,12 +120,18 @@ func (r *rebuildRun) bindLegacyDepartures(ctx context.Context) (*legacyReplay, e
 		return nil, errRebuildOwner
 	}
 	saved, recorded := r.op.SourceRuntimeRecovery["departedAgentIds"]
-	if _, bound := r.transfer.NativeExport["departedAgentIdsHash"]; !recorded || bound {
+	if !recorded {
 		return nil, nil
 	}
 	departed, ok := savedAgentIDs(saved, r.slug)
 	if !ok {
 		return nil, errRebuildOwner
+	}
+	if _, bound := r.transfer.NativeExport["departedAgentIdsHash"]; bound {
+		if r.phase == "prepared" {
+			return nil, r.checkProjectOwners(ctx, departed, false)
+		}
+		return nil, nil
 	}
 	revision := r.transfer.Revision
 	var replay *legacyReplay
@@ -137,7 +143,7 @@ func (r *rebuildRun) bindLegacyDepartures(ctx context.Context) (*legacyReplay, e
 		if r.phase != "excluding" || len(project) > 16 || !legacyProjectID.MatchString(project) || strings.Contains(project, "-proj-") || id != projectCoachID(r.slug, project) {
 			return nil, errRebuildOwner
 		}
-		replay = &legacyReplay{revision, departed}
+		replay = &legacyReplay{revision: revision, departed: departed}
 	}
 	out, err := r.call(ctx, true, "scheduler", map[string]any{"phase": "export", "retainNonportable": true})
 	if err != nil {
@@ -147,6 +153,9 @@ func (r *rebuildRun) bindLegacyDepartures(ctx context.Context) (*legacyReplay, e
 	listed, ok := savedAgentIDs(snap["agentIds"], r.slug)
 	if !ok || snap["operationId"] != r.mig || !reflect.DeepEqual(out["agentIds"], snap["agentIds"]) {
 		return nil, errRebuildOwner
+	}
+	if err := r.checkProjectOwners(ctx, listed, replay != nil); err != nil {
+		return nil, err
 	}
 	slices.Sort(listed)
 	err = r.tx(ctx, func(tx *platformstate.Store) error {
@@ -166,7 +175,19 @@ func (r *rebuildRun) bindLegacyDepartures(ctx context.Context) (*legacyReplay, e
 			return errRebuildOwner
 		}
 		if replay != nil {
-			return nil
+			// The original request also covers registered archives absent
+			// from the scheduler export. Use the exact exclusion checkpoint.
+			frozen, ok := savedAgentIDs(nestedMap(r.op.SourceRuntimeRecovery, "sharedSourceExclusionStarted")["excludedAgentIds"], r.slug)
+			if !ok {
+				return errRebuildOwner
+			}
+			for _, id := range kept {
+				if !slices.Contains(frozen, id) {
+					return errRebuildOwner
+				}
+			}
+			replay.held, err = joinDepartures(frozen, departed)
+			return err
 		}
 		export["departedAgentIdsHash"] = helm.CanonicalFingerprint(departed)
 		return tx.ScheduleTransfers.Patch(ctx, r.uid, r.mig, map[string]any{"nativeExport": export}, revision)
@@ -257,7 +278,11 @@ func (r *rebuildRun) excludeShared(ctx context.Context, replay *legacyReplay) ([
 			if !ok || !r.automatic || r.phase != "excluding" || r.transfer == nil || r.transfer.Revision != replay.revision || !slices.Equal(saved, replay.departed) {
 				return errRebuildOwner
 			}
-			held, err = joinDepartures(agents, saved)
+			current, err := joinDepartures(agents, saved)
+			if err != nil || !slices.Equal(current, replay.held) {
+				return errRebuildOwner
+			}
+			held = replay.held
 		} else {
 			held, err = r.withDeparted(agents)
 		}
@@ -268,10 +293,8 @@ func (r *rebuildRun) excludeShared(ctx context.Context, replay *legacyReplay) ([
 	if err := r.observeSource(ctx); err != nil {
 		return nil, err
 	}
-	if replay != nil {
-		// The gateway checks the durable receipt against migration, pod and
-		// exact roster. Never send legacy IDs while a matching tenant is live.
-		if err := r.checkDetached(ctx, replay); err != nil {
+	if r.automatic && len(held) > len(agents) {
+		if err := r.checkProjectOwners(ctx, held, replay != nil); err != nil {
 			return nil, err
 		}
 	}
@@ -285,29 +308,32 @@ func (r *rebuildRun) excludeShared(ctx context.Context, replay *legacyReplay) ([
 	if err := r.observeSource(ctx); err != nil {
 		return nil, err
 	}
-	if err := r.checkDetached(ctx, nil); err != nil {
+	if err := r.checkProjectOwners(ctx, nil, true); err != nil {
 		return nil, err
 	}
 	return agents, nil
 }
 
-func (r *rebuildRun) checkDetached(ctx context.Context, replay *legacyReplay) error {
+// Even a valid project ID can equal a different workspace's primary coach.
+// Reject both mounted and incoming owners on the pinned source pod.
+func (r *rebuildRun) checkProjectOwners(ctx context.Context, ids []string, detached bool) error {
 	roster, err := r.d.surge.ErasureRoster(ctx, r.pod, r.from)
 	if err != nil {
 		return err
 	}
-	if slices.Contains(roster.Customers, r.slug) || slices.Contains(roster.MigratingIn, r.slug) {
-		if replay != nil {
-			return errRebuildOwner
-		}
-		return rebuildAck("source gateway still lists the tenant")
-	}
-	if replay != nil {
-		for _, owner := range slices.Concat(roster.Customers, roster.MigratingIn) {
-			for _, id := range replay.departed {
-				if migration.AgentForSlug(id, owner) {
-					return errRebuildOwner
+	for _, owner := range slices.Concat(roster.Customers, roster.MigratingIn) {
+		if owner == r.slug {
+			if detached {
+				if ids == nil {
+					return rebuildAck("source gateway still lists the tenant")
 				}
+				return errRebuildOwner
+			}
+			continue
+		}
+		for _, id := range ids {
+			if migration.AgentForSlug(id, owner) {
+				return fmt.Errorf("%w (agent %s overlaps another tenant)", errRebuildOwner, id)
 			}
 		}
 	}
