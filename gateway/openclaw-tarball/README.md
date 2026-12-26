@@ -352,6 +352,33 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 26 Mattermost readiness after VM resume
+
+[Linux x64 build 52009924553](https://github.com/octogee-ai/octogee-cloud/actions/runs/52009924553)
+used Cloud `c006901a3286`, OpenClaw `da1ebf2d7439`, Bun `1.5.0+9749a871a`
+and ten [carry patches](aot/patches). The [release mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-da1ebf2d7439-20261226-wake)
+and the generation below verified against the same archive hash. The two
+Node fallback packages retain the generations and hashes listed below.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-aot-e34c6790.tgz` | `1798322723283812` | `e34c6790a9c4c8470fbfadb2febe48a4c7a936a1b5ac11ecc620627dda6ec4e1` |
+
+An authenticated VM socket can survive a suspension. Patch 0010 sends
+an application ping on that socket and records its send time only after
+a matching reply. In an offline Linux test the previous executable sent
+only a protocol ping. The replacement ignored the wrong response sequence
+and reported the send time when the matching reply arrived 1,721 ms later.
+This loopback check uses a synthetic wake time. Live qualification also
+requires a real VM resume and a reply to the first message.
+
+Run `bash gateway/openclaw-tarball/aot/test-mattermost-wake.sh <openclaw-checkout-dir>`
+from Cloud against a trusted checkout with the carry patches and test
+dependencies installed. The runner selects cluster mode for the common
+transport tests. The VM cases select GCE mode explicitly. Direct Vitest
+runs that inherit `GATEWAY_RUNTIME_KIND=gce-vm` also enable the extra ping
+in the common tests and invalidate their single-send expectation.
+
 ### December 26 Bun worker clock and transcript recovery
 
 The [Linux x64 archive](https://github.com/octogee-ai/octogee-cloud/actions/runs/51964635551)
