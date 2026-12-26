@@ -369,6 +369,13 @@ func TestPostgresBuilderSourceRebindAndTargetGoneAndRecoverAck(t *testing.T) {
 		return client, &readOnlyCalls
 	}
 
+	giveUp := func(a *isolatedActivation) {
+		task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
+		check(err)
+		reason := "controller stopped during transfer"
+		check(db.MigrationTasks.Finish(ctx, task.ID, platformstate.MigrationTransferClaim{Attempt: task.Attempt, AttemptID: task.AttemptID, LeaseOwner: *task.LeaseOwner}, a.now().UnixMilli(), &reason))
+	}
+
 	t.Run("item8: recoverTransfer recovers builderAcknowledgment when TerminalTarget is set after check failure", func(t *testing.T) {
 		a := newIsolatedActivation(t, db, 801, "cluster")
 		d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"}, k8s: kube.NewClient("ns", &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0})}
@@ -444,31 +451,61 @@ func TestPostgresBuilderSourceRebindAndTargetGoneAndRecoverAck(t *testing.T) {
 		}
 	})
 
-	t.Run("item8: readBuilderTargetHealth recovers ACK when TerminalTarget is already set on target", func(t *testing.T) {
-		a := newIsolatedActivation(t, db, 804, "cluster")
+	for i, status := range []string{"running", "failed"} {
+		t.Run("item8: readBuilderTargetHealth recovers ACK when TerminalTarget is already set on target after a "+status+" attempt", func(t *testing.T) {
+			a := newIsolatedActivation(t, db, 804+4*i, "cluster")
+			d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"}, k8s: kube.NewClient("ns", &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0})}
+			a.stopFinal = true
+			if err := a.tick(d, a.move("fleet", dst)); !errors.Is(err, errStopMove) {
+				t.Fatal("move did not leave final running", err)
+			}
+			if status == "failed" {
+				giveUp(a)
+			}
+			var state migration.MoveState
+			check(db.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "test.read"}, func(tx *platformstate.Store) error {
+				var e error
+				state, e = migration.ReadMove(ctx, tx, a.load())
+				return e
+			}))
+			client, readOnlyCalls := newItem8Client(a, nil)
+			d.surge = client
+			_, hErr := d.readBuilderTargetHealth(ctx, dst, state)
+			if *readOnlyCalls != 1 {
+				t.Fatalf("expected readBuilderTargetHealth to query readBuilderHandoffOnly once: calls=%d err=%v", *readOnlyCalls, hErr)
+			}
+			taskID := platformstate.MigrationTransferTaskID("mig-"+a.id, "final")
+			afterTask, err := db.MigrationTasks.Get(ctx, taskID)
+			check(err)
+			op := a.load()
+			if afterTask.Status != "succeeded" || op.SchedulerHandoff["builderAcknowledgment"] == nil {
+				t.Fatalf("expected persisted ack and succeeded task: task=%s ack=%v err=%v", afterTask.Status, op.SchedulerHandoff["builderAcknowledgment"], hErr)
+			}
+		})
+	}
+
+	t.Run("a receipt is not recorded once the move started to roll back", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 809, "cluster")
 		d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"}, k8s: kube.NewClient("ns", &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0})}
 		a.stopFinal = true
 		if err := a.tick(d, a.move("fleet", dst)); !errors.Is(err, errStopMove) {
 			t.Fatal("move did not leave final running", err)
 		}
-		var state migration.MoveState
-		check(db.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "test.read"}, func(tx *platformstate.Store) error {
-			var e error
-			state, e = migration.ReadMove(ctx, tx, a.load())
-			return e
-		}))
-		client, readOnlyCalls := newItem8Client(a, nil)
-		d.surge = client
-		_, hErr := d.readBuilderTargetHealth(ctx, dst, state)
-		if *readOnlyCalls != 1 {
-			t.Fatalf("expected readBuilderTargetHealth to query readBuilderHandoffOnly once: calls=%d err=%v", *readOnlyCalls, hErr)
-		}
-		taskID := platformstate.MigrationTransferTaskID("mig-"+a.id, "final")
-		afterTask, err := db.MigrationTasks.Get(ctx, taskID)
+		giveUp(a)
+		task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
 		check(err)
-		op := a.load()
-		if afterTask.Status != "succeeded" || op.SchedulerHandoff["builderAcknowledgment"] == nil {
-			t.Fatalf("expected persisted ack and succeeded task: task=%s ack=%v err=%v", afterTask.Status, op.SchedulerHandoff["builderAcknowledgment"], hErr)
+		d.surge, _ = newItem8Client(a, func(map[string]any) {
+			op := a.load()
+			steps := append(op.Steps, map[string]any{"name": "rollback:unmount-target", "status": "running", "startedAt": a.now().UnixMilli()})
+			check(db.Journal.PatchOperation(ctx, op.ID, map[string]any{"steps": steps}, &platformstate.OperationFence{Revision: op.Revision}))
+		})
+		if err := d.useFinishedImport(ctx, *task, dst); err == nil {
+			t.Fatal("the receipt was accepted during a rollback")
+		}
+		after, err := db.MigrationTasks.Get(ctx, task.ID)
+		check(err)
+		if op := a.load(); !migration.RollingBack(op) || after.Status != "failed" || op.SchedulerHandoff["builderAcknowledgment"] != nil {
+			t.Fatal("the rollback was not left alone", after.Status, op.Steps)
 		}
 	})
 
@@ -489,10 +526,7 @@ func TestPostgresBuilderSourceRebindAndTargetGoneAndRecoverAck(t *testing.T) {
 				t.Fatal("move did not leave final running", err)
 			}
 			if tc.failed {
-				task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
-				check(err)
-				reason := "controller stopped during transfer"
-				check(db.MigrationTasks.Finish(ctx, task.ID, platformstate.MigrationTransferClaim{Attempt: task.Attempt, AttemptID: task.AttemptID, LeaseOwner: *task.LeaseOwner}, a.now().UnixMilli(), &reason))
+				giveUp(a)
 			}
 			receipts, _ := newItem8Client(a, nil)
 			d.surge = &surge.SurgeRuntimeClient{PrivateKey: a.client.PrivateKey, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {

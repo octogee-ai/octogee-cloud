@@ -928,7 +928,7 @@ func (d *deploymentReconciler) readBuilderMoveState(ctx context.Context, task pl
 }
 
 func (d *deploymentReconciler) recoverBuilderHandoff(ctx context.Context, task platformstate.MigrationTransferTask, pod surge.SurgePod, s migration.MoveState, terminalTarget string) error {
-	if terminalTarget != s.Request.MigrationID || task.Status != "running" || task.LeaseOwner == nil || *task.LeaseOwner == "" {
+	if terminalTarget != s.Request.MigrationID || task.Status == "running" && (task.LeaseOwner == nil || *task.LeaseOwner == "") {
 		return errors.New("builder handoff recovery scope changed")
 	}
 	return d.recordBuilderReceipt(ctx, task, pod, s, 15*time.Second)
@@ -971,6 +971,9 @@ func (d *deploymentReconciler) recordBuilderReceipt(ctx context.Context, task pl
 		if err != nil {
 			return err
 		}
+		if migration.RollingBack(*op) {
+			return errors.New("builder claim changed")
+		}
 		if liveState.Request.BuilderLease != in.BuilderLease || liveState.Request.Epoch != in.Epoch || liveState.Assignment.State != "quiescing" {
 			return errors.New("builder custody changed")
 		}
@@ -1012,7 +1015,7 @@ func (d *deploymentReconciler) recoverTransfer(ctx context.Context, task platfor
 		return nil
 	}
 	h, err := d.surge.ReadPodHealth(ctx, pod, task.TargetGatewayID)
-	if (err != nil || h.TerminalTarget != nil) && task.Mode == "final" && task.Status == "running" {
+	if (err != nil || h.TerminalTarget != nil) && task.Mode == "final" && (task.Status == "running" || task.Status == "failed") {
 		if s, ok, sErr := d.readBuilderMoveState(ctx, task); sErr == nil && ok && s.Target.Allocation != nil && s.Target.Allocation.LeaseID == s.Request.BuilderLease && s.Operation.Output["targetPodUid"] == pod.UID {
 			terminal := ""
 			if err == nil && h.TerminalTarget != nil {
@@ -1218,7 +1221,7 @@ func (d *deploymentReconciler) readBuilderTargetHealth(ctx context.Context, pod 
 			} else if op.Status == "running" && op.CutoverCommittedAt == nil {
 				if released, rErr := d.surge.ReadReleasedOwnerHealth(ctx, at, a.Generation); rErr == nil && released != nil && released.TerminalTarget != nil {
 					task, tErr := d.store.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
-					if tErr == nil && task != nil && task.Status == "running" && d.reclaimableTransfer(ctx, *task) == nil {
+					if tErr == nil && task != nil && (task.Status == "running" || task.Status == "failed") && d.reclaimableTransfer(ctx, *task) == nil {
 						if recErr := d.recoverBuilderHandoff(ctx, *task, pod, s, *released.TerminalTarget); recErr != nil {
 							return nil, recErr
 						}
