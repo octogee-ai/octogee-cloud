@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -44,7 +45,13 @@ func (a UsageArchive) Install(ctx context.Context) error {
  CREATE TABLE IF NOT EXISTS openshell_test.usage_retention (
    tenant text NOT NULL, builder text NOT NULL, floor_ms bigint NOT NULL,
    PRIMARY KEY(tenant,builder)
- );`)
+ );
+ -- Preserve pre-upgrade floors at generation one. Removing the default
+ -- also rejects legacy upserts which omit an expected generation.
+ ALTER TABLE openshell_test.usage_retention
+   ADD COLUMN IF NOT EXISTS generation bigint NOT NULL DEFAULT 1,
+   ADD COLUMN IF NOT EXISTS keep_days integer;
+ ALTER TABLE openshell_test.usage_retention ALTER COLUMN generation DROP DEFAULT;`)
 	return err
 }
 
@@ -169,8 +176,25 @@ func (a UsageArchive) reconcile(ctx context.Context, data projectionInput, proof
 // Only one maintenance writer. Acquire the lock before the first snapshot
 // query, fail fast on contention, and never lock live collector tables.
 func (a UsageArchive) maintain(ctx context.Context, fn func(pgx.Tx, time.Time) error) error {
-	return pgx.BeginTxFunc(ctx, a.DB, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "LOCK TABLE openshell_test.usage_days IN SHARE ROW EXCLUSIVE MODE NOWAIT"); err != nil {
+	conn, err := a.DB.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+	// Inspect tighter operator limits on the same connection outside the
+	// transaction. No snapshot query may precede the maintenance lock.
+	var statement, lock, idle int
+	err = conn.QueryRow(ctx, `SELECT
+	 least(max(nullif(setting::int,0)) FILTER(WHERE name='statement_timeout'),30000),
+	 least(max(nullif(setting::int,0)) FILTER(WHERE name='lock_timeout'),1000),
+	 least(max(nullif(setting::int,0)) FILTER(WHERE name='idle_in_transaction_session_timeout'),60000)
+	 FROM pg_catalog.pg_settings WHERE name IN ('statement_timeout','lock_timeout','idle_in_transaction_session_timeout')`).Scan(&statement, &lock, &idle)
+	if err != nil {
+		return err
+	}
+	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
+		limits := fmt.Sprintf("SET LOCAL statement_timeout=%d; SET LOCAL lock_timeout=%d; SET LOCAL idle_in_transaction_session_timeout=%d; ", statement, lock, idle)
+		if _, err := tx.Exec(ctx, limits+"LOCK TABLE openshell_test.usage_days IN SHARE ROW EXCLUSIVE MODE NOWAIT"); err != nil {
 			return err
 		}
 		var now time.Time
@@ -302,28 +326,60 @@ func (a UsageArchive) Read(ctx context.Context, q usage.Query, history bool) ([]
 	return result, nil
 }
 
-// Prune retires at most 128 complete days per explicit call, including
-// their correction history. Never delete or edit raw evidence. The durable
-// floor prevents expired snapshots being recaptured after a policy change.
-func (a UsageArchive) Prune(ctx context.Context, tenant, builder string, keepDays int) (int64, error) {
-	if keepDays < 30 || keepDays > 3650 || !dayQuery(usage.Query{Environment: "test", TenantID: tenant, BuilderID: builder, ToMS: dayMS}) {
-		return 0, pool.ErrInvalid
+// RetentionState represents the last accepted policy. Generation zero
+// means no previous request. Migrated floors have an unknown KeepDays.
+type RetentionState struct {
+	Generation int64 `json:"generation"`
+	FloorMS    int64 `json:"floorMs"`
+	KeepDays   int   `json:"keepDays,omitempty"`
+	DaysPruned int64 `json:"daysPruned"`
+}
+
+func validOwner(tenant, builder string) bool {
+	return dayQuery(usage.Query{Environment: "test", TenantID: tenant, BuilderID: builder, ToMS: dayMS})
+}
+
+func (a UsageArchive) Retention(ctx context.Context, tenant, builder string) (RetentionState, error) {
+	var state RetentionState
+	if !validOwner(tenant, builder) {
+		return state, pool.ErrInvalid
 	}
-	var removed int64
+	err := a.DB.QueryRow(ctx, `SELECT generation,floor_ms,coalesce(keep_days,0) FROM openshell_test.usage_retention WHERE tenant=$1 AND builder=$2`, tenant, builder).Scan(&state.Generation, &state.FloorMS, &state.KeepDays)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RetentionState{}, nil
+	}
+	return state, err
+}
+
+// Prune retires at most 128 days. Each call, even a retry, must match
+// the last accepted generation. Never resurrect previously expired rows.
+func (a UsageArchive) Prune(ctx context.Context, tenant, builder string, keepDays int, expected int64) (RetentionState, error) {
+	var result RetentionState
+	if keepDays < 30 || keepDays > 3650 || expected < 0 || !validOwner(tenant, builder) {
+		return result, pool.ErrInvalid
+	}
 	err := a.maintain(ctx, func(tx pgx.Tx, now time.Time) error {
 		floor := min(now.UnixMilli(), time.Now().UnixMilli())/dayMS*dayMS - int64(keepDays)*dayMS
-		if err := tx.QueryRow(ctx, `INSERT INTO openshell_test.usage_retention AS r VALUES($1,$2,$3)
-    ON CONFLICT(tenant,builder) DO UPDATE SET floor_ms=greatest(r.floor_ms,excluded.floor_ms) RETURNING floor_ms`, tenant, builder, floor).Scan(&floor); err != nil {
+		err := tx.QueryRow(ctx, `INSERT INTO openshell_test.usage_retention AS r (tenant,builder,floor_ms,keep_days,generation)
+    SELECT $1, $2, $3, $4, 1 WHERE $5::bigint=0 OR EXISTS(
+      SELECT FROM openshell_test.usage_retention WHERE tenant=$1 AND builder=$2 AND generation=$5)
+    ON CONFLICT(tenant,builder) DO UPDATE SET floor_ms=greatest(r.floor_ms,excluded.floor_ms),
+      generation=r.generation+1,keep_days=excluded.keep_days WHERE r.generation=$5
+    RETURNING generation,floor_ms,keep_days`, tenant, builder, floor, keepDays, expected).Scan(&result.Generation, &result.FloorMS, &result.KeepDays)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return pool.ErrConflict
+		}
+		if err != nil {
 			return err
 		}
 		return tx.QueryRow(ctx, `WITH expired AS (
    SELECT day_ms FROM openshell_test.usage_days WHERE tenant=$1 AND builder=$2 AND day_ms<$3 AND revision=1 ORDER BY day_ms LIMIT 128
   ), deleted AS (
    DELETE FROM openshell_test.usage_days d USING expired x WHERE d.tenant=$1 AND d.builder=$2 AND d.day_ms=x.day_ms RETURNING d.day_ms
-  ) SELECT count(DISTINCT day_ms) FROM deleted`, tenant, builder, floor).Scan(&removed)
+  ) SELECT count(DISTINCT day_ms) FROM deleted`, tenant, builder, result.FloorMS).Scan(&result.DaysPruned)
 	})
 	if err != nil {
-		return 0, err
+		return RetentionState{}, err
 	}
-	return removed, nil
+	return result, nil
 }

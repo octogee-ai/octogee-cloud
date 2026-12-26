@@ -27,7 +27,7 @@ func TestRejectUnsafeRequests(t *testing.T) {
 
 func TestRejectAmbiguousOwner(t *testing.T) {
 	for _, extra := range []string{`"KeepDays":30`, `"keepDays":30`, `"tenantId":"other"`, `"builderID":"other"`, `"\u006fp":"prune"`} {
-		raw := `{"environment":"test","op":"prune","tenantId":"mine","builderId":"mine","keepDays":365,` + extra + "}"
+		raw := `{"environment":"test","op":"prune","tenantId":"mine","builderId":"mine","keepDays":365,"expectedGeneration":0,` + extra + "}"
 		if _, err := decode(strings.NewReader(raw)); err == nil {
 			t.Error("ambiguous request accepted", extra)
 		}
@@ -65,5 +65,15 @@ func TestOversizeProofRequest(t *testing.T) {
 	}
 	if r, err := decode(strings.NewReader(request(4096))); err != nil || len(r.Proofs) != 4096 {
 		t.Fatal("maximum bundle rejected while decoding", err)
+	}
+}
+
+func TestPruneRequiresGeneration(t *testing.T) {
+	raw := `{"op":"prune","environment":"test","tenantId":"owner","builderId":"builder","keepDays":30`
+	if _, err := decode(strings.NewReader(raw + "}")); err == nil {
+		t.Fatal("missing generation accepted")
+	}
+	if _, err := decode(strings.NewReader(raw + `,"expectedGeneration":0}`)); err != nil {
+		t.Fatal(err)
 	}
 }

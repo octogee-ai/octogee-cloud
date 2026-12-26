@@ -25,10 +25,11 @@ import (
 
 type request struct {
 	usage.Query
-	Op       string               `json:"op"`
-	Expected *int                 `json:"expectedRevision"`
-	Proofs   []service.ClockProof `json:"proofs"`
-	KeepDays int                  `json:"keepDays"`
+	Generation *int64               `json:"expectedGeneration"`
+	Op         string               `json:"op"`
+	Expected   *int                 `json:"expectedRevision"`
+	Proofs     []service.ClockProof `json:"proofs"`
+	KeepDays   int                  `json:"keepDays"`
 }
 
 func decode(input io.Reader) (request, error) {
@@ -67,7 +68,7 @@ func decode(input io.Reader) (request, error) {
 		}
 		r = read.request
 	}
-	if r.Op != "refresh" && (r.Expected != nil || r.Proofs != nil) || r.Op != "prune" && r.KeepDays != 0 {
+	if r.Op != "refresh" && (r.Expected != nil || r.Proofs != nil) || r.Op != "prune" && (r.KeepDays != 0 || r.Generation != nil) {
 		return r, pool.ErrInvalid
 	}
 	switch r.Op {
@@ -80,8 +81,12 @@ func decode(input io.Reader) (request, error) {
 			return r, pool.ErrInvalid
 		}
 	case "read", "history":
+	case "retention":
+		if r.FromMS != 0 || r.ToMS != 0 {
+			return r, pool.ErrInvalid
+		}
 	case "prune":
-		if r.FromMS != 0 || r.ToMS != 0 || r.KeepDays == 0 {
+		if r.FromMS != 0 || r.ToMS != 0 || r.KeepDays == 0 || r.Generation == nil {
 			return r, pool.ErrInvalid
 		}
 	default:
@@ -117,9 +122,10 @@ func run(ctx context.Context, r request) (any, error) {
 		return "installed", a.Install(ctx)
 	case "read", "history":
 		return a.Read(ctx, r.Query, r.Op == "history")
+	case "retention":
+		return a.Retention(ctx, r.TenantID, r.BuilderID)
 	case "prune":
-		count, err := a.Prune(ctx, r.TenantID, r.BuilderID, r.KeepDays)
-		return map[string]int64{"daysPruned": count}, err
+		return a.Prune(ctx, r.TenantID, r.BuilderID, r.KeepDays, *r.Generation)
 	default:
 		key, err := hex.DecodeString(os.Getenv("OCTOGEE_TEST_CLOCK_PUBLIC_KEY"))
 		if err != nil || len(key) != ed25519.PublicKeySize {

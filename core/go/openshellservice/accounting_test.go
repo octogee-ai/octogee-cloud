@@ -7,7 +7,9 @@ import (
 	"errors"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -125,10 +127,32 @@ func TestUsageArchiveRetention(t *testing.T) {
 	if _, err := a.Refresh(ctx, other, 0, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Prune(ctx, q.TenantID, q.BuilderID, 0); err == nil {
+	// A retained, pre-generation installation has a monotonic floor.
+	s.mustExec(t, ctx, `ALTER TABLE openshell_test.usage_retention DROP COLUMN generation, DROP COLUMN keep_days;
+	INSERT INTO openshell_test.usage_retention VALUES('owner','builder',86400000)`)
+	requireOK(t, a.Install(ctx))
+	state, err := a.Retention(ctx, q.TenantID, q.BuilderID)
+	if err != nil || state.Generation != 1 || state.FloorMS != 86400000 {
+		t.Fatal("lost pre-upgrade cutoff", state, err)
+	}
+	if _, err = s.db.Exec(ctx, `INSERT INTO openshell_test.usage_retention AS r VALUES('owner','builder',172800000)
+	  ON CONFLICT(tenant,builder) DO UPDATE SET floor_ms=greatest(r.floor_ms,excluded.floor_ms)`); err == nil {
+		t.Fatal("legacy writer changed policy without the generation")
+	}
+	if _, err := a.Prune(ctx, q.TenantID, q.BuilderID, 0, 1); err == nil {
 		t.Fatal("implicit deletion")
 	}
-	if n, err := a.Prune(ctx, q.TenantID, q.BuilderID, 90); err != nil || n != 1 {
+	longer, err := a.Prune(ctx, q.TenantID, q.BuilderID, 365, 1)
+	if err != nil || longer.Generation != 2 || longer.DaysPruned != 0 {
+		t.Fatal("longer retention", longer, err)
+	}
+	if _, err := a.Prune(ctx, q.TenantID, q.BuilderID, 30, 1); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("accepted delayed prune", err)
+	}
+	if _, err := a.Read(ctx, q, false); err != nil {
+		t.Fatal("delayed prune deleted valid history", err)
+	}
+	if n, err := a.Prune(ctx, q.TenantID, q.BuilderID, 90, 2); err != nil || n.DaysPruned != 1 || n.Generation != 3 {
 		t.Fatal("expected one retired day", n, err)
 	}
 	if _, err := a.Read(ctx, q, false); err == nil {
@@ -282,5 +306,57 @@ func TestUsageArchiveCanceledReplay(t *testing.T) {
 	}
 	if _, err = a.Refresh(t.Context(), q, 0, nil); err != nil {
 		t.Fatal("maintenance stayed locked", err)
+	}
+}
+
+func TestUsageArchiveDisconnectedWriter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	s, q, _ := journal(t)
+	q.FromMS = time.Now().UTC().Truncate(24 * time.Hour).Add(-48 * time.Hour).UnixMilli()
+	q.ToMS = q.FromMS + 86400000
+	a := UsageArchive{DB: s.db}
+	requireOK(t, a.Install(ctx))
+	client := make(chan net.Conn, 1)
+	cfg := s.db.Config()
+	cfg.MaxConns = 1
+	// Process death prevents pgx from opening a second cancellation socket.
+	var dialed atomic.Bool
+	dial := cfg.ConnConfig.DialFunc
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if dialed.Swap(true) {
+			return nil, net.ErrClosed
+		}
+		return dial(ctx, network, address)
+	}
+	cfg.AfterConnect = func(_ context.Context, c *pgx.Conn) error { client <- c.PgConn().Conn(); return nil }
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	requireOK(t, err)
+	defer db.Close()
+	requireOK(t, db.Ping(ctx))
+	socket := <-client
+	blocker, err := s.db.Begin(ctx)
+	requireOK(t, err)
+	defer blocker.Rollback(context.Background())
+	_, err = blocker.Exec(ctx, "LOCK TABLE openshell_test.usage_retention IN ACCESS EXCLUSIVE MODE")
+	requireOK(t, err)
+	done := make(chan error, 1)
+	go func() { _, err := (UsageArchive{DB: db}).Refresh(ctx, q, 0, nil); done <- err }()
+	pid := waitingOn(t, ctx, s, int(blocker.Conn().PgConn().PID()))
+	requireOK(t, socket.Close())
+	if err := <-done; err == nil {
+		t.Fatal("disconnected writer committed")
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		var held bool
+		requireOK(t, blocker.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks WHERE pid=$1 AND relation='openshell_test.usage_days'::regclass AND granted AND mode='ShareRowExclusiveLock')`, pid).Scan(&held))
+		if !held {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("disconnected writer retained global maintenance lock")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
