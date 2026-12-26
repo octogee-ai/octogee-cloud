@@ -286,11 +286,39 @@ func TestMigrationAnchorsBuilderTarget(t *testing.T) {
 		t.Fatal(got)
 	}
 	anchorCall(t, f, dst, recoveryObject{"migration": got["migration"], "anchors": []any{}, "assignmentEpoch": 2, "assignmentState": "quiescing"}, 403)
+	// The target also sends an ordinary checkpoint on shutdown, before cutover.
+	coach := f.rows[0]
+	project := coach
+	project.AgentID, project.Schema, project.StoreID = "octogee-alice-proj-dinner-coach", "dinner", "22222222-aaaa-bbbb-cccc-dddddddddddd"
+	f.rows = append(f.rows, project)
+	report := recoveryObject{"anchors": []any{anchorWire(project), anchorWire(coach)}, "configuredAgentIds": []string{coach.AgentID, project.AgentID}}
+	anchorCall(t, f, dst, report, 403)
+	for _, row := range f.rows {
+		if str(row.GatewayID) != src.GatewayID || row.AssignmentEpoch == nil || *row.AssignmentEpoch != 2 || row.Generation != nil {
+			t.Fatalf("target shutdown moved %s", row.AgentID)
+		}
+	}
+	f.rows = f.rows[:1]
 	u.ActivationLease["status"] = "failed"
 	anchorCall(t, f, dst, read, 403)
 	anchorCall(t, f, src, read, 200)
 	root.Allocation.Generation++
 	anchorCall(t, f, src, read, 403)
+	// Once the assignment has moved, ordinary reports must work.
+	root.Allocation.Generation--
+	u.ActivationLease["status"] = "active"
+	u.Gateway.GatewayID = dst.GatewayID
+	u.Fences.Migration = nil
+	f.assignments = map[string][]platformstate.GatewayAssignment{dst.GatewayID: {{GatewayID: dst.GatewayID, UID: u.UID, Slug: *u.Slug, State: "serving", Epoch: 3}}}
+	anchorCall(t, f, dst, report, 204)
+	if len(f.rows) != 2 {
+		t.Fatal("missing assigned Builder anchors")
+	}
+	for _, row := range f.rows {
+		if str(row.GatewayID) != dst.GatewayID || row.Generation == nil || *row.Generation != 2 || row.AssignmentEpoch != nil {
+			t.Fatalf("wrong assigned Builder anchor for %s", row.AgentID)
+		}
+	}
 }
 func TestMigrationAnchorsIsolatedSource(t *testing.T) {
 	f, src, dst := migrationFixture()
