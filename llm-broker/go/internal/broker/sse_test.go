@@ -292,4 +292,23 @@ func TestSSEUsageCollectorLargeToolCallDoesNotCollapseToOneToken(t *testing.T) {
 			t.Fatalf("expected exact trailing usage {Input:50 Output:280000}, got %+v", metered.Usage)
 		}
 	})
+
+	t.Run("non-aborted overflow after message_start output_tokens=1 without trailing message_delta uses received-bytes fallback", func(t *testing.T) {
+		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
+		startEvt := "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_big3\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n"
+		oversizedToolEvt := "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON + "\"}}\n\n"
+
+		if err := collector.Push([]byte(startEvt)); err != nil {
+			t.Fatalf("start push: %v", err)
+		}
+		if err := collector.Push([]byte(oversizedToolEvt)); err == nil {
+			t.Fatal("expected overflow error on oversized tool call chunk")
+		}
+		collector.Finish()
+
+		metered := collector.ToMeteredUsage(false, 400)
+		if metered.Usage == nil || metered.Usage.OutputTokens <= 100_000 {
+			t.Fatalf("expected ReceivedBytes-based output token fallback (>100000) when message_delta absent after overflow, got %+v", metered.Usage)
+		}
+	})
 }

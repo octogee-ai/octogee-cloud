@@ -313,18 +313,19 @@ func emittedDeltaChars(data *sseEventPayload) int {
 }
 
 type SSEUsageCollector struct {
-	extract            PayloadUsageExtractor
-	buffered           []byte
-	bufferOverflowed   bool
-	skippingOversized  bool
-	skipTail           []byte
-	Usage              *model.AnthropicTokenUsage
-	Model              string
-	MessageID          string
-	InvalidUsageFields []string
-	ReportedCostUsd    *float64
-	EmittedOutputChars int
-	ReceivedBytes      int
+	extract             PayloadUsageExtractor
+	buffered            []byte
+	bufferOverflowed    bool
+	skippingOversized   bool
+	skipTail            []byte
+	sawFinalOutputUsage bool
+	Usage               *model.AnthropicTokenUsage
+	Model               string
+	MessageID           string
+	InvalidUsageFields  []string
+	ReportedCostUsd     *float64
+	EmittedOutputChars  int
+	ReceivedBytes       int
 }
 
 func NewSSEUsageCollector(extractor PayloadUsageExtractor) *SSEUsageCollector {
@@ -418,7 +419,7 @@ func (c *SSEUsageCollector) Finish() {
 }
 
 func (c *SSEUsageCollector) ToMeteredUsage(aborted bool, requestBodyBytes int) MeteredUsage {
-	if !aborted && c.bufferOverflowed && (c.Usage == nil || c.Usage.OutputTokens == 0) {
+	if !aborted && c.bufferOverflowed && (c.Usage == nil || c.Usage.OutputTokens == 0 || !c.sawFinalOutputUsage) {
 		aborted = true
 	}
 	if !aborted {
@@ -528,6 +529,9 @@ func (c *SSEUsageCollector) processEvent(raw []byte) {
 	}
 	c.EmittedOutputChars += emittedDeltaChars(&parsed)
 	extracted := c.extract(&parsed.usagePayload)
+	if extracted.Usage != nil && extracted.Usage.OutputTokens > 0 && (c.bufferOverflowed || parsed.Usage != nil || len(parsed.Response) > 0) {
+		c.sawFinalOutputUsage = true
+	}
 	c.Usage = MergeAnthropicUsage(c.Usage, extracted.Usage)
 	if extracted.Model != "" {
 		c.Model = extracted.Model
