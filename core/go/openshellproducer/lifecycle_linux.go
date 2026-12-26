@@ -195,6 +195,13 @@ func listenLifecycle(path string) (*net.UnixListener, error) {
 		if err != nil || st.Mode()&os.ModeSocket == 0 || st.Sys().(*syscall.Stat_t).Uid != uid {
 			return nil, errInvalid
 		}
+		// A crash between bind and chmod can leave the reserved staging
+		// socket unwritable. Linux requires write permission to probe it.
+		if name == staging && st.Mode().Perm()&0200 == 0 {
+			if err := os.Chmod(staging, 0600); err != nil {
+				return nil, err
+			}
+		}
 		// Never unlink a running listener even if another process ignored
 		// the directory lock.
 		conn, dialErr := net.DialTimeout("unix", name, time.Second)

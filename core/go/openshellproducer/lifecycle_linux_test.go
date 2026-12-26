@@ -74,6 +74,9 @@ func TestLiveLifecycleReconcile(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	uid := uint32(os.Geteuid())
+	if !ValidPeerUID(uid) {
+		t.Skip("requires a dedicated eligible non-root UID for peer authentication")
+	}
 	f := ownerLog(t)
 	cfg := LifecycleConfig{WorkerID: "node", BootID: f.log[0].BootID, JournalDir: privateDir(t), Socket: filepath.Join(privateDir(t), "socket"), MeterUID: 65532}
 	if uid == cfg.MeterUID {
@@ -92,9 +95,6 @@ func TestLiveLifecycleReconcile(t *testing.T) {
 	cfg.MeterUID = uid
 	if err := RunLifecycle(ctx, cfg, f); err == nil {
 		t.Fatal("same UID admitted")
-	}
-	if !ValidPeerUID(uid) {
-		return
 	}
 	// Exercise recovery with the actual kernel identity of this isolated runner.
 	head := *f
@@ -117,15 +117,18 @@ func TestLiveLifecycleReconcile(t *testing.T) {
 		t.Fatalf("accepted substituted suffix %v", err)
 	}
 	f.log[0].AttemptID = "running"
-	// Simulate a crash without a clean listener shutdown.
-	stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: cfg.Socket, Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	stale.SetUnlinkOnClose(false)
-	stale.Close()
-	if err := os.Chmod(cfg.Socket, 0660); err != nil {
-		t.Fatal(err)
+	// A restart can find an old published socket and a staging socket
+	// that was bound under a restrictive umask before chmod.
+	for path, mode := range map[string]os.FileMode{cfg.Socket: 0660, filepath.Join(filepath.Dir(cfg.Socket), ".n"): 0000} {
+		stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stale.SetUnlinkOnClose(false)
+		stale.Close()
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
 	}
 	f.end = nil
 	meter, err := Open(privateDir(t), "node", cfg.BootID)
@@ -208,7 +211,7 @@ func TestLiveLifecycleReconcile(t *testing.T) {
 func TestLiveLifecycleRejectsInvalidAuthority(t *testing.T) {
 	uid := uint32(os.Geteuid())
 	if !ValidPeerUID(uid) {
-		return
+		t.Skip("requires a dedicated eligible non-root UID for peer authentication")
 	}
 	f := ownerLog(t)
 	cfg := LifecycleConfig{Enabled: true, WorkerID: "node", BootID: f.log[0].BootID, JournalDir: privateDir(t), Socket: filepath.Join(privateDir(t), "socket"), MeterUID: uid}
