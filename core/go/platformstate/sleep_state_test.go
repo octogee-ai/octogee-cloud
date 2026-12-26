@@ -202,13 +202,13 @@ func TestSleepStateRepoInputValidation(t *testing.T) {
 	if _, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateAwake, 1, "leader-1", 200, 100); !errors.As(err, &malformed) {
 		t.Fatalf("ClaimRecoveryWake deadline < now: got %v", err)
 	}
-	if _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", -1, TransitionOwnerCleanupScaleDown, 100, 200); !errors.As(err, &malformed) {
+	if _, _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", -1, TransitionOwnerCleanupScaleDown, 100, 200); !errors.As(err, &malformed) {
 		t.Fatalf("ClaimSleepingCleanup negative epoch: got %v", err)
 	}
-	if _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", 1, "", 100, 200); !errors.As(err, &malformed) {
+	if _, _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", 1, "", 100, 200); !errors.As(err, &malformed) {
 		t.Fatalf("ClaimSleepingCleanup empty owner: got %v", err)
 	}
-	if _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", 1, TransitionOwnerCleanupScaleDown, 200, 100); !errors.As(err, &malformed) {
+	if _, _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", 1, TransitionOwnerCleanupScaleDown, 200, 100); !errors.As(err, &malformed) {
 		t.Fatalf("ClaimSleepingCleanup deadline < now: got %v", err)
 	}
 	if err := repo.CommitAwake(ctx, "gw-1", -1, "http://10.0.0.1:3001", 100); !errors.As(err, &malformed) {
@@ -444,9 +444,9 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if err := store.SleepState.InvalidateSnapshot(ctx, "gw-sleep-1", WakeModeColdUpgrade, 6915); err != nil {
 		t.Fatalf("InvalidateSnapshot cold_upgrade before cleanup: %v", err)
 	}
-	cleanupEpoch, err := store.SleepState.ClaimSleepingCleanup(ctx, "gw-sleep-1", prepClean, TransitionOwnerCleanupScaleDown, 6920, 6990)
-	if err != nil || cleanupEpoch != prepClean+1 {
-		t.Fatalf("ClaimSleepingCleanup: epoch=%d err=%v", cleanupEpoch, err)
+	cleanupEpoch, claimedWakeMode, err := store.SleepState.ClaimSleepingCleanup(ctx, "gw-sleep-1", prepClean, TransitionOwnerCleanupScaleDown, 6920, 6990)
+	if err != nil || cleanupEpoch != prepClean+1 || claimedWakeMode != WakeModeColdUpgrade {
+		t.Fatalf("ClaimSleepingCleanup: epoch=%d wakeMode=%q err=%v", cleanupEpoch, claimedWakeMode, err)
 	}
 	cleanupRow, err := store.SleepState.Get(ctx, "gw-sleep-1")
 	if err != nil || cleanupRow == nil || cleanupRow.SleepState != SleepStateWaking ||
