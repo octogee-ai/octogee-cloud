@@ -147,7 +147,8 @@ func (o *Owner) Witness(a Confirmation) (Confirmation, error) {
 	return o.witness(a, false)
 }
 
-// WitnessForStage timestamps a transition for Stage. ErrFull returns no
+// WitnessForStage timestamps a transition for Stage or StageDispatch.
+// Confirm cannot consume it until staging succeeds. ErrFull returns no
 // stamp until earlier confirmations advance the bounded staging window.
 func (o *Owner) WitnessForStage(a Confirmation) (Confirmation, error) {
 	return o.witness(a, true)
@@ -199,6 +200,7 @@ func (o *Owner) witnessAt(a Confirmation, stage bool, elapsed, offset int64) (Co
 	}
 	a.MonotonicMS, a.UnixMS = elapsed, o.state.offset+elapsed
 	a.StageID = ""
+	a.RequiresStage = stage
 	if stage {
 		a.StageID = rand.Text()
 		if o.issued == nil {
@@ -209,13 +211,13 @@ func (o *Owner) witnessAt(a Confirmation, stage bool, elapsed, offset int64) (Co
 	return a, nil
 }
 
-// A staged stamp must match either retained evidence or its still-live
-// issuance. Reserving the stamp consumes that issuance, so a withdrawal
-// cannot become a direct confirmation after waiting on the mutex or
-// reopening the boot. No list of rejected stamps needs to be retained.
+// Issuance reserves an ordinal for staging. Only an exact pending head
+// can confirm it. Keep the direct path for independently retained facts,
+// never for a provisional stamp or a withdrawn reservation.
 func (o *Owner) accepts(a Confirmation) bool {
 	if len(o.head.Pending) == 0 {
-		return a.StageID == "" || o.issued[a.Sequence] == a
+		_, reserved := o.issued[a.Sequence]
+		return !reserved && !a.RequiresStage && a.StageID == ""
 	}
 	return o.head.Pending[0] == a && (!o.head.intent || len(o.head.Pending) > 1)
 }

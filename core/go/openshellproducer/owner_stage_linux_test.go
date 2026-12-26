@@ -185,12 +185,9 @@ func TestLiveStageCompetingLookup(t *testing.T) {
 	}
 	defer o.Close()
 	defer cancel()
-	a, err := o.WitnessForStage(start)
-	if err != nil {
-		t.Fatal(err)
-	}
-	start.WorkloadID = "other"
-	substitute, err := o.Witness(start)
+	other := start
+	other.WorkloadID = "other"
+	substitute, err := o.Witness(other)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,6 +199,10 @@ func TestLiveStageCompetingLookup(t *testing.T) {
 		t.Fatal(err)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+	a, err := o.WitnessForStage(start)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if err := o.Stage(a); err != nil {
 		t.Fatal(err)

@@ -26,19 +26,16 @@ func TestLiveAdmissionLookupRollback(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer o.Close()
-			first, err := o.WitnessForStage(start)
+			witness := o.Witness
+			if tc.prefix {
+				witness = o.WitnessForStage
+			}
+			first, err := witness(start)
 			if err != nil {
 				t.Fatal(err)
 			}
-			reservation := first
 			if tc.prefix {
 				if err := o.Stage(first); err != nil {
-					t.Fatal(err)
-				}
-				session := f.log[1]
-				session.MonotonicMS, session.UnixMS = 0, 0
-				reservation, err = o.WitnessForStage(session)
-				if err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -50,6 +47,14 @@ func TestLiveAdmissionLookupRollback(t *testing.T) {
 				t.Fatal("lookup was not delayed", err)
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
+			}
+			if tc.prefix {
+				start = f.log[1]
+				start.MonotonicMS, start.UnixMS = 0, 0
+			}
+			reservation, err := o.WitnessForStage(start)
+			if err != nil {
+				t.Fatal(err)
 			}
 			refused := errors.New("admission refused")
 			rejection, failure := o.StageDispatch(reservation, func() error {

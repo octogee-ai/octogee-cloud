@@ -34,6 +34,9 @@ type Confirmation struct {
 	// millisecond. Omit it on direct and legacy records to preserve log
 	// bytes. It is never included in a usage event.
 	StageID string `json:"stageId,omitempty"`
+	// Keep the intended path separate from the optional identifier. A
+	// missing identifier must never convert a reservation to direct use.
+	RequiresStage bool `json:"requiresStage,omitempty"`
 }
 
 // LifecycleOwner runs in the same trusted process. Confirmation reads a

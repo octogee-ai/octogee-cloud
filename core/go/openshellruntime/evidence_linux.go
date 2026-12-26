@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"time"
 
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
@@ -21,7 +22,10 @@ func sameBinding(a, b pool.Placement) bool {
 // the tenant from a request, even if the owner is seeing this ID for the
 // first time. Compare the independent snapshot to the admission decision.
 type witnessHistory struct {
-	history  History
+	History
+	// Concurrent admission must see a revocation even if its replica
+	// still reports active. At most one entry per occupied slot.
+	fences   sync.Map // placement ID -> pool.Placement
 	expected pool.Placement
 	admitted bool
 }
@@ -33,7 +37,7 @@ func (h *witnessHistory) Placement(ctx context.Context, id string, epoch uint64,
 	for attempt := 0; ; attempt++ {
 		read, cancel := context.WithTimeout(ctx, 5*time.Second)
 		var err error
-		p, err = h.history.Placement(read, id, epoch, seq)
+		p, err = h.History.Placement(read, id, epoch, seq)
 		if err == nil {
 			err = read.Err()
 		}
@@ -59,8 +63,19 @@ func (h *witnessHistory) Placement(ctx context.Context, id string, epoch uint64,
 	// its reservation was durable. A later fence may reach history before
 	// Confirm. Keep the admitted snapshot for that ordinal only. Stops
 	// still see the fence, and the collector applies its own cutoff.
-	if h.admitted && (p.Phase == "fenced" || p.Phase == "verified") && !p.FencedAt.IsZero() {
-		return h.expected, nil
+	if (p.Phase == "fenced" || p.Phase == "verified") && !p.FencedAt.IsZero() {
+		h.fences.Store(id, p)
+		if h.admitted {
+			return h.expected, nil
+		}
+	} else if prior, ok := h.fences.Load(id); ok {
+		fence := prior.(pool.Placement)
+		if !sameBinding(p, fence) || h.admitted || p.Phase != "active" || !p.FencedAt.IsZero() {
+			return pool.Placement{}, pool.ErrStale
+		}
+		// Preserve the observed fence in durable stop evidence, so a
+		// restart with the stale reader cannot reopen this placement.
+		return fence, nil
 	}
 	return p, nil
 }
@@ -75,10 +90,15 @@ type stamp func(int64) (producer.Confirmation, error)
 
 var yieldToStop = errors.New("a stop preceded effective dispatch")
 
+type stopPair struct {
+	workload    producer.Confirmation
+	monitorDone <-chan struct{}
+}
+
 // Stops take their place immediately. New starts wait outside the clock
 // lock until earlier observations have cleared, so they cannot pass a
 // queued stop or count time waiting for a previous admission.
-func (w *worker) capture(ctx context.Context, c producer.Confirmation, opening bool, pair *producer.Confirmation) (stamp, stamp, chan struct{}, error) {
+func (w *worker) capture(ctx context.Context, c producer.Confirmation, opening bool, pair *stopPair) (stamp, stamp, chan struct{}, error) {
 	for {
 		w.clock.Lock()
 		prev := w.tail
@@ -102,11 +122,16 @@ func (w *worker) capture(ctx context.Context, c producer.Confirmation, opening b
 		first, err := w.owner.CaptureForStage(c)
 		var second stamp
 		if pair != nil && err == nil {
-			end := *pair
+			end := pair.workload
 			end.Kind = usage.WorkloadStop
 			second, err = w.owner.CaptureForStage(end)
 		}
 		w.clock.Unlock()
+		// Neither draining a cancelled probe nor waiting for a prior
+		// admission may inflate session time. Join before persistence.
+		if pair != nil {
+			<-pair.monitorDone
+		}
 		if prev != nil {
 			<-prev
 		}
@@ -134,7 +159,7 @@ func (w *worker) observe(ctx context.Context, p pool.Placement, c producer.Confi
 	}
 }
 
-func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirmation, kind string, validate func() error, pair *producer.Confirmation) (<-chan error, error) {
+func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirmation, kind string, validate func() error, pair *stopPair) (<-chan error, error) {
 	opening := kind == usage.SessionStart || kind == usage.WorkloadStart
 	c.Kind = kind
 	first, second, finished, err := w.capture(ctx, c, opening, pair)
@@ -234,7 +259,8 @@ func (w *worker) enqueue(p pool.Placement, stamped producer.Confirmation) chan e
 	return ack
 }
 
-func (w *worker) persist(h *witnessHistory) error {
+func (w *worker) persist() error {
+	h := w.history
 	var failure error
 	for r := range w.records {
 		if failure == nil {

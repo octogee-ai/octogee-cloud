@@ -83,7 +83,7 @@ type Runtime struct{ state *worker }
 type worker struct {
 	fault   error
 	cfg     Config
-	history History
+	history *witnessHistory
 	owner   *producer.Owner
 	ctx     context.Context
 	cancel  context.CancelCauseFunc
@@ -105,7 +105,7 @@ func Run(ctx context.Context, cfg Config, history History, serve func(context.Co
 	if history == nil || serve == nil || !pool.ValidWorkerID(cfg.Lifecycle.WorkerID) || !pool.ValidWorkerID(cfg.Realm) || cfg.MaxConcurrent < 1 || cfg.MaxConcurrent > 32 {
 		return pool.ErrInvalid
 	}
-	bindings := &witnessHistory{history: history}
+	bindings := &witnessHistory{History: history}
 	var watcherFailure error
 	err := producer.RunOwner(ctx, cfg.Lifecycle, cfg.EvidenceDir, bindings, func(ctx context.Context, o *producer.Owner) error {
 		s, err := o.Status()
@@ -131,12 +131,12 @@ func Run(ctx context.Context, cfg Config, history History, serve func(context.Co
 		run, cancel := context.WithCancelCause(ctx)
 		defer cancel(nil)
 		w := &worker{
-			cfg: cfg, history: history, owner: o, ctx: run, cancel: cancel,
+			cfg: cfg, history: bindings, owner: o, ctx: run, cancel: cancel,
 			active: make(map[string]string), remaining: s.AvailableStarts,
 			sequence: s.Confirmed, records: make(chan record, 3*cfg.MaxConcurrent),
 		}
 		flushed := make(chan error, 1)
-		go func() { flushed <- w.persist(bindings) }()
+		go func() { flushed <- w.persist() }()
 		err = invoke(func() error { return serve(run, &Runtime{state: w}) })
 		// Fence registration before waiting. Even on shutdown the owner stays
 		// open until every running callback has actually returned.
@@ -216,6 +216,9 @@ func (w *worker) acquire(q Request) error {
 func (w *worker) release(id string, unused int64) {
 	w.mu.Lock()
 	w.remaining += unused
+	// The final stop has recorded the fence in the owner, or this
+	// worker has failed closed. Never carry a cache across slots.
+	w.history.fences.Delete(id)
 	delete(w.active, id)
 	w.mu.Unlock()
 	w.jobs.Done()
@@ -225,6 +228,9 @@ func (w *worker) admit(ctx context.Context, q Request) (pool.Placement, error) {
 	if ctx.Err() != nil {
 		return pool.Placement{}, context.Cause(ctx)
 	}
+	if _, revoked := w.history.fences.Load(q.PlacementID); revoked {
+		return pool.Placement{}, pool.ErrStale
+	}
 	p, err := w.history.Admit(ctx, q.PlacementID, q.Epoch)
 	if err != nil {
 		return pool.Placement{}, err
@@ -233,7 +239,8 @@ func (w *worker) admit(ctx context.Context, q Request) (pool.Placement, error) {
 		return pool.Placement{}, context.Cause(ctx)
 	}
 	now := time.Now()
-	if p.TenantID != q.TenantID || p.BuilderID != q.BuilderID || p.PlacementID != q.PlacementID || p.Epoch != q.Epoch ||
+	_, revoked := w.history.fences.Load(q.PlacementID)
+	if revoked || p.TenantID != q.TenantID || p.BuilderID != q.BuilderID || p.PlacementID != q.PlacementID || p.Epoch != q.Epoch ||
 		p.WorkspaceID != q.WorkspaceID || p.Realm != w.cfg.Realm || p.WorkerID != w.cfg.Lifecycle.WorkerID ||
 		p.Phase != "active" || !p.FencedAt.IsZero() || p.ConfirmedAt.IsZero() || p.ConfirmedAt.After(now) || p.ExpiresAt.UnixMilli() <= now.UnixMilli() {
 		return pool.Placement{}, pool.ErrStale
@@ -344,8 +351,10 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		probe, stop := context.WithCancel(leased)
 		checked := make(chan struct{})
 		go func() { defer close(checked); w.watchLease(probe, cancel, q, p, deadline) }()
-		defer func() { stop(); <-checked }()
-		defer func() { stopped, stopErr = w.write(leased, p, session, usage.SessionStop, nil, &base) }()
+		defer func() {
+			stop()
+			stopped, stopErr = w.write(leased, p, session, usage.SessionStop, nil, &stopPair{base, checked})
+		}()
 		result := w.execute(leased, deadline, work)
 		// Later caller cancellation during persistence cannot change an
 		// already completed task into an unsuccessful attempt.
@@ -413,6 +422,9 @@ func (w *worker) watchLease(ctx context.Context, cancel context.CancelCauseFunc,
 			probe, end := context.WithTimeout(ctx, 3*time.Second)
 			err := w.verifyWorkspace(probe, q, p, deadline)
 			end()
+			if ctx.Err() != nil {
+				return
+			}
 			if err != nil {
 				cancel(err)
 				return
