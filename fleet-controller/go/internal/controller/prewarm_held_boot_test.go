@@ -514,6 +514,9 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 	f.report(3)
 	f.now += 5
 	f.tick(secondOpID)
+	// A second tick after PublishGuestImage with no post-publish agent report must keep booting instead of suspending.
+	f.now += 5
+	f.tick(secondOpID)
 	if strings.Join(guest.events, ",") != "resume,publish" || f.op(secondOpID).Output["prewarmState"] != "booting" {
 		t.Fatalf("expected publish without immediate suspend before restarted agent check-in: events=%v op=%+v", guest.events, f.op(secondOpID))
 	}
