@@ -617,9 +617,14 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		if idleSleepMs <= 0 {
 			idleSleepMs = int64(parsePositiveDurationMs(env, "SLEEP_IDLE_MS", time.Duration(loops.DefaultIdleSleepMs)*time.Millisecond) / time.Millisecond)
 		}
+		var reaperKubeClient sleepdriver.KubeRESTClient
+		if k8sClient != nil {
+			reaperKubeClient = k8sClient
+		}
 		sleepReaper := loops.NewSleepReaper(loops.SleepReaperDeps{
 			Store:          &loops.PlatformSleepReaperStore{Store: store},
 			Driver:         drv,
+			KubeClient:     reaperKubeClient,
 			Supervisor:     sleepSupervisor,
 			WakeGateway:    deployments.wakeGateway,
 			TryLockGateway: deployments.tryGatewayMutation,

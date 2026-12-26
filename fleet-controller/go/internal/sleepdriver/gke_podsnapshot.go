@@ -103,17 +103,12 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 	}
 	ns := defaultNamespace(target.Namespace)
 
-	podName := strings.TrimSpace(target.PodName)
-	podUID := strings.TrimSpace(target.PodUID)
-	nodeHint := ""
-	if podName == "" || podUID != "" {
-		pod, err := resolveActiveGatewayPod(ctx, d.client, ns, target.GatewayID, podName, podUID)
-		if err != nil {
-			return SnapshotRef{}, err
-		}
-		podName = pod.Name
-		nodeHint = pod.NodeName
+	pod, err := resolveActiveGatewayPod(ctx, d.client, ns, target.GatewayID, strings.TrimSpace(target.PodName), strings.TrimSpace(target.PodUID))
+	if err != nil {
+		return SnapshotRef{}, err
 	}
+	podName := pod.Name
+	nodeHint := pod.NodeName
 
 	triggerName := manualTriggerName(target.GatewayID, target.SleepEpoch)
 	triggerMeta := map[string]any{
@@ -171,7 +166,7 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 		// rejection (400/403/422) proving the patch was never applied. On
 		// ambiguous/concurrent errors (timeout, network error, 404, 5xx),
 		// preserve the snapshot for recovery.
-		if isDeterministicKubeRejection(err) {
+		if IsDeterministicKubeRejection(err) {
 			cleanupOrphan()
 		}
 		return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)

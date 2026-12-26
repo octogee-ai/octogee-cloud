@@ -243,7 +243,7 @@ func (d *K8sCheckpointDriver) Freeze(ctx context.Context, target GatewaySleepTar
 		// rejection (400/403/422) proving the patch was never applied. On
 		// ambiguous/concurrent errors (timeout, network error, 404, 5xx),
 		// preserve the checkpoint for recovery.
-		if isDeterministicKubeRejection(err) {
+		if IsDeterministicKubeRejection(err) {
 			cleanupOrphan()
 		}
 		return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)
