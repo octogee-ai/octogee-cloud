@@ -38,12 +38,19 @@ def require(condition):
 
 
 @contextmanager
-def open_descriptor(name, flags, *, dir_fd):
+def descriptor(name, flags, *, dir_fd):
     fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
     try:
         yield fd
     finally:
         os.close(fd)
+
+
+class DescriptorPins(ExitStack):
+    """Own descriptors until all operations that need their inodes finish."""
+
+    def pin(self, name, flags, *, dir_fd):
+        return self.enter_context(descriptor(name, flags, dir_fd=dir_fd))
 
 
 def require_worker_access(fd, *, read=False):
@@ -107,7 +114,7 @@ def install(root, interrupted):
     expected = image_mount(root)
     # On failure undo only entries created by this invocation, in reverse
     # order, while their verified parent descriptors are still open.
-    with ExitStack() as handles, ExitStack() as rollback:
+    with DescriptorPins() as handles, ExitStack() as rollback:
         # All image paths below are recipe constants. Pin every component
         # and never follow an image link, including at the final write.
         dirs = {}
@@ -141,7 +148,7 @@ def install(root, interrupted):
             flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
             created = False
             try:
-                fd = handles.enter_context(open_descriptor(name, flags, dir_fd=base))
+                fd = handles.pin(name, flags, dir_fd=base)
             except FileNotFoundError:
                 if not path:
                     raise
@@ -150,7 +157,7 @@ def install(root, interrupted):
                 check()
                 os.mkdir(name, 0o700, dir_fd=reserved)
                 try:
-                    fd = handles.enter_context(open_descriptor(name, flags, dir_fd=reserved))
+                    fd = handles.pin(name, flags, dir_fd=reserved)
                     pinned = os.fstat(fd)
                     ops["move"](reserved, name, base, name)
                 except BaseException:
@@ -173,7 +180,7 @@ def install(root, interrupted):
             info = os.stat(name, dir_fd=base, follow_symlinks=False)
             require(stat.S_ISREG(info.st_mode))
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            with open_descriptor(name, flags, dir_fd=base) as fd:
+            with descriptor(name, flags, dir_fd=base) as fd:
                 require(mount_id(fd) == expected and stat.S_ISREG(os.fstat(fd).st_mode))
                 if module:
                     require_worker_access(fd, read=True)
@@ -299,7 +306,7 @@ def install(root, interrupted):
             check()
             flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             # The original descriptor pins the inode even under EMFILE.
-            fd = handles.enter_context(open_descriptor(name, flags, dir_fd=dirs[path]))
+            fd = handles.pin(name, flags, dir_fd=dirs[path])
             outputs[fd] = data
             track(dirs[path], name, os.fstat(fd), os.unlink)
             pending = memoryview(data)
@@ -314,13 +321,13 @@ def install(root, interrupted):
         # Pin the links independently of their private names so all
         # scratch cleanup finishes while rollback is still armed.
         check()
-        with ExitStack() as cleanup:
+        with DescriptorPins() as cleanup:
             base = root_fd
             scratch = ".openshell-" + secrets.token_hex(16)
             os.mkdir(scratch, 0o700, dir_fd=reserved)
             try:
                 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-                private = cleanup.enter_context(open_descriptor(scratch, flags, dir_fd=reserved))
+                private = cleanup.pin(scratch, flags, dir_fd=reserved)
                 scratch_info = os.fstat(private)
                 ops["move"](reserved, scratch, base, scratch)
             except BaseException:
@@ -345,7 +352,7 @@ def install(root, interrupted):
                 os.symlink(target, name, dir_fd=private)
                 cleanup.callback(unlink_private, name)
                 flags = os.O_SYMLINK if sys.platform == "darwin" else os.O_PATH | os.O_NOFOLLOW
-                pin = handles.enter_context(open_descriptor(name, flags, dir_fd=private))
+                pin = handles.pin(name, flags, dir_fd=private)
                 info = os.fstat(pin)
                 require(stat.S_ISLNK(info.st_mode) and os.readlink(name, dir_fd=private) == target)
                 check()
