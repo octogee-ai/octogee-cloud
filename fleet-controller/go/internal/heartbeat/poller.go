@@ -29,7 +29,7 @@ type OpenClawProcessReport struct {
 }
 
 type GatewayFleetState struct {
-	CoachConnectedAt *int64                 `json:"coachConnectedAt,omitempty"`
+	CoachConfirmedAt *int64                 `json:"coachConfirmedAt,omitempty"`
 	Status           string                 `json:"status"`
 	Version          string                 `json:"version,omitempty"`
 	OpenClawVersion  string                 `json:"openclawVersion,omitempty"`
@@ -41,7 +41,7 @@ type GatewayFleetState struct {
 }
 
 type GatewayHeartbeatRecord struct {
-	CoachConnectedAt *int64                 `json:"-"`
+	CoachConfirmedAt *int64                 `json:"-"`
 	HasAssignment    bool                   `json:"-"`
 	Status           string                 `json:"status"`
 	MountedCustomers []string               `json:"mountedCustomers"`
@@ -77,12 +77,12 @@ func ParseFleetStateResponse(raw []byte) *GatewayFleetState {
 	}
 	// Omission identifies older supervisors. A malformed or null receipt
 	// from a participating guest never establishes a fresh connection.
-	if raw, present := m["coachConnectedAt"]; present {
+	if raw, present := m["coachConfirmedAt"]; present {
 		at, _ := raw.(float64)
 		if at <= 0 || at != float64(int64(at)) {
 			at = 0
 		}
-		out.CoachConnectedAt = new(int64(at))
+		out.CoachConfirmedAt = new(int64(at))
 	}
 	if v, ok := m["version"].(string); ok && v != "" {
 		out.Version = v
@@ -319,7 +319,7 @@ func (p *Poller) applyObservation(ctx context.Context, gatewayID string, state *
 	rec := GatewayHeartbeatRecord{
 		Status:           state.Status,
 		HasAssignment:    len(assigned) > 0,
-		CoachConnectedAt: state.CoachConnectedAt,
+		CoachConfirmedAt: state.CoachConfirmedAt,
 		MountedCustomers: mounted,
 		ConfiguredUser:   state.ConfiguredUser,
 		OpenClawProcess:  state.OpenClawProcess,

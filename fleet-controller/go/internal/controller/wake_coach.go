@@ -5,8 +5,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 )
 
-// Once per occupied VM boot, wait for the workspace Coach to authenticate.
-// A retained process can survive suspension with a stale connection timestamp.
+// Once per occupied VM boot, require a fresh login or a verified reply
+// on the retained authenticated Coach socket. Time alone never opens the gate.
 func wakeCoachSlug(rt platformstate.FleetRegistryRecord) string {
 	if value(rt.Runtime) != "gce-vm" || !rt.HasWakeOwner() {
 		return ""
@@ -45,11 +45,11 @@ func recordWakeCoach(report map[string]any, rt platformstate.FleetRegistryRecord
 		report[field] = rt.Heartbeat[field]
 		return
 	}
-	if rec.CoachConnectedAt == nil {
+	if rec.CoachConfirmedAt == nil {
 		return // Legacy guest, scoped to this assignment and boot.
 	}
 	report[field] = float64(0)
-	if at := *rec.CoachConnectedAt; at >= boot && at <= now+15000 {
+	if at := *rec.CoachConfirmedAt; at >= boot && at <= now+15000 {
 		report[field] = float64(boot)
 	}
 }

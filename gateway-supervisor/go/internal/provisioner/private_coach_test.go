@@ -122,7 +122,7 @@ func TestFleetStateWakeCoach(t *testing.T) {
 	opts := ServerOptions{GatewayID: "gw", PublicKey: pub, OpenClawDir: root, LookupEnv: lookup, Lifecycle: l, Runtime: rt}
 	h := NewHTTPHandler(opts)
 	const wake = `{"requestId":"id","gatewayId":"gw","wakeCoachSlug":"alice"}`
-	if state := readFleetState(t, h, key, wake, 200); state["coachConnectedAt"] != float64(0) {
+	if state := readFleetState(t, h, key, wake, 200); state["coachConfirmedAt"] != float64(0) {
 		t.Errorf("unmounted workspace: %v", state)
 	}
 	mountFixtureWorkspace(t, l, "alice")
@@ -136,7 +136,7 @@ func TestFleetStateWakeCoach(t *testing.T) {
 		{wake, nil, 401, nil},
 		{`{"requestId":"id","gatewayId":"gw","wakeCoachSlug":"bob"}`, key, 200, float64(0)},
 	} {
-		if state := readFleetState(t, h, c.key, c.body, c.code); state["coachConnectedAt"] != c.want {
+		if state := readFleetState(t, h, c.key, c.body, c.code); state["coachConfirmedAt"] != c.want {
 			t.Errorf("unexpected Coach receipt: %v", state)
 		}
 	}
@@ -144,7 +144,7 @@ func TestFleetStateWakeCoach(t *testing.T) {
 		t.Helper()
 		state := readFleetState(t, h, key, wake, 200)
 		users, _ := state["customers"].([]any)
-		if state["status"] != "ready" || len(users) != 1 || users[0] != "alice" || state["coachConnectedAt"] != float64(want) {
+		if state["status"] != "ready" || len(users) != 1 || users[0] != "alice" || state["coachConfirmedAt"] != float64(want) {
 			t.Errorf("want Coach receipt %d and intact ready heartbeat, got %v", want, state)
 		}
 	}
@@ -176,6 +176,9 @@ func TestFleetStateWakeCoach(t *testing.T) {
 	})
 	defer client.Close()
 	l.RPC = client
+	check(t, when)
+	coach["lastConnectedAt"] = when - 60000
+	coach["lastTransportActivityAt"] = when
 	check(t, when)
 	snapshot["partial"] = true
 	check(t, 0)
@@ -285,7 +288,7 @@ func TestFleetStateWakeCoach(t *testing.T) {
 						want = 0
 					}
 					var s map[string]any
-					if r.rec.Code != 200 || json.Unmarshal(r.rec.Body.Bytes(), &s) != nil || s["coachConnectedAt"] != float64(want) {
+					if r.rec.Code != 200 || json.Unmarshal(r.rec.Body.Bytes(), &s) != nil || s["coachConfirmedAt"] != float64(want) {
 						t.Errorf("want Coach receipt %d, got %s", want, r.rec.Body)
 					}
 				}
@@ -318,4 +321,36 @@ func TestFleetStateWakeCoach(t *testing.T) {
 	check(t, 0)
 	l.RPC = client
 	check(t, 0)
+}
+
+// A parked VM can resume without dropping a socket. Neither elapsed time,
+// a delivered message nor a pre-resume challenge confirms current ingress.
+func TestWakeCoachSurvivingSocket(t *testing.T) {
+	const boot int64 = 500_000
+	var probes wakeCoachProbes
+	row := map[string]any{"accountId": "alice-coach", "connected": true, "running": true, "lifecycle": "ready", "lastConnectedAt": boot - 100_000, "lastInboundAt": boot + 1}
+	rpc := wakeStatusRPC{status: func(context.Context) (any, error) {
+		return map[string]any{"channelAccounts": map[string]any{"mattermost": []any{row}}}, nil
+	}}
+	for _, tc := range []struct {
+		proof any
+		want  int64
+	}{
+		{nil, boot - 100_000}, {boot - 1, boot - 1}, {boot - 1, boot - 1},
+		{float64(boot) + 0.5, boot - 100_000}, {"500001", boot - 100_000},
+		{boot, boot}, {boot + 30_000, boot + 30_000},
+	} {
+		row["lastTransportActivityAt"] = tc.proof
+		if got := probes.connectedAt(t.Context(), rpc, "alice"); got != tc.want {
+			t.Errorf("login predates boot, transport=%v: got %d, want %d", tc.proof, got, tc.want)
+		}
+	}
+	for k, bad := range map[string]any{"lastConnectedAt": nil, "accountId": "other-coach", "running": false, "connected": false, "ingressUnavailable": true, "lifecycle": "starting"} {
+		old := row[k]
+		row[k] = bad
+		if got := probes.connectedAt(t.Context(), rpc, "alice"); got != 0 {
+			t.Errorf("transport accepted despite %s=%v", k, bad)
+		}
+		row[k] = old
+	}
 }

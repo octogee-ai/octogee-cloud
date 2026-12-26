@@ -49,7 +49,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 		result := map[string]any{"status": "ready", "customers": []string{slug}, "gatewayId": id}
 		at := <-replies
 		if probe != "" && at != nil {
-			result["coachConnectedAt"] = at
+			result["coachConfirmedAt"] = at
 		}
 		if err := json.NewEncoder(w).Encode(result); err != nil {
 			t.Error(err)
@@ -139,7 +139,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 	slow := snapshot()
 	tick(start, slug, float64(start))
 	timeout := legacy
-	timeout.CoachConnectedAt = new(int64)
+	timeout.CoachConfirmedAt = new(int64)
 	reject("delayed Coach timeout", slow, timeout)
 	reject("pre-confirmation empty roster", slow, heartbeat.GatewayHeartbeatRecord{Status: "ready", HasAssignment: true})
 
@@ -210,7 +210,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 	reject("conflicting owner", conflict, legacy)
 	connected := start + 1
 	check(snapshot().WriteHeartbeat(ctx, id, heartbeat.GatewayHeartbeatRecord{
-		Status: "ready", HasAssignment: true, MountedCustomers: []string{"bob"}, CoachConnectedAt: &connected}))
+		Status: "ready", HasAssignment: true, MountedCustomers: []string{"bob"}, CoachConfirmedAt: &connected}))
 	if live := current(); !live.WakeOwnerMatches() || live.Heartbeat["coachReadyForBoot"] != float64(connected) {
 		t.Fatal("replacement owner was not confirmed")
 	}

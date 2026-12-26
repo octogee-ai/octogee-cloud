@@ -325,8 +325,8 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 			"finishedImports":   finishedImports(opts.OpenClawDir, migrating),
 			"configuredBuilder": configured,
 		}
-		// Only Fleet knows the VM start time. Return the actual Mattermost
-		// authentication timestamp so it can discard a pre-suspend connection.
+		// Only Fleet knows the VM start time. Return the latest confirmed
+		// challenge send time so a delayed pre-suspend reply cannot grant readiness.
 		// Zero is explicit negative evidence. Omission means an older supervisor.
 		if slug, _ := body["wakeCoachSlug"].(string); slug != "" {
 			var connectedAt int64
@@ -335,7 +335,7 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 				l.IsConfiguredUser(slug) && len(users) == 1 && users[0] == slug {
 				connectedAt = l.wakeCoach.connectedAt(r.Context(), l.RPC, slug)
 			}
-			resp["coachConnectedAt"] = connectedAt
+			resp["coachConfirmedAt"] = connectedAt
 		}
 		if slug, _ := body["privateProjectCoachSlug"].(string); identity.IsValidUsername(slug) {
 			path := strings.TrimSpace(lookup("OPENCLAW_CONFIG_PATH"))
@@ -544,7 +544,7 @@ func (p *wakeCoachProbes) connectedAt(parent context.Context, rpc GatewayRPCClie
 			defer cancel()
 			status, err := rpc.MattermostStatus(ctx)
 			if err == nil && ctx.Err() == nil {
-				call.at = coachConnectedAt(status, slug)
+				call.at = coachConfirmedAt(status, slug)
 			}
 			p.mu.Lock()
 			p.active = nil
@@ -569,7 +569,7 @@ func (p *wakeCoachProbes) connectedAt(parent context.Context, rpc GatewayRPCClie
 	}
 }
 
-func coachConnectedAt(status any, slug string) int64 {
+func coachConfirmedAt(status any, slug string) int64 {
 	if asMap(status)["partial"] == true {
 		return 0
 	}
@@ -588,7 +588,17 @@ func coachConnectedAt(status any, slug string) int64 {
 		account["lifecycle"] != "ready" || account["ingressUnavailable"] == true {
 		return 0
 	}
-	at, ok := jsonNumberFloat(account["lastConnectedAt"])
+	login := coachTimestamp(account["lastConnectedAt"])
+	if login == 0 {
+		return 0
+	}
+	// In the pinned Mattermost monitor this is the send time of a matched
+	// authenticated application ping. A protocol pong or event is insufficient.
+	return max(login, coachTimestamp(account["lastTransportActivityAt"]))
+}
+
+func coachTimestamp(raw any) int64 {
+	at, ok := jsonNumberFloat(raw)
 	if !ok || at <= 0 || at > 9007199254740991 || at != float64(int64(at)) {
 		return 0
 	}
