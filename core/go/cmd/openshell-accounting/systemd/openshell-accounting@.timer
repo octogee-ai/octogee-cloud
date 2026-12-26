@@ -1,0 +1,10 @@
+[Unit]
+Description=Reconcile one local TEST usage ledger after UTC midnight
+
+[Timer]
+OnCalendar=*-*-* 00:15:00 UTC
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

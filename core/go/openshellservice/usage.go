@@ -443,7 +443,7 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 		return empty, err
 	}
 	defer rollbackUsage(ctx, tx)
-	data, err := readProjection(ctx, tx, q, 50000)
+	data, err := readProjection(ctx, tx, q, 50000, false)
 	if err != nil {
 		return empty, err
 	}
@@ -463,16 +463,7 @@ type projectionInput struct {
 	owned   allocations
 }
 
-func readProjection(ctx context.Context, tx pgx.Tx, q usage.Query, maxEvents int) (projectionInput, error) {
-	var empty projectionInput
-	// Resolve stop eligibility against the placement in this snapshot,
-	// including a concurrent fence which committed after ingestion.
-	// Count on the same snapshot to reserve a single contiguous replay
-	// buffer. Bound the index scan even when the history is over budget.
-	// The losing owner of a sequence collision may have no primary event.
-	// Ingestion deduplicates each disputed batch and excludes primary
-	// copies. Both scans can stop at the visible replay budget.
-	rows, err := tx.Query(ctx, `WITH evidence AS NOT MATERIALIZED (
+const projectionSQL = `WITH evidence AS NOT MATERIALIZED (
         SELECT worker,boot,body,coalesce((
             SELECT true FROM openshell_test.usage_late_starts l
             WHERE (l.worker,l.boot,l.seq)=(u.worker,u.boot,u.seq)
@@ -499,7 +490,18 @@ func readProjection(ctx context.Context, tx pgx.Tx, q usage.Query, maxEvents int
         FROM evidence e JOIN openshell_test.usage_sources s USING(worker,boot)
         LEFT JOIN openshell_test.placements p ON e.body->>'kind'='session_stop' AND p.id=e.body->>'placementId'
         WHERE (SELECT n FROM budget)<$3
-        LIMIT $3`, q.TenantID, q.BuilderID, maxEvents+1)
+        LIMIT $3`
+
+func readProjection(ctx context.Context, tx pgx.Tx, q usage.Query, maxEvents int, offline bool) (projectionInput, error) {
+	var empty projectionInput
+	// Resolve stop eligibility against the placement in this snapshot,
+	// including a concurrent fence which committed after ingestion.
+	// Count on the same snapshot to reserve a single contiguous replay
+	// buffer. Bound the index scan even when the history is over budget.
+	// The losing owner of a sequence collision may have no primary event.
+	// Ingestion deduplicates each disputed batch and excludes primary
+	// copies. Both scans can stop at the visible replay budget.
+	rows, err := tx.Query(ctx, projectionSQL, q.TenantID, q.BuilderID, maxEvents+1)
 	if err != nil {
 		return empty, err
 	}
@@ -555,7 +557,7 @@ func readProjection(ctx context.Context, tx pgx.Tx, q usage.Query, maxEvents int
 	if len(events)+len(overlaps) != count {
 		return empty, pool.ErrConflict
 	}
-	owned, err := readAllocations(ctx, tx, q, maxEvents-count, overlaps)
+	owned, err := readAllocations(ctx, tx, q, maxEvents-count, overlaps, offline)
 	if err != nil {
 		return empty, err
 	}

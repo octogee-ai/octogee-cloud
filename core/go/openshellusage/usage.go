@@ -125,6 +125,17 @@ type evidence struct {
 	ambiguous   bool
 }
 
+func (p *evidence) add(e *Event) {
+	endpoint := &p.start
+	if strings.HasSuffix(e.Kind, "_stop") {
+		endpoint = &p.stop
+	}
+	if *endpoint != nil {
+		p.ambiguous = true
+	}
+	*endpoint = e
+}
+
 func (p evidence) confirmed() bool {
 	a, b := p.start, p.stop
 	return !p.ambiguous && a != nil && b != nil &&
@@ -173,17 +184,10 @@ func pairBoot(boot []*Event, q Query) (map[attempt]evidence, bool, error) {
 			if e.TenantID != q.TenantID || e.BuilderID != q.BuilderID {
 				continue
 			}
-			activity, transition, _ := strings.Cut(e.Kind, "_")
+			activity, _, _ := strings.Cut(e.Kind, "_")
 			key := attempt{e.PlacementID, e.AttemptID, activity, e.Epoch}
 			p := pairs[key]
-			endpoint := &p.start
-			if transition == "stop" {
-				endpoint = &p.stop
-			}
-			if *endpoint != nil {
-				p.ambiguous = true
-			}
-			*endpoint = e
+			p.add(e)
 			pairs[key] = p
 		}
 		previous = latest

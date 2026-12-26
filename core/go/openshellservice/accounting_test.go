@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -46,6 +47,18 @@ func TestUsageArchiveCorrections(t *testing.T) {
 	first, err := a.Refresh(ctx, q, 0, sign(0))
 	if err != nil || first.Pending != 1 || first.BuilderMS != 0 || first.AllocatedMS != 20000 || first.Revision != 1 {
 		t.Fatal("open session", first, err)
+	}
+	// Upgrade from the manual-only ledger. Unknown fingerprints cannot
+	// be inferred from a replacement bundle. Re-index matching evidence
+	// without consuming a revision or modifying the historical receipt.
+	s.mustExec(t, ctx, "ALTER TABLE openshell_test.usage_days DROP COLUMN witness_index")
+	requireOK(t, a.Install(ctx))
+	if _, err := a.Refresh(ctx, q, 1, sign(1)); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("unproven upgrade", err)
+	}
+	reindexed, err := a.Refresh(ctx, q, 1, sign(0))
+	if err != nil || reindexed.Revision != 1 || !reindexed.AsOf.Equal(first.AsOf) {
+		t.Fatal("upgrade spent a revision", reindexed, err)
 	}
 	requireOK(t, s.Collect(ctx, "node", events[1:]))
 	bad := sign(0)
@@ -193,21 +206,21 @@ func TestUsageArchiveIndexedHistory(t *testing.T) {
 }
 
 // Keep interactive limits unchanged while permitting a bounded offline
-// correction beyond 50,000 observations on one boot.
+// correction beyond 100,000 observations on one boot.
 func TestUsageArchiveBeyondInteractiveLimit(t *testing.T) {
 	ctx := t.Context()
 	s, q, events := journal(t)
 	q.FromMS = time.Now().UTC().Truncate(24 * time.Hour).Add(-48 * time.Hour).UnixMilli()
 	q.ToMS = q.FromMS + 86400000
 	from := time.UnixMilli(q.FromMS)
-	p := pool.Placement{PlacementID: "lease", Epoch: 3, TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: "node", WorkspaceID: "uid", ReservedAt: from.Add(-time.Minute), ConfirmedAt: from, ExpiresAt: from.Add(time.Minute), FencedAt: from.Add(time.Minute)}
+	p := pool.Placement{PlacementID: "lease", Epoch: 3, TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: "node", WorkspaceID: "uid", ReservedAt: from.Add(-time.Minute), ConfirmedAt: from, ExpiresAt: from.Add(2 * time.Minute), FencedAt: from.Add(2 * time.Minute)}
 	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p)
-	s.mustExec(t, ctx, "INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest) VALUES ('node', 'boot', $1, 50002, 50002)", q.FromMS)
+	s.mustExec(t, ctx, "INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest) VALUES ('node', 'boot', $1, 100002, 100002)", q.FromMS)
 	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
  SELECT 'node','boot',i,'owner','builder',i,
    (CASE WHEN i%2=1 THEN $1::jsonb ELSE $2::jsonb END) ||
    jsonb_build_object('sequence',i,'attemptId',((i+1)/2)::text,'monotonicMs',i,'unixMs',$3::bigint+i)
- FROM generate_series(1,50002) i`, events[0], events[1], q.FromMS)
+ FROM generate_series(1,100002) i`, events[0], events[1], q.FromMS)
 	if _, err := s.Report(ctx, q); !errors.Is(err, ErrReportLimit) {
 		t.Fatal("interactive limit changed", err)
 	}
@@ -219,8 +232,24 @@ func TestUsageArchiveBeyondInteractiveLimit(t *testing.T) {
 	raw, err := json.Marshal(sample)
 	requireOK(t, err)
 	r, err := a.Refresh(ctx, q, 0, []ClockProof{{Sample: sample, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), raw...))}})
-	if err != nil || r.Pending != 0 || r.BuilderMS != 25001 || r.SessionMS != 25001 {
+	if err != nil || r.Pending != 0 || r.BuilderMS != 50001 || r.SessionMS != 50001 {
 		t.Fatal("large snapshot", r, err)
+	}
+	// Even after all prior attempts have compacted, a new delivery at
+	// the last sequence can invalidate every earlier interval in that boot.
+	bad := events[1]
+	bad.Sequence, bad.MonotonicMS, bad.UnixMS = 100002, 100002, q.FromMS+100002
+	bad.AttemptID = "zzz"
+	if err := s.Collect(ctx, "node", []usage.Event{bad}); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("missing durable dispute", err)
+	}
+	fixed, err := a.Refresh(ctx, q, 1, []ClockProof{{Sample: sample, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), raw...))}})
+	if err != nil || fixed.BuilderMS != 0 || fixed.Pending != 50002 || fixed.Revision != 2 {
+		t.Fatal("late dispute did not replace prior day", fixed, err)
+	}
+	history, err := a.Read(ctx, q, true)
+	if err != nil || len(history) != 2 || history[0].BuilderMS != 50001 {
+		t.Fatal("lost evidence", history, err)
 	}
 }
 
@@ -358,5 +387,181 @@ func TestUsageArchiveDisconnectedWriter(t *testing.T) {
 			t.Fatal("disconnected writer retained global maintenance lock")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestScheduledReconciliation(t *testing.T) {
+	ctx := t.Context()
+	s, q, events := journal(t)
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	from := today.Add(-24 * time.Hour)
+	q.FromMS, q.ToMS = from.UnixMilli(), today.UnixMilli()
+	p := pool.Placement{PlacementID: "lease", Epoch: 3, TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: "node", WorkspaceID: "uid", ReservedAt: from.Add(-time.Minute), ConfirmedAt: from.Add(-time.Second), ExpiresAt: from.Add(time.Minute)}
+	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p)
+	events[0].UnixMS, events[1].UnixMS = q.FromMS-250, q.FromMS+1000
+	requireOK(t, s.Collect(ctx, "node", events[:1]))
+	pub, priv, err := ed25519.GenerateKey(nil)
+	requireOK(t, err)
+	a := UsageArchive{DB: s.db, Authority: pub}
+	requireOK(t, a.Install(ctx))
+	status := func(builder string) ReconciliationStatus {
+		t.Helper()
+		h, err := a.Monitor(ctx, q.TenantID, builder, 2)
+		requireOK(t, err)
+		return h
+	}
+	if status("builder").State != "missing" {
+		t.Fatal("invented first observation")
+	}
+	c := ClockSample{WorkerID: "node", BootID: "boot", MonotonicMS: 20000, UTCMS: events[0].UnixMS}
+	raw, err := json.Marshal(c)
+	requireOK(t, err)
+	proofs := []ClockProof{{Sample: c, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), raw...))}}
+	run := func() ReconciliationStatus {
+		t.Helper()
+		r, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 2, proofs)
+		requireOK(t, err)
+		return r
+	}
+	if r := run(); r.PendingDays != 2 || r.State != "pending" || r.ThroughMS != q.ToMS || status("other").State != "missing" {
+		t.Fatal("open interval or wrong scope", r)
+	}
+	if r := run(); r.MaxRevision != 1 {
+		t.Fatal("scheduled duplicate spent a revision", r)
+	}
+	requireOK(t, s.Collect(ctx, "node", events[1:]))
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 2, nil); err == nil {
+		t.Fatal("incomplete bundle overwrote history")
+	}
+	if r := run(); r.MaxRevision != 2 || r.State != "healthy" || status("builder").State != "healthy" {
+		t.Fatal("missing automatic correction", r)
+	}
+	both := q
+	both.FromMS -= 86400000
+	history, err := a.Read(ctx, both, true)
+	if err != nil || len(history) != 4 || history[1].BuilderMS != 250 || history[3].BuilderMS != 1000 {
+		t.Fatal("incorrect cross-midnight replacement", history, err)
+	}
+	// A manual quarantine must survive a delayed job's older evidence.
+	_, err = a.Refresh(ctx, q, 2, nil)
+	requireOK(t, err)
+	if status("builder").State != "stale" {
+		t.Fatal("health ignored newer manual revision")
+	}
+	before := status("builder")
+	if _, err = a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 2, proofs); err == nil {
+		t.Fatal("stale witness bundle replaced manual revision")
+	}
+	if h := status("builder"); h != before {
+		t.Fatal("failed schedule advanced health", h)
+	}
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 4, proofs); err == nil {
+		t.Fatal("unbounded maintenance window")
+	}
+}
+
+func TestMonitorUTCOffsetBoundaries(t *testing.T) {
+	midnight := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	start := midnight.Add(-5 * time.Second)
+	h := ReconciliationStatus{RanAt: start.Add(-time.Hour), ThroughMS: midnight.Add(-24 * time.Hour).UnixMilli()}
+	if !h.current(start, start, midnight.Add(-time.Millisecond)) {
+		t.Fatal("healthy cycle expired before UTC midnight")
+	}
+	if h.current(start, start, midnight) {
+		t.Fatal("slow response masked an unobserved closed day")
+	}
+	if h.current(start, start.Add(-3*time.Second), start) || h.current(start, start, start.Add(-time.Second)) {
+		t.Fatal("clock rollback went unobserved")
+	}
+}
+
+func TestUsageArchiveReplayLegacyCorrections(t *testing.T) {
+	ctx := t.Context()
+	a, q, samples := legacyCorrectionFixture(t)
+	history, err := a.Read(ctx, q, true)
+	requireOK(t, err)
+	if err := a.Reindex(ctx, q, 2, samples[:1]); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("replayed out of order", err)
+	}
+	if err := a.Reindex(ctx, q, 1, samples[:1]); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("incomplete proof set approved", err)
+	}
+	requireOK(t, a.Reindex(ctx, q, 1, samples))
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, samples[:1]); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("incomplete migration permitted safe-looking bundle", err)
+	}
+	if _, err := a.ReconcileDays(ctx, q.TenantID, "another", 1, nil); err != nil {
+		t.Fatal("migration blocked another owner", err)
+	}
+	for i := 0; i < 2; i++ {
+		requireOK(t, a.Reindex(ctx, q, 2, samples[:1]))
+		requireOK(t, a.Reindex(ctx, q, 1, samples))
+	}
+	got, err := a.Read(ctx, q, true)
+	if err != nil || !slices.Equal(got, history) {
+		t.Fatal("changed original receipts", got, err)
+	}
+	for _, days := range []int{1, 2} {
+		if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, days, samples); !errors.Is(err, pool.ErrConflict) {
+			t.Fatal("replayed withdrawal forgotten", days, err)
+		}
+	}
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 2, samples[:1]); err != nil {
+		t.Fatal("reconciled bundle rejected", err)
+	}
+	if _, err := a.Refresh(ctx, q, 2, samples); err != nil {
+		t.Fatal("manual reapproval rejected", err)
+	}
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 2, samples); err != nil {
+		t.Fatal("reapproved proof rejected", err)
+	}
+}
+
+func TestUsageArchiveReplayAcrossEmptySet(t *testing.T) {
+	ctx := t.Context()
+	a, q, samples := withdrawalFixture(t)
+	revisions := [][]ClockProof{samples, nil, samples[:1]}
+	for i, proofs := range revisions {
+		day, err := a.Refresh(ctx, q, i, proofs)
+		if err != nil || day.Revision != i+1 {
+			t.Fatal("missing revision", day, err)
+		}
+	}
+	_, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, samples[:1])
+	requireOK(t, err)
+	_, err = a.DB.Exec(ctx, `ALTER TABLE openshell_test.usage_days DROP COLUMN witness_index,DROP COLUMN masked_index;
+ DROP TABLE openshell_test.usage_withdrawals`)
+	requireOK(t, err)
+	requireOK(t, a.Install(ctx))
+	if status, err := a.Monitor(ctx, q.TenantID, q.BuilderID, 1); err != nil || status.State != "stale" {
+		t.Fatal("healthy receipt during upgrade", status, err)
+	}
+	for i, proofs := range revisions {
+		requireOK(t, a.Reindex(ctx, q, i+1, proofs))
+	}
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, samples); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("forgot withdrawal on empty set", err)
+	}
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, samples[:1]); err != nil {
+		t.Fatal("lost explicit reinstatement after empty set", err)
+	}
+}
+
+func TestUsageArchiveRefusesCorrectionGap(t *testing.T) {
+	ctx := t.Context()
+	a, q, samples := withdrawalFixture(t)
+	for i, proofs := range [][]ClockProof{samples, samples[:1], samples, samples[:1]} {
+		_, err := a.Refresh(ctx, q, i, proofs)
+		requireOK(t, err)
+	}
+	// A missing intermediate index must never replay withdrawal changes
+	// behind an already indexed correction or permit further changes.
+	_, err := a.DB.Exec(ctx, "UPDATE openshell_test.usage_days SET witness_index=NULL WHERE revision=2")
+	requireOK(t, err)
+	if err := a.Reindex(ctx, q, 2, samples[:1]); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("indexed past a later correction", err)
+	}
+	if _, err := a.Refresh(ctx, q, 4, samples); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("appended to a gapped correction history", err)
 	}
 }
