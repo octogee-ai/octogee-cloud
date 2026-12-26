@@ -1310,8 +1310,10 @@ func readRequestMetadata(body []byte) requestMetadata {
 	for _, field := range []string{"max_tokens", "max_output_tokens", "max_completion_tokens"} {
 		if v, exists := rec[field]; exists {
 			if f, ok := model.AsFiniteFloat64(v); ok && f > 0 {
-				meta.MaxOutputTokens = &f
-				break
+				if meta.MaxOutputTokens == nil || f > *meta.MaxOutputTokens {
+					val := f
+					meta.MaxOutputTokens = &val
+				}
 			}
 		}
 	}

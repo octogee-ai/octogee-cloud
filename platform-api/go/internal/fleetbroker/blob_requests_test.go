@@ -40,8 +40,15 @@ func TestGatewayBlobRequests(t *testing.T) {
 		key    string
 	}{
 		{"manifest/read-url", recoveryObject{}, 200, ".files/manifest.json"},
+		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0", "size": 2}, 200, ".files/manifest.json"},
+		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0", "size": 10 << 20}, 200, ".files/manifest.json"},
 		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0"}, 200, ".files/manifest.json"},
-		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "bad"}, 400, ""},
+		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0", "size": nil}, 400, ""},
+		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0", "size": "2"}, 400, ""},
+		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0", "size": 0}, 400, ""},
+		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0", "size": -1}, 400, ""},
+		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0", "size": 10<<20 + 1}, 400, ""},
+		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "bad", "size": 2}, 400, ""},
 		{"materialization/manifest/read-url", recoveryObject{"projectSlug": "demo"}, 200, "projects/demo/.files/manifest.json"},
 		{"materialization/read-url", recoveryObject{"path": "projects/demo/a b", "size": 3, "sha256": hash}, 200, "projects/demo/.objects/" + hash},
 		{"materialization/read-url", recoveryObject{"path": "notes/x", "workspace": true, "size": 3, "sha256": hash}, 200, ".objects/" + hash},
@@ -70,6 +77,16 @@ func TestGatewayBlobRequests(t *testing.T) {
 		}
 		if tc.path == "project/upload-url" && (blobs.previous.ContentLength == nil || *blobs.previous.ContentLength != 3 || blobs.previous.ContentMD5 == "" || blobs.previous.IfGenerationMatch != "0") {
 			t.Fatal(blobs.previous)
+		}
+		if tc.path == "manifest/write-url" {
+			if _, hasSize := tc.input["size"]; hasSize {
+				wantSize, _ := integer(tc.input["size"])
+				if blobs.previous.ContentLength == nil || *blobs.previous.ContentLength != wantSize {
+					t.Fatalf("manifest/write-url did not bind ContentLength=%d: %+v", wantSize, blobs.previous)
+				}
+			} else if blobs.previous.ContentLength != nil {
+				t.Fatalf("legacy manifest/write-url omitting size should not set ContentLength: %+v", blobs.previous)
+			}
 		}
 		if tc.path == "upload-url" && (blobs.previous.ContentLength == nil || *blobs.previous.ContentLength != 3) {
 			t.Fatalf("generic upload-url did not bind ContentLength: %+v", blobs.previous)
@@ -124,6 +141,59 @@ func TestGenericBlobUploadURLSignsContentLengthAndRejectsNegativeLength(t *testi
 		ContentLength: &neg,
 	}, fixedNow.Add(5*time.Minute)); err == nil {
 		t.Fatal("expected GCSBlobStore.SignedURL to reject negative ContentLength")
+	}
+}
+
+func TestManifestWriteURLSignsContentLengthForGCSAndS3(t *testing.T) {
+	store, b := snapshotFixture()
+	store.slugs = map[string]*platformstate.PlatformUserRecord{"alice": store.users["u1"]}
+	fixedNow := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	gcs, err := NewGCSBlobStore(GCSClientOptions{
+		Bucket:         "octogee-blobs",
+		ServiceAccount: "signer@example.iam.gserviceaccount.com",
+		SignBlob:       func(context.Context, string) ([]byte, error) { return []byte("sig"), nil },
+		Now:            func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcsDeps := FleetDeps{Store: store, Blobs: gcs, Now: func() time.Time { return fixedNow }}
+	gcsRes := postFleet(t, gcsDeps, b, "/blob/manifest/write-url", `{"slug":"alice","ifGenerationMatch":"0","size":256}`, 200)
+	gcsURL, err := url.Parse(stringField(gcsRes, "url"))
+	if err != nil {
+		t.Fatalf("parse GCS signed URL: %v", err)
+	}
+	if !strings.Contains(";"+gcsURL.Query().Get("X-Goog-SignedHeaders")+";", ";content-length;") {
+		t.Fatalf("expected GCS X-Goog-SignedHeaders to include content-length, got %q", gcsURL.Query().Get("X-Goog-SignedHeaders"))
+	}
+	if got := asObject(gcsRes["requiredHeaders"])["content-length"]; got != "256" {
+		t.Fatalf("expected GCS requiredHeaders[content-length]=256, got %v", gcsRes["requiredHeaders"])
+	}
+
+	s3Store, err := NewS3BlobStore(S3BlobStoreOptions{
+		Endpoint:        "https://s3.example.test",
+		Bucket:          "octogee-projects",
+		WorkspaceBucket: "octogee-workspaces",
+		Region:          "us-east-1",
+		AccessKeyID:     "akid",
+		SecretAccessKey: "secret",
+		Now:             func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3Deps := FleetDeps{Store: store, Blobs: s3Store, Now: func() time.Time { return fixedNow }}
+	s3Res := postFleet(t, s3Deps, b, "/blob/manifest/write-url", `{"slug":"alice","ifGenerationMatch":"0","size":256}`, 200)
+	s3URL, err := url.Parse(stringField(s3Res, "url"))
+	if err != nil {
+		t.Fatalf("parse S3 signed URL: %v", err)
+	}
+	if !strings.Contains(";"+s3URL.Query().Get("X-Amz-SignedHeaders")+";", ";content-length;") {
+		t.Fatalf("expected S3 X-Amz-SignedHeaders to include content-length, got %q", s3URL.Query().Get("X-Amz-SignedHeaders"))
+	}
+	if got := asObject(s3Res["requiredHeaders"])["content-length"]; got != "256" {
+		t.Fatalf("expected S3 requiredHeaders[content-length]=256, got %v", s3Res["requiredHeaders"])
 	}
 }
 func TestRestoreBlobBoundToCurrentAttempt(t *testing.T) {
