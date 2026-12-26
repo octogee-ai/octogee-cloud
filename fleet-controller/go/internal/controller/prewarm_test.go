@@ -338,7 +338,10 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		return map[string]any{"name": name, "running": true, "imageReference": "registry/" + repo + "@" + digest, "digests": []any{"registry/" + repo + "@" + digest}}
 	}
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "agent": container("agent", "octogee-gateway-builder"), "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
-	for range 5 {
+	check(tick())
+	now += 10
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "agent": container("agent", "octogee-gateway-builder"), "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	for range 4 {
 		check(tick())
 	}
 	op := load()
@@ -1002,9 +1005,10 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	gen, podUID, migrationID := 5, "octogee-gateway-"+id+"-vm-123", ""
 	d.surge = prelaunchClient(t, id, testFleetKey(t), podUID, "aaaaaaa-oc2026.12.13", &gen, &podUID, &migrationID)
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": gen}}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "agent": container("agent", "octogee-gateway-builder"), "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
-	for range 2 {
-		check(d.operationTick(ctx))
-	}
+	check(d.operationTick(ctx))
+	now += 10
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": gen}}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "agent": container("agent", "octogee-gateway-builder"), "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	check(d.operationTick(ctx))
 	warmer, err := db.Journal.GetOperation(ctx, warmID)
 	check(err)
 	move, err = db.Journal.GetOperation(ctx, giveID)
@@ -1147,9 +1151,12 @@ func TestGuestAgentPublishedWaitsForRestartBeforePrewarmSuspend(t *testing.T) {
 	if guestAgentPublished(map[string]any{"observedAt": publishedAt + 2_000, "agent": agentRow(oldRef, true)}, desired, publishedAt, publishedAt+2_000) {
 		t.Fatal("allowed suspend while old agent was still running")
 	}
-	// New agent image observed before publishedAt must not suspend.
+	// New agent image observed before or at the exact publishedAt millisecond must not suspend.
 	if guestAgentPublished(map[string]any{"observedAt": publishedAt - 1, "agent": agentRow(desired, true)}, desired, publishedAt, publishedAt+2_000) {
 		t.Fatal("allowed suspend on pre-publish agent observation")
+	}
+	if guestAgentPublished(map[string]any{"observedAt": publishedAt, "agent": agentRow(desired, true)}, desired, publishedAt, publishedAt+2_000) {
+		t.Fatal("allowed suspend on same-millisecond pre-publish agent observation")
 	}
 	// Stopped new agent must not suspend.
 	if guestAgentPublished(map[string]any{"observedAt": publishedAt + 5_000, "agent": agentRow(desired, false)}, desired, publishedAt, publishedAt+5_000) {
@@ -1180,5 +1187,29 @@ func TestGuestAgentPublishedWaitsForRestartBeforePrewarmSuspend(t *testing.T) {
 	}
 	if !guestAgentPublished(map[string]any{"observedAt": publishedAt, "agent": agentRow(desired, true)}, desired, 0, publishedAt) {
 		t.Fatal("did not unblock matching metadata when agent already reported desired digest")
+	}
+	// Stalled old agent digest past guestResumeReportBound becomes overdue for rollback.
+	started := publishedAt - 1_000
+	op := platformstate.OperationRecord{
+		Status:    "running",
+		StartedAt: &started,
+		Output:    map[string]any{"prewarmState": "booting", "guestImagePublishedAt": publishedAt},
+	}
+	payload := map[string]any{
+		"imageRepository": "registry/octogee-gateway",
+		"imageTag":        "tag@" + newDigest,
+		"profileImages":   map[string]any{"isolated": map[string]any{"imageRepository": "registry/octogee-gateway-builder", "imageTag": "tag@" + newDigest}},
+		"gatewayEdgeImage": map[string]any{"imageRepository": "registry/gateway-edge", "imageTag": "tag@" + newDigest},
+	}
+	rt := &platformstate.FleetRegistryRecord{
+		VM:       map[string]any{"status": "RUNNING"},
+		VMImages: map[string]any{"observedAt": publishedAt + guestResumeReportBound.Milliseconds() - 1, "agent": agentRow(oldRef, true)},
+	}
+	if guestAgentPublishOverdue(op, rt, payload, publishedAt+guestResumeReportBound.Milliseconds()-1) {
+		t.Fatal("marked agent wait overdue before bound elapsed")
+	}
+	rt.VMImages["observedAt"] = publishedAt + guestResumeReportBound.Milliseconds()
+	if !guestAgentPublishOverdue(op, rt, payload, publishedAt+guestResumeReportBound.Milliseconds()) {
+		t.Fatal("did not mark stalled old agent overdue at bound")
 	}
 }

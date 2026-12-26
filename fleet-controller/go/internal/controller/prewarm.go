@@ -304,7 +304,8 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		}
 		s.cold = true
 	}
-	overdue := resumedByOperation(op, rt, now) && !awaitingResumedGuestReport(op, rt, now)
+	overdue := (resumedByOperation(op, rt, now) && !awaitingResumedGuestReport(op, rt, now)) ||
+		guestAgentPublishOverdue(op, rt, payload, now)
 	verifiedHeld := op.Status == "running" && op.StartedAt != nil && op.Output["prewarmState"] == "parking" &&
 		number(op.Output["guestVerifiedAt"]) >= *op.StartedAt && vmhealth.UnavailableBootSample(rt, now)
 	if vmhealth.BootRecoveryBlocked(rt) && !(cold && rt.VM["status"] == "TERMINATED") && !rollingBack && !overdue && !awaitingResumedGuestReport(op, rt, now) && !verifiedHeld {
@@ -535,13 +536,28 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "running", "startedAt": now, "firstStartedAt": now, "lastProgressAt": now, "output": out}, opFence(op))
 	})
 }
+func guestAgentPublishOverdue(op platformstate.OperationRecord, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64) bool {
+	if op.Status != "running" || op.StartedAt == nil || op.Output["prewarmState"] != "booting" || rt == nil || rt.VM["status"] != "RUNNING" {
+		return false
+	}
+	publishedAt := number(op.Output["guestImagePublishedAt"])
+	if publishedAt <= 0 {
+		return false
+	}
+	desired, _ := adminapi.GuestImageRefs(payload)
+	if desired == "" || guestAgentPublished(rt.VMImages, desired, publishedAt, now) {
+		return false
+	}
+	return now-publishedAt >= guestResumeReportBound.Milliseconds()
+}
+
 func guestAgentPublished(vmImages map[string]any, desired string, publishedAt, now int64) bool {
 	observed := number(vmImages["observedAt"])
 	if observed <= 0 || observed > now {
 		return false
 	}
 	if agent := nestedMap(vmImages, "agent"); len(agent) > 0 {
-		if agent["running"] != true || (publishedAt > 0 && observed < publishedAt) || surge.ImmutableImage(textField(agent, "imageReference")) != desired {
+		if agent["running"] != true || (publishedAt > 0 && observed <= publishedAt) || surge.ImmutableImage(textField(agent, "imageReference")) != desired {
 			return false
 		}
 		_, digest, ok := strings.Cut(desired, "@")
@@ -632,20 +648,32 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 	}
 	desired, _ := adminapi.GuestImageRefs(payload)
 	if surge.ImmutableImage(vm.Metadata["gateway-image"]) != desired {
-		if err := d.guestAuthority(ctx, op, &s, func(tx *platformstate.Store, live parkedGuest) error {
-			if !ready(live) {
-				return errors.New("guest proof changed")
+		if op.Output["guestImagePublishedAt"] == nil {
+			if err := d.guestAuthority(ctx, op, &s, func(tx *platformstate.Store, live parkedGuest) error {
+				if !ready(live) {
+					return errors.New("guest proof changed")
+				}
+				output := maps.Clone(op.Output)
+				output["guestImagePublishedAt"] = now
+				return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"output": output}, opFence(op))
+			}); err != nil {
+				return err
 			}
-			output := maps.Clone(op.Output)
-			output["guestImagePublishedAt"] = now
-			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"lastProgressAt": now, "output": output}, opFence(op))
-		}); err != nil {
+		} else if err := d.guestAuthority(ctx, op, &s, nil); err != nil {
 			return err
 		}
 		if err := updater.PublishGuestImage(ctx, *vm, id, s.owner.UID, desired); err != nil {
 			return err
 		}
-		return nil
+		updated, err := d.store.Journal.GetOperation(ctx, op.ID)
+		if err != nil || updated == nil {
+			return err
+		}
+		return d.guestAuthority(ctx, *updated, &s, func(tx *platformstate.Store, live parkedGuest) error {
+			output := maps.Clone(updated.Output)
+			output["guestImagePublishedAt"] = now
+			return tx.Journal.PatchOperation(ctx, updated.ID, map[string]any{"lastProgressAt": now, "output": output}, opFence(*updated))
+		})
 	}
 	publishedAt := number(op.Output["guestImagePublishedAt"])
 	if publishedAt <= 0 && len(nestedMap(s.runtime.VMImages, "agent")) == 0 {
@@ -655,10 +683,13 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 			}
 			output := maps.Clone(op.Output)
 			output["guestImagePublishedAt"] = now
-			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"lastProgressAt": now, "output": output}, opFence(op))
+			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"output": output}, opFence(op))
 		})
 	}
 	if !guestAgentPublished(s.runtime.VMImages, desired, publishedAt, now) {
+		if publishedAt <= 0 && op.StartedAt != nil && now-*op.StartedAt >= guestResumeReportBound.Milliseconds() {
+			return errGuestReportOverdue
+		}
 		return nil
 	}
 	return d.guestAuthority(ctx, op, &s, func(tx *platformstate.Store, live parkedGuest) error {

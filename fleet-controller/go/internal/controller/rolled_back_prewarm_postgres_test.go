@@ -85,7 +85,12 @@ func (f *heldGuestFixture) finish(id string, release int) platformstate.Operatio
 	}
 	f.now += 10
 	f.report(release)
-	for range 5 {
+	f.now += 10
+	f.tick(id)
+	// Simulate the restarted octo-gateway-agent checking in after PublishGuestImage.
+	f.now += 10
+	f.report(release)
+	for range 4 {
 		f.now += 10
 		f.tick(id)
 	}

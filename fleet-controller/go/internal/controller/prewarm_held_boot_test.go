@@ -480,7 +480,10 @@ func TestPostgresHeldPrelaunchPrewarmAndWake(t *testing.T) {
 	f.now = 350
 	f.report(2)
 
-	for range 5 {
+	f.tick("inflight-prewarm")
+	f.now = 360
+	f.report(2)
+	for range 4 {
 		f.tick("inflight-prewarm")
 	}
 	inflightDone := f.op("inflight-prewarm")
