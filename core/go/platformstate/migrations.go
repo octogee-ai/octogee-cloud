@@ -1916,4 +1916,21 @@ CREATE TRIGGER gateway_sleep_state_change AFTER INSERT OR UPDATE OR DELETE ON ga
   FOR EACH ROW EXECUTE FUNCTION record_change('sleepState', 'gateway_id', 'filter:gateway_id', 'filter:sleep_state');
 `,
 	},
+	{
+		Version: 40,
+		Name:    "openshell-fleet-enrollment",
+		SQL: `
+ALTER TABLE users ADD COLUMN openshell_fleet_scope text
+  CHECK (jsonb_typeof(openshell_fleet_scope::jsonb) = 'object');
+
+-- An older controller must not bypass cleanup after rollback.
+CREATE FUNCTION require_openshell_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'OpenShell fleet enrollment requires cleanup' USING ERRCODE = '23503';
+END $$;
+CREATE TRIGGER users_openshell_cleanup BEFORE DELETE ON users
+  FOR EACH ROW WHEN (OLD.openshell_fleet_scope IS NOT NULL)
+  EXECUTE FUNCTION require_openshell_cleanup();
+`,
+	},
 }

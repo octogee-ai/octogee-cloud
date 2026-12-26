@@ -59,6 +59,9 @@ INSERT INTO openshell_test.control VALUES(true,'{}') ON CONFLICT DO NOTHING;
 `
 
 const placementSchema = `
+CREATE TABLE IF NOT EXISTS openshell_test.fleet_claims (
+ workspace text PRIMARY KEY, owner text NOT NULL, token text, scope uuid NOT NULL DEFAULT gen_random_uuid()
+);
 CREATE TABLE IF NOT EXISTS openshell_test.placements (
  id text PRIMARY KEY, body jsonb NOT NULL, removed_at timestamptz,
  retry_after timestamptz NOT NULL DEFAULT '-infinity'
@@ -118,8 +121,10 @@ CREATE INDEX IF NOT EXISTS os_workspace ON openshell_test.placements
  ((body->>'workspaceName'), ((body->>'epoch')::numeric) DESC);
 CREATE INDEX IF NOT EXISTS os_pending ON openshell_test.placements(retry_after,id)
  WHERE body->>'phase' IN ('reserved','fenced') AND removed_at IS NULL;
-CREATE INDEX IF NOT EXISTS os_leased ON openshell_test.placements ((body->>'phase'))
- WHERE body->>'phase' IN ('reserved','active');
+-- A new name ensures that existing two-phase indexes cannot suppress
+-- the upgrade. Keeping the old index avoids exclusive DDL on live rows.
+CREATE INDEX IF NOT EXISTS os_leased_with_holds ON openshell_test.placements ((body->>'phase'))
+ WHERE body->>'phase' IN ('held','reserved','active');
 -- Match fenced removal's placement-before-guard write order.
 -- Keep this SHARE lock before allocationSchema. Even when the index
 -- exists it lets in-flight guard inserts finish their allocation trigger
@@ -282,6 +287,8 @@ func NewWithAllocationMeter(ctx context.Context, db *pgxpool.Pool, routes map[st
 
 func (s *Service) Command(ctx context.Context, c pool.Command) (pool.Result, error) {
 	switch c.Op {
+	case "claim":
+		return s.fleetClaim(ctx, c)
 	case "register":
 		r, ok := s.routes[c.WorkerID]
 		if !ok || r.realm != c.Realm || c.Resources.Slots > 98 {
@@ -289,7 +296,7 @@ func (s *Service) Command(ctx context.Context, c pool.Command) (pool.Result, err
 		}
 	case "renew":
 		return s.reconcile(ctx, c.PlacementID, &c)
-	case "configure", "drain", "retire", "release", "sweep", "reserve":
+	case "configure", "drain", "retire", "release", "sweep", "reserve", "admit":
 	default:
 		return pool.Result{}, pool.ErrInvalid
 	}
@@ -405,20 +412,28 @@ func (s *Service) transitionAt(ctx context.Context, tx pgx.Tx, c pool.Command, o
 	if err := tx.QueryRow(ctx, "SELECT body FROM openshell_test.control WHERE singleton FOR UPDATE").Scan(&state); err != nil {
 		return empty, err
 	}
+	// Claim rotation and every fleet mutation take this control lock.
+	// Reject superseded decisions even when demand changed temporarily
+	// without changing the assignment, workspace or lease expiry.
+	if c.Op == "reserve" || c.FleetClaim != "" || c.FleetBinding != "" {
+		if err := consumeFleetClaim(ctx, tx, c); err != nil {
+			return empty, err
+		}
+	}
 	state.Placements = map[string]pool.Placement{}
 	state.Latest = map[string]string{}
 	state.Leased = map[string]bool{}
 	query := "SELECT body FROM openshell_test.placements WHERE id=$1"
 	args := []any{c.PlacementID}
 	switch c.Op {
-	case "renew", "confirm", "release":
+	case "renew", "confirm", "release", "admit":
 		query += " FOR UPDATE"
 	case "reserve":
 		name := pool.WorkspaceName(c.AgentID)
 		query += ` OR id=(SELECT id FROM openshell_test.placements WHERE body->>'workspaceName'=$2 ORDER BY (body->>'epoch')::numeric DESC LIMIT 1)`
 		args = append(args, name)
 	case "drain", "sweep":
-		query = `SELECT body FROM openshell_test.placements WHERE body->>'phase' IN ('reserved','active')`
+		query = `SELECT body FROM openshell_test.placements WHERE body->>'phase' IN ('held','reserved','active')`
 		args = nil
 		if c.Op == "drain" {
 			query += " AND body->>'workerId'=$1"
@@ -482,7 +497,7 @@ func (s *Service) transitionAt(ctx context.Context, tx pgx.Tx, c pool.Command, o
 			state.Latest[p.WorkspaceName] = p.PlacementID
 		}
 		state.Placements[p.PlacementID] = p
-		if p.Phase == "active" || p.Phase == "reserved" {
+		if p.Phase == "active" || p.Phase == "reserved" || p.Phase == "held" {
 			state.Leased[p.PlacementID] = true
 		}
 	}

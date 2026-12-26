@@ -54,6 +54,8 @@ func (r Resources) add(q Resources, sign int64) Resources {
 }
 
 type Command struct {
+	FleetClaim     string    `json:"fleetClaim,omitempty"`
+	FleetBinding   string    `json:"fleetBinding,omitempty"`
 	ExpectedConfig uint64    `json:"expectedConfig,omitempty"`
 	Op             string    `json:"op"`
 	WorkerID       string    `json:"workerId,omitempty"`
@@ -82,6 +84,7 @@ type Worker struct {
 }
 
 type Placement struct {
+	FleetBinding      string    `json:"fleetBinding,omitempty"`
 	RemovalGeneration uint64    `json:"removalGeneration,omitempty"`
 	PlacementID       string    `json:"placementId"`
 	WorkerID          string    `json:"workerId"`
@@ -123,6 +126,9 @@ type Receipt struct {
 }
 
 type Result struct {
+	FleetVacant    bool       `json:"fleetVacant,omitempty"`
+	FleetClaim     string     `json:"fleetClaim,omitempty"`
+	FleetScope     string     `json:"fleetScope,omitempty"`
 	ConfigRevision uint64     `json:"configRevision,omitempty"`
 	Placement      *Placement `json:"placement,omitempty"`
 	Worker         *Worker    `json:"worker,omitempty"`
@@ -179,7 +185,7 @@ func (s *State) Apply(c Command, now time.Time) (Result, error) {
 		return s.worker(c, now)
 	case "reserve":
 		return s.reserve(c, now)
-	case "confirm", "renew", "release", "verify":
+	case "admit", "confirm", "renew", "release", "verify":
 		return s.transition(c, now)
 	case "sweep":
 		n := s.fence(now, "")
@@ -292,7 +298,7 @@ func (s *State) reserve(c Command, now time.Time) (Result, error) {
 	}
 	if p, ok := s.Placements[c.PlacementID]; ok {
 		if p.TenantID != c.TenantID || p.AgentID != c.AgentID || p.BuilderID != c.BuilderID || p.GatewayID != c.GatewayID ||
-			p.Epoch != c.Epoch || p.Region != c.Region || p.Resources != c.Resources {
+			p.Epoch != c.Epoch || p.Region != c.Region || p.Resources != c.Resources || p.FleetBinding != c.FleetBinding {
 			return Result{}, ErrConflict
 		}
 		if !s.Leased[c.PlacementID] || !now.Before(p.ExpiresAt) {
@@ -318,9 +324,14 @@ func (s *State) reserve(c Command, now time.Time) (Result, error) {
 	if !ok {
 		return Result{}, ErrCapacity
 	}
-	p := Placement{PlacementID: c.PlacementID, WorkerID: w.WorkerID, Realm: w.Realm, Region: w.Region, Epoch: c.Epoch,
+	p := Placement{FleetBinding: c.FleetBinding, PlacementID: c.PlacementID, WorkerID: w.WorkerID, Realm: w.Realm, Region: w.Region, Epoch: c.Epoch,
 		TenantID: c.TenantID, BuilderID: c.BuilderID, AgentID: c.AgentID, GatewayID: c.GatewayID,
 		WorkspaceName: name, Phase: "reserved", Resources: c.Resources, ReservedAt: now, ExpiresAt: now.Add(LeaseDuration)}
+	// No provider may observe a held reservation until the fleet first
+	// pins this exact epoch, worker and realm outside the pool database.
+	if c.FleetBinding != "" {
+		p.Phase = "held"
+	}
 	w.Used = w.Used.add(c.Resources, 1)
 	s.Workers[w.WorkerID] = w
 	s.TenantUsed[c.TenantID] = used.add(c.Resources, 1)
@@ -333,20 +344,28 @@ func (s *State) reserve(c Command, now time.Time) (Result, error) {
 
 func (s *State) transition(c Command, now time.Time) (Result, error) {
 	p, ok := s.Placements[c.PlacementID]
-	if !ok || p.WorkerID != c.WorkerID || p.Realm != c.Realm || p.Epoch != c.Epoch ||
+	if !ok || (c.Op == "renew" || c.Op == "release" || c.Op == "admit" || c.FleetBinding != "") && p.FleetBinding != c.FleetBinding || p.WorkerID != c.WorkerID || p.Realm != c.Realm || p.Epoch != c.Epoch ||
 		c.TenantID != "" && c.TenantID != p.TenantID || c.BuilderID != "" && c.BuilderID != p.BuilderID ||
 		c.AgentID != "" && c.AgentID != p.AgentID || c.GatewayID != "" && c.GatewayID != p.GatewayID ||
 		c.Region != "" && c.Region != p.Region || c.Op != "confirm" && c.WorkspaceID != "" && c.WorkspaceID != p.WorkspaceID {
 		return Result{}, ErrStale
 	}
-	if c.Op == "confirm" || c.Op == "renew" {
+	if c.Op == "confirm" || c.Op == "renew" || c.Op == "admit" {
 		if !s.Leased[c.PlacementID] || !now.Before(p.ExpiresAt) {
 			return Result{}, ErrStale
 		}
 	}
 	result := Result{Placement: &p}
 	switch c.Op {
+	case "admit":
+		if p.Phase != "held" || p.FleetBinding == "" {
+			return Result{}, ErrStale
+		}
+		p.Phase = "reserved"
 	case "confirm":
+		if p.Phase == "held" {
+			return Result{}, ErrStale
+		}
 		if !identifier.MatchString(c.WorkspaceID) {
 			return Result{}, ErrInvalid
 		}

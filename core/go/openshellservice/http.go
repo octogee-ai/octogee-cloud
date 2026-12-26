@@ -75,7 +75,7 @@ func indexPrincipals(clients []Principal) (map[[32]byte]Principal, error) {
 			return nil, errors.New("duplicate client fingerprint")
 		}
 		switch p.Role {
-		case "controller", "verifier", "worker", "reporter":
+		case "controller", "fleet", "verifier", "worker", "reporter":
 		default:
 			return nil, errors.New("unknown client role")
 		}
@@ -259,6 +259,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var operation, writers chan struct{}
 	size := int64(16 << 10)
 	switch p.Role {
+	case "fleet":
+		if r.URL.Path != "/v1/command" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		lane = h.decodeCommand
 	case "controller":
 		switch r.URL.Path {
 		case "/v1/command":
@@ -378,11 +384,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rejectBody()
 			return
 		}
+		if p.Role == "fleet" {
+			if !fleetCommand(c) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		} else if c.Op == "claim" || c.Op == "admit" || c.FleetClaim != "" || c.FleetBinding != "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		operation, writers = h.controller, h.commandWriters
 		switch c.Op {
 		case "renew":
 			operation, writers = h.renewal, h.renewalWriters
-		case "configure", "register", "reserve", "release", "drain", "retire", "sweep":
+		case "claim", "admit", "configure", "register", "reserve", "release", "drain", "retire", "sweep":
 		default:
 			w.WriteHeader(http.StatusForbidden)
 			return

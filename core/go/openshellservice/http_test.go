@@ -1132,3 +1132,23 @@ func requireOK(t testing.TB, err error) {
 		t.Fatal(err)
 	}
 }
+
+func TestFleetRoleCannotAdministerPool(t *testing.T) {
+	b := new(backend)
+	h, err := service.NewHandler(b, []service.Principal{principal("fleet"), principal("controller")})
+	requireOK(t, err)
+	for _, tc := range []struct{ role, path, body string }{
+		{"fleet", "command", `{"op":"configure"}`}, {"fleet", "command", `{"op":"reserve"}`},
+		{"fleet", "command", `{"op":"release"}`}, {"fleet", "command", `{"op":"renew"}`},
+		{"fleet", "command", `{"op":"sweep"}`}, {"fleet", "inspect", `{"placementId":"p1"}`},
+		{"fleet", "verify", `{"id":"fake"}`}, {"controller", "command", `{"op":"claim"}`},
+	} {
+		if got := post(h, tc.role, tc.path, tc.body); got.Code != 403 || len(b.calls) != 0 {
+			t.Fatalf("%+v returned %d, calls %v", tc, got.Code, b.calls)
+		}
+	}
+	post(h, "fleet", "command", `{"op":"claim","agentId":"a","tenantId":"t","builderId":"b"}`)
+	if !slices.Equal(b.calls, []string{"claim"}) {
+		t.Fatalf("calls %v", b.calls)
+	}
+}
