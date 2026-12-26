@@ -197,6 +197,16 @@ func (o *Owner) witnessAt(a Confirmation, stage bool, elapsed, offset int64) (Co
 		return Confirmation{}, errInvalid
 	}
 	if stage {
+		// Never issue a stamp that cannot follow the retained tail.
+		// The caller must serialize capture with dispatch acceptance.
+		// Moving a real stop forward would overstate running time.
+		tail := o.state.elapsed
+		if n := len(o.head.Pending); n != 0 {
+			tail = o.head.Pending[n-1].MonotonicMS
+		}
+		if elapsed < tail {
+			return Confirmation{}, errInvalid
+		}
 		if !validStageIDs(a) {
 			return Confirmation{}, errInvalid
 		}

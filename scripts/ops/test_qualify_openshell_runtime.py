@@ -128,6 +128,10 @@ Path("blocked.pid").write_text(str(os.getppid()))
 time.sleep(0.8)
 Path("compiler-outlived").touch()
 ' &
+  if [[ ${LEADER_EXIT:-} ]]; then
+    while [[ ! -s blocked.pid ]]; do sleep 0.01; done
+    exit 46
+  fi
   wait
   touch outlived
   exit 46
@@ -190,7 +194,7 @@ sleep() {
 }
 """)
                 env["BASH_ENV"] = str(clock)
-            if modes.get("BLOCK") and not interrupt:
+            if modes.get("BLOCK") and not interrupt and not modes.get("LEADER_EXIT"):
                 # Advance Bash's clock only once the offline client has started.
                 clock = root / "clock"
                 clock.write_text(
@@ -363,6 +367,9 @@ sleep() {
             0, CHECK_CACHE_ONLY="yes", GOPROXY="direct", GONOPROXY="*",
             GOSUMDB="sum.golang.org", GOTOOLCHAIN="auto",
         )
+
+    def test_failed_build_leader_leaves_no_compiler(self):
+        self.invoke(46, BLOCK="build", LEADER_EXIT="yes")
 
     def test_term_stops_go_build_and_compiler(self):
         self.invoke(143, BLOCK="build", interrupt=signal.SIGTERM)

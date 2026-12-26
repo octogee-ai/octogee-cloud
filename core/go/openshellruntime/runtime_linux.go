@@ -310,16 +310,17 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	detach := context.AfterFunc(w.ctx, func() { cancel(context.Cause(w.ctx)) })
 	defer detach()
 	// Include preflight in the same monotonic slot budget as execution.
-	deadline := time.Now().Add(pool.LeaseDuration)
+	anchor := time.Now()
 	first, done := context.WithTimeout(job, 3*time.Second)
 	initial, err := w.admit(first, q)
 	done()
 	if err != nil {
 		return err
 	}
-	if initial.ExpiresAt.Before(deadline) {
-		deadline = initial.ExpiresAt
-	}
+	// A decoded controller timestamp has no monotonic component.
+	// Translate its remaining duration once, relative to the same
+	// preflight anchor, and retain that deadline for the whole job.
+	deadline := anchor.Add(min(pool.LeaseDuration, initial.ExpiresAt.Sub(anchor)))
 	probe, finish := context.WithDeadlineCause(job, deadline, pool.ErrStale)
 	err = w.checkWorkspace(probe, initial)
 	if err != nil {

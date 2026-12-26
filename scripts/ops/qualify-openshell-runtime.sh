@@ -50,6 +50,11 @@ wait_client() {
     sleep 0.05
   done
   wait "$client" || status=$?
+  # A failed build leader may have left its compiler children running.
+  # Quiesce the private process group before releasing the scratch tree.
+  if [[ "$client" == "$build" ]]; then
+    kill -KILL -- "-$build" 2>/dev/null || :
+  fi
   client=''
   return "$status"
 }

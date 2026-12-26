@@ -36,6 +36,10 @@ func stageEndpoint(a Confirmation) ownerKey {
 // CaptureForStage takes the actual observation time before waiting for the
 // ordered writer. Only the ordinal is assigned later. The returned closure
 // is single-use and cannot change the activity, owner or clock reading.
+// Callers must queue observations in capture order and reject a competing
+// StageDispatch in its accept callback if a stop arrived during admission.
+// The runtime does this under its clock lock. Out-of-order evidence needs
+// independent reconciliation and must never be retimed for staging.
 func (o *Owner) CaptureForStage(a Confirmation) (func(int64) (Confirmation, error), error) {
 	if a.Sequence != 0 || !activity(a.Kind) {
 		return nil, errInvalid

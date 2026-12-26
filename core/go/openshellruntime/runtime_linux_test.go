@@ -186,7 +186,11 @@ func TestStopDuringAnotherAdmission(t *testing.T) {
 	}
 	when := <-finished
 	seen := 0
-	for _, e := range retained(t, cfg, 8) {
+	events := retained(t, cfg, 8)
+	for _, e := range events {
+		if e.Kind == usage.SessionStart && e.PlacementID == b.PlacementID && seen != 2 {
+			t.Fatal("effective dispatch overtook an earlier captured stop")
+		}
 		if (e.Kind == usage.SessionStop || e.Kind == usage.WorkloadStop) && e.PlacementID == a.PlacementID {
 			if delay := e.UnixMS - when.UnixMilli(); delay > 200 || delay < -5 {
 				t.Fatalf("%s charged another placement's admission delay: %d ms", e.Kind, delay)
