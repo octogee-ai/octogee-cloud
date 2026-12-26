@@ -99,6 +99,8 @@ type mockDriver struct {
 	name          string
 	freezeCalls   int
 	freezeErr     error
+	restoreCalls  int
+	restoreErr    error
 	deleteCalls   int
 	snapRefToSend sleepdriver.SnapshotRef
 }
@@ -118,6 +120,10 @@ func (d *mockDriver) Freeze(_ context.Context, target sleepdriver.GatewaySleepTa
 	return ref, nil
 }
 func (d *mockDriver) Restore(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.SnapshotRef) (sleepdriver.WakeResult, error) {
+	d.restoreCalls++
+	if d.restoreErr != nil {
+		return sleepdriver.WakeResult{}, d.restoreErr
+	}
 	return sleepdriver.WakeResult{}, nil
 }
 func (d *mockDriver) DeleteSnapshot(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.SnapshotRef) error {
@@ -411,7 +417,8 @@ func TestSleepReaperPrunesStaleDeferralsAndAbortsPrepOnCommitFailure(t *testing.
 		t.Fatalf("expected stale deferral pruned, got %d entries", deferralCount)
 	}
 
-	// 3. Non-fence CommitSleeping failure deletes orphan snapshot AND aborts sleep_prep.
+	// 3. Non-fence CommitSleeping failure preserves snapshot and sleeping_prep
+	// so the gateway is never marked awake while the Deployment is at 0 replicas.
 	store.candidates = []SleepCandidate{cand}
 	store.commitSleepingErr = errors.New("transient pg write error")
 	store.abortPrepCalls = 0
@@ -420,10 +427,29 @@ func TestSleepReaperPrunesStaleDeferralsAndAbortsPrepOnCommitFailure(t *testing.
 	if err != nil || res.Failed != 1 {
 		t.Fatalf("commit-fail tick = (%+v, %v), want Failed=1", res, err)
 	}
-	if drv.deleteCalls != 1 {
-		t.Fatalf("deleteCalls = %d, want 1 orphan snapshot delete", drv.deleteCalls)
+	if drv.deleteCalls != 0 {
+		t.Fatalf("deleteCalls = %d, want 0 (must preserve snapshot after Freeze scaled deployment to 0)", drv.deleteCalls)
 	}
-	if store.abortPrepCalls != 1 {
-		t.Fatalf("abortPrepCalls = %d, want 1 (must revert sleeping_prep on non-fence CommitSleeping error)", store.abortPrepCalls)
+	if store.abortPrepCalls != 0 {
+		t.Fatalf("abortPrepCalls = %d, want 0 (must leave row in sleeping_prep until recovery restores deployment)", store.abortPrepCalls)
+	}
+
+	// 4. Expired sleeping_prep reaper restores the Deployment before aborting
+	// prep, and skips AbortSleepPrep if Restore fails.
+	store.expired = []platformstate.GatewaySleepState{
+		{GatewayID: "gw-leak-1", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 11},
+	}
+	drv.restoreErr = errors.New("kube api unavailable")
+	reapRes, err := reaper.RunExpiredTransitionReaperTick(context.Background())
+	if err != nil || reapRes.ReapedPrep != 0 || store.abortPrepCalls != 0 || drv.restoreCalls != 1 {
+		t.Fatalf("failed-restore reap = (%+v, %v) abort=%d restore=%d, want ReapedPrep=0 abort=0 restore=1",
+			reapRes, err, store.abortPrepCalls, drv.restoreCalls)
+	}
+
+	drv.restoreErr = nil
+	reapRes, err = reaper.RunExpiredTransitionReaperTick(context.Background())
+	if err != nil || reapRes.ReapedPrep != 1 || store.abortPrepCalls != 1 || drv.restoreCalls != 2 {
+		t.Fatalf("successful-restore reap = (%+v, %v) abort=%d restore=%d, want ReapedPrep=1 abort=1 restore=2",
+			reapRes, err, store.abortPrepCalls, drv.restoreCalls)
 	}
 }

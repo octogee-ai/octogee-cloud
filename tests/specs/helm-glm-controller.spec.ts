@@ -685,6 +685,55 @@ describe("glm-controller chart", () => {
     ]);
   });
 
+  it("Role scopes PodSnapshotPolicy and PodSnapshotStorageConfig mutations to the chart-managed names for Helm upgrades", () => {
+    const defaultRole = parse(findDoc(helmTemplate(), "Role", "glm-controller") ?? "") as {
+      rules: Array<{ apiGroups: string[]; resources: string[]; resourceNames?: string[]; verbs: string[] }>;
+    };
+    const psRules = defaultRole.rules.filter((rule) => rule.apiGroups.includes("podsnapshot.gke.io"));
+
+    expect(psRules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotmanualtriggers", "podsnapshots"],
+      verbs: ["get", "list", "watch", "create", "update", "patch", "delete"],
+    });
+    expect(psRules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotpolicies", "podsnapshotstorageconfigs"],
+      verbs: ["create", "list", "watch"],
+    });
+    expect(psRules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotpolicies"],
+      resourceNames: ["octogee-gateway-sleep-policy"],
+      verbs: ["get", "update", "patch", "delete"],
+    });
+    expect(psRules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotstorageconfigs"],
+      resourceNames: ["octogee-gateway-snapshots"],
+      verbs: ["get", "update", "patch", "delete"],
+    });
+
+    const customRole = parse(findDoc(helmTemplate({
+      "global.gatewayFleet.podSnapshots.policyName": "custom-sleep-policy",
+      "global.gatewayFleet.podSnapshots.storageConfigName": "custom-snap-storage",
+    }), "Role", "glm-controller") ?? "") as {
+      rules: Array<{ apiGroups: string[]; resources: string[]; resourceNames?: string[]; verbs: string[] }>;
+    };
+    expect(customRole.rules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotpolicies"],
+      resourceNames: ["custom-sleep-policy"],
+      verbs: ["get", "update", "patch", "delete"],
+    });
+    expect(customRole.rules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotstorageconfigs"],
+      resourceNames: ["custom-snap-storage"],
+      verbs: ["get", "update", "patch", "delete"],
+    });
+  });
+
   it("renders a PodDisruptionBudget with minAvailable: 1 when replicaCount >= 2 and omits it at <= 1", () => {
     const defaultOut = helmTemplate();
     const pdb = findDoc(defaultOut, "PodDisruptionBudget", "glm-controller");

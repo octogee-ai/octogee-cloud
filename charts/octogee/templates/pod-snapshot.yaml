@@ -1,7 +1,8 @@
 {{- if .Values.gatewayFleet.podSnapshots.enabled }}
 {{- $ps := .Values.gatewayFleet.podSnapshots }}
-{{- $storageConfigName := required "gatewayFleet.podSnapshots.storageConfigName is required when gatewayFleet.podSnapshots.enabled is true" $ps.storageConfigName }}
-{{- $policyName := required "gatewayFleet.podSnapshots.policyName is required when gatewayFleet.podSnapshots.enabled is true" $ps.policyName }}
+{{- $globalPs := (((.Values.global | default dict).gatewayFleet | default dict).podSnapshots | default dict) }}
+{{- $storageConfigName := required "gatewayFleet.podSnapshots.storageConfigName is required when gatewayFleet.podSnapshots.enabled is true" ($globalPs.storageConfigName | default $ps.storageConfigName) }}
+{{- $policyName := required "gatewayFleet.podSnapshots.policyName is required when gatewayFleet.podSnapshots.enabled is true" ($globalPs.policyName | default $ps.policyName) }}
 {{- $bucket := required "gatewayFleet.podSnapshots.gcsBucket is required when gatewayFleet.podSnapshots.enabled is true" $ps.gcsBucket }}
 {{- $localIso := ((.Values.gatewayFleet | default dict).isolatedNamespace | default dict) }}
 {{- $globalIso := (((.Values.global | default dict).gatewayFleet | default dict).isolatedNamespace | default dict) }}

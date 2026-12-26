@@ -167,7 +167,13 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 	}
 
 	if err := scaleGatewayDeployment(ctx, d.client, ns, target.GatewayID, 0, nil); err != nil {
-		cleanupOrphan()
+		// Only delete the newly created snapshot when a fresh read confirms the
+		// Deployment still has positive replicas. If the scale-to-zero patch
+		// committed before the HTTP response dropped/timed out (or if the
+		// re-read itself fails), preserve the ready snapshot for recovery.
+		if deploymentConfirmedPositiveReplicas(d.client, ns, target.GatewayID) {
+			cleanupOrphan()
+		}
 		return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)
 	}
 	// Once Deployment scale-to-zero has committed, preserve the ready snapshot

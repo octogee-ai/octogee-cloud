@@ -148,9 +148,10 @@ type wakeFlight struct {
 }
 
 type gatewayActivity struct {
-	activeConnections atomic.Int64
-	lastActivityMs    atomic.Int64
-	dirty             atomic.Bool
+	activeConnections int64
+	lastActivityMs    int64
+	dirty             bool
+	inFlightFlushes   int
 }
 
 // SleepWakeCoordinator maintains a lock-free view of gateway sleep state from
@@ -1237,7 +1238,7 @@ func (c *SleepWakeCoordinator) removeState(gatewayID string) {
 	c.stateWriteMu.Unlock()
 
 	c.activityMu.Lock()
-	if entry := c.activity[gatewayID]; entry != nil && entry.activeConnections.Load() <= 0 && !entry.dirty.Load() {
+	if entry := c.activity[gatewayID]; entry != nil && entry.activeConnections <= 0 && !entry.dirty && entry.inFlightFlushes == 0 {
 		delete(c.activity, gatewayID)
 	}
 	c.activityMu.Unlock()
@@ -1693,20 +1694,16 @@ func (c *SleepWakeCoordinator) executeWake(ctx context.Context, gatewayID, reaso
 
 // --- Active Connection & Byte-Transfer Activity Tracker ---
 
-func (c *SleepWakeCoordinator) getOrCreateActivity(gatewayID string) *gatewayActivity {
-	c.activityMu.RLock()
+func (c *SleepWakeCoordinator) recordActivityLocked(gatewayID string, nowMs int64) *gatewayActivity {
 	entry := c.activity[gatewayID]
-	c.activityMu.RUnlock()
-	if entry != nil {
-		return entry
-	}
-	c.activityMu.Lock()
-	entry = c.activity[gatewayID]
 	if entry == nil {
 		entry = &gatewayActivity{}
 		c.activity[gatewayID] = entry
 	}
-	c.activityMu.Unlock()
+	if nowMs > entry.lastActivityMs {
+		entry.lastActivityMs = nowMs
+	}
+	entry.dirty = true
 	return entry
 }
 
@@ -1715,18 +1712,10 @@ func (c *SleepWakeCoordinator) RecordActivity(gatewayID string) {
 	if c == nil || gatewayID == "" {
 		return
 	}
-	entry := c.getOrCreateActivity(gatewayID)
 	nowMs := c.now().UnixMilli()
-	for {
-		prev := entry.lastActivityMs.Load()
-		if prev >= nowMs {
-			break
-		}
-		if entry.lastActivityMs.CompareAndSwap(prev, nowMs) {
-			break
-		}
-	}
-	entry.dirty.Store(true)
+	c.activityMu.Lock()
+	c.recordActivityLocked(gatewayID, nowMs)
+	c.activityMu.Unlock()
 }
 
 // TrackConnection increments the active connection counter for gatewayID across
@@ -1735,14 +1724,22 @@ func (c *SleepWakeCoordinator) TrackConnection(gatewayID string) func() {
 	if c == nil || gatewayID == "" {
 		return func() {}
 	}
-	entry := c.getOrCreateActivity(gatewayID)
-	entry.activeConnections.Add(1)
-	c.RecordActivity(gatewayID)
+	nowMs := c.now().UnixMilli()
+	c.activityMu.Lock()
+	entry := c.recordActivityLocked(gatewayID, nowMs)
+	entry.activeConnections++
+	c.activityMu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			c.RecordActivity(gatewayID)
-			entry.activeConnections.Add(-1)
+			relMs := c.now().UnixMilli()
+			c.activityMu.Lock()
+			if relMs > entry.lastActivityMs {
+				entry.lastActivityMs = relMs
+			}
+			entry.dirty = true
+			entry.activeConnections--
+			c.activityMu.Unlock()
 		})
 	}
 }
@@ -1753,12 +1750,12 @@ func (c *SleepWakeCoordinator) ActiveConnections(gatewayID string) int64 {
 		return 0
 	}
 	c.activityMu.RLock()
-	entry := c.activity[gatewayID]
-	c.activityMu.RUnlock()
-	if entry == nil {
-		return 0
+	var count int64
+	if entry := c.activity[gatewayID]; entry != nil {
+		count = entry.activeConnections
 	}
-	return entry.activeConnections.Load()
+	c.activityMu.RUnlock()
+	return count
 }
 
 type activityTrackingReader struct {
@@ -1813,40 +1810,34 @@ func (c *SleepWakeCoordinator) FlushActivity(ctx context.Context) error {
 		entry     *gatewayActivity
 	}
 
-	c.activityMu.RLock()
+	c.activityMu.Lock()
 	pending := make([]pendingEntry, 0, len(c.activity))
 	for gwID, entry := range c.activity {
-		if entry.activeConnections.Load() > 0 {
-			for {
-				prev := entry.lastActivityMs.Load()
-				if prev >= nowMs {
-					break
-				}
-				if entry.lastActivityMs.CompareAndSwap(prev, nowMs) {
-					break
-				}
+		if entry.activeConnections > 0 {
+			if nowMs > entry.lastActivityMs {
+				entry.lastActivityMs = nowMs
 			}
-			entry.dirty.Store(true)
+			entry.dirty = true
 		}
-		if entry.dirty.Swap(false) {
-			ts := entry.lastActivityMs.Load()
-			if ts > 0 {
+		if entry.dirty {
+			entry.dirty = false
+			if entry.lastActivityMs > 0 {
+				entry.inFlightFlushes++
 				pending = append(pending, pendingEntry{
 					gatewayID: gwID,
-					tsMs:      ts,
+					tsMs:      entry.lastActivityMs,
 					entry:     entry,
 				})
 			}
 		}
 	}
-	c.activityMu.RUnlock()
+	c.activityMu.Unlock()
 
 	if len(pending) == 0 {
 		return nil
 	}
 
 	var firstErr error
-	flushed := make([]pendingEntry, 0, len(pending))
 	for start := 0; start < len(pending); start += c.maxActivityBatchSize {
 		end := start + c.maxActivityBatchSize
 		if end > len(pending) {
@@ -1860,26 +1851,31 @@ func (c *SleepWakeCoordinator) FlushActivity(ctx context.Context) error {
 			payload.Gateways[item.gatewayID] = item.tsMs
 		}
 		if err := c.postActivityBatch(ctx, payload); err != nil {
-			// Restore dirty flags so failed chunks retry on the next tick.
+			// Restore dirty flags under activityMu and release the in-flight pin
+			// so failed chunks retry on the next tick without being evicted.
+			c.activityMu.Lock()
 			for _, item := range chunk {
-				item.entry.dirty.Store(true)
+				item.entry.inFlightFlushes--
+				item.entry.dirty = true
+				if c.activity[item.gatewayID] == nil {
+					c.activity[item.gatewayID] = item.entry
+				}
 			}
+			c.activityMu.Unlock()
 			if firstErr == nil {
 				firstErr = err
 			}
 		} else {
-			flushed = append(flushed, chunk...)
-		}
-	}
-	if len(flushed) > 0 {
-		c.activityMu.Lock()
-		for _, item := range flushed {
-			cur := c.activity[item.gatewayID]
-			if cur == item.entry && cur.activeConnections.Load() <= 0 && !cur.dirty.Load() {
-				delete(c.activity, item.gatewayID)
+			c.activityMu.Lock()
+			for _, item := range chunk {
+				item.entry.inFlightFlushes--
+				cur := c.activity[item.gatewayID]
+				if cur == item.entry && cur.activeConnections <= 0 && !cur.dirty && cur.inFlightFlushes == 0 {
+					delete(c.activity, item.gatewayID)
+				}
 			}
+			c.activityMu.Unlock()
 		}
-		c.activityMu.Unlock()
 	}
 	return firstErr
 }

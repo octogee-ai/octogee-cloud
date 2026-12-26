@@ -113,6 +113,37 @@ func scaleGatewayDeployment(ctx context.Context, client KubeRESTClient, namespac
 	return client.PatchJSONMerge(ctx, deploymentPath(namespace, gatewayID), patch, nil)
 }
 
+const scaleConfirmTimeout = 5 * time.Second
+
+// deploymentConfirmedPositiveReplicas re-reads the gateway Deployment with a
+// fresh bounded context after an ambiguous scale-to-zero error. It returns true
+// ONLY when the API server confirms spec.replicas > 0 (or omitted, which
+// defaults to 1 in Kubernetes). On any read error, missing Deployment, or
+// spec.replicas == 0, it returns false so callers preserve the snapshot/checkpoint.
+func deploymentConfirmedPositiveReplicas(client KubeRESTClient, namespace, gatewayID string) bool {
+	checkCtx, cancel := context.WithTimeout(context.Background(), scaleConfirmTimeout)
+	defer cancel()
+	var dep kube.K8sObject
+	found, err := client.Get(checkCtx, deploymentPath(namespace, gatewayID), &dep)
+	if err != nil || !found || dep.Spec == nil {
+		return false
+	}
+	raw, exists := dep.Spec["replicas"]
+	if !exists || raw == nil {
+		return true
+	}
+	switch v := raw.(type) {
+	case float64:
+		return v > 0
+	case int:
+		return v > 0
+	case int64:
+		return v > 0
+	default:
+		return false
+	}
+}
+
 func extractPodInfo(obj kube.K8sObject) gatewayPodInfo {
 	phase, _ := obj.Status["phase"].(string)
 	podIP, _ := obj.Status["podIP"].(string)

@@ -1646,3 +1646,102 @@ func TestSleepWakeHardeningSecretsCacheActivityAndOriginZone(t *testing.T) {
 		t.Fatal("expected ValidateOrigin to reject IPv6 zone identifier")
 	}
 }
+
+func TestSleepWakeActivityConcurrentFlushRemoveStateAndRetryNoLoss(t *testing.T) {
+	inFlightFlush := make(chan struct{})
+	releaseFlush := make(chan struct{})
+	var flushAttempt atomic.Int32
+	var flushedMu sync.Mutex
+	var flushedGateways []map[string]int64
+
+	coord := NewSleepWakeCoordinator(SleepWakeOptions{
+		ControllerURL: "http://127.0.0.1:1",
+		HTTPClient: &http.Client{
+			Transport: testSleepRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				attempt := flushAttempt.Add(1)
+				var payload activityBatchRequest
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				if attempt == 1 {
+					close(inFlightFlush)
+					<-releaseFlush
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("temporary failure")),
+					}, nil
+				}
+				flushedMu.Lock()
+				flushedGateways = append(flushedGateways, payload.Gateways)
+				flushedMu.Unlock()
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"accepted":1}`)),
+				}, nil
+			}),
+		},
+	})
+	defer coord.Close()
+
+	// Seed state & activity for gw-race, then start a FlushActivity that will fail.
+	coord.upsertState(SleepSummary{GatewayID: "gw-race", SleepState: SleepStateAwake, SleepEpoch: 1})
+	coord.RecordActivity("gw-race")
+
+	flushErrCh := make(chan error, 1)
+	go func() {
+		flushErrCh <- coord.FlushActivity(context.Background())
+	}()
+	<-inFlightFlush
+
+	// While the flush HTTP POST is in flight, removeState runs concurrently and
+	// MUST NOT evict the in-flight entry (otherwise the failed flush retry is lost).
+	coord.removeState("gw-race")
+	close(releaseFlush)
+
+	if err := <-flushErrCh; err == nil {
+		t.Fatal("expected first FlushActivity attempt to return error")
+	}
+
+	// Next FlushActivity must still have gw-race dirty and successfully flush it.
+	if err := coord.FlushActivity(context.Background()); err != nil {
+		t.Fatalf("retry FlushActivity err = %v", err)
+	}
+	flushedMu.Lock()
+	foundRetry := false
+	for _, batch := range flushedGateways {
+		if batch["gw-race"] > 0 {
+			foundRetry = true
+		}
+	}
+	flushedMu.Unlock()
+	if !foundRetry {
+		t.Fatalf("expected failed flush for gw-race to be retried after concurrent removeState; flushed=%v", flushedGateways)
+	}
+
+	// Exercise concurrent TrackConnection + RecordActivity + removeState + FlushActivity under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				rel := coord.TrackConnection("gw-conn-race")
+				if coord.ActiveConnections("gw-conn-race") <= 0 {
+					t.Errorf("active connections dropped to <= 0 while connection held")
+				}
+				coord.RecordActivity("gw-conn-race")
+				coord.upsertState(SleepSummary{GatewayID: "gw-conn-race", SleepState: SleepStateAwake, SleepEpoch: int64(j + 1)})
+				coord.removeState("gw-conn-race")
+				_ = coord.FlushActivity(context.Background())
+				rel()
+			}
+		}()
+	}
+	wg.Wait()
+	if got := coord.ActiveConnections("gw-conn-race"); got != 0 {
+		t.Fatalf("ActiveConnections after all releases = %d, want 0", got)
+	}
+	if err := coord.FlushActivity(context.Background()); err != nil {
+		t.Fatalf("final FlushActivity err = %v", err)
+	}
+}

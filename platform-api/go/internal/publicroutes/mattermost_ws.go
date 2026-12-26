@@ -170,6 +170,14 @@ func NewMattermostWSProxy(deps MattermostWSDeps) *MattermostWSProxy {
 	if readIdle <= 0 {
 		readIdle = defaultMMWSReadIdle
 	}
+	// Keepalive pings must fire strictly faster than readIdle so quiet,
+	// responsive peers refresh their read deadline before timing out.
+	if pingInterval >= readIdle {
+		pingInterval = readIdle / 3
+		if pingInterval <= 0 {
+			pingInterval = max(readIdle/2, time.Nanosecond)
+		}
+	}
 	dialTimeout := deps.UpstreamDialTimeout
 	if dialTimeout <= 0 {
 		dialTimeout = defaultMMWSDialTimeout

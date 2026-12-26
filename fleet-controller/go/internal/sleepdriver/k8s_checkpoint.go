@@ -239,7 +239,13 @@ func (d *K8sCheckpointDriver) Freeze(ctx context.Context, target GatewaySleepTar
 	}
 
 	if err := scaleGatewayDeployment(ctx, d.client, ns, target.GatewayID, 0, nil); err != nil {
-		cleanupOrphan()
+		// Only delete the newly created checkpoint when a fresh read confirms
+		// the Deployment still has positive replicas. If the scale-to-zero
+		// patch committed before the response dropped/timed out (or if the
+		// re-read fails), preserve the checkpoint artifact for recovery.
+		if deploymentConfirmedPositiveReplicas(d.client, ns, target.GatewayID) {
+			cleanupOrphan()
+		}
 		return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)
 	}
 	// Once Deployment scale-to-zero has committed, preserve the checkpoint

@@ -1189,15 +1189,17 @@ func TestAdminSleepBusyVsForceAndCommitCleanup(t *testing.T) {
 		t.Fatalf("forced sleep mismatch: seenForce=%v body=%+v freeze=%d", seenForce, forceBody, drv.freezeCalls.Load())
 	}
 
-	// 3. CommitSleeping failure deletes orphan snapshot.
+	// 3. Non-fence CommitSleeping failure preserves the snapshot and leaves the
+	// row in sleeping_prep so recovery restores the Deployment before reverting state.
 	store.sleepState.SleepState = platformstate.SleepStateAwake
 	store.commitSleepingErr = errors.New("db write failed")
 	failRec := doAdminSleepReq(srv, http.MethodPost, "/api/admin/gateways/iso-grace/sleep", `{"force":true}`, true)
 	if failRec.Code != http.StatusInternalServerError {
 		t.Fatalf("commit failure got %d (%s), want 500", failRec.Code, failRec.Body.String())
 	}
-	if drv.deleteSnapshotCalls.Load() != 1 {
-		t.Fatalf("expected orphan snapshot deletion on CommitSleeping failure, got %d calls", drv.deleteSnapshotCalls.Load())
+	if drv.deleteSnapshotCalls.Load() != 0 || store.sleepState.SleepState != platformstate.SleepStateSleepingPrep {
+		t.Fatalf("expected snapshot preserved and state=sleeping_prep on non-fence CommitSleeping failure, got deletes=%d state=%s",
+			drv.deleteSnapshotCalls.Load(), store.sleepState.SleepState)
 	}
 }
 
@@ -1418,6 +1420,26 @@ func TestAdminWakeAndSleepRefusalsAndStandby(t *testing.T) {
 	}
 }
 
+func waitForFlightWaiters(t *testing.T, orch *SleepWakeOrchestrator, gatewayID string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		orch.mu.Lock()
+		got := 0
+		if f := orch.inFlight[gatewayID]; f != nil {
+			got = f.waiters
+		}
+		orch.mu.Unlock()
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for flight %q waiters = %d (got %d)", gatewayID, want, got)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 func TestSleepWakeSingleFlightBeginWakeCancellationAndAlreadyAwakePropagation(t *testing.T) {
 	t.Run("caller 1 cancel during BeginWake does not poison caller 2 and async waiter gets real epoch", func(t *testing.T) {
 		nowMs := int64(1_798_220_000_000)
@@ -1476,7 +1498,7 @@ func TestSleepWakeSingleFlightBeginWakeCancellationAndAlreadyAwakePropagation(t 
 			res3Ch <- wakeOut{resp, st, err}
 		}()
 
-		time.Sleep(15 * time.Millisecond)
+		waitForFlightWaiters(t, orch, "gw-sf-1", 3)
 		cancel1()
 		close(releaseBegin)
 
@@ -1539,7 +1561,7 @@ func TestSleepWakeSingleFlightBeginWakeCancellationAndAlreadyAwakePropagation(t 
 			r, st, err := orch.Wake(context.Background(), "gw-sf-2", WakeRequest{Reason: "http"})
 			ch2 <- wakeOut{r, st, err}
 		}()
-		time.Sleep(15 * time.Millisecond)
+		waitForFlightWaiters(t, orch, "gw-sf-2", 2)
 		close(releaseBegin)
 
 		out1, out2 := <-ch1, <-ch2
@@ -1589,40 +1611,81 @@ func TestSleepActivityRejectsFarFutureTimestamp(t *testing.T) {
 	}
 }
 
-func TestTriggerSleepAbortsPrepOnNonFenceCommitFailure(t *testing.T) {
+func TestTriggerSleepCommitSleepingFailurePreservesSnapshotAndPrepState(t *testing.T) {
 	nowMs := int64(1_798_220_000_000)
 	liveRel := 1
 	owner := "u1"
-	store := &fakeSleepWakeStore{
-		precondition: &WakePreconditionState{
-			Root: platformstate.GatewayRoot{
-				GatewayID: "gw-commit-fail", GatewayClass: "isolated", DesiredStatus: "running",
-				DesiredRelease: 1, LiveRelease: &liveRel, OwnerUID: &owner,
+
+	t.Run("non-fence CommitSleeping error preserves snapshot and sleeping_prep", func(t *testing.T) {
+		store := &fakeSleepWakeStore{
+			precondition: &WakePreconditionState{
+				Root: platformstate.GatewayRoot{
+					GatewayID: "gw-commit-fail", GatewayClass: "isolated", DesiredStatus: "running",
+					DesiredRelease: 1, LiveRelease: &liveRel, OwnerUID: &owner,
+				},
 			},
-		},
-		sleepState: &platformstate.GatewaySleepState{
-			GatewayID: "gw-commit-fail", SleepState: platformstate.SleepStateAwake, SleepDriver: "gke-pod-snapshot", SleepEpoch: 3,
-		},
-		commitSleepingErr: errors.New("db timeout"),
-	}
-	drv := &fakeSleepDriver{}
-	orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
-		Store:      store,
-		Driver:     drv,
-		Supervisor: &fakeSupervisorClient{},
-		Now:        func() time.Time { return time.UnixMilli(nowMs) },
+			sleepState: &platformstate.GatewaySleepState{
+				GatewayID: "gw-commit-fail", SleepState: platformstate.SleepStateAwake, SleepDriver: "gke-pod-snapshot", SleepEpoch: 3,
+			},
+			commitSleepingErr: errors.New("db timeout"),
+		}
+		drv := &fakeSleepDriver{}
+		orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
+			Store:      store,
+			Driver:     drv,
+			Supervisor: &fakeSupervisorClient{},
+			Now:        func() time.Time { return time.UnixMilli(nowMs) },
+		})
+
+		_, status, err := orch.TriggerSleep(context.Background(), "gw-commit-fail", "admin", false)
+		if err == nil || status != http.StatusInternalServerError {
+			t.Fatalf("TriggerSleep = (%d, %v), want 500 error", status, err)
+		}
+		if drv.deleteSnapshotCalls.Load() != 0 {
+			t.Fatalf("deleteSnapshotCalls = %d, want 0 (must preserve snapshot after Freeze scaled deployment to 0)", drv.deleteSnapshotCalls.Load())
+		}
+		if store.abortSleepPrepCalls != 0 {
+			t.Fatalf("abortSleepPrepCalls = %d, want 0 (must leave row in sleeping_prep, never awake at 0 replicas)", store.abortSleepPrepCalls)
+		}
 	})
 
-	_, status, err := orch.TriggerSleep(context.Background(), "gw-commit-fail", "admin", false)
-	if err == nil || status != http.StatusInternalServerError {
-		t.Fatalf("TriggerSleep = (%d, %v), want 500 error", status, err)
-	}
-	if drv.deleteSnapshotCalls.Load() != 1 {
-		t.Fatalf("deleteSnapshotCalls = %d, want 1", drv.deleteSnapshotCalls.Load())
-	}
-	if store.abortSleepPrepCalls != 1 {
-		t.Fatalf("abortSleepPrepCalls = %d, want 1", store.abortSleepPrepCalls)
-	}
+	t.Run("fence mismatch CommitSleeping error cleans up unreferenced snapshot without aborting prep", func(t *testing.T) {
+		store := &fakeSleepWakeStore{
+			precondition: &WakePreconditionState{
+				Root: platformstate.GatewayRoot{
+					GatewayID: "gw-commit-fence", GatewayClass: "isolated", DesiredStatus: "running",
+					DesiredRelease: 1, LiveRelease: &liveRel, OwnerUID: &owner,
+				},
+			},
+			sleepState: &platformstate.GatewaySleepState{
+				GatewayID: "gw-commit-fence", SleepState: platformstate.SleepStateAwake, SleepDriver: "gke-pod-snapshot", SleepEpoch: 3,
+			},
+			commitSleepingErr: &platformstate.FenceMismatchError{
+				Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: "gw-commit-fence"},
+				Fence:    "sleepEpoch",
+				Expected: "4",
+				Actual:   "5",
+			},
+		}
+		drv := &fakeSleepDriver{}
+		orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
+			Store:      store,
+			Driver:     drv,
+			Supervisor: &fakeSupervisorClient{},
+			Now:        func() time.Time { return time.UnixMilli(nowMs) },
+		})
+
+		_, status, err := orch.TriggerSleep(context.Background(), "gw-commit-fence", "admin", false)
+		if err == nil || status != http.StatusConflict {
+			t.Fatalf("TriggerSleep = (%d, %v), want 409 conflict", status, err)
+		}
+		if drv.deleteSnapshotCalls.Load() != 1 {
+			t.Fatalf("deleteSnapshotCalls = %d, want 1", drv.deleteSnapshotCalls.Load())
+		}
+		if store.abortSleepPrepCalls != 0 {
+			t.Fatalf("abortSleepPrepCalls = %d, want 0", store.abortSleepPrepCalls)
+		}
+	})
 }
 
 func TestSleepWakeAsyncJoinersObserveTerminalBeginWakeOutcomesAndRespectWaiterLimit(t *testing.T) {
@@ -1713,7 +1776,7 @@ func TestSleepWakeAsyncJoinersObserveTerminalBeginWakeOutcomesAndRespectWaiterLi
 				r, st, err := orch.Wake(context.Background(), "gw-async-term", WakeRequest{Reason: "mattermost_post", Async: true})
 				asyncCh <- wakeOut{r, st, err}
 			}()
-			time.Sleep(15 * time.Millisecond)
+			waitForFlightWaiters(t, orch, "gw-async-term", 2)
 			close(releaseBegin)
 
 			out := <-asyncCh
@@ -1771,23 +1834,7 @@ func TestSleepWakeAsyncJoinersObserveTerminalBeginWakeOutcomesAndRespectWaiterLi
 			async1Ch <- wakeOut{r, st, err}
 		}()
 
-		// Wait until async1 has acquired its waiter slot.
-		deadline := time.Now().Add(time.Second)
-		for {
-			orch.mu.Lock()
-			w := 0
-			if f := orch.inFlight["gw-async-cap"]; f != nil {
-				w = f.waiters
-			}
-			orch.mu.Unlock()
-			if w == 2 {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for async joiner to acquire waiter slot (got %d)", w)
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+		waitForFlightWaiters(t, orch, "gw-async-cap", 2)
 
 		// Second async joiner exceeds MaxWaitersPerGw=2 and is rejected with 429.
 		_, st2, err2 := orch.Wake(context.Background(), "gw-async-cap", WakeRequest{Reason: "mattermost_post", Async: true})

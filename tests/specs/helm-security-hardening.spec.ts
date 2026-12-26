@@ -242,4 +242,75 @@ describe("umbrella chart security hardening", () => {
     expect(env.MM_SERVICESETTINGS_ENABLEOUTGOINGWEBHOOKS).toBe("false");
     expect(env.MM_SERVICESETTINGS_ENABLELINKPREVIEWS).toBe("false");
   });
+
+  it("propagates custom gateway-edge.port and resourceName-scoped PodSnapshot RBAC across default-deny and isolated gateway namespace policies", () => {
+    const docs = parseAll(
+      chart.helmTemplate({
+        namespace: "octogee-test",
+        sets: {
+          "networkPolicy.enforceDefaultDeny": "true",
+          "networkPolicy.controlPlaneCidr": "172.16.0.0/28",
+          "networkPolicy.privateServicesCidr": "10.10.0.0/16",
+          "networkPolicy.serviceCidr": "10.96.0.0/12",
+          "projectRunner.apiServerEgressCidrs[0]": "10.0.0.1/32",
+          "gateway-edge.port": "3099",
+          "gatewayFleet.isolatedNamespace.enabled": "true",
+          "global.gatewayFleet.isolatedNamespace.enabled": "true",
+          "gatewayFleet.podSnapshots.enabled": "true",
+          "gatewayFleet.podSnapshots.gcsBucket": "gs-test-snapshots",
+          "global.gatewayFleet.podSnapshots.policyName": "custom-sleep-policy",
+          "global.gatewayFleet.podSnapshots.storageConfigName": "custom-snap-storage",
+        },
+      }),
+    );
+
+    // 1. Custom gateway-edge.port (3099) is used consistently in glm-controller,
+    // octogee-api, gateway-router, and isolated gateway namespace NetworkPolicies.
+    const glmEgress = findParsed(docs, "NetworkPolicy", "glm-controller-egress");
+    const glmToGateway = (glmEgress?.spec.egress ?? []).find((rule: Doc) =>
+      (rule.to ?? []).some((peer: Doc) => peer.podSelector?.matchLabels?.app === "octogee-gateway"),
+    );
+    expect((glmToGateway?.ports ?? []).map((p: Doc) => p.port)).toEqual([3099, 3003]);
+
+    const glmIsoEgress = findParsed(docs, "NetworkPolicy", "glm-controller-to-gateway-namespace-egress");
+    expect((glmIsoEgress?.spec.egress?.[0]?.ports ?? []).map((p: Doc) => p.port)).toEqual([3099, 3003]);
+
+    const cpIsoEgress = findParsed(docs, "NetworkPolicy", "control-plane-to-gateway-namespace-egress");
+    expect((cpIsoEgress?.spec.egress?.[0]?.ports ?? []).map((p: Doc) => p.port)).toEqual([3099]);
+
+    const gwIsoIngress = findParsed(docs, "NetworkPolicy", "gateway-namespace-ingress");
+    const glmIngressRule = (gwIsoIngress?.spec.ingress ?? []).find((rule: Doc) =>
+      (rule.from ?? []).some((peer: Doc) => peer.podSelector?.matchLabels?.app === "glm-controller"),
+    );
+    expect((glmIngressRule?.ports ?? []).map((p: Doc) => p.port)).toEqual([3099, 3003]);
+
+    // 2. Both control-plane Role/glm-controller and isolated Role/glm-controller-gateways
+    // grant Helm upgrade permissions scoped via resourceNames to the exact rendered CR names.
+    const policyDoc = findParsed(docs, "PodSnapshotPolicy", "custom-sleep-policy");
+    const storageDoc = findParsed(docs, "PodSnapshotStorageConfig", "custom-snap-storage");
+    expect(policyDoc?.metadata.namespace).toBe("octogee-test-gateways");
+    expect(storageDoc?.metadata.namespace).toBe("octogee-test-gateways");
+
+    for (const roleName of ["glm-controller", "glm-controller-gateways"]) {
+      const role = findParsed(docs, "Role", roleName);
+      expect(role, `expected Role/${roleName}`).toBeDefined();
+      expect(role!.rules).toContainEqual({
+        apiGroups: ["podsnapshot.gke.io"],
+        resources: ["podsnapshotpolicies", "podsnapshotstorageconfigs"],
+        verbs: ["create", "list", "watch"],
+      });
+      expect(role!.rules).toContainEqual({
+        apiGroups: ["podsnapshot.gke.io"],
+        resources: ["podsnapshotpolicies"],
+        resourceNames: ["custom-sleep-policy"],
+        verbs: ["get", "update", "patch", "delete"],
+      });
+      expect(role!.rules).toContainEqual({
+        apiGroups: ["podsnapshot.gke.io"],
+        resources: ["podsnapshotstorageconfigs"],
+        resourceNames: ["custom-snap-storage"],
+        verbs: ["get", "update", "patch", "delete"],
+      });
+    }
+  });
 });

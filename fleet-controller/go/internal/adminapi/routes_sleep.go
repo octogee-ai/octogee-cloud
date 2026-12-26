@@ -1175,20 +1175,25 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		snapRelease = int64(pre.Root.DesiredRelease)
 	}
 	if err := o.store.CommitSleeping(ctx, gatewayID, epoch, snapRef.ID, snapHash, snapRelease, nextWakeAt, lastSeenPosts, commitNow); err != nil {
-		if snapRef.ID != "" {
-			delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			_ = o.driver.DeleteSnapshot(delCtx, target, snapRef)
-			cancel()
-		}
 		var fence *platformstate.FenceMismatchError
 		if errors.As(err, &fence) {
+			// Another writer already moved the row past (sleeping_prep, epoch)
+			// without referencing snapRef; clean up the unreferenced snapshot.
+			if snapRef.ID != "" {
+				delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = o.driver.DeleteSnapshot(delCtx, target, snapRef)
+				cancel()
+			}
 			return SleepResponse{}, http.StatusConflict, &SleepHTTPError{
 				Status:  http.StatusConflict,
 				Code:    "gateway_not_sleepable",
 				Message: err.Error(),
 			}
 		}
-		abortPrep(fmt.Sprintf("commit sleeping failed: %s", err.Error()))
+		// Freeze already scaled the Deployment to 0 replicas. Do NOT delete
+		// snapRef or call AbortSleepPrep (which would mark the gateway awake
+		// with 0 replicas); leave the row in sleeping_prep so SleepReaper's
+		// stuck-prep recovery restores the Deployment before reverting state.
 		return SleepResponse{}, http.StatusInternalServerError, err
 	}
 

@@ -505,7 +505,7 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 		}
 	})
 
-	t.Run("cleans up orphan snapshot when scale-to-zero fails", func(t *testing.T) {
+	t.Run("cleans up orphan snapshot only when deployment still has positive replicas", func(t *testing.T) {
 		var mu sync.Mutex
 		var deleted []string
 		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -531,6 +531,11 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-2":
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = w.Write([]byte("scale boom"))
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-2":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": map[string]any{"name": "octogee-gateway-gw-2"},
+					"spec":     map[string]any{"replicas": 1},
+				})
 			case r.Method == http.MethodDelete:
 				deleted = append(deleted, r.URL.Path)
 				w.WriteHeader(http.StatusOK)
@@ -554,7 +559,67 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		if len(deleted) != 2 {
-			t.Fatalf("expected cleanup of both PodSnapshot and trigger on scale failure, got %v", deleted)
+			t.Fatalf("expected cleanup of both PodSnapshot and trigger when replicas confirmed > 0, got %v", deleted)
+		}
+	})
+
+	t.Run("preserves ready snapshot when scale patch commits replicas=0 before returning error", func(t *testing.T) {
+		var mu sync.Mutex
+		var deleted []string
+		serverReplicas := 1
+		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods/octogee-gateway-gw-2b-abc":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": map[string]any{"name": "octogee-gateway-gw-2b-abc", "uid": "uid-2b"},
+					"status":   map[string]any{"phase": "Running"},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshotmanualtriggers":
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshotmanualtriggers/snap-gw-2b-e11":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"status": map[string]any{"snapshotCreated": map[string]any{"name": "ps-gw-2b-11"}},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshots/ps-gw-2b-11":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"status": map[string]any{"ready": true},
+				})
+			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-2b":
+				// Simulate Kubernetes applying replicas=0 while the client observes a response error.
+				serverReplicas = 0
+				w.WriteHeader(http.StatusGatewayTimeout)
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-2b":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": map[string]any{"name": "octogee-gateway-gw-2b"},
+					"spec":     map[string]any{"replicas": serverReplicas},
+				})
+			case r.Method == http.MethodDelete:
+				deleted = append(deleted, r.URL.Path)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+			Client:       newFakeKubeClient(t, k8sHandler, "prod"),
+			PollInterval: 2 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = drv.Freeze(context.Background(), GatewaySleepTarget{
+			GatewayID: "gw-2b", Namespace: "prod", PodName: "octogee-gateway-gw-2b-abc", PodUID: "uid-2b", SleepEpoch: 11,
+		})
+		if err == nil {
+			t.Fatal("expected Freeze to fail on ambiguous scale error")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(deleted) != 0 {
+			t.Fatalf("expected snapshot preserved when deployment re-read shows replicas=0, but deleted %v", deleted)
 		}
 	})
 

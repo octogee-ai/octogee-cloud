@@ -1,3 +1,7 @@
+{{- $podSnapshots := .Values.podSnapshots | default dict }}
+{{- $globalPodSnapshots := (((.Values.global | default dict).gatewayFleet | default dict).podSnapshots | default dict) }}
+{{- $podSnapshotPolicyName := $podSnapshots.policyName | default ($globalPodSnapshots.policyName | default "octogee-gateway-sleep-policy") }}
+{{- $podSnapshotStorageConfigName := $podSnapshots.storageConfigName | default ($globalPodSnapshots.storageConfigName | default "octogee-gateway-snapshots") }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -51,14 +55,24 @@ rules:
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   # GKE Pod Snapshots (podsnapshot.gke.io/v1): GKEPodSnapshotDriver performs
   # CRUD on PodSnapshotManualTriggers and PodSnapshots for isolated gateway
-  # sleep/wake; Helm-managed PodSnapshotPolicies and PodSnapshotStorageConfigs
-  # are read-only for the controller.
+  # sleep/wake. Umbrella Helm upgrades run under this ServiceAccount and must
+  # manage the chart-rendered PodSnapshotPolicy and PodSnapshotStorageConfig
+  # (including moving them when isolatedNamespace.enabled changes), so mutation
+  # verbs are scoped via resourceNames to those exact chart-managed names.
   - apiGroups: ["podsnapshot.gke.io"]
     resources: ["podsnapshotmanualtriggers", "podsnapshots"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["podsnapshot.gke.io"]
     resources: ["podsnapshotpolicies", "podsnapshotstorageconfigs"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["create", "list", "watch"]
+  - apiGroups: ["podsnapshot.gke.io"]
+    resources: ["podsnapshotpolicies"]
+    resourceNames: [{{ $podSnapshotPolicyName | quote }}]
+    verbs: ["get", "update", "patch", "delete"]
+  - apiGroups: ["podsnapshot.gke.io"]
+    resources: ["podsnapshotstorageconfigs"]
+    resourceNames: [{{ $podSnapshotStorageConfigName | quote }}]
+    verbs: ["get", "update", "patch", "delete"]
   # The controller's own Role + RoleBinding live in the umbrella, so
   # helm patches them on every reconcile. Without CRUD here the upgrade
   # fails when the chart's RBAC template renders even slightly differently

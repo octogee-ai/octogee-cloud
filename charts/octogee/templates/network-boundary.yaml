@@ -1,6 +1,9 @@
 {{- if .Values.networkPolicy.enforceDefaultDeny }}
 {{- $computer := (.Values.global).computer | default dict }}
 {{- $sleepWake := (.Values.global).sleepWake | default dict }}
+{{- $edgeValues := index .Values "gateway-edge" | default dict }}
+{{- $gatewayEdgePort := int ($edgeValues.port | default 3001) }}
+{{- $fleetPort := int ((.Values.global | default dict).fleetControllerPort | default 3003) }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -261,14 +264,14 @@ spec:
               app: octogee-gateway
       ports:
         - protocol: TCP
-          port: 3001
+          port: {{ $gatewayEdgePort }}
     {{- if $computer.enabled }}
     - to:
         - ipBlock:
             cidr: {{ required "global.computer.cidr is required" $computer.cidr }}
       ports:
         - protocol: TCP
-          port: 3001
+          port: {{ $gatewayEdgePort }}
     {{- end }}
     - to:
         - podSelector:
@@ -308,16 +311,16 @@ spec:
               app: octogee-gateway
       ports:
         - protocol: TCP
-          port: 3001
+          port: {{ $gatewayEdgePort }}
         - protocol: TCP
-          port: 3003
+          port: {{ $fleetPort }}
     {{- if $computer.enabled }}
     - to:
         - ipBlock:
             cidr: {{ required "global.computer.cidr is required" $computer.cidr }}
       ports:
         - protocol: TCP
-          port: 3003
+          port: {{ $fleetPort }}
     {{- end }}
     - to:
         - podSelector:
@@ -411,7 +414,7 @@ spec:
               app: octogee-gateway
       ports:
         - protocol: TCP
-          port: 3001
+          port: {{ $gatewayEdgePort }}
     - to:
         - podSelector:
             matchLabels:
@@ -434,7 +437,7 @@ spec:
             cidr: {{ required "global.computer.cidr is required" $computer.cidr }}
       ports:
         - protocol: TCP
-          port: 3001
+          port: {{ $gatewayEdgePort }}
     {{- end }}
 ---
 apiVersion: networking.k8s.io/v1

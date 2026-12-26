@@ -508,16 +508,20 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 		snapRelease = int64(cand.Root.DesiredRelease)
 	}
 	if err := r.store.CommitSleeping(ctx, gwID, epoch, snapRef.ID, snapHash, snapRelease, nextWakeAt, lastSeenPosts, commitNow); err != nil {
-		r.warn("commit sleeping failed; deleting orphan snapshot", gwID, err)
-		if snapRef.ID != "" {
-			delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			_ = r.driver.DeleteSnapshot(delCtx, target, snapRef)
-			cancel()
-		}
 		var fence *platformstate.FenceMismatchError
-		if !errors.As(err, &fence) {
-			abortPrep(fmt.Sprintf("commit sleeping failed: %s", err.Error()))
+		if errors.As(err, &fence) {
+			r.warn("commit sleeping fence mismatch; deleting unreferenced snapshot", gwID, err)
+			if snapRef.ID != "" {
+				delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = r.driver.DeleteSnapshot(delCtx, target, snapRef)
+				cancel()
+			}
+			return "failed"
 		}
+		// Freeze already scaled the Deployment to 0 replicas. Leave the row in
+		// sleeping_prep and preserve snapRef so expired-prep recovery restores
+		// the Deployment before marking the gateway awake.
+		r.warn("commit sleeping failed after freeze; preserving snapshot and sleeping_prep for recovery", gwID, err)
 		return "failed"
 	}
 	r.clearBusyDeferral(gwID)
@@ -599,6 +603,20 @@ func (r *SleepReaper) RunExpiredTransitionReaperTick(ctx context.Context) (Expir
 		var reapErr error
 		switch row.SleepState {
 		case platformstate.SleepStateSleepingPrep:
+			// Freeze may have scaled the Deployment to 0 before CommitSleeping
+			// failed or the previous leader crashed. Ensure the Deployment is
+			// restored to 1 replica and healthy before reverting to awake.
+			if !sleepdriver.IsNoop(r.driver) {
+				restoreTarget := sleepdriver.GatewaySleepTarget{
+					GatewayID: row.GatewayID,
+					Namespace: r.namespace,
+					WakeMode:  platformstate.WakeModeColdBoot,
+				}
+				if _, restoreErr := r.driver.Restore(ctx, restoreTarget, sleepdriver.SnapshotRef{}); restoreErr != nil {
+					r.warn("reaper failed to restore deployment before aborting expired sleep_prep", row.GatewayID, restoreErr)
+					continue
+				}
+			}
 			reapErr = r.store.AbortSleepPrep(ctx, row.GatewayID, row.SleepEpoch, nowMs, "reaped: sleep_prep transition deadline expired")
 			if reapErr == nil {
 				res.ReapedPrep++
