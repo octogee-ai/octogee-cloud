@@ -136,13 +136,25 @@ func neverMovedIn(ctx context.Context, tx *platformstate.Store, root *platformst
 	requested := number(lease["requestedAt"])
 	if lease["leaseId"] == a.LeaseID && number(lease["generation"]) == int64(a.Generation) {
 		waiting := lease["status"] == "provisioning" || lease["status"] == "activating" || lease["status"] == "failed"
-		if !waiting || lease["targetGatewayId"] != root.GatewayID || lease["activeAt"] != nil {
+		terminated := lease["operatorTerminateRequestedAt"] != nil && (lease["status"] == "returning" || lease["status"] == "parked")
+		if !waiting && !terminated || lease["targetGatewayId"] != root.GatewayID || lease["activeAt"] != nil {
 			return false, nil
 		}
 	} else {
-		receipt, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, "activation-failed")
-		if err != nil || receipt["gatewayId"] != root.GatewayID {
-			return false, err
+		receipts := map[string]map[string]any{}
+		for _, kind := range []string{"activated", "activation-failed", "returned"} {
+			receipt, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, kind)
+			if err != nil {
+				return false, err
+			}
+			receipts[kind] = receipt
+		}
+		receipt := receipts["activation-failed"]
+		if receipt == nil && receipts["returned"]["operatorTerminated"] == true {
+			receipt = receipts["returned"]
+		}
+		if receipts["activated"] != nil || receipt["gatewayId"] != root.GatewayID {
+			return false, nil
 		}
 		requested = number(receipt["requestedAt"])
 	}

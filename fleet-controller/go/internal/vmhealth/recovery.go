@@ -71,8 +71,11 @@ func EarlierBootSampleBlocked(r *platformstate.FleetRegistryRecord) bool {
 		return false
 	}
 	at := acknowledgedCheckpoint(r)
+	if at == 0 || integer(r.VMBootRecovery, "observedAt") >= integer(r.VM, "startedAt") {
+		return true
+	}
 	earlier.VM["startedAt"] = at
-	return at == 0 || recoveryBlocked(&earlier, at)
+	return recoveryBlocked(&earlier, at)
 }
 
 // acknowledgedCheckpoint returns when the last checkpoint of this instance was

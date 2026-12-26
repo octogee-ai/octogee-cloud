@@ -214,9 +214,11 @@ func TestPostgresRecoveredComputerRetiresOnlyIfItsOwnerNeverMovedIn(t *testing.T
 			f.lease(generation, status, lease)
 		}
 	}
-	replaced := func(kind string) func(*recoveredFixture) {
+	replaced := func(terminated bool, kinds ...string) func(*recoveredFixture) {
 		return func(f *recoveredFixture) {
-			f.check(f.db.Users.CreatePlacementReceipt(f.t.Context(), f.uid, closingRow{"kind": kind, "leaseId": "lease", "generation": 1, "gatewayId": f.id, "builderSlug": f.slug, "requestedAt": f.requested, "at": f.now, "operatorTerminated": false}))
+			for _, kind := range kinds {
+				f.check(f.db.Users.CreatePlacementReceipt(f.t.Context(), f.uid, closingRow{"kind": kind, "leaseId": "lease", "generation": 1, "gatewayId": f.id, "builderSlug": f.slug, "requestedAt": f.requested, "at": f.now, "operatorTerminated": terminated}))
+			}
 			f.lease(2, "requested", nil)
 		}
 	}
@@ -253,17 +255,27 @@ func TestPostgresRecoveredComputerRetiresOnlyIfItsOwnerNeverMovedIn(t *testing.T
 		change func(*recoveredFixture)
 		want   string
 	}{
-		"the computer never served its owner":     {reason: unreached, want: "succeeded"},
-		"its owner's access ended":                {reason: "builder-authorization-ended", want: "succeeded"},
-		"the lease failed":                        {reason: unreached, change: leased(1, "failed", nil), want: "succeeded"},
-		"a later demand replaced the lease":       {reason: unreached, change: replaced("activation-failed"), want: "succeeded"},
-		"its last report is from a checkpoint":    {reason: unreached, change: frozen(500), want: "succeeded"},
+		"the computer never served its owner":       {reason: unreached, want: "succeeded"},
+		"its owner's access ended":                  {reason: "builder-authorization-ended", want: "succeeded"},
+		"the lease failed":                          {reason: unreached, change: leased(1, "failed", nil), want: "succeeded"},
+		"a later demand replaced the lease":         {reason: unreached, change: replaced(false, "activation-failed"), want: "succeeded"},
+		"its last report is from a checkpoint":      {reason: unreached, change: frozen(500), want: "succeeded"},
+		"an operator ended the request":             {reason: "operator-terminated", change: leased(1, "returning", closingRow{"operatorTerminateRequestedAt": 1}), want: "succeeded"},
+		"a later demand followed the ended request": {reason: "operator-terminated", change: replaced(true, "returned"), want: "succeeded"},
+		"a later demand followed a return":          {reason: "builder-returned", change: replaced(false, "returned"), want: "failed"},
+		"an operator ended its use":                 {reason: "operator-terminated", change: leased(1, "returning", closingRow{"operatorTerminateRequestedAt": 1, "activeAt": 1}), want: "failed"},
+		"its last report is of a failed start": {reason: unreached, want: "failed", change: func(f *recoveredFixture) {
+			frozen(500)(f)
+			boot := f.guest().VMBootRecovery
+			boot["observedAt"] = number(f.guest().VM["startedAt"]) + 1
+			f.patchGuest(closingRow{"vmBootRecovery": boot})
+		}},
 		"the move failed before its cutover":      {reason: "activation-failed", change: moved("move", nil), want: "succeeded"},
 		"the owner used it for an earlier demand": {reason: unreached, change: moved("move", 1), want: "succeeded"},
 		"the owner had moved to it":               {reason: unreached, change: func(f *recoveredFixture) { moved("move", f.requested+1)(f) }, want: "failed"},
-		"the owner is returning from it":          {reason: unreached, change: leased(1, "returning", nil), want: "failed"},
+		"the owner is returning from it":          {reason: unreached, change: leased(1, "returning", closingRow{"activeAt": 1}), want: "failed"},
 		"the owner had been active on it":         {reason: unreached, change: leased(1, "failed", closingRow{"activeAt": 1}), want: "failed"},
-		"the replaced lease had served its owner": {reason: unreached, change: replaced("activated"), want: "failed"},
+		"the replaced lease had served its owner": {reason: unreached, change: replaced(true, "activated", "returned"), want: "failed"},
 		"its last checkpoint did not complete":    {reason: unreached, change: frozen(-500), want: "failed"},
 		"its last report was unhealthy":           {reason: unreached, change: sample("ready", false), want: "failed"},
 		"its last report had no space":            {reason: unreached, change: sample("freeBytes", 1), want: "failed"},
