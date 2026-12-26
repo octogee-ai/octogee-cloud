@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1207,25 +1208,67 @@ func TestRestartedSourceReusesPersistedVerifiedExport(t *testing.T) {
 	// A replaced pod (different POD_UID) must not load the prior pod's persisted receipt.
 	check(from.setVerifiedExport(scope.slug, receipt))
 	replaced := newSource("pod-src-replacement", schema16)
-	if _, ok := replaced.getVerifiedExport(scope.slug); ok {
-		t.Fatal("replaced pod accepted previous pod's persisted export proof")
+	if _, ok, err := replaced.getVerifiedExport(scope.slug); ok || err != nil {
+		t.Fatalf("replaced pod getVerifiedExport = (%v, %v), want (false, nil)", ok, err)
 	}
 	if _, _, err := replaced.stageSharedSource(ctx, scope, t.TempDir(), &retryReceipt); err == nil || sourceRPC.detached != 2 {
 		t.Fatalf("replaced pod staged or detached source: err=%v detached=%d", err, sourceRPC.detached)
 	}
 
-	// Corrupt persisted receipt must be ignored, cleared, and fall back to DB verification.
-	check(os.WriteFile(receiptFile, []byte(`{"Version":16}`), 0600))
-	corrupt := newSource("pod-src", schema16)
-	lastPhase = ""
-	if _, _, err := corrupt.stageSharedSource(ctx, scope, t.TempDir(), &retryReceipt); err == nil {
-		t.Fatal("corrupt receipt bypassed schema verification")
-	}
-	if lastPhase != "[native-sync] source-schema failed" || probe.queries != 4 || sourceRPC.detached != 2 {
-		t.Fatalf("corrupt receipt did not fail at source-schema: phase=%s queries=%d detached=%d", lastPhase, probe.queries, sourceRPC.detached)
-	}
-	if _, err := os.Stat(receiptFile); !os.IsNotExist(err) {
-		t.Fatalf("corrupt receipt was not removed: %v", err)
+	// Transient read failure on a restarted source must abort without deleting
+	// the persisted receipt or querying Postgres, so the next retry succeeds.
+	t.Run("transient-read-error-retry", func(t *testing.T) {
+		check(from.setVerifiedExport(scope.slug, receipt))
+		check(os.Chmod(receiptFile, 0))
+		defer func() { _ = os.Chmod(receiptFile, 0600) }()
+		if _, err := os.ReadFile(receiptFile); err == nil {
+			t.Skip("this user can read every file")
+		}
+		failing := newSource("pod-src", schema16)
+		lastPhase = ""
+		_, _, err := failing.stageSharedSource(ctx, scope, t.TempDir(), &retryReceipt)
+		if !errors.Is(err, os.ErrPermission) || lastPhase != "[native-sync] source-schema failed" || probe.queries != 3 || sourceRPC.detached != 2 {
+			t.Fatalf("transient read failure did not abort cleanly: err=%v phase=%s queries=%d detached=%d", err, lastPhase, probe.queries, sourceRPC.detached)
+		}
+		if _, err := os.Stat(receiptFile); err != nil {
+			t.Fatalf("transient read failure deleted persisted export receipt: %v", err)
+		}
+		check(os.Chmod(receiptFile, 0600))
+		recovered := newSource("pod-src", schema16)
+		stage3 := t.TempDir()
+		lastPhase = ""
+		_, _, err = recovered.stageSharedSource(ctx, scope, stage3, &retryReceipt)
+		if runtime.GOOS == "linux" {
+			check(err)
+		} else if err != nil && lastPhase != "[native-sync] copy failed" {
+			t.Fatalf("retry after transient read failure failed before copy: err=%v phase=%s", err, lastPhase)
+		}
+		if probe.queries != 3 || sourceRPC.detached != 3 {
+			t.Fatalf("retry after transient read failure queried DB or skipped detach: queries=%d detached=%d", probe.queries, sourceRPC.detached)
+		}
+		snapshot3 := filepath.Join(stage3, "agents", plan.Anchors[0].AgentID, "agent", ".octogee-snapshot", "postgres-anchor", "database.sqlite")
+		if _, err := os.Stat(snapshot3); err != nil {
+			t.Fatalf("retry after transient read failure did not export anchor snapshot: %v", err)
+		}
+	})
+
+	// Corrupt persisted receipt (both invalid JSON syntax and valid-JSON invalid fields)
+	// must be ignored, cleared, and fall back to DB verification.
+	beforeCorruptDetached := sourceRPC.detached
+	beforeCorruptQueries := probe.queries
+	for i, payload := range []string{`{"Version":16}`, `{not-json`} {
+		check(os.WriteFile(receiptFile, []byte(payload), 0600))
+		corrupt := newSource("pod-src", schema16)
+		lastPhase = ""
+		if _, _, err := corrupt.stageSharedSource(ctx, scope, t.TempDir(), &retryReceipt); err == nil {
+			t.Fatalf("corrupt receipt %d bypassed schema verification", i)
+		}
+		if lastPhase != "[native-sync] source-schema failed" || probe.queries != beforeCorruptQueries+i+1 || sourceRPC.detached != beforeCorruptDetached {
+			t.Fatalf("corrupt receipt %d did not fail at source-schema: phase=%s queries=%d detached=%d", i, lastPhase, probe.queries, sourceRPC.detached)
+		}
+		if _, err := os.Stat(receiptFile); !os.IsNotExist(err) {
+			t.Fatalf("corrupt receipt %d was not removed: %v", i, err)
+		}
 	}
 
 	// HandleResume on a restarted source clears the persisted receipt.
@@ -1247,6 +1290,31 @@ func TestRestartedSourceReusesPersistedVerifiedExport(t *testing.T) {
 	}
 	check(from.setVerifiedExport(scope.slug, receipt))
 	cutOver.Store(true)
+	retiredFile, err := publicationFile(src, scope.slug, "retired.json")
+	check(err)
+
+	// A transient read failure during unmount on a restarted source must abort
+	// without writing retired.json or deleting verified-export.json, so the next
+	// unmount retry retains retired.Agents.
+	t.Run("transient-read-error-unmount", func(t *testing.T) {
+		check(os.Chmod(receiptFile, 0))
+		defer func() { _ = os.Chmod(receiptFile, 0600) }()
+		if _, err := os.ReadFile(receiptFile); err == nil {
+			t.Skip("this user can read every file")
+		}
+		failingUnmount := newSource("pod-src", schema16)
+		check(WriteMountedMarker(failingUnmount.Lifecycle.CustomersDir, scope.slug))
+		failingUnmount.Runtime.MarkMounted(scope.slug)
+		call(failingUnmount, "unmount", map[string]any{"slug": scope.slug, "migrationId": scope.migration}, 409)
+		if _, err := os.Stat(receiptFile); err != nil {
+			t.Fatalf("unmount deleted unreadable verified export receipt: %v", err)
+		}
+		if _, err := os.Stat(retiredFile); !os.IsNotExist(err) {
+			t.Fatalf("unmount wrote retired.json without readable export receipt: %v", err)
+		}
+		check(os.Chmod(receiptFile, 0600))
+	})
+
 	unmounter := newSource("pod-src", schema16)
 	check(WriteMountedMarker(unmounter.Lifecycle.CustomersDir, scope.slug))
 	unmounter.Runtime.MarkMounted(scope.slug)
@@ -1257,8 +1325,6 @@ func TestRestartedSourceReusesPersistedVerifiedExport(t *testing.T) {
 	if _, err := os.Stat(receiptFile); !os.IsNotExist(err) {
 		t.Fatalf("unmount did not remove persisted export receipt: %v", err)
 	}
-	retiredFile, err := publicationFile(src, scope.slug, "retired.json")
-	check(err)
 	var retired retirement
 	check(readReceipt(retiredFile, &retired))
 	agent, ok := retired.Agents[plan.Anchors[0].AgentID]

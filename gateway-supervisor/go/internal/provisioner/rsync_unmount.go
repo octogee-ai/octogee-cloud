@@ -138,6 +138,11 @@ func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration 
 		m.syncFailure("unmount-source-current", err)
 		return false, err
 	}
+	receipt, hasReceipt, err := m.getVerifiedExport(slug)
+	if err != nil {
+		m.syncFailure("unmount-source-receipt", err)
+		return false, err
+	}
 	if l.Isolated {
 		if !l.beginEviction(slug) {
 			m.syncFailure("unmount-source-evict", errRefuseStage)
@@ -159,7 +164,7 @@ func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration 
 		return false, err
 	}
 	retired := retirement{IdentityCustody: source}
-	if receipt, ok := m.getVerifiedExport(slug); ok && !l.Isolated && receipt.Custody.Equal(source) {
+	if hasReceipt && !l.Isolated && receipt.Custody.Equal(source) {
 		retired.Agents = receipt.Exported
 		for id, agent := range retired.Agents {
 			path := filepath.Join(m.OpenClawDir, "agents", id)

@@ -142,7 +142,11 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 			retry := false
 			if receipt != nil {
 				receipt.Version = version
-				if prev, ok := m.getVerifiedExport(handoff.Slug); ok {
+				prev, ok, err := m.getVerifiedExport(handoff.Slug)
+				if err != nil {
+					return err
+				}
+				if ok {
 					retry = receipt.matches(prev)
 				}
 				if !retry {

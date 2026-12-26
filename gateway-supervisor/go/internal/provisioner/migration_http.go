@@ -399,29 +399,39 @@ func (m *MigrationHTTPState) closeAllReceiving() {
 	}
 }
 
-func (m *MigrationHTTPState) getVerifiedExport(slug string) (sourceExportReceipt, bool) {
+func (m *MigrationHTTPState) getVerifiedExport(slug string) (sourceExportReceipt, bool, error) {
 	m.transferMu.Lock()
 	defer m.transferMu.Unlock()
 	if r, ok := m.verifiedExports[slug]; ok {
-		return r.clone(), true
+		return r.clone(), true, nil
 	}
 	if m.OpenClawDir == "" || m.GatewayID == "" || m.LookupEnv == nil {
-		return sourceExportReceipt{}, false
+		return sourceExportReceipt{}, false, nil
 	}
 	file, err := publicationFile(m.OpenClawDir, slug, verifiedExportFile)
 	if err != nil {
-		return sourceExportReceipt{}, false
+		return sourceExportReceipt{}, false, err
 	}
 	var r sourceExportReceipt
-	if err := readReceipt(file, &r); err != nil || !r.valid() ||
-		r.Custody.GatewayID != m.GatewayID || r.Custody.PodUID != m.LookupEnv("POD_UID") {
-		return sourceExportReceipt{}, false
+	if err := readReceipt(file, &r); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return sourceExportReceipt{}, false, nil
+		}
+		var syntaxErr *json.SyntaxError
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+			return sourceExportReceipt{}, false, nil
+		}
+		return sourceExportReceipt{}, false, err
+	}
+	if !r.valid() || r.Custody.GatewayID != m.GatewayID || r.Custody.PodUID != m.LookupEnv("POD_UID") {
+		return sourceExportReceipt{}, false, nil
 	}
 	if m.verifiedExports == nil {
 		m.verifiedExports = make(map[string]sourceExportReceipt)
 	}
 	m.verifiedExports[slug] = r.clone()
-	return r.clone(), true
+	return r.clone(), true, nil
 }
 
 func (m *MigrationHTTPState) setVerifiedExport(slug string, r sourceExportReceipt) error {
