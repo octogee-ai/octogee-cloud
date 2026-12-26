@@ -349,7 +349,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		result := w.execute(leased, deadline, work)
 		// Later caller cancellation during persistence cannot change an
 		// already completed task into an unsuccessful attempt.
-		return combine(result, context.Cause(leased))
+		return combine(combine(result, context.Cause(leased)), context.Cause(w.ctx))
 	})
 	if stopped == nil && stopErr == nil {
 		stopped, stopErr = w.observe(leased, p, base, usage.WorkloadStop, nil)

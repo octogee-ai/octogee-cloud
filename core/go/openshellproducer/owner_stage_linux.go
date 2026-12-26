@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"sync/atomic"
 
+	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
 
@@ -76,6 +77,16 @@ func (o *Owner) StageDispatch(a Confirmation, check func() error, accept func(Co
 	}
 	before := o.head
 	if err := o.stage(a, true); err != nil {
+		// No intent was written. A previously observed fence or exhausted
+		// start budget refuses only this submission. Invalidate its stamp
+		// just as for a refusal during the subsequent live check.
+		if err == pool.ErrStale || err == ErrFull {
+			delete(o.issued, a.Sequence)
+			if len(before.Pending) == 0 {
+				o.dispatchEpoch++
+			}
+			return err, nil
+		}
 		return nil, err
 	}
 	// A lookup can only be in flight for the first uncommitted ordinal.
@@ -142,7 +153,13 @@ func (o *Owner) stage(a Confirmation, intent bool) error {
 	// A fence discovered while committing an earlier stop must block
 	// new starts, but preserve already-staged evidence for inspection.
 	// Confirmation always checks the authoritative placement again.
-	if o.issued[a.Sequence] != a || isOpening(a.Kind) && o.state.placements[identity(a.PlacementID)].fenced {
+	if o.issued[a.Sequence] != a {
+		return errInvalid
+	}
+	if isOpening(a.Kind) && o.state.placements[identity(a.PlacementID)].fenced {
+		if intent {
+			return pool.ErrStale
+		}
 		return errInvalid
 	}
 	next := o.head

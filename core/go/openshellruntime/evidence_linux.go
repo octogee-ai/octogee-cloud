@@ -159,6 +159,9 @@ func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirm
 	}
 	stamped, err := first(w.sequence + 1)
 	if err != nil {
+		if opening && errors.Is(err, producer.ErrFull) {
+			return nil, err
+		}
 		w.fail(err)
 		return nil, err
 	}

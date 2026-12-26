@@ -11,6 +11,7 @@ image=${1:?expected a local Postgres Alpine image pinned by digest}
 arch=$(docker image inspect --format '{{.Architecture}}' "$image")
 work=$(mktemp -d)
 container=''
+label=''
 owner=''
 collector=''
 credential=''
@@ -21,6 +22,15 @@ read_container() {
   [[ -f "$work/cid" && ! -L "$work/cid" ]] || return 1
   id=$(<"$work/cid") || return 1
   [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  container=$id
+}
+# The daemon can create the container before the CLI writes its ID. Recover
+# only a single full ID matching this launch, including stopped containers.
+recover_container() {
+  local id
+  [[ ! -s "$work/cid" && ! -L "$work/cid" ]] || return 1
+  id=$(docker ps --all --quiet --no-trunc --filter "label=$label") || return 1
+  [[ -z "$id" || "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
   container=$id
 }
 cleanup() {
@@ -35,10 +45,11 @@ cleanup() {
       wait "$pid" 2>/dev/null || :
     fi
   done
-  if [[ -n "$container" ]] || read_container; then
-    docker rm -f "$container" >/dev/null || failed=1
-  elif [[ -s "$work/cid" ]]; then
-    failed=1
+  if [[ -n "$label" && -z "$container" ]]; then
+    read_container || recover_container || failed=1
+  fi
+  if [[ -n "$container" ]]; then
+    docker rm -f -v "$container" >/dev/null || failed=1
   fi
   rm -f "$work/cid" "$work/live.test" "$work/owner.log" "$work/collector.log" "$work/password" || failed=1
   rmdir "$work" || failed=1
@@ -53,10 +64,17 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 (cd core/go && GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -mod=readonly -c -o "$work/live.test" ./openshellruntime)
 chmod 0555 "$work/live.test"
-docker run -d --cidfile "$work/cid" --pull=never --read-only --network=none \
+nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
+[[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || {
+  echo "Failed to generate a unique fixture label" >&2
+  exit 1
+}
+label="com.octogee.openshell-runtime=$nonce"
+docker run -d --label "$label" --cidfile "$work/cid" --pull=never --read-only --network=none \
   --add-host openshell-pool.octogee-openshell-test.svc:127.0.0.1 \
   --user postgres --cap-drop=ALL --security-opt no-new-privileges \
   --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=256m \
+  --tmpfs /var/lib/postgresql:rw,nosuid,nodev,noexec \
   --tmpfs /var/lib/postgresql/data:rw,nosuid,nodev,noexec \
   -v "$work/live.test:/live.test:ro" --entrypoint sh "$image" -ec '
     umask 077

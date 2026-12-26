@@ -19,18 +19,33 @@ set -eu
 case "$1" in
   image) touch inspected; echo amd64 ;;
   run)
+    touch launched
     id=$(printf '%064d' 7)
     while (( $# > 1 )); do
-      if [[ "$1" == --cidfile ]]; then
-        if [[ $STARTUP == invalid ]]; then id=unrelated; fi
-        printf '%s' "$id" > "$2"
-        break
-      fi
+      case "$1" in
+        --label) echo "$2" > label ;;
+        --cidfile) cid=$2 ;;
+        --tmpfs) echo "$2" >> mounts ;;
+      esac
       shift
     done
+    case "$STARTUP" in
+      missing|ambiguous) exit 143 ;;
+      empty) : > "$cid"; exit 143 ;;
+      invalid) id=unrelated ;;
+    esac
+    printf '%s' "$id" > "$cid"
     if [[ $STARTUP != ok ]]; then exit 45; fi
     echo "$id" ;;
-  rm) echo "$3" > removed; exit "$REMOVE" ;;
+  ps)
+    touch queried
+    [[ -s label && "$*" == "ps --all --quiet --no-trunc --filter label=$(cat label)" ]]
+    printf '%064d\n' 7
+    if [[ $STARTUP == ambiguous ]]; then printf '%064d\n' 8; fi ;;
+  rm)
+    echo "${!#}" >> removed
+    if [[ " $* " == *" -v "* ]]; then touch volumes-removed; fi
+    exit "$REMOVE" ;;
   exec)
     case "$*" in
       *" date +%s") echo 1 ;;
@@ -76,10 +91,13 @@ class RunnerTests(unittest.TestCase):
             (root / "temp").mkdir()
             for name, script in {
                 "docker": DOCKER,
-                "go": '#!/bin/bash\nwhile [[ "$1" != -o ]]; do shift; done\ntouch "$2"\n',
+                "go": '#!/bin/bash\nif [[ $STARTUP == build ]]; then exit 46; fi\nwhile [[ "$1" != -o ]]; do shift; done\ntouch "$2"\n',
             }.items():
                 (root / name).write_text(script)
                 (root / name).chmod(0o755)
+            if modes.get("STARTUP") == "bad_nonce":
+                (root / "od").write_text("#!/bin/bash\necho malformed\n")
+                (root / "od").chmod(0o755)
             env = dict(
                 PATH=tmp + ":/bin:/usr/bin",
                 TMPDIR=str(root / "temp"),
@@ -140,13 +158,29 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual(proc.returncode, expected, out)
                     if modes.get("OWNER") == "hang":
                         self.assertTrue((root / "owner.pid").exists(), out)
-                    if modes.get("STARTUP") == "invalid":
+                    startup = modes.get("STARTUP")
+                    if startup in ("build", "bad_nonce"):
+                        self.assertFalse((root / "launched").exists(), out)
+                    if startup in ("invalid", "build", "bad_nonce", "ambiguous"):
                         self.assertFalse((root / "removed").exists(), out)
                     else:
                         self.assertTrue((root / "removed").exists(), out)
                         self.assertEqual(
                             (root / "removed").read_text().strip(), f"{7:064d}"
                         )
+                    if startup in ("missing", "empty", "ambiguous"):
+                        self.assertTrue((root / "queried").exists(), out)
+                        self.assertRegex(
+                            (root / "label").read_text().strip(),
+                            r"^com\.octogee\.openshell-runtime=[0-9a-f]{32}$",
+                        )
+                    else:
+                        self.assertFalse((root / "queried").exists(), out)
+                    if modes.get("VOLUMES"):
+                        self.assertTrue((root / "volumes-removed").exists(), out)
+                        mounts = (root / "mounts").read_text().splitlines()
+                        for directory in ("/var/lib/postgresql", "/var/lib/postgresql/data"):
+                            self.assertIn(directory + ":rw,nosuid,nodev,noexec", mounts)
                     self.assertEqual(list((root / "temp").iterdir()), [], out)
                     for pid in root.glob("*.pid"):
                         with self.assertRaises(ProcessLookupError):
@@ -171,6 +205,23 @@ class RunnerTests(unittest.TestCase):
 
     def test_created_container_removed_on_startup_failure(self):
         self.invoke(45, STARTUP="fail")
+
+    def test_interrupted_creation_recovers_missing_or_empty_cid(self):
+        for state in ("missing", "empty"):
+            with self.subTest(state=state):
+                self.invoke(143, STARTUP=state)
+
+    def test_ambiguous_label_never_removed(self):
+        self.invoke(143, STARTUP="ambiguous")
+
+    def test_no_lookup_before_launch(self):
+        self.invoke(46, STARTUP="build")
+
+    def test_invalid_nonce_never_launches_or_queries(self):
+        self.invoke(1, STARTUP="bad_nonce")
+
+    def test_postgres_anonymous_volume_cleanup(self):
+        self.invoke(0, VOLUMES="check")
 
     def test_invalid_cid_never_removed(self):
         self.invoke(45, STARTUP="invalid")
