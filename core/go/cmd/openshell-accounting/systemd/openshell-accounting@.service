@@ -1,0 +1,25 @@
+[Unit]
+Description=Reconcile one owner on the private OpenShell TEST ledger
+
+[Service]
+Type=oneshot
+User=openshell-accounting
+Group=openshell-accounting
+EnvironmentFile=/etc/octogee/openshell-accounting/%i/ledger.env
+StandardInput=file:/etc/octogee/openshell-accounting/%i/job.json
+ExecStart=/opt/octogee/bin/openshell-accounting --scheduled
+TimeoutStartSec=130s
+TimeoutStopSec=5s
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+UMask=0077
+MemoryMax=384M
+CPUQuota=100%

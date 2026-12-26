@@ -66,3 +66,60 @@ func BenchmarkWorkerHistory(b *testing.B) {
 		})
 	}
 }
+
+// Clock coverage can fail on the last observation after many earlier pairs
+// have already compacted. Roll back just that source, then union a logical
+// session resumed across independent workers.
+func TestOrderedWorkerCorrection(t *testing.T) {
+	var events []usage.Observation
+	for _, worker := range []string{"a", "b", "c"} {
+		rows := pair(1, 0, 8, "logical")
+		if worker == "c" {
+			rows = pair(1, 4, 12, "logical")
+		}
+		rows = append(rows, pair(3, 12, 16, "")...)
+		rows = append(rows, pair(5, 61000, 64000, "outside")...)
+		for i, e := range rows {
+			e.WorkerID = worker
+			events = append(events, usage.Observation{Event: e, Conflict: worker == "b" && i == 5, Late: worker == "a" && i == 2})
+		}
+	}
+	replay := func() (usage.Report, error) {
+		return usage.ProjectOrdered(t.Context(), window, func(yield func(usage.Observation, error) bool) {
+			for _, e := range events {
+				if !yield(e, nil) {
+					return
+				}
+			}
+		})
+	}
+	r, err := replay()
+	if err != nil || r.SessionMS != 12 || r.BuilderMS != 12 || r.RunningMS != 4 || r.Pending != 4 || len(r.Sessions) != 1 {
+		t.Fatal("overlap, late stop or boot rollback", r, err)
+	}
+	// A gap leaves bounded off-window attempts irrelevant, unlike a
+	// dispute that invalidates the entire clock.
+	for i := range events {
+		if events[i].Event.WorkerID == "b" {
+			events[i].Conflict = false
+			events[i].Gap = true
+		}
+	}
+	r, err = replay()
+	if err != nil || r.BuilderMS != 12 || r.RunningMS != 4 || r.Pending != 3 {
+		t.Fatal("lost gap across compacted pairs", r, err)
+	}
+	// Exact boot chronology is stricter than independent UTC tolerance.
+	for i := range events {
+		events[i].Gap = false
+	}
+	events[11].Event.UnixMS++
+	r, err = replay()
+	if err != nil || r.Pending != 4 || r.BuilderMS != 12 || r.RunningMS != 4 {
+		t.Fatal("inconsistent monotonic anchor", r, err)
+	}
+	events = append(events, events[0])
+	if _, err := replay(); err == nil {
+		t.Fatal("reopened a previously closed source")
+	}
+}

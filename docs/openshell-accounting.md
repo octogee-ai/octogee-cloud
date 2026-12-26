@@ -1,6 +1,6 @@
 # Offline OpenShell usage accounting
 
-This operator command produces **provisional TEST snapshots**. It cannot execute workloads, issue credits, set prices or charge anyone. There is no scheduled task or network listener. No controller request installs tables, refreshes history or prunes records. Keep Shared execution and billing disabled.
+This operator command produces **provisional TEST snapshots**. It cannot execute workloads, issue credits, set prices or charge anyone. There is no listener. The optional local timer ships uninstalled and requires explicit opt-in. No controller request installs tables, refreshes history or prunes records. Keep Shared execution and billing disabled.
 
 ## Prepare a local ledger
 
@@ -12,7 +12,7 @@ Run `go build -o "$PRIVATE_DIR/openshell-accounting" ./cmd/openshell-accounting`
 {"op":"install","environment":"test"}
 ```
 
-Installation creates only the derived daily and retention tables under `openshell_test`. Run install again on upgrade before using the new command. Existing cutoffs migrate to generation one with unknown prior duration. Older prune commands can no longer change a cutoff. Use a database owner for schema installation. Restrict routine read access to these two tables, and restrict updates and deletion to the maintenance operator.
+Installation creates only the derived daily, retention and last-success tables under `openshell_test`. Run install again on upgrade before using the new command. Existing cutoffs migrate to generation one with unknown prior duration. Older prune commands can no longer change a cutoff. Use a database owner for schema installation. Restrict routine read access to these three tables, and restrict updates and deletion to the maintenance operator.
 
 ## Capture or correct one closed UTC day
 
@@ -23,8 +23,8 @@ For refreshes pin the independent authority's 32-byte Ed25519 public key in hexa
 ```
 
 - Use zero on the initial capture. After a late stop, dispute, corrected witness or removal recheck, refresh every affected day with its latest revision number. A change appends a complete replacement with a database timestamp and evidence digest. An unchanged replacement returns the existing revision. A stale revision fails. After a lost response, read before retrying.
-- Existing snapshots are dated observations. They do not auto-refresh or establish finality. If an affected boot cannot be bounded, review and replay the entire retained period. Preserve the original journals, witness bundle and key history independently for investigation.
-- A day uses a repeatable-read view of the actual collector and controller journals. It shares the live projection logic, including overlap, late endpoints, sequence gaps and disputes. A failed refresh never publishes partial totals. Bound one offline writer to one minute and 100,000 visible worker facts plus relevant controller facts per capture. The controller allocation scan retains its 30-second deadline. Maintenance transactions enforce server-side limits of 1 second for lock waits, 30 seconds per statement and 60 seconds idle. Shorter operator settings take precedence. The interactive report limit stays at 50,000. Raw worker history above the offline limit still requires a separate compaction protocol.
+- Existing snapshots are dated observations. Without an opted-in timer every correction is manual. If an affected boot cannot be bounded, review and replay the entire retained period. Preserve the original journals, witness bundle and key history independently for investigation.
+- A day uses a repeatable-read view of the actual collector and controller journals. It shares the live projection logic, including overlap, late endpoints, sequence gaps and disputes. A failed refresh never publishes partial totals. One writer gets one minute per invocation. The controller allocation scan retains its 30-second deadline. Maintenance transactions enforce server-side limits of 1 second for lock waits, 30 seconds per statement and 60 seconds idle. Shorter operator settings take precedence. The interactive report limit stays at 50,000.
 
 ### Independent clock input
 
@@ -37,6 +37,46 @@ Each proof contains a `sample` object and a base64 `signature`. Sign the bytes o
 ```
 
 The request limit is 4 MiB and 4,096 signed samples. Use distinct monotonic timestamps per worker boot. Only proofs for boots in the owner's visible journal contribute to the revision digest. Invalid signatures, future observations and uncertainty outside 0–100 ms reject the refresh. Every visible worker endpoint for that owner needs a sample on the same boot within 24 hours of monotonic time. All samples on the boot must agree with the endpoint's UTC offset within 1,000 ms including uncertainty. Missing coverage or an inconsistent offset quarantines that boot and increases `unverifiedBoots`. Supply samples across retained history, including attempts crossing midnight.
+
+## Bounded replay and compaction
+
+The first pass accepts 100,000 facts per owner, including relevant controller allocation facts. Above that bound, the same repeatable-read transaction retries with [ordered compaction](../core/go/openshellservice/compact.go). The second pass accepts up to 250,000 combined facts. PostgreSQL can spill the ordered owner stream to local disk. Limit its temporary storage independently. Test host resource use before sizing or scheduling multiple owners.
+
+- Scan the visible journal, including endpoints outside the requested day. Pair each activity by worker, boot, placement generation and attempt. Retain only the spans that contribute to the day and the information needed to reject or count disputed attempts. A last-row clock dispute withdraws every span on that boot. Sequence gaps keep overlapping attempts pending. Union active intervals across all workers before recording Builder milliseconds.
+- Compaction is temporary. Each correction starts from raw evidence and the latest placement decisions. No archive watermark lets a late dispute bypass earlier attempts. Raw records and old snapshot revisions remain available under their respective retention policies.
+- Above the second bound, on a timeout or on insufficient disk, the entire refresh fails. Preserve journals, alert an operator and defer further captures pending separately qualified archival capacity. Never split sessions into independently summed pages, truncate the raw history or infer zero activity from a failed capture.
+
+## Optional local schedule and monitoring
+
+The [systemd examples](../core/go/cmd/openshell-accounting/systemd/) are for an isolated operator host with a private filesystem PostgreSQL socket. No pipeline installs them. Keep the service and timer disabled during the TEST hold. They have no worker route or deployment credentials.
+
+For a future approved installation, review the local binary at `/opt/octogee/bin/openshell-accounting` and use a nonprivileged `openshell-accounting` user. Keep one root-managed directory per opaque instance under `/etc/octogee/openshell-accounting/<instance>/`. Keep all files read-only to the accounting user. Each instance selects one tenant and Builder pair.
+
+1. Put the explicit socket DSN, key and opt-in flag in `ledger.env`. Use peer authentication without a password. The required names are `OCTOGEE_TEST_POSTGRES_DSN`, `OCTOGEE_TEST_CLOCK_PUBLIC_KEY` and `OCTOGEE_TEST_ACCOUNTING_SCHEDULE=enabled`. Grant read access to the necessary journals, placements and derived tables. Grant the maintenance lock privilege, insert on daily rows and insert/update on `usage_runs`. Reserve schema installation and pruning for a separate operator.
+2. Replace `job.json` atomically with a reviewed request and complete signed proof bundle. The empty proof list below only works for an owner without visible worker facts. The timer calls `openshell-accounting --scheduled` after 00:15 UTC with up to 20 minutes of jitter. The process refuses any operation except `reconcile` in this mode. It also refuses this operation without both the flag and opt-in variable. Keep writers staggered because lock contention fails fast.
+3. Reconcile the latest one to three complete UTC days in one transaction. A missed timer only catches up within this window. Review older gaps manually. A failed day rolls back all replacement rows and the success marker. Incomplete clock coverage rejects the run. If the witness digest and measured totals both change, review the correction using manual `refresh` with an expected revision. A changed witness digest alone leaves the previous snapshot and its original evidence intact.
+
+```json
+{"op":"reconcile","environment":"test","tenantId":"owner","builderId":"builder","lookbackDays":2,"proofs":[]}
+```
+
+Run the read-only check separately on the same owner after the timer window, for example after 00:40 UTC. No clock key or scheduled flag is required.
+
+```json
+{"op":"monitor","environment":"test","tenantId":"owner","builderId":"builder","lookbackDays":2}
+```
+
+Alert on nonzero exit. Exit 1 means the command failed. Exit 2 emits a JSON status requiring investigation. A scheduled run with pending days or revision pressure commits the provisional result before exiting 2. The monitor reports the last successful cycle. Check failed job exits separately because the last success can still be current when a repeat fails.
+
+| State | Operator action |
+| --- | --- |
+| `missing` | Check setup and whether this owner has ever completed a cycle. |
+| `stale` | Inspect the UTC cutoff, lookback, clock agreement and manual revisions. Replay missed days. |
+| `pending` | Reconcile unresolved evidence. Count affected days only. |
+| `revision_pressure` | Review a day at 60 or more revisions before reaching the limit of 64. |
+| `healthy` | Exit 0. The last cycle completed without these warnings. Independently verify source completeness. |
+
+Status includes no tenant, Builder, session, clock proof or usage duration. Healthy status does not establish a live activity source or permission to charge.
 
 ## Report and retain
 

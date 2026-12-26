@@ -42,6 +42,12 @@ func (a UsageArchive) Install(ctx context.Context) error {
    summary jsonb NOT NULL,
    PRIMARY KEY(tenant,builder,day_ms,revision)
  );
+ CREATE TABLE IF NOT EXISTS openshell_test.usage_runs (
+   tenant text NOT NULL, builder text NOT NULL, through_ms bigint NOT NULL,
+   lookback_days integer NOT NULL CHECK(lookback_days BETWEEN 1 AND 3),
+   ran_at timestamptz NOT NULL, pending_days integer NOT NULL,
+   max_revision integer NOT NULL, revision_count integer NOT NULL, PRIMARY KEY(tenant,builder)
+ );
  CREATE TABLE IF NOT EXISTS openshell_test.usage_retention (
    tenant text NOT NULL, builder text NOT NULL, floor_ms bigint NOT NULL,
    PRIMARY KEY(tenant,builder)
@@ -94,83 +100,91 @@ func dayQuery(q usage.Query) bool {
 	return err == nil && q.Environment == "test" && q.FromMS%dayMS == 0 && q.ToMS%dayMS == 0 && q.ToMS-q.FromMS <= 31*dayMS
 }
 
-// Intersect all independent bounds on each boot's fixed UTC offset.
-// Each event needs coverage within 24 hours. A suspect observation
-// quarantines the boot, even when another sample is more favorable.
-func (a UsageArchive) reconcile(ctx context.Context, data projectionInput, proofs []ClockProof, now time.Time) (DailyTotals, error) {
-	var totals DailyTotals
-	if err := ctx.Err(); err != nil {
-		return totals, err
-	}
-	type bounds struct {
-		minimum, maximum int64
-		times            []int64
-	}
-	byBoot := make(map[usage.Source]bounds, len(proofs))
-	proofs = slices.Clone(proofs)
-	slices.SortFunc(proofs, func(x, y ClockProof) int {
+type clockBounds struct {
+	minimum, maximum int64
+	times            []int64
+	seen, disputed   bool
+}
+
+type clockVerifier struct {
+	authority  ed25519.PublicKey
+	proofs     []ClockProof
+	byBoot     map[usage.Source]*clockBounds
+	unverified int
+}
+
+// Verify the bounded bundle once. The owner-scoped digest is finalized
+// after replay so the compactor need never retain the full worker history.
+func (a UsageArchive) verifyClocks(ctx context.Context, proofs []ClockProof, now time.Time) (*clockVerifier, error) {
+	v := &clockVerifier{authority: a.Authority, proofs: slices.Clone(proofs), byBoot: make(map[usage.Source]*clockBounds, len(proofs))}
+	slices.SortFunc(v.proofs, func(x, y ClockProof) int {
 		a, b := x.Sample, y.Sample
 		return cmp.Or(strings.Compare(a.WorkerID, b.WorkerID), strings.Compare(a.BootID, b.BootID), cmp.Compare(a.MonotonicMS, b.MonotonicMS))
 	})
-	// Verify a fleet bundle but only commit evidence for boots in this
-	// owner's projection. Unrelated rotations must not spend revisions.
-	for _, e := range data.events {
+	for _, proof := range v.proofs {
 		if err := ctx.Err(); err != nil {
-			return totals, err
-		}
-		byBoot[usage.Source{WorkerID: e.WorkerID, BootID: e.BootID}] = bounds{}
-	}
-	digest := sha256.New()
-	for _, proof := range proofs {
-		if err := ctx.Err(); err != nil {
-			return totals, err
+			return nil, err
 		}
 		c := proof.Sample
 		key := usage.Source{WorkerID: c.WorkerID, BootID: c.BootID}
 		if c.WorkerID == "" || c.BootID == "" || len(c.WorkerID) > 256 || len(c.BootID) > 256 || c.MonotonicMS < 0 || c.UTCMS <= c.MonotonicMS || c.UTCMS > now.UnixMilli() || c.UncertaintyMS < 0 || c.UncertaintyMS > 100 {
-			return totals, pool.ErrInvalid
+			return nil, pool.ErrInvalid
 		}
 		raw, err := json.Marshal(c)
 		if err != nil || !ed25519.Verify(a.Authority, append([]byte("openshell-test-clock-v1\n"), raw...), proof.Signature) {
-			return totals, pool.ErrInvalid
+			return nil, pool.ErrInvalid
 		}
-		window, relevant := byBoot[key]
-		if !relevant {
-			continue
-		}
+		window := v.byBoot[key]
 		anchor, tolerance := c.UTCMS-c.MonotonicMS, 1000-c.UncertaintyMS
-		if len(window.times) == 0 {
-			window.minimum, window.maximum = anchor-tolerance, anchor+tolerance
+		if window == nil {
+			window = &clockBounds{minimum: anchor - tolerance, maximum: anchor + tolerance}
+			v.byBoot[key] = window
 		} else {
 			if window.times[len(window.times)-1] == c.MonotonicMS {
-				return totals, pool.ErrInvalid
+				return nil, pool.ErrInvalid
 			}
 			window.minimum = max(window.minimum, anchor-tolerance)
 			window.maximum = min(window.maximum, anchor+tolerance)
 		}
 		window.times = append(window.times, c.MonotonicMS)
-		byBoot[key] = window
-		digest.Write(a.Authority)
-		digest.Write(proof.Signature)
 	}
-	totals.WitnessDigest = hex.EncodeToString(digest.Sum(nil))
-	disputed := make(map[usage.Source]bool)
-	for _, e := range data.events {
-		if err := ctx.Err(); err != nil {
-			return totals, err
-		}
-		key := usage.Source{WorkerID: e.WorkerID, BootID: e.BootID}
-		b := byBoot[key]
-		i := sort.Search(len(b.times), func(i int) bool { return b.times[i] >= e.MonotonicMS-dayMS })
-		anchor := e.UnixMS - e.MonotonicMS
-		if e.MonotonicMS < 0 || e.UnixMS < e.MonotonicMS || anchor < b.minimum || anchor > b.maximum ||
-			i == len(b.times) || b.times[i]-dayMS > e.MonotonicMS {
-			disputed[key] = true
-			data.pending.Sources[key] = true
+	return v, nil
+}
+
+// Intersect all independent bounds on each boot's fixed UTC offset.
+// Each event needs coverage within 24 hours. One suspect observation
+// quarantines the boot even if another sample is more favorable.
+func (v *clockVerifier) reject(e usage.Event) bool {
+	key := usage.Source{WorkerID: e.WorkerID, BootID: e.BootID}
+	b := v.byBoot[key]
+	if b == nil {
+		b = &clockBounds{}
+		v.byBoot[key] = b
+	}
+	b.seen = true
+	if b.disputed {
+		return true
+	}
+	i := sort.Search(len(b.times), func(i int) bool { return b.times[i] >= e.MonotonicMS-dayMS })
+	anchor := e.UnixMS - e.MonotonicMS
+	if e.MonotonicMS < 0 || e.UnixMS < e.MonotonicMS || anchor < b.minimum || anchor > b.maximum ||
+		i == len(b.times) || b.times[i]-dayMS > e.MonotonicMS {
+		b.disputed = true
+		v.unverified++
+	}
+	return b.disputed
+}
+
+func (v *clockVerifier) totals(r usage.Report) DailyTotals {
+	digest := sha256.New()
+	for _, proof := range v.proofs {
+		c := proof.Sample
+		if v.byBoot[usage.Source{WorkerID: c.WorkerID, BootID: c.BootID}].seen {
+			digest.Write(v.authority)
+			digest.Write(proof.Signature)
 		}
 	}
-	totals.UnverifiedBoots = len(disputed)
-	return totals, nil
+	return DailyTotals{UnverifiedBoots: v.unverified, WitnessDigest: hex.EncodeToString(digest.Sum(nil)), Pending: r.Pending, BuilderMS: r.BuilderMS, SessionMS: r.SessionMS, RunningMS: r.RunningMS, AllocatedMS: r.AllocatedMS}
 }
 
 // Only one maintenance writer. Acquire the lock before the first snapshot
@@ -220,65 +234,71 @@ func (a UsageArchive) Refresh(ctx context.Context, q usage.Query, expected int, 
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	err := a.maintain(ctx, func(tx pgx.Tx, now time.Time) error {
-		cutoff := now
-		if local := time.Now(); local.Before(cutoff) {
-			cutoff = local
-		}
-		if q.ToMS > cutoff.UnixMilli() {
-			return pool.ErrInvalid
-		}
-		var expired bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM openshell_test.usage_retention WHERE tenant=$1 AND builder=$2 AND floor_ms>$3)`, q.TenantID, q.BuilderID, q.FromMS).Scan(&expired); err != nil {
-			return err
-		}
-		if expired {
-			return pool.ErrStale
-		}
-		out.Query = q
-		err := tx.QueryRow(ctx, `SELECT revision,as_of,summary FROM openshell_test.usage_days
-   WHERE tenant=$1 AND builder=$2 AND day_ms=$3 ORDER BY revision DESC LIMIT 1`, q.TenantID, q.BuilderID, q.FromMS).Scan(&out.Revision, &out.AsOf, &out.DailyTotals)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		if out.Revision != expected || now.Before(out.AsOf) {
-			return pool.ErrConflict
-		}
-		data, err := readProjection(ctx, tx, q, 100000)
-		if err != nil {
-			return err
-		}
-		totals, err := a.reconcile(ctx, data, proofs, cutoff)
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		r, err := data.project(q)
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		totals.Pending = r.Pending
-		totals.BuilderMS, totals.SessionMS, totals.RunningMS, totals.AllocatedMS = r.BuilderMS, r.SessionMS, r.RunningMS, r.AllocatedMS
-		if out.Revision > 0 && totals == out.DailyTotals {
-			return nil
-		}
-		if out.Revision == 64 {
-			return ErrReportLimit
-		}
-		out.Revision++
-		out.DailyTotals = totals
-		out.AsOf = now
-		_, err = tx.Exec(ctx, `INSERT INTO openshell_test.usage_days(tenant,builder,day_ms,revision,as_of,summary) VALUES($1,$2,$3,$4,$5,$6)`, q.TenantID, q.BuilderID, q.FromMS, out.Revision, now, totals)
-		return err
+		return a.refreshDay(ctx, tx, q, &expected, proofs, now, &out)
 	})
 	if err != nil {
 		return DailyUsage{}, err
 	}
 	return out, nil
+}
+
+// Only a scheduled reconciliation can use the revision read under the
+// maintenance lock. Manual requests must present their expected revision.
+func (a UsageArchive) refreshDay(ctx context.Context, tx pgx.Tx, q usage.Query, expected *int, proofs []ClockProof, now time.Time, out *DailyUsage) error {
+	cutoff := now
+	if local := time.Now(); local.Before(cutoff) {
+		cutoff = local
+	}
+	if q.ToMS > cutoff.UnixMilli() {
+		return pool.ErrInvalid
+	}
+	var expired bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM openshell_test.usage_retention WHERE tenant=$1 AND builder=$2 AND floor_ms>$3)`, q.TenantID, q.BuilderID, q.FromMS).Scan(&expired); err != nil {
+		return err
+	}
+	if expired {
+		return pool.ErrStale
+	}
+	out.Query = q
+	err := tx.QueryRow(ctx, `SELECT revision,as_of,summary FROM openshell_test.usage_days
+   WHERE tenant=$1 AND builder=$2 AND day_ms=$3 ORDER BY revision DESC LIMIT 1`, q.TenantID, q.BuilderID, q.FromMS).Scan(&out.Revision, &out.AsOf, &out.DailyTotals)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if (expected != nil && out.Revision != *expected) || now.Before(out.AsOf) {
+		return pool.ErrConflict
+	}
+	totals, err := a.projectDay(ctx, tx, q, proofs, cutoff)
+	if err != nil {
+		return err
+	}
+	if expected == nil {
+		// Never replace a manual correction with an unattended, stale
+		// witness bundle. A digest-only change (e.g. a new boot) does
+		// not consume a revision in a scheduled replay.
+		if totals.UnverifiedBoots > 0 {
+			return pool.ErrConflict
+		}
+		if out.Revision > 0 && totals.WitnessDigest != out.WitnessDigest {
+			equivalent := totals
+			equivalent.WitnessDigest = out.WitnessDigest
+			if equivalent != out.DailyTotals {
+				return pool.ErrConflict
+			}
+			return nil
+		}
+	}
+	if out.Revision > 0 && totals == out.DailyTotals {
+		return nil
+	}
+	if out.Revision == 64 {
+		return ErrReportLimit
+	}
+	out.Revision++
+	out.DailyTotals = totals
+	out.AsOf = now
+	_, err = tx.Exec(ctx, `INSERT INTO openshell_test.usage_days(tenant,builder,day_ms,revision,as_of,summary) VALUES($1,$2,$3,$4,$5,$6)`, q.TenantID, q.BuilderID, q.FromMS, out.Revision, now, totals)
+	return err
 }
 
 // Read returns latest revisions, or all corrections in order. Never

@@ -77,3 +77,36 @@ func TestPruneRequiresGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestScheduledAccountingGuard(t *testing.T) {
+	job := `"op":"reconcile","tenantId":"owner","builderId":"builder","lookbackDays":2,"environment":"test"`
+	if _, err := decode(strings.NewReader("{" + job + "}")); err != nil {
+		t.Fatalf("job not recognized: %v", err)
+	}
+	for _, bad := range []string{job + `,"expectedGeneration":0`, job + `,"expectedRevision":0`, job + `,"toMs":5`, strings.Replace(job, "2", "4", 1), strings.Replace(job, "2", "0", 1), strings.Replace(job, "reconcile", "monitor", 1) + `,"proofs":[]`} {
+		if _, err := decode(strings.NewReader("{" + bad + "}")); err == nil {
+			t.Fatal("ambiguous job", bad)
+		}
+	}
+}
+
+func TestScheduledInvocationCannotEscalateToMaintenance(t *testing.T) {
+	job := `{"op":"reconcile","tenantId":"owner","builderId":"builder","lookbackDays":2,"environment":"test"}`
+	scheduled := []string{"--scheduled"}
+	t.Setenv("OCTOGEE_TEST_ACCOUNTING_SCHEDULE", "")
+	if _, err := invocation(strings.NewReader(job), scheduled); err == nil {
+		t.Fatal("enabled by default")
+	}
+	t.Setenv("OCTOGEE_TEST_ACCOUNTING_SCHEDULE", "enabled")
+	for _, input := range []string{`{"op":"install","environment":"test"}`, `{"op":"prune","environment":"test","tenantId":"owner","builderId":"builder","keepDays":30,"expectedGeneration":0}`} {
+		if _, err := invocation(strings.NewReader(input), scheduled); err == nil {
+			t.Fatal("silent maintenance", input)
+		}
+	}
+	if _, err := invocation(strings.NewReader(job), nil); err == nil {
+		t.Fatal("missing scheduled flag")
+	}
+	if _, err := invocation(strings.NewReader(job), scheduled); err != nil {
+		t.Fatal("opted-in request rejected", err)
+	}
+}
