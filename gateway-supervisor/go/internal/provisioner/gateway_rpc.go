@@ -45,6 +45,7 @@ const (
 	DefaultGatewayPort                 = "18789"
 	DefaultConnectTimeout              = 30 * time.Second
 	DefaultCallTimeout                 = 30 * time.Second
+	wakeProbeTimeout                   = 1500 * time.Millisecond
 	channelStopSettleTimeout           = 15 * time.Second
 	channelStopSettlePoll              = 500 * time.Millisecond
 	FleetControllerMutationCallTimeout = 120 * time.Second
@@ -1048,6 +1049,10 @@ func (w *wsGatewayRPCClient) resolveIdentity() (DeviceIdentity, error) {
 }
 
 func (w *wsGatewayRPCClient) openAndConnect(ctx context.Context) (*wsClientConn, error) {
+	return w.connectGateway(ctx, false)
+}
+
+func (w *wsGatewayRPCClient) connectGateway(ctx context.Context, oneShot bool) (*wsClientConn, error) {
 	if w.proxyErr != nil {
 		return nil, &OpenclawWireError{Code: "connect-failed", Message: w.proxyErr.Error()}
 	}
@@ -1061,6 +1066,11 @@ func (w *wsGatewayRPCClient) openAndConnect(ctx context.Context) (*wsClientConn,
 	conn, err := dialWebSocket(connCtx, w.url, w.proxyIdentity, w.dialFn)
 	if err != nil {
 		return nil, err
+	}
+	if oneShot {
+		// A blocked WebSocket write cannot observe ctx.Done(). Closing the
+		// private socket also bounds writes during authentication and shutdown.
+		context.AfterFunc(ctx, func() { _ = conn.conn.Close() })
 	}
 	nonce, err := conn.waitChallenge(connCtx)
 	if err != nil {
@@ -1412,23 +1422,6 @@ func (w *wsGatewayRPCClient) ConfigPatchAndWaitForChange(ctx context.Context, pa
 func (w *wsGatewayRPCClient) ChannelsStatus(ctx context.Context) (any, error) {
 	w.statusWaitMu.Lock()
 	defer w.statusWaitMu.Unlock()
-	return w.channelsStatusLocked(ctx, map[string]any{})
-}
-
-func (w *wsGatewayRPCClient) MattermostStatus(ctx context.Context) (any, error) {
-	// A wake probe is optional. Queuing it behind a required request
-	// could send it after its deadline and evict a healthy connection.
-	if !w.statusWaitMu.TryLock() {
-		return nil, errors.New("channel status request already in progress")
-	}
-	defer w.statusWaitMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return w.channelsStatusLocked(ctx, map[string]any{"channel": "mattermost"})
-}
-
-func (w *wsGatewayRPCClient) channelsStatusLocked(ctx context.Context, params map[string]any) (any, error) {
 	w.statusMu.Lock()
 	if w.statusClosed {
 		w.statusMu.Unlock()
@@ -1456,7 +1449,7 @@ func (w *wsGatewayRPCClient) channelsStatusLocked(ctx context.Context, params ma
 
 	callCtx, cancel := context.WithTimeout(ctx, w.callTimeout)
 	defer cancel()
-	res, err := conn.request(callCtx, "channels.status", params, false)
+	res, err := conn.request(callCtx, "channels.status", map[string]any{}, false)
 	if err != nil {
 		var wire *OpenclawWireError
 		if !errors.As(err, &wire) || wire.Code != "rpc-error" {
@@ -1470,6 +1463,28 @@ func (w *wsGatewayRPCClient) channelsStatusLocked(ctx context.Context, params ma
 		return nil, err
 	}
 	return res, nil
+}
+
+// MattermostStatus runs only for wake readiness. Give it a private socket
+// so a delayed probe cannot queue behind, block or evict required status RPCs.
+func (w *wsGatewayRPCClient) MattermostStatus(ctx context.Context) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	w.statusMu.Lock()
+	closed := w.statusClosed
+	w.statusMu.Unlock()
+	if closed {
+		return nil, &OpenclawWireError{Code: "connect-failed", Message: "gateway RPC client is closed"}
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, min(w.callTimeout, wakeProbeTimeout))
+	defer cancel()
+	conn, err := w.connectGateway(probeCtx, true)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.close()
+	return conn.request(probeCtx, "channels.status", map[string]any{"channel": "mattermost"}, false)
 }
 
 func (w *wsGatewayRPCClient) ChannelsStatusConnectionGeneration() int64 {

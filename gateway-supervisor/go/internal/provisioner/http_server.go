@@ -516,15 +516,15 @@ func mountInternalAuthStatusRoutes(mux *http.ServeMux, internalKey string, call 
 	}
 }
 
-// The status client serializes access to a shared RPC connection. A busy
-// connection must not stall a five-second fleet poll or pile up waiters.
+// Allow one in-flight probe per supervisor. Unresponsive gateways must
+// neither stall a five-second Fleet poll nor pile up probe connections.
 func wakeCoachConnectedAt(parent context.Context, rpc GatewayRPCClient, slug string, slot chan struct{}) int64 {
 	select {
 	case slot <- struct{}{}:
 	default:
 		return 0
 	}
-	ctx, cancel := context.WithTimeout(parent, 1500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(parent, wakeProbeTimeout)
 	defer cancel()
 	result := make(chan any, 1)
 	go func() {
