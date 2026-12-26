@@ -59,6 +59,9 @@ INSERT INTO openshell_test.control VALUES(true,'{}') ON CONFLICT DO NOTHING;
 `
 
 const placementSchema = `
+CREATE TABLE IF NOT EXISTS openshell_test.fleet_claims (
+ workspace text PRIMARY KEY, token text, scope uuid NOT NULL DEFAULT gen_random_uuid()
+);
 CREATE TABLE IF NOT EXISTS openshell_test.placements (
  id text PRIMARY KEY, body jsonb NOT NULL, removed_at timestamptz,
  retry_after timestamptz NOT NULL DEFAULT '-infinity'
@@ -282,6 +285,8 @@ func NewWithAllocationMeter(ctx context.Context, db *pgxpool.Pool, routes map[st
 
 func (s *Service) Command(ctx context.Context, c pool.Command) (pool.Result, error) {
 	switch c.Op {
+	case "claim":
+		return s.fleetClaim(ctx, c)
 	case "register":
 		r, ok := s.routes[c.WorkerID]
 		if !ok || r.realm != c.Realm || c.Resources.Slots > 98 {
@@ -414,6 +419,9 @@ func (s *Service) transitionAt(ctx context.Context, tx pgx.Tx, c pool.Command, o
 	case "renew", "confirm", "release":
 		query += " FOR UPDATE"
 	case "reserve":
+		if err := consumeFleetClaim(ctx, tx, c); err != nil {
+			return empty, err
+		}
 		name := pool.WorkspaceName(c.AgentID)
 		query += ` OR id=(SELECT id FROM openshell_test.placements WHERE body->>'workspaceName'=$2 ORDER BY (body->>'epoch')::numeric DESC LIMIT 1)`
 		args = append(args, name)

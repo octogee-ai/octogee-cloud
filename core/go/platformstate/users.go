@@ -83,6 +83,7 @@ type UserHomeState struct {
 }
 
 type PlatformUserRecord struct {
+	OpenShellFleetScope string                 `json:"-"`
 	UID                 string                 `json:"uid"`
 	Slug                *string                `json:"slug"`
 	MattermostUserID    *string                `json:"mattermostUserId"`
@@ -194,6 +195,7 @@ func decodeUserRow(row map[string]any) (*PlatformUserRecord, error) {
 	key := userKey(uid)
 
 	var rec PlatformUserRecord
+	rec.OpenShellFleetScope, _ = rowString(row, "openshell_fleet_scope")
 	rec.UID = uid
 	rec.Revision = revisionOfRow(row)
 	if s, ok := rowString(row, "slug"); ok {
@@ -372,6 +374,26 @@ func (r *UsersRepo) Get(ctx context.Context, uid string) (*PlatformUserRecord, e
 		return nil, err
 	}
 	return decodeUserRow(rows[0])
+}
+
+// ChangeFleetEnrollment permits a single initial pin or a verified removal
+// during erasure. Both serialize with account suspension on the owner row.
+func (r *UsersRepo) ChangeFleetEnrollment(ctx context.Context, uid, expected, next string) error {
+	if !r.session.Transactional() || (expected == "") == (next == "") {
+		return errors.New("invalid fleet enrollment transition")
+	}
+	tag, err := r.session.Exec(ctx, "builders.records.fleetEnrollment", userKey(uid), `
+ UPDATE $schema.users SET openshell_fleet_scope=NULLIF($3::text,'')
+ WHERE uid=$1 AND openshell_fleet_scope IS NOT DISTINCT FROM NULLIF($2::text,'')
+ AND (($2='' AND coalesce(lifecycle_status,'active')='active' AND lifecycle_deletion_id IS NULL)
+ OR ($3='' AND lifecycle_status='erasing' AND lifecycle_deletion_id IS NOT NULL))`, uid, expected, next)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("fleet enrollment changed")
+	}
+	return nil
 }
 
 func (r *UsersRepo) GetRole(ctx context.Context, uid string) (*string, error) {

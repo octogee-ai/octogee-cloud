@@ -116,8 +116,11 @@ func (s *Service) guardLease(ctx context.Context, c *pool.Command, run admission
  SELECT id,$6::text::uuid,false FROM openshell_test.placements
  WHERE id=$1 AND body->>'phase'='active'
  AND (body->>'expiresAt')::timestamptz=$2 AND body->>'workerId'=$3
- AND body->>'realm'=$4 AND (body->>'epoch')::numeric=$5::numeric FOR UPDATE
- ON CONFLICT DO NOTHING`, c.PlacementID, c.ExpiresAt, c.WorkerID, c.Realm, c.Epoch, token)
+ AND body->>'realm'=$4 AND (body->>'epoch')::numeric=$5::numeric
+ AND ($7::text='' OR (body->>'fleetBinding'=$7 AND body->>'tenantId'=$8 AND body->>'builderId'=$9
+ AND body->>'agentId'=$10 AND body->>'gatewayId'=$11)) FOR UPDATE
+ ON CONFLICT DO NOTHING`, c.PlacementID, c.ExpiresAt, c.WorkerID, c.Realm, c.Epoch, token,
+			c.FleetBinding, c.TenantID, c.BuilderID, c.AgentID, c.GatewayID)
 		if err != nil {
 			return err
 		}

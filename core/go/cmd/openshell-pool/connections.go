@@ -55,6 +55,9 @@ func newConnectionLimits(clients []service.Principal) *connectionLimits {
 	for _, client := range clients {
 		if der, err := hex.DecodeString(client.SHA256); err == nil && len(der) == sha256.Size {
 			l.roles[string(der)] = client.Role
+			if client.Role == "fleet" {
+				l.roles[string(der)] = "controller"
+			} // Share the existing 12 sockets.
 			l.owners[string(der)] = connectionOwner{client.TenantID, client.WorkerID}
 		}
 	}
