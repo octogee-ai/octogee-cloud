@@ -371,7 +371,10 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 			return r.Patch(ctx, id, map[string]any{"heartbeat": h}, nil)
 		}
 		h := maps.Clone(report)
-		if unmounted {
+		// A marker replacement is an implicit unmount even when Fleet
+		// did not observe an empty roster between two mounted reports.
+		previousMount, _ := observed.Heartbeat["coachMount"].(string)
+		if unmounted || previousMount != "" && report["coachMount"] != previousMount {
 			generation = live.Revision
 		}
 		h["coachGeneration"] = generation

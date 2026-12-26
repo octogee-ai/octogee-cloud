@@ -333,7 +333,7 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 		var mountedAt int64
 		if l := opts.Lifecycle; l != nil && lookup("GATEWAY_RUNTIME_KIND") == "gce-vm" {
 			if len(users) == 1 && identity.IsValidUsername(users[0]) && l.IsConfiguredUser(users[0]) {
-				mount, mountedAt = coachMount(l, users[0])
+				mount, mountedAt = coachMount(l)
 			}
 			resp["coachMount"] = mount
 		}
@@ -344,7 +344,7 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 			scope, _ := body["wakeCoachScope"].(string)
 			if l := opts.Lifecycle; rtStatus == "ready" && mount != "" && users[0] == slug && len(scope) == 64 && l.RPC != nil {
 				connectedAt = l.wakeCoach.connectedAt(r.Context(), l.RPC, slug, scope+":"+mount)
-				if current, _ := coachMount(l, slug); current != mount || connectedAt <= mountedAt {
+				if current, _ := coachMount(l); current != mount || connectedAt <= mountedAt {
 					connectedAt = 0
 				}
 			}
@@ -533,7 +533,12 @@ func mountInternalAuthStatusRoutes(mux *http.ServeMux, internalKey string, call 
 // polls or a supervisor restart cannot reuse a previous confirmation.
 var wakeProcess = sync.OnceValue(rand.Text)
 
-func coachMount(l *LifecycleService, slug string) (string, int64) {
+func coachMount(l *LifecycleService) (string, int64) {
+	// The path is derived only from this guest's configured Builder.
+	slug := l.BuilderSlug
+	if !l.Isolated || !identity.IsValidUsername(slug) {
+		return "", 0
+	}
 	fi, err := os.Lstat(filepath.Join(l.CustomersDir, slug, MountedMarkerFile))
 	if err != nil || !fi.Mode().IsRegular() {
 		return "", 0

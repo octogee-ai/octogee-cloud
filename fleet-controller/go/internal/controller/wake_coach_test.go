@@ -183,11 +183,13 @@ func TestPostgresWakeCoach(t *testing.T) {
 
 	// Fleet misses both transitions. The slug, boot and owner did not
 	// change. A cheap poll must revoke the old mount on identity alone.
+	beforeReplacement := snapshot()
 	mount = strings.Repeat("b", 64)
 	tick(nil, "", float64(0))
 	tick(0, slug, float64(0))
 	tick(start+16000, slug, float64(start))
 	tick(nil, "", float64(start))
+	reject("old unmount after missed remount", beforeReplacement, unmounted)
 
 	// A competing transaction can release its lock without changing the
 	// registry. Losing an unmount would let an older ready poll win.
