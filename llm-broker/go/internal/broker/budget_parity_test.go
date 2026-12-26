@@ -546,3 +546,123 @@ func TestOmittedMaxTokensUsesModelOrReservationCeilingAndSkipsDegradedFallback(t
 		t.Fatalf("expected degraded FreeTier house-only request not to inject affordability cap, got %v", *gotHouseOnlyMax)
 	}
 }
+
+func TestExplicitMaxTokensAbove65536ReservesFullCeiling(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	var mu sync.Mutex
+	var inFlightHold float64
+	var checkHoldFn func() float64
+
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		mu.Lock()
+		if checkHoldFn != nil {
+			inFlightHold = checkHoldFn()
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp-ok","model":"gpt-6.3-astra","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}}`))
+	})
+
+	h, ledger, _, cleanup := testBrokerEnv(t, upstream, func(_ *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
+		owner := "u1"
+		deps.RequireOwnerGrants = true
+		tokens.PutToken("ogk_gw1_oai", model.ModelBrokerTokenRecord{
+			GatewayID:  "gw1",
+			Provider:   model.ProviderOpenAI,
+			Purpose:    model.PurposeModel,
+			OwnerUID:   &owner,
+			SecretName: "agent-model-token",
+		})
+	})
+	defer cleanup()
+
+	checkHoldFn = func() float64 {
+		return h.reservations.ReservedBalanceUsd(PlatformBalanceLedger("u1"))
+	}
+
+	ctx, now := t.Context(), h.now()
+	// gpt-6.3-astra output rate is $40/MTok ($50/MTok with 1.25x multiplier).
+	// 65,536 output tokens cost $3.2768 at 1.25x, whereas 128,000 output tokens cost $6.40 at 1.25x.
+	// Fund $3.50: enough to cover 65,536 tokens, NOT enough to cover 128,000 tokens.
+	if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{
+		OwnerUID: "u1", DeltaUsd: 3.50, IdempotencyKey: "bal-350", NowMs: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.PutOwnerGrant(ctx, "u1", model.OwnerModelBrokerGrant{
+		Rail:            PrepaidBalanceRailID,
+		PriceMultiplier: new(1.25),
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit 128,000 via max_tokens, max_completion_tokens, max_output_tokens, and dual-field bypass
+	// must all be denied with 402 before reaching upstream.
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "chat completions max_tokens 128000",
+			path: "/v1/chat/completions",
+			body: `{"model":"gpt-6.3-astra","max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "chat completions max_completion_tokens 128000",
+			path: "/v1/chat/completions",
+			body: `{"model":"gpt-6.3-astra","max_completion_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "responses max_output_tokens 128000",
+			path: "/v1/responses",
+			body: `{"model":"gpt-6.3-astra","max_output_tokens":128000,"input":"hi"}`,
+		},
+		{
+			name: "responses dual field max_tokens 1 with max_output_tokens 128000",
+			path: "/v1/responses",
+			body: `{"model":"gpt-6.3-astra","max_tokens":1,"max_output_tokens":128000,"input":"hi"}`,
+		},
+		{
+			name: "huge max_tokens overflow guard",
+			path: "/v1/chat/completions",
+			body: `{"model":"gpt-6.3-astra","max_tokens":1e308,"messages":[{"role":"user","content":"hi"}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer ogk_gw1_oai")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusPaymentRequired {
+				t.Fatalf("expected 402 for %s with $3.50 balance, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("expected 0 upstream calls for unaffordable explicit 128000 max_tokens, got %d", upstreamCalls.Load())
+	}
+
+	// Top up to $10.00 (covers 128,000 tokens = $6.40 at 1.25x): request succeeds and reserves the full ~$6.40 in flight.
+	if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{
+		OwnerUID: "u1", DeltaUsd: 6.50, IdempotencyKey: "bal-topup-650", NowMs: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reqOK := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`))
+	reqOK.Header.Set("Authorization", "Bearer ogk_gw1_oai")
+	reqOK.Header.Set("Content-Type", "application/json")
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for explicit 128000 max_tokens with $10.00 balance, got %d (%s)", recOK.Code, recOK.Body.String())
+	}
+	mu.Lock()
+	gotHold := inFlightHold
+	mu.Unlock()
+	if gotHold < 6.40 {
+		t.Fatalf("expected in-flight reservation to cover full 128000 tokens (>= $6.40 at 1.25x), got %v", gotHold)
+	}
+}

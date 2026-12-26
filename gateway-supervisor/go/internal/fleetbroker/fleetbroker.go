@@ -1214,11 +1214,12 @@ func (c *Client) BlobUploadURL(ctx context.Context, slug, relPath, mimeType stri
 	return res, nil
 }
 
-func (c *Client) WorkspaceManifestWriteURL(ctx context.Context, slug, ifGenerationMatch string) (BlobSignedURL, error) {
+func (c *Client) WorkspaceManifestWriteURL(ctx context.Context, slug, ifGenerationMatch string, size int64) (BlobSignedURL, error) {
 	raw, err := c.postJSON(ctx, "/internal/fleet/blob/manifest/write-url", map[string]any{
 		"gatewayId":         c.gatewayID,
 		"slug":              slug,
 		"ifGenerationMatch": ifGenerationMatch,
+		"size":              size,
 	}, nil, false)
 	if err != nil {
 		return BlobSignedURL{}, err

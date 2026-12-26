@@ -251,7 +251,7 @@ func TestBrokeredManifestWritesSendTheSignedPreconditionAndReportConflicts(t *te
 			if errors.As(err, &conflict) != tc.wantConflict || !tc.wantConflict && err != nil {
 				t.Fatalf("err=%v", err)
 			}
-			if len(s.broker) != 1 || !strings.Contains(s.broker[0], `"ifGenerationMatch":"\"etag-1\""`) {
+			if len(s.broker) != 1 || !strings.Contains(s.broker[0], `"ifGenerationMatch":"\"etag-1\""`) || !strings.Contains(s.broker[0], `"size":2`) {
 				t.Fatalf("broker %v", s.broker)
 			}
 			if len(s.storage) != 1 || s.storage[0].Header.Get("If-Match") != `"etag-1"` || s.bodies[0] != "{}" {

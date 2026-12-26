@@ -13,6 +13,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
+const maxManifestBytes = 10 << 20
+
 var (
 	blobProject      = regexp.MustCompile("^[a-z0-9][a-z0-9-]*$")
 	blobMD5          = regexp.MustCompile("^[A-Za-z0-9+/]{22}==$")
@@ -141,7 +143,11 @@ func blobRequest(body recoveryObject, mode, action, slug string, s3 bool) (BlobS
 			if !blobPrecondition.MatchString(cond) {
 				return in, "invalid_generation"
 			}
+			if !known || size <= 0 || size > maxManifestBytes {
+				return in, "invalid_size"
+			}
 			in.ContentType = "application/json"
+			in.ContentLength = &size
 			in.IfGenerationMatch = cond
 		} else if _, specified := body["projectSlug"]; specified || mode == "materialization-manifest" {
 			if !blobProject.MatchString(project) {
