@@ -21,10 +21,11 @@ import (
 // sharedPairFake holds the agents each gateway has registered. Like the real
 // gateway, it refuses an unmount that does not name every agent of the tenant.
 type sharedPairFake struct {
-	source, target []string
-	jobs, scratch  []any
-	unmounted      [][]string
-	editExport     func(snapshot map[string]any)
+	source, target             []string
+	heldExport, otherCustomers []string
+	jobs, scratch              []any
+	unmounted                  [][]string
+	editExport                 func(snapshot map[string]any)
 
 	loseUnmountReply bool
 	onUnmount        func()
@@ -55,6 +56,9 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 			agents := p.target
 			if onSource {
 				agents = p.source
+				if b["phase"] == "export" && p.heldExport != nil {
+					agents = p.heldExport
+				}
 			}
 			out["operationId"], out["phase"], out["drained"], out["agentIds"] = b["migrationId"], b["phase"], true, agents
 			if b["phase"] == "export" {
@@ -99,7 +103,7 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 				out["agentStoreErasure"] = scope
 			}
 		case "fleet-state":
-			customers := []string{"neighbor"}
+			customers := append([]string{"neighbor"}, p.otherCustomers...)
 			if len(p.source) > 0 {
 				customers = append(customers, f.slug)
 			}
@@ -530,6 +534,69 @@ func (f *autoSharedFixture) editTransfer(t *testing.T, edit func(map[string]any)
 	edit(tr.NativeExport)
 	if err := f.db.ScheduleTransfers.Patch(ctx, f.uid, f.migID, map[string]any{"nativeExport": tr.NativeExport}, tr.Revision); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The older controller accepted old-site. A lost reply leaves its original
+// scheduler export frozen, even though the pod has detached the tenant.
+func TestPostgresSharedMoveLegacyUnmountReplay(t *testing.T) {
+	t.Parallel()
+	const oldSite = "octogee-resil-proj-old-site-coach"
+	for _, state := range []string{"detached", "still mounted", "roster changed", "another tenant owns the ID"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			f := newAutoSharedFixture(t, "excluding")
+			op := f.mustOp(t)
+			held := []string{f.agent, goneCoach, oldSite}
+			op.SourceRuntimeRecovery["departedAgentIds"] = held[1:]
+			if err := f.db.Journal.PatchOperation(ctx, op.ID, map[string]any{"sourceRuntimeRecovery": op.SourceRuntimeRecovery}, opFence(op)); err != nil {
+				t.Fatal(err)
+			}
+			p := &sharedPairFake{heldExport: held, jobs: []any{}, scratch: []any{}}
+			if state == "still mounted" {
+				p.source = held
+			}
+			if state == "another tenant owns the ID" {
+				p.otherCustomers = []string{"resil-proj-old-site"}
+			}
+			if state == "roster changed" {
+				p.heldExport = held[:2]
+			}
+			p.attach(t, f)
+			if state != "detached" {
+				p.refusedUnmount(t, f)
+				return
+			}
+			if err := f.d.durableRebuildStep(ctx, f.mustOp(t)); err != nil {
+				t.Fatal(err)
+			}
+			if f.mustOp(t).Output["phase"] != "excluded" || !slices.EqualFunc(p.unmounted, [][]string{held}, slices.Equal) {
+				t.Fatalf("lost unmount not confirmed: %v", p.unmounted)
+			}
+		})
+	}
+}
+
+func TestPostgresSharedMoveLegacyBindFailure(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newAutoSharedFixture(t, "excluding")
+	op := f.mustOp(t)
+	op.SourceRuntimeRecovery["departedAgentIds"] = []string{goneCoach}
+	if err := f.db.Journal.PatchOperation(ctx, op.ID, map[string]any{"sourceRuntimeRecovery": op.SourceRuntimeRecovery}, opFence(op)); err != nil {
+		t.Fatal(err)
+	}
+	p := &sharedPairFake{source: []string{f.agent, maxIDCoach}, jobs: []any{}, scratch: []any{}}
+	p.attach(t, f)
+	r := f.d.rebuildRun(f.mustOp(t))
+	if err := r.tx(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.automaticExclusion(ctx); !errors.Is(err, errRebuildOwner) {
+		t.Fatalf("mismatched export: %v", err)
+	}
+	if _, bound := r.transfer.NativeExport["departedAgentIdsHash"]; bound {
+		t.Fatal("unverified fingerprint escaped failed transaction")
 	}
 }
 

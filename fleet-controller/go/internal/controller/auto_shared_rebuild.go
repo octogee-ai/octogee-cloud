@@ -470,13 +470,13 @@ func (r *rebuildRun) automaticPreflight(ctx context.Context) error {
 	})
 }
 func (r *rebuildRun) automaticExclusion(ctx context.Context) error {
-	if err := r.bindLegacyDepartures(ctx); err != nil {
+	replay, err := r.bindLegacyDepartures(ctx)
+	if err != nil {
 		return err
 	}
 	var excluded []string
 	if r.phase == "excluding" {
-		var err error
-		excluded, err = r.excludeShared(ctx)
+		excluded, err = r.excludeShared(ctx, replay)
 		if err != nil {
 			return err
 		}

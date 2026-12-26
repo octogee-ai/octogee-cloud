@@ -3,12 +3,16 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
-	"reflect"
-	"slices"
 )
 
 const maxSharedAgents = 512
@@ -99,47 +103,78 @@ func (r *rebuildRun) sharedAgents(ctx context.Context, tx *platformstate.Store) 
 	return adminapi.SharedRebuildRoster(r.u, rows)
 }
 
-// bindLegacyDepartures upgrades a move checkpointed before transfers carried a
-// departure fingerprint. Re-export the pinned source scheduler hold for this
-// migration. Never authorize unmount from the journal alone, even on replay.
-func (r *rebuildRun) bindLegacyDepartures(ctx context.Context) error {
+// A pre-upgrade checkpoint may name a hyphenated project. This proof lasts
+// for one replay of an already detached source. Never persist it as a valid
+// fingerprint or admit such an ID for a new unmount.
+type legacyReplay struct {
+	revision string
+	departed []string
+}
+
+var legacyProjectID = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)+$`)
+
+// bindLegacyDepartures re-exports the pinned scheduler hold for this migration.
+// Never authorize an unmount from the journal alone, even on replay.
+func (r *rebuildRun) bindLegacyDepartures(ctx context.Context) (*legacyReplay, error) {
 	if r.transfer == nil {
-		return errRebuildOwner
+		return nil, errRebuildOwner
 	}
 	saved, recorded := r.op.SourceRuntimeRecovery["departedAgentIds"]
 	if _, bound := r.transfer.NativeExport["departedAgentIdsHash"]; !recorded || bound {
-		return nil
+		return nil, nil
+	}
+	departed, ok := savedAgentIDs(saved, r.slug)
+	if !ok {
+		return nil, errRebuildOwner
 	}
 	revision := r.transfer.Revision
+	var replay *legacyReplay
+	for _, id := range departed {
+		if isProjectCoach(r.slug, id) {
+			continue
+		}
+		project := strings.TrimSuffix(strings.TrimPrefix(id, projectCoachPrefix(r.slug)), "-coach")
+		if r.phase != "excluding" || len(project) > 16 || !legacyProjectID.MatchString(project) || strings.Contains(project, "-proj-") || id != projectCoachID(r.slug, project) {
+			return nil, errRebuildOwner
+		}
+		replay = &legacyReplay{revision, departed}
+	}
 	out, err := r.call(ctx, true, "scheduler", map[string]any{"phase": "export", "retainNonportable": true})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	snap := nestedMap(out, "snapshot")
 	listed, ok := savedAgentIDs(snap["agentIds"], r.slug)
 	if !ok || snap["operationId"] != r.mig || !reflect.DeepEqual(out["agentIds"], snap["agentIds"]) {
-		return errRebuildOwner
+		return nil, errRebuildOwner
 	}
 	slices.Sort(listed)
-	return r.tx(ctx, func(tx *platformstate.Store) error {
+	err = r.tx(ctx, func(tx *platformstate.Store) error {
 		if r.transfer.Revision != revision || !reflect.DeepEqual(saved, r.op.SourceRuntimeRecovery["departedAgentIds"]) {
 			return errRebuildOwner
 		}
-		export := r.transfer.NativeExport
+		export := maps.Clone(r.transfer.NativeExport)
 		kept, ok := savedAgentIDs(export["agentIds"], r.slug)
 		if !ok || !reflect.DeepEqual(export["agentIds"], nestedMap(export, "snapshot")["agentIds"]) {
 			return errRebuildOwner
 		}
-		export["departedAgentIdsHash"] = helm.CanonicalFingerprint(saved)
-		expected, err := r.withDeparted(kept)
+		expected, err := joinDepartures(kept, departed)
 		if err != nil {
 			return err
 		}
 		if !slices.Equal(expected, listed) {
 			return errRebuildOwner
 		}
+		if replay != nil {
+			return nil
+		}
+		export["departedAgentIdsHash"] = helm.CanonicalFingerprint(departed)
 		return tx.ScheduleTransfers.Patch(ctx, r.uid, r.mig, map[string]any{"nativeExport": export}, revision)
 	})
+	if err != nil {
+		return nil, err
+	}
+	return replay, nil
 }
 
 // withDeparted adds the deleted projects' agents saved at the checkpoint.
@@ -156,13 +191,17 @@ func (r *rebuildRun) withDeparted(roster []string) ([]string, error) {
 	if !r.automatic || !ok || fingerprint != helm.CanonicalFingerprint(departed) {
 		return nil, errRebuildOwner
 	}
-	if len(roster)+len(departed) > maxSharedAgents {
-		return nil, rebuildAck("source gateway holds too many agents")
-	}
 	for _, id := range departed {
 		if !isProjectCoach(r.slug, id) {
 			return nil, errRebuildOwner
 		}
+	}
+	return joinDepartures(roster, departed)
+}
+
+func joinDepartures(roster, departed []string) ([]string, error) {
+	if len(roster)+len(departed) > maxSharedAgents {
+		return nil, rebuildAck("source gateway holds too many agents")
 	}
 	held := slices.Sorted(slices.Values(slices.Concat(roster, departed)))
 	if len(slices.Compact(slices.Clone(held))) != len(held) {
@@ -206,20 +245,35 @@ func (r *rebuildRun) admitExclusion(ctx context.Context, tx *platformstate.Store
 	return nil
 }
 
-func (r *rebuildRun) excludeShared(ctx context.Context) ([]string, error) {
+func (r *rebuildRun) excludeShared(ctx context.Context, replay *legacyReplay) ([]string, error) {
 	var agents, held []string
 	if err := r.tx(ctx, func(tx *platformstate.Store) error {
 		var err error
 		if agents, err = r.sharedAgents(ctx, tx); err != nil {
 			return err
 		}
-		held, err = r.withDeparted(agents)
+		if replay != nil {
+			saved, ok := savedAgentIDs(r.op.SourceRuntimeRecovery["departedAgentIds"], r.slug)
+			if !ok || !r.automatic || r.phase != "excluding" || r.transfer == nil || r.transfer.Revision != replay.revision || !slices.Equal(saved, replay.departed) {
+				return errRebuildOwner
+			}
+			held, err = joinDepartures(agents, saved)
+		} else {
+			held, err = r.withDeparted(agents)
+		}
 		return err
 	}); err != nil {
 		return nil, err
 	}
 	if err := r.observeSource(ctx); err != nil {
 		return nil, err
+	}
+	if replay != nil {
+		// The gateway checks the durable receipt against migration, pod and
+		// exact roster. Never send legacy IDs while a matching tenant is live.
+		if err := r.checkDetached(ctx, replay); err != nil {
+			return nil, err
+		}
 	}
 	unmount := r.d.surge.UnmountForErasure
 	if r.automatic {
@@ -231,12 +285,31 @@ func (r *rebuildRun) excludeShared(ctx context.Context) ([]string, error) {
 	if err := r.observeSource(ctx); err != nil {
 		return nil, err
 	}
-	roster, err := r.d.surge.ErasureRoster(ctx, r.pod, r.from)
-	if err != nil {
+	if err := r.checkDetached(ctx, nil); err != nil {
 		return nil, err
 	}
-	if slices.Contains(roster.Customers, r.slug) || slices.Contains(roster.MigratingIn, r.slug) {
-		return nil, rebuildAck("source gateway still lists the tenant")
-	}
 	return agents, nil
+}
+
+func (r *rebuildRun) checkDetached(ctx context.Context, replay *legacyReplay) error {
+	roster, err := r.d.surge.ErasureRoster(ctx, r.pod, r.from)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(roster.Customers, r.slug) || slices.Contains(roster.MigratingIn, r.slug) {
+		if replay != nil {
+			return errRebuildOwner
+		}
+		return rebuildAck("source gateway still lists the tenant")
+	}
+	if replay != nil {
+		for _, owner := range slices.Concat(roster.Customers, roster.MigratingIn) {
+			for _, id := range replay.departed {
+				if migration.AgentForSlug(id, owner) {
+					return errRebuildOwner
+				}
+			}
+		}
+	}
+	return nil
 }

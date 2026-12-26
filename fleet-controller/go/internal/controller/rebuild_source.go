@@ -287,7 +287,7 @@ func (r *rebuildRun) exclude(ctx context.Context) error {
 		}
 	} else if r.sourcePodUID != "" {
 		var err error
-		excluded, err = r.excludeShared(ctx)
+		excluded, err = r.excludeShared(ctx, nil)
 		if err != nil {
 			return err
 		}
