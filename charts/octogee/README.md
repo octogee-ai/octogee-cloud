@@ -106,6 +106,7 @@ certificate map and Cloud Armor policy outside the chart. Then set:
 | `previewGateway.certificateMapName` | Certificate Manager certificate map, by name, with a certificate for `*.<domain>` |
 | `previewGateway.staticIpName` | reserved global external IP address, by name |
 | `previewGateway.securityPolicyName` | Cloud Armor backend security policy, by name |
+| `previewGateway.sslPolicy` | optional; GCP SSL Policy name (for example a TLS 1.2+ RESTRICTED policy) attached via `GCPGatewayPolicy` |
 | `previewGateway.name` | optional; names the Gateway and HTTPRoute (default `preview-gateway`) |
 
 A Certificate Manager wildcard certificate needs DNS authorization. Point the
@@ -117,7 +118,9 @@ HTTPRoute, and a Service named `<name>-backend` that selects the platform API
 pods. A `GCPBackendPolicy` applies the Cloud Armor policy to that Service and
 logs every request on its backend service, as GKE Ingress does by default, so
 Cloud Armor decisions appear in the load balancer logs. A
-`HealthCheckPolicy` checks `/health` on the serving port. The Service is
+`HealthCheckPolicy` checks `/health` on the serving port. When
+`previewGateway.sslPolicy` is set, a `GCPGatewayPolicy` attaches that GCP SSL
+Policy to the `Gateway`. The Service is
 separate from `octogee-api` so these policies never meet the edge Ingress
 `BackendConfig`. There is no HTTP listener; serve the domain over HTTPS only,
 for example from a top-level domain on the HSTS preload list.
@@ -138,6 +141,12 @@ those ranges on the API port, so the gateway needs no further policy.
   `defaultBackend` at `octogee-edge-default-backend` (a zero-privilege 404
   responder) rather than `octogee-api`, keeping unmatched paths from reaching
   `/metrics` or `/internal/*`.
+- When `edgeIngress.sslPolicy` is set on GKE (`global.ingressClassName: gce`),
+  `FrontendConfig/octogee-https-redirect` sets `spec.sslPolicy` to attach the
+  configured GCP SSL Policy (for example a TLS 1.2+ RESTRICTED policy such as
+  `octogee-edge-tls`). Leave `null`/unset to omit `spec.sslPolicy` (unmanaged),
+  or set `edgeIngress.sslPolicy: ""` to render `spec.sslPolicy: ""` and
+  explicitly detach a previously attached policy on rollback.
 - When `global.computer.enabled` is true, `templates/vm-bridge.yaml` binds the
   VM Google service account (`global.computer.serviceAccountEmail`) to the
   narrow `ClusterRole` `octogee-computer-tokenreviewer-<namespace>` (`create` on

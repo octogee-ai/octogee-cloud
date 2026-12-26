@@ -66,6 +66,7 @@ edgeIngress:
   enabled: false
   name: octogee-edge-ingress
   staticIpName: ""
+  sslPolicy: null
   hosts:
     api: ""
     git: ""
@@ -84,6 +85,7 @@ previewGateway:
   certificateMapName: ""
   staticIpName: ""
   securityPolicyName: ""
+  sslPolicy: ""
   backendServiceName: "octogee-api"
   backendServicePort: 3001
 
