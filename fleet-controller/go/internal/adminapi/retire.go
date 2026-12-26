@@ -88,6 +88,19 @@ func ClosingWithoutComputer(owner *platformstate.PlatformUserRecord, rt *platfor
 	return l != nil && (l.Status == "deletion_scheduled" || l.Status == "erasing") && h.Computer["gatewayId"] != rt.GatewayID && (h.HomeArchive["phase"] != "archived" || h.HomeArchive["gatewayId"] != rt.GatewayID)
 }
 
+// RecoveredWithoutComputer reports that an isolated gce-vm gateway was
+// recovered with zero workloads before it ever converged or created a VM.
+func RecoveredWithoutComputer(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord, rt *platformstate.FleetRegistryRecord) (bool, error) {
+	if root == nil || owner == nil || rt == nil || root.GatewayClass != "isolated" ||
+		root.LiveRelease != nil || rt.Lifecycle != "provisioning" || rt.Release != 0 ||
+		rt.VM != nil || rt.VMInstance != nil || rt.VMHome != nil ||
+		owner.Home.Computer["gatewayId"] == rt.GatewayID ||
+		owner.Home.HomeArchive["gatewayId"] == rt.GatewayID {
+		return false, nil
+	}
+	return RecoveredWithoutWorkload(ctx, tx, root)
+}
+
 func ClaimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any) error {
 	return claimRetirement(ctx, tx, root, opID, actor, at, options, false)
 }
@@ -126,11 +139,17 @@ func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 				return e
 			}
 			if !ClosingWithoutComputer(owner, rt) {
-				if owner == nil || owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id {
-					return retirementRefusal("park the isolated computer before retiring it")
-				}
-				if e = ArchivedHomeProof(ctx, tx, owner); e != nil {
+				recoveredNoVM, e := RecoveredWithoutComputer(ctx, tx, root, owner, rt)
+				if e != nil {
 					return e
+				}
+				if !recoveredNoVM {
+					if owner == nil || owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id {
+						return retirementRefusal("park the isolated computer before retiring it")
+					}
+					if e = ArchivedHomeProof(ctx, tx, owner); e != nil {
+						return e
+					}
 				}
 			}
 		}

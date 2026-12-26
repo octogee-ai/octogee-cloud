@@ -209,6 +209,7 @@ type retirement struct {
 	user             *platformstate.PlatformUserRecord
 	removedPod       kube.GatewayPodDiagnostic
 	rebuildCandidate bool
+	withoutComputer  bool
 }
 
 // The broker records preStop start/completion on the root during Helm
@@ -323,6 +324,7 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 			return invalid("heartbeat")
 		}
 	}
+	var withoutComputer bool
 	if rt != nil && value(rt.Runtime) == "gce-vm" {
 		if isCandidate {
 			if owner == nil || (!expiredCandidate && claim["previousDesiredStatus"] != "paused") || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
@@ -339,6 +341,20 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 				return invalid("guest")
 			}
 			absent := adminapi.ClosingWithoutComputer(owner, rt)
+			if !absent && rt.VM == nil {
+				recoveredNoVM, err := adminapi.RecoveredWithoutComputer(ctx, tx, root, owner, rt)
+				if err != nil {
+					return err
+				}
+				if recoveredNoVM {
+					movedOut, err := neverMovedIn(ctx, tx, root, owner)
+					if err != nil {
+						return err
+					}
+					absent = movedOut
+				}
+			}
+			withoutComputer = absent
 			if rt.VM == nil && !absent {
 				if owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id || rt.VMInstance != nil {
 					return invalid("archive")
@@ -356,7 +372,7 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 			}
 		}
 	}
-	r.root, r.rt, r.user, r.rebuildCandidate = root, rt, owner, isCandidate
+	r.root, r.rt, r.user, r.rebuildCandidate, r.withoutComputer = root, rt, owner, isCandidate, withoutComputer
 	return nil
 }
 
@@ -368,7 +384,7 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 		return nil, nil
 	}
 	rt, root := r.rt, r.root
-	if adminapi.ClosingWithoutComputer(r.user, rt) {
+	if r.withoutComputer || adminapi.ClosingWithoutComputer(r.user, rt) {
 		vm, err := d.unrecordedComputer(ctx, r.user.UID, root.GatewayID)
 		if err == nil && vm != nil {
 			err = errors.New("unrecorded computer still exists")
