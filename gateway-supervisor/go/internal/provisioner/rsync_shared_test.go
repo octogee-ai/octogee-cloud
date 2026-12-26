@@ -83,9 +83,16 @@ func TestSourceExportReceiptScope(t *testing.T) {
 	} {
 		changed := proof
 		change(&changed)
-		if changed.matches(proof) || changed.matches(changed) && name != "epoch" && name != "pod" && name != "user" && name != "gateway" && name != "migration" && name != "manifest" && name != "roster" && name != "held" && name != "schema" {
-			t.Errorf("accepted changed %s", name)
+		invalid := name == "zero-manifest" || name == "zero-roster" || name == "zero-schema"
+		if changed.matches(proof) || invalid && changed.matches(changed) || !invalid && !changed.matches(changed) {
+			t.Errorf("unexpected match result for changed %s", name)
 		}
+	}
+	shared := proof
+	shared.Custody.Epoch = nil
+	shared.Exported = map[string]retiredAgent{"octogee-alice-coach": {Store: "s", Schema: "sc"}}
+	if shared.valid() || shared.matches(shared) {
+		t.Fatal("accepted shared export receipt without epoch")
 	}
 }
 
@@ -1330,5 +1337,125 @@ func TestRestartedSourceReusesPersistedVerifiedExport(t *testing.T) {
 	agent, ok := retired.Agents[plan.Anchors[0].AgentID]
 	if !ok || agent.Store != plan.Anchors[0].StoreID || agent.Schema != plan.Anchors[0].Schema || agent.Key.Inode == 0 || agent.Digest == "" {
 		t.Fatalf("restarted source unmount lost retired agent record: %+v", retired)
+	}
+}
+
+func TestIsolatedSourceNilEpochVerifiedExportRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	plan, src, _ := anchorTransferFixture(t)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(os.MkdirAll(filepath.Join(src, "customers", "alice"), 0700))
+	check(os.WriteFile(filepath.Join(src, "customers", "alice", "IDENTITY.md"), []byte("isolated"), 0600))
+
+	probe := &sourceProbe{deliveryOps: deliveryOps{plan.Ops}}
+	sourceRPC := &deliveryRPC{root: src, ready: true}
+	var lastPhase string
+	newIsolated := func() *MigrationHTTPState {
+		env := func(k string) string {
+			switch k {
+			case "GATEWAY_ID":
+				return "builder-src"
+			case "OPENCLAW_DIR":
+				return src
+			case "POD_UID":
+				return "pod-builder"
+			}
+			return ""
+		}
+		rt := NewRuntimeTracker()
+		life := NewLifecycleService("builder-src", "isolated", src, true, "alice", nil, sourceRPC, rt, env, nil)
+		return &MigrationHTTPState{
+			GatewayID:      "builder-src",
+			OpenClawDir:    src,
+			LookupEnv:      env,
+			RPC:            sourceRPC,
+			Runtime:        rt,
+			Lifecycle:      life,
+			finalCandidate: &finalTransferCandidate{schemaVersion: func() (int, error) { return 16, nil }, ops: probe},
+			Log: func(msg string) {
+				if strings.HasPrefix(msg, "[native-sync] ") {
+					lastPhase = msg
+				}
+			},
+		}
+	}
+	claim := transferClaim{
+		builderClaimedAt: 1700000000000,
+		assignmentState:  "quiescing",
+		custody: sourcetransferstage.IdentityCustody{
+			MigrationID: "mig-isolated",
+			UID:         "u1",
+			GatewayID:   "builder-src",
+			PodUID:      "pod-builder",
+		},
+		roster: fleetbroker.AgentAnchorsResponse{Anchors: plan.Anchors},
+	}
+	sources := []sourcetransferstage.TransferSource{
+		{Cwd: src, Path: filepath.Join("agents", plan.Anchors[0].AgentID)},
+		{Cwd: src, Path: filepath.Join("customers", "alice")},
+	}
+	handoff := sourcetransferstage.PostgresHandoff{
+		Slug:    "alice",
+		Anchors: plan.Anchors,
+		Current: func(context.Context) error { return nil },
+		Ops:     plan.Ops,
+	}
+	manifest := [32]byte{1, 2, 3}
+	makeReceipt := func() sourceExportReceipt {
+		return sourceExportReceipt{
+			Custody:  claim.custody,
+			Roster:   rosterDigest(claim),
+			Manifest: manifest,
+		}
+	}
+
+	// First export from an isolated source with a builder claim and nil epoch.
+	from := newIsolated()
+	receipt := makeReceipt()
+	lastPhase = ""
+	err := from.stageSourceFiles(ctx, claim, t.TempDir(), append([]sourcetransferstage.TransferSource(nil), sources...), handoff, &receipt)
+	if runtime.GOOS == "linux" {
+		check(err)
+	} else if err != nil && lastPhase != "[native-sync] copy failed" {
+		t.Fatalf("first isolated export failed before copy: err=%v phase=%s", err, lastPhase)
+	}
+	if probe.queries != 1 || sourceRPC.detached != 1 || receipt.Version != 16 {
+		t.Fatalf("unexpected first export state: queries=%d detached=%d version=%d", probe.queries, sourceRPC.detached, receipt.Version)
+	}
+	check(from.setVerifiedExport("alice", receipt))
+
+	// SQL ownership moves to target; same-process and restarted retries must both succeed.
+	probe.denied = true
+	for i, srcNode := range []*MigrationHTTPState{from, newIsolated()} {
+		stage := t.TempDir()
+		retry := makeReceipt()
+		lastPhase = ""
+		err := srcNode.stageSourceFiles(ctx, claim, stage, append([]sourcetransferstage.TransferSource(nil), sources...), handoff, &retry)
+		if runtime.GOOS == "linux" {
+			check(err)
+		} else if err != nil && lastPhase != "[native-sync] copy failed" {
+			t.Fatalf("isolated retry %d failed before copy: err=%v phase=%s", i, err, lastPhase)
+		}
+		if probe.queries != 1 || sourceRPC.detached != i+2 {
+			t.Fatalf("isolated retry %d queried transferred store or skipped detach: queries=%d detached=%d", i, probe.queries, sourceRPC.detached)
+		}
+		snapshot := filepath.Join(stage, "agents", plan.Anchors[0].AgentID, "agent", ".octogee-snapshot", "postgres-anchor", "database.sqlite")
+		if _, err := os.Stat(snapshot); err != nil {
+			t.Fatalf("isolated retry %d did not export anchor snapshot: %v", i, err)
+		}
+		check(srcNode.setVerifiedExport("alice", retry))
+	}
+
+	// A shared receipt (with Exported agents) still requires a non-nil epoch.
+	sharedNoEpoch := receipt
+	sharedNoEpoch.Exported = map[string]retiredAgent{plan.Anchors[0].AgentID: {Store: plan.Anchors[0].StoreID, Schema: plan.Anchors[0].Schema}}
+	if err := from.setVerifiedExport("alice", sharedNoEpoch); !errors.Is(err, errRefuseStage) {
+		t.Fatalf("shared receipt without epoch = %v, want errRefuseStage", err)
 	}
 }

@@ -29,7 +29,7 @@ type sourceExportReceipt struct {
 }
 
 func (r sourceExportReceipt) valid() bool {
-	return r.Version > 0 && r.Custody.Valid() && r.Custody.Epoch != nil &&
+	return r.Version > 0 && r.Custody.Valid() && (r.Custody.Epoch != nil || len(r.Exported) == 0) &&
 		r.Roster != [sha256.Size]byte{} && r.Manifest != [sha256.Size]byte{}
 }
 
