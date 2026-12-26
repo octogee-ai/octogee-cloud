@@ -103,7 +103,7 @@ func TestPostgresSharedMoveConcurrentWrites(t *testing.T) {
 					rsp["imported"], rsp["certificatePem"], rsp["port"] = true, "fixture", 4321
 					if mode != "final" && action == "prepare-rsync-import" && body["mode"] == mode && !written {
 						written = true
-						check(db.Gateways.PatchRoot(ctx, from, map[string]any{"lastError": map[string]any{"slug": "another-user", "message": "provisioning failed", "at": platformstate.ServerNowMarker}}, nil))
+						check(db.Gateways.PatchRoot(ctx, from, map[string]any{"builderAccess": map[string]any{"controlUiEnabled": mode == "keys"}}, nil))
 					}
 				case "quiesce":
 					rsp["drained"], rsp["runningCount"] = true, 0
@@ -170,6 +170,9 @@ func TestPostgresSharedMoveConcurrentWrites(t *testing.T) {
 			first := sm.Run(ctx, load())
 			if !written {
 				t.Fatal("the move never reached the concurrent write", first)
+			}
+			if mode != "final" && (first == nil || strings.Trim(strings.ReplaceAll(first.Error(), "migration state changed", ""), "\n") != "") {
+				t.Fatal("the gateway change did not stop the first run", first)
 			}
 			var errs []string
 			for range 3 {

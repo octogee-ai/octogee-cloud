@@ -127,7 +127,14 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 			}
 			patch["vmHome"] = home
 		}
-		if err := tx.Gateways.PatchRoot(ctx, in.From, map[string]any{"desiredStatus": "paused", "updatedAt": now, "updatedBy": in.OperationID}, &platformstate.GatewayRootFence{Revision: m.MoveState.Source.Revision}); err != nil {
+		root, err := tx.Gateways.GetRoot(ctx, in.From)
+		if err != nil {
+			return err
+		}
+		if root == nil || !SameGateway(*root, m.MoveState.Source) {
+			return refuse
+		}
+		if err := tx.Gateways.PatchRoot(ctx, in.From, map[string]any{"desiredStatus": "paused", "updatedAt": now, "updatedBy": in.OperationID}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
 			return err
 		}
 		if err := tx.FleetRegistry.Patch(ctx, in.From, patch, fence); err != nil {

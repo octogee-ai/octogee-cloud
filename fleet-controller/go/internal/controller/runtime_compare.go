@@ -124,7 +124,7 @@ func (d *deploymentReconciler) pairedReceipt(ctx context.Context, s migration.Mo
 		if err != nil {
 			return err
 		}
-		if source == nil || source.Revision != s.Source.Revision || source.DesiredStatus != "draining" || source.LatestRelease != s.Request.FromRelease {
+		if source == nil || !migration.SameGateway(*source, s.Source) || source.DesiredStatus != "draining" || source.LatestRelease != s.Request.FromRelease {
 			return denied
 		}
 		target, err := tx.Gateways.GetRoot(ctx, s.Request.To)
@@ -135,7 +135,7 @@ func (d *deploymentReconciler) pairedReceipt(ctx context.Context, s migration.Mo
 		if err != nil {
 			return err
 		}
-		if target == nil || target.Revision != s.Target.Revision || !adminapi.ReadyForPlacement(target, rt, d.now().UnixMilli()) {
+		if target == nil || !migration.SameGateway(*target, s.Target) || !adminapi.ReadyForPlacement(target, rt, d.now().UnixMilli()) {
 			return denied
 		}
 		scaler, err := tx.ControllerState.GetSharedPoolScaler(ctx)

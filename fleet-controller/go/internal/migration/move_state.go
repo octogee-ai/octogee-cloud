@@ -479,6 +479,17 @@ func JobIDs(in HandoffRequest, records []any) ([]string, error) {
 	return ids, nil
 }
 
+// SameGateway reports whether a gateway still has everything a move read from
+// it. Any of its users can add an error report, and a stopping pod adds a
+// shutdown report. Neither changes what the move relies on, so both are left
+// out. Every other field counts, including fields added later.
+func SameGateway(a, b platformstate.GatewayRoot) bool {
+	for _, r := range []*platformstate.GatewayRoot{&a, &b} {
+		r.Revision, r.LastError, r.LastPreStopFlush = "", nil, nil
+	}
+	return reflect.DeepEqual(a, b)
+}
+
 func moveGateway(r platformstate.GatewayRoot, in HandoffRequest) bool {
 	switch r.GatewayClass {
 	case "shared":

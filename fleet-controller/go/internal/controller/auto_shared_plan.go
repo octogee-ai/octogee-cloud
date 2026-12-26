@@ -128,7 +128,7 @@ func sharedPlanProof(ctx context.Context, tx *platformstate.Store, s migration.M
 	if err != nil {
 		return pair, err
 	}
-	if !sharedRebuildPlanPolicy(current) || current.Operation.Input["sharedSourceRepairId"] != nil || src.UID == dst.UID || !reflect.DeepEqual(current.Request, s.Request) || current.Assignment.Revision != s.Assignment.Revision || current.Source.Revision != s.Source.Revision || current.Target.Revision != s.Target.Revision {
+	if !sharedRebuildPlanPolicy(current) || current.Operation.Input["sharedSourceRepairId"] != nil || src.UID == dst.UID || !reflect.DeepEqual(current.Request, s.Request) || current.Assignment.Revision != s.Assignment.Revision || !migration.SameGateway(current.Source, s.Source) || !migration.SameGateway(current.Target, s.Target) {
 		return pair, errSharedSelection
 	}
 	if current.Operation.Input["sharedRebuildRetryOf"] != nil {

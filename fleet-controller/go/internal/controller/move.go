@@ -424,7 +424,7 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 			return unsettled
 		}
 		if live.Request.From != id || !sharedDrain && live.Request.ReturnLease == "" && live.Request.BuilderLease == "" ||
-			live.Source.Revision != source.Source.Revision || live.Target.Revision != source.Target.Revision ||
+			!migration.SameGateway(live.Source, source.Source) || !migration.SameGateway(live.Target, source.Target) ||
 			a.Epoch != source.Assignment.Epoch || a.State != "serving" || a.GatewayID != id ||
 			a.Slug != source.Request.Slug || a.UID != source.Request.UID || a.Revision != source.Assignment.Revision ||
 			live.Source.GatewayClass == "isolated" && len(rows) != 1 ||
@@ -1195,7 +1195,7 @@ func (d *deploymentReconciler) readBuilderTargetHealth(ctx context.Context, pod 
 		if err != nil {
 			return err
 		}
-		if !reflect.DeepEqual(current.Request, in) || current.Target.Revision != s.Target.Revision || current.Assignment.Revision != s.Assignment.Revision || !reflect.DeepEqual(current.Operation.SchedulerHandoff, op.SchedulerHandoff) {
+		if !reflect.DeepEqual(current.Request, in) || !migration.SameGateway(current.Target, s.Target) || current.Assignment.Revision != s.Assignment.Revision || !reflect.DeepEqual(current.Operation.SchedulerHandoff, op.SchedulerHandoff) {
 			return errors.New("builder terminal handoff changed")
 		}
 		return migration.VerifyBuilderDelivery(ctx, tx, current.Operation, in, pod.UID)
