@@ -205,6 +205,15 @@ func TestRetainedBuilderUnrecognizedAgentFiles(t *testing.T) {
 			if err := verify(); err != nil || len(logs) != 0 {
 				t.Fatalf("refused a file next to a matching held identity: %v %q", err, logs)
 			}
+			tx.Retained.First = firstBuilderHome{LeaseID: "first"}
+			refuse("detached-file")
+			tx.Retained.First = firstBuilderHome{}
+			unknown := filepath.Join(filepath.Dir(file), "unknown")
+			check(os.Mkdir(unknown, 0700))
+			if err := verify(); err == nil {
+				t.Fatal("accepted an unrecognized directory")
+			}
+			check(os.Remove(unknown))
 			check(os.Link(file, filepath.Join(root, "second-link")))
 			if err := verify(); err == nil {
 				t.Fatal("accepted a hard-linked file")

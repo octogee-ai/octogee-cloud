@@ -49,6 +49,8 @@ type PostgresHandoff struct {
 	Anchors []fleetbroker.AgentAnchor
 	Current func(context.Context) error
 	Ops     runtimerestore.AnchorOps
+
+	RefuseUnrecognizedFiles bool
 }
 
 func (h PostgresHandoff) roster() (map[string]fleetbroker.AgentAnchor, error) {
@@ -515,6 +517,9 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 	found, failReason, err := inspectDetachedAgent(ctx, root, expected.AgentID)
 	if err != nil {
 		return failReason, err
+	}
+	if h.RefuseUnrecognizedFiles && found.unrecognizedFile != "" {
+		return "detached-file", &UnrecognizedAgentFileError{Kind: found.unrecognizedFile, Err: errHandoff}
 	}
 	if !found.needsHeldAnchor {
 		return "", nil
