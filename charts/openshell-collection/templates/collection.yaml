@@ -1,0 +1,146 @@
+{{- if .Values.enabled }}
+{{- if or (ne .Release.Namespace "octogee-openshell-test") (eq .Values.meterClaim .Values.ownerClaim) (eq .Values.ownerDigest .Values.meterDigest) }}
+{{- fail "require TEST namespace, independent images and separate claims" }}
+{{- end }}
+{{- range splitList "." .Values.poolIP }}
+{{- if gt (atoi .) 255 }}{{ fail "invalid pool address" }}{{ end }}
+{{- end }}
+{{- $name := printf "openshell-collection-%s" .Values.workerId }}
+{{- $policy := printf "%s-%s" $name (sha256sum .Release.Name | trunc 16) }}
+{{- $images := printf "us-central1-docker.pkg.dev/%s/octogee" .Values.projectId }}
+{{- $socket := "/run/observer/events.sock" }}
+{{- $owner := dict "Enabled" true "WorkerID" .Values.workerId "BootID" .Values.bootId "MeterUID" 65532 "Socket" $socket "JournalDir" "/state/journal" | toJson }}
+{{- $meter := dict "workerId" .Values.workerId "bootId" .Values.bootId "journalDir" "/state/journal" "caFile" "/etc/identity/ca.crt" "certFile" "/etc/identity/tls.crt" "keyFile" "/etc/identity/tls.key" "serverSHA256" .Values.serverSHA256 "observer" (dict "uid" 59244 "socket" $socket "readiness" true) | toJson }}
+{{- $config := printf "%s-%s" $name (sha256sum (toJson (list $meter $owner)) | trunc 16) }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+immutable: true
+metadata:
+  name: {{ $config }}
+  namespace: {{ .Release.Namespace }}
+data:
+  meter.json: {{ $meter | quote }}
+  owner.json: {{ $owner | quote }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $policy }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      openshell.octogee.ai/network: {{ $policy }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openshell-pool
+      ports:
+        - { protocol: TCP, port: 9443 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  revisionHistoryLimit: 1
+  minReadySeconds: 10
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ $name }}
+        openshell.octogee.ai/network: {{ $policy }}
+        openshell.octogee.ai/client: "true"
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: {{ .Values.node | quote }}
+        kubernetes.io/os: linux
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      shareProcessNamespace: false
+      securityContext:
+        runAsNonRoot: true
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      hostAliases:
+        - ip: {{ .Values.poolIP | quote }}
+          hostnames: [openshell-pool.octogee-openshell-test.svc]
+      containers:
+        - name: owner
+          image: {{ printf "%s/openshell-owner@sha256:%s" $images .Values.ownerDigest | quote }}
+          args: [/etc/config/owner.json]
+          securityContext:
+            runAsUser: 59244
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          resources: &resources
+            requests: { cpu: 25m, memory: 48Mi, ephemeral-storage: 8Mi }
+            limits: { cpu: 200m, memory: 96Mi, ephemeral-storage: 16Mi }
+          env: &runtime
+            - { name: GOMAXPROCS, value: "1" }
+            - { name: GOMEMLIMIT, value: 64MiB }
+          volumeMounts:
+            - { name: config, mountPath: /etc/config, readOnly: true }
+            - { name: owner, mountPath: /state/journal, subPath: journal }
+            - { name: owner, mountPath: /state/evidence, subPath: evidence }
+            - { name: owner, mountPath: /run/observer, subPath: socket }
+        - name: meter
+          image: {{ printf "%s/openshell-meter@sha256:%s" $images .Values.meterDigest | quote }}
+          args: [/etc/config/meter.json]
+          readinessProbe:
+            exec:
+              command: [/usr/local/bin/openshell-meter, ready]
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 1
+          securityContext:
+            runAsUser: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          resources: *resources
+          env: *runtime
+          volumeMounts:
+            - { name: config, mountPath: /etc/config, readOnly: true }
+            - { name: readiness, mountPath: /run/meter-ready, readOnly: true }
+            - { name: identity, mountPath: /etc/identity, readOnly: true }
+            - { name: meter, mountPath: /state/journal, subPath: journal }
+            - { name: owner, mountPath: /run/observer, subPath: socket, readOnly: true }
+      volumes:
+        - name: config
+          configMap: { name: {{ $config }} }
+        - name: readiness
+          emptyDir: { medium: Memory, sizeLimit: 1Mi }
+        - name: identity
+          secret:
+            secretName: {{ .Values.credentialSecret | quote }}
+            items:
+              - { key: ca.crt, path: ca.crt }
+              - { key: tls.crt, path: tls.crt }
+              - { key: tls.key, path: tls.key }
+        - name: owner
+          persistentVolumeClaim: { claimName: {{ .Values.ownerClaim | quote }} }
+        - name: meter
+          persistentVolumeClaim: { claimName: {{ .Values.meterClaim | quote }} }
+{{- end }}
