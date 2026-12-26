@@ -113,6 +113,63 @@ func closingOwnerPoweredOff(owner *platformstate.PlatformUserRecord, rt *platfor
 	return closingAccount(owner) && poweredOff(rt.VM["status"])
 }
 
+// recoveredBeforeServing reports a computer that the recovery stopped because it
+// went silent after a start and before its owner moved to it. A computer that is
+// off cannot send a newer health sample. retirementVM asks the provider whether
+// it is really off and still has its disks.
+func recoveredBeforeServing(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord) (bool, error) {
+	mounts, _ := rt.Heartbeat["mountedCustomers"].([]any)
+	if owner == nil || !poweredOff(rt.VM["status"]) || vmhealth.EarlierBootSampleBlocked(rt) || len(mounts) != 0 || !onlyParkOwner(rt, value(root.BuilderSlug)) {
+		return false, nil
+	}
+	recovered, err := adminapi.RecoveredWithoutWorkload(ctx, tx, root)
+	if err != nil || !recovered {
+		return false, err
+	}
+	return neverMovedIn(ctx, tx, root, owner)
+}
+
+// neverMovedIn reports that the current allocation has not served its owner. The
+// lease must show it, or its receipt once a later demand has replaced the lease.
+func neverMovedIn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord) (bool, error) {
+	a, lease := root.Allocation, owner.ActivationLease
+	requested := number(lease["requestedAt"])
+	if lease["leaseId"] == a.LeaseID && number(lease["generation"]) == int64(a.Generation) {
+		waiting := lease["status"] == "provisioning" || lease["status"] == "activating" || lease["status"] == "failed"
+		terminated := lease["operatorTerminateRequestedAt"] != nil && (lease["status"] == "returning" || lease["status"] == "parked")
+		if !waiting && !terminated || lease["targetGatewayId"] != root.GatewayID || lease["activeAt"] != nil {
+			return false, nil
+		}
+	} else {
+		receipts := map[string]map[string]any{}
+		for _, kind := range []string{"activated", "activation-failed", "returned"} {
+			receipt, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, kind)
+			if err != nil {
+				return false, err
+			}
+			receipts[kind] = receipt
+		}
+		receipt := receipts["activation-failed"]
+		if receipt == nil && receipts["returned"]["operatorTerminated"] == true {
+			receipt = receipts["returned"]
+		}
+		if receipts["activated"] != nil || receipt["gatewayId"] != root.GatewayID {
+			return false, nil
+		}
+		requested = number(receipt["requestedAt"])
+	}
+	if requested <= 0 {
+		return false, nil
+	}
+	moves, err := tx.Journal.ListOperationsForUID(ctx, owner.UID, "migrate-user", nil)
+	if err != nil {
+		return false, err
+	}
+	return !slices.ContainsFunc(moves, func(op platformstate.OperationRecord) bool {
+		return op.Input["toGatewayId"] == root.GatewayID && op.CutoverCommittedAt != nil && *op.CutoverCommittedAt >= requested
+	}), nil
+}
+
 func closingAccount(owner *platformstate.PlatformUserRecord) bool {
 	return owner != nil && owner.AccountLifecycle != nil && (owner.AccountLifecycle.Status == "deletion_scheduled" || owner.AccountLifecycle.Status == "erasing")
 }
@@ -272,7 +329,13 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 				return invalid("guest")
 			}
 		} else {
-			if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || (vmhealth.BootRecoveryBlocked(rt) && !closingOwnerPoweredOff(owner, rt) && (vmhealth.SuspendedCheckpointBlocked(rt) || !onlyParkOwner(rt, value(root.BuilderSlug)))) || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
+			healthy := !vmhealth.BootRecoveryBlocked(rt) || closingOwnerPoweredOff(owner, rt) || !vmhealth.SuspendedCheckpointBlocked(rt) && onlyParkOwner(rt, value(root.BuilderSlug))
+			if !healthy {
+				if healthy, err = recoveredBeforeServing(ctx, tx, root, rt, owner); err != nil {
+					return err
+				}
+			}
+			if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || !healthy || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
 				return invalid("guest")
 			}
 			absent := adminapi.ClosingWithoutComputer(owner, rt)

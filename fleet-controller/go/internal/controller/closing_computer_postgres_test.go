@@ -165,9 +165,8 @@ func newClosingFixtureAt(t *testing.T, at time.Time) *closingFixture {
 	return f
 }
 
-// neverLive replaces the serving computer with one whose first move was
-// cancelled after it booted. The owner is still on Shared.
-func (f *closingFixture) neverLive() {
+// onShared leaves the computer in place and serves its owner from Shared.
+func (f *closingFixture) onShared() {
 	ctx := f.t.Context()
 	f.check(f.db.Gateways.CreateRoot(ctx, closingRow{"gatewayId": f.shared, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
 	f.check(f.db.Transaction(ctx, platformstate.TransactionOptions{Label: "still-on-shared"}, func(tx *platformstate.Store) error {
@@ -175,6 +174,13 @@ func (f *closingFixture) neverLive() {
 		f.check(tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: f.shared, UID: f.uid, Slug: f.slug, Source: "onboarding", State: "serving", Epoch: 2, CreatedAt: 1, UpdatedAt: 1}))
 		return tx.Users.Patch(ctx, f.uid, closingRow{"gateway": closingRow{"gatewayId": f.shared, "gatewayAssignedAt": 1}}, nil)
 	}))
+}
+
+// neverLive replaces the serving computer with one whose first move was
+// cancelled after it booted. The owner is still on Shared.
+func (f *closingFixture) neverLive() {
+	ctx := f.t.Context()
+	f.onShared()
 	f.check(f.db.Journal.CreateOperation(ctx, closingRow{"id": "first-move", "kind": "migrate-user", "status": "failed", "error": "cancelled by an operator", "createdBy": "fixture", "createdAt": 1, "completedAt": 2, "steps": []any{}, "gatewayId": f.id, "inputUid": f.uid,
 		"input": closingRow{"uid": f.uid, "userSlug": f.slug, "fromGatewayId": f.shared, "toGatewayId": f.id, "source": "operator-isolated-gateway"}}))
 	f.patchRoot(closingRow{"liveRelease": platformstate.Clear})

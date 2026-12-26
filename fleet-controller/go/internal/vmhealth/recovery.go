@@ -3,6 +3,7 @@ package vmhealth
 import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 
+	"maps"
 	"regexp"
 	"strings"
 )
@@ -54,6 +55,38 @@ func baseBootRecoveryBlocked(r *platformstate.FleetRegistryRecord) bool {
 	default:
 		return true
 	}
+}
+
+// EarlierBootSampleBlocked is BootRecoveryBlocked for a guest that is off and
+// never reported after its last start: only the age of the sample is excused.
+// The sample can also be the frozen one of its last acknowledged checkpoint.
+func EarlierBootSampleBlocked(r *platformstate.FleetRegistryRecord) bool {
+	if r == nil || integer(r.VM, "startedAt") < 0 {
+		return true
+	}
+	earlier := *r
+	earlier.VM = maps.Clone(r.VM)
+	delete(earlier.VM, "startedAt")
+	if !BootRecoveryBlocked(&earlier) {
+		return false
+	}
+	at := acknowledgedCheckpoint(r)
+	if at == 0 || integer(r.VMBootRecovery, "observedAt") >= integer(r.VM, "startedAt") {
+		return true
+	}
+	earlier.VM["startedAt"] = at
+	return recoveryBlocked(&earlier, at)
+}
+
+// acknowledgedCheckpoint returns when the last checkpoint of this instance was
+// requested, or 0 if that checkpoint did not complete.
+func acknowledgedCheckpoint(r *platformstate.FleetRegistryRecord) int64 {
+	at := integer(r.VMHome, "checkpointAcknowledgedAt")
+	last, _ := r.VMHome["lastCheckpoint"].(map[string]any)
+	if at <= 0 || last["instanceId"] != r.VM["instanceId"] || integer(last, "completedAt") < at {
+		return 0
+	}
+	return at
 }
 
 func recoveryBlocked(r *platformstate.FleetRegistryRecord, heldAt int64) bool {
@@ -186,9 +219,8 @@ func idleCheckpointBlocked(r *platformstate.FleetRegistryRecord) bool {
 		r.VMHome["checkpointRequestedAt"] != nil || r.VMHome["parkRequestedAt"] != nil || r.VMHome["returnOperationId"] != nil {
 		return true
 	}
-	at := integer(r.VMHome, "checkpointAcknowledgedAt")
-	last, _ := r.VMHome["lastCheckpoint"].(map[string]any)
-	return at <= 0 || last["instanceId"] != r.VM["instanceId"] || integer(last, "completedAt") < at || recoveryBlocked(r, at)
+	at := acknowledgedCheckpoint(r)
+	return at == 0 || recoveryBlocked(r, at)
 }
 
 // ReturnCheckpointBlocked applies only after a native return cutover.
