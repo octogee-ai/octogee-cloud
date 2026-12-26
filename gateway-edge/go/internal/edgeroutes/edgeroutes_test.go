@@ -473,7 +473,8 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 	}
 
 	channels := snap.Channels.(map[string]any)
-	account := channels["channelAccounts"].(map[string]any)["mattermost"].([]any)[0].(map[string]any)
+	accounts := channels["channelAccounts"].(map[string]any)
+	account := accounts["mattermost"].([]any)[0].(map[string]any)
 	account["ingressUnavailable"] = true
 	if ChannelAgentReady(scope, snap) {
 		t.Fatal("unavailable connector reported ready")
@@ -503,6 +504,57 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 		if got := channelAgentReadyAt(scope, snap, tt.now); got != tt.want {
 			t.Errorf("connected=%v now=%d ready=%t", tt.connected, tt.now, got)
 		}
+	}
+	// A retained socket can prove liveness without authenticating again.
+	// The timestamp is when the acknowledged challenge was sent.
+	const now = 720000
+	for _, tt := range []struct {
+		login, activity any
+		want            bool
+	}{
+		{119999, json.Number("120000"), true},
+		{119999, 119999, false},
+		{119999, 735000, true},
+		{119999, 735001, false},
+		{119999, 120000.5, false},
+		{nil, 120001, false},
+		{0, 120001, false},
+		{119999.5, 120001, false},
+		{735001, 120001, false},
+		{120001, 735001, false},
+		{120001, json.Number("9007199254740992"), false},
+		{120001, 119999, true},
+		{120001, 120000.5, true},
+		{120001, "ignored", true},
+		{119999, "120001", false},
+	} {
+		account["lastConnectedAt"], account["lastTransportActivityAt"] = tt.login, tt.activity
+		if got := channelAgentReadyAt(scope, snap, now); got != tt.want {
+			t.Errorf("login=%v activity=%v ready=%t", tt.login, tt.activity, got)
+		}
+	}
+	account["lastConnectedAt"] = 119999
+	other := map[string]any{"accountId": "bob-coach", "running": true, "connected": true, "lifecycle": "ready", "lastConnectedAt": 119999, "lastTransportActivityAt": 120001}
+	accounts["mattermost"] = []any{other, account}
+	if channelAgentReadyAt(scope, snap, now) {
+		t.Fatal("borrowed transport proof from another account")
+	}
+	account["lastTransportActivityAt"] = 120001
+	if !channelAgentReadyAt(scope, snap, now) {
+		t.Fatal("current account's post-resume liveness was ignored")
+	}
+	other["accountId"] = "alice-coach"
+	if channelAgentReadyAt(scope, snap, now) {
+		t.Fatal("ambiguous account reported ready")
+	}
+	accounts["mattermost"] = []any{account}
+	for key, value := range map[string]any{"connected": false, "running": false, "ingressUnavailable": true, "lifecycle": "starting", "lastError": "disconnected"} {
+		previous := account[key]
+		account[key] = value
+		if channelAgentReadyAt(scope, snap, now) {
+			t.Errorf("transport activity overrode %s=%v", key, value)
+		}
+		account[key] = previous
 	}
 	// OpenClaw reports connected on WebSocket open, before authentication.
 	account["lastConnectedAt"] = json.Number("120001")
