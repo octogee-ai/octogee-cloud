@@ -431,14 +431,18 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	}
 
 	// ClaimSleepingCleanup transitions sleeping -> waking with cleanup owner,
-	// preserves last_state_change_at, atomically excludes concurrent BeginWake,
-	// and cannot be stolen by ClaimRecoveryWake.
+	// preserves last_state_change_at and existing wake_mode (e.g. cold_upgrade),
+	// atomically excludes concurrent BeginWake, and cannot be stolen by
+	// ClaimRecoveryWake.
 	prepClean, err := store.SleepState.BeginSleepPrep(ctx, "gw-sleep-1", "leader-a", 6900, 6950)
 	if err != nil {
 		t.Fatalf("BeginSleepPrep for cleanup test: %v", err)
 	}
-	if err := store.SleepState.CommitSleeping(ctx, "gw-sleep-1", prepClean, "", "", 1, nil, nil, 6910); err != nil {
+	if err := store.SleepState.CommitSleeping(ctx, "gw-sleep-1", prepClean, "ps-upg", "sha256:upg", 1, nil, nil, 6910); err != nil {
 		t.Fatalf("CommitSleeping for cleanup test: %v", err)
+	}
+	if err := store.SleepState.InvalidateSnapshot(ctx, "gw-sleep-1", WakeModeColdUpgrade, 6915); err != nil {
+		t.Fatalf("InvalidateSnapshot cold_upgrade before cleanup: %v", err)
 	}
 	cleanupEpoch, err := store.SleepState.ClaimSleepingCleanup(ctx, "gw-sleep-1", prepClean, TransitionOwnerCleanupScaleDown, 6920, 6990)
 	if err != nil || cleanupEpoch != prepClean+1 {
@@ -446,7 +450,7 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	}
 	cleanupRow, err := store.SleepState.Get(ctx, "gw-sleep-1")
 	if err != nil || cleanupRow == nil || cleanupRow.SleepState != SleepStateWaking ||
-		cleanupRow.LastStateChangeAt != 6910 ||
+		cleanupRow.LastStateChangeAt != 6915 || cleanupRow.WakeMode != WakeModeColdUpgrade ||
 		cleanupRow.TransitionOwner == nil || *cleanupRow.TransitionOwner != TransitionOwnerCleanupScaleDown {
 		t.Fatalf("unexpected cleanup row: %+v err=%v", cleanupRow, err)
 	}
@@ -456,8 +460,12 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if _, err := store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateWaking, cleanupEpoch, "leader-c", 6930, 6995); !errors.As(err, &fenceErr) {
 		t.Fatalf("ClaimRecoveryWake must not steal cleanup row, got %v", err)
 	}
-	if err := store.SleepState.AbortWake(ctx, "gw-sleep-1", cleanupEpoch, 6940, WakeModeColdBoot, "cleanup done"); err != nil {
+	if err := store.SleepState.AbortWake(ctx, "gw-sleep-1", cleanupEpoch, 6940, cleanupRow.WakeMode, "cleanup done"); err != nil {
 		t.Fatalf("AbortWake after cleanup: %v", err)
+	}
+	afterCleanup, err := store.SleepState.Get(ctx, "gw-sleep-1")
+	if err != nil || afterCleanup == nil || afterCleanup.SleepState != SleepStateSleeping || afterCleanup.WakeMode != WakeModeColdUpgrade {
+		t.Fatalf("after cleanup AbortWake = %+v err=%v, want sleeping cold_upgrade", afterCleanup, err)
 	}
 	backAwakeEpoch, err := store.SleepState.BeginWake(ctx, "gw-sleep-1", "leader-a", 6950, 6999)
 	if err != nil {

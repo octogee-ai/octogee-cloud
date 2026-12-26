@@ -768,6 +768,7 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 	t.Run("preserves ready snapshot on 404 concurrent Deployment deletion", func(t *testing.T) {
 		var mu sync.Mutex
 		var deleted []string
+		patchReached := false
 		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -793,6 +794,7 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 					"status": map[string]any{"ready": true},
 				})
 			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-404":
+				patchReached = true
 				w.WriteHeader(http.StatusNotFound)
 			case r.Method == http.MethodDelete:
 				deleted = append(deleted, r.URL.Path)
@@ -811,11 +813,14 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 		_, err = drv.Freeze(context.Background(), GatewaySleepTarget{
 			GatewayID: "gw-404", Namespace: "prod", PodName: "octogee-gateway-gw-404-abc", PodUID: "uid-404", SleepEpoch: 12,
 		})
-		if err == nil {
-			t.Fatal("expected Freeze to fail on 404 concurrent deployment deletion")
+		if err == nil || !kube.IsNotFoundError(err) {
+			t.Fatalf("Freeze err = %v, want Kubernetes 404 NotFound error from scale PATCH", err)
 		}
 		mu.Lock()
 		defer mu.Unlock()
+		if !patchReached {
+			t.Fatal("expected Freeze to reach Deployment scale PATCH before failing with 404")
+		}
 		if len(deleted) != 0 {
 			t.Fatalf("expected snapshot preserved on 404 concurrent deployment deletion, but deleted %v", deleted)
 		}
@@ -888,6 +893,7 @@ func TestInspectGatewayWorkloadAndScaleToZero(t *testing.T) {
 	podRunning := true
 	podReady := true
 	scalePatches := 0
+	postPatchPodPolls := 0
 
 	k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -903,16 +909,36 @@ func TestInspectGatewayWorkloadAndScaleToZero(t *testing.T) {
 				"spec":     map[string]any{"replicas": replicas},
 			})
 		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-insp":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode scale patch: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			spec, _ := body["spec"].(map[string]any)
+			rep, ok := spec["replicas"].(float64)
+			if !ok || int(rep) != 0 {
+				t.Errorf("unexpected scale PATCH payload: %v, want spec.replicas=0", body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			scalePatches++
 			if !depExists {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
 			replicas = 0
-			podRunning = false
-			podReady = false
+			// Keep pod active for the first post-PATCH pod list poll so the test
+			// proves ScaleGatewayToZero polls until zero running pods remain.
 			writeJSONResp(w, http.StatusOK, map[string]any{})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+			if replicas == 0 && podRunning {
+				postPatchPodPolls++
+				if postPatchPodPolls >= 2 {
+					podRunning = false
+					podReady = false
+				}
+			}
 			if !podRunning {
 				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
 				return
@@ -950,9 +976,15 @@ func TestInspectGatewayWorkloadAndScaleToZero(t *testing.T) {
 		t.Fatalf("unexpected running status: %+v", st)
 	}
 
-	// 2. ScaleGatewayToZero scales Deployment to 0 and confirms zero active pods.
+	// 2. ScaleGatewayToZero patches replicas=0 and polls until zero active pods remain.
 	if err := ScaleGatewayToZero(context.Background(), client, "prod", "gw-insp", 2*time.Millisecond); err != nil {
 		t.Fatalf("ScaleGatewayToZero: %v", err)
+	}
+	mu.Lock()
+	gotPostPatchPolls := postPatchPodPolls
+	mu.Unlock()
+	if gotPostPatchPolls < 2 {
+		t.Fatalf("postPatchPodPolls = %d, want >= 2 (must poll until terminating pod exits)", gotPostPatchPolls)
 	}
 	st, err = InspectGatewayWorkload(context.Background(), client, "prod", "gw-insp", 3001)
 	if err != nil {
@@ -974,26 +1006,31 @@ func TestInspectGatewayWorkloadAndScaleToZero(t *testing.T) {
 		t.Fatalf("missing deployment status = (%+v, %v), want DeploymentExists=false IsFullyStopped=true", st, err)
 	}
 
-	// 3b. Concurrent scale-up between first Deployment GET (replicas=0) and Pod
-	// LIST (empty) is caught by the recheck GET so IsFullyStopped() is false.
+	// 3b. Concurrent scale-up occurring during/after Pod LIST (empty) is caught
+	// by the post-LIST Deployment recheck GET so IsFullyStopped() is false.
 	t.Run("recheck Deployment catches concurrent scale-up after initial replicas=0", func(t *testing.T) {
 		var rMu sync.Mutex
 		depGets := 0
+		simReplicas := 0
+		podListed := false
+		getAfterPodList := false
 		raceHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rMu.Lock()
 			defer rMu.Unlock()
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-race-up":
 				depGets++
-				rep := 0
-				if depGets >= 2 {
-					rep = 1
+				if podListed {
+					getAfterPodList = true
 				}
 				writeJSONResp(w, http.StatusOK, map[string]any{
 					"metadata": map[string]any{"name": "octogee-gateway-gw-race-up"},
-					"spec":     map[string]any{"replicas": rep},
+					"spec":     map[string]any{"replicas": simReplicas},
 				})
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+				// Concurrent scale-up happens as Pod LIST runs (before the new pod appears).
+				podListed = true
+				simReplicas = 1
 				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
 			default:
 				w.WriteHeader(http.StatusNotFound)
@@ -1004,8 +1041,9 @@ func TestInspectGatewayWorkloadAndScaleToZero(t *testing.T) {
 		if err != nil {
 			t.Fatalf("InspectGatewayWorkload: %v", err)
 		}
-		if raceSt.IsFullyStopped() || !raceSt.DeploymentExists || raceSt.Replicas != 1 || depGets != 2 {
-			t.Fatalf("concurrent scale-up status = %+v depGets=%d, want Replicas=1 IsFullyStopped=false depGets=2", raceSt, depGets)
+		if raceSt.IsFullyStopped() || !raceSt.DeploymentExists || raceSt.Replicas != 1 || depGets != 2 || !podListed || !getAfterPodList {
+			t.Fatalf("concurrent scale-up status = %+v depGets=%d podListed=%v getAfterPodList=%v, want Replicas=1 IsFullyStopped=false depGets=2 after pod list",
+				raceSt, depGets, podListed, getAfterPodList)
 		}
 	})
 

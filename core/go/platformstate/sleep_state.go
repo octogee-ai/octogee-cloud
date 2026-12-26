@@ -613,11 +613,12 @@ func (r *SleepStateRepo) ClaimRecoveryWake(ctx context.Context, gatewayID, expec
 
 // ClaimSleepingCleanup atomically transitions a sleeping gateway at
 // expectedSleepingEpoch into waking with transition_owner set to owner
-// (typically TransitionOwnerCleanupScaleDown) while preserving
-// last_state_change_at. Leaving the sleeping state excludes concurrent
-// BeginWake calls while ScaleGatewayToZero runs, and carrying the cleanup
-// owner lets expired-waking reapers resume scale-to-zero after a crash without
-// ever calling PostWake or CommitAwake.
+// (typically TransitionOwnerCleanupScaleDown) while preserving both
+// last_state_change_at and the row's existing wake_mode (e.g. cold_upgrade).
+// Leaving the sleeping state excludes concurrent BeginWake calls while
+// ScaleGatewayToZero runs, and carrying the cleanup owner lets expired-waking
+// reapers resume scale-to-zero after a crash without ever calling PostWake or
+// CommitAwake.
 func (r *SleepStateRepo) ClaimSleepingCleanup(ctx context.Context, gatewayID string, expectedSleepingEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error) {
 	key := sleepStateKey(gatewayID)
 	if strings.TrimSpace(gatewayID) == "" {
@@ -643,7 +644,7 @@ func (r *SleepStateRepo) ClaimSleepingCleanup(ctx context.Context, gatewayID str
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_state = 'waking',
 			     sleep_epoch = sleep_epoch + 1,
-			     wake_mode = 'cold_boot',
+			     wake_mode = COALESCE(NULLIF(wake_mode, ''), 'cold_boot'),
 			     transition_owner = $3::text,
 			     transition_started_at = $4::bigint,
 			     transition_deadline_at = $5::bigint,
