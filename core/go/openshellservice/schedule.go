@@ -75,6 +75,7 @@ func (a UsageArchive) ReconcileDays(ctx context.Context, tenant, builder string,
 	}
 	ctx, cancel := context.WithTimeout(ctx, 130*time.Second)
 	defer cancel()
+	sent := time.Now().UTC()
 	err := a.scheduledWriter(ctx, func(ctx context.Context, tx pgx.Tx, now time.Time) error {
 		through := min(now.UnixMilli(), time.Now().UnixMilli()) / dayMS * dayMS
 		result = ReconciliationStatus{RanAt: now, ThroughMS: through, LookbackDays: days}
@@ -95,7 +96,7 @@ func (a UsageArchive) ReconcileDays(ctx context.Context, tenant, builder string,
 		tag, err := tx.Exec(ctx, `INSERT INTO openshell_test.usage_runs AS r
  (tenant,builder,through_ms,lookback_days,ran_at,pending_days,max_revision,revision_count)
  VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(tenant,builder)
- DO UPDATE SET through_ms=excluded.through_ms,lookback_days=excluded.lookback_days,
+ DO UPDATE SET invalidated=false,through_ms=excluded.through_ms,lookback_days=excluded.lookback_days,
  ran_at=excluded.ran_at,pending_days=excluded.pending_days,max_revision=excluded.max_revision,revision_count=excluded.revision_count
  WHERE r.through_ms<=excluded.through_ms AND r.ran_at<=excluded.ran_at`, tenant, builder, through, days, now, result.PendingDays, result.MaxRevision, revisions)
 		if err != nil {
@@ -108,6 +109,11 @@ func (a UsageArchive) ReconcileDays(ctx context.Context, tenant, builder string,
 	})
 	if err != nil {
 		return ReconciliationStatus{}, err
+	}
+	// Commit may have crossed UTC midnight. Keep the dated receipt and
+	// report the missing newly closed day even on a successful write.
+	if !result.current(sent, result.RanAt, time.Now().UTC()) {
+		result.State = "stale"
 	}
 	return result, nil
 }
@@ -123,7 +129,7 @@ func (a UsageArchive) Monitor(ctx context.Context, tenant, builder string, days 
 	var now time.Time
 	sent := time.Now().UTC()
 	err := a.DB.QueryRow(ctx, `SELECT through_ms,lookback_days,ran_at,pending_days,max_revision,
- statement_timestamp(), (SELECT count(DISTINCT d.day_ms)<>r.lookback_days
+ statement_timestamp(), r.invalidated OR (SELECT count(DISTINCT d.day_ms)<>r.lookback_days
  OR count(*)<>r.revision_count OR coalesce(bool_or(d.as_of>r.ran_at),false)
  FROM openshell_test.usage_days d WHERE d.tenant=r.tenant AND d.builder=r.builder
  AND d.day_ms>=r.through_ms-r.lookback_days::bigint*86400000 AND d.day_ms<r.through_ms)

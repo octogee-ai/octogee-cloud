@@ -47,6 +47,18 @@ func TestUsageArchiveCorrections(t *testing.T) {
 	if err != nil || first.Pending != 1 || first.BuilderMS != 0 || first.AllocatedMS != 20000 || first.Revision != 1 {
 		t.Fatal("open session", first, err)
 	}
+	// Upgrade from the manual-only ledger. Unknown fingerprints cannot
+	// be inferred from a replacement bundle. Re-index matching evidence
+	// without consuming a revision or modifying the historical receipt.
+	s.mustExec(t, ctx, "ALTER TABLE openshell_test.usage_days DROP COLUMN witness_index")
+	requireOK(t, a.Install(ctx))
+	if _, err := a.Refresh(ctx, q, 1, sign(1)); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("unproven upgrade", err)
+	}
+	reindexed, err := a.Refresh(ctx, q, 1, sign(0))
+	if err != nil || reindexed.Revision != 1 || !reindexed.AsOf.Equal(first.AsOf) {
+		t.Fatal("upgrade spent a revision", reindexed, err)
+	}
 	requireOK(t, s.Collect(ctx, "node", events[1:]))
 	bad := sign(0)
 	bad[0].Sample.UTCMS++

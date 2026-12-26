@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -200,4 +201,138 @@ func TestMonitorResponseDelay(t *testing.T) {
 	if status, err := monitor.Monitor(ctx, q.TenantID, q.BuilderID, 1); err != nil || status.State != "stale" {
 		t.Fatal("accepted clock ahead of response", status, err)
 	}
+}
+
+func TestScheduledWithdrawalAcrossDays(t *testing.T) {
+	ctx := t.Context()
+	s, q, events := journal(t)
+	today := time.Now().UTC().Truncate(24 * time.Hour).UnixMilli()
+	q.FromMS, q.ToMS = today-2*dayMS, today-dayMS
+	p := pool.Placement{PlacementID: "lease", Epoch: 3, TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: "node", WorkspaceID: "uid", ReservedAt: time.UnixMilli(q.FromMS - 1000), ConfirmedAt: time.UnixMilli(q.FromMS - 1000), ExpiresAt: time.UnixMilli(today)}
+	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p)
+	for i := range events {
+		events[i].UnixMS = q.ToMS - 20500 + events[i].MonotonicMS
+	}
+	requireOK(t, s.Collect(ctx, "node", events))
+	pub, priv, err := ed25519.GenerateKey(nil)
+	requireOK(t, err)
+	a := UsageArchive{DB: s.db, Authority: pub}
+	requireOK(t, a.Install(ctx))
+	var samples []ClockProof
+	for _, e := range events {
+		c := ClockSample{WorkerID: e.WorkerID, BootID: e.BootID, MonotonicMS: e.MonotonicMS, UTCMS: e.UnixMS}
+		b, err := json.Marshal(c)
+		requireOK(t, err)
+		samples = append(samples, ClockProof{Sample: c, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), b...))})
+	}
+	refresh := func(r int, proofs []ClockProof) {
+		t.Helper()
+		_, err := a.Refresh(ctx, q, r, proofs)
+		requireOK(t, err)
+	}
+	delay := func() error { _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, samples); return err }
+	refresh(0, samples)
+	refresh(1, samples[:1])
+	if err := delay(); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("withdrawn proof reused on first capture of next day", err)
+	}
+	if h, err := a.Monitor(ctx, q.TenantID, q.BuilderID, 1); err != nil || h.State != "missing" {
+		t.Fatal("rejected bundle advanced marker", h, err)
+	}
+	next := q
+	next.FromMS, next.ToMS = q.ToMS, today
+	if _, err := a.Read(ctx, next, false); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("partial day", err)
+	}
+	refresh(2, samples)
+	requireOK(t, delay())
+	refresh(3, samples[:1])
+	if h, err := a.Monitor(ctx, q.TenantID, q.BuilderID, 1); err != nil || h.State != "stale" {
+		t.Fatal("withdrawal outside window remained healthy", h, err)
+	}
+	if err := delay(); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("withdrawn proof reused on existing day", err)
+	}
+	// Independent days can both withdraw the same observation. Reapprove
+	// only one. Expiring the earlier day releases the remaining block.
+	latest := q
+	q.FromMS, q.ToMS = today-45*dayMS, today-44*dayMS
+	refresh(0, samples)
+	refresh(1, samples[:1])
+	q = latest
+	refresh(4, samples)
+	if err := delay(); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("approval cleared a different day's withdrawal", err)
+	}
+	pruned, err := a.Prune(ctx, q.TenantID, q.BuilderID, 30, 0)
+	requireOK(t, err)
+	status, err := json.Marshal(pruned)
+	requireOK(t, err)
+	var counters map[string]int64
+	requireOK(t, json.Unmarshal(status, &counters))
+	if counters["withdrawalsPruned"] != 1 {
+		t.Fatal("orphaned withdrawal", pruned)
+	}
+	requireOK(t, delay())
+}
+
+func TestScheduledClockAgreement(t *testing.T) {
+	ctx := t.Context()
+	s, q, _ := journal(t)
+	db := shiftedClock(t, s, time.Now())
+	db.mustExec(t, ctx, `CREATE FUNCTION openshell_test.statement_timestamp() RETURNS timestamptz LANGUAGE SQL STABLE
+ AS $$ SELECT pg_catalog.statement_timestamp()+interval '1 day' $$`)
+	pub, _, err := ed25519.GenerateKey(nil)
+	requireOK(t, err)
+	a := UsageArchive{DB: db.db, Authority: pub}
+	requireOK(t, a.Install(ctx))
+	if _, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, nil); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("published future timestamp", err)
+	}
+	a.DB = s.db
+	if h, err := a.Monitor(ctx, q.TenantID, q.BuilderID, 1); err != nil || h.State != "missing" {
+		t.Fatal("published marker", h, err)
+	}
+	h, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, nil)
+	if err != nil || h.MaxRevision != 1 {
+		t.Fatal("future timestamp poisoned next run", h, err)
+	}
+}
+
+type delayedCommit struct{}
+
+func (delayedCommit) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return ctx
+}
+func (delayedCommit) TraceQueryEnd(_ context.Context, _ *pgx.Conn, d pgx.TraceQueryEndData) {
+	if d.CommandTag.String() == "COMMIT" {
+		time.Sleep(2 * time.Second)
+	}
+}
+func TestScheduledMidnightCommit(t *testing.T) {
+	s, q, _ := journal(t)
+	s.mustExec(t, t.Context(), `CREATE FUNCTION openshell_test.statement_timestamp() RETURNS timestamptz LANGUAGE SQL STABLE
+ AS $$ SELECT timestamptz '2000-01-01 23:59:59+00' $$`)
+	pub, _, err := ed25519.GenerateKey(nil)
+	requireOK(t, err)
+	requireOK(t, (UsageArchive{DB: s.db}).Install(t.Context()))
+	cfg := s.db.Config()
+	cfg.ConnConfig.Tracer = delayedCommit{}
+	cfg.ConnConfig.RuntimeParams["search_path"] = "openshell_test, pg_catalog"
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(24*time.Hour - time.Second)
+		ctx := t.Context()
+		db, err := pgxpool.NewWithConfig(ctx, cfg)
+		requireOK(t, err)
+		defer db.Close()
+		a := UsageArchive{DB: db, Authority: pub}
+		h, err := a.ReconcileDays(ctx, q.TenantID, q.BuilderID, 1, nil)
+		requireOK(t, err)
+		if time.Now().UTC().Day() != 2 {
+			t.Fatal("did not cross the cutoff")
+		}
+		if h.State != "stale" {
+			t.Fatal("expired window reported healthy after commit", h)
+		}
+	})
 }

@@ -45,12 +45,19 @@ func (a UsageArchive) Install(ctx context.Context) error {
    PRIMARY KEY(tenant,builder,day_ms,revision)
  );
  ALTER TABLE openshell_test.usage_days ADD COLUMN IF NOT EXISTS witness_index bytea;
+ CREATE TABLE IF NOT EXISTS openshell_test.usage_withdrawals (
+   tenant text NOT NULL, builder text NOT NULL, day_ms bigint NOT NULL,
+   fingerprint bytea NOT NULL CHECK(octet_length(fingerprint)=32),
+   PRIMARY KEY(tenant,builder,fingerprint,day_ms)
+ );
+ CREATE INDEX IF NOT EXISTS os_withdrawal_floor ON openshell_test.usage_withdrawals(tenant,builder,day_ms);
  CREATE TABLE IF NOT EXISTS openshell_test.usage_runs (
    tenant text NOT NULL, builder text NOT NULL, through_ms bigint NOT NULL,
    lookback_days integer NOT NULL CHECK(lookback_days BETWEEN 1 AND 3),
    ran_at timestamptz NOT NULL, pending_days integer NOT NULL,
    max_revision integer NOT NULL, revision_count integer NOT NULL, PRIMARY KEY(tenant,builder)
  );
+ ALTER TABLE openshell_test.usage_runs ADD COLUMN IF NOT EXISTS invalidated boolean NOT NULL DEFAULT false;
  CREATE TABLE IF NOT EXISTS openshell_test.usage_retention (
    tenant text NOT NULL, builder text NOT NULL, floor_ms bigint NOT NULL,
    PRIMARY KEY(tenant,builder)
@@ -211,49 +218,74 @@ func (d verifiedDay) extends(previous []byte, old DailyTotals) bool {
 	return false
 }
 
-// A withdrawn sample is still correctly signed. Check only additions
-// against the previous revisions in this owner/day snapshot. At most 63
-// earlier indexes are streamed, each bounded by MaxClockProofs.
-func (d verifiedDay) checkWithdrawals(ctx context.Context, tx pgx.Tx, latest DailyUsage, previous []byte) error {
-	if latest.Revision == 1 {
+// A withdrawn signature still verifies. A withdrawal applies to every
+// scheduled day for this owner, including days with no previous revision.
+// Use bounded exact fingerprint probes. The retention floor applies even
+// when a physical cleanup batch has yet to reach the withdrawing day.
+func (d verifiedDay) checkWithdrawals(ctx context.Context, tx pgx.Tx, q usage.Query) error {
+	if len(d.witnesses) == 0 {
 		return nil
 	}
-	added := make(map[[sha256.Size]byte]bool)
-	for hash := range slices.Chunk(d.witnesses, sha256.Size) {
-		added[[sha256.Size]byte(hash)] = true
-	}
-	for hash := range slices.Chunk(previous, sha256.Size) {
-		delete(added, [sha256.Size]byte(hash))
-	}
-	rows, err := tx.Query(ctx, `SELECT witness_index,summary->>'witnessDigest' FROM openshell_test.usage_days
- WHERE tenant=$1 AND builder=$2 AND day_ms=$3 AND revision<$4`, latest.TenantID, latest.BuilderID, latest.FromMS, latest.Revision)
+	hashes := slices.Collect(slices.Chunk(d.witnesses, sha256.Size))
+	var blocked bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(
+ SELECT FROM openshell_test.usage_withdrawals WHERE tenant=$1 AND builder=$2
+ AND fingerprint=ANY($3::bytea[]) AND day_ms>=coalesce((
+ SELECT floor_ms FROM openshell_test.usage_retention WHERE tenant=$1 AND builder=$2),0))`, q.TenantID, q.BuilderID, hashes).Scan(&blocked)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	if blocked {
+		return pool.ErrConflict
+	}
+	return nil
+}
+
+// Only a manual replacement can remove or restore a fingerprint on its
+// own day. Reinstating it never clears another day's independent decision.
+func (d verifiedDay) updateWithdrawals(ctx context.Context, tx pgx.Tx, latest DailyUsage, previous []byte) error {
+	if len(previous)%sha256.Size != 0 || len(previous) > MaxClockProofs*sha256.Size {
+		return pool.ErrConflict
+	}
 	empty := sha256.Sum256(nil)
-	count := 0
-	for rows.Next() {
-		var index []byte
-		var digest string
-		if err := rows.Scan(&index, &digest); err != nil {
-			return err
-		}
-		if len(index)%sha256.Size != 0 || len(index) > sha256.Size*MaxClockProofs || len(index) == 0 && digest != hex.EncodeToString(empty[:]) {
+	if len(previous) == 0 && latest.WitnessDigest != hex.EncodeToString(empty[:]) {
+		// Pre-index snapshots can only be hydrated by the original proofs.
+		// Preserve the signed digest, revision and original capture time.
+		if d.WitnessDigest != latest.WitnessDigest || len(d.witnesses) == 0 {
 			return pool.ErrConflict
 		}
-		for hash := range slices.Chunk(index, sha256.Size) {
-			if added[[sha256.Size]byte(hash)] {
-				return pool.ErrConflict
-			}
-		}
-		count++
-	}
-	if err := rows.Err(); err != nil {
+		_, err := tx.Exec(ctx, `UPDATE openshell_test.usage_days SET witness_index=$5
+ WHERE tenant=$1 AND builder=$2 AND day_ms=$3 AND revision=$4`, latest.TenantID, latest.BuilderID, latest.FromMS, latest.Revision, d.witnesses)
 		return err
 	}
-	if count != latest.Revision-1 {
-		return pool.ErrConflict
+	if d.WitnessDigest == latest.WitnessDigest {
+		return nil
+	}
+	present := make(map[[sha256.Size]byte]bool)
+	for h := range slices.Chunk(d.witnesses, sha256.Size) {
+		present[[sha256.Size]byte(h)] = true
+	}
+	var removed [][]byte
+	for h := range slices.Chunk(previous, sha256.Size) {
+		if !present[[sha256.Size]byte(h)] {
+			removed = append(removed, h)
+		}
+	}
+	if len(removed) > 0 {
+		if _, err := tx.Exec(ctx, `INSERT INTO openshell_test.usage_withdrawals(tenant,builder,day_ms,fingerprint)
+ SELECT $1,$2,$3,unnest($4::bytea[]) ON CONFLICT DO NOTHING`, latest.TenantID, latest.BuilderID, latest.FromMS, removed); err != nil {
+			return err
+		}
+		// A correction outside the monitored window can invalidate its
+		// supporting evidence. Keep the last-run receipt visibly stale.
+		if _, err := tx.Exec(ctx, `UPDATE openshell_test.usage_runs SET invalidated=true WHERE tenant=$1 AND builder=$2`, latest.TenantID, latest.BuilderID); err != nil {
+			return err
+		}
+	}
+	if len(present) > 0 {
+		_, err := tx.Exec(ctx, `DELETE FROM openshell_test.usage_withdrawals
+ WHERE tenant=$1 AND builder=$2 AND day_ms=$3 AND fingerprint=ANY($4::bytea[])`, latest.TenantID, latest.BuilderID, latest.FromMS, slices.Collect(slices.Chunk(d.witnesses, sha256.Size)))
+		return err
 	}
 	return nil
 }
@@ -376,13 +408,15 @@ func (a UsageArchive) refreshDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 		if totals.UnverifiedBoots > 0 {
 			return pool.ErrConflict
 		}
-		if out.Revision > 0 && totals.WitnessDigest != out.WitnessDigest {
-			if !day.extends(previous, out.DailyTotals) {
-				return pool.ErrConflict
-			}
-			if err := day.checkWithdrawals(ctx, tx, *out, previous); err != nil {
-				return err
-			}
+		if out.Revision > 0 && totals.WitnessDigest != out.WitnessDigest && !day.extends(previous, out.DailyTotals) {
+			return pool.ErrConflict
+		}
+		if err := day.checkWithdrawals(ctx, tx, q); err != nil {
+			return err
+		}
+	} else if out.Revision > 0 {
+		if err := day.updateWithdrawals(ctx, tx, *out, previous); err != nil {
+			return err
 		}
 	}
 	if out.Revision > 0 && totals == out.DailyTotals {
@@ -446,10 +480,11 @@ func (a UsageArchive) Read(ctx context.Context, q usage.Query, history bool) ([]
 // RetentionState represents the last accepted policy. Generation zero
 // means no previous request. Migrated floors have an unknown KeepDays.
 type RetentionState struct {
-	Generation int64 `json:"generation"`
-	FloorMS    int64 `json:"floorMs"`
-	KeepDays   int   `json:"keepDays,omitempty"`
-	DaysPruned int64 `json:"daysPruned"`
+	Generation        int64 `json:"generation"`
+	FloorMS           int64 `json:"floorMs"`
+	KeepDays          int   `json:"keepDays,omitempty"`
+	DaysPruned        int64 `json:"daysPruned"`
+	WithdrawalsPruned int64 `json:"withdrawalsPruned"`
 }
 
 func validOwner(tenant, builder string) bool {
@@ -489,6 +524,13 @@ func (a UsageArchive) Prune(ctx context.Context, tenant, builder string, keepDay
 		if err != nil {
 			return err
 		}
+		tag, err := tx.Exec(ctx, `DELETE FROM openshell_test.usage_withdrawals WHERE ctid IN (
+ SELECT ctid FROM openshell_test.usage_withdrawals
+ WHERE tenant=$1 AND builder=$2 AND day_ms<$3 ORDER BY day_ms LIMIT 8192)`, tenant, builder, result.FloorMS)
+		if err != nil {
+			return err
+		}
+		result.WithdrawalsPruned = tag.RowsAffected()
 		return tx.QueryRow(ctx, `WITH expired AS (
    SELECT day_ms FROM openshell_test.usage_days WHERE tenant=$1 AND builder=$2 AND day_ms<$3 AND revision=1 ORDER BY day_ms LIMIT 128
   ), deleted AS (
