@@ -145,12 +145,12 @@ describe("upstream runtime security primitives", () => {
       expect(vap!.metadata.annotations).toMatchObject({ "helm.sh/resource-policy": "keep" });
       expect(vap!.spec.failurePolicy).toBe("Fail");
       expect(vap!.spec.matchConstraints.resourceRules).toEqual([
-        { apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE", "UPDATE"], resources: ["pods"] },
+        { apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE", "UPDATE"], resources: ["pods", "pods/ephemeralcontainers"] },
       ]);
       const vapExpressions = (vap!.spec.validations as Array<{ expression: string }>).map((v) => v.expression);
       expect(vapExpressions.some((e) => e.includes("object.spec.securityContext.runAsNonRoot == true"))).toBe(true);
       expect(vapExpressions.some((e) => e.includes("object.spec.containers.all") && e.includes("NET_BIND_SERVICE"))).toBe(true);
-      expect(vapExpressions.some((e) => e.includes("c.name == 'fix-perms'") && e.includes("['CHOWN', 'FOWNER', 'SETUID', 'SETGID']"))).toBe(true);
+      expect(vapExpressions.some((e) => e.includes("c.name == 'fix-perms' && !has(c.restartPolicy)") && e.includes("['CHOWN', 'FOWNER', 'SETUID', 'SETGID']"))).toBe(true);
 
       const vapBinding = findParsed(docs, "ValidatingAdmissionPolicyBinding", "octogee-gateway-namespace-psa-octogee-local");
       expect(vapBinding).toBeDefined();

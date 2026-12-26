@@ -176,7 +176,27 @@ async function main() {
     );
   }
 
+  const resourceExists = (kind, name, namespace) =>
+    run(
+      "kubectl",
+      [...kubectlBase, "get", kind, name, ...(namespace ? ["-n", namespace] : []), "--ignore-not-found", "-o", "name"],
+    ).stdout.trim().length > 0;
+
+  const preexisting = {
+    namespace: resourceExists("namespace", GATEWAY_NS),
+    policy: resourceExists("validatingadmissionpolicy", POLICY_NAME),
+    binding: resourceExists("validatingadmissionpolicybinding", POLICY_NAME),
+  };
+  if (preexisting.namespace || preexisting.policy || preexisting.binding) {
+    throw new Error(
+      `Refusing to overwrite pre-existing isolated gateway admission resources: ${JSON.stringify(preexisting)}`,
+    );
+  }
+
+  let createdResources = false;
+  let ephemeralTestPodCreated = false;
   try {
+    createdResources = true;
     run("kubectl", [...kubectlBase, "apply", "-f", "-"], {
       input: JSON.stringify({ apiVersion: "v1", kind: "List", items: admissionDocs }),
     });
@@ -205,6 +225,10 @@ async function main() {
       name: "rogue-init",
     });
 
+    const sidecarFixPermsPod = structuredClone(sharedPod);
+    sidecarFixPermsPod.metadata.name = "psa-deny-fix-perms-sidecar";
+    sidecarFixPermsPod.spec.initContainers[0].restartPolicy = "Always";
+
     const sysAdminFixPermsPod = structuredClone(sharedPod);
     sysAdminFixPermsPod.metadata.name = "psa-deny-fix-perms-sys-admin";
     sysAdminFixPermsPod.spec.initContainers[0].securityContext.capabilities.add.push("SYS_ADMIN");
@@ -213,32 +237,127 @@ async function main() {
     hostPathPod.metadata.name = "psa-deny-hostpath";
     hostPathPod.spec.volumes.push({ name: "host-escape", hostPath: { path: "/etc" } });
 
-    for (const denied of [rootGatewayPod, rogueInitPod, sysAdminFixPermsPod, hostPathPod]) {
-      const res = dryRunPod(kubectlBase, denied);
+    const deniedCases = [
+      { pod: rootGatewayPod, expected: /gateway namespace containers must satisfy Restricted Pod Security Standard/i },
+      { pod: rogueInitPod, expected: /gateway namespace initContainers must satisfy Restricted PSA/i },
+      { pod: sidecarFixPermsPod, expected: /gateway namespace initContainers must satisfy Restricted PSA/i },
+      { pod: sysAdminFixPermsPod, expected: /gateway namespace initContainers must satisfy Restricted PSA|violates PodSecurity/i },
+      { pod: hostPathPod, expected: /gateway namespace pods may only use Restricted Pod Security Standard volume types|violates PodSecurity/i },
+    ];
+
+    for (const { pod, expected } of deniedCases) {
+      const res = dryRunPod(kubectlBase, pod);
       if (res.status === 0) {
-        throw new Error(`Expected adversarial pod ${denied.metadata.name} to be denied in ${GATEWAY_NS}`);
+        throw new Error(`Expected adversarial pod ${pod.metadata.name} to be denied in ${GATEWAY_NS}`);
+      }
+      if (!expected.test(res.stderr)) {
+        throw new Error(
+          `Adversarial pod ${pod.metadata.name} failed for an unexpected reason (expected ${expected}):\n${res.stderr}`,
+        );
       }
     }
 
+    // Verify pods/ephemeralcontainers subresource is also enforced by the ValidatingAdmissionPolicy.
+    const probePod = {
+      apiVersion: "v1",
+      kind: "Pod",
+      metadata: { name: "psa-ephemeral-probe", namespace: GATEWAY_NS },
+      spec: {
+        serviceAccountName: "octogee-gateway",
+        automountServiceAccountToken: false,
+        restartPolicy: "Never",
+        securityContext: {
+          runAsNonRoot: true,
+          runAsUser: 1000,
+          runAsGroup: 1000,
+          seccompProfile: { type: "RuntimeDefault" },
+        },
+        containers: [
+          {
+            name: "pause",
+            image: "registry.k8s.io/pause:3.10",
+            securityContext: {
+              allowPrivilegeEscalation: false,
+              readOnlyRootFilesystem: true,
+              capabilities: { drop: ["ALL"] },
+            },
+          },
+        ],
+      },
+    };
+    run("kubectl", [...kubectlBase, "create", "-f", "-"], { input: JSON.stringify(probePod) });
+    ephemeralTestPodCreated = true;
+
+    const badEphemeralPatch = {
+      spec: {
+        ephemeralContainers: [
+          {
+            name: "root-debug",
+            image: "registry.k8s.io/pause:3.10",
+            securityContext: {
+              runAsUser: 0,
+              runAsNonRoot: false,
+              allowPrivilegeEscalation: false,
+              capabilities: { drop: ["ALL"] },
+            },
+          },
+        ],
+      },
+    };
+    const ephemRes = run(
+      "kubectl",
+      [
+        ...kubectlBase,
+        "patch",
+        "pod",
+        "psa-ephemeral-probe",
+        "-n",
+        GATEWAY_NS,
+        "--subresource=ephemeralcontainers",
+        "--dry-run=server",
+        "--type=strategic",
+        "-p",
+        JSON.stringify(badEphemeralPatch),
+      ],
+      { allowFailure: true },
+    );
+    if (ephemRes.status === 0) {
+      throw new Error("Expected noncompliant ephemeral container on pods/ephemeralcontainers to be denied");
+    }
+    if (!/gateway namespace ephemeral containers must satisfy Restricted Pod Security Standard/i.test(ephemRes.stderr)) {
+      throw new Error(
+        `Noncompliant ephemeral container failed for an unexpected reason:\n${ephemRes.stderr}`,
+      );
+    }
+
     console.log(
-      `Verified ${GATEWAY_NS} baseline PSA + ${POLICY_NAME}: admitted shared/isolated gateway pods and denied 4 adversarial pods`,
+      `Verified ${GATEWAY_NS} baseline PSA + ${POLICY_NAME}: admitted shared/isolated gateway pods and denied 5 adversarial pods + noncompliant pods/ephemeralcontainers`,
     );
   } finally {
-    run(
-      "kubectl",
-      [...kubectlBase, "delete", "validatingadmissionpolicybinding", POLICY_NAME, "--ignore-not-found"],
-      { allowFailure: true },
-    );
-    run(
-      "kubectl",
-      [...kubectlBase, "delete", "validatingadmissionpolicy", POLICY_NAME, "--ignore-not-found"],
-      { allowFailure: true },
-    );
-    run(
-      "kubectl",
-      [...kubectlBase, "delete", "namespace", GATEWAY_NS, "--ignore-not-found", "--wait=false"],
-      { allowFailure: true },
-    );
+    if (ephemeralTestPodCreated) {
+      run(
+        "kubectl",
+        [...kubectlBase, "delete", "pod", "psa-ephemeral-probe", "-n", GATEWAY_NS, "--ignore-not-found", "--force", "--grace-period=0"],
+        { allowFailure: true },
+      );
+    }
+    if (createdResources) {
+      run(
+        "kubectl",
+        [...kubectlBase, "delete", "validatingadmissionpolicybinding", POLICY_NAME, "--ignore-not-found"],
+        { allowFailure: true },
+      );
+      run(
+        "kubectl",
+        [...kubectlBase, "delete", "validatingadmissionpolicy", POLICY_NAME, "--ignore-not-found"],
+        { allowFailure: true },
+      );
+      run(
+        "kubectl",
+        [...kubectlBase, "delete", "namespace", GATEWAY_NS, "--ignore-not-found", "--wait=true", "--timeout=120s"],
+        { allowFailure: true },
+      );
+    }
   }
 }
 
