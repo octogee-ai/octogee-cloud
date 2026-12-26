@@ -121,6 +121,7 @@ func (a UsageArchive) Monitor(ctx context.Context, tenant, builder string, days 
 	}
 	var changed bool
 	var now time.Time
+	sent := time.Now().UTC()
 	err := a.DB.QueryRow(ctx, `SELECT through_ms,lookback_days,ran_at,pending_days,max_revision,
  statement_timestamp(), (SELECT count(DISTINCT d.day_ms)<>r.lookback_days
  OR count(*)<>r.revision_count OR coalesce(bool_or(d.as_of>r.ran_at),false)
@@ -135,9 +136,19 @@ func (a UsageArchive) Monitor(ctx context.Context, tenant, builder string, days 
 	if err != nil {
 		return ReconciliationStatus{}, err
 	}
+	received := time.Now().UTC()
 	h.classify()
-	if changed || time.Since(now).Abs() > 2*time.Second || h.RanAt.After(now) || h.LookbackDays != days || h.ThroughMS != now.UnixMilli()/dayMS*dayMS {
+	if changed || !h.current(sent, now, received) || h.LookbackDays != days {
 		h.State = "stale"
 	}
 	return h, nil
+}
+
+// statement_timestamp identifies the start of the SQL operation. Account
+// for time spent waiting on the reply, but never call yesterday's cycle
+// current when a response arrives after the next UTC cutoff.
+func (h ReconciliationStatus) current(sent, server, received time.Time) bool {
+	const skew = 2 * time.Second
+	return !received.Before(sent) && !server.Before(sent.Add(-skew)) && !server.After(received.Add(skew)) &&
+		!h.RanAt.After(server) && h.ThroughMS == server.UnixMilli()/dayMS*dayMS && h.ThroughMS == received.UnixMilli()/dayMS*dayMS
 }

@@ -211,6 +211,53 @@ func (d verifiedDay) extends(previous []byte, old DailyTotals) bool {
 	return false
 }
 
+// A withdrawn sample is still correctly signed. Check only additions
+// against the previous revisions in this owner/day snapshot. At most 63
+// earlier indexes are streamed, each bounded by MaxClockProofs.
+func (d verifiedDay) checkWithdrawals(ctx context.Context, tx pgx.Tx, latest DailyUsage, previous []byte) error {
+	if latest.Revision == 1 {
+		return nil
+	}
+	added := make(map[[sha256.Size]byte]bool)
+	for hash := range slices.Chunk(d.witnesses, sha256.Size) {
+		added[[sha256.Size]byte(hash)] = true
+	}
+	for hash := range slices.Chunk(previous, sha256.Size) {
+		delete(added, [sha256.Size]byte(hash))
+	}
+	rows, err := tx.Query(ctx, `SELECT witness_index,summary->>'witnessDigest' FROM openshell_test.usage_days
+ WHERE tenant=$1 AND builder=$2 AND day_ms=$3 AND revision<$4`, latest.TenantID, latest.BuilderID, latest.FromMS, latest.Revision)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	empty := sha256.Sum256(nil)
+	count := 0
+	for rows.Next() {
+		var index []byte
+		var digest string
+		if err := rows.Scan(&index, &digest); err != nil {
+			return err
+		}
+		if len(index)%sha256.Size != 0 || len(index) > sha256.Size*MaxClockProofs || len(index) == 0 && digest != hex.EncodeToString(empty[:]) {
+			return pool.ErrConflict
+		}
+		for hash := range slices.Chunk(index, sha256.Size) {
+			if added[[sha256.Size]byte(hash)] {
+				return pool.ErrConflict
+			}
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if count != latest.Revision-1 {
+		return pool.ErrConflict
+	}
+	return nil
+}
+
 func (v *clockVerifier) totals(r usage.Report) verifiedDay {
 	witnesses := make([]byte, 0)
 	var signatures [][]byte
@@ -315,7 +362,9 @@ func (a UsageArchive) refreshDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	if (expected != nil && out.Revision != *expected) || now.Before(out.AsOf) {
+	// A controller allocation may supersede a worker fact, leaving the
+	// same empty digest. Only an explicit review may release a quarantine.
+	if (expected != nil && out.Revision != *expected) || now.Before(out.AsOf) || (expected == nil && out.UnverifiedBoots > 0) {
 		return pool.ErrConflict
 	}
 	day, err := a.projectDay(ctx, tx, q, proofs, cutoff)
@@ -324,8 +373,16 @@ func (a UsageArchive) refreshDay(ctx context.Context, tx pgx.Tx, q usage.Query, 
 	}
 	totals := day.DailyTotals
 	if expected == nil {
-		if totals.UnverifiedBoots > 0 || (out.Revision > 0 && totals.WitnessDigest != out.WitnessDigest && !day.extends(previous, out.DailyTotals)) {
+		if totals.UnverifiedBoots > 0 {
 			return pool.ErrConflict
+		}
+		if out.Revision > 0 && totals.WitnessDigest != out.WitnessDigest {
+			if !day.extends(previous, out.DailyTotals) {
+				return pool.ErrConflict
+			}
+			if err := day.checkWithdrawals(ctx, tx, *out, previous); err != nil {
+				return err
+			}
 		}
 	}
 	if out.Revision > 0 && totals == out.DailyTotals {

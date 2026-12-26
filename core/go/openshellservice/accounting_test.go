@@ -446,3 +446,18 @@ func TestScheduledReconciliation(t *testing.T) {
 		t.Fatal("unbounded maintenance window")
 	}
 }
+
+func TestMonitorUTCOffsetBoundaries(t *testing.T) {
+	midnight := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	start := midnight.Add(-5 * time.Second)
+	h := ReconciliationStatus{RanAt: start.Add(-time.Hour), ThroughMS: midnight.Add(-24 * time.Hour).UnixMilli()}
+	if !h.current(start, start, midnight.Add(-time.Millisecond)) {
+		t.Fatal("healthy cycle expired before UTC midnight")
+	}
+	if h.current(start, start, midnight) {
+		t.Fatal("slow response masked an unobserved closed day")
+	}
+	if h.current(start, start.Add(-3*time.Second), start) || h.current(start, start, start.Add(-time.Second)) {
+		t.Fatal("clock rollback went unobserved")
+	}
+}
