@@ -82,6 +82,10 @@ var (
 // Runtime is valid only during Run's serve callback. Copies share admission,
 // capacity and sequence state.
 type Runtime struct{ state *worker }
+type slot struct {
+	workspace string
+	cancel    context.CancelCauseFunc
+}
 type worker struct {
 	fault   error
 	cfg     Config
@@ -93,7 +97,7 @@ type worker struct {
 	mu        sync.Mutex
 	clock     sync.Mutex
 	tail      chan struct{}
-	active    map[string]string
+	active    map[string]slot
 	remaining int64
 	jobs      sync.WaitGroup
 	sequence  int64
@@ -134,9 +138,10 @@ func Run(ctx context.Context, cfg Config, history History, serve func(context.Co
 		defer cancel(nil)
 		w := &worker{
 			cfg: cfg, history: bindings, owner: o, ctx: run, cancel: cancel,
-			active: make(map[string]string), remaining: s.AvailableStarts,
+			active: make(map[string]slot), remaining: s.AvailableStarts,
 			sequence: s.Confirmed, records: make(chan record, 3*cfg.MaxConcurrent),
 		}
+		bindings.revoke = w.revoke
 		flushed := make(chan error, 1)
 		go func() { flushed <- w.persist() }()
 		err = invoke(func() error { return serve(run, &Runtime{state: w}) })
@@ -192,17 +197,17 @@ func invoke(f func() error) error {
 	return <-done
 }
 
-func (w *worker) acquire(q Request) error {
+func (w *worker) acquire(q Request, cancel context.CancelCauseFunc) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.ctx.Err() != nil {
 		return context.Cause(w.ctx)
 	}
-	if w.active[q.PlacementID] != "" || len(w.active) >= w.cfg.MaxConcurrent {
+	if _, busy := w.active[q.PlacementID]; busy || len(w.active) >= w.cfg.MaxConcurrent {
 		return pool.ErrCapacity
 	}
-	for _, id := range w.active {
-		if id == q.WorkspaceID {
+	for _, s := range w.active {
+		if s.workspace == q.WorkspaceID {
 			return pool.ErrCapacity
 		}
 	}
@@ -210,9 +215,20 @@ func (w *worker) acquire(q Request) error {
 		return producer.ErrFull
 	}
 	w.remaining -= 2
-	w.active[q.PlacementID] = q.WorkspaceID
+	w.active[q.PlacementID] = slot{q.WorkspaceID, cancel}
 	w.jobs.Add(1)
 	return nil
+}
+
+// A slot remains occupied until its last confirmation. Use its own
+// cancellation function so a fence never cancels a peer or a later job.
+func (w *worker) revoke(id string) {
+	w.mu.Lock()
+	cancel := w.active[id].cancel
+	w.mu.Unlock()
+	if cancel != nil {
+		cancel(pool.ErrStale)
+	}
 }
 
 func (w *worker) release(id string, unused int64) {
@@ -284,13 +300,13 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		return err
 	}
 	w := r.state
-	if err := w.acquire(q); err != nil {
+	job, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	if err := w.acquire(q, cancel); err != nil {
 		return err
 	}
 	unused := int64(2)
 	defer func() { w.release(q.PlacementID, unused) }()
-	job, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
 	detach := context.AfterFunc(w.ctx, func() { cancel(context.Cause(w.ctx)) })
 	defer detach()
 	// Include preflight in the same monotonic slot budget as execution.
@@ -325,7 +341,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	base := producer.Confirmation{WorkerID: p.WorkerID, BootID: w.cfg.Lifecycle.BootID, PlacementID: p.PlacementID, Epoch: p.Epoch, Realm: p.Realm, WorkspaceID: p.WorkspaceID, WorkloadID: q.WorkloadID, AttemptID: rand.Text()}
 	// Revalidate after all waits for the ordered writer and local sync.
 	validate := func() error {
-		probe, end := context.WithTimeout(leased, 3*time.Second)
+		probe, end := context.WithTimeout(leased, 10*time.Second)
 		defer end()
 		fresh, err := w.admit(probe, q)
 		if err != nil {
@@ -337,7 +353,9 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		if !sameBinding(fresh, p) || fresh.ExpiresAt.Before(deadline) || !time.Now().Before(deadline) {
 			return pool.ErrStale
 		}
-		return nil
+		// The lease can stay active after a grant is withdrawn during
+		// a writer wait. Reject before recording any running time.
+		return w.checkWorkspace(probe, fresh)
 	}
 	started, err := w.observe(leased, p, base, usage.WorkloadStart, validate)
 	if err != nil {

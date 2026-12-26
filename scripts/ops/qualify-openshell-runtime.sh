@@ -112,6 +112,8 @@ cleanup() {
     docker_call 10 rm -f -v "$container" || failed=1
   fi
   rm -f "$work/reply" "$work/cid" "$work/live.test" "$work/owner.log" "$work/collector.log" "$work/password" || failed=1
+  # A killed compiler cannot clean its own scratch tree.
+  rm -rf -- "${work:?}/go-tmp" || failed=1
   rmdir "$work" || failed=1
   if (( failed )); then
     echo "OpenShell fixture cleanup failed${label:+ for $label}" >&2
@@ -123,9 +125,11 @@ trap cleanup EXIT
 resume_signals
 docker_call 10 image inspect --format '{{.Architecture}}' "$image"
 arch=$(<"$work/reply")
+mkdir -m 700 "$work/go-tmp"
 # exec preserves the tracked PID. A dedicated process group lets cancellation
 # stop compiler children too, without signalling the caller's process group.
 defer_signals
+GOTMPDIR="$work/go-tmp" GOTOOLCHAIN=local GOPROXY=off GONOPROXY=none GOSUMDB=off \
 GOOS=linux GOARCH="$arch" CGO_ENABLED=0 python3 -I -c '
 import os, sys
 os.setpgrp()

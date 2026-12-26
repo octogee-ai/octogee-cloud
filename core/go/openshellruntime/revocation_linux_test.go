@@ -52,7 +52,7 @@ type delayedWorkspace struct {
 
 func (h *delayedWorkspace) CheckWorkspace(ctx context.Context, p pool.Placement) error {
 	if p.PlacementID == h.peer {
-		if h.peerChecks.Add(1) == 2 {
+		if h.peerChecks.Add(1) == 3 {
 			// Hold the ordered writer for a full lease check interval.
 			close(h.waiting)
 			select {

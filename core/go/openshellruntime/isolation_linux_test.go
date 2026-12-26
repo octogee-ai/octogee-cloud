@@ -20,7 +20,7 @@ func TestLocalRefusalLeavesPeerActive(t *testing.T) {
 	// History records the fence before a stale admission reader sees it.
 	history := fencedHistory{dispatchHistory{leases, func(ctx context.Context, _ string) error { return ctx.Err() }}, q.PlacementID}
 	err := live.Run(t.Context(), cfg, history, func(ctx context.Context, r *live.Runtime) error {
-		if err := r.Do(ctx, q, func(context.Context) error { return nil }); err != nil {
+		if err := r.Do(ctx, q, func(context.Context) error { return nil }); err != nil && !errors.Is(err, pool.ErrStale) {
 			return err
 		}
 		return r.Do(ctx, other, func(job context.Context) error {

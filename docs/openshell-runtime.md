@@ -26,6 +26,8 @@ Use the [meter directory and UID rules](openshell-meter.md#trusted-linux-observe
 
 ## Handle an interruption
 
+Both workload and session admission end with a guarded provider check after any wait for the writer. A fence observed during start confirmation immediately cancels the affected job, even between periodic checks. The job must finish cleanup before the worker records its stop.
+
 The worker checkpoints both stop observations together before either can be confirmed. A historical fence blocks later admissions even if the admission reader still returns active. If the fence predates an accepted start by more than the controller's two-second clock allowance, the worker stops admitting work and leaves the observations unconfirmed for reconciliation. Within that allowance, the collector still applies the actual cutoff.
 
 After a refused reservation the owner retains a withdrawal generation for that ordinal. Old direct observations cannot occupy it after a restart. Retain the current reader for recovery. Older readers cannot interpret checkpoints with a withdrawal marker or pending dispatch. Once staging or withdrawal metadata is committed, the journal keeps the `openshell-committed-v2` header even when the queue empties. A writable reopen also marks verified older journals containing this metadata. Read-only replay leaves them intact. Keep a compatible recovery binary available before upgrading.
@@ -38,7 +40,7 @@ The runtime retries a timed-out or capacity-limited historical lookup twice with
 
 ## Reproduce the isolated check
 
-With the CI-pinned PostgreSQL Alpine image already available locally, run from the repository root.
+Use Bash, Python 3, Docker and a local Go toolchain matching [the module](../core/go/go.mod). Prepopulate the verified Go module cache for the Linux target and the CI-pinned PostgreSQL Alpine image before entering the offline environment. The fixture disables toolchain and dependency downloads, including direct module fetches. Run from the repository root.
 
 ```sh
 bash scripts/ops/qualify-openshell-runtime.sh postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93

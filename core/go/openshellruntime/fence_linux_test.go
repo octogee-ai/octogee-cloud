@@ -153,7 +153,8 @@ func TestFenceAfterAcceptedStart(t *testing.T) {
 	err := live.Run(t.Context(), cfg, history, func(ctx context.Context, r *live.Runtime) error {
 		return r.Do(ctx, q, func(context.Context) error { return nil })
 	})
-	if err != nil {
+	// Either the callback completed first or confirmation cancelled it.
+	if err != nil && !errors.Is(err, pool.ErrStale) {
 		t.Fatal(err)
 	}
 	retained(t, cfg, 4)

@@ -30,7 +30,7 @@ func (h *revokingGrant) CheckWorkspace(ctx context.Context, p pool.Placement) er
 }
 
 func (h *revokingGrant) Admit(ctx context.Context, id string, epoch uint64) (pool.Placement, error) {
-	if h.checks.CompareAndSwap(2, -1) {
+	if h.checks.CompareAndSwap(3, -1) {
 		close(h.reading)
 		select {
 		case <-h.revoked:

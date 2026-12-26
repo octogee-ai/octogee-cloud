@@ -111,11 +111,23 @@ GO = """#!/bin/bash
 set -eu
 [[ "$TMPDIR" = /* ]] || { echo "relative build TMPDIR" >&2; exit 48; }
 if [[ $STARTUP == build ]]; then exit 46; fi
+if [[ ${CHECK_CACHE_ONLY:-} ]]; then
+  printf '%s\n' "$GOPROXY" "$GONOPROXY" "$GOSUMDB" "$GOTOOLCHAIN" > ../../goenv
+fi
 if [[ $BLOCK == build ]]; then
   cd ../..
-  "$PYTHON" -I -c 'import time; time.sleep(0.8); open("compiler-outlived", "w").close()' &
-  echo $! > compiler.pid
-  echo $$ > blocked.pid
+  "$PYTHON" -I -c '
+import os, time
+from pathlib import Path
+scratch = Path(os.environ.get("GOTMPDIR", os.environ["TMPDIR"]))
+partial = scratch / "go-build123" / "b001"
+partial.mkdir(parents=True)
+(partial / "partial.a").touch()
+Path("compiler.pid").write_text(str(os.getpid()))
+Path("blocked.pid").write_text(str(os.getppid()))
+time.sleep(0.8)
+Path("compiler-outlived").touch()
+' &
   wait
   touch outlived
   exit 46
@@ -123,6 +135,19 @@ fi
 while [[ "$1" != -o ]]; do shift; done
 touch "$2"
 """
+
+
+def compiler_running(pid):
+    # A container's PID 1 may not reap an orphaned compiler. Signal zero
+    # still succeeds for zombies, but they can no longer execute or hold files.
+    try:
+        os.kill(pid, 0)
+        if sys.platform == "linux":
+            stat = Path(f"/proc/{pid}/stat").read_bytes()
+            return not stat.rpartition(b") ")[2].startswith(b"Z ")
+    except (ProcessLookupError, FileNotFoundError):
+        return False
+    return True
 
 
 class RunnerTests(unittest.TestCase):
@@ -239,6 +264,11 @@ sleep() {
                     if modes.get("PASSWORD") == "delayed":
                         self.assertTrue((root / "password.pid").exists(), out)
                         self.assertFalse((root / "password-finished").exists(), out)
+                    if modes.get("CHECK_CACHE_ONLY"):
+                        self.assertEqual(
+                            (root / "goenv").read_text().splitlines(),
+                            ["off", "none", "off", "local"],
+                        )
                     blocked = modes.get("BLOCK")
                     if blocked:
                         self.assertTrue((root / "blocked.pid").is_file(), out)
@@ -278,9 +308,13 @@ sleep() {
                         for directory in ("/var/lib/postgresql", "/var/lib/postgresql/data"):
                             self.assertIn(directory + ":rw,nosuid,nodev,noexec", mounts)
                     self.assertEqual(list((root / "temp").iterdir()), [], out)
-                    for pid in root.glob("*.pid"):
-                        with self.assertRaises(ProcessLookupError):
-                            os.kill(int(pid.read_text()), 0)
+                    for marker in root.glob("*.pid"):
+                        pid = int(marker.read_text())
+                        if marker.name == "compiler.pid":
+                            self.assertFalse(compiler_running(pid), out)
+                        else:
+                            with self.assertRaises(ProcessLookupError):
+                                os.kill(pid, 0)
                     if modes.get("REMOVE"):
                         self.assertIn("cleanup", out)
                 finally:
@@ -315,6 +349,20 @@ sleep() {
 
     def test_label_recovery_observes_seventh_second(self):
         self.invoke(143, STARTUP="seventh")
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux procfs")
+    def test_compiler_zombie_is_not_running(self):
+        self.assertTrue(compiler_running(os.getpid()))
+        with subprocess.Popen(["/bin/true"]) as child:
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            os.kill(child.pid, 0)
+            self.assertFalse(compiler_running(child.pid))
+
+    def test_cache_only_build(self):
+        self.invoke(
+            0, CHECK_CACHE_ONLY="yes", GOPROXY="direct", GONOPROXY="*",
+            GOSUMDB="sum.golang.org", GOTOOLCHAIN="auto",
+        )
 
     def test_term_stops_go_build_and_compiler(self):
         self.invoke(143, BLOCK="build", interrupt=signal.SIGTERM)

@@ -23,6 +23,7 @@ func sameBinding(a, b pool.Placement) bool {
 // first time. Compare the independent snapshot to the admission decision.
 type witnessHistory struct {
 	History
+	revoke func(string)
 	// Concurrent admission must see a revocation even if its replica
 	// still reports active. At most one entry per occupied slot.
 	fences   sync.Map // placement ID -> pool.Placement
@@ -91,6 +92,11 @@ func (h *witnessHistory) Placement(ctx context.Context, id string, epoch uint64,
 		}
 		h.fences.Store(id, p)
 		if !h.opening.IsZero() {
+			// Keeping the original opening for attribution does not
+			// authorize continued work. Signal the slot immediately.
+			if h.revoke != nil {
+				h.revoke(id)
+			}
 			// Match the controller's maximum two-second clock skew.
 			// Compare to dispatch, never the later history read. Older
 			// fences leave disputed evidence for reconciliation.
