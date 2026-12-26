@@ -330,10 +330,11 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 		// Zero is explicit negative evidence. Omission means an older supervisor.
 		if slug, _ := body["wakeCoachSlug"].(string); slug != "" {
 			var connectedAt int64
+			scope, _ := body["wakeCoachScope"].(string)
 			if l := opts.Lifecycle; rtStatus == "ready" && l != nil && l.RPC != nil &&
 				lookup("GATEWAY_RUNTIME_KIND") == "gce-vm" && identity.IsValidUsername(slug) &&
-				l.IsConfiguredUser(slug) && len(users) == 1 && users[0] == slug {
-				connectedAt = l.wakeCoach.connectedAt(r.Context(), l.RPC, slug)
+				len(scope) == 64 && l.IsConfiguredUser(slug) && len(users) == 1 && users[0] == slug {
+				connectedAt = l.wakeCoach.connectedAt(r.Context(), l.RPC, slug, scope)
 			}
 			resp["coachConfirmedAt"] = connectedAt
 		}
@@ -523,20 +524,21 @@ type wakeCoachProbes struct {
 }
 
 type wakeCoachProbe struct {
+	scope    string // Fingerprint of the assigned owner, epoch, boot and mount generation.
 	slug     string
 	deadline time.Time
 	done     chan struct{}
 	at       int64
 }
 
-func (p *wakeCoachProbes) connectedAt(parent context.Context, rpc GatewayRPCClient, slug string) int64 {
+func (p *wakeCoachProbes) connectedAt(parent context.Context, rpc GatewayRPCClient, slug, scope string) int64 {
 	if parent.Err() != nil {
 		return 0
 	}
 	p.mu.Lock()
 	call := p.active
 	if call == nil {
-		call = &wakeCoachProbe{slug: slug, deadline: time.Now().Add(wakeProbeTimeout), done: make(chan struct{})}
+		call = &wakeCoachProbe{slug: slug, scope: scope, deadline: time.Now().Add(wakeProbeTimeout), done: make(chan struct{})}
 		p.active = call
 		// A canceled initiating request must not cancel a concurrent Fleet poll.
 		go func() {
@@ -553,7 +555,7 @@ func (p *wakeCoachProbes) connectedAt(parent context.Context, rpc GatewayRPCClie
 		}()
 	}
 	p.mu.Unlock()
-	if call.slug != slug {
+	if call.slug != slug || call.scope != scope {
 		return 0
 	}
 	ctx, cancel := context.WithDeadline(parent, call.deadline)
@@ -585,7 +587,8 @@ func coachConfirmedAt(status any, slug string) int64 {
 		}
 	}
 	if account["running"] != true || account["connected"] != true ||
-		account["lifecycle"] != "ready" || account["ingressUnavailable"] == true {
+		account["lifecycle"] != "ready" || account["ingressUnavailable"] == true ||
+		(account["lastError"] != nil && account["lastError"] != "") {
 		return 0
 	}
 	login := coachTimestamp(account["lastConnectedAt"])

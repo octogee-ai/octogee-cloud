@@ -121,7 +121,8 @@ func TestFleetStateWakeCoach(t *testing.T) {
 	l := NewLifecycleService("gw", "isolated", root, true, "alice", nil, rpc, rt, lookup, nil)
 	opts := ServerOptions{GatewayID: "gw", PublicKey: pub, OpenClawDir: root, LookupEnv: lookup, Lifecycle: l, Runtime: rt}
 	h := NewHTTPHandler(opts)
-	const wake = `{"requestId":"id","gatewayId":"gw","wakeCoachSlug":"alice"}`
+	const scope = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const wake = `{"requestId":"id","gatewayId":"gw","wakeCoachSlug":"alice","wakeCoachScope":"` + scope + `"}`
 	if state := readFleetState(t, h, key, wake, 200); state["coachConfirmedAt"] != float64(0) {
 		t.Errorf("unmounted workspace: %v", state)
 	}
@@ -134,7 +135,8 @@ func TestFleetStateWakeCoach(t *testing.T) {
 	}{
 		{`{"requestId":"id","gatewayId":"gw"}`, key, 200, nil},
 		{wake, nil, 401, nil},
-		{`{"requestId":"id","gatewayId":"gw","wakeCoachSlug":"bob"}`, key, 200, float64(0)},
+		{`{"requestId":"id","gatewayId":"gw","wakeCoachSlug":"alice"}`, key, 200, float64(0)},
+		{strings.Replace(wake, "alice", "bob", 1), key, 200, float64(0)},
 	} {
 		if state := readFleetState(t, h, c.key, c.body, c.code); state["coachConfirmedAt"] != c.want {
 			t.Errorf("unexpected Coach receipt: %v", state)
@@ -252,7 +254,7 @@ func TestFleetStateWakeCoach(t *testing.T) {
 				// A signed Bob request would stop at Alice's mount check. Exercise
 				// the shared probe itself while Alice's channel snapshot is pending.
 				other := make(chan int64, 1)
-				go func() { other <- l.wakeCoach.connectedAt(t.Context(), l.RPC, "bob") }()
+				go func() { other <- l.wakeCoach.connectedAt(t.Context(), l.RPC, "bob", scope) }()
 				synctest.Wait()
 				if len(other) == 0 {
 					t.Error("a different owner waited for Alice's probe")
@@ -306,6 +308,47 @@ func TestFleetStateWakeCoach(t *testing.T) {
 		})
 	}
 
+	t.Run("assignment-changed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			var calls atomic.Int32
+			l.RPC = wakeStatusRPC{status: func(context.Context) (any, error) {
+				calls.Add(1)
+				<-release
+				return snapshot, nil
+			}}
+			request := func(body string) chan *httptest.ResponseRecorder {
+				out := make(chan *httptest.ResponseRecorder, 1)
+				req := fleetStateRequest(key, body)
+				go func() {
+					rec := httptest.NewRecorder()
+					h.ServeHTTP(rec, req)
+					out <- rec
+				}()
+				synctest.Wait()
+				return out
+			}
+			first := request(wake)
+			next := strings.Replace(wake, scope, strings.Repeat("b", 64), 1)
+			second := request(next)
+			close(release)
+			synctest.Wait()
+			for _, tc := range []struct {
+				resp chan *httptest.ResponseRecorder
+				want int64
+			}{{first, when}, {second, 0}, {request(next), when}} {
+				resp := <-tc.resp
+				var state map[string]any
+				if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &state) != nil || state["coachConfirmedAt"] != float64(tc.want) {
+					t.Errorf("assignment changed: want confirmation %d, got %s", tc.want, resp.Body)
+				}
+			}
+			if calls.Load() != 2 {
+				t.Errorf("expected independent observations, got %d", calls.Load())
+			}
+		})
+	})
+
 	// A stalled write may not acknowledge cancellation before the
 	// heartbeat deadline. Another probe should never pile up behind it.
 	unblock := make(chan struct{})
@@ -341,14 +384,14 @@ func TestWakeCoachSurvivingSocket(t *testing.T) {
 		{1 << 53, 0}, {boot, boot}, {boot + 30_000, boot + 30_000},
 	} {
 		row["lastTransportActivityAt"] = tc.proof
-		if got := probes.connectedAt(t.Context(), rpc, "alice"); got != tc.want {
+		if got := probes.connectedAt(t.Context(), rpc, "alice", "same"); got != tc.want {
 			t.Errorf("login predates boot, transport=%v: got %d, want %d", tc.proof, got, tc.want)
 		}
 	}
-	for k, bad := range map[string]any{"lastConnectedAt": nil, "accountId": "other-coach", "running": false, "connected": false, "ingressUnavailable": true, "lifecycle": "starting"} {
+	for k, bad := range map[string]any{"lastError": "disconnected", "lastConnectedAt": nil, "accountId": "other-coach", "running": false, "connected": false, "ingressUnavailable": true, "lifecycle": "starting"} {
 		old := row[k]
 		row[k] = bad
-		if got := probes.connectedAt(t.Context(), rpc, "alice"); got != 0 {
+		if got := probes.connectedAt(t.Context(), rpc, "alice", "same"); got != 0 {
 			t.Errorf("transport accepted despite %s=%v", k, bad)
 		}
 		row[k] = old
