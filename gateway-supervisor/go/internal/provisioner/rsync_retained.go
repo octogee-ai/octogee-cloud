@@ -479,6 +479,10 @@ func (m *MigrationHTTPState) retainedAgentDigest(ctx context.Context, tx *public
 		return "", errRefuseStage
 	}
 	if reason, err := handoff.VerifyRetainedAgentReason(ctx, tx.root, landing, filepath.Base(rel)); err != nil {
+		var unrecognized *sourcetransferstage.UnrecognizedAgentFileError
+		if errors.As(err, &unrecognized) {
+			m.syncFailure("publish-agent-retained-unrecognized-"+unrecognized.Kind, err)
+		}
 		if reason != "" {
 			m.syncFailure("publish-agent-retained-"+reason, err)
 		}
