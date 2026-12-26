@@ -197,7 +197,7 @@ type projection struct {
 	active []interval
 }
 
-func (r *projection) collect(k attempt, p evidence, sourceConflict, gap bool, pending Quarantine) {
+func (r *projection) collect(p evidence, sourceConflict, gap bool, pending Quarantine) {
 	if sourceConflict || !p.confirmed() {
 		// An unmatched start can affect every subsequent window. The
 		// converse holds for an unmatched stop. Contradictory clocks and
@@ -219,18 +219,10 @@ func (r *projection) collect(k attempt, p evidence, sourceConflict, gap bool, pe
 		r.Pending++
 		return
 	}
-	key := group{activity: k.activity}
-	switch p.start.Kind {
-	case SessionStart:
-		key.id = p.start.SessionID
+	if p.start.Kind == SessionStart {
 		r.active = append(r.active, period)
-	case WorkloadStart:
-		key.placement, key.epoch = k.placement, k.epoch
-		key.worker, key.boot, key.id = p.start.WorkerID, p.start.BootID, p.start.WorkloadID
-	case AllocationStart:
-		key.id, key.epoch = k.placement, k.epoch
 	}
-	r.spans = append(r.spans, span{key, period})
+	r.spans = append(r.spans, span{p.start, period})
 }
 
 // Source identifies a worker journal within the requested environment.
@@ -271,7 +263,10 @@ func ProjectWithQuarantine(events []Event, q Query, pending Quarantine) (Report,
 		}
 	}
 	slices.SortFunc(rows, func(a, b *Event) int {
-		return cmp.Or(cmp.Compare(a.WorkerID, b.WorkerID), cmp.Compare(a.BootID, b.BootID), cmp.Compare(a.Sequence, b.Sequence))
+		if a.WorkerID != b.WorkerID {
+			return cmp.Compare(a.WorkerID, b.WorkerID)
+		}
+		return cmp.Or(cmp.Compare(a.BootID, b.BootID), cmp.Compare(a.Sequence, b.Sequence))
 	})
 	r := projection{Report: Report{Query: q}, spans: make([]span, 0, len(rows)/2), active: make([]interval, 0, len(rows)/2)}
 	for len(rows) > 0 {
@@ -285,8 +280,8 @@ func ProjectWithQuarantine(events []Event, q Query, pending Quarantine) (Report,
 		}
 		source := Source{rows[0].WorkerID, rows[0].BootID}
 		blocked, gap := pending.Sources[source], pending.Gaps[source]
-		for k, p := range pairs {
-			r.collect(k, p, sourceConflict || blocked, gap, pending)
+		for _, p := range pairs {
+			r.collect(p, sourceConflict || blocked, gap, pending)
 		}
 		rows = rows[end:]
 	}
@@ -308,27 +303,23 @@ func (r *projection) summarize() (Report, error) {
 	// Sort once by group and time instead of allocating one history per
 	// session. Output order is deterministic even for out-of-order delivery.
 	slices.SortFunc(spans, func(a, b span) int {
-		return cmp.Or(
-			cmp.Compare(a.activity, b.activity), cmp.Compare(a.id, b.id),
-			cmp.Compare(a.worker, b.worker), cmp.Compare(a.boot, b.boot),
-			cmp.Compare(a.placement, b.placement), cmp.Compare(a.epoch, b.epoch), cmp.Compare(a.start, b.start),
-		)
+		return cmp.Or(compareGroup(a.event, b.event), cmp.Compare(a.start, b.start))
 	})
 	for len(spans) > 0 {
-		key := spans[0].group
+		key := spans[0].event
 		var elapsed union
-		for len(spans) > 0 && spans[0].group == key {
+		for len(spans) > 0 && compareGroup(spans[0].event, key) == 0 {
 			elapsed.add(spans[0].interval)
 			spans = spans[1:]
 		}
 		var total *int64
-		switch key.activity {
-		case "session":
-			report.Sessions = append(report.Sessions, Session{key.id, elapsed.total})
+		switch key.Kind {
+		case SessionStart:
+			report.Sessions = append(report.Sessions, Session{key.SessionID, elapsed.total})
 			total = &report.SessionMS
-		case "workload":
+		case WorkloadStart:
 			total = &report.RunningMS
-		case "allocation":
+		case AllocationStart:
 			total = &report.AllocatedMS
 		default:
 			return Report{}, errors.New("unrecognized OpenShell activity")
@@ -341,14 +332,26 @@ func (r *projection) summarize() (Report, error) {
 	return report, nil
 }
 
-type group struct {
-	activity, id, worker, boot, placement string
-	epoch                                 int64
+// Compare immutable start events in place. A session may resume across
+// workers, but workloads are local to a boot and a placement generation.
+func compareGroup(a, b *Event) int {
+	if a.Kind != b.Kind {
+		return cmp.Compare(a.Kind, b.Kind)
+	}
+	if a.Kind == SessionStart {
+		return cmp.Compare(a.SessionID, b.SessionID)
+	}
+	if a.Kind == WorkloadStart {
+		if order := cmp.Or(cmp.Compare(a.WorkloadID, b.WorkloadID), cmp.Compare(a.WorkerID, b.WorkerID), cmp.Compare(a.BootID, b.BootID)); order != 0 {
+			return order
+		}
+	}
+	return cmp.Or(cmp.Compare(a.PlacementID, b.PlacementID), cmp.Compare(a.Epoch, b.Epoch))
 }
 
 type interval struct{ start, end int64 }
 type span struct {
-	group
+	event *Event
 	interval
 }
 
