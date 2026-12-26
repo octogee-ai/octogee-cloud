@@ -8,12 +8,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/leader"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 )
 
 type ServerDeps struct {
@@ -52,6 +54,13 @@ type ServerDeps struct {
 	ReadGatewayPodDiagnosticsBatch func(ctx context.Context, gatewayIDs []string) (map[string]kube.GatewayPodDiagnostics, error)
 	ReviewBuilderOwnerProduct      func(ctx context.Context, token string) (bool, error)
 	ReviewBuilderOwnerOpenShell    func(ctx context.Context, token string) (bool, error)
+	ReviewSleepCaller              func(ctx context.Context, token string) (k8sauth.ReviewResult, error)
+	SleepAllowedServiceAccounts    []string
+	SleepDriver                    sleepdriver.SandboxSleepDriver
+	SleepSupervisor                sleepdriver.SupervisorLifecycleClient
+	SleepOrchestrator              *SleepWakeOrchestrator
+	SleepTrigger                   func(ctx context.Context, gatewayID, reason string, force bool) (SleepResponse, int, error)
+	SleepSSEKeepaliveInterval      time.Duration
 	OpenShellDefaultImage          string
 	ResolveOwnerOpenShell          func(id string, spec map[string]any, now int64) (*helm.OpenShellConfig, bool)
 	ProvisioningClient             UserProvisioningClient
@@ -109,6 +118,16 @@ func NewServer(deps ServerDeps) *Server {
 	if deps.AdminRateLimitWindow <= 0 {
 		deps.AdminRateLimitWindow = DefaultAdminRateLimitWindow
 	}
+	if deps.SleepOrchestrator == nil && deps.Store != nil {
+		deps.SleepOrchestrator = NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
+			Store:      &PlatformSleepWakeStore{Store: deps.Store},
+			Driver:     deps.SleepDriver,
+			Supervisor: deps.SleepSupervisor,
+			Namespace:  deps.Namespace,
+			Now:        deps.Now,
+			Log:        deps.Log,
+		})
+	}
 
 	rootMux := http.NewServeMux()
 	rootMux.HandleFunc("GET /healthz", handleHealthz(deps.LeaderStatus))
@@ -148,6 +167,19 @@ func NewServer(deps ServerDeps) *Server {
 		osRootMux.Handle("/", ownerMW(DryRunAdmitMiddleware(withLoopWakeup(deps.WakeLoop, osOwnerMux))))
 		rootMux.Handle("/internal/builder-owner-openshell/", http.StripPrefix("/internal/builder-owner-openshell", osRootMux))
 	}
+
+	sleepMux := http.NewServeMux()
+	sleepMux.HandleFunc("GET /events", handleSleepEvents(&deps))
+	sleepMux.HandleFunc("POST /{gatewayId}/wake", handleSleepWake(&deps))
+	sleepMux.HandleFunc("POST /activity", handleSleepActivity(&deps))
+	sleepAuth := NewRequireSleepControlMiddleware(SleepAuthConfig{
+		Review:       deps.ReviewSleepCaller,
+		Namespace:    deps.Namespace,
+		AllowedSAs:   deps.SleepAllowedServiceAccounts,
+		LeaderStatus: deps.LeaderStatus,
+		Log:          deps.Log,
+	})
+	rootMux.Handle("/internal/sleep/", http.StripPrefix("/internal/sleep", sleepAuth(sleepMux)))
 
 	adminMux := http.NewServeMux()
 	adminMux.HandleFunc("GET /fleet-events", handleFleetEvents(deps.FleetEvents, deps.Now))
@@ -194,6 +226,8 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("PATCH /gateways/{id}", handlePatchGateway(&deps))
 	adminMux.HandleFunc("DELETE /gateways/{id}", handleDeleteGateway(&deps))
 	adminMux.HandleFunc("POST /gateways/{id}/restart", handleRestartGateway(&deps))
+	adminMux.HandleFunc("POST /gateways/{id}/wake", handleAdminWakeGateway(&deps))
+	adminMux.HandleFunc("POST /gateways/{id}/sleep", handleAdminSleepGateway(&deps))
 	adminMux.HandleFunc("POST /gateways/{id}/deploy", handleDeployGateway(&deps))
 	adminMux.HandleFunc("GET /gateways/{id}/releases", handleListGatewayReleases(&deps))
 	adminMux.HandleFunc("POST /gateways/{id}/releases/{n}/rollback", handleRollbackGatewayRelease(&deps))

@@ -76,6 +76,10 @@ func TestExtraCACertsLoadingAndWSRouting(t *testing.T) {
 			called = "ws-live:" + r.URL.Path
 			w.WriteHeader(http.StatusSwitchingProtocols)
 		}),
+		mattermost: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = "ws-mm:" + r.URL.Path
+			w.WriteHeader(http.StatusSwitchingProtocols)
+		}),
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
@@ -89,6 +93,7 @@ func TestExtraCACertsLoadingAndWSRouting(t *testing.T) {
 		path string
 		want string
 	}{
+		{"/api/v4/websocket", "ws-mm:/api/v4/websocket"},
 		{"/api/workspace/whiteboard/ws/ticket-1", "ws-wb:/api/workspace/whiteboard/ws/ticket-1"},
 		{"/internal/voice/stt", "ws-voice:/internal/voice/stt"},
 		{"/internal/voice/openai/live", "ws-live:/internal/voice/openai/live"},

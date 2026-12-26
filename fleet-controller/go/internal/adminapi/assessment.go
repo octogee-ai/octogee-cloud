@@ -342,6 +342,15 @@ func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork
 	if busy {
 		return activeDecision(active, s.target)
 	}
+	if sleep := s.sleepStates[id]; sleep != nil && sleep.SleepState == platformstate.SleepStateSleeping {
+		if live != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease &&
+			SameGuestImages(live.Payload, s.target.Payload) &&
+			(sleep.SnapshotRelease == nil || *sleep.SnapshotRelease == int64(*root.LiveRelease)) &&
+			sleep.WakeMode != platformstate.WakeModeColdUpgrade {
+			return observe("sleeping-current", "Sleeping gateway matches target release")
+		}
+		return observe("sleeping-behind", "Sleeping gateway will cold-upgrade on next wake")
+	}
 	if latest == nil || rt == nil {
 		return blocked("Live release or runtime is unverified")
 	}

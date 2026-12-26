@@ -23,9 +23,50 @@ import (
 const (
 	GatewayBindingMismatchReason = "request names a gatewayId other than the bound gateway"
 	RetiredVMBindingDenialReason = "retired computer bindings may only reach final-checkpoint routes"
+	GatewaySleepingDenialCode    = "gateway_sleeping"
+	GatewaySleepingDenialReason  = "gateway is sleeping"
 	UserIdentityBrokerPath       = "/internal/user-identity/verify"
 	DefaultProjectedAPITokenPath = k8sauth.DefaultProjectedAPITokenPath
+	postWakeFreshReviewWindowMs  = 60_000
 )
+
+type GatewaySleepStateReader interface {
+	GetGatewaySleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
+}
+
+type verifiedSleepStateGatewayCtxKey struct{}
+
+func withVerifiedSleepStateGateway(ctx context.Context, gatewayID string) context.Context {
+	return context.WithValue(ctx, verifiedSleepStateGatewayCtxKey{}, gatewayID)
+}
+
+func hasVerifiedSleepStateGateway(ctx context.Context, gatewayID string) bool {
+	if ctx == nil || gatewayID == "" {
+		return false
+	}
+	v, _ := ctx.Value(verifiedSleepStateGatewayCtxKey{}).(string)
+	return v == gatewayID
+}
+
+func IsGatewaySleepBlocked(state *platformstate.GatewaySleepState) bool {
+	if state == nil {
+		return false
+	}
+	return state.SleepState == platformstate.SleepStateSleeping ||
+		state.SleepState == platformstate.SleepStateSleepingPrep
+}
+
+func requiresFreshTokenReviewForSleepState(state *platformstate.GatewaySleepState, nowMs int64) bool {
+	if state == nil {
+		return false
+	}
+	if state.SleepState == platformstate.SleepStateWaking {
+		return true
+	}
+	return state.SleepState == platformstate.SleepStateAwake &&
+		state.LastWokeAt != nil &&
+		nowMs-*state.LastWokeAt <= postWakeFreshReviewWindowMs
+}
 
 var GatewayCredentialRoutes = map[string]struct{}{
 	"/internal/fleet/blob/materialization/read-url":          {},
@@ -61,6 +102,8 @@ var InternalSelfAuthenticatedRoutes = map[string]struct{}{
 	"/internal/mattermost/commands/control-ui": {},
 	"/internal/model-keys/issue":               {},
 	"/internal/model-keys/revoke":              {},
+	"/internal/sleep/verify-edge-ticket":       {},
+	"/internal/sleep/mattermost-webhook":       {},
 }
 
 var SelfScopedInternalBrokerRoutes = map[string]struct{}{
@@ -272,10 +315,12 @@ func boundTenantNamespaceFromContext(ctx context.Context) string {
 type TenantBindingMiddlewareOptions struct {
 	Reviewer         Reviewer
 	Store            TenantStateReader
+	SleepState       GatewaySleepStateReader
 	Namespace        string
 	GatewayNamespace string
 	Metrics          *server.Metrics
 	Logger           *servicelogger.Logger
+	Now              func() time.Time
 }
 
 func boundTenantForReview(tenant BoundTenant, review ExtendedReviewResult) BoundTenant {
@@ -303,6 +348,14 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 	}
 	if gatewayNamespace == "" {
 		gatewayNamespace = strings.TrimSpace(os.Getenv("GATEWAY_NAMESPACE"))
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	sleepReader := opts.SleepState
+	if sleepReader == nil && opts.Store != nil {
+		sleepReader, _ = opts.Store.(GatewaySleepStateReader)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimSpace(r.Header.Get(k8sauth.K8sSATokenHeader))
@@ -355,7 +408,46 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 			next.ServeHTTP(w, r)
 			return
 		}
-		if mapped.Attached && mapped.Retiring {
+		needFresh := mapped.Attached && mapped.Retiring
+		var sleepVerifiedGateway string
+		if mapped.Attached && mapped.Tenant.Kind == "gateway" && sleepReader != nil {
+			sleepState, serr := sleepReader.GetGatewaySleepState(r.Context(), mapped.Tenant.GatewayID)
+			if serr != nil {
+				opts.Metrics.ObserveTenantBindingAttempt("sleep_state_error", "gateway")
+				if opts.Logger != nil {
+					opts.Logger.WarnContext(r.Context(), "[tenant-binding] gateway sleep state lookup failed", servicelogger.Fields{
+						"route":     r.URL.Path,
+						"gatewayId": mapped.Tenant.GatewayID,
+						"error":     serr.Error(),
+					})
+				}
+				server.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{
+					"error": "gateway sleep state unavailable",
+					"code":  GatewaySleepingDenialCode,
+				})
+				return
+			}
+			if IsGatewaySleepBlocked(sleepState) {
+				opts.Metrics.ObserveTenantBindingAttempt(GatewaySleepingDenialCode, "gateway")
+				if opts.Logger != nil {
+					opts.Logger.WarnContext(r.Context(), "[tenant-binding] rejected request from sleeping gateway", servicelogger.Fields{
+						"route":      r.URL.Path,
+						"gatewayId":  mapped.Tenant.GatewayID,
+						"sleepState": sleepState.SleepState,
+					})
+				}
+				server.WriteJSON(w, http.StatusForbidden, map[string]any{
+					"error": GatewaySleepingDenialReason,
+					"code":  GatewaySleepingDenialCode,
+				})
+				return
+			}
+			if requiresFreshTokenReviewForSleepState(sleepState, nowFn().UnixMilli()) {
+				needFresh = true
+			}
+			sleepVerifiedGateway = mapped.Tenant.GatewayID
+		}
+		if needFresh {
 			fresh, err := opts.Reviewer(r.Context(), token, ReviewOptions{Fresh: true})
 			if err != nil {
 				opts.Metrics.ObserveTenantBindingAttempt("reviewer_error", "none")
@@ -374,6 +466,9 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 			ctx := WithBoundTenant(r.Context(), bound)
 			if review.Namespace != "" {
 				ctx = withBoundTenantNamespace(ctx, review.Namespace)
+			}
+			if sleepVerifiedGateway != "" {
+				ctx = withVerifiedSleepStateGateway(ctx, sleepVerifiedGateway)
 			}
 			r = r.WithContext(ctx)
 		}
@@ -425,6 +520,7 @@ type FlowGatewayReader func(ctx context.Context, flowID string) (string, error)
 
 type TenantEnforcementOptions struct {
 	Store           TenantEnforcementStore
+	SleepState      GatewaySleepStateReader
 	ReadFlowGateway FlowGatewayReader
 	ProductRoutes   ProductTenantRoutes
 	EnforceWhen     func(r *http.Request) bool
@@ -753,6 +849,10 @@ func NewTenantRouter(policy TenantEnforcementOptions, upstream InternalUpstreamP
 }
 
 func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Handler) http.Handler {
+	sleepReader := opts.SleepState
+	if sleepReader == nil && opts.Store != nil {
+		sleepReader, _ = opts.Store.(GatewaySleepStateReader)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bound, hasBound := BoundTenantFromContext(r.Context())
 		enforce := ShouldEnforceTenantBinding(r, opts.ProductRoutes.TenantBoundAPIRoutes)
@@ -839,6 +939,52 @@ func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Han
 		if bound.Kind != "gateway" {
 			deny("request carries no gateway tenant binding")
 			return
+		}
+
+		if sleepReader != nil && !hasVerifiedSleepStateGateway(r.Context(), bound.GatewayID) {
+			sleepState, serr := sleepReader.GetGatewaySleepState(r.Context(), bound.GatewayID)
+			if serr != nil {
+				record.Decision = "denied"
+				record.Reason = "sleep_state_unavailable"
+				server.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{
+					"error": "gateway sleep state unavailable",
+					"code":  GatewaySleepingDenialCode,
+				})
+				record.ResponseCompleted = true
+				return
+			}
+			if IsGatewaySleepBlocked(sleepState) {
+				record.Decision = "denied"
+				record.Reason = GatewaySleepingDenialCode
+				denial := TenantDenial{
+					Method:  r.Method,
+					Path:    r.URL.Path,
+					Reason:  GatewaySleepingDenialCode,
+					Cause:   "policy",
+					Tenant:  bound,
+					AgentID: agentID,
+				}
+				if opts.OnDenied != nil {
+					opts.OnDenied(r.Context(), denial)
+				} else if opts.Store != nil {
+					var uidPtr *string
+					if bound.OwnerUID != "" {
+						uidPtr = &bound.OwnerUID
+					}
+					_ = opts.Store.RecordAccessDenial(r.Context(), time.Now().UnixMilli(), bound.GatewayID, uidPtr, GatewaySleepingDenialCode, map[string]any{
+						"method":     r.Method,
+						"path":       r.URL.Path,
+						"cause":      denial.Cause,
+						"sleepState": sleepState.SleepState,
+					})
+				}
+				server.WriteJSON(w, http.StatusForbidden, map[string]any{
+					"error": GatewaySleepingDenialReason,
+					"code":  GatewaySleepingDenialCode,
+				})
+				record.ResponseCompleted = true
+				return
+			}
 		}
 
 		gwIDs := requestedGatewayIDs(r, body)
@@ -1026,6 +1172,13 @@ func (a *PlatformStateTenantAdapter) FindGatewayRootByServiceAccountName(ctx con
 
 func (a *PlatformStateTenantAdapter) GetFleetRegistry(ctx context.Context, gatewayID string) (*platformstate.FleetRegistryRecord, error) {
 	return a.Store.FleetRegistry.Get(ctx, gatewayID)
+}
+
+func (a *PlatformStateTenantAdapter) GetGatewaySleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
+	if a == nil || a.Store == nil || a.Store.SleepState == nil {
+		return nil, nil
+	}
+	return a.Store.SleepState.Get(ctx, gatewayID)
 }
 
 func (a *PlatformStateTenantAdapter) FindVMRuntimeByInstanceID(ctx context.Context, instanceID string) (string, map[string]any, error) {

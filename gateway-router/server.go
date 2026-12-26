@@ -13,6 +13,7 @@ import (
 const GatewayEdgePort = 3001
 
 type ServerOptions struct {
+	Context                context.Context
 	Getenv                 func(string) string
 	Log                    LogFunc
 	Warn                   LogFunc
@@ -21,6 +22,7 @@ type ServerOptions struct {
 	UpstreamConnectTimeout time.Duration
 	UpstreamIdleTimeout    time.Duration
 	DialContext            func(ctx context.Context, network, addr string) (net.Conn, error)
+	SleepWake              *SleepWakeCoordinator
 }
 
 func GatewayTargetOrigin(namespace string, edgePort int, resolveVMOrigin func(string) string) func(surface, serviceID string) string {
@@ -124,6 +126,13 @@ func NewServer(opts ServerOptions) *Router {
 	}
 	allowLocalOrigins := getenv("OCTOGEE_ALLOW_LOCAL_ORIGINS") == "true"
 	dialContext := namespaceFallbackDialer(opts.DialContext, gatewayNamespace, namespace)
+	sleepWake := opts.SleepWake
+	if sleepWake == nil {
+		sleepWake = NewSleepWakeCoordinatorFromEnv(getenv, opts.DialContext, opts.Log, opts.Warn, opts.Info)
+		if sleepWake != nil {
+			sleepWake.Start(opts.Context)
+		}
+	}
 	return NewRouter(RouterOptions{
 		Namespace:              gatewayNamespace,
 		Log:                    opts.Log,
@@ -133,6 +142,7 @@ func NewServer(opts ServerOptions) *Router {
 		DialContext:            dialContext,
 		AllowedOrigins:         allowedOrigins,
 		AllowLocalOrigins:      allowLocalOrigins,
+		SleepWake:              sleepWake,
 	})
 }
 

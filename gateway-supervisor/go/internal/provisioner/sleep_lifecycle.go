@@ -1,0 +1,656 @@
+package provisioner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+)
+
+const (
+	PrepareSleepPath            = "/internal/lifecycle/prepare-sleep"
+	PostWakePath                = "/internal/lifecycle/post-wake"
+	defaultEdgeInternalURL      = "http://127.0.0.1:3001"
+	edgeLifecycleRequestTimeout = 15 * time.Second
+	edgeReadinessProbeTimeout   = 3 * time.Second
+	defaultK8sSATokenPath       = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+	defaultSidecarBrokerTokPath = "/var/run/secrets/octogee-sidecar-broker/token"
+	defaultDeviceAuthTokPath    = "/var/run/octogee/openclaw-device-auth/token"
+)
+
+type SleepLifecycleOptions struct {
+	RPC         GatewayRPCClient
+	EdgeBaseURL string
+	HTTPClient  *http.Client
+	Now         func() time.Time
+	FlushTokens func()
+}
+
+type PrepareSleepRequest struct {
+	Epoch       int64  `json:"epoch"`
+	GatewayID   string `json:"gatewayId"`
+	IdleSinceMs int64  `json:"idleSinceMs"`
+	Force       bool   `json:"force"`
+}
+
+type PrepareSleepResponse struct {
+	Ready                 bool              `json:"ready"`
+	Epoch                 int64             `json:"epoch"`
+	LastSeenPostByChannel map[string]string `json:"lastSeenPostByChannel"`
+	NextScheduledWakeAt   *int64            `json:"nextScheduledWakeAt"`
+	WalCheckpointed       bool              `json:"walCheckpointed"`
+	DatabaseSuspended     bool              `json:"databaseSuspended"`
+	MattermostSuspended   bool              `json:"mattermostSuspended"`
+}
+
+type PrepareSleepBusyResponse struct {
+	Ready  bool     `json:"ready"`
+	Reason string   `json:"reason"`
+	Active []string `json:"active"`
+	Detail string   `json:"detail"`
+}
+
+type PostWakeRequest struct {
+	Epoch                 int64             `json:"epoch"`
+	GatewayID             string            `json:"gatewayId"`
+	WakeMode              string            `json:"wakeMode"`
+	SleptAtMs             int64             `json:"sleptAtMs"`
+	WokeAtMs              int64             `json:"wokeAtMs"`
+	LastSeenPostByChannel map[string]string `json:"lastSeenPostByChannel"`
+}
+
+type PostWakeResponse struct {
+	Ready                    bool   `json:"ready"`
+	Epoch                    int64  `json:"epoch"`
+	PodUID                   string `json:"podUid"`
+	TokensRefreshed          bool   `json:"tokensRefreshed"`
+	DatabaseResumed          bool   `json:"databaseResumed"`
+	MattermostResumed        bool   `json:"mattermostResumed"`
+	ReplayedPosts            int    `json:"replayedPosts"`
+	CronReconciled           bool   `json:"cronReconciled"`
+	DashboardBridgeRefreshed bool   `json:"dashboardBridgeRefreshed"`
+}
+
+type edgeActivitySummary struct {
+	ActiveWebSockets        int64    `json:"activeWebSockets"`
+	ActiveControlUISessions int64    `json:"activeControlUISessions"`
+	ActiveDesktopStreams    int64    `json:"activeDesktopStreams"`
+	ActiveVoiceSessions     int64    `json:"activeVoiceSessions"`
+	ActiveExecStreams       int64    `json:"activeExecStreams"`
+	ActiveHttpRequests      int64    `json:"activeHttpRequests"`
+	LastActivityAtMs        int64    `json:"lastActivityAtMs"`
+	Busy                    bool     `json:"busy"`
+	BusyReasons             []string `json:"busyReasons"`
+}
+
+type edgePostWakeResponse struct {
+	OK                       bool `json:"ok"`
+	CachesFlushed            bool `json:"cachesFlushed"`
+	TokensReloaded           bool `json:"tokensReloaded"`
+	ReloadedTokenCount       int  `json:"reloadedTokenCount"`
+	DashboardBridgeRefreshed bool `json:"dashboardBridgeRefreshed"`
+}
+
+var allowedSleepBusyTokens = map[string]bool{
+	"llm_turn":                true,
+	"exec_process":            true,
+	"terminal_pty":            true,
+	"edge_ws":                 true,
+	"desktop_stream":          true,
+	"voice_session":           true,
+	"project_build":           true,
+	"external_channel_active": true,
+}
+
+func appendUniqueBusyToken(list *[]string, seen map[string]bool, token string) {
+	if !allowedSleepBusyTokens[token] || seen[token] {
+		return
+	}
+	seen[token] = true
+	*list = append(*list, token)
+}
+
+func resolveSleepRPC(opts ServerOptions) GatewayRPCClient {
+	if opts.SleepLifecycle != nil && opts.SleepLifecycle.RPC != nil {
+		return opts.SleepLifecycle.RPC
+	}
+	if opts.Lifecycle != nil && opts.Lifecycle.RPC != nil {
+		return opts.Lifecycle.RPC
+	}
+	if opts.Migration != nil && opts.Migration.RPC != nil {
+		return opts.Migration.RPC
+	}
+	return nil
+}
+
+func resolveEdgeBaseURL(opts ServerOptions, lookup func(string) string) string {
+	if opts.SleepLifecycle != nil && strings.TrimSpace(opts.SleepLifecycle.EdgeBaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(opts.SleepLifecycle.EdgeBaseURL), "/")
+	}
+	if raw := strings.TrimSpace(lookup("GATEWAY_EDGE_INTERNAL_URL")); raw != "" {
+		return strings.TrimRight(raw, "/")
+	}
+	return defaultEdgeInternalURL
+}
+
+func verifySleepLifecycleAuth(w http.ResponseWriter, r *http.Request, opts ServerOptions, jobID, rawBody string, nowMs int64, logFn func(string)) bool {
+	hasPub := strings.TrimSpace(opts.PublicKey) != ""
+	hasKey := strings.TrimSpace(opts.InternalServiceKey) != ""
+	if !hasPub && !hasKey {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "sleep lifecycle auth is not configured"})
+		return false
+	}
+	if sig := r.Header.Get(SignatureHeader); sig != "" {
+		if hasPub && VerifyFleetHTTPRequest(opts.PublicKey, FleetHTTPRequest{
+			Method:  r.Method,
+			Path:    requestPathForSignature(r),
+			JobID:   jobID,
+			RawBody: rawBody,
+		}, sig, nowMs) {
+			return true
+		}
+		logFn(fmt.Sprintf("[sleep-lifecycle] bad signature path=%s jobId=%s", requestPathForSignature(r), jobID))
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid signature"})
+		return false
+	}
+	if providedKey := r.Header.Get(InternalServiceKeyHeader); providedKey != "" {
+		if hasKey && constantTimeEquals(providedKey, opts.InternalServiceKey) {
+			return true
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return false
+	}
+	writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
+	return false
+}
+
+func fetchEdgeActivitySummary(ctx context.Context, edgeBaseURL string, httpClient *http.Client, lookup func(string) string) (edgeActivitySummary, error) {
+	resp, err := fleetbroker.InternalFetch(ctx, fleetbroker.FetchOptions{
+		Method:     http.MethodGet,
+		URL:        edgeBaseURL + "/internal/activity-summary",
+		Timeout:    edgeLifecycleRequestTimeout,
+		LookupEnv:  lookup,
+		HTTPClient: httpClient,
+	})
+	if err != nil {
+		return edgeActivitySummary{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return edgeActivitySummary{}, fmt.Errorf("gateway-edge activity-summary returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var out edgeActivitySummary
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+		return edgeActivitySummary{}, fmt.Errorf("invalid gateway-edge activity-summary JSON: %w", err)
+	}
+	return out, nil
+}
+
+func notifyEdgePostWake(ctx context.Context, edgeBaseURL string, httpClient *http.Client, lookup func(string) string, req PostWakeRequest) (edgePostWakeResponse, error) {
+	body, err := json.Marshal(map[string]any{
+		"epoch":     req.Epoch,
+		"gatewayId": req.GatewayID,
+		"wakeMode":  req.WakeMode,
+		"wokeAtMs":  req.WokeAtMs,
+	})
+	if err != nil {
+		return edgePostWakeResponse{}, err
+	}
+	resp, err := fleetbroker.InternalFetch(ctx, fleetbroker.FetchOptions{
+		Method:     http.MethodPost,
+		URL:        edgeBaseURL + "/internal/lifecycle/post-wake",
+		Headers:    map[string]string{"Content-Type": "application/json"},
+		Body:       body,
+		Timeout:    edgeLifecycleRequestTimeout,
+		LookupEnv:  lookup,
+		HTTPClient: httpClient,
+	})
+	if err != nil {
+		return edgePostWakeResponse{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return edgePostWakeResponse{}, fmt.Errorf("gateway-edge post-wake returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var out edgePostWakeResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+		return edgePostWakeResponse{}, fmt.Errorf("invalid gateway-edge post-wake JSON: %w", err)
+	}
+	return out, nil
+}
+
+func probeEdgeHealth(ctx context.Context, edgeBaseURL string, httpClient *http.Client) bool {
+	if httpClient == nil {
+		httpClient = defaultHealthClient
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, edgeReadinessProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, edgeBaseURL+"/health", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
+}
+
+func flushSupervisorTokenCaches(opts ServerOptions) {
+	if opts.Lifecycle != nil && opts.Lifecycle.Gitea != nil {
+		opts.Lifecycle.Gitea.FlushAllCachedTokens()
+	}
+	fleetbroker.CloseIdleConnections()
+	giteabroker.CloseIdleConnections()
+	if opts.SleepLifecycle != nil && opts.SleepLifecycle.FlushTokens != nil {
+		opts.SleepLifecycle.FlushTokens()
+	}
+}
+
+func reloadProjectedSATokensFromDisk(lookup func(string) string, now func() time.Time) (bool, error) {
+	paths := []string{
+		strings.TrimSpace(lookup("OCTOGEE_API_SA_TOKEN_PATH")),
+		strings.TrimSpace(lookup("OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH")),
+		strings.TrimSpace(lookup("OCTOGEE_SIDECAR_BROKER_TOKEN_PATH")),
+		defaultK8sSATokenPath,
+		strings.TrimSpace(lookup("OPENCLAW_GATEWAY_DEVICE_TOKEN_PATH")),
+		defaultSidecarBrokerTokPath,
+		defaultDeviceAuthTokPath,
+	}
+	seen := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		_ = fleetbroker.ReadProjectedToken(p)
+	}
+	apiTokenPath := strings.TrimSpace(lookup("OCTOGEE_API_SA_TOKEN_PATH"))
+	if apiTokenPath != "" {
+		if _, err := os.Stat(apiTokenPath); err == nil {
+			if !IsProjectedTokenFresh(apiTokenPath, now) {
+				return false, errors.New("projected API service account token on disk is expired or unreadable")
+			}
+		}
+	}
+	credTokenPath := strings.TrimSpace(lookup("OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH"))
+	if credTokenPath != "" {
+		if _, err := os.Stat(credTokenPath); err == nil {
+			if !IsProjectedTokenFresh(credTokenPath, now) {
+				return false, errors.New("projected gateway credential token on disk is expired or unreadable")
+			}
+		}
+	}
+	return true, nil
+}
+
+func isActiveTerminalSession(t GatewayTerminalSummary) bool {
+	if t.Exited {
+		return false
+	}
+	st := strings.ToLower(strings.TrimSpace(t.Status))
+	return st != "exited" && st != "closed" && st != "stopped"
+}
+
+func isMethodNotFoundRPCError(err error) bool {
+	var wire *OpenclawWireError
+	if !errors.As(err, &wire) {
+		return false
+	}
+	code := strings.ToUpper(strings.TrimSpace(wire.ServerCode))
+	return code == "METHOD_NOT_FOUND" || code == "UNKNOWN_METHOD"
+}
+
+func mountSleepLifecycleRoutes(
+	mux *http.ServeMux,
+	opts ServerOptions,
+	lookup func(string) string,
+	probeHealthz func(context.Context) bool,
+	logFn func(string),
+) {
+	nowFn := time.Now
+	if opts.SleepLifecycle != nil && opts.SleepLifecycle.Now != nil {
+		nowFn = opts.SleepLifecycle.Now
+	}
+	var httpClient *http.Client
+	if opts.SleepLifecycle != nil {
+		httpClient = opts.SleepLifecycle.HTTPClient
+	}
+
+	mux.HandleFunc("POST "+PrepareSleepPath, func(w http.ResponseWriter, r *http.Request) {
+		rawBody, err := readLimitedRawBody(r, DefaultMaxJSONBodyBytes)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		var req PrepareSleepRequest
+		if err := json.Unmarshal([]byte(rawBody), &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
+			return
+		}
+		if req.Epoch <= 0 || strings.TrimSpace(req.GatewayID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "epoch and gatewayId are required"})
+			return
+		}
+		if !verifySleepLifecycleAuth(w, r, opts, PrepareSleepJobID(req.Epoch, req.GatewayID), rawBody, nowFn().UnixMilli(), logFn) {
+			return
+		}
+		if opts.GatewayID != "" && req.GatewayID != opts.GatewayID {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "gatewayId does not address this gateway"})
+			return
+		}
+		rpc := resolveSleepRPC(opts)
+		if rpc == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "openclaw RPC client unavailable"})
+			return
+		}
+		edgeBaseURL := resolveEdgeBaseURL(opts, lookup)
+
+		// Step 1: Busy check across gateway-edge, OpenClaw sessions, terminals, and local runtime work (unless force=true).
+		if !req.Force {
+			var active []string
+			seen := make(map[string]bool)
+			var details []string
+
+			edgeSummary, err := fetchEdgeActivitySummary(r.Context(), edgeBaseURL, httpClient, lookup)
+			if err != nil {
+				logFn(fmt.Sprintf("[sleep-lifecycle] prepare-sleep edge activity check failed: %v", err))
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "gateway-edge activity check failed"})
+				return
+			}
+			for _, reason := range edgeSummary.BusyReasons {
+				appendUniqueBusyToken(&active, seen, reason)
+			}
+			if edgeSummary.ActiveWebSockets > 0 || edgeSummary.ActiveControlUISessions > 0 || edgeSummary.ActiveHttpRequests > 0 {
+				appendUniqueBusyToken(&active, seen, "edge_ws")
+				details = append(details, fmt.Sprintf("%d active edge websocket(s)", edgeSummary.ActiveWebSockets))
+			}
+			if edgeSummary.ActiveDesktopStreams > 0 {
+				appendUniqueBusyToken(&active, seen, "desktop_stream")
+				details = append(details, fmt.Sprintf("%d active desktop stream(s)", edgeSummary.ActiveDesktopStreams))
+			}
+			if edgeSummary.ActiveVoiceSessions > 0 {
+				appendUniqueBusyToken(&active, seen, "voice_session")
+				details = append(details, fmt.Sprintf("%d active voice session(s)", edgeSummary.ActiveVoiceSessions))
+			}
+			if edgeSummary.ActiveExecStreams > 0 {
+				appendUniqueBusyToken(&active, seen, "exec_process")
+				details = append(details, fmt.Sprintf("%d active exec stream(s)", edgeSummary.ActiveExecStreams))
+			}
+			if edgeSummary.Busy && len(active) == 0 {
+				appendUniqueBusyToken(&active, seen, "edge_ws")
+				details = append(details, "gateway-edge reported busy")
+			}
+
+			sessions, err := rpc.ActiveSessions(r.Context(), "")
+			if err != nil {
+				logFn(fmt.Sprintf("[sleep-lifecycle] prepare-sleep sessions.list failed: %v", err))
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "openclaw active sessions check failed"})
+				return
+			}
+			if len(sessions) > 0 {
+				appendUniqueBusyToken(&active, seen, "llm_turn")
+				details = append(details, fmt.Sprintf("%d active LLM session(s)", len(sessions)))
+			}
+
+			terminals, err := rpc.TerminalList(r.Context())
+			if err != nil && !isMethodNotFoundRPCError(err) {
+				logFn(fmt.Sprintf("[sleep-lifecycle] prepare-sleep terminal.list failed: %v", err))
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "openclaw terminal check failed"})
+				return
+			}
+			activeTerminals := 0
+			activeExecs := 0
+			activeBuilds := 0
+			for _, term := range terminals {
+				if !isActiveTerminalSession(term) {
+					continue
+				}
+				switch strings.ToLower(strings.TrimSpace(term.Kind)) {
+				case "exec":
+					activeExecs++
+				case "build", "project_build":
+					activeBuilds++
+				default:
+					activeTerminals++
+				}
+			}
+			if activeTerminals > 0 {
+				appendUniqueBusyToken(&active, seen, "terminal_pty")
+				details = append(details, fmt.Sprintf("%d active terminal session", activeTerminals))
+			}
+			if activeExecs > 0 {
+				appendUniqueBusyToken(&active, seen, "exec_process")
+				details = append(details, fmt.Sprintf("%d active exec process(es)", activeExecs))
+			}
+			if activeBuilds > 0 {
+				appendUniqueBusyToken(&active, seen, "project_build")
+				details = append(details, fmt.Sprintf("%d active project build(s)", activeBuilds))
+			}
+			if opts.Runtime != nil && opts.Runtime.ActiveProvisioning() > 0 {
+				appendUniqueBusyToken(&active, seen, "project_build")
+				details = append(details, "active provisioning in progress")
+			}
+
+			if len(active) > 0 {
+				writeJSON(w, http.StatusConflict, PrepareSleepBusyResponse{
+					Ready:  false,
+					Reason: "busy",
+					Active: active,
+					Detail: strings.Join(details, "; "),
+				})
+				return
+			}
+		}
+
+		// Step 2: Suspend Mattermost and guard external channel sockets.
+		mmRes, err := rpc.ChannelsMattermostSuspend(r.Context())
+		if err != nil {
+			logFn(fmt.Sprintf("[sleep-lifecycle] prepare-sleep channels.mattermost.suspend failed: %v", err))
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "mattermost suspend failed"})
+			return
+		}
+		if len(mmRes.ActiveExternalChannels) > 0 && !req.Force {
+			if mmRes.Suspended {
+				_, _ = rpc.ChannelsMattermostResume(r.Context(), MattermostResumeParams{
+					SinceMs:               mmRes.SuspendedAtMs,
+					LastSeenPostByChannel: mmRes.LastSeenPostByChannel,
+					ImmediateReconnect:    true,
+				})
+			}
+			writeJSON(w, http.StatusConflict, PrepareSleepBusyResponse{
+				Ready:  false,
+				Reason: "busy",
+				Active: []string{"external_channel_active"},
+				Detail: "active external channels: " + strings.Join(mmRes.ActiveExternalChannels, ", "),
+			})
+			return
+		}
+		if !mmRes.Suspended {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "mattermost suspend not acknowledged"})
+			return
+		}
+
+		// Step 3: Suspend database with WAL checkpoint and release advisory lock.
+		dbRes, err := rpc.DatabaseSuspend(r.Context(), true)
+		if err != nil || !dbRes.Suspended {
+			logFn(fmt.Sprintf("[sleep-lifecycle] prepare-sleep database.suspend failed: err=%v suspended=%v", err, dbRes.Suspended))
+			_, _ = rpc.ChannelsMattermostResume(r.Context(), MattermostResumeParams{
+				SinceMs:               mmRes.SuspendedAtMs,
+				LastSeenPostByChannel: mmRes.LastSeenPostByChannel,
+				ImmediateReconnect:    true,
+			})
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "database suspend failed"})
+			return
+		}
+
+		// Step 4: Flush short-lived credentials/tokens so they are not frozen into snapshot RAM.
+		flushSupervisorTokenCaches(opts)
+
+		lastSeen := mmRes.LastSeenPostByChannel
+		if lastSeen == nil {
+			lastSeen = map[string]string{}
+		}
+		writeJSON(w, http.StatusOK, PrepareSleepResponse{
+			Ready:                 true,
+			Epoch:                 req.Epoch,
+			LastSeenPostByChannel: lastSeen,
+			NextScheduledWakeAt:   nil,
+			WalCheckpointed:       dbRes.WalCheckpointed,
+			DatabaseSuspended:     dbRes.Suspended,
+			MattermostSuspended:   mmRes.Suspended,
+		})
+	})
+
+	mux.HandleFunc("POST "+PostWakePath, func(w http.ResponseWriter, r *http.Request) {
+		rawBody, err := readLimitedRawBody(r, DefaultMaxJSONBodyBytes)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		var req PostWakeRequest
+		if err := json.Unmarshal([]byte(rawBody), &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
+			return
+		}
+		if req.Epoch <= 0 || strings.TrimSpace(req.GatewayID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "epoch and gatewayId are required"})
+			return
+		}
+		nowMs := nowFn().UnixMilli()
+		if !verifySleepLifecycleAuth(w, r, opts, PostWakeJobID(req.Epoch, req.GatewayID), rawBody, nowMs, logFn) {
+			return
+		}
+		if opts.GatewayID != "" && req.GatewayID != opts.GatewayID {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "gatewayId does not address this gateway"})
+			return
+		}
+		if req.WokeAtMs <= 0 {
+			req.WokeAtMs = nowMs
+		}
+		rpc := resolveSleepRPC(opts)
+		if rpc == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "openclaw RPC client unavailable"})
+			return
+		}
+		edgeBaseURL := resolveEdgeBaseURL(opts, lookup)
+
+		// Step 1: Re-read Pod UID from Downward API file and re-bind ProcessGate & ReadinessGate.
+		podUID := identity.CurrentPodUID(lookup)
+		if podUID != "" {
+			if opts.Lifecycle != nil && opts.Lifecycle.ProcessGate != nil {
+				if _, err := opts.Lifecycle.ProcessGate.RebindPodUID(podUID); err != nil {
+					logFn(fmt.Sprintf("[sleep-lifecycle] post-wake ProcessGate rebind failed: %v", err))
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"ready": false, "error": "failed to rebind process gate podUid"})
+					return
+				}
+			}
+			if opts.Migration != nil && opts.Migration.ProcessGate != nil &&
+				(opts.Lifecycle == nil || opts.Migration.ProcessGate != opts.Lifecycle.ProcessGate) {
+				if _, err := opts.Migration.ProcessGate.RebindPodUID(podUID); err != nil {
+					logFn(fmt.Sprintf("[sleep-lifecycle] post-wake Migration ProcessGate rebind failed: %v", err))
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"ready": false, "error": "failed to rebind migration process gate podUid"})
+					return
+				}
+			}
+			if opts.Lifecycle != nil && opts.Lifecycle.ReadinessGate != nil {
+				if err := opts.Lifecycle.ReadinessGate.RebindPodUID(podUID); err != nil {
+					logFn(fmt.Sprintf("[sleep-lifecycle] post-wake ReadinessGate rebind failed: %v", err))
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"ready": false, "error": "failed to rebind readiness gate podUid"})
+					return
+				}
+			}
+			if opts.Migration != nil && opts.Migration.ReadinessGate != nil &&
+				(opts.Lifecycle == nil || opts.Migration.ReadinessGate != opts.Lifecycle.ReadinessGate) {
+				if err := opts.Migration.ReadinessGate.RebindPodUID(podUID); err != nil {
+					logFn(fmt.Sprintf("[sleep-lifecycle] post-wake Migration ReadinessGate rebind failed: %v", err))
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"ready": false, "error": "failed to rebind migration readiness gate podUid"})
+					return
+				}
+			}
+		}
+
+		// Step 2: Flush stale token caches and reload projected SA tokens from disk.
+		flushSupervisorTokenCaches(opts)
+		tokensRefreshed, err := reloadProjectedSATokensFromDisk(lookup, nowFn)
+		if err != nil {
+			logFn(fmt.Sprintf("[sleep-lifecycle] post-wake projected token reload failed: %v", err))
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": err.Error()})
+			return
+		}
+
+		// Step 3: Notify gateway-edge to flush monotonic/auth/ticket caches and refresh dashboard bridge synchronously.
+		edgeWake, err := notifyEdgePostWake(r.Context(), edgeBaseURL, httpClient, lookup, req)
+		if err != nil || !edgeWake.OK {
+			logFn(fmt.Sprintf("[sleep-lifecycle] post-wake gateway-edge notification failed: %v", err))
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "gateway-edge post-wake failed"})
+			return
+		}
+
+		// Step 4: Resume OpenClaw database, Mattermost channels (with immediate reconnect & replay), and reconcile cron.
+		dbRes, err := rpc.DatabaseResume(r.Context())
+		if err != nil || !dbRes.Resumed {
+			logFn(fmt.Sprintf("[sleep-lifecycle] post-wake database.resume failed: err=%v resumed=%v", err, dbRes.Resumed))
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "database resume failed"})
+			return
+		}
+		lastSeen := req.LastSeenPostByChannel
+		if lastSeen == nil {
+			lastSeen = map[string]string{}
+		}
+		mmRes, err := rpc.ChannelsMattermostResume(r.Context(), MattermostResumeParams{
+			SinceMs:               req.SleptAtMs,
+			LastSeenPostByChannel: lastSeen,
+			ImmediateReconnect:    true,
+		})
+		if err != nil || !mmRes.Resumed {
+			logFn(fmt.Sprintf("[sleep-lifecycle] post-wake channels.mattermost.resume failed: err=%v resumed=%v", err, mmRes.Resumed))
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "mattermost resume failed"})
+			return
+		}
+		cronRes, err := rpc.CronReconcileAfterSleep(r.Context(), req.SleptAtMs, req.WokeAtMs)
+		if err != nil || !cronRes.Reconciled {
+			logFn(fmt.Sprintf("[sleep-lifecycle] post-wake cron.reconcileAfterSleep failed: err=%v reconciled=%v", err, cronRes.Reconciled))
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "cron reconcile failed"})
+			return
+		}
+
+		// Step 5: Verify :3001 (gateway-edge) and :18789 (OpenClaw /healthz) readiness.
+		if !probeEdgeHealth(r.Context(), edgeBaseURL, httpClient) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "gateway-edge not ready after wake"})
+			return
+		}
+		if probeHealthz != nil && !probeHealthz(r.Context()) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "openclaw not ready after wake"})
+			return
+		}
+
+		writeJSON(w, http.StatusOK, PostWakeResponse{
+			Ready:                    true,
+			Epoch:                    req.Epoch,
+			PodUID:                   podUID,
+			TokensRefreshed:          tokensRefreshed,
+			DatabaseResumed:          dbRes.Resumed,
+			MattermostResumed:        mmRes.Resumed,
+			ReplayedPosts:            mmRes.ReplayedEvents,
+			CronReconciled:           cronRes.Reconciled,
+			DashboardBridgeRefreshed: edgeWake.DashboardBridgeRefreshed,
+		})
+	})
+}

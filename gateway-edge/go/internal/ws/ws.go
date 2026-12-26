@@ -148,6 +148,15 @@ func (c *Conn) addCloseHook(fn func(code uint16, reason string)) bool {
 	return true
 }
 
+func (c *Conn) AddCloseHook(fn func()) {
+	if fn == nil {
+		return
+	}
+	if !c.addCloseHook(func(uint16, string) { fn() }) {
+		fn()
+	}
+}
+
 func ComputeAcceptKey(key string) string {
 	h := sha1.New()
 	_, _ = io.WriteString(h, key)
@@ -851,9 +860,10 @@ func (t *ConnTracker) Drain(ctx context.Context, reason string) int {
 }
 
 type UpgradeRouter struct {
-	mu      sync.RWMutex
-	routes  []Route
-	tracker *ConnTracker
+	mu       sync.RWMutex
+	routes   []Route
+	tracker  *ConnTracker
+	onAccept func(pathname string, conn *Conn)
 }
 
 func NewUpgradeRouter() *UpgradeRouter {
@@ -863,6 +873,12 @@ func NewUpgradeRouter() *UpgradeRouter {
 func (u *UpgradeRouter) SetTracker(t *ConnTracker) {
 	u.mu.Lock()
 	u.tracker = t
+	u.mu.Unlock()
+}
+
+func (u *UpgradeRouter) SetOnAccept(fn func(pathname string, conn *Conn)) {
+	u.mu.Lock()
+	u.onAccept = fn
 	u.mu.Unlock()
 }
 
@@ -941,9 +957,13 @@ func (u *UpgradeRouter) Dispatch(w http.ResponseWriter, r *http.Request) bool {
 	}
 	u.mu.RLock()
 	tracker := u.tracker
+	onAccept := u.onAccept
 	u.mu.RUnlock()
 	if tracker != nil {
 		tracker.Track(conn)
+	}
+	if onAccept != nil {
+		onAccept(pathname, conn)
 	}
 	if matched.OnUpgrade != nil {
 		go matched.OnUpgrade(conn, r, ticket)

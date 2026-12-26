@@ -68,6 +68,17 @@ func handleListGateways(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
 		}
+		sleepByGw := map[string]*platformstate.GatewaySleepState{}
+		if deps.Store.SleepState != nil {
+			sleepRows, sErr := deps.Store.SleepState.List(ctx)
+			if sErr != nil {
+				writeClientError(w, http.StatusInternalServerError, errInternalError, sErr.Error())
+				return
+			}
+			for i := range sleepRows {
+				sleepByGw[sleepRows[i].GatewayID] = &sleepRows[i]
+			}
+		}
 		rtMap := make(map[string]platformstate.FleetRegistryRecord, len(runtimes))
 		for _, rt := range runtimes {
 			rtMap[rt.GatewayID] = rt
@@ -114,7 +125,7 @@ func handleListGateways(deps *ServerDeps) http.HandlerFunc {
 			if d, ok := diagByGw[root.GatewayID]; ok {
 				entry["podDiagnostics"] = d
 			}
-			enrichGatewaySummary(entry, root, rt, users, gwAssign, now.UnixMilli())
+			enrichGatewaySummary(entry, root, rt, users, gwAssign, now.UnixMilli(), sleepByGw[root.GatewayID])
 			gateways = append(gateways, entry)
 		}
 		// Retirement receipts decide which targets still need operator
@@ -500,10 +511,16 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 						return err
 					}
 				}
-				return tx.Gateways.PatchRoot(ctx, id, patchCopy, &platformstate.GatewayRootFence{
+				if err := tx.Gateways.PatchRoot(ctx, id, patchCopy, &platformstate.GatewayRootFence{
 					Revision:        root.Revision,
 					DesiredStatuses: []string{"running", "draining", "paused"},
-				})
+				}); err != nil {
+					return err
+				}
+				if newDesired, ok := patch["desiredRelease"].(int); ok {
+					return invalidateSnapshotOnReleaseChange(ctx, tx, id, newDesired, deps.Now().UnixMilli())
+				}
+				return nil
 			})
 			if pErr != nil {
 				var refusal *HTTPRefusalError
@@ -827,6 +844,9 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 					return err
 				}
 				rel = newRel
+				if err := invalidateSnapshotOnReleaseChange(ctx, tx, id, newRel, atMs); err != nil {
+					return err
+				}
 				enq, err := tx.Journal.EnqueueOperation(ctx, map[string]any{
 					"kind":      "rollout",
 					"status":    "pending",
@@ -959,6 +979,9 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 					return err
 				}
 				appended = newRel
+				if err := invalidateSnapshotOnReleaseChange(ctx, tx, id, newRel, atMs); err != nil {
+					return err
+				}
 				enq, err := tx.Journal.EnqueueOperation(ctx, map[string]any{
 					"kind":      "rollout",
 					"status":    "pending",
@@ -1047,6 +1070,30 @@ func handleGetGatewayReleaseBySHA(deps *ServerDeps) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, resolved)
 	}
+}
+
+func invalidateSnapshotOnReleaseChange(ctx context.Context, tx *platformstate.Store, gatewayID string, newDesiredRelease int, nowMs int64) error {
+	if tx == nil || tx.SleepState == nil {
+		return nil
+	}
+	ss, err := tx.SleepState.Get(ctx, gatewayID)
+	if err != nil || ss == nil {
+		return err
+	}
+	if ss.SnapshotRelease != nil && int64(newDesiredRelease) == *ss.SnapshotRelease {
+		return nil
+	}
+	if ss.SnapshotRef == nil && ss.SnapshotRelease == nil && ss.SleepState == platformstate.SleepStateAwake {
+		return nil
+	}
+	if err := tx.SleepState.InvalidateSnapshot(ctx, gatewayID, platformstate.WakeModeColdUpgrade, nowMs); err != nil {
+		var missing *platformstate.MissingRecordError
+		if errors.As(err, &missing) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func refuseDuringRuntimeRestart(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot) error {

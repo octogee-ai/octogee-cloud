@@ -299,6 +299,21 @@ spec:
             - name: TURN_CAPABILITY_ENFORCE
               value: {{ $.Values.turnCapability.enforce | default false | quote }}
             {{- end }}
+            - name: SLEEP_WAKE_SA_TOKEN_FILE
+              value: /var/run/secrets/octogee-fleet-sleep/token
+            {{- $sleepWake := (.Values.global).sleepWake | default dict }}
+            {{- if or $sleepWake.enabled $sleepWake.controllerUrl }}
+            - name: SLEEP_WAKE_CONTROLLER_URL
+              value: {{ $sleepWake.controllerUrl | default (printf "http://glm-controller-leader.%s.svc.cluster.local:8080" .Release.Namespace) | quote }}
+            {{- end }}
+            {{- with $sleepWake.mattermostWebhookSecretName }}
+            - name: OCTOGEE_SLEEP_WAKE_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: {{ $sleepWake.mattermostWebhookSecretKey | default "secret" | quote }}
+                  optional: {{ if hasKey $sleepWake "mattermostWebhookSecretOptional" }}{{ $sleepWake.mattermostWebhookSecretOptional }}{{ else }}true{{ end }}
+            {{- end }}
             {{- $secretEnv := .Values.secrets }}
             {{- range $path, $_ := .Files.Glob "**/secret-env.yaml" }}
             {{- $secretEnv = concat $secretEnv ($.Files.Get $path | fromYamlArray) }}
@@ -341,6 +356,9 @@ spec:
             - name: kubernetes-api-identity
               mountPath: /var/run/secrets/kubernetes-api
               readOnly: true
+            - name: sleep-wake-sa-token
+              mountPath: /var/run/secrets/octogee-fleet-sleep
+              readOnly: true
             {{- if (.Values.provisioningService).url }}
             - name: provisioning-service-token
               mountPath: /var/run/secrets/provisioning-service
@@ -375,6 +393,13 @@ spec:
                   items:
                     - key: ca.crt
                       path: ca.crt
+        - name: sleep-wake-sa-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: octogee-fleet-sleep
+                  expirationSeconds: 3600
         {{- if (.Values.provisioningService).url }}
         - name: provisioning-service-token
           projected:

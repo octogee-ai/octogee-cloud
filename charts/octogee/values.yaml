@@ -289,6 +289,23 @@ gatewayFleet:
     name: octogee-gateway
     preferSpot: true
     zones: []
+  # Optional GKE Pod Snapshot-compatible ComputeClass (non-E2 n2 machine family;
+  # E2 does not support gVisor Pod Snapshots). Defaults off.
+  snapshotComputeClass:
+    enabled: false
+    name: octogee-gateway-snapshot
+    preferSpot: true
+    zones: []
+  # Optional GKE Pod Snapshots (podsnapshot.gke.io/v1) storage config & policy
+  # for sleeping/resuming isolated Builder pods. Defaults off.
+  podSnapshots:
+    enabled: false
+    storageConfigName: octogee-gateway-snapshots
+    policyName: octogee-gateway-sleep-policy
+    gcsBucket: ""
+    pathPrefix: "pod-snapshots"
+    kmsKeyRef: ""
+    maxSnapshotCountPerGroup: 2
   # NOTE: the fleet-controller HTTP port now lives at
   # `.Values.global.fleetControllerPort`. Both the templates here and
   # the glm-controller subchart's Deployment env read from there so a

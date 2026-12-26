@@ -22,7 +22,9 @@ type releaseStatusGateway struct {
 	HeartbeatStatus  *string  `json:"heartbeatStatus"`
 	HeartbeatVersion *string  `json:"heartbeatVersion"`
 	LastHeartbeatAt  *float64 `json:"lastHeartbeatAt"`
+	SleepState       *string  `json:"sleepState,omitempty"`
 	Observation      string   `json:"observation"`
+	sleep            *platformstate.GatewaySleepState
 }
 
 type releaseCounts struct {
@@ -60,7 +62,18 @@ func handleReleaseStatus(deps *ServerDeps) http.HandlerFunc {
 			if err != nil {
 				return err
 			}
-			snapshot = projectReleaseStatus(roots, runtimes, tags, now)
+			var sleepByID map[string]*platformstate.GatewaySleepState
+			if tx.SleepState != nil {
+				rows, err := tx.SleepState.List(r.Context())
+				if err != nil {
+					return err
+				}
+				sleepByID = make(map[string]*platformstate.GatewaySleepState, len(rows))
+				for i := range rows {
+					sleepByID[rows[i].GatewayID] = &rows[i]
+				}
+			}
+			snapshot = projectReleaseStatus(roots, runtimes, tags, now, sleepByID)
 			return nil
 		})
 		if err != nil {
@@ -71,7 +84,11 @@ func handleReleaseStatus(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
-func projectReleaseStatus(roots []platformstate.GatewayRoot, runtimes []platformstate.FleetRegistryRecord, tags map[string]string, now int64) releaseStatus {
+func projectReleaseStatus(roots []platformstate.GatewayRoot, runtimes []platformstate.FleetRegistryRecord, tags map[string]string, now int64, sleepByID ...map[string]*platformstate.GatewaySleepState) releaseStatus {
+	var sleepMap map[string]*platformstate.GatewaySleepState
+	if len(sleepByID) > 0 {
+		sleepMap = sleepByID[0]
+	}
 	sort.Slice(roots, func(i, j int) bool { return roots[i].GatewayID < roots[j].GatewayID })
 	byID := make(map[string]*platformstate.FleetRegistryRecord, len(runtimes))
 	for i := range runtimes {
@@ -113,6 +130,11 @@ func projectReleaseStatus(roots []platformstate.GatewayRoot, runtimes []platform
 			if tag, ok := tags[id]; ok {
 				row.DesiredImageTag = &tag
 			}
+			if ss := sleepMap[id]; ss != nil {
+				row.sleep = ss
+				state := ss.SleepState
+				row.SleepState = &state
+			}
 			row.readRuntime(byID[id])
 			row.Observation = row.observe(now)
 		}
@@ -125,7 +147,7 @@ func projectReleaseStatus(roots []platformstate.GatewayRoot, runtimes []platform
 		default:
 			counts.Serving++
 		}
-		if row.Observation == "converged" {
+		if row.Observation == "converged" || row.Observation == "sleeping-current" {
 			counts.Converged++
 		} else {
 			counts.Blockers = append(counts.Blockers, id+": "+row.Observation)
@@ -163,6 +185,13 @@ func (g *releaseStatusGateway) observe(now int64) string {
 		return *g.DesiredStatus
 	case g.DesiredImageTag == nil || *g.DesiredImageTag == "":
 		return "missing-release"
+	case g.sleep != nil && g.sleep.SleepState == platformstate.SleepStateSleeping:
+		if g.LiveRelease != nil && *g.LiveRelease == *g.DesiredRelease &&
+			(g.sleep.SnapshotRelease == nil || *g.sleep.SnapshotRelease == int64(*g.DesiredRelease)) &&
+			g.sleep.WakeMode != platformstate.WakeModeColdUpgrade {
+			return "sleeping-current"
+		}
+		return "sleeping-behind"
 	case g.RuntimeRelease == nil:
 		return "missing-runtime"
 	case g.LiveRelease == nil || *g.LiveRelease != *g.DesiredRelease:

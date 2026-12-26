@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -9,6 +10,7 @@ import (
 const defaultGatewayEdgePort = 3001
 
 type serverOptions struct {
+	ctx          context.Context
 	env          map[string]string
 	log          func(string, map[string]any)
 	warn         func(string, map[string]any)
@@ -29,6 +31,21 @@ func newMattermostCallbackRouterHandler(opts serverOptions) (http.Handler, error
 		resolver := newVmRoutesResolver(vmRoutesFile, edgePort, opts.warn, opts.info)
 		resolveVmOrigin = resolver.resolve
 	}
+	var sleepWake *sleepWakeClient
+	sleepCfg, sleepEnabled, err := parseSleepWakeConfigFromEnv(opts.env)
+	if err != nil {
+		return nil, err
+	}
+	if sleepEnabled {
+		sleepCfg.transport = opts.transport
+		sleepCfg.log = opts.log
+		sleepCfg.warn = opts.warn
+		sleepCfg.info = opts.info
+		sleepWake, err = newSleepWakeClient(opts.ctx, sleepCfg)
+		if err != nil {
+			return nil, err
+		}
+	}
 	namespace := strings.TrimSpace(opts.env["K8S_NAMESPACE"])
 	if namespace == "" {
 		namespace = "default"
@@ -37,16 +54,24 @@ func newMattermostCallbackRouterHandler(opts serverOptions) (http.Handler, error
 	if gatewayNamespace == "" {
 		gatewayNamespace = namespace
 	}
-	return newAgentControlCallbackRouter(routerConfig{
+	handler, err := newAgentControlCallbackRouter(routerConfig{
 		namespace:        namespace,
 		gatewayNamespace: gatewayNamespace,
 		signingKey:       opts.env["AGENT_CONTROL_ROUTER_KEY"],
 		resolveVmOrigin:  resolveVmOrigin,
 		apiOrigin:        opts.apiOrigin,
 		targetOrigin:     opts.targetOrigin,
+		sleepWake:        sleepWake,
 		transport:        opts.transport,
 		log:              opts.log,
 	})
+	if err != nil {
+		if sleepWake != nil {
+			sleepWake.Close()
+		}
+		return nil, err
+	}
+	return handler, nil
 }
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {

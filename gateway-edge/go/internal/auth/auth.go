@@ -259,9 +259,47 @@ type UserIdentityProvider interface {
 	LoadUser(ctx context.Context, uid string) (map[string]any, error)
 }
 
+func FlushGlobalCaches() {
+	googleSigningKeys.Flush()
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
+	}
+}
+
+func ReloadProjectedTokens(getenv func(string) string) int {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	seen := make(map[string]struct{}, 5)
+	paths := []string{
+		strings.TrimSpace(getenv("OCTOGEE_API_SA_TOKEN_PATH")),
+		DefaultProjectedAPITokenPath,
+		strings.TrimSpace(getenv("OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH")),
+		DefaultGatewayCredTokenPath,
+		strings.TrimSpace(getenv("OCTOGEE_SIDECAR_BROKER_TOKEN_PATH")),
+		DefaultSidecarBrokerTokenPath,
+		DefaultK8sSATokenPath,
+		strings.TrimSpace(getenv("OPENCLAW_GATEWAY_DEVICE_TOKEN_PATH")),
+	}
+	reloaded := 0
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		if readTokenFile(p) != "" {
+			reloaded++
+		}
+	}
+	return reloaded
+}
+
 type cachedUserAnswer struct {
-	verified  VerifiedUser
-	expiresAt time.Time
+	verified    VerifiedUser
+	expiresAtMs int64
 }
 
 type BrokeredUserIdentityProvider struct {
@@ -414,11 +452,11 @@ func rememberBounded(m map[string]cachedUserAnswer, order *[]string, key string,
 func (p *BrokeredUserIdentityProvider) VerifyBearer(ctx context.Context, token string) (VerifiedUser, error) {
 	sum := sha256.Sum256([]byte(token))
 	key := hex.EncodeToString(sum[:])
-	now := p.now()
+	nowMs := p.now().UnixMilli()
 	p.mu.Lock()
 	gen := p.generation
 	cached, ok := p.byBearer[key]
-	if ok && !cached.expiresAt.After(now) {
+	if ok && cached.expiresAtMs <= nowMs {
 		delete(p.byBearer, key)
 		ok = false
 	}
@@ -435,7 +473,7 @@ func (p *BrokeredUserIdentityProvider) VerifyBearer(ctx context.Context, token s
 		}
 		return VerifiedUser{}, err
 	}
-	entry := cachedUserAnswer{verified: verified, expiresAt: p.now().Add(p.answerTTL)}
+	entry := cachedUserAnswer{verified: verified, expiresAtMs: p.now().UnixMilli() + p.answerTTL.Milliseconds()}
 	p.mu.Lock()
 	if p.generation == gen {
 		rememberBounded(p.byBearer, &p.bearerOrder, key, entry, p.maxEntries)
@@ -445,11 +483,23 @@ func (p *BrokeredUserIdentityProvider) VerifyBearer(ctx context.Context, token s
 	return verified, nil
 }
 
+func (p *BrokeredUserIdentityProvider) Flush() {
+	p.mu.Lock()
+	clear(p.byBearer)
+	p.bearerOrder = nil
+	clear(p.byUID)
+	p.uidOrder = nil
+	p.mu.Unlock()
+	if p.client != nil {
+		p.client.CloseIdleConnections()
+	}
+}
+
 func (p *BrokeredUserIdentityProvider) LoadUser(_ context.Context, uid string) (map[string]any, error) {
-	now := p.now()
+	nowMs := p.now().UnixMilli()
 	p.mu.Lock()
 	entry, ok := p.byUID[uid]
-	if ok && !entry.expiresAt.After(now) {
+	if ok && entry.expiresAtMs <= nowMs {
 		delete(p.byUID, uid)
 		ok = false
 	}
@@ -567,7 +617,7 @@ type K8sReviewerOptions struct {
 
 type cachedReview struct {
 	result ReviewResult
-	at     time.Time
+	atMs   int64
 }
 
 func parseK8sUsername(raw any) (ns, sa string, ok bool) {
@@ -683,7 +733,20 @@ func postTokenReview(ctx context.Context, client *http.Client, req TokenReviewHT
 	return TokenReviewHTTPResponse{Status: resp.StatusCode, Body: parsed}, nil
 }
 
-func NewKubernetesTokenReviewer(opts K8sReviewerOptions) Reviewer {
+type TokenReviewer struct {
+	transport  TokenReviewTransport
+	now        func() time.Time
+	ttlMs      int64
+	maxEntries int
+	opts       K8sReviewerOptions
+	getenv     func(string) string
+
+	mu    sync.Mutex
+	cache map[string]cachedReview
+	order []string
+}
+
+func NewTokenReviewer(opts K8sReviewerOptions) *TokenReviewer {
 	transport := opts.Transport
 	if transport == nil {
 		transport = newDefaultTokenReviewTransport()
@@ -704,90 +767,108 @@ func NewKubernetesTokenReviewer(opts K8sReviewerOptions) Reviewer {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	var mu sync.Mutex
-	cache := make(map[string]cachedReview)
-	order := make([]string, 0)
-
-	return func(ctx context.Context, jwt string) (ReviewResult, error) {
-		sum := sha256.Sum256([]byte(jwt))
-		key := hex.EncodeToString(sum[:])
-		t := now()
-		mu.Lock()
-		if c, ok := cache[key]; ok && t.Sub(c.at) < ttl {
-			mu.Unlock()
-			return c.result, nil
-		}
-		delete(cache, key)
-		mu.Unlock()
-
-		apiHost := opts.APIHost
-		if apiHost == "" {
-			apiHost = getenv("KUBERNETES_SERVICE_HOST")
-		}
-		if apiHost == "" {
-			apiHost = "kubernetes.default.svc"
-		}
-		apiPort := opts.APIPort
-		if apiPort == "" {
-			apiPort = getenv("KUBERNETES_SERVICE_PORT_HTTPS")
-		}
-		if apiPort == "" {
-			apiPort = "443"
-		}
-		tokPath := opts.ReviewerTokenPath
-		if tokPath == "" {
-			tokPath = DefaultK8sSATokenPath
-		}
-		caPath := opts.CAPath
-		if caPath == "" {
-			caPath = DefaultK8sCAPath
-		}
-		bearerBytes, err := os.ReadFile(tokPath)
-		if err != nil {
-			return ReviewResult{}, err
-		}
-		bearer := strings.TrimSpace(string(bearerBytes))
-		var ca string
-		if caBytes, err := os.ReadFile(caPath); err == nil {
-			ca = string(caBytes)
-		}
-		resp, err := transport(ctx, TokenReviewHTTPRequest{
-			URL:         fmt.Sprintf("https://%s:%s/apis/authentication.k8s.io/v1/tokenreviews", apiHost, apiPort),
-			BearerToken: bearer,
-			CA:          ca,
-			Body: map[string]any{
-				"apiVersion": "authentication.k8s.io/v1",
-				"kind":       "TokenReview",
-				"spec": map[string]any{
-					"token":     jwt,
-					"audiences": []string{TokenReviewAudience},
-				},
-			},
-		})
-		if err != nil {
-			return ReviewResult{}, err
-		}
-		if resp.Status < 200 || resp.Status >= 300 {
-			return ReviewResult{}, fmt.Errorf("TokenReview HTTP %d", resp.Status)
-		}
-		res := parseTokenReviewBody(resp.Body)
-		mu.Lock()
-		if res.Authenticated {
-			if _, exists := cache[key]; !exists {
-				for len(cache) >= maxEntries && len(order) > 0 {
-					oldest := order[0]
-					order = order[1:]
-					delete(cache, oldest)
-				}
-				order = append(order, key)
-			}
-			cache[key] = cachedReview{result: res, at: now()}
-		} else {
-			delete(cache, key)
-		}
-		mu.Unlock()
-		return res, nil
+	return &TokenReviewer{
+		transport:  transport,
+		now:        now,
+		ttlMs:      ttl.Milliseconds(),
+		maxEntries: maxEntries,
+		opts:       opts,
+		getenv:     getenv,
+		cache:      make(map[string]cachedReview),
+		order:      make([]string, 0),
 	}
+}
+
+func (r *TokenReviewer) Flush() {
+	r.mu.Lock()
+	clear(r.cache)
+	r.order = r.order[:0]
+	r.mu.Unlock()
+}
+
+func (r *TokenReviewer) Review(ctx context.Context, jwt string) (ReviewResult, error) {
+	sum := sha256.Sum256([]byte(jwt))
+	key := hex.EncodeToString(sum[:])
+	nowMs := r.now().UnixMilli()
+	r.mu.Lock()
+	if c, ok := r.cache[key]; ok && nowMs >= c.atMs && nowMs-c.atMs < r.ttlMs {
+		r.mu.Unlock()
+		return c.result, nil
+	}
+	delete(r.cache, key)
+	r.mu.Unlock()
+
+	apiHost := r.opts.APIHost
+	if apiHost == "" {
+		apiHost = r.getenv("KUBERNETES_SERVICE_HOST")
+	}
+	if apiHost == "" {
+		apiHost = "kubernetes.default.svc"
+	}
+	apiPort := r.opts.APIPort
+	if apiPort == "" {
+		apiPort = r.getenv("KUBERNETES_SERVICE_PORT_HTTPS")
+	}
+	if apiPort == "" {
+		apiPort = "443"
+	}
+	tokPath := r.opts.ReviewerTokenPath
+	if tokPath == "" {
+		tokPath = DefaultK8sSATokenPath
+	}
+	caPath := r.opts.CAPath
+	if caPath == "" {
+		caPath = DefaultK8sCAPath
+	}
+	bearerBytes, err := os.ReadFile(tokPath)
+	if err != nil {
+		return ReviewResult{}, err
+	}
+	bearer := strings.TrimSpace(string(bearerBytes))
+	var ca string
+	if caBytes, err := os.ReadFile(caPath); err == nil {
+		ca = string(caBytes)
+	}
+	resp, err := r.transport(ctx, TokenReviewHTTPRequest{
+		URL:         fmt.Sprintf("https://%s:%s/apis/authentication.k8s.io/v1/tokenreviews", apiHost, apiPort),
+		BearerToken: bearer,
+		CA:          ca,
+		Body: map[string]any{
+			"apiVersion": "authentication.k8s.io/v1",
+			"kind":       "TokenReview",
+			"spec": map[string]any{
+				"token":     jwt,
+				"audiences": []string{TokenReviewAudience},
+			},
+		},
+	})
+	if err != nil {
+		return ReviewResult{}, err
+	}
+	if resp.Status < 200 || resp.Status >= 300 {
+		return ReviewResult{}, fmt.Errorf("TokenReview HTTP %d", resp.Status)
+	}
+	res := parseTokenReviewBody(resp.Body)
+	r.mu.Lock()
+	if res.Authenticated {
+		if _, exists := r.cache[key]; !exists {
+			for len(r.cache) >= r.maxEntries && len(r.order) > 0 {
+				oldest := r.order[0]
+				r.order = r.order[1:]
+				delete(r.cache, oldest)
+			}
+			r.order = append(r.order, key)
+		}
+		r.cache[key] = cachedReview{result: res, atMs: r.now().UnixMilli()}
+	} else {
+		delete(r.cache, key)
+	}
+	r.mu.Unlock()
+	return res, nil
+}
+
+func NewKubernetesTokenReviewer(opts K8sReviewerOptions) Reviewer {
+	return NewTokenReviewer(opts).Review
 }
 
 type GatewayVMIdentityConfig struct {
@@ -1000,6 +1081,10 @@ func ResolveGatewayInternalAuthSecret(opts InternalAuthOptions) *GatewayInternal
 		}
 	}
 	return nil
+}
+
+func NewGatewayInternalReviewer(getenv func(string) string, kube Reviewer) (Reviewer, error) {
+	return gatewayInternalReviewer(getenv, kube)
 }
 
 func gatewayInternalReviewer(getenv func(string) string, kube Reviewer) (Reviewer, error) {
@@ -1396,19 +1481,19 @@ func IsDashboardAssetRequest(method, path string) bool {
 }
 
 type assetBucket struct {
-	tokens    float64
-	updatedAt time.Time
+	tokens      float64
+	updatedAtMs int64
 }
 
 type DashboardAssetLimiter struct {
-	mu          sync.Mutex
-	buckets     map[string]*assetBucket
-	nextSweepAt time.Time
-	maxKeys     int
-	burst       float64
-	refillPerS  float64
-	now         func() time.Time
-	trustHops   int
+	mu            sync.Mutex
+	buckets       map[string]*assetBucket
+	nextSweepAtMs int64
+	maxKeys       int
+	burst         float64
+	refillPerS    float64
+	now           func() time.Time
+	trustHops     int
 }
 
 func NewDashboardAssetLimiter(trustHops int) *DashboardAssetLimiter {
@@ -1429,20 +1514,21 @@ func (l *DashboardAssetLimiter) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		ip := ClientAddressKey(r, l.trustHops)
-		now := l.now()
+		nowMs := l.now().UnixMilli()
 		l.mu.Lock()
-		if !now.Before(l.nextSweepAt) {
+		if nowMs >= l.nextSweepAtMs {
 			for k, b := range l.buckets {
-				if b.tokens+now.Sub(b.updatedAt).Seconds()*l.refillPerS >= l.burst {
+				elapsedS := float64(nowMs-b.updatedAtMs) / 1000.0
+				if elapsedS < 0 || b.tokens+elapsedS*l.refillPerS >= l.burst {
 					delete(l.buckets, k)
 				}
 			}
-			l.nextSweepAt = now.Add(30 * time.Second)
+			l.nextSweepAtMs = nowMs + int64((30*time.Second)/time.Millisecond)
 		}
 		b := l.buckets[ip]
 		if b == nil {
 			if len(l.buckets) >= l.maxKeys {
-				retry := int(l.nextSweepAt.Sub(now).Seconds()) + 1
+				retry := int((l.nextSweepAtMs-nowMs)/1000) + 1
 				if retry < 1 {
 					retry = 1
 				}
@@ -1458,17 +1544,17 @@ func (l *DashboardAssetLimiter) Middleware(next http.Handler) http.Handler {
 				})
 				return
 			}
-			b = &assetBucket{tokens: l.burst, updatedAt: now}
+			b = &assetBucket{tokens: l.burst, updatedAtMs: nowMs}
 			l.buckets[ip] = b
 		}
-		elapsed := now.Sub(b.updatedAt).Seconds()
+		elapsed := float64(nowMs-b.updatedAtMs) / 1000.0
 		if elapsed > 0 {
 			b.tokens += elapsed * l.refillPerS
 			if b.tokens > l.burst {
 				b.tokens = l.burst
 			}
 		}
-		b.updatedAt = now
+		b.updatedAtMs = nowMs
 		if b.tokens < 1 {
 			retry := int((1.0-b.tokens)/l.refillPerS) + 1
 			l.mu.Unlock()
@@ -1490,18 +1576,18 @@ func (l *DashboardAssetLimiter) Middleware(next http.Handler) http.Handler {
 }
 
 type rateWindow struct {
-	count   int
-	resetAt time.Time
+	count     int
+	resetAtMs int64
 }
 
 type RateLimiter struct {
-	mu          sync.Mutex
-	windows     map[string]*rateWindow
-	limit       int
-	window      time.Duration
-	maxKeys     int
-	nextSweepAt time.Time
-	now         func() time.Time
+	mu            sync.Mutex
+	windows       map[string]*rateWindow
+	limit         int
+	window        time.Duration
+	maxKeys       int
+	nextSweepAtMs int64
+	now           func() time.Time
 }
 
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
@@ -1515,23 +1601,24 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 }
 
 func (rl *RateLimiter) Allow(key string) bool {
-	now := rl.now()
+	nowMs := rl.now().UnixMilli()
+	winMs := rl.window.Milliseconds()
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	if !now.Before(rl.nextSweepAt) {
+	if nowMs >= rl.nextSweepAtMs {
 		for k, v := range rl.windows {
-			if !now.Before(v.resetAt) {
+			if nowMs >= v.resetAtMs {
 				delete(rl.windows, k)
 			}
 		}
-		rl.nextSweepAt = now.Add(rl.window)
+		rl.nextSweepAtMs = nowMs + winMs
 	}
 	w := rl.windows[key]
-	if w == nil || !now.Before(w.resetAt) {
+	if w == nil || nowMs >= w.resetAtMs {
 		if w == nil && len(rl.windows) >= rl.maxKeys {
 			return true
 		}
-		rl.windows[key] = &rateWindow{count: 1, resetAt: now.Add(rl.window)}
+		rl.windows[key] = &rateWindow{count: 1, resetAtMs: nowMs + winMs}
 		return true
 	}
 	if w.count >= rl.limit {
@@ -1542,11 +1629,11 @@ func (rl *RateLimiter) Allow(key string) bool {
 }
 
 func (rl *RateLimiter) Exhausted(key string) bool {
-	now := rl.now()
+	nowMs := rl.now().UnixMilli()
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	w := rl.windows[key]
-	return w != nil && now.Before(w.resetAt) && w.count >= rl.limit
+	return w != nil && nowMs < w.resetAtMs && w.count >= rl.limit
 }
 
 func (rl *RateLimiter) Middleware(keyFn func(*http.Request) string, next http.Handler) http.Handler {

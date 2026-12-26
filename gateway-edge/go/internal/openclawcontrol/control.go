@@ -36,26 +36,28 @@ import (
 )
 
 const (
-	SessionCookieName         = "__Secure-octogee-openclaw"
-	SessionIdleTimeout        = 15 * time.Minute
-	MaxBrowserWSFrameBytes    = 1_048_576
-	MaxUpstreamWSFrameBytes   = 25 * 1024 * 1024
-	DefaultHTTPTimeout        = 15 * time.Second
-	DefaultRPCTimeout         = 15 * time.Second
-	DefaultMutationRPCTimeout = 30 * time.Second
-	DefaultLongRunningTimeout = 60 * time.Second
-	DefaultAuthInterval       = 10 * time.Second
-	DefaultMaxSockets         = 2
-	MobileMaxSockets          = 6
-	MobileMaxInFlight         = 8
-	DefaultMaxDesktopStreams  = 8
-	DefaultMaxInFlight        = 64
-	DefaultMutationLimit      = 30
-	DefaultMutationWindow     = 60 * time.Second
-	DashboardErrorEvent       = "octogee-openclaw-dashboard-error"
-	CapabilityHeartbeatFile   = "dashboard_bridge.capability.json"
-	CapabilityProtocol        = "openclaw-dashboard-bridge"
-	CapabilityProtocolVersion = 1
+	SessionCookieName            = "__Secure-octogee-openclaw"
+	WakeSessionCookieName        = "octogee_gw_session"
+	WakeSessionHMACSecretEnvName = "SLEEP_WAKE_AUTH_HMAC_SECRET"
+	SessionIdleTimeout           = 15 * time.Minute
+	MaxBrowserWSFrameBytes       = 1_048_576
+	MaxUpstreamWSFrameBytes      = 25 * 1024 * 1024
+	DefaultHTTPTimeout           = 15 * time.Second
+	DefaultRPCTimeout            = 15 * time.Second
+	DefaultMutationRPCTimeout    = 30 * time.Second
+	DefaultLongRunningTimeout    = 60 * time.Second
+	DefaultAuthInterval          = 10 * time.Second
+	DefaultMaxSockets            = 2
+	MobileMaxSockets             = 6
+	MobileMaxInFlight            = 8
+	DefaultMaxDesktopStreams     = 8
+	DefaultMaxInFlight           = 64
+	DefaultMutationLimit         = 30
+	DefaultMutationWindow        = 60 * time.Second
+	DashboardErrorEvent          = "octogee-openclaw-dashboard-error"
+	CapabilityHeartbeatFile      = "dashboard_bridge.capability.json"
+	CapabilityProtocol           = "openclaw-dashboard-bridge"
+	CapabilityProtocolVersion    = 1
 )
 
 func newUUID() string {
@@ -78,13 +80,13 @@ type Session struct {
 }
 
 type storedSession struct {
-	SID            string `json:"sid"`
-	UID            string `json:"uid"`
-	GID            string `json:"gid"`
-	WID            string `json:"wid"`
-	RID            string `json:"rid"`
-	AbsMs          int64  `json:"abs"`
-	lastActivityAt time.Time
+	SID              string `json:"sid"`
+	UID              string `json:"uid"`
+	GID              string `json:"gid"`
+	WID              string `json:"wid"`
+	RID              string `json:"rid"`
+	AbsMs            int64  `json:"abs"`
+	lastActivityAtMs int64
 }
 
 type SessionManager struct {
@@ -115,23 +117,24 @@ func NewSessionManager(key []byte, idle time.Duration, now func() time.Time) *Se
 }
 
 func (m *SessionManager) Issue(sessionID, uid, gatewayID, workspaceSlug, revisionID string, absExpiresAt time.Time) (Session, string, error) {
-	now := m.now()
-	if !absExpiresAt.After(now) {
+	nowMs := m.now().UnixMilli()
+	absMs := absExpiresAt.UnixMilli()
+	if absMs <= nowMs {
 		return Session{}, "", errors.New("absolute expiry must be in the future")
 	}
 	st := &storedSession{
-		SID:            sessionID,
-		UID:            uid,
-		GID:            gatewayID,
-		WID:            workspaceSlug,
-		RID:            revisionID,
-		AbsMs:          absExpiresAt.UnixMilli(),
-		lastActivityAt: now,
+		SID:              sessionID,
+		UID:              uid,
+		GID:              gatewayID,
+		WID:              workspaceSlug,
+		RID:              revisionID,
+		AbsMs:            absMs,
+		lastActivityAtMs: nowMs,
 	}
 	m.mu.Lock()
 	m.sessions[sessionID] = st
 	sess := m.projectLocked(st)
-	cookie := m.cookieForLocked(st, now)
+	cookie := m.cookieForLocked(st, nowMs)
 	m.mu.Unlock()
 	return sess, cookie, nil
 }
@@ -163,14 +166,15 @@ func (m *SessionManager) Verify(cookieHeader, gatewayID, revisionID string) (Ses
 	if payload.SID == "" || payload.UID == "" || payload.GID != gatewayID || payload.WID == "" || payload.RID != revisionID {
 		return Session{}, false
 	}
-	now := m.now()
+	nowMs := m.now().UnixMilli()
+	idleMs := m.idle.Milliseconds()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st := m.sessions[payload.SID]
 	if st == nil || st.UID != payload.UID || st.GID != payload.GID || st.WID != payload.WID || st.RID != payload.RID || st.AbsMs != payload.AbsMs {
 		return Session{}, false
 	}
-	if st.AbsMs <= now.UnixMilli() || !st.lastActivityAt.Add(m.idle).After(now) {
+	if st.AbsMs <= nowMs || st.lastActivityAtMs+idleMs <= nowMs {
 		delete(m.sessions, st.SID)
 		return Session{}, false
 	}
@@ -178,19 +182,20 @@ func (m *SessionManager) Verify(cookieHeader, gatewayID, revisionID string) (Ses
 }
 
 func (m *SessionManager) TouchSession(sess Session) (Session, string, bool) {
-	now := m.now()
+	nowMs := m.now().UnixMilli()
+	idleMs := m.idle.Milliseconds()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st := m.sessions[sess.SessionID]
 	if st == nil || st.UID != sess.UID || st.GID != sess.GatewayID || st.WID != sess.WorkspaceSlug || st.RID != sess.RevisionID || st.AbsMs != sess.AbsoluteExpiresAt.UnixMilli() {
 		return Session{}, "", false
 	}
-	if st.AbsMs <= now.UnixMilli() || !st.lastActivityAt.Add(m.idle).After(now) {
+	if st.AbsMs <= nowMs || st.lastActivityAtMs+idleMs <= nowMs {
 		delete(m.sessions, st.SID)
 		return Session{}, "", false
 	}
-	st.lastActivityAt = now
-	return m.projectLocked(st), m.cookieForLocked(st, now), true
+	st.lastActivityAtMs = nowMs
+	return m.projectLocked(st), m.cookieForLocked(st, nowMs), true
 }
 
 func (m *SessionManager) Revoke(sessionID string) {
@@ -199,11 +204,25 @@ func (m *SessionManager) Revoke(sessionID string) {
 	m.mu.Unlock()
 }
 
+func (m *SessionManager) PruneExpired() {
+	if m == nil {
+		return
+	}
+	nowMs := m.now().UnixMilli()
+	idleMs := m.idle.Milliseconds()
+	m.mu.Lock()
+	for sid, st := range m.sessions {
+		if st.AbsMs <= nowMs || st.lastActivityAtMs+idleMs <= nowMs {
+			delete(m.sessions, sid)
+		}
+	}
+	m.mu.Unlock()
+}
+
 func (m *SessionManager) projectLocked(st *storedSession) Session {
-	idleExp := st.lastActivityAt.Add(m.idle)
-	absExp := time.UnixMilli(st.AbsMs)
-	if absExp.Before(idleExp) {
-		idleExp = absExp
+	idleExpMs := st.lastActivityAtMs + m.idle.Milliseconds()
+	if st.AbsMs < idleExpMs {
+		idleExpMs = st.AbsMs
 	}
 	return Session{
 		SessionID:         st.SID,
@@ -211,18 +230,18 @@ func (m *SessionManager) projectLocked(st *storedSession) Session {
 		GatewayID:         st.GID,
 		WorkspaceSlug:     st.WID,
 		RevisionID:        st.RID,
-		IdleExpiresAt:     idleExp,
-		AbsoluteExpiresAt: absExp,
+		IdleExpiresAt:     time.UnixMilli(idleExpMs),
+		AbsoluteExpiresAt: time.UnixMilli(st.AbsMs),
 	}
 }
 
-func (m *SessionManager) cookieForLocked(st *storedSession, now time.Time) string {
+func (m *SessionManager) cookieForLocked(st *storedSession, nowMs int64) string {
 	raw, _ := json.Marshal(st)
 	body := base64.RawURLEncoding.EncodeToString(raw)
 	mac := hmac.New(sha256.New, m.key)
 	mac.Write([]byte(body))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	maxAge := int(time.UnixMilli(st.AbsMs).Sub(now).Seconds())
+	maxAge := int((st.AbsMs - nowMs) / 1000)
 	if maxAge < 1 {
 		maxAge = 1
 	}
@@ -250,11 +269,11 @@ type ResourceIdentity struct {
 }
 
 type limiterEntry struct {
-	sockets               int
-	desktopStreams        int
-	inFlight              int
-	mutationCount         int
-	mutationWindowStarted time.Time
+	sockets                 int
+	desktopStreams          int
+	inFlight                int
+	mutationCount           int
+	mutationWindowStartedMs int64
 }
 
 type ResourceLimiter struct {
@@ -291,6 +310,21 @@ func (s *Surface) MobileLimiter() *ResourceLimiter {
 	return s.mobileLimiter
 }
 
+func (s *Surface) FlushCaches() {
+	if s == nil {
+		return
+	}
+	if s.opts.AuthCache != nil {
+		s.opts.AuthCache.Flush()
+	}
+	if s.opts.DesktopTickets != nil {
+		s.opts.DesktopTickets.Flush()
+	}
+	if s.opts.Sessions != nil {
+		s.opts.Sessions.PruneExpired()
+	}
+}
+
 func (l *ResourceLimiter) key(id ResourceIdentity) string {
 	return id.UID + "\x00" + id.GatewayID + "\x00" + id.SessionID
 }
@@ -298,7 +332,7 @@ func (l *ResourceLimiter) key(id ResourceIdentity) string {
 func (l *ResourceLimiter) entryLocked(k string) *limiterEntry {
 	e := l.entries[k]
 	if e == nil {
-		e = &limiterEntry{mutationWindowStarted: l.now()}
+		e = &limiterEntry{mutationWindowStartedMs: l.now().UnixMilli()}
 		l.entries[k] = e
 	}
 	return e
@@ -381,12 +415,13 @@ func (l *ResourceLimiter) AcquireRequest(id ResourceIdentity) (func(), bool) {
 
 func (l *ResourceLimiter) ConsumeMutation(id ResourceIdentity) bool {
 	k := l.key(id)
-	now := l.now()
+	nowMs := l.now().UnixMilli()
+	winMs := l.mutationWindow.Milliseconds()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	e := l.entryLocked(k)
-	if !now.Before(e.mutationWindowStarted.Add(l.mutationWindow)) {
-		e.mutationWindowStarted = now
+	if nowMs >= e.mutationWindowStartedMs+winMs || nowMs < e.mutationWindowStartedMs {
+		e.mutationWindowStartedMs = nowMs
 		e.mutationCount = 0
 	}
 	if e.mutationCount >= l.mutationLimit {
@@ -397,11 +432,11 @@ func (l *ResourceLimiter) ConsumeMutation(id ResourceIdentity) bool {
 }
 
 type DesktopObserverTicket struct {
-	SessionID  string
-	GatewayID  string
-	RevisionID string
-	Path       string
-	ExpiresAt  time.Time
+	SessionID   string
+	GatewayID   string
+	RevisionID  string
+	Path        string
+	ExpiresAtMs int64
 }
 
 type DesktopObserverTickets struct {
@@ -422,12 +457,21 @@ func NewDesktopObserverTickets(now func() time.Time) *DesktopObserverTickets {
 	}
 }
 
-func (d *DesktopObserverTickets) sweepLocked(now time.Time) {
+func (d *DesktopObserverTickets) sweepLocked(nowMs int64) {
 	for tok, t := range d.pending {
-		if !t.ExpiresAt.After(now) {
+		if t.ExpiresAtMs <= nowMs {
 			delete(d.pending, tok)
 		}
 	}
+}
+
+func (d *DesktopObserverTickets) Flush() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	clear(d.pending)
+	d.mu.Unlock()
 }
 
 func (d *DesktopObserverTickets) Project(frame map[string]any, sess Session) (map[string]any, error) {
@@ -447,25 +491,25 @@ func (d *DesktopObserverTickets) Project(frame map[string]any, sess Session) (ma
 	if transport != "rfb" || !desktopWsPathRe.MatchString(wsPath) || !okExp {
 		return nil, errors.New("OpenClaw returned an invalid desktop observer response")
 	}
-	now := d.now()
+	nowMs := d.now().UnixMilli()
 	d.mu.Lock()
-	d.sweepLocked(now)
+	d.sweepLocked(nowMs)
 	if len(d.pending) >= 128 {
 		d.mu.Unlock()
 		return nil, errors.New("too many unclaimed desktop observers")
 	}
 	tok := newUUID()
-	exp := time.UnixMilli(int64(expMs))
-	maxExp := now.Add(30 * time.Second)
-	if maxExp.Before(exp) {
+	exp := int64(expMs)
+	maxExp := nowMs + int64((30*time.Second)/time.Millisecond)
+	if maxExp < exp {
 		exp = maxExp
 	}
 	d.pending[tok] = DesktopObserverTicket{
-		SessionID:  sess.SessionID,
-		GatewayID:  sess.GatewayID,
-		RevisionID: sess.RevisionID,
-		Path:       wsPath,
-		ExpiresAt:  exp,
+		SessionID:   sess.SessionID,
+		GatewayID:   sess.GatewayID,
+		RevisionID:  sess.RevisionID,
+		Path:        wsPath,
+		ExpiresAtMs: exp,
 	}
 	d.mu.Unlock()
 	out := cloneMap(frame)
@@ -476,10 +520,10 @@ func (d *DesktopObserverTickets) Project(frame map[string]any, sess Session) (ma
 }
 
 func (d *DesktopObserverTickets) Redeem(token string, sess Session) (string, bool) {
-	now := d.now()
+	nowMs := d.now().UnixMilli()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.sweepLocked(now)
+	d.sweepLocked(nowMs)
 	t, ok := d.pending[token]
 	if !ok || t.SessionID != sess.SessionID || t.GatewayID != sess.GatewayID || t.RevisionID != sess.RevisionID {
 		return "", false
@@ -679,7 +723,7 @@ type AuthorizationCache struct {
 	ttl     time.Duration
 	now     func() time.Time
 	broker  Broker
-	entries map[string]time.Time
+	entries map[string]int64
 }
 
 func NewAuthorizationCache(broker Broker, ttl time.Duration) *AuthorizationCache {
@@ -690,21 +734,30 @@ func NewAuthorizationCache(broker Broker, ttl time.Duration) *AuthorizationCache
 		ttl:     ttl,
 		now:     time.Now,
 		broker:  broker,
-		entries: make(map[string]time.Time),
+		entries: make(map[string]int64),
 	}
+}
+
+func (c *AuthorizationCache) Flush() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
 }
 
 func (c *AuthorizationCache) Authorize(ctx context.Context, sessionID, gatewayID, revisionID string, forceRefresh bool) (bool, error) {
 	key := gatewayID + "\x00" + revisionID + "\x00" + sessionID
-	now := c.now()
+	nowMs := c.now().UnixMilli()
 	c.mu.Lock()
-	for k, exp := range c.entries {
-		if !exp.After(now) {
+	for k, expMs := range c.entries {
+		if expMs <= nowMs {
 			delete(c.entries, k)
 		}
 	}
 	if !forceRefresh {
-		if exp, ok := c.entries[key]; ok && exp.After(now) {
+		if expMs, ok := c.entries[key]; ok && expMs > nowMs {
 			c.mu.Unlock()
 			return true, nil
 		}
@@ -716,7 +769,7 @@ func (c *AuthorizationCache) Authorize(ctx context.Context, sessionID, gatewayID
 	if err != nil || !allowed {
 		delete(c.entries, key)
 	} else {
-		c.entries[key] = c.now().Add(c.ttl)
+		c.entries[key] = c.now().UnixMilli() + c.ttl.Milliseconds()
 	}
 	c.mu.Unlock()
 	return allowed, err
@@ -1054,37 +1107,39 @@ func writeDashboardFailure(w http.ResponseWriter, r *http.Request, frameAncestor
 }
 
 type SurfaceOptions struct {
-	GatewayID          string
-	RevisionID         string
-	GatewayClass       string
-	AppOrigin          string
-	APIOrigin          string
-	UpstreamBase       *url.URL
-	Sessions           *SessionManager
-	Broker             Broker
-	AuthCache          *AuthorizationCache
-	Limiter            *ResourceLimiter
-	MobileLimiter      *ResourceLimiter
-	DesktopTickets     *DesktopObserverTickets
-	WorkspaceServing   WorkspaceServingResolver
-	LoadGatewayToken   func(ctx context.Context, gatewayID string) (string, error)
-	HTTPTimeout        time.Duration
-	RPCTimeout         time.Duration
-	MobileWriteTimeout time.Duration
-	AuthInterval       time.Duration
-	Metrics            *metrics.EdgeMetrics
-	Logger             *logging.Logger
-	Client             *http.Client
-	DialContext        func(ctx context.Context, network, addr string) (net.Conn, error)
-	Getenv             func(string) string
-	TrustHops          int
+	GatewayID               string
+	RevisionID              string
+	GatewayClass            string
+	AppOrigin               string
+	APIOrigin               string
+	UpstreamBase            *url.URL
+	Sessions                *SessionManager
+	Broker                  Broker
+	AuthCache               *AuthorizationCache
+	Limiter                 *ResourceLimiter
+	MobileLimiter           *ResourceLimiter
+	DesktopTickets          *DesktopObserverTickets
+	WorkspaceServing        WorkspaceServingResolver
+	LoadGatewayToken        func(ctx context.Context, gatewayID string) (string, error)
+	HTTPTimeout             time.Duration
+	RPCTimeout              time.Duration
+	MobileWriteTimeout      time.Duration
+	AuthInterval            time.Duration
+	Metrics                 *metrics.EdgeMetrics
+	Logger                  *logging.Logger
+	Client                  *http.Client
+	DialContext             func(ctx context.Context, network, addr string) (net.Conn, error)
+	Getenv                  func(string) string
+	TrustHops               int
+	SleepWakeAuthHMACSecret []byte
 }
 
 type Surface struct {
-	opts          SurfaceOptions
-	mobileLimiter *ResourceLimiter
-	metricID      map[string]string
-	navLimiter    *auth.RateLimiter
+	opts           SurfaceOptions
+	mobileLimiter  *ResourceLimiter
+	metricID       map[string]string
+	navLimiter     *auth.RateLimiter
+	wakeHMACSecret []byte
 }
 
 func NewSurface(opts SurfaceOptions) (*Surface, error) {
@@ -1166,6 +1221,12 @@ func NewSurface(opts SurfaceOptions) (*Surface, error) {
 			opts.TrustHops = 2
 		}
 	}
+	var wakeSecret []byte
+	if len(opts.SleepWakeAuthHMACSecret) > 0 {
+		wakeSecret = append([]byte(nil), opts.SleepWakeAuthHMACSecret...)
+	} else if raw := opts.Getenv(WakeSessionHMACSecretEnvName); strings.TrimSpace(raw) != "" {
+		wakeSecret = parseWakeHMACSecret(raw)
+	}
 	return &Surface{
 		opts:          opts,
 		mobileLimiter: opts.MobileLimiter,
@@ -1174,8 +1235,78 @@ func NewSurface(opts SurfaceOptions) (*Surface, error) {
 			"revision_id":   opts.RevisionID,
 			"gateway_class": opts.GatewayClass,
 		},
-		navLimiter: auth.NewRateLimiter(240, time.Minute),
+		navLimiter:     auth.NewRateLimiter(240, time.Minute),
+		wakeHMACSecret: wakeSecret,
 	}, nil
+}
+
+type wakeSessionCookieClaims struct {
+	GatewayID string `json:"gatewayId"`
+	UID       string `json:"uid"`
+	Exp       int64  `json:"exp"`
+}
+
+func parseWakeHMACSecret(raw string) []byte {
+	for _, part := range strings.Split(raw, ",") {
+		s := strings.TrimSpace(part)
+		if s == "" {
+			continue
+		}
+		if b64, ok := strings.CutPrefix(s, "base64:"); ok {
+			if dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64)); err == nil && len(dec) > 0 {
+				return dec
+			}
+		}
+		if hx, ok := strings.CutPrefix(s, "hex:"); ok {
+			if dec, err := hex.DecodeString(strings.TrimSpace(hx)); err == nil && len(dec) > 0 {
+				return dec
+			}
+		}
+		return []byte(s)
+	}
+	return nil
+}
+
+func (s *Surface) wakeSessionCookie(sess Session) string {
+	if len(s.wakeHMACSecret) == 0 || sess.GatewayID == "" || sess.UID == "" || sess.AbsoluteExpiresAt.IsZero() {
+		return ""
+	}
+	now := time.Now()
+	if s.opts.Sessions != nil && s.opts.Sessions.now != nil {
+		now = s.opts.Sessions.now()
+	}
+	if !sess.AbsoluteExpiresAt.After(now) {
+		return ""
+	}
+	exp := sess.AbsoluteExpiresAt.Unix()
+	if exp <= now.Unix() {
+		exp = (sess.AbsoluteExpiresAt.UnixMilli() + 999) / 1000
+	}
+	raw, err := json.Marshal(wakeSessionCookieClaims{
+		GatewayID: sess.GatewayID,
+		UID:       sess.UID,
+		Exp:       exp,
+	})
+	if err != nil {
+		return ""
+	}
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, s.wakeHMACSecret)
+	mac.Write([]byte(payload))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	maxAge := int(sess.AbsoluteExpiresAt.Sub(now) / time.Second)
+	if maxAge < 1 {
+		maxAge = 1
+	}
+	return fmt.Sprintf("%s=%s.%s; Path=/g/%s; HttpOnly; Secure; SameSite=Lax; Max-Age=%d",
+		WakeSessionCookieName, payload, sig, sess.GatewayID, maxAge)
+}
+
+func (s *Surface) writeSessionCookies(w http.ResponseWriter, sessionCookie string, sess Session) {
+	w.Header().Set("Set-Cookie", sessionCookie)
+	if wakeCookie := s.wakeSessionCookie(sess); wakeCookie != "" {
+		w.Header().Add("Set-Cookie", wakeCookie)
+	}
 }
 
 func (s *Surface) recordHTTP(kind, outcome string, dur time.Duration) {
@@ -1343,13 +1474,13 @@ func (s *Surface) handleLaunch(w http.ResponseWriter, r *http.Request, gwID, tic
 		return
 	}
 	s.recordSession("redeem", "ok")
-	_, cookie, err := s.opts.Sessions.Issue(sessID, redeemed.UID, gwID, redeemed.WorkspaceSlug, s.opts.RevisionID, time.UnixMilli(redeemed.ExpiresAt))
+	sess, cookie, err := s.opts.Sessions.Issue(sessID, redeemed.UID, gwID, redeemed.WorkspaceSlug, s.opts.RevisionID, time.UnixMilli(redeemed.ExpiresAt))
 	if err != nil {
 		writeDashboardFailure(w, r, s.opts.AppOrigin, http.StatusUnauthorized, map[string]any{"error": "dashboard-session-invalid", "relaunch": true})
 		return
 	}
 	setDashboardSecurityHeaders(w, s.opts.AppOrigin, "")
-	w.Header().Set("Set-Cookie", cookie)
+	s.writeSessionCookies(w, cookie, sess)
 	w.Header().Set("Location", fmt.Sprintf("/g/%s/openclaw/%s", gwID, page))
 	outcome = "ok"
 	w.WriteHeader(http.StatusSeeOther)
@@ -1408,7 +1539,7 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 		auth.WriteJSONError(w, http.StatusNotFound, "dashboard-resource-not-found")
 		return
 	}
-	_, touchedCookie, ok := s.opts.Sessions.TouchSession(sess)
+	touchedSess, touchedCookie, ok := s.opts.Sessions.TouchSession(sess)
 	if !ok {
 		outcome = "policy_denied"
 		writeDashboardFailure(w, r, s.opts.AppOrigin, http.StatusUnauthorized, map[string]any{"error": "dashboard-session-invalid", "relaunch": true})
@@ -1488,7 +1619,7 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 	defer upResp.Body.Close()
 	if upResp.StatusCode == http.StatusPartialContent {
 		outcome = "upstream_unavailable"
-		w.Header().Set("Set-Cookie", touchedCookie)
+		s.writeSessionCookies(w, touchedCookie, touchedSess)
 		writeDashboardFailure(w, r, s.opts.AppOrigin, http.StatusBadGateway, map[string]any{"error": "openclaw-partial-response-rejected"})
 		return
 	}
@@ -1521,7 +1652,7 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 		w.Header()["Content-Type"] = nil
 	}
 	setDashboardSecurityHeaders(w, s.opts.AppOrigin, upstreamCSPs...)
-	w.Header().Set("Set-Cookie", touchedCookie)
+	s.writeSessionCookies(w, touchedCookie, touchedSess)
 	if upResp.StatusCode < 500 {
 		outcome = "ok"
 	} else {
@@ -2335,12 +2466,101 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 	wg.Wait()
 }
 
-func StartCapabilityHeartbeat(getenv func(string) string, interval time.Duration, logErr func(error)) (func(), error) {
+type CapabilityHeartbeat struct {
+	mu          sync.Mutex
+	openclawDir string
+	revID       string
+	instID      string
+	target      string
+	tmp         string
+	stopOnce    sync.Once
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+}
+
+func PublishCapabilityOnce(getenv func(string) string, instID string) error {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	openclawDir := strings.TrimSpace(getenv("OPENCLAW_DIR"))
+	revID := strings.TrimSpace(getenv("GATEWAY_REVISION_ID"))
+	if openclawDir == "" || revID == "" {
+		return errors.New("OPENCLAW_DIR and GATEWAY_REVISION_ID are required for dashboard capability heartbeat")
+	}
+	if instID == "" {
+		instID = newUUID()
+	}
+	target := filepath.Join(openclawDir, CapabilityHeartbeatFile)
+	tmp := target + "." + instID + ".tmp"
+	return publishCapabilityFile(openclawDir, revID, instID, target, tmp)
+}
+
+func publishCapabilityFile(openclawDir, revID, instID, target, tmp string) error {
+	statusRaw, err := os.ReadFile(filepath.Join(openclawDir, "system_config.status.json"))
+	if err != nil {
+		return err
+	}
+	var st struct {
+		OpenClawVersion string `json:"openclawVersion"`
+		OpenClawForkSHA string `json:"openclawForkSha"`
+	}
+	if err := json.Unmarshal(statusRaw, &st); err != nil || strings.TrimSpace(st.OpenClawVersion) == "" || strings.TrimSpace(st.OpenClawForkSHA) == "" {
+		return errors.New("OpenClaw runtime identity status is unavailable")
+	}
+	if err := os.MkdirAll(openclawDir, 0o755); err != nil {
+		return err
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"protocol":        CapabilityProtocol,
+		"version":         CapabilityProtocolVersion,
+		"revisionId":      revID,
+		"openclawVersion": strings.TrimSpace(st.OpenClawVersion),
+		"openclawForkSha": strings.TrimSpace(st.OpenClawForkSHA),
+		"instanceId":      instID,
+		"observedAt":      time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+	})
+	if err := os.WriteFile(tmp, append(payload, '\n'), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, target)
+}
+
+func (h *CapabilityHeartbeat) RefreshNow() error {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return publishCapabilityFile(h.openclawDir, h.revID, h.instID, h.target, h.tmp)
+}
+
+func (h *CapabilityHeartbeat) Stop() {
+	if h == nil {
+		return
+	}
+	h.stopOnce.Do(func() {
+		close(h.stopCh)
+		<-h.doneCh
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if raw, err := os.ReadFile(h.target); err == nil {
+			var cur struct {
+				InstanceID string `json:"instanceId"`
+			}
+			if json.Unmarshal(raw, &cur) == nil && cur.InstanceID == h.instID {
+				_ = os.Remove(h.target)
+			}
+		}
+		_ = os.Remove(h.tmp)
+	})
+}
+
+func NewCapabilityHeartbeat(getenv func(string) string, interval time.Duration, logErr func(error)) (*CapabilityHeartbeat, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
 	if getenv("OPENCLAW_DASHBOARD_BRIDGE_ENABLED") != "true" {
-		return func() {}, nil
+		return nil, nil
 	}
 	openclawDir := strings.TrimSpace(getenv("OPENCLAW_DIR"))
 	revID := strings.TrimSpace(getenv("GATEWAY_REVISION_ID"))
@@ -2355,68 +2575,45 @@ func StartCapabilityHeartbeat(getenv func(string) string, interval time.Duration
 	tmp := target + "." + instID + ".tmp"
 	_ = os.Remove(target)
 
-	publish := func() error {
-		statusRaw, err := os.ReadFile(filepath.Join(openclawDir, "system_config.status.json"))
-		if err != nil {
-			return err
-		}
-		var st struct {
-			OpenClawVersion string `json:"openclawVersion"`
-			OpenClawForkSHA string `json:"openclawForkSha"`
-		}
-		if err := json.Unmarshal(statusRaw, &st); err != nil || strings.TrimSpace(st.OpenClawVersion) == "" || strings.TrimSpace(st.OpenClawForkSHA) == "" {
-			return errors.New("OpenClaw runtime identity status is unavailable")
-		}
-		if err := os.MkdirAll(openclawDir, 0o755); err != nil {
-			return err
-		}
-		payload, _ := json.Marshal(map[string]any{
-			"protocol":        CapabilityProtocol,
-			"version":         CapabilityProtocolVersion,
-			"revisionId":      revID,
-			"openclawVersion": strings.TrimSpace(st.OpenClawVersion),
-			"openclawForkSha": strings.TrimSpace(st.OpenClawForkSHA),
-			"instanceId":      instID,
-			"observedAt":      time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
-		})
-		if err := os.WriteFile(tmp, append(payload, '\n'), 0o600); err != nil {
-			return err
-		}
-		return os.Rename(tmp, target)
+	hb := &CapabilityHeartbeat{
+		openclawDir: openclawDir,
+		revID:       revID,
+		instID:      instID,
+		target:      target,
+		tmp:         tmp,
+		stopCh:      make(chan struct{}),
+		doneCh:      make(chan struct{}),
 	}
-	if err := publish(); err != nil && logErr != nil {
+	if err := hb.RefreshNow(); err != nil && logErr != nil {
 		logErr(err)
 	}
-	stopCh := make(chan struct{})
-	doneCh := make(chan struct{})
 	go func() {
-		defer close(doneCh)
+		defer close(hb.doneCh)
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
 			select {
-			case <-stopCh:
+			case <-hb.stopCh:
 				return
 			case <-t.C:
-				if err := publish(); err != nil && logErr != nil {
+				if err := hb.RefreshNow(); err != nil && logErr != nil {
 					logErr(err)
 				}
 			}
 		}
 	}()
-	return func() {
-		close(stopCh)
-		<-doneCh
-		if raw, err := os.ReadFile(target); err == nil {
-			var cur struct {
-				InstanceID string `json:"instanceId"`
-			}
-			if json.Unmarshal(raw, &cur) == nil && cur.InstanceID == instID {
-				_ = os.Remove(target)
-			}
-		}
-		_ = os.Remove(tmp)
-	}, nil
+	return hb, nil
+}
+
+func StartCapabilityHeartbeat(getenv func(string) string, interval time.Duration, logErr func(error)) (func(), error) {
+	hb, err := NewCapabilityHeartbeat(getenv, interval, logErr)
+	if err != nil {
+		return nil, err
+	}
+	if hb == nil {
+		return func() {}, nil
+	}
+	return hb.Stop, nil
 }
 
 func MobileConnectRejectedJSON(id string) string {

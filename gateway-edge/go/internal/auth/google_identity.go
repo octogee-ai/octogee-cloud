@@ -30,13 +30,24 @@ var (
 // Only public signing keys are shared. The VM binding and time window are
 // checked on every request, including when a projected identity rotates.
 type signingKeys struct {
-	client     *http.Client
-	now        func() time.Time
-	mu         sync.Mutex
-	keys       map[string]*rsa.PublicKey
-	fetched    time.Time
-	retryAfter time.Time
-	refresh    chan struct{}
+	client       *http.Client
+	now          func() time.Time
+	mu           sync.Mutex
+	keys         map[string]*rsa.PublicKey
+	fetchedMs    int64
+	retryAfterMs int64
+	refresh      chan struct{}
+}
+
+func (s *signingKeys) Flush() {
+	s.mu.Lock()
+	s.keys = nil
+	s.fetchedMs = 0
+	s.retryAfterMs = 0
+	s.mu.Unlock()
+	if s.client != nil {
+		s.client.CloseIdleConnections()
+	}
 }
 
 func (s *signingKeys) publicKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
@@ -45,18 +56,21 @@ func (s *signingKeys) publicKey(ctx context.Context, kid string) (*rsa.PublicKey
 			return nil, errSigningKeysUnavailable
 		}
 		s.mu.Lock()
-		now := s.now()
-		if age := now.Sub(s.fetched); age < 5*time.Minute {
-			if key := s.keys[kid]; key != nil {
-				s.mu.Unlock()
-				return key, nil
-			}
-			if age < 30*time.Second {
-				s.mu.Unlock()
-				return nil, errUnverifiedToken
+		nowMs := s.now().UnixMilli()
+		if s.fetchedMs > 0 && nowMs >= s.fetchedMs {
+			ageMs := nowMs - s.fetchedMs
+			if ageMs < int64((5*time.Minute)/time.Millisecond) {
+				if key := s.keys[kid]; key != nil {
+					s.mu.Unlock()
+					return key, nil
+				}
+				if ageMs < int64((30*time.Second)/time.Millisecond) {
+					s.mu.Unlock()
+					return nil, errUnverifiedToken
+				}
 			}
 		}
-		if now.Before(s.retryAfter) {
+		if s.retryAfterMs > 0 && nowMs < s.retryAfterMs {
 			s.mu.Unlock()
 			return nil, errSigningKeysUnavailable
 		}
@@ -77,10 +91,10 @@ func (s *signingKeys) publicKey(ctx context.Context, kid string) (*rsa.PublicKey
 		s.mu.Lock()
 		if err == nil {
 			s.keys = keys
-			s.fetched = s.now()
-			s.retryAfter = time.Time{}
+			s.fetchedMs = s.now().UnixMilli()
+			s.retryAfterMs = 0
 		} else if ctx.Err() == nil {
-			s.retryAfter = s.now().Add(5 * time.Second)
+			s.retryAfterMs = s.now().UnixMilli() + int64((5*time.Second)/time.Millisecond)
 		}
 		close(s.refresh)
 		s.refresh = nil

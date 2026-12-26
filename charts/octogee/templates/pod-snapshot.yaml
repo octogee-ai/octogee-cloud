@@ -1,0 +1,48 @@
+{{- if .Values.gatewayFleet.podSnapshots.enabled }}
+{{- $ps := .Values.gatewayFleet.podSnapshots }}
+{{- $storageConfigName := required "gatewayFleet.podSnapshots.storageConfigName is required when gatewayFleet.podSnapshots.enabled is true" $ps.storageConfigName }}
+{{- $policyName := required "gatewayFleet.podSnapshots.policyName is required when gatewayFleet.podSnapshots.enabled is true" $ps.policyName }}
+{{- $bucket := required "gatewayFleet.podSnapshots.gcsBucket is required when gatewayFleet.podSnapshots.enabled is true" $ps.gcsBucket }}
+---
+apiVersion: podsnapshot.gke.io/v1
+kind: PodSnapshotStorageConfig
+metadata:
+  name: {{ $storageConfigName }}
+  labels:
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  snapshotStorageConfig:
+    gcs:
+      bucket: {{ $bucket | quote }}
+      {{- if $ps.pathPrefix }}
+      path: {{ $ps.pathPrefix | quote }}
+      {{- end }}
+      {{- if $ps.kmsKeyRef }}
+      kmsKeyRef: {{ $ps.kmsKeyRef | quote }}
+      {{- end }}
+      # Always use federatedP4SA so snapshot storage credentials stay isolated
+      # from untrusted workload Pod KSAs (never podKSA).
+      tokenSource: federatedP4SA
+---
+apiVersion: podsnapshot.gke.io/v1
+kind: PodSnapshotPolicy
+metadata:
+  name: {{ $policyName }}
+  labels:
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      octogee.ai/gateway-class: isolated
+      octogee.ai/sleep-enabled: "true"
+  storageConfigName: {{ $storageConfigName }}
+  triggerConfig:
+    type: manual
+    postCheckpoint: stop
+  snapshotGroupingRules:
+    groupByLabelValue:
+      labels:
+        - gateway-id
+    groupRetentionPolicy:
+      maxSnapshotCountPerGroup: {{ $ps.maxSnapshotCountPerGroup | default 2 }}
+{{- end }}

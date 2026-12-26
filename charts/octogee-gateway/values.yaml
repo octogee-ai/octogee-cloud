@@ -91,6 +91,10 @@ computeClass: ""
 # for a local cluster without gVisor.
 runtimeClassName: gvisor
 computerDesktop: auto
+# Opt-in GKE Pod Snapshot sleep/wake support for cluster gateway pods.
+# Ignored when runtimeKind is "gce-vm".
+sleepEnabled: false
+podSnapshotName: ""
 
 # Pod-termination durable-flush budget. Kubernetes runs this hook before SIGTERM and
 # counts it against terminationGracePeriodSeconds, so keep timeoutSeconds below

@@ -442,6 +442,27 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 		return excludeCompetingTransfers(ctx, tx, a, live.Operation.ID)
 	})
 }
+func (d *deploymentReconciler) ensureSourceAwakeForMigration(ctx context.Context, source platformstate.GatewayRoot) error {
+	if source.GatewayClass != "isolated" {
+		return nil
+	}
+	ss, err := d.readSleepState(ctx, source.GatewayID)
+	if err != nil || ss == nil || ss.SleepState == platformstate.SleepStateAwake {
+		return err
+	}
+	switch ss.SleepState {
+	case platformstate.SleepStateSleeping, platformstate.SleepStateWaking:
+		if d.wakeGateway == nil {
+			return errors.New("sleeping source builder cannot be woken: sleep wake orchestrator unavailable")
+		}
+		return d.wakeGateway(ctx, source.GatewayID, "migration")
+	case platformstate.SleepStateSleepingPrep:
+		return errors.New("source builder is preparing to sleep; retrying migration")
+	default:
+		return nil
+	}
+}
+
 func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.OperationRecord) error {
 	var initial migration.MoveState
 	err := d.store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.prepare-shared"}, func(tx *platformstate.Store) error {
@@ -466,9 +487,15 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				return errors.New("committed guest identity unavailable")
 			}
 		} else {
+			if err := d.ensureSourceAwakeForMigration(ctx, initial.Source); err != nil {
+				return err
+			}
 			src, err = d.isolatedMovePod(ctx, initial.Source, true)
 		}
 	} else {
+		if err := d.ensureSourceAwakeForMigration(ctx, initial.Source); err != nil {
+			return err
+		}
 		src, err = d.movePod(ctx, from)
 	}
 	if err != nil {

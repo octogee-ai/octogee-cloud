@@ -21,13 +21,25 @@
 {{- $routerMinReplicas = int ($routerHpa.minReplicas | default 2) -}}
 {{- end -}}
 {{- if $routerEnabled }}
+{{- $routerName := $router.serviceName | default "gateway-router" -}}
+{{- $routerSA := $router.serviceAccountName | default $routerName -}}
+{{- $sleepWake := $global.sleepWake | default dict -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $routerSA }}
+  labels:
+    {{- include "gateway-edge.labels" . | nindent 4 }}
+    app: {{ $routerName }}
+automountServiceAccountToken: false
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ $router.serviceName | default "gateway-router" }}
+  name: {{ $routerName }}
   labels:
     {{- include "gateway-edge.labels" . | nindent 4 }}
-    app: {{ $router.serviceName | default "gateway-router" }}
+    app: {{ $routerName }}
 spec:
   {{- if not ($routerHpa.enabled | default false) }}
   replicas: {{ $routerReplicas }}
@@ -40,7 +52,7 @@ spec:
       maxUnavailable: 0
   selector:
     matchLabels:
-      app: {{ $router.serviceName | default "gateway-router" }}
+      app: {{ $routerName }}
   template:
     metadata:
       labels:
@@ -48,7 +60,7 @@ spec:
         octogee.ai/vm-route-consumer: "true"
         {{- end }}
         {{- include "gateway-edge.labels" . | nindent 8 }}
-        app: {{ $router.serviceName | default "gateway-router" }}
+        app: {{ $routerName }}
     spec:
       {{- with (.Values.global).nodeSelector }}
       nodeSelector:
@@ -62,7 +74,7 @@ spec:
             matchLabels:
               app: {{ $router.serviceName | default "gateway-router" }}
       terminationGracePeriodSeconds: 45
-      serviceAccountName: {{ .Values.serviceAccountName }}
+      serviceAccountName: {{ $routerSA }}
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -105,6 +117,32 @@ spec:
             {{- end }}
             - name: PUBLIC_APP_ORIGINS
               value: {{ join "," (required "global.publicAppOrigins is required" (.Values.global).publicAppOrigins) | quote }}
+            - name: SLEEP_WAKE_SA_TOKEN_FILE
+              value: /var/run/secrets/octogee-fleet-sleep/token
+            {{- if or $sleepWake.enabled $sleepWake.controllerUrl }}
+            - name: SLEEP_WAKE_CONTROLLER_URL
+              value: {{ $sleepWake.controllerUrl | default (printf "http://glm-controller-leader.%s.svc.cluster.local:8080" .Release.Namespace) | quote }}
+            {{- end }}
+            {{- if or $sleepWake.enabled $sleepWake.ticketVerifyUrl }}
+            - name: SLEEP_WAKE_TICKET_VERIFY_URL
+              value: {{ $sleepWake.ticketVerifyUrl | default (printf "http://octogee-api.%s.svc.cluster.local:3001/internal/sleep/verify-edge-ticket" .Release.Namespace) | quote }}
+            {{- end }}
+            {{- with $sleepWake.authHmacSecretName }}
+            - name: SLEEP_WAKE_AUTH_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: {{ $sleepWake.authHmacSecretKey | default "secret" | quote }}
+                  optional: {{ if hasKey $sleepWake "authHmacSecretOptional" }}{{ $sleepWake.authHmacSecretOptional }}{{ else }}true{{ end }}
+            {{- end }}
+            {{- with $sleepWake.allowedOriginCidrs }}
+            - name: ALLOWED_GATEWAY_ORIGIN_CIDRS
+              {{- if kindIs "string" . }}
+              value: {{ . | quote }}
+              {{- else }}
+              value: {{ join "," . | quote }}
+              {{- end }}
+            {{- end }}
             {{- $computer := (.Values.global).computer | default dict }}
             {{- if $computer.enabled }}
             - name: GATEWAY_VM_ROUTES_FILE
@@ -113,6 +151,9 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: sleep-wake-sa-token
+              mountPath: /var/run/secrets/octogee-fleet-sleep
+              readOnly: true
             {{- if $computer.enabled }}
             - name: vm-routes
               mountPath: /etc/octogee/vm-routes
@@ -146,6 +187,13 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: sleep-wake-sa-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: octogee-fleet-sleep
+                  expirationSeconds: 3600
         {{- if ((.Values.global).computer | default dict).enabled }}
         - name: vm-routes
           configMap:

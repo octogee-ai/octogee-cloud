@@ -53,6 +53,7 @@ type ConvergenceAction struct {
 
 type GatewayConvergencePlanInput struct {
 	Gateway                            platformstate.GatewayRoot
+	SleepState                         string
 	Artifact                           *ReleasePayload
 	Helm                               *ObservedHelmInstance
 	DesiredChartFingerprint            string
@@ -142,8 +143,11 @@ func SupersedingGatewayImageTag(gw platformstate.GatewayRoot, desiredImage Gatew
 	return pendingImg.ImageTag
 }
 
-func DesiredReplicas(gw platformstate.GatewayRoot) int {
+func DesiredReplicas(gw platformstate.GatewayRoot, sleepState ...string) int {
 	if gw.DesiredStatus == "paused" {
+		return 0
+	}
+	if len(sleepState) > 0 && (sleepState[0] == platformstate.SleepStateSleeping || sleepState[0] == platformstate.SleepStateWaking) {
 		return 0
 	}
 	return 1
@@ -157,13 +161,18 @@ func PlanGatewayConvergence(input GatewayConvergencePlanInput) (ConvergenceActio
 		}
 		return ConvergenceAction{Kind: ActionSteady}, nil
 	}
+	// While a gateway is sleeping or waking, compute lifecycle is owned by the
+	// sleep driver; never issue a Helm upsert that would fight scale-to-0 or restore.
+	if input.SleepState == platformstate.SleepStateSleeping || input.SleepState == platformstate.SleepStateWaking {
+		return ConvergenceAction{Kind: ActionSteady}, nil
+	}
 	if input.Artifact == nil {
 		return ConvergenceAction{
 			Kind:  ActionHoldMissingRelease,
 			Error: fmt.Sprintf("gateway %s desired release %d has no readable payload", gw.GatewayID, gw.DesiredRelease),
 		}, nil
 	}
-	replicas := DesiredReplicas(gw)
+	replicas := DesiredReplicas(gw, input.SleepState)
 	img, err := GatewayImageFor(gw, *input.Artifact)
 	if err != nil {
 		return ConvergenceAction{}, err
