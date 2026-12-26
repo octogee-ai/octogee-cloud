@@ -17,7 +17,7 @@ IMAGE = "postgres@sha256:" + "1" * 64
 DOCKER = """#!/bin/bash
 set -eu
 case "$1" in
-  image) echo amd64 ;;
+  image) touch inspected; echo amd64 ;;
   run)
     id=$(printf '%064d' 7)
     while (( $# > 1 )); do
@@ -69,7 +69,7 @@ esac
 
 
 class RunnerTests(unittest.TestCase):
-    def invoke(self, expected, *, interrupt=None, **modes):
+    def invoke(self, expected, *, interrupt=None, image=IMAGE, **modes):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "core/go").mkdir(parents=True)
@@ -92,7 +92,7 @@ class RunnerTests(unittest.TestCase):
             )
             env.update(modes)
             with subprocess.Popen(
-                ["/bin/bash", RUNNER, IMAGE],
+                ["/bin/bash", RUNNER, image],
                 cwd=root,
                 env=env,
                 start_new_session=True,
@@ -119,6 +119,10 @@ class RunnerTests(unittest.TestCase):
                         out, _ = proc.communicate(timeout=3)
                     except subprocess.TimeoutExpired:
                         self.fail("runner left a client waiting on exit")
+                    if image != IMAGE:
+                        self.assertFalse((root / "inspected").exists(), out)
+                        self.assertEqual(proc.returncode, expected, out)
+                        return
                     self.assertEqual(proc.returncode, expected, out)
                     if modes.get("OWNER") == "hang":
                         self.assertTrue((root / "owner.pid").exists(), out)
@@ -139,6 +143,10 @@ class RunnerTests(unittest.TestCase):
                     # Normal teardown already reaped the entire fixture group.
                     with suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
+
+    def test_unpinned_image(self):
+        self.invoke(2, image="postgres:latest")
+        self.invoke(2, image="other@sha256:" + "0" * 64)
 
     def test_requires_both_named_passes(self):
         self.invoke(0)

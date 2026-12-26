@@ -142,16 +142,18 @@ func TestFailureFencesConcurrentDispatch(t *testing.T) {
 		case <-h.lookup:
 		}
 		c.SessionID, c.AttemptID = "session", "dispatch"
-		_, err = w.observe(ctx, p, c, usage.SessionStart, func() error {
+		_, err = w.observe(context.WithoutCancel(ctx), p, c, usage.SessionStart, func() error {
 			close(h.release)
 			select {
 			case <-ctx.Done():
-				return context.Cause(ctx)
+				// The provider still approves. Worker cancellation must win.
+				return nil
 			case <-time.After(time.Second):
 				return nil
 			}
 		})
-		refused = errors.Is(err, pool.ErrStale)
+		pending, readErr := w.owner.Staged()
+		refused = errors.Is(err, pool.ErrStale) && readErr == nil && len(pending) == 1 && pending[0].PlacementID == second.PlacementID
 		return err
 	})
 	if !refused || !errors.Is(err, pool.ErrStale) {

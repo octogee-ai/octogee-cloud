@@ -365,7 +365,7 @@ func TestDispatchRechecksAfterStaging(t *testing.T) {
 				return r.Do(ctx, first, func(other context.Context) error {
 					err := r.Do(job, second, func(context.Context) error { return errors.New("entered withdrawn job") })
 					if !errors.Is(err, why) {
-						return err
+						return errors.Join(errors.New("second dispatch missed rejection cause"), err)
 					}
 					return other.Err()
 				})

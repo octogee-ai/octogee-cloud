@@ -26,18 +26,19 @@ type PlacementHistory interface {
 // A trusted backend confirms one ordered change at a time. The adapter may
 // read and replay the committed prefix concurrently. Never copy an Owner.
 type Owner struct {
-	mu           sync.Mutex
-	cfg          LifecycleConfig
-	history      PlacementHistory
-	watch        func(context.Context, *Owner) error
-	root         *os.Root
-	lock, events *os.File
-	notify       chan struct{}
-	err          error
-	head         ownerHead
-	index        []recordIndex
-	issued       map[int64]Confirmation
-	state        activityState
+	mu            sync.Mutex
+	cfg           LifecycleConfig
+	history       PlacementHistory
+	watch         func(context.Context, *Owner) error
+	root          *os.Root
+	lock, events  *os.File
+	notify        chan struct{}
+	err           error
+	head          ownerHead
+	dispatchDirty bool // accepted dispatch awaiting the next atomic checkpoint
+	index         []recordIndex
+	issued        map[int64]Confirmation
+	state         activityState
 }
 
 var _ LifecycleOwner = (*Owner)(nil)
@@ -46,7 +47,7 @@ var _ LifecycleOwner = (*Owner)(nil)
 // watch is called only after the receipt and pending journal agree with
 // committed evidence. It owns admissions, must honor cancellation and
 // must return upon failure. Neither a gateway nor a client calls watch.
-func RunOwner(ctx context.Context, c LifecycleConfig, dir string, history PlacementHistory, watch func(context.Context, *Owner) error) error {
+func RunOwner(ctx context.Context, c LifecycleConfig, dir string, history PlacementHistory, watch func(context.Context, *Owner) error) (result error) {
 	if history == nil || watch == nil {
 		return errInvalid
 	}
@@ -54,7 +55,11 @@ func RunOwner(ctx context.Context, c LifecycleConfig, dir string, history Placem
 	if err != nil {
 		return err
 	}
-	defer o.Close()
+	defer func() {
+		if err := o.Close(); err != nil {
+			result = errors.Join(result, err)
+		}
+	}()
 	o.watch = watch
 	return RunLifecycle(ctx, c, o)
 }
@@ -120,10 +125,13 @@ func (o *Owner) Close() error {
 	if o.root == nil {
 		return nil
 	}
-	o.stop(errStorage)
 	var err error
+	if o.dispatchDirty && o.err == nil {
+		err = o.publish(o.head)
+	}
+	o.stop(errStorage)
 	if o.events != nil {
-		err = o.events.Close()
+		err = errors.Join(err, o.events.Close())
 	}
 	err = errors.Join(err, o.root.Close(), o.lock.Close())
 	o.root = nil
@@ -157,7 +165,7 @@ func (o *Owner) witnessAt(a Confirmation, stage bool, elapsed, offset int64) (Co
 	if o.err != nil {
 		return Confirmation{}, o.err
 	}
-	if o.history == nil || a.BootID != o.cfg.BootID || a.WorkerID != o.cfg.WorkerID || a.Sequence <= o.head.Count+int64(len(o.head.Pending)) || a.Sequence > maxRecords || a.UnixMS != 0 || a.MonotonicMS != 0 || !activity(a.Kind) {
+	if o.head.intent || o.history == nil || a.BootID != o.cfg.BootID || a.WorkerID != o.cfg.WorkerID || a.Sequence <= o.head.Count+int64(len(o.head.Pending)) || a.Sequence > maxRecords || a.UnixMS != 0 || a.MonotonicMS != 0 || !activity(a.Kind) {
 		return Confirmation{}, errInvalid
 	}
 	if stage {
@@ -211,7 +219,7 @@ func (o *Owner) Confirm(ctx context.Context, a Confirmation) error {
 		defer o.mu.Unlock()
 		return o.replay(a)
 	}
-	if len(o.head.Pending) > 0 && o.head.Pending[0] != a {
+	if !o.head.accepts(a) {
 		o.mu.Unlock()
 		return errInvalid
 	}

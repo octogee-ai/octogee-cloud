@@ -26,6 +26,10 @@ const ledgerEvents = "events"
 // format while pending observations exist so downgrade cannot erase them.
 const stagedHeader = "openshell-pending-v1\n"
 
+// A reader unaware of a speculative tail must fail closed rather than
+// silently treating its reservation time as a confirmed dispatch clock.
+const intentHeader = "openshell-intent-v1\n"
+
 type ownerRecord struct {
 	Change  Confirmation
 	Binding pool.Placement
@@ -47,6 +51,11 @@ type ownerHead struct {
 	Digest  [32]byte
 	Last    ownerRecord
 	Pending []Confirmation `json:"pending,omitempty"`
+	intent  bool           // encoded by intentHeader, applies only to the last pending entry
+}
+
+func (h *ownerHead) accepts(a Confirmation) bool {
+	return len(h.Pending) == 0 || (h.Pending[0] == a && (!h.intent || len(h.Pending) > 1))
 }
 
 func (o *Owner) recover(ctx context.Context) error {
@@ -83,7 +92,11 @@ func (o *Owner) recover(ctx context.Context) error {
 	} else {
 		body, err := loadPrivate(o.root, ledgerHead)
 		body, staged := bytes.CutPrefix(body, []byte(stagedHeader))
-		if err != nil || json.Unmarshal(body, &o.head) != nil || staged != (len(o.head.Pending) > 0) ||
+		if !staged {
+			body, o.head.intent = bytes.CutPrefix(body, []byte(intentHeader))
+		}
+		if err != nil || json.Unmarshal(body, &o.head) != nil || (staged || o.head.intent) != (len(o.head.Pending) > 0) ||
+			o.head.intent && !isOpening(o.head.Pending[len(o.head.Pending)-1].Kind) ||
 			o.head.Worker != o.cfg.WorkerID || o.head.Boot != o.cfg.BootID || o.head.Count < 0 || o.head.Count > maxRecords {
 			return errStorage
 		}
@@ -162,12 +175,15 @@ func encodedRecord(r ownerRecord) ([]byte, error) {
 
 func (o *Owner) publish(h ownerHead) error {
 	b, err := json.Marshal(h)
-	if len(h.Pending) > 0 {
+	if h.intent {
+		b = append([]byte(intentHeader), b...)
+	} else if len(h.Pending) > 0 {
 		b = append([]byte(stagedHeader), b...)
 	}
 	if err != nil || len(b) > maxBody || writePrivate(o.root, o.lock, ledgerScratch, ledgerHead, b) != nil {
 		return errStorage
 	}
+	o.dispatchDirty = false
 	return nil
 }
 
@@ -188,10 +204,10 @@ func (o *Owner) append(r ownerRecord) error {
 	next := o.head
 	// Recheck after the independent lookup. Stage can run concurrently
 	// with it, and a confirmation must never replace an observed fact.
+	if !next.accepts(r.Change) {
+		return errInvalid
+	}
 	if len(next.Pending) > 0 {
-		if next.Pending[0] != r.Change {
-			return errInvalid
-		}
 		next.Pending = next.Pending[1:]
 	}
 	next.Count++

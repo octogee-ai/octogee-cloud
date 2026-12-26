@@ -3,6 +3,7 @@ package openshellruntime
 import (
 	"context"
 	"errors"
+	"net"
 	"time"
 
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
@@ -26,17 +27,36 @@ type witnessHistory struct {
 }
 
 func (h *witnessHistory) Placement(ctx context.Context, id string, epoch uint64, seq int64) (pool.Placement, error) {
-	read, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	p, err := h.history.Placement(read, id, epoch, seq)
-	if err != nil {
-		return pool.Placement{}, err
+	// Retry only a transient read. Keep the exact boot ordinal, immutable
+	// binding and clock stamp. Never repeat a dispatch or a storage write.
+	var p pool.Placement
+	for attempt := 0; ; attempt++ {
+		read, cancel := context.WithTimeout(ctx, 5*time.Second)
+		var err error
+		p, err = h.history.Placement(read, id, epoch, seq)
+		if err == nil {
+			err = read.Err()
+		}
+		cancel()
+		if err == nil {
+			break
+		}
+		var transport net.Error
+		if attempt >= 2 || errors.Is(err, pool.ErrInvalid) || errors.Is(err, pool.ErrStale) ||
+			!(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, pool.ErrCapacity) || errors.As(err, &transport) && transport.Timeout()) {
+			return pool.Placement{}, err
+		}
+		select {
+		case <-ctx.Done():
+			return pool.Placement{}, ctx.Err()
+		case <-time.After(100 * time.Millisecond << attempt):
+		}
 	}
 	if !sameBinding(h.expected, p) {
 		return pool.Placement{}, pool.ErrStale
 	}
 	// The ordered writer independently admitted this exact opening after
-	// its timestamp was durable. A later fence may reach history before
+	// its reservation was durable. A later fence may reach history before
 	// Confirm. Keep the admitted snapshot for that ordinal only. Stops
 	// still see the fence, and the collector applies its own cutoff.
 	if h.admitted && (p.Phase == "fenced" || p.Phase == "verified") && !p.FencedAt.IsZero() {

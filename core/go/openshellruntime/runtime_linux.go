@@ -325,17 +325,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		final := func() error {
 			probe, end := context.WithTimeout(leased, 10*time.Second)
 			defer end()
-			fresh, err := w.admit(probe, q)
-			if err != nil {
-				return err
-			}
-			if !sameBinding(p, fresh) || fresh.ExpiresAt.Before(deadline) {
-				return pool.ErrStale
-			}
-			if err := w.history.CheckWorkspace(probe, fresh); err != nil {
-				return err
-			}
-			return validate()
+			return w.verifyWorkspace(probe, q, p, deadline)
 		}
 		if _, err := w.observe(leased, p, session, usage.SessionStart, final); err != nil {
 			return err
@@ -365,6 +355,33 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	return err
 }
 
+// Check the exact active assignment on both sides of the provider read.
+// The controller can still own the lease after a provider grant is revoked.
+func (w *worker) verifyWorkspace(ctx context.Context, q Request, p pool.Placement, deadline time.Time) error {
+	read := func() (pool.Placement, error) {
+		fresh, err := w.admit(ctx, q)
+		if err != nil {
+			return pool.Placement{}, err
+		}
+		if w.ctx.Err() != nil {
+			return pool.Placement{}, context.Cause(w.ctx)
+		}
+		if !sameBinding(p, fresh) || fresh.ExpiresAt.Before(deadline) || !time.Now().Before(deadline) {
+			return pool.Placement{}, pool.ErrStale
+		}
+		return fresh, nil
+	}
+	fresh, err := read()
+	if err != nil {
+		return err
+	}
+	if err = w.history.CheckWorkspace(ctx, fresh); err != nil {
+		return err
+	}
+	_, err = read()
+	return err
+}
+
 func (w *worker) watchLease(ctx context.Context, cancel context.CancelCauseFunc, q Request, p pool.Placement, deadline time.Time) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -374,14 +391,10 @@ func (w *worker) watchLease(ctx context.Context, cancel context.CancelCauseFunc,
 			return
 		case <-ticker.C:
 			probe, end := context.WithTimeout(ctx, 3*time.Second)
-			fresh, err := w.admit(probe, q)
+			err := w.verifyWorkspace(probe, q, p, deadline)
 			end()
 			if err != nil {
 				cancel(err)
-				return
-			}
-			if !sameBinding(p, fresh) || fresh.ExpiresAt.Before(deadline) || !time.Now().Before(deadline) {
-				cancel(pool.ErrStale)
 				return
 			}
 		}

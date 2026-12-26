@@ -59,7 +59,7 @@ func (o *Owner) CaptureForStage(a Confirmation) (func(int64) (Confirmation, erro
 func (o *Owner) Stage(a Confirmation) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.stage(a)
+	return o.stage(a, false)
 }
 
 // StageDispatch reserves a new workload or session on disk before the
@@ -75,7 +75,7 @@ func (o *Owner) StageDispatch(a Confirmation, check func() error, accept func(Co
 		return nil, errInvalid
 	}
 	before := o.head
-	if err := o.stage(a); err != nil {
+	if err := o.stage(a, true); err != nil {
 		return nil, err
 	}
 	rejection = check()
@@ -85,10 +85,6 @@ func (o *Owner) StageDispatch(a Confirmation, check func() error, accept func(Co
 			return nil, o.stop(ErrClockOffset)
 		}
 		a.MonotonicMS, a.UnixMS = elapsed, elapsed+o.state.offset
-		o.head.Pending[len(o.head.Pending)-1] = a
-		if err = o.publish(o.head); err != nil {
-			return nil, o.stop(err)
-		}
 	}
 	if rejection == nil {
 		rejection = accept(a)
@@ -98,15 +94,23 @@ func (o *Owner) StageDispatch(a Confirmation, check func() error, accept func(Co
 			return nil, o.stop(restore)
 		}
 		o.head = before
+	} else {
+		// Dispatch cannot begin until we return. Never put a synchronous
+		// write between its clock sample and handoff. The next stage,
+		// confirmation or clean close publishes the effective timestamp.
+		// Until then recovery sees an unpromotable intent on disk.
+		o.head.Pending[len(o.head.Pending)-1] = a
+		o.head.intent = false
+		o.dispatchDirty = true
 	}
 	return rejection, nil
 }
 
-func (o *Owner) stage(a Confirmation) error {
+func (o *Owner) stage(a Confirmation, intent bool) error {
 	if o.err != nil {
 		return o.err
 	}
-	if o.history == nil || a.Sequence <= 0 {
+	if o.head.intent || o.history == nil || a.Sequence <= 0 {
 		return errInvalid
 	}
 	if a.Sequence <= o.head.Count {
@@ -132,6 +136,7 @@ func (o *Owner) stage(a Confirmation) error {
 		return errInvalid
 	}
 	next := o.head
+	next.intent = intent
 	next.Offset = o.state.offset
 	next.Pending = append(next.Pending, a)
 	if err := o.validatePending(next.Pending, a.MonotonicMS); err != nil {

@@ -4,7 +4,10 @@
 # network, cluster configuration or existing database are needed.
 set -euo pipefail
 image=${1:?expected a local Postgres Alpine image pinned by digest}
-[[ "$image" =~ ^postgres@sha256:[0-9a-f]{64}$ ]]
+[[ "$image" =~ ^postgres@sha256:[0-9a-f]{64}$ ]] || {
+  echo "Expected a PostgreSQL image pinned by digest" >&2
+  exit 2
+}
 arch=$(docker image inspect --format '{{.Architecture}}' "$image")
 work=$(mktemp -d)
 container=''
