@@ -294,6 +294,12 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 	if err != nil {
 		return nil, err
 	}
+	// The user's stores belong to the gateway that holds the user. An allocated
+	// gateway also reports before a move commits and after the user has left.
+	if gen != nil && a == nil && u.Gateway != nil && u.Gateway.GatewayID != b.GatewayID &&
+		slices.ContainsFunc(rows, func(row agentRow) bool { return row.Kind == "agent" && row.AgentID != fallbackAgent }) {
+		return nil, errAnchorDenied
+	}
 	for _, row := range rows {
 		key := anchorKey(row)
 		prior, known := existing[key]
