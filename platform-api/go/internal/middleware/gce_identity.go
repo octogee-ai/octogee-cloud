@@ -18,12 +18,16 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
-	defaultGoogleJWKSURL    = "https://www.googleapis.com/oauth2/v3/certs"
-	defaultGCECacheTTL      = 30 * time.Second
-	defaultGCECacheMaxItems = 1000
+	defaultGoogleJWKSURL         = "https://www.googleapis.com/oauth2/v3/certs"
+	defaultGCECacheTTL           = 30 * time.Second
+	defaultGCECacheMaxItems      = 1000
+	defaultJWKSCacheMaxAge       = 5 * time.Minute
+	defaultJWKSMissCooldown      = 15 * time.Second
+	defaultJWKSErrorRetryBackoff = 5 * time.Second
 )
 
 var googleTokenIssuers = map[string]struct{}{
@@ -153,22 +157,81 @@ type gceCacheEntry struct {
 }
 
 type jwksCache struct {
-	mu      sync.Mutex
-	keys    map[string]*rsa.PublicKey
-	fetched time.Time
-	client  *http.Client
-	url     string
-	now     func() time.Time
+	mu             sync.Mutex
+	keys           map[string]*rsa.PublicKey
+	fetched        time.Time
+	retryMissAfter time.Time
+	retryErrAfter  time.Time
+	flight         singleflight.Group
+	client         *http.Client
+	url            string
+	now            func() time.Time
 }
 
 func (c *jwksCache) getKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
 	c.mu.Lock()
-	if key, ok := c.keys[kid]; ok && c.now().Sub(c.fetched) < 5*time.Minute {
+	now := c.now()
+	if !c.fetched.IsZero() && now.Sub(c.fetched) < defaultJWKSCacheMaxAge {
+		if key, ok := c.keys[kid]; ok {
+			c.mu.Unlock()
+			return key, nil
+		}
+		if now.Before(c.retryMissAfter) {
+			c.mu.Unlock()
+			return nil, errors.New("jwks key id not found")
+		}
+	}
+	if now.Before(c.retryErrAfter) {
 		c.mu.Unlock()
-		return key, nil
+		return nil, errors.New("jwks fetch backoff")
 	}
 	c.mu.Unlock()
 
+	ch := c.flight.DoChan("jwks", func() (any, error) {
+		c.mu.Lock()
+		cur := c.now()
+		if !c.fetched.IsZero() && cur.Sub(c.fetched) < defaultJWKSCacheMaxAge && cur.Before(c.retryMissAfter) {
+			keys := c.keys
+			c.mu.Unlock()
+			return keys, nil
+		}
+		c.mu.Unlock()
+
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		nextKeys, err := c.fetch(fetchCtx)
+		c.mu.Lock()
+		at := c.now()
+		if err != nil {
+			c.retryErrAfter = at.Add(defaultJWKSErrorRetryBackoff)
+			c.mu.Unlock()
+			return nil, err
+		}
+		c.keys = nextKeys
+		c.fetched = at
+		c.retryMissAfter = at.Add(defaultJWKSMissCooldown)
+		c.retryErrAfter = time.Time{}
+		c.mu.Unlock()
+		return nextKeys, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		keys, _ := res.Val.(map[string]*rsa.PublicKey)
+		key, ok := keys[kid]
+		if !ok {
+			return nil, errors.New("jwks key id not found")
+		}
+		return key, nil
+	}
+}
+
+func (c *jwksCache) fetch(ctx context.Context) (map[string]*rsa.PublicKey, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url, nil)
 	if err != nil {
 		return nil, err
@@ -222,17 +285,7 @@ func (c *jwksCache) getKey(ctx context.Context, kid string) (*rsa.PublicKey, err
 			E: exp,
 		}
 	}
-
-	c.mu.Lock()
-	c.keys = nextKeys
-	c.fetched = c.now()
-	c.mu.Unlock()
-
-	key, ok := nextKeys[kid]
-	if !ok {
-		return nil, errors.New("jwks key id not found")
-	}
-	return key, nil
+	return nextKeys, nil
 }
 
 var (

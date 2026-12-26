@@ -14,11 +14,11 @@ import (
 
 func (d *deploymentReconciler) freshObservedPods(ctx context.Context, id string, expected []surge.SurgePod) ([]kube.K8sObject, surge.SurgePodSnapshot, error) {
 	var out surge.SurgePodSnapshot
-	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.namespace, "app=octogee-gateway,gateway-id="+id)
+	items, _, err := d.gatewayPodsAcrossNamespaces(ctx, id)
 	if err != nil {
 		return nil, out, err
 	}
-	observed, err := observeSurgePods(id, list.Items)
+	observed, err := observeSurgePods(id, items)
 	if err != nil || !reflect.DeepEqual(expected, observed) {
 		return nil, out, errors.New("pod set changed during surge")
 	}
@@ -26,7 +26,7 @@ func (d *deploymentReconciler) freshObservedPods(ctx context.Context, id string,
 	for _, p := range observed {
 		out.ObservedPodUIDs = append(out.ObservedPodUIDs, p.UID)
 	}
-	return list.Items, out, nil
+	return items, out, nil
 }
 
 func (d *deploymentReconciler) freshPods(ctx context.Context, id string, expected []surge.SurgePod) (surge.SurgePodSnapshot, error) {

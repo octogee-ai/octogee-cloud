@@ -21,6 +21,14 @@ gatewayId: ""
 # stays gateway-scoped on gatewayId, never revisionId.
 revisionId: ""
 
+# Control-plane namespace hosting octogee-api, llm-broker, mattermost, gitea,
+# gateway-router, mattermost-callback-router, and glm-controller. Empty defaults
+# to .Release.Namespace (same-namespace installs). When gateways run in an
+# isolated namespace (<control-ns>-gateways), the fleet controller passes the
+# control-plane namespace here so in-cluster service URLs and NetworkPolicy
+# peers resolve across namespaces.
+controlPlaneNamespace: ""
+
 # Where this render runs: "cluster" for a Kubernetes Deployment, "gce-vm" when
 # the fleet controller renders a gateway VM's runtime bundle from this chart.
 runtimeKind: cluster
@@ -83,6 +91,10 @@ computeClass: ""
 # for a local cluster without gVisor.
 runtimeClassName: gvisor
 computerDesktop: auto
+# Opt-in GKE Pod Snapshot sleep/wake support for cluster gateway pods.
+# Ignored when runtimeKind is "gce-vm".
+sleepEnabled: false
+podSnapshotName: ""
 
 # Pod-termination durable-flush budget. Kubernetes runs this hook before SIGTERM and
 # counts it against terminationGracePeriodSeconds, so keep timeoutSeconds below
@@ -327,6 +339,12 @@ gatewayEdge:
 # Disable per gateway if a cluster doesn't support NetworkPolicy enforcement.
 networkPolicy:
   enabled: true
+
+# Ed25519 per-turn capability token signing key. Mounted ONLY into gateway-edge
+# (strictly absent from the prompt-injection-reachable OpenClaw gateway and init containers).
+turnCapability:
+  secretName: "gateway-turn-capability"
+  optional: true
 
 # Opt-in NVIDIA OpenShell workspace staging for Shared Barn gateways. Exec stays denied.
 # Locked OFF by default; when enabled: false, helm template output is 100%

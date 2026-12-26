@@ -179,6 +179,22 @@ func TestBatchBuildManyUsesBatchedReaderInConstantQueries(t *testing.T) {
 	}
 }
 
+func TestAgentGenerationIsOnlyVisibleToEnabledOwner(t *testing.T) {
+	archived, id := "archived", "sample"
+	project := platformstate.WorkspaceProject{OwnerUID: "u1", ProjectSlug: id, Agent: map[string]any{"status": "ready"}, StoreGeneration: "current"}
+	check := func(owner string, want any) {
+		t.Helper()
+		rows, _ := Agents([]platformstate.WorkspaceProject{project}, []platformstate.UserSecret{{ProjectID: &id, PersonalToken: "token"}}, owner)
+		if len(rows) != 1 || rows[0]["storeGeneration"] != want {
+			t.Fatalf("generation for owner %q, expected %v", owner, want)
+		}
+	}
+	check("u1", "current")
+	check("u2", nil)
+	project.Status = &archived
+	check("u1", nil)
+}
+
 func TestAgentsAcceptsPartialIdentityAndQuarantinesMalformed(t *testing.T) {
 	strPtr := func(s string) *string { return &s }
 	projects := []platformstate.WorkspaceProject{

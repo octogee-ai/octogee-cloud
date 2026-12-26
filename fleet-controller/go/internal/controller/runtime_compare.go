@@ -25,6 +25,10 @@ var runtimeProbe string
 var runtimeProof = regexp.MustCompile("^[0-9a-f]{64}$")
 
 func compareProbes(ctx context.Context, run kube.CommandRunner, ns string, src, dst surge.SurgePod, full bool) error {
+	return compareProbesInNamespaces(ctx, run, ns, ns, src, dst, full)
+}
+
+func compareProbesInNamespaces(ctx context.Context, run kube.CommandRunner, srcNS, dstNS string, src, dst surge.SurgePod, full bool) error {
 	script := launchProbe
 	timeout := 5 * time.Second
 	if full {
@@ -36,15 +40,18 @@ func compareProbes(ctx context.Context, run kube.CommandRunner, ns string, src, 
 		err   error
 	}
 	results := make(chan measurement, 2)
-	for _, pod := range []surge.SurgePod{src, dst} {
+	for _, target := range []struct {
+		ns  string
+		pod surge.SurgePod
+	}{{srcNS, src}, {dstNS, dst}} {
 		go func() {
 			attempt, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
-			args := []string{"-n", ns, "exec", "pod/" + pod.Name, "-c", "gateway", "--"}
+			args := []string{"-n", target.ns, "exec", "pod/" + target.pod.Name, "-c", "gateway", "--"}
 			if full {
 				args = append(args, "nice", "-n", "15")
 			}
-			out, _, err := run.Run(attempt, "kubectl", append(args, "/usr/local/bin/node", "-e", script, pod.UID)...)
+			out, _, err := run.Run(attempt, "kubectl", append(args, "/usr/local/bin/node", "-e", script, target.pod.UID)...)
 			results <- measurement{strings.TrimSpace(out), err}
 		}()
 	}
@@ -63,15 +70,11 @@ func compareProbes(ctx context.Context, run kube.CommandRunner, ns string, src, 
 func (a *registryAuthority) compareGatewayImages(ctx context.Context, src, dst surge.SurgePod) error {
 	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
-	cfg := a.cfg
-	host := cfg.Location + "-docker.pkg.dev"
-	name := cfg.ProjectID + "/" + cfg.Repository + "/octogee-gateway"
-	prefix := host + "/" + name + "@"
-	left, ok := strings.CutPrefix(surge.ImmutableImage(src.ObservedGatewayImage), prefix)
+	sourceName, left, ok := a.projectGatewayImage(src)
 	if !ok {
 		return errors.New("unexpected source image repository")
 	}
-	right, ok := strings.CutPrefix(surge.ImmutableImage(dst.ObservedGatewayImage), prefix)
+	targetName, right, ok := a.projectGatewayImage(dst)
 	if !ok {
 		return errors.New("unexpected target image repository")
 	}
@@ -79,15 +82,33 @@ func (a *registryAuthority) compareGatewayImages(ctx context.Context, src, dst s
 	if err != nil {
 		return err
 	}
-	read := func(ctx context.Context, kind, digest string, limit int64) ([]byte, error) {
-		if kind != "blobs" && kind != "manifests" || !digestPattern.MatchString(digest) || limit < 1 || limit > 48<<20 {
-			return nil, errors.New("unsupported runtime descriptor")
+	read := func(name string) migration.ReadArtifact {
+		return func(ctx context.Context, kind, digest string, limit int64) ([]byte, error) {
+			if kind != "blobs" && kind != "manifests" || !digestPattern.MatchString(digest) || limit < 1 || limit > 48<<20 {
+				return nil, errors.New("unsupported runtime descriptor")
+			}
+			req, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			return a.readLimited(req, "https://"+a.host()+"/v2/"+name+"/"+kind+"/"+digest, token, digest, limit)
 		}
-		req, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		return a.readLimited(req, "https://"+host+"/v2/"+name+"/"+kind+"/"+digest, token, digest, limit)
 	}
-	return migration.CompareRuntime(ctx, read, left, right)
+	return migration.CompareRuntime(ctx, read(sourceName), read(targetName), left, right)
+}
+
+func (a *registryAuthority) host() string { return a.cfg.Location + "-docker.pkg.dev" }
+
+// projectGatewayImage accepts any repository of the configured project, because
+// a release can move the gateway image to another repository between two pods.
+func (a *registryAuthority) projectGatewayImage(pod surge.SurgePod) (name, digest string, ok bool) {
+	path, ok := strings.CutPrefix(surge.ImmutableImage(pod.ObservedGatewayImage), a.host()+"/"+a.cfg.ProjectID+"/")
+	if !ok {
+		return "", "", false
+	}
+	repository, digest, ok := strings.Cut(path, "/octogee-gateway@")
+	if !ok || !registryPart.MatchString(repository) || !digestPattern.MatchString(digest) {
+		return "", "", false
+	}
+	return a.cfg.ProjectID + "/" + repository + "/octogee-gateway", digest, true
 }
 func nestedMap(m map[string]any, key string) map[string]any {
 	v, _ := m[key].(map[string]any)
@@ -233,7 +254,15 @@ func (d *deploymentReconciler) measureSharedPair(ctx context.Context, s migratio
 	if runner == nil {
 		runner = &kube.ExecCommandRunner{}
 	}
-	err := d.registry.compareGatewayImages(ctx, src, dst)
+	srcNS, err := d.resolveGatewayNamespaceForMove(ctx, s.Request.From)
+	if err != nil {
+		return err
+	}
+	dstNS, err := d.resolveGatewayNamespaceForMove(ctx, s.Request.To)
+	if err != nil {
+		return err
+	}
+	err = d.registry.compareGatewayImages(ctx, src, dst)
 	if errors.Is(err, migration.ErrRuntimeBudget) {
 		if err = d.pairedReceipt(ctx, s); err != nil {
 			if errors.Is(err, errUnpaired) {
@@ -242,7 +271,7 @@ func (d *deploymentReconciler) measureSharedPair(ctx context.Context, s migratio
 			}
 			return err
 		}
-		if err = compareProbes(ctx, runner, d.namespace, src, dst, true); err != nil {
+		if err = compareProbesInNamespaces(ctx, runner, srcNS, dstNS, src, dst, true); err != nil {
 			d.storeSharedPair(key, err)
 			return err
 		}
@@ -254,7 +283,7 @@ func (d *deploymentReconciler) measureSharedPair(ctx context.Context, s migratio
 		d.storeSharedPair(key, err)
 		return err
 	}
-	if err = compareProbes(ctx, runner, d.namespace, src, dst, false); err != nil {
+	if err = compareProbesInNamespaces(ctx, runner, srcNS, dstNS, src, dst, false); err != nil {
 		d.storeSharedPair(key, err)
 		return err
 	}

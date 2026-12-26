@@ -3,7 +3,14 @@ import { WorkspaceToolError } from "./errors.js";
 
 export const DEFAULT_CONTROL_URL = "http://127.0.0.1:3001";
 export const COMMIT_PATH = "/internal/workspace/commit";
+export const TURN_CAPABILITY_TOKEN_PATH = "/internal/turn-capability/token";
+export const TURN_TOKEN_HEADER = "X-Octogee-Turn-Token";
 export const DEFAULT_COMMIT_TIMEOUT_MS = 20_000;
+
+export interface DeletedPath {
+  path: string;
+  files: number;
+}
 
 export interface CommitResult {
   committed: boolean;
@@ -11,6 +18,7 @@ export interface CommitResult {
   nothingToCommit: boolean;
   commit: string;
   divertedBlobs: number;
+  deleted?: DeletedPath[];
 }
 
 const FULL_COMMIT_HASH = /^[0-9a-f]{40}$/u;
@@ -26,16 +34,37 @@ export type FetchLike = (
   text?: () => Promise<string>;
 }>;
 
+export interface CommitTurnLookup {
+  agentId: string;
+  channelId?: string;
+  turnId?: string;
+  runId?: string;
+}
+
 export interface CommitClientOptions {
   controlUrl?: string;
   fetchImpl?: FetchLike;
+  gatewayToken?: string;
+  turnTokenProvider?: (lookup: CommitTurnLookup) => Promise<string | null>;
   agentProofSecretProvider?: (agentId: string) => Promise<string | null>;
   now?: () => number;
   timeoutMs?: number;
 }
 
+export interface CommitRequest {
+  message?: string;
+  project?: string;
+  completeOnboarding?: boolean;
+  deletePaths?: string[];
+  turnToken?: string;
+  channelId?: string;
+  turnId?: string;
+  runId?: string;
+  senderIsOwner?: boolean;
+}
+
 export interface CommitClient {
-  commit(agentId: string, slug: string, message?: string, project?: string, completeOnboarding?: boolean): Promise<CommitResult>;
+  commit(agentId: string, slug: string, request?: CommitRequest): Promise<CommitResult>;
 }
 
 const CONTROL_ERROR = "control-error" as const;
@@ -51,21 +80,99 @@ export function createWorkspaceCommitProofSignature(
     .digest("hex");
 }
 
-async function agentProofHeaders(
+function extractTrimmedToken(payload: unknown): string | null {
+  const token = (payload as Record<string, unknown> | undefined)?.token;
+  if (typeof token !== "string") return null;
+  const trimmed = token.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function buildTurnTokenBody(lookup: CommitTurnLookup): string | null {
+  const agentId = lookup.agentId?.trim() ?? "";
+  const channelId = lookup.channelId?.trim() ?? "";
+  const turnId = lookup.turnId?.trim() ?? "";
+  if (!agentId || !channelId || !turnId) return null;
+  const runId = lookup.runId?.trim() ?? "";
+  return JSON.stringify({ agentId, channelId, turnId, ...(runId ? { runId } : {}) });
+}
+
+type TurnTokenFetchResult =
+  | { kind: "token"; token: string }
+  | { kind: "fallback" }
+  | { kind: "denied"; message: string };
+
+function classifyTurnLookup(lookup: CommitTurnLookup): "none" | "partial" | "complete" {
+  const hasChannel = Boolean(lookup.channelId?.trim());
+  const hasTurn = Boolean(lookup.turnId?.trim());
+  if (!hasChannel) return "none";
+  if (hasTurn) return "complete";
+  return "partial";
+}
+
+async function defaultFetchTurnToken(
+  base: string,
+  doFetch: FetchLike,
+  lookup: CommitTurnLookup,
+  gatewayTokenOverride?: string,
+): Promise<TurnTokenFetchResult> {
+  const scope = classifyTurnLookup(lookup);
+  if (scope === "partial") {
+    return { kind: "denied", message: "turn capability lookup requires both channelId and turnId" };
+  }
+  if (scope === "none") return { kind: "fallback" };
+  const body = buildTurnTokenBody(lookup);
+  if (!body) {
+    return { kind: "denied", message: "turn capability lookup requires agentId" };
+  }
+  const gatewayToken = (gatewayTokenOverride ?? process.env.OPENCLAW_GATEWAY_TOKEN ?? "").trim();
+  if (!gatewayToken) {
+    return { kind: "denied", message: "turn capability token request missing gateway token" };
+  }
+  let resp: Awaited<ReturnType<FetchLike>>;
+  try {
+    resp = await doFetch(`${base}${TURN_CAPABILITY_TOKEN_PATH}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${gatewayToken}`,
+      },
+      body,
+    });
+  } catch (error) {
+    return {
+      kind: "denied",
+      message: `could not obtain turn capability token: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  if (resp.status === 404 || resp.status === 503) {
+    return { kind: "fallback" };
+  }
+  if (!resp.ok) {
+    return { kind: "denied", message: `turn capability token denied (${resp.status})` };
+  }
+  const token = extractTrimmedToken(await resp.json().catch(() => undefined));
+  if (!token) {
+    return { kind: "denied", message: "turn capability token response was empty" };
+  }
+  return { kind: "token", token };
+}
+
+async function legacyAgentProofHeaders(
   agentId: string,
-  body: string,
+  serializedBody: string,
   opts: CommitClientOptions,
-): Promise<Record<string, string>> {
+): Promise<Record<string, string> | null> {
+  if (!opts.agentProofSecretProvider) return null;
   let secret: string | null;
   try {
-    secret = await opts.agentProofSecretProvider?.(agentId) ?? null;
+    secret = (await opts.agentProofSecretProvider(agentId)) ?? null;
   } catch (error) {
     throw new WorkspaceToolError(
       CONTROL_ERROR,
       `could not read agent identity proof: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  if (!secret) throw new WorkspaceToolError(CONTROL_ERROR, "agent identity proof is unavailable");
+  if (!secret) return null;
   const timestamp = Math.trunc((opts.now ?? Date.now)()).toString();
   return {
     "x-octogee-agent-proof-timestamp": timestamp,
@@ -73,22 +180,98 @@ async function agentProofHeaders(
       secret,
       timestamp,
       COMMIT_PATH,
-      body,
+      serializedBody,
     ),
   };
+}
+
+interface AuthResolveContext {
+  base: string;
+  doFetch: FetchLike;
+  agentId: string;
+  serializedBody: string;
+  request: CommitRequest;
+  opts: CommitClientOptions;
+}
+
+function assertLegacyFallbackAllowed(senderIsOwner: boolean | undefined): void {
+  if (senderIsOwner !== true) {
+    throw new WorkspaceToolError(
+      CONTROL_ERROR,
+      "turn capability token is unavailable and caller is not a verified owner",
+    );
+  }
+}
+
+async function resolveTurnOrLegacyHeaders(ctx: AuthResolveContext): Promise<Record<string, string>> {
+  const { base, doFetch, agentId, serializedBody, request, opts } = ctx;
+  const direct = request.turnToken?.trim();
+  if (direct) {
+    return { [TURN_TOKEN_HEADER]: direct };
+  }
+  const lookup: CommitTurnLookup = {
+    agentId,
+    channelId: request.channelId,
+    turnId: request.turnId,
+    runId: request.runId,
+  };
+  const scope = classifyTurnLookup(lookup);
+  if (scope === "partial") {
+    throw new WorkspaceToolError(
+      CONTROL_ERROR,
+      "turn capability lookup requires both channelId and turnId",
+    );
+  }
+
+  if (opts.turnTokenProvider) {
+    let token: string | null = null;
+    try {
+      token = await opts.turnTokenProvider(lookup);
+    } catch (error) {
+      throw new WorkspaceToolError(
+        CONTROL_ERROR,
+        `could not obtain turn capability token: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const trimmed = token?.trim() ?? "";
+    if (trimmed) {
+      return { [TURN_TOKEN_HEADER]: trimmed };
+    }
+    if (scope === "complete") {
+      throw new WorkspaceToolError(CONTROL_ERROR, "turn capability token is unavailable");
+    }
+  } else {
+    const fetched = await defaultFetchTurnToken(base, doFetch, lookup, opts.gatewayToken);
+    if (fetched.kind === "token") {
+      return { [TURN_TOKEN_HEADER]: fetched.token };
+    }
+    if (fetched.kind === "denied") {
+      throw new WorkspaceToolError(CONTROL_ERROR, fetched.message);
+    }
+  }
+
+  assertLegacyFallbackAllowed(request.senderIsOwner);
+  const legacyHeaders = await legacyAgentProofHeaders(agentId, serializedBody, opts);
+  if (legacyHeaders) {
+    return legacyHeaders;
+  }
+  throw new WorkspaceToolError(CONTROL_ERROR, "turn capability token is unavailable");
 }
 
 export function createCommitClient(opts: CommitClientOptions = {}): CommitClient {
   const base = (opts.controlUrl ?? DEFAULT_CONTROL_URL).replace(/\/$/, "");
   const doFetch: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
 
-  async function commit(agentId: string, slug: string, message?: string, project?: string, completeOnboarding?: boolean): Promise<CommitResult> {
-    const body: Record<string, unknown> = { agentId, slug };
-    if (message && message.trim()) body.message = message.trim();
-    if (project) body.project = project;
-    if (completeOnboarding) body.completeOnboarding = true;
-    const serializedBody = JSON.stringify(body);
-    const proofHeaders = await agentProofHeaders(agentId, serializedBody, opts);
+  async function commit(agentId: string, slug: string, request: CommitRequest = {}): Promise<CommitResult> {
+    const serializedBody = JSON.stringify(commitBody(agentId, slug, request));
+    const authHeaders = await resolveTurnOrLegacyHeaders({
+      base,
+      doFetch,
+      agentId,
+      serializedBody,
+      request,
+      opts,
+    });
 
     let resp: Awaited<ReturnType<FetchLike>>;
     try {
@@ -96,7 +279,7 @@ export function createCommitClient(opts: CommitClientOptions = {}): CommitClient
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...proofHeaders,
+          ...authHeaders,
         },
         body: serializedBody,
         signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_COMMIT_TIMEOUT_MS),
@@ -118,14 +301,34 @@ export function createCommitClient(opts: CommitClientOptions = {}): CommitClient
       );
     }
 
-    const result = pushedCommitResult(parsed);
-    if (completeOnboarding && boolField(parsed, "onboardingComplete") !== true) {
-      throw new WorkspaceToolError("bad-response", "Checkpoint pushed, but onboarding completion was not confirmed");
-    }
-    return result;
+    return confirmedResult(parsed, request);
   }
 
   return { commit };
+}
+
+function commitBody(agentId: string, slug: string, request: CommitRequest): Record<string, unknown> {
+  const body: Record<string, unknown> = { agentId, slug };
+  const message = request.message?.trim();
+  if (message) body.message = message;
+  if (request.project) body.project = request.project;
+  if (request.completeOnboarding) body.completeOnboarding = true;
+  if (request.deletePaths !== undefined && !(Array.isArray(request.deletePaths) && request.deletePaths.length === 0)) body.deletePaths = request.deletePaths;
+  return body;
+}
+
+function confirmedResult(parsed: unknown, request: CommitRequest): CommitResult {
+  const result = pushedCommitResult(parsed);
+  if (request.deletePaths?.length) {
+    const deleted = deletedPathsField(parsed);
+    const confirmed = new Set(deleted?.map((entry) => entry.path));
+    if (!deleted || !request.deletePaths.every((path) => confirmed.has(path.replace(/\/$/u, "")))) throw new WorkspaceToolError("bad-response", "Other changes were saved, but the delete was not confirmed");
+    result.deleted = deleted;
+  }
+  if (request.completeOnboarding && boolField(parsed, "onboardingComplete") !== true) {
+    throw new WorkspaceToolError("bad-response", "Checkpoint pushed, but onboarding completion was not confirmed");
+  }
+  return result;
 }
 
 function pushedCommitResult(parsed: unknown): CommitResult {
@@ -144,6 +347,19 @@ function pushedCommitResult(parsed: unknown): CommitResult {
     throw new WorkspaceToolError("bad-response", "commit endpoint did not name the pushed commit");
   }
   return { committed, pushed, nothingToCommit, commit: pushedCommit, divertedBlobs };
+}
+
+function deletedPathsField(source: unknown): DeletedPath[] | undefined {
+  const value = (source as Record<string, unknown> | null | undefined)?.deleted;
+  if (!Array.isArray(value)) return undefined;
+  const deleted: DeletedPath[] = [];
+  for (const item of value) {
+    const path = strField(item, "path");
+    const files = nonNegativeIntegerField(item, "files");
+    if (path === undefined || files === undefined) return undefined;
+    deleted.push({ path, files });
+  }
+  return deleted;
 }
 
 function strField(source: unknown, key: string): string | undefined {

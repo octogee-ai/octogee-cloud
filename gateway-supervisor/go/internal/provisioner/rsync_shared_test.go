@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -58,29 +59,40 @@ func (p *sourceProbe) QueryPostgresStore(ctx context.Context, anchor runtimerest
 
 func TestSourceExportReceiptScope(t *testing.T) {
 	epoch, next := int64(1), int64(2)
-	proof := sourceExportReceipt{version: 16, custody: sourcetransferstage.IdentityCustody{
+	proof := sourceExportReceipt{Version: 16, Custody: sourcetransferstage.IdentityCustody{
 		MigrationID: "mig-test", UID: "u1", GatewayID: "src", PodUID: "pod-src", Epoch: &epoch,
 	}}
-	proof.roster[0], proof.manifest[0] = 1, 2
+	proof.Roster[0], proof.Manifest[0] = 1, 2
 	if !proof.matches(proof) || proof.matches(sourceExportReceipt{}) {
 		t.Fatal("missing or invalid proof")
 	}
 	for name, change := range map[string]func(*sourceExportReceipt){
-		"epoch":     func(p *sourceExportReceipt) { p.custody.Epoch = &next },
-		"pod":       func(p *sourceExportReceipt) { p.custody.PodUID = "replacement" },
-		"user":      func(p *sourceExportReceipt) { p.custody.UID = "other" },
-		"gateway":   func(p *sourceExportReceipt) { p.custody.GatewayID = "other" },
-		"migration": func(p *sourceExportReceipt) { p.custody.MigrationID = "mig-new" },
-		"manifest":  func(p *sourceExportReceipt) { p.manifest[0]++ },
-		"roster":    func(p *sourceExportReceipt) { p.roster[0]++ },
-		"held":      func(p *sourceExportReceipt) { p.heldFor = "other" },
-		"schema":    func(p *sourceExportReceipt) { p.version++ },
+		"epoch":         func(p *sourceExportReceipt) { p.Custody.Epoch = &next },
+		"no-epoch":      func(p *sourceExportReceipt) { p.Custody.Epoch = nil },
+		"pod":           func(p *sourceExportReceipt) { p.Custody.PodUID = "replacement" },
+		"user":          func(p *sourceExportReceipt) { p.Custody.UID = "other" },
+		"gateway":       func(p *sourceExportReceipt) { p.Custody.GatewayID = "other" },
+		"migration":     func(p *sourceExportReceipt) { p.Custody.MigrationID = "mig-new" },
+		"manifest":      func(p *sourceExportReceipt) { p.Manifest[0]++ },
+		"zero-manifest": func(p *sourceExportReceipt) { p.Manifest = [32]byte{} },
+		"roster":        func(p *sourceExportReceipt) { p.Roster[0]++ },
+		"zero-roster":   func(p *sourceExportReceipt) { p.Roster = [32]byte{} },
+		"held":          func(p *sourceExportReceipt) { p.HeldFor = "other" },
+		"schema":        func(p *sourceExportReceipt) { p.Version++ },
+		"zero-schema":   func(p *sourceExportReceipt) { p.Version = 0 },
 	} {
 		changed := proof
 		change(&changed)
-		if changed.matches(proof) {
-			t.Errorf("accepted changed %s", name)
+		invalid := name == "zero-manifest" || name == "zero-roster" || name == "zero-schema"
+		if changed.matches(proof) || invalid && changed.matches(changed) || !invalid && !changed.matches(changed) {
+			t.Errorf("unexpected match result for changed %s", name)
 		}
+	}
+	shared := proof
+	shared.Custody.Epoch = nil
+	shared.Exported = map[string]retiredAgent{"octogee-alice-coach": {Store: "s", Schema: "sc"}}
+	if shared.valid() || shared.matches(shared) {
+		t.Fatal("accepted shared export receipt without epoch")
 	}
 }
 
@@ -529,10 +541,26 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		if sourceRPC.detached != 3 || probe.queries != 4 {
 			t.Fatal("retry probed transferred stores or skipped detach")
 		}
+		// A restarted source supervisor on the same pod loses in-memory
+		// verifiedExports and must still reuse its persisted export proof.
+		restarted := gateway("src", src)
+		restarted.PublicKey = pub
+		restarted.RPC = sourceRPC
+		restarted.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion, ops: probe}
+		listener2, err := openTransfer(t.TempDir(), t.TempDir(), bind, bind.Addr(), cred)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener2.stop()
+		retry["targetHost"], retry["targetPort"], retry["targetCertificatePem"] = bind.Addr().String(), int(listener2.addr.Port()), listener2.cert
+		call(restarted, push, retry, 200)
+		if sourceRPC.detached != 4 || probe.queries != 4 {
+			t.Fatal("restarted source probed transferred stores or skipped detach")
+		}
 		started.Store(101)
 		call(from, push, retry, 409)
 		started.Store(100)
-		if sourceRPC.detached != 3 || probe.queries != 5 {
+		if sourceRPC.detached != 4 || probe.queries != 5 {
 			t.Fatal("new claim reused prior export")
 		}
 	})
@@ -773,7 +801,30 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	}
 
 	// Retire the preceding source receipt before simulating the new assignment.
+	from.Log = func(string) {}
+	from.Lifecycle.GatewayClass = "shared"
+	from.Lifecycle.CustomersDir = filepath.Join(src, "customers")
+	check(WriteMountedMarker(from.Lifecycle.CustomersDir, scope.slug))
+	check(from.drainUserChat(ctx, scope.slug, scope.migration))
+	sourceRPC.connecting = true
+	call(from, "resume", resume, 409)
+	stops := sourceRPC.stops
+	wait, err := from.checkDrainedChat(ctx, time.Second)
+	check(err)
+	wait()
+	if sourceRPC.started == 0 || sourceRPC.stops != stops {
+		t.Fatal("a resume waiting for its accounts to connect was undone")
+	}
+	sourceRPC.connecting = false
+	check(from.drainUserChat(ctx, scope.slug, "mig-next"))
+	starts := sourceRPC.started
+	call(from, "resume", resume, 409)
+	if sourceRPC.started != starts {
+		t.Fatal("a late resume started chat during the drain of the next move")
+	}
+	check(from.drainUserChat(ctx, scope.slug, scope.migration))
 	call(from, "resume", resume, 200)
+	sourceRPC.stops = 0
 	if len(from.verifiedExports) != 0 {
 		t.Fatal("resumed owner retained export proof")
 	}
@@ -982,5 +1033,464 @@ func TestTransferDetachRetry(t *testing.T) {
 				t.Fatalf("calls=%d, err=%v", r.calls, err)
 			}
 		})
+	}
+}
+
+func TestRestartedSourceReusesPersistedVerifiedExport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	plan, src, _ := anchorTransferFixture(t)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var cutOver atomic.Bool
+	var started atomic.Int64
+	started.Store(100)
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/openclaw/voice/v1/migration":
+			fmt.Fprint(w, `{"activeCalls":0}`)
+		case "/internal/fleet/user-snapshot":
+			fmt.Fprint(w, `{"user":{"uid":"u1","slug":"alice","gatewayId":"src","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture","customerMmUserId":"abcdefghijklmnopqrstuvwxyz"}}`)
+		case "/internal/fleet/uid-for-slug":
+			if cutOver.Load() {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			fmt.Fprint(w, `{"uid":"u1"}`)
+		case "/internal/fleet/assignment-roster":
+			if cutOver.Load() {
+				fmt.Fprint(w, `{"assignments":[]}`)
+				return
+			}
+			fmt.Fprint(w, `{"assignments":[{"uid":"u1","epoch":1,"state":"quiescing"}]}`)
+		case "/internal/fleet/agent-anchors/report":
+			w.WriteHeader(http.StatusNoContent)
+		case "/internal/fleet/agent-anchors/read":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"anchors":    plan.Anchors,
+				"assignment": map[string]any{"uid": "u1", "state": "quiescing", "epoch": 1},
+				"migration":  map[string]any{"migrationId": "mig-test", "sourceGatewayId": "src", "sourceEpoch": 1, "claimStartedAt": started.Load()},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer broker.Close()
+	fixture := filepath.Join(t.TempDir(), "fixture")
+	check(os.WriteFile(fixture, []byte("fixture"), 0600))
+	write := func(rel, val string) {
+		file := filepath.Join(src, rel)
+		check(os.MkdirAll(filepath.Dir(file), 0700))
+		check(os.WriteFile(file, []byte(val), 0600))
+	}
+	write("customers/alice/IDENTITY.md", "original")
+	write("applied-fingerprints.json", `{"alice":"abcdefabcdef0123"}`)
+	write("secrets/mattermost-accounts.json", `{"alice-coach":"fixture"}`)
+	write("openclaw.json", fmt.Sprintf(`{"agents":{"entries":{"octogee-alice-coach":{"workspace":%q}}},"channels":{"mattermost":{"accounts":{"alice-coach":{"allowFrom":["abcdefghijklmnopqrstuvwxyz"],"groupAllowFrom":["abcdefghijklmnopqrstuvwxyz"]}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}}]}`, filepath.Join(src, "customers/alice")))
+
+	pub, key := testEd25519Pair(t)
+	call := signedTransferCall(t, key)
+	probe := &sourceProbe{deliveryOps: deliveryOps{plan.Ops}}
+	sourceRPC := &deliveryRPC{root: src, ready: true}
+	var lastPhase string
+	newSource := func(podUID string, schemaFn func() (int, error)) *MigrationHTTPState {
+		env := func(k string) string {
+			switch k {
+			case "OCTOGEE_API_SA_TOKEN_PATH", "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH":
+				return fixture
+			case "OPENCLAW_GATEWAY_TOKEN":
+				return "fixture"
+			case "GATEWAY_EDGE_INTERNAL_URL", "FLEET_BROKER_URL", "OCTOGEE_API_URL":
+				return broker.URL
+			case "GATEWAY_ID":
+				return "src"
+			case "OPENCLAW_DIR":
+				return src
+			case "POD_UID":
+				return podUID
+			}
+			return ""
+		}
+		rt := NewRuntimeTracker()
+		br := NewProvisionerBroker("src", "src", env, broker.Client())
+		life := NewLifecycleService("src", "shared", src, false, "", br, sourceRPC, rt, env, nil)
+		life.Gitea = nil
+		return &MigrationHTTPState{
+			PublicKey:      pub,
+			GatewayID:      "src",
+			OpenClawDir:    src,
+			LookupEnv:      env,
+			RPC:            sourceRPC,
+			Runtime:        rt,
+			Lifecycle:      life,
+			finalCandidate: &finalTransferCandidate{schemaVersion: schemaFn, ops: probe},
+			Log: func(msg string) {
+				if strings.HasPrefix(msg, "[native-sync] ") {
+					lastPhase = msg
+				}
+			},
+		}
+	}
+	schema16 := func() (int, error) { return 16, nil }
+	schema17 := func() (int, error) { return 17, nil }
+	scope := transferScope{"mig-test", "alice", "final"}
+	receiptFile, err := publicationFile(src, scope.slug, verifiedExportFile)
+	check(err)
+
+	from := newSource("pod-src", schema16)
+	stage1 := t.TempDir()
+	var receipt sourceExportReceipt
+	lastPhase = ""
+	_, _, err = from.stageSharedSource(ctx, scope, stage1, &receipt)
+	if runtime.GOOS == "linux" {
+		check(err)
+	} else if err != nil && lastPhase != "[native-sync] copy failed" {
+		t.Fatalf("first stage failed before copy: err=%v phase=%s", err, lastPhase)
+	}
+	if probe.queries != 1 || sourceRPC.detached != 1 {
+		t.Fatalf("first stage unexpected queries=%d detached=%d", probe.queries, sourceRPC.detached)
+	}
+	// A staged export that has not finished pushing must not persist a receipt.
+	if _, err := os.Stat(receiptFile); !os.IsNotExist(err) {
+		t.Fatalf("staged export wrote verified receipt prematurely: %v", err)
+	}
+	check(from.setVerifiedExport(scope.slug, receipt))
+	if _, err := os.Stat(receiptFile); err != nil {
+		t.Fatalf("verified export receipt not persisted: %v", err)
+	}
+
+	// Fleet transfers SQL ownership to the target; source loses DB access and restarts.
+	probe.denied = true
+	restarted := newSource("pod-src", schema16)
+	stage2 := t.TempDir()
+	var retryReceipt sourceExportReceipt
+	lastPhase = ""
+	_, _, err = restarted.stageSharedSource(ctx, scope, stage2, &retryReceipt)
+	if runtime.GOOS == "linux" {
+		check(err)
+	} else if err != nil && lastPhase != "[native-sync] copy failed" {
+		t.Fatalf("restarted source retry failed before copy: err=%v phase=%s", err, lastPhase)
+	}
+	if probe.queries != 1 || sourceRPC.detached != 2 {
+		t.Fatalf("restarted source queried transferred store or skipped detach: queries=%d detached=%d", probe.queries, sourceRPC.detached)
+	}
+	snapshotFile := filepath.Join(stage2, "agents", plan.Anchors[0].AgentID, "agent", ".octogee-snapshot", "postgres-anchor", "database.sqlite")
+	if _, err := os.Stat(snapshotFile); err != nil {
+		t.Fatalf("restarted source did not export anchor snapshot: %v", err)
+	}
+
+	// Skewed image on restarted source must refuse and clear the stale receipt.
+	skewed := newSource("pod-src", schema17)
+	lastPhase = ""
+	if _, _, err := skewed.stageSharedSource(ctx, scope, t.TempDir(), &retryReceipt); err == nil {
+		t.Fatal("skewed restarted source accepted prior export proof")
+	}
+	if lastPhase != "[native-sync] source-schema failed" || probe.queries != 2 || sourceRPC.detached != 2 {
+		t.Fatalf("skewed source did not fail at source-schema: phase=%s queries=%d detached=%d", lastPhase, probe.queries, sourceRPC.detached)
+	}
+	if _, err := os.Stat(receiptFile); !os.IsNotExist(err) {
+		t.Fatalf("stale receipt remained after skewed schema check: %v", err)
+	}
+
+	// New migration claim (changed ClaimStartedAt) must not reuse persisted receipt.
+	check(from.setVerifiedExport(scope.slug, receipt))
+	started.Store(101)
+	newClaim := newSource("pod-src", schema16)
+	lastPhase = ""
+	if _, _, err := newClaim.stageSharedSource(ctx, scope, t.TempDir(), &retryReceipt); err == nil {
+		t.Fatal("new claim reused persisted export proof")
+	}
+	started.Store(100)
+	if lastPhase != "[native-sync] source-schema failed" || probe.queries != 3 || sourceRPC.detached != 2 {
+		t.Fatalf("new claim did not re-verify schema: phase=%s queries=%d detached=%d", lastPhase, probe.queries, sourceRPC.detached)
+	}
+	if _, err := os.Stat(receiptFile); !os.IsNotExist(err) {
+		t.Fatalf("stale receipt remained after claim change: %v", err)
+	}
+
+	// A replaced pod (different POD_UID) must not load the prior pod's persisted receipt.
+	check(from.setVerifiedExport(scope.slug, receipt))
+	replaced := newSource("pod-src-replacement", schema16)
+	if _, ok, err := replaced.getVerifiedExport(scope.slug); ok || err != nil {
+		t.Fatalf("replaced pod getVerifiedExport = (%v, %v), want (false, nil)", ok, err)
+	}
+	if _, _, err := replaced.stageSharedSource(ctx, scope, t.TempDir(), &retryReceipt); err == nil || sourceRPC.detached != 2 {
+		t.Fatalf("replaced pod staged or detached source: err=%v detached=%d", err, sourceRPC.detached)
+	}
+
+	// Transient read failure on a restarted source must abort without deleting
+	// the persisted receipt or querying Postgres, so the next retry succeeds.
+	t.Run("transient-read-error-retry", func(t *testing.T) {
+		check(from.setVerifiedExport(scope.slug, receipt))
+		check(os.Chmod(receiptFile, 0))
+		defer func() { _ = os.Chmod(receiptFile, 0600) }()
+		if _, err := os.ReadFile(receiptFile); err == nil {
+			t.Skip("this user can read every file")
+		}
+		failing := newSource("pod-src", schema16)
+		lastPhase = ""
+		_, _, err := failing.stageSharedSource(ctx, scope, t.TempDir(), &retryReceipt)
+		if !errors.Is(err, os.ErrPermission) || lastPhase != "[native-sync] source-schema failed" || probe.queries != 3 || sourceRPC.detached != 2 {
+			t.Fatalf("transient read failure did not abort cleanly: err=%v phase=%s queries=%d detached=%d", err, lastPhase, probe.queries, sourceRPC.detached)
+		}
+		if _, err := os.Stat(receiptFile); err != nil {
+			t.Fatalf("transient read failure deleted persisted export receipt: %v", err)
+		}
+		check(os.Chmod(receiptFile, 0600))
+		recovered := newSource("pod-src", schema16)
+		stage3 := t.TempDir()
+		lastPhase = ""
+		_, _, err = recovered.stageSharedSource(ctx, scope, stage3, &retryReceipt)
+		if runtime.GOOS == "linux" {
+			check(err)
+		} else if err != nil && lastPhase != "[native-sync] copy failed" {
+			t.Fatalf("retry after transient read failure failed before copy: err=%v phase=%s", err, lastPhase)
+		}
+		if probe.queries != 3 || sourceRPC.detached != 3 {
+			t.Fatalf("retry after transient read failure queried DB or skipped detach: queries=%d detached=%d", probe.queries, sourceRPC.detached)
+		}
+		snapshot3 := filepath.Join(stage3, "agents", plan.Anchors[0].AgentID, "agent", ".octogee-snapshot", "postgres-anchor", "database.sqlite")
+		if _, err := os.Stat(snapshot3); err != nil {
+			t.Fatalf("retry after transient read failure did not export anchor snapshot: %v", err)
+		}
+	})
+
+	// Corrupt persisted receipt (both invalid JSON syntax and valid-JSON invalid fields)
+	// must be ignored, cleared, and fall back to DB verification.
+	beforeCorruptDetached := sourceRPC.detached
+	beforeCorruptQueries := probe.queries
+	for i, payload := range []string{`{"Version":16}`, `{not-json`} {
+		check(os.WriteFile(receiptFile, []byte(payload), 0600))
+		corrupt := newSource("pod-src", schema16)
+		lastPhase = ""
+		if _, _, err := corrupt.stageSharedSource(ctx, scope, t.TempDir(), &retryReceipt); err == nil {
+			t.Fatalf("corrupt receipt %d bypassed schema verification", i)
+		}
+		if lastPhase != "[native-sync] source-schema failed" || probe.queries != beforeCorruptQueries+i+1 || sourceRPC.detached != beforeCorruptDetached {
+			t.Fatalf("corrupt receipt %d did not fail at source-schema: phase=%s queries=%d detached=%d", i, lastPhase, probe.queries, sourceRPC.detached)
+		}
+		if _, err := os.Stat(receiptFile); !os.IsNotExist(err) {
+			t.Fatalf("corrupt receipt %d was not removed: %v", i, err)
+		}
+	}
+
+	// HandleResume on a restarted source clears the persisted receipt.
+	t.Run("failed-delete-preserves-memory", func(t *testing.T) {
+		check(from.setVerifiedExport(scope.slug, receipt))
+		pubDir := filepath.Dir(receiptFile)
+		check(os.Chmod(pubDir, 0500))
+		defer func() { _ = os.Chmod(pubDir, 0700) }()
+		if probeFile, err := os.CreateTemp(pubDir, "perm-check-"); err == nil {
+			_ = probeFile.Close()
+			_ = os.Remove(probeFile.Name())
+			t.Skip("this user can modify read-only directories")
+		}
+		if err := from.deleteVerifiedExport(scope.slug); err == nil {
+			t.Fatal("deleteVerifiedExport succeeded on read-only directory")
+		}
+		from.transferMu.Lock()
+		_, inMem := from.verifiedExports[scope.slug]
+		from.transferMu.Unlock()
+		if !inMem {
+			t.Fatal("failed deleteVerifiedExport cleared in-memory receipt")
+		}
+		if _, err := os.Stat(receiptFile); err != nil {
+			t.Fatalf("persisted receipt disappeared after failed delete: %v", err)
+		}
+		check(os.Chmod(pubDir, 0700))
+		check(from.deleteVerifiedExport(scope.slug))
+		from.transferMu.Lock()
+		_, inMem = from.verifiedExports[scope.slug]
+		from.transferMu.Unlock()
+		if inMem {
+			t.Fatal("successful deleteVerifiedExport left in-memory receipt")
+		}
+		if _, err := os.Stat(receiptFile); !os.IsNotExist(err) {
+			t.Fatalf("successful deleteVerifiedExport left disk receipt: %v", err)
+		}
+	})
+
+	check(from.setVerifiedExport(scope.slug, receipt))
+	probe.denied = false
+	resumer := newSource("pod-src", schema16)
+	call(resumer, "resume", map[string]any{"slug": scope.slug, "migrationId": scope.migration, "role": "source"}, 200)
+	if _, err := os.Stat(receiptFile); !os.IsNotExist(err) {
+		t.Fatalf("resume did not remove persisted export receipt: %v", err)
+	}
+
+	// Re-stage and persist, then verify HandleUnmount on a restarted source recovers
+	// retired.Agents from disk and removes verified-export.json so suspension stays clean.
+	_, _, err = newSource("pod-src", schema16).stageSharedSource(ctx, scope, t.TempDir(), &receipt)
+	if runtime.GOOS == "linux" {
+		check(err)
+	} else if err != nil && lastPhase != "[native-sync] copy failed" {
+		t.Fatalf("restage before unmount failed: err=%v phase=%s", err, lastPhase)
+	}
+	check(from.setVerifiedExport(scope.slug, receipt))
+	cutOver.Store(true)
+	retiredFile, err := publicationFile(src, scope.slug, "retired.json")
+	check(err)
+
+	// A transient read failure during unmount on a restarted source must abort
+	// without writing retired.json or deleting verified-export.json, so the next
+	// unmount retry retains retired.Agents.
+	t.Run("transient-read-error-unmount", func(t *testing.T) {
+		check(os.Chmod(receiptFile, 0))
+		defer func() { _ = os.Chmod(receiptFile, 0600) }()
+		if _, err := os.ReadFile(receiptFile); err == nil {
+			t.Skip("this user can read every file")
+		}
+		failingUnmount := newSource("pod-src", schema16)
+		check(WriteMountedMarker(failingUnmount.Lifecycle.CustomersDir, scope.slug))
+		failingUnmount.Runtime.MarkMounted(scope.slug)
+		call(failingUnmount, "unmount", map[string]any{"slug": scope.slug, "migrationId": scope.migration}, 409)
+		if _, err := os.Stat(receiptFile); err != nil {
+			t.Fatalf("unmount deleted unreadable verified export receipt: %v", err)
+		}
+		if _, err := os.Stat(retiredFile); !os.IsNotExist(err) {
+			t.Fatalf("unmount wrote retired.json without readable export receipt: %v", err)
+		}
+		check(os.Chmod(receiptFile, 0600))
+	})
+
+	unmounter := newSource("pod-src", schema16)
+	check(WriteMountedMarker(unmounter.Lifecycle.CustomersDir, scope.slug))
+	unmounter.Runtime.MarkMounted(scope.slug)
+	resp := call(unmounter, "unmount", map[string]any{"slug": scope.slug, "migrationId": scope.migration}, 200)
+	if resp["unmounted"] != true {
+		t.Fatalf("unexpected unmount response: %v", resp)
+	}
+	if _, err := os.Stat(receiptFile); !os.IsNotExist(err) {
+		t.Fatalf("unmount did not remove persisted export receipt: %v", err)
+	}
+	var retired retirement
+	check(readReceipt(retiredFile, &retired))
+	agent, ok := retired.Agents[plan.Anchors[0].AgentID]
+	if !ok || agent.Store != plan.Anchors[0].StoreID || agent.Schema != plan.Anchors[0].Schema || agent.Key.Inode == 0 || agent.Digest == "" {
+		t.Fatalf("restarted source unmount lost retired agent record: %+v", retired)
+	}
+}
+
+func TestIsolatedSourceNilEpochVerifiedExportRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	plan, src, _ := anchorTransferFixture(t)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(os.MkdirAll(filepath.Join(src, "customers", "alice"), 0700))
+	check(os.WriteFile(filepath.Join(src, "customers", "alice", "IDENTITY.md"), []byte("isolated"), 0600))
+
+	probe := &sourceProbe{deliveryOps: deliveryOps{plan.Ops}}
+	sourceRPC := &deliveryRPC{root: src, ready: true}
+	var lastPhase string
+	newIsolated := func() *MigrationHTTPState {
+		env := func(k string) string {
+			switch k {
+			case "GATEWAY_ID":
+				return "builder-src"
+			case "OPENCLAW_DIR":
+				return src
+			case "POD_UID":
+				return "pod-builder"
+			}
+			return ""
+		}
+		rt := NewRuntimeTracker()
+		life := NewLifecycleService("builder-src", "isolated", src, true, "alice", nil, sourceRPC, rt, env, nil)
+		return &MigrationHTTPState{
+			GatewayID:      "builder-src",
+			OpenClawDir:    src,
+			LookupEnv:      env,
+			RPC:            sourceRPC,
+			Runtime:        rt,
+			Lifecycle:      life,
+			finalCandidate: &finalTransferCandidate{schemaVersion: func() (int, error) { return 16, nil }, ops: probe},
+			Log: func(msg string) {
+				if strings.HasPrefix(msg, "[native-sync] ") {
+					lastPhase = msg
+				}
+			},
+		}
+	}
+	claim := transferClaim{
+		builderClaimedAt: 1700000000000,
+		assignmentState:  "quiescing",
+		custody: sourcetransferstage.IdentityCustody{
+			MigrationID: "mig-isolated",
+			UID:         "u1",
+			GatewayID:   "builder-src",
+			PodUID:      "pod-builder",
+		},
+		roster: fleetbroker.AgentAnchorsResponse{Anchors: plan.Anchors},
+	}
+	sources := []sourcetransferstage.TransferSource{
+		{Cwd: src, Path: filepath.Join("agents", plan.Anchors[0].AgentID)},
+		{Cwd: src, Path: filepath.Join("customers", "alice")},
+	}
+	handoff := sourcetransferstage.PostgresHandoff{
+		Slug:    "alice",
+		Anchors: plan.Anchors,
+		Current: func(context.Context) error { return nil },
+		Ops:     plan.Ops,
+	}
+	manifest := [32]byte{1, 2, 3}
+	makeReceipt := func() sourceExportReceipt {
+		return sourceExportReceipt{
+			Custody:  claim.custody,
+			Roster:   rosterDigest(claim),
+			Manifest: manifest,
+		}
+	}
+
+	// First export from an isolated source with a builder claim and nil epoch.
+	from := newIsolated()
+	receipt := makeReceipt()
+	lastPhase = ""
+	err := from.stageSourceFiles(ctx, claim, t.TempDir(), append([]sourcetransferstage.TransferSource(nil), sources...), handoff, &receipt)
+	if runtime.GOOS == "linux" {
+		check(err)
+	} else if err != nil && lastPhase != "[native-sync] copy failed" {
+		t.Fatalf("first isolated export failed before copy: err=%v phase=%s", err, lastPhase)
+	}
+	if probe.queries != 1 || sourceRPC.detached != 1 || receipt.Version != 16 {
+		t.Fatalf("unexpected first export state: queries=%d detached=%d version=%d", probe.queries, sourceRPC.detached, receipt.Version)
+	}
+	check(from.setVerifiedExport("alice", receipt))
+
+	// SQL ownership moves to target; same-process and restarted retries must both succeed.
+	probe.denied = true
+	for i, srcNode := range []*MigrationHTTPState{from, newIsolated()} {
+		stage := t.TempDir()
+		retry := makeReceipt()
+		lastPhase = ""
+		err := srcNode.stageSourceFiles(ctx, claim, stage, append([]sourcetransferstage.TransferSource(nil), sources...), handoff, &retry)
+		if runtime.GOOS == "linux" {
+			check(err)
+		} else if err != nil && lastPhase != "[native-sync] copy failed" {
+			t.Fatalf("isolated retry %d failed before copy: err=%v phase=%s", i, err, lastPhase)
+		}
+		if probe.queries != 1 || sourceRPC.detached != i+2 {
+			t.Fatalf("isolated retry %d queried transferred store or skipped detach: queries=%d detached=%d", i, probe.queries, sourceRPC.detached)
+		}
+		snapshot := filepath.Join(stage, "agents", plan.Anchors[0].AgentID, "agent", ".octogee-snapshot", "postgres-anchor", "database.sqlite")
+		if _, err := os.Stat(snapshot); err != nil {
+			t.Fatalf("isolated retry %d did not export anchor snapshot: %v", i, err)
+		}
+		check(srcNode.setVerifiedExport("alice", retry))
+	}
+
+	// A shared receipt (with Exported agents) still requires a non-nil epoch.
+	sharedNoEpoch := receipt
+	sharedNoEpoch.Exported = map[string]retiredAgent{plan.Anchors[0].AgentID: {Store: plan.Anchors[0].StoreID, Schema: plan.Anchors[0].Schema}}
+	if err := from.setVerifiedExport("alice", sharedNoEpoch); !errors.Is(err, errRefuseStage) {
+		t.Fatalf("shared receipt without epoch = %v, want errRefuseStage", err)
 	}
 }

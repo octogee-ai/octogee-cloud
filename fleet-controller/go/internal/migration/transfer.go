@@ -70,6 +70,10 @@ func (w TransferWorker) Discard(ctx context.Context, prior platformstate.Migrati
 	return w.DB.MigrationTasks.Finish(ctx, task.ID, claim, now.UnixMilli(), &reason)
 }
 
+func verifiesImport(in HandoffRequest) bool {
+	return in.BuilderLease == "" && in.ReturnInstance == "" && !in.Diskless
+}
+
 func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, target surge.SurgePod, mode string) (err error) {
 	if w.Client == nil || w.DB == nil || w.Now == nil || w.Pod.UID == "" || w.Pod.Name == "" || w.RestartCount < 0 || w.Check == nil || w.PrepareStores == nil ||
 		(mode != "keys" && mode != "pre" && mode != "final") || in.OperationID == "" || in.MigrationID != "mig-"+in.OperationID || in.From == in.To || in.UID == "" || in.Epoch < 0 || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 {
@@ -205,7 +209,7 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 	}
 	err = w.Client.TransferAcross(ctx, request, mode, attempt, check)
 	// Diskless returns journal their own verification before the cutover transaction.
-	if err == nil && mode == "final" && in.BuilderLease == "" && in.ReturnInstance == "" && !in.Diskless {
+	if err == nil && mode == "final" && verifiesImport(in) {
 		if err = check(ctx); err == nil {
 			err = w.Client.VerifyTarget(ctx, request)
 		}

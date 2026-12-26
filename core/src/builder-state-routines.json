@@ -1,5 +1,5 @@
 {
-  "sourceSha": "6384859d890644daa873959feefc4c68ef82fe89",
+  "sourceSha": "da1ebf2d7439ccc65f6f126f16ecf3bffa02a922",
   "family": "state",
   "routines": {},
   "triggers": {},
@@ -1237,6 +1237,12 @@
     "constraint:web_push_approval_deliveries:web_push_approval_deliveries_subscription_id_fkey": [
       "021f06c2e5c2cd97df01467aac955e4a8fd8db910e1853ea76b0b5dffebfaf9e"
     ],
+    "constraint:web_push_subscription_openclaw_id_grants:web_push_subscription_openclaw_id_grants_pkey": [
+      "355de8c1c1300a2e9ce0f935d231a2801324dd6c7e9ed7cadf448bbf3fb7d7c0"
+    ],
+    "constraint:web_push_subscription_openclaw_id_grants:web_push_subscription_openclaw_id_grants_subscription_id_fkey": [
+      "8c57d90dde7c6b7459e656ce7cf8325933644d7c82e48d9bafb50448e5ea8f57"
+    ],
     "constraint:web_push_subscriptions:web_push_subscriptions_pkey": [
       "c81528932b99f38253ba89e3edbfba6e2a19dd534e6eacc717cee6ddffd30138"
     ],
@@ -1311,6 +1317,24 @@
     ],
     "constraint:worker_environments:worker_environments_teardown_terminal_state_check": [
       "a9f8660f119e8bc6a1c6a20a274bfa28f5375835661400a69c1412af768f8f2a"
+    ],
+    "constraint:worker_guest_tickets:worker_guest_tickets_check": [
+      "4b427c89f2f72acf1c3a69da5731da3dfdea14ad21ce49bca916b4cb30de1cb6"
+    ],
+    "constraint:worker_guest_tickets:worker_guest_tickets_check1": [
+      "2ec7899124785cbd80de32e91bf6ec6e03e64b6af9f7b1ba6b73c9d3b2cd28a4"
+    ],
+    "constraint:worker_guest_tickets:worker_guest_tickets_operation_id_key": [
+      "b8fb174503a6bb514d31f141b230b46ee5ec8c886d0b1eff836c92825a04499f"
+    ],
+    "constraint:worker_guest_tickets:worker_guest_tickets_outcome_check": [
+      "c16e4c6fed10eed83d6a12150a9783019598fef310674b74293d145962f627c0"
+    ],
+    "constraint:worker_guest_tickets:worker_guest_tickets_pkey": [
+      "b7bbdaf3768eaeacda5d0d1471ce7db66706cea4369b65a493e6bcd7ff257723"
+    ],
+    "constraint:worker_guest_tickets:worker_guest_tickets_receipt_id_key": [
+      "0a0d0017c145c817d405e6156a392db543f205566ca2f5251c4f9ea0ed11d1f7"
     ],
     "constraint:worker_inference_turns:worker_inference_turns_check": [
       "d43d3884a9e260224d2b3a99e3a63e216326a489b0674946ebd2dc22a46bf766"
@@ -1623,6 +1647,15 @@
     ],
     "default:worker_environments:owner_epoch": [
       "1efa930fa9f44e70f1405c3479877d4503ad1dae09aacd2d134cebee29990b2d"
+    ],
+    "default:worker_guest_tickets:charged_seconds": [
+      "a84429861f14987e71fe8270eb59cd6586249ee01fc66b352e5732763f784e90"
+    ],
+    "default:worker_guest_tickets:held_seconds": [
+      "ca1576a1bdb0a644da8c154e367ca881315912462516d35226c2cea63f388131"
+    ],
+    "default:worker_guest_tickets:stop_requested": [
+      "838a6f056c23f1bdc3b30d426c5e22c969fb26321ad4b966e40934e5326c0331"
     ],
     "default:worker_session_placements:transition_generation": [
       "164bf6c05ace1cb72c6fc29d34fa27ee6dcf0164bdcb893e54340439812f6f69"
@@ -2023,9 +2056,6 @@
     "index:meeting_transcript_sessions:idx_meeting_transcript_sessions_export_key": [
       "b219863f1784af2e18d3ede7498da96a46ad855c9aff56321176cdd760408a0d"
     ],
-    "index:meeting_transcript_sessions:idx_meeting_transcript_sessions_id": [
-      "d3ddf17145e4af51099cc3fb45e8eaad859c9ac741756f0e8a719ce6cabf9e29"
-    ],
     "index:meeting_transcript_sessions:idx_meeting_transcript_sessions_slug": [
       "3e2a1c73d6a3bae1b77316dcaf173726f48c24ee0befb690027ca173744094db"
     ],
@@ -2326,9 +2356,6 @@
     "index:skill_workshop_changes:skill_workshop_changes_pkey": [
       "59906db3ed9741d09a625cfb46793184063889d46edce2268c50ec6f4334b817"
     ],
-    "index:state_leases:idx_state_leases_expiry": [
-      "933a62ab82236237070b8558672f1043a830b7af64357afcb5009601329bf286"
-    ],
     "index:state_leases:idx_state_leases_owner": [
       "ef938c61c0a0a0a12bf0a63fb7229f6068ef49a37f62a0a356a9a978cd7c7d35"
     ],
@@ -2428,6 +2455,9 @@
     "index:web_push_approval_deliveries:web_push_approval_deliveries_pkey": [
       "8d11f5ea76fa93a7b1c906f712582ea449b017fa740f3e9e80ee4bb850c52e84"
     ],
+    "index:web_push_subscription_openclaw_id_grants:web_push_subscription_openclaw_id_grants_pkey": [
+      "399e44e45f984916b17833ce2677a45066af098cf3f786850c45c1422bf9d706"
+    ],
     "index:web_push_subscriptions:idx_web_push_subscriptions_updated": [
       "ef8e98465641d4674fe45446e9b659ff478d89edbec435cae9528daae7c0605b"
     ],
@@ -2469,6 +2499,27 @@
     ],
     "index:worker_environments:worker_environments_provision_operation_id_key": [
       "476a8539188a16e5b35cf6e50d38d10c0e0e91e80042f033a0090f780a8cb5cc"
+    ],
+    "index:worker_guest_tickets:worker_guest_tickets_live_person": [
+      "a69a258f18e98c99dca0547f76852e675b8188d2d4078b0d918caee2b410ea0b"
+    ],
+    "index:worker_guest_tickets:worker_guest_tickets_operation_id_key": [
+      "645779ebf38a106c210b1cc65f43bf288d985bb420c3bfb638be04cc6f28d34e"
+    ],
+    "index:worker_guest_tickets:worker_guest_tickets_pending": [
+      "a62cb3d1d45abe033562d1c639df7f7815420a593f3b112dc56e7218d190cb84"
+    ],
+    "index:worker_guest_tickets:worker_guest_tickets_pkey": [
+      "515c15a8f4666410ee57a8cd5e9388dea8a4cbecad01c94977ed0284c5c8b959"
+    ],
+    "index:worker_guest_tickets:worker_guest_tickets_receipt_id_key": [
+      "7a34235862b650a857a764375457a48fbcbb49609a21efbfe8009599cb0fdcac"
+    ],
+    "index:worker_guest_tickets:worker_guest_tickets_retention": [
+      "5a14fb2c95e8811a7bc5c3148b452e44e3d3acef91216616dc8eb57a56e5fd06"
+    ],
+    "index:worker_guest_tickets:worker_guest_tickets_usage": [
+      "35c00fa3ab2d2e4fa6c124a730ca50f29aed9b2688887f20c449ec8c235e00a6"
     ],
     "index:worker_inference_turns:idx_worker_inference_turns_pending_run": [
       "f81cf96646a010244af5e7ead22639ee059fb73e1d0271c4b5f7689f1ceccd4f"

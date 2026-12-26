@@ -38,6 +38,16 @@ func namespaceFor(env map[string]string) string {
 	return defaultNamespace
 }
 
+// GatewayNamespaceFor returns the namespace in which per-gateway Helm releases
+// and workloads run. When GATEWAY_NAMESPACE is set (isolated gateway fleet
+// namespace), it takes precedence over the control-plane namespace.
+func GatewayNamespaceFor(env map[string]string) string {
+	if ns := strings.TrimSpace(env["GATEWAY_NAMESPACE"]); ns != "" {
+		return ns
+	}
+	return namespaceFor(env)
+}
+
 type registryConfig struct{ ProjectID, Location, Repository string }
 type registryAuthority struct {
 	cfg    registryConfig
@@ -81,6 +91,23 @@ func deploymentAuthority(env map[string]string, namespace string) (deploymentTar
 	}
 	return target, &registryAuthority{cfg: cfg, tokens: &compute.MetadataTokenProvider{}, client: &http.Client{Timeout: 30 * time.Second}}, nil
 }
+
+const (
+	splitGatewayRuntimeRepository = "octogee-gateway-runtime"
+	legacyGatewayRepository       = "octogee"
+)
+
+type registryStatusError struct{ status int }
+
+func (e registryStatusError) Error() string {
+	return fmt.Sprintf("release manifest lookup returned HTTP %d", e.status)
+}
+
+func isRegistryNotFound(err error) bool {
+	var statusErr registryStatusError
+	return errors.As(err, &statusErr) && statusErr.status == http.StatusNotFound
+}
+
 func contentDigest(data []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(data)) }
 func (a *registryAuthority) read(ctx context.Context, url, token, digest string) ([]byte, error) {
 	return a.readLimited(ctx, url, token, digest, 4<<20)
@@ -100,7 +127,7 @@ func (a *registryAuthority) readLimited(ctx context.Context, url, token, digest 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("release manifest lookup returned HTTP %d", resp.StatusCode)
+		return nil, registryStatusError{status: resp.StatusCode}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
@@ -145,6 +172,11 @@ func artifact(repo, tag, builder, edgeRepo, edgeTag, source string) (map[string]
 	}
 	return out, nil
 }
+func (a *registryAuthority) readReleaseTag(ctx context.Context, token, repo, sha string) ([]byte, error) {
+	tagURL := fmt.Sprintf("https://artifactregistry.googleapis.com/v1/projects/%s/locations/%s/repositories/%s/packages/release-digest-manifest/tags/%s", a.cfg.ProjectID, a.cfg.Location, repo, sha)
+	return a.read(ctx, tagURL, token, "")
+}
+
 func (a *registryAuthority) ResolveBySourceSHA(ctx context.Context, sha string) (*adminapi.ResolvedGatewayRelease, error) {
 	if !hashPattern.MatchString(sha) {
 		return nil, errors.New("invalid source SHA")
@@ -154,8 +186,12 @@ func (a *registryAuthority) ResolveBySourceSHA(ctx context.Context, sha string) 
 		return nil, err
 	}
 	cfg := a.cfg
-	tagURL := fmt.Sprintf("https://artifactregistry.googleapis.com/v1/projects/%s/locations/%s/repositories/%s/packages/release-digest-manifest/tags/%s", cfg.ProjectID, cfg.Location, cfg.Repository, sha)
-	tag, err := a.read(ctx, tagURL, token, "")
+	repo := cfg.Repository
+	tag, err := a.readReleaseTag(ctx, token, repo, sha)
+	if err != nil && repo == splitGatewayRuntimeRepository && isRegistryNotFound(err) {
+		repo = legacyGatewayRepository
+		tag, err = a.readReleaseTag(ctx, token, repo, sha)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +204,7 @@ func (a *registryAuthority) ResolveBySourceSHA(ctx context.Context, sha string) 
 		return nil, errors.New("invalid release manifest digest")
 	}
 	host := cfg.Location + "-docker.pkg.dev"
-	path := cfg.ProjectID + "/" + cfg.Repository
+	path := cfg.ProjectID + "/" + repo
 	base := "https://" + host + "/v2/" + path + "/release-digest-manifest/"
 	manifest, err := a.read(ctx, base+"manifests/"+digest, token, digest)
 	if err != nil {

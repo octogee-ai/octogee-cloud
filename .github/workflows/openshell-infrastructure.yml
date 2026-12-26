@@ -1,0 +1,96 @@
+name: OpenShell TEST infrastructure
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/openshell-infrastructure.yml'
+      - 'terraform/openshell-test/**'
+      - 'charts/openshell-pool/**'
+      - 'core/go/cmd/openshell-pool/**'
+      - 'core/go/cmd/openshell-meter/**'
+      - 'desktop/image/openshell-worker/**'
+      - 'desktop/image/openshell-quota/**'
+      - 'core/go/openshell*/**'
+      - 'core/go/go.*'
+      - '.dockerignore'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: core/go/go.sum
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Test quota admission with a fake daemon
+        working-directory: desktop/image/openshell-quota
+        run: go test -race ./...
+      - name: Exercise authenticated Unix replay as a dedicated runner user
+        working-directory: core/go
+        run: |
+          overflow=$(cat /proc/sys/kernel/overflowuid)
+          case "$(id -u)" in
+            0|59243|65534|"$overflow") exit 1 ;;
+          esac
+          go test -race -run '^TestLive' ./openshellproducer
+      - name: Check non-serving worker bootstrap
+        working-directory: desktop/image/openshell-worker
+        run: |
+          python3 -m venv "$RUNNER_TEMP/worker-venv"
+          "$RUNNER_TEMP/worker-venv/bin/python" -m pip install --only-binary=:all: cryptography==51.0.1
+          "$RUNNER_TEMP/worker-venv/bin/python" -IB -m unittest discover -s .
+          shellcheck stage-image.sh
+      - name: Qualify workspace-only lifecycle on loopback
+        env:
+          PACKAGE_FIXTURE: '1'
+        run: |
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          shellcheck desktop/image/openshell-worker/qualification/*.sh
+          bash desktop/image/openshell-worker/qualification/qualify.sh
+      - name: Install verified local tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o terraform.zip https://releases.hashicorp.com/terraform/1.17.3/terraform_1.17.3_linux_amd64.zip
+          echo 'c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510  terraform.zip' | sha256sum -c -
+          unzip -q terraform.zip terraform
+          curl -fsSL --retry 5 --retry-all-errors -o helm.tar.gz https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+          echo '6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm.tar.gz' | sha256sum -c -
+          tar -xzf helm.tar.gz --strip-components=1 linux-amd64/helm
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Validate without a backend or cloud identity
+        working-directory: terraform/openshell-test
+        run: |
+          python3 -I test_recovery.py
+          terraform fmt -check -recursive
+          terraform init -input=false -backend=false -lockfile=readonly
+          terraform validate
+          terraform test
+          bash check-retirement.sh
+      - name: Exercise disabled and enabled chart
+        run: |
+          helm lint --strict charts/openshell-pool
+          POOL_FIXTURE_PATH="$RUNNER_TEMP/pool.json" ruby charts/openshell-pool/checks/render_test.rb
+      - name: Verify isolated meter without credentials
+        run: |
+          docker build --network=none -f core/go/cmd/openshell-meter/Dockerfile -t meter:fixture .
+          user=$(timeout --kill-after=1 10 docker image inspect --format '{{.Config.User}}' meter:fixture)
+          test "$user" = "65532:65532"
+          exec python3 -I charts/openshell-pool/checks/fixtures.py --meter-smoke
+      - name: Build and smoke test the local controller with disposable PostgreSQL
+        run: |
+          docker build -f core/go/cmd/openshell-pool/Dockerfile -t pool:fixture .
+          sh core/go/cmd/openshell-pool/smoke-image.sh pool:fixture
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          # Exercise independent fixture networks on the same daemon.
+          python3 -I charts/openshell-pool/checks/test_fixtures.py
+          exec python3 -I charts/openshell-pool/checks/fixtures.py

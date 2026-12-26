@@ -176,7 +176,8 @@ func (s *PostgresSecretStore) ReadSecret(ctx context.Context, name string, versi
 	if err != nil {
 		return "", err
 	}
-	plain, err := enc.Decrypt(ciphertext)
+	secCtx := fmt.Sprintf("runtime_secrets:%s:%d", rowName, rowVersion)
+	plain, err := enc.Decrypt(ciphertext, secCtx)
 	if err != nil {
 		return "", err
 	}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 func HasDurableSelection(ctx context.Context, tx *platformstate.Store, uid string) (bool, error) {
@@ -120,6 +121,13 @@ func (p prewarmAdmission) enqueue(ctx context.Context, tx *platformstate.Store, 
 			return nil, err
 		}
 		if !ok {
+			prior, err := RolledBackPrewarm(ctx, tx, root, rt, owner, now)
+			if err != nil {
+				return nil, err
+			}
+			ok = prior != nil
+		}
+		if !ok {
 			return refuse("stopped guest lacks return custody")
 		}
 	}
@@ -129,8 +137,17 @@ func (p prewarmAdmission) enqueue(ctx context.Context, tx *platformstate.Store, 
 			return nil, err
 		}
 		if live != nil && SameGuestImages(live.Payload, target.Payload) && GuestInstalled(*root, rt, target.Payload, now) {
-			reply["status"] = "already-current"
-			return reply, nil
+			var prior *platformstate.OperationRecord
+			if vmhealth.BootRecoveryBlocked(rt) {
+				prior, err = RolledBackPrewarm(ctx, tx, root, rt, owner, now)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if prior == nil {
+				reply["status"] = "already-current"
+				return reply, nil
+			}
 		}
 	}
 	scaler, err := tx.ControllerState.GetSharedPoolScaler(ctx)

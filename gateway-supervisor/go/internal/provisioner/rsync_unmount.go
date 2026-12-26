@@ -28,8 +28,19 @@ func (l *LifecycleService) endEviction(slug string) {
 	delete(l.inFlightSlugs, slug)
 }
 
+func (l *LifecycleService) confirmedConfig(ctx context.Context) (ConfigGetResult, error) {
+	cfg, err := l.RPC.ConfigGet(ctx)
+	if err == nil && (cfg.ConfigRevisionHash == "" || cfg.ConfigRevisionHash != cfg.AppliedConfigHash || asMap(asMap(cfg.Config)["agents"]) == nil) {
+		err = errUnconfirmed
+	}
+	return cfg, err
+}
+
+// The most agents that OpenClaw detaches in one config change.
+const maxDetachBatch = 8
+
 func detachAgentsBatched(ctx context.Context, rpc GatewayRPCClient, ids []string) error {
-	for batch := range slices.Chunk(ids, 5) {
+	for batch := range slices.Chunk(ids, maxDetachBatch) {
 		if len(batch) == 1 {
 			if err := rpc.AgentsDetach(ctx, batch[0]); err != nil && !IsAgentNotFoundRPCError(err) {
 				return err
@@ -53,12 +64,9 @@ func detachAgentsBatched(ctx context.Context, rpc GatewayRPCClient, ids []string
 // A departing agent can already be serving on the destination. Never
 // delete its PostgreSQL store, even if its local anchor remains on disk.
 func (l *LifecycleService) detachDepartingAgents(ctx context.Context, slug string) error {
-	cfg, err := l.RPC.ConfigGet(ctx)
+	cfg, err := l.confirmedConfig(ctx)
 	if err != nil {
 		return err
-	}
-	if cfg.ConfigRevisionHash == "" || cfg.ConfigRevisionHash != cfg.AppliedConfigHash || asMap(asMap(cfg.Config)["agents"]) == nil {
-		return errUnconfirmed
 	}
 	var ids []string
 	for _, id := range sysconfig.AgentIDsFromConfigMap(asMap(cfg.Config)) {
@@ -130,6 +138,11 @@ func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration 
 		m.syncFailure("unmount-source-current", err)
 		return false, err
 	}
+	receipt, hasReceipt, err := m.getVerifiedExport(slug)
+	if err != nil {
+		m.syncFailure("unmount-source-receipt", err)
+		return false, err
+	}
 	if l.Isolated {
 		if !l.beginEviction(slug) {
 			m.syncFailure("unmount-source-evict", errRefuseStage)
@@ -151,8 +164,8 @@ func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration 
 		return false, err
 	}
 	retired := retirement{IdentityCustody: source}
-	if receipt, ok := m.getVerifiedExport(slug); ok && !l.Isolated && receipt.custody.Equal(source) {
-		retired.Agents = receipt.exported
+	if hasReceipt && !l.Isolated && receipt.Custody.Equal(source) {
+		retired.Agents = receipt.Exported
 		for id, agent := range retired.Agents {
 			path := filepath.Join(m.OpenClawDir, "agents", id)
 			key, err := dirKey(m.OpenClawDir, path)
@@ -191,7 +204,14 @@ func (m *MigrationHTTPState) holdsNothingFor(slug string) error {
 			return staleSource
 		}
 	}
-	return nil
+	_, hasReceipt, err := m.getVerifiedExport(slug)
+	if err != nil {
+		return err
+	}
+	if hasReceipt {
+		return staleSource
+	}
+	return m.deleteVerifiedExport(slug)
 }
 
 func (m *MigrationHTTPState) unmountBuilderSource(ctx context.Context, slug string, source sourcetransferstage.IdentityCustody, current func() error) error {

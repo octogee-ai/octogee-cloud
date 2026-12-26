@@ -302,7 +302,7 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 	isProject := func(row agentRow) bool {
 		return row.Kind == "agent" && row.AgentID != coach && row.AgentID != fallbackAgent
 	}
-	reconcile := a != nil && a.State == "serving" && u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID && ownerUnfenced(u.Fences)
+	reconcile := a != nil && a.State == "serving" && u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID
 	var projects map[string]*platformstate.WorkspaceProject
 	if slices.ContainsFunc(rows, isProject) || (reconcile && slices.ContainsFunc(owned, isProject)) {
 		projects, err = s.projectAgents(ctx, tx)
@@ -342,11 +342,25 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 				}
 			}
 		}
+		if known && (prior.StoreID != row.StoreID || prior.Schema != row.Schema) {
+			return nil, errAnchorConflict
+		}
 		// Shared mounts report the desired snapshot. Builder checkpoints report
 		// the on-disk roster, which may include a project awaiting detachment.
 		if isProject(row) {
 			project := projects[row.AgentID]
-			refused := project == nil || retired[row.StoreID] || (!known && project.PendingDeletion != nil && *project.PendingDeletion)
+			// A delayed roster can still name a deleted project. Ignore it,
+			// including on Shared, without dropping the other anchors.
+			if project == nil {
+				continue
+			}
+			if project.OwnerUID != s.uid || project.Agent == nil {
+				return nil, errAnchorConflict
+			}
+			if !known && project.PendingDeletion != nil && *project.PendingDeletion {
+				continue
+			}
+			refused := retired[row.StoreID]
 			if !refused && !known && project.StoreGeneration != "" {
 				// Older supervisors cannot prove a new binding. Withhold only
 				// that project so the workspace coach remains available.
@@ -365,18 +379,26 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 				continue
 			}
 		}
-		if known && (prior.StoreID != row.StoreID || prior.Schema != row.Schema) {
-			return nil, errAnchorConflict
-		}
 		accepted = append(accepted, row)
 	}
 	if reconcile {
+		fenced, err := checkpointFenced(ctx, tx, u, true)
+		if err != nil {
+			return nil, err
+		}
+		if !fenced && u.Fences.PendingNativeSchedulerRetirement != nil {
+			moves, err := tx.ListOperationsForUID(ctx, s.uid, "migrate-user", []string{"running"})
+			if err != nil {
+				return nil, err
+			}
+			fenced = len(moves) > 0
+		}
 		// A missing token or failed activation can temporarily omit a project from
 		// the runtime roster. Keep its store even during pending deletion since
 		// a move can interrupt removal. FinalizeRemoval deletes the anchor and
 		// project together before the slug can be reused.
 		for _, row := range owned {
-			if row.Kind == "agent" && row.AgentID != coach && !configured[row.AgentID] && projects[row.AgentID] == nil {
+			if !fenced && row.Kind == "agent" && row.AgentID != coach && (shared || !configured[row.AgentID]) && projects[row.AgentID] == nil {
 				if err := tx.deleteAnchor(ctx, s.uid, anchorKey(row)); err != nil {
 					return nil, err
 				}
@@ -461,14 +483,12 @@ func (s *anchorSession) projectAgents(ctx context.Context, tx anchorStore) (map[
 	if err != nil {
 		return nil, err
 	}
-	owned := make(map[string]*platformstate.WorkspaceProject, len(projects))
+	byID := make(map[string]*platformstate.WorkspaceProject, len(projects))
 	for i := range projects {
 		project := &projects[i]
-		if project.OwnerUID == s.uid && project.Agent != nil {
-			owned["octogee-"+s.slug+"-proj-"+project.ProjectSlug+"-coach"] = project
-		}
+		byID["octogee-"+s.slug+"-proj-"+project.ProjectSlug+"-coach"] = project
 	}
-	return owned, nil
+	return byID, nil
 }
 
 func (s *anchorSession) archivedProjectAnchors(ctx context.Context, tx anchorStore) (map[string]bool, error) {
@@ -478,7 +498,7 @@ func (s *anchorSession) archivedProjectAnchors(ctx context.Context, tx anchorSto
 	}
 	archived := map[string]bool{}
 	for id, project := range projects {
-		if str(project.Status) == "archived" || str(project.CommercialLifecycleStatus) == "archived" {
+		if project.OwnerUID == s.uid && project.Agent != nil && (str(project.Status) == "archived" || str(project.CommercialLifecycleStatus) == "archived") {
 			archived[id] = true
 		}
 	}

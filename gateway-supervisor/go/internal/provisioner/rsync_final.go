@@ -35,6 +35,8 @@ func (m *MigrationHTTPState) syncFailure(stage string, err error) {
 		"publish-agent-retained-roster", "publish-agent-retained-source-tree", "publish-agent-retained-landing-anchor",
 		"publish-agent-retained-stores", "publish-agent-retained-store-verify", "publish-agent-retained-detached-agent-dir",
 		"publish-agent-retained-detached-sqlite", "publish-agent-retained-detached-dir", "publish-agent-retained-detached-file",
+		"publish-agent-retained-unrecognized-store", "publish-agent-retained-unrecognized-auth",
+		"publish-agent-retained-unrecognized-models", "publish-agent-retained-unrecognized-other",
 		"publish-agent-retained-detached-meta", "publish-agent-retained-held-dir", "publish-agent-retained-held-dir-missing", "publish-agent-retained-held-mismatch",
 		"publish-agent-retained-held-missing",
 		"publish-install", "restore", "projects", "profiles",
@@ -102,8 +104,10 @@ func (m *MigrationHTTPState) pushShared(ctx context.Context, p transferRequest, 
 	if err := a.Current(ctx); err != nil {
 		return err
 	}
-	if receipt.version > 0 {
-		m.setVerifiedExport(p.slug, receipt)
+	if receipt.Version > 0 {
+		if err := m.setVerifiedExport(p.slug, receipt); err != nil {
+			return err
+		}
 	}
 	return nil
 }

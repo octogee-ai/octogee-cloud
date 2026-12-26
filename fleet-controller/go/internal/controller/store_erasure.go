@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -116,15 +117,23 @@ func (e *storeErasure) source(ctx context.Context) (string, error) {
 	return source, err
 }
 
+func boundStores(j platformstate.UserDeletionJob) ([]migration.ErasureTarget, error) {
+	buf, err := json.Marshal(j.PostgresAgentStoreTargets)
+	if err != nil {
+		return nil, err
+	}
+	var bound []migration.ErasureTarget
+	err = json.Unmarshal(buf, &bound)
+	return bound, err
+}
+
 func (e *storeErasure) bind(ctx context.Context, discovered []migration.ErasureTarget) ([]migration.ErasureTarget, error) {
 	var bound []migration.ErasureTarget
 	err := e.withClaim(ctx, func(tx *platformstate.Store, j *platformstate.UserDeletionJob) error {
 		if j.PostgresAgentStoreTargets != nil {
-			buf, err := json.Marshal(j.PostgresAgentStoreTargets)
-			if err != nil {
-				return err
-			}
-			return json.Unmarshal(buf, &bound)
+			var err error
+			bound, err = boundStores(*j)
+			return err
 		}
 		entries := make([]map[string]any, 0, len(discovered))
 		for _, t := range discovered {
@@ -141,6 +150,12 @@ func (e *storeErasure) bind(ctx context.Context, discovered []migration.ErasureT
 }
 
 func (e *storeErasure) stopped(ctx context.Context, scope string, targets []migration.ErasureTarget) ([]string, error) {
+	if e.job.PostgresAgentStoreTargets != nil {
+		var err error
+		if targets, err = boundStores(e.job); err != nil {
+			return nil, err
+		}
+	}
 	source, err := e.source(ctx)
 	if err != nil {
 		return nil, err
@@ -165,7 +180,7 @@ func (e *storeErasure) stopped(ctx context.Context, scope string, targets []migr
 func (e *storeErasure) retiredWriter(ctx context.Context, id string, proof map[string]any) error {
 	d := e.d
 	invalid := errors.New("retired gateway writer is not fenced")
-	if id == "" || id != proof["gatewayId"] || number(proof["completedAt"]) <= 0 || number(proof["version"]) <= 0 || textField(proof, "operationId") == "" || proof["runtime"] != "cluster" && proof["runtime"] != "gce-vm" {
+	if id == "" || id != proof["gatewayId"] || number(proof["completedAt"]) <= 0 || number(proof["version"]) <= 0 || textField(proof, "operationId") == "" || proof["runtime"] != "cluster" && proof["runtime"] != "gce-vm" && proof["runtime"] != replacedVM {
 		return invalid
 	}
 	root, err := d.store.Gateways.GetRoot(ctx, id)
@@ -199,7 +214,7 @@ func (e *storeErasure) retiredWriter(ctx context.Context, id string, proof map[s
 			return invalid
 		}
 	}
-	if proof["runtime"] == "gce-vm" {
+	if proof["runtime"] != "cluster" {
 		if d.releaseEnvironment == "" || d.vm == nil {
 			return invalid
 		}
@@ -217,15 +232,18 @@ func (e *storeErasure) retiredWriter(ctx context.Context, id string, proof map[s
 	return e.noPods(ctx, id)
 }
 func (e *storeErasure) noPods(ctx context.Context, id string) error {
-	if e.d.k8s == nil || e.d.namespace == "" {
+	namespaces := e.d.gatewayNamespaces()
+	if e.d.k8s == nil || len(namespaces) == 0 {
 		return errors.New("missing pod inventory")
 	}
-	pods, err := e.d.k8s.ListResources(ctx, "v1", "Pod", e.d.namespace, "app=octogee-gateway,gateway-id="+id)
-	if err != nil {
-		return err
-	}
-	if len(pods.Items) > 0 {
-		return errors.New("retired gateway still has pods")
+	for _, ns := range namespaces {
+		pods, err := e.d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway,gateway-id="+id)
+		if err != nil {
+			return err
+		}
+		if len(pods.Items) > 0 {
+			return errors.New("retired gateway still has pods")
+		}
 	}
 	return nil
 }
@@ -363,11 +381,16 @@ func (e *storeErasure) sharedWriter(ctx context.Context, id string, targets []mi
 		if prior != nil {
 			done, ok := prior["complete"].(bool)
 			at := number(prior["claimStartedAt"])
-			if !ok || at <= 0 || !equal(prior, claim(at, done)) {
+			expected := claim(at, done)
+			replaced := prior["podUid"] != pod.UID || number(prior["startedAt"]) != source.StartedAt
+			if replaced {
+				expected["podUid"], expected["startedAt"] = prior["podUid"], prior["startedAt"]
+			}
+			if !ok || at <= 0 || !equal(prior, expected) || replaced && done && slices.Contains(source.Customers, e.slug) {
 				return invalid
 			}
-			complete = done
-			if done {
+			complete = done && !replaced
+			if complete {
 				return nil
 			}
 		}
@@ -418,7 +441,7 @@ func (d *deploymentReconciler) eraseAgentStores(ctx context.Context, op platform
 		}
 		return nil
 	}
-	catalog, err := migration.LoadCatalog("/app/fleet-controller/agent-store-routines.json")
+	catalog, err := migration.LoadCatalog(filepath.Join(d.routinesDir, "agent-store-routines.json"))
 	if err != nil {
 		return err
 	}
@@ -455,16 +478,14 @@ func (e *storeErasure) erase(ctx context.Context, catalog migration.TrustedCatal
 		defer conn.Close(ctx)
 		scope := conn.Config().Database
 		custody := migration.ErasureCustody{
-			BuilderStateCatalogPath: "/app/fleet-controller/builder-state-routines.json",
+			BuilderStateCatalogPath: filepath.Join(e.d.routinesDir, "builder-state-routines.json"),
 			UID:                     e.uid, Slug: e.slug, Owner: storeRole("builder", scope+":"+e.uid), AssertCurrent: check, AssertStopped: func(targets []migration.ErasureTarget) ([]string, error) { return e.stopped(ctx, scope, targets) }, Bind: func(targets []migration.ErasureTarget) ([]migration.ErasureTarget, error) {
 				return e.bind(ctx, targets)
 			}}
-		return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-			if erase {
-				return catalog.EraseBoundSchemas(ctx, tx, custody)
-			}
-			return custody.NoRemainingSchemas(ctx, tx)
-		})
+		if erase {
+			return catalog.EraseBoundSchemas(ctx, conn, custody)
+		}
+		return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return custody.NoRemainingSchemas(ctx, tx) })
 	}
 	if err := run(e.cell, true); err != nil {
 		return err

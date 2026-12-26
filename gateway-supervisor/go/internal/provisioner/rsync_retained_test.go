@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -155,6 +156,69 @@ func TestRetainedBuilderGeneratedOnly(t *testing.T) {
 	}
 	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
 		t.Fatal("accepted unknown agent files without a held anchor")
+	}
+}
+
+func TestRetainedBuilderUnrecognizedAgentFiles(t *testing.T) {
+	for name, kind := range map[string]string{
+		"openclaw-agent.sqlite.private-name.lock": "store",
+		"auth-private-name.json":                  "auth",
+		"models.json.private-name":                "models",
+		"private-name.txt":                        "other",
+		"../private-name.txt":                     "other",
+	} {
+		t.Run(name, func(t *testing.T) {
+			check := retainedCheck(t)
+			plan, landing, _ := anchorTransferFixture(t)
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			check(err)
+			anchor := plan.Anchors[0]
+			file := filepath.Join(filepath.Dir(runtimerestore.AgentStorePath(root, anchor.AgentID)), name)
+			check(os.MkdirAll(filepath.Dir(runtimerestore.AgentStorePath(root, anchor.AgentID)), 0700))
+			check(os.WriteFile(file, []byte("private content"), 0600))
+			held := filepath.Join(root, ".octogee-prelaunch-anchors", "held-abc123", anchor.AgentID+".sqlite")
+			check(os.MkdirAll(filepath.Dir(held), 0700))
+			var logs []string
+			m := &MigrationHTTPState{finalCandidate: &finalTransferCandidate{ops: plan.Ops}, Log: func(line string) { logs = append(logs, line) }}
+			tx := &publication{root: root, prelaunch: true}
+			tx.Slug, tx.Retained, tx.current = plan.Slug, &retainedCheckout{}, plan.Current
+			claim := transferClaim{}
+			claim.roster.Anchors = plan.Anchors
+			verify := func() error {
+				logs = nil
+				_, err := m.retainedAgentDigest(t.Context(), tx, claim, filepath.Join("agents", anchor.AgentID), landing)
+				return err
+			}
+			refuse := func(reason string) {
+				t.Helper()
+				err := verify()
+				want := []string{"[native-sync] publish-agent-retained-unrecognized-" + kind + " failed", "[native-sync] publish-agent-retained-" + reason + " failed"}
+				if err == nil || !slices.Equal(logs, want) {
+					t.Fatalf("got %v with logs %q, want %q", err, logs, want)
+				}
+			}
+			refuse("held-missing")
+			check(plan.Ops.WriteAnchorTempFile(t.Context(), held, runtimerestore.PostgresAnchor{StoreID: anchor.StoreID, Schema: "different"}))
+			refuse("held-mismatch")
+			check(os.Remove(held))
+			check(plan.Ops.WriteAnchorTempFile(t.Context(), held, runtimerestore.PostgresAnchor{StoreID: anchor.StoreID, Schema: anchor.Schema}))
+			if err := verify(); err != nil || len(logs) != 0 {
+				t.Fatalf("refused a file next to a matching held identity: %v %q", err, logs)
+			}
+			tx.Retained.First = firstBuilderHome{LeaseID: "first"}
+			refuse("detached-file")
+			tx.Retained.First = firstBuilderHome{}
+			unknown := filepath.Join(filepath.Dir(file), "unknown")
+			check(os.Mkdir(unknown, 0700))
+			if err := verify(); err == nil {
+				t.Fatal("accepted an unrecognized directory")
+			}
+			check(os.Remove(unknown))
+			check(os.Link(file, filepath.Join(root, "second-link")))
+			if err := verify(); err == nil {
+				t.Fatal("accepted a hard-linked file")
+			}
+		})
 	}
 }
 
@@ -674,6 +738,7 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 	current := func(ctx context.Context) error { return ctx.Err() }
 	const catalog = "agents/octogee-alice-coach/agent/models.json"
 	const session = "agents/octogee-alice-coach/sessions/history.jsonl"
+	leftovers := []string{"agents/octogee-alice-coach/agent/openclaw-agent.sqlite.leftover.lock", "agents/octogee-alice-coach/leftover.txt"}
 	filePath := runtimerestore.AgentStorePath(root, claim.roster.Anchors[0].AgentID)
 	var heldPath string
 	var incoming []byte
@@ -693,6 +758,9 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 			heldPath = filepath.Join(root, ".octogee-prelaunch-anchors", "held-abc123", plan.Anchors[0].AgentID+".sqlite")
 			check(os.MkdirAll(filepath.Dir(heldPath), 0700))
 			check(os.Rename(filePath, heldPath))
+			for _, path := range leftovers {
+				write(root, path, "leftover")
+			}
 		}
 	}
 	verifyAgent := func(base string) {
@@ -710,6 +778,11 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 		if held {
 			if _, err := os.Lstat(store); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("prelaunch archive was restored into the detached agent")
+			}
+			for _, path := range leftovers {
+				if data, err := os.ReadFile(filepath.Join(base, path)); err != nil || string(data) != "leftover" {
+					t.Fatalf("lost unrecognized agent file: %q %v", data, err)
+				}
 			}
 			if base != root {
 				if _, err := os.Lstat(heldPath); !errors.Is(err, os.ErrNotExist) {

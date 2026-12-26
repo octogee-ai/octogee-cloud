@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -171,7 +172,8 @@ func nextReceipt(action string, in, current record) receiptWrite {
 	return receiptWrite{status: 204, save: current}
 }
 
-func transactReceipt(ctx context.Context, db *platformstate.Store, gateway, action string, doc []string, in record) (receiptWrite, error) {
+func transactReceipt(ctx context.Context, db *platformstate.Store, bound middleware.BoundTenant, action string, doc []string, in record) (receiptWrite, error) {
+	gateway := bound.GatewayID
 	var result receiptWrite
 	tx, err := db.Pool().Begin(ctx)
 	if err != nil {
@@ -180,7 +182,10 @@ func transactReceipt(ctx context.Context, db *platformstate.Store, gateway, acti
 	defer tx.Rollback(ctx)
 	schema := pgx.Identifier{db.Schema()}.Sanitize()
 	var assigned bool
-	err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM "+schema+".users WHERE slug=$1 AND gateway_id=$2 FOR SHARE)", doc[1], gateway).Scan(&assigned)
+	err = tx.QueryRow(ctx,
+		"SELECT EXISTS(SELECT FROM "+schema+".users u WHERE u.slug=$1 AND u.gateway_id=$2 AND ($3::boolean OR (EXISTS (SELECT 1 FROM "+schema+".gateway_assignments a WHERE a.gateway_id=$2 AND a.uid=u.uid AND a.state='serving') AND NOT EXISTS (SELECT 1 FROM "+schema+".gateway_assignments a WHERE a.gateway_id=$2 AND a.uid=u.uid AND a.state<>'serving'))) FOR SHARE OF u)",
+		doc[1], gateway, bound.OwnerUID != "",
+	).Scan(&assigned)
 	if err != nil {
 		return result, err
 	}
@@ -260,7 +265,7 @@ func (d OpenClawRuntimeDeps) receiptRoute(w http.ResponseWriter, r *http.Request
 		server.WriteError(w, 503, "receipt_unavailable")
 		return
 	}
-	result, err := transactReceipt(r.Context(), d.DB, bound.GatewayID, action, doc, input)
+	result, err := transactReceipt(r.Context(), d.DB, bound, action, doc, input)
 	if err != nil {
 		server.WriteError(w, 503, "receipt_unavailable")
 		return

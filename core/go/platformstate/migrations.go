@@ -1877,6 +1877,47 @@ WHERE NOT EXISTS (
 	},
 	{
 		Version: 39,
+		Name:    "gateway-sleep-state",
+		SQL: `
+CREATE TABLE gateway_sleep_state (
+  gateway_id              text PRIMARY KEY REFERENCES gateways (gateway_id) ON DELETE RESTRICT,
+  sleep_state             text NOT NULL DEFAULT 'awake' CHECK (sleep_state IN ('awake', 'sleeping_prep', 'sleeping', 'waking')),
+  sleep_driver            text NOT NULL DEFAULT 'noop' CHECK (sleep_driver <> ''),
+  sleep_epoch             bigint NOT NULL DEFAULT 0 CHECK (sleep_epoch >= 0),
+  snapshot_ref            text,
+  snapshot_payload_hash   text,
+  snapshot_release        bigint CHECK (snapshot_release IS NULL OR snapshot_release >= 0),
+  wake_mode               text NOT NULL DEFAULT 'snapshot' CHECK (wake_mode IN ('snapshot', 'cold_upgrade', 'cold_boot')),
+  last_activity_at        bigint NOT NULL,
+  last_state_change_at    bigint NOT NULL,
+  last_woke_at            bigint,
+  next_scheduled_wake_at  bigint,
+  last_seen_posts_json    jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(last_seen_posts_json) = 'object'),
+  active_endpoint_origin  text,
+  transition_owner        text,
+  transition_started_at   bigint,
+  transition_deadline_at  bigint,
+  last_sleep_error        text,
+  revision                bigint NOT NULL DEFAULT nextval('record_revision_seq')
+);
+
+CREATE INDEX idx_gateway_sleep_due_wake
+  ON gateway_sleep_state (next_scheduled_wake_at)
+  WHERE sleep_state = 'sleeping' AND next_scheduled_wake_at IS NOT NULL;
+
+CREATE INDEX idx_gateway_sleep_transition_deadline
+  ON gateway_sleep_state (transition_deadline_at)
+  WHERE sleep_state IN ('sleeping_prep', 'waking') AND transition_deadline_at IS NOT NULL;
+
+CREATE TRIGGER gateway_sleep_state_revision BEFORE UPDATE ON gateway_sleep_state
+  FOR EACH ROW EXECUTE FUNCTION bump_revision();
+
+CREATE TRIGGER gateway_sleep_state_change AFTER INSERT OR UPDATE OR DELETE ON gateway_sleep_state
+  FOR EACH ROW EXECUTE FUNCTION record_change('sleepState', 'gateway_id', 'filter:gateway_id', 'filter:sleep_state');
+`,
+	},
+	{
+		Version: 40,
 		Name:    "retired-project-stores",
 		SQL: `
 CREATE TABLE retired_project_stores (

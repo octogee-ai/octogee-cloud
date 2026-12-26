@@ -2,14 +2,15 @@
 # Package a deterministic Linux x64 OpenClaw Bun AOT archive on a GitHub-hosted ubuntu-24.04 runner.
 set -euo pipefail
 
-if [[ $# -lt 2 ]]; then
-  echo "Usage: build-aot-archive.sh <openclaw-checkout-dir> <output-dir>" >&2
+if [[ $# -lt 3 ]]; then
+  echo "Usage: build-aot-archive.sh <openclaw-checkout-dir> <output-dir> <carry-patches.json>" >&2
   exit 2
 fi
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 checkout_dir="$(cd "$1" && pwd)"
 output_dir="$(mkdir -p "$2" && cd "$2" && pwd)"
+carry_patches="$(jq -ce 'objects' "$3")"
 
 export CI=true
 export DEBIAN_FRONTEND=noninteractive
@@ -62,6 +63,8 @@ fi
 test -x "$support_out/debug/bin/bun"
 test -x "$standalone_out/openclaw"
 cp "$support_out/manifest.json" "$output_dir/support-manifest.json"
+jq --argjson carryPatches "$carry_patches" '. + {$carryPatches}' "$standalone_out/manifest.json" > "$work_tmp/manifest.json"
+cp "$work_tmp/manifest.json" "$standalone_out/manifest.json"
 chmod -R a+rX "$standalone_out"
 cp "$standalone_out/manifest.json" "$output_dir/manifest.json"
 

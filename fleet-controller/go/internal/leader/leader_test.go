@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,7 @@ type fakeLeaseTransport struct {
 	forceConflict bool
 	forceError    error
 	requests      []string
+	podLabels     map[string]map[string]string
 }
 
 func (t *fakeLeaseTransport) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
@@ -28,6 +30,28 @@ func (t *fakeLeaseTransport) Request(_ context.Context, req kube.HTTPRequest) (*
 	t.requests = append(t.requests, req.Method+" "+req.Path)
 	if t.forceError != nil {
 		return nil, t.forceError
+	}
+	if req.Method == http.MethodPatch && strings.Contains(req.Path, "/pods/") {
+		var patch podLabelPatch
+		if err := json.Unmarshal(req.Body, &patch); err != nil {
+			return &kube.HTTPResponse{Status: 400}, nil
+		}
+		if t.podLabels == nil {
+			t.podLabels = map[string]map[string]string{}
+		}
+		labels := t.podLabels[req.Path]
+		if labels == nil {
+			labels = map[string]string{}
+			t.podLabels[req.Path] = labels
+		}
+		for k, v := range patch.Metadata.Labels {
+			if v == nil {
+				delete(labels, k)
+			} else {
+				labels[k] = *v
+			}
+		}
+		return &kube.HTTPResponse{Status: 200, Body: []byte(`{}`)}, nil
 	}
 	switch req.Method {
 	case http.MethodGet:
@@ -81,7 +105,7 @@ func TestConfigFromEnv(t *testing.T) {
 		"LEADER_ELECTION_RETRY_PERIOD_MS":        "500",
 	}, "octogee")
 
-	if !cfg.Enabled || cfg.Namespace != "octogee" || cfg.LeaseName != "custom-lease" || cfg.Identity != "controller-pod-a" {
+	if !cfg.Enabled || cfg.Namespace != "octogee" || cfg.LeaseName != "custom-lease" || cfg.Identity != "controller-pod-a" || cfg.PodName != "controller-pod-a" {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 	if cfg.LeaseDurationSeconds != 30 || cfg.RenewDeadlineSeconds != 20 || cfg.RetryPeriod != 500*time.Millisecond {
@@ -89,7 +113,7 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 
 	disabled := ConfigFromEnv(map[string]string{"LEADER_ELECTION_ENABLED": "false"}, "octogee")
-	if disabled.Enabled || disabled.LeaseName != DefaultLeaseName || disabled.Identity == "" {
+	if disabled.Enabled || disabled.LeaseName != DefaultLeaseName || disabled.Identity == "" || disabled.PodName != "" {
 		t.Fatalf("unexpected disabled config: %+v", disabled)
 	}
 

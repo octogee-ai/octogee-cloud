@@ -1524,7 +1524,7 @@ func Run(_ []string) int {
 	logger := servicelogger.New("surge-openclaw-supervisor")
 	env := environMap()
 
-	podUID := strings.TrimSpace(env["POD_UID"])
+	podUID := identity.CurrentPodUID(func(k string) string { return env[k] })
 	if podUID == "" {
 		logger.Error("[surge-openclaw] supervisor fatal: POD_UID is required for the surge OpenClaw supervisor")
 		return 1

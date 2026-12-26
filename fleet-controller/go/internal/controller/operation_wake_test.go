@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +21,10 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
+
+func fixtureSuffix() string {
+	return strings.ToLower(rand.Text()[:12])
+}
 
 func openWakeTestStore(t *testing.T) (*platformstate.Store, func()) {
 	t.Helper()
@@ -38,7 +41,7 @@ func openWakeTestStore(t *testing.T) (*platformstate.Store, func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	schema := fmt.Sprintf("go_wake_%d", time.Now().UnixNano())
+	schema := "go_wake_" + fixtureSuffix()
 	if _, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "wake-fixture"}); err != nil {
 		pool.Close()
 		t.Fatal(err)

@@ -900,7 +900,7 @@ func (ts *ToolSurface) Handler() http.Handler {
 			media, found := live.media[ref]
 			isActive := live.active
 			live.mu.Unlock()
-			if !isActive || !found || time.Now().After(media.expiresAt) || live.session.Context.UID != uid || live.session.Context.GatewayID != gwID {
+			if !isActive || !found || time.Now().UnixMilli() > media.expiresAt.UnixMilli() || live.session.Context.UID != uid || live.session.Context.GatewayID != gwID {
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "media_unavailable"})
 				return
 			}
@@ -980,6 +980,23 @@ func (ts *ToolSurface) Handler() http.Handler {
 		return ts.cfg.AuthMW(core)
 	}
 	return core
+}
+
+func (ts *ToolSurface) FlushCaches() {
+	if ts == nil {
+		return
+	}
+	if ts.tickets != nil {
+		ts.tickets.Flush()
+	}
+	ts.mu.Lock()
+	for k, g := range ts.streamTickets {
+		if g != nil && g.timer != nil {
+			g.timer.Stop()
+		}
+		delete(ts.streamTickets, k)
+	}
+	ts.mu.Unlock()
 }
 
 func (ts *ToolSurface) RegisterWS(router *ws.UpgradeRouter, allowOrigin func(string, bool) bool) {

@@ -10,6 +10,7 @@
         "{job=\"gateway-edge\"}",
         "{job=\"gitea\"}",
         "{job=\"glm-controller\"}",
+        "{job=\"llm-broker\"}",
         "{job=\"provisioning-service\"}"
       ]
     }

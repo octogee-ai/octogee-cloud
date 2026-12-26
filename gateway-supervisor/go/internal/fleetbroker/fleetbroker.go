@@ -214,6 +214,12 @@ func (c *cancelCloser) Close() error {
 
 var defaultHTTPClient = newDefaultHTTPClient()
 
+func CloseIdleConnections() {
+	if defaultHTTPClient != nil {
+		defaultHTTPClient.CloseIdleConnections()
+	}
+}
+
 func newDefaultHTTPClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.IdleConnTimeout = 90 * time.Second
@@ -1287,7 +1293,10 @@ func byokBrokerBaseURL(lookup func(string) string) string {
 	if configured != "" {
 		return strings.TrimRight(configured, "/")
 	}
-	ns := lookup("K8S_NAMESPACE")
+	ns := strings.TrimSpace(lookup("CONTROL_PLANE_NAMESPACE"))
+	if ns == "" {
+		ns = strings.TrimSpace(lookup("K8S_NAMESPACE"))
+	}
 	if ns == "" {
 		ns = "octogee"
 	}

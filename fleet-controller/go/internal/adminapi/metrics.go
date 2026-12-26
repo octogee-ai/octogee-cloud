@@ -201,6 +201,7 @@ type MetricsRegistry struct {
 	migrationCutoverPause  promHistogram
 	migrationPhase         promHistogram
 	migrationAttempts      map[string]int64
+	erasureAgentsInDoubt   int64
 }
 
 func NewMetricsRegistry() *MetricsRegistry {
@@ -272,6 +273,7 @@ func (m *MetricsRegistry) Reset() {
 	m.disruptionSnapshot = DisruptionSnapshotSample{}
 	m.initMigrationHistograms()
 	m.migrationAttempts = map[string]int64{}
+	m.erasureAgentsInDoubt = 0
 }
 
 func (m *MetricsRegistry) SetProvisioningMetricsSource(fn func() string) {
@@ -445,6 +447,15 @@ func (m *MetricsRegistry) RecordMigrationPhase(sample MigrationPhaseSample) {
 	m.migrationPhase.observe([]string{flow, phase}, sample.DurationMs)
 }
 
+func (m *MetricsRegistry) RecordErasureAgentInDoubt() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.erasureAgentsInDoubt++
+}
+
 func (m *MetricsRegistry) RecordMigrationAttempt(flow, engine, result string) {
 	if m == nil {
 		return
@@ -490,6 +501,7 @@ func (m *MetricsRegistry) Render() string {
 	}
 	stalled := append([]StalledOperationSample(nil), m.stalledOperations...)
 	provFn := m.provisioningMetrics
+	erasureAgentsInDoubt := m.erasureAgentsInDoubt
 	m.mu.Unlock()
 
 	lastSuccessSec := 0.0
@@ -605,7 +617,7 @@ func (m *MetricsRegistry) Render() string {
 	b.WriteString("# TYPE glm_disruption_pending_gateway_pods gauge\n")
 	fmt.Fprintf(&b, "glm_disruption_pending_gateway_pods %d\n", snap.PendingGatewayPods)
 
-	b.WriteString("# HELP glm_operation_stalled Fleet operation that has stopped making progress; state is parked once it stops retrying until an operator resumes it.\n")
+	b.WriteString("# HELP glm_operation_stalled Fleet operation that has stopped making progress; state is parked once it stops retrying until an operator resumes it, and account-inactive when its account must be active first.\n")
 	b.WriteString("# TYPE glm_operation_stalled gauge\n")
 	for _, s := range stalled {
 		fmt.Fprintf(&b, "glm_operation_stalled{operation_id=\"%s\",kind=\"%s\",reason=\"%s\",state=\"%s\"} 1\n",
@@ -639,6 +651,10 @@ func (m *MetricsRegistry) Render() string {
 		fmt.Fprintf(&b, "glm_migration_attempts_total{flow=\"%s\",engine=\"%s\",result=\"%s\"} %d\n",
 			escapePromLabel(parts[0]), escapePromLabel(parts[1]), escapePromLabel(parts[2]), migrationAttempts[k])
 	}
+
+	b.WriteString("# HELP glm_erasure_agents_in_doubt_total Chat accounts that a finished erasure left because they are not proven to belong to the erased account.\n")
+	b.WriteString("# TYPE glm_erasure_agents_in_doubt_total counter\n")
+	fmt.Fprintf(&b, "glm_erasure_agents_in_doubt_total %d\n", erasureAgentsInDoubt)
 
 	if provFn != nil {
 		b.WriteString(provFn())

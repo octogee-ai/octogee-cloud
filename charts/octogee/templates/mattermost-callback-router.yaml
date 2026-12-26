@@ -1,6 +1,15 @@
 {{- $router := .Values.mattermostCallbackRouter | default dict -}}
 {{- $image := $router.image | default dict -}}
 {{- $computer := (.Values.global).computer | default dict -}}
+{{- $gatewayNamespace := ((.Values.global | default dict).gatewayNamespace | default "") -}}
+{{- if not $gatewayNamespace -}}
+{{- $localIso := ((.Values.gatewayFleet | default dict).isolatedNamespace | default dict) -}}
+{{- $globalIso := (((.Values.global | default dict).gatewayFleet | default dict).isolatedNamespace | default dict) -}}
+{{- if or ($localIso.enabled | default false) ($globalIso.enabled | default false) -}}
+{{- $gatewayNamespace = $localIso.name | default ($globalIso.name | default (printf "%s-gateways" .Release.Namespace)) -}}
+{{- end -}}
+{{- end -}}
+{{- $sleepWake := (.Values.global).sleepWake | default dict -}}
 {{- $replicas := 2 -}}
 {{- if and (hasKey $router "replicas") (ne $router.replicas nil) (ne ($router.replicas | toString) "") -}}
 {{- $replicas = int $router.replicas -}}
@@ -62,21 +71,34 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- if $gatewayNamespace }}
+            - name: GATEWAY_NAMESPACE
+              value: {{ $gatewayNamespace | quote }}
+            {{- end }}
             - name: AGENT_CONTROL_ROUTER_KEY
               valueFrom:
                 secretKeyRef:
                   name: agent-control-router
                   key: secret
+            - name: SLEEP_WAKE_SA_TOKEN_FILE
+              value: /var/run/secrets/octogee-fleet-sleep/token
+            {{- if or $sleepWake.enabled $sleepWake.controllerUrl }}
+            - name: SLEEP_WAKE_CONTROLLER_URL
+              value: {{ $sleepWake.controllerUrl | default (printf "http://glm-controller-leader.%s.svc.cluster.local:8080" .Release.Namespace) | quote }}
+            {{- end }}
             {{- if $computer.enabled }}
             - name: GATEWAY_VM_ROUTES_FILE
               value: /etc/octogee/vm-routes/routes.json
             {{- end }}
-          {{- if $computer.enabled }}
           volumeMounts:
+            - name: sleep-wake-sa-token
+              mountPath: /var/run/secrets/octogee-fleet-sleep
+              readOnly: true
+            {{- if $computer.enabled }}
             - name: vm-routes
               mountPath: /etc/octogee/vm-routes
               readOnly: true
-          {{- end }}
+            {{- end }}
           startupProbe:
             httpGet:
               path: /health
@@ -103,13 +125,20 @@ spec:
                 - ALL
           resources:
             {{- toYaml $resources | nindent 12 }}
-      {{- if $computer.enabled }}
       volumes:
+        - name: sleep-wake-sa-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: octogee-fleet-sleep
+                  expirationSeconds: 3600
+        {{- if $computer.enabled }}
         - name: vm-routes
           configMap:
             name: octogee-vm-routes
             optional: true
-      {{- end }}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -166,6 +195,14 @@ spec:
         - podSelector:
             matchLabels:
               app: octogee-gateway
+        {{- if and $gatewayNamespace (ne $gatewayNamespace .Release.Namespace) }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gatewayNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+        {{- end }}
       ports:
         - protocol: TCP
           port: 3001
@@ -176,6 +213,13 @@ spec:
       ports:
         - protocol: TCP
           port: 3001
+    - to:
+        - podSelector:
+            matchLabels:
+              app: glm-controller
+      ports:
+        - protocol: TCP
+          port: 8080
     {{- if $computer.enabled }}
     - to:
         - ipBlock:
@@ -184,3 +228,19 @@ spec:
         - protocol: TCP
           port: 3001
     {{- end }}
+{{- if gt $replicas 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mattermost-callback-router
+  labels:
+    app: mattermost-callback-router
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app: mattermost-callback-router
+{{- end }}

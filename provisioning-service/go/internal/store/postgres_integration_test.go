@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"os"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/provisioning-service/go/internal/apierr"
 	"github.com/octogee-ai/octogee-cloud/provisioning-service/go/internal/config"
 	"github.com/octogee-ai/octogee-cloud/provisioning-service/go/internal/hosts"
 	"github.com/octogee-ai/octogee-cloud/provisioning-service/go/internal/logger"
@@ -68,7 +70,7 @@ func TestPostgresIntegrationLifecycle(t *testing.T) {
 
 	_, _ = db.Pool.Exec(ctx, `DROP SCHEMA IF EXISTS "go_integration_test" CASCADE`)
 	from, to, err := db.Migrate(ctx)
-	if err != nil || from != 0 || to != 5 {
+	if err != nil || from != 0 || to != 6 {
 		t.Fatalf("Migrate failed: from=%d to=%d err=%v", from, to, err)
 	}
 	defer func() {
@@ -137,5 +139,36 @@ func TestPostgresIntegrationLifecycle(t *testing.T) {
 	rawSpec, _ := json.Marshal(list.Items[0])
 	if len(rawSpec) == 0 {
 		t.Fatalf("empty JSON")
+	}
+
+	// Regression: deleting a user at revision 7, aging deleted_at well past change_log retention, and running
+	// PruneChangeLog MUST preserve the deleted_sources tombstone so a stale/replayed lower-revision Put is still rejected!
+	erasedSpec := types.UserProvisioningSpec{
+		Slug:        "erased",
+		DisplayName: types.DisplayName{First: "Erased", Last: "User"},
+		Email:       "erased@example.com",
+		Chat:        types.ChatSpec{TeamDisplayName: "Erased"},
+	}
+	if _, _, err := provStore.Put(ctx, "u-erased", erasedSpec, 7, nil); err != nil {
+		t.Fatalf("Put u-erased rev 7 failed: %v", err)
+	}
+	if err := provStore.Delete(ctx, "u-erased", 7); err != nil {
+		t.Fatalf("Delete u-erased rev 7 failed: %v", err)
+	}
+	if _, err := db.Pool.Exec(ctx, `UPDATE "go_integration_test"."deleted_sources" SET deleted_at = now() - interval '365 days' WHERE uid = 'u-erased'`); err != nil {
+		t.Fatalf("age deleted_sources failed: %v", err)
+	}
+	if _, err := db.Pool.Exec(ctx, `UPDATE "go_integration_test"."version_log" SET written_at = now() - interval '48 hours'`); err != nil {
+		t.Fatalf("age version_log failed: %v", err)
+	}
+	if pruned, err := provStore.PruneChangeLog(ctx); err != nil || pruned == 0 {
+		t.Fatalf("PruneChangeLog failed: pruned=%d err=%v", pruned, err)
+	}
+	for _, staleRev := range []int64{6, 7} {
+		_, _, err := provStore.Put(ctx, "u-erased", erasedSpec, staleRev, nil)
+		var apiErr *apierr.APIError
+		if !errors.As(err, &apiErr) || apiErr.Status != 409 || apiErr.Code != "stale-source-revision" {
+			t.Fatalf("expected 409 stale-source-revision for u-erased rev %d after PruneChangeLog, got %v", staleRev, err)
+		}
 	}
 }

@@ -147,13 +147,19 @@ describe("the provisioning service in the platform chart", () => {
     expect(scraped?.containerPort).toBe(9090);
   });
 
-  it("reaches public HTTPS but never link-local metadata under default deny", () => {
-    const out = chart.helmTemplate({ sets: { ...ENABLED, ...DEFAULT_DENY } });
+  it("reaches public HTTPS and Kubernetes Service CIDR but never link-local metadata under default deny", () => {
+    const out = chart.helmTemplate({
+      sets: { ...ENABLED, ...DEFAULT_DENY, "networkPolicy.serviceCidr": "34.118.224.0/20" },
+    });
     const policy = parse(findDoc(out, "NetworkPolicy", "provisioning-service-egress")!) as Resource;
     const internet = policy.spec.egress.find((rule: any) => rule.to[0].ipBlock?.cidr === "0.0.0.0/0");
 
     expect(internet.to[0].ipBlock.except).toEqual(["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"]);
     expect(internet.ports).toEqual([{ protocol: "TCP", port: 443 }]);
+    expect(policy.spec.egress).toContainEqual({
+      to: [{ ipBlock: { cidr: "34.118.224.0/20" } }],
+      ports: [{ protocol: "TCP", port: 443 }],
+    });
     expect(findDoc(out, "NetworkPolicy", "provisioning-service-callers-egress")).not.toBeNull();
   });
 

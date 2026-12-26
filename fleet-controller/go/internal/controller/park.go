@@ -16,6 +16,16 @@ import (
 
 var errVMStillAssigned = errors.New("VM still assigned")
 
+func unadmittedArchivedUpgrade(root platformstate.GatewayRoot, live *platformstate.FleetRegistryRecord, u *platformstate.PlatformUserRecord, vmID string) bool {
+	if live == nil || u == nil || root.Allocation == nil || root.LiveRelease == nil || *root.LiveRelease >= root.DesiredRelease || root.DesiredRelease != root.LatestRelease || live.Release != *root.LiveRelease || live.Lifecycle != "serving" || vmID == "" {
+		return false
+	}
+	a := u.Home.HomeArchive
+	return a != nil && a["phase"] == "restored" && a["gatewayId"] == root.GatewayID && a["targetGatewayId"] == root.GatewayID &&
+		a["restoredInstanceId"] == vmID && a["releaseProvenForActivation"] == nil &&
+		a["leaseId"] == root.Allocation.LeaseID && number(a["generation"]) == int64(root.Allocation.Generation)
+}
+
 // parkUnassignedPausedVM observes or stops an isolated VM marked paused after
 // its owner is already serving elsewhere and no operation targets this gateway.
 // Assigned VMs return handled=false so parkAssignedVM retains full custody checks.
@@ -48,8 +58,10 @@ func (d *deploymentReconciler) parkUnassignedPausedVM(ctx context.Context, root 
 			if err != nil {
 				return err
 			}
+			releaseMatches := live != nil && live.Release == root.DesiredRelease
+			unadmittedUpgrade := live != nil && !releaseMatches && root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && live.Release == *root.LiveRelease && live.Lifecycle == "serving"
 			if current == nil || current.Revision != root.Revision || current.DesiredStatus != "paused" || current.RetirementClaim != nil || current.RuntimeRestartFence != nil ||
-				live == nil || live.Release != root.DesiredRelease || live.VM["instanceId"] != vm.ID || live.VM["zone"] != vm.Zone || live.VM["instanceName"] != vm.Name ||
+				live == nil || (!releaseMatches && !unadmittedUpgrade) || live.VM["instanceId"] != vm.ID || live.VM["zone"] != vm.Zone || live.VM["instanceName"] != vm.Name ||
 				live.VMInstance["ownerUid"] != uid || live.VMInstance["builderSlug"] != value(root.BuilderSlug) || number(live.VMInstance["replicas"]) != 1 ||
 				live.VMHome["returnOperationId"] != nil || live.VMHome["checkpointRequestedAt"] != nil || live.VMHome["parkRequestedAt"] != nil ||
 				live.VMHome["durableRebuildCandidate"] != nil || live.VMHome["durableRebuildRetiredHome"] != nil || live.VMStopOnPark != nil {
@@ -73,6 +85,17 @@ func (d *deploymentReconciler) parkUnassignedPausedVM(ctx context.Context, root 
 			}
 			if user == nil || user.UID != uid || value(user.Slug) != value(root.BuilderSlug) || user.Gateway == nil || user.Gateway.GatewayID == id {
 				return invalid
+			}
+			if unadmittedUpgrade {
+				if !unadmittedArchivedUpgrade(*current, live, user, vm.ID) {
+					return invalid
+				}
+				if err := verifiedDisposal(ctx, tx, *current, user); err != nil {
+					if errors.Is(err, errComputerChanged) {
+						return invalid
+					}
+					return err
+				}
 			}
 			rows, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
 			if err != nil {
@@ -159,10 +182,6 @@ func (d *deploymentReconciler) parkUnassignedPausedVM(ctx context.Context, root 
 }
 
 func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) error {
-	return d.parkCurrentVM(ctx, root, rt, vm, nil)
-}
-
-func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription, deletion *platformstate.OperationRecord) error {
 	id, uid := root.GatewayID, value(root.OwnerUID)
 	invalid := errors.New("assigned VM parking authority changed")
 	if vm.Status != "RUNNING" && vm.Status != "SUSPENDED" {
@@ -173,17 +192,8 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 	if home["returnOperationId"] != nil || home["checkpointRequestedAt"] != home["parkRequestedAt"] || rt.VMStopOnPark != nil || vmhealth.ParkCheckpointBlocked(rt) || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) {
 		return invalid
 	}
-	cancelledTarget := deletion != nil && hasUnmount(deletion.Steps)
-	delivery := deletion != nil && !cancelledTarget && (root.DesiredStatus == "running" || deletion.Output[firstDeliveryPark] != nil || root.UpdatedBy == deletion.ID)
-	ownedPark := cancelledTarget || delivery
-	cancel := root.DesiredStatus == "running" && !ownedPark
+	cancel := root.DesiredStatus == "running"
 	request := requested <= 0 && !cancel
-	if deletion != nil && !ownedPark && (cancel || request || root.DesiredStatus != "paused") {
-		return errDeletionChanged
-	}
-	if deletion != nil && (root.RetireAfter != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || root.Allocation == nil || root.Allocation.ClaimedByUID != uid) {
-		return errDeletionChanged
-	}
 	var proof compute.GuestDisks
 	check := func(commit bool) error {
 		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.park-assigned", ReadOnly: !commit}, func(tx *platformstate.Store) error {
@@ -210,17 +220,10 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 			if current == nil || current.Revision != root.Revision || live == nil || live.Release != root.DesiredRelease || live.VM["instanceId"] != vm.ID || live.VM["zone"] != vm.Zone || live.VM["instanceName"] != vm.Name || live.VMInstance["ownerUid"] != uid || live.VMInstance["builderSlug"] != value(root.BuilderSlug) || number(live.VMInstance["replicas"]) != 1 || live.VMHome["returnOperationId"] != nil || live.VMHome["checkpointRequestedAt"] != home["checkpointRequestedAt"] || live.VMHome["parkRequestedAt"] != home["parkRequestedAt"] || vmhealth.ParkCheckpointBlocked(live) || live.VMStopOnPark != nil || checkVMStorage(root, user) != nil {
 				return invalid
 			}
-			if deletion != nil {
-				if err := checkDeletingPark(ctx, tx, *deletion, root, live, ops, requested, d.now().UnixMilli(), delivery, proof); err != nil {
-					return err
-				}
-			} else if !leaseCurrent(root, user) || assigned == nil || assigned.Slug != value(root.BuilderSlug) || assigned.State != "serving" || len(ops) != 0 {
+			if !leaseCurrent(root, user) || assigned == nil || assigned.Slug != value(root.BuilderSlug) || assigned.State != "serving" || len(ops) != 0 {
 				return invalid
 			}
-			if cancelledTarget && (user.OpenClaw.ManagedBy != "operator" || user.Home.Computer != nil || user.Home.HomeArchive != nil) {
-				return errDeletionChanged
-			}
-			if !cancel && (!request || ownedPark) && (user.Home.HomeDisk["id"] != proof.Home["id"] || user.Home.HomeDisk["source"] != proof.Home["source"]) {
+			if !cancel && !request && (user.Home.HomeDisk["id"] != proof.Home["id"] || user.Home.HomeDisk["source"] != proof.Home["source"]) {
 				return invalid
 			}
 			if !cancel && !request {
@@ -228,9 +231,6 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 				if last["instanceId"] != vm.ID || number(last["completedAt"]) < requested || number(live.VMHome["checkpointAcknowledgedAt"]) != requested || number(live.VM["startedAt"]) > requested {
 					return invalid
 				}
-			}
-			if ownedPark && !request && !matchesDeletionPark(*deletion, id, vm.ID, proof, live, requested) {
-				return errDeletionChanged
 			}
 			if !commit {
 				return nil
@@ -241,11 +241,6 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 			now := d.now().UnixMilli()
 			if request {
 				next["checkpointRequestedAt"], next["parkRequestedAt"] = now, now
-				if ownedPark {
-					if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused", "updatedAt": now, "updatedBy": deletion.ID}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
-						return err
-					}
-				}
 			} else {
 				delete(next, "checkpointRequestedAt")
 				delete(next, "parkRequestedAt")
@@ -261,30 +256,13 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 					patch["vm"], patch["vmInstance"] = state, instance
 				}
 			}
-			if err := tx.FleetRegistry.Patch(ctx, id, patch, &platformstate.FleetRegistryFence{Revision: live.Revision, HasVMInstID: true, VMInstanceID: &vm.ID}); err != nil {
-				return err
-			}
-			if ownedPark {
-				if !request && vm.Status != "SUSPENDED" {
-					return errDeletionChanged
-				}
-				return recordDeletionPark(ctx, tx, *deletion, id, vm.ID, proof, live, requested, now)
-			}
-			if deletion == nil {
-				return nil
-			}
-			if vm.Status != "SUSPENDED" {
-				return errDeletionChanged
-			}
-			// The deletion fence already forbids wake. Retirement checks
-			// the provider again before confirming writer exclusion.
-			return tx.Journal.PatchOperation(ctx, deletion.ID, map[string]any{"steps": []any{map[string]any{"name": suspendedWriterStep, "status": "done", "gatewayId": id, "instanceId": vm.ID, "requestedAt": requested}}, "lastProgressAt": now}, opFence(*deletion))
+			return tx.FleetRegistry.Patch(ctx, id, patch, &platformstate.FleetRegistryFence{Revision: live.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
 		})
 	}
-	if cancel || request && !ownedPark {
+	if cancel || request {
 		return check(true)
 	}
-	if !request && number(home["checkpointAcknowledgedAt"]) != requested {
+	if number(home["checkpointAcknowledgedAt"]) != requested {
 		return nil
 	}
 	verifier, ok := d.vm.(diskVerifier)
@@ -298,12 +276,6 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 	}
 	if !guestID.MatchString(proof.BootDiskID) || !guestID.MatchString(proof.BootImageID) || !guestID.MatchString(textField(proof.Home, "id")) || textField(proof.Home, "source") == "" {
 		return invalid
-	}
-	if request {
-		if vm.Status != "RUNNING" {
-			return invalid
-		}
-		return check(true)
 	}
 	if err := check(false); err != nil {
 		return err

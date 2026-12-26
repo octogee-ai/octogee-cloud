@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
@@ -61,12 +63,83 @@ func (d *deploymentReconciler) migrationWorker(ctx context.Context) (migration.T
 func (d *deploymentReconciler) movePod(ctx context.Context, id string) (surge.SurgePod, error) {
 	return d.readMovePod(ctx, id, false)
 }
+func (d *deploymentReconciler) gatewayPodsAcrossNamespaces(ctx context.Context, id string) ([]kube.K8sObject, string, error) {
+	if d.k8s == nil {
+		return nil, "", errors.New("gateway namespace unavailable")
+	}
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) == 0 {
+		if ns := strings.TrimSpace(d.k8s.Namespace); ns != "" {
+			namespaces = []string{ns}
+		} else {
+			return nil, "", errors.New("gateway namespace unavailable")
+		}
+	}
+	var matched []kube.K8sObject
+	matchedNS := ""
+	for _, ns := range namespaces {
+		list, err := d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway,gateway-id="+id)
+		if err != nil {
+			return nil, "", err
+		}
+		if list.Items == nil || list.Metadata.Continue != "" {
+			return nil, "", errors.New("incomplete gateway pod observation")
+		}
+		if len(list.Items) == 0 {
+			continue
+		}
+		if matchedNS != "" && matchedNS != ns {
+			return nil, "", fmt.Errorf("gateway %s pods exist in multiple namespaces (%s and %s)", id, matchedNS, ns)
+		}
+		matchedNS = ns
+		for _, item := range list.Items {
+			if item.Metadata.Namespace == "" {
+				item.Metadata.Namespace = ns
+			}
+			matched = append(matched, item)
+		}
+	}
+	if matchedNS == "" {
+		matchedNS = namespaces[0]
+	}
+	return matched, matchedNS, nil
+}
+
+func (d *deploymentReconciler) resolveGatewayNamespaceForMove(ctx context.Context, id string) (string, error) {
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) <= 1 {
+		return d.gatewayNS(), nil
+	}
+	if d.k8s != nil {
+		items, ns, err := d.gatewayPodsAcrossNamespaces(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		if len(items) > 0 {
+			return ns, nil
+		}
+	}
+	if d.runner != nil {
+		current, conflicts, err := d.readDeployedInstances(ctx)
+		if err != nil {
+			return "", err
+		}
+		if conflictErr := conflicts[id]; conflictErr != nil {
+			return "", conflictErr
+		}
+		if inst, ok := current[id]; ok {
+			return d.targetNamespaceFor(&inst), nil
+		}
+	}
+	return d.gatewayNS(), nil
+}
+
 func (d *deploymentReconciler) readMovePod(ctx context.Context, id string, allowHeld bool) (surge.SurgePod, error) {
-	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.namespace, "app=octogee-gateway,gateway-id="+id)
+	items, _, err := d.gatewayPodsAcrossNamespaces(ctx, id)
 	if err != nil {
 		return surge.SurgePod{}, err
 	}
-	pods, err := observeSurgePods(id, list.Items)
+	pods, err := observeSurgePods(id, items)
 	if err != nil {
 		return surge.SurgePod{}, err
 	}
@@ -83,21 +156,34 @@ func (d *deploymentReconciler) readMovePod(ctx context.Context, id string, allow
 }
 
 func (d *deploymentReconciler) podsHoldNothing(ctx context.Context, id string) (bool, error) {
-	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.namespace, "app=octogee-gateway,gateway-id="+id)
-	if err != nil {
-		return false, err
+	if d.k8s == nil {
+		return false, errors.New("gateway namespace unavailable")
 	}
-	if list.Items == nil || list.Metadata.Continue != "" {
-		return false, errors.New("incomplete gateway pod observation")
-	}
-	for _, p := range list.Items {
-		if p.Metadata.Labels["gateway-id"] != id {
-			return false, errors.New("ambiguous gateway pod identity")
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) == 0 {
+		if ns := strings.TrimSpace(d.k8s.Namespace); ns != "" {
+			namespaces = []string{ns}
+		} else {
+			return false, errors.New("gateway namespace unavailable")
 		}
-		switch p.Status["phase"] {
-		case "Pending", "Failed", "Succeeded":
-		default:
-			return false, nil
+	}
+	for _, ns := range namespaces {
+		list, err := d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway,gateway-id="+id)
+		if err != nil {
+			return false, err
+		}
+		if list.Items == nil || list.Metadata.Continue != "" {
+			return false, errors.New("incomplete gateway pod observation")
+		}
+		for _, p := range list.Items {
+			if p.Metadata.Labels["gateway-id"] != id {
+				return false, errors.New("ambiguous gateway pod identity")
+			}
+			switch p.Status["phase"] {
+			case "Pending", "Failed", "Succeeded":
+			default:
+				return false, nil
+			}
 		}
 	}
 	return true, nil
@@ -218,6 +304,17 @@ func concurrentDrainRoster(rows []platformstate.GatewayAssignment, mounted []str
 	return len(required) == 0
 }
 
+func withoutOpenImport(rows []platformstate.GatewayAssignment, h *surge.SurgePodHealth) []string {
+	mounted := h.MountedCustomers
+	open := slices.DeleteFunc(slices.Clone(mounted), func(slug string) bool {
+		return slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.Slug == slug })
+	})
+	if len(open) != 1 || h.FinishedImports[open[0]] == "" || !slices.Contains(h.MigratingIn, open[0]) {
+		return mounted
+	}
+	return slices.DeleteFunc(slices.Clone(mounted), func(slug string) bool { return slug == open[0] })
+}
+
 func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string, pod surge.SurgePod, source, incoming *migration.MoveState) error {
 	rows, err := d.store.Gateways.ListAssignments(ctx, id, 0)
 	if err != nil {
@@ -264,11 +361,11 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 	}
 	rosterOK := false
 	if concurrentSharedDrain {
-		optionalState := "quiescing"
+		optionalState, mounted := "quiescing", h.MountedCustomers
 		if id == incoming.Request.To {
-			optionalState = "migrating"
+			optionalState, mounted = "migrating", withoutOpenImport(rows, h)
 		}
-		rosterOK = concurrentDrainRoster(rows, h.MountedCustomers, optionalState)
+		rosterOK = concurrentDrainRoster(rows, mounted, optionalState)
 	} else {
 		rosterOK = (&sharedSession{rows: rows}).exactRoster(h.MountedCustomers)
 	}
@@ -289,10 +386,10 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 	if incoming != nil && id == incoming.Request.To && pod.Ready {
 		if automaticSharedPolicy(*incoming) && (h.BoundImportPins() || hasMigrating && h.BoundReady()) ||
 			operatorSharedMovePolicy(*incoming) && h.BoundImportPins() {
-			return d.checkCompletedImports(ctx, id, pod.UID, rows, h.MigratingIn, incoming.Request.UID, incoming.Request.From)
+			return d.checkCompletedImports(ctx, id, pod.UID, rows, h.MigratingIn, h.FinishedImports, incoming.Request.UID, incoming.Request.From)
 		}
 		if h.BoundImportPins() && incoming.Operation.Status == "pending" && incoming.Request.ReturnLease != "" && incoming.Source.GatewayClass == "isolated" && incoming.Target.GatewayClass == "shared" {
-			return d.checkCompletedImports(ctx, id, pod.UID, rows, h.MigratingIn, incoming.Request.UID, "")
+			return d.checkCompletedImports(ctx, id, pod.UID, rows, h.MigratingIn, h.FinishedImports, incoming.Request.UID, "")
 		}
 	}
 	// A successful import leaves a timed eviction guard, and an isolated
@@ -335,7 +432,7 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 			return unsettled
 		}
 		if activating || sharedDrain {
-			return confirmImportPins(ctx, tx, id, pod.UID, current, h.MigratingIn, "", "", &live)
+			return confirmImportPins(ctx, tx, id, pod.UID, current, h.MigratingIn, nil, "", "", &live)
 		}
 		if h.TerminalTarget != nil && *h.TerminalTarget != "surge-"+id+"-"+pod.UID {
 			if err := migration.VerifyPreviousBuilderDelivery(ctx, tx, live, pod.UID, *h.TerminalTarget); err != nil {
@@ -345,6 +442,27 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 		return excludeCompetingTransfers(ctx, tx, a, live.Operation.ID)
 	})
 }
+func (d *deploymentReconciler) ensureSourceAwakeForMigration(ctx context.Context, source platformstate.GatewayRoot) error {
+	if source.GatewayClass != "isolated" {
+		return nil
+	}
+	ss, err := d.readSleepState(ctx, source.GatewayID)
+	if err != nil || ss == nil || ss.SleepState == platformstate.SleepStateAwake {
+		return err
+	}
+	switch ss.SleepState {
+	case platformstate.SleepStateSleeping, platformstate.SleepStateWaking:
+		if d.wakeGateway == nil {
+			return errors.New("sleeping source builder cannot be woken: sleep wake orchestrator unavailable")
+		}
+		return d.wakeGateway(ctx, source.GatewayID, "migration")
+	case platformstate.SleepStateSleepingPrep:
+		return errors.New("source builder is preparing to sleep; retrying migration")
+	default:
+		return nil
+	}
+}
+
 func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.OperationRecord) error {
 	var initial migration.MoveState
 	err := d.store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.prepare-shared"}, func(tx *platformstate.Store) error {
@@ -369,9 +487,15 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				return errors.New("committed guest identity unavailable")
 			}
 		} else {
+			if err := d.ensureSourceAwakeForMigration(ctx, initial.Source); err != nil {
+				return err
+			}
 			src, err = d.isolatedMovePod(ctx, initial.Source, true)
 		}
 	} else {
+		if err := d.ensureSourceAwakeForMigration(ctx, initial.Source); err != nil {
+			return err
+		}
 		src, err = d.movePod(ctx, from)
 	}
 	if err != nil {
@@ -633,28 +757,100 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	sm := migration.SharedMove{VM: d.vm, VerifyRetry: func(ctx context.Context, tx *platformstate.Store, s migration.MoveState, now int64) error {
 		return verifyRepairedRetry(ctx, tx, s, src, dst, now)
 	}, ProveReplacement: func(ctx context.Context, state migration.MoveState, prior surge.SurgePod) error {
-		if state.Request.To != to || state.Target.GatewayClass != "shared" || !controllerName.MatchString(prior.Name) {
+		if state.Request.To != to || state.Target.GatewayClass != "shared" {
 			return errors.New("invalid old destination")
 		}
-		obj, found, err := d.k8s.GetResource(ctx, "v1", "Pod", d.namespace, prior.Name)
-		if err != nil {
+		if err := d.provePriorDestinationPodGone(ctx, prior); err != nil {
 			return err
 		}
-		if found {
-			meta, _ := obj["metadata"].(map[string]any)
-			uid := textField(meta, "uid")
-			if meta["name"] != prior.Name || uid == "" || uid == prior.UID {
-				return errOldDestinationPodPresent
-			}
-		}
 		return d.checkMoveRoster(ctx, to, dst, nil)
-	}, Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, TargetGone: targetGone, TargetHeld: func() bool { return held }, CheckPair: check, Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
-		_, err := d.runStoreHandoff(ctx, in, verify, true)
-		return err
-	}, RevertStores: d.revertStores, OnPhase: func(phase, status string, durationMs int64) {
+	}, Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, TargetGone: targetGone, TargetHeld: func() bool { return held }, CheckPair: check, Preflight: d.rehearseStores, RevertStores: d.revertStores, OnPhase: func(phase, status string, durationMs int64) {
 		d.recordMigrationPhase(phaseOp, normalizeSharedMovePhase(phase), status, durationMs)
 	}}
 	return sm.Run(ctx, op)
+}
+
+func (d *deploymentReconciler) provePriorDestinationPodGone(ctx context.Context, prior surge.SurgePod) error {
+	if !controllerName.MatchString(prior.Name) || strings.TrimSpace(prior.UID) == "" {
+		return errors.New("invalid old destination")
+	}
+	if d.k8s == nil {
+		return errors.New("gateway namespace unavailable")
+	}
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) == 0 {
+		if ns := strings.TrimSpace(d.k8s.Namespace); ns != "" {
+			namespaces = []string{ns}
+		} else {
+			return errors.New("gateway namespace unavailable")
+		}
+	}
+	for _, ns := range namespaces {
+		obj, found, err := d.k8s.GetResource(ctx, "v1", "Pod", ns, prior.Name)
+		if err != nil {
+			return err
+		}
+		if !found {
+			continue
+		}
+		meta, _ := obj["metadata"].(map[string]any)
+		uid := textField(meta, "uid")
+		if meta["name"] != prior.Name || uid == "" {
+			return errOldDestinationPodPresent
+		}
+		if uid == prior.UID && !priorPodVerifiedTerminal(obj) {
+			return errOldDestinationPodPresent
+		}
+	}
+	return nil
+}
+
+func containerStatusVerifiedTerminal(raw any) (string, bool) {
+	c, _ := raw.(map[string]any)
+	name := textField(c, "name")
+	if name == "" {
+		return "", false
+	}
+	state, _ := c["state"].(map[string]any)
+	term, _ := state["terminated"].(map[string]any)
+	if len(state) != 1 || strings.TrimSpace(textField(term, "containerID")) == "" {
+		return "", false
+	}
+	finishedAt, err := time.Parse(time.RFC3339Nano, textField(term, "finishedAt"))
+	if err != nil || finishedAt.IsZero() {
+		return "", false
+	}
+	return name, true
+}
+
+func priorPodVerifiedTerminal(obj map[string]any) bool {
+	status, _ := obj["status"].(map[string]any)
+	phase := textField(status, "phase")
+	if phase != "Failed" && phase != "Succeeded" {
+		return false
+	}
+	statuses, _ := status["containerStatuses"].([]any)
+	seen := map[string]bool{}
+	for _, raw := range statuses {
+		name, ok := containerStatusVerifiedTerminal(raw)
+		if !ok || seen[name] {
+			return false
+		}
+		seen[name] = true
+	}
+	if !seen["gateway"] || !seen["gateway-edge"] {
+		return false
+	}
+	initStatuses, _ := status["initContainerStatuses"].([]any)
+	seenInit := map[string]bool{}
+	for _, raw := range initStatuses {
+		name, ok := containerStatusVerifiedTerminal(raw)
+		if !ok || seenInit[name] {
+			return false
+		}
+		seenInit[name] = true
+	}
+	return true
 }
 
 var controllerName = regexp.MustCompile("^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")

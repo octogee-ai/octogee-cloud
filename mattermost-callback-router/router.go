@@ -85,7 +85,11 @@ func parseRoute(rawURL string) (callbackRoute, bool) {
 	}
 	rest := path[len(prefix):]
 	gatewayID, afterGateway, ok := strings.Cut(rest, "/")
-	if !ok || !isValidGatewayID(gatewayID) {
+	if !ok {
+		return callbackRoute{}, false
+	}
+	cleanGatewayID, ok := sanitizeGatewayID(gatewayID)
+	if !ok {
 		return callbackRoute{}, false
 	}
 	const mid = "mattermost/interactions/"
@@ -93,13 +97,17 @@ func parseRoute(rawURL string) (callbackRoute, bool) {
 		return callbackRoute{}, false
 	}
 	accountID := afterGateway[len(mid):]
-	if strings.ContainsRune(accountID, '/') || !isValidAccountID(accountID) {
+	if strings.ContainsRune(accountID, '/') {
+		return callbackRoute{}, false
+	}
+	cleanAccountID, ok := sanitizeAccountID(accountID)
+	if !ok {
 		return callbackRoute{}, false
 	}
 	return callbackRoute{
 		kind:      routeInteraction,
-		gatewayID: gatewayID,
-		accountID: accountID,
+		gatewayID: cleanGatewayID,
+		accountID: cleanAccountID,
 	}, true
 }
 
@@ -219,11 +227,13 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 type routerConfig struct {
 	namespace        string
+	gatewayNamespace string
 	signingKey       string
 	now              func() time.Time
 	resolveVmOrigin  func(string) string
 	targetOrigin     func(string) string
 	apiOrigin        string
+	sleepWake        *sleepWakeClient
 	bodyTimeout      time.Duration
 	upstreamTimeout  time.Duration
 	maxBodyBytes     int64
@@ -233,24 +243,27 @@ type routerConfig struct {
 }
 
 type deliveryPlan struct {
-	origin       *url.URL
-	path         string
-	proofHeaders map[string]string
-	logMeta      map[string]any
+	origin         *url.URL
+	fallbackOrigin *url.URL
+	path           string
+	proofHeaders   map[string]string
+	logMeta        map[string]any
 }
 
 type callbackRouter struct {
-	key              ed25519.PrivateKey
-	now              func() time.Time
-	resolveVmOrigin  func(string) string
-	targetOrigin     func(string) string
-	apiOrigin        string
-	bodyTimeout      time.Duration
-	upstreamTimeout  time.Duration
-	maxBodyBytes     int64
-	maxResponseBytes int64
-	client           *http.Client
-	log              func(string, map[string]any)
+	key                  ed25519.PrivateKey
+	now                  func() time.Time
+	resolveVmOrigin      func(string) string
+	targetOrigin         func(string) string
+	fallbackTargetOrigin func(string) string
+	apiOrigin            string
+	sleepWake            *sleepWakeClient
+	bodyTimeout          time.Duration
+	upstreamTimeout      time.Duration
+	maxBodyBytes         int64
+	maxResponseBytes     int64
+	client               *http.Client
+	log                  func(string, map[string]any)
 }
 
 func newAgentControlCallbackRouter(cfg routerConfig) (*callbackRouter, error) {
@@ -280,18 +293,29 @@ func newAgentControlCallbackRouter(cfg routerConfig) (*callbackRouter, error) {
 	if maxBodyBytes <= 0 {
 		maxBodyBytes = defaultMaxBodyBytes
 	}
-	namespace := cfg.namespace
+	namespace := strings.TrimSpace(cfg.namespace)
 	if namespace == "" {
 		namespace = "default"
+	}
+	gatewayNamespace := strings.TrimSpace(cfg.gatewayNamespace)
+	if gatewayNamespace == "" {
+		gatewayNamespace = namespace
 	}
 	nowFn := cfg.now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	clusterServiceOrigin := func(ns string) func(string) string {
+		return func(gatewayID string) string {
+			return fmt.Sprintf("http://gateway-edge-%s.%s.svc.cluster.local:3001", gatewayID, ns)
+		}
+	}
 	targetOrigin := cfg.targetOrigin
+	var fallbackTargetOrigin func(string) string
 	if targetOrigin == nil {
-		targetOrigin = func(gatewayID string) string {
-			return fmt.Sprintf("http://gateway-edge-%s.%s.svc.cluster.local:3001", gatewayID, namespace)
+		targetOrigin = clusterServiceOrigin(gatewayNamespace)
+		if gatewayNamespace != namespace {
+			fallbackTargetOrigin = clusterServiceOrigin(namespace)
 		}
 	}
 	apiOrigin := cfg.apiOrigin
@@ -307,15 +331,17 @@ func newAgentControlCallbackRouter(cfg routerConfig) (*callbackRouter, error) {
 		logFn = func(string, map[string]any) {}
 	}
 	return &callbackRouter{
-		key:              key,
-		now:              nowFn,
-		resolveVmOrigin:  cfg.resolveVmOrigin,
-		targetOrigin:     targetOrigin,
-		apiOrigin:        apiOrigin,
-		bodyTimeout:      bodyTimeout,
-		upstreamTimeout:  upstreamTimeout,
-		maxBodyBytes:     maxBodyBytes,
-		maxResponseBytes: maxResponseBytes,
+		key:                  key,
+		now:                  nowFn,
+		resolveVmOrigin:      cfg.resolveVmOrigin,
+		targetOrigin:         targetOrigin,
+		fallbackTargetOrigin: fallbackTargetOrigin,
+		apiOrigin:            apiOrigin,
+		sleepWake:            cfg.sleepWake,
+		bodyTimeout:          bodyTimeout,
+		upstreamTimeout:      upstreamTimeout,
+		maxBodyBytes:         maxBodyBytes,
+		maxResponseBytes:     maxResponseBytes,
 		client: &http.Client{
 			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -326,7 +352,13 @@ func newAgentControlCallbackRouter(cfg routerConfig) (*callbackRouter, error) {
 	}, nil
 }
 
-func (rt *callbackRouter) planDelivery(route callbackRoute, body []byte, timestamp string) (deliveryPlan, error) {
+func (rt *callbackRouter) Close() {
+	if rt.sleepWake != nil {
+		rt.sleepWake.Close()
+	}
+}
+
+func (rt *callbackRouter) planDelivery(route callbackRoute, body []byte, timestamp, originOverride string) (deliveryPlan, error) {
 	if route.kind == routeCommand {
 		origin, err := url.Parse(rt.apiOrigin)
 		if err != nil || origin.Scheme == "" || origin.Host == "" {
@@ -344,20 +376,28 @@ func (rt *callbackRouter) planDelivery(route callbackRoute, body []byte, timesta
 		}, nil
 	}
 
-	rawOrigin := ""
-	if rt.resolveVmOrigin != nil {
+	rawOrigin := originOverride
+	if rawOrigin == "" && rt.resolveVmOrigin != nil {
 		rawOrigin = rt.resolveVmOrigin(route.gatewayID)
 	}
+	var fallbackOrigin *url.URL
 	if rawOrigin == "" {
 		rawOrigin = rt.targetOrigin(route.gatewayID)
+		if rt.fallbackTargetOrigin != nil {
+			rawFallback := rt.fallbackTargetOrigin(route.gatewayID)
+			if parsedFallback, parseErr := url.Parse(rawFallback); parseErr == nil && parsedFallback.Scheme != "" && parsedFallback.Host != "" {
+				fallbackOrigin = parsedFallback
+			}
+		}
 	}
 	origin, err := url.Parse(rawOrigin)
 	if err != nil || origin.Scheme == "" || origin.Host == "" {
 		return deliveryPlan{}, fmt.Errorf("invalid target origin: %q", rawOrigin)
 	}
 	return deliveryPlan{
-		origin: origin,
-		path:   "/api/g/" + route.gatewayID + "/internal/openclaw/mattermost/interactions/" + route.accountID,
+		origin:         origin,
+		fallbackOrigin: fallbackOrigin,
+		path:           "/api/g/" + route.gatewayID + "/internal/openclaw/mattermost/interactions/" + route.accountID,
 		proofHeaders: map[string]string{
 			"x-octogee-agent-control-gateway":   route.gatewayID,
 			"x-octogee-agent-control-timestamp": timestamp,
@@ -401,8 +441,43 @@ func (rt *callbackRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var originOverride string
+	if route.kind == routeInteraction && rt.sleepWake != nil {
+		if summary, known := rt.sleepWake.lookup(route.gatewayID); known {
+			if summary.needsWake() {
+				origin, wakeErr := rt.sleepWake.WaitAwake(r.Context(), route.gatewayID, wakeReasonMattermostCallback)
+				if wakeErr != nil {
+					if errors.Is(wakeErr, errWakeTimeout) || errors.Is(wakeErr, errWakeQueueFull) || errors.Is(wakeErr, errWakeRateLimited) {
+						writeJSON(w, http.StatusOK, map[string]string{
+							"ephemeral_text": wakePendingEphemeralText,
+						})
+						return
+					}
+					rt.log("[agent-control-router] wake failed", map[string]any{
+						"gatewayId": route.gatewayID,
+						"error":     wakeErr.Error(),
+					})
+					writeJSON(w, http.StatusBadGateway, map[string]string{"error": "gateway_unavailable"})
+					return
+				}
+				originOverride = origin
+			} else if summary.SleepState == sleepStateAwake && summary.Origin != "" {
+				validated, validErr := rt.sleepWake.validateOrigin(summary.Origin)
+				if validErr != nil {
+					rt.log("[agent-control-router] invalid awake gateway origin", map[string]any{
+						"gatewayId": route.gatewayID,
+						"error":     validErr.Error(),
+					})
+					writeJSON(w, http.StatusBadGateway, map[string]string{"error": "gateway_unavailable"})
+					return
+				}
+				originOverride = validated
+			}
+		}
+	}
+
 	timestamp := strconv.FormatInt(rt.now().UnixMilli(), 10)
-	delivery, err := rt.planDelivery(route, body, timestamp)
+	delivery, err := rt.planDelivery(route, body, timestamp, originOverride)
 	if err != nil {
 		meta := map[string]any{"error": err.Error()}
 		rt.log("[agent-control-router] upstream request failed", meta)
@@ -420,23 +495,38 @@ func (rt *callbackRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "gateway_unavailable"})
 	}
 
-	targetURL := *delivery.origin
-	targetURL.Path = delivery.path
-	targetURL.RawQuery = ""
-	targetURL.Fragment = ""
-
 	ctx, cancel := context.WithTimeout(r.Context(), rt.upstreamTimeout)
 	defer cancel()
 
-	outReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL.String(), bytes.NewReader(body))
-	if err != nil {
-		fail(err)
-		return
-	}
-	outReq.ContentLength = int64(len(body))
-	copyRequestHeaders(outReq.Header, r.Header, delivery.proofHeaders)
+	doAttempt := func(origin *url.URL) (*http.Response, error) {
+		targetURL := *origin
+		targetURL.Path = delivery.path
+		targetURL.RawQuery = ""
+		targetURL.Fragment = ""
 
-	resp, err := rt.client.Do(outReq)
+		outReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, targetURL.String(), bytes.NewReader(body))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		outReq.ContentLength = int64(len(body))
+		copyRequestHeaders(outReq.Header, r.Header, delivery.proofHeaders)
+		return rt.client.Do(outReq)
+	}
+
+	isDNSNotFound := func(err error) bool {
+		var dnsErr *net.DNSError
+		return errors.As(err, &dnsErr) && dnsErr.IsNotFound
+	}
+
+	resp, err := doAttempt(delivery.origin)
+	if err != nil && delivery.fallbackOrigin != nil && ctx.Err() == nil && isDNSNotFound(err) {
+		fallbackResp, fallbackErr := doAttempt(delivery.fallbackOrigin)
+		if fallbackErr == nil {
+			resp, err = fallbackResp, nil
+		} else {
+			err = fallbackErr
+		}
+	}
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			fail(errors.New("upstream_timeout"))

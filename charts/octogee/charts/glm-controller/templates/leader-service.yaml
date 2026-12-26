@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ (.Values.leaderElection).leaseName | default "glm-controller-leader" }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: glm-controller
+    octogee.ai/role: leader
+spec:
+  selector:
+    app: glm-controller
+    octogee.ai/leader: "true"
+  ports:
+    - port: {{ .Values.http.port }}
+      targetPort: {{ .Values.http.port }}
+      name: http
+  type: ClusterIP

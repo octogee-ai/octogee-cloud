@@ -21,7 +21,10 @@ func lookup(key string) string {
 		}
 	}
 	if key == "GIT_API_URL" && os.Getenv(key) == "" {
-		namespace := strings.TrimSpace(os.Getenv("K8S_NAMESPACE"))
+		namespace := strings.TrimSpace(os.Getenv("CONTROL_PLANE_NAMESPACE"))
+		if namespace == "" {
+			namespace = strings.TrimSpace(os.Getenv("K8S_NAMESPACE"))
+		}
 		if namespace == "" {
 			namespace = "octogee"
 		}

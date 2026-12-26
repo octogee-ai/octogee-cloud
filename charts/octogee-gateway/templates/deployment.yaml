@@ -1,5 +1,6 @@
 {{- include "octogee-gateway.requireIdentity" . -}}
 {{- $revision := include "octogee-gateway.revisionId" . -}}
+{{- $controlPlaneNs := include "octogee-gateway.controlPlaneNamespace" . -}}
 {{- $tier := include "octogee-gateway.effectiveTier" . -}}
 {{- $preset := index .Values.tiers $tier -}}
 {{- $gatewayClass := include "octogee-gateway.gatewayClass" . -}}
@@ -101,9 +102,19 @@ spec:
         # a SHA). Pod-template label ONLY, never the selector — selectors must
         # stay stable across rolls.
         gateway-image: {{ $gatewayImageLabel | quote }}
-      {{- if $sharedOpenShellEnabled }}
+        {{- if and (not $vmRuntime) .Values.sleepEnabled }}
+        octogee.ai/gateway-class: {{ $gatewayClass | quote }}
+        octogee.ai/sleep-enabled: "true"
+        {{- end }}
+      {{- $podSnapshotName := ternary "" (.Values.podSnapshotName | default "") $vmRuntime }}
+      {{- if or $sharedOpenShellEnabled $podSnapshotName }}
       annotations:
+        {{- if $sharedOpenShellEnabled }}
         checksum/openshell-policy: {{ include (print $.Template.BasePath "/openshell-policy-configmap.yaml") . | sha256sum | quote }}
+        {{- end }}
+        {{- if $podSnapshotName }}
+        podsnapshot.gke.io/ps-name: {{ $podSnapshotName | quote }}
+        {{- end }}
       {{- end }}
     spec:
       terminationGracePeriodSeconds: {{ .Values.preStopFlush.terminationGracePeriodSeconds | default 30 }}
@@ -316,10 +327,16 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: CONTROL_PLANE_NAMESPACE
+              value: {{ $controlPlaneNs | quote }}
             - name: POD_UID
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            {{- if not $vmRuntime }}
+            - name: OCTOGEE_POD_UID_FILE
+              value: "/var/run/octogee/pod-info/uid"
+            {{- end }}
             - name: GCLOUD_PROJECT
               value: {{ .Values.env.gcloudProject | quote }}
             - name: CLOUDSDK_CORE_PROJECT
@@ -366,7 +383,7 @@ spec:
             {{- end }}
             - name: GATEWAY_CLASS
               value: {{ $gatewayClass | quote }}
-            {{- $llmBrokerUrl := .Values.env.llmBrokerUrl | default (printf "http://llm-broker.%s.svc.cluster.local:3010" .Release.Namespace) }}
+            {{- $llmBrokerUrl := .Values.env.llmBrokerUrl | default (printf "http://llm-broker.%s.svc.cluster.local:3010" $controlPlaneNs) }}
             # Every class routes anthropic through the LLM broker — no provider key
             # is served from a pod to api.anthropic.com directly. The base URL is
             # pod-level for all; pre-boot-config.ts syncs it into
@@ -412,11 +429,11 @@ spec:
             - name: GITHUB_ORG
               value: {{ .Values.env.githubOrg | quote }}
             - name: MM_URL
-              value: {{ .Values.env.mmUrl | default (printf "http://mattermost.%s.svc.cluster.local:8065" .Release.Namespace) | quote }}
+              value: {{ .Values.env.mmUrl | default (printf "http://mattermost.%s.svc.cluster.local:8065" $controlPlaneNs) | quote }}
             - name: MM_SITE_URL
-              value: {{ .Values.env.mmSiteUrl | default .Values.env.mmUrl | default (printf "http://mattermost.%s.svc.cluster.local:8065" .Release.Namespace) | quote }}
+              value: {{ .Values.env.mmSiteUrl | default .Values.env.mmUrl | default (printf "http://mattermost.%s.svc.cluster.local:8065" $controlPlaneNs) | quote }}
             - name: MM_INTERACTIONS_CALLBACK_BASE_URL
-              value: {{ .Values.env.mmInteractionsCallbackBaseUrl | default (printf "http://mattermost-callback-router.%s.svc.cluster.local:3001/internal/openclaw/mattermost/%s" .Release.Namespace .Values.gatewayId) | quote }}
+              value: {{ .Values.env.mmInteractionsCallbackBaseUrl | default (printf "http://mattermost-callback-router.%s.svc.cluster.local:3001/internal/openclaw/mattermost/%s" $controlPlaneNs .Values.gatewayId) | quote }}
             - name: MM_INTERACTIONS_ALLOWED_SOURCE_IPS
               value: "127.0.0.1"
             - name: MM_REPLY_TO_MODE
@@ -424,9 +441,9 @@ spec:
             - name: MM_STREAMING_MODE
               value: {{ .Values.env.mmStreamingMode | quote }}
             - name: GIT_API_URL
-              value: {{ .Values.env.gitApiUrl | default (printf "http://octogee-gitea-http.%s.svc.cluster.local:3000/api/v1" .Release.Namespace) | quote }}
+              value: {{ .Values.env.gitApiUrl | default (printf "http://octogee-gitea-http.%s.svc.cluster.local:3000/api/v1" $controlPlaneNs) | quote }}
             - name: GIT_SSH_HOST
-              value: {{ .Values.env.gitSshHost | default (printf "octogee-gitea-ssh.%s.svc.cluster.local" .Release.Namespace) | quote }}
+              value: {{ .Values.env.gitSshHost | default (printf "octogee-gitea-ssh.%s.svc.cluster.local" $controlPlaneNs) | quote }}
             - name: API_PUBLIC_URL
               value: {{ .Values.env.apiPublicUrl | quote }}
             - name: APP_URL
@@ -459,9 +476,9 @@ spec:
             # presents only its projected gateway KSA token; octogee-api
             # TokenReview + tenant enforcement bind it back to this gateway.
             - name: GITEA_ADMIN_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: FLEET_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: OCTOGEE_API_SA_TOKEN_PATH
               value: "/var/run/secrets/octogee-gateway-broker/token"
             - name: OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH
@@ -569,6 +586,11 @@ spec:
             - name: gateway-credential-sa-token
               mountPath: /var/run/secrets/octogee-gateway-credentials
               readOnly: true
+            {{- if not $vmRuntime }}
+            - name: pod-info
+              mountPath: /var/run/octogee/pod-info
+              readOnly: true
+            {{- end }}
             {{- if $sharedOpenShellEnabled }}
             {{- if .Values.openshell.shared.mountClientTLS }}
             # The CLI records sandbox SSH host keys separately from read-only mTLS.
@@ -657,6 +679,14 @@ spec:
                       sleep 1
                       remaining=$((remaining - 1))
                     done
+          {{- else if and (eq $gatewayClass "shared") .Values.preStopFlush.enabled }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - sleep {{ add (.Values.preStopFlush.timeoutSeconds | default 10) 2 }}
           {{- end }}
           ports:
             - containerPort: {{ .Values.gatewayEdge.port }}
@@ -684,6 +714,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: CONTROL_PLANE_NAMESPACE
+              value: {{ $controlPlaneNs | quote }}
             - name: K8S_SERVICE_ACCOUNT_NAME
               value: {{ include "octogee-gateway.serviceAccountName" . | quote }}
             - name: OPENCLAW_GATEWAY_URL
@@ -704,7 +736,7 @@ spec:
             - name: OPENCLAW_DASHBOARD_BRIDGE_ENABLED
               value: "true"
             - name: OPENCLAW_CONTROL_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             {{- end }}
             - name: GATEWAY_ID
               value: {{ .Values.gatewayId | quote }}
@@ -753,13 +785,13 @@ spec:
             - name: MM_PUBLIC_URL
               value: {{ .Values.env.mmInternalUrl | quote }}
             - name: OPENCLAW_RUNTIME_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: CONNECTOR_TOKEN_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: WORKSPACE_COMMIT_PROOF_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: FLEET_BROKER_URL
-              value: {{ .Values.fleetBrokerUrl | default (printf "http://octogee-api.%s.svc.cluster.local:3001" .Release.Namespace) | quote }}
+              value: {{ .Values.fleetBrokerUrl | default (printf "http://octogee-api.%s.svc.cluster.local:3001" $controlPlaneNs) | quote }}
             - name: OCTOGEE_API_SA_TOKEN_PATH
               value: "/var/run/secrets/octogee-api/token"
             - name: OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH
@@ -786,6 +818,17 @@ spec:
                 secretKeyRef:
                   name: byot-sync-internal
                   key: public-key
+            {{- with (.Values.turnCapability).secretName }}
+            # Ed25519 signing key for per-turn capability tokens. Mounted ONLY in
+            # gateway-edge — strictly absent from the prompt-injection-reachable
+            # OpenClaw gateway container and init containers.
+            - name: TURN_CAPABILITY_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: private-key
+                  optional: {{ $.Values.turnCapability.optional | default false }}
+            {{- end }}
             # Same per-gateway K8s secret as init + gateway container (see
             # init container env block for the rationale). chat-proxy is
             # folded into this container and needs the same token openclaw
@@ -963,6 +1006,14 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 16Mi
+        {{- if not $vmRuntime }}
+        - name: pod-info
+          downwardAPI:
+            items:
+              - path: uid
+                fieldRef:
+                  fieldPath: metadata.uid
+        {{- end }}
         - name: k8s-api-token
           projected:
             sources:

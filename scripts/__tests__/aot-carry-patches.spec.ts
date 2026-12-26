@@ -73,6 +73,7 @@ function buildSyntheticAotFixture({
   mode = "aot",
   supportBuildIdOverride,
   tamperArchive = false,
+  carryPatches = { "0001-first.patch": "4".repeat(64) },
 }: {
   sourceSha?: string;
   plugins?: string[];
@@ -80,6 +81,7 @@ function buildSyntheticAotFixture({
   mode?: string;
   supportBuildIdOverride?: string;
   tamperArchive?: boolean;
+  carryPatches?: Record<string, string> | null;
 } = {}) {
   const dir = createTempDir("aot-verify-fixture-");
   const stage = join(dir, "stage");
@@ -103,6 +105,7 @@ function buildSyntheticAotFixture({
     mode,
     target: { platform: "linux", arch: "x64" },
     openclaw: { commit: sourceSha, version: "2026.12.20" },
+    ...(carryPatches ? { carryPatches } : {}),
     bun: { revision: "1.5.0+9749a871a", executableSha256: PINNED_BUN_SHA256 },
     build: { id: buildId, pluginSetSha256, moduleGraphSha256 },
     plugins: { embedded: plugins, omitted: [] },
@@ -156,13 +159,18 @@ function buildSyntheticAotFixture({
 }
 
 describe("OpenClaw AOT carry patches and verifier CLI", () => {
-  it("ships the four ordered production carry patches and the 88-plugin closure", () => {
+  it("ships the ordered production carry patches and the 88-plugin closure", () => {
     const patches = readdirSync(defaultPatchesDir).filter(name => name.endsWith(".patch")).sort();
     expect(patches).toEqual([
       "0001-bound-launcher-inspection.patch",
       "0002-bun-standalone-support-staging.patch",
       "0003-bun-plugin-scanner-lazy-imports.patch",
       "0004-node-host-launcher-standalone-entry.patch",
+      "0005-retry-cold-storage-discovery.patch",
+      "0006-bun-worker-checkpoint-clock.patch",
+      "0007-release-transcript-planner-admission-turn.patch",
+      "0008-log-schema-admission-invalidation.patch",
+      "0009-retry-transcript-projection-recovery.patch",
     ]);
     const patch4 = readFileSync(join(defaultPatchesDir, "0004-node-host-launcher-standalone-entry.patch"), "utf8");
     expect(patch4).toContain("import { isStandaloneRuntimeExecutable, resolveOpenClawCliInvocation } from \"./cli-invocation.mjs\";");
@@ -262,8 +270,11 @@ describe("OpenClaw AOT carry patches and verifier CLI", () => {
     ]);
     expect(readFileSync(join(scratchCheckout, "tmp", "..", "src/a.ts"), "utf8")).toBe("export const a = 1;\n");
 
-    const applied = runApplyCli([`--checkout=${scratchCheckout}`, `--patches-dir=${patchDir}`, "--json"]);
+    const record = join(createTempDir("aot-record-"), "carry-patches.json");
+    const expectedRecord = { "0001-first.patch": sha256(patch1), "0002-second.patch": sha256(patch2) };
+    const applied = runApplyCli([`--checkout=${scratchCheckout}`, `--patches-dir=${patchDir}`, `--record=${record}`, "--json"]);
     expect(applied.status, applied.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(record, "utf8"))).toEqual(expectedRecord);
     expect(JSON.parse(applied.stdout).results).toEqual([
       { patch: "0001-first.patch", status: "applied" },
       { patch: "0002-second.patch", status: "applied" },
@@ -271,8 +282,10 @@ describe("OpenClaw AOT carry patches and verifier CLI", () => {
     expect(readFileSync(join(scratchCheckout, "tmp", "..", "src/a.ts"), "utf8")).toBe("export const a = 2;\n");
     expect(readFileSync(join(scratchCheckout, "tmp", "..", "src/new.ts"), "utf8")).toBe("export const added = true;\n");
 
-    const secondPass = runApplyCli([`--checkout=${scratchCheckout}`, `--patches-dir=${patchDir}`, "--json"]);
+    rmSync(record);
+    const secondPass = runApplyCli([`--checkout=${scratchCheckout}`, `--patches-dir=${patchDir}`, `--record=${record}`, "--json"]);
     expect(secondPass.status, secondPass.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(record, "utf8"))).toEqual(expectedRecord);
     expect(JSON.parse(secondPass.stdout).results).toEqual([
       { patch: "0001-first.patch", status: "already-applied" },
       { patch: "0002-second.patch", status: "already-applied" },
@@ -315,6 +328,13 @@ describe("OpenClaw AOT carry patches and verifier CLI", () => {
     const wrongModeRes = runVerifyCli([`--dir=${wrongMode.out}`, `--plugins-file=${wrongMode.pluginsFile}`]);
     expect(wrongModeRes.status).toBe(1);
     expect(wrongModeRes.stderr).toContain('manifest.mode must be "aot"');
+
+    for (const carryPatches of [null, { "0001-first.patch": "applied" }]) {
+      const unrecorded = buildSyntheticAotFixture({ carryPatches });
+      const unrecordedRes = runVerifyCli([`--dir=${unrecorded.out}`, `--plugins-file=${unrecorded.pluginsFile}`]);
+      expect(unrecordedRes.status).toBe(1);
+      expect(unrecordedRes.stderr).toContain("manifest.carryPatches");
+    }
 
     const badSupport = buildSyntheticAotFixture({ supportBuildIdOverride: "9".repeat(64) });
     const badSupportRes = runVerifyCli([`--dir=${badSupport.out}`, `--plugins-file=${badSupport.pluginsFile}`]);

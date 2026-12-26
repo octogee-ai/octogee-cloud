@@ -1,0 +1,751 @@
+{{- $localIso := ((.Values.gatewayFleet | default dict).isolatedNamespace | default dict) -}}
+{{- $globalIso := (((.Values.global | default dict).gatewayFleet | default dict).isolatedNamespace | default dict) -}}
+{{- $isoEnabled := or ($localIso.enabled | default false) ($globalIso.enabled | default false) -}}
+{{- if $isoEnabled -}}
+{{- $expectedGatewayNamespace := printf "%s-gateways" .Release.Namespace -}}
+{{- $gatewayNamespace := $localIso.name | default ($globalIso.name | default $expectedGatewayNamespace) -}}
+{{- if eq $gatewayNamespace .Release.Namespace -}}
+{{- fail (printf "gatewayFleet.isolatedNamespace.name (%q) must be distinct from the control-plane namespace (%q)" $gatewayNamespace .Release.Namespace) -}}
+{{- end -}}
+{{- if ne $gatewayNamespace $expectedGatewayNamespace -}}
+{{- fail (printf "gatewayFleet.isolatedNamespace.name (%q) must match %q to stay aligned with release manifest namespace boundaries" $gatewayNamespace $expectedGatewayNamespace) -}}
+{{- end -}}
+{{- $globalGatewayNs := ((.Values.global | default dict).gatewayNamespace | default "") -}}
+{{- $glmValues := index .Values "glm-controller" | default dict -}}
+{{- $effectiveGlmGatewayNs := $glmValues.gatewayNamespace | default $globalGatewayNs -}}
+{{- if and (not $effectiveGlmGatewayNs) $globalIso.enabled -}}
+{{- $effectiveGlmGatewayNs = $globalIso.name | default $expectedGatewayNamespace -}}
+{{- end -}}
+{{- if ne $effectiveGlmGatewayNs $gatewayNamespace -}}
+{{- fail (printf "gatewayFleet.isolatedNamespace.enabled requires glm-controller.gatewayNamespace, global.gatewayNamespace, or global.gatewayFleet.isolatedNamespace.enabled to resolve to %q (got %q) so glm-controller receives GATEWAY_NAMESPACE" $gatewayNamespace $effectiveGlmGatewayNs) -}}
+{{- end -}}
+{{- $edgeValues := index .Values "gateway-edge" | default dict -}}
+{{- $routerValues := $edgeValues.router | default dict -}}
+{{- $routerEnabled := ternary $routerValues.enabled true (hasKey $routerValues "enabled") -}}
+{{- $effectiveRouterGatewayNs := $routerValues.gatewayNamespace | default $globalGatewayNs -}}
+{{- if and (not $effectiveRouterGatewayNs) $globalIso.enabled -}}
+{{- $effectiveRouterGatewayNs = $globalIso.name | default $expectedGatewayNamespace -}}
+{{- end -}}
+{{- if and $routerEnabled (ne $effectiveRouterGatewayNs $gatewayNamespace) -}}
+{{- fail (printf "gatewayFleet.isolatedNamespace.enabled requires gateway-edge.router.gatewayNamespace, global.gatewayNamespace, or global.gatewayFleet.isolatedNamespace.enabled to resolve to %q (got %q) so gateway-router receives GATEWAY_NAMESPACE" $gatewayNamespace $effectiveRouterGatewayNs) -}}
+{{- end -}}
+{{- $apiValues := index .Values "octogee-api" | default dict -}}
+{{- $effectiveApiGatewayNs := $apiValues.gatewayNamespace | default $globalGatewayNs -}}
+{{- if and (not $effectiveApiGatewayNs) $globalIso.enabled -}}
+{{- $effectiveApiGatewayNs = $globalIso.name | default $expectedGatewayNamespace -}}
+{{- end -}}
+{{- if ne $effectiveApiGatewayNs $gatewayNamespace -}}
+{{- fail (printf "gatewayFleet.isolatedNamespace.enabled requires octogee-api.gatewayNamespace, global.gatewayNamespace, or global.gatewayFleet.isolatedNamespace.enabled to resolve to %q (got %q) so octogee-api receives GATEWAY_NAMESPACE" $gatewayNamespace $effectiveApiGatewayNs) -}}
+{{- end -}}
+{{- $effectiveCallbackGatewayNs := $globalGatewayNs | default $gatewayNamespace -}}
+{{- if ne $effectiveCallbackGatewayNs $gatewayNamespace -}}
+{{- fail (printf "gatewayFleet.isolatedNamespace.enabled requires global.gatewayNamespace to match %q (got %q) so mattermost-callback-router receives GATEWAY_NAMESPACE" $gatewayNamespace $effectiveCallbackGatewayNs) -}}
+{{- end -}}
+{{- $apiServerCidrs := required "projectRunner.apiServerEgressCidrs is required" (.Values.projectRunner | default dict).apiServerEgressCidrs -}}
+{{- if eq (len $apiServerCidrs) 0 -}}
+{{- fail "projectRunner.apiServerEgressCidrs must contain at least one /32 CIDR when gatewayFleet.isolatedNamespace.enabled is true" -}}
+{{- end -}}
+{{- range $cidr := $apiServerCidrs }}
+{{- if not (hasSuffix "/32" $cidr) }}{{ fail (printf "projectRunner.apiServerEgressCidrs must contain /32 endpoint CIDRs only (got %q)" $cidr) }}{{ end -}}
+{{- if hasPrefix "169.254." $cidr }}{{ fail (printf "projectRunner.apiServerEgressCidrs must not contain link-local CIDRs (got %q)" $cidr) }}{{ end -}}
+{{- end }}
+{{- $np := .Values.networkPolicy | default dict -}}
+{{- $serviceCidr := required "networkPolicy.serviceCidr is required for isolated gateway namespace egress" $np.serviceCidr -}}
+{{- $nodeLocalDns := required "networkPolicy.nodeLocalDnsCidr is required" $np.nodeLocalDnsCidr -}}
+{{- $enforceDefaultDeny := $np.enforceDefaultDeny | default false -}}
+{{- $llmBroker := .Values.llmBroker | default dict -}}
+{{- $llmBrokerEnabled := $llmBroker.enabled | default false -}}
+{{- $llmBrokerPort := int ($llmBroker.port | default 3010) -}}
+{{- $mattermost := .Values.mattermost | default dict -}}
+{{- $mattermostEnabled := ternary $mattermost.enabled true (hasKey $mattermost "enabled") -}}
+{{- $mattermostNp := $mattermost.networkPolicy | default dict -}}
+{{- $mattermostNpEnabled := ternary $mattermostNp.enabled true (hasKey $mattermostNp "enabled") -}}
+{{- $gitea := .Values.gitea | default dict -}}
+{{- $giteaEnabled := ternary $gitea.enabled true (hasKey $gitea "enabled") -}}
+{{- $giteaNp := $gitea.networkPolicy | default dict -}}
+{{- $giteaNpEnabled := ternary $giteaNp.enabled true (hasKey $giteaNp "enabled") -}}
+{{- $gatewayFleetNp := (.Values.gatewayFleet | default dict).networkPolicy | default dict -}}
+{{- $gatewayFleetNpEnabled := ternary $gatewayFleetNp.enabled true (hasKey $gatewayFleetNp "enabled") -}}
+{{- $npmCacheEnabled := ((.Values.npmCacheProxy | default dict).enabled | default false) -}}
+{{- $npmCachePort := int ((.Values.npmCacheProxy | default dict).port | default 3005) -}}
+{{- $fleetPort := int ((.Values.global | default dict).fleetControllerPort | default 3003) -}}
+{{- $rsyncPort := int ((.Values.global | default dict).migrationRsyncPort | default 30873) -}}
+{{- $computer := (.Values.global | default dict).computer | default dict -}}
+{{- $gsa := (.Values.serviceAccount | default dict).gcpServiceAccount | default "" -}}
+{{- $ingressPeerApps := list "gateway-router" "mattermost-callback-router" "octogee-api" -}}
+{{- range $extraApp := (concat ($localIso.extraIngressPeerApps | default list) ($globalIso.extraIngressPeerApps | default list)) -}}
+{{- if and $extraApp (not (has $extraApp $ingressPeerApps)) -}}
+{{- $ingressPeerApps = append $ingressPeerApps $extraApp -}}
+{{- end -}}
+{{- end -}}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
+  labels:
+    octogee.io/gateway-fleet: "true"
+    octogee.io/control-namespace: {{ .Release.Namespace | quote }}
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: octogee-gateway-namespace-psa-{{ .Release.Namespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
+  labels:
+    octogee.io/gateway-fleet: "true"
+    octogee.io/control-namespace: {{ .Release.Namespace | quote }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+  validations:
+    - expression: "has(object.spec.securityContext) && has(object.spec.securityContext.runAsNonRoot) && object.spec.securityContext.runAsNonRoot == true && has(object.spec.securityContext.seccompProfile) && object.spec.securityContext.seccompProfile.type in ['RuntimeDefault', 'Localhost']"
+      message: "gateway namespace pods must set pod-level runAsNonRoot=true and seccompProfile RuntimeDefault or Localhost"
+    - expression: "!has(object.spec.volumes) || object.spec.volumes.all(v, has(v.configMap) || has(v.csi) || has(v.downwardAPI) || has(v.emptyDir) || has(v.ephemeral) || has(v.persistentVolumeClaim) || has(v.projected) || has(v.secret))"
+      message: "gateway namespace pods may only use Restricted Pod Security Standard volume types"
+    - expression: "object.spec.containers.all(c, has(c.securityContext) && (!has(c.securityContext.privileged) || c.securityContext.privileged == false) && has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false && (!has(c.securityContext.runAsNonRoot) || c.securityContext.runAsNonRoot == true) && (!has(c.securityContext.runAsUser) || c.securityContext.runAsUser != 0) && (!has(c.securityContext.seccompProfile) || c.securityContext.seccompProfile.type in ['RuntimeDefault', 'Localhost']) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop && (!has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(cap, cap == 'NET_BIND_SERVICE')))"
+      message: "gateway namespace containers must satisfy Restricted Pod Security Standard"
+    - expression: "!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, has(c.securityContext) && (!has(c.securityContext.privileged) || c.securityContext.privileged == false) && has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false && (!has(c.securityContext.runAsNonRoot) || c.securityContext.runAsNonRoot == true) && (!has(c.securityContext.runAsUser) || c.securityContext.runAsUser != 0) && (!has(c.securityContext.seccompProfile) || c.securityContext.seccompProfile.type in ['RuntimeDefault', 'Localhost']) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop && (!has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(cap, cap == 'NET_BIND_SERVICE')))"
+      message: "gateway namespace ephemeral containers must satisfy Restricted Pod Security Standard"
+    - expression: "!has(object.spec.initContainers) || (object.spec.initContainers.filter(c, c.name == 'fix-perms').size() <= 1 && object.spec.initContainers.all(c, has(c.securityContext) && (!has(c.securityContext.privileged) || c.securityContext.privileged == false) && has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false && (!has(c.securityContext.seccompProfile) || c.securityContext.seccompProfile.type in ['RuntimeDefault', 'Localhost']) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop && (c.name == 'fix-perms' && !has(c.restartPolicy) ? (!has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(cap, cap in ['CHOWN', 'FOWNER', 'SETUID', 'SETGID'])) : ((!has(c.securityContext.runAsNonRoot) || c.securityContext.runAsNonRoot == true) && (!has(c.securityContext.runAsUser) || c.securityContext.runAsUser != 0) && (!has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(cap, cap == 'NET_BIND_SERVICE'))))))"
+      message: "gateway namespace initContainers must satisfy Restricted PSA, with only non-sidecar fix-perms allowed root + CHOWN/FOWNER/SETUID/SETGID"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: octogee-gateway-namespace-psa-{{ .Release.Namespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
+  labels:
+    octogee.io/gateway-fleet: "true"
+    octogee.io/control-namespace: {{ .Release.Namespace | quote }}
+spec:
+  policyName: octogee-gateway-namespace-psa-{{ .Release.Namespace }}
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $gatewayNamespace | quote }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: octogee-gateway
+  namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
+    {{- if $gsa }}
+    iam.gke.io/gcp-service-account: {{ $gsa | quote }}
+    {{- end }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: glm-controller-gateways
+  namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
+  labels:
+    app: glm-controller
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "deployments/scale", "replicasets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services", "configmaps", "serviceaccounts", "secrets", "persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "events"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["pods/attach"]
+    verbs: ["create", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: glm-controller-gateways
+  namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
+  labels:
+    app: glm-controller
+subjects:
+  - kind: ServiceAccount
+    name: glm-controller
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: glm-controller-gateways
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-namespace-default-deny
+  namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-namespace-dns-egress
+  namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: {{ $nodeLocalDns | quote }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-namespace-egress
+  namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
+spec:
+  podSelector:
+    matchLabels:
+      app: octogee-gateway
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-api
+      ports:
+        - protocol: TCP
+          port: 3001
+    {{- if $llmBrokerEnabled }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              app: llm-broker
+      ports:
+        - protocol: TCP
+          port: {{ $llmBrokerPort }}
+    {{- end }}
+    {{- if $mattermostEnabled }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              app: mattermost
+      ports:
+        - protocol: TCP
+          port: 8065
+    {{- end }}
+    {{- if $giteaEnabled }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gitea
+      ports:
+        - protocol: TCP
+          port: 3000
+        - protocol: TCP
+          port: 2222
+    {{- end }}
+    - to:
+        {{- range $cidr := $apiServerCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - podSelector:
+            matchLabels:
+              app: octogee-gateway
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+      ports:
+        - protocol: TCP
+          port: {{ $rsyncPort }}
+    {{- if $computer.enabled }}
+    - to:
+        - ipBlock:
+            cidr: {{ required "global.computer.cidr is required" $computer.cidr | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ $rsyncPort }}
+    {{- end }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 100.64.0.0/10
+              - {{ $serviceCidr | quote }}
+      ports:
+        - protocol: TCP
+          port: 443
+{{- $primaryAgentStoreCidr := $np.agentStorePostgresCidr | default $np.privateServicesCidr -}}
+{{- if or $enforceDefaultDeny $primaryAgentStoreCidr }}
+{{- $primaryAgentStoreCidr = required "networkPolicy.privateServicesCidr is required" $primaryAgentStoreCidr -}}
+{{- $cellConfig := .Values.agentStoreCells | default ((.Values.global).agentStoreCells | default dict) -}}
+{{- $cells := $cellConfig.cells | default dict -}}
+{{- $cellCidrs := list -}}
+{{- range $cellId := (keys $cells | sortAlpha) -}}
+{{- $cell := index $cells $cellId -}}
+{{- if and (kindIs "map" $cell) $cell.cidr (ne $cell.cidr $primaryAgentStoreCidr) -}}
+{{- $cellCidrs = append $cellCidrs $cell.cidr -}}
+{{- end -}}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-namespace-agent-store-postgres-egress
+  namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
+spec:
+  podSelector:
+    matchLabels:
+      app: octogee-gateway
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: {{ $primaryAgentStoreCidr | quote }}
+        {{- range $cidr := ($cellCidrs | uniq) }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 5432
+{{- end }}
+{{- if $npmCacheEnabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: builder-gateway-namespace-npm-cache-proxy-egress
+  namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
+spec:
+  podSelector:
+    matchLabels:
+      app: octogee-gateway
+    matchExpressions:
+      - key: gateway-class
+        operator: In
+        values: [builder, isolated]
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-npm-cache-proxy
+      ports:
+        - protocol: TCP
+          port: {{ $npmCachePort }}
+{{- end }}
+{{- if eq ((.Values.global).blobStoreBackend | default "s3") "s3" }}
+{{- with $np.blobStoreEgress }}
+{{- $blobLabels := required "networkPolicy.blobStoreEgress.matchLabels is required" .matchLabels }}
+{{- $blobPort := int (required "networkPolicy.blobStoreEgress.port is required" .port) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-namespace-blob-store-egress
+  namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
+spec:
+  podSelector:
+    matchLabels:
+      app: octogee-gateway
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $.Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $blobLabels | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $blobPort }}
+{{- if $enforceDefaultDeny }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: blob-store-from-gateway-namespace-ingress
+  namespace: {{ $.Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $blobLabels | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gatewayNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+      ports:
+        - protocol: TCP
+          port: {{ $blobPort }}
+{{- end }}
+{{- end }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-namespace-ingress
+  namespace: {{ $gatewayNamespace }}
+  annotations:
+    "helm.sh/resource-policy": keep
+spec:
+  podSelector:
+    matchLabels:
+      app: octogee-gateway
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  {{- range $app := $ingressPeerApps }}
+                  - {{ $app | quote }}
+                  {{- end }}
+      ports:
+        - protocol: TCP
+          port: 3001
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              app: glm-controller
+      ports:
+        - protocol: TCP
+          port: {{ $fleetPort }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app: octogee-gateway
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+      ports:
+        - protocol: TCP
+          port: {{ $rsyncPort }}
+    {{- if $computer.enabled }}
+    - from:
+        - ipBlock:
+            cidr: {{ required "global.computer.cidr is required" $computer.cidr | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ $rsyncPort }}
+    {{- end }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gke-gmp-system
+      ports:
+        - protocol: TCP
+          port: 3001
+        - protocol: TCP
+          port: 9092
+{{- if $llmBrokerEnabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: llm-broker-from-gateway-namespace-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: llm-broker
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gatewayNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+      ports:
+        - protocol: TCP
+          port: {{ $llmBrokerPort }}
+{{- end }}
+{{- if and $mattermostEnabled (or $enforceDefaultDeny $mattermostNpEnabled) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mattermost-from-gateway-namespace-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: mattermost
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gatewayNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+      ports:
+        - protocol: TCP
+          port: 8065
+{{- end }}
+{{- if and $giteaEnabled (or $enforceDefaultDeny $giteaNpEnabled) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gitea-from-gateway-namespace-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: gitea
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gatewayNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+      ports:
+        - protocol: TCP
+          port: 3000
+        - protocol: TCP
+          port: 2222
+{{- end }}
+{{- if $npmCacheEnabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: npm-cache-proxy-from-gateway-namespace-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: octogee-npm-cache-proxy
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gatewayNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+            matchExpressions:
+              - key: gateway-class
+                operator: In
+                values: [builder, isolated]
+      ports:
+        - protocol: TCP
+          port: {{ $npmCachePort }}
+{{- end }}
+{{- if or $enforceDefaultDeny $gatewayFleetNpEnabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: legacy-gateway-to-gateway-namespace-rsync
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: octogee-gateway
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gatewayNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+      ports:
+        - protocol: TCP
+          port: {{ $rsyncPort }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gatewayNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+      ports:
+        - protocol: TCP
+          port: {{ $rsyncPort }}
+{{- end }}
+{{- if $enforceDefaultDeny }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: octogee-api-from-gateway-namespace-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: octogee-api
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gatewayNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+      ports:
+        - protocol: TCP
+          port: 3001
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: control-plane-to-gateway-namespace-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          {{- range $app := $ingressPeerApps }}
+          - {{ $app | quote }}
+          {{- end }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gatewayNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+      ports:
+        - protocol: TCP
+          port: 3001
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: glm-controller-to-gateway-namespace-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: glm-controller
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gatewayNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+      ports:
+        - protocol: TCP
+          port: {{ $fleetPort }}
+{{- end }}
+{{- end }}

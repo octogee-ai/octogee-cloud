@@ -173,6 +173,21 @@ describe("charts/octogee-gateway/ — single-instance rendering", () => {
     );
   });
 
+  it("adds a preStop sleep drain hook on the Shared gateway-edge sidecar so it outlives gateway prestop-flush", () => {
+    const defaultDep = findDoc(helmTemplate(), "Deployment", "octogee-gateway-default") ?? "";
+    const pod = parseDocument(defaultDep).toJS().spec.template.spec;
+    const edge = pod.containers.find((c: { name: string }) => c.name === "gateway-edge");
+    expect(edge.lifecycle?.preStop).toEqual({ exec: { command: ["/bin/sh", "-c", "sleep 12"] } });
+
+    const customDep = findDoc(helmTemplate("octogee-gw-default", { "preStopFlush.timeoutSeconds": "15" }), "Deployment", "octogee-gateway-default") ?? "";
+    const customEdge = parseDocument(customDep).toJS().spec.template.spec.containers.find((c: { name: string }) => c.name === "gateway-edge");
+    expect(customEdge.lifecycle?.preStop).toEqual({ exec: { command: ["/bin/sh", "-c", "sleep 17"] } });
+
+    const disabledDep = findDoc(helmTemplate("octogee-gw-default", { "preStopFlush.enabled": "false" }), "Deployment", "octogee-gateway-default") ?? "";
+    const disabledEdge = parseDocument(disabledDep).toJS().spec.template.spec.containers.find((c: { name: string }) => c.name === "gateway-edge");
+    expect(disabledEdge.lifecycle?.preStop).toBeUndefined();
+  });
+
   it("allows OpenClaw main preview builds to cross non-monotonic build hashes only where the environment opts in", () => {
     const mainBuild = "515369d-oc2026.8.1-main.16c097b2@sha256:abc123";
     const optedInPreview = findDoc(helmTemplate("octogee-gw-preview", {
@@ -2137,4 +2152,66 @@ describe("charts/octogee-gateway/ — env entries pass K8s schema (no value+valu
     expect(nameless).toEqual([]);
   });
 
+});
+
+describe("charts/octogee-gateway/ — isolated gateway namespace (controlPlaneNamespace)", () => {
+  it("resolves all control-plane service URLs and NetworkPolicy peers to controlPlaneNamespace when deployed into <ns>-gateways", () => {
+    const out = helmTemplate(
+      "octogee-gw-shared-a",
+      {
+        gatewayId: "shared-a",
+        controlPlaneNamespace: "octogee-test",
+        "env.mmSiteUrl": "",
+      },
+      "octogee-test-gateways",
+    );
+    const depRaw = findDoc(out, "Deployment", "octogee-gateway-shared-a") ?? "";
+    const dep = parseDocument(depRaw).toJSON() as Record<string, any>;
+    const containers = dep.spec.template.spec.containers as Array<{ name: string; env: Array<{ name: string; value?: string; valueFrom?: unknown }> }>;
+    const envOf = (name: string) =>
+      Object.fromEntries(containers.find((c) => c.name === name)!.env.map((e) => [e.name, e.value]));
+
+    const gwEnv = envOf("gateway");
+    expect(gwEnv.CONTROL_PLANE_NAMESPACE).toBe("octogee-test");
+    expect(gwEnv.ANTHROPIC_BASE_URL).toBe("http://llm-broker.octogee-test.svc.cluster.local:3010");
+    expect(gwEnv.OPENROUTER_BASE_URL).toBe("http://llm-broker.octogee-test.svc.cluster.local:3010/v1");
+    expect(gwEnv.MM_URL).toBe("http://mattermost.octogee-test.svc.cluster.local:8065");
+    expect(gwEnv.MM_SITE_URL).toBe("http://mattermost.octogee-test.svc.cluster.local:8065");
+    expect(gwEnv.MM_INTERACTIONS_CALLBACK_BASE_URL).toBe(
+      "http://mattermost-callback-router.octogee-test.svc.cluster.local:3001/internal/openclaw/mattermost/shared-a",
+    );
+    expect(gwEnv.GIT_API_URL).toBe("http://octogee-gitea-http.octogee-test.svc.cluster.local:3000/api/v1");
+    expect(gwEnv.GIT_SSH_HOST).toBe("octogee-gitea-ssh.octogee-test.svc.cluster.local");
+    expect(gwEnv.GITEA_ADMIN_BROKER_URL).toBe("http://octogee-api.octogee-test.svc.cluster.local:3001");
+    expect(gwEnv.FLEET_BROKER_URL).toBe("http://octogee-api.octogee-test.svc.cluster.local:3001");
+
+    const edgeEnv = envOf("gateway-edge");
+    expect(edgeEnv.CONTROL_PLANE_NAMESPACE).toBe("octogee-test");
+    expect(edgeEnv.OPENCLAW_RUNTIME_BROKER_URL).toBe("http://octogee-api.octogee-test.svc.cluster.local:3001");
+    expect(edgeEnv.CONNECTOR_TOKEN_BROKER_URL).toBe("http://octogee-api.octogee-test.svc.cluster.local:3001");
+    expect(edgeEnv.WORKSPACE_COMMIT_PROOF_BROKER_URL).toBe("http://octogee-api.octogee-test.svc.cluster.local:3001");
+    expect(edgeEnv.FLEET_BROKER_URL).toBe("http://octogee-api.octogee-test.svc.cluster.local:3001");
+
+    const npRaw = findDoc(out, "NetworkPolicy", "octogee-gateway-ingress-shared-a") ?? "";
+    const np = parseDocument(npRaw).toJSON() as Record<string, any>;
+    expect(np.spec.ingress).toEqual(
+      expect.arrayContaining([
+        {
+          from: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "octogee-test" } }, podSelector: { matchLabels: { app: "gateway-router" } } }],
+          ports: [{ protocol: "TCP", port: 3001 }],
+        },
+        {
+          from: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "octogee-test" } }, podSelector: { matchLabels: { app: "glm-controller" } } }],
+          ports: [{ protocol: "TCP", port: 3003 }],
+        },
+        {
+          from: [
+            { namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "octogee-test" } }, podSelector: { matchLabels: { app: "mattermost-callback-router" } } },
+            { namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "octogee-test" } }, podSelector: { matchLabels: { app: "octogee-api" } } },
+          ],
+          ports: [{ protocol: "TCP", port: 3001 }],
+        },
+      ]),
+    );
+  });
 });

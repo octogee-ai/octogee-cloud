@@ -55,6 +55,7 @@ func run(ctx context.Context, env map[string]string, stdout, stderr io.Writer, o
 		return err
 	}
 	handler, err := newMattermostCallbackRouterHandler(serverOptions{
+		ctx:  ctx,
 		env:  env,
 		log:  logger.Error,
 		warn: logger.Warn,
@@ -62,6 +63,9 @@ func run(ctx context.Context, env map[string]string, stdout, stderr io.Writer, o
 	})
 	if err != nil {
 		return err
+	}
+	if closer, ok := handler.(interface{ Close() }); ok {
+		defer closer.Close()
 	}
 
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", port))

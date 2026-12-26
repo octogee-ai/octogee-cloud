@@ -1,5 +1,5 @@
 {
-  "sourceSha": "6384859d890644daa873959feefc4c68ef82fe89",
+  "sourceSha": "da1ebf2d7439ccc65f6f126f16ecf3bffa02a922",
   "routines": {
     "memory_index_chunks_fold_sync": [
       "acb5058d81c33c6db68b55ea8da55cbde0c7756bff5366b97bcdec39073ae3f7"
@@ -15,6 +15,9 @@
     ],
     "memory_index_sources_search_sync": [
       "15a2ecb7072612e551b0340b3f4bb46411d4c7b3b907fe16cb7173142dc4d86e"
+    ],
+    "openclaw_cache_project_open_voice": [
+      "2d671449f20b536f93c145d23e95e96e04c26fbd10cbaf0de97735436fa57017"
     ],
     "openclaw_memory_index_chunks_trigger": [
       "4b2d0be6886a02168cf95fc2c798455e57c442009a7a7c67d5f44ad8ac70c090"
@@ -51,6 +54,9 @@
     ]
   },
   "triggers": {
+    "cache_entries_project_open_voice": [
+      "37dd266e512d401a8451dce7c5611822c2d8dc5734132611d819a1ca62bfa7ae"
+    ],
     "memory_index_chunks_fold_sync": [
       "1074fea10475e687c3d2106795c61b1af0c76ab3e2e4088a77f9cda831d727ef"
     ],
@@ -755,15 +761,17 @@
       "e6df75675808748a42be238603e66f77066132bcb320962e46c3532cbba5c29c"
     ],
     "index:cache_entries:idx_agent_cache_updated": [
-      "fe213a8464f64c19f724e0b9f095f40326829f400869702ef36d46e740c5c280",
-      "07d7f4ad61e32e1b5fec300f3c9931ee6bf7de45309bbfb3a605b57d6f9b51eb"
+      "07d7f4ad61e32e1b5fec300f3c9931ee6bf7de45309bbfb3a605b57d6f9b51eb",
+      "fe213a8464f64c19f724e0b9f095f40326829f400869702ef36d46e740c5c280"
     ],
     "index:cache_entries:idx_agent_voice_session_open_scope": [
+      "59c9edb9814552ab8d8b036f09e1c3c3993bc9d789cb0957456430dd83160c2d",
       "0db310e8d098f67cc52729c4ce719fe77c125d11fb365d0467a619df84497622"
     ],
     "index:cache_entries:idx_agent_voice_session_open_updated": [
-      "2ce9893885b851a18d34750ca87c06b684b180bbc0efe249af0cd6524142e81c",
-      "ca7405c42ece70a20e586d92113943a47a6b44cb2352d43f06988e9e8eedaeb4"
+      "875517a01470bf114e481d79e474eecfe9532996780e978a22717c8ed49699d6",
+      "ca7405c42ece70a20e586d92113943a47a6b44cb2352d43f06988e9e8eedaeb4",
+      "2ce9893885b851a18d34750ca87c06b684b180bbc0efe249af0cd6524142e81c"
     ],
     "index:context_engine_turn_outbox:context_engine_turn_outbox_advancement_key_key": [
       "5bc0c1811e4251dad1eca41dd7b8fa5fca2eb3a1dc4935169f9d2fd744fbbed9"

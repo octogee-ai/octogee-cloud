@@ -1,0 +1,241 @@
+"""Offline TEST-only package comparison and route credential preparation."""
+import argparse
+import datetime as dt
+import hashlib
+from ipaddress import IPv4Address, IPv4Network
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+import uuid
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID as EKU, NameOID
+
+HERE = Path(__file__).resolve().parent
+if __name__ == "__main__":
+    if not sys.flags.isolated or not sys.flags.dont_write_bytecode:
+        sys.exit("Use isolated Python with -IB.")
+    sys.path.insert(0, str(HERE))
+
+import runtime_entry
+import worker
+
+
+def encode(value):
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def record(raw):
+    def unique(pairs):
+        result = dict(pairs)
+        worker.require(len(result) == len(pairs))
+        return result
+    data = json.loads(raw, object_pairs_hook=unique)
+    worker.require(isinstance(data, dict))
+    return data
+
+
+def material(runtime):
+    worker.require(runtime.resolve(strict=True) == runtime)
+    payload = runtime_entry.digest(runtime, os.getuid())
+    entry = runtime / "entry.py"
+    worker.require(stat.S_IMODE(entry.lstat().st_mode) == 0o644)
+    expected = (HERE / "runtime_entry.py").read_bytes() + f"\nstart('{payload}')\n".encode()
+    worker.require(entry.read_bytes() == expected)
+    for module in ("worker_runtime.py", "workspace_runtime.py", "workspace_driver.py"):
+        worker.require((runtime / module).read_bytes() == (HERE / "qualification" / module).read_bytes())
+    worker.require(stat.S_IMODE((runtime / "openshell-gateway").lstat().st_mode) == 0o755)
+    recipe = ("worker.py", "rollback.py", "openshell-worker.service", "srv-openshell.mount",
+              "stage_image.py", "stage-image.sh", "package_runtime.py", "runtime-requirements.txt",
+              "qualification/proto.sha256")
+    return dict(entrySHA256=hashlib.sha256(expected).hexdigest(), payloadSHA256=payload,
+                recipe={name: hashlib.sha256((HERE / name).read_bytes()).hexdigest() for name in recipe})
+
+
+def compare(first, second):
+    worker.require(not first.samefile(second))
+    manifest = material(first)
+    worker.require(material(second) == manifest)
+    return manifest
+
+
+def verify_release(runtime, expected):
+    worker.require(hashlib.sha256(encode(material(runtime))).hexdigest() == expected)
+
+
+def validate_inputs(spec):
+    worker.require(set(spec) == {"project", "worker", "realm", "stateUUID", "stateDiskID", "address",
+                                 "sentinelName", "sentinelId", "generation"})
+    worker.require(type(spec["generation"]) is int and 0 < spec["generation"] <= 999999999)
+    worker.require(all(isinstance(v, str) for k, v in spec.items() if k != "generation"))
+    worker.identity(spec["project"], spec["worker"], spec["realm"])
+    worker.validate_sentinel(spec["sentinelName"], spec["sentinelId"])
+    worker.require(str(uuid.UUID(spec["stateUUID"])) == spec["stateUUID"])
+    worker.require(re.fullmatch("[1-9][0-9]{0,19}", spec["stateDiskID"]))
+    subnet = IPv4Network("10.128.0.0/20")
+    worker.require(subnet[2] <= IPv4Address(spec["address"]) <= subnet[-3])
+
+
+def issue(subject, address):
+    # A fresh root per role and generation. The signing keys never leave memory.
+    authority = ec.generate_private_key(ec.SECP256R1())
+    private = ec.generate_private_key(ec.SECP256R1())
+    now = dt.datetime.now(dt.timezone.utc)
+    issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject + "-root")])
+
+    def template(name, key, ca):
+        return (x509.CertificateBuilder().subject_name(name).issuer_name(issuer)
+                .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - dt.timedelta(minutes=1)).not_valid_after(now + dt.timedelta(days=30))
+                .add_extension(x509.BasicConstraints(ca=ca, path_length=0 if ca else None), True)
+                .add_extension(x509.KeyUsage(not ca, False, False, False, False, ca, ca, False, False), True)
+                .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)
+                .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(authority.public_key()), False))
+
+    ca = template(issuer, authority, True).sign(authority, hashes.SHA256())
+    leaf = template(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject)]), private, False)
+    if address:
+        leaf = leaf.add_extension(x509.SubjectAlternativeName([x509.IPAddress(IPv4Address(address))]), False)
+    leaf = leaf.add_extension(x509.ExtendedKeyUsage([EKU.SERVER_AUTH if address else EKU.CLIENT_AUTH]), False)
+    return ca, leaf.sign(authority, hashes.SHA256()), private
+
+
+def route(spec, pin):
+    name = spec["worker"]
+    admin = dict(secretName=f"openshell-admin-{name}-g{spec['generation']}", adminSHA256=pin,
+                 adminSubject="openshell-pool-" + name, adminRole="operator", identityProvider="mtls",
+                 sentinelName=spec["sentinelName"], sentinelId=spec["sentinelId"])
+    return {"routeAuth": {name: admin}}
+
+
+def private(path, directory=False):
+    worker.require(path.resolve(strict=True) == path)
+    info = path.lstat()
+    worker.require(info.st_uid == os.geteuid())
+    if directory:
+        worker.require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700)
+    else:
+        worker.require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600)
+        worker.require(info.st_nlink == 1 and 0 < info.st_size <= 65536)
+    if sys.platform == "linux":
+        worker.require_no_acl(path)
+
+
+def check(spec, folder):
+    validate_inputs(spec)
+    private(folder, True)
+    private(folder / "admin", True)
+    worker.require(set(os.listdir(folder)) == {"admin", "bootstrap.json", "route.json"})
+    worker.require(set(os.listdir(folder / "admin")) == {"ca.crt", "admin-ca.crt", "tls.crt", "tls.key"})
+
+    def read(name):
+        path = folder / name
+        private(path)
+        return path.read_bytes()
+
+    bundle = record(read("bootstrap.json"))
+    worker.validate(spec, spec, bundle)
+    for field in ("sentinelName", "sentinelId"):
+        worker.require(bundle[field] == spec[field])
+    worker.require(read("admin/ca.crt") == bundle["serverCA"].encode())
+    worker.require(read("admin/admin-ca.crt") == bundle["clientCA"].encode())
+    issuer = worker.certificate(bundle["clientCA"], True)
+    leaf = worker.certificate(read("admin/tls.crt").decode(), False)
+    leaf.verify_directly_issued_by(issuer)
+    worker.require(list(leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value) == [EKU.CLIENT_AUTH])
+    worker.require(leaf.subject == x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "openshell-pool-" + spec["worker"])]))
+    raw_key = read("admin/tls.key")
+    key = serialization.load_pem_private_key(raw_key, password=None)
+    worker.require(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                     serialization.NoEncryption()) == raw_key)
+    worker.require(key.public_key() == leaf.public_key())
+    for field in ("serverCA", "clientCA", "serverCert"):
+        worker.require(leaf.public_key() != worker.certificate(bundle[field], field != "serverCert").public_key())
+    pin = leaf.fingerprint(hashes.SHA256()).hex()
+    worker.require(pin == bundle["controllerSHA256"] and record(read("route.json")) == route(spec, pin))
+    return pin
+
+
+def prepare(spec, output):
+    validate_inputs(spec)
+    private(output.parent, True)
+    if os.path.lexists(output):
+        raise FileExistsError(output)
+    server, cert, key = issue("openshell-worker-" + spec["worker"], spec["address"])
+    admin, client, secret = issue("openshell-pool-" + spec["worker"], None)
+    pin = client.fingerprint(hashes.SHA256()).hex()
+
+    def pem(certificate):
+        return certificate.public_bytes(serialization.Encoding.PEM)
+
+    def pkcs8(k):
+        return k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+
+    binding = {k: v for k, v in spec.items() if k != "generation"}
+    bundle = dict(**binding, serverCA=pem(server).decode(), serverCert=pem(cert).decode(),
+                  serverKey=pkcs8(key).decode(), clientCA=pem(admin).decode(), controllerSHA256=pin)
+    # Publish a complete private generation only, never replace an existing one.
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        candidate = Path(temp) / "kit"
+        candidate.mkdir(mode=0o700)
+        (candidate / "admin").mkdir(mode=0o700)
+        for name, value in (("bootstrap.json", encode(bundle)), ("route.json", encode(route(spec, pin))),
+                            ("admin/ca.crt", pem(server)), ("admin/admin-ca.crt", pem(admin)),
+                            ("admin/tls.crt", pem(client)), ("admin/tls.key", pkcs8(secret))):
+            with open(candidate / name, "xb", opener=private_opener) as file:
+                file.write(value)
+        worker.require(check(spec, candidate) == pin)
+        with worker.directory(temp) as source, worker.directory(output.parent) as parent:
+            worker.rollback_ops["move"](source, "kit", parent, output.name)
+
+
+def private_opener(path, flags):
+    return os.open(path, flags, 0o600)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for op in ("compare", "verify", "prepare", "check"):
+        command = commands.add_parser(op)
+        if op == "compare":
+            command.add_argument("first", type=Path)
+            command.add_argument("second", type=Path)
+        elif op == "verify":
+            command.add_argument("runtime", type=Path)
+            command.add_argument("manifest_sha256")
+        else:
+            command.add_argument("binding", type=Path)
+            command.add_argument("directory", type=Path)
+            if op == "check":
+                command.add_argument("admin_sha256")
+    args = parser.parse_args()
+    if args.command == "compare":
+        print(encode(compare(args.first.absolute(), args.second.absolute())).decode(), end="")
+        return
+    if args.command == "verify":
+        verify_release(args.runtime.absolute(), args.manifest_sha256)
+        print("Reviewed manifest matches. Activation still requires a separate launcher pin.")
+        return
+    spec = record(args.binding.read_bytes())
+    directory = args.directory.absolute()
+    if args.command == "prepare":
+        prepare(spec, directory)
+    pin = check(spec, directory)
+    if args.command == "check":
+        worker.require(pin == args.admin_sha256)
+    print("Candidate admin SHA-256", pin)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except Exception:
+        sys.exit("Offline candidate rejected. Review the inputs and quarantine any incomplete output.")

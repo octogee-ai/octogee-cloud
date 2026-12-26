@@ -26,6 +26,7 @@ type Store struct {
 	AgentStores       *AgentStoresRepo
 	ScheduleTransfers *ScheduleTransfersRepo
 	Gateways          *GatewaysRepo
+	SleepState        *SleepStateRepo
 	FleetRegistry     *FleetRegistryRepo
 	ControllerState   *ControllerStateRepo
 	MigrationTasks    *MigrationTasksRepo
@@ -63,6 +64,7 @@ func newStoreWithSession(pool *pgxpool.Pool, schema, schemaIdent string, retry R
 		AgentStores:       &AgentStoresRepo{session: session},
 		ScheduleTransfers: &ScheduleTransfersRepo{session: session},
 		Gateways:          &GatewaysRepo{session: session},
+		SleepState:        &SleepStateRepo{session: session},
 		FleetRegistry:     &FleetRegistryRepo{session: session},
 		ControllerState:   &ControllerStateRepo{session: session},
 		MigrationTasks:    &MigrationTasksRepo{session: session},

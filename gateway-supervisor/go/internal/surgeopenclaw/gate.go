@@ -251,6 +251,31 @@ func (g *Gate) Ensure(podUID string, readinessReleased bool) (GateState, error) 
 	return g.write(initialState(podUID, readinessReleased))
 }
 
+// RebindPodUID updates an existing process gate to the restored pod's new UID
+// after a Pod Snapshot wake, preserving its current role, mode, and phase.
+func (g *Gate) RebindPodUID(newPodUID string) (*GateState, error) {
+	if _, err := requireGateString(newPodUID, "podUid"); err != nil {
+		return nil, err
+	}
+	state, err := g.Read()
+	if err != nil {
+		return nil, err
+	}
+	if state == nil {
+		return nil, nil
+	}
+	if state.PodUID == newPodUID {
+		return state, nil
+	}
+	next := *state
+	next.PodUID = newPodUID
+	written, err := g.write(next)
+	if err != nil {
+		return nil, err
+	}
+	return &written, nil
+}
+
 func (g *Gate) HoldPrelaunch(podUID string) (GateState, error) {
 	return g.holdPrelaunch(podUID, false)
 }

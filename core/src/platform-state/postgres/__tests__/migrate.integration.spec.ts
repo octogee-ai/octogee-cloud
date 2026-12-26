@@ -152,16 +152,16 @@ describe.skipIf(!dsn)("migratePlatformState", () => {
     const { pool, schema } = isolated();
     const { role, runtime } = await runtimeRole(pool, schema);
     const db = pg.escapeIdentifier(schema);
-    await migratePlatformState(pool, { schema, through: 38, runtimeRole: role });
+    await migratePlatformState(pool, { schema, through: 39, runtimeRole: role });
     await runtime.query(`INSERT INTO ${db}.users (uid) VALUES ('u1'), ('u10')`);
-    const upgraded = await migratePlatformState(pool, { schema, through: 39, runtimeRole: role });
-    expect(upgraded.applied).toEqual([39]);
+    const upgraded = await migratePlatformState(pool, { schema, through: 40, runtimeRole: role });
+    expect(upgraded.applied).toEqual([40]);
     await runtime.query(`INSERT INTO ${db}.retired_project_stores (uid, store_id)
       SELECT uid, '11111111-aaaa-bbbb-cccc-dddddddddddd' FROM ${db}.users`);
     await runtime.query(`INSERT INTO ${db}.project_store_births (uid, agent_id)
       SELECT uid, 'octogee-alice-proj-app-coach' FROM ${db}.users`);
-    const older = await migratePlatformState(pool, { schema, through: 38, runtimeRole: role });
-    expect(older).toEqual({ applied: [], version: 39 });
+    const older = await migratePlatformState(pool, { schema, through: 39, runtimeRole: role });
+    expect(older).toEqual({ applied: [], version: 40 });
     await runtime.query(`DELETE FROM ${db}.users WHERE uid = 'u1'`);
     const { rows } = await runtime.query(`SELECT uid FROM ${db}.retired_project_stores`);
     expect(rows).toEqual([{ uid: "u10" }]);

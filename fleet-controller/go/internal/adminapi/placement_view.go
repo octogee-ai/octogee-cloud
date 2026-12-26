@@ -26,7 +26,26 @@ func waitingForVMHeartbeat(rt *platformstate.FleetRegistryRecord) bool {
 	return rt.VM["status"] != "RUNNING" || !ok || started <= 0 || !reported || at < started
 }
 
-func gatewayTelemetry(root platformstate.GatewayRoot, rt platformstate.FleetRegistryRecord, now int64) (string, any, any, []any) {
+func sleepSummaryView(s *platformstate.GatewaySleepState) map[string]any {
+	if s == nil {
+		return nil
+	}
+	return map[string]any{
+		"state":               s.SleepState,
+		"driver":              s.SleepDriver,
+		"epoch":               s.SleepEpoch,
+		"wakeMode":            s.WakeMode,
+		"lastActivityAt":      s.LastActivityAt,
+		"lastStateChangeAt":   s.LastStateChangeAt,
+		"lastWokeAt":          s.LastWokeAt,
+		"nextScheduledWakeAt": s.NextScheduledWakeAt,
+		"hasSnapshot":         s.SnapshotRef != nil && *s.SnapshotRef != "",
+		"snapshotRelease":     s.SnapshotRelease,
+		"lastSleepError":      s.LastSleepError,
+	}
+}
+
+func gatewayTelemetry(root platformstate.GatewayRoot, rt platformstate.FleetRegistryRecord, now int64, sleep ...*platformstate.GatewaySleepState) (string, any, any, []any) {
 	heartbeat := rt.Heartbeat
 	mounted, _ := heartbeat["mountedCustomers"].([]any)
 	if mounted == nil {
@@ -45,11 +64,17 @@ func gatewayTelemetry(root platformstate.GatewayRoot, rt platformstate.FleetRegi
 	if ok {
 		last = time.UnixMilli(at).UTC().Format(time.RFC3339Nano)
 	}
+	var ss *platformstate.GatewaySleepState
+	if len(sleep) > 0 {
+		ss = sleep[0]
+	}
 	status := asString(heartbeat["status"])
 	replicas, applied := parseJSONNumberInt64(rt.VMInstance["replicas"])
 	switch {
 	case root.DesiredStatus == "paused" || root.DesiredStatus == "retired":
 		status = root.DesiredStatus
+	case ss != nil && ss.SleepState == platformstate.SleepStateSleeping:
+		status = "sleeping"
 	case applied && replicas == 0:
 		status = "booting"
 	case ok && now-at > gatewayUnreachableAfterMs:
@@ -87,6 +112,7 @@ func textRef(v string) *string {
 type placementSnapshot struct {
 	roots       []platformstate.GatewayRoot
 	runtimes    []platformstate.FleetRegistryRecord
+	sleepStates map[string]*platformstate.GatewaySleepState
 	users       []platformstate.PlatformUserRecord
 	assignments []platformstate.GatewayAssignment
 	accounts    []platformstate.UserAccountRecord
@@ -98,13 +124,22 @@ type placementSnapshot struct {
 }
 
 func readPlacementSnapshot(ctx context.Context, deps *ServerDeps) (*placementSnapshot, error) {
-	s := &placementSnapshot{now: deps.Now(), liveRelease: map[string]*platformstate.GatewayRelease{}}
+	s := &placementSnapshot{now: deps.Now(), liveRelease: map[string]*platformstate.GatewayRelease{}, sleepStates: map[string]*platformstate.GatewaySleepState{}}
 	var err error
 	if s.roots, err = deps.Store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{}); err != nil {
 		return nil, err
 	}
 	if s.runtimes, err = deps.Store.FleetRegistry.List(ctx, ""); err != nil {
 		return nil, err
+	}
+	if deps.Store.SleepState != nil {
+		rows, err := deps.Store.SleepState.List(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for i := range rows {
+			s.sleepStates[rows[i].GatewayID] = &rows[i]
+		}
 	}
 	if s.users, err = deps.Store.Users.ListAll(ctx); err != nil {
 		return nil, err
@@ -188,6 +223,7 @@ func sharedPoolConfig(roots []platformstate.GatewayRoot) (string, []string) {
 type placementGateway struct {
 	root      platformstate.GatewayRoot
 	runtime   *platformstate.FleetRegistryRecord
+	sleep     *platformstate.GatewaySleepState
 	heartbeat map[string]any
 }
 
@@ -220,6 +256,9 @@ func (g *placementGateway) status(now int64) string {
 	desired := g.desiredStatus()
 	if desired == "retired" || desired == "paused" {
 		return desired
+	}
+	if g.sleep != nil && g.sleep.SleepState == platformstate.SleepStateSleeping {
+		return "sleeping"
 	}
 	if g.runtime != nil {
 		if replicas, ok := parseJSONNumberFloat64(g.runtime.Helm["replicas"]); ok && replicas == 0 {
@@ -438,7 +477,7 @@ func (s *placementSnapshot) view() (map[string]any, error) {
 	gateways := map[string]*placementGateway{}
 	mountedBySlug := map[string]string{}
 	for _, root := range s.roots {
-		g := &placementGateway{root: root, runtime: runtimes[root.GatewayID]}
+		g := &placementGateway{root: root, runtime: runtimes[root.GatewayID], sleep: s.sleepStates[root.GatewayID]}
 		if g.runtime != nil && len(g.runtime.Heartbeat) > 0 {
 			g.heartbeat = g.runtime.Heartbeat
 		}
@@ -565,6 +604,9 @@ func (s *placementSnapshot) view() (map[string]any, error) {
 			v["gatewayClass"], v["desiredStatus"], v["status"] = g.class(), optionalText(g.desiredStatus()), status
 			v["imageTag"], v["openclawVersion"] = g.imageTag(), g.openclawVersion()
 			v["assignableAsDefault"] = g.class() == "shared" && g.desiredStatus() == "running" && status == "ready"
+			if g.sleep != nil {
+				v["sleep"] = sleepSummaryView(g.sleep)
+			}
 		}
 		gatewayViews = append(gatewayViews, v)
 	}

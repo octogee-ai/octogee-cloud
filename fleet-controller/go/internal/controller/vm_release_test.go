@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +31,18 @@ func (m *vmChartTransport) Request(_ context.Context, req kube.HTTPRequest) (*ku
 		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"data":{"token":"` + encoded + `","agent-store-dsn":"` + encoded + `","public-key":"` + encoded + `"}}`)}, nil
 	}
 	return nil, context.Canceled
+}
+
+type publishGateVM struct {
+	warmVM
+	publishErr error
+}
+
+func (v *publishGateVM) PublishGuestImage(ctx context.Context, expected compute.VmDescription, gateway, owner, image string) error {
+	if v.publishErr != nil {
+		return v.publishErr
+	}
+	return v.warmVM.PublishGuestImage(ctx, expected, gateway, owner, image)
 }
 
 func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
@@ -71,19 +84,28 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 	payload["openclawSourceSha"] = build
 	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 2, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
 	check(db.Gateways.PutVMRuntime(ctx, id, map[string]any{"gatewayId": id, "builderIdentity": map[string]any{"ownerUid": uid, "builderSlug": slug, "leaseId": "lease", "generation": 3}}))
-	vm := testVM{state: compute.VmDescription{ID: "123", Name: "name", Zone: "zone", InternalIP: "10.1.1.2", Status: "RUNNING", Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid}}}
+	staleImage := "legacy/octogee-gateway-builder@" + digest
+	desiredImage := "registry/octogee-gateway-builder@" + digest
+	vm := testVM{state: compute.VmDescription{ID: "123", Name: "name", Zone: "zone", InternalIP: "10.1.1.2", Status: "RUNNING", Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid, "gateway-image": staleImage}}}
+	guest := &publishGateVM{warmVM: warmVM{testVM: vm}}
 	check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": id, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": map[string]any{}, "lastError": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": 100}, "vm": map[string]any{"instanceName": "name", "zone": "zone", "instanceId": "123", "internalIp": "10.1.1.2", "status": "RUNNING", "startedAt": 10}, "vmInstance": map[string]any{"replicas": 1, "ownerUid": uid, "builderSlug": slug}}))
-	d := deploymentReconciler{store: db, k8s: kube.NewClient("fixture", &vmChartTransport{}), vm: &vm, chart: "../../../../charts/octogee-gateway", chartFP: strings.Repeat("1", 64), namespace: "fixture", now: func() time.Time { return time.UnixMilli(200) }, env: map[string]string{"GATEWAY_VALUES_FILE": values, "GATEWAY_VM_KUBERNETES_CA_PATH": ca, "GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2", "GATEWAY_COMPUTE_PROJECT_ID": "project", "GATEWAY_VM_SPEC_JSON": `{"desktop":"omarchy","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`}}
+	d := deploymentReconciler{store: db, k8s: kube.NewClient("fixture", &vmChartTransport{}), vm: guest, chart: "../../../../charts/octogee-gateway", chartFP: strings.Repeat("1", 64), namespace: "fixture", now: func() time.Time { return time.UnixMilli(200) }, env: map[string]string{"GATEWAY_VALUES_FILE": values, "GATEWAY_VM_KUBERNETES_CA_PATH": ca, "GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2", "GATEWAY_COMPUTE_PROJECT_ID": "project", "GATEWAY_VM_SPEC_JSON": `{"desktop":"omarchy","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`}}
 	root, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
-	check(d.convergeVMRelease(ctx, *root, &vm.state))
+	check(d.convergeVMRelease(ctx, *root, &guest.state))
 	bundle, revision, err := db.Gateways.GetVMRuntime(ctx, id)
 	check(err)
 	if bundle["imageTag"] != tag {
 		t.Fatal("bundle not published")
 	}
-	if err := d.convergeVMRelease(ctx, *root, &vm.state); err == nil {
+	if len(guest.events) != 0 || guest.state.Metadata["gateway-image"] != staleImage {
+		t.Fatalf("published guest image before verification: events=%v image=%q", guest.events, guest.state.Metadata["gateway-image"])
+	}
+	if err := d.convergeVMRelease(ctx, *root, &guest.state); err == nil {
 		t.Fatal("guest evidence missing")
+	}
+	if len(guest.events) != 0 || guest.state.Metadata["gateway-image"] != staleImage {
+		t.Fatalf("published guest image without vmImages: events=%v image=%q", guest.events, guest.state.Metadata["gateway-image"])
 	}
 	_, again, err := db.Gateways.GetVMRuntime(ctx, id)
 	check(err)
@@ -95,11 +117,39 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 	}
 	checks := []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": map[string]any{"instanceId": "123", "observedAt": 200, "containers": checks}, "openclawHealthyBuild": build}, nil))
-	if err := d.convergeVMRelease(ctx, *root, &vm.state); err == nil {
+	if err := d.convergeVMRelease(ctx, *root, &guest.state); err == nil {
 		t.Fatal("stale heartbeat accepted")
 	}
+	if len(guest.events) != 0 || guest.state.Metadata["gateway-image"] != staleImage {
+		t.Fatalf("published guest image with stale heartbeat: events=%v image=%q", guest.events, guest.state.Metadata["gateway-image"])
+	}
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": 200}}, nil))
-	check(d.convergeVMRelease(ctx, *root, &vm.state))
+	check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"state": "quiescing"}, nil))
+	if err := d.convergeVMRelease(ctx, *root, &guest.state); err == nil || len(guest.events) != 0 || guest.state.Metadata["gateway-image"] != staleImage {
+		t.Fatalf("published guest image without serving authority: err=%v events=%v image=%q", err, guest.events, guest.state.Metadata["gateway-image"])
+	}
+	check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"state": "serving"}, nil))
+	guest.publishErr = errors.New("metadata conflict")
+	if err := d.convergeVMRelease(ctx, *root, &guest.state); err == nil || !strings.Contains(err.Error(), "metadata conflict") {
+		t.Fatalf("expected publish error, got %v", err)
+	}
+	if afterErr, err := db.Gateways.GetRoot(ctx, id); err != nil || afterErr.LiveRelease == nil || *afterErr.LiveRelease != 1 {
+		t.Fatalf("advanced liveRelease despite publish failure: err=%v live=%v", err, afterErr)
+	}
+	guest.publishErr = nil
+	check(d.convergeVMRelease(ctx, *root, &guest.state))
+	if strings.Join(guest.events, ",") != "publish" || guest.state.Metadata["gateway-image"] != desiredImage {
+		t.Fatalf("serving rollout did not publish updated gateway-image: events=%v image=%q", guest.events, guest.state.Metadata["gateway-image"])
+	}
+	if beforeAdvance, err := db.Gateways.GetRoot(ctx, id); err != nil || beforeAdvance.LiveRelease == nil || *beforeAdvance.LiveRelease != 1 {
+		t.Fatalf("advanced liveRelease before observing published gateway-image: err=%v live=%v", err, beforeAdvance)
+	}
+	check(d.convergeVMRelease(ctx, *root, &guest.state))
+	if strings.Join(guest.events, ",") != "publish" {
+		t.Fatalf("re-published matching gateway-image: events=%v", guest.events)
+	}
+	vm = guest.testVM
+	d.vm = &vm
 	after, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
 	rt, err := db.FleetRegistry.Get(ctx, id)
