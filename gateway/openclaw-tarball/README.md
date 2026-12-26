@@ -352,6 +352,75 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 25 refresh
+
+The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261225)
+ends at `da1ebf2d7439ccc65f6f126f16ecf3bffa02a922` on frozen OpenClaw 2026.12.20
+[`7fc51d68d26b0dc1357faa8d99949e693ed1d574`](https://github.com/openclaw/openclaw/commit/7fc51d68d26b0dc1357faa8d99949e693ed1d574),
+427 commits past December 24’s `707830512fc2` base.
+[Tip CI](https://github.com/openclaw/openclaw/actions/runs/51872062024) passed;
+[tip full CI](https://github.com/openclaw/openclaw/actions/runs/51872240450)
+passed 152 jobs, skipped 16, and failed 2 (`checks-node-compact-large-11` and
+`openclaw/ci-gate`). The latest green main CI run is
+[51871608219](https://github.com/openclaw/openclaw/actions/runs/51871608219)
+at `83713cc3ecc6`.
+
+`git range-diff` against `707830512fc2..2279b4b67b21` paired all 25 functional
+commits plus regenerated baselines in `da1ebf2d7439`. Upstream merged
+[#167431](https://github.com/openclaw/openclaw/pull/167431)
+(`e61971a517ff8d8e90508139393f9862e53efedd`, scoped channel-account removal
+hot-reload), so we adopted upstream’s implementation across
+`config-reload-plan`, `server-channels`, `server-channel-account-lifetime`,
+`server-reload-channel-restart`, `server-reload-handlers`, and docs while
+retaining supersession settlement and strict stop.
+
+- [#226726](https://github.com/openclaw/openclaw/pull/226726) (closed fork-only)
+  matches `5b1d27e328a55b0ca891c0b76dce7faa7b4a21cb` and remains needed.
+- [#226727](https://github.com/openclaw/openclaw/pull/226727) (open) matches
+  `8ccbed3132647c6c2b4f6f1de0400505ecdad07d`.
+
+All 11 SQLite catalog files matched byte-for-byte on Node `v24.22.2`
+(SQLite `3.53.4`) and Node `v26.12.1` (SQLite `3.54.0`). Under Node `v24.22.2`
+(`pnpm@12.15.0`):
+
+- `ci/gateway-refresh.mjs build` passed: `pnpm build package` matched clean
+  HEAD `da1ebf2d7439ccc65f6f126f16ecf3bffa02a922` in `dist/build-info.json`,
+  and isolated `server-reload-hot.superseded-tail.test.ts` passed 17/17.
+- `pnpm tsgo:prod` (`core`, `ui`, `extensions`), `config:channels:check`,
+  `config:schema:check`, `config:docs:check`, regenerated
+  `worker-access-inventory.md` (`860` files, `3053` call expressions), and
+  focused regression tests (`memory-core` 64/64, `config-reload-plan`,
+  `server-reload-channel-restart`, `state-migrations.media-persistence-targets`)
+  passed across 3 Vitest shards.
+- Root and Mattermost packers passed all three SDK contracts, broker runtime
+  contract, bundled channel entry smoke, and
+  `scripts/check-openclaw-package-tarball.mjs`. Only `version` (`2026.12.20`),
+  `sourceSha`, and `package.json` digest in `provenance.json` changed in
+  `gateway/openclaw-plugin-types/`. Go Browser/Tool route tests passed (`0.447s`).
+- [Linux x64 Bun 1.5 AOT](https://github.com/octogee-ai/octogee-cloud/actions/runs/51877422749)
+  succeeded in 36m36s with `apply_carry_patches=true`.
+
+All three write-once archives and their
+[mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-da1ebf2d7439-20261225)
+passed generation-specific and SHA-256 readback verification.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-b5573d7d.tgz` | `1798252011291362` | `b5573d7dd4830a540e334942c70fc1de7fedbb157d91c8a2961e11461a2e6452` |
+| `openclaw-mattermost-591c4733.tgz` | `1798251623032999` | `591c47338b2fc3ebc1b98fd07e48560fc3ede0d826e721bcb429b693d111f4f2` |
+| `openclaw-aot-7a1b911d.tgz` | `1798251969423207` | `7a1b911d3ec87989362c8bc2f93e1ab5d299e46c5a31f5a5dc0e02b5d703a836` |
+
+The 2026-12-26 OpenRouter snapshot synchronized 300 models across TypeScript
+and all three Go mirrors (`prebootconfig` and `llm-broker` catalog tests
+passed). The 13 existing direct model candidates remain deferred
+(`claude-opus-5-6`, `claude-fable-5`, `claude-sonnet-5-6`, `claude-mythos-5`,
+`gpt-6.2-cyber`, `gpt-5.5`, `gpt-5.5-pro`, `gpt-5.4`, `gpt-5.4-pro`,
+`gpt-5.4-nano`, `gpt-4.1`, `gemini-helium`, `gemini-4-argon`).
+
+- [Installer (pre-publish)](https://console.cloud.google.com/cloud-build/builds;region=us-central1/d9566189-7d22-4de4-ae0d-4f63df4d08e7?project=octogee) and [Installer (from-pin)](https://console.cloud.google.com/cloud-build/builds;region=us-central1/0ebfab88-9f02-4228-a3ef-97e3fff9f500?project=octogee): `SUCCESS` (first attempt).
+- [PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/4cbd8113-563e-44ef-85dd-96c3220c167e?project=octogee): `SUCCESS` (first attempt) from `openclaw-fork-ff0f8c62.tgz#1794261747834210` (`e9c9cd30ff6d`), 5 passed / 1 skipped. Both catalogs updated (`definitionsUnchanged=false`, committed and rebuilt): agent catalog generation `1798253532384551` (16 routines / 20 triggers / 339 expressions) and Builder state catalog generation `1798253532459286` (0 routines / 0 triggers / 864 expressions).
+- Images qualification run: recorded on the Cloud PR.
+
 ### December 24 refresh
 
 The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261224)
