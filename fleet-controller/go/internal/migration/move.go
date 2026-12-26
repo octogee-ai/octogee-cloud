@@ -89,7 +89,7 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
 	if err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(s.first, m.first) || !reflect.DeepEqual(s.warm, m.warm) || !reflect.DeepEqual(s.retirement, m.retirement) || !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || s.Source.Revision != m.MoveState.Source.Revision || s.Target.Revision != m.MoveState.Target.Revision || !reflect.DeepEqual(s.Transfer, m.Transfer) {
+	if !reflect.DeepEqual(s.first, m.first) || !reflect.DeepEqual(s.warm, m.warm) || !reflect.DeepEqual(s.retirement, m.retirement) || !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || !SameGateway(s.Source, m.MoveState.Source) || !SameGateway(s.Target, m.MoveState.Target) || !reflect.DeepEqual(s.Transfer, m.Transfer) {
 		return errors.New("migration state changed")
 	}
 	if m.Request.Diskless {
