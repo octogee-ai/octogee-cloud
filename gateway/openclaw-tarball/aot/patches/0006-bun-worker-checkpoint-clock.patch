@@ -1,42 +1,98 @@
+diff --git a/src/entry.ts b/src/entry.ts
+index 3745e5a670213760bab9030a5c68d47f2a9ef9f5..4e2a4d9ca08ace8a168adc28f41cb51031e95c67 100644
+--- a/src/entry.ts
++++ b/src/entry.ts
+@@ -1,4 +1,6 @@
+ #!/usr/bin/env node
++// Select the worker clock before loading code that can create a worker.
++import "./infra/process-clock.js";
+ import process from "node:process";
+ import { fileURLToPath } from "node:url";
+ import { format } from "node:util";
 diff --git a/src/infra/process-clock-fallback.bun.test-support.ts b/src/infra/process-clock-fallback.bun.test-support.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..31e69e8f51c4510d5eb9e25fe092004e232314b4
+index 0000000000000000000000000000000000000000..5d7bcbe96112944b3333d728a23fb52a03e4f5fa
 --- /dev/null
 +++ b/src/infra/process-clock-fallback.bun.test-support.ts
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,83 @@
 +import assert from "node:assert/strict";
 +import { once } from "node:events";
 +import { createRequire } from "node:module";
-+import { isMainThread, parentPort, Worker } from "node:worker_threads";
++import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 +
 +const wall = 10_000;
 +Date.now = () => wall;
-+if (isMainThread) {
-+  const ffi = createRequire(import.meta.url)("bun:ffi") as {
-+    dlopen: (...args: unknown[]) => unknown;
-+  };
-+  const original = ffi.dlopen;
-+  let attempts = 0;
++const expected = BigInt(wall) * 1_000_000n;
++const linux = process.platform === "linux" && process.arch === "x64";
++
++function disableNativeClock() {
++  if (!linux) {
++    return () => {};
++  }
 +  try {
++    const ffi = createRequire(import.meta.url)("bun:ffi") as {
++      dlopen: (...args: unknown[]) => unknown;
++    };
++    const original = ffi.dlopen;
 +    ffi.dlopen = () => {
-+      attempts++;
 +      throw new Error("simulated unavailable libc.so.6");
 +    };
-+    const clock = await import("./process-clock.js");
-+    const start = clock.readLocalElapsedNs();
-+    assert.equal(clock.readProcessClockNs(), BigInt(wall) * 1_000_000n);
-+    assert.ok(clock.readLocalElapsedNs() >= start);
-+    assert.equal(attempts, 1);
-+  } finally {
-+    ffi.dlopen = original;
++    return () => {
++      ffi.dlopen = original;
++    };
++  } catch {
++    // Bun installations without bun:ffi already exercise the unsupported path.
++    return () => {};
 +  }
-+  // This worker can load libc. It must still inherit the owner's fallback.
-+  const worker = new Worker(new URL(import.meta.url));
++}
++
++if (isMainThread) {
++  const early = new Worker(new URL(import.meta.url), { workerData: "early" });
 +  try {
-+    const [value] = await once(worker, "message");
-+    assert.equal(value, BigInt(wall) * 1_000_000n);
++    await once(early, "message");
++    const restore = disableNativeClock();
++    const clock = await import("./process-clock.js").finally(restore);
++    const start = clock.readLocalElapsedNs();
++    const shared = !clock.usesWallClockFallback();
++    if (!shared) {
++      assert.equal(clock.readProcessClockNs(), expected);
++    }
++    assert.ok(clock.readLocalElapsedNs() >= start);
++    const reply = once(early, "message");
++    early.postMessage("go", []);
++    const [outcome] = await reply;
++    assert.equal(outcome, linux && !shared ? "refused" : "available");
++    // This child can load libc again. It must still use the owner's epoch.
++    const worker = new Worker(new URL(import.meta.url));
++    try {
++      const [value] = await once(worker, "message");
++      if (!shared) {
++        assert.equal(value, expected);
++      } else {
++        assert.ok(value <= clock.readProcessClockNs());
++      }
++    } finally {
++      await worker.terminate();
++    }
 +  } finally {
-+    await worker.terminate();
++    await early.terminate();
++  }
++} else if (workerData === "early") {
++  const go = once(parentPort!, "message");
++  parentPort!.postMessage("ready", []);
++  await go;
++  const clock = await import("./process-clock.js");
++  assert.ok(clock.readLocalElapsedNs() > 0n);
++  if (linux && clock.usesWallClockFallback()) {
++    throw new Error("Uninitialized worker selected its own wall clock");
++  }
++  try {
++    clock.readProcessClockNs();
++    parentPort!.postMessage("available", []);
++  } catch (error) {
++    assert.match(String(error), /did not inherit/);
++    assert.throws(clock.readProcessTimeMs, /did not inherit/);
++    parentPort!.postMessage("refused", []);
 +  }
 +} else {
 +  const clock = await import("./process-clock.js");
@@ -44,10 +100,10 @@ index 0000000000000000000000000000000000000000..31e69e8f51c4510d5eb9e25fe092004e
 +}
 diff --git a/src/infra/process-clock-order.bun.test-support.ts b/src/infra/process-clock-order.bun.test-support.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..bab255a03c9c6da66d415081a7bf47dff805afb8
+index 0000000000000000000000000000000000000000..4e72659fbad982af7f1ee7adde6493dafb4f5085
 --- /dev/null
 +++ b/src/infra/process-clock-order.bun.test-support.ts
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,64 @@
 +import assert from "node:assert/strict";
 +import { once } from "node:events";
 +import { setTimeout as sleep } from "node:timers/promises";
@@ -57,7 +113,7 @@ index 0000000000000000000000000000000000000000..bab255a03c9c6da66d415081a7bf47df
 +// Keep timers and the actual monotonic clocks running.
 +let wallMs = 10_000;
 +Date.now = () => wallMs;
-+const { readProcessClockNs, readProcessTimeMs, readLocalElapsedNs } =
++const { usesWallClockFallback, readProcessClockNs, readProcessTimeMs, readLocalElapsedNs } =
 +  await import("./process-clock.js");
 +
 +function sample() {
@@ -65,7 +121,7 @@ index 0000000000000000000000000000000000000000..bab255a03c9c6da66d415081a7bf47df
 +}
 +
 +if (isMainThread) {
-+  if (process.platform === "linux" && process.arch === "x64") {
++  if (!usesWallClockFallback()) {
 +    const workers = [0, 1].map(
 +      () => new Worker(new URL(import.meta.url), { execArgv: process.execArgv }),
 +    );
@@ -97,6 +153,9 @@ index 0000000000000000000000000000000000000000..bab255a03c9c6da66d415081a7bf47df
 +    }
 +  }
 +
++  if (usesWallClockFallback()) {
++    assert.equal(readProcessClockNs() / 1_000_000n, BigInt(wallMs));
++  }
 +  const deadline = readLocalElapsedNs() + 5_000_000n;
 +  wallMs -= 5_000;
 +  await sleep(25);
@@ -110,10 +169,10 @@ index 0000000000000000000000000000000000000000..bab255a03c9c6da66d415081a7bf47df
 +  port.postMessage("ready");
 +}
 diff --git a/src/infra/process-clock.bun.test.ts b/src/infra/process-clock.bun.test.ts
-index e9da3391ee7421c1d511a577447c4ba388b409c9..6a8760d1903b2557bdbf08f8e381aa301fe522f8 100644
+index e9da3391ee7421c1d511a577447c4ba388b409c9..d2b1489d4c20c1de22bd11c29ec65f6046a2ffda 100644
 --- a/src/infra/process-clock.bun.test.ts
 +++ b/src/infra/process-clock.bun.test.ts
-@@ -7,6 +7,10 @@ const temp = useAutoCleanupTempDirTracker(afterEach);
+@@ -7,6 +7,14 @@ const temp = useAutoCleanupTempDirTracker(afterEach);
  
  it.runIf(process.env.OPENCLAW_TEST_BUN_LAUNCHER === "1").each([
    ["gives every Bun thread the same process clock", "./process-clock.bun.test-support.ts"],
@@ -121,21 +180,28 @@ index e9da3391ee7421c1d511a577447c4ba388b409c9..6a8760d1903b2557bdbf08f8e381aa30
 +    "orders interleaved Linux checkpoints and expires local grants during rollback",
 +    "./process-clock-order.bun.test-support.ts",
 +  ],
++  [
++    "keeps fallback clocks consistent and refuses uninitialized workers",
++    "./process-clock-fallback.bun.test-support.ts",
++  ],
    [
      "expires cross-store writes after delayed Bun worker startup without losing settlement",
      "./sqlite-source-fence.bun.test-support.ts",
 diff --git a/src/infra/process-clock.ts b/src/infra/process-clock.ts
-index 6c51b36addd82b96183f158ef31b471f646a98c7..72ff47bee65a56dfdc45c6f6051b9f1f05214cd9 100644
+index 6c51b36addd82b96183f158ef31b471f646a98c7..dabc6affb9c18efabdc1c139a16e3f05dc693938 100644
 --- a/src/infra/process-clock.ts
 +++ b/src/infra/process-clock.ts
-@@ -1,3 +1,6 @@
+@@ -1,5 +1,8 @@
 +import { createRequire } from "node:module";
-+import { getEnvironmentData, setEnvironmentData } from "node:worker_threads";
++import { getEnvironmentData, isMainThread, setEnvironmentData } from "node:worker_threads";
 +
  // Stock Bun (including 1.4.4) restarts hrtime and performance.now in each worker.
- // Only the verified fork in scripts/lib/openclaw-bun.json can use native clocks on Bun.
+-// Only the verified fork in scripts/lib/openclaw-bun.json can use native clocks on Bun.
++// Only the verified fork in scripts/lib/openclaw-bun.json shares Bun hrtime across threads.
  function hasSharedBunClock(runtime: unknown): boolean {
-@@ -15,13 +18,80 @@ function hasSharedBunClock(runtime: unknown): boolean {
+   if (typeof runtime !== "object" || runtime === null || !("Bun" in runtime)) {
+     return false;
+@@ -15,13 +18,91 @@ function hasSharedBunClock(runtime: unknown): boolean {
  
  const threadsShareHostClock = !process.versions.bun || hasSharedBunClock(globalThis);
  const hostClock = process.hrtime;
@@ -173,6 +239,13 @@ index 6c51b36addd82b96183f158ef31b471f646a98c7..72ff47bee65a56dfdc45c6f6051b9f1f
 +  }
 +  const key = "openclaw.clock.linux-monotonic.v1";
 +  const inherited = getEnvironmentData(key);
++  if (!isMainThread && typeof inherited !== "boolean") {
++    // Environment data is copied at worker construction. A worker started
++    // before selection cannot safely infer the owner's epoch from its own FFI.
++    return () => {
++      throw new Error("Worker did not inherit a process clock");
++    };
++  }
 +  if (inherited === false) {
 +    return undefined;
 +  }
@@ -196,6 +269,10 @@ index 6c51b36addd82b96183f158ef31b471f646a98c7..72ff47bee65a56dfdc45c6f6051b9f1f
 +
 +const readLinuxNs = selectLinuxClock();
 +
++export function usesWallClockFallback(): boolean {
++  return !threadsShareHostClock && readLinuxNs === undefined;
++}
++
 +// Preserve the upstream fallback on other Bun targets.
  const readWallMs = Date.now;
  let wallMs = 0;
@@ -217,7 +294,7 @@ index 6c51b36addd82b96183f158ef31b471f646a98c7..72ff47bee65a56dfdc45c6f6051b9f1f
    }
    const now = readWallMs();
    tick = now === wallMs ? tick + 1n : 0n;
-@@ -33,6 +103,9 @@ const MAX_CLOCK_DRIFT_MS = 2;
+@@ -33,6 +114,9 @@ const MAX_CLOCK_DRIFT_MS = 2;
  let offsetMs = 0;
  
  export function readProcessTimeMs(): number {
