@@ -171,6 +171,7 @@ describe("OpenClaw AOT carry patches and verifier CLI", () => {
       "0007-release-transcript-planner-admission-turn.patch",
       "0008-log-schema-admission-invalidation.patch",
       "0009-retry-transcript-projection-recovery.patch",
+      "0010-confirm-mattermost-socket-after-wake.patch",
     ]);
     const patch4 = readFileSync(join(defaultPatchesDir, "0004-node-host-launcher-standalone-entry.patch"), "utf8");
     expect(patch4).toContain("import { isStandaloneRuntimeExecutable, resolveOpenClawCliInvocation } from \"./cli-invocation.mjs\";");

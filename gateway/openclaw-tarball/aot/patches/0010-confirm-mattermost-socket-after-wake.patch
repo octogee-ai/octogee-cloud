@@ -1,0 +1,376 @@
+diff --git a/extensions/mattermost/src/channel-actions-setup-status.contract.test.ts b/extensions/mattermost/src/channel-actions-setup-status.contract.test.ts
+index f082c4190c4..4fb5ec080b5 100644
+--- a/extensions/mattermost/src/channel-actions-setup-status.contract.test.ts
++++ b/extensions/mattermost/src/channel-actions-setup-status.contract.test.ts
+@@ -50,7 +50,12 @@ installChannelStatusContractSuite({
+     {
+       name: "configured account preserves connectivity details in the snapshot",
+       cfg: configuredAccount(),
+-      runtime: { accountId: "default", connected: true, lastConnectedAt: 1234 },
++      runtime: {
++        accountId: "default",
++        connected: true,
++        lastConnectedAt: 1234,
++        lastTransportActivityAt: 2345,
++      },
+       probe: { ok: true },
+       assertSnapshot: (snapshot) => {
+         expect(snapshot).toMatchObject({
+@@ -58,6 +63,8 @@ installChannelStatusContractSuite({
+           enabled: true,
+           configured: true,
+           connected: true,
++          lastConnectedAt: 1234,
++          lastTransportActivityAt: 2345,
+           baseUrl: "https://chat.example.com",
+         });
+       },
+diff --git a/extensions/mattermost/src/mattermost/monitor-websocket.test.ts b/extensions/mattermost/src/mattermost/monitor-websocket.test.ts
+index a5e409284bb..bb766de372e 100644
+--- a/extensions/mattermost/src/mattermost/monitor-websocket.test.ts
++++ b/extensions/mattermost/src/mattermost/monitor-websocket.test.ts
+@@ -34,7 +34,7 @@ class FakeWebSocket extends EventEmitter {
+   ping(): void {
+     this.pingCalls++;
+   }
+-  send(): void {}
++  send = vi.fn<(raw: string) => void>();
+   close(): void {
+     this.closeCalls++;
+   }
+@@ -61,11 +61,12 @@ function createConnection(
+   if (socket) {
+     createWebSocket.mockReturnValue(socket);
+   }
++  let sequence = 1;
+   return createMattermostConnectOnce({
+     wsUrl: "wss://example.invalid/api/v4/websocket",
+     botToken: "token",
+     runtime: testRuntime(),
+-    nextSeq: () => 1,
++    nextSeq: () => sequence++,
+     onPosted: async () => {},
+     onReaction: async () => {},
+     getBotUpdateAt: async () => 0,
+@@ -150,6 +151,7 @@ beforeEach(() => {
+   vi.useRealTimers();
+ });
+ afterEach(() => {
++  vi.unstubAllEnvs();
+   vi.restoreAllMocks();
+   vi.useRealTimers();
+ });
+@@ -286,6 +288,132 @@ it("hands posted envelopes to ingress raw without duplicate decoding", async ()
+   expect(decode.mock.calls.length).toBeLessThanOrEqual(1);
+ });
+ 
++it("publishes only timely authenticated GCE ping send times and retires them on abort", async () => {
++  vi.stubEnv("GATEWAY_RUNTIME_KIND", "gce-vm");
++  const statusSink = vi.fn();
++  const abort = new AbortController();
++  const { socket, connected } = startTimedMonitor({ statusSink, abortSignal: abort.signal }, false);
++  const authSentAt = Date.now();
++  expect(statusSink).toHaveBeenLastCalledWith(
++    expect.objectContaining({ lastTransportActivityAt: null }),
++  );
++  await vi.advanceTimersByTimeAsync(2500);
++  socket.emit("message", authOkFrame(1));
++  expect(statusSink).toHaveBeenLastCalledWith(
++    expect.objectContaining({ lastConnectedAt: authSentAt }),
++  );
++  statusSink.mockClear();
++  await vi.advanceTimersByTimeAsync(27500);
++  const sentAt = Date.now();
++  expect(socket.send).toHaveBeenLastCalledWith(JSON.stringify({ action: "ping", seq: 2 }));
++  socket.emit("pong", Buffer.alloc(0));
++  const reply = (seq: number) =>
++    encodeFrame({ status: "OK", seq_reply: seq, data: { text: "pong" } });
++  socket.emit("message", authOkFrame(1));
++  socket.emit("message", reply(9));
++  socket.emit("message", encodeFrame({ event: "typing" }));
++  expect(statusSink).not.toHaveBeenCalled();
++  await vi.advanceTimersByTimeAsync(1750);
++  socket.emit("message", reply(2));
++  socket.emit("message", reply(2));
++  expect(statusSink).toHaveBeenCalledExactlyOnceWith({ lastTransportActivityAt: sentAt });
++  await vi.advanceTimersByTimeAsync(28250);
++  socket.emit("pong", Buffer.alloc(0));
++  await vi.advanceTimersByTimeAsync(10000);
++  expect(statusSink).toHaveBeenLastCalledWith({ lastTransportActivityAt: null });
++  statusSink.mockClear();
++  socket.emit("message", reply(3));
++  expect(statusSink).not.toHaveBeenCalled();
++  await vi.advanceTimersByTimeAsync(20000);
++  abort.abort();
++  socket.emit("message", reply(4));
++  expect(statusSink).toHaveBeenLastCalledWith(
++    expect.objectContaining({ lastTransportActivityAt: null }),
++  );
++  await closeConnection(socket, connected);
++  expect(statusSink).toHaveBeenLastCalledWith(
++    expect.objectContaining({ connected: false, lastTransportActivityAt: null }),
++  );
++});
++
++it("refuses stale or invalid session replies even before timeout callbacks run", async () => {
++  vi.stubEnv("GATEWAY_RUNTIME_KIND", "gce-vm");
++  const statusSink = vi.fn();
++  const { socket, connected } = startTimedMonitor({ statusSink });
++  for (const [i, status, text, age] of [
++    [2, "OK", "pong", 10001],
++    [3, "FAIL", "pong", 1],
++    [4, "OK", "other", 1],
++  ] as const) {
++    await vi.advanceTimersByTimeAsync(30000);
++    socket.emit("pong", Buffer.alloc(0));
++    expect(socket.send).toHaveBeenLastCalledWith(JSON.stringify({ action: "ping", seq: i }));
++    vi.setSystemTime(Date.now() + age);
++    statusSink.mockClear();
++    socket.emit("message", encodeFrame({ status, seq_reply: i, data: { text } }));
++    expect(statusSink).toHaveBeenCalledExactlyOnceWith({ lastTransportActivityAt: null });
++  }
++  expect(socket.terminateCalls).toBe(0);
++  await closeConnection(socket, connected);
++});
++
++it("confirms the authenticated Mattermost session on the same live GCE socket", async () => {
++  vi.stubEnv("GATEWAY_RUNTIME_KIND", "gce-vm");
++  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
++  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
++  await once(server, "listening");
++  const addr = server.address();
++  if (!addr || typeof addr === "string") {
++    throw new Error("missing websocket port");
++  }
++  const ready = Promise.withResolvers<void>();
++  const proof = Promise.withResolvers<number>();
++  const received = Promise.withResolvers<string>();
++  const peer = once(server, "connection");
++  const connected = createConnection(undefined, {
++    wsUrl: `ws://127.0.0.1:${addr.port}/api/v4/websocket`,
++    statusSink: (patch) => {
++      if (patch.lifecycle === "ready") {
++        ready.resolve();
++      }
++      if (typeof patch.lastTransportActivityAt === "number") {
++        proof.resolve(patch.lastTransportActivityAt);
++      }
++    },
++  })();
++  try {
++    const [ws] = await peer;
++    const [auth] = await once(ws, "message");
++    expect(JSON.parse(auth.toString())).toMatchObject({
++      action: "authentication_challenge",
++      seq: 1,
++    });
++    ws.send(authOkFrame(1));
++    await ready.promise;
++    ws.once("message", (raw: Buffer) => received.resolve(raw.toString()));
++    await vi.advanceTimersByTimeAsync(30000);
++    const sentAt = Date.now();
++    expect(JSON.parse(await received.promise)).toEqual({ action: "ping", seq: 2 });
++    await vi.advanceTimersByTimeAsync(300);
++    ws.send(
++      JSON.stringify({
++        status: "OK",
++        seq_reply: 2,
++        data: { text: "pong", server_time: Date.now() },
++      }),
++    );
++    expect(await proof.promise).toBe(sentAt);
++    ws.close();
++    await connected;
++  } finally {
++    for (const socket of server.clients) {
++      socket.terminate();
++    }
++    server.close();
++    await once(server, "close");
++  }
++});
++
+ it("terminates silent websocket drops when Mattermost misses pong timeout", async () => {
+   let pollCount = 0;
+   const { socket, runtime, connected } = startTimedMonitor({
+@@ -300,6 +428,7 @@ it("terminates silent websocket drops when Mattermost misses pong timeout", asyn
+ 
+   await vi.advanceTimersByTimeAsync(30_000);
+   expect(socket).toMatchObject({ pingCalls: 1, terminateCalls: 0 });
++  expect(socket.send).toHaveBeenCalledTimes(1);
+ 
+   await vi.advanceTimersByTimeAsync(10_000);
+   expect(socket.terminateCalls).toBe(1);
+diff --git a/extensions/mattermost/src/mattermost/monitor-websocket.ts b/extensions/mattermost/src/mattermost/monitor-websocket.ts
+index bf1cb1b0432..3ab2794438d 100644
+--- a/extensions/mattermost/src/mattermost/monitor-websocket.ts
++++ b/extensions/mattermost/src/mattermost/monitor-websocket.ts
+@@ -32,6 +32,7 @@ const MattermostEventPayloadSchema = z.object({
+   seq_reply: z.number().optional(),
+   data: z
+     .object({
++      text: z.unknown().optional(),
+       post: z.unknown().optional(),
+       reaction: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),
+       // Membership events name the affected user here; `remover_id` is the actor on removal.
+@@ -101,8 +102,9 @@ export function createMattermostConnectOnce(
+       handshakeTimeout: MATTERMOST_WEBSOCKET_HANDSHAKE_TIMEOUT_MS,
+       ...(agent ? { agent } : {}),
+     });
+-    const onAbort = () => ws.terminate();
+-    opts.abortSignal?.addEventListener("abort", onAbort, { once: true });
++    const confirmSession = process.env.GATEWAY_RUNTIME_KIND === "gce-vm";
++    const resetActivity = confirmSession ? { lastTransportActivityAt: null } : {};
++    let onAbort: (() => void) | undefined;
+ 
+     try {
+       return await new Promise<void>((resolve, reject) => {
+@@ -114,16 +116,30 @@ export function createMattermostConnectOnce(
+         let protocolPongTimer: ReturnType<typeof setTimeout> | undefined;
+         let initialUpdateAt: number | undefined;
+         let authenticationSeq: number | undefined;
++        let authenticationSentAt = 0;
++        let pendingPing: { seq: number; sentAt: number } | undefined;
++        let sessionTimer: ReturnType<typeof setTimeout> | undefined;
+         let authTimer: ReturnType<typeof setTimeout> | undefined;
+ 
+         const stopHealthChecks = () => {
+           stopped = true;
+           clearTimeout(healthCheckTimer);
+           clearTimeout(authTimer);
++          pendingPing = undefined;
++          clearTimeout(sessionTimer);
+           clearTimeout(protocolPingTimer);
+           clearTimeout(protocolPongTimer);
+         };
+ 
++        onAbort = () => {
++          stopHealthChecks();
++          if (confirmSession) {
++            opts.statusSink?.({ connected: false, ...resetActivity });
++          }
++          ws.terminate();
++        };
++        opts.abortSignal?.addEventListener("abort", onAbort, { once: true });
++
+         const sendProtocolPing = () => {
+           if (stopped) {
+             return;
+@@ -137,6 +153,15 @@ export function createMattermostConnectOnce(
+           }, MATTERMOST_WEBSOCKET_PONG_TIMEOUT_MS);
+           try {
+             ws.ping();
++            if (confirmSession && authenticated && !pendingPing) {
++              const seq = opts.nextSeq();
++              pendingPing = { seq, sentAt: Date.now() };
++              sessionTimer = setTimeout(() => {
++                pendingPing = undefined;
++                opts.statusSink?.(resetActivity);
++              }, MATTERMOST_WEBSOCKET_PONG_TIMEOUT_MS);
++              ws.send(JSON.stringify({ action: "ping", seq }));
++            }
+           } catch (err) {
+             opts.runtime.error?.(`mattermost websocket ping failed: ${String(err)}`);
+             stopHealthChecks();
+@@ -199,6 +224,9 @@ export function createMattermostConnectOnce(
+         };
+ 
+         ws.on("open", () => {
++          if (stopped) {
++            return;
++          }
+           opened = true;
+           captureEvent({
+             direction: "local",
+@@ -207,6 +235,7 @@ export function createMattermostConnectOnce(
+           opts.statusSink?.({
+             connected: true,
+             lifecycle: "starting",
++            ...resetActivity,
+           });
+           authenticationSeq = opts.nextSeq();
+           const authPayload = JSON.stringify({
+@@ -220,6 +249,7 @@ export function createMattermostConnectOnce(
+             payload: authPayload,
+             meta: { eventType: "authentication_challenge" },
+           });
++          authenticationSentAt = Date.now();
+           ws.send(authPayload);
+           authTimer = setTimeout(() => {
+             authTimer = undefined;
+@@ -250,11 +280,38 @@ export function createMattermostConnectOnce(
+             return;
+           }
+ 
+-          if (payload.status === "OK" && payload.seq_reply === authenticationSeq) {
++          if (stopped || opts.abortSignal?.aborted) {
++            return;
++          }
++          if (
++            !authenticated &&
++            authenticationSeq !== undefined &&
++            payload.status === "OK" &&
++            payload.event === undefined &&
++            payload.seq_reply === authenticationSeq
++          ) {
+             authenticated = true;
+             clearTimeout(authTimer);
+             authTimer = undefined;
+-            opts.statusSink?.(channelReadyPatch());
++            opts.statusSink?.(
++              confirmSession
++                ? channelReadyPatch({ lastConnectedAt: authenticationSentAt })
++                : channelReadyPatch(),
++            );
++            return;
++          }
++
++          if (pendingPing && payload.event === undefined && payload.seq_reply === pendingPing.seq) {
++            const { sentAt } = pendingPing;
++            pendingPing = undefined;
++            clearTimeout(sessionTimer);
++            const age = Date.now() - sentAt;
++            const live =
++              payload.status === "OK" &&
++              payload.data?.text === "pong" &&
++              age >= 0 &&
++              age < MATTERMOST_WEBSOCKET_PONG_TIMEOUT_MS;
++            opts.statusSink?.({ lastTransportActivityAt: live ? sentAt : null });
+             return;
+           }
+ 
+@@ -310,6 +367,7 @@ export function createMattermostConnectOnce(
+           opts.statusSink?.({
+             connected: false,
+             lifecycle: "recovering",
++            ...resetActivity,
+             lastDisconnect: {
+               at: Date.now(),
+               status: code,
+@@ -337,6 +395,7 @@ export function createMattermostConnectOnce(
+         });
+ 
+         ws.on("error", (err) => {
++          stopHealthChecks();
+           captureEvent({
+             direction: "local",
+             kind: "error",
+@@ -346,6 +405,7 @@ export function createMattermostConnectOnce(
+           opts.statusSink?.({
+             connected: false,
+             lifecycle: "recovering",
++            ...resetActivity,
+             lastError: String(err),
+           });
+           try {
+@@ -354,7 +414,9 @@ export function createMattermostConnectOnce(
+         });
+       });
+     } finally {
+-      opts.abortSignal?.removeEventListener("abort", onAbort);
++      if (onAbort) {
++        opts.abortSignal?.removeEventListener("abort", onAbort);
++      }
+     }
+   };
+ }
