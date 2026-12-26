@@ -178,7 +178,7 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 		defer meter.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		if err := meter.receive(ctx, path, uid, make(chan struct{}, 1)); err != errInvalid || len(meter.pending) != 0 {
+		if err := meter.receive(ctx, path, uid, make(chan struct{}, 1), linuxClock); err != errInvalid || len(meter.pending) != 0 {
 			t.Fatalf("reserved peer accepted by meter: %v", err)
 		}
 		return
@@ -195,12 +195,17 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 			t.Fatal("did not reject gateway identity", err)
 		}
 	})
-	for _, kind := range []string{"uid", "path", "boot", "drift", "allocation", "worker", "gap", "future", "valid"} {
+	for _, kind := range []string{"uid", "path", "boot", "drift", "allocation", "worker", "gap", "future", "unstable", "valid"} {
 		t.Run(kind, func(t *testing.T) {
 			row := e
 			expected := uid
+			clock := linuxClock
+			reject := errInvalid
 			ln, path := sourceSocket(t)
 			switch kind {
+			case "unstable":
+				clock = func() (clockReading, error) { return clockReading{1, 1, 100}, nil }
+				reject = ErrClockUnstable
 			case "uid":
 				expected++
 			case "path":
@@ -230,7 +235,7 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- meter.receive(ctx, path, expected, make(chan struct{}, 1)) }()
+			go func() { done <- meter.receive(ctx, path, expected, make(chan struct{}, 1), clock) }()
 			if kind == "path" || kind == "uid" {
 				if err := <-done; err != errInvalid {
 					t.Fatal("unsafe endpoint", err)
@@ -268,7 +273,7 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 				if n != 0 || err != io.EOF {
 					t.Fatal("expected rejection without receipt", n, err)
 				}
-				if err := <-done; err != errInvalid {
+				if err := <-done; err != reject {
 					t.Fatal("unexpected rejection", err)
 				}
 			}
@@ -276,5 +281,77 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 				t.Fatalf("unexpected queue length %d", len(meter.pending))
 			}
 		})
+	}
+}
+
+func TestLiveClockRecovery(t *testing.T) {
+	dir := privateDir(t)
+	source, err := OpenSource(dir, "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	fact := Transition{TenantID: "tenant", BuilderID: "builder", PlacementID: "lease", Epoch: 1, WorkloadID: "job", AttemptID: "first", Kind: usage.WorkloadStart}
+	// First measurement was descheduled and the second went backwards.
+	// Preserve the first boot timestamp and take the UTC offset from the third.
+	samples := []clockReading{{1000, 100, 1075}, {1080, 180, 1079}, {1100, 200, 1100}}
+	source.clock = func() (clockReading, error) {
+		if len(samples) == 0 {
+			t.Fatal("unexpected additional sample")
+		}
+		read := samples[0]
+		samples = samples[1:]
+		return read, nil
+	}
+	start, err := source.Record(fact)
+	if err != nil || start.Sequence != 1 || start.UnixMS != 1000 || start.MonotonicMS != 100 {
+		t.Fatal(start, err)
+	}
+	calls := 0
+	source.clock = func() (clockReading, error) { calls++; return clockReading{1200, 300, 1300}, nil }
+	fact.Kind = usage.WorkloadStop
+	stop, err := source.Record(fact)
+	if err != ErrClockUnstable || calls != 3 || stop.Sequence != 2 || stop.MonotonicMS != 300 {
+		t.Fatal(stop, calls, err)
+	}
+	if err := source.Retry(stop); err != ErrClockUnstable {
+		t.Fatal(err)
+	}
+	source.clock = func() (clockReading, error) { return clockReading{1800, 900, 1800}, nil }
+	if err := source.Retry(stop); err != nil {
+		t.Fatal(err)
+	}
+	if source.journal.tail().Elapsed != 300 || source.journal.tail().Last != 2 {
+		t.Fatal("restamped observation")
+	}
+}
+
+func TestLiveClockNoInitialAnchor(t *testing.T) {
+	dir := privateDir(t)
+	src, err := OpenSource(dir, "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.clock = func() (clockReading, error) { return clockReading{1000, 100, 900}, nil }
+	first, err := src.Record(Transition{TenantID: "a", BuilderID: "b", PlacementID: "p", Epoch: 1, WorkloadID: "w", AttemptID: "x", Kind: usage.WorkloadStart})
+	src.Close()
+	if err != ErrClockUnstable || first.Sequence != 1 || first.MonotonicMS != 100 || first.UnixMS != 0 {
+		t.Fatal(first, err)
+	}
+	src, err = OpenSource(dir, "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	src.clock = func() (clockReading, error) { return clockReading{1250, 350, 1250}, nil }
+	if err := src.Retry(first); err != nil {
+		t.Fatal(err)
+	}
+	src.clock = func() (clockReading, error) { return clockReading{1300, 401, 1300}, nil }
+	if err := src.Retry(first); err != nil {
+		t.Fatal(err)
+	}
+	if tail := src.journal.tail(); tail.Elapsed != 100 || tail.Anchor != 900 || tail.Last != 1 {
+		t.Fatal("lost boot anchor across retry")
 	}
 }

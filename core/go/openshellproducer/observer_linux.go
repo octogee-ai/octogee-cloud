@@ -28,6 +28,7 @@ type Transition struct {
 }
 
 type Source struct {
+	clock   clockReader
 	journal *Journal
 	ready   chan struct{}
 }
@@ -41,19 +42,42 @@ func bootID() (string, error) {
 	return id, nil
 }
 
-// CLOCK_BOOTTIME includes suspend and survives process restarts. Bound the
-// time spent sampling both clocks. Never silently adopt a new UTC offset.
-func sample() (elapsed, anchor int64, err error) {
+// ErrClockUnstable means no reliable UTC offset was observed. Retain the
+// returned transition and use Retry before recording further activity.
+var ErrClockUnstable = errors.New("unstable TEST observation clock")
+
+type clockReading struct{ before, elapsed, after int64 }
+type clockReader func() (clockReading, error)
+
+// CLOCK_BOOTTIME includes suspend and survives process restarts.
+func linuxClock() (clockReading, error) {
 	var stamp syscall.Timespec
 	before := time.Now().UnixMilli()
 	const clockBoottime = 7
 	_, _, errno := syscall.Syscall(syscall.SYS_CLOCK_GETTIME, clockBoottime, uintptr(unsafe.Pointer(&stamp)), 0)
 	now := time.Now().UnixMilli()
-	if errno != 0 || now < before || now-before > 50 {
-		return 0, 0, errInvalid
+	if errno != 0 {
+		return clockReading{}, errInvalid
 	}
-	elapsed = stamp.Nano() / 1e6
-	return elapsed, now - elapsed, nil
+	return clockReading{before, stamp.Nano() / 1e6, now}, nil
+}
+
+// Retry only the offset measurement. Moving the actual observation time
+// forward after a scheduling pause would distort usage.
+func (read clockReader) sample() (elapsed, anchor int64, err error) {
+	for n := range 3 {
+		v, err := read()
+		if err != nil {
+			return 0, 0, err
+		}
+		if n == 0 {
+			elapsed = v.elapsed
+		}
+		if v.after >= v.before && v.after-v.before <= 50 {
+			return elapsed, v.after - v.elapsed, nil
+		}
+	}
+	return elapsed, 0, ErrClockUnstable
 }
 
 func matchesClock(anchor, observed int64) bool {
@@ -80,7 +104,7 @@ func OpenSource(dir, workerID string) (*Source, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Source{journal: j, ready: make(chan struct{}, 1)}, nil
+	return &Source{clock: linuxClock, journal: j, ready: make(chan struct{}, 1)}, nil
 }
 
 func (s *Source) Close() error { return s.journal.Close() }
@@ -96,9 +120,9 @@ func (s *Source) Record(t Transition) (usage.Event, error) {
 	j := s.journal
 	j.mu <- struct{}{}
 	defer j.unlock()
-	elapsed, anchor, err := sample()
+	elapsed, anchor, err := s.clock.sample()
 	last := j.tail()
-	if err != nil || last.Last > 0 && !matchesClock(last.Anchor, anchor) {
+	if err != ErrClockUnstable && (err != nil || last.Last > 0 && !matchesClock(last.Anchor, anchor)) {
 		return row, errInvalid
 	}
 	if last.Last > 0 {
@@ -107,6 +131,17 @@ func (s *Source) Record(t Transition) (usage.Event, error) {
 	row = usage.Event{Version: 1, Environment: "test", WorkerID: last.Worker, BootID: last.Boot, Sequence: last.Last + 1,
 		UnixMS: anchor + elapsed, MonotonicMS: elapsed, TenantID: t.TenantID, BuilderID: t.BuilderID, Epoch: t.Epoch, PlacementID: t.PlacementID,
 		WorkloadID: t.WorkloadID, SessionID: t.SessionID, AttemptID: t.AttemptID, Kind: t.Kind}
+	if err == ErrClockUnstable {
+		// Only the first transition lacks an established UTC anchor. Never
+		// forward an unstamped row. Retry resolves its offset on recovery.
+		if last.Last == 0 {
+			row.UnixMS = 0
+		}
+		if usage.Validate(row) != nil {
+			return usage.Event{}, errInvalid
+		}
+		return row, err
+	}
 	return row, s.save(row)
 }
 
@@ -126,15 +161,36 @@ func (s *Source) save(row usage.Event) error {
 func (s *Source) Retry(row usage.Event) error {
 	s.journal.mu <- struct{}{}
 	defer s.journal.unlock()
-	if !activity(row.Kind) || !current(row) {
+	if !activity(row.Kind) {
 		return errInvalid
+	}
+	last := s.journal.tail()
+	if err := s.clock.verify(&row, &last); err != nil {
+		return err
 	}
 	return s.save(row)
 }
 
-func current(e usage.Event) bool {
-	elapsed, anchor, err := sample()
-	return err == nil && e.MonotonicMS <= elapsed && matchesClock(e.UnixMS-e.MonotonicMS, anchor)
+func (read clockReader) verify(e *usage.Event, retry *cursor) error {
+	elapsed, anchor, err := read.sample()
+	if err != nil {
+		return err
+	}
+	if e.MonotonicMS > elapsed {
+		return errInvalid
+	}
+	if retry != nil && e.Sequence == 1 && e.UnixMS == 0 {
+		// A prior Retry may itself have committed before its caller crashed.
+		offset := anchor
+		if retry.Last > 0 {
+			offset = retry.Anchor
+		}
+		e.UnixMS = e.MonotonicMS + offset
+	}
+	if !matchesClock(e.UnixMS-e.MonotonicMS, anchor) {
+		return errInvalid
+	}
+	return nil
 }
 
 // Verify kernel credentials on the connected socket at both endpoints.
@@ -222,7 +278,7 @@ func checkSocket(path string, uid uint32) error {
 	}
 }
 
-func (j *Journal) receive(ctx context.Context, path string, uid uint32, wake chan<- struct{}) error {
+func (j *Journal) receive(ctx context.Context, path string, uid uint32, wake chan<- struct{}, clock clockReader) error {
 	if err := checkSocket(path, uid); err != nil {
 		return err
 	}
@@ -247,13 +303,16 @@ func (j *Journal) receive(ctx context.Context, path string, uid uint32, wake cha
 		body := frame[:len(frame)-1]
 		if len(body) > 0 {
 			var batch []usage.Event
-			if json.Unmarshal(body, &batch) != nil || len(batch) != 1 || !activity(batch[0].Kind) || !current(batch[0]) {
+			if json.Unmarshal(body, &batch) != nil || len(batch) != 1 || !activity(batch[0].Kind) {
 				return errInvalid
 			}
 			// No unknown fields, duplicate keys or alternate wire encodings.
 			canonical, err := json.Marshal(batch)
 			if err != nil || !bytes.Equal(body, canonical) {
 				return errInvalid
+			}
+			if err := clock.verify(&batch[0], nil); err != nil {
+				return err
 			}
 			if err := j.Append(batch); err != nil {
 				return err
@@ -295,7 +354,9 @@ func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint3
 	go func() {
 		defer close(finished)
 		for {
-			err := j.receive(ctx, path, uid, wake)
+			err := j.receive(ctx, path, uid, wake, linuxClock)
+			// Clock noise closes the stream without an acknowledgment. The
+			// source still owns the same observation for the next connection.
 			if errors.Is(err, errStorage) || errors.Is(err, ErrRetryExpired) || errors.Is(err, errInvalid) || errors.Is(err, bufio.ErrBufferFull) || errors.Is(err, os.ErrPermission) {
 				cancel(err)
 				return

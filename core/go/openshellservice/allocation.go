@@ -19,6 +19,13 @@ CREATE TABLE IF NOT EXISTS openshell_test.allocations (
  disputed boolean NOT NULL DEFAULT false, started_at timestamptz, stopped_at timestamptz
 );
 CREATE INDEX IF NOT EXISTS os_allocations_by_owner ON openshell_test.allocations(tenant,builder);
+-- Existing disputes have no reliable cause. Do not reclassify them.
+DO $allocation$
+BEGIN
+ IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='openshell_test.allocations'::regclass AND attname='retry_only' AND NOT attisdropped) THEN
+  ALTER TABLE openshell_test.allocations ADD COLUMN retry_only boolean NOT NULL DEFAULT false;
+ END IF;
+END $allocation$;
 
 -- Every writer, including an older controller, commits the guard before
 -- dispatch. Keep attempts through guard deletion and lost provider commits.
@@ -27,7 +34,8 @@ CREATE OR REPLACE FUNCTION openshell_test.record_allocation_attempt() RETURNS tr
 LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 BEGIN
  UPDATE openshell_test.allocations
- SET disputed=disputed OR CASE WHEN NEW.creating THEN creating ELSE removing END,
+ SET retry_only=retry_only OR (NOT disputed AND CASE WHEN NEW.creating THEN creating ELSE removing END),
+     disputed=disputed OR CASE WHEN NEW.creating THEN creating ELSE removing END,
      creating=creating OR NEW.creating, removing=removing OR NOT NEW.creating
  WHERE placement=NEW.placement;
  RETURN NULL;
@@ -44,7 +52,7 @@ func recordAllocation(ctx context.Context, tx pgx.Tx, id string, start bool, at 
  UPDATE openshell_test.allocations
  SET started_at=CASE WHEN $2 THEN coalesce(started_at,$3) ELSE started_at END,
      stopped_at=CASE WHEN NOT $2 THEN coalesce(stopped_at,$3) ELSE stopped_at END,
-     disputed=disputed OR $4
+     disputed=disputed OR $4, retry_only=retry_only AND NOT $4
  WHERE placement=$1`, id, start, at, time.Since(at).Abs() > tolerance)
 	return err
 }
@@ -59,7 +67,8 @@ type allocations struct {
 func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int) (allocations, error) {
 	var a allocations
 	rows, err := tx.Query(ctx, `
- SELECT (p.body->>'reservedAt')::timestamptz, a.started_at, a.stopped_at, a.disputed OR
+ SELECT (p.body->>'reservedAt')::timestamptz, a.started_at, a.stopped_at, a.retry_only,
+    (a.disputed AND NOT a.retry_only) OR
     (a.placement,a.tenant,a.builder,a.worker,a.epoch::text) IS DISTINCT FROM
     (p.body->>'placementId',p.body->>'tenantId',p.body->>'builderId',p.body->>'workerId',p.body->>'epoch') OR
     (a.started_at IS NOT NULL AND a.started_at IS DISTINCT FROM (p.body->>'confirmedAt')::timestamptz) OR
@@ -81,8 +90,8 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int) (
 	defer rows.Close()
 	for rows.Next() {
 		var reserved, start, stop *time.Time
-		var disputed bool
-		if err := rows.Scan(&reserved, &start, &stop, &disputed); err != nil {
+		var retryOnly, unreliable bool
+		if err := rows.Scan(&reserved, &start, &stop, &retryOnly, &unreliable); err != nil {
 			return a, err
 		}
 		a.facts++
@@ -95,9 +104,11 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int) (
 		switch {
 		case reserved != nil && reserved.UnixMilli() >= q.ToMS:
 			continue
-		case !disputed && stop != nil && stop.UnixMilli() <= q.FromMS:
+		// A retry makes the exact duration uncertain. A trustworthy
+		// removal still proves occupancy ended by that observation.
+		case !unreliable && stop != nil && stop.UnixMilli() <= q.FromMS:
 			continue
-		case start == nil || disputed:
+		case start == nil || unreliable || retryOnly:
 			a.pending++
 		case start.UnixMilli() >= q.ToMS:
 			continue

@@ -106,7 +106,7 @@ func TestAllocationOptInNeverReassignsLegacyPlacement(t *testing.T) {
 // Ambiguous provider retries and implausible removal clocks must not turn
 // later observations of an empty inventory into retained runtime.
 func TestAllocationUncertainRemoval(t *testing.T) {
-	for _, mode := range []string{"clock", "retry", "identity"} {
+	for _, mode := range []string{"clock", "retry", "retry-clock", "identity"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			base := configured(t)
@@ -129,7 +129,7 @@ func TestAllocationUncertainRemoval(t *testing.T) {
 				// An independent controller clock must catch a forward step even if
 				// the cleanup transaction and the reporting query see the same time.
 				s = shiftedClock(t, s, p.ConfirmedAt.Add(time.Hour))
-			case "retry":
+			case "retry", "retry-clock":
 				// Simulate a lost cleanup commit after the provider call returned.
 				s.mustExec(t, ctx, `CREATE FUNCTION openshell_test.lost_removal() RETURNS trigger LANGUAGE plpgsql AS $$
  BEGIN RAISE EXCEPTION 'lost'; END $$;
@@ -140,14 +140,33 @@ func TestAllocationUncertainRemoval(t *testing.T) {
 				}
 				<-b.started
 				s.mustExec(t, ctx, "DROP TRIGGER lost ON openshell_test.placements")
+				if mode == "retry-clock" {
+					s = shiftedClock(t, s, p.ConfirmedAt.Add(time.Hour))
+				}
 			}
 			requireOK(t, s.Reconcile(ctx, c.PlacementID))
+			closed, err := s.Inspect(ctx, c.PlacementID)
+			requireOK(t, err)
+			if closed.RemovedAt == nil {
+				t.Fatal("missing provider removal")
+			}
 			if mode == "identity" {
 				s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=jsonb_set(body,'{epoch}','999') WHERE id=$1", c.PlacementID)
 			}
 			q := usage.Query{Environment: "test", TenantID: c.TenantID, BuilderID: c.BuilderID, FromMS: p.ReservedAt.UnixMilli(), ToMS: p.ExpiresAt.UnixMilli()}
 			if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.AllocatedMS != 0 {
 				t.Fatal("uncertain occupancy counted", r, err)
+			}
+			// A verified removal bounds the latest possible occupancy even
+			// after a retry. A suspect timestamp or wrong owner cannot.
+			q.FromMS = closed.RemovedAt.UnixMilli()
+			q.ToMS = q.FromMS + 1000
+			want := 1
+			if mode == "retry" {
+				want = 0
+			}
+			if r, err := s.Report(ctx, q); err != nil || r.Pending != want || r.AllocatedMS != 0 {
+				t.Fatalf("post-removal report must have %d pending, got %+v %v", want, r, err)
 			}
 		})
 	}
