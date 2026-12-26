@@ -1179,6 +1179,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		if errors.As(err, &fence) {
 			// Another writer already moved the row past (sleeping_prep, epoch)
 			// without referencing snapRef; clean up the unreferenced snapshot.
+			o.log(fmt.Sprintf("[sleep-admin] CommitSleeping fence mismatch after freeze gateway=%s epoch=%d: %s", gatewayID, epoch, err.Error()))
 			if snapRef.ID != "" {
 				delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				_ = o.driver.DeleteSnapshot(delCtx, target, snapRef)

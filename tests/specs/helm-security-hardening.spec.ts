@@ -243,7 +243,7 @@ describe("umbrella chart security hardening", () => {
     expect(env.MM_SERVICESETTINGS_ENABLELINKPREVIEWS).toBe("false");
   });
 
-  it("propagates custom gateway-edge.port and resourceName-scoped PodSnapshot RBAC across default-deny and isolated gateway namespace policies", () => {
+  it("propagates custom gateway-edge.port and PodSnapshot RBAC across default-deny and isolated gateway namespace policies", () => {
     const docs = parseAll(
       chart.helmTemplate({
         namespace: "octogee-test",
@@ -258,8 +258,9 @@ describe("umbrella chart security hardening", () => {
           "global.gatewayFleet.isolatedNamespace.enabled": "true",
           "gatewayFleet.podSnapshots.enabled": "true",
           "gatewayFleet.podSnapshots.gcsBucket": "gs-test-snapshots",
-          "global.gatewayFleet.podSnapshots.policyName": "custom-sleep-policy",
-          "global.gatewayFleet.podSnapshots.storageConfigName": "custom-snap-storage",
+          // Customize ONLY umbrella gatewayFleet.podSnapshots.* (not global.*)
+          "gatewayFleet.podSnapshots.policyName": "custom-sleep-policy",
+          "gatewayFleet.podSnapshots.storageConfigName": "custom-snap-storage",
         },
       }),
     );
@@ -309,8 +310,8 @@ describe("umbrella chart security hardening", () => {
           "gatewayFleet.podSnapshots.enabled": "true",
           "gatewayFleet.podSnapshots.useGatewayNamespace": "true",
           "gatewayFleet.podSnapshots.gcsBucket": "gs-test-snapshots",
-          "global.gatewayFleet.podSnapshots.policyName": "custom-sleep-policy",
-          "global.gatewayFleet.podSnapshots.storageConfigName": "custom-snap-storage",
+          "gatewayFleet.podSnapshots.policyName": "custom-sleep-policy",
+          "gatewayFleet.podSnapshots.storageConfigName": "custom-snap-storage",
         },
       }),
     );
@@ -319,26 +320,36 @@ describe("umbrella chart security hardening", () => {
     expect(policyDocGwNs?.metadata.namespace).toBe("octogee-test-gateways");
     expect(storageDocGwNs?.metadata.namespace).toBe("octogee-test-gateways");
 
-    for (const roleName of ["glm-controller", "glm-controller-gateways"]) {
-      const role = findParsed(docs, "Role", roleName);
-      expect(role, `expected Role/${roleName}`).toBeDefined();
-      expect(role!.rules).toContainEqual({
-        apiGroups: ["podsnapshot.gke.io"],
-        resources: ["podsnapshotpolicies", "podsnapshotstorageconfigs"],
-        verbs: ["create", "list", "watch"],
-      });
-      expect(role!.rules).toContainEqual({
-        apiGroups: ["podsnapshot.gke.io"],
-        resources: ["podsnapshotpolicies"],
-        resourceNames: ["custom-sleep-policy"],
-        verbs: ["get", "update", "patch", "delete"],
-      });
-      expect(role!.rules).toContainEqual({
-        apiGroups: ["podsnapshot.gke.io"],
-        resources: ["podsnapshotstorageconfigs"],
-        resourceNames: ["custom-snap-storage"],
-        verbs: ["get", "update", "patch", "delete"],
-      });
-    }
+    // Control-plane Role/glm-controller grants unscoped CRUD (so umbrella-only
+    // gatewayFleet.podSnapshots.* customizations are always authorized).
+    const cpRole = findParsed(docs, "Role", "glm-controller");
+    expect(cpRole).toBeDefined();
+    expect(cpRole!.rules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotmanualtriggers", "podsnapshots", "podsnapshotpolicies", "podsnapshotstorageconfigs"],
+      verbs: ["get", "list", "watch", "create", "update", "patch", "delete"],
+    });
+
+    // Isolated Role/glm-controller-gateways scopes mutations via resourceNames
+    // to the exact custom umbrella policy/storageConfig names.
+    const gwRole = findParsed(docs, "Role", "glm-controller-gateways");
+    expect(gwRole).toBeDefined();
+    expect(gwRole!.rules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotpolicies", "podsnapshotstorageconfigs"],
+      verbs: ["create", "list", "watch"],
+    });
+    expect(gwRole!.rules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotpolicies"],
+      resourceNames: ["custom-sleep-policy"],
+      verbs: ["get", "update", "patch", "delete"],
+    });
+    expect(gwRole!.rules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotstorageconfigs"],
+      resourceNames: ["custom-snap-storage"],
+      verbs: ["get", "update", "patch", "delete"],
+    });
   });
 });

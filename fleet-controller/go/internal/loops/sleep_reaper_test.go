@@ -28,6 +28,7 @@ type fakeReaperStore struct {
 	abortPrepCalls         int
 	claimPrepCalls         int
 	claimPrepFenceMismatch bool
+	claimPrepNowMs         []int64
 	commitAwakeCalls       int
 	lastCommitAwakeEpoch   int64
 	lastCommitAwakeOrigin  string
@@ -80,10 +81,11 @@ func (s *fakeReaperStore) AbortSleepPrep(_ context.Context, gatewayID string, _,
 	return nil
 }
 
-func (s *fakeReaperStore) ClaimExpiredSleepPrep(_ context.Context, gatewayID string, expectedEpoch int64, _ string, _, _ int64) (int64, error) {
+func (s *fakeReaperStore) ClaimExpiredSleepPrep(_ context.Context, gatewayID string, expectedEpoch int64, _ string, nowMs, _ int64) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.claimPrepCalls++
+	s.claimPrepNowMs = append(s.claimPrepNowMs, nowMs)
 	if s.claimPrepFenceMismatch {
 		return 0, &platformstate.FenceMismatchError{
 			Record:   platformstate.RecordKey{Aggregate: "sleep-state", Key: gatewayID},
@@ -130,6 +132,7 @@ type mockDriver struct {
 	freezeErr     error
 	restoreCalls  int
 	restoreErr    error
+	restoreFn     func(ctx context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error)
 	deleteCalls   int
 	snapRefToSend sleepdriver.SnapshotRef
 }
@@ -148,8 +151,11 @@ func (d *mockDriver) Freeze(_ context.Context, target sleepdriver.GatewaySleepTa
 	ref.Release = target.Release
 	return ref, nil
 }
-func (d *mockDriver) Restore(_ context.Context, target sleepdriver.GatewaySleepTarget, _ sleepdriver.SnapshotRef) (sleepdriver.WakeResult, error) {
+func (d *mockDriver) Restore(ctx context.Context, target sleepdriver.GatewaySleepTarget, _ sleepdriver.SnapshotRef) (sleepdriver.WakeResult, error) {
 	d.restoreCalls++
+	if d.restoreFn != nil {
+		return d.restoreFn(ctx, target)
+	}
 	if d.restoreErr != nil {
 		return sleepdriver.WakeResult{}, d.restoreErr
 	}
@@ -161,9 +167,11 @@ func (d *mockDriver) DeleteSnapshot(context.Context, sleepdriver.GatewaySleepTar
 }
 
 type mockSupervisor struct {
-	mu         sync.Mutex
-	forceFlags []bool
-	prepareFn  func(req sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error)
+	mu            sync.Mutex
+	forceFlags    []bool
+	prepareFn     func(req sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error)
+	postWakeCalls int
+	postWakeFn    func(ctx context.Context, origin string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error)
 }
 
 func (m *mockSupervisor) PrepareSleep(_ context.Context, _ sleepdriver.GatewaySleepTarget, req sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
@@ -177,8 +185,15 @@ func (m *mockSupervisor) PrepareSleep(_ context.Context, _ sleepdriver.GatewaySl
 	return sleepdriver.PrepareSleepResponse{Ready: true, Epoch: req.Epoch}, nil
 }
 
-func (m *mockSupervisor) PostWake(context.Context, string, sleepdriver.GatewaySleepTarget, sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-	return sleepdriver.PostWakeResponse{Ready: true}, nil
+func (m *mockSupervisor) PostWake(ctx context.Context, origin string, _ sleepdriver.GatewaySleepTarget, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+	m.mu.Lock()
+	m.postWakeCalls++
+	fn := m.postWakeFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, origin, req)
+	}
+	return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil
 }
 
 func makeIdleCandidate(gwID, ownerUID string, lastActivityAt int64) SleepCandidate {
@@ -486,13 +501,79 @@ func TestSleepReaperPrunesStaleDeferralsAndAbortsPrepOnCommitFailure(t *testing.
 			reapRes, err, store.commitAwakeCalls, store.abortWakeCalls, drv.restoreCalls)
 	}
 
-	// 6. When ClaimExpiredSleepPrep and Restore both succeed, reaper commits awake
-	// with the fenced epoch (12) and newly restored pod origin.
+	// 6. When ClaimExpiredSleepPrep and Restore both succeed, reaper runs PostWake
+	// before CommitAwake so a quiesced still-running pod resumes Mattermost/DB/cron.
 	drv.restoreErr = nil
+	var postWakeSawBeforeCommit bool
+	sup.postWakeFn = func(_ context.Context, origin string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+		store.mu.Lock()
+		postWakeSawBeforeCommit = store.commitAwakeCalls == 0
+		store.mu.Unlock()
+		if origin != "http://10.4.2.88:3001" || req.Epoch != 12 {
+			return sleepdriver.PostWakeResponse{}, errors.New("unexpected post-wake args")
+		}
+		return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil
+	}
 	reapRes, err = reaper.RunExpiredTransitionReaperTick(context.Background())
-	if err != nil || reapRes.ReapedPrep != 1 || store.commitAwakeCalls != 1 ||
-		store.lastCommitAwakeEpoch != 12 || store.lastCommitAwakeOrigin != "http://10.4.2.88:3001" || drv.restoreCalls != 2 {
-		t.Fatalf("successful-restore reap = (%+v, %v) commitAwake=%d epoch=%d origin=%q restore=%d",
-			reapRes, err, store.commitAwakeCalls, store.lastCommitAwakeEpoch, store.lastCommitAwakeOrigin, drv.restoreCalls)
+	if err != nil || reapRes.ReapedPrep != 1 || store.commitAwakeCalls != 1 || !postWakeSawBeforeCommit ||
+		sup.postWakeCalls != 1 || store.lastCommitAwakeEpoch != 12 || store.lastCommitAwakeOrigin != "http://10.4.2.88:3001" || drv.restoreCalls != 2 {
+		t.Fatalf("successful-restore reap = (%+v, %v) commitAwake=%d postWake=%d beforeCommit=%v epoch=%d origin=%q restore=%d",
+			reapRes, err, store.commitAwakeCalls, sup.postWakeCalls, postWakeSawBeforeCommit, store.lastCommitAwakeEpoch, store.lastCommitAwakeOrigin, drv.restoreCalls)
+	}
+
+	// 7. PostWake failure reverts waking -> sleeping (cold_boot) via AbortWake and never calls CommitAwake.
+	sup.postWakeFn = func(_ context.Context, _ string, _ sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+		return sleepdriver.PostWakeResponse{}, errors.New("supervisor post-wake failed")
+	}
+	reapRes, err = reaper.RunExpiredTransitionReaperTick(context.Background())
+	if err != nil || reapRes.ReapedPrep != 0 || store.commitAwakeCalls != 1 || store.abortWakeCalls != 2 {
+		t.Fatalf("post-wake-fail reap = (%+v, %v) commitAwake=%d abortWake=%d", reapRes, err, store.commitAwakeCalls, store.abortWakeCalls)
+	}
+
+	// 8. Gateway lock contention skips expired sleeping_prep without claiming or restoring,
+	// and a stalled Restore on row 1 hits its bounded sub-context timeout without blocking row 2.
+	var clockMs atomic.Int64
+	clockMs.Store(2_000_000)
+	lockedStore := &fakeReaperStore{
+		expired: []platformstate.GatewaySleepState{
+			{GatewayID: "gw-locked", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 1},
+			{GatewayID: "gw-stalled", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 2},
+			{GatewayID: "gw-healthy", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 3},
+		},
+	}
+	boundedDrv := &mockDriver{
+		name: "gke-pod-snapshot",
+		restoreFn: func(ctx context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.WakeResult, error) {
+			if target.GatewayID == "gw-stalled" {
+				<-ctx.Done()
+				clockMs.Add(500)
+				return sleepdriver.WakeResult{}, ctx.Err()
+			}
+			return sleepdriver.WakeResult{Origin: "http://10.4.2.99:3001", PodName: "restored-" + target.GatewayID}, nil
+		},
+	}
+	boundedReaper := NewSleepReaper(SleepReaperDeps{
+		Store:       lockedStore,
+		Driver:      boundedDrv,
+		Supervisor:  &mockSupervisor{},
+		PrepLeaseMs: 80, // recoveryBudget = 40ms
+		Now:         func() time.Time { return time.UnixMilli(clockMs.Load()) },
+		TryLockGateway: func(gatewayID string) func() {
+			if gatewayID == "gw-locked" {
+				return nil
+			}
+			return func() {}
+		},
+	})
+	boundedRes, err := boundedReaper.RunExpiredTransitionReaperTick(context.Background())
+	if err != nil {
+		t.Fatalf("bounded reap err = %v", err)
+	}
+	if boundedRes.ReapedPrep != 1 || lockedStore.claimPrepCalls != 2 || lockedStore.abortWakeCalls != 1 || lockedStore.commitAwakeCalls != 1 {
+		t.Fatalf("bounded reap = %+v claims=%d abortWake=%d commitAwake=%d, want ReapedPrep=1 claims=2 abortWake=1 commitAwake=1",
+			boundedRes, lockedStore.claimPrepCalls, lockedStore.abortWakeCalls, lockedStore.commitAwakeCalls)
+	}
+	if len(lockedStore.claimPrepNowMs) != 2 || lockedStore.claimPrepNowMs[1] <= lockedStore.claimPrepNowMs[0] {
+		t.Fatalf("expected fresh per-row timestamps on claims, got %v", lockedStore.claimPrepNowMs)
 	}
 }

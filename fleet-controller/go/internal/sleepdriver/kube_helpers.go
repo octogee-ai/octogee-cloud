@@ -115,16 +115,16 @@ func scaleGatewayDeployment(ctx context.Context, client KubeRESTClient, namespac
 
 // isDeterministicKubeRejection reports whether err is a definitive Kubernetes
 // API 4xx rejection proving the mutation was rejected before being applied or
-// queued (400, 403, 404, 422). Ambiguous or transient errors (timeouts, network
-// drops, 409/429, 5xx) return false so callers preserve ready snapshots/checkpoints
-// against delayed server-side patch commits.
+// queued (400, 403, 422). Ambiguous or concurrent errors (timeouts, network
+// drops, 404 from concurrent Deployment deletion, 409/429, 5xx) return false
+// so callers preserve ready snapshots/checkpoints.
 func isDeterministicKubeRejection(err error) bool {
 	var apiErr *kube.APIError
 	if !errors.As(err, &apiErr) {
 		return false
 	}
 	switch apiErr.StatusCode {
-	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity:
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusUnprocessableEntity:
 		return true
 	default:
 		return false
@@ -204,11 +204,19 @@ func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespa
 	}, &list); err != nil {
 		return gatewayPodInfo{}, fmt.Errorf("list pods for gateway %s: %w", gatewayID, err)
 	}
+	var readyMatch *gatewayPodInfo
+	var otherReady *gatewayPodInfo
 	var fallback *gatewayPodInfo
 	for _, item := range list.Items {
 		if info, ready := isPodReady(item); ready {
 			if expectedPodUID == "" || info.UID == expectedPodUID {
-				return info, nil
+				if readyMatch == nil {
+					cp := info
+					readyMatch = &cp
+				}
+			} else if otherReady == nil {
+				cp := info
+				otherReady = &cp
 			}
 			continue
 		}
@@ -218,6 +226,12 @@ func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespa
 				fallback = &info
 			}
 		}
+	}
+	if readyMatch != nil {
+		return *readyMatch, nil
+	}
+	if expectedPodUID != "" && otherReady != nil {
+		return gatewayPodInfo{}, fmt.Errorf("gateway %s rollout in progress in namespace %s: ready pod %s has UID %q instead of expected %q", gatewayID, ns, otherReady.Name, otherReady.UID, expectedPodUID)
 	}
 	if fallback != nil {
 		return *fallback, nil

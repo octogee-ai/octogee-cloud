@@ -600,8 +600,8 @@ func (r *SleepReaper) RunExpiredTransitionReaperTick(ctx context.Context) (Expir
 	if r.store == nil {
 		return ExpiredTransitionResult{}, errors.New("sleep reaper store unavailable")
 	}
-	nowMs := r.now().UnixMilli()
-	expired, err := r.store.ListExpiredTransitions(ctx, nowMs, r.queryLimit)
+	listNowMs := r.now().UnixMilli()
+	expired, err := r.store.ListExpiredTransitions(ctx, listNowMs, r.queryLimit)
 	if err != nil {
 		return ExpiredTransitionResult{}, err
 	}
@@ -610,53 +610,7 @@ func (r *SleepReaper) RunExpiredTransitionReaperTick(ctx context.Context) (Expir
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
-		var reapErr error
-		switch row.SleepState {
-		case platformstate.SleepStateSleepingPrep:
-			if sleepdriver.IsNoop(r.driver) {
-				reapErr = r.store.AbortSleepPrep(ctx, row.GatewayID, row.SleepEpoch, nowMs, "reaped: sleep_prep transition deadline expired")
-				if reapErr == nil {
-					res.ReapedPrep++
-				}
-				break
-			}
-			// Atomically fence the expired sleeping_prep row into waking BEFORE
-			// touching Kubernetes so a concurrent CommitSleeping cannot race
-			// and be cold-booted after committing sleeping.
-			wakeEpoch, claimErr := r.store.ClaimExpiredSleepPrep(ctx, row.GatewayID, row.SleepEpoch, r.ownerIdentity, nowMs, nowMs+r.prepLeaseMs)
-			if claimErr != nil {
-				reapErr = claimErr
-				break
-			}
-			restoreTarget := sleepdriver.GatewaySleepTarget{
-				GatewayID: row.GatewayID,
-				Namespace: r.namespace,
-				WakeMode:  platformstate.WakeModeColdBoot,
-			}
-			wakeRes, restoreErr := r.driver.Restore(ctx, restoreTarget, sleepdriver.SnapshotRef{})
-			if restoreErr != nil {
-				r.warn("reaper failed to restore deployment for expired sleep_prep; reverting to sleeping cold_boot", row.GatewayID, restoreErr)
-				abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				_ = r.store.AbortWake(abortCtx, row.GatewayID, wakeEpoch, r.now().UnixMilli(), platformstate.WakeModeColdBoot, "reaped: restore failed after sleep_prep expiry")
-				cancel()
-				continue
-			}
-			reapErr = r.store.CommitAwake(ctx, row.GatewayID, wakeEpoch, wakeRes.Origin, r.now().UnixMilli())
-			if reapErr == nil {
-				res.ReapedPrep++
-			}
-		case platformstate.SleepStateWaking:
-			wakeMode := platformstate.WakeModeColdBoot
-			if row.WakeMode == platformstate.WakeModeColdUpgrade {
-				wakeMode = platformstate.WakeModeColdUpgrade
-			}
-			reapErr = r.store.AbortWake(ctx, row.GatewayID, row.SleepEpoch, nowMs, wakeMode, "reaped: waking transition deadline expired")
-			if reapErr == nil {
-				res.ReapedWake++
-			}
-		default:
-			continue
-		}
+		reapErr := r.reapExpiredRow(ctx, row, &res)
 		if reapErr != nil {
 			var fence *platformstate.FenceMismatchError
 			if errors.As(reapErr, &fence) {
@@ -665,15 +619,113 @@ func (r *SleepReaper) RunExpiredTransitionReaperTick(ctx context.Context) (Expir
 			}
 			return res, reapErr
 		}
-		if r.logger != nil {
-			r.logger.Warn("reaped expired sleep transition", servicelogger.Fields{
-				"gatewayId":  row.GatewayID,
-				"sleepState": row.SleepState,
-				"sleepEpoch": row.SleepEpoch,
-			})
-		}
 	}
 	return res, nil
+}
+
+func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.GatewaySleepState, res *ExpiredTransitionResult) error {
+	rowNowMs := r.now().UnixMilli()
+	var reapErr error
+	reaped := false
+
+	switch row.SleepState {
+	case platformstate.SleepStateSleepingPrep:
+		if r.tryLockGateway != nil {
+			unlock := r.tryLockGateway(row.GatewayID)
+			if unlock == nil {
+				return nil
+			}
+			defer unlock()
+		}
+		if sleepdriver.IsNoop(r.driver) {
+			reapErr = r.store.AbortSleepPrep(ctx, row.GatewayID, row.SleepEpoch, rowNowMs, "reaped: sleep_prep transition deadline expired")
+			if reapErr == nil {
+				res.ReapedPrep++
+				reaped = true
+			}
+			break
+		}
+		// Atomically fence the expired sleeping_prep row into waking BEFORE
+		// touching Kubernetes so a concurrent CommitSleeping cannot race
+		// and be cold-booted after committing sleeping.
+		wakeEpoch, claimErr := r.store.ClaimExpiredSleepPrep(ctx, row.GatewayID, row.SleepEpoch, r.ownerIdentity, rowNowMs, rowNowMs+r.prepLeaseMs)
+		if claimErr != nil {
+			return claimErr
+		}
+		recoveryBudget := min(time.Duration(r.prepLeaseMs/2)*time.Millisecond, 90*time.Second)
+		if recoveryBudget <= 0 {
+			recoveryBudget = time.Millisecond
+		}
+		rowCtx, cancelRow := context.WithTimeout(ctx, recoveryBudget)
+		defer cancelRow()
+
+		restoreTarget := sleepdriver.GatewaySleepTarget{
+			GatewayID:     row.GatewayID,
+			Namespace:     r.namespace,
+			SleepEpoch:    wakeEpoch,
+			WakeMode:      platformstate.WakeModeColdBoot,
+			LastSeenPosts: row.LastSeenPosts,
+		}
+		wakeRes, restoreErr := r.driver.Restore(rowCtx, restoreTarget, sleepdriver.SnapshotRef{})
+		if restoreErr != nil {
+			r.warn("reaper failed to restore deployment for expired sleep_prep; reverting to sleeping cold_boot", row.GatewayID, restoreErr)
+			abortCtx, cancelAbort := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = r.store.AbortWake(abortCtx, row.GatewayID, wakeEpoch, r.now().UnixMilli(), platformstate.WakeModeColdBoot, "reaped: restore failed after sleep_prep expiry")
+			cancelAbort()
+			return nil
+		}
+		if r.supervisor != nil {
+			postTarget := restoreTarget
+			postTarget.PodName = wakeRes.PodName
+			postTarget.PodUID = wakeRes.PodUID
+			postResp, postErr := r.supervisor.PostWake(rowCtx, wakeRes.Origin, postTarget, sleepdriver.PostWakeRequest{
+				Epoch:                 wakeEpoch,
+				GatewayID:             row.GatewayID,
+				WakeMode:              platformstate.WakeModeColdBoot,
+				SleptAtMs:             row.LastStateChangeAt,
+				WokeAtMs:              r.now().UnixMilli(),
+				LastSeenPostByChannel: row.LastSeenPosts,
+			})
+			if postErr != nil || !postResp.Ready {
+				if postErr == nil {
+					postErr = errors.New("post-wake reported ready=false")
+				}
+				r.warn("reaper post-wake failed for expired sleep_prep; reverting to sleeping cold_boot", row.GatewayID, postErr)
+				abortCtx, cancelAbort := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = r.store.AbortWake(abortCtx, row.GatewayID, wakeEpoch, r.now().UnixMilli(), platformstate.WakeModeColdBoot, "reaped: post-wake failed after sleep_prep expiry")
+				cancelAbort()
+				return nil
+			}
+		}
+		reapErr = r.store.CommitAwake(ctx, row.GatewayID, wakeEpoch, wakeRes.Origin, r.now().UnixMilli())
+		if reapErr == nil {
+			res.ReapedPrep++
+			reaped = true
+		}
+	case platformstate.SleepStateWaking:
+		wakeMode := platformstate.WakeModeColdBoot
+		if row.WakeMode == platformstate.WakeModeColdUpgrade {
+			wakeMode = platformstate.WakeModeColdUpgrade
+		}
+		reapErr = r.store.AbortWake(ctx, row.GatewayID, row.SleepEpoch, rowNowMs, wakeMode, "reaped: waking transition deadline expired")
+		if reapErr == nil {
+			res.ReapedWake++
+			reaped = true
+		}
+	default:
+		return nil
+	}
+	if reapErr != nil {
+		return reapErr
+	}
+	if reaped && r.logger != nil {
+		r.logger.Warn("reaped expired sleep transition", servicelogger.Fields{
+			"gatewayId":  row.GatewayID,
+			"sleepState": row.SleepState,
+			"sleepEpoch": row.SleepEpoch,
+		})
+	}
+	return nil
 }
 
 type ScheduledWakeResult struct {

@@ -505,6 +505,60 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects unready expected pod when a different ready pod exists in either list order", func(t *testing.T) {
+		unreadyExpected := map[string]any{
+			"metadata": map[string]any{"name": "octogee-gateway-gw-roll-old", "uid": "uid-expected"},
+			"status":   map[string]any{"phase": "Running", "podIP": "10.4.2.10"},
+		}
+		readyOther := map[string]any{
+			"metadata": map[string]any{"name": "octogee-gateway-gw-roll-new", "uid": "uid-other"},
+			"status": map[string]any{
+				"phase":      "Running",
+				"podIP":      "10.4.2.11",
+				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+			},
+		}
+
+		for _, tc := range []struct {
+			name  string
+			items []any
+		}{
+			{"unready-expected then ready-other", []any{unreadyExpected, readyOther}},
+			{"ready-other then unready-expected", []any{readyOther, unreadyExpected}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var triggerCreated bool
+				k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+						writeJSONResp(w, http.StatusOK, map[string]any{"items": tc.items})
+					case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "podsnapshotmanualtriggers"):
+						triggerCreated = true
+						w.WriteHeader(http.StatusCreated)
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				})
+				drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+					Client:       newFakeKubeClient(t, k8sHandler, "prod"),
+					PollInterval: 2 * time.Millisecond,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = drv.Freeze(context.Background(), GatewaySleepTarget{
+					GatewayID: "gw-roll", Namespace: "prod", PodUID: "uid-expected", SleepEpoch: 8,
+				})
+				if err == nil || !strings.Contains(err.Error(), "rollout in progress") {
+					t.Fatalf("Freeze err = %v, want rollout fencing error", err)
+				}
+				if triggerCreated {
+					t.Fatal("PodSnapshotManualTrigger must not be created when another ready pod is serving")
+				}
+			})
+		}
+	})
+
 	t.Run("cleans up orphan snapshot only on deterministic 4xx scale rejection", func(t *testing.T) {
 		var mu sync.Mutex
 		var deleted []string
