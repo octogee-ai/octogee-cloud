@@ -701,7 +701,7 @@ func (m *moveSession) do(ctx context.Context) error {
 		priorDrainFailed := false
 		if n := len(m.Operation.Steps); n >= 2 {
 			prior, _ := m.Operation.Steps[n-2].(map[string]any)
-			priorDrainFailed = prior["name"] == drainStep && prior["status"] == "failed"
+			priorDrainFailed = (prior["name"] == drainStep || prior["name"] == resumeStep) && prior["status"] == "failed"
 		}
 		// The rights belong to the gateway, so a replaced source pod needs them too.
 		if finalTaskSeen && m.Assignment.State == "quiescing" && m.RevertStores != nil {

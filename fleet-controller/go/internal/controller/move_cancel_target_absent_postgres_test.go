@@ -30,12 +30,16 @@ type absentTargetCluster struct {
 	pods        map[string][]map[string]any
 	controllers []string
 	onList      func(gatewayID string)
+	onGet       func(name string)
 }
 
 func (c *absentTargetCluster) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
 	name, named := strings.CutPrefix(req.Path, "/api/v1/namespaces/ns/pods/")
 	switch {
 	case req.Method == "GET" && named:
+		if c.onGet != nil {
+			c.onGet(name)
+		}
 		for _, pods := range c.pods {
 			for _, p := range pods {
 				if nestedMap(p, "metadata")["name"] == name {
@@ -568,6 +572,59 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 			m.cluster.pods[m.to] = m.cluster.pods[m.to][1:]
 			last = m.loop(t, time.Hour, true, nil)
 			assertSource(t, m, last)
+		})
+
+		t.Run("holds the rollback when the writer pod shows up again after it looked gone", func(t *testing.T) {
+			a := diskless(t)
+			final(t, a)
+			lose(a)
+			m := wire(a, crashing(a))
+			reads := 0
+			m.cluster.onGet = func(name string) {
+				if name != "dst" {
+					return
+				}
+				if reads++; reads == 2 {
+					m.cluster.pods[m.to] = append(m.cluster.pods[m.to], clusterPod(a.to, "dst", "10.0.0.2", "Running", image, true, true))
+				}
+			}
+			last := m.loop(t, 30*time.Minute, true, nil)
+			if op := m.load(); reads < 2 || op.Status != "running" || last == nil || m.sends["resume@10.0.0.1"] != 0 {
+				t.Fatal("the rollback went ahead while the writer could still run", reads, op.Status, last, m.sends)
+			}
+		})
+
+		t.Run("lost while the source waits to resume after a busy drain resumes the source", func(t *testing.T) {
+			a := diskless(t)
+			inner, busy := a.client, 0
+			a.client = &surge.SurgeRuntimeClient{PrivateKey: inner.PrivateKey, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+				if !strings.HasPrefix(req.URL.Path, "/quiesce") {
+					return a.serve(req)
+				}
+				busy++
+				rec := httptest.NewRecorder()
+				err := json.NewEncoder(rec).Encode(map[string]any{"slug": a.slug, "migrationId": "mig-" + a.id, "drained": false, "runningCount": 1})
+				return rec.Result(), err
+			})}
+			reach(t, a, func() { a.stopAt = "resume-busy-source" })
+			lose(a)
+			m := wire(a, crashing(a))
+			last := m.loop(t, time.Hour, true, nil)
+			assertSource(t, m, last)
+			if busy == 0 || m.sends["resume@10.0.0.1"] != 1 {
+				t.Fatal("the source was not resumed once", busy, m.sends)
+			}
+		})
+
+		t.Run("does not cut over to a writer that was excluded after its acknowledgment", func(t *testing.T) {
+			a := diskless(t)
+			reach(t, a, func() { a.stopOnAck = true })
+			exclude(t, a, "compute-instance-gone")
+			a.clock = a.clock.Add(time.Hour)
+			err := a.tick(&deploymentReconciler{store: a.db, now: a.now}, a.move("fleet", isolatedPod("dst", "10.0.0.2")))
+			if op := a.load(); err == nil || op.Status != "running" || op.CutoverCommittedAt != nil {
+				t.Fatal("the user was handed to an excluded writer", op.Status, err)
+			}
 		})
 
 		for name, tc := range map[string]struct {
