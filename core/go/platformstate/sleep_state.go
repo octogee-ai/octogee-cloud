@@ -507,7 +507,6 @@ func (r *SleepStateRepo) ClaimExpiredWaking(ctx context.Context, gatewayID strin
 			ctx,
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_epoch = sleep_epoch + 1,
-			     last_state_change_at = $4::bigint,
 			     transition_owner = $3::text,
 			     transition_started_at = $4::bigint,
 			     transition_deadline_at = $5::bigint,

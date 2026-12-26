@@ -374,6 +374,14 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if err != nil || epoch3Claimed != 4 {
 		t.Fatalf("ClaimExpiredWaking: epoch=%d err=%v", epoch3Claimed, err)
 	}
+	// ClaimExpiredWaking must preserve last_state_change_at (6000 from BeginWake)
+	// while refreshing transition_started_at/transition_deadline_at.
+	afterClaim, err := store.SleepState.Get(ctx, "gw-sleep-1")
+	if err != nil || afterClaim == nil || afterClaim.LastStateChangeAt != 6000 ||
+		afterClaim.TransitionStartedAt == nil || *afterClaim.TransitionStartedAt != 6600 ||
+		afterClaim.TransitionDeadlineAt == nil || *afterClaim.TransitionDeadlineAt != 7000 {
+		t.Fatalf("after ClaimExpiredWaking = %+v err=%v, want LastStateChangeAt=6000 TransitionStartedAt=6600 TransitionDeadlineAt=7000", afterClaim, err)
+	}
 	// Stale waker on epoch3 is now fenced out of CommitAwake.
 	if err := store.SleepState.CommitAwake(ctx, "gw-sleep-1", epoch3, "http://10.4.0.21:3001", 6650); !errors.As(err, &fenceErr) {
 		t.Fatalf("CommitAwake stale epoch3 expected FenceMismatchError, got %v", err)
