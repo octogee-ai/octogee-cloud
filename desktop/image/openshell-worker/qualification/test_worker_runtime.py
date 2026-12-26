@@ -20,6 +20,7 @@ from unittest import TestCase, mock, skipUnless
 from cryptography.hazmat.primitives import hashes
 import grpc
 import datamodel_pb2 as model
+import workspace_driver
 import workspace_runtime as runtime
 import worker_runtime
 from test_worker import certificate, pem
@@ -44,7 +45,17 @@ def seed_marker(db):
                   VALUES('stable-id','workspace','inventory-marker',?,0,0)""", (marker.SerializeToString(),))
 
 
+def check_fixture_runtime():
+    expected = Path(__file__).parent
+    if os.environ.get("PACKAGE_FIXTURE") == "1":
+        expected = Path.cwd() / "runtime"
+    for module in (worker_runtime, runtime, workspace_driver):
+        if Path(module.__file__).resolve().parent != expected.resolve():
+            raise AssertionError(f"unexpected fixture module {module.__file__}")
+
+
 def hold_marker(database):
+    check_fixture_runtime()
     # The gateway stays alive until the test closes its pipe, including
     # after an abrupt initializer exit. Bound its lifetime if a test dies.
     signal.alarm(20)
@@ -58,10 +69,12 @@ def hold_marker(database):
 
 
 def launch_initializer(root):
+    check_fixture_runtime()
+
     def gateway(binary, private, state, worker_id, *, provision, check, inherited=()):
         database = state / "gateway.db"
         runtime.prepare_store(database, provision)
-        subprocess.run([sys.executable, "-B", "-c",
+        subprocess.run([sys.executable, "-BP", "-c",
                         "from test_worker_runtime import hold_marker, sys; hold_marker(sys.argv[1])", database],
                        pass_fds=inherited, check=True, timeout=25)
         raise RuntimeError("gateway exited before initializer was killed")
@@ -74,16 +87,21 @@ def launch_initializer(root):
 
 class OfflineInitialization(TestCase):
     def test_orphan_gateway_keeps_recovery_fenced(self):
+        check_fixture_runtime()
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         data = root / "data"
         data.mkdir(mode=0o700)
         self.enterContext(mock.patch.object(worker_runtime.worker, "STATE", root))
         self.enterContext(mock.patch.object(worker_runtime, "binding", return_value={"worker": "alpha"}))
         args = (root, "alpha", "inventory-marker")
+        # Keep the package-first PYTHONPATH and the fixture working directory
+        # through both execs. Direct unittest runs also need the test directory.
+        paths = [os.environ.get("PYTHONPATH"), str(Path(__file__).resolve().parent)]
         proc = subprocess.Popen(
-            [sys.executable, "-B", "-c",
+            [sys.executable, "-BP", "-c",
              "from test_worker_runtime import launch_initializer, Path, sys; launch_initializer(Path(sys.argv[1]))", root],
-            cwd=Path(__file__).parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+            env=dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, paths))),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
 
         def ready():
             self.assertTrue(select.select([proc.stdout], [], [], 5)[0])

@@ -46,6 +46,25 @@ BEGIN
 END $$;
 CREATE OR REPLACE TRIGGER record_allocation_attempt AFTER INSERT ON openshell_test.provider_writes
  FOR EACH ROW EXECUTE FUNCTION openshell_test.record_allocation_attempt();
+
+-- Older workers can still forward allocations on the same sequence as
+-- sessions. Preserve those observations for clock, collision and receipt
+-- checks, but only the controller may supply this placement's duration.
+-- Apply this to every collector and to both initial and later disputes.
+CREATE OR REPLACE FUNCTION openshell_test.exclude_forwarded_allocation() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+ IF EXISTS (SELECT FROM openshell_test.allocations WHERE placement=NEW.body->>'placementId') THEN
+  NEW.excluded := true;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER exclude_forwarded_allocation BEFORE INSERT ON openshell_test.usage_events
+ FOR EACH ROW WHEN (NEW.body->>'kind' IN ('allocation_start','allocation_stop'))
+ EXECUTE FUNCTION openshell_test.exclude_forwarded_allocation();
+CREATE OR REPLACE TRIGGER exclude_forwarded_allocation BEFORE INSERT ON openshell_test.usage_disputes
+ FOR EACH ROW WHEN (NEW.body->>'kind' IN ('allocation_start','allocation_stop'))
+ EXECUTE FUNCTION openshell_test.exclude_forwarded_allocation();
 `
 
 // Cross-check the database clock against the controller at each observation.

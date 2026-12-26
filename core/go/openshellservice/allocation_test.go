@@ -33,9 +33,8 @@ func TestControllerAllocationLifecycle(t *testing.T) {
 	}
 	check(s, q, 0, 0)
 	external := usage.Event{Version: 1, Environment: q.Environment, TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: p.WorkerID, PlacementID: p.PlacementID, Epoch: int64(p.Epoch), AttemptID: "outside", BootID: "boot", Sequence: 1, UnixMS: q.FromMS, Kind: usage.AllocationStart}
-	if err := base.Collect(ctx, p.WorkerID, []usage.Event{external}); !errors.Is(err, pool.ErrConflict) {
-		t.Fatal("a second source could meter the same reservation", err)
-	}
+	requireOK(t, base.Collect(ctx, p.WorkerID, []usage.Event{external}))
+	check(s, q, 0, 0)
 	requireOK(t, s.Reconcile(ctx, p.PlacementID))
 	check(s, q, 1, 0)
 	other := q
@@ -120,6 +119,70 @@ func TestInvalidAllocationEvidence(t *testing.T) {
 	})
 }
 
+// A legacy worker shares one sequence across allocation and session facts.
+// Admit legacy evidence for ordering even when the controller owns duration.
+func TestLegacyAllocationSequence(t *testing.T) {
+	ctx := t.Context()
+	s, q, session := journal(t)
+	start := session[0]
+	start.Kind, start.WorkloadID, start.SessionID = usage.AllocationStart, "", ""
+	start.PlacementID, start.TenantID, start.BuilderID = "managed", "other", "other-builder"
+	start.UnixMS -= 100
+	start.MonotonicMS -= 100
+	stop := start
+	stop.Kind, stop.Sequence = usage.AllocationStop, 2
+	stop.UnixMS += 10
+	stop.MonotonicMS += 10
+	session[0].Sequence, session[1].Sequence = 3, 4
+	p := pool.Placement{PlacementID: start.PlacementID, TenantID: start.TenantID, BuilderID: start.BuilderID, WorkerID: start.WorkerID, Epoch: uint64(start.Epoch), ReservedAt: time.UnixMilli(start.UnixMS), ConfirmedAt: time.UnixMilli(start.UnixMS + 1), ExpiresAt: time.UnixMilli(q.ToMS), FencedAt: time.UnixMilli(stop.UnixMS - 1)}
+	s.mustExec(t, ctx, "INSERT INTO openshell_test.placements(id,body,removed_at) VALUES($1,$2,$3)", p.PlacementID, p, time.UnixMilli(stop.UnixMS))
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.allocations(placement,tenant,builder,worker,epoch,creating,removing,started_at,stopped_at)
+	VALUES($1,$2,$3,$4,$5,true,true,$6,$7)`, p.PlacementID, p.TenantID, p.BuilderID, p.WorkerID, p.Epoch, p.ConfirmedAt, time.UnixMilli(stop.UnixMS))
+	invalid := start
+	invalid.Epoch++
+	if err := s.Collect(ctx, "node", []usage.Event{invalid}); !errors.Is(err, pool.ErrStale) {
+		t.Fatal("accepted wrong generation", err)
+	}
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{start}))
+	requireOK(t, s.Collect(ctx, "node", session))
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.SessionMS != 0 {
+		t.Fatal("missing sequence should still block session", r, err)
+	}
+	for range 2 {
+		requireOK(t, s.Collect(ctx, "node", []usage.Event{start, stop, session[0], session[1]}))
+	}
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.SessionMS != 1250 || r.BuilderMS != 1250 {
+		t.Fatal("legacy sequence blocked unrelated session", r, err)
+	}
+	managed := usage.Query{Environment: "test", TenantID: p.TenantID, BuilderID: p.BuilderID, FromMS: start.UnixMS, ToMS: q.ToMS}
+	checkManaged := func() {
+		t.Helper()
+		if r, err := s.Report(ctx, managed); err != nil || r.Pending != 0 || r.AllocatedMS != 9 {
+			t.Fatal("only controller duration should count", r, err)
+		}
+	}
+	checkManaged()
+	var excluded, post int
+	requireOK(t, s.db.QueryRow(ctx, `SELECT count(*) FILTER (WHERE excluded), (SELECT count(*) FROM openshell_test.usage_post_receipt) FROM openshell_test.usage_events`).Scan(&excluded, &post))
+	if excluded != 2 || post != 0 {
+		t.Fatal("incorrect exclusion reason", excluded, post)
+	}
+	for _, attempt := range []string{"initial", "later"} {
+		start.AttemptID = attempt
+		if err := s.Collect(ctx, "node", []usage.Event{start}); !errors.Is(err, pool.ErrConflict) {
+			t.Fatal("lost dispute", err)
+		}
+	}
+	requireOK(t, s.db.QueryRow(ctx, "SELECT count(*) FROM openshell_test.usage_disputes WHERE excluded").Scan(&excluded))
+	if excluded != 2 {
+		t.Fatal("disputes missing exclusion", excluded)
+	}
+	checkManaged()
+	if r, err := s.Report(ctx, q); err != nil || r.Pending != 1 || r.SessionMS != 0 {
+		t.Fatal("conflicting sequence should quarantine boot", r, err)
+	}
+}
+
 // Two successive reservations belong to one Builder. A downlevel collector
 // persisted a second clock for only the first of them.
 func TestAllocationLegacyConflictWindow(t *testing.T) {
@@ -134,6 +197,8 @@ func TestAllocationLegacyConflictWindow(t *testing.T) {
 	last.Sequence, last.Kind, last.UnixMS, last.MonotonicMS = 2, usage.AllocationStop, external.UnixMS+1, 1
 	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
 	VALUES('node','boot',1,'owner','builder',0,$1),('node','boot',2,'owner','builder',1,$2)`, external, last)
+	// Model pre-upgrade entries stored before the exclusion triggers existed.
+	s.mustExec(t, ctx, "UPDATE openshell_test.usage_events SET excluded=false WHERE boot='boot'")
 	expected := second.RemovedAt.UnixMilli() - second.Placement.ConfirmedAt.UnixMilli()
 	if r, err := s.Report(ctx, q); err != nil || r.Pending != 0 || r.AllocatedMS != expected || expected <= 0 {
 		t.Fatal("legacy source blocked later usage", r, err)

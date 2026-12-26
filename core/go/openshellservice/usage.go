@@ -272,13 +272,13 @@ func (s *Service) Collect(ctx context.Context, workerID string, events []usage.E
             INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body,excluded)
             SELECT $1,$2,(e->>'sequence')::bigint,e->>'tenantId',e->>'builderId',(e->>'monotonicMs')::bigint,e, e IN (SELECT jsonb_array_elements($5::jsonb))
             FROM jsonb_array_elements($3::jsonb) e ON CONFLICT DO NOTHING
-            RETURNING worker,boot,seq,body,excluded
+            RETURNING worker,boot,seq,body
         ), held AS (
             INSERT INTO openshell_test.usage_late_starts(worker,boot,seq)
             SELECT worker,boot,seq FROM recorded WHERE body IN (SELECT jsonb_array_elements($4::jsonb))
         ), rejected AS (
             INSERT INTO openshell_test.usage_post_receipt(worker,boot,seq)
-            SELECT worker,boot,seq FROM recorded WHERE excluded
+            SELECT worker,boot,seq FROM recorded WHERE body IN (SELECT jsonb_array_elements($5::jsonb))
         ) SELECT count(*) FROM recorded`, workerID, first.BootID, batch, markers.lateStarts, markers.postReceipt).Scan(&inserted)
 		if err != nil {
 			return err
@@ -351,24 +351,21 @@ type sequenceMarkers struct{ lateStarts, postReceipt []usage.Event }
 // Historical leases remain authoritative after a move or retirement. Use
 // the database clock and lock the relevant rows against concurrent fencing.
 func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usage.Event) (*sequenceMarkers, error) {
-	rows, err := tx.Query(ctx, `SELECT id,body,statement_timestamp(),EXISTS(SELECT FROM openshell_test.allocations WHERE placement=id) FROM openshell_test.placements
+	rows, err := tx.Query(ctx, `SELECT id,body,statement_timestamp() FROM openshell_test.placements
         WHERE id=ANY($1) ORDER BY id COLLATE "C" FOR SHARE`, ids)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	placements := make(map[string]pool.Placement)
-	managed := make(map[string]bool)
 	var now time.Time
 	for rows.Next() {
 		var id string
 		var p pool.Placement
-		var metered bool
-		if err := rows.Scan(&id, &p, &now, &metered); err != nil {
+		if err := rows.Scan(&id, &p, &now); err != nil {
 			return nil, err
 		}
 		placements[id] = p
-		managed[id] = metered
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -382,12 +379,7 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 			e.UnixMS < p.ReservedAt.UnixMilli() {
 			return nil, pool.ErrStale
 		}
-		switch e.Kind {
-		case usage.AllocationStart, usage.AllocationStop:
-			if managed[e.PlacementID] {
-				return nil, pool.ErrConflict
-			}
-		default:
+		if e.Kind != usage.AllocationStart && e.Kind != usage.AllocationStop {
 			if p.WorkspaceID == "" || p.ConfirmedAt.IsZero() || e.UnixMS < p.ConfirmedAt.UnixMilli() {
 				return nil, pool.ErrStale
 			}
@@ -511,8 +503,8 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 		if count > maxEvents || len(events)+len(overlaps) > count {
 			return empty, ErrReportLimit
 		}
-		// A downlevel collector can bypass the source check. Keep its
-		// sequence and replay cost, but never sum the two clocks. The
+		// Conflicts stored before the exclusion triggers were installed
+		// retain sequence and replay cost. Never sum the two clocks. The
 		// controller marks the affected placement pending only once.
 		if duplicateSource {
 			overlaps = append(overlaps, event.PlacementID)
