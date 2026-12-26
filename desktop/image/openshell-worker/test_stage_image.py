@@ -1,3 +1,4 @@
+import errno
 import os
 from pathlib import Path
 import signal
@@ -7,6 +8,21 @@ import unittest
 from unittest import mock
 
 import stage_image
+
+
+def live_descriptors():
+    """Snapshot actual open files, including unlinked inodes still pinned."""
+    result = {}
+    for fd in map(int, os.listdir("/dev/fd")):
+        try:
+            info = os.fstat(fd)
+        except OSError as error:
+            # listdir can include its own now-closed directory descriptor.
+            if error.errno != errno.EBADF:
+                raise
+        else:
+            result[fd] = (info.st_dev, info.st_ino)
+    return result
 
 
 class OfflineImage(unittest.TestCase):
@@ -167,9 +183,19 @@ class OfflineImage(unittest.TestCase):
             stage_image.stage(self.root)
         self.assertEqual(self.snapshot(), expected)
 
+    def test_reader_setup_failure_releases_input_descriptor(self):
+        before = live_descriptors()
+        with mock.patch.object(os, "fdopen", side_effect=OSError("reader setup failed")):
+            with self.assertRaisesRegex(OSError, "reader setup failed"):
+                stage_image.stage(self.root)
+        self.assertEqual(live_descriptors(), before)
+
     def test_cancel_at_rollback_commit(self):
-        inspect = os.stat
+        before = live_descriptors()
+        inspect, unlink = os.stat, os.unlink
         fired = False
+        removed = set()
+
         def interrupt(name, *args, **kwargs):
             nonlocal fired
             result = inspect(name, *args, **kwargs)
@@ -177,9 +203,19 @@ class OfflineImage(unittest.TestCase):
                 fired = True
                 signal.raise_signal(signal.SIGTERM)
             return result
-        with mock.patch.object(os, "stat", interrupt):
+
+        def verify_pin(name, *, dir_fd):
+            if fired:
+                info = inspect(name, dir_fd=dir_fd, follow_symlinks=False)
+                self.assertIn((info.st_dev, info.st_ino), live_descriptors().values())
+                removed.add(stat.S_IFMT(info.st_mode))
+            unlink(name, dir_fd=dir_fd)
+
+        with mock.patch.object(os, "stat", interrupt), mock.patch.object(os, "unlink", verify_pin):
             self.reject()
         self.assertTrue(fired)
+        self.assertEqual(removed, {stat.S_IFREG, stat.S_IFLNK})
+        self.assertEqual(live_descriptors(), before)
 
     def test_native_ssl_and_bounded_metadata(self):
         native = self.root / "usr/lib/python3.13/lib-dynload"
@@ -233,11 +269,13 @@ class OfflineImage(unittest.TestCase):
 
     def test_stages_only_bootstrap_on_clean_image(self):
         self.wants.rmdir()
+        before = live_descriptors()
         mask = os.umask(0o077)
         try:
             stage_image.stage(self.root)
         finally:
             os.umask(mask)
+        self.assertEqual(live_descriptors(), before)
         for directory in (self.worker, self.wants, self.root / "srv/openshell"):
             self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
         self.assertEqual(sorted(p.name for p in self.worker.iterdir()), ["rollback.py", "worker.py"])
@@ -385,6 +423,7 @@ class OfflineImage(unittest.TestCase):
         self.wants.rmdir()
         self.units.rmdir()
         self.units.parent.rmdir()
+        before = live_descriptors()
         write = os.write
         def partial(fd, data):
             write(fd, data[:2])
@@ -392,6 +431,7 @@ class OfflineImage(unittest.TestCase):
         with mock.patch.object(os, "write", side_effect=partial) as broken:
             self.reject()
             self.assertTrue(broken.called)
+        self.assertEqual(live_descriptors(), before)
         stage_image.stage(self.root)
 
     def test_late_alias_is_never_replaced(self):
@@ -558,7 +598,6 @@ class OfflineImage(unittest.TestCase):
         self.assertEqual(mount.read_text(), "keep")
 
     def test_allocation_failure_throughout_rollback(self):
-        import errno
         mkdir = os.mkdir
         full = False
 
@@ -578,7 +617,6 @@ class OfflineImage(unittest.TestCase):
         stage_image.stage(self.root)
 
     def test_real_descriptor_limit(self):
-        import errno
         import resource
 
         limits = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -623,8 +661,6 @@ class OfflineImage(unittest.TestCase):
         self.assertEqual(list((self.base / "old").iterdir()), [self.base / "old" / self.wants.name])
 
     def test_descriptor_exhaustion_unwinds_output(self):
-        import errno
-
         with mock.patch.object(os, "dup", side_effect=OSError(errno.EMFILE, "full")), \
              mock.patch.object(os, "write", side_effect=OSError(errno.EMFILE, "full")) as write:
             self.reject()
