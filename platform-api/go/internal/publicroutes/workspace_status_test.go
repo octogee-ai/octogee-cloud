@@ -66,6 +66,12 @@ func TestWorkspaceGatewayStatusWire(t *testing.T) {
 	verify("ready", "null")
 	reg.Heartbeat["coachObservedAt"] = now
 	reg.Heartbeat["coachAssignment"] = "fixture"
+	// Even a legacy guest must provide a post-resume heartbeat. Its only
+	// exemption is the channel timestamp it cannot report.
+	verify("ready", "null")
+	reg.VM["startedAt"] = now + 1
+	verify("booting", "null")
+	reg.VM["startedAt"] = boot
 	for _, ack := range []any{0, boot - 1, "invalid"} {
 		reg.Heartbeat["coachReadyForBoot"] = ack
 		verify("booting", "null")

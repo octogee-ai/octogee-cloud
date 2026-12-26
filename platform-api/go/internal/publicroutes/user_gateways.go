@@ -659,9 +659,12 @@ func workspaceRuntimeStatus(reg *platformstate.FleetRegistryRecord, id string, n
 		}
 		// Mirror the Fleet wake gate on the workspace badge. A running
 		// supervisor alone does not establish current-boot chat readiness.
-		if status == "ready" && reg.Runtime != nil && *reg.Runtime == "gce-vm" && reg.WakeGateActive() {
+		if status == "ready" && reg.Runtime != nil && *reg.Runtime == "gce-vm" && reg.WakeAssignment != "" && reg.WakeReceiptCurrent() {
 			boot := controlMillis(reg.VM["startedAt"])
-			if !reg.WakeOwnerMatches() || reg.VM["status"] != "RUNNING" || boot <= 0 || at < boot || controlMillis(reg.Heartbeat["coachReadyForBoot"]) != boot {
+			if !reg.WakeOwnerMatches() || reg.VM["status"] != "RUNNING" || boot <= 0 || at < boot {
+				return "booting"
+			}
+			if raw := reg.Heartbeat["coachReadyForBoot"]; raw != nil && controlMillis(raw) != boot {
 				return "booting"
 			}
 		}
