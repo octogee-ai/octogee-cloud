@@ -51,11 +51,12 @@ type gatewayRootWakeKey struct {
 }
 
 type heartbeatWakeState struct {
-	status       string
-	version      string
-	processState string
-	processMigID string
-	mountedHash  string
+	status        string
+	version       string
+	processState  string
+	processMigID  string
+	mountedHash   string
+	coachBootHash string
 }
 
 type gatewayRuntimeWakeKey struct {
@@ -101,11 +102,12 @@ func heartbeatWakeKey(hb map[string]any) heartbeatWakeState {
 	}
 	proc := nestedMap(hb, "openclawProcess")
 	return heartbeatWakeState{
-		status:       textField(hb, "status"),
-		version:      textField(hb, "version"),
-		processState: textField(proc, "state"),
-		processMigID: textField(proc, "migrationId"),
-		mountedHash:  wakeHash(hb["mountedCustomers"]),
+		status:        textField(hb, "status"),
+		version:       textField(hb, "version"),
+		processState:  textField(proc, "state"),
+		processMigID:  textField(proc, "migrationId"),
+		mountedHash:   wakeHash(hb["mountedCustomers"]),
+		coachBootHash: wakeHash(hb["coachReadyForBoot"]),
 	}
 }
 

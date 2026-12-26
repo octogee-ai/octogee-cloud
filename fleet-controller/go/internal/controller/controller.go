@@ -1120,15 +1120,19 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			if !unmounted && (!gated || fresh) && sameHeartbeat(rt.Heartbeat, report, nowFn().UnixMilli()) {
 				return nil
 			}
-			prevKey := heartbeatWakeKey(rt.Heartbeat)
+			before, after := rt.Heartbeat, report
 			if gated {
-				if written, err := store.RecordWakeHeartbeat(ctx, rt, report); err != nil || written == nil {
+				written, err := store.RecordWakeHeartbeat(ctx, rt, report)
+				if err != nil || written == nil {
 					return err
 				}
+				// A replay can revoke readiness on top of a newer heartbeat.
+				// Notify on the committed transition, not the poll snapshot.
+				before, after = written.Before, written.After
 			} else if err := store.FleetRegistry.RecordHeartbeat(ctx, id, report); err != nil {
 				return err
 			}
-			if prevKey != heartbeatWakeKey(report) {
+			if heartbeatWakeKey(before) != heartbeatWakeKey(after) {
 				d.notifyGatewayTransition(ctx, id)
 			}
 			return nil

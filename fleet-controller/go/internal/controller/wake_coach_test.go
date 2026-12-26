@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,6 +74,8 @@ func TestPostgresWakeCoach(t *testing.T) {
 	check(db.FleetRegistry.Create(ctx, rt))
 	d := deploymentReconciler{store: db, namespace: "fixture", now: func() time.Time { return now }, env: map[string]string{
 		"FLEET_CONTROLLER_PRIVATE_KEY": testFleetPrivateKeyPEM(t), "FLEET_CONTROLLER_PORT": strings.TrimPrefix(guest.URL, "http://127.0.0.1:")}}
+	var notifications atomic.Int64
+	d.wakeOperations = func() { notifications.Add(1) }
 	deps := d.heartbeatDeps(nil)
 	deps.EvictSlug = nil
 	poller := heartbeat.NewPoller(deps)
@@ -168,7 +171,11 @@ func TestPostgresWakeCoach(t *testing.T) {
 		if confirmationFirst {
 			check(confirm.WriteHeartbeat(ctx, id, positive))
 		}
+		count := notifications.Load()
 		check(lost.WriteHeartbeat(ctx, id, unmounted))
+		if confirmationFirst && notifications.Load() != count+1 {
+			t.Error("no transition notification on replayed unmount")
+		}
 		if !confirmationFirst {
 			check(confirm.WriteHeartbeat(ctx, id, positive))
 		}
