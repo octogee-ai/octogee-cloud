@@ -506,6 +506,62 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 			t.Errorf("connected=%v now=%d ready=%t", tt.connected, tt.now, got)
 		}
 	}
+	t.Run("legacy broker receipt", func(t *testing.T) {
+		// A legacy login within the skew window stays unchanged even ten
+		// minutes later. Neither the client nor channels.status can opt in.
+		path := filepath.Join(t.TempDir(), "projected")
+		if err := os.WriteFile(path, []byte("synthetic-gateway"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		account["legacyCoachLogin"] = true
+		defer delete(account, "legacyCoachLogin")
+		for _, tt := range []struct {
+			flag     any
+			login    int
+			activity bool
+			want     bool
+		}{
+			{true, 123000, false, true},
+			{true, 119999, false, false},
+			{true, 735001, false, false},
+			{true, 123000, true, false},
+			{nil, 123000, false, false},
+			{"true", 123000, false, false},
+			{false, 123000, false, false},
+		} {
+			account["lastConnectedAt"] = tt.login
+			delete(account, "lastTransportActivityAt")
+			if tt.activity {
+				account["lastTransportActivityAt"] = 127000
+			}
+			broker := map[string]any{"gatewayId": scope.GatewayID, "channelId": chID, "workspaceId": "alice", "agentId": scope.AgentID, "agentMmUserId": chID, "peerKind": "channel", "vmStartedAt": scope.VMStartedAt}
+			if tt.flag != nil {
+				broker["legacyCoachLogin"] = tt.flag
+			}
+			handler := NewChannelAgentReadinessHandler(ChannelAgentReadinessConfig{
+				TokenPath: path,
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					writeJSON(rec, 200, broker)
+					return rec.Result(), nil
+				})},
+				Getenv: func(k string) string {
+					return map[string]string{"GATEWAY_ID": scope.GatewayID, "OPENCLAW_RUNTIME_BROKER_URL": "http://octogee-api"}[k]
+				},
+				Read: func(_ context.Context, authorized ChannelReadinessScope) (bool, error) {
+					return channelAgentReadyAt(authorized, snap, 720000), nil
+				},
+			})
+			req := WithGatewayID(httptest.NewRequest("GET", "/"+chID+"?legacyCoachLogin=true", nil), scope.GatewayID)
+			req.Header.Set("Authorization", "Bearer synthetic-user")
+			result := httptest.NewRecorder()
+			handler.ServeHTTP(result, req)
+			var response struct{ Ready *bool }
+			if result.Code != 200 || json.Unmarshal(result.Body.Bytes(), &response) != nil || response.Ready == nil || *response.Ready != tt.want {
+				t.Errorf("broker=%#v login=%d transport=%v want ready=%v got %d %s", tt.flag, tt.login, tt.activity, tt.want, result.Code, result.Body.String())
+			}
+		}
+	})
 	// A retained socket can prove liveness without authenticating again.
 	// The timestamp is when the acknowledged challenge was sent.
 	const now = 720000

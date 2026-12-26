@@ -33,6 +33,7 @@ func isValidModelRef(ref string) bool {
 }
 
 type ChannelReadinessScope struct {
+	legacyLogin   bool
 	VMStartedAt   int64  `json:"vmStartedAt,omitempty"`
 	GatewayID     string `json:"gatewayId"`
 	ChannelID     string `json:"channelId"`
@@ -205,7 +206,13 @@ func channelAgentReadyAt(scope ChannelReadinessScope, snap ReadinessSnapshot, no
 	// Mattermost plugin records the send time of a challenge only after
 	// its matching reply. A buffered pre-suspend reply cannot prove liveness.
 	login := wholeMillis(account["lastConnectedAt"])
-	proof := max(login, wholeMillis(account["lastTransportActivityAt"]))
+	// Only the authorization broker can identify an older guest. New
+	// guests also omit activity until their first acknowledged ping.
+	activity, present := account["lastTransportActivityAt"]
+	if scope.legacyLogin && !present {
+		return login >= float64(scope.VMStartedAt) && login <= float64(now+maxChannelClockSkewMs)
+	}
+	proof := max(login, wholeMillis(activity))
 	return login > 0 && proof-maxChannelClockSkewMs > float64(scope.VMStartedAt) && proof <= float64(now+maxChannelClockSkewMs)
 }
 
@@ -328,6 +335,7 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 				Kind: "authorized",
 				Authorization: &ChannelReadinessScope{
 					VMStartedAt:   int64(startedAt),
+					legacyLogin:   provided && raw["legacyCoachLogin"] == true,
 					GatewayID:     gatewayID,
 					ChannelID:     channelID,
 					WorkspaceID:   wsID,
