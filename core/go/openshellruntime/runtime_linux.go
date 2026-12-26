@@ -293,13 +293,18 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	defer cancel(nil)
 	detach := context.AfterFunc(w.ctx, func() { cancel(context.Cause(w.ctx)) })
 	defer detach()
+	// Include preflight in the same monotonic slot budget as execution.
+	deadline := time.Now().Add(pool.LeaseDuration)
 	first, done := context.WithTimeout(job, 3*time.Second)
 	initial, err := w.admit(first, q)
 	done()
 	if err != nil {
 		return err
 	}
-	probe, finish := context.WithDeadline(job, initial.ExpiresAt)
+	if initial.ExpiresAt.Before(deadline) {
+		deadline = initial.ExpiresAt
+	}
+	probe, finish := context.WithDeadlineCause(job, deadline, pool.ErrStale)
 	err = w.checkWorkspace(probe, initial)
 	if err != nil {
 		finish()
@@ -315,10 +320,6 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	}
 	// A renewal cannot extend this job. Expiry asks work to stop and never
 	// generates a receipt on its own.
-	deadline := initial.ExpiresAt
-	if cap := time.Now().Add(pool.LeaseDuration); deadline.After(cap) {
-		deadline = cap
-	}
 	leased, expire := context.WithDeadlineCause(job, deadline, pool.ErrStale)
 	defer expire()
 	base := producer.Confirmation{WorkerID: p.WorkerID, BootID: w.cfg.Lifecycle.BootID, PlacementID: p.PlacementID, Epoch: p.Epoch, Realm: p.Realm, WorkspaceID: p.WorkspaceID, WorkloadID: q.WorkloadID, AttemptID: rand.Text()}

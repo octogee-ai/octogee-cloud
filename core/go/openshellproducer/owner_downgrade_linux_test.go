@@ -53,12 +53,24 @@ func TestLiveCommittedJournalDowngrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	body, marked := bytes.CutPrefix(raw, []byte(committedHeader))
+	if !marked || committedHeader != "openshell-committed-v2\n" {
+		t.Fatal("missing committed journal version")
+	}
 	var legacy struct{ Last legacyTail }
-	if json.Unmarshal(raw, &legacy) == nil {
-		old, err := json.Marshal(legacy.Last)
-		if err != nil || !bytes.HasPrefix(append(old, '\n'), tail) {
-			t.Fatal("ordinary JSON changed the legacy interrupted-append tail", err)
-		}
+	if err := json.Unmarshal(body, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	old, err := json.Marshal(legacy.Last)
+	if err != nil || bytes.HasPrefix(append(old, '\n'), tail) {
+		t.Fatal("legacy reconstruction must drop staging metadata", err)
+	}
+	var current struct{ Last ownerRecord }
+	if err := json.Unmarshal(body, &current); err != nil {
+		t.Fatal(err)
+	}
+	if exact, err := encodedRecord(current.Last); err != nil || !bytes.Equal(exact, tail) {
+		t.Fatal("current decoder lost interrupted-append tail", err)
 	}
 	if err := o.Close(); err != nil {
 		t.Fatal(err)

@@ -37,7 +37,7 @@ case "$1" in
     done
     block_client launch
     case "$STARTUP" in
-      missing|late|absent|ambiguous) exit 143 ;;
+      missing|late|seventh|absent|ambiguous) exit 143 ;;
       empty) : > "$cid"; exit 143 ;;
       invalid) id=unrelated ;;
     esac
@@ -50,7 +50,7 @@ case "$1" in
     block_client lookup
     if [[ ! -s blocked.pid ]]; then block_client slow_lookup; fi
     [[ -s label && "$*" == "ps --all --quiet --no-trunc --filter label=$(cat label)" ]]
-    if [[ $STARTUP == absent ]]; then exit 0; fi
+    if [[ $STARTUP == absent || ( $STARTUP == seventh && ! -e visible ) ]]; then exit 0; fi
     if [[ $STARTUP == late && ! -e visible ]]; then touch visible; exit 0; fi
     printf '%064d\n' 7
     if [[ $STARTUP == ambiguous ]]; then printf '%064d\n' 8; fi ;;
@@ -107,27 +107,41 @@ esac
 """
 
 
+GO = """#!/bin/bash
+set -eu
+[[ "$TMPDIR" = /* ]] || { echo "relative build TMPDIR" >&2; exit 48; }
+if [[ $STARTUP == build ]]; then exit 46; fi
+if [[ $BLOCK == build ]]; then
+  cd ../..
+  "$PYTHON" -I -c 'import time; time.sleep(0.8); open("compiler-outlived", "w").close()' &
+  echo $! > compiler.pid
+  echo $$ > blocked.pid
+  wait
+  touch outlived
+  exit 46
+fi
+while [[ "$1" != -o ]]; do shift; done
+touch "$2"
+"""
+
+
 class RunnerTests(unittest.TestCase):
-    def invoke(self, expected, *, interrupt=None, image=IMAGE, during_launch=False, **modes):
+    def invoke(self, expected, *, interrupt=None, image=IMAGE, during_launch=False,
+               during_cleanup=False, relative_temp=False, **modes):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "core/go").mkdir(parents=True)
             (root / "temp").mkdir()
-            for name, script in {
-                "docker": DOCKER,
-                "go": '#!/bin/bash\nif [[ $STARTUP == build ]]; then exit 46; fi\nwhile [[ "$1" != -o ]]; do shift; done\ntouch "$2"\n',
-            }.items():
+            (root / "python3").symlink_to(sys.executable)
+            for name, script in {"docker": DOCKER, "go": GO}.items():
                 (root / name).write_text(script)
                 (root / name).chmod(0o755)
-            if modes.get("STARTUP") == "absent":
-                (root / "sleep").write_text("#!/bin/bash\nexit 0\n")
-                (root / "sleep").chmod(0o755)
             if modes.get("STARTUP") == "bad_nonce":
                 (root / "od").write_text("#!/bin/bash\necho malformed\n")
                 (root / "od").chmod(0o755)
             env = dict(
                 PATH=tmp + ":/bin:/usr/bin",
-                TMPDIR=str(root / "temp"),
+                TMPDIR="temp" if relative_temp else str(root / "temp"),
                 PYTHON=sys.executable,
                 BLOCK="",
                 STARTUP="ok",
@@ -137,6 +151,20 @@ class RunnerTests(unittest.TestCase):
                 COLLECTOR="pass",
             )
             env.update(modes)
+            if modes.get("STARTUP") in ("absent", "seventh"):
+                # Advance the retry clock by a second per pair of half-second
+                # pauses. The daemon exposes the fixture after seven seconds.
+                clock = root / "clock"
+                clock.write_text("""
+ticks=0
+sleep() {
+  if [[ $1 != 0.5 ]]; then command sleep "$@"; return; fi
+  ticks=$((ticks+1))
+  if (( ticks % 2 == 0 )); then SECONDS=$((SECONDS+1)); fi
+  if (( ticks == 14 )); then touch visible; fi
+}
+""")
+                env["BASH_ENV"] = str(clock)
             if modes.get("BLOCK") and not interrupt:
                 # Advance Bash's clock only once the offline client has started.
                 clock = root / "clock"
@@ -144,11 +172,17 @@ class RunnerTests(unittest.TestCase):
                     'sleep() { if [[ -s blocked.pid && ! -f advanced ]]; then '
                     ': > advanced; '
                     'if [[ "$BLOCK" == slow_lookup ]]; then SECONDS=$((SECONDS+4)); '
-                    'else SECONDS=$((SECONDS+120)); fi; '
+                    'else SECONDS=$((SECONDS+600)); fi; '
                     'else command sleep "$@"; fi; }\n'
                 )
                 env["BASH_ENV"] = str(clock)
             runner = RUNNER
+            if during_cleanup:
+                runner = root / "cleanup.sh"
+                marker = "trap - EXIT"
+                source = RUNNER.read_text()
+                self.assertEqual(source.count(marker), 1)
+                runner.write_text(source.replace(marker, marker + '\ntouch second\nkill -TERM "$$"'))
             if during_launch:
                 # Signal the parent at the exact boundary between fork and
                 # registration. The child cannot open its FIFO until later.
@@ -195,6 +229,11 @@ class RunnerTests(unittest.TestCase):
                         self.assertEqual(proc.returncode, expected, out)
                         return
                     self.assertEqual(proc.returncode, expected, out)
+                    if during_cleanup:
+                        self.assertTrue((root / "second").exists(), out)
+                    if modes.get("BLOCK") == "build":
+                        self.assertTrue((root / "compiler.pid").exists(), out)
+                        self.assertFalse((root / "compiler-outlived").exists(), out)
                     if modes.get("OWNER") == "hang":
                         self.assertTrue((root / "owner.pid").exists(), out)
                     if modes.get("PASSWORD") == "delayed":
@@ -205,9 +244,9 @@ class RunnerTests(unittest.TestCase):
                         self.assertTrue((root / "blocked.pid").is_file(), out)
                         self.assertFalse((root / "outlived").exists(), out)
                     startup = modes.get("STARTUP")
-                    if blocked == "inspect" or startup in ("build", "bad_nonce"):
+                    if blocked in ("build", "inspect") or startup in ("build", "bad_nonce"):
                         self.assertFalse((root / "launched").exists(), out)
-                    if blocked in ("inspect", "lookup", "remove") or startup in (
+                    if blocked in ("build", "inspect", "lookup", "remove") or startup in (
                         "invalid", "build", "bad_nonce", "ambiguous", "absent"
                     ):
                         self.assertFalse((root / "removed").exists(), out)
@@ -217,7 +256,7 @@ class RunnerTests(unittest.TestCase):
                             (root / "removed").read_text().splitlines(), [f"{7:064d}"]
                         )
                     if blocked == "launch" or startup in (
-                        "missing", "empty", "ambiguous", "late", "absent"
+                        "missing", "empty", "ambiguous", "late", "absent", "seventh"
                     ):
                         self.assertTrue((root / "queried").exists(), out)
                         self.assertRegex(
@@ -273,6 +312,24 @@ class RunnerTests(unittest.TestCase):
 
     def test_stalled_launch_times_out_and_recovers_by_label(self):
         self.invoke(124, BLOCK="launch")
+
+    def test_label_recovery_observes_seventh_second(self):
+        self.invoke(143, STARTUP="seventh")
+
+    def test_term_stops_go_build_and_compiler(self):
+        self.invoke(143, BLOCK="build", interrupt=signal.SIGTERM)
+
+    def test_build_deadline_stops_compiler(self):
+        self.invoke(124, BLOCK="build")
+
+    def test_second_term_during_cleanup(self):
+        self.invoke(143, BLOCK="launch", interrupt=signal.SIGTERM, during_cleanup=True)
+
+    def test_cleanup_signal_preserves_original_failure(self):
+        self.invoke(45, STARTUP="fail", during_cleanup=True)
+
+    def test_relative_tmpdir(self):
+        self.invoke(0, relative_temp=True)
 
     def test_retries_timed_out_label_lookup(self):
         self.invoke(143, BLOCK="slow_lookup", STARTUP="missing", VOLUMES="check")

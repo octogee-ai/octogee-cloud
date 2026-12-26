@@ -8,7 +8,11 @@ image=${1:?expected a local Postgres Alpine image pinned by digest}
   echo "Expected a PostgreSQL image pinned by digest" >&2
   exit 2
 }
+# Keep both the output path and Go's temporary directory stable after chdir.
+if [[ -n ${TMPDIR:-} && $TMPDIR != /* ]]; then export TMPDIR="$PWD/$TMPDIR"; fi
 work=$(mktemp -d)
+build=''
+interrupted=0
 client=''
 cleaning=0
 container=''
@@ -20,31 +24,25 @@ credential=''
 # waiting to open a FIFO must be reachable from the EXIT trap.
 defer_signals() {
   interrupted=0
-  trap 'interrupted=130' INT
-  trap 'interrupted=143' TERM
+  trap 'trap "" INT TERM; interrupted=130' INT
+  trap 'trap "" INT TERM; interrupted=143' TERM
 }
 resume_signals() {
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  if (( interrupted )); then exit "$interrupted"; fi
+  trap 'trap "" INT TERM; exit 130' INT
+  trap 'trap "" INT TERM; exit 143' TERM
+  if (( interrupted )); then trap '' INT TERM; exit "$interrupted"; fi
 }
 stop_client() {
   kill -KILL "$1" 2>/dev/null || :
+  if [[ "$1" == "$build" ]]; then kill -KILL -- "-$build" 2>/dev/null || :; fi
   wait "$1" 2>/dev/null || :
 }
-# A foreground Docker command defers Bash traps until the client exits.
-# Run each setup/cleanup call as a tracked child of this shell, never in
-# command substitution. These calls are serial and share one output file.
-docker_call() {
+# A foreground command defers Bash traps until the client exits.
+wait_client() {
   local deadline=$((SECONDS + $1)) status=0
-  shift
-  if (( ! cleaning )); then defer_signals; fi
-  docker "$@" >"$work/reply" &
-  client=$!
-  if (( ! cleaning )); then resume_signals; fi
   while kill -0 "$client" 2>/dev/null; do
     if (( SECONDS >= deadline )); then
-      echo "Docker ${1} timed out" >&2
+      echo "${2} timed out" >&2
       stop_client "$client"
       client=''
       return 124
@@ -54,6 +52,16 @@ docker_call() {
   wait "$client" || status=$?
   client=''
   return "$status"
+}
+# Keep setup/cleanup calls in this shell, never in command substitution.
+docker_call() {
+  local timeout=$1
+  shift
+  if (( ! cleaning )); then defer_signals; fi
+  docker "$@" >"$work/reply" &
+  client=$!
+  if (( ! cleaning )); then resume_signals; fi
+  wait_client "$timeout" "Docker ${1}"
 }
 # Docker records the full ID before starting the fixture, even if startup
 # then fails without printing anything. Never accept a name or prefix.
@@ -67,30 +75,31 @@ read_container() {
 # The daemon can create the container before the CLI writes its ID. Recover
 # only a single full ID matching this launch, including stopped containers.
 recover_container() {
-  local id attempt budget deadline=$((SECONDS + 10))
+  local id budget deadline=$((SECONDS + 10))
   [[ ! -s "$work/cid" && ! -L "$work/cid" ]] || return 1
   # Creation may still be in flight. Retry slow or empty listings within
   # ten seconds total, leaving a separate ten seconds for removal.
-  for ((attempt=0; attempt<=10; attempt++)); do
-    if (( attempt && SECONDS < deadline )); then sleep 0.5 || return 1; fi
+  while (( SECONDS < deadline )); do
     budget=$((deadline - SECONDS))
-    if (( budget <= 0 )); then return 1; fi
     if (( budget > 3 )); then budget=3; fi
-    docker_call "$budget" ps --all --quiet --no-trunc --filter "label=$label" || continue
-    id=$(<"$work/reply") || return 1
-    [[ -n "$id" ]] || continue
-    [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
-    container=$id
-    return 0
+    if docker_call "$budget" ps --all --quiet --no-trunc --filter "label=$label"; then
+      id=$(<"$work/reply") || return 1
+      if [[ -n "$id" ]]; then
+        [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+        container=$id
+        return 0
+      fi
+    fi
+    if (( SECONDS < deadline )); then sleep 0.5 || return 1; fi
   done
   return 1
 }
 cleanup() {
   local result=$? failed=0 pid
-  trap - EXIT
   trap '' INT TERM
+  trap - EXIT
   cleaning=1
-  # Stop only our local Docker clients. A failed collector can strand the
+  # Stop only our tracked children. A failed collector can strand the
   # owner waiting for a marker, even when the daemon cannot remove the fixture.
   for pid in "$client" "$owner" "$collector" "$credential"; do
     if [[ -n "$pid" ]]; then stop_client "$pid"; fi
@@ -111,11 +120,23 @@ cleanup() {
   exit "$result"
 }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+resume_signals
 docker_call 10 image inspect --format '{{.Architecture}}' "$image"
 arch=$(<"$work/reply")
-(cd core/go && GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -mod=readonly -c -o "$work/live.test" ./openshellruntime)
+# exec preserves the tracked PID. A dedicated process group lets cancellation
+# stop compiler children too, without signalling the caller's process group.
+defer_signals
+GOOS=linux GOARCH="$arch" CGO_ENABLED=0 python3 -I -c '
+import os, sys
+os.setpgrp()
+os.chdir("core/go")
+os.execvp("go", sys.argv[1:])
+' go test -mod=readonly -c -o "$work/live.test" ./openshellruntime &
+client=$!
+build=$client
+resume_signals
+wait_client 300 "Go fixture build"
+build=''
 chmod 0555 "$work/live.test"
 nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
 [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || {

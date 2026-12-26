@@ -63,6 +63,28 @@ func (h *witnessHistory) Placement(ctx context.Context, id string, epoch uint64,
 	// its reservation was durable. A later fence may reach history before
 	// Confirm. Keep the admitted snapshot for that ordinal only. Stops
 	// still see the fence, and the collector applies its own cutoff.
+	// Use the earliest observed cutoff for this binding. A lagging
+	// replica cannot retract it or change the treatment of an opening
+	// which already passed admission before the fence was learned.
+	if prior, ok := h.fences.Load(id); ok {
+		fence := prior.(pool.Placement)
+		if !sameBinding(p, fence) {
+			return pool.Placement{}, pool.ErrStale
+		}
+		switch p.Phase {
+		case "active":
+			if !p.FencedAt.IsZero() {
+				return pool.Placement{}, pool.ErrStale
+			}
+			p = fence
+		case "fenced", "verified":
+			if fence.FencedAt.Before(p.FencedAt) {
+				p = fence
+			}
+		default:
+			return pool.Placement{}, pool.ErrStale
+		}
+	}
 	if p.Phase == "fenced" || p.Phase == "verified" {
 		if p.FencedAt.IsZero() || p.FencedAt.Before(p.ConfirmedAt) {
 			return pool.Placement{}, pool.ErrStale
@@ -77,14 +99,6 @@ func (h *witnessHistory) Placement(ctx context.Context, id string, epoch uint64,
 			}
 			return h.expected, nil
 		}
-	} else if prior, ok := h.fences.Load(id); ok {
-		fence := prior.(pool.Placement)
-		if !sameBinding(p, fence) || !h.opening.IsZero() || p.Phase != "active" || !p.FencedAt.IsZero() {
-			return pool.Placement{}, pool.ErrStale
-		}
-		// Preserve the observed fence in durable stop evidence, so a
-		// restart with the stale reader cannot reopen this placement.
-		return fence, nil
 	}
 	return p, nil
 }
