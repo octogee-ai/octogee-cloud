@@ -582,9 +582,9 @@ func TestExplicitMaxTokensAbove65536ReservesFullCeiling(t *testing.T) {
 	}
 
 	ctx, now := t.Context(), h.now()
-	// gpt-6.3-astra output rate is $40/MTok ($50/MTok with 1.25x multiplier).
-	// 65,536 output tokens cost $3.2768 at 1.25x, whereas 128,000 output tokens cost $6.40 at 1.25x.
-	// Fund $3.50: enough to cover 65,536 tokens, NOT enough to cover 128,000 tokens.
+	// gpt-6.3-astra output rate is 40/MTok (50/MTok with 1.25x multiplier).
+	// 65,536 output tokens cost 3.2768 at 1.25x, whereas 128,000 output tokens cost 6.40 at 1.25x.
+	// Fund 3.50: enough to cover 65,536 tokens, NOT enough to cover 128,000 tokens.
 	if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{
 		OwnerUID: "u1", DeltaUsd: 3.50, IdempotencyKey: "bal-350", NowMs: now,
 	}); err != nil {
@@ -637,7 +637,7 @@ func TestExplicitMaxTokensAbove65536ReservesFullCeiling(t *testing.T) {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			if rec.Code != http.StatusPaymentRequired {
-				t.Fatalf("expected 402 for %s with $3.50 balance, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+				t.Fatalf("expected 402 for %s with 3.50 balance, got %d (%s)", tc.name, rec.Code, rec.Body.String())
 			}
 		})
 	}
@@ -645,7 +645,7 @@ func TestExplicitMaxTokensAbove65536ReservesFullCeiling(t *testing.T) {
 		t.Fatalf("expected 0 upstream calls for unaffordable explicit 128000 max_tokens, got %d", upstreamCalls.Load())
 	}
 
-	// Top up to $10.00 (covers 128,000 tokens = $6.40 at 1.25x): request succeeds and reserves the full ~$6.40 in flight.
+	// Top up to 10.00 (covers 128,000 tokens = 6.40 at 1.25x): request succeeds and reserves the full ~6.40 in flight.
 	if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{
 		OwnerUID: "u1", DeltaUsd: 6.50, IdempotencyKey: "bal-topup-650", NowMs: now,
 	}); err != nil {
@@ -657,12 +657,12 @@ func TestExplicitMaxTokensAbove65536ReservesFullCeiling(t *testing.T) {
 	recOK := httptest.NewRecorder()
 	h.ServeHTTP(recOK, reqOK)
 	if recOK.Code != http.StatusOK {
-		t.Fatalf("expected 200 for explicit 128000 max_tokens with $10.00 balance, got %d (%s)", recOK.Code, recOK.Body.String())
+		t.Fatalf("expected 200 for explicit 128000 max_tokens with 10.00 balance, got %d (%s)", recOK.Code, recOK.Body.String())
 	}
 	mu.Lock()
 	gotHold := inFlightHold
 	mu.Unlock()
 	if gotHold < 6.40 {
-		t.Fatalf("expected in-flight reservation to cover full 128000 tokens (>= $6.40 at 1.25x), got %v", gotHold)
+		t.Fatalf("expected in-flight reservation to cover full 128000 tokens (>= 6.40 at 1.25x), got %v", gotHold)
 	}
 }

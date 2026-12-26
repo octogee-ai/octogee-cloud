@@ -42,7 +42,9 @@ func TestGatewayBlobRequests(t *testing.T) {
 		{"manifest/read-url", recoveryObject{}, 200, ".files/manifest.json"},
 		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0", "size": 2}, 200, ".files/manifest.json"},
 		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0", "size": 10 << 20}, 200, ".files/manifest.json"},
-		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0"}, 400, ""},
+		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0"}, 200, ".files/manifest.json"},
+		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0", "size": nil}, 400, ""},
+		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0", "size": "2"}, 400, ""},
 		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0", "size": 0}, 400, ""},
 		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0", "size": -1}, 400, ""},
 		{"manifest/write-url", recoveryObject{"ifGenerationMatch": "0", "size": 10<<20 + 1}, 400, ""},
@@ -77,9 +79,13 @@ func TestGatewayBlobRequests(t *testing.T) {
 			t.Fatal(blobs.previous)
 		}
 		if tc.path == "manifest/write-url" {
-			wantSize, _ := integer(tc.input["size"])
-			if blobs.previous.ContentLength == nil || *blobs.previous.ContentLength != wantSize {
-				t.Fatalf("manifest/write-url did not bind ContentLength=%d: %+v", wantSize, blobs.previous)
+			if _, hasSize := tc.input["size"]; hasSize {
+				wantSize, _ := integer(tc.input["size"])
+				if blobs.previous.ContentLength == nil || *blobs.previous.ContentLength != wantSize {
+					t.Fatalf("manifest/write-url did not bind ContentLength=%d: %+v", wantSize, blobs.previous)
+				}
+			} else if blobs.previous.ContentLength != nil {
+				t.Fatalf("legacy manifest/write-url omitting size should not set ContentLength: %+v", blobs.previous)
 			}
 		}
 		if tc.path == "upload-url" && (blobs.previous.ContentLength == nil || *blobs.previous.ContentLength != 3) {
