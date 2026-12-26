@@ -72,7 +72,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 		select {
 		case probe := <-seen:
 			if probe != request {
-				t.Fatalf("got probe %q, want %q", probe, request)
+				t.Errorf("got probe %q, want %q", probe, request)
 			}
 		default:
 			t.Fatal("guest was not polled")
@@ -80,7 +80,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 		rec, err := db.FleetRegistry.Get(ctx, id)
 		check(err)
 		if rec.Heartbeat["status"] != "ready" || rec.Heartbeat["coachReadyForBoot"] != want {
-			t.Fatalf("unexpected heartbeat %+v, want boot %v", rec.Heartbeat, want)
+			t.Errorf("unexpected heartbeat %+v, want boot %v", rec.Heartbeat, want)
 		}
 	}
 	tick(nil, slug, nil) // Old guest.
@@ -94,6 +94,14 @@ func TestPostgresWakeCoach(t *testing.T) {
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": rt["vm"]}, nil))
 	tick(start, slug, float64(0))
 	tick(start+1, slug, float64(start+1))
+	// Simulate a delayed report from the old assignment arriving after
+	// cutover on a running VM. A newer epoch must probe again.
+	check(db.Gateways.PatchAssignment(ctx, id, "u", map[string]any{"epoch": 2}, nil))
+	late := start + 1
+	check(deps.WriteHeartbeat(ctx, id, heartbeat.GatewayHeartbeatRecord{
+		Status: "ready", MountedCustomers: []string{slug}, HasAssignment: true, CoachConnectedAt: &late}))
+	tick(0, slug, float64(0))
+	tick(start+1, slug, float64(start+1))
 	// A return removes the owner. The empty VM must never wait on Coach.
 	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "wake.return"}, func(tx *platformstate.Store) error {
 		if err := tx.Gateways.DeleteAssignment(ctx, id, "u", nil); err != nil {
@@ -102,5 +110,5 @@ func TestPostgresWakeCoach(t *testing.T) {
 		return tx.Users.SetGatewayMirror(ctx, "u", nil, nil)
 	}))
 	tick(nil, "", nil)
-	tick(0, slug, nil)
+	tick(nil, "", nil)
 }

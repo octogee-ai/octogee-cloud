@@ -28,9 +28,9 @@ func waitingForVMHeartbeat(rt *platformstate.FleetRegistryRecord) bool {
 	}
 	// A responsive supervisor can precede the owner's Mattermost subscription.
 	// Empty Builders and older supervisors have no Coach gate.
-	if raw := rt.Heartbeat["coachReadyForBoot"]; raw != nil {
+	if raw := rt.Heartbeat["coachReadyForBoot"]; rt.WakeGateActive() {
 		boot, valid := parseJSONNumberInt64(raw)
-		return !valid || boot != started
+		return !rt.WakeOwnerMatches() || !valid || boot != started
 	}
 	return false
 }

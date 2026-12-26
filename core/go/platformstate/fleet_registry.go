@@ -6,6 +6,9 @@ import (
 )
 
 type FleetRegistryRecord struct {
+	// WakeAssignment is derived in the same snapshot as the heartbeat, never
+	// written back as registry metadata or exposed on the registry wire.
+	WakeAssignment          string         `json:"-"`
 	GatewayID               string         `json:"gatewayId"`
 	Release                 int            `json:"release"`
 	Lifecycle               string         `json:"lifecycle"`
@@ -86,6 +89,7 @@ func decodeFleetRegistryRow(row map[string]any) (*FleetRegistryRecord, error) {
 	}
 	var rec FleetRegistryRecord
 	rec.GatewayID = gwID
+	rec.WakeAssignment, _ = rowString(row, "wake_assignment")
 	rec.Release, _ = rowInt(row, "release")
 	rec.Lifecycle, _ = rowString(row, "lifecycle")
 	if v, ok := rowInt64(row, "retired_at"); ok {
@@ -146,12 +150,49 @@ type FleetRegistryRepo struct {
 	session Session
 }
 
+// A retained VM keeps its owner metadata after return. Only the current
+// assignment can authorize a probe. Bind the receipt even across a return
+// and reassign to the same owner without putting an owner UID in telemetry.
+// The assignment primary key covers this lookup. Shared rows skip it.
+const fleetRead = `SELECT f.*, CASE WHEN f.runtime='gce-vm' THEN (
+ SELECT CASE WHEN count(*)=0 THEN ''
+ WHEN count(*)=1 AND bool_and(a.uid=f.vm_instance->>'ownerUid' AND a.slug=f.vm_instance->>'builderSlug')
+ THEN max(encode(sha256(convert_to(jsonb_build_array(a.gateway_id,a.uid,a.slug,a.epoch,a.created_at)::text,'UTF8')),'hex'))
+ ELSE 'conflict' END
+ FROM $schema.gateway_assignments a WHERE a.gateway_id=f.gateway_id
+ ) END AS wake_assignment FROM $schema.fleet_registry f`
+
+func (r *FleetRegistryRecord) HasWakeOwner() bool {
+	return r.WakeAssignment != "" && r.WakeAssignment != "conflict"
+}
+
+// WakeReceiptCurrent distinguishes participating writers from old Fleet
+// versions that update lastHeartbeatAt but deep-merge a stale receipt.
+func (r *FleetRegistryRecord) WakeReceiptCurrent() bool {
+	h := r.Heartbeat
+	switch h["coachObservedAt"].(type) {
+	case float64, int64:
+		return h["coachObservedAt"] == h["lastHeartbeatAt"]
+	}
+	return false
+}
+
+// An unassigned VM has no channel to wait on. A legacy response to an
+// explicit probe only exempts its own assignment, not the next owner.
+func (r *FleetRegistryRecord) WakeGateActive() bool {
+	return r.WakeAssignment != "" && r.WakeReceiptCurrent() && (!r.WakeOwnerMatches() || r.Heartbeat["coachReadyForBoot"] != nil)
+}
+
+func (r *FleetRegistryRecord) WakeOwnerMatches() bool {
+	return r.HasWakeOwner() && r.Heartbeat["coachAssignment"] == r.WakeAssignment
+}
+
 func (r *FleetRegistryRepo) Get(ctx context.Context, gatewayID string) (*FleetRegistryRecord, error) {
-	row, err := SelectByKey(ctx, r.session, "fleetRegistry.get", RecordTarget{Table: fleetRegistryTable, Key: []any{gatewayID}})
-	if err != nil || row == nil {
+	rows, err := SelectRecords(ctx, r.session, "fleetRegistry.get", fleetRead+" WHERE gateway_id=$1::text", gatewayID)
+	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
-	return decodeFleetRegistryRow(row)
+	return decodeFleetRegistryRow(rows[0])
 }
 
 func (r *FleetRegistryRepo) GetMany(ctx context.Context, gatewayIDs []string) (map[string]FleetRegistryRecord, error) {
@@ -159,7 +200,7 @@ func (r *FleetRegistryRepo) GetMany(ctx context.Context, gatewayIDs []string) (m
 	if len(gatewayIDs) == 0 {
 		return out, nil
 	}
-	rows, err := SelectRecords(ctx, r.session, "fleetRegistry.getMany", "SELECT * FROM $schema.fleet_registry WHERE gateway_id = ANY($1::text[]) ORDER BY gateway_id", gatewayIDs)
+	rows, err := SelectRecords(ctx, r.session, "fleetRegistry.getMany", fleetRead+" WHERE gateway_id = ANY($1::text[]) ORDER BY gateway_id", gatewayIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -177,15 +218,15 @@ func (r *FleetRegistryRepo) List(ctx context.Context, runtimeFilter string) ([]F
 	var rows []map[string]any
 	var err error
 	if runtimeFilter == "" {
-		rows, err = SelectRecords(ctx, r.session, "fleetRegistry.list", "SELECT * FROM $schema.fleet_registry ORDER BY gateway_id")
+		rows, err = SelectRecords(ctx, r.session, "fleetRegistry.list", fleetRead+" ORDER BY gateway_id")
 	} else {
-		rows, err = SelectRecords(ctx, r.session, "fleetRegistry.list", "SELECT * FROM $schema.fleet_registry WHERE runtime = $1::text ORDER BY gateway_id", runtimeFilter)
+		rows, err = SelectRecords(ctx, r.session, "fleetRegistry.list", fleetRead+" WHERE runtime = $1::text ORDER BY gateway_id", runtimeFilter)
 	}
 	return decodeFleetRows(rows, err)
 }
 
 func (r *FleetRegistryRepo) ListNativeReturnHolds(ctx context.Context) ([]FleetRegistryRecord, error) {
-	return decodeFleetRows(SelectRecords(ctx, r.session, "fleetRegistry.listNativeReturnHolds", "SELECT * FROM $schema.fleet_registry WHERE runtime='gce-vm' AND vm_home->>'returnOperationId' <> '' ORDER BY gateway_id"))
+	return decodeFleetRows(SelectRecords(ctx, r.session, "fleetRegistry.listNativeReturnHolds", fleetRead+" WHERE runtime='gce-vm' AND vm_home->>'returnOperationId' <> '' ORDER BY gateway_id"))
 }
 
 func decodeFleetRows(rows []map[string]any, err error) ([]FleetRegistryRecord, error) {
@@ -204,7 +245,7 @@ func decodeFleetRows(rows []map[string]any, err error) ([]FleetRegistryRecord, e
 }
 
 func (r *FleetRegistryRepo) FindByVMInstanceID(ctx context.Context, instanceID string) (*FleetRegistryRecord, error) {
-	rows, err := SelectRecords(ctx, r.session, "fleetRegistry.findByVmInstanceId", "SELECT * FROM $schema.fleet_registry WHERE vm_instance_id = $1::text", instanceID)
+	rows, err := SelectRecords(ctx, r.session, "fleetRegistry.findByVmInstanceId", fleetRead+" WHERE vm_instance_id = $1::text", instanceID)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
@@ -235,9 +276,12 @@ func (r *FleetRegistryRepo) RecordHeartbeat(ctx context.Context, gatewayID strin
 	key := RecordKey{Aggregate: "fleet-registry", Key: gatewayID}
 	tag, err := r.session.Exec(
 		ctx, "fleetRegistry.recordHeartbeat", key,
-		`UPDATE $schema.fleet_registry
-		 SET heartbeat = $schema.jsonb_merge_deep(heartbeat, $1::jsonb || jsonb_build_object('lastHeartbeatAt', $schema.now_ms()))
-		 WHERE gateway_id = $2::text RETURNING revision`,
+		`WITH stamp AS MATERIALIZED (SELECT $schema.now_ms() AS ms)
+		 UPDATE $schema.fleet_registry
+		 SET heartbeat = $schema.jsonb_merge_deep(heartbeat, $1::jsonb
+		   || jsonb_build_object('lastHeartbeatAt', stamp.ms)
+		   || CASE WHEN $1::jsonb ? 'coachReadyForBoot' THEN jsonb_build_object('coachObservedAt', stamp.ms) ELSE '{}'::jsonb END)
+		 FROM stamp WHERE gateway_id = $2::text RETURNING revision`,
 		string(raw), gatewayID,
 	)
 	if err != nil {

@@ -8,14 +8,14 @@ import (
 // Once per occupied VM boot, wait for the workspace Coach to authenticate.
 // A retained process can survive suspension with a stale connection timestamp.
 func wakeCoachSlug(rt platformstate.FleetRegistryRecord) string {
-	if value(rt.Runtime) != "gce-vm" {
+	if value(rt.Runtime) != "gce-vm" || !rt.HasWakeOwner() {
 		return ""
 	}
 	slug := textField(rt.VMInstance, "builderSlug")
 	boot := number(rt.VM["startedAt"])
 	mounted, _ := rt.Heartbeat["mountedCustomers"].([]any)
 	if boot > 0 && rt.VM["status"] == "RUNNING" && rt.Heartbeat["status"] == "ready" &&
-		number(rt.Heartbeat["coachReadyForBoot"]) == boot && len(mounted) == 1 && mounted[0] == slug {
+		rt.WakeReceiptCurrent() && rt.WakeOwnerMatches() && number(rt.Heartbeat["coachReadyForBoot"]) == boot && len(mounted) == 1 && mounted[0] == slug {
 		return ""
 	}
 	return slug
@@ -27,23 +27,23 @@ func wakeCoachSlug(rt platformstate.FleetRegistryRecord) string {
 func recordWakeCoach(report map[string]any, rt platformstate.FleetRegistryRecord, rec heartbeat.GatewayHeartbeatRecord, now int64) {
 	const field = "coachReadyForBoot"
 	slug := textField(rt.VMInstance, "builderSlug")
-	if !rec.HasAssignment || slug == "" {
-		if rt.Heartbeat[field] != nil {
-			report[field] = nil
-		}
+	// A participating writer also marks empty and legacy observations.
+	// A different owner arriving before the next tick must not inherit either.
+	report[field] = nil
+	report["coachAssignment"] = ""
+	if !rec.HasAssignment || !rt.HasWakeOwner() || slug == "" {
 		return
 	}
+	report["coachAssignment"] = rt.WakeAssignment
 	mounted := len(rec.MountedCustomers) == 1 && rec.MountedCustomers[0] == slug
 	if wakeCoachSlug(rt) == "" {
+		report[field] = rt.Heartbeat[field]
 		if !mounted || rec.Status != "ready" {
 			report[field] = float64(0)
 		}
 		return
 	}
 	if rec.CoachConnectedAt == nil {
-		if rt.Heartbeat[field] != nil {
-			report[field] = nil
-		}
 		return
 	}
 	boot := number(rt.VM["startedAt"])

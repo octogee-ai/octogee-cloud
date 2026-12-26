@@ -1105,7 +1105,8 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 					recordWakeCoach(report, runtime, rec, nowFn().UnixMilli())
 				}
 			}
-			if sameHeartbeat(records[id].Heartbeat, report, nowFn().UnixMilli()) {
+			rt := records[id]
+			if _, gated := report["coachReadyForBoot"]; (!gated || rt.WakeReceiptCurrent()) && sameHeartbeat(rt.Heartbeat, report, nowFn().UnixMilli()) {
 				return nil
 			}
 			prevKey := heartbeatWakeKey(records[id].Heartbeat)

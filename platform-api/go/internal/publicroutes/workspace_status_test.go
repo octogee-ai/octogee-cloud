@@ -60,16 +60,39 @@ func TestWorkspaceGatewayStatusWire(t *testing.T) {
 	u.ActivationLease = nil
 	const boot = now - 30000
 	reg := platformstate.FleetRegistryRecord{GatewayID: id, Lifecycle: "serving", Runtime: new("gce-vm"),
-		VM:        map[string]any{"status": "RUNNING", "startedAt": boot},
+		WakeAssignment: "fixture", VM: map[string]any{"status": "RUNNING", "startedAt": boot},
 		Heartbeat: map[string]any{"status": "ready", "lastHeartbeatAt": now}}
 	s.registry[id] = reg
 	verify("ready", "null")
+	reg.Heartbeat["coachObservedAt"] = now
+	reg.Heartbeat["coachAssignment"] = "fixture"
 	for _, ack := range []any{0, boot - 1, "invalid"} {
 		reg.Heartbeat["coachReadyForBoot"] = ack
 		verify("booting", "null")
 	}
 	reg.Heartbeat["coachReadyForBoot"] = boot
 	verify("ready", "null")
+	reg.WakeAssignment = "next-assignment"
+	s.registry[id] = reg
+	verify("booting", "null")
+	reg.WakeAssignment = "fixture"
+	s.registry[id] = reg
 	reg.VM["status"] = "STAGING"
 	verify("booting", "null")
+	reg.VM["status"] = "RUNNING"
+	reg.VM["startedAt"] = now + 1
+	reg.Heartbeat["lastHeartbeatAt"] = now + 2
+	verify("ready", "null")
+	reg.Heartbeat["coachObservedAt"] = now + 2
+	verify("booting", "null")
+}
+
+func TestWorkspaceBadgeAfterFleetRollback(t *testing.T) {
+	// An older Fleet controller stamps only lastHeartbeatAt after reboot.
+	reg := &platformstate.FleetRegistryRecord{GatewayID: "vm", Runtime: new("gce-vm"), Lifecycle: "serving",
+		VM:        map[string]any{"status": "RUNNING", "startedAt": int64(3000)},
+		Heartbeat: map[string]any{"status": "ready", "coachReadyForBoot": int64(1000), "coachObservedAt": int64(2000), "lastHeartbeatAt": int64(4000), "coachAssignment": "fixture"}}
+	if got := workspaceRuntimeStatus(reg, "vm", 4100); got != "ready" {
+		t.Fatalf("stale receipt survived writer rollback: %s", got)
+	}
 }

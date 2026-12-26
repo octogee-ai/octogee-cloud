@@ -58,6 +58,9 @@ func TestResumedBuilderReadiness(t *testing.T) {
 				VM: placementRow{"startedAt": tc.start}, VMInstance: placementRow{"replicas": 1},
 				Heartbeat: placementRow{"status": "ready", "startedAt": now - 600000, "lastHeartbeatAt": tc.heartbeat, "mountedCustomers": []any{"alex"}}}
 			if tc.coachBoot != nil {
+				rt.WakeAssignment = "fixture"
+				rt.Heartbeat["coachAssignment"] = "fixture"
+				rt.Heartbeat["coachObservedAt"] = tc.heartbeat
 				rt.Heartbeat["coachReadyForBoot"] = tc.coachBoot
 			}
 			if tc.power != "" {
