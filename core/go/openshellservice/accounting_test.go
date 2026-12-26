@@ -1,0 +1,198 @@
+package openshellservice
+
+import (
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
+)
+
+func TestUsageArchiveCorrections(t *testing.T) {
+	ctx := t.Context()
+	s, q, events := journal(t)
+	q.FromMS = time.Now().UTC().Truncate(24 * time.Hour).Add(-48 * time.Hour).UnixMilli()
+	q.ToMS = q.FromMS + 86400000
+	from := time.UnixMilli(q.FromMS)
+	p := pool.Placement{PlacementID: "lease", Epoch: 3, TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: "node", WorkspaceID: "uid", ReservedAt: from.Add(-time.Minute), ConfirmedAt: from.Add(-time.Second), ExpiresAt: from.Add(time.Minute), FencedAt: from.Add(10 * time.Second)}
+	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$1,removed_at=$2 WHERE id='lease'", p, from.Add(20*time.Second))
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.allocations(placement,tenant,builder,worker,epoch,creating,removing,started_at,stopped_at)
+ VALUES('lease','owner','builder','node',3,true,true,$1,$2)`, p.ConfirmedAt, from.Add(20*time.Second))
+	events[0].UnixMS = q.FromMS - 250
+	events[1].UnixMS = q.FromMS + 1000
+	requireOK(t, s.Collect(ctx, "node", events[:1]))
+	pub, priv, err := ed25519.GenerateKey(nil)
+	requireOK(t, err)
+	a := UsageArchive{DB: s.db, Authority: pub}
+	requireOK(t, a.Install(ctx))
+	requireOK(t, a.Install(ctx))
+	sample := ClockSample{WorkerID: "node", BootID: "boot", MonotonicMS: 20000, UTCMS: events[0].UnixMS, UncertaintyMS: 10}
+	sign := func(offset int64) []ClockProof {
+		c := sample
+		c.UTCMS += offset
+		raw, err := json.Marshal(c)
+		requireOK(t, err)
+		return []ClockProof{{Sample: c, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), raw...))}}
+	}
+	first, err := a.Refresh(ctx, q, 0, sign(0))
+	if err != nil || first.Pending != 1 || first.BuilderMS != 0 || first.AllocatedMS != 20000 || first.Revision != 1 {
+		t.Fatal("open session", first, err)
+	}
+	requireOK(t, s.Collect(ctx, "node", events[1:]))
+	bad := sign(0)
+	bad[0].Sample.UTCMS++
+	if _, err := a.Refresh(ctx, q, 1, bad); err == nil {
+		t.Fatal("accepted forged reference")
+	}
+	drift, err := a.Refresh(ctx, q, 1, sign(2000))
+	if err != nil || drift.Pending != 1 || drift.BuilderMS != 0 || drift.UnverifiedBoots != 1 {
+		t.Fatal("drift", drift, err)
+	}
+	missing, err := a.Refresh(ctx, q, 2, nil)
+	if err != nil || missing.Pending != 1 || missing.BuilderMS != 0 || missing.UnverifiedBoots != 1 {
+		t.Fatal("missing clock", missing, err)
+	}
+	fixed, err := a.Refresh(ctx, q, 3, sign(0))
+	if err != nil || fixed.BuilderMS != 1000 || fixed.SessionMS != 1000 || fixed.AllocatedMS != 20000 || fixed.Pending != 0 || fixed.UnverifiedBoots != 0 || fixed.Revision != 4 {
+		t.Fatal("correction", fixed, err)
+	}
+	if _, err := a.Refresh(ctx, q, 2, sign(0)); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("stale correction", err)
+	}
+	repeat, err := a.Refresh(ctx, q, 4, sign(0))
+	if err != nil || repeat.Revision != 4 {
+		t.Fatal("duplicate", repeat, err)
+	}
+	history, err := a.Read(ctx, q, true)
+	if err != nil || len(history) != 4 || history[0].Pending != 1 || history[3].BuilderMS != 1000 {
+		t.Fatal("audit", history, err)
+	}
+	later := sample
+	later.UTCMS += 100
+	later.MonotonicMS += 100
+	raw, err := json.Marshal(later)
+	requireOK(t, err)
+	proofs := append(sign(0), ClockProof{Sample: later, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), raw...))})
+	multi, err := a.Refresh(ctx, q, 4, proofs)
+	if err != nil || multi.Revision != 5 || multi.BuilderMS != 1000 {
+		t.Fatal("long boot", multi, err)
+	}
+	proofs[0], proofs[1] = proofs[1], proofs[0]
+	reordered, err := a.Refresh(ctx, q, 5, proofs)
+	if err != nil || reordered.Revision != 5 {
+		t.Fatal("same evidence reordered", reordered, err)
+	}
+	other := q
+	other.TenantID = "elsewhere"
+	if _, err := a.Read(ctx, other, false); err == nil {
+		t.Fatal("cross-tenant read")
+	}
+	more := q
+	more.ToMS += 86400000
+	if _, err := a.Read(ctx, more, false); err == nil {
+		t.Fatal("partial history")
+	}
+	conflict := events[0]
+	conflict.SessionID = "different"
+	if err := s.Collect(ctx, "node", []usage.Event{conflict}); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal(err)
+	}
+	corrected, err := a.Refresh(ctx, q, 5, sign(0))
+	if err != nil || corrected.BuilderMS != 0 || corrected.Pending == 0 || corrected.Revision != 6 {
+		t.Fatal("late dispute", corrected, err)
+	}
+}
+
+func TestUsageArchiveRetention(t *testing.T) {
+	ctx := t.Context()
+	s, q, _ := journal(t)
+	a := UsageArchive{DB: s.db}
+	requireOK(t, a.Install(ctx))
+	q.FromMS = time.Now().UTC().Truncate(24 * time.Hour).Add(-180 * 24 * time.Hour).UnixMilli()
+	q.ToMS = q.FromMS + 86400000
+	if _, err := a.Refresh(ctx, q, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	other := q
+	other.BuilderID = "other"
+	if _, err := a.Refresh(ctx, other, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Prune(ctx, q.TenantID, q.BuilderID, 0); err == nil {
+		t.Fatal("implicit deletion")
+	}
+	if n, err := a.Prune(ctx, q.TenantID, q.BuilderID, 90); err != nil || n != 1 {
+		t.Fatal("expected one retired day", n, err)
+	}
+	if _, err := a.Read(ctx, q, false); err == nil {
+		t.Fatal("expired day visible")
+	}
+	if _, err := a.Refresh(ctx, q, 0, nil); err == nil {
+		t.Fatal("resurrected expired day")
+	}
+	if rows, err := a.Read(ctx, other, false); err != nil || len(rows) != 1 {
+		t.Fatal("other owner affected", rows, err)
+	}
+}
+
+func TestUsageArchiveIndexedHistory(t *testing.T) {
+	ctx := t.Context()
+	s, q, _ := journal(t)
+	a := UsageArchive{DB: s.db}
+	requireOK(t, a.Install(ctx))
+	q.FromMS = time.Now().UTC().Truncate(24 * time.Hour).Add(-48 * time.Hour).UnixMilli()
+	q.ToMS = q.FromMS + 86400000
+	// Exercise a retained population far beyond the live replay cap.
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_days(tenant,builder,day_ms,revision,summary)
+ SELECT 'owner','builder-'||i,$1::bigint-j::bigint*86400000,1,$2::jsonb
+ FROM generate_series(1,2000) i CROSS JOIN generate_series(0,29) j`, q.FromMS, DailyTotals{BuilderMS: 1})
+	s.mustExec(t, ctx, "ANALYZE openshell_test.usage_days")
+	q.BuilderID = "builder-1000"
+	q.FromMS -= 29 * 86400000
+	rows, err := a.Read(ctx, q, false)
+	if err != nil || len(rows) != 30 || rows[0].FromMS != q.FromMS || rows[29].BuilderMS != 1 {
+		t.Fatal("monthly owner window", len(rows), err)
+	}
+	var plan string
+	requireOK(t, s.db.QueryRow(ctx, `EXPLAIN (FORMAT JSON) SELECT day_ms,revision,as_of,summary FROM openshell_test.usage_days
+ WHERE tenant=$1 AND builder=$2 AND day_ms>=$3 AND day_ms<$4 ORDER BY day_ms,revision`, q.TenantID, q.BuilderID, q.FromMS, q.ToMS).Scan(&plan))
+	if !strings.Contains(plan, "usage_days_pkey") {
+		t.Fatal("unindexed history", plan)
+	}
+}
+
+// Keep interactive limits unchanged while permitting a bounded offline
+// correction beyond 50,000 observations on one boot.
+func TestUsageArchiveBeyondInteractiveLimit(t *testing.T) {
+	ctx := t.Context()
+	s, q, events := journal(t)
+	q.FromMS = time.Now().UTC().Truncate(24 * time.Hour).Add(-48 * time.Hour).UnixMilli()
+	q.ToMS = q.FromMS + 86400000
+	from := time.UnixMilli(q.FromMS)
+	p := pool.Placement{PlacementID: "lease", Epoch: 3, TenantID: q.TenantID, BuilderID: q.BuilderID, WorkerID: "node", WorkspaceID: "uid", ReservedAt: from.Add(-time.Minute), ConfirmedAt: from, ExpiresAt: from.Add(time.Minute), FencedAt: from.Add(time.Minute)}
+	s.mustExec(t, ctx, "UPDATE openshell_test.placements SET body=$1 WHERE id='lease'", p)
+	s.mustExec(t, ctx, "INSERT INTO openshell_test.usage_sources(worker,boot,anchor,recorded,highest) VALUES ('node','boot',$1,50002,50002)", q.FromMS)
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_events(worker,boot,seq,tenant,builder,elapsed,body)
+ SELECT 'node','boot',i,'owner','builder',i,
+   (CASE WHEN i%2=1 THEN $1::jsonb ELSE $2::jsonb END) ||
+   jsonb_build_object('sequence',i,'attemptId',((i+1)/2)::text,'monotonicMs',i,'unixMs',$3::bigint+i)
+ FROM generate_series(1,50002) i`, events[0], events[1], q.FromMS)
+	if _, err := s.Report(ctx, q); !errors.Is(err, ErrReportLimit) {
+		t.Fatal("interactive limit changed", err)
+	}
+	pub, priv, err := ed25519.GenerateKey(nil)
+	requireOK(t, err)
+	a := UsageArchive{DB: s.db, Authority: pub}
+	requireOK(t, a.Install(ctx))
+	sample := ClockSample{WorkerID: "node", BootID: "boot", MonotonicMS: 5000, UTCMS: q.FromMS + 5000, UncertaintyMS: 50}
+	raw, err := json.Marshal(sample)
+	requireOK(t, err)
+	r, err := a.Refresh(ctx, q, 0, []ClockProof{{Sample: sample, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), raw...))}})
+	if err != nil || r.Pending != 0 || r.BuilderMS != 25001 || r.SessionMS != 25001 {
+		t.Fatal("large snapshot", r, err)
+	}
+}

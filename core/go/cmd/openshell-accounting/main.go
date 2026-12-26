@@ -1,0 +1,128 @@
+// Command openshell-accounting runs one operator request on a private TEST
+// ledger. It has no listener, remote database transport or background job.
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
+	service "github.com/octogee-ai/octogee-cloud/core/go/openshellservice"
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
+)
+
+type request struct {
+	usage.Query
+	Op       string               `json:"op"`
+	Expected *int                 `json:"expectedRevision"`
+	Proofs   []service.ClockProof `json:"proofs"`
+	KeepDays int                  `json:"keepDays"`
+}
+
+func decode(input io.Reader) (request, error) {
+	var r request
+	const limit = 4 << 20
+	b, err := io.ReadAll(io.LimitReader(input, limit+1))
+	if err != nil || len(b) > limit {
+		return r, pool.ErrInvalid
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	if d.Decode(&r) != nil || d.Decode(new(any)) != io.EOF || r.Environment != "test" {
+		return r, pool.ErrInvalid
+	}
+	if r.Op != "refresh" && (r.Expected != nil || r.Proofs != nil) || r.Op != "prune" && r.KeepDays != 0 {
+		return r, pool.ErrInvalid
+	}
+	switch r.Op {
+	case "install":
+		if r.Query != (usage.Query{Environment: "test"}) {
+			return r, pool.ErrInvalid
+		}
+	case "refresh":
+		if r.Expected == nil {
+			return r, pool.ErrInvalid
+		}
+	case "read", "history":
+	case "prune":
+		if r.FromMS != 0 || r.ToMS != 0 || r.KeepDays == 0 {
+			return r, pool.ErrInvalid
+		}
+	default:
+		return r, pool.ErrInvalid
+	}
+	return r, nil
+}
+
+func run(ctx context.Context, r request) (any, error) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		return nil, pool.ErrInvalid
+	}
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil || !filepath.IsAbs(cfg.ConnConfig.Host) || len(cfg.ConnConfig.Fallbacks) > 0 || cfg.ConnConfig.Database == "" {
+		return nil, pool.ErrInvalid
+	}
+	cfg.MaxConns, cfg.MinConns, cfg.MinIdleConns = 1, 0, 0
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if network != "unix" {
+			return nil, pool.ErrInvalid
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, address)
+	}
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	a := service.UsageArchive{DB: db}
+	switch r.Op {
+	case "install":
+		return "installed", a.Install(ctx)
+	case "read", "history":
+		return a.Read(ctx, r.Query, r.Op == "history")
+	case "prune":
+		count, err := a.Prune(ctx, r.TenantID, r.BuilderID, r.KeepDays)
+		return map[string]int64{"daysPruned": count}, err
+	default:
+		key, err := hex.DecodeString(os.Getenv("OCTOGEE_TEST_CLOCK_PUBLIC_KEY"))
+		if err != nil || len(key) != ed25519.PublicKeySize {
+			return nil, pool.ErrInvalid
+		}
+		a.Authority = key
+		return a.Refresh(ctx, r.Query, *r.Expected, r.Proofs)
+	}
+}
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	r, err := decode(os.Stdin)
+	if err == nil {
+		var result any
+		result, err = run(ctx, r)
+		if err == nil && json.NewEncoder(os.Stdout).Encode(result) == nil {
+			return
+		}
+	}
+	// Never echo the DSN, clock evidence, database errors or request.
+	message := "accounting request failed, check retained history before retrying"
+	for _, safe := range []error{pool.ErrInvalid, pool.ErrConflict, pool.ErrStale, service.ErrReportLimit} {
+		if errors.Is(err, safe) {
+			message = safe.Error()
+		}
+	}
+	fmt.Fprintln(os.Stderr, message)
+	os.Exit(1)
+}
