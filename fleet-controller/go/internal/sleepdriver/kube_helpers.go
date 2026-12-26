@@ -67,10 +67,6 @@ func podsCollectionPath(namespace string) string {
 	return "/api/v1/namespaces/" + url.PathEscape(defaultNamespace(namespace)) + "/pods"
 }
 
-func podResourcePath(namespace, podName string) string {
-	return podsCollectionPath(namespace) + "/" + url.PathEscape(podName)
-}
-
 func gatewayPodLabelSelector(gatewayID string) string {
 	return "app=octogee-gateway,gateway-id=" + gatewayID
 }
@@ -179,59 +175,66 @@ func isPodRunningOrPending(obj kube.K8sObject) bool {
 
 func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespace, gatewayID, preferredPodName, expectedPodUID string) (gatewayPodInfo, error) {
 	ns := defaultNamespace(namespace)
+	preferredPodName = strings.TrimSpace(preferredPodName)
 	expectedPodUID = strings.TrimSpace(expectedPodUID)
-	if preferredPodName != "" {
-		var pod kube.K8sObject
-		found, err := client.Get(ctx, podResourcePath(ns, preferredPodName), &pod)
-		if err != nil {
-			return gatewayPodInfo{}, fmt.Errorf("get target pod %s/%s: %w", ns, preferredPodName, err)
-		}
-		if !found {
-			return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s not found", ns, preferredPodName)
-		}
-		if pod.Metadata.DeletionTimestamp != "" {
-			return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s is terminating", ns, preferredPodName)
-		}
-		info := extractPodInfo(pod)
-		if expectedPodUID != "" && info.UID != expectedPodUID {
-			return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s UID mismatch: got %q, expected %q", ns, preferredPodName, info.UID, expectedPodUID)
-		}
-		return info, nil
-	}
+
 	var list kube.K8sList[kube.K8sObject]
 	if err := client.List(ctx, podsCollectionPath(ns), map[string]string{
 		"labelSelector": gatewayPodLabelSelector(gatewayID),
 	}, &list); err != nil {
 		return gatewayPodInfo{}, fmt.Errorf("list pods for gateway %s: %w", gatewayID, err)
 	}
+
+	var preferredMatch *gatewayPodInfo
 	var readyMatch *gatewayPodInfo
-	var otherReady *gatewayPodInfo
 	var fallback *gatewayPodInfo
+	var competingReady *gatewayPodInfo
 	for _, item := range list.Items {
-		if info, ready := isPodReady(item); ready {
-			if expectedPodUID == "" || info.UID == expectedPodUID {
-				if readyMatch == nil {
+		info := extractPodInfo(item)
+		if _, ready := isPodReady(item); ready {
+			uidDiffers := expectedPodUID != "" && info.UID != expectedPodUID
+			nameDiffers := preferredPodName != "" && info.Name != preferredPodName
+			if uidDiffers || nameDiffers {
+				if competingReady == nil {
 					cp := info
-					readyMatch = &cp
+					competingReady = &cp
 				}
-			} else if otherReady == nil {
-				cp := info
-				otherReady = &cp
+				continue
 			}
+			if readyMatch == nil {
+				cp := info
+				readyMatch = &cp
+			}
+		}
+		if preferredPodName != "" && info.Name == preferredPodName {
+			if item.Metadata.DeletionTimestamp != "" {
+				return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s is terminating", ns, preferredPodName)
+			}
+			if expectedPodUID != "" && info.UID != expectedPodUID {
+				return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s UID mismatch: got %q, expected %q", ns, preferredPodName, info.UID, expectedPodUID)
+			}
+			cp := info
+			preferredMatch = &cp
 			continue
 		}
-		if item.Metadata.DeletionTimestamp == "" && isPodRunningOrPending(item) && fallback == nil {
-			info := extractPodInfo(item)
+		if preferredPodName == "" && item.Metadata.DeletionTimestamp == "" && isPodRunningOrPending(item) && fallback == nil {
 			if expectedPodUID == "" || info.UID == expectedPodUID {
-				fallback = &info
+				cp := info
+				fallback = &cp
 			}
 		}
+	}
+	if competingReady != nil {
+		return gatewayPodInfo{}, fmt.Errorf("gateway %s rollout in progress in namespace %s: competing ready pod %s (UID %q) conflicts with expected pod %q (UID %q)", gatewayID, ns, competingReady.Name, competingReady.UID, preferredPodName, expectedPodUID)
+	}
+	if preferredPodName != "" {
+		if preferredMatch != nil {
+			return *preferredMatch, nil
+		}
+		return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s not found", ns, preferredPodName)
 	}
 	if readyMatch != nil {
 		return *readyMatch, nil
-	}
-	if expectedPodUID != "" && otherReady != nil {
-		return gatewayPodInfo{}, fmt.Errorf("gateway %s rollout in progress in namespace %s: ready pod %s has UID %q instead of expected %q", gatewayID, ns, otherReady.Name, otherReady.UID, expectedPodUID)
 	}
 	if fallback != nil {
 		return *fallback, nil

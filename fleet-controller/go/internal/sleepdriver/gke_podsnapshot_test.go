@@ -475,10 +475,14 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 		var triggerCreated bool
 		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods/octogee-gateway-gw-1-abc":
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
 				writeJSONResp(w, http.StatusOK, map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-1-abc", "uid": "uid-actual"},
-					"status":   map[string]any{"phase": "Running"},
+					"items": []any{
+						map[string]any{
+							"metadata": map[string]any{"name": "octogee-gateway-gw-1-abc", "uid": "uid-actual"},
+							"status":   map[string]any{"phase": "Running"},
+						},
+					},
 				})
 			case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "podsnapshotmanualtriggers"):
 				triggerCreated = true
@@ -505,10 +509,18 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects unready expected pod when a different ready pod exists in either list order", func(t *testing.T) {
+	t.Run("rejects rollout when competing ready replacement pod exists regardless of order or preferredPodName", func(t *testing.T) {
 		unreadyExpected := map[string]any{
 			"metadata": map[string]any{"name": "octogee-gateway-gw-roll-old", "uid": "uid-expected"},
 			"status":   map[string]any{"phase": "Running", "podIP": "10.4.2.10"},
+		}
+		readyExpected := map[string]any{
+			"metadata": map[string]any{"name": "octogee-gateway-gw-roll-old", "uid": "uid-expected"},
+			"status": map[string]any{
+				"phase":      "Running",
+				"podIP":      "10.4.2.10",
+				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+			},
 		}
 		readyOther := map[string]any{
 			"metadata": map[string]any{"name": "octogee-gateway-gw-roll-new", "uid": "uid-other"},
@@ -520,11 +532,15 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 		}
 
 		for _, tc := range []struct {
-			name  string
-			items []any
+			name    string
+			podName string
+			items   []any
 		}{
-			{"unready-expected then ready-other", []any{unreadyExpected, readyOther}},
-			{"ready-other then unready-expected", []any{readyOther, unreadyExpected}},
+			{"unready-expected then ready-other", "", []any{unreadyExpected, readyOther}},
+			{"ready-other then unready-expected", "", []any{readyOther, unreadyExpected}},
+			{"both ready expected-first", "", []any{readyExpected, readyOther}},
+			{"both ready replacement-first", "", []any{readyOther, readyExpected}},
+			{"preferredPodName+expectedUID with competing ready replacement", "octogee-gateway-gw-roll-old", []any{readyExpected, readyOther}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var triggerCreated bool
@@ -547,7 +563,7 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 					t.Fatal(err)
 				}
 				_, err = drv.Freeze(context.Background(), GatewaySleepTarget{
-					GatewayID: "gw-roll", Namespace: "prod", PodUID: "uid-expected", SleepEpoch: 8,
+					GatewayID: "gw-roll", Namespace: "prod", PodName: tc.podName, PodUID: "uid-expected", SleepEpoch: 8,
 				})
 				if err == nil || !strings.Contains(err.Error(), "rollout in progress") {
 					t.Fatalf("Freeze err = %v, want rollout fencing error", err)
@@ -566,10 +582,14 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods/octogee-gateway-gw-2-abc":
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
 				writeJSONResp(w, http.StatusOK, map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-2-abc", "uid": "uid-2"},
-					"status":   map[string]any{"phase": "Running"},
+					"items": []any{
+						map[string]any{
+							"metadata": map[string]any{"name": "octogee-gateway-gw-2-abc", "uid": "uid-2"},
+							"status":   map[string]any{"phase": "Running"},
+						},
+					},
 				})
 			case r.Method == http.MethodPost && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshotmanualtriggers":
 				w.WriteHeader(http.StatusCreated)
@@ -621,10 +641,14 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods/octogee-gateway-gw-2b-abc":
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
 				writeJSONResp(w, http.StatusOK, map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-2b-abc", "uid": "uid-2b"},
-					"status":   map[string]any{"phase": "Running"},
+					"items": []any{
+						map[string]any{
+							"metadata": map[string]any{"name": "octogee-gateway-gw-2b-abc", "uid": "uid-2b"},
+							"status":   map[string]any{"phase": "Running"},
+						},
+					},
 				})
 			case r.Method == http.MethodPost && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshotmanualtriggers":
 				w.WriteHeader(http.StatusCreated)
@@ -678,10 +702,15 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods/octogee-gateway-gw-3-abc":
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+				// Pod stays Running before and after Deployment scale-to-zero committed.
 				writeJSONResp(w, http.StatusOK, map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-3-abc", "uid": "uid-3"},
-					"status":   map[string]any{"phase": "Running"},
+					"items": []any{
+						map[string]any{
+							"metadata": map[string]any{"name": "octogee-gateway-gw-3-abc", "uid": "uid-3"},
+							"status":   map[string]any{"phase": "Running"},
+						},
+					},
 				})
 			case r.Method == http.MethodPost && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshotmanualtriggers":
 				w.WriteHeader(http.StatusCreated)
@@ -696,16 +725,6 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 				})
 			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-3":
 				writeJSONResp(w, http.StatusOK, map[string]any{})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
-				// Pod stays Running past timeout after Deployment scale-to-zero committed.
-				writeJSONResp(w, http.StatusOK, map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-3-abc", "uid": "uid-3"},
-							"status":   map[string]any{"phase": "Running"},
-						},
-					},
-				})
 			case r.Method == http.MethodDelete:
 				deleted = append(deleted, r.URL.Path)
 				w.WriteHeader(http.StatusOK)

@@ -38,6 +38,7 @@ type SleepCandidate struct {
 // exercised deterministically in unit tests.
 type SleepReaperStore interface {
 	ListIdleSleepCandidates(ctx context.Context, nowMs, idleSleepMs int64) ([]SleepCandidate, error)
+	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
 	ResolveNextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error)
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
@@ -173,6 +174,13 @@ func (s *PlatformSleepReaperStore) ResolveNextScheduledWakeAt(ctx context.Contex
 		return nil, err
 	}
 	return nextWake, nil
+}
+
+func (s *PlatformSleepReaperStore) GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error) {
+	if s == nil || s.Store == nil || s.Store.Gateways == nil {
+		return nil, nil
+	}
+	return s.Store.Gateways.GetRoot(ctx, gatewayID)
 }
 
 func (s *PlatformSleepReaperStore) BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {
@@ -645,6 +653,19 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 			}
 			break
 		}
+		// Never restore a gateway that is stopped, retiring, or deleted.
+		root, rootErr := r.store.GetGatewayRoot(ctx, row.GatewayID)
+		if rootErr != nil {
+			return rootErr
+		}
+		if root == nil || root.DesiredStatus != "running" || root.RetirementClaim != nil {
+			reapErr = r.store.AbortSleepPrep(ctx, row.GatewayID, row.SleepEpoch, rowNowMs, "reaped: sleep_prep expired while gateway not desired running")
+			if reapErr == nil {
+				res.ReapedPrep++
+				reaped = true
+			}
+			break
+		}
 		// Atomically fence the expired sleeping_prep row into waking BEFORE
 		// touching Kubernetes so a concurrent CommitSleeping cannot race
 		// and be cold-booted after committing sleeping.
@@ -690,10 +711,10 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 				if postErr == nil {
 					postErr = errors.New("post-wake reported ready=false")
 				}
-				r.warn("reaper post-wake failed for expired sleep_prep; reverting to sleeping cold_boot", row.GatewayID, postErr)
-				abortCtx, cancelAbort := context.WithTimeout(context.Background(), 10*time.Second)
-				_ = r.store.AbortWake(abortCtx, row.GatewayID, wakeEpoch, r.now().UnixMilli(), platformstate.WakeModeColdBoot, "reaped: post-wake failed after sleep_prep expiry")
-				cancelAbort()
+				// driver.Restore already brought a live pod up; leave the row in
+				// waking rather than reverting to sleeping while the pod runs so
+				// the waking transition lease expires and retries safely.
+				r.warn("reaper post-wake failed after restore for expired sleep_prep; leaving row in waking", row.GatewayID, postErr)
 				return nil
 			}
 		}

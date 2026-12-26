@@ -60,6 +60,18 @@ func TestK8sCheckpointKubeletProxyFreezeRestoreAndDelete(t *testing.T) {
 				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
 				return
 			}
+			if checkpointPostPath == "" {
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"items": []any{
+						map[string]any{
+							"metadata": map[string]any{"name": "octogee-gateway-gw-eks-1-pod", "uid": "uid-1"},
+							"spec":     map[string]any{"nodeName": "ip-10-0-1-20.ec2.internal"},
+							"status":   map[string]any{"phase": "Running", "podIP": "10.0.1.50"},
+						},
+					},
+				})
+				return
+			}
 			writeJSONResp(w, http.StatusOK, map[string]any{
 				"items": []any{
 					map[string]any{
@@ -299,6 +311,7 @@ func TestK8sCheckpointFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 				"items": []any{
 					map[string]any{
 						"metadata": map[string]any{"name": "octogee-gateway-gw-1-p", "uid": podUID},
+						"spec":     map[string]any{"nodeName": "node-1"},
 						"status":   map[string]any{"phase": "Running"},
 					},
 				},

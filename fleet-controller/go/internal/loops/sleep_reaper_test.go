@@ -15,6 +15,7 @@ import (
 type fakeReaperStore struct {
 	mu                     sync.Mutex
 	candidates             []SleepCandidate
+	roots                  map[string]*platformstate.GatewayRoot
 	expired                []platformstate.GatewaySleepState
 	dueWakes               []platformstate.GatewaySleepState
 	authoritativeNextWake  *int64
@@ -42,6 +43,15 @@ func (s *fakeReaperStore) ListIdleSleepCandidates(_ context.Context, _, _ int64)
 	defer s.mu.Unlock()
 	s.listCandidatesCalls++
 	return append([]SleepCandidate(nil), s.candidates...), nil
+}
+
+func (s *fakeReaperStore) GetGatewayRoot(_ context.Context, gatewayID string) (*platformstate.GatewayRoot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.roots != nil {
+		return s.roots[gatewayID], nil
+	}
+	return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: "running"}, nil
 }
 
 func (s *fakeReaperStore) ResolveNextScheduledWakeAt(_ context.Context, _, _ string, _ int64) (*int64, error) {
@@ -521,16 +531,39 @@ func TestSleepReaperPrunesStaleDeferralsAndAbortsPrepOnCommitFailure(t *testing.
 			reapRes, err, store.commitAwakeCalls, sup.postWakeCalls, postWakeSawBeforeCommit, store.lastCommitAwakeEpoch, store.lastCommitAwakeOrigin, drv.restoreCalls)
 	}
 
-	// 7. PostWake failure reverts waking -> sleeping (cold_boot) via AbortWake and never calls CommitAwake.
+	// 7. PostWake failure after successful Restore leaves the row in waking
+	// (never calling AbortWake back to sleeping while a live pod is running).
 	sup.postWakeFn = func(_ context.Context, _ string, _ sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
 		return sleepdriver.PostWakeResponse{}, errors.New("supervisor post-wake failed")
 	}
 	reapRes, err = reaper.RunExpiredTransitionReaperTick(context.Background())
-	if err != nil || reapRes.ReapedPrep != 0 || store.commitAwakeCalls != 1 || store.abortWakeCalls != 2 {
-		t.Fatalf("post-wake-fail reap = (%+v, %v) commitAwake=%d abortWake=%d", reapRes, err, store.commitAwakeCalls, store.abortWakeCalls)
+	if err != nil || reapRes.ReapedPrep != 0 || store.commitAwakeCalls != 1 || store.abortWakeCalls != 1 {
+		t.Fatalf("post-wake-fail reap = (%+v, %v) commitAwake=%d abortWake=%d, want ReapedPrep=0 commitAwake=1 abortWake=1 (leave in waking)",
+			reapRes, err, store.commitAwakeCalls, store.abortWakeCalls)
 	}
 
-	// 8. Gateway lock contention skips expired sleeping_prep without claiming or restoring,
+	// 8. Expired sleeping_prep for a stopped/retiring gateway aborts prep without calling driver.Restore.
+	stoppedStore := &fakeReaperStore{
+		roots: map[string]*platformstate.GatewayRoot{
+			"gw-stopped": {GatewayID: "gw-stopped", DesiredStatus: "stopped"},
+		},
+		expired: []platformstate.GatewaySleepState{
+			{GatewayID: "gw-stopped", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 4},
+		},
+	}
+	stoppedDrv := &mockDriver{name: "gke-pod-snapshot"}
+	stoppedReaper := NewSleepReaper(SleepReaperDeps{
+		Store:  stoppedStore,
+		Driver: stoppedDrv,
+		Now:    func() time.Time { return time.UnixMilli(nowMs) },
+	})
+	stoppedRes, err := stoppedReaper.RunExpiredTransitionReaperTick(context.Background())
+	if err != nil || stoppedRes.ReapedPrep != 1 || stoppedStore.abortPrepCalls != 1 || stoppedDrv.restoreCalls != 0 || stoppedStore.claimPrepCalls != 0 {
+		t.Fatalf("stopped-gateway reap = (%+v, %v) abortPrep=%d restore=%d claim=%d, want ReapedPrep=1 abortPrep=1 restore=0 claim=0",
+			stoppedRes, err, stoppedStore.abortPrepCalls, stoppedDrv.restoreCalls, stoppedStore.claimPrepCalls)
+	}
+
+	// 9. Gateway lock contention skips expired sleeping_prep without claiming or restoring,
 	// and a stalled Restore on row 1 hits its bounded sub-context timeout without blocking row 2.
 	var clockMs atomic.Int64
 	clockMs.Store(2_000_000)
