@@ -99,10 +99,16 @@ type MattermostProxyStore interface {
 	CreateGatewayTicket(ctx context.Context, ticket platformstate.GatewayTicket) error
 }
 
+type mmCredsOrderEntry struct {
+	uid string
+	gen uint64
+}
+
 type cachedMMCreds struct {
 	token     string
 	tokenHash [sha256.Size]byte
 	userID    string
+	gen       uint64
 	expiresAt time.Time
 }
 
@@ -110,7 +116,8 @@ type MMCredsCache struct {
 	mu          sync.Mutex
 	entries     map[string]cachedMMCreds
 	byTokenHash map[[sha256.Size]byte]string
-	order       []string
+	order       []mmCredsOrderEntry
+	seq         uint64
 	now         func() time.Time
 }
 
@@ -204,47 +211,43 @@ func (c *MMCredsCache) Set(uid, token, userID string) {
 				delete(c.byTokenHash, old.tokenHash)
 			}
 		}
-	} else {
-		if len(c.entries) >= mmCredsCacheMax {
-			for k, v := range c.entries {
-				if !v.expiresAt.After(now) {
-					c.deleteLocked(k)
-				}
-			}
-			for len(c.entries) >= mmCredsCacheMax && len(c.order) > 0 {
-				oldest := c.order[0]
-				c.order[0] = ""
-				c.order = c.order[1:]
-				c.deleteLocked(oldest)
+	} else if len(c.entries) >= mmCredsCacheMax {
+		for k, v := range c.entries {
+			if !v.expiresAt.After(now) {
+				c.deleteLocked(k)
 			}
 		}
-		c.order = append(c.order, uid)
-		if len(c.order) > mmCredsCacheMax*2 {
-			compacted := make([]string, 0, len(c.entries)+1)
-			seen := make(map[string]struct{}, len(c.entries)+1)
-			for _, k := range c.order {
-				if k != uid {
-					if _, live := c.entries[k]; !live {
-						continue
-					}
-				}
-				if _, dup := seen[k]; dup {
-					continue
-				}
-				seen[k] = struct{}{}
-				compacted = append(compacted, k)
+		for len(c.entries) >= mmCredsCacheMax && len(c.order) > 0 {
+			item := c.order[0]
+			c.order[0] = mmCredsOrderEntry{}
+			c.order = c.order[1:]
+			if cur, ok := c.entries[item.uid]; !ok || cur.gen != item.gen {
+				continue
 			}
-			c.order = compacted
+			c.deleteLocked(item.uid)
 		}
 	}
+	c.seq++
+	gen := c.seq
 	c.entries[uid] = cachedMMCreds{
 		token:     token,
 		tokenHash: digest,
 		userID:    userID,
+		gen:       gen,
 		expiresAt: now.Add(mmCredsCacheTTL),
 	}
 	if token != "" {
 		c.byTokenHash[digest] = uid
+	}
+	c.order = append(c.order, mmCredsOrderEntry{uid: uid, gen: gen})
+	if len(c.order) > mmCredsCacheMax*2 {
+		compacted := make([]mmCredsOrderEntry, 0, len(c.entries))
+		for _, item := range c.order {
+			if cur, ok := c.entries[item.uid]; ok && cur.gen == item.gen {
+				compacted = append(compacted, item)
+			}
+		}
+		c.order = compacted
 	}
 }
 

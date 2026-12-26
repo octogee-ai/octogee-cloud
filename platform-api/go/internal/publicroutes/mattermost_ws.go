@@ -33,6 +33,10 @@ const (
 	defaultMMWSPingInterval              = 30 * time.Second
 	wsCloseGoingAway                     = 1001
 	wsClosePolicyViolation               = 1008
+
+	authStatePending  int32 = 0
+	authStateAuthed   int32 = 1
+	authStateTimedOut int32 = 2
 )
 
 var mmWSLocalhostOriginRe = regexp.MustCompile(`^http://localhost:\d+$`)
@@ -436,11 +440,14 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 	defer cancelBridge()
 
 	var (
-		mu       sync.Mutex
-		upstream *ws.Conn
-		closed   bool
-		authed   atomic.Bool
+		mu        sync.Mutex
+		upstream  *ws.Conn
+		closed    bool
+		authState atomic.Int32
 	)
+	isAuthed := func() bool {
+		return authState.Load() == authStateAuthed
+	}
 
 	closeBoth := func(browserCode int, browserReason string, upstreamCode int, upstreamReason string) {
 		mu.Lock()
@@ -476,7 +483,7 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 	defer closeBoth(0, "", 0, "")
 
 	refreshBrowserDeadline := func() {
-		if authed.Load() {
+		if isAuthed() {
 			_ = browser.SetReadDeadline(time.Now().Add(p.readIdleTimeout))
 		}
 	}
@@ -485,7 +492,7 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 	_ = browser.SetReadDeadline(time.Now().Add(p.initialAuthTimeout))
 
 	authTimer := time.AfterFunc(p.initialAuthTimeout, func() {
-		if !authed.Load() {
+		if authState.CompareAndSwap(authStatePending, authStateTimedOut) {
 			closeBoth(wsClosePolicyViolation, "auth_timeout", wsCloseGoingAway, "auth_timeout")
 		}
 	})
@@ -537,7 +544,7 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 			case <-bridgeCtx.Done():
 				return
 			case <-ticker.C:
-				if !authed.Load() {
+				if !isAuthed() {
 					continue
 				}
 				if err := up.WritePing(nil); err != nil {
@@ -567,8 +574,8 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 				return
 			}
 			refreshUpstreamDeadline()
-			if !authed.Load() && isMattermostHelloFrame(op, data) {
-				if !authed.Swap(true) {
+			if authState.Load() == authStatePending && isMattermostHelloFrame(op, data) {
+				if authState.CompareAndSwap(authStatePending, authStateAuthed) {
 					authTimer.Stop()
 					deadline := time.Now().Add(p.readIdleTimeout)
 					_ = browser.SetReadDeadline(deadline)
@@ -589,7 +596,7 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 			if errors.As(rerr, &ce) {
 				closeBoth(0, "", ce.Code, ce.Reason)
 			} else if isTimeoutError(rerr) {
-				if !authed.Load() {
+				if authState.CompareAndSwap(authStatePending, authStateTimedOut) || authState.Load() == authStateTimedOut {
 					closeBoth(wsClosePolicyViolation, "auth_timeout", wsCloseGoingAway, "auth_timeout")
 				} else {
 					closeBoth(0, "", wsCloseGoingAway, "browser_idle_timeout")
@@ -599,7 +606,7 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 			}
 			break
 		}
-		if authed.Load() {
+		if isAuthed() {
 			refreshBrowserDeadline()
 		}
 		if werr := writeRelayedFrame(up, op, data); werr != nil {

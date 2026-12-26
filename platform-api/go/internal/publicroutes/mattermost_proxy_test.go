@@ -91,6 +91,49 @@ func TestMMCredsCacheLookupRotationExpiryAndEviction(t *testing.T) {
 		t.Fatalf("expected overflow entry to be indexed, got (%q, %q, %v)", uid, mmUID, ok)
 	}
 
+	// Invalidating and re-setting the first UID must move it to the back of the FIFO queue
+	// so the next overflow evicts the second UID instead of the re-set first UID.
+	resetCache := NewMMCredsCache(clock)
+	for i := 0; i < mmCredsCacheMax; i++ {
+		resetCache.Set(fmt.Sprintf("uid-%d", i), fmt.Sprintf("tok-%d", i), fmt.Sprintf("mm-%d", i))
+	}
+	resetCache.Invalidate("uid-0")
+	resetCache.Set("uid-0", "tok-0-reset", "mm-0")
+	resetCache.Set("uid-overflow", "tok-overflow", "mm-overflow")
+
+	if uid, mmUID, ok := resetCache.LookupByToken("tok-0-reset"); !ok || uid != "uid-0" || mmUID != "mm-0" {
+		t.Fatalf("expected re-set uid-0 to survive eviction, got (%q, %q, %v)", uid, mmUID, ok)
+	}
+	if _, _, ok := resetCache.Get("uid-1"); ok {
+		t.Fatal("expected uid-1 to be evicted after uid-0 was invalidated and re-set")
+	}
+	if _, _, ok := resetCache.LookupByToken("tok-1"); ok {
+		t.Fatal("expected tok-1 to be evicted from LookupByToken index")
+	}
+
+	// Refreshing/re-inserting across queue compaction (> 2*mmCredsCacheMax order entries)
+	// must also keep the refreshed UID at the back of the compacted FIFO queue.
+	compactCache := NewMMCredsCache(clock)
+	for i := 0; i < mmCredsCacheMax; i++ {
+		compactCache.Set(fmt.Sprintf("uid-%d", i), fmt.Sprintf("tok-%d", i), fmt.Sprintf("mm-%d", i))
+	}
+	for r := 0; r <= mmCredsCacheMax; r++ {
+		compactCache.Invalidate("uid-0")
+		compactCache.Set("uid-0", fmt.Sprintf("tok-0-r%d", r), "mm-0")
+	}
+	compactCache.Set("uid-overflow", "tok-overflow", "mm-overflow")
+
+	lastTok := fmt.Sprintf("tok-0-r%d", mmCredsCacheMax)
+	if uid, mmUID, ok := compactCache.LookupByToken(lastTok); !ok || uid != "uid-0" || mmUID != "mm-0" {
+		t.Fatalf("expected uid-0 refreshed across compaction to survive eviction, got (%q, %q, %v)", uid, mmUID, ok)
+	}
+	if _, _, ok := compactCache.Get("uid-1"); ok {
+		t.Fatal("expected uid-1 to be evicted after uid-0 was re-inserted across compaction")
+	}
+	if _, _, ok := compactCache.LookupByToken("tok-1"); ok {
+		t.Fatal("expected tok-1 to be evicted from LookupByToken index after compaction")
+	}
+
 	// Concurrent Set / Get / LookupByToken / Invalidate under -race.
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
