@@ -244,11 +244,13 @@ func TestSharedProjectRetryReloadsPersistedProfilesBeforeReadiness(t *testing.T)
 	cfg := userModelResidueConfig()
 	rpc := &retryProjectRPC{sharedMountPatchRPC: &sharedMountPatchRPC{current: cfg}}
 	l := sharedMountLifecycle(t, snap, cfg, rpc)
+	writes := 0
 	profiles := map[string]map[string]any{}
 	l.mountProfiles.ReadAuthStore = func(_ context.Context, dir string) (map[string]any, error) {
 		return profiles[filepath.Base(filepath.Dir(dir))], nil
 	}
 	l.mountProfiles.SecretsApply = func(_ context.Context, plan prebootconfig.OpenClawSecretsPlan) error {
+		writes++
 		for _, target := range plan.Targets {
 			profiles[target.AgentID] = map[string]any{"profiles": map[string]any{"anthropic:default": map[string]any{"type": "api_key", "provider": "anthropic", "keyRef": map[string]any{"id": target.Ref.ID}}}}
 		}
@@ -257,7 +259,14 @@ func TestSharedProjectRetryReloadsPersistedProfilesBeforeReadiness(t *testing.T)
 	if err := l.applyUserMountConfigPatch(t.Context(), snap); err == nil || rpc.reloads != 1 {
 		t.Fatalf("expected failed first reload, got %v (%d reloads)", err, rpc.reloads)
 	}
+	if profiles["octogee-alice-proj-old-coach"] == nil || writes == 0 {
+		t.Fatal("first mount did not persist the project profile")
+	}
+	firstWrites := writes
 	if err := l.applyUserMountConfigPatch(t.Context(), snap); err != nil || rpc.reloads != 2 {
 		t.Fatalf("retry must refresh the running gateway, got %v (%d reloads)", err, rpc.reloads)
+	}
+	if writes != firstWrites {
+		t.Fatalf("retry rewrote unchanged profiles: %d writes before, %d after", firstWrites, writes)
 	}
 }
