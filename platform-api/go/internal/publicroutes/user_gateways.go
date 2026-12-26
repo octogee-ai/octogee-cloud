@@ -657,6 +657,14 @@ func workspaceRuntimeStatus(reg *platformstate.FleetRegistryRecord, id string, n
 		if at <= 0 || at > now+5000 || now-at > 180000 {
 			return "unreachable"
 		}
+		// Mirror the Fleet wake gate on the workspace badge. A running
+		// supervisor alone does not establish current-boot chat readiness.
+		if status == "ready" && reg.Runtime != nil && *reg.Runtime == "gce-vm" && reg.Heartbeat["coachReadyForBoot"] != nil {
+			boot := controlMillis(reg.VM["startedAt"])
+			if reg.VM["status"] != "RUNNING" || boot <= 0 || at < boot || controlMillis(reg.Heartbeat["coachReadyForBoot"]) != boot {
+				return "booting"
+			}
+		}
 		return status
 	case "unreachable", "error":
 		return status
