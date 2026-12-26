@@ -20,6 +20,7 @@ iap:
   oauthSecretName: grafana-iap-oauth
   ingress:
     enabled: true
+    sslPolicy: ""
 
 grafana:
   image:

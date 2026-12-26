@@ -77,6 +77,9 @@ spec:
   redirectToHttps:
     enabled: true
     responseCodeName: MOVED_PERMANENTLY_DEFAULT
+  {{- if $iapIngress.sslPolicy }}
+  sslPolicy: {{ $iapIngress.sslPolicy | quote }}
+  {{- end }}
 
 ---
 # ── Ingress ──────────────────────────────────────────────────────────────────

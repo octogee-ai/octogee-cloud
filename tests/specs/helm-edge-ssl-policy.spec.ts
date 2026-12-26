@@ -1,0 +1,209 @@
+import { spawnSync } from "node:child_process";
+import * as path from "node:path";
+import { describe, expect, it } from "vitest";
+import { parseAllDocuments } from "yaml";
+
+import { useUmbrellaChart } from "./helpers/umbrella-chart";
+
+const REPO_ROOT = path.resolve(__dirname, "../..");
+const MONITORING_CHART = path.join(REPO_ROOT, "charts/monitoring");
+const chart = useUmbrellaChart("octogee-edge-ssl-policy-");
+
+interface Resource {
+  apiVersion: string;
+  kind: string;
+  metadata: { name: string; labels?: Record<string, string> };
+  spec: Record<string, unknown>;
+}
+
+const EDGE_INGRESS_BASE = [
+  "global:",
+  "  ingressClassName: gce",
+  "edgeIngress:",
+  "  enabled: true",
+  "  staticIpName: edge-example-ip",
+  "  managedCertificates: [api-cert]",
+  "  hosts:",
+  "    api: api.example.com",
+  "    git: git.example.com",
+  "    mattermost: chat.example.com",
+  "    preview: preview.example.com",
+].join("\n");
+
+const PREVIEW_GATEWAY_BASE = [
+  "previewGateway:",
+  "  enabled: true",
+  "  domain: previews.example.com",
+  "  certificateMapName: previews-example-map",
+  "  staticIpName: previews-example-ip",
+  "  securityPolicyName: previews-example-policy",
+].join("\n");
+
+function parseResources(rendered: string): Resource[] {
+  return parseAllDocuments(rendered)
+    .map((doc) => doc.toJS() as Resource | null)
+    .filter((doc): doc is Resource => doc !== null);
+}
+
+function findResource(rendered: string, kind: string, name: string): Resource | undefined {
+  return parseResources(rendered).find((doc) => doc.kind === kind && doc.metadata.name === name);
+}
+
+function renderMonitoringChart(valuesYaml: string): string {
+  const result = spawnSync(
+    "helm",
+    ["template", "grafana", MONITORING_CHART, "--namespace", "monitoring", "-f", "-"],
+    { input: valuesYaml, encoding: "utf-8" },
+  );
+  if (result.status !== 0) {
+    throw new Error(`helm template failed (status=${result.status}):\n${result.stderr}`);
+  }
+  return result.stdout;
+}
+
+describe("optional GCP SSL Policy wiring across edge charts", () => {
+  describe("charts/octogee edgeIngress FrontendConfig", () => {
+    it("omits spec.sslPolicy by default and when empty", () => {
+      for (const extraValues of [EDGE_INGRESS_BASE, `${EDGE_INGRESS_BASE}\n  sslPolicy: ""`]) {
+        const frontend = findResource(
+          chart.helmTemplate({ extraValues }),
+          "FrontendConfig",
+          "octogee-https-redirect",
+        );
+        expect(frontend).toBeDefined();
+        expect(frontend!.apiVersion).toBe("networking.gke.io/v1beta1");
+        expect(frontend!.spec).toEqual({
+          redirectToHttps: {
+            enabled: true,
+            responseCodeName: "MOVED_PERMANENTLY_DEFAULT",
+          },
+        });
+      }
+    });
+
+    it("renders spec.sslPolicy on FrontendConfig/octogee-https-redirect when configured", () => {
+      const frontend = findResource(
+        chart.helmTemplate({ extraValues: `${EDGE_INGRESS_BASE}\n  sslPolicy: octogee-edge-tls` }),
+        "FrontendConfig",
+        "octogee-https-redirect",
+      );
+      expect(frontend).toBeDefined();
+      expect(frontend!.spec).toEqual({
+        redirectToHttps: {
+          enabled: true,
+          responseCodeName: "MOVED_PERMANENTLY_DEFAULT",
+        },
+        sslPolicy: "octogee-edge-tls",
+      });
+    });
+
+    it.each(["123", '"Invalid_Policy"'])(
+      "rejects invalid edgeIngress.sslPolicy value %s via values schema",
+      (invalid) => {
+        expect(() =>
+          chart.helmTemplate({ extraValues: `${EDGE_INGRESS_BASE}\n  sslPolicy: ${invalid}` }),
+        ).toThrow(/sslPolicy|schema|values don't meet/i);
+      },
+    );
+  });
+
+  describe("charts/octogee previewGateway GCPGatewayPolicy", () => {
+    it("omits GCPGatewayPolicy when previewGateway.sslPolicy is unset or empty", () => {
+      for (const extraValues of [PREVIEW_GATEWAY_BASE, `${PREVIEW_GATEWAY_BASE}\n  sslPolicy: ""`]) {
+        const policies = parseResources(chart.helmTemplate({ extraValues })).filter(
+          (doc) => doc.kind === "GCPGatewayPolicy",
+        );
+        expect(policies).toEqual([]);
+      }
+    });
+
+    it("renders GCPGatewayPolicy targeting the Gateway when previewGateway.sslPolicy is set", () => {
+      const out = chart.helmTemplate({
+        extraValues: `${PREVIEW_GATEWAY_BASE}\n  sslPolicy: octogee-edge-tls`,
+      });
+      const policy = findResource(out, "GCPGatewayPolicy", "preview-gateway");
+      expect(policy).toBeDefined();
+      expect(policy!.apiVersion).toBe("networking.gke.io/v1");
+      expect(policy!.spec).toEqual({
+        default: {
+          sslPolicy: "octogee-edge-tls",
+        },
+        targetRef: {
+          group: "gateway.networking.k8s.io",
+          kind: "Gateway",
+          name: "preview-gateway",
+        },
+      });
+    });
+
+    it("omits GCPGatewayPolicy when previewGateway is disabled even if sslPolicy is set", () => {
+      const disabled = `${PREVIEW_GATEWAY_BASE.replace("enabled: true", "enabled: false")}\n  sslPolicy: octogee-edge-tls`;
+      const policies = parseResources(chart.helmTemplate({ extraValues: disabled })).filter(
+        (doc) => doc.kind === "GCPGatewayPolicy",
+      );
+      expect(policies).toEqual([]);
+    });
+
+    it.each(["123", '"Invalid_Policy"'])(
+      "rejects invalid previewGateway.sslPolicy value %s via values schema",
+      (invalid) => {
+        expect(() =>
+          chart.helmTemplate({ extraValues: `${PREVIEW_GATEWAY_BASE}\n  sslPolicy: ${invalid}` }),
+        ).toThrow(/sslPolicy|schema|values don't meet/i);
+      },
+    );
+  });
+
+  describe("charts/monitoring Grafana IAP FrontendConfig", () => {
+    const monitoringBase = [
+      "iap:",
+      "  enabled: true",
+      "  domain: grafana.example.com",
+      "  ingress:",
+      "    enabled: true",
+    ].join("\n");
+
+    it("omits spec.sslPolicy by default and when empty", () => {
+      for (const valuesYaml of [monitoringBase, `${monitoringBase}\n    sslPolicy: ""`]) {
+        const frontend = findResource(
+          renderMonitoringChart(valuesYaml),
+          "FrontendConfig",
+          "grafana-https-redirect",
+        );
+        expect(frontend).toBeDefined();
+        expect(frontend!.apiVersion).toBe("networking.gke.io/v1beta1");
+        expect(frontend!.spec).toEqual({
+          redirectToHttps: {
+            enabled: true,
+            responseCodeName: "MOVED_PERMANENTLY_DEFAULT",
+          },
+        });
+      }
+    });
+
+    it("renders spec.sslPolicy on FrontendConfig/grafana-https-redirect when configured", () => {
+      const frontend = findResource(
+        renderMonitoringChart(`${monitoringBase}\n    sslPolicy: octogee-edge-tls`),
+        "FrontendConfig",
+        "grafana-https-redirect",
+      );
+      expect(frontend).toBeDefined();
+      expect(frontend!.spec).toEqual({
+        redirectToHttps: {
+          enabled: true,
+          responseCodeName: "MOVED_PERMANENTLY_DEFAULT",
+        },
+        sslPolicy: "octogee-edge-tls",
+      });
+    });
+
+    it.each(["123", '"Invalid_Policy"'])(
+      "rejects invalid iap.ingress.sslPolicy value %s via values schema",
+      (invalid) => {
+        expect(() =>
+          renderMonitoringChart(`${monitoringBase}\n    sslPolicy: ${invalid}`),
+        ).toThrow(/sslPolicy|schema|values don't meet/i);
+      },
+    );
+  });
+});

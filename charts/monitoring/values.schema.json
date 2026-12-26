@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema",
+  "title": "octogee-monitoring values",
+  "type": "object",
+  "properties": {
+    "iap": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "domain": { "type": "string" },
+        "staticIpName": { "type": "string" },
+        "oauthSecretName": { "type": "string" },
+        "ingress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "sslPolicy": {
+              "type": "string",
+              "pattern": "^(|[a-z]([-a-z0-9]{0,61}[a-z0-9])?)$",
+              "description": "Optional GCP SSL Policy name attached to FrontendConfig/grafana-https-redirect."
+            }
+          }
+        }
+      }
+    }
+  }
+}
