@@ -95,6 +95,8 @@ function renderGatewayPod(kubectlBase, profile, name) {
     "--set",
     "gatewayEdge.publicAppOrigins[0]=http://localhost:4322",
     "--set",
+    "runtimeClassName=",
+    "--set",
     "env.mmInternalUrl=http://mattermost.octogee-local.svc.cluster.local:8065",
     "--set",
     "env.mmSiteUrl=http://mattermost.octogee-local.svc.cluster.local:8065",
@@ -122,14 +124,18 @@ function dryRunPod(kubectlBase, pod) {
 
 async function waitForPolicyActive(kubectlBase, deniedPod) {
   const deadline = Date.now() + 20_000;
+  let lastStderr = "";
   while (Date.now() < deadline) {
     const res = dryRunPod(kubectlBase, deniedPod);
+    lastStderr = res.stderr || res.stdout || "";
     if (res.status !== 0 && /ValidatingAdmissionPolicy|gateway namespace containers/i.test(res.stderr)) {
       return;
     }
     await new Promise((r) => setTimeout(r, 500));
   }
-  throw new Error(`ValidatingAdmissionPolicy ${POLICY_NAME} did not start denying adversarial pods within 20s`);
+  throw new Error(
+    `ValidatingAdmissionPolicy ${POLICY_NAME} did not start denying adversarial pods within 20s (last output: ${lastStderr.trim()})`,
+  );
 }
 
 async function main() {
@@ -195,6 +201,8 @@ async function main() {
 
   let createdResources = false;
   let ephemeralTestPodCreated = false;
+  let primaryError = null;
+  const teardownErrors = [];
   try {
     createdResources = true;
     run("kubectl", [...kubectlBase, "apply", "-f", "-"], {
@@ -229,20 +237,20 @@ async function main() {
     sidecarFixPermsPod.metadata.name = "psa-deny-fix-perms-sidecar";
     sidecarFixPermsPod.spec.initContainers[0].restartPolicy = "Always";
 
-    const sysAdminFixPermsPod = structuredClone(sharedPod);
-    sysAdminFixPermsPod.metadata.name = "psa-deny-fix-perms-sys-admin";
-    sysAdminFixPermsPod.spec.initContainers[0].securityContext.capabilities.add.push("SYS_ADMIN");
+    const dacOverrideFixPermsPod = structuredClone(sharedPod);
+    dacOverrideFixPermsPod.metadata.name = "psa-deny-fix-perms-dac-override";
+    dacOverrideFixPermsPod.spec.initContainers[0].securityContext.capabilities.add.push("DAC_OVERRIDE");
 
-    const hostPathPod = structuredClone(sharedPod);
-    hostPathPod.metadata.name = "psa-deny-hostpath";
-    hostPathPod.spec.volumes.push({ name: "host-escape", hostPath: { path: "/etc" } });
+    const nfsVolumePod = structuredClone(sharedPod);
+    nfsVolumePod.metadata.name = "psa-deny-nfs-volume";
+    nfsVolumePod.spec.volumes.push({ name: "nfs-escape", nfs: { server: "127.0.0.1", path: "/" } });
 
     const deniedCases = [
       { pod: rootGatewayPod, expected: /gateway namespace containers must satisfy Restricted Pod Security Standard/i },
       { pod: rogueInitPod, expected: /gateway namespace initContainers must satisfy Restricted PSA/i },
       { pod: sidecarFixPermsPod, expected: /gateway namespace initContainers must satisfy Restricted PSA/i },
-      { pod: sysAdminFixPermsPod, expected: /gateway namespace initContainers must satisfy Restricted PSA|violates PodSecurity/i },
-      { pod: hostPathPod, expected: /gateway namespace pods may only use Restricted Pod Security Standard volume types|violates PodSecurity/i },
+      { pod: dacOverrideFixPermsPod, expected: /gateway namespace initContainers must satisfy Restricted PSA/i },
+      { pod: nfsVolumePod, expected: /gateway namespace pods may only use Restricted Pod Security Standard volume types/i },
     ];
 
     for (const { pod, expected } of deniedCases) {
@@ -333,31 +341,30 @@ async function main() {
     console.log(
       `Verified ${GATEWAY_NS} baseline PSA + ${POLICY_NAME}: admitted shared/isolated gateway pods and denied 5 adversarial pods + noncompliant pods/ephemeralcontainers`,
     );
+  } catch (error) {
+    primaryError = error;
+    throw error;
   } finally {
+    const cleanup = (args) => {
+      const res = run("kubectl", [...kubectlBase, ...args], { allowFailure: true });
+      if (res.status !== 0) {
+        teardownErrors.push(`kubectl ${args.join(" ")}: ${(res.stderr || res.stdout || "").trim()}`);
+      }
+    };
     if (ephemeralTestPodCreated) {
-      run(
-        "kubectl",
-        [...kubectlBase, "delete", "pod", "psa-ephemeral-probe", "-n", GATEWAY_NS, "--ignore-not-found", "--force", "--grace-period=0"],
-        { allowFailure: true },
-      );
+      cleanup(["delete", "pod", "psa-ephemeral-probe", "-n", GATEWAY_NS, "--ignore-not-found", "--force", "--grace-period=0"]);
     }
     if (createdResources) {
-      run(
-        "kubectl",
-        [...kubectlBase, "delete", "validatingadmissionpolicybinding", POLICY_NAME, "--ignore-not-found"],
-        { allowFailure: true },
-      );
-      run(
-        "kubectl",
-        [...kubectlBase, "delete", "validatingadmissionpolicy", POLICY_NAME, "--ignore-not-found"],
-        { allowFailure: true },
-      );
-      run(
-        "kubectl",
-        [...kubectlBase, "delete", "namespace", GATEWAY_NS, "--ignore-not-found", "--wait=true", "--timeout=120s"],
-        { allowFailure: true },
-      );
+      cleanup(["delete", "validatingadmissionpolicybinding", POLICY_NAME, "--ignore-not-found"]);
+      cleanup(["delete", "validatingadmissionpolicy", POLICY_NAME, "--ignore-not-found"]);
+      cleanup(["delete", "namespace", GATEWAY_NS, "--ignore-not-found", "--wait=true", "--timeout=120s"]);
     }
+    if (teardownErrors.length > 0 && primaryError) {
+      console.error(`Teardown also failed:\n${teardownErrors.join("\n")}`);
+    }
+  }
+  if (teardownErrors.length > 0) {
+    throw new Error(`Teardown failed:\n${teardownErrors.join("\n")}`);
   }
 }
 
