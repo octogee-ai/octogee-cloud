@@ -149,6 +149,15 @@ func (o *Owner) Witness(a Confirmation) (Confirmation, error) {
 	// lookup is outstanding. Pin one offset at the first observation,
 	// before any commit. Only Confirm advances the durable sequence.
 	if o.state.offset == 0 {
+		// A later ordinal may be witnessed on a restarted process before
+		// the backend retries Confirm(1). Do not expose the first stamp
+		// until its exact offset is durable across that restart.
+		next := o.head
+		next.Offset = offset
+		if err := o.publish(next); err != nil {
+			return Confirmation{}, o.stop(err)
+		}
+		o.head = next
 		o.state.offset = offset
 	} else if !matchesClock(o.state.offset, offset) {
 		return Confirmation{}, ErrClockOffset

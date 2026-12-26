@@ -37,8 +37,11 @@ type recordIndex struct {
 type ownerHead struct {
 	Worker, Boot string
 	Count        int64
-	Digest       [32]byte
-	Last         ownerRecord
+	// Offset is committed before the first Witness returns, even when
+	// no confirmation or placement has been committed yet.
+	Offset int64 `json:"offset,omitempty"`
+	Digest [32]byte
+	Last   ownerRecord
 }
 
 func (o *Owner) recover(ctx context.Context) error {
@@ -81,6 +84,9 @@ func (o *Owner) recover(ctx context.Context) error {
 			return errStorage
 		}
 	}
+	// Older heads have no stored offset. For a nonempty log the
+	// first record still establishes it and all others must agree.
+	o.state.offset = o.head.Offset
 	mode := os.O_RDWR | syscall.O_NOFOLLOW
 	if o.head.Count == 0 {
 		mode |= os.O_CREATE
@@ -115,6 +121,8 @@ func (o *Owner) recover(ctx context.Context) error {
 		if err != nil {
 			return errStorage
 		}
+	}
+	if o.head.Count > 0 || o.head.Offset != 0 {
 		elapsed, offset, err := clockReader(linuxClock).sample()
 		if err != nil || o.state.elapsed > elapsed || !matchesClock(o.state.offset, offset) {
 			return ErrClockOffset
@@ -173,6 +181,7 @@ func (o *Owner) append(r ownerRecord) error {
 	if err := o.state.apply(o.cfg, r, next.Count); err != nil {
 		return err
 	}
+	next.Offset = o.state.offset
 	// Any persistence failure poisons the handle, including the ambiguous
 	// interval between checkpoint rename and directory sync.
 	if o.head.Count != 0 {
