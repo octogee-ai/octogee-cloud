@@ -30,6 +30,10 @@ type Confirmation struct {
 	Epoch                                             uint64
 	Sequence, MonotonicMS, UnixMS                     int64
 	WorkloadID, SessionID, AttemptID, Kind            string
+	// StageID distinguishes private owner reservations even within one
+	// millisecond. Omit it on direct and legacy records to preserve log
+	// bytes. It is never included in a usage event.
+	StageID string `json:"stageId,omitempty"`
 }
 
 // LifecycleOwner runs in the same trusted process. Confirmation reads a

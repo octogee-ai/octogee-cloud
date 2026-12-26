@@ -31,14 +31,48 @@ func TestLiveProviderWithdrawal(t *testing.T) {
 			grant.withdrawn.Store(true)
 			select {
 			case <-job.Done():
-				return context.Cause(job)
+				return job.Err()
 			case <-time.After(8 * time.Second):
 				return errors.New("continued after workspace grant withdrawal")
 			}
 		})
 	})
-	if !errors.Is(err, pool.ErrStale) || !grant.withdrawn.Load() {
+	if !errors.Is(err, pool.ErrStale) || !errors.Is(err, context.Canceled) || !grant.withdrawn.Load() {
 		t.Fatal(err)
+	}
+	retained(t, c, 4)
+}
+
+func TestCallbackAndStopFailuresSurvive(t *testing.T) {
+	c, h, q := setupRuntime(t)
+	operation := errors.New("failed operation")
+	receipt := errors.New("stop not confirmed")
+	h.lookup = func(n int64) error {
+		if n == 3 {
+			return receipt
+		}
+		return nil
+	}
+	var invokeErr error
+	err := live.Run(t.Context(), c, h, func(ctx context.Context, r *live.Runtime) error {
+		invokeErr = r.Do(ctx, q, func(context.Context) error { return operation })
+		return invokeErr
+	})
+	for _, e := range []error{invokeErr, err} {
+		if !errors.Is(e, operation) || !errors.Is(e, receipt) {
+			t.Fatal("lost operation or stop failure", e)
+		}
+	}
+}
+
+func TestExpiryKeepsCallbackError(t *testing.T) {
+	c, h, q := setupRuntime(t)
+	h.lease.ExpiresAt = time.Now().Add(time.Second)
+	err := live.Run(t.Context(), c, h, func(ctx context.Context, r *live.Runtime) error {
+		return r.Do(ctx, q, func(job context.Context) error { <-job.Done(); return job.Err() })
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, pool.ErrStale) {
+		t.Fatal("lost expiry or callback failure", err)
 	}
 	retained(t, c, 4)
 }

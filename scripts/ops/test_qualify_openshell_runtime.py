@@ -69,7 +69,7 @@ esac
 
 
 class RunnerTests(unittest.TestCase):
-    def invoke(self, expected, *, interrupt=None, image=IMAGE, **modes):
+    def invoke(self, expected, *, interrupt=None, image=IMAGE, during_launch=False, **modes):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "core/go").mkdir(parents=True)
@@ -91,8 +91,17 @@ class RunnerTests(unittest.TestCase):
                 COLLECTOR="pass",
             )
             env.update(modes)
+            runner = RUNNER
+            if during_launch:
+                # Signal the parent at the exact boundary between fork and
+                # registration. The child cannot open its FIFO until later.
+                runner = root / "registration.sh"
+                marker = "credential=$!"
+                source = RUNNER.read_text()
+                self.assertEqual(source.count(marker), 1)
+                runner.write_text(source.replace(marker, 'echo "$!" > writer.pid\nkill -TERM "$$"\n' + marker))
             with subprocess.Popen(
-                ["/bin/bash", RUNNER, image],
+                ["/bin/bash", runner, image],
                 cwd=root,
                 env=env,
                 start_new_session=True,
@@ -116,7 +125,12 @@ class RunnerTests(unittest.TestCase):
                             self.fail("fixture clients did not start")
                         proc.send_signal(interrupt)
                     try:
-                        out, _ = proc.communicate(timeout=3)
+                        if during_launch:
+                            proc.wait(timeout=3)
+                            out = "termination during client registration"
+                            self.assertTrue((root / "writer.pid").is_file())
+                        else:
+                            out, _ = proc.communicate(timeout=3)
                     except subprocess.TimeoutExpired:
                         self.fail("runner left a client waiting on exit")
                     if image != IMAGE:
@@ -187,6 +201,9 @@ class RunnerTests(unittest.TestCase):
             COLLECTOR="hang",
             interrupt=signal.SIGTERM,
         )
+
+    def test_signal_during_registration(self):
+        self.invoke(143, during_launch=True)
 
     def test_signals(self):
         for sig in (signal.SIGINT, signal.SIGTERM):

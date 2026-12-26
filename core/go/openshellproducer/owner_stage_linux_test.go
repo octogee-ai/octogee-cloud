@@ -189,8 +189,11 @@ func TestLiveStageCompetingLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	substitute := a
-	substitute.WorkloadID = "other"
+	start.WorkloadID = "other"
+	substitute, err := o.Witness(start)
+	if err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() { done <- o.Confirm(ctx, substitute) }()
 	select {

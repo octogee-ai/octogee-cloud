@@ -106,7 +106,7 @@ func Run(ctx context.Context, cfg Config, history History, serve func(context.Co
 		return pool.ErrInvalid
 	}
 	bindings := &witnessHistory{history: history}
-	var persistenceFailure error
+	var watcherFailure error
 	err := producer.RunOwner(ctx, cfg.Lifecycle, cfg.EvidenceDir, bindings, func(ctx context.Context, o *producer.Owner) error {
 		s, err := o.Status()
 		if err != nil {
@@ -141,16 +141,14 @@ func Run(ctx context.Context, cfg Config, history History, serve func(context.Co
 		// Fence registration before waiting. Even on shutdown the owner stays
 		// open until every running callback has actually returned.
 		w.mu.Lock()
-		if run.Err() != nil {
-			err = context.Cause(run)
-		}
+		err = combine(err, context.Cause(run))
 		cancel(nil)
 		w.mu.Unlock()
 		w.jobs.Wait()
 		close(w.records)
-		persistenceFailure = <-flushed
-		if persistenceFailure != nil {
-			return persistenceFailure
+		watcherFailure = combine(err, <-flushed)
+		if watcherFailure != nil {
+			return watcherFailure
 		}
 		if err == nil {
 			return drained
@@ -159,13 +157,25 @@ func Run(ctx context.Context, cfg Config, history History, serve func(context.Co
 	})
 	// Cancellation can win the watcher race. Preserve both a failed stop
 	// and any independent checkpoint or descriptor failure from Close.
-	if persistenceFailure != nil && !errors.Is(err, persistenceFailure) {
-		return errors.Join(persistenceFailure, err)
-	}
 	if err == drained {
 		return nil
 	}
-	return err
+	return combine(err, watcherFailure)
+}
+
+// Preserve the original error when possible. Cancellation, callback,
+// confirmation and shutdown can each supply an independent cause.
+func combine(first, second error) error {
+	if first == nil {
+		return second
+	}
+	if second == nil || errors.Is(first, second) {
+		return first
+	}
+	if errors.Is(second, first) {
+		return second
+	}
+	return errors.Join(first, second)
 }
 
 // invoke isolates panic and runtime.Goexit. Return only after the callback's
@@ -336,23 +346,18 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		go func() { defer close(checked); w.watchLease(probe, cancel, q, p, deadline) }()
 		defer func() { stop(); <-checked }()
 		defer func() { stopped, stopErr = w.write(leased, p, session, usage.SessionStop, nil, &base) }()
-		if err := w.execute(leased, deadline, work); err != nil {
-			return err
-		}
+		result := w.execute(leased, deadline, work)
 		// Later caller cancellation during persistence cannot change an
 		// already completed task into an unsuccessful attempt.
-		return context.Cause(leased)
+		return combine(result, context.Cause(leased))
 	})
 	if stopped == nil && stopErr == nil {
 		stopped, stopErr = w.observe(leased, p, base, usage.WorkloadStop, nil)
 	}
 	if stopErr != nil {
-		return stopErr
+		return combine(err, stopErr)
 	}
-	if e := <-stopped; e != nil {
-		return e
-	}
-	return err
+	return combine(err, <-stopped)
 }
 
 // The worker can fail while an accepted dispatch installs its cleanup

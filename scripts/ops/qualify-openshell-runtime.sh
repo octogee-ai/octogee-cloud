@@ -88,12 +88,20 @@ check_result() {
 # A private FIFO keeps the disposable credential off disk and lets the
 # parent interrupt and reap each client independently.
 mkfifo "$work/password"
+# Defer exit across all three forks. A FIFO writer blocked before exec
+# must be registered before the exit trap can safely unlink its pipe.
+interrupted=0
+trap 'interrupted=130' INT
+trap 'interrupted=143' TERM
 run_pair 59244 </dev/null >"$work/owner.log" &
 owner=$!
 docker exec --user postgres "$container" cat /tmp/password >"$work/password" &
 credential=$!
 run_pair 65532 <"$work/password" >"$work/collector.log" &
 collector=$!
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if (( interrupted )); then exit "$interrupted"; fi
 # Bash 3 lacks wait -n. Observe all three clients so a stalled password
 # read cannot mask a failed test, or vice versa. Bound a total stall too.
 deadline=$((SECONDS + 60))

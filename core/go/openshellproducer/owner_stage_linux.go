@@ -121,10 +121,17 @@ func (o *Owner) stage(a Confirmation, intent bool) error {
 	}
 	index := a.Sequence - o.head.Count - 1
 	if index < int64(len(o.head.Pending)) {
-		if o.head.Pending[index] == a {
-			return nil
+		if o.head.Pending[index] != a {
+			return errInvalid
 		}
-		return errInvalid
+		// The accepted timestamp can still be in memory while the disk
+		// holds only a provisional intent. Stage promises durability.
+		if o.dispatchDirty {
+			if err := o.publish(o.head); err != nil {
+				return o.stop(err)
+			}
+		}
+		return nil
 	}
 	if index != int64(len(o.head.Pending)) {
 		return errInvalid

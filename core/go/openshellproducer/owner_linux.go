@@ -2,6 +2,7 @@ package openshellproducer
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -197,13 +198,26 @@ func (o *Owner) witnessAt(a Confirmation, stage bool, elapsed, offset int64) (Co
 		return Confirmation{}, ErrClockOffset
 	}
 	a.MonotonicMS, a.UnixMS = elapsed, o.state.offset+elapsed
+	a.StageID = ""
 	if stage {
+		a.StageID = rand.Text()
 		if o.issued == nil {
 			o.issued = make(map[int64]Confirmation)
 		}
 		o.issued[a.Sequence] = a
 	}
 	return a, nil
+}
+
+// A staged stamp must match either retained evidence or its still-live
+// issuance. Reserving the stamp consumes that issuance, so a withdrawal
+// cannot become a direct confirmation after waiting on the mutex or
+// reopening the boot. No list of rejected stamps needs to be retained.
+func (o *Owner) accepts(a Confirmation) bool {
+	if len(o.head.Pending) == 0 {
+		return a.StageID == "" || o.issued[a.Sequence] == a
+	}
+	return o.head.Pending[0] == a && (!o.head.intent || len(o.head.Pending) > 1)
 }
 
 // Confirm commits an ordered authoritative callback and its independent
@@ -220,7 +234,7 @@ func (o *Owner) Confirm(ctx context.Context, a Confirmation) error {
 		defer o.mu.Unlock()
 		return o.replay(a)
 	}
-	if !o.head.accepts(a) {
+	if !o.accepts(a) {
 		o.mu.Unlock()
 		return errInvalid
 	}

@@ -54,10 +54,6 @@ type ownerHead struct {
 	intent  bool           // encoded by intentHeader, applies only to the last pending entry
 }
 
-func (h *ownerHead) accepts(a Confirmation) bool {
-	return len(h.Pending) == 0 || (h.Pending[0] == a && (!h.intent || len(h.Pending) > 1))
-}
-
 func (o *Owner) recover(ctx context.Context) error {
 	names, err := o.lock.Readdirnames(4)
 	if err != nil && err != io.EOF {
@@ -204,7 +200,7 @@ func (o *Owner) append(r ownerRecord) error {
 	next := o.head
 	// Recheck after the independent lookup. Stage can run concurrently
 	// with it, and a confirmation must never replace an observed fact.
-	if !next.accepts(r.Change) {
+	if !o.accepts(r.Change) {
 		return errInvalid
 	}
 	if len(next.Pending) > 0 {
