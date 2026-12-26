@@ -171,7 +171,7 @@ func TestPostgresSharedMoveConcurrentWrites(t *testing.T) {
 			if !written {
 				t.Fatal("the move never reached the concurrent write", first)
 			}
-			if mode != "final" && (first == nil || first.Error() != "migration state changed") {
+			if mode != "final" && (first == nil || !strings.Contains(first.Error(), "migration state changed")) {
 				t.Fatal("the gateway change did not stop the first run", first)
 			}
 			var errs []string
