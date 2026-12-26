@@ -618,6 +618,7 @@ func TestExplicitMaxTokensAboveAdmissionFloorLoweredToAffordable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls []forwarded
 			var hold func() float64
+			var logged map[string]any
 			upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var payload map[string]any
 				_ = json.NewDecoder(r.Body).Decode(&payload)
@@ -634,6 +635,11 @@ func TestExplicitMaxTokensAboveAdmissionFloorLoweredToAffordable(t *testing.T) {
 			h, ledger, _, cleanup := testBrokerEnv(t, upstream, func(_ *pgstore.InMemoryStateStore, tokens *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
 				owner := "u1"
 				deps.RequireOwnerGrants = true
+				deps.Log = func(event string, fields map[string]any) {
+					if event == "llm-broker upstream request" {
+						logged = fields
+					}
+				}
 				tokens.PutToken("ogk_gw1_model", model.ModelBrokerTokenRecord{
 					GatewayID: "gw1", Provider: tc.provider, Purpose: model.PurposeModel, OwnerUID: &owner, SecretName: "agent-model-token",
 				})
@@ -677,6 +683,15 @@ func TestExplicitMaxTokensAboveAdmissionFloorLoweredToAffordable(t *testing.T) {
 				limit := calls[0].fields[field]
 				if limit < tc.minimum || limit > tc.maximum {
 					t.Fatalf("%s = %v, want %v..%v", field, limit, tc.minimum, tc.maximum)
+				}
+				requested := *readRequestMetadata([]byte(tc.body)).MaxOutputTokens
+				if limit < requested {
+					got, _ := logged["requestedMaxOutputTokens"].(*float64)
+					if got == nil || *got != requested || logged["maxOutputTokens"] != int64(limit) {
+						t.Fatalf("log = %v, want the limit lowered from %v to %v", logged, requested, limit)
+					}
+				} else if _, found := logged["maxOutputTokens"]; found {
+					t.Fatalf("log reports an unchanged limit as lowered: %v", logged)
 				}
 				want := EstimateRequestReservationUsd(EstimateRequestReservationInput{
 					Provider: tc.provider, Model: readRequestMetadata([]byte(tc.body)).Model, BodyBytes: len(tc.body), MaxOutputTokens: &limit,

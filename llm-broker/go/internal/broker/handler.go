@@ -1996,6 +1996,10 @@ func (h *BrokerHandler) logAndForwardAllowed(
 		"requestId":    requestID,
 		"requestModel": nullOrString(call.RequestModel),
 	}
+	if injectedMaxOutputTokens != nil {
+		logFields["requestedMaxOutputTokens"] = meta.MaxOutputTokens
+		logFields["maxOutputTokens"] = *injectedMaxOutputTokens
+	}
 
 	upstreamResp, err := h.fetchAndLogUpstream(r.Context(), r.Method, call.URL, call.Headers, call.Body, string(record.Provider), logFields)
 	if err != nil {
