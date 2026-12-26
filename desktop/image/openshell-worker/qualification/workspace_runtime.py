@@ -331,7 +331,10 @@ def interrupted(database, identity):
         return False
 
 
-rollback_ops = runpy.run_path(str(Path(__file__).resolve().parents[1] / "rollback.py"))
+if Path(__file__).parent.parent == Path("/proc/self/fd"):
+    from worker import rollback_ops
+else:
+    rollback_ops = runpy.run_path(str(Path(__file__).resolve().parents[1] / "rollback.py"))
 
 
 def rollback_store(database, identity, parent=None, private=None):

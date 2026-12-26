@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import select
 import signal
 import sqlite3
@@ -451,6 +452,26 @@ class Inventory(TestCase):
 
 @skipUnless(hasattr(os, "memfd_create"), "Linux sealed bootstrap")
 class Handoff(TestCase):
+    @skipUnless(sys.platform == "linux", "Linux descriptor paths")
+    def test_gateway_keeps_verified_directory_after_rename(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = base / "runtime"
+        runtime.mkdir()
+        (runtime / "worker_runtime.py").write_bytes(Path(worker_runtime.__file__).read_bytes())
+        (runtime / "openshell-gateway").write_text("print('verified')")
+        package = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, package)
+        loaded = runpy.run_path(f"/proc/self/fd/{package}/worker_runtime.py")
+        runtime.rename(base / "retired")
+        runtime.mkdir()
+        (runtime / "openshell-gateway").write_text("print('replacement')")
+        with tempfile.TemporaryFile() as data:
+            output = subprocess.check_output(
+                [sys.executable, "-IBS", loaded["BINARY"]],
+                pass_fds=loaded["gateway_fds"](data.fileno()), timeout=10,
+            )
+        self.assertEqual(output, b"verified\n")
+
     def test_rejects_unsealed_partial_seals_and_oversize_payloads(self):
         def handoff(data, seal):
             fd = os.memfd_create("bootstrap", os.MFD_ALLOW_SEALING)

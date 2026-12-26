@@ -100,7 +100,8 @@ func TestLiveReplay(t *testing.T) {
 	defer source.Close()
 	conflict := first
 	conflict.TenantID = "unrelated"
-	if source.Retry(conflict) == nil || source.Retry(first) != nil {
+	conflict.UnixMS -= 5000
+	if source.Retry(conflict) != errInvalid || source.Retry(first) != nil {
 		t.Fatal("lost the original retry identity")
 	}
 	fact.Kind = usage.SessionStop
@@ -199,7 +200,7 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 			t.Fatal("did not reject gateway identity", err)
 		}
 	})
-	for _, kind := range []string{"uid", "path", "boot", "drift", "allocation", "worker", "gap", "future", "unstable", "valid"} {
+	for _, kind := range []string{"uid", "path", "boot", "drift", "allocation", "worker", "malformed", "environment", "gap", "future", "unstable", "valid"} {
 		t.Run(kind, func(t *testing.T) {
 			row := e
 			expected := uid
@@ -217,7 +218,8 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "boot":
-				row.BootID = "old"
+				row.BootID = "cf259ecb-ffad-4339-ad9f-1f22b7a8f9b7"
+				row.UnixMS -= int64(time.Hour / time.Millisecond)
 			case "drift":
 				reject = ErrClockOffset
 				row.UnixMS -= 5000
@@ -226,8 +228,16 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 				row.Kind = usage.AllocationStart
 			case "worker":
 				row.WorkerID = "east"
+				row.UnixMS -= 5000
+			case "malformed":
+				row.TenantID = ""
+				row.UnixMS -= 5000
+			case "environment":
+				row.Environment = "other"
+				row.UnixMS -= 5000
 			case "gap":
 				row.Sequence++
+				row.UnixMS -= 5000
 			case "future":
 				row.UnixMS += 10000
 				row.MonotonicMS += 10000

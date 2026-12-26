@@ -16,8 +16,17 @@ import tempfile
 import worker
 import workspace_runtime as runtime
 
-BINARY = Path(__file__).resolve().with_name("openshell-gateway")
+BINARY = Path(__file__).absolute().with_name("openshell-gateway")
 PRIVATE = Path("/run/openshell-worker")
+
+
+def gateway_fds(data):
+    # Preserve /proc/self/fd/N across exec for the verified package. Local
+    # source qualification instead uses a regular absolute filesystem path.
+    directory = BINARY.parent
+    if directory.parent == Path("/proc/self/fd"):
+        return data, int(directory.name)
+    return (data,)
 
 
 def consume(fd):
@@ -142,7 +151,7 @@ def initialize(private, worker_id, name, check, *, recover=False):
                 # the memberless marker is now missing.
                 worker.require(entry == staging)
                 with runtime.gateway(BINARY, private, database.parent, worker_id,
-                                     provision=provision, check=check, inherited=(data,)) as (channel, proc, ident):
+                                     provision=provision, check=check, inherited=gateway_fds(data)) as (channel, proc, ident):
                     worker.require(initial_marker(database, name) == (None, ident))
                     identifier = create_marker(channel, name, check)
                     worker.require(proc.poll() is None)
@@ -193,7 +202,7 @@ def serve(private, data, address, bundle, check):
     database = state / "gateway.db"
 
     with realm_directory(data, entry) as child, runtime.gateway(
-        BINARY, private, state, disk["worker"], check=check, sentinel=sentinel, inherited=(data,)
+        BINARY, private, state, disk["worker"], check=check, sentinel=sentinel, inherited=gateway_fds(data)
     ) as (channel, proc, ident):
         def healthy():
             check()

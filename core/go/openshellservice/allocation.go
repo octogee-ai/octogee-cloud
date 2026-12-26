@@ -169,8 +169,13 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
 			a.pending++
 			continue
 		}
-		if start.Valid && (!start.Time.Equal(confirmed) || !start.Time.Before(expires) ||
-			!fenced.IsZero() && !start.Time.Before(fenced)) || stop.Valid && (fenced.IsZero() || stop.Time.Before(fenced)) {
+		// A legacy controller may confirm without recording a start. Its
+		// confirmation must still agree with the lease and removal bounds.
+		if !confirmed.IsZero() && (!confirmed.Before(expires) ||
+			!fenced.IsZero() && !confirmed.Before(fenced) || removed.Valid && confirmed.After(removed.Time)) {
+			unreliable = true
+		}
+		if start.Valid && !start.Time.Equal(confirmed) || stop.Valid && (fenced.IsZero() || stop.Time.Before(fenced)) {
 			unreliable = true
 		}
 		switch {

@@ -212,6 +212,9 @@ func (s *Source) Retry(row usage.Event) error {
 	if s.reserved.Sequence != 0 && row.Sequence > last.Last && row != s.reserved {
 		return errInvalid
 	}
+	if err := s.journal.checkObservation(row, nil, true); err != nil {
+		return err
+	}
 	// Recovery can start here with no in-memory reservation. Keep the
 	// caller's original representation even if verification filled in UTC.
 	original := row
@@ -343,6 +346,46 @@ func checkSocket(path string, uid uint32) error {
 	}
 }
 
+// Never classify a wrong boot, gap or conflicting replay as transient
+// clock noise. The journal lock also protects against concurrent delivery.
+func (j *Journal) checkObservation(row usage.Event, body []byte, retry bool) error {
+	if j.failed {
+		return errStorage
+	}
+	last := j.tail()
+	if retry && row.Sequence == 1 && row.UnixMS == 0 {
+		// The initial retry may need the previously committed UTC anchor.
+		row.UnixMS = last.Anchor + row.MonotonicMS
+	}
+	batch := []usage.Event{row}
+	if body == nil && row.Sequence <= last.Last {
+		// Bound field sizes before encoding a replay from the local caller.
+		if usage.Validate(row) != nil {
+			return errInvalid
+		}
+		body, _ = json.Marshal(batch)
+	}
+	c, err := j.describe(batch, body)
+	if err != nil {
+		return err
+	}
+	return j.checkPosition(c)
+}
+
+func (j *Journal) appendObservation(ctx context.Context, batch []usage.Event, body []byte, clock clockReader) error {
+	if err := j.lockContext(ctx); err != nil {
+		return err
+	}
+	defer j.unlock()
+	if err := j.checkObservation(batch[0], body, false); err != nil {
+		return err
+	}
+	if err := clock.verify(&batch[0], nil); err != nil {
+		return err
+	}
+	return j.appendLocked(batch)
+}
+
 func (j *Journal) receive(ctx context.Context, path string, uid uint32, wake chan<- struct{}, clock clockReader) error {
 	if err := checkSocket(path, uid); err != nil {
 		return err
@@ -376,10 +419,7 @@ func (j *Journal) receive(ctx context.Context, path string, uid uint32, wake cha
 			if err != nil || !bytes.Equal(body, canonical) {
 				return errInvalid
 			}
-			if err := clock.verify(&batch[0], nil); err != nil {
-				return err
-			}
-			if err := j.Append(batch); err != nil {
+			if err := j.appendObservation(ctx, batch, body, clock); err != nil {
 				return err
 			}
 			select {

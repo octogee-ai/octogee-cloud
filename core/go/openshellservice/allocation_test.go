@@ -450,11 +450,19 @@ func TestAllocationMixedVersion(t *testing.T) {
 			requireOK(t, s.Reconcile(ctx, p.PlacementID))
 			check(q.FromMS, q.ToMS, 1)
 			check(q.FromMS-1000, q.FromMS, 0)
-			if mode == "interrupted" {
+			if mode == "interrupted" || mode == "legacy-confirm" {
 				st, err := s.Inspect(ctx, p.PlacementID)
 				requireOK(t, err)
 				stop := st.RemovedAt.UnixMilli()
 				check(stop, stop+1000, 0)
+				if mode == "legacy-confirm" {
+					// A legacy controller wrote confirmedAt without started_at.
+					// Contradictory evidence invalidates even the removal bound.
+					for _, confirmed := range []time.Time{st.Placement.FencedAt, st.RemovedAt.Add(time.Microsecond)} {
+						s.mustExec(t, ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{confirmedAt}',to_jsonb($2::timestamptz)) WHERE id=$1`, p.PlacementID, confirmed)
+						check(stop, stop+1000, 1)
+					}
+				}
 			}
 		})
 	}

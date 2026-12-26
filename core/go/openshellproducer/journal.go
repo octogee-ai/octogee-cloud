@@ -425,6 +425,25 @@ func (j *Journal) appendWithHead(ctx context.Context, events []usage.Event) (int
 	return 0, err
 }
 
+// Called under the journal lock. Only the next sequence or an exact replay
+// can proceed. Live observations also check this before sampling the clock.
+func (j *Journal) checkPosition(c cursor) error {
+	if c.First < j.ack.First {
+		history := j.ack.History
+		if len(history) == 0 || c.Last < history[0].First {
+			return ErrRetryExpired
+		}
+		if !slices.Contains(history, batchDigest{c.First, c.Digest}) {
+			return errInvalid
+		}
+		return nil
+	}
+	if c.First == j.tail().Last+1 || c == j.ack.cursor || slices.Contains(j.pending, c) {
+		return nil
+	}
+	return errInvalid
+}
+
 func (j *Journal) appendLocked(events []usage.Event) error {
 	if j.failed {
 		return errStorage
@@ -445,20 +464,13 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 	if err != nil {
 		return err
 	}
-	if c.First < j.ack.First {
-		history := j.ack.History
-		if len(history) == 0 || c.Last < history[0].First {
-			return ErrRetryExpired
-		}
-		if !slices.Contains(history, batchDigest{c.First, c.Digest}) {
-			return errInvalid
-		}
+	if err := j.checkPosition(c); err != nil {
+		return err
+	}
+	if c.First <= j.ack.Last {
 		return nil
 	}
-	if c == j.ack.cursor {
-		return nil
-	}
-	if slices.Contains(j.pending, c) {
+	if c.First <= j.tail().Last {
 		_, err := j.pendingBody(c)
 		if err == nil && j.legacyTail {
 			if err = j.ensureReserve(); err == nil {
@@ -473,9 +485,6 @@ func (j *Journal) appendLocked(events []usage.Event) error {
 			j.legacyTail = err != nil
 		}
 		return err
-	}
-	if c.First != j.tail().Last+1 {
-		return errInvalid
 	}
 	if len(j.pending) >= maxBatches {
 		return ErrFull

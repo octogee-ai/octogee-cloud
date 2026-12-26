@@ -30,7 +30,7 @@ class Payload(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux descriptor paths")
     def test_serving_entry_pin_and_descriptor(self):
-        for mode in ("match", "mismatch", "unset", "ordinary-path"):
+        for mode in ("match", "swap", "mismatch", "unset", "ordinary-path"):
             with self.subTest(mode=mode):
                 self.invoke_entry(mode)
 
@@ -80,11 +80,28 @@ if mode.startswith(("initialize", "recover", "write-bytecode")):
         command.append("--recover")
 entry = runpy.run_path(path if sys.platform == "linux" else str(root / "entry.py"))
 start, digest = entry["start"], entry["digest"]
+def mapped(p):
+    if p == "/usr/lib/openshell-worker/runtime":
+        return root
+    if sys.platform != "linux" and str(p).startswith("/proc/self/fd/") and str(p) != path:
+        return root
+    return Path(p)
+
+class Swap:
+    def find_spec(self, fullname, *args):
+        if fullname == "worker_runtime":
+            root.rename(root.with_name("retired"))
+            root.mkdir()
+            (root / "worker_runtime.py").write_text("raise RuntimeError('unverified replacement')")
+        return None
+
+if mode == "swap":
+    sys.meta_path.insert(0, Swap())
 start.__globals__.update(
-    Path=lambda p: root if p == "/usr/lib/openshell-worker/runtime" else Path(p),
+    Path=mapped,
     sys=SimpleNamespace(argv=[path, *command], flags=sys.flags, path=sys.path,
                         modules=sys.modules, version_info=(3, 13), exit=sys.exit),
-    digest=lambda path, owner: digest(path, os.getuid()),
+    digest=lambda path, owner, **kwargs: digest(path, os.getuid(), **kwargs),
 )
 start(sys.argv[2])
 if fd is not None:
@@ -99,9 +116,11 @@ if fd is not None:
         flags = "-IS" if mode == "write-bytecode" else "-IBS"
         result = subprocess.run([sys.executable, flags, "-c", run, runtime, runtime_entry.digest(runtime, os.getuid()), mode],
                                 capture_output=True, text=True, timeout=10)
-        if mode in ("initialize", "recover", "match"):
+        if mode in ("initialize", "recover", "match", "swap"):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), "trusted base pinned runtime")
+            if mode == "swap":
+                self.assertTrue((base / "retired").is_dir())
         else:
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn("refused startup", result.stderr)

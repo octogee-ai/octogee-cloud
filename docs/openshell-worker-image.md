@@ -25,6 +25,8 @@ python3.13 -IBS package_runtime.py "$INPUTS" "$NEW_DIRECTORY"
 
 The tool hashes every input before use and excludes the compiler from the result. The entry script binds the relative names, permissions and content of runtime files, including native modules and the gateway binary. Record its printed SHA-256 independently. After the base staging step, install the complete output directory as `/usr/lib/openshell-worker/runtime` on the isolated offline volume with root ownership, preserving modes and prohibiting links. The Python interpreter, Debian cryptography dependencies, launcher and rollback library belong to the separately trusted base image. Authenticate the base, package and systemd policy together. A later reviewed change must pin the entry digest in `worker.py`. Never read a pin from metadata or automatically bless a package built by CI.
 
+Keep the installed tree read-only. Replace images offline and never update files in place. The entry holds the same directory descriptor through verification, imports and gateway launch so a rename cannot redirect a running worker to a different package.
+
 On a qualified boot the launcher passes sealed credentials and the state directory to the verified entry by descriptor. The runtime rechecks both, the marker and the store before exposing the pinned mTLS workspace API. The internal gateway binds to loopback, with private operator material confined to the service runtime directory. The compute driver handles workspace metadata only. Loss of the marker, unexpected inventory, gateway exit or certificate expiry withdraws service. Independently verify listener isolation and effective firewall and systemd policy on the actual image before promotion.
 
 ## Prepare a non-serving image

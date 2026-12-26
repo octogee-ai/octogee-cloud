@@ -7,12 +7,12 @@ import stat
 import sys
 
 
-def digest(root, owner):
+def digest(root, owner, *, directory_fd=None):
     """Hash names, modes and bytes in a fixed order, excluding only the pinned entry."""
     result = hashlib.sha256()
 
     def visit(path):
-        info = path.lstat()
+        info = os.fstat(directory_fd) if path == root and directory_fd is not None else path.lstat()
         if info.st_uid != owner or info.st_mode & 0o022:
             raise ValueError("runtime must be immutable to the service")
         directory = stat.S_ISDIR(info.st_mode)
@@ -35,17 +35,23 @@ def digest(root, owner):
 
 
 def start(expected):
+    directory = None
     try:
-        root = Path(__file__).resolve(strict=True).parent
-        if (root != Path("/usr/lib/openshell-worker/runtime") or
+        install = Path(__file__).resolve(strict=True).parent
+        if (install != Path("/usr/lib/openshell-worker/runtime") or
                 not sys.flags.isolated or not sys.flags.no_site or not sys.flags.dont_write_bytecode or
-                sys.version_info[:2] != (3, 13) or
-                digest(root, 0) != expected):
+                sys.version_info[:2] != (3, 13)):
+            raise ValueError("unverified runtime")
+        # Keep the same immutable tree through hashing, lazy imports and both
+        # gateway subprocesses even if the install directory is renamed.
+        directory = os.open(install, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        root = Path(f"/proc/self/fd/{directory}")
+        if directory <= 2 or digest(root, 0, directory_fd=directory) != expected:
             raise ValueError("unverified runtime")
         # The launcher is the one module we need from the trusted base
         # directory. Never expose its unpinned siblings to module search.
         sys.path.extend((str(root), "/usr/lib/python3/dist-packages"))
-        spec = importlib.util.spec_from_file_location("worker", root.parent / "worker.py")
+        spec = importlib.util.spec_from_file_location("worker", install.parent / "worker.py")
         if spec is None or spec.loader is None:
             raise ImportError("missing launcher")
         worker = importlib.util.module_from_spec(spec)
@@ -64,3 +70,6 @@ def start(expected):
         worker_runtime.main()
     except Exception:
         sys.exit("OpenShell workspace runtime refused startup or stopped.")
+    finally:
+        if directory is not None:
+            os.close(directory)
