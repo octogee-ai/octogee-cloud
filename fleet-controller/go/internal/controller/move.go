@@ -927,9 +927,9 @@ func (d *deploymentReconciler) readBuilderMoveState(ctx context.Context, task pl
 	return state, found, err
 }
 
-func (d *deploymentReconciler) recoverBuilderHandoff(ctx context.Context, task platformstate.MigrationTransferTask, pod surge.SurgePod, s migration.MoveState, terminalTarget string) error {
+func (d *deploymentReconciler) recoverBuilderHandoff(ctx context.Context, task platformstate.MigrationTransferTask, pod surge.SurgePod, s migration.MoveState, terminalTarget *string) error {
 	in := s.Request
-	if terminalTarget != in.MigrationID || task.Kind != "gateway-rsync-transfer" || task.Mode != "final" || task.Status != "running" ||
+	if terminalTarget != nil && *terminalTarget != in.MigrationID || task.Kind != "gateway-rsync-transfer" || task.Mode != "final" || task.Status != "running" ||
 		task.MigrationID != in.MigrationID || task.Slug != in.Slug || task.SourceGatewayID != in.From || task.TargetGatewayID != in.To ||
 		task.StartedAt < in.ClaimStartedAt || task.Attempt < 1 || task.AttemptID == "" || task.Revision == "" || task.LeaseOwner == nil || *task.LeaseOwner == "" ||
 		in.BuilderLease == "" || s.Operation.Status != "running" || s.Operation.CutoverCommittedAt != nil || s.Operation.SchedulerHandoff["builderAcknowledgment"] != nil ||
@@ -1004,7 +1004,7 @@ func (d *deploymentReconciler) recoverTransfer(ctx context.Context, task platfor
 				}
 			}
 			if terminal != "" {
-				if recErr := d.recoverBuilderHandoff(ctx, task, pod, s, terminal); recErr != nil {
+				if recErr := d.recoverBuilderHandoff(ctx, task, pod, s, &terminal); recErr != nil {
 					return recErr
 				}
 				return errBuilderAckRecovered
@@ -1017,7 +1017,30 @@ func (d *deploymentReconciler) recoverTransfer(ctx context.Context, task platfor
 	if !h.AttemptFencing || h.TerminalTarget != nil {
 		return errors.New("transfer attempt fencing unavailable")
 	}
-	return nil
+	if task.Mode != "final" || task.Status != "running" {
+		return nil
+	}
+	// The target may have finished this attempt after the controller stopped
+	// listening. It refuses every later attempt, so use that import first.
+	s, ok, err := d.readBuilderMoveState(ctx, task)
+	if err != nil {
+		return err
+	}
+	if !ok || migration.RollingBack(s.Operation) || s.Operation.Output["targetPodUid"] != pod.UID {
+		return nil
+	}
+	if err := d.recoverBuilderHandoff(ctx, task, pod, s, nil); err != nil {
+		if noBuilderReceipt(err) {
+			return nil
+		}
+		return err
+	}
+	return errBuilderAckRecovered
+}
+
+func noBuilderReceipt(err error) bool {
+	var se *surge.SchedulerError
+	return errors.As(err, &se) && se.Status == 404 && (se.Code == "Builder handoff acknowledgment unavailable" || se.Code == "superseded transfer attempt")
 }
 
 func isolatedReleaseImage(payload map[string]any) map[string]any {
@@ -1175,7 +1198,7 @@ func (d *deploymentReconciler) readBuilderTargetHealth(ctx context.Context, pod 
 				if released, rErr := d.surge.ReadReleasedOwnerHealth(ctx, at, a.Generation); rErr == nil && released != nil && released.TerminalTarget != nil {
 					task, tErr := d.store.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
 					if tErr == nil && task != nil && task.Status == "running" && d.reclaimableTransfer(ctx, *task) == nil {
-						if recErr := d.recoverBuilderHandoff(ctx, *task, pod, s, *released.TerminalTarget); recErr != nil {
+						if recErr := d.recoverBuilderHandoff(ctx, *task, pod, s, released.TerminalTarget); recErr != nil {
 							return nil, recErr
 						}
 						return nil, errBuilderAckRecovered
@@ -1256,8 +1279,7 @@ func (d *deploymentReconciler) checkUncommittedBuilderTarget(ctx context.Context
 		if ackErr == nil {
 			return committed("the target has already acknowledged the Builder handoff; the move can only finish forward")
 		}
-		var se *surge.SchedulerError
-		if !errors.As(ackErr, &se) || se.Status != 404 || (se.Code != "Builder handoff acknowledgment unavailable" && se.Code != "superseded transfer attempt") {
+		if !noBuilderReceipt(ackErr) {
 			return unverified("the target Builder handoff state could not be verified as uncommitted")
 		}
 	}

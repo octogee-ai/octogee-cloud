@@ -1,10 +1,12 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -469,4 +471,58 @@ func TestPostgresBuilderSourceRebindAndTargetGoneAndRecoverAck(t *testing.T) {
 			t.Fatalf("expected persisted ack and succeeded task: task=%s ack=%v err=%v", afterTask.Status, op.SchedulerHandoff["builderAcknowledgment"], hErr)
 		}
 	})
+
+	for i, tc := range []struct {
+		name     string
+		finished bool
+		attempts int
+	}{
+		{"uses an import the target finished before the controller stopped listening", true, 1},
+		{"starts a new attempt when the target holds no finished import", false, 2},
+	} {
+		t.Run("a retried final transfer "+tc.name, func(t *testing.T) {
+			a := newIsolatedActivation(t, db, 805+i, "cluster")
+			d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"}, k8s: kube.NewClient("ns", &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0})}
+			a.stopFinal = true
+			if err := a.tick(d, a.move("fleet", dst)); !errors.Is(err, errStopMove) {
+				t.Fatal("move did not leave final running", err)
+			}
+			receipts, _ := newItem8Client(a, nil)
+			d.surge = &surge.SurgeRuntimeClient{PrivateKey: a.client.PrivateKey, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				switch {
+				case req.URL.Path == "/surge-ready":
+					check(json.NewEncoder(rec).Encode(map[string]any{"openclawUp": true, "handoffReleased": true}))
+				case strings.HasPrefix(req.URL.Path, heartbeat.FleetStatePath+"/"):
+					check(json.NewEncoder(rec).Encode(map[string]any{"gatewayId": a.to, "podUid": "dst", "status": "ready", "version": "v1", "startedAt": 1, "customers": []string{}, "migratingIn": []string{}}))
+				case strings.HasPrefix(req.URL.Path, "/finish-rsync-import/"):
+					raw, err := io.ReadAll(req.Body)
+					check(err)
+					var body map[string]any
+					check(json.Unmarshal(raw, &body))
+					req.Body = io.NopCloser(bytes.NewReader(raw))
+					if body["readBuilderHandoffOnly"] != true {
+						return a.client.Transport.RoundTrip(req)
+					}
+					if tc.finished {
+						return receipts.Transport.RoundTrip(req)
+					}
+					rec.WriteHeader(http.StatusNotFound)
+					rec.WriteString(`{"error":"Builder handoff acknowledgment unavailable"}`)
+				default:
+					return receipts.Transport.RoundTrip(req)
+				}
+				return rec.Result(), nil
+			})}
+			sm := a.move("fleet", dst)
+			sm.Worker.Client, sm.Worker.Recover = d.surge, d.recoverTransfer
+			last := a.drive(t, d, sm, time.Hour)
+			op := a.load()
+			task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
+			check(err)
+			if gw, ok := a.served(); op.Status != "succeeded" || !ok || gw != a.to || task.Status != "succeeded" || task.Attempt != tc.attempts || a.sends["finish-rsync-import-final"] != tc.attempts {
+				t.Fatal("the retried transfer did not finish as expected", op.Status, last, gw, task.Status, task.Attempt, a.sends)
+			}
+		})
+	}
 }
