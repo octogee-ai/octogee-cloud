@@ -430,3 +430,82 @@ describe("qualify-openshell-canary verify-withdrawal subcommand", () => {
     expect(failed.failures).toHaveLength(5);
   });
 });
+
+describe("offline OpenShell evidence index", () => {
+  const run = (kind: string, dir: string) => spawnSync(process.execPath,
+    [path.join(HERE, "../ops/index-openshell-evidence.mjs"), kind, dir], { encoding: "utf8" });
+  function put(dir: string, key: string, data: unknown) {
+    const content = JSON.stringify(data);
+    writeFileSync(path.join(dir, key + ".json"), content);
+    return createHash("sha256").update(content).digest("hex");
+  }
+  const revision = { environment: "test", cloudSha: "c".repeat(40), productSha: "d".repeat(40), gatewayId: "gw-canary-01" };
+
+  it("indexes only the observed Builder, exact live receipt and later withdrawal together", () => {
+    const dir = makeTempDir();
+    const observed = { ...revision, sandboxImage: SANDBOX_IMAGE, qualifiedDesktopImage: DESKTOP_IMAGE };
+    const observedTargetSha256 = put(dir, "observed", observed);
+    const receipt = makeLiveReceipt({ observedTargetSha256 });
+    const digest = put(dir, "receipt", receipt);
+    const withdrawal = { gatewayId: revision.gatewayId, qualificationReceiptSha256: digest,
+      timestamp: "2026-12-20T00:03:00Z", activeSandboxContainers: 0,
+      openclawConfig: { tools: { exec: { mode: "deny" }, deny: ["exec", "process"] } } };
+    put(dir, "withdrawal", withdrawal);
+    const result = run("builder", dir);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ reviewRequired: true, hashes: { receipt: digest, observed: observedTargetSha256 } });
+    expect(result.stdout).not.toContain("openclawConfig");
+    for (const change of [
+      { timestamp: "2026-12-19T00:00:00Z" }, { activeSandboxContainers: 1 },
+      { gatewayId: "different" }, { qualificationReceiptSha256: "e".repeat(64) },
+    ]) {
+      put(dir, "withdrawal", { ...withdrawal, ...change });
+      expect(run("builder", dir).status).toBe(1);
+    }
+    put(dir, "withdrawal", withdrawal);
+    put(dir, "observed", { ...observed, productSha: "e".repeat(40) });
+    expect(run("builder", dir).status).toBe(1);
+    put(dir, "observed", observed);
+    const bad = put(dir, "receipt", { ...receipt, mode: "fixture" });
+    put(dir, "withdrawal", { ...withdrawal, qualificationReceiptSha256: bad });
+    expect(run("builder", dir).status).toBe(1);
+  });
+
+  it("binds an empty workspace to the verifier generation, owner and exact allocation window", () => {
+    const dir = makeTempDir();
+    const identity = { placementId: "p1", workerId: "node", realm: "private", epoch: 1,
+      workspaceName: "name", workspaceId: "w1", removalGeneration: 2 };
+    const owner = { tenantId: "private-tenant", builderId: "private-owner" };
+    put(dir, "observed", { ...revision, ...owner, ...identity, receiptId: "audit1" });
+    const receipt = { ...identity, id: "audit1", verifiedAt: "2026-12-20T00:01:15Z",
+      complete: true, adminScope: true, quiesced: true, absent: true };
+    const placement = { ...owner, ...identity, receipt, gatewayId: revision.gatewayId, phase: "verified",
+      confirmedAt: "2026-12-20T00:00:01.123456Z", fencedAt: "2026-12-20T00:00:02Z" };
+    const inspection = { placement, removedAt: "2026-12-20T00:00:02.001111Z" };
+    put(dir, "inspection", inspection);
+    const report = { ...owner, environment: "test", fromMs: Date.parse("2026-12-20T00:00:00Z"),
+      toMs: Date.parse("2026-12-20T00:01:30Z"), builderMs: 0, runningMs: 0, sessionMs: 0, allocatedMs: 878,
+      sessions: null, pending: 0 };
+    put(dir, "report", report);
+    const result = run("shared-empty", dir);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ reviewRequired: true, allocatedMs: 878 });
+    expect(result.stdout).not.toContain("private-owner");
+    for (const change of [{ pending: 1 }, { builderMs: 878 }, { sessions: [{}] }, { allocatedMs: 879 },
+      { builderId: "wrong" }, { toMs: report.fromMs + 1500 }]) {
+      put(dir, "report", { ...report, ...change });
+      expect(run("shared-empty", dir).status).toBe(1);
+    }
+    put(dir, "report", report);
+    for (const change of [{ removalGeneration: 1 }, { complete: false }, { id: "stale" }, { epoch: 2 },
+      { verifiedAt: "2026-12-20T00:00:02Z" }]) {
+      put(dir, "inspection", { ...inspection, placement: { ...placement, receipt: { ...receipt, ...change } } });
+      expect(run("shared-empty", dir).status).toBe(1);
+    }
+    writeFileSync(path.join(dir, "inspection.json"), "private evidence");
+    const bad = run("shared-empty", dir);
+    expect(bad.status).toBe(1);
+    expect(bad.stdout).toBe("");
+    expect(bad.stderr).not.toContain("private evidence");
+  });
+});
