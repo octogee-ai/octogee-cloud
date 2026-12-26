@@ -1,7 +1,7 @@
 // Offline consistency check. The output is an index for independent review,
 // never a promotion receipt, authorization, or substitute for original files.
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
-import { join } from "node:path";
+import { sep } from "node:path";
 import { evaluateQualificationReceipt, evaluateWithdrawalObservation, sha256Hex } from "./qualify-openshell-canary.mjs";
 
 const [kind, dir, ...extra] = process.argv.slice(2);
@@ -47,7 +47,8 @@ function unambiguousJSON(bytes) {
 }
 
 function load(name) {
-  const path = join(dir, name + ".json");
+  // Preserve the OS lookup order for a symlink followed by "..".
+  const path = dir + sep + name + ".json";
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   const st = fstatSync(fd, { bigint: true });
   inputs.push({ fd, path, st });

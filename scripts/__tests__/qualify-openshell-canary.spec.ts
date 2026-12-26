@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -455,6 +455,28 @@ describe("offline OpenShell evidence index", () => {
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ reviewRequired: true, hashes: { receipt: digest, observed: observedTargetSha256 } });
     expect(result.stdout).not.toContain("openclawConfig");
+    // Container inventory is an array. Even a number rounding to zero is invalid.
+    const inventory = { ...withdrawal, activeSandboxContainers: undefined, sliceContainers: [] };
+    put(dir, "withdrawal", inventory);
+    expect(run("builder", dir).status).toBe(0);
+    for (const literal of ["0", "0.0", "1e-400"]) {
+      writeFileSync(path.join(dir, "withdrawal.json"), JSON.stringify(inventory).replace('"sliceContainers":[]', '"sliceContainers":' + literal));
+      expect(run("builder", dir).status).toBe(1);
+    }
+    put(dir, "withdrawal", withdrawal);
+    if (process.platform !== "win32") {
+      // Both directories are valid. The OS visits archive/child before "..".
+      const archive = path.join(dir, "archive");
+      const child = path.join(archive, "child");
+      mkdirSync(child, { recursive: true });
+      symlinkSync(child, path.join(dir, "current"));
+      const other = put(archive, "observed", { ...observed, productSha: "f".repeat(40) });
+      const hash = put(archive, "receipt", { ...receipt, observedTargetSha256: other });
+      put(archive, "withdrawal", { ...withdrawal, qualificationReceiptSha256: hash });
+      const selected = run("builder", dir + "/current/..");
+      expect(selected.status).toBe(0);
+      expect(JSON.parse(selected.stdout).hashes.receipt).toBe(hash);
+    }
     // Replace an already indexed input when the next one is opened.
     // Preload only in this child so the filesystem change is deterministic.
     const replace = path.join(dir, "replace.mjs");
