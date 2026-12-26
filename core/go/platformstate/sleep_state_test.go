@@ -471,7 +471,29 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginWake after cleanup AbortWake: %v", err)
 	}
-	if err := store.SleepState.CommitAwake(ctx, "gw-sleep-1", backAwakeEpoch, "http://10.4.0.24:3001", 6960); err != nil {
+	// ClaimRecoveryWake taking over a cold_upgrade waking row must preserve
+	// cold_upgrade (not overwrite it with cold_boot) so a subsequent AbortWake
+	// keeps cold_upgrade intact.
+	recUpgradeEpoch, err := store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateWaking, backAwakeEpoch, "leader-b", 6955, 6999)
+	if err != nil || recUpgradeEpoch != backAwakeEpoch+1 {
+		t.Fatalf("ClaimRecoveryWake on cold_upgrade waking row: epoch=%d err=%v", recUpgradeEpoch, err)
+	}
+	recUpgradeRow, err := store.SleepState.Get(ctx, "gw-sleep-1")
+	if err != nil || recUpgradeRow == nil || recUpgradeRow.SleepState != SleepStateWaking || recUpgradeRow.WakeMode != WakeModeColdUpgrade {
+		t.Fatalf("after ClaimRecoveryWake on cold_upgrade = %+v err=%v, want waking cold_upgrade", recUpgradeRow, err)
+	}
+	if err := store.SleepState.AbortWake(ctx, "gw-sleep-1", recUpgradeEpoch, 6958, recUpgradeRow.WakeMode, "restore failed"); err != nil {
+		t.Fatalf("AbortWake preserving cold_upgrade: %v", err)
+	}
+	afterAbortUpgrade, err := store.SleepState.Get(ctx, "gw-sleep-1")
+	if err != nil || afterAbortUpgrade == nil || afterAbortUpgrade.SleepState != SleepStateSleeping || afterAbortUpgrade.WakeMode != WakeModeColdUpgrade {
+		t.Fatalf("after AbortWake on cold_upgrade = %+v err=%v, want sleeping cold_upgrade", afterAbortUpgrade, err)
+	}
+	backAwakeEpoch2, err := store.SleepState.BeginWake(ctx, "gw-sleep-1", "leader-a", 6959, 6999)
+	if err != nil {
+		t.Fatalf("BeginWake after cold_upgrade abort: %v", err)
+	}
+	if err := store.SleepState.CommitAwake(ctx, "gw-sleep-1", backAwakeEpoch2, "http://10.4.0.24:3001", 6960); err != nil {
 		t.Fatalf("CommitAwake after cleanup test: %v", err)
 	}
 

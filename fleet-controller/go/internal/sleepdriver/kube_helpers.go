@@ -52,11 +52,13 @@ type GatewayPodInfo struct {
 // for a gateway so recovery logic can verify whether a pod is running or stopped
 // before mutating control-plane sleep state.
 type GatewayWorkloadStatus struct {
-	DeploymentExists bool
-	Replicas         int
-	ActivePods       int
-	ReadyPod         *GatewayPodInfo
-	AmbiguousRollout bool
+	DeploymentExists          bool
+	DeploymentUID             string
+	DeploymentResourceVersion string
+	Replicas                  int
+	ActivePods                int
+	ReadyPod                  *GatewayPodInfo
+	AmbiguousRollout          bool
 }
 
 // IsFullyStopped reports whether no Deployment replicas are desired and no
@@ -114,6 +116,10 @@ func resolveCacheTier(target GatewaySleepTarget, ref SnapshotRef, useSnapshot bo
 }
 
 func scaleGatewayDeployment(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, replicas int, templateAnnotations map[string]any) error {
+	return scaleGatewayDeploymentWithPrecondition(ctx, client, namespace, gatewayID, replicas, "", "", templateAnnotations)
+}
+
+func scaleGatewayDeploymentWithPrecondition(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, replicas int, expectedUID, expectedResourceVersion string, templateAnnotations map[string]any) error {
 	spec := map[string]any{
 		"replicas": replicas,
 	}
@@ -125,6 +131,16 @@ func scaleGatewayDeployment(ctx context.Context, client KubeRESTClient, namespac
 		}
 	}
 	patch := map[string]any{"spec": spec}
+	meta := map[string]any{}
+	if strings.TrimSpace(expectedUID) != "" {
+		meta["uid"] = strings.TrimSpace(expectedUID)
+	}
+	if strings.TrimSpace(expectedResourceVersion) != "" {
+		meta["resourceVersion"] = strings.TrimSpace(expectedResourceVersion)
+	}
+	if len(meta) > 0 {
+		patch["metadata"] = meta
+	}
 	return client.PatchJSONMerge(ctx, deploymentPath(namespace, gatewayID), patch, nil)
 }
 
@@ -165,78 +181,135 @@ func deploymentSpecReplicas(obj kube.K8sObject) int {
 
 // InspectGatewayWorkload reads the gateway Deployment and its Pods to determine
 // whether replicas are scaled up and whether a Ready pod is currently serving.
+// When the initial read appears stopped (0 replicas or missing Deployment and
+// 0 active pods), it re-reads the Deployment and verifies that both UID and
+// resourceVersion remained unchanged across the pod list, repeating up to 3
+// times if the Deployment changed mid-inspection.
 func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, edgePort int) (GatewayWorkloadStatus, error) {
 	if client == nil {
 		return GatewayWorkloadStatus{}, errors.New("InspectGatewayWorkload requires a Kubernetes client")
 	}
 	ns := defaultNamespace(namespace)
-	var status GatewayWorkloadStatus
+	const maxInspectAttempts = 3
 
-	var dep kube.K8sObject
-	found, err := client.Get(ctx, deploymentPath(ns, gatewayID), &dep)
-	if err != nil {
-		return GatewayWorkloadStatus{}, fmt.Errorf("get deployment %s/%s: %w", ns, gatewayDeploymentName(gatewayID), err)
-	}
-	if found {
-		status.DeploymentExists = true
-		status.Replicas = deploymentSpecReplicas(dep)
-	}
+	for attempt := 0; attempt < maxInspectAttempts; attempt++ {
+		var status GatewayWorkloadStatus
 
-	var list kube.K8sList[kube.K8sObject]
-	if err := client.List(ctx, podsCollectionPath(ns), map[string]string{
-		"labelSelector": gatewayPodLabelSelector(gatewayID),
-	}, &list); err != nil {
-		return GatewayWorkloadStatus{}, fmt.Errorf("list pods for gateway %s: %w", gatewayID, err)
-	}
-	var readyPod *GatewayPodInfo
-	for _, item := range list.Items {
-		if isPodRunningOrPending(item) {
-			status.ActivePods++
+		var dep kube.K8sObject
+		found, err := client.Get(ctx, deploymentPath(ns, gatewayID), &dep)
+		if err != nil {
+			return GatewayWorkloadStatus{}, fmt.Errorf("get deployment %s/%s: %w", ns, gatewayDeploymentName(gatewayID), err)
 		}
-		if info, ready := isPodReady(item); ready {
-			if readyPod == nil {
-				info.Origin = edgeOriginForPodIP(info.PodIP, edgePort)
-				cp := info
-				readyPod = &cp
-			} else if readyPod.Name != info.Name || readyPod.UID != info.UID {
-				status.AmbiguousRollout = true
+		if found {
+			status.DeploymentExists = true
+			status.DeploymentUID = strings.TrimSpace(dep.Metadata.UID)
+			status.DeploymentResourceVersion = strings.TrimSpace(dep.Metadata.ResourceVersion)
+			status.Replicas = deploymentSpecReplicas(dep)
+		}
+
+		var list kube.K8sList[kube.K8sObject]
+		if err := client.List(ctx, podsCollectionPath(ns), map[string]string{
+			"labelSelector": gatewayPodLabelSelector(gatewayID),
+		}, &list); err != nil {
+			return GatewayWorkloadStatus{}, fmt.Errorf("list pods for gateway %s: %w", gatewayID, err)
+		}
+		var readyPod *GatewayPodInfo
+		for _, item := range list.Items {
+			if isPodRunningOrPending(item) {
+				status.ActivePods++
+			}
+			if info, ready := isPodReady(item); ready {
+				if readyPod == nil {
+					info.Origin = edgeOriginForPodIP(info.PodIP, edgePort)
+					cp := info
+					readyPod = &cp
+				} else if readyPod.Name != info.Name || readyPod.UID != info.UID {
+					status.AmbiguousRollout = true
+				}
 			}
 		}
-	}
-	if !status.AmbiguousRollout {
-		status.ReadyPod = readyPod
-	}
-	// If the first Deployment read showed 0 replicas (or missing) and the pod
-	// list was empty, re-read the Deployment once so a concurrent scale-up
-	// between the first GET and the pod LIST is never misclassified as stopped.
-	if status.IsFullyStopped() {
+		if !status.AmbiguousRollout {
+			status.ReadyPod = readyPod
+		}
+		if !status.IsFullyStopped() {
+			return status, nil
+		}
+
+		// Re-read the Deployment and confirm neither existence, replicas, UID,
+		// nor resourceVersion changed across the pod LIST (catching both a
+		// scale-up and a scale-up followed by a scale-down while pods started).
 		var depRecheck kube.K8sObject
 		found2, err2 := client.Get(ctx, deploymentPath(ns, gatewayID), &depRecheck)
 		if err2 != nil {
 			return GatewayWorkloadStatus{}, fmt.Errorf("recheck deployment %s/%s: %w", ns, gatewayDeploymentName(gatewayID), err2)
 		}
-		status.DeploymentExists = found2
+		var uid2, rv2 string
+		replicas2 := 0
 		if found2 {
-			status.Replicas = deploymentSpecReplicas(depRecheck)
-		} else {
-			status.Replicas = 0
+			uid2 = strings.TrimSpace(depRecheck.Metadata.UID)
+			rv2 = strings.TrimSpace(depRecheck.Metadata.ResourceVersion)
+			replicas2 = deploymentSpecReplicas(depRecheck)
+		}
+		if found2 == status.DeploymentExists &&
+			replicas2 == status.Replicas &&
+			uid2 == status.DeploymentUID &&
+			rv2 == status.DeploymentResourceVersion {
+			return status, nil
 		}
 	}
-	return status, nil
+	return GatewayWorkloadStatus{}, fmt.Errorf("deployment %s/%s changed during workload inspection", ns, gatewayDeploymentName(gatewayID))
 }
 
-// ScaleGatewayToZero patches the gateway Deployment to 0 replicas (tolerating
-// an already-deleted 404 Deployment) and waits until zero Running/Pending pods
-// remain.
+// ScaleGatewayToZero reads the gateway Deployment's current UID and
+// resourceVersion, patches it to 0 replicas bound to that identity/version
+// (tolerating an already-deleted 404 Deployment), and waits until zero
+// Running/Pending pods remain.
 func ScaleGatewayToZero(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pollInterval time.Duration) error {
 	if client == nil {
 		return errors.New("ScaleGatewayToZero requires a Kubernetes client")
 	}
 	ns := defaultNamespace(namespace)
-	if err := scaleGatewayDeployment(ctx, client, ns, gatewayID, 0, nil); err != nil && !kube.IsNotFoundError(err) {
+	var dep kube.K8sObject
+	found, err := client.Get(ctx, deploymentPath(ns, gatewayID), &dep)
+	if err != nil {
+		return fmt.Errorf("get deployment %s/%s before scale-to-0: %w", ns, gatewayDeploymentName(gatewayID), err)
+	}
+	if !found {
+		return waitForZeroRunningPods(ctx, client, ns, gatewayID, pollInterval)
+	}
+	return ScaleGatewayToZeroBound(ctx, client, ns, gatewayID, pollInterval, dep.Metadata.UID, dep.Metadata.ResourceVersion)
+}
+
+// ScaleGatewayToZeroBound patches the gateway Deployment to 0 replicas bound
+// to the expectedUID and expectedResourceVersion observed before authorizing
+// cleanup (causing Kubernetes to reject with 409 Conflict if the Deployment was
+// replaced or modified in flight) and waits until zero Running/Pending pods
+// remain.
+func ScaleGatewayToZeroBound(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pollInterval time.Duration, expectedUID, expectedResourceVersion string) error {
+	if client == nil {
+		return errors.New("ScaleGatewayToZeroBound requires a Kubernetes client")
+	}
+	uid := strings.TrimSpace(expectedUID)
+	rv := strings.TrimSpace(expectedResourceVersion)
+	if uid == "" || rv == "" {
+		return fmt.Errorf("scale deployment %s/%s to 0 requires non-empty Deployment UID and resourceVersion", defaultNamespace(namespace), gatewayDeploymentName(gatewayID))
+	}
+	ns := defaultNamespace(namespace)
+	if err := scaleGatewayDeploymentWithPrecondition(ctx, client, ns, gatewayID, 0, uid, rv, nil); err != nil && !kube.IsNotFoundError(err) {
 		return fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(gatewayID), err)
 	}
 	return waitForZeroRunningPods(ctx, client, ns, gatewayID, pollInterval)
+}
+
+// WaitForGatewayZeroPods polls until zero Running or Pending pods remain for
+// gatewayID without issuing a Deployment PATCH (used when the Deployment was
+// already absent before cleanup was authorized so a newly created replacement
+// Deployment cannot be scaled down).
+func WaitForGatewayZeroPods(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pollInterval time.Duration) error {
+	if client == nil {
+		return errors.New("WaitForGatewayZeroPods requires a Kubernetes client")
+	}
+	return waitForZeroRunningPods(ctx, client, defaultNamespace(namespace), gatewayID, pollInterval)
 }
 
 func extractPodInfo(obj kube.K8sObject) GatewayPodInfo {

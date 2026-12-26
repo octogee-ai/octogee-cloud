@@ -578,7 +578,7 @@ func (r *SleepStateRepo) ClaimRecoveryWake(ctx context.Context, gatewayID, expec
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_state = 'waking',
 			     sleep_epoch = sleep_epoch + 1,
-			     wake_mode = 'cold_boot',
+			     wake_mode = CASE WHEN wake_mode = 'cold_upgrade' THEN 'cold_upgrade' ELSE 'cold_boot' END,
 			     last_state_change_at = $5::bigint,
 			     transition_owner = $4::text,
 			     transition_started_at = $5::bigint,
