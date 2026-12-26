@@ -128,16 +128,18 @@ def verify(disk, marker, placement, post, *, epoch, generation, removed_at):
             worker.require(audit_store(database, marker, absent) == identity)
             now = dt.datetime.now(dt.timezone.utc)
             worker.require(dt.datetime.fromisoformat(status["removedAt"]) <= now)
-            if retry:
-                # Unlike a new submission, this path has no controller
-                # write to reject a removal that raced the final audit.
-                worker.require(post("/v1/inspect", request) == status)
-                return identifier
-            proof = binding | dict(id=identifier, verifiedAt=now.isoformat(), adminScope=True,
-                                   complete=True, absent=True, quiesced=True)
-            accepted = post("/v1/verify", proof)["placement"]
-            worker.require(accepted["phase"] == "verified" and accepted["receipt"]["id"] == identifier
-                           and accepted["placementId"] == placement and accepted["epoch"] == p["epoch"])
+            expected = binding | dict(id=identifier, adminScope=True, complete=True, absent=True, quiesced=True)
+            accepted = p if retry else post("/v1/verify", expected | dict(verifiedAt=now.isoformat()))["placement"]
+            receipt = accepted["receipt"]
+            worker.require(accepted == p | dict(phase="verified", receipt=receipt))
+            # The Go API omits an empty workspace ID and generation zero.
+            normalized = dict(workspaceId="", removalGeneration=0) | receipt
+            verified_at = dt.datetime.fromisoformat(normalized.pop("verifiedAt"))
+            worker.require(normalized == expected and dt.datetime.fromisoformat(removed_at) <= verified_at <= now)
+            worker.require(retry or verified_at == now)
+            # An earlier receipt can be superseded during either the audit
+            # or delivery. Report only the state at this final inspection.
+            worker.require(post("/v1/inspect", request) == status | dict(placement=accepted))
             return identifier
 
 

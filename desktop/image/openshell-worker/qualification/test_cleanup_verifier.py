@@ -145,6 +145,19 @@ class Maintenance(unittest.TestCase):
         self.check()
         self.assertEqual(self.status["placement"]["receipt"]["workspaceId"], "")
 
+    def test_delayed_response_after_new_removal(self):
+        def delayed(path, body):
+            result = copy.deepcopy(self.post(path, body))
+            if path == "/v1/verify":
+                placement = self.status["placement"]
+                del placement["receipt"]
+                placement.update(phase="fenced", removalGeneration=4)
+            return result
+
+        with self.assertRaises(ValueError):
+            self.check(delayed)
+        self.assertEqual(self.calls.count("/v1/verify"), 1)
+
     def test_retry_rechecks_persisted_inventory(self):
         self.check()
         with closing(sqlite3.connect(self.database, isolation_level=None)) as db:
@@ -214,7 +227,7 @@ class Maintenance(unittest.TestCase):
                         self.check(verifier.client("0" * 64))
                     self.assertEqual(self.calls, [])
                     self.check(verifier.client(server.fingerprint(hashes.SHA256()).hex()))
-                    self.assertEqual(self.calls, ["/v1/inspect", "/v1/inspect", "/v1/verify"])
+                    self.assertEqual(self.calls, ["/v1/inspect", "/v1/inspect", "/v1/verify", "/v1/inspect"])
             finally:
                 httpd.shutdown()
                 thread.join()
