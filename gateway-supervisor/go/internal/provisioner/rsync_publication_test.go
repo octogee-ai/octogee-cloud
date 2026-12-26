@@ -49,7 +49,7 @@ func TestIsolatedPublicationAfterPrelaunch(t *testing.T) {
 	// projected the safe default. A refused RPC is already too late to stop
 	// a catalog write to the temporary coach roster.
 	ready := make(chan struct{})
-	sweep := NewBrokerProfileSweeper(root, nil, lookup, func(context.Context) ([]string, error) { return []string{"alice"}, nil }, nil)
+	sweep := NewBrokerProfileSweeper(root, nil, lookup, func(context.Context) ([]string, error) { return []string{"alice"}, nil }, nil, nil)
 	sweep.retry(ctx, true, ready)
 	if _, err := os.Lstat(filepath.Join(dir, "models.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("isolated background sweep wrote a catalog before the safe default projection")

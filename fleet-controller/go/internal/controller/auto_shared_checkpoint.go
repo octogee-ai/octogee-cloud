@@ -130,33 +130,34 @@ func (r *rebuildRun) initializeShared(ctx context.Context) (string, error) {
 }
 
 // autoSourceReceipts checks the source export against the registered agents. It
-// returns the agents of deleted projects that the source gateway still holds.
-func (r *rebuildRun) autoSourceReceipts(ctx context.Context, tx *platformstate.Store, snap map[string]any, started, now int64) ([]string, error) {
+// returns the agents of deleted projects that the source gateway still holds,
+// and those that only a leftover store record still names.
+func (r *rebuildRun) autoSourceReceipts(ctx context.Context, tx *platformstate.Store, snap map[string]any, started, now int64) (departed, forgotten []string, err error) {
 	switch {
 	case started < r.prior.UpdatedAt:
-		return nil, rebuildAck("schedule export is older than the source assignment")
+		return nil, nil, rebuildAck("schedule export is older than the source assignment")
 	case number(r.u.WorkspaceCheckpoint["observedAt"]) > now:
-		return nil, rebuildAck("workspace checkpoint time is in the future")
+		return nil, nil, rebuildAck("workspace checkpoint time is in the future")
 	case snap["operationId"] != r.mig:
-		return nil, rebuildAck("schedule export belongs to another operation")
+		return nil, nil, rebuildAck("schedule export belongs to another operation")
 	}
 	roster, err := r.sharedAgents(ctx, tx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	projects, err := tx.Workspaces.ListProjects(ctx, r.slug)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	listed, _ := snap["agentIds"].([]any)
 	if len(listed) > maxSharedAgents {
-		return nil, rebuildAck("source gateway holds too many agents")
+		return nil, nil, rebuildAck("source gateway holds too many agents")
 	}
 	unregistered := make(map[string]bool, len(listed))
 	for _, v := range listed {
 		id, ok := v.(string)
 		if !ok || unregistered[id] {
-			return nil, rebuildAck("schedule export has an invalid agent list")
+			return nil, nil, rebuildAck("schedule export has an invalid agent list")
 		}
 		unregistered[id] = true
 	}
@@ -169,47 +170,55 @@ func (r *rebuildRun) autoSourceReceipts(ctx context.Context, tx *platformstate.S
 		}
 	}
 	for _, id := range roster {
-		if !unregistered[id] {
-			return nil, rebuildAck("source gateway does not hold registered agent " + id)
+		held, deleted := unregistered[id], isProjectCoach(r.slug, id) && !existing[id]
+		known := r.u.OpenClaw.AgentID == id || slices.Contains(r.u.Agents.AgentIDs, id)
+		switch {
+		case held && deleted:
+			return nil, nil, rebuildAck("source gateway still holds registered agent " + id + " of a deleted project")
+		case deleted && !known:
+			forgotten = append(forgotten, id)
+			continue
+		case !held:
+			return nil, nil, rebuildAck("source gateway does not hold registered agent " + id)
 		}
 		delete(unregistered, id)
 	}
-	departed := slices.Sorted(maps.Keys(unregistered))
+	departed = slices.Sorted(maps.Keys(unregistered))
 	if len(departed) == 0 {
-		return nil, nil
+		return nil, forgotten, nil
 	}
 	jobs, ok := snap["jobs"].([]any)
 	if !ok {
-		return nil, rebuildAck("schedule export has no job list")
+		return nil, nil, rebuildAck("schedule export has no job list")
 	}
 	owners := map[string]bool{}
 	for _, v := range jobs {
 		job, _ := v.(map[string]any)
 		owner := textField(job, "agentId")
 		if owner == "" {
-			return nil, rebuildAck("schedule export has a job without an agent")
+			return nil, nil, rebuildAck("schedule export has a job without an agent")
 		}
 		owners[owner] = true
 	}
 	for _, id := range departed {
 		if !isProjectCoach(r.slug, id) {
-			return nil, rebuildAck("source gateway holds unknown agent " + id)
+			return nil, nil, rebuildAck("source gateway holds unknown agent " + id)
 		}
 		if existing[id] {
-			return nil, rebuildAck("agent " + id + " of an existing project is not registered")
+			return nil, nil, rebuildAck("agent " + id + " of an existing project is not registered")
 		}
 		if owners[id] {
-			return nil, rebuildAck("agent " + id + " of a deleted project still has scheduled jobs")
+			return nil, nil, rebuildAck("agent " + id + " of a deleted project still has scheduled jobs")
 		}
 	}
 	retained, ok := snap["retainedJobIds"].([]any)
 	if !ok {
-		return nil, rebuildAck("schedule export does not say which jobs cannot move")
+		return nil, nil, rebuildAck("schedule export does not say which jobs cannot move")
 	}
 	if len(retained) > 0 {
-		return nil, rebuildAck("scheduled jobs that cannot move may belong to deleted project agents " + strings.Join(departed, ", "))
+		return nil, nil, rebuildAck("scheduled jobs that cannot move may belong to deleted project agents " + strings.Join(departed, ", "))
 	}
-	return departed, nil
+	return departed, forgotten, nil
 }
 
 func projectCoachID(slug, project string) string {

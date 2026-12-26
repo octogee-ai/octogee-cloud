@@ -58,16 +58,47 @@ func (d *deploymentReconciler) observePodBlockers(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
+func (d *deploymentReconciler) podBlockerNamespaces(ctx context.Context) []string {
+	if ctx != nil {
+		if ns, ok := ctx.Value(gatewayNamespaceContextKey{}).(string); ok && strings.TrimSpace(ns) != "" {
+			ns = strings.TrimSpace(ns)
+			out := []string{ns}
+			for _, candidate := range d.gatewayNamespaces() {
+				if candidate != ns {
+					out = append(out, candidate)
+				}
+			}
+			return out
+		}
+	}
+	if namespaces := d.gatewayNamespaces(); len(namespaces) > 0 {
+		return namespaces
+	}
+	return []string{d.effectiveGatewayNS(ctx)}
+}
+
 func (d *deploymentReconciler) podBlocker(ctx context.Context, root platformstate.GatewayRoot) (string, error) {
 	id := root.GatewayID
 	pending := ""
+	claimNS := ""
 	if root.Allocation == nil || root.Allocation.EphemeralHomeGiB == nil {
 		name := "octogee-gateway-" + id + "-data"
-		claim, ok, err := d.k8s.GetResource(ctx, "v1", "PersistentVolumeClaim", d.namespace, name)
-		if err != nil {
-			return "", err
+		var claim map[string]any
+		for _, ns := range d.podBlockerNamespaces(ctx) {
+			foundClaim, ok, err := d.k8s.GetResource(ctx, "v1", "PersistentVolumeClaim", ns, name)
+			if err != nil {
+				return "", err
+			}
+			if !ok {
+				continue
+			}
+			if claimNS != "" {
+				return "", fmt.Errorf("home claim %s exists in multiple namespaces (%s and %s)", name, claimNS, ns)
+			}
+			claim = foundClaim
+			claimNS = ns
 		}
-		if !ok {
+		if claimNS == "" {
 			return "home claim " + name + " is missing", nil
 		}
 		if nestedMap(claim, "status")["phase"] == "Pending" {
@@ -76,7 +107,7 @@ func (d *deploymentReconciler) podBlocker(ctx context.Context, root platformstat
 				clusterEvent
 				EventTime string
 			}]
-			if err := d.k8s.List(ctx, "/api/v1/namespaces/"+d.namespace+"/events", map[string]string{"fieldSelector": "involvedObject.kind=PersistentVolumeClaim,involvedObject.name=" + name}, &events); err != nil {
+			if err := d.k8s.List(ctx, "/api/v1/namespaces/"+claimNS+"/events", map[string]string{"fieldSelector": "involvedObject.kind=PersistentVolumeClaim,involvedObject.name=" + name}, &events); err != nil {
 				return "", err
 			}
 			var latest, warning string
@@ -105,7 +136,39 @@ func (d *deploymentReconciler) podBlocker(ctx context.Context, root platformstat
 			}
 		}
 	}
-	for _, pod := range d.cache.ListGatewayPods(id) {
+	var pods []kube.K8sObject
+	var listNamespaces []string
+	if claimNS != "" {
+		if d.cache != nil && d.cache.NamespaceName() == claimNS {
+			pods = d.cache.ListGatewayPods(id)
+		} else {
+			listNamespaces = []string{claimNS}
+		}
+	} else {
+		cacheNS := ""
+		if d.cache != nil {
+			cacheNS = d.cache.NamespaceName()
+			pods = append(pods, d.cache.ListGatewayPods(id)...)
+		}
+		for _, ns := range d.podBlockerNamespaces(ctx) {
+			if ns != "" && ns != cacheNS {
+				listNamespaces = append(listNamespaces, ns)
+			}
+		}
+	}
+	if len(listNamespaces) > 0 && d.k8s != nil {
+		for _, ns := range listNamespaces {
+			list, err := d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway,gateway-id="+id)
+			if err != nil {
+				return "", err
+			}
+			if list == nil || list.Items == nil || list.Metadata.Continue != "" {
+				return "", errors.New("incomplete gateway pod observation")
+			}
+			pods = append(pods, list.Items...)
+		}
+	}
+	for _, pod := range pods {
 		if revision := pod.Metadata.Labels["gateway-instance"]; revision != "" && revision != id {
 			continue
 		}

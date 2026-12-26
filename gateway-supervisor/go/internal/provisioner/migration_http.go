@@ -64,10 +64,11 @@ type MigrationHTTPState struct {
 	receiving       map[string]*rsyncImportSession
 	slugBusy        map[string]bool
 	podExclusive    bool
-	configLock      configRWLock
 	transferMuxes   map[netip.AddrPort]*transferMux
 	rsyncAttempts   map[transferScope]rsyncAttempt
 	verifiedExports map[string]sourceExportReceipt
+	chatMu          sync.Mutex
+	chatHolds       map[string]*chatHold
 	activeRelease   *activeSurgeRelease
 }
 
@@ -264,6 +265,16 @@ func (l *configRWLock) lock(ctx context.Context) error {
 	}
 }
 
+func (l *configRWLock) tryLock() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.writerActive || l.readers != 0 || len(l.waiters) != 0 {
+		return false
+	}
+	l.writerActive = true
+	return true
+}
+
 func (l *configRWLock) unlock() {
 	l.mu.Lock()
 	l.unlockLocked()
@@ -308,19 +319,25 @@ func (l *configRWLock) wakeLocked() {
 }
 
 func (m *MigrationHTTPState) rlockConfig(ctx context.Context) error {
-	return m.configLock.rlock(ctx)
+	if m.Lifecycle == nil {
+		return errRefuseStage
+	}
+	return m.Lifecycle.configLock.rlock(ctx)
 }
 
 func (m *MigrationHTTPState) runlockConfig() {
-	m.configLock.runlock()
+	m.Lifecycle.configLock.runlock()
 }
 
 func (m *MigrationHTTPState) lockConfig(ctx context.Context) error {
-	return m.configLock.lock(ctx)
+	if m.Lifecycle == nil {
+		return errRefuseStage
+	}
+	return m.Lifecycle.configLock.lock(ctx)
 }
 
 func (m *MigrationHTTPState) unlockConfig() {
-	m.configLock.unlock()
+	m.Lifecycle.configLock.unlock()
 }
 
 func (m *MigrationHTTPState) getReceiving(slug string) *rsyncImportSession {
@@ -382,26 +399,77 @@ func (m *MigrationHTTPState) closeAllReceiving() {
 	}
 }
 
-func (m *MigrationHTTPState) getVerifiedExport(slug string) (sourceExportReceipt, bool) {
+func (m *MigrationHTTPState) getVerifiedExport(slug string) (sourceExportReceipt, bool, error) {
 	m.transferMu.Lock()
 	defer m.transferMu.Unlock()
-	r, ok := m.verifiedExports[slug]
-	return r, ok
-}
-
-func (m *MigrationHTTPState) setVerifiedExport(slug string, r sourceExportReceipt) {
-	m.transferMu.Lock()
-	defer m.transferMu.Unlock()
+	if r, ok := m.verifiedExports[slug]; ok {
+		return r.clone(), true, nil
+	}
+	if m.OpenClawDir == "" || m.GatewayID == "" || m.LookupEnv == nil {
+		return sourceExportReceipt{}, false, nil
+	}
+	file, err := publicationFile(m.OpenClawDir, slug, verifiedExportFile)
+	if err != nil {
+		return sourceExportReceipt{}, false, err
+	}
+	var r sourceExportReceipt
+	if err := readReceipt(file, &r); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return sourceExportReceipt{}, false, nil
+		}
+		var syntaxErr *json.SyntaxError
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+			return sourceExportReceipt{}, false, nil
+		}
+		return sourceExportReceipt{}, false, err
+	}
+	if !r.valid() || r.Custody.GatewayID != m.GatewayID || r.Custody.PodUID != m.LookupEnv("POD_UID") {
+		return sourceExportReceipt{}, false, nil
+	}
 	if m.verifiedExports == nil {
 		m.verifiedExports = make(map[string]sourceExportReceipt)
 	}
-	m.verifiedExports[slug] = r
+	m.verifiedExports[slug] = r.clone()
+	return r.clone(), true, nil
 }
 
-func (m *MigrationHTTPState) deleteVerifiedExport(slug string) {
+func (m *MigrationHTTPState) setVerifiedExport(slug string, r sourceExportReceipt) error {
+	if !r.valid() {
+		return errRefuseStage
+	}
 	m.transferMu.Lock()
 	defer m.transferMu.Unlock()
+	if m.OpenClawDir != "" {
+		file, err := publicationFile(m.OpenClawDir, slug, verifiedExportFile)
+		if err != nil {
+			return err
+		}
+		if err := writeReceipt(file, r); err != nil {
+			return err
+		}
+	}
+	if m.verifiedExports == nil {
+		m.verifiedExports = make(map[string]sourceExportReceipt)
+	}
+	m.verifiedExports[slug] = r.clone()
+	return nil
+}
+
+func (m *MigrationHTTPState) deleteVerifiedExport(slug string) error {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if m.OpenClawDir != "" {
+		file, err := publicationFile(m.OpenClawDir, slug, verifiedExportFile)
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	delete(m.verifiedExports, slug)
+	return nil
 }
 
 func (m *MigrationHTTPState) openTransferSession(tmp, stage string, bind netip.AddrPort, source netip.Addr, credentials transferCredentials) (*transferListener, error) {
@@ -519,7 +587,7 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if qRes.Drained && stopMM {
-		if err := m.setUserChannels(r.Context(), env.Slug, false, nil); err != nil {
+		if err := m.drainUserChat(r.Context(), env.Slug, env.MigrationID); err != nil {
 			writeJSON(w, 500, map[string]string{"error": "channel quiescence not confirmed"})
 			return
 		}
@@ -830,7 +898,10 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if _, erasing := env.Parsed["agentStoreErasure"]; erasing {
-		m.deleteVerifiedExport(env.Slug)
+		if err := m.deleteVerifiedExport(env.Slug); err != nil {
+			busyImport(w)
+			return
+		}
 		m.handleErasure(w, r, env)
 		return
 	}
@@ -844,11 +915,13 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 	if err == nil && !cancelled {
 		wasMounted, err = m.unmountSource(r.Context(), env.Slug, env.MigrationID)
 	}
+	if err == nil {
+		err = m.deleteVerifiedExport(env.Slug)
+	}
 	if err != nil {
 		busyImport(w)
 		return
 	}
-	m.deleteVerifiedExport(env.Slug)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"migrationId": env.MigrationID,
 		"slug":        env.Slug,
@@ -912,13 +985,22 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 		busyImport(w)
 		return
 	}
-	m.deleteVerifiedExport(env.Slug)
+	if err := m.deleteVerifiedExport(env.Slug); err != nil {
+		busyImport(w)
+		return
+	}
 	if m.Lifecycle.Gitea != nil {
 		if _, err := m.Lifecycle.Gitea.EnsureHTTPToken(r.Context(), env.Slug, giteabroker.EnsureTokenOptions{ForceRefresh: true}); err != nil {
 			writeJSON(w, 500, map[string]string{"error": "source control unavailable"})
 			return
 		}
 	}
+	chat := m.chatHold(env.Slug)
+	if err := chat.lock(r.Context()); err != nil {
+		busyImport(w)
+		return
+	}
+	defer chat.unlock()
 	if err := m.lockConfig(r.Context()); err != nil {
 		busyImport(w)
 		return
@@ -935,14 +1017,22 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 			return
 		}
 	} else {
-		if _, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug); !errors.Is(err, os.ErrNotExist) {
-			if err != nil || m.finalCandidate == nil || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops) != nil {
+		_, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug)
+		switch {
+		case err == nil:
+			if m.finalCandidate == nil || chat.heldByOther(env.MigrationID) || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops, func() { chat.resumed(env.MigrationID) }) != nil {
 				busyImport(w)
 				return
 			}
-		} else if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
-			writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
+		case !errors.Is(err, os.ErrNotExist):
+			busyImport(w)
 			return
+		case !chat.heldByOther(env.MigrationID):
+			chat.resumed(env.MigrationID)
+			if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
+				writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
+				return
+			}
 		}
 	}
 	if _, err := m.voiceTransition(r.Context(), env.Slug, env.MigrationID, "resume"); err != nil {

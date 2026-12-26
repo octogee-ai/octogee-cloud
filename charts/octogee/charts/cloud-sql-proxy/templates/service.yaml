@@ -8,6 +8,12 @@ spec:
   selector:
     app: cloud-sql-proxy
   ports:
-    - port: 5432
+    - name: postgres
+      port: 5432
       targetPort: 5432
+    {{- range $extra := (.Values.extraInstances | default list) }}
+    - name: {{ $extra.name | default (printf "pg-%v" $extra.port) }}
+      port: {{ $extra.port }}
+      targetPort: {{ $extra.port }}
+    {{- end }}
   type: ClusterIP

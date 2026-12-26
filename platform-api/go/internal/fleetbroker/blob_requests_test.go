@@ -3,6 +3,7 @@ package fleetbroker
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -70,11 +71,60 @@ func TestGatewayBlobRequests(t *testing.T) {
 		if tc.path == "project/upload-url" && (blobs.previous.ContentLength == nil || *blobs.previous.ContentLength != 3 || blobs.previous.ContentMD5 == "" || blobs.previous.IfGenerationMatch != "0") {
 			t.Fatal(blobs.previous)
 		}
+		if tc.path == "upload-url" && (blobs.previous.ContentLength == nil || *blobs.previous.ContentLength != 3) {
+			t.Fatalf("generic upload-url did not bind ContentLength: %+v", blobs.previous)
+		}
 		if response["gcsPath"] != "customers/alice/"+tc.key {
 			t.Fatal(response)
 		}
 	}
 	postFleet(t, deps, b, "/blob/download-url", `{"slug":"bob","path":"notes/x"}`, 403)
+}
+
+func TestGenericBlobUploadURLSignsContentLengthAndRejectsNegativeLength(t *testing.T) {
+	store, b := snapshotFixture()
+	store.slugs = map[string]*platformstate.PlatformUserRecord{"alice": store.users["u1"]}
+	fixedNow := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	gcs, err := NewGCSBlobStore(GCSClientOptions{
+		Bucket:         "octogee-blobs",
+		ServiceAccount: "signer@example.iam.gserviceaccount.com",
+		SignBlob:       func(context.Context, string) ([]byte, error) { return []byte("sig"), nil },
+		Now:            func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps := FleetDeps{Store: store, Blobs: gcs, Now: func() time.Time { return fixedNow }}
+	res := postFleet(t, deps, b, "/blob/upload-url", `{"slug":"alice","path":"notes/x","size":128,"mimeType":"text/plain"}`, 200)
+	rawURL, _ := res["url"].(string)
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatalf("parse signed URL: %v", err)
+	}
+	signedHeaders := strings.Split(parsed.Query().Get("X-Goog-SignedHeaders"), ";")
+	hasContentLength := false
+	for _, h := range signedHeaders {
+		if h == "content-length" {
+			hasContentLength = true
+			break
+		}
+	}
+	if !hasContentLength {
+		t.Fatalf("expected X-Goog-SignedHeaders to include content-length, got %q", parsed.Query().Get("X-Goog-SignedHeaders"))
+	}
+	reqHeaders := asObject(res["requiredHeaders"])
+	if reqHeaders["content-length"] != "128" {
+		t.Fatalf("expected requiredHeaders[content-length]=128, got %v", reqHeaders)
+	}
+
+	neg := int64(-1)
+	if _, err := gcs.SignedURL(t.Context(), BlobSignedURLInput{
+		Action:        "write",
+		GCSPath:       "customers/alice/notes/x",
+		ContentLength: &neg,
+	}, fixedNow.Add(5*time.Minute)); err == nil {
+		t.Fatal("expected GCSBlobStore.SignedURL to reject negative ContentLength")
+	}
 }
 func TestRestoreBlobBoundToCurrentAttempt(t *testing.T) {
 	f, b, d, _ := freshFixture(t, false)

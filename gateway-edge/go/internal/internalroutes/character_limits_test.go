@@ -11,7 +11,7 @@ import (
 
 func TestOwnerAutomationTextLimitsCountCharactersAsTypeScript(t *testing.T) {
 	h := NewInternalOwnerAutomationsHandler(OwnerAutomationDeps{
-		Authorize: func(_ context.Context, _, _, _, agentID string) (OwnerAutomationAuthOutcome, error) {
+		Authorize: func(_ context.Context, _, agentID, _ string) (OwnerAutomationAuthOutcome, error) {
 			return OwnerAutomationAuthOutcome{Kind: "authorized", Tenant: OwnerAutomationTenant{
 				Slug: "alice", AgentID: agentID, OwnerMattermostUserID: "aaaaaaaaaaaaaaaaaaaaaaaaaa", CoachChannelID: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
 			}}, nil
@@ -40,7 +40,7 @@ func TestOwnerAutomationTextLimitsCountCharactersAsTypeScript(t *testing.T) {
 		{"a 4001 character CJK prompt", "Daily Brief", strings.Repeat("あ", 4001), http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body, _ := json.Marshal(map[string]any{"agentId": "octogee-alice-coach", "requestContext": map[string]any{}, "action": "save", "params": map[string]any{
+			body, _ := json.Marshal(map[string]any{"agentId": "octogee-alice-coach", "action": "save", "params": map[string]any{
 				"key": "daily", "name": tc.automation, "schedule": map[string]any{"expr": "0 9 * * *", "tz": "UTC"}, "prompt": tc.prompt,
 			}})
 			rec := httptest.NewRecorder()

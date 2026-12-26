@@ -90,12 +90,20 @@ func rollbackSchedule(op platformstate.OperationRecord, t *platformstate.Schedul
 	if p.Snapshot["operationId"] != t.MigrationID || !reflect.DeepEqual(t.NativeExport["agentIds"], p.Snapshot["agentIds"]) || !p.parseSchedule(t.Slug, "", "") {
 		return false
 	}
-	if saved["kind"] != "durable-rebuild" || rollbackNumber(saved["sourceEpoch"]) != rollbackNumber(i["expectedSourceEpoch"]) || saved["targetPreflight"] != nil || !configRevisionPattern.MatchString(asString(saved["expectedSystemConfigCommit"])) || !validWorkspace(rebuildMap(saved["workspaceCommits"])) {
+	if saved["kind"] != "durable-rebuild" || rollbackNumber(saved["sourceEpoch"]) != rollbackNumber(i["expectedSourceEpoch"]) || !configRevisionPattern.MatchString(asString(saved["expectedSystemConfigCommit"])) || !validWorkspace(rebuildMap(saved["workspaceCommits"])) {
 		return false
 	}
 	steps, _ := rebuildMap(op.AttemptHistory[len(op.AttemptHistory)-1])["steps"].([]any)
 	first, flush, second := retryStep(steps, "save-schedules", "done"), rollbackNumber(saved["flushStartedAt"]), retryStep(steps, "save-source", "done")
 	at, failed := rollbackNumber(saved["savedAt"]), retryStep(steps, "preflight-target", "failed")
+	if saved["targetPreflight"] != nil {
+		preflight, target := rebuildMap(saved["targetPreflight"]), rebuildMap(i["plannedSharedRestore"])
+		pod, done := asString(preflight["targetPodUid"]), retryStep(steps, "preflight-target", "done")
+		failed = retryStep(steps, "prepare-source-exclusion", "failed")
+		if pod == "" || pod != target["targetPodUid"] || preflight["configRevision"] != saved["expectedSystemConfigCommit"] || done < at || failed < done {
+			return false
+		}
+	}
 	return at == t.SnapshotAt && *op.StartedAt <= first && first <= flush && flush <= second && second <= at && at <= failed && failed <= retryStep(steps, "resume-source-scheduler", "done")
 }
 
@@ -152,9 +160,9 @@ func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op, chil
 	if u == nil || !u.Admitted || !AccountAllowsInteractiveAccess(u) || ptrStringValue(u.Slug) != slug || u.Gateway == nil || u.Gateway.GatewayID != from || u.OpenClaw.ManagedBy == "operator" || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() {
 		return conflict
 	}
-	// Only the repaired same-build path can preserve a parked Builder's
-	// receipt through live handoff. Durable retries still require no receipt.
-	if u.Fences.PendingNativeSchedulerRetirement != nil && (repairID == "" || u.ActivationLease["status"] != "parked" || u.ActivationLease["pendingDemand"] != nil) {
+	// The live handoff after a source repair keeps a receipt only for a parked
+	// lease. A durable retry moves it under the same proof as the first drain.
+	if u.Fences.PendingNativeSchedulerRetirement != nil && repairID != "" && (u.ActivationLease["status"] != "parked" || u.ActivationLease["pendingDemand"] != nil) {
 		return conflict
 	}
 	ok, e := ConfirmedSchedulerRetirement(ctx, tx, *u)

@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -120,6 +121,169 @@ func TestBrokeredUserIdentityProviderAndMiddleware(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || calls != 2 {
 		t.Fatalf("expected cached hit without extra broker call, calls=%d", calls)
+	}
+}
+
+func TestBrokeredUserIdentityRevocationAndCacheBound(t *testing.T) {
+	dir := t.TempDir()
+	sidecarTokPath := filepath.Join(dir, "sidecar")
+	saTokPath := filepath.Join(dir, "sa")
+	if err := os.WriteFile(sidecarTokPath, []byte("sidecar-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(saTokPath, []byte("sa-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Unix(1_700_000_000, 0)
+	revoked := false
+	inactive := false
+	calls := 0
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			rec := httptest.NewRecorder()
+			if revoked {
+				rec.WriteHeader(http.StatusUnauthorized)
+				return rec.Result(), nil
+			}
+			userDoc := map[string]any{"username": "alice"}
+			if inactive {
+				userDoc["accountLifecycle"] = map[string]any{"status": "suspended"}
+			}
+			rec.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(rec).Encode(map[string]any{
+				"uid":      "user-rev",
+				"authTime": 1700000000,
+				"user":     userDoc,
+			})
+			return rec.Result(), nil
+		}),
+	}
+
+	provider, err := NewBrokeredUserIdentityProvider(BrokeredUserIdentityOptions{
+		BrokerURL: "http://localhost:3001",
+		GatewayID: "gw-1",
+		Client:    client,
+		TokenPath: saTokPath,
+		Now:       func() time.Time { return now },
+		CredentialHeaders: func() (http.Header, error) {
+			return SidecarBrokerHeaders(sidecarTokPath, nil)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First verification succeeds and caches user.
+	if _, err := provider.VerifyBearer(t.Context(), "tok-1"); err != nil {
+		t.Fatalf("initial verify failed: %v", err)
+	}
+	if _, err := provider.LoadUser(t.Context(), "user-rev"); err != nil {
+		t.Fatalf("initial LoadUser failed: %v", err)
+	}
+
+	// Default TTL is bounded to 15s: after 16s, revocation from platform-api takes effect and LoadUser expires.
+	now = now.Add(16 * time.Second)
+	if _, err := provider.LoadUser(t.Context(), "user-rev"); err == nil {
+		t.Fatal("expected expired LoadUser cache entry to fail")
+	}
+	revoked = true
+	if _, err := provider.VerifyBearer(t.Context(), "tok-1"); !errors.Is(err, ErrUserCredentialRejected) {
+		t.Fatalf("expected ErrUserCredentialRejected after TTL + revocation, got %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 broker calls across TTL boundary, got %d", calls)
+	}
+
+	// Inactive accountLifecycle in user doc is rejected immediately even if broker returned 200.
+	revoked = false
+	inactive = true
+	if _, err := provider.VerifyBearer(t.Context(), "tok-2"); !errors.Is(err, ErrUserCredentialRejected) {
+		t.Fatalf("expected ErrUserCredentialRejected for suspended accountLifecycle, got %v", err)
+	}
+
+	// Active verification followed by explicit InvalidateUser forces immediate re-check.
+	inactive = false
+	if _, err := provider.VerifyBearer(t.Context(), "tok-3"); err != nil {
+		t.Fatalf("active verify failed: %v", err)
+	}
+	provider.InvalidateUser("user-rev")
+	revoked = true
+	if _, err := provider.VerifyBearer(t.Context(), "tok-3"); !errors.Is(err, ErrUserCredentialRejected) {
+		t.Fatalf("expected immediate rejection after InvalidateUser, got %v", err)
+	}
+}
+
+func TestBrokeredUserIdentityInvalidateUserPreventsInFlightRepopulation(t *testing.T) {
+	dir := t.TempDir()
+	sidecarTokPath := filepath.Join(dir, "sidecar")
+	saTokPath := filepath.Join(dir, "sa")
+	if err := os.WriteFile(sidecarTokPath, []byte("sidecar-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(saTokPath, []byte("sa-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	calls := 0
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				close(inFlight)
+				<-release
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"uid":      "user-race",
+					"authTime": 1700000000,
+					"user":     map[string]any{"username": "alice"},
+				})
+				return rec.Result(), nil
+			}
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusUnauthorized)
+			return rec.Result(), nil
+		}),
+	}
+
+	provider, err := NewBrokeredUserIdentityProvider(BrokeredUserIdentityOptions{
+		BrokerURL: "http://localhost:3001",
+		GatewayID: "gw-1",
+		Client:    client,
+		TokenPath: saTokPath,
+		CredentialHeaders: func() (http.Header, error) {
+			return SidecarBrokerHeaders(sidecarTokPath, nil)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, vErr := provider.VerifyBearer(t.Context(), "tok-inflight")
+		done <- vErr
+	}()
+
+	<-inFlight
+	provider.InvalidateUser("user-race")
+	close(release)
+
+	if err := <-done; err != nil {
+		t.Fatalf("in-flight verify returned unexpected error: %v", err)
+	}
+	if _, err := provider.LoadUser(t.Context(), "user-race"); err == nil {
+		t.Fatal("in-flight verify must not repopulate byUID after concurrent InvalidateUser")
+	}
+	if _, err := provider.VerifyBearer(t.Context(), "tok-inflight"); !errors.Is(err, ErrUserCredentialRejected) {
+		t.Fatalf("expected subsequent VerifyBearer to hit broker (not stale cache) and reject, got %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 broker calls, got %d", calls)
 	}
 }
 
@@ -289,5 +453,74 @@ func TestIsAllowedWSOrigin(t *testing.T) {
 	}
 	if IsAllowedWSOrigin("http://localhost:4322", true, configured) || IsAllowedWSOrigin("https://other.example.com", true, configured) || IsAllowedWSOrigin("", false, configured) {
 		t.Fatal("expected unlisted/localhost/missing origins rejected when OCTOGEE_ALLOWED_WS_ORIGINS is set")
+	}
+}
+
+func TestControlPlaneNamespaceBrokerURLAndInternalAuth(t *testing.T) {
+	dir := t.TempDir()
+	tokPath := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokPath, []byte("projected-sa-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"K8S_NAMESPACE":             "control-plane-gateways",
+		"CONTROL_PLANE_NAMESPACE":   "control-plane",
+		"GATEWAY_CLASS":             "isolated",
+		"GATEWAY_PROFILE":           "isolated",
+		"GATEWAY_ID":                "gw-alice",
+		"K8S_SERVICE_ACCOUNT_NAME":  "octogee-gw-gw-alice",
+		"OCTOGEE_API_SA_TOKEN_PATH": tokPath,
+	}
+	getenv := func(k string) string { return env[k] }
+
+	u, err := TrustedBrokerBaseURL("http://octogee-api.control-plane.svc.cluster.local:3001/", getenv)
+	if err != nil || u != "http://octogee-api.control-plane.svc.cluster.local:3001" {
+		t.Fatalf("expected control-plane broker URL to be trusted, got u=%q err=%v", u, err)
+	}
+	if _, err := TrustedBrokerBaseURL("http://octogee-api.control-plane-gateways.svc.cluster.local:3001", getenv); err == nil {
+		t.Fatal("expected gateway-namespace broker URL to be rejected when CONTROL_PLANE_NAMESPACE is set")
+	}
+	if _, err := TrustedBrokerBaseURL("http://octogee-api.unrelated-ns.svc.cluster.local:3001", getenv); err == nil {
+		t.Fatal("expected unrelated namespace broker URL to be rejected")
+	}
+	// Falls back to K8S_NAMESPACE only when CONTROL_PLANE_NAMESPACE is unset/blank.
+	fallbackGetenv := func(k string) string {
+		if k == "CONTROL_PLANE_NAMESPACE" {
+			return "   "
+		}
+		return env[k]
+	}
+	if u, err := TrustedBrokerBaseURL("http://octogee-api.control-plane-gateways.svc.cluster.local:3001", fallbackGetenv); err != nil || u != "http://octogee-api.control-plane-gateways.svc.cluster.local:3001" {
+		t.Fatalf("expected K8S_NAMESPACE fallback when CONTROL_PLANE_NAMESPACE is blank, got u=%q err=%v", u, err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		namespace string
+		saName    string
+		want      bool
+	}{
+		{"control-plane octogee-api allowed", "control-plane", "octogee-api", true},
+		{"gateway-ns spoofing octogee-api denied", "control-plane-gateways", "octogee-api", false},
+		{"own gateway SA in gateway-ns allowed", "control-plane-gateways", "octogee-gw-gw-alice", true},
+		{"own gateway SA in control-plane denied", "control-plane", "octogee-gw-gw-alice", false},
+		{"other gateway SA in gateway-ns denied", "control-plane-gateways", "octogee-gw-gw-bob", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, err := IsValidGatewayInternalAuth(t.Context(), "caller-token", InternalAuthOptions{
+				Getenv: getenv,
+				Reviewer: func(_ context.Context, _ string) (ReviewResult, error) {
+					return ReviewResult{
+						Authenticated: true,
+						Namespace:     tc.namespace,
+						SAName:        tc.saName,
+						Audiences:     []string{TokenReviewAudience},
+					}, nil
+				},
+			})
+			if err != nil || ok != tc.want {
+				t.Fatalf("got ok=%v err=%v, want ok=%v", ok, err, tc.want)
+			}
+		})
 	}
 }

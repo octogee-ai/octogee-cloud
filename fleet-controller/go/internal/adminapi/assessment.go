@@ -3,9 +3,11 @@ package adminapi
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 // SharedInstallationStatus keeps unavailable evidence separate from verified drift.
@@ -116,7 +118,8 @@ func (s *fleetSnapshot) publishReleases(ctx context.Context, deps *ServerDeps) {
 				}
 			}
 		}
-		if s.target != nil && s.decisions[id].State == "current" && summary["installedPayloadHash"] != s.target.PayloadHash {
+		installed, known := summary["installedPayloadHash"]
+		if s.target != nil && s.decisions[id].State == "current" && (known || root.DesiredStatus == "running") && installed != s.target.PayloadHash {
 			s.decisions[id] = blocked("Shared installation is unverified or differs from the target")
 		}
 	}
@@ -128,13 +131,13 @@ func (s *fleetSnapshot) publishReleases(ctx context.Context, deps *ServerDeps) {
 }
 
 type releaseWork struct {
-	byGateway, byOwner                   map[string]platformstate.OperationRecord
-	serving                              map[string][]platformstate.GatewayAssignment
-	assigned, shared, replacing, stopped map[string]bool
+	byGateway, byOwner                     map[string]platformstate.OperationRecord
+	serving                                map[string][]platformstate.GatewayAssignment
+	assigned, shared, replacing, resumable map[string]bool
 }
 
 func (s *fleetSnapshot) assess(ctx context.Context, tx *platformstate.Store) error {
-	w := releaseWork{stopped: map[string]bool{}, byGateway: map[string]platformstate.OperationRecord{}, byOwner: map[string]platformstate.OperationRecord{}, serving: map[string][]platformstate.GatewayAssignment{}, assigned: map[string]bool{}, shared: map[string]bool{}, replacing: map[string]bool{}}
+	w := releaseWork{resumable: map[string]bool{}, byGateway: map[string]platformstate.OperationRecord{}, byOwner: map[string]platformstate.OperationRecord{}, serving: map[string][]platformstate.GatewayAssignment{}, assigned: map[string]bool{}, shared: map[string]bool{}, replacing: map[string]bool{}}
 	for _, op := range s.operations {
 		for _, id := range []string{ptrStringValue(op.GatewayID), asString(op.Input["gatewayId"]), asString(op.Input["fromGatewayId"]), asString(op.Input["toGatewayId"]), asString(op.Input["expectedGatewayId"])} {
 			if id != "" {
@@ -161,6 +164,16 @@ func (s *fleetSnapshot) assess(ctx context.Context, tx *platformstate.Store) err
 	for _, root := range s.roots {
 		w.shared[root.GatewayID] = sharedMember(&root)
 	}
+	var updates []string
+	for _, root := range s.roots {
+		if root.DesiredStatus == "paused" && root.GatewayClass == "isolated" {
+			updates = append(updates, root.UpdatedBy)
+		}
+	}
+	last, err := tx.Journal.GetOperations(ctx, updates)
+	if err != nil {
+		return err
+	}
 	s.decisions = map[string]releaseDecision{}
 	for _, root := range s.roots {
 		if root.DesiredStatus == "retired" {
@@ -173,7 +186,16 @@ func (s *fleetSnapshot) assess(ctx context.Context, tx *platformstate.Store) err
 			if err != nil {
 				return err
 			}
-			w.stopped[id] = ok
+			w.resumable[id] = ok
+		}
+		if op := last[root.UpdatedBy]; root.DesiredStatus == "paused" && !w.resumable[id] && op.RolledBack != nil && *op.RolledBack {
+			rt := s.runtimes[id]
+			owner := s.users[ptrStringValue(root.OwnerUID)]
+			prior, err := RolledBackPrewarm(ctx, tx, &root, rt, &owner, s.now)
+			if err != nil {
+				return err
+			}
+			w.resumable[id] = prior != nil
 		}
 		d := s.assessment(root, w)
 		if d.Action != "none" {
@@ -198,6 +220,12 @@ func (s *fleetSnapshot) assess(ctx context.Context, tx *platformstate.Store) err
 	}
 	return nil
 }
+
+// A rolled-back update kept the computer running and its owner busy until the
+// report deadline. Leave room for Shared moves before booting it again, unless
+// the owner is waiting for it.
+const rolledBackPrewarmRetryMs = int64(15 * time.Minute / time.Millisecond)
+
 func (s *fleetSnapshot) prewarmBackoff(root platformstate.GatewayRoot, owner platformstate.PlatformUserRecord, op platformstate.OperationRecord, next releaseDecision) releaseDecision {
 	gen, _ := parseJSONNumberInt64(op.Input["generation"])
 	payload, _ := op.Input["payload"].(map[string]any)
@@ -208,8 +236,11 @@ func (s *fleetSnapshot) prewarmBackoff(root platformstate.GatewayRoot, owner pla
 	if op.CompletedAt != nil {
 		since = *op.CompletedAt
 	}
-	age := s.now - since
-	if (op.Status == "failed" || op.Status == "rolled-back") && age < 30000 {
+	age, retry := s.now-since, int64(30000)
+	if op.RolledBack != nil && *op.RolledBack && owner.ActivationLease["status"] != "requested" {
+		retry = rolledBackPrewarmRetryMs
+	}
+	if (op.Status == "failed" || op.Status == "rolled-back") && age < retry {
 		return releaseDecision{"failed", "none", "Previous guest installation failed", since}
 	}
 	if op.Output["prewarmState"] != "ineligible" || age >= 60000 || root.UpdatedAt > since || owner.UpdatedAt > since {
@@ -241,6 +272,14 @@ func (s *fleetSnapshot) sharedServingRelease(root platformstate.GatewayRoot, pay
 	return ReadyForPlacement(&root, rt, s.now) && (rt.Heartbeat["version"] == tag || rt.Heartbeat["version"] == ref) && rt.Helm["imageTag"] == tag
 }
 
+func (s *fleetSnapshot) drainingServingRelease(root platformstate.GatewayRoot, payload map[string]any) bool {
+	if root.DesiredStatus != "draining" || !sharedMember(&root) || root.LatestRelease != root.DesiredRelease {
+		return false
+	}
+	root.DesiredStatus = "running"
+	return s.sharedServingRelease(root, payload)
+}
+
 func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork) releaseDecision {
 	id := root.GatewayID
 	if root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
@@ -258,6 +297,9 @@ func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork
 			return activeDecision(active, s.target)
 		}
 		if root.DesiredStatus != "running" {
+			if live != nil && live.PayloadHash == s.target.PayloadHash && !w.replacing[id] && s.drainingServingRelease(root, live.Payload) {
+				return observe("current", "Draining Shared gateway serves the target release")
+			}
 			return observe("deferred", "Shared gateway is not running")
 		}
 		if !sharedMember(&root) || live == nil || latest == nil {
@@ -300,6 +342,15 @@ func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork
 	if busy {
 		return activeDecision(active, s.target)
 	}
+	if sleep := s.sleepStates[id]; sleep != nil && sleep.SleepState == platformstate.SleepStateSleeping {
+		if live != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease &&
+			SameGuestImages(live.Payload, s.target.Payload) &&
+			(sleep.SnapshotRelease == nil || *sleep.SnapshotRelease == int64(*root.LiveRelease)) &&
+			sleep.WakeMode != platformstate.WakeModeColdUpgrade {
+			return observe("sleeping-current", "Sleeping gateway matches target release")
+		}
+		return observe("sleeping-behind", "Sleeping gateway will cold-upgrade on next wake")
+	}
 	if latest == nil || rt == nil {
 		return blocked("Live release or runtime is unverified")
 	}
@@ -312,16 +363,16 @@ func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork
 	if ptrStringValue(rt.Runtime) != "gce-vm" || root.DesiredStatus != "running" && root.DesiredStatus != "paused" {
 		return observe("deferred", "Waiting for a stable guest")
 	}
-	if root.DesiredStatus == "paused" && rt.VM["status"] != "SUSPENDED" && !w.stopped[id] {
+	if root.DesiredStatus == "paused" && rt.VM["status"] != "SUSPENDED" && !w.resumable[id] {
 		return blocked("Retained VM is not suspended")
 	}
 	observed, _ := parseJSONNumberInt64(rt.VMImages["observedAt"])
 	started, _ := parseJSONNumberInt64(rt.VM["startedAt"])
-	if observed > 0 && rt.VMImages["instanceId"] == rt.VM["instanceId"] && (observed > s.now || observed < started && !w.stopped[id]) {
+	if observed > 0 && rt.VMImages["instanceId"] == rt.VM["instanceId"] && (observed > s.now || observed < started && !w.resumable[id]) {
 		return blocked("Guest image receipt is outside the current boot")
 	}
 	installed := GuestInstalled(root, rt, live.Payload, s.now)
-	if installed && SameGuestImages(live.Payload, s.target.Payload) {
+	if installed && SameGuestImages(live.Payload, s.target.Payload) && !(w.resumable[id] && vmhealth.BootRecoveryBlocked(rt)) {
 		return observe("current", "Installed guest and live release verified")
 	}
 	if !ParkedCandidate(&root, &owner, owner.UID) || owner.Slug == nil || ptrStringValue(root.BuilderSlug) != *owner.Slug {

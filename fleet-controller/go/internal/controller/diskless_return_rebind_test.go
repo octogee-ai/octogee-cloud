@@ -432,6 +432,7 @@ func assertDisklessCompleted(t *testing.T, f *disklessFixture, wantPod surge.Sur
 }
 
 func TestPostgresDisklessReturnRebindClaimed(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		fresh   bool
@@ -472,6 +473,7 @@ func TestPostgresDisklessReturnRebindClaimed(t *testing.T) {
 }
 
 func TestPostgresDisklessReturnRebindPostCommit(t *testing.T) {
+	t.Parallel()
 	t.Run("same-build", func(t *testing.T) {
 		for _, phase := range []string{"dispatched", "restored", "staged", "verified", "activated"} {
 			t.Run(phase, func(t *testing.T) {
@@ -567,6 +569,7 @@ func TestPostgresDisklessReturnRebindPostCommit(t *testing.T) {
 }
 
 func TestPostgresDisklessReturnRebindSecurityRefusals(t *testing.T) {
+	t.Parallel()
 	t.Run("wrong-gateway-label", func(t *testing.T) {
 		f := newDisklessFixture(t, true)
 		f.advanceToPhase("dispatched")

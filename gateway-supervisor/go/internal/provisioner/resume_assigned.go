@@ -2,8 +2,12 @@ package provisioner
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
@@ -70,21 +74,39 @@ func (m *MigrationHTTPState) setUserChannels(ctx context.Context, slug string, s
 }
 
 func (m *MigrationHTTPState) applyUserChannels(ctx context.Context, slug string, start bool, cfg ConfigGetResult) error {
-	var err error
+	return m.switchAccounts(ctx, configuredAccounts(cfg, slug), start)
+}
+
+func configuredAccounts(cfg ConfigGetResult, slug string) []string {
+	var ids []string
 	for id := range mattermostAccounts(cfg.Config) {
-		if !ownedAccount(id, slug) {
-			continue
-		}
-		if start {
-			_, err = m.RPC.ChannelsStart(ctx, "mattermost", id)
-		} else {
-			err = m.RPC.ChannelsStop(ctx, "mattermost", id)
-		}
-		if err != nil {
-			return err
+		if ownedAccount(id, slug) {
+			ids = append(ids, id)
 		}
 	}
-	return nil
+	return ids
+}
+
+func (m *MigrationHTTPState) switchAccounts(ctx context.Context, ids []string, start bool) error {
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	failed := make([]error, len(ids))
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Go(func() {
+			var err error
+			if start {
+				_, err = m.RPC.ChannelsStart(ctx, "mattermost", id)
+			} else {
+				err = m.RPC.ChannelsStop(ctx, "mattermost", id)
+			}
+			if err != nil {
+				failed[i] = fmt.Errorf("%s: %w", id, err)
+			}
+		})
+	}
+	wg.Wait()
+	return errors.Join(failed...)
 }
 
 func restoreEnabled(raw any) any {

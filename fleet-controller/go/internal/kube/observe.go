@@ -13,11 +13,18 @@ func gatewayLabel(labels map[string]string) string {
 	return labels["octogee.io/gateway-id"]
 }
 func (c *Client) ObserveGatewayPods(ctx context.Context, id string) (GatewayPodDiagnostics, error) {
+	if c == nil {
+		return GatewayPodDiagnostics{Status: PodStatusUnknown}, errors.New("gateway identity unavailable")
+	}
+	return c.ObserveGatewayPodsInNamespace(ctx, c.Namespace, id)
+}
+
+func (c *Client) ObserveGatewayPodsInNamespace(ctx context.Context, namespace, id string) (GatewayPodDiagnostics, error) {
 	unknown := GatewayPodDiagnostics{Status: PodStatusUnknown}
-	if c == nil || c.Namespace == "" || id == "" {
+	if c == nil || namespace == "" || id == "" {
 		return unknown, errors.New("gateway identity unavailable")
 	}
-	all, err := c.ListResources(ctx, "v1", "Pod", c.Namespace, "app=octogee-gateway")
+	all, err := c.ListResources(ctx, "v1", "Pod", namespace, "app=octogee-gateway")
 	if err != nil {
 		return unknown, err
 	}

@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -53,23 +54,25 @@ func (d *deploymentReconciler) cleanupCredentials(ctx context.Context, c userCle
 	return nil
 }
 
-func decryptGrant(ctx context.Context, env map[string]string, encrypted string) (string, error) {
-	key := env["OCTOGEE_KMS_KEY_NAME"]
-	if key == "" {
-		enc, err := secretstore.NewRootKeyEncryptor(env["ENCRYPTION_ROOT_KEY"])
-		if err != nil {
-			return "", err
-		}
-		return enc.Decrypt(ctx, encrypted, "")
+const kmsAADGrantEnvelope = "kmsaad:v1:"
+
+func (g cleanupGoogle) decryptKMSGrant(ctx context.Context, key, encrypted, secretContext string) (string, error) {
+	encoded, contextual := strings.CutPrefix(encrypted, kmsAADGrantEnvelope)
+	if !contextual && strings.HasPrefix(encrypted, "kmsaad:") {
+		return "", errors.New("unsupported grant encryption format")
 	}
-	if strings.HasPrefix(encrypted, "kmsaad:") {
+	if contextual && secretContext == "" {
 		return "", errors.New("missing grant encryption context")
 	}
-	g, err := cleanupGoogleClient(env, "cloud-platform")
-	if err != nil {
-		return "", err
+	rawCipher, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(rawCipher) == 0 {
+		return "", errors.New("invalid grant ciphertext")
 	}
-	data, err := json.Marshal(map[string]string{"ciphertext": encrypted})
+	reqPayload := map[string][]byte{"ciphertext": rawCipher}
+	if contextual {
+		reqPayload["additionalAuthenticatedData"] = []byte(secretContext)
+	}
+	data, err := json.Marshal(reqPayload)
 	if err != nil {
 		return "", err
 	}
@@ -78,6 +81,32 @@ func decryptGrant(ctx context.Context, env map[string]string, encrypted string) 
 	}
 	err = g.request(ctx, "POST", "https://cloudkms.googleapis.com/v1/"+key+":decrypt", bytes.NewReader(data), &resp)
 	return string(resp.Plaintext), err
+}
+
+func decryptGrant(ctx context.Context, env map[string]string, encrypted string, secretContexts ...string) (string, error) {
+	secretContext := ""
+	if len(secretContexts) > 0 {
+		secretContext = secretContexts[0]
+	}
+	key := env["OCTOGEE_KMS_KEY_NAME"]
+	if key == "" {
+		rootKey := valueOr(env["ENCRYPTION_ROOT_KEY"], env["SECRET_STORE_ROOT_KEY"])
+		prevKey := valueOr(env["ENCRYPTION_ROOT_KEY_PREVIOUS"], env["SECRET_STORE_PREVIOUS_ROOT_KEY"])
+		enc, err := secretstore.NewRootKeyEncryptor(rootKey, prevKey)
+		if err != nil {
+			return "", err
+		}
+		val, err := enc.Decrypt(ctx, encrypted, secretContext)
+		if err != nil && secretContext != "" && strings.HasPrefix(encrypted, "aes256gcm:v1:") {
+			return enc.Decrypt(ctx, encrypted, "")
+		}
+		return val, err
+	}
+	g, err := cleanupGoogleClient(env, "cloud-platform")
+	if err != nil {
+		return "", err
+	}
+	return g.decryptKMSGrant(ctx, key, encrypted, secretContext)
 }
 
 func revokeGoogleGrant(ctx context.Context, client *http.Client, token string) error {
@@ -109,11 +138,20 @@ func (d *deploymentReconciler) revokeConnector(ctx context.Context, uid string) 
 	if grant.Kind != "connector" {
 		return errors.New("unexpected connector grant type")
 	}
-	encrypted := valueOr(value(grant.EncryptedRefreshToken), value(grant.EncryptedAccessToken))
+	encrypted := value(grant.EncryptedRefreshToken)
+	secretID := "connector:google:refresh_token"
+	if encrypted == "" {
+		encrypted = value(grant.EncryptedAccessToken)
+		secretID = "connector:google:access_token"
+	}
 	if encrypted == "" {
 		return nil
 	}
-	token, err := decryptGrant(ctx, d.env, encrypted)
+	aad, err := secretstore.SecretEncryptionContext("user_secrets", uid, secretID)
+	if err != nil {
+		return err
+	}
+	token, err := decryptGrant(ctx, d.env, encrypted, aad)
 	if err != nil {
 		return err
 	}
@@ -133,11 +171,15 @@ func (d *deploymentReconciler) revokeUserCredentials(ctx context.Context, job pl
 	}
 	credentialErr := d.cleanupCredentials(ctx, c, false)
 	var chatErr error
-	if len(c.Agents) > 0 {
+	if len(c.Agents)+len(c.Projects) > 0 {
 		chat, e := d.cleanupChat()
 		chatErr = e
 		if e == nil {
-			chatErr = chat.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: c.Agents})
+			bots, doubt, e := d.projectBots(ctx, chat, c)
+			for id, name := range doubt {
+				slog.ErrorContext(ctx, "closing left a chat account that is not proven to belong to the closed account, and its tokens stay valid", "deletionId", job.DeletionID, "username", name, "chatUserId", id)
+			}
+			chatErr = errors.Join(e, chat.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: bots}))
 		}
 	}
 	docsErr := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "suspension.delete-project-agent-secrets"}, func(tx *platformstate.Store) error {

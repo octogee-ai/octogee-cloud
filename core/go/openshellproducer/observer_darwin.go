@@ -1,0 +1,11 @@
+package openshellproducer
+
+import (
+	"context"
+	"errors"
+)
+
+// Observe never falls back to an unauthenticated stream on another OS.
+func (*Journal) Observe(context.Context, *Sender, string, uint32) error {
+	return errors.New("live TEST observations require Linux")
+}

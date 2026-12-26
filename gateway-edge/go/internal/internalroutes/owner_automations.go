@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
@@ -58,89 +59,116 @@ func (e *AutomationBrokerError) Error() string {
 }
 
 type OwnerAutomationDeps struct {
-	Getenv    func(string) string
-	Logger    *logging.Logger
-	Client    *http.Client
-	Authorize func(ctx context.Context, ts, sig, rawBody, agentID string) (OwnerAutomationAuthOutcome, error)
-	CallRPC   openclawrpc.LocalRPCCaller
+	Getenv               func(string) string
+	Logger               *logging.Logger
+	Client               *http.Client
+	Authorize            func(ctx context.Context, turnToken, agentID, action string) (OwnerAutomationAuthOutcome, error)
+	AuthorizeLegacy      func(ctx context.Context, ts, sig, rawBody, agentID string) (OwnerAutomationAuthOutcome, error)
+	TurnSignerConfigured func() bool
+	CallRPC              openclawrpc.LocalRPCCaller
 }
 
-func DefaultAuthorizeOwnerAutomation(client *http.Client, getenv func(string) string) func(context.Context, string, string, string, string) (OwnerAutomationAuthOutcome, error) {
+func authorizeOwnerAutomationRequest(ctx context.Context, client *http.Client, getenv func(string) string, turnToken, agentID string, payloadObj map[string]any) (OwnerAutomationAuthOutcome, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
+	gwID := strings.TrimSpace(getenv("GATEWAY_ID"))
+	if gwID == "" {
+		return OwnerAutomationAuthOutcome{}, errors.New("GATEWAY_ID is required")
+	}
+	rawBase := strings.TrimSpace(getenv("AUTOMATIONS_BROKER_URL"))
+	if rawBase == "" {
+		rawBase = strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL"))
+	}
+	if rawBase == "" {
+		return OwnerAutomationAuthOutcome{}, errors.New("AUTOMATIONS_BROKER_URL or OPENCLAW_RUNTIME_BROKER_URL is required")
+	}
+	base, err := auth.TrustedBrokerBaseURL(rawBase, getenv)
+	if err != nil {
+		return OwnerAutomationAuthOutcome{}, err
+	}
+	hdrs, err := auth.SidecarBrokerHeaders("", getenv)
+	if err != nil {
+		return OwnerAutomationAuthOutcome{}, err
+	}
+	hdrs.Set("Content-Type", "application/json")
+	if turnToken != "" {
+		hdrs.Set(turncap.HeaderName, turnToken)
+	}
+	payloadObj["gatewayId"] = gwID
+	payload, _ := json.Marshal(payloadObj)
+	resp, err := auth.InternalFetch(ctx, http.MethodPost, base+"/internal/owner-automations/authorize", hdrs, payload, auth.InternalFetchOptions{
+		Client:  client,
+		Timeout: 10 * time.Second,
+		Getenv:  getenv,
+	})
+	if err != nil {
+		return OwnerAutomationAuthOutcome{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden {
+		return OwnerAutomationAuthOutcome{Kind: "forbidden"}, nil
+	}
+	var body map[string]any
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body)
+	if resp.StatusCode == http.StatusTooManyRequests {
+		out := OwnerAutomationAuthOutcome{Kind: "rate_limited"}
+		if r, ok := body["retryAfterSeconds"].(float64); ok {
+			ri := int(r)
+			out.RetryAfterSeconds = &ri
+		}
+		return out, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return OwnerAutomationAuthOutcome{}, fmt.Errorf("owner automation broker HTTP %d", resp.StatusCode)
+	}
+	bGW, _ := body["gatewayId"].(string)
+	slug, _ := body["slug"].(string)
+	bAgent, _ := body["agentId"].(string)
+	mmUser, _ := body["ownerMattermostUserId"].(string)
+	ch, _ := body["coachChannelId"].(string)
+	if bGW != gwID || !workspace.IsValidUsername(slug) || bAgent != agentID || agentID != "octogee-"+slug+"-coach" ||
+		!mmIDRe.MatchString(mmUser) || !mmIDRe.MatchString(ch) {
+		return OwnerAutomationAuthOutcome{}, errors.New("owner automation broker returned an invalid tenant")
+	}
+	return OwnerAutomationAuthOutcome{
+		Kind: "authorized",
+		Tenant: OwnerAutomationTenant{
+			Slug:                  slug,
+			AgentID:               agentID,
+			OwnerMattermostUserID: mmUser,
+			CoachChannelID:        ch,
+		},
+	}, nil
+}
+
+func DefaultAuthorizeOwnerAutomation(client *http.Client, getenv func(string) string) func(context.Context, string, string, string) (OwnerAutomationAuthOutcome, error) {
+	return func(ctx context.Context, turnToken, agentID, action string) (OwnerAutomationAuthOutcome, error) {
+		turnToken = strings.TrimSpace(turnToken)
+		if turnToken == "" {
+			return OwnerAutomationAuthOutcome{Kind: "forbidden"}, nil
+		}
+		return authorizeOwnerAutomationRequest(ctx, client, getenv, turnToken, agentID, map[string]any{
+			"agentId": agentID,
+			"action":  action,
+		})
+	}
+}
+
+func DefaultAuthorizeLegacyOwnerAutomation(client *http.Client, getenv func(string) string) func(context.Context, string, string, string, string) (OwnerAutomationAuthOutcome, error) {
 	return func(ctx context.Context, ts, sig, rawBody, agentID string) (OwnerAutomationAuthOutcome, error) {
-		gwID := strings.TrimSpace(getenv("GATEWAY_ID"))
-		if gwID == "" {
-			return OwnerAutomationAuthOutcome{}, errors.New("GATEWAY_ID is required")
+		ts = strings.TrimSpace(ts)
+		sig = strings.TrimSpace(sig)
+		if ts == "" || sig == "" {
+			return OwnerAutomationAuthOutcome{Kind: "forbidden"}, nil
 		}
-		rawBase := strings.TrimSpace(getenv("AUTOMATIONS_BROKER_URL"))
-		if rawBase == "" {
-			rawBase = strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL"))
-		}
-		if rawBase == "" {
-			return OwnerAutomationAuthOutcome{}, errors.New("AUTOMATIONS_BROKER_URL or OPENCLAW_RUNTIME_BROKER_URL is required")
-		}
-		base, err := auth.TrustedBrokerBaseURL(rawBase, getenv)
-		if err != nil {
-			return OwnerAutomationAuthOutcome{}, err
-		}
-		hdrs, err := auth.SidecarBrokerHeaders("", getenv)
-		if err != nil {
-			return OwnerAutomationAuthOutcome{}, err
-		}
-		hdrs.Set("Content-Type", "application/json")
-		payload, _ := json.Marshal(map[string]any{
-			"gatewayId": gwID,
+		return authorizeOwnerAutomationRequest(ctx, client, getenv, "", agentID, map[string]any{
 			"proof": map[string]string{
 				"timestamp": ts,
 				"signature": sig,
 				"body":      rawBody,
 			},
 		})
-		resp, err := auth.InternalFetch(ctx, http.MethodPost, base+"/internal/owner-automations/authorize", hdrs, payload, auth.InternalFetchOptions{
-			Client:  client,
-			Timeout: 10 * time.Second,
-			Getenv:  getenv,
-		})
-		if err != nil {
-			return OwnerAutomationAuthOutcome{}, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusForbidden {
-			return OwnerAutomationAuthOutcome{Kind: "forbidden"}, nil
-		}
-		var body map[string]any
-		_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body)
-		if resp.StatusCode == http.StatusTooManyRequests {
-			out := OwnerAutomationAuthOutcome{Kind: "rate_limited"}
-			if r, ok := body["retryAfterSeconds"].(float64); ok {
-				ri := int(r)
-				out.RetryAfterSeconds = &ri
-			}
-			return out, nil
-		}
-		if resp.StatusCode != http.StatusOK {
-			return OwnerAutomationAuthOutcome{}, fmt.Errorf("owner automation broker HTTP %d", resp.StatusCode)
-		}
-		bGW, _ := body["gatewayId"].(string)
-		slug, _ := body["slug"].(string)
-		bAgent, _ := body["agentId"].(string)
-		mmUser, _ := body["ownerMattermostUserId"].(string)
-		ch, _ := body["coachChannelId"].(string)
-		if bGW != gwID || !workspace.IsValidUsername(slug) || bAgent != agentID || agentID != "octogee-"+slug+"-coach" ||
-			!mmIDRe.MatchString(mmUser) || !mmIDRe.MatchString(ch) {
-			return OwnerAutomationAuthOutcome{}, errors.New("owner automation broker returned an invalid tenant")
-		}
-		return OwnerAutomationAuthOutcome{
-			Kind: "authorized",
-			Tenant: OwnerAutomationTenant{
-				Slug:                  slug,
-				AgentID:               agentID,
-				OwnerMattermostUserID: mmUser,
-				CoachChannelID:        ch,
-			},
-		}, nil
 	}
 }
 
@@ -150,6 +178,26 @@ func exactKeysMap(m map[string]any, allowed []string) bool {
 	}
 	for _, k := range allowed {
 		if _, ok := m[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func ownerAutomationBodyKeysAllowed(m map[string]any, allowLegacyRequestContext bool) bool {
+	for _, req := range []string{"agentId", "action", "params"} {
+		if _, ok := m[req]; !ok {
+			return false
+		}
+	}
+	for k := range m {
+		switch k {
+		case "agentId", "action", "params", "turnToken":
+		case "requestContext":
+			if !allowLegacyRequestContext {
+				return false
+			}
+		default:
 			return false
 		}
 	}
@@ -386,8 +434,12 @@ func NewInternalOwnerAutomationsHandler(deps OwnerAutomationDeps) http.Handler {
 		getenv = os.Getenv
 	}
 	authorize := deps.Authorize
+	authorizeLegacy := deps.AuthorizeLegacy
 	if authorize == nil {
 		authorize = DefaultAuthorizeOwnerAutomation(deps.Client, getenv)
+		if authorizeLegacy == nil {
+			authorizeLegacy = DefaultAuthorizeLegacyOwnerAutomation(deps.Client, getenv)
+		}
 	}
 	callRPC := deps.CallRPC
 	if callRPC == nil {
@@ -421,7 +473,13 @@ func NewInternalOwnerAutomationsHandler(deps OwnerAutomationDeps) http.Handler {
 			return
 		}
 		var body map[string]any
-		if json.Unmarshal(raw, &body) != nil || body == nil || !exactKeysMap(body, []string{"agentId", "requestContext", "action", "params"}) {
+		if json.Unmarshal(raw, &body) != nil || body == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_owner_automation"})
+			return
+		}
+		turnToken, hasTurnToken, okToken := extractTurnToken(r, body)
+		allowLegacy := !hasTurnToken && !turnCapabilityEnforced(getenv)
+		if !ownerAutomationBodyKeysAllowed(body, allowLegacy) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_owner_automation"})
 			return
 		}
@@ -481,13 +539,19 @@ func NewInternalOwnerAutomationsHandler(deps OwnerAutomationDeps) http.Handler {
 			return
 		}
 
-		outcome, err := authorize(
-			r.Context(),
-			r.Header.Get(proofTimestampHeader),
-			r.Header.Get(proofSignatureHeader),
-			string(raw),
-			agentID,
-		)
+		if !okToken {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "owner_automation_forbidden"})
+			return
+		}
+
+		legacyTS := strings.TrimSpace(r.Header.Get(proofTimestampHeader))
+		legacySig := strings.TrimSpace(r.Header.Get(proofSignatureHeader))
+		var outcome OwnerAutomationAuthOutcome
+		if allowLegacy && legacyTS != "" && legacySig != "" && authorizeLegacy != nil {
+			outcome, err = authorizeLegacy(r.Context(), legacyTS, legacySig, string(raw), agentID)
+		} else {
+			outcome, err = authorize(r.Context(), turnToken, agentID, action)
+		}
 		if err != nil {
 			var abErr *AutomationBrokerError
 			if errors.As(err, &abErr) {

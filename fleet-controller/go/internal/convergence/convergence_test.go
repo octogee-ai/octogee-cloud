@@ -378,4 +378,89 @@ func TestPlanGatewayConvergenceDrainingAndChartDrift(t *testing.T) {
 	if err != nil || act.Kind != ActionUpsert || act.Replicas != 1 {
 		t.Fatalf("expected journaled release to authorize chart drift, got %+v err=%v", act, err)
 	}
+
+	isoArtifact := &ReleasePayload{
+		ImageRepository: "reg/gw",
+		ImageTag:        "sha-v1",
+		ProfileImages: map[string]GatewayImage{
+			"isolated": {ImageRepository: "reg/gw-builder", ImageTag: "sha-v1"},
+		},
+	}
+	isoResuming := platformstate.GatewayRoot{
+		GatewayID: "ada-s-1", GatewayClass: "isolated", ImageProfile: "isolated",
+		DesiredStatus: "running", DesiredRelease: 1, LiveRelease: intPtr(1),
+	}
+	act, err = PlanGatewayConvergence(GatewayConvergencePlanInput{
+		Gateway: isoResuming, Artifact: isoArtifact, DesiredChartFingerprint: "chart-v2",
+		Helm:                    &ObservedHelmInstance{ImageRepository: "reg/gw-builder", ImageTag: "sha-v1", Replicas: intPtr(0), ChartFingerprint: "chart-v1"},
+		NonReplicaIntentMatches: true,
+	})
+	if err != nil || act.Kind != ActionUpsert || act.Replicas != 1 {
+		t.Fatalf("expected parked isolated gateway resume to proceed across chart drift, got %+v err=%v", act, err)
+	}
+
+	act, err = PlanGatewayConvergence(GatewayConvergencePlanInput{
+		Gateway: isoResuming, Artifact: isoArtifact, DesiredChartFingerprint: "chart-v2",
+		Helm:                    &ObservedHelmInstance{ImageRepository: "reg/gw-builder", ImageTag: "sha-v1", Replicas: intPtr(0), ChartFingerprint: "chart-v1"},
+		NonReplicaIntentMatches: false,
+	})
+	if err != nil || act.Kind != ActionHoldUnreleasedChart {
+		t.Fatalf("expected non-replica intent drift alongside resume to stay held, got %+v err=%v", act, err)
+	}
+
+	sharedResuming := platformstate.GatewayRoot{
+		GatewayID: "shared-1", GatewayClass: "shared",
+		DesiredStatus: "running", DesiredRelease: 1, LiveRelease: intPtr(1),
+	}
+	act, err = PlanGatewayConvergence(GatewayConvergencePlanInput{
+		Gateway: sharedResuming, Artifact: isoArtifact, DesiredChartFingerprint: "chart-v2",
+		Helm:                    &ObservedHelmInstance{ImageRepository: "reg/gw", ImageTag: "sha-v1", Replicas: intPtr(0), ChartFingerprint: "chart-v1"},
+		NonReplicaIntentMatches: true,
+	})
+	if err != nil || act.Kind != ActionHoldUnreleasedChart {
+		t.Fatalf("expected shared gateway replica drift across chart drift to stay held, got %+v err=%v", act, err)
+	}
+}
+
+func TestDesiredReplicasAndPlanForSleepStates(t *testing.T) {
+	gw := platformstate.GatewayRoot{
+		GatewayID:      "gw-iso-1",
+		GatewayClass:   "isolated",
+		ImageProfile:   "isolated",
+		DesiredStatus:  "running",
+		DesiredRelease: 2,
+		LiveRelease:    intPtr(2),
+	}
+	if got := DesiredReplicas(gw); got != 1 {
+		t.Fatalf("DesiredReplicas(awake default) = %d, want 1", got)
+	}
+	if got := DesiredReplicas(gw, platformstate.SleepStateAwake); got != 1 {
+		t.Fatalf("DesiredReplicas(awake) = %d, want 1", got)
+	}
+	if got := DesiredReplicas(gw, platformstate.SleepStateSleepingPrep); got != 1 {
+		t.Fatalf("DesiredReplicas(sleeping_prep) = %d, want 1", got)
+	}
+	if got := DesiredReplicas(gw, platformstate.SleepStateSleeping); got != 0 {
+		t.Fatalf("DesiredReplicas(sleeping) = %d, want 0", got)
+	}
+	if got := DesiredReplicas(gw, platformstate.SleepStateWaking); got != 0 {
+		t.Fatalf("DesiredReplicas(waking) = %d, want 0", got)
+	}
+
+	artifact := &ReleasePayload{
+		ImageRepository: "reg/gw",
+		ImageTag:        "sha-v2",
+		ProfileImages:   map[string]GatewayImage{"isolated": {ImageRepository: "reg/iso", ImageTag: "sha-v2"}},
+	}
+	for _, state := range []string{platformstate.SleepStateSleeping, platformstate.SleepStateWaking} {
+		act, err := PlanGatewayConvergence(GatewayConvergencePlanInput{
+			Gateway:    gw,
+			SleepState: state,
+			Artifact:   artifact,
+			Helm:       &ObservedHelmInstance{ImageRepository: "reg/iso", ImageTag: "sha-v2", Replicas: intPtr(1)},
+		})
+		if err != nil || act.Kind != ActionSteady {
+			t.Fatalf("PlanGatewayConvergence(sleepState=%s) = %+v err=%v, want ActionSteady (skip upsert)", state, act, err)
+		}
+	}
 }

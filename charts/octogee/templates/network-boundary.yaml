@@ -1,5 +1,6 @@
 {{- if .Values.networkPolicy.enforceDefaultDeny }}
 {{- $computer := (.Values.global).computer | default dict }}
+{{- $sleepWake := (.Values.global).sleepWake | default dict }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -40,7 +41,7 @@ spec:
     matchExpressions:
       - key: app
         operator: In
-        values: [octogee-api, glm-controller]
+        values: [octogee-api, glm-controller, llm-broker]
   policyTypes: [Egress]
   egress:
     - to:
@@ -49,6 +50,14 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+    {{- with .Values.networkPolicy.serviceCidr }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -56,8 +65,10 @@ metadata:
   name: platform-private-services-egress
 spec:
   podSelector:
-    matchLabels:
-      app: cloud-sql-proxy
+    matchExpressions:
+      - key: app
+        operator: In
+        values: [cloud-sql-proxy, octogee-api, glm-controller, llm-broker]
   policyTypes: [Egress]
   egress:
     - to:
@@ -68,6 +79,16 @@ spec:
           port: 443
         - protocol: TCP
           port: 3307
+    - to:
+        - ipBlock:
+            cidr: 100.64.0.0/10
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 3307
+        - protocol: TCP
+          port: 5432
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -97,6 +118,18 @@ spec:
           port: 80
         - protocol: TCP
           port: 8080
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: gke-metadata-server
+      ports:
+        - protocol: TCP
+          port: 987
+        - protocol: TCP
+          port: 988
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -145,6 +178,24 @@ spec:
       ports:
         - protocol: TCP
           port: 3001
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gke-gmp-system
+      ports:
+        - protocol: TCP
+          port: 3001
+    {{- if $sleepWake.enabled }}
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [gateway-router, mattermost]
+      ports:
+        - protocol: TCP
+          port: 3001
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -195,6 +246,37 @@ spec:
       ports:
         - protocol: TCP
           port: 3000
+    {{- if .Values.llmBroker.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: llm-broker
+      ports:
+        - protocol: TCP
+          port: {{ .Values.llmBroker.port | default 3010 }}
+    {{- end }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: octogee-gateway
+      ports:
+        - protocol: TCP
+          port: 3001
+    {{- if $computer.enabled }}
+    - to:
+        - ipBlock:
+            cidr: {{ required "global.computer.cidr is required" $computer.cidr }}
+      ports:
+        - protocol: TCP
+          port: 3001
+    {{- end }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: glm-controller
+      ports:
+        - protocol: TCP
+          port: 8080
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -242,6 +324,13 @@ spec:
       ports:
         - protocol: TCP
           port: 3000
+    - to:
+        - podSelector:
+            matchLabels:
+              app: glm-controller
+      ports:
+        - protocol: TCP
+          port: 8080
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -280,10 +369,26 @@ spec:
         - protocol: TCP
           port: 8080
     - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [gateway-router, mattermost-callback-router, octogee-api]
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
         - ipBlock:
             cidr: 35.191.0.0/16
         - ipBlock:
             cidr: 130.211.0.0/22
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gke-gmp-system
       ports:
         - protocol: TCP
           port: 8080
@@ -305,6 +410,22 @@ spec:
       ports:
         - protocol: TCP
           port: 3001
+    - to:
+        - podSelector:
+            matchLabels:
+              app: glm-controller
+      ports:
+        - protocol: TCP
+          port: 8080
+    {{- if $sleepWake.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: octogee-api
+      ports:
+        - protocol: TCP
+          port: 3001
+    {{- end }}
     {{- if $computer.enabled }}
     - to:
         - ipBlock:
@@ -356,6 +477,15 @@ spec:
       ports:
         - protocol: TCP
           port: 3001
+    {{- if $sleepWake.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: octogee-api
+      ports:
+        - protocol: TCP
+          port: 3001
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

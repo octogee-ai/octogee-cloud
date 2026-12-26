@@ -7,6 +7,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"reflect"
 	"strings"
@@ -160,13 +161,17 @@ func TestTranslateWriteErrorAndContention(t *testing.T) {
 	if IsContention(&pgconn.PgError{Code: "23505"}) {
 		t.Fatalf("did not expect 23505 to be contention")
 	}
+	timeout := &pgconn.PgError{Code: "55P03"}
+	if !IsBusy(fmt.Errorf("write: %w", timeout)) || !IsBusy(&ContentionExhaustedError{Cause: errors.New("connection reset")}) || IsBusy(&pgconn.PgError{Code: "23505"}) || IsContention(timeout) {
+		t.Fatal("a lock timeout and exhausted retries are busy, and transactions do not retry a lock timeout")
+	}
 }
 
 func TestMigrationsEmbeddedCount(t *testing.T) {
-	if len(Migrations) != 38 {
-		t.Fatalf("expected 38 migrations, got %d", len(Migrations))
+	if len(Migrations) != 39 {
+		t.Fatalf("expected 39 migrations, got %d", len(Migrations))
 	}
-	if Migrations[0].Version != 1 || Migrations[len(Migrations)-1].Version != 38 {
+	if Migrations[0].Version != 1 || Migrations[len(Migrations)-1].Version != 39 {
 		t.Fatalf("unexpected migration version range: %d..%d", Migrations[0].Version, Migrations[len(Migrations)-1].Version)
 	}
 }

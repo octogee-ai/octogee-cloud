@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,20 +15,36 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
 
+const verifiedExportFile = "verified-export.json"
+
 // Once a final export succeeds Fleet transfers SQL ownership before
 // publishing on the target. Retrying that exact export can reuse the
-// source's verified schema while the same supervisor holds custody.
+// source's verified schema while the same pod holds custody.
 type sourceExportReceipt struct {
-	custody          sourcetransferstage.IdentityCustody
-	roster, manifest [sha256.Size]byte
-	version          int
-	heldFor          string
-	exported         map[string]retiredAgent
+	Custody          sourcetransferstage.IdentityCustody
+	Roster, Manifest [sha256.Size]byte
+	Version          int
+	HeldFor          string
+	Exported         map[string]retiredAgent
+}
+
+func (r sourceExportReceipt) valid() bool {
+	return r.Version > 0 && r.Custody.Valid() && (r.Custody.Epoch != nil || len(r.Exported) == 0) &&
+		r.Roster != [sha256.Size]byte{} && r.Manifest != [sha256.Size]byte{}
+}
+
+func (r sourceExportReceipt) clone() sourceExportReceipt {
+	if r.Custody.Epoch != nil {
+		epoch := *r.Custody.Epoch
+		r.Custody.Epoch = &epoch
+	}
+	r.Exported = maps.Clone(r.Exported)
+	return r
 }
 
 func (r sourceExportReceipt) matches(other sourceExportReceipt) bool {
-	return r.version > 0 && r.version == other.version && r.custody.Equal(other.custody) &&
-		r.heldFor == other.heldFor && r.roster == other.roster && r.manifest == other.manifest
+	return r.valid() && other.valid() && r.Version == other.Version && r.Custody.Equal(other.Custody) &&
+		r.HeldFor == other.HeldFor && r.Roster == other.Roster && r.Manifest == other.Manifest
 }
 
 // Readiness and the final transfer must read the same live projection.
@@ -90,15 +107,15 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 		authorized = claim.builderClaimedAt > 0
 	}
 	if receipt != nil && authorized && !claim.sameGateway && claim.assignmentState == "quiescing" {
-		*receipt = sourceExportReceipt{custody: claim.custody, roster: rosterDigest(claim), manifest: activation.Digest(), heldFor: claim.heldFor}
+		*receipt = sourceExportReceipt{Custody: claim.custody, Roster: rosterDigest(claim), Manifest: activation.Digest(), HeldFor: claim.heldFor}
 		if !m.Lifecycle.Isolated {
-			receipt.exported = make(map[string]retiredAgent)
+			receipt.Exported = make(map[string]retiredAgent)
 			for _, a := range claim.roster.Anchors {
 				key, err := dirKey(m.OpenClawDir, filepath.Join(m.OpenClawDir, "agents", a.AgentID))
 				if err != nil || key.Inode == 0 {
 					return nil, nil, errRefuseStage
 				}
-				receipt.exported[a.AgentID] = retiredAgent{Key: key, Store: a.StoreID, Schema: a.Schema}
+				receipt.Exported[a.AgentID] = retiredAgent{Key: key, Store: a.StoreID, Schema: a.Schema}
 			}
 		}
 	} else {
@@ -124,12 +141,18 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 			}
 			retry := false
 			if receipt != nil {
-				receipt.version = version
-				if prev, ok := m.getVerifiedExport(handoff.Slug); ok {
+				receipt.Version = version
+				prev, ok, err := m.getVerifiedExport(handoff.Slug)
+				if err != nil {
+					return err
+				}
+				if ok {
 					retry = receipt.matches(prev)
 				}
 				if !retry {
-					m.deleteVerifiedExport(handoff.Slug)
+					if err := m.deleteVerifiedExport(handoff.Slug); err != nil {
+						return err
+					}
 				}
 			}
 			ops := handoff.Ops
@@ -295,7 +318,7 @@ func (m *MigrationHTTPState) stageTargetFiles(ctx context.Context, scope transfe
 // Detached agents may be absent on a retry after target publication failed.
 // Recheck custody before every RPC. Only retry an explicit drain in progress.
 func (m *MigrationHTTPState) detachTransferAgents(ctx context.Context, ids []string, current func(context.Context) error, delay time.Duration) error {
-	for batch := range slices.Chunk(ids, 5) {
+	for batch := range slices.Chunk(ids, maxDetachBatch) {
 		for attempt := 1; ; attempt++ {
 			if err := current(ctx); err != nil {
 				return err

@@ -22,6 +22,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
@@ -60,37 +61,137 @@ func sameHeartbeat(stored, next map[string]any, now int64) bool {
 }
 
 type deploymentReconciler struct {
-	transcriptRead            func(context.Context, transcriptScope, bool, func() error) error
-	storeHandoff              func(context.Context, migration.HandoffRequest, func(context.Context) error, bool) ([]migration.SourceAnchor, error)
-	revertStoreHandoff        func(context.Context, migration.HandoffRequest, func(context.Context) error) error
-	emit                      func(string)
-	apiEgress                 func(context.Context) ([]string, error)
-	openshellCleaner          migration.OpenShellWorkspaceCleaner
-	initializeSharedConfig    func(context.Context, string, string, int64, int64) (string, error)
-	registry                  *registryAuthority
-	releaseEnvironment        string
-	routesMu                  sync.Mutex
-	operationsMu              sync.Mutex
-	inFlightOps               map[string]struct{}
-	wakeOperations            func()
-	sharedPairMu              sync.Mutex
-	sharedPairCache           map[string]sharedPairCacheEntry
-	sharedPairOrder           []string
-	probeRunner               kube.CommandRunner
-	mutatingGateways          sync.Map
-	k8s                       *kube.Client
-	surge                     *surge.SurgeRuntimeClient
-	vm                        compute.VmClient
-	runner                    helm.Runner
-	namespace, chart, chartFP string
-	env                       map[string]string
-	beforeWrite               func(context.Context, platformstate.GatewayRoot) error
-	record                    func(context.Context, platformstate.GatewayRoot, helm.UpsertInstanceOpts, bool) error
-	cache                     *kube.FleetInformerCache
-	store                     *platformstate.Store
-	metrics                   *adminapi.MetricsRegistry
-	logger                    *servicelogger.Logger
-	now                       func() time.Time
+	transcriptRead                              func(context.Context, transcriptScope, bool, func() error) error
+	storeHandoff                                func(context.Context, migration.HandoffRequest, func(context.Context) error, bool) ([]migration.SourceAnchor, error)
+	revertStoreHandoff                          func(context.Context, migration.HandoffRequest, func(context.Context) error) error
+	emit                                        func(string)
+	apiEgress                                   func(context.Context) ([]string, error)
+	openshellCleaner                            migration.OpenShellWorkspaceCleaner
+	initializeSharedConfig                      func(context.Context, string, string, int64, int64) (string, error)
+	registry                                    *registryAuthority
+	releaseEnvironment                          string
+	routesMu                                    sync.Mutex
+	operationsMu                                sync.Mutex
+	inFlightOps                                 map[string]struct{}
+	routinesDir                                 string
+	rehearsalLockWait                           time.Duration
+	failedClosingSamples                        []adminapi.StalledOperationSample
+	heldDrainSamples                            []adminapi.StalledOperationSample
+	wakeOperations                              func()
+	sharedPairMu                                sync.Mutex
+	sharedPairCache                             map[string]sharedPairCacheEntry
+	sharedPairOrder                             []string
+	probeRunner                                 kube.CommandRunner
+	mutatingGateways                            sync.Map
+	k8s                                         *kube.Client
+	surge                                       *surge.SurgeRuntimeClient
+	sleepDriver                                 sleepdriver.SandboxSleepDriver
+	wakeGateway                                 func(ctx context.Context, gatewayID, reason string) error
+	getSleepState                               func(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
+	vm                                          compute.VmClient
+	runner                                      helm.Runner
+	sharedSecrets                               *kube.SharedGatewaySecretsEnsurer
+	namespace, gatewayNamespace, chart, chartFP string
+	env                                         map[string]string
+	beforeWrite                                 func(context.Context, platformstate.GatewayRoot) error
+	record                                      func(context.Context, platformstate.GatewayRoot, helm.UpsertInstanceOpts, bool) error
+	cache                                       *kube.FleetInformerCache
+	store                                       *platformstate.Store
+	metrics                                     *adminapi.MetricsRegistry
+	logger                                      *servicelogger.Logger
+	now                                         func() time.Time
+}
+
+func (d *deploymentReconciler) gatewayNS() string {
+	if ns := strings.TrimSpace(d.gatewayNamespace); ns != "" {
+		return ns
+	}
+	return d.namespace
+}
+
+func (d *deploymentReconciler) gatewayNamespaces() []string {
+	gw := strings.TrimSpace(d.gatewayNS())
+	ctrl := strings.TrimSpace(d.namespace)
+	if gw == "" {
+		if ctrl == "" {
+			return nil
+		}
+		return []string{ctrl}
+	}
+	if ctrl == "" || ctrl == gw {
+		return []string{gw}
+	}
+	return []string{gw, ctrl}
+}
+
+type gatewayNamespaceContextKey struct{}
+
+func withGatewayNamespace(ctx context.Context, ns string) context.Context {
+	if trimmed := strings.TrimSpace(ns); trimmed != "" {
+		return context.WithValue(ctx, gatewayNamespaceContextKey{}, trimmed)
+	}
+	return ctx
+}
+
+func (d *deploymentReconciler) effectiveGatewayNS(ctx context.Context) string {
+	if ctx != nil {
+		if ns, ok := ctx.Value(gatewayNamespaceContextKey{}).(string); ok && ns != "" {
+			return ns
+		}
+	}
+	return d.gatewayNS()
+}
+
+func (d *deploymentReconciler) targetNamespaceFor(current *helm.HelmInstance) string {
+	if current != nil {
+		if ns := strings.TrimSpace(current.Namespace); ns != "" {
+			return ns
+		}
+	}
+	return d.gatewayNS()
+}
+
+func (d *deploymentReconciler) k8sForNamespace(ns string) *kube.Client {
+	if d.k8s == nil {
+		return nil
+	}
+	ns = strings.TrimSpace(ns)
+	if ns == "" || ns == d.k8s.Namespace {
+		return d.k8s
+	}
+	return kube.NewClient(ns, d.k8s.Transport)
+}
+
+func (d *deploymentReconciler) readDeployedInstances(ctx context.Context) (map[string]helm.HelmInstance, map[string]error, error) {
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) == 0 {
+		instances, err := d.runner.ReadDeployedInstances(ctx, d.gatewayNS())
+		return instances, nil, err
+	}
+	merged := map[string]helm.HelmInstance{}
+	conflicts := map[string]error{}
+	for _, ns := range namespaces {
+		instances, err := d.runner.ReadDeployedInstances(ctx, ns)
+		if err != nil {
+			return nil, nil, err
+		}
+		for id, inst := range instances {
+			if conflictErr, conflicted := conflicts[id]; conflicted {
+				conflicts[id] = fmt.Errorf("%w; also present in %s", conflictErr, ns)
+				continue
+			}
+			if existing, exists := merged[id]; exists {
+				delete(merged, id)
+				conflicts[id] = fmt.Errorf("gateway %s exists in multiple namespaces (%s and %s)", id, existing.Namespace, ns)
+				continue
+			}
+			if inst.Namespace == "" {
+				inst.Namespace = ns
+			}
+			merged[id] = inst
+		}
+	}
+	return merged, conflicts, nil
 }
 
 func value(p *string) string {
@@ -99,7 +200,29 @@ func value(p *string) string {
 	}
 	return *p
 }
-func (d *deploymentReconciler) releaseOptions(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease) (helm.UpsertInstanceOpts, convergence.ReleasePayload, error) {
+func (d *deploymentReconciler) readSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
+	if d.getSleepState != nil {
+		return d.getSleepState(ctx, gatewayID)
+	}
+	if d.store == nil || d.store.SleepState == nil || d.store.Pool() == nil {
+		return nil, nil
+	}
+	return d.store.SleepState.Get(ctx, gatewayID)
+}
+
+func (d *deploymentReconciler) isGatewaySleeping(ctx context.Context, gatewayID string) (bool, error) {
+	ss, err := d.readSleepState(ctx, gatewayID)
+	if err != nil || ss == nil {
+		return false, err
+	}
+	return ss.SleepState == platformstate.SleepStateSleeping, nil
+}
+
+func (d *deploymentReconciler) releaseOptions(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, sleepState ...string) (helm.UpsertInstanceOpts, convergence.ReleasePayload, error) {
+	return d.releaseOptionsInNamespace(ctx, root, rel, d.gatewayNS(), sleepState...)
+}
+
+func (d *deploymentReconciler) releaseOptionsInNamespace(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, targetNS string, sleepState ...string) (helm.UpsertInstanceOpts, convergence.ReleasePayload, error) {
 	if rel == nil || rel.Release != root.DesiredRelease || rel.GatewayID != root.GatewayID || helm.CanonicalFingerprint(rel.Payload) != rel.PayloadHash {
 		return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, errors.New("invalid release evidence")
 	}
@@ -123,9 +246,12 @@ func (d *deploymentReconciler) releaseOptions(ctx context.Context, root platform
 	if !imageTagPattern.MatchString(img.ImageTag) || !imageTagPattern.MatchString(edgeTag) || !strings.HasSuffix(payload.ImageRepository, "/octogee-gateway") || edgeRepo != strings.TrimSuffix(payload.ImageRepository, "/octogee-gateway")+"/gateway-edge" {
 		return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, errors.New("invalid paired release images")
 	}
-	replicas := convergence.DesiredReplicas(root)
+	if strings.TrimSpace(targetNS) == "" {
+		targetNS = d.gatewayNS()
+	}
+	replicas := convergence.DesiredReplicas(root, sleepState...)
 	wait := false
-	opts := helm.UpsertInstanceOpts{Namespace: d.namespace, GatewayID: root.GatewayID, ImageRepository: img.ImageRepository, ImageTag: img.ImageTag, GatewayEdgeImageRepository: edgeRepo, GatewayEdgeImageTag: edgeTag, ServiceAccountName: helm.EffectiveGatewayServiceAccountName(root.GatewayID, value(root.ServiceAccountName)), GatewayContainerSecurityContext: root.GatewayContainerSecurityContext, UserAccess: root.BuilderAccess, ChartPath: d.chart, ValuesFile: d.env["GATEWAY_VALUES_FILE"], ChartFingerprint: d.chartFP, Profile: value(root.Profile), GatewayClass: root.GatewayClass, ImageProfile: convergence.ResolveGatewayImageProfile(root), SizingTier: value(root.SizingTier), Replicas: &replicas, GCPProject: value(root.GCPProject), KMSKeyName: d.env["OCTOGEE_KMS_KEY_NAME"], DeploymentTargetID: d.env["DEPLOYMENT_TARGET_ID"], DeploymentProjectID: d.env["GCP_PROJECT_ID"], GatewayServiceAccount: d.env["GATEWAY_SERVICE_ACCOUNT"], RollStrategy: "surge", WaitForReady: &wait}
+	opts := helm.UpsertInstanceOpts{Namespace: targetNS, ControlPlaneNamespace: d.namespace, GatewayID: root.GatewayID, ImageRepository: img.ImageRepository, ImageTag: img.ImageTag, GatewayEdgeImageRepository: edgeRepo, GatewayEdgeImageTag: edgeTag, ServiceAccountName: helm.EffectiveGatewayServiceAccountName(root.GatewayID, value(root.ServiceAccountName)), GatewayContainerSecurityContext: root.GatewayContainerSecurityContext, UserAccess: root.BuilderAccess, ChartPath: d.chart, ValuesFile: d.env["GATEWAY_VALUES_FILE"], ChartFingerprint: d.chartFP, Profile: value(root.Profile), GatewayClass: root.GatewayClass, ImageProfile: convergence.ResolveGatewayImageProfile(root), SizingTier: value(root.SizingTier), Replicas: &replicas, GCPProject: value(root.GCPProject), KMSKeyName: d.env["OCTOGEE_KMS_KEY_NAME"], DeploymentTargetID: d.env["DEPLOYMENT_TARGET_ID"], DeploymentProjectID: d.env["GCP_PROJECT_ID"], GatewayServiceAccount: d.env["GATEWAY_SERVICE_ACCOUNT"], RollStrategy: "surge", WaitForReady: &wait}
 	// A single stable ID scopes the canary across surge revisions. Keep its
 	// settings out of the values file shared by all pods and Builder VMs.
 	if root.GatewayClass == "shared" && root.GatewayID != "" && root.GatewayID == d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_ID"] {
@@ -166,14 +292,22 @@ func (d *deploymentReconciler) releaseOptions(ctx context.Context, root platform
 	opts.DeploymentIntentFingerprint = convergence.GatewayDeploymentIntentFingerprint(opts)
 	return opts, payload, nil
 }
-func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, current *helm.HelmInstance, rt *platformstate.FleetRegistryRecord, ready bool) error {
+func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, current *helm.HelmInstance, rt *platformstate.FleetRegistryRecord, ready bool, sleepState ...string) error {
 	if root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.DesiredStatus == "retired" {
 		return nil
 	}
 	if root.DesiredStatus != "running" && root.DesiredStatus != "paused" && root.DesiredStatus != "draining" {
 		return errors.New("invalid gateway desired status")
 	}
-	opts, payload, err := d.releaseOptions(ctx, root, rel)
+	ss := ""
+	if len(sleepState) > 0 {
+		ss = sleepState[0]
+	}
+	if ss == platformstate.SleepStateSleeping || ss == platformstate.SleepStateWaking {
+		return nil
+	}
+	targetNS := d.targetNamespaceFor(current)
+	opts, payload, err := d.releaseOptionsInNamespace(ctx, root, rel, targetNS, ss)
 	if err != nil {
 		return err
 	}
@@ -187,12 +321,18 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 		}
 	}
 	desiredFingerprint := opts.DeploymentIntentFingerprint
+	nonReplicaIntentMatches := false
 	if observed != nil && !convergence.GatewayReleaseAuthorizesChartDrift(root) && observed.ChartFingerprint != "" {
 		comparison := opts
 		comparison.ChartFingerprint = observed.ChartFingerprint
 		desiredFingerprint = convergence.GatewayDeploymentIntentFingerprint(comparison)
+		if observed.Replicas != nil && *observed.Replicas != replicas && observed.DeploymentIntentFingerprint != "" {
+			sameReplicas := *observed.Replicas
+			comparison.Replicas = &sameReplicas
+			nonReplicaIntentMatches = observed.DeploymentIntentFingerprint == convergence.GatewayDeploymentIntentFingerprint(comparison)
+		}
 	}
-	action, err := convergence.PlanGatewayConvergence(convergence.GatewayConvergencePlanInput{Gateway: root, Artifact: &payload, Helm: observed, DesiredChartFingerprint: d.chartFP, DesiredDeploymentIntentFingerprint: desiredFingerprint, DeploymentReady: ready})
+	action, err := convergence.PlanGatewayConvergence(convergence.GatewayConvergencePlanInput{Gateway: root, SleepState: ss, Artifact: &payload, Helm: observed, DesiredChartFingerprint: d.chartFP, DesiredDeploymentIntentFingerprint: desiredFingerprint, NonReplicaIntentMatches: nonReplicaIntentMatches, DeploymentReady: ready})
 	if err != nil {
 		return err
 	}
@@ -206,7 +346,7 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 		return errors.New(action.Error)
 	case convergence.ActionUpsert:
 		if root.GatewayClass == "isolated" && replicas > 0 && opts.EphemeralHomeGiB == nil {
-			if err := d.ensurePodHome(ctx, root); err != nil {
+			if err := d.ensurePodHomeInNamespace(ctx, root, targetNS); err != nil {
 				return err
 			}
 		}
@@ -221,7 +361,7 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 				return err
 			}
 		}
-		if err := d.beforeWrite(ctx, root); err != nil {
+		if err := d.beforeWrite(withGatewayNamespace(ctx, targetNS), root); err != nil {
 			return err
 		}
 		if err := d.runner.UpsertInstance(ctx, opts); err != nil {
@@ -235,7 +375,7 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 			return d.admitHeldPod(ctx, root, rt, rel, opts)
 		}
 		if !ready && replicas > 0 && root.GatewayClass == "shared" {
-			return d.sharedReadiness(ctx, root, rel.Payload)
+			return d.sharedReadiness(withGatewayNamespace(ctx, targetNS), root, rel.Payload)
 		}
 		if ready && replicas > 0 && (rt == nil || rt.Lifecycle != "serving" || rt.Release != root.DesiredRelease) {
 			return d.record(ctx, root, opts, true)
@@ -277,7 +417,7 @@ func (d *deploymentReconciler) recordDeployment(ctx context.Context, root platfo
 			available = 1
 			lifecycle = "serving"
 		}
-		spec := map[string]any{"releaseName": helm.ReleaseNameForGateway(id), "deploymentName": "octogee-gateway-" + id, "gatewayServiceName": "octogee-gateway-" + id, "gatewayEdgeServiceName": "gateway-edge-" + id, "serviceAccountName": opts.ServiceAccountName, "imageRepository": opts.ImageRepository, "imageTag": opts.ImageTag, "replicas": *opts.Replicas, "availableReplicas": available, "lastAppliedAt": now}
+		spec := map[string]any{"namespace": opts.Namespace, "releaseName": helm.ReleaseNameForGateway(id), "deploymentName": "octogee-gateway-" + id, "gatewayServiceName": "octogee-gateway-" + id, "gatewayEdgeServiceName": "gateway-edge-" + id, "serviceAccountName": opts.ServiceAccountName, "imageRepository": opts.ImageRepository, "imageTag": opts.ImageTag, "replicas": *opts.Replicas, "availableReplicas": available, "lastAppliedAt": now}
 		base := initialRegistry(id, now)
 		base["release"], base["lifecycle"], base["helm"], base["runtime"] = root.DesiredRelease, lifecycle, spec, "cluster"
 		patch := map[string]any{"release": root.DesiredRelease, "helm": spec}
@@ -309,6 +449,13 @@ func (d *deploymentReconciler) modelKeyEnsurer() (*kube.ModelKeySecretEnsurer, e
 	}, nil
 }
 
+func (d *deploymentReconciler) syncSharedGatewaySecrets(ctx context.Context) error {
+	if d.sharedSecrets == nil || d.namespace == "" || d.gatewayNS() == "" || d.namespace == d.gatewayNS() {
+		return nil
+	}
+	return d.sharedSecrets.EnsureSharedGatewaySecrets(ctx, d.namespace, d.gatewayNS())
+}
+
 func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases, metrics *adminapi.MetricsRegistry, logger *servicelogger.Logger) error {
 	if d.cache == nil {
 		return errors.New("gateway convergence needs Kubernetes observation")
@@ -317,11 +464,15 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 		clear(pending)
 		return err
 	}
+	var errs []error
+	if err := d.syncSharedGatewaySecrets(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("shared gateway secrets: %w", err))
+	}
 	roots, err := d.store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
 	if err != nil {
 		return err
 	}
-	current, err := d.runner.ReadDeployedInstances(ctx, d.namespace)
+	current, conflicts, err := d.readDeployedInstances(ctx)
 	if err != nil {
 		return err
 	}
@@ -342,13 +493,7 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		release, _, err := d.cache.ReadHelmRelease(helm.ReleaseNameForGateway(root.GatewayID))
-		if err != nil {
-			delete(pending, root.GatewayID)
-			report(root.GatewayID, "helm-observation", err)
-			continue
-		}
-		if stage, err := d.convergeGateway(ctx, root, current, release, pending, keys); err != nil {
+		if stage, err := d.convergeRoot(ctx, root, current, conflicts, pending, keys); err != nil {
 			report(root.GatewayID, stage, err)
 		}
 	}
@@ -356,7 +501,6 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 		return err
 	}
 	metrics.RecordGatewayFailures(failedIDs)
-	var errs []error
 	if err := d.syncEdgeIngress(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("fleet ingress: %w", err))
 	}
@@ -376,6 +520,34 @@ func (d *deploymentReconciler) tryGatewayMutation(id string) func() {
 	return func() { d.mutatingGateways.Delete(id) }
 }
 
+func (d *deploymentReconciler) readHelmReleaseForNamespace(ctx context.Context, targetNS, releaseName string) (*kube.DecodedHelmRelease, bool, error) {
+	if d.cache != nil && d.cache.NamespaceName() == targetNS {
+		return d.cache.ReadHelmRelease(releaseName)
+	}
+	if d.k8s == nil {
+		return nil, false, errors.New("helm release observation unavailable for namespace " + targetNS)
+	}
+	return d.k8s.ReadHelmReleaseInNamespace(ctx, targetNS, releaseName)
+}
+
+func (d *deploymentReconciler) convergeRoot(ctx context.Context, root platformstate.GatewayRoot, current map[string]helm.HelmInstance, conflicts map[string]error, pending pendingReleases, keys *kube.ModelKeySecretEnsurer) (string, error) {
+	if conflictErr := conflicts[root.GatewayID]; conflictErr != nil {
+		delete(pending, root.GatewayID)
+		return "helm-observation", conflictErr
+	}
+	var currentInst *helm.HelmInstance
+	if inst, ok := current[root.GatewayID]; ok {
+		currentInst = &inst
+	}
+	targetNS := d.targetNamespaceFor(currentInst)
+	release, _, err := d.readHelmReleaseForNamespace(ctx, targetNS, helm.ReleaseNameForGateway(root.GatewayID))
+	if err != nil {
+		delete(pending, root.GatewayID)
+		return "helm-observation", err
+	}
+	return d.convergeGateway(ctx, root, current, release, pending, keys)
+}
+
 func (d *deploymentReconciler) convergeGateway(ctx context.Context, root platformstate.GatewayRoot, current map[string]helm.HelmInstance, release *kube.DecodedHelmRelease, pending pendingReleases, keys *kube.ModelKeySecretEnsurer) (string, error) {
 	id := root.GatewayID
 	if root.DesiredStatus == "retired" || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
@@ -390,7 +562,12 @@ func (d *deploymentReconciler) convergeGateway(ctx context.Context, root platfor
 	if err := ctx.Err(); err != nil {
 		return "gateway", err
 	}
-	if hold, err := d.holdPending(ctx, root, release, pending); hold {
+	var currentInst *helm.HelmInstance
+	if inst, ok := current[id]; ok {
+		currentInst = &inst
+	}
+	targetNS := d.targetNamespaceFor(currentInst)
+	if hold, err := d.holdPendingInNamespace(ctx, root, targetNS, release, pending); hold {
 		return "pending-helm", err
 	}
 	if inst, ok := current[id]; ok && release != nil && release.Status == "failed" {
@@ -398,17 +575,74 @@ func (d *deploymentReconciler) convergeGateway(ctx context.Context, root platfor
 		current[id] = inst
 	}
 	if keys != nil {
-		if _, err := keys.Sync(ctx, d.namespace, id, value(root.OwnerUID), root.GatewayClass == "isolated", func() error { return d.checkWrite(ctx, root) }); err != nil {
+		if _, err := keys.Sync(ctx, targetNS, id, value(root.OwnerUID), root.GatewayClass == "isolated", func() error { return d.checkWrite(ctx, root) }); err != nil {
 			return "model-projection", err
 		}
 	}
 	return "gateway", d.reconcile(ctx, root, current)
 }
 
+func (d *deploymentReconciler) observeReconcilePods(ctx context.Context, targetNS, id string) ([]kube.K8sObject, error) {
+	if d.cache != nil && d.cache.NamespaceName() == targetNS {
+		return d.cache.ListGatewayPods(id), nil
+	}
+	if d.k8s == nil {
+		return nil, errors.New("gateway pod observation unavailable for namespace " + targetNS)
+	}
+	list, err := d.k8s.ListResources(ctx, "v1", "Pod", targetNS, "app=octogee-gateway,gateway-id="+id)
+	if err != nil {
+		return nil, err
+	}
+	if list == nil || list.Items == nil || list.Metadata.Continue != "" {
+		return nil, errors.New("incomplete gateway pod observation")
+	}
+	return list.Items, nil
+}
+
+func deploymentReplicas(dep kube.K8sObject) (desired int, available int, ready bool) {
+	desired = 1
+	if dep.Spec["replicas"] != nil {
+		desired = int(number(dep.Spec["replicas"]))
+	}
+	available = int(number(dep.Status["availableReplicas"]))
+	ready = available >= desired && desired > 0
+	return desired, available, ready
+}
+
+func (d *deploymentReconciler) readDeploymentReplicasForNamespace(ctx context.Context, targetNS, name string) (desired int, available int, ready bool, ok bool, err error) {
+	if d.cache != nil && d.cache.NamespaceName() == targetNS {
+		desired, available, ready, ok = d.cache.ReadDeploymentReplicas(name)
+		return desired, available, ready, ok, nil
+	}
+	if d.k8s == nil {
+		return 0, 0, false, false, errors.New("deployment observation unavailable for namespace " + targetNS)
+	}
+	path, err := kube.ResourcePath("apps/v1", "Deployment", targetNS, name)
+	if err != nil {
+		return 0, 0, false, false, err
+	}
+	var dep kube.K8sObject
+	found, err := d.k8s.Get(ctx, path, &dep)
+	if err != nil || !found {
+		return 0, 0, false, false, err
+	}
+	desired, available, ready = deploymentReplicas(dep)
+	return desired, available, ready, true, nil
+}
+
 func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate.GatewayRoot, current map[string]helm.HelmInstance) error {
 	id := root.GatewayID
-	_, installed := current[id]
-	pods := d.cache.ListGatewayPods(id)
+	var observed *helm.HelmInstance
+	installed := false
+	if item, ok := current[id]; ok {
+		observed = &item
+		installed = true
+	}
+	targetNS := d.targetNamespaceFor(observed)
+	pods, err := d.observeReconcilePods(ctx, targetNS, id)
+	if err != nil {
+		return err
+	}
 	rt, err := d.stampRuntime(ctx, root, installed || len(pods) > 0)
 	if err != nil {
 		return err
@@ -419,6 +653,21 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	if *rt.Runtime == "gce-vm" {
 		return d.observeVM(ctx, root, rt)
 	}
+	ss, err := d.readSleepState(ctx, id)
+	if err != nil {
+		return err
+	}
+	sleepState := ""
+	if ss != nil {
+		sleepState = ss.SleepState
+	}
+	if sleepState == platformstate.SleepStateSleeping || sleepState == platformstate.SleepStateWaking {
+		// Invalidate stale snapshot defensively if desired_release rolled past snapshot_release.
+		if ss.SnapshotRelease != nil && int64(root.DesiredRelease) != *ss.SnapshotRelease && d.store != nil && d.store.SleepState != nil {
+			_ = d.store.SleepState.InvalidateSnapshot(ctx, id, platformstate.WakeModeColdUpgrade, d.now().UnixMilli())
+		}
+		return nil
+	}
 	rel, err := d.store.Gateways.GetRelease(ctx, id, root.DesiredRelease)
 	if err != nil {
 		return err
@@ -426,16 +675,12 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	if rel == nil {
 		return convergence.ErrMissingReleasePayload
 	}
-	var observed *helm.HelmInstance
-	if item, ok := current[id]; ok {
-		observed = &item
-	}
-	if err := d.recordClusterObservation(ctx, rt, pods); err != nil {
+	if err := d.recordClusterObservation(withGatewayNamespace(ctx, targetNS), rt, pods); err != nil {
 		return err
 	}
 	if root.EphemeralWriter != nil && *rt.Runtime == "cluster" {
 		gce, _ := d.vm.(writerCompute)
-		nextRoot, proceed, observeErr := observeAndReloadWriter(ctx, root, pods, d.now().UnixMilli(), d.env["GATEWAY_COMPUTE_PROJECT_ID"], d.k8s, gce, d.store.Gateways, d.store.Gateways.GetRoot)
+		nextRoot, proceed, observeErr := observeAndReloadWriter(ctx, root, pods, d.now().UnixMilli(), d.env["GATEWAY_COMPUTE_PROJECT_ID"], d.k8sForNamespace(targetNS), gce, d.store.Gateways, d.store.Gateways.GetRoot, sleepState)
 		if observeErr != nil {
 			if !proceed {
 				return observeErr
@@ -452,7 +697,10 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	if held, err := d.holdDrainingRepair(ctx, root, rel); held || err != nil {
 		return err
 	}
-	desired, available, ready, ok := d.cache.ReadDeploymentReplicas("octogee-gateway-" + id)
+	desired, available, ready, ok, err := d.readDeploymentReplicasForNamespace(ctx, targetNS, "octogee-gateway-"+id)
+	if err != nil {
+		return err
+	}
 	if root.DesiredStatus == "paused" && observed != nil && observed.Replicas != nil && *observed.Replicas == 0 && (!ok || desired != 0 || available != 0 || len(pods) != 0) {
 		return errors.New("waiting for paused deployment to drain")
 	}
@@ -469,7 +717,7 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 		}
 	}
 	ready = ready && ok && len(pods) == 1 && podReady(id, pods[0], proof)
-	return d.reconcilePod(ctx, root, rel, observed, rt, ready)
+	return d.reconcilePod(ctx, root, rel, observed, rt, ready, sleepState)
 }
 
 func (d *deploymentReconciler) recordClusterObservation(ctx context.Context, rt *platformstate.FleetRegistryRecord, pods []kube.K8sObject) error {
@@ -491,8 +739,9 @@ func (d *deploymentReconciler) recordClusterObservation(ctx context.Context, rt 
 	if ready > 0 {
 		status = "ready"
 	}
+	targetNS := d.effectiveGatewayNS(ctx)
 	diag := kube.GatewayPodDiagnostics{}
-	if d.cache != nil {
+	if d.cache != nil && d.cache.NamespaceName() == targetNS {
 		snapshot, ok := d.cache.ReadGatewayPodDiagnostics(rt.GatewayID)
 		if !ok {
 			return nil
@@ -533,8 +782,9 @@ func (d *deploymentReconciler) recordPodPlacements(ctx context.Context, rt *plat
 		return err
 	}
 	if d.emit != nil {
+		eventNS := d.effectiveGatewayNS(ctx)
 		for _, lost := range losses {
-			raw, _ := json.Marshal(map[string]any{"schema": "octogee.gateway-pod-replacement.v1", "recordType": "gateway_pod_replacement", "gatewayId": rt.GatewayID, "observedAt": time.UnixMilli(now).UTC().Format(time.RFC3339Nano), "namespace": d.namespace, "podName": lost.Name, "vacatedPodUid": lost.UID, "replicaSetUid": value(lost.ReplicaSetUID), "nodeName": valueOr(value(lost.NodeName), "unknown"), "instanceId": valueOr(value(lost.InstanceID), "unknown"), "nodePool": valueOr(value(lost.NodePool), "unknown"), "total": next.Total})
+			raw, _ := json.Marshal(map[string]any{"schema": "octogee.gateway-pod-replacement.v1", "recordType": "gateway_pod_replacement", "gatewayId": rt.GatewayID, "observedAt": time.UnixMilli(now).UTC().Format(time.RFC3339Nano), "namespace": eventNS, "podName": lost.Name, "vacatedPodUid": lost.UID, "replicaSetUid": value(lost.ReplicaSetUID), "nodeName": valueOr(value(lost.NodeName), "unknown"), "instanceId": valueOr(value(lost.InstanceID), "unknown"), "nodePool": valueOr(value(lost.NodePool), "unknown"), "total": next.Total})
 			d.emit(string(raw))
 		}
 	}

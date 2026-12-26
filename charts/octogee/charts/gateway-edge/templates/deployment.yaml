@@ -1,5 +1,12 @@
 {{- $router := .Values.router | default dict -}}
 {{- $global := .Values.global | default dict -}}
+{{- $gatewayNamespace := $router.gatewayNamespace | default ($global.gatewayNamespace | default "") -}}
+{{- if not $gatewayNamespace -}}
+{{- $globalIso := (($global.gatewayFleet | default dict).isolatedNamespace | default dict) -}}
+{{- if $globalIso.enabled -}}
+{{- $gatewayNamespace = $globalIso.name | default (printf "%s-gateways" .Release.Namespace) -}}
+{{- end -}}
+{{- end -}}
 {{- $routerEnabled := true -}}
 {{- if hasKey $router "enabled" -}}
 {{- $routerEnabled = $router.enabled -}}
@@ -8,16 +15,35 @@
 {{- if and (hasKey $router "replicas") (ne $router.replicas nil) (ne ($router.replicas | toString) "") -}}
 {{- $routerReplicas = int $router.replicas -}}
 {{- end -}}
+{{- $routerHpa := $router.autoscaling | default dict -}}
+{{- $routerMinReplicas := $routerReplicas -}}
+{{- if $routerHpa.enabled -}}
+{{- $routerMinReplicas = int ($routerHpa.minReplicas | default 2) -}}
+{{- end -}}
 {{- if $routerEnabled }}
+{{- $routerName := $router.serviceName | default "gateway-router" -}}
+{{- $routerSA := $router.serviceAccountName | default $routerName -}}
+{{- $sleepWake := $global.sleepWake | default dict -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $routerSA }}
+  labels:
+    {{- include "gateway-edge.labels" . | nindent 4 }}
+    app: {{ $routerName }}
+automountServiceAccountToken: false
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ $router.serviceName | default "gateway-router" }}
+  name: {{ $routerName }}
   labels:
     {{- include "gateway-edge.labels" . | nindent 4 }}
-    app: {{ $router.serviceName | default "gateway-router" }}
+    app: {{ $routerName }}
 spec:
+  {{- if not ($routerHpa.enabled | default false) }}
   replicas: {{ $routerReplicas }}
+  {{- end }}
   minReadySeconds: 5
   strategy:
     type: RollingUpdate
@@ -26,7 +52,7 @@ spec:
       maxUnavailable: 0
   selector:
     matchLabels:
-      app: {{ $router.serviceName | default "gateway-router" }}
+      app: {{ $routerName }}
   template:
     metadata:
       labels:
@@ -34,14 +60,21 @@ spec:
         octogee.ai/vm-route-consumer: "true"
         {{- end }}
         {{- include "gateway-edge.labels" . | nindent 8 }}
-        app: {{ $router.serviceName | default "gateway-router" }}
+        app: {{ $routerName }}
     spec:
       {{- with (.Values.global).nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      terminationGracePeriodSeconds: 30
-      serviceAccountName: {{ .Values.serviceAccountName }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: {{ $router.serviceName | default "gateway-router" }}
+      terminationGracePeriodSeconds: 45
+      serviceAccountName: {{ $routerSA }}
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -78,8 +111,38 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- if $gatewayNamespace }}
+            - name: GATEWAY_NAMESPACE
+              value: {{ $gatewayNamespace | quote }}
+            {{- end }}
             - name: PUBLIC_APP_ORIGINS
               value: {{ join "," (required "global.publicAppOrigins is required" (.Values.global).publicAppOrigins) | quote }}
+            - name: SLEEP_WAKE_SA_TOKEN_FILE
+              value: /var/run/secrets/octogee-fleet-sleep/token
+            {{- if or $sleepWake.enabled $sleepWake.controllerUrl }}
+            - name: SLEEP_WAKE_CONTROLLER_URL
+              value: {{ $sleepWake.controllerUrl | default (printf "http://glm-controller-leader.%s.svc.cluster.local:8080" .Release.Namespace) | quote }}
+            {{- end }}
+            {{- if or $sleepWake.enabled $sleepWake.ticketVerifyUrl }}
+            - name: SLEEP_WAKE_TICKET_VERIFY_URL
+              value: {{ $sleepWake.ticketVerifyUrl | default (printf "http://octogee-api.%s.svc.cluster.local:3001/internal/sleep/verify-edge-ticket" .Release.Namespace) | quote }}
+            {{- end }}
+            {{- with $sleepWake.authHmacSecretName }}
+            - name: SLEEP_WAKE_AUTH_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: {{ $sleepWake.authHmacSecretKey | default "secret" | quote }}
+                  optional: {{ if hasKey $sleepWake "authHmacSecretOptional" }}{{ $sleepWake.authHmacSecretOptional }}{{ else }}true{{ end }}
+            {{- end }}
+            {{- with $sleepWake.allowedOriginCidrs }}
+            - name: ALLOWED_GATEWAY_ORIGIN_CIDRS
+              {{- if kindIs "string" . }}
+              value: {{ . | quote }}
+              {{- else }}
+              value: {{ join "," . | quote }}
+              {{- end }}
+            {{- end }}
             {{- $computer := (.Values.global).computer | default dict }}
             {{- if $computer.enabled }}
             - name: GATEWAY_VM_ROUTES_FILE
@@ -88,6 +151,9 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: sleep-wake-sa-token
+              mountPath: /var/run/secrets/octogee-fleet-sleep
+              readOnly: true
             {{- if $computer.enabled }}
             - name: vm-routes
               mountPath: /etc/octogee/vm-routes
@@ -121,13 +187,20 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: sleep-wake-sa-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: octogee-fleet-sleep
+                  expirationSeconds: 3600
         {{- if ((.Values.global).computer | default dict).enabled }}
         - name: vm-routes
           configMap:
             name: octogee-vm-routes
             optional: true
         {{- end }}
-{{- if gt $routerReplicas 1 }}
+{{- if gt $routerMinReplicas 1 }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -138,6 +211,7 @@ metadata:
     app: {{ $router.serviceName | default "gateway-router" }}
 spec:
   minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
   selector:
     matchLabels:
       app: {{ $router.serviceName | default "gateway-router" }}

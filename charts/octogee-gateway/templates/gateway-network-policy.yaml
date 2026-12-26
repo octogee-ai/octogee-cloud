@@ -1,4 +1,6 @@
 {{- if ne .Values.networkPolicy.enabled false }}
+{{- $controlPlaneNs := include "octogee-gateway.controlPlaneNamespace" . -}}
+{{- $crossNamespace := ne $controlPlaneNs .Release.Namespace -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -13,26 +15,59 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
-        - podSelector:
+        - {{- if $crossNamespace }}
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $controlPlaneNs | quote }}
+          podSelector:
             matchLabels:
               app: gateway-router
+          {{- else }}
+          podSelector:
+            matchLabels:
+              app: gateway-router
+          {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.gatewayEdge.port }}
     - from:
-        - podSelector:
+        - {{- if $crossNamespace }}
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $controlPlaneNs | quote }}
+          podSelector:
             matchLabels:
               app: glm-controller
+          {{- else }}
+          podSelector:
+            matchLabels:
+              app: glm-controller
+          {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.env.fleetControllerPort | default "3003" }}
     - from:
-        - podSelector:
+        - {{- if $crossNamespace }}
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $controlPlaneNs | quote }}
+          podSelector:
+            matchLabels:
+              app: mattermost-callback-router
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $controlPlaneNs | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-api
+          {{- else }}
+          podSelector:
             matchLabels:
               app: mattermost-callback-router
         - podSelector:
             matchLabels:
               app: octogee-api
+          {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.gatewayEdge.port }}
@@ -40,6 +75,14 @@ spec:
         - podSelector:
             matchLabels:
               app: octogee-gateway
+        {{- if $crossNamespace }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $controlPlaneNs | quote }}
+          podSelector:
+            matchLabels:
+              app: octogee-gateway
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.env.migrationRsyncPort | default "30873" }}

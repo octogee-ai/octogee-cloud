@@ -13,7 +13,7 @@ spec:
     type: HTTP
     requestPath: {{ .Values.backendConfig.healthCheck.path | default "/health" }}
     port: {{ .Values.backendConfig.healthCheck.port | default .Values.port }}
-  timeoutSec: {{ .Values.backendConfig.timeoutSec | default 30 }}
+  timeoutSec: {{ .Values.backendConfig.timeoutSec | default 3600 }}
   connectionDraining:
     drainingTimeoutSec: {{ .Values.backendConfig.drainingTimeoutSec | default 300 }}
 {{- end }}

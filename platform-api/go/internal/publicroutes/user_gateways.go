@@ -200,6 +200,7 @@ func MintOpenClawControlTicket(ctx context.Context, store UserGatewaysStore, uid
 
 type OwnerControlUILaunchResult struct {
 	Kind      string
+	GatewayID string
 	LaunchURL string
 	ExpiresAt int64
 }
@@ -242,6 +243,7 @@ func MintOwnerControlUILaunch(ctx context.Context, store UserGatewaysStore, uid,
 	base := strings.TrimRight(strings.TrimSpace(apiPublicURL), "/")
 	return OwnerControlUILaunchResult{
 		Kind:      "launch",
+		GatewayID: gwID,
 		LaunchURL: base + "/g/" + gwID + "/openclaw/launch/" + grant.ticket,
 		ExpiresAt: grant.expiresAt,
 	}, nil

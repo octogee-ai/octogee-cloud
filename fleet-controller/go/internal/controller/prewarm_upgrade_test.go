@@ -14,6 +14,7 @@ import (
 // Exercise the Helm hook, including a new installation and a retry after the
 // incumbent controller finishes its own work.
 func TestPostgresPrewarmUpgrade(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")

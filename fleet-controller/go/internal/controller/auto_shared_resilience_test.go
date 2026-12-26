@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -98,7 +99,7 @@ func newAutoSharedFixture(t *testing.T, phase string) *autoSharedFixture {
 	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-resilience-test")
 	check(err)
 	t.Cleanup(pool.Close)
-	schema := fmt.Sprintf("go_auto_resilience_%d", time.Now().UnixNano())
+	schema := "go_auto_resilience_" + strings.ToLower(rand.Text())
 	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
 	check(err)
 	t.Cleanup(func() {

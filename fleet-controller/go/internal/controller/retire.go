@@ -6,21 +6,33 @@ import (
 	"errors"
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 func (d *deploymentReconciler) unmountUser(ctx context.Context, gatewayID, operationID, slug string) error {
-	if d.surge == nil || gatewayID == "" || slug == "" || operationID == "" {
+	if gatewayID == "" || slug == "" || operationID == "" {
+		return errors.New("unmount requires gateway, operation and user")
+	}
+	if sleeping, err := d.isGatewaySleeping(ctx, gatewayID); err != nil {
+		return err
+	} else if sleeping {
+		return nil
+	}
+	if d.surge == nil {
 		return errors.New("unmount requires gateway, operation and user")
 	}
 	root, err := d.store.Gateways.GetRoot(ctx, gatewayID)
@@ -48,10 +60,12 @@ func (d *deploymentReconciler) unmountUser(ctx context.Context, gatewayID, opera
 	return d.surge.Unmount(ctx, pod, gatewayID, operationID, slug)
 }
 
+var errRetirementRetried = errors.New("owned gateway retirement failed and starts again")
+
 func (d *deploymentReconciler) retireOwnedGateway(ctx context.Context, op platformstate.OperationRecord, uid, gatewayID string) (bool, error) {
-	done := false
+	done, retried := false, false
 	err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.retire-owned"}, func(tx *platformstate.Store) error {
-		done = false
+		done, retried = false, false
 		current, err := tx.Journal.GetOperation(ctx, op.ID)
 		if err != nil {
 			return err
@@ -75,15 +89,77 @@ func (d *deploymentReconciler) retireOwnedGateway(ctx context.Context, op platfo
 			if err != nil {
 				return err
 			}
-			if prior == nil || prior.Kind != "retire-gateway" || prior.Input["gatewayId"] != gatewayID || !matchesRetirement(root, *prior) || (prior.Status != "succeeded" && prior.Status != "pending" && prior.Status != "running") {
-				return errors.New("owned gateway retirement proof missing or failed")
+			if prior == nil && op.Kind == "suspend-user" {
+				return pauseClosingGateway(ctx, tx, root, op.ID, d.now().UnixMilli())
+			}
+			if prior == nil || prior.Kind != "retire-gateway" || prior.Input["gatewayId"] != gatewayID || !matchesRetirement(root, *prior) || !slices.Contains([]string{"succeeded", "pending", "running", "failed"}, prior.Status) {
+				return errors.New("owned gateway retirement proof missing")
+			}
+			if prior.Status == "failed" {
+				retried = true
+				return tx.Journal.PatchOperation(ctx, prior.ID, convergence.RearmRetirementPatch(), &platformstate.OperationFence{Revision: prior.Revision, Statuses: []string{"failed"}})
 			}
 			done = prior.Status == "succeeded" && rt == nil
 			return nil
 		}
-		return adminapi.ClaimRetirement(ctx, tx, root, "retire-"+op.ID+"-"+gatewayID, "account-lifecycle", d.now().UnixMilli(), map[string]any{"source": "account-lifecycle", "parentOperationId": op.ID})
+		id := "retire-" + op.ID + "-" + gatewayID
+		if root.RetirementVersion != nil {
+			id += "-" + strconv.Itoa(*root.RetirementVersion)
+		}
+		return adminapi.ClaimRetirement(ctx, tx, root, id, "account-lifecycle", d.now().UnixMilli(), map[string]any{"source": "account-lifecycle", "parentOperationId": op.ID})
 	})
+	if err == nil && retried {
+		// Reporting the failure gives the next retirement the normal backoff.
+		err = errRetirementRetried
+	}
 	return done, err
+}
+
+// closingOwnerPoweredOff reports a computer that cannot run again: its owner is
+// closing their account. Its last health sample no longer matters. retirementVM
+// asks the provider whether it is really off.
+func closingOwnerPoweredOff(owner *platformstate.PlatformUserRecord, rt *platformstate.FleetRegistryRecord) bool {
+	return closingAccount(owner) && poweredOff(rt.VM["status"])
+}
+
+// recoveredBeforeServing reports a computer that the recovery stopped because it
+// went silent after a start and before its owner moved to it. A computer that is
+// off cannot send a newer health sample. retirementVM asks the provider whether
+// it is really off and still has its disks.
+func recoveredBeforeServing(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord) (bool, error) {
+	mounts, _ := rt.Heartbeat["mountedCustomers"].([]any)
+	if owner == nil || !poweredOff(rt.VM["status"]) || vmhealth.EarlierBootSampleBlocked(rt) || len(mounts) != 0 || !onlyParkOwner(rt, value(root.BuilderSlug)) {
+		return false, nil
+	}
+	recovered, err := adminapi.RecoveredWithoutWorkload(ctx, tx, root)
+	if err != nil || !recovered {
+		return false, err
+	}
+	return adminapi.NeverMovedIn(ctx, tx, root, owner)
+}
+
+func closingAccount(owner *platformstate.PlatformUserRecord) bool {
+	return owner != nil && owner.AccountLifecycle != nil && (owner.AccountLifecycle.Status == "deletion_scheduled" || owner.AccountLifecycle.Status == "erasing")
+}
+
+func replacedComputer(rt *platformstate.FleetRegistryRecord) bool {
+	return rt != nil && rt.VMHome["durableRebuildRetiredHome"] != nil
+}
+
+func closingReplacedHome(owner *platformstate.PlatformUserRecord, rt *platformstate.FleetRegistryRecord) map[string]any {
+	if !replacedComputer(rt) || !closingAccount(owner) {
+		return nil
+	}
+	record, current := nestedMap(rt.VMHome, "durableRebuildRetiredHome"), owner.Home.HomeDisk
+	home := nestedMap(record, "home")
+	if record["uid"] != owner.UID || record["instanceId"] != rt.VM["instanceId"] || !otherHome(home, current) || owner.Home.Computer["instanceId"] == rt.VM["instanceId"] || owner.Home.Computer["gatewayId"] == rt.GatewayID {
+		return nil
+	}
+	return home
+}
+
+func otherHome(home, current map[string]any) bool {
+	return adminapi.ValidRebuildDisk(home) && textField(current, "id") != "" && textField(current, "source") != "" && home["id"] != current["id"] && home["source"] != current["source"]
 }
 
 func matchesRetirement(root *platformstate.GatewayRoot, op platformstate.OperationRecord) bool {
@@ -101,6 +177,7 @@ type retirement struct {
 	user             *platformstate.PlatformUserRecord
 	removedPod       kube.GatewayPodDiagnostic
 	rebuildCandidate bool
+	withoutComputer  bool
 }
 
 // The broker records preStop start/completion on the root during Helm
@@ -215,16 +292,32 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 			return invalid("heartbeat")
 		}
 	}
+	var withoutComputer bool
 	if rt != nil && value(rt.Runtime) == "gce-vm" {
 		if isCandidate {
 			if owner == nil || (!expiredCandidate && claim["previousDesiredStatus"] != "paused") || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
 				return invalid("guest")
 			}
 		} else {
-			if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || (vmhealth.BootRecoveryBlocked(rt) && (vmhealth.SuspendedCheckpointBlocked(rt) || !onlyParkOwner(rt, value(root.BuilderSlug)))) || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
+			healthy := !vmhealth.BootRecoveryBlocked(rt) || closingOwnerPoweredOff(owner, rt) || !vmhealth.SuspendedCheckpointBlocked(rt) && onlyParkOwner(rt, value(root.BuilderSlug))
+			if !healthy {
+				if healthy, err = recoveredBeforeServing(ctx, tx, root, rt, owner); err != nil {
+					return err
+				}
+			}
+			if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || !healthy || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
 				return invalid("guest")
 			}
-			if rt.VM == nil {
+			absent := adminapi.ClosingWithoutComputer(owner, rt)
+			if !absent && rt.VM == nil {
+				recoveredNoVM, err := adminapi.RecoveredWithoutComputer(ctx, tx, root, owner, rt)
+				if err != nil {
+					return err
+				}
+				absent = recoveredNoVM
+			}
+			withoutComputer = absent
+			if rt.VM == nil && !absent {
 				if owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id || rt.VMInstance != nil {
 					return invalid("archive")
 				}
@@ -232,20 +325,34 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 					return err
 				}
 			}
-			if c := owner.Home.Computer; c != nil && (c["gatewayId"] != id || c["instanceId"] != rt.VM["instanceId"]) {
+			replaced := replacedComputer(rt)
+			if replaced && closingReplacedHome(owner, rt) == nil {
+				return invalid("replaced computer")
+			}
+			if c := owner.Home.Computer; c != nil && !absent && !replaced && (c["gatewayId"] != id || c["instanceId"] != rt.VM["instanceId"]) {
 				return invalid("computer")
 			}
 		}
 	}
-	r.root, r.rt, r.user, r.rebuildCandidate = root, rt, owner, isCandidate
+	r.root, r.rt, r.user, r.rebuildCandidate, r.withoutComputer = root, rt, owner, isCandidate, withoutComputer
 	return nil
 }
 
 func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (map[string]any, error) {
+	if replacedComputer(r.rt) && (value(r.rt.Runtime) != "gce-vm" || r.rt.VM == nil) {
+		return nil, errors.New("replaced computer has no record")
+	}
 	if r.rt == nil || value(r.rt.Runtime) != "gce-vm" {
 		return nil, nil
 	}
 	rt, root := r.rt, r.root
+	if r.withoutComputer || adminapi.ClosingWithoutComputer(r.user, rt) {
+		vm, err := d.unrecordedComputer(ctx, r.user.UID, root.GatewayID)
+		if err == nil && vm != nil {
+			err = errors.New("unrecorded computer still exists")
+		}
+		return nil, err
+	}
 	if rt.VM == nil && r.user != nil && r.user.Home.HomeArchive["phase"] == "archived" && r.user.Home.HomeArchive["gatewayId"] == root.GatewayID {
 		if e := adminapi.ArchivedHomeProof(ctx, d.store, r.user); e != nil {
 			return nil, e
@@ -265,6 +372,10 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 	if !ok || name == "" || zone == "" || !guestID.MatchString(id) || uid == "" || r.user == nil || r.user.Home.HomeDisk == nil {
 		return nil, invalid
 	}
+	home, replaced := r.user.Home.HomeDisk, replacedComputer(rt)
+	if replaced {
+		home = closingReplacedHome(r.user, rt)
+	}
 	vm, err := d.vm.Get(ctx, zone, name)
 	if err != nil {
 		return nil, err
@@ -272,12 +383,18 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 	if vm == nil || vm.ID != id || vm.Name != name || vm.Zone != zone || vm.Metadata["gateway-id"] != root.GatewayID || vm.Metadata["octogee-owner-uid"] != uid || vm.Labels["octogee-owner-uid"] != strings.ToLower(uid) || vm.Status != "SUSPENDED" && vm.Status != "TERMINATED" && vm.Status != "STOPPED" {
 		return nil, invalid
 	}
+	if replaced && (!d.computerPurpose(*vm, uid, root.GatewayID) || !d.computerLabels(*vm, root.GatewayID)) {
+		return nil, invalid
+	}
 	proof, err := disks.VerifiedGuestDisks(ctx, *vm, uid, root.GatewayID)
 	if err != nil {
 		return nil, err
 	}
-	if proof.Home["id"] == nil || proof.Home["id"] != r.user.Home.HomeDisk["id"] || proof.Home["source"] != r.user.Home.HomeDisk["source"] {
+	if proof.Home["id"] == nil || proof.Home["id"] != home["id"] || proof.Home["source"] != home["source"] {
 		return nil, invalid
+	}
+	if replaced {
+		return map[string]any{"instanceId": id, "instanceName": name, "zone": zone, "gatewayId": root.GatewayID, "home": home}, nil
 	}
 	last := nestedMap(rt.VMHome, "lastCheckpoint")
 	checkpoint := map[string]any{"outcome": "stale", "requestedAt": nil, "completedAt": nil}
@@ -285,6 +402,61 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 		checkpoint["completedAt"] = last["completedAt"]
 	}
 	return map[string]any{"instanceId": id, "instanceName": name, "zone": zone, "gatewayId": root.GatewayID, "vmSpec": rt.VMSpec, "parkedAt": rt.VM["updatedAt"], "checkpoint": checkpoint}, nil
+}
+
+// cleanupSleepSnapshot removes any external snapshot artifact via
+// SandboxSleepDriver.DeleteSnapshot and confirms clearance in PostgreSQL via
+// SleepState.ClearSnapshotRef before SleepState.DeleteRow / Gateways.DeleteRoot.
+func (d *deploymentReconciler) cleanupSleepSnapshot(ctx context.Context, gatewayID string) error {
+	ss, err := d.readSleepState(ctx, gatewayID)
+	if err != nil || ss == nil {
+		return err
+	}
+	if ss.SnapshotRef == nil || *ss.SnapshotRef == "" {
+		return nil
+	}
+	drv := d.sleepDriver
+	if drv == nil {
+		if ss.SleepDriver == platformstate.SleepDriverNoop || ss.SleepDriver == "" {
+			drv = sleepdriver.NewNoopDriver()
+		} else {
+			return fmt.Errorf("cannot delete snapshot %q for gateway %s: sleep driver %q unavailable", *ss.SnapshotRef, gatewayID, ss.SleepDriver)
+		}
+	}
+	var snapRelease int64
+	if ss.SnapshotRelease != nil {
+		snapRelease = *ss.SnapshotRelease
+	}
+	var snapHash string
+	if ss.SnapshotPayloadHash != nil {
+		snapHash = *ss.SnapshotPayloadHash
+	}
+	target := sleepdriver.GatewaySleepTarget{
+		GatewayID:   gatewayID,
+		Namespace:   d.namespace,
+		Release:     snapRelease,
+		PayloadHash: snapHash,
+		SleepEpoch:  ss.SleepEpoch,
+		WakeMode:    ss.WakeMode,
+	}
+	ref := sleepdriver.SnapshotRef{
+		Driver:      ss.SleepDriver,
+		ID:          *ss.SnapshotRef,
+		PayloadHash: snapHash,
+		Release:     snapRelease,
+	}
+	if err := drv.DeleteSnapshot(ctx, target, ref); err != nil {
+		return fmt.Errorf("delete sleep snapshot for %s: %w", gatewayID, err)
+	}
+	if d.store != nil && d.store.SleepState != nil {
+		if err := d.store.SleepState.ClearSnapshotRef(ctx, gatewayID); err != nil {
+			var missing *platformstate.MissingRecordError
+			if !errors.As(err, &missing) {
+				return fmt.Errorf("clear sleep snapshot ref for %s: %w", gatewayID, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformstate.OperationRecord) error {
@@ -312,7 +484,8 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		return finish(err)
 	}
 	id := r.root.GatewayID
-	if d.k8s == nil || d.runner == nil || d.namespace == "" {
+	namespaces := d.gatewayNamespaces()
+	if d.k8s == nil || d.runner == nil || len(namespaces) == 0 {
 		return finish(errors.New("retirement services unavailable"))
 	}
 	var external *kube.ModelKeySecretEnsurer
@@ -349,7 +522,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		return finish(err)
 	}
 	stage = "pod-observation"
-	obs, err := d.k8s.ObserveGatewayPods(ctx, id)
+	obs, err := d.observeRetirementPods(ctx, id)
 	if err != nil {
 		return finish(err)
 	}
@@ -365,7 +538,7 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		return finish(err)
 	}
 	stage = "helm-uninstall"
-	if err := d.runner.RemoveInstance(ctx, d.namespace, id); err != nil {
+	if err := d.removeRetiredInstances(ctx, id); err != nil {
 		return finish(fmt.Errorf("helm uninstall failed: %w", err))
 	}
 	stage = "pod-observation"
@@ -399,8 +572,10 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		}
 		// Sync(false) revokes the issuer grant and removes the model source
 		// and Kubernetes projection, checking custody before each mutation.
-		if _, err := external.Sync(ctx, d.namespace, id, value(source.OwnerUID), false, check); err != nil {
-			return finish(err)
+		for _, ns := range namespaces {
+			if _, err := external.Sync(ctx, ns, id, value(source.OwnerUID), false, check); err != nil {
+				return finish(err)
+			}
 		}
 	} else {
 		resources = append(resources, [2]string{"Secret", kube.DefaultModelKeySecretName(id)})
@@ -410,30 +585,11 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		resources = append(resources, [2]string{"PersistentVolumeClaim", "octogee-gateway-" + id + "-data"})
 	}
 	stage = "resources"
-	var errs []error
-	for _, resource := range resources {
-		if err := check(); err != nil {
-			return finish(err)
-		}
-		if resource[0] == "PersistentVolumeClaim" && source.GatewayClass == "isolated" {
-			stage = "home-delete"
-			if err := d.k8s.DeleteOwnedPodHome(ctx, d.namespace, id); err != nil {
-				errs = append(errs, err)
-			} else {
-				stage = "resources"
-			}
-			continue
-		}
-		if err := d.k8s.DeleteObservedResource(ctx, resource[0], d.namespace, resource[1]); err != nil {
-			errs = append(errs, err)
-		}
+	if err := d.cleanupRetiredResourcesAndSA(ctx, id, source.GatewayClass == "isolated", resources, op.Input["retainServiceAccount"] == true, check, &stage); err != nil {
+		return finish(err)
 	}
-	if op.Input["retainServiceAccount"] != true && d.env["GKE_WORKLOAD_IDENTITY_PROJECT"] != "none" {
-		if err := d.teardownGSA(ctx, id, check); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if err := errors.Join(errs...); err != nil {
+	stage = "sleep-snapshot"
+	if err := d.cleanupSleepSnapshot(ctx, id); err != nil {
 		return finish(err)
 	}
 	var parked map[string]any
@@ -455,7 +611,14 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		if err := tx.Access.RetireGatewaySecrets(ctx, id, at); err != nil {
 			return err
 		}
-		if parked != nil && r.user.Home.Computer == nil {
+		output := map[string]any{"gatewayId": id, "retirementClaimVersion": op.Input["retirementClaimVersion"], "ownerUid": value(r.root.OwnerUID), "parked": parked}
+		if replacedComputer(r.rt) {
+			if parked["home"] == nil {
+				return errors.New("replaced computer was not verified")
+			}
+			parked["parkedAt"] = at
+			output["parked"], output["replacedComputer"] = nil, parked
+		} else if parked != nil && r.user.Home.Computer == nil {
 			if err := tx.Users.Patch(ctx, r.user.UID, map[string]any{"home": map[string]any{"computer": parked}}, &platformstate.UserFence{Revision: r.user.Revision}); err != nil {
 				return err
 			}
@@ -463,13 +626,143 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		if err := tx.Gateways.DeleteVMRuntime(ctx, id); err != nil {
 			return err
 		}
+		if tx.SleepState != nil {
+			if err := tx.SleepState.DeleteRow(ctx, id); err != nil {
+				return err
+			}
+		}
 		if r.rt != nil {
 			if err := tx.FleetRegistry.Delete(ctx, id); err != nil {
 				return err
 			}
 		}
-		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "succeeded", "completedAt": at, "lastProgressAt": at, "output": map[string]any{"gatewayId": id, "retirementClaimVersion": op.Input["retirementClaimVersion"], "ownerUid": value(r.root.OwnerUID), "parked": parked}}, opFence(op))
+		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "succeeded", "completedAt": at, "lastProgressAt": at, "output": output}, opFence(op))
 	})
+}
+
+func (d *deploymentReconciler) removeRetiredInstances(ctx context.Context, id string) error {
+	for _, ns := range d.gatewayNamespaces() {
+		if err := d.runner.RemoveInstance(ctx, ns, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type retirementCustodyError struct {
+	err error
+}
+
+func (e *retirementCustodyError) Error() string { return e.err.Error() }
+func (e *retirementCustodyError) Unwrap() error { return e.err }
+
+func (d *deploymentReconciler) cleanupRetiredResourcesAndSA(ctx context.Context, id string, isolated bool, resources [][2]string, retainSA bool, check func() error, stage *string) error {
+	var cleanupErrs []error
+	if err := d.deleteRetiredResources(ctx, id, isolated, resources, check, stage); err != nil {
+		var custodyErr *retirementCustodyError
+		if errors.As(err, &custodyErr) {
+			return custodyErr.err
+		}
+		cleanupErrs = append(cleanupErrs, err)
+	}
+	if !retainSA && d.env["GKE_WORKLOAD_IDENTITY_PROJECT"] != "none" {
+		if err := d.teardownGSA(ctx, id, check); err != nil {
+			cleanupErrs = append(cleanupErrs, err)
+		}
+	}
+	return errors.Join(cleanupErrs...)
+}
+
+func (d *deploymentReconciler) deleteRetiredResources(ctx context.Context, id string, isolated bool, resources [][2]string, check func() error, stage *string) error {
+	var errs []error
+	homeDeleteFailed := false
+	for _, ns := range d.gatewayNamespaces() {
+		for _, resource := range resources {
+			if check != nil {
+				if err := check(); err != nil {
+					return &retirementCustodyError{err: err}
+				}
+			}
+			if resource[0] == "PersistentVolumeClaim" && isolated {
+				if stage != nil {
+					*stage = "home-delete"
+				}
+				if err := d.k8s.DeleteOwnedPodHome(ctx, ns, id); err != nil {
+					homeDeleteFailed = true
+					errs = append(errs, err)
+				} else if stage != nil && !homeDeleteFailed {
+					*stage = "resources"
+				}
+				continue
+			}
+			if err := d.k8s.DeleteObservedResource(ctx, resource[0], ns, resource[1]); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if homeDeleteFailed && stage != nil {
+		*stage = "home-delete"
+	}
+	return errors.Join(errs...)
+}
+
+func retirementPodStatusSeverity(status kube.GatewayPodDiagnosticsStatus) int {
+	switch status {
+	case kube.PodStatusMissing:
+		return 0
+	case kube.PodStatusReady:
+		return 1
+	case kube.PodStatusNotReady:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func (d *deploymentReconciler) observeGatewayPods(ctx context.Context, id string) (kube.GatewayPodDiagnostics, error) {
+	if d.k8s == nil {
+		return kube.GatewayPodDiagnostics{Status: kube.PodStatusUnknown}, errors.New("gateway namespace unavailable")
+	}
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) == 0 {
+		if ns := strings.TrimSpace(d.k8s.Namespace); ns != "" {
+			return d.k8s.ObserveGatewayPodsInNamespace(ctx, ns, id)
+		}
+		return kube.GatewayPodDiagnostics{Status: kube.PodStatusUnknown}, errors.New("gateway namespace unavailable")
+	}
+	if len(namespaces) == 1 {
+		return d.k8s.ObserveGatewayPodsInNamespace(ctx, namespaces[0], id)
+	}
+	var merged kube.GatewayPodDiagnostics
+	merged.Status = kube.PodStatusMissing
+	for _, ns := range namespaces {
+		obs, err := d.k8s.ObserveGatewayPodsInNamespace(ctx, ns, id)
+		if err != nil {
+			return kube.GatewayPodDiagnostics{Status: kube.PodStatusUnknown}, err
+		}
+		if obs.TotalPods == 0 && obs.Status == kube.PodStatusMissing {
+			continue
+		}
+		merged.TotalPods += obs.TotalPods
+		merged.ReadyPods += obs.ReadyPods
+		merged.TotalRestarts += obs.TotalRestarts
+		merged.SpotPods += obs.SpotPods
+		merged.OnDemandPods += obs.OnDemandPods
+		merged.UnknownCapacityPods += obs.UnknownCapacityPods
+		merged.Pods = append(merged.Pods, obs.Pods...)
+		merged.ReplicaSets = append(merged.ReplicaSets, obs.ReplicaSets...)
+		if retirementPodStatusSeverity(obs.Status) > retirementPodStatusSeverity(merged.Status) {
+			merged.Status = obs.Status
+		}
+	}
+	if merged.TotalPods > 0 && merged.ReadyPods < merged.TotalPods && merged.Status == kube.PodStatusReady {
+		merged.Status = kube.PodStatusNotReady
+	}
+	return merged, nil
+}
+
+func (d *deploymentReconciler) observeRetirementPods(ctx context.Context, id string) (kube.GatewayPodDiagnostics, error) {
+	return d.observeGatewayPods(ctx, id)
 }
 
 // A foreground Helm uninstall can return while a terminating pod is
@@ -480,7 +773,7 @@ func (d *deploymentReconciler) awaitRetirementPods(ctx context.Context, id, reti
 	defer cancel()
 	waiting := false
 	for {
-		obs, err := d.k8s.ObserveGatewayPods(ctx, id)
+		obs, err := d.observeRetirementPods(ctx, id)
 		if err != nil {
 			return err
 		}

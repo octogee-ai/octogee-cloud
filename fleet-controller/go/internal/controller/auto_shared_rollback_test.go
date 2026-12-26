@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -36,6 +37,8 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	row.UpdatedByOperationID = &id
 	i := maps.Clone(prior.Input)
 	i["uid"], i["userSlug"], i["expectedSourceEpoch"] = uid, slug, row.Epoch
+	delete(i, "sharedRebuildRetryOf")
+	delete(i, "sharedRebuildRetryAuditId")
 	check(db.Journal.CreateOperation(ctx, map[string]any{"id": id, "kind": "migrate-user", "origin": "automatic", "createdBy": "glm-controller-placement-policy", "gatewayId": to, "inputUid": uid, "createdAt": 1, "startedAt": now, "status": "running", "input": i, "output": map[string]any{"sharedRebuildVersion": "1", "phase": "quiescing"}, "steps": []any{}}))
 	check(db.Gateways.CreateAssignment(ctx, row))
 	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 1}, "openclaw": map[string]any{"status": "complete"}}, nil))
@@ -115,16 +118,10 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		t.Fatal("rollback incomplete")
 	}
 
-	srv := adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: d.now, InternalServiceKey: "fixture"})
-	defer srv.Shutdown(ctx)
+	srv := sharedRetryServer(t, d)
 	retry := func(query string, status int) string {
 		t.Helper()
-		r := httptest.NewRequest("POST", "/api/admin/operations/"+id+"/retry-shared-rebuild"+query, strings.NewReader(`{"reason":"verified original source restored"}`))
-		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-Internal-Service-Key", "fixture")
-		r.Header.Set("Idempotency-Key", "retry-shared-"+slug)
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, r)
+		rec := postSharedRetry(srv, id, query)
 		if rec.Code != status {
 			t.Fatalf("retry got %d wanted %d: %s", rec.Code, status, rec.Body.String())
 		}
@@ -233,4 +230,20 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	}
 	// Settle this fixture before exercising recover-source on the same gateway.
 	check(db.Journal.PatchOperation(ctx, child, recoveryMap{"status": "failed", "completedAt": now, "error": "fixture stopped before claim"}, opFence(*op)))
+}
+
+func sharedRetryServer(t *testing.T, d *deploymentReconciler) *adminapi.Server {
+	srv := adminapi.NewServer(adminapi.ServerDeps{Store: d.store, Now: d.now, InternalServiceKey: "fixture"})
+	t.Cleanup(func() { srv.Shutdown(context.Background()) })
+	return srv
+}
+
+func postSharedRetry(srv *adminapi.Server, id, query string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", "/api/admin/operations/"+id+"/retry-shared-rebuild"+query, strings.NewReader(`{"reason":"verified original source restored"}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-Internal-Service-Key", "fixture")
+	r.Header.Set("Idempotency-Key", "retry-"+id)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, r)
+	return rec
 }

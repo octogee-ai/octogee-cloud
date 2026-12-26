@@ -154,4 +154,14 @@ describe("the LLM broker on a platform-only install", () => {
       cacheWrite1hPerMTok: 0,
     });
   });
+
+  it("renders a PodDisruptionBudget with minAvailable: 1 only when llmBroker.replicas >= 2", () => {
+    const singleOut = chart.helmTemplate({ sets: { "llmBroker.replicas": "1" } });
+    expect(findDoc(singleOut, "PodDisruptionBudget", "llm-broker")).toBeNull();
+
+    const multiOut = chart.helmTemplate({ sets: { "llmBroker.replicas": "2" } });
+    const pdb = findDoc(multiOut, "PodDisruptionBudget", "llm-broker");
+    expect(pdb).not.toBeNull();
+    expect((parse(pdb!) as { spec: { minAvailable: number } }).spec.minAvailable).toBe(1);
+  });
 });

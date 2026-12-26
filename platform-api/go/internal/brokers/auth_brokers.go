@@ -15,6 +15,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -70,9 +71,10 @@ type AuthBrokersStore interface {
 
 type AuthBrokersDeps struct {
 	Store              AuthBrokersStore
+	TurnVerifier       *TurnVerifier
 	ResolveFileTarget  workspaceFileResolver
 	VerifyChannelReady func(ctx context.Context, uid, channelID, gatewayID string) (map[string]any, error)
-	VerifyOwnerTurn    func(ctx context.Context, agentID, ownerUID string, owner *platformstate.PlatformUserRecord, reqCtx any) (string, string, bool)
+	VerifyOwnerTurn    func(ctx context.Context, r *http.Request, gatewayID, agentID, ownerUID string, owner *platformstate.PlatformUserRecord, body map[string]any) (string, string, bool)
 	AutomationLimiter  *middleware.RateLimiter
 	Now                func() time.Time
 }
@@ -109,19 +111,12 @@ func NewWorkspaceCommitProofBrokerHandler(deps AuthBrokersDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
 			return
 		}
-		if _, ok := boundGatewayForBroker(w, r, body); !ok {
+		bound, ok := boundGatewayForBroker(w, r, body)
+		if !ok {
 			return
 		}
-		proofMap, _ := body["proof"].(map[string]any)
 		targetMap, _ := body["target"].(map[string]any)
-		if proofMap == nil || targetMap == nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
-			return
-		}
-		ts := strings.TrimSpace(stringValue(proofMap["timestamp"]))
-		sig := strings.TrimSpace(stringValue(proofMap["signature"]))
-		proofBody := stringValue(proofMap["body"])
-		if ts == "" || sig == "" || proofBody == "" {
+		if targetMap == nil {
 			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
 			return
 		}
@@ -132,58 +127,148 @@ func NewWorkspaceCommitProofBrokerHandler(deps AuthBrokersDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
 			return
 		}
-
-		var signedBody map[string]any
-		if err := json.Unmarshal([]byte(proofBody), &signedBody); err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
-			return
-		}
-		sAgent := stringValue(signedBody["agentId"])
-		sSlug := stringValue(signedBody["slug"])
-		sProj, signedProject := signedBody["project"].(string)
-		if sAgent != reqAgent || sSlug != reqSlug || sProj != reqProj || signedProject != projIsStr {
-			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
-			return
-		}
-		if !freshProofTimestamp(ts, nowFn().UnixMilli()) {
+		parsedSlug, parsedProj, validAgent := slugFromAgentID(reqAgent)
+		if !validAgent || parsedSlug != reqSlug || (parsedProj != "" && parsedProj != reqProj) {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		parsedSlug, parsedProj, validAgent := slugFromAgentID(sAgent)
-		if !validAgent || parsedSlug != sSlug || (parsedProj != "" && parsedProj != sProj) {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
-		}
-		ws, err := deps.Store.GetWorkspace(r.Context(), sSlug)
-		if err != nil {
-			server.WriteError(w, 503, "proof_unavailable")
-			return
-		}
-		if ws == nil || ws.OwnerUID == "" {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
-		}
-		secID := "coachMattermost"
-		if parsedProj != "" {
-			secID = "projectAgentMattermost-" + parsedProj
-		}
-		sec, err := deps.Store.GetUserSecret(r.Context(), ws.OwnerUID, secID)
-		if err != nil {
-			server.WriteError(w, 503, "proof_unavailable")
-			return
-		}
-		if sec == nil || sec.Kind == "connector" || sec.PersonalToken == "" {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
-		}
-		expected := ComputeProofSignature("octogee-workspace-commit-v1", sec.PersonalToken, ts, WorkspaceCommitProofPath, proofBody)
-		if !signaturesEqualHex(sig, expected) {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
+		if deps.TurnVerifier.AllowLegacyFallback(r, body) && body["proof"] != nil {
+			proofMap, _ := body["proof"].(map[string]any)
+			if proofMap == nil {
+				server.WriteError(w, http.StatusBadRequest, "invalid_proof")
+				return
+			}
+			ts := strings.TrimSpace(stringValue(proofMap["timestamp"]))
+			sig := strings.TrimSpace(stringValue(proofMap["signature"]))
+			proofBody := stringValue(proofMap["body"])
+			if ts == "" || sig == "" || proofBody == "" {
+				server.WriteError(w, http.StatusBadRequest, "invalid_proof")
+				return
+			}
+			var signedBody map[string]any
+			if err := json.Unmarshal([]byte(proofBody), &signedBody); err != nil {
+				server.WriteError(w, http.StatusBadRequest, "invalid_proof")
+				return
+			}
+			sAgent := stringValue(signedBody["agentId"])
+			sSlug := stringValue(signedBody["slug"])
+			sProj, signedProject := signedBody["project"].(string)
+			if sAgent != reqAgent || sSlug != reqSlug || sProj != reqProj || signedProject != projIsStr {
+				server.WriteError(w, http.StatusBadRequest, "invalid_proof")
+				return
+			}
+			if !freshProofTimestamp(ts, nowFn().UnixMilli()) {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			ws, err := deps.Store.GetWorkspace(r.Context(), reqSlug)
+			if err != nil {
+				server.WriteError(w, 503, "proof_unavailable")
+				return
+			}
+			if ws == nil || ws.OwnerUID == "" || (bound.OwnerUID != "" && bound.OwnerUID != ws.OwnerUID) {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			secID := "coachMattermost"
+			if parsedProj != "" {
+				secID = "projectAgentMattermost-" + parsedProj
+			}
+			sec, err := deps.Store.GetUserSecret(r.Context(), ws.OwnerUID, secID)
+			if err != nil {
+				server.WriteError(w, 503, "proof_unavailable")
+				return
+			}
+			if sec == nil || sec.Kind == "connector" || sec.PersonalToken == "" {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			expected := ComputeProofSignature("octogee-workspace-commit-v1", sec.PersonalToken, ts, WorkspaceCommitProofPath, proofBody)
+			if !signaturesEqualHex(sig, expected) {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+		} else {
+			claims, err := deps.TurnVerifier.VerifyRequest(r, body, bound.GatewayID)
+			if err != nil {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			if claims.WorkspaceID != reqSlug || claims.AgentID == "" || claims.AgentID != reqAgent || claims.TaintClass == turncap.TaintUntrustedExternal {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			ws, err := deps.Store.GetWorkspace(r.Context(), reqSlug)
+			if err != nil {
+				server.WriteError(w, 503, "proof_unavailable")
+				return
+			}
+			if ws == nil || ws.OwnerUID == "" {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			if bound.OwnerUID != "" && bound.OwnerUID != ws.OwnerUID {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			if claims.IsOwner {
+				if claims.ActorUID != ws.OwnerUID {
+					server.WriteError(w, http.StatusForbidden, "forbidden")
+					return
+				}
+			} else {
+				if bound.OwnerUID == "" || reqProj == "" || parsedProj != reqProj {
+					server.WriteError(w, http.StatusForbidden, "forbidden")
+					return
+				}
+				channelFinder, hasFinder := deps.Store.(interface {
+					FindChannelByMattermostID(context.Context, string) (*platformstate.WorkspaceChannel, error)
+				})
+				if !hasFinder {
+					server.WriteError(w, http.StatusForbidden, "forbidden")
+					return
+				}
+				originCh, cerr := channelFinder.FindChannelByMattermostID(r.Context(), claims.ChannelID)
+				if cerr != nil {
+					server.WriteError(w, 503, "proof_unavailable")
+					return
+				}
+				if originCh == nil || originCh.ArchivedAt != nil ||
+					originCh.Scope.WorkspaceSlug != reqSlug ||
+					originCh.Scope.ProjectSlug == nil || *originCh.Scope.ProjectSlug != reqProj {
+					server.WriteError(w, http.StatusForbidden, "forbidden")
+					return
+				}
+				actor, aerr := deps.Store.GetUser(r.Context(), claims.ActorUID)
+				if aerr != nil {
+					server.WriteError(w, 503, "proof_unavailable")
+					return
+				}
+				if !userAllowsInteractive(actor) {
+					server.WriteError(w, http.StatusForbidden, "forbidden")
+					return
+				}
+				memberReader, hasReader := deps.Store.(interface {
+					ListProjectMembers(context.Context, string, string, string) ([]platformstate.WorkspaceProjectMember, error)
+				})
+				if !hasReader {
+					server.WriteError(w, http.StatusForbidden, "forbidden")
+					return
+				}
+				members, merr := memberReader.ListProjectMembers(r.Context(), reqSlug, reqProj, claims.ActorUID)
+				if merr != nil {
+					server.WriteError(w, 503, "proof_unavailable")
+					return
+				}
+				if len(members) == 0 {
+					server.WriteError(w, http.StatusForbidden, "forbidden")
+					return
+				}
+			}
 		}
 		var project *platformstate.WorkspaceProject
-		if sProj != "" {
-			project, err = deps.Store.GetWorkspaceProject(r.Context(), sSlug, sProj)
+		if reqProj != "" {
+			project, err = deps.Store.GetWorkspaceProject(r.Context(), reqSlug, reqProj)
 			if err != nil {
 				server.WriteError(w, 503, "proof_unavailable")
 				return
@@ -375,28 +460,37 @@ func NewOwnerAutomationAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Han
 			}
 			return
 		}
-		proofMap, _ := body["proof"].(map[string]any)
-		if proofMap == nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
-			return
+		useLegacyProof := deps.TurnVerifier.AllowLegacyFallback(r, body) && body["proof"] != nil
+		var agentID, action string
+		var legacySigned map[string]any
+		var legacyTS, legacySig, legacyBody string
+		if useLegacyProof {
+			proofMap, _ := body["proof"].(map[string]any)
+			if proofMap == nil {
+				server.WriteError(w, http.StatusBadRequest, "invalid_proof")
+				return
+			}
+			legacyTS = strings.TrimSpace(stringValue(proofMap["timestamp"]))
+			legacySig = strings.TrimSpace(stringValue(proofMap["signature"]))
+			legacyBody = stringValue(proofMap["body"])
+			if legacyTS == "" || legacySig == "" || legacyBody == "" || len(legacyBody) > 16384 {
+				server.WriteError(w, http.StatusBadRequest, "invalid_proof")
+				return
+			}
+			if !freshProofTimestamp(legacyTS, nowFn().UnixMilli()) {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			if err := json.Unmarshal([]byte(legacyBody), &legacySigned); err != nil {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			agentID = stringValue(legacySigned["agentId"])
+			action = stringValue(legacySigned["action"])
+		} else {
+			agentID = stringValue(body["agentId"])
+			action = stringValue(body["action"])
 		}
-		ts := strings.TrimSpace(stringValue(proofMap["timestamp"]))
-		sig := strings.TrimSpace(stringValue(proofMap["signature"]))
-		proofBody := stringValue(proofMap["body"])
-		if ts == "" || sig == "" || proofBody == "" || len(proofBody) > 16384 {
-			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
-			return
-		}
-		if !freshProofTimestamp(ts, nowFn().UnixMilli()) {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
-		}
-		var signed map[string]any
-		if err := json.Unmarshal([]byte(proofBody), &signed); err != nil {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
-		}
-		agentID := stringValue(signed["agentId"])
 		slug, pid, valid := slugFromAgentID(agentID)
 		if !valid || pid != "" {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
@@ -414,23 +508,78 @@ func NewOwnerAutomationAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Han
 				break
 			}
 		}
-		if assigned == nil || !userAllowsInteractive(assigned) {
+		if assigned == nil || !userAllowsInteractive(assigned) || (bound.OwnerUID != "" && bound.OwnerUID != assigned.UID) {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		sec, err := deps.Store.GetUserSecret(r.Context(), assigned.UID, "coachMattermost")
-		if err != nil || sec == nil || sec.PersonalToken == "" {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
-		}
-		expected := ComputeProofSignature("octogee-owner-automation-v1", sec.PersonalToken, ts, OwnerAutomationsProofPath, proofBody)
-		if !signaturesEqualHex(sig, expected) {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
+		var ownerMM string
+		var coachChID string
+		if useLegacyProof {
+			sec, err := deps.Store.GetUserSecret(r.Context(), assigned.UID, "coachMattermost")
+			if err != nil || sec == nil || sec.PersonalToken == "" {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			expected := ComputeProofSignature("octogee-owner-automation-v1", sec.PersonalToken, legacyTS, OwnerAutomationsProofPath, legacyBody)
+			if !signaturesEqualHex(legacySig, expected) {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			if deps.VerifyOwnerTurn != nil {
+				var okTurn bool
+				ownerMM, coachChID, okTurn = deps.VerifyOwnerTurn(r.Context(), r, bound.GatewayID, agentID, assigned.UID, assigned, legacySigned)
+				if !okTurn {
+					server.WriteError(w, http.StatusForbidden, "forbidden")
+					return
+				}
+			} else {
+				if assigned.MattermostUserID != nil {
+					ownerMM = *assigned.MattermostUserID
+				}
+				if ch, _ := deps.Store.GetWorkspaceChannel(r.Context(), platformstate.WorkspaceChannelScope{WorkspaceSlug: slug}, "coach-dm"); ch != nil && ch.MattermostChannelID != nil {
+					coachChID = *ch.MattermostChannelID
+				}
+			}
+		} else if deps.VerifyOwnerTurn != nil {
+			if !HasTurnToken(r, body) {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			var okTurn bool
+			ownerMM, coachChID, okTurn = deps.VerifyOwnerTurn(r.Context(), r, bound.GatewayID, agentID, assigned.UID, assigned, body)
+			if !okTurn {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+		} else {
+			claims, verr := deps.TurnVerifier.VerifyRequest(r, body, bound.GatewayID)
+			if verr != nil {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			if claims.WorkspaceID != slug || claims.AgentID == "" || claims.AgentID != agentID || !claims.IsOwner || claims.ActorUID != assigned.UID || claims.TaintClass != turncap.TaintTrustedOwner {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			if assigned.MattermostUserID == nil || !mmPostIDRe.MatchString(*assigned.MattermostUserID) {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			ownerMM = *assigned.MattermostUserID
+			if claims.ActorMattermostUserID != "" && claims.ActorMattermostUserID != ownerMM {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			ch, cerr := deps.Store.GetWorkspaceChannel(r.Context(), platformstate.WorkspaceChannelScope{WorkspaceSlug: slug}, "coach-dm")
+			if cerr != nil || ch == nil || ch.ArchivedAt != nil || ch.MattermostChannelID == nil || *ch.MattermostChannelID != claims.ChannelID {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			coachChID = *ch.MattermostChannelID
 		}
 		if deps.AutomationLimiter != nil {
 			mode := "write"
-			if stringValue(signed["action"]) == "list" {
+			if action == "list" {
 				mode = "read"
 			}
 			allowed, _, retryAfter, _ := deps.AutomationLimiter.Allow(bound.GatewayID + ":" + agentID + ":" + mode)
@@ -442,23 +591,7 @@ func NewOwnerAutomationAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Han
 				return
 			}
 		}
-		var ownerMM string
-		var coachChID string
-		if deps.VerifyOwnerTurn != nil {
-			var okTurn bool
-			ownerMM, coachChID, okTurn = deps.VerifyOwnerTurn(r.Context(), agentID, assigned.UID, assigned, signed["requestContext"])
-			if !okTurn {
-				server.WriteError(w, http.StatusForbidden, "forbidden")
-				return
-			}
-		} else {
-			if assigned.MattermostUserID != nil {
-				ownerMM = *assigned.MattermostUserID
-			}
-			if ch, _ := deps.Store.GetWorkspaceChannel(r.Context(), platformstate.WorkspaceChannelScope{WorkspaceSlug: slug}, "coach-dm"); ch != nil && ch.MattermostChannelID != nil {
-				coachChID = *ch.MattermostChannelID
-			}
-		}
+		w.Header().Set("Cache-Control", "no-store")
 		server.WriteJSON(w, http.StatusOK, map[string]any{
 			"gatewayId":             bound.GatewayID,
 			"slug":                  slug,

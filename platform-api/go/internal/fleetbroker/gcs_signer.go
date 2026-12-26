@@ -417,6 +417,9 @@ func gcsQueryEscape(s string) string {
 }
 
 func (g *GCSBlobStore) SignedURL(ctx context.Context, input BlobSignedURLInput, expiresAt time.Time) (*BlobSignedURL, error) {
+	if input.ContentLength != nil && (*input.ContentLength < 0 || input.Action != "write") {
+		return nil, errors.New("invalid signed URL content length")
+	}
 	signerEmail, err := g.resolveSignerEmail(ctx)
 	if err != nil {
 		return nil, err
@@ -875,6 +878,9 @@ func hmacSHA256(key []byte, data string) []byte {
 }
 
 func (s *S3BlobStore) SignedURL(_ context.Context, input BlobSignedURLInput, expiresAt time.Time) (*BlobSignedURL, error) {
+	if input.ContentLength != nil && (*input.ContentLength < 0 || input.Action != "write") {
+		return nil, errors.New("invalid signed URL content length")
+	}
 	u, err := url.Parse(s.publicEndpoint)
 	if err != nil {
 		return nil, err

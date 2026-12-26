@@ -10,8 +10,10 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	coreturncap "github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/chatproxy"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/edgeroutes"
@@ -23,6 +25,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/rollroster"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/turncap"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/vmroutes"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/voice"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/webauthn"
@@ -94,6 +97,8 @@ type Config struct {
 	ProjectPersistHandler   http.Handler
 	WorkspaceCommitHandler  http.Handler
 	OwnerAutomationsHandler http.Handler
+	TurnRegistry            *turncap.Registry
+	TurnCapabilityHandler   http.Handler
 	ConnectorsHandler       http.Handler
 	ConnectorApprovals      http.Handler
 	ByotSyncHandler         http.Handler
@@ -105,24 +110,35 @@ type Config struct {
 	ClaimedOwnerSlug        func() string
 	DashboardBridgeOn       *bool
 	DisableBackgroundBoot   bool
+	InternalTokenReviewer   *auth.TokenReviewer
+	Now                     func() time.Time
 }
 
 type Server struct {
-	cfg            Config
-	getenv         func(string) string
-	logger         *logging.Logger
-	metrics        *metrics.EdgeMetrics
-	wsRouter       *ws.UpgradeRouter
-	trustHops      int
-	allowedOrigins []string
-	gatewayID      string
-	revisionID     string
-	gatewayClass   string
-	rosterGate     *rollroster.UpgradeGate
-	handler        http.Handler
+	cfg              Config
+	getenv           func(string) string
+	logger           *logging.Logger
+	metrics          *metrics.EdgeMetrics
+	wsRouter         *ws.UpgradeRouter
+	wsTracker        *ws.ConnTracker
+	draining         atomic.Bool
+	trustHops        int
+	allowedOrigins   []string
+	gatewayID        string
+	revisionID       string
+	gatewayClass     string
+	rosterGate       *rollroster.UpgradeGate
+	handler          http.Handler
+	activity         *ActivityTracker
+	tokenReviewer    *auth.TokenReviewer
+	brokeredIDProv   *auth.BrokeredUserIdentityProvider
+	controlSurface   *openclawcontrol.Surface
+	controlAuthCache *openclawcontrol.AuthorizationCache
+	dashboardEnabled bool
 
 	mu                sync.Mutex
 	stopFns           []func()
+	capabilityHB      *openclawcontrol.CapabilityHeartbeat
 	egressStarted     bool
 	cdpStarted        bool
 	chatDemandStarted bool
@@ -172,6 +188,10 @@ func New(cfg Config) (*Server, error) {
 	agentProfileEnabled := getenv("GATEWAY_AGENT_PROFILE_ENABLED") == "true"
 
 	var idProvider auth.UserIdentityProvider = cfg.IdentityProvider
+	var brokeredIDProv *auth.BrokeredUserIdentityProvider
+	if bp, ok := idProvider.(*auth.BrokeredUserIdentityProvider); ok {
+		brokeredIDProv = bp
+	}
 	if idProvider == nil && strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL")) != "" {
 		bp, err := auth.NewBrokeredUserIdentityProvider(auth.BrokeredUserIdentityOptions{
 			GatewayID: gatewayID,
@@ -182,6 +202,7 @@ func New(cfg Config) (*Server, error) {
 			return nil, err
 		}
 		idProvider = bp
+		brokeredIDProv = bp
 	}
 
 	rosterStore := cfg.RosterStore
@@ -195,7 +216,10 @@ func New(cfg Config) (*Server, error) {
 				brokerURL = strings.TrimSpace(getenv("OCTOGEE_API_URL"))
 			}
 			if brokerURL == "" {
-				ns := strings.TrimSpace(getenv("K8S_NAMESPACE"))
+				ns := strings.TrimSpace(getenv("CONTROL_PLANE_NAMESPACE"))
+				if ns == "" {
+					ns = strings.TrimSpace(getenv("K8S_NAMESPACE"))
+				}
 				if ns == "" {
 					ns = "octogee"
 				}
@@ -223,14 +247,14 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	var controlSurface *openclawcontrol.Surface = cfg.ControlSurface
+	controlAuthCache := cfg.ControlAuthCache
 	if dashboardEnabled && controlSurface == nil {
 		broker := cfg.ControlBroker
 		if broker == nil && strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL")) != "" {
 			broker = openclawcontrol.NewHTTPBroker(getenv("OPENCLAW_RUNTIME_BROKER_URL"), nil, "", getenv)
 		}
-		authCache := cfg.ControlAuthCache
-		if authCache == nil && broker != nil {
-			authCache = openclawcontrol.NewAuthorizationCache(broker, 30*time.Second)
+		if controlAuthCache == nil && broker != nil {
+			controlAuthCache = openclawcontrol.NewAuthorizationCache(broker, 30*time.Second)
 		}
 		var storeFacade *rollroster.Store = rosterStore
 		claimedOwnerUID := cfg.ClaimedOwnerUID
@@ -249,7 +273,7 @@ func New(cfg Config) (*Server, error) {
 			AppOrigin:        appOrigin,
 			APIOrigin:        normalizeOrigin(strings.TrimSpace(getenv("API_PUBLIC_URL"))),
 			Broker:           broker,
-			AuthCache:        authCache,
+			AuthCache:        controlAuthCache,
 			WorkspaceServing: serving,
 			Metrics:          edgeMetrics,
 			Logger:           logger,
@@ -260,6 +284,29 @@ func New(cfg Config) (*Server, error) {
 			return nil, err
 		}
 		controlSurface = cs
+	}
+
+	turnReg := cfg.TurnRegistry
+	if turnReg == nil {
+		var turnSigner *coreturncap.Signer
+		if keyPEM := strings.TrimSpace(getenv("TURN_CAPABILITY_SIGNING_KEY")); keyPEM != "" {
+			var serr error
+			turnSigner, serr = coreturncap.NewSignerFromPEM(keyPEM)
+			if serr != nil {
+				return nil, fmt.Errorf("invalid TURN_CAPABILITY_SIGNING_KEY: %w", serr)
+			}
+		}
+		turnReg = turncap.NewRegistry(turncap.RegistryConfig{
+			GatewayID: gatewayID,
+			Signer:    turnSigner,
+		})
+	}
+	turnCapH := cfg.TurnCapabilityHandler
+	if turnCapH == nil {
+		turnCapH = turncap.NewLoopbackHandler(turncap.HandlerDeps{
+			Registry:     turnReg,
+			GatewayToken: strings.TrimSpace(getenv("OPENCLAW_GATEWAY_TOKEN")),
+		})
 	}
 
 	cp := cfg.ChatProxy
@@ -293,6 +340,7 @@ func New(cfg Config) (*Server, error) {
 			Metrics:            edgeMetrics,
 			Logger:             logger,
 			InteractionHandler: interactionHandler,
+			TurnRegistry:       turnReg,
 			Getenv:             getenv,
 		})
 	}
@@ -474,15 +522,17 @@ func New(cfg Config) (*Server, error) {
 	wsCommitH := cfg.WorkspaceCommitHandler
 	if wsCommitH == nil {
 		wsCommitH = internalroutes.NewWorkspaceCommitHandler(internalroutes.WorkspaceCommitDeps{
-			Getenv: getenv,
-			Logger: logger,
+			Getenv:               getenv,
+			Logger:               logger,
+			TurnSignerConfigured: turnReg.HasSigner,
 		})
 	}
 	ownerAutoH := cfg.OwnerAutomationsHandler
 	if ownerAutoH == nil {
 		ownerAutoH = internalroutes.NewInternalOwnerAutomationsHandler(internalroutes.OwnerAutomationDeps{
-			Getenv: getenv,
-			Logger: logger,
+			Getenv:               getenv,
+			Logger:               logger,
+			TurnSignerConfigured: turnReg.HasSigner,
 		})
 	}
 	connectorsH := cfg.ConnectorsHandler
@@ -623,7 +673,10 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 
+	wsTracker := ws.NewConnTracker()
 	wsRouter := ws.NewUpgradeRouter()
+	wsRouter.SetTracker(wsTracker)
+	cp.SetWSTracker(wsTracker)
 	allowWSOrigin := func(origin string, hasOrigin bool) bool {
 		return auth.IsAllowedWSOrigin(origin, hasOrigin, getenv)
 	}
@@ -688,18 +741,33 @@ func New(cfg Config) (*Server, error) {
 		})
 	}
 
+	activity := NewActivityTracker(cfg.Now)
+	tokenReviewer := cfg.InternalTokenReviewer
+	if tokenReviewer == nil {
+		tokenReviewer = auth.NewTokenReviewer(auth.K8sReviewerOptions{Getenv: getenv})
+	}
+	wsRouter.SetOnAccept(activity.TrackWS)
+	cp.SetOnWSOpen(activity.TrackWS)
+
 	srv := &Server{
-		cfg:            cfg,
-		getenv:         getenv,
-		logger:         logger,
-		metrics:        edgeMetrics,
-		wsRouter:       wsRouter,
-		trustHops:      trustHops,
-		allowedOrigins: allowedOrigins,
-		gatewayID:      gatewayID,
-		revisionID:     revisionID,
-		gatewayClass:   gatewayClass,
-		rosterGate:     rosterUpgradeGate,
+		cfg:              cfg,
+		getenv:           getenv,
+		logger:           logger,
+		metrics:          edgeMetrics,
+		wsRouter:         wsRouter,
+		wsTracker:        wsTracker,
+		trustHops:        trustHops,
+		allowedOrigins:   allowedOrigins,
+		gatewayID:        gatewayID,
+		revisionID:       revisionID,
+		gatewayClass:     gatewayClass,
+		rosterGate:       rosterUpgradeGate,
+		activity:         activity,
+		tokenReviewer:    tokenReviewer,
+		brokeredIDProv:   brokeredIDProv,
+		controlSurface:   controlSurface,
+		controlAuthCache: controlAuthCache,
+		dashboardEnabled: dashboardEnabled,
 	}
 	if stopRosterSub != nil {
 		srv.stopFns = append(srv.stopFns, stopRosterSub)
@@ -747,6 +815,21 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	assetLimiter := auth.NewDashboardAssetLimiter(trustHops)
+	lifecycleReviewer := tokenReviewer.Review
+	if cfg.InternalTokenReviewer == nil {
+		if dispatched, err := auth.NewGatewayInternalReviewer(getenv, tokenReviewer.Review); err == nil {
+			lifecycleReviewer = dispatched
+		}
+	}
+	lifecycleInternalAuth := func(next http.Handler) http.Handler {
+		return auth.RequireGatewayInternalAuth(auth.InternalAuthOptions{
+			AllowSharedGateway: true,
+			Reviewer:           lifecycleReviewer,
+			Getenv:             getenv,
+		}, next)
+	}
+	activitySummaryH := lifecycleInternalAuth(http.HandlerFunc(srv.handleActivitySummary))
+	postWakeH := lifecycleInternalAuth(http.HandlerFunc(srv.handlePostWake))
 
 	expressCore := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
@@ -756,12 +839,29 @@ func New(cfg Config) (*Server, error) {
 		}
 		if (path == "/health" || path == "/api/health") && r.Method == http.MethodGet {
 			w.Header().Set("Content-Type", "application/json")
+			if srv.draining.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"status":    "draining",
+					"service":   "gateway-edge",
+					"timestamp": time.Now().UTC().Format(time.RFC3339),
+				})
+				return
+			}
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"status":    "ok",
 				"service":   "gateway-edge",
 				"timestamp": time.Now().UTC().Format(time.RFC3339),
 			})
+			return
+		}
+		if path == InternalActivitySummaryPath {
+			activitySummaryH.ServeHTTP(w, r)
+			return
+		}
+		if path == InternalLifecyclePostWake {
+			postWakeH.ServeHTTP(w, r)
 			return
 		}
 
@@ -774,6 +874,9 @@ func New(cfg Config) (*Server, error) {
 				return
 			case p == "/internal/owner-automations" || strings.HasPrefix(p, "/internal/owner-automations/"):
 				dispatchSubpath(ownerAutoH, w, r, "/internal/owner-automations")
+				return
+			case p == "/internal/turn-capability" || strings.HasPrefix(p, "/internal/turn-capability/"):
+				dispatchSubpath(turnCapH, w, r, "/internal/turn-capability")
 				return
 			case p == "/internal/projects" || strings.HasPrefix(p, "/internal/projects/"):
 				dispatchSubpath(projPersistH, w, r, "/internal/projects")
@@ -958,6 +1061,12 @@ func New(cfg Config) (*Server, error) {
 
 	srv.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			if srv.draining.Load() {
+				w.Header().Set("Retry-After", "2")
+				w.Header().Set("Connection", "close")
+				http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+				return
+			}
 			origURL := r.URL.Path
 			if cp.HandleWSUpgrade(w, r) {
 				return
@@ -970,6 +1079,16 @@ func New(cfg Config) (*Server, error) {
 				chatproxy.RedactWSPath(stripped), chatproxy.RedactWSPath(origURL)), nil)
 			http.Error(w, "Not Found", http.StatusNotFound)
 			return
+		}
+		if srv.draining.Load() && chatproxy.StripGatewayPrefix(r.URL.Path) == "/healthz" && r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"draining"}`))
+			return
+		}
+		if !isActivityExemptPath(r.URL.Path) {
+			doneHTTP := activity.BeginHTTP()
+			defer doneHTTP()
 		}
 		if r.URL.Path == voice.VoiceEventRelayPath && voiceRelay != nil {
 			voiceRelay.ServeHTTP(w, r)
@@ -986,6 +1105,8 @@ func New(cfg Config) (*Server, error) {
 	})
 
 	srv.cfg.VMEgressService = egSvc
+	srv.cfg.VMEgressRouter = egRouter
+	srv.cfg.VMPasskeysRouter = pkRouter
 	srv.cfg.PasskeyHost = passHost
 	srv.cfg.WebAuthnProxy = cdpProxy
 	srv.cfg.ChatProxy = cp
@@ -994,6 +1115,8 @@ func New(cfg Config) (*Server, error) {
 	srv.cfg.VoiceEventRelay = voiceRelay
 	srv.cfg.VoiceMigrationRegistry = voiceMigReg
 	srv.cfg.VoiceMigrationHandler = voiceMigH
+	srv.cfg.TurnRegistry = turnReg
+	srv.cfg.TurnCapabilityHandler = turnCapH
 	return srv, nil
 }
 
@@ -1013,6 +1136,15 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) WSRouter() *ws.UpgradeRouter {
 	return s.wsRouter
+}
+
+func (s *Server) BeginDrain() {
+	s.draining.Store(true)
+}
+
+func (s *Server) Drain(ctx context.Context) int {
+	s.BeginDrain()
+	return s.wsTracker.Drain(ctx, "server shutting down")
 }
 
 func (s *Server) StartBackground(ctx context.Context) {
@@ -1064,13 +1196,14 @@ func (s *Server) StartBackground(ctx context.Context) {
 		}
 		s.mu.Unlock()
 	}
-	if s.getenv("OPENCLAW_DASHBOARD_BRIDGE_ENABLED") == "true" {
-		stopHB, err := openclawcontrol.StartCapabilityHeartbeat(s.getenv, 0, func(err error) {
+	if s.dashboardEnabled {
+		hb, err := openclawcontrol.NewCapabilityHeartbeat(s.getenv, 0, func(err error) {
 			s.logger.Error("OpenClaw Dashboard capability heartbeat failed", map[string]any{"errorType": err.Error()})
 		})
-		if err == nil && stopHB != nil {
+		if err == nil && hb != nil {
 			s.mu.Lock()
-			s.stopFns = append(s.stopFns, stopHB)
+			s.capabilityHB = hb
+			s.stopFns = append(s.stopFns, hb.Stop)
 			s.mu.Unlock()
 		}
 	}
@@ -1176,7 +1309,7 @@ func metricRoute(path string) string {
 	if strings.HasPrefix(path, "/internal/") {
 		mount, _, _ := strings.Cut(strings.TrimPrefix(path, "/internal/"), "/")
 		switch mount {
-		case "workspace", "owner-automations", "projects", "connectors", "computer":
+		case "workspace", "owner-automations", "turn-capability", "projects", "connectors", "computer", "activity-summary", "lifecycle":
 			return "/internal/" + mount
 		}
 		return "unmatched"

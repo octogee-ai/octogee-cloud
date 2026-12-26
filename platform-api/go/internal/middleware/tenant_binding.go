@@ -23,9 +23,50 @@ import (
 const (
 	GatewayBindingMismatchReason = "request names a gatewayId other than the bound gateway"
 	RetiredVMBindingDenialReason = "retired computer bindings may only reach final-checkpoint routes"
+	GatewaySleepingDenialCode    = "gateway_sleeping"
+	GatewaySleepingDenialReason  = "gateway is sleeping"
 	UserIdentityBrokerPath       = "/internal/user-identity/verify"
 	DefaultProjectedAPITokenPath = k8sauth.DefaultProjectedAPITokenPath
+	postWakeFreshReviewWindowMs  = 60_000
 )
+
+type GatewaySleepStateReader interface {
+	GetGatewaySleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
+}
+
+type verifiedSleepStateGatewayCtxKey struct{}
+
+func withVerifiedSleepStateGateway(ctx context.Context, gatewayID string) context.Context {
+	return context.WithValue(ctx, verifiedSleepStateGatewayCtxKey{}, gatewayID)
+}
+
+func hasVerifiedSleepStateGateway(ctx context.Context, gatewayID string) bool {
+	if ctx == nil || gatewayID == "" {
+		return false
+	}
+	v, _ := ctx.Value(verifiedSleepStateGatewayCtxKey{}).(string)
+	return v == gatewayID
+}
+
+func IsGatewaySleepBlocked(state *platformstate.GatewaySleepState) bool {
+	if state == nil {
+		return false
+	}
+	return state.SleepState == platformstate.SleepStateSleeping ||
+		state.SleepState == platformstate.SleepStateSleepingPrep
+}
+
+func requiresFreshTokenReviewForSleepState(state *platformstate.GatewaySleepState, nowMs int64) bool {
+	if state == nil {
+		return false
+	}
+	if state.SleepState == platformstate.SleepStateWaking {
+		return true
+	}
+	return state.SleepState == platformstate.SleepStateAwake &&
+		state.LastWokeAt != nil &&
+		nowMs-*state.LastWokeAt <= postWakeFreshReviewWindowMs
+}
 
 var GatewayCredentialRoutes = map[string]struct{}{
 	"/internal/fleet/blob/materialization/read-url":          {},
@@ -61,6 +102,8 @@ var InternalSelfAuthenticatedRoutes = map[string]struct{}{
 	"/internal/mattermost/commands/control-ui": {},
 	"/internal/model-keys/issue":               {},
 	"/internal/model-keys/revoke":              {},
+	"/internal/sleep/verify-edge-ticket":       {},
+	"/internal/sleep/mattermost-webhook":       {},
 }
 
 var SelfScopedInternalBrokerRoutes = map[string]struct{}{
@@ -135,6 +178,24 @@ var FinalHomeCheckpointRoutes = map[string]struct{}{
 var OwnGitKeyReleaseRoutes = map[string]struct{}{
 	"/internal/fleet/git-key/release":  {},
 	"/internal/gitea/release-user-key": {},
+}
+
+// QuiescingSharedGatewayRoutes lists the exact non-self-scoped migration-handoff,
+// flush-source, and rollback routes a quiescing source shared gateway must reach
+// before cutover completes. All other tenant-bound routes require a serving assignment.
+var QuiescingSharedGatewayRoutes = map[string]struct{}{
+	"/internal/gitea/http-token":                {},
+	"/internal/gitea/ensure-org":                {},
+	"/internal/gitea/ensure-project-coach-repo": {},
+	"/internal/gitea/ensure-system-config-repo": {},
+	"/internal/gitea/repo-exists":               {},
+	"/internal/gitea/release-user-key":          {},
+	"/internal/fleet/git-key/release":           {},
+	"/internal/fleet/blob/upload-url":           {},
+	"/internal/fleet/blob/manifest/write-url":   {},
+	"/internal/fleet/blob/manifest/read-url":    {},
+	"/internal/fleet/blob/project/upload-url":   {},
+	"/internal/fleet/prestop-flush":             {},
 }
 
 var CorePlatformOnlyRoutes = map[string]struct{}{
@@ -234,12 +295,32 @@ func StartTenantBindingSelfCheck(ctx context.Context, state *TenantBindingHealth
 	}()
 }
 
+type boundTenantNamespaceCtxKey struct{}
+
+func withBoundTenantNamespace(ctx context.Context, ns string) context.Context {
+	if ns == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, boundTenantNamespaceCtxKey{}, ns)
+}
+
+func boundTenantNamespaceFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	ns, _ := ctx.Value(boundTenantNamespaceCtxKey{}).(string)
+	return ns
+}
+
 type TenantBindingMiddlewareOptions struct {
-	Reviewer  Reviewer
-	Store     TenantStateReader
-	Namespace string
-	Metrics   *server.Metrics
-	Logger    *servicelogger.Logger
+	Reviewer         Reviewer
+	Store            TenantStateReader
+	SleepState       GatewaySleepStateReader
+	Namespace        string
+	GatewayNamespace string
+	Metrics          *server.Metrics
+	Logger           *servicelogger.Logger
+	Now              func() time.Time
 }
 
 func boundTenantForReview(tenant BoundTenant, review ExtendedReviewResult) BoundTenant {
@@ -257,12 +338,24 @@ func boundTenantForReview(tenant BoundTenant, review ExtendedReviewResult) Bound
 }
 
 func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.Handler) http.Handler {
-	namespace := opts.Namespace
+	namespace := strings.TrimSpace(opts.Namespace)
+	gatewayNamespace := strings.TrimSpace(opts.GatewayNamespace)
 	if namespace == "" {
-		namespace = os.Getenv("K8S_NAMESPACE")
+		namespace = strings.TrimSpace(os.Getenv("K8S_NAMESPACE"))
 		if namespace == "" {
 			namespace = "octogee"
 		}
+	}
+	if gatewayNamespace == "" {
+		gatewayNamespace = strings.TrimSpace(os.Getenv("GATEWAY_NAMESPACE"))
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	sleepReader := opts.SleepState
+	if sleepReader == nil && opts.Store != nil {
+		sleepReader, _ = opts.Store.(GatewaySleepStateReader)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimSpace(r.Header.Get(k8sauth.K8sSATokenHeader))
@@ -306,7 +399,7 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 			next.ServeHTTP(w, r)
 			return
 		}
-		mapped, err := MapReviewToTenant(r.Context(), opts.Store, review, namespace)
+		mapped, err := MapReviewToTenantWithGatewayNamespace(r.Context(), opts.Store, review, namespace, gatewayNamespace)
 		if err != nil {
 			opts.Metrics.ObserveTenantBindingAttempt("reviewer_error", "none")
 			if opts.Logger != nil {
@@ -315,7 +408,46 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 			next.ServeHTTP(w, r)
 			return
 		}
-		if mapped.Attached && mapped.Retiring {
+		needFresh := mapped.Attached && mapped.Retiring
+		var sleepVerifiedGateway string
+		if mapped.Attached && mapped.Tenant.Kind == "gateway" && sleepReader != nil {
+			sleepState, serr := sleepReader.GetGatewaySleepState(r.Context(), mapped.Tenant.GatewayID)
+			if serr != nil {
+				opts.Metrics.ObserveTenantBindingAttempt("sleep_state_error", "gateway")
+				if opts.Logger != nil {
+					opts.Logger.WarnContext(r.Context(), "[tenant-binding] gateway sleep state lookup failed", servicelogger.Fields{
+						"route":     r.URL.Path,
+						"gatewayId": mapped.Tenant.GatewayID,
+						"error":     serr.Error(),
+					})
+				}
+				server.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{
+					"error": "gateway sleep state unavailable",
+					"code":  GatewaySleepingDenialCode,
+				})
+				return
+			}
+			if IsGatewaySleepBlocked(sleepState) {
+				opts.Metrics.ObserveTenantBindingAttempt(GatewaySleepingDenialCode, "gateway")
+				if opts.Logger != nil {
+					opts.Logger.WarnContext(r.Context(), "[tenant-binding] rejected request from sleeping gateway", servicelogger.Fields{
+						"route":      r.URL.Path,
+						"gatewayId":  mapped.Tenant.GatewayID,
+						"sleepState": sleepState.SleepState,
+					})
+				}
+				server.WriteJSON(w, http.StatusForbidden, map[string]any{
+					"error": GatewaySleepingDenialReason,
+					"code":  GatewaySleepingDenialCode,
+				})
+				return
+			}
+			if requiresFreshTokenReviewForSleepState(sleepState, nowFn().UnixMilli()) {
+				needFresh = true
+			}
+			sleepVerifiedGateway = mapped.Tenant.GatewayID
+		}
+		if needFresh {
 			fresh, err := opts.Reviewer(r.Context(), token, ReviewOptions{Fresh: true})
 			if err != nil {
 				opts.Metrics.ObserveTenantBindingAttempt("reviewer_error", "none")
@@ -331,7 +463,14 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 		opts.Metrics.ObserveTenantBindingAttempt(string(mapped.Result), mapped.Tenant.Kind)
 		if mapped.Attached {
 			bound := boundTenantForReview(mapped.Tenant, review)
-			r = r.WithContext(WithBoundTenant(r.Context(), bound))
+			ctx := WithBoundTenant(r.Context(), bound)
+			if review.Namespace != "" {
+				ctx = withBoundTenantNamespace(ctx, review.Namespace)
+			}
+			if sleepVerifiedGateway != "" {
+				ctx = withVerifiedSleepStateGateway(ctx, sleepVerifiedGateway)
+			}
+			r = r.WithContext(ctx)
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -371,6 +510,7 @@ type TenantEnforcementStore interface {
 	FindUserBySlug(ctx context.Context, slug string) (*platformstate.PlatformUserRecord, error)
 	ListUsersByGateway(ctx context.Context, gatewayID string) ([]platformstate.PlatformUserRecord, error)
 	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
+	GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error)
 	HasRunningInboundMigration(ctx context.Context, uid, gatewayID string) (bool, error)
 	ReadHeldBuilderGitAccess(ctx context.Context, bound BoundTenant, slug, operation string) (string, error)
 	RecordAccessDenial(ctx context.Context, at int64, gatewayID string, uid *string, reason string, detail map[string]any) error
@@ -380,6 +520,7 @@ type FlowGatewayReader func(ctx context.Context, flowID string) (string, error)
 
 type TenantEnforcementOptions struct {
 	Store           TenantEnforcementStore
+	SleepState      GatewaySleepStateReader
 	ReadFlowGateway FlowGatewayReader
 	ProductRoutes   ProductTenantRoutes
 	EnforceWhen     func(r *http.Request) bool
@@ -551,15 +692,43 @@ func requestedSlugs(r *http.Request, body map[string]any) []string {
 	return out
 }
 
-func uidBelongsToGateway(ctx context.Context, store TenantEnforcementStore, uid, gatewayID string) (bool, error) {
+func allowsQuiescingSharedAssignment(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	_, ok := QuiescingSharedGatewayRoutes[NormalizeTenantPolicyPath(r.URL.Path)]
+	return ok
+}
+
+func sharedGatewayAssignmentAllowed(ctx context.Context, store TenantEnforcementStore, bound BoundTenant, uid string, r *http.Request) (bool, error) {
+	if bound.OwnerUID != "" || store == nil {
+		return true, nil
+	}
+	assignment, err := store.GetAssignment(ctx, bound.GatewayID, uid)
+	if err != nil {
+		return false, err
+	}
+	if assignment == nil {
+		return true, nil
+	}
+	if assignment.State == "serving" {
+		return true, nil
+	}
+	if assignment.State == "quiescing" && allowsQuiescingSharedAssignment(r) {
+		return true, nil
+	}
+	return false, nil
+}
+
+func uidBelongsToGateway(ctx context.Context, store TenantEnforcementStore, uid string, bound BoundTenant, r *http.Request) (bool, error) {
 	u, err := store.GetUser(ctx, uid)
 	if err != nil {
 		return false, err
 	}
-	if u != nil && u.Gateway != nil && u.Gateway.GatewayID == gatewayID {
-		return true, nil
+	if u != nil && u.Gateway != nil && u.Gateway.GatewayID == bound.GatewayID {
+		return sharedGatewayAssignmentAllowed(ctx, store, bound, uid, r)
 	}
-	root, err := store.GetGatewayRoot(ctx, gatewayID)
+	root, err := store.GetGatewayRoot(ctx, bound.GatewayID)
 	if err != nil {
 		return false, err
 	}
@@ -611,7 +780,13 @@ func slugAllowedForRequest(ctx context.Context, store TenantEnforcementStore, sl
 	}
 	for _, u := range assigned {
 		if u.Slug != nil && *u.Slug == slug {
-			return true, nil
+			ok, err := sharedGatewayAssignmentAllowed(ctx, store, bound, u.UID, r)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				return true, nil
+			}
 		}
 	}
 	if bound.PodName != "" && isOwnRelease {
@@ -674,6 +849,10 @@ func NewTenantRouter(policy TenantEnforcementOptions, upstream InternalUpstreamP
 }
 
 func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Handler) http.Handler {
+	sleepReader := opts.SleepState
+	if sleepReader == nil && opts.Store != nil {
+		sleepReader, _ = opts.Store.(GatewaySleepStateReader)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bound, hasBound := BoundTenantFromContext(r.Context())
 		enforce := ShouldEnforceTenantBinding(r, opts.ProductRoutes.TenantBoundAPIRoutes)
@@ -762,6 +941,52 @@ func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Han
 			return
 		}
 
+		if sleepReader != nil && !hasVerifiedSleepStateGateway(r.Context(), bound.GatewayID) {
+			sleepState, serr := sleepReader.GetGatewaySleepState(r.Context(), bound.GatewayID)
+			if serr != nil {
+				record.Decision = "denied"
+				record.Reason = "sleep_state_unavailable"
+				server.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{
+					"error": "gateway sleep state unavailable",
+					"code":  GatewaySleepingDenialCode,
+				})
+				record.ResponseCompleted = true
+				return
+			}
+			if IsGatewaySleepBlocked(sleepState) {
+				record.Decision = "denied"
+				record.Reason = GatewaySleepingDenialCode
+				denial := TenantDenial{
+					Method:  r.Method,
+					Path:    r.URL.Path,
+					Reason:  GatewaySleepingDenialCode,
+					Cause:   "policy",
+					Tenant:  bound,
+					AgentID: agentID,
+				}
+				if opts.OnDenied != nil {
+					opts.OnDenied(r.Context(), denial)
+				} else if opts.Store != nil {
+					var uidPtr *string
+					if bound.OwnerUID != "" {
+						uidPtr = &bound.OwnerUID
+					}
+					_ = opts.Store.RecordAccessDenial(r.Context(), time.Now().UnixMilli(), bound.GatewayID, uidPtr, GatewaySleepingDenialCode, map[string]any{
+						"method":     r.Method,
+						"path":       r.URL.Path,
+						"cause":      denial.Cause,
+						"sleepState": sleepState.SleepState,
+					})
+				}
+				server.WriteJSON(w, http.StatusForbidden, map[string]any{
+					"error": GatewaySleepingDenialReason,
+					"code":  GatewaySleepingDenialCode,
+				})
+				record.ResponseCompleted = true
+				return
+			}
+		}
+
 		gwIDs := requestedGatewayIDs(r, body)
 		for _, id := range gwIDs {
 			if id != bound.GatewayID {
@@ -793,7 +1018,7 @@ func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Han
 			return
 		}
 		for _, uid := range uids {
-			ok, err := uidBelongsToGateway(r.Context(), opts.Store, uid, bound.GatewayID)
+			ok, err := uidBelongsToGateway(r.Context(), opts.Store, uid, bound, r)
 			if err != nil {
 				deny("authorization check failed: " + err.Error())
 				return
@@ -841,13 +1066,14 @@ func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Han
 }
 
 type GatewayCredentialAuthOptions struct {
-	Reviewer    Reviewer
-	Store       TenantStateReader
-	MapIdentity func(ctx context.Context, review ExtendedReviewResult) (*BoundTenant, error)
-	TokenHeader string
-	Audience    string
-	Namespace   string
-	Logger      *servicelogger.Logger
+	Reviewer         Reviewer
+	Store            TenantStateReader
+	MapIdentity      func(ctx context.Context, review ExtendedReviewResult) (*BoundTenant, error)
+	TokenHeader      string
+	Audience         string
+	Namespace        string
+	GatewayNamespace string
+	Logger           *servicelogger.Logger
 }
 
 func exactPodMatch(bound BoundTenant, review ExtendedReviewResult) bool {
@@ -861,12 +1087,16 @@ func exactPodMatch(bound BoundTenant, review ExtendedReviewResult) bool {
 }
 
 func NewGatewayCredentialAuthMiddleware(opts GatewayCredentialAuthOptions, next http.Handler) http.Handler {
-	namespace := opts.Namespace
+	namespace := strings.TrimSpace(opts.Namespace)
+	gatewayNamespace := strings.TrimSpace(opts.GatewayNamespace)
 	if namespace == "" {
-		namespace = os.Getenv("K8S_NAMESPACE")
+		namespace = strings.TrimSpace(os.Getenv("K8S_NAMESPACE"))
 		if namespace == "" {
 			namespace = "octogee"
 		}
+	}
+	if gatewayNamespace == "" {
+		gatewayNamespace = strings.TrimSpace(os.Getenv("GATEWAY_NAMESPACE"))
 	}
 	tokenHeader := opts.TokenHeader
 	if tokenHeader == "" {
@@ -879,7 +1109,7 @@ func NewGatewayCredentialAuthMiddleware(opts GatewayCredentialAuthOptions, next 
 	mapIdentity := opts.MapIdentity
 	if mapIdentity == nil {
 		mapIdentity = func(ctx context.Context, review ExtendedReviewResult) (*BoundTenant, error) {
-			mapped, err := MapReviewToTenant(ctx, opts.Store, review, namespace)
+			mapped, err := MapReviewToTenantWithGatewayNamespace(ctx, opts.Store, review, namespace, gatewayNamespace)
 			if err != nil || !mapped.Attached {
 				return nil, err
 			}
@@ -903,7 +1133,11 @@ func NewGatewayCredentialAuthMiddleware(opts GatewayCredentialAuthOptions, next 
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		if !review.Authenticated || !slices.Contains(review.Audiences, audience) || review.Namespace != namespace || !exactPodMatch(bound, review) {
+		allowedNS := review.Namespace == namespace || (gatewayNamespace != "" && review.Namespace == gatewayNamespace)
+		if boundNS := boundTenantNamespaceFromContext(r.Context()); boundNS != "" && review.Namespace != boundNS {
+			allowedNS = false
+		}
+		if !review.Authenticated || !slices.Contains(review.Audiences, audience) || !allowedNS || !exactPodMatch(bound, review) {
 			if opts.Logger != nil {
 				reason := review.rejection
 				if review.Authenticated {
@@ -940,6 +1174,13 @@ func (a *PlatformStateTenantAdapter) GetFleetRegistry(ctx context.Context, gatew
 	return a.Store.FleetRegistry.Get(ctx, gatewayID)
 }
 
+func (a *PlatformStateTenantAdapter) GetGatewaySleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
+	if a == nil || a.Store == nil || a.Store.SleepState == nil {
+		return nil, nil
+	}
+	return a.Store.SleepState.Get(ctx, gatewayID)
+}
+
 func (a *PlatformStateTenantAdapter) FindVMRuntimeByInstanceID(ctx context.Context, instanceID string) (string, map[string]any, error) {
 	// A builder's computer record can outlive its VM assignment. Only the
 	// current indexed fleet record is authoritative for this instance ID.
@@ -968,6 +1209,10 @@ func (a *PlatformStateTenantAdapter) FindUserBySlug(ctx context.Context, slug st
 
 func (a *PlatformStateTenantAdapter) ListUsersByGateway(ctx context.Context, gatewayID string) ([]platformstate.PlatformUserRecord, error) {
 	return a.Store.Users.ListByGateway(ctx, gatewayID, platformstate.IsolatedGatewayFilter{})
+}
+
+func (a *PlatformStateTenantAdapter) GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error) {
+	return a.Store.Gateways.GetAssignment(ctx, gatewayID, uid)
 }
 
 func (a *PlatformStateTenantAdapter) HasRunningInboundMigration(ctx context.Context, uid, gatewayID string) (bool, error) {

@@ -49,6 +49,13 @@ rules:
   - apiGroups: ["autoscaling"]
     resources: ["horizontalpodautoscalers"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # GKE Pod Snapshots (podsnapshot.gke.io/v1): GKEPodSnapshotDriver performs
+  # CRUD on PodSnapshotManualTriggers and PodSnapshots for isolated gateway
+  # sleep/wake, and `helm upgrade` patches the umbrella-managed
+  # PodSnapshotPolicies and PodSnapshotStorageConfigs on every revision.
+  - apiGroups: ["podsnapshot.gke.io"]
+    resources: ["podsnapshotmanualtriggers", "podsnapshots", "podsnapshotpolicies", "podsnapshotstorageconfigs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   # The controller's own Role + RoleBinding live in the umbrella, so
   # helm patches them on every reconcile. Without CRUD here the upgrade
   # fails when the chart's RBAC template renders even slightly differently

@@ -252,6 +252,25 @@ func (w *activityWriter) deliver(claim fields) (string, bool, error) {
 	}
 	return id, recovered, w.update("commit", nil)
 }
+func (w *activityWriter) hasFinalizedReceipt(proxy *ChatProxy) bool {
+	runID := field(w.ref, "runId")
+	if proxy != nil {
+		if proxy.activityRuns.isFinalized(field(w.ref, "conversationId"), runID) {
+			return true
+		}
+		if proxy.cfg.TurnRegistry != nil && proxy.cfg.TurnRegistry.IsFinalizedRun(field(w.ref, "agentId"), field(w.ref, "turnId"), runID) {
+			return true
+		}
+	}
+	// validateActivity enforces semanticVersion == 1 for finalized events, so
+	// eventKey(w.ref, finalizedItem, 1) is the sole canonical finalized receipt key.
+	receipt, err := w.read(eventKey(w.ref, finalizedItem, 1))
+	if err != nil {
+		return true
+	}
+	return receipt != nil && receipt["state"] == "committed"
+}
+
 func (w *activityWriter) append(proxy *ChatProxy, digest string) (fields, error) {
 	if err := w.bind(&proxy.activityRuns); err != nil {
 		return nil, err
@@ -275,11 +294,20 @@ func (w *activityWriter) append(proxy *ChatProxy, digest string) (fields, error)
 	if id != "" {
 		ids = append(ids, id)
 	}
-	if w.envelope["type"] == started {
+	switch w.envelope["type"] {
+	case started:
 		w.root = id
-	}
-	if w.envelope["type"] == finalized {
+		if proxy.cfg.TurnRegistry != nil && !duplicate && !w.hasFinalizedReceipt(proxy) {
+			w.recordAttestedTurn(proxy.cfg.TurnRegistry)
+		}
+	case finalized:
+		proxy.activityRuns.markFinalized(field(w.ref, "conversationId"), field(w.ref, "runId"))
 		proxy.activityRuns.release(field(w.ref, "runId"), w.activityBinding)
+		w.removeAttestedTurn(proxy.cfg.TurnRegistry)
+	default:
+		if proxy.cfg.TurnRegistry != nil && !duplicate && !w.hasFinalizedReceipt(proxy) {
+			w.touchAttestedTurn(proxy.cfg.TurnRegistry)
+		}
 	}
 	return fields{"outcome": outcome, "postIds": ids, "activityRootPostId": w.root}, nil
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/sleepwake"
 )
 
 const (
@@ -33,6 +34,9 @@ var (
 	mmRouteUser    = `[a-z0-9._-]+`
 	mmRouteAction  = `[A-Za-z0-9._-]+`
 	mmRouteEmoji   = `[A-Za-z0-9_+-]+`
+
+	mmPostPatchPathRe  = regexp.MustCompile(`^/api/v4/posts/` + mmRouteID + `/patch$`)
+	mmPostActionPathRe = regexp.MustCompile(`^/api/v4/posts/` + mmRouteID + `/actions/` + mmRouteAction + `$`)
 
 	allowedMMRestRoutes = []struct {
 		methods map[string]bool
@@ -130,6 +134,25 @@ func (c *MMCredsCache) Get(uid string) (string, string, bool) {
 	return e.token, e.userID, true
 }
 
+func (c *MMCredsCache) LookupByToken(token string) (string, string, bool) {
+	if c == nil || token == "" {
+		return "", "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	for uid, e := range c.entries {
+		if !e.expiresAt.After(now) {
+			delete(c.entries, uid)
+			continue
+		}
+		if e.token == token {
+			return uid, e.userID, true
+		}
+	}
+	return "", "", false
+}
+
 func (c *MMCredsCache) Set(uid, token, userID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -177,17 +200,27 @@ func IsAllowedMMRestRequest(method, rawURL string) bool {
 	return false
 }
 
+type MattermostSleepWakeStore interface {
+	FindWorkspaceChannelByMattermostID(ctx context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error)
+	FindUserByMattermostUserID(ctx context.Context, mmUserID string) (*platformstate.PlatformUserRecord, error)
+	GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error)
+	GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
+	GetGatewaySleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
+}
+
 type MattermostProxyDeps struct {
-	ActivityScope func(context.Context, string, string, string) (map[string]any, error)
-	Store         MattermostProxyStore
-	VerifyToken   middleware.TokenVerifier
-	MMInternalURL string
-	APIPublicURL  string
-	HTTPClient    *http.Client
-	CredsCache    *MMCredsCache
-	MintLimiter   *middleware.RateLimiter
-	Logger        *servicelogger.Logger
-	OnPostCreated func(status int, body []byte)
+	ActivityScope  func(context.Context, string, string, string) (map[string]any, error)
+	Store          MattermostProxyStore
+	SleepWakeStore MattermostSleepWakeStore
+	SleepWaker     sleepwake.Waker
+	VerifyToken    middleware.TokenVerifier
+	MMInternalURL  string
+	APIPublicURL   string
+	HTTPClient     *http.Client
+	CredsCache     *MMCredsCache
+	MintLimiter    *middleware.RateLimiter
+	Logger         *servicelogger.Logger
+	OnPostCreated  func(status int, body []byte)
 }
 
 func NewMattermostMintHandler(deps MattermostProxyDeps) http.Handler {
@@ -265,6 +298,125 @@ func NewMattermostMintHandler(deps MattermostProxyDeps) http.Handler {
 	return mux
 }
 
+func mattermostSpeculativeWakeReason(method, reqPath string) string {
+	switch strings.ToUpper(method) {
+	case http.MethodPost:
+		if reqPath == "/api/v4/posts" || reqPath == "/api/v4/reactions" {
+			return sleepwake.ReasonMattermostPost
+		}
+		if mmPostActionPathRe.MatchString(reqPath) {
+			return sleepwake.ReasonMattermostCallback
+		}
+	case http.MethodPut:
+		if mmPostPatchPathRe.MatchString(reqPath) {
+			return sleepwake.ReasonMattermostPost
+		}
+	}
+	return ""
+}
+
+func extractMattermostTokenFromRequest(r *http.Request) string {
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		if parts := strings.SplitN(auth, " ", 2); len(parts) == 2 && strings.EqualFold(parts[0], "bearer") {
+			if tok := strings.TrimSpace(parts[1]); tok != "" {
+				return tok
+			}
+		}
+	}
+	if cookie, err := r.Cookie("MMAUTHTOKEN"); err == nil {
+		return strings.TrimSpace(cookie.Value)
+	}
+	return ""
+}
+
+func extractMattermostWakeHints(body []byte) (channelID, mmUserID string) {
+	if len(body) == 0 {
+		return "", ""
+	}
+	var payload struct {
+		ChannelID string `json:"channel_id"`
+		UserID    string `json:"user_id"`
+		Update    *struct {
+			ChannelID string `json:"channel_id"`
+			UserID    string `json:"user_id"`
+		} `json:"update"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return "", ""
+	}
+	channelID = strings.TrimSpace(payload.ChannelID)
+	mmUserID = strings.TrimSpace(payload.UserID)
+	if payload.Update != nil {
+		if channelID == "" {
+			channelID = strings.TrimSpace(payload.Update.ChannelID)
+		}
+		if mmUserID == "" {
+			mmUserID = strings.TrimSpace(payload.Update.UserID)
+		}
+	}
+	return channelID, mmUserID
+}
+
+func resolveMattermostGatewayForWake(
+	ctx context.Context,
+	store MattermostSleepWakeStore,
+	credsCache *MMCredsCache,
+	channelID, mmUserID, mmToken string,
+) string {
+	if store == nil {
+		return ""
+	}
+	if channelID != "" {
+		if ch, err := store.FindWorkspaceChannelByMattermostID(ctx, channelID); err == nil && ch != nil && ch.Scope.WorkspaceSlug != "" {
+			if ws, err := store.GetWorkspace(ctx, ch.Scope.WorkspaceSlug); err == nil && ws != nil && ws.OwnerUID != "" {
+				if owner, err := store.GetUser(ctx, ws.OwnerUID); err == nil && owner != nil && owner.Gateway != nil && owner.Gateway.GatewayID != "" {
+					return owner.Gateway.GatewayID
+				}
+			}
+		}
+	}
+	if mmUserID != "" {
+		if user, err := store.FindUserByMattermostUserID(ctx, mmUserID); err == nil && user != nil && user.Gateway != nil && user.Gateway.GatewayID != "" {
+			return user.Gateway.GatewayID
+		}
+	}
+	if mmToken != "" && credsCache != nil {
+		if uid, _, ok := credsCache.LookupByToken(mmToken); ok && uid != "" {
+			if user, err := store.GetUser(ctx, uid); err == nil && user != nil && user.Gateway != nil && user.Gateway.GatewayID != "" {
+				return user.Gateway.GatewayID
+			}
+		}
+	}
+	return ""
+}
+
+func wakeGatewayIfSleeping(
+	ctx context.Context,
+	waker sleepwake.Waker,
+	getSleepState func(context.Context, string) (*platformstate.GatewaySleepState, error),
+	gatewayID, reason string,
+	logger *servicelogger.Logger,
+) {
+	if waker == nil || gatewayID == "" || reason == "" {
+		return
+	}
+	if getSleepState != nil {
+		state, err := getSleepState(ctx, gatewayID)
+		if err != nil {
+			if logger != nil {
+				logger.Warn("[sleepwake] sleep state lookup failed; firing best-effort async wake", servicelogger.Fields{
+					"gatewayId": gatewayID,
+					"reason":    reason,
+					"error":     err.Error(),
+				})
+			}
+		} else if state == nil || state.SleepState == platformstate.SleepStateAwake {
+			return
+		}
+	}
+	waker.WakeAsync(gatewayID, reason)
+}
+
 func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 	mmInternal := strings.TrimRight(strings.TrimSpace(deps.MMInternalURL), "/")
 	if mmInternal == "" {
@@ -279,6 +431,11 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 			},
 		}
 	}
+	sleepStore := deps.SleepWakeStore
+	if sleepStore == nil && deps.Store != nil {
+		sleepStore, _ = deps.Store.(MattermostSleepWakeStore)
+	}
+	wakeSem := make(chan struct{}, 64)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqPath := r.URL.Path
 		if strings.HasPrefix(reqPath, "/api/mm/") {
@@ -325,9 +482,16 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				upReq.Header.Add(k, v)
 			}
 		}
-		capture := deps.OnPostCreated != nil && r.Method == http.MethodPost && reqPath == "/api/v4/posts"
+		wantsPostObserver := deps.OnPostCreated != nil && r.Method == http.MethodPost && reqPath == "/api/v4/posts"
+		wakeReason := mattermostSpeculativeWakeReason(r.Method, reqPath)
+		wantsWake := deps.SleepWaker != nil && sleepStore != nil && wakeReason != ""
+		capture := wantsPostObserver || wantsWake
 		if capture {
 			upReq.Header.Del("Accept-Encoding")
+		}
+		var mmToken string
+		if wantsWake {
+			mmToken = extractMattermostTokenFromRequest(r)
 		}
 
 		upResp, err := client.Do(upReq)
@@ -373,8 +537,35 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				break
 			}
 		}
-		if !overflow {
-			deps.OnPostCreated(upResp.StatusCode, capBuf.Bytes())
+		captured := capBuf.Bytes()
+		if wantsPostObserver && !overflow {
+			deps.OnPostCreated(upResp.StatusCode, captured)
+		}
+		if wantsWake && upResp.StatusCode >= http.StatusOK && upResp.StatusCode < http.StatusMultipleChoices {
+			var bodyCopy []byte
+			if !overflow && len(captured) > 0 {
+				bodyCopy = append([]byte(nil), captured...)
+			}
+			select {
+			case wakeSem <- struct{}{}:
+				go func() {
+					defer func() { <-wakeSem }()
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					channelID, mmUserID := extractMattermostWakeHints(bodyCopy)
+					gwID := resolveMattermostGatewayForWake(ctx, sleepStore, deps.CredsCache, channelID, mmUserID, mmToken)
+					if gwID == "" {
+						return
+					}
+					wakeGatewayIfSleeping(ctx, deps.SleepWaker, sleepStore.GetGatewaySleepState, gwID, wakeReason, deps.Logger)
+				}()
+			default:
+				if deps.Logger != nil {
+					deps.Logger.Warn("[mm-proxy] speculative wake concurrency limit reached", servicelogger.Fields{
+						"path": reqPath,
+					})
+				}
+			}
 		}
 	})
 }

@@ -1,0 +1,19 @@
+{{- $replicas := 2 -}}
+{{- if and (hasKey .Values "replicaCount") (ne .Values.replicaCount nil) (ne (.Values.replicaCount | toString) "") -}}
+{{- $replicas = int .Values.replicaCount -}}
+{{- end -}}
+{{- if gt $replicas 1 }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: glm-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: glm-controller
+spec:
+  minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app: glm-controller
+{{- end }}

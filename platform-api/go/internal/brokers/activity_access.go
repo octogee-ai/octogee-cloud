@@ -39,7 +39,10 @@ func (d OpenClawRuntimeDeps) mmCall(ctx context.Context, token, path string, pos
 	if post != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := d.MMHTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -177,7 +180,17 @@ func (d OpenClawRuntimeDeps) role(ctx context.Context, l *chatLane, uid, mmID st
 		if l.project.OwnerUID == uid {
 			return "owner", nil
 		}
-		rows, err := d.DB.Workspaces.ListProjectMembers(ctx, l.slug, l.pid, uid)
+		var rows []platformstate.WorkspaceProjectMember
+		var err error
+		if lister, ok := d.Store.(interface {
+			ListProjectMembers(context.Context, string, string, string) ([]platformstate.WorkspaceProjectMember, error)
+		}); ok {
+			rows, err = lister.ListProjectMembers(ctx, l.slug, l.pid, uid)
+		} else if d.DB != nil {
+			rows, err = d.DB.Workspaces.ListProjectMembers(ctx, l.slug, l.pid, uid)
+		} else {
+			return "", errMissing
+		}
 		if err != nil || len(rows) == 0 {
 			return "", err
 		}
@@ -186,7 +199,17 @@ func (d OpenClawRuntimeDeps) role(ctx context.Context, l *chatLane, uid, mmID st
 	if l.workspace.OwnerUID == uid {
 		return "owner", nil
 	}
-	members, err := d.DB.Workspaces.ListMembers(ctx, l.slug)
+	var members []platformstate.WorkspaceMember
+	var err error
+	if lister, ok := d.Store.(interface {
+		ListWorkspaceMembers(context.Context, string) ([]platformstate.WorkspaceMember, error)
+	}); ok {
+		members, err = lister.ListWorkspaceMembers(ctx, l.slug)
+	} else if d.DB != nil {
+		members, err = d.DB.Workspaces.ListMembers(ctx, l.slug)
+	} else {
+		return "", errMissing
+	}
 	if err != nil {
 		return "", err
 	}
@@ -269,6 +292,22 @@ func (d OpenClawRuntimeDeps) accessRoute(w http.ResponseWriter, r *http.Request,
 	if access == nil || access.scope["gatewayId"] != bound.GatewayID {
 		server.WriteError(w, 403, "forbidden")
 		return
+	}
+	if bound.OwnerUID == "" {
+		owner, oerr := d.Store.GetUser(ctx, strField(access.scope, "ownerUid"))
+		if oerr != nil {
+			server.WriteError(w, 503, "conversation_unavailable")
+			return
+		}
+		allowed, aerr := sharedAssignmentCheck(ctx, d.Store, bound, owner)
+		if aerr != nil {
+			server.WriteError(w, 503, "conversation_unavailable")
+			return
+		}
+		if !allowed {
+			server.WriteError(w, 403, "forbidden")
+			return
+		}
 	}
 	scope := access.scope
 	w.Header().Set("Cache-Control", "no-store")

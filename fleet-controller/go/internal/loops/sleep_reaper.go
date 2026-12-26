@@ -1,0 +1,691 @@
+package loops
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
+)
+
+const (
+	DefaultIdleSleepMs                 = int64(15 * 60_000)
+	DefaultSleepPrepLeaseMs            = int64(90_000)
+	DefaultMaxConsecutiveBusyDeferrals = 6
+	DefaultSleepReaperQueryLimit       = 100
+	DefaultMaxConcurrentScheduledWakes = 4
+	DefaultMaxScheduledWakeJitter      = 2 * time.Second
+)
+
+// SleepCandidate holds the authoritative control-plane state for an awake
+// isolated Builder being evaluated for idle sleep.
+type SleepCandidate struct {
+	Root            platformstate.GatewayRoot
+	SleepState      platformstate.GatewaySleepState
+	Owner           *platformstate.PlatformUserRecord
+	Release         *platformstate.GatewayRelease
+	HasCompetingOps bool
+}
+
+// SleepReaperStore abstracts the platform state queries and fenced transitions
+// used by SleepReaper so it works directly with *platformstate.Store and can be
+// exercised deterministically in unit tests.
+type SleepReaperStore interface {
+	ListIdleSleepCandidates(ctx context.Context, nowMs, idleSleepMs int64) ([]SleepCandidate, error)
+	ResolveNextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error)
+	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
+	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
+	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
+	AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error
+	ListExpiredTransitions(ctx context.Context, nowMs int64, limit int) ([]platformstate.GatewaySleepState, error)
+	ListDueScheduledWakes(ctx context.Context, nowMs int64, limit int) ([]platformstate.GatewaySleepState, error)
+}
+
+// PlatformSleepReaperStore adapts *platformstate.Store to SleepReaperStore.
+type PlatformSleepReaperStore struct {
+	Store *platformstate.Store
+}
+
+func (s *PlatformSleepReaperStore) ListIdleSleepCandidates(ctx context.Context, nowMs, idleSleepMs int64) ([]SleepCandidate, error) {
+	if s == nil || s.Store == nil || s.Store.SleepState == nil {
+		return nil, errors.New("sleep reaper requires platform state store")
+	}
+	var out []SleepCandidate
+	err := s.Store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "sleep-reaper.list-candidates"}, func(tx *platformstate.Store) error {
+		sleepRows, err := tx.SleepState.List(ctx)
+		if err != nil {
+			return err
+		}
+		if len(sleepRows) == 0 {
+			return nil
+		}
+		roots, err := tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{GatewayClass: "isolated"})
+		if err != nil {
+			return err
+		}
+		rootByID := make(map[string]platformstate.GatewayRoot, len(roots))
+		for _, r := range roots {
+			rootByID[r.GatewayID] = r
+		}
+		activeOps, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+		if err != nil {
+			return err
+		}
+		busyGw := map[string]bool{}
+		busyOwner := map[string]bool{}
+		for _, op := range activeOps {
+			if op.GatewayID != nil && *op.GatewayID != "" {
+				busyGw[*op.GatewayID] = true
+			}
+			for _, field := range []string{"gatewayId", "fromGatewayId", "toGatewayId", "sourceGatewayId", "targetGatewayId"} {
+				if id, ok := op.Input[field].(string); ok && id != "" {
+					busyGw[id] = true
+				}
+			}
+			if op.InputUID != nil && *op.InputUID != "" {
+				busyOwner[*op.InputUID] = true
+			}
+			for _, field := range []string{"uid", "ownerUid"} {
+				if uid, ok := op.Input[field].(string); ok && uid != "" {
+					busyOwner[uid] = true
+				}
+			}
+		}
+
+		for _, ss := range sleepRows {
+			if ss.SleepState != platformstate.SleepStateAwake {
+				continue
+			}
+			if nowMs-ss.LastActivityAt < idleSleepMs {
+				continue
+			}
+			if ss.LastWokeAt != nil && nowMs-*ss.LastWokeAt < idleSleepMs {
+				continue
+			}
+			root, ok := rootByID[ss.GatewayID]
+			if !ok {
+				continue
+			}
+			if root.GatewayClass != "isolated" || root.DesiredStatus != "running" ||
+				root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
+				root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease {
+				continue
+			}
+			var owner *platformstate.PlatformUserRecord
+			ownerUID := ""
+			if root.OwnerUID != nil && *root.OwnerUID != "" {
+				ownerUID = *root.OwnerUID
+				owner, err = tx.Users.Get(ctx, ownerUID)
+				if err != nil {
+					return err
+				}
+			}
+			rel, err := tx.Gateways.GetRelease(ctx, root.GatewayID, root.DesiredRelease)
+			if err != nil {
+				return err
+			}
+			competing := busyGw[root.GatewayID] || (ownerUID != "" && busyOwner[ownerUID])
+			out = append(out, SleepCandidate{
+				Root:            root,
+				SleepState:      ss,
+				Owner:           owner,
+				Release:         rel,
+				HasCompetingOps: competing,
+			})
+		}
+		return nil
+	})
+	return out, err
+}
+
+// ResolveNextScheduledWakeAt derives the authoritative next scheduled wake
+// timestamp directly from the PostgreSQL schedule ledger (never trusting
+// in-container timestamps from untrusted UID 1000 processes).
+func (s *PlatformSleepReaperStore) ResolveNextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error) {
+	if s == nil || s.Store == nil || s.Store.Pool() == nil {
+		return nil, nil
+	}
+	schema := s.Store.Schema()
+	if schema == "" {
+		schema = platformstate.DefaultSchema
+	}
+	query := fmt.Sprintf(`
+		SELECT MIN((access_grant->>'nextRunAtMs')::bigint)
+		FROM %q.gateway_tickets
+		WHERE gateway_id = $1::text
+		  AND ($2::text = '' OR uid = $2::text)
+		  AND expires_at > $3::bigint
+		  AND access_grant->>'purpose' = 'owner-automation-schedule'
+		  AND (access_grant->>'nextRunAtMs') ~ '^[0-9]+$'
+		  AND (access_grant->>'nextRunAtMs')::bigint > 0`, schema)
+
+	var nextWake *int64
+	err := s.Store.Pool().QueryRow(ctx, query, gatewayID, ownerUID, nowMs).Scan(&nextWake)
+	if err != nil {
+		return nil, err
+	}
+	return nextWake, nil
+}
+
+func (s *PlatformSleepReaperStore) BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {
+	return s.Store.SleepState.BeginSleepPrep(ctx, gatewayID, owner, nowMs, deadlineMs)
+}
+
+func (s *PlatformSleepReaperStore) CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error {
+	return s.Store.SleepState.CommitSleeping(ctx, gatewayID, expectedEpoch, snapRef, payloadHash, release, nextWakeAt, lastSeenPosts, nowMs)
+}
+
+func (s *PlatformSleepReaperStore) AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error {
+	return s.Store.SleepState.AbortSleepPrep(ctx, gatewayID, expectedEpoch, nowMs, reason)
+}
+
+func (s *PlatformSleepReaperStore) AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error {
+	return s.Store.SleepState.AbortWake(ctx, gatewayID, expectedEpoch, nowMs, wakeMode, reason)
+}
+
+func (s *PlatformSleepReaperStore) ListExpiredTransitions(ctx context.Context, nowMs int64, limit int) ([]platformstate.GatewaySleepState, error) {
+	return s.Store.SleepState.ListExpiredTransitions(ctx, nowMs, limit)
+}
+
+func (s *PlatformSleepReaperStore) ListDueScheduledWakes(ctx context.Context, nowMs int64, limit int) ([]platformstate.GatewaySleepState, error) {
+	return s.Store.SleepState.ListDueScheduledWakes(ctx, nowMs, limit)
+}
+
+type SleepReaperDeps struct {
+	Store                       SleepReaperStore
+	Driver                      sleepdriver.SandboxSleepDriver
+	Supervisor                  sleepdriver.SupervisorLifecycleClient
+	WakeGateway                 func(ctx context.Context, gatewayID, reason string) error
+	TryLockGateway              func(gatewayID string) func()
+	Namespace                   string
+	OwnerIdentity               string
+	IdleSleepMs                 int64
+	PrepLeaseMs                 int64
+	MaxConsecutiveBusyDeferrals int
+	QueryLimit                  int
+	MaxConcurrentScheduledWakes int
+	MaxScheduledWakeJitter      time.Duration
+	JitterFn                    func(gatewayID string, maxJitter time.Duration) time.Duration
+	Now                         func() time.Time
+	Logger                      *servicelogger.Logger
+}
+
+type busyDeferralState struct {
+	count          int
+	lastActivityAt int64
+}
+
+type SleepReaper struct {
+	store             SleepReaperStore
+	driver            sleepdriver.SandboxSleepDriver
+	supervisor        sleepdriver.SupervisorLifecycleClient
+	wakeGateway       func(ctx context.Context, gatewayID, reason string) error
+	tryLockGateway    func(gatewayID string) func()
+	namespace         string
+	ownerIdentity     string
+	idleSleepMs       int64
+	prepLeaseMs       int64
+	maxBusyDeferrals  int
+	queryLimit        int
+	maxConcurrentWake int
+	maxJitter         time.Duration
+	jitterFn          func(gatewayID string, maxJitter time.Duration) time.Duration
+	now               func() time.Time
+	logger            *servicelogger.Logger
+
+	mu        sync.Mutex
+	deferrals map[string]busyDeferralState
+}
+
+func NewSleepReaper(deps SleepReaperDeps) *SleepReaper {
+	nowFn := deps.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	ns := deps.Namespace
+	if ns == "" {
+		ns = "default"
+	}
+	owner := deps.OwnerIdentity
+	if owner == "" {
+		owner = "fleet-controller-leader"
+	}
+	idleMs := deps.IdleSleepMs
+	if idleMs <= 0 {
+		idleMs = DefaultIdleSleepMs
+	}
+	prepLeaseMs := deps.PrepLeaseMs
+	if prepLeaseMs <= 0 {
+		prepLeaseMs = DefaultSleepPrepLeaseMs
+	}
+	maxDeferrals := deps.MaxConsecutiveBusyDeferrals
+	if maxDeferrals <= 0 {
+		maxDeferrals = DefaultMaxConsecutiveBusyDeferrals
+	}
+	queryLimit := deps.QueryLimit
+	if queryLimit <= 0 {
+		queryLimit = DefaultSleepReaperQueryLimit
+	}
+	maxWake := deps.MaxConcurrentScheduledWakes
+	if maxWake <= 0 {
+		maxWake = DefaultMaxConcurrentScheduledWakes
+	}
+	maxJitter := deps.MaxScheduledWakeJitter
+	if maxJitter < 0 {
+		maxJitter = 0
+	} else if maxJitter == 0 && deps.JitterFn == nil {
+		maxJitter = DefaultMaxScheduledWakeJitter
+	}
+	jitterFn := deps.JitterFn
+	if jitterFn == nil {
+		jitterFn = deterministicWakeJitter
+	}
+	return &SleepReaper{
+		store:             deps.Store,
+		driver:            deps.Driver,
+		supervisor:        deps.Supervisor,
+		wakeGateway:       deps.WakeGateway,
+		tryLockGateway:    deps.TryLockGateway,
+		namespace:         ns,
+		ownerIdentity:     owner,
+		idleSleepMs:       idleMs,
+		prepLeaseMs:       prepLeaseMs,
+		maxBusyDeferrals:  maxDeferrals,
+		queryLimit:        queryLimit,
+		maxConcurrentWake: maxWake,
+		maxJitter:         maxJitter,
+		jitterFn:          jitterFn,
+		now:               nowFn,
+		logger:            deps.Logger,
+		deferrals:         map[string]busyDeferralState{},
+	}
+}
+
+func deterministicWakeJitter(gatewayID string, maxJitter time.Duration) time.Duration {
+	if maxJitter <= 0 {
+		return 0
+	}
+	sum := sha256.Sum256([]byte(gatewayID))
+	n := binary.BigEndian.Uint64(sum[:8])
+	return time.Duration(n % uint64(maxJitter))
+}
+
+type IdleSleepResult struct {
+	Evaluated int
+	Slept     int
+	Deferred  int
+	Skipped   int
+	Failed    int
+}
+
+func ownerAllowsIdleSleep(root platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord) bool {
+	if owner == nil {
+		return false
+	}
+	if owner.AccountLifecycle != nil && owner.AccountLifecycle.Status != "" && owner.AccountLifecycle.Status != "active" {
+		return false
+	}
+	if owner.Gateway == nil || owner.Gateway.GatewayID != root.GatewayID {
+		return false
+	}
+	if owner.Fences.Migration != nil || owner.Fences.RestoreFence != nil ||
+		owner.Fences.ComputerRecovery != nil || owner.Fences.RuntimeResetPending() {
+		return false
+	}
+	if owner.Home.HomeArchive != nil && owner.Home.HomeArchive["phase"] != "restored" {
+		return false
+	}
+	lease := owner.ActivationLease
+	if lease != nil {
+		status, _ := lease["status"].(string)
+		if status == "provisioning" || status == "activating" || status == "returning" {
+			return false
+		}
+		if lease["returnOperationId"] != nil || lease["returnRequestedAt"] != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// RunIdleSleepTick scans awake isolated Builders past idleSleepMs and freezes
+// eligible gateways. It is strictly a no-op when the configured driver is noop.
+func (r *SleepReaper) RunIdleSleepTick(ctx context.Context) (IdleSleepResult, error) {
+	if sleepdriver.IsNoop(r.driver) {
+		return IdleSleepResult{}, nil
+	}
+	if r.store == nil {
+		return IdleSleepResult{}, errors.New("sleep reaper store unavailable")
+	}
+	nowMs := r.now().UnixMilli()
+	candidates, err := r.store.ListIdleSleepCandidates(ctx, nowMs, r.idleSleepMs)
+	if err != nil {
+		return IdleSleepResult{}, err
+	}
+
+	res := IdleSleepResult{Evaluated: len(candidates)}
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		gwID := cand.Root.GatewayID
+		if cand.HasCompetingOps || !ownerAllowsIdleSleep(cand.Root, cand.Owner) {
+			res.Skipped++
+			continue
+		}
+		var unlock func()
+		if r.tryLockGateway != nil {
+			unlock = r.tryLockGateway(gwID)
+			if unlock == nil {
+				res.Skipped++
+				continue
+			}
+		}
+		outcome := r.sleepOne(ctx, cand, nowMs)
+		if unlock != nil {
+			unlock()
+		}
+		switch outcome {
+		case "slept":
+			res.Slept++
+		case "deferred":
+			res.Deferred++
+		case "skipped":
+			res.Skipped++
+		default:
+			res.Failed++
+		}
+	}
+	return res, nil
+}
+
+func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs int64) string {
+	gwID := cand.Root.GatewayID
+	epoch, err := r.store.BeginSleepPrep(ctx, gwID, r.ownerIdentity, nowMs, nowMs+r.prepLeaseMs)
+	if err != nil {
+		var fence *platformstate.FenceMismatchError
+		if errors.As(err, &fence) {
+			return "skipped"
+		}
+		r.warn("begin sleep prep failed", gwID, err)
+		return "failed"
+	}
+
+	abortPrep := func(reason string) {
+		abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if aErr := r.store.AbortSleepPrep(abortCtx, gwID, epoch, r.now().UnixMilli(), reason); aErr != nil {
+			r.warn("abort sleep prep failed", gwID, aErr)
+		}
+	}
+
+	force := r.shouldForcePrepareSleep(gwID, cand.SleepState.LastActivityAt)
+	payloadHash := ""
+	if cand.Release != nil {
+		payloadHash = cand.Release.PayloadHash
+	}
+	podName, _ := cand.Root.EphemeralWriter["podName"].(string)
+	podUID, _ := cand.Root.EphemeralWriter["podUid"].(string)
+	prevOrigin := ""
+	if cand.SleepState.ActiveEndpointOrigin != nil {
+		prevOrigin = *cand.SleepState.ActiveEndpointOrigin
+	}
+	target := sleepdriver.GatewaySleepTarget{
+		GatewayID:      gwID,
+		Namespace:      r.namespace,
+		PodName:        podName,
+		PodUID:         podUID,
+		Release:        int64(cand.Root.DesiredRelease),
+		PayloadHash:    payloadHash,
+		SleepEpoch:     epoch,
+		WakeMode:       platformstate.WakeModeSnapshot,
+		PreviousOrigin: prevOrigin,
+		LastSeenPosts:  cand.SleepState.LastSeenPosts,
+	}
+
+	var lastSeenPosts map[string]string
+	if r.supervisor != nil {
+		prepResp, err := r.supervisor.PrepareSleep(ctx, target, sleepdriver.PrepareSleepRequest{
+			Epoch:       epoch,
+			GatewayID:   gwID,
+			IdleSinceMs: cand.SleepState.LastActivityAt,
+			Force:       force,
+		})
+		if err != nil {
+			var busyErr *sleepdriver.PrepareSleepBusyError
+			if errors.As(err, &busyErr) {
+				r.recordBusyDeferral(gwID, cand.SleepState.LastActivityAt)
+				abortPrep(busyErr.Error())
+				return "deferred"
+			}
+			abortPrep(fmt.Sprintf("prepare-sleep failed: %s", err.Error()))
+			r.warn("prepare-sleep failed", gwID, err)
+			return "failed"
+		}
+		if !prepResp.Ready {
+			abortPrep("prepare-sleep reported ready=false")
+			return "failed"
+		}
+		lastSeenPosts = prepResp.LastSeenPostByChannel
+		// SECURITY INVARIANT: prepResp.NextScheduledWakeAt from the untrusted
+		// container is intentionally ignored; next_scheduled_wake_at is derived
+		// exclusively from the authoritative PostgreSQL schedule ledger below.
+	}
+
+	snapRef, err := r.driver.Freeze(ctx, target)
+	if err != nil {
+		abortPrep(fmt.Sprintf("freeze failed: %s", err.Error()))
+		if !errors.Is(err, sleepdriver.ErrSleepUnsupported) {
+			r.warn("freeze failed", gwID, err)
+		}
+		return "failed"
+	}
+
+	ownerUID := ""
+	if cand.Root.OwnerUID != nil {
+		ownerUID = *cand.Root.OwnerUID
+	}
+	commitNow := r.now().UnixMilli()
+	nextWakeAt, err := r.store.ResolveNextScheduledWakeAt(ctx, gwID, ownerUID, commitNow)
+	if err != nil {
+		r.warn("resolve schedule ledger next wake failed; defaulting to nil", gwID, err)
+		nextWakeAt = nil
+	}
+
+	snapHash := snapRef.PayloadHash
+	if snapHash == "" {
+		snapHash = payloadHash
+	}
+	snapRelease := snapRef.Release
+	if snapRelease == 0 {
+		snapRelease = int64(cand.Root.DesiredRelease)
+	}
+	if err := r.store.CommitSleeping(ctx, gwID, epoch, snapRef.ID, snapHash, snapRelease, nextWakeAt, lastSeenPosts, commitNow); err != nil {
+		r.warn("commit sleeping failed; deleting orphan snapshot", gwID, err)
+		if snapRef.ID != "" {
+			delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_ = r.driver.DeleteSnapshot(delCtx, target, snapRef)
+			cancel()
+		}
+		return "failed"
+	}
+	r.clearBusyDeferral(gwID)
+	return "slept"
+}
+
+func (r *SleepReaper) shouldForcePrepareSleep(gatewayID string, lastActivityAt int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st, ok := r.deferrals[gatewayID]
+	if !ok {
+		return false
+	}
+	if st.lastActivityAt != lastActivityAt {
+		delete(r.deferrals, gatewayID)
+		return false
+	}
+	return st.count >= r.maxBusyDeferrals
+}
+
+func (r *SleepReaper) recordBusyDeferral(gatewayID string, lastActivityAt int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st := r.deferrals[gatewayID]
+	if st.lastActivityAt != lastActivityAt {
+		st = busyDeferralState{count: 0, lastActivityAt: lastActivityAt}
+	}
+	st.count++
+	r.deferrals[gatewayID] = st
+}
+
+func (r *SleepReaper) clearBusyDeferral(gatewayID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.deferrals, gatewayID)
+}
+
+type ExpiredTransitionResult struct {
+	Scanned    int
+	ReapedPrep int
+	ReapedWake int
+	FenceRaces int
+}
+
+// RunExpiredTransitionReaperTick recovers stuck sleeping_prep and waking rows
+// whose transition_deadline_at <= nowMs. Run on leader startup and periodically.
+func (r *SleepReaper) RunExpiredTransitionReaperTick(ctx context.Context) (ExpiredTransitionResult, error) {
+	if r.store == nil {
+		return ExpiredTransitionResult{}, errors.New("sleep reaper store unavailable")
+	}
+	nowMs := r.now().UnixMilli()
+	expired, err := r.store.ListExpiredTransitions(ctx, nowMs, r.queryLimit)
+	if err != nil {
+		return ExpiredTransitionResult{}, err
+	}
+	res := ExpiredTransitionResult{Scanned: len(expired)}
+	for _, row := range expired {
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		var reapErr error
+		switch row.SleepState {
+		case platformstate.SleepStateSleepingPrep:
+			reapErr = r.store.AbortSleepPrep(ctx, row.GatewayID, row.SleepEpoch, nowMs, "reaped: sleep_prep transition deadline expired")
+			if reapErr == nil {
+				res.ReapedPrep++
+			}
+		case platformstate.SleepStateWaking:
+			wakeMode := platformstate.WakeModeColdBoot
+			if row.WakeMode == platformstate.WakeModeColdUpgrade {
+				wakeMode = platformstate.WakeModeColdUpgrade
+			}
+			reapErr = r.store.AbortWake(ctx, row.GatewayID, row.SleepEpoch, nowMs, wakeMode, "reaped: waking transition deadline expired")
+			if reapErr == nil {
+				res.ReapedWake++
+			}
+		default:
+			continue
+		}
+		if reapErr != nil {
+			var fence *platformstate.FenceMismatchError
+			if errors.As(reapErr, &fence) {
+				res.FenceRaces++
+				continue
+			}
+			return res, reapErr
+		}
+		if r.logger != nil {
+			r.logger.Warn("reaped expired sleep transition", servicelogger.Fields{
+				"gatewayId":  row.GatewayID,
+				"sleepState": row.SleepState,
+				"sleepEpoch": row.SleepEpoch,
+			})
+		}
+	}
+	return res, nil
+}
+
+type ScheduledWakeResult struct {
+	Due       int
+	Succeeded int
+	Failed    int
+}
+
+// RunDueScheduledWakesTick wakes sleeping gateways whose next_scheduled_wake_at
+// is due, using a bounded concurrency semaphore and per-gateway jitter.
+func (r *SleepReaper) RunDueScheduledWakesTick(ctx context.Context) (ScheduledWakeResult, error) {
+	if r.store == nil {
+		return ScheduledWakeResult{}, errors.New("sleep reaper store unavailable")
+	}
+	if r.wakeGateway == nil {
+		return ScheduledWakeResult{}, nil
+	}
+	nowMs := r.now().UnixMilli()
+	due, err := r.store.ListDueScheduledWakes(ctx, nowMs, r.queryLimit)
+	if err != nil {
+		return ScheduledWakeResult{}, err
+	}
+	res := ScheduledWakeResult{Due: len(due)}
+	if len(due) == 0 {
+		return res, nil
+	}
+
+	sem := make(chan struct{}, r.maxConcurrentWake)
+	var wg sync.WaitGroup
+	var resMu sync.Mutex
+
+	for _, row := range due {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break
+		}
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
+		gwID := row.GatewayID
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			if jitter := r.jitterFn(gwID, r.maxJitter); jitter > 0 {
+				timer := time.NewTimer(jitter)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+
+			err := r.wakeGateway(ctx, gwID, "schedule")
+			resMu.Lock()
+			if err != nil {
+				res.Failed++
+				r.warn("scheduled wake failed", gwID, err)
+			} else {
+				res.Succeeded++
+			}
+			resMu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return res, ctx.Err()
+}
+
+func (r *SleepReaper) warn(msg, gatewayID string, err error) {
+	if r.logger != nil {
+		r.logger.Warn(msg, servicelogger.Fields{"gatewayId": gatewayID, "error": err.Error()})
+	}
+}

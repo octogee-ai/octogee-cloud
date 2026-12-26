@@ -470,6 +470,9 @@ func (r *rebuildRun) automaticPreflight(ctx context.Context) error {
 	})
 }
 func (r *rebuildRun) automaticExclusion(ctx context.Context) error {
+	if err := r.bindLegacyDepartures(ctx); err != nil {
+		return err
+	}
 	var excluded []string
 	if r.phase == "excluding" {
 		var err error
@@ -490,7 +493,7 @@ func (r *rebuildRun) automaticExclusion(ctx context.Context) error {
 				return errRebuildOwner
 			}
 			phase, key = "excluded", "sharedSourceExclusionConfirmed"
-		} else if err := r.admitDeparted(ctx, tx, roster); err != nil {
+		} else if err := r.admitExclusion(ctx, tx, roster); err != nil {
 			return err
 		}
 		saved[key] = map[string]any{"podUid": r.sourcePodUID, "excludedAgentIds": roster}

@@ -433,16 +433,42 @@ func gcpVersionNumber(versionName string) int {
 	return n
 }
 
-func (s *GCPSecretManagerStore) destroySupersededVersions(ctx context.Context, secretName string) (int, error) {
-	var listResp struct {
-		Versions []gcpSecretVersionResp `json:"versions"`
+func (s *GCPSecretManagerStore) listAllSecretVersions(ctx context.Context, secretName string) ([]gcpSecretVersionResp, error) {
+	var all []gcpSecretVersionResp
+	seenTokens := make(map[string]bool)
+	pageToken := ""
+	for {
+		path := secretName + "/versions"
+		if pageToken != "" {
+			path += "?pageToken=" + url.QueryEscape(pageToken)
+		}
+		var page struct {
+			Versions      []gcpSecretVersionResp `json:"versions"`
+			NextPageToken string                 `json:"nextPageToken"`
+		}
+		if err := s.doJSON(ctx, http.MethodGet, path, nil, &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page.Versions...)
+		if page.NextPageToken == "" {
+			return all, nil
+		}
+		if seenTokens[page.NextPageToken] {
+			return nil, errors.New("Secret Manager returned duplicate nextPageToken")
+		}
+		seenTokens[page.NextPageToken] = true
+		pageToken = page.NextPageToken
 	}
-	if err := s.doJSON(ctx, http.MethodGet, secretName+"/versions", nil, &listResp); err != nil {
+}
+
+func (s *GCPSecretManagerStore) destroySupersededVersions(ctx context.Context, secretName string) (int, error) {
+	versions, err := s.listAllSecretVersions(ctx, secretName)
+	if err != nil {
 		return 0, err
 	}
 	var newestName string
 	newestNum := -1
-	for _, v := range listResp.Versions {
+	for _, v := range versions {
 		if v.Name == "" || v.State == "DESTROYED" {
 			continue
 		}
@@ -453,7 +479,7 @@ func (s *GCPSecretManagerStore) destroySupersededVersions(ctx context.Context, s
 		}
 	}
 	destroyed := 0
-	for _, v := range listResp.Versions {
+	for _, v := range versions {
 		if v.Name == "" || v.State == "DESTROYED" || v.Name == newestName {
 			continue
 		}
@@ -598,10 +624,7 @@ func (s *GCPSecretManagerStore) ArchiveSecret(ctx context.Context, name string) 
 		return 0, err
 	}
 	secretName := s.fqSecretName(projectID, name)
-	var listResp struct {
-		Versions []gcpSecretVersionResp `json:"versions"`
-	}
-	err = s.doJSON(ctx, http.MethodGet, secretName+"/versions", nil, &listResp)
+	versions, err := s.listAllSecretVersions(ctx, secretName)
 	if err != nil {
 		if isGCPStatus(err, http.StatusNotFound) {
 			return 0, nil
@@ -609,7 +632,7 @@ func (s *GCPSecretManagerStore) ArchiveSecret(ctx context.Context, name string) 
 		return 0, err
 	}
 	disabled := 0
-	for _, v := range listResp.Versions {
+	for _, v := range versions {
 		if v.State == "ENABLED" && v.Name != "" {
 			if err := s.doJSON(ctx, http.MethodPost, v.Name+":disable", map[string]any{}, nil); err != nil {
 				return disabled, err
@@ -635,6 +658,19 @@ func (s *GCPSecretManagerStore) DeleteSecret(ctx context.Context, name string) (
 	return true, nil
 }
 
+type gcpIAMBinding struct {
+	Role      string          `json:"role"`
+	Members   []string        `json:"members"`
+	Condition json.RawMessage `json:"condition,omitempty"`
+}
+
+type gcpIAMPolicy struct {
+	Version      int             `json:"version"`
+	Bindings     []gcpIAMBinding `json:"bindings"`
+	AuditConfigs json.RawMessage `json:"auditConfigs,omitempty"`
+	Etag         string          `json:"etag,omitempty"`
+}
+
 func (s *GCPSecretManagerStore) ProvisionGatewayAuthSecret(ctx context.Context, gatewayID, gatewayServiceAccount string) (string, bool, error) {
 	projectID, err := s.resolveProjectID()
 	if err != nil {
@@ -655,42 +691,50 @@ func (s *GCPSecretManagerStore) ProvisionGatewayAuthSecret(ctx context.Context, 
 		created = false
 	}
 
-	var policy struct {
-		Bindings []struct {
-			Role    string   `json:"role"`
-			Members []string `json:"members"`
-		} `json:"bindings"`
-		Etag string `json:"etag,omitempty"`
-	}
-	if err := s.doJSON(ctx, http.MethodGet, secretName+":getIamPolicy", nil, &policy); err != nil {
-		return "", false, err
-	}
+	const maxIAMAttempts = 5
 	member := "serviceAccount:" + gatewayServiceAccount
-	mutated := false
-	for _, role := range gatewayAuthTokenSecretRoles {
-		idx := -1
-		for i := range policy.Bindings {
-			if policy.Bindings[i].Role == role {
-				idx = i
-				break
+	for attempt := 0; attempt < maxIAMAttempts; attempt++ {
+		var policy gcpIAMPolicy
+		if err := s.doJSON(ctx, http.MethodGet, secretName+":getIamPolicy?options.requestedPolicyVersion=3", nil, &policy); err != nil {
+			return "", false, err
+		}
+		mutated := false
+		for _, role := range gatewayAuthTokenSecretRoles {
+			idx := -1
+			for i := range policy.Bindings {
+				if policy.Bindings[i].Role == role && len(policy.Bindings[i].Condition) == 0 {
+					idx = i
+					break
+				}
+			}
+			if idx == -1 {
+				policy.Bindings = append(policy.Bindings, gcpIAMBinding{
+					Role:    role,
+					Members: []string{member},
+				})
+				mutated = true
+			} else if !slices.Contains(policy.Bindings[idx].Members, member) {
+				policy.Bindings[idx].Members = append(policy.Bindings[idx].Members, member)
+				mutated = true
 			}
 		}
-		if idx == -1 {
-			policy.Bindings = append(policy.Bindings, struct {
-				Role    string   `json:"role"`
-				Members []string `json:"members"`
-			}{Role: role, Members: []string{member}})
-			mutated = true
-		} else if !slices.Contains(policy.Bindings[idx].Members, member) {
-			policy.Bindings[idx].Members = append(policy.Bindings[idx].Members, member)
-			mutated = true
+		if !mutated {
+			return secretName, created, nil
 		}
-	}
-	if mutated {
-		if err := s.doJSON(ctx, http.MethodPost, secretName+":setIamPolicy", map[string]any{
+		policy.Version = 3
+		err := s.doJSON(ctx, http.MethodPost, secretName+":setIamPolicy", map[string]any{
 			"policy": policy,
-		}, nil); err != nil {
+		}, nil)
+		if err == nil {
+			return secretName, created, nil
+		}
+		if (!isGCPStatus(err, http.StatusConflict) && !isGCPStatus(err, http.StatusPreconditionFailed)) || attempt == maxIAMAttempts-1 {
 			return "", false, err
+		}
+		select {
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		case <-time.After(time.Duration(attempt+1) * 10 * time.Millisecond):
 		}
 	}
 	return secretName, created, nil

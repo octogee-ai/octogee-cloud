@@ -7,6 +7,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+	"reflect"
 	"slices"
 )
 
@@ -98,14 +99,57 @@ func (r *rebuildRun) sharedAgents(ctx context.Context, tx *platformstate.Store) 
 	return adminapi.SharedRebuildRoster(r.u, rows)
 }
 
+// bindLegacyDepartures upgrades a move checkpointed before transfers carried a
+// departure fingerprint. Re-export the pinned source scheduler hold for this
+// migration. Never authorize unmount from the journal alone, even on replay.
+func (r *rebuildRun) bindLegacyDepartures(ctx context.Context) error {
+	if r.transfer == nil {
+		return errRebuildOwner
+	}
+	saved, recorded := r.op.SourceRuntimeRecovery["departedAgentIds"]
+	if _, bound := r.transfer.NativeExport["departedAgentIdsHash"]; !recorded || bound {
+		return nil
+	}
+	revision := r.transfer.Revision
+	out, err := r.call(ctx, true, "scheduler", map[string]any{"phase": "export", "retainNonportable": true})
+	if err != nil {
+		return err
+	}
+	snap := nestedMap(out, "snapshot")
+	listed, ok := savedAgentIDs(snap["agentIds"], r.slug)
+	if !ok || snap["operationId"] != r.mig || !reflect.DeepEqual(out["agentIds"], snap["agentIds"]) {
+		return errRebuildOwner
+	}
+	slices.Sort(listed)
+	return r.tx(ctx, func(tx *platformstate.Store) error {
+		if r.transfer.Revision != revision || !reflect.DeepEqual(saved, r.op.SourceRuntimeRecovery["departedAgentIds"]) {
+			return errRebuildOwner
+		}
+		export := r.transfer.NativeExport
+		kept, ok := savedAgentIDs(export["agentIds"], r.slug)
+		if !ok || !reflect.DeepEqual(export["agentIds"], nestedMap(export, "snapshot")["agentIds"]) {
+			return errRebuildOwner
+		}
+		export["departedAgentIdsHash"] = helm.CanonicalFingerprint(saved)
+		expected, err := r.withDeparted(kept)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(expected, listed) {
+			return errRebuildOwner
+		}
+		return tx.ScheduleTransfers.Patch(ctx, r.uid, r.mig, map[string]any{"nativeExport": export}, revision)
+	})
+}
+
 // withDeparted adds the deleted projects' agents saved at the checkpoint.
 func (r *rebuildRun) withDeparted(roster []string) ([]string, error) {
-	saved, recorded := r.op.SourceRuntimeRecovery["departedAgentIds"]
-	var fingerprint any
-	if r.transfer != nil {
-		fingerprint = r.transfer.NativeExport["departedAgentIdsHash"]
+	if r.transfer == nil {
+		return nil, errRebuildOwner
 	}
-	if !recorded && fingerprint == nil {
+	saved, recorded := r.op.SourceRuntimeRecovery["departedAgentIds"]
+	fingerprint, bound := r.transfer.NativeExport["departedAgentIdsHash"]
+	if !recorded && !bound {
 		return roster, nil
 	}
 	departed, ok := savedAgentIDs(saved, r.slug)
@@ -127,25 +171,23 @@ func (r *rebuildRun) withDeparted(roster []string) ([]string, error) {
 	return held, nil
 }
 
-// admitDeparted refuses to start exclusion if a deleted project exists again
-// or the source still holds an agent that the unmount would now omit.
-// Once exclusion starts the move must finish. The source provisions nothing for
-// a quiescing tenant, so it can only hold the deleted project's agent.
-func (r *rebuildRun) admitDeparted(ctx context.Context, tx *platformstate.Store, roster []string) error {
+// admitExclusion refuses to start exclusion if the agents changed since the
+// checkpoint: the source rejects an unmount that omits an agent it still holds,
+// and a deleted project must not exist again. Once exclusion starts the move
+// must finish. The source provisions nothing for a quiescing tenant, so it can
+// only hold the deleted project's agent.
+func (r *rebuildRun) admitExclusion(ctx context.Context, tx *platformstate.Store, roster []string) error {
 	held, err := r.withDeparted(roster)
 	if err != nil {
 		return err
 	}
-	// The transfer snapshot excludes the saved departures. Every agent in
-	// it must still be registered, even if no departures were recorded.
-	// Archived agents may be registered without appearing in the snapshot.
-	exported, ok := savedAgentIDs(nestedMap(r.transfer.NativeExport, "snapshot")["agentIds"], r.slug)
-	if !ok {
-		return errRebuildOwner
+	exported, ok := savedAgentIDs(r.transfer.NativeExport["agentIds"], r.slug)
+	if !ok || !reflect.DeepEqual(r.transfer.NativeExport["agentIds"], nestedMap(r.transfer.NativeExport, "snapshot")["agentIds"]) {
+		return rebuildAck("saved schedule export has an invalid agent list")
 	}
 	for _, id := range exported {
-		if _, present := slices.BinarySearch(roster, id); !present {
-			return fmt.Errorf("%w (checkpoint agent %s is no longer registered)", errRebuildOwner, id)
+		if !slices.Contains(roster, id) {
+			return fmt.Errorf("%w (agent %s was removed after the checkpoint)", errRebuildOwner, id)
 		}
 	}
 	if len(held) == len(roster) {

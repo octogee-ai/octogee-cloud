@@ -15,7 +15,7 @@ var errImportPending = errors.New("Shared import pin lacks a completed handoff")
 // A successful restore leaves a long-lived eviction pin. During a serial
 // drain keep that pin in place, and prove it belongs to a previous owner on
 // this exact recipient. An active transfer never counts as a completed import.
-func (d *deploymentReconciler) checkCompletedImports(ctx context.Context, id, pod string, rows []platformstate.GatewayAssignment, pins []string, incoming, from string) error {
+func (d *deploymentReconciler) checkCompletedImports(ctx context.Context, id, pod string, rows []platformstate.GatewayAssignment, pins []string, finished map[string]string, incoming, from string) error {
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.confirm-completed-shared-imports"}, func(tx *platformstate.Store) error {
 		current, err := tx.Gateways.ListAssignments(ctx, id, 0)
 		if err != nil {
@@ -34,7 +34,7 @@ func (d *deploymentReconciler) checkCompletedImports(ctx context.Context, id, po
 				return errImportPending
 			}
 		}
-		return confirmImportPins(ctx, tx, id, pod, current, pins, from, incoming, nil)
+		return confirmImportPins(ctx, tx, id, pod, current, pins, finished, from, incoming, nil)
 	})
 }
 
@@ -143,7 +143,7 @@ func collectConcurrentPeers(ops []platformstate.OperationRecord, from, to, targe
 // For a Builder move or Shared-to-Shared departure there is no common drain
 // source for existing pins. Each peer must name its own completed operation,
 // including the exact original source and epoch.
-func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod string, current []platformstate.GatewayAssignment, pins []string, from, incoming string, departure *migration.MoveState) error {
+func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod string, current []platformstate.GatewayAssignment, pins []string, finished map[string]string, from, incoming string, departure *migration.MoveState) error {
 	ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"running", "pending"})
 	if err != nil {
 		return err
@@ -216,10 +216,13 @@ func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod str
 		if allowConcurrentTarget {
 			if peer, active := activePeersBySlug[slug]; active {
 				if !ok {
-					if peer.Input["durableRebuild"] == nil && activeLiveTaskBySlug[slug] {
-						continue
+					if peer.Input["durableRebuild"] != nil {
+						return errImportPending
 					}
-					return errImportPending
+					if imported := finished[slug]; imported != "" && imported != "mig-"+peer.ID || imported == "" && !activeLiveTaskBySlug[slug] {
+						return errImportPending
+					}
+					continue
 				}
 				if a.UID == textField(peer.Input, "uid") && value(a.UpdatedByOperationID) == peer.ID && a.Source == "migrate-user" && a.Epoch >= 1 && a.SharedSurgeForwardRecovery == nil &&
 					(a.State == "migrating" || a.State == "serving" && peer.CutoverCommittedAt != nil) {

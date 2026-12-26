@@ -64,6 +64,14 @@ func TestRetainedGuestRequiresCurrentBootAndBothImageDigests(t *testing.T) {
 		t.Fatal("old boot was accepted")
 	}
 	rt.VMImages["observedAt"] = 12
+	edge["digests"] = []any{"registry/project/previous/gateway-edge@sha256:" + strings.Repeat("1", 64)}
+	if !valid() {
+		t.Fatal("identical image first pulled from another repository was rejected")
+	}
+	edge["digests"] = []any{base + "gateway-edge@sha256:" + strings.Repeat("2", 64)}
+	if valid() {
+		t.Fatal("different image digest was accepted")
+	}
 	edge["digests"] = []any{}
 	if valid() {
 		t.Fatal("missing digest was accepted")

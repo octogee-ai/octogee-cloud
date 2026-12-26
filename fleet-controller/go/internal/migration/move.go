@@ -39,6 +39,7 @@ type moveSession struct {
 }
 
 const (
+	earlyCopyRetries    = 2
 	keysStep            = "keys-sync-state"
 	preStep             = "pre-sync-state"
 	drainStep           = "wait-for-active-work"
@@ -190,7 +191,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 		in, op, a := m.Request, m.Operation, m.Assignment
 		now := m.Worker.Now().UnixMilli()
 		fields := map[string]any{"lastProgressAt": now}
-		if op.WaitingOn != nil && *op.WaitingOn == "builder-idle" {
+		if waitsToPause(op) {
 			fields["waitingOn"], fields["nextAttemptAt"] = platformstate.Clear, platformstate.Clear
 		}
 		steps := slices.Clone(op.Steps)
@@ -304,7 +305,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 					}
 				}
 				marker["state"] = "preparing"
-				fields["waitingOn"], fields["nextAttemptAt"] = "builder-idle", now+15_000
+				fields["waitingOn"], fields["nextAttemptAt"] = waitForIdle, now+15_000
 				steps = boundDrainHistory(steps)
 			}
 			if err := tx.Users.SetFence(ctx, in.UID, "migration", marker, m.User.Fences.Migration); err != nil {
@@ -425,7 +426,10 @@ func (m *moveSession) transfer(ctx context.Context, mode string) error {
 		return err
 	}
 	if completedTask(task, in) {
-		return nil
+		if mode != "final" || !verifiesImport(in) {
+			return nil
+		}
+		return w.Client.VerifyTarget(ctx, surge.SurgeUserTransferReq{GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID, SourcePod: m.SharedMove.Source, TargetPod: m.SharedMove.Target})
 	}
 	if m.first != nil && (mode == "pre" || mode == "final") {
 		if err := m.first.verify(ctx, m.VM, in, m.SharedMove.Target); err != nil {
@@ -473,6 +477,11 @@ func (m *moveSession) do(ctx context.Context) error {
 		return m.advance(ctx, drainStep, nil)
 	}
 	if m.phase == drainStep {
+		if m.sharedPair() {
+			if ready, err := m.nextToLeave(ctx); err != nil || !ready {
+				return err
+			}
+		}
 		err := client.Drain(ctx, src, true)
 		if errors.Is(err, surge.ErrDrainPending) {
 			return m.advance(ctx, resumeStep, nil)
@@ -537,6 +546,12 @@ func (m *moveSession) do(ctx context.Context) error {
 		}
 		if err = client.RemoveJobs(ctx, src, ids); err == nil {
 			err = m.Preflight(ctx, in, m.check)
+			// Another move between these gateways is still working. Keep this
+			// step running: the controller repeats it and counts the failure.
+			var busy *storeLockWaitError
+			if errors.As(err, &busy) {
+				return err
+			}
 		}
 		next = flushStep
 	case flushStep:
@@ -799,7 +814,17 @@ func (m *moveSession) failedTransfer(ctx context.Context, mode string, cause err
 	if err != nil || task == nil || task.Status != "failed" || task.StartedAt < m.Request.ClaimStartedAt || task.Slug != m.Request.Slug || task.SourceGatewayID != m.Request.From || task.TargetGatewayID != m.Request.To {
 		return errors.Join(err, cause)
 	}
+	// A failed automatic Shared move ends its drain until an operator repairs it.
+	// Keep this step running: the controller repeats it and counts the failure.
+	if m.sharedPair() && retirementTime(m.Operation.Output, "retryCount") < earlyCopyRetries {
+		return cause
+	}
 	return errors.Join(cause, m.advance(ctx, revertStep, nil))
+}
+
+func (m *moveSession) sharedPair() bool {
+	return m.MoveState.Source.GatewayClass == "shared" && m.MoveState.Target.GatewayClass == "shared" &&
+		m.Request.BuilderLease == "" && m.Request.ReturnLease == "" && m.Request.ReturnInstance == ""
 }
 
 func (m *moveSession) sourceReplaced() bool {
@@ -853,7 +878,7 @@ func (m *moveSession) reverse(ctx context.Context) error {
 		}
 		output["identity"], output["targetEndpoint"] = m.identity(), m.SharedMove.Target
 		fields := map[string]any{"output": output, "lastProgressAt": now}
-		if op.WaitingOn != nil && *op.WaitingOn == "builder-idle" {
+		if waitsToPause(op) {
 			fields["waitingOn"], fields["nextAttemptAt"] = platformstate.Clear, platformstate.Clear
 		}
 		if m.phase != revertStep {

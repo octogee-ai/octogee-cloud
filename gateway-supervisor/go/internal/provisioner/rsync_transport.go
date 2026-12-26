@@ -85,7 +85,7 @@ type transferMux struct {
 }
 
 var (
-	rsyncGreetingProbe = probeLocalRsyncGreeting
+	rsyncGreetingProbe = (&rsyncGreetingCache{probe: probeLocalRsyncGreeting}).get
 	rsyncReceiverFn    = runAuthenticatedReceiver
 )
 

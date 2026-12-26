@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { differingCarryPatches } from "./aot/apply-carry-patches.mjs";
 import { releaseAssets } from "./fetch-release.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -53,6 +54,12 @@ export function objectName(kind, hash) {
   return `${prefix}-${hash.slice(0, 8)}.tgz`;
 }
 
+function checkCarryPatches(aot, recorded) {
+  if (!recorded) throw new Error(`${basename(aot)} does not record its carry patches`);
+  const differing = differingCarryPatches(recorded);
+  if (differing.length) throw new Error(`${basename(aot)} was built with other carry patches than this checkout: ${differing.join(", ")}`);
+}
+
 function checkAotArchive(aot, sourceSha, rootVersion, run) {
   const manifest = JSON.parse(run("tar", ["-xOf", aot, "manifest.json"]));
   if (manifest?.mode !== "aot") {
@@ -64,6 +71,8 @@ function checkAotArchive(aot, sourceSha, rootVersion, run) {
   if (!manifest?.openclaw?.version || manifest.openclaw.version !== rootVersion) {
     throw new Error(`${basename(aot)} is version ${manifest?.openclaw?.version}, not the root package version ${rootVersion}`);
   }
+  checkCarryPatches(aot, manifest.carryPatches);
+  return manifest.carryPatches;
 }
 
 export function checkBuiltSource({ checkout, root, mattermost, aot, sourceSha }, run) {
@@ -78,7 +87,7 @@ export function checkBuiltSource({ checkout, root, mattermost, aot, sourceSha },
   const packageVersion = archive => JSON.parse(run("tar", ["-xOf", archive, "package/package.json"])).version;
   const rootVersion = packageVersion(root), mattermostVersion = packageVersion(mattermost);
   if (!rootVersion || mattermostVersion !== rootVersion) throw new Error(`${basename(mattermost)} is version ${mattermostVersion}, not the root package version ${rootVersion}`);
-  if (aot) checkAotArchive(aot, sourceSha, rootVersion, run);
+  return { aotCarryPatches: aot && checkAotArchive(aot, sourceSha, rootVersion, run) };
 }
 
 function describe(name, run) {
@@ -144,7 +153,7 @@ export async function verifyMirror({ repository, tag, objects }, download) {
   return objects.map(object => `https://github.com/${repository}/releases/download/${tag}/${object.name}`);
 }
 
-export function pinFor({ sourceSha, objects, repository, tag, runtimeMode }) {
+export function pinFor({ sourceSha, objects, repository, tag, runtimeMode, aotCarryPatches }) {
   if (runtimeMode !== undefined && !RUNTIME_MODES.includes(runtimeMode)) {
     throw new Error(`Unsupported OpenClaw runtime mode: ${runtimeMode}`);
   }
@@ -158,7 +167,7 @@ export function pinFor({ sourceSha, objects, repository, tag, runtimeMode }) {
     upstreamRef: "main", sourceSha,
     openclawObject: root.name, mattermostObject: mattermost.name,
     openclawSha256: root.sha256, mattermostSha256: mattermost.sha256,
-    ...(aot ? { aotObject: aot.name, aotSha256: aot.sha256 } : {}),
+    ...(aot ? { aotObject: aot.name, aotSha256: aot.sha256, aotCarryPatches } : {}),
     ...(runtimeMode === "bun-aot" ? { runtimeMode: "bun-aot" } : {}),
     releaseRepository: repository, releaseTag: tag,
   };
@@ -238,7 +247,7 @@ export async function publishBuild(options, {
 }) {
   const { checkout, root, mattermost, aot, runtimeMode, tag, repository } = validatePublishOptions(options);
   const sourceSha = run("git", ["-C", checkout, "rev-parse", "HEAD"]).trim();
-  checkBuiltSource({ checkout, root, mattermost, aot, sourceSha }, run);
+  const { aotCarryPatches } = checkBuiltSource({ checkout, root, mattermost, aot, sourceSha }, run);
   const scratch = mkdtempSync(join(tmpdir(), "openclaw-publish-"));
   try {
     const specs = [
@@ -251,7 +260,7 @@ export async function publishBuild(options, {
       : specs.map(spec => ({ ...publishObject(spec, run, scratch), file: spec.file }));
     const date = new Date().toISOString().slice(0, 10);
     const mirror = await mirrorRelease({ repository, tag, sourceSha, objects, date }, run, scratch, download);
-    const pin = pinFor({ sourceSha, objects, repository, tag, runtimeMode });
+    const pin = pinFor({ sourceSha, objects, repository, tag, runtimeMode, aotCarryPatches });
     writePin(pin);
     const modelCatalog = await maybeRefreshCatalog(options, { checkout, date, refreshCatalog });
     return { sourceSha, pin, objects: objects.map(({ file: _file, ...object }) => object), mirror, evidence: evidenceTable(objects), modelCatalog };
