@@ -89,6 +89,77 @@ func (f *fakeAnchorOps) SQLiteHasJournalTable(_ context.Context, _ string) (bool
 	return true, nil
 }
 
+func TestCheckpointDetachedProjectRequiresConfirmedRemoval(t *testing.T) {
+	const coach = "octogee-alice-coach"
+	const project = "octogee-alice-proj-gone-coach"
+	const stateID = "11111111-aaaa-bbbb-cccc-dddddddddddd"
+	const coachID = "22222222-aaaa-bbbb-cccc-dddddddddddd"
+	const projectID = "33333333-aaaa-bbbb-cccc-dddddddddddd"
+	root := t.TempDir()
+	ops := &fakeAnchorOps{anchors: map[string]runtimerestore.PostgresAnchor{
+		runtimerestore.LocalStateStorePath(root):     {StoreID: stateID, Schema: "state"},
+		runtimerestore.AgentStorePath(root, coach):   {StoreID: coachID, Schema: "coach"},
+		runtimerestore.AgentStorePath(root, project): {StoreID: projectID, Schema: "proj"},
+	}}
+	token := filepath.Join(root, "token")
+	if err := os.WriteFile(token, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []string{"deleted", "unproven", "missing coach", "identity conflict"} {
+		t.Run(scenario, func(t *testing.T) {
+			reported := false
+			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Fatal(err)
+				}
+				if len(body["configuredAgentIds"].([]any)) != 2 {
+					t.Fatal("missing checkpoint roster")
+				}
+				if r.URL.Path == "/internal/fleet/agent-anchors/report" {
+					reported = len(body["anchors"].([]any)) == 2
+					return jsonResponse(204, nil, nil), nil
+				}
+				if !reported || r.URL.Path != "/internal/fleet/agent-anchors/read" {
+					t.Fatal("read before complete report")
+				}
+				read := fleetbroker.AgentAnchorsResponse{
+					State:                  &fleetbroker.GatewayStateAnchor{StoreID: stateID, Schema: "state"},
+					Anchors:                []fleetbroker.AgentAnchor{{AgentID: coach, StoreID: coachID, Schema: "coach"}},
+					RemovedProjectAgentIDs: []string{project},
+				}
+				switch scenario {
+				case "unproven":
+					read.RemovedProjectAgentIDs = nil
+				case "missing coach":
+					read.Anchors = nil
+					read.RemovedProjectAgentIDs = append(read.RemovedProjectAgentIDs, coach)
+				case "identity conflict":
+					read.Anchors = append(read.Anchors, fleetbroker.AgentAnchor{AgentID: project, StoreID: coachID, Schema: "proj"})
+				}
+				return jsonResponse(200, read, nil), nil
+			})
+			broker := fleetbroker.NewClient("gw", "gw", fleetbroker.ClientOptions{HTTPClient: &http.Client{Transport: transport}, LookupEnv: func(k string) string {
+				switch k {
+				case "FLEET_BROKER_URL":
+					return "http://broker.local"
+				case "OCTOGEE_API_SA_TOKEN_PATH", "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH":
+					return token
+				}
+				return ""
+			}})
+			err := CheckpointUserStoreAnchors(t.Context(), CheckpointUserAnchorsDeps{Slug: "alice", StateDir: root, Ops: ops, Broker: broker,
+				Config:      map[string]any{"agents": map[string]any{"entries": map[string]any{coach: map[string]any{}, project: map[string]any{}}}},
+				VerifyAgent: func(context.Context, fleetbroker.AgentAnchor) error { return nil },
+				VerifyState: func(context.Context, fleetbroker.GatewayStateAnchor) error { return nil },
+			})
+			if !reported || (err == nil) != (scenario == "deleted") {
+				t.Fatalf("checkpoint result %v, reported %t", err, reported)
+			}
+		})
+	}
+}
+
 func TestRunGatewayPreStopFlushAttemptsLaterStepsAfterAFailure(t *testing.T) {
 	var blobsSynced atomic.Bool
 	res := RunGatewayPreStopFlush(context.Background(), GatewayPreStopFlushDeps{

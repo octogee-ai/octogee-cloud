@@ -214,40 +214,87 @@ func (l *LifecycleService) projectRoster(ctx context.Context, snap *BrokerUserSn
 }
 
 func (l *LifecycleService) projectFileMatches(ctx context.Context, id, path, generation string, recorded *fleetbroker.AgentAnchor, prepare bool) (bool, error) {
+	// Preparation may quarantine a broken local store. Cancellation and
+	// PostgreSQL failures still abort the mount, as does any final mismatch.
+	invalid := func(err error) (bool, error) {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if prepare && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return false, nil
+		}
+		return false, err
+	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		// Shared registration lands and verifies known stores before creation.
-		return prepare && !l.Isolated && recorded != nil, nil
+		return prepare && !l.Isolated && recorded != nil, ctx.Err()
 	}
 	if err != nil {
-		return false, err
+		return invalid(err)
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
-		return false, errRefuseStage
+		return invalid(errRefuseStage)
 	}
-	var tag []byte
-	if recorded == nil {
-		tag, err = l.readBirthReceipt(f)
-		if err != nil || tag == nil {
-			return false, err
+	read := func() (fleetbroker.AgentAnchor, error) {
+		var a fleetbroker.AgentAnchor
+		if recorded == nil {
+			tag, err := l.readBirthReceipt(f)
+			if err != nil {
+				return a, err
+			}
+			if tag == nil {
+				return a, errRefuseStage
+			}
 		}
+		local, err := l.mountAnchorOps.ReadPostgresAgentAnchor(ctx, path)
+		if err != nil {
+			return a, err
+		}
+		if local == nil {
+			return a, errRefuseStage
+		}
+		a = fleetbroker.AgentAnchor{AgentID: id, StoreID: local.StoreID, Schema: local.Schema}
+		if recorded == nil {
+			tag, err := l.readBirthReceipt(f)
+			if err != nil {
+				return a, err
+			}
+			if !hmac.Equal(tag, birthTag(st, generation, a.Schema+"/"+a.StoreID)) {
+				return a, errRefuseStage
+			}
+		}
+		current, err := os.Lstat(path)
+		if err != nil || !os.SameFile(st, current) || (recorded != nil && a != *recorded) {
+			return a, errRefuseStage
+		}
+		return a, ctx.Err()
 	}
-	local, err := l.mountAnchorOps.ReadPostgresAgentAnchor(ctx, path)
+	a, err := read()
 	if err != nil {
-		return false, err
-	}
-	current, err := os.Lstat(path)
-	if err != nil || !os.SameFile(st, current) || local == nil {
-		return false, nil
-	}
-	a := fleetbroker.AgentAnchor{AgentID: id, StoreID: local.StoreID, Schema: local.Schema}
-	if recorded != nil && a != *recorded || recorded == nil && !hmac.Equal(tag, birthTag(st, generation, a.Schema+"/"+a.StoreID)) {
-		return false, nil
+		return invalid(err)
 	}
 	if l.Isolated {
-		return true, runtimerestore.VerifyAgentAnchorInPostgres(ctx, l.mountAnchorOps, a)
+		if err := runtimerestore.VerifyAgentAnchorInPostgres(ctx, l.mountAnchorOps, a); err != nil {
+			return false, err
+		}
+		// Keep the descriptor open across both queries. A delayed creator
+		// can replace the file, change its bytes in place or remove its seal.
+		if err := runtimerestore.AssertUserStorePath(runtimerestore.OpenClawStateRoot(l.LookupEnv), path); err != nil {
+			return false, err
+		}
+		if current, err := os.Lstat(path); err != nil || !os.SameFile(st, current) {
+			return false, nil
+		}
+		after, err := read()
+		if err != nil {
+			return invalid(err)
+		}
+		if after != a {
+			return false, nil
+		}
 	}
-	return true, nil
+	return true, ctx.Err()
 }

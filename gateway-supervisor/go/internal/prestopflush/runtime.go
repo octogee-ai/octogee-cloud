@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 )
 
@@ -95,7 +97,7 @@ func CheckpointUserStoreAnchors(ctx context.Context, input CheckpointUserAnchors
 	}); err != nil {
 		return err
 	}
-	recorded, err := input.Broker.ReadAgentAnchors(ctx, fleetbroker.ReadAgentAnchorsInput{Slug: input.Slug})
+	recorded, err := input.Broker.ReadAgentAnchors(ctx, fleetbroker.ReadAgentAnchorsInput{Slug: input.Slug, ConfiguredAgentIDs: configuredAgentIDs})
 	if err != nil {
 		return err
 	}
@@ -108,6 +110,14 @@ func CheckpointUserStoreAnchors(ctx context.Context, input CheckpointUserAnchors
 	}
 	for _, a := range anchors {
 		rec, ok := recordedAgents[a.AgentID]
+		// A stale on-disk project can outlive its committed deletion.
+		// A live, mismatched, pending or unproven store still blocks stop.
+		if !ok && slices.Contains(recorded.RemovedProjectAgentIDs, a.AgentID) {
+			parsed := identity.ParseAgentID(a.AgentID)
+			if parsed.Kind == identity.AgentKindProject && parsed.Username == input.Slug {
+				continue
+			}
+		}
 		if !ok || !sameAnchorIdentity(rec.StoreID, rec.Schema, a.StoreID, a.Schema) {
 			return errors.New("User store anchors were not durably recorded; keep the source held and deploy the matching fleet broker before retrying")
 		}

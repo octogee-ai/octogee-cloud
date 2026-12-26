@@ -301,13 +301,34 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 				return nil, err
 			}
 			generations := map[string]string{}
+			var absent []string
 			for _, v := range ids {
 				id, _ := v.(string)
+				if !shared && projects[id] == nil && id != "octogee-"+s.slug+"-coach" && ownsAgent(s.slug, id) {
+					absent = append(absent, id)
+				}
 				if p := projects[id]; p != nil && p.OwnerUID == s.uid && p.Agent != nil && str(p.Status) != "archived" && str(p.CommercialLifecycleStatus) != "archived" && (p.PendingDeletion == nil || !*p.PendingDeletion) {
 					generations[id] = p.StoreGeneration
 				}
 			}
 			result["projectStoreGenerations"] = generations
+			// Absence alone is never evidence of a committed deletion. Only
+			// isolated shutdown reads can use the account's retirement record.
+			if len(absent) > 0 {
+				removed, err := tx.removedProjectAgents(ctx, s.uid, absent)
+				if err != nil {
+					return nil, err
+				}
+				var detached []string
+				for _, id := range absent {
+					if removed[id] {
+						detached = append(detached, id)
+					}
+				}
+				if len(detached) > 0 {
+					result["removedProjectAgentIds"] = detached
+				}
+			}
 		}
 		if shared {
 			result["assignment"] = recoveryObject{"uid": s.uid, "epoch": a.Epoch, "state": a.State}
@@ -389,10 +410,15 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 				}
 				continue
 			}
-			if project.OwnerUID != s.uid || project.Agent == nil {
+			if project.OwnerUID != s.uid || project.Agent == nil && (shared || !known) {
 				return nil, errAnchorConflict
 			}
 			if !known && project.PendingDeletion != nil && *project.PendingDeletion {
+				// Isolated supervisors cache successful checkpoints by digest.
+				// Force a retry if deletion is canceled with an unchanged file.
+				if !shared {
+					return nil, errAnchorConflict
+				}
 				continue
 			}
 			refused := retired[row.StoreID]

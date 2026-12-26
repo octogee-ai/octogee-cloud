@@ -15,6 +15,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Model a context-aware local reader (the SQLite fallback invokes Node)
+// and a temporary contention failure before the first successful read.
+type pendingBirthRead struct {
+	runtimerestore.AnchorOps
+	busy bool
+}
+
+func (r *pendingBirthRead) ReadPostgresAgentAnchor(ctx context.Context, path string) (*runtimerestore.PostgresAnchor, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.busy {
+		r.busy = false
+		return nil, unix.EAGAIN
+	}
+	return r.AnchorOps.ReadPostgresAgentAnchor(ctx, path)
+}
+
 func TestPostgresProjectBirthRejectsRetainedStoreAndSurvivesRestart(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -155,6 +173,50 @@ func TestPostgresProjectBirthRejectsRetainedStoreAndSurvivesRestart(t *testing.T
 		t.Fatal("reallocated the committed anchor after a timeout")
 	}
 	check(timeoutRoot, fresh, "current")
+
+	for _, phase := range []string{"cancel-after-write", "temporary-read", "cancel-before-publish"} {
+		t.Run(phase, func(t *testing.T) {
+			candidateRoot := filepath.Join(root, phase)
+			dest := runtimerestore.AgentStorePath(candidateRoot, agent)
+			mount, cancel := context.WithCancel(ctx)
+			defer cancel()
+			service := restart()
+			service.mountAnchorOps = &pendingBirthRead{AnchorOps: service.mountAnchorOps, busy: phase == "temporary-read"}
+			service.birthInit = func(_ context.Context, dir, id string) error {
+				write(filepath.Join(dir, filepath.Base(path)), fresh)
+				if phase == "cancel-after-write" {
+					cancel()
+				}
+				return nil
+			}
+			err := service.stageProjectBirth(mount, dest, agent, "current", func() error {
+				if phase == "cancel-before-publish" {
+					cancel()
+				}
+				return nil
+			})
+			if phase == "temporary-read" {
+				if err != nil || untouchedProjectStore(dest) {
+					t.Fatalf("transient anchor read left the store unavailable: %v", err)
+				}
+			} else {
+				if !untouchedProjectStore(dest) {
+					t.Fatal("published despite cancellation")
+				}
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("missing mount cancellation: %v", err)
+				}
+			}
+			prior := starts
+			if err := stage(candidateRoot, ctx.Err); err != nil {
+				t.Fatalf("committed anchor could not resume: %v", err)
+			}
+			if starts != prior {
+				t.Fatal("initialized again after committed anchor")
+			}
+			check(candidateRoot, fresh, "current")
+		})
+	}
 
 	// The previous creator may replace by rename or write into the same inode.
 	oldPath := filepath.Join(root, "retired")

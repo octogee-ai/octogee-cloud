@@ -176,6 +176,58 @@ func TestSharedReportCleansUpUnlessTheUserIsBusy(t *testing.T) {
 	}
 }
 
+func TestIsolatedReportDuringRemoval(t *testing.T) {
+	for _, scenario := range []string{"pending", "detached", "deleted"} {
+		t.Run(scenario, func(t *testing.T) {
+			f, b := isolatedAnchorFixture()
+			project := &f.projects["alice"][0]
+			project.OwnerUID, project.Agent = "u1", recoveryObject{"status": "ready"}
+			id := "octogee-alice-proj-app1-coach"
+			coach, app := testAnchor("1", "coach"), testAnchor("2", "app")
+			app["agentId"] = id
+			ids := []any{coach["agentId"], id}
+			report := func(want int) {
+				t.Helper()
+				anchorCall(t, f, b, recoveryObject{"uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "configuredAgentIds": ids, "anchors": []any{coach, app}}, want)
+			}
+			read := func() recoveryObject {
+				return anchorCall(t, f, b, recoveryObject{"uid": "u1", "configuredAgentIds": ids}, 200)
+			}
+			switch scenario {
+			case "pending":
+				pending := true
+				project.PendingDeletion = &pending
+				report(409)
+				if len(f.rows) != 0 {
+					t.Fatal("nonretryable partial write")
+				}
+				pending = false
+				report(204)
+			case "detached":
+				report(204)
+				project.Agent = nil
+				report(204)
+			case "deleted":
+				f.projects["alice"] = nil
+				f.removed = map[string]bool{id: true}
+				report(204)
+				got := read()
+				if !sameRecoveryValue(got["anchors"], []any{coach}) || !sameRecoveryValue(got["removedProjectAgentIds"], []any{id}) {
+					t.Fatalf("missing authoritative exclusion: %v", got)
+				}
+				f.projects["alice"] = []platformstate.WorkspaceProject{*project}
+				if read()["removedProjectAgentIds"] != nil {
+					t.Fatal("reused slug was still excluded")
+				}
+				return
+			}
+			if !sameRecoveryValue(read()["anchors"], []any{coach, app}) {
+				t.Fatal("missing registered store after retry or detachment")
+			}
+		})
+	}
+}
+
 func TestOwnComputerCanReadBackEveryAgentItReports(t *testing.T) {
 	f, b := isolatedAnchorFixture()
 	coach, project := testAnchor("1", "abc"), testAnchor("2", "project")

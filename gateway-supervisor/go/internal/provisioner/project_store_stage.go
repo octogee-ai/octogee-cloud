@@ -66,6 +66,9 @@ func untouchedProjectStore(path string) bool {
 // Keep interrupted outputs for recovery. Only a sealed result may resume
 // without allocating a second PostgreSQL schema for the same generation.
 func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, generation string, current func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !untouchedProjectStore(store) {
 		return nil
 	}
@@ -167,7 +170,27 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 			return errRefuseStage
 		}
 	}
-	local, err := l.mountAnchorOps.ReadPostgresAgentAnchor(ctx, path)
+	// Once initialization has committed a local anchor, finish sealing it
+	// even if the mount was canceled. Only this private recovery step gets
+	// a detached budget. A restart must still verify PostgreSQL ownership.
+	sealCtx := ctx
+	if fresh {
+		var cancel context.CancelFunc
+		sealCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+	}
+	local, err := l.mountAnchorOps.ReadPostgresAgentAnchor(sealCtx, path)
+	for attempt := 0; fresh && err != nil && attempt < 2; attempt++ {
+		select {
+		case <-sealCtx.Done():
+			return sealCtx.Err()
+		case <-time.After((25 * time.Millisecond) << attempt):
+		}
+		local, err = l.mountAnchorOps.ReadPostgresAgentAnchor(sealCtx, path)
+	}
+	if err := sealCtx.Err(); err != nil {
+		return err
+	}
 	if err != nil || local == nil {
 		return errRefuseStage
 	}
@@ -186,6 +209,9 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	} else if !hmac.Equal(tag, bound) {
 		return errUnsealedProject
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Both fresh and resumed candidates must match the engine's canonical
 	// PostgreSQL owner before publication. A transient read can now retry.
 	if err := runtimerestore.VerifyAgentAnchorInPostgres(ctx, l.mountAnchorOps, a); err != nil {
@@ -200,6 +226,9 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	live, err := os.Lstat(path)
 	if err != nil || !os.SameFile(st, live) || !untouchedProjectStore(store) {
 		return errRefuseStage
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := publishNewStore(path, store); err != nil {
 		return err
