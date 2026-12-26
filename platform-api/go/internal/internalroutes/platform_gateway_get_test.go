@@ -310,3 +310,59 @@ func TestProjectReadTellsAFailedReadFromAMissingProject(t *testing.T) {
 		})
 	}
 }
+
+func TestPatchGatewayBuilderSudo(t *testing.T) {
+	owner := "u-alice"
+	store := &mockPlatformStore{
+		gateways: map[string]*platformstate.GatewayRoot{
+			"gw-1": {
+				GatewayID:     "gw-1",
+				OwnerUID:      &owner,
+				BuilderAccess: map[string]any{"controlUiEnabled": true},
+				Revision:      "rev-1",
+			},
+		},
+	}
+	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: store})
+
+	// 1. Missing gateway -> 404.
+	rec := productCall(h, http.MethodPatch, "/gateways/gw-missing/builder-sudo", `{"ownerUid":"u-alice","allowPasswordlessSudo":true}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing gateway got %d %s, want 404", rec.Code, rec.Body.String())
+	}
+
+	// 2. Non-owner -> 403.
+	rec = productCall(h, http.MethodPatch, "/gateways/gw-1/builder-sudo", `{"ownerUid":"u-bob","allowPasswordlessSudo":true}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("wrong owner got %d %s, want 403", rec.Code, rec.Body.String())
+	}
+
+	// 3. Invalid payload -> 400.
+	rec = productCall(h, http.MethodPatch, "/gateways/gw-1/builder-sudo", `{"ownerUid":"u-alice","allowPasswordlessSudo":"yes"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid bool got %d %s, want 400", rec.Code, rec.Body.String())
+	}
+
+	// 4. Valid owner updates allowPasswordlessSudo=true while preserving existing BuilderAccess keys.
+	rec = productCall(h, http.MethodPatch, "/gateways/gw-1/builder-sudo", `{"ownerUid":"u-alice","allowPasswordlessSudo":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("enable got %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out["ok"] != true || out["allowPasswordlessSudo"] != true {
+		t.Fatalf("unexpected enable body: %s", rec.Body.String())
+	}
+	gw := store.gateways["gw-1"]
+	if gw.BuilderAccess["allowPasswordlessSudo"] != true || gw.BuilderAccess["controlUiEnabled"] != true {
+		t.Fatalf("stored builderAccess = %+v, want allowPasswordlessSudo:true and controlUiEnabled:true", gw.BuilderAccess)
+	}
+
+	// 5. Toggling back to false persists false.
+	rec = productCall(h, http.MethodPatch, "/gateways/gw-1/builder-sudo", `{"ownerUid":"u-alice","allowPasswordlessSudo":false}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable got %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if gw.BuilderAccess["allowPasswordlessSudo"] != false {
+		t.Fatalf("stored builderAccess = %+v, want allowPasswordlessSudo:false", gw.BuilderAccess)
+	}
+}

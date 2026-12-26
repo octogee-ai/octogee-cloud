@@ -3,6 +3,7 @@ package internalroutes
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -209,6 +210,70 @@ func registerPlatformGatewayAndConfigRoutes(mux *http.ServeMux, deps PlatformSta
 			out.Assignment = &assignment
 		}
 		server.WriteJSON(w, http.StatusOK, out)
+	})
+
+	mux.HandleFunc("PATCH /gateways/{gatewayId}/builder-sudo", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		gatewayID := strings.TrimSpace(r.PathValue("gatewayId"))
+		if !validGatewayID(gatewayID) {
+			server.WriteError(w, http.StatusBadRequest, "invalid_gateway_id")
+			return
+		}
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		ownerUID := strings.TrimSpace(bodyString(body, "ownerUid"))
+		allow, hasAllow := body["allowPasswordlessSudo"].(bool)
+		if !isSafeUID(ownerUID) || !hasAllow {
+			server.WriteError(w, http.StatusBadRequest, "invalid_builder_sudo_input")
+			return
+		}
+		root, err := deps.Store.GetGatewayRoot(ctx, gatewayID)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		if root == nil {
+			server.WriteError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		if root.OwnerUID == nil || *root.OwnerUID != ownerUID {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		nextAccess := maps.Clone(root.BuilderAccess)
+		if nextAccess == nil {
+			nextAccess = map[string]any{}
+		}
+		nextAccess["allowPasswordlessSudo"] = allow
+		var fence *platformstate.GatewayRootFence
+		if root.Revision != "" {
+			fence = &platformstate.GatewayRootFence{Revision: root.Revision}
+		}
+		err = deps.Store.PatchGatewayRoot(ctx, gatewayID, map[string]any{
+			"builderAccess": nextAccess,
+			"updatedAt":     deps.millis(),
+			"updatedBy":     ownerUID,
+		}, fence)
+		if err != nil {
+			var conflict *platformstate.FenceMismatchError
+			var missing *platformstate.MissingRecordError
+			switch {
+			case errors.As(err, &conflict):
+				server.WriteError(w, http.StatusConflict, "conflict")
+			case errors.As(err, &missing):
+				server.WriteError(w, http.StatusNotFound, "not_found")
+			default:
+				server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			}
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, map[string]any{
+			"ok":                    true,
+			"allowPasswordlessSudo": allow,
+		})
 	})
 
 	mux.HandleFunc("POST /control-sessions", func(w http.ResponseWriter, r *http.Request) {

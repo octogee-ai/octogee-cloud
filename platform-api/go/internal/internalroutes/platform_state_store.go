@@ -53,6 +53,7 @@ type PlatformStateAPIStore interface {
 	GetConnectFlow(ctx context.Context, flowID string) (map[string]any, error)
 	PatchConnectFlow(ctx context.Context, flowID string, patch map[string]any) error
 	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
+	PatchGatewayRoot(ctx context.Context, gatewayID string, patch map[string]any, fence *platformstate.GatewayRootFence) error
 	PutControlSession(ctx context.Context, cs platformstate.ControlSession) error
 	DeleteControlSession(ctx context.Context, sessionHash string) error
 	DeleteControlSessionsByAttachment(ctx context.Context, attachmentID string) (int, error)
@@ -263,6 +264,10 @@ func (a *FullPlatformStateAdapter) PatchConnectFlow(ctx context.Context, id stri
 }
 func (a *FullPlatformStateAdapter) GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error) {
 	return a.Store.Gateways.GetRoot(ctx, gatewayID)
+}
+
+func (a *FullPlatformStateAdapter) PatchGatewayRoot(ctx context.Context, gatewayID string, patch map[string]any, fence *platformstate.GatewayRootFence) error {
+	return a.Store.Gateways.PatchRoot(ctx, gatewayID, patch, fence)
 }
 
 func (a *FullPlatformStateAdapter) PutControlSession(ctx context.Context, cs platformstate.ControlSession) error {

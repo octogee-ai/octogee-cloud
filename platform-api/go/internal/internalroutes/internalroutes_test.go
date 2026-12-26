@@ -139,6 +139,19 @@ func (m *mockPlatformStore) GetGatewayRoot(_ context.Context, gwID string) (*pla
 	}
 	return m.gateways[gwID], nil
 }
+func (m *mockPlatformStore) PatchGatewayRoot(_ context.Context, gwID string, patch map[string]any, fence *platformstate.GatewayRootFence) error {
+	root := m.gateways[gwID]
+	if root == nil {
+		return &platformstate.MissingRecordError{}
+	}
+	if fence != nil && fence.Revision != "" && root.Revision != fence.Revision {
+		return &platformstate.FenceMismatchError{}
+	}
+	if ba, ok := patch["builderAccess"].(map[string]any); ok {
+		root.BuilderAccess = ba
+	}
+	return nil
+}
 func (m *mockPlatformStore) PutControlSession(_ context.Context, _ platformstate.ControlSession) error {
 	return nil
 }
