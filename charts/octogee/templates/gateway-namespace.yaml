@@ -68,8 +68,13 @@
 {{- $gatewayFleetNpEnabled := ternary $gatewayFleetNp.enabled true (hasKey $gatewayFleetNp "enabled") -}}
 {{- $npmCacheEnabled := ((.Values.npmCacheProxy | default dict).enabled | default false) -}}
 {{- $npmCachePort := int ((.Values.npmCacheProxy | default dict).port | default 3005) -}}
+{{- $gatewayEdgePort := int ($edgeValues.port | default 3001) -}}
 {{- $fleetPort := int ((.Values.global | default dict).fleetControllerPort | default 3003) -}}
 {{- $rsyncPort := int ((.Values.global | default dict).migrationRsyncPort | default 30873) -}}
+{{- $localPodSnapshots := ((.Values.gatewayFleet | default dict).podSnapshots | default dict) -}}
+{{- $globalPodSnapshots := (((.Values.global | default dict).gatewayFleet | default dict).podSnapshots | default dict) -}}
+{{- $podSnapshotPolicyName := $globalPodSnapshots.policyName | default ($localPodSnapshots.policyName | default "octogee-gateway-sleep-policy") -}}
+{{- $podSnapshotStorageConfigName := $globalPodSnapshots.storageConfigName | default ($localPodSnapshots.storageConfigName | default "octogee-gateway-snapshots") -}}
 {{- $computer := (.Values.global | default dict).computer | default dict -}}
 {{- $gsa := (.Values.serviceAccount | default dict).gcpServiceAccount | default "" -}}
 {{- $ingressPeerApps := list "gateway-router" "mattermost-callback-router" "octogee-api" -}}
@@ -174,6 +179,20 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["podsnapshot.gke.io"]
+    resources: ["podsnapshotmanualtriggers", "podsnapshots"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["podsnapshot.gke.io"]
+    resources: ["podsnapshotpolicies", "podsnapshotstorageconfigs"]
+    verbs: ["create", "list", "watch"]
+  - apiGroups: ["podsnapshot.gke.io"]
+    resources: ["podsnapshotpolicies"]
+    resourceNames: [{{ $podSnapshotPolicyName | quote }}]
+    verbs: ["get", "update", "patch", "delete"]
+  - apiGroups: ["podsnapshot.gke.io"]
+    resources: ["podsnapshotstorageconfigs"]
+    resourceNames: [{{ $podSnapshotStorageConfigName | quote }}]
+    verbs: ["get", "update", "patch", "delete"]
   - apiGroups: [""]
     resources: ["pods", "events"]
     verbs: ["get", "list", "watch", "create", "delete"]
@@ -497,7 +516,7 @@ spec:
                   {{- end }}
       ports:
         - protocol: TCP
-          port: 3001
+          port: {{ $gatewayEdgePort }}
     - from:
         - namespaceSelector:
             matchLabels:
@@ -506,6 +525,8 @@ spec:
             matchLabels:
               app: glm-controller
       ports:
+        - protocol: TCP
+          port: {{ $gatewayEdgePort }}
         - protocol: TCP
           port: {{ $fleetPort }}
     - from:
@@ -535,7 +556,7 @@ spec:
               kubernetes.io/metadata.name: gke-gmp-system
       ports:
         - protocol: TCP
-          port: 3001
+          port: {{ $gatewayEdgePort }}
         - protocol: TCP
           port: 9092
 {{- if $llmBrokerEnabled }}
@@ -724,7 +745,7 @@ spec:
               app: octogee-gateway
       ports:
         - protocol: TCP
-          port: 3001
+          port: {{ $gatewayEdgePort }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -745,6 +766,8 @@ spec:
             matchLabels:
               app: octogee-gateway
       ports:
+        - protocol: TCP
+          port: {{ $gatewayEdgePort }}
         - protocol: TCP
           port: {{ $fleetPort }}
 {{- end }}

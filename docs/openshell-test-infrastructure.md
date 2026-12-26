@@ -84,4 +84,4 @@ Verify admission, injected containers, proxy, isolation, TLS rejection and indep
 
 ## Usage
 
-The [forwarder](openshell-meter.md) has no live observer. Keep workers isolated from ClusterIP. Require a trusted same-namespace producer, independent source review, authenticated durable evidence, pinned identities and gap-free replay. Qualify start, pause, resume, termination and crash recovery per builder before live metering. No seconds are billable.
+The [trusted lifecycle adapter](openshell-meter.md#trusted-lifecycle-integration) and [private collection chart](../charts/openshell-collection/) are isolated and disabled by default. No hosted lifecycle source is qualified. Keep workers isolated from ClusterIP. Require a trusted same-namespace producer, independent source review, authenticated durable evidence, pinned identities and gap-free replay. Qualify start, pause, resume, termination and crash recovery per builder before live metering. No seconds are billable.

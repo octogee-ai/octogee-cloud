@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives import hashes
 
 import workspace_runtime as worker
 import worker_runtime
+from cleanup_verifier import audit_store
 from workspace_runtime import api
 
 ADDRESS = "127.0.0.1:36547"
@@ -165,6 +166,8 @@ class Qualification(unittest.TestCase):
                     listener.stop(0).wait()
         self.assertEqual(worker.verify_inventory(state / "gateway.db"), startup)
         self.assertTrue(records(state / "gateway.db") == baseline, "persisted workspace inventory diverged")
+        self.assertEqual(audit_store(state / "gateway.db", ("inventory-marker", marker),
+                                     (expected["name"], expected["uid"])), startup)
 
     def assert_inventory(self, baseline, active, uid, name, subject):
         self.assertTrue(all(row in active for row in baseline), "baseline inventory changed")

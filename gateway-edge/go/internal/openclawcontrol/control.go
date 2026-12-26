@@ -1256,11 +1256,13 @@ func parseWakeHMACSecret(raw string) []byte {
 			if dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64)); err == nil && len(dec) > 0 {
 				return dec
 			}
+			continue
 		}
 		if hx, ok := strings.CutPrefix(s, "hex:"); ok {
 			if dec, err := hex.DecodeString(strings.TrimSpace(hx)); err == nil && len(dec) > 0 {
 				return dec
 			}
+			continue
 		}
 		return []byte(s)
 	}

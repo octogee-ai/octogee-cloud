@@ -211,7 +211,7 @@ func (d *K8sCheckpointDriver) Freeze(ctx context.Context, target GatewaySleepTar
 	}
 	ns := defaultNamespace(target.Namespace)
 
-	pod, err := resolveActiveGatewayPod(ctx, d.client, ns, target.GatewayID, strings.TrimSpace(target.PodName))
+	pod, err := resolveActiveGatewayPod(ctx, d.client, ns, target.GatewayID, strings.TrimSpace(target.PodName), strings.TrimSpace(target.PodUID))
 	if err != nil {
 		return SnapshotRef{}, err
 	}
@@ -221,14 +221,7 @@ func (d *K8sCheckpointDriver) Freeze(ctx context.Context, target GatewaySleepTar
 		return SnapshotRef{}, err
 	}
 
-	if err := scaleGatewayDeployment(ctx, d.client, ns, target.GatewayID, 0, nil); err != nil {
-		return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)
-	}
-	if err := waitForZeroRunningPods(ctx, d.client, ns, target.GatewayID, d.pollInterval); err != nil {
-		return SnapshotRef{}, err
-	}
-
-	return SnapshotRef{
+	ref := SnapshotRef{
 		Driver:      K8sCheckpointDriverName,
 		ID:          checkpointRef,
 		PayloadHash: target.PayloadHash,
@@ -236,7 +229,32 @@ func (d *K8sCheckpointDriver) Freeze(ctx context.Context, target GatewaySleepTar
 		NodeHint:    pod.NodeName,
 		CreatedAt:   d.now().UnixMilli(),
 		SizeBytes:   sizeBytes,
-	}, nil
+	}
+	cleanupOrphan := func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cleanTarget := target
+		cleanTarget.PodName = pod.Name
+		_ = d.DeleteSnapshot(cleanCtx, cleanTarget, ref)
+	}
+
+	if err := scaleGatewayDeployment(ctx, d.client, ns, target.GatewayID, 0, nil); err != nil {
+		// Only delete the newly created checkpoint on a deterministic API-server
+		// rejection (400/403/422) proving the patch was never applied. On
+		// ambiguous/concurrent errors (timeout, network error, 404, 5xx),
+		// preserve the checkpoint for recovery.
+		if isDeterministicKubeRejection(err) {
+			cleanupOrphan()
+		}
+		return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)
+	}
+	// Once Deployment scale-to-zero has committed, preserve the checkpoint
+	// artifact even if waiting for pod termination times out.
+	if err := waitForZeroRunningPods(ctx, d.client, ns, target.GatewayID, d.pollInterval); err != nil {
+		return SnapshotRef{}, err
+	}
+
+	return ref, nil
 }
 
 func (d *K8sCheckpointDriver) Restore(ctx context.Context, target GatewaySleepTarget, ref SnapshotRef) (WakeResult, error) {

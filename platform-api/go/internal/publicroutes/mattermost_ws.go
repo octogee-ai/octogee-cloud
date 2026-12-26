@@ -24,13 +24,12 @@ import (
 const (
 	MattermostWSPath                     = "/api/v4/websocket"
 	defaultMMWSDialTimeout               = 10 * time.Second
-	defaultMMWSWriteTimeout              = 10 * time.Second
 	defaultMMWSMaxConnsPerIP             = 24
-	defaultMMWSMaxTotalConns             = 1024
+	defaultMMWSMaxConns                  = 1024
 	DefaultMattermostWSUpgradeRateLimit  = 60
 	DefaultMattermostWSUpgradeRateWindow = time.Minute
 	defaultMMWSInitialAuthTimeout        = 15 * time.Second
-	defaultMMWSReadIdleTimeout           = 90 * time.Second
+	defaultMMWSReadIdle                  = 90 * time.Second
 	defaultMMWSPingInterval              = 30 * time.Second
 	wsCloseGoingAway                     = 1001
 	wsClosePolicyViolation               = 1008
@@ -46,13 +45,13 @@ type MattermostWSDeps struct {
 	DialContext         func(ctx context.Context, network, addr string) (net.Conn, error)
 	ShutdownCtx         context.Context
 	MaxPayloadBytes     int64
-	UpstreamDialTimeout time.Duration
+	MaxConnections      int
 	MaxConnsPerIP       int
-	MaxTotalConns       int
 	UpgradeLimiter      *middleware.RateLimiter
 	InitialAuthTimeout  time.Duration
-	ReadIdleTimeout     time.Duration
 	PingInterval        time.Duration
+	ReadIdleTimeout     time.Duration
+	UpstreamDialTimeout time.Duration
 	Logger              *servicelogger.Logger
 }
 
@@ -62,23 +61,22 @@ type MattermostWSProxy struct {
 	allowLocal         func() bool
 	dialContext        func(ctx context.Context, network, addr string) (net.Conn, error)
 	maxPayload         int64
-	dialTimeout        time.Duration
-	writeTimeout       time.Duration
+	maxConnections     int
 	maxConnsPerIP      int
-	maxTotalConns      int
 	upgradeLimiter     *middleware.RateLimiter
 	initialAuthTimeout time.Duration
-	readIdleTimeout    time.Duration
 	pingInterval       time.Duration
+	readIdleTimeout    time.Duration
+	dialTimeout        time.Duration
 	logger             *servicelogger.Logger
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
 	mu          sync.Mutex
-	closed      bool
-	activeTotal int
+	activeConns int
 	activePerIP map[string]int
+	closed      bool
 	wg          sync.WaitGroup
 }
 
@@ -191,18 +189,13 @@ func NewMattermostWSProxy(deps MattermostWSDeps) *MattermostWSProxy {
 	if maxPayload <= 0 {
 		maxPayload = ws.DefaultMaxPayload
 	}
-	dialTimeout := deps.UpstreamDialTimeout
-	if dialTimeout <= 0 {
-		dialTimeout = defaultMMWSDialTimeout
+	maxConns := deps.MaxConnections
+	if maxConns <= 0 {
+		maxConns = parsePositiveIntEnv(getenv, "MM_WS_MAX_TOTAL_CONNS", defaultMMWSMaxConns)
 	}
-
 	maxConnsPerIP := deps.MaxConnsPerIP
 	if maxConnsPerIP <= 0 {
 		maxConnsPerIP = parsePositiveIntEnv(getenv, "MM_WS_MAX_CONNS_PER_IP", defaultMMWSMaxConnsPerIP)
-	}
-	maxTotalConns := deps.MaxTotalConns
-	if maxTotalConns <= 0 {
-		maxTotalConns = parsePositiveIntEnv(getenv, "MM_WS_MAX_TOTAL_CONNS", defaultMMWSMaxTotalConns)
 	}
 	upgradeLimiter := deps.UpgradeLimiter
 	if upgradeLimiter == nil {
@@ -214,29 +207,26 @@ func NewMattermostWSProxy(deps MattermostWSDeps) *MattermostWSProxy {
 	if initialAuthTimeout <= 0 {
 		initialAuthTimeout = defaultMMWSInitialAuthTimeout
 	}
-	readIdleTimeout := deps.ReadIdleTimeout
-	if readIdleTimeout <= 0 {
-		readIdleTimeout = defaultMMWSReadIdleTimeout
+	readIdle := deps.ReadIdleTimeout
+	if readIdle <= 0 {
+		readIdle = defaultMMWSReadIdle
 	}
 	pingInterval := deps.PingInterval
 	if pingInterval <= 0 {
-		if readIdleTimeout < defaultMMWSReadIdleTimeout {
-			pingInterval = readIdleTimeout / 3
-		} else {
-			pingInterval = defaultMMWSPingInterval
+		pingInterval = defaultMMWSPingInterval
+	}
+	// Keepalive pings must fire strictly faster than readIdle so quiet,
+	// responsive peers refresh their read deadline before timing out.
+	if pingInterval >= readIdle {
+		pingInterval = readIdle / 3
+		if pingInterval <= 0 {
+			pingInterval = max(readIdle/2, time.Nanosecond)
 		}
 	}
-	if pingInterval >= readIdleTimeout {
-		pingInterval = readIdleTimeout / 2
+	dialTimeout := deps.UpstreamDialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = defaultMMWSDialTimeout
 	}
-	if pingInterval < 10*time.Millisecond {
-		pingInterval = 10 * time.Millisecond
-	}
-	writeTimeout := defaultMMWSWriteTimeout
-	if readIdleTimeout < writeTimeout {
-		writeTimeout = readIdleTimeout
-	}
-
 	parentCtx := deps.ShutdownCtx
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -251,14 +241,13 @@ func NewMattermostWSProxy(deps MattermostWSDeps) *MattermostWSProxy {
 		},
 		dialContext:        deps.DialContext,
 		maxPayload:         maxPayload,
-		dialTimeout:        dialTimeout,
-		writeTimeout:       writeTimeout,
+		maxConnections:     maxConns,
 		maxConnsPerIP:      maxConnsPerIP,
-		maxTotalConns:      maxTotalConns,
 		upgradeLimiter:     upgradeLimiter,
 		initialAuthTimeout: initialAuthTimeout,
-		readIdleTimeout:    readIdleTimeout,
 		pingInterval:       pingInterval,
+		readIdleTimeout:    readIdle,
+		dialTimeout:        dialTimeout,
 		logger:             deps.Logger,
 		ctx:                ctx,
 		cancel:             cancel,
@@ -305,8 +294,8 @@ func extractUpstreamAuthHeaders(r *http.Request) http.Header {
 
 func (p *MattermostWSProxy) releaseConn(clientKey string) {
 	p.mu.Lock()
-	if p.activeTotal > 0 {
-		p.activeTotal--
+	if p.activeConns > 0 {
+		p.activeConns--
 	}
 	if count := p.activePerIP[clientKey]; count <= 1 {
 		delete(p.activePerIP, clientKey)
@@ -368,16 +357,16 @@ func (p *MattermostWSProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ws.RejectHTTP(w, http.StatusServiceUnavailable, "Service Unavailable")
 		return
 	}
-	if p.activeTotal >= p.maxTotalConns {
-		active := p.activeTotal
+	if p.activeConns >= p.maxConnections {
+		active := p.activeConns
 		p.mu.Unlock()
 		if p.logger != nil {
 			p.logger.Warn("[mm-ws-proxy] rejected upgrade over global connection cap", servicelogger.Fields{
 				"active": active,
-				"limit":  p.maxTotalConns,
+				"limit":  p.maxConnections,
 			})
 		}
-		ws.RejectHTTP(w, http.StatusServiceUnavailable, "Service Unavailable")
+		ws.RejectHTTP(w, http.StatusServiceUnavailable, "Too Many WebSocket Connections")
 		return
 	}
 	if p.activePerIP[clientKey] >= p.maxConnsPerIP {
@@ -393,7 +382,7 @@ func (p *MattermostWSProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ws.RejectHTTP(w, http.StatusTooManyRequests, "Too Many Requests")
 		return
 	}
-	p.activeTotal++
+	p.activeConns++
 	p.activePerIP[clientKey]++
 	p.wg.Add(1)
 	p.mu.Unlock()
@@ -464,14 +453,18 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 		mu.Unlock()
 
 		cancelBridge()
+		if browserCode == 0 {
+			_ = browser.Close()
+		}
+		if up != nil && upstreamCode == 0 {
+			_ = up.Close()
+		}
 		if browserCode > 0 {
 			_ = browser.WriteClose(relayCloseCode(browserCode), browserReason)
+			_ = browser.Close()
 		}
-		_ = browser.Close()
-		if up != nil {
-			if upstreamCode > 0 {
-				_ = up.WriteClose(relayCloseCode(upstreamCode), upstreamReason)
-			}
+		if up != nil && upstreamCode > 0 {
+			_ = up.WriteClose(relayCloseCode(upstreamCode), upstreamReason)
 			_ = up.Close()
 		}
 	}
@@ -482,7 +475,6 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 	defer stopShutdown()
 	defer closeBoth(0, "", 0, "")
 
-	browser.SetWriteTimeout(p.writeTimeout)
 	refreshBrowserDeadline := func() {
 		if authed.Load() {
 			_ = browser.SetReadDeadline(time.Now().Add(p.readIdleTimeout))
@@ -514,7 +506,6 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 		return
 	}
 
-	up.SetWriteTimeout(p.writeTimeout)
 	refreshUpstreamDeadline := func() {
 		_ = up.SetReadDeadline(time.Now().Add(p.readIdleTimeout))
 	}
@@ -549,12 +540,12 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 				if !authed.Load() {
 					continue
 				}
-				if err := browser.WritePing(nil); err != nil {
-					closeBoth(0, "", wsCloseGoingAway, "browser_ping_failed")
-					return
-				}
 				if err := up.WritePing(nil); err != nil {
 					closeBoth(wsCloseGoingAway, "upstream_ping_failed", 0, "")
+					return
+				}
+				if err := browser.WritePing(nil); err != nil {
+					closeBoth(0, "", wsCloseGoingAway, "browser_ping_failed")
 					return
 				}
 			}

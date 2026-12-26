@@ -3,10 +3,13 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import release_kit as kit
 
@@ -20,7 +23,7 @@ class Release(unittest.TestCase):
                            sentinelId="provider-id", generation=1)
         self.out = self.base / "one"
 
-    def test_compare_binds_entry_payload_and_source(self):
+    def package_pair(self):
         self.out.mkdir(mode=0o755)
         for name in ("worker_runtime.py", "workspace_runtime.py", "workspace_driver.py"):
             shutil.copyfile(kit.HERE / "qualification" / name, self.out / name)
@@ -38,6 +41,10 @@ class Release(unittest.TestCase):
         seal(self.out)
         other = self.base / "second"
         shutil.copytree(self.out, other)
+        return other, seal
+
+    def test_compare_binds_entry_payload_and_source(self):
+        other, seal = self.package_pair()
         pin = hashlib.sha256(kit.encode(kit.compare(self.out, other))).hexdigest()
         kit.verify_release(other, pin)
         with self.assertRaises(ValueError):
@@ -56,6 +63,79 @@ class Release(unittest.TestCase):
             seal(folder)
             with self.assertRaises(ValueError):
                 kit.material(folder)
+
+    def test_review_requires_an_external_signature_for_this_candidate(self):
+        other, seal = self.package_pair()
+        source, toolchain = "1" * 40, "2" * 64
+
+        def invoke(*args, accept=True):
+            result = subprocess.run([sys.executable, "-IB", kit.__file__, *args], timeout=10, capture_output=True)
+            if accept:
+                self.assertEqual(result.returncode, 0, result.stderr)
+            else:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+            return result.stdout
+
+        request = invoke("request-review", self.out, other, source, toolchain)
+        self.assertEqual(request, invoke("request-review", other, self.out, source, toolchain))
+        body = json.loads(request)
+        self.assertEqual(body["scope"], "octogee/openshell/test/workspace-entry-review/v1")
+        self.assertEqual(body["manifestSHA256"], hashlib.sha256(invoke("compare", self.out, other)).hexdigest())
+        self.assertEqual(body["manifest"]["entrySHA256"], hashlib.sha256((other / "entry.py").read_bytes()).hexdigest())
+        invoke("request-review", self.out, self.out, source, toolchain, accept=False)
+        invoke("request-review", self.out, other, "main", toolchain, accept=False)
+
+        # The private key stays in this isolated fixture. Only a separate
+        # reviewer can supply the expected public key in a real release.
+        signer = Ed25519PrivateKey.generate()
+        reviewer = signer.public_key().public_bytes_raw().hex()
+        signature = self.base / "approval.sig"
+        verify = ("verify-review", other, source, toolchain, reviewer, signature)
+        invoke(*verify, accept=False)
+        signature.write_bytes(signer.sign(request))
+        invoke(*verify)
+        invoke("verify-review", other, "3"*40, toolchain, reviewer, signature, accept=False)
+        invoke("verify-review", other, source, "4"*64, reviewer, signature, accept=False)
+        signature.write_bytes(Ed25519PrivateKey.generate().sign(request))
+        invoke(*verify, accept=False)
+        signature.write_bytes(signer.sign(invoke("compare", self.out, other)))
+        invoke(*verify, accept=False)
+        signature.write_bytes(signer.sign(request))
+        (other / "openshell-gateway").write_bytes(b"different runtime")
+        seal(other)
+        invoke(*verify, accept=False)
+
+    def test_signature_replaced_by_symlink_at_open(self):
+        other, _ = self.package_pair()
+        source, toolchain = "1" * 40, "2" * 64
+        signer = Ed25519PrivateKey.generate()
+        reviewer = signer.public_key().public_bytes_raw().hex()
+        request = kit.review_request(kit.compare(self.out, other), source, toolchain)
+        good = self.base / "review.sig"
+        good.write_bytes(signer.sign(request))
+        signature = self.base / "candidate.sig"
+        signature.write_bytes(bytes(64))
+        # Schedule the replacement immediately before the file opens. Use
+        # a child interpreter so the audit hook cannot affect other tests.
+        run = """
+import os, runpy, sys
+from pathlib import Path
+sys.argv = sys.argv[1:]
+path = Path(sys.argv[-1])
+def replace(event, args):
+    if event == "open" and args[0] == str(path) and not path.is_symlink():
+        path.unlink()
+        path.symlink_to(path.with_name("review.sig"))
+sys.addaudithook(replace)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        result = subprocess.run([sys.executable, "-IB", "-c", run, kit.__file__, "verify-review",
+                                 other, source, toolchain, reviewer, signature], timeout=10, capture_output=True)
+        self.assertTrue(signature.is_symlink())
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(b"Offline candidate rejected", result.stderr)
+        self.assertEqual(result.stdout, b"")
 
     def test_rotate_no_overwrite_or_cross_role_trust(self):
         kit.prepare(self.inputs, self.out)

@@ -353,6 +353,10 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		return nil, err
 	}
 	releaseEnv, clusterName := target.Environment, target.ClusterName
+	fleet, err := newFleetPool(target, env[fleetConfigEnv])
+	if err != nil {
+		return nil, err
+	}
 	cells, err := operatorCells(env)
 	if err != nil {
 		return nil, err
@@ -516,7 +520,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Logger:               logger,
 		Now:                  nowFn,
 	})
-	deployments := &deploymentReconciler{routinesDir: "/app/fleet-controller", emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, sharedSecrets: sharedSecrets, cache: informerCache, store: store, env: env, namespace: namespace, gatewayNamespace: gatewayNamespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
+	deployments := &deploymentReconciler{fleet: fleet, routinesDir: "/app/fleet-controller", emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, sharedSecrets: sharedSecrets, cache: informerCache, store: store, env: env, namespace: namespace, gatewayNamespace: gatewayNamespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
 	if project := env["GATEWAY_COMPUTE_PROJECT_ID"]; project != "" {
 		deployments.vm = compute.NewGCEVmClient(compute.NewComputeHTTPClient(project, &compute.MetadataTokenProvider{}, nil))
 	}
@@ -547,10 +551,11 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			return nil, fmt.Errorf("configure sleep driver: %w", drvErr)
 		}
 	}
+	targetGatewayNS := deployments.gatewayNS()
 	sleepSupervisor := &SupervisorSleepClient{
 		PrivateKey: env["FLEET_CONTROLLER_PRIVATE_KEY"],
 		Port:       valueOr(env["FLEET_CONTROLLER_PORT"], "3003"),
-		Namespace:  namespace,
+		Namespace:  targetGatewayNS,
 		Now:        nowFn,
 	}
 	sleepOrchestrator := adminapi.NewSleepWakeOrchestrator(adminapi.SleepWakeOrchestratorDeps{
@@ -558,7 +563,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Driver:         drv,
 		Supervisor:     sleepSupervisor,
 		TryLockGateway: deployments.tryGatewayMutation,
-		Namespace:      namespace,
+		Namespace:      targetGatewayNS,
 		OwnerIdentity:  leaderCfg.Identity,
 		Now:            nowFn,
 		Log:            logFn,
@@ -618,7 +623,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			Supervisor:     sleepSupervisor,
 			WakeGateway:    deployments.wakeGateway,
 			TryLockGateway: deployments.tryGatewayMutation,
-			Namespace:      namespace,
+			Namespace:      targetGatewayNS,
 			OwnerIdentity:  leaderCfg.Identity,
 			IdleSleepMs:    idleSleepMs,
 			Now:            nowFn,
@@ -629,6 +634,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 
 		runner := loops.NewBackgroundLoopRunner(logger)
+		if fleet != nil {
+			_ = runner.Register(loops.BackgroundLoopSpec{Name: "openshell-workspaces", Interval: 15 * time.Second, Tick: deployments.fleetTick})
+		}
 		deployments.wakeOperations = func() {
 			runner.Trigger("journal-operations")
 		}

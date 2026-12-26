@@ -13,6 +13,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
+const maxManifestBytes = 10 << 20
+
 var (
 	blobProject      = regexp.MustCompile("^[a-z0-9][a-z0-9-]*$")
 	blobMD5          = regexp.MustCompile("^[A-Za-z0-9+/]{22}==$")
@@ -140,6 +142,16 @@ func blobRequest(body recoveryObject, mode, action, slug string, s3 bool) (BlobS
 			cond := stringField(body, "ifGenerationMatch")
 			if !blobPrecondition.MatchString(cond) {
 				return in, "invalid_generation"
+			}
+			// Transitional rolling-upgrade compatibility: allow legacy
+			// gateway-supervisor pods that omit "size" during pre-stop drain to
+			// flush manifests without Content-Length signing. Whenever "size" is
+			// supplied, enforce bounds and sign Content-Length.
+			if _, specified := body["size"]; specified {
+				if !known || size <= 0 || size > maxManifestBytes {
+					return in, "invalid_size"
+				}
+				in.ContentLength = &size
 			}
 			in.ContentType = "application/json"
 			in.IfGenerationMatch = cond

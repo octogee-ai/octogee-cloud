@@ -300,12 +300,21 @@ func (s *Source) Deliver(ctx context.Context, c *net.UnixConn, meterUID uint32) 
 		return nil
 	}
 	j := s.journal
+	first := true
 	for {
 		if err := j.lockContext(ctx); err != nil {
 			return err
 		}
 		last := j.tail()
+		idle := j.ack.Last == last.Last
 		j.unlock()
+		// An empty source still proves the two-way authenticated channel.
+		if first && idle {
+			if err := send(ctx, nil); err != nil {
+				return err
+			}
+		}
+		first = false
 		if _, err := j.flush(ctx, destination{last.Worker, send}, last.Last); err != nil {
 			return err
 		}
@@ -327,17 +336,24 @@ func checkSocket(path string, uid uint32) error {
 	if !ValidObserverSocket(path) {
 		return errInvalid
 	}
-	for p := path; ; p = filepath.Dir(p) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Sys().(*syscall.Stat_t).Uid != uid || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm()&0007 != 0 {
+		return errInvalid
+	}
+	return checkParent(filepath.Dir(path), uid)
+}
+
+func checkParent(dir string, uid uint32) error {
+	for p := dir; ; p = filepath.Dir(p) {
 		info, err := os.Lstat(p)
 		if err != nil {
 			return err
 		}
 		owner := info.Sys().(*syscall.Stat_t).Uid
-		if p == path {
-			if owner != uid || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm()&0007 != 0 {
-				return errInvalid
-			}
-		} else if !info.IsDir() || owner != 0 && owner != uid || info.Mode().Perm()&0022 != 0 && (p == filepath.Dir(path) || info.Mode()&os.ModeSticky == 0) {
+		if !info.IsDir() || owner != 0 && owner != uid || info.Mode().Perm()&0022 != 0 && (p == dir || info.Mode()&os.ModeSticky == 0) {
 			return errInvalid
 		}
 		if p == "/" {
@@ -386,7 +402,7 @@ func (j *Journal) appendObservation(ctx context.Context, batch []usage.Event, bo
 	return j.appendLocked(batch)
 }
 
-func (j *Journal) receive(ctx context.Context, path string, uid uint32, wake chan<- struct{}, clock clockReader) error {
+func (j *Journal) receive(ctx context.Context, path string, uid uint32, wake chan<- struct{}, clock clockReader, readinessDir string) error {
 	if err := checkSocket(path, uid); err != nil {
 		return err
 	}
@@ -434,13 +450,27 @@ func (j *Journal) receive(ctx context.Context, path string, uid uint32, wake cha
 		if _, err := conn.Write(receipt[:]); err != nil {
 			return err
 		}
+		if readinessDir != "" {
+			lock, err := readyLock(ctx, readinessDir)
+			if err != nil {
+				return err
+			}
+			defer lock.Close()
+			readinessDir = ""
+		}
 	}
 }
 
 // Observe reconnects to one local trusted source. Drain independently so
 // pending events survive source outages and unavailable collectors never
 // block ingestion until the disk queue itself applies backpressure.
-func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint32) (result error) {
+func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint32) error {
+	return j.ObserveWithReadiness(ctx, s, path, uid, "")
+}
+
+// ObserveWithReadiness holds an exclusive lock on a private, meter-only
+// directory during authenticated intake. A crashed process leaves no marker.
+func (j *Journal) ObserveWithReadiness(ctx context.Context, s *Sender, path string, uid uint32, readinessDir string) (result error) {
 	boot, err := bootID()
 	if err != nil || !ValidObserverSocket(path) || !ValidPeerUID(uid) {
 		return errInvalid
@@ -461,7 +491,7 @@ func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint3
 	go func() {
 		defer close(finished)
 		for {
-			err := j.receive(ctx, path, uid, wake, linuxClock)
+			err := j.receive(ctx, path, uid, wake, linuxClock, readinessDir)
 			// Clock noise closes the stream without an acknowledgment. The
 			// source still owns the same observation for the next connection.
 			if errors.Is(err, errStorage) || errors.Is(err, ErrRetryExpired) || errors.Is(err, errInvalid) || errors.Is(err, bufio.ErrBufferFull) || errors.Is(err, os.ErrPermission) {
@@ -534,4 +564,41 @@ func (j *Journal) Observe(ctx context.Context, s *Sender, path string, uid uint3
 		case <-wake:
 		}
 	}
+}
+
+// IntakeReady is an exec probe for a dedicated meter mount. Concurrent
+// probes take compatible, shared locks so only the live meter can block them.
+func IntakeReady(dir string) bool {
+	f, err := os.Open(dir)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	return syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) == syscall.EWOULDBLOCK
+}
+
+func readyLock(ctx context.Context, dir string) (*os.File, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, errStorage
+	}
+	// Avoid a blocking syscall if the mount is misconfigured. A racing
+	// readiness probe only holds its shared lock for a single syscall.
+	for range 10 {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return f, nil
+		}
+		if err != syscall.EWOULDBLOCK {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			f.Close()
+			return nil, ctx.Err()
+		case <-time.After(time.Millisecond * 10):
+		}
+	}
+	f.Close()
+	return nil, errStorage
 }

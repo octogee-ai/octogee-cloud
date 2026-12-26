@@ -183,7 +183,7 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 		defer meter.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		if err := meter.receive(ctx, path, uid, make(chan struct{}, 1), linuxClock); err != errInvalid || len(meter.pending) != 0 {
+		if err := meter.receive(ctx, path, uid, make(chan struct{}, 1), linuxClock, ""); err != errInvalid || len(meter.pending) != 0 {
 			t.Fatalf("reserved peer accepted by meter: %v", err)
 		}
 		return
@@ -250,7 +250,7 @@ func TestLiveRejectsFalseEvidence(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- meter.receive(ctx, path, expected, make(chan struct{}, 1), clock) }()
+			go func() { done <- meter.receive(ctx, path, expected, make(chan struct{}, 1), clock, "") }()
 			if kind == "path" || kind == "uid" {
 				if err := <-done; err != errInvalid {
 					t.Fatal("unsafe endpoint", err)

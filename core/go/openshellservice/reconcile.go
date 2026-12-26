@@ -112,12 +112,31 @@ func (s *Service) guardLease(ctx context.Context, c *pool.Command, run admission
 			}
 			return err
 		}
+		// Compare fleet ownership before admitting any provider observation.
+		owner := map[string]string{}
+		if c.FleetBinding != "" {
+			// Serialize admission with claim rotation. The commit-time
+			// check below still fences a takeover during the provider call.
+			var current bool
+			err := tx.QueryRow(ctx, `SELECT true FROM openshell_test.fleet_claims WHERE workspace=$1 AND token=$2 FOR UPDATE`,
+				pool.WorkspaceName(c.AgentID), fleetDigest(*c, c.FleetClaim)).Scan(&current)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return pool.ErrStale
+			}
+			if err != nil {
+				return err
+			}
+			owner = map[string]string{"tenantId": c.TenantID, "builderId": c.BuilderID, "agentId": c.AgentID, "gatewayId": c.GatewayID}
+		}
 		tag, err := tx.Exec(ctx, `INSERT INTO openshell_test.lease_intents(placement,token,blocked)
  SELECT id,$6::text::uuid,false FROM openshell_test.placements
  WHERE id=$1 AND body->>'phase'='active'
  AND (body->>'expiresAt')::timestamptz=$2 AND body->>'workerId'=$3
- AND body->>'realm'=$4 AND (body->>'epoch')::numeric=$5::numeric FOR UPDATE
- ON CONFLICT DO NOTHING`, c.PlacementID, c.ExpiresAt, c.WorkerID, c.Realm, c.Epoch, token)
+ AND body->>'realm'=$4 AND (body->>'epoch')::numeric=$5::numeric
+ AND coalesce(body->>'fleetBinding','')=$7::text
+ AND body @> $8::jsonb FOR UPDATE
+ ON CONFLICT DO NOTHING`, c.PlacementID, c.ExpiresAt, c.WorkerID, c.Realm, c.Epoch, token,
+			c.FleetBinding, owner)
 		if err != nil {
 			return err
 		}
@@ -131,8 +150,11 @@ func (s *Service) guardLease(ctx context.Context, c *pool.Command, run admission
  SELECT FROM openshell_test.placements p LEFT JOIN openshell_test.lease_intents i ON i.placement=p.id
  WHERE p.id=$1 AND p.body->>'phase'='active' AND NOT coalesce(i.blocked,false)
  AND (p.body->>'expiresAt')::timestamptz=$2 AND p.body->>'workerId'=$3
- AND p.body->>'realm'=$4 AND (p.body->>'epoch')::numeric=$5::numeric)`,
-				c.PlacementID, c.ExpiresAt, c.WorkerID, c.Realm, c.Epoch).Scan(&busy)
+ AND p.body->>'realm'=$4 AND (p.body->>'epoch')::numeric=$5::numeric
+ AND coalesce(p.body->>'fleetBinding','')=$6::text
+ AND p.body @> $7::jsonb)`,
+				c.PlacementID, c.ExpiresAt, c.WorkerID, c.Realm, c.Epoch,
+				c.FleetBinding, owner).Scan(&busy)
 			if err != nil {
 				return err
 			}

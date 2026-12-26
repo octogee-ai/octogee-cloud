@@ -416,6 +416,68 @@ func (r *SleepStateRepo) AbortSleepPrep(ctx context.Context, gatewayID string, e
 	})
 }
 
+// ClaimExpiredSleepPrep atomically fences an expired sleeping_prep row by
+// transitioning sleeping_prep -> waking with sleep_epoch = sleep_epoch + 1 and
+// wake_mode = 'cold_boot'. Any racing CommitSleeping on expectedEpoch fails
+// with FenceMismatchError, and the row stays out of 'awake' until the caller
+// restores the Deployment and commits awake (or aborts wake).
+func (r *SleepStateRepo) ClaimExpiredSleepPrep(ctx context.Context, gatewayID string, expectedEpoch int64, owner string, nowMs, deadlineMs int64) (int64, error) {
+	key := sleepStateKey(gatewayID)
+	if strings.TrimSpace(gatewayID) == "" {
+		return 0, &MalformedRecordError{Record: key, Detail: "gatewayId is required"}
+	}
+	if expectedEpoch < 0 {
+		return 0, &MalformedRecordError{Record: key, Detail: "expectedEpoch must be non-negative"}
+	}
+	if strings.TrimSpace(owner) == "" {
+		return 0, &MalformedRecordError{Record: key, Detail: "transition owner is required"}
+	}
+	if deadlineMs < nowMs {
+		return 0, &MalformedRecordError{Record: key, Detail: "transition deadline must not precede nowMs"}
+	}
+
+	var newEpoch int64
+	err := r.session.Atomically(ctx, "sleepState.claimExpiredSleepPrep", func(fenced Session) error {
+		if fenced.ReadOnly() {
+			return &UnsupportedOperationError{Backend: "postgresql", Operation: "sleepState.claimExpiredSleepPrep", Reason: "write-in-read-only-transaction"}
+		}
+		rowsRaw, err := fenced.QueryRaw(
+			ctx,
+			`UPDATE $schema.gateway_sleep_state
+			 SET sleep_state = 'waking',
+			     sleep_epoch = sleep_epoch + 1,
+			     wake_mode = 'cold_boot',
+			     last_state_change_at = $4::bigint,
+			     transition_owner = $3::text,
+			     transition_started_at = $4::bigint,
+			     transition_deadline_at = $5::bigint,
+			     last_sleep_error = 'reaped: sleep_prep transition deadline expired'
+			 WHERE gateway_id = $1::text
+			   AND sleep_state = 'sleeping_prep'
+			   AND sleep_epoch = $2::bigint
+			 RETURNING sleep_epoch`,
+			gatewayID, expectedEpoch, owner, nowMs, deadlineMs,
+		)
+		if err != nil {
+			return TranslateWriteError(err, key)
+		}
+		rows, err := scanRows(rowsRaw)
+		if err != nil {
+			return TranslateWriteError(err, key)
+		}
+		if len(rows) > 0 {
+			epoch, ok := rowInt64(rows[0], "sleep_epoch")
+			if !ok {
+				return &MalformedRecordError{Record: key, Detail: "missing returned sleep_epoch"}
+			}
+			newEpoch = epoch
+			return nil
+		}
+		return failSleepStateFence(ctx, fenced, key, SleepStateSleepingPrep, &expectedEpoch)
+	})
+	return newEpoch, err
+}
+
 // BeginWake atomically transitions sleeping -> waking, increments sleep_epoch,
 // records the transition owner and deadline, and returns the new fencing epoch.
 func (r *SleepStateRepo) BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {

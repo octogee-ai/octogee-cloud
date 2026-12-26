@@ -242,4 +242,114 @@ describe("umbrella chart security hardening", () => {
     expect(env.MM_SERVICESETTINGS_ENABLEOUTGOINGWEBHOOKS).toBe("false");
     expect(env.MM_SERVICESETTINGS_ENABLELINKPREVIEWS).toBe("false");
   });
+
+  it("propagates custom gateway-edge.port and PodSnapshot RBAC across default-deny and isolated gateway namespace policies", () => {
+    const docs = parseAll(
+      chart.helmTemplate({
+        namespace: "octogee-test",
+        sets: {
+          "networkPolicy.enforceDefaultDeny": "true",
+          "networkPolicy.controlPlaneCidr": "172.16.0.0/28",
+          "networkPolicy.privateServicesCidr": "10.10.0.0/16",
+          "networkPolicy.serviceCidr": "10.96.0.0/12",
+          "projectRunner.apiServerEgressCidrs[0]": "10.0.0.1/32",
+          "gateway-edge.port": "3099",
+          "gatewayFleet.isolatedNamespace.enabled": "true",
+          "global.gatewayFleet.isolatedNamespace.enabled": "true",
+          "gatewayFleet.podSnapshots.enabled": "true",
+          "gatewayFleet.podSnapshots.gcsBucket": "gs-test-snapshots",
+          // Customize ONLY umbrella gatewayFleet.podSnapshots.* (not global.*)
+          "gatewayFleet.podSnapshots.policyName": "custom-sleep-policy",
+          "gatewayFleet.podSnapshots.storageConfigName": "custom-snap-storage",
+        },
+      }),
+    );
+
+    // 1. Custom gateway-edge.port (3099) is used consistently in glm-controller,
+    // octogee-api, gateway-router, and isolated gateway namespace NetworkPolicies.
+    const glmEgress = findParsed(docs, "NetworkPolicy", "glm-controller-egress");
+    const glmToGateway = (glmEgress?.spec.egress ?? []).find((rule: Doc) =>
+      (rule.to ?? []).some((peer: Doc) => peer.podSelector?.matchLabels?.app === "octogee-gateway"),
+    );
+    expect((glmToGateway?.ports ?? []).map((p: Doc) => p.port)).toEqual([3099, 3003]);
+
+    const glmIsoEgress = findParsed(docs, "NetworkPolicy", "glm-controller-to-gateway-namespace-egress");
+    expect((glmIsoEgress?.spec.egress?.[0]?.ports ?? []).map((p: Doc) => p.port)).toEqual([3099, 3003]);
+
+    const cpIsoEgress = findParsed(docs, "NetworkPolicy", "control-plane-to-gateway-namespace-egress");
+    expect((cpIsoEgress?.spec.egress?.[0]?.ports ?? []).map((p: Doc) => p.port)).toEqual([3099]);
+
+    const gwIsoIngress = findParsed(docs, "NetworkPolicy", "gateway-namespace-ingress");
+    const glmIngressRule = (gwIsoIngress?.spec.ingress ?? []).find((rule: Doc) =>
+      (rule.from ?? []).some((peer: Doc) => peer.podSelector?.matchLabels?.app === "glm-controller"),
+    );
+    expect((glmIngressRule?.ports ?? []).map((p: Doc) => p.port)).toEqual([3099, 3003]);
+
+    // 2. Step-1 safe upgrade default: useGatewayNamespace defaults to false so
+    // PodSnapshotPolicy and PodSnapshotStorageConfig stay in the control-plane
+    // namespace while Role/glm-controller-gateways installs the new RBAC first.
+    const policyDocDefault = findParsed(docs, "PodSnapshotPolicy", "custom-sleep-policy");
+    const storageDocDefault = findParsed(docs, "PodSnapshotStorageConfig", "custom-snap-storage");
+    expect(policyDocDefault?.metadata.namespace).toBe("octogee-test");
+    expect(storageDocDefault?.metadata.namespace).toBe("octogee-test");
+
+    // Step-2 opt-in: setting useGatewayNamespace=true moves both CRs into the
+    // isolated gateway namespace once Role/glm-controller-gateways RBAC is live.
+    const docsGatewayNs = parseAll(
+      chart.helmTemplate({
+        namespace: "octogee-test",
+        sets: {
+          "networkPolicy.enforceDefaultDeny": "true",
+          "networkPolicy.controlPlaneCidr": "172.16.0.0/28",
+          "networkPolicy.privateServicesCidr": "10.10.0.0/16",
+          "networkPolicy.serviceCidr": "10.96.0.0/12",
+          "projectRunner.apiServerEgressCidrs[0]": "10.0.0.1/32",
+          "gateway-edge.port": "3099",
+          "gatewayFleet.isolatedNamespace.enabled": "true",
+          "global.gatewayFleet.isolatedNamespace.enabled": "true",
+          "gatewayFleet.podSnapshots.enabled": "true",
+          "gatewayFleet.podSnapshots.useGatewayNamespace": "true",
+          "gatewayFleet.podSnapshots.gcsBucket": "gs-test-snapshots",
+          "gatewayFleet.podSnapshots.policyName": "custom-sleep-policy",
+          "gatewayFleet.podSnapshots.storageConfigName": "custom-snap-storage",
+        },
+      }),
+    );
+    const policyDocGwNs = findParsed(docsGatewayNs, "PodSnapshotPolicy", "custom-sleep-policy");
+    const storageDocGwNs = findParsed(docsGatewayNs, "PodSnapshotStorageConfig", "custom-snap-storage");
+    expect(policyDocGwNs?.metadata.namespace).toBe("octogee-test-gateways");
+    expect(storageDocGwNs?.metadata.namespace).toBe("octogee-test-gateways");
+
+    // Control-plane Role/glm-controller grants unscoped CRUD (so umbrella-only
+    // gatewayFleet.podSnapshots.* customizations are always authorized).
+    const cpRole = findParsed(docs, "Role", "glm-controller");
+    expect(cpRole).toBeDefined();
+    expect(cpRole!.rules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotmanualtriggers", "podsnapshots", "podsnapshotpolicies", "podsnapshotstorageconfigs"],
+      verbs: ["get", "list", "watch", "create", "update", "patch", "delete"],
+    });
+
+    // Isolated Role/glm-controller-gateways scopes mutations via resourceNames
+    // to the exact custom umbrella policy/storageConfig names.
+    const gwRole = findParsed(docs, "Role", "glm-controller-gateways");
+    expect(gwRole).toBeDefined();
+    expect(gwRole!.rules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotpolicies", "podsnapshotstorageconfigs"],
+      verbs: ["create", "list", "watch"],
+    });
+    expect(gwRole!.rules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotpolicies"],
+      resourceNames: ["custom-sleep-policy"],
+      verbs: ["get", "update", "patch", "delete"],
+    });
+    expect(gwRole!.rules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotstorageconfigs"],
+      resourceNames: ["custom-snap-storage"],
+      verbs: ["get", "update", "patch", "delete"],
+    });
+  });
 });

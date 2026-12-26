@@ -21,9 +21,12 @@ import (
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
 
+const readinessDir = "/run/meter-ready"
+
 type observerConfig struct {
-	Socket string `json:"socket"`
-	UID    uint32 `json:"uid"`
+	Readiness bool   `json:"readiness,omitempty"`
+	Socket    string `json:"socket"`
+	UID       uint32 `json:"uid"`
 }
 
 type config struct {
@@ -135,6 +138,9 @@ func (c config) collect(shutdown context.Context, rows []usage.Event) error {
 	}
 	defer sender.Close()
 	if o := c.Observer; o != nil {
+		if o.Readiness {
+			return j.ObserveWithReadiness(shutdown, sender, o.Socket, o.UID, readinessDir)
+		}
 		return j.Observe(shutdown, sender, o.Socket, o.UID)
 	}
 	ctx, cancel := context.WithTimeout(shutdown, time.Minute)
@@ -163,6 +169,12 @@ func main() {
 	if len(os.Args) != 2 {
 		fmt.Fprintln(os.Stderr, "usage: openshell-meter <config.json>")
 		os.Exit(2)
+	}
+	if os.Args[1] == "ready" {
+		if !producer.IntakeReady(readinessDir) {
+			os.Exit(1)
+		}
+		return
 	}
 	if err := run(os.Args[1]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
