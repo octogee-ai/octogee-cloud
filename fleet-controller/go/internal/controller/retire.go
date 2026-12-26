@@ -126,48 +126,7 @@ func recoveredBeforeServing(ctx context.Context, tx *platformstate.Store, root *
 	if err != nil || !recovered {
 		return false, err
 	}
-	return neverMovedIn(ctx, tx, root, owner)
-}
-
-// neverMovedIn reports that the current allocation has not served its owner. The
-// lease must show it, or its receipt once a later demand has replaced the lease.
-func neverMovedIn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord) (bool, error) {
-	a, lease := root.Allocation, owner.ActivationLease
-	requested := number(lease["requestedAt"])
-	if lease["leaseId"] == a.LeaseID && number(lease["generation"]) == int64(a.Generation) {
-		waiting := lease["status"] == "provisioning" || lease["status"] == "activating" || lease["status"] == "failed"
-		terminated := lease["operatorTerminateRequestedAt"] != nil && (lease["status"] == "returning" || lease["status"] == "parked")
-		if !waiting && !terminated || lease["targetGatewayId"] != root.GatewayID || lease["activeAt"] != nil {
-			return false, nil
-		}
-	} else {
-		receipts := map[string]map[string]any{}
-		for _, kind := range []string{"activated", "activation-failed", "returned"} {
-			receipt, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, kind)
-			if err != nil {
-				return false, err
-			}
-			receipts[kind] = receipt
-		}
-		receipt := receipts["activation-failed"]
-		if receipt == nil && receipts["returned"]["operatorTerminated"] == true {
-			receipt = receipts["returned"]
-		}
-		if receipts["activated"] != nil || receipt["gatewayId"] != root.GatewayID {
-			return false, nil
-		}
-		requested = number(receipt["requestedAt"])
-	}
-	if requested <= 0 {
-		return false, nil
-	}
-	moves, err := tx.Journal.ListOperationsForUID(ctx, owner.UID, "migrate-user", nil)
-	if err != nil {
-		return false, err
-	}
-	return !slices.ContainsFunc(moves, func(op platformstate.OperationRecord) bool {
-		return op.Input["toGatewayId"] == root.GatewayID && op.CutoverCommittedAt != nil && *op.CutoverCommittedAt >= requested
-	}), nil
+	return adminapi.NeverMovedIn(ctx, tx, root, owner)
 }
 
 func closingAccount(owner *platformstate.PlatformUserRecord) bool {
@@ -346,13 +305,7 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 				if err != nil {
 					return err
 				}
-				if recoveredNoVM {
-					movedOut, err := neverMovedIn(ctx, tx, root, owner)
-					if err != nil {
-						return err
-					}
-					absent = movedOut
-				}
+				absent = recoveredNoVM
 			}
 			withoutComputer = absent
 			if rt.VM == nil && !absent {
