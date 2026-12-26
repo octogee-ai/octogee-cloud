@@ -106,6 +106,37 @@ class Release(unittest.TestCase):
         seal(other)
         invoke(*verify, accept=False)
 
+    def test_signature_replaced_by_symlink_at_open(self):
+        other, _ = self.package_pair()
+        source, toolchain = "1" * 40, "2" * 64
+        signer = Ed25519PrivateKey.generate()
+        reviewer = signer.public_key().public_bytes_raw().hex()
+        request = kit.review_request(kit.compare(self.out, other), source, toolchain)
+        good = self.base / "review.sig"
+        good.write_bytes(signer.sign(request))
+        signature = self.base / "candidate.sig"
+        signature.write_bytes(bytes(64))
+        # Schedule the replacement immediately before the file opens. Use
+        # a child interpreter so the audit hook cannot affect other tests.
+        run = """
+import os, runpy, sys
+from pathlib import Path
+sys.argv = sys.argv[1:]
+path = Path(sys.argv[-1])
+def replace(event, args):
+    if event == "open" and args[0] == str(path) and not path.is_symlink():
+        path.unlink()
+        path.symlink_to(path.with_name("review.sig"))
+sys.addaudithook(replace)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        result = subprocess.run([sys.executable, "-IB", "-c", run, kit.__file__, "verify-review",
+                                 other, source, toolchain, reviewer, signature], timeout=10, capture_output=True)
+        self.assertTrue(signature.is_symlink())
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(b"Offline candidate rejected", result.stderr)
+        self.assertEqual(result.stdout, b"")
+
     def test_rotate_no_overwrite_or_cross_role_trust(self):
         kit.prepare(self.inputs, self.out)
         pin = kit.check(self.inputs, self.out)

@@ -88,9 +88,13 @@ def verify_review(runtime, revision, toolchain, reviewer, signature):
     # Reconstruct the exact signed bytes instead of parsing a supplied claim.
     worker.require(re.fullmatch("[0-9a-f]{64}", reviewer))
     key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(reviewer))
-    worker.require(stat.S_ISREG(signature.lstat().st_mode))
-    with signature.open("rb") as stream:
-        raw = stream.read(65)
+    fd = os.open(signature, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        worker.require(stat.S_ISREG(info.st_mode) and info.st_size == 64)
+        raw = os.read(fd, 65)
+    finally:
+        os.close(fd)
     worker.require(len(raw) == 64)
     key.verify(raw, review_request(material(runtime), revision, toolchain))
 
