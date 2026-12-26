@@ -28,6 +28,31 @@ function findParsed(docs: Doc[], kind: string, name: string, namespace?: string)
   );
 }
 
+const BASELINE_CAPABILITIES = [
+  "AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD",
+  "NET_BIND_SERVICE", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT",
+];
+
+function podSecurityViolations(level: string, pod: Doc): string[] {
+  if (level !== "baseline" && level !== "restricted") throw new Error(`Unexpected pod security level ${level}`);
+  const restricted = level === "restricted";
+  const allowed = restricted ? ["NET_BIND_SERVICE"] : BASELINE_CAPABILITIES;
+  const violations = ["hostNetwork", "hostPID", "hostIPC"].filter((field) => pod[field]);
+  for (const volume of pod.volumes ?? []) if (volume.hostPath) violations.push(`${volume.name}: hostPath`);
+  for (const container of [...(pod.initContainers ?? []), ...pod.containers]) {
+    const security = { ...pod.securityContext, ...container.securityContext };
+    const report = (problem: string) => violations.push(`${container.name}: ${problem}`);
+    if (security.privileged) report("privileged");
+    if (container.ports?.some((port: Doc) => port.hostPort)) report("hostPort");
+    for (const capability of security.capabilities?.add ?? []) if (!allowed.includes(capability)) report(capability);
+    if (!restricted) continue;
+    if (security.runAsNonRoot !== true || security.runAsUser === 0) report("runs as root");
+    if (security.allowPrivilegeEscalation !== false) report("privilege escalation");
+    if (!security.capabilities?.drop?.includes("ALL")) report("keeps default capabilities");
+  }
+  return violations;
+}
+
 describe("upstream runtime security primitives", () => {
   describe("networkPolicy.enforceDefaultDeny safe default and explicit opt-in", () => {
     let tempDir = "";
@@ -117,7 +142,7 @@ describe("upstream runtime security primitives", () => {
       expect(findParsed(docs, "NetworkPolicy", "gateway-namespace-default-deny")).toBeUndefined();
     });
 
-    it("renders restricted PSA namespace, RBAC, NetworkPolicies, and zero closed-product names by default", () => {
+    it("renders baseline PSA namespace with restricted audit, RBAC, NetworkPolicies, and zero closed-product names by default", () => {
       const rendered = chart.helmTemplate({
         namespace: "octogee-local",
         sets: BASE_ISO_SETS,
@@ -133,7 +158,7 @@ describe("upstream runtime security primitives", () => {
       expect(ns!.metadata.labels).toMatchObject({
         "octogee.io/gateway-fleet": "true",
         "octogee.io/control-namespace": "octogee-local",
-        "pod-security.kubernetes.io/enforce": "restricted",
+        "pod-security.kubernetes.io/enforce": "baseline",
         "pod-security.kubernetes.io/audit": "restricted",
         "pod-security.kubernetes.io/warn": "restricted",
       });
@@ -294,6 +319,34 @@ describe("upstream runtime security primitives", () => {
       expect(readDepEnv("octogee-api").GATEWAY_NAMESPACE).toBe(gwNs);
       expect(readDepEnv("gateway-router").GATEWAY_NAMESPACE).toBe(gwNs);
       expect(readDepEnv("mattermost-callback-router").GATEWAY_NAMESPACE).toBe(gwNs);
+    });
+
+    it.each([
+      ["shared", {}],
+      ["isolated", { gatewayClass: "isolated", imageProfile: "isolated", sizingTier: "s", rollStrategy: "recreate" }],
+    ])("admits a %s gateway pod into the gateway namespace", (_gatewayClass, values) => {
+      const namespace = findParsed(
+        parseAll(chart.helmTemplate({ namespace: "octogee-local", sets: BASE_ISO_SETS })),
+        "Namespace",
+        "octogee-local-gateways",
+      );
+      const sets = {
+        gatewayId: "audit",
+        "image.repository": "example/gateway",
+        "gatewayEdge.image.repository": "example/edge",
+        "env.mmSiteUrl": "https://example.test",
+        "env.mmInternalUrl": "http://mattermost:8065",
+        "gatewayEdge.publicAppOrigins[0]": "https://app-test.example.com",
+        ...values,
+      };
+      const rendered = execFileSync(
+        "helm",
+        ["template", "audit", "charts/octogee-gateway", ...Object.entries(sets).flatMap(([key, value]) => ["--set", `${key}=${value}`])],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      const pod = parseAll(rendered).find((doc) => doc.kind === "Deployment")!.spec.template.spec;
+
+      expect(podSecurityViolations(namespace!.metadata.labels["pod-security.kubernetes.io/enforce"], pod)).toEqual([]);
     });
 
     it("activates cleanly with a single global.gatewayFleet.isolatedNamespace.enabled=true flip, preserving extraIngressPeerApps and Builder VM rsync ingress", () => {
