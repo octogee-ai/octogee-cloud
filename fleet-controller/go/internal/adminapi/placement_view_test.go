@@ -509,3 +509,33 @@ func newPlacementFixture(t *testing.T, pool *pgxpool.Pool) *placementFixture {
 	})
 	return &placementFixture{t: t, db: platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema}), now: 1_795_006_800_000}
 }
+
+func TestMixedHeartbeatWriters(t *testing.T) {
+	rt := platformstate.FleetRegistryRecord{
+		Runtime: new("gce-vm"), WakeAssignment: "boot-a",
+		VM: placementRow{"status": "RUNNING", "startedAt": float64(3000)},
+		Heartbeat: placementRow{"status": "ready", "coachAssignment": "boot-a", "coachReadyForBoot": float64(0),
+			"coachObservedAt": float64(3100), "lastHeartbeatAt": float64(3100)},
+	}
+	if !waitingForVMHeartbeat(&rt) {
+		t.Fatal("accepted unconfirmed Coach")
+	}
+	// A legacy writer updates only the ordinary heartbeat fields.
+	rt.Heartbeat["lastHeartbeatAt"] = float64(3200)
+	if !waitingForVMHeartbeat(&rt) {
+		t.Fatal("ordinary heartbeat cleared pending Coach")
+	}
+	rt.Heartbeat["lastHeartbeatAt"] = float64(3300)
+	rt.Heartbeat["coachObservedAt"] = float64(3300)
+	rt.Heartbeat["coachReadyForBoot"] = float64(3000)
+	if waitingForVMHeartbeat(&rt) {
+		t.Fatal("fresh confirmation did not release gate")
+	}
+	rt.Heartbeat["coachReadyForBoot"] = float64(0)
+	rt.Heartbeat["lastHeartbeatAt"] = float64(4500)
+	rt.WakeAssignment = "boot-b"
+	rt.VM["startedAt"] = float64(4000)
+	if waitingForVMHeartbeat(&rt) {
+		t.Fatal("legacy boot inherited a pending receipt from another boot")
+	}
+}

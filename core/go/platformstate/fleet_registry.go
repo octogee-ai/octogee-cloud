@@ -184,6 +184,12 @@ func (r *FleetRegistryRecord) WakeReceiptCurrent() bool {
 // An unassigned VM has no channel to wait on. A legacy response to an
 // explicit probe only exempts its own assignment, not the next owner.
 func (r *FleetRegistryRecord) WakeGateActive() bool {
+	// A legacy poll can update lastHeartbeatAt during a leader handover.
+	// It cannot clear an explicit pending receipt for this owner and boot.
+	// WakeAssignment includes the VM identity, start time and owner epoch.
+	if boot, ok := rowInt64(r.Heartbeat, "coachReadyForBoot"); ok && boot == 0 && r.WakeOwnerMatches() {
+		return true
+	}
 	return r.WakeAssignment != "" && r.WakeReceiptCurrent() && (!r.WakeOwnerMatches() || r.Heartbeat["coachReadyForBoot"] != nil)
 }
 
