@@ -141,7 +141,7 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 		return rebuildAck("schedule export has no matching snapshot")
 	}
 	if r.automatic {
-		if ids, ok := savedAgentIDs(snap["agentIds"], r.slug); ok && (len(ids) > 1 || ids[0] != "octogee-"+r.slug+"-coach") {
+		if ids, ok := savedAgentIDs(snap["agentIds"], r.slug); ok {
 			if err := r.checkProjectOwners(ctx, ids, false); err != nil {
 				return err
 			}

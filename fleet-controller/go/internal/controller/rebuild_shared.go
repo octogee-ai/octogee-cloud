@@ -128,9 +128,6 @@ func (r *rebuildRun) bindLegacyDepartures(ctx context.Context) (*legacyReplay, e
 		return nil, errRebuildOwner
 	}
 	if _, bound := r.transfer.NativeExport["departedAgentIdsHash"]; bound {
-		if r.phase == "prepared" {
-			return nil, r.checkProjectOwners(ctx, departed, false)
-		}
 		return nil, nil
 	}
 	revision := r.transfer.Revision
@@ -236,10 +233,13 @@ func joinDepartures(roster, departed []string) ([]string, error) {
 // and a deleted project must not exist again. Once exclusion starts the move
 // must finish. The source provisions nothing for a quiescing tenant, so it can
 // only hold the deleted project's agent.
-func (r *rebuildRun) admitExclusion(ctx context.Context, tx *platformstate.Store, roster []string) error {
+func (r *rebuildRun) admitExclusion(ctx context.Context, tx *platformstate.Store, roster, checked []string) error {
 	held, err := r.withDeparted(roster)
 	if err != nil {
 		return err
+	}
+	if !slices.Equal(held, checked) {
+		return errRebuildOwner
 	}
 	exported, ok := savedAgentIDs(r.transfer.NativeExport["agentIds"], r.slug)
 	if !ok || !reflect.DeepEqual(r.transfer.NativeExport["agentIds"], nestedMap(r.transfer.NativeExport, "snapshot")["agentIds"]) {
@@ -293,10 +293,8 @@ func (r *rebuildRun) excludeShared(ctx context.Context, replay *legacyReplay) ([
 	if err := r.observeSource(ctx); err != nil {
 		return nil, err
 	}
-	if r.automatic && len(held) > len(agents) {
-		if err := r.checkProjectOwners(ctx, held, replay != nil); err != nil {
-			return nil, err
-		}
+	if err := r.checkProjectOwners(ctx, held, replay != nil); err != nil {
+		return nil, err
 	}
 	unmount := r.d.surge.UnmountForErasure
 	if r.automatic {
@@ -308,7 +306,7 @@ func (r *rebuildRun) excludeShared(ctx context.Context, replay *legacyReplay) ([
 	if err := r.observeSource(ctx); err != nil {
 		return nil, err
 	}
-	if err := r.checkProjectOwners(ctx, nil, true); err != nil {
+	if err := r.checkProjectOwners(ctx, held, true); err != nil {
 		return nil, err
 	}
 	return agents, nil
@@ -317,6 +315,11 @@ func (r *rebuildRun) excludeShared(ctx context.Context, replay *legacyReplay) ([
 // Even a valid project ID can equal a different workspace's primary coach.
 // Reject both mounted and incoming owners on the pinned source pod.
 func (r *rebuildRun) checkProjectOwners(ctx context.Context, ids []string, detached bool) error {
+	// Every ambiguous ID contains the project separator, even when
+	// it is the only primary coach in a workspace named like a project.
+	if !detached && !slices.ContainsFunc(ids, func(id string) bool { return strings.Contains(id, "-proj-") }) {
+		return nil
+	}
 	roster, err := r.d.surge.ErasureRoster(ctx, r.pod, r.from)
 	if err != nil {
 		return err
@@ -324,10 +327,7 @@ func (r *rebuildRun) checkProjectOwners(ctx context.Context, ids []string, detac
 	for _, owner := range slices.Concat(roster.Customers, roster.MigratingIn) {
 		if owner == r.slug {
 			if detached {
-				if ids == nil {
-					return rebuildAck("source gateway still lists the tenant")
-				}
-				return errRebuildOwner
+				return fmt.Errorf("%w: %w", errRebuildOwner, rebuildAck("source gateway still lists the tenant"))
 			}
 			continue
 		}

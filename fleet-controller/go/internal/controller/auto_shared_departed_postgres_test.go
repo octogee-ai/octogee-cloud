@@ -519,7 +519,7 @@ func TestPostgresSharedMoveRefusesOversizedExport(t *testing.T) {
 
 func TestSharedExclusionRequiresTransfer(t *testing.T) {
 	r := rebuildRun{automatic: true, op: &platformstate.OperationRecord{}}
-	if err := r.admitExclusion(t.Context(), nil, []string{"octogee-resil-coach"}); !errors.Is(err, errRebuildOwner) {
+	if err := r.admitExclusion(t.Context(), nil, []string{"octogee-resil-coach"}, nil); !errors.Is(err, errRebuildOwner) {
 		t.Fatalf("got %v, want ownership error", err)
 	}
 }
@@ -618,6 +618,43 @@ func TestPostgresSharedMoveRefusesOverlappingOwner(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPostgresSharedMoveRetainedOnlyOverlap(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"prepared", "excluding", "unmount"} {
+		t.Run(stage, func(t *testing.T) {
+			f := newAutoSharedFixture(t, "quiescing")
+			agent := f.addProject(t, "gone")
+			p := &sharedPairFake{source: []string{f.agent, agent}, jobs: []any{}, scratch: []any{}}
+			p.attach(t, f)
+			f.advance(t, "saved", "prepared")
+			collide := func() { p.incoming = []string{"resil-proj-gone"} }
+			if stage == "prepared" {
+				collide()
+				p.refused(t, f, "agent "+agent+" overlaps another tenant")
+				return
+			}
+			f.advance(t, "excluding")
+			if stage == "excluding" {
+				collide()
+				p.refusedUnmount(t, f)
+				return
+			}
+			p.onUnmount = collide
+			if err := f.d.durableRebuildStep(t.Context(), f.mustOp(t)); !errors.Is(err, errRebuildOwner) || f.mustOp(t).Output["phase"] != "excluding" {
+				t.Fatalf("confirmed conflicting unmount: %v", err)
+			}
+		})
+	}
+}
+
+func TestPostgresSharedMovePrimaryOnlyOverlap(t *testing.T) {
+	t.Parallel()
+	f := newAutoSharedWorkspace(t, "quiescing", "resil-proj-gone")
+	p := &sharedPairFake{source: []string{f.agent}, otherCustomers: []string{"resil"}, jobs: []any{}, scratch: []any{}}
+	p.attach(t, f)
+	p.refused(t, f, "agent "+f.agent+" overlaps another tenant")
 }
 
 func TestPostgresSharedMoveLegacyBindFailure(t *testing.T) {
