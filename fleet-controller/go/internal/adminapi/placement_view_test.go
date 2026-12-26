@@ -35,25 +35,31 @@ func TestResumedBuilderReadiness(t *testing.T) {
 	const now = int64(1797899508000)
 	root := platformstate.GatewayRoot{GatewayID: "builder", GatewayClass: "isolated", DesiredStatus: "running"}
 	for _, tc := range []struct {
-		name, power, want string
-		start, heartbeat  any
+		name, power, want           string
+		start, heartbeat, coachBoot any
 	}{
-		{"still suspended", "SUSPENDED", "booting", now - 300000, now - 77000},
-		{"power not yet observed", "", "booting", now - 14000, now - 1000},
-		{"guest provisioning", "PROVISIONING", "booting", now - 14000, now - 1000},
-		{"guest staging", "STAGING", "booting", now - 14000, now - 1000},
-		{"guest repairing", "REPAIRING", "booting", now - 14000, now - 1000},
-		{"running at wake boundary", "RUNNING", "ready", now - 14000, now - 14000},
-		{"heartbeat predates resume", "RUNNING", "booting", now - 14000, now - 77000},
-		{"missing heartbeat time", "RUNNING", "booting", now - 14000, nil},
-		{"missing boot time", "RUNNING", "booting", nil, now - 1000},
-		{"first fresh heartbeat", "RUNNING", "ready", now - 14000, now - 1000},
-		{"heartbeat expired", "RUNNING", "unreachable", now - 400000, now - 300000},
+		{"still suspended", "SUSPENDED", "booting", now - 300000, now - 77000, nil},
+		{"power not yet observed", "", "booting", now - 14000, now - 1000, nil},
+		{"guest provisioning", "PROVISIONING", "booting", now - 14000, now - 1000, nil},
+		{"guest staging", "STAGING", "booting", now - 14000, now - 1000, nil},
+		{"guest repairing", "REPAIRING", "booting", now - 14000, now - 1000, nil},
+		{"running at wake boundary", "RUNNING", "ready", now - 14000, now - 14000, nil},
+		{"heartbeat predates resume", "RUNNING", "booting", now - 14000, now - 77000, nil},
+		{"missing heartbeat time", "RUNNING", "booting", now - 14000, nil, nil},
+		{"missing boot time", "RUNNING", "booting", nil, now - 1000, nil},
+		{"first fresh heartbeat", "RUNNING", "ready", now - 14000, now - 1000, nil},
+		{"Coach still connecting", "RUNNING", "booting", now - 14000, now - 1000, 0},
+		{"Coach from previous boot", "RUNNING", "booting", now - 14000, now - 1000, now - 600000},
+		{"Coach confirmed this boot", "RUNNING", "ready", now - 14000, now - 1000, now - 14000},
+		{"heartbeat expired", "RUNNING", "unreachable", now - 400000, now - 300000, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := platformstate.FleetRegistryRecord{GatewayID: root.GatewayID, Runtime: new("gce-vm"),
 				VM: placementRow{"startedAt": tc.start}, VMInstance: placementRow{"replicas": 1},
 				Heartbeat: placementRow{"status": "ready", "startedAt": now - 600000, "lastHeartbeatAt": tc.heartbeat, "mountedCustomers": []any{"alex"}}}
+			if tc.coachBoot != nil {
+				rt.Heartbeat["coachReadyForBoot"] = tc.coachBoot
+			}
 			if tc.power != "" {
 				rt.VM["status"] = tc.power
 			}

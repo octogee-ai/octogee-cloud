@@ -29,17 +29,20 @@ type OpenClawProcessReport struct {
 }
 
 type GatewayFleetState struct {
-	Status          string                 `json:"status"`
-	Version         string                 `json:"version,omitempty"`
-	OpenClawVersion string                 `json:"openclawVersion,omitempty"`
-	StartedAt       *int64                 `json:"startedAt,omitempty"`
-	Users           []string               `json:"users"`
-	MigratingIn     []string               `json:"migratingIn,omitempty"`
-	ConfiguredUser  *ConfiguredUserReport  `json:"configuredBuilder,omitempty"`
-	OpenClawProcess *OpenClawProcessReport `json:"openclawProcess,omitempty"`
+	CoachConnectedAt *int64                 `json:"coachConnectedAt,omitempty"`
+	Status           string                 `json:"status"`
+	Version          string                 `json:"version,omitempty"`
+	OpenClawVersion  string                 `json:"openclawVersion,omitempty"`
+	StartedAt        *int64                 `json:"startedAt,omitempty"`
+	Users            []string               `json:"users"`
+	MigratingIn      []string               `json:"migratingIn,omitempty"`
+	ConfiguredUser   *ConfiguredUserReport  `json:"configuredBuilder,omitempty"`
+	OpenClawProcess  *OpenClawProcessReport `json:"openclawProcess,omitempty"`
 }
 
 type GatewayHeartbeatRecord struct {
+	CoachConnectedAt *int64                 `json:"-"`
+	HasAssignment    bool                   `json:"-"`
 	Status           string                 `json:"status"`
 	MountedCustomers []string               `json:"mountedCustomers"`
 	ConfiguredUser   *ConfiguredUserReport  `json:"configuredBuilder,omitempty"`
@@ -71,6 +74,15 @@ func ParseFleetStateResponse(raw []byte) *GatewayFleetState {
 	out := &GatewayFleetState{
 		Status: status,
 		Users:  users,
+	}
+	// Omission identifies older supervisors. A malformed or null receipt
+	// from a participating guest never establishes a fresh connection.
+	if raw, present := m["coachConnectedAt"]; present {
+		at, _ := raw.(float64)
+		if at <= 0 || at != float64(int64(at)) {
+			at = 0
+		}
+		out.CoachConnectedAt = new(int64(at))
 	}
 	if v, ok := m["version"].(string); ok && v != "" {
 		out.Version = v
@@ -306,6 +318,8 @@ func (p *Poller) applyObservation(ctx context.Context, gatewayID string, state *
 	mounted := IntersectMounted(state.Users, assigned)
 	rec := GatewayHeartbeatRecord{
 		Status:           state.Status,
+		HasAssignment:    len(assigned) > 0,
+		CoachConnectedAt: state.CoachConnectedAt,
 		MountedCustomers: mounted,
 		ConfiguredUser:   state.ConfiguredUser,
 		OpenClawProcess:  state.OpenClawProcess,

@@ -23,7 +23,16 @@ func waitingForVMHeartbeat(rt *platformstate.FleetRegistryRecord) bool {
 	}
 	started, ok := parseJSONNumberInt64(rt.VM["startedAt"])
 	at, reported := parseJSONNumberInt64(rt.Heartbeat["lastHeartbeatAt"])
-	return rt.VM["status"] != "RUNNING" || !ok || started <= 0 || !reported || at < started
+	if rt.VM["status"] != "RUNNING" || !ok || started <= 0 || !reported || at < started {
+		return true
+	}
+	// A responsive supervisor can precede the owner's Mattermost subscription.
+	// Empty Builders and older supervisors have no Coach gate.
+	if raw := rt.Heartbeat["coachReadyForBoot"]; raw != nil {
+		boot, valid := parseJSONNumberInt64(raw)
+		return !valid || boot != started
+	}
+	return false
 }
 
 func sleepSummaryView(s *platformstate.GatewaySleepState) map[string]any {

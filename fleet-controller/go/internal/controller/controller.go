@@ -1062,6 +1062,12 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 		return d.gatewayNS()
 	}
 	client := &heartbeat.FleetStateClient{PrivateKey: d.env["FLEET_CONTROLLER_PRIVATE_KEY"], ResolveBaseURL: func(id string) string { return fleetURL(records[id], resolveNS(id), port) }, Logger: logger, Now: nowFn}
+	client.WakeCoachSlug = func(id string) string {
+		if isolated[id] {
+			return wakeCoachSlug(records[id])
+		}
+		return ""
+	}
 	return heartbeat.PollerDeps{
 		ListGatewayIDs: func(ctx context.Context) ([]string, error) {
 			roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
@@ -1095,6 +1101,9 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			report := heartbeatReport(id, ns, rec)
 			if runtime := records[id]; value(runtime.Runtime) == "gce-vm" {
 				report["internalUrl"] = fleetURL(runtime, ns, "18789")
+				if isolated[id] {
+					recordWakeCoach(report, runtime, rec, nowFn().UnixMilli())
+				}
 			}
 			if sameHeartbeat(records[id].Heartbeat, report, nowFn().UnixMilli()) {
 				return nil
