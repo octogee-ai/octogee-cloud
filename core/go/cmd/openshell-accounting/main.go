@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -43,7 +44,16 @@ func decode(input io.Reader) (request, error) {
 		var decoded request
 		const limit = 4 << 20
 		b, err := io.ReadAll(io.LimitReader(input, limit+1))
-		if err != nil || len(b) > limit || jsonv2.Unmarshal(b, &decoded, jsonv2.RejectUnknownMembers(true)) != nil {
+		// Count before expanding tiny JSON objects into a large slice.
+		count := 0
+		bound := jsonv2.UnmarshalFromFunc(func(_ *jsontext.Decoder, _ *service.ClockProof) error {
+			count++
+			if count > service.MaxClockProofs {
+				return pool.ErrInvalid
+			}
+			return errors.ErrUnsupported // use the default strict decoder
+		})
+		if err != nil || len(b) > limit || jsonv2.Unmarshal(b, &decoded, jsonv2.RejectUnknownMembers(true), jsonv2.WithUnmarshalers(bound)) != nil {
 			err = pool.ErrInvalid
 		}
 		done <- result{decoded, err}
@@ -121,12 +131,12 @@ func run(ctx context.Context, r request) (any, error) {
 }
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
 	r, err := decode(os.Stdin)
 	if err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		var result any
 		result, err = run(ctx, r)
+		cancel()
 		if err == nil && json.NewEncoder(os.Stdout).Encode(result) == nil {
 			return
 		}

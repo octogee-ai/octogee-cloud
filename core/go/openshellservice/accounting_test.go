@@ -1,9 +1,12 @@
 package openshellservice
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"strings"
 	"testing"
 	"time"
@@ -214,5 +217,70 @@ func TestUsageArchiveUnrelatedProofs(t *testing.T) {
 	next, err := a.Refresh(ctx, q, 1, []ClockProof{{Sample: sample, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), raw...))}})
 	if err != nil || next.Revision != original.Revision || next.WitnessDigest != original.WitnessDigest {
 		t.Fatal("unrelated boot charged a correction", next, err)
+	}
+}
+
+func TestUsageArchiveFutureClock(t *testing.T) {
+	ctx := t.Context()
+	s, q, _ := journal(t)
+	q.FromMS = time.Now().UTC().Truncate(24 * time.Hour).Add(-48 * time.Hour).UnixMilli()
+	q.ToMS = q.FromMS + 86400000
+	db := shiftedClock(t, s, time.Now())
+	db.mustExec(t, ctx, `CREATE FUNCTION openshell_test.statement_timestamp() RETURNS timestamptz LANGUAGE SQL STABLE
+ AS $$ SELECT pg_catalog.statement_timestamp()+interval '1500 milliseconds' $$`)
+	pub, priv, err := ed25519.GenerateKey(nil)
+	requireOK(t, err)
+	a := UsageArchive{DB: db.db, Authority: pub}
+	requireOK(t, a.Install(ctx))
+	c := ClockSample{WorkerID: "node", BootID: "boot", MonotonicMS: 20000, UTCMS: time.Now().Add(time.Second).UnixMilli(), UncertaintyMS: 10}
+	b, err := json.Marshal(c)
+	requireOK(t, err)
+	_, err = a.Refresh(ctx, q, 0, []ClockProof{{Sample: c, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), b...))}})
+	if !errors.Is(err, pool.ErrInvalid) {
+		t.Fatal("accepted time beyond operator clock", err)
+	}
+}
+
+type cancelReplay struct{ cancel context.CancelFunc }
+
+func (c cancelReplay) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return ctx
+}
+func (c cancelReplay) TraceQueryEnd(_ context.Context, _ *pgx.Conn, d pgx.TraceQueryEndData) {
+	if d.CommandTag.String() == "FETCH 0" {
+		c.cancel()
+	}
+}
+
+func TestUsageArchiveCanceledReplay(t *testing.T) {
+	s, q, _ := journal(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg := s.db.Config()
+	cfg.ConnConfig.Tracer = cancelReplay{cancel}
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	requireOK(t, err)
+	defer db.Close()
+	pub, priv, err := ed25519.GenerateKey(nil)
+	requireOK(t, err)
+	a := UsageArchive{DB: db, Authority: pub}
+	requireOK(t, a.Install(ctx))
+	q.FromMS = time.Now().UTC().Truncate(24 * time.Hour).Add(-48 * time.Hour).UnixMilli()
+	q.ToMS = q.FromMS + 86400000
+	proofs := make([]ClockProof, 4096)
+	for i := range proofs {
+		c := ClockSample{WorkerID: "node", BootID: "boot", MonotonicMS: int64(i), UTCMS: q.FromMS + int64(i)}
+		b, err := json.Marshal(c)
+		requireOK(t, err)
+		proofs[i] = ClockProof{Sample: c, Signature: ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), b...))}
+	}
+	// A bad final signature makes continued verification after cancellation
+	// observable without depending on machine speed.
+	proofs[len(proofs)-1].Signature[0] ^= 1
+	if _, err = a.Refresh(ctx, q, 0, proofs); !errors.Is(err, context.Canceled) {
+		t.Fatal("continued verifying after canceled replay", err)
+	}
+	if _, err = a.Refresh(t.Context(), q, 0, nil); err != nil {
+		t.Fatal("maintenance stayed locked", err)
 	}
 }

@@ -55,3 +55,15 @@ func TestOpenRequestPipe(t *testing.T) {
 		}
 	})
 }
+
+func TestOversizeProofRequest(t *testing.T) {
+	request := func(n int) string {
+		return `{"op":"refresh","environment":"test","expectedRevision":0,"proofs":[` + strings.Repeat("{},", n-1) + "{}]}"
+	}
+	if _, err := decode(strings.NewReader(request(4097))); err == nil {
+		t.Fatal("oversized bundle reached the database boundary")
+	}
+	if r, err := decode(strings.NewReader(request(4096))); err != nil || len(r.Proofs) != 4096 {
+		t.Fatal("maximum bundle rejected while decoding", err)
+	}
+}

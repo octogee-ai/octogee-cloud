@@ -28,6 +28,9 @@ type UsageArchive struct {
 
 const dayMS = int64(86400000)
 
+// MaxClockProofs bounds both JSON expansion and signature checks.
+const MaxClockProofs = 4096
+
 // Install needs a separate, disposable TEST ledger initialized by the pool.
 func (a UsageArchive) Install(ctx context.Context) error {
 	_, err := a.DB.Exec(ctx, `
@@ -87,10 +90,10 @@ func dayQuery(q usage.Query) bool {
 // Intersect all independent bounds on each boot's fixed UTC offset.
 // Each event needs coverage within 24 hours. A suspect observation
 // quarantines the boot, even when another sample is more favorable.
-func (a UsageArchive) reconcile(data projectionInput, proofs []ClockProof, now time.Time) (DailyTotals, error) {
+func (a UsageArchive) reconcile(ctx context.Context, data projectionInput, proofs []ClockProof, now time.Time) (DailyTotals, error) {
 	var totals DailyTotals
-	if len(proofs) > 4096 || len(proofs) > 0 && len(a.Authority) != ed25519.PublicKeySize {
-		return totals, pool.ErrInvalid
+	if err := ctx.Err(); err != nil {
+		return totals, err
 	}
 	type bounds struct {
 		minimum, maximum int64
@@ -105,10 +108,16 @@ func (a UsageArchive) reconcile(data projectionInput, proofs []ClockProof, now t
 	// Verify a fleet bundle but only commit evidence for boots in this
 	// owner's projection. Unrelated rotations must not spend revisions.
 	for _, e := range data.events {
+		if err := ctx.Err(); err != nil {
+			return totals, err
+		}
 		byBoot[usage.Source{WorkerID: e.WorkerID, BootID: e.BootID}] = bounds{}
 	}
 	digest := sha256.New()
 	for _, proof := range proofs {
+		if err := ctx.Err(); err != nil {
+			return totals, err
+		}
 		c := proof.Sample
 		key := usage.Source{WorkerID: c.WorkerID, BootID: c.BootID}
 		if c.WorkerID == "" || c.BootID == "" || len(c.WorkerID) > 256 || len(c.BootID) > 256 || c.MonotonicMS < 0 || c.UTCMS <= c.MonotonicMS || c.UTCMS > now.UnixMilli() || c.UncertaintyMS < 0 || c.UncertaintyMS > 100 {
@@ -140,6 +149,9 @@ func (a UsageArchive) reconcile(data projectionInput, proofs []ClockProof, now t
 	totals.WitnessDigest = hex.EncodeToString(digest.Sum(nil))
 	disputed := make(map[usage.Source]bool)
 	for _, e := range data.events {
+		if err := ctx.Err(); err != nil {
+			return totals, err
+		}
 		key := usage.Source{WorkerID: e.WorkerID, BootID: e.BootID}
 		b := byBoot[key]
 		i := sort.Search(len(b.times), func(i int) bool { return b.times[i] >= e.MonotonicMS-dayMS })
@@ -177,13 +189,18 @@ func (a UsageArchive) maintain(ctx context.Context, fn func(pgx.Tx, time.Time) e
 // A failed refresh leaves the previous, explicitly dated snapshot intact.
 func (a UsageArchive) Refresh(ctx context.Context, q usage.Query, expected int, proofs []ClockProof) (DailyUsage, error) {
 	var out DailyUsage
-	if !dayQuery(q) || q.ToMS-q.FromMS != dayMS || expected < 0 || expected > 64 {
+	if !dayQuery(q) || q.ToMS-q.FromMS != dayMS || expected < 0 || expected > 64 ||
+		len(proofs) > MaxClockProofs || len(proofs) > 0 && len(a.Authority) != ed25519.PublicKeySize {
 		return out, pool.ErrInvalid
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	err := a.maintain(ctx, func(tx pgx.Tx, now time.Time) error {
-		if q.ToMS > now.UnixMilli() || q.ToMS > time.Now().UnixMilli() {
+		cutoff := now
+		if local := time.Now(); local.Before(cutoff) {
+			cutoff = local
+		}
+		if q.ToMS > cutoff.UnixMilli() {
 			return pool.ErrInvalid
 		}
 		var expired bool
@@ -206,12 +223,18 @@ func (a UsageArchive) Refresh(ctx context.Context, q usage.Query, expected int, 
 		if err != nil {
 			return err
 		}
-		totals, err := a.reconcile(data, proofs, now)
+		totals, err := a.reconcile(ctx, data, proofs, cutoff)
 		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		r, err := data.project(q)
 		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		totals.Pending = r.Pending

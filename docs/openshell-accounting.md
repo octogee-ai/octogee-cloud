@@ -6,7 +6,7 @@ This operator command produces **provisional TEST snapshots**. It cannot execute
 
 Run from `core/go` with a dedicated local PostgreSQL database already initialized by the TEST pool. Use a private Unix socket, an operator-owned environment and the explicit `OCTOGEE_TEST_POSTGRES_DSN`. The command refuses TCP and fallback hosts. Restrict access to trusted operators. This is a database maintenance tool with access to all tenants. Never expose it to a gateway or tenant.
 
-Run `go build -o "$PRIVATE_DIR/openshell-accounting" ./cmd/openshell-accounting` with PRIVATE_DIR set to a private build directory. Each invocation reads one JSON object on stdin and emits JSON on success. Use exact field names, avoid duplicate fields and close stdin within one minute. Use the following requests individually.
+Run `go build -o "$PRIVATE_DIR/openshell-accounting" ./cmd/openshell-accounting` with PRIVATE_DIR set to a private build directory. Each invocation reads one JSON object on stdin and emits JSON on success. Use exact field names, avoid duplicate fields and close stdin within one minute. The database phase then gets a separate one-minute budget. Use the following requests individually.
 
 ```json
 {"op":"install","environment":"test"}
