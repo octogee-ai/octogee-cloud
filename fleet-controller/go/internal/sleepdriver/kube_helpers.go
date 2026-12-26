@@ -38,12 +38,33 @@ type KubeRESTClient interface {
 	Delete(ctx context.Context, path string, query map[string]string) (bool, error)
 }
 
-type gatewayPodInfo struct {
+// GatewayPodInfo describes an observed gateway Pod in Kubernetes.
+type GatewayPodInfo struct {
 	Name     string
 	UID      string
 	PodIP    string
 	NodeName string
 	Phase    string
+	Origin   string
+}
+
+// GatewayWorkloadStatus summarizes the live Kubernetes Deployment and Pod state
+// for a gateway so recovery logic can verify whether a pod is running or stopped
+// before mutating control-plane sleep state.
+type GatewayWorkloadStatus struct {
+	DeploymentExists          bool
+	DeploymentUID             string
+	DeploymentResourceVersion string
+	Replicas                  int
+	ActivePods                int
+	ReadyPod                  *GatewayPodInfo
+	AmbiguousRollout          bool
+}
+
+// IsFullyStopped reports whether no Deployment replicas are desired and no
+// Running/Pending gateway pods remain.
+func (s GatewayWorkloadStatus) IsFullyStopped() bool {
+	return (!s.DeploymentExists || s.Replicas == 0) && s.ActivePods == 0
 }
 
 func defaultNamespace(ns string) string {
@@ -95,6 +116,10 @@ func resolveCacheTier(target GatewaySleepTarget, ref SnapshotRef, useSnapshot bo
 }
 
 func scaleGatewayDeployment(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, replicas int, templateAnnotations map[string]any) error {
+	return scaleGatewayDeploymentWithPrecondition(ctx, client, namespace, gatewayID, replicas, "", "", templateAnnotations)
+}
+
+func scaleGatewayDeploymentWithPrecondition(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, replicas int, expectedUID, expectedResourceVersion string, templateAnnotations map[string]any) error {
 	spec := map[string]any{
 		"replicas": replicas,
 	}
@@ -106,15 +131,25 @@ func scaleGatewayDeployment(ctx context.Context, client KubeRESTClient, namespac
 		}
 	}
 	patch := map[string]any{"spec": spec}
+	meta := map[string]any{}
+	if strings.TrimSpace(expectedUID) != "" {
+		meta["uid"] = strings.TrimSpace(expectedUID)
+	}
+	if strings.TrimSpace(expectedResourceVersion) != "" {
+		meta["resourceVersion"] = strings.TrimSpace(expectedResourceVersion)
+	}
+	if len(meta) > 0 {
+		patch["metadata"] = meta
+	}
 	return client.PatchJSONMerge(ctx, deploymentPath(namespace, gatewayID), patch, nil)
 }
 
-// isDeterministicKubeRejection reports whether err is a definitive Kubernetes
+// IsDeterministicKubeRejection reports whether err is a definitive Kubernetes
 // API 4xx rejection proving the mutation was rejected before being applied or
 // queued (400, 403, 422). Ambiguous or concurrent errors (timeouts, network
 // drops, 404 from concurrent Deployment deletion, 409/429, 5xx) return false
-// so callers preserve ready snapshots/checkpoints.
-func isDeterministicKubeRejection(err error) bool {
+// so callers preserve ready snapshots/checkpoints or keep rows out of sleeping.
+func IsDeterministicKubeRejection(err error) bool {
 	var apiErr *kube.APIError
 	if !errors.As(err, &apiErr) {
 		return false
@@ -127,11 +162,160 @@ func isDeterministicKubeRejection(err error) bool {
 	}
 }
 
-func extractPodInfo(obj kube.K8sObject) gatewayPodInfo {
+func deploymentSpecReplicas(obj kube.K8sObject) int {
+	raw, exists := obj.Spec["replicas"]
+	if !exists || raw == nil {
+		return 1
+	}
+	switch v := raw.(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case int64:
+		return int(v)
+	default:
+		return 1
+	}
+}
+
+// InspectGatewayWorkload reads the gateway Deployment and its Pods to determine
+// whether replicas are scaled up and whether a Ready pod is currently serving.
+// It always re-reads the Deployment after listing pods and verifies that
+// existence, replicas, UID, and resourceVersion remained unchanged across the
+// pod list (repeating up to 3 attempts on mismatch) so Deployment A's identity
+// is never paired with Deployment B's pods and scale-up/scale-down races are
+// caught reliably.
+func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, edgePort int) (GatewayWorkloadStatus, error) {
+	if client == nil {
+		return GatewayWorkloadStatus{}, errors.New("InspectGatewayWorkload requires a Kubernetes client")
+	}
+	ns := defaultNamespace(namespace)
+	const maxInspectAttempts = 3
+
+	for attempt := 0; attempt < maxInspectAttempts; attempt++ {
+		var status GatewayWorkloadStatus
+
+		var dep kube.K8sObject
+		found, err := client.Get(ctx, deploymentPath(ns, gatewayID), &dep)
+		if err != nil {
+			return GatewayWorkloadStatus{}, fmt.Errorf("get deployment %s/%s: %w", ns, gatewayDeploymentName(gatewayID), err)
+		}
+		if found {
+			status.DeploymentExists = true
+			status.DeploymentUID = strings.TrimSpace(dep.Metadata.UID)
+			status.DeploymentResourceVersion = strings.TrimSpace(dep.Metadata.ResourceVersion)
+			status.Replicas = deploymentSpecReplicas(dep)
+		}
+
+		var list kube.K8sList[kube.K8sObject]
+		if err := client.List(ctx, podsCollectionPath(ns), map[string]string{
+			"labelSelector": gatewayPodLabelSelector(gatewayID),
+		}, &list); err != nil {
+			return GatewayWorkloadStatus{}, fmt.Errorf("list pods for gateway %s: %w", gatewayID, err)
+		}
+		var readyPod *GatewayPodInfo
+		for _, item := range list.Items {
+			if isPodRunningOrPending(item) {
+				status.ActivePods++
+			}
+			if info, ready := isPodReady(item); ready {
+				if readyPod == nil {
+					info.Origin = edgeOriginForPodIP(info.PodIP, edgePort)
+					cp := info
+					readyPod = &cp
+				} else if readyPod.Name != info.Name || readyPod.UID != info.UID {
+					status.AmbiguousRollout = true
+				}
+			}
+		}
+		if !status.AmbiguousRollout {
+			status.ReadyPod = readyPod
+		}
+
+		// Re-read the Deployment and confirm neither existence, replicas, UID,
+		// nor resourceVersion changed across the pod LIST so Deployment A's
+		// identity is never paired with Deployment B's pods and transient
+		// scale-up/scale-down races are detected.
+		var depRecheck kube.K8sObject
+		found2, err2 := client.Get(ctx, deploymentPath(ns, gatewayID), &depRecheck)
+		if err2 != nil {
+			return GatewayWorkloadStatus{}, fmt.Errorf("recheck deployment %s/%s: %w", ns, gatewayDeploymentName(gatewayID), err2)
+		}
+		var uid2, rv2 string
+		replicas2 := 0
+		if found2 {
+			uid2 = strings.TrimSpace(depRecheck.Metadata.UID)
+			rv2 = strings.TrimSpace(depRecheck.Metadata.ResourceVersion)
+			replicas2 = deploymentSpecReplicas(depRecheck)
+		}
+		if found2 == status.DeploymentExists &&
+			replicas2 == status.Replicas &&
+			uid2 == status.DeploymentUID &&
+			rv2 == status.DeploymentResourceVersion {
+			return status, nil
+		}
+	}
+	return GatewayWorkloadStatus{}, fmt.Errorf("deployment %s/%s changed during workload inspection", ns, gatewayDeploymentName(gatewayID))
+}
+
+// ScaleGatewayToZero reads the gateway Deployment's current UID and
+// resourceVersion, patches it to 0 replicas bound to that identity/version
+// (tolerating an already-deleted 404 Deployment), and waits until zero
+// Running/Pending pods remain.
+func ScaleGatewayToZero(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pollInterval time.Duration) error {
+	if client == nil {
+		return errors.New("ScaleGatewayToZero requires a Kubernetes client")
+	}
+	ns := defaultNamespace(namespace)
+	var dep kube.K8sObject
+	found, err := client.Get(ctx, deploymentPath(ns, gatewayID), &dep)
+	if err != nil {
+		return fmt.Errorf("get deployment %s/%s before scale-to-0: %w", ns, gatewayDeploymentName(gatewayID), err)
+	}
+	if !found {
+		return waitForZeroRunningPods(ctx, client, ns, gatewayID, pollInterval)
+	}
+	return ScaleGatewayToZeroBound(ctx, client, ns, gatewayID, pollInterval, dep.Metadata.UID, dep.Metadata.ResourceVersion)
+}
+
+// ScaleGatewayToZeroBound patches the gateway Deployment to 0 replicas bound
+// to the expectedUID and expectedResourceVersion observed before authorizing
+// cleanup (causing Kubernetes to reject with 409 Conflict if the Deployment was
+// replaced or modified in flight) and waits until zero Running/Pending pods
+// remain.
+func ScaleGatewayToZeroBound(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pollInterval time.Duration, expectedUID, expectedResourceVersion string) error {
+	if client == nil {
+		return errors.New("ScaleGatewayToZeroBound requires a Kubernetes client")
+	}
+	uid := strings.TrimSpace(expectedUID)
+	rv := strings.TrimSpace(expectedResourceVersion)
+	if uid == "" || rv == "" {
+		return fmt.Errorf("scale deployment %s/%s to 0 requires non-empty Deployment UID and resourceVersion", defaultNamespace(namespace), gatewayDeploymentName(gatewayID))
+	}
+	ns := defaultNamespace(namespace)
+	if err := scaleGatewayDeploymentWithPrecondition(ctx, client, ns, gatewayID, 0, uid, rv, nil); err != nil && !kube.IsNotFoundError(err) {
+		return fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(gatewayID), err)
+	}
+	return waitForZeroRunningPods(ctx, client, ns, gatewayID, pollInterval)
+}
+
+// WaitForGatewayZeroPods polls until zero Running or Pending pods remain for
+// gatewayID without issuing a Deployment PATCH (used when the Deployment was
+// already absent before cleanup was authorized so a newly created replacement
+// Deployment cannot be scaled down).
+func WaitForGatewayZeroPods(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pollInterval time.Duration) error {
+	if client == nil {
+		return errors.New("WaitForGatewayZeroPods requires a Kubernetes client")
+	}
+	return waitForZeroRunningPods(ctx, client, defaultNamespace(namespace), gatewayID, pollInterval)
+}
+
+func extractPodInfo(obj kube.K8sObject) GatewayPodInfo {
 	phase, _ := obj.Status["phase"].(string)
 	podIP, _ := obj.Status["podIP"].(string)
 	nodeName, _ := obj.Spec["nodeName"].(string)
-	return gatewayPodInfo{
+	return GatewayPodInfo{
 		Name:     obj.Metadata.Name,
 		UID:      obj.Metadata.UID,
 		PodIP:    strings.TrimSpace(podIP),
@@ -140,13 +324,13 @@ func extractPodInfo(obj kube.K8sObject) gatewayPodInfo {
 	}
 }
 
-func isPodReady(obj kube.K8sObject) (gatewayPodInfo, bool) {
+func isPodReady(obj kube.K8sObject) (GatewayPodInfo, bool) {
 	if obj.Metadata.DeletionTimestamp != "" {
-		return gatewayPodInfo{}, false
+		return GatewayPodInfo{}, false
 	}
 	info := extractPodInfo(obj)
 	if info.Phase != "Running" || info.PodIP == "" {
-		return gatewayPodInfo{}, false
+		return GatewayPodInfo{}, false
 	}
 	conds, _ := obj.Status["conditions"].([]any)
 	for _, raw := range conds {
@@ -160,7 +344,7 @@ func isPodReady(obj kube.K8sObject) (gatewayPodInfo, bool) {
 			return info, true
 		}
 	}
-	return gatewayPodInfo{}, false
+	return GatewayPodInfo{}, false
 }
 
 func isPodRunningOrPending(obj kube.K8sObject) bool {
@@ -173,7 +357,7 @@ func isPodRunningOrPending(obj kube.K8sObject) bool {
 	}
 }
 
-func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespace, gatewayID, preferredPodName, expectedPodUID string) (gatewayPodInfo, error) {
+func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespace, gatewayID, preferredPodName, expectedPodUID string) (GatewayPodInfo, error) {
 	ns := defaultNamespace(namespace)
 	preferredPodName = strings.TrimSpace(preferredPodName)
 	expectedPodUID = strings.TrimSpace(expectedPodUID)
@@ -182,19 +366,26 @@ func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespa
 	if err := client.List(ctx, podsCollectionPath(ns), map[string]string{
 		"labelSelector": gatewayPodLabelSelector(gatewayID),
 	}, &list); err != nil {
-		return gatewayPodInfo{}, fmt.Errorf("list pods for gateway %s: %w", gatewayID, err)
+		return GatewayPodInfo{}, fmt.Errorf("list pods for gateway %s: %w", gatewayID, err)
 	}
 
-	var preferredMatch *gatewayPodInfo
-	var readyMatch *gatewayPodInfo
-	var fallback *gatewayPodInfo
-	var competingReady *gatewayPodInfo
+	var preferredMatch *GatewayPodInfo
+	var readyMatch *GatewayPodInfo
+	var fallback *GatewayPodInfo
+	var competingReady *GatewayPodInfo
 	for _, item := range list.Items {
 		info := extractPodInfo(item)
 		if _, ready := isPodReady(item); ready {
 			uidDiffers := expectedPodUID != "" && info.UID != expectedPodUID
 			nameDiffers := preferredPodName != "" && info.Name != preferredPodName
 			if uidDiffers || nameDiffers {
+				if competingReady == nil {
+					cp := info
+					competingReady = &cp
+				}
+				continue
+			}
+			if readyMatch != nil && (readyMatch.Name != info.Name || readyMatch.UID != info.UID) {
 				if competingReady == nil {
 					cp := info
 					competingReady = &cp
@@ -208,10 +399,10 @@ func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespa
 		}
 		if preferredPodName != "" && info.Name == preferredPodName {
 			if item.Metadata.DeletionTimestamp != "" {
-				return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s is terminating", ns, preferredPodName)
+				return GatewayPodInfo{}, fmt.Errorf("target pod %s/%s is terminating", ns, preferredPodName)
 			}
 			if expectedPodUID != "" && info.UID != expectedPodUID {
-				return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s UID mismatch: got %q, expected %q", ns, preferredPodName, info.UID, expectedPodUID)
+				return GatewayPodInfo{}, fmt.Errorf("target pod %s/%s UID mismatch: got %q, expected %q", ns, preferredPodName, info.UID, expectedPodUID)
 			}
 			cp := info
 			preferredMatch = &cp
@@ -225,13 +416,13 @@ func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespa
 		}
 	}
 	if competingReady != nil {
-		return gatewayPodInfo{}, fmt.Errorf("gateway %s rollout in progress in namespace %s: competing ready pod %s (UID %q) conflicts with expected pod %q (UID %q)", gatewayID, ns, competingReady.Name, competingReady.UID, preferredPodName, expectedPodUID)
+		return GatewayPodInfo{}, fmt.Errorf("gateway %s rollout in progress in namespace %s: competing ready pod %s (UID %q) conflicts with expected pod %q (UID %q)", gatewayID, ns, competingReady.Name, competingReady.UID, preferredPodName, expectedPodUID)
 	}
 	if preferredPodName != "" {
 		if preferredMatch != nil {
 			return *preferredMatch, nil
 		}
-		return gatewayPodInfo{}, fmt.Errorf("target pod %s/%s not found", ns, preferredPodName)
+		return GatewayPodInfo{}, fmt.Errorf("target pod %s/%s not found", ns, preferredPodName)
 	}
 	if readyMatch != nil {
 		return *readyMatch, nil
@@ -240,9 +431,9 @@ func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespa
 		return *fallback, nil
 	}
 	if expectedPodUID != "" {
-		return gatewayPodInfo{}, fmt.Errorf("no active pod with UID %q found for gateway %s in namespace %s", expectedPodUID, gatewayID, ns)
+		return GatewayPodInfo{}, fmt.Errorf("no active pod with UID %q found for gateway %s in namespace %s", expectedPodUID, gatewayID, ns)
 	}
-	return gatewayPodInfo{}, fmt.Errorf("no active pod found for gateway %s in namespace %s", gatewayID, ns)
+	return GatewayPodInfo{}, fmt.Errorf("no active pod found for gateway %s in namespace %s", gatewayID, ns)
 }
 
 func waitForZeroRunningPods(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pollInterval time.Duration) error {
@@ -269,14 +460,14 @@ func waitForZeroRunningPods(ctx context.Context, client KubeRESTClient, namespac
 	}
 }
 
-func waitForReadyGatewayPod(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pollInterval time.Duration) (gatewayPodInfo, error) {
+func waitForReadyGatewayPod(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pollInterval time.Duration) (GatewayPodInfo, error) {
 	ns := defaultNamespace(namespace)
 	for {
 		var list kube.K8sList[kube.K8sObject]
 		if err := client.List(ctx, podsCollectionPath(ns), map[string]string{
 			"labelSelector": gatewayPodLabelSelector(gatewayID),
 		}, &list); err != nil {
-			return gatewayPodInfo{}, fmt.Errorf("list pods while waiting for restored gateway %s: %w", gatewayID, err)
+			return GatewayPodInfo{}, fmt.Errorf("list pods while waiting for restored gateway %s: %w", gatewayID, err)
 		}
 		for _, item := range list.Items {
 			if info, ready := isPodReady(item); ready {
@@ -284,7 +475,7 @@ func waitForReadyGatewayPod(ctx context.Context, client KubeRESTClient, namespac
 			}
 		}
 		if err := sleepContext(ctx, pollInterval); err != nil {
-			return gatewayPodInfo{}, fmt.Errorf("timed out waiting for ready pod for gateway %s: %w", gatewayID, err)
+			return GatewayPodInfo{}, fmt.Errorf("timed out waiting for ready pod for gateway %s: %w", gatewayID, err)
 		}
 	}
 }

@@ -97,57 +97,162 @@ func podSnapshotPath(namespace, name string) string {
 	return podSnapshotCollectionPath(namespace) + "/" + url.PathEscape(name)
 }
 
+const annotationSourcePodUID = "octogee.ai/source-pod-uid"
+
+func triggerHasGatewayEpochLabels(trigger map[string]any, gatewayID string, sleepEpoch int64) bool {
+	meta, _ := trigger["metadata"].(map[string]any)
+	labels, _ := meta["labels"].(map[string]any)
+	gwLabel, _ := labels["gateway-id"].(string)
+	epochLabel, _ := labels["octogee.ai/sleep-epoch"].(string)
+	return gwLabel == gatewayID && epochLabel == strconv.FormatInt(sleepEpoch, 10)
+}
+
+func triggerMatchesGatewayEpoch(trigger map[string]any, gatewayID string, sleepEpoch int64, expectedPodName, expectedPodUID string) bool {
+	if !triggerHasGatewayEpochLabels(trigger, gatewayID, sleepEpoch) {
+		return false
+	}
+	meta, _ := trigger["metadata"].(map[string]any)
+	if expectedPodName != "" {
+		spec, _ := trigger["spec"].(map[string]any)
+		targetPod, _ := spec["targetPod"].(string)
+		if targetPod != expectedPodName {
+			return false
+		}
+	}
+	if expectedPodUID != "" {
+		annotations, _ := meta["annotations"].(map[string]any)
+		sourceUID, _ := annotations[annotationSourcePodUID].(string)
+		if strings.TrimSpace(sourceUID) != expectedPodUID {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTarget) (SnapshotRef, error) {
 	if strings.TrimSpace(target.GatewayID) == "" {
 		return SnapshotRef{}, errors.New("gke-pod-snapshot Freeze requires target.GatewayID")
 	}
 	ns := defaultNamespace(target.Namespace)
+	triggerName := manualTriggerName(target.GatewayID, target.SleepEpoch)
+	wantPodName := strings.TrimSpace(target.PodName)
+	wantPodUID := strings.TrimSpace(target.PodUID)
 
-	podName := strings.TrimSpace(target.PodName)
-	podUID := strings.TrimSpace(target.PodUID)
-	nodeHint := ""
-	if podName == "" || podUID != "" {
-		pod, err := resolveActiveGatewayPod(ctx, d.client, ns, target.GatewayID, podName, podUID)
+	var podName, nodeHint string
+	var snapName, snapNode string
+	var sizeBytes int64
+	createdTrigger := false
+
+	// Before requiring a live pod, check if a PodSnapshotManualTrigger for
+	// (gatewayID, sleepEpoch) already completed with a Ready PodSnapshot so a
+	// retry after an ambiguous scale-to-0 (where the source pod already
+	// terminated) can recover cleanly. Always verify pod state first so a
+	// competing replacement pod or UID mismatch never reuses a stale snapshot.
+	if target.SleepEpoch > 0 {
+		var existingTrigger map[string]any
+		found, getErr := d.client.Get(ctx, podSnapshotTriggerPath(ns, triggerName), &existingTrigger)
+		if getErr == nil && found && triggerHasGatewayEpochLabels(existingTrigger, target.GatewayID, target.SleepEpoch) {
+			if existingSnap, failErr := parseTriggerSnapshotStatus(existingTrigger); failErr == nil && existingSnap != "" {
+				var snap map[string]any
+				snapFound, snapErr := d.client.Get(ctx, podSnapshotPath(ns, existingSnap), &snap)
+				if snapErr == nil && snapFound {
+					if ready, readyErr := isPodSnapshotReady(snap); readyErr == nil && ready {
+						var podList kube.K8sList[kube.K8sObject]
+						if listErr := d.client.List(ctx, podsCollectionPath(ns), map[string]string{
+							"labelSelector": gatewayPodLabelSelector(target.GatewayID),
+						}, &podList); listErr != nil {
+							return SnapshotRef{}, fmt.Errorf("list pods before reusing snapshot trigger %s/%s: %w", ns, triggerName, listErr)
+						}
+						activePods := 0
+						for _, item := range podList.Items {
+							if isPodRunningOrPending(item) {
+								activePods++
+							}
+						}
+						if activePods == 0 {
+							if !triggerMatchesGatewayEpoch(existingTrigger, target.GatewayID, target.SleepEpoch, wantPodName, wantPodUID) {
+								return SnapshotRef{}, fmt.Errorf("existing snapshot trigger %s/%s does not match target pod identity", ns, triggerName)
+							}
+							snapName = existingSnap
+							snapNode, sizeBytes = extractPodSnapshotMeta(snap)
+							nodeHint = snapNode
+						} else {
+							livePod, resolveErr := resolveActiveGatewayPod(ctx, d.client, ns, target.GatewayID, wantPodName, wantPodUID)
+							if resolveErr != nil {
+								return SnapshotRef{}, resolveErr
+							}
+							checkUID := wantPodUID
+							if checkUID == "" {
+								// Require live pod UID match when trigger recorded one.
+								meta, _ := existingTrigger["metadata"].(map[string]any)
+								ann, _ := meta["annotations"].(map[string]any)
+								if recUID, _ := ann[annotationSourcePodUID].(string); strings.TrimSpace(recUID) != "" {
+									checkUID = livePod.UID
+								}
+							}
+							if !triggerMatchesGatewayEpoch(existingTrigger, target.GatewayID, target.SleepEpoch, livePod.Name, checkUID) {
+								return SnapshotRef{}, fmt.Errorf("existing snapshot trigger %s/%s does not match live pod %s (%s)", ns, triggerName, livePod.Name, livePod.UID)
+							}
+							snapName = existingSnap
+							snapNode, sizeBytes = extractPodSnapshotMeta(snap)
+							nodeHint = snapNode
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if snapName == "" {
+		pod, err := resolveActiveGatewayPod(ctx, d.client, ns, target.GatewayID, wantPodName, wantPodUID)
 		if err != nil {
 			return SnapshotRef{}, err
 		}
 		podName = pod.Name
 		nodeHint = pod.NodeName
-	}
 
-	triggerName := manualTriggerName(target.GatewayID, target.SleepEpoch)
-	triggerMeta := map[string]any{
-		"name":      triggerName,
-		"namespace": ns,
-		"labels": map[string]string{
-			"gateway-id":             target.GatewayID,
-			"octogee.ai/sleep-epoch": strconv.FormatInt(target.SleepEpoch, 10),
-		},
-	}
-	if d.storageConfigName != "" {
-		triggerMeta["annotations"] = map[string]string{
-			"octogee.ai/snapshot-storage-config": d.storageConfigName,
+		triggerMeta := map[string]any{
+			"name":      triggerName,
+			"namespace": ns,
+			"labels": map[string]string{
+				"gateway-id":             target.GatewayID,
+				"octogee.ai/sleep-epoch": strconv.FormatInt(target.SleepEpoch, 10),
+			},
 		}
-	}
-	triggerObj := map[string]any{
-		"apiVersion": podSnapshotAPIGroupVersion,
-		"kind":       "PodSnapshotManualTrigger",
-		"metadata":   triggerMeta,
-		"spec": map[string]any{
-			"targetPod": podName,
-		},
-	}
+		annotations := map[string]string{}
+		if d.storageConfigName != "" {
+			annotations["octogee.ai/snapshot-storage-config"] = d.storageConfigName
+		}
+		if strings.TrimSpace(pod.UID) != "" {
+			annotations[annotationSourcePodUID] = strings.TrimSpace(pod.UID)
+		}
+		if len(annotations) > 0 {
+			triggerMeta["annotations"] = annotations
+		}
+		triggerObj := map[string]any{
+			"apiVersion": podSnapshotAPIGroupVersion,
+			"kind":       "PodSnapshotManualTrigger",
+			"metadata":   triggerMeta,
+			"spec": map[string]any{
+				"targetPod": podName,
+			},
+		}
 
-	if err := d.client.Create(ctx, podSnapshotTriggerCollectionPath(ns), triggerObj, nil); err != nil && !isKubeAlreadyExists(err) {
-		return SnapshotRef{}, fmt.Errorf("create PodSnapshotManualTrigger %s/%s: %w", ns, triggerName, err)
-	}
+		if err := d.client.Create(ctx, podSnapshotTriggerCollectionPath(ns), triggerObj, nil); err != nil {
+			if !isKubeAlreadyExists(err) {
+				return SnapshotRef{}, fmt.Errorf("create PodSnapshotManualTrigger %s/%s: %w", ns, triggerName, err)
+			}
+		} else {
+			createdTrigger = true
+		}
 
-	snapName, snapNode, sizeBytes, err := d.waitForPodSnapshotReady(ctx, ns, target.GatewayID, podName, triggerName)
-	if err != nil {
-		return SnapshotRef{}, err
-	}
-	if snapNode != "" {
-		nodeHint = snapNode
+		snapName, snapNode, sizeBytes, err = d.waitForPodSnapshotReady(ctx, ns, target.GatewayID, podName, triggerName)
+		if err != nil {
+			return SnapshotRef{}, err
+		}
+		if snapNode != "" {
+			nodeHint = snapNode
+		}
 	}
 
 	ref := SnapshotRef{
@@ -167,11 +272,10 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 	}
 
 	if err := scaleGatewayDeployment(ctx, d.client, ns, target.GatewayID, 0, nil); err != nil {
-		// Only delete the newly created snapshot on a deterministic API-server
-		// rejection (400/403/422) proving the patch was never applied. On
-		// ambiguous/concurrent errors (timeout, network error, 404, 5xx),
-		// preserve the snapshot for recovery.
-		if isDeterministicKubeRejection(err) {
+		// Only delete a snapshot newly created by THIS Freeze attempt on a
+		// deterministic API-server rejection (400/403/422). Never delete a
+		// recovered/pre-existing snapshot whose source pod may already be gone.
+		if createdTrigger && IsDeterministicKubeRejection(err) {
 			cleanupOrphan()
 		}
 		return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)
