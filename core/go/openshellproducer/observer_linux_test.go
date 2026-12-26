@@ -671,3 +671,77 @@ func TestLiveObserverSocketPath(t *testing.T) {
 		t.Fatal("rejected representable 107-byte path", err)
 	}
 }
+
+// The source may have discarded its copy once the meter accepted the
+// observation. Exercise the CLI's empty-input batch path after a reboot.
+func TestLivePreviousBootBatchDrain(t *testing.T) {
+	current, err := bootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := "0" + current[1:]
+	if previous == current {
+		previous = "1" + current[1:]
+	}
+	event := observation(1)
+	event.BootID = previous
+	event.Kind, event.WorkloadID, event.SessionID = usage.SessionStop, "workload", "session"
+	dir := privateDir(t)
+	meter, err := Open(dir, event.WorkerID, previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Append is the durability boundary immediately before the source receipt.
+	if err := meter.Append([]usage.Event{event}); err != nil {
+		t.Fatal(err)
+	}
+	if err := meter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if wrong, err := Open(dir, event.WorkerID, current); err == nil {
+		wrong.Close()
+		t.Fatal("new boot took over previous queue")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var posts atomic.Int32
+	sender := deliverySender(t, func(w http.ResponseWriter, r *http.Request) {
+		var got []usage.Event
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil || len(got) != 1 || got[0] != event {
+			t.Error("changed previous boot evidence", got, err)
+		}
+		if posts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	// First drain is unconfirmed. Reopen with the original binding, deliver
+	// exactly the same payload, then prove the checkpoint survived another exit.
+	for attempt, want := range []int{0, 1, 0} {
+		j, err := Open(dir, event.WorkerID, previous)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attempt == 0 {
+			uid := uint32(59244)
+			if !ValidPeerUID(uid) {
+				uid++
+			}
+			if err := j.Observe(ctx, sender, "/run/observer/events.sock", uid); err != errInvalid || posts.Load() != 0 {
+				t.Fatal("old boot permitted live intake or delivery", err)
+			}
+		}
+		n, err := j.Forward(ctx, sender, nil)
+		if closeErr := j.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if n != want || (err != nil) != (attempt == 0) {
+			t.Fatal("empty-input drain", attempt, n, err)
+		}
+	}
+	if posts.Load() != 2 {
+		t.Fatal("unexpected replay count", posts.Load())
+	}
+}

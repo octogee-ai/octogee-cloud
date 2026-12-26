@@ -267,10 +267,18 @@ func TestAllocationUncertainRemoval(t *testing.T) {
  BEGIN RAISE EXCEPTION 'lost'; END $$;
  CREATE CONSTRAINT TRIGGER lost AFTER UPDATE ON openshell_test.placements DEFERRABLE INITIALLY DEFERRED
  FOR EACH ROW WHEN (NEW.removed_at IS NOT NULL) EXECUTE FUNCTION openshell_test.lost_removal()`)
-				if err := s.Reconcile(ctx, c.PlacementID); err == nil {
+				err = s.Reconcile(ctx, c.PlacementID)
+				if err == nil {
 					t.Fatal("expected rejected commit")
 				}
-				<-b.started
+				select {
+				case id := <-b.started:
+					if id != c.PlacementID {
+						t.Fatal("unexpected cleanup target", id)
+					}
+				default:
+					t.Fatal("reconciliation failed before provider cleanup", err)
+				}
 				s.mustExec(t, ctx, "DROP TRIGGER lost ON openshell_test.placements")
 				if mode == "retry-clock" {
 					s = shiftedClock(t, s, p.ConfirmedAt.Add(time.Hour))
@@ -336,6 +344,16 @@ func TestAllocationSharesReportLimit(t *testing.T) {
 	requireOK(t, s.Collect(ctx, "node", []usage.Event{extra}))
 	if _, err := s.Report(ctx, q); !errors.Is(err, ErrReportLimit) {
 		t.Fatal("combined report exceeded budget", err)
+	}
+	// This is a bound on owner history, including facts outside the window.
+	// No watermarks yet prove that old evidence has been finalized.
+	end := events[1]
+	end.AttemptID, end.BootID = extra.AttemptID, extra.BootID
+	requireOK(t, s.Collect(ctx, "node", []usage.Event{end}))
+	q.FromMS = q.ToMS
+	q.ToMS += 1000
+	if _, err := s.Report(ctx, q); !errors.Is(err, ErrReportLimit) {
+		t.Fatal("empty window bypassed the owner history limit", err)
 	}
 }
 

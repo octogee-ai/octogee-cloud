@@ -23,6 +23,11 @@ class Payload(unittest.TestCase):
     def test_entry_requires_disabled_bytecode(self):
         self.invoke_entry("write-bytecode")
 
+    def test_offline_operations_require_qualified_entry(self):
+        for mode in ("initialize-mismatch", "recover-mismatch", "initialize-unset", "recover-unset", "recover"):
+            with self.subTest(mode=mode):
+                self.invoke_entry(mode)
+
     @unittest.skipUnless(sys.platform == "linux", "Linux descriptor paths")
     def test_serving_entry_pin_and_descriptor(self):
         for mode in ("match", "mismatch", "unset", "ordinary-path"):
@@ -36,8 +41,8 @@ class Payload(unittest.TestCase):
         runtime.chmod(0o755)
         shutil.copyfile(Path(runtime_entry.__file__), runtime / "entry.py")
         pin = hashlib.sha256((runtime / "entry.py").read_bytes()).hexdigest()
-        if mode in ("mismatch", "unset"):
-            pin = None if mode == "unset" else "0" * 64
+        if mode.endswith(("mismatch", "unset")):
+            pin = None if mode.endswith("unset") else "0" * 64
         (base / "worker.py").write_text(
             f"QUALIFIED_SHA256 = {pin!r}\nidentity = 'trusted base'\n"
             "def require(ok):\n"
@@ -64,16 +69,20 @@ root = Path(sys.argv[1])
 mode = sys.argv[3]
 path = str(root / "entry.py")
 fd = None
-if mode in ("match", "mismatch", "unset"):
+if mode != "ordinary-path":
     with open(path, "rb") as stream:
         fd = fcntl.fcntl(stream, fcntl.F_DUPFD, 32)
     path = f"/proc/self/fd/{fd}"
-command = "initialize" if mode in ("initialize", "write-bytecode") else "--bootstrap-fd"
-entry = runpy.run_path(path)
+command = ["--bootstrap-fd"]
+if mode.startswith(("initialize", "recover", "write-bytecode")):
+    command = ["initialize"]
+    if mode.startswith("recover"):
+        command.append("--recover")
+entry = runpy.run_path(path if sys.platform == "linux" else str(root / "entry.py"))
 start, digest = entry["start"], entry["digest"]
 start.__globals__.update(
     Path=lambda p: root if p == "/usr/lib/openshell-worker/runtime" else Path(p),
-    sys=SimpleNamespace(argv=[path, command], flags=sys.flags, path=sys.path,
+    sys=SimpleNamespace(argv=[path, *command], flags=sys.flags, path=sys.path,
                         modules=sys.modules, version_info=(3, 13), exit=sys.exit),
     digest=lambda path, owner: digest(path, os.getuid()),
 )
@@ -90,7 +99,7 @@ if fd is not None:
         flags = "-IS" if mode == "write-bytecode" else "-IBS"
         result = subprocess.run([sys.executable, flags, "-c", run, runtime, runtime_entry.digest(runtime, os.getuid()), mode],
                                 capture_output=True, text=True, timeout=10)
-        if mode in ("initialize", "match"):
+        if mode in ("initialize", "recover", "match"):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), "trusted base pinned runtime")
         else:

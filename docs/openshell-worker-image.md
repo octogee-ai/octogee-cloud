@@ -52,10 +52,10 @@ The script pins the mount directory by file descriptor, checks the device link, 
 
 ## Initialize an empty realm offline
 
-After binding the disk and before its first use, mount it on the isolated preparation host at the same path. Run the reviewed package as UID and GID 59243 with umask 0077 and a private mode 0700 volatile directory at `/run/openshell-worker`. Use an isolated network namespace with loopback only.
+After an independent review has pinned the entry digest in the launcher, mount the bound disk on the isolated preparation host at the same path before first use. Both initialization and recovery require this pin and the verified entry descriptor. This unpinned candidate refuses both commands. Run the launcher as UID and GID 59243 with umask 0077 and a private mode 0700 volatile directory at `/run/openshell-worker`. Use an isolated network namespace with loopback only.
 
 ```sh
-/usr/bin/python3 -IBS /usr/lib/openshell-worker/runtime/entry.py initialize --worker alpha --sentinel-name inventory-marker
+/usr/bin/python3 -IB /usr/lib/openshell-worker/worker.py initialize --worker alpha --sentinel-name inventory-marker
 ```
 
 The initializer locks the bound data directory and works in a private `.preparing-inventory-marker` directory. It opens no controller listener. After gateway shutdown it verifies the default workspace and the memberless marker, then publishes the directory and its SQLite sidecars together under `realm-<sentinelId>` without replacing any destination.
@@ -63,7 +63,7 @@ The initializer locks the bound data directory and works in a private `.preparin
 If the first initialization timed out, stopped or lost its output, keep the disk offline. Verify the same disk binding and worker identity, ensure the old process group is gone, and retry explicitly using the original marker name.
 
 ```sh
-/usr/bin/python3 -IBS /usr/lib/openshell-worker/runtime/entry.py initialize --recover --worker alpha --sentinel-name inventory-marker
+/usr/bin/python3 -IB /usr/lib/openshell-worker/worker.py initialize --recover --worker alpha --sentinel-name inventory-marker
 ```
 
 Recovery can finish incomplete staging or return the original ID if creation already committed. It refuses unexpected inventory and never creates a missing marker in a published directory. Preserve an ambiguous disk for investigation. Do not rename directories, clear files or use initialization to repair a serving realm. Before use, independently verify the resulting name and ID against the memberless marker and retain them outside the disk. Recovery never updates the externally trusted pins. The Helm route uses operator subject `openshell-pool-alpha` for worker `alpha`, role `operator` and provider `mtls`.

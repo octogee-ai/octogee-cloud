@@ -34,7 +34,21 @@ The reservation is in memory. A failed Record has no durability guarantee. Persi
 
 The source samples UTC against `CLOCK_BOOTTIME` and retains a single offset in its journal. The meter independently checks the offset on receipt. Both endpoints immediately retry a backwards or over-50-ms wall-clock sample up to twice, retaining the original monotonic timestamp. If all three samples are noisy, the meter disconnects without acknowledging and reconnects for replay. At the source, retain the exact transition returned with `ErrClockUnstable` and call `source.Retry` before recording any further transitions. A first transition without an anchor has `unixMs` zero until Retry resolves it. Never send that provisional value to the collector. A future monotonic timestamp blocks ingestion. An offset disagreement over one second returns `ErrClockOffset` at the source. Retain the assigned observation, reconcile the clocks, and retry the same event. At the meter this disagreement keeps the head unacknowledged, retries the connection, and leaves previously accepted evidence free to drain. Never skip the head to deliver later transitions. This detects discontinuities within a boot. Both processes share the host clock, so an independent trusted time service and controller-side reconciliation remain necessary. Never use these observations for settlement.
 
-The meter independently drains pending records on restart and retries unconfirmed controller delivery with backoff up to 30 seconds. A missing source or disconnected socket is retried each second. Invalid evidence or authorization stops intake. The meter allows up to three seconds from that failure to drain accepted events, including in-flight delivery and one final retry. It then reports the intake failure and leaves all unacknowledged events in the journal for restart. Normal signal shutdown preserves unacknowledged batches for restart. Preserve both journals across a reboot. Review any old boot backlog offline with the original boot identity and replay in order via the batch path. Never mix these journals with manual or allocation batches. The configured sender still requires a permitted private controller route. This change creates no VM upload path, new network listener or infrastructure.
+The meter independently drains pending records on a same-boot restart and retries unconfirmed controller delivery with backoff up to 30 seconds. A missing source or disconnected socket is retried each second. Invalid evidence or authorization stops intake. The meter allows up to three seconds from that failure to drain accepted events, including in-flight delivery and one final retry. It then reports the intake failure and leaves all unacknowledged events in the journal for restart. Normal signal shutdown preserves unacknowledged batches for restart. Preserve both journals across a reboot and follow the recovery procedure below. Never mix these journals with manual or allocation batches. The configured sender still requires a permitted private controller route. This change creates no VM upload path, new network listener or infrastructure.
+
+## Drain a previous boot after a reboot
+
+A source receipt means the meter has durably accepted a batch. The collector may still be unavailable when the machine reboots. Live observation refuses a previous boot ID. Use the existing batch command to drain the meter journal even if the source discarded its copy.
+
+1. Keep the prior meter directory intact and remove it from all live writers. Verify the retained worker ID, prior boot ID and exact volume against the trusted lifecycle log. Use a different empty journal for the new boot.
+2. Prepare a recovery configuration using the [batch example](#use). Omit the `observer` field. Keep the original `workerId`, `bootId` and `journalDir`. Verify the current controller pin and credentials for that same worker.
+3. Run the following command with empty input. Do not supply events, renumber records or substitute the current boot ID.
+
+```sh
+./openshell-meter /etc/meter/previous-boot.json < /dev/null
+```
+
+On an unconfirmed delivery, investigate the collector response and repeat this same command after recovery. Only an HTTP 204 advances a batch checkpoint. A successful repeat with no pending events sends nothing. Reconcile the acknowledged sequences against the trusted records before retiring the journal. An empty directory alone cannot establish delivery. Reconcile any separate source records lacking a meter receipt independently.
 
 ## Deployment boundaries
 

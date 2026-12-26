@@ -161,7 +161,6 @@ def initialize(private, worker_id, name, check, *, recover=False):
             check_realm(data, child, final)
             os.fsync(data)
         print(json.dumps({"sentinelName": name, "sentinelId": identifier}), flush=True)
-        check()
 
 
 def supervise(listener, healthy, database, identity, sentinel):

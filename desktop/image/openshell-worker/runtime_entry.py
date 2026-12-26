@@ -51,11 +51,15 @@ def start(expected):
         worker = importlib.util.module_from_spec(spec)
         sys.modules["worker"] = worker
         spec.loader.exec_module(worker)
-        if sys.argv[1:2] != ["initialize"]:
-            worker.require(sys.argv[0].startswith("/proc/self/fd/") and worker.QUALIFIED_SHA256)
-            with open(sys.argv[0], "rb") as entry:
-                worker.require(hashlib.file_digest(entry, "sha256").hexdigest() == worker.QUALIFIED_SHA256)
-            os.close(int(Path(sys.argv[0]).name))
+        # Offline initialization and recovery can change persistent state.
+        # They use the same verified launcher handoff as serving.
+        fd = int(Path(sys.argv[0]).name)
+        worker.require(fd > 2 and sys.argv[0] == f"/proc/self/fd/{fd}")
+        with os.fdopen(fd, "rb") as entry:
+            worker.require(worker.QUALIFIED_SHA256)
+            worker.require(os.path.samestat(os.fstat(fd), (root / "entry.py").lstat()))
+            entry.seek(0)
+            worker.require(hashlib.file_digest(entry, "sha256").hexdigest() == worker.QUALIFIED_SHA256)
         import worker_runtime
         worker_runtime.main()
     except Exception:

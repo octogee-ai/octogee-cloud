@@ -532,10 +532,18 @@ def check_attachment(vm):
     require(state[0]["source"].endswith(f"{zone}/disks/{instance}-state") and state[0]["mode"] == "READ_WRITE")
 
 
-def serve():
+@contextmanager
+def qualified_entry():
     require(QUALIFIED_SHA256)
     with RUNTIME.open("rb") as runtime:
+        require(runtime.fileno() > 2)
         require(hashlib.file_digest(runtime, "sha256").hexdigest() == QUALIFIED_SHA256)
+        runtime.seek(0)
+        yield runtime
+
+
+def serve():
+    with qualified_entry() as runtime:
         bootstrap(runtime)
 
 
@@ -612,6 +620,13 @@ def launch(runtime_fd, vm, bundle, data):
 def main():
     if sys.argv[1:] == ["serve"]:
         serve()
+        return
+    if sys.argv[1:2] == ["initialize"]:
+        require(os.getuid() == os.geteuid() == UID and os.getgid() == os.getegid() == UID)
+        with qualified_entry() as runtime:
+            fd = runtime.fileno()
+            os.set_inheritable(fd, True)
+            os.execve("/usr/bin/python3", ["/usr/bin/python3", "-IBS", f"/proc/self/fd/{fd}", *sys.argv[1:]], {})
         return
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["bind-state"])

@@ -86,6 +86,34 @@ def launch_initializer(root):
 
 
 class OfflineInitialization(TestCase):
+    def test_signal_during_publication_sync_preserves_success(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        data = root / "data"
+        staging = data / ".preparing-inventory-marker"
+        staging.mkdir(mode=0o700, parents=True)
+        database = staging / "gateway.db"
+        database.touch(mode=0o600)
+        with closing(sqlite3.connect(database, isolation_level=None)) as db:
+            seed_default(db)
+            seed_marker(db)
+        self.enterContext(mock.patch.object(worker_runtime.worker, "STATE", root))
+        self.enterContext(mock.patch.object(worker_runtime, "binding", return_value={"worker": "alpha"}))
+        published = data / "realm-stable-id"
+        sync = os.fsync
+
+        def interrupt(fd):
+            if published.exists() and os.path.samestat(os.fstat(fd), data.stat()):
+                signal.raise_signal(signal.SIGTERM)
+            sync(fd)
+
+        with (worker_runtime.cancellation() as check, mock.patch.object(os, "fsync", interrupt),
+              redirect_stdout(io.StringIO()) as output):
+            worker_runtime.initialize(root, "alpha", "inventory-marker", check=check, recover=True)
+            with self.assertRaises(worker_runtime.Stopping):
+                check()
+        self.assertEqual(os.listdir(data), [published.name])
+        self.assertEqual(json.loads(output.getvalue()), {"sentinelName": "inventory-marker", "sentinelId": "stable-id"})
+
     def test_orphan_gateway_keeps_recovery_fenced(self):
         check_fixture_runtime()
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -95,8 +123,9 @@ class OfflineInitialization(TestCase):
         self.enterContext(mock.patch.object(worker_runtime, "binding", return_value={"worker": "alpha"}))
         args = (root, "alpha", "inventory-marker")
         # Keep the package-first PYTHONPATH and the fixture working directory
-        # through both execs. Direct unittest runs also need the test directory.
-        paths = [os.environ.get("PYTHONPATH"), str(Path(__file__).resolve().parent)]
+        # through both execs. -P drops discovery's implicit worker directory.
+        tests = Path(__file__).resolve().parent
+        paths = [os.environ.get("PYTHONPATH"), str(tests), str(tests.parent)]
         proc = subprocess.Popen(
             [sys.executable, "-BP", "-c",
              "from test_worker_runtime import launch_initializer, Path, sys; launch_initializer(Path(sys.argv[1]))", root],

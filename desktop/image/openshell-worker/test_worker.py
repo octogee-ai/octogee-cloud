@@ -118,6 +118,32 @@ class Worker(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     worker.check_attachment(vm)
 
+    def test_offline_initializer_uses_verified_descriptor_without_metadata(self):
+        runtime = Path(self.enterContext(tempfile.TemporaryDirectory())) / "entry.py"
+        runtime.write_bytes(b"qualified")
+        self.enterContext(mock.patch.multiple(worker, RUNTIME=runtime, UID=os.getuid()))
+        self.enterContext(mock.patch.multiple(os, getgid=os.getuid, getegid=os.getuid))
+        metadata = self.enterContext(mock.patch.object(worker, "metadata"))
+        args = ["initialize", "--recover", "--worker", "alpha", "--sentinel-name", "inventory-marker"]
+        self.enterContext(mock.patch.object(worker.sys, "argv", ["worker.py", *args]))
+
+        def verify(program, argv, env):
+            fd = int(Path(argv[2]).name)
+            self.assertEqual(argv, [program, "-IBS", f"/proc/self/fd/{fd}", *args])
+            self.assertTrue(os.get_inheritable(fd))
+            self.assertEqual(os.pread(fd, 32, 0), b"qualified")
+            self.assertEqual(env, {})
+
+        with mock.patch.object(os, "execve", side_effect=verify) as start:
+            for pin in (None, "0" * 64):
+                with mock.patch.object(worker, "QUALIFIED_SHA256", pin), self.assertRaises(ValueError):
+                    worker.main()
+            start.assert_not_called()
+            with mock.patch.object(worker, "QUALIFIED_SHA256", worker.hashlib.sha256(b"qualified").hexdigest()):
+                worker.main()
+            start.assert_called_once()
+            metadata.assert_not_called()
+
     def test_runtime_descriptor_and_late_expiry(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         runtime = root / "runtime"
