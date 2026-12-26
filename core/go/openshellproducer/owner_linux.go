@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
+	"time"
 
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
@@ -141,16 +142,18 @@ func (o *Owner) Witness(a Confirmation) (Confirmation, error) {
 	if o.err != nil {
 		return Confirmation{}, o.err
 	}
-	if o.history == nil || a.BootID != o.cfg.BootID || a.WorkerID != o.cfg.WorkerID || a.Sequence != o.head.Count+1 || a.UnixMS != 0 || a.MonotonicMS != 0 || !activity(a.Kind) {
+	if o.history == nil || a.BootID != o.cfg.BootID || a.WorkerID != o.cfg.WorkerID || a.Sequence <= o.head.Count || a.Sequence > maxRecords || a.UnixMS != 0 || a.MonotonicMS != 0 || !activity(a.Kind) {
 		return Confirmation{}, errInvalid
 	}
-	if o.head.Count > 0 {
-		if !matchesClock(o.state.offset, offset) {
-			return Confirmation{}, ErrClockOffset
-		}
-		offset = o.state.offset
+	// More transitions may be acknowledged while the first placement
+	// lookup is outstanding. Pin one offset at the first observation,
+	// before any commit. Only Confirm advances the durable sequence.
+	if o.state.offset == 0 {
+		o.state.offset = offset
+	} else if !matchesClock(o.state.offset, offset) {
+		return Confirmation{}, ErrClockOffset
 	}
-	a.MonotonicMS, a.UnixMS = elapsed, offset+elapsed
+	a.MonotonicMS, a.UnixMS = elapsed, o.state.offset+elapsed
 	return a, nil
 }
 
@@ -331,7 +334,7 @@ func (s *activityState) apply(c LifecycleConfig, r ownerRecord, seq int64) error
 	if _, err := c.boundEvent(a, p, seq); err != nil {
 		return err
 	}
-	if !bootIDPattern.MatchString(a.Realm) || !bootIDPattern.MatchString(a.WorkspaceID) || a.MonotonicMS < s.elapsed || seq > 1 && a.UnixMS-a.MonotonicMS != s.offset {
+	if !bootIDPattern.MatchString(a.Realm) || !bootIDPattern.MatchString(a.WorkspaceID) || a.MonotonicMS < s.elapsed || s.offset != 0 && a.UnixMS-a.MonotonicMS != s.offset {
 		return errInvalid
 	}
 	if s.placements == nil {
@@ -341,7 +344,7 @@ func (s *activityState) apply(c LifecycleConfig, r ownerRecord, seq int64) error
 		s.sessions = make(map[ownerKey]ownerKey)
 	}
 	placement := identity(p.PlacementID)
-	b := identity(p.TenantID, p.BuilderID, p.WorkerID, p.Realm, p.WorkspaceID, p.ConfirmedAt.UTC().String(), fmt.Sprint(p.Epoch))
+	b := identity(p.TenantID, p.BuilderID, p.WorkerID, p.Realm, p.WorkspaceID, p.ConfirmedAt.UTC().Format(time.RFC3339Nano), fmt.Sprint(p.Epoch))
 	prior, known := s.placements[placement]
 	fenced := p.Phase != "active" || !p.FencedAt.IsZero()
 	if known && (prior.binding != b || prior.fenced && !fenced) {

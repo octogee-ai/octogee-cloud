@@ -51,9 +51,18 @@ func (o *Owner) recover(ctx context.Context) error {
 			return errStorage
 		}
 		st, err := o.root.Lstat(name)
-		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || st.Sys().(*syscall.Stat_t).Nlink != 1 {
+		if err != nil || name == ledgerScratch && st.Size() > maxBody+sha256.Size || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || st.Sys().(*syscall.Stat_t).Nlink != 1 {
 			return errStorage
 		}
+	}
+	// No event file or prior head can precede the initial checkpoint.
+	// Only the live writer may discard this sole, validated scratch file
+	// under the exclusive directory lock. Missing heads otherwise fail.
+	if o.history != nil && len(names) == 1 && names[0] == ledgerScratch {
+		if o.root.Remove(ledgerScratch) != nil || o.lock.Sync() != nil {
+			return errStorage
+		}
+		names = nil
 	}
 	if len(names) == 0 {
 		if o.history == nil {
