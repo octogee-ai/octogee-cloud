@@ -65,8 +65,8 @@ func (o *Owner) Stage(a Confirmation) error {
 // StageDispatch reserves a new workload or session on disk before the
 // final lease check. Only a known refusal before dispatch can discard this
 // provisional tail. On a crash it remains pending for independent review.
-// A speculative reservation is never a session clock. Capture effective
-// dispatch after admission. The writer must accept the new time in order.
+// Workload and session time both begin after admission. The writer
+// must accept the effective start time in sequence order.
 // Neither callback may call back into the owner.
 func (o *Owner) StageDispatch(a Confirmation, check func() error, accept func(Confirmation) error) (rejection, failure error) {
 	o.mu.Lock()
@@ -78,15 +78,18 @@ func (o *Owner) StageDispatch(a Confirmation, check func() error, accept func(Co
 	if err := o.stage(a, true); err != nil {
 		return nil, err
 	}
+	// A lookup can only be in flight for the first uncommitted ordinal.
+	// Do not invalidate it when reserving or withdrawing a later tail.
+	if len(before.Pending) == 0 {
+		o.dispatchEpoch++
+	}
 	rejection = check()
-	if rejection == nil && a.Kind == usage.SessionStart {
+	if rejection == nil {
 		elapsed, offset, err := clockReader(linuxClock).sample()
 		if err != nil || elapsed < a.MonotonicMS || !matchesClock(o.state.offset, offset) {
 			return nil, o.stop(ErrClockOffset)
 		}
 		a.MonotonicMS, a.UnixMS = elapsed, elapsed+o.state.offset
-	}
-	if rejection == nil {
 		rejection = accept(a)
 	}
 	if rejection != nil {

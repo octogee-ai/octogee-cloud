@@ -35,7 +35,8 @@ type Owner struct {
 	notify        chan struct{}
 	err           error
 	head          ownerHead
-	dispatchDirty bool // accepted dispatch awaiting the next atomic checkpoint
+	dispatchEpoch uint64 // reservations of the first uncommitted ordinal
+	dispatchDirty bool   // accepted dispatch awaiting the next atomic checkpoint
 	index         []recordIndex
 	issued        map[int64]Confirmation
 	state         activityState
@@ -223,6 +224,7 @@ func (o *Owner) Confirm(ctx context.Context, a Confirmation) error {
 		o.mu.Unlock()
 		return errInvalid
 	}
+	epoch := o.dispatchEpoch
 	o.mu.Unlock()
 
 	p, err := o.history.Placement(ctx, a.PlacementID, a.Epoch, a.Sequence)
@@ -242,6 +244,11 @@ func (o *Owner) Confirm(ctx context.Context, a Confirmation) error {
 	}
 	if o.err != nil || a.Sequence != o.head.Count+1 {
 		return o.replay(a)
+	}
+	// An empty queue before and after the lookup is insufficient proof:
+	// a dispatch may have reserved and then withdrawn this same ordinal.
+	if epoch != o.dispatchEpoch {
+		return errInvalid
 	}
 	elapsed, offset, err := clockReader(linuxClock).sample()
 	if err != nil {

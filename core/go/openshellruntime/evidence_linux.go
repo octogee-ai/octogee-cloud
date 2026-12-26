@@ -187,16 +187,14 @@ func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirm
 			if effective.UnixMS >= p.ExpiresAt.UnixMilli() || time.Now().UnixMilli() >= p.ExpiresAt.UnixMilli() {
 				return pool.ErrStale
 			}
-			if kind == usage.SessionStart {
-				// A concurrent stop may predate the effective timestamp.
-				// Withdraw only this unaccepted reservation, flush stops
-				// first, then repeat provider and controller admission.
-				w.clock.Lock()
-				queued := w.tail != finished
-				w.clock.Unlock()
-				if queued {
-					return yieldToStop
-				}
+			// A concurrent stop may predate the effective timestamp.
+			// Withdraw only this unaccepted reservation, flush stops
+			// first, then repeat provider and controller admission.
+			w.clock.Lock()
+			queued := w.tail != finished
+			w.clock.Unlock()
+			if queued {
+				return yieldToStop
 			}
 			stamped = effective
 			return nil

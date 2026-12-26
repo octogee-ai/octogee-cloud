@@ -157,10 +157,10 @@ func Run(ctx context.Context, cfg Config, history History, serve func(context.Co
 		}
 		return err
 	})
-	// RunOwner joins its watcher on exit. A lost stop during shutdown
-	// takes precedence over the parent's earlier cancellation cause.
-	if persistenceFailure != nil {
-		return persistenceFailure
+	// Cancellation can win the watcher race. Preserve both a failed stop
+	// and any independent checkpoint or descriptor failure from Close.
+	if persistenceFailure != nil && !errors.Is(err, persistenceFailure) {
+		return errors.Join(persistenceFailure, err)
 	}
 	if err == drained {
 		return nil
@@ -336,7 +336,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		go func() { defer close(checked); w.watchLease(probe, cancel, q, p, deadline) }()
 		defer func() { stop(); <-checked }()
 		defer func() { stopped, stopErr = w.write(leased, p, session, usage.SessionStop, nil, &base) }()
-		if err := work(leased); err != nil {
+		if err := w.execute(leased, deadline, work); err != nil {
 			return err
 		}
 		// Later caller cancellation during persistence cannot change an
@@ -353,6 +353,21 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		return e
 	}
 	return err
+}
+
+// The worker can fail while an accepted dispatch installs its cleanup
+// handlers. Its cancellation propagates asynchronously to caller contexts.
+func (w *worker) execute(leased context.Context, deadline time.Time, work func(context.Context) error) error {
+	if err := context.Cause(leased); err != nil {
+		return err
+	}
+	if !time.Now().Before(deadline) {
+		return pool.ErrStale
+	}
+	if err := context.Cause(w.ctx); err != nil {
+		return err
+	}
+	return work(leased)
 }
 
 // Check the exact active assignment on both sides of the provider read.
