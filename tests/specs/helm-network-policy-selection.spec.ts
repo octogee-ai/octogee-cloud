@@ -147,3 +147,34 @@ describe("the provisioning service's NetworkPolicies only add to policies that a
     expect(ingress["Deployment/mattermost"]).toContain("pod app=provisioning-service on TCP/8065");
   });
 });
+
+describe("fleet wake client network permissions", () => {
+  const clients = ["gateway-router", "mattermost-callback-router", "octogee-api"];
+  const controller = "pod app=glm-controller on TCP/8080";
+  const cases: Array<[string, Record<string, string>, boolean]> = [
+    ["absent", {}, false],
+    ["disabled", { "global.sleepWake.enabled": "false" }, false],
+    ["enabled", { "global.sleepWake.enabled": "true" }, true],
+    ["explicit URL", { "global.sleepWake.controllerUrl": "http://glm-controller-leader:8080" }, true],
+  ];
+
+  it.each(cases)("%s matches client configuration in both directions", (_label, sets, active) => {
+    const docs = render({ ...DEFAULT_DENY, ...sets });
+    const ingress = allowedPeersByWorkload(docs, "Ingress")["Deployment/glm-controller"]!;
+    const egress = allowedPeersByWorkload(docs, "Egress");
+    const peer = `pod app In (${clients.join(",")}) on TCP/8080`;
+    expect(ingress.includes(peer)).toBe(active);
+    for (const name of clients) {
+      const workload = docs.find(doc => doc.kind === "Deployment" && doc.metadata.name === name)!;
+      const env = workload.spec.template.spec.containers.flatMap((container: Document) => container.env ?? []);
+      expect(env.some((entry: Document) => entry.name === "SLEEP_WAKE_CONTROLLER_URL"), name).toBe(active);
+      expect(egress[`Deployment/${name}`]!.includes(controller), name).toBe(active);
+    }
+  });
+
+  it.each(cases)("%s also gates the standalone callback policy", (_label, sets, active) => {
+    const docs = render({ ...sets, "networkPolicy.enforceDefaultDeny": "false" });
+    const peers = allowedPeersByWorkload(docs, "Egress")["Deployment/mattermost-callback-router"]!;
+    expect(peers.includes(controller)).toBe(active);
+  });
+});
