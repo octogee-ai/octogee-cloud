@@ -126,48 +126,7 @@ func recoveredBeforeServing(ctx context.Context, tx *platformstate.Store, root *
 	if err != nil || !recovered {
 		return false, err
 	}
-	return neverMovedIn(ctx, tx, root, owner)
-}
-
-// neverMovedIn reports that the current allocation has not served its owner. The
-// lease must show it, or its receipt once a later demand has replaced the lease.
-func neverMovedIn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord) (bool, error) {
-	a, lease := root.Allocation, owner.ActivationLease
-	requested := number(lease["requestedAt"])
-	if lease["leaseId"] == a.LeaseID && number(lease["generation"]) == int64(a.Generation) {
-		waiting := lease["status"] == "provisioning" || lease["status"] == "activating" || lease["status"] == "failed"
-		terminated := lease["operatorTerminateRequestedAt"] != nil && (lease["status"] == "returning" || lease["status"] == "parked")
-		if !waiting && !terminated || lease["targetGatewayId"] != root.GatewayID || lease["activeAt"] != nil {
-			return false, nil
-		}
-	} else {
-		receipts := map[string]map[string]any{}
-		for _, kind := range []string{"activated", "activation-failed", "returned"} {
-			receipt, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, kind)
-			if err != nil {
-				return false, err
-			}
-			receipts[kind] = receipt
-		}
-		receipt := receipts["activation-failed"]
-		if receipt == nil && receipts["returned"]["operatorTerminated"] == true {
-			receipt = receipts["returned"]
-		}
-		if receipts["activated"] != nil || receipt["gatewayId"] != root.GatewayID {
-			return false, nil
-		}
-		requested = number(receipt["requestedAt"])
-	}
-	if requested <= 0 {
-		return false, nil
-	}
-	moves, err := tx.Journal.ListOperationsForUID(ctx, owner.UID, "migrate-user", nil)
-	if err != nil {
-		return false, err
-	}
-	return !slices.ContainsFunc(moves, func(op platformstate.OperationRecord) bool {
-		return op.Input["toGatewayId"] == root.GatewayID && op.CutoverCommittedAt != nil && *op.CutoverCommittedAt >= requested
-	}), nil
+	return adminapi.NeverMovedIn(ctx, tx, root, owner)
 }
 
 func closingAccount(owner *platformstate.PlatformUserRecord) bool {
@@ -209,6 +168,7 @@ type retirement struct {
 	user             *platformstate.PlatformUserRecord
 	removedPod       kube.GatewayPodDiagnostic
 	rebuildCandidate bool
+	withoutComputer  bool
 }
 
 // The broker records preStop start/completion on the root during Helm
@@ -323,6 +283,7 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 			return invalid("heartbeat")
 		}
 	}
+	var withoutComputer bool
 	if rt != nil && value(rt.Runtime) == "gce-vm" {
 		if isCandidate {
 			if owner == nil || (!expiredCandidate && claim["previousDesiredStatus"] != "paused") || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
@@ -339,6 +300,14 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 				return invalid("guest")
 			}
 			absent := adminapi.ClosingWithoutComputer(owner, rt)
+			if !absent && rt.VM == nil {
+				recoveredNoVM, err := adminapi.RecoveredWithoutComputer(ctx, tx, root, owner, rt)
+				if err != nil {
+					return err
+				}
+				absent = recoveredNoVM
+			}
+			withoutComputer = absent
 			if rt.VM == nil && !absent {
 				if owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id || rt.VMInstance != nil {
 					return invalid("archive")
@@ -356,7 +325,7 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 			}
 		}
 	}
-	r.root, r.rt, r.user, r.rebuildCandidate = root, rt, owner, isCandidate
+	r.root, r.rt, r.user, r.rebuildCandidate, r.withoutComputer = root, rt, owner, isCandidate, withoutComputer
 	return nil
 }
 
@@ -368,7 +337,7 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 		return nil, nil
 	}
 	rt, root := r.rt, r.root
-	if adminapi.ClosingWithoutComputer(r.user, rt) {
+	if r.withoutComputer || adminapi.ClosingWithoutComputer(r.user, rt) {
 		vm, err := d.unrecordedComputer(ctx, r.user.UID, root.GatewayID)
 		if err == nil && vm != nil {
 			err = errors.New("unrecorded computer still exists")

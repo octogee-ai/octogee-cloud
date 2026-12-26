@@ -2,8 +2,8 @@ package adminapi
 
 import (
 	"context"
-
 	"fmt"
+	"slices"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
@@ -88,6 +88,68 @@ func ClosingWithoutComputer(owner *platformstate.PlatformUserRecord, rt *platfor
 	return l != nil && (l.Status == "deletion_scheduled" || l.Status == "erasing") && h.Computer["gatewayId"] != rt.GatewayID && (h.HomeArchive["phase"] != "archived" || h.HomeArchive["gatewayId"] != rt.GatewayID)
 }
 
+// NeverMovedIn reports that the current allocation has not served its owner.
+// The lease must show it, or its receipt once a later demand has replaced the
+// lease.
+func NeverMovedIn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord) (bool, error) {
+	if root == nil || owner == nil || root.Allocation == nil {
+		return false, nil
+	}
+	a, lease := root.Allocation, owner.ActivationLease
+	requested := rollbackNumber(lease["requestedAt"])
+	if lease["leaseId"] == a.LeaseID && rollbackNumber(lease["generation"]) == int64(a.Generation) {
+		waiting := lease["status"] == "provisioning" || lease["status"] == "activating" || lease["status"] == "failed"
+		terminated := lease["operatorTerminateRequestedAt"] != nil && (lease["status"] == "returning" || lease["status"] == "parked")
+		if !waiting && !terminated || lease["targetGatewayId"] != root.GatewayID || lease["activeAt"] != nil {
+			return false, nil
+		}
+	} else {
+		receipts := map[string]map[string]any{}
+		for _, kind := range []string{"activated", "activation-failed", "returned"} {
+			receipt, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, kind)
+			if err != nil {
+				return false, err
+			}
+			receipts[kind] = receipt
+		}
+		receipt := receipts["activation-failed"]
+		if receipt == nil && receipts["returned"]["operatorTerminated"] == true {
+			receipt = receipts["returned"]
+		}
+		if receipts["activated"] != nil || receipt["gatewayId"] != root.GatewayID {
+			return false, nil
+		}
+		requested = rollbackNumber(receipt["requestedAt"])
+	}
+	if requested <= 0 {
+		return false, nil
+	}
+	moves, err := tx.Journal.ListOperationsForUID(ctx, owner.UID, "migrate-user", nil)
+	if err != nil {
+		return false, err
+	}
+	return !slices.ContainsFunc(moves, func(op platformstate.OperationRecord) bool {
+		return op.Input["toGatewayId"] == root.GatewayID && op.CutoverCommittedAt != nil && *op.CutoverCommittedAt >= requested
+	}), nil
+}
+
+// RecoveredWithoutComputer reports that an isolated gce-vm gateway was
+// recovered with zero workloads before it ever converged or created a VM.
+func RecoveredWithoutComputer(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord, rt *platformstate.FleetRegistryRecord) (bool, error) {
+	if root == nil || owner == nil || rt == nil || root.GatewayClass != "isolated" ||
+		root.LiveRelease != nil || rt.Lifecycle != "provisioning" || rt.Release != 0 ||
+		rt.VM != nil || rt.VMInstance != nil || rt.VMHome != nil ||
+		owner.Home.Computer["gatewayId"] == rt.GatewayID ||
+		owner.Home.HomeArchive["gatewayId"] == rt.GatewayID {
+		return false, nil
+	}
+	recovered, err := RecoveredWithoutWorkload(ctx, tx, root)
+	if err != nil || !recovered {
+		return false, err
+	}
+	return NeverMovedIn(ctx, tx, root, owner)
+}
+
 func ClaimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any) error {
 	return claimRetirement(ctx, tx, root, opID, actor, at, options, false)
 }
@@ -126,11 +188,17 @@ func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 				return e
 			}
 			if !ClosingWithoutComputer(owner, rt) {
-				if owner == nil || owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id {
-					return retirementRefusal("park the isolated computer before retiring it")
-				}
-				if e = ArchivedHomeProof(ctx, tx, owner); e != nil {
+				recoveredNoVM, e := RecoveredWithoutComputer(ctx, tx, root, owner, rt)
+				if e != nil {
 					return e
+				}
+				if !recoveredNoVM {
+					if owner == nil || owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id {
+						return retirementRefusal("park the isolated computer before retiring it")
+					}
+					if e = ArchivedHomeProof(ctx, tx, owner); e != nil {
+						return e
+					}
 				}
 			}
 		}

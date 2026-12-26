@@ -311,3 +311,40 @@ func TestPostgresRecoveredComputerRetiresOnlyIfItsOwnerNeverMovedIn(t *testing.T
 		})
 	}
 }
+
+func TestPostgresRecoveredGatewayWithoutComputerRetires(t *testing.T) {
+	t.Parallel()
+	f := newRecoveredFixture(t)
+	ctx := t.Context()
+
+	// Simulate an isolated gce-vm gateway whose first boot failed before any
+	// Compute Engine instance or home disk was created.
+	f.patchRoot(closingRow{"liveRelease": nil, "desiredStatus": "running"})
+	f.patchGuest(closingRow{"lifecycle": "provisioning", "release": 0, "vm": nil, "vmInstance": nil, "vmHome": nil, "vmBootRecovery": nil, "heartbeat": closingRow{}})
+	f.check(f.db.Users.Patch(ctx, f.uid, closingRow{"home": closingRow{"computer": nil, "homeDisk": nil, "homeArchive": nil}}, nil))
+
+	out := f.post("/isolated-gateways/"+f.id+"/recover-unreachable", closingRow{"ownerUid": f.uid, "leaseId": "lease", "generation": 1, "authoritativeGatewayId": f.shared})
+	if out["state"] != "recovered" {
+		t.Fatalf("recovery %v", out)
+	}
+
+	// Synchronously refuse DELETE when the owner's lease says they were already active.
+	f.lease(1, "failed", closingRow{"targetGatewayId": f.id, "activeAt": f.requested + 1})
+	f.request("DELETE", "/gateways/"+f.id, nil, http.StatusConflict)
+	f.lease(1, "provisioning", closingRow{"targetGatewayId": f.id})
+
+	// Refuse retirement while an unrecorded GCE VM still exists for this gateway.
+	if op := f.settle(f.retire("provisioning-target-paused")); op.Status != "failed" || f.guest() == nil {
+		t.Fatalf("expected retirement refusal with unrecorded VM, got %s (%v)", op.Status, value(op.Error))
+	}
+
+	// With no VM in Compute Engine, retirement succeeds cleanly.
+	f.vm.state = compute.VmDescription{}
+	retried := f.request("DELETE", "/gateways/"+f.id, nil, http.StatusAccepted)
+	if op := f.settle(textField(retried, "operationId")); op.Status != "succeeded" {
+		t.Fatalf("retirement of never-booted recovered gateway %s: %v", op.Status, value(op.Error))
+	}
+	if f.guest() != nil {
+		t.Fatalf("expected fleet registry record deleted after retirement")
+	}
+}
