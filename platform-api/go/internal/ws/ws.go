@@ -48,14 +48,16 @@ func (e *CloseError) Error() string {
 }
 
 type Conn struct {
-	raw        net.Conn
-	br         *bufio.Reader
-	bw         *bufio.Writer
-	isServer   bool
-	maxPayload int64
-	writeMu    sync.Mutex
-	closed     atomic.Bool
-	onPong     func()
+	raw          net.Conn
+	br           *bufio.Reader
+	bw           *bufio.Writer
+	isServer     bool
+	maxPayload   int64
+	writeMu      sync.Mutex
+	writeTimeout time.Duration
+	closed       atomic.Bool
+	onPing       func()
+	onPong       func()
 }
 
 func NewConn(raw net.Conn, isServer bool, maxPayload int64) *Conn {
@@ -71,12 +73,22 @@ func NewConn(raw net.Conn, isServer bool, maxPayload int64) *Conn {
 	}
 }
 
+func (c *Conn) SetOnPing(fn func()) {
+	c.onPing = fn
+}
+
 func (c *Conn) SetOnPong(fn func()) {
 	c.onPong = fn
 }
 
 func (c *Conn) SetReadDeadline(t time.Time) error {
 	return c.raw.SetReadDeadline(t)
+}
+
+func (c *Conn) SetWriteTimeout(d time.Duration) {
+	c.writeMu.Lock()
+	c.writeTimeout = d
+	c.writeMu.Unlock()
 }
 
 func (c *Conn) IsClosed() bool {
@@ -363,6 +375,9 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 
 		switch opcode {
 		case OpPing:
+			if c.onPing != nil {
+				c.onPing()
+			}
 			_ = c.writeFrame(OpPong, payload)
 			continue
 		case OpPong:
@@ -425,6 +440,9 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 }
 
 func (c *Conn) writeFrameLocked(opcode byte, payload []byte) error {
+	if c.writeTimeout > 0 {
+		_ = c.raw.SetWriteDeadline(time.Now().Add(c.writeTimeout))
+	}
 	var hdr [14]byte
 	hdr[0] = 0x80 | (opcode & 0x0F)
 	n := len(payload)

@@ -2,6 +2,7 @@ package publicroutes
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -9,18 +10,30 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/ws"
 )
 
 const (
-	MattermostWSPath       = "/api/v4/websocket"
-	defaultMMWSDialTimeout = 10 * time.Second
-	wsCloseGoingAway       = 1001
+	MattermostWSPath                     = "/api/v4/websocket"
+	defaultMMWSDialTimeout               = 10 * time.Second
+	defaultMMWSWriteTimeout              = 10 * time.Second
+	defaultMMWSMaxConnsPerIP             = 24
+	defaultMMWSMaxTotalConns             = 1024
+	DefaultMattermostWSUpgradeRateLimit  = 60
+	DefaultMattermostWSUpgradeRateWindow = time.Minute
+	defaultMMWSInitialAuthTimeout        = 15 * time.Second
+	defaultMMWSReadIdleTimeout           = 90 * time.Second
+	defaultMMWSPingInterval              = 30 * time.Second
+	wsCloseGoingAway                     = 1001
+	wsClosePolicyViolation               = 1008
 )
 
 var mmWSLocalhostOriginRe = regexp.MustCompile(`^http://localhost:\d+$`)
@@ -34,24 +47,54 @@ type MattermostWSDeps struct {
 	ShutdownCtx         context.Context
 	MaxPayloadBytes     int64
 	UpstreamDialTimeout time.Duration
+	MaxConnsPerIP       int
+	MaxTotalConns       int
+	UpgradeLimiter      *middleware.RateLimiter
+	InitialAuthTimeout  time.Duration
+	ReadIdleTimeout     time.Duration
+	PingInterval        time.Duration
 	Logger              *servicelogger.Logger
 }
 
 type MattermostWSProxy struct {
-	mmWSURL     string
-	allowed     map[string]struct{}
-	allowLocal  func() bool
-	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
-	maxPayload  int64
-	dialTimeout time.Duration
-	logger      *servicelogger.Logger
+	mmWSURL            string
+	allowed            map[string]struct{}
+	allowLocal         func() bool
+	dialContext        func(ctx context.Context, network, addr string) (net.Conn, error)
+	maxPayload         int64
+	dialTimeout        time.Duration
+	writeTimeout       time.Duration
+	maxConnsPerIP      int
+	maxTotalConns      int
+	upgradeLimiter     *middleware.RateLimiter
+	initialAuthTimeout time.Duration
+	readIdleTimeout    time.Duration
+	pingInterval       time.Duration
+	logger             *servicelogger.Logger
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu     sync.Mutex
-	closed bool
-	wg     sync.WaitGroup
+	mu          sync.Mutex
+	closed      bool
+	activeTotal int
+	activePerIP map[string]int
+	wg          sync.WaitGroup
+}
+
+func parsePositiveIntEnv(getenv func(string) string, key string, fallback int) int {
+	if getenv == nil {
+		return fallback
+	}
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
 }
 
 func parseBareOrigin(entry string) (string, bool) {
@@ -152,6 +195,48 @@ func NewMattermostWSProxy(deps MattermostWSDeps) *MattermostWSProxy {
 	if dialTimeout <= 0 {
 		dialTimeout = defaultMMWSDialTimeout
 	}
+
+	maxConnsPerIP := deps.MaxConnsPerIP
+	if maxConnsPerIP <= 0 {
+		maxConnsPerIP = parsePositiveIntEnv(getenv, "MM_WS_MAX_CONNS_PER_IP", defaultMMWSMaxConnsPerIP)
+	}
+	maxTotalConns := deps.MaxTotalConns
+	if maxTotalConns <= 0 {
+		maxTotalConns = parsePositiveIntEnv(getenv, "MM_WS_MAX_TOTAL_CONNS", defaultMMWSMaxTotalConns)
+	}
+	upgradeLimiter := deps.UpgradeLimiter
+	if upgradeLimiter == nil {
+		rateLimit := parsePositiveIntEnv(getenv, "MM_WS_UPGRADE_RATE_LIMIT", DefaultMattermostWSUpgradeRateLimit)
+		upgradeLimiter = middleware.NewRateLimiter(rateLimit, DefaultMattermostWSUpgradeRateWindow, nil, deps.Logger)
+	}
+
+	initialAuthTimeout := deps.InitialAuthTimeout
+	if initialAuthTimeout <= 0 {
+		initialAuthTimeout = defaultMMWSInitialAuthTimeout
+	}
+	readIdleTimeout := deps.ReadIdleTimeout
+	if readIdleTimeout <= 0 {
+		readIdleTimeout = defaultMMWSReadIdleTimeout
+	}
+	pingInterval := deps.PingInterval
+	if pingInterval <= 0 {
+		if readIdleTimeout < defaultMMWSReadIdleTimeout {
+			pingInterval = readIdleTimeout / 3
+		} else {
+			pingInterval = defaultMMWSPingInterval
+		}
+	}
+	if pingInterval >= readIdleTimeout {
+		pingInterval = readIdleTimeout / 2
+	}
+	if pingInterval < 10*time.Millisecond {
+		pingInterval = 10 * time.Millisecond
+	}
+	writeTimeout := defaultMMWSWriteTimeout
+	if readIdleTimeout < writeTimeout {
+		writeTimeout = readIdleTimeout
+	}
+
 	parentCtx := deps.ShutdownCtx
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -164,12 +249,20 @@ func NewMattermostWSProxy(deps MattermostWSDeps) *MattermostWSProxy {
 		allowLocal: func() bool {
 			return deps.AllowLocalOrigins || (getenv != nil && getenv("OCTOGEE_ALLOW_LOCAL_ORIGINS") == "true")
 		},
-		dialContext: deps.DialContext,
-		maxPayload:  maxPayload,
-		dialTimeout: dialTimeout,
-		logger:      deps.Logger,
-		ctx:         ctx,
-		cancel:      cancel,
+		dialContext:        deps.DialContext,
+		maxPayload:         maxPayload,
+		dialTimeout:        dialTimeout,
+		writeTimeout:       writeTimeout,
+		maxConnsPerIP:      maxConnsPerIP,
+		maxTotalConns:      maxTotalConns,
+		upgradeLimiter:     upgradeLimiter,
+		initialAuthTimeout: initialAuthTimeout,
+		readIdleTimeout:    readIdleTimeout,
+		pingInterval:       pingInterval,
+		logger:             deps.Logger,
+		ctx:                ctx,
+		cancel:             cancel,
+		activePerIP:        make(map[string]int),
 	}
 }
 
@@ -179,6 +272,49 @@ func (p *MattermostWSProxy) Close() {
 	p.mu.Unlock()
 	p.cancel()
 	p.wg.Wait()
+}
+
+func mattermostWSClientKey(r *http.Request) string {
+	key := middleware.ClientAddressKey(r)
+	if key == "" {
+		return "unknown"
+	}
+	return key
+}
+
+func extractUpstreamAuthHeaders(r *http.Request) http.Header {
+	var headers http.Header
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		if parts := strings.SplitN(auth, " ", 2); len(parts) == 2 && strings.EqualFold(parts[0], "bearer") {
+			if tok := strings.TrimSpace(parts[1]); tok != "" && !strings.ContainsAny(tok, "\r\n") {
+				headers = make(http.Header, 2)
+				headers.Set("Authorization", "Bearer "+tok)
+			}
+		}
+	}
+	if cookie, err := r.Cookie("MMAUTHTOKEN"); err == nil {
+		if val := strings.TrimSpace(cookie.Value); val != "" && !strings.ContainsAny(val, "\r\n;") {
+			if headers == nil {
+				headers = make(http.Header, 1)
+			}
+			headers.Set("Cookie", "MMAUTHTOKEN="+val)
+		}
+	}
+	return headers
+}
+
+func (p *MattermostWSProxy) releaseConn(clientKey string) {
+	p.mu.Lock()
+	if p.activeTotal > 0 {
+		p.activeTotal--
+	}
+	if count := p.activePerIP[clientKey]; count <= 1 {
+		delete(p.activePerIP, clientKey)
+	} else {
+		p.activePerIP[clientKey] = count - 1
+	}
+	p.mu.Unlock()
+	p.wg.Done()
 }
 
 func (p *MattermostWSProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -211,16 +347,65 @@ func (p *MattermostWSProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ws.RejectHTTP(w, http.StatusServiceUnavailable, "Service Unavailable")
 		return
 	}
+	p.mu.Unlock()
+
+	clientKey := mattermostWSClientKey(r)
+	if allowed, _, retryAfter, firstOver := p.upgradeLimiter.Allow("mm-ws:" + clientKey); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		if firstOver && p.logger != nil {
+			p.logger.Warn("[mm-ws-proxy] rejected upgrade over per-IP rate limit", servicelogger.Fields{
+				"client": clientKey,
+				"path":   r.URL.Path,
+			})
+		}
+		ws.RejectHTTP(w, http.StatusTooManyRequests, "Too Many Requests")
+		return
+	}
+
+	p.mu.Lock()
+	if p.closed || p.ctx.Err() != nil {
+		p.mu.Unlock()
+		ws.RejectHTTP(w, http.StatusServiceUnavailable, "Service Unavailable")
+		return
+	}
+	if p.activeTotal >= p.maxTotalConns {
+		active := p.activeTotal
+		p.mu.Unlock()
+		if p.logger != nil {
+			p.logger.Warn("[mm-ws-proxy] rejected upgrade over global connection cap", servicelogger.Fields{
+				"active": active,
+				"limit":  p.maxTotalConns,
+			})
+		}
+		ws.RejectHTTP(w, http.StatusServiceUnavailable, "Service Unavailable")
+		return
+	}
+	if p.activePerIP[clientKey] >= p.maxConnsPerIP {
+		active := p.activePerIP[clientKey]
+		p.mu.Unlock()
+		if p.logger != nil {
+			p.logger.Warn("[mm-ws-proxy] rejected upgrade over per-IP connection cap", servicelogger.Fields{
+				"client": clientKey,
+				"active": active,
+				"limit":  p.maxConnsPerIP,
+			})
+		}
+		ws.RejectHTTP(w, http.StatusTooManyRequests, "Too Many Requests")
+		return
+	}
+	p.activeTotal++
+	p.activePerIP[clientKey]++
 	p.wg.Add(1)
 	p.mu.Unlock()
 
+	upstreamHeaders := extractUpstreamAuthHeaders(r)
 	browser, err := ws.Upgrade(w, r, p.maxPayload)
 	if err != nil {
-		p.wg.Done()
+		p.releaseConn(clientKey)
 		ws.RejectHTTP(w, http.StatusBadRequest, "Bad Request")
 		return
 	}
-	go p.runBridge(browser)
+	go p.runBridge(browser, clientKey, upstreamHeaders)
 }
 
 func relayCloseCode(code int) int {
@@ -237,13 +422,35 @@ func writeRelayedFrame(dst *ws.Conn, op byte, data []byte) error {
 	return dst.WriteText(data)
 }
 
-func (p *MattermostWSProxy) runBridge(browser *ws.Conn) {
-	defer p.wg.Done()
+func isMattermostHelloFrame(op byte, data []byte) bool {
+	if op != ws.OpText || len(data) == 0 {
+		return false
+	}
+	var env struct {
+		Event string `json:"event"`
+	}
+	if err := json.Unmarshal(data, &env); err != nil {
+		return false
+	}
+	return env.Event == "hello"
+}
+
+func isTimeoutError(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstreamHeaders http.Header) {
+	defer p.releaseConn(clientKey)
+
+	bridgeCtx, cancelBridge := context.WithCancel(p.ctx)
+	defer cancelBridge()
 
 	var (
 		mu       sync.Mutex
 		upstream *ws.Conn
 		closed   bool
+		authed   atomic.Bool
 	)
 
 	closeBoth := func(browserCode int, browserReason string, upstreamCode int, upstreamReason string) {
@@ -256,6 +463,7 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn) {
 		up := upstream
 		mu.Unlock()
 
+		cancelBridge()
 		if browserCode > 0 {
 			_ = browser.WriteClose(relayCloseCode(browserCode), browserReason)
 		}
@@ -274,19 +482,49 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn) {
 	defer stopShutdown()
 	defer closeBoth(0, "", 0, "")
 
-	dialCtx, cancelDial := context.WithTimeout(p.ctx, p.dialTimeout)
+	browser.SetWriteTimeout(p.writeTimeout)
+	refreshBrowserDeadline := func() {
+		if authed.Load() {
+			_ = browser.SetReadDeadline(time.Now().Add(p.readIdleTimeout))
+		}
+	}
+	browser.SetOnPong(refreshBrowserDeadline)
+	browser.SetOnPing(refreshBrowserDeadline)
+	_ = browser.SetReadDeadline(time.Now().Add(p.initialAuthTimeout))
+
+	authTimer := time.AfterFunc(p.initialAuthTimeout, func() {
+		if !authed.Load() {
+			closeBoth(wsClosePolicyViolation, "auth_timeout", wsCloseGoingAway, "auth_timeout")
+		}
+	})
+	defer authTimer.Stop()
+
+	dialCtx, cancelDial := context.WithTimeout(bridgeCtx, p.dialTimeout)
 	up, err := ws.Dial(dialCtx, p.mmWSURL, ws.DialOptions{
+		Headers:    upstreamHeaders,
 		Dial:       p.dialContext,
 		MaxPayload: p.maxPayload,
 	})
 	cancelDial()
 	if err != nil {
-		if p.logger != nil {
+		if p.logger != nil && bridgeCtx.Err() == nil {
 			p.logger.Warn("[mm-ws-proxy] upstream dial failed", servicelogger.Fields{"error": err.Error()})
 		}
 		closeBoth(wsCloseGoingAway, "upstream_dial_failed", 0, "")
 		return
 	}
+
+	up.SetWriteTimeout(p.writeTimeout)
+	refreshUpstreamDeadline := func() {
+		_ = up.SetReadDeadline(time.Now().Add(p.readIdleTimeout))
+	}
+	up.SetOnPong(refreshUpstreamDeadline)
+	up.SetOnPing(refreshUpstreamDeadline)
+	initialUpDeadline := p.readIdleTimeout
+	if p.initialAuthTimeout > initialUpDeadline {
+		initialUpDeadline = p.initialAuthTimeout
+	}
+	_ = up.SetReadDeadline(time.Now().Add(initialUpDeadline))
 
 	mu.Lock()
 	if closed {
@@ -297,6 +535,31 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn) {
 	}
 	upstream = up
 	mu.Unlock()
+
+	pingDone := make(chan struct{})
+	go func() {
+		defer close(pingDone)
+		ticker := time.NewTicker(p.pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bridgeCtx.Done():
+				return
+			case <-ticker.C:
+				if !authed.Load() {
+					continue
+				}
+				if err := browser.WritePing(nil); err != nil {
+					closeBoth(0, "", wsCloseGoingAway, "browser_ping_failed")
+					return
+				}
+				if err := up.WritePing(nil); err != nil {
+					closeBoth(wsCloseGoingAway, "upstream_ping_failed", 0, "")
+					return
+				}
+			}
+		}
+	}()
 
 	upDone := make(chan struct{})
 	go func() {
@@ -312,6 +575,15 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn) {
 				}
 				return
 			}
+			refreshUpstreamDeadline()
+			if !authed.Load() && isMattermostHelloFrame(op, data) {
+				if !authed.Swap(true) {
+					authTimer.Stop()
+					deadline := time.Now().Add(p.readIdleTimeout)
+					_ = browser.SetReadDeadline(deadline)
+					_ = up.SetReadDeadline(deadline)
+				}
+			}
 			if werr := writeRelayedFrame(browser, op, data); werr != nil {
 				closeBoth(0, "", wsCloseGoingAway, "downstream_closed")
 				return
@@ -325,10 +597,19 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn) {
 			var ce *ws.CloseError
 			if errors.As(rerr, &ce) {
 				closeBoth(0, "", ce.Code, ce.Reason)
+			} else if isTimeoutError(rerr) {
+				if !authed.Load() {
+					closeBoth(wsClosePolicyViolation, "auth_timeout", wsCloseGoingAway, "auth_timeout")
+				} else {
+					closeBoth(0, "", wsCloseGoingAway, "browser_idle_timeout")
+				}
 			} else {
 				closeBoth(0, "", wsCloseGoingAway, "browser_closed")
 			}
 			break
+		}
+		if authed.Load() {
+			refreshBrowserDeadline()
 		}
 		if werr := writeRelayedFrame(up, op, data); werr != nil {
 			closeBoth(wsCloseGoingAway, "upstream_closed", 0, "")
@@ -337,4 +618,5 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn) {
 	}
 
 	<-upDone
+	<-pingDone
 }
