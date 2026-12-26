@@ -202,6 +202,7 @@ async function main() {
   let createdResources = false;
   let ephemeralTestPodCreated = false;
   let primaryError = null;
+  const teardownErrors = [];
   try {
     createdResources = true;
     run("kubectl", [...kubectlBase, "apply", "-f", "-"], {
@@ -344,7 +345,6 @@ async function main() {
     primaryError = error;
     throw error;
   } finally {
-    const teardownErrors = [];
     const cleanup = (args) => {
       const res = run("kubectl", [...kubectlBase, ...args], { allowFailure: true });
       if (res.status !== 0) {
@@ -359,9 +359,12 @@ async function main() {
       cleanup(["delete", "validatingadmissionpolicy", POLICY_NAME, "--ignore-not-found"]);
       cleanup(["delete", "namespace", GATEWAY_NS, "--ignore-not-found", "--wait=true", "--timeout=120s"]);
     }
-    if (teardownErrors.length > 0 && !primaryError) {
-      throw new Error(`Teardown failed:\n${teardownErrors.join("\n")}`);
+    if (teardownErrors.length > 0 && primaryError) {
+      console.error(`Teardown also failed:\n${teardownErrors.join("\n")}`);
     }
+  }
+  if (teardownErrors.length > 0) {
+    throw new Error(`Teardown failed:\n${teardownErrors.join("\n")}`);
   }
 }
 
