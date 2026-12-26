@@ -35,7 +35,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 		}))
 	}
 	assign("u", slug)
-	seen := make(chan string, 2)
+	seen := make(chan [2]string, 2)
 	replies := make(chan any, 1)
 	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -45,7 +45,8 @@ func TestPostgresWakeCoach(t *testing.T) {
 			return
 		}
 		probe, _ := body["wakeCoachSlug"].(string)
-		seen <- probe
+		scope, _ := body["wakeCoachScope"].(string)
+		seen <- [2]string{probe, scope}
 		result := map[string]any{"status": "ready", "customers": []string{slug}, "gatewayId": id}
 		at := <-replies
 		if probe != "" && at != nil {
@@ -69,12 +70,20 @@ func TestPostgresWakeCoach(t *testing.T) {
 	deps := d.heartbeatDeps(nil)
 	deps.EvictSlug = nil
 	poller := heartbeat.NewPoller(deps)
+	var lastScope string
 	tick := func(at any, request string, want any) {
 		t.Helper()
 		replies <- at
 		check(poller.PollOnce(ctx))
 		select {
-		case probe := <-seen:
+		case pair := <-seen:
+			probe, scope := pair[0], pair[1]
+			if (probe == "" && scope != "") || (probe != "" && len(scope) != 64) {
+				t.Errorf("unexpected probe scope length %d for %q", len(scope), probe)
+			}
+			if scope != "" {
+				lastScope = scope
+			}
 			if probe != request {
 				t.Errorf("got probe %q, want %q", probe, request)
 			}
@@ -210,7 +219,11 @@ func TestPostgresWakeCoach(t *testing.T) {
 	former := snapshot()
 	check(db.Gateways.PatchAssignment(ctx, id, "u", map[string]any{"epoch": 2}, nil))
 	reject("old epoch", former, legacy)
+	oldScope := lastScope
 	tick(0, slug, float64(0))
+	if oldScope == lastScope {
+		t.Error("new assignment joined previous probe scope")
+	}
 	tick(start+1, slug, float64(start+1))
 	former = snapshot()
 	// A return removes the owner. The empty VM must never wait on Coach.

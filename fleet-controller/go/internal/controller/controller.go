@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1062,11 +1063,13 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 		return d.gatewayNS()
 	}
 	client := &heartbeat.FleetStateClient{PrivateKey: d.env["FLEET_CONTROLLER_PRIVATE_KEY"], ResolveBaseURL: func(id string) string { return fleetURL(records[id], resolveNS(id), port) }, Logger: logger, Now: nowFn}
-	client.WakeCoachSlug = func(id string) string {
-		if isolated[id] {
-			return wakeCoachSlug(records[id])
+	client.WakeCoach = func(id string) (string, string) {
+		rt := records[id]
+		if slug := wakeCoachSlug(rt); isolated[id] && slug != "" {
+			// Never join an in-flight probe for a prior assignment or mount.
+			return slug, fmt.Sprintf("%x", sha256.Sum256([]byte(rt.WakeAssignment+":"+rt.WakeGeneration())))
 		}
-		return ""
+		return "", ""
 	}
 	return heartbeat.PollerDeps{
 		ListGatewayIDs: func(ctx context.Context) ([]string, error) {
