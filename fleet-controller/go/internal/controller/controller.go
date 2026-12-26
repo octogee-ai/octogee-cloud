@@ -1114,8 +1114,11 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 				return nil
 			}
 			prevKey := heartbeatWakeKey(rt.Heartbeat)
-			written, err := store.FleetRegistry.RecordHeartbeatIfCurrent(ctx, id, report, &rt)
-			if err != nil || !written {
+			if gated {
+				if written, err := store.RecordWakeHeartbeat(ctx, rt, report); err != nil || !written {
+					return err
+				}
+			} else if err := store.FleetRegistry.RecordHeartbeat(ctx, id, report); err != nil {
 				return err
 			}
 			if prevKey != heartbeatWakeKey(report) {

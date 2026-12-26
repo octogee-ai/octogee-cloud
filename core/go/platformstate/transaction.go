@@ -37,6 +37,9 @@ func DefaultRetryPolicy() RetryPolicy {
 }
 
 type TransactionOptions struct {
+	// Only for transactions that explicitly lock the entire read set
+	// and need a fresh snapshot after a lock wait.
+	readCommitted          bool
 	Label                  string
 	ReadOnly               bool
 	MaxAttempts            int
@@ -301,6 +304,9 @@ func WithTransaction(
 
 	txOpts := pgx.TxOptions{
 		IsoLevel: pgx.Serializable,
+	}
+	if opts.readCommitted {
+		txOpts.IsoLevel = pgx.ReadCommitted
 	}
 	if opts.ReadOnly {
 		txOpts.AccessMode = pgx.ReadOnly

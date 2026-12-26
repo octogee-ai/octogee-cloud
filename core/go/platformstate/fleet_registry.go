@@ -3,6 +3,8 @@ package platformstate
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"reflect"
 )
 
 type FleetRegistryRecord struct {
@@ -270,71 +272,111 @@ func (r *FleetRegistryRepo) Patch(ctx context.Context, gatewayID string, patch m
 }
 
 func (r *FleetRegistryRepo) RecordHeartbeat(ctx context.Context, gatewayID string, heartbeat map[string]any) error {
-	_, err := r.RecordHeartbeatIfCurrent(ctx, gatewayID, heartbeat, nil)
-	return err
+	if _, gated := heartbeat["coachReadyForBoot"]; gated {
+		return &MalformedRecordError{Record: RecordKey{Aggregate: "fleet-registry", Key: gatewayID}, Detail: "missing wake observation"}
+	}
+	return r.writeHeartbeat(ctx, gatewayID, heartbeat)
 }
 
-// RecordHeartbeatIfCurrent fences every wake observation against the boot
-// and assignment captured before polling. A late negative probe cannot
-// replace a newer sample. Only loss of an already confirmed mount may
-// supersede a refresh of that confirmation. In that case invalidate just
-// the mount and receipt, retaining the newer health, version and timestamp.
-func (r *FleetRegistryRepo) RecordHeartbeatIfCurrent(ctx context.Context, gatewayID string, heartbeat map[string]any, observed *FleetRegistryRecord) (bool, error) {
+func (r *FleetRegistryRepo) writeHeartbeat(ctx context.Context, gatewayID string, heartbeat map[string]any) error {
 	raw, err := json.Marshal(heartbeat)
 	if err != nil {
-		return false, err
-	}
-	var expected any
-	if _, gated := heartbeat["coachReadyForBoot"]; gated {
-		if observed == nil || observed.GatewayID != gatewayID {
-			return false, &MalformedRecordError{Record: RecordKey{Aggregate: "fleet-registry", Key: gatewayID}, Detail: "missing wake observation"}
-		}
-		fence := map[string]any{
-			"assignment": observed.WakeAssignment,
-			"heartbeat":  observed.Heartbeat,
-			"boot":       []any{observed.VM["instanceId"], observed.VM["startedAt"], observed.VM["status"]},
-		}
-		mounted, ok := heartbeat["mountedCustomers"].([]any)
-		if ok && len(mounted) == 0 && heartbeat["coachReadyForBoot"] == float64(0) &&
-			observed.WakeReceiptCurrent() && observed.WakeOwnerMatches() {
-			if boot, ok := observed.Heartbeat["coachReadyForBoot"].(float64); ok && boot > 0 && boot == observed.VM["startedAt"] {
-				fence["unmountedBoot"] = boot
-			}
-		}
-		prior, err := json.Marshal(fence)
-		if err != nil {
-			return false, err
-		}
-		expected = string(prior)
+		return err
 	}
 	key := RecordKey{Aggregate: "fleet-registry", Key: gatewayID}
-	tag, err := r.session.Exec(
-		ctx, "fleetRegistry.recordHeartbeat", key,
+	tag, err := r.session.Exec(ctx, "fleetRegistry.recordHeartbeat", key,
 		`WITH stamp AS MATERIALIZED (SELECT $schema.now_ms() AS ms)
-		 UPDATE $schema.fleet_registry f
-		 SET heartbeat = CASE WHEN $3::jsonb IS NOT NULL AND f.heartbeat <> ($3::jsonb->'heartbeat')
-		   THEN f.heartbeat || '{"coachReadyForBoot":0,"mountedCustomers":[]}'::jsonb
-		   ELSE $schema.jsonb_merge_deep(f.heartbeat, $1::jsonb
-		     || jsonb_build_object('lastHeartbeatAt', stamp.ms)
-		     || CASE WHEN $1::jsonb ? 'coachReadyForBoot' THEN jsonb_build_object('coachObservedAt', stamp.ms) ELSE '{}'::jsonb END)
-		   END
-		 FROM stamp WHERE f.gateway_id = $2::text AND ($3::jsonb IS NULL OR (
-		   (`+wakeAssignmentSQL+`) = ($3::jsonb->>'assignment')
-		   AND `+wakeBootSQL+` = ($3::jsonb->'boot')
-		   AND (f.heartbeat = ($3::jsonb->'heartbeat') OR (
-		     ($3::jsonb->'unmountedBoot') = (f.heartbeat->'coachReadyForBoot')
-		     AND (f.heartbeat->'coachObservedAt') = (f.heartbeat->'lastHeartbeatAt')
-		     AND (f.heartbeat->>'coachAssignment') = ($3::jsonb->>'assignment')))))
-		 RETURNING revision`,
-		string(raw), gatewayID, expected,
-	)
+		 UPDATE $schema.fleet_registry
+		 SET heartbeat = $schema.jsonb_merge_deep(heartbeat, $1::jsonb
+		   || jsonb_build_object('lastHeartbeatAt', stamp.ms)
+		   || CASE WHEN $1::jsonb ? 'coachReadyForBoot' THEN jsonb_build_object('coachObservedAt', stamp.ms) ELSE '{}'::jsonb END)
+		 FROM stamp WHERE gateway_id = $2::text`, string(raw), gatewayID)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if tag.RowsAffected() == 0 && expected == nil {
-		return false, &MissingRecordError{Record: key}
+	if tag.RowsAffected() == 0 {
+		return &MissingRecordError{Record: key}
 	}
-	return tag.RowsAffected() != 0, nil
+	return nil
+}
+
+// A registry revision is unique even if two confirmations share the same
+// millisecond. Carry the original generation through ordinary refreshes.
+func (r *FleetRegistryRecord) wakeGeneration() string {
+	boot, _ := r.Heartbeat["coachReadyForBoot"].(float64)
+	if boot <= 0 || boot != r.VM["startedAt"] || !r.WakeReceiptCurrent() || !r.WakeOwnerMatches() {
+		return ""
+	}
+	if generation, _ := r.Heartbeat["coachGeneration"].(string); generation != "" {
+		return generation
+	}
+	return r.Revision // First refresh of a receipt from an older writer.
+}
+
+// Lock the registry before inspecting ownership. The gateway lock excludes
+// inserts through the assignment FK, including when the roster is empty.
+// Never wait for a second lock behind a migration holding them in reverse.
+func (r *FleetRegistryRepo) lockWakeTarget(ctx context.Context, id string) (bool, error) {
+	for _, query := range []string{
+		"SELECT 1 FROM $schema.fleet_registry WHERE gateway_id=$1 FOR UPDATE",
+		"SELECT 1 FROM $schema.gateways WHERE gateway_id=$1 FOR UPDATE NOWAIT",
+	} {
+		tag, err := r.session.ExecRaw(ctx, query, id)
+		if err != nil || tag.RowsAffected() != 1 {
+			return false, err
+		}
+	}
+	_, err := r.session.ExecRaw(ctx, "SELECT 1 FROM $schema.gateway_assignments WHERE gateway_id=$1 FOR SHARE NOWAIT", id)
+	return err == nil, err
+}
+
+// RecordWakeHeartbeat reads the assignment in a fresh statement after the
+// lock wait. A late unmount may revoke a refresh of the same confirmation,
+// without rolling back newer health, version or observation time.
+func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryRecord, report map[string]any) (bool, error) {
+	var written bool
+	id := observed.GatewayID
+	err := s.Transaction(ctx, TransactionOptions{Label: "fleetRegistry.wakeHeartbeat", readCommitted: true}, func(tx *Store) error {
+		written = false
+		r := tx.FleetRegistry
+		if locked, err := r.lockWakeTarget(ctx, id); err != nil || !locked {
+			return err
+		}
+		live, err := r.Get(ctx, id)
+		if err != nil || live == nil || live.Runtime == nil || *live.Runtime != "gce-vm" || live.WakeAssignment != observed.WakeAssignment {
+			return err
+		}
+		for _, key := range []string{"instanceId", "startedAt", "status"} {
+			if !reflect.DeepEqual(live.VM[key], observed.VM[key]) {
+				return nil
+			}
+		}
+		generation := observed.wakeGeneration()
+		if !reflect.DeepEqual(live.Heartbeat, observed.Heartbeat) {
+			mounted, ok := report["mountedCustomers"].([]any)
+			if !ok || len(mounted) != 0 || report["coachReadyForBoot"] != float64(0) ||
+				generation == "" || generation != live.wakeGeneration() {
+				return nil
+			}
+			h := maps.Clone(live.Heartbeat)
+			h["mountedCustomers"], h["coachReadyForBoot"], h["coachGeneration"] = []any{}, 0, ""
+			written = true
+			return r.Patch(ctx, id, map[string]any{"heartbeat": h}, nil)
+		}
+		h := maps.Clone(report)
+		if boot, _ := h["coachReadyForBoot"].(float64); boot <= 0 {
+			generation = ""
+		} else if generation == "" {
+			generation = live.Revision
+		}
+		h["coachGeneration"] = generation
+		written = true
+		return r.writeHeartbeat(ctx, id, h)
+	})
+	if SQLState(err) == sqlStateLockNotAvailable {
+		return false, nil // A competing migration owns the row. Retry next poll.
+	}
+	return written && err == nil, err
 }
 
 func (r *FleetRegistryRepo) Delete(ctx context.Context, gatewayID string) error {

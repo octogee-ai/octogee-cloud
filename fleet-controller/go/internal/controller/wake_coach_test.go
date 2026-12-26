@@ -172,6 +172,13 @@ func TestPostgresWakeCoach(t *testing.T) {
 		tick(start, slug, float64(start))
 	}
 	unmounted := heartbeat.GatewayHeartbeatRecord{Status: "ready", HasAssignment: true}
+	// A real remount after the first unmount starts a new confirmation,
+	// even when boot, assignment and connection timestamp are identical.
+	delayed := snapshot()
+	check(snapshot().WriteHeartbeat(ctx, id, unmounted))
+	tick(start, slug, float64(start))
+	reject("unmount from before reconfirmation", delayed, unmounted)
+
 	oldBoot = snapshot()
 	reboot(start + 1)
 	reject("pre-reboot unmount", oldBoot, unmounted)
@@ -208,4 +215,31 @@ func TestPostgresWakeCoach(t *testing.T) {
 		t.Fatal("replacement owner was not confirmed")
 	}
 	reject("old owner unmount after new confirmation", former, unmounted)
+
+	// Hold just the registry lock. Change the assignment once PostgreSQL
+	// confirms the heartbeat is waiting, without changing the registry row.
+	queued := snapshot()
+	before := current().Revision
+	holder, err := db.Pool().Begin(ctx)
+	check(err)
+	defer holder.Rollback(ctx)
+	_, err = holder.Exec(ctx, "SELECT 1 FROM "+db.Schema()+".fleet_registry WHERE gateway_id=$1 FOR UPDATE", id)
+	check(err)
+	done := make(chan error, 1)
+	go func() {
+		done <- queued.WriteHeartbeat(ctx, id, heartbeat.GatewayHeartbeatRecord{
+			Status: "ready", MountedCustomers: []string{"bob"}, HasAssignment: true, Version: "waiting"})
+	}()
+	waitForCondition(t, 4*time.Second, func() bool {
+		var waiting bool
+		check(db.Pool().QueryRow(ctx, "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND $1::int = ANY(pg_blocking_pids(pid)))", holder.Conn().PgConn().PID()).Scan(&waiting))
+		return waiting
+	}, "heartbeat did not wait for the registry row")
+	_, err = holder.Exec(ctx, "UPDATE "+db.Schema()+".gateway_assignments SET epoch=epoch+1 WHERE gateway_id=$1", id)
+	check(err)
+	check(holder.Commit(ctx))
+	check(<-done)
+	if current().Revision != before {
+		t.Error("heartbeat accepted the assignment epoch from before the lock wait")
+	}
 }
