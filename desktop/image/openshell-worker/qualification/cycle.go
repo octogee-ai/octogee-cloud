@@ -81,6 +81,18 @@ func main() {
 	}
 	b.ExpiresAt = active.ExpiresAt
 	check(s.Reconcile(ctx, id))
+	// Exercise the actual workspace CLI and the controller's metered
+	// placement guard. Preflight alone is never a session.
+	authority, err := s.PlacementAuthority(active.WorkerID, active.Realm)
+	check(err)
+	lease, err := authority.Admit(ctx, id, active.Epoch)
+	check(err)
+	check(authority.CheckWorkspace(ctx, lease))
+	after, err := authority.Admit(ctx, id, active.Epoch)
+	check(err)
+	if lease != active || after != active {
+		panic("provider preflight changed the active lease")
+	}
 	report := func() usage.Report {
 		now := time.Now()
 		out, err := s.Report(ctx, usage.Query{Environment: "test", TenantID: c.TenantID, BuilderID: c.BuilderID,
@@ -104,6 +116,9 @@ func main() {
 	}
 	b.Op = "release"
 	cmd(b)
+	if err := authority.CheckWorkspace(ctx, lease); err == nil {
+		panic("admitted a withdrawn workspace")
+	}
 	check(s.Reconcile(ctx, id))
 	st, err := s.Inspect(ctx, id)
 	check(err)
