@@ -52,7 +52,8 @@ func TestFleetLeaseRequiresFleetBinding(t *testing.T) {
 	s := processService(t)
 	ctx := t.Context()
 	c := request(2)
-	claim, err := s.Command(ctx, pool.Command{Op: "claim", TenantID: c.TenantID, BuilderID: c.BuilderID, AgentID: c.AgentID})
+	ask := pool.Command{Op: "claim", TenantID: c.TenantID, BuilderID: c.BuilderID, AgentID: c.AgentID}
+	claim, err := s.Command(ctx, ask)
 	requireOK(t, err)
 	c.FleetBinding, c.FleetClaim = "generation", claim.FleetClaim
 	s.mustCommand(t, ctx, c)
@@ -61,6 +62,15 @@ func TestFleetLeaseRequiresFleetBinding(t *testing.T) {
 	requireOK(t, err)
 	p := status.Placement
 	c.Op, c.FleetClaim, c.WorkerID, c.Realm, c.ExpiresAt, c.WorkspaceID = "renew", "", p.WorkerID, p.Realm, p.ExpiresAt, p.WorkspaceID
+	// A lost mount made the former leader queue a release. A new leader
+	// observes the recovered mount and renews the same assignment.
+	older, err := s.Command(ctx, ask)
+	requireOK(t, err)
+	delayed := c
+	delayed.Op, delayed.FleetClaim, delayed.ExpiresAt = "release", older.FleetClaim, pool.Command{}.ExpiresAt
+	newer, err := s.Command(ctx, ask)
+	requireOK(t, err)
+	c.FleetClaim = newer.FleetClaim
 	for _, binding := range []string{"", "wrong"} {
 		wrong := c
 		wrong.FleetBinding = binding
@@ -73,7 +83,15 @@ func TestFleetLeaseRequiresFleetBinding(t *testing.T) {
 	if !r.Placement.ExpiresAt.After(p.ExpiresAt) {
 		t.Fatal("failed to renew bound placement")
 	}
-	c.Op = "release"
+	if _, err := s.Command(ctx, delayed); !errors.Is(err, pool.ErrStale) {
+		t.Fatalf("delayed release fenced fresh lease: %v", err)
+	}
+	current, err := s.Command(ctx, ask)
+	requireOK(t, err)
+	if current.Placement.Phase != "active" || !current.Placement.ExpiresAt.Equal(r.Placement.ExpiresAt) {
+		t.Fatal("stale release changed renewed placement")
+	}
+	c.Op, c.FleetClaim = "release", current.FleetClaim
 	s.mustCommand(t, ctx, c)
 }
 

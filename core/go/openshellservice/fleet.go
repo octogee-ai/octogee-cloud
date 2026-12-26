@@ -19,10 +19,8 @@ func fleetCommand(c pool.Command) bool {
 	switch c.Op {
 	case "claim":
 		return c.FleetClaim == "" && c.FleetBinding == ""
-	case "reserve":
-		return pool.ValidWorkerID(c.FleetBinding) && c.FleetClaim != ""
-	case "renew", "release":
-		return pool.ValidWorkerID(c.FleetBinding) && c.FleetClaim == "" && c.GatewayID != ""
+	case "reserve", "renew", "release":
+		return pool.ValidWorkerID(c.FleetBinding) && c.FleetClaim != "" && c.GatewayID != ""
 	}
 	return false
 }

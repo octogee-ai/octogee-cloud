@@ -93,8 +93,8 @@ func TestPostgresFleetWorkspaceLifecycle(t *testing.T) {
 			}
 			return r, nil
 		}
-		if c.Op == "reserve" && (c.FleetClaim != "one-use" || c.FleetBinding == "") {
-			t.Fatal("unfenced reservation")
+		if c.FleetClaim != "one-use" || c.FleetBinding == "" {
+			t.Fatalf("unfenced %s", c.Op)
 		}
 		return state.Apply(c, now)
 	}

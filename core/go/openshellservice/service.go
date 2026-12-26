@@ -410,6 +410,14 @@ func (s *Service) transitionAt(ctx context.Context, tx pgx.Tx, c pool.Command, o
 	if err := tx.QueryRow(ctx, "SELECT body FROM openshell_test.control WHERE singleton FOR UPDATE").Scan(&state); err != nil {
 		return empty, err
 	}
+	// Claim rotation and every fleet mutation take this control lock.
+	// Reject superseded decisions even when demand changed temporarily
+	// without changing the assignment, workspace or lease expiry.
+	if c.Op == "reserve" || c.FleetClaim != "" || c.FleetBinding != "" {
+		if err := consumeFleetClaim(ctx, tx, c); err != nil {
+			return empty, err
+		}
+	}
 	state.Placements = map[string]pool.Placement{}
 	state.Latest = map[string]string{}
 	state.Leased = map[string]bool{}
@@ -419,9 +427,6 @@ func (s *Service) transitionAt(ctx context.Context, tx pgx.Tx, c pool.Command, o
 	case "renew", "confirm", "release":
 		query += " FOR UPDATE"
 	case "reserve":
-		if err := consumeFleetClaim(ctx, tx, c); err != nil {
-			return empty, err
-		}
 		name := pool.WorkspaceName(c.AgentID)
 		query += ` OR id=(SELECT id FROM openshell_test.placements WHERE body->>'workspaceName'=$2 ORDER BY (body->>'epoch')::numeric DESC LIMIT 1)`
 		args = append(args, name)

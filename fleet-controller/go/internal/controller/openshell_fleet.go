@@ -184,6 +184,7 @@ intentLoop:
 // verifier can return capacity and permit a subsequent epoch.
 func (f *fleetPool) drive(ctx context.Context, in fleetIntent, now time.Time) error {
 	c, p := in.identity, in.claim.Placement
+	c.FleetClaim = in.claim.FleetClaim
 	epoch := uint64(1)
 	if p != nil {
 		switch p.Phase {
@@ -213,7 +214,7 @@ func (f *fleetPool) drive(ctx context.Context, in fleetIntent, now time.Time) er
 	if in.binding == "" {
 		return nil
 	}
-	c.Op, c.FleetClaim, c.FleetBinding = "reserve", in.claim.FleetClaim, in.binding
+	c.Op, c.FleetBinding = "reserve", in.binding
 	c.PlacementID = "fleet-" + fleetHash(c.AgentID, epoch, in.binding)[:48]
 	c.Region, c.Epoch, c.Resources = f.Region, epoch, f.Resources
 	_, err := f.command(ctx, c)
