@@ -635,7 +635,7 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 			return h
 		}
 		h := runOnce(500, "unavailable", false)
-		if journal := h.docker.containers["octo-journal-forward"]; journal == nil || !journal.Running || journal.Config["Image"] != "sha256:agent" {
+		if journal := h.docker.containers["octo-journal-forward"]; journal == nil || !journal.Running || journal.Config["Image"] != *h.docker.agentImage {
 			t.Fatalf("expected running journal forwarder, got %+v", journal)
 		}
 		h2 := runOnce(404, "not_rendered", true)
@@ -1782,5 +1782,22 @@ func TestObserveVmImagesIncludesAgentContainer(t *testing.T) {
 	}
 	if withoutAgent.Agent != nil {
 		t.Fatalf("expected nil agent image when container absent, got %+v", withoutAgent.Agent)
+	}
+
+	eng.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+		switch {
+		case method == http.MethodGet && reqPath == "/containers/octogee-gateway/json":
+			return &DockerResponse{Status: 200, Body: map[string]any{"Id": "gw", "Image": imgID, "State": map[string]any{"Running": true}, "Config": map[string]any{"Image": gwDigest}}}, true, nil
+		case method == http.MethodGet && reqPath == "/containers/octogee-gateway-edge/json":
+			return &DockerResponse{Status: 200, Body: map[string]any{"Id": "edge", "Image": imgID, "State": map[string]any{"Running": true}, "Config": map[string]any{"Image": edgeDigest}}}, true, nil
+		case method == http.MethodGet && reqPath == "/containers/"+AgentContainer+"/json":
+			return &DockerResponse{Status: 500, Body: map[string]any{"message": "daemon error"}}, true, nil
+		case method == http.MethodGet && strings.Contains(reqPath, strings.ReplaceAll(imgID, ":", "%3A")):
+			return &DockerResponse{Status: 200, Body: map[string]any{"RepoDigests": []string{gwDigest, edgeDigest}}}, true, nil
+		}
+		return nil, false, nil
+	}
+	if _, err := ObserveVmImages(context.Background(), eng); err == nil {
+		t.Fatal("expected Docker 500 inspecting agent container to fail ObserveVmImages")
 	}
 }

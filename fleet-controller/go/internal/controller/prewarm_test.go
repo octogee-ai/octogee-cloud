@@ -1171,4 +1171,14 @@ func TestGuestAgentPublishedWaitsForRestartBeforePrewarmSuspend(t *testing.T) {
 	if !guestAgentPublished(map[string]any{"observedAt": atGrace}, desired, publishedAt, atGrace) {
 		t.Fatal("did not unblock legacy agent once fresh post-grace observation arrived")
 	}
+	// Matching metadata with no guestImagePublishedAt must still reject an old agent or missing agent row.
+	if guestAgentPublished(map[string]any{"observedAt": publishedAt, "agent": agentRow(oldRef, true)}, desired, 0, publishedAt) {
+		t.Fatal("allowed suspend without publishedAt while agent still ran old digest")
+	}
+	if guestAgentPublished(map[string]any{"observedAt": publishedAt}, desired, 0, publishedAt) {
+		t.Fatal("allowed suspend without publishedAt and without agent row")
+	}
+	if !guestAgentPublished(map[string]any{"observedAt": publishedAt, "agent": agentRow(desired, true)}, desired, 0, publishedAt) {
+		t.Fatal("did not unblock matching metadata when agent already reported desired digest")
+	}
 }

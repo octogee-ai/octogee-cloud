@@ -541,7 +541,7 @@ func guestAgentPublished(vmImages map[string]any, desired string, publishedAt, n
 		return false
 	}
 	if agent := nestedMap(vmImages, "agent"); len(agent) > 0 {
-		if agent["running"] != true || observed < publishedAt || surge.ImmutableImage(textField(agent, "imageReference")) != desired {
+		if agent["running"] != true || (publishedAt > 0 && observed < publishedAt) || surge.ImmutableImage(textField(agent, "imageReference")) != desired {
 			return false
 		}
 		_, digest, ok := strings.Cut(desired, "@")
@@ -557,6 +557,9 @@ func guestAgentPublished(vmImages map[string]any, desired string, publishedAt, n
 				return true
 			}
 		}
+		return false
+	}
+	if publishedAt <= 0 {
 		return false
 	}
 	grace := publishedAt + guestAgentRestartGrace.Milliseconds()
@@ -645,11 +648,21 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 		return nil
 	}
 	publishedAt := number(op.Output["guestImagePublishedAt"])
-	if publishedAt > 0 && !guestAgentPublished(s.runtime.VMImages, desired, publishedAt, now) {
+	if publishedAt <= 0 && len(nestedMap(s.runtime.VMImages, "agent")) == 0 {
+		return d.guestAuthority(ctx, op, &s, func(tx *platformstate.Store, live parkedGuest) error {
+			if !ready(live) {
+				return errors.New("guest proof changed")
+			}
+			output := maps.Clone(op.Output)
+			output["guestImagePublishedAt"] = now
+			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"lastProgressAt": now, "output": output}, opFence(op))
+		})
+	}
+	if !guestAgentPublished(s.runtime.VMImages, desired, publishedAt, now) {
 		return nil
 	}
 	return d.guestAuthority(ctx, op, &s, func(tx *platformstate.Store, live parkedGuest) error {
-		if !ready(live) || (publishedAt > 0 && !guestAgentPublished(live.runtime.VMImages, desired, publishedAt, now)) {
+		if !ready(live) || !guestAgentPublished(live.runtime.VMImages, desired, publishedAt, now) {
 			return errors.New("guest proof changed")
 		}
 		output := maps.Clone(op.Output)
