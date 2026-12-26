@@ -1034,7 +1034,13 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		effProjectedUsd := requestedChargeUsd
-		if capTokens, capProj, capped := h.computeAffordableMaxTokens(r.Context(), r.Method, pathname, meta, record, *providerKey, grant, rail, gate, ownerKey); capped {
+		capTokens, capProj, capped, err := h.computeAffordableMaxTokens(r.Context(), r.Method, pathname, meta, record, *providerKey, grant, rail, gate, ownerKey)
+		if err != nil {
+			h.reportError(err)
+			admissionGate = balanceGateUnavailable().Decision
+			return nil
+		}
+		if capped {
 			if capTokens < 1 || (meta.MaxOutputTokens != nil && float64(capTokens) <= meta.ThinkingBudgetTokens) {
 				admissionGate = deniedNoBalancePath().Decision
 				return nil
@@ -1451,21 +1457,21 @@ func (h *BrokerHandler) computeAffordableMaxTokens(
 	rail ModelBrokerRail,
 	gate GateDecision,
 	ownerKey string,
-) (int64, float64, bool) {
+) (int64, float64, bool, error) {
 	requested := meta.MaxOutputTokens
 	if method != http.MethodPost || (requested == nil && gate.Degrade) || (requested != nil && *requested <= maxReservedOutputTokens) || record.Purpose == model.PurposeEmbeddings || providerKey.Source == KeySourceOwnerModelCredential || h.deps.UsageStore == nil {
-		return 0, 0, false
+		return 0, 0, false, nil
 	}
 	if pathname != "/v1/messages" && pathname != chatCompletionsPath && pathname != "/v1/responses" {
-		return 0, 0, false
+		return 0, 0, false, nil
 	}
-	remainingCostUsd, known := 0.0, false
+	remainingCostUsd := 0.0
 	if !gate.Degrade {
 		remaining, bounded, err := h.remainingBudgetUsd(ctx, record, grant, rail, gate, ownerKey)
-		if err != nil && requested == nil || err == nil && !bounded {
-			return 0, 0, false
+		if err != nil || !bounded {
+			return 0, 0, false, err
 		}
-		remainingCostUsd, known = remaining, err == nil
+		remainingCostUsd = remaining
 	}
 
 	var vPrices *VertexModelPriceTable
@@ -1474,20 +1480,20 @@ func (h *BrokerHandler) computeAffordableMaxTokens(
 	}
 	inCost, perOutTok, ok := EstimateOutputTokenCostBounds(record.Provider, meta.Model, meta.BodyBytes, meta.CacheWriteTTL, vPrices)
 	if !ok || perOutTok <= 0 {
-		return 0, 0, false
+		return 0, 0, false, nil
 	}
 	affordable := math.Floor(math.Max(0, remainingCostUsd-inCost) / perOutTok)
 	if requested == nil {
 		if affordable < 1 {
-			return 0, 0, false
+			return 0, 0, false, nil
 		}
 		affordable = math.Min(affordable, float64(maxOmittedOutputTokens(record.Provider, meta.Model)))
 	} else {
-		if !known {
+		if gate.Degrade {
 			affordable = maxReservedOutputTokens
 		}
 		if affordable >= *requested {
-			return 0, 0, false
+			return 0, 0, false, nil
 		}
 	}
 	proj := EstimateRequestReservationUsd(EstimateRequestReservationInput{
@@ -1498,7 +1504,7 @@ func (h *BrokerHandler) computeAffordableMaxTokens(
 		CacheWriteTTL:   meta.CacheWriteTTL,
 		Purpose:         record.Purpose,
 	})
-	return int64(affordable), proj, true
+	return int64(affordable), proj, true, nil
 }
 
 func (h *BrokerHandler) remainingBudgetUsd(

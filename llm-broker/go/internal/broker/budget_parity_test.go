@@ -569,6 +569,7 @@ func TestExplicitMaxTokensAboveAdmissionFloorLoweredToAffordable(t *testing.T) {
 		status   int
 		minimum  float64
 		maximum  float64
+		holdUsd  float64
 	}{
 		{
 			name: "small allowance keeps the main model", provider: model.ProviderMeta, path: "/v1/responses",
@@ -628,7 +629,7 @@ func TestExplicitMaxTokensAboveAdmissionFloorLoweredToAffordable(t *testing.T) {
 		{
 			name: "prepaid limit that is covered", provider: model.ProviderOpenAI, path: "/v1/chat/completions",
 			body:   `{"model":"gpt-6.3-astra","max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}`,
-			fields: []string{"max_tokens"}, balance: 10, status: http.StatusOK, minimum: 128000, maximum: 128000,
+			fields: []string{"max_tokens"}, balance: 10, status: http.StatusOK, minimum: 128000, maximum: 128000, holdUsd: 6.40,
 		},
 		{
 			name: "prepaid balance below the admission floor is refused", provider: model.ProviderOpenAI, path: "/v1/chat/completions",
@@ -722,8 +723,8 @@ func TestExplicitMaxTokensAboveAdmissionFloorLoweredToAffordable(t *testing.T) {
 				want := EstimateRequestReservationUsd(EstimateRequestReservationInput{
 					Provider: tc.provider, Model: readRequestMetadata([]byte(tc.body)).Model, BodyBytes: len(tc.body), MaxOutputTokens: &limit,
 				}) * multiplier
-				if got := calls[0].hold; math.Abs(got-want) > 1e-9 || got > budget+1e-9 {
-					t.Fatalf("held %v while forwarding %s=%v, want %v within budget %v", got, field, limit, want, budget)
+				if got := calls[0].hold; math.Abs(got-want) > 1e-9 || got > budget+1e-9 || got < tc.holdUsd {
+					t.Fatalf("held %v while forwarding %s=%v, want %v, at least %v and within budget %v", got, field, limit, want, tc.holdUsd, budget)
 				}
 			}
 		})
@@ -753,17 +754,20 @@ func TestExplicitMaxTokensFollowsBalanceChangeAfterAdmission(t *testing.T) {
 		status           int
 		minimum, maximum float64
 	}{
-		{name: "unreadable balance uses the admitted limit", err: errors.New("balance unavailable"), status: http.StatusOK, minimum: 65536, maximum: 65536},
+		{name: "unreadable balance is refused", err: errors.New("balance unavailable"), status: http.StatusServiceUnavailable},
 		{name: "reduced balance lowers the limit further", usd: 1, status: http.StatusOK, minimum: 19000, maximum: 20000},
 		{name: "spent balance is refused", usd: 0, status: http.StatusPaymentRequired},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var limits []float64
+			var held float64
+			var hold func() float64
 			upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var payload map[string]any
 				_ = json.NewDecoder(r.Body).Decode(&payload)
 				limit, _ := payload["max_tokens"].(float64)
 				limits = append(limits, limit)
+				held = hold()
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"id":"ok","usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}}`))
 			})
@@ -776,6 +780,7 @@ func TestExplicitMaxTokensFollowsBalanceChangeAfterAdmission(t *testing.T) {
 				})
 			})
 			defer cleanup()
+			hold = func() float64 { return h.reservations.ReservedBalanceUsd(PlatformBalanceLedger("u1")) }
 			ctx, now := t.Context(), h.now()
 			if _, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{OwnerUID: "u1", DeltaUsd: 3.50, IdempotencyKey: "bal", NowMs: now}); err != nil {
 				t.Fatal(err)
@@ -791,6 +796,9 @@ func TestExplicitMaxTokensFollowsBalanceChangeAfterAdmission(t *testing.T) {
 			if rec.Code != tc.status {
 				t.Fatalf("status = %d (%s), want %d", rec.Code, rec.Body.String(), tc.status)
 			}
+			if left := hold(); left != 0 {
+				t.Fatalf("%v still held after the request", left)
+			}
 			if tc.status != http.StatusOK {
 				if len(limits) != 0 {
 					t.Fatalf("refused request reached upstream: %v", limits)
@@ -799,6 +807,9 @@ func TestExplicitMaxTokensFollowsBalanceChangeAfterAdmission(t *testing.T) {
 			}
 			if len(limits) != 1 || limits[0] < tc.minimum || limits[0] > tc.maximum {
 				t.Fatalf("forwarded limits = %v, want one in %v..%v", limits, tc.minimum, tc.maximum)
+			}
+			if held < 0.98*tc.usd || held > tc.usd {
+				t.Fatalf("held %v for a balance of %v", held, tc.usd)
 			}
 		})
 	}
