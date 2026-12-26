@@ -1195,4 +1195,126 @@ func TestInspectGatewayWorkloadAndScaleToZero(t *testing.T) {
 			}
 		})
 	}
+
+	// 5. Deployment A replaced by Deployment B during pod LIST (when live)
+	// repeats inspection so Deployment A's UID/RV is never paired with Deployment B's pod.
+	t.Run("Deployment replaced during live pod LIST repeats inspection and returns consistent Deployment B identity", func(t *testing.T) {
+		var rMu sync.Mutex
+		depUID := "dep-uid-A"
+		depRV := "5001"
+		podLists := 0
+		swapHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rMu.Lock()
+			defer rMu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-swap-live":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": map[string]any{"name": "octogee-gateway-gw-swap-live", "uid": depUID, "resourceVersion": depRV},
+					"spec":     map[string]any{"replicas": 1},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+				podLists++
+				if podLists == 1 {
+					// Deployment A is replaced by Deployment B while pods are listed!
+					depUID = "dep-uid-B"
+					depRV = "5002"
+				}
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"items": []any{
+						map[string]any{
+							"metadata": map[string]any{"name": "octogee-gateway-gw-swap-live-pod-b", "uid": "uid-pod-b"},
+							"status": map[string]any{
+								"phase":      "Running",
+								"podIP":      "10.4.2.95",
+								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+							},
+						},
+					},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		swapClient := newFakeKubeClient(t, swapHandler, "prod")
+		swapSt, err := InspectGatewayWorkload(context.Background(), swapClient, "prod", "gw-swap-live", 3001)
+		if err != nil {
+			t.Fatalf("InspectGatewayWorkload: %v", err)
+		}
+		if swapSt.DeploymentUID != "dep-uid-B" || swapSt.DeploymentResourceVersion != "5002" ||
+			swapSt.ReadyPod == nil || swapSt.ReadyPod.UID != "uid-pod-b" || podLists != 2 {
+			t.Fatalf("live replacement status = %+v podLists=%d, want DeploymentUID=dep-uid-B RV=5002 pod=uid-pod-b podLists=2", swapSt, podLists)
+		}
+	})
+}
+
+func TestGKEPodSnapshotFreezeRecoversExistingReadyTriggerAfterPodGone(t *testing.T) {
+	var mu sync.Mutex
+	scalePatches := 0
+	triggerCreates := 0
+	triggerName := manualTriggerName("gw-retry-snap", 9)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == podSnapshotTriggerPath("prod", triggerName):
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"metadata": map[string]any{
+					"name": triggerName,
+					"labels": map[string]any{
+						"gateway-id":             "gw-retry-snap",
+						"octogee.ai/sleep-epoch": "9",
+					},
+				},
+				"spec": map[string]any{"targetPod": "octogee-gateway-gw-retry-snap-pod"},
+				"status": map[string]any{
+					"snapshotName": "snap-gw-retry-9",
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == podSnapshotPath("prod", "snap-gw-retry-9"):
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"metadata": map[string]any{"name": "snap-gw-retry-9"},
+				"status": map[string]any{
+					"nodeName": "gke-node-7",
+					"conditions": []any{
+						map[string]any{"type": "Ready", "status": "True"},
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == podSnapshotTriggerCollectionPath("prod"):
+			triggerCreates++
+			writeJSONResp(w, http.StatusCreated, map[string]any{})
+		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-retry-snap":
+			scalePatches++
+			writeJSONResp(w, http.StatusOK, map[string]any{})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+			// Source pod already terminated during earlier ambiguous scale-to-0.
+			writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+		Client:       newFakeKubeClient(t, handler, "prod"),
+		PollInterval: 2 * time.Millisecond,
+		Now:          func() time.Time { return time.UnixMilli(1_800_000_000_000) },
+	})
+	if err != nil {
+		t.Fatalf("NewGKEPodSnapshotDriver: %v", err)
+	}
+	ref, err := drv.Freeze(context.Background(), GatewaySleepTarget{
+		GatewayID:   "gw-retry-snap",
+		Namespace:   "prod",
+		PodName:     "octogee-gateway-gw-retry-snap-pod",
+		SleepEpoch:  9,
+		Release:     3,
+		PayloadHash: "hash-3",
+	})
+	if err != nil {
+		t.Fatalf("Freeze retry recovery: %v", err)
+	}
+	if ref.ID != "snap-gw-retry-9" || ref.NodeHint != "gke-node-7" || triggerCreates != 0 || scalePatches != 1 {
+		t.Fatalf("unexpected retry ref=%+v triggerCreates=%d scalePatches=%d", ref, triggerCreates, scalePatches)
+	}
 }

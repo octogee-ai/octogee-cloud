@@ -181,10 +181,11 @@ func deploymentSpecReplicas(obj kube.K8sObject) int {
 
 // InspectGatewayWorkload reads the gateway Deployment and its Pods to determine
 // whether replicas are scaled up and whether a Ready pod is currently serving.
-// When the initial read appears stopped (0 replicas or missing Deployment and
-// 0 active pods), it re-reads the Deployment and verifies that both UID and
-// resourceVersion remained unchanged across the pod list, repeating up to 3
-// times if the Deployment changed mid-inspection.
+// It always re-reads the Deployment after listing pods and verifies that
+// existence, replicas, UID, and resourceVersion remained unchanged across the
+// pod list (repeating up to 3 attempts on mismatch) so Deployment A's identity
+// is never paired with Deployment B's pods and scale-up/scale-down races are
+// caught reliably.
 func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, edgePort int) (GatewayWorkloadStatus, error) {
 	if client == nil {
 		return GatewayWorkloadStatus{}, errors.New("InspectGatewayWorkload requires a Kubernetes client")
@@ -231,13 +232,11 @@ func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespac
 		if !status.AmbiguousRollout {
 			status.ReadyPod = readyPod
 		}
-		if !status.IsFullyStopped() {
-			return status, nil
-		}
 
 		// Re-read the Deployment and confirm neither existence, replicas, UID,
-		// nor resourceVersion changed across the pod LIST (catching both a
-		// scale-up and a scale-up followed by a scale-down while pods started).
+		// nor resourceVersion changed across the pod LIST so Deployment A's
+		// identity is never paired with Deployment B's pods and transient
+		// scale-up/scale-down races are detected.
 		var depRecheck kube.K8sObject
 		found2, err2 := client.Get(ctx, deploymentPath(ns, gatewayID), &depRecheck)
 		if err2 != nil {

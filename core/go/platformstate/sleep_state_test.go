@@ -211,14 +211,26 @@ func TestSleepStateRepoInputValidation(t *testing.T) {
 	if _, _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", 1, TransitionOwnerCleanupScaleDown, 200, 100); !errors.As(err, &malformed) {
 		t.Fatalf("ClaimSleepingCleanup deadline < now: got %v", err)
 	}
-	if err := repo.BindCleanupOwner(ctx, "", 1, TransitionOwnerCleanupScaleDown); !errors.As(err, &malformed) {
+	if _, err := repo.BindCleanupOwner(ctx, "", 1, CleanupReasonSleepingCleanup, "uid-1"); !errors.As(err, &malformed) {
 		t.Fatalf("BindCleanupOwner empty gatewayID: got %v", err)
 	}
-	if err := repo.BindCleanupOwner(ctx, "gw-1", -1, TransitionOwnerCleanupScaleDown); !errors.As(err, &malformed) {
+	if _, err := repo.BindCleanupOwner(ctx, "gw-1", -1, CleanupReasonSleepingCleanup, "uid-1"); !errors.As(err, &malformed) {
 		t.Fatalf("BindCleanupOwner negative epoch: got %v", err)
 	}
-	if err := repo.BindCleanupOwner(ctx, "gw-1", 1, "not-a-cleanup-owner"); !errors.As(err, &malformed) {
-		t.Fatalf("BindCleanupOwner non-cleanup owner: got %v", err)
+	if _, err := repo.BindCleanupOwner(ctx, "gw-1", 1, "", "uid-1"); !errors.As(err, &malformed) {
+		t.Fatalf("BindCleanupOwner empty reason: got %v", err)
+	}
+	if _, err := repo.BindCleanupOwner(ctx, "gw-1", 1, CleanupReasonSleepingCleanup, ""); !errors.As(err, &malformed) {
+		t.Fatalf("BindCleanupOwner empty deploymentUID: got %v", err)
+	}
+	if _, err := repo.ClaimOwnedCleanup(ctx, "", 1, "owner-a", TransitionOwnerCleanupScaleDown, 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimOwnedCleanup empty gatewayID: got %v", err)
+	}
+	if _, err := repo.ClaimOwnedCleanup(ctx, "gw-1", 1, "", TransitionOwnerCleanupScaleDown, 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimOwnedCleanup empty expectedOwner: got %v", err)
+	}
+	if _, err := repo.ClaimOwnedCleanup(ctx, "gw-1", 1, "owner-a", "not-cleanup", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimOwnedCleanup non-cleanup owner: got %v", err)
 	}
 	if err := repo.CommitAwake(ctx, "gw-1", -1, "http://10.0.0.1:3001", 100); !errors.As(err, &malformed) {
 		t.Fatalf("CommitAwake negative epoch: got %v", err)
@@ -383,10 +395,18 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 		t.Fatalf("unexpected state after InvalidateSnapshot: %+v err=%v", afterInv, err)
 	}
 
-	// BeginWake -> ClaimExpiredWaking -> CommitAwake consumes snapshot and records last_woke_at.
+	// BeginWake -> ClaimExpiredWaking rejects live lease, succeeds after deadline -> CommitAwake consumes snapshot and records last_woke_at.
 	epoch3, err := store.SleepState.BeginWake(ctx, "gw-sleep-1", "leader-a", 6000, 6500)
 	if err != nil || epoch3 != 3 {
 		t.Fatalf("BeginWake: epoch=%d err=%v", epoch3, err)
+	}
+	// Early ClaimExpiredWaking against an unexpired lease (nowMs=6400 < deadline=6500) MUST fail with FenceMismatchError.
+	if _, err := store.SleepState.ClaimExpiredWaking(ctx, "gw-sleep-1", epoch3, "leader-b", 6400, 7000); !errors.As(err, &fenceErr) {
+		t.Fatalf("ClaimExpiredWaking against unexpired lease expected FenceMismatchError, got %v", err)
+	}
+	stillLive, err := store.SleepState.Get(ctx, "gw-sleep-1")
+	if err != nil || stillLive == nil || stillLive.SleepEpoch != epoch3 || stillLive.TransitionOwner == nil || *stillLive.TransitionOwner != "leader-a" {
+		t.Fatalf("unexpired waking row must stay untouched after early claim: %+v err=%v", stillLive, err)
 	}
 	epoch3Claimed, err := store.SleepState.ClaimExpiredWaking(ctx, "gw-sleep-1", epoch3, "leader-b", 6600, 7000)
 	if err != nil || epoch3Claimed != 4 {
@@ -458,13 +478,30 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if err != nil || cleanupEpoch != prepClean+1 || claimedWakeMode != WakeModeColdUpgrade {
 		t.Fatalf("ClaimSleepingCleanup: epoch=%d wakeMode=%q err=%v", cleanupEpoch, claimedWakeMode, err)
 	}
-	boundOwner := FormatCleanupOwner(CleanupReasonSleepingCleanup, "dep-uid-clean-1")
-	if err := store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", cleanupEpoch-1, boundOwner); !errors.As(err, &fenceErr) {
+	if _, err := store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", cleanupEpoch-1, CleanupReasonSleepingCleanup, "dep-uid-clean-1"); !errors.As(err, &fenceErr) {
 		t.Fatalf("BindCleanupOwner stale epoch expected FenceMismatchError, got %v", err)
 	}
-	if err := store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", cleanupEpoch, boundOwner); err != nil {
-		t.Fatalf("BindCleanupOwner: %v", err)
+	// Initial binding bumps sleep_epoch and rejects a stale ClaimExpiredWaking at pre-bind epoch.
+	boundEpoch, err := store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", cleanupEpoch, CleanupReasonSleepingCleanup, "dep-uid-clean-1")
+	if err != nil || boundEpoch != cleanupEpoch+1 {
+		t.Fatalf("BindCleanupOwner initial: epoch=%d err=%v", boundEpoch, err)
 	}
+	if _, err := store.SleepState.ClaimExpiredWaking(ctx, "gw-sleep-1", cleanupEpoch, cleanupOwner, 7000, 7100); !errors.As(err, &fenceErr) {
+		t.Fatalf("stale ClaimExpiredWaking at pre-bind epoch expected FenceMismatchError, got %v", err)
+	}
+	// Conflicting UID or conflicting reason MUST be rejected with FenceMismatchError.
+	if _, err := store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", boundEpoch, CleanupReasonSleepingCleanup, "dep-uid-other"); !errors.As(err, &fenceErr) {
+		t.Fatalf("BindCleanupOwner conflicting UID expected FenceMismatchError, got %v", err)
+	}
+	if _, err := store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", boundEpoch, CleanupReasonStopped, "dep-uid-clean-1"); !errors.As(err, &fenceErr) {
+		t.Fatalf("BindCleanupOwner conflicting reason expected FenceMismatchError, got %v", err)
+	}
+	// Identical replay succeeds and advances epoch.
+	replayedEpoch, err := store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", boundEpoch, CleanupReasonSleepingCleanup, "dep-uid-clean-1")
+	if err != nil || replayedEpoch != boundEpoch+1 {
+		t.Fatalf("BindCleanupOwner identical replay: epoch=%d err=%v", replayedEpoch, err)
+	}
+	cleanupEpoch = replayedEpoch
 	cleanupRow, err := store.SleepState.Get(ctx, "gw-sleep-1")
 	if err != nil || cleanupRow == nil || cleanupRow.SleepState != SleepStateWaking ||
 		cleanupRow.LastStateChangeAt != 6915 || cleanupRow.WakeMode != WakeModeColdUpgrade ||
@@ -480,12 +517,33 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if _, err := store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateWaking, cleanupEpoch, "leader-c", 6930, 6995); !errors.As(err, &fenceErr) {
 		t.Fatalf("ClaimRecoveryWake must not steal structured cleanup row, got %v", err)
 	}
-	if err := store.SleepState.AbortWake(ctx, "gw-sleep-1", cleanupEpoch, 6940, cleanupRow.WakeMode, "cleanup done"); err != nil {
+	// AbortWake with WakeModeColdBoot fallback MUST still preserve stored WakeModeColdUpgrade!
+	if err := store.SleepState.AbortWake(ctx, "gw-sleep-1", cleanupEpoch, 6940, WakeModeColdBoot, "cleanup done"); err != nil {
 		t.Fatalf("AbortWake after cleanup: %v", err)
 	}
 	afterCleanup, err := store.SleepState.Get(ctx, "gw-sleep-1")
 	if err != nil || afterCleanup == nil || afterCleanup.SleepState != SleepStateSleeping || afterCleanup.WakeMode != WakeModeColdUpgrade {
 		t.Fatalf("after cleanup AbortWake = %+v err=%v, want sleeping cold_upgrade", afterCleanup, err)
+	}
+
+	// ClaimOwnedCleanup transitions a live waking lease owned by expectedOwner into cleanup ownership.
+	ownedEpoch, err := store.SleepState.BeginWake(ctx, "gw-sleep-1", "leader-owned", 6945, 7050)
+	if err != nil {
+		t.Fatalf("BeginWake for ClaimOwnedCleanup: %v", err)
+	}
+	ownedCleanup := FormatCleanupOwner(CleanupReasonRollback, "dep-uid-owned")
+	if _, err := store.SleepState.ClaimOwnedCleanup(ctx, "gw-sleep-1", ownedEpoch, "wrong-owner", ownedCleanup, 6946, 7060); !errors.As(err, &fenceErr) {
+		t.Fatalf("ClaimOwnedCleanup wrong owner expected FenceMismatchError, got %v", err)
+	}
+	if _, err := store.SleepState.ClaimOwnedCleanup(ctx, "gw-sleep-1", ownedEpoch-1, "leader-owned", ownedCleanup, 6946, 7060); !errors.As(err, &fenceErr) {
+		t.Fatalf("ClaimOwnedCleanup stale epoch expected FenceMismatchError, got %v", err)
+	}
+	claimedOwnedEpoch, err := store.SleepState.ClaimOwnedCleanup(ctx, "gw-sleep-1", ownedEpoch, "leader-owned", ownedCleanup, 6946, 7060)
+	if err != nil || claimedOwnedEpoch != ownedEpoch+1 {
+		t.Fatalf("ClaimOwnedCleanup: epoch=%d err=%v", claimedOwnedEpoch, err)
+	}
+	if err := store.SleepState.AbortWake(ctx, "gw-sleep-1", claimedOwnedEpoch, 6948, WakeModeColdBoot, "owned cleanup done"); err != nil {
+		t.Fatalf("AbortWake after ClaimOwnedCleanup: %v", err)
 	}
 	backAwakeEpoch, err := store.SleepState.BeginWake(ctx, "gw-sleep-1", "leader-a", 6950, 6999)
 	if err != nil {
