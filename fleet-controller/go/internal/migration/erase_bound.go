@@ -449,10 +449,7 @@ func (c TrustedCatalog) dropBoundSchema(ctx context.Context, tx pgx.Tx, t Erasur
 	if !ok || current != t {
 		return invalid
 	}
-	var kind, identity string
-	if err := tx.QueryRow(ctx, eraseDependenciesSQL, t.OID, t.Schema).Scan(&kind, &identity); err == nil {
-		return fmt.Errorf("external dependency on store %s", t.Schema)
-	} else if !errors.Is(err, pgx.ErrNoRows) {
+	if err := AssertNoExternalStoreDependency(ctx, tx, t.OID, t.Schema); err != nil {
 		return err
 	}
 	objects := []struct{ kind, query string }{
@@ -491,4 +488,14 @@ func (c TrustedCatalog) dropBoundSchema(ctx context.Context, tx pgx.Tx, t Erasur
 		return err
 	}
 	return check()
+}
+
+func AssertNoExternalStoreDependency(ctx context.Context, tx pgx.Tx, oid, schema string) error {
+	var kind, identity string
+	if err := tx.QueryRow(ctx, eraseDependenciesSQL, oid, schema).Scan(&kind, &identity); err == nil {
+		return fmt.Errorf("external dependency on store %s", schema)
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	return nil
 }
