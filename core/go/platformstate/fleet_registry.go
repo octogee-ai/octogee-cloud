@@ -269,9 +269,25 @@ func (r *FleetRegistryRepo) Patch(ctx context.Context, gatewayID string, patch m
 }
 
 func (r *FleetRegistryRepo) RecordHeartbeat(ctx context.Context, gatewayID string, heartbeat map[string]any) error {
+	_, err := r.RecordHeartbeatIfCurrent(ctx, gatewayID, heartbeat, nil)
+	return err
+}
+
+// RecordHeartbeatIfCurrent compares just the heartbeat, so unrelated registry
+// updates cannot starve a poll. A nil previous heartbeat writes unconditionally.
+// A lost comparison returns false without publishing a stale observation.
+func (r *FleetRegistryRepo) RecordHeartbeatIfCurrent(ctx context.Context, gatewayID string, heartbeat, previous map[string]any) (bool, error) {
 	raw, err := json.Marshal(heartbeat)
 	if err != nil {
-		return err
+		return false, err
+	}
+	var expected any
+	if previous != nil {
+		prior, err := json.Marshal(previous)
+		if err != nil {
+			return false, err
+		}
+		expected = string(prior)
 	}
 	key := RecordKey{Aggregate: "fleet-registry", Key: gatewayID}
 	tag, err := r.session.Exec(
@@ -281,16 +297,17 @@ func (r *FleetRegistryRepo) RecordHeartbeat(ctx context.Context, gatewayID strin
 		 SET heartbeat = $schema.jsonb_merge_deep(heartbeat, $1::jsonb
 		   || jsonb_build_object('lastHeartbeatAt', stamp.ms)
 		   || CASE WHEN $1::jsonb ? 'coachReadyForBoot' THEN jsonb_build_object('coachObservedAt', stamp.ms) ELSE '{}'::jsonb END)
-		 FROM stamp WHERE gateway_id = $2::text RETURNING revision`,
-		string(raw), gatewayID,
+		 FROM stamp WHERE gateway_id = $2::text AND ($3::jsonb IS NULL OR heartbeat = $3::jsonb)
+		 RETURNING revision`,
+		string(raw), gatewayID, expected,
 	)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if tag.RowsAffected() == 0 {
-		return &MissingRecordError{Record: key}
+	if tag.RowsAffected() == 0 && previous == nil {
+		return false, &MissingRecordError{Record: key}
 	}
-	return nil
+	return tag.RowsAffected() != 0, nil
 }
 
 func (r *FleetRegistryRepo) Delete(ctx context.Context, gatewayID string) error {

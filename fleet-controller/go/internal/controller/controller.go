@@ -1109,8 +1109,16 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			if _, gated := report["coachReadyForBoot"]; (!gated || rt.WakeReceiptCurrent()) && sameHeartbeat(rt.Heartbeat, report, nowFn().UnixMilli()) {
 				return nil
 			}
-			prevKey := heartbeatWakeKey(records[id].Heartbeat)
-			if err := store.FleetRegistry.RecordHeartbeat(ctx, id, report); err != nil {
+			// A stale poll must not restore a confirmed boot or legacy exemption
+			// after an unmount. Always let an explicit revocation win, even if
+			// a concurrent poll refreshed the heartbeat while we were waiting.
+			var previous map[string]any
+			if receipt, gated := report["coachReadyForBoot"]; gated && receipt != float64(0) {
+				previous = rt.Heartbeat
+			}
+			prevKey := heartbeatWakeKey(rt.Heartbeat)
+			written, err := store.FleetRegistry.RecordHeartbeatIfCurrent(ctx, id, report, previous)
+			if err != nil || !written {
 				return err
 			}
 			if prevKey != heartbeatWakeKey(report) {

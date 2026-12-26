@@ -90,6 +90,32 @@ func TestPostgresWakeCoach(t *testing.T) {
 	tick("invalid", slug, float64(0))
 	tick(start, slug, float64(start))
 	tick(nil, "", float64(start))
+	// Two polls saw the same confirmed boot. An unmount must revoke the
+	// receipt in either completion order, even across a version refresh.
+	for _, refreshFirst := range []bool{false, true} {
+		overlap := d.heartbeatDeps(nil)
+		_, err := overlap.ListGatewayIDs(ctx)
+		check(err)
+		_, err = deps.ListGatewayIDs(ctx)
+		check(err)
+		refresh := func() {
+			check(overlap.WriteHeartbeat(ctx, id, heartbeat.GatewayHeartbeatRecord{
+				Status: "ready", MountedCustomers: []string{slug}, HasAssignment: true, Version: "refreshed"}))
+		}
+		if refreshFirst {
+			refresh()
+		}
+		check(deps.WriteHeartbeat(ctx, id, heartbeat.GatewayHeartbeatRecord{Status: "ready", HasAssignment: true}))
+		if !refreshFirst {
+			refresh()
+		}
+		live, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		if live.Heartbeat["coachReadyForBoot"] != float64(0) || len(live.Heartbeat["mountedCustomers"].([]any)) != 0 {
+			t.Fatalf("overlapping refresh restored revoked readiness (refreshFirst=%v)", refreshFirst)
+		}
+		tick(start, slug, float64(start))
+	}
 	rt["vm"].(map[string]any)["startedAt"] = start + 1
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": rt["vm"]}, nil))
 	tick(start, slug, float64(0))
