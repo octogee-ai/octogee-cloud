@@ -80,6 +80,28 @@ class Maintenance(unittest.TestCase):
         self.assertTrue(all(receipt[k] for k in ("absent", "complete", "adminScope", "quiesced")))
         self.assertEqual(self.check(), receipt["id"])
         self.assertEqual(self.calls.count("/v1/verify"), 1)
+        with patch.dict(self.status["placement"], removalGeneration=4), self.assertRaises(ValueError):
+            self.check()
+        self.assertEqual(self.calls.count("/v1/verify"), 1)
+
+    def test_retry_rechecks_persisted_inventory(self):
+        self.check()
+        with closing(sqlite3.connect(self.database, isolation_level=None)) as db:
+            db.execute("""INSERT INTO objects(id,object_type,name,payload,created_at_ms,updated_at_ms)
+                          VALUES('late','workspace_member','new',X'00',2,2)""")
+        with self.assertRaises(ValueError):
+            self.check()
+        self.assertEqual(self.calls.count("/v1/verify"), 1)
+
+    def test_recheck_after_unchanged_inspection(self):
+        def changed(path, body):
+            result = self.post(path, body)
+            if len(self.calls) == 2:
+                (self.realm / "late-artifact").touch()
+            return result
+        with self.assertRaises(ValueError):
+            self.check(changed)
+        self.assertEqual(self.calls, ["/v1/inspect", "/v1/inspect"])
 
     def test_pinned_mutual_tls_and_wrong_server(self):
         directory = self.data.parent
@@ -99,6 +121,7 @@ class Maintenance(unittest.TestCase):
             (directory / (name + ".key")).write_bytes(secret.private_bytes(
                 serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.load_cert_chain(directory / "server.crt", directory / "server.key")
         context.load_verify_locations(cafile=directory / "ca.crt")
         context.verify_mode = ssl.CERT_REQUIRED
