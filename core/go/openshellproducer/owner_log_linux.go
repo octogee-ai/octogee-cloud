@@ -22,6 +22,10 @@ const ledgerHead = "head"
 const ledgerScratch = ".head.new"
 const ledgerEvents = "events"
 
+// Legacy owners ignore unknown JSON fields. Require a distinct on-disk
+// format while pending observations exist so downgrade cannot erase them.
+const stagedHeader = "openshell-pending-v1\n"
+
 type ownerRecord struct {
 	Change  Confirmation
 	Binding pool.Placement
@@ -39,9 +43,10 @@ type ownerHead struct {
 	Count        int64
 	// Offset is committed before the first Witness returns, even when
 	// no confirmation or placement has been committed yet.
-	Offset int64 `json:"offset,omitempty"`
-	Digest [32]byte
-	Last   ownerRecord
+	Offset  int64 `json:"offset,omitempty"`
+	Digest  [32]byte
+	Last    ownerRecord
+	Pending []Confirmation `json:"pending,omitempty"`
 }
 
 func (o *Owner) recover(ctx context.Context) error {
@@ -77,7 +82,9 @@ func (o *Owner) recover(ctx context.Context) error {
 		}
 	} else {
 		body, err := loadPrivate(o.root, ledgerHead)
-		if err != nil || json.Unmarshal(body, &o.head) != nil || o.head.Worker != o.cfg.WorkerID || o.head.Boot != o.cfg.BootID || o.head.Count < 0 || o.head.Count > maxRecords {
+		body, staged := bytes.CutPrefix(body, []byte(stagedHeader))
+		if err != nil || json.Unmarshal(body, &o.head) != nil || staged != (len(o.head.Pending) > 0) ||
+			o.head.Worker != o.cfg.WorkerID || o.head.Boot != o.cfg.BootID || o.head.Count < 0 || o.head.Count > maxRecords {
 			return errStorage
 		}
 		if err := o.root.Remove(ledgerScratch); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -122,10 +129,13 @@ func (o *Owner) recover(ctx context.Context) error {
 			return errStorage
 		}
 	}
-	if o.head.Count > 0 || o.head.Offset != 0 {
+	if o.head.Count > 0 || o.head.Offset != 0 || len(o.head.Pending) > 0 {
 		elapsed, offset, err := clockReader(linuxClock).sample()
 		if err != nil || o.state.elapsed > elapsed || !matchesClock(o.state.offset, offset) {
 			return ErrClockOffset
+		}
+		if len(o.head.Pending) > 0 && (o.head.Offset == 0 || o.validatePending(o.head.Pending, elapsed) != nil) {
+			return errStorage
 		}
 	}
 	suffix, err := io.ReadAll(io.LimitReader(reader, maxRecordBytes+1))
@@ -152,7 +162,10 @@ func encodedRecord(r ownerRecord) ([]byte, error) {
 
 func (o *Owner) publish(h ownerHead) error {
 	b, err := json.Marshal(h)
-	if err != nil || writePrivate(o.root, o.lock, ledgerScratch, ledgerHead, b) != nil {
+	if len(h.Pending) > 0 {
+		b = append([]byte(stagedHeader), b...)
+	}
+	if err != nil || len(b) > maxBody || writePrivate(o.root, o.lock, ledgerScratch, ledgerHead, b) != nil {
 		return errStorage
 	}
 	return nil
@@ -173,6 +186,14 @@ func (o *Owner) append(r ownerRecord) error {
 		return err
 	}
 	next := o.head
+	// Recheck after the independent lookup. Stage can run concurrently
+	// with it, and a confirmation must never replace an observed fact.
+	if len(next.Pending) > 0 {
+		if next.Pending[0] != r.Change {
+			return errInvalid
+		}
+		next.Pending = next.Pending[1:]
+	}
 	next.Count++
 	next.Last = r
 	if next.Count > maxRecords || isOpening(r.Change.Kind) && o.status().AvailableStarts <= 0 {
@@ -199,6 +220,7 @@ func (o *Owner) append(r ownerRecord) error {
 		return o.stop(err)
 	}
 	o.head = next
+	delete(o.issued, next.Count)
 	close(o.notify)
 	o.notify = make(chan struct{})
 	return nil

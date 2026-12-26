@@ -9,6 +9,7 @@ on:
       - 'charts/openshell-collection/**'
       - 'core/go/cmd/openshell-pool/**'
       - 'core/go/cmd/openshell-meter/**'
+      - 'scripts/ops/qualify-openshell-runtime.sh'
       - 'desktop/image/openshell-worker/**'
       - 'desktop/image/openshell-quota/**'
       - 'core/go/openshell*/**'
@@ -44,6 +45,14 @@ jobs:
             0|59243|65534|"$overflow") exit 1 ;;
           esac
           go test -race -run '^TestLive' ./openshellproducer
+          go test -race ./openshellruntime
+      - name: Verify trusted workload metering with a disposable offline collector
+        env:
+          PG_FIXTURE: postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+        run: |
+          shellcheck scripts/ops/qualify-openshell-runtime.sh
+          docker pull "$PG_FIXTURE"
+          bash scripts/ops/qualify-openshell-runtime.sh "$PG_FIXTURE"
       - name: Check non-serving worker bootstrap
         working-directory: desktop/image/openshell-worker
         run: |

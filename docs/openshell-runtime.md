@@ -1,0 +1,41 @@
+# Trusted Shared OpenShell work on Linux
+
+The [worker runtime](../core/go/openshellruntime/) runs a fixed, cooperative Go operation in a trusted process. A controller checks the empty OpenShell workspace before each dispatch. The operation runs in the trusted host process. It receives a bounded context and the expected opaque assignment identifiers. This is suitable only for code reviewed as part of that host. It provides no sandbox for user code. Never accept a command, gateway function, path, user script or tenant-selected handler.
+
+The deployed gateway and [workspace-only image candidate](openshell-worker-image.md) have no path to this dispatcher. Leave Shared exec, process, collection and billing disabled. The runtime changes no chart, VM image, identity, listener or route.
+
+## Connect the controller
+
+Use one authority and one private owner per worker boot. Run in the trusted controller boundary with allocation metering enabled and a pinned route. Supply the controller method from [the placement change](https://github.com/octogee-ai/octogee-cloud/pull/1765) directly. The controller retains its own database pool and provider credentials. Never give a workload or the standalone collection chart those credentials.
+
+```go
+// fixedOperation has signature func(context.Context, openshellruntime.Request) error.
+// dispatch is a trusted host loop. This single-job example drains on return.
+return openshellruntime.Serve(ctx, cfg, controller.PlacementAuthority, fixedOperation,
+    func(ctx context.Context, submit openshellruntime.Submit) error {
+        return submit(ctx, assignment)
+    })
+```
+
+Use the [meter directory and UID rules](openshell-meter.md#trusted-linux-observer). Set `cfg.Lifecycle` from the private owner configuration, `EvidenceDir` to its own 0700 directory and `Realm` to the registered realm. Choose `MaxConcurrent` from 1 through 32 within the worker's admitted budget. The operator supplies the actual Linux boot ID. A separate dedicated meter UID delivers observations to the collector. Only the meter needs the collector identity.
+
+- Derive the tenant, Builder, placement, epoch and workspace ID from the trusted assignment. Use opaque workload and session IDs. A submit call reserves one slot, rejects a busy placement or workspace and uses new attempt IDs on resume. Bound caller concurrency and join submissions before exiting the dispatch loop.
+- The controller resolves ownership, verifies the live provider grant and workspace, then checks the lease again. The runtime requires a confirmed workload start before dispatch. It checks the lease again before the session and every five seconds during work. Cancellation is cooperative. An operation must honor it and join all children before returning. A renewal during execution cannot extend that job. The maximum duration before cancellation is two minutes.
+- An empty workspace, an idle dispatcher and a rejected preflight create no sessions. Running time measures the occupied workload slot from the start observation through cleanup. Session time covers accepted dispatch including local evidence sync, the operation and its cleanup. These are elapsed times, independent of CPU usage. Overlapping sessions count once in Builder time. Keep integer milliseconds through aggregation and divide by 1,000 for display.
+- A failed call may have run. Never resubmit it automatically. Keep the host running to deliver the journal. A completed submit confirms local evidence only. Check the collector, pending facts and [reports](openshell-pool.md) separately before claiming delivery.
+
+## Handle an interruption
+
+The owner timestamps observations in boot order and syncs them locally before independent history resolution. Up to 96 observations and 480 KiB of pending JSON can wait for confirmation. Budget for the full boot log and both journals too. Stop before consuming the 100,000-record boot limit. A pending head requires a staging-aware reader. A confirmed prefix remains replayable even when the next observation is unresolved.
+
+A lookup or storage fault fences admissions. Keep the original evidence, boot and source volume. Inspect `Owner.Staged()` and `Owner.Status()` under exclusive ownership. Reconcile ambiguous dispatches and missing stops against independent evidence. Only confirm a proven exact pending observation in sequence with its authoritative historical binding. Do not restamp, invent a completion, drop the head or start a second writer. The live runtime refuses to resume with staged observations or open attempts. [Recovery replay](openshell-meter.md#recover-an-interrupted-same-boot-owner) delivers confirmed evidence only.
+
+## Reproduce the isolated check
+
+With the CI-pinned PostgreSQL Alpine image already available locally, run from the repository root.
+
+```sh
+bash scripts/ops/qualify-openshell-runtime.sh postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+```
+
+The check uses two non-root Linux identities in a disposable container with external networking disabled. Jobs and placement inventory are fixtures. The worker, local socket, meter, loopback mutual TLS, PostgreSQL collector and report code run together. It tests idle accounting, concurrent sessions, cancellation, loss of an acknowledgment after commit and final delivery. Hosted identity isolation, capacity, failover, operator recovery and real workload performance still require separate qualification.

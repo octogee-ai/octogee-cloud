@@ -1,0 +1,240 @@
+package openshellproducer
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+)
+
+func TestLiveStageBeforeHistoryCommit(t *testing.T) {
+	f, cfg, start, stop := ownerEdges(t)
+	dir := privateDir(t)
+	open := func(h PlacementHistory) *Owner {
+		t.Helper()
+		o, err := OpenOwner(t.Context(), cfg, dir, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { o.Close() })
+		return o
+	}
+	o := open(f)
+	stamped, err := o.Witness(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := stamped
+	changed.WorkloadID = "substitute"
+	if o.Stage(changed) == nil {
+		t.Fatal("staged an unwitnessed substitution")
+	}
+	last, err := o.Witness(stop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Stage(last) == nil {
+		t.Fatal("skipped first ordinal")
+	}
+	for _, a := range []Confirmation{stamped, stamped, last} {
+		if err := o.Stage(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := loadPrivate(o.root, ledgerHead)
+	if err != nil || json.Valid(raw) {
+		t.Fatal("a legacy owner could silently discard staged observations", err)
+	}
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	o = open(nil)
+	pending, err := o.Staged()
+	if err != nil || !slices.Equal(pending, []Confirmation{stamped, last}) {
+		t.Fatal(pending, err)
+	}
+	pending[0] = changed
+	pending, err = o.Staged()
+	if err != nil || pending[0] != stamped || o.Stage(stamped) == nil {
+		t.Fatal("recovery mutated pending evidence")
+	}
+	s, err := o.Status()
+	if err != nil || s.Confirmed != 0 {
+		t.Fatal("pending became confirmed during recovery")
+	}
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	o = open(f)
+	if o.Confirm(t.Context(), changed) == nil || o.Confirm(t.Context(), last) == nil {
+		t.Fatal("overwrote or skipped pending evidence")
+	}
+	if err := o.Confirm(t.Context(), stamped); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	o = open(f)
+	pending, err = o.Staged()
+	if err != nil || !slices.Equal(pending, []Confirmation{last}) {
+		t.Fatal(pending, err)
+	}
+	if err := o.Confirm(t.Context(), stamped); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Confirm(t.Context(), last); err != nil {
+		t.Fatal(err)
+	}
+	pending, err = o.Staged()
+	if err != nil || len(pending) != 0 {
+		t.Fatal(pending, err)
+	}
+	got, err := o.Confirmation(t.Context(), cfg.BootID, 2)
+	if err != nil || got != last {
+		t.Fatal(got, err)
+	}
+	raw, err = loadPrivate(o.root, ledgerHead)
+	if err != nil || !json.Valid(raw) {
+		t.Fatal("drained log did not return to the committed format", err)
+	}
+}
+
+func TestLiveStageBoundsAndRecovery(t *testing.T) {
+	f, cfg, start, stop := ownerEdges(t)
+	dir := privateDir(t)
+	o, err := OpenOwner(t.Context(), cfg, dir, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	stop.Sequence = 1
+	bad, err := o.Witness(stop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Stage(bad) == nil {
+		t.Fatal("staged stop without a start")
+	}
+	for i := int64(1); i <= 97; i++ {
+		a := start
+		a.Sequence = i
+		a.WorkloadID = fmt.Sprint(i)
+		a.AttemptID = a.WorkloadID
+		a, err = o.Witness(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = o.Stage(a)
+		if i <= 96 && err != nil || i == 97 && !errors.Is(err, ErrFull) {
+			t.Fatalf("stage %d: %v", i, err)
+		}
+	}
+	pending, err := o.Staged()
+	if err != nil || len(pending) != 96 {
+		t.Fatal(len(pending), err)
+	}
+	pending[3].UnixMS++
+	h := o.head
+	h.Pending = pending
+	b, err := json.Marshal(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = writePrivate(o.root, o.lock, ledgerScratch, ledgerHead, append([]byte(stagedHeader), b...)); err != nil {
+		t.Fatal(err)
+	}
+	if err = o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := OpenOwner(t.Context(), cfg, dir, f); err == nil {
+		other.Close()
+		t.Fatal("recovered inconsistent clock")
+	}
+}
+
+func TestLiveStageCompetingLookup(t *testing.T) {
+	f, cfg, start, _ := ownerEdges(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	h := delayedPlacement{f, make(chan struct{}), make(chan struct{})}
+	o, err := OpenOwner(ctx, cfg, privateDir(t), h)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer o.Close()
+	defer cancel()
+	a, err := o.Witness(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	substitute := a
+	substitute.WorkloadID = "other"
+	done := make(chan error, 1)
+	go func() { done <- o.Confirm(ctx, substitute) }()
+	select {
+	case <-h.entered:
+	case err := <-done:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := o.Stage(a); err != nil {
+		t.Fatal(err)
+	}
+	close(h.resume)
+	if err := <-done; !errors.Is(err, errInvalid) {
+		t.Fatal("competing confirmation displaced staged evidence", err)
+	}
+	if pending, err := o.Staged(); err != nil || !slices.Equal(pending, []Confirmation{a}) {
+		t.Fatal(pending, err)
+	}
+}
+
+func TestLiveStageFenceDuringLookup(t *testing.T) {
+	f, cfg, start, stop := ownerEdges(t)
+	dir := privateDir(t)
+	o, err := OpenOwner(t.Context(), cfg, dir, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	stage := func(a Confirmation) Confirmation {
+		t.Helper()
+		w, err := o.Witness(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := o.Stage(w); err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	if err := o.Confirm(t.Context(), stage(start)); err != nil {
+		t.Fatal(err)
+	}
+	last := stage(stop)
+	start.Sequence, start.AttemptID = 3, "second"
+	next := stage(start)
+	f.placement.Phase = "fenced"
+	if err := o.Confirm(t.Context(), last); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	o, err = OpenOwner(t.Context(), cfg, dir, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	if pending, err := o.Staged(); err != nil || !slices.Equal(pending, []Confirmation{next}) {
+		t.Fatal(pending, err)
+	}
+	if err := o.Confirm(t.Context(), next); err == nil {
+		t.Fatal("promoted an opening after a fence")
+	}
+}

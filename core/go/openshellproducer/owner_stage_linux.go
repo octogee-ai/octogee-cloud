@@ -1,0 +1,152 @@
+package openshellproducer
+
+import (
+	"encoding/json"
+	"slices"
+	"strconv"
+
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
+)
+
+// After a confirmed workload start, each of 32 worker slots can have at
+// most the session pair and the workload stop waiting on controller IO.
+const maxPending = 96
+
+func validStageIDs(a Confirmation) bool {
+	if int64(a.Epoch) <= 0 {
+		return false
+	}
+	for _, id := range []string{a.Realm, a.WorkspaceID, a.PlacementID, a.WorkloadID, a.AttemptID} {
+		if !bootIDPattern.MatchString(id) {
+			return false
+		}
+	}
+	if a.Kind == usage.SessionStart || a.Kind == usage.SessionStop {
+		return bootIDPattern.MatchString(a.SessionID)
+	}
+	return a.SessionID == ""
+}
+
+func stageEndpoint(a Confirmation) ownerKey {
+	return identity(a.Realm, a.WorkspaceID, strconv.FormatUint(a.Epoch, 10))
+}
+
+// Stage durably retains a Witness stamp before Confirm needs its independent
+// placement lookup. The observation is never deliverable until Confirm
+// promotes exactly that stamp and its verified binding in one atomic write.
+func (o *Owner) Stage(a Confirmation) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.err != nil {
+		return o.err
+	}
+	if o.history == nil || a.Sequence <= 0 {
+		return errInvalid
+	}
+	if a.Sequence <= o.head.Count {
+		return o.replay(a)
+	}
+	index := a.Sequence - o.head.Count - 1
+	if index < int64(len(o.head.Pending)) {
+		if o.head.Pending[index] == a {
+			return nil
+		}
+		return errInvalid
+	}
+	if index != int64(len(o.head.Pending)) {
+		return errInvalid
+	}
+	if index >= maxPending {
+		return ErrFull
+	}
+	// A fence discovered while committing an earlier stop must block
+	// new starts, but preserve already-staged evidence for inspection.
+	// Confirmation always checks the authoritative placement again.
+	if o.issued[a.Sequence] != a || isOpening(a.Kind) && o.state.placements[identity(a.PlacementID)].fenced {
+		return errInvalid
+	}
+	next := o.head
+	next.Offset = o.state.offset
+	next.Pending = append(next.Pending, a)
+	if err := o.validatePending(next.Pending, a.MonotonicMS); err != nil {
+		return err
+	}
+	if err := o.publish(next); err != nil {
+		return o.stop(err)
+	}
+	o.head = next
+	delete(o.issued, a.Sequence)
+	return nil
+}
+
+// Staged returns a private copy for reconciliation. Reopening a log does
+// not publish, discard, attribute or infer completion of these observations.
+func (o *Owner) Staged() ([]Confirmation, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.err != nil {
+		return nil, o.err
+	}
+	return slices.Clone(o.head.Pending), nil
+}
+
+// Project only the affected keys. Never copy the boot's full attempt
+// history or modify any committed state during a speculative check.
+func (o *Owner) validatePending(pending []Confirmation, elapsed int64) error {
+	if len(pending) > maxPending || o.head.Count+int64(len(pending)) > maxRecords {
+		return ErrFull
+	}
+	// Leave room for replacement of the most recent confirmed record and
+	// its envelope even when the remaining observations are JSON escaped.
+	body, err := json.Marshal(pending)
+	if err != nil || len(body) > maxBody-2*maxRecordBytes {
+		return ErrFull
+	}
+	preview := activityState{
+		attempts:   make(map[ownerKey]struct{}),
+		workloads:  make(map[ownerKey]activeWork),
+		sessions:   make(map[ownerKey]ownerKey),
+		placements: make(map[ownerKey]leaseState),
+	}
+	prior := o.state.elapsed
+	starts := o.status().AvailableStarts
+	for i, a := range pending {
+		if !o.cfg.validConfirmation(a, o.head.Count+int64(i)+1) || !validStageIDs(a) || a.MonotonicMS < prior || a.MonotonicMS > elapsed || a.UnixMS-a.MonotonicMS != o.state.offset {
+			return errInvalid
+		}
+		prior = a.MonotonicMS
+		if isOpening(a.Kind) {
+			starts--
+			if starts < 0 {
+				return ErrFull
+			}
+		}
+		work, session, attempt := activityKeys(a)
+		if w, ok := o.state.workloads[work]; ok {
+			preview.workloads[work] = w
+		}
+		if s, ok := o.state.sessions[session]; ok {
+			preview.sessions[session] = s
+		}
+		if _, ok := o.state.attempts[attempt]; ok {
+			preview.attempts[attempt] = struct{}{}
+		}
+	}
+	for _, a := range pending {
+		key := identity(a.PlacementID)
+		endpoint := stageEndpoint(a)
+		lease, known := preview.placements[key]
+		if !known {
+			lease, known = o.state.placements[key]
+		}
+		if known && lease.endpoint != endpoint {
+			return errInvalid
+		}
+		lease.endpoint = endpoint
+		preview.placements[key] = lease
+		if err := preview.transition(a); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -1,0 +1,353 @@
+// Package openshellruntime meters fixed, trusted in-process work on one Linux
+// worker. It has no command protocol. Never pass user code, a shell or a
+// gateway-controlled function to this package. Work must cooperate with
+// cancellation, join its children before returning and retain no handles.
+package openshellruntime
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"regexp"
+	"sync"
+	"time"
+
+	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
+	producer "github.com/octogee-ai/octogee-cloud/core/go/openshellproducer"
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
+)
+
+// History belongs to the trusted controller. Admit reads the current lease,
+// CheckWorkspace verifies live provider inventory and Placement independently
+// resolves the authority at an observed ordinal, even for late cleanup.
+// Methods must be safe for concurrent use and respect cancellation.
+type History interface {
+	producer.PlacementHistory
+	Admit(context.Context, string, uint64) (pool.Placement, error)
+	CheckWorkspace(context.Context, pool.Placement) error
+}
+
+type Config struct {
+	Lifecycle     producer.LifecycleConfig
+	EvidenceDir   string
+	Realm         string
+	MaxConcurrent int
+}
+
+// Request pins the assignment expected by the trusted caller. Attribution
+// comes exclusively from the independent controller. A new Do on resume
+// always generates fresh attempt identities.
+type Request struct {
+	PlacementID, WorkspaceID, TenantID, BuilderID string
+	Epoch                                         uint64
+	WorkloadID, SessionID                         string
+}
+
+// Submit is a synchronous, bounded call into one fixed operation. The
+// trusted dispatcher can supply assignment identities only. It cannot
+// select code or inject placement history, clocks or usage events.
+type Submit func(context.Context, Request) error
+
+// Serve binds a worker once to the controller's PlacementAuthority method
+// and a trusted operation compiled into the host. The dispatcher must join
+// its submissions and return on cancellation. Never export Submit over RPC.
+func Serve[A History](ctx context.Context, cfg Config, bind func(string, string) (A, error),
+	operation func(context.Context, Request) error, dispatch func(context.Context, Submit) error) error {
+	if bind == nil || operation == nil || dispatch == nil || !cfg.Lifecycle.Enabled {
+		return pool.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	authority, err := bind(cfg.Lifecycle.WorkerID, cfg.Realm)
+	if err != nil {
+		return err
+	}
+	return Run(ctx, cfg, authority, func(ctx context.Context, r *Runtime) error {
+		return dispatch(ctx, func(job context.Context, q Request) error {
+			return r.Do(job, q, func(leased context.Context) error { return operation(leased, q) })
+		})
+	})
+}
+
+var (
+	visible     = regexp.MustCompile(`^[!-~]{1,256}$`)
+	placementID = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`)
+	drained     = errors.New("OpenShell worker drained")
+	interrupted = errors.New("OpenShell trusted callback interrupted")
+)
+
+// Runtime is valid only during Run's serve callback. Copies share admission,
+// capacity and sequence state.
+type Runtime struct{ state *worker }
+type worker struct {
+	fault   error
+	cfg     Config
+	history History
+	owner   *producer.Owner
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+
+	mu        sync.Mutex
+	active    map[string]string
+	remaining int64
+	jobs      sync.WaitGroup
+	sequence  int64
+	records   chan record
+}
+
+// Run starts the private owner, resumes delivery of committed evidence and
+// serves jobs until shutdown. A crash with outstanding attempts requires
+// independent reconciliation. Restart never guesses their completion times.
+func Run(ctx context.Context, cfg Config, history History, serve func(context.Context, *Runtime) error) error {
+	if history == nil || serve == nil || !pool.ValidWorkerID(cfg.Lifecycle.WorkerID) || !pool.ValidWorkerID(cfg.Realm) || cfg.MaxConcurrent < 1 || cfg.MaxConcurrent > 32 {
+		return pool.ErrInvalid
+	}
+	bindings := &witnessHistory{history: history}
+	var persistenceFailure error
+	err := producer.RunOwner(ctx, cfg.Lifecycle, cfg.EvidenceDir, bindings, func(ctx context.Context, o *producer.Owner) error {
+		s, err := o.Status()
+		if err != nil {
+			return err
+		}
+		pending, err := o.Staged()
+		if err != nil {
+			return err
+		}
+		if len(pending) != 0 || s.OpenSessions != 0 || s.RunningWorkloads != 0 {
+			return pool.ErrConflict
+		}
+		if s.Confirmed > 0 {
+			last, err := o.Confirmation(ctx, cfg.Lifecycle.BootID, s.Confirmed)
+			if err != nil {
+				return err
+			}
+			if last.Realm != cfg.Realm {
+				return pool.ErrConflict
+			}
+		}
+		run, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		w := &worker{
+			cfg: cfg, history: history, owner: o, ctx: run, cancel: cancel,
+			active: make(map[string]string), remaining: s.AvailableStarts,
+			sequence: s.Confirmed, records: make(chan record, 3*cfg.MaxConcurrent),
+		}
+		flushed := make(chan error, 1)
+		go func() { flushed <- w.persist(bindings) }()
+		err = invoke(func() error { return serve(run, &Runtime{state: w}) })
+		// Fence registration before waiting. Even on shutdown the owner stays
+		// open until every running callback has actually returned.
+		w.mu.Lock()
+		if run.Err() != nil {
+			err = context.Cause(run)
+		}
+		cancel(nil)
+		w.mu.Unlock()
+		w.jobs.Wait()
+		close(w.records)
+		persistenceFailure = <-flushed
+		if persistenceFailure != nil {
+			return persistenceFailure
+		}
+		if err == nil {
+			return drained
+		}
+		return err
+	})
+	// RunOwner joins its watcher on exit. A lost stop during shutdown
+	// takes precedence over the parent's earlier cancellation cause.
+	if persistenceFailure != nil {
+		return persistenceFailure
+	}
+	if err == drained {
+		return nil
+	}
+	return err
+}
+
+// invoke isolates panic and runtime.Goexit. Return only after the callback's
+// own cleanup has run, never on expiry or cancellation alone.
+func invoke(f func() error) error {
+	done := make(chan error, 1)
+	go func() {
+		err := interrupted
+		defer func() { _ = recover(); done <- err }()
+		err = f()
+	}()
+	return <-done
+}
+
+func (w *worker) acquire(q Request) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.ctx.Err() != nil {
+		return context.Cause(w.ctx)
+	}
+	if w.active[q.PlacementID] != "" || len(w.active) >= w.cfg.MaxConcurrent {
+		return pool.ErrCapacity
+	}
+	for _, id := range w.active {
+		if id == q.WorkspaceID {
+			return pool.ErrCapacity
+		}
+	}
+	if w.remaining < 2 {
+		return producer.ErrFull
+	}
+	w.remaining -= 2
+	w.active[q.PlacementID] = q.WorkspaceID
+	w.jobs.Add(1)
+	return nil
+}
+
+func (w *worker) release(id string, unused int64) {
+	w.mu.Lock()
+	w.remaining += unused
+	delete(w.active, id)
+	w.mu.Unlock()
+	w.jobs.Done()
+}
+
+func (w *worker) admit(ctx context.Context, q Request) (pool.Placement, error) {
+	if ctx.Err() != nil {
+		return pool.Placement{}, context.Cause(ctx)
+	}
+	p, err := w.history.Admit(ctx, q.PlacementID, q.Epoch)
+	if err != nil {
+		return pool.Placement{}, err
+	}
+	if ctx.Err() != nil {
+		return pool.Placement{}, context.Cause(ctx)
+	}
+	now := time.Now()
+	if p.TenantID != q.TenantID || p.BuilderID != q.BuilderID || p.PlacementID != q.PlacementID || p.Epoch != q.Epoch ||
+		p.WorkspaceID != q.WorkspaceID || p.Realm != w.cfg.Realm || p.WorkerID != w.cfg.Lifecycle.WorkerID ||
+		p.Phase != "active" || !p.FencedAt.IsZero() || p.ConfirmedAt.IsZero() || p.ConfirmedAt.After(now) || p.ExpiresAt.UnixMilli() <= now.UnixMilli() {
+		return pool.Placement{}, pool.ErrStale
+	}
+	return p, nil
+}
+
+// Do reserves one placement slot for a single bounded job. It returns only
+// after work and its deferred cleanup have exited and evidence has settled.
+// Callers must not automatically retry a failed job as new work.
+func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) error) error {
+	// Tenant, Builder and worker IDs share the pool identifier grammar.
+	if r == nil || r.state == nil || work == nil || int64(q.Epoch) <= 0 || !placementID.MatchString(q.PlacementID) ||
+		!pool.ValidWorkerID(q.BuilderID) || !pool.ValidWorkerID(q.TenantID) {
+		return pool.ErrInvalid
+	}
+	for _, v := range []string{q.WorkspaceID, q.SessionID, q.WorkloadID} {
+		if !visible.MatchString(v) {
+			return pool.ErrInvalid
+		}
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	w := r.state
+	if err := w.acquire(q); err != nil {
+		return err
+	}
+	unused := int64(2)
+	defer func() { w.release(q.PlacementID, unused) }()
+	job, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	detach := context.AfterFunc(w.ctx, func() { cancel(context.Cause(w.ctx)) })
+	defer detach()
+	initial, err := w.admit(job, q)
+	if err != nil {
+		return err
+	}
+	probe, finish := context.WithDeadline(job, initial.ExpiresAt)
+	err = w.history.CheckWorkspace(probe, initial)
+	finish()
+	if err != nil {
+		return err
+	}
+	p, err := w.admit(job, q)
+	if err != nil {
+		return err
+	}
+	if !sameBinding(initial, p) {
+		return pool.ErrStale
+	}
+	// A renewal cannot extend this job. Expiry asks work to stop and never
+	// generates a receipt on its own.
+	deadline := p.ExpiresAt
+	if cap := time.Now().Add(pool.LeaseDuration); deadline.After(cap) {
+		deadline = cap
+	}
+	leased, expire := context.WithDeadlineCause(job, deadline, pool.ErrStale)
+	defer expire()
+	base := producer.Confirmation{WorkerID: p.WorkerID, BootID: w.cfg.Lifecycle.BootID, PlacementID: p.PlacementID, Epoch: p.Epoch, Realm: p.Realm, WorkspaceID: p.WorkspaceID, WorkloadID: q.WorkloadID, AttemptID: rand.Text()}
+	started, err := w.observe(leased, p, base, usage.WorkloadStart)
+	if err != nil {
+		return err
+	}
+	unused--
+	if err = <-started; err != nil {
+		return err
+	}
+	// The durable workload acknowledgment may have taken time. Recheck the
+	// lease and binding immediately before dispatching the session.
+	err = invoke(func() error {
+		fresh, err := w.admit(leased, q)
+		if err != nil {
+			return err
+		}
+		if !sameBinding(fresh, p) || fresh.ExpiresAt.Before(deadline) {
+			return pool.ErrStale
+		}
+		probe, stop := context.WithCancel(leased)
+		checked := make(chan struct{})
+		go func() { defer close(checked); w.watchLease(probe, cancel, q, p, deadline) }()
+		defer func() { stop(); <-checked }()
+		session := base
+		session.AttemptID = rand.Text()
+		session.SessionID = q.SessionID
+		if _, err = w.observe(leased, p, session, usage.SessionStart); err != nil {
+			return err
+		}
+		unused--
+		defer w.observe(leased, p, session, usage.SessionStop)
+		if err := work(leased); err != nil {
+			return err
+		}
+		// Later caller cancellation during persistence cannot change an
+		// already completed task into an unsuccessful attempt.
+		return context.Cause(leased)
+	})
+	stopped, e := w.observe(leased, p, base, usage.WorkloadStop)
+	if e != nil {
+		return e
+	}
+	if e = <-stopped; e != nil {
+		return e
+	}
+	return err
+}
+
+func (w *worker) watchLease(ctx context.Context, cancel context.CancelCauseFunc, q Request, p pool.Placement, deadline time.Time) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			probe, end := context.WithTimeout(ctx, 3*time.Second)
+			fresh, err := w.admit(probe, q)
+			end()
+			if err != nil {
+				cancel(err)
+				return
+			}
+			if !sameBinding(p, fresh) || fresh.ExpiresAt.Before(deadline) || !time.Now().Before(deadline) {
+				cancel(pool.ErrStale)
+				return
+			}
+		}
+	}
+}

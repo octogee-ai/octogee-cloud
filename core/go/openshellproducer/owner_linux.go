@@ -36,6 +36,7 @@ type Owner struct {
 	err          error
 	head         ownerHead
 	index        []recordIndex
+	issued       map[int64]Confirmation
 	state        activityState
 }
 
@@ -142,7 +143,7 @@ func (o *Owner) Witness(a Confirmation) (Confirmation, error) {
 	if o.err != nil {
 		return Confirmation{}, o.err
 	}
-	if o.history == nil || a.BootID != o.cfg.BootID || a.WorkerID != o.cfg.WorkerID || a.Sequence <= o.head.Count || a.Sequence > maxRecords || a.UnixMS != 0 || a.MonotonicMS != 0 || !activity(a.Kind) {
+	if o.history == nil || a.BootID != o.cfg.BootID || a.WorkerID != o.cfg.WorkerID || a.Sequence <= o.head.Count+int64(len(o.head.Pending)) || a.Sequence > maxRecords || a.UnixMS != 0 || a.MonotonicMS != 0 || !activity(a.Kind) {
 		return Confirmation{}, errInvalid
 	}
 	// More transitions may be acknowledged while the first placement
@@ -163,6 +164,14 @@ func (o *Owner) Witness(a Confirmation) (Confirmation, error) {
 		return Confirmation{}, ErrClockOffset
 	}
 	a.MonotonicMS, a.UnixMS = elapsed, o.state.offset+elapsed
+	// Only remember stageable ordinals and bounded, validated identifiers.
+	// Confirm without staging continues to accept independently retained facts.
+	if a.Sequence <= o.head.Count+maxPending && validStageIDs(a) {
+		if o.issued == nil {
+			o.issued = make(map[int64]Confirmation)
+		}
+		o.issued[a.Sequence] = a
+	}
 	return a, nil
 }
 
@@ -179,6 +188,10 @@ func (o *Owner) Confirm(ctx context.Context, a Confirmation) error {
 	if o.err != nil || a.Sequence != o.head.Count+1 {
 		defer o.mu.Unlock()
 		return o.replay(a)
+	}
+	if len(o.head.Pending) > 0 && o.head.Pending[0] != a {
+		o.mu.Unlock()
+		return errInvalid
 	}
 	o.mu.Unlock()
 
@@ -309,8 +322,9 @@ func (o *Owner) Status() (OwnerStatus, error) {
 
 type ownerKey = [sha256.Size]byte
 type leaseState struct {
-	binding ownerKey
-	fenced  bool
+	binding  ownerKey
+	endpoint ownerKey
+	fenced   bool
 }
 type activeWork struct {
 	attempt  ownerKey
@@ -363,13 +377,25 @@ func (s *activityState) apply(c LifecycleConfig, r ownerRecord, seq int64) error
 	if isStart && fenced {
 		return errInvalid
 	}
-	work := identity(a.PlacementID, a.WorkloadID)
-	session := identity(a.PlacementID, a.SessionID)
+	if err := s.transition(a); err != nil {
+		return err
+	}
+	s.placements[placement] = leaseState{binding: b, endpoint: stageEndpoint(a), fenced: fenced}
+	s.elapsed, s.offset = a.MonotonicMS, a.UnixMS-a.MonotonicMS
+	return nil
+}
+
+func activityKeys(a Confirmation) (work, session, attempt ownerKey) {
 	activity := "workload"
 	if a.SessionID != "" {
 		activity = "session"
 	}
-	attempt := identity(a.PlacementID, activity, a.AttemptID)
+	return identity(a.PlacementID, a.WorkloadID), identity(a.PlacementID, a.SessionID), identity(a.PlacementID, activity, a.AttemptID)
+}
+
+func (s *activityState) transition(a Confirmation) error {
+	isStart := isOpening(a.Kind)
+	work, session, attempt := activityKeys(a)
 	if _, seen := s.attempts[attempt]; isStart && seen {
 		return errInvalid
 	}
@@ -403,10 +429,8 @@ func (s *activityState) apply(c LifecycleConfig, r ownerRecord, seq int64) error
 	default:
 		return errInvalid
 	}
-	s.placements[placement] = leaseState{binding: b, fenced: fenced}
 	if isStart {
 		s.attempts[attempt] = struct{}{}
 	}
-	s.elapsed, s.offset = a.MonotonicMS, a.UnixMS-a.MonotonicMS
 	return nil
 }
