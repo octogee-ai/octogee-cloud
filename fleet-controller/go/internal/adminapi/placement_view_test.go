@@ -35,25 +35,34 @@ func TestResumedBuilderReadiness(t *testing.T) {
 	const now = int64(1797899508000)
 	root := platformstate.GatewayRoot{GatewayID: "builder", GatewayClass: "isolated", DesiredStatus: "running"}
 	for _, tc := range []struct {
-		name, power, want string
-		start, heartbeat  any
+		name, power, want           string
+		start, heartbeat, coachBoot any
 	}{
-		{"still suspended", "SUSPENDED", "booting", now - 300000, now - 77000},
-		{"power not yet observed", "", "booting", now - 14000, now - 1000},
-		{"guest provisioning", "PROVISIONING", "booting", now - 14000, now - 1000},
-		{"guest staging", "STAGING", "booting", now - 14000, now - 1000},
-		{"guest repairing", "REPAIRING", "booting", now - 14000, now - 1000},
-		{"running at wake boundary", "RUNNING", "ready", now - 14000, now - 14000},
-		{"heartbeat predates resume", "RUNNING", "booting", now - 14000, now - 77000},
-		{"missing heartbeat time", "RUNNING", "booting", now - 14000, nil},
-		{"missing boot time", "RUNNING", "booting", nil, now - 1000},
-		{"first fresh heartbeat", "RUNNING", "ready", now - 14000, now - 1000},
-		{"heartbeat expired", "RUNNING", "unreachable", now - 400000, now - 300000},
+		{"still suspended", "SUSPENDED", "booting", now - 300000, now - 77000, nil},
+		{"power not yet observed", "", "booting", now - 14000, now - 1000, nil},
+		{"guest provisioning", "PROVISIONING", "booting", now - 14000, now - 1000, nil},
+		{"guest staging", "STAGING", "booting", now - 14000, now - 1000, nil},
+		{"guest repairing", "REPAIRING", "booting", now - 14000, now - 1000, nil},
+		{"running at wake boundary", "RUNNING", "ready", now - 14000, now - 14000, nil},
+		{"heartbeat predates resume", "RUNNING", "booting", now - 14000, now - 77000, nil},
+		{"missing heartbeat time", "RUNNING", "booting", now - 14000, nil, nil},
+		{"missing boot time", "RUNNING", "booting", nil, now - 1000, nil},
+		{"first fresh heartbeat", "RUNNING", "ready", now - 14000, now - 1000, nil},
+		{"Coach still connecting", "RUNNING", "booting", now - 14000, now - 1000, 0},
+		{"Coach from previous boot", "RUNNING", "booting", now - 14000, now - 1000, now - 600000},
+		{"Coach confirmed this boot", "RUNNING", "ready", now - 14000, now - 1000, now - 14000},
+		{"heartbeat expired", "RUNNING", "unreachable", now - 400000, now - 300000, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := platformstate.FleetRegistryRecord{GatewayID: root.GatewayID, Runtime: new("gce-vm"),
 				VM: placementRow{"startedAt": tc.start}, VMInstance: placementRow{"replicas": 1},
 				Heartbeat: placementRow{"status": "ready", "startedAt": now - 600000, "lastHeartbeatAt": tc.heartbeat, "mountedCustomers": []any{"alex"}}}
+			if tc.coachBoot != nil {
+				rt.WakeAssignment = "fixture"
+				rt.Heartbeat["coachAssignment"] = "fixture"
+				rt.Heartbeat["coachObservedAt"] = tc.heartbeat
+				rt.Heartbeat["coachReadyForBoot"] = tc.coachBoot
+			}
 			if tc.power != "" {
 				rt.VM["status"] = tc.power
 			}
@@ -499,4 +508,34 @@ func newPlacementFixture(t *testing.T, pool *pgxpool.Pool) *placementFixture {
 		}
 	})
 	return &placementFixture{t: t, db: platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema}), now: 1_795_006_800_000}
+}
+
+func TestMixedHeartbeatWriters(t *testing.T) {
+	rt := platformstate.FleetRegistryRecord{
+		Runtime: new("gce-vm"), WakeAssignment: "boot-a",
+		VM: placementRow{"status": "RUNNING", "startedAt": float64(3000)},
+		Heartbeat: placementRow{"status": "ready", "coachAssignment": "boot-a", "coachReadyForBoot": float64(0),
+			"coachObservedAt": float64(3100), "lastHeartbeatAt": float64(3100)},
+	}
+	if !waitingForVMHeartbeat(&rt) {
+		t.Fatal("accepted unconfirmed Coach")
+	}
+	// A legacy writer updates only the ordinary heartbeat fields.
+	rt.Heartbeat["lastHeartbeatAt"] = float64(3200)
+	if !waitingForVMHeartbeat(&rt) {
+		t.Fatal("ordinary heartbeat cleared pending Coach")
+	}
+	rt.Heartbeat["lastHeartbeatAt"] = float64(3300)
+	rt.Heartbeat["coachObservedAt"] = float64(3300)
+	rt.Heartbeat["coachReadyForBoot"] = float64(3000)
+	if waitingForVMHeartbeat(&rt) {
+		t.Fatal("fresh confirmation did not release gate")
+	}
+	rt.Heartbeat["coachReadyForBoot"] = float64(0)
+	rt.Heartbeat["lastHeartbeatAt"] = float64(4500)
+	rt.WakeAssignment = "boot-b"
+	rt.VM["startedAt"] = float64(4000)
+	if waitingForVMHeartbeat(&rt) {
+		t.Fatal("legacy boot inherited a pending receipt from another boot")
+	}
 }

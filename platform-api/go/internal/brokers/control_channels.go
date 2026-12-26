@@ -169,8 +169,32 @@ func (d OpenClawRuntimeDeps) ChannelReadiness(ctx context.Context, uid, id, gw s
 			return nil, errDirectory
 		}
 		out["vmStartedAt"] = started
+		now := time.Now()
+		if d.Now != nil {
+			now = d.Now()
+		}
+		if legacyCoachLogin(runtime, t, now.UnixMilli()) {
+			out["legacyCoachLogin"] = true
+		}
 	}
 	return out, nil
+}
+
+// Only a participating Fleet writer can record an explicit null for a
+// legacy supervisor after probing this assignment and boot. A new guest
+// waiting for its first challenge records zero, never null.
+func legacyCoachLogin(runtime *platformstate.FleetRegistryRecord, target record, now int64) bool {
+	h := runtime.Heartbeat
+	gate, recorded := h["coachReadyForBoot"]
+	observed := positiveTime(h["lastHeartbeatAt"])
+	started := positiveTime(runtime.VM["startedAt"])
+	mounted, _ := h["mountedCustomers"].([]any)
+	slug := strField(target, "workspaceSlug")
+	return recorded && gate == nil && h["coachMount"] == "" && runtime.WakeReceiptCurrent() && runtime.WakeOwnerMatches() &&
+		started > 0 && observed >= started && observed <= now+5000 && now-observed <= 60000 &&
+		runtime.Lifecycle == "serving" && h["status"] == "ready" && nonempty(runtime.VM, "instanceId") &&
+		nonempty(target, "ownerUid") && runtime.VMInstance["ownerUid"] == target["ownerUid"] &&
+		slug != "" && runtime.VMInstance["builderSlug"] == slug && len(mounted) == 1 && mounted[0] == slug
 }
 
 func (d OpenClawControlDeps) serveControlData(w http.ResponseWriter, r *http.Request, b record, s controlAccess) {

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1062,6 +1063,14 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 		return d.gatewayNS()
 	}
 	client := &heartbeat.FleetStateClient{PrivateKey: d.env["FLEET_CONTROLLER_PRIVATE_KEY"], ResolveBaseURL: func(id string) string { return fleetURL(records[id], resolveNS(id), port) }, Logger: logger, Now: nowFn}
+	client.WakeCoach = func(id string) (string, string) {
+		rt := records[id]
+		if slug := wakeCoachSlug(rt); isolated[id] && slug != "" {
+			// Never join an in-flight probe for a prior assignment or mount.
+			return slug, fmt.Sprintf("%x", sha256.Sum256([]byte(rt.WakeAssignment+":"+rt.WakeGeneration())))
+		}
+		return "", ""
+	}
 	return heartbeat.PollerDeps{
 		ListGatewayIDs: func(ctx context.Context) ([]string, error) {
 			roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
@@ -1095,15 +1104,35 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			report := heartbeatReport(id, ns, rec)
 			if runtime := records[id]; value(runtime.Runtime) == "gce-vm" {
 				report["internalUrl"] = fleetURL(runtime, ns, "18789")
+				if isolated[id] {
+					recordWakeCoach(report, runtime, rec, nowFn().UnixMilli())
+				}
 			}
-			if sameHeartbeat(records[id].Heartbeat, report, nowFn().UnixMilli()) {
+			rt := records[id]
+			// Even an identical legacy response must refresh a heartbeat
+			// that predates this boot or came from a nonparticipating writer.
+			_, gated := report["coachReadyForBoot"]
+			fresh := rt.WakeReceiptCurrent() && number(rt.Heartbeat["lastHeartbeatAt"]) >= number(rt.VM["startedAt"])
+			// An assigned guest reporting no mount can race a confirmation
+			// even if it was empty at poll start. Fence that observation in
+			// the database. Idle unassigned guests retain normal deduplication.
+			unmounted := gated && rt.HasWakeOwner() && rec.HasAssignment && len(rec.MountedCustomers) == 0
+			if !unmounted && (!gated || fresh) && sameHeartbeat(rt.Heartbeat, report, nowFn().UnixMilli()) {
 				return nil
 			}
-			prevKey := heartbeatWakeKey(records[id].Heartbeat)
-			if err := store.FleetRegistry.RecordHeartbeat(ctx, id, report); err != nil {
+			before, after := rt.Heartbeat, report
+			if gated {
+				written, err := store.RecordWakeHeartbeat(ctx, rt, report)
+				if err != nil || written == nil {
+					return err
+				}
+				// A replay can revoke readiness on top of a newer heartbeat.
+				// Notify on the committed transition, not the poll snapshot.
+				before, after = written.Before, written.After
+			} else if err := store.FleetRegistry.RecordHeartbeat(ctx, id, report); err != nil {
 				return err
 			}
-			if prevKey != heartbeatWakeKey(report) {
+			if heartbeatWakeKey(before) != heartbeatWakeKey(after) {
 				d.notifyGatewayTransition(ctx, id)
 			}
 			return nil

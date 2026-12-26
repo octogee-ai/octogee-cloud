@@ -18,6 +18,8 @@ const (
 
 var migrationIDRe = regexp.MustCompile(`^(?:mig|surge)-[A-Za-z0-9_-]{1,200}$`)
 
+var coachMountRe = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
 type ConfiguredUserReport struct {
 	State      string `json:"state"`
 	Generation *int   `json:"generation"`
@@ -29,17 +31,22 @@ type OpenClawProcessReport struct {
 }
 
 type GatewayFleetState struct {
-	Status          string                 `json:"status"`
-	Version         string                 `json:"version,omitempty"`
-	OpenClawVersion string                 `json:"openclawVersion,omitempty"`
-	StartedAt       *int64                 `json:"startedAt,omitempty"`
-	Users           []string               `json:"users"`
-	MigratingIn     []string               `json:"migratingIn,omitempty"`
-	ConfiguredUser  *ConfiguredUserReport  `json:"configuredBuilder,omitempty"`
-	OpenClawProcess *OpenClawProcessReport `json:"openclawProcess,omitempty"`
+	CoachMount       string                 `json:"coachMount,omitempty"`
+	CoachConfirmedAt *int64                 `json:"coachConfirmedAt,omitempty"`
+	Status           string                 `json:"status"`
+	Version          string                 `json:"version,omitempty"`
+	OpenClawVersion  string                 `json:"openclawVersion,omitempty"`
+	StartedAt        *int64                 `json:"startedAt,omitempty"`
+	Users            []string               `json:"users"`
+	MigratingIn      []string               `json:"migratingIn,omitempty"`
+	ConfiguredUser   *ConfiguredUserReport  `json:"configuredBuilder,omitempty"`
+	OpenClawProcess  *OpenClawProcessReport `json:"openclawProcess,omitempty"`
 }
 
 type GatewayHeartbeatRecord struct {
+	CoachMount       string                 `json:"-"`
+	CoachConfirmedAt *int64                 `json:"-"`
+	HasAssignment    bool                   `json:"-"`
 	Status           string                 `json:"status"`
 	MountedCustomers []string               `json:"mountedCustomers"`
 	ConfiguredUser   *ConfiguredUserReport  `json:"configuredBuilder,omitempty"`
@@ -71,6 +78,21 @@ func ParseFleetStateResponse(raw []byte) *GatewayFleetState {
 	out := &GatewayFleetState{
 		Status: status,
 		Users:  users,
+	}
+	// Only omission of both fields identifies a legacy supervisor. Keep
+	// the mount on cheap polls, but never infer a positive confirmation.
+	marker, hasMount := m["coachMount"]
+	confirmed, hasConfirmation := m["coachConfirmedAt"]
+	if hasMount || hasConfirmation {
+		mount, _ := marker.(string)
+		if coachMountRe.MatchString(mount) {
+			out.CoachMount = mount
+		}
+		at, _ := confirmed.(float64)
+		if out.CoachMount == "" || at <= 0 || at > 9007199254740991 || at != float64(int64(at)) {
+			at = 0
+		}
+		out.CoachConfirmedAt = new(int64(at))
 	}
 	if v, ok := m["version"].(string); ok && v != "" {
 		out.Version = v
@@ -306,6 +328,9 @@ func (p *Poller) applyObservation(ctx context.Context, gatewayID string, state *
 	mounted := IntersectMounted(state.Users, assigned)
 	rec := GatewayHeartbeatRecord{
 		Status:           state.Status,
+		HasAssignment:    len(assigned) > 0,
+		CoachConfirmedAt: state.CoachConfirmedAt,
+		CoachMount:       state.CoachMount,
 		MountedCustomers: mounted,
 		ConfiguredUser:   state.ConfiguredUser,
 		OpenClawProcess:  state.OpenClawProcess,

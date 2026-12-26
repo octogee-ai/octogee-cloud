@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -19,7 +20,8 @@ import (
 
 const maxModelRefLength = 128
 
-// Match Fleet's upper bound for clock skew. Never relax the wake boundary.
+// Apply Fleet's skew bound to both ends. A fast guest can otherwise
+// timestamp a pre-suspend challenge after the VM start time.
 const maxChannelClockSkewMs = 15_000
 
 var validModelRefRe = regexp.MustCompile(`(?i)^[a-z0-9][a-z0-9._:-]*(/[a-z0-9][a-z0-9._:-]*){1,2}$`)
@@ -31,6 +33,7 @@ func isValidModelRef(ref string) bool {
 }
 
 type ChannelReadinessScope struct {
+	legacyLogin   bool
 	VMStartedAt   int64  `json:"vmStartedAt,omitempty"`
 	GatewayID     string `json:"gatewayId"`
 	ChannelID     string `json:"channelId"`
@@ -63,7 +66,9 @@ type ChannelAgentReadinessConfig struct {
 	TokenPath      string
 }
 
-func unixMillis(value any) int64 {
+// Keep numeric timestamps untruncated through the upper-bound check. An
+// out-of-range activity timestamp must not look like a missing optional field.
+func wholeMillis(value any) float64 {
 	var n float64
 	switch t := value.(type) {
 	case json.Number:
@@ -75,11 +80,12 @@ func unixMillis(value any) int64 {
 	case int:
 		n = float64(t)
 	}
-	if n <= 0 || n > 9007199254740991 || n != float64(int64(n)) {
+	if n <= 0 || n != math.Trunc(n) {
 		return 0
 	}
-	return int64(n)
+	return n
 }
+
 func ChannelAgentReady(scope ChannelReadinessScope, snap ReadinessSnapshot) bool {
 	return channelAgentReadyAt(scope, snap, time.Now().UnixMilli())
 }
@@ -177,29 +183,37 @@ func channelAgentReadyAt(scope ChannelReadinessScope, snap ReadinessSnapshot, no
 	if !ok {
 		return false
 	}
+	var account map[string]any
 	for _, item := range accounts {
-		acc, ok := toMap(item)
-		if !ok {
-			continue
-		}
-		if acc["accountId"] != accountID || acc["ingressUnavailable"] == true || acc["running"] != true || acc["connected"] != true {
-			continue
-		}
-		lifecycle, hasLC := acc["lifecycle"]
-		if scope.VMStartedAt > 0 {
-			// Mattermost opens with lifecycle "starting" and can retain the
-			// previous connection time. The auth ACK sets "ready" and a new
-			// timestamp together. Require both on a VM, even after a long thaw.
-			connectedAt := unixMillis(acc["lastConnectedAt"])
-			if lifecycle != "ready" || connectedAt < scope.VMStartedAt || connectedAt > now+maxChannelClockSkewMs {
-				continue
+		if row, ok := toMap(item); ok && row["accountId"] == accountID {
+			if account != nil {
+				return false
 			}
-		} else if hasLC && lifecycle != "ready" {
-			continue
+			account = row
 		}
-		return true
 	}
-	return false
+	if account["ingressUnavailable"] == true || account["running"] != true || account["connected"] != true {
+		return false
+	}
+	lifecycle, hasLC := account["lifecycle"]
+	if scope.VMStartedAt == 0 {
+		return !hasLC || lifecycle == "ready"
+	}
+	if lifecycle != "ready" || account["lastError"] != nil && account["lastError"] != "" {
+		return false
+	}
+	// During a short suspension an authenticated socket can survive. The
+	// Mattermost plugin records the send time of a challenge only after
+	// its matching reply. A buffered pre-suspend reply cannot prove liveness.
+	login := wholeMillis(account["lastConnectedAt"])
+	// Only the authorization broker can identify an older guest. New
+	// guests also omit activity until their first acknowledged ping.
+	activity, present := account["lastTransportActivityAt"]
+	if scope.legacyLogin && !present {
+		return login >= float64(scope.VMStartedAt) && login <= float64(now+maxChannelClockSkewMs)
+	}
+	proof := max(login, wholeMillis(activity))
+	return login > 0 && proof-maxChannelClockSkewMs > float64(scope.VMStartedAt) && proof <= float64(now+maxChannelClockSkewMs)
 }
 
 func selectedProviders(scope ChannelReadinessScope, snap ReadinessSnapshot, model, fallbacks any) []string {
@@ -296,8 +310,8 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 				return ChannelReadinessAuthOutcome{}, errors.New("channel readiness authorization broker returned malformed metadata")
 			}
 			start, provided := raw["vmStartedAt"]
-			startedAt := unixMillis(start)
-			if provided && startedAt == 0 {
+			startedAt := wholeMillis(start)
+			if provided && (startedAt == 0 || startedAt > 9007199254740991) {
 				return ChannelReadinessAuthOutcome{}, errors.New("invalid VM start time")
 			}
 			wsID, _ := raw["workspaceId"].(string)
@@ -320,7 +334,8 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 			return ChannelReadinessAuthOutcome{
 				Kind: "authorized",
 				Authorization: &ChannelReadinessScope{
-					VMStartedAt:   startedAt,
+					VMStartedAt:   int64(startedAt),
+					legacyLogin:   provided && raw["legacyCoachLogin"] == true,
 					GatewayID:     gatewayID,
 					ChannelID:     channelID,
 					WorkspaceID:   wsID,

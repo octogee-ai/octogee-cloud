@@ -5,8 +5,8 @@
   "mattermostObject": "openclaw-mattermost-591c4733.tgz",
   "openclawSha256": "b5573d7dd4830a540e334942c70fc1de7fedbb157d91c8a2961e11461a2e6452",
   "mattermostSha256": "591c47338b2fc3ebc1b98fd07e48560fc3ede0d826e721bcb429b693d111f4f2",
-  "aotObject": "openclaw-aot-ec9b4265.tgz",
-  "aotSha256": "ec9b426581b93c492b908e977ad6cd33edece1cc9b72b3e3049ce8786b73e374",
+  "aotObject": "openclaw-aot-e34c6790.tgz",
+  "aotSha256": "e34c6790a9c4c8470fbfadb2febe48a4c7a936a1b5ac11ecc620627dda6ec4e1",
   "aotCarryPatches": {
     "0001-bound-launcher-inspection.patch": "433dac84f728174ee8033345876d6fbfbd8df507c856d6617a6c2279fcdd500b",
     "0002-bun-standalone-support-staging.patch": "d4fa7ee3f9526be9234a78828701dbd8f5cdf12220c8b0ee1b3c47a484fd366e",
@@ -16,9 +16,10 @@
     "0006-bun-worker-checkpoint-clock.patch": "d020cbd8090e42352eb9dc25a59861c21d7bd673a9868671be2aa251e6207b2e",
     "0007-release-transcript-planner-admission-turn.patch": "5edfb5ed3c122161fbc1478e6cf524cf7c876e10f011328e4d6f67a7ce712b51",
     "0008-log-schema-admission-invalidation.patch": "20991915d80255caba5b33f0194dfc7f2458f48fff8e3aed5fe16eab16a63549",
-    "0009-retry-transcript-projection-recovery.patch": "ef04934c6bb96fe5c9c2b9b358fa077804fccc98e374ebeb70cc7a41438209b1"
+    "0009-retry-transcript-projection-recovery.patch": "ef04934c6bb96fe5c9c2b9b358fa077804fccc98e374ebeb70cc7a41438209b1",
+    "0010-confirm-mattermost-socket-after-wake.patch": "9e220bb8d0a8d8c6d88dc5765c179c57ef2ceed8fadee1898d5201d2b9a54c22"
   },
   "runtimeMode": "bun-aot",
   "releaseRepository": "ceckert/openclaw",
-  "releaseTag": "gateway-da1ebf2d7439-20261226-monotonic"
+  "releaseTag": "gateway-da1ebf2d7439-20261226-wake"
 }

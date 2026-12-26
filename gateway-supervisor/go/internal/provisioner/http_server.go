@@ -2,6 +2,8 @@ package provisioner
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
@@ -325,6 +328,28 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 			"finishedImports":   finishedImports(opts.OpenClawDir, migrating),
 			"configuredBuilder": configured,
 		}
+		// Send the mount identity even on cheap polls without channels.status.
+		var mount string
+		var mountedAt int64
+		if l := opts.Lifecycle; l != nil && lookup("GATEWAY_RUNTIME_KIND") == "gce-vm" {
+			if len(users) == 1 && identity.IsValidUsername(users[0]) && l.IsConfiguredUser(users[0]) {
+				mount, mountedAt = coachMount(l)
+			}
+			resp["coachMount"] = mount
+		}
+		// Fleet checks the boot boundary. Here both the challenge and
+		// marker are timestamped by the same guest. Recheck after the RPC.
+		if slug, _ := body["wakeCoachSlug"].(string); slug != "" {
+			var connectedAt int64
+			scope, _ := body["wakeCoachScope"].(string)
+			if l := opts.Lifecycle; rtStatus == "ready" && mount != "" && users[0] == slug && len(scope) == 64 && l.RPC != nil {
+				connectedAt = l.wakeCoach.connectedAt(r.Context(), l.RPC, slug, scope+":"+mount)
+				if current, _ := coachMount(l); current != mount || connectedAt <= mountedAt {
+					connectedAt = 0
+				}
+			}
+			resp["coachConfirmedAt"] = connectedAt
+		}
 		if slug, _ := body["privateProjectCoachSlug"].(string); identity.IsValidUsername(slug) {
 			path := strings.TrimSpace(lookup("OPENCLAW_CONFIG_PATH"))
 			if path == "" {
@@ -501,6 +526,125 @@ func mountInternalAuthStatusRoutes(mux *http.ServeMux, internalKey string, call 
 			route("POST "+base+"/submit", "submit")
 		}
 	}
+}
+
+// The mounted marker is atomically replaced at each mount. Bind the
+// receipt to the actual file and supervisor process so a remount between
+// polls or a supervisor restart cannot reuse a previous confirmation.
+var wakeProcess = sync.OnceValue(rand.Text)
+
+func coachMount(l *LifecycleService) (string, int64) {
+	// The path is derived only from this guest's configured Builder.
+	slug := l.BuilderSlug
+	if !l.Isolated || !identity.IsValidUsername(slug) {
+		return "", 0
+	}
+	fi, err := os.Lstat(filepath.Join(l.CustomersDir, slug, MountedMarkerFile))
+	if err != nil || !fi.Mode().IsRegular() {
+		return "", 0
+	}
+	stat, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return "", 0
+	}
+	key := fmt.Sprintf("%s:%s:%d:%d:%d", wakeProcess(), slug, stat.Dev, stat.Ino, fi.ModTime().UnixNano())
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(key))), fi.ModTime().UnixMilli()
+}
+
+// All HTTP handlers for a lifecycle share one live probe. A timed-out RPC
+// keeps its slot until it exits, so a stuck write cannot pile up connections.
+type wakeCoachProbes struct {
+	mu     sync.Mutex
+	active *wakeCoachProbe
+}
+
+type wakeCoachProbe struct {
+	scope    string // Fingerprint of the assigned owner, epoch, boot and mount generation.
+	slug     string
+	deadline time.Time
+	done     chan struct{}
+	at       int64
+}
+
+func (p *wakeCoachProbes) connectedAt(parent context.Context, rpc GatewayRPCClient, slug, scope string) int64 {
+	if parent.Err() != nil {
+		return 0
+	}
+	p.mu.Lock()
+	call := p.active
+	if call == nil {
+		call = &wakeCoachProbe{slug: slug, scope: scope, deadline: time.Now().Add(wakeProbeTimeout), done: make(chan struct{})}
+		p.active = call
+		// A canceled initiating request must not cancel a concurrent Fleet poll.
+		go func() {
+			ctx, cancel := context.WithDeadline(context.WithoutCancel(parent), call.deadline)
+			defer cancel()
+			status, err := rpc.MattermostStatus(ctx)
+			if err == nil && ctx.Err() == nil {
+				call.at = coachConfirmedAt(status, slug)
+			}
+			p.mu.Lock()
+			p.active = nil
+			close(call.done)
+			p.mu.Unlock()
+		}()
+	}
+	p.mu.Unlock()
+	if call.slug != slug || call.scope != scope {
+		return 0
+	}
+	ctx, cancel := context.WithDeadline(parent, call.deadline)
+	defer cancel()
+	select {
+	case <-ctx.Done():
+		return 0
+	case <-call.done:
+		if ctx.Err() != nil {
+			return 0
+		}
+		return call.at
+	}
+}
+
+func coachConfirmedAt(status any, slug string) int64 {
+	if asMap(status)["partial"] == true {
+		return 0
+	}
+	// Require a single live account row, never the channel summary.
+	rows, _ := asMap(asMap(status)["channelAccounts"])["mattermost"].([]any)
+	var account map[string]any
+	for _, row := range rows {
+		if candidate := asMap(row); candidate["accountId"] == slug+"-coach" {
+			if account != nil {
+				return 0
+			}
+			account = candidate
+		}
+	}
+	if account["running"] != true || account["connected"] != true ||
+		account["lifecycle"] != "ready" || account["ingressUnavailable"] == true ||
+		(account["lastError"] != nil && account["lastError"] != "") {
+		return 0
+	}
+	login := coachTimestamp(account["lastConnectedAt"])
+	if login == 0 {
+		return 0
+	}
+	// In the pinned Mattermost monitor this is the send time of a matched
+	// authenticated application ping. A protocol pong or event is insufficient.
+	transport := account["lastTransportActivityAt"]
+	if at, ok := jsonNumberFloat(transport); ok && at > 9007199254740991 {
+		return 0
+	}
+	return max(login, coachTimestamp(transport))
+}
+
+func coachTimestamp(raw any) int64 {
+	at, ok := jsonNumberFloat(raw)
+	if !ok || at <= 0 || at > 9007199254740991 || at != float64(int64(at)) {
+		return 0
+	}
+	return int64(at)
 }
 
 func privateProjectCoachWorkspace(config map[string]any, root, slug string) bool {

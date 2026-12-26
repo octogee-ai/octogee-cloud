@@ -3,9 +3,15 @@ package platformstate
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"reflect"
+	"time"
 )
 
 type FleetRegistryRecord struct {
+	// WakeAssignment is derived in the same snapshot as the heartbeat, never
+	// written back as registry metadata or exposed on the registry wire.
+	WakeAssignment          string         `json:"-"`
 	GatewayID               string         `json:"gatewayId"`
 	Release                 int            `json:"release"`
 	Lifecycle               string         `json:"lifecycle"`
@@ -86,6 +92,7 @@ func decodeFleetRegistryRow(row map[string]any) (*FleetRegistryRecord, error) {
 	}
 	var rec FleetRegistryRecord
 	rec.GatewayID = gwID
+	rec.WakeAssignment, _ = rowString(row, "wake_assignment")
 	rec.Release, _ = rowInt(row, "release")
 	rec.Lifecycle, _ = rowString(row, "lifecycle")
 	if v, ok := rowInt64(row, "retired_at"); ok {
@@ -146,12 +153,56 @@ type FleetRegistryRepo struct {
 	session Session
 }
 
+// A retained VM keeps its owner metadata after return. Bind each receipt
+// to the current assignment and boot, including legacy exemptions. Empty
+// and conflicting assignments need a separate boot check at write time.
+const wakeBootSQL = `jsonb_build_array(f.vm->'instanceId',f.vm->'startedAt',f.vm->'status')`
+const wakeAssignmentSQL = `CASE WHEN f.runtime='gce-vm' THEN (
+ SELECT CASE WHEN count(*)=0 THEN ''
+ WHEN count(*)=1 AND bool_and(a.uid=f.vm_instance->>'ownerUid' AND a.slug=f.vm_instance->>'builderSlug')
+ THEN max(encode(sha256(convert_to(jsonb_build_array(a.gateway_id,a.uid,a.slug,a.epoch,a.created_at,` + wakeBootSQL + `)::text,'UTF8')),'hex'))
+ ELSE 'conflict' END
+ FROM $schema.gateway_assignments a WHERE a.gateway_id=f.gateway_id
+ ) END`
+const fleetRead = `SELECT f.*, ` + wakeAssignmentSQL + ` AS wake_assignment FROM $schema.fleet_registry f`
+
+func (r *FleetRegistryRecord) HasWakeOwner() bool {
+	return r.WakeAssignment != "" && r.WakeAssignment != "conflict"
+}
+
+// WakeReceiptCurrent distinguishes participating writers from old Fleet
+// versions that update lastHeartbeatAt but deep-merge a stale receipt.
+func (r *FleetRegistryRecord) WakeReceiptCurrent() bool {
+	h := r.Heartbeat
+	switch h["coachObservedAt"].(type) {
+	case float64, int64:
+		return h["coachObservedAt"] == h["lastHeartbeatAt"]
+	}
+	return false
+}
+
+// An unassigned VM has no channel to wait on. A legacy response to an
+// explicit probe only exempts its own assignment, not the next owner.
+func (r *FleetRegistryRecord) WakeGateActive() bool {
+	// A legacy poll can update lastHeartbeatAt during a leader handover.
+	// It cannot clear an explicit pending receipt for this owner and boot.
+	// WakeAssignment includes the VM identity, start time and owner epoch.
+	if boot, ok := rowInt64(r.Heartbeat, "coachReadyForBoot"); ok && boot == 0 && r.WakeOwnerMatches() {
+		return true
+	}
+	return r.WakeAssignment != "" && r.WakeReceiptCurrent() && (!r.WakeOwnerMatches() || r.Heartbeat["coachReadyForBoot"] != nil)
+}
+
+func (r *FleetRegistryRecord) WakeOwnerMatches() bool {
+	return r.HasWakeOwner() && r.Heartbeat["coachAssignment"] == r.WakeAssignment
+}
+
 func (r *FleetRegistryRepo) Get(ctx context.Context, gatewayID string) (*FleetRegistryRecord, error) {
-	row, err := SelectByKey(ctx, r.session, "fleetRegistry.get", RecordTarget{Table: fleetRegistryTable, Key: []any{gatewayID}})
-	if err != nil || row == nil {
+	rows, err := SelectRecords(ctx, r.session, "fleetRegistry.get", fleetRead+" WHERE gateway_id=$1::text", gatewayID)
+	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
-	return decodeFleetRegistryRow(row)
+	return decodeFleetRegistryRow(rows[0])
 }
 
 func (r *FleetRegistryRepo) GetMany(ctx context.Context, gatewayIDs []string) (map[string]FleetRegistryRecord, error) {
@@ -159,7 +210,7 @@ func (r *FleetRegistryRepo) GetMany(ctx context.Context, gatewayIDs []string) (m
 	if len(gatewayIDs) == 0 {
 		return out, nil
 	}
-	rows, err := SelectRecords(ctx, r.session, "fleetRegistry.getMany", "SELECT * FROM $schema.fleet_registry WHERE gateway_id = ANY($1::text[]) ORDER BY gateway_id", gatewayIDs)
+	rows, err := SelectRecords(ctx, r.session, "fleetRegistry.getMany", fleetRead+" WHERE gateway_id = ANY($1::text[]) ORDER BY gateway_id", gatewayIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -177,15 +228,15 @@ func (r *FleetRegistryRepo) List(ctx context.Context, runtimeFilter string) ([]F
 	var rows []map[string]any
 	var err error
 	if runtimeFilter == "" {
-		rows, err = SelectRecords(ctx, r.session, "fleetRegistry.list", "SELECT * FROM $schema.fleet_registry ORDER BY gateway_id")
+		rows, err = SelectRecords(ctx, r.session, "fleetRegistry.list", fleetRead+" ORDER BY gateway_id")
 	} else {
-		rows, err = SelectRecords(ctx, r.session, "fleetRegistry.list", "SELECT * FROM $schema.fleet_registry WHERE runtime = $1::text ORDER BY gateway_id", runtimeFilter)
+		rows, err = SelectRecords(ctx, r.session, "fleetRegistry.list", fleetRead+" WHERE runtime = $1::text ORDER BY gateway_id", runtimeFilter)
 	}
 	return decodeFleetRows(rows, err)
 }
 
 func (r *FleetRegistryRepo) ListNativeReturnHolds(ctx context.Context) ([]FleetRegistryRecord, error) {
-	return decodeFleetRows(SelectRecords(ctx, r.session, "fleetRegistry.listNativeReturnHolds", "SELECT * FROM $schema.fleet_registry WHERE runtime='gce-vm' AND vm_home->>'returnOperationId' <> '' ORDER BY gateway_id"))
+	return decodeFleetRows(SelectRecords(ctx, r.session, "fleetRegistry.listNativeReturnHolds", fleetRead+" WHERE runtime='gce-vm' AND vm_home->>'returnOperationId' <> '' ORDER BY gateway_id"))
 }
 
 func decodeFleetRows(rows []map[string]any, err error) ([]FleetRegistryRecord, error) {
@@ -204,7 +255,7 @@ func decodeFleetRows(rows []map[string]any, err error) ([]FleetRegistryRecord, e
 }
 
 func (r *FleetRegistryRepo) FindByVMInstanceID(ctx context.Context, instanceID string) (*FleetRegistryRecord, error) {
-	rows, err := SelectRecords(ctx, r.session, "fleetRegistry.findByVmInstanceId", "SELECT * FROM $schema.fleet_registry WHERE vm_instance_id = $1::text", instanceID)
+	rows, err := SelectRecords(ctx, r.session, "fleetRegistry.findByVmInstanceId", fleetRead+" WHERE vm_instance_id = $1::text", instanceID)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
@@ -228,18 +279,31 @@ func (r *FleetRegistryRepo) Patch(ctx context.Context, gatewayID string, patch m
 }
 
 func (r *FleetRegistryRepo) RecordHeartbeat(ctx context.Context, gatewayID string, heartbeat map[string]any) error {
+	if _, gated := heartbeat["coachReadyForBoot"]; gated {
+		return &MalformedRecordError{Record: RecordKey{Aggregate: "fleet-registry", Key: gatewayID}, Detail: "missing wake observation"}
+	}
+	return r.writeHeartbeat(ctx, gatewayID, heartbeat, nil)
+}
+
+func (r *FleetRegistryRepo) writeHeartbeat(ctx context.Context, gatewayID string, heartbeat map[string]any, after *map[string]any) error {
 	raw, err := json.Marshal(heartbeat)
 	if err != nil {
 		return err
 	}
 	key := RecordKey{Aggregate: "fleet-registry", Key: gatewayID}
-	tag, err := r.session.Exec(
-		ctx, "fleetRegistry.recordHeartbeat", key,
-		`UPDATE $schema.fleet_registry
-		 SET heartbeat = $schema.jsonb_merge_deep(heartbeat, $1::jsonb || jsonb_build_object('lastHeartbeatAt', $schema.now_ms()))
-		 WHERE gateway_id = $2::text RETURNING revision`,
-		string(raw), gatewayID,
-	)
+	const update = `WITH stamp AS MATERIALIZED (SELECT $schema.now_ms() AS ms)
+		 UPDATE $schema.fleet_registry
+		 SET heartbeat = $schema.jsonb_merge_deep(heartbeat, $1::jsonb
+		   || jsonb_build_object('lastHeartbeatAt', stamp.ms)
+		   || CASE WHEN $1::jsonb ? 'coachReadyForBoot' THEN jsonb_build_object('coachObservedAt', stamp.ms) ELSE '{}'::jsonb END)
+		 FROM stamp WHERE gateway_id = $2::text`
+	if after != nil {
+		// The gated caller holds the registry row lock. Return the actual
+		// deep-merged heartbeat, including any fields the report omitted.
+		err := r.session.QueryRow(ctx, "fleetRegistry.recordHeartbeat", update+" RETURNING heartbeat", string(raw), gatewayID).Scan(after)
+		return TranslateWriteError(err, key)
+	}
+	tag, err := r.session.Exec(ctx, "fleetRegistry.recordHeartbeat", key, update, string(raw), gatewayID)
 	if err != nil {
 		return err
 	}
@@ -247,6 +311,125 @@ func (r *FleetRegistryRepo) RecordHeartbeat(ctx context.Context, gatewayID strin
 		return &MissingRecordError{Record: key}
 	}
 	return nil
+}
+
+// WakeGeneration identifies one mount, including the time before its first
+// confirmation. The initial boot and assignment fingerprint is stable across
+// polls. Each unmount rotates it to a unique registry revision.
+func (r *FleetRegistryRecord) WakeGeneration() string {
+	if !r.HasWakeOwner() {
+		return ""
+	}
+	if generation, _ := r.Heartbeat["coachGeneration"].(string); generation != "" && r.WakeOwnerMatches() {
+		return generation
+	}
+	return r.WakeAssignment
+}
+
+// Lock the registry before inspecting ownership. The gateway lock excludes
+// inserts through the assignment FK, including when the roster is empty.
+// Never wait for a second lock behind a migration holding them in reverse.
+func (r *FleetRegistryRepo) lockWakeTarget(ctx context.Context, id string) (bool, error) {
+	for _, query := range []string{
+		"SELECT 1 FROM $schema.fleet_registry WHERE gateway_id=$1 FOR UPDATE",
+		"SELECT 1 FROM $schema.gateways WHERE gateway_id=$1 FOR UPDATE NOWAIT",
+	} {
+		tag, err := r.session.ExecRaw(ctx, query, id)
+		if err != nil || tag.RowsAffected() != 1 {
+			return false, err
+		}
+	}
+	_, err := r.session.ExecRaw(ctx, "SELECT 1 FROM $schema.gateway_assignments WHERE gateway_id=$1 FOR SHARE NOWAIT", id)
+	return err == nil, err
+}
+
+// WakeHeartbeatWrite describes the committed transition under the registry
+// lock. A skipped or superseded report has no transition.
+type WakeHeartbeatWrite struct {
+	Before, After map[string]any
+}
+
+// RecordWakeHeartbeat reads the assignment in a fresh statement after the
+// lock wait. If an unmount overlaps confirmation, the observation order is
+// unknown. Revoke only that mount, preserving newer health and timestamps.
+func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryRecord, report map[string]any) (*WakeHeartbeatWrite, error) {
+	var written *WakeHeartbeatWrite
+	id := observed.GatewayID
+	mounted, ok := report["mountedCustomers"].([]any)
+	unmounted := ok && len(mounted) == 0 && report["coachReadyForBoot"] == float64(0)
+	// An initial marker can conflict with a different first marker
+	// committed while this poll was in flight. Retry either change.
+	previousMount, _ := observed.Heartbeat["coachMount"].(string)
+	if !observed.WakeOwnerMatches() {
+		previousMount = "" // A marker from an earlier boot or owner is not our starting mount.
+	}
+	nextMount, _ := report["coachMount"].(string)
+	mayRevoke := unmounted || previousMount != nextMount
+	if _, bounded := ctx.Deadline(); mayRevoke && !bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultRetryBudget)
+		defer cancel()
+	}
+	write := func(tx *Store) error {
+		written = nil
+		r := tx.FleetRegistry
+		if locked, err := r.lockWakeTarget(ctx, id); err != nil || !locked {
+			return err
+		}
+		live, err := r.Get(ctx, id)
+		if err != nil || live == nil || live.Runtime == nil || *live.Runtime != "gce-vm" || live.WakeAssignment != observed.WakeAssignment {
+			return err
+		}
+		for _, key := range []string{"instanceId", "startedAt", "status"} {
+			if !reflect.DeepEqual(live.VM[key], observed.VM[key]) {
+				return nil
+			}
+		}
+		// Only a probe started in this generation can make it ready. Compare
+		// against the locked marker, including when both polls began empty.
+		// A missing marker on a delayed timeout is not a new mount.
+		liveMount, _ := live.Heartbeat["coachMount"].(string)
+		revoke := unmounted || mayRevoke && live.WakeOwnerMatches() && liveMount != "" && liveMount != nextMount
+		generation := observed.WakeGeneration()
+		if !reflect.DeepEqual(live.Heartbeat, observed.Heartbeat) {
+			if !revoke || generation == "" || generation != live.WakeGeneration() || !live.WakeOwnerMatches() {
+				return nil
+			}
+			h := maps.Clone(live.Heartbeat)
+			h["mountedCustomers"], h["coachMount"] = mounted, nextMount
+			h["coachReadyForBoot"], h["coachGeneration"] = float64(0), live.Revision
+			written = &WakeHeartbeatWrite{Before: live.Heartbeat, After: h}
+			return r.Patch(ctx, id, map[string]any{"heartbeat": h}, nil)
+		}
+		h := maps.Clone(report)
+		if revoke {
+			generation = live.Revision
+			h["coachReadyForBoot"] = float64(0)
+		}
+		h["coachGeneration"] = generation
+		written = &WakeHeartbeatWrite{Before: live.Heartbeat}
+		return r.writeHeartbeat(ctx, id, h, &written.After)
+	}
+	opts := TransactionOptions{Label: "fleetRegistry.wakeHeartbeat", readCommitted: true}
+	for attempt := 1; ; attempt++ {
+		err := s.Transaction(ctx, opts, write)
+		if err == nil {
+			return written, nil
+		}
+		if SQLState(err) != sqlStateLockNotAvailable {
+			return nil, err
+		}
+		if !mayRevoke {
+			return nil, nil
+		}
+		// An unmount may be observable for only one poll. Release every
+		// lock before retrying with the original boot and mount fences.
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(contentionBackoff(s.retry, attempt)):
+		}
+	}
 }
 
 func (r *FleetRegistryRepo) Delete(ctx context.Context, gatewayID string) error {
