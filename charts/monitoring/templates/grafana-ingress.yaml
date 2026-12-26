@@ -77,7 +77,7 @@ spec:
   redirectToHttps:
     enabled: true
     responseCodeName: MOVED_PERMANENTLY_DEFAULT
-  {{- if $iapIngress.sslPolicy }}
+  {{- if and (hasKey $iapIngress "sslPolicy") (not (kindIs "invalid" $iapIngress.sslPolicy)) }}
   sslPolicy: {{ $iapIngress.sslPolicy | quote }}
   {{- end }}
 

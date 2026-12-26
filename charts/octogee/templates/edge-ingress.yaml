@@ -12,7 +12,7 @@ spec:
   redirectToHttps:
     enabled: true
     responseCodeName: MOVED_PERMANENTLY_DEFAULT
-  {{- if .Values.edgeIngress.sslPolicy }}
+  {{- if not (kindIs "invalid" .Values.edgeIngress.sslPolicy) }}
   sslPolicy: {{ .Values.edgeIngress.sslPolicy | quote }}
   {{- end }}
 ---

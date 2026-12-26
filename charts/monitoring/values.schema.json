@@ -16,9 +16,9 @@
           "properties": {
             "enabled": { "type": "boolean" },
             "sslPolicy": {
-              "type": "string",
+              "type": ["string", "null"],
               "pattern": "^(|[a-z]([-a-z0-9]{0,61}[a-z0-9])?)$",
-              "description": "Optional GCP SSL Policy name attached to FrontendConfig/grafana-https-redirect."
+              "description": "Optional GCP SSL Policy name attached to FrontendConfig/grafana-https-redirect. Leave null/unset to leave unmanaged, or set to empty string \"\" to explicitly detach a previously attached policy."
             }
           }
         }

@@ -144,7 +144,9 @@ those ranges on the API port, so the gateway needs no further policy.
 - When `edgeIngress.sslPolicy` is set on GKE (`global.ingressClassName: gce`),
   `FrontendConfig/octogee-https-redirect` sets `spec.sslPolicy` to attach the
   configured GCP SSL Policy (for example a TLS 1.2+ RESTRICTED policy such as
-  `octogee-edge-tls`). Leave empty/unset to omit `spec.sslPolicy`.
+  `octogee-edge-tls`). Leave `null`/unset to omit `spec.sslPolicy` (unmanaged),
+  or set `edgeIngress.sslPolicy: ""` to render `spec.sslPolicy: ""` and
+  explicitly detach a previously attached policy on rollback.
 - When `global.computer.enabled` is true, `templates/vm-bridge.yaml` binds the
   VM Google service account (`global.computer.serviceAccountEmail`) to the
   narrow `ClusterRole` `octogee-computer-tokenreviewer-<namespace>` (`create` on

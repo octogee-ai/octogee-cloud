@@ -63,8 +63,8 @@ function renderMonitoringChart(valuesYaml: string): string {
 
 describe("optional GCP SSL Policy wiring across edge charts", () => {
   describe("charts/octogee edgeIngress FrontendConfig", () => {
-    it("omits spec.sslPolicy by default and when empty", () => {
-      for (const extraValues of [EDGE_INGRESS_BASE, `${EDGE_INGRESS_BASE}\n  sslPolicy: ""`]) {
+    it("omits spec.sslPolicy when unset or null", () => {
+      for (const extraValues of [EDGE_INGRESS_BASE, `${EDGE_INGRESS_BASE}\n  sslPolicy: null`]) {
         const frontend = findResource(
           chart.helmTemplate({ extraValues }),
           "FrontendConfig",
@@ -97,6 +97,22 @@ describe("optional GCP SSL Policy wiring across edge charts", () => {
       });
     });
 
+    it("renders explicit empty spec.sslPolicy to detach a previously attached policy", () => {
+      const frontend = findResource(
+        chart.helmTemplate({ extraValues: `${EDGE_INGRESS_BASE}\n  sslPolicy: ""` }),
+        "FrontendConfig",
+        "octogee-https-redirect",
+      );
+      expect(frontend).toBeDefined();
+      expect(frontend!.spec).toEqual({
+        redirectToHttps: {
+          enabled: true,
+          responseCodeName: "MOVED_PERMANENTLY_DEFAULT",
+        },
+        sslPolicy: "",
+      });
+    });
+
     it.each(["123", '"Invalid_Policy"'])(
       "rejects invalid edgeIngress.sslPolicy value %s via values schema",
       (invalid) => {
@@ -108,8 +124,12 @@ describe("optional GCP SSL Policy wiring across edge charts", () => {
   });
 
   describe("charts/octogee previewGateway GCPGatewayPolicy", () => {
-    it("omits GCPGatewayPolicy when previewGateway.sslPolicy is unset or empty", () => {
-      for (const extraValues of [PREVIEW_GATEWAY_BASE, `${PREVIEW_GATEWAY_BASE}\n  sslPolicy: ""`]) {
+    it("omits GCPGatewayPolicy when previewGateway.sslPolicy is unset, null, or empty", () => {
+      for (const extraValues of [
+        PREVIEW_GATEWAY_BASE,
+        `${PREVIEW_GATEWAY_BASE}\n  sslPolicy: null`,
+        `${PREVIEW_GATEWAY_BASE}\n  sslPolicy: ""`,
+      ]) {
         const policies = parseResources(chart.helmTemplate({ extraValues })).filter(
           (doc) => doc.kind === "GCPGatewayPolicy",
         );
@@ -163,8 +183,8 @@ describe("optional GCP SSL Policy wiring across edge charts", () => {
       "    enabled: true",
     ].join("\n");
 
-    it("omits spec.sslPolicy by default and when empty", () => {
-      for (const valuesYaml of [monitoringBase, `${monitoringBase}\n    sslPolicy: ""`]) {
+    it("omits spec.sslPolicy when unset or null", () => {
+      for (const valuesYaml of [monitoringBase, `${monitoringBase}\n    sslPolicy: null`]) {
         const frontend = findResource(
           renderMonitoringChart(valuesYaml),
           "FrontendConfig",
@@ -194,6 +214,22 @@ describe("optional GCP SSL Policy wiring across edge charts", () => {
           responseCodeName: "MOVED_PERMANENTLY_DEFAULT",
         },
         sslPolicy: "octogee-edge-tls",
+      });
+    });
+
+    it("renders explicit empty spec.sslPolicy to detach a previously attached policy", () => {
+      const frontend = findResource(
+        renderMonitoringChart(`${monitoringBase}\n    sslPolicy: ""`),
+        "FrontendConfig",
+        "grafana-https-redirect",
+      );
+      expect(frontend).toBeDefined();
+      expect(frontend!.spec).toEqual({
+        redirectToHttps: {
+          enabled: true,
+          responseCodeName: "MOVED_PERMANENTLY_DEFAULT",
+        },
+        sslPolicy: "",
       });
     });
 
