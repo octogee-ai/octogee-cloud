@@ -1,12 +1,15 @@
 package controller
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -30,20 +33,45 @@ func TestPostgresDisposableReset(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	config, err := pgx.ParseConfig("sslmode=disable")
+	// Neither pgx nor libpq may follow a laptop's service, address, or
+	// failover list. Only the disposable TCP runner supplies a private port.
+	port := "5432"
+	password := ""
+	if host == "127.0.0.1" {
+		port = os.Getenv("OCTOGEE_TEST_RESET_PORT")
+		n, err := strconv.ParseUint(port, 10, 16)
+		password = os.Getenv("OCTOGEE_TEST_RESET_PASSWORD")
+		if err != nil || n == 0 || password == "" {
+			t.Fatal("expected a private reset port and fixture password")
+		}
+	}
+	for _, pair := range os.Environ() {
+		key, _, _ := strings.Cut(pair, "=")
+		if strings.HasPrefix(key, "PG") {
+			t.Setenv(key, "")
+		}
+	}
+	config, err := pgx.ParseConfig("sslmode=disable host=127.0.0.1 port=" + port)
 	must(err)
 	config.Host, config.Database, config.User = host, db, admin
+	config.Password = password
+	config.Fallbacks = nil
 	connect := func(config *pgx.ConnConfig) *pgx.Conn {
 		t.Helper()
 		c, err := pgx.ConnectConfig(ctx, config)
 		must(err)
-		t.Cleanup(func() { c.Close(t.Context()) })
+		t.Cleanup(func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			_ = c.Close(cleanup)
+		})
 		return c
 	}
 	execSQL := func(c *pgx.Conn, sql string) { t.Helper(); _, err := c.Exec(ctx, sql); must(err) }
 	reset := func(want string) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-h", host, "-U", admin, "-d", db, "-f", "../../../../core/src/agent-store-reset.sql")
+		cmd := exec.CommandContext(ctx, "psql", "-XqAtw", "-p", port, "-v", "ON_ERROR_STOP=1", "-h", host, "-U", admin, "-d", db, "-f", "../../../../core/src/agent-store-reset.sql")
+		cmd.Env = []string{"PGPASSWORD=" + password, "PGSSLMODE=disable", "LC_ALL=C"}
 		out, err := cmd.CombinedOutput()
 		if want != "" {
 			if err == nil || !strings.Contains(string(out), want) {
@@ -89,15 +117,34 @@ func TestPostgresDisposableReset(t *testing.T) {
 			must(client.Close(ctx))
 		}
 	}
-	// A grant outside the fleet must stop a partially completed reset before
-	// terminating live sessions or touching the remaining stores.
-	execSQL(c, "DROP SCHEMA reset_slot_11 CASCADE; CREATE ROLE reset_foreign NOLOGIN; GRANT CONNECT ON DATABASE "+db+" TO reset_foreign")
+	// Existing sessions survive NOLOGIN. Verify both sessions and login
+	// privileges before simulating an interrupted cleanup.
+	execSQL(c, "CREATE ROLE reset_foreign NOLOGIN; GRANT CONNECT ON DATABASE "+db+" TO reset_foreign")
 	must(c.Close(ctx))
-	reset("grants roles the fleet did not create: reset_foreign")
+	const refusal = "grants roles the fleet did not create: reset_foreign"
+	reset(refusal)
 	for i, session := range sessions {
 		execSQL(session, fmt.Sprintf("SELECT * FROM reset_slot_%d.t_1", i))
 	}
 	c = connect(config)
+	checkRoles := func(total, enabled int) {
+		t.Helper()
+		var present, logins int
+		must(c.QueryRow(ctx, "SELECT count(*),count(*) FILTER (WHERE rolcanlogin) FROM pg_roles WHERE rolname=ANY($1::text[])", roles).Scan(&present, &logins))
+		if present != total || logins != enabled {
+			t.Fatalf("refusal left %d roles (%d logins), expected %d (%d logins)", present, logins, total, enabled)
+		}
+	}
+	checkRoles(len(roles), slots)
+	dropped := pgx.Identifier{roles[len(roles)-2]}.Sanitize()
+	execSQL(c, "DROP SCHEMA reset_slot_11 CASCADE; GRANT "+dropped+" TO CURRENT_USER WITH SET TRUE; DROP OWNED BY "+dropped+" CASCADE; DROP ROLE "+dropped)
+	for i := 0; i < slots-1; i++ {
+		execSQL(c, "ALTER ROLE "+pgx.Identifier{roles[2*i]}.Sanitize()+" NOLOGIN")
+	}
+	must(c.Close(ctx))
+	reset(refusal)
+	c = connect(config)
+	checkRoles(len(roles)-1, 0)
 	execSQL(c, "REVOKE CONNECT ON DATABASE "+db+" FROM reset_foreign; DROP ROLE reset_foreign")
 	must(c.Close(ctx))
 	reset("")

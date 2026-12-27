@@ -135,3 +135,111 @@ func dropStoreRoles(ctx context.Context, db *pgx.Conn, roles ...string) error {
 		return nil
 	})
 }
+
+// A queued credential refresh must recheck ownership after retirement commits.
+// The other slot's connection and the retired slot's schema must both survive.
+func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("PostgreSQL fixture unavailable")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	connect := func(config *pgx.ConnConfig) *pgx.Conn {
+		c, err := pgx.ConnectConfig(ctx, config)
+		check(err)
+		t.Cleanup(func() { _ = c.Close(context.Background()) })
+		return c
+	}
+	config, err := agentStoreConfig(dsn)
+	check(err)
+	db, issuer, watch := connect(config), connect(config), connect(config)
+	current := func() error { return nil }
+	openSlot := func() (gatewayStore, *pgx.Conn) {
+		t.Helper()
+		s := gatewayStore{id: "retire-" + fixtureSuffix(), scope: config.Database, owner: "shared"}
+		const password = "synthetic-test-only"
+		check(pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return s.issue(ctx, tx, password, current) }))
+		t.Cleanup(func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
+			defer stop()
+			if err := dropStoreRoles(cleanup, db, s.login(), s.binding().Owner); err != nil {
+				t.Error(err)
+			}
+		})
+		login := config.Copy()
+		login.User, login.Password = s.login(), password
+		return s, connect(login)
+	}
+	target, active := openSlot()
+	_, neighbour := openSlot()
+	schema := "retire_" + fixtureSuffix()
+	_, err = active.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize())
+	check(err)
+	t.Cleanup(func() {
+		if _, err := db.Exec(context.Background(), "DROP SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
+			t.Error(err)
+		}
+	})
+	var oid uint32
+	check(db.QueryRow(ctx, "SELECT oid FROM pg_namespace WHERE nspname=$1", schema).Scan(&oid))
+
+	retiring, err := db.Begin(ctx)
+	check(err)
+	defer retiring.Rollback(context.Background())
+	check(target.revoke(ctx, retiring, current))
+	if active.Ping(ctx) == nil {
+		t.Fatal("retired session survived")
+	}
+	check(neighbour.Ping(ctx))
+
+	lost := errors.New("claim retired")
+	done := make(chan error, 1)
+	pid := issuer.PgConn().PID()
+	finished := make(chan struct{})
+	defer func() { cancel(); <-finished }()
+	go func() {
+		defer close(finished)
+		done <- pgx.BeginFunc(ctx, issuer, func(tx pgx.Tx) error {
+			return target.issue(ctx, tx, "replacement", func() error { return lost })
+		})
+	}()
+	for waiting := false; !waiting; {
+		select {
+		case err := <-done:
+			t.Fatalf("refresh bypassed retirement lock: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+		check(watch.QueryRow(ctx, "SELECT $2::int = ANY(pg_blocking_pids($1::int))", pid, db.PgConn().PID()).Scan(&waiting))
+	}
+	check(retiring.Commit(ctx))
+	if err := <-done; !errors.Is(err, lost) {
+		t.Fatalf("queued refresh: %v", err)
+	}
+	// Losing the claim at commit must roll back the login change too.
+	checks := 0
+	err = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		return target.issue(ctx, tx, "replacement", func() error {
+			checks++
+			if checks == 2 {
+				return lost
+			}
+			return nil
+		})
+	})
+	if !errors.Is(err, lost) {
+		t.Fatalf("stale commit: %v", err)
+	}
+	var intact bool
+	check(db.QueryRow(ctx, `SELECT NOT l.rolcanlogin AND n.nspowner=o.oid AND pg_has_role(l.oid, o.oid, 'MEMBER')
+ FROM pg_roles l, pg_roles o, pg_namespace n WHERE l.rolname=$1 AND o.rolname=$2 AND n.oid=$3`, target.login(), target.binding().Owner, oid).Scan(&intact))
+	if !intact {
+		t.Fatal("retired login re-enabled or schema ownership changed")
+	}
+}
