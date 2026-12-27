@@ -159,13 +159,12 @@ func (a *dashboardAccess) page(ctx context.Context, client *http.Client, base *u
 }
 
 type dashboardScan struct {
-	messages    []dashboardMessage
-	posts       map[string]dashboardPost
-	listed      map[string]bool
-	start       string
-	oldest      int64
-	more        bool
-	skipThreads bool
+	messages []dashboardMessage
+	posts    map[string]dashboardPost
+	listed   map[string]bool
+	start    string
+	oldest   int64
+	more     bool
 }
 
 func (s *dashboardScan) newerThan(timestamp int64) string {
@@ -235,17 +234,28 @@ func (a *dashboardAccess) seek(ctx context.Context, client *http.Client, base *u
 // Mattermost returns every live post in a listed post's thread, so an absent
 // dependency was deleted. Its before parameter skips posts that share the
 // anchor's create time, so anchor on the oldest strictly newer post instead.
-// Read a thread larger than the budget without its replies, and look up the
-// posts each answer receipt names.
+// If whole threads exhaust the budget before the scan passes the boundary, scan
+// again without them and look up the posts each answer receipt names.
 func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest) (*dashboardScan, error) {
-	scan := &dashboardScan{posts: map[string]dashboardPost{}, listed: map[string]bool{}, start: r.anchor}
-	deadline := time.Now().Add(dashboardScanTime)
-	if scan.start == "" {
-		start, err := a.seek(ctx, client, base, r.route.channel, r.before.timestamp)
-		if err != nil {
+	start := r.anchor
+	if start == "" {
+		var err error
+		if start, err = a.seek(ctx, client, base, r.route.channel, r.before.timestamp); err != nil {
 			return nil, err
 		}
-		scan.start = start
+	}
+	scan, err := a.scan(ctx, client, base, r, start, false)
+	if errors.Is(err, errDashboardBudget) {
+		return a.scan(ctx, client, base, r, start, true)
+	}
+	return scan, err
+}
+
+func (a *dashboardAccess) scan(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest, start string, skipThreads bool) (*dashboardScan, error) {
+	scan := &dashboardScan{posts: map[string]dashboardPost{}, listed: map[string]bool{}, start: start}
+	deadline := time.Now().Add(dashboardScanTime)
+	advanced := func() bool {
+		return len(scan.listed) > 0 && (scan.oldest+1 < r.before.timestamp || len(r.project(scan.posts, a.agentMMID, scan.oldest)) > 0)
 	}
 	before, offset := scan.start, 0
 	remaining := dashboardByteLimit
@@ -260,16 +270,12 @@ func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, 
 		if before != "" {
 			q.Set("before", before)
 		}
-		if scan.skipThreads {
+		if skipThreads {
 			q.Set("skipFetchThreads", "true")
 		}
 		page, used, err := a.page(ctx, client, base, r.route.channel, q, remaining)
-		if errors.Is(err, errDashboardBudget) && len(scan.listed) > 0 {
+		if errors.Is(err, errDashboardBudget) && advanced() {
 			break
-		}
-		if errors.Is(err, errDashboardBudget) && !scan.skipThreads {
-			scan.skipThreads = true
-			continue
 		}
 		if err != nil {
 			return nil, err
@@ -284,9 +290,9 @@ func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, 
 				scan.posts[id] = post
 			}
 		}
-		if scan.skipThreads {
+		if skipThreads {
 			used, err := a.receiptPosts(ctx, client, base, r, scan.posts, page.Order, remaining)
-			if errors.Is(err, errDashboardBudget) && len(scan.listed) > 0 {
+			if errors.Is(err, errDashboardBudget) && advanced() {
 				break
 			}
 			if err != nil {
@@ -340,7 +346,7 @@ func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, 
 	}
 	scan.more = true
 	scan.messages = r.project(scan.posts, a.agentMMID, scan.oldest)
-	if len(scan.messages) == 0 && scan.oldest+1 >= r.before.timestamp {
+	if !advanced() {
 		return nil, errDashboardPosts
 	}
 	return scan, nil
@@ -357,6 +363,8 @@ type dashboardMessage struct {
 		IdempotencyKey string `json:"idempotencyKey,omitempty"`
 		SenderName     string `json:"senderName,omitempty"`
 		TurnBoundary   bool   `json:"turnBoundary,omitempty"`
+		Truncated      bool   `json:"truncated,omitempty"`
+		Reason         string `json:"reason,omitempty"`
 	} `json:"__openclaw"`
 }
 
@@ -408,6 +416,12 @@ func (p dashboardPost) message(role, text, run string) dashboardMessage {
 		m.Metadata.IdempotencyKey = p.ID + ":user"
 	}
 	return m
+}
+
+// OpenClaw marks a message that does not fit its history response the same way.
+func (m *dashboardMessage) omit() {
+	m.Content = []map[string]string{{"type": "text", "text": "[chat.history omitted: message too large]"}}
+	m.Metadata.Truncated, m.Metadata.Reason = true, "oversized"
 }
 
 func validHistoryRun(s string) bool {

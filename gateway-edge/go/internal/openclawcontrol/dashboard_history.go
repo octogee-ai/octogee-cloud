@@ -57,24 +57,34 @@ func (h *dashboardHistory) observe(r *dashboardHistoryRequest, sessionID string,
 		h.native[r.key] = seen
 	}
 	seen.used = time.Now()
-	if r.first {
-		seen.oldest = math.MaxInt64
+	oldest := seen.add(messages)
+	if !r.first {
+		oldest = seen.oldest
 	}
-	seen.add(messages)
-	return seen.oldest, seen.oldest != math.MaxInt64
+	return oldest, oldest != math.MaxInt64
 }
 
-func (n *nativeTranscript) add(messages []any) {
+func (n *nativeTranscript) add(messages []any) int64 {
+	oldest := int64(math.MaxInt64)
 	for _, raw := range messages {
 		msg, _ := raw.(map[string]any)
 		if ts := historyInt(msg["timestamp"], 0, 1<<53-1, -1); ts >= 0 {
-			n.oldest = min(n.oldest, int64(ts))
+			oldest = min(oldest, int64(ts))
 		}
 		meta, _ := msg["__openclaw"].(map[string]any)
 		if id, _ := meta["idempotencyKey"].(string); msg["role"] == "user" && len(id) == len("channel-user:v1:")+64 && strings.HasPrefix(id, "channel-user:v1:") {
 			n.turns[id] = true
 		}
 	}
+	n.oldest = min(n.oldest, oldest)
+	return oldest
+}
+
+func (h *dashboardHistory) current(key, sessionID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	seen := h.native[key]
+	return seen != nil && seen.sessionID == sessionID
 }
 
 func (h *dashboardHistory) recordedTurns(key, sessionID string, recent []any) (map[string]bool, bool) {
@@ -176,12 +186,8 @@ func (h *dashboardHistory) prepare(method string, frame map[string]any) (*dashbo
 	}
 	// Require a fresh successful native read under this same subject before
 	// evaluating the platform grant. An edge cursor never goes to OpenClaw.
-	// The first page also reads recent turns recorded since the cursor.
-	limit := 1
-	if req.before.postID == "" && req.anchor == "" {
-		limit = 100
-	}
-	frame["params"] = map[string]any{"sessionKey": key, "limit": limit}
+	// Read enough recent messages to find turns recorded since the last page.
+	frame["params"] = map[string]any{"sessionKey": key, "limit": 100}
 	return req, true
 }
 
@@ -272,11 +278,18 @@ func (h *dashboardHistory) restore(ctx context.Context, b *HTTPBroker, s Session
 		if err != nil {
 			return historyFailure(id)
 		}
+		if len(raw)+2 > r.maxBytes {
+			messages[i].omit()
+			raw, _ = json.Marshal(messages[i])
+		}
 		size += len(raw) + 1
 		if size > r.maxBytes && i < count-1 {
 			from = i + 1
 			break
 		}
+	}
+	if !h.current(r.key, r.sessionID) {
+		return historyFailure(id)
 	}
 	payload := map[string]any{"sessionKey": r.key, "messages": messages[from:], "hasMore": from > 0 || scan.more}
 	if r.sessionID != "" {

@@ -58,6 +58,7 @@ type historyChannel struct {
 	native []any
 	id     string
 	grant  func()
+	budget int
 	reads  int
 	bytes  int
 	reply  func(url.Values) string
@@ -66,7 +67,7 @@ type historyChannel struct {
 }
 
 func newHistoryChannel(t *testing.T, posts ...map[string]any) *historyChannel {
-	c := &historyChannel{t: t, ctx: t.Context(), posts: posts}
+	c := &historyChannel{t: t, ctx: t.Context(), posts: posts, budget: 3 << 20}
 	c.reply = func(q url.Values) string { return mattermostPage(c.posts, q) }
 	client := &http.Client{Transport: brokerTransport(func(r *http.Request) (*http.Response, error) {
 		status, body := http.StatusOK, ""
@@ -126,7 +127,7 @@ func (c *historyChannel) open(native ...any) any {
 
 func (c *historyChannel) older(cursor any, limit int) ([]dashboardMessage, any, bool) {
 	c.t.Helper()
-	frame := map[string]any{"params": map[string]any{"sessionKey": dashboardSession, "cursor": cursor, "limit": float64(limit), "maxBytes": float64(3 << 20), "toolResultMaxChars": float64(2000)}}
+	frame := map[string]any{"params": map[string]any{"sessionKey": dashboardSession, "cursor": cursor, "limit": float64(limit), "maxBytes": float64(c.budget), "toolResultMaxChars": float64(2000)}}
 	req, ok := c.socket.prepare("chat.history", frame)
 	if !ok {
 		c.t.Fatal("rejected its own cursor")
@@ -278,6 +279,7 @@ func TestDashboardHistoryKeepsTheNativeBoundaryWhenTheLastNativePageIsEmpty(t *t
 	)
 	newest, _ := c.socket.prepare("chat.history", map[string]any{"params": map[string]any{"sessionKey": dashboardSession}})
 	c.socket.attach(newest, map[string]any{"messages": []any{nativeTurn(120, "")}, "hasMore": true, "olderCursor": "native"})
+	c.socket.attach(newest, map[string]any{"messages": []any{nativeTurn(140, "")}, "hasMore": true, "olderCursor": "refreshed"})
 	last, _ := c.socket.prepare("chat.history", map[string]any{"params": map[string]any{"sessionKey": dashboardSession, "cursor": "native"}})
 	payload := map[string]any{"messages": []any{}}
 	c.socket.attach(last, payload)
@@ -292,6 +294,24 @@ func TestDashboardHistoryExcludesATurnRecordedAfterTheCursorWasIssued(t *testing
 	cursor := c.open(nativeTurn(120, ""))
 	c.native = []any{nativeTurn(130, "41fcfe614207849474e812e3743f8b3a5f6e9357eaebf69f532aa9973926c596"), map[string]any{"timestamp": float64(140), "role": "assistant"}}
 	c.expect(c.all(cursor, 100), "earlier")
+}
+
+func TestDashboardHistoryExcludesATurnRecordedBetweenRestoredPages(t *testing.T) {
+	c := newHistoryChannel(t,
+		fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 90),
+		fixtureDashboardPost(postID("h"), dashboardHuman, "still queued", 110),
+		fixtureDashboardPost(postID("k"), dashboardAgent, "update", 115),
+	)
+	page, next, _ := c.older(c.open(nativeTurn(120, "")), 1)
+	c.expect(page, "update")
+	c.native = []any{nativeTurn(130, "41fcfe614207849474e812e3743f8b3a5f6e9357eaebf69f532aa9973926c596"), map[string]any{"timestamp": float64(140), "role": "assistant"}}
+	c.expect(c.all(next, 1), "earlier")
+}
+
+func TestDashboardHistoryReplacesAMessageLargerThanTheResponseBudget(t *testing.T) {
+	c := newHistoryChannel(t, fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 90), fixtureDashboardPost(postID("k"), dashboardAgent, strings.Repeat("a", 4000), 100))
+	c.budget = 1000
+	c.expect(c.all(c.open(nativeTurn(120, "")), 100), "earlier", "[chat.history omitted: message too large]")
 }
 
 func TestDashboardHistoryDropsAnAnswerWhosePartIsDeletedDuringTheScan(t *testing.T) {
@@ -347,6 +367,20 @@ func TestDashboardHistoryPassesAThreadLargerThanTheReadBudget(t *testing.T) {
 	}
 }
 
+func TestDashboardHistoryPassesAnOversizedThreadBehindAPageTheNativeTranscriptCovers(t *testing.T) {
+	root := postID("d")
+	c := newHistoryChannel(t, fixtureDashboardPost(root, dashboardHuman, "question", 1))
+	for i := range 220 {
+		p := fixtureReply(fmt.Sprintf("%026d", i), root, dashboardAgent, strings.Repeat("a", 40<<10), 10+i)
+		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
+		c.posts = append(c.posts, p)
+	}
+	for i := range 50 {
+		c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", 1000+i), dashboardHuman, "covered", 1000+i))
+	}
+	c.expect(c.all(c.open(nativeTurn(900, "")), 100), "question")
+}
+
 func TestDashboardHistoryKeepsAnAnswerWholeWhenALaterPageMeetsAnOversizedThread(t *testing.T) {
 	root, busy := postID("d"), postID("b")
 	c := newHistoryChannel(t,
@@ -397,6 +431,19 @@ func TestDashboardHistoryRefusesAPageWhoseNativeTranscriptWasReplaced(t *testing
 			t.Fatal("restored history for a superseded session")
 		}
 		c.expect(c.all(current, 100), "earlier")
+	})
+	t.Run("while posts load", func(t *testing.T) {
+		c := newHistoryChannel(t, posts...)
+		c.id = "first"
+		stale := c.open(nativeTurn(120, ""))
+		c.reply = func(q url.Values) string {
+			c.id = "second"
+			c.open(nativeTurn(130, ""))
+			return mattermostPage(c.posts, q)
+		}
+		if _, _, ok := c.older(stale, 100); ok {
+			t.Fatal("restored history for a superseded session")
+		}
 	})
 	t.Run("by eviction", func(t *testing.T) {
 		c := newHistoryChannel(t, posts...)
