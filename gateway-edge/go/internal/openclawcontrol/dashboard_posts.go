@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -104,6 +105,7 @@ type dashboardScan struct {
 	start    string
 	oldest   int64
 	more     bool
+	unjoined bool
 }
 
 func (s *dashboardScan) newerThan(timestamp int64) string {
@@ -161,6 +163,8 @@ func (a *dashboardAccess) seek(ctx context.Context, client *http.Client, base *u
 // Mattermost returns every live post in a listed post's thread, so an absent
 // dependency was deleted. Its before parameter skips posts that share the
 // anchor's create time, so anchor on the oldest strictly newer post instead.
+// Read a thread larger than the budget without its replies, and then show
+// answer parts as the separate posts they are.
 func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest) (*dashboardScan, error) {
 	scan := &dashboardScan{posts: map[string]dashboardPost{}, listed: map[string]bool{}, start: r.anchor}
 	deadline := time.Now().Add(dashboardScanTime)
@@ -179,9 +183,16 @@ func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, 
 		if before != "" {
 			q.Set("before", before)
 		}
+		if scan.unjoined {
+			q.Set("skipFetchThreads", "true")
+		}
 		page, used, err := a.page(ctx, client, base, r.route.channel, q, remaining)
 		if errors.Is(err, errDashboardBudget) && len(scan.listed) > 0 {
 			break
+		}
+		if errors.Is(err, errDashboardBudget) && !scan.unjoined {
+			scan.unjoined = true
+			continue
 		}
 		if err != nil {
 			return nil, err
@@ -196,6 +207,16 @@ func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, 
 				scan.posts[id] = post
 			}
 		}
+		if !scan.unjoined {
+			threads := map[string]bool{}
+			for _, id := range page.Order {
+				threads[scan.posts[id].Root] = true
+			}
+			delete(threads, "")
+			maps.DeleteFunc(scan.posts, func(id string, p dashboardPost) bool {
+				return page.Posts[id] == nil && (threads[p.Root] || threads[id])
+			})
+		}
 		known := len(scan.listed)
 		pageIDs := map[string]bool{}
 		oldest := int64(math.MaxInt64)
@@ -207,7 +228,7 @@ func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, 
 			oldest = min(oldest, scan.posts[id].Created)
 		}
 		if len(page.Order) < dashboardPageSize {
-			scan.messages = r.project(scan.posts, a.agentMMID, -1)
+			scan.messages = r.project(scan, a.agentMMID, -1)
 			return scan, nil
 		}
 		if len(scan.listed) == known {
@@ -218,7 +239,7 @@ func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, 
 			break
 		}
 		if len(scan.listed) >= nextProjection {
-			if len(r.project(scan.posts, a.agentMMID, oldest)) > r.limit {
+			if len(r.project(scan, a.agentMMID, oldest)) > r.limit {
 				break
 			}
 			nextProjection = 2 * len(scan.listed)
@@ -232,7 +253,10 @@ func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, 
 		}
 	}
 	scan.more = true
-	scan.messages = r.project(scan.posts, a.agentMMID, scan.oldest)
+	scan.messages = r.project(scan, a.agentMMID, scan.oldest)
+	if len(scan.messages) == 0 && scan.oldest+1 >= r.before.timestamp {
+		return nil, errDashboardPosts
+	}
 	return scan, nil
 }
 
@@ -316,8 +340,13 @@ func (r *dashboardHistoryRequest) recordedNatively(id string) bool {
 	return r.nativeTurns[fmt.Sprintf("channel-user:v1:%x", sha256.Sum256(raw))]
 }
 
-func (r *dashboardHistoryRequest) project(posts map[string]dashboardPost, agent string, after int64) []dashboardMessage {
-	messages, consumed := r.answers(posts, agent)
+func (r *dashboardHistoryRequest) project(scan *dashboardScan, agent string, after int64) []dashboardMessage {
+	posts := scan.posts
+	var messages []dashboardMessage
+	var consumed map[string]bool
+	if !scan.unjoined {
+		messages, consumed = r.answers(posts, agent)
+	}
 	for id, p := range posts {
 		if p.Deleted != 0 || p.Type != "" || consumed[id] {
 			continue

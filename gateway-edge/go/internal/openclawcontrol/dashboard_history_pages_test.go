@@ -39,11 +39,8 @@ func mattermostPage(rows []map[string]any, q url.Values) string {
 			roots[p["root_id"]] = true
 		}
 	}
-	if q.Get("skipFetchThreads") == "true" {
-		roots = nil
-	}
 	for _, p := range live {
-		if roots[p["id"]] || roots[p["root_id"]] {
+		if roots[p["id"]] || q.Get("skipFetchThreads") != "true" && roots[p["root_id"]] {
 			posts[p["id"].(string)] = p
 		}
 		if previous == "" && len(listed) > 0 && when(p) < when(listed[len(listed)-1]) {
@@ -58,6 +55,7 @@ type historyChannel struct {
 	t      *testing.T
 	ctx    context.Context
 	posts  []map[string]any
+	native []any
 	reads  int
 	bytes  int
 	reply  func(url.Values) string
@@ -118,7 +116,7 @@ func (c *historyChannel) older(cursor any, limit int) ([]dashboardMessage, any, 
 	if !ok {
 		c.t.Fatal("rejected its own cursor")
 	}
-	out := c.socket.restore(c.ctx, c.broker, Session{WorkspaceSlug: "alice"}, req, map[string]any{"payload": map[string]any{"messages": []any{}}})
+	out := c.socket.restore(c.ctx, c.broker, Session{WorkspaceSlug: "alice"}, req, map[string]any{"payload": map[string]any{"messages": append([]any{}, c.native...)}})
 	if out["ok"] != true {
 		return nil, nil, false
 	}
@@ -255,6 +253,61 @@ func TestDashboardHistoryExcludesATurnRecordedOnANewerNativePage(t *testing.T) {
 	newest, _ := c.socket.prepare("chat.history", map[string]any{"params": map[string]any{"sessionKey": dashboardSession}})
 	c.socket.attach(newest, map[string]any{"messages": []any{nativeTurn(130, "41fcfe614207849474e812e3743f8b3a5f6e9357eaebf69f532aa9973926c596")}, "hasMore": true, "olderCursor": "native"})
 	c.expect(c.all(c.open(nativeTurn(120, "57e3630fdaf49a6cbf09661b1703ecfa4454d5c4928673b908d3733963b556bd")), 100), "earlier")
+}
+
+func TestDashboardHistoryKeepsTheNativeBoundaryWhenTheLastNativePageIsEmpty(t *testing.T) {
+	c := newHistoryChannel(t,
+		fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 90),
+		fixtureDashboardPost(postID("g"), dashboardAgent, "already shown", 130),
+	)
+	newest, _ := c.socket.prepare("chat.history", map[string]any{"params": map[string]any{"sessionKey": dashboardSession}})
+	c.socket.attach(newest, map[string]any{"messages": []any{nativeTurn(120, "")}, "hasMore": true, "olderCursor": "native"})
+	last, _ := c.socket.prepare("chat.history", map[string]any{"params": map[string]any{"sessionKey": dashboardSession, "cursor": "native"}})
+	payload := map[string]any{"messages": []any{}}
+	c.socket.attach(last, payload)
+	c.expect(c.all(payload["olderCursor"], 100), "earlier")
+}
+
+func TestDashboardHistoryExcludesATurnRecordedAfterTheCursorWasIssued(t *testing.T) {
+	c := newHistoryChannel(t,
+		fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 90),
+		fixtureDashboardPost(postID("h"), dashboardHuman, "still queued", 110),
+	)
+	cursor := c.open(nativeTurn(120, ""))
+	c.native = []any{nativeTurn(130, "41fcfe614207849474e812e3743f8b3a5f6e9357eaebf69f532aa9973926c596")}
+	c.expect(c.all(cursor, 100), "earlier")
+}
+
+func TestDashboardHistoryDropsAnAnswerWhosePartIsDeletedDuringTheScan(t *testing.T) {
+	root := postID("d")
+	c := newHistoryChannel(t, fixtureDashboardPost(root, dashboardHuman, "question", 1),
+		fixtureReply(postID("f"), root, dashboardAgent, "answer", 80), fixtureReceipt(postID("g"), root, root, "run-1", 81, postID("f")))
+	for i := range 60 {
+		p := fixtureReply(fmt.Sprintf("%026d", i), root, dashboardAgent, "tool", 2+i)
+		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
+		c.posts = append(c.posts, p)
+	}
+	cursor := c.open(nativeTurn(100, ""))
+	c.reply = func(q url.Values) string {
+		page := mattermostPage(c.posts, q)
+		if q.Get("per_page") == "50" {
+			c.posts[1]["delete_at"] = 90
+		}
+		return page
+	}
+	c.expect(c.all(cursor, 100), "question")
+}
+
+func TestDashboardHistoryPassesAThreadLargerThanTheReadBudget(t *testing.T) {
+	root := postID("d")
+	c := newHistoryChannel(t, fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 1), fixtureDashboardPost(root, dashboardHuman, "question", 2))
+	for i := range 300 {
+		p := fixtureReply(fmt.Sprintf("%026d", i), root, dashboardAgent, strings.Repeat("a", 40<<10), 10+i)
+		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
+		c.posts = append(c.posts, p)
+	}
+	c.posts = append(c.posts, fixtureReply(postID("f"), root, dashboardAgent, "answer", 400), fixtureReceipt(postID("g"), root, root, "run-1", 401, postID("f")))
+	c.expect(c.all(c.open(nativeTurn(1000, "")), 1000), "earlier", "question", "answer")
 }
 
 func TestDashboardHistoryRestoresAnswersInThreadsTheAgentStarted(t *testing.T) {

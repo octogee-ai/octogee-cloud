@@ -18,43 +18,64 @@ const dashboardCursorPrefix = "mattermost-history:v2:"
 type dashboardCursor struct {
 	key, sessionID, anchor string
 	before                 historyPosition
-	nativeTurns            map[string]bool
 	expires                time.Time
 }
 
-type nativeTurnKeys struct {
+type nativeTranscript struct {
 	sessionID string
-	keys      map[string]bool
+	turns     map[string]bool
+	oldest    int64
+	used      time.Time
 }
 
 type dashboardHistory struct {
 	mu      sync.Mutex
 	order   []string
 	cursors map[string]dashboardCursor
-	turns   map[string]nativeTurnKeys
+	native  map[string]*nativeTranscript
 }
 
-func (h *dashboardHistory) recordTurns(key, sessionID string, messages []any) map[string]bool {
-	turns := h.turns[key]
-	if turns.sessionID != sessionID {
-		turns = nativeTurnKeys{sessionID: sessionID}
+func (h *dashboardHistory) observe(r *dashboardHistoryRequest, sessionID string, messages []any) (int64, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	seen := h.native[r.key]
+	if seen == nil || seen.sessionID != sessionID {
+		if h.native == nil {
+			h.native = map[string]*nativeTranscript{}
+		}
+		if seen == nil && len(h.native) >= 64 {
+			stale := r.key
+			for key, other := range h.native {
+				if h.native[stale] == nil || other.used.Before(h.native[stale].used) {
+					stale = key
+				}
+			}
+			delete(h.native, stale)
+		}
+		seen = &nativeTranscript{sessionID: sessionID, turns: map[string]bool{}, oldest: math.MaxInt64}
+		h.native[r.key] = seen
 	}
-	turns.keys = maps.Clone(turns.keys)
-	if turns.keys == nil {
-		turns.keys = map[string]bool{}
+	seen.used = time.Now()
+	if r.first {
+		seen.oldest = math.MaxInt64
 	}
 	for _, raw := range messages {
 		msg, _ := raw.(map[string]any)
+		if ts := historyInt(msg["timestamp"], 0, 1<<53-1, -1); ts >= 0 {
+			seen.oldest = min(seen.oldest, int64(ts))
+		}
 		meta, _ := msg["__openclaw"].(map[string]any)
 		if id, _ := meta["idempotencyKey"].(string); msg["role"] == "user" && len(id) == len("channel-user:v1:")+64 && strings.HasPrefix(id, "channel-user:v1:") {
-			turns.keys[id] = true
+			seen.turns[id] = true
 		}
 	}
-	if h.turns == nil {
-		h.turns = map[string]nativeTurnKeys{}
-	}
-	h.turns[key] = turns
-	return turns.keys
+	return seen.oldest, seen.oldest != math.MaxInt64
+}
+
+func (h *dashboardHistory) recordedTurns(key string) map[string]bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return maps.Clone(h.native[key].turns)
 }
 
 func (h *dashboardHistory) remember(c dashboardCursor) string {
@@ -76,9 +97,10 @@ func (h *dashboardHistory) remember(c dashboardCursor) string {
 
 type dashboardHistoryRequest struct {
 	dashboardCursor
-	subscription, older bool
-	limit, maxBytes     int
-	route               dashboardChannelRow
+	subscription, older, first bool
+	limit, maxBytes            int
+	route                      dashboardChannelRow
+	nativeTurns                map[string]bool
 }
 
 func historyInt(v any, min, max, fallback int) int {
@@ -111,7 +133,7 @@ func (h *dashboardHistory) prepare(method string, frame map[string]any) (*dashbo
 	if !ok || len(key) > 512 {
 		return nil, !older
 	}
-	req := &dashboardHistoryRequest{route: route, subscription: sub, older: older}
+	req := &dashboardHistoryRequest{route: route, subscription: sub, older: older, first: token == "" && params["offset"] == nil && params["messageId"] == nil}
 	req.key = key
 	if !older {
 		return req, true
@@ -176,23 +198,17 @@ func (h *dashboardHistory) attach(req *dashboardHistoryRequest, payload map[stri
 	if len(sessionID) > 1024 {
 		return
 	}
-	turns := h.recordTurns(req.key, sessionID, messages)
+	oldest, known := h.observe(req, sessionID, messages)
 	if payload["hasMore"] == true || payload["olderCursor"] != nil && payload["olderCursor"] != "" {
 		return
 	}
-	c := dashboardCursor{key: req.key, sessionID: sessionID, before: historyPosition{timestamp: time.Now().UnixMilli()}, nativeTurns: turns}
-	if len(messages) > 0 {
-		c.before.timestamp = math.MaxInt64
-		for _, raw := range messages {
-			msg, _ := raw.(map[string]any)
-			if ts := historyInt(msg["timestamp"], 0, 1<<53-1, -1); ts >= 0 {
-				c.before.timestamp = min(c.before.timestamp, int64(ts))
-			}
-		}
-		if c.before.timestamp == math.MaxInt64 {
+	if !known {
+		if len(messages) > 0 {
 			return
 		}
+		oldest = time.Now().UnixMilli()
 	}
+	c := dashboardCursor{key: req.key, sessionID: sessionID, before: historyPosition{timestamp: oldest}}
 	payload["hasMore"] = true
 	payload["olderCursor"] = h.remember(c)
 	delete(payload, "completeSnapshot")
@@ -205,7 +221,8 @@ func historyFailure(id any) map[string]any {
 func (h *dashboardHistory) restore(ctx context.Context, b *HTTPBroker, s Session, r *dashboardHistoryRequest, frame map[string]any) map[string]any {
 	id := frame["id"]
 	native, _ := frame["payload"].(map[string]any)
-	if _, ok := native["messages"].([]any); !ok || native["kind"] != nil || nativeHistoryID(native) != r.sessionID {
+	recent, ok := native["messages"].([]any)
+	if !ok || native["kind"] != nil || nativeHistoryID(native) != r.sessionID {
 		return historyFailure(id)
 	}
 	if k, ok := native["sessionKey"]; ok && k != r.key {
@@ -221,6 +238,8 @@ func (h *dashboardHistory) restore(ctx context.Context, b *HTTPBroker, s Session
 	if !ok {
 		return historyFailure(id)
 	}
+	h.observe(r, r.sessionID, recent)
+	r.nativeTurns = h.recordedTurns(r.key)
 	scan, err := access.readEarlier(ctx, client, base, r)
 	if err != nil || ctx.Err() != nil {
 		return historyFailure(id)
@@ -248,7 +267,7 @@ func (h *dashboardHistory) restore(ctx context.Context, b *HTTPBroker, s Session
 		payload["sessionId"] = r.sessionID
 	}
 	if payload["hasMore"] == true {
-		next := dashboardCursor{key: r.key, sessionID: r.sessionID, before: historyPosition{timestamp: scan.oldest + 1}, nativeTurns: r.nativeTurns}
+		next := dashboardCursor{key: r.key, sessionID: r.sessionID, before: historyPosition{timestamp: scan.oldest + 1}}
 		if from > 0 {
 			next.before = messages[from].position()
 		}
