@@ -164,6 +164,26 @@ func (j *auditEvents) matches(r usage.AuditReceipt) bool {
 		b.MonotonicMS-a.MonotonicMS == b.UnixMS-a.UnixMS && withinSession(r, a.UnixMS, b.UnixMS)
 }
 
+// Return the event count through the matching stop. Never cross
+// another attempt or consume orphaned endpoints as a complete run.
+func workloadSpan(trace []*usage.Event) int {
+	if trace[0].Kind != usage.WorkloadStart {
+		return 0
+	}
+	for i := 1; i < len(trace); i++ {
+		switch trace[i].Kind {
+		case usage.WorkloadStart:
+			return 0
+		case usage.WorkloadStop:
+			if trace[0].AttemptID == trace[i].AttemptID {
+				return i + 1
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
 // Pair a whole dispatch before choosing its window. A session can
 // round to zero while its enclosing workload occupies a millisecond.
 func (s auditSnapshot) dispatches(q usage.Query) (map[string]*auditEvents, error) {
@@ -188,18 +208,11 @@ func (s auditSnapshot) dispatches(q usage.Query) (map[string]*auditEvents, error
 	for _, trace := range traces {
 		slices.SortFunc(trace, func(a, b *usage.Event) int { return cmp.Compare(a.Sequence, b.Sequence) })
 		for len(trace) > 0 {
-			// A failed preflight may have only workload evidence. Never
-			// join it to the next use of the same workload ID.
-			if len(trace) >= 2 && trace[0].Kind == usage.WorkloadStart && trace[1].Kind == usage.WorkloadStop &&
-				trace[0].AttemptID == trace[1].AttemptID {
-				if overlapsAudit(q, trace[0].UnixMS, trace[1].UnixMS) {
-					return nil, pool.ErrConflict
-				}
-				trace = trace[2:]
-				continue
-			}
-			if len(trace) < 4 || trace[0].Kind != usage.WorkloadStart || trace[1].Kind != usage.SessionStart ||
-				trace[2].Kind != usage.SessionStop || trace[3].Kind != usage.WorkloadStop {
+			// Keep the entire workload together, including failed preflights
+			// and multi-session runs. A session can stop at the opening
+			// instant of a workload outside the report.
+			n := workloadSpan(trace)
+			if n == 0 {
 				e := trace[0]
 				start := e.Kind == usage.WorkloadStart || e.Kind == usage.SessionStart
 				if (start && e.UnixMS >= q.FromMS && e.UnixMS < q.ToMS) || (!start && e.UnixMS > q.FromMS && e.UnixMS <= q.ToMS) {
@@ -208,8 +221,15 @@ func (s auditSnapshot) dispatches(q usage.Query) (map[string]*auditEvents, error
 				trace = trace[1:]
 				continue
 			}
-			j := &auditEvents{trace[0], trace[1], trace[2], trace[3]}
-			trace = trace[4:]
+			run := trace[:n]
+			trace = trace[n:]
+			if len(run) != 4 || run[1].Kind != usage.SessionStart || run[2].Kind != usage.SessionStop {
+				if overlapsAudit(q, run[0].UnixMS, run[n-1].UnixMS) {
+					return nil, pool.ErrConflict
+				}
+				continue
+			}
+			j := &auditEvents{run[0], run[1], run[2], run[3]}
 			id := j.SessionStart.SessionID
 			from, to := j.WorkloadStart.UnixMS, j.WorkloadStop.UnixMS
 			r, ok := s.receipts[id]

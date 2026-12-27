@@ -351,5 +351,28 @@ func previewAudits(t *testing.T, s *Service, a UsageArchive, q usage.Query, proo
 				}
 			}
 		})
+		t.Run("multiple sessions", func(t *testing.T) {
+			first := len(extra)
+			appendJob("multi", "multi", [4]int64{9000, 9000, 9000, 9020})
+			stop := extra[first+3]
+			extra = extra[:first+3]
+			for i, kind := range []string{usage.SessionStart, usage.SessionStop} {
+				e := extra[first+1]
+				e.Sequence += 2 + int64(i)
+				e.Kind, e.SessionID, e.AttemptID = kind, "another", "another"
+				e.UnixMS += int64(i+1) * 10
+				e.MonotonicMS += int64(i+1) * 10
+				extra = append(extra, e)
+			}
+			stop.Sequence += 2
+			extra = append(extra, stop)
+			requireOK(t, s.Collect(ctx, "node", extra[first:]))
+			if r, err := preview(8000, 9000); err != nil || r.BuilderSeconds != "0.000" {
+				t.Errorf("subsequent sessions affected previous report: %v %v", r.BuilderSeconds, err)
+			}
+			if _, err := preview(9000, 9100); !errors.Is(err, pool.ErrConflict) {
+				t.Errorf("multiple sessions accepted: %v", err)
+			}
+		})
 	})
 }
