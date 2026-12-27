@@ -443,6 +443,22 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 	})
 }
 
+func checkMigrationWake(ctx context.Context, tx *platformstate.Store, initial migration.MoveState, gateway platformstate.GatewayRoot, excluded bool) error {
+	read := migration.ReadMove
+	if excluded {
+		read = migration.ReadLostMove
+	}
+	live, err := read(ctx, tx, initial.Operation)
+	if err != nil {
+		return err
+	}
+	if live.Assignment.Revision != initial.Assignment.Revision || !migration.SameGateway(live.Source, initial.Source) || !migration.SameGateway(live.Target, initial.Target) ||
+		gateway.GatewayID != live.Source.GatewayID && gateway.GatewayID != live.Target.GatewayID {
+		return errors.New("migration placement changed before wake")
+	}
+	return nil
+}
+
 func (d *deploymentReconciler) requestVMWakeForMigration(ctx context.Context, initial migration.MoveState, gateway platformstate.GatewayRoot, excluded bool) error {
 	if gateway.GatewayClass != "isolated" || gateway.DesiredStatus != "running" {
 		return nil
@@ -456,17 +472,8 @@ func (d *deploymentReconciler) requestVMWakeForMigration(ctx context.Context, in
 		if err != nil || rt == nil || rt.VMHome["idleSleep"] == nil {
 			return err
 		}
-		read := migration.ReadMove
-		if excluded {
-			read = migration.ReadLostMove
-		}
-		live, err := read(ctx, tx, initial.Operation)
-		if err != nil {
+		if err := checkMigrationWake(ctx, tx, initial, gateway, excluded); err != nil {
 			return err
-		}
-		if live.Assignment.Revision != initial.Assignment.Revision || !migration.SameGateway(live.Source, initial.Source) || !migration.SameGateway(live.Target, initial.Target) ||
-			gateway.GatewayID != live.Source.GatewayID && gateway.GatewayID != live.Target.GatewayID {
-			return errors.New("migration placement changed before wake")
 		}
 		pending = true
 		receipt, ok := rt.VMHome["idleSleep"].(map[string]any)
@@ -577,20 +584,35 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			src, err = d.movePod(ctx, from)
 		}
 	}
+	if err == nil && building && !targetGone {
+		// Restore Shared before any synchronous pod wake can block ingress.
+		err = migration.RecoverDrainedBuilder(ctx, w, initial, src, func(ctx context.Context, _ migration.MoveState) error {
+			_, err := d.freshPods(ctx, from, []surge.SurgePod{src})
+			return err
+		})
+	}
 	if err != nil {
+		// A missing or replaced Shared pod cannot be resumed. The target
+		// must still wake for the normal move or rollback to make progress.
+		// Revalidate after discovery and any failed source RPC.
+		if building && !targetGone && initial.TargetPodBacked && wakeErr == nil {
+			placementErr := d.store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.recheck-pod-wake"}, func(tx *platformstate.Store) error {
+				return checkMigrationWake(ctx, tx, initial, initial.Target, excluded)
+			})
+			if placementErr == nil {
+				wakeErr = d.ensurePodAwakeForMigration(ctx, initial.Target)
+			} else {
+				wakeErr = placementErr
+			}
+			err = errors.Join(err, wakeErr)
+		}
+		if errors.Is(err, migration.ErrWakePending) {
+			return dependencyWaitError{err: err}
+		}
 		return err
 	}
 	var dst surge.SurgePod
 	if building && !targetGone {
-		if err := migration.RecoverDrainedBuilder(ctx, w, initial, src, func(ctx context.Context, _ migration.MoveState) error {
-			_, err := d.freshPods(ctx, from, []surge.SurgePod{src})
-			return err
-		}); err != nil {
-			if errors.Is(err, migration.ErrWakePending) {
-				return dependencyWaitError{err: err}
-			}
-			return err
-		}
 		if wakeErr != nil {
 			return wakeErr
 		}

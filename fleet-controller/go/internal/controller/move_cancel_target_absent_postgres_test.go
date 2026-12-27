@@ -405,6 +405,52 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		}
 	})
 
+	for _, source := range []string{"missing", "replaced", "unchanged"} {
+		t.Run("pod wake despite Shared source "+source, func(t *testing.T) {
+			db := setup(t)
+			a := newIsolatedActivation(t, db, 1, "cluster")
+			check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: a.to, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact)}))
+			m := wire(a)
+			src, err := m.d.movePod(ctx, a.from)
+			check(err)
+			a.stopAt = "final-sync-state"
+			if err := a.moveFrom("fleet", src, isolatedPod("dst", "10.0.0.2")).Run(ctx, a.load()); !errors.Is(err, errStopMove) {
+				t.Fatal("drain", err)
+			}
+			switch source {
+			case "missing":
+				delete(m.cluster.pods, m.from)
+			case "replaced":
+				m.cluster.pods[m.from] = []map[string]any{clusterPod(m.from, "replacement", "10.0.0.7", "Running", absentTargetImage("octogee-gateway"), true, false)}
+			}
+			_, err = db.SleepState.EnsureAwake(ctx, m.to, "gke-pod-snapshot", "", 1)
+			check(err)
+			epoch, err := db.SleepState.BeginSleepPrep(ctx, m.to, "fleet", 10, 100)
+			check(err)
+			check(db.SleepState.CommitSleeping(ctx, m.to, epoch, "snap", "hash", 1, nil, nil, 20))
+			wakes := 0
+			m.d.wakeGateway = func(_ context.Context, id, reason string) error {
+				wakes++
+				if id != m.to || reason != "migration" {
+					t.Fatalf("wrong wake: %q %q", id, reason)
+				}
+				if source == "unchanged" {
+					if gw, ok := m.served(); !ok || gw != m.from {
+						t.Fatal("waited on wake before restoring Shared")
+					}
+				}
+				return errors.New("waiting for pod")
+			}
+			err = m.d.sharedMove(ctx, m.load())
+			if err == nil || wakes != 1 {
+				t.Fatalf("target wake requests=%d, err=%v", wakes, err)
+			}
+			if source != "unchanged" && (m.sends["resume"] != 0 || m.sends["restore"] != 0) {
+				t.Fatal("unverified source restored", m.sends)
+			}
+		})
+	}
+
 	t.Run("resume Shared requests wake despite a replaced source", func(t *testing.T) {
 		m := drainedBuilder(t, "final-sync-state")
 		m.cluster.pods[m.from] = []map[string]any{clusterPod(m.from, "replacement", "10.0.0.7", "Running", absentTargetImage("octogee-gateway"), true, false)}
