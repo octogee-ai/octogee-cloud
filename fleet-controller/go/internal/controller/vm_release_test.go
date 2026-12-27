@@ -782,12 +782,13 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 			t.Fatal("no held heartbeat recorded")
 		}
 	}
-	recovery := map[string]any{"instanceId": m.state.ID, "bundleVersion": "original", "ready": true, "observedAt": time.Now().UnixMilli(), "currentPointId": "boot-" + strings.Repeat("a", 32), "retainedPoints": 1, "freeBytes": int64(4 << 30)}
-	if id == "gw-spotimage" || id == "gw-spotrecovery" {
+	prior := time.Now().Add(-time.Minute)
+	recovery := map[string]any{"instanceId": m.state.ID, "bundleVersion": "original", "ready": true, "observedAt": prior.UnixMilli(), "currentPointId": "boot-" + strings.Repeat("a", 32), "retainedPoints": 1, "freeBytes": int64(4 << 30)}
+	if id == "gw-spotrecovery" {
 		patch(map[string]any{"vmBootRecovery": recovery})
 	}
 	if id != "gw-spotpulse" && id != "gw-spotrecovery" {
-		image(time.Now().UnixMilli())
+		image(prior.UnixMilli())
 	}
 	if id != "gw-spotimage" && id != "gw-spotrecovery" {
 		poll()
@@ -849,28 +850,32 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 		patch(map[string]any{"openclawHealthyBuild": platformstate.Clear})
 	}
 	started := time.Now().Add(time.Second)
-	stamp := started.UTC().Format(time.RFC3339Nano)
-	if id != "gw-spotimage" {
-		// A successful provider start may be visible before its new timestamp.
-		old := m.state.LastStartTimestamp
-		if observe() == nil {
-			t.Fatal("accepted missing provider timestamp")
-		}
-		for _, timestamp := range []string{old, ""} {
-			m.state.LastStartTimestamp = timestamp
-			if observe() == nil || read().VM["status"] != "TERMINATED" {
-				t.Fatal("promoted a stale boot on retry")
-			}
-		}
-		m.state.LastStartTimestamp = stamp
-	} else {
-		vm.startTime = stamp
-		check(observe())
+	// A successful provider start may be visible before its new timestamp.
+	old := m.state.LastStartTimestamp
+	if observe() == nil {
+		t.Fatal("accepted missing provider timestamp")
 	}
+	for _, timestamp := range []string{old, ""} {
+		m.state.LastStartTimestamp = timestamp
+		if observe() == nil || read().VM["status"] != "TERMINATED" {
+			t.Fatal("promoted a stale boot on retry")
+		}
+	}
+	if id == "gw-spotimage" {
+		// A new guest reports before Fleet records the boot boundary.
+		// Its first incomplete report must not discard the verified old image.
+		started = time.Now().Add(-time.Second)
+		reply["startedAt"] = started.UnixMilli()
+		configured := reply["configuredBuilder"]
+		delete(reply, "configuredBuilder")
+		poll()
+		reply["configuredBuilder"] = configured
+	}
+	m.state.LastStartTimestamp = started.UTC().Format(time.RFC3339Nano)
 	if m.writes != 2 || m.state.Status != "RUNNING" {
 		t.Fatal("did not start interrupted Spot guest exactly once")
 	}
-	now := started.Add(time.Second)
+	now := started.Add(30 * time.Second)
 	d.now = func() time.Time { return now }
 	expectedWrites := 2
 	wait := func(reason string) {
@@ -908,6 +913,10 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 		check(observe())
 	}
 	if id == "gw-spotimage" {
+		wait("incomplete heartbeat after restart")
+		poll() // Complete the held report, while the earlier image is still stored.
+	}
+	if id == "gw-spotrecovery" {
 		recovery["ready"] = false
 		patch(map[string]any{"vmBootRecovery": recovery})
 		wait("invalid recovery sample")
@@ -924,7 +933,7 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 		t.Fatal("a second preemption stranded the guest")
 	}
 	now = now.Add(2 * time.Second)
-	if id == "gw-spotimage" || id == "gw-spotrecovery" {
+	if id == "gw-spotrecovery" {
 		recovery["observedAt"] = now.UnixMilli()
 		patch(map[string]any{"vmBootRecovery": recovery})
 	}
@@ -940,6 +949,8 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 		wait("old held heartbeat")
 		patch(map[string]any{"heartbeat": map[string]any{"status": "ready", "startedAt": now.UnixMilli() - 3100, "lastHeartbeatAt": now.UnixMilli() - 3000}, "openclawHealthyBuild": build})
 		wait("old ready heartbeat")
+		patch(map[string]any{"heartbeat": map[string]any{"status": "ready", "startedAt": now.UnixMilli() - 3100, "lastHeartbeatAt": now.UnixMilli()}})
+		wait("delayed ready heartbeat from the previous supervisor")
 		patch(map[string]any{"openclawHealthyBuild": platformstate.Clear})
 	}
 	op, err := db.Journal.GetOperation(ctx, *root.BuilderSlug+"-move")

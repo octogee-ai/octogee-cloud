@@ -183,8 +183,10 @@ func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platfor
 		}
 		if boot > priorBoot {
 			delete(state, "priorPrelaunch")
-			if interruptedPrelaunch(rt, d.now().UnixMilli()) && !firstSpotRecoveryBlocked(rt) && rt.OpenClawHealthyBuild == nil {
-				prior := prelaunchSamples(rt)
+			if priorBoot > 0 && rt.OpenClawHealthyBuild == nil {
+				// The writers report independently. A new but incomplete
+				// heartbeat must not invalidate the previous image proof.
+				prior, _ := verifiedPrelaunch(rt, d.now().UnixMilli())
 				prior["forBoot"] = state["startedAt"]
 				state["priorPrelaunch"] = prior
 			}
@@ -662,46 +664,46 @@ func prelaunchSamples(rt *platformstate.FleetRegistryRecord) map[string]any {
 	}
 }
 
-func priorPrelaunchSample(rt *platformstate.FleetRegistryRecord, key string) bool {
-	prior := nestedMap(rt.VM, "priorPrelaunch")
-	if prior == nil || prior["forBoot"] != rt.VM["startedAt"] || rt.VMInstance["firstOperatorHome"] == nil {
-		return false
-	}
-	current := prelaunchSamples(rt)
-	return prior["receipt"] == current["receipt"] && prior[key] == current[key]
-}
-
-func firstSpotRecoveryBlocked(rt *platformstate.FleetRegistryRecord) bool {
-	if !vmhealth.BootRecoveryBlocked(rt) {
-		return false
-	}
-	return !priorPrelaunchSample(rt, "recovery") || vmhealth.EarlierBootSampleBlocked(rt)
-}
-
-// A heartbeat on an unassigned target normally has no mountedCustomers
-// even if a guest reported a mount. Only accept a held, unoccupied report
-// from this allocation, or image or boot recovery telemetry before the first heartbeat.
-func interruptedPrelaunch(rt *platformstate.FleetRegistryRecord, now int64) bool {
-	h, images := rt.Heartbeat, rt.VMImages
+// Return the fingerprints safe to carry across one observed boot boundary.
+// A restart always requires every report to be valid at the same time.
+func verifiedPrelaunch(rt *platformstate.FleetRegistryRecord, now int64) (map[string]any, bool) {
 	boot := number(rt.VM["startedAt"])
-	if boot <= 0 || rt.VMInstance["firstOperatorHome"] == nil || h["coachMount"] != nil && h["coachMount"] != "" {
-		return false
+	samples := prelaunchSamples(rt)
+	prior := nestedMap(rt.VM, "priorPrelaunch")
+	unchanged := func(key string) bool {
+		return prior["forBoot"] == rt.VM["startedAt"] && prior["receipt"] == samples["receipt"] && prior[key] == samples[key]
 	}
-	if number(rt.VMBootRecovery["observedAt"]) > now {
-		return false
-	}
-	if images != nil {
+	valid := boot > 0 && rt.VMInstance["firstOperatorHome"] != nil
+	if images := rt.VMImages; images != nil {
 		observed := number(images["observedAt"])
-		if images["instanceId"] != rt.VM["instanceId"] || observed > now || observed < boot && !priorPrelaunchSample(rt, "images") {
-			return false
+		if images["instanceId"] != rt.VM["instanceId"] || observed > now || observed < boot && !unchanged("images") {
+			delete(samples, "images")
+			valid = false
 		}
 	}
+	if number(rt.VMBootRecovery["observedAt"]) > now || vmhealth.BootRecoveryBlocked(rt) && (!unchanged("recovery") || vmhealth.EarlierBootSampleBlocked(rt)) {
+		delete(samples, "recovery")
+		valid = false
+	}
+	if !prelaunchHeartbeat(rt.Heartbeat, boot, now, unchanged("heartbeat")) {
+		delete(samples, "heartbeat")
+		valid = false
+	}
+	return samples, valid
+}
+
+// The stored mount list is filtered by assignment. A guest must explicitly
+// report empty raw rosters and a held process, unless no heartbeat exists.
+func prelaunchHeartbeat(h map[string]any, boot, now int64, unchanged bool) bool {
+	if h["coachMount"] != nil && h["coachMount"] != "" {
+		return false
+	}
 	if h["lastHeartbeatAt"] == nil && h["startedAt"] == nil {
-		return (images != nil || rt.VMBootRecovery != nil) && h["status"] == "unknown" && h["openclawProcess"] == nil && h["configuredBuilder"] == nil
+		return h["status"] == "unknown" && h["openclawProcess"] == nil && h["configuredBuilder"] == nil
 	}
 	process, configured := nestedMap(h, "openclawProcess"), nestedMap(h, "configuredBuilder")
 	started, at := number(h["startedAt"]), number(h["lastHeartbeatAt"])
-	return h["status"] == "booting" && currentEmptyPrelaunch(h) && (started >= boot || priorPrelaunchSample(rt, "heartbeat")) && at >= started && at <= now &&
+	return h["status"] == "booting" && currentEmptyPrelaunch(h) && (started >= boot || unchanged) && at >= started && at <= now &&
 		process["state"] == "held" && process["migrationId"] == nil && configured["state"] == "claimed" && number(configured["generation"]) == 1
 }
 
@@ -712,14 +714,16 @@ func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platfo
 	id, uid, slug, a := root.GatewayID, value(root.OwnerUID), value(root.BuilderSlug), root.Allocation
 	if root.DesiredStatus != "running" || root.DesiredRelease != 1 || root.LatestRelease != 1 || !activeVMStopped(root, rt, vm) ||
 		!strings.HasPrefix(a.LeaseID, "operator-") || a.Generation != 1 || a.ClaimedByUID != uid || a.EphemeralHomeGiB != nil ||
-		rt.RetiredAt != nil || rt.VMHome != nil || rt.VMStopOnPark != nil || firstSpotRecoveryBlocked(rt) ||
+		rt.RetiredAt != nil || rt.VMHome != nil || rt.VMStopOnPark != nil ||
 		rt.VMInstance["gatewayId"] != id || rt.VMSpec["provisioningModel"] != "SPOT" || rt.VM["provisioningModel"] != "SPOT" ||
 		rt.OpenClawHealthyBuild != nil {
 		return errors.New("first Spot boot is not eligible for restart")
 	}
 	partial := rt.VMImages != nil || rt.VMBootRecovery != nil || rt.Heartbeat["lastHeartbeatAt"] != nil || rt.Heartbeat["startedAt"] != nil || rt.Heartbeat["openclawProcess"] != nil || rt.Heartbeat["configuredBuilder"] != nil || rt.Heartbeat["status"] != "unknown"
-	if partial && !interruptedPrelaunch(rt, d.now().UnixMilli()) {
-		return errors.New("first Spot prelaunch evidence changed")
+	if partial {
+		if _, ok := verifiedPrelaunch(rt, d.now().UnixMilli()); !ok {
+			return errors.New("first Spot prelaunch evidence changed")
+		}
 	}
 	for _, key := range []string{"mountedCustomers", "migratingIn"} {
 		if items, ok := rt.Heartbeat[key].([]any); rt.Heartbeat[key] != nil && (!ok || len(items) != 0) {
