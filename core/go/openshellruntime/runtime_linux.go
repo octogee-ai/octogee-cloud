@@ -321,24 +321,25 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	// Translate its remaining duration once, relative to the same
 	// preflight anchor, and retain that deadline for the whole job.
 	deadline := anchor.Add(min(pool.LeaseDuration, initial.ExpiresAt.Sub(anchor)))
-	probe, finish := context.WithDeadlineCause(job, deadline, pool.ErrStale)
-	err = w.checkWorkspace(probe, initial)
-	if err != nil {
-		finish()
+	// Go inherits an earlier parent deadline without scheduling the
+	// later child timer. In that case enforce the fixed lease ourselves,
+	// independent of cancellation delivery by the caller.
+	if parent, ok := job.Deadline(); ok && parent.Before(deadline) {
+		timer := time.AfterFunc(time.Until(deadline), func() { cancel(pool.ErrStale) })
+		defer timer.Stop()
+	}
+	leased, expire := context.WithDeadlineCause(job, deadline, pool.ErrStale)
+	defer expire()
+	if err := w.checkWorkspace(leased, initial); err != nil {
 		return err
 	}
-	p, err := w.admit(probe, q)
-	finish()
+	p, err := w.admit(leased, q)
 	if err != nil {
 		return err
 	}
 	if !sameBinding(initial, p) || p.ExpiresAt.Before(initial.ExpiresAt) {
 		return pool.ErrStale
 	}
-	// A renewal cannot extend this job. Expiry asks work to stop and never
-	// generates a receipt on its own.
-	leased, expire := context.WithDeadlineCause(job, deadline, pool.ErrStale)
-	defer expire()
 	base := producer.Confirmation{WorkerID: p.WorkerID, BootID: w.cfg.Lifecycle.BootID, PlacementID: p.PlacementID, Epoch: p.Epoch, Realm: p.Realm, WorkspaceID: p.WorkspaceID, WorkloadID: q.WorkloadID, AttemptID: rand.Text()}
 	// Revalidate after all waits for the ordered writer and local sync.
 	validate := func() error {

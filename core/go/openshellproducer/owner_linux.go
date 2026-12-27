@@ -197,6 +197,11 @@ func (o *Owner) witnessAt(a Confirmation, stage bool, elapsed, offset int64) (Co
 		return Confirmation{}, errInvalid
 	}
 	if stage {
+		if _, outstanding := o.issued[a.Sequence]; outstanding {
+			// A captured time is single-use. A second witness must not
+			// overwrite an observation still waiting to be staged.
+			return Confirmation{}, errInvalid
+		}
 		// Never issue a stamp that cannot follow the retained tail.
 		// The caller must serialize capture with dispatch acceptance.
 		// Moving a real stop forward would overstate running time.

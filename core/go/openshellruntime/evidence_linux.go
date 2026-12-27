@@ -223,23 +223,23 @@ func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirm
 		w.fail(err)
 		return nil, err
 	}
-	if opening {
-		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
-		}
-		if w.ctx.Err() != nil {
-			return nil, context.Cause(w.ctx)
-		}
-		if stamped.UnixMS >= p.ExpiresAt.UnixMilli() || time.Now().UnixMilli() >= p.ExpiresAt.UnixMilli() {
-			return nil, pool.ErrStale
-		}
-	}
 	// A failed lookup fences dispatch. Still retain genuine subsequent
 	// stops, even though confirmation must wait for reconciliation.
 	var end producer.Confirmation
 	if opening {
 		var rejected error
-		rejected, err = w.owner.StageDispatch(stamped, validate, func(effective producer.Confirmation) error {
+		// Once issued, the reservation must either be admitted or
+		// withdrawn by the owner, even if cancellation won during sync.
+		check := func() error {
+			if cause := combine(contextFailure(ctx), contextFailure(w.ctx)); cause != nil {
+				return cause
+			}
+			if stamped.UnixMS >= p.ExpiresAt.UnixMilli() || time.Now().UnixMilli() >= p.ExpiresAt.UnixMilli() {
+				return pool.ErrStale
+			}
+			return validate()
+		}
+		rejected, err = w.owner.StageDispatch(stamped, check, func(effective producer.Confirmation) error {
 			if cause := combine(contextFailure(ctx), contextFailure(w.ctx)); cause != nil {
 				return cause
 			}

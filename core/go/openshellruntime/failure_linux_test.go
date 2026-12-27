@@ -24,7 +24,13 @@ func (h blockedHistory) Placement(ctx context.Context, id string, _ uint64, _ in
 	if id == h.p.PlacementID {
 		return h.p, nil
 	}
-	close(h.lookup)
+	// Historical reads are serialized. A retry after timeout must
+	// not signal the same waiting dispatcher twice.
+	select {
+	case <-h.lookup:
+	default:
+		close(h.lookup)
+	}
 	select {
 	case <-ctx.Done():
 		return pool.Placement{}, ctx.Err()

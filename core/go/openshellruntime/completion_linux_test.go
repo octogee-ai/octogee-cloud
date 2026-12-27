@@ -96,8 +96,8 @@ func TestCompletionEnforcesDeadlineWithoutTimer(t *testing.T) {
 				job := unsignaledDeadline{ctx, p.ExpiresAt.Add(-time.Millisecond)}
 				return r.Do(job, q, func(leased context.Context) error {
 					<-time.After(time.Until(p.ExpiresAt))
-					if leased.Err() != nil {
-						t.Error("lease deadline was signaled before callback returned")
+					if leased.Err() != nil && !errors.Is(context.Cause(leased), pool.ErrStale) {
+						t.Error("unexpected cancellation at lease expiry", context.Cause(leased))
 					}
 					return failure
 				})
