@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -14,7 +15,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
-func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platformstate.OperationRecord, src surge.SurgePod) {
+func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platformstate.OperationRecord, pods [2]surge.SurgePod, repaired bool) {
+	src := pods[0]
 	ctx, db := t.Context(), d.store
 	check := func(e error) {
 		t.Helper()
@@ -22,7 +24,10 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 			t.Fatal(e)
 		}
 	}
-	const uid, slug = "u-rollback-shared", "back"
+	uid, slug, store := "u-rollback-shared", "back", "bbbbbbbb-0000-0000-0000-000000000004"
+	if repaired {
+		uid, slug, store = "u-repaired-shared", "repaired", "bbbbbbbb-0000-0000-0000-000000000005"
+	}
 	from, to := textField(prior.Input, "fromGatewayId"), textField(prior.Input, "toGatewayId")
 	now := d.now().UnixMilli()
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
@@ -32,11 +37,13 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	row.UpdatedByOperationID = &id
 	i := maps.Clone(prior.Input)
 	i["uid"], i["userSlug"], i["expectedSourceEpoch"] = uid, slug, row.Epoch
+	delete(i, "sharedRebuildRetryOf")
+	delete(i, "sharedRebuildRetryAuditId")
 	check(db.Journal.CreateOperation(ctx, map[string]any{"id": id, "kind": "migrate-user", "origin": "automatic", "createdBy": "glm-controller-placement-policy", "gatewayId": to, "inputUid": uid, "createdAt": 1, "startedAt": now, "status": "running", "input": i, "output": map[string]any{"sharedRebuildVersion": "1", "phase": "quiescing"}, "steps": []any{}}))
 	check(db.Gateways.CreateAssignment(ctx, row))
 	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 1}, "openclaw": map[string]any{"status": "complete"}}, nil))
 	check(db.Users.SetFence(ctx, uid, "migration", map[string]any{"operationId": id, "state": "preparing", "startedAt": now}, "absent"))
-	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-back-coach", GatewayID: &row.GatewayID, AssignmentEpoch: &row.Epoch, Schema: "agent_back", StoreID: "bbbbbbbb-0000-0000-0000-000000000004", RecordedAt: 1}))
+	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-" + slug + "-coach", GatewayID: &row.GatewayID, AssignmentEpoch: &row.Epoch, Schema: "agent_" + slug, StoreID: store, RecordedAt: 1}))
 	mounted := false
 	var calls []string
 	d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
@@ -77,14 +84,32 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	}
 	mounted = true
 	check(d.compensateAutomatic(ctx, read()))
-	check(d.advanceOperation(ctx, read()))
+	assertStepSequence(t, read().Steps, []struct{ name, status string }{
+		{"quiesce-source", "failed"},
+		{"resume-source-scheduler", "running"},
+	})
+	check(d.durableRebuildStep(ctx, read()))
+	assertStepSequence(t, read().Steps, []struct{ name, status string }{
+		{"quiesce-source", "failed"},
+		{"resume-source-scheduler", "done"},
+		{"resume-source-ingress", "running"},
+	})
 	mounted = false
 	if d.advanceOperation(ctx, read()) == nil {
 		t.Fatal("resumed after losing owner")
 	}
+	assertStepSequence(t, read().Steps, []struct{ name, status string }{
+		{"quiesce-source", "failed"},
+		{"resume-source-scheduler", "done"},
+		{"resume-source-ingress", "running"},
+	})
 	mounted = true
 	check(d.advanceOperation(ctx, read()))
 	current := read()
+	assertStepSequence(t, current.Steps, []struct{ name, status string }{
+		{"resume-source-scheduler", "done"},
+		{"resume-source-ingress", "done"},
+	})
 	a, e := db.Gateways.GetAssignment(ctx, from, uid)
 	check(e)
 	u, e := db.Users.Get(ctx, uid)
@@ -93,16 +118,10 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		t.Fatal("rollback incomplete")
 	}
 
-	srv := adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: d.now, InternalServiceKey: "fixture"})
-	defer srv.Shutdown(ctx)
+	srv := sharedRetryServer(t, d)
 	retry := func(query string, status int) string {
 		t.Helper()
-		r := httptest.NewRequest("POST", "/api/admin/operations/"+id+"/retry-shared-rebuild"+query, strings.NewReader(`{"reason":"verified original source restored"}`))
-		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-Internal-Service-Key", "fixture")
-		r.Header.Set("Idempotency-Key", "retry-shared-back")
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, r)
+		rec := postSharedRetry(srv, id, query)
 		if rec.Code != status {
 			t.Fatalf("retry got %d wanted %d: %s", rec.Code, status, rec.Body.String())
 		}
@@ -110,10 +129,6 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		check(json.Unmarshal(rec.Body.Bytes(), &reply))
 		return textField(reply, "retryOperationId")
 	}
-	check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now}, ""))
-	defer func() {
-		check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-	}()
 	heartbeat := func(id string, mounted ...string) {
 		check(db.FleetRegistry.RecordHeartbeat(ctx, id, map[string]any{"status": "ready", "lastHeartbeatAt": now, "mountedCustomers": mounted}))
 	}
@@ -121,6 +136,25 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	heartbeat(to, slug)
 	retry("", 409)
 	heartbeat(to, "neighbor")
+	if repaired {
+		testRepairedSharedRetry(t, d, current, pods, retry)
+		return
+	}
+	retry("?dryRun=true", 200)
+	// Demand can arrive after rollback. Only an unallocated request matching
+	// the original source is eligible for the normal Shared drain.
+	request := recoveryMap{"status": "requested", "generation": 2, "leaseId": "retry-request", "sourceGatewayId": from, "sourceAssignmentEpoch": row.Epoch}
+	setLease := func(l recoveryMap) {
+		t.Helper()
+		check(db.Users.SetActivationLease(ctx, uid, l, platformstate.ActivationLeaseFence{}))
+	}
+	for key, value := range (recoveryMap{"targetGatewayId": "allocated", "sourceAssignmentEpoch": row.Epoch + 1, "sourceGatewayId": to}) {
+		wrong := maps.Clone(request)
+		wrong[key] = value
+		setLease(wrong)
+		retry("?dryRun=true", 409)
+	}
+	setLease(request)
 	retry("?dryRun=true", 200)
 	active, e := db.Journal.ListOperationsForUID(ctx, uid, "", []string{"pending", "running"})
 	check(e)
@@ -173,6 +207,18 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		t.Fatal("retry not recognized")
 	}
 	check(adminapi.VerifySharedRetry(ctx, db, *op, now))
+	owner, e := db.Users.Get(ctx, uid)
+	check(e)
+	if owner.ActivationLease["status"] != "requested" || owner.ActivationLease["leaseId"] != "retry-request" || owner.ActivationLease["targetGatewayId"] != nil {
+		t.Fatal("retry changed the unallocated Builder request")
+	}
+	allocated := maps.Clone(request)
+	allocated["targetGatewayId"] = "claimed"
+	setLease(allocated)
+	if adminapi.VerifySharedRetry(ctx, db, *op, now) == nil {
+		t.Fatal("retry ignored a subsequent Builder allocation")
+	}
+	setLease(request)
 	heartbeat(to, slug)
 	if adminapi.VerifySharedRetry(ctx, db, *op, now) == nil {
 		t.Fatal("retry allowed on occupied destination")
@@ -182,4 +228,22 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	if adminapi.VerifySharedRetry(ctx, db, *op, now) == nil {
 		t.Fatal("accepted wrong audit")
 	}
+	// Settle this fixture before exercising recover-source on the same gateway.
+	check(db.Journal.PatchOperation(ctx, child, recoveryMap{"status": "failed", "completedAt": now, "error": "fixture stopped before claim"}, opFence(*op)))
+}
+
+func sharedRetryServer(t *testing.T, d *deploymentReconciler) *adminapi.Server {
+	srv := adminapi.NewServer(adminapi.ServerDeps{Store: d.store, Now: d.now, InternalServiceKey: "fixture"})
+	t.Cleanup(func() { srv.Shutdown(context.Background()) })
+	return srv
+}
+
+func postSharedRetry(srv *adminapi.Server, id, query string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", "/api/admin/operations/"+id+"/retry-shared-rebuild"+query, strings.NewReader(`{"reason":"verified original source restored"}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-Internal-Service-Key", "fixture")
+	r.Header.Set("Idempotency-Key", "retry-"+id)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, r)
+	return rec
 }

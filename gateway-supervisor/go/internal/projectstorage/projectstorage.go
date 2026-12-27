@@ -338,14 +338,14 @@ func clearProjectReadiness(projects string) error {
 	return nil
 }
 
-func loadAndDeleteAppliedFingerprint(fingerprintFile, slug string) {
+func loadAndDeleteAppliedFingerprint(fingerprintFile, slug string) error {
 	raw, err := os.ReadFile(fingerprintFile)
 	if err != nil {
-		return
+		return nil
 	}
 	var parsed map[string]any
 	if err := json.Unmarshal(raw, &parsed); err != nil || parsed == nil {
-		return
+		return nil
 	}
 	clean := make(map[string]string)
 	hadSlug := false
@@ -361,13 +361,13 @@ func loadAndDeleteAppliedFingerprint(fingerprintFile, slug string) {
 		clean[k] = s
 	}
 	if !hadSlug {
-		return
+		return nil
 	}
 	data, err := json.Marshal(clean)
 	if err != nil {
-		return
+		return err
 	}
-	_ = atomicfile.ReplaceFileAtomically(fingerprintFile, data, 0o600)
+	return atomicfile.ReplaceFileAtomically(fingerprintFile, data, 0o600)
 }
 
 func readHomeGeneration(marker string) (string, bool, error) {
@@ -378,11 +378,12 @@ func readHomeGeneration(marker string) (string, bool, error) {
 		}
 		return "", false, err
 	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
-		return "", false, nil
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", false, err
 	}
-	return s, true, nil
+	generation, _ := value.(string)
+	return generation, true, nil
 }
 
 func retainPreviousWorkingSet(projects, destination, generation string) error {
@@ -449,6 +450,9 @@ func copyTreePreserve(src, dst string) error {
 			}
 		}
 		return os.Chtimes(dst, info.ModTime(), info.ModTime())
+	}
+	if !info.Mode().IsRegular() {
+		return nil
 	}
 	in, err := os.Open(src)
 	if err != nil {
@@ -547,7 +551,9 @@ func PrepareUserProjectStorage(home, projects, slug string, checkMount func(stri
 	if !srcInfo.IsDir() {
 		return errors.New("home projects are not a directory")
 	}
-	loadAndDeleteAppliedFingerprint(filepath.Join(home, ".openclaw/applied-fingerprints.json"), slug)
+	if err := loadAndDeleteAppliedFingerprint(filepath.Join(home, ".openclaw/applied-fingerprints.json"), slug); err != nil {
+		return err
+	}
 
 	if state != nil && state.Status == "ready" {
 		dstInfo, err := os.Lstat(destination)

@@ -35,7 +35,6 @@ const userStructuredTools = [
   "octogee_project_attach_services",
   "octogee_project_deploy_rules",
   "octogee_project_enable_database",
-  "octogee_project_deploy_database",
   "octogee_project_restore_database",
   "octogee_project_set_recipe",
   "octogee_board_list",
@@ -562,6 +561,7 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
       "sessions_create",
       "sessions_search",
       "session_project",
+      "octogee_openshell_egress_request",
     ]);
     expect(out.tools.allow).toEqual(SHARED_COACH_ALLOWED_TOOLS);
     expect(out.tools.alsoAllow).toBeUndefined();
@@ -631,7 +631,6 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
       "octogee_project_attach_services",
       "octogee_project_deploy_rules",
       "octogee_project_enable_database",
-      "octogee_project_deploy_database",
       "octogee_project_restore_database",
     ]));
     expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.allow).toContain("octogee_project_services");
@@ -641,7 +640,6 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
       "octogee_project_attach_services",
       "octogee_project_deploy_rules",
       "octogee_project_enable_database",
-      "octogee_project_deploy_database",
       "octogee_project_restore_database",
     ]) {
       expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.deny, tool).toContain(tool);
@@ -748,6 +746,28 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
     expect(out.channels.mattermost.accounts).not.toHaveProperty("default");
     for (const accountId of ["alice-coach", "alice-proj-orbit"]) {
       expect(out.channels.mattermost.accounts[accountId]).toHaveProperty("baseUrl", "${MM_URL}");
+    }
+  });
+
+  it("retains paired owner lists across Shared restarts without enabling disabled accounts", () => {
+    const owner = "a".repeat(26);
+    const mounted = { dmPolicy: "disabled", groupPolicy: "open", allowFrom: [owner], groupAllowFrom: [owner] };
+    const accounts = {
+      "alice-coach": mounted,
+      "alice-proj-orbit": { ...mounted, groupPolicy: "disabled", enabled: false },
+      "alice-proj-garden": { ...mounted, groupAllowFrom: ["b".repeat(26)] },
+      "alice-proj-other": { ...mounted, groupAllowFrom: [owner, "*"] },
+      "alice-proj-extra": { ...mounted, dmPolicy: "open" },
+    };
+    const list = Object.keys(accounts).map((id) => ({ id: "octogee-" + (id === "alice-coach" ? id : id + "-coach") }));
+    const config = { agents: { list }, channels: { mattermost: { accounts } } };
+    const boot = runPolicy("shared", runPolicy("shared", config));
+    const result = boot.channels.mattermost.accounts;
+    expect(result["alice-coach"]).toMatchObject(mounted);
+    expect(result["alice-proj-orbit"]).toMatchObject(accounts["alice-proj-orbit"]);
+    for (const id of ["alice-proj-garden", "alice-proj-other", "alice-proj-extra"]) {
+      expect(result[id].dmPolicy).toBe("disabled");
+      expect(result[id]).not.toHaveProperty("allowFrom");
     }
   });
 

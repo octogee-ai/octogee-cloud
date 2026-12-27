@@ -86,10 +86,6 @@ func handleIsolatedRepair(deps *ServerDeps, mode string) http.HandlerFunc {
 			bad("missing or invalid owner, gateway or lease")
 			return
 		}
-		if err := checkClientPlacement(ctx, deps.Store); err != nil {
-			fail(err)
-			return
-		}
 		if mode == "recover" {
 			root, err := deps.Store.Gateways.GetRoot(ctx, q.target)
 			if err != nil {
@@ -141,9 +137,6 @@ func (q isolatedRepair) park(ctx context.Context, deps *ServerDeps, dry bool) (b
 		}
 		parked := false
 		err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "isolated-gateway.park", ReadOnly: dry}, func(tx *platformstate.Store) error {
-			if err := checkPlacementOwner(ctx, tx, q.controller); err != nil {
-				return err
-			}
 			owner, err := tx.Users.Get(ctx, q.uid)
 			if err != nil || owner == nil || owner.ActivationLease == nil {
 				return err
@@ -158,6 +151,14 @@ func (q isolatedRepair) park(ctx context.Context, deps *ServerDeps, dry bool) (b
 			}
 			now := deps.Now().UnixMilli()
 			if key == nil {
+				op, readErr := tx.Journal.GetOperation(ctx, q.operation)
+				if readErr != nil {
+					return readErr
+				}
+				if op != nil && op.Output["sharedMoveVersion"] == "1" {
+					parked, err = q.requestRollbackPark(ctx, tx, owner, root, now, dry)
+					return err
+				}
 				parked, err = q.rollback(ctx, tx, owner, root, now, dry)
 			} else {
 				parked, err = q.repark(ctx, tx, owner, root, *key, now)
@@ -182,9 +183,6 @@ func (q isolatedRepair) park(ctx context.Context, deps *ServerDeps, dry bool) (b
 // recovery custody and allocation after the external pod observation.
 func (q isolatedRepair) recoveryFence(ctx context.Context, deps *ServerDeps, dry, complete bool) error {
 	return deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "placement-policy.recovery", ReadOnly: dry}, func(tx *platformstate.Store) error {
-		if err := checkPlacementOwner(ctx, tx, q.controller); err != nil {
-			return err
-		}
 		root, err := tx.Gateways.GetRoot(ctx, q.target)
 		if err != nil {
 			return err

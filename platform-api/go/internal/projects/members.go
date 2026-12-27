@@ -381,7 +381,7 @@ func (c membershipChange) add(ctx context.Context) (bool, error) {
 			if !grant.ManageGit {
 				return errors.New("independent collaborator changed")
 			}
-			if err = c.s.GitHost.AddGiteaCollaborator(bounded, hosts.WorkspaceGiteaOrg(c.wid), grant.Repo, grant.GitUsername, "read"); err != nil {
+			if err = c.s.GitHost.AddGiteaCollaborator(bounded, hosts.WorkspaceGiteaOrg(c.wid), grant.Repo, grant.GitUsername, "write"); err != nil {
 				return err
 			}
 		}

@@ -20,10 +20,10 @@ type pendingRelease struct {
 type pendingReleases map[string]pendingRelease
 
 func sharedRebuildUses(op platformstate.OperationRecord, id string) bool {
-	return op.Kind == "migrate-user" && (op.Status == "running" || op.Status == "pending") && op.Input["source"] == "continuous-placement-policy" && op.Input["plannedSharedRestore"] != nil && op.Input["durableRebuild"] == true && slices.Contains(resources(op), "g:"+id)
+	return op.Kind == "migrate-user" && (op.Status == "running" || op.Status == "pending") && (op.Input["source"] == "continuous-placement-policy" || isOperatorSharedRebuildOp(op)) && op.Input["plannedSharedRestore"] != nil && op.Input["durableRebuild"] == true && slices.Contains(resources(op), "g:"+id)
 }
 
-func (d *deploymentReconciler) checkSharedWrite(ctx context.Context, id string) error {
+func (d *deploymentReconciler) checkMoveWrite(ctx context.Context, id string, replacesPod bool) error {
 	moves, err := d.store.Journal.ListOperationsByKind(ctx, "migrate-user", "pending", "running")
 	if err != nil {
 		return err
@@ -32,11 +32,18 @@ func (d *deploymentReconciler) checkSharedWrite(ctx context.Context, id string) 
 		if sharedRebuildUses(op, id) {
 			return errors.New("shared rebuild owns deployment")
 		}
+		if replacesPod && op.Status == "running" && slices.Contains(resources(op), "g:"+id) {
+			return errors.New("user move owns deployment")
+		}
 	}
 	return ctx.Err()
 }
 
 func (d *deploymentReconciler) holdPending(ctx context.Context, root platformstate.GatewayRoot, rel *kube.DecodedHelmRelease, pending pendingReleases) (bool, error) {
+	return d.holdPendingInNamespace(ctx, root, d.gatewayNS(), rel, pending)
+}
+
+func (d *deploymentReconciler) holdPendingInNamespace(ctx context.Context, root platformstate.GatewayRoot, targetNS string, rel *kube.DecodedHelmRelease, pending pendingReleases) (bool, error) {
 	id := root.GatewayID
 	if rel == nil || !helm.PendingStatus(rel.Status) {
 		delete(pending, id)
@@ -63,14 +70,17 @@ func (d *deploymentReconciler) holdPending(ctx context.Context, root platformsta
 	last.since = now
 	pending[id] = last
 	if root.GatewayClass == "shared" {
-		if err := d.checkSharedWrite(ctx, id); err != nil {
+		if err := d.checkMoveWrite(ctx, id, false); err != nil {
 			return true, err
 		}
 	}
 	if err := d.checkWrite(ctx, root); err != nil {
 		return true, err
 	}
-	if _, err := d.runner.RecoverRelease(ctx, d.namespace, id); err != nil {
+	if targetNS == "" {
+		targetNS = d.gatewayNS()
+	}
+	if _, err := d.runner.RecoverRelease(ctx, targetNS, id); err != nil {
 		return true, err
 	}
 	delete(pending, id)

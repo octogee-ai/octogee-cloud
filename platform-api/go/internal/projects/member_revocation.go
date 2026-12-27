@@ -12,7 +12,7 @@ func (c membershipChange) revoke(ctx context.Context, g platformstate.ProjectGra
 	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if g.ManageGit {
-		if err := c.s.GitHost.RevokeManagedRead(bounded, c.repo(g.Repo), g.RepoID, g.GitUsername); err != nil {
+		if err := c.s.GitHost.RevokeManagedCollaborator(bounded, c.repo(g.Repo), g.RepoID, g.GitUsername); err != nil {
 			return err
 		}
 	}
@@ -140,7 +140,7 @@ func (c membershipChange) legacyJoin(ctx context.Context) (bool, error) {
 		return false, errProjectPrivate
 	}
 	if err == nil && !member && memberString(actor.Slug) != "" && memberString(p.GiteaRepoName) != "" {
-		_ = c.s.GitHost.AddGiteaCollaborator(ctx, hosts.WorkspaceGiteaOrg(c.wid), hosts.ProjectRepoName(c.pid), hosts.GiteaUsername(*actor.Slug), "read")
+		_ = c.s.GitHost.AddGiteaCollaborator(ctx, hosts.WorkspaceGiteaOrg(c.wid), hosts.ProjectRepoName(c.pid), hosts.GiteaUsername(*actor.Slug), "write")
 	}
 	return member, err
 }

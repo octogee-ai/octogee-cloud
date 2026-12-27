@@ -17,7 +17,7 @@ var errSharedMount = errors.New("shared mount agent store or assignment is incon
 // A config.patch alone does not initialize an agent. Land any recorded identities
 // before agents.create, then prove the resulting stores before enabling routing.
 // Report against the original assignment so a concurrent move fences this writer.
-func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *BrokerUserSnapshot, entries []map[string]any, ids []string) (result error) {
+func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *BrokerUserSnapshot, entries []map[string]any, ids []string, heldCurrent func() error) (result error) {
 	stage := "anchor-read"
 	defer func() { l.mountFailure(stage, result) }()
 	raw, err := os.ReadFile(l.OpenClawConfig)
@@ -33,9 +33,16 @@ func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *Broke
 	if engine == nil {
 		engine = db["engine"]
 	}
+	check := ctx.Err
+	if heldCurrent != nil {
+		if engine != "postgres" || !disklessScope(snap, snap.RestoreWorkspaceCommits) {
+			return errSharedMount
+		}
+		check = heldCurrent
+	}
 	if engine != "postgres" {
 		stage = "agent-create"
-		return l.registerMountAgents(ctx, snap.Slug, entries, ctx.Err)
+		return l.registerMountAgents(ctx, snap.Slug, entries, check)
 	}
 
 	broker := l.Broker.Base
@@ -62,26 +69,63 @@ func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *Broke
 		known[a.AgentID] = a
 		expected = append(expected, a)
 	}
+	if heldCurrent != nil {
+		// Same-build recovery may only reattach the broker's existing stores.
+		if int64(as.Epoch) != snap.RestoreAuthority.AssignmentEpoch || len(expected) != len(ids) {
+			return errSharedMount
+		}
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	verified := map[string]fleetbroker.AgentAnchor{}
 	verify := func(ctx context.Context, a fleetbroker.AgentAnchor) error {
 		if prev, ok := known[a.AgentID]; (ok && prev != a) || !runtimerestore.IsAgentAnchorValid(a) {
 			return errSharedMount
 		}
-		return runtimerestore.VerifyAgentAnchorInPostgres(ctx, ops, a)
+		if prev, ok := verified[a.AgentID]; ok && prev == a {
+			return nil
+		}
+		if err := runtimerestore.VerifyAgentAnchorInPostgres(ctx, ops, a); err != nil {
+			return err
+		}
+		verified[a.AgentID] = a
+		return nil
 	}
 	existing, err := runtimerestore.ReadLocalAgentAnchors(ctx, ops, root, ids)
 	if err != nil {
 		return err
 	}
+	existingByID := make(map[string]fleetbroker.AgentAnchor, len(existing))
 	for _, a := range existing {
 		if err := verify(ctx, a); err != nil {
 			return err
 		}
 		known[a.AgentID] = a
+		existingByID[a.AgentID] = a
 	}
-	if _, _, err := runtimerestore.LandAgentAnchors(ctx, ops, root, expected, verify); err != nil {
+	if heldCurrent != nil && slices.Contains(l.Runtime.MountedUsers(), snap.Slug) {
+		// A replay can verify an existing mount, never repair it in place.
+		if len(existing) != len(ids) {
+			return errSharedMount
+		}
+		return check()
+	}
+	landed, _, err := runtimerestore.LandAgentAnchors(ctx, ops, root, expected, verify)
+	if err != nil {
 		return err
 	}
+	landedSet := make(map[string]bool, len(landed))
+	for _, id := range landed {
+		landedSet[id] = true
+	}
 	for _, a := range expected {
+		if landedSet[a.AgentID] {
+			continue
+		}
+		if prev, ok := existingByID[a.AgentID]; ok && prev == a {
+			continue
+		}
 		local, err := ops.ReadPostgresAgentAnchor(ctx, runtimerestore.AgentStorePath(root, a.AgentID))
 		if err != nil {
 			return err
@@ -91,7 +135,7 @@ func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *Broke
 		}
 	}
 	stage = "agent-create"
-	if err := l.registerMountAgents(ctx, snap.Slug, entries, ctx.Err); err != nil {
+	if err := l.registerMountAgents(ctx, snap.Slug, entries, check); err != nil {
 		return err
 	}
 	stage = "anchor-report"
@@ -106,6 +150,9 @@ func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *Broke
 		if err := verify(ctx, a); err != nil {
 			return err
 		}
+	}
+	if err := check(); err != nil {
+		return err
 	}
 	return broker.ReportAgentAnchors(ctx, fleetbroker.ReportAgentAnchorsInput{
 		UID: snap.UID, Slug: snap.Slug, AssignmentState: as.State, AssignmentEpoch: &as.Epoch,

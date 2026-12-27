@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
@@ -45,6 +46,7 @@ type fakeProjectsStore struct {
 	deletedRepo []string
 	giteaWrites []string
 	repoErr     error
+	channelErr  error
 	tokens      map[string]string
 }
 
@@ -121,6 +123,9 @@ func (f *fakeProjectsStore) ReadConnectorAccessToken(_ context.Context, uid, con
 }
 
 func (f *fakeProjectsStore) CreatePrivateChannel(_ context.Context, teamID, name, _ string) (string, error) {
+	if f.channelErr != nil {
+		return "", f.channelErr
+	}
 	return "ch-" + teamID + "-" + name, nil
 }
 
@@ -373,7 +378,21 @@ func TestProductProvisioning(t *testing.T) {
 			t.Fatalf("expected %d, got %d: %s", tc.code, out.Code, out.Body)
 		}
 	}
-	if provisioned != "u1/alice/app" || strings.Join(s.giteaWrites, ",") != "README.md,PLAYBOOK.md,NOTES.md,index.html" {
+	if provisioned != "u1/alice/app" || strings.Join(s.giteaWrites, ",") != "README.md,runbook/how-we-build.md,runbook/what-done-means.md,runbook/working-with-your-agent.md,runbook/shipping-on-gcp.md,DECISIONS.md,notes/welcome.md,index.html" {
 		t.Fatalf("project not provisioned with supplied starter: %q %v", provisioned, s.giteaWrites)
+	}
+
+	for _, refused := range []error{platformstate.ErrUserMoving, &pgconn.PgError{Code: "55P03"}} {
+		s = newFakeProjectsStore()
+		s.users["u1"] = &platformstate.PlatformUserRecord{UID: "u1", Slug: &slug}
+		s.workspaces[slug] = &platformstate.WorkspaceRecord{Slug: slug, OwnerUID: "u1", MattermostTeamID: &team}
+		h = NewProductProjectHandler(ProjectsDeps{Store: s, ProvisionAgent: func(context.Context, string, string, string) error { return refused }})
+		req := httptest.NewRequest("POST", "/", strings.NewReader(`{"name":"app","slug":"app","actorUid":"u1"}`))
+		req.SetPathValue("slug", slug)
+		out := httptest.NewRecorder()
+		h.ServeHTTP(out, req)
+		if out.Code != 502 || !strings.Contains(out.Body.String(), `"code":"project_agent_pending"`) || out.Header().Get("Retry-After") != "" || len(s.projects) != 1 {
+			t.Fatalf("project created without its agent (%v) returned %d %s", refused, out.Code, out.Body)
+		}
 	}
 }

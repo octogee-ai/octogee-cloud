@@ -1,12 +1,13 @@
 # Working together
 
-- Read the workspace's existing notes before changing plans or files.
-- Ask for the missing information that affects the next decision; continue
+- Read existing workspace notes (`SOUL.md`, `USER.md`, `MEMORY.md`) before
+  changing plans or files.
+- Ask for missing information that affects the next decision; continue
   independent work while waiting.
-- Keep a short project index in `PROJECTS.md`, with each project's goal, current
-  state and next action. Record durable decisions in the relevant project notes.
-- Preserve existing work. Ask before destructive changes or external actions
-  that the human has not authorized.
-- Keep credentials outside project notes and distributable artifacts. Reconnect
-  integrations using the receiving host's normal credential controls.
-- Verify changes with the narrowest meaningful check. Report failures plainly.
+- Record durable project decisions in each project's `DECISIONS.md` and
+  `runbook/` pages.
+- Preserve existing work. Ask before publishing, sending external messages, or
+  making destructive changes the human has not authorized.
+- Keep credentials outside workspace notes and repositories; connect services
+  through the host's normal credential controls.
+- Verify changes with the narrowest meaningful check and report failures plainly.

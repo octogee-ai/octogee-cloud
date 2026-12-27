@@ -2,7 +2,12 @@ package provisioner
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
@@ -46,31 +51,62 @@ func ownedAccount(id, slug string) bool {
 func mattermostAccounts(config any) map[string]any {
 	return asMap(asMap(asMap(asMap(config)["channels"])["mattermost"])["accounts"])
 }
-func (m *MigrationHTTPState) setUserChannels(ctx context.Context, slug string, start bool, expected map[string]any) error {
+func (m *MigrationHTTPState) channelConfig(ctx context.Context, expected map[string]any) (ConfigGetResult, error) {
 	if m.RPC == nil {
-		return errFresh
+		return ConfigGetResult{}, errFresh
 	}
 	cfg, err := m.RPC.ConfigGet(ctx)
 	if err != nil {
-		return err
+		return ConfigGetResult{}, err
 	}
 	if expected != nil && (cfg.ConfigRevisionHash == "" || cfg.ConfigRevisionHash != cfg.AppliedConfigHash || !mergePatchValueAlreadyApplied(cfg.Config, expected)) {
-		return errUnconfirmed
+		return ConfigGetResult{}, errUnconfirmed
 	}
+	return cfg, nil
+}
+
+func (m *MigrationHTTPState) setUserChannels(ctx context.Context, slug string, start bool, expected map[string]any) error {
+	cfg, err := m.channelConfig(ctx, expected)
+	if err != nil {
+		return err
+	}
+	return m.applyUserChannels(ctx, slug, start, cfg)
+}
+
+func (m *MigrationHTTPState) applyUserChannels(ctx context.Context, slug string, start bool, cfg ConfigGetResult) error {
+	return m.switchAccounts(ctx, configuredAccounts(cfg, slug), start)
+}
+
+func configuredAccounts(cfg ConfigGetResult, slug string) []string {
+	var ids []string
 	for id := range mattermostAccounts(cfg.Config) {
-		if !ownedAccount(id, slug) {
-			continue
-		}
-		if start {
-			_, err = m.RPC.ChannelsStart(ctx, "mattermost", id)
-		} else {
-			err = m.RPC.ChannelsStop(ctx, "mattermost", id)
-		}
-		if err != nil {
-			return err
+		if ownedAccount(id, slug) {
+			ids = append(ids, id)
 		}
 	}
-	return nil
+	return ids
+}
+
+func (m *MigrationHTTPState) switchAccounts(ctx context.Context, ids []string, start bool) error {
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	failed := make([]error, len(ids))
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Go(func() {
+			var err error
+			if start {
+				_, err = m.RPC.ChannelsStart(ctx, "mattermost", id)
+			} else {
+				err = m.RPC.ChannelsStop(ctx, "mattermost", id)
+			}
+			if err != nil {
+				failed[i] = fmt.Errorf("%s: %w", id, err)
+			}
+		})
+	}
+	wg.Wait()
+	return errors.Join(failed...)
 }
 
 func restoreEnabled(raw any) any {
@@ -212,6 +248,9 @@ func (m *MigrationHTTPState) resumeAssigned(ctx context.Context, slug, migration
 			if e = m.Lifecycle.Broker.ReconcileProjectAgentMembership(ctx, user.UID); e != nil {
 				return "", e
 			}
+			if e = m.Lifecycle.applyContextFilePolicy(user); e != nil {
+				return "", e
+			}
 		}
 	}
 	if cache := m.Lifecycle.ConfigCache; cache != nil {
@@ -233,7 +272,41 @@ func (m *MigrationHTTPState) resumeAssigned(ctx context.Context, slug, migration
 	if err = current(); err != nil {
 		return "", err
 	}
-	if err = m.setUserChannels(ctx, slug, true, expected); err != nil {
+	cfg, err := m.channelConfig(ctx, expected)
+	if err != nil {
+		return "", err
+	}
+	if m.Lifecycle.Isolated {
+		// The import applied disabled accounts. Even an already-applied
+		// activation can still have a cold runtime snapshot on retry.
+		revision := cfg.ConfigRevisionHash
+		reload, err := m.RPC.SecretsReload(ctx)
+		if err != nil {
+			return "", err
+		}
+		if !reload.OK {
+			return "", errUnconfirmed
+		}
+		if reload.WarningCount != 0 {
+			// Disabled accounts can warn even when all live owners resolved.
+			// Never start on a degraded or unreadable isolated snapshot.
+			owners, err := m.RPC.DegradedSecretsStatus(ctx)
+			if err != nil || len(owners) != 0 {
+				return "", errUnconfirmed
+			}
+		}
+		if err = current(); err != nil {
+			return "", err
+		}
+		cfg, err = m.channelConfig(ctx, expected)
+		if err != nil {
+			return "", err
+		}
+		if cfg.ConfigRevisionHash != revision {
+			return "", errUnconfirmed
+		}
+	}
+	if err = m.applyUserChannels(ctx, slug, true, cfg); err != nil {
 		return "", err
 	}
 	if err = current(); err != nil {
@@ -244,5 +317,16 @@ func (m *MigrationHTTPState) resumeAssigned(ctx context.Context, slug, migration
 			return "", err
 		}
 	}
+	customersDir := m.Lifecycle.CustomersDir
+	if customersDir == "" && m.OpenClawDir != "" {
+		customersDir = filepath.Join(m.OpenClawDir, "customers")
+	}
+	if customersDir != "" {
+		if err = clearMigratingInPin(customersDir, slug); err != nil {
+			return "", err
+		}
+	}
+	m.Lifecycle.SeedSnapshot(user)
+	m.Lifecycle.recordApplied(slug, SnapshotConfigFingerprint(user))
 	return user.UID, nil
 }

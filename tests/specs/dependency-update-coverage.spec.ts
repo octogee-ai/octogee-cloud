@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { deploymentTargetsForEnvironment } from "@octogee/core/deployment-environment";
 import {
   auditDependencyCoverage,
   dependencyReferenceId,
@@ -125,6 +126,57 @@ describe("dependency inventory", () => {
       expect(inventoryRepository(root).references
         .filter(({ referenceKind }) => referenceKind === "npm")
         .map(({ packageName }) => packageName)).toEqual(["alpha"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies sibling Artifact Registry repositories in the same target project and location as internal", () => {
+    const [target] = deploymentTargetsForEnvironment("prod");
+    const projectRegistry = `${target.artifactRegistryLocation}-docker.pkg.dev/${target.artifactRegistryProjectId}`;
+    const runtimeImage = `${projectRegistry}/octogee-gateway-runtime/octogee-gateway`;
+    const siblingImage = `${projectRegistry}/another-repository/app`;
+    const externalImage = `${target.artifactRegistryLocation}-docker.pkg.dev/external-project/public/app`;
+    const root = mkdtempSync(path.join(tmpdir(), "octogee-split-ar-inventory-"));
+    try {
+      writeFileSync(path.join(root, "values.yaml"), [
+        "runtime:",
+        "  image:",
+        `    repository: ${runtimeImage}`,
+        "    tag: latest",
+        "sibling:",
+        "  image:",
+        `    repository: ${siblingImage}`,
+        "    tag: latest",
+        "external:",
+        "  image:",
+        `    repository: ${externalImage}`,
+        "    tag: 1.0.0",
+        "",
+      ].join("\n"));
+
+      const inventory = inventoryRepository(root);
+      expect(inventory.references).toEqual([
+        expect.objectContaining({
+          referenceKind: "container-image",
+          path: "values.yaml",
+          packageName: externalImage,
+        }),
+      ]);
+      expect(inventory.exclusions).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          referenceKind: "container-image",
+          path: "values.yaml",
+          rawValue: `${runtimeImage}:latest`,
+          reason: "internal-artifact-registry",
+        }),
+        expect.objectContaining({
+          referenceKind: "container-image",
+          path: "values.yaml",
+          rawValue: `${siblingImage}:latest`,
+          reason: "internal-artifact-registry",
+        }),
+      ]));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

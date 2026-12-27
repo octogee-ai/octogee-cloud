@@ -15,7 +15,141 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
+
+func (d *deploymentReconciler) openShellCleaner() (migration.OpenShellWorkspaceCleaner, error) {
+	if d.openshellCleaner != nil {
+		return d.openshellCleaner, nil
+	}
+	cleanupFlag := strings.ToLower(strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLEANUP_ENABLED"]))
+	if cleanupFlag == "false" || cleanupFlag == "0" {
+		return nil, nil
+	}
+	explicitEndpoint := strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLEANUP_ENDPOINT"])
+	raw := strings.TrimSpace(d.env["OCTOGEE_SHARED_OPENSHELL_CANARY_JSON"])
+	explicitEnabled := cleanupFlag == "true" || explicitEndpoint != ""
+	if raw == "" && !explicitEnabled {
+		return nil, nil
+	}
+	var cfg struct {
+		Enabled         bool   `json:"enabled"`
+		Gateway         string `json:"gateway"`
+		GatewayEndpoint string `json:"gatewayEndpoint"`
+	}
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			return nil, fmt.Errorf("invalid OCTOGEE_SHARED_OPENSHELL_CANARY_JSON: %w", err)
+		}
+	}
+	if !cfg.Enabled && !explicitEnabled {
+		return nil, nil
+	}
+	endpoint := explicitEndpoint
+	if endpoint == "" {
+		endpoint = strings.TrimSpace(cfg.GatewayEndpoint)
+	}
+	if endpoint == "" {
+		return nil, errors.New("OpenShell cleanup enabled but gatewayEndpoint is missing")
+	}
+	clientTLSDir := strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLIENT_TLS_DIR"])
+	if clientTLSDir != "" && (!strings.HasPrefix(clientTLSDir, "/") || strings.ContainsAny(clientTLSDir, " \t\r\n\v\f\x00")) {
+		return nil, fmt.Errorf("invalid OCTOGEE_OPENSHELL_CLIENT_TLS_DIR %q", clientTLSDir)
+	}
+	cliBin := strings.TrimSpace(d.env["OCTOGEE_OPENSHELL_CLI_BIN"])
+	if cliBin == "" {
+		cliBin = "/usr/local/bin/openshell"
+	}
+	gw := strings.TrimSpace(cfg.Gateway)
+	if gw == "" {
+		gw = "openshell"
+	}
+	return &migration.CliOpenShellWorkspaceCleaner{
+		Binary:          cliBin,
+		Gateway:         gw,
+		GatewayEndpoint: endpoint,
+		ClientTLSDir:    clientTLSDir,
+	}, nil
+}
+
+// This message is recorded in operator-visible attempt history. Keep customer
+// identifiers out of it, even if the original error joins other causes.
+var errOpenShellCleanupScope = errors.New("OpenShell erasure blocked by inconsistent captured user, projects or agent IDs")
+
+// A captured agent list can corroborate the reserved slug and project scope,
+// never expand it or omit a workspace from the erasure post-check.
+func cleanupAgentIDs(c userCleanup) ([]string, error) {
+	if c.Slug == "" && len(c.Projects) != 0 {
+		return nil, errOpenShellCleanupScope
+	}
+	expected := migration.DeriveUserOpenShellAgentIDs(c.Slug, c.Projects)
+	// Only legacy snapshots without an agent list may rely on derivation alone.
+	if c.AgentIDs != nil {
+		captured := slices.Clone(c.AgentIDs)
+		slices.Sort(captured)
+		if !slices.Equal(slices.Compact(captured), expected) {
+			return nil, errOpenShellCleanupScope
+		}
+	}
+	return expected, nil
+}
+
+func (d *deploymentReconciler) purgeOpenShellWorkspaces(ctx context.Context, c userCleanup) error {
+	cleaner, err := d.openShellCleaner()
+	if err != nil {
+		return err
+	}
+	if cleaner == nil {
+		return nil
+	}
+	agentIDs, err := cleanupAgentIDs(c)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, agentID := range agentIDs {
+		ws, err := migration.ExpectedSharedOpenShellWorkspace(agentID)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if err := cleaner.PurgeWorkspace(ctx, ws); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (d *deploymentReconciler) verifyOpenShellWorkspacesAbsent(ctx context.Context, c userCleanup) error {
+	cleaner, err := d.openShellCleaner()
+	if err != nil {
+		return err
+	}
+	if cleaner == nil {
+		return nil
+	}
+	agentIDs, err := cleanupAgentIDs(c)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, agentID := range agentIDs {
+		ws, err := migration.ExpectedSharedOpenShellWorkspace(agentID)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		absent, err := cleaner.VerifyWorkspaceAbsent(ctx, ws)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !absent {
+			errs = append(errs, fmt.Errorf("OpenShell workspace %s remains after erasure", ws))
+		}
+	}
+	return errors.Join(errs...)
+}
 
 func (d *deploymentReconciler) cleanupChat() (*hosts.MattermostChatHost, error) {
 	if d.env["MM_URL"] == "" || d.env["MM_ADMIN_TOKEN"] == "" {
@@ -135,44 +269,57 @@ func (d *deploymentReconciler) eraseUserExternal(ctx context.Context, job platfo
 	}
 	chat, chatErr := d.cleanupChat()
 	if chatErr == nil {
-		spec := hosts.ChannelEraseSpec{TeamID: c.Team, OwnerUserID: c.Owner, UserIDs: slices.Clone(c.Agents)}
+		bots, _, e := d.projectBots(ctx, chat, c)
+		spec := hosts.ChannelEraseSpec{TeamID: c.Team, OwnerUserID: c.Owner, UserIDs: bots}
 		if c.Coach != "" {
 			spec.UserIDs = append(spec.UserIDs, c.Coach)
 		}
 		if c.Admin != "" {
 			spec.ChannelIDs = []string{c.Admin}
 		}
-		chatErr = chat.Erase(ctx, spec)
+		chatErr = errors.Join(e, chat.Erase(ctx, spec))
 	}
-	return errors.Join(gitErr, chatErr, d.cleanupStorage(ctx, c, false), d.cleanupCredentials(ctx, c, false))
+	return errors.Join(gitErr, chatErr, d.purgeOpenShellWorkspaces(ctx, c), d.cleanupStorage(ctx, c, false), d.cleanupCredentials(ctx, c, false))
 }
 
-func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platformstate.UserDeletionJob) error {
+// verifyUserExternal returns the project agents' chat accounts, by id, that
+// remain because they are not proven to belong to this account.
+func (d *deploymentReconciler) verifyUserExternal(ctx context.Context, job platformstate.UserDeletionJob) (map[string]string, error) {
 	c, err := d.externalCleanupScope(ctx, job)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if err := d.verifyOpenShellWorkspacesAbsent(ctx, c); err != nil {
+		return nil, err
 	}
 	if err := d.cleanupStorage(ctx, c, true); err != nil {
-		return err
+		return nil, err
 	}
 	if err := d.cleanupCredentials(ctx, c, true); err != nil {
-		return err
+		return nil, err
 	}
 	chat, err := d.cleanupChat()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	for _, id := range append(slices.Clone(c.Agents), c.Owner, c.Coach) {
+	for _, id := range []string{c.Owner, c.Coach} {
 		if id == "" {
 			continue
 		}
 		exists, err := chat.UserExists(ctx, id)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if exists {
-			return errors.New("Mattermost account remains after erasure")
+			return nil, errors.New("Mattermost account remains after erasure")
 		}
 	}
-	return nil
+	bots, doubt, err := d.projectBots(ctx, chat, c)
+	if err != nil {
+		return nil, err
+	}
+	if len(bots) > 0 {
+		return nil, errors.New("Mattermost project agent remains after erasure")
+	}
+	return doubt, nil
 }

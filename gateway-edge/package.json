@@ -1,66 +1,20 @@
 {
   "name": "@octogee/gateway-edge",
   "version": "1.0.0",
-  "description": "Octogee gateway-edge sidecar — locality-bound HTTP routes (ESM)",
+  "description": "Octogee gateway-edge sidecar — locality-bound HTTP routes",
   "private": true,
   "license": "MIT",
-  "type": "module",
   "files": [
     "dist",
     "agent-import-gitleaks.toml"
   ],
-  "exports": {
-    "./server": {
-      "types": "./dist/gateway-edge/src/index.d.ts",
-      "default": "./dist/gateway-edge/src/index.js"
-    }
-  },
   "scripts": {
-    "build": "tsc && tsc-alias -p tsconfig.json && npm run verify:no-alias-leakage",
-    "build:watch": "tsc --watch",
-    "start": "node dist/gateway-edge/src/main.js",
-    "dev": "OCTOGEE_ALLOW_LOCAL_ORIGINS=true tsx watch src/main.ts",
-    "test": "(cd go && go test -race -count=1 -timeout 60s ./...) && vitest run --exclude 'src/**/__tests__/**/*.emulator.spec.ts'",
-    "test:watch": "vitest --exclude 'src/**/__tests__/**/*.emulator.spec.ts'",
-    "test:coverage": "vitest run --coverage",
-    "typecheck": "(cd go && test -z \"$(gofmt -l .)\" && go vet ./...) && tsc --noEmit",
-    "verify:no-alias-leakage": "! grep -rq --include='*.js' '@shared' dist/ || (echo '❌ Found un-rewritten @shared/* alias in compiled JS. Fix: ensure tsc-alias is installed and the build script runs `tsc && tsc-alias -p tsconfig.json` (path alias rewriting must run after emit, or Node will fail at runtime with MODULE_NOT_FOUND).' && exit 1)"
+    "build": "cd go && CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o ../dist/octogee-gateway-edge ./cmd/gateway-edge",
+    "start": "./dist/octogee-gateway-edge",
+    "test": "cd go && go test -race -timeout 120s ./...",
+    "typecheck": "cd go && test -z \"$(gofmt -l .)\" && go vet ./..."
   },
   "engines": {
     "node": ">=24"
-  },
-  "dependencies": {
-    "@aws-sdk/client-sts": "^3.1185.0",
-    "@google-cloud/kms": "^6.4.0",
-    "@google-cloud/secret-manager": "^8.0.0",
-    "@google-cloud/storage": "^9.0.0",
-    "@octogee/core": "workspace:*",
-    "@octogee/shared": "workspace:*",
-    "@ricky0123/vad-web": "^0.0.31",
-    "busboy": "^1.6.0",
-    "express": "^5.3.0",
-    "express-rate-limit": "^8.7.5",
-    "google-auth-library": "^11.0.2",
-    "json5": "^2.2.3",
-    "jszip": "^3.10.2",
-    "onnxruntime-web": "^1.31.1",
-    "prom-client": "^15.1.3",
-    "resend": "^6.42.0",
-    "sharp": "^0.35.5",
-    "ws": "^8.23.1"
-  },
-  "devDependencies": {
-    "@octogee/core-testing": "workspace:*",
-    "@types/busboy": "^1.5.5",
-    "@types/express": "^5.0.6",
-    "@types/node": "^26.6.6",
-    "@types/supertest": "^7.2.1",
-    "@types/ws": "^8.18.1",
-    "@vitest/coverage-v8": "^5.1.0",
-    "supertest": "^7.3.2",
-    "tsc-alias": "^1.9.10",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2",
-    "vitest": "^5.1.2"
   }
 }

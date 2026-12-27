@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prestopflush"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
@@ -170,9 +172,13 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		if cfg.BuilderSlug != "" {
 			return []string{cfg.BuilderSlug}, nil
 		}
-		return nil, nil
+		return nil, errors.New("isolated gateway has no configured user")
 	}
-	sweeper := NewBrokerProfileSweeper(openclawDir, rpc, lookup, assignedSlugsForSweep, logFn)
+	var arriving func(string) bool
+	if !isolated {
+		arriving = rt.Arriving
+	}
+	sweeper := NewBrokerProfileSweeper(openclawDir, rpc, lookup, assignedSlugsForSweep, arriving, logFn)
 
 	gatewayPort := strings.TrimSpace(lookup("OPENCLAW_GATEWAY_PORT"))
 	if gatewayPort == "" {
@@ -208,7 +214,7 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		return nil
 	}
 
-	podUID := strings.TrimSpace(lookup("POD_UID"))
+	podUID := identity.CurrentPodUID(lookup)
 	readinessGate := surgeopenclaw.NewReadinessGate(openclawDir, podUID)
 	var processGate *surgeopenclaw.Gate
 	if isolated {
@@ -238,8 +244,15 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		}
 	}
 
+	var stateStore func() *runtimerestore.PostgresAnchor
+	if gwClass == "shared" {
+		report := &stateStoreReport{ops: runtimerestore.NodeAnchorOps{LookupEnv: lookup}, file: runtimerestore.LocalStateStorePath(runtimerestore.OpenClawStateRoot(lookup)), log: logFn}
+		go report.run(ctx, 30*time.Second)
+		stateStore = report.current
+	}
+
 	internalKey := lookup("OPENCLAW_GATEWAY_TOKEN")
-	subscriptions := &subscriptionWorker{ctx: ctx, dir: openclawDir, runner: subscriptionRunner}
+	subscriptions := newNativeSubscriptionManager(openclawDir, lookup, rpc, internalKey, logFn)
 	defer subscriptions.close()
 	if isolated {
 		profiles := newIsolatedProfileSync(openclawDir, cfg.GatewayID, rpc, broker, subscriptions)
@@ -261,6 +274,7 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		Migration:          migHTTP,
 		ProbeHealthz:       probeHealthz,
 		BrokerSettledFn:    getProfilesSettled,
+		StateStore:         stateStore,
 		Log:                logFn,
 	})
 
@@ -300,13 +314,14 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		publisher.PublishNow(ctx)
 		if isolated {
 			builderAutosave = StartProjectAutosave(ctx, func(callCtx context.Context) error {
-				return persistProjects(callCtx, cfg.BuilderSlug)
+				return PersistAssignedIsolatedUser(callCtx, cfg.BuilderSlug, rt, broker.Base.ProvisionedUserSlugs, persistProjects, logFn)
 			}, logFn, ephemeralHome, 30*time.Second)
 		}
 	}
 
 	var sharedAutosave *ProjectAutosaveLoop
 	if gwClass == "shared" {
+		go migHTTP.runDrainedChat(ctx)
 		sharedAutosave = StartProjectAutosave(ctx, func(callCtx context.Context) error {
 			PersistAssignedSharedUsers(callCtx, readinessGate, rt, broker.Base.ProvisionedUserSlugs, func(c context.Context, slug string) error {
 				return AutosaveSharedUserFiles(c, slug, lookup, nil)
@@ -336,7 +351,7 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 			blobInterval = time.Duration(ms) * time.Millisecond
 		}
 	}
-	stopBlobLoop := StartBlobSyncLoop(ctx, NewBrokeredBlobSyncAll(openclawDir, broker.Base, logFn), logFn, blobInterval)
+	stopBlobLoop := StartBlobSyncLoop(ctx, NewAssignedBrokeredBlobSyncAll(openclawDir, rt, broker.Base, logFn), logFn, blobInterval)
 
 	var stopUsage func()
 	if !isolated {
@@ -360,19 +375,7 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 	sweepWG.Add(1)
 	go func() {
 		defer sweepWG.Done()
-		ticker := time.NewTicker(BrokerProfileRetryInterval)
-		defer ticker.Stop()
-		for {
-			res := sweeper.retry(sweepCtx, isolated, whenReadyCh)
-			if !res.Skipped {
-				setProfilesSettled(res.Settled)
-			}
-			select {
-			case <-sweepCtx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
+		sweeper.run(sweepCtx, isolated, whenReadyCh, setProfilesSettled)
 	}()
 
 	select {

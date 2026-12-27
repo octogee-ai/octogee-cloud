@@ -8,28 +8,52 @@ REGISTRY_CREDENTIALS_FILE="${OCTOGEE_REGISTRY_CREDENTIALS_FILE:-/etc/octogee-reg
 GATEWAY_FIREWALL_BIN="${OCTO_GATEWAY_FIREWALL_BIN:-/usr/local/bin/octo-gateway-firewall}"
 HOME_DISK_BIN="${OCTO_HOME_DISK_BIN:-/usr/local/bin/octo-home-disk}"
 HOME_DEVICE="${OCTO_HOME_DEVICE:-/dev/disk/by-id/scsi-0Google_PersistentDisk_octogee-home}"
+AGENT_STOP_TIMEOUT_SECONDS="${OCTO_AGENT_STOP_TIMEOUT_SECONDS:-40}"
 
 meta() { curl -fsS --connect-timeout 2 --max-time 5 -H 'Metadata-Flavor: Google' "$META/$1"; }
 attr() { curl -fsS --connect-timeout 2 --max-time 5 -H 'Metadata-Flavor: Google' "$META/instance/attributes/$1" 2>/dev/null || true; }
+answered_attr() {
+  local out
+  out="$(curl -sS --connect-timeout 2 --max-time 5 -H 'Metadata-Flavor: Google' -w '\n%{http_code}' "$META/instance/attributes/$1" 2>/dev/null)" || return 1
+  case "${out##*$'\n'}" in
+    200) printf '%s' "${out%$'\n'*}" ;;
+    404) ;;
+    *) return 1 ;;
+  esac
+}
+check_binding() {
+  local key bound value
+  for key in gateway-image gateway-id octogee-api-url; do
+    case "$key" in
+      gateway-image) bound="$GATEWAY_IMAGE" ;;
+      gateway-id) bound="$GATEWAY_ID" ;;
+      octogee-api-url) bound="$OCTOGEE_API_URL" ;;
+    esac
+    value="$(answered_attr "$key")" || return 2
+    [ "$value" = "$bound" ] || return 1
+  done
+}
 meta_etag() {
   curl -fsS -D - -o /dev/null --connect-timeout 2 --max-time 5 -H 'Metadata-Flavor: Google' "$META/instance/attributes/?recursive=true" 2>/dev/null \
     | awk 'tolower($1)=="etag:" { gsub(/\r/, "", $2); print $2; exit }' || true
 }
 wait_for_metadata_change() {
   local etag="${1:-}"
+  local timeout_sec="${2:-30}"
   if [ -n "$etag" ]; then
-    curl -fsS --connect-timeout 2 --max-time 35 -H 'Metadata-Flavor: Google' "$META/instance/attributes/?recursive=true&wait_for_change=true&last_etag=${etag}&timeout_sec=30" >/dev/null 2>&1 && return 0
+    curl -fsS --connect-timeout 2 --max-time "$((timeout_sec + 5))" -H 'Metadata-Flavor: Google' "$META/instance/attributes/?recursive=true&wait_for_change=true&last_etag=${etag}&timeout_sec=${timeout_sec}" >/dev/null 2>&1 && return 0
   fi
   sleep "$ASSIGNMENT_POLL_SECONDS"
 }
 
 for _ in $(seq 1 60); do meta instance/id >/dev/null 2>&1 && break; sleep 2; done
 
-# The agent (root) may read the metadata server; the gateway runtime (uid 1000)
-# may not: the VM's identity reaches the runtime only as the token files the
-# agent writes, the same posture the pod has.
-iptables -C OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT 2>/dev/null \
-  || iptables -I OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT
+# The agent (root) may read the metadata server; the host-networked gateway
+# runtime (uid 1000) may not: the VM's identity reaches the runtime only as the
+# token files the agent writes, the same posture the pod has. Bridged containers
+# (including OpenShell sandboxes) are fenced in DOCKER-USER by octo-gateway-firewall.
+iptables -w -C OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT 2>/dev/null \
+  || iptables -w -I OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT
 
 CLUSTER_POD_CIDR="$(attr cluster-pod-cidr)"
 OCTO_CLUSTER_POD_CIDR="$CLUSTER_POD_CIDR" "$GATEWAY_FIREWALL_BIN"
@@ -112,9 +136,20 @@ if [ -x "$HOME_DISK_BIN" ] && { [ -e "$HOME_DEVICE" ] || [ "$waiting" -eq 1 ]; }
 fi
 ensure_state_dirs
 
+# A VM without OpenShell must still boot. Never let Docker create missing
+# credential paths, or give the agent the gateway's signing and server keys.
+openshell_mounts=()
+if [[ -d /var/lib/octogee/openshell/client && -d /var/lib/octogee/openshell/known_hosts ]]; then
+  openshell_mounts=(
+    --mount type=bind,src=/var/lib/octogee/openshell/client,dst=/run/octogee-openshell-client/openshell/gateways/openshell/mtls,readonly
+    --mount type=bind,src=/var/lib/octogee/openshell/known_hosts,dst=/run/octogee-openshell-client/openshell/known_hosts,readonly
+  )
+fi
+
 docker rm -f octo-gateway-agent >/dev/null 2>&1 || true
 docker run --rm --name octo-gateway-agent \
   --network host --user 0:0 \
+  "${openshell_mounts[@]}" \
   --entrypoint /bin/sh \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$STATE_ROOT:$STATE_ROOT" \
@@ -128,16 +163,32 @@ docker run --rm --name octo-gateway-agent \
   "$GATEWAY_IMAGE" -c 'if [ -x /usr/local/bin/octogee-vm-gateway-agent ]; then exec /usr/local/bin/octogee-vm-gateway-agent; fi; exec /octogee/scripts/node_modules/.bin/tsx /octogee/scripts/entrypoints/vm-gateway-agent.ts' &
 agent_pid=$!
 stop_agent() {
-  docker stop --time 20 octo-gateway-agent >/dev/null || true
+  local status=0
+  timeout -k 5 "$AGENT_STOP_TIMEOUT_SECONDS" docker stop --time 20 octo-gateway-agent >/dev/null || status=$?
+  if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+    echo "octo-gateway-agent: docker stop did not finish within ${AGENT_STOP_TIMEOUT_SECONDS}s; killing the agent client" >&2
+    kill -KILL "$agent_pid" 2>/dev/null || true
+  fi
   wait "$agent_pid" || true
 }
 trap stop_agent EXIT
 trap 'exit 0' TERM INT
+unreachable=0
 while kill -0 "$agent_pid" 2>/dev/null; do
-  sleep "$ASSIGNMENT_POLL_SECONDS"
-  if [[ "$(attr gateway-image)" != "$GATEWAY_IMAGE" || "$(attr gateway-id)" != "$GATEWAY_ID" || "$(attr octogee-api-url)" != "$OCTOGEE_API_URL" ]]; then
-    echo "octo-gateway-agent: bootstrap metadata changed; restarting the agent"
-    exit 0
-  fi
+  BOUND_ETAG="$(meta_etag)"
+  wait_for_metadata_change "$BOUND_ETAG" 5
+  binding=0
+  check_binding || binding=$?
+  case "$binding" in
+    1)
+      echo "octo-gateway-agent: bootstrap metadata changed; restarting the agent"
+      exit 0
+      ;;
+    2)
+      [ "$unreachable" -eq 1 ] || echo "octo-gateway-agent: metadata server unreachable; keeping the bound agent and retrying" >&2
+      unreachable=1
+      ;;
+    *) unreachable=0 ;;
+  esac
 done
 wait "$agent_pid"

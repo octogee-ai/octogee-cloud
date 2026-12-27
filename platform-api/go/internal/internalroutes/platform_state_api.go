@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -150,7 +149,9 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 
 	registerProductConnectors(mux, deps)
 	mux.HandleFunc("DELETE /users/{uid}/secrets/{secretId}", func(w http.ResponseWriter, r *http.Request) {
-		if err := deps.Store.DeleteUserSecret(r.Context(), r.PathValue("uid"), r.PathValue("secretId")); err != nil {
+		if err := deps.Store.DeleteUserSecret(r.Context(), r.PathValue("uid"), r.PathValue("secretId")); writeOwnerRefusal(w, err) {
+			return
+		} else if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "secret_delete_failed")
 			return
 		}
@@ -164,12 +165,50 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 
 func registerPlatformGatewayAndConfigRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 	mux.HandleFunc("GET /gateways/{gatewayId}", func(w http.ResponseWriter, r *http.Request) {
-		root, err := deps.Store.GetGatewayRoot(r.Context(), r.PathValue("gatewayId"))
-		if err != nil || root == nil {
+		ctx := r.Context()
+		gatewayID := r.PathValue("gatewayId")
+		uid := ""
+		if vals := r.URL.Query()["uid"]; len(vals) == 1 {
+			uid = strings.TrimSpace(vals[0])
+		}
+		root, err := deps.Store.GetGatewayRoot(ctx, gatewayID)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		fleetRegistry, err := deps.Store.GetFleetRegistry(ctx, gatewayID)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		var assignment *platformstate.GatewayAssignment
+		if uid != "" {
+			assignment, err = deps.Store.GetAssignment(ctx, gatewayID, uid)
+			if err != nil {
+				server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+				return
+			}
+		}
+		if root == nil && fleetRegistry == nil {
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
-		server.WriteJSON(w, http.StatusOK, root)
+		out := struct {
+			*platformstate.GatewayRoot
+			GatewayID     string                             `json:"gatewayId"`
+			Root          *platformstate.GatewayRoot         `json:"root"`
+			FleetRegistry *platformstate.FleetRegistryRecord `json:"fleetRegistry"`
+			Assignment    **platformstate.GatewayAssignment  `json:"assignment,omitempty"`
+		}{
+			GatewayRoot:   root,
+			GatewayID:     gatewayID,
+			Root:          root,
+			FleetRegistry: fleetRegistry,
+		}
+		if uid != "" {
+			out.Assignment = &assignment
+		}
+		server.WriteJSON(w, http.StatusOK, out)
 	})
 
 	mux.HandleFunc("POST /control-sessions", func(w http.ResponseWriter, r *http.Request) {
@@ -408,7 +447,9 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 			return
 		}
 		body["workspaceSlug"] = r.PathValue("slug")
-		if err := deps.Store.PutWorkspaceProject(r.Context(), body); err != nil {
+		if err := deps.Store.PutWorkspaceProject(r.Context(), body); writeOwnerRefusal(w, err) {
+			return
+		} else if err != nil {
 			server.WriteError(w, http.StatusConflict, "project_put_failed")
 			return
 		}
@@ -418,7 +459,11 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 
 	mux.HandleFunc("GET /workspaces/{slug}/projects/{pid}", func(w http.ResponseWriter, r *http.Request) {
 		proj, err := deps.Store.GetWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"))
-		if err != nil || proj == nil {
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		if proj == nil {
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
@@ -436,7 +481,9 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
-		if err := deps.Store.PatchWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"), body, proj.Revision); err != nil {
+		if err := deps.Store.PatchWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"), body, proj.Revision); writeOwnerRefusal(w, err) {
+			return
+		} else if err != nil {
 			server.WriteError(w, http.StatusConflict, "project_patch_conflict")
 			return
 		}
@@ -470,13 +517,7 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 		writeProjectMembers(w, r, deps)
 	})
 
-	mux.HandleFunc("DELETE /workspaces/{slug}/projects/{pid}/members/{uid}", func(w http.ResponseWriter, r *http.Request) {
-		if err := deps.Store.DeleteProjectMember(r.Context(), r.PathValue("slug"), r.PathValue("pid"), r.PathValue("uid")); err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "project_member_delete_failed")
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
+	mux.HandleFunc("DELETE /workspaces/{slug}/projects/{pid}/members/{uid}", func(w http.ResponseWriter, r *http.Request) { removeProductProjectMember(w, r, deps) })
 
 	for _, action := range []string{"archive", "restore"} {
 		mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/"+action, func(w http.ResponseWriter, r *http.Request) { archiveProductProject(w, r, deps, action == "archive") })
@@ -487,50 +528,15 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/github-export", func(w http.ResponseWriter, r *http.Request) {
 		publishGithubExport(w, r, deps)
 	})
+	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/github-sync", func(w http.ResponseWriter, r *http.Request) {
+		syncGithubProject(w, r, deps)
+	})
 }
 
 func registerPlatformHostAndLedgerRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 	registerProductHostRoutes(mux, deps)
-	for _, col := range []string{"teams", "users", "bots", "channels", "commands"} {
-		collection := col
-		mux.HandleFunc("POST /mattermost/"+collection+"/ensure", func(w http.ResponseWriter, r *http.Request) {
-			if deps.ChatHost == nil {
-				server.WriteError(w, http.StatusServiceUnavailable, "mattermost_unavailable")
-				return
-			}
-			body, err := server.ReadJSONMap(r)
-			if err != nil {
-				server.WriteError(w, http.StatusBadRequest, "invalid_request")
-				return
-			}
-			switch collection {
-			case "teams":
-				name, _ := body["name"].(string)
-				display, _ := body["displayName"].(string)
-				typ, _ := body["type"].(string)
-				out, err := deps.ChatHost.EnsureTeam(r.Context(), hosts.ChannelTeamSpec{Name: name, DisplayName: display, InviteOnly: typ != "O"})
-				if err != nil {
-					server.WriteError(w, http.StatusBadGateway, "mattermost_failed")
-					return
-				}
-				server.WriteJSON(w, http.StatusOK, out)
-			case "channels":
-				teamID, _ := body["teamId"].(string)
-				name, _ := body["name"].(string)
-				display, _ := body["displayName"].(string)
-				typ, _ := body["type"].(string)
-				out, err := deps.ChatHost.EnsureChannel(r.Context(), hosts.ChannelSpec{TeamID: teamID, Name: name, DisplayName: display, Private: typ == "P"})
-				if err != nil {
-					server.WriteError(w, http.StatusBadGateway, "mattermost_failed")
-					return
-				}
-				server.WriteJSON(w, http.StatusOK, out)
-			default:
-				server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-			}
-		})
-	}
-
+	registerRepositoryWebhook(mux, deps)
+	registerMattermostEnsure(mux, deps)
 	mux.HandleFunc("POST /conversations/authorize", func(w http.ResponseWriter, r *http.Request) { authorizeConversation(w, r, deps) })
 	registerProductLedger(mux, deps)
 }

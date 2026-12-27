@@ -43,27 +43,45 @@ export interface HeldReturnDatabaseBarrier {
 type Action = "inspect" | "hold" | "verify" | "drain-idle" | "restore";
 
 const writersSql = `
-WITH schemas AS MATERIALIZED (SELECT oid,nspowner,nspacl FROM pg_namespace WHERE nspowner=$1 AND ($3::text[] IS NULL OR nspname=ANY($3))),
+WITH RECURSIVE schemas AS MATERIALIZED (
+  SELECT oid, nspowner, nspacl FROM pg_namespace
+  WHERE nspowner = $1 AND ($3::text[] IS NULL OR nspname = ANY($3))
+),
 relations AS MATERIALIZED (
-  SELECT c.oid,c.relowner,c.relacl FROM pg_class c JOIN schemas n ON c.relnamespace=n.oid
+  SELECT c.oid, c.relowner, c.relacl FROM pg_class c JOIN schemas n ON c.relnamespace = n.oid
   WHERE c.relkind IN ('r','p','S','v','m','f')
-), grants AS (
+),
+grants AS MATERIALIZED (
   SELECT nspowner AS grantee FROM schemas
-  UNION SELECT x.grantee FROM schemas n CROSS JOIN LATERAL aclexplode(n.nspacl) x WHERE x.privilege_type='CREATE'
+  UNION SELECT x.grantee FROM schemas n CROSS JOIN LATERAL aclexplode(n.nspacl) x
+    WHERE n.nspacl IS NOT NULL AND x.privilege_type = 'CREATE'
   UNION SELECT relowner FROM relations
   UNION SELECT x.grantee FROM relations c CROSS JOIN LATERAL aclexplode(c.relacl) x
-    WHERE x.privilege_type IN ('INSERT','UPDATE','DELETE','TRUNCATE','TRIGGER','USAGE','MAINTAIN')
-  UNION SELECT x.grantee FROM pg_attribute a JOIN relations c ON a.attrelid=c.oid CROSS JOIN LATERAL aclexplode(a.attacl) x
-    WHERE x.privilege_type IN ('INSERT','UPDATE')
-  UNION SELECT x.grantee FROM pg_proc p JOIN schemas n ON p.pronamespace=n.oid
-    CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) x
-    WHERE p.prosecdef AND x.privilege_type='EXECUTE'
-  UNION SELECT oid FROM pg_roles WHERE rolsuper OR rolcreaterole OR rolname='pg_write_all_data'
+    WHERE c.relacl IS NOT NULL AND x.privilege_type IN ('INSERT','UPDATE','DELETE','TRUNCATE','TRIGGER','USAGE','MAINTAIN')
+  UNION SELECT x.grantee FROM pg_attribute a JOIN relations c ON a.attrelid = c.oid CROSS JOIN LATERAL aclexplode(a.attacl) x
+    WHERE a.attacl IS NOT NULL AND x.privilege_type IN ('INSERT','UPDATE')
+  UNION SELECT x.grantee FROM pg_proc p JOIN schemas n ON p.pronamespace = n.oid
+    CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) x
+    WHERE p.prosecdef AND x.privilege_type = 'EXECUTE'
+  UNION SELECT oid FROM pg_roles WHERE rolsuper OR rolcreaterole OR rolname = 'pg_write_all_data'
+),
+writer_roles(oid, can_usage, can_set) AS (
+  SELECT grantee, true, true FROM grants WHERE grantee <> 0
+  UNION
+  SELECT m.member, w.can_usage AND m.inherit_option, w.can_set AND m.set_option
+  FROM pg_auth_members m
+  JOIN writer_roles w ON w.oid = m.roleid
+  WHERE (w.can_usage AND m.inherit_option) OR (w.can_set AND m.set_option)
+),
+effective_writers AS (
+  SELECT oid FROM writer_roles
+  UNION
+  SELECT oid FROM pg_roles WHERE EXISTS (SELECT 1 FROM grants WHERE grantee = 0)
 )
-SELECT r.oid::text AS oid,r.rolname AS name,r.rolsuper OR r.rolcreaterole AS administrator
-FROM pg_roles r WHERE r.rolcanlogin AND NOT(r.oid=ANY($2::oid[])) AND EXISTS (
-  SELECT FROM grants g WHERE CASE WHEN g.grantee=0 THEN true ELSE
-    r.oid=g.grantee OR pg_has_role(r.oid,g.grantee,'SET') OR pg_has_role(r.oid,g.grantee,'USAGE') END)
+SELECT r.oid::text AS oid, r.rolname AS name, r.rolsuper OR r.rolcreaterole AS administrator
+FROM effective_writers e
+JOIN pg_roles r ON r.oid = e.oid
+WHERE r.rolcanlogin AND NOT (r.oid = ANY($2::oid[]))
 ORDER BY r.oid`;
 
 async function assertWriters(

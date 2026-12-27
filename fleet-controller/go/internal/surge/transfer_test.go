@@ -68,7 +68,7 @@ func TestTransferMaintainsForwardCustody(t *testing.T) {
 
 func TestCrossGatewayTransfer(t *testing.T) {
 	priv, _ := testKeyPair(t)
-	for _, fail := range []string{"", "prepare", "stores", "finish", "lost", "rejected"} {
+	for _, fail := range []string{"", "prepare", "stores", "finish", "lost", "rejected", "finished"} {
 		var phases []string
 		in := SurgeUserTransferReq{GatewayID: "dest", Slug: "alice", MigrationID: "mig-op", SourcePod: SurgePod{UID: "one", PodIP: "10.0.0.1"}, TargetPod: SurgePod{UID: "two", PodIP: "10.0.0.2"}}
 		client := SurgeRuntimeClient{PrivateKey: priv, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -96,6 +96,8 @@ func TestCrossGatewayTransfer(t *testing.T) {
 			}
 			if phase == "abort-rsync-import" {
 				w.WriteString(`{"migrationId":"mig-op","slug":"alice","imported":false}`)
+			} else if fail == "finished" {
+				w.WriteString(`{"migrationId":"mig-op","slug":"alice","imported":true,"finished":true}`)
 			} else if fail == "rejected" && phase == "finish-rsync-import" {
 				w.WriteHeader(http.StatusConflict)
 				w.WriteString(`{"error":"busy"}`)
@@ -121,7 +123,7 @@ func TestCrossGatewayTransfer(t *testing.T) {
 		})
 		expected := []string{"prepare-rsync-import", "push-rsync-state", "stores", "finish-rsync-import"}
 		switch fail {
-		case "prepare", "lost":
+		case "prepare", "lost", "finished":
 			expected = expected[:1]
 		case "stores":
 			expected = append(expected[:3], "abort-rsync-import")
@@ -134,7 +136,7 @@ func TestCrossGatewayTransfer(t *testing.T) {
 		case "finish":
 			expected = append(expected, "abort-rsync-import")
 		}
-		if (err == nil) != (fail == "") || !slices.Equal(phases, expected) {
+		if (err == nil) != (fail == "" || fail == "finished") || !slices.Equal(phases, expected) {
 			t.Fatalf("%s: %v %v", fail, phases, err)
 		}
 	}
@@ -228,4 +230,150 @@ func TestResumePendingBuilderHandoff(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestOperatorRebindSignedOnlyToTarget(t *testing.T) {
+	key, _ := testKeyPair(t)
+	in := SurgeUserTransferReq{GatewayID: "dest", Slug: "alice", MigrationID: "mig-move", SourcePod: SurgePod{UID: "one", PodIP: "10.0.0.1"}, TargetPod: SurgePod{UID: "two", PodIP: "10.0.0.2"}}
+	attempt := TransferAttempt{
+		SourceGatewayID: "shared-a", PreserveSource: true,
+		OperatorRebind: &OperatorRebind{UID: "u1", LeaseID: "operator-lease", SourceGatewayID: "shared-a", TargetPodUID: "two", SourceEpoch: 9, ClaimStartedAt: 123},
+		Claim:          platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "attempt", LeaseOwner: "control"},
+		PrepareStores:  func(context.Context) error { return nil },
+		BuilderAck:     func(map[string]any) error { return nil },
+	}
+	var proofs []string
+	c := SurgeRuntimeClient{PrivateKey: key, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var body map[string]any
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if raw, present := body["operatorRebind"]; present {
+			proof, ok := raw.(map[string]any)
+			if !ok || req.URL.Path != "/finish-rsync-import/dest" || body["preserveSource"] != true ||
+				len(proof) != 6 || proof["uid"] != "u1" || proof["leaseId"] != "operator-lease" ||
+				proof["targetPodUid"] != "two" || proof["sourceGatewayId"] != "shared-a" || proof["sourceEpoch"] != float64(9) || proof["claimStartedAt"] != float64(123) {
+				t.Fatal("misdirected or malformed rebind proof")
+			}
+			proofs = append(proofs, body["mode"].(string))
+		}
+		w := httptest.NewRecorder()
+		w.WriteString(`{"migrationId":"mig-move","slug":"alice","imported":true,"certificatePem":"fixture","port":4321,"builderHandoff":{"transferAttemptId":"attempt"}}`)
+		return w.Result(), nil
+	})}
+	for _, mode := range []string{"keys", "pre", "final"} {
+		if err := c.TransferAcross(t.Context(), in, mode, attempt, func(context.Context) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(proofs, []string{"pre", "final"}) {
+		t.Fatalf("unexpected proof delivery: %v", proofs)
+	}
+}
+
+func TestHeldBuilderFinalTransferOmitsPreserveSourceAndLoadStrategy(t *testing.T) {
+	priv, _ := testKeyPair(t)
+	in := SurgeUserTransferReq{
+		GatewayID: "dest", Slug: "alice", MigrationID: "mig-builder-activate-dest-g26",
+		SourcePod: SurgePod{UID: "one", PodIP: "10.0.0.1"},
+		TargetPod: SurgePod{UID: "two", PodIP: "10.0.0.2"},
+	}
+	baseClaim := platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "attempt-held", LeaseOwner: "control"}
+
+	// Invalid TargetHeld combinations must be rejected at TransferAcross validation.
+	noopClient := SurgeRuntimeClient{PrivateKey: priv}
+	for _, bad := range []struct {
+		name    string
+		mode    string
+		attempt TransferAttempt
+	}{
+		{
+			name:    "pre mode cannot set TargetHeld",
+			mode:    "pre",
+			attempt: TransferAttempt{SourceGatewayID: "shared-a", PreserveSource: true, TargetHeld: true, Claim: baseClaim},
+		},
+		{
+			name:    "TargetHeld requires PreserveSource builder authority",
+			mode:    "final",
+			attempt: TransferAttempt{SourceGatewayID: "shared-a", PreserveSource: false, TargetHeld: true, Claim: baseClaim, PrepareStores: func(context.Context) error { return nil }},
+		},
+		{
+			name: "TargetHeld cannot combine with OperatorRebind",
+			mode: "final",
+			attempt: TransferAttempt{
+				SourceGatewayID: "shared-a", PreserveSource: true, TargetHeld: true,
+				OperatorRebind: &OperatorRebind{UID: "u1", LeaseID: "operator-1", SourceGatewayID: "shared-a", TargetPodUID: "two", SourceEpoch: 1, ClaimStartedAt: 10},
+				Claim:          baseClaim,
+				PrepareStores:  func(context.Context) error { return nil },
+			},
+		},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			if err := noopClient.TransferAcross(t.Context(), in, bad.mode, bad.attempt, func(context.Context) error { return nil }); err == nil {
+				t.Fatalf("expected invalid cross-gateway transfer claim error for %s", bad.name)
+			}
+		})
+	}
+
+	// Held final Builder transfer omits preserveSource and loadStrategy, sends acknowledgeBuilderHandoff=true,
+	// preserves lost-ACK readBuilderHandoffOnly recovery, and delivers BuilderAck.
+	synctest.Test(t, func(t *testing.T) {
+		var finishes, reads, acks int
+		client := SurgeRuntimeClient{PrivateKey: priv, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body := map[string]any{}
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			ok := `{"migrationId":"mig-builder-activate-dest-g26","slug":"alice","imported":true,"certificatePem":"fixture","port":4321}`
+			switch body["rpcPhase"] {
+			case "prepare-rsync-import", "push-rsync-state":
+				w.WriteString(ok)
+			case "finish-rsync-import":
+				if _, hasPreserve := body["preserveSource"]; hasPreserve {
+					t.Fatalf("expected held final finish-rsync-import to omit preserveSource, got %v", body)
+				}
+				if _, hasLoad := body["loadStrategy"]; hasLoad {
+					t.Fatalf("expected held final finish-rsync-import to omit loadStrategy, got %v", body)
+				}
+				if _, hasRebind := body["operatorRebind"]; hasRebind {
+					t.Fatalf("expected held final finish-rsync-import to omit operatorRebind, got %v", body)
+				}
+				if body["acknowledgeBuilderHandoff"] != true || body["transferAttemptId"] != "attempt-held" {
+					t.Fatalf("expected acknowledgeBuilderHandoff=true and transferAttemptId, got %v", body)
+				}
+				if body["readBuilderHandoffOnly"] == true {
+					reads++
+					w.WriteString(`{"migrationId":"mig-builder-activate-dest-g26","slug":"alice","imported":true,"builderHandoff":{"transferAttemptId":"attempt-held"}}`)
+					return w.Result(), nil
+				}
+				finishes++
+				w.WriteHeader(http.StatusConflict)
+				w.WriteString(`{"error":"builder handoff pending"}`)
+			default:
+				t.Fatalf("unexpected RPC phase %v", body["rpcPhase"])
+			}
+			return w.Result(), nil
+		})}
+		attempt := TransferAttempt{
+			SourceGatewayID: "shared-a",
+			PreserveSource:  true,
+			TargetHeld:      true,
+			Claim:           baseClaim,
+			PrepareStores:   func(context.Context) error { return nil },
+			BuilderAck: func(ack map[string]any) error {
+				if ack["transferAttemptId"] != "attempt-held" {
+					t.Fatalf("unexpected builderHandoff ACK: %v", ack)
+				}
+				acks++
+				return nil
+			},
+		}
+		if err := client.TransferAcross(t.Context(), in, "final", attempt, func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("expected held final Builder transfer to succeed, got %v", err)
+		}
+		if finishes != 1 || reads != 1 || acks != 1 {
+			t.Fatalf("expected finishes=1 reads=1 acks=1, got %d %d %d", finishes, reads, acks)
+		}
+	})
 }

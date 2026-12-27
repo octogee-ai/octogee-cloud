@@ -20,6 +20,12 @@
       "maxLength": 64,
       "description": "Disposable revision instance id ({gatewayId}-r{n}). Every per-instance resource NAME (Deployment, Services, PDB, NetworkPolicies) and the gateway-instance selector derive from it. Empty defaults to gatewayId (legacy single-revision render)."
     },
+    "controlPlaneNamespace": {
+      "type": "string",
+      "pattern": "^(?:|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$",
+      "maxLength": 63,
+      "description": "Control-plane Kubernetes namespace hosting octogee-api, llm-broker, mattermost, gitea, gateway-router, mattermost-callback-router, and glm-controller. Empty defaults to .Release.Namespace."
+    },
     "imageTag": {
       "type": "string",
       "minLength": 1
@@ -61,6 +67,14 @@
     "runtimeClassName": {
       "type": "string",
       "description": "Sandbox RuntimeClass for the gateway pod; empty uses the node's default runtime."
+    },
+    "sleepEnabled": {
+      "type": "boolean",
+      "description": "Opt-in pod snapshot sleep label for cluster gateway pods (ignored on gce-vm renders)."
+    },
+    "podSnapshotName": {
+      "type": "string",
+      "description": "Optional GKE PodSnapshot name to restore from via podsnapshot.gke.io/ps-name annotation on cluster gateway pods (ignored on gce-vm renders)."
     },
     "sizingTier": {
       "type": "string",
@@ -217,6 +231,111 @@
     "networkPolicy": {
       "type": "object",
       "additionalProperties": true
+    },
+    "turnCapability": {
+      "type": "object",
+      "description": "Ed25519 per-turn capability token signing key mounted ONLY in gateway-edge.",
+      "properties": {
+        "secretName": { "type": "string" },
+        "optional": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "openshell": {
+      "type": "object",
+      "description": "Opt-in NVIDIA OpenShell workspace staging for Shared Barn gateways. Exec stays denied (default disabled).",
+      "properties": {
+        "shared": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "gatewayEndpoint": { "type": "string" },
+            "mountClientTLS": { "type": "boolean" },
+            "image": { "type": "string" },
+            "policyPath": { "type": "string" },
+            "command": { "type": "string" },
+            "gateway": { "type": "string" },
+            "imageAllowlist": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "agentImages": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "timeoutSeconds": { "type": ["integer", "string", "null"] },
+            "remoteWorkspaceDir": { "type": "string" },
+            "remoteAgentWorkspaceDir": { "type": "string" },
+            "policy": {
+              "type": "object",
+              "properties": {
+                "readOnlyPaths": {
+                  "type": "array",
+                  "items": { "type": "string" }
+                },
+                "networkPolicies": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["key", "host", "port", "binaries"],
+                    "properties": {
+                      "key": { "type": "string" },
+                      "name": { "type": "string" },
+                      "host": { "type": "string" },
+                      "port": { "type": ["integer", "string"] },
+                      "protocol": { "type": "string" },
+                      "access": { "type": "string" },
+                      "allowedIps": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                      },
+                      "rules": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "required": ["method", "path"],
+                          "properties": {
+                            "method": { "type": "string" },
+                            "path": { "type": "string" }
+                          },
+                          "additionalProperties": false
+                        }
+                      },
+                      "binaries": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": false
+            },
+            "networkPolicy": {
+              "type": "object",
+              "properties": {
+                "port": { "type": ["integer", "string"] },
+                "egressCidrs": {
+                  "type": "array",
+                  "items": { "type": "string" }
+                },
+                "egressNamespaceSelector": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                },
+                "egressPodSelector": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

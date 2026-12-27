@@ -83,6 +83,7 @@ func RequireAuthenticatedUser(verifier TokenVerifier, next http.Handler) http.Ha
 			server.WriteError(w, http.StatusUnauthorized, "unauthorized", "Invalid authentication token")
 			return
 		}
+		markAuthenticated(r.Context())
 		ctx := WithAuthUser(r.Context(), user)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})

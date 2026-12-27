@@ -124,8 +124,6 @@ func AssertSystemConfigGitignore(contents string) error {
 	return nil
 }
 
-type ReadCommitBlobFn func(repoDir, commit, filename string) ([]byte, bool)
-
 func DefaultReadSystemConfigCommitBlob(repoDir, commit, filename string) ([]byte, bool) {
 	if commit != "HEAD" && !gitSHARe.MatchString(commit) {
 		return nil, false

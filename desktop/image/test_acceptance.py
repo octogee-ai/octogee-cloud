@@ -96,16 +96,41 @@ elif name == 'ssh':
         if case == 'zram-missing': print('', '[lzo-rle]', 60, sep='\n')
         elif case == 'zram-untuned': print('/dev/zram0', 'lzo-rle lz4 [zstd]', 60, sep='\n')
         else: print('/swap/swapfile', '/dev/zram0', 'lzo-rle lzo lz4 lz4hc [zstd] deflate 842', 150, sep='\n')
+    elif 'openshell-smoke' in command:
+        if case == 'openshell-supervisor-failed':
+            print('sandbox could not start', file=sys.stderr)
+            sys.exit(1)
+    elif 'octo-openshell-gateway check' in command:
+        if case == 'openshell-unready': sys.exit(1)
     elif 'systemctl is-active' in command:
         states = ['active', 'failed' if case == 'inactive-unit' else 'active', 'active', 'active']
         if 'octo-gateway-agent.service' in command:
-            states.append('failed' if case == 'inactive-agent' else 'active')
+            marker = pathlib.Path(os.environ['ACCEPTANCE_MARKER'] + '.agent')
+            if case == 'openshell-starting' and not marker.exists():
+                marker.touch()
+                states.append('inactive')
+            else:
+                states.append('failed' if case in ('inactive-agent', 'openshell-agent-failed') else 'active')
         print(' '.join(states))
     elif 'systemctl show octo-home-disk.service' in command:
         if case == 'home-disk-unmounted': print('exit-code')
         else: print('success\n/dev/sdb\n/dev/sdb[/desktop-home]')
     elif 'systemctl show octo-grow-root.service' in command: print('exit-code' if case == 'grow-root-failed' else 'success')
     elif 'crypto_LUKS' in command: print(0 if case == 'root-unencrypted' else 1, (40 if case == 'root-not-grown' else 48) * 1024 ** 3 - 4096, sep='\n')
+    elif '/sys/kernel/security/lsm' in command: print('missing' if case == 'landlock-missing' else 'active')
+    elif 'DOCKER-USER' in command: print('missing' if case == 'docker-user-missing' else 'active')
+    elif '/usr/local/bin/openshell' in command:
+        if case == 'openshell-broken':
+            print('openshell: exec format error', file=sys.stderr)
+            sys.exit(1)
+        elif case == 'openshell-empty':
+            pass
+        elif case in ('openshell-unready', 'openshell-ready', 'openshell-starting', 'openshell-agent-failed', 'openshell-supervisor-failed'):
+            print('openshell 0.1.12')
+        elif case == 'openshell-installed':
+            print('openshell 0.1.11')
+        else:
+            print('not-installed')
     elif 'systemctl show' in command: print(1 if case == 'desktop-restarted' else 0)
     elif '/health' in command: print(json.dumps({'clients': ['chrome-127.0.0.1__desk-Default']}))
     elif '/windows' in command: print(json.dumps([{'class': 'chrome-127.0.0.1__desk-Default', 'title': 'Desk'}]))
@@ -129,6 +154,7 @@ class ImageAcceptanceTests(unittest.TestCase):
             result = subprocess.run(
                 ['bash', str(Path(__file__).with_name('test.sh')), '--project', 'fixture', *(['--smoke'] if smoke else ['--stop-start']), '--zone', 'us-central1-a', '--fallback-zones', 'us-central1-b,us-central1-c'],
                 env={**os.environ, 'PATH': f'{root}:{os.environ["PATH"]}',
+                     'OCTOGEE_INSTALL_OPENSHELL': '1' if case in ('openshell-missing', 'openshell-ready', 'openshell-unready', 'openshell-starting', 'openshell-agent-failed', 'openshell-supervisor-failed') else '0',
                      'ACCEPTANCE_CASE': case, 'OCTOGEE_IMAGE_RUN_ID': '123-1' if ci else 'manual', 'ACCEPTANCE_MARKER': str(root / 'marker'),
                      'ACCEPTANCE_EXPECTED_ZONE': expected_zone, 'OCTOGEE_DESKTOP_REGISTRY': REGISTRY,
                      'OCTOGEE_DESKTOP_EDGE_IMAGE': f'{image_registry}/gateway-edge@sha256:' + 'b' * 64, 'OCTOGEE_DESKTOP_GATEWAY_IMAGE': f'{image_registry}/octogee-gateway-builder@sha256:' + 'a' * 64},
@@ -291,6 +317,45 @@ class ImageAcceptanceTests(unittest.TestCase):
                 result = self.run_acceptance(case)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('gateway image preload', result.stderr)
+
+    def test_missing_landlock_or_docker_user_metadata_deny_fails_acceptance(self):
+        for case, expected in (
+            ('landlock-missing', 'Landlock LSM is not active'),
+            ('docker-user-missing', 'DOCKER-USER metadata deny rule'),
+        ):
+            with self.subTest(case=case):
+                result = self.run_acceptance(case, smoke=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(expected, result.stderr)
+
+    def test_workspace_health_alone_does_not_pass_smoke(self):
+        result = self.run_acceptance('openshell-supervisor-failed', smoke=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('sandbox could not start', result.stderr)
+
+    def test_openshell_waits_for_ordered_registration_agent(self):
+        result = self.run_acceptance('openshell-starting', smoke=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self.run_acceptance('openshell-agent-failed', smoke=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('required units are not active', result.stderr)
+
+    def test_openshell_opt_in_requires_pinned_service_and_workspace(self):
+        for case in ('openshell-missing', 'openshell-unready', 'openshell-ready'):
+            with self.subTest(case=case):
+                result = self.run_acceptance(case, smoke=True)
+                self.assertEqual(result.returncode == 0, case == 'openshell-ready', result.stdout + result.stderr)
+
+    def test_openshell_version_is_reported_when_installed_and_broken_binary_fails(self):
+        result = self.run_acceptance('openshell-installed')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('| Landlock LSM | active |', result.stdout)
+        self.assertIn('| DOCKER-USER metadata deny | active |', result.stdout)
+        self.assertIn('| OpenShell CLI | openshell 0.1.11 |', result.stdout)
+        for case in ('openshell-broken', 'openshell-empty'):
+            with self.subTest(case=case):
+                failed = self.run_acceptance(case, smoke=True)
+                self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
 
 
 if __name__ == '__main__':

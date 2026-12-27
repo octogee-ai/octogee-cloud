@@ -81,7 +81,7 @@ func (q recoveredReset) apply(ctx context.Context, tx *platformstate.Store, now 
 	if err != nil {
 		return nil, err
 	}
-	if u == nil || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil {
+	if u == nil || u.Fences.RestoreFence != nil {
 		return nil, sharedRefusal("fleet-state-changed", "user unavailable or restore or transfer unresolved")
 	}
 	prior, err := tx.Journal.GetOperation(ctx, q.previous)

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type pipeListener struct {
@@ -185,6 +186,10 @@ func TestFleetBrokerClientMethodsAndDenials(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
+				if body["completedTargetMigrationId"] == "mig-builder-activate-gw-alice-g1" && body["durableRebuildHeld"] == true {
+					_, _ = w.Write([]byte(`{"identity":{"gatewayId":"gw-alice","state":"claimed","ownerUid":"uid-alice","builderSlug":"alice","leaseId":"l1","generation":2,"bootMode":"prelaunch","retiredTargetMigrationId":"mig-builder-activate-gw-alice-g1"}}`))
+					return
+				}
 				_, _ = w.Write([]byte(`{"identity":{"gatewayId":"gw-alice","state":"claimed","ownerUid":"uid-alice","builderSlug":"alice","leaseId":"l1","generation":2,"bootMode":"prelaunch"}}`))
 			case "/internal/fleet/assignment-roster":
 				w.Header().Set("Content-Type", "application/json")
@@ -229,6 +234,14 @@ func TestFleetBrokerClientMethodsAndDenials(t *testing.T) {
 		t.Fatalf("BuilderIdentity = %+v, %v", id, err)
 	}
 
+	const oldTarget = "mig-builder-activate-gw-alice-g1"
+	if id.RetiredTargetMigrationID != "" {
+		t.Fatal("unexpected unrequested proof")
+	}
+	proof, err := client.BuilderIdentity(context.Background(), BuilderIdentityOptions{NativeBoot: true, DurableRebuildHeld: true, CompletedTargetMigrationID: oldTarget})
+	if err != nil || proof.RetiredTargetMigrationID != oldTarget {
+		t.Fatalf("retired target proof = %+v, %v", proof, err)
+	}
 	roster, err := client.AssignmentRoster(context.Background())
 	if err != nil || len(roster) != 1 || roster[0].UID != "uid-alice" || roster[0].State != "serving" || roster[0].Epoch != 0 {
 		t.Fatalf("AssignmentRoster = %+v, %v", roster, err)
@@ -390,6 +403,11 @@ func TestFleetBrokerWave4Methods(t *testing.T) {
 			case "/internal/fleet/blob/upload-url":
 				_, _ = w.Write([]byte(`{"url":"https://signed.test/ul","method":"PUT","gcsPath":"customers/alice/a.bin","expiresAt":"later"}`))
 			case "/internal/fleet/blob/manifest/write-url":
+				if body["size"] != float64(42) {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":"invalid_size"}`))
+					return
+				}
 				_, _ = w.Write([]byte(`{"url":"https://signed.test/mw","method":"PUT","gcsPath":"customers/alice/.files/manifest.json","expiresAt":"later"}`))
 			case "/internal/fleet/git-key/release":
 				if body["slug"] == "missing" {
@@ -468,7 +486,7 @@ func TestFleetBrokerWave4Methods(t *testing.T) {
 	if ul, err := client.BlobUploadURL(ctx, "alice", "a.bin", "application/octet-stream", 5); err != nil || ul.URL != "https://signed.test/ul" {
 		t.Fatalf("BlobUploadURL = %+v, %v", ul, err)
 	}
-	if mw, err := client.WorkspaceManifestWriteURL(ctx, "alice", "0"); err != nil || mw.URL != "https://signed.test/mw" {
+	if mw, err := client.WorkspaceManifestWriteURL(ctx, "alice", "0", 42); err != nil || mw.URL != "https://signed.test/mw" {
 		t.Fatalf("WorkspaceManifestWriteURL = %+v, %v", mw, err)
 	}
 	if rel, err := client.ReleaseGitKey(ctx, "alice", "ssh-ed25519 AAA"); err != nil || rel != "released" {
@@ -483,5 +501,53 @@ func TestFleetBrokerWave4Methods(t *testing.T) {
 	}
 	if err := client.SignalSubscriptionNeedsReauth(ctx, "gw-alice", "octogee-alice-coach", "anthropic", 12345); err != nil {
 		t.Fatalf("SignalSubscriptionNeedsReauth: %v", err)
+	}
+}
+
+func TestDefaultHTTPClientAllowsSlowHeadersWithinCallerTimeout(t *testing.T) {
+	if defaultHTTPClient.Timeout != 0 {
+		t.Fatalf("defaultHTTPClient.Timeout = %v, want 0 so caller context controls long RPCs", defaultHTTPClient.Timeout)
+	}
+	transport, ok := defaultHTTPClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("defaultHTTPClient.Transport = %T, want *http.Transport", defaultHTTPClient.Transport)
+	}
+	if transport.ResponseHeaderTimeout != 0 {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 0 so multi-minute RPCs are not cut off", transport.ResponseHeaderTimeout)
+	}
+	if transport.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("IdleConnTimeout = %v, want 90s", transport.IdleConnTimeout)
+	}
+
+	pl := newPipeListener()
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(40 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}),
+	}
+	go func() { _ = srv.Serve(pl) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = pl.Close()
+	})
+	clonedTransport := transport.Clone()
+	clonedTransport.DialContext = pl.DialContext
+	client := &http.Client{
+		Timeout:   defaultHTTPClient.Timeout,
+		Transport: clonedTransport,
+	}
+	resp, err := InternalFetch(context.Background(), FetchOptions{
+		URL:        "http://broker.local/slow-headers",
+		Timeout:    250 * time.Millisecond,
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("InternalFetch slow headers failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
 }

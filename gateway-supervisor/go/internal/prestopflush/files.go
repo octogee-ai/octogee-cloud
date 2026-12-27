@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -18,11 +17,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 )
-
-type LocalUserPubKey struct {
-	Slug   string
-	PubKey string
-}
 
 func ListOnDiskUserSlugs(openclawDir string) []string {
 	customersDir := filepath.Join(openclawDir, "customers")
@@ -55,34 +49,18 @@ func ReadLocalUserPubKey(openclawDir, slug string) string {
 	return strings.TrimSpace(string(raw))
 }
 
-func ListLocalUserPubKeys(openclawDir string) ([]LocalUserPubKey, error) {
-	dir := customerKeysDir(openclawDir)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var keys []LocalUserPubKey
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		pubKey := ReadLocalUserPubKey(openclawDir, entry.Name())
-		if pubKey == "" {
-			return nil, fmt.Errorf("[git] local SSH public key is missing for %s", entry.Name())
-		}
-		keys = append(keys, LocalUserPubKey{Slug: entry.Name(), PubKey: pubKey})
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i].Slug < keys[j].Slug })
-	return keys, nil
-}
-
 type PersistenceDeps struct {
 	LookupEnv  func(string) string
 	HTTPClient *http.Client
 	ReadToken  func(path string) (string, error)
+}
+
+var defaultFlushHTTPClient = &http.Client{
+	Transport: func() *http.Transport {
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.IdleConnTimeout = 90 * time.Second
+		return t
+	}(),
 }
 
 func defaultPersistenceDeps(deps PersistenceDeps) PersistenceDeps {
@@ -90,7 +68,7 @@ func defaultPersistenceDeps(deps PersistenceDeps) PersistenceDeps {
 		deps.LookupEnv = os.Getenv
 	}
 	if deps.HTTPClient == nil {
-		deps.HTTPClient = &http.Client{}
+		deps.HTTPClient = defaultFlushHTTPClient
 	}
 	if deps.ReadToken == nil {
 		deps.ReadToken = func(p string) (string, error) {

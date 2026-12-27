@@ -3,16 +3,114 @@ package provisioner
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"os"
+	"runtime"
 	"slices"
+	"sync"
+	"syscall"
 	"time"
+	"weak"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
+
+type servingAnchorStatCacheEntry struct {
+	statDigest    [32]byte
+	payloadDigest [32]byte
+}
+
+var (
+	servingAnchorStatCacheMu sync.Mutex
+	servingAnchorStatCache   = map[weak.Pointer[LifecycleService]]servingAnchorStatCacheEntry{}
+)
+
+func lookupServingAnchorStatCache(l *LifecycleService) (servingAnchorStatCacheEntry, bool) {
+	servingAnchorStatCacheMu.Lock()
+	defer servingAnchorStatCacheMu.Unlock()
+	entry, ok := servingAnchorStatCache[weak.Make(l)]
+	return entry, ok
+}
+
+func storeServingAnchorStatCache(l *LifecycleService, statDigest, payloadDigest [32]byte) {
+	wp := weak.Make(l)
+	servingAnchorStatCacheMu.Lock()
+	_, existed := servingAnchorStatCache[wp]
+	servingAnchorStatCache[wp] = servingAnchorStatCacheEntry{
+		statDigest:    statDigest,
+		payloadDigest: payloadDigest,
+	}
+	servingAnchorStatCacheMu.Unlock()
+	if !existed {
+		runtime.AddCleanup(l, func(key weak.Pointer[LifecycleService]) {
+			servingAnchorStatCacheMu.Lock()
+			delete(servingAnchorStatCache, key)
+			servingAnchorStatCacheMu.Unlock()
+		}, wp)
+	}
+}
+
+func hashAnchorFileStat(h interface{ Write([]byte) (int, error) }, label, path string) error {
+	_, _ = h.Write([]byte(label))
+	_, _ = h.Write([]byte{0})
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			_, _ = h.Write([]byte{0})
+			return nil
+		}
+		return err
+	}
+	_, _ = h.Write([]byte{1})
+	var buf [40]byte
+	binary.BigEndian.PutUint64(buf[0:8], uint64(info.Mode()))
+	binary.BigEndian.PutUint64(buf[8:16], uint64(info.Size()))
+	binary.BigEndian.PutUint64(buf[16:24], uint64(info.ModTime().UnixNano()))
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		binary.BigEndian.PutUint64(buf[24:32], uint64(st.Dev))
+		binary.BigEndian.PutUint64(buf[32:40], uint64(st.Ino))
+	}
+	_, _ = h.Write(buf[:])
+	return nil
+}
+
+func servingAnchorLocalStatDigest(root, uid, slug string, epoch int64, state string, ids []string) ([32]byte, error) {
+	h := sha256.New()
+	var hdr [8]byte
+	binary.BigEndian.PutUint64(hdr[:], uint64(epoch))
+	_, _ = h.Write([]byte(uid))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(slug))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(state))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(hdr[:])
+	for _, id := range ids {
+		if err := hashAnchorFileStat(h, "agent:"+id, runtimerestore.AgentStorePath(root, id)); err != nil {
+			return [32]byte{}, err
+		}
+	}
+	if err := hashAnchorFileStat(h, "state", runtimerestore.LocalStateStorePath(root)); err != nil {
+		return [32]byte{}, err
+	}
+	for _, family := range runtimerestore.AuxiliaryFamilies {
+		auxPath, err := runtimerestore.AuxiliaryStorePath(root, family)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		if err := hashAnchorFileStat(h, "aux:"+family, auxPath); err != nil {
+			return [32]byte{}, err
+		}
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
 
 // A retained pod must prove its stores against a prior report, never against
 // values it publishes itself during recovery. Report only after cutover.
@@ -55,6 +153,26 @@ func (l *LifecycleService) reportServingAnchors(ctx context.Context) error {
 	if err := runtimerestore.AssertUserStorePath(root, runtimerestore.LocalStateStorePath(root)); err != nil {
 		return err
 	}
+	roster, err := l.Broker.Base.AssignmentRoster(ctx)
+	if err != nil {
+		return err
+	}
+	if len(roster) != 1 || roster[0].UID != desired.UID || roster[0].State != "serving" || roster[0].RestorePending {
+		return staleSource
+	}
+	statDigest, err := servingAnchorLocalStatDigest(root, desired.UID, slug, roster[0].Epoch, roster[0].State, ids)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	reportedDigest := l.reportedAnchors
+	l.mu.Unlock()
+	if reportedDigest != ([32]byte{}) {
+		if cached, ok := lookupServingAnchorStatCache(l); ok && cached.statDigest == statDigest && cached.payloadDigest == reportedDigest {
+			return nil
+		}
+	}
+
 	agents, err := runtimerestore.ReadLocalAgentAnchors(ctx, ops, root, ids)
 	if err != nil {
 		return err
@@ -71,15 +189,16 @@ func (l *LifecycleService) reportServingAnchors(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	input := fleetbroker.ReportAgentAnchorsInput{UID: desired.UID, Slug: slug, ConfiguredAgentIDs: ids, Anchors: agents, State: state, Auxiliary: aux}
-	roster, err := l.Broker.Base.AssignmentRoster(ctx)
-	if err != nil {
-		return err
+	input := fleetbroker.ReportAgentAnchorsInput{
+		UID:                desired.UID,
+		Slug:               slug,
+		ConfiguredAgentIDs: ids,
+		Anchors:            agents,
+		State:              state,
+		Auxiliary:          aux,
+		AssignmentEpoch:    &roster[0].Epoch,
+		AssignmentState:    roster[0].State,
 	}
-	if len(roster) != 1 || roster[0].UID != desired.UID || roster[0].State != "serving" || roster[0].RestorePending {
-		return staleSource
-	}
-	input.AssignmentEpoch, input.AssignmentState = &roster[0].Epoch, roster[0].State
 	wire, err := json.Marshal(input)
 	if err != nil {
 		return err
@@ -89,6 +208,7 @@ func (l *LifecycleService) reportServingAnchors(ctx context.Context) error {
 	reported := digest == l.reportedAnchors
 	l.mu.Unlock()
 	if reported {
+		storeServingAnchorStatCache(l, statDigest, digest)
 		return nil
 	}
 
@@ -131,6 +251,7 @@ func (l *LifecycleService) reportServingAnchors(ctx context.Context) error {
 	l.mu.Lock()
 	l.reportedAnchors = digest
 	l.mu.Unlock()
+	storeServingAnchorStatCache(l, statDigest, digest)
 	return nil
 }
 

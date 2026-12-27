@@ -105,8 +105,8 @@ repeated `sections` parameter, answers `400`.
     `targetGatewayId`, `sourceGatewayId`, `sourceAssignmentEpoch`,
     `lastActiveAt`), or `null`
   - `fences`: every fence the user holds (`restoreFence`,
-    `sourceTransferFence`, `computerRecovery`, `migration`,
-    `pendingNativeSchedulerRetirement`, `runtimeReset`)
+    `computerRecovery`, `migration`, `pendingNativeSchedulerRetirement`,
+    `runtimeReset`)
   - `home`: the user's home record (`computer`, `homeCheckpoint`, `homeDisk`,
     `homeStorage`, `homeMigration`, `homeErasure`, `homeCapacity`,
     `projectStorageNativeBoot`), each present only when stored
@@ -165,9 +165,8 @@ repeated `sections` parameter, answers `400`.
 `sourceRecoveryPending` is `true` while the operation runner still owns the
 source side of a `migrate-user` operation: it may yet resume, roll back or
 recover the user on the source gateway, so the target must not be retired and
-the lease must not be failed. It is derived from the stored operation alone,
-by the same function the fleet controller's own placement pass reads. It is
-`true` when either holds:
+the lease must not be failed. It is derived from the stored operation alone.
+It is `true` when either holds:
 
 - the operation is the activation operation of an activation lease
   (`builder-activate-<gateway>-g<generation>`, source
@@ -192,9 +191,7 @@ explicit `false` lets it proceed. An older server does not send the field.
 The read can be stale, so the verbs check it again inside their own
 transaction, against the activation operation
 `builder-activate-<gateway>-g<generation>` of the lease or allocation they
-act on. The check is deliberately stricter than the fleet controller's own
-placement pass, which holds off only its cleanup of a failed activation: the
-verbs refuse every reason.
+act on. The verbs refuse every reason.
 
 - `activation-lease/fail` whose `operationId` is that activation operation is
   refused whenever its source recovery is pending.
@@ -256,14 +253,95 @@ ids. Otherwise the call answers `400` with an `error` naming the problem:
 holding more than 200. It counts as one request against the per-caller limit
 of 300 requests a minute.
 
-The request line and headers together must fit the server's 16 KiB header
-limit (the Node.js default); a longer request is refused with `431` before
-the route runs. The bound of 200 assumes ids of about 45 characters, the
-length of the activation and return operation ids, about 9 KiB of query. A
-client asking for longer ids sends fewer per request.
+The request line and headers together must fit the server's 1 MiB header
+limit (`http.DefaultMaxHeaderBytes` in Go's `net/http`, since `MaxHeaderBytes`
+is not overridden on the fleet controller's `http.Server`); a longer request is
+refused with `431` before the route runs. Fronting load balancers or reverse
+proxies may enforce a smaller request-line or header limit (for example, the
+bound of 200 assumes ids of about 45 characters, the length of the activation
+and return operation ids, about 9 KiB of query), so a client asking for longer
+ids sends fewer per request.
 
 A refused precondition answers `409` and is logged as the warning
 `fleet mutation refused`, with its failed audit entry kept.
+
+## `POST /operations/<id>/cancel`
+
+Cancels a `migrate-user` operation that has not committed. The body is
+`{"reason": "..."}`. A pending move that has not been claimed ends `failed`
+with no gateway call. A claimed move from a shared gateway, stopped before its
+final copy, is handed to the move's own rollback: the next tick releases the
+target's copy, resumes the source and restores its schedules if it was
+quiesced, clears the migration fence and ends the operation `failed` and
+rolled back. When the target is a pod-backed gateway whose pods have all
+failed, never started or are gone, the rollback releases nothing on the target
+and still finishes; a target pod still running, even while terminating, is
+released first. A parked move is resumed for the rollback. The answer is `202`
+with `{operationId, cancelled: true}`, and the same answer, with no change,
+for a move already cancelled.
+
+Anything else is refused with `409`, `code: "precondition-failed"` and one of
+these `reasonCode` values; nothing changes:
+
+- `not-a-move`, `operation-finished`, `move-not-cancellable` (a durable
+  rebuild, a superseded move, a move from another controller, or a pending
+  move that carries a claim).
+- `move-committed`: the cutover committed or forward recovery was recorded.
+  The move only finishes forward.
+- `final-copy-started`, `return-in-flight`: from the final copy on, and for a
+  started return from an isolated gateway, the target may hold the only
+  complete copy of the home.
+- `source-replaced-after-quiesce`: the source pod observed now is not the one
+  the move quiesced.
+- `rollback-in-progress`, `source-resume-pending`, `transfer-in-flight`:
+  the move is in a step that ends by itself. Cancel again after it.
+- `pods-unobserved`: the source gateway's pods could not be observed.
+- `operation-changed`: the move advanced while the cancel was recorded. Read
+  it again; a move that committed meanwhile is refused.
+
+## `POST /operations/<id>/recover-missing-schedules`
+
+Explicitly recovers a pre-#1583 committed `native_return` (`migrate-user`)
+operation stuck in `restore-schedules` after a Shared target pod replacement
+when `NativeExport["snapshot"]` is absent and the source `ScheduleCheckpoint`
+has already been overwritten. The body is
+`{"reason": "...", "confirmEmptySchedules": true}`. Both a non-empty trimmed
+`reason` and `confirmEmptySchedules: true` are required (otherwise `400`).
+Supports `?dryRun=true` and `Idempotency-Key`.
+
+When all preconditions hold, the handler records an empty portable snapshot
+(`version: 1`, matching `operationId` and `agentIds`, empty `jobs` and
+`scratch`) alongside `operatorRecoveredAt`, `operatorRecoveredBy`,
+`operatorRecoveredReason` and `operatorRecoveredAuditId` on
+`ScheduleTransfer.NativeExport`, clears `nextAttemptAt`, updates
+`lastProgressAt`, writes a completed audit entry (`forced: true`), and wakes
+`journal-operations`. Answers `202` with `{operationId, recovered: true}`. If
+the operator recovery snapshot was already written, answers `202` with
+`{operationId, recovered: false, alreadyPresent: true}` and makes no change.
+
+Anything else is refused with `409`, `code: "precondition-failed"` and one of
+these `reasonCode` values; nothing changes:
+
+- `not-a-move`, `operation-not-running`, `move-not-committed`, `wrong-step`:
+  the operation must be a running, committed (`cutoverCommittedAt` set)
+  `migrate-user` whose last step is a running `restore-schedules`.
+- `target-pod-not-replaced`: `output.replacedPodUid` is missing or empty.
+- `not-a-native-return`: `output.returnInstance` is missing or empty.
+- `scheduler-migration-missing`: `schedulerHandoff.migrationId` is missing or
+  empty.
+- `operation-scope-invalid`: `input.uid` or `input.userSlug` is missing or
+  mismatched.
+- `schedule-transfer-missing`, `schedule-already-restored`,
+  `native-export-missing`, `native-export-mismatch`: the `mig-<id>` transfer
+  must exist, be unrestored, and carry a `nativeExport` matching
+  `schedulerHandoff.migrationId`.
+- `native-export-agents-invalid`: `nativeExport.agentIds` must be a non-empty
+  unique list of agents owned by `userSlug`, including
+  `octogee-<userSlug>-coach`.
+- `snapshot-already-present`: `nativeExport.snapshot` is already present from
+  normal `NativeStage` (not a prior operator recovery).
+- `operation-changed`: the operation or schedule transfer changed while
+  recording recovery.
 
 ## `POST /shared-gateways`
 
@@ -393,94 +471,22 @@ call. The retirement and activation journals stay.
 
 These verbs carry out the placement steps for users who already have an
 assignment, and the shared pool steps. The client decides which step to take
-and when. Each verb checks its facts again inside the transaction that writes
-it, and uses the operation id and `createdBy` that the fleet controller's own
-pass uses. A repeat, whether from the client or from the fleet controller's
-pass, is therefore answered with `already-committed`, `already-enqueued`,
-`already-scheduled` or `already-superseded` and writes nothing new.
+and when; the fleet controller makes no placement decision of its own. Each
+verb checks its facts again inside the transaction that writes it, and derives
+its operation id from the request, so a repeat is answered with
+`already-committed`, `already-enqueued`, `already-scheduled` or
+`already-superseded` and writes nothing new.
 
-### Who may act
+### Fleet state
 
-The orchestrator config holds `placementAutomationOwner`. It is
-`fleet-controller` by default, or `client`. It also holds
-`placementAutomationYieldedAt`, which the fleet controller writes when it sees
-`client` and stops its own pass. Every verb below checks both fields in its
-write transaction. Unless the owner is `client` and the yield is written, the
-verb answers `409 {"code": "placement-owner"}` and writes nothing. Until the
-switch is flipped, every verb answers this way. The client keeps reading
-`/fleet/state` and acts only after it sees the yield. Each verb also checks the
-owner in a read-only transaction before it reads Kubernetes or anything else,
-so while the fleet controller owns placement no verb makes a Kubernetes call.
-A yield can only be
-stored while the owner is `client`, so handing placement back to the fleet
-controller clears the yield in the same write.
-
-### Handing placement over and back
-
-The operator sets the owner with the Admin API alone:
-
-- `GET /placement-automation` answers `{owner, yieldedAt, phase}`. The
-  `placementAutomation` section of `/fleet/state` answers the same object.
-- `POST /placement-automation/owner` with `{"owner": "client"}` or
-  `{"owner": "fleet-controller"}` sets it, journals the request and answers the
-  same object. Setting the current owner writes nothing and answers success.
-  It takes `?dryRun=true` and an `Idempotency-Key` like every other verb.
-
-`phase` is the handoff state:
-
-| `phase` | Stored | Who acts |
-|---|---|---|
-| `fleet-controller` | owner `fleet-controller`, no yield | The fleet controller's pass. Every verb answers `placement-owner`. |
-| `handoff-pending` | owner `client`, no yield | No one decides. A pass that started before the switch finishes and may still commit; every verb answers `placement-owner`. |
-| `client` | owner `client`, yield written | The client. The fleet controller's pass decides nothing and each of its placement writes is refused. |
-
-Setting `client` clears any yield, so the client acts only after a fresh one.
-The fleet controller reads the owner at the start of each pass. The first pass
-that sees `client` while no other pass of that fleet controller is running
-writes `placementAutomationYieldedAt` and decides nothing. A restarted fleet
-controller yields on its first pass. Setting `fleet-controller` stores the owner
-and clears the yield in one write: every verb answers `placement-owner` from
-then on, and the next pass decides again. Every placement write checks the
-owner inside its own serializable transaction, so a write that raced a switch
-either committed before it or is refused; none is half-applied. A write that
-read the owner before the yield and touches nothing a client verb read
-afterwards commits, serialized ahead of the yield; one that conflicts with a
-client verb is aborted, retried and refused.
-
-Every exported transaction that writes placement state takes the owner check
-it asserts as a required argument: the verbs pass the client's, in-process
-callers the fleet controller's.
-
-First placement of a user with no assignment and no lease stays with the
-fleet controller after the yield, by design; the client acts only on users
-with an assignment.
-
-A hung in-process pass blocks the yield until the fleet controller restarts.
-It shows as the stuck-handoff error, which names the running passes, and as
-`glm_placement_automation_handoff_pending_observations` climbing.
-
-Hand placement back to the fleet controller before rolling the fleet
-controller back to a build that predates the gate: an older build ignores the
-owner and keeps deciding while the client acts.
-
-A migration the fleet controller enqueued before it yielded keeps running; the
-operation worker finishes it whoever owns placement. The client sees it in the
-`migrations` and `operations` sections, and a request for the same operation
-answers `already-enqueued`.
-
-The fleet controller logs every owner or yield change it observes, exports
-`glm_placement_automation_owner{owner,phase}`,
-`glm_placement_automation_yielded_timestamp_seconds` and
-`glm_placement_automation_handoff_pending_observations`, and logs an error when
-a handoff stays pending for 8 observations (two minutes) and every 8 after.
-When no pass has run through the gate since the switch, the error says so:
-the installed in-process pass does not call the gate and cannot yield.
+The `placementAutomation` section of `/fleet/state` always answers
+`{"owner": "client", "phase": "client", "yieldedAt": …}`: the client owns
+placement. `yieldedAt` is the stored time of an earlier handover, or `null`.
 
 ### What a 409 means
 
 | `code` | Meaning | What the client does |
 |---|---|---|
-| `placement-owner` | The client does not own placement, or the fleet controller has not yielded. | It does not act. It reads the switch and the yield again on its next tick. |
 | `precondition-failed` | A fact the client acted on has changed, such as an epoch, a release, the pool, a lease or the target's load. `error` names it for people; `reasonCode` names the cause for machines. | It logs the refusal and decides again from a fresh read on its next tick. It never retries within the same tick. |
 | `observation-unknown` | The fleet controller's live read of the gateway's pods failed, or returned no status, an `unknown` status or a malformed one. `error` names the read failure when there was one. Nothing changed. | It tries again on a later tick. |
 
@@ -493,8 +499,8 @@ this table against them.
 
 | `reasonCode` | Cause | Verbs |
 |---|---|---|
-| `migration-terminal` | The migration operation ended and cannot be re-armed. | `placement-migrations` |
-| `user-held` | An operator holds the user. | `placement-migrations` |
+| `migration-terminal` | The migration operation ended and cannot be re-armed. The user stays on the source until an operator retries or moves them; other users can still move. | `placement-migrations` |
+| `user-held` | The user's own state blocks a continuous placement or drain move, such as an operator hold, a suspended account or an unconfirmed scheduler retirement. Other users can still move. | `placement-migrations` |
 | `shared-drain-superseded` | The shared drain no longer authorizes the migration. | `placement-migrations` |
 | `migration-authority` | Another placement authority check failed, such as another pending migration of the user or a slug mismatch. | `placement-migrations` |
 | `target-capacity` | The target has more users assigned or arriving than `expectedTargetUsersAtMost`. | `recover`, `placement-migrations` |
@@ -565,12 +571,10 @@ verb proceeds only when all of these hold:
 | No roll is active on the source (desired release equals live release) | `precondition-failed`, "is in an active roll". |
 | With `sourceUnchangedForAtLeastMs`: the source's root has not changed for at least that long (now minus its `updatedAt`) | `precondition-failed`, naming how long ago it changed. |
 
-These are the same fences the fleet controller's own pass applies. A dry run
-makes the same read and gives the same answers. The grace period after a change
-to the source's root is the client's number: the platform holds none and
-applies none by default. The server measures it against the root's own
-`updatedAt`. A client that reproduces the fleet controller's pass sends its own
-grace, today the gateway unreachable bound, as `sourceUnchangedForAtLeastMs`.
+A dry run makes the same read and gives the same answers. The grace period
+after a change to the source's root is the client's number: the platform holds
+none and applies none by default. The server measures it against the root's own
+`updatedAt`.
 
 The verb also checks, in the same transaction, that:
 
@@ -658,13 +662,17 @@ target and the user's current source assignment epoch. Any other id answers
 - the target load is within the cap;
 - no operator holds the user;
 - for a drain, the source is still draining and its replacement pairing is
-  unchanged.
+  unchanged;
+- for a return, both gateways' desired releases use the same guest images and
+  OpenClaw source. Otherwise the verb answers `precondition-failed` with
+  "migration endpoints not settled" and leaves the lease unchanged, because a
+  `returning` lease stops the source from taking the release it needs. Send the
+  return again after the releases match.
 
 When the operation exists, the verb does one of three things:
 
 - A pending, running or succeeded operation is left as it is.
-- A failed operation is re-armed only in the cases the fleet controller's pass
-  re-arms: a transient rollback, a pre-RPC authority failure, a completed
+- A failed operation is re-armed only for a transient rollback, a pre-RPC authority failure, a completed
   source-only rollback, a repaired source, a startup or revision-not-ready
   return, an operator retry, or a drain move superseded by an activation.
 - Any other ending answers `precondition-failed`.
@@ -696,19 +704,6 @@ These routes move a user's activation lease and retire the user's isolated
 gateway. The caller decides when. The fleet controller re-reads the user and
 the gateway, checks the fence the caller states, and performs the write and
 any Kubernetes effect in one place.
-
-All of them are inert until placement automation belongs to the client. Each
-route first checks, read-only, that the placement automation owner is
-`client` and that the fleet controller has written its yield; otherwise it
-answers `409` with `"code": "placement-owner"` and writes nothing, dry runs
-included. That refusal is logged at warning level and not journaled, so a
-client that polls before the handover does not fill the journal. The same
-check runs again first inside every write transaction, and before any
-Kubernetes or Compute Engine effect, so a change of owner between the two
-still refuses; a refusal there is journaled as refused. The fleet
-controller's own placement policy runs the same functions with the opposite
-check: it acts while it owns placement, and while the client owns it with no
-yield written yet, and stops once the yield is written.
 
 Every route takes `dryRun` and `Idempotency-Key` as the contract describes,
 and writes one journal entry per call under the caller. A dry run evaluates
@@ -918,11 +913,9 @@ and its `preparedFor` names the request's `leaseId`, `generation` and
 <user> is not prepared for lease <lease> generation <n> sizing key <key>",
 before any Kubernetes effect, dry runs included. `POST /users/<id>/home/prepare`
 writes that record; a fleet controller without it refuses every user whose
-profile needs a virtual machine home. A record the fleet controller's own pass
-wrote before the handover names no lease, so the client prepares the home
-once for its first lease. The fleet controller's own pass prepares the home
-itself just before it allocates, and is not held to the stored record.
-Profiles that run as pods need no preparation.
+profile needs a virtual machine home. A record that names no lease is
+prepared again once for the first lease. Profiles that run as pods need no
+preparation.
 
 Then it allocates. A parked gateway of the same sizing key that runs
 the shared gateway's current artifact is resumed and the answer is
@@ -951,7 +944,7 @@ its release changed, the assignment
 is not serving at that epoch, a parked gateway changed or could not be
 retired, another gateway holds the derived id, or the home is not prepared.
 
-Known limit, as in the fleet controller's own pass: the auth secret is created
+Known limit: the auth secret is created
 before the allocation transaction. When the lease or its generation changes
 between the two, the transaction refuses and the secret stays, orphaned under
 an id the next lease no longer derives. A repeat for the same lease reuses
@@ -1408,6 +1401,15 @@ A different OpenClaw revision still requires a durable rebuild.
 `returnOperationId`. A build mismatch that stopped the return before any
 migration step or scheduler handoff can be retried while the Builder still
 serves the user. Placement verifies the selected destination again.
+
+For a diskless Builder that failed at `remove-schedules`, first use
+`?dryRun=true`. An operator may retry once if the same writer resumed serving,
+schedules were restored to the source, and no final transfer began. Placement
+rechecks those conditions and the lease, archives the completed transfers and
+schedule snapshot under the attempt's `archivedMigrationId`, then starts a
+fresh copy. All three changes commit together. A 202 records the request.
+Verify that the return succeeds and the user's assignment moves to Shared.
+
 A stale lease, competing migration or ineligible failure
 returns 409. Cloud records the authenticated operator and returns 202 with
 `{"status":"return-retried","operationId":"builder-return-iso-ada-g1"}`

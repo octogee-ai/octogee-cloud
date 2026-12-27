@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -234,7 +238,7 @@ type fakeDocker struct {
 }
 
 func newFakeDocker() *fakeDocker {
-	img := "sha256:agent"
+	img := "sha256:" + repeatChar("c", 64)
 	return &fakeDocker{
 		volumes:    make(map[string]map[string]any),
 		containers: make(map[string]*fakeContainerEntry),
@@ -274,6 +278,14 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 		return ""
 	}
 
+	switch reqPath {
+	case "/containers/octogee-gateway/exec":
+		return &DockerResponse{Status: 201, Body: map[string]string{"Id": "gateway-cli"}}, nil
+	case "/exec/gateway-cli/start":
+		return &DockerResponse{Status: 200, Raw: dockerMultiplexFrame(1, `{"sandboxes":[],"next_page_token":""}`)}, nil
+	case "/exec/gateway-cli/json":
+		return &DockerResponse{Status: 200, Body: map[string]any{"Running": false, "ExitCode": 0}}, nil
+	}
 	if reqPath == "/info" {
 		return &DockerResponse{Status: 200, Body: map[string]any{"DockerRootDir": "/var/lib/docker"}}, nil
 	}
@@ -286,7 +298,7 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 	}
 	if hasPrefix(reqPath, "/containers/json?") {
 		out := make([]map[string]any, 0, len(f.containers))
-		for _, c := range f.containers {
+		for name, c := range f.containers {
 			var binds []string
 			if hc, ok := c.Config["HostConfig"].(map[string]any); ok {
 				if rawBinds, ok := hc["Binds"].([]any); ok {
@@ -311,7 +323,16 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 					mounts = append(mounts, map[string]any{"Type": "volume", "Name": src, "Source": "/var/lib/docker/volumes/" + src + "/_data"})
 				}
 			}
-			out = append(out, map[string]any{"Mounts": mounts})
+			var labels any
+			if l, ok := c.Config["Labels"]; ok {
+				labels = l
+			}
+			out = append(out, map[string]any{
+				"Id":     name,
+				"Names":  []string{"/" + name},
+				"Labels": labels,
+				"Mounts": mounts,
+			})
 		}
 		return &DockerResponse{Status: 200, Body: out}, nil
 	}
@@ -328,7 +349,12 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 	}
 	if method == http.MethodGet && reqPath == "/containers/octo-gateway-agent/json" {
 		if f.agentImage != nil {
-			return &DockerResponse{Status: 200, Body: map[string]any{"Id": "agent", "Image": *f.agentImage}}, nil
+			return &DockerResponse{Status: 200, Body: map[string]any{
+				"Id":     "agent",
+				"Image":  *f.agentImage,
+				"State":  map[string]any{"Running": true, "Paused": false},
+				"Config": map[string]any{"Image": "registry.example/actual@sha256:" + repeatChar("a", 64)},
+			}}, nil
 		}
 		return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, nil
 	}
@@ -367,14 +393,18 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 		if !ok {
 			return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, nil
 		}
+		bodyMap := map[string]any{
+			"Id":     n,
+			"Image":  "sha256:" + repeatChar("b", 64),
+			"State":  map[string]any{"Running": c.Running, "Paused": c.Paused},
+			"Config": map[string]any{"Image": c.Config["Image"], "Labels": c.Config["Labels"]},
+		}
+		if hc, ok := c.Config["HostConfig"].(map[string]any); ok {
+			bodyMap["HostConfig"] = hc
+		}
 		return &DockerResponse{
 			Status: 200,
-			Body: map[string]any{
-				"Id":     n,
-				"Image":  "sha256:" + repeatChar("b", 64),
-				"State":  map[string]any{"Running": c.Running, "Paused": c.Paused},
-				"Config": map[string]any{"Image": c.Config["Image"], "Labels": c.Config["Labels"]},
-			},
+			Body:   bodyMap,
 		}, nil
 	}
 	if method == http.MethodDelete {
@@ -523,6 +553,104 @@ func (f *fakeAgentFs) ReadFile(p string) (*string, error) {
 	}
 	s := v.content
 	return &s, nil
+}
+
+func (f *fakeAgentFs) ReadDir(p string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	prefix := strings.TrimRight(p, "/") + "/"
+	seen := make(map[string]bool)
+	for filePath := range f.files {
+		if strings.HasPrefix(filePath, prefix) {
+			rest := filePath[len(prefix):]
+			if rest != "" && !strings.Contains(rest, "/") {
+				seen[rest] = true
+			}
+		}
+	}
+	for dirPath := range f.dirs {
+		if strings.HasPrefix(dirPath, prefix) {
+			rest := dirPath[len(prefix):]
+			if rest != "" && !strings.Contains(rest, "/") {
+				seen[rest] = true
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+type fakeFileInfo struct {
+	name  string
+	size  int64
+	mode  os.FileMode
+	isDir bool
+}
+
+func (i fakeFileInfo) Name() string       { return i.name }
+func (i fakeFileInfo) Size() int64        { return i.size }
+func (i fakeFileInfo) Mode() os.FileMode  { return i.mode }
+func (i fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (i fakeFileInfo) IsDir() bool        { return i.isDir }
+func (i fakeFileInfo) Sys() any           { return nil }
+
+func (f *fakeAgentFs) Lstat(p string) (fs.FileInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clean := strings.TrimRight(p, "/")
+	if v, ok := f.files[clean]; ok {
+		return fakeFileInfo{name: path.Base(clean), size: int64(len(v.content)), mode: v.mode & os.ModePerm}, nil
+	}
+	if f.dirs[clean] {
+		return fakeFileInfo{name: path.Base(clean), mode: os.ModeDir | 0o755, isDir: true}, nil
+	}
+	prefix := clean + "/"
+	for k := range f.files {
+		if strings.HasPrefix(k, prefix) {
+			return fakeFileInfo{name: path.Base(clean), mode: os.ModeDir | 0o755, isDir: true}, nil
+		}
+	}
+	for k := range f.dirs {
+		if strings.HasPrefix(k, prefix) {
+			return fakeFileInfo{name: path.Base(clean), mode: os.ModeDir | 0o755, isDir: true}, nil
+		}
+	}
+	return nil, os.ErrNotExist
+}
+
+func (f *fakeAgentFs) Remove(p string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.files, p)
+	delete(f.dirs, p)
+	return nil
+}
+
+func (f *fakeAgentFs) RemoveAll(p string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clean := strings.TrimRight(p, "/")
+	prefix := clean + "/"
+	delete(f.files, clean)
+	delete(f.dirs, clean)
+	for k := range f.files {
+		if strings.HasPrefix(k, prefix) {
+			delete(f.files, k)
+		}
+	}
+	for k := range f.dirs {
+		if strings.HasPrefix(k, prefix) {
+			delete(f.dirs, k)
+		}
+	}
+	return nil
 }
 
 func (f *fakeAgentFs) Chown(p string, uid, gid int) error {

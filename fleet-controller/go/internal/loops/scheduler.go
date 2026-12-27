@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,17 +21,19 @@ type BackgroundLoopSpec struct {
 type BackgroundLoopRunner struct {
 	Logger *servicelogger.Logger
 
-	mu      sync.Mutex
-	loops   []BackgroundLoopSpec
-	running map[string]*atomic.Bool
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	mu       sync.Mutex
+	loops    []BackgroundLoopSpec
+	running  map[string]*atomic.Bool
+	triggers map[string]chan struct{}
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
 }
 
 func NewBackgroundLoopRunner(logger *servicelogger.Logger) *BackgroundLoopRunner {
 	return &BackgroundLoopRunner{
-		Logger:  logger,
-		running: map[string]*atomic.Bool{},
+		Logger:   logger,
+		running:  map[string]*atomic.Bool{},
+		triggers: map[string]chan struct{}{},
 	}
 }
 
@@ -48,7 +51,21 @@ func (r *BackgroundLoopRunner) Register(spec BackgroundLoopSpec) error {
 	}
 	r.loops = append(r.loops, spec)
 	r.running[spec.Name] = &atomic.Bool{}
+	r.triggers[spec.Name] = make(chan struct{}, 1)
 	return nil
+}
+
+func (r *BackgroundLoopRunner) Trigger(name string) {
+	r.mu.Lock()
+	ch := r.triggers[name]
+	r.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
 }
 
 func (r *BackgroundLoopRunner) RunOnce(ctx context.Context, name string) (ran bool, err error) {
@@ -81,7 +98,14 @@ func (r *BackgroundLoopRunner) RunOnce(ctx context.Context, name string) (ran bo
 		tickErr = target.Tick(ctx)
 	}()
 	if tickErr != nil && r.Logger != nil {
-		r.Logger.Error("background loop tick failed", servicelogger.Fields{"loop": name, "error": tickErr.Error()})
+		fields := servicelogger.Fields{"loop": name, "error": tickErr.Error()}
+		switch {
+		case ctx.Err() != nil && (errors.Is(tickErr, context.Canceled) || errors.Is(tickErr, context.DeadlineExceeded)):
+		case IsRetrying(tickErr):
+			r.Logger.Warn("background loop tick will retry", fields)
+		default:
+			r.Logger.Error("background loop tick failed", fields)
+		}
 	}
 	return true, tickErr
 }
@@ -96,11 +120,15 @@ func (r *BackgroundLoopRunner) Start(parent context.Context) error {
 	r.cancel = cancel
 	specs := make([]BackgroundLoopSpec, len(r.loops))
 	copy(specs, r.loops)
+	triggers := make([]<-chan struct{}, len(specs))
+	for i, spec := range specs {
+		triggers[i] = r.triggers[spec.Name]
+	}
 	r.mu.Unlock()
 
-	for _, spec := range specs {
+	for i, spec := range specs {
 		r.wg.Add(1)
-		go func(s BackgroundLoopSpec) {
+		go func(s BackgroundLoopSpec, trigger <-chan struct{}) {
 			defer r.wg.Done()
 			ticker := time.NewTicker(s.Interval)
 			defer ticker.Stop()
@@ -110,9 +138,11 @@ func (r *BackgroundLoopRunner) Start(parent context.Context) error {
 					return
 				case <-ticker.C:
 					_, _ = r.RunOnce(ctx, s.Name)
+				case <-trigger:
+					_, _ = r.RunOnce(ctx, s.Name)
 				}
 			}
-		}(spec)
+		}(spec, triggers[i])
 	}
 	return nil
 }
@@ -126,4 +156,29 @@ func (r *BackgroundLoopRunner) Stop() {
 		cancel()
 	}
 	r.wg.Wait()
+}
+
+type retryingError struct{ err error }
+
+func (e retryingError) Error() string { return e.err.Error() }
+func (e retryingError) Unwrap() error { return e.err }
+
+func Retrying(err error) error {
+	if err == nil {
+		return nil
+	}
+	return retryingError{err}
+}
+
+func IsRetrying(err error) bool {
+	switch e := err.(type) {
+	case retryingError:
+		return true
+	case interface{ Unwrap() []error }:
+		errs := e.Unwrap()
+		return len(errs) > 0 && !slices.ContainsFunc(errs, func(err error) bool { return !IsRetrying(err) })
+	case interface{ Unwrap() error }:
+		return IsRetrying(e.Unwrap())
+	}
+	return false
 }

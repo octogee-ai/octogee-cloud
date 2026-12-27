@@ -113,3 +113,25 @@ func TestConfigLeaseAndHashRetry(t *testing.T) {
 		t.Error("lease leaked")
 	}
 }
+
+func TestSafeModelRef(t *testing.T) {
+	const coach = "octogee-alice-coach"
+	const builder = "platform-openai/gpt-6.1-terra"
+	const picked = "anthropic/claude-opus-5"
+	for _, tc := range []struct {
+		name string
+		in   Input
+		want string
+	}{
+		{"default", Input{Slug: "alice"}, defaultHouse},
+		{"house only", Input{Slug: "alice", Policy: map[string]any{"modelAccess": "house_only"}, House: builder, System: map[string]any{"agentModels": map[string]any{coach: selection(picked)}}}, builder},
+		{"house only outside the catalog", Input{Slug: "alice", Policy: map[string]any{"modelAccess": "house_only"}, House: "not-in-catalog"}, defaultHouse},
+		{"coach selection", Input{Slug: "alice", BuilderDefault: selection(builder), System: map[string]any{"agentModels": map[string]any{coach: selection(picked)}}}, picked},
+		{"private coach selection", Input{Slug: "alice", BuilderDefault: selection(builder), System: map[string]any{"agentModels": map[string]any{coach: selection("claude-cli/claude-opus-5")}}}, builder},
+		{"builder default with a private fallback", Input{Slug: "alice", BuilderDefault: selection(builder, "claude-cli/claude-opus-5")}, defaultHouse},
+	} {
+		if got := tc.in.SafeModelRef(); got != tc.want {
+			t.Errorf("%s: SafeModelRef() = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

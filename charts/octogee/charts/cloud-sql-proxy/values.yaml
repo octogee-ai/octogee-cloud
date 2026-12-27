@@ -1,3 +1,6 @@
+replicas: 2
+minAvailable: 1
+
 image:
   repository: gcr.io/cloud-sql-connectors/cloud-sql-proxy
   tag: "2.27.0"
@@ -5,13 +8,17 @@ image:
 
 connectionName: ""
 usePrivateIp: true
+autoIamAuthn: false
+extraInstances: []
 
 serviceAccountName: octogee-api
 
 resources:
   requests:
-    cpu: 50m
-    memory: 64Mi
+    cpu: 100m
+    memory: 256Mi
+    ephemeral-storage: 64Mi
   limits:
-    cpu: 200m
-    memory: 128Mi
+    cpu: 500m
+    memory: 512Mi
+    ephemeral-storage: 128Mi

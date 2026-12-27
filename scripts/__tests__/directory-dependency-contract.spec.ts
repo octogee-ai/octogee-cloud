@@ -7,16 +7,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 
 const workspaceDependencies = [
   ["core", "@octogee/shared", "dependencies"],
-  ["gateway-edge", "@octogee/core", "dependencies"],
-  ["gateway-edge", "@octogee/shared", "dependencies"],
-  ["fleet-controller", "@octogee/core", "dependencies"],
-  ["fleet-controller", "@octogee/shared", "dependencies"],
-  ["platform-api", "@octogee/core", "dependencies"],
-  ["platform-api", "@octogee/shared", "dependencies"],
+  ["core-testing", "@octogee/core", "devDependencies"],
+  ["core-testing", "@octogee/shared", "devDependencies"],
   ["scripts", "@octogee/core", "dependencies"],
   ["scripts", "@octogee/shared", "dependencies"],
-  ["gateway-supervisor", "@octogee/core", "dependencies"],
-  ["gateway-supervisor", "@octogee/shared", "dependencies"],
 ] as const;
 
 function readJson(filePath: string): Record<string, any> {
@@ -55,24 +49,16 @@ describe("workspace dependency repository contract", () => {
     expect(workspace).toContain("re2: false");
   });
 
-  it("copies workspace manifests before pnpm install and builds libraries from source in Node service Dockerfiles", () => {
-    for (const service of [
-      "platform-api",
-    ]) {
+  it("downloads Go module dependencies before copying Go service sources in Go Dockerfiles", () => {
+    for (const service of ["platform-api", "fleet-controller"]) {
       const image = dockerfile(`${service}/Dockerfile`);
-      const builder = dockerStage(image, "builder");
-      const install = `RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/${service}...`;
-      expectBefore(builder, "COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./", install);
-      expectBefore(builder, "COPY shared/package.json ./shared/", install);
-      expectBefore(builder, "COPY core/package.json ./core/", install);
-      expectBefore(builder, `COPY ${service}/package.json ./${service}/`, install);
-      expectBefore(builder, install, "pnpm --filter @octogee/shared build");
+      expect(image).not.toContain("pnpm");
+      const builder = dockerStage(image, service === "platform-api" ? "go-builder" : "builder");
+      const modDownload = `RUN cd ${service}/go && go mod download`;
+      expectBefore(builder, "COPY core/go/go.mod core/go/go.sum ./core/go/", modDownload);
+      expectBefore(builder, `COPY ${service}/go/go.mod ${service}/go/go.sum ./${service}/go/`, modDownload);
+      expectBefore(builder, modDownload, `COPY ${service}/go/ ./${service}/go/`);
     }
-
-    const fleetBuilder = dockerStage(dockerfile("fleet-controller/Dockerfile"), "builder");
-    expectBefore(fleetBuilder, "COPY core/go/go.mod core/go/go.sum ./core/go/", "RUN cd fleet-controller/go && go mod download");
-    expectBefore(fleetBuilder, "COPY fleet-controller/go/go.mod fleet-controller/go/go.sum ./fleet-controller/go/", "RUN cd fleet-controller/go && go mod download");
-    expectBefore(fleetBuilder, "RUN cd fleet-controller/go && go mod download", "COPY fleet-controller/go/ ./fleet-controller/go/");
   });
 
   it.each(["platform-api", "gateway-edge", "llm-broker", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"])(

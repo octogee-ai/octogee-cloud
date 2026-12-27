@@ -54,7 +54,7 @@ func (l *LifecycleService) registerMountAgents(ctx context.Context, slug string,
 				return err
 			}
 		}
-		created, err := l.RPC.AgentsCreate(ctx, map[string]any{"name": id, "workspace": workspace})
+		created, err := l.createMountAgent(ctx, id, workspace)
 		if err != nil && !IsAgentAlreadyExistsRPCError(err) {
 			return err
 		}
@@ -82,6 +82,25 @@ func (l *LifecycleService) registerMountAgents(ctx context.Context, slug string,
 	return current()
 }
 
+func (l *LifecycleService) createMountAgent(ctx context.Context, id, workspace string) (string, error) {
+	dir, err := os.OpenRoot(workspace)
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+	authored, found, err := readWorkspaceIdentity(dir)
+	if err != nil {
+		return "", err
+	}
+	created, err := l.RPC.AgentsCreate(ctx, map[string]any{"name": id, "workspace": workspace})
+	if found {
+		if restoreErr := restoreAuthoredIdentity(dir, id, authored); restoreErr != nil {
+			return "", restoreErr
+		}
+	}
+	return created, err
+}
+
 func (l *LifecycleService) heldConfigFile(slug string) ([]byte, map[string]any, error) {
 	raw, err := os.ReadFile(l.OpenClawConfig)
 	var baseline map[string]any
@@ -103,6 +122,11 @@ func (l *LifecycleService) restorePreferences(ctx context.Context, a RestoreAuth
 	if err != nil {
 		return nil, err
 	}
+	return l.applyRestorePreferences(ctx, a, ids, desired, current)
+}
+
+func (l *LifecycleService) applyRestorePreferences(ctx context.Context, a RestoreAuthority, ids []string, desired map[string]any, current func() error) ([]sysconfig.ConfigProjectionOmission, error) {
+	opts := sysconfig.AuditOptions{OpenClawDir: l.OpenClawDir, Broker: l.Gitea, LookupEnv: l.LookupEnv}
 	before, baseline, err := l.heldConfigFile(a.Slug)
 	if err != nil {
 		return nil, err
@@ -111,18 +135,33 @@ func (l *LifecycleService) restorePreferences(ctx context.Context, a RestoreAuth
 	if err != nil {
 		return nil, err
 	}
-	if err := l.heldPatch(ctx, current, func() (map[string]any, error) {
+	verifyUnchanged := func() error {
 		latest, _, err := l.heldConfigFile(a.Slug)
 		if err != nil || !bytes.Equal(latest, before) {
-			return nil, errFreshStore
+			return errFreshStore
 		}
 		head, err := sysconfig.ReadDurableSystemConfigHeadForSlug(a.Slug, opts)
 		if err != nil || head != a.ExpectedSystemConfigCommit {
-			return nil, errFreshStore
+			return errFreshStore
 		}
-		return patch, nil
-	}); err != nil {
-		return nil, err
+		return nil
+	}
+	if len(patch) > 0 {
+		if err := l.heldPatch(ctx, current, func() (map[string]any, error) {
+			if err := verifyUnchanged(); err != nil {
+				return nil, err
+			}
+			return patch, nil
+		}); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := current(); err != nil {
+			return nil, err
+		}
+		if err := verifyUnchanged(); err != nil {
+			return nil, err
+		}
 	}
 	_, applied, err := l.heldConfigFile(a.Slug)
 	if err != nil {

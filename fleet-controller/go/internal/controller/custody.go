@@ -62,7 +62,7 @@ func (s *sharedSession) change(ctx context.Context, action, slug string) error {
 				return errors.New("assignment changed during surge")
 			}
 			u, found := users[a.UID]
-			if !found || value(u.Slug) != a.Slug || u.Gateway == nil || u.Gateway.GatewayID != root.GatewayID || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.ComputerRecovery != nil || u.OpenClaw.Status != "complete" {
+			if !found || value(u.Slug) != a.Slug || u.Gateway == nil || u.Gateway.GatewayID != root.GatewayID || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.OpenClaw.Status != "complete" {
 				return errors.New("surge user custody unavailable")
 			}
 			owned := s.owns(a) && u.Fences.Migration["operationId"] == s.owner() && u.Fences.Migration["state"] == "moving"

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
 
@@ -74,12 +75,8 @@ func (e *ProtocolError) Error() string {
 }
 
 func NewFailureResponse(name, message string) Response {
-	if len(name) > ErrorNameMaxLength {
-		name = name[:ErrorNameMaxLength]
-	}
-	if len(message) > ErrorMessageMaxLength {
-		message = message[:ErrorMessageMaxLength]
-	}
+	name = jstext.Truncate(name, ErrorNameMaxLength)
+	message = jstext.Truncate(message, ErrorMessageMaxLength)
 	return Response{
 		OK:    false,
 		Error: &Failure{Name: name, Message: message},
@@ -90,10 +87,10 @@ func IsValidRequest(req *Request) bool {
 	if req == nil {
 		return false
 	}
-	if len(req.Origin) < 1 || len(req.Origin) > OriginMaxLength {
+	if len(req.Origin) < 1 || jstext.Length(req.Origin) > OriginMaxLength {
 		return false
 	}
-	if len(req.RpID) < 1 || len(req.RpID) > RpIDMaxLength {
+	if len(req.RpID) < 1 || jstext.Length(req.RpID) > RpIDMaxLength {
 		return false
 	}
 	if req.Kind != KindGet && req.Kind != KindCreate {
@@ -106,7 +103,7 @@ func IsValidFailure(f *Failure) bool {
 	if f == nil {
 		return false
 	}
-	return len(f.Name) >= 1 && len(f.Name) <= ErrorNameMaxLength && len(f.Message) <= ErrorMessageMaxLength
+	return len(f.Name) >= 1 && jstext.Length(f.Name) <= ErrorNameMaxLength && jstext.Length(f.Message) <= ErrorMessageMaxLength
 }
 
 func IsValidResponse(resp *Response) bool {

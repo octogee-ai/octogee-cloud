@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
@@ -62,7 +61,6 @@ func (d *deploymentReconciler) resumeOwnedEndpoint(ctx context.Context, root pla
 	if h.Status != "booting" || (h.PrelaunchState != "held" && h.PrelaunchState != "hydrated") {
 		return nil
 	}
-	version, _, _ := strings.Cut(tag, "@")
 	if h.HeldMigrationID != "" && h.HeldMigrationID != mig {
 		// Inbound activation and recovery own their own process gates.
 		return nil
@@ -70,7 +68,7 @@ func (d *deploymentReconciler) resumeOwnedEndpoint(ctx context.Context, root pla
 	switch {
 	case h.HeldGeneration != root.Allocation.Generation || h.HeldGeneration < 1:
 		return fmt.Errorf("%w: claimed process generation", errResumeChanged)
-	case h.Version != tag && h.Version != version:
+	case !reportedVersionMatchesTag(h.Version, tag):
 		return fmt.Errorf("%w: process version", errResumeChanged)
 	case h.PrelaunchState == "hydrated" && h.HeldMigrationID != mig || h.TerminalTarget != nil:
 		return fmt.Errorf("%w: handoff state", errResumeChanged)

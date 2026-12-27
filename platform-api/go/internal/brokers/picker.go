@@ -74,7 +74,7 @@ func (p ModelPicker) Handler() http.Handler {
 	}
 	mux.Handle("GET /api/channel-session-models/{channelId}", read.Middleware("user", http.HandlerFunc(p.channelModel)))
 	mux.Handle("POST /api/channel-session-models/{channelId}", write.Middleware("user", http.HandlerFunc(p.channelModel)))
-	return middleware.RequireAuthenticatedUser(p.VerifyToken, mux)
+	return middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(p.VerifyToken, mux))
 }
 func (p ModelPicker) policy(ctx context.Context, user *platformstate.PlatformUserRecord) (string, []string, bool, error) {
 	access := "catalog"

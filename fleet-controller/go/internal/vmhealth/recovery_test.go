@@ -131,3 +131,180 @@ func TestNativeReturnHeldOnlyForCommittedInstance(t *testing.T) {
 		t.Fatal("committed return rejected")
 	}
 }
+
+func TestHeldAndPromotedCandidateBootRecoveryBlocked(t *testing.T) {
+	kind := "gce-vm"
+	pointID := "boot-" + strings.Repeat("e", 32)
+	sample := map[string]any{
+		"instanceId":     "42",
+		"bundleVersion":  "unavailable",
+		"ready":          false,
+		"observedAt":     float64(100),
+		"currentPointId": pointID,
+		"retainedPoints": float64(1),
+		"freeBytes":      float64(49 << 30),
+	}
+	baseHeld := func() *platformstate.FleetRegistryRecord {
+		return &platformstate.FleetRegistryRecord{
+			GatewayID:  "ceckert-m-d1654314",
+			Runtime:    &kind,
+			Lifecycle:  "provisioning",
+			VM:         map[string]any{"instanceId": "42", "startedAt": 80, "status": "RUNNING"},
+			VMInstance: map[string]any{"ownerUid": "u-1", "builderSlug": "alice", "replicas": 1},
+			VMHome: map[string]any{
+				"durableRebuildCandidate": map[string]any{
+					"phase":           "preparing",
+					"uid":             "u-1",
+					"sourceGatewayId": "src-1",
+					"instanceId":      "42",
+				},
+			},
+			VMBootRecovery: maps.Clone(sample),
+		}
+	}
+
+	rt := baseHeld()
+	if !BootRecoveryBlocked(rt) {
+		t.Fatal("ordinary BootRecoveryBlocked accepted unavailable candidate")
+	}
+	if HeldCandidateBootRecoveryBlocked(rt) {
+		t.Fatal("held preparing candidate with valid unavailable sample was blocked")
+	}
+	legacy := baseHeld()
+	legacy.VMBootRecovery["retainedPoints"] = float64(0)
+	legacy.VMBootRecovery["currentPointId"] = nil
+	if !BootRecoveryBlocked(legacy) || HeldCandidateBootRecoveryBlocked(legacy) {
+		t.Fatal("legacy 0-point held sample should be allowed on held candidate only")
+	}
+
+	badSample := func(name string, mutate func(map[string]any)) {
+		t.Helper()
+		bad := baseHeld()
+		mutate(bad.VMBootRecovery)
+		if !HeldCandidateBootRecoveryBlocked(bad) {
+			t.Errorf("%s: accepted corrupt sample", name)
+		}
+	}
+	badSample("wrong bundleVersion", func(s map[string]any) { s["bundleVersion"] = "installed" })
+	badSample("missing startedAt mismatch", func(s map[string]any) { s["observedAt"] = float64(79) })
+	badSample("low freeBytes", func(s map[string]any) { s["freeBytes"] = float64(1 << 30) })
+	badSample("wrong instance", func(s map[string]any) { s["instanceId"] = "41" })
+	badSample("two points", func(s map[string]any) { s["retainedPoints"] = float64(2) })
+	badSample("zero points non-nil id", func(s map[string]any) { s["retainedPoints"] = float64(0) })
+	badSample("bad point id", func(s map[string]any) { s["currentPointId"] = "bad" })
+	badSample("extra field", func(s map[string]any) { s["operationId"] = "extra" })
+
+	badRecord := func(name string, mutate func(*platformstate.FleetRegistryRecord)) {
+		t.Helper()
+		bad := baseHeld()
+		mutate(bad)
+		if !HeldCandidateBootRecoveryBlocked(bad) {
+			t.Errorf("%s: accepted unsafe held candidate record", name)
+		}
+	}
+	badRecord("serving lifecycle", func(r *platformstate.FleetRegistryRecord) { r.Lifecycle = "serving" })
+	badRecord("promoted phase", func(r *platformstate.FleetRegistryRecord) {
+		r.VMHome["durableRebuildCandidate"].(map[string]any)["phase"] = "promoted"
+	})
+	badRecord("missing candidate marker", func(r *platformstate.FleetRegistryRecord) { r.VMHome = nil })
+	badRecord("candidate instance mismatch", func(r *platformstate.FleetRegistryRecord) {
+		r.VMHome["durableRebuildCandidate"].(map[string]any)["instanceId"] = "41"
+	})
+	badRecord("missing candidate instanceId", func(r *platformstate.FleetRegistryRecord) {
+		delete(r.VMHome["durableRebuildCandidate"].(map[string]any), "instanceId")
+	})
+	badRecord("nil vmInstance", func(r *platformstate.FleetRegistryRecord) { r.VMInstance = nil })
+	badRecord("owner mismatch", func(r *platformstate.FleetRegistryRecord) { r.VMInstance["ownerUid"] = "other" })
+	badRecord("stop on park", func(r *platformstate.FleetRegistryRecord) { r.VMStopOnPark = map[string]any{"at": 90} })
+	badRecord("retired home", func(r *platformstate.FleetRegistryRecord) {
+		r.VMHome["durableRebuildRetiredHome"] = map[string]any{"uid": "u-1"}
+	})
+	badRecord("return operation", func(r *platformstate.FleetRegistryRecord) { r.VMHome["returnOperationId"] = "op-ret" })
+	badRecord("checkpoint hold", func(r *platformstate.FleetRegistryRecord) { r.VMHome["checkpointRequestedAt"] = 90 })
+	badRecord("park requested", func(r *platformstate.FleetRegistryRecord) { r.VMHome["parkRequestedAt"] = 90 })
+	badRecord("missing vm startedAt", func(r *platformstate.FleetRegistryRecord) { delete(r.VM, "startedAt") })
+	badRecord("non-gce runtime", func(r *platformstate.FleetRegistryRecord) {
+		cluster := "cluster"
+		r.Runtime = &cluster
+	})
+
+	committedAt := int64(200)
+	basePromoted := func() (*platformstate.FleetRegistryRecord, *platformstate.OperationRecord) {
+		r := baseHeld()
+		r.Lifecycle = "serving"
+		r.VMHome["durableRebuildCandidate"].(map[string]any)["phase"] = "promoted"
+		op := &platformstate.OperationRecord{
+			ID:                 "op-rebuild-1",
+			Kind:               "migrate-user",
+			Status:             "running",
+			CutoverCommittedAt: &committedAt,
+			Input: map[string]any{
+				"durableRebuild":   true,
+				"source":           "operator-durable-rebuild",
+				"uid":              "u-1",
+				"fromGatewayId":    "src-1",
+				"toGatewayId":      "ceckert-m-d1654314",
+				"targetInstanceId": "42",
+			},
+			RestoreAttempt: map[string]any{"phase": "acknowledged"},
+			Output:         map[string]any{"rebuildVersion": "1", "phase": "acknowledged"},
+		}
+		return r, op
+	}
+	if !PromotedCandidateBootRecoveryBlocked(rt, func() *platformstate.OperationRecord { _, op := basePromoted(); return op }()) {
+		t.Fatal("preparing candidate matched PromotedCandidateBootRecoveryBlocked")
+	}
+	for _, phase := range []string{"acknowledged", "activated", "serving"} {
+		r, op := basePromoted()
+		op.Output["phase"] = phase
+		if !BootRecoveryBlocked(r) {
+			t.Fatalf("%s: strict BootRecoveryBlocked accepted unavailable promoted sample", phase)
+		}
+		if PromotedCandidateBootRecoveryBlocked(r, op) {
+			t.Fatalf("%s: promoted candidate blocked during active rebuild activation", phase)
+		}
+	}
+	for name, mutate := range map[string]func(*platformstate.FleetRegistryRecord, *platformstate.OperationRecord){
+		"complete phase": func(_ *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) {
+			op.Output["phase"] = "complete"
+		},
+		"succeeded op": func(_ *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) {
+			op.Status = "succeeded"
+		},
+		"uncommitted": func(_ *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) {
+			op.CutoverCommittedAt = nil
+		},
+		"cancelled": func(_ *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) {
+			cancelAt := int64(210)
+			op.CancellationRequestedAt = &cancelAt
+		},
+		"superseded": func(_ *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) {
+			op.SupersededBy = map[string]any{"operationId": "op-other"}
+		},
+		"wrong gateway": func(_ *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) {
+			op.Input["toGatewayId"] = "other-gw"
+		},
+		"wrong target instance": func(_ *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) {
+			op.Input["targetInstanceId"] = "43"
+		},
+		"shared rebuild": func(_ *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) {
+			delete(op.Output, "rebuildVersion")
+			op.Output["sharedRebuildVersion"] = "1"
+		},
+		"retired home present": func(r *platformstate.FleetRegistryRecord, _ *platformstate.OperationRecord) {
+			r.VMHome["durableRebuildRetiredHome"] = map[string]any{"uid": "u-1"}
+		},
+		"nil vmInstance": func(r *platformstate.FleetRegistryRecord, _ *platformstate.OperationRecord) {
+			r.VMInstance = nil
+		},
+		"corrupt sample": func(r *platformstate.FleetRegistryRecord, _ *platformstate.OperationRecord) {
+			r.VMBootRecovery["bundleVersion"] = "installed"
+		},
+	} {
+		r, op := basePromoted()
+		mutate(r, op)
+		if !PromotedCandidateBootRecoveryBlocked(r, op) {
+			t.Errorf("%s: promoted guard accepted invalid state", name)
+		}
+	}
+}

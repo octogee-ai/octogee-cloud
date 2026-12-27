@@ -46,4 +46,30 @@ func TestCheckpointHistory(t *testing.T) {
 			t.Errorf("invalid history accepted: %v", err)
 		}
 	}
+
+	run("checkout", "-q", "-b", "local", head)
+	run("commit", "--allow-empty", "-m", "local work")
+	run("merge", "-q", "--no-ff", "-m", "join", reserved)
+	join, err := g.run(t.Context(), "", "", "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.verify(t.Context(), reserved, join); err != nil {
+		t.Errorf("a join that takes the file from its base was refused: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(g.directory, ".files", "manifest.json"), []byte("{\"changed\":true}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".files/manifest.json")
+	changed := run("commit", "--amend", "-m", "join with a change of its own")
+	if err := g.verify(t.Context(), reserved, changed); !errors.Is(err, ErrDiverged) {
+		t.Errorf("a join that changes the file itself was accepted: %v", err)
+	}
+
+	run("checkout", "-q", "-b", "stale", head)
+	run("commit", "--allow-empty", "-m", "more local work")
+	undone := run("merge", "-q", "--no-ff", "-s", "ours", "-m", "keep the older file", reserved)
+	if err := g.verify(t.Context(), reserved, undone); !errors.Is(err, ErrDiverged) {
+		t.Errorf("a join that undoes the file of its base was accepted: %v", err)
+	}
 }

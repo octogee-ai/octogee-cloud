@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"errors"
+	"maps"
 	"net/http"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -46,15 +47,16 @@ func scheduleUserDeletion(deps *ServerDeps) http.HandlerFunc {
 		respondMutationOutcome(w, r, deps.Auditor, mutation, http.StatusAccepted, nil, func(_ AuditClaim) (platformstate.DeletionPlan, MutationClassification, error) {
 			plan, err := deps.Store.ScheduleCustomerDeletion(r.Context(), platformstate.DeletionRequest{UID: uid, Actor: actor.UID, Now: deps.Now().UnixMilli(), EraseNow: immediate})
 			if err != nil {
-				status := 0
-				if errors.Is(err, platformstate.ErrDeletionMissing) {
-					status = 404
-				}
-				if errors.Is(err, platformstate.ErrDeletionConflict) {
-					status = 409
-				}
-				if status != 0 {
-					err = &HTTPRefusalError{Status: status, Body: map[string]any{"error": err.Error()}}
+				var conflict *platformstate.DeletionConflictError
+				switch {
+				case errors.Is(err, platformstate.ErrDeletionMissing):
+					err = &HTTPRefusalError{Status: 404, Body: map[string]any{"error": err.Error()}}
+				case errors.As(err, &conflict):
+					body := map[string]any{"error": conflict.Error()}
+					maps.Copy(body, conflict.Details)
+					err = &HTTPRefusalError{Status: 409, Body: body}
+				case errors.Is(err, platformstate.ErrDeletionConflict):
+					err = &HTTPRefusalError{Status: 409, Body: map[string]any{"error": err.Error()}}
 				}
 				return plan, MutationClassification{Outcome: "failed", Error: err.Error()}, err
 			}

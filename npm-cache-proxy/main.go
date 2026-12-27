@@ -47,6 +47,7 @@ func main() {
 	sharedTransport.MaxIdleConns = 256
 	sharedTransport.MaxIdleConnsPerHost = 128
 	sharedTransport.IdleConnTimeout = 90 * time.Second
+	sharedTransport.ResponseHeaderTimeout = 30 * time.Second
 	sharedClient := &http.Client{Transport: sharedTransport}
 	authorizer := NewCapabilityAuthorizer(apiURL, os.Getenv("OCTOGEE_API_SA_TOKEN_PATH"), sharedClient)
 	tokenProvider := NewArtifactTokenProvider(sharedClient)
@@ -69,6 +70,7 @@ func main() {
 		Addr:              fmt.Sprintf(":%d", port),
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       75 * time.Second,
 	}
 
 	logger.Info("npm-cache-proxy boot", map[string]any{

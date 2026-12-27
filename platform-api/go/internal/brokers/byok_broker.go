@@ -3,6 +3,7 @@ package brokers
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"slices"
@@ -39,6 +40,7 @@ type SubscriptionFlow struct {
 type ByokBrokerStore interface {
 	GetGatewayRoot(context.Context, string) (*platformstate.GatewayRoot, error)
 	GetFleetRegistry(context.Context, string) (*platformstate.FleetRegistryRecord, error)
+	GetAssignment(context.Context, string, string) (*platformstate.GatewayAssignment, error)
 	ListOperationsForUID(context.Context, string, string, []string) ([]platformstate.OperationRecord, error)
 	SubscriptionSummaries(context.Context, string) ([]map[string]any, error)
 	WithSubscriptionOwner(context.Context, string, bool, func() error) error
@@ -52,6 +54,7 @@ type ByokBrokerStore interface {
 	CreateSubscriptionFlow(ctx context.Context, flow SubscriptionFlow) error
 	GetSubscriptionFlow(ctx context.Context, flowID string) (*SubscriptionFlow, error)
 	ReadUserUsageSummary(ctx context.Context, uid string, nowMs int64) (*usageledger.OwnerUsageSummary, error)
+	ReadFundedBudgetLedger(ctx context.Context, ledgerKey string) (*usageledger.StoredFundedBudgetLedger, error)
 }
 
 type ByokBrokerDeps struct {
@@ -205,8 +208,8 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		user, err := findAssignedUserByAgentID(r.Context(), deps.Store, bound.GatewayID, agentID)
-		if err != nil || !userAllowsInteractive(user) {
+		user, _ := credentialOwner(r.Context(), deps.Store, bound, agentID, false)
+		if !userAllowsInteractive(user) {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -215,15 +218,12 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			return
 		}
 		nowMs := nowFn().UnixMilli()
-		summary, err := deps.Store.ReadUserUsageSummary(r.Context(), user.UID, nowMs)
+		res, err := buildAgentUsageStatus(r.Context(), deps, bound.GatewayID, user.UID, nowMs)
 		if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "agent usage unavailable")
 			return
 		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{
-			"uid":     user.UID,
-			"summary": summary,
-		})
+		server.WriteJSON(w, http.StatusOK, res.status)
 	})
 
 	mux.HandleFunc("POST /broker-inspect", func(w http.ResponseWriter, r *http.Request) {
@@ -243,41 +243,32 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "valid agentId and attested requester required")
 			return
 		}
-		user, err := findAssignedUserByAgentID(r.Context(), deps.Store, bound.GatewayID, agentID)
-		if err != nil || user == nil || user.UID != reqUID || (bound.OwnerUID != "" && bound.OwnerUID != user.UID) || !userAllowsInteractive(user) {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
+		authorize := func() *platformstate.PlatformUserRecord {
+			user, _ := credentialOwner(r.Context(), deps.Store, bound, agentID, false)
+			if user == nil || user.UID != reqUID || (bound.OwnerUID != "" && bound.OwnerUID != user.UID) || !userAllowsInteractive(user) {
+				return nil
+			}
+			if deps.TurnVerifier != nil && !deps.TurnVerifier(r.Context(), r, bound.GatewayID, agentID, user.UID, user) {
+				return nil
+			}
+			return user
 		}
-		if deps.TurnVerifier != nil && !deps.TurnVerifier(r.Context(), r, bound.GatewayID, agentID, user.UID, user) {
+		user := authorize()
+		if user == nil {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
 		nowMs := nowFn().UnixMilli()
-		summary, err := deps.Store.ReadUserUsageSummary(r.Context(), user.UID, nowMs)
+		payload, err := buildBrokerInspectPayload(r.Context(), deps, bound.GatewayID, user.UID, agentID, nowMs)
 		if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "broker inspection unavailable")
 			return
 		}
-		burstStart := usageledger.UsageWindowStartMs(nowMs)
-		weekStart := usageledger.WeekWindowStartMs(nowMs)
-		server.WriteJSON(w, http.StatusOK, map[string]any{
-			"schemaVersion": 1,
-			"agentId":       agentID,
-			"observedAt":    time.UnixMilli(nowMs).UTC().Format(time.RFC3339),
-			"summary":       summary,
-			"periods": map[string]any{
-				"burst": map[string]any{
-					"kind":     "fixed",
-					"startsAt": time.UnixMilli(burstStart).UTC().Format(time.RFC3339),
-					"resetAt":  time.UnixMilli(burstStart + 5*3600*1000).UTC().Format(time.RFC3339),
-				},
-				"week": map[string]any{
-					"kind":     "fixed",
-					"startsAt": time.UnixMilli(weekStart).UTC().Format(time.RFC3339),
-					"resetAt":  time.UnixMilli(weekStart + 7*24*3600*1000).UTC().Format(time.RFC3339),
-				},
-			},
-		})
+		if authorize() == nil {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, payload)
 	})
 
 	mux.HandleFunc("POST /byosub-user", func(w http.ResponseWriter, r *http.Request) {
@@ -298,6 +289,10 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 		u, err := deps.Store.GetUser(r.Context(), uid)
 		if err != nil || !userAllowsInteractive(u) || u.Slug == nil || u.Gateway == nil || u.Gateway.GatewayID != bound.GatewayID {
 			server.WriteError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		if !sharedAssignmentAllowsBroker(r.Context(), deps.Store, bound, u) {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
 		var refProvider any
@@ -392,16 +387,14 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 				slug = *user.Slug
 			}
 			issued, err := deps.TokenStore.IssueToken(r.Context(), IssueModelTokenInput{
-				GatewayID:                 bound.GatewayID,
-				OwnerUID:                  user.UID,
-				Provider:                  provider,
-				Purpose:                   purpose,
-				SecretName:                agentCredentialSecretName(bound.GatewayID, user.UID, provider, purpose),
-				PointerKey:                "agent-model-token:" + bound.GatewayID + ":" + user.UID + ":" + provider + ":" + purpose,
-				PreservePreviousOnReissue: true,
-				TTLSeconds:                &ttlSec,
-				Limits:                    grant.Limits,
-				Policy:                    grant.Policy,
+				GatewayID:  bound.GatewayID,
+				OwnerUID:   user.UID,
+				Provider:   provider,
+				Purpose:    purpose,
+				SecretName: agentCredentialSecretName(bound.GatewayID, user.UID, provider, purpose),
+				TTLSeconds: &ttlSec,
+				Limits:     grant.Limits,
+				Policy:     grant.Policy,
 				Trace: map[string]any{
 					"source":    "shared_agent_model_token",
 					"ownerSlug": slug,
@@ -428,6 +421,7 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			}, nil
 		})
 		if err != nil {
+			slog.ErrorContext(r.Context(), "agent model token was not issued", "gatewayId", bound.GatewayID, "err", err)
 			server.WriteError(w, http.StatusServiceUnavailable, "token_issue_failed")
 			return
 		}
@@ -462,7 +456,7 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			return
 		}
 		user, err := findAssignedUserByAgentID(r.Context(), deps.Store, bound.GatewayID, agentID)
-		if err != nil || !userAllowsInteractive(user) {
+		if err != nil || !userAllowsInteractive(user) || !sharedAssignmentAllowsBroker(r.Context(), deps.Store, bound, user) {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -508,6 +502,10 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
+		if !sharedAssignmentAllowsBroker(r.Context(), deps.Store, bound, owner) {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
 		flowOut := map[string]any{
 			"uid":       data.UID,
 			"gatewayId": data.GatewayID,
@@ -538,6 +536,10 @@ func (p *PlatformStateByokStore) FindUserBySlug(ctx context.Context, slug string
 
 func (p *PlatformStateByokStore) ListUsersByGateway(ctx context.Context, gatewayID string) ([]platformstate.PlatformUserRecord, error) {
 	return p.Store.Users.ListByGateway(ctx, gatewayID, platformstate.IsolatedGatewayFilter{})
+}
+
+func (p *PlatformStateByokStore) GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error) {
+	return p.Store.Gateways.GetAssignment(ctx, gatewayID, uid)
 }
 
 func (p *PlatformStateByokStore) GetModelCredential(ctx context.Context, uid string) (*platformstate.ModelCredentialRecord, error) {
@@ -580,4 +582,11 @@ func (p *PlatformStateByokStore) ReadUserUsageSummary(ctx context.Context, uid s
 		return nil, err
 	}
 	return &s, nil
+}
+
+func (p *PlatformStateByokStore) ReadFundedBudgetLedger(ctx context.Context, ledgerKey string) (*usageledger.StoredFundedBudgetLedger, error) {
+	if p.Ledger == nil {
+		return nil, nil
+	}
+	return p.Ledger.ReadFundedBudgetLedger(ctx, ledgerKey)
 }

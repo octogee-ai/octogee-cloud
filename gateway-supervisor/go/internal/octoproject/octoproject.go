@@ -552,9 +552,11 @@ func prepareBlobPath(root, relative string, entry ManifestEntry, prior *Manifest
 	return nil, errors.New("project blob would overwrite an existing committed file")
 }
 
+var defaultBlobHTTPClient = &http.Client{Timeout: blobDeadline}
+
 func doGetNoRedirect(ctx context.Context, httpClient *http.Client, rawURL string) (*http.Response, error) {
 	if httpClient == nil {
-		httpClient = &http.Client{}
+		httpClient = defaultBlobHTTPClient
 	}
 	cloned := *httpClient
 	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {

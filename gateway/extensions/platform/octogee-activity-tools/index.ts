@@ -1,4 +1,4 @@
-import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
+import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { registerActivityPlugin } from "./plugin-runtime-native.js";
 import { createEdgeRelayClient, podRelayToken } from "./edge-relay-client.js";
 import { registerFinalReplyNotifications } from "./final-reply-notifications.js";

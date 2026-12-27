@@ -22,8 +22,8 @@ permissions:
 
 env:
   KIND_AGENT_MODEL: ${{ inputs.luna_diagnostic && 'platform-openrouter/openai/gpt-6-luna' || 'platform-openrouter/meta/muse-ember' }}
-  OCTOGEE_FLEET_VERSION: v0.7.0
-  OCTOGEE_FLEET_COMMIT: 08f85692dad812c51c88d6212938877c5c557494
+  OCTOGEE_FLEET_VERSION: v0.8.1
+  OCTOGEE_FLEET_COMMIT: c977054843ad9bf5b5613f419e922d29c0df203f
 
 jobs:
   build:
@@ -79,7 +79,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24.22.1
+          node-version: 24.24.0
       - name: Cache octogee-fleet binary
         id: fleet-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -165,7 +165,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24.22.1
+          node-version: 24.24.0
       - name: Cache octogee-fleet binary
         id: fleet-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -197,6 +197,9 @@ jobs:
           fi
           OCTOGEE_KIND_STATE="$RUNNER_TEMP/kind-state" \
             scripts/ops/kind-install.sh up --pull --manifest="$RUNNER_TEMP/build-manifest/image-manifest.json"
+      - name: Verify isolated gateway namespace PSA and ValidatingAdmissionPolicy
+        run: |
+          node scripts/ops/kind-isolated-namespace-psa.mjs --state="$RUNNER_TEMP/kind-state/octogee"
       - name: Run the isolated gateway lifecycle smoke
         env:
           OCTOGEE_KIND_ISOLATED_TEAMMATE: ada
@@ -238,7 +241,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24.22.1
+          node-version: 24.24.0
       - name: Select the previous build
         id: previous
         env:

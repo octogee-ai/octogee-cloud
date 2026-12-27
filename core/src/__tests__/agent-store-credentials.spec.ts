@@ -291,11 +291,11 @@ describe("agent-store ownership transfer between slots", () => {
 describe("held return store custody", () => {
   it("excludes the destination slot role and try-locks only the move's subjects", async () => {
     on("pg_try_advisory_xact_lock", rows({ acquired: true }));
-    on("WITH roles AS", rows({ found: 1, source_owns: true, target_grants: false, target_locks: false, target_sessions: false }));
+    on("WITH RECURSIVE roles AS", rows({ found: 1, source_owns: true, target_grants: false, target_locks: false, target_sessions: false }));
     const verify = createHeldReturnStoreCustodyVerifier(ADMIN_DSN, { serializeCredentialChanges: true });
     await verify({ uid: "uid-alice", sourceGatewayId: "isolated-alice", targetGatewayId: "shared-t", schemas: ["agent_alice"] });
 
-    const custody = state.calls.find(call => call.sql.includes("WITH roles AS"))!;
+    const custody = state.calls.find(call => call.sql.includes("WITH RECURSIVE roles AS"))!;
     expect(custody.params.slice(0, 4)).toEqual([loginRole("isolated-alice"), loginRole("shared-t"), builderRole("uid-alice"), slotRole("shared-t")]);
     expect(custody.sql).toContain("LEFT JOIN pg_roles shared ON shared.rolname = $4");
     expect(tryLockKeys()).toEqual([
@@ -332,12 +332,11 @@ describe("agent-store credential retirement", () => {
 
 describe("agent-store erasure across Shared slots", () => {
   it("ignores another user's agent store held by a Shared slot role", async () => {
-    on("SELECT n.nspname, r.rolname FROM pg_namespace n", rows({ nspname: "agent_bob", rolname: slotRole("shared-a") }));
-    on("c.relname = 'schema_meta' AND c.relkind = 'r'", rows({}));
-    on(`SELECT agent_id FROM "agent_bob".schema_meta`, rows({ agent_id: "octogee-bob-coach" }));
+    on("WITH candidates AS", rows({ nspname: "agent_bob", oid: "1001", rolname: slotRole("shared-a"), has_schema_meta_table: true, bad_meta_type: false }));
+    on(`FROM "agent_bob".schema_meta`, rows());
     await expect(assertNoUserAgentStores(ADMIN_DSN, { uid: "uid-alice", slug: "alice" })).resolves.toBeUndefined();
 
-    on(`SELECT agent_id FROM "agent_bob".schema_meta`, rows({ agent_id: "octogee-alice-coach" }));
+    on(`FROM "agent_bob".schema_meta`, rows({ nspname: "agent_bob", agent_id: "octogee-alice-coach" }));
     await expect(assertNoUserAgentStores(ADMIN_DSN, { uid: "uid-alice", slug: "alice" })).rejects.toThrow("PostgreSQL agent stores remain");
   });
 

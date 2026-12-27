@@ -92,7 +92,7 @@ glm-controller:
   resources:
     requests:
       cpu: 100m
-      memory: 256Mi
+      memory: 128Mi
   deploymentTargets:
     schemaVersion: 1
     activeTargets:
@@ -171,6 +171,11 @@ glm-controller:
         API_PUBLIC_URL: http://localhost:3001
         SITE_URL: http://localhost:4321
 
+# Local Kind development keeps default-deny NetworkPolicies disabled;
+# GKE environments opt in with enforceDefaultDeny: true and cluster CIDRs.
+networkPolicy:
+  enforceDefaultDeny: false
+
 gatewayFleet:
   computeClass:
     enabled: false
@@ -184,7 +189,7 @@ llmBroker:
   resources:
     requests:
       cpu: 25m
-      memory: 128Mi
+      memory: 64Mi
 
 npmCacheProxy:
   enabled: false

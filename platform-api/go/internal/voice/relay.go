@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/ws"
@@ -18,7 +19,6 @@ import (
 
 const (
 	VoiceRelaySTTPath         = "/internal/voice/stt"
-	VoiceRelayAPIPublicWSPath = "/api/voice/relay"
 	OpenAILiveRelayPath       = "/internal/voice/openai/live"
 	OpenAILiveModel           = "gpt-live-1"
 	MaxSTTSessionsPerGateway  = 4
@@ -140,7 +140,7 @@ func NewVoiceRelayRoutesHandler(deps VoiceRelayDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "text required")
 			return
 		}
-		if len(text) > TTSMaxInputChars {
+		if jstext.Length(text) > TTSMaxInputChars {
 			server.WriteError(w, http.StatusRequestEntityTooLarge, "text exceeds character limit")
 			return
 		}
@@ -211,10 +211,6 @@ type VoiceRelayUpgradeDeps struct {
 	STTDeps   STTSessionDeps
 	Authorize func(r *http.Request) (VoiceUpgradeAuthResult, error)
 	Logger    *servicelogger.Logger
-}
-
-func MatchesVoiceRelayUpgradePath(path string) bool {
-	return path == VoiceRelaySTTPath || path == VoiceRelayAPIPublicWSPath
 }
 
 func NewVoiceRelayUpgradeHandler(deps VoiceRelayUpgradeDeps) http.Handler {

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -17,9 +18,11 @@ import (
 )
 
 const (
-	retryLimit        = 3
-	retryHistoryLimit = 20
-	stallInterval     = int64(30 * time.Minute / time.Millisecond)
+	retryLimit            = 3
+	retryHistoryLimit     = 20
+	stallInterval         = int64(30 * time.Minute / time.Millisecond)
+	closingLimit          = int64(time.Hour / time.Millisecond)
+	quickReadinessDelayMs = int64(5_000)
 )
 
 var errGatewayConflict = errors.New("conflicting operation gateway IDs")
@@ -84,6 +87,16 @@ func repeatedFailures(op platformstate.OperationRecord) operationStall {
 }
 
 func failureMessage(kind string, cause error) string {
+	if kind == "migrate-user" && errors.Is(cause, errPrivateCoachLegacyTarget) {
+		return errPrivateCoachLegacyTarget.Error()
+	}
+	if kind == "migrate-user" && errors.Is(cause, errPrivateCoachPending) {
+		return errPrivateCoachPending.Error()
+	}
+	var fact *readableFact
+	if errors.As(cause, &fact) {
+		return fact.Error()
+	}
 	digest := sha256.Sum256([]byte(cause.Error()))
 	return fmt.Sprintf("%s failed (%x)", kind, digest[:8])
 }
@@ -118,40 +131,53 @@ func legacyReadinessDue(op platformstate.OperationRecord, now int64) bool {
 	if streak.streak >= 3 {
 		delay = 480000
 	}
-	return now-last >= 30000 && *op.NextAttemptAt-last == delay
+	return now-last >= quickReadinessDelayMs && *op.NextAttemptAt-last == delay
 }
 
-func quickReadinessPoll(op platformstate.OperationRecord, cause error) bool {
+func quickReadinessPoll(op platformstate.OperationRecord, cause error, now int64) bool {
 	if op.Kind == "prewarm-gateway" {
-		return op.Output["prewarmState"] == "booting"
+		return op.Output["prewarmState"] == "booting" || isDependencyWait(cause)
 	}
-	return op.Kind == "migrate-user" && op.Status == "pending" && len(op.Steps) == 0 && op.StartedAt == nil && op.FirstStartedAt == nil &&
-		op.SchedulerHandoff == nil && op.CutoverCommittedAt == nil && op.Input["durableRebuild"] != true &&
-		(errors.Is(cause, errMovePodNotReady) || errors.Is(cause, errMoveRosterMounting))
+	if accountClosing(op) {
+		// These never park, so a wait that outlasts the stall interval must slow
+		// down here.
+		prior := repeatedFailures(op)
+		return isDependencyWait(cause) && (prior.cause != failureMessage(op.Kind, cause) || now-prior.stuck < stallInterval)
+	}
+	if op.Kind != "migrate-user" || op.Input["durableRebuild"] == true {
+		return false
+	}
+	if isDependencyWait(cause) {
+		return true
+	}
+	return op.Status == "pending" && len(op.Steps) == 0 && op.StartedAt == nil && op.FirstStartedAt == nil &&
+		op.SchedulerHandoff == nil && op.CutoverCommittedAt == nil &&
+		(errors.Is(cause, errMovePodNotReady) || errors.Is(cause, errMoveRosterMounting) || errors.Is(cause, errPrivateCoachPending))
 }
 
-func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformstate.OperationRecord, start int64, cause error) error {
+func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformstate.OperationRecord, start int64, cause error) (bool, error) {
 	if ctx.Err() != nil || op.CancellationRequestedAt != nil || op.SupersededBy != nil {
-		return nil
+		return true, nil
 	}
 	now := d.now().UnixMilli()
 	attempts, h := retryHistory(op)
 	attempts++
 	// Never persist provider response bodies or customer details in diagnostics.
 	message := failureMessage(op.Kind, cause)
-	terminal := errors.Is(cause, errGatewayConflict) && op.Status == "pending"
 	classification := "transient"
-	if terminal {
-		classification = "terminal"
-		message = errGatewayConflict.Error()
+	switch {
+	case errors.Is(cause, errGatewayConflict) && op.Status == "pending":
+		classification, message = "terminal", errGatewayConflict.Error()
+	case op.Kind == "erase-user" && op.Status == "running" && errors.Is(cause, errOpenShellCleanupScope):
+		classification, message = "terminal", errOpenShellCleanupScope.Error()
 	}
 	a := map[string]any{"attempt": attempts, "startedAt": start, "completedAt": now, "error": message, "classification": classification, "steps": []any{}}
-	fast := quickReadinessPoll(op, cause)
+	fast := quickReadinessPoll(op, cause, now)
 	history := append(slices.Clone(h), a)
-	// At 30s per poll, a sliding window of 20 loses the first three
-	// failures before the 30-minute park deadline. Preserve their timestamps
-	// on the newest attempt only while the entire window is one streak.
-	if fast && len(history) > retryHistoryLimit {
+	// A sliding window of 20 loses the first three failures, at 5s per poll
+	// before the 30-minute park deadline. Preserve their timestamps on the
+	// newest attempt only while the entire window is one streak.
+	if len(history) > retryHistoryLimit {
 		if prior := repeatedFailures(op); prior.streak == len(h) && prior.cause == message {
 			a["stuckSince"], a["stalledSince"] = prior.stuck, prior.stalled
 		}
@@ -161,7 +187,7 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 	if op.Kind == "migrate-user" && op.Status == "running" {
 		out := maps.Clone(op.Output)
 		if out == nil {
-			return nil
+			return false, nil
 		}
 		out["retryHistory"], out["retryCount"] = history, attempts
 		op.Output, patch["output"] = out, out
@@ -170,12 +196,13 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 		patch["attempts"], patch["attemptHistory"] = attempts, history
 	}
 	streak := repeatedFailures(op).streak
-	if terminal || streak >= retryLimit && (op.Kind == "add-gateway" || op.Kind == "gateway-vm" && (op.Input["action"] == "start" || op.Input["action"] == "stop")) {
+	failed := classification == "terminal" || streak >= retryLimit && (op.Kind == "add-gateway" || op.Kind == "gateway-vm" && (op.Input["action"] == "start" || op.Input["action"] == "stop"))
+	if failed {
 		patch["status"], patch["error"], patch["completedAt"], patch["nextAttemptAt"] = "failed", message, now, platformstate.Clear
 	} else {
 		delay := []int64{30000, 120000, 480000}[min(2, max(0, streak-1))]
 		if fast {
-			delay = 30000
+			delay = quickReadinessDelayMs
 		}
 		patch["nextAttemptAt"] = now + delay
 	}
@@ -184,13 +211,139 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 	e := d.store.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 	var stale *platformstate.FenceMismatchError
 	if errors.As(e, &stale) {
-		return nil
+		return true, nil
 	}
-	return e
+	return !failed, e
+}
+
+func accountClosing(op platformstate.OperationRecord) bool {
+	return op.Kind == "suspend-user" || op.Kind == "erase-user"
+}
+
+// closingOverdue reports an account closing that runs longer than expected,
+// whether or not its attempts fail: the owner's computer may still cost money,
+// or their data outlives its deadline.
+func (d *deploymentReconciler) closingOverdue(ctx context.Context, op platformstate.OperationRecord, now int64) (bool, error) {
+	due := op.CreatedAt
+	switch op.Kind {
+	case "suspend-user":
+	case "erase-user":
+		if op.NextAttemptAt != nil && *op.NextAttemptAt > now+closingLimit {
+			return false, nil
+		}
+		job, err := d.store.Jobs.GetDeletion(ctx, textField(op.Input, "deletionId"))
+		if err != nil || job == nil {
+			return false, err
+		}
+		due = job.EraseAfter
+	default:
+		return false, nil
+	}
+	return now-due >= closingLimit, nil
+}
+
+func closingOverdueSample(sample adminapi.StalledOperationSample, op platformstate.OperationRecord, active []platformstate.OperationRecord) adminapi.StalledOperationSample {
+	sample.Reason, sample.State = "account-closing", "overdue"
+	sample.QueuedOperations = len(queuedBehind(op, active))
+	return sample
+}
+
+// failedClosings reports the closings that ended as failed while their account
+// is not yet suspended or erased. Nothing retries those.
+func (d *deploymentReconciler) failedClosings(ctx context.Context) ([]adminapi.StalledOperationSample, error) {
+	var samples []adminapi.StalledOperationSample
+	for kind, unfinished := range map[string][]string{
+		"suspend-user": {"suspension_pending", "suspending"},
+		"erase-user":   {"suspension_pending", "suspending", "hibernating"},
+	} {
+		ops, err := d.store.Journal.ListOperationsByKind(ctx, kind, "failed", "rolled-back")
+		if err != nil {
+			return samples, err
+		}
+		for _, op := range ops {
+			job, err := d.store.Jobs.GetDeletion(ctx, textField(op.Input, "deletionId"))
+			if err != nil {
+				return samples, err
+			}
+			if job != nil && slices.Contains(unfinished, job.Status) {
+				samples = append(samples, adminapi.StalledOperationSample{OperationID: op.ID, Kind: op.Kind, Reason: "account-closing-failed", State: "overdue"})
+			}
+		}
+	}
+	return samples, nil
+}
+
+// heldSharedDrains reports the last failed automatic move of each user still on
+// a draining Shared gateway. The placement pass skips those users, and the
+// gateway cannot retire until an operator moves them. Every move refuses an
+// inactive account, so its state does not page.
+func (d *deploymentReconciler) heldSharedDrains(ctx context.Context, active []platformstate.OperationRecord) ([]adminapi.StalledOperationSample, error) {
+	roots, err := d.store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{GatewayClass: "shared"})
+	if err != nil {
+		return nil, err
+	}
+	roots = slices.DeleteFunc(roots, func(root platformstate.GatewayRoot) bool { return root.DesiredStatus != "draining" })
+	if len(roots) == 0 {
+		return nil, nil
+	}
+	scaler, err := d.store.ControllerState.GetSharedPoolScaler(ctx)
+	if err != nil {
+		return nil, err
+	}
+	paired := map[string]string{}
+	if scaler != nil {
+		for _, pair := range scaler.Replacements {
+			paired[textField(pair, "sourceGatewayId")] = textField(pair, "targetGatewayId")
+		}
+	}
+	moving := map[string]bool{}
+	for _, op := range active {
+		if op.Kind == "migrate-user" {
+			moving[value(op.InputUID)] = true
+		}
+	}
+	var samples []adminapi.StalledOperationSample
+	for _, root := range roots {
+		target := paired[root.GatewayID]
+		rows, err := d.store.Gateways.ListAssignments(ctx, root.GatewayID, 0)
+		if err != nil {
+			return samples, err
+		}
+		for _, a := range rows {
+			if moving[a.UID] {
+				continue
+			}
+			ops, err := d.store.Journal.ListOperationsForUID(ctx, a.UID, "migrate-user", []string{"failed", "rolled-back", "cancelled"})
+			if err != nil {
+				return samples, err
+			}
+			var last *platformstate.OperationRecord
+			for i, op := range ops {
+				if value(op.Origin) == "automatic" && op.Input["source"] == "continuous-placement-policy" && op.Input["fromGatewayId"] == root.GatewayID &&
+					(target == "" || op.Input["toGatewayId"] == target) && op.CreatedAt >= a.CreatedAt && (last == nil || op.CreatedAt > last.CreatedAt) {
+					last = &ops[i]
+				}
+			}
+			if last == nil {
+				continue
+			}
+			owner, err := d.store.Users.Get(ctx, a.UID)
+			if err != nil {
+				return samples, err
+			}
+			state := "parked"
+			if !adminapi.AccountAllowsInteractiveAccess(owner) {
+				state = "account-inactive"
+			}
+			samples = append(samples, adminapi.StalledOperationSample{OperationID: last.ID, Kind: last.Kind, Reason: "shared-drain-held", State: state})
+		}
+	}
+	return samples, nil
 }
 
 func queuedBehind(op platformstate.OperationRecord, active []platformstate.OperationRecord) []string {
 	keys := resources(op)
+	unstartedParked := parkedUnstartedSharedMove(op)
 	ids := []string{}
 	for _, other := range active {
 		if other.ID == op.ID || other.Status != "pending" {
@@ -201,6 +354,9 @@ func queuedBehind(op platformstate.OperationRecord, active []platformstate.Opera
 			continue
 		}
 		for _, k := range resources(other) {
+			if unstartedParked && strings.HasPrefix(k, "g:shared-") && other.Kind != "retire-gateway" {
+				continue
+			}
 			if slices.Contains(keys, k) {
 				ids = append(ids, other.ID)
 				break
@@ -212,9 +368,6 @@ func queuedBehind(op platformstate.OperationRecord, active []platformstate.Opera
 }
 
 func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *adminapi.MetricsRegistry) error {
-	// Do not change an operation revision underneath a worker in an external call.
-	d.operationsMu.Lock()
-	defer d.operationsMu.Unlock()
 	active, e := d.store.Journal.ListOperationsByStatus(ctx, []string{"running", "pending"})
 	if e != nil {
 		return e
@@ -227,12 +380,28 @@ func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *admin
 			continue
 		}
 		sample := adminapi.StalledOperationSample{OperationID: op.ID, Kind: op.Kind, State: "retrying"}
+		overdue, e := d.closingOverdue(ctx, op, now)
+		if e != nil {
+			errs = append(errs, e)
+		}
 		if op.StallPark != nil && op.StallPark["resumedAt"] == nil {
 			sample.Reason, sample.State = textField(op.StallPark, "reason"), "parked"
 		} else if (op.Kind == "migrate-user" || op.Kind == "prewarm-gateway") && op.Status == "running" && len(selectOperations([]platformstate.OperationRecord{op}, 1<<62)) == 0 {
 			// A legacy receipt cannot safely be converted to the native transfer
 			// protocol. Keep its claim intact and make the blocked cutover visible.
 			sample.Reason, sample.State = "controller-incompatible", "parked"
+		} else if op.Kind == "migrate-user" && op.Status == "running" && op.Input["durableRebuild"] == true &&
+			op.Output["sharedRebuildVersion"] == "1" && op.CutoverCommittedAt == nil && number(op.Output["stalledSince"]) > 0 {
+			// The rebuild worker owns the failure streak and parking. Keep the
+			// alert visible even between retries without claiming the operation.
+			sample.Reason = "repeated-failure"
+		} else if op.Kind == "migrate-user" && op.Status == "running" && op.Input["durableRebuild"] == true && op.CutoverCommittedAt != nil {
+			// The rebuild worker does not park a move after its cutover, but the
+			// user's projects cannot change until the move ends.
+			if now-*op.CutoverCommittedAt < stallInterval {
+				continue
+			}
+			sample.Reason, sample.State = "unfinished-after-cutover", "parked"
 		} else {
 			if op.Output["gatewayCompatibilityPending"] == true || op.Input["durableRebuild"] == true {
 				continue
@@ -246,23 +415,44 @@ func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *admin
 				}
 			}
 			if s.stalled <= 0 || s.stalled > now {
+				if overdue {
+					samples = append(samples, closingOverdueSample(sample, op, active))
+				}
 				continue
 			}
 			if s.queued == nil {
 				s.queued = queuedBehind(op, active)
 			}
 			sample.Reason = s.reason
-			park := now-s.stalled >= stallInterval && op.Kind != "erase-user" && op.Kind != "suspend-user"
-			if err := d.journalStall(ctx, op, s, now, park); err != nil {
-				errs = append(errs, err)
-			} else if park {
-				sample.State = "parked"
+			park := now-s.stalled >= stallInterval && !accountClosing(op)
+			if !d.isOperationInFlight(op.ID) {
+				if err := d.journalStall(ctx, op, s, now, park); err != nil {
+					errs = append(errs, err)
+				} else if park {
+					sample.State = "parked"
+				}
 			}
+		}
+		if overdue {
+			samples = append(samples, closingOverdueSample(sample, op, active))
+			continue
 		}
 		sample.QueuedOperations = len(queuedBehind(op, active))
 		samples = append(samples, sample)
 	}
-	metrics.RecordStalledOperations(samples)
+	// A scan that could not finish keeps its last complete result, so a read
+	// error does not end an alert.
+	if failed, e := d.failedClosings(ctx); e != nil {
+		errs = append(errs, e)
+	} else {
+		d.failedClosingSamples = failed
+	}
+	if held, e := d.heldSharedDrains(ctx, active); e != nil {
+		errs = append(errs, e)
+	} else {
+		d.heldDrainSamples = held
+	}
+	metrics.RecordStalledOperations(slices.Concat(samples, d.failedClosingSamples, d.heldDrainSamples))
 	return errors.Join(errs...)
 }
 

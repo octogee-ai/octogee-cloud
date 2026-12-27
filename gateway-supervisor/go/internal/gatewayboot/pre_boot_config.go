@@ -3,6 +3,8 @@ package gatewayboot
 import (
 	"context"
 	"fmt"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/publishgatewaytoken"
 )
 
 const publishSetupIncompleteExit = 2
@@ -50,20 +52,22 @@ func PublishGatewayTokenAndHarden(deps *BootDeps, gatewayID string, openclawConf
 		if deps.Env["GCP_PROJECT_ID"] == "" {
 			deps.Log("gateway auth token Secret Manager publish requested but GCP_PROJECT_ID is unset; skipping")
 		} else {
-			result, err := deps.Spawn.Run(deps.Paths.NodeBinary, []string{deps.Paths.PublishGatewayToken}, SpawnRunOptions{
-				Env: cloneEnv(deps.Env),
-				Ctx: ctx,
-			})
-			if err != nil {
-				return err
+			var status int
+			if deps.PublishGatewayToken != nil {
+				status = deps.PublishGatewayToken(ctx, deps.Env, deps.Log)
+			} else {
+				status = publishgatewaytoken.Publish(ctx, publishgatewaytoken.Options{
+					Getenv: func(k string) string { return deps.Env[k] },
+					Log:    deps.Log,
+				})
 			}
-			if result.Status == 0 {
+			if status == 0 {
 				deps.Log(fmt.Sprintf("gateway auth token published to Secret Manager (gateway-auth-token-%s)", gatewayID))
-			} else if result.Status == publishSetupIncompleteExit {
+			} else if status == publishSetupIncompleteExit {
 				logPublishSetupIncomplete(deps.Log)
 				return &BootExitError{ExitCode: 1}
 			} else {
-				deps.Log(fmt.Sprintf("WARN: publish-gateway-token.mjs exit=%d (transient) — chat-proxy will reject upstream WS until the next successful publish; not crash-looping since gateway can serve ops traffic meanwhile", result.Status))
+				deps.Log(fmt.Sprintf("WARN: publish-gateway-token exit=%d (transient) — chat-proxy will reject upstream WS until the next successful publish; not crash-looping since gateway can serve ops traffic meanwhile", status))
 			}
 		}
 	} else {

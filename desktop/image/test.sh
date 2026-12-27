@@ -144,9 +144,21 @@ image_id="$(vssh 'cat /etc/octogee-computer-image 2>/dev/null || echo unknown')"
 vssh 'sudo systemd-analyze verify /etc/systemd/system/octo-*.service'
 boot="$(vssh 'systemd-analyze 2>/dev/null | head -1')"
 modules="$(vssh 'lsmod | grep -c -E "^vkms|^vgem"')"
-units="$(vssh 'systemctl is-active octo-seatd.service octo-desktop.service docker.service octo-desktop-lifecycle.service octo-gateway-agent.service | tr "\n" " "')"
 [[ "$modules" == 2 ]] || { echo "required DRM modules missing: ${modules}/2 loaded" >&2; exit 1; }
-read -r -a unit_states <<< "$units"
+# OpenShell's first start pulls its pinned images and creates the workspace.
+# The registration agent is ordered after that service. SSH can be ready first.
+deadline=$((SECONDS + 90))
+while :; do
+  units="$(vssh 'systemctl is-active octo-seatd.service octo-desktop.service docker.service octo-desktop-lifecycle.service octo-gateway-agent.service | tr "\n" " "')"
+  read -r -a unit_states <<< "$units"
+  [[ "${OCTOGEE_INSTALL_OPENSHELL:-0}" == 1 ]] || break
+  case "${unit_states[*]}" in
+    "active active active active inactive"|"active active active active activating") ;;
+    *) break ;;
+  esac
+  (( SECONDS < deadline )) || break
+  sleep 2
+done
 [[ "${unit_states[*]}" == 'active active active active active' ]] || { echo "required units are not active: $units" >&2; exit 1; }
 home_disk="$(vssh 'systemctl show octo-home-disk.service --property=Result --value; findmnt -no SOURCE /srv/octogee; findmnt -no SOURCE /home/octo')"
 [[ "$home_disk" == success*"/dev/"*"[/desktop-home]"* ]] || { echo "octo-home-disk did not mount the home disk: $home_disk" >&2; vssh 'journalctl -u octo-home-disk --no-pager | tail -20' >&2 || true; exit 1; }
@@ -160,6 +172,24 @@ read -r luks_volumes root_bytes <<< "${encrypted_root//$'\n'/ }"
 [[ "$luks_volumes" == 1 && "$root_bytes" =~ ^[0-9]+$ ]] && (( root_bytes > (BOOT_DISK_GB - 3) * 1024 ** 3 )) || { echo "root is not a LUKS volume grown to the ${BOOT_DISK_GB} GB boot disk: ${encrypted_root//$'\n'/ }" >&2; exit 1; }
 wait_desktop
 t_desktop=$(date +%s)
+landlock="$(vssh 'grep -qw landlock /sys/kernel/security/lsm && echo active || echo missing')"
+[[ "$landlock" == active ]] || { echo "Landlock LSM is not active in /sys/kernel/security/lsm: $landlock" >&2; exit 1; }
+docker_user_firewall="$(vssh 'sudo iptables -w -C DOCKER-USER -d 169.254.0.0/16 -j REJECT >/dev/null 2>&1 && echo active || echo missing')"
+[[ "$docker_user_firewall" == active ]] || { echo "DOCKER-USER metadata deny rule (169.254.0.0/16) is not active: $docker_user_firewall" >&2; exit 1; }
+openshell_version="$(vssh 'if [ -x /usr/local/bin/openshell ]; then /usr/local/bin/openshell --version; else echo not-installed; fi')"
+check_openshell() {
+  [[ "${OCTOGEE_INSTALL_OPENSHELL:-0}" == 1 ]] || return 0
+  local sandbox_image
+  [[ "$openshell_version" == *"${OPENSHELL_VERSION:-0.1.12}"* ]] || { echo "required OpenShell version missing" >&2; exit 1; }
+  vssh 'sudo systemctl is-active --quiet octo-openshell-gateway.service && sudo /usr/local/bin/octo-openshell-gateway check && sudo systemctl is-active --quiet octo-openshell-quota.service && sudo /usr/local/bin/octo-openshell-quota check'
+  sandbox_image="${OCTOGEE_DESKTOP_OPENSHELL_IMAGE:-$REGISTRY/octogee-openshell-sandbox@sha256:c969c6a9e3053a1444a4b5a674ebfeb6c3609179b311327fc5e19fc9b23c4075}"
+  desktop_registry_image octogee-openshell-sandbox "OpenShell sandbox" "$sandbox_image" "$REGISTRY" || exit 2
+  vssh "sudo timeout 360 bash -s -- $sandbox_image openshell-smoke" < "$HERE/openshell-quota/openshell-smoke.sh"
+}
+check_openshell
+if [[ "$openshell_version" != not-installed ]]; then
+  [[ -n "$openshell_version" ]] || { echo "openshell is installed at /usr/local/bin/openshell but --version produced empty output" >&2; exit 1; }
+fi
 if [[ "$SMOKE" == 1 ]]; then
   log "boot smoke passed: ${image_id}, desktop ready after $((t_desktop - t_create)) s, both runtime images present"
   exit 0
@@ -194,6 +224,10 @@ if [[ "$STOP_START" == 1 ]]; then
   check_gateway_image
   check_edge_image
   wait_desktop
+  if [[ "${OCTOGEE_INSTALL_OPENSHELL:-0}" == 1 ]]; then
+    vssh 'timeout 90 bash -c "until systemctl is-active --quiet octo-openshell-gateway.service; do sleep 2; done"'
+    check_openshell
+  fi
   vssh 'python3 -' < "$HERE/../acceptance/display-resize.py"
   after="$(vssh 'cat ~/persist-marker 2>/dev/null; if test -f ~/.config/octogee-chromium/Default/Cookies; then echo profile-present; fi')"
   if [[ "$after" == *"$marker"* && "$after" == *profile-present* ]]; then persist="yes ($((t_back - t_start)) s start to ssh)"; else persist="NO: $after"; fi
@@ -214,6 +248,9 @@ cat <<RESULT
 | Root filesystem growth (octo-grow-root) | ${grow_root} |
 | Root volume | LUKS, $((root_bytes / 1024 ** 3)) GiB of a ${BOOT_DISK_GB} GB boot disk |
 | zram swap | /dev/zram0, zstd, swappiness ${swappiness} |
+| Landlock LSM | ${landlock} |
+| DOCKER-USER metadata deny | ${docker_user_firewall} |
+| OpenShell CLI | ${openshell_version} |
 | Desktop service restarts needed | 0 |
 | Chromium window (the Desk app window) | "${chromium_title}" |
 | Accessibility bus | ${accessibility} |

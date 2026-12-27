@@ -28,7 +28,7 @@ function fakeCluster() {
   const gitGet = vi.fn(async (owner: boolean, path: string) => {
     if (path === "/api/v1/user") return { login: owner ? "ws-lin" : "ws-ada" };
     if (!owner && !admitted) throw DENIED;
-    if (path === REPO) return { private: true, default_branch: "main", permissions: { pull: true, push: owner } };
+    if (path === REPO) return { private: true, default_branch: "main", permissions: { pull: true, push: true, admin: owner } };
     if (path === `${FILE}?ref=${SHA}`) return { content };
     throw new Error(`unexpected Gitea path ${path}`);
   });
@@ -178,5 +178,22 @@ describe("kind collaboration smoke", () => {
     const read = deps.chatGet.getMockImplementation()!;
     deps.chatGet.mockImplementation((owner, path) => owner ? read(owner, path) : Promise.reject(DENIED));
     await expect(verifyProjectCollaboration(deps, evidence, "after the move")).rejects.toThrow("access denied");
+  });
+
+  it("fails if the teammate lacks write access or has admin access on the project repo", async () => {
+    for (const permissions of [
+      { pull: true, push: false, admin: false },
+      { pull: true, push: true, admin: true },
+    ]) {
+      const deps = fakeCluster();
+      const evidence = await startProjectCollaboration(deps, options, PROJECT);
+      const get = deps.gitGet.getMockImplementation()!;
+      deps.gitGet.mockImplementation((owner, path) => (
+        !owner && path === REPO ? Promise.resolve({ private: true, default_branch: "main", permissions }) : get(owner, path)
+      ));
+      await expect(verifyProjectCollaboration(deps, evidence, "after the move")).rejects.toThrow(
+        /non-admin write repository access after the move/,
+      );
+    }
   });
 });

@@ -626,8 +626,8 @@ redacted from everything the job prints when it fails.
 A third job, the upgrade smoke, crosses two builds on one cluster:
 
 1. `scripts/ci/previous-build.mjs` selects the previous build: the newest
-   commit before this one whose Build main push run succeeded and still has
-   its image manifest.
+   commit before this one whose Build main push run succeeded, whose Kind smoke
+   workflow passed, and which still has its image manifest.
 2. The job installs that build with the installer from its own checkout.
    `kind-upgrade.mjs seed` then gets Lin a reply on `shared-a`, gives Ada an
    isolated gateway as a pod, gets her a reply there, writes a file to its
@@ -661,7 +661,7 @@ change. Both return paths check the Coach store against the serving assignment
 epoch. Isolated also checks the active project store.
 
 A failure names the step and both commits. The gateways stay on the previous
-build. A shared gateway is never rolled in place, and kind has no build
+build. The smoke never rolls a shared gateway in place, and kind has no build
 manifest service, which `octogee-fleet gateway deploy` and moves between
 gateways on different builds need. So the upgrade smoke tests users already
 on gateways of the previous build under the new platform, not a move onto

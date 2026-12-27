@@ -16,6 +16,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/jstext"
 )
 
 var (
@@ -184,7 +185,7 @@ func (m *MattermostAccess) AuthorizeRequest(ctx context.Context, mmUserID string
 	name, _ := fileInfo["name"].(string)
 	mimeType, _ := fileInfo["mime_type"].(string)
 	size, okSize := intFromAny(fileInfo["size"])
-	if name == "" || len(name) > 512 || mimeType != "application/pdf" || !okSize || size < 1 || size > MaxPDFBytes {
+	if name == "" || jstext.Length(name) > 512 || mimeType != "application/pdf" || !okSize || size < 1 || size > MaxPDFBytes {
 		return ArtifactRequest{}, ArtifactOwnership{}, errors.New("Mattermost artifact file metadata is invalid or unsupported")
 	}
 	chInfo, _, err := m.getJSON(ctx, "channels/"+parsed.ChannelID)

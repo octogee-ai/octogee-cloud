@@ -7,11 +7,14 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"strings"
 )
 
 const (
 	gatewayIDMaxLength     = 32
 	accountIDMaxLength     = 128
+	gatewayIDAlphabet      = "abcdefghijklmnopqrstuvwxyz0123456789-"
+	accountIDAlphabet      = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
 	controlUICommand       = "control-ui"
 	controlUICommandPath   = "/internal/mattermost/commands/control-ui"
 	signingKeyErrorMessage = "AGENT_CONTROL_ROUTER_KEY must be an Ed25519 private key"
@@ -36,6 +39,21 @@ func isValidGatewayID(id string) bool {
 	return true
 }
 
+func sanitizeGatewayID(id string) (string, bool) {
+	if !isValidGatewayID(id) {
+		return "", false
+	}
+	buf := make([]byte, len(id))
+	for i := 0; i < len(id); i++ {
+		idx := strings.IndexByte(gatewayIDAlphabet, id[i])
+		if idx < 0 {
+			return "", false
+		}
+		buf[i] = gatewayIDAlphabet[idx]
+	}
+	return string(buf), true
+}
+
 func isValidAccountID(id string) bool {
 	if len(id) == 0 || len(id) > accountIDMaxLength {
 		return false
@@ -50,6 +68,21 @@ func isValidAccountID(id string) bool {
 		}
 	}
 	return true
+}
+
+func sanitizeAccountID(id string) (string, bool) {
+	if !isValidAccountID(id) {
+		return "", false
+	}
+	buf := make([]byte, len(id))
+	for i := 0; i < len(id); i++ {
+		idx := strings.IndexByte(accountIDAlphabet, id[i])
+		if idx < 0 {
+			return "", false
+		}
+		buf[i] = accountIDAlphabet[idx]
+	}
+	return string(buf), true
 }
 
 func parseSigningKey(pemKey string) (ed25519.PrivateKey, error) {

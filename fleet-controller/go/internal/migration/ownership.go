@@ -8,12 +8,31 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
+
+const (
+	handoffLockWait = 30 * time.Second
+	// RehearsalLockWait is longer than the transfer's own limit: several moves
+	// between the same gateways rehearse at once, and one with many agents holds
+	// the gateway locks for about 30 seconds.
+	RehearsalLockWait = time.Minute
+)
+
+// storeLockWaitError reports that other work held a gateway or user lock for
+// the whole wait. Its text does not name the PostgreSQL limit that ended the
+// wait, so repeated waits count as one repeated failure.
+type storeLockWaitError struct{ cause error }
+
+func (e *storeLockWaitError) Error() string { return "agent store locks are held by other work" }
+func (e *storeLockWaitError) Unwrap() error { return e.cause }
 
 type OwnerBinding struct {
 	Gateway, Login, Owner string
+	RetiredLogins         []string
 }
 type StoreHandoff struct {
 	Source, Target      OwnerBinding
@@ -68,6 +87,38 @@ func assertStoreIdentity(ctx context.Context, tx pgx.Tx, a SourceAnchor) error {
 	return nil
 }
 
+// Older retirement operations disabled the login but left its direct grant.
+// Only detach a proven historical Builder in the handoff transaction. A dry
+// run, a lost claim or any failed store validation rolls this back as well.
+func detachRetiredLogins(ctx context.Context, tx pgx.Tx, b OwnerBinding) error {
+	if len(b.RetiredLogins) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `SELECT l.rolname::text FROM pg_auth_members m
+ JOIN pg_roles r ON r.oid=m.roleid JOIN pg_roles l ON l.oid=m.member
+ WHERE r.rolname=$1 AND r.rolname ~ '^octogee_builder_[0-9a-f]{24}$'
+ AND NOT r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolcreaterole
+ AND l.rolname=ANY($2::text[]) AND l.rolname ~ '^octogee_gateway_[0-9a-f]{24}$'
+ AND l.rolname<>$3 AND l.rolname<>current_user AND NOT l.rolcanlogin
+ AND NOT l.rolsuper AND NOT l.rolcreaterole AND NOT l.rolcreatedb AND NOT l.rolreplication AND NOT l.rolbypassrls
+ AND NOT EXISTS(SELECT FROM pg_auth_members g WHERE g.roleid=l.oid AND g.member<>(SELECT oid FROM pg_roles WHERE rolname=current_user))
+ AND NOT EXISTS(SELECT FROM pg_auth_members g WHERE g.member=l.oid AND g.roleid<>r.oid)
+ AND NOT EXISTS(SELECT FROM pg_stat_activity a WHERE a.usesysid=l.oid)`, b.Owner, b.RetiredLogins, b.Login)
+	if err != nil {
+		return err
+	}
+	logins, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	for _, login := range logins {
+		if _, err := tx.Exec(ctx, "REVOKE "+pgx.Identifier{b.Owner}.Sanitize()+" FROM "+pgx.Identifier{login}.Sanitize()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func verifyStoreOwner(ctx context.Context, tx pgx.Tx, b OwnerBinding) error {
 	var verified bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.roleid JOIN pg_roles l ON l.oid=m.member
@@ -84,14 +135,22 @@ func verifyStoreOwner(ctx context.Context, tx pgx.Tx, b OwnerBinding) error {
 	return nil
 }
 
-func (h StoreHandoff) lock(ctx context.Context, tx pgx.Tx, assertCurrent func() error) error {
+// LockSharedCatalog serializes changes to the rights on the agent store
+// database. Take it last: after the gateway and user locks, and never lock a
+// store's tables while holding it.
+func LockSharedCatalog(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:shared-catalog")
+	return err
+}
+
+func (h StoreHandoff) lock(ctx context.Context, tx pgx.Tx, wait time.Duration, assertCurrent func() error) error {
 	if assertCurrent == nil {
 		return errors.New("missing handoff claim")
 	}
 	if err := h.Validate(); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, "SET LOCAL search_path=pg_catalog; SET LOCAL row_security=off; SET LOCAL lock_timeout='60s'; SET LOCAL statement_timeout='30s'"); err != nil {
+	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL search_path=pg_catalog; SET LOCAL row_security=off; SET LOCAL lock_timeout=%d; SET LOCAL statement_timeout=0", wait.Milliseconds())); err != nil {
 		return err
 	}
 	var db string
@@ -105,11 +164,23 @@ func (h StoreHandoff) lock(ctx context.Context, tx pgx.Tx, assertCurrent func() 
 	slices.Sort(keys)
 	for _, key := range keys {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:"+key); err != nil {
+			// lock_timeout ended the wait, or the database cancelled it.
+			if state := platformstate.SQLState(err); state == "55P03" || state == "57014" {
+				return &storeLockWaitError{err}
+			}
 			return err
 		}
 	}
+	if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout='30s'"); err != nil {
+		return err
+	}
 	if err := assertCurrent(); err != nil {
 		return err
+	}
+	for _, b := range []OwnerBinding{h.Source, h.Target} {
+		if err := detachRetiredLogins(ctx, tx, b); err != nil {
+			return err
+		}
 	}
 	if err := verifyStoreOwner(ctx, tx, h.Source); err != nil {
 		return err
@@ -124,10 +195,20 @@ func (h StoreHandoff) lock(ctx context.Context, tx pgx.Tx, assertCurrent func() 
 }
 
 func (h StoreHandoff) Transfer(ctx context.Context, tx pgx.Tx, c TrustedCatalog, assertCurrent func() error) error {
+	return h.transfer(ctx, tx, c, handoffLockWait, assertCurrent)
+}
+
+// Rehearse runs the whole transfer for a caller that rolls it back. It waits up
+// to lockWait for each lock.
+func (h StoreHandoff) Rehearse(ctx context.Context, tx pgx.Tx, c TrustedCatalog, lockWait time.Duration, assertCurrent func() error) error {
+	return h.transfer(ctx, tx, c, lockWait, assertCurrent)
+}
+
+func (h StoreHandoff) transfer(ctx context.Context, tx pgx.Tx, c TrustedCatalog, lockWait time.Duration, assertCurrent func() error) error {
 	if !commitSHA.MatchString(c.SourceSHA) || len(c.Expressions) == 0 {
 		return errors.New("missing handoff claim")
 	}
-	if err := h.lock(ctx, tx, assertCurrent); err != nil {
+	if err := h.lock(ctx, tx, lockWait, assertCurrent); err != nil {
 		return err
 	}
 	stores := slices.Clone(h.Anchors)
@@ -269,6 +350,9 @@ func (c TrustedCatalog) transferSchema(ctx context.Context, tx pgx.Tx, schema, f
 			return err
 		}
 	}
+	if err := revokeReadOnlyRebuildGrants(ctx, tx, schema); err != nil {
+		return err
+	}
 	if err := c.verifyCatalog(ctx, tx, schema, views); err != nil {
 		return err
 	}
@@ -291,6 +375,28 @@ func (c TrustedCatalog) transferSchema(ctx context.Context, tx pgx.Tx, schema, f
 	}
 	for _, q := range changes {
 		if err := exec(q); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func revokeReadOnlyRebuildGrants(ctx context.Context, tx pgx.Tx, schema string) error {
+	rows, err := tx.Query(ctx, readOnlyRebuildGranteesSQL, schema)
+	if err != nil {
+		return err
+	}
+	grantees, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	quoted := schemaIdentifier(schema)
+	for _, grantee := range grantees {
+		role := schemaIdentifier(grantee)
+		if _, err := tx.Exec(ctx, "REVOKE SELECT ON ALL TABLES IN SCHEMA "+quoted+" FROM "+role); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "REVOKE USAGE ON SCHEMA "+quoted+" FROM "+role); err != nil {
 			return err
 		}
 	}

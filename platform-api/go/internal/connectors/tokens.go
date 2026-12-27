@@ -86,6 +86,35 @@ func valid(s *platformstate.UserSecret) bool {
 	return s != nil && s.Kind == "connector" && s.EncryptedAccessToken != nil && strings.TrimSpace(*s.EncryptedAccessToken) != ""
 }
 
+const ConnectorTokenAADWriteEnv = "OCTOGEE_CONNECTOR_TOKEN_AAD_WRITE"
+
+func ConnectorTokenAADWriteEnabled(getenv func(string) string) bool {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	return strings.EqualFold(strings.TrimSpace(getenv(ConnectorTokenAADWriteEnv)), "true")
+}
+
+func ConnectorAccessTokenAAD(uid, connectorID string) (string, error) {
+	return secretstore.SecretEncryptionContext("user_secrets", uid, "connector:"+connectorID+":access_token")
+}
+
+func ConnectorRefreshTokenAAD(uid, connectorID string) (string, error) {
+	return secretstore.SecretEncryptionContext("user_secrets", uid, "connector:"+connectorID+":refresh_token")
+}
+
+func ConnectorFieldAAD(uid, connectorID, fieldKey string) (string, error) {
+	return secretstore.SecretEncryptionContext("user_secrets", uid, "connector:"+connectorID+":field:"+fieldKey)
+}
+
+func DecryptConnectorSecret(ctx context.Context, enc secretstore.Encryptor, ciphertext, secretContext string) (string, error) {
+	val, err := enc.Decrypt(ctx, ciphertext, secretContext)
+	if err != nil && secretContext != "" && strings.HasPrefix(ciphertext, "aes256gcm:v1:") {
+		return enc.Decrypt(ctx, ciphertext, "")
+	}
+	return val, err
+}
+
 type tokenResult struct{ value, reason string }
 
 func (r *Reader) ReadFreshToken(ctx context.Context, uid, id string) (string, string, error) {
@@ -127,8 +156,12 @@ func (r *Reader) read(ctx context.Context, uid, id string) (string, string, erro
 	if r.Encryptor == nil {
 		return "", "", errors.New("credential encryption unavailable")
 	}
+	accessAAD, err := ConnectorAccessTokenAAD(uid, id)
+	if err != nil {
+		return "", "", err
+	}
 	if fresh(secret, r.now()) {
-		value, err := r.Encryptor.Decrypt(ctx, *secret.EncryptedAccessToken, "")
+		value, err := DecryptConnectorSecret(ctx, r.Encryptor, *secret.EncryptedAccessToken, accessAAD)
 		return value, "", err
 	}
 	endpoint := tokenURLs[id]
@@ -140,7 +173,11 @@ func (r *Reader) read(ctx context.Context, uid, id string) (string, string, erro
 	if clientID == "" || clientSecret == "" {
 		return "", "reauth_required", nil
 	}
-	refresh, err := r.Encryptor.Decrypt(ctx, *secret.EncryptedRefreshToken, "")
+	refreshAAD, err := ConnectorRefreshTokenAAD(uid, id)
+	if err != nil {
+		return "", "", err
+	}
+	refresh, err := DecryptConnectorSecret(ctx, r.Encryptor, *secret.EncryptedRefreshToken, refreshAAD)
 	if err != nil {
 		return "", "", err
 	}
@@ -170,13 +207,19 @@ func (r *Reader) read(ctx context.Context, uid, id string) (string, string, erro
 	if resp.StatusCode/100 != 2 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out) != nil || out.Error != "" || out.Access == "" {
 		return r.reread(ctx, uid, id, *secret.EncryptedAccessToken)
 	}
-	access, err := r.Encryptor.Encrypt(ctx, out.Access, "")
+	writeAccessAAD := ""
+	writeRefreshAAD := ""
+	if ConnectorTokenAADWriteEnabled(r.Getenv) {
+		writeAccessAAD = accessAAD
+		writeRefreshAAD = refreshAAD
+	}
+	access, err := r.Encryptor.Encrypt(ctx, out.Access, writeAccessAAD)
 	if err != nil {
 		return "", "", err
 	}
 	rotated := *secret.EncryptedRefreshToken
 	if out.Refresh != "" {
-		rotated, err = r.Encryptor.Encrypt(ctx, out.Refresh, "")
+		rotated, err = r.Encryptor.Encrypt(ctx, out.Refresh, writeRefreshAAD)
 		if err != nil {
 			return "", "", err
 		}
@@ -221,7 +264,11 @@ func (r *Reader) reread(ctx context.Context, uid, id, old string) (string, strin
 	if *latest.EncryptedAccessToken == old || !fresh(latest, r.now()) {
 		return "", "reauth_required", nil
 	}
-	value, err := r.Encryptor.Decrypt(ctx, *latest.EncryptedAccessToken, "")
+	accessAAD, err := ConnectorAccessTokenAAD(uid, id)
+	if err != nil {
+		return "", "", err
+	}
+	value, err := DecryptConnectorSecret(ctx, r.Encryptor, *latest.EncryptedAccessToken, accessAAD)
 	return value, "", err
 }
 
@@ -234,13 +281,19 @@ func (r *Reader) RevokeForDeletion(ctx context.Context, uid string) error {
 		return errors.New("connector revocation unavailable")
 	}
 	ciphertext := grant.EncryptedRefreshToken
+	aadFn := ConnectorRefreshTokenAAD
 	if ciphertext == nil || *ciphertext == "" {
 		ciphertext = grant.EncryptedAccessToken
+		aadFn = ConnectorAccessTokenAAD
 	}
 	if ciphertext == nil || *ciphertext == "" {
 		return nil
 	}
-	token, err := r.Encryptor.Decrypt(ctx, *ciphertext, "")
+	aad, err := aadFn(uid, "google")
+	if err != nil {
+		return err
+	}
+	token, err := DecryptConnectorSecret(ctx, r.Encryptor, *ciphertext, aad)
 	if err != nil {
 		return err
 	}

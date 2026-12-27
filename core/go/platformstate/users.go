@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 )
 
 var agentStoreShardIDRe = regexp.MustCompile(`^agent_store_[0-9]{2,4}$`)
@@ -58,11 +60,14 @@ type UserActivationLease map[string]any
 
 type UserFences struct {
 	RestoreFence                     map[string]any `json:"restoreFence,omitempty"`
-	SourceTransferFence              map[string]any `json:"sourceTransferFence,omitempty"`
 	ComputerRecovery                 map[string]any `json:"computerRecovery,omitempty"`
 	Migration                        map[string]any `json:"migration,omitempty"`
 	PendingNativeSchedulerRetirement map[string]any `json:"pendingNativeSchedulerRetirement,omitempty"`
 	RuntimeReset                     map[string]any `json:"runtimeReset,omitempty"`
+}
+
+func (f UserFences) RuntimeResetPending() bool {
+	return f.RuntimeReset != nil && f.RuntimeReset["status"] != "acknowledged"
 }
 
 type UserHomeState struct {
@@ -78,6 +83,7 @@ type UserHomeState struct {
 }
 
 type PlatformUserRecord struct {
+	OpenShellFleetScope string                 `json:"-"`
 	UID                 string                 `json:"uid"`
 	Slug                *string                `json:"slug"`
 	MattermostUserID    *string                `json:"mattermostUserId"`
@@ -154,10 +160,8 @@ type ActivationLeaseFence struct {
 }
 
 type GatewayFenceHolders struct {
-	Assigned             []PlatformUserRecord `json:"assigned"`
-	SourceTransferSource []PlatformUserRecord `json:"sourceTransferSource"`
-	SourceTransferTarget []PlatformUserRecord `json:"sourceTransferTarget"`
-	ComputerRecovery     []PlatformUserRecord `json:"computerRecovery"`
+	Assigned         []PlatformUserRecord `json:"assigned"`
+	ComputerRecovery []PlatformUserRecord `json:"computerRecovery"`
 }
 
 type IsolatedGatewayFilter struct {
@@ -191,6 +195,7 @@ func decodeUserRow(row map[string]any) (*PlatformUserRecord, error) {
 	key := userKey(uid)
 
 	var rec PlatformUserRecord
+	rec.OpenShellFleetScope, _ = rowString(row, "openshell_fleet_scope")
 	rec.UID = uid
 	rec.Revision = revisionOfRow(row)
 	if s, ok := rowString(row, "slug"); ok {
@@ -287,9 +292,6 @@ func decodeUserRow(row map[string]any) (*PlatformUserRecord, error) {
 	if m, ok := row["restore_fence"].(map[string]any); ok {
 		rec.Fences.RestoreFence = m
 	}
-	if m, ok := row["source_transfer_fence"].(map[string]any); ok {
-		rec.Fences.SourceTransferFence = m
-	}
 	if m, ok := row["computer_recovery"].(map[string]any); ok {
 		rec.Fences.ComputerRecovery = m
 	}
@@ -372,6 +374,27 @@ func (r *UsersRepo) Get(ctx context.Context, uid string) (*PlatformUserRecord, e
 		return nil, err
 	}
 	return decodeUserRow(rows[0])
+}
+
+// ChangeFleetEnrollment compares the previous enrollment before pinning
+// an assignment generation or clearing the pin
+// during erasure. Both serialize with account suspension on the owner row.
+func (r *UsersRepo) ChangeFleetEnrollment(ctx context.Context, uid, expected, next string) error {
+	if !r.session.Transactional() || expected == next {
+		return errors.New("invalid fleet enrollment transition")
+	}
+	tag, err := r.session.Exec(ctx, "builders.records.fleetEnrollment", userKey(uid), `
+ UPDATE $schema.users SET openshell_fleet_scope=NULLIF($3::text,'')
+ WHERE uid=$1 AND openshell_fleet_scope IS NOT DISTINCT FROM NULLIF($2::text,'')
+ AND (($3<>'' AND coalesce(lifecycle_status,'active')='active' AND lifecycle_deletion_id IS NULL)
+ OR ($3='' AND lifecycle_status='erasing' AND lifecycle_deletion_id IS NOT NULL))`, uid, expected, next)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("fleet enrollment changed")
+	}
+	return nil
 }
 
 func (r *UsersRepo) GetRole(ctx context.Context, uid string) (*string, error) {
@@ -463,14 +486,6 @@ func (r *UsersRepo) ListSlugsByGateway(ctx context.Context, gatewayIDs []string)
 	return out, nil
 }
 
-func (r *UsersRepo) ListPendingPlacement(ctx context.Context) ([]PlatformUserRecord, error) {
-	rows, err := SelectRecords(ctx, r.session, "builders.records.listPendingPlacement", selectUsersSQL+" WHERE b.admitted AND (b.activation_lease->>'status' IN ('requested','provisioning','activating','returning') OR (b.activation_lease->>'status'='active' AND b.activation_lease->>'returnRequestedAt' IS NOT NULL)) ORDER BY b.uid")
-	if err != nil {
-		return nil, err
-	}
-	return decodeUserRows(rows)
-}
-
 func (r *UsersRepo) ListAdmitted(ctx context.Context) ([]PlatformUserRecord, error) {
 	rows, err := SelectRecords(ctx, r.session, "builders.records.listAdmitted", selectUsersSQL+" WHERE b.admitted ORDER BY b.uid")
 	if err != nil {
@@ -530,8 +545,7 @@ func (r *UsersRepo) List(ctx context.Context, page PageRequest) (UserPage, error
 func (r *UsersRepo) ListGatewayFenceHolders(ctx context.Context, gatewayID string) (GatewayFenceHolders, error) {
 	rows, err := SelectRecords(
 		ctx, r.session, "builders.records.listGatewayFenceHolders",
-		selectUsersSQL+` WHERE b.gateway_id = $1::text OR b.source_transfer_source_gateway_id = $1::text
-			OR b.source_transfer_target_gateway_id = $1::text OR b.computer_recovery_gateway_id = $1::text ORDER BY b.uid`,
+		selectUsersSQL+` WHERE b.gateway_id = $1::text OR b.computer_recovery_gateway_id = $1::text ORDER BY b.uid`,
 		gatewayID,
 	)
 	if err != nil {
@@ -545,12 +559,6 @@ func (r *UsersRepo) ListGatewayFenceHolders(ctx context.Context, gatewayID strin
 		}
 		if s, _ := rowString(row, "gateway_id"); s == gatewayID {
 			res.Assigned = append(res.Assigned, *rec)
-		}
-		if s, _ := rowString(row, "source_transfer_source_gateway_id"); s == gatewayID {
-			res.SourceTransferSource = append(res.SourceTransferSource, *rec)
-		}
-		if s, _ := rowString(row, "source_transfer_target_gateway_id"); s == gatewayID {
-			res.SourceTransferTarget = append(res.SourceTransferTarget, *rec)
 		}
 		if s, _ := rowString(row, "computer_recovery_gateway_id"); s == gatewayID {
 			res.ComputerRecovery = append(res.ComputerRecovery, *rec)
@@ -733,7 +741,6 @@ var userLifecycleColumns = map[string]ColumnSpec{
 
 var userFenceColumns = map[string]ColumnSpec{
 	"restoreFence":                     col("restoreFence", ColJSONB),
-	"sourceTransferFence":              col("sourceTransferFence", ColJSONB),
 	"computerRecovery":                 col("computerRecovery", ColJSONB),
 	"migration":                        col("migration", ColJSONB, withColumn("migration_marker")),
 	"pendingNativeSchedulerRetirement": col("pendingNativeSchedulerRetirement", ColJSONB),
@@ -969,6 +976,84 @@ func (r *UsersRepo) AddAgents(ctx context.Context, uid string, agentIDs []string
 		return &MissingRecordError{Record: userKey(uid)}
 	}
 	return nil
+}
+
+// ErrUserMoving reports that a move between gateways holds the user, whose
+// projects and agents must not change until it settles.
+var ErrUserMoving = errors.New("user is moving between gateways")
+
+// A move clears its fence at cutover, but compares the user's agents until its
+// operation ends.
+const userMoving = `(u.migration_marker IS NOT NULL OR EXISTS (
+	SELECT 1 FROM $schema.operations o WHERE o.kind = 'migrate-user' AND o.status = 'running' AND o.input_uid = u.uid))`
+
+// refuseWhile locks the user row, so a move cannot start before the caller
+// commits, and returns ErrUserMoving if moving is true for the locked row.
+// Callers may update the row later; a shared lock would let two of them
+// deadlock there.
+func refuseWhile(ctx context.Context, session Session, moving string, args ...any) error {
+	var held bool
+	err := session.QueryRow(ctx, "builders.records.moving", "SELECT "+moving+" FROM $schema.users u WHERE u.uid = $1::text FOR NO KEY UPDATE", args...).Scan(&held)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err == nil && held {
+		err = ErrUserMoving
+	}
+	return err
+}
+
+func refuseWhileMoving(ctx context.Context, session Session, uid string) error {
+	return refuseWhile(ctx, session, userMoving, uid)
+}
+
+// RefuseWhileMoving returns ErrUserMoving while a move holds the user. In a
+// transaction it also keeps a move from starting until the commit. Call it
+// before the first write.
+func (r *UsersRepo) RefuseWhileMoving(ctx context.Context, uid string) error {
+	return refuseWhileMoving(ctx, r.session, uid)
+}
+
+// ErrAccountInactive reports that the account is suspended, being deleted or
+// gone.
+var ErrAccountInactive = errors.New("account is not active")
+
+func refuseSetup(ctx context.Context, session Session, uid string) error {
+	var inactive, moving bool
+	err := session.QueryRow(ctx, "builders.records.setup", "SELECT coalesce(u.lifecycle_status, 'active') <> 'active', "+userMoving+" FROM $schema.users u WHERE u.uid = $1::text FOR NO KEY UPDATE", uid).Scan(&inactive, &moving)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows) || err == nil && inactive:
+		// A closed account never becomes ready, so this comes before the move,
+		// which callers retry.
+		return ErrAccountInactive
+	case err == nil && moving:
+		return ErrUserMoving
+	}
+	return err
+}
+
+// RefuseSetup locks and refuses like RefuseWhileMoving, but first returns
+// ErrAccountInactive for an account that must not get new projects, agents or
+// credentials.
+func (r *UsersRepo) RefuseSetup(ctx context.Context, uid string) error {
+	return refuseSetup(ctx, r.session, uid)
+}
+
+// RegisterAgents adds agents like AddAgents, but returns ErrUserMoving if one
+// of them is new while a move holds the user.
+func (r *UsersRepo) RegisterAgents(ctx context.Context, uid string, agentIDs []string) error {
+	return r.session.Atomically(ctx, "builders.records.registerAgents", func(session Session) error {
+		if err := refuseWhile(
+			ctx, session,
+			userMoving+` AND EXISTS (
+			   SELECT 1 FROM unnest($2::text[]) AS agent (id)
+			   WHERE NOT EXISTS (SELECT 1 FROM $schema.user_agents a WHERE a.uid = u.uid AND a.agent_id = agent.id))`,
+			uid, agentIDs,
+		); err != nil {
+			return err
+		}
+		return (&UsersRepo{session: session}).AddAgents(ctx, uid, agentIDs)
+	})
 }
 
 func (r *UsersRepo) RemoveAgents(ctx context.Context, uid string, agentIDs []string) error {

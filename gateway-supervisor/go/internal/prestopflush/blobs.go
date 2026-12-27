@@ -28,6 +28,7 @@ const (
 	generationAbsent      = "0"
 	blobSyncMaxConcurrent = 10
 	blobSyncMaxSize       = 100 * 1024 * 1024
+	manifestMaxBytes      = 10 * 1024 * 1024
 	blobTransferTimeout   = 5 * time.Minute
 )
 
@@ -519,24 +520,16 @@ func BlobSyncForSlug(ctx context.Context, customersDir, slug string, store BlobS
 	})
 }
 
-func BlobSyncAll(ctx context.Context, customersDir string, storeForSlug func(string) BlobStore, strict bool, logFn func(string)) error {
+func syncBlobSlugs(ctx context.Context, customersDir string, slugs []string, storeForSlug func(string) BlobStore, strict bool, logFn func(string)) error {
 	if logFn == nil {
 		logFn = func(string) {}
 	}
-	entries, err := os.ReadDir(customersDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
 	var failures []string
-	for _, entry := range entries {
-		info, sErr := os.Stat(filepath.Join(customersDir, entry.Name()))
-		if sErr != nil || !info.IsDir() {
+	for _, slug := range slugs {
+		info, sErr := os.Lstat(filepath.Join(customersDir, slug))
+		if sErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			continue
 		}
-		slug := entry.Name()
 		if err := BlobSyncForSlug(ctx, customersDir, slug, storeForSlug(slug), strict, logFn); err != nil {
 			logFn(fmt.Sprintf("⚠ [blob-sync] %s: %v", slug, err))
 			failures = append(failures, fmt.Sprintf("%s: %v", slug, err))
@@ -546,6 +539,21 @@ func BlobSyncAll(ctx context.Context, customersDir string, storeForSlug func(str
 		return fmt.Errorf("[blob-sync] durable flush failed: %s", strings.Join(failures, "; "))
 	}
 	return nil
+}
+
+func BlobSyncAll(ctx context.Context, customersDir string, storeForSlug func(string) BlobStore, strict bool, logFn func(string)) error {
+	entries, err := os.ReadDir(customersDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	slugs := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		slugs = append(slugs, entry.Name())
+	}
+	return syncBlobSlugs(ctx, customersDir, slugs, storeForSlug, strict, logFn)
 }
 
 func runDownloads(ctx context.Context, slug, blobsDir string, queue []DownloadAction, store BlobStore, logFn func(string)) (int, []string) {
@@ -591,42 +599,57 @@ func runDownloads(ctx context.Context, slug, blobsDir string, queue []DownloadAc
 }
 
 func runUploads(ctx context.Context, slug, blobsDir string, queue []string, store BlobStore, logFn func(string)) (int, []string, Manifest) {
+	var mu sync.Mutex
 	count := 0
 	var failures []string
 	recorded := Manifest{}
+	slots := make(chan struct{}, blobSyncMaxConcurrent)
+	var wg sync.WaitGroup
 	for _, relPath := range queue {
 		if !IsManifestPath(relPath) {
 			continue
 		}
-		parts := strings.Split(relPath, "/")
-		name := parts[len(parts)-1]
-		dirs := parts[:len(parts)-1]
-		err := withBlobDirectory(blobsDir, dirs, false, func(dir string) error {
-			localPath := filepath.Join(dir, name)
-			info, err := os.Lstat(localPath)
-			if err != nil || !info.Mode().IsRegular() {
+		wg.Add(1)
+		go func(relPath string) {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			parts := strings.Split(relPath, "/")
+			name := parts[len(parts)-1]
+			dirs := parts[:len(parts)-1]
+			var entry *ManifestEntry
+			err := withBlobDirectory(blobsDir, dirs, false, func(dir string) error {
+				localPath := filepath.Join(dir, name)
+				info, err := os.Lstat(localPath)
+				if err != nil || !info.Mode().IsRegular() {
+					return nil
+				}
+				gcsPath := fmt.Sprintf("customers/%s/%s", slug, relPath)
+				mimeType := mimeTypeForPath(relPath)
+				if err := store.Upload(ctx, slug, relPath, gcsPath, localPath, mimeType, info.Size()); err != nil {
+					return err
+				}
+				entry = &ManifestEntry{
+					Type:       "blob",
+					GCSPath:    gcsPath,
+					Size:       info.Size(),
+					MimeType:   mimeType,
+					UploadedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+				}
 				return nil
+			})
+			mu.Lock()
+			if err != nil {
+				logFn(fmt.Sprintf("⚠ [blob-sync] %s: failed to upload %s: %v", slug, relPath, err))
+				failures = append(failures, fmt.Sprintf("upload %s: %v", relPath, err))
+			} else if entry != nil {
+				recorded[relPath] = *entry
+				count++
 			}
-			gcsPath := fmt.Sprintf("customers/%s/%s", slug, relPath)
-			mimeType := mimeTypeForPath(relPath)
-			if err := store.Upload(ctx, slug, relPath, gcsPath, localPath, mimeType, info.Size()); err != nil {
-				return err
-			}
-			recorded[relPath] = ManifestEntry{
-				Type:       "blob",
-				GCSPath:    gcsPath,
-				Size:       info.Size(),
-				MimeType:   mimeType,
-				UploadedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
-			}
-			count++
-			return nil
-		})
-		if err != nil {
-			logFn(fmt.Sprintf("⚠ [blob-sync] %s: failed to upload %s: %v", slug, relPath, err))
-			failures = append(failures, fmt.Sprintf("upload %s: %v", relPath, err))
-		}
+			mu.Unlock()
+		}(relPath)
 	}
+	wg.Wait()
 	return count, failures, recorded
 }
 
@@ -715,7 +738,11 @@ func (m *brokeredManifestStore) Read(ctx context.Context, objectPath string) (*M
 }
 
 func (m *brokeredManifestStore) Write(ctx context.Context, objectPath, contents, ifGenerationMatch string) error {
-	signed, err := m.store.Broker.WorkspaceManifestWriteURL(ctx, m.slug, ifGenerationMatch)
+	size := int64(len(contents))
+	if size <= 0 || size > manifestMaxBytes {
+		return errors.New("invalid manifest size")
+	}
+	signed, err := m.store.Broker.WorkspaceManifestWriteURL(ctx, m.slug, ifGenerationMatch, size)
 	if err != nil {
 		return err
 	}

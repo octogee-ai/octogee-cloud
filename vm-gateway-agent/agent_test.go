@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -186,10 +187,11 @@ func newAgentHarness(
 	parsedCreds, _ := ParseRegistryCredentials(regCreds)
 	h.meta = meta
 	h.d = &VmAgentDeps{
-		GatewayID: "b-x",
-		APIUrl:    "http://10.128.9.9:3001",
-		StateRoot: "/srv/octogee",
-		Engine:    docker,
+		CheckOpenShell: func(context.Context) error { return nil },
+		GatewayID:      "b-x",
+		APIUrl:         "http://10.128.9.9:3001",
+		StateRoot:      "/srv/octogee",
+		Engine:         docker,
 		HoldOpenClaw: func(context.Context, string) error {
 			return nil
 		},
@@ -556,7 +558,7 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 			var watchSignal sync.Once
 
 			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-			h.meta.preemptedFn = func(context.Context, bool) (bool, error) { return true, nil }
+			h.meta.preemptedFn = func(ctx context.Context, _ bool) (bool, error) { <-ctx.Done(); return false, ctx.Err() }
 			h.extraFetch = func(req *http.Request, bodyStr string) (*http.Response, bool, error) {
 				if !strings.HasSuffix(req.URL.Path, "/vm-runtime") || strings.Contains(bodyStr, `"preempted"`) {
 					return nil, false, nil
@@ -625,7 +627,7 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 			if missingImage {
 				h.docker.agentImage = nil
 			}
-			h.meta.preemptedFn = func(context.Context, bool) (bool, error) { return true, nil }
+			h.meta.preemptedFn = func(ctx context.Context, _ bool) (bool, error) { <-ctx.Done(); return false, ctx.Err() }
 			RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
 				Sleep: func(context.Context, time.Duration) {},
 				Stop:  requested.Load,
@@ -633,7 +635,7 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 			return h
 		}
 		h := runOnce(500, "unavailable", false)
-		if journal := h.docker.containers["octo-journal-forward"]; journal == nil || !journal.Running || journal.Config["Image"] != "sha256:agent" {
+		if journal := h.docker.containers["octo-journal-forward"]; journal == nil || !journal.Running || journal.Config["Image"] != *h.docker.agentImage {
 			t.Fatalf("expected running journal forwarder, got %+v", journal)
 		}
 		h2 := runOnce(404, "not_rendered", true)
@@ -645,7 +647,7 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 	t.Run("refreshes tokens on wall-clock jump and queues overlapping bundle refreshes", func(t *testing.T) {
 		clock := newAtomicClock(1_000)
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, clock, nil, nil, nil, "")
-		h.meta.preemptedFn = func(context.Context, bool) (bool, error) { return true, nil }
+		h.meta.preemptedFn = func(ctx context.Context, _ bool) (bool, error) { <-ctx.Done(); return false, ctx.Err() }
 		var seq atomic.Int32
 		h.meta.identityTokenFn = func(_ context.Context, aud string) (string, error) {
 			n := seq.Add(1)
@@ -1091,4 +1093,711 @@ func TestAgentConvergenceBehaviors(t *testing.T) {
 			t.Fatalf("expected transition to bound convergence, poll=%d", poll)
 		}
 	})
+}
+
+func TestWatchPreemptionReportsAndTriggersFlushAndWakesLoop(t *testing.T) {
+	t.Run("invokes OnPreempted in parallel with reportPreemption", func(t *testing.T) {
+		reportStarted := make(chan struct{})
+		releaseReport := make(chan struct{})
+		flushStarted := make(chan struct{})
+		h := newAgentHarness(func() (int, any) { return 200, map[string]any{} }, newAtomicClock(0), nil, nil, nil, "")
+		h.extraFetch = func(req *http.Request, bodyStr string) (*http.Response, bool, error) {
+			if strings.Contains(bodyStr, `"preempted":true`) {
+				close(reportStarted)
+				<-releaseReport
+				return jsonResponse(200, map[string]any{}), true, nil
+			}
+			return nil, false, nil
+		}
+		h.meta.preemptedFn = func(_ context.Context, wait bool) (bool, error) {
+			return wait, nil
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			WatchPreemption(context.Background(), h.d, WatchPreemptionOptions{
+				Sleep: func(context.Context, time.Duration) {},
+				OnPreempted: func(context.Context) {
+					close(flushStarted)
+				},
+			})
+		}()
+		select {
+		case <-flushStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("OnPreempted did not fire in parallel with reportPreemption")
+		}
+		<-reportStarted
+		close(releaseReport)
+		<-done
+		if len(h.callsBySuffix("/internal/fleet/vm-runtime")) != 1 {
+			t.Fatalf("expected 1 preemption report, got %d", len(h.callsBySuffix("/internal/fleet/vm-runtime")))
+		}
+	})
+
+	t.Run("wakes waitForAgentTick and runs preemptionFlush in RunVmGatewayAgent", func(t *testing.T) {
+		var converges atomic.Int32
+		sleeping := make(chan struct{})
+		var sleepOnce sync.Once
+		triggerPreempt := make(chan struct{})
+		flushHookCalled := make(chan struct{})
+		var flushHookOnce sync.Once
+
+		h := newAgentHarness(func() (int, any) {
+			return runtimeReplyBody(bundleFixture(), nil)
+		}, newAtomicClock(1_000), nil, nil, nil, "")
+		h.extraFetch = func(req *http.Request, bodyStr string) (*http.Response, bool, error) {
+			if strings.HasSuffix(req.URL.Path, "/vm-runtime") && !strings.Contains(bodyStr, `"preempted"`) {
+				converges.Add(1)
+			}
+			return nil, false, nil
+		}
+		h.d.OnPreempted = func(context.Context) {
+			flushHookOnce.Do(func() { close(flushHookCalled) })
+		}
+		h.meta.preemptedFn = func(ctx context.Context, wait bool) (bool, error) {
+			if !wait {
+				return false, nil
+			}
+			select {
+			case <-triggerPreempt:
+				return true, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
+				Interval: time.Hour,
+				Sleep: func(ctx context.Context, _ time.Duration) {
+					if converges.Load() == 1 {
+						sleepOnce.Do(func() { close(sleeping) })
+						<-ctx.Done()
+					}
+				},
+				Stop: func() bool { return converges.Load() >= 2 },
+			})
+		}()
+
+		<-sleeping
+		close(triggerPreempt)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("RunVmGatewayAgent did not wake immediately on preemption")
+		}
+		select {
+		case <-flushHookCalled:
+		case <-time.After(time.Second):
+			t.Fatal("OnPreempted flush hook was not called")
+		}
+		h.docker.mu.Lock()
+		logCopy := append([]string(nil), h.docker.log...)
+		h.docker.mu.Unlock()
+		synced := false
+		for _, entry := range logCopy {
+			if entry == "sync -f" {
+				synced = true
+				break
+			}
+		}
+		if !synced {
+			t.Fatalf("expected sync -f during preemption flush, got %v", logCopy)
+		}
+	})
+}
+
+func TestBrokerPostCachesIdentityTokensAndInvalidatesOn401(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	var tokenSeq atomic.Int32
+	meta := &fakeMetadata{
+		identityTokenFn: func(_ context.Context, aud string) (string, error) {
+			n := tokenSeq.Add(1)
+			return aud + "-" + string(rune('0'+n)), nil
+		},
+	}
+	var status atomic.Int32
+	status.Store(200)
+	var httpCalls atomic.Int32
+	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		n := httpCalls.Add(1)
+		if status.Load() == 401 && n == 3 {
+			return textResponse(401, "expired"), nil
+		}
+		return textResponse(200, "ok"), nil
+	})
+	cache := &BrokerTokenCache{}
+	deps := BrokerClientDeps{
+		GatewayID:  "b-x",
+		APIUrl:     "http://api.invalid",
+		Metadata:   meta,
+		HTTPClient: client,
+		TokenCache: cache,
+		Now:        func() time.Time { return now },
+	}
+
+	resp, err := BrokerPost(context.Background(), deps, "vm-runtime", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if tokenSeq.Load() != 2 {
+		t.Fatalf("expected 2 initial token fetches, got %d", tokenSeq.Load())
+	}
+
+	now = now.Add(30 * time.Minute)
+	resp, err = BrokerPost(context.Background(), deps, "vm-runtime", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if tokenSeq.Load() != 2 {
+		t.Fatalf("expected cached tokens reused within 45m TTL, got %d fetches", tokenSeq.Load())
+	}
+
+	status.Store(401)
+	resp, err = BrokerPost(context.Background(), deps, "vm-runtime", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected retry after 401 to succeed, got %d", resp.StatusCode)
+	}
+	if tokenSeq.Load() != 4 {
+		t.Fatalf("expected 401 to invalidate cache and re-fetch 2 tokens, got %d", tokenSeq.Load())
+	}
+
+	now = now.Add(46 * time.Minute)
+	resp, err = BrokerPost(context.Background(), deps, "vm-runtime", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if tokenSeq.Load() != 6 {
+		t.Fatalf("expected TTL expiry to refresh 2 tokens, got %d", tokenSeq.Load())
+	}
+}
+
+func TestConvergeOnceCachesInstanceIdentityAndSkipsDeskBeforeForcedCheckpoint(t *testing.T) {
+	clock := newAtomicClock(1_000)
+	var sigMu sync.Mutex
+	sig := HomeCheckpointSignal{}
+	h := newAgentHarness(func() (int, any) {
+		sigMu.Lock()
+		s := sig
+		sigMu.Unlock()
+		return runtimeReplyBody(homeBundleFixture(), &s)
+	}, clock, map[string]func() (int, any){
+		"/internal/fleet/configured-builder-bootstrap": func() (int, any) {
+			return 200, map[string]any{"bootstrap": map[string]any{"coachToken": "x", "desk": map[string]any{"builderName": "Bob", "agentName": "Scout", "look": map[string]any{"style": "kit", "color": "#0ea5e9"}}}}
+		},
+	}, &struct {
+		entries []string
+		dirty   bool
+		gate    bool
+	}{entries: []string{"README.md"}, dirty: true}, nil, "")
+
+	var identityCalls atomic.Int32
+	h.meta.identityFn = func(context.Context) (InstanceIdentity, error) {
+		identityCalls.Add(1)
+		return InstanceIdentity{InstanceID: "4242", InstanceName: "octogee-gw-b-x", Zone: "us-central1-a"}, nil
+	}
+
+	st, err := ConvergeOnce(context.Background(), h.d, InitialAgentState(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if identityCalls.Load() != 1 {
+		t.Fatalf("expected 1 identity call, got %d", identityCalls.Load())
+	}
+	bootCallsBefore := len(h.callsBySuffix("/internal/fleet/configured-builder-bootstrap"))
+
+	reqAt := int64(2_000)
+	sigMu.Lock()
+	sig = HomeCheckpointSignal{RequestedAt: &reqAt}
+	sigMu.Unlock()
+	if _, err := ConvergeOnce(context.Background(), h.d, st, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if identityCalls.Load() != 1 {
+		t.Fatalf("expected InstanceIdentity cached across ticks, got %d calls", identityCalls.Load())
+	}
+	if got := len(h.callsBySuffix("/internal/fleet/configured-builder-bootstrap")); got != bootCallsBefore {
+		t.Fatalf("expected SyncUserDesk skipped before forced checkpoint, bootstrap calls went from %d to %d", bootCallsBefore, got)
+	}
+}
+
+func TestWriteBundleUserClaimPreservesClaimedAtAcrossSameLeaseRollout(t *testing.T) {
+	clock := newAtomicClock(1_000)
+	gen26 := int64(26)
+	b := homeBundleFixture()
+	b.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-26",
+		Generation:  &gen26,
+	}
+	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, clock, nil, nil, nil, "")
+	claimPath := "/srv/octogee/volumes/data/.openclaw/builder-claim.json"
+
+	if err := WriteBundleUserClaim(h.d, b); err != nil {
+		t.Fatal(err)
+	}
+	rec1 := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content))
+	if rec1 == nil || rec1.ClaimedAt != 1_000 || rec1.OverlayAppliedAt != nil {
+		t.Fatalf("unexpected initial claim: %+v", rec1)
+	}
+
+	// Simulate gateway-boot marking overlayAppliedAt on the first container boot,
+	// then rolling to a new release bundle on the exact same lease & generation.
+	appliedAt := int64(1_200)
+	rec1.OverlayAppliedAt = &appliedAt
+	rawApplied, err := json.Marshal(rec1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.d.Fs.WriteFile(claimPath, string(rawApplied)+"\n", 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if persisted := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content)); persisted == nil || persisted.OverlayAppliedAt == nil {
+		t.Fatalf("expected persisted overlayAppliedAt before rollout, got %+v", persisted)
+	}
+	clock.Set(5_000)
+	bRoll := homeBundleFixture()
+	bRoll.Version = "v-25"
+	bRoll.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-26",
+		Generation:  &gen26,
+	}
+	if err := WriteBundleUserClaim(h.d, bRoll); err != nil {
+		t.Fatal(err)
+	}
+	recRolled := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content))
+	if recRolled == nil || recRolled.ClaimedAt != 1_000 || recRolled.OverlayAppliedAt != nil {
+		t.Fatalf("expected same-lease rollout to preserve ClaimedAt=1000 and reset OverlayAppliedAt=nil, got %+v", recRolled)
+	}
+
+	// A new generation must stamp a fresh ClaimedAt.
+	clock.Set(8_000)
+	gen27 := int64(27)
+	bNextGen := homeBundleFixture()
+	bNextGen.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-26",
+		Generation:  &gen27,
+	}
+	if err := WriteBundleUserClaim(h.d, bNextGen); err != nil {
+		t.Fatal(err)
+	}
+	recGen27 := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content))
+	if recGen27 == nil || recGen27.ClaimedAt != 8_000 {
+		t.Fatalf("expected generation change to write ClaimedAt=8000, got %+v", recGen27)
+	}
+
+	// A new lease ID must also stamp a fresh ClaimedAt.
+	clock.Set(9_500)
+	bNextLease := homeBundleFixture()
+	bNextLease.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-27",
+		Generation:  &gen27,
+	}
+	if err := WriteBundleUserClaim(h.d, bNextLease); err != nil {
+		t.Fatal(err)
+	}
+	recLease27 := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content))
+	if recLease27 == nil || recLease27.ClaimedAt != 9_500 {
+		t.Fatalf("expected lease change to write ClaimedAt=9500, got %+v", recLease27)
+	}
+
+	// Unleased legacy claims (nil/empty LeaseID or Generation) must stamp a fresh ClaimedAt.
+	clock.Set(11_000)
+	bLegacy1 := homeBundleFixture()
+	bLegacy1.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+	}
+	if err := WriteBundleUserClaim(h.d, bLegacy1); err != nil {
+		t.Fatal(err)
+	}
+	clock.Set(12_500)
+	if err := WriteBundleUserClaim(h.d, bLegacy1); err != nil {
+		t.Fatal(err)
+	}
+	recLegacy := ParseUserClaimRecord([]byte(h.afs.files[claimPath].content))
+	if recLegacy == nil || recLegacy.ClaimedAt != 12_500 {
+		t.Fatalf("expected unleased legacy claim to refresh ClaimedAt=12500, got %+v", recLegacy)
+	}
+}
+
+func TestHoldNormalOpenClawAllowsHeldMigrationTarget(t *testing.T) {
+	cases := []struct {
+		name       string
+		holdStatus int
+		holdBody   string
+		statusCode int
+		statusBody string
+		wantErr    string
+	}{
+		{
+			name:       "held pre-cutover target with completionStarted=false is allowed",
+			holdStatus: http.StatusConflict,
+			holdBody:   `{"error":"surge OpenClaw process gate is owned by a migration"}`,
+			statusCode: http.StatusOK,
+			statusBody: `{"version":1,"podUid":"vm-4242","role":"target","mode":"held","phase":"held","migrationId":"mig-builder-activate-gw-g26","slug":"alice","targetPodUid":"vm-4242","completionStarted":false}`,
+		},
+		{
+			name:       "held pre-cutover target without completionStarted field is allowed",
+			holdStatus: http.StatusConflict,
+			holdBody:   `{"error":"surge OpenClaw process gate is owned by a migration"}`,
+			statusCode: http.StatusOK,
+			statusBody: `{"version":1,"podUid":"vm-4242","role":"target","mode":"held","phase":"held","migrationId":"mig-builder-activate-gw-g26","slug":"alice","targetPodUid":"vm-4242"}`,
+		},
+		{
+			name:       "permitted running target is rejected",
+			holdStatus: http.StatusConflict,
+			holdBody:   `{"error":"surge OpenClaw process gate is owned by a migration"}`,
+			statusCode: http.StatusOK,
+			statusBody: `{"version":1,"podUid":"vm-4242","role":"target","mode":"permitted","phase":"running","migrationId":"mig-builder-activate-gw-g26","slug":"alice","targetPodUid":"vm-4242","completionStarted":true}`,
+			wantErr:    "surge OpenClaw process gate is owned by a migration",
+		},
+		{
+			name:       "completing target is rejected",
+			holdStatus: http.StatusConflict,
+			holdBody:   `{"error":"surge OpenClaw process gate is owned by a migration"}`,
+			statusCode: http.StatusOK,
+			statusBody: `{"version":1,"podUid":"vm-4242","role":"target","mode":"held","phase":"completing","migrationId":"mig-builder-activate-gw-g26","slug":"alice","targetPodUid":"vm-4242","completionStarted":true}`,
+			wantErr:    "surge OpenClaw process gate is owned by a migration",
+		},
+		{
+			name:       "target with completionStarted=true is rejected",
+			holdStatus: http.StatusConflict,
+			holdBody:   `{"error":"surge OpenClaw process gate is owned by a migration"}`,
+			statusCode: http.StatusOK,
+			statusBody: `{"version":1,"podUid":"vm-4242","role":"target","mode":"held","phase":"held","migrationId":"mig-builder-activate-gw-g26","slug":"alice","targetPodUid":"vm-4242","completionStarted":true}`,
+			wantErr:    "surge OpenClaw process gate is owned by a migration",
+		},
+		{
+			name:       "held source is rejected",
+			holdStatus: http.StatusConflict,
+			holdBody:   `{"error":"surge OpenClaw process gate is owned by a migration"}`,
+			statusCode: http.StatusOK,
+			statusBody: `{"version":1,"podUid":"vm-4242","role":"source","mode":"held","phase":"held","migrationId":"mig-builder-activate-gw-g26","slug":"alice","targetPodUid":"vm-other"}`,
+			wantErr:    "surge OpenClaw process gate is owned by a migration",
+		},
+		{
+			name:       "other hold-normal error is returned unchanged",
+			holdStatus: http.StatusConflict,
+			holdBody:   `{"error":"openclaw stop timed out"}`,
+			statusCode: http.StatusOK,
+			statusBody: `{"version":1,"podUid":"vm-4242","role":"target","mode":"held","phase":"held","migrationId":"mig-builder-activate-gw-g26","slug":"alice","targetPodUid":"vm-4242","completionStarted":false}`,
+			wantErr:    "openclaw stop timed out",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var actions []string
+			client, _ := newPipeHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				var req struct {
+					Action string `json:"action"`
+				}
+				_ = json.Unmarshal(b, &req)
+				actions = append(actions, req.Action)
+				w.Header().Set("content-type", "application/json")
+				if req.Action == "status" {
+					w.WriteHeader(tc.statusCode)
+					_, _ = w.Write([]byte(tc.statusBody))
+					return
+				}
+				w.WriteHeader(tc.holdStatus)
+				_, _ = w.Write([]byte(tc.holdBody))
+			}))
+			err := holdNormalOpenClawWithClient(context.Background(), client)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected nil error, got %v (actions=%v)", err, actions)
+				}
+				if !reflect.DeepEqual(actions, []string{"hold-normal", "status"}) {
+					t.Fatalf("expected hold-normal then status, got %v", actions)
+				}
+			} else if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("expected error %q, got %v (actions=%v)", tc.wantErr, err, actions)
+			}
+		})
+	}
+}
+
+func TestWriteBundleUserClaimRemovesPrelaunchAnchorsOnGatewayMove(t *testing.T) {
+	clock := newAtomicClock(1_000)
+	gen9 := int64(9)
+	bOld := homeBundleFixture()
+	bOld.GatewayID = "bob-m-8a12aca3"
+	bOld.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-9",
+		Generation:  &gen9,
+	}
+	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bOld, nil) }, clock, nil, nil, nil, "")
+	openclawDir := "/srv/octogee/volumes/data/.openclaw"
+	anchorRoot := openclawDir + "/.octogee-prelaunch-anchors"
+	staleDir := anchorRoot + "/held-abc123"
+	detachedAnchorFile := staleDir + "/octogee-bob-coach.sqlite"
+	liveAnchorFile := staleDir + "/octogee-bob-proj-live-coach.sqlite"
+	orphanAnchorFile := anchorRoot + "/held-orphan1/octogee-bob-proj-orphan-coach.sqlite"
+	junkFile := anchorRoot + "/stray.tmp"
+
+	if err := WriteBundleUserClaim(h.d, bOld); err != nil {
+		t.Fatal(err)
+	}
+	// Detached agent: agents/octogee-bob-coach exists with NO openclaw-agent.sqlite (sole remaining anchor).
+	if err := h.d.Fs.Mkdir(openclawDir + "/agents/octogee-bob-coach/agent"); err != nil {
+		t.Fatal(err)
+	}
+	// Live agent: agents/octogee-bob-proj-live-coach/agent/openclaw-agent.sqlite EXISTS (held anchor is stale).
+	if err := h.d.Fs.WriteFile(openclawDir+"/agents/octogee-bob-proj-live-coach/agent/openclaw-agent.sqlite", "live-db", 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Populate held anchors (detached, live, orphan) and non-held junk.
+	for _, dir := range []string{staleDir, anchorRoot + "/held-orphan1"} {
+		if err := h.d.Fs.Mkdir(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for file, content := range map[string]string{
+		detachedAnchorFile: "detached-sole-anchor",
+		liveAnchorFile:     "stale-live-anchor",
+		orphanAnchorFile:   "orphan-anchor",
+		junkFile:           "junk",
+	} {
+		if err := h.d.Fs.WriteFile(file, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Same gateway claim update must keep all prelaunch anchors intact.
+	clock.Set(2_000)
+	gen10 := int64(10)
+	bSameGw := homeBundleFixture()
+	bSameGw.GatewayID = "bob-m-8a12aca3"
+	bSameGw.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-10",
+		Generation:  &gen10,
+	}
+	if err := WriteBundleUserClaim(h.d, bSameGw); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{detachedAnchorFile, liveAnchorFile, orphanAnchorFile, junkFile} {
+		if got, err := h.d.Fs.ReadFile(f); err != nil || got == nil {
+			t.Fatalf("expected same-gateway claim update to keep %s, got (%v, %v)", f, got, err)
+		}
+	}
+
+	// Moving the home's claim to a new gateway ID must preserve detached sole anchors
+	// while pruning stale anchors (live sqlite present / agent dir absent), empty held-* dirs, and junk.
+	clock.Set(3_000)
+	gen1 := int64(1)
+	bNewGw := homeBundleFixture()
+	bNewGw.GatewayID = "bob-m-732cd511"
+	bNewGw.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-new-1",
+		Generation:  &gen1,
+	}
+	if err := WriteBundleUserClaim(h.d, bNewGw); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := h.d.Fs.ReadFile(detachedAnchorFile); err != nil || got == nil || *got != "detached-sole-anchor" {
+		t.Fatalf("expected gateway move to preserve detached sole anchor %s, got (%v, %v)", detachedAnchorFile, got, err)
+	}
+	for _, removed := range []string{liveAnchorFile, orphanAnchorFile, junkFile} {
+		if got, err := h.d.Fs.ReadFile(removed); err != nil || got != nil {
+			t.Fatalf("expected gateway move to remove %s, got (%v, %v)", removed, got, err)
+		}
+	}
+	if entries, err := h.d.Fs.ReadDir(anchorRoot); err != nil || len(entries) != 1 || entries[0] != "held-abc123" {
+		t.Fatalf("expected only held-abc123 remaining in %s, got (%v, %v)", anchorRoot, entries, err)
+	}
+
+	// Once the detached agent gets a live openclaw-agent.sqlite, the next move prunes everything including .octogee-prelaunch-anchors.
+	if err := h.d.Fs.WriteFile(openclawDir+"/agents/octogee-bob-coach/agent/openclaw-agent.sqlite", "live-now", 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clock.Set(4_000)
+	bThirdGw := homeBundleFixture()
+	bThirdGw.GatewayID = "bob-m-9999aaaa"
+	bThirdGw.BuilderIdentity = &RuntimeUserIdentity{
+		OwnerUID:    "uid-bob",
+		BuilderSlug: "bob",
+		LeaseID:     "lease-new-2",
+		Generation:  &gen1,
+	}
+	if err := WriteBundleUserClaim(h.d, bThirdGw); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := h.d.Fs.ReadFile(detachedAnchorFile); err != nil || got != nil {
+		t.Fatalf("expected move after live sqlite restored to remove %s, got (%v, %v)", detachedAnchorFile, got, err)
+	}
+	if entries, err := h.d.Fs.ReadDir(anchorRoot); err != nil || len(entries) != 0 {
+		t.Fatalf("expected .octogee-prelaunch-anchors removed once empty, got (%v, %v)", entries, err)
+	}
+
+	// Verify real osAgentFs pruning preserves detached sole anchors, prunes stale/junk/symlinks,
+	// and removes empty directories cleanly.
+	tmpDir := t.TempDir()
+	realOpenClaw := filepath.Join(tmpDir, ".openclaw")
+	realRoot := filepath.Join(realOpenClaw, ".octogee-prelaunch-anchors")
+	realHeldKeep := filepath.Join(realRoot, "held-keep01")
+	realHeldKeep2 := filepath.Join(realRoot, "held-12345")
+	realHeldDrop := filepath.Join(realRoot, "held-drop01")
+	realHeldBadName := filepath.Join(realRoot, "held-notnumeric1")
+	for _, d := range []string{
+		filepath.Join(realOpenClaw, "agents", "octogee-bob-coach", "agent"),
+		filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-app-coach", "agent"),
+		filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-symlink-coach", "agent"),
+		filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-fileagent-coach"),
+		realHeldKeep,
+		realHeldKeep2,
+		realHeldDrop,
+		realHeldBadName,
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realKeepFile := filepath.Join(realHeldKeep, "octogee-bob-coach.sqlite")
+	realKeepFile2 := filepath.Join(realHeldKeep2, "octogee-bob-coach.sqlite")
+	realSymAnchor := filepath.Join(realHeldKeep, "octogee-bob-proj-symlink-coach.sqlite")
+	realFileDirAnchor := filepath.Join(realHeldDrop, "octogee-bob-proj-filedir-coach.sqlite")
+	realFileAgentAnchor := filepath.Join(realHeldKeep, "octogee-bob-proj-fileagent-coach.sqlite")
+	realBadNameAnchor := filepath.Join(realHeldBadName, "octogee-bob-coach.sqlite")
+	realLiveDB := filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-app-coach", "agent", "openclaw-agent.sqlite")
+	realDropFile := filepath.Join(realHeldDrop, "octogee-bob-proj-app-coach.sqlite")
+	realSymLink := filepath.Join(realRoot, "held-symlink")
+	realJunk := filepath.Join(realRoot, "junk")
+	// Regular file at agents/<id> and at agents/<id>/agent (must NOT fail with ENOTDIR).
+	realFileDir := filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-filedir-coach")
+	realFileAgent := filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-fileagent-coach", "agent")
+	for f, b := range map[string]string{
+		realKeepFile:        "keep-1",
+		realKeepFile2:       "keep-2",
+		realSymAnchor:       "keep-symlink-live",
+		realFileDirAnchor:   "drop-file-dir",
+		realFileAgentAnchor: "drop-file-agent",
+		realBadNameAnchor:   "drop-bad-name",
+		realLiveDB:          "live",
+		realDropFile:        "drop",
+		realJunk:            "junk",
+		realFileDir:         "not-a-dir",
+		realFileAgent:       "not-a-dir",
+	} {
+		if err := os.WriteFile(f, []byte(b), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(realLiveDB, realSymLink); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink at openclaw-agent.sqlite must NOT count as a live regular DB, so held anchor is preserved.
+	if err := os.Symlink(realLiveDB, filepath.Join(realOpenClaw, "agents", "octogee-bob-proj-symlink-coach", "agent", "openclaw-agent.sqlite")); err != nil {
+		t.Fatal(err)
+	}
+	realFs := osAgentFs{}
+	if err := prunePrelaunchAnchorsOnGatewayMove(realFs, realOpenClaw); err != nil {
+		t.Fatalf("prunePrelaunchAnchorsOnGatewayMove(real) = %v", err)
+	}
+	for _, kept := range []string{realKeepFile, realKeepFile2, realSymAnchor, realFileAgentAnchor} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s preserved on real fs, stat err = %v", kept, err)
+		}
+	}
+	for _, gone := range []string{realDropFile, realFileDirAnchor, realHeldDrop, realBadNameAnchor, realHeldBadName, realSymLink, realJunk} {
+		if _, err := os.Lstat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s removed on real fs, lstat err = %v", gone, err)
+		}
+	}
+	if _, err := os.Stat(realLiveDB); err != nil {
+		t.Fatalf("expected live db %s untouched, stat err = %v", realLiveDB, err)
+	}
+
+	// Missing .octogee-prelaunch-anchors on gateway move returns nil cleanly.
+	if err := prunePrelaunchAnchorsOnGatewayMove(realFs, filepath.Join(t.TempDir(), ".openclaw")); err != nil {
+		t.Fatalf("prunePrelaunchAnchorsOnGatewayMove(missing) = %v", err)
+	}
+}
+
+func TestObserveVmImagesIncludesAgentContainer(t *testing.T) {
+	imgID := "sha256:" + strings.Repeat("a", 64)
+	agentID := "sha256:" + strings.Repeat("b", 64)
+	gwDigest := "us-central1-docker.pkg.dev/octogee/octogee-gateway-runtime/octogee-gateway-builder@sha256:" + strings.Repeat("1", 64)
+	edgeDigest := "us-central1-docker.pkg.dev/octogee/octogee-gateway-runtime/gateway-edge@sha256:" + strings.Repeat("2", 64)
+	agentDigest := "us-central1-docker.pkg.dev/octogee/octogee-gateway-runtime/octogee-gateway-builder@sha256:" + strings.Repeat("3", 64)
+
+	includeAgent := true
+	eng := newFakeDocker()
+	eng.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+		switch {
+		case method == http.MethodGet && reqPath == "/containers/octogee-gateway/json":
+			return &DockerResponse{Status: 200, Body: map[string]any{"Id": "gw", "Image": imgID, "State": map[string]any{"Running": true}, "Config": map[string]any{"Image": gwDigest}}}, true, nil
+		case method == http.MethodGet && reqPath == "/containers/octogee-gateway-edge/json":
+			return &DockerResponse{Status: 200, Body: map[string]any{"Id": "edge", "Image": imgID, "State": map[string]any{"Running": true}, "Config": map[string]any{"Image": edgeDigest}}}, true, nil
+		case method == http.MethodGet && reqPath == "/containers/"+AgentContainer+"/json":
+			if !includeAgent {
+				return &DockerResponse{Status: 404, Body: map[string]any{"message": "not found"}}, true, nil
+			}
+			return &DockerResponse{Status: 200, Body: map[string]any{"Id": "agent", "Image": agentID, "State": map[string]any{"Running": true}, "Config": map[string]any{"Image": agentDigest}}}, true, nil
+		case method == http.MethodGet && strings.Contains(reqPath, strings.ReplaceAll(imgID, ":", "%3A")):
+			return &DockerResponse{Status: 200, Body: map[string]any{"RepoDigests": []string{gwDigest, edgeDigest}}}, true, nil
+		case method == http.MethodGet && strings.Contains(reqPath, strings.ReplaceAll(agentID, ":", "%3A")):
+			return &DockerResponse{Status: 200, Body: map[string]any{"RepoDigests": []string{agentDigest}}}, true, nil
+		}
+		return nil, false, nil
+	}
+
+	sample, err := ObserveVmImages(context.Background(), eng)
+	if err != nil {
+		t.Fatalf("ObserveVmImages failed: %v", err)
+	}
+	if sample.Agent == nil || sample.Agent.Name != "agent" || !sample.Agent.Running || sample.Agent.ImageReference != agentDigest || len(sample.Agent.Digests) != 1 || sample.Agent.Digests[0] != agentDigest {
+		t.Fatalf("expected agent image observation, got %+v", sample.Agent)
+	}
+
+	includeAgent = false
+	withoutAgent, err := ObserveVmImages(context.Background(), eng)
+	if err != nil {
+		t.Fatalf("ObserveVmImages without agent container failed: %v", err)
+	}
+	if withoutAgent.Agent != nil {
+		t.Fatalf("expected nil agent image when container absent, got %+v", withoutAgent.Agent)
+	}
+
+	eng.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+		switch {
+		case method == http.MethodGet && reqPath == "/containers/octogee-gateway/json":
+			return &DockerResponse{Status: 200, Body: map[string]any{"Id": "gw", "Image": imgID, "State": map[string]any{"Running": true}, "Config": map[string]any{"Image": gwDigest}}}, true, nil
+		case method == http.MethodGet && reqPath == "/containers/octogee-gateway-edge/json":
+			return &DockerResponse{Status: 200, Body: map[string]any{"Id": "edge", "Image": imgID, "State": map[string]any{"Running": true}, "Config": map[string]any{"Image": edgeDigest}}}, true, nil
+		case method == http.MethodGet && reqPath == "/containers/"+AgentContainer+"/json":
+			return &DockerResponse{Status: 500, Body: map[string]any{"message": "daemon error"}}, true, nil
+		case method == http.MethodGet && strings.Contains(reqPath, strings.ReplaceAll(imgID, ":", "%3A")):
+			return &DockerResponse{Status: 200, Body: map[string]any{"RepoDigests": []string{gwDigest, edgeDigest}}}, true, nil
+		}
+		return nil, false, nil
+	}
+	if _, err := ObserveVmImages(context.Background(), eng); err == nil {
+		t.Fatal("expected Docker 500 inspecting agent container to fail ObserveVmImages")
+	}
 }

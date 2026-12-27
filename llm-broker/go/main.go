@@ -9,8 +9,8 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -122,19 +122,17 @@ func buildAppDeps(
 		ResolveHouseModel:         houseModelResolver.Resolve,
 		HTTPClient:                httpClient,
 		Now:                       nowFn,
-		OnMeteringError: func(err error) {
-			if err != nil {
-				logger.Error("llm-broker usage metering failed", map[string]any{"err": err.Error()})
-			}
-		},
-		GrantResolver:        resolveGrant,
-		RequireOwnerGrants:   getenv("LLM_BROKER_REQUIRE_OWNER_GRANTS") == "true",
-		OwnerResolver:        ownerResolver,
-		Log:                  logFn,
-		OnBudgetInterruption: budgetWebhook,
-		Rails:                rails,
-		ControlHandler:       controlHandler,
-		ControlPathMatcher:   control.MatchesControlPath,
+		OnMeteringError:           meteringErrorLogger(logger),
+		GrantResolver:             resolveGrant,
+		RequireOwnerGrants:        getenv("LLM_BROKER_REQUIRE_OWNER_GRANTS") == "true",
+		OwnerResolver:             ownerResolver,
+		SleepStateReader:          state,
+		Log:                       logFn,
+		Warn:                      logger.Warn,
+		OnBudgetInterruption:      budgetWebhook,
+		Rails:                     rails,
+		ControlHandler:            controlHandler,
+		ControlPathMatcher:        control.MatchesControlPath,
 	}, nil
 }
 
@@ -146,48 +144,29 @@ func NewHTTPServer(handler http.Handler) *http.Server {
 	}
 }
 
-func run(ctx context.Context, getenv func(string) string, logger *Logger, onListen func(net.Addr)) error {
+func openBrokerStores(
+	ctx context.Context,
+	getenv func(string) string,
+	outboundClient *http.Client,
+) (*pgxpool.Pool, *pgstore.PostgresStateStore, *pgstore.PostgresUsageLedger, *pgstore.LazyRuntimeSecretReader, error) {
 	dbSettings, err := pgstore.DatabaseSettingsFromEnvironment(getenv)
 	if err != nil {
-		return err
+		return nil, nil, nil, nil, err
 	}
-	statePool, err := pgstore.NewPool(ctx, dbSettings, "llm-broker")
+	pool, err := pgstore.NewPool(ctx, dbSettings, "llm-broker")
 	if err != nil {
-		return err
+		return nil, nil, nil, nil, err
 	}
-	defer statePool.Close()
-
-	usagePool, err := pgstore.NewPool(ctx, dbSettings, "llm-broker-usage")
-	if err != nil {
-		return err
+	secretPoolFn := func(context.Context) (pgstore.DBQuerier, error) {
+		return pool, nil
 	}
-	defer usagePool.Close()
+	stateStore := pgstore.NewPostgresStateStore(pool, pgstore.DefaultPlatformStateSchema)
+	usageLedger := pgstore.NewPostgresUsageLedger(pool, pgstore.DefaultPlatformStateSchema)
+	secretReader := pgstore.NewLazyRuntimeSecretReader(getenv, secretPoolFn, outboundClient, pgstore.DefaultPlatformStateSchema)
+	return pool, stateStore, usageLedger, secretReader, nil
+}
 
-	var secretPoolMu sync.Mutex
-	var secretPool *pgxpool.Pool
-	defer func() {
-		secretPoolMu.Lock()
-		p := secretPool
-		secretPoolMu.Unlock()
-		if p != nil {
-			p.Close()
-		}
-	}()
-
-	secretPoolFn := func(poolCtx context.Context) (pgstore.DBQuerier, error) {
-		secretPoolMu.Lock()
-		defer secretPoolMu.Unlock()
-		if secretPool != nil {
-			return secretPool, nil
-		}
-		p, poolErr := pgstore.NewPool(poolCtx, dbSettings, "runtime-secret-store")
-		if poolErr != nil {
-			return nil, poolErr
-		}
-		secretPool = p
-		return p, nil
-	}
-
+func run(ctx context.Context, getenv func(string) string, logger *Logger, onListen func(net.Addr)) error {
 	outboundClient := &http.Client{
 		Transport: broker.DefaultOutboundTransport(),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -196,9 +175,11 @@ func run(ctx context.Context, getenv func(string) string, logger *Logger, onList
 	}
 	defer outboundClient.CloseIdleConnections()
 
-	stateStore := pgstore.NewPostgresStateStore(statePool, pgstore.DefaultPlatformStateSchema)
-	usageLedger := pgstore.NewPostgresUsageLedger(usagePool, pgstore.DefaultPlatformStateSchema)
-	secretReader := pgstore.NewLazyRuntimeSecretReader(getenv, secretPoolFn, outboundClient, pgstore.DefaultPlatformStateSchema)
+	pool, stateStore, usageLedger, secretReader, err := openBrokerStores(ctx, getenv, outboundClient)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
 
 	nowFn := func() int64 { return time.Now().UnixMilli() }
 	deps, err := buildAppDeps(
@@ -256,7 +237,14 @@ func run(ctx context.Context, getenv func(string) string, logger *Logger, onList
 	case serveErr := <-errCh:
 		return serveErr
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shutdownTimeout := 30 * time.Second
+		if raw := strings.TrimSpace(getenv("LLM_BROKER_SHUTDOWN_TIMEOUT_SECONDS")); raw != "" {
+			if secs, parseErr := strconv.Atoi(raw); parseErr == nil && secs > 0 && secs <= 120 {
+				shutdownTimeout = time.Duration(secs) * time.Second
+			}
+		}
+		handler.BeginDrain()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 		return <-errCh
@@ -274,5 +262,21 @@ func main() {
 	if err := run(ctx, os.Getenv, logger, nil); err != nil {
 		logger.Fatal("llm-broker exited with error", map[string]any{"error": err.Error()})
 		os.Exit(1)
+	}
+}
+
+func meteringErrorLogger(logger *Logger) func(error) {
+	return func(err error) {
+		if err == nil {
+			return
+		}
+		fields := map[string]any{"err": err.Error()}
+		var unrecorded *broker.UsageNotRecordedError
+		if errors.As(err, &unrecorded) {
+			for k, v := range unrecorded.LogFields() {
+				fields[k] = v
+			}
+		}
+		logger.Error("llm-broker usage metering failed", fields)
 	}
 }

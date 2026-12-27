@@ -160,16 +160,26 @@ func buildWatchSource(req WatchRequest) (WatchSource, error) {
 			if gwID == "" {
 				return ""
 			}
-			return " AND gateway_id = " + p.Add(gwID, "text")
+			return " AND a.gateway_id = " + p.Add(gwID, "text")
 		}
 		return WatchSource{
 			Aggregate: "assignments",
 			Operation: "watch assignments",
 			SelectAll: func(p *SQLParams) string {
-				return "SELECT * FROM $schema.gateway_assignments WHERE true" + cond(p) + " ORDER BY gateway_id, uid"
+				return "SELECT a.* FROM $schema.gateway_assignments a WHERE true" + cond(p) + " ORDER BY a.gateway_id, a.uid"
 			},
 			SelectKeys: func(keys []string, p *SQLParams) string {
-				return "SELECT * FROM $schema.gateway_assignments WHERE gateway_id || '/' || uid = ANY(" + p.Add(keys, "text[]") + ")" + cond(p)
+				gwIDs := make([]string, 0, len(keys))
+				uids := make([]string, 0, len(keys))
+				for _, key := range keys {
+					g, u, ok := strings.Cut(key, "/")
+					if !ok {
+						continue
+					}
+					gwIDs = append(gwIDs, g)
+					uids = append(uids, u)
+				}
+				return "SELECT a.* FROM $schema.gateway_assignments a JOIN unnest(" + p.Add(gwIDs, "text[]") + ", " + p.Add(uids, "text[]") + ") AS k(gateway_id, uid) USING (gateway_id, uid) WHERE true" + cond(p)
 			},
 			KeyOf: func(row map[string]any) string {
 				g, _ := rowString(row, "gateway_id")
@@ -197,6 +207,36 @@ func buildWatchSource(req WatchRequest) (WatchSource, error) {
 			},
 			KeyOf:    func(row map[string]any) string { s, _ := rowString(row, "gateway_id"); return s },
 			MayMatch: func(fk map[string][]any) bool { return filterKeyIncludes(fk["gateway_id"], gwID) },
+		}, nil
+	case "sleepState":
+		gwID, _ := f["gatewayId"].(string)
+		sleepState, _ := f["sleepState"].(string)
+		conds := func(p *SQLParams) string {
+			var parts []string
+			if gwID != "" {
+				parts = append(parts, "gateway_id = "+p.Add(gwID, "text"))
+			}
+			if sleepState != "" {
+				parts = append(parts, "sleep_state = "+p.Add(sleepState, "text"))
+			}
+			if len(parts) == 0 {
+				return ""
+			}
+			return " AND " + strings.Join(parts, " AND ")
+		}
+		return WatchSource{
+			Aggregate: "sleepState",
+			Operation: "watch sleepState",
+			SelectAll: func(p *SQLParams) string {
+				return "SELECT * FROM $schema.gateway_sleep_state WHERE true" + conds(p) + " ORDER BY gateway_id"
+			},
+			SelectKeys: func(keys []string, p *SQLParams) string {
+				return "SELECT * FROM $schema.gateway_sleep_state WHERE gateway_id = ANY(" + p.Add(keys, "text[]") + ")" + conds(p)
+			},
+			KeyOf: func(row map[string]any) string { s, _ := rowString(row, "gateway_id"); return s },
+			MayMatch: func(fk map[string][]any) bool {
+				return filterKeyIncludes(fk["gateway_id"], gwID) && filterKeyIncludes(fk["sleep_state"], sleepState)
+			},
 		}, nil
 	case "builders":
 		uid, _ := f["uid"].(string)
@@ -260,8 +300,32 @@ func buildWatchSource(req WatchRequest) (WatchSource, error) {
 				return false
 			},
 		}, nil
+	case "workspaceMembers", "workspaceProjects", "workspaceChannels", "workspaceProjectMembers":
+		return workspaceWatchSource(req.Aggregate), nil
 	default:
 		return WatchSource{}, fmt.Errorf("unsupported watch aggregate %q", req.Aggregate)
+	}
+}
+
+var workspaceWatchTables = map[string][2]string{
+	"workspaceMembers":        {"workspace_members", "workspace_slug || '/' || uid"},
+	"workspaceProjects":       {"workspace_projects", "workspace_slug || '/' || project_slug"},
+	"workspaceChannels":       {"workspace_channels", "channel_key"},
+	"workspaceProjectMembers": {"workspace_project_members", "workspace_slug || '/' || project_slug || '/' || uid"},
+}
+
+func workspaceWatchSource(aggregate string) WatchSource {
+	table, key := workspaceWatchTables[aggregate][0], workspaceWatchTables[aggregate][1]
+	selectRows := "SELECT " + key + " AS record_key, revision::text AS revision FROM $schema." + table
+	return WatchSource{
+		Aggregate: aggregate,
+		Operation: "watch " + aggregate,
+		SelectAll: func(*SQLParams) string { return selectRows + " ORDER BY 1" },
+		SelectKeys: func(keys []string, p *SQLParams) string {
+			return selectRows + " WHERE " + key + " = ANY(" + p.Add(keys, "text[]") + ")"
+		},
+		KeyOf:    func(row map[string]any) string { s, _ := rowString(row, "record_key"); return s },
+		MayMatch: func(map[string][]any) bool { return true },
 	}
 }
 

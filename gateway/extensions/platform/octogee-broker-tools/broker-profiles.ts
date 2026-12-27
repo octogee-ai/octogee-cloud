@@ -48,7 +48,7 @@ export function registerBrokerProfiles(
       return;
     }
     try {
-      const { resolveAgentDir, listAgentIds } = await import("openclaw/plugin-sdk/agent-runtime");
+      const { resolveAgentDir, listAgentIds } = await import("openclaw/plugin-sdk/agent-scope-runtime");
       const updateStore = deps.updateStore ?? (await import("openclaw/plugin-sdk/provider-auth")).updateAuthProfileStoreWithLock;
       for (const agentId of new Set(ids as string[])) {
         const config = context.getRuntimeConfig();

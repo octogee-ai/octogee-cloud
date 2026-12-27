@@ -29,14 +29,10 @@ func testRecoveredReset(t *testing.T, db *platformstate.Store) {
 		return VerifiedIdentity{Operator: true, OperatorOnly: true, OwnerID: "fixture"}, nil
 	}}})
 	defer srv.Shutdown(ctx)
-	send := func(dry bool, epoch any, status int, expect string) {
+	post := func(path string, payload rec, status int, expect string) {
 		t.Helper()
-		body, err := json.Marshal(rec{"slug": slug, "previousRecoveryOperationId": previous, "targetGatewayId": target, "expectedAssignmentEpoch": epoch})
+		body, err := json.Marshal(payload)
 		check(err)
-		path := "/api/admin/users/" + uid + "/runtime-reset"
-		if dry {
-			path += "?dryRun=true"
-		}
 		req := httptest.NewRequest("POST", path, strings.NewReader(string(body)))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer fixture")
@@ -46,9 +42,14 @@ func testRecoveredReset(t *testing.T, db *platformstate.Store) {
 			t.Fatalf("status %d %s, wanted %d %q", out.Code, out.Body.String(), status, expect)
 		}
 	}
-	check(db.Config.PatchOrchestrator(ctx, rec{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-	send(false, 4, 409, "placement-owner")
-	check(db.Config.PatchOrchestrator(ctx, rec{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now}, ""))
+	send := func(dry bool, epoch any, status int, expect string) {
+		t.Helper()
+		path := "/api/admin/users/" + uid + "/runtime-reset"
+		if dry {
+			path += "?dryRun=true"
+		}
+		post(path, rec{"slug": slug, "previousRecoveryOperationId": previous, "targetGatewayId": target, "expectedAssignmentEpoch": epoch}, status, expect)
+	}
 	for _, invalid := range []any{-1, 0, 1.5, "4", nil} {
 		send(false, invalid, 400, "expectedAssignmentEpoch")
 	}
@@ -90,12 +91,32 @@ func testRecoveredReset(t *testing.T, db *platformstate.Store) {
 	}
 	now++
 	send(false, 4, 200, "already-committed")
+
+	const next = "shared-resetnext"
+	check(db.Users.Patch(ctx, uid, rec{"openclaw": rec{"status": "complete"}, "provisioning": rec{"status": "complete"}}, nil))
+	check(db.Gateways.CreateRoot(ctx, rec{"gatewayId": next, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+	check(db.FleetRegistry.Create(ctx, rec{"gatewayId": next, "runtime": "cluster", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": rec{}, "lastError": rec{},
+		"heartbeat": rec{"status": "ready", "lastHeartbeatAt": now, "mountedCustomers": []any{}}, "kubernetes": rec{"status": "ready", "observedAt": now, "totalPods": 1, "readyPods": 1}}))
+	a, err = db.Gateways.GetAssignment(ctx, target, uid)
+	check(err)
+	move := SharedDrainMove(*a, next, 0)
+	moveBody := rec{"slug": slug, "fromGatewayId": target, "toGatewayId": next, "source": placementSource, "operationId": move.ID, "expectedTargetUsersAtMost": 10}
+	movePath := "/api/admin/users/" + uid + "/placement-migrations?dryRun=true"
+	deletionPath := "/api/admin/users/" + uid + "/delete"
+	post(movePath, moveBody, 409, "runtime-reset-pending")
+	post(deletionPath, rec{}, 409, "")
+
 	ack := maps.Clone(marker)
-	ack["status"], ack["acknowledgedAt"] = "acknowledged", now
+	ack["status"], ack["acknowledgedAt"] = "acknowledged", platformstate.ServerNowMarker
 	check(db.Users.SetFence(ctx, uid, "runtimeReset", ack, marker))
+	owner, err = db.Users.Get(ctx, uid)
+	check(err)
+	ack = owner.Fences.RuntimeReset
 	send(false, 4, 200, "already-committed")
+	post(movePath, moveBody, 200, `"dryRun":true`)
 	stale := maps.Clone(ack)
 	stale["disposableLeaseId"] = "other"
 	check(db.Users.SetFence(ctx, uid, "runtimeReset", stale, ack))
 	send(false, 4, 409, "conflicts with current state")
+	post(deletionPath, rec{}, 202, "deletionId")
 }

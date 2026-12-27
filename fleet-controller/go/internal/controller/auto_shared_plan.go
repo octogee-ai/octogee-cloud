@@ -38,16 +38,43 @@ func automaticSharedPolicy(s migration.MoveState) bool {
 	return s.Source.GatewayClass == "shared" && s.Target.GatewayClass == "shared" && s.Assignment.State == "serving" && op.ID == expected && s.User.OpenClaw.ManagedBy != "operator" && (s.User.Fences.Migration == nil || s.QueuedRetry)
 }
 
+func operatorSharedMovePolicy(s migration.MoveState) bool {
+	op := s.Operation
+	if op.Status != "pending" || op.Kind != "migrate-user" || value(op.Origin) != "operator" ||
+		value(op.CreatedBy) == "" || op.Input["source"] != nil ||
+		op.Input["builderLease"] != nil || op.Input["returnLease"] != nil ||
+		op.Input["durableRecovery"] != nil || op.Input["durableRebuild"] != nil ||
+		op.Input["sharedRebuildRetryOf"] != nil || op.Input["sharedRebuildRetryAuditId"] != nil ||
+		len(op.Progress) != 0 || op.CompletedAt != nil {
+		return false
+	}
+	return s.Source.GatewayClass == "shared" && s.Target.GatewayClass == "shared" &&
+		s.Assignment.State == "serving" && s.User.Fences.Migration == nil
+}
+
+func sharedRebuildPlanPolicy(s migration.MoveState) bool {
+	return automaticSharedPolicy(s) || operatorSharedMovePolicy(s)
+}
+
 func sharedWriterProof(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, pod surge.SurgePod, now int64) (sharedReleaseProof, error) {
 	var out sharedReleaseProof
-	if w := root.EphemeralWriter; w != nil && (w["exclusion"] != nil || w["podUid"] != pod.UID || w["podName"] != pod.Name) {
-		return out, errSharedSelection
-	}
 	rt, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
 	if err != nil {
 		return out, err
 	}
 	if rt == nil || value(rt.Runtime) != "cluster" || rt.Release != root.DesiredRelease {
+		return out, errSharedSelection
+	}
+	rel, err := tx.Gateways.GetRelease(ctx, root.GatewayID, rt.Release)
+	if err != nil {
+		return out, err
+	}
+	return observedSharedWriter(root, rt, rel, pod, now)
+}
+
+func observedSharedWriter(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, rel *platformstate.GatewayRelease, pod surge.SurgePod, now int64) (sharedReleaseProof, error) {
+	var out sharedReleaseProof
+	if w := root.EphemeralWriter; w != nil && (w["exclusion"] != nil || w["podUid"] != pod.UID || w["podName"] != pod.Name) {
 		return out, errSharedSelection
 	}
 	k := rt.Kubernetes
@@ -60,10 +87,6 @@ func sharedWriterProof(ctx context.Context, tx *platformstate.Store, root platfo
 	if observed["uid"] != pod.UID || observed["name"] != pod.Name {
 		return out, errSharedSelection
 	}
-	rel, err := tx.Gateways.GetRelease(ctx, root.GatewayID, rt.Release)
-	if err != nil {
-		return out, err
-	}
 	if rel == nil || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) {
 		return out, errSharedSelection
 	}
@@ -72,7 +95,31 @@ func sharedWriterProof(ctx context.Context, tx *platformstate.Store, root platfo
 	if err != nil || !healthyBuildRE.MatchString(sha) || rt.OpenClawHealthyBuild != sha || surge.ImmutableImage(textField(images, "gateway")) != surge.ImmutableImage(pod.ObservedGatewayImage) || surge.ImmutableImage(textField(images, "gateway-edge")) != surge.ImmutableImage(pod.ObservedEdgeImage) {
 		return out, errSharedSelection
 	}
-	return sharedReleaseProof{rt.Release, rel.PayloadHash, sha}, nil
+	return sharedReleaseProof{rel.Release, rel.PayloadHash, sha}, nil
+}
+
+// Called both before probing the installed runtimes and atomically with
+// the ordinary migration claim. The paired pods must match the observations
+// used for that probe, including their immutable gateway and edge images.
+func verifyRepairedRetry(ctx context.Context, tx *platformstate.Store, s migration.MoveState, src, dst surge.SurgePod, now int64) error {
+	if !automaticSharedPolicy(s) || s.QueuedRetry || textField(s.Operation.Input, "sharedSourceRepairId") == "" || src.UID == dst.UID {
+		return errSharedSelection
+	}
+	if err := adminapi.VerifySharedRetry(ctx, tx, s.Operation, now); err != nil {
+		return err
+	}
+	left, err := sharedWriterProof(ctx, tx, s.Source, src, now)
+	if err != nil {
+		return err
+	}
+	right, err := sharedWriterProof(ctx, tx, s.Target, dst, now)
+	if err != nil {
+		return err
+	}
+	if left.PayloadHash != right.PayloadHash || left.Build != right.Build {
+		return errSharedSelection
+	}
+	return nil
 }
 
 func sharedPlanProof(ctx context.Context, tx *platformstate.Store, s migration.MoveState, src, dst surge.SurgePod, now int64) ([2]sharedReleaseProof, error) {
@@ -81,7 +128,7 @@ func sharedPlanProof(ctx context.Context, tx *platformstate.Store, s migration.M
 	if err != nil {
 		return pair, err
 	}
-	if !automaticSharedPolicy(current) || src.UID == dst.UID || !reflect.DeepEqual(current.Request, s.Request) || current.Assignment.Revision != s.Assignment.Revision || current.Source.Revision != s.Source.Revision || current.Target.Revision != s.Target.Revision {
+	if !sharedRebuildPlanPolicy(current) || current.Operation.Input["sharedSourceRepairId"] != nil || src.UID == dst.UID || !reflect.DeepEqual(current.Request, s.Request) || current.Assignment.Revision != s.Assignment.Revision || !migration.SameGateway(current.Source, s.Source) || !migration.SameGateway(current.Target, s.Target) {
 		return pair, errSharedSelection
 	}
 	if current.Operation.Input["sharedRebuildRetryOf"] != nil {
@@ -167,7 +214,7 @@ func (d *deploymentReconciler) armSharedPlan(ctx context.Context, s migration.Mo
 		input["sourcePodUid"], input["sourcePodName"] = src.UID, src.Name
 		input["sourceRelease"], input["targetRelease"] = pair[0], pair[1]
 		input["plannedSharedRestore"] = map[string]any{"targetPodUid": dst.UID, "targetPodName": dst.Name}
-		patch := map[string]any{"input": input, "status": "running", "startedAt": now, "firstStartedAt": now, "lastProgressAt": now, "output": map[string]any{"sharedRebuildVersion": "1", "phase": "quiescing"}}
+		patch := map[string]any{"input": input, "status": "running", "startedAt": now, "firstStartedAt": now, "lastProgressAt": now, "output": map[string]any{"sharedRebuildVersion": "1", "phase": "quiescing"}, "steps": []any{map[string]any{"name": rebuildStepName("quiescing", true), "status": "running", "startedAt": now}}}
 		if s.QueuedRetry {
 			if op.FirstStartedAt != nil {
 				delete(patch, "firstStartedAt")

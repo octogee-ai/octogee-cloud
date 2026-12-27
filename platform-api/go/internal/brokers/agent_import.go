@@ -500,5 +500,5 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
-	return mux
+	return middleware.NewRateLimiter(360, time.Minute, nil, nil).Middleware("user", mux)
 }

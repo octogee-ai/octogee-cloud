@@ -250,7 +250,7 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 		}
 		epoch = &a.Epoch
 	} else if alloc := root.Allocation; alloc != nil {
-		if alloc.ClaimedByUID != s.uid || alloc.Generation < 1 || alloc.LeaseID == "" || !middleware.ConfiguredBootstrapAllowed(root, b.GatewayID, b.PodName, s.slug) {
+		if alloc.ClaimedByUID != s.uid || alloc.Generation < 1 || alloc.LeaseID == "" || !middleware.ConfiguredCredentialBootstrapAllowed(root, b.GatewayID, b.PodName, s.slug, s.uid) {
 			return nil, errAnchorDenied
 		}
 		gen = &alloc.Generation
@@ -294,6 +294,12 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 	if err != nil {
 		return nil, err
 	}
+	// The user's stores belong to the gateway that holds the user. An allocated
+	// gateway also reports before a move commits and after the user has left.
+	if gen != nil && u.Gateway != nil && u.Gateway.GatewayID != b.GatewayID &&
+		slices.ContainsFunc(rows, func(row agentRow) bool { return row.Kind == "agent" && row.AgentID != fallbackAgent }) {
+		return nil, errAnchorDenied
+	}
 	for _, row := range rows {
 		key := anchorKey(row)
 		prior, known := existing[key]
@@ -308,13 +314,28 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 			}
 		}
 	}
-	if a != nil && a.State == "serving" && u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID && ownerUnfenced(u.Fences) {
-		archived, err := s.archivedProjectAnchors(ctx, tx)
+	existingProject, archived, err := s.projectAnchors(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	// An isolated gateway refuses to stop until it reads back every agent it reported.
+	deleted := func(row agentRow) bool {
+		return shared && row.AgentID != "octogee-"+s.slug+"-coach" && !existingProject[row.AgentID]
+	}
+	if a != nil && a.State == "serving" && u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID {
+		fenced, err := checkpointFenced(ctx, tx, u, true)
 		if err != nil {
 			return nil, err
 		}
+		if !fenced && u.Fences.PendingNativeSchedulerRetirement != nil {
+			moves, err := tx.ListOperationsForUID(ctx, s.uid, "migrate-user", []string{"running"})
+			if err != nil {
+				return nil, err
+			}
+			fenced = len(moves) > 0
+		}
 		for _, row := range owned {
-			if row.Kind == "agent" && !configured[row.AgentID] && !archived[row.AgentID] {
+			if !fenced && row.Kind == "agent" && (deleted(row) || !configured[row.AgentID] && !archived[row.AgentID]) {
 				if err := tx.deleteAnchor(ctx, s.uid, anchorKey(row)); err != nil {
 					return nil, err
 				}
@@ -322,6 +343,9 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 		}
 	}
 	for _, row := range rows {
+		if deleted(row) {
+			continue
+		}
 		row.GatewayID = &b.GatewayID
 		row.Generation = gen
 		row.AssignmentEpoch = epoch
@@ -352,7 +376,11 @@ func handleAgentAnchors(w http.ResponseWriter, r *http.Request, d FleetDeps, rep
 	var result recoveryObject
 	ctx := r.Context()
 	_, fresh := body["freshRuntimeStoreRestore"]
-	err := d.Store.Transaction(ctx, "fleet-broker.agent-anchors", func(store FleetBrokerStore) error {
+	runTx := d.Store.Transaction
+	if !report && !fresh {
+		runTx = d.Store.ReadTransaction
+	}
+	err := runTx(ctx, "fleet-broker.agent-anchors", func(store FleetBrokerStore) error {
 		tx, ok := store.(anchorStore)
 		if !ok {
 			return errPreflight
@@ -384,16 +412,18 @@ func handleAgentAnchors(w http.ResponseWriter, r *http.Request, d FleetDeps, rep
 
 // Use the same definition for admission during transfer and retention
 // during later roster reconciliation.
-func (s *anchorSession) archivedProjectAnchors(ctx context.Context, tx anchorStore) (map[string]bool, error) {
+func (s *anchorSession) projectAnchors(ctx context.Context, tx anchorStore) (existing, archived map[string]bool, err error) {
 	projects, err := tx.ListWorkspaceProjects(ctx, s.slug)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	archived := map[string]bool{}
+	existing, archived = map[string]bool{}, map[string]bool{}
 	for _, project := range projects {
+		id := "octogee-" + s.slug + "-proj-" + project.ProjectSlug + "-coach"
+		existing[id] = true
 		if project.OwnerUID == s.uid && project.Agent != nil && (str(project.Status) == "archived" || str(project.CommercialLifecycleStatus) == "archived") {
-			archived["octogee-"+s.slug+"-proj-"+project.ProjectSlug+"-coach"] = true
+			archived[id] = true
 		}
 	}
-	return archived, nil
+	return existing, archived, nil
 }

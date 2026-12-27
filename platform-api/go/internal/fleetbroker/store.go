@@ -39,6 +39,7 @@ type FleetBrokerStore interface {
 	ProjectAgents(ctx context.Context, uid string) ([]platformstate.UserSecret, error)
 
 	Transaction(ctx context.Context, label string, fn func(FleetBrokerStore) error) error
+	ReadTransaction(ctx context.Context, label string, fn func(FleetBrokerStore) error) error
 	GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
 	GetManyUsers(ctx context.Context, uids []string) (map[string]platformstate.PlatformUserRecord, error)
 	FindUserBySlug(ctx context.Context, slug string) (*platformstate.PlatformUserRecord, error)
@@ -54,6 +55,8 @@ type FleetBrokerStore interface {
 	GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error)
 	FindAssignmentBySlug(ctx context.Context, gatewayID, slug string) (*platformstate.GatewayAssignment, error)
 	GetFleetRegistry(ctx context.Context, gatewayID string) (*platformstate.FleetRegistryRecord, error)
+	ListUnrestoredScheduleTransfers(ctx context.Context) ([]platformstate.ScheduleTransfer, error)
+	ListUnrestoredScheduleTransfersForUID(ctx context.Context, uid string) ([]platformstate.ScheduleTransfer, error)
 	PatchFleetRegistry(ctx context.Context, gatewayID string, patch map[string]any, revision string) error
 	GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error)
 	PutWorkspace(ctx context.Context, rec map[string]any) error
@@ -68,6 +71,11 @@ type FleetBrokerStore interface {
 	ReadSizingProfile(ctx context.Context, sizingKey string) (map[string]any, error)
 }
 
+type WorkspaceAccessBroker interface {
+	http.Handler
+	WorkspaceSlug(ctx context.Context, gatewayID string) (string, bool, error)
+}
+
 type RuntimePolicy = usersnapshot.RuntimePolicy
 
 type FleetDeps struct {
@@ -78,6 +86,8 @@ type FleetDeps struct {
 	OnProjectReady       func(context.Context, string, string, string) error
 	watches              *assignmentWatches
 	vmWatches            *assignmentWatches
+	workspaceWatches     *assignmentWatches
+	WorkspaceAccess      WorkspaceAccessBroker
 	ReadRuntimePolicies  func(context.Context, []string) (map[string]RuntimePolicy, error)
 	ProvisioningService  *ProvisioningService
 	Store                FleetBrokerStore
@@ -191,6 +201,14 @@ func (p *PlatformStateFleetStore) GetFleetRegistry(ctx context.Context, gatewayI
 	return p.Store.FleetRegistry.Get(ctx, gatewayID)
 }
 
+func (p *PlatformStateFleetStore) ListUnrestoredScheduleTransfers(ctx context.Context) ([]platformstate.ScheduleTransfer, error) {
+	return p.Store.ScheduleTransfers.ListUnrestored(ctx)
+}
+
+func (p *PlatformStateFleetStore) ListUnrestoredScheduleTransfersForUID(ctx context.Context, uid string) ([]platformstate.ScheduleTransfer, error) {
+	return p.Store.ScheduleTransfers.ListUnrestoredForUID(ctx, uid)
+}
+
 func (p *PlatformStateFleetStore) PatchFleetRegistry(ctx context.Context, gatewayID string, patch map[string]any, revision string) error {
 	return p.Store.FleetRegistry.Patch(ctx, gatewayID, patch, &platformstate.FleetRegistryFence{Revision: revision})
 }
@@ -245,6 +263,14 @@ func (p *PlatformStateFleetStore) Transaction(ctx context.Context, label string,
 	return p.Store.Transaction(ctx, platformstate.TransactionOptions{Label: label}, func(tx *platformstate.Store) error { return fn(&PlatformStateFleetStore{Store: tx}) })
 }
 
+func (p *PlatformStateFleetStore) ReadTransaction(ctx context.Context, label string, fn func(FleetBrokerStore) error) error {
+	return p.Store.Transaction(ctx, platformstate.TransactionOptions{Label: label, ReadOnly: true}, func(tx *platformstate.Store) error { return fn(&PlatformStateFleetStore{Store: tx}) })
+}
+
+func (p *PlatformStateFleetStore) LoadSnapshotBatchData(ctx context.Context, uids, slugs []string) (usersnapshot.BatchData, error) {
+	return (&usersnapshot.Postgres{Store: p.Store}).LoadSnapshotBatchData(ctx, uids, slugs)
+}
+
 func (p *PlatformStateFleetStore) SnapshotChannels(ctx context.Context, slug string) ([]platformstate.WorkspaceChannel, error) {
 	return (&usersnapshot.Postgres{Store: p.Store}).SnapshotChannels(ctx, slug)
 }
@@ -259,7 +285,7 @@ func (p *PlatformStateFleetStore) ModelDefaults(ctx context.Context) (map[string
 }
 
 func (p *PlatformStateFleetStore) AddAgents(ctx context.Context, uid string, ids []string) error {
-	return p.Store.Users.AddAgents(ctx, uid, ids)
+	return p.Store.Users.RegisterAgents(ctx, uid, ids)
 }
 func (p *PlatformStateFleetStore) SetRuntimeReset(ctx context.Context, uid string, marker, expected map[string]any) error {
 	return p.Store.Users.SetFence(ctx, uid, "runtimeReset", marker, expected)

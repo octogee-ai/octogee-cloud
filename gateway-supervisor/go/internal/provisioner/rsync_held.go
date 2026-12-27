@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
@@ -55,7 +56,13 @@ func (b *builderAdmission) dormant(raw any, configured bool) bool {
 // only the exact carried roster offline. A lost add response is reconciled
 // by listing again on retry, never by removing a possibly admitted agent.
 func (d *sharedDelivery) offlineAttach(ctx context.Context) error {
-	m, b := d.m, d.builder
+	return d.offlineAttachWithStatus(ctx, func(ctx context.Context) (surgeopenclaw.GateState, error) {
+		return d.m.freshCommand(ctx, d.builder.req, "status")
+	})
+}
+
+func (d *sharedDelivery) offlineAttachWithStatus(ctx context.Context, readStatus func(context.Context) (surgeopenclaw.GateState, error)) error {
+	m := d.m
 	run := m.finalCandidate.cli
 	if run == nil {
 		if m.LookupEnv("OPENCLAW_STATE_DIR") != m.OpenClawDir || os.Getenv("OPENCLAW_STATE_DIR") != m.OpenClawDir {
@@ -71,7 +78,7 @@ func (d *sharedDelivery) offlineAttach(ctx context.Context) error {
 		if err := d.verifyAnchors(ctx, m.OpenClawDir, false); err != nil {
 			return err
 		}
-		s, err := m.freshCommand(ctx, b.req, "status")
+		s, err := readStatus(ctx)
 		if err != nil || s.Mode != "held" || s.Phase != "held" {
 			return errRefuseStage
 		}
@@ -103,7 +110,7 @@ func (d *sharedDelivery) offlineAttach(ctx context.Context) error {
 		if _, ok := pending[spec.AgentID]; !ok {
 			continue
 		}
-		if err := verify(); err != nil {
+		if err := m.quietFresh(d.scope.slug); err != nil {
 			return err
 		}
 		dir := filepath.Join(m.OpenClawDir, "agents", spec.AgentID, "agent")

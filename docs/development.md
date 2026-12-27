@@ -75,27 +75,23 @@ IDs assigned by those services.
 On the full Enterprise platform, how does Ada see Lin’s project after an
 invitation? Start with `GET /api/project-home`.
 
-1. [The platform API](../platform-api/src/routes/mount-cluster-routes.ts)
-   mounts the [Project home route](../platform-api/src/routes/user/project-home.ts).
-   It checks that the feature is enabled and authenticates the caller.
-2. `visibleProjects` reads owned projects and memberships through
-   [the core state store](../core/src/identity/platform-state-store.ts).
-   `projectDetails` derives the caller’s role, checks readiness and uses
-   `projectGeneralChannelName` to build the chat link.
-3. [The route test](../platform-api/src/routes/user/project-home.spec.ts)
-   uses [an in-memory store](../core-testing/src/journal-store.ts). It checks
-   that unrelated projects stay hidden, even for an administrator.
+1. [The platform API session routes](../platform-api/go/internal/publicroutes/sessions.go)
+   mount [the Project home handler](../platform-api/go/internal/publicroutes/project_home.go)
+   at `GET /api/project-home` (and [cluster routes](../platform-api/go/internal/publicroutes/mount.go)
+   serve `/project-home` static assets). It checks that the feature is enabled and authenticates the caller.
+2. `homeProjects` reads owned projects and memberships from PostgreSQL,
+   checks readiness, and uses `hosts.WorkspaceGiteaOrg` and Mattermost
+   channel state to build the chat and git links.
+3. [The auth limit test](../platform-api/go/internal/publicroutes/authentication_failure_limit_test.go)
+   checks feature-flag gating and authentication, while [the project routes test](../platform-api/go/internal/projects/projects_test.go)
+   exercises project provisioning and handlers.
 
-Build the three libraries in dependency order before running the service
-test. It opens a temporary loopback HTTP listener.
+Run the Go service tests directly or via the workspace adapter:
 
 ```bash
-pnpm run build:libs
-pnpm --filter @octogee/platform-api test src/routes/user/project-home.spec.ts
+pnpm --filter @octogee/platform-api test
 ```
 
-Rebuild the libraries after editing an exported helper or type. If a service
-test cannot resolve an `@octogee` import, check that this build succeeded.
 For the corresponding browser exercise, see [Team project](team-project.md).
 
 ## Choose your next step

@@ -2,6 +2,8 @@ package fleetbroker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"math"
 	"net/http"
@@ -151,6 +153,75 @@ func schedulesOwnedBy(s map[string]any, slug string) bool {
 	return true
 }
 
+func transferDeclaration(agentID, jobID string) string {
+	body, _ := json.Marshal([]string{agentID, jobID})
+	sum := sha256.Sum256(body)
+	return "octogee:transfer:" + hex.EncodeToString(sum[:])
+}
+
+func carriedDeclaration(key string) bool {
+	for _, prefix := range []string{"octogee:transfer:", "octogee:coach-monitor:", "octogee:owner-automation:"} {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func keepsEveryJob(stored, next map[string]any) bool {
+	nextJobs, _ := next["jobs"].([]any)
+	storedJobs, _ := stored["jobs"].([]any)
+	for _, raw := range storedJobs {
+		job, _ := raw.(map[string]any)
+		agent, agentOK := job["agentId"].(string)
+		id, idOK := job["id"].(string)
+		if !agentOK || !idOK {
+			return true
+		}
+		key, _ := job["declarationKey"].(string)
+		transferred := transferDeclaration(agent, id)
+		kept := false
+		for _, candidateRaw := range nextJobs {
+			candidate, _ := candidateRaw.(map[string]any)
+			candidateKey, _ := candidate["declarationKey"].(string)
+			if candidate["agentId"] == agent && (candidate["id"] == id || candidateKey == transferred || carriedDeclaration(key) && candidateKey == key) {
+				kept = true
+				break
+			}
+		}
+		if !kept {
+			return false
+		}
+	}
+	return true
+}
+
+func unchangedSchedule(last map[string]any, gw string, epoch int64, podUID string, next map[string]any) bool {
+	if last == nil || last["gatewayId"] != gw || !sameInt(last["assignmentEpoch"], epoch) || last["podUid"] != podUID {
+		return false
+	}
+	stored, err := json.Marshal(last["snapshot"])
+	if err != nil {
+		return false
+	}
+	reported, err := json.Marshal(next)
+	return err == nil && string(stored) == string(reported)
+}
+
+// TypeScript checkpoints have no writer ID. A partial inventory could be a
+// deletion on the original pod or missing state on a replacement. Keep the
+// snapshot until a verified writer reports every recorded job.
+const unknownScheduleWriter = "schedule_checkpoint_writer_unknown"
+
+func dropsRecordedJobs(last map[string]any, gw string, epoch int64, podUID string, next map[string]any) bool {
+	if last == nil || last["gatewayId"] != gw || !sameInt(last["assignmentEpoch"], epoch) || last["podUid"] == podUID {
+		return false
+	}
+	snapshot, _ := last["snapshot"].(map[string]any)
+	recorded := parseSchedule(snapshot)
+	return recorded != nil && !keepsEveryJob(recorded, next)
+}
+
 func sameWriter(writer map[string]any, b middleware.BoundTenant) bool {
 	return writer["podUid"] == b.PodUID && writer["podName"] == b.PodName
 }
@@ -194,7 +265,7 @@ func writerRefusal(root *platformstate.GatewayRoot, runtime *platformstate.Fleet
 
 func checkpointFenced(ctx context.Context, tx FleetBrokerStore, u *platformstate.PlatformUserRecord, schedule bool) (bool, error) {
 	f := u.Fences
-	if f.RestoreFence != nil || f.ComputerRecovery != nil || f.SourceTransferFence != nil || f.RuntimeReset != nil && f.RuntimeReset["status"] != "acknowledged" || schedule && f.Migration != nil {
+	if f.RestoreFence != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || schedule && f.Migration != nil {
 		return true, nil
 	}
 	r := f.PendingNativeSchedulerRetirement
@@ -262,7 +333,20 @@ func (cp checkpointReport) record(ctx context.Context, tx FleetBrokerStore) (str
 	if t, ok := integer(last["observedAt"]); ok && last["gatewayId"] == gw && sameInt(last["assignmentEpoch"], cp.epoch) && t >= cp.observedAt {
 		return "", nil
 	}
-	patch := map[string]any{cp.field: map[string]any{"gatewayId": gw, "assignmentEpoch": cp.epoch, "observedAt": cp.observedAt, cp.key: cp.data}}
+	checkpoint := map[string]any{"gatewayId": gw, "assignmentEpoch": cp.epoch, "observedAt": cp.observedAt, cp.key: cp.data}
+	if schedule && unchangedSchedule(last, gw, cp.epoch, cp.bound.PodUID, cp.data) {
+		return "", nil
+	}
+	if schedule {
+		if dropsRecordedJobs(last, gw, cp.epoch, cp.bound.PodUID, cp.data) {
+			if stringField(last, "podUid") == "" {
+				return unknownScheduleWriter, nil
+			}
+			return "schedule_checkpoint_missing_jobs", nil
+		}
+		checkpoint["podUid"] = cp.bound.PodUID
+	}
+	patch := map[string]any{cp.field: checkpoint}
 	return "", tx.PatchUser(ctx, cp.uid, patch, &platformstate.UserFence{Revision: u.Revision, HasGatewayID: true, GatewayID: &gw})
 }
 
@@ -348,7 +432,7 @@ func claimWriter(ctx context.Context, tx FleetBrokerStore, b middleware.BoundTen
 			return false, err
 		}
 		lease := u.ActivationLease
-		if u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID || a != nil || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || lease["status"] != "provisioning" || lease["targetGatewayId"] != b.GatewayID || lease["leaseId"] != alloc.LeaseID || !sameInt(lease["generation"], int64(alloc.Generation)) {
+		if u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID || a != nil || u.Fences.RestoreFence != nil || lease["status"] != "provisioning" || lease["targetGatewayId"] != b.GatewayID || lease["leaseId"] != alloc.LeaseID || !sameInt(lease["generation"], int64(alloc.Generation)) {
 			return false, nil
 		}
 	}

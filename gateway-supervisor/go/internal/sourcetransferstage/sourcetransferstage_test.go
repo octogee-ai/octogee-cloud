@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -238,6 +239,54 @@ func TestNativeRsyncList(t *testing.T) {
 	for _, invalid := range []TransferSource{{Cwd: root, Path: "."}, {Cwd: root, Path: "../other"}, {Cwd: root, Path: "customers/alice\x00other"}, {Cwd: root, Path: "/absolute"}, {Cwd: t.TempDir(), Path: "customers/alice"}} {
 		if _, _, _, err := NativeRsyncList([]TransferSource{paths[0], invalid}); err == nil {
 			t.Errorf("accepted %+v", invalid)
+		}
+	}
+}
+
+func TestActivationExportRefusesUnconvergedAppliedFingerprints(t *testing.T) {
+	for _, fp := range []string{"", "!import-reconcile-pending", "0123456789abcdef!accounts-verify-pending"} {
+		root := t.TempDir()
+		if fp != "" {
+			raw, _ := json.Marshal(map[string]string{"alice": fp})
+			if err := os.WriteFile(filepath.Join(root, "applied-fingerprints.json"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := exportActivationManifestWithSecret(filepath.Join(root, "openclaw.json"), root, "alice")
+		if err == nil || !strings.Contains(err.Error(), "converge it before migration") {
+			t.Fatalf("%q: %v", fp, err)
+		}
+	}
+}
+
+func TestRsyncTransferOptionsForBasisAndLocalCopy(t *testing.T) {
+	withBasis := RsyncTransferOptionsForBasis("final", true)
+	if !slices.Contains(withBasis, "--delete-delay") || !slices.Contains(withBasis, "--checksum") {
+		t.Fatalf("final with basis must keep --delete-delay and --checksum: %v", withBasis)
+	}
+	for _, opts := range [][]string{
+		RsyncTransferOptionsForBasis("final", false),
+		RsyncTransferOptions("final-no-basis"),
+	} {
+		if !slices.Contains(opts, "--delete-delay") {
+			t.Fatalf("final without basis must keep --delete-delay: %v", opts)
+		}
+		if slices.Contains(opts, "--checksum") {
+			t.Fatalf("final without basis must omit --checksum: %v", opts)
+		}
+	}
+	local := RsyncLocalCopyOptions()
+	if !slices.Contains(local, "--whole-file") {
+		t.Fatalf("local copy options must include --whole-file: %v", local)
+	}
+	for _, forbidden := range []string{"--compress", "--compress-choice=zstd", "--checksum", "--checksum-choice=xxh128"} {
+		if slices.Contains(local, forbidden) {
+			t.Fatalf("local copy options must omit %s: %v", forbidden, local)
+		}
+	}
+	for _, required := range []string{"-a", "--relative", "--ignore-missing-args", "--exclude=" + agentStoreBasename} {
+		if !slices.Contains(local, required) {
+			t.Fatalf("local copy options missing %s: %v", required, local)
 		}
 	}
 }

@@ -141,7 +141,8 @@ func handleComputerHomeCheckpointURL(w http.ResponseWriter, r *http.Request, d F
 	if !ok {
 		return
 	}
-	if size, ok := integer(body["size"]); !ok || size < 1 || size > 4<<30 {
+	size, ok := integer(body["size"])
+	if !ok || size < 1 || size > 4<<30 {
 		server.WriteError(w, 400, "invalid_size")
 		return
 	}
@@ -150,7 +151,7 @@ func handleComputerHomeCheckpointURL(w http.ResponseWriter, r *http.Request, d F
 		return
 	}
 	name := s.now.UTC().Format("20060102T150405Z") + ".tar.gz"
-	upload, err := d.Blobs.SignedURL(r.Context(), BlobSignedURLInput{Action: "write", GCSPath: VmHomeCheckpointPath(s.slug, name), ContentType: "application/gzip", IfGenerationMatch: "0"}, s.now.Add(15*time.Minute))
+	upload, err := d.Blobs.SignedURL(r.Context(), BlobSignedURLInput{Action: "write", GCSPath: VmHomeCheckpointPath(s.slug, name), ContentType: "application/gzip", ContentLength: &size, IfGenerationMatch: "0"}, s.now.Add(15*time.Minute))
 	if err != nil {
 		server.WriteError(w, 503, "signed_url_failed")
 		return
@@ -206,7 +207,12 @@ func (s vmHomeScope) record(ctx context.Context, store FleetBrokerStore, cp VmHo
 		}
 		home := map[string]any{}
 		maps.Copy(home, rt.VMHome)
-		home["lastCheckpoint"], home["checkpointAcknowledgedAt"] = m, ack
+		home["lastCheckpoint"] = m
+		if ack != nil {
+			home["checkpointAcknowledgedAt"] = ack
+		} else if !accepted {
+			home["checkpointAcknowledgedAt"] = nil
+		}
 		if err := tx.PatchFleetRegistry(ctx, gw, map[string]any{"vmHome": home}, rt.Revision); err != nil {
 			return err
 		}

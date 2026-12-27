@@ -28,6 +28,10 @@ func TestSupervisorGitContract(t *testing.T) {
 				t.Error("missing projected token")
 			}
 			fmt.Fprint(w, `{"uid":"u1","generation":1,"spec":{"slug":"alice","git":{"repositories":["workspace"],"systemConfigRepository":true}},"status":{"observedGeneration":1,"conditions":[{"type":"GitReady","status":"True"}]}}`)
+		case "/api/v1/users/ws-alice", "/api/v1/users/gw-alice":
+			fmt.Fprint(w, `{"prohibit_login":false}`)
+		case "/api/v1/orgs/alice/members/gw-alice":
+			w.WriteHeader(204)
 		case "/api/v1/users/gw-alice/tokens":
 			if r.Method == "GET" {
 				fmt.Fprint(w, "[]")
@@ -85,5 +89,54 @@ func TestSupervisorGitContract(t *testing.T) {
 		if out.Code != tc.status || !strings.Contains(out.Body.String(), tc.want) {
 			t.Errorf("%s/%s: %d %s", tc.gw, tc.route, out.Code, out.Body.String())
 		}
+	}
+}
+
+func TestConfiguredGatewayGitTokenFollowsBootstrapGate(t *testing.T) {
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			fmt.Fprint(w, "[]")
+			return
+		}
+		w.WriteHeader(201)
+		fmt.Fprint(w, `{"sha1":"fixture"}`)
+	}))
+	defer service.Close()
+	git, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: service.URL + "/api/v1", Token: func() string { return "fixture" }, AdminBasicAuth: func() *hosts.GiteaAdminBasicAuth {
+		return &hosts.GiteaAdminBasicAuth{Username: "fixture", Password: "fixture"}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := int64(2)
+	for _, tc := range []struct {
+		name   string
+		pod    string
+		change func(*platformstate.GatewayRoot)
+		status int
+	}{
+		{"running isolated gateway", "octogee-gateway-gw2-abc", func(*platformstate.GatewayRoot) {}, 200},
+		{"no pod name", "", func(*platformstate.GatewayRoot) {}, 403},
+		{"pod suffix ending in a dash", "octogee-gateway-gw2-abc-", func(*platformstate.GatewayRoot) {}, 403},
+		{"paused", "octogee-gateway-gw2-abc", func(r *platformstate.GatewayRoot) { r.DesiredStatus = "paused" }, 403},
+		{"draining", "octogee-gateway-gw2-abc", func(r *platformstate.GatewayRoot) { r.DesiredStatus = "draining" }, 403},
+		{"retire after set", "octogee-gateway-gw2-abc", func(r *platformstate.GatewayRoot) { r.RetireAfter = &at }, 403},
+		{"retirement claim set", "octogee-gateway-gw2-abc", func(r *platformstate.GatewayRoot) {
+			r.RetirementClaim = map[string]any{"operationId": "retire-1", "version": 1}
+		}, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slug := "alice"
+			root := &platformstate.GatewayRoot{GatewayID: "gw2", BuilderSlug: &slug, GatewayClass: "isolated", DesiredStatus: "running"}
+			tc.change(root)
+			store := &mockPlatformStore{users: map[string]*platformstate.PlatformUserRecord{"u1": {UID: "u1", Slug: &slug, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}}}, gateways: map[string]*platformstate.GatewayRoot{"gw2": root}}
+			h := NewGiteaAdminHandler(GiteaAdminDeps{GitHost: git, Store: store})
+			ctx := middleware.WithBoundTenant(context.Background(), middleware.BoundTenant{Kind: "gateway", GatewayID: "gw2", PodName: tc.pod})
+			out := httptest.NewRecorder()
+			h.ServeHTTP(out, httptest.NewRequest(http.MethodPost, "/http-token", strings.NewReader(`{"slug":"alice"}`)).WithContext(ctx))
+			if out.Code != tc.status {
+				t.Errorf("status = %d, want %d: %s", out.Code, tc.status, out.Body.String())
+			}
+		})
 	}
 }

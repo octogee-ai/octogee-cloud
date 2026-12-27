@@ -22,6 +22,7 @@ import (
 	"unicode"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/vmroutes"
@@ -296,6 +297,8 @@ func NewWorkspaceGitHandler(deps GitHandlerDeps, gatewayIDFromCtx func(*http.Req
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "workspace is busy", "code": gerr.Code})
 		case ErrGitFailed:
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "git command failed", "code": gerr.Code, "status": gerr.Status})
+		case ErrUnfinishedMerge:
+			writeJSON(w, http.StatusConflict, map[string]any{"error": gerr.Message, "code": gerr.Code})
 		case ErrRepoMismatch:
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "checkout belongs to another repository", "code": gerr.Code})
 		case ErrInternal:
@@ -532,7 +535,7 @@ func NewWorkspaceGitHandler(deps GitHandlerDeps, gatewayIDFromCtx func(*http.Req
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Missing or empty `message`", "code": "BAD_MESSAGE"})
 				return
 			}
-			if len(msg) > 5000 {
+			if jstext.Length(msg) > 5000 {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Commit message too long (5000 char max)", "code": "MESSAGE_TOO_LONG"})
 				return
 			}
@@ -565,7 +568,7 @@ func NewWorkspaceGitHandler(deps GitHandlerDeps, gatewayIDFromCtx func(*http.Req
 			if !ok {
 				return
 			}
-			if target.GithubToken != nil {
+			if target.GithubToken != nil || target.Repository.Kind == "github-checkout" {
 				writeJSON(w, http.StatusConflict, map[string]any{"error": githubPublishRequiredMsg})
 				return
 			}
@@ -712,6 +715,7 @@ func DefaultAutomationOwnerAuthorizer(client *http.Client, getenv func(string) s
 type AgentProfileDeps struct {
 	AuthorizeOwner AuthorizeAutomationOwnerFunc
 	CallRPC        openclawrpc.LocalRPCCaller
+	OpenRPC        func(ctx context.Context) (openclawrpc.LocalRPCCaller, func(), error)
 	LocalGatewayID func() string
 	UsersRoot      func() string
 	Getenv         func(string) string
@@ -726,29 +730,26 @@ type agentProfileChoices struct {
 	PNG              []byte
 }
 
-func optionalProfileText(v any, max int, multiline bool) (string, bool, error) {
-	if v == nil {
-		return "", false, nil
-	}
+func profileText(v any, max int, multiline bool) (string, error) {
 	s, ok := v.(string)
 	if !ok {
-		return "", false, errors.New("Invalid agent profile text")
+		return "", errors.New("Invalid agent profile text")
 	}
 	if !multiline && strings.TrimSpace(s) == "" {
-		return "", false, errors.New("Invalid agent profile text")
+		return "", errors.New("Invalid agent profile text")
 	}
-	if len(s) > max {
-		return "", false, errors.New("Invalid agent profile text")
+	if jstext.Length(s) > max {
+		return "", errors.New("Invalid agent profile text")
 	}
 	for _, r := range s {
 		if !multiline && (r == '\r' || r == '\n' || r == '\t' || r == '\u2028' || r == '\u2029') {
-			return "", false, errors.New("Invalid agent profile text")
+			return "", errors.New("Invalid agent profile text")
 		}
 		if r != '\r' && r != '\n' && r != '\t' && unicode.IsControl(r) {
-			return "", false, errors.New("Invalid agent profile text")
+			return "", errors.New("Invalid agent profile text")
 		}
 	}
-	return strings.TrimSpace(s), true, nil
+	return strings.TrimSpace(s), nil
 }
 
 func readAgentProfileChoices(body map[string]any) (agentProfileChoices, error) {
@@ -757,20 +758,20 @@ func readAgentProfileChoices(body map[string]any) (agentProfileChoices, error) {
 	}
 	var out agentProfileChoices
 	if rawName, exists := body["name"]; exists {
-		n, _, err := optionalProfileText(rawName, 60, false)
+		n, err := profileText(rawName, 60, false)
 		if err != nil {
 			return out, err
 		}
 		out.Name = n
 	}
 	if rawPers, exists := body["personality"]; exists {
-		p, _, err := optionalProfileText(rawPers, 2000, true)
+		p, err := profileText(rawPers, 2000, true)
 		if err != nil {
 			return out, err
 		}
 		out.Personality = &p
 	}
-	if rawJob, exists := body["personalityJobId"]; exists && rawJob != nil {
+	if rawJob, exists := body["personalityJobId"]; exists {
 		js, ok := rawJob.(string)
 		if !ok || out.Personality == nil || *out.Personality == "" || !personalityJobIDRe.MatchString(js) {
 			return out, errors.New("Invalid personality job")
@@ -778,13 +779,13 @@ func readAgentProfileChoices(body map[string]any) (agentProfileChoices, error) {
 		out.PersonalityJobID = js
 	}
 	if rawPref, exists := body["preferredName"]; exists {
-		pn, _, err := optionalProfileText(rawPref, 60, false)
+		pn, err := profileText(rawPref, 60, false)
 		if err != nil {
 			return out, err
 		}
 		out.PreferredName = pn
 	}
-	if rawPNG, exists := body["avatarPng"]; exists && rawPNG != nil {
+	if rawPNG, exists := body["avatarPng"]; exists {
 		s, ok := rawPNG.(string)
 		if !ok || len(s) > 180_000 || !avatarBase64Re.MatchString(s) {
 			return out, errors.New("Invalid avatar")
@@ -877,6 +878,82 @@ func buildUserMarkdown(current, preferredName string) string {
 	return strings.TrimRight(current, " \t\r\n") + "\n\n" + entry + "\n"
 }
 
+var (
+	profileSectionRE   = regexp.MustCompile(`(?m)^## `)
+	profileParagraphRE = regexp.MustCompile(`\r?\n\s*\r?\n`)
+)
+
+func profileSection(content string) string {
+	fallback := content
+	for _, section := range profileSectionRE.Split(content, -1) {
+		heading, body, ok := strings.Cut(section, "\n")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSuffix(heading, "\r")) {
+		case "vibe", "personality", "your personality":
+			return body
+		case "who you are":
+			if fallback == content {
+				fallback = body
+			}
+		}
+	}
+	return fallback
+}
+
+func profileParagraph(content string) string {
+	selected := profileSection(content)
+	for _, paragraph := range profileParagraphRE.Split(selected, -1) {
+		text := strings.TrimSpace(paragraph)
+		if text != "" && !strings.HasPrefix(text, "#") && !strings.HasPrefix(text, "<!--") && !strings.HasPrefix(text, "---") {
+			return text
+		}
+	}
+	return ""
+}
+
+type profileDocument struct {
+	content, hash string
+}
+
+func readProfileDocument(ctx context.Context, rpc openclawrpc.LocalRPCCaller, agentID, name string) (profileDocument, error) {
+	raw, err := rpc(ctx, "agents.files.get", map[string]any{"agentId": agentID, "name": name})
+	if err != nil {
+		return profileDocument{}, err
+	}
+	var result struct {
+		File *struct {
+			Content *string `json:"content"`
+			Hash    string  `json:"hash"`
+			Missing bool    `json:"missing"`
+		} `json:"file"`
+	}
+	if json.Unmarshal(raw, &result) != nil || result.File == nil {
+		return profileDocument{}, fmt.Errorf("could not read %s", name)
+	}
+	f := result.File
+	if f.Missing {
+		return profileDocument{}, nil
+	}
+	if f.Content == nil || f.Hash == "" {
+		return profileDocument{}, fmt.Errorf("incomplete %s", name)
+	}
+	return profileDocument{content: *f.Content, hash: f.Hash}, nil
+}
+
+func (d profileDocument) write(ctx context.Context, rpc openclawrpc.LocalRPCCaller, agentID, name, updated string) error {
+	if updated == d.content {
+		return nil
+	}
+	params := map[string]any{"agentId": agentID, "name": name, "content": updated}
+	if d.hash != "" {
+		params["expectedHash"] = d.hash
+	}
+	_, err := rpc(ctx, "agents.files.set", params)
+	return err
+}
+
 func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx func(*http.Request) string) http.Handler {
 	getenv := deps.Getenv
 	if getenv == nil {
@@ -899,10 +976,17 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 			return "/home/node/.openclaw/customers"
 		}
 	}
-	callRPC := deps.CallRPC
-	if callRPC == nil {
-		callRPC = func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
-			return openclawrpc.InvokeLocalOpenClaw(ctx, localGW(), getenv, nil, 23*time.Second, method, params)
+	openRPC := deps.OpenRPC
+	if deps.CallRPC == nil && openRPC == nil {
+		openRPC = func(ctx context.Context) (openclawrpc.LocalRPCCaller, func(), error) {
+			client, err := openclawrpc.OpenLocalRPC(ctx, localGW(), getenv, nil, 45*time.Second)
+			if err != nil {
+				return nil, nil, err
+			}
+			call := func(callCtx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+				return client.Call(callCtx, method, params)
+			}
+			return call, client.Close, nil
 		}
 	}
 
@@ -915,6 +999,12 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 		if gwID == "" || reqGW != gwID {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Workspace access is unavailable"})
 			return
+		}
+		unavailable := func(reason string) {
+			if deps.Logger != nil {
+				deps.Logger.Warn("Could not access the OpenClaw agent profile", map[string]any{"gatewayId": gwID, "reason": reason})
+			}
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
 		}
 		var choices *agentProfileChoices
 		if r.Method == http.MethodPost {
@@ -932,10 +1022,7 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 		}
 		access, err := authorize(r.Context(), gwID, r.Header.Get("Authorization"))
 		if err != nil {
-			if deps.Logger != nil {
-				deps.Logger.Warn("Could not access the OpenClaw agent profile", map[string]any{"gatewayId": gwID, "reason": err.Error()})
-			}
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+			unavailable(err.Error())
 			return
 		}
 		switch access.Kind {
@@ -951,16 +1038,38 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 			return
 		}
 
+		var closeRPC func()
+		defer func() {
+			if closeRPC != nil {
+				closeRPC()
+			}
+		}()
+		var sessionCall openclawrpc.LocalRPCCaller
+		callRPC := deps.CallRPC
+		if callRPC == nil {
+			callRPC = func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+				if sessionCall == nil {
+					call, closeFn, openErr := openRPC(ctx)
+					if openErr != nil {
+						return nil, openErr
+					}
+					sessionCall = call
+					closeRPC = closeFn
+				}
+				return sessionCall(ctx, method, params)
+			}
+		}
+
 		agentID := "octogee-" + access.Slug + "-coach"
 		if choices == nil {
 			idRaw, err := callRPC(r.Context(), "agent.identity.get", map[string]any{"agentId": agentID})
 			if err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("OpenClaw agent.identity.get failed: " + openclawrpc.FormatRPCError(err))
 				return
 			}
 			soulRaw, err := callRPC(r.Context(), "agents.files.get", map[string]any{"agentId": agentID, "name": "SOUL.md"})
 			if err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("OpenClaw agents.files.get SOUL.md failed: " + openclawrpc.FormatRPCError(err))
 				return
 			}
 			var idRes struct {
@@ -972,7 +1081,7 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 				} `json:"file"`
 			}
 			if json.Unmarshal(idRaw, &idRes) != nil || idRes.Name == "" || json.Unmarshal(soulRaw, &soulRes) != nil || soulRes.File == nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("incomplete OpenClaw agent profile response")
 				return
 			}
 			sec := parseSoulSection(soulRes.File.Content)
@@ -982,17 +1091,11 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 			}
 			summary := personality
 			if summary == "" {
-				for _, line := range strings.Split(soulRes.File.Content, "\n") {
-					t := strings.TrimSpace(line)
-					if t != "" && !strings.HasPrefix(t, "#") && !strings.HasPrefix(t, "<!--") && !strings.HasPrefix(t, "---") {
-						summary = t
-						break
-					}
-				}
+				summary = profileParagraph(soulRes.File.Content)
 			}
 			summary = strings.Join(strings.Fields(strings.NewReplacer("*", "", "_", "", "`", "").Replace(summary)), " ")
-			if len(summary) > 320 {
-				summary = strings.TrimSpace(summary[:317]) + "…"
+			if jstext.Length(summary) > 320 {
+				summary = strings.TrimSpace(jstext.Truncate(summary, 317)) + "…"
 			}
 			w.Header().Set("Cache-Control", "no-store")
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -1006,39 +1109,22 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 		var guidance string
 		if choices.Personality != nil {
 			pers := *choices.Personality
-			rawSoul, err := callRPC(r.Context(), "agents.files.get", map[string]any{"agentId": agentID, "name": "SOUL.md"})
+			soul, err := readProfileDocument(r.Context(), callRPC, agentID, "SOUL.md")
 			if err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("OpenClaw agents.files.get SOUL.md failed: " + openclawrpc.FormatRPCError(err))
 				return
 			}
-			var fileRes struct {
-				File *struct {
-					Content string `json:"content"`
-					Hash    string `json:"hash"`
-					Missing bool   `json:"missing"`
-				} `json:"file"`
-			}
-			if json.Unmarshal(rawSoul, &fileRes) != nil || fileRes.File == nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
-				return
-			}
-			sec := parseSoulSection(fileRes.File.Content)
+			sec := parseSoulSection(soul.content)
 			if sec != nil || pers != "" {
 				sum := sha256.Sum256([]byte(pers))
 				digest := hex.EncodeToString(sum[:])
 				if sec != nil && (sec.Guidance == pers || sec.Digest == digest) {
 					guidance = sec.Guidance
 					if sec.HasLegacyBrief {
-						updated := buildSoulMarkdown(fileRes.File.Content, sec, sec.Guidance, digest)
-						if updated != fileRes.File.Content {
-							params := map[string]any{"agentId": agentID, "name": "SOUL.md", "content": updated}
-							if fileRes.File.Hash != "" {
-								params["expectedHash"] = fileRes.File.Hash
-							}
-							if _, err := callRPC(r.Context(), "agents.files.set", params); err != nil {
-								writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
-								return
-							}
+						updated := buildSoulMarkdown(soul.content, sec, sec.Guidance, digest)
+						if err := soul.write(r.Context(), callRPC, agentID, "SOUL.md", updated); err != nil {
+							unavailable("OpenClaw agents.files.set SOUL.md failed: " + openclawrpc.FormatRPCError(err))
+							return
 						}
 					}
 				} else {
@@ -1066,14 +1152,14 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 								"message":        msg,
 							})
 							if err != nil {
-								writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+								unavailable("OpenClaw agent start failed: " + openclawrpc.FormatRPCError(err))
 								return
 							}
 							var started struct {
 								RunID string `json:"runId"`
 							}
 							if json.Unmarshal(startRaw, &started) != nil || started.RunID != idem {
-								writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+								unavailable("OpenClaw agent did not confirm personality run")
 								return
 							}
 							writeJSON(w, http.StatusAccepted, map[string]any{"personalityJobId": jobID})
@@ -1084,7 +1170,7 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 							"timeoutMs": 500,
 						})
 						if err != nil {
-							writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+							unavailable("OpenClaw agent.wait failed: " + openclawrpc.FormatRPCError(err))
 							return
 						}
 						var finished struct {
@@ -1102,26 +1188,20 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 							return
 						}
 						if finished.Status != "ok" || finished.TerminalReply == nil || finished.TerminalReply.Disposition != "visible" {
-							writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+							unavailable("OpenClaw personality run did not produce a visible reply")
 							return
 						}
 						g := strings.Join(strings.Fields(finished.TerminalReply.Text), " ")
-						if g == "" || len(g) > 900 || strings.ContainsAny(g, "<>") {
-							writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+						if g == "" || jstext.Length(g) > 900 || strings.ContainsAny(g, "<>") {
+							unavailable("OpenClaw personality guidance failed validation")
 							return
 						}
 						guidance = g
 					}
-					updated := buildSoulMarkdown(fileRes.File.Content, sec, guidance, digest)
-					if updated != fileRes.File.Content {
-						params := map[string]any{"agentId": agentID, "name": "SOUL.md", "content": updated}
-						if fileRes.File.Hash != "" {
-							params["expectedHash"] = fileRes.File.Hash
-						}
-						if _, err := callRPC(r.Context(), "agents.files.set", params); err != nil {
-							writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
-							return
-						}
+					updated := buildSoulMarkdown(soul.content, sec, guidance, digest)
+					if err := soul.write(r.Context(), callRPC, agentID, "SOUL.md", updated); err != nil {
+						unavailable("OpenClaw agents.files.set SOUL.md failed: " + openclawrpc.FormatRPCError(err))
+						return
 					}
 				}
 			}
@@ -1130,12 +1210,12 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 		if len(choices.PNG) > 0 {
 			wsDir, ok := ResolveUserDir(usersRoot(), access.Slug)
 			if !ok {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("workspace directory is not mounted")
 				return
 			}
 			idRaw, err := callRPC(r.Context(), "agents.files.get", map[string]any{"agentId": agentID, "name": "IDENTITY.md"})
 			if err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("OpenClaw agents.files.get IDENTITY.md failed: " + openclawrpc.FormatRPCError(err))
 				return
 			}
 			var idRes struct {
@@ -1145,11 +1225,11 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 			absWS, _ := filepath.Abs(wsDir)
 			absReported, _ := filepath.Abs(idRes.Workspace)
 			if idRes.Workspace == "" || absReported != absWS {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("agent workspace changed")
 				return
 			}
 			if err := atomicWriteFile(filepath.Join(wsDir, ".blobs", avatarFileName), choices.PNG, 0o600); err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("avatar write failed: " + err.Error())
 				return
 			}
 		}
@@ -1163,33 +1243,20 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 				params["avatar"] = avatarWorkspacePath
 			}
 			if _, err := callRPC(r.Context(), "agents.update", params); err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				unavailable("OpenClaw agents.update failed: " + openclawrpc.FormatRPCError(err))
 				return
 			}
 		}
 
 		if choices.PreferredName != "" {
-			rawUser, err := callRPC(r.Context(), "agents.files.get", map[string]any{"agentId": agentID, "name": "USER.md"})
+			user, err := readProfileDocument(r.Context(), callRPC, agentID, "USER.md")
 			if err == nil {
-				var userRes struct {
-					File *struct {
-						Content string `json:"content"`
-						Hash    string `json:"hash"`
-					} `json:"file"`
-				}
-				if json.Unmarshal(rawUser, &userRes) == nil && userRes.File != nil {
-					updated := buildUserMarkdown(userRes.File.Content, choices.PreferredName)
-					if updated != userRes.File.Content {
-						params := map[string]any{"agentId": agentID, "name": "USER.md", "content": updated}
-						if userRes.File.Hash != "" {
-							params["expectedHash"] = userRes.File.Hash
-						}
-						if _, err := callRPC(r.Context(), "agents.files.set", params); err != nil {
-							writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
-							return
-						}
-					}
-				}
+				updated := buildUserMarkdown(user.content, choices.PreferredName)
+				err = user.write(r.Context(), callRPC, agentID, "USER.md", updated)
+			}
+			if err != nil {
+				unavailable("OpenClaw USER.md update failed: " + openclawrpc.FormatRPCError(err))
+				return
 			}
 		}
 

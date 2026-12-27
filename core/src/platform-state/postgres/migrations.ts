@@ -1713,6 +1713,101 @@ ALTER TABLE user_subscription_links ADD CONSTRAINT user_subscription_links_provi
   CHECK (provider IN ('openai', 'anthropic', 'google'));
 `;
 
+const PRUNE_ERASED_TRANSFER_ORPHANS = String.raw`
+DELETE FROM migration_transfer_tasks t
+WHERE t.status IN ('succeeded', 'failed')
+  AND (
+    (
+      t.migration_id LIKE 'mig-%'
+      AND (
+        NOT EXISTS (
+          SELECT 1 FROM operations o
+          WHERE o.id = substr(t.migration_id, 5)
+        )
+        OR EXISTS (
+          SELECT 1 FROM operations o
+          WHERE o.id = substr(t.migration_id, 5)
+            AND o.started_at > t.started_at
+            AND NOT EXISTS (
+              SELECT 1 FROM gateways g
+              WHERE g.gateway_id = t.target_gateway_id
+                AND g.created_at <= t.started_at
+            )
+        )
+      )
+    )
+    OR (
+      t.migration_id LIKE 'rollback-%'
+      AND NOT EXISTS (
+        SELECT 1 FROM operations o
+        WHERE o.id = substring(t.migration_id FROM '^rollback-(.+)-[0-9]+$')
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM users u
+        WHERE u.slug = t.slug
+      )
+    )
+  );
+
+DELETE FROM schedule_transfers st
+WHERE NOT EXISTS (
+  SELECT 1 FROM users u
+  WHERE u.uid = st.uid
+);
+`;
+
+const GATEWAY_SLEEP_STATE = `
+CREATE TABLE gateway_sleep_state (
+  gateway_id              text PRIMARY KEY REFERENCES gateways (gateway_id) ON DELETE RESTRICT,
+  sleep_state             text NOT NULL DEFAULT 'awake' CHECK (sleep_state IN ('awake', 'sleeping_prep', 'sleeping', 'waking')),
+  sleep_driver            text NOT NULL DEFAULT 'noop' CHECK (sleep_driver <> ''),
+  sleep_epoch             bigint NOT NULL DEFAULT 0 CHECK (sleep_epoch >= 0),
+  snapshot_ref            text,
+  snapshot_payload_hash   text,
+  snapshot_release        bigint CHECK (snapshot_release IS NULL OR snapshot_release >= 0),
+  wake_mode               text NOT NULL DEFAULT 'snapshot' CHECK (wake_mode IN ('snapshot', 'cold_upgrade', 'cold_boot')),
+  last_activity_at        bigint NOT NULL,
+  last_state_change_at    bigint NOT NULL,
+  last_woke_at            bigint,
+  next_scheduled_wake_at  bigint,
+  last_seen_posts_json    jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(last_seen_posts_json) = 'object'),
+  active_endpoint_origin  text,
+  transition_owner        text,
+  transition_started_at   bigint,
+  transition_deadline_at  bigint,
+  last_sleep_error        text,
+  revision                bigint NOT NULL DEFAULT nextval('record_revision_seq')
+);
+
+CREATE INDEX idx_gateway_sleep_due_wake
+  ON gateway_sleep_state (next_scheduled_wake_at)
+  WHERE sleep_state = 'sleeping' AND next_scheduled_wake_at IS NOT NULL;
+
+CREATE INDEX idx_gateway_sleep_transition_deadline
+  ON gateway_sleep_state (transition_deadline_at)
+  WHERE sleep_state IN ('sleeping_prep', 'waking') AND transition_deadline_at IS NOT NULL;
+
+CREATE TRIGGER gateway_sleep_state_revision BEFORE UPDATE ON gateway_sleep_state
+  FOR EACH ROW EXECUTE FUNCTION bump_revision();
+
+CREATE TRIGGER gateway_sleep_state_change AFTER INSERT OR UPDATE OR DELETE ON gateway_sleep_state
+  FOR EACH ROW EXECUTE FUNCTION record_change('sleepState', 'gateway_id', 'filter:gateway_id', 'filter:sleep_state');
+`;
+
+const OPENSHELL_FLEET_ENROLLMENT = `
+ALTER TABLE users ADD COLUMN openshell_fleet_scope text
+  CHECK (jsonb_typeof(openshell_fleet_scope::jsonb) = 'object');
+
+-- An older controller must not bypass cleanup after rollback.
+CREATE FUNCTION require_openshell_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'OpenShell fleet enrollment requires cleanup' USING ERRCODE = '23503';
+END $$;
+CREATE TRIGGER users_openshell_cleanup BEFORE DELETE ON users
+  FOR EACH ROW WHEN (OLD.openshell_fleet_scope IS NOT NULL)
+  EXECUTE FUNCTION require_openshell_cleanup();
+`;
+
 export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 1, name: "core-schema", sql: CORE_SCHEMA },
   { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1751,4 +1846,7 @@ export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 35, name: "encrypted-personal-token", sql: ENCRYPTED_PERSONAL_TOKEN },
   { version: 36, name: "agent-store-shard-id", sql: AGENT_STORE_SHARD_ID },
   { version: 37, name: "google-subscription-provider", sql: GOOGLE_SUBSCRIPTION_PROVIDER },
+  { version: 38, name: "prune-erased-transfer-orphans", sql: PRUNE_ERASED_TRANSFER_ORPHANS },
+  { version: 39, name: "gateway-sleep-state", sql: GATEWAY_SLEEP_STATE },
+  { version: 40, name: "openshell-fleet-enrollment", sql: OPENSHELL_FLEET_ENROLLMENT },
 ];

@@ -110,7 +110,7 @@ describe("gateway base image", () => {
   });
 
   it("keeps post-readiness hydration npm-only", () => {
-    const hydrator = readRepoFile("gateway-supervisor/lib/isolated-toolchain-hydrator.ts");
+    const hydrator = readRepoFile("gateway-supervisor/go/internal/toolchainhydrator/hydrator.go");
     const isolatedBase = readRepoFile("gateway/Dockerfile.isolated-base");
 
     expect(hydrator).toContain('"ci",');
@@ -134,32 +134,32 @@ describe("gateway base image", () => {
     ) as { packages: Record<string, { version?: string; integrity?: string }> };
 
     expect(packageJson.dependencies).toEqual({
-      "@anthropic-ai/claude-code": "2.1.337",
-      "@openai/codex": "0.174.0",
-      "@sparticuz/chromium": "158.0.0",
-      "firebase-tools": "15.35.0",
+      "@anthropic-ai/claude-code": "2.1.347",
+      "@openai/codex": "0.177.4",
+      "@sparticuz/chromium": "158.0.1",
+      "firebase-tools": "15.40.0",
       "npm-check-updates": "23.1.1",
-      "pnpm": "12.27.0",
-      "tsx": "4.23.15",
+      "pnpm": "12.29.0",
+      "tsx": "4.23.16",
       "typescript": "7.0.2",
     });
     expect(packageJson.allowScripts).toEqual({
-      "@anthropic-ai/claude-code@2.1.337": true,
+      "@anthropic-ai/claude-code@2.1.347": true,
       "esbuild@0.28.2": true,
-      "pnpm@12.27.0": true,
+      "pnpm@12.29.0": true,
       "protobufjs@7.6.6": true,
       "re2@1.27.0": true,
     });
     expect(packageLock.packages["node_modules/@anthropic-ai/claude-code"]).toMatchObject({
-      version: "2.1.337",
+      version: "2.1.347",
       integrity: expect.stringMatching(/^sha512-/),
     });
     expect(packageLock.packages["node_modules/@openai/codex"]).toMatchObject({
-      version: "0.174.0",
+      version: "0.177.4",
       integrity: expect.stringMatching(/^sha512-/),
     });
     expect(packageLock.packages["node_modules/@sparticuz/chromium"]).toMatchObject({
-      version: "158.0.0",
+      version: "158.0.1",
       integrity: expect.stringMatching(/^sha512-/),
     });
     for (const packageName of [
@@ -226,6 +226,17 @@ describe("gateway base image", () => {
     expect(baseDockerfile).toContain(
       'echo "${FD_SHA256}  /tmp/fd.deb" | sha256sum -c -',
     );
+    expect(baseDockerfile).toContain("ARG OPENSHELL_VERSION=0.1.13");
+    expect(baseDockerfile).toContain(
+      "7ecfbee3b9f2014673ba5efe8ac3be9d702d1b030bdff99573bbf29148d9c26d",
+    );
+    expect(baseDockerfile).toContain(
+      "9efb180e0dc7df990c52410b0ca0264b941aa258efbac960289778173d77bb29",
+    );
+    expect(baseDockerfile).toContain(
+      'echo "${OPENSHELL_SHA256}  $OPENSHELL_TMP/openshell.tar.gz" | sha256sum -c -',
+    );
+    expect(baseDockerfile).toContain("/usr/local/bin/openshell --version");
     expect(dockerfile).toContain("ENV OPENCLAW_OFFLINE=1");
     expect(dockerfile).toContain("/usr/local/libexec/octogee-isolated-toolchain");
     expect(dockerfile).toContain("ENV CLAUDE_BIN=/usr/local/bin/claude");
@@ -285,33 +296,62 @@ describe("gateway base image", () => {
     expect(install).toContain("npm cache clean --force");
   });
 
-  it("copies only staged OpenClaw runtime outputs into the shipped stage and verifies them at build time", () => {
+  it("decouples lean Shared core-system from Builder workstation-system and dispatches node vs bun-aot", () => {
     const dockerfile = readRepoFile("gateway/Dockerfile.base");
-    const runtimeStage = dockerfile.slice(dockerfile.indexOf("FROM gateway-runtime-system AS gateway-runtime"));
+    const coreStage = dockerfile.slice(
+      dockerfile.indexOf("FROM gateway-debian AS gateway-core-system"),
+      dockerfile.indexOf("FROM gateway-core-system AS gateway-workstation-system"),
+    );
+    const nodeStage = dockerfile.slice(
+      dockerfile.indexOf("FROM gateway-core-system AS openclaw-selected-node"),
+      dockerfile.indexOf("FROM gateway-core-system AS openclaw-selected-bun-aot"),
+    );
+    const aotStage = dockerfile.slice(
+      dockerfile.indexOf("FROM gateway-core-system AS openclaw-selected-bun-aot"),
+      dockerfile.indexOf("FROM openclaw-selected-${OPENCLAW_RUNTIME_MODE} AS gateway-runtime"),
+    );
+
+    expect(dockerfile).toContain("ARG OPENCLAW_RUNTIME_MODE=node");
+    expect(dockerfile).toContain("FROM openclaw-selected-${OPENCLAW_RUNTIME_MODE} AS gateway-runtime");
+    expect(coreStage).toContain("procps");
+    expect(coreStage).toContain("sqlite3");
+    expect(coreStage).toContain("python3");
+    expect(coreStage).not.toContain("python3-pip");
+    expect(coreStage).not.toContain("python3-venv");
+    expect(coreStage).not.toContain("chromium");
+    expect(coreStage).toContain("ARG OPENSHELL_VERSION=0.1.13");
+    expect(coreStage).toContain("ENV DBUS_SESSION_BUS_ADDRESS=disabled:");
 
     expect(dockerfile).toContain("FROM gateway-core-system AS openclaw-installer");
-    expect(runtimeStage).toContain(
+    expect(nodeStage).toContain(
       "COPY --from=openclaw-installer /usr/local/lib/node_modules/openclaw",
     );
-    expect(runtimeStage).toContain(
+    expect(nodeStage).toContain(
       "COPY --from=openclaw-core-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/mattermost",
     );
-    expect(runtimeStage).toContain(
+    expect(nodeStage).toContain(
       "COPY --from=openclaw-full-plugin-installer --chown=node:node /opt/openclaw-runtime-deps",
     );
-    expect(runtimeStage).toContain(
+    expect(nodeStage).toContain(
       "COPY --from=openclaw-full-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/codex",
     );
-    expect(runtimeStage).not.toContain("openclaw-tarball/");
-    expect(runtimeStage).not.toContain("/home/node/.openclaw");
-    const verification = runInstructionContaining(runtimeStage, "openclaw --version");
-    expect(runtimeStage.indexOf(verification)).toBeGreaterThan(runtimeStage.indexOf("/opt/openclaw-runtime-deps /opt/openclaw-runtime-deps"));
-    expect(runtimeStage.trimEnd().endsWith(verification.trimEnd())).toBe(true);
-    expect(verification).toContain("test -d /opt/openclaw-runtime-deps/npm");
-    expect(verification).toContain("for plugin in mattermost parallel codex");
-    expect(verification).toContain('/usr/local/lib/node_modules/openclaw/dist/extensions/$plugin/package.json');
-    expect(verification).toContain("for package in mattermost parallel-plugin codex");
-    expect(verification).toContain('find /opt/openclaw-runtime-deps/npm -type d -path "*/node_modules/@openclaw/$package" -print -quit');
+    expect(nodeStage).not.toContain("openclaw-tarball/");
+    expect(nodeStage).not.toContain("/home/node/.openclaw");
+    const nodeVerification = runInstructionContaining(nodeStage, "openclaw --version");
+    expect(nodeStage.indexOf(nodeVerification)).toBeGreaterThan(nodeStage.indexOf("/opt/openclaw-runtime-deps /opt/openclaw-runtime-deps"));
+    expect(nodeStage.trimEnd().endsWith(nodeVerification.trimEnd())).toBe(true);
+    expect(nodeVerification).toContain("test -d /opt/openclaw-runtime-deps/npm");
+    expect(nodeVerification).toContain("for plugin in mattermost parallel codex openshell");
+    expect(nodeVerification).toContain('/usr/local/lib/node_modules/openclaw/dist/extensions/$plugin/package.json');
+    expect(nodeVerification).toContain("for package in mattermost parallel-plugin codex");
+    expect(nodeVerification).toContain('find /opt/openclaw-runtime-deps/npm -type d -path "*/node_modules/@openclaw/$package" -print -quit');
+
+    expect(aotStage).toContain("source=gateway/openclaw-tarball/openclaw-aot.tgz,target=/tmp/openclaw-aot.tgz,readonly");
+    expect(aotStage).toContain("chmod 0444 /opt/openclaw-aot/dist/build-info.json");
+    expect(aotStage).toContain("chown root:root /opt/openclaw-aot/dist/build-info.json");
+    expect(aotStage).toContain("ln -s /opt/openclaw-aot/openclaw /usr/local/bin/openclaw");
+    expect(aotStage).toContain("test ! -e /usr/local/lib/node_modules/openclaw");
+    expect(aotStage).toContain('/opt/openclaw-aot/runtime/dist/extensions/$plugin/package.json');
   });
 
   it("does not retain package-manager caches in runtime install layers", () => {
@@ -343,8 +383,13 @@ describe("gateway base image", () => {
     expect(dockerfile).toContain("FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-build");
     expect(buildStage).not.toContain("apt-get");
     expect(buildStage).toContain(
-      "RUN --mount=type=bind,from=openclaw-base,source=/usr/local/lib/node_modules/openclaw,target=/usr/local/lib/node_modules/openclaw,readonly",
+      "RUN --mount=type=bind,from=openclaw-base,source=/,target=/tmp/openclaw-base-root,readonly",
     );
+    expect(buildStage).toContain("node /octogee/gateway/build-extensions.mjs");
+    expect(buildStage).toContain("/octogee/bundled-extensions");
+    expect(buildStage).toContain('node /octogee/gateway/verify-extension-bundles.mjs /octogee/extensions "$OPENCLAW_ROOT"');
+    expect(buildStage).toContain('node /octogee/gateway/verify-extension-bundles.mjs /octogee/bundled-extensions "$OPENCLAW_ROOT"');
+    expect(runtimeStage).toContain("chmod -R a-w \"$BUNDLED_EXT_ROOT/octogee-identity-tools\"");
     expect(runtimeStage).toContain("COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/scripts/node_modules");
     expect(runtimeStage).toContain("COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/shared/node_modules");
     expect(runtimeStage).toContain("COPY --from=gateway-payload --chown=node:node /octogee/scripts");
@@ -408,14 +453,18 @@ describe("gateway base image", () => {
 
     expect(dockerfile).toContain('RUN /usr/local/bin/verify-runtime-image "$IMAGE_PROFILE"');
     expect(gate).toContain('! staged_plugin parallel-plugin');
-    expect(gate).toContain('openclaw/dist/extensions/parallel/package.json');
-    expect(gate).toContain('"$global_root/openclaw/dist/extensions/codex/package.json"');
+    expect(gate).toContain('"$bundled_extensions_root/parallel/package.json"');
+    expect(gate).toContain('"$bundled_extensions_root/codex/package.json"');
+    expect(gate).toContain('"$bundled_extensions_root/openshell/package.json"');
     expect(gate).toContain('! staged_plugin codex');
     expect(gate).toContain("! staged_plugin mattermost");
+    expect(gate).toContain("! staged_plugin openshell");
     expect(gate).toContain('"$global_root/@anthropic-ai/claude-code"');
     expect(gate).toContain('"$global_root/@openai/codex"');
     expect(gate).toContain('test -x "$tool_bin/claude"');
     expect(gate).toContain('test -x "$tool_bin/codex"');
+    expect(gate).toContain('test -x "$tool_bin/openshell"');
+    expect(gate).toContain('"$tool_bin/openshell" --version');
     expect(gate).toContain('test -x "$chromium_bin"');
     expect(gate).toContain('test ! -e "$global_root/@sparticuz/chromium"');
     expect(gate).toContain("OCTOGEE_BUILDER_TOOLCHAIN_LOCK_SHA256");

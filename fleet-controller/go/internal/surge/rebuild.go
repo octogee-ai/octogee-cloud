@@ -9,7 +9,9 @@ func (c *SurgeRuntimeClient) RebuildPreflight(ctx context.Context, ip, gateway s
 	migration, _ := body["migrationId"].(string)
 	var out map[string]any
 	bounded := *c
-	bounded.Timeout = 90 * time.Second
+	// Leave 60s headroom beyond the supervisor's 90s privateValidationTimeout for
+	// configLock contention during concurrent applyConfig, broker calls, and HTTP.
+	bounded.Timeout = 150 * time.Second
 	_, err := bounded.signedPost(ctx, SurgePod{PodIP: ip}, gateway, "/durable-rebuild-preflight/"+gateway, "durable-rebuild-preflight/"+migration, body, &out)
 	return out, err
 }

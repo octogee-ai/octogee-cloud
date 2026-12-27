@@ -361,11 +361,7 @@ func runConfiguredSurge(t *testing.T, mismatch, sourceless bool) {
 	}
 	from, source := gateway(t, src, "src")
 	to, target := gateway(t, dst, "dst")
-	defer func() {
-		if to.receiving != nil {
-			to.receiving.close()
-		}
-	}()
+	defer to.closeAllReceiving()
 	workspace := filepath.Join(src, "customers/alice")
 	write(filepath.Join(workspace, "IDENTITY.md"), "original")
 	meta := from.Lifecycle.metadataPath("alice", "")
@@ -429,7 +425,7 @@ func runConfiguredSurge(t *testing.T, mismatch, sourceless bool) {
 		call(to, finish, body(finish, mode), status)
 	}
 	call(to, prepare, body(prepare, "keys"), 200)
-	interruptTransfer(t, to.receiving.listener)
+	interruptTransfer(t, to.getReceiving("alice").listener)
 	call(to, finish, body(finish, "keys"), 409)
 	transfer("keys", 200)
 	call(to, prepare, body(prepare, "final"), 409)

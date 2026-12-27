@@ -24,7 +24,7 @@ afterEach(() => {
 });
 
 async function loadModule() {
-  return await import("../../gateway-supervisor/lib/byot-sync");
+  return await import("../../core/src/byot-sync");
 }
 
 function agentDirFor(slug: string): string {

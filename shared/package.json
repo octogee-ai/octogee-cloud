@@ -258,10 +258,6 @@
       "types": "./dist/server/repeat-squelch.d.ts",
       "default": "./dist/server/repeat-squelch.js"
     },
-    "./server/hobby-checkpoint-gate": {
-      "types": "./dist/server/hobby-checkpoint-gate.d.ts",
-      "default": "./dist/server/hobby-checkpoint-gate.js"
-    },
     "./server/user-claim": {
       "types": "./dist/server/user-claim.d.ts",
       "default": "./dist/server/user-claim.js"
@@ -293,6 +289,10 @@
     "./server/agent-control-signatures": {
       "types": "./dist/server/agent-control-signatures.d.ts",
       "default": "./dist/server/agent-control-signatures.js"
+    },
+    "./server/model-catalog-sync": {
+      "types": "./dist/server/model-catalog-sync.d.ts",
+      "default": "./dist/server/model-catalog-sync.js"
     },
     "./types/native-mobile": {
       "types": "./dist/types/native-mobile.d.ts",
@@ -518,6 +518,9 @@
       "server/agent-control-signatures": [
         "dist/server/agent-control-signatures.d.ts"
       ],
+      "server/model-catalog-sync": [
+        "dist/server/model-catalog-sync.d.ts"
+      ],
       "types/agent-store-cells": [
         "dist/types/agent-store-cells.d.ts"
       ]
@@ -534,7 +537,7 @@
     "vitest": "^4.0.0 || ^5.0.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   },

@@ -5,6 +5,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 )
 
 const (
@@ -284,7 +286,7 @@ func SplitSentences(text string) []string {
 func mergeShortSentences(sentences []string) []string {
 	var out []string
 	for _, s := range sentences {
-		if len(out) > 0 && len(out[len(out)-1]) < SentenceChunkMinChars {
+		if len(out) > 0 && jstext.Length(out[len(out)-1]) < SentenceChunkMinChars {
 			out[len(out)-1] = out[len(out)-1] + " " + s
 		} else {
 			out = append(out, s)
@@ -317,7 +319,7 @@ func (c *SentenceChunker) Push(delta string) []string {
 	}
 	merged := mergeShortSentences(complete)
 	var held string
-	if len(merged) > 0 && len(merged[len(merged)-1]) < SentenceChunkMinChars {
+	if len(merged) > 0 && jstext.Length(merged[len(merged)-1]) < SentenceChunkMinChars {
 		held = merged[len(merged)-1]
 		merged = merged[:len(merged)-1]
 	}
@@ -339,15 +341,11 @@ func (c *SentenceChunker) Flush() []string {
 }
 
 func (c *SentenceChunker) spillIfLong() []string {
-	if len(c.buffer) < SentenceChunkMaxChars {
+	if jstext.Length(c.buffer) < SentenceChunkMaxChars {
 		return nil
 	}
-	searchWindow := c.buffer
-	if len(searchWindow) > SentenceChunkMaxChars {
-		searchWindow = searchWindow[:SentenceChunkMaxChars]
-	}
-	cut := strings.LastIndex(searchWindow, ", ")
-	if cut < SentenceChunkMinChars {
+	cut := strings.LastIndex(jstext.Truncate(c.buffer, SentenceChunkMaxChars+len(", ")), ", ")
+	if cut < 0 || jstext.Length(c.buffer[:cut]) < SentenceChunkMinChars {
 		return nil
 	}
 	head := strings.TrimSpace(c.buffer[:cut+1])

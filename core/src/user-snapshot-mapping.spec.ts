@@ -244,10 +244,26 @@ describe("collectStoredProjectAgentStates: project agents", () => {
     ]);
   });
 
+  it("accepts partial project identities without quarantining the bot", async () => {
+    const store = projectAgentFixture([
+      { id: "dispatch", data: { agent: { status: "ready", activationId: "act-1", identity: { name: "Octo", persona: "Dispatch helper" } } } },
+      { id: "avataronly", data: { agent: { status: "ready", activationId: "act-2", identity: {} } } },
+    ], {
+      "projectAgentMattermost-dispatch": { mmUserId: "bot-dispatch", personalToken: "pat-dispatch" },
+      "projectAgentMattermost-avataronly": { mmUserId: "bot-avatar", personalToken: "pat-avatar" },
+    });
+
+    const states = await collectStoredProjectAgentStates(store, "uid-1", "alice");
+    expect(states).toEqual([
+      { projectId: "dispatch", enabled: true, mmUserId: "bot-dispatch", token: "pat-dispatch", status: "ready", activationId: "act-1", identity: { name: "Octo", emoji: "", persona: "Dispatch helper" } },
+      { projectId: "avataronly", enabled: true, mmUserId: "bot-avatar", token: "pat-avatar", status: "ready", activationId: "act-2" },
+    ]);
+  });
+
   it("quarantines a malformed identity without blocking healthy projects or retiring its bot", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const store = projectAgentFixture([
-      { id: "broken", data: { agent: { identity: { name: "Broken" }, kickoff: { status: "pending" } } } },
+      { id: "broken", data: { agent: { identity: { name: "   ", emoji: 7 }, kickoff: { status: "pending" } } } },
       { id: "healthy", data: { agent: { identity: { name: "Chip", emoji: "⛳", persona: "Caddie" } } } },
     ], {
       "projectAgentMattermost-broken": { mmUserId: "bot-broken", personalToken: "pat-broken" },

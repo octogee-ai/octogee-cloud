@@ -96,3 +96,108 @@ func TestChatModelRPC(t *testing.T) {
 		})
 	}
 }
+
+func TestChatModelSupportsTwoSlashOpenRouterRefs(t *testing.T) {
+	const channel = "abcdefghijklmnopqrstuvwxyz"
+	const lunaRef = "platform-openrouter/openai/gpt-6-luna"
+	const emberRef = "platform-openrouter/meta/muse-ember"
+
+	t.Run("GET projects two-slash OpenRouter models and filters invalid refs", func(t *testing.T) {
+		cfg := chatModelFixture()
+		cfg.Invoke = func(_ context.Context, method string, _ map[string]any) (any, error) {
+			switch method {
+			case "sessions.describe":
+				return map[string]any{
+					"session": map[string]any{
+						"modelProvider": "platform-openrouter",
+						"model":         "openai/gpt-6-luna",
+					},
+				}, nil
+			case "models.list":
+				return map[string]any{
+					"models": []any{
+						map[string]any{"provider": "platform-openrouter", "id": "openai/gpt-6-luna", "name": "GPT-6 Luna"},
+						map[string]any{"provider": "platform-openrouter", "id": "meta/muse-ember", "name": "Muse Ember"},
+						map[string]any{"provider": "platform-openrouter", "id": "too/many/slashes", "name": "Bad"},
+						map[string]any{"provider": "platform-openrouter", "id": "openai/" + strings.Repeat("x", 120), "name": "Too Long"},
+					},
+				}, nil
+			default:
+				t.Fatalf("unexpected RPC method %s", method)
+				return nil, nil
+			}
+		}
+		req := httptest.NewRequest(http.MethodGet, "/?channelId="+channel, nil)
+		w := httptest.NewRecorder()
+		NewChatModelHandler(cfg).ServeHTTP(w, WithGatewayID(req, "gw-test"))
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET status %d, want 200: %s", w.Code, w.Body)
+		}
+		var payload struct {
+			Model   string `json:"model"`
+			Options []struct {
+				Value string `json:"value"`
+				Label string `json:"label"`
+			} `json:"options"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode GET response: %v", err)
+		}
+		if payload.Model != lunaRef {
+			t.Fatalf("model = %q, want %q", payload.Model, lunaRef)
+		}
+		if len(payload.Options) != 2 || payload.Options[0].Value != lunaRef || payload.Options[1].Value != emberRef {
+			t.Fatalf("unexpected options: %+v", payload.Options)
+		}
+	})
+
+	for _, ref := range []string{lunaRef, emberRef} {
+		t.Run("POST accepts "+ref, func(t *testing.T) {
+			cfg := chatModelFixture()
+			var patchedModel any
+			prov, id, _ := strings.Cut(ref, "/")
+			cfg.Invoke = func(_ context.Context, method string, params map[string]any) (any, error) {
+				switch method {
+				case "sessions.patch":
+					patchedModel = params["model"]
+					return map[string]any{"ok": true}, nil
+				case "sessions.describe":
+					return map[string]any{
+						"session": map[string]any{
+							"modelProvider":       prov,
+							"model":               id,
+							"modelOverrideSource": "user",
+						},
+					}, nil
+				default:
+					t.Fatalf("unexpected RPC method %s", method)
+					return nil, nil
+				}
+			}
+			req := httptest.NewRequest(http.MethodPost, "/?channelId="+channel, strings.NewReader(`{"model":"`+ref+`"}`))
+			w := httptest.NewRecorder()
+			NewChatModelHandler(cfg).ServeHTTP(w, WithGatewayID(req, "gw-test"))
+			if w.Code != http.StatusOK {
+				t.Fatalf("POST status %d, want 200: %s", w.Code, w.Body)
+			}
+			if patchedModel != ref {
+				t.Fatalf("sessions.patch model = %v, want %q", patchedModel, ref)
+			}
+			if !strings.Contains(w.Body.String(), `"model":"`+ref+`"`) {
+				t.Fatalf("POST response missing model %q: %s", ref, w.Body)
+			}
+		})
+	}
+
+	t.Run("POST rejects three-slash and overlong refs", func(t *testing.T) {
+		cfg := chatModelFixture()
+		for _, bad := range []string{"platform-openrouter/a/b/c", "platform-openrouter/openai/" + strings.Repeat("x", 110)} {
+			req := httptest.NewRequest(http.MethodPost, "/?channelId="+channel, strings.NewReader(`{"model":"`+bad+`"}`))
+			w := httptest.NewRecorder()
+			NewChatModelHandler(cfg).ServeHTTP(w, WithGatewayID(req, "gw-test"))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("POST %q status %d, want 400: %s", bad, w.Code, w.Body)
+			}
+		}
+	})
+}

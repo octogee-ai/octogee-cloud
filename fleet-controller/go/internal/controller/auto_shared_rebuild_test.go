@@ -3,9 +3,11 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -34,7 +36,7 @@ func (p *sharedRebuildPods) Request(_ context.Context, req kube.HTTPRequest) (*k
 
 func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op platformstate.OperationRecord, pods [2]surge.SurgePod) {
 	ctx, db := t.Context(), d.store
-	original := op
+	original, originalPods := op, pods
 	check := func(e error) {
 		t.Helper()
 		if e != nil {
@@ -166,11 +168,19 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 		check(json.NewEncoder(w).Encode(response))
 		return w.Result(), nil
 	})
-	for _, phase := range []string{"saved", "prepared", "excluding", "excluded", "holding", "restored", "staged", "acknowledged", "activated", "serving", "complete"} {
+	owner, err := db.Users.Get(ctx, uid)
+	check(err)
+	returned := textField(owner.Fences.PendingNativeSchedulerRetirement, "returnOperationId")
+	for _, phase := range []string{"saved", "prepared", "excluding", "excluded", "holding"} {
+		check(db.Journal.PatchOperation(ctx, returned, map[string]any{"status": "failed"}, nil))
+		if err := d.durableRebuildStep(ctx, op); !errors.Is(err, errRebuildOwner) {
+			t.Fatalf("before %s: moved on without a confirmed receipt: %v", phase, err)
+		}
+		check(db.Journal.PatchOperation(ctx, returned, map[string]any{"status": "succeeded"}, nil))
 		if len(selectOperations([]platformstate.OperationRecord{op}, d.now().UnixMilli())) != 1 {
 			t.Fatal("worker not selected", phase)
 		}
-		if phase == "prepared" && (d.advanceOperation(ctx, op) == nil || excluded) {
+		if phase == "prepared" && (d.durableRebuildStep(ctx, op) == nil || excluded) {
 			t.Fatal("unverified config accepted")
 		}
 		if phase == "holding" {
@@ -183,44 +193,7 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 			check(db.AgentStores.Put(ctx, uid, history[0]))
 			delete(endpoints, from)
 		}
-		if phase == "restored" {
-			if op.SchedulerHandoffReleased == nil || *op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt != nil {
-				t.Fatal("missing held scheduler")
-			}
-			before := op.Revision
-			_, err := loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: d.now().UnixMilli() + 1, Now: d.now})
-			check(err)
-			recovered, err := db.Journal.GetOperation(ctx, op.ID)
-			check(err)
-			if recovered == nil || recovered.Revision != before {
-				t.Fatal("leader takeover changed dispatched restore")
-			}
-			other := pods[1]
-			other.UID = "replacement"
-			endpoints[to] = other
-			if d.advanceOperation(ctx, op) == nil || !missingReceipt {
-				t.Fatal("wrong pod restored")
-			}
-			endpoints[to] = pods[1]
-			if err := d.advanceOperation(ctx, op); err != errRebuildStores {
-				t.Fatal("missing receipt accepted", err)
-			}
-			delete(endpoints, to)
-			op, pods[1] = testSharedRetarget(t, d, op, pods[1])
-			to = textField(op.Input, "toGatewayId")
-			endpoints[to] = pods[1]
-			for _, next := range []string{"excluded", "holding"} {
-				check(d.advanceOperation(ctx, op))
-				current, e := db.Journal.GetOperation(ctx, op.ID)
-				check(e)
-				op = *current
-				if op.Output["phase"] != next {
-					t.Fatal("retarget did not revalidate", next, op.Output)
-				}
-			}
-
-		}
-		if err := d.advanceOperation(ctx, op); err != nil {
+		if err := d.durableRebuildStep(ctx, op); err != nil {
 			t.Fatalf("before %s: %v", phase, err)
 		}
 		next, e := db.Journal.GetOperation(ctx, op.ID)
@@ -235,23 +208,99 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 			t.Fatal("source custody lost early")
 		}
 	}
+	if op.SchedulerHandoffReleased == nil || *op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt != nil {
+		t.Fatal("missing held scheduler")
+	}
+	before := op.Revision
+	_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: d.now().UnixMilli() + 1, Now: d.now})
+	check(err)
+	recovered, err := db.Journal.GetOperation(ctx, op.ID)
+	check(err)
+	if recovered == nil || recovered.Revision != before {
+		t.Fatal("leader takeover changed dispatched restore")
+	}
+	other := pods[1]
+	other.UID = "replacement"
+	endpoints[to] = other
+	if d.durableRebuildStep(ctx, op) == nil || !missingReceipt {
+		t.Fatal("wrong pod restored")
+	}
+	endpoints[to] = pods[1]
+	if err := d.durableRebuildStep(ctx, op); err != errRebuildStores {
+		t.Fatal("missing receipt accepted", err)
+	}
+	assertStepSequence(t, func() []any { cur, _ := db.Journal.GetOperation(ctx, op.ID); return cur.Steps }(), []struct{ name, status string }{
+		{"quiesce-source", "done"},
+		{"preflight-target", "done"},
+		{"prepare-source-exclusion", "done"},
+		{"exclude-source", "done"},
+		{"stage-target-restore", "done"},
+		{"restore-target", "running"},
+	})
+	delete(endpoints, to)
+	op, pods[1] = testSharedRetarget(t, d, op, pods[1])
+	to = textField(op.Input, "toGatewayId")
+	endpoints[to] = pods[1]
+	for _, next := range []string{"excluded", "holding"} {
+		check(d.durableRebuildStep(ctx, op))
+		current, e := db.Journal.GetOperation(ctx, op.ID)
+		check(e)
+		op = *current
+		if op.Output["phase"] != next {
+			t.Fatal("retarget did not revalidate", next, op.Output)
+		}
+	}
+	check(db.Users.AddAgents(ctx, uid, []string{"octogee-" + slug + "-proj-dropped-coach"}))
+	if err := d.advanceOperation(ctx, op); err != nil {
+		t.Fatalf("complete automatic rebuild in single tick: %v", err)
+	}
+	next, e := db.Journal.GetOperation(ctx, op.ID)
+	check(e)
+	op = *next
+	if op.Output["phase"] != "complete" {
+		t.Fatal("complete", op.Output)
+	}
+	if owner, e := db.Users.Get(ctx, uid); e != nil || !slices.Equal(owner.Agents.AgentIDs, []string{agent}) {
+		t.Fatal("registered agents do not match the restored roster", e, owner.Agents.AgentIDs)
+	}
 	if !activated || op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.RestoreAttempt["phase"] != "acknowledged" {
 		t.Fatal("incomplete", op.Output)
 	}
+	assertStepSequence(t, op.Steps, []struct{ name, status string }{
+		{"quiesce-source", "done"},
+		{"preflight-target", "done"},
+		{"prepare-source-exclusion", "done"},
+		{"exclude-source", "done"},
+		{"stage-target-restore", "done"},
+		{"restore-target", "failed"},
+		{"preflight-target", "done"},
+		{"stage-target-restore", "done"},
+		{"restore-target", "done"},
+		{"stage-scheduler", "done"},
+		{"cutover-firestore", "done"},
+		{"activate-target", "done"},
+		{"activate-scheduler", "done"},
+		{"restore-durable-schedule-declarations", "done"},
+	})
 	rows, e := db.Gateways.ListAssignments(ctx, to, 0)
 	check(e)
 	pins := []string{slug}
-	check(d.checkCompletedImports(ctx, to, pods[1].UID, rows, pins, "next-user", from))
+	check(d.checkCompletedImports(ctx, to, pods[1].UID, rows, pins, nil, "next-user", from))
 	for _, bad := range []struct {
 		pod, uid string
 		pins     []string
 	}{
 		{"replaced", "next-user", pins}, {pods[1].UID, uid, pins}, {pods[1].UID, "next-user", []string{slug, slug}}, {pods[1].UID, "next-user", []string{"unknown"}},
 	} {
-		if d.checkCompletedImports(ctx, to, bad.pod, rows, bad.pins, bad.uid, from) == nil {
+		if d.checkCompletedImports(ctx, to, bad.pod, rows, bad.pins, nil, bad.uid, from) == nil {
 			t.Fatal("unverified import accepted")
 		}
 	}
+	t.Run("back-to-back-shared-drain", func(t *testing.T) {
+		testBackToBackSharedDrainPins(t, d, to, pods[1], op)
+	})
+	testConcurrentSharedDrainAdmission(t, d, from, to, pods, slug)
 	endpoints[from] = pods[0]
-	testSharedCompensation(t, d, original, pods[0])
+	testSharedCompensation(t, d, original, originalPods, false)
+	testSharedCompensation(t, d, original, originalPods, true)
 }

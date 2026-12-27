@@ -5,13 +5,17 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/leader"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 )
 
 type ServerDeps struct {
@@ -19,6 +23,8 @@ type ServerDeps struct {
 	TestHomeArchiveGrant           string
 	SignIn                         SignInHosts
 	ObserveGatewayPods             func(context.Context, string) (kube.GatewayPodDiagnostics, error)
+	CheckUncommittedBuilderTarget  func(context.Context, string, string, string, string, string) error
+	QuarantineOrphanedAgentsRPC    func(context.Context, QuarantineOrphanedAgentsRequest) (map[string]any, error)
 	StrandedSourceRPC              StrandedRPC
 	CleanupRetargetStores          func(context.Context, RetargetStores, func() error) (map[string]any, error)
 	RebuildPreflight               func(context.Context, string, string, map[string]any) (map[string]any, error)
@@ -47,12 +53,23 @@ type ServerDeps struct {
 	ProvisionGatewayAuthSecret     func(ctx context.Context, gatewayID, gatewayServiceAccount string) error
 	ReadGatewayPodDiagnosticsBatch func(ctx context.Context, gatewayIDs []string) (map[string]kube.GatewayPodDiagnostics, error)
 	ReviewBuilderOwnerProduct      func(ctx context.Context, token string) (bool, error)
+	ReviewBuilderOwnerOpenShell    func(ctx context.Context, token string) (bool, error)
+	ReviewSleepCaller              func(ctx context.Context, token string) (k8sauth.ReviewResult, error)
+	SleepAllowedServiceAccounts    []string
+	SleepDriver                    sleepdriver.SandboxSleepDriver
+	SleepSupervisor                sleepdriver.SupervisorLifecycleClient
+	SleepOrchestrator              *SleepWakeOrchestrator
+	SleepTrigger                   func(ctx context.Context, gatewayID, reason string, force bool) (SleepResponse, int, error)
+	SleepSSEKeepaliveInterval      time.Duration
+	OpenShellDefaultImage          string
+	ResolveOwnerOpenShell          func(id string, spec map[string]any, now int64) (*helm.OpenShellConfig, bool)
 	ProvisioningClient             UserProvisioningClient
 	LogsSource                     LogEntriesSource
 	CreateUserAccount              func(ctx context.Context, uid, name, email string) error
 	SelectAdmissionCell            func(context.Context, *platformstate.Store) (*string, error)
 	Log                            func(string)
 	Now                            func() time.Time
+	WakeLoop                       func(name string)
 
 	Auditor       *MutationAuditor
 	AccountMeta   *ResolvedUserAccountStore
@@ -101,6 +118,16 @@ func NewServer(deps ServerDeps) *Server {
 	if deps.AdminRateLimitWindow <= 0 {
 		deps.AdminRateLimitWindow = DefaultAdminRateLimitWindow
 	}
+	if deps.SleepOrchestrator == nil && deps.Store != nil {
+		deps.SleepOrchestrator = NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
+			Store:      &PlatformSleepWakeStore{Store: deps.Store},
+			Driver:     deps.SleepDriver,
+			Supervisor: deps.SleepSupervisor,
+			Namespace:  deps.Namespace,
+			Now:        deps.Now,
+			Log:        deps.Log,
+		})
+	}
 
 	rootMux := http.NewServeMux()
 	rootMux.HandleFunc("GET /healthz", handleHealthz(deps.LeaderStatus))
@@ -118,8 +145,41 @@ func NewServer(deps ServerDeps) *Server {
 		ipLim := NewRateLimiter(300, time.Minute, deps.Now)
 		uidLim := NewRateLimiter(30, time.Minute, deps.Now)
 		mw := NewRequireBuilderOwnerRebuild(deps.Identity, deps.ReviewBuilderOwnerProduct, ipLim, uidLim, deps.Log)
-		rootMux.Handle("/internal/builder-owner-rebuild/", http.StripPrefix("/internal/builder-owner-rebuild", mw(DryRunAdmitMiddleware(ownerMux))))
+		rootMux.Handle("/internal/builder-owner-rebuild/", http.StripPrefix("/internal/builder-owner-rebuild", mw(DryRunAdmitMiddleware(withLoopWakeup(deps.WakeLoop, ownerMux)))))
 	}
+
+	if deps.ReviewBuilderOwnerOpenShell != nil {
+		osOwnerMux := http.NewServeMux()
+		osOwnerMux.HandleFunc("GET /status", handleOwnerOpenShellStatus(&deps))
+		osOwnerMux.HandleFunc("PUT /config", handleOwnerOpenShellConfigPut(&deps))
+		osOwnerMux.HandleFunc("POST /rules", handleOwnerOpenShellRulesPost(&deps))
+
+		osServiceMux := http.NewServeMux()
+		osServiceMux.HandleFunc("POST /agent-auto-apply", handleAgentOpenShellAutoApply(&deps))
+
+		osIPLim := NewRateLimiter(300, time.Minute, deps.Now)
+		osUIDLim := NewRateLimiter(60, time.Minute, deps.Now)
+		ownerMW := NewRequireBuilderOwnerOpenShell(deps.Identity, deps.ReviewBuilderOwnerOpenShell, osIPLim, osUIDLim, deps.Log)
+		serviceMW := NewRequireBuilderOwnerOpenShellService(deps.ReviewBuilderOwnerOpenShell, osIPLim, deps.Log)
+
+		osRootMux := http.NewServeMux()
+		osRootMux.Handle("POST /agent-auto-apply", serviceMW(DryRunAdmitMiddleware(withLoopWakeup(deps.WakeLoop, osServiceMux))))
+		osRootMux.Handle("/", ownerMW(DryRunAdmitMiddleware(withLoopWakeup(deps.WakeLoop, osOwnerMux))))
+		rootMux.Handle("/internal/builder-owner-openshell/", http.StripPrefix("/internal/builder-owner-openshell", osRootMux))
+	}
+
+	sleepMux := http.NewServeMux()
+	sleepMux.HandleFunc("GET /events", handleSleepEvents(&deps))
+	sleepMux.HandleFunc("POST /{gatewayId}/wake", handleSleepWake(&deps))
+	sleepMux.HandleFunc("POST /activity", handleSleepActivity(&deps))
+	sleepAuth := NewRequireSleepControlMiddleware(SleepAuthConfig{
+		Review:       deps.ReviewSleepCaller,
+		Namespace:    deps.Namespace,
+		AllowedSAs:   deps.SleepAllowedServiceAccounts,
+		LeaderStatus: deps.LeaderStatus,
+		Log:          deps.Log,
+	})
+	rootMux.Handle("/internal/sleep/", http.StripPrefix("/internal/sleep", sleepAuth(sleepMux)))
 
 	adminMux := http.NewServeMux()
 	adminMux.HandleFunc("GET /fleet-events", handleFleetEvents(deps.FleetEvents, deps.Now))
@@ -166,12 +226,13 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("PATCH /gateways/{id}", handlePatchGateway(&deps))
 	adminMux.HandleFunc("DELETE /gateways/{id}", handleDeleteGateway(&deps))
 	adminMux.HandleFunc("POST /gateways/{id}/restart", handleRestartGateway(&deps))
+	adminMux.HandleFunc("POST /gateways/{id}/wake", handleAdminWakeGateway(&deps))
+	adminMux.HandleFunc("POST /gateways/{id}/sleep", handleAdminSleepGateway(&deps))
 	adminMux.HandleFunc("POST /gateways/{id}/deploy", handleDeployGateway(&deps))
 	adminMux.HandleFunc("GET /gateways/{id}/releases", handleListGatewayReleases(&deps))
 	adminMux.HandleFunc("POST /gateways/{id}/releases/{n}/rollback", handleRollbackGatewayRelease(&deps))
 	adminMux.HandleFunc("POST /gateways/{id}/recover-source", handleRecoverGatewaySource(&deps))
 	adminMux.HandleFunc("POST /gateways/{id}/recover-restore", handleRecoverGatewayRestore(&deps))
-	adminMux.HandleFunc("POST /rollouts", handleRollout(&deps))
 	adminMux.HandleFunc("GET /builds", handleListBuilds(&deps))
 	adminMux.HandleFunc("GET /release-status", handleReleaseStatus(&deps))
 	adminMux.HandleFunc("GET /gateway-releases/{sourceSha}", handleGetGatewayReleaseBySHA(&deps))
@@ -179,8 +240,6 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /fleet/state", handleGetFleetState(&deps))
 	adminMux.HandleFunc("GET /placement", handleGetPlacement(&deps))
 	adminMux.HandleFunc("GET /user-distribution", handleGetUserDistribution(&deps))
-	adminMux.HandleFunc("GET /placement-automation", handleGetPlacementAutomation(&deps))
-	adminMux.HandleFunc("POST /placement-automation/owner", handleSetPlacementAutomationOwner(&deps))
 
 	adminMux.HandleFunc("POST /shared-gateways", handleSharedPoolAdd(&deps))
 	adminMux.HandleFunc("POST /shared-gateways/{id}/desired-status", handleSharedPoolDesiredStatus(&deps))
@@ -196,6 +255,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/prewarm-guest-release", handlePrewarm(&deps))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/retire-owned", handleRetireOwned(&deps))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/recover-unreachable", handleIsolatedRepair(&deps, "recover"))
+	adminMux.HandleFunc("POST /isolated-gateways/{id}/quarantine-orphaned-agents", handleQuarantineOrphanedAgents(&deps))
 
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/advance", handleLeaseCommand(&deps, "advance"))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/complete", handleLeaseCommand(&deps, "complete"))
@@ -225,14 +285,12 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /operations/lookup", handleLookupOperations(&deps))
 	adminMux.HandleFunc("GET /operations/{id}", handleGetOperation(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/resume-parked", handleResumeParkedOperation(&deps))
+	adminMux.HandleFunc("POST /operations/{id}/cancel", handleCancelMove(&deps))
+	adminMux.HandleFunc("POST /operations/{id}/recover-missing-schedules", handleRecoverMissingSchedules(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/retry-shared-rebuild", handleRetrySharedRebuild(&deps))
 	adminMux.HandleFunc("GET /operations/{id}/rollback-durable-rebuild", handleRollbackRebuild(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/rollback-durable-rebuild", handleRollbackRebuild(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/retarget-shared-rebuild", handleRetargetSharedRebuild(&deps))
-	adminMux.HandleFunc("POST /operations/{id}/maintain-held-shared/{action}", handleOperationAction(&deps, "maintain-held-shared", true))
-	adminMux.HandleFunc("POST /operations/{id}/held-native-offline/{phase}", handleOperationAction(&deps, "held-native-offline", true))
-	adminMux.HandleFunc("POST /operations/{id}/reconcile-held-native-source", handleOperationAction(&deps, "reconcile-held-native-source", true))
-	adminMux.HandleFunc("POST /operations/{id}/hold-native-return-for-shared-drain", handleOperationAction(&deps, "hold-native-return-for-shared-drain", true))
 
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/environment", handleEnvironmentRebuild(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/wake", handlePinnedWake(&deps))
@@ -255,7 +313,7 @@ func NewServer(deps ServerDeps) *Server {
 		Log:                deps.Log,
 	}, preAuthLimiter, actorLimiter)
 
-	adminChain := withLeaderHeaders(deps.LeaderStatus, adminAuth(DryRunAdmitMiddleware(adminMux)))
+	adminChain := withLeaderHeaders(deps.LeaderStatus, adminAuth(DryRunAdmitMiddleware(withLoopWakeup(deps.WakeLoop, adminMux))))
 	rootMux.Handle("/api/admin/", http.StripPrefix("/api/admin", adminChain))
 
 	handler := CORSMiddleware(deps.AllowedOrigins, deps.AllowLocalOrigins, rootMux)
@@ -263,12 +321,103 @@ func NewServer(deps ServerDeps) *Server {
 		deps:    &deps,
 		handler: handler,
 		// Shutdown may win the race against the HTTP startup goroutine.
-		httpServer: &http.Server{Handler: handler, ReadHeaderTimeout: 15 * time.Second},
+		httpServer: &http.Server{
+			Handler:           handler,
+			ReadHeaderTimeout: 15 * time.Second,
+			IdleTimeout:       75 * time.Second,
+		},
 	}
 }
 
 func (s *Server) Handler() http.Handler {
 	return s.handler
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func loopsForWritePath(path string) []string {
+	switch {
+	case strings.HasSuffix(path, "/placement-migrations"),
+		strings.HasSuffix(path, "/migrate"),
+		strings.HasSuffix(path, "/confirm"),
+		strings.HasSuffix(path, "/resume-parked"),
+		strings.HasSuffix(path, "/cancel"),
+		strings.HasSuffix(path, "/recover-missing-schedules"),
+		strings.HasSuffix(path, "/retry-shared-rebuild"),
+		strings.HasSuffix(path, "/rollback-durable-rebuild"),
+		strings.HasSuffix(path, "/retarget-shared-rebuild"),
+		strings.HasSuffix(path, "/prewarm-guest-release"),
+		strings.HasSuffix(path, "/retire-owned"),
+		strings.HasSuffix(path, "/retire"),
+		strings.HasSuffix(path, "/delete"),
+		strings.HasSuffix(path, "/restart"),
+		strings.HasSuffix(path, "/recover-source"),
+		strings.HasSuffix(path, "/recover-restore"),
+		strings.HasSuffix(path, "/return/retry"):
+		return []string{"journal-operations"}
+	case strings.HasSuffix(path, "/isolated-gateway/allocate"),
+		strings.HasSuffix(path, "/isolated-gateway"),
+		strings.HasSuffix(path, "/isolated-gateway/repark"),
+		strings.HasSuffix(path, "/durable-rebuild/prepare"),
+		strings.HasSuffix(path, "/durable-rebuild/wake"),
+		strings.HasSuffix(path, "/prepare"),
+		strings.HasSuffix(path, "/deploy"),
+		strings.HasSuffix(path, "/rollback"),
+		strings.HasSuffix(path, "/desired-status"),
+		strings.HasSuffix(path, "/roll-recovery"),
+		strings.HasSuffix(path, "/recover-unreachable"),
+		strings.HasSuffix(path, "/activation-lease/return"),
+		strings.HasSuffix(path, "/activation-lease/fail-and-park"),
+		strings.HasSuffix(path, "/vm/replace"),
+		strings.HasSuffix(path, "/vm/archive"),
+		path == "/config",
+		path == "/rules",
+		path == "/agent-auto-apply",
+		path == "/gateways",
+		strings.HasPrefix(path, "/gateways/"),
+		path == "/shared-gateways":
+		return []string{"convergence-reconcile", "journal-operations"}
+	default:
+		return nil
+	}
+}
+
+func withLoopWakeup(wake func(string), next http.Handler) http.Handler {
+	if wake == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.URL.Query().Get("dryRun") == "true" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		loops := loopsForWritePath(r.URL.Path)
+		if len(loops) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		rec := &statusCaptureWriter{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		if rec.status == 0 || (rec.status >= 200 && rec.status < 300) {
+			for _, name := range loops {
+				wake(name)
+			}
+		}
+	})
 }
 
 func (s *Server) ListenAndServe(addr string) error {

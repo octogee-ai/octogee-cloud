@@ -7,7 +7,16 @@ import {
   modelRefForCatalogEntry,
 } from "@octogee/shared/types/agent-models";
 
-import { MODEL_CATALOG, VERTEX_MODEL_CATALOG } from "@octogee/shared/types/model-catalog";
+import {
+  MODEL_CATALOG,
+  OPENROUTER_MODEL_CATALOG,
+  VERTEX_MODEL_CATALOG,
+} from "@octogee/shared/types/model-catalog";
+import {
+  renderBrokerOpenRouterGo,
+  renderCoreCatalogJson,
+  renderPrebootOpenRouterGo,
+} from "@octogee/shared/server/model-catalog-sync";
 
 const repoRoot = path.resolve(__dirname, "../..");
 const DEFAULT_MODEL_REF = "platform-openrouter/z-ai/glm-5.2";
@@ -62,4 +71,13 @@ it("keeps the Go platform picker and administrator model references aligned with
       hidden: index >= MODEL_CATALOG.length,
     })),
   );
+  expect(readFileSync(path.join(repoRoot, "core/go/modelcatalog/catalog.json"), "utf8"))
+    .toBe(renderCoreCatalogJson(OPENROUTER_MODEL_CATALOG));
+});
+
+it("keeps Go gateway-supervisor and llm-broker OpenRouter catalogs in sync with shared TypeScript", () => {
+  expect(readFileSync(path.join(repoRoot, "gateway-supervisor/go/internal/prebootconfig/openrouter_catalog_data.go"), "utf8"))
+    .toBe(renderPrebootOpenRouterGo(OPENROUTER_MODEL_CATALOG));
+  expect(readFileSync(path.join(repoRoot, "llm-broker/go/internal/broker/openrouter_catalog.go"), "utf8"))
+    .toBe(renderBrokerOpenRouterGo(OPENROUTER_MODEL_CATALOG));
 });

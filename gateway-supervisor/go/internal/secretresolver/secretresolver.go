@@ -98,6 +98,8 @@ type Config struct {
 	Sleep              func(context.Context, time.Duration)
 }
 
+var defaultHTTPClient = &http.Client{Timeout: 10 * time.Second}
+
 func ConfigFromEnv(lookup func(string) string, stderr io.Writer) Config {
 	brokerHost := lookup("OCTOGEE_API_HOST")
 	if brokerHost == "" {
@@ -140,7 +142,7 @@ func ConfigFromEnv(lookup func(string) string, stderr io.Writer) Config {
 		BatchDeadlineMs:    deadlineMs,
 		LookupEnv:          lookup,
 		Stderr:             stderr,
-		HTTPClient:         &http.Client{},
+		HTTPClient:         defaultHTTPClient,
 		Now:                func() int64 { return time.Now().UnixMilli() },
 		Sleep:              defaultSleep,
 	}
@@ -406,7 +408,7 @@ func ResolveOne(ctx context.Context, id string, cfg Config) (string, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = defaultHTTPClient
 	}
 
 	startedAt := now()

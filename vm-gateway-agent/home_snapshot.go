@@ -21,6 +21,7 @@ type SnapshotDeps struct {
 	Fs              HomeFs
 	Shell           HomeShell
 	SnapshotTimeout time.Duration
+	SkipSync        bool
 }
 
 func withSnapshotDeadline(ctx context.Context, timeout time.Duration, fn func(context.Context) error) error {
@@ -129,12 +130,14 @@ func CaptureHomeSnapshot(ctx context.Context, deps SnapshotDeps) error {
 	if err := deps.Fs.Mkdir(deps.StateRoot+"/.home-checkpoint", 0o700); err != nil {
 		return err
 	}
-	syncRes, err := deps.Shell.Run("sync", "-f", deps.StateRoot)
-	if err != nil {
-		return err
-	}
-	if syncRes.Code != 0 {
-		return fmt.Errorf("home snapshot sync failed: %s", syncRes.Stderr)
+	if !deps.SkipSync {
+		syncRes, err := deps.Shell.Run("sync", "-f", deps.StateRoot)
+		if err != nil {
+			return err
+		}
+		if syncRes.Code != 0 {
+			return fmt.Errorf("home snapshot sync failed: %s", syncRes.Stderr)
+		}
 	}
 	return runBtrfs(ctx, deps, []string{"subvolume", "snapshot", "-r", snapshotRoot, snapshotPath})
 }

@@ -2,8 +2,10 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("openclaw/plugin-sdk/core", () => ({
+vi.mock("openclaw/plugin-sdk/plugin-entry", () => ({
   definePluginEntry: (definition: unknown) => definition,
+}));
+vi.mock("openclaw/plugin-sdk/tool-results", () => ({
   jsonResult: (payload: unknown) => ({ result: payload }),
 }));
 vi.mock("openclaw/plugin-sdk/security-runtime", () => ({

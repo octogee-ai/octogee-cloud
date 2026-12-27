@@ -10,7 +10,7 @@ import (
 
 func RestoreAuthority(ctx context.Context, store FleetBrokerStore, b middleware.BoundTenant, uid, slug string, now int64) (recoveryObject, error) {
 	var authority recoveryObject
-	err := store.Transaction(ctx, "fleet-broker.restore-authority", func(db FleetBrokerStore) error {
+	err := store.ReadTransaction(ctx, "fleet-broker.restore-authority", func(db FleetBrokerStore) error {
 		tx, ok := db.(anchorStore)
 		if !ok {
 			return errAnchorDenied
@@ -57,11 +57,11 @@ func (s *anchorSession) dispatched(op *platformstate.OperationRecord) (recoveryO
 	scope["migrationId"] = "mig-" + op.ID
 	return scope, nil
 }
-func (s *anchorSession) restoreOperation(ctx context.Context, tx anchorStore) (*platformstate.OperationRecord, error) {
+func (s *anchorSession) restoreClaim(ctx context.Context, tx anchorStore) (*platformstate.OperationRecord, error) {
 	b, root, rt, a, u := s.bound, s.root, s.runtime, s.assignment, s.user
 	fence := u.Fences.RestoreFence
 	id := stringField(fence, "operationId")
-	if !recoveryMigration.MatchString("mig-"+id) || root.DesiredStatus != "running" || u.Gateway == nil || u.Fences.SourceTransferFence != nil || a == nil || a.UID != s.uid || a.GatewayID != b.GatewayID || str(a.UpdatedByOperationID) != id || u.OpenClaw.Status != "complete" || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" {
+	if !recoveryMigration.MatchString("mig-"+id) || root.DesiredStatus != "running" || u.Gateway == nil || a == nil || a.UID != s.uid || a.GatewayID != b.GatewayID || str(a.UpdatedByOperationID) != id || u.OpenClaw.Status != "complete" || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" {
 		return nil, errAnchorDenied
 	}
 	op, err := tx.GetOperation(ctx, id)
@@ -92,6 +92,20 @@ func (s *anchorSession) restoreOperation(ctx context.Context, tx anchorStore) (*
 			return nil, errAnchorDenied
 		}
 	}
+	return op, nil
+}
+
+func (s *anchorSession) restoreOperation(ctx context.Context, tx anchorStore) (*platformstate.OperationRecord, error) {
+	op, err := s.restoreClaim(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	b, root, a, u := s.bound, s.root, s.assignment, s.user
+	fence := u.Fences.RestoreFence
+	id, input, intent := op.ID, op.Input, op.RestoreAttempt
+	source := stringField(input, "fromGatewayId")
+	pin := asObject(intent["targetRelease"])
+	shared := root.GatewayClass == "shared"
 	if input["durableRebuild"] != true {
 		if !shared || input["durableRecovery"] != true || op.CutoverCommittedAt == nil || *op.CutoverCommittedAt <= 0 || u.Gateway.GatewayID != b.GatewayID || a.State != "serving" || asObject(intent["freshPreflight"])["targetPodUid"] != b.PodUID {
 			return nil, errAnchorDenied
@@ -129,7 +143,7 @@ func (s *anchorSession) restoreOperation(ctx context.Context, tx anchorStore) (*
 			return nil, errAnchorDenied
 		}
 	} else {
-		release, err := tx.recoveryRelease(ctx, b.GatewayID, rt.Release)
+		release, err := tx.recoveryRelease(ctx, b.GatewayID, s.runtime.Release)
 		if err != nil {
 			return nil, err
 		}
@@ -188,7 +202,7 @@ func (s *anchorSession) candidateCurrent(op *platformstate.OperationRecord, payl
 	}
 	started, ok := integer(rt.VM["startedAt"])
 	at, seen := integer(rt.VMImages["observedAt"])
-	rows, valid := vmImageSample(rt.VMImages)
+	rows, _, valid := vmImageSample(rt.VMImages)
 	if !ok || started <= 0 || !seen || at < started || at > s.now || s.now-at > 180000 || !valid || rt.VMImages["instanceId"] != b.PodUID {
 		return false
 	}
@@ -210,7 +224,7 @@ func (s *anchorSession) candidateCurrent(op *platformstate.OperationRecord, payl
 		if i := strings.LastIndex(repo, ":"); i > strings.LastIndex(repo, "/") {
 			repo = repo[:i]
 		}
-		if row["running"] != true || !imageDigest.MatchString(want) || repo+"@"+hash != want || !slices.Contains(row["digests"].([]any), any(want)) {
+		if row["running"] != true || !imageDigest.MatchString(want) || repo+"@"+hash != want || !slices.ContainsFunc(row["digests"].([]any), func(d any) bool { v, _ := d.(string); return strings.HasSuffix(v, "@"+digest) }) {
 			return false
 		}
 	}

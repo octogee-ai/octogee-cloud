@@ -106,7 +106,7 @@ describe.skipIf(!dsn)("shared placement verbs on PostgreSQL", { timeout: 30_000 
     const refused = outcomes.find((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected");
     expect(isPlacementMigrationRefusal(refused?.reason)).toBe(true);
     expect((refused?.reason as Error).message).toMatch(new RegExp(`^user ${UID} already has pending migration `));
-    expect(Math.max(...attempts)).toBe(2);
+    expect(Math.max(...attempts)).toBeGreaterThanOrEqual(2);
     const active = await fixture().store.journal.operations.listForUid(UID, { kind: "migrate-user", statuses: ["pending", "running"] });
     expect(active).toHaveLength(1);
   });

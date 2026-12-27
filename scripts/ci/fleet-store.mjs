@@ -35,6 +35,21 @@ export async function withFleetStore(deps, run) {
   return value;
 }
 
+function relayContainer(settings) {
+  if (settings.desktopRuntime === 'go') {
+    const key = (name, field, optional = false) => ({
+      name, valueFrom: { secretKeyRef: { name: 'platform-state-postgres', key: field, optional } },
+    });
+    return {
+      command: ['/usr/local/bin/octogee-fleet-controller', 'desktop-postgres'],
+      env: [key('PLATFORM_DB_HOST', 'host'), key('PLATFORM_DB_PORT', 'port', true)],
+    };
+  }
+  if (settings.desktopRuntime && settings.desktopRuntime !== 'legacy') throw new Error('Unsupported controller runtime for the platform database tunnel');
+  const server = `const n=require('net');n.createServer(c=>{const s=n.connect(${settings.port},${JSON.stringify(settings.host)});c.on('error',()=>s.destroy());s.on('error',()=>c.destroy());c.pipe(s).pipe(c)}).listen(15432,'0.0.0.0')`;
+  return { command: ['node', '-e', server] };
+}
+
 export function fleetStoreDependencies(environment) {
   const target = deploymentEnvironmentSettings(environment);
   const base = ['--context', target.kubeContext, '--namespace', target.namespace];
@@ -59,6 +74,7 @@ export function fleetStoreDependencies(environment) {
       if (!/^[a-zA-Z0-9.:-]+$/.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid platform database address');
       return {
         host, port, image: container.image,
+        desktopRuntime: deployment.metadata?.annotations?.['octogee.com/desktop-publication-runtime'] ?? 'legacy',
         database: value('database'),
         user: value('runtime-user'),
         password: value('runtime-password'),
@@ -69,8 +85,7 @@ export function fleetStoreDependencies(environment) {
     },
     async tunnel(settings) {
       const name = `platform-state-fleet-${randomBytes(6).toString('hex')}`;
-      const server = `const n=require('net');n.createServer(c=>{const s=n.connect(${settings.port},${JSON.stringify(settings.host)});c.on('error',()=>s.destroy());s.on('error',()=>c.destroy());c.pipe(s).pipe(c)}).listen(15432,'0.0.0.0')`;
-      const pod = { spec: { automountServiceAccountToken: false, activeDeadlineSeconds: 7200, nodeSelector: { 'cloud.google.com/private-node': 'true' }, containers: [{ name: 'tunnel', image: settings.image, command: ['node', '-e', server], ports: [{ containerPort: 15432 }] }] } };
+      const pod = { spec: { automountServiceAccountToken: false, activeDeadlineSeconds: 7200, nodeSelector: { 'cloud.google.com/private-node': 'true' }, containers: [{ name: 'tunnel', image: settings.image, ...relayContainer(settings), ports: [{ containerPort: 15432 }] }] } };
       let forward;
       try {
         await kubectl(['run', name, `--image=${settings.image}`, '--restart=Never', '--labels=app=platform-state-migrate', `--overrides=${JSON.stringify(pod)}`]);

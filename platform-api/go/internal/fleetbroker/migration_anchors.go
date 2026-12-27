@@ -62,8 +62,7 @@ func (s *anchorSession) run(ctx context.Context, tx anchorStore, fresh bool) (re
 			return nil, err
 		}
 	}
-	if s.report && s.root.GatewayClass != "shared" || s.user.Fences.RestoreFence != nil ||
-		s.user.Fences.SourceTransferFence != nil || s.user.Gateway == nil {
+	if s.report && s.root.GatewayClass != "shared" || s.user.Fences.RestoreFence != nil || s.user.Gateway == nil {
 		return nil, errAnchorDenied
 	}
 	if m.op == nil {
@@ -322,7 +321,7 @@ func (m *anchorMigration) isolated(ctx context.Context, tx anchorStore, s *ancho
 	// Allocated Builders pre-sync while still serving. The final export requires moving.
 	preSync := root.Allocation != nil && a.State == "serving" && marker["state"] == "preparing" && (!hasPhase || phase == "preparing")
 	if s.report || s.body["migration"] != nil ||
-		!middleware.ConfiguredBootstrapAllowed(root, s.bound.GatewayID, s.bound.PodName, s.slug) ||
+		!middleware.ConfiguredCredentialBootstrapAllowed(root, s.bound.GatewayID, s.bound.PodName, s.slug, s.uid) ||
 		op.Status != "running" || op.CompletedAt != nil || op.CancellationRequestedAt != nil || op.CutoverCommittedAt != nil ||
 		m.started <= 0 || m.started > s.now ||
 		!preSync && marker["state"] != "moving" || s.user.AccountLifecycle != nil && s.user.AccountLifecycle.Status != "active" ||
@@ -383,7 +382,7 @@ func (m *anchorMigration) apply(ctx context.Context, tx anchorStore, s *anchorSe
 	if !s.report {
 		out := normalizeAnchors(owned)
 		if slices.ContainsFunc(owned, func(row agentRow) bool { return row.AgentID != "octogee-"+s.slug+"-coach" }) {
-			archived, err := s.archivedProjectAnchors(ctx, tx)
+			_, archived, err := s.projectAnchors(ctx, tx)
 			if err != nil {
 				return nil, err
 			}
@@ -405,6 +404,11 @@ func (m *anchorMigration) apply(ctx context.Context, tx anchorStore, s *anchorSe
 			}
 			if m.sharedToShared {
 				out["sharedToShared"] = true
+				// Before cutover the target cannot read a full user snapshot.
+				// Bind the owner to the same transaction as the migration claim.
+				if id := str(s.user.MattermostUserID); s.user.UID == s.uid && mattermostIDRe.MatchString(id) {
+					out["mattermostUserId"] = id
+				}
 			}
 			if m.builderToShared {
 				out["builderToShared"] = true

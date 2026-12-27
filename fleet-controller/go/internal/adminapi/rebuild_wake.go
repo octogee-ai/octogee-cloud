@@ -26,9 +26,6 @@ func (w *wakeRequest) validate(ctx context.Context, tx *platformstate.Store, u *
 	if w == nil {
 		return nil
 	}
-	if err := checkClientPlacement(ctx, tx); err != nil {
-		return err
-	}
 	if u == nil || !w.matches(u.ActivationLease) || u.ActivationLease["status"] != "requested" {
 		return rebuildConflict("The requested pinned wake lease changed")
 	}
@@ -37,9 +34,6 @@ func (w *wakeRequest) validate(ctx context.Context, tx *platformstate.Store, u *
 func (q rebuildPreparation) previousWake(ctx context.Context, db *platformstate.Store, body map[string]any) (map[string]any, error) {
 	var result map[string]any
 	err := db.Transaction(ctx, platformstate.TransactionOptions{Label: "pinned-rebuild.read-wake", ReadOnly: true}, func(tx *platformstate.Store) error {
-		if err := checkClientPlacement(ctx, tx); err != nil {
-			return err
-		}
 		u, err := tx.Users.Get(ctx, q.uid)
 		if err != nil {
 			return err

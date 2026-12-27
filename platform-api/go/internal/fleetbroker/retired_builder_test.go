@@ -1,0 +1,339 @@
+package fleetbroker
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+)
+
+type retirementStore struct {
+	*mockFleetStore
+	ops []platformstate.OperationRecord
+}
+
+func (s *retirementStore) Transaction(_ context.Context, _ string, f func(FleetBrokerStore) error) error {
+	return f(s)
+}
+func (s *retirementStore) ReadTransaction(_ context.Context, _ string, f func(FleetBrokerStore) error) error {
+	return f(s)
+}
+func (s *retirementStore) ListOperationsForUID(_ context.Context, uid, kind string, statuses []string) (rows []platformstate.OperationRecord, _ error) {
+	for _, op := range s.ops {
+		if str(op.InputUID) == uid && op.Kind == kind && (len(statuses) == 0 || slices.Contains(statuses, op.Status)) {
+			rows = append(rows, op)
+		}
+	}
+	return rows, nil
+}
+
+func retainedFixture(legacy bool) (*retirementStore, middleware.BoundTenant) {
+	m, b := snapshotFixture()
+	s := &retirementStore{mockFleetStore: m}
+	b.OwnerUID, b.PodName, b.PodUID = "u1", "octogee-gateway-gw1-vm-123", "123"
+	u, root, rt := m.users["u1"], m.roots["gw1"], m.fleet["gw1"]
+	root.GatewayClass, root.OwnerUID, root.BuilderSlug = "isolated", &u.UID, u.Slug
+	root.Allocation = &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", ClaimedByUID: u.UID, Generation: 3, LeaseID: "lease"}
+	rt.Runtime = new("gce-vm")
+	rt.VM = map[string]any{"instanceId": "123", "instanceName": "vm", "zone": "z"}
+	rt.VMInstance = map[string]any{"ownerUid": u.UID, "builderSlug": *u.Slug}
+	u.Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: "shared-c"}
+	delete(m.assignments, "gw1")
+	m.assignments["shared-c"] = []platformstate.GatewayAssignment{{GatewayID: "shared-c", UID: u.UID, Slug: *u.Slug, Epoch: 9, State: "serving", Source: "migrate-user", CreatedAt: 41}}
+	m.roots["shared-c"] = &platformstate.GatewayRoot{GatewayID: "shared-c", GatewayClass: "shared"}
+	u.ActivationLease = platformstate.UserActivationLease{"leaseId": "lease", "targetGatewayId": "gw1", "generation": 3, "sourceGatewayId": "shared-c", "sourceAssignmentEpoch": 9, "builderSlug": "alice", "status": "activating", "activationOperationId": "builder-activate-gw1-g3"}
+	move := func(id, from, to string, start, epoch int64) platformstate.OperationRecord {
+		input := map[string]any{"uid": u.UID, "userSlug": *u.Slug, "fromGatewayId": from, "toGatewayId": to, "source": builderLeaseSource}
+		handoff := map[string]any{"uid": u.UID, "slug": *u.Slug, "migrationId": fmt.Sprintf("mig-%s:scheduler:1:claim:%d", id, start), "fromGatewayId": from, "toGatewayId": to, "forwardRecovery": map[string]any{"phase": "source-flushed", "sourceEpoch": epoch}}
+		return platformstate.OperationRecord{ID: id, Kind: "migrate-user", InputUID: &u.UID, GatewayID: &to, Status: "succeeded", Input: input, StartedAt: &start, CutoverCommittedAt: new(start + 1), CompletedAt: new(start + 2), SchedulerHandoff: handoff, SchedulerHandoffReleased: new(!legacy), Output: map[string]any{}}
+	}
+	a := move("builder-activate-gw1-g2", "shared-x", "gw1", 10, 5)
+	delete(a.SchedulerHandoff, "forwardRecovery")
+	a.SchedulerHandoff["builderAcknowledgment"] = map[string]any{"migrationId": "mig-" + a.ID, "uid": u.UID, "slug": *u.Slug, "targetPodUid": b.PodName, "sourceGatewayId": "shared-x", "gatewayId": "gw1", "sourceEpoch": 5, "claimStartedAt": 10, "transferAttemptId": "attempt", "systemConfigCommit": strings.Repeat("a", 40)}
+	r := move("builder-return-gw1-g2", "gw1", "shared-a", 20, 6)
+	r.Output["nativeSourcePark"] = map[string]any{"parked": "suspended"}
+	if legacy {
+		u.Home.HomeDisk = map[string]any{"id": "789", "source": "disk"}
+		u.Fences.PendingNativeSchedulerRetirement = map[string]any{"uid": u.UID, "slug": *u.Slug, "sourceGatewayId": "gw1", "sharedGatewayId": "shared-a", "returnOperationId": r.ID, "migrationId": r.SchedulerHandoff["migrationId"], "cutoverCommittedAt": 21, "completedAt": 21, "instanceId": "123", "zone": "z", "instanceName": "vm", "homeDiskId": "789", "homeDiskSource": "disk"}
+	} else {
+		a.Output["sharedMoveVersion"], a.Output["targetPodUid"] = "1", b.PodName
+		r.Output["sharedMoveVersion"], r.Output["sourcePodUid"] = "1", b.PodName
+	}
+	rebuild := move("rebuild", "shared-a", "shared-b", 30, 7)
+	rebuild.Input["durableRebuild"], rebuild.Input["plannedSharedRestore"], rebuild.Input["expectedSourceEpoch"] = true, map[string]any{"targetPodUid": "target"}, 7
+	delete(rebuild.SchedulerHandoff, "forwardRecovery")
+	next := move("builder-activate-gw1-g3", "shared-c", "gw1", 50, 9)
+	next.Status, next.StartedAt, next.CompletedAt, next.CutoverCommittedAt, next.SchedulerHandoff = "pending", nil, nil, nil, nil
+	s.ops = []platformstate.OperationRecord{a, r, rebuild, move("move", "shared-b", "shared-c", 40, 8), next}
+	return s, b
+}
+
+func TestCompletedBuilderTarget(t *testing.T) {
+	const prior = "mig-builder-activate-gw1-g2"
+	const returned = "mig-builder-return-gw1-g2"
+	check := func(t *testing.T, s *retirementStore, b middleware.BoundTenant, terminal string, want bool) {
+		t.Helper()
+		body := fmt.Sprintf(`{"nativeBoot":true,"completedTargetMigrationId":%q}`, terminal)
+		id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
+		if id["bootMode"] != "prelaunch" || want && id["retiredTargetMigrationId"] != terminal || !want && id["retiredTargetMigrationId"] != nil {
+			t.Fatalf("unexpected identity %v", id)
+		}
+	}
+	for _, legacy := range []bool{false, true} {
+		s, b := retainedFixture(legacy)
+		check(t, s, b, prior, true)
+		check(t, s, b, returned, true)
+		check(t, s, b, "mig-builder-activate-gw1-g3", false)
+		check(t, s, b, "mig-builder-activate-gw1-g1", false)
+		check(t, s, b, "mig-builder-return-gw1-g1", false)
+		check(t, s, b, "mig-builder-return-gw1-g3", false)
+		check(t, s, b, "mig-builder-return-other-g2", false)
+		s.users["u1"].ActivationLease = nil
+		s.ops[4] = platformstate.OperationRecord{ID: "prewarm", InputUID: &b.OwnerUID, GatewayID: &b.GatewayID, Kind: "prewarm-gateway", Status: "running", Input: map[string]any{"uid": b.OwnerUID, "generation": 3}, Output: map[string]any{"prewarmState": "booting", "release": 1, "sourceGatewayId": "shared-c", "sourceAssignmentEpoch": 9, "previousInstanceId": "123"}}
+		check(t, s, b, prior, true)
+		check(t, s, b, returned, true)
+		s.ops[4].Output["previousInstanceId"] = "other"
+		check(t, s, b, prior, false)
+		check(t, s, b, returned, false)
+	}
+	for name, change := range map[string]func(*retirementStore){
+		"return id in activation ack": func(s *retirementStore) {
+			asObject(s.ops[0].SchedulerHandoff["builderAcknowledgment"])["migrationId"] = returned
+		},
+		"different return operation": func(s *retirementStore) { s.ops[1].ID = "builder-return-gw1-g1" },
+		"mismatched home":            func(s *retirementStore) { s.users["u1"].Home.HomeDisk["id"] = "999" },
+		"activation owner": func(s *retirementStore) {
+			asObject(s.ops[0].SchedulerHandoff["builderAcknowledgment"])["uid"] = "other"
+		},
+		"activation pod": func(s *retirementStore) {
+			asObject(s.ops[0].SchedulerHandoff["builderAcknowledgment"])["targetPodUid"] = "other"
+		},
+		"uncommitted return": func(s *retirementStore) { s.ops[1].CutoverCommittedAt = nil },
+		"superseded return":  func(s *retirementStore) { s.ops[1].SupersededBy = map[string]any{"id": "other"} },
+		"missing park":       func(s *retirementStore) { s.ops[1].Output = nil },
+		"wrong return fence": func(s *retirementStore) {
+			s.users["u1"].Fences.PendingNativeSchedulerRetirement["returnOperationId"] = "other"
+		},
+		"ambiguous release":   func(s *retirementStore) { s.ops[1].SchedulerHandoffReleased = new(true) },
+		"wrong restore epoch": func(s *retirementStore) { s.ops[2].Input["expectedSourceEpoch"] = 8 },
+		"shared gap":          func(s *retirementStore) { s.ops = s.ops[:3] },
+		"shared fork":         func(s *retirementStore) { s.ops = append(s.ops, s.ops[3]) },
+		"active move":         func(s *retirementStore) { s.ops[4].Status = "running" },
+		"stale serving epoch": func(s *retirementStore) {
+			s.users["u1"].ActivationLease["sourceAssignmentEpoch"] = 10
+			s.assignments["shared-c"][0].Epoch = 10
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, b := retainedFixture(true)
+			change(s)
+			check(t, s, b, prior, false)
+			check(t, s, b, returned, false)
+		})
+	}
+	s, b := retainedFixture(false)
+	s.ops[1].Output["sourcePodUid"] = "another"
+	check(t, s, b, prior, false)
+	check(t, s, b, returned, false)
+}
+
+func TestCompletedBuilderTargetAfterPlannedSharedRestore(t *testing.T) {
+	const prior = "mig-builder-activate-gw1-g2"
+	const returned = "mig-builder-return-gw1-g2"
+	check := func(t *testing.T, s *retirementStore, b middleware.BoundTenant, terminal string, want bool) {
+		t.Helper()
+		body := fmt.Sprintf(`{"nativeBoot":true,"completedTargetMigrationId":%q}`, terminal)
+		id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
+		if id["bootMode"] != "prelaunch" || want && id["retiredTargetMigrationId"] != terminal || !want && id["retiredTargetMigrationId"] != nil {
+			t.Fatalf("unexpected identity %v", id)
+		}
+	}
+	fixture := func(legacy bool) (*retirementStore, middleware.BoundTenant) {
+		s, b := retainedFixture(legacy)
+		u := s.users["u1"]
+		rebuild := s.ops[2]
+		rebuild.CutoverCommittedAt = new(int64(35))
+		rebuild.CompletedAt = new(int64(36))
+		rebuild.RestoreAttempt = map[string]any{
+			"operationId":        rebuild.ID,
+			"uid":                u.UID,
+			"slug":               *u.Slug,
+			"gatewayId":          "shared-b",
+			"fromGatewayId":      "shared-a",
+			"assignmentEpoch":    8,
+			"phase":              "acknowledged",
+			"dispatchedAt":       31,
+			"acknowledgedAt":     35,
+			"freshRuntimeStores": true,
+		}
+		next := s.ops[4]
+		next.Input["fromGatewayId"] = "shared-b"
+		s.ops = []platformstate.OperationRecord{s.ops[0], s.ops[1], rebuild, next}
+		u.Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: "shared-b"}
+		delete(s.assignments, "shared-c")
+		s.assignments["shared-b"] = []platformstate.GatewayAssignment{{GatewayID: "shared-b", UID: u.UID, Slug: *u.Slug, Epoch: 8, State: "serving", Source: "migrate-user", CreatedAt: 31, UpdatedAt: 35}}
+		s.roots["shared-b"] = &platformstate.GatewayRoot{GatewayID: "shared-b", GatewayClass: "shared"}
+		u.ActivationLease["sourceGatewayId"] = "shared-b"
+		u.ActivationLease["sourceAssignmentEpoch"] = 8
+		return s, b
+	}
+	for _, legacy := range []bool{false, true} {
+		s, b := fixture(legacy)
+		check(t, s, b, prior, true)
+		check(t, s, b, returned, true)
+	}
+	for name, change := range map[string]func(*retirementStore){
+		"missing restoreAttempt":    func(s *retirementStore) { s.ops[2].RestoreAttempt = nil },
+		"unacknowledged restore":    func(s *retirementStore) { s.ops[2].RestoreAttempt["phase"] = "dispatched" },
+		"mismatched dispatchedAt":   func(s *retirementStore) { s.ops[2].RestoreAttempt["dispatchedAt"] = 32 },
+		"mismatched acknowledgedAt": func(s *retirementStore) { s.ops[2].RestoreAttempt["acknowledgedAt"] = 34 },
+		"dispatched after cutover": func(s *retirementStore) {
+			s.ops[2].RestoreAttempt["dispatchedAt"] = 36
+			s.assignments["shared-b"][0].CreatedAt = 36
+		},
+		"mismatched restore operation": func(s *retirementStore) { s.ops[2].RestoreAttempt["operationId"] = "other" },
+		"mismatched restore gateway":   func(s *retirementStore) { s.ops[2].RestoreAttempt["gatewayId"] = "shared-c" },
+		"mismatched restore epoch":     func(s *retirementStore) { s.ops[2].RestoreAttempt["assignmentEpoch"] = 9 },
+		"mismatched restore uid":       func(s *retirementStore) { s.ops[2].RestoreAttempt["uid"] = "other" },
+		"mismatched restore slug":      func(s *retirementStore) { s.ops[2].RestoreAttempt["slug"] = "bob" },
+		"freshRuntimeStores false":     func(s *retirementStore) { s.ops[2].RestoreAttempt["freshRuntimeStores"] = false },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, b := fixture(true)
+			change(s)
+			check(t, s, b, prior, false)
+			check(t, s, b, returned, false)
+		})
+	}
+}
+
+func TestCompletedBuilderTargetDuringProvisioningLease(t *testing.T) {
+	const prior = "mig-builder-activate-gw1-g2"
+	const returned = "mig-builder-return-gw1-g2"
+	check := func(t *testing.T, s *retirementStore, b middleware.BoundTenant, terminal string, want bool) {
+		t.Helper()
+		body := fmt.Sprintf(`{"nativeBoot":true,"completedTargetMigrationId":%q}`, terminal)
+		id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
+		if id["bootMode"] != "prelaunch" || want && id["retiredTargetMigrationId"] != terminal || !want && id["retiredTargetMigrationId"] != nil {
+			t.Fatalf("unexpected identity %v", id)
+		}
+	}
+	fixture := func(legacy bool) (*retirementStore, middleware.BoundTenant) {
+		s, b := retainedFixture(legacy)
+		s.ops = s.ops[:4]
+		s.users["u1"].ActivationLease = platformstate.UserActivationLease{
+			"leaseId":               "lease",
+			"targetGatewayId":       "gw1",
+			"generation":            3,
+			"sourceGatewayId":       "shared-c",
+			"sourceAssignmentEpoch": 9,
+			"builderSlug":           "alice",
+			"status":                "provisioning",
+		}
+		return s, b
+	}
+	for _, legacy := range []bool{false, true} {
+		s, b := fixture(legacy)
+		check(t, s, b, prior, true)
+		check(t, s, b, returned, true)
+	}
+	for name, change := range map[string]func(*retirementStore){
+		"activating without pending op": func(s *retirementStore) {
+			s.users["u1"].ActivationLease["status"] = "activating"
+			s.users["u1"].ActivationLease["activationOperationId"] = "builder-activate-gw1-g3"
+		},
+		"activatingAt set": func(s *retirementStore) {
+			s.users["u1"].ActivationLease["activatingAt"] = 50
+			s.users["u1"].ActivationLease["activationOperationId"] = "builder-activate-gw1-g3"
+		},
+		"activationOperationId set": func(s *retirementStore) {
+			s.users["u1"].ActivationLease["activationOperationId"] = "builder-activate-gw1-g3"
+		},
+		"nil builderSlug allowed": func(s *retirementStore) {
+			delete(s.users["u1"].ActivationLease, "builderSlug")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, b := fixture(true)
+			change(s)
+			want := name == "nil builderSlug allowed"
+			check(t, s, b, prior, want)
+			check(t, s, b, returned, want)
+		})
+	}
+}
+
+func TestRolledBackBuilderTarget(t *testing.T) {
+	const prior = "mig-builder-activate-gw1-g2"
+	check := func(t *testing.T, s *retirementStore, b middleware.BoundTenant, field, terminal string, want bool) {
+		t.Helper()
+		body := fmt.Sprintf(`{"nativeBoot":true,%q:%q}`, field, terminal)
+		id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
+		if id["bootMode"] != "prelaunch" || want && id["retiredTargetMigrationId"] != terminal || !want && id["retiredTargetMigrationId"] != nil {
+			t.Fatalf("unexpected identity for %s=%s: %v", field, terminal, id)
+		}
+	}
+	fixture := func(withSharedMoves bool) (*retirementStore, middleware.BoundTenant) {
+		s, b := retainedFixture(false)
+		u := s.users["u1"]
+		actStart, actDone := int64(10), int64(25)
+		act := platformstate.OperationRecord{
+			ID:                       "builder-activate-gw1-g2",
+			Kind:                     "migrate-user",
+			InputUID:                 &u.UID,
+			GatewayID:                new("gw1"),
+			Status:                   "failed",
+			RolledBack:               new(true),
+			StartedAt:                &actStart,
+			CompletedAt:              &actDone,
+			SchedulerHandoffReleased: new(true),
+			Input:                    map[string]any{"uid": u.UID, "userSlug": *u.Slug, "fromGatewayId": "shared-a", "toGatewayId": "gw1", "source": builderLeaseSource},
+			Steps:                    []any{map[string]any{"name": "rollback:unmount-target", "status": "done"}},
+			Output:                   map[string]any{"sharedMoveVersion": "1", "targetPodUid": b.PodName},
+		}
+		if !withSharedMoves {
+			u.Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: "shared-a"}
+			delete(s.assignments, "shared-c")
+			s.assignments["shared-a"] = []platformstate.GatewayAssignment{{GatewayID: "shared-a", UID: u.UID, Slug: *u.Slug, Epoch: 7, State: "serving", Source: "provisioning", CreatedAt: 5}}
+			s.roots["shared-a"] = &platformstate.GatewayRoot{GatewayID: "shared-a", GatewayClass: "shared"}
+			u.ActivationLease["sourceGatewayId"] = "shared-a"
+			u.ActivationLease["sourceAssignmentEpoch"] = 7
+			next := s.ops[4]
+			next.Input["fromGatewayId"] = "shared-a"
+			s.ops = []platformstate.OperationRecord{act, next}
+			return s, b
+		}
+		// Keep rebuild (shared-a -> shared-b, epoch 7 -> 8, start 30) and move (shared-b -> shared-c, epoch 8 -> 9, start 40) + pending g3.
+		s.ops[2].Input["expectedSourceEpoch"] = 7
+		s.ops[3].SchedulerHandoff["forwardRecovery"] = map[string]any{"phase": "source-flushed", "sourceEpoch": 8}
+		s.ops = []platformstate.OperationRecord{act, s.ops[2], s.ops[3], s.ops[4]}
+		return s, b
+	}
+	for _, withMoves := range []bool{false, true} {
+		s, b := fixture(withMoves)
+		check(t, s, b, "rolledBackTargetMigrationId", prior, true)
+		check(t, s, b, "completedTargetMigrationId", prior, false)
+		check(t, s, b, "rolledBackTargetMigrationId", "mig-builder-return-gw1-g2", false)
+		check(t, s, b, "rolledBackTargetMigrationId", "mig-builder-activate-gw1-g3", false)
+	}
+	for name, change := range map[string]func(*retirementStore){
+		"missing rollback unmount step": func(s *retirementStore) { s.ops[0].Steps = nil },
+		"rolledBack false":              func(s *retirementStore) { s.ops[0].RolledBack = new(false) },
+		"cutover committed":             func(s *retirementStore) { s.ops[0].CutoverCommittedAt = new(int64(20)) },
+		"handoff not released":          func(s *retirementStore) { s.ops[0].SchedulerHandoffReleased = new(false) },
+		"target pod mismatch":           func(s *retirementStore) { s.ops[0].Output["targetPodUid"] = "other-pod" },
+		"epoch gap after rollback":      func(s *retirementStore) { s.ops[1].Input["expectedSourceEpoch"] = 6 },
+		"fromGateway mismatch":          func(s *retirementStore) { s.ops[0].Input["fromGatewayId"] = "shared-other" },
+		"move during rollback window":   func(s *retirementStore) { s.ops[1].CutoverCommittedAt = new(int64(15)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, b := fixture(true)
+			change(s)
+			check(t, s, b, "rolledBackTargetMigrationId", prior, false)
+		})
+	}
+}

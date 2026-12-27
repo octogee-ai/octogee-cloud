@@ -52,11 +52,32 @@ func disposableOperationIDs(gateways []map[string]any, users []platformstate.Pla
 	return slices.Sorted(maps.Keys(ids))
 }
 
+func disposableRetirementComplete(target map[string]any, cleanup platformstate.OperationRecord) bool {
+	if cleanup.Status == "succeeded" {
+		return true
+	}
+	if target == nil || target["desiredStatus"] != "retired" || cleanup.Status != "" {
+		return false
+	}
+	hasRT, hasRTFlag := target["hasFleetRegistry"].(bool)
+	if !hasRTFlag || hasRT {
+		return false
+	}
+	if assigned, _ := parseJSONNumberInt64(target["assignedCount"]); assigned > 0 {
+		return false
+	}
+	_, podCount := runtimePodSummary(target["podDiagnostics"])
+	if pods, ok := parseJSONNumberInt64(podCount); ok && pods > 0 {
+		return false
+	}
+	return true
+}
+
 // A retired gateway stays visible while its owner or cleanup receipt needs attention.
 func disposableVisibleRetired(gateways, runtimes []map[string]any, operations []platformstate.OperationRecord) map[string]bool {
-	done := map[string]bool{}
+	opsByID := make(map[string]platformstate.OperationRecord, len(operations))
 	for i := range operations {
-		done[operations[i].ID] = operations[i].Status == "succeeded"
+		opsByID[operations[i].ID] = operations[i]
 	}
 	visible := map[string]bool{}
 	for _, r := range runtimes {
@@ -71,7 +92,11 @@ func disposableVisibleRetired(gateways, runtimes []map[string]any, operations []
 		}
 		id := asString(g["gatewayId"])
 		runtime := toMapViaJSON(g["disposableRuntime"])
-		if runtime != nil && !done[disposableRetirementID(g, asString(runtime["ownerUid"]), id, runtime["generation"])] {
+		if runtime == nil {
+			continue
+		}
+		cleanupID := disposableRetirementID(g, asString(runtime["ownerUid"]), id, runtime["generation"])
+		if !disposableRetirementComplete(g, opsByID[cleanupID]) {
 			visible[id] = true
 		}
 	}
@@ -152,7 +177,7 @@ func disposableRuntimeView(u *platformstate.PlatformUserRecord, current string, 
 	case "requested", "provisioning", "activating", "active", "returning":
 	case "parked", "failed":
 		retained := status == "parked" && !failed && target["desiredStatus"] == "paused"
-		if target == nil || cleanup.Status == "succeeded" || retained {
+		if target == nil || disposableRetirementComplete(target, cleanup) || retained {
 			return nil
 		}
 	default:

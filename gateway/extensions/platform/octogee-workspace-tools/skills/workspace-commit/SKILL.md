@@ -16,6 +16,21 @@ not saved by Shared runtimes. Changes since the last successful save remain
 local, and a failed push leaves them unsaved remotely. The shutdown flush has a
 deadline and cannot guarantee that an outstanding save finishes before exit.
 
+## Finishing onboarding
+
+After following the first-run instructions and saving the choices your user
+actually made, the workspace coach can retire the original `BOOTSTRAP.md`
+and save the setup in one call.
+
+```
+workspace_commit({ "message": "finished onboarding", "complete_onboarding": true })
+```
+
+Leave the file intact for this call. The platform checks that it still matches
+the original template. Only confirm completion when both `pushed` and
+`onboarding_complete` are true. Preserve customized instructions. Continue
+helping with the user's request while setup is pending.
+
 ## How
 
 ```
@@ -26,6 +41,9 @@ workspace_commit({ "message": "optional summary of what changed" })
   descriptive ("added the contact page", "finished onboarding setup").
 - The workspace is taken from **your own identity** — you can only commit your own
   workspace; there's no slug to pass.
+
+- **`delete_paths`** — optional. Deletes the files or folders you name and saves
+  that together with your other changes. See "Deleting files".
 
 It returns:
 
@@ -43,6 +61,27 @@ It returns:
   of being committed. Text is versioned in git; binaries are stored unversioned
   but backed up, and still show up in the Files view. You don't have to sort them
   yourself — just write the file where it belongs and commit.
+
+## Deleting files
+
+```
+workspace_commit({ "message": "remove the old notes", "delete_paths": ["notes/old.md", "drafts"] })
+```
+
+Give exact paths relative to your workspace; patterns such as `*.md` do not work.
+Only content from the last save can be deleted, so the delete can be undone from
+history. Save new or edited files first, then delete them. If any path is
+refused, nothing is deleted or saved, and the error names the path.
+
+`deleted` lists each path with its number of files. Tell the user what you deleted.
+
+Images and other binary files work differently in the two places. In a project,
+they are deleted with their folder. In the main workspace, saving moves them to
+storage (`diverted_blobs`) and out of the folder, and a delete leaves those
+stored copies. If that matters to the user, say so.
+
+`BOOTSTRAP.md`, `projects/` and `.files/` cannot be deleted this way. To delete
+files of a project, use the project's own commit tool.
 
 ## When to use it
 

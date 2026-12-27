@@ -4,12 +4,10 @@ import * as path from "path";
 import { TEMPLATES_DIR } from "./config.js";
 import { applyTemplatePlaceholders } from "./helpers.js";
 
-// The platform owns exactly AGENTS.md + TOOLS.md; SOUL.md/USER.md/MEMORY.md are
-// the user's, BOOTSTRAP.md is transient. These two carry no per-user
-// personalization placeholders (unlike SOUL.md/USER.md's {{ownerName}}) — the
-// property that makes them safe for context-file-convergence.ts to re-assert
-// unconditionally on every plan.
-export const PLATFORM_CONVERGED_CONTEXT_FILES = new Set(["AGENTS.md", "TOOLS.md"]);
+// The platform converges AGENTS.md (TOOLS.md is retired and folded in); SOUL.md,
+// USER.md, and MEMORY.md are user-owned, and BOOTSTRAP.md is transient.
+export const PLATFORM_CONVERGED_CONTEXT_FILES = new Set(["AGENTS.md"]);
+export const RETIRED_PLATFORM_CONTEXT_FILES = new Set(["TOOLS.md"]);
 export const USER_OWNED_CONTEXT_FILES = new Set(["SOUL.md", "USER.md", "MEMORY.md"]);
 
 function templatesRoot(): string {
@@ -56,7 +54,13 @@ function removeLegacyContextIgnores(customerDir: string): boolean {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) return false;
     const original = fs.readFileSync(fd, "utf-8");
-    const filtered = original.split(/\r?\n/).filter((line) => !PLATFORM_CONVERGED_CONTEXT_FILES.has(line.trim())).join("\n");
+    const filtered = original
+      .split(/\r?\n/)
+      .filter((line) => {
+        const trimmed = line.trim();
+        return !PLATFORM_CONVERGED_CONTEXT_FILES.has(trimmed) && !RETIRED_PLATFORM_CONTEXT_FILES.has(trimmed);
+      })
+      .join("\n");
     if (filtered === original) return false;
     const staging = fs.mkdtempSync(path.join(customerDir, ".octogee-ignore-"));
     try {

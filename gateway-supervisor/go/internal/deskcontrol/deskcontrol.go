@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 )
 
 const (
@@ -71,12 +73,11 @@ func parseAnswer(text string) map[string]any {
 			return m
 		}
 	}
-	snippet := text
-	if len(snippet) > 200 {
-		snippet = snippet[:200]
-	}
+	snippet := jstext.Truncate(text, 200)
 	return map[string]any{"error": snippet}
 }
+
+var defaultHTTPClient = &http.Client{Timeout: requestTimeout}
 
 func RunDeskCLI(ctx context.Context, name string, args []string, opts Options) int {
 	lookup := opts.LookupEnv
@@ -97,7 +98,7 @@ func RunDeskCLI(ctx context.Context, name string, args []string, opts Options) i
 	}
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{}
+		httpClient = defaultHTTPClient
 	}
 
 	var cmd DeskCommand

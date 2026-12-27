@@ -74,16 +74,17 @@ type TerminalTarget struct {
 }
 
 type GateState struct {
-	Version           int             `json:"version"`
-	PodUID            string          `json:"podUid"`
-	Role              string          `json:"role"`
-	Mode              string          `json:"mode"`
-	Phase             string          `json:"phase"`
-	MigrationID       string          `json:"migrationId,omitempty"`
-	Slug              string          `json:"slug,omitempty"`
-	TargetPodUID      string          `json:"targetPodUid,omitempty"`
-	CompletionStarted *bool           `json:"completionStarted,omitempty"`
-	TerminalTarget    *TerminalTarget `json:"terminalTarget,omitempty"`
+	Version            int             `json:"version"`
+	PodUID             string          `json:"podUid"`
+	Role               string          `json:"role"`
+	Mode               string          `json:"mode"`
+	Phase              string          `json:"phase"`
+	PrelaunchPreparing bool            `json:"prelaunchPreparing,omitempty"`
+	MigrationID        string          `json:"migrationId,omitempty"`
+	Slug               string          `json:"slug,omitempty"`
+	TargetPodUID       string          `json:"targetPodUid,omitempty"`
+	CompletionStarted  *bool           `json:"completionStarted,omitempty"`
+	TerminalTarget     *TerminalTarget `json:"terminalTarget,omitempty"`
 }
 
 type MigrationRequest struct {
@@ -246,6 +247,18 @@ func ParseGateState(raw []byte) (GateState, error) {
 		return GateState{}, err
 	}
 
+	prelaunchPreparing := false
+	if rawPrep, exists := m["prelaunchPreparing"]; exists {
+		b, ok := rawPrep.(bool)
+		if !ok {
+			return GateState{}, errors.New("surge OpenClaw process gate has invalid prelaunch preparing state")
+		}
+		if b && (role != "normal" || mode != "held" || phase != "held") {
+			return GateState{}, errors.New("only a normal held surge OpenClaw process gate can be preparing prelaunch")
+		}
+		prelaunchPreparing = b
+	}
+
 	var migrationID, slug, targetPodUID string
 	var hasMig, hasSlug, hasTPod bool
 	if v, exists := m["migrationId"]; exists {
@@ -281,16 +294,17 @@ func ParseGateState(raw []byte) (GateState, error) {
 	}
 
 	return GateState{
-		Version:           1,
-		PodUID:            podUID,
-		Role:              role,
-		Mode:              mode,
-		Phase:             phase,
-		MigrationID:       migrationID,
-		Slug:              slug,
-		TargetPodUID:      targetPodUID,
-		CompletionStarted: completionStarted,
-		TerminalTarget:    terminal,
+		Version:            1,
+		PodUID:             podUID,
+		Role:               role,
+		Mode:               mode,
+		Phase:              phase,
+		PrelaunchPreparing: prelaunchPreparing,
+		MigrationID:        migrationID,
+		Slug:               slug,
+		TargetPodUID:       targetPodUID,
+		CompletionStarted:  completionStarted,
+		TerminalTarget:     terminal,
 	}, nil
 }
 

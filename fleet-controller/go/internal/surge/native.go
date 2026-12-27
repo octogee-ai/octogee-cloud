@@ -26,6 +26,10 @@ func (c *SurgeRuntimeClient) NativeFlush(ctx context.Context, src MoveEndpoint, 
 	if err := check(ctx); err != nil {
 		return err
 	}
+	return c.NativeSourceReady(ctx, src)
+}
+
+func (c *SurgeRuntimeClient) NativeSourceReady(ctx context.Context, src MoveEndpoint) error {
 	var out map[string]any
 	status, err := c.signedPost(ctx, src.Pod, src.GatewayID, "/source-activation-ready/"+src.GatewayID, "source-activation-ready/"+src.MigrationID, map[string]any{"slug": src.Slug, "migrationId": src.MigrationID}, &out)
 	if err != nil {
@@ -91,5 +95,5 @@ func (c *SurgeRuntimeClient) NativeStage(ctx context.Context, src, dst MoveEndpo
 	if err != nil || !slices.Equal(scope, next) {
 		return nil, errors.New("native scheduler stage scope changed")
 	}
-	return map[string]any{"operationId": scheduler, "agentIds": scope, "retainedJobIds": s.RetainedJobIDs}, nil
+	return map[string]any{"operationId": scheduler, "agentIds": scope, "retainedJobIds": s.RetainedJobIDs, "snapshot": rsp["snapshot"]}, nil
 }

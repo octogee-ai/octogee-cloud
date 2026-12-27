@@ -3,6 +3,7 @@ package brokers
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"regexp"
 	"slices"
@@ -69,7 +70,7 @@ func unheldRuntime(ctx context.Context, store ByokBrokerStore, b middleware.Boun
 
 func configuredFor(ctx context.Context, store ByokBrokerStore, b middleware.BoundTenant, u *platformstate.PlatformUserRecord) bool {
 	g, err := store.GetGatewayRoot(ctx, b.GatewayID)
-	return err == nil && g != nil && g.DesiredStatus == "running" && g.RetireAfter == nil && g.RetirementClaim == nil && g.OwnerUID != nil && *g.OwnerUID == u.UID && u.Slug != nil && b.PodName != "" && middleware.ConfiguredBootstrapAllowed(g, b.GatewayID, b.PodName, *u.Slug)
+	return err == nil && u.Slug != nil && middleware.ConfiguredCredentialBootstrapAllowed(g, b.GatewayID, b.PodName, *u.Slug, u.UID)
 }
 func migratingTo(ctx context.Context, store ByokBrokerStore, uid, id, field string) bool {
 	ops, err := store.ListOperationsForUID(ctx, uid, "migrate-user", []string{"running"})
@@ -82,6 +83,34 @@ func migratingTo(ctx context.Context, store ByokBrokerStore, uid, id, field stri
 		}
 	}
 	return false
+}
+
+func sharedAssignmentCheck(ctx context.Context, store any, bound middleware.BoundTenant, u *platformstate.PlatformUserRecord) (bool, error) {
+	if u == nil {
+		return false, nil
+	}
+	if bound.OwnerUID != "" {
+		return true, nil
+	}
+	reader, ok := store.(interface {
+		GetAssignment(context.Context, string, string) (*platformstate.GatewayAssignment, error)
+	})
+	if !ok || reader == nil {
+		return false, nil
+	}
+	a, err := reader.GetAssignment(ctx, bound.GatewayID, u.UID)
+	if err != nil {
+		return false, err
+	}
+	if a == nil {
+		return false, nil
+	}
+	return a.State == "serving", nil
+}
+
+func sharedAssignmentAllowsBroker(ctx context.Context, store any, bound middleware.BoundTenant, u *platformstate.PlatformUserRecord) bool {
+	ok, err := sharedAssignmentCheck(ctx, store, bound, u)
+	return err == nil && ok
 }
 
 // A running inbound transfer or a specifically configured bootstrap pod can
@@ -101,7 +130,16 @@ func credentialOwner(ctx context.Context, store ByokBrokerStore, b middleware.Bo
 	if err != nil || !userAllowsInteractive(u) || b.OwnerUID != "" && b.OwnerUID != u.UID {
 		return nil, false
 	}
-	if assigned || migratingTo(ctx, store, u.UID, b.GatewayID, "toGatewayId") || configuredFor(ctx, store, b, u) {
+	if assigned {
+		if sharedAssignmentAllowsBroker(ctx, store, b, u) {
+			return u, false
+		}
+		if allowOutbound && migratingTo(ctx, store, u.UID, b.GatewayID, "fromGatewayId") {
+			return u, true
+		}
+		return nil, false
+	}
+	if migratingTo(ctx, store, u.UID, b.GatewayID, "toGatewayId") || configuredFor(ctx, store, b, u) {
 		return u, false
 	}
 	if allowOutbound && migratingTo(ctx, store, u.UID, b.GatewayID, "fromGatewayId") {
@@ -191,6 +229,26 @@ func skipRotation(provider, existing string, incoming map[string]any) bool {
 	return oldExp > newExp || oldExp == newExp && stored["access"] == incoming["access"] && stored["refresh"] == incoming["refresh"] && a["nonce"] == b["nonce"]
 }
 
+func expiredClaudeSsoCredential(raw string, nowMs int64) bool {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "{") {
+		return false
+	}
+	var parsed struct {
+		ClaudeAiOauth struct {
+			ExpiresAt *float64 `json:"expiresAt"`
+		} `json:"claudeAiOauth"`
+	}
+	if json.Unmarshal([]byte(trimmed), &parsed) != nil || parsed.ClaudeAiOauth.ExpiresAt == nil {
+		return false
+	}
+	exp := *parsed.ClaudeAiOauth.ExpiresAt
+	if math.IsNaN(exp) || math.IsInf(exp, 0) || exp <= 0 {
+		return false
+	}
+	return int64(math.Floor(exp)) <= nowMs
+}
+
 func (d ByokBrokerDeps) credentialRoute(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	body, err := server.ReadJSONMap(r)
@@ -236,6 +294,11 @@ func (d ByokBrokerDeps) credentialRoute(w http.ResponseWriter, r *http.Request) 
 		server.WriteError(w, 403, "forbidden")
 		return
 	}
+	nowFn := d.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	nowMs := nowFn().UnixMilli()
 	var out map[string]any
 	err = d.Store.WithSubscriptionOwner(ctx, u.UID, true, func() error {
 		providers, err := connectedSubscriptions(ctx, d.Store, u.UID)
@@ -256,6 +319,9 @@ func (d ByokBrokerDeps) credentialRoute(w http.ResponseWriter, r *http.Request) 
 				return err
 			}
 			if !rotate {
+				if provider == "anthropic" && expiredClaudeSsoCredential(raw, nowMs) {
+					continue
+				}
 				creds = append(creds, map[string]string{"provider": provider, "secretName": name, "credential": raw})
 				continue
 			}
@@ -268,6 +334,9 @@ func (d ByokBrokerDeps) credentialRoute(w http.ResponseWriter, r *http.Request) 
 				return err
 			}
 			out = map[string]any{"changed": result.Changed, "destroyed": result.Destroyed}
+			return nil
+		}
+		if len(creds) == 0 {
 			return nil
 		}
 		out = map[string]any{"credentials": creds}

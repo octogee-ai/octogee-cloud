@@ -197,3 +197,46 @@ func TestMetricsExporterServesRunnerHeartbeatsFromTheBootProcess(t *testing.T) {
 	h.sigs.emit(syscall.SIGTERM)
 	waitFor(t, "metrics listener to stop", func() bool { code, _ := get("/healthz"); return code == 0 })
 }
+
+func TestAuxiliaryRunnersStartByClass(t *testing.T) {
+	h := newTestHarness(nil)
+	for class, want := range map[GatewayClass][]string{
+		GatewayClassShared:   {"fleet-controller"},
+		GatewayClassIsolated: {"fleet-controller", "isolated-toolchain-hydrator", "byosub-syncback", "system-config-watch"},
+	} {
+		var names []string
+		for _, runner := range auxiliaryRunners(h.deps, class) {
+			names = append(names, runner.Name)
+		}
+		if !reflect.DeepEqual(names, want) {
+			t.Errorf("%s gateway runners = %v, want %v", class, names, want)
+		}
+	}
+}
+
+func TestStartOpenClawRuntimeSharedPollsStartupz(t *testing.T) {
+	h := newTestHarness(map[string]string{"BUILD_SHA": "test-sha"})
+	kids := &sequencedChildren{}
+	h.spawn.spawnBgFn = kids.spawn
+	h.deps.Sleep = func(context.Context, time.Duration) {}
+
+	var fetchURLs []string
+	h.deps.Fetch = func(_ context.Context, url string) (bool, error) {
+		fetchURLs = append(fetchURLs, url)
+		return len(fetchURLs) >= 2, nil
+	}
+
+	sup := NewProcessSupervisor(h.deps)
+	defer sup.Dispose()
+
+	if err := StartOpenClawRuntime(h.deps, sup, GatewayClassShared); err != nil {
+		t.Fatalf("StartOpenClawRuntime() error = %v", err)
+	}
+	wantURLs := []string{
+		"http://127.0.0.1:18789/startupz",
+		"http://127.0.0.1:18789/startupz",
+	}
+	if !reflect.DeepEqual(fetchURLs, wantURLs) {
+		t.Fatalf("fetch URLs = %v, want %v", fetchURLs, wantURLs)
+	}
+}

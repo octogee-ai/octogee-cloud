@@ -2,14 +2,245 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"io"
 	"maps"
+	"net"
+	"net/http"
 	"reflect"
 	"slices"
+	"syscall"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
+
+const (
+	maxPreflightTransientRetries = 2
+	preflightTransientBackoffMs  = int64(15 * time.Second / time.Millisecond)
+)
+
+func isTransientPreflightError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var se *surge.SchedulerError
+	if errors.As(err, &se) {
+		switch se.Status {
+		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		case http.StatusConflict:
+			return se.Code == "durable_config_preflight_transient" || se.Code == "durable_config_preflight_busy"
+		}
+	}
+	return false
+}
+
+func (d *deploymentReconciler) retryAutomaticPreflight(ctx context.Context, op platformstate.OperationRecord, cause error) (bool, error) {
+	retries := number(op.Output["preflightRetries"])
+	if retries >= maxPreflightTransientRetries {
+		return false, nil
+	}
+	now := d.now().UnixMilli()
+	out := maps.Clone(op.Output)
+	out["preflightRetries"] = retries + 1
+	out["lastPreflightError"] = cause.Error()
+	patch := map[string]any{
+		"output":        out,
+		"nextAttemptAt": now + preflightTransientBackoffMs,
+	}
+	if err := d.store.Journal.PatchOperation(ctx, op.ID, patch, opFence(op)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (r *rebuildRun) rebindAutomaticPods(ctx context.Context) error {
+	if !r.automatic || r.d.k8s == nil {
+		return nil
+	}
+	op, err := r.d.store.Journal.GetOperation(ctx, r.id)
+	if err != nil {
+		return err
+	}
+	if op == nil || op.Kind != "migrate-user" || op.Status != "running" || op.StartedAt == nil || *op.StartedAt != r.claim || op.CutoverCommittedAt != nil || op.CancellationRequestedAt != nil || op.Output["sharedRebuildVersion"] != "1" || op.Output["phase"] != r.phase {
+		return nil
+	}
+	r.op = op
+	if !r.compensating && op.RestoreAttempt["freshRuntimeStoreReceipt"] == nil {
+		if err := r.maybeRebindAutomaticPod(ctx, false); err != nil {
+			return err
+		}
+	}
+	if r.op.SourceRuntimeRecovery["sharedSourceExclusionStarted"] == nil && r.op.SourceRuntimeRecovery["sharedSourceExclusionConfirmed"] == nil && r.op.RestoreAttempt == nil {
+		if err := r.maybeRebindAutomaticPod(ctx, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *rebuildRun) maybeRebindAutomaticPod(ctx context.Context, source bool) error {
+	op := r.op
+	plan := nestedMap(op.Input, "plannedSharedRestore")
+	id, pinnedUID, pinnedName, pin := r.to, textField(plan, "targetPodUid"), textField(plan, "targetPodName"), nestedMap(op.Input, "targetRelease")
+	otherUID := r.sourcePodUID
+	if source {
+		id, pinnedUID, pinnedName, pin = r.from, r.sourcePodUID, textField(op.Input, "sourcePodName"), nestedMap(op.Input, "sourceRelease")
+		otherUID = textField(plan, "targetPodUid")
+	}
+	if id == "" || pinnedUID == "" || pinnedName == "" || pin == nil {
+		return nil
+	}
+	rt, err := r.d.store.FleetRegistry.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if rt == nil || value(rt.Runtime) != "cluster" {
+		return nil
+	}
+	pods, _ := rt.Kubernetes["pods"].([]any)
+	if len(pods) != 1 {
+		return nil
+	}
+	observed, _ := pods[0].(map[string]any)
+	obsUID, obsName := textField(observed, "uid"), textField(observed, "name")
+	if obsUID == "" || obsName == "" || obsUID == pinnedUID && obsName == pinnedName {
+		return nil
+	}
+	return r.rebindAutomaticPod(ctx, source, id, obsUID, obsName, otherUID, pin)
+}
+
+func (r *rebuildRun) rebindAutomaticPod(ctx context.Context, source bool, id, obsUID, obsName, otherUID string, pin map[string]any) error {
+	pod, err := r.d.movePod(ctx, id)
+	if err != nil {
+		return err
+	}
+	if pod.UID == "" || pod.Name == "" || pod.UID != obsUID || pod.Name != obsName || pod.UID == otherUID {
+		return errRebuildOwner
+	}
+	var root *platformstate.GatewayRoot
+	var release *platformstate.GatewayRelease
+	if err := r.d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "durable-rebuild.rebind-verify", ReadOnly: true}, func(tx *platformstate.Store) error {
+		var readErr error
+		root, _, release, readErr = adminapi.ReadSharedWriter(ctx, tx, id, pod.UID, pod.Name, pin, source, r.d.now().UnixMilli())
+		return readErr
+	}); err != nil {
+		return err
+	}
+	checkRoot := *root
+	if source {
+		checkRoot.DesiredRelease = *checkRoot.LiveRelease
+	}
+	if _, err := r.d.moveBuild(ctx, checkRoot, pod); err != nil {
+		return err
+	}
+	var rebindOmissions []map[string]any
+	op := r.op
+	if !source && op.SourceRuntimeRecovery["targetPreflight"] != nil {
+		saved := op.SourceRuntimeRecovery
+		scope := map[string]any{"fromGatewayId": r.from, "claimStartedAt": r.claim, "targetPodUid": pod.UID, "targetRelease": op.Input["targetRelease"]}
+		body := map[string]any{"migrationId": r.mig, "gatewayId": r.to, "uid": r.uid, "slug": r.slug, "expectedSystemConfigCommit": saved["expectedSystemConfigCommit"], "targetOpenClawSourceSha": release.Payload["openclawSourceSha"], "plannedShared": scope}
+		report, err := r.d.surge.RebuildPreflight(ctx, pod.PodIP, r.to, body)
+		if err != nil {
+			return err
+		}
+		omissions, ok := adminapi.RebuildOmissions(report["skippedSettings"])
+		if !ok || report["configRevision"] != saved["expectedSystemConfigCommit"] {
+			return rebuildAck("target preflight")
+		}
+		existingPreflight := nestedMap(saved, "targetPreflight")
+		expectedOmissions, valid := adminapi.RebuildOmissions(existingPreflight["skippedSettings"])
+		if !valid || !reflect.DeepEqual(omissions, expectedOmissions) {
+			return errRebuildApproval
+		}
+		again, err := r.d.movePod(ctx, id)
+		if err != nil {
+			return err
+		}
+		if again.UID != pod.UID || again.Name != pod.Name || again.PodIP != pod.PodIP {
+			return errRebuildOwner
+		}
+		rebindOmissions = omissions
+	}
+	if err := r.d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "durable-rebuild.rebind"}, func(tx *platformstate.Store) error {
+		cur, err := tx.Journal.GetOperation(ctx, r.id)
+		if err != nil {
+			return err
+		}
+		if cur == nil || cur.Revision != op.Revision || cur.Status != "running" || cur.StartedAt == nil || *cur.StartedAt != r.claim || cur.CutoverCommittedAt != nil || cur.CancellationRequestedAt != nil || cur.Output["sharedRebuildVersion"] != "1" {
+			return errRebuildOwner
+		}
+		now := r.d.now().UnixMilli()
+		if _, _, _, err := adminapi.ReadSharedWriter(ctx, tx, id, pod.UID, pod.Name, pin, source, now); err != nil {
+			return err
+		}
+		input := maps.Clone(cur.Input)
+		patch := map[string]any{"input": input, "lastProgressAt": now}
+		if source {
+			if cur.SourceRuntimeRecovery["sharedSourceExclusionStarted"] != nil || cur.SourceRuntimeRecovery["sharedSourceExclusionConfirmed"] != nil || cur.RestoreAttempt != nil || pod.UID == textField(nestedMap(cur.Input, "plannedSharedRestore"), "targetPodUid") {
+				return errRebuildOwner
+			}
+			input["sourcePodUid"], input["sourcePodName"] = pod.UID, pod.Name
+		} else {
+			if cur.RestoreAttempt["freshRuntimeStoreReceipt"] != nil || pod.UID == textField(cur.Input, "sourcePodUid") {
+				return errRebuildOwner
+			}
+			nextPlan := map[string]any{"targetPodUid": pod.UID, "targetPodName": pod.Name}
+			input["plannedSharedRestore"] = nextPlan
+			if rebindOmissions != nil {
+				saved := maps.Clone(cur.SourceRuntimeRecovery)
+				saved["targetPreflight"] = map[string]any{"configRevision": saved["expectedSystemConfigCommit"], "targetPodUid": pod.UID, "skippedSettings": rebindOmissions}
+				patch["sourceRuntimeRecovery"] = saved
+			}
+			if cur.RestoreAttempt != nil {
+				u, err := tx.Users.Get(ctx, r.uid)
+				if err != nil {
+					return err
+				}
+				if u == nil || !sameDispatch(cur.RestoreAttempt, u.Fences.RestoreFence) {
+					return errRebuildOwner
+				}
+				attempt := maps.Clone(cur.RestoreAttempt)
+				attempt["plannedSharedRestore"] = nextPlan
+				if err := tx.Users.SetFence(ctx, r.uid, "restoreFence", attempt, u.Fences.RestoreFence); err != nil {
+					return err
+				}
+				patch["restoreAttempt"] = attempt
+			}
+		}
+		return tx.Journal.PatchOperation(ctx, r.id, patch, opFence(*cur))
+	}); err != nil {
+		return err
+	}
+	updated, err := r.d.store.Journal.GetOperation(ctx, r.id)
+	if err != nil {
+		return err
+	}
+	if updated == nil {
+		return errRebuildOwner
+	}
+	r.op = updated
+	if source {
+		r.sourcePodUID = pod.UID
+		r.pod = pod
+	} else {
+		r.targetPod = pod
+	}
+	return nil
+}
 
 func (r *rebuildRun) automaticGuest(ctx context.Context, tx *platformstate.Store, source bool) error {
 	i := r.op.Input
@@ -29,13 +260,24 @@ func (r *rebuildRun) automaticGuest(ctx context.Context, tx *platformstate.Store
 	}
 	return nil
 }
+func isOperatorSharedRebuildOp(op platformstate.OperationRecord) bool {
+	return op.Kind == "migrate-user" && value(op.Origin) == "operator" && value(op.CreatedBy) != "" &&
+		op.Input["source"] == nil && op.Input["builderLease"] == nil && op.Input["returnLease"] == nil &&
+		op.Input["durableRecovery"] == nil && op.Input["sharedRebuildRetryOf"] == nil && op.Input["sharedRebuildRetryAuditId"] == nil
+}
+
 func (r *rebuildRun) loadAutomatic(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord) error {
-	if op == nil || op.Kind != "migrate-user" || op.Status != "running" || op.StartedAt == nil || *op.StartedAt != r.claim || r.claim <= 0 || op.CancellationRequestedAt != nil || value(op.Origin) != "automatic" || op.Output["sharedRebuildVersion"] != "1" || op.Output["phase"] != r.phase || r.epoch < 0 || r.epoch >= 9007199254740991 || r.to == r.from {
+	if op == nil {
+		return errRebuildOwner
+	}
+	operatorShared := isOperatorSharedRebuildOp(*op)
+	if op.Kind != "migrate-user" || op.Status != "running" || op.StartedAt == nil || *op.StartedAt != r.claim || r.claim <= 0 || op.CancellationRequestedAt != nil || (value(op.Origin) != "automatic" && !operatorShared) || op.Output["sharedRebuildVersion"] != "1" || op.Output["phase"] != r.phase || r.epoch < 0 || r.epoch >= 9007199254740991 || r.to == r.from {
 		return errRebuildOwner
 	}
 	i := op.Input
 	plan := nestedMap(i, "plannedSharedRestore")
-	if i["source"] != "continuous-placement-policy" || i["durableRebuild"] != true || i["uid"] != r.uid || i["userSlug"] != r.slug || i["fromGatewayId"] != r.from || i["toGatewayId"] != r.to || number(i["expectedSourceEpoch"]) != int64(r.epoch) || i["sourcePodUid"] != r.sourcePodUID || r.sourcePodUID == "" || plan["targetPodUid"] == r.sourcePodUID || i["sourceInstanceId"] != nil || i["targetInstanceId"] != nil {
+	sourceOK := (value(op.Origin) == "automatic" && i["source"] == "continuous-placement-policy") || operatorShared
+	if !sourceOK || i["durableRebuild"] != true || i["uid"] != r.uid || i["userSlug"] != r.slug || i["fromGatewayId"] != r.from || i["toGatewayId"] != r.to || number(i["expectedSourceEpoch"]) != int64(r.epoch) || i["sourcePodUid"] != r.sourcePodUID || r.sourcePodUID == "" || plan["targetPodUid"] == r.sourcePodUID || i["sourceInstanceId"] != nil || i["targetInstanceId"] != nil {
 		return errRebuildOwner
 	}
 	committed := op.CutoverCommittedAt != nil
@@ -63,7 +305,7 @@ func (r *rebuildRun) loadAutomatic(ctx context.Context, tx *platformstate.Store,
 	if err != nil {
 		return err
 	}
-	if u == nil || value(u.Slug) != r.slug || u.Gateway == nil || u.OpenClaw.Status != "complete" || u.OpenClaw.ManagedBy == "operator" || !adminapi.AccountAllowsInteractiveAccess(u) || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.RuntimeReset != nil {
+	if u == nil || value(u.Slug) != r.slug || u.Gateway == nil || u.OpenClaw.Status != "complete" || (!operatorShared && u.OpenClaw.ManagedBy == "operator") || !adminapi.AccountAllowsInteractiveAccess(u) || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() {
 		return errRebuildOwner
 	}
 	r.u = u
@@ -100,6 +342,29 @@ func (r *rebuildRun) loadAutomatic(ctx context.Context, tx *platformstate.Store,
 		}
 	} else {
 		if r.prior == nil || r.prior.State != "quiescing" || r.prior.Epoch != r.epoch || u.Gateway.GatewayID != r.from || u.Fences.Migration["operationId"] != r.id {
+			return errRebuildOwner
+		}
+		if u.ActivationLease["status"] == "failed" {
+			// Exclusion and compensation can skip the normal writer reads.
+			src, e := tx.Gateways.GetRoot(ctx, r.from)
+			if e != nil {
+				return e
+			}
+			dst, e := tx.Gateways.GetRoot(ctx, r.to)
+			if e != nil {
+				return e
+			}
+			if src == nil || dst == nil {
+				return errRebuildOwner
+			}
+			ok, e := migration.ConfirmedFailedDrain(ctx, tx, *src, *dst, *u, *r.prior, *op)
+			if e != nil {
+				return e
+			}
+			if !ok {
+				return errRebuildOwner
+			}
+		} else if !migration.SharedLeaseAllowsSharedMove(u.ActivationLease, r.from, r.epoch) {
 			return errRebuildOwner
 		}
 		if dispatch == nil {
@@ -186,7 +451,7 @@ func (r *rebuildRun) automaticPreflight(ctx context.Context) error {
 	}
 	omissions, ok := adminapi.RebuildOmissions(report["skippedSettings"])
 	if !ok || report["configRevision"] != saved["expectedSystemConfigCommit"] {
-		return errRebuildAck
+		return rebuildAck("target preflight")
 	}
 	if err = r.automaticTarget(ctx); err != nil {
 		return err
@@ -205,13 +470,30 @@ func (r *rebuildRun) automaticPreflight(ctx context.Context) error {
 	})
 }
 func (r *rebuildRun) automaticExclusion(ctx context.Context) error {
-	var excluded []string
+	replay, err := r.bindLegacyDepartures(ctx)
+	if err != nil {
+		return err
+	}
+	var excluded, checked []string
 	if r.phase == "excluding" {
-		var err error
-		excluded, err = r.excludeShared(ctx)
-		if err != nil {
+		excluded, err = r.excludeShared(ctx, replay)
+	} else {
+		// Check all agents before making exclusion irreversible, then compare
+		// against the exact roster under the journal transaction below.
+		err = r.tx(ctx, func(tx *platformstate.Store) error {
+			agents, err := r.sharedAgents(ctx, tx)
+			if err != nil {
+				return err
+			}
+			checked, err = r.withDeparted(agents)
 			return err
+		})
+		if err == nil {
+			err = r.checkProjectOwners(ctx, checked, false)
 		}
+	}
+	if err != nil {
+		return err
 	}
 	return r.tx(ctx, func(tx *platformstate.Store) error {
 		roster, err := r.sharedAgents(ctx, tx)
@@ -225,6 +507,8 @@ func (r *rebuildRun) automaticExclusion(ctx context.Context) error {
 				return errRebuildOwner
 			}
 			phase, key = "excluded", "sharedSourceExclusionConfirmed"
+		} else if err := r.admitExclusion(ctx, tx, roster, checked); err != nil {
+			return err
 		}
 		saved[key] = map[string]any{"podUid": r.sourcePodUID, "excludedAgentIds": roster}
 		return r.patch(ctx, tx, phase, map[string]any{"sourceRuntimeRecovery": saved})

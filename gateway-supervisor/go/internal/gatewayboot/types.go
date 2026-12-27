@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/publishgatewaytoken"
 )
 
 type GatewayClass string
@@ -45,7 +46,6 @@ const (
 
 var BootEntrypoints = struct {
 	SharedMaintenanceStartup         string
-	HobbyCheckpointGate              string
 	PrestopFlush                     string
 	UserIdentity                     string
 	CleanUserProjectPlaceholders     string
@@ -68,7 +68,6 @@ var BootEntrypoints = struct {
 	SystemConfigWatch                string
 }{
 	SharedMaintenanceStartup:         "/octogee/scripts/entrypoints/shared-maintenance-startup.ts",
-	HobbyCheckpointGate:              "/octogee/scripts/entrypoints/hobby-checkpoint-gate.mjs",
 	PrestopFlush:                     "/octogee/scripts/entrypoints/prestop-flush.ts",
 	UserIdentity:                     "/octogee/scripts/entrypoints/user-identity.ts",
 	CleanUserProjectPlaceholders:     "/octogee/scripts/entrypoints/clean-user-project-placeholders.ts",
@@ -186,6 +185,7 @@ type BootDeps struct {
 	Stderr                     func(message string)
 	Signals                    BootSignals
 	BeginWorkspaceIdentityBoot func(env map[string]string) error
+	PublishGatewayToken        func(ctx context.Context, env map[string]string, log func(string)) int
 	HealthPollInterval         time.Duration
 	HealthFetchTimeout         time.Duration
 	RetryDelay                 time.Duration
@@ -618,12 +618,14 @@ func defaultExecve(file string, args []string, env map[string]string) error {
 	return syscall.Exec(resolved, args, envToSlice(env))
 }
 
+var defaultFetchClient = &http.Client{Timeout: 30 * time.Second}
+
 func defaultFetch(ctx context.Context, rawURL string) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return false, err
 	}
-	resp, err := (&http.Client{}).Do(req)
+	resp, err := defaultFetchClient.Do(req)
 	if err != nil {
 		return false, err
 	}
@@ -646,10 +648,16 @@ func NewDefaultBootDeps() *BootDeps {
 		Stderr:                     func(message string) { _, _ = fmt.Fprint(os.Stderr, message) },
 		Signals:                    NewDefaultBootSignals(),
 		BeginWorkspaceIdentityBoot: identity.BeginWorkspaceIdentityBoot,
-		HealthPollInterval:         DefaultHealthPollInterval,
-		HealthFetchTimeout:         DefaultHealthFetchTimeout,
-		RetryDelay:                 DefaultRetryDelay,
-		SupervisorRestartDelay:     DefaultSupervisorRestartDelay,
-		PrestopFlushTimeout:        DefaultPrestopFlushTimeout,
+		PublishGatewayToken: func(ctx context.Context, env map[string]string, log func(string)) int {
+			return publishgatewaytoken.Publish(ctx, publishgatewaytoken.Options{
+				Getenv: func(k string) string { return env[k] },
+				Log:    log,
+			})
+		},
+		HealthPollInterval:     DefaultHealthPollInterval,
+		HealthFetchTimeout:     DefaultHealthFetchTimeout,
+		RetryDelay:             DefaultRetryDelay,
+		SupervisorRestartDelay: DefaultSupervisorRestartDelay,
+		PrestopFlushTimeout:    DefaultPrestopFlushTimeout,
 	}
 }

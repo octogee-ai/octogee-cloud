@@ -32,6 +32,11 @@ describe("User boot base", () => {
     expect(dockerfile).toContain("pip3 install --break-system-packages --no-cache-dir");
     expect(dockerfile).not.toContain("COPY --from=isolated-toolchain-validation /tmp/isolated-toolchain-validation/node_modules");
     expect(dockerfile).not.toContain("apply-gateway-class-policy.mjs");
+    expect(dockerfile).toContain("ARG OPENCLAW_RUNTIME_MODE=node");
+    expect(dockerfile).toContain("FROM isolated-base-toolchain AS isolated-openclaw-node");
+    expect(dockerfile).toContain("FROM isolated-base-toolchain AS isolated-openclaw-bun-aot");
+    expect(dockerfile).toContain("COPY --link --from=openclaw-runtime /opt/openclaw-aot /opt/openclaw-aot");
+    expect(dockerfile).toContain("FROM isolated-openclaw-${OPENCLAW_RUNTIME_MODE}");
     expect(dockerfile).toMatch(/USER\s+node\s*$/m);
   });
 });

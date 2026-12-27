@@ -8,6 +8,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 func HasDurableSelection(ctx context.Context, tx *platformstate.Store, uid string) (bool, error) {
@@ -65,6 +66,11 @@ func (p prewarmAdmission) enqueue(ctx context.Context, tx *platformstate.Store, 
 	if !ParkedCandidate(root, owner, uid) {
 		return refuse("parked owner, allocation or home custody changed")
 	}
+	// A Shared placement can revert to cowboy while the parked allocation
+	// remains reserved for the paired prewarm created by isolatedPlan.commit.
+	if strings.HasPrefix(root.Allocation.LeaseID, "operator-") {
+		return refuse("Operator allocation requires a paired move")
+	}
 	if p.environment {
 		durable, err := HasDurableSelection(ctx, tx, uid)
 		if err != nil {
@@ -109,14 +115,39 @@ func (p prewarmAdmission) enqueue(ctx context.Context, tx *platformstate.Store, 
 	if err != nil {
 		return nil, err
 	}
+	if rt != nil && rt.VM["status"] == "TERMINATED" {
+		ok, err := FrozenReturn(ctx, tx, root, rt, owner, now)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			prior, err := RolledBackPrewarm(ctx, tx, root, rt, owner, now)
+			if err != nil {
+				return nil, err
+			}
+			ok = prior != nil
+		}
+		if !ok {
+			return refuse("stopped guest lacks return custody")
+		}
+	}
 	if root.LiveRelease != nil && root.DesiredRelease == *root.LiveRelease {
 		live, err := tx.Gateways.GetRelease(ctx, id, *root.LiveRelease)
 		if err != nil {
 			return nil, err
 		}
 		if live != nil && SameGuestImages(live.Payload, target.Payload) && GuestInstalled(*root, rt, target.Payload, now) {
-			reply["status"] = "already-current"
-			return reply, nil
+			var prior *platformstate.OperationRecord
+			if vmhealth.BootRecoveryBlocked(rt) {
+				prior, err = RolledBackPrewarm(ctx, tx, root, rt, owner, now)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if prior == nil {
+				reply["status"] = "already-current"
+				return reply, nil
+			}
 		}
 	}
 	scaler, err := tx.ControllerState.GetSharedPoolScaler(ctx)

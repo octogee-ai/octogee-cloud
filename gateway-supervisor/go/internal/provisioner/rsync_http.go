@@ -26,6 +26,7 @@ type transferRequest struct {
 type rsyncImportSession struct {
 	transferScope
 	attemptID, dir, stage string
+	basisSeeded           bool
 	listener              *transferListener
 	finalClaim            *transferClaim
 	surge                 *configuredSurge
@@ -74,6 +75,8 @@ func (p transferRequest) reply(w http.ResponseWriter, imported bool) {
 }
 
 func (m *MigrationHTTPState) admitAttempt(p transferRequest) int {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
 	prior, found := m.rsyncAttempts[p.transferScope]
 	raw, hasSeq := p.body["transferAttempt"]
 	if p.attemptID == "" && !hasSeq && !found {
@@ -96,6 +99,12 @@ func (m *MigrationHTTPState) admitAttempt(p transferRequest) int {
 	return 0
 }
 
+func (m *MigrationHTTPState) attemptIDFor(scope transferScope) string {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	return m.rsyncAttempts[scope].ID
+}
+
 func (m *MigrationHTTPState) untouchedTarget(ctx context.Context, slug string) bool {
 	if m.Runtime == nil || m.Lifecycle == nil {
 		return false
@@ -107,7 +116,71 @@ func (m *MigrationHTTPState) untouchedTarget(ctx context.Context, slug string) b
 		return false
 	}
 	permit, err := m.ReadImportPermit(ctx, slug)
-	return err == nil && permit == "permitted" && ctx.Err() == nil && m.Runtime.ActiveProvisioning() == 0 && !slices.Contains(m.Runtime.MountedUsers(), slug) && !HasMountedMarker(filepath.Join(m.OpenClawDir, "customers"), slug)
+	return err == nil && permit == "permitted" && ctx.Err() == nil && m.Runtime.ActiveProvisioningFor(slug) == 0 && !slices.Contains(m.Runtime.MountedUsers(), slug) && !HasMountedMarker(filepath.Join(m.OpenClawDir, "customers"), slug)
+}
+
+// A retry of an already-applied or already-mounted final import may resume its
+// own durable publication slot instead of failing untouchedTarget. Cross-user,
+// cross-migration, foreign-pod, and tampered-receipt requests are still refused.
+func (m *MigrationHTTPState) resumableFinalPublication(ctx context.Context, p transferRequest) bool {
+	if p.mode != "final" || m.configuredSurgeRequest(p) || m.finalCandidate == nil || m.Runtime == nil || m.Lifecycle == nil || m.LookupEnv == nil || m.GatewayID == "" || p.migration == "" {
+		return false
+	}
+	if m.Lifecycle.Isolated {
+		if !m.Lifecycle.IsConfiguredUser(p.slug) || m.Runtime.ActiveProvisioning() != 0 {
+			return false
+		}
+	} else {
+		if m.ReadImportPermit == nil {
+			return false
+		}
+		permit, err := m.ReadImportPermit(ctx, p.slug)
+		if err != nil || permit != "permitted" || ctx.Err() != nil || m.Runtime.ActiveProvisioningFor(p.slug) != 0 {
+			return false
+		}
+	}
+	slot, err := publicationFile(m.OpenClawDir, p.slug, "publishing")
+	if err != nil {
+		return false
+	}
+	if info, err := os.Lstat(slot); err != nil || !info.IsDir() {
+		return false
+	}
+	var intent stageReceipt
+	if err := readReceipt(filepath.Join(slot, "intent.json"), &intent); err != nil {
+		return false
+	}
+	c := intent.Custody
+	if (intent.Phase != "applied" && intent.Phase != "mounted") || intent.Slug != p.slug ||
+		intent.Manifest == [32]byte{} || intent.Authority == [32]byte{} ||
+		!c.Valid() || c.Epoch != nil || c.MigrationID != p.migration || c.GatewayID != m.GatewayID || c.PodUID != m.LookupEnv("POD_UID") {
+		return false
+	}
+	claim, err := m.transferClaim(ctx, p.transferScope, false)
+	if err != nil || !m.targetTransferAllowed(ctx, p.transferScope, claim) {
+		return false
+	}
+	receipt, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, p.slug)
+	migration := claim.roster.Migration
+	if err != nil || migration == nil || receipt.PodUID == claim.custody.PodUID || receipt.UID != claim.custody.UID ||
+		receipt.GatewayID != migration.SourceGatewayID || receipt.MigrationID != p.migration ||
+		receipt.Epoch == nil || *receipt.Epoch != migration.SourceEpoch {
+		return false
+	}
+	current := func(ctx context.Context) error { return ctx.Err() }
+	tx, err := m.pendingPublication(ctx, p.transferScope, claim, current)
+	if err != nil || tx == nil || tx.Phase != intent.Phase {
+		return false
+	}
+	for _, move := range tx.Moves {
+		key, err := dirKey(m.OpenClawDir, filepath.Join(m.OpenClawDir, move.Relative))
+		if err != nil || move.After != key {
+			return false
+		}
+	}
+	_, plan := m.handoff(p.transferScope, claim, m.OpenClawDir)
+	a, err := sourcetransferstage.RecoverSharedActivation(ctx, plan)
+	return err == nil && tx.Manifest == a.Digest()
 }
 
 func busyImport(w http.ResponseWriter) {
@@ -140,16 +213,23 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 			return
 		}
 	}
-	if !m.transferMu.TryLock() {
+	podWide := m.isIsolatedGateway() || m.configuredSurgeRequest(p)
+	if !m.tryLockOperation(p.slug, podWide) {
 		busyImport(w)
 		return
 	}
-	defer m.transferMu.Unlock()
-	if !m.untouchedTarget(r.Context(), p.slug) {
+	defer m.unlockOperation(p.slug, podWide)
+	finished := m.importFinished(r.Context(), p)
+	if !finished && !m.untouchedTarget(r.Context(), p.slug) && !m.resumableFinalPublication(r.Context(), p) {
 		busyImport(w)
 		return
 	}
-	if m.receiving != nil && m.receiving.transferScope != p.transferScope {
+	prev := m.getReceiving(p.slug)
+	if podWide && prev == nil && m.hasAnyReceiving() {
+		busyImport(w)
+		return
+	}
+	if prev != nil && prev.transferScope != p.transferScope {
 		busyImport(w)
 		return
 	}
@@ -157,10 +237,17 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		writeJSON(w, status, map[string]string{"error": "invalid or superseded transfer attempt"})
 		return
 	}
-	// A newer signed attempt supersedes even an incomplete listener.
-	if m.receiving != nil {
-		m.receiving.close()
-		m.receiving = nil
+	if prev != nil {
+		m.clearReceivingIf(p.slug, prev)
+		prev.close()
+	}
+	if finished {
+		if err := WriteMigratingInPin(filepath.Join(m.OpenClawDir, "customers"), p.slug, time.Now().UnixMilli()); err != nil {
+			busyImport(w)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"migrationId": p.migration, "slug": p.slug, "imported": true, "finished": true})
+		return
 	}
 	var final *transferClaim
 	var surge *configuredSurge
@@ -173,13 +260,13 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 				claim = surge.claim
 			}
 		} else {
-			claim, err = m.transferClaim(r.Context(), p.transferScope, false)
+			claim, err = m.awaitClaim(r.Context(), p.transferScope, false)
 		}
 		if err == nil && m.Lifecycle.Isolated && surge == nil {
 			_, err = m.checkBuilder(r.Context(), p.transferScope, claim, true)
 		}
 		if err != nil || !m.Lifecycle.Isolated && !m.targetTransferAllowed(r.Context(), p.transferScope, claim) {
-			m.syncFailure("prepare", errRefuseStage)
+			m.syncPrepareFailure(err)
 			busyImport(w)
 			return
 		}
@@ -187,51 +274,65 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 	}
 	local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
 	addr, err := transferBind(local, m.LookupEnv("MIGRATION_RSYNC_PORT"))
+	var session *rsyncImportSession
 	if err == nil {
-		err = m.startReceive(p, addr, source)
+		session, err = m.startReceive(p, addr, source)
 	}
 	if err != nil {
+		// These errors name only the pod's own address and temporary files.
+		if m.Log != nil {
+			m.Log("[native-sync] prepare-listener failed: " + err.Error())
+		}
 		writeJSON(w, 500, map[string]string{"error": "prepare-rsync-import failed"})
 		return
 	}
-	m.receiving.finalClaim = final
-	m.receiving.surge = surge
-	if err := m.noteIncoming(r.Context(), m.receiving, "", nil, nil); err != nil {
-		m.receiving.close()
-		m.receiving = nil
+	session.finalClaim = final
+	session.surge = surge
+	if err := m.noteIncoming(r.Context(), session, "", nil, nil); err != nil {
+		m.clearReceivingIf(p.slug, session)
+		session.close()
 		busyImport(w)
 		return
 	}
-	l := m.receiving.listener
-	writeJSON(w, 200, map[string]any{"migrationId": p.migration, "slug": p.slug, "imported": true, "module": "state", "certificatePem": l.cert, "host": l.addr.Addr().String(), "port": l.addr.Port()})
+	l := session.listener
+	writeJSON(w, 200, map[string]any{"migrationId": p.migration, "slug": p.slug, "imported": true, "module": "state", "certificatePem": l.cert, "host": l.addr.Addr().String(), "port": l.addr.Port(), "basisSeeded": session.basisSeeded})
 }
 
-func (m *MigrationHTTPState) startReceive(p transferRequest, bind netip.AddrPort, source netip.Addr) error {
+func (m *MigrationHTTPState) startReceive(p transferRequest, bind netip.AddrPort, source netip.Addr) (*rsyncImportSession, error) {
 	tmp, err := os.MkdirTemp("", "migration-rsync-")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	stage := filepath.Join(tmp, "stage")
 	if err = os.Mkdir(stage, 0700); err != nil {
 		_ = os.RemoveAll(tmp)
-		return err
+		return nil, err
 	}
-	listener, err := openTransfer(tmp, stage, bind, source, p.credentials())
+	basisSeeded := false
+	if p.mode == "final" && !m.configuredSurgeRequest(p) {
+		if m.seedFinalStage(p.transferScope, stage) {
+			basisSeeded = true
+		} else {
+			_ = os.RemoveAll(stage)
+			if err = os.Mkdir(stage, 0700); err != nil {
+				_ = os.RemoveAll(tmp)
+				return nil, err
+			}
+		}
+	}
+	listener, err := m.openTransferSession(tmp, stage, bind, source, p.credentials())
 	if err != nil {
 		_ = os.RemoveAll(tmp)
-		return err
+		return nil, err
 	}
-	session := &rsyncImportSession{transferScope: p.transferScope, attemptID: p.attemptID, dir: tmp, stage: stage, listener: listener}
-	m.receiving = session
+	session := &rsyncImportSession{transferScope: p.transferScope, attemptID: p.attemptID, dir: tmp, stage: stage, basisSeeded: basisSeeded, listener: listener}
+	m.setReceiving(p.slug, session)
 	session.cleanup = time.AfterFunc(migrationTransferTimeout+time.Minute, func() {
-		m.transferMu.Lock()
-		defer m.transferMu.Unlock()
-		if m.receiving == session {
-			m.receiving = nil
+		if m.clearReceivingIf(p.slug, session) {
 			session.close()
 		}
 	})
-	return nil
+	return session, nil
 }
 
 func (m *MigrationHTTPState) HandleAbortRsyncImport(w http.ResponseWriter, r *http.Request, gw string) {
@@ -239,24 +340,24 @@ func (m *MigrationHTTPState) HandleAbortRsyncImport(w http.ResponseWriter, r *ht
 	if !ok {
 		return
 	}
-	if !m.transferMu.TryLock() {
+	podWide := m.isIsolatedGateway()
+	if !m.tryLockOperation(p.slug, podWide) {
 		busyImport(w)
 		return
 	}
-	defer m.transferMu.Unlock()
-	if old := m.rsyncAttempts[p.transferScope]; old.ID != "" && old.ID != p.attemptID {
+	defer m.unlockOperation(p.slug, podWide)
+	if oldID := m.attemptIDFor(p.transferScope); oldID != "" && oldID != p.attemptID {
 		busyImport(w)
 		return
 	}
-	if s := m.receiving; s != nil {
+	if s := m.getReceiving(p.slug); s != nil {
 		if s.transferScope != p.transferScope || s.attemptID != p.attemptID {
 			busyImport(w)
 			return
 		}
-		m.receiving = nil
+		m.clearReceivingIf(p.slug, s)
 		s.close()
 	}
-	// Abort owns only this receiver, never the current tenant's mount or markers.
 	p.reply(w, false)
 }
 
@@ -272,12 +373,13 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 		incompleteImport(w)
 		return
 	}
-	if !m.transferMu.TryLock() {
+	podWide := m.isIsolatedGateway() || m.configuredSurgeRequest(p)
+	if !m.tryLockOperation(p.slug, podWide) {
 		busyImport(w)
 		return
 	}
-	defer m.transferMu.Unlock()
-	s := m.receiving
+	defer m.unlockOperation(p.slug, podWide)
+	s := m.getReceiving(p.slug)
 	if s == nil && p.mode == "final" && m.Lifecycle.Isolated && !m.configuredSurgeRequest(p) {
 		ack, e := m.retryBuilder(r.Context(), p)
 		if e != nil {
@@ -301,21 +403,18 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 			return
 		}
 		b, err := m.builderAdmission(r.Context(), p.transferScope, *s.finalClaim)
-		if err != nil || b.held {
+		rebind, rebindErr := p.rebind()
+		if err != nil || b.held || rebindErr != nil {
 			m.syncFailure("admission", errRefuseStage)
-			// The retained-source transfer is only legal on a target that
-			// finished normal startup. No live files or roster are touched.
 			busyImport(w)
 			return
 		}
+		s.finalClaim.operatorRebind = rebind
 	}
-	// With optional SSH keys, fleet also finishes a signed transfer when
-	// the source has no keys at all. Cancel an untouched listener and join
-	// it before checking for a concurrent client or unexpected staged data.
 	if p.mode == "keys" && !s.listener.contacted.Load() {
 		s.listener.stop()
 		if !s.listener.contacted.Load() {
-			m.receiving = nil
+			m.clearReceivingIf(p.slug, s)
 			defer s.close()
 			entries, err := os.ReadDir(s.stage)
 			if err != nil || len(entries) != 0 || !m.untouchedTarget(r.Context(), p.slug) || !m.sessionCurrent(r.Context(), s) {
@@ -334,13 +433,13 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 	case <-r.Context().Done():
 		return
 	}
-	m.receiving = nil
+	m.clearReceivingIf(p.slug, s)
 	defer s.close()
 	if s.listener.err != nil {
 		writeJSON(w, 409, map[string]string{"error": "transfer did not complete"})
 		return
 	}
-	if !m.untouchedTarget(r.Context(), p.slug) {
+	if !m.untouchedTarget(r.Context(), p.slug) && !m.resumableFinalPublication(r.Context(), p) {
 		busyImport(w)
 		return
 	}
@@ -399,12 +498,13 @@ func (m *MigrationHTTPState) HandlePushRsyncState(w http.ResponseWriter, r *http
 		return
 	}
 	if p.mode == "final" {
-		if !m.transferMu.TryLock() {
+		podWide := m.isIsolatedGateway() || m.configuredSurgeRequest(p)
+		if !m.tryLockOperation(p.slug, podWide) {
 			busyImport(w)
 			return
 		}
-		defer m.transferMu.Unlock()
-		if m.receiving != nil {
+		defer m.unlockOperation(p.slug, podWide)
+		if m.hasReceivingFor(p.slug, podWide) {
 			busyImport(w)
 			return
 		}
@@ -422,7 +522,6 @@ func (m *MigrationHTTPState) HandlePushRsyncState(w http.ResponseWriter, r *http
 	}
 	sources, err := m.exportSources(r.Context(), p)
 	if err != nil {
-		m.syncFailure("source-authority", err)
 		writeJSON(w, 409, map[string]string{"error": "source ownership or inventory unavailable"})
 		return
 	}
@@ -459,11 +558,17 @@ func (m *MigrationHTTPState) sourceCustody(ctx context.Context, slug string) (tr
 	}
 	b := m.Lifecycle.Broker
 	uid, err := b.Base.UIDForSlug(ctx, slug)
-	if err != nil || uid == "" {
+	if err != nil {
+		return result, err
+	}
+	if uid == "" {
 		return result, staleSource
 	}
 	snap, err := b.UserSnapshot(ctx, uid)
-	if err != nil || snap == nil || snap.Slug != slug || snap.UID != uid || snap.GatewayID != m.GatewayID || snap.Status != "complete" {
+	if err != nil {
+		return result, err
+	}
+	if snap == nil || snap.Slug != slug || snap.UID != uid || snap.GatewayID != m.GatewayID || snap.Status != "complete" {
 		return result, staleSource
 	}
 	// Ordinary assigned reads do not carry migration metadata. Reuse
@@ -504,16 +609,47 @@ func (m *MigrationHTTPState) sourceCustody(ctx context.Context, slug string) (tr
 func (m *MigrationHTTPState) exportSources(ctx context.Context, p transferRequest) ([]sourcetransferstage.TransferSource, error) {
 	claim, err := m.initialExportClaim(ctx, p.transferScope)
 	if err != nil {
+		m.syncFailure(authorityRefusal(err, "source-authority-refused"), err)
 		return nil, err
 	}
 	sources, err := m.transferPaths(p.transferScope, claim)
 	if err != nil {
+		m.syncFailure(inventoryRefusal(err), err)
 		return nil, err
 	}
-	if err := m.stillCurrent(p.transferScope, true, claim)(ctx); err != nil {
+	now, err := m.awaitClaim(ctx, p.transferScope, true)
+	if err == nil {
+		err = claim.unchanged(now)
+	}
+	if err != nil {
+		m.syncFailure(authorityRefusal(err, "source-authority-changed"), err)
 		return nil, staleSource
 	}
 	return sources, nil
+}
+
+func authorityRefusal(err error, refused string) string {
+	var busy *provisioningBuilder
+	switch {
+	case errors.As(err, &busy):
+		return "source-authority-busy"
+	case platformUnavailable(err):
+		return "source-authority-unavailable"
+	default:
+		return refused
+	}
+}
+
+func inventoryRefusal(err error) string {
+	var refusal sourcetransferstage.TreeRefusal
+	switch {
+	case errors.As(err, &refusal):
+		return "source-inventory-" + refusal.Code
+	case errors.Is(err, fs.ErrNotExist):
+		return "source-inventory-missing"
+	default:
+		return "source-inventory-unreadable"
+	}
 }
 
 func (m *MigrationHTTPState) transferPaths(p transferScope, claim transferClaim) ([]sourcetransferstage.TransferSource, error) {
@@ -548,5 +684,12 @@ func (m *MigrationHTTPState) sessionCurrent(ctx context.Context, s *rsyncImportS
 	if s.surge != nil {
 		return s.surge.current(ctx) == nil
 	}
-	return s.finalClaim != nil && m.targetTransferAllowed(ctx, s.transferScope, *s.finalClaim) && m.stillCurrent(s.transferScope, false, *s.finalClaim)(ctx) == nil
+	if s.finalClaim == nil {
+		return false
+	}
+	now, err := m.awaitClaim(ctx, s.transferScope, false)
+	if err != nil || s.finalClaim.unchanged(now) != nil || !m.targetTransferAllowed(ctx, s.transferScope, *s.finalClaim) {
+		return false
+	}
+	return s.mode == "final" || m.untouchedTarget(ctx, s.slug)
 }

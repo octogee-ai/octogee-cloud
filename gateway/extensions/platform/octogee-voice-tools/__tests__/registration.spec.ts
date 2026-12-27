@@ -3,7 +3,7 @@ import type { OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
 import type { RealtimeVoiceBridge, RealtimeVoiceBridgeCreateRequest, RealtimeVoiceProviderPlugin } from 'openclaw/plugin-sdk/realtime-voice';
 
 const providers = vi.hoisted(() => ({ relay: vi.fn(), speech: vi.fn(), openai: vi.fn() }));
-vi.mock('openclaw/plugin-sdk/core', () => ({ definePluginEntry: (entry: unknown) => entry }));
+vi.mock('openclaw/plugin-sdk/plugin-entry', () => ({ definePluginEntry: (entry: unknown) => entry }));
 vi.mock('openclaw/plugin-sdk/realtime-voice', () => ({
   REALTIME_VOICE_AUDIO_FORMAT_PCM16_24KHZ: { encoding: 'pcm16', sampleRateHz: 24000, channels: 1 },
 }));

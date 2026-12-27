@@ -98,3 +98,66 @@ func TestRuntimePolicyDiagnostics(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimePolicyRemovedFilesAllowlist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "projection")
+	if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	serve := func(removedFiles []string) error {
+		body, err := json.Marshal(map[string]any{
+			"policies": map[string]any{
+				"u1": map[string]any{
+					"resolvedPolicy": map[string]any{
+						"modelAccess":    "house_only",
+						"spendWeekUsd":   0,
+						"spendWindowUsd": 0,
+						"houseFallback":  false,
+						"toolAccess":     false,
+					},
+					"contextTemplateKey": "free",
+					"contextFilePolicy": map[string]any{
+						"templateKey":  "free",
+						"removedFiles": removedFiles,
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+		}))
+		defer h.Close()
+		reader := HTTPProductModelAccess{Endpoint: h.URL, TokenPath: path, Client: h.Client()}
+		_, err = reader.ReadRuntimePolicies(t.Context(), []string{"u1"})
+		return err
+	}
+
+	for _, allowed := range [][]string{{}, {"BOOTSTRAP.md"}} {
+		if err := serve(allowed); err != nil {
+			t.Errorf("removedFiles=%v unexpectedly rejected: %v", allowed, err)
+		}
+	}
+
+	for _, rejected := range [][]string{
+		{"SOUL.md"},
+		{"USER.md"},
+		{"MEMORY.md"},
+		{"IDENTITY.md"},
+		{"BRIEF.md"},
+		{"AGENTS.md"},
+		{"TOOLS.md"},
+		{"bootstrap.md"},
+		{"../BOOTSTRAP.md"},
+		{"BOOTSTRAP.md", "SOUL.md"},
+	} {
+		err := serve(rejected)
+		d, ok := errors.AsType[*fleetbroker.RuntimePolicyError](err)
+		if !ok || d.Phase != "validate" || d.Status != http.StatusOK {
+			t.Errorf("removedFiles=%v: want validate 200 error, got %v", rejected, err)
+		}
+	}
+}

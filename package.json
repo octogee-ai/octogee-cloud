@@ -10,14 +10,15 @@
     "build": "pnpm run build:libs && pnpm -r --filter '!@octogee/shared' --filter '!@octogee/core' --filter '!@octogee/core-testing' --filter '!./gateway/extensions/platform/*' --if-present build",
     "typecheck": "pnpm run build:libs && pnpm -r --filter '!./gateway/extensions/platform/*' --if-present typecheck",
     "test": "pnpm run build:libs && pnpm -r --if-present test",
-    "lint": "eslint . --max-warnings=0"
+    "lint": "eslint . --max-warnings=0",
+    "refresh:models": "pnpm --filter @octogee/shared build && node shared/refresh-model-catalog.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "eslint": "^10.16.0",
+    "eslint": "^10.17.0",
     "eslint-plugin-security": "^4.2.1",
     "eslint-plugin-sonarjs": "^4.2.3",
     "globals": "^17.14.0",
-    "typescript-eslint": "^8.74.0"
+    "typescript-eslint": "^8.76.0"
   }
 }

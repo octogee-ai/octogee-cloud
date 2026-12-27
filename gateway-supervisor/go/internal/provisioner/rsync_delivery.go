@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -373,6 +374,7 @@ func (d *sharedDelivery) apply(ctx context.Context) (result error) {
 	if err != nil {
 		return err
 	}
+	d.restoreSharedOwnerLists(projection)
 	phase = "projects"
 	if err := d.prepareProjectWorkspaces(ctx, projection); err != nil {
 		return err
@@ -405,7 +407,7 @@ func (d *sharedDelivery) apply(ctx context.Context) (result error) {
 				}
 				return UserConfigAgentRosterReplacePaths(raw, d.scope.slug, nil)
 			},
-		}, ApplyConfigPatchOptions{RPC: m.RPC, Log: m.Log, TotalDeadline: ConfigPatchDeadline})
+		}, ApplyConfigPatchOptions{RPC: m.RPC, Cache: m.Lifecycle.ConfigCache, Log: m.Log, TotalDeadline: ConfigPatchDeadline})
 		if err != nil {
 			return err
 		}
@@ -453,13 +455,17 @@ func (d *sharedDelivery) apply(ctx context.Context) (result error) {
 // Config writes can restart the gateway. Match waitForAppliedConfigRevision:
 // tolerate a transient refused socket, never a superseding revision.
 func appliedImportConfig(ctx context.Context, rpc GatewayRPCClient) (ConfigGetResult, error) {
+	return waitAppliedConfig(ctx, rpc, false)
+}
+
+func waitAppliedConfig(ctx context.Context, rpc GatewayRPCClient, followLatest bool) (ConfigGetResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, ConfigPatchDeadline)
 	defer cancel()
 	var revision string
 	for ctx.Err() == nil {
 		cfg, err := rpc.ConfigGet(ctx)
 		if err == nil {
-			if cfg.ConfigRevisionHash == "" || revision != "" && cfg.ConfigRevisionHash != revision {
+			if cfg.ConfigRevisionHash == "" || (!followLatest && revision != "" && cfg.ConfigRevisionHash != revision) {
 				return ConfigGetResult{}, errUnconfirmed
 			}
 			revision = cfg.ConfigRevisionHash
@@ -479,6 +485,75 @@ func appliedImportConfig(ctx context.Context, rpc GatewayRPCClient) (ConfigGetRe
 	return ConfigGetResult{}, errors.Join(errUnconfirmed, ctx.Err())
 }
 
+const importSecretAttempts = 3
+
+func otherUsersAgent(agentID, slug string) bool {
+	if slug == "" {
+		return false
+	}
+	agent := identity.ParseAgentID(agentID)
+	return agent.Kind != identity.AgentKindUnknown && agent.Username != slug
+}
+
+func otherUsersDegradedSecret(owner DegradedSecretOwner, slug string) bool {
+	switch owner.OwnerKind {
+	case "account":
+		var id []string
+		if json.Unmarshal([]byte(owner.OwnerID), &id) != nil || len(id) != 2 {
+			return false
+		}
+		return otherUsersAgent(filepath.Base(filepath.Dir(filepath.Dir(id[0]))), slug)
+	case "capability":
+		var agentID, pathSuffix string
+		if rest, ok := strings.CutPrefix(owner.OwnerID, "memory-provider:"); ok {
+			agentID, pathSuffix = rest, ".memory.search."
+		} else if rest, ok := strings.CutPrefix(owner.OwnerID, "agent-sandbox:"); ok {
+			agentID, pathSuffix = rest, ".sandbox.ssh."
+		} else {
+			return false
+		}
+		if !otherUsersAgent(agentID, slug) || len(owner.Paths) == 0 {
+			return false
+		}
+		prefix := "agents.entries." + agentID + pathSuffix
+		return !slices.ContainsFunc(owner.Paths, func(path string) bool {
+			return len(path) <= len(prefix) || !strings.HasPrefix(path, prefix)
+		})
+	default:
+		return false
+	}
+}
+
+// confirmSecrets reloads the gateway's secrets and proves the moved user's own
+// are usable. One failed key request must not reject a finished import, so a
+// Shared gateway asks again before giving up.
+func (d *sharedDelivery) confirmSecrets(ctx context.Context) error {
+	for attempt := 1; ; attempt++ {
+		reload, err := d.m.RPC.SecretsReload(ctx)
+		if err != nil || !reload.OK {
+			return errUnconfirmed
+		}
+		if reload.WarningCount == 0 {
+			return nil
+		}
+		if d.builder != nil {
+			return errUnconfirmed
+		}
+		owners, err := d.m.RPC.DegradedSecretsStatus(ctx)
+		if err != nil {
+			return errUnconfirmed
+		}
+		if !slices.ContainsFunc(owners, func(owner DegradedSecretOwner) bool {
+			return !otherUsersDegradedSecret(owner, d.scope.slug)
+		}) {
+			return nil
+		}
+		if attempt == importSecretAttempts || sleepCtx(ctx, time.Duration(attempt)*time.Second) != nil {
+			return errUnconfirmed
+		}
+	}
+}
+
 func (d *sharedDelivery) verifyProjection(ctx context.Context, projection *sourcetransferstage.SharedProjection) (result error) {
 	m := d.m
 	phase := "verify-revision"
@@ -493,9 +568,8 @@ func (d *sharedDelivery) verifyProjection(ctx context.Context, projection *sourc
 		cfg, err = appliedImportConfig(ctx, m.RPC)
 	} else {
 		phase = "verify-reload"
-		reload, reloadErr := m.RPC.SecretsReload(ctx)
-		if reloadErr != nil || !reload.OK || reload.WarningCount > 0 {
-			return errUnconfirmed
+		if err := d.confirmSecrets(ctx); err != nil {
+			return err
 		}
 		phase = "verify-revision"
 		cfg, err = m.RPC.ConfigGet(ctx)
@@ -573,23 +647,80 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 			return err
 		}
 	}
+	if d.builder == nil {
+		fp = AccountVerifyAppliedFingerprint(fp)
+	}
 	m.Lifecycle.recordApplied(slug, fp)
 	m.Runtime.MarkMounted(slug)
-	if err := clearMigratingInPin(users, slug); err != nil {
-		return err
+	// Keep the migrating-in pin on Shared targets across VerifyTarget until
+	// commitSharedCutover adds the user to assignedUsers and post-cutover
+	// reconcile clears it (settleImportedAccountVerification /
+	// MountOrConvergeUser / cleanupStaleMigratingInPins). Isolated Builder
+	// targets are never evicted by ReconcileOnce (IsConfiguredUser guard).
+	if d.builder != nil {
+		if err := clearMigratingInPin(users, slug); err != nil {
+			return err
+		}
 	}
 	for _, file := range []string{"pre.json", "incoming.json"} {
 		if err := os.Remove(filepath.Join(filepath.Dir(d.tx.dir), file)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
-	if err := d.tx.checkPreviousAgents(ctx); err != nil {
-		return err
+	if d.builder == nil {
+		if err := d.recordFinishedImport(); err != nil {
+			return err
+		}
 	}
-	if err := os.RemoveAll(d.tx.dir); err != nil {
+	if err := d.tx.finishFiles(ctx); err != nil {
 		return err
 	}
 	return d.a.Complete(ctx)
+}
+
+func (d *sharedDelivery) heldTargetTransition(expedited bool) bool {
+	return d.builder != nil && d.tx != nil && !d.builder.held &&
+		!d.tx.Preserve && !d.tx.Expedited && d.builder.preserve && expedited &&
+		d.tx.Attempt != d.builder.attempt &&
+		(d.tx.Phase == "patching" || d.tx.Phase == "applied" || d.tx.Phase == "mounted")
+}
+
+// Rebind an admitted retry attempt to an existing applied or mounted Builder
+// publication (or a released held target transitioning to preserve/expedited)
+// only after re-verifying custody, roster, manifest digest, and source receipt.
+func (d *sharedDelivery) rebindCommittedAttempt(ctx context.Context, expedited bool) error {
+	if d.builder == nil || d.builder.attempt == "" || d.m == nil || d.scope.migration == "" || d.tx == nil || d.a == nil {
+		return errRefuseStage
+	}
+	if d.m.attemptIDFor(d.scope) != d.builder.attempt {
+		return errRefuseStage
+	}
+	c := d.tx.Custody
+	if d.tx.Slug != d.scope.slug || !c.Valid() || c.Epoch != nil || c.MigrationID != d.scope.migration ||
+		c.GatewayID != d.m.GatewayID || d.m.LookupEnv == nil || c.PodUID != d.m.LookupEnv("POD_UID") ||
+		!c.Equal(d.claim.custody) || d.tx.Authority == [32]byte{} || d.tx.Authority != rosterDigest(d.claim) ||
+		d.tx.Manifest == [32]byte{} || d.tx.Manifest != d.a.Digest() {
+		return errRefuseStage
+	}
+	receipt, err := sourcetransferstage.SourceReceipt(d.m.OpenClawDir, d.scope.slug)
+	migration := d.claim.roster.Migration
+	if err != nil || migration == nil || receipt.PodUID == c.PodUID || receipt.UID != c.UID ||
+		receipt.GatewayID != migration.SourceGatewayID || receipt.MigrationID != d.scope.migration ||
+		receipt.Epoch == nil || *receipt.Epoch != migration.SourceEpoch {
+		return errRefuseStage
+	}
+	if err := d.current(ctx); err != nil {
+		return err
+	}
+	next := d.tx.stageReceipt
+	next.Attempt = d.builder.attempt
+	next.Preserve = d.builder.preserve
+	next.Expedited = expedited
+	if err := writeReceipt(filepath.Join(d.tx.dir, "intent.json"), next); err != nil {
+		return err
+	}
+	d.tx.stageReceipt = next
+	return nil
 }
 
 func (d *sharedDelivery) publish(ctx context.Context, landing string, expedited bool) error {
@@ -614,8 +745,29 @@ func (d *sharedDelivery) publish(ctx context.Context, landing string, expedited 
 		}
 	} else if d.tx.Phase == "files" {
 		return errors.Join(errRefuseStage, d.rollback(ctx))
-	} else if d.tx.Expedited != expedited || d.builder != nil && (d.tx.Attempt != d.builder.attempt || d.tx.Preserve != d.builder.preserve) {
+	} else if d.builder == nil && d.tx.Expedited != expedited {
 		return errRefuseStage
+	} else if d.builder != nil && (d.builder.attempt == "" ||
+		(d.tx.Expedited != expedited || d.tx.Preserve != d.builder.preserve) && !d.heldTargetTransition(expedited) ||
+		d.tx.Attempt != d.builder.attempt && !slices.Contains([]string{"patching", "applied", "mounted"}, d.tx.Phase)) {
+		return errRefuseStage
+	} else if d.builder != nil && d.tx.Phase == "patching" && d.tx.Attempt != d.builder.attempt {
+		// Pre-commit failures during patching leave files installed without a
+		// config patch, mount marker, or Builder ACK; rebind to the signed retry.
+		if d.heldTargetTransition(expedited) {
+			if err := d.rebindCommittedAttempt(ctx, expedited); err != nil {
+				return err
+			}
+		} else {
+			d.tx.Attempt = d.builder.attempt
+			if err := d.tx.mark("patching"); err != nil {
+				return err
+			}
+		}
+	} else if d.builder != nil && (d.tx.Phase == "applied" || d.tx.Phase == "mounted") && d.tx.Attempt != d.builder.attempt {
+		if err := d.rebindCommittedAttempt(ctx, expedited); err != nil {
+			return err
+		}
 	} else if d.tx.Phase == "attaching" {
 		if d.builder == nil {
 			return errRefuseStage
@@ -648,7 +800,7 @@ func (d *sharedDelivery) publish(ctx context.Context, landing string, expedited 
 
 // A shared source never borrows the target's identity capture. Only
 // restore agents removed by our detach, then reapply the original witness.
-func (m *MigrationHTTPState) resumeDetached(ctx context.Context, scope transferScope, ops runtimerestore.AnchorOps) error {
+func (m *MigrationHTTPState) resumeDetached(ctx context.Context, scope transferScope, ops runtimerestore.AnchorOps, ready func()) error {
 	if m.Lifecycle == nil || m.RPC == nil {
 		return errRefuseStage
 	}
@@ -691,6 +843,7 @@ func (m *MigrationHTTPState) resumeDetached(ctx context.Context, scope transferS
 	if err := d.verifyAnchors(ctx, m.OpenClawDir, true); err != nil {
 		return err
 	}
+	ready()
 	if err := d.apply(ctx); err != nil {
 		return err
 	}

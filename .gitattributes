@@ -1,3 +1,4 @@
 *.sh text eol=lf
 
 gateway/debian-backports/*.patch -whitespace
+gateway/openclaw-tarball/aot/patches/*.patch -whitespace

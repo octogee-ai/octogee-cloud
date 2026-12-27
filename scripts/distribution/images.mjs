@@ -102,7 +102,7 @@ export function gatewayLayerProbeArgs(image, nativeSourceSha) {
   return [
     "run", "--rm", "--network", "none", "--read-only", "--tmpfs", state + ":mode=0700,uid=1000,gid=1000",
     "-e", "TMPDIR=" + state, "-e", "OPENCLAW_DIR=" + state, "-e", "OPENCLAW_STATE_DIR=" + state, "-e", "POD_UID=bridge-probe-pod",
-    "--volume", script + ":" + mounted + ":ro", "--entrypoint", "/octogee/scripts/node_modules/.bin/tsx",
+    "--volume", script + ":" + mounted + ":ro", "--entrypoint", "node",
     image, mounted, nativeSourceSha,
   ];
 }

@@ -21,14 +21,17 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/sleepwake"
 )
 
 const (
-	ControlUICommandTrigger = "ui"
-	ControlUICommandName    = "control-ui"
-	maxCommandBodyBytes     = 16 * 1024
-	maxCommandTokenLength   = 128
-	commandProofWindowMs    = 30_000
+	ControlUICommandTrigger               = "ui"
+	ControlUICommandName                  = "control-ui"
+	maxCommandBodyBytes                   = 16 * 1024
+	maxCommandTokenLength                 = 128
+	commandProofWindowMs                  = 30_000
+	maxUnsignedCommandsPerClientPerMinute = 300
+	maxCommandsPerUserPerMinute           = 6
 )
 
 var (
@@ -43,14 +46,14 @@ type MattermostCommandsStore interface {
 }
 
 type MattermostCommandsDeps struct {
-	Store               MattermostCommandsStore
-	RouterPublicKey     string
-	CommandTokenMatches func(ctx context.Context, teamID, trigger, token string) (bool, error)
-	APIPublicURL        string
-	UnsignedLimiter     *middleware.RateLimiter
-	PerUserLimiter      *middleware.RateLimiter
-	Logger              *servicelogger.Logger
-	Now                 func() time.Time
+	Store                MattermostCommandsStore
+	RouterPublicKey      string
+	CommandTokenMatches  func(ctx context.Context, teamID, trigger, token string) (bool, error)
+	APIPublicURL         string
+	SleepWaker           sleepwake.Waker
+	GetGatewaySleepState func(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
+	Logger               *servicelogger.Logger
+	Now                  func() time.Time
 }
 
 func ParseEd25519PublicKeyPEM(pemStr string) (ed25519.PublicKey, bool) {
@@ -127,6 +130,17 @@ func NewMattermostCommandsHandler(deps MattermostCommandsDeps) http.Handler {
 		}
 	}
 
+	unsignedPerClient := middleware.NewRateLimiter(maxUnsignedCommandsPerClientPerMinute, time.Minute, nil, deps.Logger)
+	perUser := middleware.NewRateLimiter(maxCommandsPerUserPerMinute, time.Minute, nil, deps.Logger)
+	getSleepState := deps.GetGatewaySleepState
+	if getSleepState == nil && deps.Store != nil {
+		if reader, ok := deps.Store.(interface {
+			GetGatewaySleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
+		}); ok {
+			getSleepState = reader.GetGatewaySleepState
+		}
+	}
+	wakeSem := make(chan struct{}, 64)
 	mux.HandleFunc("POST /control-ui", func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(io.LimitReader(r.Body, maxCommandBodyBytes+1))
 		if err != nil {
@@ -146,12 +160,9 @@ func NewMattermostCommandsHandler(deps MattermostCommandsDeps) http.Handler {
 			nowFn().UnixMilli(),
 		)
 		if !signed {
-			if deps.UnsignedLimiter != nil {
-				allowed, _, _, _ := deps.UnsignedLimiter.Allow(r.RemoteAddr)
-				if !allowed {
-					server.WriteError(w, http.StatusTooManyRequests, "rate-limited")
-					return
-				}
+			if allowed, _, _, _ := unsignedPerClient.Allow(middleware.ClientAddressKey(r)); !allowed {
+				server.WriteError(w, http.StatusTooManyRequests, "rate-limited")
+				return
 			}
 			if deps.Logger != nil {
 				deps.Logger.Warn("[mattermost-commands] rejected a /ui command without a valid router proof")
@@ -178,15 +189,12 @@ func NewMattermostCommandsHandler(deps MattermostCommandsDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "invalid-command")
 			return
 		}
-		if deps.PerUserLimiter != nil {
-			allowed, _, _, _ := deps.PerUserLimiter.Allow(userID)
-			if !allowed {
-				server.WriteJSON(w, http.StatusOK, map[string]any{
-					"response_type": "ephemeral",
-					"text":          "Too many /" + ControlUICommandTrigger + " requests. Try again in a minute.",
-				})
-				return
-			}
+		if allowed, _, _, _ := perUser.Allow(userID); !allowed {
+			server.WriteJSON(w, http.StatusOK, map[string]any{
+				"response_type": "ephemeral",
+				"text":          "Too many /" + ControlUICommandTrigger + " requests. Try again in a minute.",
+			})
+			return
 		}
 		if deps.CommandTokenMatches == nil {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
@@ -233,6 +241,28 @@ func NewMattermostCommandsHandler(deps MattermostCommandsDeps) http.Handler {
 			}
 		}
 		if launch.Kind == "launch" {
+			if deps.SleepWaker != nil && launch.GatewayID != "" {
+				gwID := launch.GatewayID
+				if getSleepState == nil {
+					deps.SleepWaker.WakeAsync(gwID, sleepwake.ReasonHTTP)
+				} else {
+					select {
+					case wakeSem <- struct{}{}:
+						go func() {
+							defer func() { <-wakeSem }()
+							ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+							defer cancel()
+							wakeGatewayIfSleeping(ctx, deps.SleepWaker, getSleepState, gwID, sleepwake.ReasonHTTP, deps.Logger)
+						}()
+					default:
+						if deps.Logger != nil {
+							deps.Logger.Warn("[mattermost-commands] speculative wake concurrency limit reached", servicelogger.Fields{
+								"gatewayId": gwID,
+							})
+						}
+					}
+				}
+			}
 			minutes := int(OpenClawControlTicketTTL.Minutes())
 			server.WriteJSON(w, http.StatusOK, map[string]any{
 				"response_type": "ephemeral",

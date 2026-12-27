@@ -80,11 +80,12 @@ export function agentReply(postList, { botUserId, after, prompt }) {
     .sort((a, b) => a.create_at - b.create_at)[0] ?? null;
 }
 
-// The PWA consumes live OpenClaw frames. Keep only correlation fields, never
-// transcript text, and require a fresh run in this specific Coach conversation.
 export function observeActivity(socket, key) {
   let ready = false, closed = false, challenge;
   const runs = new Map();
+  const prompted = new Map();
+  const underway = new Set();
+  let userMessages = 0;
   socket.onclose = socket.onerror = () => { closed = true; };
   socket.onmessage = ({ data }) => {
     let frame;
@@ -92,20 +93,34 @@ export function observeActivity(socket, key) {
     const p = frame?.payload;
     if (frame?.type !== "event" || !p) return;
     if (frame.event === "activity.ready" && p.sessionKey === key) ready = true;
-    if (!challenge || typeof p.runId !== "string" || !p.runId) return;
-    if (p.sessionKey !== key && !p.sessionKey?.startsWith?.(key + ":thread:")) return;
-    const id = JSON.stringify([p.sessionKey, p.runId]);
-    if (!runs.has(id) && runs.size >= 32) return;
-    const run = runs.get(id) ?? { key: p.sessionKey };
-    runs.set(id, run);
-    if (frame.event === "session.message" && p.message?.role === "user" && typeof p.message.content === "string") {
-      if (p.message.content.includes(challenge)) run.matched = true;
+    if (typeof p.sessionKey !== "string") return;
+    if (p.sessionKey !== key && !p.sessionKey.startsWith(key + ":thread:")) return;
+    if (!challenge) {
+      if (frame.event === "agent" && typeof p.runId === "string" && p.runId && underway.size < 32) underway.add(p.runId);
+      return;
+    }
+    if (frame.event === "session.message" && p.message?.role === "user") {
+      userMessages++;
+      if (typeof p.message.content !== "string" || !p.message.content.includes(challenge)) return;
+      const identity = p.message.__openclaw?.runId ?? p.runId;
+      if (identity != null && (typeof identity !== "string" || !identity)) return;
+      // Channel turns can lack a run ID. Never transfer a failed turn to a later run.
+      if (!prompted.has(p.sessionKey) || identity) prompted.set(p.sessionKey, identity ?? null);
+      return;
     }
     if (frame.event !== "agent" || p.stream !== "lifecycle" || !Number.isSafeInteger(p.seq)) return;
+    if (typeof p.runId !== "string" || !p.runId || underway.has(p.runId)) return;
+    const id = JSON.stringify([p.sessionKey, p.runId]);
+    if (!runs.has(id) && runs.size >= 32) return;
+    const run = runs.get(id) ?? { key: p.sessionKey, runId: p.runId };
+    runs.set(id, run);
     const d = p.data;
     if (d?.phase === "start") run.start ??= p.seq;
     if (d?.phase === "error" || d?.aborted || d?.isError || d?.error || d?.stopReason === "error") run.failed = true;
-    if (d?.phase === "end" && p.seq > run.start) run.done = true;
+    if (d?.phase === "end" && p.seq > run.start) {
+      run.done = true;
+      if (prompted.has(run.key)) run.prompted = true;
+    }
   };
   const ensureOpen = () => { if (closed) throw new Error("Activity socket disconnected"); };
   return {
@@ -113,12 +128,19 @@ export function observeActivity(socket, key) {
     arm(value) { ensureOpen(); if (ready) challenge = value; },
     completed(prompt) {
       ensureOpen();
-      return [...runs.values()].some(run => run.done && !run.failed &&
-        run.matched && (run.key === key || run.key === key + ":thread:" + prompt));
+      const seen = [...runs.values()];
+      return seen.some(run => {
+        if (!run.done || run.failed || !run.prompted) return false;
+        if (run.key !== key && run.key !== key + ":thread:" + prompt) return false;
+        const identity = prompted.get(run.key);
+        if (identity) return run.runId === identity;
+        return !seen.some(other => other !== run && other.key === run.key && other.start !== undefined);
+      });
     },
     summary() {
       const seen = [...runs.values()];
-      return ["start", "matched", "done", "failed"].map(k => k + "=" + seen.filter(r => r[k] !== undefined).length).join(" ");
+      return "userMessages=" + userMessages + " promptedKeys=" + prompted.size + " " +
+        ["start", "done", "prompted", "failed"].map(k => k + "=" + seen.filter(r => r[k] !== undefined).length).join(" ");
     },
     close() { socket.close(); },
   };

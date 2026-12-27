@@ -147,6 +147,13 @@ func ReadRestorePreferences(slug, revision string, isolated bool, opts AuditOpti
 }
 
 func RestorePreferencePatch(ctx context.Context, dir string, desired, baseline map[string]any, ids []string, isolated bool, lookup func(string) string) (map[string]any, []ConfigProjectionOmission, error) {
+	fields, err := fieldsToProject(desired, baseline, ids, isolated)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(fields) == 0 {
+		return map[string]any{}, []ConfigProjectionOmission{}, nil
+	}
 	omissions, err := PreflightDurableConfig(ctx, dir, desired, baseline, ids, isolated, lookup)
 	if err != nil {
 		return nil, nil, err

@@ -45,18 +45,19 @@ type podView struct {
 	last     int64
 }
 type disruptionObserver struct {
-	d       *deploymentReconciler
-	metrics *adminapi.MetricsRegistry
-	cluster string
-	emit    func(string)
-	nodes   map[string]nodeView
-	pods    map[string]podView
-	seen    map[string]int64
+	d            *deploymentReconciler
+	metrics      *adminapi.MetricsRegistry
+	cluster      string
+	emit         func(string)
+	onDisruption func()
+	nodes        map[string]nodeView
+	pods         map[string]podView
+	seen         map[string]int64
 }
 
 func newDisruptionObserver(d *deploymentReconciler, metrics *adminapi.MetricsRegistry, cluster string, emit func(string)) *disruptionObserver {
 	for _, capacity := range []string{"spot", "on-demand", "unknown"} {
-		metrics.InitializeDisruptionObservation(adminapi.DisruptionObservationSample{Cause: disruptionCauses["Preempting"], Source: "kubernetes_event", CapacityClass: capacity, Namespace: d.namespace})
+		metrics.InitializeDisruptionObservation(adminapi.DisruptionObservationSample{Cause: disruptionCauses["Preempting"], Source: "kubernetes_event", CapacityClass: capacity, Namespace: d.gatewayNS()})
 	}
 	return &disruptionObserver{d: d, metrics: metrics, cluster: cluster, emit: emit, nodes: map[string]nodeView{}, pods: map[string]podView{}, seen: map[string]int64{}}
 }
@@ -153,7 +154,7 @@ func (o *disruptionObserver) tick(ctx context.Context) error {
 func (o *disruptionObserver) observe(ctx context.Context, event clusterEvent, now int64, records map[string]map[string]any) error {
 	obj := event.InvolvedObject
 	cause := disruptionCauses[event.Reason]
-	if cause == "" || obj.Name == "" || obj.Namespace != "" && obj.Namespace != o.d.namespace {
+	if cause == "" || obj.Name == "" || obj.Namespace != "" && !slices.Contains(o.d.gatewayNamespaces(), obj.Namespace) {
 		return nil
 	}
 	key := valueOr(event.Metadata.UID, strings.Join([]string{event.Reason, obj.Namespace, obj.Name, event.Message}, "\x00"))
@@ -223,14 +224,27 @@ func (o *disruptionObserver) observe(ctx context.Context, event clusterEvent, no
 	}
 	capacity := valueOr(node.capacity, "unknown")
 	fields := map[string]any{"uid": key, "reason": event.Reason, "type": event.Type, "message": event.Message, "namespace": obj.Namespace, "objectKind": obj.Kind, "objectName": obj.Name, "objectUid": obj.UID, "firstTimestamp": event.FirstTimestamp, "lastTimestamp": event.LastTimestamp, "count": event.Count}
-	body, err := json.Marshal(map[string]any{"schema": "octogee.disruption.v1", "recordType": "disruption_observation", "observedAt": time.UnixMilli(now).UTC().Format(time.RFC3339Nano), "environment": o.d.releaseEnvironment, "cluster": o.cluster, "namespace": o.d.namespace, "source": "kubernetes_event", "cause": cause, "confidence": confidence, "severity": severity, "event": fields, "nodeName": node.name, "nodeUid": node.uid, "providerId": node.provider, "gceInstanceId": node.instance, "zone": node.zone, "capacityClass": capacity, "computeClass": node.compute, "affectedPods": affected, "affectedGateways": gateways})
+	eventNS := valueOr(obj.Namespace, o.d.gatewayNS())
+	body, err := json.Marshal(map[string]any{"schema": "octogee.disruption.v1", "recordType": "disruption_observation", "observedAt": time.UnixMilli(now).UTC().Format(time.RFC3339Nano), "environment": o.d.releaseEnvironment, "cluster": o.cluster, "namespace": eventNS, "source": "kubernetes_event", "cause": cause, "confidence": confidence, "severity": severity, "event": fields, "nodeName": node.name, "nodeUid": node.uid, "providerId": node.provider, "gceInstanceId": node.instance, "zone": node.zone, "capacityClass": capacity, "computeClass": node.compute, "affectedPods": affected, "affectedGateways": gateways})
 	if err != nil {
 		return err
 	}
 	o.seen[key] = now
-	o.metrics.RecordDisruptionObservation(adminapi.DisruptionObservationSample{Cause: cause, Source: "kubernetes_event", CapacityClass: capacity, Namespace: o.d.namespace, NowMs: now})
+	o.metrics.RecordDisruptionObservation(adminapi.DisruptionObservationSample{Cause: cause, Source: "kubernetes_event", CapacityClass: capacity, Namespace: eventNS, NowMs: now})
 	o.emit(string(body))
+	if o.onDisruption != nil && isEvictionDisruptionReason(event.Reason) {
+		o.onDisruption()
+	}
 	return nil
+}
+
+func isEvictionDisruptionReason(reason string) bool {
+	switch reason {
+	case "Preempting", "NodeShutdown", "Killing", "TaintManagerEviction", "Evicted":
+		return true
+	default:
+		return false
+	}
 }
 
 func (o *disruptionObserver) gateway(ctx context.Context, id string) (map[string]any, error) {

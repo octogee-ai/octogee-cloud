@@ -1,0 +1,15 @@
+{
+  "name": "octogee-cloud-clawhub-cli",
+  "private": true,
+  "description": "Pins the ClawHub CLI the Publish plugin workflow uses.",
+  "license": "MIT",
+  "dependencies": {
+    "clawhub": "0.25.1"
+  },
+  "overrides": {
+    "clawhub": {
+      "@openclaw/plugin-inspector": "0.5.0",
+      "semver": "7.8.6"
+    }
+  }
+}

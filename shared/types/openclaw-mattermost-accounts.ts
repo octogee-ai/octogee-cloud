@@ -76,14 +76,21 @@ export function mattermostAccountSecretRef(accountId: string): JsonObject {
   };
 }
 
-function singleOwnerAllowFrom(value: unknown): boolean {
+function singleOwnerAllowFrom(value: unknown): value is [string] {
   return Array.isArray(value) && value.length === 1
     && typeof value[0] === "string" && MATTERMOST_ID_RE.test(value[0]);
 }
 
 function allowFromPermitted(account: JsonObject, platformOwned: boolean): boolean {
   if (!Object.prototype.hasOwnProperty.call(account, "allowFrom")) return true;
-  return !platformOwned && singleOwnerAllowFrom(account.allowFrom);
+  if (!singleOwnerAllowFrom(account.allowFrom)) return false;
+  if (!platformOwned) return true;
+  // Shared preboot requires the mounted owner in both lists. Never infer a
+  // missing owner or turn a disabled group back on.
+  return account.dmPolicy === "disabled"
+    && (account.groupPolicy === "open" || account.groupPolicy === "disabled")
+    && singleOwnerAllowFrom(account.groupAllowFrom)
+    && account.allowFrom[0] === account.groupAllowFrom[0];
 }
 
 function platformAgentAccountPolicySatisfied(account: JsonObject, platformOwned: boolean): boolean {
@@ -91,8 +98,8 @@ function platformAgentAccountPolicySatisfied(account: JsonObject, platformOwned:
 }
 
 function enforcePlatformAgentAccountPolicy(account: JsonObject, platformOwned: boolean): void {
-  account.dmPolicy = "disabled";
   if (!allowFromPermitted(account, platformOwned)) delete account.allowFrom;
+  account.dmPolicy = "disabled";
 }
 
 function secretRefMatches(value: unknown, accountId: string): boolean {

@@ -2,10 +2,15 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/provisioningsync"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
@@ -109,5 +114,41 @@ func testLiveVMGitHolders(t *testing.T, db *platformstate.Store) {
 	}
 	if len(holders.releases) != 1 {
 		t.Fatal("released live holder")
+	}
+}
+
+func TestGatewayKeySweepRunsWithoutProvisioningService(t *testing.T) {
+	stale := time.Unix(100, 0).Add(-time.Hour).UTC().Format(time.RFC3339)
+	var retired []string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /admin/users":
+			io.WriteString(w, `[{"login":"ws-alice"}]`)
+		case "GET /users/ws-alice/keys":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 3, "title": hosts.BuildGatewayKeyTitle("gw/gone"), "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g", "created_at": stale}})
+		case "DELETE /admin/users/ws-alice/keys/3":
+			retired = append(retired, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Error("unexpected request", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer api.Close()
+	host := func() (*hosts.GiteaGitHost, error) {
+		return hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: api.URL, Token: func() string { return "fixture" }})
+	}
+	sweep := gitHolderSweep{mode: "enforce", host: host, now: func() time.Time { return time.Unix(100, 0) }, log: func(string) {}, live: func(context.Context) (map[string]bool, error) {
+		return map[string]bool{"gw/pod": true}, nil
+	}}
+	if err := sweep.tick(t.Context()); err != nil || len(retired) != 1 {
+		t.Fatalf("sweep: %v %v", err, retired)
+	}
+}
+
+func TestLiveGitHoldersRefuseWithoutKubernetes(t *testing.T) {
+	d := &deploymentReconciler{}
+	if _, err := d.liveGitHolders(t.Context()); err == nil {
+		t.Fatal("read live holders without a pod inventory")
 	}
 }

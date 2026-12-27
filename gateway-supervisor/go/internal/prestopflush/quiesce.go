@@ -9,15 +9,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
-const PreStopSessionQuiesceTimeout = 5 * time.Second
+const (
+	PreStopSessionQuiesceTimeout = 5 * time.Second
+	preStopQuiesceConcurrency    = 4
+)
 
 type AgentSession struct {
 	Key       string `json:"key"`
@@ -30,28 +36,12 @@ type SessionReader interface {
 }
 
 const nodeSessionReaderScript = `
-import { createRequire } from 'node:module';
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
 const storePath = process.argv[1];
 if (!existsSync(storePath)) {
   process.stdout.write('[]');
-  process.exit(0);
-}
-const req = createRequire(process.env.OCTOGEE_CORE_RESOLVE_FROM || '/octogee/scripts/package.json');
-const pgMod = req('@octogee/core/agent-postgres');
-const anchor = pgMod.readPostgresAgentAnchor(storePath);
-if (anchor) {
-  try {
-    const rows = await pgMod.queryAgentStore(
-      anchor,
-      'SELECT session_key AS key, current_session_id AS "sessionId", status FROM $schema.session_nodes',
-    );
-    process.stdout.write(JSON.stringify(rows));
-  } finally {
-    await pgMod.closeAgentStorePools();
-  }
   process.exit(0);
 }
 const db = new DatabaseSync(storePath, { readOnly: true });
@@ -65,6 +55,7 @@ try {
 
 type NodeSessionReader struct {
 	LookupEnv func(string) string
+	AnchorOps runtimerestore.AnchorOps
 }
 
 func (r NodeSessionReader) ReadAgentSessions(ctx context.Context, stateDir, agentID string) ([]AgentSession, error) {
@@ -74,23 +65,48 @@ func (r NodeSessionReader) ReadAgentSessions(ctx context.Context, stateDir, agen
 	} else if err != nil {
 		return nil, err
 	}
+	lookup := r.LookupEnv
+	if lookup == nil {
+		lookup = os.Getenv
+	}
+	ops := r.AnchorOps
+	if ops == nil {
+		ops = runtimerestore.NodeAnchorOps{LookupEnv: lookup}
+	}
+	anchor, err := ops.ReadPostgresAgentAnchor(ctx, storePath)
+	if err != nil {
+		return nil, err
+	}
+	if anchor != nil {
+		rows, err := ops.QueryPostgresStore(
+			ctx,
+			*anchor,
+			`SELECT session_key AS key, current_session_id AS "sessionId", status FROM $schema.session_nodes`,
+		)
+		if err != nil {
+			return nil, err
+		}
+		sessions := make([]AgentSession, 0, len(rows))
+		for _, row := range rows {
+			key, _ := row["key"].(string)
+			sessionID, _ := row["sessionId"].(string)
+			status, _ := row["status"].(string)
+			sessions = append(sessions, AgentSession{
+				Key:       key,
+				SessionID: sessionID,
+				Status:    status,
+			})
+		}
+		return sessions, nil
+	}
 	nodeBin := "/usr/local/bin/node"
 	if _, err := os.Stat(nodeBin); err != nil {
 		nodeBin = "node"
 	}
 	cmd := exec.CommandContext(ctx, nodeBin, "--input-type=module", "-e", nodeSessionReaderScript, storePath)
-	lookup := r.LookupEnv
-	if lookup == nil {
-		lookup = os.Getenv
-	}
 	overrides := map[string]string{
 		"PATH":                     lookup("PATH"),
 		"OPENCLAW_AGENT_STORE_DSN": lookup("OPENCLAW_AGENT_STORE_DSN"),
-	}
-	if _, err := os.Stat("/octogee/scripts/package.json"); err == nil {
-		overrides["OCTOGEE_CORE_RESOLVE_FROM"] = "/octogee/scripts/package.json"
-	} else if _, err := os.Stat("package.json"); err == nil {
-		overrides["OCTOGEE_CORE_RESOLVE_FROM"] = "package.json"
 	}
 	var envList []string
 	for _, entry := range os.Environ() {
@@ -222,4 +238,37 @@ func QuiesceUserSessions(ctx context.Context, slug string, opts QuiesceOptions) 
 		}
 	}
 	return QuiesceResult{Drained: false, RunningCount: runningCount}, nil
+}
+
+func QuiesceUsers(ctx context.Context, slugs []string, opts QuiesceOptions) error {
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	deadline := nowFn().Add(opts.Timeout)
+	failures := make([]string, len(slugs))
+	slots := make(chan struct{}, preStopQuiesceConcurrency)
+	var wg sync.WaitGroup
+	for i, slug := range slugs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			userOpts := opts
+			userOpts.Timeout = deadline.Sub(nowFn())
+			res, err := QuiesceUserSessions(ctx, slug, userOpts)
+			if err != nil {
+				failures[i] = fmt.Sprintf("%s: %v", slug, err)
+			} else if !res.Drained {
+				failures[i] = fmt.Sprintf("%s: %d session(s) still running", slug, res.RunningCount)
+			}
+		}()
+	}
+	wg.Wait()
+	failures = slices.DeleteFunc(failures, func(f string) bool { return f == "" })
+	if len(failures) > 0 {
+		return fmt.Errorf("[prestop-flush] session quiesce incomplete: %s", strings.Join(failures, "; "))
+	}
+	return nil
 }

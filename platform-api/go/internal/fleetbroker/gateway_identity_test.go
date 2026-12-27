@@ -63,6 +63,9 @@ type migrationStore struct {
 func (s *migrationStore) Transaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
 	return fn(s)
 }
+func (s *migrationStore) ReadTransaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
+	return fn(s)
+}
 
 func (s *migrationStore) GetAudit(context.Context, string) (map[string]any, error) {
 	return s.audit, nil

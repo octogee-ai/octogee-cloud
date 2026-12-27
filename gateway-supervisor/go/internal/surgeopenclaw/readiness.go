@@ -5,11 +5,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
 )
 
 type ReadinessGate struct {
+	mu             sync.RWMutex
 	openclawDir    string
 	expectedPodUID string
 	markerPath     string
@@ -24,6 +26,8 @@ func NewReadinessGate(openclawDir string, expectedPodUID string) *ReadinessGate 
 }
 
 func (r *ReadinessGate) Hold() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	err := os.Remove(r.markerPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -44,7 +48,11 @@ func markerMatchesPod(raw any, expectedPodUID string) bool {
 }
 
 func (r *ReadinessGate) Released() (bool, error) {
-	raw, err := os.ReadFile(r.markerPath)
+	r.mu.RLock()
+	expected := r.expectedPodUID
+	markerPath := r.markerPath
+	r.mu.RUnlock()
+	raw, err := os.ReadFile(markerPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
@@ -55,10 +63,16 @@ func (r *ReadinessGate) Released() (bool, error) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return false, nil
 	}
-	return markerMatchesPod(decoded, r.expectedPodUID), nil
+	return markerMatchesPod(decoded, expected), nil
 }
 
 func (r *ReadinessGate) Release(targetPodUID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.writeMarkerLocked(targetPodUID)
+}
+
+func (r *ReadinessGate) writeMarkerLocked(targetPodUID string) error {
 	if err := os.MkdirAll(r.openclawDir, 0o755); err != nil {
 		return err
 	}
@@ -67,4 +81,29 @@ func (r *ReadinessGate) Release(targetPodUID string) error {
 		return err
 	}
 	return atomicfile.WriteFileStrictAtomically(r.markerPath, payload, 0o600)
+}
+
+// RebindPodUID updates the expected Pod UID after a Pod Snapshot wake. If the
+// readiness marker was already released on disk, it is atomically rewritten to
+// the new Pod UID; if readiness was held (no marker), it remains held.
+func (r *ReadinessGate) RebindPodUID(newPodUID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	prevExpected := r.expectedPodUID
+	r.expectedPodUID = newPodUID
+	raw, err := os.ReadFile(r.markerPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return nil
+	}
+	if !markerMatchesPod(decoded, prevExpected) && !markerMatchesPod(decoded, newPodUID) {
+		return nil
+	}
+	return r.writeMarkerLocked(newPodUID)
 }

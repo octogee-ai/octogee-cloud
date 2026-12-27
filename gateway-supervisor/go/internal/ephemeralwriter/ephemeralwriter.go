@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/servicelogger"
 )
 
@@ -101,7 +102,7 @@ func Claim(ctx context.Context, lookup func(string) string, client *http.Client)
 	}
 
 	if client == nil {
-		client = &http.Client{}
+		client = defaultHTTPClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -113,16 +114,19 @@ func Claim(ctx context.Context, lookup func(string) string, client *http.Client)
 		return nil
 	}
 	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	snippet := string(rawBody)
-	if len(snippet) > 300 {
-		snippet = snippet[:300]
-	}
+	snippet := jstext.Truncate(string(rawBody), 300)
 	return fmt.Errorf("fleet-broker POST %s → %d %s", routePath, resp.StatusCode, snippet)
 }
 
+var defaultHTTPClient = func() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.IdleConnTimeout = 90 * time.Second
+	return &http.Client{Transport: transport}
+}()
+
 func Run(_ []string) int {
 	logger := servicelogger.New("claim-ephemeral-writer")
-	if err := Claim(context.Background(), os.Getenv, &http.Client{}); err != nil {
+	if err := Claim(context.Background(), os.Getenv, defaultHTTPClient); err != nil {
 		logger.ErrorWithFields("Ephemeral writer claim failed", map[string]any{
 			"error": map[string]any{"message": err.Error()},
 		})

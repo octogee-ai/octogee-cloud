@@ -57,7 +57,7 @@ All of it is in the platform chart's values:
 The fleet controller reads the load balancer address of the Service named by
 its `GATEWAY_VM_BRIDGE_SERVICE` variable, `octogee-vm-bridge` by default, and
 gives it to each virtual machine
-([`fleet-controller/src/vm-gateway-runtime.ts`](../fleet-controller/src/vm-gateway-runtime.ts)).
+([`fleet-controller/go/internal/controller/vm.go`](../fleet-controller/go/internal/controller/vm.go)).
 
 ## Build and test
 

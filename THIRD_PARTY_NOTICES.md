@@ -8,8 +8,7 @@ The charts, browser assets and reference fixtures are checkout resources.
 
 Cloud uses OpenClaw conventions in the shared identity and tool formatting
 helpers, gateway authentication, configuration patches and storage adapters.
-See the [runtime compatibility notes](docs/openclaw-compatibility.md),
-[browser asset credits](gateway-edge/src/vendor/openclaw-browser-resources/LICENSES.txt)
+See the [runtime compatibility notes](docs/openclaw-compatibility.md)
 and [Control UI fixture](tests/fixtures/agent-conversation/openclaw-control-ui-reference.json).
 
 [Earlier OpenClaw source](https://github.com/openclaw/openclaw/blob/v2026.2.1/LICENSE)

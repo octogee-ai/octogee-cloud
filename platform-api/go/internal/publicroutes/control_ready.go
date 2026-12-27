@@ -22,6 +22,15 @@ func ControlServing(ctx context.Context, store UserGatewaysStore, root *platform
 	live := *root.LiveRelease
 	rolling := live != root.DesiredRelease
 	if (rolling || requireFresh) && !dashboardFresh(reg.Heartbeat, now.UnixMilli()) {
+		if !rolling && reg.Release == live {
+			if reader, ok := store.(interface {
+				GetGatewaySleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
+			}); ok {
+				if sleepState, serr := reader.GetGatewaySleepState(ctx, root.GatewayID); serr == nil && sleepState != nil && sleepState.SleepState != platformstate.SleepStateAwake {
+					return true, nil
+				}
+			}
+		}
 		return false, nil
 	}
 	if !rolling {

@@ -15,6 +15,31 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NOVNC_VERSION="${NOVNC_VERSION:-1.7.0}"
 NOVNC_SHA256="${NOVNC_SHA256:-b1003a11b6e6e8d8f7f5e5586daae7f8ca651d8aee0aa155ff9ac841c48f52c6}"
 WEBSOCKIFY_VERSION="${WEBSOCKIFY_VERSION:-0.13.0}"
+# Optional distro-agnostic NVIDIA OpenShell release tarball pin (no snapd required).
+# Verified official NVIDIA OpenShell v0.1.12 release SHA-256 digests from
+# https://github.com/ai-openshell/openshell/releases/tag/v0.1.12.
+# Set OCTOGEE_INSTALL_OPENSHELL=1 to opt into installing the pinned v0.1.12 CLI and
+# gateway daemon binaries automatically, or pass explicit OPENSHELL_SHA256 (and
+# optionally OPENSHELL_GATEWAY_SHA256) overrides. Left disabled by default
+# (OCTOGEE_INSTALL_OPENSHELL=0) so customize.sh never downloads unless opted in.
+OPENSHELL_PINNED_VERSION="0.1.12"
+OPENSHELL_PINNED_CLI_SHA256_X86_64="c7a405a031cd2900d04a6489980a01653b6adac003b821dba0d5cc0e46240b5d"
+OPENSHELL_PINNED_CLI_SHA256_AARCH64="8eb74835466f39ca82d053462441680704b858410eacc42a9d5d9b735ea9f6bd"
+OPENSHELL_PINNED_GATEWAY_SHA256_X86_64="7bc66d05fce1f374f5d1b3a03b85ffb3feeb89a90c3caec60fed597b7577b6b5"
+OPENSHELL_PINNED_GATEWAY_SHA256_AARCH64="bff0f1361bcf15a30f87785aff6ae8882ed9a087662b0a57edb7fd008fdc1599"
+OPENSHELL_PINNED_SANDBOX_SHA256_AARCH64="07843e91676a078374b538fea167e7b2617215a7fb13426b10b3329718d43314"
+OPENSHELL_PINNED_SANDBOX_SHA256_X86_64="7e6c96f67a13edbbc6f2c7e15ba449301e8279757e22c9c0bc8c94735d3a994e"
+OPENSHELL_PINNED_DRIVER_SHA256_X86_64="ac78851c1913aebde0fa952266f8cdd77515b67941ed3abaa165e81fd4733efc"
+OPENSHELL_PINNED_DRIVER_SHA256_AARCH64="4e9e7d5cf543296038d632f5d9b785417246a631b7d93c766fc61215632632de"
+OCTOGEE_INSTALL_OPENSHELL="${OCTOGEE_INSTALL_OPENSHELL:-0}"
+OPENSHELL_VERSION="${OPENSHELL_VERSION:-${OPENSHELL_PINNED_VERSION}}"
+OPENSHELL_ARCH="${OPENSHELL_ARCH:-x86_64}"
+OPENSHELL_SHA256="${OPENSHELL_SHA256:-}"
+OPENSHELL_RELEASE_BASE_URL="${OPENSHELL_RELEASE_BASE_URL:-https://github.com/ai-openshell/openshell/releases/download}"
+OPENSHELL_TARBALL_URL="${OPENSHELL_TARBALL_URL:-${OPENSHELL_RELEASE_BASE_URL}/v${OPENSHELL_VERSION}/openshell-${OPENSHELL_ARCH}-unknown-linux-musl.tar.gz}"
+OPENSHELL_GATEWAY_SHA256="${OPENSHELL_GATEWAY_SHA256:-}"
+OPENSHELL_GATEWAY_TARBALL_URL="${OPENSHELL_GATEWAY_TARBALL_URL:-${OPENSHELL_RELEASE_BASE_URL}/v${OPENSHELL_VERSION}/openshell-gateway-${OPENSHELL_ARCH}-unknown-linux-gnu.tar.gz}"
+OPENSHELL_INSTALL_DIR="${OPENSHELL_INSTALL_DIR:-/usr/local/bin}"
 
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S) [customize]" "$*"; }
 
@@ -31,7 +56,12 @@ record_image_identity() {
   local installed
   installed="$(omarchy version)" || return 1
   [[ "$installed" == "$OMARCHY_PACKAGE_VERSION" ]] || { echo "installed Omarchy $installed does not match pinned package $OMARCHY_PACKAGE_VERSION" >&2; return 1; }
-  printf 'OMARCHY_ISO_VERSION=%s\nOMARCHY_VERSION=%s\nIMAGE_NAME=%s\n' "$OMARCHY_VERSION" "$installed" "$IMAGE_NAME" > /etc/octogee-computer.env
+  {
+    printf 'OMARCHY_ISO_VERSION=%s\nOMARCHY_VERSION=%s\nIMAGE_NAME=%s\n' "$OMARCHY_VERSION" "$installed" "$IMAGE_NAME"
+    if [[ -n "${OPENSHELL_VERSION:-}" ]] && { [[ -x "${OPENSHELL_INSTALL_DIR:-/usr/local/bin}/openshell" ]] || [[ -x "${OPENSHELL_INSTALL_DIR:-/usr/local/bin}/openshell-gateway" ]]; }; then
+      printf 'OPENSHELL_VERSION=%s\n' "$OPENSHELL_VERSION"
+    fi
+  } > /etc/octogee-computer.env
 }
 
 enroll_boot_unlock_key() {
@@ -80,6 +110,98 @@ with tempfile.NamedTemporaryFile(dir=script.parent, prefix=".omarchy-sleep-lock-
     finally:
         pending.unlink(missing_ok=True)
 PYTHON
+}
+
+install_openshell_tarball() {
+  local label="$1" url="$2" sha256="$3" binary_name="$4" install_dir="$5"
+  [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] || {
+    echo "customize.sh: ${label} must be a 64-character lowercase hex SHA-256 digest (refusing unverified download)" >&2
+    return 1
+  }
+  local tmp bin status=0
+  tmp="$(mktemp -d)"
+  if curl -fsSL "$url" -o "$tmp/release.tgz" \
+    && printf '%s  %s\n' "$sha256" "$tmp/release.tgz" | sha256sum -c --quiet - \
+    && mkdir -p "$tmp/extract" \
+    && tar -xzf "$tmp/release.tgz" -C "$tmp/extract"; then
+    bin="$(find "$tmp/extract" -type f -name "$binary_name" -print -quit)"
+    if [[ -z "$bin" ]]; then
+      echo "customize.sh: ${label} archive did not contain binary ${binary_name}" >&2
+      status=1
+    elif ! install -d -m 0755 "$install_dir" || ! install -m 0755 "$bin" "${install_dir}/${binary_name}"; then
+      status=1
+    fi
+  else
+    status=1
+  fi
+  rm -rf "$tmp"
+  return "$status"
+}
+
+install_openshell() {
+  case "$OCTOGEE_INSTALL_OPENSHELL" in
+    0|1) ;;
+    *)
+      echo "customize.sh: invalid OCTOGEE_INSTALL_OPENSHELL: $OCTOGEE_INSTALL_OPENSHELL (expected 0 or 1)" >&2
+      return 1
+      ;;
+  esac
+  if [[ "$OCTOGEE_INSTALL_OPENSHELL" != 1 && -z "$OPENSHELL_SHA256" && -z "$OPENSHELL_GATEWAY_SHA256" ]]; then
+    log "openshell ${OPENSHELL_VERSION} skipped (set OPENSHELL_SHA256 or OCTOGEE_INSTALL_OPENSHELL=1 to install verified release tarball)"
+    return 0
+  fi
+  [[ "$OPENSHELL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]] || {
+    echo "customize.sh: invalid OPENSHELL_VERSION: $OPENSHELL_VERSION" >&2
+    return 1
+  }
+  [[ "$OPENSHELL_ARCH" =~ ^(x86_64|aarch64)$ ]] || {
+    echo "customize.sh: unsupported OPENSHELL_ARCH: $OPENSHELL_ARCH" >&2
+    return 1
+  }
+  local cli_sha256="$OPENSHELL_SHA256"
+  local gw_sha256="$OPENSHELL_GATEWAY_SHA256" sandbox_sha256="" driver_sha256=""
+  if [[ "$OCTOGEE_INSTALL_OPENSHELL" == 1 ]]; then
+    if [[ "$OPENSHELL_VERSION" == "$OPENSHELL_PINNED_VERSION" ]]; then
+      if [[ -z "$cli_sha256" ]]; then
+        case "$OPENSHELL_ARCH" in
+          x86_64) cli_sha256="$OPENSHELL_PINNED_CLI_SHA256_X86_64" ;;
+          aarch64) cli_sha256="$OPENSHELL_PINNED_CLI_SHA256_AARCH64" ;;
+        esac
+      fi
+      if [[ "$OPENSHELL_ARCH" == x86_64 ]]; then
+        gw_sha256="${gw_sha256:-$OPENSHELL_PINNED_GATEWAY_SHA256_X86_64}"
+        sandbox_sha256="$OPENSHELL_PINNED_SANDBOX_SHA256_X86_64"
+        driver_sha256="$OPENSHELL_PINNED_DRIVER_SHA256_X86_64"
+      else
+        gw_sha256="${gw_sha256:-$OPENSHELL_PINNED_GATEWAY_SHA256_AARCH64}"
+        sandbox_sha256="$OPENSHELL_PINNED_SANDBOX_SHA256_AARCH64"
+        driver_sha256="$OPENSHELL_PINNED_DRIVER_SHA256_AARCH64"
+      fi
+    elif [[ -z "$cli_sha256" && -z "$gw_sha256" ]]; then
+      echo "customize.sh: no pinned OpenShell SHA-256 for version ${OPENSHELL_VERSION} (${OPENSHELL_ARCH}); pass explicit OPENSHELL_SHA256" >&2
+      return 1
+    fi
+  fi
+  if [[ -n "$cli_sha256" ]]; then
+    log "openshell ${OPENSHELL_VERSION} (${OPENSHELL_ARCH} musl tarball)"
+    install_openshell_tarball "OPENSHELL_SHA256" "$OPENSHELL_TARBALL_URL" "$cli_sha256" "openshell" "$OPENSHELL_INSTALL_DIR"
+    "${OPENSHELL_INSTALL_DIR}/openshell" --version >/dev/null
+  fi
+  if [[ -n "$gw_sha256" ]]; then
+    log "openshell-gateway ${OPENSHELL_VERSION} (${OPENSHELL_ARCH} tarball)"
+    install_openshell_tarball "OPENSHELL_GATEWAY_SHA256" "$OPENSHELL_GATEWAY_TARBALL_URL" "$gw_sha256" "openshell-gateway" "$OPENSHELL_INSTALL_DIR"
+  fi
+  if [[ -n "$sandbox_sha256" ]]; then
+    install_openshell_tarball "OPENSHELL_SANDBOX_SHA256" \
+      "${OPENSHELL_RELEASE_BASE_URL}/v${OPENSHELL_VERSION}/openshell-sandbox-${OPENSHELL_ARCH}-unknown-linux-musl.tar.gz" \
+      "$sandbox_sha256" "openshell-sandbox" "$OPENSHELL_INSTALL_DIR"
+    install_openshell_tarball "OPENSHELL_DRIVER_SHA256" \
+      "${OPENSHELL_RELEASE_BASE_URL}/v${OPENSHELL_VERSION}/openshell-driver-docker-${OPENSHELL_ARCH}-unknown-linux-gnu.tar.gz" \
+      "$driver_sha256" "openshell-driver-docker" "$OPENSHELL_INSTALL_DIR"
+  fi
+  if [[ "${BASE_ONLY:-0}" != 1 ]]; then
+    systemctl enable octo-openshell-gateway.service
+  fi
 }
 
 log "packages from the Arch Linux Archive snapshot ${ARCH_SNAPSHOT}"
@@ -140,11 +262,15 @@ log "desktop session files"
 configure_omarchy_suspend_lock /usr/bin/omarchy-system-sleep-lock
 cp -R --no-preserve=all "$HERE/desktop-rootfs/." /
 cp -R --no-preserve=all "$HERE/rootfs/." /
-chown -R root:root /usr/local/bin/octo-shims /usr/share/omarchy/octo-desktop /etc/systemd/system/octo-*.service /etc/systemd/system/octo-*.timer /etc/systemd/logind.conf.d/octo-desktop.conf /etc/modules-load.d/octo-desktop.conf /etc/sudoers.d/octo-desktop /usr/local/bin/octo-desktop-* /usr/local/bin/octo-metadata-ssh-keys
-chmod 0755 /usr/local/bin/octo-desktop-* /usr/local/bin/octo-shims/* /usr/local/bin/octo-metadata-ssh-keys /usr/local/bin/octo-gateway-agent /usr/local/bin/octo-gateway-firewall /usr/local/bin/octo-grow-root /usr/local/bin/octo-home-disk /usr/local/bin/octo-home-migrate /usr/local/bin/octo-home-recovery /usr/local/bin/octo-scratch-storage /usr/local/bin/octo-limine-enroll /usr/local/bin/octo-desktop-tool-storage /usr/local/bin/docker-credential-octogee
+chown -R root:root /usr/local/bin/octo-shims /usr/share/omarchy/octo-desktop /etc/systemd/system/octo-*.service /etc/systemd/system/octo-*.timer /etc/systemd/logind.conf.d/octo-desktop.conf /etc/modules-load.d/octo-desktop.conf /etc/sudoers.d/octo-desktop /etc/octogee /usr/local/bin/octo-desktop-* /usr/local/bin/octo-metadata-ssh-keys /usr/local/bin/octo-openshell-gateway /usr/local/bin/octo-openshell-bridge /usr/local/bin/octo-openshell-quota
+chmod 0755 /usr/local/bin/octo-desktop-* /usr/local/bin/octo-shims/* /usr/local/bin/octo-metadata-ssh-keys /usr/local/bin/octo-gateway-agent /usr/local/bin/octo-gateway-firewall /usr/local/bin/octo-openshell-gateway /usr/local/bin/octo-openshell-bridge /usr/local/bin/octo-openshell-quota /usr/local/bin/octo-grow-root /usr/local/bin/octo-home-disk /usr/local/bin/octo-home-migrate /usr/local/bin/octo-home-recovery /usr/local/bin/octo-scratch-storage /usr/local/bin/octo-limine-enroll /usr/local/bin/octo-desktop-tool-storage /usr/local/bin/docker-credential-octogee
+chmod 0644 /etc/octogee/openshell-builder-policy.yaml
+install -d -o root -g root -m 0700 /var/lib/octogee/openshell
 chmod 0440 /etc/sudoers.d/octo-desktop
 rm -f /etc/sudoers.d/zz-octo-nopasswd /etc/sudoers.d/zz-octo-build
 visudo -cf /etc/sudoers.d/octo-desktop >/dev/null
+
+install_openshell
 
 log "SSH authentication"
 usermod --password '!' root

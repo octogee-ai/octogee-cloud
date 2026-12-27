@@ -120,7 +120,7 @@ func readRuntimeImage(ctx context.Context, read ReadArtifact, digest string) (ru
 	return out, nil
 }
 
-var runtimeRoots = []string{"usr/local/lib/node_modules/openclaw", "usr/local/bin/node", "usr/local/bin/openclaw", "usr/local/bin/entrypoint.sh", "octogee/gateway/bundled-entrypoint-runner.sh", "opt/openclaw-runtime-deps", "octogee/extensions", "usr/lib", "lib", "lib64", "etc/ld.so.conf", "etc/ld.so.conf.d", "etc/ld.so.cache", "etc/ld.so.preload"}
+var runtimeRoots = []string{"usr/local/lib/node_modules/openclaw", "opt/openclaw-aot", "usr/local/bin/node", "usr/local/bin/openclaw", "usr/local/bin/entrypoint.sh", "octogee/gateway/bundled-entrypoint-runner.sh", "opt/openclaw-runtime-deps", "octogee/extensions", "usr/lib", "lib", "lib64", "etc/ld.so.conf", "etc/ld.so.conf.d", "etc/ld.so.cache", "etc/ld.so.preload"}
 
 func runtimePath(name string) (inside, ancestor bool) {
 	for _, root := range runtimeRoots {
@@ -254,12 +254,12 @@ func scanRuntimeLayer(ctx context.Context, read ReadArtifact, d descriptor, file
 
 var ErrRuntimeDifferent = errors.New("verified OpenClaw runtimes differ")
 
-func CompareRuntime(ctx context.Context, read ReadArtifact, source, target string) error {
-	left, err := readRuntimeImage(ctx, read, source)
+func CompareRuntime(ctx context.Context, readSource, readTarget ReadArtifact, source, target string) error {
+	left, err := readRuntimeImage(ctx, readSource, source)
 	if err != nil {
 		return err
 	}
-	right, err := readRuntimeImage(ctx, read, target)
+	right, err := readRuntimeImage(ctx, readTarget, target)
 	if err != nil {
 		return err
 	}
@@ -285,9 +285,10 @@ func CompareRuntime(ctx context.Context, read ReadArtifact, source, target strin
 	}
 	remaining := int64(512 << 20)
 	files := [2]map[string]fileProof{{}, {}}
+	readers := [2]ReadArtifact{readSource, readTarget}
 	for n, tail := range tails {
 		for _, d := range tail {
-			if err := scanRuntimeLayer(ctx, read, d, files[n], &remaining); err != nil {
+			if err := scanRuntimeLayer(ctx, readers[n], d, files[n], &remaining); err != nil {
 				return err
 			}
 		}

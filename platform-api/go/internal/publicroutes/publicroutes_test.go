@@ -282,6 +282,24 @@ func TestPureGoAvatarRenderAndProfileAppearance(t *testing.T) {
 		t.Fatalf("expected external href SVG to fail")
 	}
 
+	coralSVG := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><rect width="256" height="256" rx="48" fill="#0E3D4A"/><path d="M128 22l6.5 13.9 15.2 1.8-11.2 10.6 2.9 15-13.4-7.4-13.4 7.4 2.9-15L106.3 37.7l15.2-1.8z" fill="#FFD36B"/><circle cx="128" cy="128" r="50" fill="#FF9A8A"/></svg>`
+	svgOut, err := RenderAvatarPNG([]byte(coralSVG))
+	if err != nil {
+		t.Fatalf("RenderAvatarPNG(svg): %v", err)
+	}
+	svgImg, err := png.Decode(bytes.NewReader(svgOut))
+	if err != nil {
+		t.Fatalf("decode svg png: %v", err)
+	}
+	starR, starG, starB, starA := svgImg.At(128, 44).RGBA()
+	if starA == 0 || starR>>8 < 240 || starG>>8 < 200 || starB>>8 > 130 {
+		t.Fatalf("expected gold star pixel at (128,44), got rgba(%d,%d,%d,%d)", starR>>8, starG>>8, starB>>8, starA>>8)
+	}
+	bodyR, bodyG, bodyB, bodyA := svgImg.At(128, 128).RGBA()
+	if bodyA == 0 || bodyR>>8 < 240 || bodyG>>8 < 140 || bodyG>>8 > 170 || bodyB>>8 < 120 || bodyB>>8 > 155 {
+		t.Fatalf("expected coral body pixel at (128,128), got rgba(%d,%d,%d,%d)", bodyR>>8, bodyG>>8, bodyB>>8, bodyA>>8)
+	}
+
 	store := newFakePublicStore()
 	mmID := "mmuser12345678901234567890"
 	store.users["u1"] = &platformstate.PlatformUserRecord{UID: "u1", MattermostUserID: &mmID}
@@ -352,6 +370,11 @@ func TestUserGatewaysAndMattermostProxy(t *testing.T) {
 	}
 	store.releases[gwID] = []platformstate.GatewayRelease{{GatewayID: gwID, Release: 1}}
 	store.registry[gwID] = controlTestRegistry(gwID, time.Now().UnixMilli())
+	cfg := store.registry[gwID].Heartbeat["configStatus"].(map[string]any)
+	cfg["state"] = "clean"
+	cfg["acceptedCommit"] = "commit"
+	cfg["lastSyncedAt"] = "2026-12-14T00:00:00Z"
+	cfg["lastErrorCode"] = strings.Repeat("😀", 41)
 	store.assignments[gwID+":u1"] = platformstate.GatewayAssignment{GatewayID: gwID, UID: "u1", Slug: slug, State: "serving"}
 
 	verifier := testVerifier(map[string]middleware.AuthUser{
@@ -371,6 +394,18 @@ func TestUserGatewaysAndMattermostProxy(t *testing.T) {
 	gwHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"controlUiEnabled":true`) {
 		t.Fatalf("/gateways/me failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var result struct {
+		Gateways []struct {
+			ConfigStatus map[string]string `json:"configStatus"`
+		} `json:"gateways"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || len(result.Gateways) != 1 {
+		t.Fatalf("gateway list: %v %s", err, rec.Body)
+	}
+	if got := result.Gateways[0].ConfigStatus; len(got) != 3 || got["state"] != "clean" || got["acceptedCommit"] != "commit" || got["lastSyncedAt"] != cfg["lastSyncedAt"] {
+		t.Fatalf("unexpected public config status: %#v", got)
 	}
 
 	tReq := httptest.NewRequest(http.MethodPost, "/gateways/gw-alice/openclaw-ticket", nil)
@@ -538,8 +573,8 @@ func TestAdminRoutesAuthorizationAndCRUD(t *testing.T) {
 		method, body, fragment string
 		code                   int
 	}{
-		{"GET", "", "platform-openrouter/mistralai/mistral-medium-3", 200},
-		{"PUT", `{"freeTierModelRef":"platform-openrouter/mistralai/mistral-medium-3"}`, defaultUserAgentFallbackRef, 200},
+		{"GET", "", "platform-openrouter/mistralai/mistral-medium-3-5", 200},
+		{"PUT", `{"freeTierModelRef":"platform-openrouter/mistralai/mistral-medium-3-5"}`, defaultUserAgentFallbackRef, 200},
 		{"PUT", `{"freeTierModelRef":"platform-openai/gpt-6-luna","builderAgentFallbackModelRef":null}`, `"builderAgentFallbackModelRef":null`, 200},
 		{"PUT", `{"freeTierModelRef":"platform-openai/gpt-6-luna","opsAgentModelRef":"platform-openai/gpt-6-luna"}`, "invalid_model_ref", 400},
 	} {
@@ -552,7 +587,7 @@ func TestAdminRoutesAuthorizationAndCRUD(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct{ method, path string }{
-		{"POST", "/gateways"}, {"POST", "/users/u1/delete"}, {"GET", "/users"}, {"PUT", "/sizing-profiles/builder-1"}, {"GET", "/fleet/state"}, {"GET", "/placement-automation"}, {"POST", "/shared-gateways"}, {"GET", "/gateway-releases/example"},
+		{"POST", "/gateways"}, {"POST", "/users/u1/delete"}, {"GET", "/users"}, {"PUT", "/sizing-profiles/builder-1"}, {"GET", "/fleet/state"}, {"POST", "/shared-gateways"}, {"GET", "/gateway-releases/example"},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
 		req.Header.Set("Authorization", "Bearer adm")
@@ -644,5 +679,89 @@ func TestWorkspaceNativeAccessAndMountClusterRoutes(t *testing.T) {
 	clusterMux.ServeHTTP(admRec, admReq)
 	if admRec.Code != http.StatusOK || !strings.Contains(admRec.Body.String(), `"/health"`) {
 		t.Fatalf("mounted admin route failed: %d %s", admRec.Code, admRec.Body.String())
+	}
+}
+
+func TestGatewayConfigStatusRequiresServingGateway(t *testing.T) {
+	reg := controlTestRegistry("gw", 0)
+	cfg := reg.Heartbeat["configStatus"].(map[string]any)
+	cfg["state"] = "error"
+	cfg["lastErrorCode"] = "SYNC_FAILED"
+	if got := gatewayConfigStatus(&reg, "gw"); len(got) != 2 || got["lastErrorCode"] != "SYNC_FAILED" {
+		t.Fatalf("unexpected public fields: %v", got)
+	}
+	if gatewayConfigStatus(&reg, "other") != nil {
+		t.Fatal("mismatched gateway")
+	}
+	reg.Lifecycle = "retired"
+	if gatewayConfigStatus(&reg, "gw") != nil {
+		t.Fatal("non-serving gateway")
+	}
+	reg.Lifecycle = "serving"
+	cfg["state"] = "unknown"
+	if gatewayConfigStatus(&reg, "gw") != nil {
+		t.Fatal("unrecognized state")
+	}
+}
+
+func TestAdminCORSPreflightAndRateLimitHeaders(t *testing.T) {
+	store := newFakePublicStore()
+	t.Setenv("DEPLOYMENT_TARGET_ID", "test-target")
+
+	mux := http.NewServeMux()
+	MountClusterRoutes(mux, ClusterMountConfig{
+		AdminHandler: NewAdminHandler(AdminDeps{
+			Store:       store,
+			VerifyToken: testVerifier(map[string]middleware.AuthUser{"adm": {UID: "admin-1", IsAdmin: true}}),
+			Limiter:     middleware.NewRateLimiter(2, time.Minute, nil, nil),
+		}),
+	})
+	h := server.Wrap(mux, server.Options{
+		AllowedOrigins: []string{"https://app.example.com"},
+	})
+
+	const origin = "https://app.example.com"
+	call := func(method string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/admin/platform-config", nil)
+		req.Header.Set("Origin", origin)
+		if method != http.MethodOptions {
+			req.Header.Set("Authorization", "Bearer adm")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for i := 0; i < 3; i++ {
+		opt := call(http.MethodOptions)
+		if opt.Code != http.StatusNoContent ||
+			opt.Header().Get("Access-Control-Allow-Origin") != origin ||
+			opt.Header().Get("Access-Control-Max-Age") != "3600" {
+			t.Fatalf("preflight %d failed: code=%d headers=%+v", i+1, opt.Code, opt.Header())
+		}
+	}
+
+	for i := 0; i < 2; i++ {
+		ok := call(http.MethodGet)
+		if ok.Code != http.StatusOK {
+			t.Fatalf("GET %d = %d, want 200 (preflights should not consume rate limit)", i+1, ok.Code)
+		}
+	}
+
+	limited := call(http.MethodGet)
+	if limited.Code != http.StatusTooManyRequests {
+		t.Fatalf("3rd GET = %d, want 429", limited.Code)
+	}
+	if limited.Header().Get("Access-Control-Allow-Origin") != origin ||
+		limited.Header().Get("Access-Control-Allow-Credentials") != "true" ||
+		limited.Header().Get("Vary") != "Origin" {
+		t.Fatalf("429 response missing CORS headers: %+v", limited.Header())
+	}
+
+	afterLimitOpt := call(http.MethodOptions)
+	if afterLimitOpt.Code != http.StatusNoContent ||
+		afterLimitOpt.Header().Get("Access-Control-Allow-Origin") != origin ||
+		afterLimitOpt.Header().Get("Access-Control-Max-Age") != "3600" {
+		t.Fatalf("preflight after 429 failed: code=%d headers=%+v", afterLimitOpt.Code, afterLimitOpt.Header())
 	}
 }

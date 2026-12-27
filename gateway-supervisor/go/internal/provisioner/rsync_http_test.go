@@ -4,18 +4,24 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
 
 func TestRsyncAttemptFence(t *testing.T) {
@@ -62,28 +68,59 @@ func TestRsyncStagingScope(t *testing.T) {
 	}
 }
 
-func TestNativeRsyncSigned(t *testing.T) {
+func requireLinuxRsync(t *testing.T) {
+	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("requires Linux rsync 3 and openssl")
 	}
 	if _, err := os.Stat(rsyncBin); err != nil {
 		t.Skip("requires rsync")
 	}
-	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/internal/fleet/user-snapshot":
-			fmt.Fprint(w, `{"user":{"uid":"u","slug":"alice","gatewayId":"src","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"test"}}`)
-		case "/internal/fleet/uid-for-slug":
-			fmt.Fprint(w, `{"uid":"u"}`)
-		case "/internal/fleet/assignment-roster":
-			fmt.Fprint(w, `{"assignments":[{"uid":"u","epoch":1,"state":"quiescing"}]}`)
-		case "/internal/fleet/agent-anchors/read":
-			fmt.Fprint(w, `{"anchors":[{"agentId":"octogee-alice-coach","storeId":"11111111-aaaa-bbbb-cccc-dddddddddddd","schema":"test"}]}`)
-		default:
-			http.NotFound(w, r)
+}
+
+type signedTransfer struct {
+	from, to *MigrationHTTPState
+	src, dst string
+	call     func(*MigrationHTTPState, string, map[string]any, int) map[string]any
+}
+
+type platformAnswers func(path string) (status int, body string, err error)
+
+func (answer platformAnswers) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		_ = r.Body.Close()
+	}
+	status, body, err := answer(r.URL.Path)
+	if errors.Is(err, context.DeadlineExceeded) {
+		<-r.Context().Done()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+}
+
+// override may replace a platform answer: status zero keeps the usual one, and
+// context.DeadlineExceeded leaves the request without an answer.
+func newSignedTransfer(t *testing.T, override platformAnswers) signedTransfer {
+	t.Helper()
+	answers := map[string]string{
+		"/internal/fleet/user-snapshot":      `{"user":{"uid":"u","slug":"alice","gatewayId":"src","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"test"}}`,
+		"/internal/fleet/uid-for-slug":       `{"uid":"u"}`,
+		"/internal/fleet/assignment-roster":  `{"assignments":[{"uid":"u","epoch":1,"state":"quiescing"}]}`,
+		"/internal/fleet/agent-anchors/read": `{"anchors":[{"agentId":"octogee-alice-coach","storeId":"11111111-aaaa-bbbb-cccc-dddddddddddd","schema":"test"}]}`,
+	}
+	platform := &http.Client{Transport: platformAnswers(func(path string) (int, string, error) {
+		if override != nil {
+			if status, body, err := override(path); status != 0 || err != nil {
+				return status, body, err
+			}
 		}
-	}))
-	defer broker.Close()
+		if body, ok := answers[path]; ok {
+			return http.StatusOK, body, nil
+		}
+		return http.StatusNotFound, "{}", nil
+	})}
 	fixture := filepath.Join(t.TempDir(), "fixture")
 	if err := os.WriteFile(fixture, []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
@@ -99,7 +136,7 @@ func TestNativeRsyncSigned(t *testing.T) {
 		case "OCTOGEE_API_SA_TOKEN_PATH", "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH":
 			return fixture
 		case "FLEET_BROKER_URL", "OCTOGEE_API_URL":
-			return broker.URL
+			return "http://platform.test"
 		case "POD_UID":
 			return "pod"
 		case "MIGRATION_RSYNC_PORT":
@@ -108,24 +145,29 @@ func TestNativeRsyncSigned(t *testing.T) {
 		return ""
 	}
 	pub, key := testEd25519Pair(t)
-	src, dst := t.TempDir(), t.TempDir()
-	source := &LifecycleService{Broker: NewProvisionerBroker("src", "r", env, broker.Client())}
-	state := func(id, dir string, life *LifecycleService) *MigrationHTTPState {
-		return &MigrationHTTPState{GatewayID: id, OpenClawDir: dir, PublicKey: pub, LookupEnv: env, Runtime: NewRuntimeTracker(), Lifecycle: life, ReadImportPermit: func(context.Context, string) (string, error) { return "permitted", nil }}
-	}
-	from, to := state("src", src, source), state("dst", dst, &LifecycleService{})
-	defer func() {
-		if to.receiving != nil {
-			to.receiving.close()
-		}
-	}()
-	call := signedTransferCall(t, key)
-	for _, rel := range []string{"customers/alice/data", "customers/alice/workspace/.mounted", "customers/alice/.system/.mounted", "agents/octogee-alice-coach/openclaw-agent.sqlite", "customer-keys/alice/fixture", "customers/bob/other"} {
-		p := filepath.Join(src, rel)
-		if err = os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+	state := func(id string, life *LifecycleService) *MigrationHTTPState {
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err = os.WriteFile(p, []byte("fixture"), 0600); err != nil {
+		return &MigrationHTTPState{GatewayID: id, OpenClawDir: dir, PublicKey: pub, LookupEnv: env, Runtime: NewRuntimeTracker(), Lifecycle: life, ReadImportPermit: func(context.Context, string) (string, error) { return "permitted", nil }}
+	}
+	from := state("src", &LifecycleService{Broker: NewProvisionerBroker("src", "r", env, platform)})
+	to := state("dst", &LifecycleService{})
+	t.Cleanup(to.closeAllReceiving)
+	return signedTransfer{from, to, from.OpenClawDir, to.OpenClawDir, signedTransferCall(t, key)}
+}
+
+func TestNativeRsyncSigned(t *testing.T) {
+	requireLinuxRsync(t)
+	f := newSignedTransfer(t, nil)
+	from, to, src, dst, call := f.from, f.to, f.src, f.dst, f.call
+	for _, rel := range []string{"customers/alice/data", "customers/alice/workspace/.mounted", "customers/alice/.system/.mounted", "agents/octogee-alice-coach/openclaw-agent.sqlite", "customer-keys/alice/fixture", "customers/bob/other"} {
+		p := filepath.Join(src, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("fixture"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -152,9 +194,9 @@ func TestNativeRsyncSigned(t *testing.T) {
 		old := call(to, prepare, request(prepare, "old"), 200)
 		call(to, prepare, request(prepare, "old"), 409)
 		if mode == "pre" {
-			interruptTransfer(t, to.receiving.listener)
+			interruptTransfer(t, to.getReceiving("alice").listener)
 			call(to, finish, request(finish, "old"), 409)
-			if to.receiving != nil || dirExists(filepath.Join(dst, "customers")) {
+			if to.getReceiving("alice") != nil || dirExists(filepath.Join(dst, "customers")) {
 				t.Fatal("partial transfer survived an interruption")
 			}
 		}
@@ -180,7 +222,7 @@ func TestNativeRsyncSigned(t *testing.T) {
 		}
 	}
 	for _, rel := range []string{"agents", "customers/bob", "customers/alice/.system/.mounted"} {
-		if _, err = os.Lstat(filepath.Join(dst, rel)); !os.IsNotExist(err) {
+		if _, err := os.Lstat(filepath.Join(dst, rel)); !os.IsNotExist(err) {
 			t.Fatalf("published %s during pre-copy", rel)
 		}
 	}
@@ -198,7 +240,7 @@ func TestNativeRsyncSigned(t *testing.T) {
 }
 func TestRsyncTargetClaimBinding(t *testing.T) {
 	ctx := t.Context()
-	var changed atomic.Bool
+	var changed, changedOwner atomic.Bool
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -212,11 +254,15 @@ func TestRsyncTargetClaimBinding(t *testing.T) {
 			http.Error(w, "bad", 400)
 			return
 		}
+		owner := "abcdefghijklmnopqrstuvwxyz"
+		if changedOwner.Load() {
+			owner = "zyxwvutsrqponmlkjihgfedcba"
+		}
 		started := 12345
 		if changed.Load() {
 			started++
 		}
-		fmt.Fprintf(w, `{"assignment":{"uid":"u1","state":"quiescing","epoch":0},"migration":{"migrationId":"mig-test","sourceGatewayId":"src","sourceEpoch":0,"claimStartedAt":%d},"sharedToShared":true,"anchors":[{"agentId":"octogee-alice-coach","storeId":"11111111-aaaa-bbbb-cccc-dddddddddddd","schema":"coach"}]}`, started)
+		fmt.Fprintf(w, `{"assignment":{"uid":"u1","state":"quiescing","epoch":0},"migration":{"migrationId":"mig-test","sourceGatewayId":"src","sourceEpoch":0,"claimStartedAt":%d},"mattermostUserId":%q,"sharedToShared":true,"anchors":[{"agentId":"octogee-alice-coach","storeId":"11111111-aaaa-bbbb-cccc-dddddddddddd","schema":"coach"}]}`, started, owner)
 	}))
 	defer broker.Close()
 	fixture := filepath.Join(t.TempDir(), "fixture")
@@ -244,6 +290,19 @@ func TestRsyncTargetClaimBinding(t *testing.T) {
 	if err := handoff.Current(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if claim.roster.MattermostUserID != "abcdefghijklmnopqrstuvwxyz" {
+		t.Fatal("broker omitted the target owner")
+	}
+	old := claim
+	old.roster.MattermostUserID = ""
+	if rosterDigest(old) != rosterDigest(claim) {
+		t.Fatal("owner metadata invalidated a pre-upgrade publication")
+	}
+	changedOwner.Store(true)
+	if handoff.Current(ctx) == nil || workspace.Current(ctx) == nil {
+		t.Fatal("accepted changed Mattermost owner")
+	}
+	changedOwner.Store(false)
 	changed.Store(true)
 	if handoff.Current(ctx) == nil || workspace.Current(ctx) == nil {
 		t.Fatal("accepted a replaced migration claim")
@@ -277,4 +336,234 @@ func signedTransferRequest(t *testing.T, key ed25519.PrivateKey, id, op string, 
 	}
 	path := "/" + op + "/" + id
 	return string(raw), path, SignFleetHTTPRequest(key, FleetHTTPRequest{Method: "POST", Path: path, JobID: GatewayScopedJobID(body["migrationId"].(string), id), RawBody: string(raw)}, time.Now().UnixMilli())
+}
+
+func TestCopySharedSourceArgsUsesWholeFileWithoutCompression(t *testing.T) {
+	args := copySharedSourceArgs("/tmp/rules", "/tmp/stage")
+	for _, required := range []string{
+		"--whole-file", "--no-owner", "--no-group", "--no-devices", "--no-specials", "--no-links",
+		"--exclude=.octogee-snapshot", "--exclude=.octogee-codex-snapshots", "--exclude=/*/*/.system/.mounted",
+		"--exclude=/*/*/.system/.migrating-in", "--exclude=/*/*/.mounted", "--exclude=/*/*/.migrating-in.json",
+		"--recursive", "--from0", "--files-from=-", "--filter=merge /tmp/rules",
+	} {
+		if !slices.Contains(args, required) {
+			t.Fatalf("missing required flag %q in %v", required, args)
+		}
+	}
+	for _, forbidden := range []string{"--compress", "--compress-choice=zstd", "--checksum", "--inplace"} {
+		if slices.Contains(args, forbidden) {
+			t.Fatalf("unexpected flag %q in %v", forbidden, args)
+		}
+	}
+}
+
+func TestFinalStageReusesVerifiedPreCopyHardlinksAndPreservesSourceOnMutation(t *testing.T) {
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(base, rel, body string, mode os.FileMode) {
+		t.Helper()
+		full := filepath.Join(base, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(root, "customers/alice/unchanged.bin", strings.Repeat("u", 4096), 0600)
+	write(root, "customers/alice/modified.txt", "before", 0600)
+	write(root, "customers/alice/chmod-only.sh", "#!/bin/sh\necho hi\n", 0600)
+	write(root, "customers/alice/deleted.txt", "gone", 0600)
+	write(root, "git-metadata/alice/HEAD", "ref: refs/heads/main\n", 0600)
+	if err := WriteMigratingInPin(filepath.Join(root, "customers"), "alice", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &MigrationHTTPState{
+		GatewayID:   "dst",
+		OpenClawDir: root,
+		LookupEnv: func(k string) string {
+			if k == "POD_UID" {
+				return "pod-1"
+			}
+			return ""
+		},
+	}
+	preScope := transferScope{"mig-1", "alice", "pre"}
+	proof, err := m.preCopyReceipt(ctx, root, preScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preFile, err := publicationFile(root, "alice", "pre.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReceipt(preFile, proof); err != nil {
+		t.Fatal(err)
+	}
+
+	if m.seedFinalStage(transferScope{"mig-other", "alice", "final"}, t.TempDir()) {
+		t.Fatal("seeded final stage from mismatched migration receipt")
+	}
+
+	stage, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.seedFinalStage(transferScope{"mig-1", "alice", "final"}, stage) {
+		t.Fatal("expected verified pre-copy to seed final stage")
+	}
+
+	if _, err := os.Lstat(filepath.Join(stage, "customers/alice", MigratingInPinFile)); !os.IsNotExist(err) {
+		t.Fatalf("runtime marker leaked into seeded final stage: %v", err)
+	}
+	for _, rel := range []string{"customers/alice/unchanged.bin", "customers/alice/modified.txt", "customers/alice/chmod-only.sh", "git-metadata/alice/HEAD"} {
+		srcInfo, err := os.Lstat(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dstInfo, err := os.Lstat(filepath.Join(stage, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.SameFile(srcInfo, dstInfo) {
+			t.Fatalf("%s shared inode with pre-copy tree (must preserve Nlink == 1)", rel)
+		}
+		if stat, ok := dstInfo.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
+			t.Fatalf("%s nlink = %v, want 1", rel, stat)
+		}
+		if dstInfo.Size() != srcInfo.Size() || dstInfo.Mode().Perm() != srcInfo.Mode().Perm() {
+			t.Fatalf("%s metadata mismatch after seeding", rel)
+		}
+	}
+	if _, _, err := sourcetransferstage.AdmitSourceTree(stage, "alice", []sourcetransferstage.TransferSource{
+		{Cwd: stage, Path: filepath.Join("customers", "alice")},
+		{Cwd: stage, Path: filepath.Join("git-metadata", "alice")},
+	}); err != nil {
+		t.Fatalf("AdmitSourceTree rejected seeded final stage: %v", err)
+	}
+
+	seededUnchanged, err := os.Lstat(filepath.Join(stage, "customers/alice/unchanged.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(rsyncBin); err == nil {
+		srcTree, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(srcTree, "customers/alice/unchanged.bin", strings.Repeat("u", 4096), 0600)
+		if info, err := os.Lstat(filepath.Join(root, "customers/alice/unchanged.bin")); err == nil {
+			_ = os.Chtimes(filepath.Join(srcTree, "customers/alice/unchanged.bin"), info.ModTime(), info.ModTime())
+		}
+		write(srcTree, "customers/alice/modified.txt", "after-final-update", 0600)
+		write(srcTree, "customers/alice/chmod-only.sh", "#!/bin/sh\necho hi\n", 0755)
+		write(srcTree, "git-metadata/alice/HEAD", "ref: refs/heads/main\n", 0600)
+		if info, err := os.Lstat(filepath.Join(root, "git-metadata/alice/HEAD")); err == nil {
+			_ = os.Chtimes(filepath.Join(srcTree, "git-metadata/alice/HEAD"), info.ModTime(), info.ModTime())
+		}
+		cmd := rsyncCommand(ctx, "-a", "--relative", "--delete-delay", "--checksum", "--", "./customers/alice", "./git-metadata/alice", stage+"/")
+		cmd.Dir = srcTree
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("rsync final delta failed: %v: %s", err, out)
+		}
+		if err := os.Chmod(filepath.Join(stage, "customers/alice/chmod-only.sh"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		tmpMod := filepath.Join(stage, "customers/alice/.modified.tmp")
+		if err := os.WriteFile(tmpMod, []byte("after-final-update"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmpMod, filepath.Join(stage, "customers/alice/modified.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(stage, "customers/alice/deleted.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(stage, "customers/alice/chmod-only.sh"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dstUnchanged, err := os.Lstat(filepath.Join(stage, "customers/alice/unchanged.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(seededUnchanged, dstUnchanged) {
+		t.Fatal("unchanged file was rewritten instead of reused from seeded basis during mode=final delta")
+	}
+	if got, err := os.ReadFile(filepath.Join(stage, "customers/alice/modified.txt")); err != nil || string(got) != "after-final-update" {
+		t.Fatalf("final modified file = %q %v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "customers/alice/modified.txt")); err != nil || string(got) != "before" {
+		t.Fatalf("pre-copy modified file mutated = %q %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(stage, "customers/alice/deleted.txt")); !os.IsNotExist(err) {
+		t.Fatalf("deleted file survived in final stage: %v", err)
+	}
+	if dstChmod, err := os.Lstat(filepath.Join(stage, "customers/alice/chmod-only.sh")); err != nil || dstChmod.Mode().Perm() != 0755 {
+		t.Fatalf("final chmod-only file mode = %v %v", dstChmod, err)
+	}
+	if srcChmod, err := os.Lstat(filepath.Join(root, "customers/alice/chmod-only.sh")); err != nil || srcChmod.Mode().Perm() != 0600 {
+		t.Fatalf("pre-copy chmod-only file mode mutated = %v %v", srcChmod, err)
+	}
+	afterProof, err := m.preCopyReceipt(ctx, root, preScope)
+	if err != nil || afterProof != proof {
+		t.Fatalf("pre-copy receipt drifted after final delta: got %+v want %+v err=%v", afterProof, proof, err)
+	}
+
+	if err := os.Symlink("/etc/passwd", filepath.Join(root, "customers/alice/evil-link")); err != nil {
+		t.Fatal(err)
+	}
+	if m.seedFinalStage(transferScope{"mig-1", "alice", "final"}, t.TempDir()) {
+		t.Fatal("seeded final stage despite symlink in pre-copy tree")
+	}
+	if err := os.Remove(filepath.Join(root, "customers/alice/evil-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(preFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := clearMigratingInPin(filepath.Join(root, "customers"), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	retained, err := checkoutTrees(ctx, root, root, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	incomingFile, err := publicationFile(root, "alice", "incoming.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReceipt(incomingFile, incomingReceipt{
+		Migration: "mig-retained",
+		Gateway:   "dst",
+		Pod:       "pod-1",
+		Slug:      "alice",
+		Retained:  &retained,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	retainedStage, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.seedFinalStage(transferScope{"mig-retained", "alice", "final"}, retainedStage) {
+		t.Fatal("expected verified retained checkout to seed final stage")
+	}
+	srcInfo, err := os.Lstat(filepath.Join(root, "customers/alice/unchanged.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstInfo, err := os.Lstat(filepath.Join(retainedStage, "customers/alice/unchanged.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(srcInfo, dstInfo) || dstInfo.Size() != srcInfo.Size() {
+		t.Fatal("retained checkout file did not preserve Nlink == 1 copy in final stage")
+	}
 }

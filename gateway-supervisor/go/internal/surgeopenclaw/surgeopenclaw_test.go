@@ -343,6 +343,38 @@ func TestGateStateMachine(t *testing.T) {
 	}
 }
 
+func TestMigrationHeldGateStaysHeldWhenTheGuestRestarts(t *testing.T) {
+	for _, tc := range []struct {
+		role     string
+		released bool
+		hold     func(*Gate, MigrationRequest) (GateState, error)
+	}{
+		{"source", true, func(g *Gate, mig MigrationRequest) (GateState, error) {
+			mig.TargetPodUID = "pod-b"
+			return g.Hold("pod-a", mig)
+		}},
+		{"target", false, func(g *Gate, mig MigrationRequest) (GateState, error) {
+			mig.TargetPodUID = "pod-a"
+			return g.HydrateTarget("pod-a", mig)
+		}},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			dir := t.TempDir()
+			if _, err := NewGate(dir, nil).Ensure("pod-a", tc.released); err != nil {
+				t.Fatal(err)
+			}
+			held, err := tc.hold(NewGate(dir, nil), MigrationRequest{MigrationID: "mig-1", Slug: "alice"})
+			if err != nil || held.Role != tc.role || held.Mode != "held" {
+				t.Fatalf("hold: %+v %v", held, err)
+			}
+			rebooted, err := NewGate(dir, nil).Ensure("pod-a", true)
+			if err != nil || GatePhase(rebooted) != tc.role+"/held/held" || rebooted.MigrationID != "mig-1" || rebooted.Slug != "alice" {
+				t.Fatalf("restarted guest released its migration hold: %+v %v", rebooted, err)
+			}
+		})
+	}
+}
+
 func TestSupervisorUnixSocketAndLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	sock := shortTestSocket(t)

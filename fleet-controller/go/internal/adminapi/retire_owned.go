@@ -63,10 +63,6 @@ func handleRetireOwned(deps *ServerDeps) http.HandlerFunc {
 				writeJSON(w, 500, map[string]any{"error": errInternalError})
 			}
 		}
-		if err := checkClientPlacement(ctx, deps.Store); err != nil {
-			fail(err)
-			return
-		}
 		root, err := deps.Store.Gateways.GetRoot(ctx, q.target)
 		if err != nil {
 			fail(err)
@@ -131,7 +127,7 @@ func (q ownedRetirement) apply(ctx context.Context, tx *platformstate.Store, now
 	if e != nil {
 		return nil, e
 	}
-	if u == nil || ptrStringValue(u.Slug) != q.slug || u.Gateway != nil && u.Gateway.GatewayID == q.target || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.RuntimeReset != nil || u.Fences.Migration != nil {
+	if u == nil || ptrStringValue(u.Slug) != q.slug || u.Gateway != nil && u.Gateway.GatewayID == q.target || u.Fences.ComputerRecovery != nil || u.Fences.RestoreFence != nil || u.Fences.RuntimeResetPending() || u.Fences.Migration != nil {
 		return block("owner or recovery state changed")
 	}
 	if q.expectedStatus != "" {
@@ -152,6 +148,23 @@ func (q ownedRetirement) apply(ctx context.Context, tx *platformstate.Store, now
 	}
 	if activation != nil && (activationRecoveryPending(activation) || q.reason == "activation-failed" && activation.Status == "failed" && activation.SchedulerHandoffReleased != nil && !*activation.SchedulerHandoffReleased) {
 		return nil, ownedRefusal("source-recovery-pending", "activation source recovery is pending")
+	}
+	// An activation-failed request can be in flight when the empty guest
+	// parks. Bind the check to the allocation, even if a new demand replaced
+	// the user lease or a prewarm changed UpdatedBy. Legacy post-quiescence
+	// failures follow their separate, proven unmount and resume protocol.
+	if q.reason == "activation-failed" && root.Allocation.EphemeralHomeGiB == nil {
+		canonical := q.canonical("activate")
+		if root.DesiredStatus == "paused" && root.UpdatedBy == canonical {
+			return block("activation rollback owns the parked computer")
+		}
+		receipt, err := tx.Users.GetPlacementReceipt(ctx, q.uid, root.Allocation.LeaseID, q.generation, "activation-failed")
+		if err != nil {
+			return nil, err
+		}
+		if receipt["gatewayId"] == q.target && receipt["operationId"] == canonical && receipt["retirementOperationId"] == nil && rollbackUnmount(activation) == 0 {
+			return block("activation rollback retained the parked computer")
+		}
 	}
 	epoch := 0
 	if q.authority != "" {
@@ -175,13 +188,14 @@ func (q ownedRetirement) apply(ctx context.Context, tx *platformstate.Store, now
 		}
 	}
 	if q.recovery != "" {
-		rec, err := tx.Journal.GetRecoveryReceipt(ctx, q.recovery)
-		if err != nil {
-			return nil, err
+		recovered := q.id != "" && q.recovery == q.canonical("recover")
+		if recovered {
+			var err error
+			if recovered, err = RecoveredWithoutWorkload(ctx, tx, root); err != nil {
+				return nil, err
+			}
 		}
-		in, _ := rec["input"].(map[string]any)
-		proof, _ := rec["recovery_receipt"].(map[string]any)
-		if q.recovery != q.canonical("recover") || rec["kind"] != "recover-unreachable-disposable" || rec["status"] != "succeeded" || in["uid"] != q.uid || in["gatewayId"] != q.target || in["leaseId"] != q.id || rollbackNumber(in["generation"]) != int64(q.generation) || rollbackNumber(proof["schemaVersion"]) != 1 || rollbackNumber(proof["pods"]) != 0 {
+		if !recovered {
 			return block("zero-workload recovery receipt unavailable")
 		}
 	}
@@ -214,6 +228,23 @@ func (q ownedRetirement) apply(ctx context.Context, tx *platformstate.Store, now
 		return nil, err
 	}
 	return result, nil
+}
+
+// RecoveredWithoutWorkload reports that the recovery of an unreachable gateway
+// completed for its current allocation, with no pod left.
+func RecoveredWithoutWorkload(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot) (bool, error) {
+	a := root.Allocation
+	if a == nil || a.Generation < 1 || a.LeaseID == "" || a.ClaimedByUID == "" || a.ClaimedByUID != ptrStringValue(root.OwnerUID) {
+		return false, nil
+	}
+	rec, err := tx.Journal.GetRecoveryReceipt(ctx, leaseCommand{target: root.GatewayID, generation: a.Generation}.canonical("recover"))
+	if err != nil {
+		return false, err
+	}
+	in, _ := rec["input"].(map[string]any)
+	proof, _ := rec["recovery_receipt"].(map[string]any)
+	return rec["kind"] == "recover-unreachable-disposable" && rec["status"] == "succeeded" && in["uid"] == a.ClaimedByUID && in["gatewayId"] == root.GatewayID && in["leaseId"] == a.LeaseID &&
+		rollbackNumber(in["generation"]) == int64(a.Generation) && rollbackNumber(proof["schemaVersion"]) == 1 && rollbackNumber(proof["pods"]) == 0, nil
 }
 
 func verifiedEphemeralReturn(op platformstate.OperationRecord, epoch int) bool {

@@ -27,9 +27,13 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24.22.1
+          node-version: 24.24.0
       - name: Exercise chat, GitHub and promotion policy with local fixtures
         run: node --test deploy/connectors/*.test.mjs docs/examples/software-factory/*.test.mjs
+      - name: Check test hygiene ratchet (no new test-only prod exports or test source-scraping)
+        run: |
+          node --test scripts/ci/check-test-hygiene.test.mjs scripts/ci/clawsweeper-vertex-review.test.mjs scripts/ci/osv-scan-coverage.test.mjs scripts/ci/weekly-image-refresh.test.mjs
+          node scripts/ci/check-test-hygiene.mjs
       - name: Select package checks
         id: packages
         env:
@@ -60,7 +64,7 @@ jobs:
           fail-on-severity: moderate
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24.22.1
+          node-version: 24.24.0
       - name: Install pnpm
         run: npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund && node "$(npm root -g)/pnpm/install.js"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -103,12 +107,13 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24.22.1
+          node-version: 24.24.0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         if: matrix.go
         with:
-          go-version: "1.27.4"
-          cache: false
+          go-version: "1.27.5"
+          cache: true
+          cache-dependency-path: "**/go.sum"
       - name: Use the gateway image's npm
         if: matrix.gateway-npm
         run: npm install --global "npm@$(sed -n 's/^ARG NPM_VERSION=//p' gateway/Dockerfile.base)" --no-audit --no-fund
@@ -122,11 +127,11 @@ jobs:
           key: pnpm-store-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: |
             pnpm-store-${{ runner.os }}-node24-
-      - name: Install Helm 4.3.1
+      - name: Install Helm 4.3.3
         if: matrix.helm
         run: |
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/helm.tar.gz" https://get.helm.sh/helm-v4.3.1-linux-amd64.tar.gz
-          echo "0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b  $RUNNER_TEMP/helm.tar.gz" | sha256sum -c -
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/helm.tar.gz" https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+          echo "6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  $RUNNER_TEMP/helm.tar.gz" | sha256sum -c -
           sudo tar -xzf "$RUNNER_TEMP/helm.tar.gz" -C /usr/local/bin --strip-components=1 linux-amd64/helm
           helm version --short
       - name: Install PostgreSQL 16 with pgvector 0.8.7
@@ -141,7 +146,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 update
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends postgresql-16 'postgresql-16-pgvector=0.8.7-*'
       - name: Cache pinned OpenClaw checkout for core qualification
-        if: matrix.name == 'core'
+        if: matrix.name == 'core-postgres' || matrix.name == 'go-postgres' || matrix.name == 'go-postgres-fleet'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/openclaw-native-cache
@@ -164,7 +169,7 @@ jobs:
           GORACE: atexit_sleep_ms=0
           PACKAGE_CHECK: ${{ matrix.name }}
           pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
-          OCTOGEE_CI_NATIVE_CACHE_DIR: ${{ matrix.name == 'core' && format('{0}/openclaw-native-cache', runner.temp) || '' }}
+          OCTOGEE_CI_NATIVE_CACHE_DIR: ${{ (matrix.name == 'core-postgres' || matrix.name == 'go-postgres' || matrix.name == 'go-postgres-fleet') && format('{0}/openclaw-native-cache', runner.temp) || '' }}
         run: node scripts/ci/check-packages.mjs --run "$PACKAGE_CHECK"
 
   checks:

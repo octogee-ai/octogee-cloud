@@ -63,6 +63,162 @@ function findDoc(out: string, kind: string, name: string): string | null {
 }
 
 describe("glm-controller chart", () => {
+  it("scopes OpenShell staging to named gateways with immutable sandbox images", () => {
+    const image = "registry.example/sandbox@sha256:" + "a".repeat(64);
+    const settings = {
+      "global.computer.enabled": "true",
+      "global.computer.projectId": "octogee-test",
+      "global.computer.vmSpec.desktop": "omarchy",
+      "global.computer.kubernetesApiHost": "10.0.0.1",
+      "openShellCanary.builder.gatewayId": "gw-test",
+      "openShellCanary.builder.image": image,
+      "openShellCanary.shared.gatewayId": "shared-test",
+      "openShellCanary.shared.image": image,
+      "openShellCanary.shared.gatewayEndpoint": "https://workers.example:8080",
+      "openShellCanary.shared.networkPolicy.port": "8080",
+      "openShellCanary.shared.networkPolicy.egressCidrs[0]": "10.42.0.10/32",
+    };
+    expect(helmTemplate()).not.toContain("OPENSHELL");
+    const deployment = parse(findDoc(helmTemplate(settings), "Deployment", "glm-controller")!);
+    const env = Object.fromEntries(deployment.spec.template.spec.containers[0].env.map(
+      (entry: { name: string; value?: string }) => [entry.name, entry.value],
+    ));
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_GATEWAYS).toBe("gw-test");
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_IMAGE).toBe(image);
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_GATEWAY_ENDPOINT).toBe("https://127.0.0.1:17670");
+    expect(env.OCTOGEE_SHARED_OPENSHELL_CANARY_ID).toBe("shared-test");
+    expect(JSON.parse(env.OCTOGEE_SHARED_OPENSHELL_CANARY_JSON)).toMatchObject({
+      enabled: true, image, mountClientTLS: true, gateway: "openshell", gatewayEndpoint: "https://workers.example:8080",
+      networkPolicy: { port: 8080, egressCidrs: ["10.42.0.10/32"] },
+    });
+    expect(() => helmTemplate({ ...settings, "openShellCanary.builder.gatewayId": "" })).toThrow(/exact gatewayId/);
+    expect(() => helmTemplate({ ...settings, "openShellCanary.shared.image": "sandbox:latest" })).toThrow(/digest-pinned/);
+    expect(() => helmTemplate({ ...settings, "openShellCanary.shared.networkPolicy.port": "443" })).toThrow(/must match/);
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_RECEIPT_SHA256).toBeUndefined();
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_DESKTOP_IMAGE).toBeUndefined();
+  });
+
+  it("renders persistent Shared OpenShell cleanup env and read-only mTLS secret mount independently of canary staging", () => {
+    const rendered = helmTemplate({
+      "openShellCleanup.gatewayEndpoint": "https://workers.example:8443",
+      "openShellCleanup.clientTlsSecretName": "openshell-cleanup-client-tls",
+      "openShellCleanup.cliBin": "/usr/local/bin/openshell",
+    });
+    const deployment = parse(findDoc(rendered, "Deployment", "glm-controller")!);
+    const pod = deployment.spec.template.spec;
+    const container = pod.containers[0];
+    const env = Object.fromEntries(container.env.map((entry: { name: string; value?: string }) => [entry.name, entry.value]));
+    expect(pod.securityContext).toMatchObject({ runAsUser: 1000, fsGroup: 1000 });
+    const defaults = parse(findDoc(helmTemplate(), "Deployment", "glm-controller")!);
+    expect(defaults.spec.template.spec.securityContext.fsGroup).toBeUndefined();
+    expect(env.OCTOGEE_OPENSHELL_CLEANUP_ENABLED).toBe("true");
+    expect(env.OCTOGEE_OPENSHELL_CLEANUP_ENDPOINT).toBe("https://workers.example:8443");
+    expect(env.OCTOGEE_OPENSHELL_CLIENT_TLS_DIR).toBe("/var/run/secrets/openshell-cleanup-tls");
+    expect(env.OCTOGEE_OPENSHELL_CLI_BIN).toBe("/usr/local/bin/openshell");
+    expect(env.OCTOGEE_SHARED_OPENSHELL_CANARY_JSON).toBeUndefined();
+    expect(container.volumeMounts).toContainEqual({
+      name: "openshell-cleanup-tls",
+      mountPath: "/var/run/secrets/openshell-cleanup-tls",
+      readOnly: true,
+    });
+    expect(pod.volumes).toContainEqual({
+      name: "openshell-cleanup-tls",
+      secret: {
+        secretName: "openshell-cleanup-client-tls",
+        defaultMode: 288,
+        items: [
+          { key: "ca.crt", path: "openshell/gateways/openshell/mtls/ca.crt" },
+          { key: "tls.crt", path: "openshell/gateways/openshell/mtls/tls.crt" },
+          { key: "tls.key", path: "openshell/gateways/openshell/mtls/tls.key" },
+        ],
+      },
+    });
+    expect(() =>
+      helmTemplate({
+        "openShellCleanup.gatewayEndpoint": "http://workers.example:8443",
+        "openShellCleanup.clientTlsSecretName": "openshell-cleanup-client-tls",
+      }),
+    ).toThrow(/HTTPS endpoint/);
+    expect(() =>
+      helmTemplate({
+        "openShellCleanup.gatewayEndpoint": "https://workers.example:8443",
+      }),
+    ).toThrow(/clientTlsSecretName/);
+  });
+
+  it("validates and emits optional Builder OpenShell qualification receipt and desktop image metadata", () => {
+    const image = "registry.example/sandbox@sha256:" + "a".repeat(64);
+    const receiptSha = "b".repeat(64);
+    const desktopImage = "octogee-computer-" + "c".repeat(24);
+    const baseSettings = {
+      "global.computer.enabled": "true",
+      "global.computer.projectId": "octogee-test",
+      "global.computer.vmSpec.desktop": "omarchy",
+      "global.computer.kubernetesApiHost": "10.0.0.1",
+      "openShellCanary.builder.gatewayId": "gw-test",
+      "openShellCanary.builder.image": image,
+    };
+
+    const withMetadata = parse(
+      findDoc(
+        helmTemplate({
+          ...baseSettings,
+          "openShellCanary.builder.qualificationReceiptSha256": receiptSha,
+          "openShellCanary.builder.qualifiedDesktopImage": desktopImage,
+        }),
+        "Deployment",
+        "glm-controller",
+      )!,
+    );
+    const env = Object.fromEntries(
+      withMetadata.spec.template.spec.containers[0].env.map((entry: { name: string; value?: string }) => [
+        entry.name,
+        entry.value,
+      ]),
+    );
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_RECEIPT_SHA256).toBe(receiptSha);
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_DESKTOP_IMAGE).toBe(desktopImage);
+
+    for (const badSha of ["not-a-sha", "A".repeat(64), "b".repeat(63), "g".repeat(64)]) {
+      expect(() =>
+        helmTemplate({
+          ...baseSettings,
+          "openShellCanary.builder.qualificationReceiptSha256": badSha,
+        }),
+      ).toThrow("Builder OpenShell qualificationReceiptSha256 must be a 64-character lowercase hex SHA-256 digest");
+    }
+
+    for (const badImage of ["octogee-computer-short", "octogee-computer-" + "C".repeat(24), "other-" + "c".repeat(24)]) {
+      expect(() =>
+        helmTemplate({
+          ...baseSettings,
+          "openShellCanary.builder.qualifiedDesktopImage": badImage,
+        }),
+      ).toThrow("Builder OpenShell qualifiedDesktopImage must match octogee-computer-<24hex>");
+    }
+  });
+
+  it("configures optional per-gateway Builder OpenShell defaultImage without force-enabling fleet-wide", () => {
+    const image = "registry.example/sandbox@sha256:" + "b".repeat(64);
+    const settings = {
+      "global.computer.enabled": "true",
+      "global.computer.projectId": "octogee-test",
+      "global.computer.vmSpec.desktop": "omarchy",
+      "global.computer.kubernetesApiHost": "10.0.0.1",
+      "builderOpenShell.defaultImage": image,
+    };
+    const deployment = parse(findDoc(helmTemplate(settings), "Deployment", "glm-controller")!);
+    const env = Object.fromEntries(deployment.spec.template.spec.containers[0].env.map(
+      (entry: { name: string; value?: string }) => [entry.name, entry.value],
+    ));
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_DEFAULT_IMAGE).toBe(image);
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_ENABLED).toBeUndefined();
+    expect(env.OCTOGEE_BUILDER_OPENSHELL_GATEWAYS).toBeUndefined();
+    expect(() => helmTemplate({ ...settings, "builderOpenShell.defaultImage": "sandbox:latest" })).toThrow(/digest-pinned/);
+    const disabledVms = findDoc(helmTemplate({ "global.computer.enabled": "false", "builderOpenShell.defaultImage": image }), "Deployment", "glm-controller") ?? "";
+    expect(disabledVms).not.toContain("OCTOGEE_BUILDER_OPENSHELL_DEFAULT_IMAGE");
+  });
+
   it("renders PostgreSQL credentials and migrations without the umbrella chart", () => {
     const out = helmTemplate({});
     const deployment = findDoc(out, "Deployment", "glm-controller");
@@ -527,5 +683,32 @@ describe("glm-controller chart", () => {
     expect(targetEntries).toEqual([
       { name: "OCTOGEE_DEPLOYMENT_TARGETS", value: "/etc/octogee/configuration/deployment-targets.json" },
     ]);
+  });
+
+  it("Role grants unscoped podsnapshot.gke.io CRUD so umbrella Helm upgrades with custom policy/storageConfig names succeed", () => {
+    const defaultRole = parse(findDoc(helmTemplate(), "Role", "glm-controller") ?? "") as {
+      rules: Array<{ apiGroups: string[]; resources: string[]; resourceNames?: string[]; verbs: string[] }>;
+    };
+    const psRules = defaultRole.rules.filter((rule) =>
+      rule.apiGroups.some((group) => group === "podsnapshot.gke.io"),
+    );
+
+    expect(psRules).toEqual([
+      {
+        apiGroups: ["podsnapshot.gke.io"],
+        resources: ["podsnapshotmanualtriggers", "podsnapshots", "podsnapshotpolicies", "podsnapshotstorageconfigs"],
+        verbs: ["get", "list", "watch", "create", "update", "patch", "delete"],
+      },
+    ]);
+  });
+
+  it("renders a PodDisruptionBudget with minAvailable: 1 when replicaCount >= 2 and omits it at <= 1", () => {
+    const defaultOut = helmTemplate();
+    const pdb = findDoc(defaultOut, "PodDisruptionBudget", "glm-controller");
+    expect(pdb).not.toBeNull();
+    expect((parse(pdb!) as { spec: { minAvailable: number } }).spec.minAvailable).toBe(1);
+
+    expect(findDoc(helmTemplate({ replicaCount: "1" }), "PodDisruptionBudget", "glm-controller")).toBeNull();
+    expect(findDoc(helmTemplate({ replicaCount: "0" }), "PodDisruptionBudget", "glm-controller")).toBeNull();
   });
 });

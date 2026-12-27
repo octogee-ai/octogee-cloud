@@ -38,6 +38,16 @@ export HOME="${HOME:-/home/node}"
 state="${OPENCLAW_STATE_DIR:-$HOME/.openclaw}"
 mkdir -p "$state"
 chmod 00700 "$state"
+export OPENCLAW_NO_AUTO_UPDATE=1
+if [ -n "$(ls -A "$state/node-runtime" 2>/dev/null)" ]; then
+  echo "desktop-node: removing a saved OpenClaw runtime so the image's version runs"
+  find "$state/node-runtime" -mindepth 1 -delete || true
+  if [ -n "$(ls -A "$state/node-runtime" 2>/dev/null)" ]; then
+    echo "desktop-node: failed to remove the saved OpenClaw runtime in $state/node-runtime; aborting to avoid starting a stale runtime instead of the image's version" >&2
+    ls -la "$state/node-runtime" >&2 || true
+    exit 1
+  fi
+fi
 node --input-type=module - "$state/openclaw.json" <<'JS'
 import fs from "node:fs";
 const file = process.argv[2];

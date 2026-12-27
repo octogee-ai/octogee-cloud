@@ -23,7 +23,6 @@ const workflowTools = [
   "octogee_project_attach_services",
   "octogee_project_deploy_rules",
   "octogee_project_enable_database",
-  "octogee_project_deploy_database",
   "octogee_project_restore_database",
   "octogee_board_list",
   "octogee_board_card_read",
@@ -88,12 +87,12 @@ describe("gateway/openclaw.template.json — standard gateway exec-off posture",
     expect(provider.command).toBe("/octogee/scripts/secret-resolver.mjs");
     expect(provider.args).toBeUndefined();
     expect(dockerfile).toContain(
-      "COPY --chown=node:node gateway-supervisor/secret-resolver.mjs /octogee/scripts/",
+      "exec /usr/local/bin/octogee-supervisor secret-resolver",
     );
     expect(dockerfile).toContain(
-      "/octogee/scripts/node_modules/.bin/esbuild /octogee/scripts/secret-resolver.mjs",
+      "> /octogee/scripts/secret-resolver.mjs",
     );
-    expect(dockerfile).toContain("--bundle --platform=node --format=esm");
+    expect(dockerfile).toContain("chown node:node /octogee/scripts/secret-resolver.mjs");
     expect(dockerfile).toContain("chown root:root /octogee/scripts");
     expect(dockerfile).toContain("chmod 755 /octogee/scripts");
     expect(dockerfile).toContain("chmod 500 /octogee/scripts/secret-resolver.mjs");

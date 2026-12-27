@@ -13,18 +13,22 @@ func PreflightDurableConfig(ctx context.Context, dir string, desired, baseline m
 	})
 }
 func validateProjection(desired, baseline map[string]any, ids []string, includeDefaults bool, validate func(map[string]any) ([]string, error)) ([]ConfigProjectionOmission, error) {
-	issues, err := validate(baseline)
-	if err != nil {
-		return nil, err
-	}
-	if len(issues) > 0 {
-		return nil, errors.New("target rejected its config baseline")
-	}
 	fields, err := fieldsToProject(desired, baseline, ids, includeDefaults)
 	if err != nil {
 		return nil, err
 	}
+	if len(fields) == 0 {
+		issues, err := validate(baseline)
+		if err != nil {
+			return nil, err
+		}
+		if len(issues) > 0 {
+			return nil, errors.New("target rejected its config baseline")
+		}
+		return []ConfigProjectionOmission{}, nil
+	}
 	skipped := []ConfigProjectionOmission{}
+	baselineChecked := false
 	for len(fields) > 0 {
 		candidate := cloneMap(baseline)
 		byName := map[string]string{}
@@ -44,12 +48,22 @@ func validateProjection(desired, baseline map[string]any, ids []string, includeD
 			}
 			byName[path] = f.reportPath
 		}
-		issues, err = validate(candidate)
+		issues, err := validate(candidate)
 		if err != nil {
 			return nil, err
 		}
 		if len(issues) == 0 {
 			break
+		}
+		if !baselineChecked {
+			baselineChecked = true
+			baseIssues, err := validate(baseline)
+			if err != nil {
+				return nil, err
+			}
+			if len(baseIssues) > 0 {
+				return nil, errors.New("target rejected its config baseline")
+			}
 		}
 		rejected := map[string]bool{}
 		for _, issue := range issues {

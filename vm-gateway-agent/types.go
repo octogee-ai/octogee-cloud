@@ -111,6 +111,8 @@ type GatewayVmRuntimeBundle struct {
 	Kubernetes            *GatewayVmKubernetes        `json:"kubernetes"`
 	RenderedAt            int64                       `json:"renderedAt"`
 	HomeRestoreCheckpoint *GatewayVmHomeCheckpoint    `json:"homeRestoreCheckpoint,omitempty"`
+	OpenShell             *GatewayVmOpenShellConfig   `json:"openshell,omitempty"`
+	OpenShellWithdrawal   bool                        `json:"openShellWithdrawal,omitempty"`
 }
 
 type HomeCheckpointSignal struct {
@@ -136,7 +138,18 @@ type GatewayVmContainerImage struct {
 	Running        bool     `json:"running"`
 }
 
+// Ready means convergence succeeded for this version. Availability is a
+// separate capability: a host can withdraw OpenShell while its service is down.
+type GatewayVmOpenShellSample struct {
+	BundleVersion string `json:"bundleVersion"`
+	Enabled       bool   `json:"enabled"`
+	Available     bool   `json:"available"`
+	Ready         bool   `json:"ready"`
+}
+
 type GatewayVmImageSample struct {
+	OpenShell  *GatewayVmOpenShellSample `json:"openShell,omitempty"`
+	Agent      *GatewayVmContainerImage  `json:"agent,omitempty"`
 	Containers []GatewayVmContainerImage `json:"containers"`
 }
 
@@ -326,6 +339,31 @@ func IsGatewayVmRuntimeBundle(b *GatewayVmRuntimeBundle) bool {
 	if b.HomeRestoreCheckpoint != nil && !IsDisposableHomeCheckpoint(b.HomeRestoreCheckpoint) {
 		return false
 	}
+	if b.OpenShell != nil && (b.OpenShellWithdrawal || ValidateOpenShellConfig(b.OpenShell) != nil) {
+		return false
+	}
+	return true
+}
+
+func isValidVmContainerImage(c GatewayVmContainerImage) bool {
+	if len(c.ImageReference) > 1024 {
+		return false
+	}
+	if c.ImageReference == "" {
+		if c.Running || c.Digests == nil || len(c.Digests) != 0 {
+			return false
+		}
+	} else if !imageRefRe.MatchString(c.ImageReference) {
+		return false
+	}
+	if c.Digests == nil || len(c.Digests) > 16 {
+		return false
+	}
+	for _, d := range c.Digests {
+		if len(d) > 1024 || !digestRefRe.MatchString(d) {
+			return false
+		}
+	}
 	return true
 }
 
@@ -342,28 +380,13 @@ func IsGatewayVmImageSample(sample *GatewayVmImageSample) bool {
 				break
 			}
 		}
-		if !validName || seen[c.Name] {
+		if !validName || seen[c.Name] || !isValidVmContainerImage(c) {
 			return false
 		}
 		seen[c.Name] = true
-		if len(c.ImageReference) > 1024 {
-			return false
-		}
-		if c.ImageReference == "" {
-			if c.Running || c.Digests == nil || len(c.Digests) != 0 {
-				return false
-			}
-		} else if !imageRefRe.MatchString(c.ImageReference) {
-			return false
-		}
-		if c.Digests == nil || len(c.Digests) > 16 {
-			return false
-		}
-		for _, d := range c.Digests {
-			if len(d) > 1024 || !digestRefRe.MatchString(d) {
-				return false
-			}
-		}
+	}
+	if sample.Agent != nil && (sample.Agent.Name != "agent" || !isValidVmContainerImage(*sample.Agent)) {
+		return false
 	}
 	return len(seen) == len(GatewayVmImageServices)
 }
@@ -764,6 +787,7 @@ func HoldNormalOpenClaw(ctx context.Context, openclawDir string, socketOverride 
 		sock = socketOverride[0]
 	}
 	client := &http.Client{
+		Timeout: 15 * time.Second,
 		Transport: &http.Transport{
 			DisableKeepAlives: true,
 			DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
@@ -775,29 +799,48 @@ func HoldNormalOpenClaw(ctx context.Context, openclawDir string, socketOverride 
 	return holdNormalOpenClawWithClient(ctx, client)
 }
 
-func holdNormalOpenClawWithClient(ctx context.Context, client *http.Client) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/", bytes.NewReader([]byte(`{"action":"hold-normal"}`)))
+func queryOpenClawProcessGateWithClient(ctx context.Context, client *http.Client, payload string) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/", bytes.NewReader([]byte(payload)))
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	req.Header.Set("content-type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		return nil, 0, err
+	}
+	return body, resp.StatusCode, nil
+}
+
+func holdNormalOpenClawWithClient(ctx context.Context, client *http.Client) error {
+	body, status, err := queryOpenClawProcessGateWithClient(ctx, client, `{"action":"hold-normal"}`)
+	if err != nil {
 		return err
 	}
-	if resp.StatusCode != http.StatusOK {
+	if status != http.StatusOK {
 		var errBody struct {
 			Error string `json:"error"`
 		}
 		if json.Unmarshal(body, &errBody) == nil && errBody.Error != "" {
-			return errors.New(errBody.Error)
+			holdErr := errors.New(errBody.Error)
+			if errBody.Error == "surge OpenClaw process gate is owned by a migration" {
+				stBody, stCode, stErr := queryOpenClawProcessGateWithClient(ctx, client, `{"action":"status"}`)
+				if stErr == nil && stCode == http.StatusOK {
+					if state, parseErr := ParseSurgeOpenClawProcessGateState(stBody); parseErr == nil &&
+						state.Role == "target" && state.Mode == "held" && state.Phase == "held" &&
+						(state.CompletionStarted == nil || !*state.CompletionStarted) {
+						return nil
+					}
+				}
+			}
+			return holdErr
 		}
-		return fmt.Errorf("surge OpenClaw process supervisor returned HTTP %d", resp.StatusCode)
+		return fmt.Errorf("surge OpenClaw process supervisor returned HTTP %d", status)
 	}
 	_, err = ParseSurgeOpenClawProcessGateState(body)
 	return err

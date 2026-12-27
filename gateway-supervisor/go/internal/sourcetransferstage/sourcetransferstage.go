@@ -21,6 +21,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 )
 
 const (
@@ -43,20 +44,21 @@ const (
 )
 
 var (
-	scratchRe              = regexp.MustCompile(`^/tmp/octogee-source-transfer-[A-Za-z0-9_-]+$`)
-	transferIdentityRe     = regexp.MustCompile(`^[A-Za-z0-9_-]{1,200}$`)
-	certPemRe              = regexp.MustCompile(`^-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n?$`)
-	uuidRe                 = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	codexDBBaseRe          = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}\.sqlite$`)
-	sqliteSidecarSuffixRe  = regexp.MustCompile(`(?i)-(?:wal|shm|journal)$`)
-	sqliteLockShapeRe      = regexp.MustCompile(`(?i)\.sqlite\.(?:generation-lock|generation-writer|reindex-lock)\.sqlite$`)
-	sqliteTempShapeRe      = regexp.MustCompile(`(?i)\.sqlite\.(?:backup|memory-reindex|tmp)-([0-9a-f-]{36})$`)
-	doctorBackupDirRe      = regexp.MustCompile(`(?i)\.sqlite\.(?:pre-startup-migration-([0-9a-f-]{36})\.postgres|auth-profile-migration-([0-9a-f-]{36}))\.bak$`)
-	hex16Re                = regexp.MustCompile(`^[0-9a-f]{16}$`)
-	nodeErrorExtractRe     = regexp.MustCompile(`(?:^|\n)(?:\w*Error)(?: \[[^\]]+\])?: ([^\n]+)`)
-	requestFieldNames      = []string{"version", "executionId", "operationId", "claimStartedAt", "migrationId", "uid", "slug", "sourceGatewayId", "sourcePodUid", "assignmentEpoch", "mode", "includeActivationManifest", "targetHost", "targetPort", "targetCertificatePem", "transferUser", "transferKey", "resourceAdmission"}
-	transferIdentityFields = []string{"executionId", "operationId", "migrationId", "uid", "sourceGatewayId", "sourcePodUid", "transferUser"}
-	sqliteCarryExcludeArgs = []string{
+	scratchRe               = regexp.MustCompile(`^/tmp/octogee-source-transfer-[A-Za-z0-9_-]+$`)
+	transferIdentityRe      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,200}$`)
+	certPemRe               = regexp.MustCompile(`^-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n?$`)
+	uuidRe                  = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	codexDBBaseRe           = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}\.sqlite$`)
+	sqliteSidecarSuffixRe   = regexp.MustCompile(`(?i)-(?:wal|shm|journal)$`)
+	sqliteLockShapeRe       = regexp.MustCompile(`(?i)\.sqlite\.(?:generation-lock|generation-writer|reindex-lock)\.sqlite$`)
+	sqliteTempShapeRe       = regexp.MustCompile(`(?i)\.sqlite\.(?:backup|memory-reindex|tmp)-([0-9a-f-]{36})$`)
+	doctorBackupDirRe       = regexp.MustCompile(`(?i)\.sqlite\.(?:pre-startup-migration-([0-9a-f-]{36})\.postgres|auth-profile-migration-([0-9a-f-]{36}))\.bak$`)
+	agentDoctorBackupFileRe = regexp.MustCompile(`(?i)^openclaw-agent\.sqlite\.(?:pre-startup-migration-(?:restart-recovery-)?([0-9a-f-]{36})(?:\.scoped)?|auth-profile-migration-([0-9a-f-]{36}))\.bak$`)
+	hex16Re                 = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	nodeErrorExtractRe      = regexp.MustCompile(`(?:^|\n)(?:\w*Error)(?: \[[^\]]+\])?: ([^\n]+)`)
+	requestFieldNames       = []string{"version", "executionId", "operationId", "claimStartedAt", "migrationId", "uid", "slug", "sourceGatewayId", "sourcePodUid", "assignmentEpoch", "mode", "includeActivationManifest", "targetHost", "targetPort", "targetCertificatePem", "transferUser", "transferKey", "resourceAdmission"}
+	transferIdentityFields  = []string{"executionId", "operationId", "migrationId", "uid", "sourceGatewayId", "sourcePodUid", "transferUser"}
+	sqliteCarryExcludeArgs  = []string{
 		"--exclude=*.sqlite-wal",
 		"--exclude=*.sqlite-shm",
 		"--exclude=*.sqlite.reindex-lock.sqlite*",
@@ -453,6 +455,22 @@ func isDoctorMigrationBackupDir(name string) bool {
 	return uuidRe.MatchString(id)
 }
 
+func isAgentDoctorMigrationBackupDir(name string) bool {
+	return strings.HasPrefix(strings.ToLower(name), agentStoreBasename+".") && isDoctorMigrationBackupDir(name)
+}
+
+func isAgentDoctorMigrationBackupFile(name string) bool {
+	m := agentDoctorBackupFileRe.FindStringSubmatch(name)
+	if m == nil {
+		return false
+	}
+	id := m[1]
+	if id == "" {
+		id = m[2]
+	}
+	return uuidRe.MatchString(id)
+}
+
 func isSqliteVolatileArtifactPath(candidate string) bool {
 	base := sqliteSidecarSuffixRe.ReplaceAllString(candidate, "")
 	if sqliteLockShapeRe.MatchString(base) {
@@ -468,13 +486,18 @@ func isSqliteStorePath(candidate string) bool {
 	return strings.HasSuffix(candidate, ".sqlite") && !isSqliteVolatileArtifactPath(candidate)
 }
 
+// TreeRefusal is a source that must not be copied. Its code is safe to log.
+type TreeRefusal struct{ Code, reason string }
+
+func (r TreeRefusal) Error() string { return r.reason }
+
 func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, error) {
 	canonical, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return 0, 0, err
 	}
 	if canonical != filepath.Clean(root) {
-		return 0, 0, errors.New("source root is not canonical")
+		return 0, 0, TreeRefusal{"path", "source root is not canonical"}
 	}
 	var bytesCount int64
 	var filesCount, entriesCount int
@@ -483,7 +506,7 @@ func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, e
 	walk = func(file string) error {
 		entriesCount++
 		if entriesCount > maxFilesLimit {
-			return errors.New("source exceeds entry limit")
+			return TreeRefusal{"limit", "source exceeds entry limit"}
 		}
 		rel, err := filepath.Rel(canonical, file)
 		if err != nil {
@@ -498,7 +521,7 @@ func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, e
 			return err
 		}
 		if info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
-			return errors.New("unsupported source file type")
+			return TreeRefusal{"type", "unsupported source file type"}
 		}
 		if info.IsDir() {
 			children, err := os.ReadDir(file)
@@ -519,7 +542,7 @@ func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, e
 		bytesCount += info.Size()
 		filesCount++
 		if bytesCount > maxBytesLimit || filesCount > maxFilesLimit {
-			return errors.New("source exceeds transfer limits")
+			return TreeRefusal{"limit", "source exceeds transfer limits"}
 		}
 		return nil
 	}
@@ -536,7 +559,7 @@ func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, e
 			}
 		}
 		if filepath.Clean(src.Cwd) != canonical || !owned || badSegment {
-			return 0, 0, errors.New("foreign source path")
+			return 0, 0, TreeRefusal{"path", "foreign source path"}
 		}
 		cur := canonical
 		for _, p := range parts {
@@ -546,7 +569,7 @@ func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, e
 				return 0, 0, err
 			}
 			if !info.IsDir() {
-				return 0, 0, errors.New("source ancestor is not a directory")
+				return 0, 0, TreeRefusal{"path", "source ancestor is not a directory"}
 			}
 		}
 		if err := walk(filepath.Join(canonical, src.Path)); err != nil {
@@ -905,7 +928,7 @@ func validateManifestAgent(agent map[string]any, account any, bindings []any, sl
 
 func exportActivationManifestWithSecret(configPath, openclawDir, slug string) (map[string]any, error) {
 	fp := loadAppliedFingerprint(filepath.Join(openclawDir, "applied-fingerprints.json"), slug)
-	if fp == "" || (strings.Contains(fp, "!import-reconcile-pending") && pendingImportAppliedFingerprint(fp) != fp) {
+	if fp == "" || strings.HasSuffix(fp, "!accounts-verify-pending") || (strings.Contains(fp, "!import-reconcile-pending") && pendingImportAppliedFingerprint(fp) != fp) {
 		return nil, fmt.Errorf("[migration-activation:%s] source has no applied fingerprint; converge it before migration", slug)
 	}
 	secrets, err := readMattermostAccountSecrets(openclawDir)
@@ -1130,12 +1153,33 @@ func deferredProjectPlaceholderPaths(stateDir, slug string) ([]string, error) {
 
 // RsyncTransferOptions returns fixed flags shared by the native and staged senders.
 func RsyncTransferOptions(mode string) []string {
+	if mode == "final-no-basis" {
+		return RsyncTransferOptionsForBasis("final", false)
+	}
+	return RsyncTransferOptionsForBasis(mode, mode == "final")
+}
+
+func RsyncTransferOptionsForBasis(mode string, hasBasis bool) []string {
 	args := []string{"-a", "--relative"}
 	if mode == "final" {
-		args = append(args, "--delete-delay", "--checksum")
+		args = append(args, "--delete-delay")
+		if hasBasis {
+			args = append(args, "--checksum")
+		}
 	}
 	args = append(args, "--ignore-missing-args", "--compress", "--compress-choice=zstd", "--checksum-choice=xxh128")
-	args = append(args, "--exclude="+agentStoreBasename, "--exclude="+agentStoreBasename+"-*")
+	args = append(args, rsyncExcludeFilterArgs()...)
+	return args
+}
+
+func RsyncLocalCopyOptions() []string {
+	args := []string{"-a", "--relative", "--whole-file", "--ignore-missing-args"}
+	args = append(args, rsyncExcludeFilterArgs()...)
+	return args
+}
+
+func rsyncExcludeFilterArgs() []string {
+	args := []string{"--exclude=" + agentStoreBasename, "--exclude=" + agentStoreBasename + "-*"}
 	args = append(args, codexStoreExcludeArgs...)
 	args = append(args, codexTempExcludeArgs...)
 	args = append(args, sqliteCarryExcludeArgs...)
@@ -1282,10 +1326,7 @@ func exportCodexSnapshots(ctx context.Context, sources []TransferSource, exportR
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				msg := strings.SplitN(err.Error(), "\n", 2)[0]
-				if len(msg) > 240 {
-					msg = msg[:240]
-				}
+				msg := jstext.Truncate(strings.SplitN(err.Error(), "\n", 2)[0], 240)
 				logFn(fmt.Sprintf("[codex-store-snapshot] omitted optional database %s: %s", relPosix, msg))
 				continue
 			}
@@ -1498,10 +1539,10 @@ func Run(args []string) int {
 }
 
 // CanExportActivationManifest checks the full export without revealing any account secrets.
-func CanExportActivationManifest(root, slug string) bool {
-	if root == "" {
+func CanExportActivationManifest(root, slug, configPath string) bool {
+	if root == "" || validateSourceConfigFiles(root, configPath) != nil {
 		return false
 	}
-	_, err := exportActivationManifestWithSecret(filepath.Join(root, "openclaw.json"), root, slug)
+	_, err := exportActivationManifestWithSecret(configPath, root, slug)
 	return err == nil
 }

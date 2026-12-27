@@ -11,10 +11,11 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 )
 
-const (
-	ReapedOperationErrorPrefix = "reaped: "
-	MigrationTransferLeaseMs   = int64(3*(330_000) + 1_650_000 + 120_000)
-)
+// SuspendedWriterStep records that a suspension stopped the owner's computer
+// instead of unmounting them from a running gateway.
+const SuspendedWriterStep = "suspend-checkpointed-guest"
+
+const ReapedOperationErrorPrefix = "reaped: "
 
 func IsReapedOperationError(msg string) bool {
 	return strings.HasPrefix(msg, ReapedOperationErrorPrefix)
@@ -38,7 +39,7 @@ func retainsJournalClaim(op platformstate.OperationRecord) bool {
 			return true
 		}
 		step, _ := op.Steps[0].(map[string]any)
-		return op.Kind == "suspend-user" && len(op.Steps) == 1 && step["name"] == "unmount-gateway" && step["status"] == "done"
+		return op.Kind == "suspend-user" && len(op.Steps) == 1 && (step["name"] == "unmount-gateway" || step["name"] == SuspendedWriterStep) && step["status"] == "done"
 	case "add-gateway", "rollout", "retire-gateway":
 		// The worker polls running rows directly. Preserve the original claim
 		// and resource locks through leadership changes, including retirement
@@ -82,23 +83,43 @@ func OperationNeedsDurableRestartResume(op platformstate.OperationRecord) bool {
 	return canRearmPrewarm(op) || op.SourceTransferExecution != nil
 }
 
-func OperationStalenessBudget(op platformstate.OperationRecord, baseStalenessMs int64) int64 {
-	if baseStalenessMs <= 0 {
-		baseStalenessMs = (15 * time.Minute).Milliseconds()
-	}
-	if op.Kind == "migrate-user" && len(op.Steps) > 0 {
-		last, _ := op.Steps[len(op.Steps)-1].(map[string]any)
-		if last != nil && last["name"] == "final-sync-state" && last["status"] == "running" {
-			if MigrationTransferLeaseMs+60_000 > baseStalenessMs {
-				return MigrationTransferLeaseMs + 60_000
-			}
+const DefaultStalenessMs = int64(15 * 60_000)
+
+func exemptFromStallBound(op platformstate.OperationRecord) bool {
+	switch op.Kind {
+	case "migrate-user", "suspend-user", "erase-user", "prewarm-gateway":
+		return true
+	case "restart-gateway":
+		return op.Input["restoreRecovery"] != nil || op.Input["sourceRecovery"] != nil
+	case "gateway-vm":
+		switch op.Input["action"] {
+		case "archive":
+			origin, actor := valueOf(op.Origin), valueOf(op.CreatedBy)
+			return origin == "operator" || origin == "automatic" && actor == "glm-controller-return-home-archive"
+		case "release-home-backup":
+			return valueOf(op.Origin) == "automatic"
 		}
 	}
-	return baseStalenessMs
+	return op.SchedulerHandoff["forwardRecovery"] != nil || sourceTransferBlocksRelease(op.SourceTransferExecution)
+}
+
+func sourceTransferBlocksRelease(record map[string]any) bool {
+	return record != nil && (record["targetCleanup"] == "pending" || record["status"] != "transferred" && record["status"] != "failed")
+}
+
+func valueOf(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func StallBoundApplies(op platformstate.OperationRecord) bool {
+	return op.Status == "running" && !exemptFromStallBound(op)
 }
 
 func ShouldReapOperation(op platformstate.OperationRecord, nowMs, baseStalenessMs int64) (bool, int64) {
-	if op.Status != "running" || OperationNeedsDurableRestartResume(op) {
+	if !StallBoundApplies(op) {
 		return false, 0
 	}
 	var anchor int64
@@ -114,19 +135,19 @@ func ShouldReapOperation(op platformstate.OperationRecord, nowMs, baseStalenessM
 	if anchor <= 0 {
 		return false, 0
 	}
-	age := nowMs - anchor
-	budget := OperationStalenessBudget(op, baseStalenessMs)
-	if age >= budget {
-		return true, age
+	if baseStalenessMs <= 0 {
+		baseStalenessMs = DefaultStalenessMs
 	}
-	return false, age
+	age := nowMs - anchor
+	return age >= baseStalenessMs, age
 }
 
 type ReaperDeps struct {
-	Store       *platformstate.Store
-	Now         func() time.Time
-	StalenessMs int64
-	Logger      *servicelogger.Logger
+	Store         *platformstate.Store
+	Now           func() time.Time
+	StalenessMs   int64
+	Logger        *servicelogger.Logger
+	SkipOperation func(id string) bool
 }
 
 type ReaperResult struct {
@@ -149,26 +170,19 @@ func RunStuckOpReaperTick(ctx context.Context, deps ReaperDeps) (ReaperResult, e
 	nowMs := nowFn().UnixMilli()
 	res := ReaperResult{Scanned: len(running)}
 	for _, op := range running {
+		if deps.SkipOperation != nil && deps.SkipOperation(op.ID) {
+			continue
+		}
 		stuck, ageMs := ShouldReapOperation(op, nowMs, deps.StalenessMs)
 		if !stuck {
 			continue
 		}
-		errMsg := fmt.Sprintf("%sstalled in running state for %d minutes without progress", ReapedOperationErrorPrefix, ageMs/60_000)
-		patchErr := deps.Store.Journal.PatchOperation(ctx, op.ID, map[string]any{
-			"status":      "failed",
-			"completedAt": nowMs,
-			"error":       errMsg,
-		}, &platformstate.OperationFence{
-			Revision:     op.Revision,
-			Statuses:     []string{"running"},
-			HasStartedAt: true,
-			StartedAt:    op.StartedAt,
-		})
-		if patchErr != nil {
-			if strings.Contains(strings.ToLower(patchErr.Error()), "fence") {
-				continue
-			}
-			return res, patchErr
+		reaped, err := reapOperation(ctx, deps.Store, op, nowMs, deps.StalenessMs)
+		if err != nil {
+			return res, err
+		}
+		if !reaped {
+			continue
 		}
 		res.Reaped++
 		if deps.Logger != nil {
@@ -176,4 +190,52 @@ func RunStuckOpReaperTick(ctx context.Context, deps ReaperDeps) (ReaperResult, e
 		}
 	}
 	return res, nil
+}
+
+func reapOperation(ctx context.Context, store *platformstate.Store, listed platformstate.OperationRecord, nowMs, stalenessMs int64) (bool, error) {
+	reaped := false
+	err := store.Transaction(ctx, platformstate.TransactionOptions{Label: "stuck-op-reaper.reap"}, func(tx *platformstate.Store) error {
+		reaped = false
+		op, err := tx.Journal.GetOperation(ctx, listed.ID)
+		if err != nil || op == nil || op.Revision != listed.Revision {
+			return err
+		}
+		stuck, ageMs := ShouldReapOperation(*op, nowMs, stalenessMs)
+		if !stuck {
+			return nil
+		}
+		if op.Kind == "restart-gateway" {
+			if err := releaseProcessRestartFence(ctx, tx, *op); err != nil {
+				return err
+			}
+		}
+		err = tx.Journal.PatchOperation(ctx, op.ID, map[string]any{
+			"status":      "failed",
+			"completedAt": nowMs,
+			"error":       fmt.Sprintf("%sstalled in running state for %d minutes without progress", ReapedOperationErrorPrefix, ageMs/60_000),
+		}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
+		reaped = err == nil
+		return err
+	})
+	var stale *platformstate.FenceMismatchError
+	if errors.As(err, &stale) {
+		return false, nil
+	}
+	return reaped, err
+}
+
+func releaseProcessRestartFence(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord) error {
+	id, _ := op.Input["gatewayId"].(string)
+	if id == "" {
+		return nil
+	}
+	root, err := tx.Gateways.GetRoot(ctx, id)
+	if err != nil || root == nil {
+		return err
+	}
+	f := root.RuntimeRestartFence
+	if f == nil || f["kind"] != "process" || f["attemptId"] != op.ID {
+		return nil
+	}
+	return tx.Gateways.CompareAndSetRuntimeRestartFence(ctx, id, f, nil)
 }

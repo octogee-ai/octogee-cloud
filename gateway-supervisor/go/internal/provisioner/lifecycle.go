@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -40,6 +40,7 @@ const (
 	// Cover import, activation and verification even across a gateway restart.
 	MigratingInPinTTLMs               = int64((54*time.Minute + 30*time.Second) / time.Millisecond)
 	BrokerProfileRetryInterval        = 20 * time.Second
+	BrokerProfileReloadRetryInterval  = 5 * time.Second
 	BrokerTokenRefreshSkew            = 5 * time.Minute
 	BrokerTokenRefreshFallback        = 23 * time.Hour
 	BrokerTokenRefreshRetry           = 60 * time.Second
@@ -51,6 +52,10 @@ const (
 	ConfigPatchDeadline               = 120 * time.Second
 	UserPostStartHealthTimeout        = 600 * time.Second
 	ServiceProvisioningWait           = 90 * time.Second
+
+	// Each registration can supersede a reload and takes up to 13 seconds.
+	// Allow for a user with 20 agents.
+	BrokerProfileSupersededLimit = 5 * time.Minute
 )
 
 var (
@@ -69,54 +74,75 @@ type brokerTokenExpiry struct {
 	ExpiresAt int64  `json:"expiresAt"`
 }
 
-func readBrokerTokenExpiries(directory string, logFn func(string)) []brokerTokenExpiry {
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		return nil
-	}
-	var out []brokerTokenExpiry
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(directory, e.Name()))
-		if err != nil {
-			continue
-		}
-		var rec brokerTokenExpiry
-		if json.Unmarshal(raw, &rec) == nil && brokerTokenRefIDRe.MatchString(rec.RefID) && rec.ExpiresAt > 0 {
-			out = append(out, rec)
-		} else if logFn != nil {
-			logFn(fmt.Sprintf("[agent-model-token] ignored malformed expiry metadata %s", e.Name()))
-		}
-	}
-	return out
+type brokerTokenExpiryRecord struct {
+	path   string
+	expiry brokerTokenExpiry
 }
 
-func removeBrokerTokenExpiriesForSlug(directory, slug string, logFn func(string)) {
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		return
+func readBrokerTokenExpiryRecords(directory string, logFn func(string)) ([]brokerTokenExpiryRecord, error) {
+	if logFn == nil {
+		logFn = func(string) {}
 	}
+	entries, err := os.ReadDir(directory)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []brokerTokenExpiryRecord
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+		if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
 		full := filepath.Join(directory, e.Name())
 		raw, err := os.ReadFile(full)
-		if err != nil {
-			continue
-		}
 		var rec brokerTokenExpiry
-		if json.Unmarshal(raw, &rec) != nil {
+		if err == nil {
+			err = json.Unmarshal(raw, &rec)
+		}
+		if err == nil && (!brokerTokenRefIDRe.MatchString(rec.RefID) || rec.ExpiresAt <= 0) {
+			err = errors.New("invalid expiry metadata")
+		}
+		if err != nil {
+			logFn(fmt.Sprintf("[agent-model-token] ⚠ ignored malformed expiry metadata %s: %v", e.Name(), err))
 			continue
 		}
-		m := brokerTokenRefIDRe.FindStringSubmatch(rec.RefID)
-		if len(m) == 2 && sysconfig.AgentIDBelongsToSlug(m[1], slug) {
-			_ = os.Remove(full)
+		out = append(out, brokerTokenExpiryRecord{path: full, expiry: rec})
+	}
+	return out, nil
+}
+
+func readBrokerTokenExpiries(directory string, logFn func(string)) []brokerTokenExpiry {
+	records, err := readBrokerTokenExpiryRecords(directory, logFn)
+	if err != nil {
+		if logFn != nil {
+			logFn(fmt.Sprintf("[agent-model-token] ⚠ expiry metadata read failed: %v", err))
+		}
+		return nil
+	}
+	out := make([]brokerTokenExpiry, 0, len(records))
+	for _, r := range records {
+		out = append(out, r.expiry)
+	}
+	return out
+}
+
+func removeBrokerTokenExpiriesForSlug(directory, slug string, logFn func(string)) error {
+	records, err := readBrokerTokenExpiryRecords(directory, logFn)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		m := brokerTokenRefIDRe.FindStringSubmatch(r.expiry.RefID)
+		if len(m) != 2 || !sysconfig.AgentIDBelongsToSlug(m[1], slug) {
+			continue
+		}
+		if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
-	_ = logFn
+	return nil
 }
 
 func HasMountedMarker(customersDir, slug string) bool {
@@ -174,7 +200,14 @@ func clearMigratingInPin(customersDir, slug string) error {
 	if !identity.IsValidUsername(slug) {
 		return nil
 	}
-	err := os.Remove(filepath.Join(customersDir, slug, MigratingInPinFile))
+	receipt, err := publicationFile(filepath.Dir(customersDir), slug, finishedImportFile)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(receipt); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	err = os.Remove(filepath.Join(customersDir, slug, MigratingInPinFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -216,6 +249,16 @@ func PendingCloneOnlyStale(appliedFP, desiredFP string) bool {
 		return false
 	}
 	return strings.TrimPrefix(appliedFP, pendingCloneFingerprintPrefix) == desiredFP
+}
+
+const accountVerifyPendingSuffix = "!accounts-verify-pending"
+
+func AccountVerifyAppliedFingerprint(fp string) string {
+	return fp + accountVerifyPendingSuffix
+}
+
+func accountVerifyPendingFingerprint(appliedFP string) (string, bool) {
+	return strings.CutSuffix(appliedFP, accountVerifyPendingSuffix)
 }
 
 func PendingImportOnlyStale(appliedFP, desiredFP string) bool {
@@ -367,10 +410,11 @@ func (s *BrokerTokenRefreshScheduler) Close() {
 }
 
 type BrokerProfileReadiness struct {
-	Settled  bool
-	Deferred []string
-	Reason   string
-	Skipped  bool
+	Settled    bool
+	Superseded bool
+	Deferred   []string
+	Reason     string
+	Skipped    bool
 }
 
 type BrokerProfileSweeper struct {
@@ -379,10 +423,11 @@ type BrokerProfileSweeper struct {
 	rpc                   GatewayRPCClient
 	lookupEnv             func(string) string
 	readAssignedSlugs     func(context.Context) ([]string, error)
+	arriving              func(string) bool
 	logFn                 func(string)
 	reloadPending         bool
-	settledSignature      string
-	hasSettled            bool
+	supersededSince       time.Time
+	settled               bool
 	lastReloadError       string
 	lastDeferredSignature string
 	hasDeferredSignature  bool
@@ -393,6 +438,7 @@ func NewBrokerProfileSweeper(
 	rpc GatewayRPCClient,
 	lookupEnv func(string) string,
 	readAssignedSlugs func(context.Context) ([]string, error),
+	arriving func(string) bool,
 	logFn func(string),
 ) *BrokerProfileSweeper {
 	if lookupEnv == nil {
@@ -406,6 +452,7 @@ func NewBrokerProfileSweeper(
 		rpc:               rpc,
 		lookupEnv:         lookupEnv,
 		readAssignedSlugs: readAssignedSlugs,
+		arriving:          arriving,
 		logFn:             logFn,
 	}
 }
@@ -458,7 +505,57 @@ func (s *BrokerProfileSweeper) retry(ctx context.Context, isolated bool, whenRea
 	return s.SweepOnce(ctx)
 }
 
+func (s *BrokerProfileSweeper) run(ctx context.Context, isolated bool, whenReady <-chan struct{}, setSettled func(bool)) {
+	for {
+		res := s.retry(ctx, isolated, whenReady)
+		if !res.Skipped {
+			setSettled(res.Settled)
+		}
+		delay := BrokerProfileRetryInterval
+		if res.Superseded {
+			delay = BrokerProfileReloadRetryInterval
+		}
+		if sleepCtx(ctx, delay) != nil {
+			return
+		}
+	}
+}
+
+// OpenClaw answers every failed reload with the same UNAVAILABLE error. A config write that is applied
+// during the reload supersedes it, and then activates the new secrets itself.
+// OpenClaw reports the write as applied only after that.
+func (s *BrokerProfileSweeper) reloadSecrets(ctx context.Context) (superseded bool, err error) {
+	before, beforeErr := s.rpc.ConfigGet(ctx)
+	res, err := s.rpc.SecretsReload(ctx)
+	if err == nil && res.OK {
+		return false, nil
+	}
+	if err == nil {
+		return false, errors.New("secrets.reload failed")
+	}
+	var wire *OpenclawWireError
+	if !errors.As(err, &wire) || wire.Code != "rpc-error" || wire.ServerCode != "UNAVAILABLE" {
+		return false, err
+	}
+	after, afterErr := s.rpc.ConfigGet(ctx)
+	for _, cfg := range []ConfigGetResult{before, after} {
+		if cfg.ConfigRevisionHash == "" || cfg.AppliedConfigHash == "" {
+			return false, err
+		}
+	}
+	idle := before.AppliedConfigHash == before.ConfigRevisionHash && after.AppliedConfigHash == before.AppliedConfigHash && after.ConfigRevisionHash == before.ConfigRevisionHash
+	return beforeErr == nil && afterErr == nil && !idle, err
+}
+
 func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadiness {
+	res := s.sweep(ctx)
+	s.mu.Lock()
+	s.settled = res.Settled
+	s.mu.Unlock()
+	return res
+}
+
+func (s *BrokerProfileSweeper) sweep(ctx context.Context) BrokerProfileReadiness {
 	cfgPath := strings.TrimSpace(s.lookupEnv("OPENCLAW_CONFIG_PATH"))
 	if cfgPath == "" {
 		cfgPath = filepath.Join(s.openclawDir, "openclaw.json")
@@ -473,20 +570,20 @@ func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadi
 		return BrokerProfileReadiness{Settled: false, Reason: "config unreadable"}
 	}
 	allIDs := sysconfig.AgentIDsFromConfigMap(cfg)
-	assignedSet := make(map[string]bool)
-	if s.readAssignedSlugs != nil {
-		if slugs, err := s.readAssignedSlugs(ctx); err == nil {
-			for _, sl := range slugs {
-				assignedSet[sl] = true
-			}
-		}
-	}
+	assigned, assignedErr := s.readAssignedSlugs(ctx)
 	var targetIDs []string
 	for _, id := range allIDs {
 		parsed := identity.ParseAgentID(id)
-		if parsed.Kind == "unknown" || len(assignedSet) == 0 || assignedSet[parsed.Username] {
-			targetIDs = append(targetIDs, id)
+		if parsed.Kind != identity.AgentKindUnknown {
+			if assignedErr == nil && !slices.Contains(assigned, parsed.Username) {
+				continue
+			}
+			// An unfinished mount still writes these agents, and no one uses them yet.
+			if s.arriving != nil && s.arriving(parsed.Username) {
+				continue
+			}
 		}
+		targetIDs = append(targetIDs, id)
 	}
 	res := prebootconfig.MaterializeBrokerProfilesForAgents(ctx, targetIDs, profileOptions(s.openclawDir, s.lookupEnv, s.logFn, s.rpc))
 	s.mu.Lock()
@@ -499,26 +596,27 @@ func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadi
 	needReload := s.reloadPending && s.rpc != nil
 	s.mu.Unlock()
 
+	superseded := false
 	if needReload {
-		sr, err := s.rpc.SecretsReload(ctx)
-		if err != nil || !sr.OK {
-			msg := "secrets.reload failed"
-			if err != nil {
-				msg = err.Error()
-			}
-			s.mu.Lock()
-			if msg != s.lastReloadError {
+		var err error
+		superseded, err = s.reloadSecrets(ctx)
+		s.mu.Lock()
+		if err != nil {
+			if msg := err.Error(); msg != s.lastReloadError {
 				s.lastReloadError = msg
 				s.logFn(fmt.Sprintf("[agent-model-token] active secret snapshot reload deferred — %s", msg))
 			}
-			s.mu.Unlock()
 		} else {
-			s.mu.Lock()
 			s.reloadPending = false
 			s.lastReloadError = ""
-			s.mu.Unlock()
 			s.logFn("[agent-model-token] active secret snapshot reloaded after broker profile materialization")
 		}
+		if !superseded {
+			s.supersededSince = time.Time{}
+		} else if s.supersededSince.IsZero() {
+			s.supersededSince = time.Now()
+		}
+		s.mu.Unlock()
 	}
 
 	sig := strings.Join(res.Deferred, ",")
@@ -527,12 +625,12 @@ func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadi
 		if len(res.Deferred) > 0 {
 			s.logFn(fmt.Sprintf("[agent-model-token] broker profile still deferred for %s — %s", sig, res.DeferralReason))
 		} else if s.hasDeferredSignature {
-			s.logFn("[agent-model-token] broker profiles settled — every rostered agent has its profile")
+			s.logFn("[agent-model-token] broker profiles settled — every checked agent has its profile")
 		}
 		s.lastDeferredSignature = sig
 		s.hasDeferredSignature = true
 	}
-	reloadSettled := !s.reloadPending
+	reloadSettled := !s.reloadPending || superseded && s.settled && time.Since(s.supersededSince) < BrokerProfileSupersededLimit
 	s.mu.Unlock()
 
 	reason := res.DeferralReason
@@ -540,9 +638,10 @@ func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadi
 		reason = "active secret snapshot reload deferred"
 	}
 	return BrokerProfileReadiness{
-		Settled:  len(res.Deferred) == 0 && reloadSettled,
-		Deferred: res.Deferred,
-		Reason:   reason,
+		Settled:    len(res.Deferred) == 0 && reloadSettled,
+		Superseded: superseded,
+		Deferred:   res.Deferred,
+		Reason:     reason,
 	}
 }
 
@@ -642,6 +741,7 @@ type FlushDeps struct {
 	LookupEnv       func(string) string
 	PersistProjects func(context.Context, string) error
 	CheckpointWS    func(context.Context, string) error
+	SyncPath        func(context.Context, string) error
 	SyncBlobs       func(context.Context, string) error
 	Log             func(string)
 }
@@ -658,10 +758,12 @@ func CreateFleetControllerRequestedFlush(deps FlushDeps) func(ctx context.Contex
 		}
 		sharedDurable := reason == "shared-durable-rebuild" && !deps.Isolated
 		var syncSystemConfig func(context.Context) (string, error)
-		if !nativeReturn && deps.BuilderSlug != "" {
+		// A Shared rebuild verifies the per-user remote revision initialized by
+		// Fleet. Ordinary Shared flushes have no durable config step.
+		if !nativeReturn && (sharedDurable || deps.BuilderSlug != "") {
 			syncSystemConfig = func(callCtx context.Context) (string, error) {
-				if sharedDurable || !deps.Isolated {
-					head, err := readDurableSystemConfigHead(deps.OpenClawDir, slug)
+				if !deps.Isolated {
+					head, err := sysconfig.ReadDurableSystemConfigHeadForSlug(slug, sysconfig.AuditOptions{OpenClawDir: deps.OpenClawDir, LookupEnv: deps.LookupEnv})
 					if err != nil {
 						return "", err
 					}
@@ -717,7 +819,7 @@ func CreateFleetControllerRequestedFlush(deps FlushDeps) func(ctx context.Contex
 			if strictWorkspace && pFn == nil {
 				return errors.New("Builder workspace checkpoint is unavailable")
 			}
-			return prestopflush.FlushUserFiles(callCtx, deps.OpenClawDir, slug, pFn, nil)
+			return prestopflush.FlushUserFiles(callCtx, deps.OpenClawDir, slug, pFn, deps.SyncPath)
 		}
 		var blobFn func(context.Context) error
 		if deps.SyncBlobs != nil {
@@ -748,29 +850,11 @@ func CreateFleetControllerRequestedFlush(deps FlushDeps) func(ctx context.Contex
 	}
 }
 
-func readDurableSystemConfigHead(openclawDir, slug string) (string, error) {
-	status := sysconfig.ReadFullStatus(openclawDir)
-	if commit, _ := status["acceptedCommit"].(string); commit != "" {
-		return commit, nil
-	}
-	repoDir := filepath.Join(openclawDir, "system_config")
-	out, err := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD").Output()
-	if err != nil {
-		return "", fmt.Errorf("unable to read durable system config head for %s: %w", slug, err)
-	}
-	return strings.TrimSpace(string(out)), nil
-}
-
-type EnsureResult struct {
-	Outcome                   string
-	PendingProjectClones      []string
-	AppliedFingerprint        string
-	PermanentConfigPatchError bool
-}
-
 type RuntimeTracker struct {
 	mu                 sync.Mutex
 	activeProvisioning int
+	globalProvisioning int
+	slugProvisioning   map[string]int
 	drainCond          *sync.Cond
 	status             string
 	mountedUsers       []string
@@ -786,11 +870,15 @@ func NewRuntimeTracker() *RuntimeTracker {
 func (r *RuntimeTracker) BeginProvisioning() {
 	r.mu.Lock()
 	r.activeProvisioning++
+	r.globalProvisioning++
 	r.mu.Unlock()
 }
 
 func (r *RuntimeTracker) FinishProvisioning() {
 	r.mu.Lock()
+	if r.globalProvisioning > 0 {
+		r.globalProvisioning--
+	}
 	if r.activeProvisioning > 0 {
 		r.activeProvisioning--
 	}
@@ -798,6 +886,51 @@ func (r *RuntimeTracker) FinishProvisioning() {
 		r.drainCond.Broadcast()
 	}
 	r.mu.Unlock()
+}
+
+func (r *RuntimeTracker) BeginSlugProvisioning(slug string) {
+	if slug == "" {
+		r.BeginProvisioning()
+		return
+	}
+	r.mu.Lock()
+	if r.slugProvisioning == nil {
+		r.slugProvisioning = make(map[string]int)
+	}
+	r.slugProvisioning[slug]++
+	r.activeProvisioning++
+	r.mu.Unlock()
+}
+
+func (r *RuntimeTracker) FinishSlugProvisioning(slug string) {
+	if slug == "" {
+		r.FinishProvisioning()
+		return
+	}
+	r.mu.Lock()
+	if n := r.slugProvisioning[slug]; n > 1 {
+		r.slugProvisioning[slug] = n - 1
+	} else if n == 1 {
+		delete(r.slugProvisioning, slug)
+	}
+	if r.activeProvisioning > 0 {
+		r.activeProvisioning--
+	}
+	if r.activeProvisioning == 0 {
+		r.drainCond.Broadcast()
+	}
+	r.mu.Unlock()
+}
+
+func (r *RuntimeTracker) ActiveProvisioningFor(slug string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.globalProvisioning + r.slugProvisioning[slug]
+}
+
+// Arriving reports that a mount or restore is running for a user who is not mounted.
+func (r *RuntimeTracker) Arriving(slug string) bool {
+	return r.ActiveProvisioningFor(slug) > 0 && !slices.Contains(r.MountedUsers(), slug)
 }
 
 func (r *RuntimeTracker) WaitForDrain() {
@@ -862,6 +995,7 @@ func (r *RuntimeTracker) UnmarkMounted(slug string) {
 }
 
 type LifecycleService struct {
+	wakeCoach      wakeCoachProbes
 	SyncProfiles   profileSyncFunc
 	mountAnchorOps runtimerestore.AnchorOps
 	mountProfiles  prebootconfig.BrokerProfileSweepOptions
@@ -883,6 +1017,9 @@ type LifecycleService struct {
 	ProcessGate    *surgeopenclaw.Gate
 	Log            func(string)
 
+	dialOpenClawIdentity openClawIdentityDial
+	configLock           configRWLock
+
 	mu                        sync.Mutex
 	reportedAnchors           [32]byte
 	snapshotsByUID            map[string]*BrokerUserSnapshot
@@ -896,9 +1033,12 @@ type LifecycleService struct {
 	inFlightUIDs              map[string]bool
 	inFlightSlugs             map[string]bool
 	lastReconcileEnsureTime   map[string]time.Time
+	contextTemplateDigest     map[string]string
+	contextMaintainedAt       map[string]int64
 	reconcileRunning          int
 	reconcilePending          bool
 	reconciledDesired         map[string]bool
+	agentRosters              map[string][]string
 }
 
 func NewLifecycleService(
@@ -922,7 +1062,7 @@ func NewLifecycleService(
 		cfgPath = filepath.Join(openclawDir, "openclaw.json")
 	}
 	appliedPath := filepath.Join(openclawDir, "applied-fingerprints.json")
-	podUID := strings.TrimSpace(lookup("POD_UID"))
+	podUID := identity.CurrentPodUID(lookup)
 	var procGate *surgeopenclaw.Gate
 	if isolated {
 		procGate = surgeopenclaw.NewGate(openclawDir, logFn)
@@ -958,7 +1098,10 @@ func NewLifecycleService(
 		inFlightUIDs:              make(map[string]bool),
 		inFlightSlugs:             make(map[string]bool),
 		lastReconcileEnsureTime:   make(map[string]time.Time),
+		contextTemplateDigest:     make(map[string]string),
+		contextMaintainedAt:       make(map[string]int64),
 		reconciledDesired:         make(map[string]bool),
+		agentRosters:              make(map[string][]string),
 	}
 }
 
@@ -967,6 +1110,12 @@ func (l *LifecycleService) SeedSnapshot(snap *BrokerUserSnapshot) {
 		return
 	}
 	l.mu.Lock()
+	if l.snapshotsByUID == nil {
+		l.snapshotsByUID = make(map[string]*BrokerUserSnapshot)
+	}
+	if l.snapshotsBySlug == nil {
+		l.snapshotsBySlug = make(map[string]*BrokerUserSnapshot)
+	}
 	l.snapshotsByUID[snap.UID] = snap
 	l.snapshotsBySlug[snap.Slug] = snap
 	l.mu.Unlock()
@@ -1109,6 +1258,9 @@ func (l *LifecycleService) recordApplied(slug, fp string) {
 
 func (l *LifecycleService) replaceApplied(slug, fp string) {
 	l.mu.Lock()
+	if l.appliedFP == nil {
+		l.appliedFP = make(map[string]string)
+	}
 	l.appliedFP[slug] = fp
 	copied := make(map[string]string, len(l.appliedFP))
 	for k, v := range l.appliedFP {
@@ -1183,6 +1335,9 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 	l.mu.Unlock()
 
 	toMount := append(createMounts, moveMounts...)
+	l.cleanupStaleMigratingInPins(ctx, desiredSet, mountedSet, staleSet)
+	l.maintainMountedContextFiles(ctx, desiredList, mountedSet, staleSet)
+	defer l.detachDeletedProjects(ctx)
 	// Fleet moves customer agents at cutover, but only the running isolated
 	// owner can publish this home's gateway state and auxiliary stores.
 	// Reconcile on assignment notification even if the user is already mounted.
@@ -1223,12 +1378,21 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 		if ctx.Err() != nil {
 			break
 		}
-		if err := l.evictSlug(ctx, slug, func() error {
+		if l.holdSharedPublication(ctx, slug) {
+			continue
+		}
+		if !l.configLock.tryLock() {
+			l.Log(fmt.Sprintf("[reconcile] %s: evict %s waits for a running config change", l.GatewayID, slug))
+			break
+		}
+		err := l.evictSlugWithOptions(ctx, slug, func() error {
 			if IsMigratingInPinned(l.CustomersDir, slug, MigratingInPinTTLMs, time.Now().UnixMilli()) {
 				return staleSource
 			}
 			return nil
-		}); err != nil {
+		}, true)
+		l.configLock.unlock()
+		if err != nil {
 			l.Log(fmt.Sprintf("[reconcile] %s: evict %s failed: %v", l.GatewayID, slug, err))
 		}
 	}
@@ -1236,8 +1400,8 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 }
 
 func (l *LifecycleService) ensureSlug(ctx context.Context, slug string) {
-	l.Runtime.BeginProvisioning()
-	defer l.Runtime.FinishProvisioning()
+	l.Runtime.BeginSlugProvisioning(slug)
+	defer l.Runtime.FinishSlugProvisioning(slug)
 
 	ok, err := l.CanEnsureSlug(ctx, slug)
 	if err != nil || !ok {
@@ -1252,7 +1416,20 @@ func (l *LifecycleService) ensureSlug(ctx context.Context, slug string) {
 		_ = l.Broker.RecordReconcileError(ctx, slug, err.Error())
 		return
 	}
+	verified, err := l.settleImportedAccountVerification(ctx, du.UID, slug, du.Fingerprint)
+	if err != nil {
+		l.Log(fmt.Sprintf("[reconcile] %s: ensure failed for %s: %v", l.GatewayID, slug, err))
+		_ = l.Broker.RecordReconcileError(ctx, slug, err.Error())
+		return
+	}
+	if verified {
+		_ = l.Broker.ClearReconcileError(ctx, slug)
+		return
+	}
 	err = l.MountOrConvergeUser(ctx, du.UID, slug, du.Fingerprint)
+	if pending, ok := errors.AsType[*pendingProjectClonesError](err); ok {
+		err = l.settlePendingProjectClones(slug, du.Fingerprint, pending)
+	}
 	if err != nil {
 		l.Log(fmt.Sprintf("[reconcile] %s: ensure failed for %s: %v", l.GatewayID, slug, err))
 		if IsPermanentConfigPatchFailure(err) {
@@ -1273,6 +1450,100 @@ func (l *LifecycleService) ensureSlug(ctx context.Context, slug string) {
 	l.mu.Unlock()
 	_ = l.Broker.ClearReconcileError(ctx, slug)
 	l.Log(fmt.Sprintf("[reconcile] %s: mounted %s", l.GatewayID, slug))
+}
+
+func (l *LifecycleService) settleImportedAccountVerification(ctx context.Context, uid, slug, desiredFP string) (bool, error) {
+	l.mu.Lock()
+	applied := l.appliedFP[slug]
+	l.mu.Unlock()
+	inner, pending := accountVerifyPendingFingerprint(applied)
+	if !pending {
+		return false, nil
+	}
+	matches, err := l.mattermostAccountsMatchMount(ctx, uid, slug)
+	if err != nil {
+		return false, err
+	}
+	if !matches {
+		l.replaceApplied(slug, NeedsFullAttachFingerprint)
+		l.Log(fmt.Sprintf("[reconcile] %s: Mattermost accounts differ from the mount; remounting", slug))
+		return false, nil
+	}
+	if l.CustomersDir != "" {
+		if err := clearMigratingInPin(l.CustomersDir, slug); err != nil {
+			return false, err
+		}
+	}
+	l.replaceApplied(slug, inner)
+	l.Log(fmt.Sprintf("[reconcile] %s: Mattermost accounts match the mount", slug))
+	return inner == desiredFP, nil
+}
+
+func (l *LifecycleService) mattermostAccountsMatchMount(ctx context.Context, uid, slug string) (bool, error) {
+	snap, err := l.Broker.UserSnapshot(ctx, uid)
+	if err != nil {
+		return false, err
+	}
+	if snap == nil || snap.UID != uid || snap.Slug != slug {
+		return false, fmt.Errorf("[reconcile] user snapshot unavailable for %s", slug)
+	}
+	expected, err := BuildMattermostAccountsMap(slug, snap.CustomerMMUserID, snap.CoachToken, snap.ProjectAgents)
+	if err != nil {
+		return false, nil
+	}
+	cfg, err := l.RPC.ConfigGet(ctx)
+	if err != nil {
+		return false, err
+	}
+	accounts := asMap(asMap(asMap(asMap(cfg.Config)["channels"])["mattermost"])["accounts"])
+	mmURL := ""
+	if l.LookupEnv != nil {
+		mmURL = l.LookupEnv("MM_URL")
+	}
+	patch := make(map[string]any, len(expected))
+	for id, raw := range expected {
+		account := maps.Clone(asMap(raw))
+		if id == slug+"-coach" {
+			account = mountedCoachAccount(cfg.Config, slug, *snap.CustomerMMUserID, snap.Channels, account)
+		}
+		delete(account, "botToken")
+		account["baseUrl"] = mountedAccountBaseURL(cfg.Config, id, account, !l.Isolated, mmURL)
+		patch[id] = account
+	}
+	maps.Copy(patch, StaleProjectAgentAccountNulls(cfg.Config, slug, slices.Collect(maps.Keys(expected))))
+	encoded, err := json.Marshal(patch)
+	if err != nil {
+		return false, err
+	}
+	var desired any
+	if err := json.Unmarshal(encoded, &desired); err != nil {
+		return false, err
+	}
+	differences := mattermostAccountMountDifferences(accounts, asMap(desired))
+	if len(differences) > 0 {
+		l.Log(fmt.Sprintf("[reconcile] %s: Mattermost accounts differ from the mount at %s", slug, strings.Join(differences, ", ")))
+	}
+	return len(differences) == 0, nil
+}
+
+func mattermostAccountMountDifferences(accounts, patch map[string]any) []string {
+	var differences []string
+	for id, want := range patch {
+		have, present := accounts[id]
+		fields := asMap(want)
+		switch {
+		case want == nil && present, want != nil && !present:
+			differences = append(differences, id)
+		case fields != nil:
+			for field, value := range fields {
+				if !mergePatchValueAlreadyApplied(have, map[string]any{field: value}) {
+					differences = append(differences, id+"."+field)
+				}
+			}
+		}
+	}
+	sort.Strings(differences)
+	return differences
 }
 
 func (l *LifecycleService) ConsumeRecoveredRuntimeReset(ctx context.Context, uid, slug string) error {
@@ -1356,7 +1627,11 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 			return fmt.Errorf("[add:%s] git HTTP auth failed: %w", slug, err)
 		}
 	}
-	if err := l.ensureWorkspaceRepo(ctx, snap); err != nil {
+	pendingClones, err := l.ensureWorkspaceCheckouts(ctx, snap)
+	if err != nil {
+		return err
+	}
+	if err := l.applyContextFilePolicy(snap); err != nil {
 		return err
 	}
 	stage = "membership"
@@ -1438,6 +1713,16 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 		return err
 	}
 	l.Runtime.MarkMounted(slug)
+	if l.CustomersDir != "" {
+		if err := clearMigratingInPin(l.CustomersDir, slug); err != nil {
+			return err
+		}
+	}
+	if len(pendingClones) > 0 {
+		stage = ""
+		l.replaceApplied(slug, PendingCloneAppliedFingerprint(SnapshotConfigFingerprint(snap)))
+		return &pendingProjectClonesError{projects: pendingClones}
+	}
 	l.recordApplied(slug, SnapshotConfigFingerprint(snap))
 	return nil
 }
@@ -1480,12 +1765,31 @@ func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *
 }
 
 func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, snap *BrokerUserSnapshot, heldCurrent func() error) (result error) {
-	stage := "roster"
+	stage := "projects"
 	defer func() { l.mountFailure(stage, result) }()
 	if heldCurrent != nil {
 		if err := heldCurrent(); err != nil {
 			return err
 		}
+	}
+	if err := l.restoreMountedProjectAgents(ctx, snap, heldCurrent); err != nil {
+		return err
+	}
+	if heldCurrent == nil {
+		if err := l.convergeMountedProjectCoachInstructions(snap); err != nil {
+			if errors.Is(err, errWorkspaceMutationLeaseBusy) {
+				if l.Log != nil {
+					l.Log(fmt.Sprintf("[context-files] %s: project-agent instruction convergence deferred (lease busy)", snap.Slug))
+				}
+			} else {
+				return err
+			}
+		}
+	}
+	stage = "roster"
+	mmAccounts, err := BuildMattermostAccountsMap(snap.Slug, snap.CustomerMMUserID, snap.CoachToken, snap.ProjectAgents)
+	if err != nil {
+		return err
 	}
 	agentID := "octogee-" + snap.Slug + "-coach"
 	accountID := snap.Slug + "-coach"
@@ -1498,7 +1802,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	keepProjIDs := make(map[string]bool)
 	for _, pa := range snap.ProjectAgents {
 		id := fmt.Sprintf("%s-proj-%s", snap.Slug, pa.ProjectID)
-		if pa.Enabled && pa.Token != nil && *pa.Token != "" {
+		if pa.Active() {
 			setSecrets[id] = *pa.Token
 			keepProjIDs[id] = true
 			_ = os.MkdirAll(filepath.Join(l.AgentsDir, fmt.Sprintf("octogee-%s-proj-%s-coach", snap.Slug, pa.ProjectID), "agent"), 0o755)
@@ -1530,7 +1834,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 
 	modelRef := prebootconfig.DefaultUserAgentModelRef
 	selection := modelconfig.Input{Slug: snap.Slug, Isolated: l.Isolated, Policy: snap.ResolvedPolicy, BuilderDefault: snap.BuilderAgentDefault, House: snap.FreeTierModelRef, System: snap.SystemConfig, Active: snap.BYOTActive}
-	coachName := "Octogee"
+	coachName := "Octo"
 	coachEmoji := "🐙"
 	if snap.CoachIdentity != nil {
 		if n, _ := snap.CoachIdentity["name"].(string); n != "" {
@@ -1541,7 +1845,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		}
 	}
 	var memSearch map[string]any
-	if strings.EqualFold(l.LookupEnv("OPENAI_EMBEDDINGS_ENABLED"), "true") {
+	if prebootconfig.PlatformOpenAIEmbeddingsEnabled(l.LookupEnv) {
 		memSearch = prebootconfig.PlatformOpenAIEmbeddingMemorySearch(agentID, l.LookupEnv)
 	}
 	coachEntry := BuildUserAgentEntry(
@@ -1565,12 +1869,8 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		l.LookupEnv,
 	)
 	ownerEntries := append([]map[string]any{coachEntry}, projEntries...)
-	mmAccounts, err := BuildMattermostAccountsMap(snap.Slug, snap.CustomerMMUserID, snap.CoachToken, snap.ProjectAgents)
-	if err != nil {
-		return err
-	}
 	bindings := BuildUserBindings(snap.Slug, snap.Channels, snap.ProjectAgents)
-	if heldCurrent != nil {
+	if heldCurrent != nil && (l.Isolated || !disklessScope(snap, snap.RestoreWorkspaceCommits)) {
 		for _, v := range mmAccounts {
 			asMap(v)["enabled"] = false
 		}
@@ -1587,7 +1887,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			ids = append(ids, id)
 		}
 		slices.Sort(ids)
-		if err := l.registerSharedAgents(ctx, snap, ownerEntries, ids); err != nil {
+		if err := l.registerSharedAgents(ctx, snap, ownerEntries, ids, heldCurrent); err != nil {
 			stage = ""
 			return err
 		}
@@ -1601,6 +1901,18 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	}
 
 	stage = "config"
+	projectsModelRuntime := projectsUserModelRuntime(l.Isolated, snap)
+	githubAgents := map[string]string{}
+	for _, pa := range snap.ProjectAgents {
+		if !l.Isolated || !pa.GithubBacked || !pa.Active() {
+			continue
+		}
+		checkout := ""
+		if l.githubCheckoutReady(ctx, snap, pa.ProjectID) {
+			checkout = filepath.Join(l.CustomersDir, snap.Slug, "projects", pa.ProjectID)
+		}
+		githubAgents[fmt.Sprintf("octogee-%s-proj-%s-coach", snap.Slug, pa.ProjectID)] = checkout
+	}
 	_, err = ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
 		LogPrefix: fmt.Sprintf("[add:%s] ", snap.Slug),
 		BuildPatch: func(current any) (any, error) {
@@ -1610,6 +1922,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 				}
 			}
 			preserved := PreserveMountedAgentModels(current, ownerEntries)
+			placeGithubProjectAgents(current, preserved, githubAgents)
 			selection.Mount(preserved)
 			nextAgents := ReplaceUserAgentsInFullAgentList(current, snap.Slug, preserved)
 			var rosterAny []any
@@ -1620,7 +1933,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			if l.Isolated {
 				slugFilter = snap.Slug
 			}
-			rostered := prebootconfig.GatewayAgentRoster(rosterAny, slugFilter)
+			rostered := prebootconfig.GatewayAgentRoster(rosterAny, slugFilter, l.LookupEnv)
 			rosteredMaps := make([]map[string]any, 0, len(rostered))
 			for _, r := range rostered {
 				if m, ok := r.(map[string]any); ok {
@@ -1634,7 +1947,12 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			accountsPatch := make(map[string]any, len(mmAccounts))
 			keepIDs := make([]string, 0, len(mmAccounts))
 			for k, v := range mmAccounts {
-				accountsPatch[k] = v
+				account := maps.Clone(asMap(v))
+				if k == snap.Slug+"-coach" {
+					account = mountedCoachAccount(current, snap.Slug, *snap.CustomerMMUserID, snap.Channels, account)
+				}
+				account["baseUrl"] = mountedAccountBaseURL(current, k, account, !l.Isolated, l.LookupEnv("MM_URL"))
+				accountsPatch[k] = account
 				keepIDs = append(keepIDs, k)
 			}
 			for k, v := range StaleProjectAgentAccountNulls(current, snap.Slug, keepIDs) {
@@ -1642,21 +1960,35 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			}
 			curBindings := asMap(current)["bindings"]
 			mergedBindings := MergeUserBindings(curBindings, []string{snap.Slug}, bindings)
-			return map[string]any{
-				"agents": map[string]any{
-					"ownership": "explicit",
-					"entries":   UserAgentRosterPatch(current, snap.Slug, rosteredMaps)["entries"],
-				},
+			agentsPatch := UserAgentRosterPatch(current, snap.Slug, rosteredMaps)
+			agentsPatch["ownership"] = "explicit"
+			mountEntries, _ := agentsPatch["entries"].(map[string]any)
+			mattermostPatch := map[string]any{"accounts": accountsPatch}
+			patch := map[string]any{
+				"agents":   agentsPatch,
 				"bindings": mergedBindings,
-				"channels": map[string]any{
-					"mattermost": map[string]any{
-						"accounts": accountsPatch,
-					},
-				},
-			}, nil
+				"channels": map[string]any{"mattermost": mattermostPatch},
+			}
+			if l.Isolated {
+				agentsPatch["defaults"] = map[string]any{"authInheritance": map[string]any{"agentId": SafeDefaultAgentID}}
+				if _, set := asMap(asMap(current)["commands"])["ownerAllowFrom"]; !set {
+					patch["commands"] = map[string]any{"ownerAllowFrom": []any{"mattermost:" + *snap.CustomerMMUserID}}
+				}
+				if heldCurrent == nil {
+					mattermostPatch["enabled"] = true
+				}
+			}
+			if projectsModelRuntime {
+				mergePatchInto(patch, userModelRuntimePatch(current, snap.Slug, selection.SafeModelRef(), sharedUserOAuthCredential(snap), l.LookupEnv, mountEntries))
+			}
+			return patch, nil
 		},
 		BuildReplacePaths: func(current any) []string {
-			return UserConfigAgentRosterReplacePaths(current, snap.Slug, []string{SafeDefaultAgentID})
+			paths := UserConfigAgentRosterReplacePaths(current, snap.Slug, []string{SafeDefaultAgentID})
+			if projectsModelRuntime {
+				paths = append(paths, "agents.defaults.model.fallbacks")
+			}
+			return paths
 		},
 	}, ApplyConfigPatchOptions{
 		RPC:           l.RPC,
@@ -1688,10 +2020,35 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		}
 		secretsChanged = true
 	}
-	if secretsChanged {
-		if _, err := l.RPC.SecretsReload(ctx); err != nil {
+	// A previous mount may have persisted the profiles and then timed out
+	// applying the config, before the live gateway acknowledged a reload.
+	// Retry that acknowledgement before reporting a new project ready.
+	if !l.Isolated && heldCurrent == nil && slices.ContainsFunc(snap.ProjectAgents, func(p BrokerProjectAgent) bool {
+		return p.Active() && p.Status != nil && *p.Status == "provisioning" && p.ActivationID != nil && *p.ActivationID != ""
+	}) {
+		secretsChanged = true
+	}
+	if !secretsChanged {
+		return nil
+	}
+	reload, err := l.RPC.SecretsReload(ctx)
+	// Concurrent Shared mounts can supersede a reload with another config.patch.
+	// Follow the latest applied revision once, never during a fenced restore.
+	var wire *OpenclawWireError
+	if !l.Isolated && heldCurrent == nil && errors.As(err, &wire) && wire.Code == "rpc-error" && wire.ServerCode == "UNAVAILABLE" {
+		if _, err = waitAppliedConfig(ctx, l.RPC, true); err != nil {
 			return err
 		}
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		reload, err = l.RPC.SecretsReload(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	if !reload.OK {
+		return errors.New("secrets.reload did not acknowledge success")
 	}
 	return nil
 }
@@ -1719,6 +2076,10 @@ func (l *LifecycleService) WaitForAccountHealthy(ctx context.Context, slug strin
 }
 
 func (l *LifecycleService) evictSlug(ctx context.Context, slug string, current func() error) error {
+	return l.evictSlugWithOptions(ctx, slug, current, false)
+}
+
+func (l *LifecycleService) evictSlugWithOptions(ctx context.Context, slug string, current func() error, removeDetachedAgents bool) error {
 	if l.Isolated || l.RPC == nil || l.Runtime == nil || !l.beginEviction(slug) {
 		return errRefuseStage
 	}
@@ -1738,8 +2099,8 @@ func (l *LifecycleService) evictSlug(ctx context.Context, slug string, current f
 		}
 		return nil
 	}
-	l.Runtime.BeginProvisioning()
-	defer l.Runtime.FinishProvisioning()
+	l.Runtime.BeginSlugProvisioning(slug)
+	defer l.Runtime.FinishSlugProvisioning(slug)
 	if err := check(); err != nil {
 		return err
 	}
@@ -1755,6 +2116,13 @@ func (l *LifecycleService) evictSlug(ctx context.Context, slug string, current f
 	if err := check(); err != nil {
 		return err
 	}
+	if removeDetachedAgents {
+		// Remove local detached agent dirs before removing customers/<slug> so a
+		// failed removal is retried by reconcile instead of leaving an orphan.
+		if err := l.removeDetachedAgentDirs(slug); err != nil {
+			return err
+		}
+	}
 	if err := RemoveDepartedUserFileState(l.OpenClawDir, slug, l.Log); err != nil {
 		return err
 	}
@@ -1762,9 +2130,44 @@ func (l *LifecycleService) evictSlug(ctx context.Context, slug string, current f
 	return nil
 }
 
+func (l *LifecycleService) removeDetachedAgentDirs(slug string) error {
+	if !identity.IsValidUsername(slug) {
+		return errors.New("Invalid user slug")
+	}
+	agentsDir := filepath.Join(l.OpenClawDir, "agents")
+	if err := runtimerestore.AssertUserStorePath(l.OpenClawDir, agentsDir); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(agentsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		id := entry.Name()
+		if !sysconfig.AgentIDBelongsToSlug(id, slug) {
+			continue
+		}
+		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing non-directory agent path for %s", slug)
+		}
+		path := filepath.Join(agentsDir, id)
+		if err := runtimerestore.AssertUserStorePath(l.OpenClawDir, path); err != nil {
+			return err
+		}
+		if err := os.RemoveAll(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (l *LifecycleService) removeSlugConfig(ctx context.Context, slug string) error {
 	_, err := ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
-		LogPrefix: fmt.Sprintf("[remove:%s] ", slug),
+		SkipIfAlreadyApplied: true,
+		LogPrefix:            fmt.Sprintf("[remove:%s] ", slug),
 		BuildPatch: func(current any) (any, error) {
 			patch := BuildRemoveUserAccountsPatch(current, []string{slug})
 			patch["bindings"] = MergeUserBindings(asMap(current)["bindings"], []string{slug}, nil)
@@ -1777,6 +2180,81 @@ func (l *LifecycleService) removeSlugConfig(ctx context.Context, slug string) er
 	return err
 }
 
+func (l *LifecycleService) cleanupStaleMigratingInPins(ctx context.Context, desiredSet, mountedSet, staleSet map[string]bool) {
+	if l.CustomersDir == "" {
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	var cfg any
+	var cfgLoaded, cfgFailed bool
+	for _, slug := range ListLocalUserDirs(l.CustomersDir) {
+		pinPath := filepath.Join(l.CustomersDir, slug, MigratingInPinFile)
+		stat, err := os.Lstat(pinPath)
+		if err != nil {
+			continue
+		}
+		l.mu.Lock()
+		busy := l.inFlightSlugs[slug]
+		du, hasDesired := l.desiredUsers[slug]
+		applied := l.appliedFP[slug]
+		l.mu.Unlock()
+		if busy || (l.Runtime != nil && l.Runtime.ActiveProvisioningFor(slug) > 0) {
+			continue
+		}
+		if !stat.Mode().IsRegular() || nowMs-stat.ModTime().UnixMilli() >= MigratingInPinTTLMs {
+			if err := clearMigratingInPin(l.CustomersDir, slug); err != nil && l.Log != nil {
+				l.Log(fmt.Sprintf("[reconcile] %s: clear expired migrating-in pin for %s failed: %v", l.GatewayID, slug, err))
+			}
+			continue
+		}
+		_, verifyPending := accountVerifyPendingFingerprint(applied)
+		if !desiredSet[slug] || !mountedSet[slug] || staleSet[slug] || !hasDesired || !du.EnsureAllowed || verifyPending {
+			continue
+		}
+		if l.Broker == nil || l.Broker.Base == nil {
+			continue
+		}
+		if ok, err := l.CanEnsureSlug(ctx, slug); err != nil || !ok {
+			continue
+		}
+		if !l.coachAccountActive(ctx, slug, &cfg, &cfgLoaded, &cfgFailed) {
+			continue
+		}
+		if err := clearMigratingInPin(l.CustomersDir, slug); err != nil && l.Log != nil {
+			l.Log(fmt.Sprintf("[reconcile] %s: clear serving migrating-in pin for %s failed: %v", l.GatewayID, slug, err))
+		}
+	}
+}
+
+func (l *LifecycleService) coachAccountActive(ctx context.Context, slug string, cached *any, loaded, failed *bool) bool {
+	if !*loaded && !*failed {
+		if l.RPC != nil {
+			res, err := l.RPC.ConfigGet(ctx)
+			if err != nil {
+				*failed = true
+				return false
+			}
+			*cached = res.Config
+			*loaded = true
+		} else if l.OpenClawConfig != "" {
+			raw, err := os.ReadFile(l.OpenClawConfig)
+			if err != nil || json.Unmarshal(raw, cached) != nil {
+				*failed = true
+				return false
+			}
+			*loaded = true
+		} else {
+			*failed = true
+			return false
+		}
+	}
+	if *failed {
+		return false
+	}
+	coach := asMap(mattermostAccounts(*cached)[slug+"-coach"])
+	return coach != nil && coach["enabled"] != false
+}
+
 func (l *LifecycleService) forgetEvicted(slug string) {
 	ClearMountedMarker(l.CustomersDir, slug)
 	l.Runtime.UnmarkMounted(slug)
@@ -1785,6 +2263,7 @@ func (l *LifecycleService) forgetEvicted(slug string) {
 	delete(l.pendingContentFP, slug)
 	delete(l.cloneRetry, slug)
 	delete(l.permanentConfigPatchRetry, slug)
+	delete(l.agentRosters, slug)
 	l.mu.Unlock()
 	l.Log(fmt.Sprintf("[reconcile] %s: evicted %s", l.GatewayID, slug))
 }
@@ -1802,11 +2281,31 @@ func (l *LifecycleService) StartReconcileLoop(ctx context.Context, readinessGate
 		default:
 		}
 	}
+	var wg sync.WaitGroup
+	var workspaceWake func()
+	if subscribe && l.Broker != nil && l.Isolated && strings.TrimSpace(l.LookupEnv("OPENCLAW_CONTROL_IDENTITY")) == "per-user" {
+		dial := l.dialOpenClawIdentity
+		if dial == nil {
+			dial = perUserOpenClawIdentityDial(l.LookupEnv, l.Log)
+		}
+		reconciler := &workspaceAccessReconciler{read: l.Broker.WorkspaceAccess, dial: dial, log: l.Log}
+		workspaceCh := make(chan struct{}, 1)
+		workspaceWake = func() {
+			select {
+			case workspaceCh <- struct{}{}:
+			default:
+			}
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			reconciler.run(runCtx, readinessGate, workspaceCh)
+		}()
+	}
 	var stopWatch func()
 	if subscribe && l.Broker != nil {
-		stopWatch = l.Broker.WatchAssignments(runCtx, wake, l.Log)
+		stopWatch = l.Broker.WatchAssignments(runCtx, wake, workspaceWake, l.Log)
 	}
-	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -1890,10 +2389,13 @@ func IsolatedPrelaunchState(l *LifecycleService, observed *surgeopenclaw.GateSta
 			return "", err
 		}
 	}
-	if state == nil || l.LookupEnv == nil || state.PodUID == "" || state.PodUID != l.LookupEnv("POD_UID") {
+	if state == nil || l.LookupEnv == nil || state.PodUID == "" || state.PodUID != identity.CurrentPodUID(l.LookupEnv) {
 		return "", errFresh
 	}
 	if state.Mode == "held" {
+		if state.PrelaunchPreparing {
+			return "starting", nil
+		}
 		if state.Role == "target" && state.Slug == l.BuilderSlug && HasMountedMarker(l.CustomersDir, l.BuilderSlug) && l.hasCanonicalWorkspace(context.Background(), l.BuilderSlug) {
 			return "hydrated", nil
 		}

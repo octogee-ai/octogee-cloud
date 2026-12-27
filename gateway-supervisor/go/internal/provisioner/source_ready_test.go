@@ -12,7 +12,10 @@ import (
 
 func TestSignedSourceReadiness(t *testing.T) {
 	pub, key := testEd25519Pair(t)
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	m := &MigrationHTTPState{GatewayID: "src", PublicKey: pub, OpenClawDir: root}
 	handler := NewHTTPHandler(ServerOptions{Migration: m, GatewayID: m.GatewayID})
 	call := func(path, scope string, payload map[string]any, want int, fragment string) {
@@ -51,6 +54,26 @@ func TestSignedSourceReadiness(t *testing.T) {
 		t.Fatal(err)
 	}
 	call(ready, ready, payload, 200, `"exportable":true`)
+	// Isolated boot selects system_config. A valid stale Shared config must
+	// neither authorize a missing projection nor mask its failure.
+	live := filepath.Join(root, "system_config", "openclaw.json")
+	m.Lifecycle = &LifecycleService{Isolated: true, OpenClawConfig: live}
+	call(ready, ready, payload, 200, `"exportable":false`)
+	if err := os.Mkdir(filepath.Dir(live), 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(root, "openclaw.json")
+	if err := os.Rename(old, live); err != nil {
+		t.Fatal(err)
+	}
+	call(ready, ready, payload, 200, `"exportable":true`)
+	if err := os.Rename(live, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(old, live); err != nil {
+		t.Fatal(err)
+	}
+	call(ready, ready, payload, 200, `"exportable":false`)
 	call(held, ready, payload, 401, "")
 	payload["binding"] = map[string]any{"gatewayId": "src", "slug": "alice", "operationId": "op"}
 	payload["nonce"] = strings.Repeat("f", 64)

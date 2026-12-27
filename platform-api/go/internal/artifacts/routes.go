@@ -261,7 +261,7 @@ func NewPublicHandler(deps PublicDeps) http.Handler {
 		if lim != nil {
 			h = lim.Middleware("user", h)
 		}
-		return middleware.RequireAuthenticatedUser(deps.VerifyToken, h)
+		return middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(deps.VerifyToken, h))
 	}
 
 	mux.Handle("POST /", wrap(deps.PostLimiter, postHandler))

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -28,8 +29,11 @@ import (
 var (
 	bareGatewayIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	templateKeyRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
-	contextFileRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 	safeAgentIDRe   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+	removableContextFiles = map[string]bool{
+		"BOOTSTRAP.md": true,
+	}
 )
 
 type ModelBrokerTokenLimits struct {
@@ -64,18 +68,17 @@ type ModelBrokerTokenStore interface {
 }
 
 type IssueModelTokenInput struct {
-	GatewayID                 string
-	OwnerUID                  string
-	SecretName                string
-	PointerKey                string
-	Provider                  string
-	Purpose                   string
-	TTLSeconds                *int64
-	Limits                    ModelBrokerTokenLimits
-	Policy                    ModelBrokerTokenPolicy
-	Trace                     map[string]any
-	PreservePreviousOnReissue bool
-	NowMs                     int64
+	GatewayID  string
+	OwnerUID   string
+	SecretName string
+	PointerKey string
+	Provider   string
+	Purpose    string
+	TTLSeconds *int64
+	Limits     ModelBrokerTokenLimits
+	Policy     ModelBrokerTokenPolicy
+	Trace      map[string]any
+	NowMs      int64
 }
 
 type IssuedModelToken struct {
@@ -127,13 +130,18 @@ func (h *HostedModelGrants) Resolve(ctx context.Context, _, ownerUID string, _ i
 	if stored == nil {
 		return OwnerModelBrokerGrant{}, &MissingOwnerModelBrokerGrantError{}
 	}
-	var grant OwnerModelBrokerGrant
+	grant := OwnerModelBrokerGrant{
+		Policy: ModelBrokerTokenPolicy{HouseFallback: true},
+	}
 	raw, _ := json.Marshal(stored.Grant)
 	if err := json.Unmarshal(raw, &grant); err != nil {
 		return OwnerModelBrokerGrant{}, err
 	}
 	if grant.Rail == "" {
-		grant.Rail = "operator"
+		grant.Rail = operatorRailID
+	}
+	if !isKnownModelBrokerRail(grant.Rail) {
+		return OwnerModelBrokerGrant{}, fmt.Errorf("model broker rail is not registered: %q", grant.Rail)
 	}
 	return grant, nil
 }
@@ -314,7 +322,7 @@ func (s *PlatformStateTokenStore) IssueToken(ctx context.Context, input IssueMod
 		Trace: input.Trace,
 	}
 	err := s.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "modelBroker.issue"}, func(tx *platformstate.Store) error {
-		if input.PointerKey != "" && !input.PreservePreviousOnReissue {
+		if input.PointerKey != "" {
 			if _, err := revokeModelPointers(ctx, tx, input.PointerKey, input.GatewayID, input.Provider, input.SecretName, input.NowMs); err != nil {
 				return err
 			}
@@ -336,8 +344,8 @@ func (s *PlatformStateTokenStore) IssueToken(ctx context.Context, input IssueMod
 }
 
 // TypeScript and the fleet issuer use the gateway ID. Also retire the
-// provider-qualified pointer written by early Go builds. Agent pointers have
-// an independent lifetime and are never included in a gateway rotation.
+// provider-qualified pointer written by early Go builds. Agent tokens have no
+// pointer and are never included in a gateway rotation.
 func revokeModelPointers(ctx context.Context, tx *platformstate.Store, key, gatewayID, provider, secretName string, nowMs int64) (bool, error) {
 	keys := []string{key}
 	if key == gatewayID && secretName == "gateway-model-key-"+gatewayID {
@@ -556,8 +564,8 @@ func validRuntimePolicy(pol RuntimeModelPolicy) bool {
 		return false
 	}
 	for _, v := range files {
-		file, _ := v.(string)
-		if !contextFileRe.MatchString(file) {
+		file, ok := v.(string)
+		if !ok || !removableContextFiles[file] {
 			return false
 		}
 	}

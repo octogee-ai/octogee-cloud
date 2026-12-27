@@ -22,6 +22,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/servicelogger"
 )
 
@@ -53,9 +54,9 @@ var (
 		"chromium": "@sparticuz/chromium",
 	}
 	allowedInstallScripts = map[string]bool{
-		"@anthropic-ai/claude-code@2.1.337": true,
+		"@anthropic-ai/claude-code@2.1.347": true,
 		"esbuild@0.28.2":                    true,
-		"pnpm@12.27.0":                      true,
+		"pnpm@12.29.0":                      true,
 		"protobufjs@7.6.6":                  true,
 		"re2@1.27.0":                        true,
 	}
@@ -754,8 +755,8 @@ func commandReportsPinnedVersion(command, output, version string) bool {
 
 func diagnosticOutput(v string) string {
 	flattened := strings.Join(strings.Fields(v), " ")
-	if len(flattened) > maxDiagnosticChars {
-		return flattened[:maxDiagnosticChars] + "…"
+	if jstext.Length(flattened) > maxDiagnosticChars {
+		return jstext.Truncate(flattened, maxDiagnosticChars) + "…"
 	}
 	return flattened
 }

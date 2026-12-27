@@ -156,6 +156,37 @@ func TestPostgresStoreHandoff(t *testing.T) {
 			}
 		}
 		assertBlocked()
+		// A retired TypeScript gateway can still hold the role after NOLOGIN.
+		// The historical proof alone cannot authorize an active or delegated login.
+		legacy, err := sub.Begin(ctx)
+		run(err)
+		trip.Target.RetiredLogins = []string{first.login()}
+		assertBlocked()
+		exec := func(q string) { t.Helper(); _, err := legacy.Exec(ctx, q); run(err) }
+		exec("ALTER ROLE " + first.login() + " NOLOGIN")
+		trip.Target.RetiredLogins = nil
+		assertBlocked()
+		trip.Target.RetiredLogins = []string{first.login()}
+		exec("GRANT " + first.login() + " TO " + move.Target.Login)
+		assertBlocked()
+		exec("REVOKE " + first.login() + " FROM " + move.Target.Login)
+		run(trip.Transfer(ctx, legacy, catalog, current))
+		run(trip.Transfer(ctx, legacy, catalog, current))
+		var attached bool
+		member := func() bool {
+			t.Helper()
+			run(sub.QueryRow(ctx, "SELECT pg_has_role($1::name, $2::name, 'MEMBER')", first.login(), trip.Target.Owner).Scan(&attached))
+			return attached
+		}
+		if member() {
+			t.Fatal("retired membership survived handoff")
+		}
+		run(legacy.Rollback(ctx))
+		if !member() {
+			t.Fatal("dry run consumed retirement")
+		}
+		trip.Target.RetiredLogins = nil
+		assertBlocked()
 		stale, err := sub.Begin(ctx)
 		run(err)
 		lost := errors.New("lost retirement claim")

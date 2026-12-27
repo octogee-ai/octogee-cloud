@@ -16,8 +16,9 @@ import (
 const (
 	defaultUsageEventsLimit = 100
 	maxUsageEventsLimit     = 1000
-	fundedLedgerMismatchMsg = "funded budget ledger missing or does not match its binding"
 )
+
+var ErrFundedLedgerMismatch = errors.New("funded budget ledger missing or does not match its binding")
 
 type UsageLedger interface {
 	Record(ctx context.Context, entry model.ModelBrokerUsageLedgerEntry) (bool, error)
@@ -301,7 +302,7 @@ func (l *PostgresUsageLedger) Record(ctx context.Context, entry model.ModelBroke
 		return false, err
 	}
 	if entry.FundedBudget != nil && recorded == 0 && existed == 0 && fundedMatched == 0 {
-		return false, errors.New(fundedLedgerMismatchMsg)
+		return false, ErrFundedLedgerMismatch
 	}
 	return recorded == 1, nil
 }
@@ -752,7 +753,7 @@ func (m *InMemoryUsageLedger) Record(_ context.Context, entry model.ModelBrokerU
 	if entry.FundedBudget != nil {
 		existing, ok := m.fundedBudgets[entry.FundedBudget.LedgerKey]
 		if !ok || existing.OwnerUID != entry.FundedBudget.OwnerUID || !model.BindingsEqual(existing.Binding, entry.FundedBudget.Binding) {
-			return false, errors.New(fundedLedgerMismatchMsg)
+			return false, ErrFundedLedgerMismatch
 		}
 		matchedFunded = &existing
 	}

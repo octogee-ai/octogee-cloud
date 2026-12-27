@@ -173,6 +173,29 @@ describe("kind-install.sh", () => {
     expect(pulls()).toHaveLength(2);
   });
 
+  it("attaches the registry to the cluster network before any copy can be in flight", () => {
+    host.stub("docker", `case " $* " in
+      *" network inspect kind "*) [[ -f "$HOME/network" ]]; exit ;;
+      *" network create kind "*) : > "$HOME/network"; exit ;;
+      *" network connect kind "*) [[ -f "$HOME/network" ]] && : > "$HOME/attached"; exit ;;
+      *"Networks.kind"*) if [[ -f "$HOME/attached" ]]; then echo '{}'; else echo null; fi; exit ;;
+      *" imagetools create "*) : > "$HOME/copying"; [[ -f "$HOME/attached" ]]; exit ;;
+    esac
+    ${DOCKER}`);
+    host.stub("kind", `if [[ "$1 $2" == "create cluster" ]]; then
+      for ((i=0; i<100; i++)); do [[ -f "$HOME/copying" ]] && break; /bin/sleep 0.05; done
+      : > "$HOME/network"
+    fi
+    ${KIND}`);
+    const result = smoke("isolated");
+    expect(result.status, result.stderr).toBe(0);
+    const calls = host.calls();
+    const attached = calls.findIndex(call => call.includes(" network connect kind octogee-kind-registry"));
+    expect(attached).toBeGreaterThan(-1);
+    expect(attached).toBeLessThan(calls.findIndex(call => call.includes(" imagetools create ")));
+    expect(calls.filter(call => call.includes(" network connect "))).toHaveLength(1);
+  });
+
   it("stops before Helm when a background copy fails", () => {
     host.stub("docker", `if [[ "$*" == *"imagetools create"* ]]; then exit 1; fi
     ${DOCKER}`);

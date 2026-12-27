@@ -25,7 +25,7 @@ func handleMigrationTargetImportPermit(w http.ResponseWriter, r *http.Request, d
 		return
 	}
 	var held bool
-	err := deps.Store.Transaction(r.Context(), "fleet-broker.target-import-hold", func(tx FleetBrokerStore) error {
+	err := deps.Store.ReadTransaction(r.Context(), "fleet-broker.target-import-hold", func(tx FleetBrokerStore) error {
 		owner, err := tx.FindUserBySlug(r.Context(), slug)
 		if err != nil {
 			return err

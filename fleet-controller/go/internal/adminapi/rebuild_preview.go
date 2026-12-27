@@ -58,6 +58,15 @@ func ReadRebuildPlan(ctx context.Context, tx *platformstate.Store, u *platformst
 	if u == nil || u.Slug == nil || !configRevisionPattern.MatchString(revision) {
 		return nil, nil
 	}
+	return ReadDisklessPlan(ctx, tx, u, source, epoch, revision)
+}
+
+// ReadDisklessPlan validates the saved work and reauthorizes declarations.
+// Same-build diskless restores do not require a fresh config revision.
+func ReadDisklessPlan(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, source string, epoch int, revision string) (*RebuildPlan, error) {
+	if u == nil || u.Slug == nil {
+		return nil, nil
+	}
 	w, s := u.WorkspaceCheckpoint, u.ScheduleCheckpoint
 	for _, cp := range []map[string]any{w, s} {
 		n, ok := parseJSONNumberInt64(cp["assignmentEpoch"])

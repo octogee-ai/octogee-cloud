@@ -7,6 +7,35 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
+// Product treats an omitted recovery flag as an unresolved handoff. Derive it
+// from the journal on every read, without persisting a second source of truth.
+type operationView struct {
+	platformstate.OperationRecord
+	SourceRecoveryPending *bool `json:"sourceRecoveryPending,omitempty"`
+}
+
+func viewOperation(op platformstate.OperationRecord) operationView {
+	v := operationView{OperationRecord: op}
+	if op.Kind == "migrate-user" {
+		pending := activationRecoveryPending(&op)
+		if op.Status == "failed" && op.Input["source"] == "builder-activation-lease" && op.Output["sharedMoveVersion"] == "1" {
+			// Go rollback is complete only after the writer and scheduler
+			// checks finish. Missing handoff evidence must still hold cleanup.
+			pending = pending || op.RolledBack == nil || !*op.RolledBack || op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt == nil || op.CutoverCommittedAt != nil
+		}
+		v.SourceRecoveryPending = &pending
+	}
+	return v
+}
+
+func viewOperations(ops []platformstate.OperationRecord) []operationView {
+	rows := make([]operationView, 0, len(ops))
+	for _, op := range ops {
+		rows = append(rows, viewOperation(op))
+	}
+	return rows
+}
+
 func validAuditHistory(a map[string]any) bool {
 	for _, key := range []string{"idempotencyKey", "mutationFingerprint", "actor", "what", "why"} {
 		if strings.TrimSpace(asString(a[key])) == "" {
@@ -58,10 +87,7 @@ func historyAudit(a map[string]any) map[string]any {
 func listOperationHistory(ctx context.Context, repo *platformstate.JournalRepo, status string, limit int) (any, error) {
 	if status == "unresolved" {
 		rows, err := repo.UnresolvedOperations(ctx, limit)
-		if rows == nil {
-			rows = []platformstate.OperationRecord{}
-		}
-		return rows, err
+		return viewOperations(rows), err
 	}
 	ops, audits, err := repo.RecentHistory(ctx, status, limit)
 	if err != nil {
@@ -77,7 +103,7 @@ func listOperationHistory(ctx context.Context, repo *platformstate.JournalRepo, 
 				continue
 			}
 		}
-		result = append(result, ops[0])
+		result = append(result, viewOperation(ops[0]))
 		ops = ops[1:]
 	}
 	return result, nil

@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 var (
@@ -29,7 +30,53 @@ type userCleanup struct {
 	Agents     []string `json:"projectAgentMmUserIds"`
 	AgentPaths []string `json:"projectAgentCredentialDocPaths"`
 	Repos      []string `json:"repoNames"`
+	Projects   []string `json:"projectSlugs,omitempty"`
+	AgentIDs   []string `json:"agentIds,omitempty"`
 	Artifacts  []string `json:"chatArtifactIds"`
+}
+
+// projectBots finds the chat accounts of the workspace's project agents: those
+// of the captured credentials, and those with an agent's name, which a setup
+// that a closing overtook leaves. The accounts in doubt, by id, must not be
+// deleted: another workspace could own the name, or no agent setup created the
+// account. An error leaves the accounts found so far usable.
+func (d *deploymentReconciler) projectBots(ctx context.Context, chat *hosts.MattermostChatHost, c userCleanup) (own []string, doubt map[string]string, err error) {
+	doubt = map[string]string{}
+	var failures []error
+	var ids, created, names []string
+	for _, id := range c.Agents {
+		if exists, err := chat.UserExists(ctx, id); err != nil {
+			failures = append(failures, err)
+		} else if exists {
+			ids = append(ids, id)
+		}
+	}
+	for _, project := range c.Projects {
+		if id, err := chat.BotID(ctx, hosts.ProjectAgentUsername(c.Slug, project)); err != nil {
+			failures = append(failures, err)
+		} else if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	for _, id := range ids {
+		name, ours, err := chat.ProjectAgent(ctx, id, c.Slug)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		doubt[id] = name
+		if ours {
+			created, names = append(created, id), append(names, name)
+		}
+	}
+	names, err = d.store.OwnAgentNames(ctx, c.UID, c.Slug, names)
+	for _, id := range created {
+		if slices.Contains(names, doubt[id]) {
+			own = append(own, id)
+			delete(doubt, id)
+		}
+	}
+	return own, doubt, errors.Join(append(failures, err)...)
 }
 
 func platformCredentialNames(uid, slug string) []string {
@@ -69,6 +116,11 @@ func readCleanup(job platformstate.UserDeletionJob) (userCleanup, error) {
 		id, ok := strings.CutPrefix(path, "users/"+c.UID+"/secrets/projectAgentMattermost-")
 		if !ok || id == "" || strings.Contains(id, "/") {
 			return c, errors.New("invalid project agent secret scope")
+		}
+	}
+	for _, agentID := range c.AgentIDs {
+		if strings.TrimSpace(agentID) == "" || strings.ContainsAny(agentID, " \t\r\n\v\f\x00/\\") {
+			return c, errOpenShellCleanupScope
 		}
 	}
 	return c, nil
@@ -145,8 +197,9 @@ func (d *deploymentReconciler) userCleanupContext(ctx context.Context, job platf
 	if slug != "" {
 		repos = append([]string{hosts.WorkspaceRepo, hosts.SystemConfigRepo}, repos...)
 	}
+	agentIDs := migration.DeriveUserOpenShellAgentIDs(slug, projects)
 	result := map[string]any{
-		"uid": uid, "slug": slug, "giteaOrg": slug, "email": email, "repoNames": repos, "projectSlugs": projects,
+		"uid": uid, "slug": slug, "giteaOrg": slug, "email": email, "repoNames": repos, "projectSlugs": projects, "agentIds": agentIDs,
 		"mmUserId": owner, "mmCoachUserId": coach, "workspaceTeamId": team, "adminChannelId": admin, "currentGatewayId": gateway,
 		"projectAgentMmUserIds": agents, "projectAgentCredentialDocPaths": paths, "credentialSecretNames": platformCredentialNames(uid, slug),
 		"agentImportIds": imports, "chatArtifactIds": artifacts,
@@ -190,6 +243,11 @@ func (d *deploymentReconciler) externalCleanupScope(ctx context.Context, job pla
 	}
 	if !ok {
 		return c, errors.New("external cleanup ownership or captured context changed")
+	}
+	for _, agentID := range c.AgentIDs {
+		if strings.TrimSpace(agentID) == "" || strings.ContainsAny(agentID, " \t\r\n\v\f\x00/\\") {
+			return c, errOpenShellCleanupScope
+		}
 	}
 	return c, nil
 }

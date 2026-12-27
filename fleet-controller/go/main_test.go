@@ -33,6 +33,8 @@ func TestResolveCommand(t *testing.T) {
 		},
 		{name: "desktop publication", args: []string{"controller", "desktop-postgres"}, want: cmdDesktopPostgres},
 		{name: "qualification", args: []string{"controller", "qualify-legacy-shared-recovery"}, want: cmdQualifyLegacy},
+		{name: "explicit controller subcommand", args: []string{"/usr/local/bin/octogee-fleet-controller", "controller"}, want: cmdController},
+		{name: "reject empty argv", args: []string{}, want: cmdUnknown},
 		{name: "reject extra arguments", args: []string{"controller", "sweep-expired", "extra"}, want: cmdUnknown},
 		{name: "reject script paths", args: []string{"controller", "dist/fleet-controller/src/main.js"}, want: cmdUnknown},
 		{name: "reject eval", args: []string{"node", "--eval", "sweepExpired()"}, want: cmdUnknown},
@@ -57,5 +59,23 @@ func TestUnknownCommandReturnsExit2(t *testing.T) {
 	code := run(context.Background(), []string{"/usr/bin/tini", "--", "node", "-e", "process.exit(0)"})
 	if code != 2 {
 		t.Fatalf("expected exit code 2 for unsupported node eval, got %d", code)
+	}
+	if emptyCode := run(context.Background(), nil); emptyCode != 2 {
+		t.Fatalf("expected exit code 2 for empty argv, got %d", emptyCode)
+	}
+}
+
+func TestRunSubcommandDispatch(t *testing.T) {
+	if code := run(context.Background(), []string{"octogee-fleet-controller", "qualify-legacy-shared-recovery"}); code != 0 {
+		t.Fatalf("expected exit code 0 for legacy shared recovery qualification, got %d", code)
+	}
+	t.Setenv("PLATFORM_DB_HOST", "")
+	t.Setenv("PLATFORM_DB_PORT", "")
+	t.Setenv("DEPLOYMENT_TARGET_ID", "")
+	t.Setenv("DEFAULT_BACKEND_ADDR", "invalid-addr")
+	for _, sub := range []string{"desktop-postgres", "sweep-expired", "migrate-platform-state", "edge-default-backend"} {
+		if code := run(context.Background(), []string{"octogee-fleet-controller", sub}); code != 1 {
+			t.Fatalf("expected exit code 1 for failing %s, got %d", sub, code)
+		}
 	}
 }

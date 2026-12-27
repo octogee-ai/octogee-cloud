@@ -95,6 +95,7 @@ func seedRetiredGuest(t *testing.T, db *platformstate.Store, uid, id string) (*r
 
 func testEraseRetiredVM(t *testing.T, db *platformstate.Store) {
 	t.Run("returned", func(t *testing.T) { testCompletedReturnDeletion(t, db) })
+	t.Run("admin-requested", func(t *testing.T) { testAdminReturnDeletion(t, db) })
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()

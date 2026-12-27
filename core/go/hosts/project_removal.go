@@ -7,11 +7,12 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var errBindingChanged = errors.New("project host binding changed")
 
-func (g *GiteaGitHost) RevokeManagedRead(ctx context.Context, ref GitRepoRef, id, login string) error {
+func (g *GiteaGitHost) RevokeManagedCollaborator(ctx context.Context, ref GitRepoRef, id, login string) error {
 	if ValidateGiteaSudo(login) != nil {
 		return errBindingChanged
 	}
@@ -44,9 +45,9 @@ func (g *GiteaGitHost) RevokeManagedRead(ctx context.Context, ref GitRepoRef, id
 		return err
 	}
 	switch permission["permission"] {
-	case "read":
+	case "read", "write":
 		return g.RemoveGiteaCollaborator(ctx, ref.Owner, ref.Repo, login)
-	case "admin", "write", "owner":
+	case "admin", "owner":
 		return nil
 	}
 	return errBindingChanged
@@ -92,9 +93,7 @@ func (c *MattermostChatHost) SetProjectChannelArchived(ctx context.Context, id, 
 	}
 	path := "/channels/" + url.PathEscape(id)
 	if retire {
-		suffix := "-x" + strconv.FormatInt(now/1000, 36)
-		newName := name[:min(len(name), 64-len(suffix))] + suffix
-		if err := c.productRequest(ctx, "PUT", path+"/patch", map[string]any{"name": newName}, nil); err != nil {
+		if err := c.productRequest(ctx, "PUT", path+"/patch", map[string]any{"name": retiredChannelName(name, now)}, nil); err != nil {
 			return err
 		}
 	}
@@ -203,10 +202,33 @@ func (c *MattermostChatHost) RetireProjectAgent(ctx context.Context, id string) 
 	return err
 }
 
+const (
+	verifiedDeleteAttempts = 3
+	verifiedDeleteWait     = 500 * time.Millisecond
+)
+
+// DeleteVerifiedRepo tries again when the Git host itself fails. A new
+// repository is still being indexed and filled, and Gitea answers 500 when its
+// database picks the deletion as a deadlock victim. Each attempt checks the
+// owner again, so a retry cannot delete a different owner's repository.
 func (g *GiteaGitHost) DeleteVerifiedRepo(ctx context.Context, ref GitRepoRef) error {
+	for attempt := 1; ; attempt++ {
+		hostFailed, err := g.deleteVerifiedRepo(ctx, ref)
+		if !hostFailed || attempt == verifiedDeleteAttempts {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(attempt) * verifiedDeleteWait):
+		}
+	}
+}
+
+func (g *GiteaGitHost) deleteVerifiedRepo(ctx context.Context, ref GitRepoRef) (hostFailed bool, err error) {
 	raw, status, err := g.ProjectRequest(ctx, ref, "", "GET", "", nil)
 	if err != nil || status == 404 {
-		return err
+		return false, err
 	}
 	row, _ := raw.(map[string]any)
 	owner, _ := row["owner"].(map[string]any)
@@ -215,17 +237,21 @@ func (g *GiteaGitHost) DeleteVerifiedRepo(ctx context.Context, ref GitRepoRef) e
 		login = owner["username"]
 	}
 	if status != 200 || row["name"] != ref.Repo || login != ref.Owner {
-		return errBindingChanged
+		return false, errBindingChanged
 	}
-	if err := g.DeleteRepo(ctx, ref); err != nil {
-		return err
+	raw, status, err = g.ProjectRequest(ctx, ref, "", "DELETE", "", nil)
+	if err != nil {
+		return false, err
+	}
+	if status != 404 && !isStatusOK(status) {
+		return status >= 500, giteaFail("deleteRepo", &giteaResponse{status: status, json: raw})
 	}
 	_, status, err = g.ProjectRequest(ctx, ref, "", "GET", "", nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if status != 404 {
-		return errors.New("project repository still exists")
+		return false, errors.New("project repository still exists")
 	}
-	return nil
+	return false, nil
 }

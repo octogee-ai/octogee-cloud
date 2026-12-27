@@ -172,7 +172,7 @@ func (s preflightScope) preferences(ctx context.Context, git *hosts.GiteaGitHost
 }
 func (s preflightScope) authorize(ctx context.Context, db FleetBrokerStore) ([]string, error) {
 	var ids []string
-	err := db.Transaction(ctx, "fleet-broker.preflight", func(store FleetBrokerStore) error {
+	err := db.ReadTransaction(ctx, "fleet-broker.preflight", func(store FleetBrokerStore) error {
 		ids = nil
 		tx, ok := store.(recoveryStore)
 		if !ok {

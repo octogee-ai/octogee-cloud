@@ -196,7 +196,12 @@ export function createEdgeRelayClient(params: {
   const gatewayToken = configuredGatewayToken(params.gatewayToken, env);
   const fetchImpl = params.fetchImpl ?? fetch;
 
-  const postJson = async (path: string, body: string): Promise<Response> => fetchImpl(`${edgeUrl}${path}`, {
+  // Disable keepalive connection reuse so Bun cannot race gateway-edge's idle socket close.
+  const postJson = async (
+    path: string,
+    body: string,
+  ): Promise<Response> => fetchImpl(`${edgeUrl}${path}`, {
+    keepalive: false,
     method: "POST",
     redirect: "error",
     headers: {
@@ -231,6 +236,7 @@ export function createEdgeRelayClient(params: {
           form.set("envelope", JSON.stringify(item.envelope));
           form.set("detail", new Blob([item.attachmentBody], { type: attachment.mediaType }), attachment.filename);
           response = await fetchImpl(`${edgeUrl}${ACTIVITY_INGEST_PATH}`, {
+            keepalive: false,
             method: "POST",
             redirect: "error",
             headers: { authorization: `Bearer ${gatewayToken}` },
@@ -265,7 +271,8 @@ export function createEdgeRelayClient(params: {
       return voiceAcknowledgement(response);
     },
     async heartbeat(agentId: string, ts: number): Promise<void> {
-      const response = await post(VOICE_EVENT_RELAY_PATH, { schemaVersion: 1, agentId, kind: "ready", ts });
+      const body = JSON.stringify({ schemaVersion: 1, agentId, kind: "ready", ts });
+      const response = await postJson(VOICE_EVENT_RELAY_PATH, body);
       if (!response.ok) throw new Error(`voice relay returned ${response.status}`);
     },
   };

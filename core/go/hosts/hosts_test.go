@@ -225,3 +225,50 @@ func TestGatewaySweepProtectsLiveLegacyAndUnmanagedKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestGiteaRevokeManagedCollaborator(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		permission string
+		wantDelete bool
+		wantErr    bool
+	}{
+		{name: "revokes legacy read grant", permission: "read", wantDelete: true},
+		{name: "revokes managed write grant", permission: "write", wantDelete: true},
+		{name: "preserves admin collaborator", permission: "admin", wantDelete: false},
+		{name: "preserves owner collaborator", permission: "owner", wantDelete: false},
+		{name: "rejects unknown permission", permission: "none", wantDelete: false, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deleted := false
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /repos/alice/demo":
+					io.WriteString(w, `{"id":8,"full_name":"alice/demo"}`)
+				case "GET /repos/alice/demo/collaborators/ws-bob":
+					w.WriteHeader(http.StatusNoContent)
+				case "GET /repos/alice/demo/collaborators/ws-bob/permission":
+					_ = json.NewEncoder(w).Encode(map[string]string{"permission": tc.permission})
+				case "DELETE /repos/alice/demo/collaborators/ws-bob":
+					deleted = true
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer api.Close()
+			host, err := NewGiteaGitHost(GitHostConfig{APIBaseURL: api.URL, Token: func() string { return "fixture" }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = host.RevokeManagedCollaborator(t.Context(), GitRepoRef{Owner: "alice", Repo: "demo"}, "8", "ws-bob")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err=%v wantErr=%t", err, tc.wantErr)
+			}
+			if deleted != tc.wantDelete {
+				t.Fatalf("deleted=%t wantDelete=%t", deleted, tc.wantDelete)
+			}
+		})
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
 	"os"
 	"regexp"
 	"strings"
@@ -43,6 +44,94 @@ var reservedLogKeys = map[string]struct{}{
 }
 
 var vtControlPattern = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]`)
+
+const redactedLogPlaceholder = "[REDACTED]"
+
+var sensitiveKeySuffixes = []string{
+	"authorization",
+	"apikey",
+	"secret",
+	"token",
+	"password",
+}
+
+func isSensitiveLogKey(key string) bool {
+	var b strings.Builder
+	b.Grow(len(key))
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			b.WriteByte(c + ('a' - 'A'))
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'):
+			b.WriteByte(c)
+		}
+	}
+	norm := b.String()
+	for _, suffix := range sensitiveKeySuffixes {
+		if strings.HasSuffix(norm, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactLogValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			if isSensitiveLogKey(k) {
+				out[k] = redactedLogPlaceholder
+			} else {
+				out[k] = redactLogValue(elem)
+			}
+		}
+		return out
+	case map[string]string:
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			if isSensitiveLogKey(k) {
+				out[k] = redactedLogPlaceholder
+			} else {
+				out[k] = elem
+			}
+		}
+		return out
+	case http.Header:
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			if isSensitiveLogKey(k) {
+				out[k] = redactedLogPlaceholder
+			} else {
+				cp := make([]string, len(elem))
+				copy(cp, elem)
+				out[k] = cp
+			}
+		}
+		return out
+	case map[string][]string:
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			if isSensitiveLogKey(k) {
+				out[k] = redactedLogPlaceholder
+			} else {
+				cp := make([]string, len(elem))
+				copy(cp, elem)
+				out[k] = cp
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = redactLogValue(elem)
+		}
+		return out
+	default:
+		return v
+	}
+}
 
 type Logger struct {
 	service   string
@@ -125,7 +214,11 @@ func (l *Logger) emit(level LogLevel, message string, fields map[string]any) {
 		if _, reserved := reservedLogKeys[k]; reserved {
 			continue
 		}
-		entry[k] = v
+		if isSensitiveLogKey(k) {
+			entry[k] = redactedLogPlaceholder
+		} else {
+			entry[k] = redactLogValue(v)
+		}
 	}
 	entry["timestamp"] = l.now().UTC().Format("2006-01-02T15:04:05.000Z")
 	entry["severity"] = levelSeverity[level]

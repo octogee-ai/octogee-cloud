@@ -15,6 +15,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/sourcerecovery"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
 func TestRecoveryTemplateDrift(t *testing.T) {
@@ -98,7 +99,52 @@ func testSourceRecovery(t *testing.T, db *platformstate.Store) {
 	request(409)
 	agent := "octogee-" + slug + "-coach"
 	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &gw, AssignmentEpoch: &epoch, StoreID: "11111111-1111-1111-1111-111111111111", Schema: "agent_recover", RecordedAt: 1}))
+	// Go records a rejected preflight before claiming the migration. Use the
+	// worker's actual history and recheck custody through the doctor below.
+	const peer = "shared-recovery-peer"
+	move := adminapi.SharedDrainMove(platformstate.GatewayAssignment{UID: uid, Slug: slug, GatewayID: gw, Epoch: epoch}, peer, 0)
+	at := now - 2200000
+	check(db.Journal.CreateOperation(ctx, recoveryMap{
+		"id": move.ID, "kind": "migrate-user", "origin": "automatic", "status": "pending", "createdBy": "glm-controller-placement-policy",
+		"createdAt": at, "inputUid": uid, "gatewayId": peer, "steps": []any{},
+		"input": recoveryMap{"uid": uid, "userSlug": slug, "source": move.Source, "fromGatewayId": gw, "toGatewayId": peer},
+	}))
+	worker := deploymentReconciler{store: db, now: func() time.Time { return time.UnixMilli(at) }}
+	for _, elapsed := range []int64{10, 30010, 120010} {
+		at += elapsed
+		pending, err := db.Journal.GetOperation(ctx, move.ID)
+		check(err)
+		check(failureErr(worker.recordFailure(ctx, *pending, at-1, &surge.SchedulerError{Status: 400, Code: "invalid_durable_config_preflight"})))
+	}
+	request(409) // No replacement pair.
+	scaler, err := db.ControllerState.GetSharedPoolScaler(ctx)
+	check(err)
+	if scaler == nil {
+		scaler = &platformstate.SharedPoolScalerState{SchemaVersion: 1, ActionSequence: 1}
+	}
+	scaler.Replacements = append(scaler.Replacements, recoveryMap{"sourceGatewayId": gw, "targetGatewayId": peer})
+	check(db.ControllerState.PutSharedPoolScaler(ctx, *scaler, scaler.Revision == "", nil))
 	id := request(202)
+	// A report-only park may land after recovery was requested. It must
+	// remain parked through the doctor, with the operator retaining resume.
+	pending, e := db.Journal.GetOperation(ctx, move.ID)
+	check(e)
+	stall := repeatedFailures(*pending)
+	stall.queued = []string{}
+	check(worker.journalStall(ctx, *pending, stall, now, true))
+	parked, e := db.Journal.GetOperation(ctx, move.ID)
+	check(e)
+	auditID := textField(parked.StallPark, "auditId")
+	check(db.Journal.PatchAudit(ctx, auditID, recoveryMap{"actor": "other"}, nil))
+	rootBefore, e := db.Gateways.GetRoot(ctx, gw)
+	check(e)
+	if _, err := sourcerecovery.Capture(ctx, db, rootBefore, id); err == nil {
+		t.Fatal("foreign park accepted")
+	}
+	check(db.Journal.PatchAudit(ctx, auditID, recoveryMap{"actor": "fleet-controller"}, nil))
+	if _, err := sourcerecovery.Capture(ctx, db, rootBefore, id); err != nil {
+		t.Fatalf("audited untouched preflight park: %v", err)
+	}
 	op, e := db.Journal.GetOperation(ctx, id)
 	check(e)
 	if op == nil || op.Kind != "restart-gateway" || len(selectOperations([]platformstate.OperationRecord{*op}, now)) != 1 {
@@ -165,6 +211,11 @@ func testSourceRecovery(t *testing.T, db *platformstate.Store) {
 		}
 	}
 	check(r.finish(ctx, w, recoveryMap{"health": true, "attemptId": id, "bootId": "boot", "version": 1}))
+	still, e := db.Journal.GetOperation(ctx, move.ID)
+	check(e)
+	if parked.Revision != still.Revision || len(selectOperations([]platformstate.OperationRecord{*still}, now)) != 0 {
+		t.Fatal("source repair changed the parked operation")
+	}
 	if e = r.finish(ctx, w, nil); e == nil {
 		t.Fatal("accepted old claim")
 	}
@@ -174,6 +225,180 @@ func testSourceRecovery(t *testing.T, db *platformstate.Store) {
 	check(e)
 	if root.RuntimeRestartFence != nil || root.DesiredRelease != 2 || *root.LiveRelease != 1 || number(nestedMap(cur.SourceRuntimeRecovery, "release")["release"]) != 2 {
 		t.Fatal("recovery receipt or release missing")
+	}
+}
+
+func TestWaitingForRecoveryImagesAndCrashLoopInstall(t *testing.T) {
+	gw := "shared-gw"
+	oldGW := "us-central1-docker.pkg.dev/test/repo/octogee-gateway:old@sha256:" + strings.Repeat("1", 64)
+	oldEdge := "us-central1-docker.pkg.dev/test/repo/gateway-edge:old@sha256:" + strings.Repeat("2", 64)
+	newGW := "us-central1-docker.pkg.dev/test/repo/octogee-gateway:new@sha256:" + strings.Repeat("3", 64)
+	newEdge := "us-central1-docker.pkg.dev/test/repo/gateway-edge:new@sha256:" + strings.Repeat("4", 64)
+	rogueGW := "us-central1-docker.pkg.dev/test/repo/octogee-gateway:rogue@sha256:" + strings.Repeat("9", 64)
+	rogueEdge := "us-central1-docker.pkg.dev/test/repo/gateway-edge:rogue@sha256:" + strings.Repeat("8", 64)
+
+	original := recoveryMap{"gateway": oldGW, "gateway-edge": oldEdge}
+	expected := recoveryMap{"gateway": newGW, "gateway-edge": newEdge}
+
+	makePod := func(phase, deletion, labelGW string, specGW, specEdge string, statuses []any) kube.K8sObject {
+		return kube.K8sObject{
+			Metadata: kube.ObjectMeta{
+				Name:              "pod-1",
+				UID:               "uid-1",
+				Labels:            map[string]string{"gateway-id": labelGW},
+				DeletionTimestamp: deletion,
+			},
+			Spec: recoveryMap{
+				"containers": []any{
+					recoveryMap{"name": "gateway", "image": specGW},
+					recoveryMap{"name": "gateway-edge", "image": specEdge},
+				},
+			},
+			Status: recoveryMap{
+				"phase":             phase,
+				"containerStatuses": statuses,
+			},
+		}
+	}
+
+	// installedRecoveryPodImages accepts a CrashLoopBackOff (waiting) pod as soon as imageIDs match expected.
+	crashLoopNew := makePod("Running", "", gw, newGW, newEdge, []any{
+		recoveryMap{"name": "gateway", "imageID": newGW, "state": recoveryMap{"waiting": recoveryMap{"reason": "CrashLoopBackOff"}}},
+		recoveryMap{"name": "gateway-edge", "imageID": newEdge, "state": recoveryMap{"running": recoveryMap{}}},
+	})
+	if gotID, err := installedRecoveryPodImages(gw, crashLoopNew, expected); err != nil || gotID != newGW {
+		t.Fatalf("expected CrashLoopBackOff pod with matching digests to pass installedRecoveryPodImages, got %q %v", gotID, err)
+	}
+
+	cases := []struct {
+		name     string
+		pod      kube.K8sObject
+		original recoveryMap
+		want     bool
+	}{
+		{
+			name: "still pulling both containers on original images",
+			pod: makePod("Running", "", gw, newGW, newEdge, []any{
+				recoveryMap{"name": "gateway", "imageID": oldGW, "state": recoveryMap{"waiting": recoveryMap{"reason": "CrashLoopBackOff"}}},
+				recoveryMap{"name": "gateway-edge", "imageID": oldEdge, "state": recoveryMap{"running": recoveryMap{}}},
+			}),
+			original: original,
+			want:     true,
+		},
+		{
+			name: "gateway pulling original while edge already switched to expected",
+			pod: makePod("Running", "", gw, newGW, newEdge, []any{
+				recoveryMap{"name": "gateway", "imageID": oldGW},
+				recoveryMap{"name": "gateway-edge", "imageID": newEdge},
+			}),
+			original: original,
+			want:     true,
+		},
+		{
+			name: "gateway imageID temporarily empty during pull",
+			pod: makePod("Running", "", gw, newGW, newEdge, []any{
+				recoveryMap{"name": "gateway"},
+				recoveryMap{"name": "gateway-edge", "imageID": oldEdge},
+			}),
+			original: original,
+			want:     true,
+		},
+		{
+			name:     "empty containerStatuses during transition",
+			pod:      makePod("Running", "", gw, newGW, newEdge, nil),
+			original: original,
+			want:     true,
+		},
+		{
+			name: "rogue third gateway digest rejected",
+			pod: makePod("Running", "", gw, newGW, newEdge, []any{
+				recoveryMap{"name": "gateway", "imageID": rogueGW},
+				recoveryMap{"name": "gateway-edge", "imageID": newEdge},
+			}),
+			original: original,
+			want:     false,
+		},
+		{
+			name: "rogue third edge digest rejected even when gateway imageID empty",
+			pod: makePod("Running", "", gw, newGW, newEdge, []any{
+				recoveryMap{"name": "gateway"},
+				recoveryMap{"name": "gateway-edge", "imageID": rogueEdge},
+			}),
+			original: original,
+			want:     false,
+		},
+		{
+			name: "non-immutable imageID rejected",
+			pod: makePod("Running", "", gw, newGW, newEdge, []any{
+				recoveryMap{"name": "gateway", "imageID": "us-central1-docker.pkg.dev/test/repo/octogee-gateway:latest"},
+				recoveryMap{"name": "gateway-edge", "imageID": oldEdge},
+			}),
+			original: original,
+			want:     false,
+		},
+		{
+			name: "original image rejected when target originalImages absent",
+			pod: makePod("Running", "", gw, newGW, newEdge, []any{
+				recoveryMap{"name": "gateway", "imageID": oldGW},
+				recoveryMap{"name": "gateway-edge", "imageID": oldEdge},
+			}),
+			original: nil,
+			want:     false,
+		},
+		{
+			name: "duplicate gateway containerStatus rejected",
+			pod: makePod("Running", "", gw, newGW, newEdge, []any{
+				recoveryMap{"name": "gateway", "imageID": oldGW},
+				recoveryMap{"name": "gateway", "imageID": newGW},
+				recoveryMap{"name": "gateway-edge", "imageID": oldEdge},
+			}),
+			original: original,
+			want:     false,
+		},
+		{
+			name: "spec mismatch rejected",
+			pod: makePod("Running", "", gw, oldGW, newEdge, []any{
+				recoveryMap{"name": "gateway", "imageID": oldGW},
+				recoveryMap{"name": "gateway-edge", "imageID": oldEdge},
+			}),
+			original: original,
+			want:     false,
+		},
+		{
+			name: "non-Running phase rejected",
+			pod: makePod("Pending", "", gw, newGW, newEdge, []any{
+				recoveryMap{"name": "gateway", "imageID": oldGW},
+				recoveryMap{"name": "gateway-edge", "imageID": oldEdge},
+			}),
+			original: original,
+			want:     false,
+		},
+		{
+			name: "terminating pod rejected",
+			pod: makePod("Running", "2026-12-21T00:00:00Z", gw, newGW, newEdge, []any{
+				recoveryMap{"name": "gateway", "imageID": oldGW},
+				recoveryMap{"name": "gateway-edge", "imageID": oldEdge},
+			}),
+			original: original,
+			want:     false,
+		},
+		{
+			name: "wrong gateway-id label rejected",
+			pod: makePod("Running", "", "other-gw", newGW, newEdge, []any{
+				recoveryMap{"name": "gateway", "imageID": oldGW},
+				recoveryMap{"name": "gateway-edge", "imageID": oldEdge},
+			}),
+			original: original,
+			want:     false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := waitingForRecoveryImages(gw, tc.pod, tc.original, expected); got != tc.want {
+				t.Fatalf("waitingForRecoveryImages() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -204,6 +429,11 @@ const file=path.join(root,'openclaw.json');
 fs.writeFileSync(file,JSON.stringify({agents:{ownership:'explicit',entries:{[agentId]:{}}}}));
 const read=()=>module.exports({podUid:'pod',stores:[{agentId,storeId,schema:'coach'}]});
 assert.deepEqual(read().agentIds,[agentId]);
+const extra=path.join(root,'agents','octogee-alice-proj-removed-coach');
+fs.mkdirSync(extra);
+assert.deepEqual(read(), {version:1,podUid:'pod',refusal:'unexpected-agent-directory'});
+assert.ok(fs.lstatSync(extra).isDirectory());
+fs.rmdirSync(extra);
 fs.truncateSync(file,4*1024*1024+1);
 assert.throws(read,/exceeds discovery bound/);
 fs.renameSync(file,file+'.old');

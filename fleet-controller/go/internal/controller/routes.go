@@ -153,6 +153,11 @@ func verifyPinnedBundle(root platformstate.GatewayRoot, bundle map[string]any, r
 	if len(required) > 0 {
 		return errors.New("incomplete VM bundle")
 	}
+	if raw, ok := bundle["openshell"]; ok && raw != nil {
+		if _, err := decodeOpenShellAny(raw); err != nil {
+			return fmt.Errorf("invalid VM bundle openshell config: %w", err)
+		}
+	}
 	return nil
 }
 func (d *deploymentReconciler) bridgeIP(ctx context.Context) (string, error) {

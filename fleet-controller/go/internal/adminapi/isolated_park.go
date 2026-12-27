@@ -17,8 +17,16 @@ var (
 	homeArchiveHash  = regexp.MustCompile(`^[a-f0-9]{64}$`)
 )
 
+func validHomeCheckpoint(c map[string]any, instance string) bool {
+	size, protocol := rollbackNumber(c["size"]), rollbackNumber(c["writerProtocol"])
+	return positiveIdentity.MatchString(instance) && c["instanceId"] == instance &&
+		positiveIdentity.MatchString(asString(c["generation"])) && homeArchiveName.MatchString(asString(c["name"])) &&
+		homeArchiveHash.MatchString(asString(c["sha256"])) && size > 0 && size <= 4<<30 && rollbackNumber(c["completedAt"]) >= 0 &&
+		(c["coverage"] == nil || c["coverage"] == "builder-home-v2") && (c["writerProtocol"] == nil || protocol == 2 || protocol == 3)
+}
+
 func validParkedHome(home platformstate.UserHomeState, vm map[string]any) bool {
-	c, d, computer := home.HomeCheckpoint, home.HomeDisk, home.Computer
+	d, computer := home.HomeDisk, home.Computer
 	if computer != nil && (computer["instanceId"] != vm["instanceId"] || computer["instanceName"] != vm["instanceName"] ||
 		computer["zone"] != vm["zone"]) {
 		return false
@@ -28,11 +36,7 @@ func validParkedHome(home platformstate.UserHomeState, vm map[string]any) bool {
 		d["source"] != "projects/"+project+"/zones/"+zone+"/disks/"+name {
 		return false
 	}
-	size, protocol := rollbackNumber(c["size"]), rollbackNumber(c["writerProtocol"])
-	return positiveIdentity.MatchString(asString(vm["instanceId"])) && c["instanceId"] == vm["instanceId"] &&
-		positiveIdentity.MatchString(asString(c["generation"])) && homeArchiveName.MatchString(asString(c["name"])) &&
-		homeArchiveHash.MatchString(asString(c["sha256"])) && size > 0 && size <= 4<<30 && rollbackNumber(c["completedAt"]) >= 0 &&
-		(c["coverage"] == nil || c["coverage"] == "builder-home-v2") && (c["writerProtocol"] == nil || protocol == 2 || protocol == 3)
+	return validHomeCheckpoint(home.HomeCheckpoint, asString(vm["instanceId"]))
 }
 
 func (q isolatedRepair) noCompetingWork(ctx context.Context, tx *platformstate.Store) (bool, error) {
@@ -59,8 +63,7 @@ func (q isolatedRepair) repark(ctx context.Context, tx *platformstate.Store, u *
 	if !ParkedCandidate(root, u, q.uid) || ptrStringValue(root.BuilderSlug) != q.slug || ptrStringValue(u.Slug) != q.slug ||
 		lease["builderSlug"] != q.slug ||
 		root.DesiredStatus != "running" && root.DesiredStatus != "paused" || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease ||
-		u.Gateway == nil || u.Gateway.GatewayID == q.target || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" ||
-		u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil {
+		u.Gateway == nil || u.Gateway.GatewayID == q.target || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" || u.Fences.RestoreFence != nil {
 		return false, nil
 	}
 	profile, err := tx.Config.GetSizingProfile(ctx, key)
@@ -97,11 +100,11 @@ func (q isolatedRepair) repark(ctx context.Context, tx *platformstate.Store, u *
 		return false, err
 	}
 	holders, err := tx.Users.ListGatewayFenceHolders(ctx, q.target)
-	if err != nil || len(holders.ComputerRecovery)+len(holders.SourceTransferSource)+len(holders.SourceTransferTarget) > 0 {
+	if err != nil || len(holders.ComputerRecovery) > 0 {
 		return false, err
 	}
 	for _, other := range holders.Assigned {
-		if other.Fences.SourceTransferFence != nil || other.Fences.RestoreFence != nil {
+		if other.Fences.RestoreFence != nil {
 			return false, nil
 		}
 	}
@@ -200,7 +203,7 @@ func rollbackUnmount(op *platformstate.OperationRecord) int64 {
 
 func rollbackFencesMatch(u *platformstate.PlatformUserRecord) bool {
 	f := u.Fences
-	if f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeReset != nil || f.RestoreFence != nil || f.SourceTransferFence != nil {
+	if f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.RestoreFence != nil {
 		return false
 	}
 	d, disk := f.PendingNativeSchedulerRetirement, u.Home.HomeDisk

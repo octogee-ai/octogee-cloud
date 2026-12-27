@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/jstext"
 )
 
 const (
@@ -75,7 +77,7 @@ func SynthesizeSpeech(ctx context.Context, cfg VoiceTtsConfig, req TTSRequest, c
 	if text == "" {
 		return nil
 	}
-	if len(text) > TTSMaxInputChars {
+	if jstext.Length(text) > TTSMaxInputChars {
 		return &TTSUpstreamError{Status: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("speech input exceeds %d characters", TTSMaxInputChars)}
 	}
 	if client == nil {

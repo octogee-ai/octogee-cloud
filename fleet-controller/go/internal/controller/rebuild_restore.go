@@ -16,19 +16,26 @@ import (
 var errRebuildStores = errors.New("missing or changed fresh store evidence")
 
 func (r *rebuildRun) freshStores(ctx context.Context, tx *platformstate.Store) error {
-	receipt := nestedMap(r.op.RestoreAttempt, "freshRuntimeStoreReceipt")
+	var generation *int
+	pod := r.dr.VM["instanceId"]
+	if r.automatic {
+		pod = nestedMap(r.op.Input, "plannedSharedRestore")["targetPodUid"]
+	} else {
+		generation = &r.dst.Allocation.Generation
+	}
+	return checkFreshStores(ctx, tx, r.op, r.uid, r.slug, r.to, r.epoch+1, pod, generation)
+}
+
+func checkFreshStores(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord, uid, slug, to string, epoch int, pod any, generation *int) error {
+	receipt := nestedMap(op.RestoreAttempt, "freshRuntimeStoreReceipt")
 	roster, ok := receipt["roster"].([]any)
 	anchors, anchored := receipt["anchors"].([]any)
 	aux, hasAux := receipt["auxiliary"].([]any)
 	archived, hasSource := receipt["sourceAnchors"].([]any)
-	pod := r.dr.VM["instanceId"]
-	if r.automatic {
-		pod = nestedMap(r.op.Input, "plannedSharedRestore")["targetPodUid"]
-	}
-	if !ok || !anchored || !hasAux || !hasSource || receipt["podUid"] != pod || len(anchors) != len(roster) || !slices.Contains(roster, any("octogee-"+r.slug+"-coach")) || number(receipt["reservedAt"]) < number(r.op.RestoreAttempt["dispatchedAt"]) || number(receipt["boundAt"]) < number(receipt["reservedAt"]) {
+	if !ok || !anchored || !hasAux || !hasSource || receipt["podUid"] != pod || len(anchors) != len(roster) || !slices.Contains(roster, any("octogee-"+slug+"-coach")) || number(receipt["reservedAt"]) < number(op.RestoreAttempt["dispatchedAt"]) || number(receipt["boundAt"]) < number(receipt["reservedAt"]) {
 		return errRebuildStores
 	}
-	rows, err := tx.AgentStores.List(ctx, r.uid)
+	rows, err := tx.AgentStores.List(ctx, uid)
 	if err != nil {
 		return err
 	}
@@ -40,7 +47,7 @@ func (r *rebuildRun) freshStores(ctx context.Context, tx *platformstate.Store) e
 		used[textField(a, "schema")] = true
 	}
 	for _, a := range rows {
-		if value(a.GatewayID) != r.to || r.automatic && a.Generation != nil || !r.automatic && (a.Generation == nil || *a.Generation != r.dst.Allocation.Generation) || a.AssignmentEpoch == nil || *a.AssignmentEpoch != r.epoch+1 || a.StoreID == "" || a.Schema == "" || used[a.StoreID] || used[a.Schema] {
+		if value(a.GatewayID) != to || !reflect.DeepEqual(a.Generation, generation) || a.AssignmentEpoch == nil || *a.AssignmentEpoch != epoch || a.StoreID == "" || a.Schema == "" || used[a.StoreID] || used[a.Schema] {
 			return errRebuildStores
 		}
 		used[a.StoreID], used[a.Schema] = true, true
@@ -57,7 +64,7 @@ func (r *rebuildRun) freshStores(ctx context.Context, tx *platformstate.Store) e
 	}
 	for i, v := range anchors {
 		a, _ := v.(map[string]any)
-		if a["agentId"] != roster[i] || !migration.AgentForSlug(textField(a, "agentId"), r.slug) || !verify(a, "agent") {
+		if a["agentId"] != roster[i] || !migration.AgentForSlug(textField(a, "agentId"), slug) || !verify(a, "agent") {
 			return errRebuildStores
 		}
 	}
@@ -66,7 +73,7 @@ func (r *rebuildRun) freshStores(ctx context.Context, tx *platformstate.Store) e
 			return errRebuildStores
 		}
 	}
-	if (!r.automatic || receipt["state"] != nil) && !verify(receipt["state"], "gateway-state") || len(byID) != 0 {
+	if (generation != nil || receipt["state"] != nil) && !verify(receipt["state"], "gateway-state") || len(byID) != 0 {
 		return errRebuildStores
 	}
 	return nil
@@ -78,7 +85,7 @@ func (r *rebuildRun) verify(ctx context.Context, active bool) error {
 	}
 	if r.automatic {
 		if v["ready"] != true {
-			return errRebuildAck
+			return rebuildAck("target is not ready")
 		}
 		return nil
 	}
@@ -86,33 +93,33 @@ func (r *rebuildRun) verify(ctx context.Context, active bool) error {
 		checks := nestedMap(v, "checks")
 		for _, k := range []string{"customerDir", "configuredBuilderOverlay", "mountMarked", "workspaceGit", "gitRemote"} {
 			if checks[k] != true {
-				return errRebuildAck
+				return rebuildAck("target check " + k)
 			}
 		}
 		hb := r.dr.Heartbeat
 		process := nestedMap(hb, "openclawProcess")
 		mounted, ok := hb["mountedCustomers"].([]any)
 		if !ok || process["state"] != "serving" || !adminapi.RebuiltGuestInstalled(*r.dst, r.dr, r.payload, r.d.now().UnixMilli()) {
-			return errRebuildAck
+			return rebuildAck("target guest is not serving the approved release")
 		}
 		if active {
 			if len(mounted) != 1 || mounted[0] != r.slug {
-				return errRebuildAck
+				return rebuildAck("target does not hold only this tenant")
 			}
 		} else if len(mounted) != 0 || process["migrationId"] != r.mig || nestedMap(hb, "configStatus")["runtimeReady"] != true {
-			return errRebuildAck
+			return rebuildAck("target left its held state early")
 		}
 		return nil
 	}
 	if v["ready"] != true || v["prelaunchState"] != "serving" || v["phase"] != "running" || v["handoffReleased"] != active {
-		return errRebuildAck
+		return rebuildAck("target handoff state")
 	}
 	if active {
 		if v["role"] != "normal" || nestedMap(v, "terminalTarget")["migrationId"] != r.mig {
-			return errRebuildAck
+			return rebuildAck("target is still bound to a move")
 		}
 	} else if v["mode"] != "permitted" || v["role"] != "target" {
-		return errRebuildAck
+		return rebuildAck("target is not permitted for this move")
 	}
 	return nil
 }
@@ -187,7 +194,7 @@ func (r *rebuildRun) restore(ctx context.Context) error {
 			return err
 		}
 		if !sameAgentSet(ids, ack["agentIds"]) {
-			return errRebuildAck
+			return rebuildAck("target scheduler " + phase + " covers other agents")
 		}
 		return nil
 	}
@@ -230,7 +237,7 @@ func (r *rebuildRun) restore(ctx context.Context) error {
 				return err
 			}
 			if ack["resumed"] != true {
-				return errRebuildAck
+				return rebuildAck("target resume")
 			}
 			return r.milestone(ctx, "activated", "targetServingAt")
 		}
@@ -263,7 +270,7 @@ func (r *rebuildRun) restore(ctx context.Context) error {
 			}
 			failed, ok := ack["failed"].([]any)
 			if !ok || ack["op"] != "restore" || len(failed) != 0 || number(ack["created"])+number(ack["existing"]) != int64(len(plan.Declarations)) {
-				return errRebuildAck
+				return rebuildAck("target schedule restore")
 			}
 		}
 		return r.tx(ctx, func(tx *platformstate.Store) error {
@@ -370,7 +377,13 @@ func (r *rebuildRun) promote(ctx context.Context, tx *platformstate.Store) error
 			return err
 		}
 	}
-	if lease := maps.Clone(r.u.ActivationLease); !r.automatic && len(lease) != 0 {
+	if r.automatic {
+		if nextLease, leaseFence, ok := migration.ReboundRequestedLease(*r.u, r.from, r.to, r.epoch, r.next.Epoch); ok {
+			if err := tx.Users.SetActivationLease(ctx, r.uid, nextLease, leaseFence); err != nil {
+				return err
+			}
+		}
+	} else if lease := maps.Clone(r.u.ActivationLease); len(lease) != 0 {
 		a := r.dst.Allocation
 		status := textField(lease, "status")
 		lease["targetGatewayId"] = r.to
@@ -388,13 +401,21 @@ func (r *rebuildRun) promote(ctx context.Context, tx *platformstate.Store) error
 		}
 	}
 	roster, _ := nestedMap(attempt, "freshRuntimeStoreReceipt")["roster"].([]any)
-	var dropped []string
+	var dropped, restored []string
 	for _, id := range r.u.Agents.AgentIDs {
 		if !slices.Contains(roster, any(id)) {
 			dropped = append(dropped, id)
 		}
 	}
+	for _, raw := range roster {
+		if id, ok := raw.(string); ok && migration.AgentForSlug(id, r.slug) && !slices.Contains(r.u.Agents.AgentIDs, id) {
+			restored = append(restored, id)
+		}
+	}
 	if err := tx.Users.RemoveAgents(ctx, r.uid, dropped); err != nil {
+		return err
+	}
+	if err := tx.Users.AddAgents(ctx, r.uid, restored); err != nil {
 		return err
 	}
 	attempt["phase"], attempt["acknowledgedAt"] = "acknowledged", at

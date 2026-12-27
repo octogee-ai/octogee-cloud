@@ -475,6 +475,18 @@ func (r *GatewaysRepo) GetRoot(ctx context.Context, gatewayID string) (*GatewayR
 	return decodeGatewayRootRow(row), nil
 }
 
+// GetRootForUpdate locks this gateway until the caller's transaction ends.
+func (r *GatewaysRepo) GetRootForUpdate(ctx context.Context, gatewayID string) (*GatewayRoot, error) {
+	if !r.session.Transactional() {
+		return nil, fmt.Errorf("gateway lock requires a transaction")
+	}
+	rows, err := SelectRecords(ctx, r.session, "gateways.roots.getForUpdate", "SELECT * FROM $schema.gateways WHERE gateway_id=$1::text FOR UPDATE", gatewayID)
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	return decodeGatewayRootRow(rows[0]), nil
+}
+
 func (r *GatewaysRepo) GetRoots(ctx context.Context, gatewayIDs []string) (map[string]GatewayRoot, error) {
 	out := make(map[string]GatewayRoot)
 	if len(gatewayIDs) == 0 {

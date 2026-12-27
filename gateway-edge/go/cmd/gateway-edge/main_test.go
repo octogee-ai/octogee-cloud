@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -80,5 +82,67 @@ func TestRunLifecycleOverPipe(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for Run shutdown")
+	}
+}
+
+func TestRunKeepsIdleKeepAliveConnectionOpenPastOld5sTimeout(t *testing.T) {
+	ln := ws.NewPipeListener()
+	defer ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{
+			Getenv: func(k string) string {
+				switch k {
+				case "NODE_ENV":
+					return "test"
+				case "PUBLIC_APP_ORIGINS":
+					return "https://app.example.com"
+				}
+				return ""
+			},
+			ListenFn:              func(string, string) (net.Listener, error) { return ln, nil },
+			Ready:                 ready,
+			DisableBackgroundBoot: true,
+		})
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("Run exited before ready: %v", err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	conn, err := ln.DialContext(ctx, "tcp", "pipe.local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+	doHealth := func() int {
+		t.Helper()
+		if _, err := io.WriteString(conn, "GET /health HTTP/1.1\r\nHost: pipe.local\r\n\r\n"); err != nil {
+			t.Fatalf("write GET /health: %v", err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("read GET /health response: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if code := doHealth(); code != http.StatusOK {
+		t.Fatalf("initial GET /health = %d, want 200", code)
+	}
+	time.Sleep(6 * time.Second)
+	if code := doHealth(); code != http.StatusOK {
+		t.Fatalf("reused keep-alive GET /health after 6s idle = %d, want 200", code)
 	}
 }

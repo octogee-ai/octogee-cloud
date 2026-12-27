@@ -22,7 +22,7 @@ steps:
   args: ['gateway/openclaw-tarball/qualify/docker-auth.sh']
   waitFor: ['-']
 - id: fetch-pinned-packages
-  name: node:24.22.2-bookworm
+  name: node:24.24.0-bookworm
   entrypoint: bash
   args: ['-ec', 'node gateway/openclaw-tarball/fetch-release.mjs --to=gateway/openclaw-tarball && bash gateway/openclaw-tarball/extract-npm.sh gateway/openclaw-tarball/openclaw-fork.tgz']
   waitFor: ['-']
@@ -32,7 +32,7 @@ steps:
   args: ['gateway/openclaw-tarball/qualify/start-postgres.sh', 'pg-images']
   waitFor: ['-']
 - id: plan-gateway-images
-  name: node:24.22.2-bookworm
+  name: node:24.24.0-bookworm
   entrypoint: bash
   env: ['CLOUD_SHA=${_CLOUD_SHA}', 'REGISTRY=${_REGISTRY}']
   args: ['gateway/openclaw-tarball/qualify/plan-images.sh']

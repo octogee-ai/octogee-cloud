@@ -1,9 +1,11 @@
 package adminapi
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -15,43 +17,17 @@ import (
 
 func handleGetPlacement(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		roots, err := deps.Store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
+		snapshot, err := readPlacementSnapshot(r.Context(), deps)
 		if err != nil {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
 		}
-		users, err := deps.Store.Users.ListAll(ctx)
+		view, err := snapshot.view()
 		if err != nil {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
 		}
-		assignments, err := deps.Store.Gateways.ListAllAssignments(ctx)
-		if err != nil {
-			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
-			return
-		}
-		runtimes, err := deps.Store.FleetRegistry.List(ctx, "")
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		accounts, err := deps.Store.UserAccounts.ListAll(ctx)
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		ops, err := deps.Store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		cfg, err := deps.Store.Config.GetOrchestrator(ctx)
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		writeJSON(w, 200, placementView(roots, runtimes, users, assignments, accounts, ops, cfg, deps.Now()))
+		writeJSON(w, 200, view)
 	}
 }
 
@@ -150,77 +126,6 @@ func handleGetUserDistribution(deps *ServerDeps) http.HandlerFunc {
 			"perGateway":        perGw,
 			"pendingPlacements": pendingPlacements,
 			"generatedAt":       deps.Now().UTC().Format(time.RFC3339Nano),
-		})
-	}
-}
-
-func placementOwnership(cfg *platformstate.OrchestratorConfig) map[string]any {
-	s := placementState(cfg)
-	return map[string]any{"owner": s.Owner, "phase": s.Phase, "yieldedAt": s.YieldedAt}
-}
-func placementState(cfg *platformstate.OrchestratorConfig) PlacementAutomationMetricSample {
-	owner := "fleet-controller"
-	var yielded *int64
-	if cfg != nil {
-		if cfg.PlacementAutomationOwner != "" {
-			owner = cfg.PlacementAutomationOwner
-		}
-		yielded = cfg.PlacementAutomationYieldedAt
-	}
-	phase := owner
-	if owner == "client" && yielded == nil {
-		phase = "handoff-pending"
-	}
-	return PlacementAutomationMetricSample{Owner: owner, Phase: phase, YieldedAt: yielded}
-}
-func handleGetPlacementAutomation(deps *ServerDeps) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		cfg, err := deps.Store.Config.GetOrchestrator(r.Context())
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		writeJSON(w, 200, placementOwnership(cfg))
-	}
-}
-func handleSetPlacementAutomationOwner(deps *ServerDeps) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		body, err := decodeJSONObjectBody(r)
-		owner := asString(body["owner"])
-		if err != nil || owner != "client" && owner != "fleet-controller" {
-			writeJSON(w, 400, map[string]any{"error": "owner must be fleet-controller or client"})
-			return
-		}
-		prior, err := deps.Store.Config.GetOrchestrator(ctx)
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		why := "hand placement automation to the client"
-		if owner == "fleet-controller" {
-			why = "hand placement automation back to the fleet controller"
-		}
-		input := MutationInput{Req: r, What: "set placement automation owner", Why: why, Target: map[string]any{"setting": "placementAutomationOwner"}, PreActionStatus: placementOwnership(prior), Mutation: map[string]any{"kind": "set-placement-automation-owner", "owner": owner}}
-		respondMutationOutcome(w, r, deps.Auditor, input, 200, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
-			var result map[string]any
-			err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.placement-automation.set-owner"}, func(tx *platformstate.Store) error {
-				cfg, err := tx.Config.GetOrchestrator(ctx)
-				if err != nil {
-					return err
-				}
-				result = placementOwnership(cfg)
-				if result["owner"] == owner {
-					return nil
-				}
-				revision := ""
-				if cfg != nil {
-					revision = cfg.Revision
-				}
-				result = placementOwnership(&platformstate.OrchestratorConfig{PlacementAutomationOwner: owner})
-				return tx.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": owner, "placementAutomationYieldedAt": platformstate.Clear}, revision)
-			})
-			return result, MutationClassification{}, err
 		})
 	}
 }
@@ -355,7 +260,16 @@ func handleSharedPoolAdd(deps *ServerDeps) http.HandlerFunc {
 }
 
 func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
-	transitions := map[string]string{"begin-drain": "draining", "cancel-drain": "running"}
+	type statusTransition struct {
+		from []string
+		to   string
+	}
+	transitions := map[string]statusTransition{
+		"begin-drain":           {from: []string{"running"}, to: "draining"},
+		"resume-member":         {from: []string{"draining"}, to: "running"},
+		"supersede-replacement": {from: []string{"running", "draining"}, to: "running"},
+		"cancel-drain":          {from: []string{"draining"}, to: "running"},
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		gwID := r.PathValue("id")
@@ -365,11 +279,12 @@ func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
 			return
 		}
 		decision, _ := body["decision"].(string)
-		toStatus, ok := transitions[decision]
+		transition, ok := transitions[decision]
 		if !ok {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "decision must be one of begin-drain, cancel-drain"})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "decision must be one of begin-drain, resume-member, supersede-replacement"})
 			return
 		}
+		toStatus := transition.to
 		expUpdatedAt, okExp := parseJSONNumberInt64(body["expectedUpdatedAt"])
 		if !okExp {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "expectedUpdatedAt is required"})
@@ -406,13 +321,16 @@ func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
 					return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": fmt.Sprintf("gateway %s changed since it was read", gwID)}}
 				}
 				fromStatus = root.DesiredStatus
-				if !(fromStatus == "running" && toStatus == "draining" || fromStatus == "draining" && toStatus == "running") {
-					return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": "gateway status changed"}}
+				if !slices.Contains(transition.from, fromStatus) {
+					return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": fmt.Sprintf("gateway %s is %s; %s needs %s", gwID, fromStatus, decision, strings.Join(transition.from, " or "))}}
 				}
 				if err := checkAssignmentCount(ctx, tx, gwID, body); err != nil {
 					return err
 				}
-				if decision == "cancel-drain" {
+				if err := refuseStatusDuringMove(ctx, tx, gwID, toStatus); err != nil {
+					return err
+				}
+				if decision != "begin-drain" {
 					if err := protectNativeReturn(ctx, tx, gwID, "sourceGatewayId"); err != nil {
 						return err
 					}
@@ -429,9 +347,10 @@ func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
 				}
 				if err := tx.Journal.CreateOperation(ctx, map[string]any{
 					"id": opID, "kind": "scale-shared-member", "status": "succeeded", "origin": "automatic",
-					"createdBy": scalerCreator, "createdAt": atMs, "startedAt": atMs, "completedAt": atMs, "gatewayId": gwID,
-					"input": map[string]any{"source": scalerSource, "gatewayId": gwID, "fromDesiredStatus": fromStatus, "toDesiredStatus": toStatus, "decision": decision},
-					"steps": []any{},
+					"createdBy": scalerCreator, "createdAt": atMs, "startedAt": atMs, "completedAt": atMs, "lastProgressAt": atMs, "gatewayId": gwID,
+					"input":  map[string]any{"source": scalerSource, "gatewayId": gwID, "fromDesiredStatus": fromStatus, "toDesiredStatus": toStatus, "decision": decision},
+					"output": map[string]any{"desiredStatus": toStatus},
+					"steps":  []any{},
 				}); err != nil {
 					return err
 				}
@@ -573,20 +492,69 @@ func handleListParkedOperations(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
 		}
-		var parked []platformstate.OperationRecord
-		for _, op := range active {
-			if resumablePark(op) {
-				parked = append(parked, op)
-			}
-		}
-		if parked == nil {
-			parked = []platformstate.OperationRecord{}
-		}
+		now := deps.Now().UTC()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"operations":  parked,
-			"generatedAt": deps.Now().UTC().Format(time.RFC3339Nano),
+			"operations":  parkedOperationViews(active, now.UnixMilli()),
+			"generatedAt": now.Format(time.RFC3339Nano),
 		})
 	}
+}
+
+type queuedBehindView struct {
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	WaitingOn string `json:"waitingOn"`
+}
+
+type parkedOperationView struct {
+	OperationID   string             `json:"operationId"`
+	Kind          string             `json:"kind"`
+	UID           *string            `json:"uid"`
+	FromGatewayID *string            `json:"fromGatewayId"`
+	ToGatewayID   *string            `json:"toGatewayId"`
+	GatewayID     *string            `json:"gatewayId"`
+	Park          map[string]any     `json:"park"`
+	ParkedForMs   int64              `json:"parkedForMs"`
+	QueuedBehind  []queuedBehindView `json:"queuedBehind"`
+}
+
+func parkedOperationViews(active []platformstate.OperationRecord, nowMs int64) []parkedOperationView {
+	pending := make(map[string]platformstate.OperationRecord, len(active))
+	for _, op := range active {
+		if op.Status == "pending" {
+			pending[op.ID] = op
+		}
+	}
+	input := func(op platformstate.OperationRecord, key string) *string {
+		if v := asString(op.Input[key]); v != "" {
+			return &v
+		}
+		return nil
+	}
+	views := []parkedOperationView{}
+	for _, op := range active {
+		if !resumablePark(op) {
+			continue
+		}
+		parkedAt, _ := parseJSONNumberInt64(op.StallPark["parkedAt"])
+		queued := []queuedBehindView{}
+		// The controller recorded who waited on this operation when it parked.
+		// Report the ones still waiting; a later arrival shows after the next park.
+		ids, _ := op.StallPark["queuedBehind"].([]any)
+		for _, raw := range ids {
+			other, ok := pending[asString(raw)]
+			if !ok || other.ID == op.ID {
+				continue
+			}
+			queued = append(queued, queuedBehindView{ID: other.ID, Kind: other.Kind, WaitingOn: ptrStringValue(other.WaitingOn)})
+		}
+		views = append(views, parkedOperationView{
+			OperationID: op.ID, Kind: op.Kind, UID: input(op, "uid"),
+			FromGatewayID: input(op, "fromGatewayId"), ToGatewayID: input(op, "toGatewayId"), GatewayID: input(op, "gatewayId"),
+			Park: op.StallPark, ParkedForMs: nowMs - parkedAt, QueuedBehind: queued,
+		})
+	}
+	return views
 }
 
 func handleLookupOperations(deps *ServerDeps) http.HandlerFunc {
@@ -621,14 +589,11 @@ func handleLookupOperations(deps *ServerDeps) http.HandlerFunc {
 				missing = append(missing, id)
 			}
 		}
-		if present == nil {
-			present = []platformstate.OperationRecord{}
-		}
 		if missing == nil {
 			missing = []string{}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"operations":  present,
+			"operations":  viewOperations(present),
 			"missing":     missing,
 			"generatedAt": deps.Now().UTC().Format(time.RFC3339Nano),
 		})
@@ -647,8 +612,39 @@ func handleGetOperation(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "operation not found", "operationId": id})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"operation": op})
+		writeJSON(w, http.StatusOK, map[string]any{"operation": viewOperation(*op)})
 	}
+}
+
+func checkParkedMoveTargetSettled(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord) error {
+	if op.Kind != "migrate-user" {
+		return nil
+	}
+	to := asString(op.Input["toGatewayId"])
+	if to == "" || strings.HasPrefix(to, "shared-") {
+		return nil
+	}
+	target, err := tx.Gateways.GetRoot(ctx, to)
+	if err != nil || target == nil || target.GatewayClass != "isolated" {
+		return err
+	}
+	refuse := &HTTPRefusalError{
+		Status: http.StatusConflict,
+		Body:   map[string]any{"error": "target gateway rollout is still in progress", "gatewayId": to},
+	}
+	if target.LiveRelease == nil || *target.LiveRelease != target.DesiredRelease {
+		return refuse
+	}
+	rollouts, err := tx.Journal.ListOperationsByKind(ctx, "rollout", "pending", "running")
+	if err != nil {
+		return err
+	}
+	for _, r := range rollouts {
+		if ptrStringValue(r.GatewayID) == to || asString(r.Input["gatewayId"]) == to {
+			return refuse
+		}
+	}
+	return nil
 }
 
 func handleResumeParkedOperation(deps *ServerDeps) http.HandlerFunc {
@@ -679,6 +675,12 @@ func handleResumeParkedOperation(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "operation is not parked"})
 			return
 		}
+		if err := checkParkedMoveTargetSettled(ctx, deps.Store, *op); err != nil {
+			if !RespondAuditOrRefusalError(w, err) {
+				writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
+			}
+			return
+		}
 		parkedAt, _ := parseJSONNumberInt64(op.StallPark["parkedAt"])
 		actorUID := "unknown"
 		if actor, ok := ActorFromRequest(r); ok && actor.UID != "" {
@@ -697,12 +699,18 @@ func handleResumeParkedOperation(deps *ServerDeps) http.HandlerFunc {
 			atMs := deps.Now().UnixMilli()
 			nextPark := maps.Clone(op.StallPark)
 			nextPark["resumedAt"], nextPark["resumedBy"], nextPark["resumeReason"], nextPark["resumeAuditId"] = atMs, actorUID, reason, claim.AuditID
-			if pErr := deps.Store.Journal.PatchOperation(ctx, id, map[string]any{
-				"stallPark": nextPark, "waitingOn": platformstate.Clear,
-				"nextAttemptAt":  atMs,
-				"lastProgressAt": atMs,
-			}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt}); pErr != nil {
-				return nil, MutationClassification{Outcome: "failed", Error: pErr.Error()}, pErr
+			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.resume-parked"}, func(tx *platformstate.Store) error {
+				if err := checkParkedMoveTargetSettled(ctx, tx, *op); err != nil {
+					return err
+				}
+				return tx.Journal.PatchOperation(ctx, id, map[string]any{
+					"stallPark": nextPark, "waitingOn": platformstate.Clear,
+					"nextAttemptAt":  atMs,
+					"lastProgressAt": atMs,
+				}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt})
+			})
+			if txErr != nil {
+				return nil, MutationClassification{Outcome: "failed", Error: txErr.Error()}, txErr
 			}
 			return map[string]any{"operationId": id, "park": nextPark}, MutationClassification{Outcome: "completed"}, nil
 		})

@@ -152,6 +152,11 @@ func SweepRetiredSharedGateways(ctx context.Context, deps RetirementSweepDeps) (
 				if verdict != verdictDelete {
 					return nil
 				}
+				if tx.SleepState != nil {
+					if err := tx.SleepState.DeleteRow(ctx, candidate.GatewayID); err != nil {
+						return err
+					}
+				}
 				return tx.Gateways.DeleteRoot(ctx, candidate.GatewayID, &platformstate.GatewayRootFence{Revision: root.Revision, DesiredStatuses: []string{"retired"}, HasRetirementVersion: true, RetirementVersion: root.RetirementVersion})
 			}
 			if verdict == verdictRearm {

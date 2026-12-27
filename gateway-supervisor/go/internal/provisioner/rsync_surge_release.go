@@ -193,7 +193,7 @@ func (m *MigrationHTTPState) completeConfiguredSurge(ctx context.Context, migrat
 			return err
 		}
 		if d.retained != nil {
-			if err := m.Lifecycle.ensureWorkspaceRepo(ctx, d.retained); err != nil {
+			if err := m.Lifecycle.attachConfiguredUserCheckouts(ctx, d.retained); err != nil {
 				return err
 			}
 			if err := WriteMountedMarker(users, scope.slug); err != nil {

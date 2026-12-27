@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -115,7 +116,7 @@ func ListObsidianRemoteVaults(ctx context.Context, authToken string, runner Obsi
 			continue
 		}
 		m := remoteVaultLineRe.FindStringSubmatch(line)
-		if m == nil || len(m[2]) > 200 {
+		if m == nil || jstext.Length(m[2]) > 200 {
 			return nil, errors.New("obsidian returned an invalid vault list")
 		}
 		vaults = append(vaults, ObsidianRemoteVault{
@@ -129,14 +130,14 @@ func ListObsidianRemoteVaults(ctx context.Context, authToken string, runner Obsi
 }
 
 func ParseObsidianConnectionConfig(raw string) (*ObsidianConnectionConfig, error) {
-	if raw == "" || len(raw) > 32000 {
+	if raw == "" || jstext.Length(raw) > 32000 {
 		return nil, errors.New("stored obsidian connection is invalid")
 	}
 	var cfg ObsidianConnectionConfig
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return nil, err
 	}
-	if cfg.SchemaVersion != 1 || !vaultIDRe.MatchString(cfg.VaultID) || cfg.VaultName == "" || len(cfg.VaultName) > 200 || cfg.HeadlessConfig == nil {
+	if cfg.SchemaVersion != 1 || !vaultIDRe.MatchString(cfg.VaultID) || cfg.VaultName == "" || jstext.Length(cfg.VaultName) > 200 || cfg.HeadlessConfig == nil {
 		return nil, errors.New("stored obsidian connection is invalid")
 	}
 	vID, _ := cfg.HeadlessConfig["vaultId"].(string)
@@ -148,7 +149,7 @@ func ParseObsidianConnectionConfig(raw string) (*ObsidianConnectionConfig, error
 	conflict, _ := cfg.HeadlessConfig["conflictStrategy"].(string)
 	if vID != cfg.VaultID || vName != cfg.VaultName || !obsidianSyncHostRe.MatchString(host) ||
 		(encVer != 2 && encVer != 3) || !encryptionKeyRe.MatchString(encKey) ||
-		encSalt == "" || len(encSalt) > 512 || conflict != "merge" {
+		encSalt == "" || jstext.Length(encSalt) > 512 || conflict != "merge" {
 		return nil, errors.New("stored obsidian headless config is invalid")
 	}
 	decodedKey, err := base64.StdEncoding.DecodeString(encKey)

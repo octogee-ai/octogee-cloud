@@ -1,6 +1,8 @@
 package projects
 
 import (
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -13,18 +15,47 @@ import (
 )
 
 func TestProjectSeedCatalog(t *testing.T) {
-	path := os.Getenv("OCTOGEE_PROJECT_SEED_CATALOG")
-	if path == "" {
-		t.Skip("set OCTOGEE_PROJECT_SEED_CATALOG to the build output of project-seeds.mjs")
-	}
-	c, err := LoadSeedCatalog(path)
-	if err != nil {
+	c := BuiltInSeedCatalog()
+	if err := validateSeedCatalog(c); err != nil {
 		t.Fatal(err)
 	}
+	if path := os.Getenv("OCTOGEE_PROJECT_SEED_CATALOG"); path != "" {
+		loaded, err := LoadSeedCatalog(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c = loaded
+	}
+	if len(c.Docs) != 7 {
+		t.Fatalf("expected 7 project types, got %d", len(c.Docs))
+	}
 	for kind := range c.Docs {
-		docs, starter := c.render("alice", "testapp", "A {{name}}", "", kind, "vite-static", "2026-01-02")
-		if len(docs) != 7 || len(starter) != 3 || !strings.Contains(docs[0].Content, "A {{name}}") || !strings.Contains(starter[0].Content, `"name": "testapp"`) || starter[2].Encoding != "base64" {
-			t.Fatalf("bad render for %s: %d docs and %d starter files", kind, len(docs), len(starter))
+		for _, recipe := range []string{"static-site", "vite-static", "astro-static"} {
+			docs, starter := c.render("alice", "testapp", "A {{name}}", "", kind, recipe, "2026-01-02")
+			if len(docs) != 7 || !strings.Contains(docs[0].Content, "A {{name}}") || !strings.Contains(docs[0].Content, "Describe your project in one sentence.") {
+				t.Fatalf("bad docs render for %s/%s: %d docs", kind, recipe, len(docs))
+			}
+			for _, d := range docs {
+				if !strings.Contains(d.Content, "A {{name}}") {
+					t.Fatalf("%s/%s file %s missing project name", kind, recipe, d.Path)
+				}
+			}
+			if recipe == "vite-static" {
+				if len(starter) != 3 || !strings.Contains(starter[0].Content, `"name": "testapp"`) || !strings.Contains(starter[1].Content, `"name": "testapp"`) || starter[2].Encoding != "base64" {
+					t.Fatalf("bad vite-static starter for %s: %d files", kind, len(starter))
+				}
+				raw, err := base64.StdEncoding.DecodeString(starter[2].Content)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sum := sha512.Sum512(raw)
+				wantIntegrity := "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
+				if !strings.Contains(starter[1].Content, wantIntegrity) {
+					t.Fatalf("vite-static lockfile integrity mismatch")
+				}
+			} else if len(starter) != 0 {
+				t.Fatalf("expected empty starter for %s/%s, got %d", kind, recipe, len(starter))
+			}
 		}
 	}
 }

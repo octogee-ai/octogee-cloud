@@ -21,8 +21,6 @@ func TestResolveDispatch(t *testing.T) {
 		"gitea-broker-probe",
 		"openclaw-boot-sentinel",
 		"source-transfer-stage",
-		"hobby-recovery-home",
-		"hobby-recovery-verify",
 		"ensure-configured-agent-runtime-dirs",
 		"isolated-toolchain-command",
 		"octo-desk",
@@ -42,6 +40,12 @@ func TestResolveDispatch(t *testing.T) {
 		"sync-subscription-profiles",
 		"prepare-openclaw-sqlite-journals",
 		"pre-boot-config",
+		"publish-gateway-token",
+		"checkpoint-gateway-schedules",
+		"write-image-agent-schema-descriptor",
+		"migrate-user-stores",
+		"runner-metrics-exporter",
+		"supervise-runner",
 	}
 
 	unsupportedNames := []string{"unported-entrypoint", ""}

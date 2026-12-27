@@ -53,7 +53,6 @@ type GatewayPreStopFlushDeps struct {
 	SyncBlobs        func(context.Context) error
 	SyncSystemConfig func(context.Context) (string, error)
 	SyncRuntimeState func(context.Context) error
-	ReleaseGiteaKey  func(context.Context) error
 	Log              func(string)
 	Now              func() int64
 }
@@ -101,35 +100,31 @@ func RunGatewayPreStopFlush(ctx context.Context, deps GatewayPreStopFlushDeps) f
 
 	quiesceStep, _ := runStep(ctx, nowFn, logFn, "session-quiesce", wrapSimpleStep(deps.QuiesceSessions))
 
-	var runtimeStep fleetbroker.PreStopFlushStep
-	var rtWG sync.WaitGroup
-	rtWG.Add(1)
+	var (
+		runtimeStep    fleetbroker.PreStopFlushStep
+		workspaceStep  fleetbroker.PreStopFlushStep
+		blobsStep      fleetbroker.PreStopFlushStep
+		sysCfgStep     fleetbroker.PreStopFlushStep
+		acceptedCommit string
+		wg             sync.WaitGroup
+	)
+	wg.Add(3)
 	go func() {
-		defer rtWG.Done()
+		defer wg.Done()
 		runtimeStep, _ = runStep(ctx, nowFn, logFn, "runtime-state", wrapSimpleStep(deps.SyncRuntimeState))
 	}()
+	go func() {
+		defer wg.Done()
+		workspaceStep, _ = runStep(ctx, nowFn, logFn, "customer-files", wrapSimpleStep(deps.FlushFiles))
+		blobsStep, _ = runStep(ctx, nowFn, logFn, "blob-sync", wrapSimpleStep(deps.SyncBlobs))
+	}()
+	go func() {
+		defer wg.Done()
+		sysCfgStep, acceptedCommit = runStep(ctx, nowFn, logFn, "system-config", deps.SyncSystemConfig)
+	}()
+	wg.Wait()
 
-	workspaceStep, _ := runStep(ctx, nowFn, logFn, "customer-files", wrapSimpleStep(deps.FlushFiles))
-	blobsStep, _ := runStep(ctx, nowFn, logFn, "blob-sync", wrapSimpleStep(deps.SyncBlobs))
-	sysCfgStep, acceptedCommit := runStep(ctx, nowFn, logFn, "system-config", deps.SyncSystemConfig)
-	rtWG.Wait()
-
-	durableSteps := []fleetbroker.PreStopFlushStep{workspaceStep, blobsStep, sysCfgStep, runtimeStep}
-	safeToRelease := quiesceStep.Status != "failed"
-	for _, st := range durableSteps {
-		if st.Status == "failed" {
-			safeToRelease = false
-			break
-		}
-	}
-	var releaseFn func(context.Context) (string, error)
-	if safeToRelease {
-		releaseFn = wrapSimpleStep(deps.ReleaseGiteaKey)
-	}
-	keyStep, _ := runStep(ctx, nowFn, logFn, "gitea-key-release", releaseFn)
-
-	steps := append([]fleetbroker.PreStopFlushStep{quiesceStep}, durableSteps...)
-	steps = append(steps, keyStep)
+	steps := []fleetbroker.PreStopFlushStep{quiesceStep, workspaceStep, blobsStep, sysCfgStep, runtimeStep}
 	dur := nowFn() - started
 	ok := true
 	for _, st := range steps {
@@ -205,29 +200,37 @@ func RunFullFlush(ctx context.Context, opts FullFlushOptions) (fleetbroker.PreSt
 	if sessionReader == nil {
 		sessionReader = NodeSessionReader{LookupEnv: lookup}
 	}
+	var (
+		sharedSlugsOnce sync.Once
+		sharedSlugs     []string
+		sharedSlugsErr  error
+	)
+	loadSharedSlugs := func(c context.Context) ([]string, error) {
+		sharedSlugsOnce.Do(func() {
+			sharedSlugs, sharedSlugsErr = broker.ProvisionedUserSlugs(c)
+		})
+		return sharedSlugs, sharedSlugsErr
+	}
 	quiesceFn := func(c context.Context) error {
-		slugs := []string{cfg.BuilderSlug}
-		if cfg.BuilderSlug == "" {
+		var slugs []string
+		switch {
+		case cfg.BuilderSlug != "":
+			slugs = []string{cfg.BuilderSlug}
+		case cfg.GatewayClass == "shared":
+			var err error
+			slugs, err = loadSharedSlugs(c)
+			if err != nil {
+				return err
+			}
+		default:
 			slugs = ListOnDiskUserSlugs(openclawDir)
 		}
-		var failures []string
-		for _, slug := range slugs {
-			res, err := QuiesceUserSessions(c, slug, QuiesceOptions{
-				Timeout:  PreStopSessionQuiesceTimeout,
-				StateDir: stateDir,
-				Reader:   sessionReader,
-				LogFn:    logFn,
-			})
-			if err != nil {
-				failures = append(failures, fmt.Sprintf("%s: %v", slug, err))
-			} else if !res.Drained {
-				failures = append(failures, fmt.Sprintf("%s: %d session(s) still running", slug, res.RunningCount))
-			}
-		}
-		if len(failures) > 0 {
-			return fmt.Errorf("[prestop-flush] session quiesce incomplete: %s", strings.Join(failures, "; "))
-		}
-		return nil
+		return QuiesceUsers(c, slugs, QuiesceOptions{
+			Timeout:  PreStopSessionQuiesceTimeout,
+			StateDir: stateDir,
+			Reader:   sessionReader,
+			LogFn:    logFn,
+		})
 	}
 
 	persistFn := opts.PersistProjects
@@ -246,7 +249,7 @@ func RunFullFlush(ctx context.Context, opts FullFlushOptions) (fleetbroker.PreSt
 			return FlushUserFiles(c, openclawDir, cfg.BuilderSlug, pFn, opts.SyncPath)
 		}
 		if cfg.GatewayClass == "shared" {
-			slugs, err := broker.ProvisionedUserSlugs(c)
+			slugs, err := loadSharedSlugs(c)
 			if err != nil {
 				return err
 			}
@@ -268,10 +271,18 @@ func RunFullFlush(ctx context.Context, opts FullFlushOptions) (fleetbroker.PreSt
 	}
 	customersDir := filepath.Join(openclawDir, "customers")
 	syncBlobsFn := func(c context.Context) error {
-		if cfg.BuilderSlug != "" {
+		switch {
+		case cfg.BuilderSlug != "":
 			return BlobSyncForSlug(c, customersDir, cfg.BuilderSlug, storeForSlug(cfg.BuilderSlug), true, logFn)
+		case cfg.GatewayClass == "shared":
+			slugs, err := loadSharedSlugs(c)
+			if err != nil {
+				return err
+			}
+			return syncBlobSlugs(c, customersDir, slugs, storeForSlug, true, logFn)
+		default:
+			return BlobSyncAll(c, customersDir, storeForSlug, true, logFn)
 		}
-		return BlobSyncAll(c, customersDir, storeForSlug, true, logFn)
 	}
 
 	var syncSysCfgFn func(context.Context) (string, error)
@@ -342,31 +353,6 @@ func RunFullFlush(ctx context.Context, opts FullFlushOptions) (fleetbroker.PreSt
 		}
 	}
 
-	releaseKeyFn := func(c context.Context) error {
-		var keys []LocalUserPubKey
-		if cfg.BuilderSlug != "" {
-			if pk := ReadLocalUserPubKey(openclawDir, cfg.BuilderSlug); pk != "" {
-				keys = []LocalUserPubKey{{Slug: cfg.BuilderSlug, PubKey: pk}}
-			}
-		} else {
-			var err error
-			keys, err = ListLocalUserPubKeys(openclawDir)
-			if err != nil {
-				return err
-			}
-		}
-		var failures []string
-		for _, k := range keys {
-			if _, err := broker.ReleaseGitKey(c, k.Slug, k.PubKey); err != nil {
-				failures = append(failures, fmt.Sprintf("%s: %v", k.Slug, err))
-			}
-		}
-		if len(failures) > 0 {
-			return fmt.Errorf("[prestop-flush] Gitea key release failed: %s", strings.Join(failures, "; "))
-		}
-		return nil
-	}
-
 	result := RunGatewayPreStopFlush(ctx, GatewayPreStopFlushDeps{
 		GatewayID:        cfg.GatewayID,
 		GatewayClass:     cfg.GatewayClass,
@@ -375,7 +361,6 @@ func RunFullFlush(ctx context.Context, opts FullFlushOptions) (fleetbroker.PreSt
 		SyncBlobs:        syncBlobsFn,
 		SyncSystemConfig: syncSysCfgFn,
 		SyncRuntimeState: syncRuntimeFn,
-		ReleaseGiteaKey:  releaseKeyFn,
 		Log:              logFn,
 	})
 

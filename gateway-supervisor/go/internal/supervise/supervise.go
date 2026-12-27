@@ -5,7 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"os/signal"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/heartbeat"
@@ -160,4 +165,102 @@ func RunLoop(ctx context.Context, opts Options) int {
 		sleep(ctx, restartDelay)
 	}
 	return lastExitCode
+}
+
+type execSupervisedChild struct {
+	cmd  *exec.Cmd
+	done chan int
+}
+
+func (c *execSupervisedChild) WaitForExit() int {
+	return <-c.done
+}
+
+func (c *execSupervisedChild) Kill() {
+	if c.cmd != nil && c.cmd.Process != nil {
+		_ = c.cmd.Process.Signal(syscall.SIGTERM)
+	}
+}
+
+func Run(args []string) int {
+	if len(args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: supervise-runner <name> [--restart-delay-ms=N] <command> [args...]")
+		return 2
+	}
+	name := args[0]
+	idx := 1
+	restartDelay := DefaultRestartDelay
+	if strings.HasPrefix(args[1], "--restart-delay-ms=") {
+		ms, err := strconv.Atoi(strings.TrimPrefix(args[1], "--restart-delay-ms="))
+		if err != nil || ms < 0 {
+			fmt.Fprintln(os.Stderr, "usage: supervise-runner <name> [--restart-delay-ms=N] <command> [args...]")
+			return 2
+		}
+		restartDelay = time.Duration(ms) * time.Millisecond
+		idx = 2
+	}
+	if idx >= len(args) || name == "" || args[idx] == "" {
+		fmt.Fprintln(os.Stderr, "usage: supervise-runner <name> [--restart-delay-ms=N] <command> [args...]")
+		return 2
+	}
+	command := args[idx]
+	cmdArgs := args[idx+1:]
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	var mu sync.Mutex
+	var active *execSupervisedChild
+	go func() {
+		<-ctx.Done()
+		mu.Lock()
+		c := active
+		mu.Unlock()
+		if c != nil {
+			c.Kill()
+		}
+	}()
+
+	return RunLoop(ctx, Options{
+		Name:         name,
+		RestartDelay: restartDelay,
+		ShouldStop:   func() bool { return ctx.Err() != nil },
+		Spawn: func() SupervisedChild {
+			cmd := exec.Command(command, cmdArgs...)
+			cmd.Stdin = os.Stdin
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			ch := &execSupervisedChild{cmd: cmd, done: make(chan int, 1)}
+			mu.Lock()
+			active = ch
+			mu.Unlock()
+			if err := cmd.Start(); err != nil {
+				mu.Lock()
+				if active == ch {
+					active = nil
+				}
+				mu.Unlock()
+				ch.done <- 1
+				return ch
+			}
+			go func() {
+				err := cmd.Wait()
+				mu.Lock()
+				if active == ch {
+					active = nil
+				}
+				mu.Unlock()
+				if err != nil {
+					if exitErr, ok := err.(*exec.ExitError); ok {
+						ch.done <- exitErr.ExitCode()
+						return
+					}
+					ch.done <- 1
+					return
+				}
+				ch.done <- 0
+			}()
+			return ch
+		},
+	})
 }

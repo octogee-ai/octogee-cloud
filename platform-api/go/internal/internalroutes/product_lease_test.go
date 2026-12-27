@@ -60,3 +60,45 @@ func TestModelSummary(t *testing.T) {
 		t.Fatal(summary)
 	}
 }
+
+func TestProductLeasePreservesZeroSourceAssignmentEpoch(t *testing.T) {
+	slug := "alice"
+	user := &platformstate.PlatformUserRecord{UID: "u1", Slug: &slug, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw-source"}}
+	store := &mockPlatformStore{
+		users: map[string]*platformstate.PlatformUserRecord{"u1": user},
+		assignments: map[string]*platformstate.GatewayAssignment{
+			"gw-source/u1": {GatewayID: "gw-source", UID: "u1", Slug: "alice", State: "serving", Epoch: 0},
+		},
+	}
+	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: store, Now: func() time.Time { return time.UnixMilli(500) }})
+
+	// Explicit request with sourceAssignmentEpoch: 0.
+	rec := productCall(h, "POST", "/users/u1/activation-lease", `{"leaseId":"l-zero","generation":1,"expectedLeaseId":null,"expectedGeneration":null,"sourceGatewayId":"gw-source","sourceAssignmentEpoch":0,"targetGatewayId":"gw-target","metadata":{"eventKey":"e0","cause":"chat","createdBy":"u1"}}`)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"sourceAssignmentEpoch":0`) {
+		t.Fatalf("explicit epoch 0 got %d %s", rec.Code, rec.Body.String())
+	}
+	if v, ok := user.ActivationLease["sourceAssignmentEpoch"]; !ok || agentNumber(v) != 0 {
+		t.Fatalf("stored lease missing sourceAssignmentEpoch=0: %#v", user.ActivationLease)
+	}
+
+	// Returning lease queueing pendingDemand with sourceAssignmentEpoch: 0.
+	user.ActivationLease["status"] = "returning"
+	rec = productCall(h, "POST", "/users/u1/activation-lease", `{"sourceGatewayId":"gw-source","sourceAssignmentEpoch":0,"metadata":{"cause":"chat","eventKey":"e1","observedAt":600}}`)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"pendingDemand":{`) || !strings.Contains(rec.Body.String(), `"sourceAssignmentEpoch":0`) {
+		t.Fatalf("returning pendingDemand epoch 0 got %d %s", rec.Code, rec.Body.String())
+	}
+	pending := agentObject(user.ActivationLease["pendingDemand"])
+	if v, ok := pending["sourceAssignmentEpoch"]; !ok || agentNumber(v) != 0 {
+		t.Fatalf("pendingDemand missing sourceAssignmentEpoch=0: %#v", pending)
+	}
+
+	// Parked lease waking implicitly from a serving assignment at epoch 0.
+	user.ActivationLease["status"] = "parked"
+	rec = productCall(h, "POST", "/users/u1/activation-lease", `{}`)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"sourceAssignmentEpoch":0`) {
+		t.Fatalf("parked wakeup epoch 0 got %d %s", rec.Code, rec.Body.String())
+	}
+	if v, ok := user.ActivationLease["sourceAssignmentEpoch"]; !ok || agentNumber(v) != 0 {
+		t.Fatalf("woken lease missing sourceAssignmentEpoch=0: %#v", user.ActivationLease)
+	}
+}

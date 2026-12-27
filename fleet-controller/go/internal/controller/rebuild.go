@@ -8,6 +8,7 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
@@ -38,6 +39,13 @@ type rebuildRun struct {
 	transfer                                  *platformstate.ScheduleTransfer
 }
 
+func (r *rebuildRun) candidateRecoveryBlocked(rt *platformstate.FleetRegistryRecord) bool {
+	if r.op != nil && r.op.CutoverCommittedAt != nil {
+		return vmhealth.PromotedCandidateBootRecoveryBlocked(rt, r.op)
+	}
+	return vmhealth.HeldCandidateBootRecoveryBlocked(rt)
+}
+
 func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 	op, err := tx.Journal.GetOperation(ctx, r.id)
 	if err != nil {
@@ -60,7 +68,7 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 	if err != nil {
 		return err
 	}
-	if u == nil || u.Gateway == nil || value(u.Slug) != r.slug || u.OpenClaw.Status != "complete" || !adminapi.AccountAllowsInteractiveAccess(u) || u.Fences.SourceTransferFence != nil || u.Fences.RuntimeReset != nil {
+	if u == nil || u.Gateway == nil || value(u.Slug) != r.slug || u.OpenClaw.Status != "complete" || !adminapi.AccountAllowsInteractiveAccess(u) || u.Fences.RuntimeResetPending() {
 		return fmt.Errorf("%w (account access)", errRebuildOwner)
 	}
 	r.op, r.u = op, u
@@ -112,7 +120,11 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 		if !native && rt == r.sr {
 			continue
 		}
-		if value(rt.Runtime) != "gce-vm" || rt.VMInstance["ownerUid"] != r.uid || rt.VMInstance["builderSlug"] != r.slug || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMHome["returnOperationId"] != nil || rt.VMHome["parkRequestedAt"] != nil {
+		blocked := vmhealth.BootRecoveryBlocked(rt)
+		if rt == r.dr {
+			blocked = r.candidateRecoveryBlocked(rt)
+		}
+		if value(rt.Runtime) != "gce-vm" || rt.VMInstance["ownerUid"] != r.uid || rt.VMInstance["builderSlug"] != r.slug || blocked || rt.VMStopOnPark != nil || rt.VMHome["returnOperationId"] != nil || rt.VMHome["parkRequestedAt"] != nil {
 			return fmt.Errorf("%w (guest custody)", errRebuildOwner)
 		}
 	}
@@ -254,7 +266,21 @@ func (r *rebuildRun) patch(ctx context.Context, tx *platformstate.Store, phase s
 	if fields == nil {
 		fields = map[string]any{}
 	}
-	fields["lastProgressAt"] = r.d.now().UnixMilli()
+	now := r.d.now().UnixMilli()
+	fields["lastProgressAt"] = now
+	if _, hasSteps := fields["steps"]; !hasSteps {
+		stepAt := now
+		if v, ok := fields["completedAt"].(int64); ok {
+			stepAt = v
+		} else if v, ok := fields["cutoverCommittedAt"].(int64); ok {
+			stepAt = v
+		} else if v, ok := fields["startedAt"].(int64); ok && phase == "reserving" {
+			stepAt = v
+		}
+		if steps := rebuildTransitionSteps(r.op, r.phase, phase, r.automatic, stepAt); steps != nil {
+			fields["steps"] = steps
+		}
+	}
 	out := map[string]any{"rebuildVersion": "1", "phase": phase}
 	if r.automatic {
 		delete(out, "rebuildVersion")
@@ -272,6 +298,157 @@ func (r *rebuildRun) patch(ctx context.Context, tx *platformstate.Store, phase s
 	fields["output"] = out
 	return tx.Journal.PatchOperation(ctx, r.id, fields, opFence(*r.op))
 }
+func rebuildStepName(phase string, automatic bool) string {
+	switch phase {
+	case "reserving", "dispatched":
+		return "reserve-target"
+	case "releasing":
+		return "release-target"
+	case "quiescing":
+		return "quiesce-source"
+	case "declined":
+		return "resume-source"
+	case "saved":
+		if automatic {
+			return "preflight-target"
+		}
+		return "exclude-source"
+	case "prepared":
+		return "prepare-source-exclusion"
+	case "excluding":
+		return "exclude-source"
+	case "excluded":
+		return "stage-target-restore"
+	case "holding":
+		return "restore-target"
+	case "restored":
+		return "stage-scheduler"
+	case "staged":
+		return "cutover-firestore"
+	case "acknowledged":
+		if automatic {
+			return "activate-target"
+		}
+		return "activate-scheduler"
+	case "activated":
+		if automatic {
+			return "activate-scheduler"
+		}
+		return "activate-target"
+	case "serving":
+		return "restore-durable-schedule-declarations"
+	case "resume-source-scheduler":
+		return "resume-source-scheduler"
+	case "resume-source-ingress":
+		return "resume-source-ingress"
+	default:
+		return ""
+	}
+}
+
+func cloneOperationSteps(existing []any) []any {
+	steps := make([]any, 0, len(existing)+1)
+	for _, raw := range existing {
+		if m, ok := raw.(map[string]any); ok {
+			steps = append(steps, maps.Clone(m))
+		} else {
+			steps = append(steps, raw)
+		}
+	}
+	return steps
+}
+
+func closeRunningStep(steps []any, status string, at int64) bool {
+	if len(steps) == 0 {
+		return false
+	}
+	last, _ := steps[len(steps)-1].(map[string]any)
+	if last == nil || last["status"] != "running" {
+		return false
+	}
+	last["status"] = status
+	if last["startedAt"] == nil {
+		last["startedAt"] = at
+	}
+	last["completedAt"] = at
+	return true
+}
+
+func closeRunningRebuildStep(existing []any, status string, at int64) []any {
+	steps := cloneOperationSteps(existing)
+	if !closeRunningStep(steps, status, at) {
+		return nil
+	}
+	return steps
+}
+
+func rebuildResumeSteps(existing []any, nextName string, at int64) []any {
+	if nextName == "" {
+		return nil
+	}
+	steps := cloneOperationSteps(existing)
+	if len(steps) > 0 {
+		if last, _ := steps[len(steps)-1].(map[string]any); last != nil && last["name"] == nextName && last["status"] == "running" {
+			return nil
+		}
+		closeRunningStep(steps, "failed", at)
+	}
+	return append(steps, map[string]any{"name": nextName, "status": "running", "startedAt": at})
+}
+
+func stepTransition(existing []any, prevName, nextName string, failPrev, terminal, terminalDone bool, at int64) []any {
+	steps := cloneOperationSteps(existing)
+	prevStatus := "done"
+	if failPrev {
+		prevStatus = "failed"
+	}
+	if terminal {
+		status := prevStatus
+		if terminalDone {
+			status = "done"
+		}
+		if closeRunningStep(steps, status, at) {
+			return steps
+		}
+		if prevName == "" {
+			return nil
+		}
+		return append(steps, map[string]any{"name": prevName, "status": status, "startedAt": at, "completedAt": at})
+	}
+	if nextName == "" {
+		return nil
+	}
+	if len(steps) > 0 {
+		if last, _ := steps[len(steps)-1].(map[string]any); last != nil && last["name"] == nextName && last["status"] == "running" {
+			return nil
+		}
+		closeRunningStep(steps, prevStatus, at)
+	} else if prevName != "" {
+		steps = append(steps, map[string]any{"name": prevName, "status": prevStatus, "startedAt": at, "completedAt": at})
+	}
+	return append(steps, map[string]any{"name": nextName, "status": "running", "startedAt": at})
+}
+
+func rebuildTransitionSteps(op *platformstate.OperationRecord, fromPhase, toPhase string, automatic bool, at int64) []any {
+	var existing []any
+	if op != nil {
+		existing = op.Steps
+	}
+	prevName := rebuildStepName(fromPhase, automatic)
+	if toPhase == "complete" {
+		return stepTransition(existing, prevName, "", false, true, true, at)
+	}
+	if toPhase == "failed" {
+		if fromPhase == "" {
+			prevName = "initialized"
+		}
+		terminalDone := fromPhase == "releasing" || fromPhase == "declined"
+		return stepTransition(existing, prevName, "", !terminalDone, true, terminalDone, at)
+	}
+	failPrev := toPhase == "releasing" || toPhase == "declined" || toPhase == "resume-source-scheduler"
+	return stepTransition(existing, prevName, rebuildStepName(toPhase, automatic), failPrev, false, false, at)
+}
+
 func (r *rebuildRun) plan(ctx context.Context, tx *platformstate.Store, snapshot map[string]any) (*adminapi.RebuildPlan, error) {
 	u := *r.u
 	revision := textField(r.approval, "configRevision")
@@ -350,7 +527,11 @@ func (r *rebuildRun) proof(ctx context.Context, stopping bool) (map[string]any, 
 			return nil, err
 		}
 		if name == "target" || r.op.SourceRuntimeRecovery == nil {
-			if !currentOwnerVM(*root, rt, vm) || !net.ParseIP(vm.InternalIP).IsPrivate() || rt.Lifecycle != "serving" && !(name == "target" && r.op.CutoverCommittedAt == nil && rt.Lifecycle == "provisioning") {
+			okVM := currentOwnerVM(*root, rt, vm)
+			if name == "target" {
+				okVM = !r.candidateRecoveryBlocked(rt) && currentOwnerVMIdentity(*root, rt, vm)
+			}
+			if !okVM || !net.ParseIP(vm.InternalIP).IsPrivate() || rt.Lifecycle != "serving" && !(name == "target" && r.op.CutoverCommittedAt == nil && rt.Lifecycle == "provisioning") {
 				return nil, errRebuildOwner
 			}
 		} else if vm.Status != "TERMINATED" && (!stopping || vm.Status != "RUNNING") {
@@ -387,7 +568,74 @@ func (d *deploymentReconciler) rebuildRun(op platformstate.OperationRecord) *reb
 	}
 	return r
 }
+
+const maxRebuildPhases = 16
+
+func runBoundedPhases(
+	ctx context.Context,
+	op platformstate.OperationRecord,
+	now func() time.Time,
+	maxPhases int,
+	step func(context.Context, platformstate.OperationRecord) error,
+	reload func(context.Context, string) (*platformstate.OperationRecord, error),
+	lostErr error,
+	limitErr error,
+	stopOnCancel func(platformstate.OperationRecord) bool,
+	onPhase func(platformstate.OperationRecord, string, int64),
+) error {
+	for range maxPhases {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if op.NextAttemptAt != nil && *op.NextAttemptAt > now().UnixMilli() {
+			return nil
+		}
+		phaseStart := now()
+		if err := step(ctx, op); err != nil {
+			if onPhase != nil {
+				onPhase(op, "failed", max(int64(0), now().Sub(phaseStart).Milliseconds()))
+			}
+			return err
+		}
+		if onPhase != nil {
+			onPhase(op, "done", max(int64(0), now().Sub(phaseStart).Milliseconds()))
+		}
+		current, err := reload(ctx, op.ID)
+		if err != nil {
+			return err
+		}
+		if current == nil {
+			return lostErr
+		}
+		if current.Status != "running" || current.Revision == op.Revision {
+			return nil
+		}
+		if stopOnCancel(*current) || current.StallPark != nil && current.StallPark["resumedAt"] == nil {
+			return nil
+		}
+		op = *current
+	}
+	return limitErr
+}
+
 func (d *deploymentReconciler) durableRebuild(ctx context.Context, op platformstate.OperationRecord) error {
+	return runBoundedPhases(
+		ctx,
+		op,
+		d.now,
+		maxRebuildPhases,
+		d.durableRebuildStep,
+		d.store.Journal.GetOperation,
+		fmt.Errorf("%w (operation lost)", errRebuildOwner),
+		errors.New("durable rebuild step limit reached"),
+		func(cur platformstate.OperationRecord) bool { return cur.CancellationRequestedAt != nil },
+		func(cur platformstate.OperationRecord, status string, durationMs int64) {
+			d.recordMigrationPhase(cur, normalizeRebuildPhase(textField(cur.Output, "phase")), status, durationMs)
+		},
+	)
+}
+
+func (d *deploymentReconciler) durableRebuildStep(ctx context.Context, op platformstate.OperationRecord) error {
 	r := d.rebuildRun(op)
 	i := op.Input
 	if d.surge == nil || r.id == "" || r.uid == "" || !r.automatic && !strings.HasPrefix(r.id, "rebuild-") || (i["sourceInstanceId"] == nil) == (r.sourcePodUID == "") {
@@ -396,6 +644,11 @@ func (d *deploymentReconciler) durableRebuild(ctx context.Context, op platformst
 	if r.automatic && op.SourceRuntimeRecovery["sharedSourceRollback"] == "started" {
 		r.compensating = true
 		return r.resumeAutomaticSource(ctx)
+	}
+	if r.automatic {
+		if err := r.rebindAutomaticPods(ctx); err != nil {
+			return err
+		}
 	}
 	if err := r.tx(ctx, nil); err != nil {
 		return err

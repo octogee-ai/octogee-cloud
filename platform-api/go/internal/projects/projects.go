@@ -23,7 +23,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/connectors"
-	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
@@ -123,20 +123,7 @@ func (p *PlatformStateProjectsStore) CreatePrivateChannel(ctx context.Context, t
 	if p.ChatHost == nil {
 		return "", errors.New("Mattermost chat host unavailable")
 	}
-	ch, err := p.ChatHost.EnsureChannel(ctx, hosts.ChannelSpec{
-		TeamID:      teamID,
-		Name:        channelName,
-		DisplayName: displayName,
-		Private:     true,
-	})
-	if err != nil {
-		return "", err
-	}
-	id, _ := ch["id"].(string)
-	if id == "" {
-		return "", errors.New("Mattermost channel created without id")
-	}
-	return id, nil
+	return p.ChatHost.CreateFreshPrivateChannel(ctx, teamID, channelName, displayName)
 }
 
 func (p *PlatformStateProjectsStore) AddChannelMember(ctx context.Context, channelID, mmUserID string) error {
@@ -247,7 +234,7 @@ type ProjectsDeps struct {
 	ProvisionAgent     func(context.Context, string, string, string) error
 	Store              ProjectsStore
 	Github             *GithubClient
-	Blobs              fleetbroker.BlobStore
+	SaveWorkspaceBlob  func(ctx context.Context, slug, name string, data []byte) error
 	DeliveryIntents    DeliveryIntentsStore
 	FeaturePolicy      *publicroutes.FeaturePolicy
 	VerifyToken        middleware.TokenVerifier
@@ -281,9 +268,21 @@ func isolatedGatewayAssigned(ctx context.Context, store ProjectsStore, rec *plat
 		gw.BuilderSlug != nil && *gw.BuilderSlug == wsSlug
 }
 
+const repoSourceNeedsGateway = "dedicated_gateway_required"
+
+// refuseRepoSource answers 403 with the cause as a reason code, so a client
+// can tell the caller what to change. The error text is unchanged.
+func refuseRepoSource(w http.ResponseWriter, access string) {
+	reason := "repo_source_not_enabled"
+	if access == repoSourceNeedsGateway {
+		reason = repoSourceNeedsGateway
+	}
+	server.WriteJSON(w, http.StatusForbidden, map[string]any{"error": "GitHub-backed projects are not enabled for this account", "reason": reason})
+}
+
 func evaluateRepoSourceAccess(ctx context.Context, policy *publicroutes.FeaturePolicy, store ProjectsStore, rec *platformstate.PlatformUserRecord, user middleware.AuthUser, wsSlug, logCtx string) string {
 	if wsSlug == "" || !isolatedGatewayAssigned(ctx, store, rec, user.UID, wsSlug) {
-		return "disabled"
+		return repoSourceNeedsGateway
 	}
 	subj := publicroutes.FeatureSubject{UID: user.UID, IsAdmin: user.IsAdmin, WorkspaceSlug: wsSlug}
 	if publicroutes.FeatureFlagBypassedForAdmin(flagProjectRepoSource, subj) {
@@ -369,7 +368,7 @@ func NewProjectsHandler(deps ProjectsDeps) http.Handler {
 			return
 		}
 		if proj.OwnerUID != user.UID {
-			server.WriteError(w, http.StatusForbidden, "Only the project owner can change the connected repo")
+			server.WriteJSON(w, http.StatusForbidden, map[string]any{"error": "Only the project owner can change the connected repo", "reason": "project_owner_required"})
 			return
 		}
 		body, err := server.ReadJSONMap(r)
@@ -405,7 +404,7 @@ func NewProjectsHandler(deps ProjectsDeps) http.Handler {
 				return
 			}
 			if access != "enabled" {
-				server.WriteError(w, http.StatusForbidden, "GitHub-backed projects are not enabled for this account")
+				refuseRepoSource(w, access)
 				return
 			}
 			st, msg, reason, perr := proveGithubRepoReachable(r.Context(), deps.Store, gh, user.UID, *nextSource)
@@ -582,35 +581,51 @@ func NewGithubWorkspaceRoutesHandler(deps ProjectsDeps) http.Handler {
 		org := hosts.WorkspaceGiteaOrg(wsSlug)
 		wsRepo := hosts.RepoNameForRole(hosts.GitRepoRole{Kind: hosts.RepoRoleWorkspace})
 		fileCount := 0
+		skipped := []map[string]string{}
+		skip := func(p, reason string) {
+			skipped = append(skipped, map[string]string{"path": p, "reason": reason})
+		}
 		for _, entry := range tree {
 			if !isImportableTreeEntry(entry) {
 				continue
 			}
 			targetPath := targetDir + "/" + entry.Path
 			if !validateWorkspaceRelPath(targetPath) {
+				skip(entry.Path, "invalid_path")
 				continue
 			}
 			b64, berr := gh.FetchBlobBase64(r.Context(), ref.Owner, ref.Repo, entry.SHA, ghTok)
 			if berr != nil {
+				skip(entry.Path, "fetch_failed")
 				continue
 			}
 			if isTextExtension(entry.Path) {
-				if werr := deps.Store.WriteGiteaFile(r.Context(), org, wsRepo, targetPath, b64, fmt.Sprintf("import: %s from %s/%s", entry.Path, ref.Owner, ref.Repo)); werr == nil {
-					fileCount++
+				if werr := deps.Store.WriteGiteaFile(r.Context(), org, wsRepo, targetPath, b64, fmt.Sprintf("import: %s from %s/%s", entry.Path, ref.Owner, ref.Repo)); werr != nil {
+					skip(entry.Path, "save_failed")
+					continue
 				}
-			} else if deps.Blobs != nil {
+			} else {
 				rawBytes, derr := base64.StdEncoding.DecodeString(b64)
-				if derr == nil {
-					if serr := deps.Blobs.Save(r.Context(), "customers/"+wsSlug+"/"+targetPath, rawBytes, "application/octet-stream", ""); serr == nil {
-						fileCount++
-					}
+				if derr != nil {
+					skip(entry.Path, "fetch_failed")
+					continue
+				}
+				if deps.SaveWorkspaceBlob == nil {
+					skip(entry.Path, "save_failed")
+					continue
+				}
+				if serr := deps.SaveWorkspaceBlob(r.Context(), wsSlug, targetPath, rawBytes); serr != nil {
+					skip(entry.Path, "save_failed")
+					continue
 				}
 			}
+			fileCount++
 		}
 		server.WriteJSON(w, http.StatusOK, map[string]any{
 			"success":   true,
 			"targetDir": targetDir,
 			"fileCount": fileCount,
+			"skipped":   skipped,
 		})
 	})))
 
@@ -684,7 +699,7 @@ func NewProjectHomeUIHandler(deps ProjectHomeUIDeps) http.Handler {
 		login, _ := body["login"].(string)
 		password, _ := body["password"].(string)
 		mfaCode, _ := body["mfaCode"].(string)
-		if login == "" || len(login) > 320 || password == "" || len(password) > 1024 {
+		if login == "" || jstext.Length(login) > 320 || password == "" || jstext.Length(password) > 1024 {
 			server.WriteError(w, http.StatusBadRequest, "Enter your Mattermost login and password.")
 			return
 		}
@@ -785,10 +800,9 @@ func NewProjectHomeUIHandler(deps ProjectHomeUIDeps) http.Handler {
 	if assetsDir == "" {
 		for _, cand := range []string{
 			"/workspace/platform-api/project-home",
-			"/workspace/platform-api/dist/octogee-api/src/project-home",
-			"/workspace/platform-api/src/project-home",
-			"src/project-home",
-			"../src/project-home",
+			"project-home",
+			"../project-home",
+			"../../project-home",
 		} {
 			if info, err := os.Stat(cand); err == nil && info.IsDir() {
 				assetsDir = cand
@@ -896,7 +910,7 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 		}
 		if agentNameRaw, hasAgent := body["agentName"]; hasAgent && agentNameRaw != nil {
 			s, ok := agentNameRaw.(string)
-			if !ok || len(strings.TrimSpace(s)) > 80 {
+			if !ok || jstext.Length(strings.TrimSpace(s)) > 80 {
 				server.WriteError(w, http.StatusBadRequest, "Agent name must be text with 80 characters or fewer")
 				return
 			}
@@ -950,7 +964,7 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 				return
 			}
 			if access != "enabled" {
-				server.WriteError(w, http.StatusForbidden, "GitHub-backed projects are not enabled for this account")
+				refuseRepoSource(w, access)
 				return
 			}
 			rawBytes, _ := json.Marshal(rsRaw)
@@ -1056,7 +1070,9 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 			projDoc["repoSource"] = map[string]any{"provider": ghRepo.Provider, "owner": ghRepo.Owner, "repo": ghRepo.Repo}
 			projDoc["checkoutEnabled"] = false
 		}
-		if err := deps.Store.PutWorkspaceProject(r.Context(), projDoc); err != nil {
+		if err := deps.Store.PutWorkspaceProject(r.Context(), projDoc); ownerRefused(w, err, "Try creating this project again in a few minutes.") {
+			return
+		} else if err != nil {
 			server.WriteError(w, http.StatusInternalServerError, "Failed to reserve project")
 			return
 		}
@@ -1075,8 +1091,12 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 		mmChannelID, chErr := deps.Store.CreatePrivateChannel(r.Context(), *ws.MattermostTeamID, channelName, name)
 		if chErr != nil {
 			_ = deps.Store.DeleteWorkspaceProject(r.Context(), wsSlug, slug)
+			message := "Project provisioning failed - could not create chat channel"
+			if errors.Is(chErr, hosts.ErrChatChannelNameInUse) {
+				message = "Project provisioning failed - chat channel name is in use"
+			}
 			server.WriteJSON(w, http.StatusBadGateway, map[string]any{
-				"error":       "Project provisioning failed - could not create chat channel",
+				"error":       message,
 				"workspaceId": wsSlug,
 				"slug":        slug,
 			})
@@ -1144,7 +1164,9 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 			deps.welcome(r.Context(), wsSlug, slug, name, repoID)
 		}
 		if deps.ProvisionAgent != nil {
-			if err := deps.ProvisionAgent(r.Context(), user.UID, wsSlug, slug); err != nil {
+			if err := deps.ProvisionAgent(r.Context(), user.UID, wsSlug, slug); agentPending(w, err, "Your project was created, but its agent was not.") {
+				return
+			} else if err != nil {
 				server.WriteError(w, 502, "project_agent_failed")
 				return
 			}

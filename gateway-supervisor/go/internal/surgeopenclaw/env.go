@@ -44,6 +44,7 @@ func OpenClawProcessEnv(env map[string]string) map[string]string {
 }
 
 type BootMode struct {
+	prelaunchVM           *identity.UserIdentity
 	PrelaunchBoot         bool
 	DurableRebuildHeld    bool
 	ActivationMigrationID string
@@ -83,7 +84,12 @@ func UserBootMode(
 	if id == nil || id.State != "claimed" || id.BootMode == "" {
 		return BootMode{}, errors.New("Native user boot mode is unavailable")
 	}
+	var prelaunchVM *identity.UserIdentity
+	if env["GATEWAY_RUNTIME_KIND"] == "gce-vm" && id.BootMode == "prelaunch" {
+		prelaunchVM = id
+	}
 	return BootMode{
+		prelaunchVM:           prelaunchVM,
 		PrelaunchBoot:         id.BootMode == "prelaunch",
 		DurableRebuildHeld:    id.BootMode == "durable-rebuild-held",
 		ActivationMigrationID: id.ActivationMigrationID,

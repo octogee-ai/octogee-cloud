@@ -18,10 +18,11 @@ import (
 )
 
 const (
-	productServiceName = "octogee-product-api"
-	provisionedPath    = "/internal/events/user.provisioned"
-	notificationPath   = "/internal/events/notification"
-	chatPostPath       = "/internal/events/chat.post.created"
+	productServiceName        = "octogee-product-api"
+	provisionedPath           = "/internal/events/user.provisioned"
+	notificationPath          = "/internal/events/notification"
+	chatPostPath              = "/internal/events/chat.post.created"
+	connectorDisconnectedPath = "/internal/events/connector.disconnected"
 )
 
 type productEvents struct {
@@ -32,9 +33,19 @@ type productEvents struct {
 	sending chan struct{}
 }
 
-func newTestProductEvents(namespace, testNamespace, clusterIP, configured, key string, logger *servicelogger.Logger) *productEvents {
-	base, ok := strings.CutSuffix(testNamespace, "-test")
-	if !ok || base+"-product-api" != productServiceName || namespace != testNamespace {
+type productEventPins struct {
+	testNamespace, testIP, prodIP string
+}
+
+func newProductEvents(namespace string, pins productEventPins, configured, key string, logger *servicelogger.Logger) *productEvents {
+	var clusterIP string
+	base := strings.TrimSuffix(productServiceName, "-product-api")
+	switch {
+	case namespace == base && pins.testNamespace == "" && pins.testIP == "":
+		clusterIP = pins.prodIP
+	case namespace == base+"-test" && namespace == pins.testNamespace && pins.prodIP == "":
+		clusterIP = pins.testIP
+	default:
 		return nil
 	}
 	ip, err := netip.ParseAddr(clusterIP)
@@ -58,7 +69,7 @@ func newTestProductEvents(namespace, testNamespace, clusterIP, configured, key s
 				}
 				ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host+".")
 				if err != nil || len(ips) != 1 || ips[0] != ip {
-					return nil, errors.New("TEST product ClusterIP changed")
+					return nil, errors.New("product service ClusterIP changed")
 				}
 				return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), "3002"))
 			}},
@@ -68,6 +79,13 @@ func newTestProductEvents(namespace, testNamespace, clusterIP, configured, key s
 
 func (e *productEvents) provisioned(_ context.Context, user *platformstate.PlatformUserRecord, first bool) error {
 	e.emit(provisionedPath, map[string]any{"uid": user.UID, "slug": user.Slug, "mattermostUserId": user.MattermostUserID, "first": first})
+	return nil
+}
+func (e *productEvents) emitEvent(_ context.Context, event string, payload map[string]any) error {
+	switch event {
+	case "connector.disconnected":
+		e.emit(connectorDisconnectedPath, map[string]any{"uid": payload["uid"], "connectorId": payload["connectorId"]})
+	}
 	return nil
 }
 func (e *productEvents) finalReply(_ context.Context, _ string, uid string, signal map[string]any) error {
@@ -107,7 +125,7 @@ func (e *productEvents) chatPost(status int, body []byte) {
 	e.emit(chatPostPath, out)
 }
 func (e *productEvents) emit(path string, payload map[string]any) {
-	if e == nil || path != provisionedPath && path != notificationPath && path != chatPostPath {
+	if e == nil || path != provisionedPath && path != notificationPath && path != chatPostPath && path != connectorDisconnectedPath {
 		return
 	}
 	data, err := json.Marshal(payload)
@@ -118,14 +136,14 @@ func (e *productEvents) emit(path string, payload map[string]any) {
 	case e.sending <- struct{}{}:
 	default:
 		if e.logger != nil {
-			e.logger.Warn("TEST product event concurrency limit reached")
+			e.logger.Warn("Product event concurrency limit reached")
 		}
 		return
 	}
 	go func() {
 		defer func() { <-e.sending }()
 		if !e.send(path, data) && e.logger != nil {
-			e.logger.Warn("TEST product event delivery failed", servicelogger.Fields{"path": path})
+			e.logger.Warn("Product event delivery failed", servicelogger.Fields{"path": path})
 		}
 	}()
 }

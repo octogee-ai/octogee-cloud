@@ -46,6 +46,20 @@ wayvnc, noVNC, Chromium and a control API on `127.0.0.1:7777`. Everything it
 serves is bound to loopback. The gateway's desktop node drives the session for
 the agent's computer and browser tools.
 
+### Retained Builder updates
+
+Fleet includes the lease and generation in the init container's environment
+fingerprint when it reallocates a retained VM. A changed init spec triggers a
+full apply. The agent verifies the home owner and writes the new
+`builder-claim.json` before starting services. Reconciliation with the same
+allocation keeps that fingerprint stable.
+
+The recovery probe reads the bundle version from the gateway container label.
+A changed bundle, including an edge-only release on an active Builder, also
+replaces the gateway so the label matches. Expect a brief interruption during
+that update. Render time alone does not trigger a restart. Check the fresh
+recovery report and the claimed generation before migration.
+
 ## What it talks to
 
 | Peer | Over | For |

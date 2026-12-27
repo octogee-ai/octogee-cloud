@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-vi.mock("openclaw/plugin-sdk/core", () => ({ definePluginEntry: (entry: unknown) => entry }));
+vi.mock("openclaw/plugin-sdk/plugin-entry", () => ({ definePluginEntry: (entry: unknown) => entry }));
 import plugin from "../index.js";
 
 afterEach(() => vi.unstubAllEnvs());

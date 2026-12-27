@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -36,7 +37,29 @@ var configCommit = regexp.MustCompile("^[a-f0-9]{40,64}$")
 var preflightSHA = regexp.MustCompile("^[a-f0-9]{40}$")
 var candidateInstance = regexp.MustCompile("^[0-9]+$")
 var errPreflight = errors.New("durable configuration preflight unavailable")
+var errPreflightTransient = errors.New("durable configuration preflight transiently unavailable")
 var errReentry = errors.New("shared runtime already released")
+
+func isTransientPreflightError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errPreflightTransient) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var httpErr *fleetbroker.HTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.Status {
+		case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+	}
+	return false
+}
 
 func preflightObject(v any) map[string]any { out, _ := v.(map[string]any); return out }
 func (m *MigrationHTTPState) HandleConfigPreflight(w http.ResponseWriter, r *http.Request, id string) {
@@ -53,11 +76,15 @@ func (m *MigrationHTTPState) HandleConfigPreflight(w http.ResponseWriter, r *htt
 	}
 	result, err := request.run(r.Context())
 	if err != nil {
-		reason := "durable_config_preflight_unavailable"
+		status, reason := http.StatusConflict, "durable_config_preflight_unavailable"
 		if errors.Is(err, errReentry) {
 			reason = "shared_runtime_reentry_unavailable"
+		} else if isTransientPreflightError(err) {
+			status, reason = http.StatusServiceUnavailable, "durable_config_preflight_transient"
 		}
-		writeJSON(w, 409, map[string]any{"error": reason})
+		fmt.Fprintf(os.Stderr, "[gateway-supervisor] config preflight unavailable gateway=%s slug=%s migration=%s kind=%s status=%d reason=%s err=%v\n",
+			m.GatewayID, request.slug, env.MigrationID, request.kind, status, reason, err)
+		writeJSON(w, status, map[string]any{"error": reason})
 		return
 	}
 	writeJSON(w, 200, result)
@@ -68,7 +95,7 @@ func (m *MigrationHTTPState) configPreflight(env *SignedMigrationEnvelope) (conf
 	p.uid, _ = body["uid"].(string)
 	p.revision, _ = body["expectedSystemConfigCommit"].(string)
 	p.build, _ = body["targetOpenClawSourceSha"].(string)
-	if !identity.IsValidUsername(p.slug) || body["gatewayId"] != m.GatewayID || p.uid == "" || len(p.uid) > 128 || strings.Contains(p.uid, "/") || !preflightSHA.MatchString(p.build) || m.LookupEnv == nil {
+	if !identity.IsValidUsername(p.slug) || body["gatewayId"] != m.GatewayID || p.uid == "" || len(p.uid) > 128 || strings.Contains(p.uid, "/") || m.LookupEnv == nil {
 		return p, errPreflight
 	}
 	p.pod = m.LookupEnv("POD_UID")
@@ -76,10 +103,16 @@ func (m *MigrationHTTPState) configPreflight(env *SignedMigrationEnvelope) (conf
 	if p.dir == "" {
 		p.dir = m.OpenClawDir
 	}
-	if !filepath.IsAbs(p.dir) || !filepath.IsAbs(m.OpenClawDir) || body["sharedSource"] != nil {
+	if !filepath.IsAbs(p.dir) || !filepath.IsAbs(m.OpenClawDir) {
 		return p, errPreflight
 	}
-	for key, kind := range map[string]string{"isolatedCandidate": "isolatedConfigPreflight", "plannedShared": "plannedSharedConfigPreflight", "disklessShared": "disklessConfigPreflight", "sharedEligibility": "sharedEligibility"} {
+	for key, kind := range map[string]string{
+		"isolatedCandidate": "isolatedConfigPreflight",
+		"plannedShared":     "plannedSharedConfigPreflight",
+		"disklessShared":    "disklessConfigPreflight",
+		"sharedEligibility": "sharedEligibility",
+		"sharedSource":      "sharedSource",
+	} {
 		val, present := body[key]
 		if !present {
 			continue
@@ -90,7 +123,16 @@ func (m *MigrationHTTPState) configPreflight(env *SignedMigrationEnvelope) (conf
 		p.kind = kind
 		p.input = maps.Clone(preflightObject(val))
 	}
-	if p.kind == "" {
+	if p.kind == "sharedSource" {
+		_, hasTarget := body["targetOpenClawSourceSha"]
+		_, hasConfig := body["expectedSystemConfigCommit"]
+		p.build, _ = p.input["sourceOpenClawSourceSha"].(string)
+		if hasTarget || hasConfig || !preflightSHA.MatchString(p.build) {
+			return p, errPreflight
+		}
+		return p, nil
+	}
+	if p.kind == "" || !preflightSHA.MatchString(p.build) {
 		return p, errPreflight
 	}
 	if p.kind == "sharedEligibility" || p.kind == "plannedSharedConfigPreflight" {
@@ -293,6 +335,13 @@ func (p configPreflight) baseline(raw []byte, ids []string) (map[string]any, err
 	return b, nil
 }
 func (p configPreflight) run(ctx context.Context) (map[string]any, error) {
+	if p.kind == "sharedSource" {
+		return p.attestSharedSource()
+	}
+	if err := p.m.rlockConfig(ctx); err != nil {
+		return nil, err
+	}
+	defer p.m.runlockConfig()
 	if err := p.check(); err != nil {
 		return nil, err
 	}
@@ -308,7 +357,13 @@ func (p configPreflight) run(ctx context.Context) (map[string]any, error) {
 		return map[string]any{"targetPodUid": p.pod, "targetOpenClawSourceSha": p.build, "eligible": true}, nil
 	}
 	a, err := p.authority(ctx, p.kind, p.input)
-	if err != nil || a.ConfigRevision != p.revision || a.Desired == nil || !slices.Contains(a.AgentIDs, "octogee-"+p.slug+"-coach") {
+	if err != nil {
+		if isTransientPreflightError(err) {
+			return nil, fmt.Errorf("%w: %w", errPreflightTransient, err)
+		}
+		return nil, errPreflight
+	}
+	if a.ConfigRevision != p.revision || a.Desired == nil || !slices.Contains(a.AgentIDs, "octogee-"+p.slug+"-coach") {
 		return nil, errPreflight
 	}
 	isolated := p.kind == "isolatedConfigPreflight"
@@ -329,7 +384,13 @@ func (p configPreflight) run(ctx context.Context) (map[string]any, error) {
 			return nil, err
 		}
 		refreshed, err := p.authority(ctx, p.kind, p.input)
-		if err != nil || !reflect.DeepEqual(refreshed, a) {
+		if err != nil {
+			if isTransientPreflightError(err) {
+				return nil, fmt.Errorf("%w: %w", errPreflightTransient, err)
+			}
+			return nil, errPreflight
+		}
+		if !reflect.DeepEqual(refreshed, a) {
 			return nil, errPreflight
 		}
 		for _, id := range a.AgentIDs {
@@ -348,5 +409,5 @@ func (p configPreflight) run(ctx context.Context) (map[string]any, error) {
 			return nil, errPreflight
 		}
 	}
-	return nil, errPreflight
+	return nil, errPreflightTransient
 }

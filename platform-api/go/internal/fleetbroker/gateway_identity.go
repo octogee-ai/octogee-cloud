@@ -22,7 +22,7 @@ func handleBuilderIdentity(w http.ResponseWriter, r *http.Request, deps FleetDep
 		return
 	}
 	var identity map[string]any
-	err := deps.Store.Transaction(r.Context(), "fleet-broker.builder-identity", func(tx FleetBrokerStore) error {
+	err := deps.Store.ReadTransaction(r.Context(), "fleet-broker.builder-identity", func(tx FleetBrokerStore) error {
 		var err error
 		identity, err = builderIdentity(r.Context(), tx, b, body)
 		return err
@@ -86,6 +86,27 @@ func builderIdentity(ctx context.Context, tx FleetBrokerStore, b middleware.Boun
 			return nil, err
 		}
 		id["bootMode"] = mode
+		if mode == "prelaunch" && computer {
+			previous, _ := body["completedTargetMigrationId"].(string)
+			rolledBack, _ := body["rolledBackTargetMigrationId"].(string)
+			if previous != "" && rolledBack == "" {
+				verified, err := retiredBuilderTarget(ctx, tx, b, root, rt, previous, false)
+				if err != nil {
+					return nil, err
+				}
+				if verified {
+					id["retiredTargetMigrationId"] = previous
+				}
+			} else if rolledBack != "" && previous == "" {
+				verified, err := retiredBuilderTarget(ctx, tx, b, root, rt, rolledBack, true)
+				if err != nil {
+					return nil, err
+				}
+				if verified {
+					id["retiredTargetMigrationId"] = rolledBack
+				}
+			}
+		}
 		if migration != "" {
 			id["activationMigrationId"] = migration
 		}

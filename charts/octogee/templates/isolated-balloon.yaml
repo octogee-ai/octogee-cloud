@@ -5,7 +5,7 @@
 {{- $isolatedTag := required "glm-controller.platformRelease.builderImageTag is required while builderBalloon.replicas > 0" $release.builderImageTag }}
 {{- $computeClass := required "gatewayFleet.computeClass.name is required" .Values.gatewayFleet.computeClass.name }}
 {{- $priorityClass := printf "octogee-builder-balloon-%s" .Release.Namespace }}
-{{- $warmRoots := list "/usr/local/bin/node" "/usr/local/lib/node_modules/openclaw" "/opt/openclaw-runtime-deps" "/opt/octogee" "/octogee" "/usr/bin/Xvnc" "/usr/bin/openbox" "/usr/bin/tint2" "/usr/lib/chromium" "/usr/lib/x86_64-linux-gnu" "/usr/share/octogee" "/usr/share/themes/Octogee" }}
+{{- $warmRoots := list "/usr/local/bin/node" "/opt/openclaw-runtime-deps" "/opt/octogee" "/octogee" "/usr/bin/Xvnc" "/usr/bin/openbox" "/usr/bin/tint2" "/usr/lib/chromium" "/usr/lib/x86_64-linux-gnu" "/usr/share/octogee" "/usr/share/themes/Octogee" }}
 ---
 apiVersion: scheduling.k8s.io/v1
 kind: PriorityClass
@@ -64,14 +64,28 @@ spec:
             - |
               set -eu
               started=$(date +%s)
-              for root in {{ join " " $warmRoots }}; do
+              roots="{{ join " " $warmRoots }}"
+              count={{ len $warmRoots }}
+              for root in $roots; do
                 if [ ! -e "$root" ]; then
                   echo "isolated-balloon: warm root $root is missing from the image" >&2
                   exit 1
                 fi
               done
-              find -H {{ join " " $warmRoots }} -type f -exec cat {} + >/dev/null
-              echo "isolated-balloon: warmed {{ len $warmRoots }} roots in $(( $(date +%s) - started )) s"
+              openclaw_found=0
+              for root in /opt/openclaw-aot /usr/local/lib/node_modules/openclaw; do
+                if [ -e "$root" ]; then
+                  roots="$roots $root"
+                  count=$(( count + 1 ))
+                  openclaw_found=1
+                fi
+              done
+              if [ "$openclaw_found" -ne 1 ]; then
+                echo "isolated-balloon: no OpenClaw runtime root found (/opt/openclaw-aot or /usr/local/lib/node_modules/openclaw)" >&2
+                exit 1
+              fi
+              find -H $roots -type f -exec cat {} + >/dev/null
+              echo "isolated-balloon: warmed $count roots in $(( $(date +%s) - started )) s"
               exec sleep infinity
           securityContext:
             allowPrivilegeEscalation: false

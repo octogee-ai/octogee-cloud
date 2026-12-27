@@ -151,7 +151,7 @@ node -e '
   fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");
 '
 
-for ext in codex parallel; do
+for ext in codex parallel openshell; do
   name="$(node -e "console.log(require('./extensions/$ext/package.json').name)")"
   ver="$(node -e "console.log(require('./extensions/$ext/package.json').version)")"
   mkdir -p vendor

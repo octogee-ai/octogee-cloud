@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net"
 	"reflect"
@@ -54,7 +55,7 @@ func (r *rollbackRun) observe(ctx context.Context, g adminapi.RollbackGuest, rol
 		return nil, err
 	}
 	home := nestedMap(nestedMap(r.Op.RestoreAttempt, "durableRebuildHomePromotion"), role+"Home")
-	if disks.Home["source"] != home["source"] || disks.Home["id"] != r.Disks[role+"HomeDiskId"] || disks.BootDiskID != r.Disks[role+"BootDiskId"] {
+	if disks.Home["source"] != home["source"] || disks.Home["id"] != r.Disks[role+"HomeDiskId"] || disks.BootDiskID != r.BootDiskID(role) {
 		return nil, errRebuildOwner
 	}
 	after, err := read()
@@ -76,6 +77,29 @@ func (r *rollbackRun) stopped(ctx context.Context) error {
 	}
 	return r.current(ctx)
 }
+func rollbackStepName(phase string) string {
+	switch phase {
+	case "armed":
+		return "exclude-target"
+	case "target-excluded":
+		return "resume-source-scheduler"
+	case "scheduler-resumed":
+		return "resume-source-ingress"
+	case "ingress-resumed":
+		return "verify-source"
+	default:
+		return ""
+	}
+}
+
+func rollbackTransitionSteps(existing []any, fromPhase, toPhase string, at int64) []any {
+	prevName := rollbackStepName(fromPhase)
+	if toPhase == "complete" {
+		return stepTransition(existing, prevName, "", false, true, true, at)
+	}
+	return stepTransition(existing, prevName, rollbackStepName(toPhase), false, false, false, at)
+}
+
 func (r *rollbackRun) advance(ctx context.Context, tx *platformstate.Store, phase string) error {
 	now := r.d.now().UnixMilli()
 	receipt := maps.Clone(r.Receipt)
@@ -83,6 +107,9 @@ func (r *rollbackRun) advance(ctx context.Context, tx *platformstate.Store, phas
 	recovery := maps.Clone(r.Op.SourceRuntimeRecovery)
 	recovery["parkedRollback"] = receipt
 	patch := map[string]any{"sourceRuntimeRecovery": recovery, "lastProgressAt": now}
+	if steps := rollbackTransitionSteps(r.Op.Steps, r.Phase, phase, now); steps != nil {
+		patch["steps"] = steps
+	}
 	if phase == "target-excluded" {
 		receipt["targetExclusion"] = map[string]any{"instanceId": r.Target.Runtime.VM["instanceId"], "bootDiskId": r.Disks["targetBootDiskId"], "homeDiskId": r.Disks["targetHomeDiskId"], "status": "TERMINATED", "observedAt": now}
 	} else if phase == "complete" {
@@ -92,13 +119,22 @@ func (r *rollbackRun) advance(ctx context.Context, tx *platformstate.Store, phas
 	}
 	return tx.Journal.PatchOperation(ctx, r.Op.ID, patch, opFence(*r.Op))
 }
-func (r *rollbackRun) exclude(ctx context.Context) error {
+func (r *rollbackRun) sourceExcluded(ctx context.Context) error {
 	source, err := r.observe(ctx, r.Source, "source")
 	if err != nil {
-		return err
+		if gone := r.sourceGone(ctx); gone != nil {
+			return fmt.Errorf("%w: %w", gone, err)
+		}
+		return nil
 	}
 	if source.Status != "TERMINATED" {
 		return errRebuildOwner
+	}
+	return nil
+}
+func (r *rollbackRun) exclude(ctx context.Context) error {
+	if err := r.sourceExcluded(ctx); err != nil {
+		return err
 	}
 	target, err := r.observe(ctx, r.Target, "target")
 	if err != nil {
@@ -109,14 +145,7 @@ func (r *rollbackRun) exclude(ctx context.Context) error {
 			if err := r.current(ctx); err != nil {
 				return err
 			}
-			src, err := r.observe(ctx, r.Source, "source")
-			if err != nil {
-				return err
-			}
-			if src.Status != "TERMINATED" {
-				return errRebuildOwner
-			}
-			return nil
+			return r.sourceExcluded(ctx)
 		}
 		g := r.Target
 		if _, err = operateFencedVM(ctx, r.d.vm, *g.Root, *g.Runtime, "stop", check, r.RestartFence(g.Root.GatewayID)); err != nil {
@@ -151,9 +180,24 @@ func (r *rollbackRun) boot(ctx context.Context) (*compute.VmDescription, error) 
 	if err := r.stopped(ctx); err != nil {
 		return nil, err
 	}
+	// A lost registry write leaves an attached home on the replacement.
+	// Let createFirstVM verify the inventory and attached disks first.
+	// Its pre-create callback still requires the original name and home free.
+	if r.Phase == "target-excluded" && r.Receipt["sourceRecreation"] != nil && r.Recreated() == nil {
+		return nil, r.recreate(ctx)
+	}
 	original, err := r.observe(ctx, r.Source, "source")
 	if err != nil {
-		return nil, err
+		if lost := r.recreatedLost(ctx); lost != nil {
+			return nil, fmt.Errorf("%w: %w", lost, err)
+		}
+		if r.Phase != "target-excluded" {
+			return nil, err
+		}
+		if gone := r.sourceGone(ctx); gone != nil {
+			return nil, fmt.Errorf("%w: %w", gone, err)
+		}
+		return nil, r.recreate(ctx)
 	}
 	if original.Status == "TERMINATED" && r.Phase == "target-excluded" {
 		g := r.Source
@@ -183,7 +227,7 @@ func (r *rollbackRun) boot(ctx context.Context) (*compute.VmDescription, error) 
 		return nil, nil
 	}
 	if !r.verified(original) {
-		return nil, errRebuildAck
+		return nil, rebuildAck("original guest changed after restart")
 	}
 	return original, nil
 }
@@ -219,7 +263,11 @@ func (d *deploymentReconciler) rollbackRebuild(ctx context.Context, op platforms
 	if op.Status == "pending" {
 		return r.tx(ctx, func(tx *platformstate.Store) error {
 			now := d.now().UnixMilli()
-			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "running", "startedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear}, opFence(op))
+			patch := map[string]any{"status": "running", "startedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear}
+			if steps := rebuildResumeSteps(r.Op.Steps, rollbackStepName(r.Phase), now); steps != nil {
+				patch["steps"] = steps
+			}
+			return tx.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 		})
 	}
 	if err := r.current(ctx); err != nil {
@@ -254,10 +302,10 @@ func (d *deploymentReconciler) rollbackRebuild(ctx context.Context, op platforms
 	}
 	if action == "scheduler" {
 		if ack["operationId"] != endpoint.MigrationID || ack["phase"] != "resume" || ack["drained"] != true {
-			return errRebuildAck
+			return rebuildAck("original scheduler resume")
 		}
 	} else if ack["slug"] != endpoint.Slug || ack["migrationId"] != endpoint.MigrationID || action == "verify" && ack["ready"] != true || action == "resume" && ack["resumed"] != true {
-		return errRebuildAck
+		return rebuildAck("original guest " + action)
 	}
 	if err = r.stopped(ctx); err != nil {
 		return err

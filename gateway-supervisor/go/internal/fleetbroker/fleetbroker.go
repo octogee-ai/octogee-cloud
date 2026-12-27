@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 )
 
 const (
@@ -173,7 +174,7 @@ func InternalFetch(ctx context.Context, opts FetchOptions) (*http.Response, erro
 
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = defaultHTTPClient
 	}
 	if opts.DisallowRedirects {
 		cloned := *client
@@ -211,6 +212,20 @@ func (c *cancelCloser) Close() error {
 	return err
 }
 
+var defaultHTTPClient = newDefaultHTTPClient()
+
+func CloseIdleConnections() {
+	if defaultHTTPClient != nil {
+		defaultHTTPClient.CloseIdleConnections()
+	}
+}
+
+func newDefaultHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.IdleConnTimeout = 90 * time.Second
+	return &http.Client{Transport: transport}
+}
+
 func BaseURL(lookup func(string) string) string {
 	if lookup == nil {
 		lookup = os.Getenv
@@ -238,10 +253,7 @@ func tenantDenialReason(body string) string {
 
 func brokerHTTPError(routePath string, resp *http.Response, redactErrorBody bool) *HTTPError {
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	snippet := string(raw)
-	if len(snippet) > 300 {
-		snippet = snippet[:300]
-	}
+	snippet := jstext.Truncate(string(raw), 300)
 	msg := fmt.Sprintf("fleet-broker POST %s → %d %s", routePath, resp.StatusCode, snippet)
 	if redactErrorBody {
 		msg = fmt.Sprintf("fleet-broker POST %s → %d", routePath, resp.StatusCode)
@@ -287,7 +299,7 @@ func NewClient(gatewayID string, revisionID string, opts ClientOptions) *Client 
 	}
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{}
+		httpClient = defaultHTTPClient
 	}
 	return &Client{
 		gatewayID:                gatewayID,
@@ -356,8 +368,10 @@ func (c *Client) postNoContent(ctx context.Context, routePath string, body any, 
 }
 
 type BuilderIdentityOptions struct {
-	NativeBoot         bool
-	DurableRebuildHeld bool
+	CompletedTargetMigrationID  string
+	RolledBackTargetMigrationID string
+	NativeBoot                  bool
+	DurableRebuildHeld          bool
 }
 
 func (c *Client) BuilderIdentity(ctx context.Context, opts BuilderIdentityOptions) (*identity.UserIdentity, error) {
@@ -368,6 +382,12 @@ func (c *Client) BuilderIdentity(ctx context.Context, opts BuilderIdentityOption
 	reqBody := map[string]any{"gatewayId": c.gatewayID}
 	if opts.NativeBoot {
 		reqBody["nativeBoot"] = true
+		if opts.CompletedTargetMigrationID != "" {
+			reqBody["completedTargetMigrationId"] = opts.CompletedTargetMigrationID
+		}
+		if opts.RolledBackTargetMigrationID != "" {
+			reqBody["rolledBackTargetMigrationId"] = opts.RolledBackTargetMigrationID
+		}
 	}
 	if opts.DurableRebuildHeld {
 		reqBody["durableRebuildHeld"] = true
@@ -965,6 +985,7 @@ type AgentAnchorMigration struct {
 }
 
 type AgentAnchorsResponse struct {
+	MattermostUserID         string                 `json:"mattermostUserId,omitempty"`
 	ArchivedAgentIDs         []string               `json:"archivedAgentIds,omitempty"`
 	FreshRuntimeStoreState   string                 `json:"freshRuntimeStoreState,omitempty"`
 	SourceAnchorFingerprints []string               `json:"sourceAnchorFingerprints,omitempty"`
@@ -1193,11 +1214,12 @@ func (c *Client) BlobUploadURL(ctx context.Context, slug, relPath, mimeType stri
 	return res, nil
 }
 
-func (c *Client) WorkspaceManifestWriteURL(ctx context.Context, slug, ifGenerationMatch string) (BlobSignedURL, error) {
+func (c *Client) WorkspaceManifestWriteURL(ctx context.Context, slug, ifGenerationMatch string, size int64) (BlobSignedURL, error) {
 	raw, err := c.postJSON(ctx, "/internal/fleet/blob/manifest/write-url", map[string]any{
 		"gatewayId":         c.gatewayID,
 		"slug":              slug,
 		"ifGenerationMatch": ifGenerationMatch,
+		"size":              size,
 	}, nil, false)
 	if err != nil {
 		return BlobSignedURL{}, err
@@ -1250,10 +1272,7 @@ func (c *Client) ReleaseGitKey(ctx context.Context, slug, publicKey string) (str
 	if resp.StatusCode == http.StatusNotFound && namesBrokerError(raw, "not_found") {
 		return "unknown-user", nil
 	}
-	snippet := string(raw)
-	if len(snippet) > 300 {
-		snippet = snippet[:300]
-	}
+	snippet := jstext.Truncate(string(raw), 300)
 	return "", &HTTPError{
 		Message: fmt.Sprintf("fleet-broker POST %s → %d %s", routePath, resp.StatusCode, snippet),
 		Status:  resp.StatusCode,
@@ -1271,7 +1290,10 @@ func byokBrokerBaseURL(lookup func(string) string) string {
 	if configured != "" {
 		return strings.TrimRight(configured, "/")
 	}
-	ns := lookup("K8S_NAMESPACE")
+	ns := strings.TrimSpace(lookup("CONTROL_PLANE_NAMESPACE"))
+	if ns == "" {
+		ns = strings.TrimSpace(lookup("K8S_NAMESPACE"))
+	}
 	if ns == "" {
 		ns = "octogee"
 	}

@@ -2,8 +2,8 @@ package adminapi
 
 import (
 	"context"
-
 	"fmt"
+	"slices"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
@@ -69,6 +69,87 @@ func RetirementHeartbeat(rt *platformstate.FleetRegistryRecord, release int, now
 	return map[string]any{"version": h["version"], "startedAt": started, "openclawVersion": h["openclawVersion"]}, nil
 }
 
+const ExpiredRebuildPreparationActor = "durable-rebuild-preparation-expiry"
+
+func preparingRebuildCandidate(root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) bool {
+	if root == nil || root.GatewayClass != "isolated" || ptrStringValue(root.OwnerUID) == "" ||
+		rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VMHome["durableRebuildRetiredHome"] != nil {
+		return false
+	}
+	candidate := rebuildMap(rt.VMHome["durableRebuildCandidate"])
+	return candidate["phase"] == "preparing" && candidate["uid"] == *root.OwnerUID
+}
+
+func ClosingWithoutComputer(owner *platformstate.PlatformUserRecord, rt *platformstate.FleetRegistryRecord) bool {
+	if owner == nil || rt == nil || rt.VM != nil || rt.VMInstance != nil {
+		return false
+	}
+	l, h := owner.AccountLifecycle, owner.Home
+	return l != nil && (l.Status == "deletion_scheduled" || l.Status == "erasing") && h.Computer["gatewayId"] != rt.GatewayID && (h.HomeArchive["phase"] != "archived" || h.HomeArchive["gatewayId"] != rt.GatewayID)
+}
+
+// NeverMovedIn reports that the current allocation has not served its owner.
+// The lease must show it, or its receipt once a later demand has replaced the
+// lease.
+func NeverMovedIn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord) (bool, error) {
+	if root == nil || owner == nil || root.Allocation == nil {
+		return false, nil
+	}
+	a, lease := root.Allocation, owner.ActivationLease
+	requested := rollbackNumber(lease["requestedAt"])
+	if lease["leaseId"] == a.LeaseID && rollbackNumber(lease["generation"]) == int64(a.Generation) {
+		waiting := lease["status"] == "provisioning" || lease["status"] == "activating" || lease["status"] == "failed"
+		terminated := lease["operatorTerminateRequestedAt"] != nil && (lease["status"] == "returning" || lease["status"] == "parked")
+		if !waiting && !terminated || lease["targetGatewayId"] != root.GatewayID || lease["activeAt"] != nil {
+			return false, nil
+		}
+	} else {
+		receipts := map[string]map[string]any{}
+		for _, kind := range []string{"activated", "activation-failed", "returned"} {
+			receipt, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, kind)
+			if err != nil {
+				return false, err
+			}
+			receipts[kind] = receipt
+		}
+		receipt := receipts["activation-failed"]
+		if receipt == nil && receipts["returned"]["operatorTerminated"] == true {
+			receipt = receipts["returned"]
+		}
+		if receipts["activated"] != nil || receipt["gatewayId"] != root.GatewayID {
+			return false, nil
+		}
+		requested = rollbackNumber(receipt["requestedAt"])
+	}
+	if requested <= 0 {
+		return false, nil
+	}
+	moves, err := tx.Journal.ListOperationsForUID(ctx, owner.UID, "migrate-user", nil)
+	if err != nil {
+		return false, err
+	}
+	return !slices.ContainsFunc(moves, func(op platformstate.OperationRecord) bool {
+		return op.Input["toGatewayId"] == root.GatewayID && op.CutoverCommittedAt != nil && *op.CutoverCommittedAt >= requested
+	}), nil
+}
+
+// RecoveredWithoutComputer reports that an isolated gce-vm gateway was
+// recovered with zero workloads before it ever converged or created a VM.
+func RecoveredWithoutComputer(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord, rt *platformstate.FleetRegistryRecord) (bool, error) {
+	if root == nil || owner == nil || rt == nil || root.GatewayClass != "isolated" ||
+		root.LiveRelease != nil || rt.Lifecycle != "provisioning" || rt.Release != 0 ||
+		rt.VM != nil || rt.VMInstance != nil || rt.VMHome != nil ||
+		owner.Home.Computer["gatewayId"] == rt.GatewayID ||
+		owner.Home.HomeArchive["gatewayId"] == rt.GatewayID {
+		return false, nil
+	}
+	recovered, err := RecoveredWithoutWorkload(ctx, tx, root)
+	if err != nil || !recovered {
+		return false, err
+	}
+	return NeverMovedIn(ctx, tx, root, owner)
+}
+
 func ClaimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any) error {
 	return claimRetirement(ctx, tx, root, opID, actor, at, options, false)
 }
@@ -84,8 +165,11 @@ func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 	if err != nil {
 		return err
 	}
+	expiredRebuildCandidate := options["expiredDurableRebuildPreparation"] == true &&
+		actor == ExpiredRebuildPreparationActor &&
+		preparingRebuildCandidate(root, rt)
 	var identity map[string]any
-	if root.DesiredStatus != "paused" && (root.LiveRelease != nil || rt != nil) {
+	if !expiredRebuildCandidate && root.DesiredStatus != "paused" && (root.LiveRelease != nil || rt != nil) {
 		if root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease {
 			return retirementRefusal("gateway release not converged")
 		}
@@ -94,19 +178,29 @@ func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 			return err
 		}
 	}
-	if rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" && (root.DesiredStatus != "paused" || rt.VM["status"] != "SUSPENDED" && rt.VM["status"] != "TERMINATED" && rt.VM["status"] != "STOPPED") {
+	if !expiredRebuildCandidate && rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" && (root.DesiredStatus != "paused" || rt.VM["status"] != "SUSPENDED" && rt.VM["status"] != "TERMINATED" && rt.VM["status"] != "STOPPED") {
 		if root.DesiredStatus != "paused" || root.GatewayClass != "isolated" || rt.VM != nil || rt.VMInstance != nil || ptrStringValue(root.OwnerUID) == "" {
 			return retirementRefusal("park the isolated computer before retiring it")
 		}
-		owner, e := tx.Users.Get(ctx, *root.OwnerUID)
-		if e != nil {
-			return e
-		}
-		if owner == nil || owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id {
-			return retirementRefusal("park the isolated computer before retiring it")
-		}
-		if e = ArchivedHomeProof(ctx, tx, owner); e != nil {
-			return e
+		if !preparingRebuildCandidate(root, rt) {
+			owner, e := tx.Users.Get(ctx, *root.OwnerUID)
+			if e != nil {
+				return e
+			}
+			if !ClosingWithoutComputer(owner, rt) {
+				recoveredNoVM, e := RecoveredWithoutComputer(ctx, tx, root, owner, rt)
+				if e != nil {
+					return e
+				}
+				if !recoveredNoVM {
+					if owner == nil || owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id {
+						return retirementRefusal("park the isolated computer before retiring it")
+					}
+					if e = ArchivedHomeProof(ctx, tx, owner); e != nil {
+						return e
+					}
+				}
+			}
 		}
 	}
 	version := ptrIntValue(root.RetirementVersion) + 1
@@ -118,7 +212,7 @@ func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 	}
 	claim := map[string]any{"operationId": opID, "claimedAt": at, "phase": "claimed", "version": version, "liveRelease": root.LiveRelease, "liveRuntimeIdentity": identity, "previousDesiredStatus": root.DesiredStatus}
 	origin := "operator"
-	if options["source"] != nil || actor == placementActor {
+	if options["source"] != nil || actor == placementActor || actor == ExpiredRebuildPreparationActor {
 		origin = "automatic"
 	}
 	options["gatewayId"], options["retirementClaimVersion"] = id, version

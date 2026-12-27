@@ -90,6 +90,41 @@ func rebindEmbedding(agent map[string]any) {
 	}
 }
 
+// Shared preboot disables groups and can discard both lists when the
+// platform-owned DM list is absent. Materialize has already checked account
+// and binding ownership against the active roster. Repair only that copy,
+// never the retained migration witness or an explicitly supplied list.
+func (d *sharedDelivery) restoreSharedOwnerLists(p *sourcetransferstage.SharedProjection) {
+	owner := d.claim.roster.MattermostUserID
+	if d.builder != nil || p.Slug != d.scope.slug || !mattermostIDRe.MatchString(owner) ||
+		d.claim.custody.Epoch == nil && !d.claim.roster.SharedToShared {
+		return
+	}
+	for id, raw := range p.Accounts {
+		if !ownedAccount(id, p.Slug) {
+			continue
+		}
+		account := asMap(raw)
+		direct, hasDirect := account["allowFrom"]
+		group, hasGroup := account["groupAllowFrom"]
+		if hasDirect && hasGroup || account["dmPolicy"] != "disabled" {
+			continue
+		}
+		if account["groupPolicy"] != "disabled" && !(account["groupPolicy"] == "open" && hasGroup) {
+			continue
+		}
+		if hasDirect && !reflect.DeepEqual(direct, []any{owner}) || hasGroup && !reflect.DeepEqual(group, []any{owner}) {
+			continue
+		}
+		if !hasDirect {
+			account["allowFrom"] = []any{owner}
+		}
+		if !hasGroup {
+			account["groupAllowFrom"] = []any{owner}
+		}
+	}
+}
+
 // Recompute on every hash retry so a concurrent model selection, unrelated
 // account, or non-Mattermost binding cannot be reverted by a stale patch.
 func sharedPatchForTarget(current any, p *sourcetransferstage.SharedProjection, mmURL string, lookup func(string) string) (*sharedConfigChange, error) {

@@ -53,6 +53,24 @@ describe("standard gateway OpenClaw runtime dependencies", () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it("finds bundled plugins under OPENCLAW_AOT_ROOT/runtime/dist/extensions when the Node openclaw dir is absent", () => {
+    const root = runtimeTree([]);
+    const aotRoot = join(root, "openclaw-aot");
+    for (const plugin of ["mattermost", "parallel", "codex"]) {
+      mkdirSync(join(aotRoot, "runtime", "dist", "extensions", plugin), { recursive: true });
+      writeFileSync(
+        join(aotRoot, "runtime", "dist", "extensions", plugin, "package.json"),
+        JSON.stringify({ name: `@openclaw/${plugin}` }),
+      );
+    }
+    const result = spawnSync("bash", [verifier, "mattermost,parallel-plugin,codex"], {
+      encoding: "utf8",
+      env: { ...process.env, OPENCLAW_RUNTIME_DEPS_ROOT: root, OPENCLAW_AOT_ROOT: aotRoot, npm_config_prefix: join(root, "empty-npm") },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("OpenClaw runtime dependency gate: PASS");
+  });
+
   it.each(["mattermost", "parallel-plugin", "codex"])(
     "rejects a staged tree missing @openclaw/%s",
     (missing) => {

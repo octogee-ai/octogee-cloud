@@ -15,7 +15,6 @@
 docs/
 tests/
 scripts/__tests__/
-gateway-supervisor/__tests__/
 **/*_test.go
 *.md
 !README.md

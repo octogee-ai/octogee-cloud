@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/productpolicy"
@@ -30,6 +33,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/leader"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
@@ -38,7 +42,7 @@ const (
 	defaultNamespace               = "default"
 	defaultGatewayChart            = "/charts/octogee-gateway"
 	defaultHeartbeatPollInterval   = 5 * time.Second
-	defaultReconcileInterval       = 30 * time.Second
+	defaultReconcileInterval       = 5 * time.Second
 	defaultReaperInterval          = 60 * time.Second
 	defaultRetirementSweepInterval = 60 * time.Second
 	defaultSweepExpiredLimit       = 500
@@ -50,6 +54,8 @@ type Options struct {
 	UsageLedger      *usageledger.PostgresUsageLedger
 	K8sClient        *kube.Client
 	AdminServer      *adminapi.Server
+	SleepDriver      sleepdriver.SandboxSleepDriver
+	SleepConfig      sleepdriver.EnvConfig
 	Now              func() time.Time
 	Log              func(string)
 	DisableListening bool
@@ -214,6 +220,31 @@ func RunSweepExpired(ctx context.Context, env map[string]string, storeOverride *
 	return res, nil
 }
 
+// The Helm hook runs while the old controller can still finish its claims.
+// This point-in-time check cannot fence a new claim during the rollout.
+func checkPrewarmUpgrade(ctx context.Context, pool *pgxpool.Pool, schema string) error {
+	table := pgx.Identifier{schema, "operations"}.Sanitize()
+	var exists bool
+	if err := pool.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", table).Scan(&exists); err != nil {
+		return fmt.Errorf("check for Fleet journal: %w", err)
+	}
+	if !exists {
+		return nil // First installation.
+	}
+	// Compare JSON types too. The worker requires the string version.
+	var count int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+table+`
+		WHERE kind = 'prewarm-gateway' AND status = 'running'
+		  AND input->>'mode' = 'guest-release'
+		  AND output->'retainedVersion' IS DISTINCT FROM to_jsonb($1::text)`, retainedPrewarmVersion).Scan(&count); err != nil {
+		return fmt.Errorf("check running guest-release prewarms: %w", err)
+	}
+	if count != 0 {
+		return fmt.Errorf("incompatible running guest-release prewarms (count=%d). Let the current Fleet controller finish them before retrying the upgrade", count)
+	}
+	return nil
+}
+
 func RunMigratePlatformState(ctx context.Context, env map[string]string) (platformstate.MigrationResult, error) {
 	if env == nil {
 		env = envMapFromOS()
@@ -246,6 +277,9 @@ func RunMigratePlatformState(ctx context.Context, env map[string]string) (platfo
 			return platformstate.MigrationResult{}, fmt.Errorf("no completed platform state import for %s", deploymentTargetID)
 		}
 	}
+	if err := checkPrewarmUpgrade(ctx, pool, schema); err != nil {
+		return platformstate.MigrationResult{}, err
+	}
 	return platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{
 		Schema:             schema,
 		DeploymentTargetID: deploymentTargetID,
@@ -254,19 +288,20 @@ func RunMigratePlatformState(ctx context.Context, env map[string]string) (platfo
 }
 
 type Runtime struct {
-	metrics      *adminapi.MetricsRegistry
-	server       *adminapi.Server
-	elector      *leader.Elector
-	store        *platformstate.Store
-	ownsStore    bool
-	loopsMu      sync.Mutex
-	loopCancel   context.CancelFunc
-	loopRunner   *loops.BackgroundLoopRunner
-	loopPoller   *heartbeat.Poller
-	log          func(string)
-	doneCh       chan struct{}
-	shutdownOnce sync.Once
-	shutdownErr  error
+	metrics       *adminapi.MetricsRegistry
+	server        *adminapi.Server
+	elector       *leader.Elector
+	store         *platformstate.Store
+	ownsStore     bool
+	loopsMu       sync.Mutex
+	loopCancel    context.CancelFunc
+	loopRunner    *loops.BackgroundLoopRunner
+	loopPoller    *heartbeat.Poller
+	loopStopWatch func()
+	log           func(string)
+	doneCh        chan struct{}
+	shutdownOnce  sync.Once
+	shutdownErr   error
 }
 
 // Keep the injectable string sink used by tests and the leader elector, but
@@ -289,7 +324,7 @@ func controllerLog(logger *servicelogger.Logger) func(string) {
 		switch {
 		case strings.HasPrefix(line, "[glm-controller] failed "), strings.HasPrefix(line, "[glm-controller] http server error:"), strings.HasPrefix(line, "[glm-controller] shutdown:"), strings.HasPrefix(line, "record platform release:"), strings.HasPrefix(line, "[leader-election] lease release failed"), strings.HasPrefix(line, "[leader-election] tick error"), strings.HasPrefix(line, "[retire-gateway]"):
 			logger.Error(line)
-		case strings.HasPrefix(line, "[glm-controller] ⚠"), strings.HasPrefix(line, "[glm-controller] provisioning sync interrupted"), strings.HasPrefix(line, "[glm-controller] skipping DB-backed"):
+		case strings.HasPrefix(line, "[glm-controller] ⚠"), strings.HasPrefix(line, "[glm-controller] skipping DB-backed"):
 			logger.Warn(line)
 		default:
 			logger.Info(line)
@@ -313,11 +348,16 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	namespace := namespaceFor(env)
+	gatewayNamespace := GatewayNamespaceFor(env)
 	target, authority, err := deploymentAuthority(env, namespace)
 	if err != nil {
 		return nil, err
 	}
 	releaseEnv, clusterName := target.Environment, target.ClusterName
+	fleet, err := newFleetPool(target, env[fleetConfigEnv])
+	if err != nil {
+		return nil, err
+	}
 	cells, err := operatorCells(env)
 	if err != nil {
 		return nil, err
@@ -362,9 +402,14 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 	}
 
+	gatewayK8sClient := k8sClient
+	if k8sClient != nil && gatewayNamespace != "" && gatewayNamespace != namespace && k8sClient.Namespace != gatewayNamespace {
+		gatewayK8sClient = kube.NewClient(gatewayNamespace, k8sClient.Transport)
+	}
+
 	var informerCache *kube.FleetInformerCache
-	if k8sClient != nil {
-		informerCache = kube.NewFleetInformerCache(k8sClient, nowFn)
+	if gatewayK8sClient != nil {
+		informerCache = kube.NewFleetInformerCache(gatewayK8sClient, nowFn)
 	}
 
 	metrics := adminapi.NewMetricsRegistry()
@@ -409,19 +454,46 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		return nil, err
 	}
 	var reviewProduct func(context.Context, string) (bool, error)
+	var reviewOpenShellProduct func(context.Context, string) (bool, error)
+	var reviewSleepCaller func(context.Context, string) (k8sauth.ReviewResult, error)
 	if k8sClient != nil {
 		reviewer := k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
 			Audience: "octogee-builder-owner-rebuild",
 		})
 		reviewProduct = adminapi.NewBuilderOwnerProductReview(namespace, reviewer)
+
+		osAudience := strings.TrimSpace(env["OCTOGEE_BUILDER_OPENSHELL_SA_AUDIENCE"])
+		if osAudience == "" {
+			osAudience = adminapi.DefaultBuilderOwnerOpenShellAudience
+		}
+		osReviewer := k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
+			Audience: osAudience,
+		})
+		reviewOpenShellProduct = adminapi.NewBuilderOwnerOpenShellReview(namespace, osAudience, osReviewer)
+
+		sleepReviewer := k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
+			Audience: adminapi.SleepControlAudience,
+		})
+		reviewSleepCaller = adminapi.NewSleepCallerReview(sleepReviewer)
+	}
+	openShellDefaultImage := strings.TrimSpace(env[builderOpenShellDefaultImageEnv])
+	if openShellDefaultImage == "" {
+		openShellDefaultImage = strings.TrimSpace(env[builderOpenShellImageEnv])
 	}
 
 	var diagBatch func(context.Context, []string) (map[string]kube.GatewayPodDiagnostics, error)
 	if informerCache != nil {
-		diagBatch = func(_ context.Context, ids []string) (map[string]kube.GatewayPodDiagnostics, error) {
+		diagBatch = func(ctx context.Context, ids []string) (map[string]kube.GatewayPodDiagnostics, error) {
 			out := make(map[string]kube.GatewayPodDiagnostics, len(ids))
+			multiNS := gatewayNamespace != "" && gatewayNamespace != namespace
 			for _, id := range ids {
 				if diag, ok := informerCache.ReadGatewayPodDiagnostics(id); ok && diag != nil {
+					if multiNS && diag.TotalPods == 0 && diag.Status == kube.PodStatusMissing && k8sClient != nil {
+						if legacy, err := k8sClient.ObserveGatewayPodsInNamespace(ctx, namespace, id); err == nil && (legacy.TotalPods > 0 || legacy.Status != kube.PodStatusMissing) {
+							out[id] = legacy
+							continue
+						}
+					}
 					out[id] = *diag
 				}
 			}
@@ -440,14 +512,16 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		chartFP = fp
 	}
 	authEnsurer := &kube.AuthSecretEnsurer{Client: k8sClient}
+	sharedSecrets := &kube.SharedGatewaySecretsEnsurer{Client: k8sClient}
 	helmRunner := helm.NewSubprocessRunner(helm.RunnerDeps{
-		SAEnsurer: &kube.ServiceAccountEnsurer{Client: k8sClient},
-		K8sClient: k8sClient,
-		K8sCache:  informerCache,
-		Logger:    logger,
-		Now:       nowFn,
+		SAEnsurer:            &kube.ServiceAccountEnsurer{Client: k8sClient},
+		SharedSecretsEnsurer: sharedSecrets,
+		K8sClient:            k8sClient,
+		K8sCache:             informerCache,
+		Logger:               logger,
+		Now:                  nowFn,
 	})
-	deployments := &deploymentReconciler{emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, cache: informerCache, store: store, env: env, namespace: namespace, chart: chartPath, chartFP: chartFP, now: nowFn}
+	deployments := &deploymentReconciler{fleet: fleet, routinesDir: "/app/fleet-controller", emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, sharedSecrets: sharedSecrets, cache: informerCache, store: store, env: env, namespace: namespace, gatewayNamespace: gatewayNamespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
 	if project := env["GATEWAY_COMPUTE_PROJECT_ID"]; project != "" {
 		deployments.vm = compute.NewGCEVmClient(compute.NewComputeHTTPClient(project, &compute.MetadataTokenProvider{}, nil))
 	}
@@ -460,6 +534,46 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		deployments.apiEgress = kube.NewCachedAPIServerEgressResolver(k8sClient, 5*time.Minute, nowFn).Resolve
 	}
 	deployments.surge = &surge.SurgeRuntimeClient{PrivateKey: env["FLEET_CONTROLLER_PRIVATE_KEY"], Port: valueOr(env["FLEET_CONTROLLER_PORT"], "3003"), Now: nowFn}
+	sleepCfg := sleepdriver.ConfigFromLookup(func(k string) string { return env[k] }).Merge(opts.SleepConfig)
+	drv := opts.SleepDriver
+	if drv == nil {
+		var sleepClient sleepdriver.KubeRESTClient
+		var sleepTransport kube.HTTPTransport
+		if k8sClient != nil {
+			sleepClient = k8sClient
+			sleepTransport = k8sClient.Transport
+		}
+		var drvErr error
+		drv, drvErr = sleepdriver.NewFromConfig(sleepCfg, sleepClient, sleepTransport)
+		if drvErr != nil {
+			if ownsStore {
+				store.Close()
+			}
+			return nil, fmt.Errorf("configure sleep driver: %w", drvErr)
+		}
+	}
+	targetGatewayNS := deployments.gatewayNS()
+	sleepSupervisor := &SupervisorSleepClient{
+		PrivateKey: env["FLEET_CONTROLLER_PRIVATE_KEY"],
+		Port:       valueOr(env["FLEET_CONTROLLER_PORT"], "3003"),
+		Namespace:  targetGatewayNS,
+		Now:        nowFn,
+	}
+	sleepOrchestrator := adminapi.NewSleepWakeOrchestrator(adminapi.SleepWakeOrchestratorDeps{
+		Store:          &adminapi.PlatformSleepWakeStore{Store: store},
+		Driver:         drv,
+		Supervisor:     sleepSupervisor,
+		TryLockGateway: deployments.tryGatewayMutation,
+		Namespace:      targetGatewayNS,
+		OwnerIdentity:  leaderCfg.Identity,
+		Now:            nowFn,
+		Log:            logFn,
+	})
+	deployments.sleepDriver = drv
+	deployments.wakeGateway = func(wCtx context.Context, gatewayID, reason string) error {
+		_, _, wErr := sleepOrchestrator.Wake(wCtx, gatewayID, adminapi.WakeRequest{Reason: reason})
+		return wErr
+	}
 	deployments.beforeWrite = deployments.prepareGateway
 	deployments.record = deployments.recordDeployment
 
@@ -500,26 +614,56 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			logFn("[glm-controller] failed to recover orphaned operations: " + err.Error())
 		}
 
+		idleSleepMs := sleepCfg.IdleMs
+		if idleSleepMs <= 0 {
+			idleSleepMs = int64(parsePositiveDurationMs(env, "SLEEP_IDLE_MS", time.Duration(loops.DefaultIdleSleepMs)*time.Millisecond) / time.Millisecond)
+		}
+		var reaperKubeClient sleepdriver.KubeRESTClient
+		if k8sClient != nil {
+			reaperKubeClient = k8sClient
+		}
+		sleepReaper := loops.NewSleepReaper(loops.SleepReaperDeps{
+			Store:          &loops.PlatformSleepReaperStore{Store: store},
+			Driver:         drv,
+			KubeClient:     reaperKubeClient,
+			Supervisor:     sleepSupervisor,
+			WakeGateway:    deployments.wakeGateway,
+			TryLockGateway: deployments.tryGatewayMutation,
+			Namespace:      targetGatewayNS,
+			OwnerIdentity:  leaderCfg.Identity,
+			IdleSleepMs:    idleSleepMs,
+			Now:            nowFn,
+			Logger:         logger,
+		})
+		if _, err := sleepReaper.RunExpiredTransitionReaperTick(leaderCtx); err != nil {
+			logFn("[glm-controller] failed to reap expired sleep transitions on leader startup: " + err.Error())
+		}
+
 		runner := loops.NewBackgroundLoopRunner(logger)
+		if fleet != nil {
+			_ = runner.Register(loops.BackgroundLoopSpec{Name: "openshell-workspaces", Interval: 15 * time.Second, Tick: deployments.fleetTick})
+		}
+		deployments.wakeOperations = func() {
+			runner.Trigger("journal-operations")
+		}
 		if k8sClient != nil && informerCache != nil {
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "isolated-pod-blocker", Interval: time.Minute, Tick: deployments.observePodBlockers})
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "shared-state-store-cleanup", Interval: 10 * time.Minute, Tick: deployments.sharedStateCleanup(logFn).tick})
 			observer := newDisruptionObserver(deployments, metrics, clusterName, logFn)
+			observer.onDisruption = func() {
+				runner.Trigger("convergence-reconcile")
+				runner.Trigger("journal-operations")
+			}
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "disruption-observer", Interval: parsePositiveDurationMs(env, "DISRUPTION_OBSERVER_MS", 15*time.Second), Tick: observer.tick})
 		}
-		placement := &adminapi.ServerDeps{CheckFreshBuilderRelease: deployments.checkFreshBuilderRelease, Metrics: metrics, ReleaseEnvironment: releaseEnv, TestHomeArchiveGrant: env["GATEWAY_TEST_HOME_ARCHIVE_GRANT"], Store: store, ReadSizingKey: readSizingKey, VerifyHome: deployments.verifyHome, Now: nowFn}
-		_ = runner.Register(loops.BackgroundLoopSpec{Name: "activation-placement", Interval: 5 * time.Second, Tick: placement.ReconcilePlacement})
+		sweep := &gitHolderSweep{host: deployments.cleanupGit, live: deployments.liveGitHolders, mode: env["GITEA_GATEWAY_KEY_GC_MODE"], now: nowFn, log: logFn}
 		if provisioning != nil {
-			if k8sClient != nil {
-				sweep := &gitHolderSweep{host: deployments.cleanupGit, service: provisioning, live: deployments.liveGitHolders, mode: env["GITEA_GATEWAY_KEY_GC_MODE"], now: nowFn, log: logFn}
-				_ = runner.Register(loops.BackgroundLoopSpec{Name: "git-key-holders", Interval: time.Minute, Tick: sweep.tick})
-			}
+			sweep.service = provisioning
+		}
+		_ = runner.Register(loops.BackgroundLoopSpec{Name: "git-key-holders", Interval: time.Minute, Tick: sweep.tick})
+		if provisioning != nil {
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "provisioning-sync", Interval: 5 * time.Second, Tick: func(ctx context.Context) error {
-				err := provisioning.Run(ctx)
-				if err != nil && ctx.Err() == nil {
-					logFn("[glm-controller] provisioning sync interrupted, retrying")
-				}
-				return err
+				return loops.Retrying(provisioning.Run(ctx))
 			}})
 		}
 		recovery := &adminapi.ServerDeps{Store: store, Now: nowFn, StrandedSourceRPC: deployments.strandedSourceRPC}
@@ -554,13 +698,40 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			Interval: defaultReaperInterval,
 			Tick: func(tCtx context.Context) error {
 				_, rErr := loops.RunStuckOpReaperTick(tCtx, loops.ReaperDeps{
-					Store:  store,
-					Now:    nowFn,
-					Logger: logger,
+					Store:         store,
+					Now:           nowFn,
+					Logger:        logger,
+					SkipOperation: deployments.isOperationInFlight,
 				})
 				return rErr
 			},
 		})
+		_ = runner.Register(loops.BackgroundLoopSpec{
+			Name:     "sleep-transition-reaper",
+			Interval: parsePositiveDurationMs(env, "SLEEP_TRANSITION_REAPER_MS", 30*time.Second),
+			Tick: func(tCtx context.Context) error {
+				_, rErr := sleepReaper.RunExpiredTransitionReaperTick(tCtx)
+				return rErr
+			},
+		})
+		_ = runner.Register(loops.BackgroundLoopSpec{
+			Name:     "sleep-due-wakes",
+			Interval: parsePositiveDurationMs(env, "SLEEP_DUE_WAKE_POLL_MS", 15*time.Second),
+			Tick: func(tCtx context.Context) error {
+				_, wErr := sleepReaper.RunDueScheduledWakesTick(tCtx)
+				return wErr
+			},
+		})
+		if !sleepdriver.IsNoop(drv) {
+			_ = runner.Register(loops.BackgroundLoopSpec{
+				Name:     "sleep-idle-reaper",
+				Interval: parsePositiveDurationMs(env, "SLEEP_IDLE_REAPER_MS", 30*time.Second),
+				Tick: func(tCtx context.Context) error {
+					_, iErr := sleepReaper.RunIdleSleepTick(tCtx)
+					return iErr
+				},
+			})
+		}
 		_ = runner.Register(loops.BackgroundLoopSpec{
 			Name:     "retired-shared-gateway-sweep",
 			Interval: defaultRetirementSweepInterval,
@@ -582,10 +753,15 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			logFn("[glm-controller] failed to start leader background loops: " + startErr.Error())
 			return
 		}
+		stopWatch, watchErr := deployments.startGatewayWakeWatcher(loopCtx, platformstate.WatchOptions{})
+		if watchErr != nil {
+			logFn("[glm-controller] failed to start gateway wake watcher: " + watchErr.Error())
+		}
 		rt.loopsMu.Lock()
 		rt.loopCancel = loopCancel
 		rt.loopRunner = runner
 		rt.loopPoller = poller
+		rt.loopStopWatch = stopWatch
 		rt.loopsMu.Unlock()
 		logFn("[glm-controller] started leader background loops")
 	}
@@ -641,6 +817,8 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			LogsSource:                     newCloudLogs(target),
 			GatewayGitKeys:                 releaseKeys,
 			RebuildPreflight:               deployments.surge.RebuildPreflight,
+			CheckUncommittedBuilderTarget:  deployments.checkUncommittedBuilderTarget,
+			QuarantineOrphanedAgentsRPC:    deployments.quarantineOrphanedAgentsRPC,
 			StrandedSourceRPC:              deployments.strandedSourceRPC,
 			CleanupRetargetStores:          deployments.cleanupRetargetStores,
 			Store:                          store,
@@ -661,17 +839,31 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			ControllerStartedAt:            startedAtMs,
 			PlatformArtifact:               platformArtifact,
 			InstalledSharedRelease:         deployments.installedSharedRelease,
-			ObserveGatewayPods:             k8sClient.ObserveGatewayPods,
+			ObserveGatewayPods:             deployments.observeGatewayPods,
 			ReadGatewayPodDiagnosticsBatch: diagBatch,
 			ReviewBuilderOwnerProduct:      reviewProduct,
-			ReadSizingKey:                  readSizingKey,
-			VerifyHome:                     deployments.verifyHome,
+			ReviewBuilderOwnerOpenShell:    reviewOpenShellProduct,
+			ReviewSleepCaller:              reviewSleepCaller,
+			SleepDriver:                    drv,
+			SleepSupervisor:                sleepSupervisor,
+			SleepOrchestrator:              sleepOrchestrator,
+			OpenShellDefaultImage:          openShellDefaultImage,
+			ResolveOwnerOpenShell: func(id string, spec map[string]any, now int64) (*helm.OpenShellConfig, bool) {
+				if !ownerOpenShellAllowed(env, id) {
+					return nil, false
+				}
+				cfg, err := resolveBuilderOpenShellConfigAt(env, id, env["GATEWAY_VM_SPEC_JSON"], spec, now)
+				return cfg, err == nil
+			},
+			ReadSizingKey: readSizingKey,
+			VerifyHome:    deployments.verifyHome,
 			ProvisionGatewayAuthSecret: func(ctx context.Context, id, sa string) error {
-				_, err := authEnsurer.EnsureGatewayAuthSecret(ctx, namespace, id, "", "")
+				_, err := authEnsurer.EnsureGatewayAuthSecret(ctx, gatewayNamespace, id, "", "")
 				return err
 			},
-			Log: logFn,
-			Now: nowFn,
+			Log:      logFn,
+			Now:      nowFn,
+			WakeLoop: rt.triggerLoop,
 		})
 	}
 
@@ -679,12 +871,14 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if len(shortFP) > 12 {
 		shortFP = shortFP[:12]
 	}
-	logFn(fmt.Sprintf("[glm-controller] boot sha=%s oc=%s namespace=%s gatewayChart=%s chartFingerprint=%s",
+	logFn(fmt.Sprintf("[glm-controller] boot sha=%s oc=%s namespace=%s gatewayNamespace=%s gatewayChart=%s chartFingerprint=%s sleepDriver=%s",
 		valueOr(env["BUILD_SHA"], "unknown"),
 		valueOr(env["OPENCLAW_VERSION"], "n/a"),
 		namespace,
+		gatewayNamespace,
 		filepath.Base(chartPath),
 		shortFP,
+		drv.Name(),
 	))
 
 	httpPort := parsePositiveIntEnv(env, "HTTP_PORT", defaultHTTPPort)
@@ -725,17 +919,31 @@ func (rt *Runtime) Server() *adminapi.Server {
 	return rt.server
 }
 
+func (rt *Runtime) triggerLoop(name string) {
+	rt.loopsMu.Lock()
+	runner := rt.loopRunner
+	rt.loopsMu.Unlock()
+	if runner != nil {
+		runner.Trigger(name)
+	}
+}
+
 func (rt *Runtime) stopLeaderLoops() {
 	rt.loopsMu.Lock()
 	cancel := rt.loopCancel
 	runner := rt.loopRunner
 	poller := rt.loopPoller
+	stopWatch := rt.loopStopWatch
 	rt.loopCancel = nil
 	rt.loopRunner = nil
 	rt.loopPoller = nil
+	rt.loopStopWatch = nil
 	rt.loopsMu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if stopWatch != nil {
+		stopWatch()
 	}
 	if runner != nil {
 		runner.Stop()
@@ -777,48 +985,183 @@ func (rt *Runtime) drain() {
 	}
 }
 
+func (d *deploymentReconciler) discoverGatewayNamespaces(ctx context.Context) map[string]string {
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) <= 1 {
+		return nil
+	}
+	out := map[string]string{}
+	if d.runner != nil {
+		if deployed, conflicts, err := d.readDeployedInstances(ctx); err == nil {
+			for id, inst := range deployed {
+				if conflicts[id] == nil {
+					out[id] = d.targetNamespaceFor(&inst)
+				}
+			}
+		}
+	}
+	if d.k8s != nil {
+		podNS := map[string]string{}
+		ambiguous := map[string]bool{}
+		for _, ns := range namespaces {
+			list, err := d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway")
+			if err != nil || list == nil {
+				continue
+			}
+			for _, p := range list.Items {
+				id := valueOr(p.Metadata.Labels["gateway-id"], p.Metadata.Labels["octogee.io/gateway-id"])
+				if id == "" {
+					continue
+				}
+				if prev, ok := podNS[id]; ok && prev != ns {
+					ambiguous[id] = true
+				} else {
+					podNS[id] = ns
+				}
+			}
+		}
+		for id, ns := range podNS {
+			if !ambiguous[id] && out[id] == "" {
+				out[id] = ns
+			}
+		}
+	}
+	return out
+}
+
+func filterHeartbeatGatewayIDs(roots []platformstate.GatewayRoot, runtimes []platformstate.FleetRegistryRecord, sleepStates []platformstate.GatewaySleepState) ([]string, map[string]platformstate.FleetRegistryRecord, map[string]bool) {
+	records := make(map[string]platformstate.FleetRegistryRecord, len(runtimes))
+	for _, rec := range runtimes {
+		records[rec.GatewayID] = rec
+	}
+	sleepByID := make(map[string]string, len(sleepStates))
+	for _, ss := range sleepStates {
+		sleepByID[ss.GatewayID] = ss.SleepState
+	}
+	isolated := make(map[string]bool)
+	var ids []string
+	for _, root := range roots {
+		if ss := sleepByID[root.GatewayID]; ss == platformstate.SleepStateSleeping || ss == platformstate.SleepStateSleepingPrep {
+			continue
+		}
+		if rec, ok := records[root.GatewayID]; ok && rec.Lifecycle != "retired" && (root.DesiredStatus == "running" || root.DesiredStatus == "draining") {
+			isolated[root.GatewayID] = root.GatewayClass == "isolated"
+			ids = append(ids, root.GatewayID)
+		}
+	}
+	return ids, records, isolated
+}
+
 func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heartbeat.PollerDeps {
-	store, namespace, nowFn := d.store, d.namespace, d.now
+	store, nowFn := d.store, d.now
 	port := valueOr(d.env["FLEET_CONTROLLER_PORT"], "3003")
 	var records map[string]platformstate.FleetRegistryRecord
 	var isolated map[string]bool
-	client := &heartbeat.FleetStateClient{PrivateKey: d.env["FLEET_CONTROLLER_PRIVATE_KEY"], ResolveBaseURL: func(id string) string { return fleetURL(records[id], namespace, port) }, Logger: logger, Now: nowFn}
+	var skipped skippedHeartbeats
+	var nsMu sync.RWMutex
+	var gatewayNSByID map[string]string
+	resolveNS := func(id string) string {
+		nsMu.RLock()
+		ns := gatewayNSByID[id]
+		nsMu.RUnlock()
+		if ns != "" {
+			return ns
+		}
+		return d.gatewayNS()
+	}
+	client := &heartbeat.FleetStateClient{PrivateKey: d.env["FLEET_CONTROLLER_PRIVATE_KEY"], ResolveBaseURL: func(id string) string { return fleetURL(records[id], resolveNS(id), port) }, Logger: logger, Now: nowFn}
+	client.WakeCoach = func(id string) (string, string) {
+		rt := records[id]
+		if slug := wakeCoachSlug(rt); isolated[id] && slug != "" {
+			// Never join an in-flight probe for a prior assignment or mount.
+			return slug, fmt.Sprintf("%x", sha256.Sum256([]byte(rt.WakeAssignment+":"+rt.WakeGeneration())))
+		}
+		return "", ""
+	}
 	return heartbeat.PollerDeps{
 		ListGatewayIDs: func(ctx context.Context) ([]string, error) {
 			roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
 			if err != nil {
 				return nil, err
 			}
-			var ids []string
 			runtimes, err := store.FleetRegistry.List(ctx, "")
 			if err != nil {
 				return nil, err
 			}
-			records = make(map[string]platformstate.FleetRegistryRecord, len(runtimes))
-			isolated = make(map[string]bool)
-			for _, rec := range runtimes {
-				records[rec.GatewayID] = rec
-			}
-			for _, root := range roots {
-				if rec, ok := records[root.GatewayID]; ok && rec.Lifecycle != "retired" && (root.DesiredStatus == "running" || root.DesiredStatus == "draining") {
-					isolated[root.GatewayID] = root.GatewayClass == "isolated"
-					ids = append(ids, root.GatewayID)
+			discoveredNS := d.discoverGatewayNamespaces(ctx)
+			nsMu.Lock()
+			gatewayNSByID = discoveredNS
+			nsMu.Unlock()
+			var sleepStates []platformstate.GatewaySleepState
+			if store.SleepState != nil {
+				sleepStates, err = store.SleepState.List(ctx)
+				if err != nil {
+					return nil, err
 				}
 			}
+			var ids []string
+			ids, records, isolated = filterHeartbeatGatewayIDs(roots, runtimes, sleepStates)
 			return ids, nil
 		},
 		FetchFleetState: client.FetchFleetState,
 		OwnsEviction:    func(_ context.Context, id string) (bool, error) { return isolated[id], nil },
 		EvictSlug:       d.evictDeparted,
 		WriteHeartbeat: func(ctx context.Context, id string, rec heartbeat.GatewayHeartbeatRecord) error {
-			report := heartbeatReport(id, namespace, rec)
+			ns := resolveNS(id)
+			report := heartbeatReport(id, ns, rec)
 			if runtime := records[id]; value(runtime.Runtime) == "gce-vm" {
-				report["internalUrl"] = fleetURL(runtime, namespace, "18789")
+				report["internalUrl"] = fleetURL(runtime, ns, "18789")
+				if isolated[id] {
+					now := nowFn().UnixMilli()
+					recordWakeCoach(report, runtime, rec, now)
+					if runtime.Lifecycle == "provisioning" && runtime.WakeAssignment == "" && runtime.VMInstance["firstOperatorHome"] != nil {
+						// Preserve negative evidence too. Heartbeats are deep merged.
+						report["emptyPrelaunchRoster"] = rec.EmptyRoster && !rec.HasAssignment && rec.CoachMount == "" &&
+							heldPrelaunchReport(report, number(runtime.VM["startedAt"]), now, false)
+					}
+				}
 			}
-			if sameHeartbeat(records[id].Heartbeat, report, nowFn().UnixMilli()) {
+			rt := records[id]
+			// Even an identical legacy response must refresh a heartbeat
+			// that predates this boot or came from a nonparticipating writer.
+			_, gated := report["coachReadyForBoot"]
+			fresh := rt.WakeReceiptCurrent() && number(rt.Heartbeat["lastHeartbeatAt"]) >= number(rt.VM["startedAt"])
+			// An assigned guest reporting no mount can race a confirmation
+			// even if it was empty at poll start. Fence that observation in
+			// the database. Idle unassigned guests retain normal deduplication.
+			if empty, prelaunch := report["emptyPrelaunchRoster"].(bool); prelaunch && (!empty || !currentEmptyPrelaunch(rt.Heartbeat)) {
+				// A negative sample can overlap an empty poll even if the
+				// roster was already occupied when we began.
+				fresh = false
+			}
+			unmounted := gated && rt.HasWakeOwner() && rec.HasAssignment && len(rec.MountedCustomers) == 0
+			if !unmounted && (!gated || fresh) && sameHeartbeat(rt.Heartbeat, report, nowFn().UnixMilli()) {
 				return nil
 			}
-			return store.FleetRegistry.RecordHeartbeat(ctx, id, report)
+			before, after := rt.Heartbeat, report
+			var result error
+			if gated {
+				written, err := store.RecordWakeHeartbeat(ctx, rt, report)
+				if err != nil {
+					return err
+				}
+				if written.Skipped != "" {
+					skipped.log(logger, id, written.Skipped, nowFn())
+					return heartbeat.ErrObservationSuperseded
+				}
+				// A replay can revoke readiness on top of a newer heartbeat.
+				// Notify on the committed transition, not the poll snapshot.
+				before, after = written.Before, written.After
+				if written.RevocationOnly {
+					result = heartbeat.ErrObservationSuperseded
+				}
+			} else if err := store.FleetRegistry.RecordHeartbeat(ctx, id, report); err != nil {
+				return err
+			}
+			if heartbeatWakeKey(before) != heartbeatWakeKey(after) {
+				d.notifyGatewayTransition(ctx, id)
+			}
+			return result
 		},
 		ReadAssignedSlugs: store.Users.ListSlugsByGateway,
 		ListActiveMigrations: func(ctx context.Context) ([]heartbeat.ActiveMigrationSource, error) {
@@ -868,6 +1211,16 @@ func runConvergenceHealthTick(ctx context.Context, store *platformstate.Store, m
 	if err != nil {
 		return err
 	}
+	sleepByID := map[string]string{}
+	if store.SleepState != nil {
+		sleepRows, sErr := store.SleepState.List(ctx)
+		if sErr != nil {
+			return sErr
+		}
+		for _, ss := range sleepRows {
+			sleepByID[ss.GatewayID] = ss.SleepState
+		}
+	}
 	rtByID := map[string]platformstate.FleetRegistryRecord{}
 	var disks []adminapi.VMDiskUsageSample
 	for _, rt := range runtimes {
@@ -881,6 +1234,11 @@ func runConvergenceHealthTick(ctx context.Context, store *platformstate.Store, m
 	var samples []adminapi.GatewayHealthSample
 	for _, root := range roots {
 		if root.DesiredStatus != "running" || cache == nil || !cache.HasSynced() {
+			continue
+		}
+		// Sleeping and waking gateways intentionally have 0 replicas while
+		// managed by the sleep driver; suppress false outage alerting.
+		if ss := sleepByID[root.GatewayID]; ss == platformstate.SleepStateSleeping || ss == platformstate.SleepStateWaking {
 			continue
 		}
 		// A VM has no deployment. A missing Deployment after a successful

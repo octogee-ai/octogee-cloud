@@ -1,0 +1,54 @@
+{{- /*
+Scoped egress NetworkPolicy for opt-in Shared Barn NVIDIA OpenShell gateways.
+
+Permits TCP egress from this shared gateway revision ONLY to the configured
+remote OpenShell gateway endpoint CIDR(s) and/or namespace+pod selector on the
+configured port. Link-local / metadata CIDRs overlapping 169.254.0.0/16 and /0
+wildcards are rejected at helm template time.
+
+Default OFF: rendered only when openshell.shared.enabled is true and
+networkPolicy.enabled is not false.
+*/}}
+{{- if include "octogee-gateway.openshellSharedEnabled" . }}
+{{- include "octogee-gateway.validateOpenShellShared" . -}}
+{{- if ne .Values.networkPolicy.enabled false }}
+{{- $os := .Values.openshell.shared -}}
+{{- $np := $os.networkPolicy | default dict -}}
+{{- $egressCidrs := $np.egressCidrs | default (list) -}}
+{{- $nsSelector := $np.egressNamespaceSelector | default dict -}}
+{{- $podSelector := $np.egressPodSelector | default dict -}}
+{{- $port := atoi (toString (dig "port" 8080 $np) | trim) -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: octogee-gateway-openshell-egress-{{ include "octogee-gateway.revisionId" . }}
+  labels:
+    {{- include "octogee-gateway.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: octogee-gateway
+      gateway-instance: {{ include "octogee-gateway.revisionId" . }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        {{- range $cidr := $egressCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | toString | trim | quote }}
+        {{- end }}
+        {{- if gt (len $nsSelector) 0 }}
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml $nsSelector | nindent 14 }}
+          {{- if gt (len $podSelector) 0 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $podSelector | nindent 14 }}
+          {{- end }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $port }}
+{{- end }}
+{{- end }}

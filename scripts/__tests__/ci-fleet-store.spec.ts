@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { fleetStoreDependencies, withFleetStore } from "../ci/fleet-store.mjs";
 
-const cluster = vi.hoisted(() => ({ calls: [] as string[][], readable: new Set<string>() }));
+const cluster = vi.hoisted(() => ({ calls: [] as string[][], readable: new Set<string>(), objects: {} as Record<string, unknown> }));
 
 vi.mock("node:child_process", async () => {
   const { EventEmitter } = await import("node:events");
@@ -16,7 +16,8 @@ vi.mock("node:child_process", async () => {
         callback(new Error(`Error from server (NotFound): pods "${pod}" not found`));
         return;
       }
-      callback(null, { stdout: "", stderr: "" });
+      const object = command[0] === "get" ? cluster.objects[command[1]] : undefined;
+      callback(null, { stdout: object === undefined ? "" : JSON.stringify(object), stderr: "" });
     },
     spawn: () => {
       const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn() });
@@ -84,5 +85,49 @@ describe("platform database tunnel", () => {
     expect(verbs.indexOf("wait --for=condition=Ready")).toBeGreaterThan(verbs.indexOf("wait --for=create"));
     await tunnel.close();
     expect(cluster.calls.at(-1)).toEqual(expect.arrayContaining(["delete", "pod", cluster.calls[0][1]]));
+  });
+
+  it("runs the Go controller's database relay without copying credentials into the pod", async () => {
+    cluster.calls.length = 0;
+    const tunnel = await fleetStoreDependencies("prod").tunnel({ host: "10.89.0.12", port: 5432, image: "fleet-controller@sha256:abc", desktopRuntime: "go" });
+    await tunnel.close();
+
+    const run = cluster.calls.find((command) => command[0] === "run");
+    const overrides = JSON.parse(run?.find((arg) => arg.startsWith("--overrides="))?.slice("--overrides=".length) ?? "{}");
+    const [container] = overrides.spec.containers;
+    expect(container.command).toEqual(["/usr/local/bin/octogee-fleet-controller", "desktop-postgres"]);
+    expect(container.env).toEqual([
+      { name: "PLATFORM_DB_HOST", valueFrom: { secretKeyRef: { name: "platform-state-postgres", key: "host", optional: false } } },
+      { name: "PLATFORM_DB_PORT", valueFrom: { secretKeyRef: { name: "platform-state-postgres", key: "port", optional: true } } },
+    ]);
+    expect(JSON.stringify(overrides)).not.toContain("10.89.0.12");
+  });
+
+  it("refuses a controller runtime it cannot relay through", async () => {
+    cluster.calls.length = 0;
+    await expect(fleetStoreDependencies("prod").tunnel({ host: "10.89.0.12", port: 5432, image: "fleet-controller@sha256:abc", desktopRuntime: "rust" }))
+      .rejects.toThrow("Unsupported controller runtime");
+    expect(cluster.calls.some((command) => command[0] === "run")).toBe(false);
+  });
+});
+
+describe("deployed platform database settings", () => {
+  const secret = (data: Record<string, string>) => ({
+    data: Object.fromEntries(Object.entries(data).map(([key, value]) => [key, Buffer.from(value).toString("base64")])),
+  });
+  const deployment = (annotations?: Record<string, string>) => ({
+    metadata: annotations ? { annotations } : {},
+    spec: { template: { spec: { containers: [{ name: "glm-controller", image: "fleet-controller@sha256:abc" }] } } },
+  });
+  const credentials = secret({ host: "10.89.0.12", database: "platform", "runtime-user": "runtime", "runtime-password": "secret", sslmode: "require" });
+
+  it("reads the controller's relay runtime from its deployment annotation", async () => {
+    cluster.objects = { deployment: deployment({ "octogee.com/desktop-publication-runtime": "go" }), secret: credentials };
+    await expect(fleetStoreDependencies("prod").inspect()).resolves.toMatchObject({ desktopRuntime: "go", image: "fleet-controller@sha256:abc" });
+  });
+
+  it("treats an unannotated controller as the Node runtime", async () => {
+    cluster.objects = { deployment: deployment(), secret: credentials };
+    await expect(fleetStoreDependencies("prod").inspect()).resolves.toMatchObject({ desktopRuntime: "legacy" });
   });
 });

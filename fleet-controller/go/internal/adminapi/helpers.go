@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/jstext"
 )
 
 const (
@@ -78,7 +80,7 @@ func decodeJSONObjectBody(r *http.Request) (map[string]any, error) {
 }
 
 func isValidEmailAddress(value string) bool {
-	if len(value) > 254 || strings.ContainsAny(value, " \t\n\r") {
+	if jstext.Length(value) > 254 || strings.ContainsAny(value, " \t\n\r") {
 		return false
 	}
 	at := strings.IndexByte(value, '@')

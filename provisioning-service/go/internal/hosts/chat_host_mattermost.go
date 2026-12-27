@@ -600,7 +600,7 @@ func (h *MattermostChatHost) ensureChannel(ctx context.Context, input ChatChanne
 		return "", err
 	}
 	if ch == nil {
-		_, chID, _, err = createOrAdopt(
+		ch, chID, _, err = createOrAdopt(
 			"create chat channel",
 			func() (HostResponse, error) {
 				return h.request(ctx, "create chat channel", "POST", "/channels", map[string]any{
@@ -617,6 +617,11 @@ func (h *MattermostChatHost) ensureChannel(ctx context.Context, input ChatChanne
 			isMMRecord,
 		)
 		if err != nil {
+			return "", err
+		}
+	}
+	if ch["type"] != "P" {
+		if _, err := h.expect(ctx, "make chat channel private", "PUT", fmt.Sprintf("/channels/%s/privacy", chID), map[string]any{"privacy": "P"}); err != nil {
 			return "", err
 		}
 	}

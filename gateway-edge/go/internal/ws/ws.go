@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type Opcode byte
@@ -78,6 +79,7 @@ type Conn struct {
 	closed     bool
 	closeSent  bool
 	onClose    func(code uint16, reason string)
+	closeHooks []func(code uint16, reason string)
 	closeCode  uint16
 	closeMsg   string
 }
@@ -133,6 +135,26 @@ func (c *Conn) OnClose(fn func(code uint16, reason string)) {
 	c.closeMu.Lock()
 	c.onClose = fn
 	c.closeMu.Unlock()
+}
+
+func (c *Conn) addCloseHook(fn func(code uint16, reason string)) bool {
+	c.closeMu.Lock()
+	if c.closed {
+		c.closeMu.Unlock()
+		return false
+	}
+	c.closeHooks = append(c.closeHooks, fn)
+	c.closeMu.Unlock()
+	return true
+}
+
+func (c *Conn) AddCloseHook(fn func()) {
+	if fn == nil {
+		return
+	}
+	if !c.addCloseHook(func(uint16, string) { fn() }) {
+		fn()
+	}
 }
 
 func ComputeAcceptKey(key string) string {
@@ -426,6 +448,16 @@ func (c *Conn) WritePong(data []byte) error {
 	return c.writeFrame(OpcodePong, true, data)
 }
 
+func isReservedWireCloseCode(code uint16) bool {
+	return code < 1000 ||
+		code == 1004 ||
+		code == CloseNoStatusReceived ||
+		code == CloseAbnormalClosure ||
+		code == 1015 ||
+		(code >= 1016 && code <= 2999) ||
+		code >= 5000
+}
+
 func (c *Conn) WriteClose(code uint16, reason string) error {
 	c.closeMu.Lock()
 	alreadySent := c.closeSent
@@ -434,15 +466,19 @@ func (c *Conn) WriteClose(code uint16, reason string) error {
 	if alreadySent {
 		return nil
 	}
-	if code == 0 {
-		return c.writeFrame(OpcodeClose, true, nil)
+	var buf []byte
+	if code != 0 && !isReservedWireCloseCode(code) {
+		if len(reason) > 123 {
+			cut := 123
+			for !utf8.RuneStart(reason[cut]) {
+				cut--
+			}
+			reason = reason[:cut]
+		}
+		buf = make([]byte, 2+len(reason))
+		binary.BigEndian.PutUint16(buf[:2], code)
+		copy(buf[2:], reason)
 	}
-	if len(reason) > 123 {
-		reason = reason[:123]
-	}
-	buf := make([]byte, 2+len(reason))
-	binary.BigEndian.PutUint16(buf[:2], code)
-	copy(buf[2:], reason)
 	_ = c.conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
 	err := c.writeFrame(OpcodeClose, true, buf)
 	c.markClosed(code, reason)
@@ -469,9 +505,16 @@ func (c *Conn) markClosed(code uint16, reason string) {
 	c.closeCode = code
 	c.closeMsg = reason
 	fn := c.onClose
+	hooks := c.closeHooks
+	c.closeHooks = nil
 	c.closeMu.Unlock()
 	if fn != nil {
 		fn(code, reason)
+	}
+	for _, hook := range hooks {
+		if hook != nil {
+			hook(code, reason)
+		}
 	}
 }
 
@@ -558,10 +601,20 @@ func (c *Conn) ReadMessage() (Opcode, []byte, error) {
 		case OpcodePong:
 			continue
 		case OpcodeClose:
+			if len(payload) == 1 {
+				_ = c.WriteClose(CloseProtocolError, "invalid close frame")
+				c.markClosed(CloseProtocolError, "invalid close frame")
+				return 0, nil, ErrProtocol
+			}
 			code := CloseNoStatusReceived
 			reason := ""
 			if len(payload) >= 2 {
 				code = binary.BigEndian.Uint16(payload[:2])
+				if isReservedWireCloseCode(code) {
+					_ = c.WriteClose(CloseProtocolError, "invalid close code")
+					c.markClosed(CloseProtocolError, "invalid close code")
+					return 0, nil, ErrProtocol
+				}
 				reason = string(payload[2:])
 			}
 			_ = c.WriteClose(code, reason)
@@ -716,15 +769,117 @@ type Route struct {
 	MaxPayloadBytes  int64
 	Authorize        func(r *http.Request) error
 	OnUpgrade        func(conn *Conn, r *http.Request, ticket string)
+	OnAcceptFailed   func(r *http.Request)
+}
+
+type ConnTracker struct {
+	mu    sync.Mutex
+	conns map[*Conn]struct{}
+	wg    sync.WaitGroup
+}
+
+func NewConnTracker() *ConnTracker {
+	return &ConnTracker{conns: make(map[*Conn]struct{})}
+}
+
+func (t *ConnTracker) Track(c *Conn) {
+	if t == nil || c == nil {
+		return
+	}
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			t.mu.Lock()
+			if _, ok := t.conns[c]; ok {
+				delete(t.conns, c)
+				t.wg.Done()
+			}
+			t.mu.Unlock()
+		})
+	}
+	t.mu.Lock()
+	if _, exists := t.conns[c]; exists {
+		t.mu.Unlock()
+		return
+	}
+	t.conns[c] = struct{}{}
+	t.wg.Add(1)
+	t.mu.Unlock()
+	if !c.addCloseHook(func(uint16, string) { release() }) {
+		release()
+	}
+}
+
+func (t *ConnTracker) Active() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.conns)
+}
+
+func (t *ConnTracker) Drain(ctx context.Context, reason string) int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	snapshot := make([]*Conn, 0, len(t.conns))
+	for c := range t.conns {
+		snapshot = append(snapshot, c)
+	}
+	t.mu.Unlock()
+
+	for _, c := range snapshot {
+		go func(conn *Conn) {
+			_ = conn.WriteClose(CloseGoingAway, reason)
+		}(c)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		t.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.mu.Lock()
+		remaining := make([]*Conn, 0, len(t.conns))
+		for c := range t.conns {
+			remaining = append(remaining, c)
+		}
+		t.mu.Unlock()
+		for _, c := range remaining {
+			c.Terminate()
+		}
+		<-done
+	}
+	return len(snapshot)
 }
 
 type UpgradeRouter struct {
-	mu     sync.RWMutex
-	routes []Route
+	mu       sync.RWMutex
+	routes   []Route
+	tracker  *ConnTracker
+	onAccept func(pathname string, conn *Conn)
 }
 
 func NewUpgradeRouter() *UpgradeRouter {
 	return &UpgradeRouter{}
+}
+
+func (u *UpgradeRouter) SetTracker(t *ConnTracker) {
+	u.mu.Lock()
+	u.tracker = t
+	u.mu.Unlock()
+}
+
+func (u *UpgradeRouter) SetOnAccept(fn func(pathname string, conn *Conn)) {
+	u.mu.Lock()
+	u.onAccept = fn
+	u.mu.Unlock()
 }
 
 func (u *UpgradeRouter) Add(route Route) {
@@ -795,7 +950,20 @@ func (u *UpgradeRouter) Dispatch(w http.ResponseWriter, r *http.Request) bool {
 	}
 	conn, err := Accept(w, r, AcceptOptions{MaxPayloadBytes: maxPayload})
 	if err != nil {
+		if matched.OnAcceptFailed != nil {
+			matched.OnAcceptFailed(r)
+		}
 		return true
+	}
+	u.mu.RLock()
+	tracker := u.tracker
+	onAccept := u.onAccept
+	u.mu.RUnlock()
+	if tracker != nil {
+		tracker.Track(conn)
+	}
+	if onAccept != nil {
+		onAccept(pathname, conn)
 	}
 	if matched.OnUpgrade != nil {
 		go matched.OnUpgrade(conn, r, ticket)

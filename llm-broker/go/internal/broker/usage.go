@@ -43,14 +43,23 @@ func makePricing(inputPerMTok, outputPerMTok float64, pricingModel string) anthr
 	}
 }
 
+func makePricingWithCacheRead(inputPerMTok, outputPerMTok, cacheReadPerMTok float64, pricingModel string) anthropicPricing {
+	p := makePricing(inputPerMTok, outputPerMTok, pricingModel)
+	p.cacheReadPerMTok = cacheReadPerMTok
+	return p
+}
+
 var (
 	anthropicPricingMap = map[string]anthropicPricing{
 		"fable":       makePricing(10, 50, "fable"),
 		"mythos":      makePricing(10, 50, "mythos"),
+		"opus-5.5":    makePricingWithCacheRead(4, 20, 0.2, "opus-5.5"),
 		"opus-latest": makePricing(5, 25, "opus-latest"),
 		"opus-legacy": makePricing(15, 75, "opus-legacy"),
+		"sonnet-5.5":  makePricingWithCacheRead(2, 10, 0.1, "sonnet-5.5"),
 		"sonnet":      makePricing(3, 15, "sonnet"),
 		"sonnet-5":    makePricing(2, 10, "sonnet-5"),
+		"haiku-5.5":   makePricing(0.1, 0.5, "haiku-5.5"),
 		"haiku-4.5":   makePricing(1, 5, "haiku-4.5"),
 		"haiku-3.5":   makePricing(0.8, 4, "haiku-3.5"),
 	}
@@ -155,14 +164,20 @@ func anthropicModelPricing(modelName string) anthropicPricing {
 		return anthropicPricingMap["fable"]
 	case strings.Contains(n, "mythos"):
 		return anthropicPricingMap["mythos"]
+	case strings.Contains(n, "sonnet-5-5") || strings.Contains(n, "sonnet-5.5"):
+		return anthropicPricingMap["sonnet-5.5"]
 	case sonnet5Re.MatchString(n):
 		return anthropicPricingMap["sonnet-5"]
 	case strings.Contains(n, "sonnet"):
 		return anthropicPricingMap["sonnet"]
+	case strings.Contains(n, "haiku-5-5") || strings.Contains(n, "haiku-5.5"):
+		return anthropicPricingMap["haiku-5.5"]
 	case strings.Contains(n, "haiku-3-5") || strings.Contains(n, "haiku-3.5") || strings.Contains(n, "3-5-haiku") || strings.Contains(n, "3.5-haiku"):
 		return anthropicPricingMap["haiku-3.5"]
 	case strings.Contains(n, "haiku"):
 		return anthropicPricingMap["haiku-4.5"]
+	case strings.Contains(n, "opus-5-5") || strings.Contains(n, "opus-5.5"):
+		return anthropicPricingMap["opus-5.5"]
 	case strings.Contains(n, "opus-4-1") || strings.Contains(n, "opus-4-0"):
 		return anthropicPricingMap["opus-legacy"]
 	case strings.Contains(n, "opus"):
@@ -625,4 +640,34 @@ func (s *LedgerUsageStore) ReadFundedBudgetLedger(ctx context.Context, ref model
 		return nil, err
 	}
 	return ParseFundedBudgetLedger(stored, &ref), nil
+}
+
+type UsageNotRecordedError struct {
+	Input ModelBrokerUsageRecordInput
+	Err   error
+}
+
+func (e *UsageNotRecordedError) Error() string {
+	return "model broker usage not recorded: " + e.Err.Error()
+}
+
+func (e *UsageNotRecordedError) Unwrap() error { return e.Err }
+
+func (e *UsageNotRecordedError) LogFields() map[string]any {
+	return map[string]any{
+		"eventId":                  e.Input.EventID,
+		"requestId":                e.Input.RequestID,
+		"gatewayId":                e.Input.GatewayID,
+		"ownerUid":                 e.Input.OwnerUID,
+		"provider":                 string(e.Input.Provider),
+		"model":                    e.Input.Model,
+		"path":                     e.Input.Path,
+		"upstreamStatus":           e.Input.UpstreamStatus,
+		"createdAt":                e.Input.Now,
+		"inputTokens":              e.Input.Usage.InputTokens,
+		"outputTokens":             e.Input.Usage.OutputTokens,
+		"cacheReadInputTokens":     e.Input.Usage.CacheReadInputTokens,
+		"cacheCreationInputTokens": e.Input.Usage.CacheCreationInputTokens,
+		"cacheWriteTtl":            string(e.Input.CacheWriteTTL),
+	}
 }

@@ -25,6 +25,10 @@ var runtimeProbe string
 var runtimeProof = regexp.MustCompile("^[0-9a-f]{64}$")
 
 func compareProbes(ctx context.Context, run kube.CommandRunner, ns string, src, dst surge.SurgePod, full bool) error {
+	return compareProbesInNamespaces(ctx, run, ns, ns, src, dst, full)
+}
+
+func compareProbesInNamespaces(ctx context.Context, run kube.CommandRunner, srcNS, dstNS string, src, dst surge.SurgePod, full bool) error {
 	script := launchProbe
 	timeout := 5 * time.Second
 	if full {
@@ -36,20 +40,23 @@ func compareProbes(ctx context.Context, run kube.CommandRunner, ns string, src, 
 		err   error
 	}
 	results := make(chan measurement, 2)
-	for _, pod := range []surge.SurgePod{src, dst} {
+	for _, target := range []struct {
+		ns  string
+		pod surge.SurgePod
+	}{{srcNS, src}, {dstNS, dst}} {
 		go func() {
 			attempt, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
-			args := []string{"-n", ns, "exec", "pod/" + pod.Name, "-c", "gateway", "--"}
+			args := []string{"-n", target.ns, "exec", "pod/" + target.pod.Name, "-c", "gateway", "--"}
 			if full {
 				args = append(args, "nice", "-n", "15")
 			}
-			out, _, err := run.Run(attempt, "kubectl", append(args, "/usr/local/bin/node", "-e", script, pod.UID)...)
+			out, _, err := run.Run(attempt, "kubectl", append(args, "/usr/local/bin/node", "-e", script, target.pod.UID)...)
 			results <- measurement{strings.TrimSpace(out), err}
 		}()
 	}
 	a, b := <-results, <-results
-	if a.err != nil || b.err != nil || !runtimeProof.MatchString(a.value) {
+	if a.err != nil || b.err != nil || !runtimeProof.MatchString(a.value) || !runtimeProof.MatchString(b.value) {
 		return errors.New("shared OpenClaw runtime or launch comparison unavailable")
 	}
 	if ctx.Err() != nil {
@@ -63,15 +70,11 @@ func compareProbes(ctx context.Context, run kube.CommandRunner, ns string, src, 
 func (a *registryAuthority) compareGatewayImages(ctx context.Context, src, dst surge.SurgePod) error {
 	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
-	cfg := a.cfg
-	host := cfg.Location + "-docker.pkg.dev"
-	name := cfg.ProjectID + "/" + cfg.Repository + "/octogee-gateway"
-	prefix := host + "/" + name + "@"
-	left, ok := strings.CutPrefix(surge.ImmutableImage(src.ObservedGatewayImage), prefix)
+	sourceName, left, ok := a.projectGatewayImage(src)
 	if !ok {
 		return errors.New("unexpected source image repository")
 	}
-	right, ok := strings.CutPrefix(surge.ImmutableImage(dst.ObservedGatewayImage), prefix)
+	targetName, right, ok := a.projectGatewayImage(dst)
 	if !ok {
 		return errors.New("unexpected target image repository")
 	}
@@ -79,15 +82,33 @@ func (a *registryAuthority) compareGatewayImages(ctx context.Context, src, dst s
 	if err != nil {
 		return err
 	}
-	read := func(ctx context.Context, kind, digest string, limit int64) ([]byte, error) {
-		if kind != "blobs" && kind != "manifests" || !digestPattern.MatchString(digest) || limit < 1 || limit > 48<<20 {
-			return nil, errors.New("unsupported runtime descriptor")
+	read := func(name string) migration.ReadArtifact {
+		return func(ctx context.Context, kind, digest string, limit int64) ([]byte, error) {
+			if kind != "blobs" && kind != "manifests" || !digestPattern.MatchString(digest) || limit < 1 || limit > 48<<20 {
+				return nil, errors.New("unsupported runtime descriptor")
+			}
+			req, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			return a.readLimited(req, "https://"+a.host()+"/v2/"+name+"/"+kind+"/"+digest, token, digest, limit)
 		}
-		req, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		return a.readLimited(req, "https://"+host+"/v2/"+name+"/"+kind+"/"+digest, token, digest, limit)
 	}
-	return migration.CompareRuntime(ctx, read, left, right)
+	return migration.CompareRuntime(ctx, read(sourceName), read(targetName), left, right)
+}
+
+func (a *registryAuthority) host() string { return a.cfg.Location + "-docker.pkg.dev" }
+
+// projectGatewayImage accepts any repository of the configured project, because
+// a release can move the gateway image to another repository between two pods.
+func (a *registryAuthority) projectGatewayImage(pod surge.SurgePod) (name, digest string, ok bool) {
+	path, ok := strings.CutPrefix(surge.ImmutableImage(pod.ObservedGatewayImage), a.host()+"/"+a.cfg.ProjectID+"/")
+	if !ok {
+		return "", "", false
+	}
+	repository, digest, ok := strings.Cut(path, "/octogee-gateway@")
+	if !ok || !registryPart.MatchString(repository) || !digestPattern.MatchString(digest) {
+		return "", "", false
+	}
+	return a.cfg.ProjectID + "/" + repository + "/octogee-gateway", digest, true
 }
 func nestedMap(m map[string]any, key string) map[string]any {
 	v, _ := m[key].(map[string]any)
@@ -103,7 +124,7 @@ func (d *deploymentReconciler) pairedReceipt(ctx context.Context, s migration.Mo
 		if err != nil {
 			return err
 		}
-		if source == nil || source.Revision != s.Source.Revision || source.DesiredStatus != "draining" || source.LatestRelease != s.Request.FromRelease {
+		if source == nil || !migration.SameGateway(*source, s.Source) || source.DesiredStatus != "draining" || source.LatestRelease != s.Request.FromRelease {
 			return denied
 		}
 		target, err := tx.Gateways.GetRoot(ctx, s.Request.To)
@@ -114,7 +135,7 @@ func (d *deploymentReconciler) pairedReceipt(ctx context.Context, s migration.Mo
 		if err != nil {
 			return err
 		}
-		if target == nil || target.Revision != s.Target.Revision || !adminapi.ReadyForPlacement(target, rt, d.now().UnixMilli()) {
+		if target == nil || !migration.SameGateway(*target, s.Target) || !adminapi.ReadyForPlacement(target, rt, d.now().UnixMilli()) {
 			return denied
 		}
 		scaler, err := tx.ControllerState.GetSharedPoolScaler(ctx)
@@ -163,20 +184,95 @@ func (d *deploymentReconciler) pairedReceipt(ctx context.Context, s migration.Mo
 		return nil
 	})
 }
+
+const maxSharedPairCacheEntries = 256
+
+type sharedPairCacheEntry struct {
+	err error
+}
+
+func sharedPairCacheKey(src, dst surge.SurgePod) string {
+	if surge.ImmutableImage(src.ObservedGatewayImage) == "" || surge.ImmutableImage(dst.ObservedGatewayImage) == "" {
+		return ""
+	}
+	return src.ObservedGatewayImage + "\x00" + dst.ObservedGatewayImage
+}
+
+func (d *deploymentReconciler) cachedSharedPair(key string) (error, bool) {
+	if key == "" {
+		return nil, false
+	}
+	d.sharedPairMu.Lock()
+	defer d.sharedPairMu.Unlock()
+	entry, ok := d.sharedPairCache[key]
+	if !ok {
+		return nil, false
+	}
+	return entry.err, true
+}
+
+func (d *deploymentReconciler) storeSharedPair(key string, err error) {
+	if key == "" {
+		return
+	}
+	var cached error
+	switch {
+	case err == nil:
+		cached = nil
+	case errors.Is(err, migration.ErrRuntimeDifferent):
+		cached = migration.ErrRuntimeDifferent
+	case errors.Is(err, migration.ErrRuntimeBudget):
+		cached = migration.ErrRuntimeBudget
+	default:
+		return
+	}
+	d.sharedPairMu.Lock()
+	defer d.sharedPairMu.Unlock()
+	if d.sharedPairCache == nil {
+		d.sharedPairCache = make(map[string]sharedPairCacheEntry)
+	}
+	if _, exists := d.sharedPairCache[key]; !exists {
+		if len(d.sharedPairOrder) >= maxSharedPairCacheEntries {
+			evict := d.sharedPairOrder[0]
+			d.sharedPairOrder = d.sharedPairOrder[1:]
+			delete(d.sharedPairCache, evict)
+		}
+		d.sharedPairOrder = append(d.sharedPairOrder, key)
+	}
+	d.sharedPairCache[key] = sharedPairCacheEntry{err: cached}
+}
+
 func (d *deploymentReconciler) measureSharedPair(ctx context.Context, s migration.MoveState, src, dst surge.SurgePod) error {
 	if d.registry == nil {
 		return errors.New("gateway registry unavailable")
 	}
-	runner := &kube.ExecCommandRunner{}
-	err := d.registry.compareGatewayImages(ctx, src, dst)
+	key := sharedPairCacheKey(src, dst)
+	if cached, ok := d.cachedSharedPair(key); ok {
+		return cached
+	}
+	runner := d.probeRunner
+	if runner == nil {
+		runner = &kube.ExecCommandRunner{}
+	}
+	srcNS, err := d.resolveGatewayNamespaceForMove(ctx, s.Request.From)
+	if err != nil {
+		return err
+	}
+	dstNS, err := d.resolveGatewayNamespaceForMove(ctx, s.Request.To)
+	if err != nil {
+		return err
+	}
+	err = d.registry.compareGatewayImages(ctx, src, dst)
 	if errors.Is(err, migration.ErrRuntimeBudget) {
 		if err = d.pairedReceipt(ctx, s); err != nil {
 			if errors.Is(err, errUnpaired) {
+				d.storeSharedPair(key, migration.ErrRuntimeBudget)
 				return migration.ErrRuntimeBudget
 			}
 			return err
 		}
-		if err = compareProbes(ctx, runner, d.namespace, src, dst, true); err != nil {
+		if err = compareProbesInNamespaces(ctx, runner, srcNS, dstNS, src, dst, true); err != nil {
+			d.storeSharedPair(key, err)
 			return err
 		}
 		if err = d.pairedReceipt(ctx, s); err != nil {
@@ -184,14 +280,19 @@ func (d *deploymentReconciler) measureSharedPair(ctx context.Context, s migratio
 		}
 	}
 	if err != nil {
+		d.storeSharedPair(key, err)
 		return err
 	}
-	if err = compareProbes(ctx, runner, d.namespace, src, dst, false); err != nil {
+	if err = compareProbesInNamespaces(ctx, runner, srcNS, dstNS, src, dst, false); err != nil {
+		d.storeSharedPair(key, err)
 		return err
 	}
 	if _, err = d.freshPods(ctx, s.Request.From, []surge.SurgePod{src}); err != nil {
 		return err
 	}
-	_, err = d.freshPods(ctx, s.Request.To, []surge.SurgePod{dst})
-	return err
+	if _, err = d.freshPods(ctx, s.Request.To, []surge.SurgePod{dst}); err != nil {
+		return err
+	}
+	d.storeSharedPair(key, nil)
+	return nil
 }

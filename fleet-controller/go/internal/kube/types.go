@@ -3,6 +3,8 @@ package kube
 import (
 	"fmt"
 	"net/http"
+
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/jstext"
 )
 
 type OwnerReference struct {
@@ -17,6 +19,7 @@ type ObjectMeta struct {
 	Name              string            `json:"name"`
 	Namespace         string            `json:"namespace,omitempty"`
 	ResourceVersion   string            `json:"resourceVersion,omitempty"`
+	Generation        int64             `json:"generation,omitempty"`
 	UID               string            `json:"uid,omitempty"`
 	CreationTimestamp string            `json:"creationTimestamp,omitempty"`
 	DeletionTimestamp string            `json:"deletionTimestamp,omitempty"`
@@ -60,11 +63,7 @@ func (e *APIError) Error() string {
 	if e.Reason != "" {
 		reasonSuffix = " " + e.Reason
 	}
-	snippet := e.Body
-	if len(snippet) > 300 {
-		snippet = snippet[:300]
-	}
-	return fmt.Sprintf("Kubernetes API %s failed (HTTP %d%s): %s", e.Path, e.StatusCode, reasonSuffix, snippet)
+	return fmt.Sprintf("Kubernetes API %s failed (HTTP %d%s): %s", e.Path, e.StatusCode, reasonSuffix, jstext.Truncate(e.Body, 300))
 }
 
 type HTTPRequest struct {

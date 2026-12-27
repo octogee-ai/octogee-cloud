@@ -7,20 +7,33 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
-var validModelRefRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}/[A-Za-z0-9._:@-]{1,128}$`)
+const maxModelRefLength = 128
+
+// Apply Fleet's skew bound to both ends. A fast guest can otherwise
+// timestamp a pre-suspend challenge after the VM start time.
+const maxChannelClockSkewMs = 15_000
+
+var validModelRefRe = regexp.MustCompile(`(?i)^[a-z0-9][a-z0-9._:-]*(/[a-z0-9][a-z0-9._:-]*){1,2}$`)
 var reasoningEffortRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 var channelSessionRouteRe = regexp.MustCompile(`^agent:([^:]+):mattermost:(group|channel):([a-z0-9]{26})$`)
 
+func isValidModelRef(ref string) bool {
+	return len(ref) <= maxModelRefLength && validModelRefRe.MatchString(ref)
+}
+
 type ChannelReadinessScope struct {
+	legacyLogin   bool
 	VMStartedAt   int64  `json:"vmStartedAt,omitempty"`
 	GatewayID     string `json:"gatewayId"`
 	ChannelID     string `json:"channelId"`
@@ -53,7 +66,9 @@ type ChannelAgentReadinessConfig struct {
 	TokenPath      string
 }
 
-func unixMillis(value any) int64 {
+// Keep numeric timestamps untruncated through the upper-bound check. An
+// out-of-range activity timestamp must not look like a missing optional field.
+func wholeMillis(value any) float64 {
 	var n float64
 	switch t := value.(type) {
 	case json.Number:
@@ -65,11 +80,12 @@ func unixMillis(value any) int64 {
 	case int:
 		n = float64(t)
 	}
-	if n <= 0 || n > 9007199254740991 || n != float64(int64(n)) {
+	if n <= 0 || n != math.Trunc(n) {
 		return 0
 	}
-	return int64(n)
+	return n
 }
+
 func ChannelAgentReady(scope ChannelReadinessScope, snap ReadinessSnapshot) bool {
 	return channelAgentReadyAt(scope, snap, time.Now().UnixMilli())
 }
@@ -158,30 +174,46 @@ func channelAgentReadyAt(scope ChannelReadinessScope, snap ReadinessSnapshot, no
 		return false
 	}
 	channelsMap, _ := toMap(snap.Channels)
+	// During a connector reload OpenClaw can return recorded account state.
+	if channelsMap["partial"] == true {
+		return false
+	}
 	chanAccounts, _ := toMap(channelsMap["channelAccounts"])
 	accounts, ok := chanAccounts["mattermost"].([]any)
 	if !ok {
 		return false
 	}
+	var account map[string]any
 	for _, item := range accounts {
-		acc, ok := toMap(item)
-		if !ok {
-			continue
-		}
-		if acc["ingressUnavailable"] == true {
-			continue
-		}
-		if scope.VMStartedAt > 0 && now-scope.VMStartedAt < 45000 && unixMillis(acc["lastConnectedAt"]) < scope.VMStartedAt {
-			continue
-		}
-		running, _ := acc["running"].(bool)
-		connected, _ := acc["connected"].(bool)
-		lifecycle, hasLC := acc["lifecycle"]
-		if acc["accountId"] == accountID && running && connected && (!hasLC || lifecycle == "ready") {
-			return true
+		if row, ok := toMap(item); ok && row["accountId"] == accountID {
+			if account != nil {
+				return false
+			}
+			account = row
 		}
 	}
-	return false
+	if account["ingressUnavailable"] == true || account["running"] != true || account["connected"] != true {
+		return false
+	}
+	lifecycle, hasLC := account["lifecycle"]
+	if scope.VMStartedAt == 0 {
+		return !hasLC || lifecycle == "ready"
+	}
+	if lifecycle != "ready" || account["lastError"] != nil && account["lastError"] != "" {
+		return false
+	}
+	// During a short suspension an authenticated socket can survive. The
+	// Mattermost plugin records the send time of a challenge only after
+	// its matching reply. A buffered pre-suspend reply cannot prove liveness.
+	login := wholeMillis(account["lastConnectedAt"])
+	// Only the authorization broker can identify an older guest. New
+	// guests also omit activity until their first acknowledged ping.
+	activity, present := account["lastTransportActivityAt"]
+	if scope.legacyLogin && !present {
+		return login >= float64(scope.VMStartedAt) && login <= float64(now+maxChannelClockSkewMs)
+	}
+	proof := max(login, wholeMillis(activity))
+	return login > 0 && proof-maxChannelClockSkewMs > float64(scope.VMStartedAt) && proof <= float64(now+maxChannelClockSkewMs)
 }
 
 func selectedProviders(scope ChannelReadinessScope, snap ReadinessSnapshot, model, fallbacks any) []string {
@@ -278,8 +310,8 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 				return ChannelReadinessAuthOutcome{}, errors.New("channel readiness authorization broker returned malformed metadata")
 			}
 			start, provided := raw["vmStartedAt"]
-			startedAt := unixMillis(start)
-			if provided && startedAt == 0 {
+			startedAt := wholeMillis(start)
+			if provided && (startedAt == 0 || startedAt > 9007199254740991) {
 				return ChannelReadinessAuthOutcome{}, errors.New("invalid VM start time")
 			}
 			wsID, _ := raw["workspaceId"].(string)
@@ -302,7 +334,8 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 			return ChannelReadinessAuthOutcome{
 				Kind: "authorized",
 				Authorization: &ChannelReadinessScope{
-					VMStartedAt:   startedAt,
+					VMStartedAt:   int64(startedAt),
+					legacyLogin:   provided && raw["legacyCoachLogin"] == true,
 					GatewayID:     gatewayID,
 					ChannelID:     channelID,
 					WorkspaceID:   wsID,
@@ -343,7 +376,7 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 			if err != nil {
 				return false, err
 			}
-			chanRes, err := call("channels.status", map[string]any{})
+			chanRes, err := call("channels.status", map[string]any{"channel": "mattermost"})
 			if err != nil {
 				return false, err
 			}
@@ -396,13 +429,9 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 		}
 		ready, err := readReady(r.Context(), *outcome.Authorization)
 		if err != nil {
-			reason := "gateway-unavailable"
-			if strings.Contains(err.Error(), "timed out") {
-				reason = "gateway-timeout"
-			}
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 				"error":  "Agent readiness unavailable",
-				"reason": reason,
+				"reason": readinessFailureReason(err),
 			})
 			return
 		}
@@ -413,6 +442,20 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 			"ready":         ready,
 		})
 	})
+}
+
+var readinessRepairRe = regexp.MustCompile(`(?i)doctor --fix|publication was superseded|Sessions remain unavailable|agent database`)
+var readinessStartingRe = regexp.MustCompile(`(?i)ECONNREFUSED|ECONNRESET|timed out|timeout|not initialized|starting`)
+
+func readinessFailureReason(err error) string {
+	message := err.Error()
+	if readinessRepairRe.MatchString(message) {
+		return "agent-repair-required"
+	}
+	if readinessStartingRe.MatchString(message) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, context.DeadlineExceeded) {
+		return "agent-starting"
+	}
+	return "unavailable"
 }
 
 type ChannelRunAccess struct {
@@ -645,6 +688,7 @@ type ChatModelConfig struct {
 	Getenv             func(string) string
 	HTTPClient         *http.Client
 	TokenPath          string
+	Log                func(msg string, meta map[string]any)
 }
 
 func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
@@ -705,7 +749,7 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 				}
 				ref, rok := lm["ref"].(string)
 				label, lok := lm["label"].(string)
-				if !rok || !validModelRefRe.MatchString(ref) || !lok || label == "" {
+				if !rok || !isValidModelRef(ref) || !lok || label == "" {
 					return nil, errors.New("Conversation model allowance unavailable")
 				}
 				access.LockedRef = ref
@@ -810,7 +854,7 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 			if rawM, has := body["model"]; has {
 				if rawM != nil {
 					s, ok := rawM.(string)
-					if !ok || !validModelRefRe.MatchString(s) {
+					if !ok || !isValidModelRef(s) {
 						writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Select valid model, speed, or reasoning settings."})
 						return
 					}
@@ -844,9 +888,21 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 			}
 		}
 
+		logUnavailable := func(stage string, err error) {
+			if cfg.Log == nil {
+				return
+			}
+			meta := map[string]any{"gatewayId": gwID, "method": r.Method, "stage": stage}
+			if err != nil {
+				meta["error"] = err.Error()
+			}
+			cfg.Log("Chat model request failed", meta)
+		}
+
 		uid := uidFromRequest(r)
 		access, err := lookup(r.Context(), gwID, uid, channelID, threadRoot)
 		if err != nil {
+			logUnavailable("conversation-access", err)
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 			return
 		}
@@ -866,6 +922,7 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 		if invoke == nil {
 			rpc, err := open(r.Context(), gwID)
 			if err != nil {
+				logUnavailable("open-rpc", err)
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 				return
 			}
@@ -899,11 +956,13 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 					writeJSON(w, http.StatusConflict, map[string]string{"error": "The agent could not use those settings in this conversation."})
 					return
 				}
+				logUnavailable("sessions.patch", err)
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not confirm the change. Reopen the dial to check the current settings."})
 				return
 			}
 			_, st, err := describeSession(invoke, r.Context(), access.SessionKey, access.AgentID)
 			if err != nil {
+				logUnavailable("sessions.describe", err)
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not confirm the change. Reopen the dial to check the current settings."})
 				return
 			}
@@ -914,6 +973,7 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 		if access.HasLocked {
 			hasSess, st, err := describeSession(invoke, r.Context(), access.SessionKey, access.AgentID)
 			if err != nil {
+				logUnavailable("locked-describe", err)
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 				return
 			}
@@ -923,11 +983,16 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 					"agentId": access.AgentID,
 					"model":   access.LockedRef,
 				}); err != nil {
+					logUnavailable("locked-patch", err)
 					writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 					return
 				}
 				_, st, err = describeSession(invoke, r.Context(), access.SessionKey, access.AgentID)
 				if err != nil || st["model"] != access.LockedRef {
+					if err == nil {
+						err = errors.New("Free session model update was not applied")
+					}
+					logUnavailable("locked-confirm", err)
 					writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 					return
 				}
@@ -963,6 +1028,11 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 		}
 		<-done
 		if catErr != nil || err != nil {
+			if catErr != nil {
+				logUnavailable("models.list", catErr)
+			} else {
+				logUnavailable("sessions.describe", err)
+			}
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 			return
 		}
@@ -977,7 +1047,7 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 			prov, _ := choice["provider"].(string)
 			id, _ := choice["id"].(string)
 			ref := prov + "/" + id
-			if !validModelRefRe.MatchString(ref) {
+			if !isValidModelRef(ref) {
 				continue
 			}
 			disabled := choice["available"] == false || choice["manualSelectionAllowed"] == false

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
-	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
@@ -166,18 +165,7 @@ func testDeletionWithQueuedMove(t *testing.T, db *platformstate.Store) {
 				target := "gw-" + slug
 				check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": target, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug, "sizingTier": "s", "sizingProfile": "small", "builderAccess": map[string]any{"controlUiEnabled": true}, "allocation": map[string]any{"leaseId": "lease", "generation": 1, "claimedByUid": uid}}))
 				check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": 1, "sourceGatewayId": from, "sourceAssignmentEpoch": 0, "targetGatewayId": target, "status": "provisioning"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
-				check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-				deps := adminapi.ServerDeps{Store: db, Now: time.Now}
-				for range 2 {
-					users, err := db.Users.ListPendingPlacement(ctx)
-					check(err)
-					for i := range users {
-						if users[i].UID == uid {
-							check(deps.ReconcileActivation(ctx, &users[i]))
-						}
-					}
-				}
-				id = "builder-activate-" + target + "-g1"
+				id = testQueueActivation(t, db, uid, slug, from, target, 1)
 			case "rebuild":
 				id = "rebuild-" + slug
 				check(db.Journal.CreateOperation(ctx, map[string]any{"id": id, "kind": "migrate-user", "status": "pending", "origin": "operator", "createdBy": "fixture", "createdAt": time.Now().UnixMilli(), "steps": []any{}, "gatewayId": "gw-" + slug, "inputUid": uid, "input": map[string]any{"source": "operator-durable-rebuild", "durableRebuild": true, "uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": "gw-" + slug, "expectedSourceEpoch": 0, "sourcePodUid": "src", "targetInstanceId": "1"}}))

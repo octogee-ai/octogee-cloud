@@ -1,25 +1,16 @@
 package connections
 
 import (
-	"bytes"
 	"context"
-	_ "embed"
-	"encoding/json"
 	"errors"
 	"net/http"
-	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/brokers"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/connectors"
 )
-
-// Only the existing provider SDKs run in the short-lived helper. No server
-// environment, user input in arguments, or provider errors reach the caller.
-//
-//go:embed provider.mjs
-var providerSDK string
 
 type identityRequest struct {
 	Action string            `json:"action"`
@@ -33,22 +24,30 @@ type providerIdentity struct {
 	Probe any    `json:"probe,omitempty"`
 }
 
-func sdkIdentity(ctx context.Context, input identityRequest) (providerIdentity, error) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	var identity providerIdentity
-	data, err := json.Marshal(input)
-	if err != nil {
-		return identity, err
+func (d Deps) defaultIdentity(ctx context.Context, input identityRequest) (providerIdentity, error) {
+	client := connectors.ProviderClient{
+		HTTPClient: d.Client,
+		Now:        d.Now,
+		ObsidianRunner: func(rctx context.Context, args []string, authToken string, timeout time.Duration) (connectors.ObsidianCommandResult, error) {
+			res, err := brokers.RunObsidianHeadlessCLI(rctx, args, authToken, timeout)
+			return connectors.ObsidianCommandResult{Stdout: res.Stdout, Stderr: res.Stderr}, err
+		},
 	}
-	cmd := exec.CommandContext(ctx, "/usr/local/bin/node", "--input-type=module", "-e", providerSDK)
-	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "NODE_ENV=production"}
-	cmd.Stdin = bytes.NewReader(data)
-	out, err := cmd.Output()
-	if err != nil || len(out) > 1<<20 || json.Unmarshal(out, &identity) != nil || (input.Action != "revoke" && identity.Label == "") {
+	res, err := client.Execute(ctx, connectors.ProviderRequest{
+		Action: input.Action,
+		ID:     input.ID,
+		Token:  input.Token,
+		Fields: input.Fields,
+		Scopes: input.Scopes,
+	})
+	if err != nil {
 		return providerIdentity{}, errors.New("provider request failed")
 	}
-	return identity, nil
+	out := providerIdentity{Label: res.AccountLabel}
+	if res.Probe != nil {
+		out.Probe = res.Probe
+	}
+	return out, nil
 }
 
 var providerFields = map[string][][2]string{
@@ -70,15 +69,24 @@ type grant struct {
 var errSwitched = errors.New("Google account changed")
 var errInactive = errors.New("account inactive")
 
-func (d Deps) encodeGrant(ctx context.Context, id string, g grant, fields map[string]string) (platformstate.UserSecret, error) {
+func (d Deps) encodeGrant(ctx context.Context, uid, id string, g grant, fields map[string]string) (platformstate.UserSecret, error) {
 	s := platformstate.UserSecret{SecretID: id, Kind: "connector", Detail: map[string]any{"provider": id, "updatedAt": d.Now().UnixMilli()}}
 	if d.Encryptor == nil {
 		return s, errors.New("connector storage unavailable")
 	}
+	aadWrite := connectors.ConnectorTokenAADWriteEnabled(d.Getenv)
 	if len(fields) > 0 {
 		encrypted := map[string]string{}
 		for k, v := range fields {
-			x, err := d.Encryptor.Encrypt(ctx, v, "")
+			aad, err := connectors.ConnectorFieldAAD(uid, id, k)
+			if err != nil {
+				return s, err
+			}
+			writeCtx := ""
+			if aadWrite {
+				writeCtx = aad
+			}
+			x, err := d.Encryptor.Encrypt(ctx, v, writeCtx)
 			if err != nil {
 				return s, err
 			}
@@ -90,13 +98,29 @@ func (d Deps) encodeGrant(ctx context.Context, id string, g grant, fields map[st
 	if g.Access == "" {
 		return s, errors.New("missing grant")
 	}
-	access, err := d.Encryptor.Encrypt(ctx, g.Access, "")
+	accessAAD, err := connectors.ConnectorAccessTokenAAD(uid, id)
+	if err != nil {
+		return s, err
+	}
+	writeAccessCtx := ""
+	if aadWrite {
+		writeAccessCtx = accessAAD
+	}
+	access, err := d.Encryptor.Encrypt(ctx, g.Access, writeAccessCtx)
 	if err != nil {
 		return s, err
 	}
 	s.EncryptedAccessToken = &access
 	if g.Refresh != "" {
-		refresh, err := d.Encryptor.Encrypt(ctx, g.Refresh, "")
+		refreshAAD, err := connectors.ConnectorRefreshTokenAAD(uid, id)
+		if err != nil {
+			return s, err
+		}
+		writeRefreshCtx := ""
+		if aadWrite {
+			writeRefreshCtx = refreshAAD
+		}
+		refresh, err := d.Encryptor.Encrypt(ctx, g.Refresh, writeRefreshCtx)
 		if err != nil {
 			return s, err
 		}
@@ -125,7 +149,7 @@ func grantLedger(scopes []string, now int64) []map[string]any {
 	return entries
 }
 func (d Deps) persist(ctx context.Context, uid, id, method, label string, g grant, fields map[string]string, scopes []string, device string) error {
-	secret, err := d.encodeGrant(ctx, id, g, fields)
+	secret, err := d.encodeGrant(ctx, uid, id, g, fields)
 	if err != nil {
 		return err
 	}
@@ -250,7 +274,11 @@ func (d Deps) readFields(ctx context.Context, uid, id string) (map[string]string
 		if str(v) == "" {
 			continue
 		}
-		plain, err := d.Encryptor.Decrypt(ctx, str(v), "")
+		aad, err := connectors.ConnectorFieldAAD(uid, id, k)
+		if err != nil {
+			return nil, err
+		}
+		plain, err := connectors.DecryptConnectorSecret(ctx, d.Encryptor, str(v), aad)
 		if err != nil {
 			return nil, err
 		}
@@ -287,6 +315,9 @@ func (d Deps) disconnect(w http.ResponseWriter, r *http.Request, u *platformstat
 	if err != nil {
 		problem(w, 503, "Cannot disconnect")
 		return
+	}
+	if d.ProductEvents != nil {
+		_ = d.ProductEvents(ctx, "connector.disconnected", map[string]any{"uid": u.UID, "connectorId": id})
 	}
 	jsonReply(w, 200, map[string]any{"ok": true})
 }

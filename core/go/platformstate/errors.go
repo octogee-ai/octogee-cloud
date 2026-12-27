@@ -158,6 +158,7 @@ const (
 	sqlStateDeadlockDetected     = "40P01"
 	sqlStateUniqueViolation      = "23505"
 	sqlStateForeignKeyViolation  = "23503"
+	sqlStateLockNotAvailable     = "55P03"
 )
 
 var tableAggregates = map[string]string{
@@ -168,6 +169,7 @@ var tableAggregates = map[string]string{
 	"gateway_releases":                     "gateway-release",
 	"gateway_assignments":                  "gateway-assignment",
 	"gateway_vm_runtime":                   "gateway-vm-runtime",
+	"gateway_sleep_state":                  "sleep-state",
 	"fleet_registry":                       "fleet-registry",
 	"shared_pool_scaler_state":             "shared-pool-scaler",
 	"platform_release_record":              "platform-release",
@@ -233,6 +235,14 @@ func SQLState(err error) string {
 func IsContention(err error) bool {
 	code := SQLState(err)
 	return code == sqlStateSerializationFailure || code == sqlStateDeadlockDetected
+}
+
+// IsBusy reports that a write lost to other writers and changed nothing, so the
+// caller can repeat it. Unlike IsContention it includes a lock timeout, which
+// transactions do not retry because they already waited for it.
+func IsBusy(err error) bool {
+	var exhausted *ContentionExhaustedError
+	return IsContention(err) || SQLState(err) == sqlStateLockNotAvailable || errors.As(err, &exhausted)
 }
 
 func IsConnectionLoss(err error) bool {

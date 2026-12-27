@@ -184,3 +184,58 @@ func TestInspectInactiveScratchVolumes(t *testing.T) {
 		}
 	}
 }
+
+func TestPrepareScratchVolumesCachesPermissionReadiness(t *testing.T) {
+	d := newFakeDocker()
+	createHelperCalls := 0
+	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
+		if method == http.MethodPost && reqPath == "/volumes/create" {
+			m := body.(map[string]any)
+			name := m["Name"].(string)
+			d.mu.Lock()
+			d.volumes[name] = map[string]any{
+				"Name":       name,
+				"Driver":     m["Driver"],
+				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
+				"Labels":     m["Labels"],
+				"Options":    map[string]any{},
+			}
+			d.mu.Unlock()
+			return &DockerResponse{Status: 201, Body: d.volumes[name]}, true, nil
+		}
+		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
+			createHelperCalls++
+		}
+		return nil, false, nil
+	}
+	cache := &ScratchPermissionCache{}
+	input := PrepareScratchInput{
+		Engine:     d,
+		Image:      "sha256:agent",
+		VMID:       "4242",
+		StateRoot:  "/srv/octogee",
+		Names:      []string{"builder-cache"},
+		ReadyCache: cache,
+	}
+	if err := PrepareScratchVolumes(context.Background(), input); err != nil {
+		t.Fatalf("first PrepareScratchVolumes: %v", err)
+	}
+	if createHelperCalls != 1 {
+		t.Fatalf("expected 1 permission helper run, got %d", createHelperCalls)
+	}
+	if err := PrepareScratchVolumes(context.Background(), input); err != nil {
+		t.Fatalf("second PrepareScratchVolumes: %v", err)
+	}
+	if createHelperCalls != 1 {
+		t.Fatalf("expected cached scratch permissions to skip helper on second tick, got %d", createHelperCalls)
+	}
+
+	fullName, _ := ScratchVolumeName("4242", "builder-cache")
+	delete(d.volumes, fullName)
+	if err := PrepareScratchVolumes(context.Background(), input); err != nil {
+		t.Fatalf("third PrepareScratchVolumes after volume recreation: %v", err)
+	}
+	if createHelperCalls != 2 {
+		t.Fatalf("expected recreated volume to re-run permission helper, got %d", createHelperCalls)
+	}
+}

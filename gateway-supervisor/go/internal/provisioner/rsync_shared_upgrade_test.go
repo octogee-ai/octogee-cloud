@@ -93,11 +93,7 @@ func TestNativeRsyncSharedUpgrade(t *testing.T) {
 		return m
 	}
 	from, to := pod(src, sourcePod), pod(t.TempDir(), receiverPod)
-	defer func() {
-		if to.receiving != nil {
-			to.receiving.close()
-		}
-	}()
+	defer to.closeAllReceiving()
 	const prepare, finish, push = "prepare-rsync-import", "finish-rsync-import", "push-rsync-state"
 	body := func(op string) map[string]any {
 		b := map[string]any{"migrationId": migration, "slug": "alice", "mode": "final", "configTransferMode": ActivationManifestTransfer, "rpcPhase": op}

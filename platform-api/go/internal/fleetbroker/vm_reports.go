@@ -13,47 +13,115 @@ var (
 	generationRe   = regexp.MustCompile(`^[1-9][0-9]*$`)
 )
 
-func vmImageSample(raw any) ([]any, bool) {
-	rows, _ := asObject(raw)["containers"].([]any)
+func vmContainerImageRow(row map[string]any, allowName func(string) bool) (map[string]any, string, bool) {
+	name, _ := row["name"].(string)
+	running, ok := row["running"].(bool)
+	ref, valid := row["imageReference"].(string)
+	digests, array := row["digests"].([]any)
+	if !allowName(name) || !ok || !valid || len(ref) > 1024 || !array || len(digests) > 16 {
+		return nil, "", false
+	}
+	if ref == "" && (running || len(digests) != 0) || ref != "" && !imageReference.MatchString(ref) {
+		return nil, "", false
+	}
+	for _, item := range digests {
+		digest, _ := item.(string)
+		if len(digest) > 1024 || !imageDigest.MatchString(digest) {
+			return nil, "", false
+		}
+	}
+	return map[string]any{"name": name, "imageReference": ref, "digests": digests, "running": running}, name, true
+}
+
+func vmImageSample(raw any) ([]any, map[string]any, bool) {
+	obj := asObject(raw)
+	rows, _ := obj["containers"].([]any)
 	if len(rows) != 2 {
-		return nil, false
+		return nil, nil, false
 	}
 	seen := map[string]bool{}
 	out := make([]any, 0, 2)
-	for _, raw := range rows {
-		row := asObject(raw)
-		name, _ := row["name"].(string)
-		running, ok := row["running"].(bool)
-		ref, valid := row["imageReference"].(string)
-		digests, array := row["digests"].([]any)
-		if name != "gateway" && name != "gateway-edge" || seen[name] || !ok || !valid || len(ref) > 1024 || !array || len(digests) > 16 {
-			return nil, false
+	for _, item := range rows {
+		entry, name, ok := vmContainerImageRow(asObject(item), func(n string) bool {
+			return (n == "gateway" || n == "gateway-edge") && !seen[n]
+		})
+		if !ok {
+			return nil, nil, false
 		}
-		if ref == "" && (running || len(digests) != 0) || ref != "" && !imageReference.MatchString(ref) {
-			return nil, false
-		}
-		for _, item := range digests {
-			digest, _ := item.(string)
-			if len(digest) > 1024 || !imageDigest.MatchString(digest) {
-				return nil, false
-			}
-		}
-		out = append(out, map[string]any{"name": name, "imageReference": ref, "digests": digests, "running": running})
+		out = append(out, entry)
 		seen[name] = true
 	}
-	return out, true
+	var agent map[string]any
+	if rawAgent, exists := obj["agent"]; exists && rawAgent != nil {
+		entry, _, ok := vmContainerImageRow(asObject(rawAgent), func(n string) bool { return n == "agent" })
+		if !ok {
+			return nil, nil, false
+		}
+		agent = entry
+	}
+	return out, agent, true
+}
+
+const (
+	vmImagesRefreshIntervalMs       = 90_000
+	vmBootRecoveryRefreshIntervalMs = 600_000
+	vmBootRecoveryFreeBytesDelta    = 256 << 20
+	vmBootRecoveryMinFreeBytes      = 2 << 30
+)
+
+func vmImagesUnchanged(existing map[string]any, instance string, containers []any) bool {
+	return existing != nil && existing["instanceId"] == instance && sameRecoveryValue(existing["containers"], containers)
+}
+
+func vmBootRecoveryUnchanged(existing map[string]any, instance string, point any, retained, free int64, ready bool, version string) bool {
+	if existing == nil || existing["instanceId"] != instance {
+		return false
+	}
+	oldFree, ok := integer(existing["freeBytes"])
+	if !ok {
+		return false
+	}
+	diff := free - oldFree
+	if diff < 0 {
+		diff = -diff
+	}
+	return sameRecoveryValue(existing["currentPointId"], point) &&
+		sameInt(existing["retainedPoints"], retained) &&
+		existing["ready"] == ready &&
+		existing["bundleVersion"] == version &&
+		(oldFree < vmBootRecoveryMinFreeBytes) == (free < vmBootRecoveryMinFreeBytes) &&
+		diff < vmBootRecoveryFreeBytesDelta
 }
 
 func vmReports(body map[string]any, rt *platformstate.FleetRegistryRecord, instance string, bundle map[string]any, now int64) (map[string]any, string) {
 	patch := map[string]any{}
 	if raw, ok := body["images"]; ok {
-		containers, valid := vmImageSample(raw)
+		containers, agent, valid := vmImageSample(raw)
 		if !valid {
 			return nil, "invalid_image_sample"
 		}
-		previous, _ := integer(rt.VMImages["observedAt"])
-		if rt.VMImages["instanceId"] != instance || previous <= now {
-			patch["vmImages"] = map[string]any{"containers": containers, "instanceId": instance, "observedAt": now}
+		// Reports arrive before fetching the next bundle. Drop an acknowledgement
+		// for the previous version without blocking delivery of the new one.
+		images := map[string]any{"containers": containers, "instanceId": instance, "observedAt": now}
+		if agent != nil {
+			images["agent"] = agent
+		}
+		if value, exists := asObject(raw)["openShell"]; exists {
+			sample := asObject(value)
+			version, _ := sample["bundleVersion"].(string)
+			available, hasAvailable := sample["available"].(bool)
+			enabled, hasEnabled := sample["enabled"].(bool)
+			ready, hasReady := sample["ready"].(bool)
+			if version == "" || len(version) > 128 || !hasAvailable || !hasEnabled || !hasReady {
+				return nil, "invalid_openshell_sample"
+			}
+			if version == bundle["version"] {
+				images["openShell"] = map[string]any{"available": available, "enabled": enabled, "ready": ready, "bundleVersion": version}
+			}
+		}
+		previous, hasPrevious := integer(rt.VMImages["observedAt"])
+		if rt.VMImages["instanceId"] != instance || (previous <= now && (!hasPrevious || candidatePreparing(rt) || rt.Lifecycle != "serving" || !vmImagesUnchanged(rt.VMImages, instance, containers) || !sameRecoveryValue(rt.VMImages["agent"], images["agent"]) || !sameRecoveryValue(rt.VMImages["openShell"], images["openShell"]) || now-previous >= vmImagesRefreshIntervalMs)) {
+			patch["vmImages"] = images
 		}
 	}
 	if raw, ok := body["bootRecovery"]; ok {
@@ -67,8 +135,8 @@ func vmReports(body map[string]any, rt *platformstate.FleetRegistryRecord, insta
 		if version == "" || !valid || retained < 0 || retained > 1000 || !ok || free < 0 || !flag || !exists || point != nil && !recoveryPoint.MatchString(id) {
 			return nil, "invalid_boot_recovery_sample"
 		}
-		previous, _ := integer(rt.VMBootRecovery["observedAt"])
-		if previous <= now && (!ready || bundle["version"] == version) {
+		previous, hasPrevious := integer(rt.VMBootRecovery["observedAt"])
+		if previous <= now && (!ready || bundle["version"] == version) && (!hasPrevious || rt.Lifecycle != "serving" || !vmBootRecoveryUnchanged(rt.VMBootRecovery, instance, point, retained, free, ready, version) || now-previous >= vmBootRecoveryRefreshIntervalMs) {
 			patch["vmBootRecovery"] = map[string]any{"currentPointId": point, "retainedPoints": retained, "freeBytes": free, "ready": ready, "bundleVersion": version, "instanceId": instance, "observedAt": now}
 		}
 	}

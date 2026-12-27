@@ -19,6 +19,13 @@ func registerSnapshotAndBlobRoutes(mux *http.ServeMux, deps FleetDeps) {
 	mux.HandleFunc("POST /assignment-watch", func(w http.ResponseWriter, r *http.Request) {
 		handleAssignmentWatch(w, r, deps)
 	})
+	mux.HandleFunc("POST /workspace-access", func(w http.ResponseWriter, r *http.Request) {
+		if deps.WorkspaceAccess == nil {
+			server.WriteError(w, 503, "workspace_access_unavailable")
+			return
+		}
+		deps.WorkspaceAccess.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("POST /user-snapshot", func(w http.ResponseWriter, r *http.Request) {
 		handleUserSnapshot(w, r, deps)
 	})

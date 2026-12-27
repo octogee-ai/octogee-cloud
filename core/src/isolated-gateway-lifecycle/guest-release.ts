@@ -39,6 +39,6 @@ export function guestReleaseInstalled(payload: ReleasePayload, instanceId: strin
   if (!identity || !isGatewayVmImageObservation(sample) || sample.instanceId !== instanceId || sample.observedAt < after) return false;
   return sample.containers.every(container => {
     const expected = container.name === "gateway" ? identity.gateway : identity.edge;
-    return container.running && immutableGuestImageRef(container.imageReference) === expected && container.digests.includes(expected);
+    return container.running && immutableGuestImageRef(container.imageReference) === expected && container.digests.some(digest => digest.split("@")[1] === expected.split("@")[1]);
   });
 }

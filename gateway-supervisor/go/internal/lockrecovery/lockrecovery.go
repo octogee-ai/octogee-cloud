@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/servicelogger"
 )
 
@@ -250,9 +251,7 @@ func succeeded(res CommandResult, what string) (string, error) {
 	if diag == "" {
 		diag = strings.TrimSpace(res.Stdout)
 	}
-	if len(diag) > 2000 {
-		diag = diag[:2000]
-	}
+	diag = jstext.Truncate(diag, 2000)
 	if diag != "" {
 		return "", fmt.Errorf("%s failed (exit %d): %s", what, res.Code, diag)
 	}

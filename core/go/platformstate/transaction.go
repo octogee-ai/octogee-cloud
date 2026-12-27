@@ -37,9 +37,52 @@ func DefaultRetryPolicy() RetryPolicy {
 }
 
 type TransactionOptions struct {
-	Label       string
-	ReadOnly    bool
-	MaxAttempts int
+	// Only for transactions that explicitly lock the entire read set
+	// and need a fresh snapshot after a lock wait.
+	readCommitted          bool
+	Label                  string
+	ReadOnly               bool
+	MaxAttempts            int
+	LockTimeout            string
+	StatementTimeout       string
+	IdleInTxSessionTimeout string
+}
+
+func poolHasDefaultTimeouts(pool *pgxpool.Pool) bool {
+	if pool == nil {
+		return false
+	}
+	cfg := pool.Config()
+	if cfg == nil || cfg.ConnConfig == nil {
+		return false
+	}
+	params := cfg.ConnConfig.RuntimeParams
+	return params["lock_timeout"] == lockTimeoutMs &&
+		params["statement_timeout"] == statementTimeoutMs &&
+		params["idle_in_transaction_session_timeout"] == idleInTxSessionTimeoutMs
+}
+
+func transactionTimeoutSQL(pool *pgxpool.Pool, opts TransactionOptions) string {
+	hasOverride := opts.LockTimeout != "" || opts.StatementTimeout != "" || opts.IdleInTxSessionTimeout != ""
+	if !hasOverride && poolHasDefaultTimeouts(pool) {
+		return ""
+	}
+	lockTimeout := opts.LockTimeout
+	if lockTimeout == "" {
+		lockTimeout = "5s"
+	}
+	stmtTimeout := opts.StatementTimeout
+	if stmtTimeout == "" {
+		stmtTimeout = "60s"
+	}
+	idleTimeout := opts.IdleInTxSessionTimeout
+	if idleTimeout == "" {
+		idleTimeout = "30s"
+	}
+	return fmt.Sprintf(
+		"SET LOCAL lock_timeout = '%s'; SET LOCAL statement_timeout = '%s'; SET LOCAL idle_in_transaction_session_timeout = '%s'",
+		lockTimeout, stmtTimeout, idleTimeout,
+	)
 }
 
 type Session interface {
@@ -262,6 +305,9 @@ func WithTransaction(
 	txOpts := pgx.TxOptions{
 		IsoLevel: pgx.Serializable,
 	}
+	if opts.readCommitted {
+		txOpts.IsoLevel = pgx.ReadCommitted
+	}
 	if opts.ReadOnly {
 		txOpts.AccessMode = pgx.ReadOnly
 		txOpts.DeferrableMode = pgx.Deferrable
@@ -295,8 +341,10 @@ func WithTransaction(
 					_ = tx.Rollback(ctx)
 				}
 			}()
-			if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '60s'; SET LOCAL idle_in_transaction_session_timeout = '30s'"); err != nil {
-				return err
+			if timeoutSQL := transactionTimeoutSQL(pool, opts); timeoutSQL != "" {
+				if _, err := tx.Exec(ctx, timeoutSQL); err != nil {
+					return err
+				}
 			}
 			session := &TxSession{
 				tx:          tx,

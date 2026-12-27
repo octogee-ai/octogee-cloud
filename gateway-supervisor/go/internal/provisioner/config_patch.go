@@ -38,24 +38,6 @@ var (
 		"prototype":   true,
 		"constructor": true,
 	}
-	productivityToolNames = []string{
-		"exec", "process", "bash", "read", "write", "edit", "apply_patch", "glob", "grep",
-		"memory_search", "memory_get", "cron", "gateway", "sessions_spawn", "sessions_send",
-		"sessions_list", "sessions_history", "session_status", "agents_list", "subagents", "nodes", "tts",
-	}
-	projectAgentAllowedTools = []string{
-		"read", "write", "edit", "apply_patch", "web_search", "web_fetch",
-		"memory_search", "memory_get", "image", "message",
-	}
-	projectAgentDeniedTools = []string{
-		"exec", "process", "bash", "browser", "canvas", "cron", "gateway",
-		"sessions_spawn", "sessions_send", "sessions_list", "sessions_history",
-		"session_status", "agents_list", "subagents", "nodes", "tts",
-	}
-	userWorkflowTools = []string{
-		"read", "write", "edit", "apply_patch", "web_search", "web_fetch",
-		"memory_search", "memory_get", "image", "message",
-	}
 )
 
 type ConfigCache struct {
@@ -729,7 +711,7 @@ var mattermostIDRe = regexp.MustCompile(`^[a-z0-9]{26}$`)
 func workspaceDefaultAgentTools() map[string]any {
 	return map[string]any{
 		"profile":       "coding",
-		"alsoAllow":     append([]string(nil), userWorkflowTools...),
+		"alsoAllow":     sysconfig.UserWorkflowTools(),
 		"deny":          sysconfig.UserCodeDeniedTools(),
 		"fs":            map[string]any{"workspaceOnly": true},
 		"toolsBySender": map[string]any{},
@@ -779,7 +761,7 @@ func BuildProjectAgentEntries(
 	}
 	var out []map[string]any
 	for _, p := range projectAgents {
-		if !p.Enabled || (p.MMUserID == nil || *p.MMUserID == "") || (p.Token == nil || *p.Token == "") {
+		if !p.Active() {
 			continue
 		}
 		agentID := fmt.Sprintf("octogee-%s-proj-%s-coach", slug, p.ProjectID)
@@ -795,7 +777,7 @@ func BuildProjectAgentEntries(
 		}
 		workspace := filepath.Join(customerDir, "projects", p.ProjectID)
 		if p.GithubBacked {
-			workspace = filepath.Join(customerDir, ".octogee", "project-agents", p.ProjectID)
+			workspace = filepath.Join(customerDir, ".system", "project-coaches", p.ProjectID)
 		}
 		entry := map[string]any{
 			"id":        agentID,
@@ -808,17 +790,17 @@ func BuildProjectAgentEntries(
 				"emoji": emoji,
 			},
 		}
-		if hostCode == "builder-full" && strings.EqualFold(lookup("OPENAI_EMBEDDINGS_ENABLED"), "true") {
+		if hostCode == "builder-full" && prebootconfig.PlatformOpenAIEmbeddingsEnabled(lookup) {
 			entry["memory"] = map[string]any{"search": prebootconfig.PlatformOpenAIEmbeddingMemorySearch(agentID, lookup)}
 		}
 		if hostCode != "builder-full" {
 			tools := workspaceDefaultAgentTools()
 			tools["profile"] = "minimal"
-			tools["alsoAllow"] = append([]string(nil), projectAgentAllowedTools...)
-			tools["deny"] = append([]string(nil), projectAgentDeniedTools...)
+			tools["alsoAllow"] = sysconfig.ProjectAgentAllowedTools()
+			tools["deny"] = sysconfig.ProjectAgentDeniedTools()
 			tools["exec"] = map[string]any{"mode": "deny", "host": "node"}
 			tools["fs"] = map[string]any{"workspaceOnly": true}
-			tools["toolsBySender"] = map[string]any{"*": map[string]any{"deny": append([]string(nil), productivityToolNames...)}}
+			tools["toolsBySender"] = map[string]any{"*": map[string]any{"deny": sysconfig.ProductivityToolNames()}}
 			entry["tools"] = tools
 		}
 		out = append(out, entry)
@@ -851,7 +833,7 @@ func BuildMattermostAccountsMap(slug string, ownerMMUserID *string, coachToken s
 		"commands":           map[string]any{"native": false},
 	}
 	for _, p := range projectAgents {
-		if !p.Enabled || p.Token == nil || *p.Token == "" {
+		if !p.Active() {
 			continue
 		}
 		projAcctID := fmt.Sprintf("%s-proj-%s", slug, p.ProjectID)
@@ -879,7 +861,7 @@ func BuildUserBindings(slug string, channels []ChannelBinding, projectAgents []B
 	activeProjects := make(map[string]bool)
 	var activeList []string
 	for _, p := range projectAgents {
-		if p.Enabled && p.MMUserID != nil && *p.MMUserID != "" && p.Token != nil && *p.Token != "" {
+		if p.Active() && !activeProjects[p.ProjectID] {
 			activeProjects[p.ProjectID] = true
 			activeList = append(activeList, p.ProjectID)
 		}

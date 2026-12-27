@@ -1,0 +1,287 @@
+diff --git a/src/agents/embedded-agent-runner/run/attempt-session-projection-recovery.ts b/src/agents/embedded-agent-runner/run/attempt-session-projection-recovery.ts
+index db86c7216d6..d07bfa6e14b 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-session-projection-recovery.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-session-projection-recovery.ts
+@@ -1,14 +1,19 @@
+ import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
++import { WorkerTaskError } from "@openclaw/worker-runtime";
+ import {
+   recoverSessionTranscriptProjection,
+   type SessionTranscriptRuntimeTarget,
+ } from "../../../config/sessions/session-accessor.js";
+ import { withSessionTranscriptHydrationCaller } from "../../../config/sessions/session-transcript-hydration-caller.js";
+ import { isSessionTranscriptProjectionUnavailableError } from "../../../config/sessions/session-transcript-projection-error.js";
++import { ContextPreparationTimeoutError } from "../../failover/local-preparation-error.js";
+ import { DEFAULT_AGENT_TIMEOUT_MS } from "../../timeout.js";
+ import { outsideExecutionCapacity } from "./execution-capacity.js";
+ import type { EmbeddedRunAttemptParams } from "./types.js";
+ 
++const MAX_PROJECTION_RECOVERIES = 2;
++const PROJECTION_RETRY_BUDGET_MS = 60_000;
++
+ export async function openSessionAfterProjectionRecovery<T>(input: {
+   open: () => Promise<T>;
+   target: SessionTranscriptRuntimeTarget;
+@@ -17,59 +22,72 @@ export async function openSessionAfterProjectionRecovery<T>(input: {
+   assertCurrent: () => void;
+ }): Promise<T> {
+   const { timeoutMs, replyOperation, trigger, spawnedBy } = input.attempt;
+-  return withSessionTranscriptHydrationCaller(
+-    trigger === "cron" ? "cron-model" : spawnedBy ? "subagent-model" : "model-open",
+-    async () => {
++  const openAfterRecoveries = async (recoveries: number): Promise<T> => {
++    input.signal.throwIfAborted();
++    try {
++      return await input.open();
++    } catch (error) {
++      if (
++        !isSessionTranscriptProjectionUnavailableError(error) ||
++        error.reason !== "rebuilding" ||
++        error.sessionId !== input.target.sessionId
++      ) {
++        throw error;
++      }
++      const retried = recoveries > 0;
++      const failure = retried
++        ? new ContextPreparationTimeoutError(
++            new WorkerTaskError(error.message, "timeout", { cause: error }),
++            "The conversation history is still being prepared. Please try again in a minute. If this persists, check Gateway logs for transcript reconcile failures.",
++          )
++        : error;
++      input.assertCurrent();
+       input.signal.throwIfAborted();
++      if (recoveries === MAX_PROJECTION_RECOVERIES) {
++        throw failure;
++      }
++      replyOperation?.markWaitingForDeferredMaintenance();
+       try {
+-        return await input.open();
+-      } catch (error) {
+-        if (
+-          !isSessionTranscriptProjectionUnavailableError(error) ||
+-          error.reason !== "rebuilding" ||
+-          error.sessionId !== input.target.sessionId
+-        ) {
+-          throw error;
+-        }
+-        input.assertCurrent();
+-        input.signal.throwIfAborted();
+-        replyOperation?.markWaitingForDeferredMaintenance();
+-        try {
+-          await outsideExecutionCapacity(async () => {
+-            const deadline = new AbortController();
+-            const recoveryBudgetMs =
+-              timeoutMs >= MAX_TIMER_TIMEOUT_MS ? DEFAULT_AGENT_TIMEOUT_MS : Math.max(1, timeoutMs);
+-            const timer = setTimeout(() => deadline.abort(error), recoveryBudgetMs);
+-            timer.unref();
+-            try {
+-              await recoverSessionTranscriptProjection(
+-                input.target,
+-                AbortSignal.any([input.signal, deadline.signal]),
+-                input.assertCurrent,
+-              );
+-            } finally {
+-              clearTimeout(timer);
+-            }
+-          });
+-        } catch (waitError) {
+-          input.assertCurrent();
+-          input.signal.throwIfAborted();
+-          if (
+-            waitError === error ||
+-            (waitError instanceof Error &&
+-              waitError.name === "AbortError" &&
+-              waitError.cause === error)
+-          ) {
+-            throw error;
++        await outsideExecutionCapacity(async () => {
++          const deadline = new AbortController();
++          const turnBudgetMs =
++            timeoutMs >= MAX_TIMER_TIMEOUT_MS ? DEFAULT_AGENT_TIMEOUT_MS : Math.max(1, timeoutMs);
++          const recoveryBudgetMs = retried
++            ? Math.min(turnBudgetMs, PROJECTION_RETRY_BUDGET_MS)
++            : turnBudgetMs;
++          const timer = setTimeout(() => deadline.abort(failure), recoveryBudgetMs);
++          timer.unref();
++          try {
++            await recoverSessionTranscriptProjection(
++              input.target,
++              AbortSignal.any([input.signal, deadline.signal]),
++              input.assertCurrent,
++            );
++          } finally {
++            clearTimeout(timer);
+           }
+-          throw waitError;
+-        } finally {
+-          replyOperation?.markDeferredMaintenanceWaitEnded();
+-        }
++        });
++      } catch (waitError) {
+         input.assertCurrent();
+         input.signal.throwIfAborted();
+-        return await input.open();
++        if (
++          waitError === failure ||
++          (waitError instanceof Error &&
++            waitError.name === "AbortError" &&
++            waitError.cause === failure)
++        ) {
++          throw failure;
++        }
++        throw waitError;
++      } finally {
++        replyOperation?.markDeferredMaintenanceWaitEnded();
+       }
+-    },
++      input.assertCurrent();
++      return await openAfterRecoveries(recoveries + 1);
++    }
++  };
++  return withSessionTranscriptHydrationCaller(
++    trigger === "cron" ? "cron-model" : spawnedBy ? "subagent-model" : "model-open",
++    () => openAfterRecoveries(0),
+   );
+ }
+diff --git a/src/agents/embedded-agent-runner/run/attempt-session-recovery.test.ts b/src/agents/embedded-agent-runner/run/attempt-session-recovery.test.ts
+index 72793e6b80c..888a07857bb 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-session-recovery.test.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-session-recovery.test.ts
+@@ -1,5 +1,6 @@
+ import { assert, expect, it, vi } from "vitest";
+ import { createDeferred } from "../../../../test/helpers/promise.js";
++import { buildExternalRunFailureReply } from "../../../auto-reply/reply/agent-runner-failure-reply.js";
+ import { loadTranscriptEventsSync } from "../../../config/sessions/session-accessor.js";
+ import {
+   resolveSqliteTranscriptScope,
+@@ -11,6 +12,7 @@ import { useReconcileWorkerObserver } from "../../../config/sessions/session-tra
+ import type { SessionTranscriptReconcileWorkerMessage } from "../../../config/sessions/session-transcript-reconcile.worker.js";
+ import { enqueueCommandInLane, getCommandLaneSnapshot } from "../../../process/command-queue.js";
+ import { openOpenClawAgentDatabase } from "../../../state/openclaw-agent-db.js";
++import { resolveModelFallbackError } from "../../failover-error.js";
+ import { isSessionFileEntry } from "../../sessions/session-file-parser.js";
+ import { sessionManagerOpenTranscriptCohort } from "../../sessions/session-manager-core.js";
+ import { SessionManager } from "../../sessions/session-manager.js";
+@@ -176,22 +178,92 @@ it("waits for the owning shared-store projection before retrying a fresh turn",
+   );
+ });
+ 
+-it("stops after one retry if the same projection remains unavailable", async () => {
++it("rebuilds the projection a second time before giving up on the turn", async () => {
++  await withInterruptedTurn(
++    false,
++    async ({ target, prepare }) => {
++      const open = vi.spyOn(SessionManager, sessionManagerOpenTranscriptCohort);
++      const unavailable = () => new SessionTranscriptProjectionUnavailableError(target.sessionId);
++      open.mockRejectedValueOnce(unavailable()).mockRejectedValueOnce(unavailable());
++      let created: SessionManager | undefined;
++      try {
++        await prepare((manager) => {
++          created = manager;
++        });
++        expect(open).toHaveBeenCalledTimes(3);
++        expectSingleUser(target);
++      } finally {
++        open.mockRestore();
++        await cleanupManager(created);
++      }
++    },
++    freshOwnedTurn,
++  );
++});
++
++it("stops the model chain with a visible message when the second rebuild does not help", async () => {
+   await withInterruptedTurn(
+     false,
+     async ({ target, prepare }) => {
+-      const first = new SessionTranscriptProjectionUnavailableError(target.sessionId, "rebuilding");
+-      const second = new SessionTranscriptProjectionUnavailableError(
+-        target.sessionId,
+-        "rebuilding",
+-      );
+       const open = vi.spyOn(SessionManager, sessionManagerOpenTranscriptCohort);
+-      open.mockRejectedValueOnce(first).mockRejectedValueOnce(second);
++      open.mockImplementation(async () => {
++        throw new SessionTranscriptProjectionUnavailableError(target.sessionId);
++      });
+       try {
+-        await expect(prepare()).rejects.toBe(second);
++        const failure = await prepare().then(
++          () => undefined,
++          (error: unknown) => error,
++        );
++        expect(resolveModelFallbackError(failure).kind).toBe("coordination");
++        expect(buildExternalRunFailureReply({ message: String(failure), error: failure })).toEqual({
++          text: expect.stringContaining("history is still being prepared"),
++          isGenericRunnerFailure: false,
++        });
++        expect(open).toHaveBeenCalledTimes(3);
++      } finally {
++        open.mockRestore();
++      }
++    },
++    freshOwnedTurn,
++  );
++});
++
++it("stops waiting for a stalled second rebuild after a minute", async () => {
++  await withInterruptedTurn(
++    false,
++    async ({ target, prepare }) => {
++      const databaseOptions = await invalidateProjection(target);
++      const open = vi.spyOn(SessionManager, sessionManagerOpenTranscriptCohort);
++      let worker: ReturnType<typeof pauseProjection> | undefined;
++      const unavailable = new SessionTranscriptProjectionUnavailableError(target.sessionId);
++      open.mockRejectedValueOnce(unavailable).mockImplementationOnce(async () => {
++        await invalidateProjection(target);
++        worker = pauseProjection(target.sessionId);
++        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
++        throw unavailable;
++      });
++      const outcome = prepare().then(
++        () => undefined,
++        (error: unknown) => error,
++      );
++      try {
++        await vi.waitFor(() => expect(worker).toBeDefined(), { timeout: 10_000 });
++        await Promise.race([worker!.claimed, outcome]);
++        const settled = vi.fn();
++        void outcome.then(settled);
++        await vi.advanceTimersByTimeAsync(59_000);
++        expect(settled).not.toHaveBeenCalled();
++        await vi.advanceTimersByTimeAsync(1_000);
++        vi.useRealTimers();
++        await vi.waitFor(() => expect(settled).toHaveBeenCalled(), { timeout: 5_000 });
++        expect(resolveModelFallbackError(await outcome).kind).toBe("coordination");
+         expect(open).toHaveBeenCalledTimes(2);
++        expectSingleUser(target);
+       } finally {
++        vi.useRealTimers();
+         open.mockRestore();
++        worker?.release();
++        await Promise.all([outcome, waitForSessionTranscriptIndexReconcile(databaseOptions)]);
+       }
+     },
+     freshOwnedTurn,
+diff --git a/src/agents/failover/local-preparation-error.ts b/src/agents/failover/local-preparation-error.ts
+index 05377729af0..79a1f168717 100644
+--- a/src/agents/failover/local-preparation-error.ts
++++ b/src/agents/failover/local-preparation-error.ts
+@@ -4,12 +4,11 @@ import { WorkerTaskError } from "@openclaw/worker-runtime";
+ import { isFailoverError } from "./error.js";
+ 
+ export class ContextPreparationTimeoutError extends WorkerTaskError {
+-  constructor(cause: WorkerTaskError) {
+-    super(
+-      "Context preparation timed out locally. Please try again. If this persists, check Gateway logs for slow context reads.",
+-      "timeout",
+-      { cause },
+-    );
++  constructor(
++    cause: WorkerTaskError,
++    message = "Context preparation timed out locally. Please try again. If this persists, check Gateway logs for slow context reads.",
++  ) {
++    super(message, "timeout", { cause });
+   }
+ }
+ 

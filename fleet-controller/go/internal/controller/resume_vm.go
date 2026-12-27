@@ -8,6 +8,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 // A cold boot may lose the local handoff marker. Only resume an installed
@@ -65,7 +66,7 @@ func (d *deploymentReconciler) resumeOwnedVM(ctx context.Context, root platforms
 			return err
 		}
 		rendered := number(bundle["renderedAt"])
-		if rendered <= 0 || number(live.VMImages["observedAt"]) < rendered || number(live.Heartbeat["lastHeartbeatAt"]) < rendered {
+		if !vmhealth.OpenShellConverged(live, bundle, d.now().UnixMilli()) || rendered <= 0 || number(live.VMImages["observedAt"]) < rendered || number(live.Heartbeat["lastHeartbeatAt"]) < rendered {
 			return errResumeChanged
 		}
 		return verifyPinnedBundle(root, bundle, rel, bridge)

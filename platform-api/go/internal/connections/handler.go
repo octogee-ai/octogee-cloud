@@ -17,6 +17,7 @@ import (
 type Deps struct {
 	identity              func(context.Context, identityRequest) (providerIdentity, error)
 	TriggerCredentialSync func(context.Context, string) error
+	ProductEvents         func(context.Context, string, map[string]any) error
 	Store                 *platformstate.Store
 	VerifyToken           middleware.TokenVerifier
 	Secrets               secretstore.SecretStore
@@ -41,7 +42,7 @@ func NewHandler(d Deps) http.Handler {
 		d.Reader = &connectors.Reader{Store: d.Store.Secrets, Encryptor: d.Encryptor, Client: d.Client, Now: d.Now, Getenv: d.Getenv}
 	}
 	if d.identity == nil {
-		d.identity = sdkIdentity
+		d.identity = d.defaultIdentity
 	}
 	mux := http.NewServeMux()
 	d.mountModels(mux)

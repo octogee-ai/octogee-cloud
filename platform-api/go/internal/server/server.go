@@ -26,9 +26,10 @@ import (
 )
 
 const (
-	DefaultMaxJSONBodyBytes int64 = 64 * 1024
-	LargeUploadBodyBytes    int64 = 10 * 1024 * 1024
-	HugeExportBodyBytes     int64 = 180 * 1024 * 1024
+	DefaultMaxJSONBodyBytes    int64 = 64 * 1024
+	LargeUploadBodyBytes       int64 = 10 * 1024 * 1024
+	HugeExportBodyBytes        int64 = 180 * 1024 * 1024
+	corsPreflightMaxAgeSeconds       = "3600"
 )
 
 var defaultHistogramBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
@@ -348,6 +349,7 @@ func CORSMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, X-Octogee-Checkpoint-Cursor, X-Agent-Import-Mime")
 				h.Add("Vary", "Origin")
 				if r.Method == http.MethodOptions {
+					h.Set("Access-Control-Max-Age", corsPreflightMaxAgeSeconds)
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
@@ -373,8 +375,9 @@ func DefaultMaxBodyBytes(r *http.Request) int64 {
 		return 100 * 1024 * 1024
 	case strings.HasPrefix(path, "/internal/chat-artifacts/"):
 		return 8 * 1024 * 1024
-	case path == "/internal/fleet/blob/workspace/upload", path == "/api/workspace/upload-blob":
-		// Both accept a 100 MiB file plus multipart framing.
+	case path == "/internal/fleet/blob/workspace/upload", path == "/api/workspace/upload-blob",
+		path == "/api/v4/files", path == "/api/mm/files":
+		// Each accepts a 100 MiB file plus multipart framing.
 		return 101 << 20
 	case path == "/api/workspace/upload":
 		return LargeUploadBodyBytes
@@ -382,7 +385,9 @@ func DefaultMaxBodyBytes(r *http.Request) int64 {
 		return 2 << 20
 	case strings.HasPrefix(path, "/api/workspace/issues/") && strings.HasSuffix(path, "/attachments"):
 		return 26 << 20
-	case strings.HasPrefix(path, "/api/projects"):
+	case strings.HasPrefix(path, "/api/projects"),
+		strings.HasPrefix(path, "/internal/platform/workspaces/") && strings.HasSuffix(path, "/projects/provision"):
+		// Project creation carries up to 2 MiB of base64 starter files.
 		return 4 * 1024 * 1024
 	default:
 		return DefaultMaxJSONBodyBytes

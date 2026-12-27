@@ -92,8 +92,8 @@ func TestManagedWorkspaceCheckpoint(t *testing.T) {
 	if !ok || !m.bind(work) {
 		t.Fatal("binding failed")
 	}
-	if !m.canonical(t.Context(), WorkspaceGitEnv(nil, work)) {
-		t.Fatal("config mismatched")
+	if _, err := workspaceCommandEnv(t.Context(), work, "status", WorkspaceGitEnv(nil, work)); err != nil {
+		t.Fatalf("config mismatched: %v", err)
 	}
 	res, gerr := CommitAndPushWorkspace(t.Context(), nil, work, opts)
 	if gerr != nil || !res.Committed || !res.Pushed || res.Commit == "" {

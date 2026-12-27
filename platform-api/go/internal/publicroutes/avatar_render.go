@@ -15,12 +15,11 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/svgraster"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 )
 
@@ -42,8 +41,6 @@ const (
 	AvatarWebP AvatarKind = "webp"
 	AvatarSVG  AvatarKind = "svg"
 )
-
-var unsafeSVGTokens = []string{"<!entity", "<!doctype", "<image", "<foreignobject"}
 
 func SniffImageKind(buf []byte) AvatarKind {
 	if len(buf) >= 4 && buf[0] == 0x89 && buf[1] == 0x50 && buf[2] == 0x4e && buf[3] == 0x47 {
@@ -72,59 +69,8 @@ func SniffImageKind(buf []byte) AvatarKind {
 	return ""
 }
 
-func skipSVGSpaces(s string, idx int) int {
-	for idx < len(s) && s[idx] <= 0x20 {
-		idx++
-	}
-	return idx
-}
-
-func hrefValueStart(s string, idx int) int {
-	eq := skipSVGSpaces(s, idx+len("href"))
-	if eq >= len(s) || s[eq] != '=' {
-		return -1
-	}
-	valStart := skipSVGSpaces(s, eq+1)
-	if valStart >= len(s) {
-		return -1
-	}
-	if s[valStart] == '"' || s[valStart] == '\'' {
-		return valStart + 1
-	}
-	return valStart
-}
-
-func hasExternalHref(svg string) bool {
-	lower := strings.ToLower(svg)
-	pos := 0
-	for {
-		idx := strings.Index(lower[pos:], "href")
-		if idx < 0 {
-			return false
-		}
-		abs := pos + idx
-		start := hrefValueStart(lower, abs)
-		if start >= 0 && start < len(lower) {
-			rest := lower[start:]
-			if strings.HasPrefix(rest, "http://") || strings.HasPrefix(rest, "https://") || strings.HasPrefix(rest, "//") {
-				return true
-			}
-		}
-		pos = abs + len("href")
-	}
-}
-
 func AssertSafeSVG(svg string) error {
-	lower := strings.ToLower(svg)
-	for _, tok := range unsafeSVGTokens {
-		if strings.Contains(lower, tok) {
-			return errors.New("svg references external resources")
-		}
-	}
-	if hasExternalHref(svg) {
-		return errors.New("svg references external resources")
-	}
-	return nil
+	return svgraster.AssertSafeSVG(svg)
 }
 
 func ResizeCoverBilinear(src image.Image, dstW, dstH int) *image.RGBA {
@@ -206,52 +152,6 @@ func bilerp(v00, v10, v01, v11 uint8, wx, wy float64) uint8 {
 	return uint8(val)
 }
 
-var svgFillHexRe = regexp.MustCompile(`(?i)fill=["']#([0-9a-f]{3}|[0-9a-f]{6})["']`)
-
-func parseHexColor(hexStr string) color.RGBA {
-	if len(hexStr) == 3 {
-		hexStr = string([]byte{hexStr[0], hexStr[0], hexStr[1], hexStr[1], hexStr[2], hexStr[2]})
-	}
-	v, err := strconv.ParseUint(hexStr, 16, 32)
-	if err != nil {
-		return color.RGBA{R: 124, G: 58, B: 237, A: 255}
-	}
-	return color.RGBA{
-		R: uint8((v >> 16) & 0xff),
-		G: uint8((v >> 8) & 0xff),
-		B: uint8(v & 0xff),
-		A: 255,
-	}
-}
-
-func rasterizeSafeSVG(svg string, size int) *image.RGBA {
-	bg := color.RGBA{R: 124, G: 58, B: 237, A: 255}
-	fg := color.RGBA{R: 255, G: 255, B: 255, A: 255}
-	matches := svgFillHexRe.FindAllStringSubmatch(svg, 2)
-	if len(matches) >= 1 {
-		bg = parseHexColor(matches[0][1])
-	}
-	if len(matches) >= 2 {
-		fg = parseHexColor(matches[1][1])
-	}
-	img := image.NewRGBA(image.Rect(0, 0, size, size))
-	cx := float64(size) / 2.0
-	cy := float64(size) / 2.0
-	radius := float64(size) * 0.25
-	for y := range size {
-		for x := range size {
-			dx := float64(x) + 0.5 - cx
-			dy := float64(y) + 0.5 - cy
-			if len(matches) >= 2 && dx*dx+dy*dy <= radius*radius {
-				img.SetRGBA(x, y, fg)
-			} else {
-				img.SetRGBA(x, y, bg)
-			}
-		}
-	}
-	return img
-}
-
 func decodeLimitedImage(raw []byte) (image.Image, error) {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
@@ -278,11 +178,11 @@ func RenderAvatarPNG(raw []byte) ([]byte, error) {
 	var dst *image.RGBA
 	switch kind {
 	case AvatarSVG:
-		svg := string(raw)
-		if err := AssertSafeSVG(svg); err != nil {
+		var err error
+		dst, err = svgraster.Render(raw, AvatarPixelSize)
+		if err != nil {
 			return nil, err
 		}
-		dst = rasterizeSafeSVG(svg, AvatarPixelSize)
 	case AvatarPNG, AvatarJPEG, AvatarGIF:
 		img, err := decodeLimitedImage(raw)
 		if err != nil {

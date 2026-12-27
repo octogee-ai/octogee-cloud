@@ -2,6 +2,7 @@ package platformstate
 
 import (
 	"context"
+	"errors"
 	"regexp"
 )
 
@@ -242,4 +243,32 @@ func (r *MigrationTasksRepo) Finish(ctx context.Context, taskID string, claim Mi
 		}
 		return &FenceMismatchError{Record: key, Fence: "attemptId", Expected: claim, Actual: cur}
 	})
+}
+
+// ArchiveRolledBackReturn preserves the completed receipts under a separate
+// key so a new claim must copy again and take a fresh schedule snapshot.
+// Call only in the serializable transaction that proved rollback and rearms
+// the operation. A collision or unexpected row count aborts that transaction.
+func (r *MigrationTasksRepo) ArchiveRolledBackReturn(ctx context.Context, uid, migrationID, archiveID, source string) error {
+	if !r.session.Transactional() || archiveID == migrationID || archiveID == "" {
+		return errors.New("return archive requires a transaction and distinct key")
+	}
+	tag, err := r.session.Exec(ctx, "migrationTasks.archiveReturn", RecordKey{Aggregate: "migration-transfer-task", Key: migrationID}, `UPDATE $schema.migration_transfer_tasks
+		SET migration_id=$2, id=$2 || '__' || mode
+		WHERE migration_id=$1 AND mode IN ('keys','pre') AND status='succeeded' AND source_gateway_id=$3`, migrationID, archiveID, source)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 2 {
+		return errors.New("missing completed return transfers")
+	}
+	tag, err = r.session.Exec(ctx, "scheduleTransfers.archiveReturn", RecordKey{Aggregate: "schedule-transfer", Key: migrationID}, `UPDATE $schema.schedule_transfers SET migration_id=$3
+		WHERE uid=$1 AND migration_id=$2 AND source_gateway_id=$4 AND restored_to=$4`, uid, migrationID, archiveID, source)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("missing restored return schedule")
+	}
+	return nil
 }

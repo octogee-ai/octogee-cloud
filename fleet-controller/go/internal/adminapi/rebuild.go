@@ -17,6 +17,18 @@ var releaseVersion = regexp.MustCompile(`^[a-f0-9]{7,40}-oc(\d{4}\.\d+\.\d+(?:-[
 var hashPattern = regexp.MustCompile("^[a-f0-9]{64}$")
 var sizingPattern = regexp.MustCompile("^[a-z0-9_-]{1,64}$")
 
+func PayloadOpenClawVersion(payload map[string]any) string {
+	if m := releaseVersion.FindStringSubmatch(asString(payload["imageTag"])); len(m) > 1 {
+		return m[1]
+	}
+	if iso := isolatedImage(payload); iso != nil {
+		if m := releaseVersion.FindStringSubmatch(asString(iso["imageTag"])); len(m) > 1 {
+			return m[1]
+		}
+	}
+	return ""
+}
+
 func rebuildRefusal(status int, message string) error {
 	return &HTTPRefusalError{Status: status, Body: map[string]any{"error": message}}
 }
@@ -37,7 +49,7 @@ func readRebuildOwner(ctx context.Context, tx *platformstate.Store, uid string, 
 	if err != nil {
 		return out, err
 	}
-	if u == nil || ptrStringValue(u.Slug) == "" || u.Gateway == nil || u.OpenClaw.Status != "complete" || u.OpenClaw.ManagedBy == "operator" || !AccountAllowsInteractiveAccess(u) || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.RuntimeReset != nil || u.Fences.ComputerRecovery != nil || u.Fences.Migration != nil {
+	if u == nil || ptrStringValue(u.Slug) == "" || u.Gateway == nil || u.OpenClaw.Status != "complete" || u.OpenClaw.ManagedBy == "operator" || !AccountAllowsInteractiveAccess(u) || u.Fences.RestoreFence != nil || u.Fences.RuntimeResetPending() || u.Fences.ComputerRecovery != nil || u.Fences.Migration != nil {
 		return out, refuse
 	}
 	assignments, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
@@ -483,17 +495,24 @@ func ValidRebuildDisk(h map[string]any) bool {
 
 var numericDiskID = regexp.MustCompile("^[0-9]+$")
 
-func RebuildCandidateOwner(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, now int64) (*platformstate.PlatformUserRecord, error) {
-	refuse := rebuildConflict("Durable rebuild candidate ownership changed")
-	if rt == nil || rt.GatewayID != root.GatewayID || root.Allocation == nil || root.Allocation.EphemeralHomeGiB != nil || root.DesiredStatus != "running" || root.DesiredRelease != 1 || root.LatestRelease != 1 || root.CreatedAt <= now-1800000 || root.CreatedAt > now || rt.Release != 1 || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) {
-		return nil, refuse
+func rebuildCandidateRuntimeBlocked(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, now int64) bool {
+	if rt == nil || rt.GatewayID != root.GatewayID || root.Allocation == nil || root.Allocation.EphemeralHomeGiB != nil || root.DesiredStatus != "running" || root.DesiredRelease != 1 || root.LatestRelease != 1 || root.CreatedAt <= now-1800000 || root.CreatedAt > now || rt.Release != 1 || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VMStopOnPark != nil || vmhealth.HeldCandidateBootRecoveryBlocked(rt) {
+		return true
 	}
 	marker, _ := rt.VMHome["durableRebuildCandidate"].(map[string]any)
 	uid := ptrStringValue(root.OwnerUID)
 	epoch, ok := parseJSONNumberInt64(marker["sourceAssignmentEpoch"])
-	if !ok || epoch < 0 || marker["phase"] != "preparing" || marker["uid"] != uid || uid == "" || marker["sourceGatewayId"] == root.GatewayID {
+	return !ok || epoch < 0 || marker["phase"] != "preparing" || marker["uid"] != uid || uid == "" || marker["sourceGatewayId"] == root.GatewayID
+}
+
+func RebuildCandidateOwner(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, now int64) (*platformstate.PlatformUserRecord, error) {
+	refuse := rebuildConflict("Durable rebuild candidate ownership changed")
+	if rebuildCandidateRuntimeBlocked(root, rt, now) {
 		return nil, refuse
 	}
+	marker, _ := rt.VMHome["durableRebuildCandidate"].(map[string]any)
+	uid := ptrStringValue(root.OwnerUID)
+	epoch, _ := parseJSONNumberInt64(marker["sourceAssignmentEpoch"])
 	o, err := readRebuildOwner(ctx, tx, uid, false, now)
 	if err != nil {
 		return nil, err

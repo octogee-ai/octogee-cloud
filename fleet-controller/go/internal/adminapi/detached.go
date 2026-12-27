@@ -15,7 +15,7 @@ func DetachedComputer(ctx context.Context, tx *platformstate.Store, u *platforms
 	c := u.Home.Computer
 	id, instance := asString(c["gatewayId"]), asString(c["instanceId"])
 	checkpoint, _ := c["checkpoint"].(map[string]any)
-	if !isValidGatewayID(id) || instance == "" || asString(c["instanceName"]) == "" || asString(c["zone"]) == "" || rollbackNumber(c["parkedAt"]) < 1 || checkpoint["outcome"] != "fresh" && checkpoint["outcome"] != "stale" || c["disposable"] != nil || u.Home.HomeCheckpoint != nil || c["homeCheckpoint"] != nil || u.Home.HomeDisk == nil {
+	if !isValidGatewayID(id) || instance == "" || asString(c["instanceName"]) == "" || asString(c["zone"]) == "" || rollbackNumber(c["parkedAt"]) < 1 || checkpoint["outcome"] != "fresh" && checkpoint["outcome"] != "stale" || c["disposable"] != nil || u.Home.HomeCheckpoint != nil && !validHomeCheckpoint(u.Home.HomeCheckpoint, instance) || c["homeCheckpoint"] != nil || u.Home.HomeDisk == nil {
 		return refusal
 	}
 	if raw := c["bootRecovery"]; raw != nil {

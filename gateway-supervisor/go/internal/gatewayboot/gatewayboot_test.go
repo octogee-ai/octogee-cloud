@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 )
 
 type fakeBgChild struct {
@@ -507,17 +509,6 @@ func TestEarlyHandoff(t *testing.T) {
 		t.Fatalf("expected BootExitError(42), got %v", err)
 	}
 
-	hx := newTestHarness(map[string]string{
-		"GATEWAY_COMPUTER_DESKTOP":   "x11",
-		"OCTOGEE_CHECKPOINT_SLOT_ID": "slot-1",
-	})
-	if err := MaybeHandoffX11Desktop(hx.deps, "isolated"); err == nil || err.Error() != "execve-called" {
-		t.Fatalf("expected execve error, got %v", err)
-	}
-	if len(hx.execCalls) != 1 || hx.execCalls[0].args[1] != BootEntrypoints.HobbyCheckpointGate {
-		t.Fatalf("unexpected exec calls: %+v", hx.execCalls)
-	}
-
 	hx2 := newTestHarness(map[string]string{"GATEWAY_COMPUTER_DESKTOP": "x11"})
 	if err := MaybeHandoffX11Desktop(hx2.deps, "isolated"); err == nil || err.Error() != "execve-called" {
 		t.Fatalf("expected execve error, got %v", err)
@@ -843,5 +834,102 @@ func TestFirstRunOnlyOnIsolatedBoot(t *testing.T) {
 				t.Fatalf("unexpected startup helper: %v", calls)
 			}
 		})
+	}
+}
+
+func TestRestoreOrSeedRuntimeStatePassesSharedAnchorCacheEnv(t *testing.T) {
+	h := newTestHarness(map[string]string{
+		"GATEWAY_CLASS": "isolated",
+		"GATEWAY_ID":    "gw-alice",
+	})
+	var stateCachePath, anchorCachePath string
+	h.spawn.runFn = func(_ string, args []string, opts SpawnRunOptions) (SpawnRunResult, error) {
+		if len(args) > 0 {
+			switch args[0] {
+			case BootEntrypoints.IsolatedRuntimeStateRestore:
+				stateCachePath = opts.Env[runtimerestore.PrebootAnchorsCacheEnv]
+			case BootEntrypoints.AgentAnchorRestore:
+				anchorCachePath = opts.Env[runtimerestore.PrebootAnchorsCacheEnv]
+			}
+		}
+		return SpawnRunResult{Status: 0}, nil
+	}
+
+	err := RestoreOrSeedRuntimeState(h.deps, RestoreOrSeedOptions{
+		GatewayClass:       GatewayClassIsolated,
+		GatewayID:          "gw-alice",
+		BuilderSlug:        "alice",
+		OpenClawConfigPath: "/home/node/.openclaw/openclaw.json",
+		Ctx:                context.Background(),
+	})
+	if err != nil {
+		t.Fatalf("RestoreOrSeedRuntimeState failed: %v", err)
+	}
+	if stateCachePath == "" || stateCachePath != anchorCachePath {
+		t.Fatalf("expected matching anchor cache env across restore steps, got state=%q anchor=%q", stateCachePath, anchorCachePath)
+	}
+	expectedDir := filepath.Dir(stateCachePath)
+	cleaned := false
+	for _, rm := range h.fs.rms {
+		if rm == expectedDir {
+			cleaned = true
+			break
+		}
+	}
+	if !cleaned {
+		t.Fatalf("expected anchor cache dir %q to be cleaned up, rms=%v", expectedDir, h.fs.rms)
+	}
+}
+
+func TestPublishGatewayTokenAndHarden(t *testing.T) {
+	skip := newTestHarness(map[string]string{"GATEWAY_ID": "gw-1", "GCP_PROJECT_ID": "p1"})
+	called := false
+	skip.deps.PublishGatewayToken = func(context.Context, map[string]string, func(string)) int {
+		called = true
+		return 0
+	}
+	if err := PublishGatewayTokenAndHarden(skip.deps, "gw-1", "/tmp/cfg.json", context.Background()); err != nil {
+		t.Fatalf("skip err = %v", err)
+	}
+	if called {
+		t.Fatal("expected publish skipped when flag unset")
+	}
+
+	okH := newTestHarness(map[string]string{
+		"GATEWAY_ID":                          "gw-1",
+		"GCP_PROJECT_ID":                      "p1",
+		"GATEWAY_AUTH_SECRET_MANAGER_PUBLISH": "true",
+	})
+	okH.deps.PublishGatewayToken = func(context.Context, map[string]string, func(string)) int { return 0 }
+	if err := PublishGatewayTokenAndHarden(okH.deps, "gw-1", "/tmp/cfg.json", context.Background()); err != nil {
+		t.Fatalf("ok err = %v", err)
+	}
+	if !strings.Contains(strings.Join(okH.logs, "\n"), "gateway auth token published to Secret Manager (gateway-auth-token-gw-1)") {
+		t.Fatalf("missing publish log: %v", okH.logs)
+	}
+
+	fatalH := newTestHarness(map[string]string{
+		"GATEWAY_ID":                          "gw-1",
+		"GCP_PROJECT_ID":                      "p1",
+		"GATEWAY_AUTH_SECRET_MANAGER_PUBLISH": "1",
+	})
+	fatalH.deps.PublishGatewayToken = func(context.Context, map[string]string, func(string)) int { return 2 }
+	err := PublishGatewayTokenAndHarden(fatalH.deps, "gw-1", "/tmp/cfg.json", context.Background())
+	var be *BootExitError
+	if !errors.As(err, &be) || be.ExitCode != 1 {
+		t.Fatalf("expected BootExitError(1), got %v", err)
+	}
+
+	warnH := newTestHarness(map[string]string{
+		"GATEWAY_ID":                          "gw-1",
+		"GCP_PROJECT_ID":                      "p1",
+		"GATEWAY_AUTH_SECRET_MANAGER_PUBLISH": "true",
+	})
+	warnH.deps.PublishGatewayToken = func(context.Context, map[string]string, func(string)) int { return 1 }
+	if err := PublishGatewayTokenAndHarden(warnH.deps, "gw-1", "/tmp/cfg.json", context.Background()); err != nil {
+		t.Fatalf("transient err = %v", err)
+	}
+	if !strings.Contains(strings.Join(warnH.logs, "\n"), "WARN: publish-gateway-token exit=1 (transient)") {
+		t.Fatalf("missing transient warning: %v", warnH.logs)
 	}
 }

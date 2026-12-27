@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -230,4 +231,53 @@ func TestRestoreRejectsTraversalSymlinksCorruptAndLimits(t *testing.T) {
 			t.Fatal("file escaped through symlink parent")
 		}
 	})
+}
+
+func TestCopyBufferSizeZstdConcurrencyAndDeepDirectoryRestore(t *testing.T) {
+	if CopyBufferSize != 256*1024 {
+		t.Fatalf("CopyBufferSize = %d, want %d", CopyBufferSize, 256*1024)
+	}
+	if n := zstdConcurrency(); n < 1 || n > 4 {
+		t.Fatalf("zstdConcurrency = %d, want in [1, 4]", n)
+	}
+	srcRoot := canonicalTempDir(t)
+	dstRoot := canonicalTempDir(t)
+	deep := filepath.Join(srcRoot, "customers", "alice", "a", "b", "c", "d")
+	if err := os.MkdirAll(deep, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 32 {
+		name := fmt.Sprintf("file-%02d.txt", i)
+		if err := os.WriteFile(filepath.Join(deep, name), []byte(fmt.Sprintf("payload-%02d", i)), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	expStats, err := Export(context.Background(), &buf, ExportOptions{
+		Root:    srcRoot,
+		Sources: []Source{{Cwd: srcRoot, Path: "customers/alice"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expStats.Files != 32 {
+		t.Fatalf("exported %d files, want 32", expStats.Files)
+	}
+	resStats, err := Restore(context.Background(), bytes.NewReader(buf.Bytes()), RestoreOptions{
+		DestDir:        dstRoot,
+		ExpectedSHA256: expStats.SHA256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resStats.Files != 32 || resStats.Bytes != expStats.FileBytes {
+		t.Fatalf("restore stats mismatch: %+v vs %+v", resStats, expStats)
+	}
+	for i := range 32 {
+		name := fmt.Sprintf("file-%02d.txt", i)
+		got, err := os.ReadFile(filepath.Join(dstRoot, "customers", "alice", "a", "b", "c", "d", name))
+		if err != nil || string(got) != fmt.Sprintf("payload-%02d", i) {
+			t.Fatalf("%s mismatch: %q %v", name, got, err)
+		}
+	}
 }

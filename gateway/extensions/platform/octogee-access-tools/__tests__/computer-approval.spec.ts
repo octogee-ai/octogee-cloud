@@ -1,8 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("openclaw/plugin-sdk/core", () => ({
+vi.mock("openclaw/plugin-sdk/plugin-entry", () => ({
   definePluginEntry: (definition: unknown) => definition,
-  jsonResult: (result: unknown) => ({ result }),
 }));
 const broker = vi.hoisted(() => ({ context: vi.fn(), verifyApproval: vi.fn() }));
 vi.mock("../vm-client.js", () => ({

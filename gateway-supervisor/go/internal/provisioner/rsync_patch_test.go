@@ -320,3 +320,75 @@ func jsonRoundTrip(t *testing.T, val any) map[string]any {
 	}
 	return out
 }
+
+func TestSharedOwnerRecovery(t *testing.T) {
+	const owner = "abcdefghijklmnopqrstuvwxyz"
+	const other = "zyxwvutsrqponmlkjihgfedcba"
+	for _, tc := range []struct {
+		name, owner string
+		fields      map[string]any
+		want        bool
+	}{
+		{"disabled by preboot", owner, nil, true},
+		{"missing direct list", owner, map[string]any{"groupAllowFrom": []any{owner}, "groupPolicy": "open"}, true},
+		{"missing group list", owner, map[string]any{"allowFrom": []any{owner}}, true},
+		{"no broker confirmation", "", nil, false},
+		{"invalid owner", "*", nil, false},
+		{"foreign user", owner, map[string]any{"groupAllowFrom": []any{other}}, false},
+		{"wildcard", owner, map[string]any{"allowFrom": []any{"*"}}, false},
+		{"extra user", owner, map[string]any{"groupAllowFrom": []any{owner, other}}, false},
+		{"empty", owner, map[string]any{"allowFrom": []any{}}, false},
+		{"null", owner, map[string]any{"groupAllowFrom": nil}, false},
+		{"enabled DMs", owner, map[string]any{"dmPolicy": "open"}, false},
+		{"open without group proof", owner, map[string]any{"groupPolicy": "open"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := sharedDelivery{scope: transferScope{slug: "alice"}}
+			d.claim.roster.MattermostUserID = tc.owner
+			d.claim.roster.SharedToShared = true
+			account := map[string]any{"dmPolicy": "disabled", "groupPolicy": "disabled", "enabled": true, "botToken": map[string]any{"source": "file"}}
+			maps.Copy(account, tc.fields)
+			p := &sourcetransferstage.SharedProjection{Slug: "alice", Accounts: map[string]any{"alice-proj-tide": account}}
+			d.restoreSharedOwnerLists(p)
+			change, err := sharedPatchForTarget(nil, p, "", nil)
+			if !tc.want {
+				if !errors.Is(err, errSharedAccountAllowlist) {
+					t.Fatalf("unexpected admission result: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := asMap(mattermostAccounts(change.Patch)["alice-proj-tide"])
+			if got["dmPolicy"] != "disabled" || got["groupPolicy"] != account["groupPolicy"] || got["enabled"] != true ||
+				!reflect.DeepEqual(got["allowFrom"], []any{owner}) || !reflect.DeepEqual(got["groupAllowFrom"], []any{owner}) {
+				t.Fatal("changed policy or failed to restrict both lists to owner")
+			}
+			if reboot, ok := sysconfig.ReconcileSharedGatewayMattermostAccount(got); !ok || !reflect.DeepEqual(reboot, got) {
+				t.Fatal("startup reconciliation changed repaired account")
+			}
+		})
+	}
+}
+
+func TestSharedOwnerRecoveryScope(t *testing.T) {
+	const owner = "abcdefghijklmnopqrstuvwxyz"
+	d := sharedDelivery{scope: transferScope{slug: "alice"}}
+	d.claim.roster.MattermostUserID = owner
+	disabled := func() map[string]any {
+		return map[string]any{"dmPolicy": "disabled", "groupPolicy": "disabled"}
+	}
+	coach, other := disabled(), disabled()
+	p := &sourcetransferstage.SharedProjection{Slug: "alice", Accounts: map[string]any{"alice-coach": coach, "bob-coach": other}}
+	d.restoreSharedOwnerLists(p)
+	if !reflect.DeepEqual(coach, disabled()) {
+		t.Fatal("unconfirmed target used the owner")
+	}
+	epoch := int64(1)
+	d.claim.custody.Epoch = &epoch
+	d.restoreSharedOwnerLists(p)
+	if !reflect.DeepEqual(other, disabled()) || !reflect.DeepEqual(coach["allowFrom"], []any{owner}) || !reflect.DeepEqual(coach["groupAllowFrom"], []any{owner}) {
+		t.Fatal("source resume did not limit repair to the assigned owner")
+	}
+}

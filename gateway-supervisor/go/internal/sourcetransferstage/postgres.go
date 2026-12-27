@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -48,6 +49,8 @@ type PostgresHandoff struct {
 	Anchors []fleetbroker.AgentAnchor
 	Current func(context.Context) error
 	Ops     runtimerestore.AnchorOps
+
+	RefuseUnrecognizedFiles bool
 }
 
 func (h PostgresHandoff) roster() (map[string]fleetbroker.AgentAnchor, error) {
@@ -322,4 +325,253 @@ func (h PostgresHandoff) Prepare(ctx context.Context, stage, landing string) err
 		}
 	}
 	return h.Current(ctx)
+}
+
+// VerifyRetainedAgent checks the detached local identity without exporting
+// or opening it for writes. The full incoming roster is broker-authorized.
+func (h PostgresHandoff) VerifyRetainedAgent(ctx context.Context, root, landing, id string) error {
+	_, err := h.VerifyRetainedAgentReason(ctx, root, landing, id)
+	return err
+}
+
+// VerifyRetainedAgentReason performs VerifyRetainedAgent and returns a bounded
+// static reason tag when verification refuses an existing agent directory.
+func (h PostgresHandoff) VerifyRetainedAgentReason(ctx context.Context, root, landing, id string) (string, error) {
+	rows, err := h.roster()
+	if err != nil || rows[id].AgentID != id || id == "" {
+		return "roster", errHandoff
+	}
+	sources := []TransferSource{{Cwd: root, Path: filepath.Join("agents", id)}}
+	if _, _, err := AdmitSourceTree(root, h.Slug, sources); err != nil {
+		return "source-tree", err
+	}
+	// Neither an intact local identity nor a prelaunch backup can replace
+	// the broker-matched identity from this transfer's private landing.
+	if err := h.verifyStandaloneAnchor(ctx, landing, runtimerestore.AgentStorePath(landing, id), rows[id]); err != nil {
+		return "landing-anchor", err
+	}
+	stores, err := findPortableAgentStores(sources)
+	file := runtimerestore.AgentStorePath(root, id)
+	if err == nil && len(stores) == 0 {
+		return h.verifyDetachedAgent(ctx, root, rows[id])
+	}
+	if err != nil || len(stores) != 1 || stores[0].AgentID != id || filepath.Join(stores[0].SourceAgentDir, agentStoreBasename) != file || !closedAnchor(file) {
+		return "stores", errHandoff
+	}
+	if err := h.verify(ctx, root, file, rows[id]); err != nil {
+		return "store-verify", err
+	}
+	return "", nil
+}
+
+func (h PostgresHandoff) verifyStandaloneAnchor(ctx context.Context, root, file string, expected fleetbroker.AgentAnchor) error {
+	if err := runtimerestore.AssertUserStorePath(root, file); err != nil {
+		return err
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(file + suffix); !errors.Is(err, os.ErrNotExist) {
+			return errHandoff
+		}
+	}
+	return h.verify(ctx, root, file, expected)
+}
+
+func isDetachedDoctorBackupPath(agent, path string, entry fs.DirEntry) (inBackupDir bool, isBackupFile bool) {
+	parent := filepath.Dir(path)
+	if parent == agent {
+		if entry.IsDir() {
+			return isAgentDoctorMigrationBackupDir(entry.Name()), false
+		}
+		return false, isAgentDoctorMigrationBackupFile(entry.Name())
+	}
+	if !entry.IsDir() && filepath.Dir(parent) == agent && isAgentDoctorMigrationBackupDir(filepath.Base(parent)) {
+		return true, false
+	}
+	return false, false
+}
+
+func isAllowedDetachedDir(dir, agent, sessions, codexHome, path string, inSessions, inCodexHome, inBackupDir bool) bool {
+	return path == dir || path == agent || path == sessions || path == codexHome || inSessions || inCodexHome || inBackupDir
+}
+
+// UnrecognizedAgentFileError carries a bounded Kind, never the file's name.
+type UnrecognizedAgentFileError struct {
+	Kind string
+	Err  error
+}
+
+func (e *UnrecognizedAgentFileError) Error() string { return e.Err.Error() }
+func (e *UnrecognizedAgentFileError) Unwrap() error { return e.Err }
+
+func unrecognizedAgentFileKind(name string) string {
+	switch {
+	case strings.HasPrefix(name, agentStoreBasename+"."):
+		return "store"
+	case strings.HasPrefix(name, "auth"):
+		return "auth"
+	case strings.HasPrefix(name, "models.json."):
+		return "models"
+	}
+	return "other"
+}
+
+type detachedAgent struct {
+	needsHeldAnchor  bool
+	unrecognizedFile string
+}
+
+func inspectDetachedAgent(ctx context.Context, root, agentID string) (detachedAgent, string, error) {
+	dir := filepath.Join(root, "agents", agentID)
+	agent := filepath.Join(dir, "agent")
+	sessions := filepath.Join(dir, "sessions")
+	codexHome := filepath.Join(agent, "codex-home")
+	if info, err := os.Lstat(agent); err != nil || !info.IsDir() {
+		return detachedAgent{}, "detached-agent-dir", errHandoff
+	}
+	var found detachedAgent
+	failReason := ""
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			failReason = "detached-meta"
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			failReason = "detached-meta"
+			return err
+		}
+		inCodexHome := strings.HasPrefix(path, codexHome+string(filepath.Separator))
+		inBackupDir, isBackupFile := isDetachedDoctorBackupPath(agent, path, entry)
+		inAuxDir := inCodexHome || inBackupDir
+		if inAuxDir || isBackupFile {
+			found.needsHeldAnchor = true
+		}
+		name := strings.ToLower(entry.Name())
+		if !inAuxDir && (strings.HasSuffix(name, ".sqlite") || strings.Contains(name, ".sqlite-")) {
+			failReason = "detached-sqlite"
+			return errHandoff
+		}
+		if inAuxDir && (name == agentStoreBasename || strings.HasPrefix(name, agentStoreBasename+"-")) {
+			failReason = "detached-sqlite"
+			return errHandoff
+		}
+		inSessions := strings.HasPrefix(path, sessions+string(filepath.Separator))
+		// Prelaunch creates an empty sessions directory even with only
+		// generated files. Any child, including an empty subdirectory,
+		// still requires an unambiguous held identity.
+		if inSessions {
+			found.needsHeldAnchor = true
+		}
+		if entry.IsDir() {
+			if !isAllowedDetachedDir(dir, agent, sessions, codexHome, path, inSessions, inCodexHome, inBackupDir) {
+				failReason = "detached-dir"
+				return errHandoff
+			}
+			return nil
+		}
+		if !inSessions && !inAuxDir && !isBackupFile && (filepath.Dir(path) != agent || !runtimerestore.IsGeneratedAgentFile(entry.Name())) {
+			found.needsHeldAnchor = true
+			if found.unrecognizedFile == "" {
+				found.unrecognizedFile = unrecognizedAgentFileKind(name)
+			}
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+			failReason = "detached-meta"
+			return errHandoff
+		}
+		return nil
+	})
+	if err != nil {
+		return detachedAgent{}, failReason, err
+	}
+	return found, "", nil
+}
+
+// InspectOrphanedDetachedAgent validates a single owner agent directory using the
+// same strict tree, portable-store, and detached-agent checks as PostgresHandoff.
+// It returns needsHeldAnchor=true only when no SQLite agent store exists on disk
+// and the directory holds non-empty detached state requiring a held anchor.
+func InspectOrphanedDetachedAgent(ctx context.Context, root, slug, agentID string) (bool, string, error) {
+	if !identity.IsValidUsername(slug) || agentID == "" || agentID == "." || agentID == ".." || filepath.Base(agentID) != agentID || strings.Contains(agentID, string(filepath.Separator)) {
+		return false, "detached-agent-dir", errHandoff
+	}
+	sources := []TransferSource{{Cwd: root, Path: filepath.Join("agents", agentID)}}
+	if _, _, err := AdmitSourceTree(root, slug, sources); err != nil {
+		return false, "source-tree", err
+	}
+	stores, err := findPortableAgentStores(sources)
+	if err != nil {
+		return false, "stores", err
+	}
+	if len(stores) != 0 {
+		return false, "stores", errHandoff
+	}
+	found, reason, err := inspectDetachedAgent(ctx, root, agentID)
+	if err == nil && found.unrecognizedFile != "" {
+		return false, "detached-file", errHandoff
+	}
+	return found.needsHeldAnchor, reason, err
+}
+
+func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, expected fleetbroker.AgentAnchor) (string, error) {
+	found, failReason, err := inspectDetachedAgent(ctx, root, expected.AgentID)
+	if err != nil {
+		return failReason, err
+	}
+	if h.RefuseUnrecognizedFiles && found.unrecognizedFile != "" {
+		return "detached-file", &UnrecognizedAgentFileError{Kind: found.unrecognizedFile, Err: errHandoff}
+	}
+	if !found.needsHeldAnchor {
+		return "", nil
+	}
+	reason, err := h.verifyHeldAnchor(ctx, root, expected)
+	if err != nil && found.unrecognizedFile != "" {
+		err = &UnrecognizedAgentFileError{Kind: found.unrecognizedFile, Err: err}
+	}
+	return reason, err
+}
+
+// preservePrelaunchAgentAnchors creates held-[a-zA-Z0-9]{6} directories;
+// earlier Go builds used os.MkdirTemp(archiveRoot, "held-"), which emits
+// held-[0-9]{1,10}. Match both formats while still validating every anchor.
+var prelaunchArchive = regexp.MustCompile(`^held-([a-zA-Z0-9]{6}|[0-9]{1,10})$`)
+
+// preservePrelaunchAgentAnchors moves closed identities into mkdtemp directories.
+// Require at least one matching backup and reject conflicting same-agent evidence.
+// Never choose by age or restore anything from the archive.
+func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expected fleetbroker.AgentAnchor) (string, error) {
+	base := filepath.Join(root, ".octogee-prelaunch-anchors")
+	if err := runtimerestore.AssertUserStorePath(root, base); err != nil {
+		return "held-dir", err
+	}
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "held-dir-missing", err
+		}
+		return "held-dir", err
+	}
+	found := false
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return "held-dir", err
+		}
+		if !entry.IsDir() || !prelaunchArchive.MatchString(entry.Name()) {
+			continue
+		}
+		file := filepath.Join(base, entry.Name(), expected.AgentID+".sqlite")
+		if _, err := os.Lstat(file); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return "held-dir", err
+		}
+		if err := h.verifyStandaloneAnchor(ctx, root, file, expected); err != nil {
+			return "held-mismatch", err
+		}
+		found = true
+	}
+	if !found {
+		return "held-missing", errHandoff
+	}
+	return "", nil
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,9 +35,11 @@ const (
 )
 
 var (
-	rsyncCredentialRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
-	validHexNonceRe   = regexp.MustCompile(`^[a-f0-9]{32}$`)
-	certPemBlockRe    = regexp.MustCompile(`^-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n?$`)
+	rsyncCredentialRe         = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+	validHexNonceRe           = regexp.MustCompile(`^[a-f0-9]{32}$`)
+	migrationProgressPhaseRe  = regexp.MustCompile(`^[a-zA-Z0-9:-]{1,80}$`)
+	migrationProgressSourceRe = regexp.MustCompile(`^[a-zA-Z0-9.-]{1,253}$`)
+	certPemBlockRe            = regexp.MustCompile(`^-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n?$`)
 )
 
 type MigrationHTTPState struct {
@@ -56,13 +59,16 @@ type MigrationHTTPState struct {
 	WaitGatewayReady func(context.Context) error
 	Log              func(string)
 
-	// Set by the Kind-only runner and signed HTTP fixtures.
-	finalCandidate *finalTransferCandidate
-	transferMu     sync.Mutex
-	receiving      *rsyncImportSession
-	rsyncAttempts  map[transferScope]rsyncAttempt
-	// Accessed only under transferMu, one successful outgoing proof per slug.
+	finalCandidate  *finalTransferCandidate
+	transferMu      sync.Mutex
+	receiving       map[string]*rsyncImportSession
+	slugBusy        map[string]bool
+	podExclusive    bool
+	transferMuxes   map[netip.AddrPort]*transferMux
+	rsyncAttempts   map[transferScope]rsyncAttempt
 	verifiedExports map[string]sourceExportReceipt
+	chatMu          sync.Mutex
+	chatHolds       map[string]*chatHold
 	activeRelease   *activeSurgeRelease
 }
 
@@ -112,7 +118,11 @@ func NewMigrationHTTPState(
 		ReadImportPermit: permitFn,
 		WaitGatewayReady: waitReadyFn,
 		Log:              logFn,
+		receiving:        make(map[string]*rsyncImportSession),
+		slugBusy:         make(map[string]bool),
+		transferMuxes:    make(map[netip.AddrPort]*transferMux),
 		rsyncAttempts:    make(map[transferScope]rsyncAttempt),
+		verifiedExports:  make(map[string]sourceExportReceipt),
 	}
 }
 
@@ -120,15 +130,422 @@ func (m *MigrationHTTPState) verifyMigration(w http.ResponseWriter, r *http.Requ
 	return ParseAndVerifyMigrationBody(w, r, gatewayID, m.PublicKey, m.GatewayID, m.Log, scopeFn, maxBytes, nil)
 }
 
-func (m *MigrationHTTPState) migrationImportBusy() bool {
-	if !m.transferMu.TryLock() {
+func (m *MigrationHTTPState) isIsolatedGateway() bool {
+	return m.Lifecycle != nil && m.Lifecycle.Isolated
+}
+
+func (m *MigrationHTTPState) tryLockSlug(slug string) bool {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if m.podExclusive || m.slugBusy[slug] {
+		return false
+	}
+	if m.slugBusy == nil {
+		m.slugBusy = make(map[string]bool)
+	}
+	m.slugBusy[slug] = true
+	return true
+}
+
+func (m *MigrationHTTPState) unlockSlug(slug string) {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	delete(m.slugBusy, slug)
+}
+
+func (m *MigrationHTTPState) tryLockPodExclusive() bool {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if m.podExclusive || len(m.slugBusy) > 0 {
+		return false
+	}
+	m.podExclusive = true
+	return true
+}
+
+func (m *MigrationHTTPState) unlockPodExclusive() {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	m.podExclusive = false
+}
+
+func (m *MigrationHTTPState) tryLockOperation(slug string, podWide bool) bool {
+	if podWide {
+		return m.tryLockPodExclusive()
+	}
+	return m.tryLockSlug(slug)
+}
+
+func (m *MigrationHTTPState) unlockOperation(slug string, podWide bool) {
+	if podWide {
+		m.unlockPodExclusive()
+		return
+	}
+	m.unlockSlug(slug)
+}
+
+type configLockWaiter struct {
+	write bool
+	ch    chan struct{}
+}
+
+type configRWLock struct {
+	mu           sync.Mutex
+	readers      int
+	writerActive bool
+	waiters      []configLockWaiter
+}
+
+func (l *configRWLock) rlock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	if !l.writerActive && len(l.waiters) == 0 {
+		l.readers++
+		l.mu.Unlock()
+		return nil
+	}
+	w := configLockWaiter{write: false, ch: make(chan struct{})}
+	l.waiters = append(l.waiters, w)
+	l.mu.Unlock()
+
+	select {
+	case <-w.ch:
+		return nil
+	case <-ctx.Done():
+		l.mu.Lock()
+		if !l.removeWaiterLocked(w.ch) {
+			l.runlockLocked()
+		}
+		l.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (l *configRWLock) runlock() {
+	l.mu.Lock()
+	l.runlockLocked()
+	l.mu.Unlock()
+}
+
+func (l *configRWLock) runlockLocked() {
+	l.readers--
+	if l.readers == 0 {
+		l.wakeLocked()
+	}
+}
+
+func (l *configRWLock) lock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	if !l.writerActive && l.readers == 0 && len(l.waiters) == 0 {
+		l.writerActive = true
+		l.mu.Unlock()
+		return nil
+	}
+	w := configLockWaiter{write: true, ch: make(chan struct{})}
+	l.waiters = append(l.waiters, w)
+	l.mu.Unlock()
+
+	select {
+	case <-w.ch:
+		return nil
+	case <-ctx.Done():
+		l.mu.Lock()
+		if l.removeWaiterLocked(w.ch) {
+			l.wakeLocked()
+		} else {
+			l.unlockLocked()
+		}
+		l.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (l *configRWLock) tryLock() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.writerActive || l.readers != 0 || len(l.waiters) != 0 {
+		return false
+	}
+	l.writerActive = true
+	return true
+}
+
+func (l *configRWLock) unlock() {
+	l.mu.Lock()
+	l.unlockLocked()
+	l.mu.Unlock()
+}
+
+func (l *configRWLock) unlockLocked() {
+	l.writerActive = false
+	l.wakeLocked()
+}
+
+func (l *configRWLock) removeWaiterLocked(ch chan struct{}) bool {
+	for i, w := range l.waiters {
+		if w.ch == ch {
+			l.waiters = append(l.waiters[:i], l.waiters[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func (l *configRWLock) wakeLocked() {
+	if l.writerActive || len(l.waiters) == 0 {
+		return
+	}
+	if l.waiters[0].write {
+		if l.readers > 0 {
+			return
+		}
+		w := l.waiters[0]
+		l.waiters = l.waiters[1:]
+		l.writerActive = true
+		close(w.ch)
+		return
+	}
+	for len(l.waiters) > 0 && !l.waiters[0].write {
+		w := l.waiters[0]
+		l.waiters = l.waiters[1:]
+		l.readers++
+		close(w.ch)
+	}
+}
+
+func (m *MigrationHTTPState) rlockConfig(ctx context.Context) error {
+	if m.Lifecycle == nil {
+		return errRefuseStage
+	}
+	return m.Lifecycle.configLock.rlock(ctx)
+}
+
+func (m *MigrationHTTPState) runlockConfig() {
+	m.Lifecycle.configLock.runlock()
+}
+
+func (m *MigrationHTTPState) lockConfig(ctx context.Context) error {
+	if m.Lifecycle == nil {
+		return errRefuseStage
+	}
+	return m.Lifecycle.configLock.lock(ctx)
+}
+
+func (m *MigrationHTTPState) unlockConfig() {
+	m.Lifecycle.configLock.unlock()
+}
+
+func (m *MigrationHTTPState) getReceiving(slug string) *rsyncImportSession {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	return m.receiving[slug]
+}
+
+func (m *MigrationHTTPState) setReceiving(slug string, s *rsyncImportSession) {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if s == nil {
+		delete(m.receiving, slug)
+		return
+	}
+	if m.receiving == nil {
+		m.receiving = make(map[string]*rsyncImportSession)
+	}
+	m.receiving[slug] = s
+}
+
+func (m *MigrationHTTPState) clearReceivingIf(slug string, s *rsyncImportSession) bool {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if m.receiving[slug] != s {
+		return false
+	}
+	delete(m.receiving, slug)
+	return true
+}
+
+func (m *MigrationHTTPState) hasAnyReceiving() bool {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	return len(m.receiving) > 0
+}
+
+func (m *MigrationHTTPState) hasReceivingFor(slug string, podWide bool) bool {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if podWide {
+		return len(m.receiving) > 0
+	}
+	return m.receiving[slug] != nil
+}
+
+func (m *MigrationHTTPState) closeAllReceiving() {
+	m.transferMu.Lock()
+	sessions := make([]*rsyncImportSession, 0, len(m.receiving))
+	for slug, s := range m.receiving {
+		sessions = append(sessions, s)
+		delete(m.receiving, slug)
+	}
+	m.transferMu.Unlock()
+	for _, s := range sessions {
+		if s != nil {
+			s.close()
+		}
+	}
+}
+
+func (m *MigrationHTTPState) getVerifiedExport(slug string) (sourceExportReceipt, bool, error) {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if r, ok := m.verifiedExports[slug]; ok {
+		return r.clone(), true, nil
+	}
+	if m.OpenClawDir == "" || m.GatewayID == "" || m.LookupEnv == nil {
+		return sourceExportReceipt{}, false, nil
+	}
+	file, err := publicationFile(m.OpenClawDir, slug, verifiedExportFile)
+	if err != nil {
+		return sourceExportReceipt{}, false, err
+	}
+	var r sourceExportReceipt
+	if err := readReceipt(file, &r); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return sourceExportReceipt{}, false, nil
+		}
+		var syntaxErr *json.SyntaxError
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+			return sourceExportReceipt{}, false, nil
+		}
+		return sourceExportReceipt{}, false, err
+	}
+	if !r.valid() || r.Custody.GatewayID != m.GatewayID || r.Custody.PodUID != m.LookupEnv("POD_UID") {
+		return sourceExportReceipt{}, false, nil
+	}
+	if m.verifiedExports == nil {
+		m.verifiedExports = make(map[string]sourceExportReceipt)
+	}
+	m.verifiedExports[slug] = r.clone()
+	return r.clone(), true, nil
+}
+
+func (m *MigrationHTTPState) setVerifiedExport(slug string, r sourceExportReceipt) error {
+	if !r.valid() {
+		return errRefuseStage
+	}
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if m.OpenClawDir != "" {
+		file, err := publicationFile(m.OpenClawDir, slug, verifiedExportFile)
+		if err != nil {
+			return err
+		}
+		if err := writeReceipt(file, r); err != nil {
+			return err
+		}
+	}
+	if m.verifiedExports == nil {
+		m.verifiedExports = make(map[string]sourceExportReceipt)
+	}
+	m.verifiedExports[slug] = r.clone()
+	return nil
+}
+
+func (m *MigrationHTTPState) deleteVerifiedExport(slug string) error {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if m.OpenClawDir != "" {
+		file, err := publicationFile(m.OpenClawDir, slug, verifiedExportFile)
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	delete(m.verifiedExports, slug)
+	return nil
+}
+
+func (m *MigrationHTTPState) openTransferSession(tmp, stage string, bind netip.AddrPort, source netip.Addr, credentials transferCredentials) (*transferListener, error) {
+	if !bind.IsValid() {
+		return nil, errors.New("invalid transfer parameters")
+	}
+	config, err := prepareSessionConfig(tmp, stage, credentials)
+	if err != nil {
+		return nil, err
+	}
+	l := newTransferListener(config, source, credentials)
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if bind.Port() != 0 {
+		if existing := m.transferMuxes[bind]; existing != nil && existing.addSession(l) {
+			return l, nil
+		}
+	}
+	var mux *transferMux
+	onEmpty := func() {
+		if bind.Port() == 0 {
+			return
+		}
+		m.transferMu.Lock()
+		if m.transferMuxes[bind] == mux {
+			delete(m.transferMuxes, bind)
+		}
+		m.transferMu.Unlock()
+	}
+	mux, err = newTransferMux(bind, onEmpty)
+	if err != nil {
+		return nil, err
+	}
+	if !mux.addSession(l) {
+		return nil, errors.New("transfer listener unavailable")
+	}
+	if bind.Port() != 0 {
+		if m.transferMuxes == nil {
+			m.transferMuxes = make(map[netip.AddrPort]*transferMux)
+		}
+		m.transferMuxes[bind] = mux
+	}
+	return l, nil
+}
+
+func (m *MigrationHTTPState) migrationImportBusyFor(slug string) bool {
+	m.transferMu.Lock()
+	defer m.transferMu.Unlock()
+	if m.podExclusive {
 		return true
 	}
-	defer m.transferMu.Unlock()
-	return m.receiving != nil
+	if m.isIsolatedGateway() {
+		return len(m.slugBusy) > 0 || len(m.receiving) > 0
+	}
+	return m.slugBusy[slug] || m.receiving[slug] != nil
 }
+
 func (m *MigrationHTTPState) hasQuietTargetImportState(slug string) bool {
-	return m.Runtime != nil && !slices.Contains(m.Runtime.MountedUsers(), slug) && !m.migrationImportBusy()
+	return m.Runtime != nil && !slices.Contains(m.Runtime.MountedUsers(), slug) && !m.migrationImportBusyFor(slug)
+}
+
+type activeSessionReader struct{ rpc GatewayRPCClient }
+
+func (r activeSessionReader) ReadAgentSessions(ctx context.Context, _, agentID string) ([]prestopflush.AgentSession, error) {
+	if r.rpc == nil {
+		return nil, errors.New("gateway session activity unavailable")
+	}
+	active, err := r.rpc.ActiveSessions(ctx, agentID)
+	if err != nil {
+		return nil, err
+	}
+	sessions := make([]prestopflush.AgentSession, 0, len(active))
+	for _, s := range active {
+		sessions = append(sessions, prestopflush.AgentSession{Key: s.Key, Status: "running"})
+	}
+	return sessions, nil
 }
 
 func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Request, pathGW string) {
@@ -161,6 +578,7 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 	}
 	qRes, err := prestopflush.QuiesceUserSessions(r.Context(), env.Slug, prestopflush.QuiesceOptions{
 		StateDir: m.OpenClawDir,
+		Reader:   activeSessionReader{rpc: m.RPC},
 		Timeout:  time.Duration(timeoutMs) * time.Millisecond,
 		LogFn:    m.Log,
 	})
@@ -169,7 +587,7 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if qRes.Drained && stopMM {
-		if err := m.setUserChannels(r.Context(), env.Slug, false, nil); err != nil {
+		if err := m.drainUserChat(r.Context(), env.Slug, env.MigrationID); err != nil {
 			writeJSON(w, 500, map[string]string{"error": "channel quiescence not confirmed"})
 			return
 		}
@@ -207,15 +625,21 @@ func (m *MigrationHTTPState) HandleFlush(w http.ResponseWriter, r *http.Request,
 	}
 	var surge *configuredSurge
 	if reason == "migration-converge" && m.finalCandidate != nil && m.Lifecycle != nil && m.Lifecycle.IsConfiguredUser(env.Slug) {
-		if !m.transferMu.TryLock() {
+		if !m.tryLockPodExclusive() {
 			busyImport(w)
 			return
 		}
-		defer m.transferMu.Unlock()
+		defer m.unlockPodExclusive()
 		var err error
 		surge, err = m.surgeAuthority(r.Context(), transferScope{env.MigrationID, env.Slug, "converge"}, false, true)
-		if err != nil || m.receiving != nil {
+		if err != nil || m.hasAnyReceiving() {
 			busyImport(w)
+			return
+		}
+	}
+	if reason == "shared-durable-rebuild" || reason == "builder-durable-rebuild" {
+		if err := m.checkpointColdTranscripts(r.Context(), env.Slug); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "cold transcript checkpoint failed"})
 			return
 		}
 	}
@@ -423,15 +847,20 @@ func (m *MigrationHTTPState) HandleActivateImport(w http.ResponseWriter, r *http
 		incompleteImport(w)
 		return
 	}
-	if !m.transferMu.TryLock() {
+	if !m.tryLockSlug(env.Slug) {
 		busyImport(w)
 		return
 	}
-	defer m.transferMu.Unlock()
-	if m.receiving != nil {
+	defer m.unlockSlug(env.Slug)
+	if m.getReceiving(env.Slug) != nil {
 		busyImport(w)
 		return
 	}
+	if err := m.lockConfig(r.Context()); err != nil {
+		busyImport(w)
+		return
+	}
+	defer m.unlockConfig()
 	scope := transferScope{env.MigrationID, env.Slug, "final"}
 	d, err := m.openSharedDelivery(r.Context(), scope, m.finalCandidate.ops)
 	if err != nil || d.tx == nil || d.publish(r.Context(), "", d.tx.Expedited) != nil {
@@ -446,23 +875,38 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	// Account erasure and target cleanup have different admission and
-	// receipt requirements. Neither may fall through to source retirement.
-	if !m.transferMu.TryLock() {
+	podWide := m.isIsolatedGateway()
+	if !m.tryLockOperation(env.Slug, podWide) {
+		m.syncFailure("unmount-lock", errRefuseStage)
 		busyImport(w)
 		return
 	}
-	defer m.transferMu.Unlock()
-	if m.receiving != nil {
+	defer m.unlockOperation(env.Slug, podWide)
+	if m.hasReceivingFor(env.Slug, podWide) {
+		m.syncFailure("unmount-receiving", errRefuseStage)
 		busyImport(w)
+		return
+	}
+	if err := m.lockConfig(r.Context()); err != nil {
+		m.syncFailure("unmount-config-lock", err)
+		busyImport(w)
+		return
+	}
+	defer m.unlockConfig()
+	if _, confirming := env.Parsed["suspension"]; confirming {
+		m.confirmSharedSuspension(w, r, env)
 		return
 	}
 	if _, erasing := env.Parsed["agentStoreErasure"]; erasing {
-		delete(m.verifiedExports, env.Slug)
+		if err := m.deleteVerifiedExport(env.Slug); err != nil {
+			busyImport(w)
+			return
+		}
 		m.handleErasure(w, r, env)
 		return
 	}
 	if m.finalCandidate == nil {
+		m.syncFailure("unmount-no-final-candidate", errRefuseStage)
 		busyImport(w)
 		return
 	}
@@ -471,11 +915,13 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 	if err == nil && !cancelled {
 		wasMounted, err = m.unmountSource(r.Context(), env.Slug, env.MigrationID)
 	}
+	if err == nil {
+		err = m.deleteVerifiedExport(env.Slug)
+	}
 	if err != nil {
 		busyImport(w)
 		return
 	}
-	delete(m.verifiedExports, env.Slug)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"migrationId": env.MigrationID,
 		"slug":        env.Slug,
@@ -507,7 +953,7 @@ func (m *MigrationHTTPState) HandleMigrationProgress(w http.ResponseWriter, r *h
 	source, _ := env.Parsed["source"].(string)
 	status, _ := env.Parsed["status"].(string)
 	validStatuses := map[string]bool{"pending": true, "running": true, "done": true, "failed": true, "skipped": true}
-	if phase == "" || source == "" || !validStatuses[status] {
+	if !migrationProgressPhaseRe.MatchString(phase) || !migrationProgressSourceRe.MatchString(source) || !validStatuses[status] {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid migration progress"})
 		return
 	}
@@ -529,22 +975,37 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 		writeJSON(w, 400, map[string]string{"error": "invalid role"})
 		return
 	}
-	if !m.transferMu.TryLock() {
+	podWide := m.isIsolatedGateway()
+	if !m.tryLockOperation(env.Slug, podWide) {
 		busyImport(w)
 		return
 	}
-	defer m.transferMu.Unlock()
-	if m.receiving != nil || m.Lifecycle == nil || m.RPC == nil {
+	defer m.unlockOperation(env.Slug, podWide)
+	if m.hasReceivingFor(env.Slug, podWide) || m.Lifecycle == nil || m.RPC == nil {
 		busyImport(w)
 		return
 	}
-	delete(m.verifiedExports, env.Slug)
+	if err := m.deleteVerifiedExport(env.Slug); err != nil {
+		busyImport(w)
+		return
+	}
 	if m.Lifecycle.Gitea != nil {
 		if _, err := m.Lifecycle.Gitea.EnsureHTTPToken(r.Context(), env.Slug, giteabroker.EnsureTokenOptions{ForceRefresh: true}); err != nil {
 			writeJSON(w, 500, map[string]string{"error": "source control unavailable"})
 			return
 		}
 	}
+	chat := m.chatHold(env.Slug)
+	if err := chat.lock(r.Context()); err != nil {
+		busyImport(w)
+		return
+	}
+	defer chat.unlock()
+	if err := m.lockConfig(r.Context()); err != nil {
+		busyImport(w)
+		return
+	}
+	defer m.unlockConfig()
 	if role == "target" {
 		uid, err := m.resumeAssigned(r.Context(), env.Slug, env.MigrationID, 0)
 		if err != nil {
@@ -556,14 +1017,22 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 			return
 		}
 	} else {
-		if _, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug); !errors.Is(err, os.ErrNotExist) {
-			if err != nil || m.finalCandidate == nil || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops) != nil {
+		_, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug)
+		switch {
+		case err == nil:
+			if m.finalCandidate == nil || chat.heldByOther(env.MigrationID) || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops, func() { chat.resumed(env.MigrationID) }) != nil {
 				busyImport(w)
 				return
 			}
-		} else if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
-			writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
+		case !errors.Is(err, os.ErrNotExist):
+			busyImport(w)
 			return
+		case !chat.heldByOther(env.MigrationID):
+			chat.resumed(env.MigrationID)
+			if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
+				writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
+				return
+			}
 		}
 	}
 	if _, err := m.voiceTransition(r.Context(), env.Slug, env.MigrationID, "resume"); err != nil {
@@ -594,9 +1063,23 @@ func (m *MigrationHTTPState) HandleRestore(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_fresh_runtime_store_restore"})
 			return
 		}
-		result, err := m.restoreFresh(r.Context(), d)
+		result, err := m.restoreDispatched(r.Context(), d)
 		if err != nil {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "fresh target restore not confirmed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+	if strings.HasPrefix(env.MigrationID, "mig-builder-return-") {
+		d, err := parseDisklessDispatch(env, rawSnap, m.GatewayID)
+		if err != nil || r.URL.Path != "/resume-restore/"+m.GatewayID {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_diskless_return"})
+			return
+		}
+		result, err := m.restoreDispatched(r.Context(), d)
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "diskless return not confirmed"})
 			return
 		}
 		writeJSON(w, http.StatusOK, result)
@@ -609,7 +1092,7 @@ func (m *MigrationHTTPState) HandleRestore(w http.ResponseWriter, r *http.Reques
 	}
 	if m.Lifecycle != nil {
 		m.Lifecycle.SeedSnapshot(snap)
-		if err := m.Lifecycle.MountOrConvergeUser(r.Context(), uid, env.Slug, ""); err != nil {
+		if err := m.Lifecycle.MountOrConvergeUser(r.Context(), uid, env.Slug, ""); err != nil && !errors.Is(err, errProjectClonesPending) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "restore failed", "message": err.Error()})
 			return
 		}
@@ -725,14 +1208,14 @@ func (m *MigrationHTTPState) HandleCompleteSurgeHandoff(w http.ResponseWriter, r
 		return
 	}
 	if m.finalCandidate != nil && m.Lifecycle != nil && m.Lifecycle.Isolated {
-		if !m.transferMu.TryLock() {
+		if !m.tryLockPodExclusive() {
 			busyImport(w)
 			return
 		}
-		defer m.transferMu.Unlock()
+		defer m.unlockPodExclusive()
 		m.freshMu.Lock()
 		defer m.freshMu.Unlock()
-		if m.receiving != nil || m.completeConfiguredSurge(r.Context(), parsed.MigrationID, parsed.TargetPodUID) != nil {
+		if m.hasAnyReceiving() || m.completeConfiguredSurge(r.Context(), parsed.MigrationID, parsed.TargetPodUID) != nil {
 			busyImport(w)
 			return
 		}
@@ -1066,13 +1549,13 @@ func (m *MigrationHTTPState) surgeControl(ctx context.Context, req surgeopenclaw
 	if (inspect || reserve) && (!target || op != "hold") || op == "resume" && target || op == "unreserve" && !target || !slices.Contains([]string{"hold", "resume", "unreserve"}, op) {
 		return empty, errFresh
 	}
-	if !m.transferMu.TryLock() {
+	if !m.tryLockPodExclusive() {
 		return empty, errRefuseStage
 	}
-	defer m.transferMu.Unlock()
+	defer m.unlockPodExclusive()
 	m.freshMu.Lock()
 	defer m.freshMu.Unlock()
-	if m.receiving != nil && !inspect {
+	if m.hasAnyReceiving() && !inspect {
 		return empty, errRefuseStage
 	}
 	if m.finalCandidate != nil && op == "unreserve" {

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -116,6 +117,81 @@ func TestBuilderProjectionVerification(t *testing.T) {
 	}
 }
 
+type sharedProjectionRPC struct {
+	projectionRPC
+	owners       []DegradedSecretOwner
+	statusErr    error
+	recoverAfter int
+}
+
+func (r *sharedProjectionRPC) DegradedSecretsStatus(context.Context) ([]DegradedSecretOwner, error) {
+	if r.recoverAfter > 0 && r.reloads > r.recoverAfter {
+		return nil, r.statusErr
+	}
+	return r.owners, r.statusErr
+}
+
+func TestSharedProjectionSecretWarnings(t *testing.T) {
+	profile := func(agent string) DegradedSecretOwner {
+		return DegradedSecretOwner{OwnerKind: "account", OwnerID: `["/home/node/.openclaw/agents/` + agent + `/agent/openclaw-agent.sqlite","anthropic:default"]`, State: "unavailable"}
+	}
+	memoryCapability := func(agent string, paths ...string) DegradedSecretOwner {
+		if len(paths) == 0 {
+			paths = []string{"agents.entries." + agent + ".memory.search.remote.apiKey"}
+		}
+		return DegradedSecretOwner{OwnerKind: "capability", OwnerID: "memory-provider:" + agent, State: "unavailable", Paths: paths}
+	}
+	sandboxCapability := func(agent string, paths ...string) DegradedSecretOwner {
+		if len(paths) == 0 {
+			paths = []string{"agents.entries." + agent + ".sandbox.ssh.identityData"}
+		}
+		return DegradedSecretOwner{OwnerKind: "capability", OwnerID: "agent-sandbox:" + agent, State: "unavailable", Paths: paths}
+	}
+	for name, tc := range map[string]struct {
+		owners       []DegradedSecretOwner
+		recoverAfter int
+		err          error
+		want         error
+	}{
+		"inactive surfaces only":     {},
+		"a key refused twice":        {owners: []DegradedSecretOwner{profile("octogee-alice-proj-tide-coach")}, recoverAfter: 2},
+		"another user's agents":      {owners: []DegradedSecretOwner{profile("octogee-bob-coach"), profile("octogee-bob-proj-tide-coach")}},
+		"another user's memory":      {owners: []DegradedSecretOwner{memoryCapability("octogee-bob-coach"), memoryCapability("octogee-bob-proj-tide-coach")}},
+		"another user's sandbox":     {owners: []DegradedSecretOwner{sandboxCapability("octogee-bob-proj-tide-coach")}},
+		"similarly named user":       {owners: []DegradedSecretOwner{profile("octogee-alice2-coach"), memoryCapability("octogee-alice2-coach")}},
+		"moving user's coach":        {owners: []DegradedSecretOwner{profile("octogee-alice-coach")}, want: errUnconfirmed},
+		"moving user's project":      {owners: []DegradedSecretOwner{profile("octogee-bob-coach"), profile("octogee-alice-proj-tide-coach")}, want: errUnconfirmed},
+		"moving user's memory":       {owners: []DegradedSecretOwner{memoryCapability("octogee-alice-proj-tide-coach")}, want: errUnconfirmed},
+		"inherited default memory":   {owners: []DegradedSecretOwner{memoryCapability("octogee-bob-coach", "memory.search.remote.apiKey")}, want: errUnconfirmed},
+		"inherited default sandbox":  {owners: []DegradedSecretOwner{sandboxCapability("octogee-bob-coach", "agents.defaults.sandbox.ssh.identityData")}, want: errUnconfirmed},
+		"mixed agent and global mem": {owners: []DegradedSecretOwner{memoryCapability("octogee-bob-coach", "agents.entries.octogee-bob-coach.memory.search.remote.apiKey", "memory.search.remote.headers.Authorization")}, want: errUnconfirmed},
+		"mismatched capability path": {owners: []DegradedSecretOwner{memoryCapability("octogee-bob-coach", "agents.entries.octogee-bob-coach.sandbox.ssh.identityData")}, want: errUnconfirmed},
+		"empty capability paths":     {owners: []DegradedSecretOwner{{OwnerKind: "capability", OwnerID: "memory-provider:octogee-bob-coach", State: "unavailable"}}, want: errUnconfirmed},
+		"cross-user capability path": {owners: []DegradedSecretOwner{memoryCapability("octogee-bob-coach", "agents.entries.octogee-alice-coach.memory.search.remote.apiKey")}, want: errUnconfirmed},
+		"unrecognized memory agent":  {owners: []DegradedSecretOwner{memoryCapability("main")}, want: errUnconfirmed},
+		"slot-wide capability":       {owners: []DegradedSecretOwner{{OwnerKind: "capability", OwnerID: "web-search:perplexity", State: "unavailable", Paths: []string{"tools.web.search.perplexity.apiKey"}}}, want: errUnconfirmed},
+		"unrecognized agent":         {owners: []DegradedSecretOwner{profile("main")}, want: errUnconfirmed},
+		"slot-wide owner":            {owners: []DegradedSecretOwner{{OwnerKind: "provider", OwnerID: "openai", State: "unavailable"}}, want: errUnconfirmed},
+		"unattributable account":     {owners: []DegradedSecretOwner{{OwnerKind: "account", OwnerID: "mattermost:default", State: "unavailable"}}, want: errUnconfirmed},
+		"degraded status unreadable": {err: errRefuseStage, want: errUnconfirmed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rpc := &sharedProjectionRPC{owners: tc.owners, statusErr: tc.err, recoverAfter: tc.recoverAfter}
+				rpc.cfg = map[string]any{"agents": map[string]any{"entries": map[string]any{"octogee-alice-coach": map[string]any{"workspace": "/state/customers/alice"}}}}
+				d := &sharedDelivery{
+					m:     &MigrationHTTPState{RPC: rpc, OpenClawDir: "/state"},
+					scope: transferScope{slug: "alice"},
+					specs: []GatewayRetainedAgentSpec{{AgentID: "octogee-alice-coach", Workspace: "/state/customers/alice"}},
+				}
+				if err := d.verifyProjection(t.Context(), &sourcetransferstage.SharedProjection{Slug: "alice"}); !errors.Is(err, tc.want) {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
+			})
+		})
+	}
+}
+
 type deliveryOps struct{ runtimerestore.AnchorOps }
 
 func (o deliveryOps) QueryPostgresStore(_ context.Context, a runtimerestore.PostgresAnchor, sql string) ([]map[string]any, error) {
@@ -170,10 +246,12 @@ func TestImportPreparesRestoredRosterBeforeSubscriptions(t *testing.T) {
 }
 
 type deliveryRPC struct {
+	channelMu    sync.Mutex
 	profiled     []string
 	started      int
 	delayRestart bool
 	stopBlocked  bool
+	connecting   bool
 	stops        int
 	tide         bool
 	GatewayRPCClient
@@ -249,14 +327,16 @@ func (r *deliveryRPC) ConfigPatch(_ context.Context, patch any, base string, pat
 func (r *deliveryRPC) SecretsReload(context.Context) (SecretsReloadResult, error) {
 	return SecretsReloadResult{OK: true}, nil
 }
+func (r *deliveryRPC) ChannelsStatusConnectionGeneration() int64 { return 1 }
+
 func (r *deliveryRPC) ChannelsStatus(context.Context) (any, error) {
 	start := r.started
 	if r.delayRestart {
 		start = 0
 	}
-	channels := []any{map[string]any{"lastStartAt": float64(start), "accountId": "alice-coach", "running": r.ready, "connected": r.ready}}
+	channels := []any{map[string]any{"lastStartAt": float64(start), "accountId": "alice-coach", "running": r.ready, "connected": r.ready && !r.connecting}}
 	if r.tide {
-		channels = append(channels, map[string]any{"lastStartAt": float64(start), "accountId": "alice-proj-tide", "running": r.ready, "connected": r.ready})
+		channels = append(channels, map[string]any{"lastStartAt": float64(start), "accountId": "alice-proj-tide", "running": r.ready, "connected": r.ready && !r.connecting})
 	}
 	return map[string]any{"channelAccounts": map[string]any{"mattermost": channels}}, nil
 }
@@ -264,6 +344,8 @@ func (r *deliveryRPC) ChannelsStart(_ context.Context, channel, account string) 
 	if channel != "mattermost" || account != "alice-coach" && !(r.tide && account == "alice-proj-tide") {
 		return false, errRefuseStage
 	}
+	r.channelMu.Lock()
+	defer r.channelMu.Unlock()
 	r.started++
 	return true, nil
 }
@@ -281,6 +363,63 @@ func (r *deliveryRPC) ChannelsStop(ctx context.Context, channel, id string) erro
 	if r.stopBlocked || channel != "mattermost" || !ownedAccount(id, "alice") {
 		return errRefuseStage
 	}
+	r.channelMu.Lock()
+	defer r.channelMu.Unlock()
 	r.stops++
 	return nil
+}
+
+func TestBuilderPatchingRebindsSignedRetryAttempt(t *testing.T) {
+	root := t.TempDir()
+	slot := filepath.Join(root, ".migration-publications", "alice", "publishing")
+	if err := os.MkdirAll(slot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	baseTx := func(phase, attempt string) *publication {
+		return &publication{
+			stageReceipt: stageReceipt{
+				Slug:      "alice",
+				Phase:     phase,
+				Expedited: true,
+				Preserve:  true,
+				Attempt:   attempt,
+			},
+			root:    root,
+			dir:     slot,
+			current: func(context.Context) error { return nil },
+		}
+	}
+
+	// Post-commit "applied" must still reject a different attempt ID.
+	applied := baseTx("applied", "attempt-1")
+	m := &MigrationHTTPState{OpenClawDir: root, Lifecycle: &LifecycleService{inFlightSlugs: map[string]bool{}, inFlightUIDs: map[string]bool{}, appliedFP: map[string]string{}}}
+	d := &sharedDelivery{
+		m:       m,
+		tx:      applied,
+		scope:   transferScope{slug: "alice"},
+		claim:   transferClaim{custody: sourcetransferstage.IdentityCustody{UID: "uid-1"}},
+		builder: &builderAdmission{attempt: "attempt-2", preserve: true},
+	}
+	if err := d.publish(t.Context(), "", true); !errors.Is(err, errRefuseStage) {
+		t.Fatalf("applied phase accepted different attempt: %v", err)
+	}
+	if applied.Attempt != "attempt-1" {
+		t.Fatalf("applied attempt mutated to %q", applied.Attempt)
+	}
+
+	// Pre-commit "patching" rebinds Attempt to the new signed retry and persists it
+	// before advancing to apply (which fails here on nil activation, after rebinding).
+	patching := baseTx("patching", "attempt-1")
+	d.tx = patching
+	_ = d.publish(t.Context(), "", true)
+	if patching.Attempt != "attempt-2" {
+		t.Fatalf("patching phase did not rebind attempt, got %q", patching.Attempt)
+	}
+	var persisted stageReceipt
+	if err := readReceipt(filepath.Join(slot, "intent.json"), &persisted); err != nil {
+		t.Fatalf("read persisted intent: %v", err)
+	}
+	if persisted.Attempt != "attempt-2" || persisted.Phase != "patching" {
+		t.Fatalf("persisted intent mismatch: %+v", persisted)
+	}
 }

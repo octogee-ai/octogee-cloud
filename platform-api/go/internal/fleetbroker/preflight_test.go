@@ -27,6 +27,9 @@ type recoveryFixture struct {
 func (f *recoveryFixture) Transaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
 	return fn(f)
 }
+func (f *recoveryFixture) ReadTransaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
+	return fn(f)
+}
 func (f *recoveryFixture) recoveryRelease(_ context.Context, id string, _ int) (*platformstate.GatewayRelease, error) {
 	return f.release[id], nil
 }

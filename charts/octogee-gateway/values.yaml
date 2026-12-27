@@ -21,6 +21,14 @@ gatewayId: ""
 # stays gateway-scoped on gatewayId, never revisionId.
 revisionId: ""
 
+# Control-plane namespace hosting octogee-api, llm-broker, mattermost, gitea,
+# gateway-router, mattermost-callback-router, and glm-controller. Empty defaults
+# to .Release.Namespace (same-namespace installs). When gateways run in an
+# isolated namespace (<control-ns>-gateways), the fleet controller passes the
+# control-plane namespace here so in-cluster service URLs and NetworkPolicy
+# peers resolve across namespaces.
+controlPlaneNamespace: ""
+
 # Where this render runs: "cluster" for a Kubernetes Deployment, "gce-vm" when
 # the fleet controller renders a gateway VM's runtime bundle from this chart.
 runtimeKind: cluster
@@ -83,6 +91,10 @@ computeClass: ""
 # for a local cluster without gVisor.
 runtimeClassName: gvisor
 computerDesktop: auto
+# Opt-in GKE Pod Snapshot sleep/wake support for cluster gateway pods.
+# Ignored when runtimeKind is "gce-vm".
+sleepEnabled: false
+podSnapshotName: ""
 
 # Pod-termination durable-flush budget. Kubernetes runs this hook before SIGTERM and
 # counts it against terminationGracePeriodSeconds, so keep timeoutSeconds below
@@ -167,7 +179,7 @@ env:
 # Ordinary isolated pods mount a persistent home claim by default.
 # For a disposable home on an isolated gVisor pod with an edge, set
 # ephemeralHomeGiB (1–6). Removing the pod discards that home.
-# Checkpoint slots and VM gateway pods use bounded emptyDir volumes.
+# VM gateway pods use a bounded emptyDir volume.
 # A VM's own home disk is separate from the gateway pod's data volume.
 
 # Per-pod sizing tier. Operator-facing enum that maps to the matching
@@ -241,10 +253,10 @@ probes:
   # restore and repair. 10s × 60 gives each identity-pure attempt 10 minutes;
   # an attempt that exceeds the budget restarts from gateway identity.
   startup:
-    initialDelaySeconds: 15
-    periodSeconds: 10
-    failureThreshold: 60
-    sharedFailureThreshold: 90
+    initialDelaySeconds: 3
+    periodSeconds: 3
+    failureThreshold: 200
+    sharedFailureThreshold: 300
     timeoutSeconds: 10
   # Non-shared liveness rides the same runner plane — a dead fleet controller
   # restarts the pod; an OpenClaw failure only drops readiness (repair stays
@@ -259,7 +271,7 @@ probes:
   # Dashboard bridge without turning ordinary cold-start work into restarts.
   readiness:
     initialDelaySeconds: 0
-    periodSeconds: 5
+    periodSeconds: 2
     failureThreshold: 3
     timeoutSeconds: 3
     successThreshold: 1
@@ -278,13 +290,13 @@ gatewayEdge:
   port: 3001
   probes:
     startup:
-      initialDelaySeconds: 5
-      periodSeconds: 10
-      failureThreshold: 60
+      initialDelaySeconds: 1
+      periodSeconds: 2
+      failureThreshold: 300
       timeoutSeconds: 2
     readiness:
       initialDelaySeconds: 0
-      periodSeconds: 10
+      periodSeconds: 2
     liveness:
       initialDelaySeconds: 0
       periodSeconds: 30
@@ -317,7 +329,7 @@ gatewayEdge:
   resources:
     requests:
       cpu: 100m
-      memory: 256Mi
+      memory: 64Mi
       ephemeral-storage: 1Gi
     limits:
       cpu: 500m
@@ -327,3 +339,66 @@ gatewayEdge:
 # Disable per gateway if a cluster doesn't support NetworkPolicy enforcement.
 networkPolicy:
   enabled: true
+
+# Ed25519 per-turn capability token signing key. Mounted ONLY into gateway-edge
+# (strictly absent from the prompt-injection-reachable OpenClaw gateway and init containers).
+turnCapability:
+  secretName: "gateway-turn-capability"
+  optional: true
+
+# Opt-in NVIDIA OpenShell workspace staging for Shared Barn gateways. Exec stays denied.
+# Locked OFF by default; when enabled: false, helm template output is 100%
+# unchanged. Allowed on shared gateways only (isolated/builder gateways
+# configure OpenShell on their GCE VM runtime bundle instead).
+openshell:
+  shared:
+    enabled: false
+    # Required when enabled: true. Remote OpenShell gateway endpoint
+    # (injected into OCTOGEE_SHARED_OPENSHELL_GATEWAY_ENDPOINT).
+    gatewayEndpoint: ""
+    # Project the gateway-specific OpenShell client certificate, key and CA.
+    mountClientTLS: false
+    # Required when enabled: true. Default OpenShell sandbox image
+    # (injected into OCTOGEE_SHARED_OPENSHELL_IMAGE).
+    image: ""
+    # Non-hidden absolute path where the read-only policy ConfigMap is mounted
+    # and passed via OCTOGEE_SHARED_OPENSHELL_POLICY.
+    policyPath: "/etc/octogee/openshell/policy.yaml"
+    # Optional OpenShell CLI command (OCTOGEE_SHARED_OPENSHELL_COMMAND).
+    command: ""
+    # Optional logical OpenShell gateway name (OCTOGEE_SHARED_OPENSHELL_GATEWAY).
+    gateway: ""
+    # Optional list of allowed sandbox images (OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST).
+    imageAllowlist: []
+    # Optional per-agent sandbox image overrides (OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES).
+    agentImages: {}
+    # Optional sandbox command timeout in seconds, 1..2147000
+    # (OCTOGEE_SHARED_OPENSHELL_TIMEOUT_SECONDS).
+    timeoutSeconds: null
+    # Optional managed remote workspace paths under /sandbox or /agent.
+    remoteWorkspaceDir: ""
+    remoteAgentWorkspaceDir: ""
+    # 4-layer Shared Barn OpenShell policy ConfigMap settings.
+    # Layer 1: Landlock hard_requirement, RW strictly ["/sandbox", "/tmp", "/dev/null"].
+    # Layer 2: Non-root process execution (run_as_user/run_as_group: sandbox).
+    # Layer 3: Default-deny egress; optional explicit binary-scoped allowlist rules
+    #          (never permitting 169.254.0.0/16, metadata hosts, or RFC1918).
+    # Layer 4: Supervisor-side credential brokering (autoProviders=false).
+    policy:
+      readOnlyPaths:
+        - "/usr"
+        - "/lib"
+        - "/lib64"
+        - "/proc"
+        - "/dev/urandom"
+        - "/etc"
+        - "/opt"
+      networkPolicies: []
+    # Scoped Kubernetes egress NetworkPolicy to the OpenShell gateway.
+    # When enabled: true, at least one of egressCidrs or egressNamespaceSelector
+    # is required; 169.254.0.0/16 is always denied.
+    networkPolicy:
+      port: 8080
+      egressCidrs: []
+      egressNamespaceSelector: {}
+      egressPodSelector: {}

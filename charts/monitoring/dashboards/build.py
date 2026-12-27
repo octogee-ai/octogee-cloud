@@ -563,6 +563,32 @@ def d_fleet():
         ts("Reconcile rate by result", [(f'sum(rate(glm_reconcile_total{{namespace="{NS}"}}[5m])) by (result)', "{{result}}")], unit="ops", legend=True),
         table("Current gateway scrape health", [(f'up{{namespace="{NS}",job=~"octogee-gateway.*"}} and on(namespace,pod) (kube_pod_status_ready{{namespace="{NS}",condition="true"}} == 1)', "{{pod}}")]),
         ts("Current gateway-edge scrape health", [(f'up{{namespace="{NS}",job=~"gateway-edge.*"}} and on(namespace,pod) (kube_pod_status_ready{{namespace="{NS}",condition="true"}} == 1)', "{{pod}}")], legend=True),
+        row("Builder Migrations (p50 / p95)"),
+        ts("Migration end-to-end duration (p50 / p95 by flow)", [
+            (f'histogram_quantile(0.50, sum by (le, flow) (rate(glm_migration_duration_seconds_bucket{{job="glm-controller",namespace="{NS}",outcome="succeeded"}}[15m])))', "p50 {{flow}}"),
+            (f'histogram_quantile(0.95, sum by (le, flow) (rate(glm_migration_duration_seconds_bucket{{job="glm-controller",namespace="{NS}",outcome="succeeded"}}[15m])))', "p95 {{flow}}"),
+        ], unit="s", w=12, h=8, legend=True, desc="End-to-end fleet controller migration duration from enqueue to completion for succeeded migrations."),
+        ts("Queue wait vs cutover pause (p95 by flow)", [
+            (f'histogram_quantile(0.95, sum by (le, flow) (rate(glm_migration_queue_wait_seconds_bucket{{job="glm-controller",namespace="{NS}"}}[15m])))', "queue wait p95 {{flow}}"),
+            (f'histogram_quantile(0.95, sum by (le, flow) (rate(glm_migration_cutover_pause_seconds_bucket{{job="glm-controller",namespace="{NS}"}}[15m])))', "cutover pause p95 {{flow}}"),
+        ], unit="s", w=12, h=8, legend=True, desc="Queue wait before first attempt vs user-visible cutover pause from source quiesce/drain to cutover commit."),
+        ts("Migration phase duration (p95 by phase)", [
+            (f'histogram_quantile(0.95, sum by (le, flow, phase) (rate(glm_migration_phase_duration_seconds_bucket{{job="glm-controller",namespace="{NS}"}}[15m])))', "{{flow}} · {{phase}}"),
+        ], unit="s", w=12, h=8, legend=True, desc="Per-phase p95 latency across SharedMove, durable rebuild, and diskless return."),
+        ts("Migration throughput & outcomes", [
+            (f'sum by (flow, outcome) (rate(glm_migration_duration_seconds_count{{job="glm-controller",namespace="{NS}"}}[15m]))', "{{flow}} ({{outcome}})"),
+            (f'sum by (flow, result) (rate(glm_migration_attempts_total{{job="glm-controller",namespace="{NS}",result!="ok"}}[15m]))', "attempt {{result}} {{flow}}"),
+        ], unit="ops", w=12, h=8, legend=True, desc="Completed migration rate by flow/outcome alongside non-ok attempt rate."),
+        ts("Product placement E2E latency (p50 / p95)", [
+            (f'histogram_quantile(0.50, sum by (le) (rate(octogee_placement_activation_duration_seconds_bucket{{job="octogee-product-controller",namespace="{NS}"}}[15m])))', "activation p50"),
+            (f'histogram_quantile(0.95, sum by (le) (rate(octogee_placement_activation_duration_seconds_bucket{{job="octogee-product-controller",namespace="{NS}"}}[15m])))', "activation p95"),
+            (f'histogram_quantile(0.50, sum by (le) (rate(octogee_placement_return_duration_seconds_bucket{{job="octogee-product-controller",namespace="{NS}"}}[15m])))', "sleep return p50"),
+            (f'histogram_quantile(0.95, sum by (le) (rate(octogee_placement_return_duration_seconds_bucket{{job="octogee-product-controller",namespace="{NS}"}}[15m])))', "sleep return p95"),
+            (f'histogram_quantile(0.50, sum by (le) (rate(octogee_placement_spot_recovery_duration_seconds_bucket{{job="octogee-product-controller",namespace="{NS}"}}[15m])))', "spot recovery p50"),
+            (f'histogram_quantile(0.95, sum by (le) (rate(octogee_placement_spot_recovery_duration_seconds_bucket{{job="octogee-product-controller",namespace="{NS}"}}[15m])))', "spot recovery p95"),
+            (f'histogram_quantile(0.50, sum by (le) (rate(octogee_shared_pool_replacement_duration_seconds_bucket{{job="octogee-product-controller",namespace="{NS}"}}[15m])))', "shared pool replacement p50"),
+            (f'histogram_quantile(0.95, sum by (le) (rate(octogee_shared_pool_replacement_duration_seconds_bucket{{job="octogee-product-controller",namespace="{NS}"}}[15m])))', "shared pool replacement p95"),
+        ], unit="s", w=24, h=8, legend=True, desc="End-to-end product placement activation, sleep return, Spot recovery, and shared pool replacement latency from octogee-product-controller."),
     ]
     return dashboard("octogee-fleet", "Gateways — Fleet / Fleet controller", p,
                      [tmpl_datasource(), tmpl_namespace()], tags=["octogee", "gateway"])

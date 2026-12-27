@@ -33,7 +33,7 @@ func archivePlan(ctx context.Context, tx *platformstate.Store, deps *ServerDeps,
 	}
 	h, l, f := u.Home, u.ActivationLease, u.Fences
 	mig, disk := h.HomeMigration, h.HomeDisk
-	if l["status"] != "parked" || l["targetGatewayId"] != root.GatewayID || h.HomeStorage != nil || len(h.HomeErasure) > 0 || mig != nil && (mig["phase"] != "complete" || mig["target"] != nil || mig["source"] != nil || mig["copy"] != nil || mig["id"] != nil) || f.SourceTransferFence != nil || f.Migration != nil || f.RestoreFence != nil || f.RuntimeReset != nil || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" || !positiveIdentity.MatchString(asString(disk["id"])) {
+	if l["status"] != "parked" || l["targetGatewayId"] != root.GatewayID || h.HomeStorage != nil || len(h.HomeErasure) > 0 || mig != nil && (mig["phase"] != "complete" || mig["target"] != nil || mig["source"] != nil || mig["copy"] != nil || mig["id"] != nil) || f.Migration != nil || f.RestoreFence != nil || f.RuntimeResetPending() || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" || !positiveIdentity.MatchString(asString(disk["id"])) {
 		return nil, computerConflict("Home archive requires an idle owner with a retained disk")
 	}
 	if old := h.HomeArchive; old != nil {

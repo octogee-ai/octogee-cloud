@@ -436,6 +436,16 @@ func (r *JournalRepo) ListFailedSourceResumes(ctx context.Context) ([]OperationR
 	return decodeOperationRows(rows), nil
 }
 
+// HasGatewayMigration also covers source gateways and legacy moves whose
+// top-level gateway or owner indexes are absent. Include every status.
+func (r *JournalRepo) HasGatewayMigration(ctx context.Context, gatewayID string) (bool, error) {
+	rows, err := SelectRecords(ctx, r.session, "journal.operations.hasGatewayMigration", `
+ SELECT 1 AS present FROM $schema.operations WHERE kind = 'migrate-user'
+ AND (gateway_id = $1::text OR input->>'fromGatewayId' = $1 OR input->>'toGatewayId' = $1)
+ LIMIT 1`, gatewayID)
+	return len(rows) != 0, err
+}
+
 func (r *JournalRepo) ListOperationsByGateway(ctx context.Context, gatewayID string, limit int) ([]OperationRecord, error) {
 	params := &SQLParams{}
 	gwSQL := params.Add(gatewayID, "text")
@@ -458,6 +468,18 @@ func (r *JournalRepo) ListOperationsByKind(ctx context.Context, kind string, sta
 	} else {
 		rows, err = SelectRecords(ctx, r.session, "journal.operations.listByKind", "SELECT * FROM $schema.operations WHERE kind = $1::text AND status = ANY($2::text[]) ORDER BY id", kind, statuses)
 	}
+	if err != nil {
+		return nil, err
+	}
+	return decodeOperationRows(rows), nil
+}
+
+// ListLegacyBuilderRetirements reads the indexed original UID. The legacy
+// retirement writer left input_uid empty, even when input.uid was present.
+func (r *JournalRepo) ListLegacyBuilderRetirements(ctx context.Context, uid string) ([]OperationRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "journal.operations.legacyBuilderRetirements", `SELECT * FROM $schema.operations
+ WHERE input_uid_raw = $1::text AND (input_uid IS NULL OR input_uid = $1::text)
+ AND kind = 'retire-gateway' AND status = 'succeeded' ORDER BY id`, uid)
 	if err != nil {
 		return nil, err
 	}

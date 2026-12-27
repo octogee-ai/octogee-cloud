@@ -77,3 +77,16 @@ func testDisruption(t *testing.T, db *platformstate.Store) {
 		t.Fatal("expired disruption evidence reused")
 	}
 }
+
+func TestEvictionDisruptionReasonsWakeLoops(t *testing.T) {
+	for _, reason := range []string{"Preempting", "NodeShutdown", "Killing", "TaintManagerEviction", "Evicted"} {
+		if !isEvictionDisruptionReason(reason) {
+			t.Fatalf("expected %s to trigger wakeup", reason)
+		}
+	}
+	for _, reason := range []string{"FailedScheduling", "FailedPreStopHook", "Other"} {
+		if isEvictionDisruptionReason(reason) {
+			t.Fatalf("unexpected wakeup for %s", reason)
+		}
+	}
+}

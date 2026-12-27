@@ -903,6 +903,394 @@
         "x": 0,
         "y": 52
       }
+    },
+    {
+      "id": 20,
+      "type": "row",
+      "title": "Builder Migrations (p50 / p95)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 60
+      },
+      "panels": []
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Migration end-to-end duration (p50 / p95 by flow)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "End-to-end fleet controller migration duration from enqueue to completion for succeeded migrations.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.50, sum by (le, flow) (rate(glm_migration_duration_seconds_bucket{job=\"glm-controller\",namespace=\"$namespace\",outcome=\"succeeded\"}[15m])))",
+          "legendFormat": "p50 {{flow}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, flow) (rate(glm_migration_duration_seconds_bucket{job=\"glm-controller\",namespace=\"$namespace\",outcome=\"succeeded\"}[15m])))",
+          "legendFormat": "p95 {{flow}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 61
+      }
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Queue wait vs cutover pause (p95 by flow)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Queue wait before first attempt vs user-visible cutover pause from source quiesce/drain to cutover commit.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, flow) (rate(glm_migration_queue_wait_seconds_bucket{job=\"glm-controller\",namespace=\"$namespace\"}[15m])))",
+          "legendFormat": "queue wait p95 {{flow}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, flow) (rate(glm_migration_cutover_pause_seconds_bucket{job=\"glm-controller\",namespace=\"$namespace\"}[15m])))",
+          "legendFormat": "cutover pause p95 {{flow}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 61
+      }
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "Migration phase duration (p95 by phase)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Per-phase p95 latency across SharedMove, durable rebuild, and diskless return.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, flow, phase) (rate(glm_migration_phase_duration_seconds_bucket{job=\"glm-controller\",namespace=\"$namespace\"}[15m])))",
+          "legendFormat": "{{flow}} \u00b7 {{phase}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 69
+      }
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Migration throughput & outcomes",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Completed migration rate by flow/outcome alongside non-ok attempt rate.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (flow, outcome) (rate(glm_migration_duration_seconds_count{job=\"glm-controller\",namespace=\"$namespace\"}[15m]))",
+          "legendFormat": "{{flow}} ({{outcome}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (flow, result) (rate(glm_migration_attempts_total{job=\"glm-controller\",namespace=\"$namespace\",result!=\"ok\"}[15m]))",
+          "legendFormat": "attempt {{result}} {{flow}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 69
+      }
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Product placement E2E latency (p50 / p95)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "End-to-end product placement activation, sleep return, Spot recovery, and shared pool replacement latency from octogee-product-controller.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(octogee_placement_activation_duration_seconds_bucket{job=\"octogee-product-controller\",namespace=\"$namespace\"}[15m])))",
+          "legendFormat": "activation p50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(octogee_placement_activation_duration_seconds_bucket{job=\"octogee-product-controller\",namespace=\"$namespace\"}[15m])))",
+          "legendFormat": "activation p95",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(octogee_placement_return_duration_seconds_bucket{job=\"octogee-product-controller\",namespace=\"$namespace\"}[15m])))",
+          "legendFormat": "sleep return p50",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(octogee_placement_return_duration_seconds_bucket{job=\"octogee-product-controller\",namespace=\"$namespace\"}[15m])))",
+          "legendFormat": "sleep return p95",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(octogee_placement_spot_recovery_duration_seconds_bucket{job=\"octogee-product-controller\",namespace=\"$namespace\"}[15m])))",
+          "legendFormat": "spot recovery p50",
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(octogee_placement_spot_recovery_duration_seconds_bucket{job=\"octogee-product-controller\",namespace=\"$namespace\"}[15m])))",
+          "legendFormat": "spot recovery p95",
+          "refId": "F"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(octogee_shared_pool_replacement_duration_seconds_bucket{job=\"octogee-product-controller\",namespace=\"$namespace\"}[15m])))",
+          "legendFormat": "shared pool replacement p50",
+          "refId": "G"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(octogee_shared_pool_replacement_duration_seconds_bucket{job=\"octogee-product-controller\",namespace=\"$namespace\"}[15m])))",
+          "legendFormat": "shared pool replacement p95",
+          "refId": "H"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 77
+      }
     }
   ]
 }

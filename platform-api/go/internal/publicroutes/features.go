@@ -305,7 +305,7 @@ func NewFeaturesHandler(deps FeaturesDeps) http.Handler {
 	if deps.RateLimiter != nil {
 		wrapped = deps.RateLimiter.Middleware("user", wrapped)
 	}
-	wrapped = middleware.RequireAuthenticatedUser(deps.VerifyToken, wrapped)
+	wrapped = middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(deps.VerifyToken, wrapped))
 	mux.Handle("GET /", wrapped)
 	return mux
 }

@@ -159,7 +159,7 @@ func (q leaseCommand) finishRetirement(ctx context.Context, tx *platformstate.St
 	if e != nil {
 		return nil, e
 	}
-	if len(holders.Assigned)+len(holders.ComputerRecovery)+len(holders.SourceTransferSource)+len(holders.SourceTransferTarget) > 0 {
+	if len(holders.Assigned)+len(holders.ComputerRecovery) > 0 {
 		return block("gateway still assigned or fenced")
 	}
 	if rearm {
@@ -232,6 +232,11 @@ func (q leaseCommand) finishRetirement(ctx context.Context, tx *platformstate.St
 	}
 	if e := tx.Gateways.DeleteRootChildren(ctx, q.target); e != nil {
 		return nil, e
+	}
+	if tx.SleepState != nil {
+		if e := tx.SleepState.DeleteRow(ctx, q.target); e != nil {
+			return nil, e
+		}
 	}
 	e = tx.Gateways.DeleteRoot(ctx, q.target, &platformstate.GatewayRootFence{Revision: root.Revision, HasRetirementVersion: true, RetirementVersion: root.RetirementVersion, DesiredStatuses: []string{"retired"}, HasAllocGeneration: true, AllocationGeneration: &q.generation})
 	return out, e

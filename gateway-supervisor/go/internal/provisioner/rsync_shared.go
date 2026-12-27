@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,20 +15,45 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
 
+const verifiedExportFile = "verified-export.json"
+
 // Once a final export succeeds Fleet transfers SQL ownership before
 // publishing on the target. Retrying that exact export can reuse the
-// source's verified schema while the same supervisor holds custody.
+// source's verified schema while the same pod holds custody.
 type sourceExportReceipt struct {
-	custody          sourcetransferstage.IdentityCustody
-	roster, manifest [sha256.Size]byte
-	version          int
-	heldFor          string
-	exported         map[string]retiredAgent
+	Custody          sourcetransferstage.IdentityCustody
+	Roster, Manifest [sha256.Size]byte
+	Version          int
+	HeldFor          string
+	Exported         map[string]retiredAgent
+}
+
+func (r sourceExportReceipt) valid() bool {
+	return r.Version > 0 && r.Custody.Valid() && (r.Custody.Epoch != nil || len(r.Exported) == 0) &&
+		r.Roster != [sha256.Size]byte{} && r.Manifest != [sha256.Size]byte{}
+}
+
+func (r sourceExportReceipt) clone() sourceExportReceipt {
+	if r.Custody.Epoch != nil {
+		epoch := *r.Custody.Epoch
+		r.Custody.Epoch = &epoch
+	}
+	r.Exported = maps.Clone(r.Exported)
+	return r
 }
 
 func (r sourceExportReceipt) matches(other sourceExportReceipt) bool {
-	return r.version > 0 && r.version == other.version && r.custody.Equal(other.custody) &&
-		r.heldFor == other.heldFor && r.roster == other.roster && r.manifest == other.manifest
+	return r.valid() && other.valid() && r.Version == other.Version && r.Custody.Equal(other.Custody) &&
+		r.HeldFor == other.HeldFor && r.Roster == other.Roster && r.Manifest == other.Manifest
+}
+
+// Readiness and the final transfer must read the same live projection.
+// An isolated gateway may retain an obsolete Shared config at the root.
+func (m *MigrationHTTPState) sourceActivationConfigPath() string {
+	if m.Lifecycle != nil && m.Lifecycle.OpenClawConfig != "" {
+		return m.Lifecycle.OpenClawConfig
+	}
+	return filepath.Join(m.OpenClawDir, "openclaw.json")
 }
 
 // Capture the source manifest under current broker authority before
@@ -48,19 +74,21 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 	}
 	claim, err := m.transferClaim(ctx, scope, true)
 	if err != nil {
+		phase = authorityRefusal(err, "source-authority-refused")
 		return nil, nil, err
 	}
 	handoff, workspace := m.handoff(scope, claim, m.OpenClawDir)
 	sources, err := m.transferPaths(scope, claim)
 	if err != nil {
+		phase = inventoryRefusal(err)
 		return nil, nil, err
 	}
-	configPath := m.Lifecycle.OpenClawConfig
-	if configPath == "" {
-		configPath = filepath.Join(m.OpenClawDir, "openclaw.json")
-	}
 	phase = "manifest"
-	activation, err := sourcetransferstage.CaptureSharedSource(ctx, workspace, stage, configPath)
+	if err := m.lockConfig(ctx); err != nil {
+		return nil, nil, err
+	}
+	activation, err := sourcetransferstage.CaptureSharedSource(ctx, workspace, stage, m.sourceActivationConfigPath())
+	m.unlockConfig()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -81,15 +109,15 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 		authorized = claim.builderClaimedAt > 0
 	}
 	if receipt != nil && authorized && !claim.sameGateway && claim.assignmentState == "quiescing" {
-		*receipt = sourceExportReceipt{custody: claim.custody, roster: rosterDigest(claim), manifest: activation.Digest(), heldFor: claim.heldFor}
+		*receipt = sourceExportReceipt{Custody: claim.custody, Roster: rosterDigest(claim), Manifest: activation.Digest(), HeldFor: claim.heldFor}
 		if !m.Lifecycle.Isolated {
-			receipt.exported = make(map[string]retiredAgent)
+			receipt.Exported = make(map[string]retiredAgent)
 			for _, a := range claim.roster.Anchors {
 				key, err := dirKey(m.OpenClawDir, filepath.Join(m.OpenClawDir, "agents", a.AgentID))
 				if err != nil || key.Inode == 0 {
 					return nil, nil, errRefuseStage
 				}
-				receipt.exported[a.AgentID] = retiredAgent{Key: key, Store: a.StoreID, Schema: a.Schema}
+				receipt.Exported[a.AgentID] = retiredAgent{Key: key, Store: a.StoreID, Schema: a.Schema}
 			}
 		}
 	} else {
@@ -115,10 +143,18 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 			}
 			retry := false
 			if receipt != nil {
-				receipt.version = version
-				retry = receipt.matches(m.verifiedExports[handoff.Slug])
+				receipt.Version = version
+				prev, ok, err := m.getVerifiedExport(handoff.Slug)
+				if err != nil {
+					return err
+				}
+				if ok {
+					retry = receipt.matches(prev)
+				}
 				if !retry {
-					delete(m.verifiedExports, handoff.Slug)
+					if err := m.deleteVerifiedExport(handoff.Slug); err != nil {
+						return err
+					}
 				}
 			}
 			ops := handoff.Ops
@@ -154,8 +190,13 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 		}
 		ids = slices.DeleteFunc(ids, claim.archived)
 		phase = "detach"
-		if err := m.detachTransferAgents(ctx, ids, handoff.Current, time.Second); err != nil {
+		if err := m.lockConfig(ctx); err != nil {
 			return err
+		}
+		detachErr := m.detachTransferAgents(ctx, ids, handoff.Current, time.Second)
+		m.unlockConfig()
+		if detachErr != nil {
+			return detachErr
 		}
 		phase = "anchor-snapshot"
 		return nil
@@ -180,6 +221,14 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 	return nil
 }
 
+func copySharedSourceArgs(rulesFile, stage string) []string {
+	opts := sourcetransferstage.RsyncLocalCopyOptions()
+	return append(opts, "--no-owner", "--no-group", "--no-devices", "--no-specials", "--no-links",
+		"--exclude=.octogee-snapshot", "--exclude=.octogee-codex-snapshots", "--exclude=/*/*/.system/.mounted",
+		"--exclude=/*/*/.system/.migrating-in", "--exclude=/*/*/.mounted", "--exclude=/*/*/.migrating-in.json",
+		"--recursive", "--from0", "--files-from=-", "--filter=merge "+rulesFile, "--", "./", stage+"/")
+}
+
 // Overlay regular files on the detached snapshot tree without deleting it.
 // The outgoing final rsync still uses checksums and deletion at its peer.
 func copySharedSources(ctx context.Context, stage string, sources []sourcetransferstage.TransferSource) error {
@@ -199,11 +248,7 @@ func copySharedSources(ctx context.Context, stage string, sources []sourcetransf
 	if err := errors.Join(err, tmp.Close()); err != nil {
 		return err
 	}
-	opts := sourcetransferstage.RsyncTransferOptions("pre")
-	opts = append(opts, "--no-owner", "--no-group", "--no-devices", "--no-specials", "--no-links",
-		"--exclude=.octogee-snapshot", "--exclude=.octogee-codex-snapshots", "--exclude=/*/*/.system/.mounted",
-		"--exclude=/*/*/.system/.migrating-in", "--exclude=/*/*/.mounted", "--exclude=/*/*/.migrating-in.json",
-		"--recursive", "--from0", "--files-from=-", "--filter=merge "+tmp.Name(), "--", "./", stage+"/")
+	opts := copySharedSourceArgs(tmp.Name(), stage)
 	cmd := rsyncCommand(ctx, opts...)
 	cmd.Dir = root
 	cmd.Stdin = strings.NewReader(list)
@@ -275,7 +320,7 @@ func (m *MigrationHTTPState) stageTargetFiles(ctx context.Context, scope transfe
 // Detached agents may be absent on a retry after target publication failed.
 // Recheck custody before every RPC. Only retry an explicit drain in progress.
 func (m *MigrationHTTPState) detachTransferAgents(ctx context.Context, ids []string, current func(context.Context) error, delay time.Duration) error {
-	for batch := range slices.Chunk(ids, 5) {
+	for batch := range slices.Chunk(ids, maxDetachBatch) {
 		for attempt := 1; ; attempt++ {
 			if err := current(ctx); err != nil {
 				return err

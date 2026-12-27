@@ -1,0 +1,20 @@
+{{- if include "octogee-gateway.openshellSharedEnabled" . }}
+{{- include "octogee-gateway.validateOpenShellShared" . -}}
+{{- $policyYaml := include "octogee-gateway.openshellSharedPolicyYaml" . | trim -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "octogee-gateway.openshellPolicyConfigMapName" . }}
+  labels:
+    app: octogee-gateway
+    {{- include "octogee-gateway.labels" . | nindent 4 }}
+data:
+  policy.yaml: |
+{{- range $line := splitList "\n" $policyYaml }}
+{{- if $line }}
+    {{ $line }}
+{{- else }}
+
+{{- end }}
+{{- end }}
+{{- end }}

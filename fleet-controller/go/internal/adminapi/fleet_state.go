@@ -122,6 +122,7 @@ type fleetSnapshot struct {
 	body        map[string]any
 	roots       []platformstate.GatewayRoot
 	runtimes    map[string]*platformstate.FleetRegistryRecord
+	sleepStates map[string]*platformstate.GatewaySleepState
 	assignments []platformstate.GatewayAssignment
 	users       map[string]platformstate.PlatformUserRecord
 	operations  []platformstate.OperationRecord
@@ -141,7 +142,11 @@ func (s *fleetSnapshot) read(ctx context.Context, tx *platformstate.Store) error
 			return err
 		}
 		if s.want("placementAutomation") {
-			s.body["placementAutomation"] = placementOwnership(cfg)
+			var yieldedAt *int64
+			if cfg != nil {
+				yieldedAt = cfg.PlacementAutomationYieldedAt
+			}
+			s.body["placementAutomation"] = map[string]any{"owner": "client", "phase": "client", "yieldedAt": yieldedAt}
 		}
 		if s.want("config") {
 			if cfg == nil {
@@ -163,6 +168,16 @@ func (s *fleetSnapshot) read(ctx context.Context, tx *platformstate.Store) error
 		s.roots, err = tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
 		if err != nil {
 			return err
+		}
+		if tx.SleepState != nil {
+			rows, err := tx.SleepState.List(ctx)
+			if err != nil {
+				return err
+			}
+			s.sleepStates = make(map[string]*platformstate.GatewaySleepState, len(rows))
+			for i := range rows {
+				s.sleepStates[rows[i].GatewayID] = &rows[i]
+			}
 		}
 	}
 	if s.want("users") {
@@ -211,7 +226,7 @@ func (s *fleetSnapshot) read(ctx context.Context, tx *platformstate.Store) error
 			s.body["runtimes"] = runtimes
 		}
 	}
-	needActive := s.target != nil || s.sections != nil && s.want("gateways") || s.want("migrations")
+	needActive := s.target != nil || s.want("gateways") || s.want("migrations")
 	active := []string{"pending", "running"}
 	if needActive {
 		s.operations, err = tx.Journal.ListOperationsByStatus(ctx, active)
@@ -236,7 +251,7 @@ func (s *fleetSnapshot) read(ctx context.Context, tx *platformstate.Store) error
 				rows = append(rows, op)
 			}
 		}
-		s.body["migrations"] = rows
+		s.body["migrations"] = viewOperations(rows)
 	}
 	if s.want("gateways") {
 		if s.sections == nil {
@@ -274,7 +289,7 @@ func projectFleetUser(u platformstate.PlatformUserRecord, placement bool) map[st
 		if u.Gateway != nil {
 			out["gateway"] = map[string]any{"gatewayId": u.Gateway.GatewayID}
 		}
-		out["fences"] = platformstate.UserFences{RestoreFence: u.Fences.RestoreFence, SourceTransferFence: u.Fences.SourceTransferFence}
+		out["fences"] = platformstate.UserFences{RestoreFence: u.Fences.RestoreFence}
 	}
 	out["provisioning"], out["openclaw"] = p, claw
 	return out

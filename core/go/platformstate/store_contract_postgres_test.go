@@ -193,8 +193,10 @@ func testMultiplexedWatch(t *testing.T, db *Store) {
 	for _, sub := range subs[1:] {
 		sub.Close()
 	}
-	if pool.Stat().AcquiredConns() != 0 {
-		t.Fatal("subscription retained a query connection")
+	// Cancelling an in-flight poll can leave pgx destroying its connection
+	// asynchronously. Prove the sole query slot is reusable within the deadline.
+	if err := pool.Ping(ctx); err != nil {
+		t.Fatalf("single-connection pool unavailable after closing watches: %v", err)
 	}
 }
 

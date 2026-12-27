@@ -3,6 +3,7 @@ package provisioner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -30,7 +31,28 @@ type builderHandoff struct {
 	Anchors            []fleetbroker.AgentAnchor `json:"anchors"`
 }
 
-var commitSHA = regexp.MustCompile("^[a-f0-9]{40}$")
+var (
+	commitSHA                    = regexp.MustCompile("^[a-f0-9]{40}$")
+	errPreparePrelaunchPreparing = fmt.Errorf("%w: prelaunch preparing", errRefuseStage)
+	errPrepareGateStarting       = fmt.Errorf("%w: gate starting", errRefuseStage)
+	errPrepareHydrateUnavailable = fmt.Errorf("%w: hydrate unavailable", errRefuseStage)
+	errPrepareNotReleased        = fmt.Errorf("%w: readiness not released", errRefuseStage)
+)
+
+func (m *MigrationHTTPState) syncPrepareFailure(err error) {
+	switch {
+	case errors.Is(err, errPreparePrelaunchPreparing):
+		m.syncFailure("prepare-prelaunch-preparing", err)
+	case errors.Is(err, errPrepareGateStarting):
+		m.syncFailure("prepare-gate-starting", err)
+	case errors.Is(err, errPrepareHydrateUnavailable):
+		m.syncFailure("prepare-hydrate-unavailable", err)
+	case errors.Is(err, errPrepareNotReleased):
+		m.syncFailure("prepare-not-released", err)
+	default:
+		m.syncFailure("prepare", errRefuseStage)
+	}
+}
 
 type builderAdmission struct {
 	projectSnapshot     *BrokerUserSnapshot
@@ -60,7 +82,7 @@ func (m *MigrationHTTPState) checkBuilder(ctx context.Context, scope transferSco
 		return nil, errRefuseStage
 	}
 	r := surgeopenclaw.MigrationRequest{Slug: scope.slug, TargetPodUID: c.custody.PodUID, MigrationID: scope.migration}
-	unreserved := gate.Role == "normal" && gate.Mode == "held" && gate.Phase == "held" && gate.TerminalTarget == nil
+	unreserved := gate.Role == "normal" && gate.Mode == "held" && gate.Phase == "held" && !gate.PrelaunchPreparing && gate.TerminalTarget == nil
 	switch {
 	case gate.Role == "target":
 		if !matchesFresh(*gate, r) || gate.Mode == "held" && gate.Phase != "held" || gate.Mode == "permitted" && gate.Phase != "running" {
@@ -72,8 +94,12 @@ func (m *MigrationHTTPState) checkBuilder(ctx context.Context, scope transferSco
 		}
 	case gate.Role == "normal" && gate.Mode == "permitted" && gate.Phase == "running" && (gate.TerminalTarget == nil || matchesFresh(*gate, r)):
 		if ready, e := m.ReadinessGate.Released(); e != nil || !ready {
-			return nil, errRefuseStage
+			return nil, errPrepareNotReleased
 		}
+	case gate.Role == "normal" && gate.Mode == "held" && gate.Phase == "held" && gate.PrelaunchPreparing:
+		return nil, errPreparePrelaunchPreparing
+	case gate.Role == "normal" && gate.Mode == "permitted" && gate.Phase == "starting":
+		return nil, errPrepareGateStarting
 	default:
 		return nil, errRefuseStage
 	}
@@ -91,7 +117,7 @@ func (m *MigrationHTTPState) checkBuilder(ctx context.Context, scope transferSco
 			return nil, errRefuseStage
 		}
 		if _, err := m.freshCommand(ctx, r, "hydrate"); err != nil {
-			return nil, err
+			return nil, errPrepareHydrateUnavailable
 		}
 		return m.builderAdmission(ctx, scope, c)
 	}
@@ -170,7 +196,28 @@ func (m *MigrationHTTPState) replayBuilderHandoff(ctx context.Context, p transfe
 	if !reflect.DeepEqual(expected, ack) {
 		return builderHandoff{}, os.ErrNotExist
 	}
+	if err := m.checkBuilderArchive(ctx, p, c, m.stillCurrent(p.transferScope, false, c)); err != nil {
+		return builderHandoff{}, err
+	}
 	return ack, nil
+}
+
+// The Builder ACK is persisted before the final archive rename. A crash
+// between the two leaves a valid receipt but an incomplete handoff. Do not
+// publish it or change files on a read. A signed retry of the same attempt
+// can finish the mount and archive the detached data.
+func (m *MigrationHTTPState) checkBuilderArchive(ctx context.Context, p transferRequest, c transferClaim, current func(context.Context) error) error {
+	tx, err := m.pendingPublication(ctx, p.transferScope, c, current)
+	if err != nil {
+		return err
+	}
+	if tx == nil || tx.Retained == nil {
+		return nil
+	}
+	if tx.Phase != "mounted" || tx.Attempt == "" || tx.Attempt != p.attemptID || tx.checkRetained(ctx, filepath.Join(tx.dir, "previous")) != nil {
+		return errRefuseStage
+	}
+	return os.ErrNotExist
 }
 
 func (p transferRequest) ack(w http.ResponseWriter, a builderHandoff) {
@@ -219,8 +266,8 @@ var errBuilderPending = errors.New("builder handoff pending")
 // partial installs, or stale custody as retryable.
 func (d *sharedDelivery) publishImport(ctx context.Context, landing string, expedited bool) error {
 	err := d.publish(ctx, landing, expedited)
-	if err != nil && !errors.Is(err, errRefuseStage) && d.builder != nil && d.builder.preserve &&
-		d.tx != nil && d.tx.Preserve && d.tx.Expedited == expedited && d.tx.Attempt != "" && d.tx.Attempt == d.builder.attempt &&
+	if err != nil && !errors.Is(err, errRefuseStage) && d.builder != nil &&
+		d.tx != nil && d.tx.Preserve == d.builder.preserve && d.tx.Expedited == expedited && d.tx.Attempt != "" && d.tx.Attempt == d.builder.attempt &&
 		(d.tx.Phase == "applied" && errors.Is(err, errUnconfirmed) || d.tx.Phase == "mounted") &&
 		d.current(ctx) == nil {
 		return errors.Join(errBuilderPending, err)
@@ -264,7 +311,7 @@ func (*provisioningBuilder) Error() string { return "isolated source still provi
 // is still verifying channels. Wait once, before collecting any export
 // paths. Subsequent checks must still fail immediately if work restarts.
 func (m *MigrationHTTPState) initialExportClaim(ctx context.Context, scope transferScope) (transferClaim, error) {
-	first, err := m.transferClaim(ctx, scope, true)
+	first, err := m.awaitClaim(ctx, scope, true)
 	busy, ok := err.(*provisioningBuilder)
 	if !ok {
 		return first, err
@@ -275,11 +322,11 @@ func (m *MigrationHTTPState) initialExportClaim(ctx context.Context, scope trans
 		m.Log("[native-sync] waiting for source provisioning")
 	}
 	for m.Runtime.ActiveProvisioning() != 0 {
-		if err := sleepCtx(wait, 50*time.Millisecond); err != nil {
-			return transferClaim{}, err
+		if sleepCtx(wait, 50*time.Millisecond) != nil {
+			return transferClaim{}, busy
 		}
 	}
-	current, err := m.transferClaim(wait, scope, true)
+	current, err := m.awaitClaim(wait, scope, true)
 	if err != nil {
 		return transferClaim{}, err
 	}

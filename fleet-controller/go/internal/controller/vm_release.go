@@ -5,9 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
+	"net"
 	"os"
 	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -15,22 +19,49 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
-func (d *deploymentReconciler) runtimeSecrets() func(context.Context, string, string) (string, error) {
+func (d *deploymentReconciler) runtimeSecretNamespaces(targetNS string) []string {
+	namespaces := make([]string, 0, 3)
+	add := func(ns string) {
+		ns = strings.TrimSpace(ns)
+		if ns != "" && !slices.Contains(namespaces, ns) {
+			namespaces = append(namespaces, ns)
+		}
+	}
+	add(targetNS)
+	for _, ns := range d.gatewayNamespaces() {
+		add(ns)
+	}
+	if len(namespaces) == 0 && d.k8s != nil {
+		add(d.k8s.Namespace)
+	}
+	return namespaces
+}
+
+func (d *deploymentReconciler) runtimeSecrets(targetNS string) func(context.Context, string, string) (string, error) {
 	cache := make(map[string]map[string]any)
+	namespaces := d.runtimeSecretNamespaces(targetNS)
 	return func(ctx context.Context, name, key string) (string, error) {
 		data, ok := cache[name]
 		if !ok {
-			item, exists, err := d.k8s.GetResource(ctx, "v1", "Secret", d.namespace, name)
-			if err != nil {
-				return "", err
+			var found bool
+			for _, ns := range namespaces {
+				item, exists, err := d.k8s.GetResource(ctx, "v1", "Secret", ns, name)
+				if err != nil {
+					return "", err
+				}
+				if exists {
+					data, _ = item["data"].(map[string]any)
+					found = true
+					break
+				}
 			}
-			if !exists {
-				return "", errors.New("runtime dependency unavailable")
+			if !found {
+				return "", fmt.Errorf("runtime dependency unavailable: %w", helm.ErrSecretNotFound)
 			}
-			data, _ = item["data"].(map[string]any)
 			cache[name] = data
 		}
 		value, err := base64.StdEncoding.DecodeString(textField(data, key))
@@ -67,11 +98,28 @@ func (d *deploymentReconciler) renderVMRelease(ctx context.Context, root platfor
 	if _, ok := disk["id"]; ok && textField(disk, "id") == "" {
 		return nil, errors.New("malformed user disk ID")
 	}
+	var registryVMSpec map[string]any
+	if rt != nil {
+		registryVMSpec = rt.VMSpec
+	}
+	openshellCfg, err := resolveBuilderOpenShellConfigAt(d.env, root.GatewayID, d.env["GATEWAY_VM_SPEC_JSON"], registryVMSpec, d.now().UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	if openshellCfg != nil && (openshellCfg.Gateway != helm.OpenShellLocalGateway || openshellCfg.GatewayEndpoint != helm.OpenShellLocalEndpoint) {
+		return nil, errors.New("Builder OpenShell requires the local gateway and endpoint")
+	}
+	if openshellCfg != nil && previous != nil {
+		if err := d.verifyOpenShellDesktop(ctx, root, rt); err != nil {
+			return nil, err
+		}
+	}
 	return helm.RenderRuntimeBundle(ctx, helm.RuntimeBundleInput{
 		Options: opts, OwnerUID: *root.OwnerUID, BuilderSlug: *root.BuilderSlug, LeaseID: root.Allocation.LeaseID, Generation: root.Allocation.Generation,
 		HomeStorageID: textField(disk, "id"), BridgeIP: bridge, Desktop: spec.Desktop, ServiceAccountEmail: spec.ServiceAccountEmail, ProjectID: d.env["GATEWAY_COMPUTE_PROJECT_ID"],
 		APIHost: d.env["GATEWAY_VM_KUBERNETES_API_HOST"], APIPort: valueOr(d.env["GATEWAY_VM_KUBERNETES_API_PORT"], "443"), CACert: string(cert),
-		Previous: previous, ReadSecret: d.runtimeSecrets(), RenderedAt: d.now().UnixMilli(),
+		Previous: previous, Serving: leaseCurrent(root, user), ReadSecret: d.runtimeSecrets(opts.Namespace), RenderedAt: d.now().UnixMilli(),
+		OpenShell: openshellCfg,
 	}, rendered)
 }
 
@@ -100,32 +148,113 @@ func eligibleVM(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryR
 	return rt != nil && rt.Lifecycle == "serving" && currentOwnerVM(root, rt, vm)
 }
 func currentOwnerVM(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) bool {
+	return rt != nil && !vmhealth.BootRecoveryBlocked(rt) && currentOwnerVMIdentity(root, rt, vm)
+}
+func currentOwnerVMIdentity(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) bool {
 	return root.GatewayClass == "isolated" && root.DesiredStatus == "running" && root.RetirementClaim == nil && root.RuntimeRestartFence == nil && root.Allocation != nil && value(root.OwnerUID) != "" && value(root.BuilderSlug) != "" &&
-		rt != nil && rt.GatewayID == root.GatewayID && value(rt.Runtime) == "gce-vm" && !vmhealth.BootRecoveryBlocked(rt) && rt.VMStopOnPark == nil && rt.VM["status"] == "RUNNING" &&
+		rt != nil && rt.GatewayID == root.GatewayID && value(rt.Runtime) == "gce-vm" && rt.VMStopOnPark == nil && rt.VM["status"] == "RUNNING" &&
 		vm != nil && vm.Status == "RUNNING" && vm.ID != "" && rt.VM["instanceId"] == vm.ID && rt.VM["instanceName"] == vm.Name && rt.VM["zone"] == vm.Zone && rt.VM["internalIp"] == vm.InternalIP && vm.Metadata["gateway-id"] == root.GatewayID && vm.Metadata["octogee-owner-uid"] == *root.OwnerUID &&
 		rt.VMInstance["ownerUid"] == *root.OwnerUID && rt.VMInstance["builderSlug"] == *root.BuilderSlug && number(rt.VMInstance["replicas"]) == 1
 }
+func parkedActivationTarget(ctx context.Context, db *platformstate.Store, root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord) (string, bool, error) {
+	a := root.Allocation
+	if a == nil || a.Kind != "disposable-builder" || a.LeaseID == "" || a.Generation < 1 ||
+		u == nil || u.UID == "" || value(root.OwnerUID) != u.UID || a.ClaimedByUID != u.UID ||
+		value(root.BuilderSlug) == "" || value(root.BuilderSlug) != value(u.Slug) ||
+		(u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active") {
+		return "", false, nil
+	}
+	f := u.Fences
+	if f.RestoreFence != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.Migration == nil {
+		return "", false, nil
+	}
+	l := u.ActivationLease
+	if l["status"] != "activating" || l["leaseId"] != a.LeaseID || number(l["generation"]) != int64(a.Generation) || l["targetGatewayId"] != root.GatewayID {
+		return "", false, nil
+	}
+	opID := textField(f.Migration, "operationId")
+	if opID == "" {
+		return "", false, nil
+	}
+	op, err := db.Journal.GetOperation(ctx, opID)
+	if err != nil || op == nil {
+		return "", false, err
+	}
+	from := textField(op.Input, "fromGatewayId")
+	if op.Kind != "migrate-user" || op.Status != "running" || !hasClaimStallPark(*op) ||
+		op.CancellationRequestedAt != nil || op.SupersededBy != nil || op.CutoverCommittedAt != nil ||
+		textField(op.Input, "uid") != u.UID || textField(op.Input, "userSlug") != *root.BuilderSlug ||
+		textField(op.Input, "toGatewayId") != root.GatewayID || from == "" || from == root.GatewayID ||
+		u.Gateway == nil || u.Gateway.GatewayID != from {
+		return "", false, nil
+	}
+	ops, err := db.Journal.ListOperationsForUID(ctx, u.UID, "", []string{"pending", "running"})
+	if err != nil {
+		return "", false, err
+	}
+	if len(ops) != 1 || ops[0].ID != op.ID {
+		return "", false, nil
+	}
+	occupants, err := db.Gateways.ListAssignments(ctx, root.GatewayID, 1)
+	if err != nil || len(occupants) != 0 {
+		return "", false, err
+	}
+	rows, err := db.Gateways.ListAssignmentsForUID(ctx, u.UID)
+	if err != nil || len(rows) != 1 {
+		return "", false, err
+	}
+	as := rows[0]
+	if as.GatewayID != from || as.Slug != *root.BuilderSlug ||
+		(as.State != "serving" && (as.State != "quiescing" || value(as.UpdatedByOperationID) != op.ID)) {
+		return "", false, nil
+	}
+	return "mig-" + op.ID, true, nil
+}
+
 func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platformstate.GatewayRoot, vm *compute.VmDescription) error {
 	id := root.GatewayID
 	rt, err := d.store.FleetRegistry.Get(ctx, id)
 	if err != nil {
 		return err
 	}
-	if !eligibleVM(root, rt, vm) || d.chartFP == "" || d.chartFP == "unknown" {
+	if d.chartFP == "" || d.chartFP == "unknown" || value(root.OwnerUID) == "" {
 		return errors.New("VM release waiting for an active owned runtime")
 	}
 	user, err := d.store.Users.Get(ctx, *root.OwnerUID)
 	if err != nil {
 		return err
 	}
-	if !leaseCurrent(root, user) {
-		return errors.New("VM release waiting for current lease")
+	now := d.now().UnixMilli()
+	servingLease := leaseCurrent(root, user)
+	var parkedMig string
+	if !servingLease {
+		var ok bool
+		parkedMig, ok, err = parkedActivationTarget(ctx, d.store, root, user)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			if !eligibleVM(root, rt, vm) {
+				return errors.New("VM release waiting for an active owned runtime")
+			}
+			return errors.New("VM release waiting for current lease")
+		}
+	}
+	validVM := func(live *platformstate.FleetRegistryRecord, obs *compute.VmDescription, ts int64) bool {
+		if eligibleVM(root, live, obs) {
+			return true
+		}
+		return parkedMig != "" && live != nil && live.Lifecycle == "serving" &&
+			currentOwnerVMIdentity(root, live, obs) && vmhealth.UnavailableBootSample(live, ts)
+	}
+	if !validVM(rt, vm, now) {
+		return errors.New("VM release waiting for an active owned runtime")
 	}
 	rel, err := d.store.Gateways.GetRelease(ctx, id, root.DesiredRelease)
 	if err != nil {
 		return err
 	}
-	opts, _, err := d.releaseOptions(ctx, root, rel)
+	opts, openshellCfg, err := d.vmReleaseOptions(ctx, root, rt, rel)
 	if err != nil {
 		return err
 	}
@@ -140,10 +269,12 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 	if previous == nil || revision == "" || previous["homeRestoreCheckpoint"] != nil {
 		return errors.New("VM release unavailable during provisioning or home restore")
 	}
-	staged := rt.VMInstance["deploymentIntentFingerprint"] == opts.DeploymentIntentFingerprint && verifyPinnedBundle(root, previous, rel, bridge) == nil
+	staged := vmBundleStagedAt(rt, opts, root, previous, rel, bridge, openshellCfg, now)
 	bundle := previous
+	held := false
 	if !staged {
-		if root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease {
+		if root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease &&
+			!canConvergeOpenShellInPlace(root, previous, rel, bridge, openshellCfg, now) {
 			return errors.New("VM release needs a new deployment intent")
 		}
 		bundle, err = d.renderVMRelease(ctx, root, rt, user, opts, bridge, previous)
@@ -153,46 +284,116 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 		if err = verifyPinnedBundle(root, bundle, rel, bridge); err != nil {
 			return err
 		}
-	} else if !guestReady(root, rt, rel, bundle, d.now().UnixMilli()) {
-		return errors.New("waiting for installed guest release")
+	} else {
+		ready := !vmhealth.BootRecoveryBlocked(rt) && guestReady(root, rt, rel, bundle, now)
+		if !ready && parkedMig != "" && heldGuest(root, rt, rel, bundle, now, parkedMig) {
+			if d.surge == nil || !net.ParseIP(vm.InternalIP).IsPrivate() {
+				return errors.New("waiting for installed guest release")
+			}
+			img := isolatedReleaseImage(rel.Payload)
+			pod := surge.SurgePod{UID: compute.GatewayVMPodName(id, vm.ID), PodIP: vm.InternalIP, GatewayContainerRunning: true, Image: textField(img, "imageRepository") + ":" + textField(img, "imageTag")}
+			h, err := d.surge.ReadPodHealth(ctx, pod, id)
+			if err != nil {
+				return err
+			}
+			if !validPrelaunch(root, pod, h, parkedMig) {
+				return errors.New("waiting for installed guest release")
+			}
+			held = true
+			ready = true
+		}
+		if !ready {
+			renderedAt := number(bundle["renderedAt"])
+			if parkedMig != "" && (now-number(rt.VMImages["observedAt"]) > 180000 || (renderedAt > 0 && now-renderedAt > 60000)) {
+				if updater, ok := d.vm.(guestUpdater); ok {
+					observed, err := operateVM(ctx, d.vm, root, *rt, "observe", nil)
+					if err != nil {
+						return err
+					}
+					desired, _ := adminapi.GuestImageRefs(rel.Payload)
+					if desired != "" && surge.ImmutableImage(observed.Metadata["gateway-image"]) != desired {
+						return updater.PublishGuestImage(ctx, *observed, id, *root.OwnerUID, desired)
+					}
+				}
+			}
+			return errors.New("waiting for installed guest release")
+		}
 	}
 	observed, err := operateVM(ctx, d.vm, root, *rt, "observe", nil)
 	if err != nil {
 		return err
 	}
-	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.publish-release"}, func(tx *platformstate.Store) error {
+	verifyAuthority := func(tx *platformstate.Store) (*platformstate.FleetRegistryRecord, *platformstate.PlatformUserRecord, error) {
 		current, err := tx.Gateways.GetRoot(ctx, id)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		runtime, err := tx.FleetRegistry.Get(ctx, id)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		owner, err := tx.Users.Get(ctx, *root.OwnerUID)
 		if err != nil {
-			return err
-		}
-		assignment, err := tx.Gateways.GetAssignment(ctx, id, *root.OwnerUID)
-		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		_, currentRev, err := tx.Gateways.GetVMRuntime(ctx, id)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		liveRel, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		if current == nil || current.Revision != root.Revision || !eligibleVM(root, runtime, observed) || !reflect.DeepEqual(runtime.VMInstance, rt.VMInstance) || !reflect.DeepEqual(runtime.VMSpec, rt.VMSpec) || !leaseCurrent(root, owner) || !reflect.DeepEqual(user.Home.HomeStorage, owner.Home.HomeStorage) || assignment == nil || assignment.State != "serving" || assignment.Slug != *root.BuilderSlug || currentRev != revision || liveRel == nil || liveRel.PayloadHash != rel.PayloadHash || verifyPinnedBundle(root, bundle, liveRel, bridge) != nil {
-			return errors.New("VM deployment superseded during convergence")
+		txNow := d.now().UnixMilli()
+		authorityOK := false
+		if parkedMig != "" {
+			liveMig, ok, err := parkedActivationTarget(ctx, tx, root, owner)
+			if err != nil {
+				return nil, nil, err
+			}
+			authorityOK = ok && liveMig == parkedMig
+		} else {
+			assignment, err := tx.Gateways.GetAssignment(ctx, id, *root.OwnerUID)
+			if err != nil {
+				return nil, nil, err
+			}
+			authorityOK = leaseCurrent(root, owner) && assignment != nil && assignment.State == "serving" && assignment.Slug == *root.BuilderSlug
+		}
+		if current == nil || current.Revision != root.Revision || !validVM(runtime, observed, txNow) || !reflect.DeepEqual(runtime.VMInstance, rt.VMInstance) || !reflect.DeepEqual(runtime.VMSpec, rt.VMSpec) || !authorityOK || !reflect.DeepEqual(user.Home.HomeStorage, owner.Home.HomeStorage) || currentRev != revision || liveRel == nil || liveRel.PayloadHash != rel.PayloadHash || verifyPinnedBundle(root, bundle, liveRel, bridge) != nil {
+			return nil, nil, errors.New("VM deployment superseded during convergence")
+		}
+		if staged {
+			if held {
+				if !heldGuest(root, runtime, rel, bundle, txNow, parkedMig) {
+					return nil, nil, errors.New("guest health superseded")
+				}
+			} else if vmhealth.BootRecoveryBlocked(runtime) || !guestReady(root, runtime, rel, bundle, txNow) {
+				return nil, nil, errors.New("guest health superseded")
+			}
+		}
+		return runtime, owner, nil
+	}
+	if staged {
+		if updater, ok := d.vm.(guestUpdater); ok {
+			desired, _ := adminapi.GuestImageRefs(rel.Payload)
+			if desired != "" && surge.ImmutableImage(observed.Metadata["gateway-image"]) != desired {
+				if err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.publish-guest-image", ReadOnly: true}, func(tx *platformstate.Store) error {
+					_, _, err := verifyAuthority(tx)
+					return err
+				}); err != nil {
+					return err
+				}
+				return updater.PublishGuestImage(ctx, *observed, id, *root.OwnerUID, desired)
+			}
+		}
+	}
+	err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.publish-release"}, func(tx *platformstate.Store) error {
+		runtime, owner, err := verifyAuthority(tx)
+		if err != nil {
+			return err
 		}
 		fence := &platformstate.FleetRegistryFence{Revision: runtime.Revision, HasVMInstID: true, VMInstanceID: &vm.ID}
 		if staged {
-			if !guestReady(root, runtime, rel, bundle, d.now().UnixMilli()) {
-				return errors.New("guest health superseded")
-			}
 			if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": root.DesiredRelease}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
 				return err
 			}
@@ -215,8 +416,12 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 		maps.Copy(instance, deploymentInstance(opts, root))
 		return tx.FleetRegistry.Patch(ctx, id, map[string]any{"vmInstance": instance}, fence)
 	})
+	if err == nil && staged {
+		d.notifyGatewayTransition(ctx, id)
+	}
+	return err
 }
 func guestReady(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, rel *platformstate.GatewayRelease, bundle map[string]any, now int64) bool {
 	at := number(bundle["renderedAt"])
-	return at > 0 && at <= now && number(rt.VMImages["observedAt"]) >= at && number(rt.Heartbeat["lastHeartbeatAt"]) >= at && adminapi.GuestRunsRelease(root, rt, rel.Payload, now)
+	return at > 0 && at <= now && number(rt.VMImages["observedAt"]) >= at && number(rt.Heartbeat["lastHeartbeatAt"]) >= at && vmhealth.OpenShellConverged(rt, bundle, now) && adminapi.GuestRunsRelease(root, rt, rel.Payload, now)
 }

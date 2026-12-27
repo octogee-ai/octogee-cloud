@@ -3,6 +3,7 @@ package internalroutes
 import (
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -83,4 +84,25 @@ func TestProjectFiles(t *testing.T) {
 	check("GET", "repository-access", "", 404, "not_found")
 	project.RepoSource = map[string]any{"provider": "github"}
 	check("PUT", "files", `{"path":"README.md","content":"hi","message":"init"}`, 409, "external_repo_not_supported")
+}
+
+func TestProjectFilePathLimitCountsCharactersAsTypeScript(t *testing.T) {
+	_, d := projectFixture(t, func(r *http.Request) (*http.Response, error) {
+		t.Errorf("unexpected project request %v", r.URL)
+		return projectResponse(404, ""), nil
+	})
+	h := NewPlatformStateAPIHandler(d)
+	for _, tc := range []struct {
+		name, path, reason string
+	}{
+		{"300 accented characters", strings.Repeat("é", 300), "Path contains invalid characters"},
+		{"501 ASCII characters", strings.Repeat("a", 501), "Path too long (max 500 chars)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := productCall(h, "GET", "/workspaces/team/projects/app/files?path="+url.QueryEscape(tc.path), "")
+			if r.Code != 400 || !strings.Contains(r.Body.String(), tc.reason) {
+				t.Fatalf("GET files = %d %s, want 400 %q", r.Code, r.Body, tc.reason)
+			}
+		})
+	}
 }

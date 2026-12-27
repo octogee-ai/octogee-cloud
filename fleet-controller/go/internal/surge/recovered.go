@@ -53,7 +53,7 @@ func (e RecoveryEvidence) ownsForwardSurge() bool {
 			continue
 		}
 		u, ok := e.Owners[a.UID]
-		if ok && u.UID == a.UID && u.Slug != nil && *u.Slug == a.Slug && u.Gateway != nil && u.Gateway.GatewayID == id && u.Fences.RestoreFence == nil && u.Fences.SourceTransferFence == nil && u.Fences.Migration["state"] == "moving" && u.Fences.Migration["operationId"] == op {
+		if ok && u.UID == a.UID && u.Slug != nil && *u.Slug == a.Slug && u.Gateway != nil && u.Gateway.GatewayID == id && u.Fences.RestoreFence == nil && u.Fences.Migration["state"] == "moving" && u.Fences.Migration["operationId"] == op {
 			return true
 		}
 	}

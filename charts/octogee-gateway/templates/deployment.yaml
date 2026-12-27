@@ -1,20 +1,12 @@
 {{- include "octogee-gateway.requireIdentity" . -}}
 {{- $revision := include "octogee-gateway.revisionId" . -}}
+{{- $controlPlaneNs := include "octogee-gateway.controlPlaneNamespace" . -}}
 {{- $tier := include "octogee-gateway.effectiveTier" . -}}
 {{- $preset := index .Values.tiers $tier -}}
 {{- $gatewayClass := include "octogee-gateway.gatewayClass" . -}}
 {{- $isolatedClass := eq (include "octogee-gateway.dualReadGatewayClass" .) "isolated" -}}
 {{- $computeClass := .Values.computeClass -}}
 {{- $imageProfile := include "octogee-gateway.imageProfile" . -}}
-{{- $checkpoint := .Values.hobbyCheckpoint | default dict -}}
-{{- $checkpointSlot := $checkpoint.slotId | default "" -}}
-{{- $checkpointSnapshot := $checkpoint.restoreSnapshot | default "" -}}
-{{- $checkpointMode := $checkpoint.mode | default "" -}}
-{{- $checkpointCold := eq $checkpointMode "cold" -}}
-{{- $checkpointLive := eq $checkpointMode "live" -}}
-{{- $checkpointReleaseNumber := $checkpoint.releaseNumber | default 0 | toString -}}
-{{- $checkpointSealed := and $checkpointSlot (not $checkpointCold) -}}
-{{- $checkpointPreparing := and $checkpointSealed (not $checkpointSnapshot) -}}
 {{- $computerDesktop := include "octogee-gateway.computerDesktop" . -}}
 {{- $x11Desktop := and $isolatedClass (eq $computerDesktop "x11") -}}
 {{- $vmRuntime := eq (.Values.runtimeKind | default "cluster") "gce-vm" -}}
@@ -27,45 +19,18 @@
 {{- if and $ephemeralHomeGiB (gt (int $ephemeralHomeWorkingSetGiB) 9) -}}
 {{- fail (printf "octogee-gateway: an ephemeral home of %dGi plus cache and tmp needs %dGi, over the 9Gi the gateway container can request under Autopilot's 10Gi pod ephemeral storage ceiling" (int $ephemeralHomeGiB) (int $ephemeralHomeWorkingSetGiB)) -}}
 {{- end -}}
-{{- if and $ephemeralHomeGiB (not (and $isolatedPod (not $checkpointSlot) (eq .Values.runtimeClassName "gvisor") .Values.gatewayEdge.enabled)) -}}
+{{- if and $ephemeralHomeGiB (not (and $isolatedPod (eq .Values.runtimeClassName "gvisor") .Values.gatewayEdge.enabled)) -}}
 {{- fail "octogee-gateway: ephemeral home requires an ordinary isolated gVisor gateway with an edge" -}}
 {{- end -}}
-{{- if and (or $checkpointSnapshot $checkpointMode) (not $checkpointSlot) -}}
-{{- fail "octogee-gateway: a restored checkpoint requires its own slot" -}}
-{{- end -}}
-{{- if and $checkpointMode (not (or $checkpointCold $checkpointLive)) -}}
-{{- fail "octogee-gateway: unsupported checkpoint continuation mode" -}}
-{{- end -}}
-{{- if and (or $checkpointCold $checkpointLive) $checkpointSnapshot -}}
-{{- fail "octogee-gateway: a live or cold checkpoint continuation cannot restore a snapshot" -}}
-{{- end -}}
-{{- if and $checkpointCold (not (regexMatch "^[1-9][0-9]*$" $checkpointReleaseNumber)) -}}
-{{- fail "octogee-gateway: cold checkpoint continuation requires the exact desired release number" -}}
-{{- end -}}
-{{- if and $checkpointSlot (not (and $isolatedPod (eq $tier "s") (eq $checkpointSlot .Values.gatewayId) (eq .Values.runtimeClassName "gvisor") .Values.gatewayEdge.enabled)) -}}
-{{- fail "octogee-gateway: checkpoint requires a dedicated small isolated gVisor gateway and edge" -}}
-{{- end -}}
 
-{{- if and $checkpointLive (ne $computerDesktop "none") -}}
-{{- fail "octogee-gateway: live standby must be headless" -}}
-{{- end -}}
-{{- if and $checkpointSlot (not $checkpointLive) (not $x11Desktop) (not (and $checkpointCold (eq $computerDesktop "none"))) -}}
-{{- fail "octogee-gateway: snapshot checkpoints require x11 and cold continuation requires none or x11" -}}
-{{- end -}}
 
-{{- if and $checkpointSealed (or (hasKey .Values.gatewayEdge.env "OPENCLAW_GATEWAY_TOKEN") (hasKey .Values.gatewayEdge.env "OPENCLAW_AGENT_STORE_DSN")) -}}
-{{- fail "octogee-gateway: checkpoint edge credentials must be published after restore" -}}
-{{- end -}}
 {{- $isolatedPodNodeSelector := dict -}}
 {{- if $isolatedPod -}}
-{{- if and (ne $computerDesktop "none") (not $checkpointSlot) -}}
+{{- if ne $computerDesktop "none" -}}
 {{- fail (printf "octogee-gateway: isolated pod gateway has no desktop; computerDesktop=%s renders only as a GCE VM bundle (runtimeKind=gce-vm)" $computerDesktop) -}}
 {{- end -}}
 {{- $podRollStrategy := .Values.rollStrategy | default "recreate" -}}
-{{- if and $checkpointCold (ne $podRollStrategy "surge") -}}
-{{- fail "octogee-gateway: a cold checkpoint continuation must use surge" -}}
-{{- end -}}
-{{- if and (not $checkpointCold) (ne $podRollStrategy "recreate") -}}
+{{- if ne $podRollStrategy "recreate" -}}
 {{- fail (printf "octogee-gateway: isolated pod gateway %s mounts one home claim; rollStrategy must be recreate, not %s" .Values.gatewayId $podRollStrategy) -}}
 {{- end -}}
 {{- $operatorArch := index (.Values.nodeSelector | default dict) "kubernetes.io/arch" | default "amd64" -}}
@@ -74,9 +39,6 @@
 {{- end -}}
 {{- if $computeClass -}}
 {{- $isolatedPodNodeSelector = dict "cloud.google.com/compute-class" $computeClass "kubernetes.io/arch" "amd64" -}}
-{{- if $checkpointSlot -}}
-{{- $isolatedPodNodeSelector = merge $isolatedPodNodeSelector (deepCopy (.Values.nodeSelector | default dict)) -}}
-{{- end -}}
 {{- else -}}
 {{- $isolatedPodNodeSelector = merge (dict "kubernetes.io/arch" "amd64") (deepCopy (.Values.nodeSelector | default dict)) -}}
 {{- end -}}
@@ -85,6 +47,10 @@
 {{- $gatewayImageTag := .Values.image.tag | default .Values.imageTag -}}
 {{- $isolatedControlUiEnabled := and $isolatedClass (.Values.builderAccess.controlUiEnabled | default false) -}}
 {{- $controlIdentity := ternary (.Values.builderAccess.controlIdentity | default "shared-operator") "shared-operator" $isolatedClass -}}
+{{- $sharedOpenShellEnabled := include "octogee-gateway.openshellSharedEnabled" . -}}
+{{- if $sharedOpenShellEnabled -}}
+{{- include "octogee-gateway.validateOpenShellShared" . -}}
+{{- end -}}
 {{- if not $preset -}}
 {{- fail (printf "octogee-gateway: no preset defined for sizingTier=%q (add it under .Values.tiers in values.yaml)" $tier) -}}
 {{- end -}}
@@ -120,26 +86,7 @@ spec:
       gateway-instance: {{ $revision }}
   template:
     metadata:
-      {{- if or $checkpointSnapshot $checkpointLive }}
-      annotations:
-        {{- if $checkpointLive }}
-        octogee.ai/checkpoint-live-slot: {{ $checkpointSlot | quote }}
-        dev.gvisor.spec.mount.checkpoint-owner.share: "pod"
-        dev.gvisor.spec.mount.checkpoint-owner.type: "bind"
-        {{- else }}
-        podsnapshot.gke.io/ps-name: {{ $checkpointSnapshot | quote }}
-        {{- end }}
-      {{- end }}
       labels:
-        {{- if $checkpointSealed }}
-        octogee-hobby-checkpoint-slot: {{ $checkpointSlot | quote }}
-        {{- end }}
-        {{- if $checkpointLive }}
-        octogee.ai/checkpoint-mode: live
-        {{- end }}
-        {{- if $checkpointCold }}
-        octogee.ai/checkpoint-release: {{ $checkpointReleaseNumber | quote }}
-        {{- end }}
         app: octogee-gateway
         gateway-id: {{ .Values.gatewayId }}
         gateway-instance: {{ $revision }}
@@ -155,6 +102,20 @@ spec:
         # a SHA). Pod-template label ONLY, never the selector — selectors must
         # stay stable across rolls.
         gateway-image: {{ $gatewayImageLabel | quote }}
+        {{- if and (not $vmRuntime) .Values.sleepEnabled }}
+        octogee.ai/gateway-class: {{ $gatewayClass | quote }}
+        octogee.ai/sleep-enabled: "true"
+        {{- end }}
+      {{- $podSnapshotName := ternary "" (.Values.podSnapshotName | default "") $vmRuntime }}
+      {{- if or $sharedOpenShellEnabled $podSnapshotName }}
+      annotations:
+        {{- if $sharedOpenShellEnabled }}
+        checksum/openshell-policy: {{ include (print $.Template.BasePath "/openshell-policy-configmap.yaml") . | sha256sum | quote }}
+        {{- end }}
+        {{- if $podSnapshotName }}
+        podsnapshot.gke.io/ps-name: {{ $podSnapshotName | quote }}
+        {{- end }}
+      {{- end }}
     spec:
       terminationGracePeriodSeconds: {{ .Values.preStopFlush.terminationGracePeriodSeconds | default 30 }}
       {{- if $isolatedPod }}
@@ -240,11 +201,10 @@ spec:
                 cp -rn /etc/skel/. /home/node/
                 mkdir -p /home/node/.npm-cache
                 {{- if $vmIsolated }}
-                /octogee/scripts/node_modules/.bin/tsx /octogee/scripts/entrypoints/prepare-project-storage.ts
+                /octogee/gateway/bundled-entrypoint-runner.sh /octogee/scripts/entrypoints/prepare-project-storage.ts
                 {{- end }}
                 install -m 0500 /octogee/scripts/secret-resolver.mjs /octogee-secret-resolver/secret-resolver.mjs
               '
-          {{- if not $checkpointSealed }}
           env:
             {{- if $vmIsolated }}
             - name: GATEWAY_ID
@@ -267,7 +227,6 @@ spec:
                 secretKeyRef:
                   name: gateway-auth-token-{{ .Values.gatewayId }}
                   key: token
-          {{- end }}
           securityContext:
             runAsUser: 0
             runAsNonRoot: false
@@ -278,7 +237,7 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /home/node
-              {{- if and $isolatedPod (not $checkpointSlot) }}
+              {{- if $isolatedPod }}
               subPath: home
               {{- end }}
             {{- if $isolatedClass }}
@@ -302,9 +261,6 @@ spec:
       containers:
         - name: gateway
           image: "{{ required "image.repository is required" .Values.image.repository }}:{{ .Values.image.tag | default .Values.imageTag }}"
-          {{- if $checkpointLive }}
-          command: ["node", "/octogee/scripts/entrypoints/hobby-checkpoint-gate.mjs"]
-          {{- end }}
           ports:
             - containerPort: 18789
             - containerPort: 9092
@@ -324,7 +280,7 @@ spec:
                   - -c
                   - |
                     exec > /proc/1/fd/1 2> /proc/1/fd/2
-                    timeout {{ .Values.preStopFlush.timeoutSeconds | default 10 }}s /octogee/scripts/node_modules/.bin/tsx /octogee/scripts/entrypoints/prestop-flush.ts
+                    timeout {{ .Values.preStopFlush.timeoutSeconds | default 10 }}s /octogee/gateway/bundled-entrypoint-runner.sh /octogee/scripts/entrypoints/prestop-flush.ts
                     status=$?
                     {{- if $ephemeralHomeGiB }}
                     touch /home/node/.openclaw/prestop-finished
@@ -371,10 +327,16 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: CONTROL_PLANE_NAMESPACE
+              value: {{ $controlPlaneNs | quote }}
             - name: POD_UID
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            {{- if not $vmRuntime }}
+            - name: OCTOGEE_POD_UID_FILE
+              value: "/var/run/octogee/pod-info/uid"
+            {{- end }}
             - name: GCLOUD_PROJECT
               value: {{ .Values.env.gcloudProject | quote }}
             - name: CLOUDSDK_CORE_PROJECT
@@ -387,16 +349,6 @@ spec:
               value: {{ .Values.env.agentPrefix | quote }}
             - name: GATEWAY_ID
               value: {{ .Values.gatewayId | quote }}
-            {{- if $checkpointSealed }}
-            - name: OCTOGEE_CHECKPOINT_SLOT_ID
-              value: {{ $checkpointSlot | quote }}
-            - name: OCTOGEE_CHECKPOINT_SNAPSHOT
-              value: {{ $checkpointSnapshot | quote }}
-            {{- if $checkpointLive }}
-            - name: OCTOGEE_CHECKPOINT_MODE
-              value: live
-            {{- end }}
-            {{- end }}
             # Identity alias — always the bare gatewayId under simple-roll.
             # gateway-edge stamps it into the Dashboard-bridge capability file.
             - name: GATEWAY_REVISION_ID
@@ -416,10 +368,6 @@ spec:
             {{- if and $isolatedPod (not $x11Desktop) }}
             - name: GATEWAY_RUNTIME_KIND
               value: cluster
-            {{- if $checkpointSlot }}
-            - name: GATEWAY_COMPUTER_DESKTOP
-              value: none
-            {{- end }}
             {{- end }}
             {{- if $x11Desktop }}
             - name: GATEWAY_RUNTIME_KIND
@@ -435,7 +383,7 @@ spec:
             {{- end }}
             - name: GATEWAY_CLASS
               value: {{ $gatewayClass | quote }}
-            {{- $llmBrokerUrl := .Values.env.llmBrokerUrl | default (printf "http://llm-broker.%s.svc.cluster.local:3010" .Release.Namespace) }}
+            {{- $llmBrokerUrl := .Values.env.llmBrokerUrl | default (printf "http://llm-broker.%s.svc.cluster.local:3010" $controlPlaneNs) }}
             # Every class routes anthropic through the LLM broker — no provider key
             # is served from a pod to api.anthropic.com directly. The base URL is
             # pod-level for all; pre-boot-config.ts syncs it into
@@ -481,11 +429,11 @@ spec:
             - name: GITHUB_ORG
               value: {{ .Values.env.githubOrg | quote }}
             - name: MM_URL
-              value: {{ .Values.env.mmUrl | default (printf "http://mattermost.%s.svc.cluster.local:8065" .Release.Namespace) | quote }}
+              value: {{ .Values.env.mmUrl | default (printf "http://mattermost.%s.svc.cluster.local:8065" $controlPlaneNs) | quote }}
             - name: MM_SITE_URL
-              value: {{ .Values.env.mmSiteUrl | default .Values.env.mmUrl | default (printf "http://mattermost.%s.svc.cluster.local:8065" .Release.Namespace) | quote }}
+              value: {{ .Values.env.mmSiteUrl | default .Values.env.mmUrl | default (printf "http://mattermost.%s.svc.cluster.local:8065" $controlPlaneNs) | quote }}
             - name: MM_INTERACTIONS_CALLBACK_BASE_URL
-              value: {{ .Values.env.mmInteractionsCallbackBaseUrl | default (printf "http://mattermost-callback-router.%s.svc.cluster.local:3001/internal/openclaw/mattermost/%s" .Release.Namespace .Values.gatewayId) | quote }}
+              value: {{ .Values.env.mmInteractionsCallbackBaseUrl | default (printf "http://mattermost-callback-router.%s.svc.cluster.local:3001/internal/openclaw/mattermost/%s" $controlPlaneNs .Values.gatewayId) | quote }}
             - name: MM_INTERACTIONS_ALLOWED_SOURCE_IPS
               value: "127.0.0.1"
             - name: MM_REPLY_TO_MODE
@@ -493,9 +441,9 @@ spec:
             - name: MM_STREAMING_MODE
               value: {{ .Values.env.mmStreamingMode | quote }}
             - name: GIT_API_URL
-              value: {{ .Values.env.gitApiUrl | default (printf "http://octogee-gitea-http.%s.svc.cluster.local:3000/api/v1" .Release.Namespace) | quote }}
+              value: {{ .Values.env.gitApiUrl | default (printf "http://octogee-gitea-http.%s.svc.cluster.local:3000/api/v1" $controlPlaneNs) | quote }}
             - name: GIT_SSH_HOST
-              value: {{ .Values.env.gitSshHost | default (printf "octogee-gitea-ssh.%s.svc.cluster.local" .Release.Namespace) | quote }}
+              value: {{ .Values.env.gitSshHost | default (printf "octogee-gitea-ssh.%s.svc.cluster.local" $controlPlaneNs) | quote }}
             - name: API_PUBLIC_URL
               value: {{ .Values.env.apiPublicUrl | quote }}
             - name: APP_URL
@@ -528,9 +476,9 @@ spec:
             # presents only its projected gateway KSA token; octogee-api
             # TokenReview + tenant enforcement bind it back to this gateway.
             - name: GITEA_ADMIN_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: FLEET_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: OCTOGEE_API_SA_TOKEN_PATH
               value: "/var/run/secrets/octogee-gateway-broker/token"
             - name: OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH
@@ -539,7 +487,6 @@ spec:
             # container env block for the rationale). Pinned via the chart
             # so kubectl-set-env side-channels can't drift the value out
             # from under helm again.
-            {{- if not $checkpointSealed }}
             - name: OPENCLAW_AGENT_STORE_DSN
               valueFrom:
                 secretKeyRef:
@@ -550,23 +497,57 @@ spec:
                 secretKeyRef:
                   name: gateway-auth-token-{{ .Values.gatewayId }}
                   key: token
+            {{- if $sharedOpenShellEnabled }}
+            {{- $os := .Values.openshell.shared }}
+            - name: OCTOGEE_SHARED_OPENSHELL_STAGED
+              value: "true"
+            - name: OCTOGEE_SHARED_OPENSHELL_GATEWAY_ENDPOINT
+              value: {{ $os.gatewayEndpoint | toString | trim | quote }}
+            - name: OCTOGEE_SHARED_OPENSHELL_POLICY
+              value: {{ include "octogee-gateway.openshellSharedPolicyPath" . | quote }}
+            - name: OCTOGEE_SHARED_OPENSHELL_IMAGE
+              value: {{ $os.image | toString | trim | quote }}
+            {{- if $os.command }}
+            - name: OCTOGEE_SHARED_OPENSHELL_COMMAND
+              value: {{ $os.command | toString | trim | quote }}
+            {{- end }}
+            {{- if $os.gateway }}
+            - name: OCTOGEE_SHARED_OPENSHELL_GATEWAY
+              value: {{ $os.gateway | toString | trim | quote }}
+            {{- end }}
+            {{- if $os.imageAllowlist }}
+            {{- $allowlistTrimmed := list }}
+            {{- range $img := $os.imageAllowlist }}
+            {{- $allowlistTrimmed = append $allowlistTrimmed ($img | toString | trim) }}
+            {{- end }}
+            - name: OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST
+              value: {{ join "," $allowlistTrimmed | quote }}
+            {{- end }}
+            {{- if $os.agentImages }}
+            {{- $agentImagesTrimmed := dict }}
+            {{- range $agentId, $agentImg := $os.agentImages }}
+            {{- $_ := set $agentImagesTrimmed $agentId ($agentImg | toString | trim) }}
+            {{- end }}
+            - name: OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES
+              value: {{ toJson $agentImagesTrimmed | quote }}
+            {{- end }}
+            {{- if and (not (kindIs "invalid" $os.timeoutSeconds)) (ne (toString $os.timeoutSeconds | trim) "") }}
+            - name: OCTOGEE_SHARED_OPENSHELL_TIMEOUT_SECONDS
+              value: {{ toString $os.timeoutSeconds | trim | quote }}
+            {{- end }}
+            {{- if $os.remoteWorkspaceDir }}
+            - name: OCTOGEE_SHARED_OPENSHELL_REMOTE_WORKSPACE_DIR
+              value: {{ $os.remoteWorkspaceDir | toString | trim | quote }}
+            {{- end }}
+            {{- if $os.remoteAgentWorkspaceDir }}
+            - name: OCTOGEE_SHARED_OPENSHELL_REMOTE_AGENT_WORKSPACE_DIR
+              value: {{ $os.remoteAgentWorkspaceDir | toString | trim | quote }}
+            {{- end }}
             {{- end }}
           volumeMounts:
-            {{- if $checkpointSealed }}
-            {{- if $checkpointLive }}
-            - name: checkpoint-owner
-              mountPath: /var/run/octogee/checkpoint-owner
-            {{- end }}
-            - name: checkpoint-claim
-              mountPath: /var/run/octogee/checkpoint-claim
-              readOnly: true
-            - name: checkpoint-credentials
-              mountPath: /var/run/octogee/checkpoint-credentials
-              readOnly: true
-            {{- end }}
             - name: data
               mountPath: /home/node
-              {{- if and $isolatedPod (not $checkpointSlot) }}
+              {{- if $isolatedPod }}
               subPath: home
               {{- end }}
             {{- if $isolatedClass }}
@@ -605,13 +586,31 @@ spec:
             - name: gateway-credential-sa-token
               mountPath: /var/run/secrets/octogee-gateway-credentials
               readOnly: true
+            {{- if not $vmRuntime }}
+            - name: pod-info
+              mountPath: /var/run/octogee/pod-info
+              readOnly: true
+            {{- end }}
+            {{- if $sharedOpenShellEnabled }}
+            {{- if .Values.openshell.shared.mountClientTLS }}
+            # The CLI records sandbox SSH host keys separately from read-only mTLS.
+            - name: openshell-known-hosts
+              mountPath: /home/node/.config/openshell/known_hosts
+            - name: openshell-client
+              mountPath: /home/node/.config/openshell/gateways/openshell/mtls
+              readOnly: true
+            {{- end }}
+            - name: openshell-policy
+              mountPath: {{ include "octogee-gateway.openshellSharedPolicyPath" . | quote }}
+              subPath: policy.yaml
+              readOnly: true
+            {{- end }}
             # No platform secrets are mounted here. The projected token above
             # is this gateway's KSA identity for tenant-bound broker calls.
           # Non-shared startup and liveness probe the fleet controller, which
           # starts after durable-config repair; the startup budget bounds one
           # identity-pure attempt. Readiness stays closed until the fleet controller finishes
           # the surge user handoff and OpenClaw is healthy.
-          {{- if not $checkpointPreparing }}
           startupProbe:
             {{- if eq $gatewayClass "shared" }}
             httpGet:
@@ -643,7 +642,6 @@ spec:
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
             failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
-          {{- end }}
           readinessProbe:
             httpGet:
               path: /surge-ready
@@ -681,6 +679,14 @@ spec:
                       sleep 1
                       remaining=$((remaining - 1))
                     done
+          {{- else if and (eq $gatewayClass "shared") .Values.preStopFlush.enabled }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - sleep {{ add (.Values.preStopFlush.timeoutSeconds | default 10) 2 }}
           {{- end }}
           ports:
             - containerPort: {{ .Values.gatewayEdge.port }}
@@ -708,12 +714,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            {{- if $checkpointSealed }}
-            - name: POD_UID
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.uid
-            {{- end }}
+            - name: CONTROL_PLANE_NAMESPACE
+              value: {{ $controlPlaneNs | quote }}
             - name: K8S_SERVICE_ACCOUNT_NAME
               value: {{ include "octogee-gateway.serviceAccountName" . | quote }}
             - name: OPENCLAW_GATEWAY_URL
@@ -734,20 +736,10 @@ spec:
             - name: OPENCLAW_DASHBOARD_BRIDGE_ENABLED
               value: "true"
             - name: OPENCLAW_CONTROL_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             {{- end }}
             - name: GATEWAY_ID
               value: {{ .Values.gatewayId | quote }}
-            {{- if $checkpointSealed }}
-            - name: OCTOGEE_CHECKPOINT_SLOT_ID
-              value: {{ $checkpointSlot | quote }}
-            - name: OCTOGEE_CHECKPOINT_SNAPSHOT
-              value: {{ $checkpointSnapshot | quote }}
-            {{- if $checkpointLive }}
-            - name: OCTOGEE_CHECKPOINT_MODE
-              value: live
-            {{- end }}
-            {{- end }}
             # Identity alias — always the bare gatewayId under simple-roll.
             # gateway-edge stamps it into the Dashboard-bridge capability file.
             - name: GATEWAY_REVISION_ID
@@ -757,10 +749,6 @@ spec:
             {{- if and $isolatedPod (not $x11Desktop) }}
             - name: GATEWAY_RUNTIME_KIND
               value: cluster
-            {{- if $checkpointSlot }}
-            - name: GATEWAY_COMPUTER_DESKTOP
-              value: none
-            {{- end }}
             {{- end }}
             {{- if $x11Desktop }}
             - name: GATEWAY_RUNTIME_KIND
@@ -797,13 +785,13 @@ spec:
             - name: MM_PUBLIC_URL
               value: {{ .Values.env.mmInternalUrl | quote }}
             - name: OPENCLAW_RUNTIME_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: CONNECTOR_TOKEN_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: WORKSPACE_COMMIT_PROOF_BROKER_URL
-              value: "http://octogee-api.{{ .Release.Namespace }}.svc.cluster.local:3001"
+              value: "http://octogee-api.{{ $controlPlaneNs }}.svc.cluster.local:3001"
             - name: FLEET_BROKER_URL
-              value: {{ .Values.fleetBrokerUrl | default (printf "http://octogee-api.%s.svc.cluster.local:3001" .Release.Namespace) | quote }}
+              value: {{ .Values.fleetBrokerUrl | default (printf "http://octogee-api.%s.svc.cluster.local:3001" $controlPlaneNs) | quote }}
             - name: OCTOGEE_API_SA_TOKEN_PATH
               value: "/var/run/secrets/octogee-api/token"
             - name: OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH
@@ -830,11 +818,21 @@ spec:
                 secretKeyRef:
                   name: byot-sync-internal
                   key: public-key
+            {{- with (.Values.turnCapability).secretName }}
+            # Ed25519 signing key for per-turn capability tokens. Mounted ONLY in
+            # gateway-edge — strictly absent from the prompt-injection-reachable
+            # OpenClaw gateway container and init containers.
+            - name: TURN_CAPABILITY_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: private-key
+                  optional: {{ $.Values.turnCapability.optional | default false }}
+            {{- end }}
             # Same per-gateway K8s secret as init + gateway container (see
             # init container env block for the rationale). chat-proxy is
             # folded into this container and needs the same token openclaw
             # uses for its in-pod RPC.
-            {{- if not $checkpointSealed }}
             - name: OPENCLAW_AGENT_STORE_DSN
               valueFrom:
                 secretKeyRef:
@@ -845,7 +843,6 @@ spec:
                 secretKeyRef:
                   name: gateway-auth-token-{{ .Values.gatewayId }}
                   key: token
-            {{- end }}
             {{- /* Platform secrets are intentionally absent. Locality routes
                 that still need platform authority fail closed or are served by
                 octogee-api/fleet controller, while gateway-local callers use the
@@ -864,21 +861,9 @@ spec:
           resources:
             {{- toYaml .Values.gatewayEdge.resources | nindent 12 }}
           volumeMounts:
-            {{- if $checkpointSealed }}
-            {{- if $checkpointLive }}
-            - name: checkpoint-owner
-              mountPath: /var/run/octogee/checkpoint-owner
-            {{- end }}
-            - name: checkpoint-claim
-              mountPath: /var/run/octogee/checkpoint-claim
-              readOnly: true
-            - name: checkpoint-credentials
-              mountPath: /var/run/octogee/checkpoint-credentials
-              readOnly: true
-            {{- end }}
             - name: data
               mountPath: /home/node
-              {{- if and $isolatedPod (not $checkpointSlot) }}
+              {{- if $isolatedPod }}
               subPath: home
               {{- end }}
             {{- if $isolatedClass }}
@@ -922,7 +907,6 @@ spec:
               port: {{ .Values.gatewayEdge.port }}
             initialDelaySeconds: {{ .Values.gatewayEdge.probes.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.gatewayEdge.probes.readiness.periodSeconds }}
-          {{- if not $checkpointPreparing }}
           startupProbe:
             httpGet:
               path: /health
@@ -937,24 +921,8 @@ spec:
               port: {{ .Values.gatewayEdge.port }}
             initialDelaySeconds: {{ .Values.gatewayEdge.probes.liveness.initialDelaySeconds }}
             periodSeconds: {{ .Values.gatewayEdge.probes.liveness.periodSeconds }}
-          {{- end }}
         {{- end }}
       volumes:
-        {{- if $checkpointLive }}
-        - name: checkpoint-owner
-          emptyDir:
-            sizeLimit: 1Mi
-        {{- end }}
-        {{- if $checkpointSealed }}
-        - name: checkpoint-claim
-          configMap:
-            name: hobby-checkpoint-claim-{{ $checkpointSlot }}
-            optional: true
-        - name: checkpoint-credentials
-          secret:
-            secretName: gateway-auth-token-{{ $checkpointSlot }}
-            optional: true
-        {{- end }}
         {{- if $isolatedClass }}
         - name: builder-cache
           emptyDir:
@@ -964,10 +932,6 @@ spec:
         - name: project-materializations
           emptyDir:
             sizeLimit: 2Gi
-        - name: data
-          emptyDir:
-            sizeLimit: 4Gi
-        {{- else if $checkpointSlot }}
         - name: data
           emptyDir:
             sizeLimit: 4Gi
@@ -1042,6 +1006,14 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 16Mi
+        {{- if not $vmRuntime }}
+        - name: pod-info
+          downwardAPI:
+            items:
+              - path: uid
+                fieldRef:
+                  fieldPath: metadata.uid
+        {{- end }}
         - name: k8s-api-token
           projected:
             sources:
@@ -1053,3 +1025,26 @@ spec:
                   items:
                     - key: ca.crt
                       path: ca.crt
+        {{- if $sharedOpenShellEnabled }}
+        {{- if .Values.openshell.shared.mountClientTLS }}
+        - name: openshell-known-hosts
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: openshell-client
+          secret:
+            secretName: {{ printf "openshell-client-%s" .Values.gatewayId | quote }}
+            defaultMode: 288
+            items:
+              {{- range $key := list "ca.crt" "tls.crt" "tls.key" }}
+              - key: {{ $key }}
+                path: {{ $key }}
+              {{- end }}
+        {{- end }}
+        - name: openshell-policy
+          configMap:
+            name: {{ include "octogee-gateway.openshellPolicyConfigMapName" . }}
+            defaultMode: 292
+            items:
+              - key: policy.yaml
+                path: policy.yaml
+        {{- end }}

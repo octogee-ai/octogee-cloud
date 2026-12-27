@@ -19,6 +19,9 @@ import (
 var errRetirement = errors.New("native scheduler retirement authority changed")
 
 type retirementPlan struct {
+	// Operator preparation is separate from the prior return receipt. Keep
+	// its physical disk check out of the existing scheduler journal digest.
+	operatorBootDiskID                               string
 	Receipt                                          retirementRecord
 	Target, Instance, Name, Zone, HomeID, HomeSource string
 	ImageID, ImageName, Project, ImageOperation      string
@@ -46,7 +49,7 @@ func expiredReturn(u platformstate.PlatformUserRecord, target string, placements
 		return false
 	}
 	id := fmt.Sprintf("builder-return-%s-g%d", r["sourceGatewayId"], gen)
-	claim := schedulerClaimTime(id, retirementText(r, "migrationId"))
+	claim := SchedulerClaimTime(id, retirementText(r, "migrationId"))
 	if p["operationId"] != id || r["returnOperationId"] != id || claim == 0 || claim > retirementTime(r, "cutoverCommittedAt") ||
 		p["requestedAt"] != nil && (retirementTime(p, "requestedAt") == 0 || retirementTime(p, "requestedAt") > claim) {
 		return false
@@ -67,7 +70,8 @@ func expiredReturn(u platformstate.PlatformUserRecord, target string, placements
 	return true
 }
 
-func schedulerClaimTime(id, scheduler string) int64 {
+// SchedulerClaimTime returns zero unless the claim belongs to the exact operation.
+func SchedulerClaimTime(id, scheduler string) int64 {
 	tail, ok := strings.CutPrefix(scheduler, "mig-"+id+":scheduler:")
 	attempt, claim, found := strings.Cut(tail, ":claim:")
 	n, err := strconv.ParseUint(attempt, 10, 53)
@@ -196,6 +200,9 @@ func (p *retirementPlan) verifyStorage(ctx context.Context, vm compute.VmClient,
 		if !ok {
 			return errRetirement
 		}
+	}
+	if p.operatorBootDiskID != "" && p.operatorBootDiskID != disks.BootDiskID {
+		return errRetirement
 	}
 	if disks.Home["id"] != p.HomeID || disks.Home["source"] != p.HomeSource {
 		return errRetirement

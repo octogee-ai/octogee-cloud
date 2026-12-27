@@ -15,16 +15,11 @@ export interface DenyHit {
 }
 
 export const VENDORED_FILES: readonly string[] = [
-  "gateway-edge/src/vendor/openclaw-browser-resources/index.ts",
-  "gateway-edge/src/vendor/openclaw-browser-resources/LICENSES.txt",
-  "gateway-edge/src/vendor/openclaw-browser-resources/provenance.json",
   "charts/monitoring/charts/grafana-13.0.1.tgz",
   "charts/octogee/charts/gitea-12.7.0.tgz",
 ];
 
 export const THIRD_PARTY_AUTHOR_FILES: readonly string[] = [
-  "gateway-edge/src/vendor/openclaw-browser-resources/index.ts",
-  "gateway-edge/src/vendor/openclaw-browser-resources/LICENSES.txt",
   "gateway/openclaw-tarball/npm-12.2.1.patch",
 ];
 

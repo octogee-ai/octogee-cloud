@@ -1,4 +1,9 @@
-{{- if gt (int .Values.replicas) 1 }}
+{{- $hpa := .Values.autoscaling | default dict -}}
+{{- $minReplicas := int .Values.replicas -}}
+{{- if $hpa.enabled -}}
+{{- $minReplicas = int ($hpa.minReplicas | default 2) -}}
+{{- end -}}
+{{- if gt $minReplicas 1 }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

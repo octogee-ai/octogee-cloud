@@ -17,19 +17,20 @@ qualify_image() {
   docker run --rm --entrypoint /usr/local/bin/verify-runtime-image "$image" "$profile"
   docker run --rm --entrypoint node "$image" /usr/local/libexec/verify-config-templates.mjs /octogee/gateway /octogee/extensions /opt/openclaw-runtime-deps/npm
   if [[ "$profile" == isolated ]]; then
-    docker run --rm --entrypoint sh "$image" -ec 'test -x /octogee/scripts/node_modules/.bin/tsx && test -s /octogee/scripts/entrypoints/vm-gateway-agent.ts'
+    docker run --rm --entrypoint sh "$image" -ec 'test -x /usr/local/bin/octogee-supervisor && test -x /usr/local/bin/octogee-vm-gateway-agent && test -x /octogee/scripts/node_modules/.bin/tsx && test -x /octogee/scripts/entrypoints/vm-gateway-agent.ts'
   fi
 
   docker run --rm --network cloudbuild \
     -e EXPECTED_SHA="$SOURCE_SHA" -e CLASS="$class" -e TEMPLATE="$template" -e DSN="$DSN" \
     -v "$(pwd)/gateway/verify-codex-native-hook-runtime.mjs:/tmp/verify-codex-native-hook-runtime.mjs:ro" \
+    -v "$(pwd)/gateway/openclaw-tarball/qualify/verify-codex-aot.mjs:/tmp/verify-codex-aot.mjs:ro" \
     -v "$(pwd)/gateway/openclaw-tarball/qualify/verify-runtime.sh:/tmp/verify-runtime.sh:ro" \
     --entrypoint bash "$image" /tmp/verify-runtime.sh
 
   if [[ "$class" == isolated ]]; then
     docker run --rm --network cloudbuild -e DSN="$DSN" \
       -v "$(pwd)/gateway/openclaw-tarball/qualify/verify-retained-builder-prelaunch.mjs:/octogee/scripts/verify-retained-builder-prelaunch.mjs:ro" \
-      --entrypoint /octogee/scripts/node_modules/.bin/tsx "$image" /octogee/scripts/verify-retained-builder-prelaunch.mjs
+      --entrypoint node "$image" /octogee/scripts/verify-retained-builder-prelaunch.mjs
   fi
 
   local container

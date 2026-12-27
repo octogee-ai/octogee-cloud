@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,6 +49,7 @@ func handleAssignmentRoster(w http.ResponseWriter, r *http.Request, deps FleetDe
 
 type assignmentWatches struct {
 	aggregates []string
+	workspace  bool
 	mu         sync.Mutex
 	store      FleetBrokerStore
 	current    *assignmentGroup
@@ -126,13 +128,18 @@ func (ws *assignmentWatches) consume(ctx context.Context, g *assignmentGroup, su
 				return
 			}
 			touched := map[string]bool{}
-			if ev.Kind == platformstate.WatchEventSnapshot {
+			if ev.Kind == platformstate.WatchEventSnapshot && !ws.workspace {
 				clear(old)
 				for _, row := range ev.Records {
 					old[keyOf(row)] = stringField(row, "gateway_id")
 				}
 			}
 			for _, change := range ev.Changes {
+				if ws.workspace {
+					slug, _, _ := strings.Cut(change.Key, "/")
+					touched[slug] = true
+					continue
+				}
 				touched[old[change.Key]] = true
 				if change.Type == platformstate.WatchChangeRemoved {
 					delete(old, change.Key)
@@ -163,6 +170,29 @@ func handleAssignmentWatch(w http.ResponseWriter, r *http.Request, deps FleetDep
 	}
 	if _, ok := revisionGate(w, r, deps, b, body, false); !ok {
 		return
+	}
+	var workspaceEvents <-chan struct{}
+	if body["workspaceAccess"] == true {
+		if deps.WorkspaceAccess == nil {
+			server.WriteError(w, 503, "watch_unavailable")
+			return
+		}
+		slug, allowed, err := deps.WorkspaceAccess.WorkspaceSlug(r.Context(), b.GatewayID)
+		if err != nil {
+			server.WriteError(w, 503, "watch_unavailable")
+			return
+		}
+		if !allowed {
+			server.WriteError(w, 403, "forbidden")
+			return
+		}
+		events, cancel, err := deps.workspaceWatches.subscribe(slug)
+		if err != nil {
+			server.WriteError(w, 503, "watch_unavailable")
+			return
+		}
+		defer cancel()
+		workspaceEvents = events
 	}
 	events, cancel, err := deps.watches.subscribe(b.GatewayID)
 	if err != nil {
@@ -196,6 +226,11 @@ func handleAssignmentWatch(w http.ResponseWriter, r *http.Request, deps FleetDep
 				return
 			}
 			frame = "data: changed\n\n"
+		case _, open := <-workspaceEvents:
+			if !open {
+				return
+			}
+			frame = "data: workspace\n\n"
 		}
 		if _, err := io.WriteString(w, frame); err != nil {
 			return

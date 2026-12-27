@@ -5,12 +5,13 @@ import * as path from "node:path";
 export const IDENTITY_PATH = "/internal/fleet/agent/set-coach-identity";
 export const DEFAULT_TOKEN_PATH = "/var/run/secrets/octogee-gateway-broker/token";
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+const AUTH_UNAVAILABLE = "auth-unavailable" as const;
 const BAD_AVATAR_PATH = "bad-avatar-path" as const;
 
 type IdentityToolErrorCode =
   | "no-agent"
   | "not-coach"
-  | "auth-unavailable"
+  | typeof AUTH_UNAVAILABLE
   | typeof BAD_AVATAR_PATH
   | "avatar-too-large"
   | "avatar-unreadable"
@@ -28,6 +29,12 @@ export class IdentityToolError extends Error {
   }
 }
 
+export interface IdentityRequestContext {
+  requesterSenderId?: string;
+  nativeChannelId?: string;
+  accountId?: string;
+}
+
 export interface SetDefaultAgentIdentityInput {
   workspaceSlug: string;
   agentId: string;
@@ -35,6 +42,12 @@ export interface SetDefaultAgentIdentityInput {
   vibe?: string;
   emoji?: string;
   avatarBase64?: string;
+  requestContext?: IdentityRequestContext;
+  senderIsOwner?: boolean;
+  turnToken?: string;
+  channelId?: string;
+  turnId?: string;
+  runId?: string;
 }
 
 export interface SetDefaultAgentIdentityResult {
@@ -61,6 +74,7 @@ export interface IdentityClientOptions {
   fetchImpl?: FetchLike;
   tokenPath?: string;
   tokenProvider?: () => Promise<string | null>;
+  turnTokenProvider?: (lookup: { agentId: string; channelId?: string; turnId?: string; runId?: string }) => Promise<string | null>;
 }
 
 export interface IdentityClient {
@@ -78,7 +92,7 @@ function stripTrailingSlashes(value: string): string {
 export function defaultBrokerUrl(env: NodeJS.ProcessEnv = process.env): string {
   if (env.FLEET_BROKER_URL) return stripTrailingSlashes(env.FLEET_BROKER_URL);
   if (env.OCTOGEE_API_URL) return stripTrailingSlashes(env.OCTOGEE_API_URL);
-  const namespace = env.K8S_NAMESPACE || "octogee";
+  const namespace = env.CONTROL_PLANE_NAMESPACE || env.K8S_NAMESPACE || "octogee";
   return `http://octogee-api.${namespace}.svc.cluster.local:3001`;
 }
 
@@ -106,6 +120,105 @@ async function readProjectedToken(tokenPath: string): Promise<string | null> {
   }
 }
 
+const MM_ID_RE = /^[a-z0-9]{26}$/;
+
+function validMattermostChannelId(value: string | undefined): string | undefined {
+  const trimmed = value?.trim() ?? "";
+  return MM_ID_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function resolveTokenlessIdentityContext(
+  input: SetDefaultAgentIdentityInput,
+): IdentityRequestContext | undefined {
+  if (input.senderIsOwner !== true) {
+    throw new IdentityToolError(
+      AUTH_UNAVAILABLE,
+      "turn capability token unavailable and caller is not a verified owner",
+    );
+  }
+  const sender = input.requestContext?.requesterSenderId?.trim() ?? "";
+  return MM_ID_RE.test(sender) ? input.requestContext : undefined;
+}
+
+async function resolveIdentityTurnToken(
+  provider: IdentityClientOptions["turnTokenProvider"],
+  input: SetDefaultAgentIdentityInput,
+): Promise<string | null> {
+  const direct = input.turnToken?.trim();
+  if (direct) return direct;
+  if (!provider) return null;
+  const channelId =
+    validMattermostChannelId(input.channelId) ??
+    validMattermostChannelId(input.requestContext?.nativeChannelId);
+  if (channelId && !input.turnId?.trim()) {
+    throw new IdentityToolError(
+      AUTH_UNAVAILABLE,
+      "turn capability lookup requires both channelId and turnId",
+    );
+  }
+  try {
+    const fetched = await provider({
+      agentId: input.agentId,
+      channelId,
+      turnId: input.turnId,
+      runId: input.runId,
+    });
+    return fetched?.trim() || null;
+  } catch (err) {
+    throw new IdentityToolError(
+      AUTH_UNAVAILABLE,
+      `turn capability token lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+function sendIdentityPost(
+  doFetch: FetchLike,
+  url: string,
+  token: string,
+  turnToken: string | null,
+  body: string,
+): ReturnType<FetchLike> {
+  if (turnToken) {
+    return doFetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-K8s-Sa-Token": token,
+        "X-Octogee-Turn-Token": turnToken,
+      },
+      body,
+    });
+  }
+  return doFetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-K8s-Sa-Token": token,
+    },
+    body,
+  });
+}
+
+async function parseIdentityResponse(
+  resp: Awaited<ReturnType<FetchLike>>,
+): Promise<SetDefaultAgentIdentityResult> {
+  const parsed = await resp.json().catch(() => undefined);
+  if (!resp.ok) {
+    const fallback = resp.text ? (await resp.text().catch(() => "")).slice(0, 300) : "";
+    const message = strField(parsed, "error") ?? fallback;
+    throw new IdentityToolError(
+      "control-error",
+      message || `set-coach-identity failed (${resp.status})`,
+    );
+  }
+  const updated = stringArrayField(parsed, "updated");
+  if (!updated) {
+    throw new IdentityToolError("bad-response", "set-coach-identity returned an incomplete response");
+  }
+  return { updated };
+}
+
 export function createIdentityClient(opts: IdentityClientOptions = {}): IdentityClient {
   const base = stripTrailingSlashes(opts.brokerUrl || defaultBrokerUrl());
   const doFetch: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
@@ -116,21 +229,36 @@ export function createIdentityClient(opts: IdentityClientOptions = {}): Identity
     const token = await tokenProvider();
     if (!token) {
       throw new IdentityToolError(
-        "auth-unavailable",
+        AUTH_UNAVAILABLE,
         `projected gateway service-account token unavailable at ${tokenPath}`,
       );
     }
 
+    const {
+      turnToken: _turnToken,
+      channelId: _channelId,
+      turnId: _turnId,
+      runId: _runId,
+      senderIsOwner: _senderIsOwner,
+      ...payload
+    } = input;
+    const lane = resolveIdentityLane(input.agentId);
+    const resolvedTurnToken = await resolveIdentityTurnToken(opts.turnTokenProvider, input);
+    if (!resolvedTurnToken) {
+      const safeContext = resolveTokenlessIdentityContext(input);
+      if (safeContext !== undefined) {
+        payload.requestContext = safeContext;
+      } else {
+        delete payload.requestContext;
+      }
+    }
+    const endpoint = lane.project
+      ? "/internal/agent-projects/identity"
+      : IDENTITY_PATH;
+
     let resp: Awaited<ReturnType<FetchLike>>;
     try {
-      resp = await doFetch(`${base}${resolveIdentityLane(input.agentId).project ? "/internal/agent-projects/identity" : IDENTITY_PATH}`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-K8s-Sa-Token": token,
-        },
-        body: JSON.stringify(input),
-      });
+      resp = await sendIdentityPost(doFetch, `${base}${endpoint}`, token, resolvedTurnToken, JSON.stringify(payload));
     } catch (err) {
       throw new IdentityToolError(
         "control-error",
@@ -138,21 +266,7 @@ export function createIdentityClient(opts: IdentityClientOptions = {}): Identity
       );
     }
 
-    const parsed = await resp.json().catch(() => undefined);
-    if (!resp.ok) {
-      const fallback = resp.text ? (await resp.text().catch(() => "")).slice(0, 300) : "";
-      const message = strField(parsed, "error") ?? fallback;
-      throw new IdentityToolError(
-        "control-error",
-        message || `set-coach-identity failed (${resp.status})`,
-      );
-    }
-
-    const updated = stringArrayField(parsed, "updated");
-    if (!updated) {
-      throw new IdentityToolError("bad-response", "set-coach-identity returned an incomplete response");
-    }
-    return { updated };
+    return parseIdentityResponse(resp);
   }
 
   return { setDefaultAgentIdentity };

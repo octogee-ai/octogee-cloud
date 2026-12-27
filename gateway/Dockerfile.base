@@ -1,6 +1,7 @@
-ARG OS_PACKAGE_REFRESH=2026-12-07
+ARG OS_PACKAGE_REFRESH=2026-12-21
+ARG OPENCLAW_RUNTIME_MODE=node
 
-FROM node:26.13.0-trixie-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072 AS gateway-debian
+FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS gateway-debian
 
 FROM gateway-debian AS gateway-debian-backports
 
@@ -20,7 +21,7 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN --mount=type=bind,from=gateway-debian-backports,source=/out,target=/backports,readonly \
     test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
-    ca-certificates curl git jq rsync tar /backports/libxml2.deb /backports/openssh-client.deb \
+    ca-certificates curl git jq procps python3 rsync sqlite3 tar /backports/libxml2.deb /backports/openssh-client.deb \
     && rm -rf /var/lib/apt/lists/*
 
 COPY gateway/openclaw-tarball/npm-distribution.test.mjs /tmp/npm-distribution.test.mjs
@@ -36,14 +37,40 @@ RUN --mount=type=bind,source=gateway/openclaw-tarball/npm-fork.tgz,target=/tmp/n
     && npm cache clean --force \
     && install -d -o node -g node /home/node/.npm
 
+ARG OPENSHELL_VERSION=0.1.13
+
+RUN set -euo pipefail; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) \
+        OPENSHELL_ARCH=x86_64; \
+        OPENSHELL_SHA256=7ecfbee3b9f2014673ba5efe8ac3be9d702d1b030bdff99573bbf29148d9c26d ;; \
+      arm64) \
+        OPENSHELL_ARCH=aarch64; \
+        OPENSHELL_SHA256=9efb180e0dc7df990c52410b0ca0264b941aa258efbac960289778173d77bb29 ;; \
+      *) echo "Unsupported openshell architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    OPENSHELL_TMP="$(mktemp -d)"; \
+    trap 'rm -rf "$OPENSHELL_TMP"' EXIT; \
+    curl -fsSL --retry 3 --retry-all-errors \
+      "https://github.com/ai-openshell/openshell/releases/download/v${OPENSHELL_VERSION}/openshell-${OPENSHELL_ARCH}-unknown-linux-musl.tar.gz" \
+      -o "$OPENSHELL_TMP/openshell.tar.gz"; \
+    echo "${OPENSHELL_SHA256}  $OPENSHELL_TMP/openshell.tar.gz" | sha256sum -c -; \
+    mkdir -p "$OPENSHELL_TMP/extract"; \
+    tar -xzf "$OPENSHELL_TMP/openshell.tar.gz" -C "$OPENSHELL_TMP/extract"; \
+    OPENSHELL_BIN="$(find "$OPENSHELL_TMP/extract" -type f -name openshell -print -quit)"; \
+    test -n "$OPENSHELL_BIN"; \
+    install -m 0755 "$OPENSHELL_BIN" /usr/local/bin/openshell; \
+    /usr/local/bin/openshell --version | grep -F "$OPENSHELL_VERSION"
+
 ENV HOME=/home/node
+ENV DBUS_SESSION_BUS_ADDRESS=disabled:
 
 FROM gateway-core-system AS gateway-workstation-system
 
 ARG FD_VERSION=10.5.2
 
 RUN chmod 1777 /tmp && apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-pip python3-venv sqlite3 xxd \
+    python3-pip python3-venv xxd \
     bash-completion vim less ripgrep tree cloc \
     wget unzip zip file bc \
     ffmpeg imagemagick chromium fonts-liberation fonts-noto-color-emoji \
@@ -66,12 +93,10 @@ RUN chmod 1777 /tmp && apt-get update && apt-get install -y --no-install-recomme
 RUN sed -i 's|^Exec=/usr/bin/chromium %U$|Exec=/usr/local/bin/octo-desktop-browser --new-window %U|' /usr/share/applications/chromium.desktop \
     && grep -qxF 'Exec=/usr/local/bin/octo-desktop-browser --new-window %U' /usr/share/applications/chromium.desktop
 
-ENV DBUS_SESSION_BUS_ADDRESS=disabled:
-
 FROM gateway-workstation-system AS gateway-runtime-system
 
-ARG CLAUDE_CODE_VERSION=2.1.337
-ARG CODEX_VERSION=0.174.0
+ARG CLAUDE_CODE_VERSION=2.1.347
+ARG CODEX_VERSION=0.177.4
 
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg 2>/dev/null \
@@ -142,6 +167,10 @@ RUN set -e; \
     node /tmp/verify-parallel-source-match.mjs "$PARALLEL_VENDORED/package" "$OPENCLAW_ROOT" /tmp/oc-parallel-list.json; \
     rm -rf "$PARALLEL_VENDORED" "$PARALLEL_STATE"; \
     rm -f /tmp/oc-parallel-list.json; \
+    OPENSHELL_DIR="$OPENCLAW_ROOT/dist/extensions/openshell"; \
+    mkdir "$OPENSHELL_DIR"; \
+    tar -xzf "$OC_VENDOR/openclaw-openshell-sandbox.tgz" -C "$OPENSHELL_DIR" --strip-components=1; \
+    node -e 'const fs = require("node:fs"); const file = process.argv[1]; const pkg = require(file); pkg.openclaw.build.bundledDist = true; fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");' "$OPENSHELL_DIR/package.json"; \
     MATTERMOST_STAGE="$(mktemp -d)"; \
     tar -xzf /tmp/openclaw-mattermost-fork.tgz -C "$MATTERMOST_STAGE"; \
     MATTERMOST_PACKAGE="$MATTERMOST_STAGE/package"; \
@@ -191,18 +220,19 @@ RUN set -e; \
     rm -f /tmp/oc-plugin.log /tmp/oc-codex-inspect.json; \
     npm cache clean --force
 
-FROM gateway-runtime-system AS gateway-runtime
+FROM gateway-core-system AS openclaw-selected-node
 
 COPY --from=openclaw-installer /usr/local/lib/node_modules/openclaw /usr/local/lib/node_modules/openclaw
 COPY --from=openclaw-core-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/mattermost /usr/local/lib/node_modules/openclaw/dist/extensions/mattermost
 COPY --from=openclaw-core-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/parallel /usr/local/lib/node_modules/openclaw/dist/extensions/parallel
+COPY --from=openclaw-core-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/openshell /usr/local/lib/node_modules/openclaw/dist/extensions/openshell
 COPY --from=openclaw-full-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/codex /usr/local/lib/node_modules/openclaw/dist/extensions/codex
 COPY --from=openclaw-full-plugin-installer --chown=node:node /opt/openclaw-runtime-deps /opt/openclaw-runtime-deps
 RUN test "$(node -p "require('/usr/local/lib/node_modules/openclaw/package.json').bin.openclaw")" = "openclaw.mjs" \
     && ln -s ../lib/node_modules/openclaw/openclaw.mjs /usr/local/bin/openclaw \
     && openclaw --version \
     && test -d /opt/openclaw-runtime-deps/npm \
-    && for plugin in mattermost parallel codex; do \
+    && for plugin in mattermost parallel codex openshell; do \
       test -f "/usr/local/lib/node_modules/openclaw/dist/extensions/$plugin/package.json" \
         || { echo "Missing bundled OpenClaw plugin: $plugin" >&2; exit 1; }; \
     done \
@@ -210,3 +240,37 @@ RUN test "$(node -p "require('/usr/local/lib/node_modules/openclaw/package.json'
       test -z "$(find /opt/openclaw-runtime-deps/npm -type d -path "*/node_modules/@openclaw/$package" -print -quit)" \
         || { echo "Duplicate external runtime package: $package" >&2; exit 1; }; \
     done
+
+FROM gateway-core-system AS openclaw-selected-bun-aot
+
+RUN --mount=type=bind,source=gateway/openclaw-tarball/openclaw-aot.tgz,target=/tmp/openclaw-aot.tgz,readonly \
+    set -euo pipefail; \
+    mkdir -p /opt/openclaw-aot /opt/openclaw-runtime-deps/npm; \
+    tar --no-same-owner -xzf /tmp/openclaw-aot.tgz -C /opt/openclaw-aot; \
+    test -x /opt/openclaw-aot/openclaw; \
+    test -f /opt/openclaw-aot/manifest.json; \
+    mkdir -p /opt/openclaw-aot/dist; \
+    node -e ' \
+      const fs = require("node:fs"); \
+      const manifest = JSON.parse(fs.readFileSync("/opt/openclaw-aot/manifest.json", "utf8")); \
+      if (manifest.mode !== "aot") { console.error("FATAL: manifest.mode is not aot:", manifest.mode); process.exit(1); } \
+      if (!manifest.openclaw || typeof manifest.openclaw !== "object" || !/^[0-9a-f]{40}$/.test(manifest.openclaw.commit ?? "")) { console.error("FATAL: manifest.openclaw commit invalid"); process.exit(1); } \
+      fs.writeFileSync("/opt/openclaw-aot/dist/build-info.json", JSON.stringify(manifest.openclaw, null, 2) + "\n"); \
+    '; \
+    chown root:root /opt/openclaw-aot/dist/build-info.json; \
+    chmod 0444 /opt/openclaw-aot/dist/build-info.json; \
+    chown -R node:node /opt/openclaw-runtime-deps; \
+    ln -s /opt/openclaw-aot/openclaw /usr/local/bin/openclaw; \
+    openclaw --version; \
+    test ! -e /usr/local/lib/node_modules/openclaw; \
+    test -d /opt/openclaw-runtime-deps/npm; \
+    for plugin in mattermost parallel codex openshell; do \
+      test -f "/opt/openclaw-aot/runtime/dist/extensions/$plugin/package.json" \
+        || { echo "Missing bundled OpenClaw AOT plugin: $plugin" >&2; exit 1; }; \
+    done; \
+    for package in mattermost parallel-plugin codex; do \
+      test -z "$(find /opt/openclaw-runtime-deps/npm -type d -path "*/node_modules/@openclaw/$package" -print -quit)" \
+        || { echo "Duplicate external runtime package: $package" >&2; exit 1; }; \
+    done
+
+FROM openclaw-selected-${OPENCLAW_RUNTIME_MODE} AS gateway-runtime

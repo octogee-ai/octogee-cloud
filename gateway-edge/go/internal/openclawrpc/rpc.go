@@ -77,7 +77,10 @@ type WireError struct {
 	Code    WireErrorCode
 	Message string
 	Details map[string]any
+	cause   error // Preserve local transport errors without exposing them on the wire.
 }
+
+func (e *WireError) Unwrap() error { return e.cause }
 
 func (e *WireError) Error() string {
 	return fmt.Sprintf("%s: %s", e.Code, e.Message)
@@ -123,6 +126,25 @@ func GenerateIdentity() (DeviceIdentity, error) {
 		return DeviceIdentity{}, err
 	}
 	return identityFromEd25519(priv)
+}
+
+var (
+	defaultIdentityMu sync.Mutex
+	defaultIdentity   *DeviceIdentity
+)
+
+func DefaultDeviceIdentity() (DeviceIdentity, error) {
+	defaultIdentityMu.Lock()
+	defer defaultIdentityMu.Unlock()
+	if defaultIdentity != nil {
+		return *defaultIdentity, nil
+	}
+	id, err := GenerateIdentity()
+	if err != nil {
+		return DeviceIdentity{}, err
+	}
+	defaultIdentity = &id
+	return id, nil
 }
 
 func DeriveDeviceIdentity(secret []byte, subject string) (DeviceIdentity, error) {
@@ -320,26 +342,46 @@ type GatewayOpenClawAuth struct {
 
 type TokenCache struct {
 	mu      sync.Mutex
+	now     func() time.Time
 	entries map[string]cachedTokenEntry
 }
 
 type cachedTokenEntry struct {
-	token     string
-	fetchedAt time.Time
+	token       string
+	fetchedAtMs int64
 }
 
 func NewTokenCache() *TokenCache {
-	return &TokenCache{entries: make(map[string]cachedTokenEntry)}
+	return NewTokenCacheWithNow(nil)
+}
+
+func NewTokenCacheWithNow(now func() time.Time) *TokenCache {
+	if now == nil {
+		now = time.Now
+	}
+	return &TokenCache{
+		now:     now,
+		entries: make(map[string]cachedTokenEntry),
+	}
+}
+
+func (c *TokenCache) nowMs() int64 {
+	if c.now != nil {
+		return c.now().UnixMilli()
+	}
+	return time.Now().UnixMilli()
 }
 
 func (c *TokenCache) Get(gatewayID string) (string, bool) {
 	if c == nil {
 		return "", false
 	}
+	nowMs := c.nowMs()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[gatewayID]
-	if !ok || time.Since(e.fetchedAt) >= 30*time.Second {
+	if !ok || nowMs < e.fetchedAtMs || nowMs-e.fetchedAtMs >= int64((30*time.Second)/time.Millisecond) {
+		delete(c.entries, gatewayID)
 		return "", false
 	}
 	return e.token, true
@@ -349,6 +391,7 @@ func (c *TokenCache) Set(gatewayID, token string) {
 	if c == nil {
 		return
 	}
+	nowMs := c.nowMs()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.entries) >= 128 {
@@ -357,7 +400,7 @@ func (c *TokenCache) Set(gatewayID, token string) {
 			break
 		}
 	}
-	c.entries[gatewayID] = cachedTokenEntry{token: token, fetchedAt: time.Now()}
+	c.entries[gatewayID] = cachedTokenEntry{token: token, fetchedAtMs: nowMs}
 }
 
 func (c *TokenCache) Invalidate(gatewayID string) {
@@ -366,6 +409,15 @@ func (c *TokenCache) Invalidate(gatewayID string) {
 	}
 	c.mu.Lock()
 	delete(c.entries, gatewayID)
+	c.mu.Unlock()
+}
+
+func (c *TokenCache) Flush() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
 	c.mu.Unlock()
 }
 
@@ -493,11 +545,15 @@ type UpstreamParams struct {
 	BootstrapToken string
 	DeviceToken    string
 	ProxyHeaders   http.Header
-	Identity       DeviceIdentity
-	Scopes         []string
-	Timeout        time.Duration
-	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
-	OnDeviceToken  func(deviceToken, role string, scopes []string) error
+	// Only a native workspace user supplies a device on a proxy connection.
+	// The service proxy also has an Identity, but does not use it here.
+	nativeProxyDevice *DeviceIdentity
+	Identity          DeviceIdentity
+	Scopes            []string
+	Caps              []string
+	Timeout           time.Duration
+	DialContext       func(ctx context.Context, network, addr string) (net.Conn, error)
+	OnDeviceToken     func(deviceToken, role string, scopes []string) error
 }
 
 func newUUID() string {
@@ -544,7 +600,7 @@ func OpenUpstream(ctx context.Context, p UpstreamParams) (*ws.Conn, json.RawMess
 		MaxPayloadBytes:  25 * 1024 * 1024,
 	})
 	if err != nil {
-		return nil, nil, &WireError{Code: ErrCodeConnectFailed, Message: err.Error()}
+		return nil, nil, &WireError{Code: ErrCodeConnectFailed, Message: err.Error(), cause: err}
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(timeout))
 	var nonce string
@@ -552,7 +608,7 @@ func OpenUpstream(ctx context.Context, p UpstreamParams) (*ws.Conn, json.RawMess
 		op, data, err := conn.ReadMessage()
 		if err != nil {
 			conn.Terminate()
-			return nil, nil, &WireError{Code: ErrCodeConnectFailed, Message: "socket closed before connect.challenge arrived"}
+			return nil, nil, &WireError{Code: ErrCodeConnectFailed, Message: "socket closed before connect.challenge arrived", cause: err}
 		}
 		if op != ws.OpcodeText {
 			continue
@@ -588,6 +644,19 @@ func OpenUpstream(ctx context.Context, p UpstreamParams) (*ws.Conn, json.RawMess
 				"mode":        "backend",
 			},
 			"role": "operator",
+		}
+		if p.nativeProxyDevice != nil {
+			signed, err := SignConnectDevice(SignConnectDeviceParams{
+				Identity: *p.nativeProxyDevice, ClientID: OpenClawControlUIClientID,
+				ClientMode: "backend", Role: "operator", Scopes: scopes,
+				Nonce: nonce, Platform: runtime.GOOS,
+			})
+			if err != nil {
+				conn.Terminate()
+				return nil, nil, &WireError{Code: ErrCodeConnectFailed, Message: err.Error()}
+			}
+			params["scopes"] = scopes
+			params["device"] = signed
 		}
 	} else {
 		tok := p.DeviceToken
@@ -638,6 +707,9 @@ func OpenUpstream(ctx context.Context, p UpstreamParams) (*ws.Conn, json.RawMess
 			params["auth"] = authObj
 		}
 	}
+	if len(p.Caps) > 0 {
+		params["caps"] = p.Caps
+	}
 
 	reqID := newUUID()
 	reqBytes, _ := json.Marshal(map[string]any{
@@ -648,13 +720,13 @@ func OpenUpstream(ctx context.Context, p UpstreamParams) (*ws.Conn, json.RawMess
 	})
 	if err := conn.WriteText(string(reqBytes)); err != nil {
 		conn.Terminate()
-		return nil, nil, &WireError{Code: ErrCodeConnectFailed, Message: err.Error()}
+		return nil, nil, &WireError{Code: ErrCodeConnectFailed, Message: err.Error(), cause: err}
 	}
 	for {
 		op, data, err := conn.ReadMessage()
 		if err != nil {
 			conn.Terminate()
-			return nil, nil, &WireError{Code: ErrCodeConnectFailed, Message: "socket closed before connect response"}
+			return nil, nil, &WireError{Code: ErrCodeConnectFailed, Message: "socket closed before connect response", cause: err}
 		}
 		if op != ws.OpcodeText {
 			continue
@@ -752,6 +824,7 @@ type UpstreamCallResult struct {
 	Result json.RawMessage
 	Reason string
 	Error  *UpstreamRPCError
+	cause  error
 }
 
 type UpstreamRPCError struct {
@@ -884,6 +957,7 @@ func (m *MultiplexClient) getConn(ctx context.Context) (*ws.Conn, error) {
 }
 
 func (m *MultiplexClient) readLoop(c *ws.Conn) {
+	var readErr error
 	defer func() {
 		m.mu.Lock()
 		if m.conn == c {
@@ -894,7 +968,7 @@ func (m *MultiplexClient) readLoop(c *ws.Conn) {
 		m.mu.Unlock()
 		for _, p := range pending {
 			select {
-			case p.ch <- UpstreamCallResult{OK: false, Reason: "upstream-ws-closed"}:
+			case p.ch <- UpstreamCallResult{OK: false, Reason: "upstream-ws-closed", cause: readErr}:
 			default:
 			}
 		}
@@ -903,6 +977,7 @@ func (m *MultiplexClient) readLoop(c *ws.Conn) {
 	for {
 		op, data, err := c.ReadMessage()
 		if err != nil {
+			readErr = err
 			return
 		}
 		if op != ws.OpcodeText {
@@ -974,7 +1049,7 @@ func (m *MultiplexClient) CallRaw(ctx context.Context, method string, params any
 
 	c, err := m.getConn(callCtx)
 	if err != nil {
-		return UpstreamCallResult{OK: false, Reason: err.Error()}
+		return UpstreamCallResult{OK: false, Reason: err.Error(), cause: err}
 	}
 	id := newUUID()
 	pc := &pendingCall{ch: make(chan UpstreamCallResult, 1)}
@@ -996,7 +1071,7 @@ func (m *MultiplexClient) CallRaw(ctx context.Context, method string, params any
 		m.mu.Lock()
 		delete(m.pending, id)
 		m.mu.Unlock()
-		return UpstreamCallResult{OK: false, Reason: "rpc-send-failed: " + err.Error()}
+		return UpstreamCallResult{OK: false, Reason: "rpc-send-failed: " + err.Error(), cause: err}
 	}
 
 	select {
@@ -1025,7 +1100,7 @@ func (m *MultiplexClient) Call(ctx context.Context, method string, params any, t
 	if strings.HasPrefix(res.Reason, "rpc-timeout") {
 		return nil, &WireError{Code: ErrCodeTimeout, Message: res.Reason}
 	}
-	return nil, &WireError{Code: ErrCodeConnectFailed, Message: res.Reason}
+	return nil, &WireError{Code: ErrCodeConnectFailed, Message: res.Reason, cause: res.cause}
 }
 
 func (m *MultiplexClient) Close() {

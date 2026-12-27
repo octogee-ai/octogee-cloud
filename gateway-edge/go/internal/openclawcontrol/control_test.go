@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/configinvariants"
 )
 
 func TestControlPathAllowlistAndPolicyRPC(t *testing.T) {
@@ -27,25 +29,15 @@ func TestControlPathAllowlistAndPolicyRPC(t *testing.T) {
 		t.Fatalf("expected path traversal rejected")
 	}
 
+	invariantEnv := map[string]string{"GATEWAY_CLASS": "isolated", "GATEWAY_ID": "gw-1", "API_PUBLIC_URL": "https://api.example.com", "OPENCLAW_DIR": t.TempDir()}
+	current := map[string]any{}
+	if err := configinvariants.Reconcile(current, func(k string) string { return invariantEnv[k] }); err != nil {
+		t.Fatal(err)
+	}
 	ctx := RpcPolicyContext{
 		InstalledMethods: map[string]bool{"config.patch": true},
-		InvariantContext: InvariantContext{
-			GatewayClass: "isolated",
-			GatewayID:    "gw-1",
-			APIOrigin:    "https://api.example.com",
-		},
-		CurrentConfig: &ConfigSnapshot{
-			Hash: "h1",
-			Raw: map[string]any{
-				"discovery": map[string]any{"mdns": map[string]any{"mode": "off"}},
-				"gateway": map[string]any{
-					"port":      float64(18789),
-					"mode":      "local",
-					"bind":      "lan",
-					"controlUi": map[string]any{"dangerouslyAllowHostHeaderOriginFallback": false},
-				},
-			},
-		},
+		InvariantEnv:     func(k string) string { return invariantEnv[k] },
+		CurrentConfig:    &ConfigSnapshot{Hash: "h1", Raw: current},
 	}
 
 	okDec := EvaluateOpenClawControlRPC(map[string]any{
@@ -299,6 +291,213 @@ func TestCapabilityHeartbeatAndMutationLease(t *testing.T) {
 	}
 	if err := lease.Release(); err != nil {
 		t.Fatalf("release lease: %v", err)
+	}
+}
+
+func TestDashboardProxyCSPReplacesMiddlewareLockdown(t *testing.T) {
+	cases := []struct {
+		name        string
+		upstreamCSP []string
+		wantContain []string
+		wantAbsent  []string
+	}{
+		{
+			name: "fallback dashboard CSP when upstream omits CSP",
+			wantContain: []string{
+				"frame-ancestors https://app.example.com",
+				"script-src 'self' 'unsafe-inline'",
+				"style-src 'self' 'unsafe-inline'",
+				"manifest-src 'self'",
+				"base-uri 'self'",
+			},
+			wantAbsent: []string{
+				"frame-ancestors 'none'",
+				"form-action 'none'",
+				"base-uri 'none'",
+			},
+		},
+		{
+			name: "rewrites upstream CSP without keeping middleware default-src none",
+			upstreamCSP: []string{
+				"default-src 'self'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'",
+			},
+			wantContain: []string{
+				"default-src 'self'",
+				"frame-ancestors https://app.example.com",
+				"script-src 'self' 'wasm-unsafe-eval'",
+				"style-src 'self' 'unsafe-inline'",
+			},
+			wantAbsent: []string{
+				"default-src 'none'",
+				"frame-ancestors 'none'",
+				"form-action 'none'",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upLn := ws.NewPipeListener()
+			defer upLn.Close()
+			upSrv := &http.Server{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					for _, csp := range tc.upstreamCSP {
+						w.Header().Add("Content-Security-Policy", csp)
+					}
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					_, _ = w.Write([]byte("<html><body>dashboard</body></html>"))
+				}),
+			}
+			go func() { _ = upSrv.Serve(upLn) }()
+			defer upSrv.Close()
+
+			surf, err := NewSurface(SurfaceOptions{
+				GatewayID:    "gw-1",
+				RevisionID:   "gw-1",
+				GatewayClass: "isolated",
+				AppOrigin:    "https://app.example.com",
+				APIOrigin:    "https://api.example.com",
+				UpstreamBase: &url.URL{Scheme: "http", Host: "127.0.0.1:18789"},
+				Broker:       &fakeControlBroker{},
+				Client:       &http.Client{Transport: &http.Transport{DialContext: upLn.DialContext}},
+				DialContext:  upLn.DialContext,
+				LoadGatewayToken: func(context.Context, string) (string, error) {
+					return "gw-secret-tok", nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			h := auth.SecurityHeadersMiddleware(surf.HTTPHandler(2))
+			launchRec := httptest.NewRecorder()
+			h.ServeHTTP(launchRec, httptest.NewRequest("GET", "/api/g/gw-1/openclaw/launch/"+strings.Repeat("a", 43), nil))
+			if launchRec.Code != http.StatusSeeOther {
+				t.Fatalf("launch status = %d body=%s", launchRec.Code, launchRec.Body.String())
+			}
+			cookiePair := strings.SplitN(launchRec.Header().Get("Set-Cookie"), ";", 2)[0]
+
+			req := httptest.NewRequest("GET", "/api/g/gw-1/openclaw/new", nil)
+			req.Header.Set("Cookie", cookiePair)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("dashboard status = %d body=%s", rec.Code, rec.Body.String())
+			}
+			got := rec.Header().Values("Content-Security-Policy")
+			if len(got) != 1 {
+				t.Fatalf("expected 1 Content-Security-Policy header, got %v", got)
+			}
+			csp := got[0]
+			for _, want := range tc.wantContain {
+				if !strings.Contains(csp, want) {
+					t.Errorf("CSP %q missing %q", csp, want)
+				}
+			}
+			for _, forbidden := range tc.wantAbsent {
+				if strings.Contains(csp, forbidden) {
+					t.Errorf("CSP %q unexpectedly contains %q", csp, forbidden)
+				}
+			}
+		})
+	}
+}
+
+func TestDashboardPerUserWSDialSetsOriginHeader(t *testing.T) {
+	upLn := ws.NewPipeListener()
+	defer upLn.Close()
+	gotOriginCh := make(chan string, 1)
+	gotUserCh := make(chan string, 1)
+	upSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotOriginCh <- r.Header.Get("Origin")
+			gotUserCh <- r.Header.Get("X-Octogee-User")
+			c, err := ws.Accept(w, r, ws.AcceptOptions{})
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			_ = c.WriteText(`{"type":"event","event":"connect.challenge","payload":{"nonce":"n1"}}`)
+			_, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(data, &req)
+			_ = c.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"type":"hello-ok","auth":{"role":"operator","scopes":["operator.read"]}}}`)
+		}),
+	}
+	go func() { _ = upSrv.Serve(upLn) }()
+	defer upSrv.Close()
+
+	env := map[string]string{
+		"OPENCLAW_CONTROL_IDENTITY": "per-user",
+		"OPENCLAW_GATEWAY_TOKEN":    "gw-secret-tok",
+		"API_PUBLIC_URL":            "https://api.example.com",
+	}
+	surf, err := NewSurface(SurfaceOptions{
+		GatewayID:    "gw-1",
+		RevisionID:   "gw-1",
+		GatewayClass: "isolated",
+		AppOrigin:    "https://app.example.com",
+		APIOrigin:    "https://api.example.com",
+		UpstreamBase: &url.URL{Scheme: "http", Host: "127.0.0.1:18789"},
+		Broker:       &fakeControlBroker{},
+		Client:       &http.Client{Transport: &http.Transport{DialContext: upLn.DialContext}},
+		DialContext:  upLn.DialContext,
+		Getenv:       func(k string) string { return env[k] },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	launchRec := httptest.NewRecorder()
+	surf.HTTPHandler(2).ServeHTTP(launchRec, httptest.NewRequest("GET", "/api/g/gw-1/openclaw/launch/"+strings.Repeat("a", 43), nil))
+	if launchRec.Code != http.StatusSeeOther {
+		t.Fatalf("launch status = %d body=%s", launchRec.Code, launchRec.Body.String())
+	}
+	cookiePair := strings.SplitN(launchRec.Header().Get("Set-Cookie"), ";", 2)[0]
+
+	wsLn := ws.NewPipeListener()
+	defer wsLn.Close()
+	wsRouter := ws.NewUpgradeRouter()
+	surf.AttachWSRoutes(wsRouter)
+	wsSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !wsRouter.Dispatch(w, r) {
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	go func() { _ = wsSrv.Serve(wsLn) }()
+	defer wsSrv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := ws.Dial(ctx, "ws://pipe.local/openclaw", ws.DialOptions{
+		Headers: http.Header{
+			"Origin": []string{"https://api.example.com"},
+			"Cookie": []string{cookiePair},
+		},
+		DialContext: wsLn.DialContext,
+	})
+	if err != nil {
+		t.Fatalf("dial dashboard ws: %v", err)
+	}
+	defer conn.Close()
+
+	select {
+	case gotOrigin := <-gotOriginCh:
+		if gotOrigin != "https://api.example.com" {
+			t.Fatalf("upstream Origin = %q, want %q", gotOrigin, "https://api.example.com")
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for upstream WS dial")
+	}
+	if gotUser := <-gotUserCh; gotUser != "u-1" {
+		t.Fatalf("upstream X-Octogee-User = %q, want %q", gotUser, "u-1")
 	}
 }
 

@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -50,11 +49,7 @@ func New(db *platformstate.Store, env map[string]string) (*Sync, error) {
 	}
 	home := strings.TrimSpace(env["OPENCLAW_DIR"])
 	if home == "" {
-		dir, err := os.UserHomeDir()
-		if err != nil {
-			dir = "/home/node"
-		}
-		home = filepath.Join(dir, ".openclaw")
+		home = "/home/node/.openclaw"
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil

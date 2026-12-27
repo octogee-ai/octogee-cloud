@@ -140,7 +140,7 @@ func NewWorkspaceNativeAccessHandler(deps WorkspaceNativeAccessDeps) http.Handle
 	if deps.UserAccessLimiter != nil {
 		wsWrapped = deps.UserAccessLimiter.Middleware("user", wsWrapped)
 	}
-	wsWrapped = middleware.RequireAuthenticatedUser(deps.VerifyToken, wsWrapped)
+	wsWrapped = middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(deps.VerifyToken, wsWrapped))
 	mux.Handle("POST /workspace-access", wsWrapped)
 
 	toolAllowedKeys := map[string]bool{

@@ -1,6 +1,20 @@
 import { Request, Response, NextFunction } from "express";
 import { randomUUID } from "node:crypto";
 import { createServiceLogger, withLogContext } from "@octogee/shared/server/service-logger";
+import type { UserDocument } from "../user-identity-provider.js";
+
+declare global {
+  // eslint-disable-next-line @typescript-eslint/no-namespace
+  namespace Express {
+    interface Request {
+      uid?: string;
+      authTime?: number;
+      user?: UserDocument;
+      workspaceSlug?: string | null;
+      isAdmin?: boolean;
+    }
+  }
+}
 
 export let logger = createServiceLogger("gateway-edge");
 

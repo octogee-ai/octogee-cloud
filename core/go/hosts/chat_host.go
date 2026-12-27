@@ -6,13 +6,18 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/internal/jstext"
 )
 
 const (
@@ -66,6 +71,21 @@ type ChannelEraseSpec struct {
 	UserIDs     []string
 }
 
+// ProjectAgentUsername names the chat account of a project's agent.
+func ProjectAgentUsername(workspaceSlug, projectSlug string) string {
+	return workspaceSlug + "-proj-" + projectSlug + "-coach"
+}
+
+const maxChatUsername = 64
+
+// ProjectAgentDescription marks the bots that an agent setup creates. Setups
+// before December 13, 2026 wrote a longer one, which starts with
+// olderProjectAgentDescription and names the workspace and the project.
+const (
+	ProjectAgentDescription      = "Project agent"
+	olderProjectAgentDescription = "Octogee project agent for "
+)
+
 type ChatHostConfig struct {
 	BaseURL    string
 	AdminToken string
@@ -106,6 +126,25 @@ func IsIdempotentMattermostError(body string) bool {
 	return strings.Contains(body, idempotentChannelExists)
 }
 
+type ChatHostError struct {
+	Method string
+	Path   string
+	Status int
+	Detail string
+}
+
+func (e *ChatHostError) Error() string {
+	return fmt.Sprintf("mm %s %s failed: %d %s", e.Method, e.Path, e.Status, e.Detail)
+}
+
+func (e *ChatHostError) Is(target error) bool {
+	return target == ErrChatNotFound && e.Status == http.StatusNotFound
+}
+
+func chatHostError(method, path string, status int, data []byte) *ChatHostError {
+	return &ChatHostError{Method: method, Path: strings.Split(path, "?")[0], Status: status, Detail: jstext.Truncate(string(data), 200)}
+}
+
 func (c *MattermostChatHost) rawFetch(ctx context.Context, method, path string, body any) (*http.Response, []byte, error) {
 	var reader io.Reader
 	if body != nil {
@@ -141,25 +180,52 @@ func (c *MattermostChatHost) callJSON(ctx context.Context, method, endpoint stri
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet := string(data)
-		if len(snippet) > 200 {
-			snippet = snippet[:200]
-		}
+		refused := chatHostError(method, endpoint, resp.StatusCode, data)
 		if IsIdempotentMattermostError(string(data)) {
-			c.log(fmt.Sprintf("[mattermost] API %d (idempotent): %s", resp.StatusCode, snippet))
+			c.log(fmt.Sprintf("[mattermost] API %d (idempotent): %s", resp.StatusCode, refused.Detail))
 		} else {
-			c.log(fmt.Sprintf("[mattermost] API %d: %s", resp.StatusCode, snippet))
+			c.log(fmt.Sprintf("[mattermost] API %d: %s", resp.StatusCode, refused.Detail))
 		}
-		return nil, nil
+		return nil, refused
 	}
 	if len(data) == 0 {
 		return map[string]any{}, nil
 	}
 	var out map[string]any
 	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("mm %s %s returned an invalid answer: %w", method, strings.Split(endpoint, "?")[0], err)
 	}
 	return out, nil
+}
+
+func (c *MattermostChatHost) find(ctx context.Context, path string) (map[string]any, error) {
+	found, err := c.callJSON(ctx, http.MethodGet, path, nil)
+	if errors.Is(err, ErrChatNotFound) {
+		return nil, nil
+	}
+	return found, err
+}
+
+func (c *MattermostChatHost) existing(ctx context.Context, refused error, path string) (map[string]any, error) {
+	var answer *ChatHostError
+	if !errors.As(refused, &answer) {
+		return nil, refused
+	}
+	found, err := c.find(ctx, path)
+	if err == nil && found == nil {
+		return nil, refused
+	}
+	return found, err
+}
+
+func identified(kind string, entity map[string]any, err error) (map[string]any, error) {
+	if err != nil {
+		return nil, err
+	}
+	if id, _ := entity["id"].(string); id == "" {
+		return nil, fmt.Errorf("mm %s answer has no id", kind)
+	}
+	return entity, nil
 }
 
 func (c *MattermostChatHost) strictJSON(ctx context.Context, method, path string, body any) (any, error) {
@@ -168,11 +234,7 @@ func (c *MattermostChatHost) strictJSON(ctx context.Context, method, path string
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet := string(data)
-		if len(snippet) > 200 {
-			snippet = snippet[:200]
-		}
-		return nil, fmt.Errorf("mm %s %s failed: %d %s", method, strings.Split(path, "?")[0], resp.StatusCode, snippet)
+		return nil, chatHostError(method, path, resp.StatusCode, data)
 	}
 	if resp.StatusCode == http.StatusNoContent || len(data) == 0 {
 		return nil, nil
@@ -200,23 +262,28 @@ func generateRandomPassword() string {
 	return b.String()
 }
 
-func (c *MattermostChatHost) EnsureTeam(ctx context.Context, spec ChannelTeamSpec) (map[string]any, error) {
+func (c *MattermostChatHost) FindTeamByName(ctx context.Context, name string) (map[string]any, error) {
+	return c.find(ctx, "/teams/name/"+url.PathEscape(name))
+}
+
+func (c *MattermostChatHost) CreateTeam(ctx context.Context, spec ChannelTeamSpec) (map[string]any, error) {
 	teamType := "O"
 	if spec.InviteOnly {
 		teamType = "I"
 	}
-	team, err := c.callJSON(ctx, http.MethodPost, "/teams", map[string]any{
+	return c.callJSON(ctx, http.MethodPost, "/teams", map[string]any{
 		"name":         spec.Name,
 		"display_name": spec.DisplayName,
 		"type":         teamType,
 	})
+}
+
+func (c *MattermostChatHost) EnsureTeam(ctx context.Context, spec ChannelTeamSpec) (map[string]any, error) {
+	team, err := c.CreateTeam(ctx, spec)
 	if err != nil {
-		return nil, err
+		team, err = c.existing(ctx, err, "/teams/name/"+url.PathEscape(spec.Name))
 	}
-	if team != nil {
-		return team, nil
-	}
-	return c.callJSON(ctx, http.MethodGet, "/teams/name/"+url.PathEscape(spec.Name), nil)
+	return identified("team", team, err)
 }
 
 func (c *MattermostChatHost) EnsureUser(ctx context.Context, spec ChannelUserSpec) (map[string]any, error) {
@@ -229,90 +296,181 @@ func (c *MattermostChatHost) EnsureUser(ctx context.Context, spec ChannelUserSpe
 		"nickname":   spec.Nickname,
 		"roles":      "system_user",
 	})
-	if err != nil {
+	if err == nil {
+		return identified("user", user, nil)
+	}
+	refused := err
+	if user, err = c.existing(ctx, refused, "/users/username/"+url.PathEscape(spec.Username)); err != refused {
+		return identified("user", user, err)
+	}
+	user, err = c.existing(ctx, refused, "/users/email/"+url.PathEscape(spec.Email))
+	if user, err = identified("user", user, err); err != nil {
 		return nil, err
 	}
-	if user != nil {
-		return user, nil
+	uid := user["id"].(string)
+	if delAt, ok := user["delete_at"].(float64); ok && delAt > 0 {
+		if _, err := c.callJSON(ctx, http.MethodPut, "/users/"+url.PathEscape(uid)+"/active", map[string]any{"active": true}); err != nil {
+			return nil, err
+		}
 	}
-	user, err = c.callJSON(ctx, http.MethodGet, "/users/username/"+url.PathEscape(spec.Username), nil)
-	if err != nil || user != nil {
-		return user, err
-	}
-	user, err = c.callJSON(ctx, http.MethodGet, "/users/email/"+url.PathEscape(spec.Email), nil)
-	if err != nil || user == nil {
-		return user, err
-	}
-	uid, _ := user["id"].(string)
-	if delAt, ok := user["delete_at"].(float64); ok && delAt > 0 && uid != "" {
-		_, _ = c.callJSON(ctx, http.MethodPut, "/users/"+url.PathEscape(uid)+"/active", map[string]any{"active": true})
-	}
-	if uid != "" {
-		_, _ = c.callJSON(ctx, http.MethodPut, "/users/"+url.PathEscape(uid)+"/patch", map[string]any{
-			"username":   spec.Username,
-			"first_name": spec.FirstName,
-			"last_name":  spec.LastName,
-		})
+	if _, err := c.callJSON(ctx, http.MethodPut, "/users/"+url.PathEscape(uid)+"/patch", map[string]any{
+		"username":   spec.Username,
+		"first_name": spec.FirstName,
+		"last_name":  spec.LastName,
+	}); err != nil {
+		return nil, err
 	}
 	return user, nil
 }
 
 func (c *MattermostChatHost) EnsureBot(ctx context.Context, spec ChannelBotSpec) (map[string]any, error) {
-	created, err := c.callJSON(ctx, http.MethodPost, "/bots", map[string]any{
+	created, createErr := c.callJSON(ctx, http.MethodPost, "/bots", map[string]any{
 		"username":     spec.Username,
 		"display_name": spec.DisplayName,
 		"description":  spec.Description,
 	})
+	if userID, _ := created["user_id"].(string); createErr == nil && userID != "" {
+		created["id"] = userID
+		return created, nil
+	}
+	existing, err := c.callJSON(ctx, http.MethodGet, "/users/username/"+url.PathEscape(spec.Username), nil)
 	if err != nil {
 		return nil, err
 	}
-	if created != nil {
-		if userID, ok := created["user_id"].(string); ok && userID != "" {
-			created["id"] = userID
-			return created, nil
+	id, _ := existing["id"].(string)
+	if id == "" {
+		if createErr == nil {
+			createErr = errors.New("no user_id returned")
+		}
+		return nil, fmt.Errorf("mm cannot create or adopt bot %s: %w", spec.Username, createErr)
+	}
+	if existing["is_bot"] != true {
+		return nil, fmt.Errorf("mm username %s is taken by a user that is not a bot - refusing to adopt", spec.Username)
+	}
+	if deleteAt, _ := existing["delete_at"].(float64); deleteAt > 0 {
+		if _, err := c.callJSON(ctx, http.MethodPut, "/users/"+url.PathEscape(id)+"/active", map[string]any{"active": true}); err != nil {
+			return nil, err
 		}
 	}
-	return c.callJSON(ctx, http.MethodGet, "/users/username/"+url.PathEscape(spec.Username), nil)
+	return existing, nil
 }
 
-func (c *MattermostChatHost) EnsureChannel(ctx context.Context, spec ChannelSpec) (map[string]any, error) {
+var ErrChatChannelNameInUse = errors.New("mattermost channel name is in use")
+
+func retiredChannelName(name string, nowMs int64) string {
+	suffix := "-x" + strconv.FormatInt(nowMs/1000, 36)
+	return name[:min(len(name), 64-len(suffix))] + suffix
+}
+
+func (c *MattermostChatHost) createPrivateChannel(ctx context.Context, teamID, name, displayName string) (string, error) {
+	ch, err := c.callJSON(ctx, http.MethodPost, "/channels", map[string]any{
+		"team_id":      teamID,
+		"name":         name,
+		"display_name": displayName,
+		"type":         "P",
+	})
+	if err != nil {
+		return "", err
+	}
+	id, _ := ch["id"].(string)
+	if id == "" {
+		return "", errors.New("mm returned no channel id")
+	}
+	return id, nil
+}
+
+func isChannelNameTaken(err error) bool {
+	var refused *ChatHostError
+	return errors.As(err, &refused) && refused.Status == http.StatusBadRequest && strings.Contains(refused.Detail, "save_channel.exists")
+}
+
+func (c *MattermostChatHost) releaseArchivedChannelName(ctx context.Context, teamID, name string, nowMs int64) (string, error) {
+	existing, err := c.find(ctx, "/teams/"+url.PathEscape(teamID)+"/channels/name/"+url.PathEscape(name)+"?include_deleted=true")
+	if err != nil {
+		return "", err
+	}
+	if existing == nil {
+		return "absent", nil
+	}
+	if deleteAt, _ := existing["delete_at"].(float64); deleteAt <= 0 {
+		return "live", nil
+	}
+	id, _ := existing["id"].(string)
+	path := "/channels/" + url.PathEscape(id)
+	if _, err := c.callJSON(ctx, http.MethodPost, path+"/restore", nil); err != nil {
+		return "", err
+	}
+	if _, err := c.callJSON(ctx, http.MethodPut, path+"/patch", map[string]any{"name": retiredChannelName(name, nowMs)}); err != nil {
+		_, _ = c.callJSON(ctx, http.MethodDelete, path, nil)
+		return "", err
+	}
+	if _, err := c.callJSON(ctx, http.MethodDelete, path, nil); err != nil {
+		return "", err
+	}
+	return "released", nil
+}
+
+func (c *MattermostChatHost) CreateFreshPrivateChannel(ctx context.Context, teamID, name, displayName string) (string, error) {
+	id, err := c.createPrivateChannel(ctx, teamID, name, displayName)
+	if err == nil || !isChannelNameTaken(err) {
+		return id, err
+	}
+	release, releaseErr := c.releaseArchivedChannelName(ctx, teamID, name, time.Now().UnixMilli())
+	switch {
+	case releaseErr != nil:
+		return "", releaseErr
+	case release == "live":
+		return "", fmt.Errorf("%w: mattermost channel %s is already in use on team %s", ErrChatChannelNameInUse, name, teamID)
+	case release == "absent":
+		return "", err
+	}
+	return c.createPrivateChannel(ctx, teamID, name, displayName)
+}
+
+func (c *MattermostChatHost) FindChannelByName(ctx context.Context, teamID, name string) (map[string]any, error) {
+	return c.find(ctx, "/teams/"+url.PathEscape(teamID)+"/channels/name/"+url.PathEscape(name))
+}
+
+func (c *MattermostChatHost) CreateChannel(ctx context.Context, spec ChannelSpec) (map[string]any, error) {
 	chType := "O"
 	if spec.Private {
 		chType = "P"
 	}
-	ch, err := c.callJSON(ctx, http.MethodPost, "/channels", map[string]any{
+	return c.callJSON(ctx, http.MethodPost, "/channels", map[string]any{
 		"team_id":      spec.TeamID,
 		"name":         spec.Name,
 		"display_name": spec.DisplayName,
 		"type":         chType,
 		"purpose":      spec.Purpose,
 	})
+}
+
+func (c *MattermostChatHost) EnsureChannel(ctx context.Context, spec ChannelSpec) (map[string]any, error) {
+	ch, err := c.CreateChannel(ctx, spec)
+	if err == nil {
+		return identified("channel", ch, nil)
+	}
+	refused := err
+	path := "/teams/" + url.PathEscape(spec.TeamID) + "/channels/name/" + url.PathEscape(spec.Name)
+	if ch, err = c.existing(ctx, refused, path); err != refused {
+		return identified("channel", ch, err)
+	}
+	archived, err := c.existing(ctx, refused, path+"?include_deleted=true")
 	if err != nil {
 		return nil, err
 	}
-	if ch != nil {
-		return ch, nil
+	name, _ := archived["name"].(string)
+	id, _ := archived["id"].(string)
+	delAt, _ := archived["delete_at"].(float64)
+	if name != spec.Name || id == "" || delAt <= 0 {
+		return nil, refused
 	}
-	ch, err = c.callJSON(ctx, http.MethodGet, "/teams/"+url.PathEscape(spec.TeamID)+"/channels/name/"+url.PathEscape(spec.Name), nil)
-	if err != nil || ch != nil {
-		return ch, err
-	}
-	archived, err := c.callJSON(ctx, http.MethodGet, "/teams/"+url.PathEscape(spec.TeamID)+"/channels/name/"+url.PathEscape(spec.Name)+"?include_deleted=true", nil)
-	if err != nil || archived == nil {
-		return nil, err
-	}
-	if name, _ := archived["name"].(string); name == spec.Name {
-		if delAt, ok := archived["delete_at"].(float64); ok && delAt > 0 {
-			if id, ok := archived["id"].(string); ok && id != "" {
-				return c.callJSON(ctx, http.MethodPost, "/channels/"+url.PathEscape(id)+"/restore", nil)
-			}
-		}
-	}
-	return nil, nil
+	ch, err = c.callJSON(ctx, http.MethodPost, "/channels/"+url.PathEscape(id)+"/restore", nil)
+	return identified("channel", ch, err)
 }
 
 func (c *MattermostChatHost) FindUser(ctx context.Context, username string) (map[string]any, error) {
-	return c.callJSON(ctx, http.MethodGet, "/users/username/"+url.PathEscape(username), nil)
+	return c.find(ctx, "/users/username/"+url.PathEscape(username))
 }
 
 func (c *MattermostChatHost) SetUserPassword(ctx context.Context, username, password string) error {
@@ -372,38 +530,64 @@ func (c *MattermostChatHost) ArchiveChannelByID(ctx context.Context, channelID s
 	return channelID, err
 }
 
-func (c *MattermostChatHost) IssueToken(ctx context.Context, userID, description string) (string, error) {
+// ChatToken is an issued access token. ID names it for RevokeToken.
+type ChatToken struct{ ID, Token string }
+
+func (c *MattermostChatHost) IssueToken(ctx context.Context, userID, description string) (ChatToken, error) {
 	res, err := c.callJSON(ctx, http.MethodPost, "/users/"+url.PathEscape(userID)+"/tokens", map[string]any{"description": description})
-	if err != nil || res == nil {
-		return "", err
+	if err != nil {
+		return ChatToken{}, err
 	}
-	tok, _ := res["token"].(string)
-	return tok, nil
+	var issued ChatToken
+	issued.ID, _ = res["id"].(string)
+	issued.Token, _ = res["token"].(string)
+	if issued.ID == "" || issued.Token == "" {
+		return ChatToken{}, fmt.Errorf("mm token answer has no id or no token")
+	}
+	return issued, nil
 }
 
-func (c *MattermostChatHost) RevokeTokens(ctx context.Context, userID, description string) ([]string, error) {
-	resp, data, err := c.rawFetch(ctx, http.MethodGet, "/users/"+url.PathEscape(userID)+"/tokens", nil)
-	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+// TokenWorks reports whether the chat host still accepts this user's token.
+func (c *MattermostChatHost) TokenWorks(ctx context.Context, userID, token string) (bool, error) {
+	client := *c
+	client.adminToken = token
+	resp, data, err := client.rawFetch(ctx, http.MethodGet, "/users/me", nil)
+	if err != nil || resp.StatusCode == http.StatusUnauthorized {
+		return false, err
+	}
+	var user struct {
+		ID string `json:"id"`
+	}
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(data, &user) != nil {
+		return false, fmt.Errorf("mm token check failed: %d", resp.StatusCode)
+	}
+	return user.ID == userID, nil
+}
+
+func (c *MattermostChatHost) RevokeToken(ctx context.Context, tokenID string) error {
+	_, err := c.callJSON(ctx, http.MethodPost, "/users/tokens/revoke", map[string]any{"token_id": tokenID})
+	return err
+}
+
+// TokenIDs lists the live tokens of a user that have one of the descriptions.
+func (c *MattermostChatHost) TokenIDs(ctx context.Context, userID string, descriptions ...string) ([]string, error) {
+	listed, err := c.strictJSON(ctx, http.MethodGet, "/users/"+url.PathEscape(userID)+"/tokens", nil)
+	if err != nil {
 		return nil, err
 	}
-	var tokens []struct {
-		ID          string `json:"id"`
-		Description string `json:"description"`
+	tokens, ok := listed.([]any)
+	if !ok {
+		return nil, fmt.Errorf("mm list tokens returned an invalid token list")
 	}
-	if err := json.Unmarshal(data, &tokens); err != nil {
-		return nil, nil
-	}
-	var revoked []string
-	for _, t := range tokens {
-		if t.Description != description || t.ID == "" {
-			continue
-		}
-		res, err := c.callJSON(ctx, http.MethodPost, "/users/tokens/revoke", map[string]any{"token_id": t.ID})
-		if err == nil && res != nil {
-			revoked = append(revoked, t.ID)
+	var ids []string
+	for _, item := range tokens {
+		t, _ := item.(map[string]any)
+		description, _ := t["description"].(string)
+		if id, _ := t["id"].(string); id != "" && slices.Contains(descriptions, description) {
+			ids = append(ids, id)
 		}
 	}
-	return revoked, nil
+	return ids, nil
 }
 
 func (c *MattermostChatHost) UserExists(ctx context.Context, userID string) (bool, error) {
@@ -418,6 +602,58 @@ func (c *MattermostChatHost) UserExists(ctx context.Context, userID string) (boo
 		return false, fmt.Errorf("mm user lookup %s failed: %d %s", userID, resp.StatusCode, string(data))
 	}
 	return true, nil
+}
+
+// BotID returns the id of the bot with this username, or "" if there is none.
+func (c *MattermostChatHost) BotID(ctx context.Context, username string) (string, error) {
+	// Mattermost answers 400, not 404, for a name longer than it allows.
+	if len(username) > maxChatUsername {
+		return "", nil
+	}
+	resp, data, err := c.rawFetch(ctx, http.MethodGet, "/users/username/"+url.PathEscape(username), nil)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return "", nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("mm bot lookup %s failed: %d %s", username, resp.StatusCode, string(data))
+	}
+	var user struct {
+		ID    string `json:"id"`
+		IsBot bool   `json:"is_bot"`
+	}
+	if err := json.Unmarshal(data, &user); err != nil || user.ID == "" {
+		return "", fmt.Errorf("mm bot lookup %s returned an invalid user", username)
+	}
+	if !user.IsBot {
+		return "", nil
+	}
+	return user.ID, nil
+}
+
+// ProjectAgent returns the username of a bot, and whether an agent setup of
+// this platform created it for the workspace. A bot can have an agent's username
+// by chance, and two workspaces can have agents with the same one. Only the
+// older description tells them apart.
+func (c *MattermostChatHost) ProjectAgent(ctx context.Context, botID, workspaceSlug string) (username string, ours bool, err error) {
+	bot, err := c.find(ctx, "/bots/"+url.PathEscape(botID)+"?include_deleted=true")
+	if err != nil || bot == nil {
+		return "", false, err
+	}
+	username, _ = bot["username"].(string)
+	if description, _ := bot["description"].(string); description != ProjectAgentDescription {
+		project, older := strings.CutPrefix(description, olderProjectAgentDescription+workspaceSlug+"/")
+		if !older || username != ProjectAgentUsername(workspaceSlug, project) {
+			return username, false, nil
+		}
+	}
+	admin, err := c.callJSON(ctx, http.MethodGet, "/users/me", nil)
+	if admin, err = identified("admin", admin, err); err != nil {
+		return username, false, err
+	}
+	return username, bot["owner_id"] == admin["id"], nil
 }
 
 func (c *MattermostChatHost) tolerantDelete(ctx context.Context, path, label string) error {
@@ -483,17 +719,14 @@ func (c *MattermostChatHost) Erase(ctx context.Context, spec ChannelEraseSpec) e
 			return err
 		}
 	}
+	var failures []error
 	for _, uid := range spec.UserIDs {
-		if err := c.tolerantDelete(ctx, "/users/"+url.PathEscape(uid)+"?permanent=true", "user "+uid); err != nil {
-			return err
-		}
+		failures = append(failures, c.tolerantDelete(ctx, "/users/"+url.PathEscape(uid)+"?permanent=true", "user "+uid))
 	}
 	if spec.TeamID != "" {
-		if err := c.tolerantDelete(ctx, "/teams/"+url.PathEscape(spec.TeamID)+"?permanent=true", "team "+spec.TeamID); err != nil {
-			return err
-		}
+		failures = append(failures, c.tolerantDelete(ctx, "/teams/"+url.PathEscape(spec.TeamID)+"?permanent=true", "team "+spec.TeamID))
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func (c *MattermostChatHost) ListTeamIDs(ctx context.Context) ([]string, error) {

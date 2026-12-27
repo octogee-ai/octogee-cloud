@@ -15,6 +15,19 @@ import (
 )
 
 func detachedDemand(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord) error {
+	if u.OpenClaw.ManagedBy == "operator" || strings.HasPrefix(root.Allocation.LeaseID, "operator-") {
+		if err := adminapi.DetachedOperatorComputer(ctx, tx, u); err != nil {
+			return err
+		}
+		move, epoch, err := operatorRebindMove(ctx, tx, root, u)
+		if err != nil {
+			return err
+		}
+		if !preparedOperatorRebind(u.Home.HomeMigration, move, u.Gateway.GatewayID, epoch) {
+			return errComputerChanged
+		}
+		return nil
+	}
 	if err := adminapi.DetachedComputer(ctx, tx, u); err != nil {
 		return err
 	}
@@ -107,6 +120,11 @@ func (d *deploymentReconciler) rebindComputer(ctx context.Context, root platform
 			return nil, empty, err
 		}
 		if !numericID.MatchString(disks.BootDiskID) || boot != "" && disks.BootDiskID != boot || disks.Home["id"] != home["id"] || disks.Home["source"] != home["source"] || number(disks.Home["sizeGb"]) != number(home["sizeGb"]) {
+			return nil, empty, fail
+		}
+		// The preparation predates this call, including any previous leader's
+		// partial rebind. A replacement boot disk cannot start a new lineage.
+		if u.OpenClaw.ManagedBy == "operator" && nestedMap(u.Home.HomeMigration, "preparedFor")["bootDiskId"] != disks.BootDiskID {
 			return nil, empty, fail
 		}
 		boot = disks.BootDiskID

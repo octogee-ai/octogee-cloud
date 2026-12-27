@@ -83,7 +83,7 @@ describe("service build boundary", () => {
 });
 
 describe("packageReferences", () => {
-  const names = new Map([["@octogee/gateway-edge", "gateway-edge"], ["@octogee/platform-api", "platform-api"]]);
+  const names = new Map([["@octogee/fleet-controller", "fleet-controller"], ["@octogee/platform-api", "platform-api"]]);
 
   it("allows the libraries and the service's own package", () => {
     expect(packageReferences("platform-api", {
@@ -95,10 +95,10 @@ describe("packageReferences", () => {
 
   it("flags another service by package name or by file path", () => {
     expect(packageReferences("platform-api", {
-      dependencies: { "@octogee/gateway-edge": "^1.0.0" },
+      dependencies: { "@octogee/fleet-controller": "^1.0.0" },
       devDependencies: { "broker-alias": "file:../llm-broker" },
     }, names)).toEqual([
-      "platform-api/package.json dependencies @octogee/gateway-edge -> gateway-edge",
+      "platform-api/package.json dependencies @octogee/fleet-controller -> fleet-controller",
       "platform-api/package.json devDependencies broker-alias -> llm-broker",
     ]);
   });
@@ -116,10 +116,10 @@ describe("dockerfileReferences", () => {
 
   it("flags a copy of another service's files", () => {
     expect(dockerfileReferences("platform-api", [
-      "COPY gateway-edge/src/ /gateway-edge/src/",
+      "COPY gateway-edge/go/ /gateway-edge/go/",
       "ADD --chown=node llm-broker/package.json fleet-controller/tsconfig.json ./",
     ].join("\n"))).toEqual([
-      "platform-api/Dockerfile gateway-edge/src/ -> gateway-edge",
+      "platform-api/Dockerfile gateway-edge/go/ -> gateway-edge",
       "platform-api/Dockerfile llm-broker/package.json -> llm-broker",
       "platform-api/Dockerfile fleet-controller/tsconfig.json -> fleet-controller",
     ]);
@@ -129,15 +129,15 @@ describe("dockerfileReferences", () => {
 describe("tsconfigReferences", () => {
   it("flags includes, references, paths and extends that reach another service", () => {
     expect(tsconfigReferences("platform-api", "tsconfig.json", {
-      extends: "../gateway-edge/tsconfig.json",
-      include: ["src/**/*.ts", "../gateway-edge/src/**/*.ts"],
+      extends: "../fleet-controller/tsconfig.json",
+      include: ["src/**/*.ts", "../fleet-controller/src/**/*.ts"],
       references: [{ path: "../llm-broker" }, { path: "../core" }],
-      compilerOptions: { paths: { "@edge/*": ["../gateway-edge/src/*"] } },
+      compilerOptions: { paths: { "@fc/*": ["../fleet-controller/src/*"] } },
     })).toEqual([
-      "platform-api/tsconfig.json ../gateway-edge/src/**/*.ts -> gateway-edge",
+      "platform-api/tsconfig.json ../fleet-controller/src/**/*.ts -> fleet-controller",
       "platform-api/tsconfig.json ../llm-broker -> llm-broker",
-      "platform-api/tsconfig.json ../gateway-edge/src/* -> gateway-edge",
-      "platform-api/tsconfig.json ../gateway-edge/tsconfig.json -> gateway-edge",
+      "platform-api/tsconfig.json ../fleet-controller/src/* -> fleet-controller",
+      "platform-api/tsconfig.json ../fleet-controller/tsconfig.json -> fleet-controller",
     ]);
   });
 });

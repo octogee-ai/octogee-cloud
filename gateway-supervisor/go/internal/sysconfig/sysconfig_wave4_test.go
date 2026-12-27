@@ -206,7 +206,6 @@ func TestReconcileTrackedAndSyncAuditCheckpoint(t *testing.T) {
 		OpenClawDir:       openclawDir,
 		LookupEnv:         lookup,
 		GitExec:           localTestGitRunner(),
-		ReadCommitBlob:    DefaultReadSystemConfigCommitBlob,
 		SetRepoSshCommand: func(string, string) error { return nil },
 		Now:               func() time.Time { return time.Date(2026, 7, 15, 13, 0, 0, 0, time.UTC) },
 	})
@@ -229,7 +228,6 @@ func TestReconcileTrackedAndSyncAuditCheckpoint(t *testing.T) {
 		OpenClawDir:       openclawDir,
 		LookupEnv:         lookup,
 		GitExec:           localTestGitRunner(),
-		ReadCommitBlob:    DefaultReadSystemConfigCommitBlob,
 		SetRepoSshCommand: func(string, string) error { return nil },
 		DurablePolicy:     true,
 		Now:               func() time.Time { return time.Date(2026, 7, 15, 14, 0, 0, 0, time.UTC) },
@@ -250,7 +248,6 @@ func TestReconcileTrackedAndSyncAuditCheckpoint(t *testing.T) {
 		OpenClawDir:       openclawDir,
 		LookupEnv:         lookup,
 		GitExec:           localTestGitRunner(),
-		ReadCommitBlob:    DefaultReadSystemConfigCommitBlob,
 		SetRepoSshCommand: func(string, string) error { return nil },
 		DurablePolicy:     true,
 	})
@@ -486,14 +483,13 @@ func TestRecoveryAndConvergenceAndLegacyReconcile(t *testing.T) {
 	}
 	acceptFalse := false
 	rec := RecoverSystemConfigHead(RecoveryOptions{
-		Slug:           "alice",
-		OpenClawDir:    openclawDir,
-		RepoDir:        repoDir,
-		ConfigPath:     configPath,
-		LookupEnv:      lookup,
-		GitExec:        localTestGitRunner(),
-		ReadCommitBlob: DefaultReadSystemConfigCommitBlob,
-		AcceptCurrent:  &acceptFalse,
+		Slug:          "alice",
+		OpenClawDir:   openclawDir,
+		RepoDir:       repoDir,
+		ConfigPath:    configPath,
+		LookupEnv:     lookup,
+		GitExec:       localTestGitRunner(),
+		AcceptCurrent: &acceptFalse,
 	})
 	if rec.Outcome != RecoveryAccepted || rec.AcceptedCommit != firstCommit {
 		t.Fatalf("expected committed head recovery, got %+v", rec)
@@ -507,7 +503,6 @@ func TestRecoveryAndConvergenceAndLegacyReconcile(t *testing.T) {
 		ExpectedCommit: firstCommit,
 		LookupEnv:      lookup,
 		GitExec:        localTestGitRunner(),
-		ReadCommitBlob: DefaultReadSystemConfigCommitBlob,
 	})
 	if conv.Outcome != ConvergenceAdopted || conv.AdoptedCommit != firstCommit {
 		t.Fatalf("expected convergence adopted, got %+v", conv)

@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	coreturncap "github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/chatproxy"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/edgeroutes"
@@ -18,8 +21,11 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/internalroutes"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/mobilegateway"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/rollroster"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/turncap"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/vmroutes"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/voice"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/webauthn"
@@ -41,6 +47,17 @@ func ValidateRequiredEnv(getenv func(string) string, isProd bool) []string {
 	return nil
 }
 
+func normalizeOrigin(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return raw
+	}
+	return u.Scheme + "://" + u.Host
+}
+
 type Config struct {
 	Getenv                  func(string) string
 	Logger                  *logging.Logger
@@ -50,6 +67,7 @@ type Config struct {
 	RosterSubscription      rollroster.SubscribeFunc
 	ControlSurface          *openclawcontrol.Surface
 	ControlBroker           openclawcontrol.Broker
+	MobileBroker            mobilegateway.Broker
 	ControlAuthCache        *openclawcontrol.AuthorizationCache
 	ChatProxy               *chatproxy.ChatProxy
 	MMHTTPProxy             http.Handler
@@ -79,6 +97,8 @@ type Config struct {
 	ProjectPersistHandler   http.Handler
 	WorkspaceCommitHandler  http.Handler
 	OwnerAutomationsHandler http.Handler
+	TurnRegistry            *turncap.Registry
+	TurnCapabilityHandler   http.Handler
 	ConnectorsHandler       http.Handler
 	ConnectorApprovals      http.Handler
 	ByotSyncHandler         http.Handler
@@ -90,26 +110,38 @@ type Config struct {
 	ClaimedOwnerSlug        func() string
 	DashboardBridgeOn       *bool
 	DisableBackgroundBoot   bool
+	InternalTokenReviewer   *auth.TokenReviewer
+	Now                     func() time.Time
 }
 
 type Server struct {
-	cfg            Config
-	getenv         func(string) string
-	logger         *logging.Logger
-	metrics        *metrics.EdgeMetrics
-	wsRouter       *ws.UpgradeRouter
-	trustHops      int
-	allowedOrigins []string
-	gatewayID      string
-	revisionID     string
-	gatewayClass   string
-	rosterGate     *rollroster.UpgradeGate
-	handler        http.Handler
+	cfg              Config
+	getenv           func(string) string
+	logger           *logging.Logger
+	metrics          *metrics.EdgeMetrics
+	wsRouter         *ws.UpgradeRouter
+	wsTracker        *ws.ConnTracker
+	draining         atomic.Bool
+	trustHops        int
+	allowedOrigins   []string
+	gatewayID        string
+	revisionID       string
+	gatewayClass     string
+	rosterGate       *rollroster.UpgradeGate
+	handler          http.Handler
+	activity         *ActivityTracker
+	tokenReviewer    *auth.TokenReviewer
+	brokeredIDProv   *auth.BrokeredUserIdentityProvider
+	controlSurface   *openclawcontrol.Surface
+	controlAuthCache *openclawcontrol.AuthorizationCache
+	dashboardEnabled bool
 
-	mu            sync.Mutex
-	stopFns       []func()
-	egressStarted bool
-	cdpStarted    bool
+	mu                sync.Mutex
+	stopFns           []func()
+	capabilityHB      *openclawcontrol.CapabilityHeartbeat
+	egressStarted     bool
+	cdpStarted        bool
+	chatDemandStarted bool
 }
 
 func gatewayIDFromContext(r *http.Request) string {
@@ -156,6 +188,10 @@ func New(cfg Config) (*Server, error) {
 	agentProfileEnabled := getenv("GATEWAY_AGENT_PROFILE_ENABLED") == "true"
 
 	var idProvider auth.UserIdentityProvider = cfg.IdentityProvider
+	var brokeredIDProv *auth.BrokeredUserIdentityProvider
+	if bp, ok := idProvider.(*auth.BrokeredUserIdentityProvider); ok {
+		brokeredIDProv = bp
+	}
 	if idProvider == nil && strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL")) != "" {
 		bp, err := auth.NewBrokeredUserIdentityProvider(auth.BrokeredUserIdentityOptions{
 			GatewayID: gatewayID,
@@ -166,6 +202,7 @@ func New(cfg Config) (*Server, error) {
 			return nil, err
 		}
 		idProvider = bp
+		brokeredIDProv = bp
 	}
 
 	rosterStore := cfg.RosterStore
@@ -179,7 +216,10 @@ func New(cfg Config) (*Server, error) {
 				brokerURL = strings.TrimSpace(getenv("OCTOGEE_API_URL"))
 			}
 			if brokerURL == "" {
-				ns := strings.TrimSpace(getenv("K8S_NAMESPACE"))
+				ns := strings.TrimSpace(getenv("CONTROL_PLANE_NAMESPACE"))
+				if ns == "" {
+					ns = strings.TrimSpace(getenv("K8S_NAMESPACE"))
+				}
 				if ns == "" {
 					ns = "octogee"
 				}
@@ -207,34 +247,66 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	var controlSurface *openclawcontrol.Surface = cfg.ControlSurface
+	controlAuthCache := cfg.ControlAuthCache
 	if dashboardEnabled && controlSurface == nil {
 		broker := cfg.ControlBroker
 		if broker == nil && strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL")) != "" {
 			broker = openclawcontrol.NewHTTPBroker(getenv("OPENCLAW_RUNTIME_BROKER_URL"), nil, "", getenv)
 		}
-		authCache := cfg.ControlAuthCache
-		if authCache == nil && broker != nil {
-			authCache = openclawcontrol.NewAuthorizationCache(broker, 30*time.Second)
+		if controlAuthCache == nil && broker != nil {
+			controlAuthCache = openclawcontrol.NewAuthorizationCache(broker, 30*time.Second)
 		}
 		var storeFacade *rollroster.Store = rosterStore
-		serving := openclawcontrol.NewWorkspaceServingResolver(gatewayClass, cfg.ClaimedOwnerUID, storeFacade)
+		claimedOwnerUID := cfg.ClaimedOwnerUID
+		if claimedOwnerUID == nil && gatewayClass == "isolated" {
+			claimedOwnerUID = builderidentity.ClaimedOwnerUID(getenv)
+		}
+		serving := openclawcontrol.NewWorkspaceServingResolver(gatewayClass, claimedOwnerUID, storeFacade)
+		appOrigin := normalizeOrigin(strings.TrimSpace(getenv("APP_URL")))
+		if appOrigin == "" {
+			appOrigin = normalizeOrigin(strings.TrimSpace(getenv("APP_PUBLIC_URL")))
+		}
 		cs, err := openclawcontrol.NewSurface(openclawcontrol.SurfaceOptions{
 			GatewayID:        gatewayID,
 			RevisionID:       revisionID,
 			GatewayClass:     gatewayClass,
-			AppOrigin:        strings.TrimSpace(getenv("APP_PUBLIC_URL")),
-			APIOrigin:        strings.TrimSpace(getenv("API_PUBLIC_URL")),
+			AppOrigin:        appOrigin,
+			APIOrigin:        normalizeOrigin(strings.TrimSpace(getenv("API_PUBLIC_URL"))),
 			Broker:           broker,
-			AuthCache:        authCache,
+			AuthCache:        controlAuthCache,
 			WorkspaceServing: serving,
 			Metrics:          edgeMetrics,
 			Logger:           logger,
 			Getenv:           getenv,
+			TrustHops:        trustHops,
 		})
 		if err != nil {
 			return nil, err
 		}
 		controlSurface = cs
+	}
+
+	turnReg := cfg.TurnRegistry
+	if turnReg == nil {
+		var turnSigner *coreturncap.Signer
+		if keyPEM := strings.TrimSpace(getenv("TURN_CAPABILITY_SIGNING_KEY")); keyPEM != "" {
+			var serr error
+			turnSigner, serr = coreturncap.NewSignerFromPEM(keyPEM)
+			if serr != nil {
+				return nil, fmt.Errorf("invalid TURN_CAPABILITY_SIGNING_KEY: %w", serr)
+			}
+		}
+		turnReg = turncap.NewRegistry(turncap.RegistryConfig{
+			GatewayID: gatewayID,
+			Signer:    turnSigner,
+		})
+	}
+	turnCapH := cfg.TurnCapabilityHandler
+	if turnCapH == nil {
+		turnCapH = turncap.NewLoopbackHandler(turncap.HandlerDeps{
+			Registry:     turnReg,
+			GatewayToken: strings.TrimSpace(getenv("OPENCLAW_GATEWAY_TOKEN")),
+		})
 	}
 
 	cp := cfg.ChatProxy
@@ -268,6 +340,7 @@ func New(cfg Config) (*Server, error) {
 			Metrics:            edgeMetrics,
 			Logger:             logger,
 			InteractionHandler: interactionHandler,
+			TurnRegistry:       turnReg,
 			Getenv:             getenv,
 		})
 	}
@@ -331,6 +404,16 @@ func New(cfg Config) (*Server, error) {
 		}
 		return auth.RequireAuthenticatedUID(idProvider, next)
 	}
+	authFailures := auth.NewAuthenticationFailureLimit(1200, time.Minute, trustHops)
+	authenticated := func(limits ...auth.UserRequestLimit) func(http.Handler) http.Handler {
+		perUser := auth.NewUserRequestLimits(limits...)
+		return func(next http.Handler) http.Handler {
+			if idProvider == nil {
+				return requireUID(next)
+			}
+			return authFailures.RequireAuthenticatedUID(idProvider, perUser.Middleware(next))
+		}
+	}
 	adminResolver := vmroutes.DefaultAdminAccessResolver(vmroutes.NativeAdminAccessOptions{Getenv: getenv})
 
 	egRouter := cfg.VMEgressRouter
@@ -339,7 +422,7 @@ func New(cfg Config) (*Server, error) {
 			Service:       egSvc,
 			Getenv:        getenv,
 			ResolveAccess: adminResolver,
-			AuthMW:        requireUID,
+			AuthMW:        authenticated(auth.UserRequestLimit{Method: http.MethodGet, Path: "/egress", Limit: 180}, auth.UserRequestLimit{Method: http.MethodPost, Path: "/egress/mode", Limit: 60}, auth.UserRequestLimit{Method: http.MethodPost, Path: "/egress/ticket", Limit: 60}),
 			Log:           func(msg string, meta map[string]any) { logger.Warn(msg, meta) },
 		})
 	}
@@ -350,7 +433,7 @@ func New(cfg Config) (*Server, error) {
 			Available:     func() bool { return vmroutes.IsGatewayVM(getenv) },
 			Getenv:        getenv,
 			ResolveAccess: adminResolver,
-			AuthMW:        requireUID,
+			AuthMW:        authenticated(auth.UserRequestLimit{Method: http.MethodPost, Path: "/passkeys/ticket", Limit: 60}),
 			Log:           func(msg string, meta map[string]any) { logger.Warn(msg, meta) },
 		})
 	}
@@ -376,7 +459,7 @@ func New(cfg Config) (*Server, error) {
 			ApplyCookies: func(ctx context.Context, cookies []vmroutes.CdpCookie) (vmroutes.CdpCookieOutcome, error) {
 				return vmroutes.ApplyCookiesOverCdp(ctx, cookies, vmroutes.ApplyCookiesDeps{CdpURL: cdpURL})
 			},
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Method: http.MethodPost, Path: "/sessions/import", Limit: 60}),
 			Log:    func(msg string, meta map[string]any) { logger.Info(msg, meta) },
 		}, gatewayIDFromContext)
 	}
@@ -411,7 +494,7 @@ func New(cfg Config) (*Server, error) {
 	wsRolesH := cfg.WorkspaceRolesHandler
 	if wsRolesH == nil {
 		wsRolesH = workspace.NewWorkspaceRolesHandler(workspace.WorkspaceRolesDeps{
-			AuthMW: requireUID,
+			AuthMW: authenticated(),
 			Getenv: getenv,
 		}, gatewayIDFromContext)
 	}
@@ -439,15 +522,17 @@ func New(cfg Config) (*Server, error) {
 	wsCommitH := cfg.WorkspaceCommitHandler
 	if wsCommitH == nil {
 		wsCommitH = internalroutes.NewWorkspaceCommitHandler(internalroutes.WorkspaceCommitDeps{
-			Getenv: getenv,
-			Logger: logger,
+			Getenv:               getenv,
+			Logger:               logger,
+			TurnSignerConfigured: turnReg.HasSigner,
 		})
 	}
 	ownerAutoH := cfg.OwnerAutomationsHandler
 	if ownerAutoH == nil {
 		ownerAutoH = internalroutes.NewInternalOwnerAutomationsHandler(internalroutes.OwnerAutomationDeps{
-			Getenv: getenv,
-			Logger: logger,
+			Getenv:               getenv,
+			Logger:               logger,
+			TurnSignerConfigured: turnReg.HasSigner,
 		})
 	}
 	connectorsH := cfg.ConnectorsHandler
@@ -476,35 +561,35 @@ func New(cfg Config) (*Server, error) {
 	automationsH := cfg.AutomationsHandler
 	if automationsH == nil {
 		automationsH = edgeroutes.NewAutomationsHandler(edgeroutes.AutomationsConfig{
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Method: http.MethodPost, Path: "/rpc", Limit: 120}),
 			Getenv: getenv,
 		})
 	}
 	agentImportsH := cfg.AgentImportsHandler
 	if agentImportsH == nil {
 		agentImportsH = edgeroutes.NewAgentImportsHandler(edgeroutes.AgentImportsConfig{
-			AuthMW: requireUID,
+			AuthMW: authenticated(),
 			Getenv: getenv,
 		})
 	}
 	agentExportsH := cfg.AgentExportsHandler
 	if agentExportsH == nil {
 		agentExportsH = edgeroutes.NewAgentExportsHandler(edgeroutes.AgentExportsConfig{
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Method: http.MethodGet, Path: "/agents", Limit: 120}, auth.UserRequestLimit{Method: http.MethodGet, Path: "/repos", Limit: 120}, auth.UserRequestLimit{Method: http.MethodGet, Path: "/latest", Limit: 120}, auth.UserRequestLimit{Method: http.MethodPost, Path: "/preview", Limit: 30}, auth.UserRequestLimit{Method: http.MethodPost, Path: "/*/apply", Limit: 30}),
 			Getenv: getenv,
 		})
 	}
 	byosubAuthH := cfg.ByosubAuthHandler
 	if byosubAuthH == nil {
 		byosubAuthH = edgeroutes.NewByosubAuthHandler(edgeroutes.ByosubAuthConfig{
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Method: http.MethodPost, Path: "/connect", Limit: 12}, auth.UserRequestLimit{Method: http.MethodGet, Path: "/status/*", Limit: 120}, auth.UserRequestLimit{Method: http.MethodPost, Path: "/sso/submit", Limit: 12}),
 			Getenv: getenv,
 		})
 	}
 	byosubHealthH := cfg.ByosubHealthHandler
 	if byosubHealthH == nil {
 		byosubHealthH = edgeroutes.NewByosubHealthHandler(edgeroutes.ByosubHealthConfig{
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Method: http.MethodGet, Path: "/health", Limit: 120}),
 			Getenv: getenv,
 		})
 	}
@@ -514,17 +599,19 @@ func New(cfg Config) (*Server, error) {
 			Getenv: getenv,
 		})
 	}
+	chReadinessH = auth.NewRateLimiter(600, time.Minute).Middleware(func(r *http.Request) string { return auth.ClientAddressKey(r, trustHops) }, chReadinessH)
 	var chRunH http.Handler = cfg.ChannelRunHandler
 	if chRunH == nil && gatewayID != "" && strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL")) != "" {
 		chRunH = edgeroutes.NewChannelRunControlsHandler(edgeroutes.ChannelRunControlsConfig{
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Limit: 45}),
 			Getenv: getenv,
 		})
 	}
 	chatModelH := cfg.ChatModelHandler
 	if chatModelH == nil {
 		chatModelH = edgeroutes.NewChatModelHandler(edgeroutes.ChatModelConfig{
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Method: http.MethodGet, Limit: 60}, auth.UserRequestLimit{Method: http.MethodPost, Limit: 30}),
+			Log:    func(msg string, meta map[string]any) { logger.Warn(msg, meta) },
 			Getenv: getenv,
 		})
 	}
@@ -540,7 +627,7 @@ func New(cfg Config) (*Server, error) {
 				}
 				return ""
 			},
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Limit: 30}),
 			Log:    func(msg string, meta map[string]any) { logger.Warn(msg, meta) },
 			Getenv: getenv,
 		})
@@ -550,7 +637,7 @@ func New(cfg Config) (*Server, error) {
 		toolSurface = edgeroutes.NewToolSurface(edgeroutes.ToolSurfaceConfig{
 			Getenv:        getenv,
 			ResolveAccess: adminResolver,
-			AuthMW:        requireUID,
+			AuthMW:        authenticated(auth.UserRequestLimit{Method: http.MethodPost, Path: "/ticket", Limit: 60}, auth.UserRequestLimit{Method: http.MethodGet, Path: "/__openclaw__/assistant-media", Limit: 360}),
 			Log:           func(msg string, meta map[string]any) { logger.Warn(msg, meta) },
 			EgressReport: func() *edgeroutes.DesktopEgressReport {
 				st := egSvc.Status()
@@ -586,7 +673,10 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 
+	wsTracker := ws.NewConnTracker()
 	wsRouter := ws.NewUpgradeRouter()
+	wsRouter.SetTracker(wsTracker)
+	cp.SetWSTracker(wsTracker)
 	allowWSOrigin := func(origin string, hasOrigin bool) bool {
 		return auth.IsAllowedWSOrigin(origin, hasOrigin, getenv)
 	}
@@ -651,24 +741,95 @@ func New(cfg Config) (*Server, error) {
 		})
 	}
 
+	activity := NewActivityTracker(cfg.Now)
+	tokenReviewer := cfg.InternalTokenReviewer
+	if tokenReviewer == nil {
+		tokenReviewer = auth.NewTokenReviewer(auth.K8sReviewerOptions{Getenv: getenv})
+	}
+	wsRouter.SetOnAccept(activity.TrackWS)
+	cp.SetOnWSOpen(activity.TrackWS)
+
 	srv := &Server{
-		cfg:            cfg,
-		getenv:         getenv,
-		logger:         logger,
-		metrics:        edgeMetrics,
-		wsRouter:       wsRouter,
-		trustHops:      trustHops,
-		allowedOrigins: allowedOrigins,
-		gatewayID:      gatewayID,
-		revisionID:     revisionID,
-		gatewayClass:   gatewayClass,
-		rosterGate:     rosterUpgradeGate,
+		cfg:              cfg,
+		getenv:           getenv,
+		logger:           logger,
+		metrics:          edgeMetrics,
+		wsRouter:         wsRouter,
+		wsTracker:        wsTracker,
+		trustHops:        trustHops,
+		allowedOrigins:   allowedOrigins,
+		gatewayID:        gatewayID,
+		revisionID:       revisionID,
+		gatewayClass:     gatewayClass,
+		rosterGate:       rosterUpgradeGate,
+		activity:         activity,
+		tokenReviewer:    tokenReviewer,
+		brokeredIDProv:   brokeredIDProv,
+		controlSurface:   controlSurface,
+		controlAuthCache: controlAuthCache,
+		dashboardEnabled: dashboardEnabled,
 	}
 	if stopRosterSub != nil {
 		srv.stopFns = append(srv.stopFns, stopRosterSub)
 	}
 
+	mobileBroker := cfg.MobileBroker
+	if mobileBroker == nil {
+		mobileBroker = mobilegateway.NewHTTPBroker(gatewayID, getenv)
+	}
+	mobileRPC := func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		return openclawrpc.InvokeLocalOpenClaw(ctx, gatewayID, getenv, nil, 15*time.Second, method, params)
+	}
+	mobileSetupH := authenticated(auth.UserRequestLimit{Method: http.MethodPost, Limit: 30})(mobilegateway.NewSetupHandler(mobilegateway.Options{
+		GatewayID: gatewayID,
+		Getenv:    getenv,
+		Broker:    mobileBroker,
+		RPC:       mobileRPC,
+		Log:       func(message string, fields map[string]any) { logger.Warn(message, fields) },
+	}))
+	mobileEnrollments := mobilegateway.NewEnrollments()
+	var mobileLimiter *openclawcontrol.ResourceLimiter
+	if controlSurface != nil {
+		mobileLimiter = controlSurface.MobileLimiter()
+	}
+	mobileResourceH := mobilegateway.NewResourceHandler(mobilegateway.ResourceOptions{
+		Limiter:     mobileLimiter,
+		Enrollments: mobileEnrollments,
+		GatewayID:   gatewayID,
+		Getenv:      getenv,
+		Broker:      mobileBroker,
+		RPC:         mobileRPC,
+		Log:         func(message string, fields map[string]any) { logger.Warn(message, fields) },
+		TrustHops:   trustHops,
+	})
+	if controlSurface != nil {
+		mobilegateway.AttachSocket(wsRouter, mobilegateway.SocketOptions{
+			GatewayID:   gatewayID,
+			Getenv:      getenv,
+			Broker:      mobileBroker,
+			RPC:         mobileRPC,
+			Surface:     controlSurface,
+			Enrollments: mobileEnrollments,
+			TrustHops:   trustHops,
+		})
+	}
+
 	assetLimiter := auth.NewDashboardAssetLimiter(trustHops)
+	lifecycleReviewer := tokenReviewer.Review
+	if cfg.InternalTokenReviewer == nil {
+		if dispatched, err := auth.NewGatewayInternalReviewer(getenv, tokenReviewer.Review); err == nil {
+			lifecycleReviewer = dispatched
+		}
+	}
+	lifecycleInternalAuth := func(next http.Handler) http.Handler {
+		return auth.RequireGatewayInternalAuth(auth.InternalAuthOptions{
+			AllowSharedGateway: true,
+			Reviewer:           lifecycleReviewer,
+			Getenv:             getenv,
+		}, next)
+	}
+	activitySummaryH := lifecycleInternalAuth(http.HandlerFunc(srv.handleActivitySummary))
+	postWakeH := lifecycleInternalAuth(http.HandlerFunc(srv.handlePostWake))
 
 	expressCore := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
@@ -678,12 +839,29 @@ func New(cfg Config) (*Server, error) {
 		}
 		if (path == "/health" || path == "/api/health") && r.Method == http.MethodGet {
 			w.Header().Set("Content-Type", "application/json")
+			if srv.draining.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"status":    "draining",
+					"service":   "gateway-edge",
+					"timestamp": time.Now().UTC().Format(time.RFC3339),
+				})
+				return
+			}
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"status":    "ok",
 				"service":   "gateway-edge",
 				"timestamp": time.Now().UTC().Format(time.RFC3339),
 			})
+			return
+		}
+		if path == InternalActivitySummaryPath {
+			activitySummaryH.ServeHTTP(w, r)
+			return
+		}
+		if path == InternalLifecyclePostWake {
+			postWakeH.ServeHTTP(w, r)
 			return
 		}
 
@@ -696,6 +874,9 @@ func New(cfg Config) (*Server, error) {
 				return
 			case p == "/internal/owner-automations" || strings.HasPrefix(p, "/internal/owner-automations/"):
 				dispatchSubpath(ownerAutoH, w, r, "/internal/owner-automations")
+				return
+			case p == "/internal/turn-capability" || strings.HasPrefix(p, "/internal/turn-capability/"):
+				dispatchSubpath(turnCapH, w, r, "/internal/turn-capability")
 				return
 			case p == "/internal/projects" || strings.HasPrefix(p, "/internal/projects/"):
 				dispatchSubpath(projPersistH, w, r, "/internal/projects")
@@ -721,6 +902,15 @@ func New(cfg Config) (*Server, error) {
 				}
 				r2.URL.Path = sub
 				byotSyncH.ServeHTTP(w, r2)
+				return
+			}
+
+			if _, sub, ok := matchOpenClawControlPath(p); ok && controlSurface != nil && strings.HasPrefix(sub, "/openclaw/mobile/") {
+				if r.Method == http.MethodPost && strings.HasSuffix(sub, "/setup") && strings.Count(sub, "/") == 4 {
+					mobileSetupH.ServeHTTP(w, r)
+				} else {
+					mobileResourceH.ServeHTTP(w, r)
+				}
 				return
 			}
 
@@ -871,6 +1061,12 @@ func New(cfg Config) (*Server, error) {
 
 	srv.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			if srv.draining.Load() {
+				w.Header().Set("Retry-After", "2")
+				w.Header().Set("Connection", "close")
+				http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+				return
+			}
 			origURL := r.URL.Path
 			if cp.HandleWSUpgrade(w, r) {
 				return
@@ -883,6 +1079,16 @@ func New(cfg Config) (*Server, error) {
 				chatproxy.RedactWSPath(stripped), chatproxy.RedactWSPath(origURL)), nil)
 			http.Error(w, "Not Found", http.StatusNotFound)
 			return
+		}
+		if srv.draining.Load() && chatproxy.StripGatewayPrefix(r.URL.Path) == "/healthz" && r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"draining"}`))
+			return
+		}
+		if !isActivityExemptPath(r.URL.Path) {
+			doneHTTP := activity.BeginHTTP()
+			defer doneHTTP()
 		}
 		if r.URL.Path == voice.VoiceEventRelayPath && voiceRelay != nil {
 			voiceRelay.ServeHTTP(w, r)
@@ -899,6 +1105,8 @@ func New(cfg Config) (*Server, error) {
 	})
 
 	srv.cfg.VMEgressService = egSvc
+	srv.cfg.VMEgressRouter = egRouter
+	srv.cfg.VMPasskeysRouter = pkRouter
 	srv.cfg.PasskeyHost = passHost
 	srv.cfg.WebAuthnProxy = cdpProxy
 	srv.cfg.ChatProxy = cp
@@ -907,6 +1115,8 @@ func New(cfg Config) (*Server, error) {
 	srv.cfg.VoiceEventRelay = voiceRelay
 	srv.cfg.VoiceMigrationRegistry = voiceMigReg
 	srv.cfg.VoiceMigrationHandler = voiceMigH
+	srv.cfg.TurnRegistry = turnReg
+	srv.cfg.TurnCapabilityHandler = turnCapH
 	return srv, nil
 }
 
@@ -928,6 +1138,15 @@ func (s *Server) WSRouter() *ws.UpgradeRouter {
 	return s.wsRouter
 }
 
+func (s *Server) BeginDrain() {
+	s.draining.Store(true)
+}
+
+func (s *Server) Drain(ctx context.Context) int {
+	s.BeginDrain()
+	return s.wsTracker.Drain(ctx, "server shutting down")
+}
+
 func (s *Server) StartBackground(ctx context.Context) {
 	if s.cfg.DisableBackgroundBoot {
 		return
@@ -947,14 +1166,44 @@ func (s *Server) StartBackground(ctx context.Context) {
 			}()
 		}
 		s.mu.Unlock()
+		stopPairing := edgeroutes.StartDesktopNodePairing(edgeroutes.DesktopNodePairingLoop{
+			DesktopNodePairingDeps: edgeroutes.DesktopNodePairingDeps{
+				Invoke: func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+					return openclawrpc.InvokeLocalOpenClaw(ctx, strings.TrimSpace(s.getenv("GATEWAY_ID")), s.getenv, nil, 15*time.Second, method, params)
+				},
+				Log:          func(message string, fields map[string]any) { s.logger.Info(message, fields) },
+				IdentityPath: s.getenv("OCTOGEE_DESKTOP_NODE_IDENTITY_PATH"),
+				NodeName:     s.getenv("OCTOGEE_DESKTOP_NODE_NAME"),
+			},
+			Getenv: s.getenv,
+		})
+		s.mu.Lock()
+		s.stopFns = append(s.stopFns, stopPairing)
+		s.mu.Unlock()
 	}
-	if s.getenv("OPENCLAW_DASHBOARD_BRIDGE_ENABLED") == "true" {
-		stopHB, err := openclawcontrol.StartCapabilityHeartbeat(s.getenv, 0, func(err error) {
+	if brokerURL := strings.TrimSpace(s.getenv("OPENCLAW_RUNTIME_BROKER_URL")); brokerURL != "" && s.gatewayID != "" {
+		s.mu.Lock()
+		if !s.chatDemandStarted {
+			s.chatDemandStarted = true
+			broker := chatproxy.NewHTTPRuntimeBroker(brokerURL, s.gatewayID, nil, "", s.getenv)
+			s.stopFns = append(s.stopFns, chatproxy.StartChatActivityDemand(ctx, broker, s.getenv, func(level, message string) {
+				if level == "info" {
+					s.logger.Info(message)
+					return
+				}
+				s.logger.Warn(message)
+			}))
+		}
+		s.mu.Unlock()
+	}
+	if s.dashboardEnabled {
+		hb, err := openclawcontrol.NewCapabilityHeartbeat(s.getenv, 0, func(err error) {
 			s.logger.Error("OpenClaw Dashboard capability heartbeat failed", map[string]any{"errorType": err.Error()})
 		})
-		if err == nil && stopHB != nil {
+		if err == nil && hb != nil {
 			s.mu.Lock()
-			s.stopFns = append(s.stopFns, stopHB)
+			s.capabilityHB = hb
+			s.stopFns = append(s.stopFns, hb.Stop)
 			s.mu.Unlock()
 		}
 	}
@@ -1046,6 +1295,10 @@ func (sr *statusRecorder) WriteHeader(code int) {
 	sr.ResponseWriter.WriteHeader(code)
 }
 
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
 // Request labels live for the life of the process. Use only known mounts,
 // never gateway IDs, workspace paths, post IDs or arbitrary method names.
 func metricRoute(path string) string {
@@ -1056,7 +1309,7 @@ func metricRoute(path string) string {
 	if strings.HasPrefix(path, "/internal/") {
 		mount, _, _ := strings.Cut(strings.TrimPrefix(path, "/internal/"), "/")
 		switch mount {
-		case "workspace", "owner-automations", "projects", "connectors", "computer":
+		case "workspace", "owner-automations", "turn-capability", "projects", "connectors", "computer", "activity-summary", "lifecycle":
 			return "/internal/" + mount
 		}
 		return "unmatched"

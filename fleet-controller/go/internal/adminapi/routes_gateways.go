@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -67,6 +68,17 @@ func handleListGateways(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
 		}
+		sleepByGw := map[string]*platformstate.GatewaySleepState{}
+		if deps.Store.SleepState != nil {
+			sleepRows, sErr := deps.Store.SleepState.List(ctx)
+			if sErr != nil {
+				writeClientError(w, http.StatusInternalServerError, errInternalError, sErr.Error())
+				return
+			}
+			for i := range sleepRows {
+				sleepByGw[sleepRows[i].GatewayID] = &sleepRows[i]
+			}
+		}
 		rtMap := make(map[string]platformstate.FleetRegistryRecord, len(runtimes))
 		for _, rt := range runtimes {
 			rtMap[rt.GatewayID] = rt
@@ -100,6 +112,7 @@ func handleListGateways(deps *ServerDeps) http.HandlerFunc {
 				"agentStoreShardId": root.AgentStoreShardID,
 				"assignedCount":     len(gwAssign),
 				"retirementClaim":   root.RetirementClaim,
+				"hasFleetRegistry":  hasRT,
 				"sharedPoolMember": root.GatewayClass == "shared" && isValidGatewayID(root.GatewayID) &&
 					(root.DesiredStatus == "running" || root.DesiredStatus == "draining" || root.DesiredStatus == "paused"),
 			}
@@ -112,7 +125,7 @@ func handleListGateways(deps *ServerDeps) http.HandlerFunc {
 			if d, ok := diagByGw[root.GatewayID]; ok {
 				entry["podDiagnostics"] = d
 			}
-			enrichGatewaySummary(entry, root, rt, users, gwAssign, now.UnixMilli())
+			enrichGatewaySummary(entry, root, rt, users, gwAssign, now.UnixMilli(), sleepByGw[root.GatewayID])
 			gateways = append(gateways, entry)
 		}
 		// Retirement receipts decide which targets still need operator
@@ -133,6 +146,7 @@ func handleListGateways(deps *ServerDeps) http.HandlerFunc {
 		}
 		for _, g := range gateways {
 			delete(g, "retirementClaim")
+			delete(g, "hasFleetRegistry")
 			delete(g, "sharedPoolMember")
 		}
 		sort.Slice(gateways, func(i, j int) bool {
@@ -230,27 +244,29 @@ func handleCreateGateway(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, "valid gatewayId is required")
 			return
 		}
+		for _, field := range []string{"ownerUid", "builderSlug", "userSlug", "profile"} {
+			if _, ok := body[field]; ok {
+				writeClientError(w, http.StatusBadRequest, errInvalidRequest, field+" is not accepted: a shared gateway has no owner and takes its image from imageProfile")
+				return
+			}
+		}
 		gwClass, _ := body["gatewayClass"].(string)
 		if gwClass == "" {
 			gwClass = "shared"
 		}
-		if gwClass != "shared" && gwClass != "isolated" {
-			writeClientError(w, http.StatusBadRequest, errInvalidRequest, `gatewayClass must be "shared" or "isolated"`)
+		if gwClass != "shared" {
+			writeClientError(w, http.StatusBadRequest, errInvalidRequest, `gatewayClass must be "shared": isolated gateways are created by activation`)
 			return
 		}
-		if len(gwID) > 32 || gwClass == "shared" && (!strings.HasPrefix(gwID, "shared-") || strings.Contains(strings.TrimPrefix(gwID, "shared-"), "-")) {
+		if len(gwID) > 32 || !strings.HasPrefix(gwID, "shared-") || strings.Contains(strings.TrimPrefix(gwID, "shared-"), "-") {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, "invalid gateway ID for class")
 			return
 		}
 		imageProfile, _ := body["imageProfile"].(string)
-		expectedProfile := "standard"
-		if gwClass == "isolated" {
-			expectedProfile = "isolated"
-		}
 		if imageProfile == "" {
-			imageProfile = expectedProfile
+			imageProfile = "standard"
 		}
-		if imageProfile != expectedProfile {
+		if imageProfile != "standard" {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, "imageProfile does not match gatewayClass")
 			return
 		}
@@ -478,10 +494,47 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 			for k, v := range patch {
 				patchCopy[k] = v
 			}
-			if pErr := deps.Store.Gateways.PatchRoot(ctx, id, patchCopy, &platformstate.GatewayRootFence{
-				Revision:        root.Revision,
-				DesiredStatuses: []string{"running", "draining", "paused"},
-			}); pErr != nil {
+			pErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.patch-gateway"}, func(tx *platformstate.Store) error {
+				if err := refuseDuringRuntimeRestart(ctx, tx, root); err != nil {
+					return err
+				}
+				var sleepState *platformstate.GatewaySleepState
+				if newDesired, ok := patch["desiredRelease"].(int); ok {
+					if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
+						return err
+					}
+					if root.LiveRelease != nil && newDesired != *root.LiveRelease {
+						if err := refuseReleaseForStoppedComputer(ctx, tx, root, newDesired); err != nil {
+							return err
+						}
+					}
+					var err error
+					sleepState, err = readSleepStateForReleaseChange(ctx, tx, id)
+					if err != nil {
+						return err
+					}
+				}
+				if status, ok := patch["desiredStatus"].(string); ok {
+					if err := refuseStatusDuringMove(ctx, tx, id, status); err != nil {
+						return err
+					}
+				}
+				if err := tx.Gateways.PatchRoot(ctx, id, patchCopy, &platformstate.GatewayRootFence{
+					Revision:        root.Revision,
+					DesiredStatuses: []string{"running", "draining", "paused"},
+				}); err != nil {
+					return err
+				}
+				if newDesired, ok := patch["desiredRelease"].(int); ok {
+					return invalidateSnapshotOnReleaseChange(ctx, tx, id, sleepState, newDesired, deps.Now().UnixMilli())
+				}
+				return nil
+			})
+			if pErr != nil {
+				var refusal *HTTPRefusalError
+				if errors.As(pErr, &refusal) {
+					return nil, MutationClassification{Outcome: "failed", Error: pErr.Error()}, pErr
+				}
 				if st, ok := mapPlatformErrorStatus(pErr); ok {
 					return nil, MutationClassification{Outcome: "failed", Error: pErr.Error()}, &HTTPRefusalError{
 						Status: st,
@@ -689,6 +742,51 @@ func handleRestartGateway(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
+// Keep the root locked from the ownership check through AppendRelease.
+// Neither a restart nor retirement changes latestRelease.
+func checkGatewayReleaseAppend(ctx context.Context, tx *platformstate.Store, id string, sourceRelease int) error {
+	root, err := tx.Gateways.GetRootForUpdate(ctx, id)
+	if err != nil {
+		return err
+	}
+	if root == nil || root.DesiredStatus == "retired" || root.RetirementClaim != nil {
+		return sharedRefusal("gateway-retired", "gateway is retired or missing")
+	}
+	if err := refuseDuringRuntimeRestart(ctx, tx, root); err != nil {
+		return err
+	}
+	if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
+		return err
+	}
+	if root.DesiredStatus != "paused" {
+		sourceRelease = 0
+	}
+	return refuseReleaseForStoppedComputer(ctx, tx, root, sourceRelease)
+}
+
+func refuseReleaseForStoppedComputer(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, release int) error {
+	if root.GatewayClass != "isolated" || root.LiveRelease == nil {
+		return nil
+	}
+	rt, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
+	if err != nil {
+		return err
+	}
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" {
+		return nil
+	}
+	paused := root.DesiredStatus == "paused"
+	running := rt.VM["status"] == "RUNNING"
+	if rt.ParkUnsettled() || paused && running {
+		// An assigned computer's park cannot settle while a new release is waiting.
+		return sharedRefusal("computer-park-unsettled", "the gateway's computer is still settling a park and cannot take a new release; retry in a few seconds; if it stays this way, set desiredRelease back to the installed release or check the controller's error for this gateway")
+	}
+	if running || paused && release == *root.LiveRelease {
+		return nil
+	}
+	return sharedRefusal("computer-not-running", "the gateway's computer is not running and cannot install a release; wake it and deploy once it runs, use prewarm-guest-release while it is parked, or set desiredRelease back to the installed release if the wake is stuck")
+}
+
 func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -714,10 +812,6 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 		}
 		if root.DesiredStatus == "retired" {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "cannot deploy to a retired gateway", "gatewayId": id})
-			return
-		}
-		if root.GatewayClass == "shared" {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "shared gateways cannot be deployed in place", "gatewayId": id})
 			return
 		}
 		if deps.ReleaseAuthority == nil {
@@ -748,6 +842,13 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 			var rel int
 			var opID string
 			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.deploy"}, func(tx *platformstate.Store) error {
+				if err := checkGatewayReleaseAppend(ctx, tx, id, 0); err != nil {
+					return err
+				}
+				sleepState, err := readSleepStateForReleaseChange(ctx, tx, id)
+				if err != nil {
+					return err
+				}
 				newRel, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
 					GatewayID:             id,
 					ExpectedLatestRelease: root.LatestRelease,
@@ -764,6 +865,9 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 					return err
 				}
 				rel = newRel
+				if err := invalidateSnapshotOnReleaseChange(ctx, tx, id, sleepState, newRel, atMs); err != nil {
+					return err
+				}
 				enq, err := tx.Journal.EnqueueOperation(ctx, map[string]any{
 					"kind":      "rollout",
 					"status":    "pending",
@@ -877,6 +981,13 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 			var appended int
 			var opID string
 			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.rollback"}, func(tx *platformstate.Store) error {
+				if err := checkGatewayReleaseAppend(ctx, tx, id, relNum); err != nil {
+					return err
+				}
+				sleepState, err := readSleepStateForReleaseChange(ctx, tx, id)
+				if err != nil {
+					return err
+				}
 				newRel, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
 					GatewayID:             id,
 					ExpectedLatestRelease: root.LatestRelease,
@@ -893,6 +1004,9 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 					return err
 				}
 				appended = newRel
+				if err := invalidateSnapshotOnReleaseChange(ctx, tx, id, sleepState, newRel, atMs); err != nil {
+					return err
+				}
 				enq, err := tx.Journal.EnqueueOperation(ctx, map[string]any{
 					"kind":      "rollout",
 					"status":    "pending",
@@ -917,58 +1031,6 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 				"operationId":    opID,
 				"rolledBackFrom": relNum,
 			}, MutationClassification{Outcome: "completed"}, nil
-		})
-	}
-}
-
-func handleRollout(deps *ServerDeps) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		body, err := decodeJSONObjectBody(r)
-		if err != nil {
-			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
-			return
-		}
-		gwID, _ := body["gatewayId"].(string)
-		imageTag, _ := body["imageTag"].(string)
-		relNum, okRel := parseJSONNumberInt64(body["targetRelease"])
-		if gwID == "" || !okRel || relNum < 1 || imageTag == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error":    "missing required fields",
-				"required": []string{"gatewayId", "targetRelease", "imageTag"},
-			})
-			return
-		}
-		actorUID := "unknown"
-		if actor, ok := ActorFromRequest(r); ok && actor.UID != "" {
-			actorUID = actor.UID
-		}
-		input := MutationInput{
-			Req:             r,
-			What:            "roll out gateway image",
-			Why:             adminFleetRequestReason,
-			Target:          map[string]any{"gatewayId": gwID},
-			PreActionStatus: map[string]any{},
-			Mutation:        map[string]any{"kind": "rollout", "gatewayId": gwID, "targetRelease": relNum, "imageTag": imageTag},
-		}
-		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
-			opID, err := deps.Store.Journal.EnqueueOperation(ctx, map[string]any{
-				"kind":      "rollout",
-				"status":    "pending",
-				"createdBy": actorUID,
-				"createdAt": deps.Now().UnixMilli(),
-				"gatewayId": gwID,
-				"input": map[string]any{
-					"gatewayId":     gwID,
-					"targetRelease": relNum,
-					"imageTag":      imageTag,
-				},
-				"steps": []any{},
-			})
-			if err != nil {
-				return nil, MutationClassification{Outcome: "failed", Error: err.Error()}, err
-			}
-			return map[string]any{"operationId": opID}, MutationClassification{Outcome: "completed"}, nil
 		})
 	}
 }
@@ -1033,4 +1095,52 @@ func handleGetGatewayReleaseBySHA(deps *ServerDeps) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, resolved)
 	}
+}
+
+// readSleepStateForReleaseChange reads gateway_sleep_state before any write in
+// a platformstate transaction so post-write snapshot invalidation never trips
+// TxSession's read-after-write guard.
+func readSleepStateForReleaseChange(ctx context.Context, tx *platformstate.Store, gatewayID string) (*platformstate.GatewaySleepState, error) {
+	if tx == nil || tx.SleepState == nil {
+		return nil, nil
+	}
+	return tx.SleepState.Get(ctx, gatewayID)
+}
+
+func shouldInvalidateSnapshotOnReleaseChange(ss *platformstate.GatewaySleepState, newDesiredRelease int) bool {
+	if ss == nil {
+		return false
+	}
+	if ss.SnapshotRelease != nil && int64(newDesiredRelease) == *ss.SnapshotRelease {
+		return false
+	}
+	if ss.SnapshotRef == nil && ss.SnapshotRelease == nil && ss.SleepState == platformstate.SleepStateAwake {
+		return false
+	}
+	return true
+}
+
+func invalidateSnapshotOnReleaseChange(ctx context.Context, tx *platformstate.Store, gatewayID string, ss *platformstate.GatewaySleepState, newDesiredRelease int, nowMs int64) error {
+	if tx == nil || tx.SleepState == nil || !shouldInvalidateSnapshotOnReleaseChange(ss, newDesiredRelease) {
+		return nil
+	}
+	if err := tx.SleepState.InvalidateSnapshot(ctx, gatewayID, platformstate.WakeModeColdUpgrade, nowMs); err != nil {
+		var missing *platformstate.MissingRecordError
+		if errors.As(err, &missing) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func refuseDuringRuntimeRestart(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot) error {
+	if root.RuntimeRestartFence == nil {
+		return nil
+	}
+	op, err := tx.Journal.GetOperation(ctx, asString(root.RuntimeRestartFence["attemptId"]))
+	if err != nil || op == nil || op.Status != "pending" && op.Status != "running" {
+		return err
+	}
+	return sharedRefusal("runtime-restart-in-flight", "runtime restart "+op.ID+" of the gateway is "+op.Status)
 }

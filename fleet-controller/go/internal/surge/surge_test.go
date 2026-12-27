@@ -287,3 +287,228 @@ func TestMoveDrainRequiresScopedIdleProof(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectSurgeSourceAndTargetAndEmptyRosterHandoff(t *testing.T) {
+	if _, _, err := SelectSurgeSourceAndTarget(SurgePodSnapshot{
+		Pods: []SurgePod{
+			{UID: "term-1", Ready: true, Terminating: true},
+			{UID: "src-1", Ready: true, Image: "repo:old"},
+			{UID: "dst-1", Ready: false, Image: "repo:new"},
+		},
+	}, "repo:new"); err == nil {
+		t.Fatal("expected terminating pod in snapshot to be rejected when pod count mismatches")
+	}
+
+	src, dst, err := SelectSurgeSourceAndTarget(SurgePodSnapshot{
+		Pods: []SurgePod{
+			{UID: "src-1", Ready: true, Image: "repo:old"},
+			{UID: "dst-1", Ready: false, Image: "repo:new"},
+		},
+	}, "repo:new")
+	if err != nil || src == nil || src.UID != "src-1" || dst == nil || dst.UID != "dst-1" {
+		t.Fatalf("unexpected selection: src=%+v dst=%+v err=%v", src, dst, err)
+	}
+
+	if _, _, err := SelectSurgeSourceAndTarget(SurgePodSnapshot{
+		Pods: []SurgePod{
+			{UID: "src-1", Ready: true, Image: "repo:old"},
+			{UID: "dst-1", Ready: false, CrashLooping: true, Image: "repo:new"},
+		},
+	}, "repo:new"); err == nil {
+		t.Fatal("expected crashlooping target to be rejected")
+	}
+
+	if _, _, err := SelectSurgeSourceAndTarget(SurgePodSnapshot{
+		Pods: []SurgePod{
+			{UID: "src-1", Ready: true, Image: "repo:old"},
+			{UID: "dst-1", Ready: false, Image: "repo:wrong"},
+		},
+	}, "repo:new"); err == nil {
+		t.Fatal("expected wrong desiredImage target to be rejected")
+	}
+
+	completed := false
+	outcome, err := OrchestrateSurgeHandoff(context.Background(), SurgeHandoffDeps{
+		ListPods: func(context.Context, string) (SurgePodSnapshot, error) {
+			return SurgePodSnapshot{
+				ObservedPodUIDs: []string{"dst-1"},
+				Pods:            []SurgePod{{UID: "dst-1", Name: "gw-dst", PodIP: "10.0.0.2", Image: "repo:new", Ready: false}},
+			}, nil
+		},
+		ReadPodHealth: func(context.Context, SurgePod, string) (*SurgePodHealth, error) {
+			return &SurgePodHealth{Status: "ready", Version: "v2", FleetSignatureCapability: "gateway-scoped"}, nil
+		},
+		ReadAssignments: func(context.Context, string) ([]SurgeAssignment, error) {
+			return nil, nil
+		},
+		CompleteHandoff: func(_ context.Context, gwID string, target SurgePod, migID string) error {
+			completed = gwID == "shared-empty" && target.UID == "dst-1" && migID == "surge-shared-empty-dst-1"
+			return nil
+		},
+	}, "shared-empty", "repo:new")
+	if err != nil || !completed || outcome == nil || outcome.TargetPodUID != "dst-1" || len(outcome.TransferredSlugs) != 0 {
+		t.Fatalf("empty-roster surge handoff failed: outcome=%+v completed=%v err=%v", outcome, completed, err)
+	}
+
+	if err := AssertSurgeAssignmentCoverage([]SurgeAssignment{
+		{UID: "u1", Slug: "alice"},
+		{UID: "u1", Slug: "bob"},
+	}); err == nil {
+		t.Fatal("expected duplicate uid rejection")
+	}
+	if err := AssertSurgeAssignmentCoverage([]SurgeAssignment{
+		{UID: "u1", Slug: "alice"},
+		{UID: "u2", Slug: "alice"},
+	}); err == nil {
+		t.Fatal("expected duplicate slug rejection")
+	}
+}
+
+func TestRecoverAbandonedSurgeSchedulerSourceGuards(t *testing.T) {
+	if !IsSurgeSchedulerAlreadyResumed(errors.New("Cron migration already resumed")) {
+		t.Fatal("expected plain resumed message to match")
+	}
+	if !IsSurgeSchedulerAlreadyResumed(&SchedulerError{Status: 500, Code: "scheduler migration failed", Message: "Cron migration already resumed"}) {
+		t.Fatal("expected structured 500 scheduler error to match")
+	}
+	if IsSurgeSchedulerAlreadyResumed(&SchedulerError{Status: 409, Code: "scheduler migration failed", Message: "Cron migration already resumed"}) {
+		t.Fatal("unexpected match for non-500 scheduler error")
+	}
+
+	formerUID := "11111111-1111-1111-1111-111111111111"
+	fwdUID := "33333333-3333-3333-3333-333333333333"
+	owner := "surge-shared-1-" + formerUID
+	a := SurgeAssignment{
+		UID:                        "u1",
+		Slug:                       "alice",
+		State:                      "quiescing",
+		Epoch:                      2,
+		UpdatedAt:                  500,
+		UpdatedByOperationID:       &owner,
+		SharedSurgeForwardRecovery: map[string]any{"targetPodUid": fwdUID},
+	}
+	if SurgeSchedulerOperationID("shared-1", a, formerUID) != SurgeSchedulerOperationID("shared-1", SurgeAssignment{UID: "u1", Slug: "alice", Epoch: 2, UpdatedAt: 500}, fwdUID) {
+		t.Fatal("expected SharedSurgeForwardRecovery.targetPodUid to determine scheduler operation ID")
+	}
+
+	srcPod := SurgePod{UID: "22222222-2222-2222-2222-222222222222", Name: "pod-src", PodIP: "10.1.0.5", Ready: true}
+	standby := SurgePod{UID: "44444444-4444-4444-4444-444444444444", Name: "pod-dst", PodIP: "10.1.0.6", Ready: false}
+
+	badOwner := "migrate-user-1"
+	if _, err := RecoverAbandonedSurgeSchedulerSource(context.Background(), SurgeHandoffDeps{
+		Scheduler: func(context.Context, SchedulerMigrationReq) (*SchedulerMigrationResult, error) {
+			t.Fatal("scheduler must not be called with non-surge owner")
+			return nil, nil
+		},
+	}, SurgeSchedulerSourceRecoveryInput{
+		GatewayID:  "shared-1",
+		Assignment: SurgeAssignment{UID: "u1", Slug: "alice", State: "quiescing", UpdatedAt: 500, UpdatedByOperationID: &badOwner},
+		SourcePod:  srcPod,
+	}); err == nil {
+		t.Fatal("expected non-surge owner rejection")
+	}
+
+	if _, err := RecoverAbandonedSurgeSchedulerSource(context.Background(), SurgeHandoffDeps{
+		ReadAssignments: func(context.Context, string) ([]SurgeAssignment, error) {
+			return []SurgeAssignment{{UID: "u1", Slug: "alice", State: "quiescing", Epoch: 2, UpdatedAt: 500, UpdatedByOperationID: &owner}}, nil
+		},
+		ListPods: func(context.Context, string) (SurgePodSnapshot, error) {
+			return SurgePodSnapshot{ObservedPodUIDs: []string{srcPod.UID, standby.UID}, Pods: []SurgePod{srcPod, standby}}, nil
+		},
+		ReadPodHealth: func(context.Context, SurgePod, string) (*SurgePodHealth, error) {
+			return &SurgePodHealth{Status: "ready", HandoffReleased: true, FleetSignatureCapability: "gateway-scoped"}, nil
+		},
+		Scheduler: func(_ context.Context, req SchedulerMigrationReq) (*SchedulerMigrationResult, error) {
+			return &SchedulerMigrationResult{
+				OperationID: req.OperationID,
+				Phase:       req.Phase,
+				Drained:     true,
+				AgentIDs:    []string{"octogee-bob-coach"},
+				Snapshot:    &SchedulerSnapshot{Version: 1, OperationID: req.OperationID, AgentIDs: []string{"octogee-bob-coach"}},
+			}, nil
+		},
+	}, SurgeSchedulerSourceRecoveryInput{
+		GatewayID:     "shared-1",
+		Assignment:    SurgeAssignment{UID: "u1", Slug: "alice", State: "quiescing", Epoch: 2, UpdatedAt: 500, UpdatedByOperationID: &owner},
+		SourcePod:     srcPod,
+		StandbyTarget: &standby,
+	}); err == nil {
+		t.Fatal("expected foreign agent scope rejection")
+	}
+
+	var calls int
+	if _, err := RecoverAbandonedSurgeSchedulerSource(context.Background(), SurgeHandoffDeps{
+		ReadAssignments: func(context.Context, string) ([]SurgeAssignment, error) {
+			state := "quiescing"
+			if calls > 0 {
+				state = "serving"
+			}
+			return []SurgeAssignment{{UID: "u1", Slug: "alice", State: state, Epoch: 2, UpdatedAt: 500, UpdatedByOperationID: &owner}}, nil
+		},
+		ListPods: func(context.Context, string) (SurgePodSnapshot, error) {
+			return SurgePodSnapshot{ObservedPodUIDs: []string{srcPod.UID}, Pods: []SurgePod{srcPod}}, nil
+		},
+		ReadPodHealth: func(context.Context, SurgePod, string) (*SurgePodHealth, error) {
+			return &SurgePodHealth{Status: "ready", HandoffReleased: true, FleetSignatureCapability: "gateway-scoped"}, nil
+		},
+		Scheduler: func(_ context.Context, req SchedulerMigrationReq) (*SchedulerMigrationResult, error) {
+			calls++
+			return &SchedulerMigrationResult{
+				OperationID: req.OperationID,
+				Phase:       req.Phase,
+				Drained:     true,
+				AgentIDs:    []string{"octogee-alice-coach"},
+				Snapshot:    &SchedulerSnapshot{Version: 1, OperationID: req.OperationID, AgentIDs: []string{"octogee-alice-coach"}},
+			}, nil
+		},
+	}, SurgeSchedulerSourceRecoveryInput{
+		GatewayID:  "shared-1",
+		Assignment: SurgeAssignment{UID: "u1", Slug: "alice", State: "quiescing", Epoch: 2, UpdatedAt: 500, UpdatedByOperationID: &owner},
+		SourcePod:  srcPod,
+	}); err == nil {
+		t.Fatal("expected custody drift during export to abort before resume")
+	}
+
+	sameOwner := "surge-shared-1-" + srcPod.UID
+	proof, err := RecoverAbandonedSurgeSchedulerSource(context.Background(), SurgeHandoffDeps{
+		ReadAssignments: func(context.Context, string) ([]SurgeAssignment, error) {
+			return []SurgeAssignment{{UID: "u1", Slug: "alice", State: "quiescing", Epoch: 2, UpdatedAt: 500, UpdatedByOperationID: &sameOwner}}, nil
+		},
+		ListPods: func(context.Context, string) (SurgePodSnapshot, error) {
+			return SurgePodSnapshot{ObservedPodUIDs: []string{srcPod.UID}, Pods: []SurgePod{srcPod}}, nil
+		},
+		ReadPodHealth: func(context.Context, SurgePod, string) (*SurgePodHealth, error) {
+			return &SurgePodHealth{Status: "ready", HandoffReleased: true, FleetSignatureCapability: "gateway-scoped"}, nil
+		},
+		Scheduler: func(_ context.Context, req SchedulerMigrationReq) (*SchedulerMigrationResult, error) {
+			if req.Phase != "activate" {
+				t.Fatalf("expected activate phase when targetUID == SourcePod.UID, got %q", req.Phase)
+			}
+			return &SchedulerMigrationResult{
+				OperationID: req.OperationID,
+				Phase:       req.Phase,
+				Drained:     true,
+				AgentIDs:    []string{"octogee-alice-coach"},
+			}, nil
+		},
+	}, SurgeSchedulerSourceRecoveryInput{
+		GatewayID:  "shared-1",
+		Assignment: SurgeAssignment{UID: "u1", Slug: "alice", State: "quiescing", Epoch: 2, UpdatedAt: 500, UpdatedByOperationID: &sameOwner},
+		SourcePod:  srcPod,
+	})
+	if err != nil || proof == nil || proof.Phase != "activate" {
+		t.Fatalf("expected activate recovery when source == target pod: proof=%+v err=%v", proof, err)
+	}
+}
+
+func TestCrashLoopEvictionDecisionMalformed(t *testing.T) {
+	if allowed, count := CrashLoopEvictionDecision(nil, "t1"); !allowed || count != 1 {
+		t.Fatalf("expected nil record to allow count=1, got allowed=%v count=%d", allowed, count)
+	}
+	if allowed, count := CrashLoopEvictionDecision(map[string]any{"imageTag": "t1", "count": -5}, "t1"); !allowed || count != 1 {
+		t.Fatalf("expected negative count to reset to 1, got allowed=%v count=%d", allowed, count)
+	}
+	if allowed, count := CrashLoopEvictionDecision(map[string]any{"imageTag": "t1", "count": "bad"}, "t1"); !allowed || count != 1 {
+		t.Fatalf("expected non-numeric count to reset to 1, got allowed=%v count=%d", allowed, count)
+	}
+}

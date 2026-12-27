@@ -47,7 +47,7 @@ describe("importSpecifiers", () => {
 });
 
 describe("importViolationsOf", () => {
-  const packages = new Map([["@octogee/shared", "shared"], ["@octogee/core", "core"], ["@octogee/gateway-edge", "gateway-edge"], ["@octogee/scripts", "scripts"]]);
+  const packages = new Map([["@octogee/shared", "shared"], ["@octogee/core", "core"], ["@octogee/fleet-controller", "fleet-controller"], ["@octogee/scripts", "scripts"]]);
   const libraries = ["core", "shared"];
 
   it("allows imports inside the component and libraries by package name", () => {
@@ -70,9 +70,9 @@ describe("importViolationsOf", () => {
 
   it("flags another service component by relative path or by package name", () => {
     expect(importViolationsOf("platform-api/src/a.ts", [
-      q('import { b } from `../../gateway-edge/src/b.js`;'),
+      q('import { b } from `../../fleet-controller/src/b.js`;'),
       q('import { c } from `@octogee/scripts/lib/c`;'),
-    ].join("\n"), packages, libraries)).toEqual(["platform-api/src/a.ts -> gateway-edge", "platform-api/src/a.ts -> scripts (package)"]);
+    ].join("\n"), packages, libraries)).toEqual(["platform-api/src/a.ts -> fleet-controller", "platform-api/src/a.ts -> scripts (package)"]);
   });
 
   it("flags a path that leaves the repository and skips files at the root", () => {
@@ -82,7 +82,7 @@ describe("importViolationsOf", () => {
   });
 
   it("lets a component import its own package name", () => {
-    expect(importViolationsOf("gateway-edge/src/a.ts", q('import { b } from `@octogee/gateway-edge/auth`;'), packages, libraries)).toEqual([]);
+    expect(importViolationsOf("fleet-controller/src/a.ts", q('import { b } from `@octogee/fleet-controller/auth`;'), packages, libraries)).toEqual([]);
   });
 });
 

@@ -29,12 +29,14 @@ import (
 )
 
 const (
-	DefaultAdminRateLimitMax    = 600
-	DefaultAdminRateLimitWindow = 60 * time.Second
-	DefaultJWKSURI              = "https://www.googleapis.com/oauth2/v3/certs"
-	defaultJWKSCacheTTL         = 300 * time.Second
-	defaultJWKSRefreshCooldown  = 30 * time.Second
-	builderOwnerRebuildAudience = "octogee-builder-owner-rebuild"
+	DefaultAdminRateLimitMax             = 600
+	DefaultAdminRateLimitWindow          = 60 * time.Second
+	DefaultJWKSURI                       = "https://www.googleapis.com/oauth2/v3/certs"
+	defaultJWKSCacheTTL                  = 300 * time.Second
+	defaultJWKSRefreshCooldown           = 30 * time.Second
+	builderOwnerRebuildAudience          = "octogee-builder-owner-rebuild"
+	DefaultBuilderOwnerOpenShellAudience = "octogee-builder-owner-openshell"
+	corsPreflightMaxAgeSeconds           = "3600"
 )
 
 var (
@@ -704,6 +706,9 @@ func CORSMiddleware(allowedOrigins []string, allowLocal bool, next http.Handler)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Internal-Service-Key, Idempotency-Key")
+			if r.Method == http.MethodOptions {
+				w.Header().Set("Access-Control-Max-Age", corsPreflightMaxAgeSeconds)
+			}
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -776,13 +781,13 @@ func (rl *RateLimiter) Refund(key string) {
 	}
 }
 
+const trustedProxyHops = 2
+
 func RequestClientIP(r *http.Request) string {
-	if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); fwd != "" {
+	if fwd := strings.Join(r.Header.Values("X-Forwarded-For"), ","); strings.TrimSpace(fwd) != "" {
 		parts := strings.Split(fwd, ",")
-		if len(parts) > 0 {
-			if ip := strings.TrimSpace(parts[0]); ip != "" {
-				return ip
-			}
+		if ip := strings.TrimSpace(parts[max(len(parts)-trustedProxyHops, 0)]); ip != "" {
+			return ip
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -982,6 +987,114 @@ func NewRequireBuilderOwnerRebuild(identity IdentityProvider, review func(ctx co
 			if err != nil {
 				logFn("[builder-owner-rebuild] Product identity review unavailable")
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Owner rebuild authorization unavailable"})
+				return
+			}
+			if !trusted {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "Product authority is required"})
+				return
+			}
+			if identity == nil {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid owner credential"})
+				return
+			}
+			ident, err := identity.VerifyBearer(r.Context(), strings.TrimSpace(owner[7:]))
+			if err != nil {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid owner credential"})
+				return
+			}
+			if ident.OperatorOnly || ident.Operator || ident.OwnerID == "" || strings.Contains(ident.OwnerID, "/") {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "A customer owner identity is required"})
+				return
+			}
+			if uidLimiter != nil {
+				if allowed, _, _ := uidLimiter.Take(ident.OwnerID); !allowed {
+					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate_limit_exceeded"})
+					return
+				}
+			}
+			actor := ActorInfo{UID: ident.OwnerID, Email: ident.Email, IsAdmin: false}
+			next.ServeHTTP(w, r.WithContext(WithActor(r.Context(), actor)))
+		})
+	}
+}
+
+func NewBuilderOwnerOpenShellReview(namespace, audience string, reviewer *k8sauth.KubernetesTokenReviewer) func(ctx context.Context, token string) (bool, error) {
+	if strings.TrimSpace(audience) == "" {
+		audience = DefaultBuilderOwnerOpenShellAudience
+	}
+	return func(ctx context.Context, token string) (bool, error) {
+		if reviewer == nil {
+			return false, errors.New("builder owner openshell product reviewer unavailable")
+		}
+		res, err := reviewer.Review(ctx, token, k8sauth.ReviewOptions{})
+		if err != nil {
+			return false, err
+		}
+		hasAud := false
+		for _, aud := range res.Audiences {
+			if aud == audience {
+				hasAud = true
+				break
+			}
+		}
+		return res.Authenticated && hasAud && res.Namespace == namespace && res.SAName == "octogee-product-api", nil
+	}
+}
+
+func NewRequireBuilderOwnerOpenShellService(review func(ctx context.Context, token string) (bool, error), ipLimiter *RateLimiter, logFn func(string)) func(http.Handler) http.Handler {
+	if logFn == nil {
+		logFn = func(string) {}
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if ipLimiter != nil {
+				if allowed, _, _ := ipLimiter.Take(RequestClientIP(r)); !allowed {
+					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate_limit_exceeded"})
+					return
+				}
+			}
+			product := r.Header.Get("X-Octogee-Owner-OpenShell-Service")
+			if product == "" || len(product) > 8192 {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Product service credential is required"})
+				return
+			}
+			trusted, err := review(r.Context(), product)
+			if err != nil {
+				logFn("[builder-owner-openshell] Product identity review unavailable")
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Owner openshell authorization unavailable"})
+				return
+			}
+			if !trusted {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "Product authority is required"})
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func NewRequireBuilderOwnerOpenShell(identity IdentityProvider, review func(ctx context.Context, token string) (bool, error), ipLimiter, uidLimiter *RateLimiter, logFn func(string)) func(http.Handler) http.Handler {
+	if logFn == nil {
+		logFn = func(string) {}
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if ipLimiter != nil {
+				if allowed, _, _ := ipLimiter.Take(RequestClientIP(r)); !allowed {
+					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate_limit_exceeded"})
+					return
+				}
+			}
+			product := r.Header.Get("X-Octogee-Owner-OpenShell-Service")
+			owner := r.Header.Get("Authorization")
+			if product == "" || len(product) > 8192 || !strings.HasPrefix(owner, "Bearer ") {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Owner and Product credentials are required"})
+				return
+			}
+			trusted, err := review(r.Context(), product)
+			if err != nil {
+				logFn("[builder-owner-openshell] Product identity review unavailable")
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Owner openshell authorization unavailable"})
 				return
 			}
 			if !trusted {

@@ -256,3 +256,104 @@ func TestAgentAnchorRestoreAndPrepareFreshPostgres(t *testing.T) {
 		t.Fatal("expected symlink store path rejection")
 	}
 }
+
+type countingAnchorBroker struct {
+	mu    sync.Mutex
+	calls int
+	resp  fleetbroker.AgentAnchorsResponse
+}
+
+func (c *countingAnchorBroker) ReadAgentAnchors(_ context.Context, _ fleetbroker.ReadAgentAnchorsInput) (fleetbroker.AgentAnchorsResponse, error) {
+	c.mu.Lock()
+	c.calls++
+	c.mu.Unlock()
+	return c.resp, nil
+}
+
+func TestPrebootAnchorCacheDeduplicatesReadAgentAnchors(t *testing.T) {
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(realRoot, ".openclaw")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestClaim(t, stateDir, "gw-alice", "alice")
+
+	cacheFile := filepath.Join(realRoot, "anchors-cache.json")
+	lookup := func(k string) string {
+		switch k {
+		case "OPENCLAW_DIR", "OPENCLAW_STATE_DIR":
+			return stateDir
+		case "GATEWAY_CLASS":
+			return "isolated"
+		case "GATEWAY_RUNTIME_KIND":
+			return "cluster"
+		case "GATEWAY_ID":
+			return "gw-alice"
+		case PrebootAnchorsCacheEnv:
+			return cacheFile
+		default:
+			return ""
+		}
+	}
+
+	storeID := "11111111-1111-4111-8111-111111111111"
+	agentStoreID := "22222222-2222-4222-8222-222222222222"
+	broker := &countingAnchorBroker{
+		resp: fleetbroker.AgentAnchorsResponse{
+			State: &fleetbroker.GatewayStateAnchor{StoreID: storeID, Schema: "octogee_state_1111111111111111"},
+			Anchors: []fleetbroker.AgentAnchor{
+				{AgentID: "octogee-alice-coach", StoreID: agentStoreID, Schema: "octogee_agent_1"},
+			},
+		},
+	}
+	ops := &fakeAnchorOps{}
+
+	if err := RunIsolatedRuntimeStateRestore(context.Background(), IsolatedRuntimeStateRestoreDeps{
+		LookupEnv: lookup,
+		Ops:       ops,
+		Broker:    func(string, string) BrokerAnchorReader { return broker },
+		Log:       func(string) {},
+	}); err != nil {
+		t.Fatalf("RunIsolatedRuntimeStateRestore failed: %v", err)
+	}
+	if broker.calls != 1 {
+		t.Fatalf("expected 1 ReadAgentAnchors call after runtime state restore, got %d", broker.calls)
+	}
+
+	res, err := RunAgentAnchorRestore(context.Background(), AgentAnchorRestoreInput{
+		LookupEnv: lookup,
+		Ops:       ops,
+		Broker:    broker,
+		ReadConfig: func() (map[string]any, error) {
+			return map[string]any{
+				"agents": map[string]any{
+					"entries": map[string]any{"octogee-alice-coach": map[string]any{}},
+				},
+			}, nil
+		},
+		PrepareHost:    func(context.Context, string, bool) (bool, error) { return false, nil },
+		InitializeHost: func(context.Context, string) error { return nil },
+		Log:            func(string) {},
+	})
+	if err != nil {
+		t.Fatalf("RunAgentAnchorRestore failed: %v", err)
+	}
+	if broker.calls != 1 {
+		t.Fatalf("expected AgentAnchorRestore to reuse cached anchors (1 total call), got %d", broker.calls)
+	}
+	if len(res.Landed) != 1 || res.Landed[0] != "octogee-alice-coach" {
+		t.Fatalf("unexpected restore result: %+v", res)
+	}
+	if _, err := os.Stat(cacheFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected cache file to be consumed and removed, err=%v", err)
+	}
+
+	writePrebootAnchorsCache(cacheFile, "bob", broker.resp)
+	if _, ok := consumePrebootAnchorsCache(cacheFile, "alice"); ok {
+		t.Fatal("expected cache for wrong slug to be rejected")
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/core/go/sourcerecovery"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -42,21 +43,56 @@ func controllingOwner(obj kube.K8sObject, kind string) (kube.OwnerReference, err
 	return kube.OwnerReference{}, sourcerecovery.ErrConflict
 }
 
-func (r *sourceRepair) workload(ctx context.Context) (w recoveryWorkload, err error) {
-	list, err := r.d.k8s.ListResources(ctx, "v1", "Pod", r.d.namespace, "app=octogee-gateway,gateway-id="+r.gw)
-	if err != nil {
-		return
+func (r *sourceRepair) namespace(ctx context.Context) (string, error) {
+	if ns := strings.TrimSpace(r.ns); ns != "" {
+		return ns, nil
 	}
-	if len(list.Items) != 1 {
+	if ns := strings.TrimSpace(r.pod.Namespace); ns != "" {
+		r.ns = ns
+		return ns, nil
+	}
+	if r.d == nil {
+		return "", sourcerecovery.ErrConflict
+	}
+	ns, err := r.d.resolveGatewayNamespaceForMove(ctx, r.gw)
+	if err != nil {
+		return "", err
+	}
+	if ns == "" {
+		ns = r.d.gatewayNS()
+	}
+	r.ns = ns
+	return ns, nil
+}
+
+func (r *sourceRepair) workload(ctx context.Context) (w recoveryWorkload, err error) {
+	var items []kube.K8sObject
+	ns := strings.TrimSpace(r.ns)
+	if ns != "" {
+		list, listErr := r.d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway,gateway-id="+r.gw)
+		if listErr != nil {
+			return w, listErr
+		}
+		items = list.Items
+	} else {
+		items, ns, err = r.d.gatewayPodsAcrossNamespaces(ctx, r.gw)
+		if err != nil {
+			return
+		}
+		if len(items) == 1 {
+			r.ns = ns
+		}
+	}
+	if len(items) != 1 {
 		return w, sourcerecovery.ErrConflict
 	}
-	w.pod = list.Items[0]
+	w.pod = items[0]
 	meta := w.pod.Metadata
-	if meta.Labels["gateway-id"] != r.gw || meta.UID == "" || meta.Namespace != r.d.namespace || meta.DeletionTimestamp != "" || meta.Name == "" || meta.ResourceVersion == "" {
+	if meta.Labels["gateway-id"] != r.gw || meta.UID == "" || meta.Namespace != ns || meta.DeletionTimestamp != "" || meta.Name == "" || meta.ResourceVersion == "" {
 		return w, sourcerecovery.ErrConflict
 	}
 	load := func(kind, name string, out *kube.K8sObject) error {
-		path, e := kube.ResourcePath("apps/v1", kind, r.d.namespace, name)
+		path, e := kube.ResourcePath("apps/v1", kind, ns, name)
 		if e != nil {
 			return e
 		}
@@ -65,7 +101,7 @@ func (r *sourceRepair) workload(ctx context.Context) (w recoveryWorkload, err er
 			return e
 		}
 		m := out.Metadata
-		if !found || m.UID == "" || m.Name != name || m.Namespace != r.d.namespace || m.DeletionTimestamp != "" || m.ResourceVersion == "" || number(out.Spec["replicas"]) != 1 {
+		if !found || m.UID == "" || m.Name != name || m.Namespace != ns || m.DeletionTimestamp != "" || m.ResourceVersion == "" || number(out.Spec["replicas"]) != 1 {
 			return sourcerecovery.ErrConflict
 		}
 		return nil
@@ -93,6 +129,84 @@ func (r *sourceRepair) workload(ctx context.Context) (w recoveryWorkload, err er
 		return w, sourcerecovery.ErrConflict
 	}
 	return w, nil
+}
+
+func installedRecoveryPodImages(gw string, pod kube.K8sObject, expected recoveryMap) (string, error) {
+	meta := pod.Metadata
+	if meta.UID == "" || meta.Name == "" || meta.Labels["gateway-id"] != gw || meta.DeletionTimestamp != "" || pod.Status["phase"] != "Running" {
+		return "", sourcerecovery.ErrConflict
+	}
+	specImages, _, err := recoveryContainers(pod, false)
+	if err != nil {
+		return "", err
+	}
+	rows, _ := pod.Status["containerStatuses"].([]any)
+	statusImages := recoveryMap{}
+	for _, v := range rows {
+		c, _ := v.(recoveryMap)
+		name := textField(c, "name")
+		if name != "gateway" && name != "gateway-edge" {
+			continue
+		}
+		if statusImages[name] != nil {
+			return "", sourcerecovery.ErrConflict
+		}
+		imageID := textField(c, "imageID")
+		if imageID == "" {
+			return "", sourcerecovery.ErrConflict
+		}
+		statusImages[name] = imageID
+	}
+	for _, name := range []string{"gateway", "gateway-edge"} {
+		want := textField(expected, name)
+		spec := textField(specImages, name)
+		got := textField(statusImages, name)
+		if want == "" || spec != want || surge.ImmutableImage(spec) == "" || surge.ImmutableImage(spec) != surge.ImmutableImage(got) {
+			return "", sourcerecovery.ErrConflict
+		}
+	}
+	return textField(statusImages, "gateway"), nil
+}
+
+func waitingForRecoveryImages(gw string, pod kube.K8sObject, original, expected recoveryMap) bool {
+	meta := pod.Metadata
+	if meta.UID == "" || meta.Name == "" || meta.Labels["gateway-id"] != gw || meta.DeletionTimestamp != "" || pod.Status["phase"] != "Running" {
+		return false
+	}
+	specImages, _, err := recoveryContainers(pod, false)
+	if err != nil {
+		return false
+	}
+	for _, name := range []string{"gateway", "gateway-edge"} {
+		want := textField(expected, name)
+		if want == "" || textField(specImages, name) != want || surge.ImmutableImage(want) == "" {
+			return false
+		}
+	}
+	rows, _ := pod.Status["containerStatuses"].([]any)
+	seen := recoveryMap{}
+	for _, v := range rows {
+		c, _ := v.(recoveryMap)
+		name := textField(c, "name")
+		if name != "gateway" && name != "gateway-edge" {
+			continue
+		}
+		if seen[name] != nil {
+			return false
+		}
+		seen[name] = true
+		imageID := textField(c, "imageID")
+		if imageID == "" {
+			continue
+		}
+		got := surge.ImmutableImage(imageID)
+		want := surge.ImmutableImage(textField(expected, name))
+		orig := surge.ImmutableImage(textField(original, name))
+		if got == "" || (got != want && (orig == "" || got != orig)) {
+			return false
+		}
+	}
+	return true
 }
 
 func recoveryContainers(obj kube.K8sObject, template bool) (recoveryMap, []any, error) {
@@ -156,7 +270,8 @@ func (r *sourceRepair) patchObject(ctx context.Context, kind string, obj kube.K8
 	if err != nil {
 		return err
 	}
-	_, _, err = r.run.Run(ctx, "kubectl", "-n", r.d.namespace, "patch", kind, obj.Metadata.Name, "--type=json", "-p", string(data), "-o", "name")
+	ns := valueOr(r.ns, valueOr(obj.Metadata.Namespace, r.d.gatewayNS()))
+	_, _, err = r.run.Run(ctx, "kubectl", "-n", ns, "patch", kind, obj.Metadata.Name, "--type=json", "-p", string(data), "-o", "name")
 	if err != nil {
 		return errors.New("Shared workload patch not acknowledged")
 	}
@@ -195,7 +310,11 @@ func (r *sourceRepair) probe(ctx context.Context, health bool) (recoveryMap, err
 		}
 		script = discoveryDriver + "\nprocess.stdout.write(JSON.stringify(module.exports(" + string(data) + ")));\n"
 	}
-	cmd := exec.CommandContext(ctx, "kubectl", "-n", r.d.namespace, "exec", r.pod.Name, "-c", "gateway", "-i", "--", "node", "--input-type=commonjs", "-", r.op.ID)
+	ns, e := r.namespace(ctx)
+	if e != nil {
+		return nil, e
+	}
+	cmd := exec.CommandContext(ctx, "kubectl", "-n", ns, "exec", r.pod.Name, "-c", "gateway", "-i", "--", "node", "--input-type=commonjs", "-", r.op.ID)
 	cmd.Stdin = strings.NewReader(script)
 	data, e := cmd.Output()
 	if e != nil {
@@ -216,6 +335,9 @@ func (r *sourceRepair) probe(ctx context.Context, health bool) (recoveryMap, err
 		}
 		if len(proof) != 3 || proof["podUid"] != r.pod.UID {
 			return nil, sourcerecovery.ErrConflict
+		}
+		if proof["refusal"] == "unexpected-agent-directory" {
+			return nil, errUnregisteredAgent
 		}
 		if !sourcerecovery.Same(proof["agentIds"], ids) {
 			ids = append(ids, "octogee-unmatched-route")

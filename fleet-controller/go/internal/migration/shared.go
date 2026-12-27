@@ -40,7 +40,7 @@ func (a SourceAuthority) Anchors() ([]SourceAnchor, error) {
 	if r.GatewayID == "" || r.GatewayClass != "shared" || r.OwnerUID != nil || r.BuilderSlug != nil || r.Allocation != nil || r.RetirementClaim != nil || r.DesiredStatus != "running" && r.DesiredStatus != "draining" || r.LiveRelease == nil || *r.LiveRelease < 1 || *r.LiveRelease != r.DesiredRelease || len(a.Assignments) == 0 {
 		return nil, errors.New("shared source unavailable")
 	}
-	return a.assignmentAnchors()
+	return a.assignmentAnchors(true)
 }
 
 // The migration broker returns only user agents. Gateway state, auxiliary
@@ -79,24 +79,24 @@ func sourceStoreCurrent(root platformstate.GatewayRoot, user platformstate.Platf
 	}
 	for _, project := range projects {
 		if project.OwnerUID == a.UID && project.WorkspaceSlug == a.Slug && project.Agent != nil &&
-			row.AgentID == "octogee-"+a.Slug+"-proj-"+project.ProjectSlug+"-coach" && archivedProject(project) {
+			row.AgentID == "octogee-"+a.Slug+"-proj-"+project.ProjectSlug+"-coach" && ArchivedProject(project) {
 			return true
 		}
 	}
 	return false
 }
 
-func archivedProject(p platformstate.WorkspaceProject) bool {
+func ArchivedProject(p platformstate.WorkspaceProject) bool {
 	return p.Status != nil && *p.Status == "archived" || p.CommercialLifecycleStatus != nil && *p.CommercialLifecycleStatus == "archived"
 }
 
-func (a SourceAuthority) assignmentAnchors() ([]SourceAnchor, error) {
+func (a SourceAuthority) assignmentAnchors(complete bool) ([]SourceAnchor, error) {
 	r := a.Root
 	seenAgent, seenSchema, seenStore := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	var out []SourceAnchor
 	for _, row := range a.Assignments {
 		u, ok := a.Users[row.UID]
-		if !ok || row.GatewayID != r.GatewayID || row.State != "serving" || !namePattern.MatchString(row.Slug) || row.Epoch < 0 || row.UID == "" || u.UID != row.UID || u.Slug == nil || *u.Slug != row.Slug || u.Gateway == nil || u.Gateway.GatewayID != r.GatewayID || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil {
+		if !ok || row.GatewayID != r.GatewayID || row.State != "serving" || !namePattern.MatchString(row.Slug) || row.Epoch < 0 || row.UID == "" || u.UID != row.UID || u.Slug == nil || *u.Slug != row.Slug || u.Gateway == nil || u.Gateway.GatewayID != r.GatewayID || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil {
 			return nil, errors.New("source recovery assignment is unavailable")
 		}
 		base := "octogee-" + row.Slug
@@ -106,7 +106,7 @@ func (a SourceAuthority) assignmentAnchors() ([]SourceAnchor, error) {
 			return nil, errors.New("project roster unavailable")
 		}
 		for _, p := range projects {
-			if p.Agent != nil && !archivedProject(p) {
+			if complete && p.Agent != nil && !ArchivedProject(p) {
 				required[base+"-proj-"+p.ProjectSlug+"-coach"] = true
 			}
 		}
@@ -312,6 +312,7 @@ func (b SharedBuild) verified() bool {
 }
 
 type HandoffRequest struct {
+	Diskless                                      bool   `json:"diskless,omitempty"`
 	ReturnLease                                   string `json:"returnLease,omitempty"`
 	ReturnInstance                                string `json:"returnInstance,omitempty"`
 	BuilderLease                                  string `json:"builderLease,omitempty"`

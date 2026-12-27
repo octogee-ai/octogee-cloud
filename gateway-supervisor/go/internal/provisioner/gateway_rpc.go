@@ -45,6 +45,9 @@ const (
 	DefaultGatewayPort                 = "18789"
 	DefaultConnectTimeout              = 30 * time.Second
 	DefaultCallTimeout                 = 30 * time.Second
+	wakeProbeTimeout                   = 1500 * time.Millisecond
+	channelStopSettleTimeout           = 15 * time.Second
+	channelStopSettlePoll              = 500 * time.Millisecond
 	FleetControllerMutationCallTimeout = 120 * time.Second
 	ConfigReloadDeadline               = 60 * time.Second
 	RecoveryRestartReason              = "octogee.recovery-restart-required"
@@ -732,6 +735,53 @@ type GatewaySessionsListResult struct {
 	NextOffset *int                    `json:"nextOffset,omitempty"`
 }
 
+type GatewayTerminalSummary struct {
+	SessionID string `json:"sessionId"`
+	ID        string `json:"id,omitempty"`
+	AgentID   string `json:"agentId,omitempty"`
+	Owner     string `json:"owner,omitempty"`
+	Status    string `json:"status,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Exited    bool   `json:"exited,omitempty"`
+}
+
+type MattermostSuspendResult struct {
+	Suspended              bool              `json:"suspended"`
+	SuspendedAtMs          int64             `json:"suspendedAtMs"`
+	LastSeenPostByChannel  map[string]string `json:"lastSeenPostByChannel"`
+	ActiveExternalChannels []string          `json:"activeExternalChannels"`
+}
+
+type MattermostResumeParams struct {
+	SinceMs               int64             `json:"sinceMs"`
+	LastSeenPostByChannel map[string]string `json:"lastSeenPostByChannel"`
+	ImmediateReconnect    bool              `json:"immediateReconnect"`
+}
+
+type MattermostResumeResult struct {
+	Resumed         bool  `json:"resumed"`
+	ReconnectedMs   int64 `json:"reconnectedMs"`
+	ChannelsChecked int   `json:"channelsChecked"`
+	ReplayedEvents  int   `json:"replayedEvents"`
+}
+
+type DatabaseSuspendResult struct {
+	Suspended            bool `json:"suspended"`
+	WalCheckpointed      bool `json:"walCheckpointed"`
+	AdvisoryLockReleased bool `json:"advisoryLockReleased"`
+}
+
+type DatabaseResumeResult struct {
+	Resumed              bool `json:"resumed"`
+	AdvisoryLockAcquired bool `json:"advisoryLockAcquired"`
+}
+
+type CronReconcileResult struct {
+	Reconciled          bool   `json:"reconciled"`
+	DueJobsEnqueued     int    `json:"dueJobsEnqueued"`
+	NextScheduledWakeAt *int64 `json:"nextScheduledWakeAt"`
+}
+
 type CronAddResult struct {
 	ID      string
 	Created bool
@@ -752,6 +802,7 @@ type GatewayRPCClient interface {
 	ConfigPatch(ctx context.Context, patch any, baseHash string, replacePaths []string) (ConfigPatchResult, error)
 	ConfigPatchAndWaitForChange(ctx context.Context, patch any, baseHash string, replacePaths []string) (ConfigPatchResult, error)
 	ChannelsStatus(ctx context.Context) (any, error)
+	MattermostStatus(ctx context.Context) (any, error)
 	ChannelsStatusConnectionGeneration() int64
 	ChannelsStop(ctx context.Context, channel, accountID string) error
 	ChannelsStart(ctx context.Context, channel, accountID string) (bool, error)
@@ -759,7 +810,13 @@ type GatewayRPCClient interface {
 	BrokerProfilesMaterialize(ctx context.Context, agentIDs []string) error
 	DegradedSecretsStatus(ctx context.Context) ([]DegradedSecretOwner, error)
 	GatewayRestartRequest(ctx context.Context, reason string, skipDeferral bool) (map[string]any, error)
-	SessionsList(ctx context.Context, agentID string, includeGlobal, includeUnknown bool) (GatewaySessionsListResult, error)
+	ActiveSessions(ctx context.Context, agentID string) ([]GatewaySessionSummary, error)
+	TerminalList(ctx context.Context) ([]GatewayTerminalSummary, error)
+	ChannelsMattermostSuspend(ctx context.Context) (MattermostSuspendResult, error)
+	ChannelsMattermostResume(ctx context.Context, params MattermostResumeParams) (MattermostResumeResult, error)
+	DatabaseSuspend(ctx context.Context, checkpointWal bool) (DatabaseSuspendResult, error)
+	DatabaseResume(ctx context.Context) (DatabaseResumeResult, error)
+	CronReconcileAfterSleep(ctx context.Context, sleptAtMs, wokeAtMs int64) (CronReconcileResult, error)
 	SessionsReset(ctx context.Context, key, agentID, reason string) error
 	SessionsAbort(ctx context.Context, key, agentID string) error
 	SchedulerMigration(ctx context.Context, params map[string]any) (map[string]any, error)
@@ -814,6 +871,11 @@ type wsGatewayRPCClient struct {
 	statusGen    int64
 	statusClosed bool
 	statusWaitMu sync.Mutex
+
+	rpcMu     sync.Mutex
+	rpcConn   *wsClientConn
+	rpcClosed bool
+	rpcDialMu sync.Mutex
 }
 
 func inPodProxyClientAddress() (string, error) {
@@ -987,6 +1049,10 @@ func (w *wsGatewayRPCClient) resolveIdentity() (DeviceIdentity, error) {
 }
 
 func (w *wsGatewayRPCClient) openAndConnect(ctx context.Context) (*wsClientConn, error) {
+	return w.connectGateway(ctx, false)
+}
+
+func (w *wsGatewayRPCClient) connectGateway(ctx context.Context, oneShot bool) (*wsClientConn, error) {
 	if w.proxyErr != nil {
 		return nil, &OpenclawWireError{Code: "connect-failed", Message: w.proxyErr.Error()}
 	}
@@ -1000,6 +1066,11 @@ func (w *wsGatewayRPCClient) openAndConnect(ctx context.Context) (*wsClientConn,
 	conn, err := dialWebSocket(connCtx, w.url, w.proxyIdentity, w.dialFn)
 	if err != nil {
 		return nil, err
+	}
+	if oneShot {
+		// A blocked WebSocket write cannot observe ctx.Done(). Closing the
+		// private socket also bounds writes during authentication and shutdown.
+		context.AfterFunc(ctx, func() { _ = conn.conn.Close() })
 	}
 	nonce, err := conn.waitChallenge(connCtx)
 	if err != nil {
@@ -1081,18 +1152,88 @@ func assertWorkspaceIdentityReady(lookup func(string) string) error {
 	return nil
 }
 
+func (w *wsGatewayRPCClient) acquireRPCConn(ctx context.Context) (*wsClientConn, bool, error) {
+	w.rpcMu.Lock()
+	if w.rpcClosed {
+		w.rpcMu.Unlock()
+		return nil, false, &OpenclawWireError{Code: "connect-failed", Message: "gateway RPC client is closed"}
+	}
+	if conn := w.rpcConn; conn != nil && conn.isOpen() {
+		w.rpcMu.Unlock()
+		return conn, true, nil
+	}
+	w.rpcMu.Unlock()
+
+	w.rpcDialMu.Lock()
+	defer w.rpcDialMu.Unlock()
+
+	w.rpcMu.Lock()
+	if w.rpcClosed {
+		w.rpcMu.Unlock()
+		return nil, false, &OpenclawWireError{Code: "connect-failed", Message: "gateway RPC client is closed"}
+	}
+	if conn := w.rpcConn; conn != nil && conn.isOpen() {
+		w.rpcMu.Unlock()
+		return conn, true, nil
+	}
+	w.rpcMu.Unlock()
+
+	opened, err := w.openAndConnect(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+
+	w.rpcMu.Lock()
+	if w.rpcClosed {
+		w.rpcMu.Unlock()
+		opened.close()
+		return nil, false, &OpenclawWireError{Code: "connect-failed", Message: "gateway RPC client closed while connecting"}
+	}
+	w.rpcConn = opened
+	w.rpcMu.Unlock()
+	return opened, false, nil
+}
+
+func (w *wsGatewayRPCClient) evictRPCConn(conn *wsClientConn) {
+	w.rpcMu.Lock()
+	if w.rpcConn == conn {
+		w.rpcConn = nil
+	}
+	w.rpcMu.Unlock()
+	conn.close()
+}
+
 func (w *wsGatewayRPCClient) call(ctx context.Context, method string, params any, timeout time.Duration) (any, error) {
 	if timeout <= 0 {
 		timeout = w.callTimeout
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	conn, err := w.openAndConnect(callCtx)
-	if err != nil {
-		return nil, err
+
+	var res any
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		conn, reused, connErr := w.acquireRPCConn(callCtx)
+		if connErr != nil {
+			return nil, connErr
+		}
+		res, err = conn.request(callCtx, method, params, false)
+		if err == nil {
+			return res, nil
+		}
+		var wire *OpenclawWireError
+		isWire := errors.As(err, &wire)
+		if !isWire || wire.Code != "rpc-error" {
+			isConnectFailed := isWire && wire.Code == "connect-failed"
+			if isConnectFailed || (isWire && wire.Code == "timeout" && ctx.Err() == nil) {
+				w.evictRPCConn(conn)
+			}
+			if reused && isConnectFailed && attempt == 0 && callCtx.Err() == nil {
+				continue
+			}
+		}
+		break
 	}
-	defer conn.close()
-	res, err := conn.request(callCtx, method, params, false)
 	if err != nil && method != "gateway.restart.request" && IsGatewayRestartRequiredRPCError(err) {
 		w.maybeRequestRecoveryRestart(ctx, method)
 	}
@@ -1324,6 +1465,28 @@ func (w *wsGatewayRPCClient) ChannelsStatus(ctx context.Context) (any, error) {
 	return res, nil
 }
 
+// MattermostStatus runs only for wake readiness. Give it a private socket
+// so a delayed probe cannot queue behind, block or evict required status RPCs.
+func (w *wsGatewayRPCClient) MattermostStatus(ctx context.Context) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	w.statusMu.Lock()
+	closed := w.statusClosed
+	w.statusMu.Unlock()
+	if closed {
+		return nil, &OpenclawWireError{Code: "connect-failed", Message: "gateway RPC client is closed"}
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, min(w.callTimeout, wakeProbeTimeout))
+	defer cancel()
+	conn, err := w.connectGateway(probeCtx, true)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.close()
+	return conn.request(probeCtx, "channels.status", map[string]any{"channel": "mattermost"}, false)
+}
+
 func (w *wsGatewayRPCClient) ChannelsStatusConnectionGeneration() int64 {
 	w.statusMu.Lock()
 	defer w.statusMu.Unlock()
@@ -1343,19 +1506,33 @@ func (w *wsGatewayRPCClient) ChannelsStop(ctx context.Context, channel, accountI
 }
 
 func (w *wsGatewayRPCClient) ChannelsStart(ctx context.Context, channel, accountID string) (bool, error) {
+	settle, cancel := context.WithTimeout(ctx, channelStopSettleTimeout)
+	defer cancel()
+	for {
+		started, stopping, err := w.startChannel(ctx, channel, accountID)
+		if err != nil || !stopping {
+			return started, err
+		}
+		if err := sleepCtx(settle, channelStopSettlePoll); err != nil {
+			return false, fmt.Errorf("channel %s/%s is still stopping: %w", channel, accountID, err)
+		}
+	}
+}
+
+func (w *wsGatewayRPCClient) startChannel(ctx context.Context, channel, accountID string) (started, stopping bool, err error) {
 	payload, err := w.call(ctx, "channels.start", map[string]any{"channel": channel, "accountId": accountID}, 0)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	m, ok := payload.(map[string]any)
 	if !ok {
-		return false, &OpenclawWireError{Code: "invalid-response", Message: "channels.start returned non-object payload"}
+		return false, false, &OpenclawWireError{Code: "invalid-response", Message: "channels.start returned non-object payload"}
 	}
-	started, ok := m["started"].(bool)
+	started, ok = m["started"].(bool)
 	if !ok {
-		return false, &OpenclawWireError{Code: "invalid-response", Message: "channels.start payload missing boolean started"}
+		return false, false, &OpenclawWireError{Code: "invalid-response", Message: "channels.start payload missing boolean started"}
 	}
-	return started, nil
+	return started, asMap(m["outcome"])["reason"] == "stop-in-flight", nil
 }
 
 func (w *wsGatewayRPCClient) BrokerProfilesMaterialize(ctx context.Context, agentIDs []string) error {
@@ -1457,22 +1634,151 @@ func (w *wsGatewayRPCClient) GatewayRestartRequest(ctx context.Context, reason s
 	return m, nil
 }
 
-func (w *wsGatewayRPCClient) SessionsList(ctx context.Context, agentID string, includeGlobal, includeUnknown bool) (GatewaySessionsListResult, error) {
-	payload, err := w.call(ctx, "sessions.list", map[string]any{
-		"agentId":        agentID,
-		"includeGlobal":  includeGlobal,
-		"includeUnknown": includeUnknown,
-	}, 0)
+func (w *wsGatewayRPCClient) ActiveSessions(ctx context.Context, agentID string) ([]GatewaySessionSummary, error) {
+	params := map[string]any{
+		"activeOnly":     true,
+		"archived":       "all",
+		"includeGlobal":  true,
+		"includeUnknown": true,
+	}
+	if agentID != "" {
+		params["agentId"] = agentID
+	}
+	payload, err := w.call(ctx, "sessions.list", params, 0)
 	if err != nil {
-		return GatewaySessionsListResult{}, err
+		return nil, err
 	}
 	rawBytes, err := json.Marshal(payload)
 	if err != nil {
-		return GatewaySessionsListResult{}, err
+		return nil, err
 	}
 	var res GatewaySessionsListResult
+	if err := json.Unmarshal(rawBytes, &res); err != nil || res.Sessions == nil {
+		return nil, &OpenclawWireError{Code: "invalid-response", Message: "sessions.list returned invalid payload"}
+	}
+	return res.Sessions, nil
+}
+
+func (w *wsGatewayRPCClient) TerminalList(ctx context.Context) ([]GatewayTerminalSummary, error) {
+	payload, err := w.call(ctx, "terminal.list", map[string]any{}, 0)
+	if err != nil {
+		return nil, err
+	}
+	rawBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	var wrapped struct {
+		Sessions  []GatewayTerminalSummary `json:"sessions"`
+		Terminals []GatewayTerminalSummary `json:"terminals"`
+	}
+	if err := json.Unmarshal(rawBytes, &wrapped); err == nil {
+		if wrapped.Sessions != nil {
+			return wrapped.Sessions, nil
+		}
+		if wrapped.Terminals != nil {
+			return wrapped.Terminals, nil
+		}
+	}
+	var direct []GatewayTerminalSummary
+	if err := json.Unmarshal(rawBytes, &direct); err == nil {
+		return direct, nil
+	}
+	return nil, &OpenclawWireError{Code: "invalid-response", Message: "terminal.list returned invalid payload"}
+}
+
+func (w *wsGatewayRPCClient) ChannelsMattermostSuspend(ctx context.Context) (MattermostSuspendResult, error) {
+	payload, err := w.call(ctx, "channels.mattermost.suspend", map[string]any{}, 0)
+	if err != nil {
+		return MattermostSuspendResult{}, err
+	}
+	rawBytes, err := json.Marshal(payload)
+	if err != nil {
+		return MattermostSuspendResult{}, err
+	}
+	var res MattermostSuspendResult
 	if err := json.Unmarshal(rawBytes, &res); err != nil {
-		return GatewaySessionsListResult{}, &OpenclawWireError{Code: "invalid-response", Message: "sessions.list returned invalid payload"}
+		return MattermostSuspendResult{}, &OpenclawWireError{Code: "invalid-response", Message: "channels.mattermost.suspend returned invalid payload"}
+	}
+	if res.LastSeenPostByChannel == nil {
+		res.LastSeenPostByChannel = map[string]string{}
+	}
+	return res, nil
+}
+
+func (w *wsGatewayRPCClient) ChannelsMattermostResume(ctx context.Context, params MattermostResumeParams) (MattermostResumeResult, error) {
+	lastSeen := params.LastSeenPostByChannel
+	if lastSeen == nil {
+		lastSeen = map[string]string{}
+	}
+	payload, err := w.call(ctx, "channels.mattermost.resume", map[string]any{
+		"sinceMs":               params.SinceMs,
+		"lastSeenPostByChannel": lastSeen,
+		"immediateReconnect":    params.ImmediateReconnect,
+	}, 0)
+	if err != nil {
+		return MattermostResumeResult{}, err
+	}
+	rawBytes, err := json.Marshal(payload)
+	if err != nil {
+		return MattermostResumeResult{}, err
+	}
+	var res MattermostResumeResult
+	if err := json.Unmarshal(rawBytes, &res); err != nil {
+		return MattermostResumeResult{}, &OpenclawWireError{Code: "invalid-response", Message: "channels.mattermost.resume returned invalid payload"}
+	}
+	return res, nil
+}
+
+func (w *wsGatewayRPCClient) DatabaseSuspend(ctx context.Context, checkpointWal bool) (DatabaseSuspendResult, error) {
+	payload, err := w.call(ctx, "database.suspend", map[string]any{
+		"checkpointWal": checkpointWal,
+	}, 0)
+	if err != nil {
+		return DatabaseSuspendResult{}, err
+	}
+	rawBytes, err := json.Marshal(payload)
+	if err != nil {
+		return DatabaseSuspendResult{}, err
+	}
+	var res DatabaseSuspendResult
+	if err := json.Unmarshal(rawBytes, &res); err != nil {
+		return DatabaseSuspendResult{}, &OpenclawWireError{Code: "invalid-response", Message: "database.suspend returned invalid payload"}
+	}
+	return res, nil
+}
+
+func (w *wsGatewayRPCClient) DatabaseResume(ctx context.Context) (DatabaseResumeResult, error) {
+	payload, err := w.call(ctx, "database.resume", map[string]any{}, 0)
+	if err != nil {
+		return DatabaseResumeResult{}, err
+	}
+	rawBytes, err := json.Marshal(payload)
+	if err != nil {
+		return DatabaseResumeResult{}, err
+	}
+	var res DatabaseResumeResult
+	if err := json.Unmarshal(rawBytes, &res); err != nil {
+		return DatabaseResumeResult{}, &OpenclawWireError{Code: "invalid-response", Message: "database.resume returned invalid payload"}
+	}
+	return res, nil
+}
+
+func (w *wsGatewayRPCClient) CronReconcileAfterSleep(ctx context.Context, sleptAtMs, wokeAtMs int64) (CronReconcileResult, error) {
+	payload, err := w.call(ctx, "cron.reconcileAfterSleep", map[string]any{
+		"sleptAtMs": sleptAtMs,
+		"wokeAtMs":  wokeAtMs,
+	}, 0)
+	if err != nil {
+		return CronReconcileResult{}, err
+	}
+	rawBytes, err := json.Marshal(payload)
+	if err != nil {
+		return CronReconcileResult{}, err
+	}
+	var res CronReconcileResult
+	if err := json.Unmarshal(rawBytes, &res); err != nil {
+		return CronReconcileResult{}, &OpenclawWireError{Code: "invalid-response", Message: "cron.reconcileAfterSleep returned invalid payload"}
 	}
 	return res, nil
 }
@@ -1717,6 +2023,15 @@ func (w *wsGatewayRPCClient) Close() error {
 	w.statusMu.Unlock()
 	if conn != nil {
 		conn.close()
+	}
+
+	w.rpcMu.Lock()
+	w.rpcClosed = true
+	rpcConn := w.rpcConn
+	w.rpcConn = nil
+	w.rpcMu.Unlock()
+	if rpcConn != nil {
+		rpcConn.close()
 	}
 	return nil
 }

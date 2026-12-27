@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -127,6 +128,10 @@ func parseSecretVersion(version string) (*int, error) {
 	return &n, nil
 }
 
+func runtimeSecretEncryptionContext(name string, version int) (string, error) {
+	return SecretEncryptionContext("runtime_secrets", name, strconv.Itoa(version))
+}
+
 func sealSecretValue(ctx context.Context, enc Encryptor, name string, version int, value string) (string, error) {
 	raw, err := json.Marshal(sealedEnvelope{
 		Name:    name,
@@ -136,7 +141,11 @@ func sealSecretValue(ctx context.Context, enc Encryptor, name string, version in
 	if err != nil {
 		return "", err
 	}
-	return enc.Encrypt(ctx, string(raw), "")
+	secCtx, err := runtimeSecretEncryptionContext(name, version)
+	if err != nil {
+		return "", err
+	}
+	return enc.Encrypt(ctx, string(raw), secCtx)
 }
 
 func openSecretRow(ctx context.Context, keys *KeyRing, row versionRow) (string, error) {
@@ -144,9 +153,18 @@ func openSecretRow(ctx context.Context, keys *KeyRing, row versionRow) (string, 
 	if err != nil {
 		return "", err
 	}
-	plaintext, err := enc.Decrypt(ctx, row.ciphertext, "")
+	secCtx, err := runtimeSecretEncryptionContext(row.name, row.version)
 	if err != nil {
 		return "", err
+	}
+	plaintext, err := enc.Decrypt(ctx, row.ciphertext, secCtx)
+	if err != nil {
+		if !strings.HasPrefix(row.ciphertext, contextualEnvelope) && !strings.HasPrefix(row.ciphertext, kmsAADEnvelope) {
+			plaintext, err = enc.Decrypt(ctx, row.ciphertext, "")
+		}
+		if err != nil {
+			return "", err
+		}
 	}
 	var parsed struct {
 		Name    *string `json:"name"`

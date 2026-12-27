@@ -65,10 +65,7 @@ func runDesktopAction(ctx context.Context, client *http.Client, action string) (
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		tail := string(body)
-		if len(tail) > 500 {
-			tail = tail[len(tail)-500:]
-		}
+		tail := lastText(string(body), 500)
 		return nil, &DesktopControlError{
 			Status:  resp.StatusCode,
 			Message: fmt.Sprintf("desktop %s: HTTP %d: %s", action, resp.StatusCode, tail),
@@ -122,7 +119,7 @@ func CreateDesktopControl(socketPaths ...string) DesktopControl {
 	}
 	client := &http.Client{
 		Transport: &http.Transport{
-			DisableKeepAlives: true,
+			IdleConnTimeout: 90 * time.Second,
 			DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
 				var d net.Dialer
 				return d.DialContext(dialCtx, "unix", socketPath)

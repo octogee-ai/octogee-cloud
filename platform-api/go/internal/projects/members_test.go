@@ -47,7 +47,7 @@ func TestPostgresProjectMembership(t *testing.T) {
 	must(db.Workspaces.PutChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice", ProjectSlug: &pid}, map[string]any{"channelId": "general", "kind": "general", "mattermostChannelId": "room"}))
 	team, chat, git, fail := false, false, false, true
 	archived, deleted := 0, 0
-	grant := "read"
+	grant := "write"
 	response := func(status int, data string) *http.Response {
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(data)), Header: http.Header{}}
 	}
@@ -99,8 +99,8 @@ func TestPostgresProjectMembership(t *testing.T) {
 			return response(200, fmt.Sprintf(`{"permission":%q}`, grant)), nil
 		case "PUT /api/v1/repos/alice/demo/collaborators/ws-bob":
 			b, _ := io.ReadAll(r.Body)
-			if !strings.Contains(string(b), `"permission":"read"`) {
-				t.Fatal("expected read grant")
+			if !strings.Contains(string(b), `"permission":"write"`) {
+				t.Fatal("expected write grant")
 			}
 			if fail {
 				return response(502, "{}"), nil
@@ -188,7 +188,7 @@ func TestPostgresProjectMembership(t *testing.T) {
 	grant = ""
 	call("owner", "DELETE", "members/guest", 500, "remove guest")
 	check(1, 1, true, true, true)
-	grant = "read"
+	grant = "write"
 	call("owner", "DELETE", "members/guest", 200, "success")
 	call("owner", "DELETE", "members/guest", 200, "notAMember")
 	check(0, 0, false, false, false)
@@ -203,7 +203,7 @@ func TestPostgresProjectMembership(t *testing.T) {
 	team = true
 	call("guest", "POST", "join", 200, "success")
 	check(1, 1, true, true, true)
-	grant = "write"
+	grant = "admin"
 	call("guest", "POST", "leave", 200, "success")
 	check(0, 0, true, false, true)
 	t.Setenv("PROJECT_HOME_ENABLED", "false")

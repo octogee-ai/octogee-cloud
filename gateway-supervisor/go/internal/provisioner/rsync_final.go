@@ -24,13 +24,33 @@ func (m *MigrationHTTPState) syncFailure(stage string, err error) {
 		return
 	}
 	switch stage {
-	case "prepare", "source-authority", "manifest", "detach", "send", "receive",
+	case "prepare", "prepare-prelaunch-preparing", "prepare-gate-starting", "prepare-hydrate-unavailable", "prepare-not-released",
+		"source-authority", "source-authority-refused", "source-authority-unavailable", "source-authority-busy", "source-authority-changed",
+		"source-inventory-path", "source-inventory-type", "source-inventory-limit", "source-inventory-missing", "source-inventory-unreadable",
+		"manifest", "detach", "send", "receive",
 		"anchor-export", "source-schema", "anchor-snapshot", "copy", "portable-export",
-		"stage", "admission", "publish", "publish-precopy",
+		"stage", "admission", "publish", "publish-precopy", "publish-retained",
+		"precopy-receipt", "precopy-tree", "precopy-claim", "precopy-identity", "precopy-owner", "precopy-baseline",
+		"precopy-roots", "precopy-retained", "precopy-existing", "precopy-copy", "precopy-proof", "precopy-authority", "precopy-install",
 		"publish-agent-claim", "publish-agent-layout", "publish-agent-anchor", "publish-agent-catalog",
+		"publish-agent-retained-first-store", "publish-agent-retained-first-sessions", "publish-agent-retained-digest",
+		"publish-agent-retained-roster", "publish-agent-retained-source-tree", "publish-agent-retained-landing-anchor",
+		"publish-agent-retained-stores", "publish-agent-retained-store-verify", "publish-agent-retained-detached-agent-dir",
+		"publish-agent-retained-detached-sqlite", "publish-agent-retained-detached-dir", "publish-agent-retained-detached-file",
+		"publish-agent-retained-unrecognized-store", "publish-agent-retained-unrecognized-auth",
+		"publish-agent-retained-unrecognized-models", "publish-agent-retained-unrecognized-other",
+		"publish-agent-retained-detached-meta", "publish-agent-retained-held-dir", "publish-agent-retained-held-dir-missing", "publish-agent-retained-held-mismatch",
+		"publish-agent-retained-held-missing",
 		"publish-install", "restore", "projects", "profiles",
 		"apply", "verify", "verify-revision", "verify-roster", "verify-bindings",
-		"verify-accounts", "verify-dormant", "verify-authority", "verify-reload", "commit", "ack":
+		"verify-accounts", "verify-dormant", "verify-authority", "verify-reload", "commit", "ack",
+		"unmount-lock", "unmount-receiving", "unmount-config-lock", "unmount-no-final-candidate",
+		"rollback-publishing", "rollback-incoming-read", "rollback-cancelled-read", "rollback-scope",
+		"rollback-eviction-lock", "rollback-untouched", "rollback-pod-mismatch", "rollback-source-receipt",
+		"rollback-transfer-claim", "rollback-claim-mismatch", "rollback-gate-read", "rollback-gate-terminal",
+		"rollback-gate-roster", "rollback-builder-admission", "rollback-verify", "rollback-move",
+		"rollback-unreserve", "rollback-finalize",
+		"unmount-source-mounted", "unmount-source-holds", "unmount-source-receipt", "unmount-source-current", "unmount-source-evict":
 		m.Log("[native-sync] " + stage + " failed")
 	}
 }
@@ -86,13 +106,10 @@ func (m *MigrationHTTPState) pushShared(ctx context.Context, p transferRequest, 
 	if err := a.Current(ctx); err != nil {
 		return err
 	}
-	// Fleet can transfer ownership only after this final push succeeds. A
-	// staged export, failed detach or interrupted send is not a receipt.
-	if receipt.version > 0 {
-		if m.verifiedExports == nil {
-			m.verifiedExports = make(map[string]sourceExportReceipt)
+	if receipt.Version > 0 {
+		if err := m.setVerifiedExport(p.slug, receipt); err != nil {
+			return err
 		}
-		m.verifiedExports[p.slug] = receipt
 	}
 	return nil
 }
@@ -138,11 +155,16 @@ func (m *MigrationHTTPState) finishShared(ctx context.Context, p transferRequest
 		return err
 	}
 	phase = "admission"
+	if err := m.lockConfig(ctx); err != nil {
+		return err
+	}
+	defer m.unlockConfig()
 	d, err := m.openSharedDelivery(ctx, p.transferScope, m.finalCandidate.ops)
 	if err != nil {
 		return err
 	}
 	if d.builder != nil {
+		d.claim.operatorRebind = s.finalClaim.operatorRebind
 		d.builder.attempt = p.attemptID
 		d.builder.preserve = p.body["preserveSource"] == true
 	}

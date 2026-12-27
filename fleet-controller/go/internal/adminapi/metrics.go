@@ -3,6 +3,7 @@ package adminapi
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -52,17 +53,132 @@ type DisruptionSnapshotSample struct {
 	NowMs              int64
 }
 
-type PlacementAutomationMetricSample struct {
-	Owner               string
-	YieldedAt           *int64
-	Phase               string
-	PendingObservations int
+type MigrationCompletedSample struct {
+	Flow           string
+	Engine         string
+	Outcome        string
+	TotalMs        int64
+	QueueWaitMs    int64
+	ExecutionMs    int64
+	CutoverPauseMs *int64
 }
 
-var placementAutomationPhases = [][2]string{
-	{"fleet-controller", "fleet-controller"},
-	{"client", "handoff-pending"},
-	{"client", "client"},
+type MigrationPhaseSample struct {
+	Flow       string
+	Phase      string
+	DurationMs int64
+}
+
+type histogramBucket struct {
+	counts []int64
+	sumMs  int64
+	count  int64
+}
+
+type promHistogram struct {
+	name       string
+	help       string
+	labelNames []string
+	bounds     []float64
+	series     map[string]*histogramBucket
+}
+
+func newPromHistogram(name, help string, labelNames []string, bounds []float64) promHistogram {
+	return promHistogram{
+		name:       name,
+		help:       help,
+		labelNames: labelNames,
+		bounds:     bounds,
+		series:     map[string]*histogramBucket{},
+	}
+}
+
+func (h *promHistogram) observe(labelValues []string, durationMs int64) {
+	if durationMs < 0 {
+		durationMs = 0
+	}
+	if h.series == nil {
+		h.series = map[string]*histogramBucket{}
+	}
+	key := strings.Join(labelValues, "\x00")
+	bucket := h.series[key]
+	if bucket == nil {
+		bucket = &histogramBucket{counts: make([]int64, len(h.bounds))}
+		h.series[key] = bucket
+	}
+	sec := float64(durationMs) / 1000.0
+	for i, bound := range h.bounds {
+		if sec <= bound {
+			bucket.counts[i]++
+		}
+	}
+	bucket.sumMs += durationMs
+	bucket.count++
+}
+
+func (h *promHistogram) snapshot() promHistogram {
+	copied := promHistogram{
+		name:       h.name,
+		help:       h.help,
+		labelNames: h.labelNames,
+		bounds:     h.bounds,
+		series:     make(map[string]*histogramBucket, len(h.series)),
+	}
+	for k, v := range h.series {
+		counts := make([]int64, len(v.counts))
+		copy(counts, v.counts)
+		copied.series[k] = &histogramBucket{
+			counts: counts,
+			sumMs:  v.sumMs,
+			count:  v.count,
+		}
+	}
+	return copied
+}
+
+func (h *promHistogram) render(b *strings.Builder) {
+	fmt.Fprintf(b, "# HELP %s %s\n", h.name, h.help)
+	fmt.Fprintf(b, "# TYPE %s histogram\n", h.name)
+	keys := make([]string, 0, len(h.series))
+	for k := range h.series {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		parts := strings.Split(k, "\x00")
+		if len(parts) != len(h.labelNames) {
+			continue
+		}
+		var labels strings.Builder
+		for i, name := range h.labelNames {
+			if i > 0 {
+				labels.WriteByte(',')
+			}
+			fmt.Fprintf(&labels, "%s=\"%s\"", name, escapePromLabel(parts[i]))
+		}
+		labelStr := labels.String()
+		entry := h.series[k]
+		for i, bound := range h.bounds {
+			fmt.Fprintf(b, "%s_bucket{%s,le=\"%s\"} %d\n", h.name, labelStr, strconv.FormatFloat(bound, 'f', -1, 64), entry.counts[i])
+		}
+		fmt.Fprintf(b, "%s_bucket{%s,le=\"+Inf\"} %d\n", h.name, labelStr, entry.count)
+		fmt.Fprintf(b, "%s_sum{%s} %.3f\n", h.name, labelStr, float64(entry.sumMs)/1000.0)
+		fmt.Fprintf(b, "%s_count{%s} %d\n", h.name, labelStr, entry.count)
+	}
+}
+
+var (
+	migrationDurationBuckets     = []float64{1, 2, 5, 10, 15, 30, 45, 60, 90, 120, 180, 300, 600, 1200}
+	migrationQueueWaitBuckets    = []float64{0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300}
+	migrationCutoverPauseBuckets = []float64{0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120}
+	migrationPhaseBuckets        = []float64{0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300}
+)
+
+func metricLabelOrUnknown(v string) string {
+	if v == "" {
+		return "unknown"
+	}
+	return v
 }
 
 type MetricsRegistry struct {
@@ -77,15 +193,66 @@ type MetricsRegistry struct {
 	disruptionObservations map[string]int64
 	disruptionLastObserved *int64
 	provisioningMetrics    func() string
-	placementAutomation    *PlacementAutomationMetricSample
 	stalledOperations      []StalledOperationSample
 	disruptionSnapshot     DisruptionSnapshotSample
+	migrationDuration      promHistogram
+	migrationQueueWait     promHistogram
+	migrationExecution     promHistogram
+	migrationCutoverPause  promHistogram
+	migrationPhase         promHistogram
+	migrationAttempts      map[string]int64
+	erasureAgentsInDoubt   int64
 }
 
 func NewMetricsRegistry() *MetricsRegistry {
-	return &MetricsRegistry{
+	m := &MetricsRegistry{
 		configRoll:             map[string]int64{},
 		disruptionObservations: map[string]int64{},
+		migrationAttempts:      map[string]int64{},
+	}
+	m.initMigrationHistograms()
+	return m
+}
+
+func (m *MetricsRegistry) initMigrationHistograms() {
+	m.migrationDuration = newPromHistogram(
+		"glm_migration_duration_seconds",
+		"End-to-end duration of completed user migrations in seconds.",
+		[]string{"flow", "engine", "outcome"},
+		migrationDurationBuckets,
+	)
+	m.migrationQueueWait = newPromHistogram(
+		"glm_migration_queue_wait_seconds",
+		"Queue wait duration before first migration attempt in seconds.",
+		[]string{"flow", "engine"},
+		migrationQueueWaitBuckets,
+	)
+	m.migrationExecution = newPromHistogram(
+		"glm_migration_execution_duration_seconds",
+		"Execution duration from first migration attempt to completion in seconds.",
+		[]string{"flow", "engine", "outcome"},
+		migrationDurationBuckets,
+	)
+	m.migrationCutoverPause = newPromHistogram(
+		"glm_migration_cutover_pause_seconds",
+		"Cutover pause duration from source drain/quiesce to cutover commit in seconds.",
+		[]string{"flow", "engine"},
+		migrationCutoverPauseBuckets,
+	)
+	m.migrationPhase = newPromHistogram(
+		"glm_migration_phase_duration_seconds",
+		"Duration of individual migration execution phases in seconds.",
+		[]string{"flow", "phase"},
+		migrationPhaseBuckets,
+	)
+}
+
+func (m *MetricsRegistry) ensureMigrationInitLocked() {
+	if m.migrationDuration.name == "" {
+		m.initMigrationHistograms()
+	}
+	if m.migrationAttempts == nil {
+		m.migrationAttempts = map[string]int64{}
 	}
 }
 
@@ -102,9 +269,11 @@ func (m *MetricsRegistry) Reset() {
 	m.disruptionObservations = map[string]int64{}
 	m.disruptionLastObserved = nil
 	m.provisioningMetrics = nil
-	m.placementAutomation = nil
 	m.stalledOperations = nil
 	m.disruptionSnapshot = DisruptionSnapshotSample{}
+	m.initMigrationHistograms()
+	m.migrationAttempts = map[string]int64{}
+	m.erasureAgentsInDoubt = 0
 }
 
 func (m *MetricsRegistry) SetProvisioningMetricsSource(fn func() string) {
@@ -139,7 +308,7 @@ func (m *MetricsRegistry) ClearLeaderGauges() {
 	defer m.mu.Unlock()
 	m.lastSuccessMs = nil
 	m.gatewayHealth, m.gatewayFailures, m.vmDiskUsage = nil, nil, nil
-	m.stalledOperations, m.placementAutomation = nil, nil
+	m.stalledOperations = nil
 	m.disruptionLastObserved = nil
 	m.disruptionSnapshot = DisruptionSnapshotSample{}
 }
@@ -248,25 +417,58 @@ func (m *MetricsRegistry) RecordStalledOperations(samples []StalledOperationSamp
 	m.stalledOperations = copied
 }
 
-func (m *MetricsRegistry) RecordPlacementAutomation(sample *PlacementAutomationMetricSample) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if sample == nil {
-		m.placementAutomation = nil
+func (m *MetricsRegistry) RecordMigrationCompleted(sample MigrationCompletedSample) {
+	if m == nil {
 		return
 	}
-	copied := *sample
-	if copied.Phase == "handoff-pending" && copied.PendingObservations == 0 {
-		copied.PendingObservations = 1
-		if m.placementAutomation != nil && m.placementAutomation.Phase == copied.Phase {
-			copied.PendingObservations += m.placementAutomation.PendingObservations
-		}
+	flow := metricLabelOrUnknown(sample.Flow)
+	engine := metricLabelOrUnknown(sample.Engine)
+	outcome := metricLabelOrUnknown(sample.Outcome)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ensureMigrationInitLocked()
+	m.migrationDuration.observe([]string{flow, engine, outcome}, sample.TotalMs)
+	m.migrationQueueWait.observe([]string{flow, engine}, sample.QueueWaitMs)
+	m.migrationExecution.observe([]string{flow, engine, outcome}, sample.ExecutionMs)
+	if sample.CutoverPauseMs != nil {
+		m.migrationCutoverPause.observe([]string{flow, engine}, *sample.CutoverPauseMs)
 	}
-	if sample.YieldedAt != nil {
-		v := *sample.YieldedAt
-		copied.YieldedAt = &v
+}
+
+func (m *MetricsRegistry) RecordMigrationPhase(sample MigrationPhaseSample) {
+	if m == nil {
+		return
 	}
-	m.placementAutomation = &copied
+	flow := metricLabelOrUnknown(sample.Flow)
+	phase := metricLabelOrUnknown(sample.Phase)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ensureMigrationInitLocked()
+	m.migrationPhase.observe([]string{flow, phase}, sample.DurationMs)
+}
+
+func (m *MetricsRegistry) RecordErasureAgentInDoubt() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.erasureAgentsInDoubt++
+}
+
+func (m *MetricsRegistry) RecordMigrationAttempt(flow, engine, result string) {
+	if m == nil {
+		return
+	}
+	key := strings.Join([]string{
+		metricLabelOrUnknown(flow),
+		metricLabelOrUnknown(engine),
+		metricLabelOrUnknown(result),
+	}, "\x00")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ensureMigrationInitLocked()
+	m.migrationAttempts[key]++
 }
 
 func (m *MetricsRegistry) Render() string {
@@ -287,13 +489,19 @@ func (m *MetricsRegistry) Render() string {
 	}
 	disruptionLastObserved := m.disruptionLastObserved
 	snap := m.disruptionSnapshot
-	var automation *PlacementAutomationMetricSample
-	if m.placementAutomation != nil {
-		cp := *m.placementAutomation
-		automation = &cp
+	m.ensureMigrationInitLocked()
+	migrationDuration := m.migrationDuration.snapshot()
+	migrationQueueWait := m.migrationQueueWait.snapshot()
+	migrationExecution := m.migrationExecution.snapshot()
+	migrationCutoverPause := m.migrationCutoverPause.snapshot()
+	migrationPhase := m.migrationPhase.snapshot()
+	migrationAttempts := make(map[string]int64, len(m.migrationAttempts))
+	for k, v := range m.migrationAttempts {
+		migrationAttempts[k] = v
 	}
 	stalled := append([]StalledOperationSample(nil), m.stalledOperations...)
 	provFn := m.provisioningMetrics
+	erasureAgentsInDoubt := m.erasureAgentsInDoubt
 	m.mu.Unlock()
 
 	lastSuccessSec := 0.0
@@ -409,30 +617,7 @@ func (m *MetricsRegistry) Render() string {
 	b.WriteString("# TYPE glm_disruption_pending_gateway_pods gauge\n")
 	fmt.Fprintf(&b, "glm_disruption_pending_gateway_pods %d\n", snap.PendingGatewayPods)
 
-	if automation != nil {
-		b.WriteString("# HELP glm_placement_automation_owner Placement automation owner and handoff phase; 1 marks the current one.\n")
-		b.WriteString("# TYPE glm_placement_automation_owner gauge\n")
-		for _, item := range placementAutomationPhases {
-			val := 0
-			if automation.Owner == item[0] && automation.Phase == item[1] {
-				val = 1
-			}
-			fmt.Fprintf(&b, "glm_placement_automation_owner{owner=\"%s\",phase=\"%s\"} %d\n", item[0], item[1], val)
-		}
-		yieldedSec := 0.0
-		if automation.YieldedAt != nil {
-			yieldedSec = float64(*automation.YieldedAt) / 1000.0
-		}
-		b.WriteString("# HELP glm_placement_automation_yielded_timestamp_seconds Unix time the fleet controller yielded placement automation to the client; 0 when it has not.\n")
-		b.WriteString("# TYPE glm_placement_automation_yielded_timestamp_seconds gauge\n")
-		fmt.Fprintf(&b, "glm_placement_automation_yielded_timestamp_seconds %.3f\n", yieldedSec)
-
-		b.WriteString("# HELP glm_placement_automation_handoff_pending_observations Consecutive observations of a handoff to the client still awaiting the fleet controller's yield.\n")
-		b.WriteString("# TYPE glm_placement_automation_handoff_pending_observations gauge\n")
-		fmt.Fprintf(&b, "glm_placement_automation_handoff_pending_observations %d\n", automation.PendingObservations)
-	}
-
-	b.WriteString("# HELP glm_operation_stalled Fleet operation that has stopped making progress; state is parked once it stops retrying until an operator resumes it.\n")
+	b.WriteString("# HELP glm_operation_stalled Fleet operation that has stopped making progress; state is parked once it stops retrying until an operator resumes it, and account-inactive when its account must be active first.\n")
 	b.WriteString("# TYPE glm_operation_stalled gauge\n")
 	for _, s := range stalled {
 		fmt.Fprintf(&b, "glm_operation_stalled{operation_id=\"%s\",kind=\"%s\",reason=\"%s\",state=\"%s\"} 1\n",
@@ -444,6 +629,32 @@ func (m *MetricsRegistry) Render() string {
 	for _, s := range stalled {
 		fmt.Fprintf(&b, "glm_operation_stalled_queued_operations{operation_id=\"%s\"} %d\n", escapePromLabel(s.OperationID), s.QueuedOperations)
 	}
+
+	migrationDuration.render(&b)
+	migrationQueueWait.render(&b)
+	migrationExecution.render(&b)
+	migrationCutoverPause.render(&b)
+	migrationPhase.render(&b)
+
+	b.WriteString("# HELP glm_migration_attempts_total User migration execution attempts by flow, engine, and result.\n")
+	b.WriteString("# TYPE glm_migration_attempts_total counter\n")
+	attemptKeys := make([]string, 0, len(migrationAttempts))
+	for k := range migrationAttempts {
+		attemptKeys = append(attemptKeys, k)
+	}
+	sort.Strings(attemptKeys)
+	for _, k := range attemptKeys {
+		parts := strings.Split(k, "\x00")
+		if len(parts) != 3 {
+			continue
+		}
+		fmt.Fprintf(&b, "glm_migration_attempts_total{flow=\"%s\",engine=\"%s\",result=\"%s\"} %d\n",
+			escapePromLabel(parts[0]), escapePromLabel(parts[1]), escapePromLabel(parts[2]), migrationAttempts[k])
+	}
+
+	b.WriteString("# HELP glm_erasure_agents_in_doubt_total Chat accounts that a finished erasure left because they are not proven to belong to the erased account.\n")
+	b.WriteString("# TYPE glm_erasure_agents_in_doubt_total counter\n")
+	fmt.Fprintf(&b, "glm_erasure_agents_in_doubt_total %d\n", erasureAgentsInDoubt)
 
 	if provFn != nil {
 		b.WriteString(provFn())

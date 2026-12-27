@@ -2,7 +2,19 @@
 set -euo pipefail
 
 runtime_root="${OPENCLAW_RUNTIME_DEPS_ROOT:-/opt/openclaw-runtime-deps/npm}"
-bundled_root="${OPENCLAW_BUNDLED_PLUGIN_ROOT:-$(npm root -g)/openclaw/dist/extensions}"
+aot_root="${OPENCLAW_AOT_ROOT:-/opt/openclaw-aot}"
+if [ -n "${OPENCLAW_BUNDLED_PLUGIN_ROOT:-}" ]; then
+  bundled_root="$OPENCLAW_BUNDLED_PLUGIN_ROOT"
+else
+  node_bundled_root="$(npm root -g)/openclaw/dist/extensions"
+  if [ -d "$node_bundled_root" ]; then
+    bundled_root="$node_bundled_root"
+  elif [ -d "$aot_root/runtime/dist/extensions" ]; then
+    bundled_root="$aot_root/runtime/dist/extensions"
+  else
+    bundled_root="$node_bundled_root"
+  fi
+fi
 required_csv="${1:-mattermost,parallel-plugin,codex}"
 
 if [ ! -d "$runtime_root" ]; then

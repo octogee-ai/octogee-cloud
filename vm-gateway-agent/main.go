@@ -35,12 +35,46 @@ func (osAgentFs) ReadFile(path string) (*string, error) {
 	return &s, nil
 }
 
+func (osAgentFs) ReadDir(path string) ([]string, error) {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Name()
+	}
+	return names, nil
+}
+
+func (osAgentFs) Lstat(path string) (os.FileInfo, error) {
+	return os.Lstat(path)
+}
+
+func (osAgentFs) Remove(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (osAgentFs) RemoveAll(path string) error {
+	return os.RemoveAll(path)
+}
+
 func (osAgentFs) Chown(path string, uid, gid int) error {
 	return os.Chown(path, uid, gid)
 }
 
 func (osAgentFs) Chmod(path string, mode os.FileMode) error {
 	return os.Chmod(path, mode)
+}
+
+func (osAgentFs) Rename(oldPath, newPath string) error {
+	return os.Rename(oldPath, newPath)
 }
 
 func (osAgentFs) DiskUsage(path string) (GatewayVmDiskSample, error) {
@@ -91,16 +125,21 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
+	httpTransport := http.DefaultTransport.(*http.Transport).Clone()
+	httpTransport.MaxIdleConnsPerHost = 32
+	httpTransport.IdleConnTimeout = 90 * time.Second
+
 	deps := &VmAgentDeps{
-		GatewayID: requireEnv("GATEWAY_ID"),
-		APIUrl:    strings.TrimRight(requireEnv("OCTOGEE_API_URL"), "/"),
-		StateRoot: stateRoot,
-		Engine:    CreateDockerEngine(dockerSocket),
+		CheckOpenShell: checkLocalOpenShell,
+		GatewayID:      requireEnv("GATEWAY_ID"),
+		APIUrl:         strings.TrimRight(requireEnv("OCTOGEE_API_URL"), "/"),
+		StateRoot:      stateRoot,
+		Engine:         CreateDockerEngine(dockerSocket),
 		HoldOpenClaw: func(holdCtx context.Context, openclawDir string) error {
 			return HoldNormalOpenClaw(holdCtx, openclawDir)
 		},
 		Metadata:            CreateMetadataClient(),
-		HTTPClient:          &http.Client{},
+		HTTPClient:          &http.Client{Transport: httpTransport},
 		RegistryCredentials: creds,
 		Fs:                  osAgentFs{},
 		Home: HomeBundle{

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"golang.org/x/sync/errgroup"
 )
 
 var (
@@ -153,6 +154,9 @@ func (s *BlobVmHomeStore) Commit(ctx context.Context, checkpointPath, currentPat
 			return VmHomeCheckpoint{}, err
 		}
 		if existing != nil {
+			if existing.Revision == "" {
+				return VmHomeCheckpoint{}, &VmHomeCheckpointError{Code: "current_pointer_corrupt", Message: "vm-home pointer " + currentPath + " has no generation"}
+			}
 			cur, err := parseCurrentPointer(existing.Bytes, currentPath)
 			if err != nil {
 				return VmHomeCheckpoint{}, err
@@ -200,10 +204,18 @@ func (s *BlobVmHomeStore) Prune(ctx context.Context, checkpointsPrefix, currentN
 	if err != nil {
 		return 0, err
 	}
+	if len(candidates) == 0 {
+		return 0, nil
+	}
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.SetLimit(8)
 	for _, p := range candidates {
-		if err := s.Blobs.Delete(ctx, p, ""); err != nil {
-			return 0, err
-		}
+		eg.Go(func() error {
+			return s.Blobs.Delete(egCtx, p, "")
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return 0, err
 	}
 	return len(candidates), nil
 }

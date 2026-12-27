@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"net"
-	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 func validPrelaunch(r platformstate.GatewayRoot, pod surge.SurgePod, health *surge.SurgePodHealth, migration string) bool {
@@ -17,9 +17,7 @@ func validPrelaunch(r platformstate.GatewayRoot, pod surge.SurgePod, health *sur
 	if health == nil || r.GatewayClass != "isolated" || r.DesiredStatus != "running" || r.RuntimeRestartFence != nil || r.RetirementClaim != nil || a == nil || a.Kind != "disposable-builder" || a.ClaimedByUID == "" || a.ClaimedByUID != value(r.OwnerUID) || a.Generation < 1 || health.HeldGeneration != a.Generation || health.Status != "booting" || !health.AttemptFencing || health.TerminalTarget != nil || health.HeldMigrationID != "" && health.HeldMigrationID != migration {
 		return false
 	}
-	tag, _, _ := strings.Cut(pod.Image, "@")
-	tag = tag[strings.LastIndex(tag, ":")+1:]
-	if tag == "" || (tag != health.Version && !strings.HasSuffix(pod.Image, ":"+health.Version)) {
+	if !reportedVersionMatchesImage(health.Version, pod.Image) {
 		return false
 	}
 	if migration == "" {
@@ -38,7 +36,7 @@ func validPrelaunch(r platformstate.GatewayRoot, pod surge.SurgePod, health *sur
 
 func heldGuest(r platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, rel *platformstate.GatewayRelease, bundle map[string]any, now int64, migration string) bool {
 	rendered := number(bundle["renderedAt"])
-	return rendered > 0 && rel != nil && rt != nil && number(rt.VMImages["observedAt"]) >= rendered && number(rt.Heartbeat["lastHeartbeatAt"]) >= rendered && adminapi.PrelaunchGuest(r, rt, rel.Payload, now, migration)
+	return rendered > 0 && rel != nil && rt != nil && number(rt.VMImages["observedAt"]) >= rendered && number(rt.Heartbeat["lastHeartbeatAt"]) >= rendered && vmhealth.OpenShellConverged(rt, bundle, now) && adminapi.PrelaunchGuest(r, rt, rel.Payload, now, migration)
 }
 
 // An isolated gateway cannot become ready until its owner has been transferred.
@@ -48,7 +46,7 @@ func (d *deploymentReconciler) admitHeldPod(ctx context.Context, r platformstate
 		return nil
 	}
 	if r.LiveRelease != nil {
-		if *r.LiveRelease != r.DesiredRelease || opts.EphemeralHomeGiB != nil || opts.HobbyCheckpoint != nil {
+		if *r.LiveRelease != r.DesiredRelease || opts.EphemeralHomeGiB != nil {
 			return nil
 		}
 		return d.resumeOwnedPod(ctx, r, rel, opts)
