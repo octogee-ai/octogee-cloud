@@ -167,8 +167,8 @@ func validateTriggerForLivePod(trigger map[string]any, gatewayID string, sleepEp
 		if !okTrig || !okPod {
 			return fmt.Errorf("legacy trigger has unparseable creation timestamps (pod=%q trigger=%q)", podTSRaw, trigTSRaw)
 		}
-		if podTS.After(trigTS) {
-			return fmt.Errorf("live pod %s created at %s after legacy trigger created at %s", livePod.Name, podTSRaw, trigTSRaw)
+		if !podTS.Before(trigTS) {
+			return fmt.Errorf("live pod %s created at %s does not strictly precede legacy trigger created at %s", livePod.Name, podTSRaw, trigTSRaw)
 		}
 	}
 	return nil
@@ -182,18 +182,13 @@ func validateTriggerForStoppedTarget(trigger map[string]any, gatewayID string, s
 	if wantPodName != "" && targetPod != wantPodName {
 		return fmt.Errorf("trigger targetPod %q does not match expected pod %q", targetPod, wantPodName)
 	}
-	recordedUID := triggerSourcePodUID(trigger)
 	if wantPodUID != "" {
-		if recordedUID != "" {
-			if recordedUID != wantPodUID {
-				return fmt.Errorf("trigger source pod UID %q does not match expected pod UID %q", recordedUID, wantPodUID)
-			}
-			return nil
+		recordedUID := triggerSourcePodUID(trigger)
+		if recordedUID == "" {
+			return fmt.Errorf("trigger missing source pod UID annotation required to verify expected pod UID %q", wantPodUID)
 		}
-		// Legacy unannotated trigger on 0-pod recovery: allow only when
-		// wantPodName matched targetPod above.
-		if wantPodName == "" {
-			return fmt.Errorf("legacy trigger missing source pod UID and caller provided no target pod name")
+		if recordedUID != wantPodUID {
+			return fmt.Errorf("trigger source pod UID %q does not match expected pod UID %q", recordedUID, wantPodUID)
 		}
 	}
 	return nil
@@ -212,7 +207,6 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 	var snapName, snapNode string
 	var sizeBytes int64
 	var sourcePod GatewayPodInfo
-	createdTrigger := false
 	alreadyStopped := false
 
 	// Before requiring a live pod, check if a PodSnapshotManualTrigger for
@@ -254,6 +248,7 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 							if valErr := validateTriggerForLivePod(existingTrigger, target.GatewayID, target.SleepEpoch, livePod); valErr != nil {
 								return SnapshotRef{}, fmt.Errorf("existing snapshot trigger %s/%s does not match live pod %s (%s): %w", ns, triggerName, livePod.Name, livePod.UID, valErr)
 							}
+							sourcePod = livePod
 							snapName = existingSnap
 							snapNode, sizeBytes = extractPodSnapshotMeta(snap)
 							nodeHint = livePod.NodeName
@@ -318,8 +313,6 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 			if valErr := validateTriggerForLivePod(existing, target.GatewayID, target.SleepEpoch, pod); valErr != nil {
 				return SnapshotRef{}, fmt.Errorf("existing PodSnapshotManualTrigger %s/%s does not match live pod %s (%s): %w", ns, triggerName, pod.Name, pod.UID, valErr)
 			}
-		} else {
-			createdTrigger = true
 		}
 
 		snapName, snapNode, sizeBytes, err = d.waitForPodSnapshotReady(ctx, ns, target.GatewayID, target.SleepEpoch, pod, triggerName)
@@ -345,27 +338,41 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 		return ref, nil
 	}
 
-	cleanupOrphanIfUnconsumed := func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		workload, inspErr := InspectGatewayWorkload(cleanCtx, d.client, ns, target.GatewayID, d.edgePort)
-		if inspErr != nil || workload.AmbiguousRollout || !workload.DeploymentExists || workload.Replicas == 0 || workload.ActivePods == 0 {
-			return
-		}
-		if _, podErr := resolveActiveGatewayPod(cleanCtx, d.client, ns, target.GatewayID, sourcePod.Name, sourcePod.UID); podErr != nil {
-			return
-		}
-		_ = d.DeleteSnapshot(cleanCtx, target, ref)
+	// Re-inspect the live workload right before scale-to-0 so a pod swap or
+	// Deployment replacement during snapshot readiness never terminates a newer
+	// pod with an older snapshot, and bind the scale-down PATCH to the observed
+	// Deployment UID and resourceVersion.
+	preScale, inspErr := InspectGatewayWorkload(ctx, d.client, ns, target.GatewayID, d.edgePort)
+	if inspErr != nil {
+		return SnapshotRef{}, fmt.Errorf("inspect workload before scaling deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), inspErr)
+	}
+	if preScale.DeploymentExists && preScale.Replicas == 0 && preScale.ActivePods == 0 {
+		return ref, nil
+	}
+	if !preScale.DeploymentExists {
+		return SnapshotRef{}, fmt.Errorf("deployment %s/%s not found before scale-to-0", ns, gatewayDeploymentName(target.GatewayID))
+	}
+	if preScale.AmbiguousRollout {
+		return SnapshotRef{}, fmt.Errorf("cannot scale deployment %s/%s to 0 while workload rollout is ambiguous", ns, gatewayDeploymentName(target.GatewayID))
+	}
+	if preScale.ActivePods != 1 || preScale.ActivePod == nil {
+		return SnapshotRef{}, fmt.Errorf("cannot scale deployment %s/%s to 0: expected sole active pod %s (%s), observed %d active pods", ns, gatewayDeploymentName(target.GatewayID), sourcePod.Name, sourcePod.UID, preScale.ActivePods)
+	}
+	if preScale.ActivePod.Terminating {
+		return SnapshotRef{}, fmt.Errorf("cannot scale deployment %s/%s to 0: captured pod %s (%s) is terminating", ns, gatewayDeploymentName(target.GatewayID), sourcePod.Name, sourcePod.UID)
+	}
+	if preScale.ActivePod.Name != sourcePod.Name || preScale.ActivePod.UID != sourcePod.UID {
+		return SnapshotRef{}, fmt.Errorf("cannot scale deployment %s/%s to 0: live pod %s (%s) replaced captured pod %s (%s)", ns, gatewayDeploymentName(target.GatewayID), preScale.ActivePod.Name, preScale.ActivePod.UID, sourcePod.Name, sourcePod.UID)
+	}
+	if preScale.DeploymentUID == "" || preScale.DeploymentResourceVersion == "" {
+		return SnapshotRef{}, fmt.Errorf("cannot scale deployment %s/%s to 0: missing Deployment UID or resourceVersion precondition", ns, gatewayDeploymentName(target.GatewayID))
 	}
 
-	if err := scaleGatewayDeployment(ctx, d.client, ns, target.GatewayID, 0, nil); err != nil {
-		// Only delete a snapshot newly created by THIS Freeze attempt on a
-		// deterministic API-server rejection (400/403/422) AND only after
-		// verifying the Deployment is still scaled up with the same source pod
-		// so an overlapping retry that already scaled down never loses its snapshot.
-		if createdTrigger && IsDeterministicKubeRejection(err) {
-			cleanupOrphanIfUnconsumed()
-		}
+	if err := scaleGatewayDeploymentWithPrecondition(ctx, d.client, ns, target.GatewayID, 0, preScale.DeploymentUID, preScale.DeploymentResourceVersion, nil); err != nil {
+		// Preserve the Ready PodSnapshot on scale failure: PodSnapshotManualTrigger
+		// is keyed by (gatewayID, sleepEpoch) and can be adopted concurrently by an
+		// overlapping retry or recovery attempt, so deleting it here risks destroying
+		// a snapshot another attempt already scaled down for.
 		return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)
 	}
 	// Once Deployment scale-to-zero has committed, preserve the ready snapshot
