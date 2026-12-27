@@ -1107,6 +1107,10 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 				report["internalUrl"] = fleetURL(runtime, ns, "18789")
 				if isolated[id] {
 					recordWakeCoach(report, runtime, rec, nowFn().UnixMilli())
+					if runtime.Lifecycle == "provisioning" && runtime.VMInstance["firstOperatorHome"] != nil {
+						// Preserve negative evidence too. Heartbeats are deep merged.
+						report["emptyPrelaunchRoster"] = rec.EmptyRoster && rec.ConfiguredUser != nil && rec.StartedAt != nil
+					}
 				}
 			}
 			rt := records[id]
