@@ -141,6 +141,15 @@ func TestVerifyReportInvocation(t *testing.T) {
 		t.Fatal("read-only comparison request rejected", err)
 	}
 	witnessed := service.WitnessedReport{Report: usage.Report{Query: r.Query, BuilderMS: 1010, SessionMS: 1010, RunningMS: 1010, AllocatedMS: 2000, Sessions: []usage.Session{{SessionID: "id", ActiveMS: 1010}}}}
+	// A JSON round trip through float64 would silently erase this change.
+	fractional := strings.Replace(body, `"builderMs":1010`, `"builderMs":1010.00000000000001`, 1)
+	altered, err := invocation(strings.NewReader(fractional), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := compareReport(altered.Report, witnessed); err == nil {
+		t.Fatal("fractional change rounded away")
+	}
 	saved := string(r.Report)
 	result, err := compareReport(r.Report, witnessed)
 	if err != nil {

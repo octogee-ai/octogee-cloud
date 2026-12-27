@@ -76,6 +76,8 @@ func TestWitnessReport(t *testing.T) {
 		t.Fatal("unindexed correction accepted", err)
 	}
 	s.mustExec(t, ctx, `UPDATE openshell_test.usage_days SET witness_index='' WHERE revision=2`)
+	_, err = a.WitnessReport(ctx, q, proofs)
+	requireOK(t, err)
 	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_withdrawals(tenant,builder,day_ms,fingerprint) VALUES('owner','builder',0,decode($1,'hex'))`, r.WitnessDigest)
 	if _, err := a.WitnessReport(ctx, q, proofs); !errors.Is(err, pool.ErrConflict) {
 		t.Fatal("withdrawal ignored", err)

@@ -36,14 +36,25 @@ Use the manual `verify` operation after the trusted runtime drains and the bound
 2. Save the independent signed clock proof array in `proofs.json`. Pin its public key separately. Run the comparison with the strict query and saved evidence.
 
    ```sh
-   jq -n --slurpfile query query.json --slurpfile report report.json --slurpfile proofs proofs.json '
-     if ([$query,$report,$proofs] | all(length == 1))
-     then $query[0] + {op:"verify",report:$report[0],proofs:$proofs[0]}
-     else error("expected one JSON value per file") end
+   python3 -I -c '
+   import json, sys
+   def read(name, kind):
+       with open(name, "rb") as f:
+           data = f.read(4194305)
+       if len(data) > 4194304:
+           raise ValueError(name)
+       raw = data.decode("utf-8").strip(" \t\r\n")
+       if not isinstance(json.loads(raw), kind):
+           raise ValueError(name)
+       return raw
+   query = read("query.json", dict)
+   report = read("report.json", dict)
+   proofs = read("proofs.json", list)
+   sys.stdout.write(query[:-1] + ",\"op\":\"verify\",\"report\":" + report + ",\"proofs\":" + proofs + "}")
    ' | "$PRIVATE_DIR/openshell-accounting"
    ```
 
-   Check original inputs for duplicate fields before using a JSON processor that may discard them. Retain the original records for independent review.
+   Preserve each original JSON value. The Python 3 command checks the file boundaries without reserializing numbers or discarding duplicate keys. The strict Go decoder rejects duplicates and invalid syntax. Retain the original records for independent review.
 3. Require exit zero. The response includes the exact report, its read snapshot time, visible witness digest, `provisional: true` and `builderSeconds` as a decimal string with three fractional digits. Overlapping sessions count once in Builder time. Never sum session durations to obtain that value.
 
 The comparison uses one read-only repeatable-read snapshot and the live replay limit. It rejects future windows, expired history, unresolved historical corrections, withdrawn proofs, incomplete clocks, journal gaps, pending attempts and mismatches including session IDs and durations. It requires positive Builder time and running time at least as large as session time. Use the [empty-workspace procedure](openshell-evidence.md) for idle runs.
