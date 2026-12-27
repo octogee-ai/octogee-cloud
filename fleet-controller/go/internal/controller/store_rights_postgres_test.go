@@ -186,6 +186,51 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 		login.User, login.Password = s.login(), password
 		return s, connect(login)
 	}
+	// The last authority check runs after the initial session cleanup but
+	// before NOLOGIN becomes visible. Model a normal pool reconnect then.
+	late, early := openSlot("")
+	late.admin = dsn
+	cfg := config.Copy()
+	cfg.User, cfg.Password = late.login(), "synthetic-test-only"
+	var reconnect *pgx.Conn
+	calls := 0
+	check(late.retire(ctx, func() error {
+		calls++
+		if calls == 2 {
+			if early.Ping(ctx) == nil {
+				return errors.New("first session still active at commit check")
+			}
+			var err error
+			reconnect, err = pgx.ConnectConfig(ctx, cfg)
+			if err == nil {
+				t.Cleanup(func() { _ = reconnect.Close(context.Background()) })
+			}
+			return err
+		}
+		return nil
+	}))
+	var connected bool
+	check(watch.QueryRow(ctx, "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename=$1)", late.login()).Scan(&connected))
+	if reconnect == nil || connected || reconnect.Ping(ctx) == nil {
+		t.Fatal("retirement returned with a late session")
+	}
+
+	// A lost claim or a reissue between commits must stop the second pass.
+	var lateOID uint32
+	check(db.QueryRow(ctx, "SELECT oid FROM pg_roles WHERE rolname=$1", late.login()).Scan(&lateOID))
+	stale := errors.New("stale retirement")
+	if err := late.finishRetirement(ctx, db, lateOID, func() error { return stale }); !errors.Is(err, stale) {
+		t.Fatalf("lost authority: %v", err)
+	}
+	check(pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return late.issue(ctx, tx, cfg.Password, current) }))
+	fresh := connect(cfg)
+	if err := late.finishRetirement(ctx, db, lateOID, current); err == nil {
+		t.Fatal("accepted reissued login")
+	}
+	check(fresh.Ping(ctx))
+	check(late.retire(ctx, current))
+	check(late.retire(ctx, current))
+
 	uid := "sibling-" + fixtureSuffix()
 	t.Cleanup(func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)

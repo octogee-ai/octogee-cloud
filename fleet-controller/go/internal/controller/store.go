@@ -406,54 +406,11 @@ func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error)
 		return err
 	}
 	if err == nil {
-		const from = " FROM pg_stat_activity WHERE usesysid=$1 AND pid<>pg_backend_pid()"
-		sessions := func() (bool, error) {
-			if err := exec("SELECT pg_stat_clear_snapshot()"); err != nil {
-				return false, err
-			}
-			var active bool
-			err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1"+from+")", oid).Scan(&active)
-			return active, err
-		}
-		active, err := sessions()
-		if err != nil {
-			return err
-		}
-		if active {
-			if err := exec("GRANT " + login + " TO CURRENT_USER WITH SET TRUE"); err != nil {
-				return err
-			}
-			if err := exec("SET LOCAL ROLE " + login); err != nil {
-				return err
-			}
-			if err := exec("SELECT pg_terminate_backend(pid)"+from, oid); err != nil {
-				return err
-			}
-			if err := exec("RESET ROLE"); err != nil {
-				return err
-			}
-			if err := exec("REVOKE " + login + " FROM CURRENT_USER"); err != nil {
-				return err
-			}
-		}
 		if err := exec("ALTER ROLE " + login + " NOLOGIN"); err != nil {
 			return err
 		}
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			active, err := sessions()
-			if err != nil {
-				return err
-			}
-			if !active {
-				break
-			}
-			if time.Now().After(deadline) {
-				return errors.New("gateway sessions still active")
-			}
-			if err := exec("SELECT pg_sleep(0.1)"); err != nil {
-				return err
-			}
+		if err := s.drainSessions(ctx, tx, oid); err != nil {
+			return err
 		}
 		if s.uid != "" {
 			// The owner survives the home. Only this retired gateway's login
@@ -496,6 +453,61 @@ func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error)
 	return check()
 }
 
+func (s gatewayStore) drainSessions(ctx context.Context, tx pgx.Tx, oid uint32) error {
+	exec := func(sql string, args ...any) error { _, err := tx.Exec(ctx, sql, args...); return err }
+	login := pgx.Identifier{s.login()}.Sanitize()
+	const from = " FROM pg_stat_activity WHERE usesysid=$1 AND pid<>pg_backend_pid()"
+	sessions := func() (bool, error) {
+		if err := exec("SELECT pg_stat_clear_snapshot()"); err != nil {
+			return false, err
+		}
+		var active bool
+		err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1"+from+")", oid).Scan(&active)
+		return active, err
+	}
+	active, err := sessions()
+	if err != nil {
+		return err
+	}
+	if active {
+		// Undo the temporary grant exactly, including any preexisting options.
+		// Termination itself is independent of the savepoint.
+		temp, err := tx.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := temp.Exec(ctx, "GRANT "+login+" TO CURRENT_USER WITH SET TRUE"); err != nil {
+			return err
+		}
+		if _, err := temp.Exec(ctx, "SET LOCAL ROLE "+login); err != nil {
+			return err
+		}
+		if _, err := temp.Exec(ctx, "SELECT pg_terminate_backend(pid)"+from, oid); err != nil {
+			return err
+		}
+		if err := temp.Rollback(ctx); err != nil {
+			return err
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		active, err := sessions()
+		if err != nil {
+			return err
+		}
+		if !active {
+			break
+		}
+		if time.Now().After(deadline) {
+			return errors.New("gateway sessions still active")
+		}
+		if err := exec("SELECT pg_sleep(0.1)"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s gatewayStore) retire(ctx context.Context, check func() error) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -504,5 +516,43 @@ func (s gatewayStore) retire(ctx context.Context, check func() error) error {
 		return errors.New("store retirement connection failed")
 	}
 	defer conn.Close(ctx)
-	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return s.revoke(ctx, tx, check) })
+	var oid uint32
+	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		if err := s.revoke(ctx, tx, check); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, "SELECT coalesce(to_regrole($1)::oid,0::oid)", s.login()).Scan(&oid)
+	})
+	if err != nil || oid == 0 {
+		return err
+	}
+	// NOLOGIN becomes visible at commit. A reconnect during the final claim
+	// check can therefore outlive the first drain. Serialize with issuance
+	// again and never touch a replacement or re-enabled login.
+	return s.finishRetirement(ctx, conn, oid, check)
+}
+
+func (s gatewayStore) finishRetirement(ctx context.Context, conn *pgx.Conn, oid uint32, check func() error) error {
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SET LOCAL search_path = pg_catalog"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+s.id); err != nil {
+			return err
+		}
+		var disabled bool
+		if err := tx.QueryRow(ctx, "SELECT NOT rolcanlogin FROM pg_roles WHERE oid=$1 AND rolname=$2", oid, s.login()).Scan(&disabled); err != nil {
+			return err
+		}
+		if !disabled {
+			return errors.New("gateway login was reissued during retirement")
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		if err := s.drainSessions(ctx, tx, oid); err != nil {
+			return err
+		}
+		return check()
+	})
 }
