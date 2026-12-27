@@ -529,8 +529,27 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	}
 	from, to := initial.Request.From, initial.Request.To
 	building := initial.Request.BuilderLease != ""
+	// An absent pod cannot help a cancellation. Only skip wake for a
+	// rollback with positive proof. The pair check repeats that proof
+	// before each effect, including the source-only schedule restore.
+	writer, uncommittedDiskless := initial.DisklessTarget()
+	targetGone := false
+	if building && migration.RollingBack(op) && initial.TargetPodBacked {
+		if uncommittedDiskless {
+			e := d.provePriorDestinationPodGone(ctx, writer)
+			if e != nil && !errors.Is(e, errOldDestinationPodPresent) {
+				return e
+			}
+			targetGone = e == nil
+		} else {
+			targetGone, err = d.podsHoldNothing(ctx, to)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	var wakeErr error
-	if building {
+	if building && !targetGone {
 		// Demand survives a missing or replaced Shared pod. Defer returning the
 		// wait until the original source has had a chance to resume ingress.
 		wakeErr = d.requestVMWakeForMigration(ctx, initial, initial.Target, excluded)
@@ -562,11 +581,14 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		return err
 	}
 	var dst surge.SurgePod
-	if building {
+	if building && !targetGone {
 		if err := migration.RecoverDrainedBuilder(ctx, w, initial, src, func(ctx context.Context, _ migration.MoveState) error {
 			_, err := d.freshPods(ctx, from, []surge.SurgePod{src})
 			return err
 		}); err != nil {
+			if errors.Is(err, migration.ErrWakePending) {
+				return dependencyWaitError{err: err}
+			}
 			return err
 		}
 		if wakeErr != nil {
@@ -576,12 +598,10 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			return err
 		}
 		dst, err = d.isolatedEndpoint(ctx, initial.Target, true, initial.Request.MigrationID)
-	} else {
+	} else if !targetGone {
 		dst, err = d.movePod(ctx, to)
 	}
-	targetGone := false
-	writer, uncommittedDiskless := initial.DisklessTarget()
-	if uncommittedDiskless && (excluded || err != nil || dst.UID != writer.UID) {
+	if !targetGone && uncommittedDiskless && (excluded || err != nil || dst.UID != writer.UID) {
 		// Its home was on that pod only. A replacement holds nothing and cannot
 		// claim the home, so the move returns to the source without it.
 		switch e := d.provePriorDestinationPodGone(ctx, writer); {

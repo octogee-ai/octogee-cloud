@@ -345,7 +345,7 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 					rt.VMHome["idleSleep"] = map[string]any{"epoch": 10}
 					check(m.db.FleetRegistry.Patch(ctx, m.to, map[string]any{"vmHome": rt.VMHome}, nil))
 					err := m.d.sharedMove(ctx, m.load())
-					if !errors.Is(err, migration.ErrWakePending) || m.sends["resume"] != 0 || m.sends["restore"] != 0 {
+					if !errors.Is(err, migration.ErrWakePending) || !isDependencyWait(err) || m.sends["resume"] != 0 || m.sends["restore"] != 0 {
 						t.Errorf("recovery overtook %s: %v %v", tc.phase, err, m.sends)
 					}
 					if tc.action == "quiesce" {
@@ -470,6 +470,33 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("cancel a sleeping target without a schedulable pod", func(t *testing.T) {
+		db := setup(t)
+		m := wire(activation(t, db, "flush-source"), evicted("gw-ack-1")...)
+		m.loop(t, 6*time.Hour, false, func(op platformstate.OperationRecord) bool {
+			return op.StallPark != nil && op.StallPark["resumedAt"] == nil
+		})
+		m.cancelWith(t, m.observe, http.StatusAccepted)
+		_, err := db.SleepState.EnsureAwake(ctx, m.to, "gke-pod-snapshot", "", 1)
+		check(err)
+		epoch, err := db.SleepState.BeginSleepPrep(ctx, m.to, "fleet", 10, 100)
+		check(err)
+		check(db.SleepState.CommitSleeping(ctx, m.to, epoch, "snap", "hash", 1, nil, nil, 20))
+		wakes := 0
+		m.d.wakeGateway = func(context.Context, string, string) error {
+			wakes++
+			return errors.New("unschedulable")
+		}
+		m.loop(t, time.Hour, true, nil)
+		if wakes != 0 {
+			t.Errorf("tried to wake an absent target %d times", wakes)
+		}
+		m.assertRolledBack(t, cancelledRolledBack)
+		if m.sends["resume@10.0.0.1"] != 1 || m.sends["restore@10.0.0.1"] != 1 {
+			t.Fatal("failed to restore Shared", m.sends)
+		}
+	})
 
 	t.Run("a quiesced activation whose target pod was evicted and cannot be scheduled is stuck, then a cancel rolls it back without the target", func(t *testing.T) {
 		db := setup(t)
