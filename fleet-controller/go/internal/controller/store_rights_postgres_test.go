@@ -199,6 +199,19 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
  WHERE l.rolname=$1 AND o.rolname=$2`, target.login(), target.binding().Owner).Scan(&options))
 		return options
 	}
+	// The gateway is also a granted role. Preserve all grantees and their
+	// options, independently of the login's own membership in its owner role.
+	grantees := func() string {
+		t.Helper()
+		var rows string
+		check(db.QueryRow(ctx, `SELECT coalesce(string_agg(concat_ws(':',m.member,m.grantor,m.admin_option,m.inherit_option,m.set_option),',' ORDER BY m.member,m.grantor),'')
+ FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.roleid WHERE r.rolname=$1`, target.login()).Scan(&rows))
+		return rows
+	}
+	before := grantees()
+	if before == "" {
+		t.Fatal("fixture must grant the gateway role to the issuing role")
+	}
 	original := grant()
 	lost := errors.New("claim retired")
 	// A claim loss after NOLOGIN rolls back database rights. Session
@@ -273,6 +286,15 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 	})
 	if !errors.Is(err, lost) {
 		t.Fatalf("stale commit: %v", err)
+	}
+	retire := func(slot gatewayStore) {
+		t.Helper()
+		check(pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return slot.revoke(ctx, tx, current) }))
+	}
+	retire(target)
+	retire(gatewayStore{id: "absent-" + fixtureSuffix(), scope: config.Database, owner: "shared"})
+	if grantees() != before {
+		t.Fatal("retirement changed gateway role grantees or grant options")
 	}
 	var intact bool
 	check(db.QueryRow(ctx, `SELECT NOT l.rolcanlogin AND n.nspowner=o.oid
