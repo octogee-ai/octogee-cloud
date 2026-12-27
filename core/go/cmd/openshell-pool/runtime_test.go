@@ -76,7 +76,7 @@ func TestTrustedRuntimeConfig(t *testing.T) {
 // Exercise a controller handoff on an isolated database. The only evidence
 // of an ambiguous dispatch may be the claim made before invoking the work.
 func TestAuditClaimSurvivesControllerHandoff(t *testing.T) {
-	opts, _ := ownershipFixture(t)
+	opts, admin := ownershipFixture(t)
 	ctx := t.Context()
 	start := func() (context.Context, *pgxpool.Pool, func()) {
 		cfg := opts.Copy()
@@ -129,13 +129,24 @@ func TestAuditClaimSurvivesControllerHandoff(t *testing.T) {
 			t.Fatal("committed completion after ownership loss")
 		}
 	}()
+	// A read-only report must not stall a controller after the upgrade.
+	// Bound database lock waits separately from the dispatch deadline.
+	opts.ConnConfig.RuntimeParams["lock_timeout"] = "500ms"
 	_, current, stop := start()
 	defer stop()
 	never := func(context.Context) (usage.AuditReceipt, error) {
 		t.Fatal("duplicate dispatch on restart")
 		return usage.AuditReceipt{}, nil
 	}
-	requireOK(t, onBoot(completed).auditOnce(ctx, current, ready, never))
+	reader, err := admin.Begin(ctx)
+	requireOK(t, err)
+	defer reader.Rollback(ctx)
+	_, err = reader.Exec(ctx, "SELECT result FROM openshell_test.runtime_claims LIMIT 1")
+	requireOK(t, err)
+	if err = onBoot(completed).auditOnce(ctx, current, ready, never); err != nil {
+		t.Fatal("completed claim unavailable during ordinary read", err)
+	}
+	requireOK(t, reader.Commit(ctx))
 	var results, ambiguous int
 	requireOK(t, current.QueryRow(ctx, `SELECT count(*) FILTER(WHERE completed AND result IS NOT NULL),
  count(*) FILTER(WHERE NOT completed AND result IS NULL) FROM openshell_test.runtime_claims`).Scan(&results, &ambiguous))
