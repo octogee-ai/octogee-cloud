@@ -21,6 +21,8 @@ const (
 	suspendedMattermost suspendedService = "mattermost"
 	suspendedDatabase   suspendedService = "database"
 	suspendedGateway    suspendedService = "gateway"
+	pendingChannelScan  suspendedService = "scan"
+	servicesRunning     suspendedService = "running"
 )
 
 type sleepLeaseIntent struct {
@@ -30,9 +32,11 @@ type sleepLeaseIntent struct {
 	Epoch                 int64
 	SinceMs               int64
 	LastSeenPostByChannel map[string]string `json:",omitempty"`
-	// While services remain suspended, retain accepted wake prerequisites
-	// independently from the original gateway.suspend.prepare identity.
-	Wakes []PostWakeRequest `json:",omitempty"`
+	// Keep the wake fence and at most two replay windows after services
+	// resume. None of this work runs without a request from Fleet.
+	Fence       int64
+	RollingBack bool
+	Wakes       []wakeCheckpoint `json:",omitempty"`
 }
 
 func (a *sleepAdmission) initLease(opts ServerOptions, lookup func(string) string) {
@@ -65,7 +69,7 @@ func (a *sleepAdmission) loadLease() {
 	a.markerErr = a.readLease()
 	if a.runtime != nil {
 		a.runtime.mu.Lock()
-		a.runtime.sleepReserved = a.markerErr != nil || a.pending != nil
+		a.runtime.sleepReserved = a.markerErr != nil || (a.pending != nil && a.pending.stage != pendingChannelScan)
 		a.runtime.mu.Unlock()
 	}
 }
@@ -79,66 +83,78 @@ func (a *sleepAdmission) readLease() error {
 		return err
 	}
 	var intent sleepLeaseIntent
-	if err := json.Unmarshal(raw, &intent); err != nil || intent.Epoch <= 0 || intent.SinceMs <= 0 ||
+	if err := json.Unmarshal(raw, &intent); err != nil || intent.Epoch <= 0 ||
 		intent.GatewayID != a.gatewayID || intent.PodUID != a.podUID || len(intent.Wakes) > 2 {
 		return errors.New("invalid suspension intent")
 	}
-	c := &sleepCheckpoint{
-		epoch: intent.Epoch, leaseEpoch: intent.Epoch,
-		recovered: true, stage: intent.Through,
-		mattermost: MattermostResumeParams{
-			SinceMs: intent.SinceMs, ImmediateReconnect: true,
-			LastSeenPostByChannel: intent.LastSeenPostByChannel,
-		},
+	var c *sleepCheckpoint
+	if intent.Through != servicesRunning {
+		if intent.SinceMs <= 0 {
+			return errors.New("missing suspension boundary")
+		}
+		c = &sleepCheckpoint{
+			epoch: intent.Epoch, leaseEpoch: intent.Epoch,
+			rollingBack: intent.RollingBack, stage: intent.Through,
+			mattermost: MattermostResumeParams{
+				SinceMs: intent.SinceMs, ImmediateReconnect: true,
+				LastSeenPostByChannel: intent.LastSeenPostByChannel,
+			},
+		}
+		switch intent.Through {
+		case "", suspendedGateway:
+			c.stage = suspendedGateway
+			c.unresolvedRequestID = PrepareSleepJobID(intent.Epoch, intent.GatewayID)
+			c.database = true
+		case suspendedDatabase:
+			c.database = true
+		case suspendedMattermost, pendingChannelScan:
+		default:
+			return errors.New("unknown suspension stage")
+		}
 	}
-	switch intent.Through {
-	case "", suspendedGateway: // Version one only recorded the native stage.
-		c.stage = suspendedGateway
-		c.unresolvedRequestID = PrepareSleepJobID(intent.Epoch, intent.GatewayID)
-		c.database = true
-	case suspendedDatabase:
-		c.database = true
-	case suspendedMattermost:
-	default:
-		return errors.New("unknown suspension stage")
-	}
-	var wakes []wakeCheckpoint
-	epoch := intent.Epoch
-	for _, req := range intent.Wakes {
-		if req.GatewayID != a.gatewayID || req.Epoch < epoch || req.SleptAtMs <= 0 {
+	var last int64
+	for i := range intent.Wakes {
+		wake := &intent.Wakes[i]
+		if wake.GatewayID != a.gatewayID || wake.Epoch <= last || wake.SleptAtMs <= 0 {
 			return errors.New("invalid wake intent")
 		}
-		wakes = append(wakes, newWakeCheckpoint(req))
-		epoch = req.Epoch
+		wake.Result.Epoch = wake.Epoch
+		last = wake.Epoch
 	}
-	a.epoch, a.wakes, a.pending = epoch, wakes, c
+	a.epoch, a.wakes, a.pending = max(intent.Epoch, intent.Fence, last), intent.Wakes, c
 	return nil
 }
 
-// Record the furthest service that may be suspended. Advance before each
-// suspend RPC, and rewind after each successful resume.
-func (a *sleepAdmission) recordLease(stage suspendedService) error {
+// The active service and the wake history must change atomically. A running
+// checkpoint fences a delayed prepare without reserving the provisioner.
+func (a *sleepAdmission) saveCheckpoint() error {
 	if a.markerPath == "" {
-		return errors.New("suspension requires boot identity and state directory")
+		// An unowned cold boot can still restore from Fleet.
+		return nil
 	}
-	c := a.pending
 	intent := sleepLeaseIntent{
-		Through: stage, GatewayID: a.gatewayID, PodUID: a.podUID,
-		Epoch: c.leaseEpoch, SinceMs: c.mattermost.SinceMs,
-		LastSeenPostByChannel: c.mattermost.LastSeenPostByChannel,
+		Through: servicesRunning, GatewayID: a.gatewayID, PodUID: a.podUID,
+		Epoch: a.epoch, Fence: a.epoch, Wakes: a.wakes,
 	}
-	for _, wake := range a.wakes {
-		intent.Wakes = append(intent.Wakes, wake.request)
+	if c := a.pending; c != nil {
+		intent.Through = c.stage
+		intent.Epoch = c.leaseEpoch
+		intent.RollingBack = c.rollingBack
+		intent.SinceMs = c.mattermost.SinceMs
+		intent.LastSeenPostByChannel = c.mattermost.LastSeenPostByChannel
 	}
 	raw, err := json.Marshal(intent)
-	if err != nil {
-		return err
+	if err == nil {
+		err = atomicfile.WriteFileStrictAtomically(a.markerPath, raw, 0o600)
 	}
-	if err := atomicfile.WriteFileStrictAtomically(a.markerPath, raw, 0o600); err != nil {
-		return err
-	}
-	c.stage = stage
-	return nil
+	a.dirty = err != nil
+	return err
+}
+
+// Advance before each suspend RPC and rewind after each successful resume.
+func (a *sleepAdmission) recordLease(stage suspendedService) error {
+	a.pending.stage = stage
+	return a.saveCheckpoint()
 }
 
 func (a *sleepAdmission) reserveProvisioning() bool {
@@ -155,27 +171,17 @@ func (a *sleepAdmission) reserveProvisioning() bool {
 	return true
 }
 
-func (a *sleepAdmission) clearMarker() error {
-	if !a.cleanupPending {
-		return nil
-	}
-	err := os.Remove(a.markerPath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	a.cleanupPending = false
-	return nil
-}
-
-// Cleanup errors are retryable independently of restoring the services.
-func (a *sleepAdmission) finishRestore() error {
-	a.cleanupPending = a.pending.stage != ""
-	a.pending = nil
+func (a *sleepAdmission) releaseProvisioning() {
 	if a.runtime != nil {
 		a.runtime.mu.Lock()
 		a.runtime.sleepReserved = false
 		a.runtime.sleepContended = false
 		a.runtime.mu.Unlock()
 	}
-	return a.clearMarker()
+}
+
+func (a *sleepAdmission) finishRestore() error {
+	a.pending = nil
+	a.releaseProvisioning()
+	return a.saveCheckpoint()
 }
