@@ -37,15 +37,23 @@ else
   docker pull --platform linux/amd64 "python@sha256:$image"
 fi
 
-# Each invocation hashes all input snapshots before use. Only that build's
-# output directory is writable. Never mount the source checkout or Docker socket.
+# Rootless Docker maps a nonzero container UID to a different host UID.
+# Stream only the pinned build inputs and recipe, never a bind mount.
+# Keep the two temporary filesystems private to separate containers.
+python3 -IB "$here/package_transfer.py" pack "$recipe" "$inputs" "$work/input.tar"
 for build in first second; do
   mkdir "$work/$build"
-  docker run --rm --platform linux/amd64 --pull=never --network=none --read-only \
-    --user "$(id -u):$(id -g)" --cap-drop=ALL --security-opt=no-new-privileges \
-    --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m \
-    -v "$recipe:/recipe:ro" -v "$inputs:/inputs:ro" -v "$work/$build:/out" \
-    "python@sha256:$image" python3.13 -IBS /recipe/package_runtime.py /inputs /out/runtime
+  docker run --rm -i --platform linux/amd64 --pull=never --network=none --read-only \
+    --user 1001:1001 --cap-drop=ALL --security-opt=no-new-privileges \
+    --tmpfs /build:rw,nosuid,nodev,exec,size=512m,mode=1777 -w /build \
+    "python@sha256:$image" sh -ec '
+      umask 077
+      mkdir private
+      cd private
+      tar -xf - --no-same-owner
+      python3.13 -IBS recipe/package_runtime.py inputs runtime >&2
+      tar -cf - runtime
+    ' < "$work/input.tar" | python3 -IB "$here/package_transfer.py" extract "$work/$build"
 done
 
 # Test the original stager against disposable trees and simulated mounts.

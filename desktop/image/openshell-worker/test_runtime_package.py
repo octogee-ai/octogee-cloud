@@ -254,3 +254,24 @@ if fd is not None:
         os.link(gateway, module)
         with self.assertRaises(ValueError):
             runtime_entry.digest(payload, owner)
+
+
+class BuildTransfer(unittest.TestCase):
+    def test_extractor_rejects_links_duplicates_and_non_runtime_members(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for kind, name in ((tarfile.SYMTYPE, "runtime/link"), (tarfile.REGTYPE, "runtime/file"),
+                               (tarfile.REGTYPE, "unexpected")):
+                with self.subTest(kind=kind, name=name):
+                    out = Path(temp) / name.replace("/", "-")
+                    out.mkdir()
+                    archive = io.BytesIO()
+                    with tarfile.open(fileobj=archive, mode="w") as stream:
+                        stream.addfile(tarfile.TarInfo("runtime/file"))
+                        item = tarfile.TarInfo(name)
+                        item.type = kind
+                        stream.addfile(item)
+                    result = subprocess.run([sys.executable, "-IB", Path(__file__).with_name("package_transfer.py"),
+                                             "extract", out], input=archive.getvalue(), capture_output=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b"unexpected runtime archive member", result.stderr)
+                    self.assertTrue((out / "runtime/file").is_file())
