@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
@@ -90,6 +92,21 @@ func TestSharedStateCleanupRequiresTheReportedStoreAmongTheGatewaySchemas(t *tes
 		if pick, _, err := c.pickOrphan(t.Context(), "shared-a", schemas, live); err == nil || pick != nil {
 			t.Errorf("%s: expected refusal, got %v %v", name, pick, err)
 		}
+	}
+}
+
+func TestSharedStateCleanupFindsTheLiveStoreInAnyOrder(t *testing.T) {
+	c := &sharedStateCleanup{now: time.Now}
+	live := surge.PodStateStore{StoreID: "11111111-2222-3333-4444-555555555555", Schema: "octogee_state_live"}
+	schemas := []sharedStateSchema{
+		{Name: live.Schema, StoreID: live.StoreID, CreatedAt: 1},
+		{Name: "octogee_state_copy", StoreID: live.StoreID, CreatedAt: 1},
+	}
+	for range 2 {
+		if pick, _, err := c.pickOrphan(t.Context(), "shared-a", schemas, live); err != nil || pick != nil {
+			t.Fatalf("expected the live store and no candidate, got %v %v", pick, err)
+		}
+		schemas[0], schemas[1] = schemas[1], schemas[0]
 	}
 }
 
@@ -179,5 +196,39 @@ func TestSharedStateCleanupReportsAKubernetesFailure(t *testing.T) {
 	}
 	if err := c.gateway(t.Context(), settledSharedRoot()); err == nil {
 		t.Fatal("a failed pod list must be reported")
+	}
+}
+
+func TestSharedStateCleanupSeesPodsInEveryGatewayNamespace(t *testing.T) {
+	running := map[string]bool{"control": true, "gateways": true}
+	image := "reg/gateway@sha256:" + strings.Repeat("a", 64)
+	d := &deploymentReconciler{namespace: "control", gatewayNamespace: "gateways", surge: &surge.SurgeRuntimeClient{}}
+	d.k8s = kube.NewClient("gateways", &nsRoutingTransport{handler: func(req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+		items := []any{}
+		for ns, up := range running {
+			if up && req.Path == "/api/v1/namespaces/"+ns+"/pods" {
+				items = append(items, map[string]any{
+					"metadata": map[string]any{"name": "gw-0", "uid": "pod-" + ns, "labels": map[string]any{"gateway-id": "shared-a"}},
+					"spec":     map[string]any{"containers": []any{map[string]any{"name": "gateway", "image": image}, map[string]any{"name": "gateway-edge", "image": image}}},
+					"status": map[string]any{"phase": "Running", "podIP": "10.0.0.1", "containerStatuses": []any{
+						map[string]any{"name": "gateway", "imageID": image, "state": map[string]any{"running": map[string]any{}}},
+						map[string]any{"name": "gateway-edge", "imageID": image, "state": map[string]any{"running": map[string]any{}}},
+					}},
+				})
+			}
+		}
+		body, err := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": "1"}, "items": items})
+		return &kube.HTTPResponse{Status: 200, Body: body}, err
+	}})
+	c := d.sharedStateCleanup(nil)
+	if pods, err := c.pods(t.Context(), "shared-a"); err == nil {
+		t.Fatalf("a pod in each namespace passed as one: %v", pods)
+	}
+	for _, ns := range []string{"control", "gateways"} {
+		running = map[string]bool{ns: true}
+		pods, err := c.pods(t.Context(), "shared-a")
+		if err != nil || len(pods) != 1 || pods[0].UID != "pod-"+ns {
+			t.Fatalf("%s: %v %v", ns, pods, err)
+		}
 	}
 }

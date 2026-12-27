@@ -164,6 +164,7 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 	var liveErr error
 	calls := map[string]int{}
 	flipAt := 0
+	var confirming func()
 	tracer := &countingTracer{}
 	c := &sharedStateCleanup{
 		store: db, now: time.Now,
@@ -180,6 +181,9 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 		pods: func(_ context.Context, id string) ([]surge.SurgePod, error) { calls["pods"]++; return pods[id], nil },
 		live: func(_ context.Context, p surge.SurgePod) (surge.PodStateStore, error) {
 			calls["health"]++
+			if confirming != nil && calls["health"] == 2 {
+				confirming()
+			}
 			if calls["health"] == flipAt {
 				return surge.PodStateStore{StoreID: "99999999-2222-3333-4444-555555555555", Schema: liveA}, nil
 			}
@@ -257,8 +261,180 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 		}
 		flipAt = 0
 	})
+	tables := pgx.Identifier{platformSchema}.Sanitize() + "."
+	writer := func(statements ...string) {
+		t.Helper()
+		for _, q := range statements {
+			if _, err := pool.Exec(ctx, q); err != nil {
+				t.Errorf("concurrent write: %v", err)
+			}
+		}
+	}
+	once := func(prefix string, fn func()) func(string) {
+		done := false
+		return func(q string) {
+			if !done && strings.HasPrefix(strings.ToUpper(q), prefix) {
+				done = true
+				fn()
+			}
+		}
+	}
+	reset := func() {
+		clear(calls)
+		confirming, tracer.before, tracer.after = nil, nil, nil
+	}
+	byID := "WHERE gateway_id = '" + gatewayA + "'"
+	for name, change := range map[string]struct{ write, undo string }{
+		"draining": {
+			"UPDATE " + tables + "gateways SET desired_status = 'draining' " + byID,
+			"UPDATE " + tables + "gateways SET desired_status = 'running' " + byID,
+		},
+		"restarting": {
+			"UPDATE " + tables + "gateways SET runtime_restart_fence = '{\"operationId\":\"op\"}' " + byID,
+			"UPDATE " + tables + "gateways SET runtime_restart_fence = NULL " + byID,
+		},
+		"assignment quiescing": {
+			"INSERT INTO " + tables + "gateway_assignments (gateway_id, uid, slug, source, state, epoch, created_at, updated_at) VALUES ('" + gatewayA + "', 'anchor-" + suffix + "', 'alice', 'migrate-user', 'quiescing', 1, 100, 100)",
+			"DELETE FROM " + tables + "gateway_assignments " + byID,
+		},
+		"orphan recorded": {
+			"UPDATE " + tables + "agent_stores SET schema = '" + orphanA + "' WHERE store_id = '" + anchoredStoreA + "'",
+			"UPDATE " + tables + "agent_stores SET schema = '" + anchoredA + "' WHERE store_id = '" + anchoredStoreA + "'",
+		},
+	} {
+		t.Run(name+" after selection", func(t *testing.T) {
+			reset()
+			confirming = func() { writer(change.write) }
+			if err := tick(); err == nil {
+				t.Error("a changed gateway was not reported")
+			}
+			reset()
+			expect(name)
+			writer(change.undo)
+		})
+	}
+	t.Run("writer still open at the fence", func(t *testing.T) {
+		reset()
+		tx, err := pool.Begin(ctx)
+		check(err)
+		_, err = tx.Exec(ctx, "UPDATE "+tables+"agent_stores SET recorded_at = recorded_at + 1 WHERE store_id = $1", anchoredStoreA)
+		check(err)
+		if err := tick(); err == nil {
+			t.Error("cleanup passed an open registration")
+		}
+		check(tx.Rollback(ctx))
+		expect("open registration")
+	})
+	t.Run("another schema takes the name", func(t *testing.T) {
+		reset()
+		swap := func(from, to string) {
+			t.Helper()
+			if _, err := admin.Exec(ctx, "ALTER SCHEMA "+from+" RENAME TO "+to); err != nil {
+				t.Error(err)
+			}
+		}
+		aside := "state_cleanup_aside_" + suffix
+		created = append(created, aside)
+		tracer.after = once("SELECT PG_ADVISORY_XACT_LOCK", func() { swap(orphanA, aside); swap(liveA, orphanA) })
+		if err := tick(); err == nil {
+			t.Error("a replaced schema was not reported")
+		}
+		swap(orphanA, liveA)
+		swap(aside, orphanA)
+		expect("replaced name")
+	})
+	t.Run("another schema starts to depend on it", func(t *testing.T) {
+		reset()
+		view := pgx.Identifier{liveA, "external"}.Sanitize()
+		tracer.before = once("DROP TABLE", func() {
+			if _, err := admin.Exec(ctx, "CREATE VIEW "+view+" AS SELECT meta_key FROM "+orphanA+".schema_meta"); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := tick(); err == nil {
+			t.Error("an external dependency was not reported")
+		}
+		expect("external dependency")
+		if _, err := admin.Exec(ctx, "DROP VIEW "+view); err != nil {
+			t.Errorf("the external view is gone: %v", err)
+		}
+	})
+	t.Run("cancelled before the commit", func(t *testing.T) {
+		reset()
+		original := ctx
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(original)
+		root, err := db.Gateways.GetRoot(ctx, gatewayA)
+		check(err)
+		tracer.before = once("COMMIT", cancel)
+		err = c.gateway(ctx, *root)
+		ctx = original
+		if err == nil {
+			t.Error("a cancelled drop was not reported")
+		}
+		expect("cancelled")
+	})
+	settled := func(status string) int {
+		t.Helper()
+		var n int
+		check(pool.QueryRow(ctx, "SELECT count(*) FROM "+tables+"operation_audits WHERE status = $1", status).Scan(&n))
+		return n
+	}
+	t.Run("interrupted audits are settled", func(t *testing.T) {
+		reset()
+		if settled("in-progress") != 1 {
+			t.Fatal("an unconfirmed commit must stay unfinished")
+		}
+		root, err := db.Gateways.GetRoot(ctx, gatewayA)
+		check(err)
+		unfinished, err := db.Journal.ListUnfinishedAudits(ctx, sharedStateDropKind)
+		check(err)
+		check(c.settleAudits(ctx, *root, unfinished))
+		if settled("in-progress") != 0 || settled("completed") != 0 {
+			t.Fatal("a drop that did not happen was not recorded as failed")
+		}
+		_, err = pool.Exec(ctx, "DELETE FROM "+tables+"operation_audits")
+		check(err)
+	})
 	t.Run("only the orphan goes", func(t *testing.T) {
-		check(tick())
+		reset()
+		waited := make(chan error, 3)
+		tracer.before = once("COMMIT", func() {
+			for _, q := range []string{
+				"UPDATE " + tables + "gateways SET updated_at = updated_at + 1 " + byID,
+				"INSERT INTO " + tables + "gateway_assignments (gateway_id, uid, slug, source, state, epoch, created_at, updated_at) VALUES ('" + gatewayA + "', 'anchor-" + suffix + "', 'alice', 'migrate-user', 'quiescing', 1, 100, 100)",
+				"UPDATE " + tables + "agent_stores SET recorded_at = recorded_at + 1 WHERE store_id = '" + anchoredStoreA + "'",
+			} {
+				err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+					_, err := tx.Exec(ctx, "SET LOCAL lock_timeout = '50ms'; "+q)
+					return err
+				})
+				waited <- err
+			}
+		})
+		defer func() {
+			for range 3 {
+				if err := <-waited; platformstate.SQLState(err) != "55P03" {
+					t.Errorf("a writer passed the fence: %v", err)
+				}
+			}
+		}()
+		confirming = func() {
+			err := pgx.BeginFunc(ctx, admin, func(tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, "SET LOCAL statement_timeout = '50ms'; ALTER SCHEMA "+orphanA+" RENAME TO state_cleanup_moved_"+suffix+"; ALTER SCHEMA "+liveA+" RENAME TO "+orphanA)
+				return err
+			})
+			if platformstate.SQLState(err) != "57014" {
+				t.Errorf("another schema took the name after the identity check: %v", err)
+			}
+		}
+		root, err := db.Gateways.GetRoot(ctx, gatewayA)
+		check(err)
+		interrupted, cancel := context.WithCancel(ctx)
+		defer cancel()
+		tracer.after = once("COMMIT", cancel)
+		check(c.gateway(interrupted, *root))
+		reset()
 		expect("cleanup", orphanA)
 		check(tick())
 		expect("second pass", orphanA)
@@ -281,8 +457,15 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 		if len(compared) != 1 || compared[0].(map[string]any)["uid"] != "pod-a" || audits[0].Mutation["ageMs"].(float64) < float64(time.Hour.Milliseconds()) {
 			t.Fatalf("unexpected evidence %+v", audits[0].Mutation)
 		}
+		_, err = pool.Exec(ctx, "UPDATE "+tables+"operation_audits SET status = 'in-progress', completed_at = NULL, outcome = NULL")
+		check(err)
+		check(c.tick(ctx))
+		if settled("completed") != 1 {
+			t.Fatal("a drop whose audit was interrupted was not recorded as completed")
+		}
 	})
 	t.Run("standing cost", func(t *testing.T) {
+		c.setCleanPod(gatewayC, "")
 		root, err := db.Gateways.GetRoot(ctx, gatewayC)
 		check(err)
 		for pass, want := range []map[string]int{
@@ -311,11 +494,23 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 	}
 }
 
-type countingTracer struct{ n int }
+type countingTracer struct {
+	n             int
+	last          string
+	before, after func(string)
+}
 
-func (c *countingTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+func (c *countingTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	c.n++
+	c.last = data.SQL
+	if c.before != nil {
+		c.before(data.SQL)
+	}
 	return ctx
 }
 
-func (c *countingTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (c *countingTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {
+	if c.after != nil {
+		c.after(c.last)
+	}
+}

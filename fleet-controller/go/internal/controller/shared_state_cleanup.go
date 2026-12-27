@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 )
 
 const (
+	sharedStateDropKind   = "drop-shared-state-schema"
 	sharedStateMinimumAge = time.Hour
 	sharedStateEarliestMs = int64(1577836800000)
 )
@@ -61,11 +63,11 @@ func (d *deploymentReconciler) sharedStateCleanup(log func(string)) *sharedState
 	return &sharedStateCleanup{
 		store: d.store, env: d.env, now: d.now, log: log, live: d.surge.ReadPodStateStore, connect: connectAgentStore,
 		pods: func(ctx context.Context, id string) ([]surge.SurgePod, error) {
-			list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.namespace, "app=octogee-gateway,gateway-id="+id)
+			items, _, err := d.gatewayPodsAcrossNamespaces(ctx, id)
 			if err != nil {
 				return nil, err
 			}
-			pods, err := observeSurgePods(id, list.Items)
+			pods, err := observeSurgePods(id, items)
 			if err != nil {
 				return nil, fmt.Errorf("%w: %w", errUnstablePodSet, err)
 			}
@@ -79,13 +81,78 @@ func (c *sharedStateCleanup) tick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	unfinished, err := c.store.Journal.ListUnfinishedAudits(ctx, sharedStateDropKind)
+	if err != nil {
+		return err
+	}
 	var failures []error
 	for _, root := range roots {
-		if err := c.gateway(ctx, root); err != nil {
+		err := c.settleAudits(ctx, root, unfinished)
+		if err == nil {
+			err = c.gateway(ctx, root)
+		}
+		if err != nil {
 			failures = append(failures, fmt.Errorf("%s state store cleanup: %w", root.GatewayID, err))
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func lockGatewayStores(ctx context.Context, tx pgx.Tx, gatewayID string) error {
+	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = '5s'"); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+gatewayID)
+	return err
+}
+
+func (c *sharedStateCleanup) settleAudits(ctx context.Context, root platformstate.GatewayRoot, audits []map[string]any) error {
+	audits = slices.DeleteFunc(slices.Clone(audits), func(audit map[string]any) bool {
+		return nestedMap(audit, "target")["gatewayId"] != root.GatewayID
+	})
+	if len(audits) == 0 || root.RetirementClaim != nil || root.DesiredStatus == "retired" {
+		return nil
+	}
+	s, err := resolveStore(root, nil, c.env)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	conn, err := c.connect(ctx, s.admin)
+	if err != nil {
+		return errors.New("store administration connection failed")
+	}
+	defer conn.Close(ctx)
+	for _, audit := range audits {
+		var remains bool
+		if err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+			if err := lockGatewayStores(ctx, tx, root.GatewayID); err != nil {
+				return err
+			}
+			return tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE oid = $1::text::oid)", textField(nestedMap(audit, "target"), "namespaceOid")).Scan(&remains)
+		}); err != nil {
+			return err
+		}
+		var failure error
+		if remains {
+			failure = errors.New("interrupted before the schema was dropped")
+		}
+		if err := c.finishAudit(ctx, textField(audit, "id"), failure); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *sharedStateCleanup) finishAudit(ctx context.Context, id string, failure error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	patch := map[string]any{"status": "completed", "lifecycleStage": "action-completed", "outcome": "completed", "completedAt": c.now().UnixMilli()}
+	if failure != nil {
+		patch = map[string]any{"status": "failed", "lifecycleStage": "action-failed", "outcome": "failed", "completedAt": c.now().UnixMilli(), "error": failure.Error()}
+	}
+	return c.store.Journal.PatchAudit(ctx, id, patch, &platformstate.OperationAuditFence{Statuses: []string{"in-progress"}, HasActionClaimID: true, ActionClaimID: &id})
 }
 
 func (c *sharedStateCleanup) skip(gatewayID, reason string) {
@@ -124,6 +191,12 @@ func (c *sharedStateCleanup) setCleanPod(gatewayID, podUID string) {
 func sharedStateSettled(root platformstate.GatewayRoot) bool {
 	return root.GatewayClass == "shared" && root.OwnerUID == nil && root.DesiredStatus == "running" && root.RetirementClaim == nil &&
 		root.RuntimeRestartFence == nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease
+}
+
+func sharedAssignmentsSettled(assignments []platformstate.GatewayAssignment) bool {
+	return !slices.ContainsFunc(assignments, func(a platformstate.GatewayAssignment) bool {
+		return a.State != "serving" || a.SharedSurgeForwardRecovery != nil
+	})
 }
 
 func (c *sharedStateCleanup) singlePod(ctx context.Context, gatewayID string) (surge.SurgePod, string, error) {
@@ -190,10 +263,8 @@ func (c *sharedStateCleanup) gateway(ctx context.Context, root platformstate.Gat
 	if err != nil {
 		return err
 	}
-	for _, a := range assignments {
-		if a.State == "quiescing" || a.SharedSurgeForwardRecovery != nil {
-			return nil
-		}
+	if !sharedAssignmentsSettled(assignments) {
+		return nil
 	}
 	s, err := resolveStore(root, nil, c.env)
 	if err != nil {
@@ -295,7 +366,7 @@ func (c *sharedStateCleanup) pickOrphan(ctx context.Context, gatewayID string, s
 	others := 0
 	for i, s := range schemas {
 		if s.Name == live.Schema || s.StoreID == live.StoreID {
-			liveFound = s.Name == live.Schema && s.StoreID == live.StoreID
+			liveFound = liveFound || s.Name == live.Schema && s.StoreID == live.StoreID
 			continue
 		}
 		others++
@@ -320,33 +391,58 @@ func (c *sharedStateCleanup) pickOrphan(ctx context.Context, gatewayID string, s
 	return pick, others, nil
 }
 
-func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platformstate.GatewayRoot, owner string, target sharedStateSchema, pod surge.SurgePod, live surge.PodStateStore) error {
-	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = '5s'"); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+root.GatewayID); err != nil {
-		return err
+func (c *sharedStateCleanup) claim(ctx context.Context, tx pgx.Tx, owner string, target sharedStateSchema) (string, error) {
+	claimed := "octogee_cleanup_" + target.OID
+	if _, err := tx.Exec(ctx, "ALTER SCHEMA "+pgx.Identifier{target.Name}.Sanitize()+" RENAME TO "+pgx.Identifier{claimed}.Sanitize()); err != nil {
+		return "", err
 	}
 	var name, currentOwner string
 	if err := tx.QueryRow(ctx, "SELECT n.nspname::text, r.rolname::text FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner WHERE n.oid = $1::text::oid", target.OID).Scan(&name, &currentOwner); err != nil {
-		return err
+		return "", err
 	}
-	if name != target.Name || currentOwner != owner {
-		return errors.New("state store identity changed before cleanup")
+	if name != claimed || currentOwner != owner {
+		return "", errors.New("state store identity changed before cleanup")
 	}
-	current, err := readStateIdentity(ctx, tx, sharedStateSchema{OID: target.OID, Name: target.Name})
+	current, err := readStateIdentity(ctx, tx, sharedStateSchema{OID: target.OID, Name: claimed})
+	if err != nil {
+		return "", err
+	}
+	if current == nil || current.StoreID != target.StoreID || current.CreatedAt != target.CreatedAt {
+		return "", errors.New("state store identity changed before cleanup")
+	}
+	return claimed, nil
+}
+
+func (c *sharedStateCleanup) assertOrphan(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, target sharedStateSchema) error {
+	current, err := tx.Gateways.GetRoot(ctx, root.GatewayID)
 	if err != nil {
 		return err
 	}
-	if current == nil || *current != target {
-		return errors.New("state store identity changed before cleanup")
+	assignments, err := tx.Gateways.ListAssignments(ctx, root.GatewayID, 0)
+	if err != nil {
+		return err
 	}
-	if err := migration.AssertNoExternalStoreDependency(ctx, tx, target.OID, target.Name); err != nil {
+	if current == nil || !sharedStateSettled(*current) || value(current.AgentStoreShardID) != value(root.AgentStoreShardID) || !sharedAssignmentsSettled(assignments) {
+		return errors.New("the gateway changed before cleanup")
+	}
+	recorded, err := tx.AgentStores.NamesStore(ctx, target.Name, target.StoreID)
+	if err == nil && recorded {
+		err = errors.New("the state store was recorded before cleanup")
+	}
+	return err
+}
+
+func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platformstate.GatewayRoot, owner string, target sharedStateSchema, pod surge.SurgePod, live surge.PodStateStore) error {
+	if err := lockGatewayStores(ctx, tx, root.GatewayID); err != nil {
+		return err
+	}
+	claimed, err := c.claim(ctx, tx, owner, target)
+	if err != nil {
 		return err
 	}
 	lost := map[string]any{}
 	for _, w := range sharedStateLostWork {
-		table := pgx.Identifier{target.Name, w.table}.Sanitize()
+		table := pgx.Identifier{claimed, w.table}.Sanitize()
 		var exists bool
 		if err := tx.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", table).Scan(&exists); err != nil {
 			return err
@@ -359,6 +455,9 @@ func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platforms
 		}
 		lost[w.name] = n
 	}
+	if err := migration.DropStoreSchema(ctx, tx, target.OID, claimed); err != nil {
+		return err
+	}
 	if !c.confirm(ctx, root.GatewayID, pod, live) {
 		return nil
 	}
@@ -366,7 +465,7 @@ func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platforms
 	key := fmt.Sprintf("shared-state-schema-drop:%s:%s:%s:%d", root.GatewayID, target.OID, target.StoreID, now)
 	auditID := fmt.Sprintf("audit-%x", sha256.Sum256([]byte(key)))
 	compared := []any{map[string]any{"uid": pod.UID, "name": pod.Name, "stateStore": map[string]any{"storeId": live.StoreID, "schema": live.Schema}}}
-	mutation := map[string]any{"kind": "drop-shared-state-schema", "schema": target.Name, "storeId": target.StoreID, "ageMs": now - target.CreatedAt, "comparedPods": compared, "lostWork": lost}
+	mutation := map[string]any{"kind": sharedStateDropKind, "schema": target.Name, "storeId": target.StoreID, "ageMs": now - target.CreatedAt, "comparedPods": compared, "lostWork": lost}
 	if err := c.store.Journal.CreateAudit(ctx, map[string]any{
 		"id": auditID, "idempotencyKey": key, "recordType": "audit", "schemaVersion": 1,
 		"actor": "fleet-controller", "forced": false, "what": "drop an orphaned shared gateway state store",
@@ -378,14 +477,22 @@ func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platforms
 	}); err != nil {
 		return err
 	}
-	fence := &platformstate.OperationAuditFence{Statuses: []string{"in-progress"}, HasActionClaimID: true, ActionClaimID: &auditID}
-	_, err = tx.Exec(ctx, "DROP SCHEMA "+pgx.Identifier{target.Name}.Sanitize()+" CASCADE")
-	if err == nil {
-		err = tx.Commit(ctx)
+	committing, committed := false, false
+	err = c.store.HoldSharedGateway(ctx, root.GatewayID, func(held *platformstate.Store) error {
+		if err := c.assertOrphan(ctx, held, root, target); err != nil {
+			return err
+		}
+		committing = true
+		err := tx.Commit(ctx)
+		committed = err == nil
+		return err
+	})
+	switch {
+	case committed:
+		return c.finishAudit(ctx, auditID, nil)
+	case committing:
+		return err
+	default:
+		return errors.Join(err, c.finishAudit(ctx, auditID, err))
 	}
-	patch := map[string]any{"status": "completed", "lifecycleStage": "action-completed", "outcome": "completed", "completedAt": c.now().UnixMilli()}
-	if err != nil {
-		patch = map[string]any{"status": "failed", "lifecycleStage": "action-failed", "outcome": "failed", "completedAt": c.now().UnixMilli(), "error": err.Error()}
-	}
-	return errors.Join(err, c.store.Journal.PatchAudit(ctx, auditID, patch, fence))
 }
