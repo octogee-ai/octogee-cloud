@@ -57,11 +57,23 @@ func (r trustedRuntime) auditOnce(ctx context.Context, db *pgxpool.Pool, ready m
 	}
 	claim, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if _, err := db.Exec(claim, `CREATE TABLE IF NOT EXISTS openshell_test.runtime_claims(
-  id bytea PRIMARY KEY, binding bytea NOT NULL, completed boolean NOT NULL DEFAULT false);
- ALTER TABLE openshell_test.runtime_claims ADD COLUMN IF NOT EXISTS result jsonb;
- CREATE INDEX IF NOT EXISTS runtime_claims_owner ON openshell_test.runtime_claims
- ((result->>'tenantId'), (result->>'builderId')) WHERE completed AND result IS NOT NULL`); err != nil {
+	// ALTER TABLE takes an exclusive lock even with IF NOT EXISTS.
+	// Consult the catalog first so an ordinary restart can coexist with
+	// read-only reports. Keep the initial upgrade in one transaction.
+	if _, err := db.Exec(claim, `DO $upgrade$
+ BEGIN
+   IF to_regclass('openshell_test.runtime_claims') IS NULL THEN
+     CREATE TABLE openshell_test.runtime_claims(
+       id bytea PRIMARY KEY, binding bytea NOT NULL, completed boolean NOT NULL DEFAULT false, result jsonb);
+   ELSIF NOT EXISTS (SELECT FROM pg_catalog.pg_attribute
+     WHERE attrelid=to_regclass('openshell_test.runtime_claims') AND attname='result' AND NOT attisdropped) THEN
+     ALTER TABLE openshell_test.runtime_claims ADD COLUMN result jsonb;
+   END IF;
+   IF to_regclass('openshell_test.runtime_claims_owner') IS NULL THEN
+     CREATE INDEX runtime_claims_owner ON openshell_test.runtime_claims
+       ((result->>'tenantId'), (result->>'builderId')) WHERE completed AND result IS NOT NULL;
+   END IF;
+ END $upgrade$`); err != nil {
 		return errRuntime
 	}
 	if ready == nil || !ready(claim) {

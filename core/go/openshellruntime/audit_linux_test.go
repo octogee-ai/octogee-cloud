@@ -14,8 +14,10 @@ import (
 
 type inventoryProbe struct {
 	*authority
-	from, to atomic.Int64
-	denied   bool
+	from, to         atomic.Int64
+	denied           bool
+	revokeOnDispatch bool
+	checks           atomic.Int32
 }
 
 func (i *inventoryProbe) CheckWorkspace(ctx context.Context, p pool.Placement) error {
@@ -23,7 +25,9 @@ func (i *inventoryProbe) CheckWorkspace(ctx context.Context, p pool.Placement) e
 		return errors.New("wrong inspection")
 	}
 	i.from.Store(time.Now().UnixMilli())
-	if i.denied {
+	// Allow preflight, workload admission and both dispatch checks. Withdraw
+	// the grant when the operation itself reads provider inventory.
+	if i.denied || (i.revokeOnDispatch && i.checks.Add(1) > 4) {
 		return pool.ErrStale
 	}
 	// Keep each observation distinguishable from an earlier admission check.
@@ -34,6 +38,27 @@ func (i *inventoryProbe) CheckWorkspace(ctx context.Context, p pool.Placement) e
 	}
 	i.to.Store(time.Now().UnixMilli())
 	return nil
+}
+
+func TestAuditLosesGrantDuringDispatch(t *testing.T) {
+	cfg, h, q := setupRuntime(t)
+	provider := &inventoryProbe{authority: h, revokeOnDispatch: true}
+	err := live.Run(t.Context(), cfg, provider, func(ctx context.Context, r *live.Runtime) error {
+		receipt, err := r.AuditPlacement(ctx, q)
+		if !errors.Is(err, pool.ErrStale) || receipt != (usage.AuditReceipt{}) {
+			return errors.New("in-session grant loss did not refuse the receipt")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := retained(t, cfg, 4)
+	start, stop := events[1], events[2]
+	if start.Kind != usage.SessionStart || stop.Kind != usage.SessionStop ||
+		start.SessionID != q.SessionID || stop.SessionID != q.SessionID || start.AttemptID != stop.AttemptID {
+		t.Fatal("failed inventory operation must retain its actual session", start, stop)
+	}
 }
 
 func TestPlacementAuditMeasuresFreshInventory(t *testing.T) {
