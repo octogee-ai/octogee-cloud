@@ -442,39 +442,46 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 		return excludeCompetingTransfers(ctx, tx, a, live.Operation.ID)
 	})
 }
-func (d *deploymentReconciler) requestVMWakeForMigration(ctx context.Context, source platformstate.GatewayRoot) error {
-	if source.GatewayClass != "isolated" {
+
+func (d *deploymentReconciler) requestVMWakeForMigration(ctx context.Context, initial migration.MoveState, gateway platformstate.GatewayRoot, excluded bool) error {
+	if gateway.GatewayClass != "isolated" || gateway.DesiredStatus != "running" {
 		return nil
 	}
-	// An interrupted handoff can have no serving owner to generate traffic.
-	// Record demand before endpoint discovery, even on a return to Shared.
-	if d.store != nil && d.store.FleetRegistry != nil && source.DesiredStatus == "running" {
-		rt, err := d.store.FleetRegistry.Get(ctx, source.GatewayID)
+	// A worker can pause during controller discovery. A current registry
+	// revision alone does not authorize waking a reassigned guest.
+	pending := false
+	err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.request-vm-wake"}, func(tx *platformstate.Store) error {
+		pending = false
+		rt, err := tx.FleetRegistry.Get(ctx, gateway.GatewayID)
+		if err != nil || rt == nil || rt.VMHome["idleSleep"] == nil {
+			return err
+		}
+		read := migration.ReadMove
+		if excluded {
+			read = migration.ReadLostMove
+		}
+		live, err := read(ctx, tx, initial.Operation)
 		if err != nil {
 			return err
 		}
-		if rt != nil && rt.VMHome["idleSleep"] != nil {
-			receipt, ok := rt.VMHome["idleSleep"].(map[string]any)
-			if ok && receipt["wakeRequestedAt"] == nil {
-				home := maps.Clone(rt.VMHome)
-				intent := maps.Clone(receipt)
-				intent["wakeRequestedAt"] = d.now().UnixMilli()
-				home["idleSleep"] = intent
-				if err := d.store.FleetRegistry.Patch(ctx, source.GatewayID, map[string]any{"vmHome": home}, &platformstate.FleetRegistryFence{Revision: rt.Revision}); err != nil {
-					return err
-				}
-			}
-			return dependencyWaitError{err: migration.ErrWakePending}
+		if live.Assignment.Revision != initial.Assignment.Revision || !migration.SameGateway(live.Source, initial.Source) || !migration.SameGateway(live.Target, initial.Target) ||
+			gateway.GatewayID != live.Source.GatewayID && gateway.GatewayID != live.Target.GatewayID {
+			return errors.New("migration placement changed before wake")
 		}
+		pending = true
+		receipt, ok := rt.VMHome["idleSleep"].(map[string]any)
+		if !ok || receipt["wakeRequestedAt"] != nil {
+			return nil
+		}
+		home, intent := maps.Clone(rt.VMHome), maps.Clone(receipt)
+		intent["wakeRequestedAt"] = d.now().UnixMilli()
+		home["idleSleep"] = intent
+		return tx.FleetRegistry.Patch(ctx, gateway.GatewayID, map[string]any{"vmHome": home}, &platformstate.FleetRegistryFence{Revision: rt.Revision})
+	})
+	if err == nil && pending {
+		return dependencyWaitError{err: migration.ErrWakePending}
 	}
-	return nil
-}
-
-func (d *deploymentReconciler) ensureSourceAwakeForMigration(ctx context.Context, source platformstate.GatewayRoot) error {
-	if err := d.requestVMWakeForMigration(ctx, source); err != nil {
-		return err
-	}
-	return d.ensurePodAwakeForMigration(ctx, source)
+	return err
 }
 
 func (d *deploymentReconciler) ensurePodAwakeForMigration(ctx context.Context, source platformstate.GatewayRoot) error {
@@ -526,27 +533,27 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	if building {
 		// Demand survives a missing or replaced Shared pod. Defer returning the
 		// wait until the original source has had a chance to resume ingress.
-		wakeErr = d.requestVMWakeForMigration(ctx, initial.Target)
+		wakeErr = d.requestVMWakeForMigration(ctx, initial, initial.Target, excluded)
 	}
 	returning := initial.Request.ReturnLease != ""
 	var src surge.SurgePod
-	if returning {
-		if initial.Request.ReturnInstance != "" && op.CutoverCommittedAt != nil {
-			raw, _ := json.Marshal(op.Output["sourceEndpoint"])
-			if json.Unmarshal(raw, &src) != nil || src.UID != compute.GatewayVMPodName(from, initial.Request.ReturnInstance) {
-				return errors.New("committed guest identity unavailable")
-			}
-		} else {
-			if err := d.ensureSourceAwakeForMigration(ctx, initial.Source); err != nil {
-				return err
-			}
-			src, err = d.isolatedMovePod(ctx, initial.Source, true)
+	if returning && initial.Request.ReturnInstance != "" && op.CutoverCommittedAt != nil {
+		raw, _ := json.Marshal(op.Output["sourceEndpoint"])
+		if json.Unmarshal(raw, &src) != nil || src.UID != compute.GatewayVMPodName(from, initial.Request.ReturnInstance) {
+			return errors.New("committed guest identity unavailable")
 		}
 	} else {
-		if err := d.ensureSourceAwakeForMigration(ctx, initial.Source); err != nil {
+		if err := d.requestVMWakeForMigration(ctx, initial, initial.Source, excluded); err != nil {
 			return err
 		}
-		src, err = d.movePod(ctx, from)
+		if err := d.ensurePodAwakeForMigration(ctx, initial.Source); err != nil {
+			return err
+		}
+		if returning {
+			src, err = d.isolatedMovePod(ctx, initial.Source, true)
+		} else {
+			src, err = d.movePod(ctx, from)
+		}
 	}
 	if err != nil {
 		return err

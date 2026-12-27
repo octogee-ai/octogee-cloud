@@ -560,15 +560,17 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 		}
 	})
 
-	t.Run("return requests wake for a VM that slept after drain", func(t *testing.T) {
+	t.Run("a migration requests a VM wake only once", func(t *testing.T) {
 		a := newIsolatedActivation(t, db, 79, "gce-vm")
 		root, err := db.Gateways.GetRoot(ctx, a.to)
 		a.check(err)
 		a.check(db.FleetRegistry.Patch(ctx, a.to, map[string]any{"vmHome": map[string]any{"idleSleep": map[string]any{"epoch": 10}}}, nil))
 		d := &deploymentReconciler{store: db, now: a.now}
 		requestedAt := a.clock.UnixMilli()
+		initial, err := migration.ReadMove(ctx, db, a.load())
+		a.check(err)
 		for range 2 {
-			err = d.ensureSourceAwakeForMigration(ctx, *root)
+			err = d.requestVMWakeForMigration(ctx, initial, *root, false)
 			if !errors.Is(err, migration.ErrWakePending) {
 				t.Fatalf("return did not wait for VM wake: %v", err)
 			}

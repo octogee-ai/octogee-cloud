@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"reflect"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
@@ -96,18 +97,15 @@ func RecoverDrainedBuilder(ctx context.Context, w TransferWorker, initial MoveSt
 	if err := m.check(ctx); err != nil {
 		return err
 	}
-	// The response can be lost before the transaction below. Retry the
-	// original records unchanged: scheduleTransfer.restoreOne recognizes
-	// their declaration keys or source job IDs and leaves restored jobs intact.
-	if initial.Transfer != nil {
-		if err := w.Client.RestoreJobs(ctx, source, initial.Transfer.Records); err != nil {
-			return err
-		}
-	}
-	if err := verify(ctx, initial); err != nil {
-		return err
-	}
-	return w.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.restore-shared-during-wake"}, func(tx *platformstate.Store) error {
+	// Reserve this exact transfer revision before restoring any job. A
+	// competing worker cannot mark the source serving while this RPC is
+	// outstanding. Roll back both the reservation and the serving change
+	// on failure. Never automatically retry a transaction with an RPC.
+	// Allow the schedule RPC's 330s timeout and a final source check,
+	// with the database lock outliving both.
+	ctx, cancel := context.WithTimeout(ctx, 345*time.Second)
+	defer cancel()
+	return w.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.restore-shared-during-wake", MaxAttempts: 1, IdleInTxSessionTimeout: "360s"}, func(tx *platformstate.Store) error {
 		if err := m.read(ctx, tx); err != nil {
 			return err
 		}
@@ -116,6 +114,12 @@ func RecoverDrainedBuilder(ctx context.Context, w TransferWorker, initial MoveSt
 			if err := tx.ScheduleTransfers.Patch(ctx, in.UID, in.MigrationID, map[string]any{"restoreAttemptedTo": in.From, "restoreAttemptedAt": now, "restoreFailures": []any{}, "restoredTo": in.From, "restoredAt": now}, initial.Transfer.Revision); err != nil {
 				return err
 			}
+			if err := w.Client.RestoreJobs(ctx, source, initial.Transfer.Records); err != nil {
+				return err
+			}
+		}
+		if err := verify(ctx, initial); err != nil {
+			return err
 		}
 		marker := maps.Clone(initial.User.Fences.Migration)
 		marker["state"], marker["phase"] = "preparing", "waiting"

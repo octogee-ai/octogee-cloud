@@ -305,6 +305,47 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		return m
 	}
 
+	t.Run("paused target cannot inherit a stale wake", func(t *testing.T) {
+		m := drainedBuilder(t, "final-sync-state")
+		paused := false
+		m.cluster.onGet = func(name string) {
+			if name == "fleet" && !paused {
+				check(m.db.Gateways.PatchRoot(ctx, m.to, map[string]any{"desiredStatus": "paused"}, nil))
+				paused = true
+			}
+		}
+		err := m.d.sharedMove(ctx, m.load())
+		rt, getErr := m.db.FleetRegistry.Get(ctx, m.to)
+		check(getErr)
+		if err == nil || !paused || nestedMap(rt.VMHome, "idleSleep")["wakeRequestedAt"] != nil {
+			t.Fatal("stale move requested wake after pause", err, paused, rt.VMHome)
+		}
+	})
+
+	t.Run("schedule restore holds the transfer until commit", func(t *testing.T) {
+		m := drainedBuilder(t, "final-sync-state")
+		checked := false
+		m.cluster.onList = func(id string) {
+			if id != m.from || m.sends["restore"] != 1 || checked {
+				return
+			}
+			checked = true
+			// A second worker cannot complete the restore and allow the
+			// user to delete jobs while the first restore is still in flight.
+			var uid string
+			err := m.db.Pool().QueryRow(ctx, "SELECT uid FROM "+m.db.Schema()+".schedule_transfers WHERE uid=$1 AND migration_id=$2 FOR UPDATE NOWAIT", m.uid, "mig-"+m.id).Scan(&uid)
+			if platformstate.SQLState(err) != "55P03" {
+				t.Errorf("concurrent worker can complete the restore before commit: %q %v", uid, err)
+			}
+		}
+		if err := m.d.sharedMove(ctx, m.load()); !errors.Is(err, migration.ErrWakePending) || !checked {
+			t.Fatal("missed restore", err, m.sends)
+		}
+		if err := m.d.sharedMove(ctx, m.load()); !errors.Is(err, migration.ErrWakePending) || m.sends["restore"] != 1 {
+			t.Fatal("stale worker reapplied restored schedules", err, m.sends)
+		}
+	})
+
 	t.Run("resume Shared after a busy final drain while the guest sleeps", func(t *testing.T) {
 		m := drainedBuilder(t, "resume-busy-source")
 		for range 2 {
