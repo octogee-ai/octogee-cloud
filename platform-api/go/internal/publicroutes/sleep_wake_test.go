@@ -29,8 +29,9 @@ func (f sleepWakeRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, erro
 }
 
 type wakeCall struct {
-	GatewayID string
-	Reason    string
+	GatewayID    string
+	Reason       string
+	OccurredAtMs int64
 }
 
 type recordingWaker struct {
@@ -44,15 +45,15 @@ func newRecordingWaker() *recordingWaker {
 }
 
 func (w *recordingWaker) WakeAsync(gatewayID, reason string) {
-	call := wakeCall{GatewayID: gatewayID, Reason: reason}
+	w.WakeAsyncForEvent(gatewayID, reason, 0)
+}
+
+func (w *recordingWaker) WakeAsyncForEvent(gatewayID, reason string, at int64) {
+	call := wakeCall{GatewayID: gatewayID, Reason: reason, OccurredAtMs: at}
 	w.mu.Lock()
 	w.calls = append(w.calls, call)
 	w.mu.Unlock()
 	w.ch <- call
-}
-
-func (w *recordingWaker) WakeAsyncForEvent(gatewayID, reason string, _ int64) {
-	w.WakeAsync(gatewayID, reason)
 }
 
 func (w *recordingWaker) count() int {
@@ -68,13 +69,38 @@ type sleepWakeProxyFakeStore struct {
 	sleepStates    map[string]*platformstate.GatewaySleepState
 	recorded       []string
 	recordErr      error
+	durableOffset  int64
+	events         map[[32]byte]int64
+	started        chan int64
+	release        chan struct{}
 }
 
 func (s *sleepWakeProxyFakeStore) RecordMattermostWake(_ context.Context, gatewayID string, observedAt time.Time) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.started != nil {
+		s.started <- observedAt.UnixMilli() + s.durableOffset
+		<-s.release
+	}
 	s.recorded = append(s.recorded, gatewayID)
-	return observedAt.UnixMilli(), s.recordErr
+	return observedAt.UnixMilli() + s.durableOffset, s.recordErr
+}
+
+func (s *sleepWakeProxyFakeStore) RecordMattermostWebhook(ctx context.Context, gatewayID string, observedAt time.Time, key [32]byte) (int64, error) {
+	at, err := s.RecordMattermostWake(ctx, gatewayID, observedAt)
+	if err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.events == nil {
+		s.events = make(map[[32]byte]int64)
+	}
+	if old, ok := s.events[key]; ok {
+		return old, nil
+	}
+	s.events[key] = at
+	return at, nil
 }
 
 func (s *sleepWakeProxyFakeStore) FindWorkspaceChannelByMattermostID(_ context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error) {
@@ -131,6 +157,9 @@ func TestMattermostRestProxySpeculativeWakeOn2xxMutations(t *testing.T) {
 			gwID: {GatewayID: gwID, SleepState: platformstate.SleepStateSleeping},
 		},
 	}
+	store.started = make(chan int64, 1)
+	store.release = make(chan struct{}, 1)
+	store.durableOffset = 60000
 	credsCache := NewMMCredsCache(nil)
 	credsCache.Set("u1", mmToken, mmUserID)
 
@@ -221,9 +250,22 @@ func TestMattermostRestProxySpeculativeWakeOn2xxMutations(t *testing.T) {
 			if rec.Code != tc.status {
 				t.Fatalf("status = %d, want %d", rec.Code, tc.status)
 			}
+			var durableAt int64
+			select {
+			case durableAt = <-store.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("durable write never started")
+			}
+			select {
+			case early := <-waker.ch:
+				store.release <- struct{}{}
+				t.Fatalf("wake before persistence: %+v", early)
+			default:
+			}
+			store.release <- struct{}{}
 			select {
 			case got := <-waker.ch:
-				if got.GatewayID != gwID || got.Reason != tc.wantReason {
+				if got.GatewayID != gwID || got.Reason != tc.wantReason || got.OccurredAtMs != durableAt {
 					t.Fatalf("wake = %+v, want {%s %s}", got, gwID, tc.wantReason)
 				}
 			case <-time.After(2 * time.Second):

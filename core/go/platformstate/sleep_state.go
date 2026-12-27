@@ -1286,3 +1286,24 @@ func (r *SleepStateRepo) NextScheduledWakeAt(ctx context.Context, gatewayID, own
 		   AND access_grant->>'purpose'='owner-automation-schedule'`, gatewayID, ownerUID, nowMs).Scan(&next)
 	return next, err
 }
+
+// RememberWebhookTime pins the first observation across deliveries, even if
+// wake persistence fails and a different API replica handles the next attempt.
+// Collect a bounded batch of expired fingerprints with each new delivery.
+func (r *SleepStateRepo) RememberWebhookTime(ctx context.Context, gatewayID string, key [32]byte, observed int64) (int64, error) {
+	var at int64
+	err := r.session.QueryRow(ctx, "sleepState.rememberWebhookTime", `
+ WITH expired AS (
+   DELETE FROM $schema.gateway_wake_receipts WHERE ctid IN (
+     SELECT ctid FROM $schema.gateway_wake_receipts
+     WHERE expires_at < floor(extract(epoch FROM statement_timestamp())*1000)::bigint
+       AND (gateway_id,event_key) <> ($1::text,$2::bytea)
+     ORDER BY expires_at LIMIT 16 FOR UPDATE SKIP LOCKED
+   )
+ )
+ INSERT INTO $schema.gateway_wake_receipts AS saved (gateway_id,event_key,occurred_at_ms,expires_at)
+ VALUES ($1,$2,$3,floor(extract(epoch FROM statement_timestamp())*1000)::bigint+600000)
+ ON CONFLICT (gateway_id,event_key) DO UPDATE SET expires_at = GREATEST(saved.expires_at,EXCLUDED.expires_at)
+ RETURNING occurred_at_ms`, gatewayID, key[:], observed).Scan(&at)
+	return at, err
+}

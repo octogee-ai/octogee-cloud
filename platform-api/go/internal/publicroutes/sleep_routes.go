@@ -287,7 +287,10 @@ func NewSleepEdgeTicketVerifyHandler(deps SleepEdgeTicketVerifyDeps) http.Handle
 }
 
 type SleepMattermostWebhookDeps struct {
-	Store      MattermostSleepWakeStore
+	Store interface {
+		MattermostSleepWakeStore
+		RecordMattermostWebhook(context.Context, string, time.Time, [32]byte) (int64, error)
+	}
 	SleepWaker sleepwake.Waker
 	Secret     string
 	Logger     *servicelogger.Logger
@@ -417,7 +420,10 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 		// of the event so clock skew cannot make a fresh post look stale.
 		signedAt, _ := strconv.ParseInt(strings.TrimSpace(r.Header.Get(SleepWakeTimestampHeader)), 10, 64)
 		age := max(time.Duration(0), time.UnixMilli(signedAt).Sub(time.UnixMilli(payload.OccurredAtMs)))
-		occurredAtMs, err := deps.Store.RecordMattermostWake(r.Context(), gwID, received.Add(-age))
+		// Retries can be re-signed or re-encoded. Fingerprint the validated
+		// fields so an old delivery cannot move forward into the next cycle.
+		canonical, _ := json.Marshal(payload)
+		occurredAtMs, err := deps.Store.RecordMattermostWebhook(r.Context(), gwID, received.Add(-age), sha256.Sum256(canonical))
 		if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "wake_persistence_failed")
 			return

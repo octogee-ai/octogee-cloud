@@ -356,6 +356,7 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 
 	tsNow := strconv.FormatInt(now.UnixMilli(), 10)
 
+	store.durableOffset = 17
 	// 2. Valid metadata-only events wake sleeping / sleeping_prep / waking gateways.
 	for _, ev := range []string{"posted", "post_edited", "reaction_added"} {
 		body, _ := json.Marshal(map[string]any{
@@ -370,7 +371,7 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 		}
 		select {
 		case got := <-waker.ch:
-			if got.GatewayID != gwID || got.Reason != sleepwake.ReasonMattermostPost {
+			if got.GatewayID != gwID || got.Reason != sleepwake.ReasonMattermostPost || got.OccurredAtMs != now.UnixMilli()+store.durableOffset {
 				t.Fatalf("event %q wake=%+v, want {%s %s}", ev, got, gwID, sleepwake.ReasonMattermostPost)
 			}
 		case <-time.After(time.Second):
@@ -400,6 +401,17 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 		t.Fatalf("expected 0 wakes for awake gateway, got %d", waker.count()-wakesBefore)
 	}
 
+	t.Run("same signed delivery after new preparation", func(t *testing.T) {
+		initial := now
+		defer func() { now = initial }()
+		now = now.Add(2 * time.Second)
+		cutoff := initial.Add(time.Second).UnixMilli()
+		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
+		if rec := sendSigned(bodyAwake, tsNow, signMattermostWakeTest(secret, tsNow, bodyAwake)); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
+			t.Errorf("repeat delivery crossed into new preparation: %d %d", rec.Code, waker.count())
+		}
+	})
+	wakesBefore = waker.count()
 	// A retry still belongs to the previous cycle even with a fresh signature.
 	boundary := now.UnixMilli() - 100
 	store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleeping, ReplayFromMs: &boundary})
@@ -422,7 +434,8 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 	t.Run("slow producer sends a current event", func(t *testing.T) {
 		at := strconv.FormatInt(now.UnixMilli()-1000, 10)
 		before := waker.count()
-		if rec := sendSigned(retryBody, at, signMattermostWakeTest(secret, at, retryBody)); rec.Code != http.StatusAccepted || waker.count() != before+1 {
+		currentBody := bytes.ReplaceAll(retryBody, []byte("posted"), []byte("post_edited"))
+		if rec := sendSigned(currentBody, at, signMattermostWakeTest(secret, at, currentBody)); rec.Code != http.StatusAccepted || waker.count() != before+1 {
 			t.Errorf("current event lost to producer clock skew: code=%d count=%d", rec.Code, waker.count())
 		}
 	})

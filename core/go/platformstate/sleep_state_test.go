@@ -275,6 +275,19 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 		t.Fatalf("CreateRoot: %v", err)
 	}
 
+	// A retry on another connection must retain the first occurrence even
+	// when it arrives after a fresh sleep. New events have independent times.
+	for _, tc := range []struct {
+		key            byte
+		observed, want int64
+	}{
+		{1, 1100, 1100}, {1, 2100, 1100}, {2, 2200, 2200},
+	} {
+		at, err := store.SleepState.RememberWebhookTime(ctx, "gw-sleep-1", [32]byte{tc.key}, tc.observed)
+		if err != nil || at != tc.want {
+			t.Fatalf("webhook time = %d, want %d: %v", at, tc.want, err)
+		}
+	}
 	// Watch sleepState changes over change_log + LISTEN/NOTIFY.
 	sub, err := store.Watch(ctx, WatchRequest{Aggregate: "sleepState"}, WatchOptions{PollInterval: 100 * time.Millisecond})
 	if err != nil {
@@ -696,6 +709,7 @@ func TestPostgresSleepUpgradeAfterCommitAndRetry(t *testing.T) {
 	defer tx.Rollback(ctx)
 	// Exercise the actual upgrade SQL against a v40 snapshot and a later wake retry.
 	_, err = tx.Exec(ctx, Qualify(`SET LOCAL search_path TO $schema;
+ DROP TABLE gateway_wake_receipts;
  DROP TRIGGER gateway_replay_cycle ON gateway_sleep_state;
  DROP FUNCTION track_gateway_replay_cycle();
  ALTER TABLE gateway_sleep_state DROP COLUMN replay_from_ms;

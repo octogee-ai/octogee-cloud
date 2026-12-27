@@ -1952,6 +1952,17 @@ CREATE TRIGGER gateway_turn_capability_keys_revision BEFORE UPDATE ON gateway_tu
 		Version: 42,
 		Name:    "gateway-replay-boundary",
 		SQL: `
+-- Only event fingerprints and timing. Keep the first observed time across
+-- API replicas for the full signed delivery window, including clock skew.
+CREATE TABLE gateway_wake_receipts (
+  gateway_id text NOT NULL REFERENCES gateways(gateway_id) ON DELETE CASCADE,
+  event_key bytea NOT NULL,
+  occurred_at_ms bigint NOT NULL,
+  expires_at bigint NOT NULL,
+  PRIMARY KEY (gateway_id, event_key)
+);
+CREATE INDEX gateway_wake_receipts_expiry ON gateway_wake_receipts(expires_at);
+
 ALTER TABLE gateway_sleep_state ADD COLUMN replay_from_ms bigint;
 -- A legacy snapshot commit or wake retry has overwritten the preparation
 -- time. Start at the previous wake (creation for a first sleep). Activity
