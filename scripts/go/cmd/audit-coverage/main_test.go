@@ -15,6 +15,7 @@ func TestDirectCoverage(t *testing.T) {
       import "../same.ts"// adjacent line comment
       import {View} from "@/view?raw#dev";
       require("@shared/pkg");
+      require("../ignored" + suffix);
       // import "../ignored";
       /* import "../hot"; */
     `,

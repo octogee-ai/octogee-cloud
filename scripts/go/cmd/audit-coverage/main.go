@@ -14,12 +14,14 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
 var (
 	comments  = regexp.MustCompile(`(?ms)/\*.*?\*/|(^|[^:])//[^\n]*`)
-	imports   = regexp.MustCompile(`(?m)(?:\bfrom\s*|\b(?:import|require)\s*\(\s*|^[ \t]*import\s+)['"]([^'"\n]+)['"]`)
+	imports   = regexp.MustCompile(`(?m)(?:\bfrom\s*|\bimport\s*\(\s*|^[ \t]*import\s+)['"]([^'"\n]+)['"]`)
+	requires  = regexp.MustCompile(`\brequire\s*\(\s*['"]([^'"\n]+)['"]\s*\)`)
 	extension = regexp.MustCompile(`\.(?:tsx?|jsx?|mjs|cjs)$`)
 	spec      = regexp.MustCompile(`\.(?:spec|test)\.tsx?$`)
 )
@@ -98,8 +100,11 @@ func audit(root string, prefixes []string, changes map[string]int) (report, erro
 		if err != nil {
 			return err
 		}
-		for _, match := range imports.FindAllSubmatch(comments.ReplaceAll(data, []byte("$1")), -1) {
-			refs[resolve(name, string(match[1]))] = true
+		data = comments.ReplaceAll(data, []byte("$1"))
+		for _, pattern := range []*regexp.Regexp{imports, requires} {
+			for _, match := range pattern.FindAllSubmatch(data, -1) {
+				refs[resolve(name, string(match[1]))] = true
+			}
 		}
 		return nil
 	})
@@ -132,7 +137,7 @@ func audit(root string, prefixes []string, changes map[string]int) (report, erro
 func run(args []string) error {
 	flags := flag.NewFlagSet("audit-coverage", flag.ContinueOnError)
 	since := flags.String("since", "120d", "Git date or duration in days")
-	top := flags.Int("top", 25, "maximum changed files to show")
+	limit := flags.String("top", "25", "maximum changed files to show")
 	var paths, options []string
 	for len(args) > 0 {
 		arg := args[0]
@@ -154,7 +159,8 @@ func run(args []string) error {
 	if err := flags.Parse(options); err != nil {
 		return err
 	}
-	if *top < 0 {
+	top, err := strconv.Atoi(*limit)
+	if err != nil || top < 0 {
 		return fmt.Errorf("expected --top to be non-negative")
 	}
 	root, err := exec.Command("git", "rev-parse", "--show-toplevel").Output()
@@ -179,7 +185,7 @@ func run(args []string) error {
 	fmt.Printf("Coverage-risk audit — %d source files, %d test files, since=%s %s\n", r.sources, r.tests, *since, strings.Join(paths, ", "))
 	fmt.Printf("%d modules have no direct test imports (%d with zero churn).\n", len(r.hot)+r.cold, r.cold)
 	fmt.Println("  churn  loc   file")
-	for _, row := range r.hot[:min(*top, len(r.hot))] {
+	for _, row := range r.hot[:min(top, len(r.hot))] {
 		fmt.Printf("  %5d  %4d  %s\n", row.churn, row.lines, row.file)
 	}
 	fmt.Println("Check transitive coverage before adding tests.")

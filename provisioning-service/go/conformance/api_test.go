@@ -42,6 +42,8 @@ func TestRefusedWriteDoesNotConsumeOtherCallersQuota(t *testing.T) {
 		t.Fatal("missing positive Retry-After")
 	}
 	s.request(t, "GET", user("limited"), api, nil, 404).problem(t, "not-found")
+	s.request(t, "GET", list, api, nil, 200)
+	s.request(t, "GET", list, api, nil, 429).problem(t, "rate-limited")
 	for _, path := range []string{"/healthz", "/readyz"} {
 		s.request(t, "GET", path, "", nil, 200)
 	}
@@ -50,6 +52,19 @@ func TestRefusedWriteDoesNotConsumeOtherCallersQuota(t *testing.T) {
 		if !strings.Contains(string(metrics.data), name) {
 			t.Errorf("missing metric %s", name)
 		}
+	}
+}
+
+func TestReadyFilterExcludesPendingWork(t *testing.T) {
+	s := start(t, 1, "PROVISIONING_FAKE_HOST_DELAY_MS=600000")[0]
+	// The fake host is deliberately blocked beyond the graceful drain window.
+	t.Cleanup(func() { _ = s.cmd.Process.Kill() })
+	s.put(t, "pending", spec("pending"), 201)
+	if pending := s.get(t, list+"?ready=false").Items; len(pending) != 1 || pending[0].UID != "pending" {
+		t.Fatal("pending provisioning not listed")
+	}
+	if ready := s.get(t, list+"?ready=true").Items; len(ready) != 0 {
+		t.Fatal("ready list included pending provisioning")
 	}
 }
 

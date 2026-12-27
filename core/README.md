@@ -5,6 +5,14 @@ platform state, chat and Git hosts, or gateway operations. Import the modules
 your service needs. Install [`@octogee/shared`](https://www.npmjs.com/package/@octogee/shared)
 at the same version.
 
+## Upgrading agent-store operators
+
+This release removes the `@octogee/core/agent-store-credentials` subpath.
+That includes its revocation, ownership transfer and custody helpers.
+Check downstream imports before upgrading. Gateway login issuance and
+retirement run in the Go fleet controller. The remaining TypeScript
+credential fixture is for database tests only and is excluded from the build.
+
 ## Find a project's Gitea repository
 
 Which repository holds Lin's Garden Planner project if her username differs

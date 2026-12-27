@@ -197,6 +197,9 @@ func startReplicas(t *testing.T, count int, extra func(int) []string) []*service
 		}
 		cmd := exec.Command("sh", "-c", "exec "+command)
 		cmd.Dir = "../.."
+		// Wrappers can leave descendants holding the log pipes after the parent exits.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.WaitDelay = 2 * time.Second
 		cmd.Env = append(append(slices.Clone(env), extra(i)...), fmt.Sprintf("PROVISIONING_PORT=%d", addr.Port), fmt.Sprintf("HOSTNAME=replica-%d", i))
 		var output bytes.Buffer
 		cmd.Stdout = &output
@@ -205,11 +208,11 @@ func startReplicas(t *testing.T, count int, extra func(int) []string) []*service
 		done := make(chan struct{})
 		go func() { cmd.Wait(); close(done) }()
 		t.Cleanup(func() {
-			cmd.Process.Signal(syscall.SIGTERM)
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 			select {
 			case <-done:
 			case <-time.After(25 * time.Second):
-				cmd.Process.Kill()
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 				<-done
 				t.Error("shutdown timed out")
 			}
