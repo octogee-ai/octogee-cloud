@@ -106,6 +106,10 @@ func (d *deploymentReconciler) assignedSurge(ctx context.Context, s *sharedSessi
 	if err := d.verifySurgeBuild(ctx, s.root, payload, source, target); err != nil {
 		return err
 	}
+	// The standby opens store connections even before reporting healthy.
+	if err := d.withSharedLogin(ctx, s.root, nil); err != nil {
+		return err
+	}
 	sh, err := d.surge.ReadPodHealth(ctx, source, id)
 	if err != nil {
 		return err
@@ -125,10 +129,12 @@ func (d *deploymentReconciler) assignedSurge(ctx context.Context, s *sharedSessi
 	if th.Version != ref && th.Version != tag || !sh.HandoffReleased || sh.Status != "ready" || !s.surgeRoster(sh, th) {
 		return errors.New("waiting for exact signed surge rosters")
 	}
-	if _, err := d.freshPods(ctx, id, observed); err != nil {
-		return err
-	}
-	if err := s.change(ctx, "reserve", ""); err != nil {
+	if err := d.withSharedLogin(ctx, s.root, func(ctx context.Context) error {
+		if _, err := d.freshPods(ctx, id, observed); err != nil {
+			return err
+		}
+		return s.change(ctx, "reserve", "")
+	}); err != nil {
 		return err
 	}
 	check := func(ctx context.Context) error {

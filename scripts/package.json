@@ -7,14 +7,15 @@
   "type": "module",
   "scripts": {
     "with-platform-state": "node ops/with-platform-state.mjs",
-    "rotate-secret-store-key": "tsx ops/rotate-secret-store-key.ts",
-    "test": "npx vitest run __tests__",
-    "audit-coverage": "tsx ops/audit-coverage.ts",
-    "verify-silent-post": "tsx ops/verify-silent-post.ts",
-    "verify:mattermost-capability": "tsx ops/verify-mattermost-capability-artifact.ts",
+    "rotate-secret-store-key": "go -C ../core/go run ./cmd/rotate-secret-store-key",
+    "test": "go -C go test -race ./... && npx vitest run __tests__",
+    "sweep-orphaned-vms": "go -C ../core/go run ./cmd/sweep-orphaned-vms",
+    "audit-coverage": "go -C go run ./cmd/audit-coverage",
+    "verify-silent-post": "sh ops/verify-silent-post.sh",
+    "verify:mattermost-capability": "go -C go run ./cmd/verify-mattermost-capability",
     "audit-duplication": "node ops/audit-duplication.mjs",
     "gate": "tsx ci/factory-deny-list-scan.ts ..",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && (cd go && test -z \"$(gofmt -l .)\" && go vet ./...)"
   },
   "nativeModules": [],
   "dependencies": {
@@ -24,14 +25,12 @@
     "google-auth-library": "^11.4.1",
     "picocolors": "1.1.1",
     "tsx": "^4.23.16",
-    "ws": "^8.23.2",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@octogee/core-testing": "workspace:*",
     "@types/node": "^26.6.12",
     "@types/supertest": "^7.2.1",
-    "@types/ws": "^8.18.1",
     "esbuild": "^0.28.1",
     "supertest": "^7.3.2",
     "typescript": "^7.0.2",

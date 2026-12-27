@@ -1,6 +1,4 @@
 import { createServiceLogger } from "@octogee/shared/server/service-logger";
-import { assertPlatformDatabaseTarget } from "./platform-state/postgres/deployment-target.js";
-import { DEFAULT_PLATFORM_STATE_SCHEMA } from "./platform-state/postgres/migrate.js";
 import {
   createPlatformStatePool,
   platformDatabaseSettingsFromEnvironment,
@@ -25,23 +23,13 @@ function createRuntimePostgresSecretStore(environment: Environment) {
     applicationName: "runtime-secret-store",
     logger,
   });
-  return { store: createPostgresSecretStore(pool, keys), pool };
-}
-
-export async function rotateRuntimeSecretStoreKey(targetId: string, environment: Environment = process.env) {
-  const { pool, store } = createRuntimePostgresSecretStore(environment);
-  try {
-    await assertPlatformDatabaseTarget(pool, targetId, DEFAULT_PLATFORM_STATE_SCHEMA);
-    return await store.rotate();
-  } finally {
-    await pool.end();
-  }
+  return createPostgresSecretStore(pool, keys);
 }
 
 export function createRuntimeSecretStore(environment: Environment = process.env): SecretStore {
   const backend = environment.SECRET_STORE_BACKEND ?? "postgres";
   if (backend === "secret-manager") return secretManager;
-  if (backend === "postgres") return createRuntimePostgresSecretStore(environment).store;
+  if (backend === "postgres") return createRuntimePostgresSecretStore(environment);
   throw new Error(`invalid SECRET_STORE_BACKEND: ${backend}`);
 }
 

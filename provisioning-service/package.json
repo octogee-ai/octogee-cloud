@@ -8,18 +8,8 @@
   "scripts": {
     "build": "mkdir -p dist && (cd go && CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o ../dist/provisioning-service .)",
     "start": "./dist/provisioning-service",
-    "typecheck": "tsc --noEmit -p tsconfig.conformance.json && (cd go && test -z \"$(gofmt -l .)\" && go vet ./...)",
-    "test": "(cd go && go test -race -timeout 120s ./...) && vitest run --passWithNoTests",
-    "conformance": "npm run build && vitest run --config vitest.conformance.config.ts"
-  },
-  "dependencies": {
-    "@octogee/shared": "workspace:*",
-    "pg": "^8.23.1"
-  },
-  "devDependencies": {
-    "@types/node": "^26.6.12",
-    "@types/pg": "^8.23.1",
-    "typescript": "^7.0.2",
-    "vitest": "^5.1.2"
+    "typecheck": "cd go && test -z \"$(gofmt -l .)\" && go vet ./...",
+    "test": "cd go && go test -race -timeout 120s ./internal/... .",
+    "conformance": ": \"${PROVISIONING_CONFORMANCE_DSN:?Set a disposable PostgreSQL DSN}\" && npm run build && cd go && go test -count=1 -race -timeout 8m ./conformance"
   }
 }

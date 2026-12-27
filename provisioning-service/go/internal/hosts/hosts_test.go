@@ -458,6 +458,25 @@ func (s *fakeMMServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func TestIssueTokenRejectsIncompleteMint(t *testing.T) {
+	for _, body := range []string{`null`, `{"id":"created"}`, `{"token":""}`, `{"token":42}`} {
+		t.Run(body, func(t *testing.T) {
+			client, closeServer := newPipeServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/api/v4/users/coach/tokens" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				_, _ = io.WriteString(w, body)
+			}))
+			defer closeServer()
+			host := NewMattermostChatHost(MattermostConfig{BaseURL: "http://chat.invalid", HTTPClient: client})
+			token, err := host.IssueAgentToken(t.Context(), "coach")
+			if err == nil || GetHostErrorKind(err) != HostErrorTransient || token != "" {
+				t.Errorf("expected retryable mint failure without a token, got error %v", err)
+			}
+		})
+	}
+}
+
 func TestMattermostChatHostFullFlowAndEdgeCases(t *testing.T) {
 	mm := newFakeMMServer()
 	avatarURL := "https://images.invalid/lin.png"
@@ -541,6 +560,14 @@ func TestMattermostChatHostFullFlowAndEdgeCases(t *testing.T) {
 	if err != nil || botTok == "" {
 		t.Fatalf("IssueAgentToken failed: %v", err)
 	}
+
+	mm.mu.Lock()
+	if len(mm.tokens) != 2 ||
+		mm.tokens[0]["user_id"] != uid || mm.tokens[0]["description"] != "Octogee workspace chat" ||
+		mm.tokens[1]["user_id"] != botID || mm.tokens[1]["description"] != "Octogee coach agent (OpenClaw)" {
+		t.Error("issued tokens cannot be attributed to the right account during rotation")
+	}
+	mm.mu.Unlock()
 
 	httpAvatar := "http://images.invalid/lin.png"
 	_, warnHTTP, err := host.EnsureUser(ctx, ChatUserInput{

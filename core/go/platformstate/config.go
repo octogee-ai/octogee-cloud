@@ -101,6 +101,15 @@ type ConfigRepo struct {
 }
 
 func (r *ConfigRepo) GetOrchestrator(ctx context.Context) (*OrchestratorConfig, error) {
+	return r.orchestrator(ctx, true)
+}
+
+// GetStoredOrchestrator preserves a missing autoscaling pair for conditional imports.
+func (r *ConfigRepo) GetStoredOrchestrator(ctx context.Context) (*OrchestratorConfig, error) {
+	return r.orchestrator(ctx, false)
+}
+
+func (r *ConfigRepo) orchestrator(ctx context.Context, defaults bool) (*OrchestratorConfig, error) {
 	row, err := SelectByKey(ctx, r.session, "config.orchestrator.get", RecordTarget{Table: orchestratorTable, Key: []any{orchestratorID}})
 	if err != nil || row == nil {
 		return nil, err
@@ -115,7 +124,9 @@ func (r *ConfigRepo) GetOrchestrator(ctx context.Context) (*OrchestratorConfig, 
 	} else if !hasEnabled || !hasLimit || perGW < 2 {
 		return nil, &MalformedRecordError{Record: RecordKey{Aggregate: orchestratorTable.Aggregate, Key: orchestratorID}, Detail: "invalid shared gateway autoscaling configuration"}
 	}
-	c.SharedGatewayAutoscaling = &SharedGatewayAutoscalingConfig{Enabled: enabled, BuildersPerGateway: perGW}
+	if defaults || hasEnabled {
+		c.SharedGatewayAutoscaling = &SharedGatewayAutoscalingConfig{Enabled: enabled, BuildersPerGateway: perGW}
+	}
 	c.SizingProfiles, _ = row["sizing_profiles"].(map[string]any)
 	if c.SizingProfiles == nil {
 		c.SizingProfiles = map[string]any{}
