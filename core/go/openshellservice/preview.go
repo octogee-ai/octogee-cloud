@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/jackc/pgx/v5"
@@ -47,6 +48,7 @@ type AuditPreview struct {
 type auditSnapshot struct {
 	policy   AuditPolicy
 	events   []usage.Event
+	pending  usage.Quarantine
 	receipts map[string]usage.AuditReceipt
 }
 
@@ -68,7 +70,7 @@ func (a UsageArchive) PreviewAudit(ctx context.Context, q usage.Query, proofs []
 
 // Join the completed claims and historical workspace bindings in exactly
 // the same read-only snapshot as the signed clock and usage checks.
-func (s *auditSnapshot) read(ctx context.Context, tx pgx.Tx, q usage.Query, events []usage.Event) error {
+func (s *auditSnapshot) read(ctx context.Context, tx pgx.Tx, q usage.Query, data projectionInput) error {
 	var insufficient bool
 	// Earlier days in a multi-day report must survive through the same
 	// horizon as the final day. A nil policy means no expiry.
@@ -90,9 +92,9 @@ func (s *auditSnapshot) read(ctx context.Context, tx pgx.Tx, q usage.Query, even
 		return err
 	}
 	defer rows.Close()
-	s.events = events
+	s.events, s.pending = data.events, data.pending
 	s.receipts = make(map[string]usage.AuditReceipt)
-	var boundaries map[string]boundarySession
+
 	for n := 0; rows.Next(); n++ {
 		if n >= liveReplay {
 			return ErrReportLimit
@@ -107,91 +109,36 @@ func (s *auditSnapshot) read(ctx context.Context, tx pgx.Tx, q usage.Query, even
 			r.TenantID != q.TenantID || r.BuilderID != q.BuilderID {
 			return pool.ErrConflict
 		}
-		// The owner replay cap and structural checks cover all history.
-		// Only in-scope results depend on retained placement bindings.
-		callbackInWindow := r.FromMS < q.ToMS && (r.ToMS > q.FromMS || r.FromMS == q.FromMS)
-		sessionInWindow := callbackInWindow
-		if nearBoundary(r, q) {
-			if boundaries == nil {
-				boundaries = boundarySessions(events)
-			}
-			// Only a matched session can move an observation across an
-			// edge. Orphans retain their raw interval and block comparison.
-			if pair := boundaries[r.SessionID]; pair.matches(r) {
-				sessionInWindow = pair.start.UnixMS < q.ToMS && pair.stop.UnixMS > q.FromMS
-			}
-		}
-		// A claim touching either window must prove its own identity.
-		// A copied session ID alone cannot excuse an unmatched claim.
-		if !callbackInWindow && !sessionInWindow {
+		// Include callback samples just outside the window until their
+		// complete workload is known. Unrelated history still counts
+		// against the replay cap but need not have a live placement.
+		if r.ToMS < q.FromMS-callbackSlackMS || r.FromMS > q.ToMS+callbackSlackMS {
 			continue
 		}
 		key := sha256.Sum256([]byte(r.SessionID))
 		expected, err := r.Runtime().Binding()
 		if err != nil || r.WorkspaceID != workspace || !bytes.Equal(id, key[:]) || !bytes.Equal(binding, expected[:]) {
-			return pool.ErrConflict
+			if overlapsAudit(q, r.FromMS, r.ToMS) {
+				return pool.ErrConflict
+			}
+			// An invalid out-of-window claim cannot satisfy a job inside it.
+			continue
 		}
-		if sessionInWindow {
-			s.receipts[r.SessionID] = r
-		}
+		s.receipts[r.SessionID] = r
 	}
 	return rows.Err()
 }
 
 const callbackSlackMS = 2
 
-type boundarySession struct {
-	start, stop *usage.Event
-	ambiguous   bool
-}
-
-func nearBoundary(r usage.AuditReceipt, q usage.Query) bool {
-	return r.ToMS >= q.FromMS-callbackSlackMS && r.FromMS <= q.ToMS+callbackSlackMS &&
-		(r.FromMS <= q.FromMS+callbackSlackMS || r.ToMS >= q.ToMS-callbackSlackMS)
+// A zero-duration interval belongs to the window opening at that instant.
+func overlapsAudit(q usage.Query, start, stop int64) bool {
+	return start < q.ToMS && (stop > q.FromMS || start == q.FromMS)
 }
 
 func withinSession(r usage.AuditReceipt, start, stop int64) bool {
 	return r.FromMS >= start-callbackSlackMS && r.ToMS <= stop+callbackSlackMS &&
 		r.ToMS-r.FromMS <= stop-start+callbackSlackMS
-}
-
-// Index only when the callback could be rounded across a query edge.
-// The journal may be unordered. A bare stop is insufficient to move a
-// receipt into a previous window, and a controller session cannot resume.
-func boundarySessions(events []usage.Event) map[string]boundarySession {
-	m := make(map[string]boundarySession)
-	for i := range events {
-		e := &events[i]
-		b := m[e.SessionID]
-		switch e.Kind {
-		case usage.SessionStart:
-			b.ambiguous = b.ambiguous || b.start != nil
-			b.start = e
-		case usage.SessionStop:
-			b.ambiguous = b.ambiguous || b.stop != nil
-			b.stop = e
-		default:
-			continue
-		}
-		m[e.SessionID] = b
-	}
-	return m
-}
-
-func (p boundarySession) matches(r usage.AuditReceipt) bool {
-	a, b := p.start, p.stop
-	if p.ambiguous || a == nil || b == nil || a.AttemptID != b.AttemptID || a.Sequence >= b.Sequence ||
-		a.UnixMS >= b.UnixMS || !withinSession(r, a.UnixMS, b.UnixMS) ||
-		b.UnixMS-a.UnixMS != b.MonotonicMS-a.MonotonicMS {
-		return false
-	}
-	for _, e := range []*usage.Event{a, b} {
-		if e.WorkerID != r.WorkerID || e.BootID != r.BootID || e.PlacementID != r.PlacementID ||
-			e.Epoch != int64(r.Epoch) || e.WorkloadID != r.WorkloadID {
-			return false
-		}
-	}
-	return true
 }
 
 type auditKey struct {
@@ -204,7 +151,7 @@ type auditEvents struct{ WorkloadStart, SessionStart, SessionStop, WorkloadStop 
 // A controller assignment runs once. The meter takes distinct samples at
 // both boundaries. Allow two milliseconds for truncation of the host wall
 // and monotonic clocks. Preserve every original duration.
-func (j *auditEvents) matches(r usage.AuditReceipt, active int64) bool {
+func (j *auditEvents) matches(r usage.AuditReceipt) bool {
 	if j == nil {
 		return false
 	}
@@ -214,40 +161,74 @@ func (j *auditEvents) matches(r usage.AuditReceipt, active int64) bool {
 		w.AttemptID == z.AttemptID && a.AttemptID == b.AttemptID && a.SessionID == r.SessionID && b.SessionID == r.SessionID &&
 		// Active time is projected from this exact pair on one anchored
 		// journal clock. Only the callback sampled an independent clock.
-		b.MonotonicMS-a.MonotonicMS == active && withinSession(r, a.UnixMS, b.UnixMS)
+		b.MonotonicMS-a.MonotonicMS == b.UnixMS-a.UnixMS && withinSession(r, a.UnixMS, b.UnixMS)
 }
 
-func (s auditSnapshot) reconcile(w WitnessedReport) (AuditPreview, error) {
-	q := w.Report.Query
+// Pair a whole dispatch before choosing its window. A session can
+// round to zero while its enclosing workload occupies a millisecond.
+func (s auditSnapshot) dispatches(q usage.Query) (map[string]*auditEvents, error) {
 	traces := make(map[auditKey][]*usage.Event)
 	for i := range s.events {
 		e := &s.events[i]
 		if e.Kind == usage.AllocationStart || e.Kind == usage.AllocationStop {
 			continue
 		}
-		start := e.Kind == usage.WorkloadStart || e.Kind == usage.SessionStart
-		if start && (e.UnixMS < q.FromMS || e.UnixMS >= q.ToMS) || !start && (e.UnixMS <= q.FromMS || e.UnixMS > q.ToMS) {
-			continue
-		}
 		k := auditKey{e.WorkerID, e.BootID, e.PlacementID, e.WorkloadID, e.Epoch}
 		traces[k] = append(traces[k], e)
 	}
-	// A placement may reuse a workload ID after an earlier job returns.
-	// Busy placements cannot dispatch concurrent jobs under this key.
 	jobs := make(map[string]*auditEvents)
 	for _, trace := range traces {
-		if len(trace)%4 != 0 {
-			return AuditPreview{}, pool.ErrConflict
-		}
 		slices.SortFunc(trace, func(a, b *usage.Event) int { return cmp.Compare(a.Sequence, b.Sequence) })
-		for len(trace) >= 4 {
-			id := trace[1].SessionID
-			if jobs[id] != nil {
-				return AuditPreview{}, pool.ErrConflict
+		for len(trace) > 0 {
+			// A failed preflight may have only workload evidence. Never
+			// join it to the next use of the same workload ID.
+			if len(trace) < 4 || trace[0].Kind != usage.WorkloadStart || trace[1].Kind != usage.SessionStart ||
+				trace[2].Kind != usage.SessionStop || trace[3].Kind != usage.WorkloadStop {
+				e := trace[0]
+				start := e.Kind == usage.WorkloadStart || e.Kind == usage.SessionStart
+				if (start && e.UnixMS >= q.FromMS && e.UnixMS < q.ToMS) || (!start && e.UnixMS > q.FromMS && e.UnixMS <= q.ToMS) {
+					return nil, pool.ErrConflict
+				}
+				trace = trace[1:]
+				continue
 			}
-			jobs[id] = &auditEvents{trace[0], trace[1], trace[2], trace[3]}
+			j := &auditEvents{trace[0], trace[1], trace[2], trace[3]}
 			trace = trace[4:]
+			id := j.SessionStart.SessionID
+			from, to := j.WorkloadStart.UnixMS, j.WorkloadStop.UnixMS
+			r, ok := s.receipts[id]
+
+			matches := ok && j.matches(r) &&
+				!s.pending.Starts[j.WorkloadStart.Key()] && !s.pending.Starts[j.SessionStart.Key()] &&
+				!s.pending.Stops[j.SessionStop.Key()] && !s.pending.Stops[j.WorkloadStop.Key()]
+			if !overlapsAudit(q, from, to) {
+				// A verified callback can round across an edge. Only its
+				// own dispatch may move it out of the raw callback window.
+				if matches && overlapsAudit(q, r.FromMS, r.ToMS) {
+					delete(s.receipts, id)
+				}
+				continue
+			}
+			if jobs[id] != nil || from < q.FromMS || to > q.ToMS || !matches {
+				return nil, pool.ErrConflict
+			}
+			jobs[id] = j
 		}
+	}
+	return jobs, nil
+}
+
+func (s auditSnapshot) reconcile(w WitnessedReport) (AuditPreview, error) {
+	q := w.Report.Query
+	jobs, err := s.dispatches(q)
+	if err != nil {
+		return AuditPreview{}, err
+	}
+	// The projection only lists positive sessions. Check zero length
+	// dispatches too, without adding them to the metered report.
+	active := make(map[string]int64, len(w.Report.Sessions))
+	for _, session := range w.Report.Sessions {
+		active[session.SessionID] = session.ActiveMS
 	}
 
 	// Hash deterministic, session-ordered evidence. Exclude the snapshot
@@ -260,10 +241,10 @@ func (s auditSnapshot) reconcile(w WitnessedReport) (AuditPreview, error) {
 		}
 	}
 	var auditMS, running int64
-	for _, session := range w.Report.Sessions {
-		r, ok := s.receipts[session.SessionID]
-		j := jobs[session.SessionID]
-		if !ok || !j.matches(r, session.ActiveMS) {
+	for _, id := range slices.Sorted(maps.Keys(jobs)) {
+		r, ok := s.receipts[id]
+		j := jobs[id]
+		if !ok || j.SessionStop.MonotonicMS-j.SessionStart.MonotonicMS != active[id] {
 			return AuditPreview{}, pool.ErrConflict
 		}
 		if err := enc.Encode(r); err != nil {
@@ -274,11 +255,16 @@ func (s auditSnapshot) reconcile(w WitnessedReport) (AuditPreview, error) {
 		}
 		auditMS += r.ToMS - r.FromMS
 		running += j.WorkloadStop.UnixMS - j.WorkloadStart.UnixMS
-		delete(s.receipts, session.SessionID)
-		delete(jobs, session.SessionID)
+		delete(s.receipts, id)
+		delete(active, id)
 	}
-	if len(jobs) > 0 || len(s.receipts) > 0 || running != w.Report.RunningMS {
+	if len(active) > 0 || running != w.Report.RunningMS {
 		return AuditPreview{}, pool.ErrConflict
+	}
+	for _, r := range s.receipts {
+		if overlapsAudit(q, r.FromMS, r.ToMS) {
+			return AuditPreview{}, pool.ErrConflict
+		}
 	}
 	ms := w.Report.BuilderMS
 	return AuditPreview{WitnessedReport: w, Kind: usage.PlacementAudit, Provisional: true,

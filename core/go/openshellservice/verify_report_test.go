@@ -284,4 +284,42 @@ func previewAudits(t *testing.T, s *Service, a UsageArchive, q usage.Query, proo
 	if covered.RetainUntilMS != endDay.AddDate(0, 0, 91).UnixMilli() || covered.BuilderSeconds != resumed.BuilderSeconds {
 		t.Fatal("unexpected two-day retention horizon or usage", covered)
 	}
+	t.Run("zero length session at shared edge", func(t *testing.T) {
+		var extra []usage.Event
+		for _, job := range []struct {
+			id string
+			at [4]int64
+		}{
+			{"instant", [4]int64{5000, 5000, 5000, 5001}},
+			{"later", [4]int64{5010, 5011, 5031, 5032}},
+		} {
+			for i, kind := range []string{usage.WorkloadStart, usage.SessionStart, usage.SessionStop, usage.WorkloadStop} {
+				e := rows[0]
+				e.Sequence = int64(len(rows) + len(again) + len(extra) + 1)
+				e.UnixMS += job.at[i]
+				e.MonotonicMS += job.at[i]
+				e.Kind, e.WorkloadID, e.AttemptID = kind, job.id, "work-"+job.id
+				if i == 1 || i == 2 {
+					e.SessionID, e.AttemptID = job.id, "session-"+job.id
+				}
+				extra = append(extra, e)
+			}
+		}
+		requireOK(t, s.Collect(ctx, "node", extra))
+		add("later", 5012, 5030)
+		left, right := q, q
+		left.ToMS, right.FromMS = extra[0].UnixMS, extra[0].UnixMS
+		if _, err := a.PreviewAudit(ctx, right, proofs, p); !errors.Is(err, pool.ErrConflict) {
+			t.Fatal("unwitnessed point accepted", err)
+		}
+		add("instant", 5000, 5000)
+		before, err := a.PreviewAudit(ctx, left, proofs, p)
+		if err != nil || before.BuilderSeconds != resumed.BuilderSeconds || before.AuditMS != resumed.AuditMS {
+			t.Errorf("point affected preceding report: %v", err)
+		}
+		after, err := a.PreviewAudit(ctx, right, proofs, p)
+		if err != nil || after.BuilderSeconds != "0.020" || after.Report.SessionMS != 20 || after.Report.RunningMS != 22 || after.AuditMS != 18 {
+			t.Errorf("point changed measured duration: %v", err)
+		}
+	})
 }

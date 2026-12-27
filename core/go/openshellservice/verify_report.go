@@ -75,7 +75,7 @@ func (a UsageArchive) witnessReport(ctx context.Context, q usage.Query, proofs [
 		return empty, err
 	}
 	if audit != nil {
-		if err = audit.read(ctx, tx, q, data.events); err != nil {
+		if err = audit.read(ctx, tx, q, data); err != nil {
 			return empty, err
 		}
 	}
