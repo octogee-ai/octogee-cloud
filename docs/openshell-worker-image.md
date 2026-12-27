@@ -1,6 +1,8 @@
 # TEST OpenShell worker image candidate
 
-**Blocked for deployment.** The [offline recipe](../desktop/image/openshell-worker) stages the launcher separately from the workspace runtime. The reviewed digest is unset, so the service exits before contacting metadata or reading a token. Do not apply worker image labels, activate a route or publish this candidate. Shared exec and process stay disabled.
+**Blocked for deployment.** The [offline recipe](../desktop/image/openshell-worker) stages the launcher separately from the workspace runtime. The launcher accepts only the workspace entry from the [attested build](https://github.com/octogee-ai/octogee-cloud/actions/runs/52128761907). With that entry present, the service can contact metadata. Keep it offline until the pin, base image and boot checks are complete. Do not apply worker image labels, activate a route or publish this candidate. Shared exec and process stay disabled.
+
+For this pin review, verify the [original record](openshell-releases/workspace-entry-8f3991846.json) against Cloud main commit `6615c47d810163bdaced5853efb25e482a028c65`. Compare the [pinned manifest](openshell-releases/workspace-entry-8f3991846-pinned.json) with two new independent assemblies. The proposed manifest SHA-256 is `2032d218956c46f003faed5f8ef2b4fd59383fa5c8e1d85676e5c2c2357aea15`. Require review of this changed manifest before using it for offline image verification.
 
 ## Why the release binary cannot be used directly
 
@@ -23,7 +25,7 @@ python3.13 -I -m pip download --only-binary=:all: --no-deps --require-hashes -r 
 python3.13 -IBS package_runtime.py "$INPUTS" "$NEW_DIRECTORY"
 ```
 
-The tool hashes every input before use and excludes the compiler from the result. The entry script binds the relative names, permissions and content of runtime files, including native modules and the gateway binary. Record its printed SHA-256 independently. Repeat the assembly and [verify Cloud build provenance](openshell-offline-release.md#verify-github-build-provenance) before proposing a pin. After the base staging step, install the complete output directory as `/usr/lib/openshell-worker/runtime` on the isolated offline volume with root ownership, preserving modes and prohibiting links. The Python interpreter, Debian cryptography dependencies, launcher and rollback library belong to the separately trusted base image. Authenticate the base, package and systemd policy together. A later reviewed change must pin the entry digest in `worker.py`. Never read a pin from metadata or automatically bless a package built by CI.
+The tool hashes every input before use and excludes the compiler from the result. The entry script binds the relative names, permissions and content of runtime files, including native modules and the gateway binary. Record its printed SHA-256 independently. Repeat the assembly and [verify Cloud build provenance](openshell-offline-release.md#verify-github-build-provenance) before proposing a pin. After the base staging step, install the complete output directory as `/usr/lib/openshell-worker/runtime` on the isolated offline volume with root ownership, preserving modes and prohibiting links. The Python interpreter, Debian cryptography dependencies, launcher and rollback library belong to the separately trusted base image. Authenticate the base, package and systemd policy together. For each new entry, repeat qualification and review the updated digest in `worker.py` in a separate change. Never read a pin from metadata or automatically bless a package built by CI.
 
 Keep the installed tree read-only. Replace images offline and never update files in place. The entry holds the same directory descriptor through verification, imports and gateway launch so a rename cannot redirect a running worker to a different package.
 
@@ -68,7 +70,7 @@ The script pins the mount directory by file descriptor, checks the device link, 
 
 ## Initialize an empty realm offline
 
-After an independent review has pinned the entry digest in the launcher, mount the bound disk on the isolated preparation host at the same path before first use. Both initialization and recovery require this pin and the verified entry descriptor. This unpinned candidate refuses both commands. Run the launcher as UID and GID 59243 with umask 0077 and a private mode 0700 volatile directory at `/run/openshell-worker`. Use an isolated network namespace with loopback only.
+After the launcher pin passes review, mount the bound disk on the isolated preparation host at the same path before first use. Both initialization and recovery require this pin and the verified entry descriptor. Run the launcher as UID and GID 59243 with umask 0077 and a private mode 0700 volatile directory at `/run/openshell-worker`. Use an isolated network namespace with loopback only.
 
 ```sh
 /usr/bin/python3 -IB /usr/lib/openshell-worker/worker.py initialize --worker alpha --sentinel-name inventory-marker
