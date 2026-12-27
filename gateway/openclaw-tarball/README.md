@@ -360,7 +360,8 @@ was cancelled before any jobs ran. The most recent [full green run](https://gith
 on `0afc1c84c2a4` passed 154 jobs and skipped 16.
 
 The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261226-pm)
-ends at `854e13b5e20c21fd3cfd8e5719012cd7385c9895`. Range-diff paired all
+ends at [`854e13b5e20c`](https://github.com/ceckert/openclaw/commit/854e13b5e20c21fd3cfd8e5719012cd7385c9895).
+Range-diff paired all
 27 commits from `7fc51d68d26b..a4b9f1e087c` (22 unchanged, five adapted).
 This includes the sleep/wake RPCs from [#1782](https://github.com/octogee-ai/octogee-cloud/pull/1782).
 The two additional commits regenerate baselines and fix config recovery,
@@ -423,16 +424,20 @@ The Bun contribution is tracked separately.
 | [#228206](https://github.com/openclaw/openclaw/pull/228206#issuecomment-7871682946) | `337b2b4c52c8` | [#226726](https://github.com/openclaw/openclaw/pull/226726#issuecomment-7832448745) | `5b1d27e328a5` |
 | [#230685](https://github.com/openclaw/openclaw/pull/230685#issuecomment-7966049275) | `22f745afc7c2` | [Bun #51326](https://github.com/oven-sh/bun/pull/51326) | `7aa482b92c7e` |
 
-[Linux x64 AOT build 52054351138](https://github.com/octogee-ai/octogee-cloud/actions/runs/52054351138)
-passed with Bun `1.5.0+9749a871a` and eight patches. The three
-[prerelease assets](https://github.com/ceckert/openclaw/releases/tag/gateway-854e13b5e20c-20261226)
+[Linux x64 AOT build 52063454195](https://github.com/octogee-ai/octogee-cloud/actions/runs/52063454195)
+passed with Bun `1.5.0+9749a871a` and eight patches. The earlier
+[build 52054351138](https://github.com/octogee-ai/octogee-cloud/actions/runs/52054351138)
+also passed. Regenerating 0010 with its prior 11-character Git index format
+preserved all three patched files byte for byte and changed the patch digest,
+requiring a new archive. The initial [mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-854e13b5e20c-20261226)
+remains intact. The final [prerelease assets](https://github.com/ceckert/openclaw/releases/tag/gateway-854e13b5e20c-20261226-aot)
 and generation-specific Cloud Storage readbacks matched the local hashes.
 
 | Object | Generation | SHA-256 |
 | --- | --- | --- |
 | `openclaw-fork-4aeba5d4.tgz` | `1798347689682339` | `4aeba5d4dd08c32feb84766c01e61f5823aaff8835b76997fa23e36be0fde05a` |
 | `openclaw-mattermost-7856ac75.tgz` | `1798347372607620` | `7856ac752f54c84fb69d800c8dcacab8ac93c74bff11ceb03d11a7eb3a63a3ce` |
-| `openclaw-aot-9e432022.tgz` | `1798347658496574` | `9e43202236c6d43e741b23bb5a63b57fbea5810925068196e64521355f6364f3` |
+| `openclaw-aot-6e51972e.tgz` | `1798352799814669` | `6e51972e53e1345125eb69cc447220521c2ea61a8603c8ef36a7bdc3c255adbd` |
 
 The December 27 UTC OpenRouter snapshot contains 306 models. The TypeScript
 catalog and all three Go mirrors are synchronized. The core mirror already
@@ -441,7 +446,7 @@ deferred. No new direct candidates were found.
 
 - [Installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/a0b41184-430b-440a-b0df-5921e5b26386?project=octogee) passed on the first attempt, including 25 staged and 25 installed npm controls.
 - [PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/101be9a3-e106-4bc1-8cc1-862bccd0b319?project=octogee) passed on the first attempt from `openclaw-fork-ff0f8c62.tgz#1794261747834210` (`e9c9cd30ff6d`). Five tests passed and one was skipped. Only `sourceSha` changed in the agent catalog (generation `1798348929795121`) and Builder state catalog (generation `1798348929856797`).
-- The Cloud PR records image qualification for its exact head.
+- [Initial image qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/37031c46-9b3b-4a54-b9e5-7fa9cfa35c73?project=octogee) passed on `52564b52b079`. The Cloud PR records image qualification for the final archive and head.
 
 ### December 26 sleep/wake lifecycle RPCs overlay
 

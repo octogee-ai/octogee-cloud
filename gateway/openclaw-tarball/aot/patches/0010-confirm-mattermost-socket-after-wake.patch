@@ -1,5 +1,5 @@
 diff --git a/extensions/mattermost/src/channel-actions-setup-status.contract.test.ts b/extensions/mattermost/src/channel-actions-setup-status.contract.test.ts
-index f082c4190c4ff794fdcbaa86bb0837a59844bb62..4fb5ec080b5ca5d309c1c9f108f915c14de71334 100644
+index f082c4190c4..4fb5ec080b5 100644
 --- a/extensions/mattermost/src/channel-actions-setup-status.contract.test.ts
 +++ b/extensions/mattermost/src/channel-actions-setup-status.contract.test.ts
 @@ -50,7 +50,12 @@ installChannelStatusContractSuite({
@@ -26,7 +26,7 @@ index f082c4190c4ff794fdcbaa86bb0837a59844bb62..4fb5ec080b5ca5d309c1c9f108f915c1
          });
        },
 diff --git a/extensions/mattermost/src/mattermost/monitor-websocket.test.ts b/extensions/mattermost/src/mattermost/monitor-websocket.test.ts
-index a5e409284bb5e82feefcf5d87cd36109144a2f3b..1b39aba9f2ee08b95515f4e058b85f6f960f0da3 100644
+index a5e409284bb..1b39aba9f2e 100644
 --- a/extensions/mattermost/src/mattermost/monitor-websocket.test.ts
 +++ b/extensions/mattermost/src/mattermost/monitor-websocket.test.ts
 @@ -34,7 +34,7 @@ class FakeWebSocket extends EventEmitter {
@@ -209,7 +209,7 @@ index a5e409284bb5e82feefcf5d87cd36109144a2f3b..1b39aba9f2ee08b95515f4e058b85f6f
    await vi.advanceTimersByTimeAsync(10_000);
    expect(socket.terminateCalls).toBe(1);
 diff --git a/extensions/mattermost/src/mattermost/monitor-websocket.ts b/extensions/mattermost/src/mattermost/monitor-websocket.ts
-index 2339c9df11d759a01d5f4007d0729f58b2278c4f..f2b6b8976b83b499eee0e180655af339295c7545 100644
+index 2339c9df11d..f2b6b8976b8 100644
 --- a/extensions/mattermost/src/mattermost/monitor-websocket.ts
 +++ b/extensions/mattermost/src/mattermost/monitor-websocket.ts
 @@ -32,6 +32,7 @@ const MattermostEventPayloadSchema = z.object({

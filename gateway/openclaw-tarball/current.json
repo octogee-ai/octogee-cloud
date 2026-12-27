@@ -5,8 +5,8 @@
   "mattermostObject": "openclaw-mattermost-7856ac75.tgz",
   "openclawSha256": "4aeba5d4dd08c32feb84766c01e61f5823aaff8835b76997fa23e36be0fde05a",
   "mattermostSha256": "7856ac752f54c84fb69d800c8dcacab8ac93c74bff11ceb03d11a7eb3a63a3ce",
-  "aotObject": "openclaw-aot-9e432022.tgz",
-  "aotSha256": "9e43202236c6d43e741b23bb5a63b57fbea5810925068196e64521355f6364f3",
+  "aotObject": "openclaw-aot-6e51972e.tgz",
+  "aotSha256": "6e51972e53e1345125eb69cc447220521c2ea61a8603c8ef36a7bdc3c255adbd",
   "aotCarryPatches": {
     "0003-bun-plugin-scanner-lazy-imports.patch": "ce6b31b0f12233c7ca798fbb8acade3540b2326e06cfd45900aa2f74cbeca522",
     "0004-node-host-launcher-standalone-entry.patch": "4c51f15c0767cc1fcb003a352ee189b42a4d8bf060a71d6b890f02a7818d63f1",
@@ -15,9 +15,9 @@
     "0007-release-transcript-planner-admission-turn.patch": "5edfb5ed3c122161fbc1478e6cf524cf7c876e10f011328e4d6f67a7ce712b51",
     "0008-log-schema-admission-invalidation.patch": "20991915d80255caba5b33f0194dfc7f2458f48fff8e3aed5fe16eab16a63549",
     "0009-retry-transcript-projection-recovery.patch": "ef04934c6bb96fe5c9c2b9b358fa077804fccc98e374ebeb70cc7a41438209b1",
-    "0010-confirm-mattermost-socket-after-wake.patch": "0cefc94021df3278b6098f4a5f15d04e76e96046d1e9b95492765a816573534f"
+    "0010-confirm-mattermost-socket-after-wake.patch": "fdfcbb2993792a9f823d039be1fe15e487ff5ac1bb1d4cd5a14a98e4b08d962f"
   },
   "runtimeMode": "bun-aot",
   "releaseRepository": "ceckert/openclaw",
-  "releaseTag": "gateway-854e13b5e20c-20261226"
+  "releaseTag": "gateway-854e13b5e20c-20261226-aot"
 }
