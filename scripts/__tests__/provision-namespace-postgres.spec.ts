@@ -9,7 +9,7 @@ function provision(missing: string, namespace = "feat-alice") {
   const scripts = path.join(root, "scripts");
   const bin = path.join(root, "bin");
   mkdirSync(path.join(scripts, "lib"), { recursive: true });
-  mkdirSync(path.join(scripts, "node_modules/.bin"), { recursive: true });
+  mkdirSync(path.join(scripts, "distribution"), { recursive: true });
   mkdirSync(path.join(root, "terraform/environments/custom"), { recursive: true });
   mkdirSync(bin);
   for (const file of ["provision-namespace.sh", "lib/agent-store-postgres-secret.sh"]) {
@@ -27,7 +27,7 @@ octogee_deployment_target_field() {
 }
 `);
   const stub = (file: string, body: string) => { writeFileSync(file, `#!/bin/bash\n${body}\n`); chmodSync(file, 0o755); };
-  stub(path.join(scripts, "node_modules/.bin/tsx"), "printf '{}'");
+  stub(path.join(scripts, "distribution/render-release-helm-values.sh"), "printf '{}'");
   for (const tool of ["gcloud", "kubectl", "helm", "terraform", "psql", "cloud-sql-proxy", "sleep"]) {
     stub(path.join(bin, tool), `printf '%s\\n' '${tool}'" $*" >> "$TRACE"
 ${tool === "gcloud" ? 'if [[ "$*" == *"secrets versions access"* && "$*" == *"$MISSING"* && -n "$MISSING" ]]; then exit 9; fi; if [[ "$*" != *"secrets versions access"* || "$MISSING" != "empty-client" || "$*" != *"client-dsn"* ]]; then printf "%s" "postgres://fixture@10.20.30.40/octogee_agents_feat_alice"; fi' : ""}
