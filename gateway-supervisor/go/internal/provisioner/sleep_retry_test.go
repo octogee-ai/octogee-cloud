@@ -16,6 +16,10 @@ import (
 type sleepRetryRPC struct {
 	*sleepLifecycleFakeRPC
 	status               string
+	leaseStatusErr       error
+	malformed            bool
+	wakeSince            int64
+	wakeCursor           string
 	resumeErr, statusErr error
 	edgeBusy             bool
 	lostReplies          int
@@ -29,11 +33,18 @@ func (r *sleepRetryRPC) GatewaySuspendPrepare(_ context.Context, requestID strin
 		r.lostReplies--
 		return GatewaySuspension{}, &OpenclawWireError{Code: "timeout", Message: "lost reply"}
 	}
+	if r.malformed {
+		r.malformed = false
+		return GatewaySuspension{Status: "ready"}, nil
+	}
 	return GatewaySuspension{Status: "ready", SuspensionID: "lease"}, nil
 }
 
 func (r *sleepRetryRPC) GatewaySuspendStatus(context.Context, string) (GatewaySuspension, error) {
 	r.record("gateway.suspend.status")
+	if r.leaseStatusErr != nil {
+		return GatewaySuspension{}, r.leaseStatusErr
+	}
 	return GatewaySuspension{Status: r.status, ExpiresAtMs: time.Now().Add(time.Minute).UnixMilli()}, nil
 }
 
@@ -54,7 +65,7 @@ func newSleepRetryHandler(t *testing.T) (*sleepRetryRPC, func(string, int64, boo
 	t.Helper()
 	priv, pub := makeFleetKeyPair(t)
 	dir := t.TempDir()
-	rpc := &sleepRetryRPC{status: "ready", sleepLifecycleFakeRPC: &sleepLifecycleFakeRPC{
+	rpc := &sleepRetryRPC{status: "ready", wakeSince: 950, wakeCursor: "wake-cursor", sleepLifecycleFakeRPC: &sleepLifecycleFakeRPC{
 		mmSuspendRes:     MattermostSuspendResult{Suspended: true, SuspendedAtMs: 1000, LastSeenPostByChannel: map[string]string{"channel": "cursor"}},
 		dbSuspendRes:     DatabaseSuspendResult{Suspended: true, WalCheckpointed: true},
 		dbResumeRes:      DatabaseResumeResult{Resumed: true},
@@ -83,7 +94,7 @@ func newSleepRetryHandler(t *testing.T) (*sleepRetryRPC, func(string, int64, boo
 		var body any = PrepareSleepRequest{Epoch: epoch, GatewayID: "gw", Force: force}
 		if path == PostWakePath {
 			job = PostWakeJobID(epoch, "gw")
-			body = PostWakeRequest{Epoch: epoch, GatewayID: "gw", SleptAtMs: 950, WokeAtMs: 2000, LastSeenPostByChannel: map[string]string{"channel": "wake-cursor"}}
+			body = PostWakeRequest{Epoch: epoch, GatewayID: "gw", SleptAtMs: rpc.wakeSince, WokeAtMs: rpc.wakeSince + 1050, LastSeenPostByChannel: map[string]string{"channel": rpc.wakeCursor}}
 		}
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, signedLifecycleRequest(t, priv, path, job, body))
@@ -182,7 +193,7 @@ func TestSleepLifecycleRecovery(t *testing.T) {
 			if name != "interrupted-cold-wake" {
 				call(PrepareSleepPath, 1, false, http.StatusOK)
 			}
-			want := []string{"channels.mattermost.resume", "sessions.list"}
+			want := []string{"channels.mattermost.resume", "channels.status", "cron.reconcileAfterSleep", "sessions.list"}
 			if name == "interrupted-db-wake" {
 				rpc.dbResumeErr = errors.New("database unavailable")
 				want = append([]string{"database.resume"}, want...)
@@ -223,4 +234,100 @@ func TestSleepLifecycleRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSleepLifecycleEpochs(t *testing.T) {
+	for _, name := range []string{"resume-before-cron", "probe-before-cron", "cron-failure"} {
+		t.Run(name, func(t *testing.T) {
+			rpc, call := newSleepRetryHandler(t)
+			interrupted := errors.New("interrupted")
+			switch name {
+			case "resume-before-cron":
+				rpc.mmResumeErr = interrupted
+			case "probe-before-cron":
+				rpc.statusErr = interrupted
+			case "cron-failure":
+				rpc.cronReconcileErr = interrupted
+			}
+			call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+			rpc.mmResumeErr, rpc.statusErr, rpc.cronReconcileErr = nil, nil, nil
+			rpc.callOrder = nil
+			call(PrepareSleepPath, 2, false, http.StatusOK)
+			cron := slices.Index(rpc.callOrder, "cron.reconcileAfterSleep")
+			if cron < 0 || cron >= slices.Index(rpc.callOrder, "sessions.list") || rpc.cronCalls[len(rpc.cronCalls)-1] != [2]int64{950, 2000} {
+				t.Fatalf("interrupted cron window must be reconciled before preparing: %v %v", rpc.callOrder, rpc.cronCalls)
+			}
+			if name != "resume-before-cron" && len(rpc.mmResumeParams) != 1 {
+				t.Fatalf("repeated completed replay: %v", rpc.mmResumeParams)
+			}
+		})
+	}
+	t.Run("earlier-suspension", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.mmSuspendRes.LastSeenPostByChannel = nil
+		rpc.resumeErr = errors.New("unavailable")
+		rpc.status = "draining"
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+		rpc.resumeErr = nil
+		rpc.wakeSince = 1500
+		call(PostWakePath, 1, false, http.StatusOK)
+		if rpc.mmResumeParams[0].SinceMs != 1000 || rpc.cronCalls[0][0] != 1500 {
+			t.Fatalf("different replay and scheduled job windows lost: %v %v", rpc.mmResumeParams, rpc.cronCalls)
+		}
+	})
+	t.Run("retry-expired", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		rpc.status = "running"
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+		rpc.status = "ready"
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		call(PostWakePath, 1, false, http.StatusOK)
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+	})
+	t.Run("superseded-busy", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		rpc.edgeBusy = true
+		call(PrepareSleepPath, 2, false, http.StatusConflict)
+		rpc.edgeBusy = false
+		rpc.callOrder = nil
+		call(PostWakePath, 1, false, http.StatusConflict)
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+		if len(rpc.callOrder) > 0 {
+			t.Fatalf("older requests reached runtime: %v", rpc.callOrder)
+		}
+		call(PrepareSleepPath, 2, false, http.StatusOK)
+	})
+	t.Run("successive-wakes", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.mmResumeErr = errors.New("interrupted")
+		call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+		rpc.mmResumeErr = nil
+		rpc.wakeSince = 3000
+		rpc.wakeCursor = "second"
+		call(PostWakePath, 2, false, http.StatusOK)
+		if !slices.Equal(rpc.cronCalls, [][2]int64{{950, 2000}, {3000, 4050}}) || len(rpc.mmResumeParams) != 3 || rpc.mmResumeParams[1].LastSeenPostByChannel["channel"] != "wake-cursor" || rpc.mmResumeParams[2].LastSeenPostByChannel["channel"] != "second" || rpc.mmResumeParams[2].SinceMs != 3000 {
+			t.Fatalf("distinct wake windows were merged: %v %v", rpc.mmResumeParams, rpc.cronCalls)
+		}
+	})
+	t.Run("lease-status-error", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		rpc.leaseStatusErr = errors.New("transport unavailable")
+		rpc.callOrder = nil
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+		if !slices.Equal(rpc.callOrder, []string{"gateway.suspend.status", "gateway.suspend.resume", "database.resume", "channels.mattermost.resume"}) {
+			t.Fatalf("could not unwind after status failure: %v", rpc.callOrder)
+		}
+	})
+	t.Run("missing-lease-id", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.malformed = true
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+		key := PrepareSleepJobID(1, "gw")
+		if !slices.Equal(rpc.requests, []string{key, key}) || !slices.Equal(rpc.callOrder[len(rpc.callOrder)-3:], []string{"gateway.suspend.resume", "database.resume", "channels.mattermost.resume"}) {
+			t.Fatalf("malformed lease must be resolved first: %v %v", rpc.requests, rpc.callOrder)
+		}
+	})
 }

@@ -321,11 +321,18 @@ func isMethodNotFoundRPCError(err error) bool {
 // The native lease belongs to one running OpenClaw process. A snapshot
 // retains this supervisor and its lease. A cold boot has no lease to release.
 type sleepAdmission struct {
-	mu        sync.Mutex
-	epoch     int64
-	pending   *sleepCheckpoint
-	woke      *PostWakeResponse
-	cronEpoch int64
+	mu      sync.Mutex
+	epoch   int64
+	pending *sleepCheckpoint
+	wake    *wakeCheckpoint
+}
+
+// Replay and cron use different windows. Keep the original schedule interval
+// until reconciliation succeeds, even after replay has already completed.
+type wakeCheckpoint struct {
+	sleptAtMs, wokeAtMs int64
+	builderSlug         string
+	result              PostWakeResponse
 }
 
 // Keep the original cursor and each outstanding restore step until wake or
@@ -335,7 +342,6 @@ type sleepCheckpoint struct {
 	force               bool
 	id                  string
 	unresolvedRequestID string
-	waking              bool
 	prepared            *PrepareSleepResponse
 	database            bool
 	mattermost          MattermostResumeParams
@@ -355,15 +361,16 @@ func (a *sleepAdmission) enter(w http.ResponseWriter, opts ServerOptions, lookup
 		writeJSON(w, conflict, map[string]any{"ready": false, "error": "sleep transition in progress"})
 		return false
 	}
-	stale := epoch < a.epoch || (preparing && epoch == a.epoch && (a.pending == nil || a.pending.waking))
-	if a.pending != nil && epoch < a.pending.epoch {
-		stale = true
-	}
-	if stale {
+	// A rolled-back preparation can retry. An epoch that has entered wake
+	// cannot prepare again, even if its connectivity check is still pending.
+	if epoch < a.epoch || (preparing && a.wake != nil && a.wake.result.Epoch == epoch) {
 		a.mu.Unlock()
 		writeJSON(w, conflict, map[string]any{"ready": false, "error": "sleep epoch does not match"})
 		return false
 	}
+	// Fence older requests before superseding their intent, including when
+	// this attempt subsequently encounters a busy gateway.
+	a.epoch = epoch
 	return true
 }
 
@@ -410,8 +417,10 @@ func (a *sleepAdmission) restore(ctx context.Context, rpc GatewayRPCClient) erro
 	if err != nil || !resumed.Resumed || resumed.ChannelsChecked <= 0 {
 		return errors.Join(errors.New("Mattermost resume failed"), err)
 	}
-	if c.waking {
-		a.woke = &PostWakeResponse{Epoch: c.epoch, DatabaseResumed: true, MattermostResumed: true, ReplayedPosts: resumed.ReplayedEvents}
+	if a.wake != nil {
+		a.wake.result.DatabaseResumed = true
+		a.wake.result.MattermostResumed = true
+		a.wake.result.ReplayedPosts = resumed.ReplayedEvents
 	}
 	a.pending = nil
 	return nil
@@ -427,26 +436,67 @@ func (a *sleepAdmission) rollback(ctx context.Context, rpc GatewayRPCClient) err
 	return a.restore(recoverCtx, rpc)
 }
 
-func (a *sleepAdmission) beginWake(req PostWakeRequest) {
-	if a.woke != nil && a.woke.Epoch == req.Epoch {
+func (a *sleepAdmission) beginWake(req PostWakeRequest, builderSlug string) {
+	if a.wake != nil {
 		return
+	}
+	a.wake = &wakeCheckpoint{
+		sleptAtMs: req.SleptAtMs, wokeAtMs: req.WokeAtMs, builderSlug: builderSlug,
+		result: PostWakeResponse{Epoch: req.Epoch},
 	}
 	if a.pending == nil {
 		// A cold boot has no in-memory lease, but still needs both restores.
 		a.pending = &sleepCheckpoint{database: true}
 	}
 	c := a.pending
-	if !c.waking {
-		c.waking = true
-		c.prepared = nil
+	c.epoch = req.Epoch
+	c.prepared = nil
+	// The socket can close before Fleet records the sleep timestamp.
+	if c.mattermost.SinceMs == 0 || req.SleptAtMs <= c.mattermost.SinceMs {
 		c.mattermost.SinceMs = req.SleptAtMs
 		if req.LastSeenPostByChannel != nil {
 			c.mattermost.LastSeenPostByChannel = req.LastSeenPostByChannel
 		}
-		c.mattermost.ImmediateReconnect = true
 	}
-	c.epoch = req.Epoch
-	a.epoch = req.Epoch
+	c.mattermost.ImmediateReconnect = true
+}
+
+func (a *sleepAdmission) finishWake(ctx context.Context, rpc GatewayRPCClient) error {
+	if a.pending != nil {
+		if err := a.restore(ctx, rpc); err != nil {
+			return err
+		}
+	}
+	wake := a.wake
+	// Always probe live connectivity, without repeating completed replay or cron.
+	status, err := rpc.MattermostStatus(ctx)
+	if err != nil || coachConfirmedAt(status, wake.builderSlug) < wake.sleptAtMs {
+		return errors.Join(errors.New("Mattermost Coach connection not confirmed"), err)
+	}
+	if !wake.result.CronReconciled {
+		cron, err := rpc.CronReconcileAfterSleep(ctx, wake.sleptAtMs, wake.wokeAtMs)
+		if err != nil || !cron.Reconciled {
+			return errors.Join(errors.New("cron reconcile failed"), err)
+		}
+		wake.result.CronReconciled = true
+	}
+	return nil
+}
+
+// Never transfer replay progress or an unreconciled interval to another epoch.
+func (a *sleepAdmission) finishPreviousWake(ctx context.Context, rpc GatewayRPCClient) error {
+	if a.wake == nil || a.wake.result.Epoch == a.epoch {
+		return nil
+	}
+	if !a.wake.result.CronReconciled {
+		recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := a.finishWake(recoverCtx, rpc); err != nil {
+			return err
+		}
+	}
+	a.wake = nil
+	return nil
 }
 
 // Only gateway.suspend.* is admitted after prepare. Close the Mattermost
@@ -458,7 +508,7 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 		}
 		status, e := rpc.GatewaySuspendStatus(ctx, c.id)
 		if e != nil {
-			return resp, nil, e
+			return resp, nil, errors.Join(e, a.rollback(ctx, rpc))
 		}
 		if status.Status != "ready" || status.ExpiresAtMs <= now().UnixMilli() {
 			return resp, nil, errors.Join(errors.New("OpenClaw suspension no longer ready"), a.rollback(ctx, rpc))
@@ -514,6 +564,9 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 		return resp, nil, err
 	}
 	a.pending.id = lease.SuspensionID
+	if a.pending.id == "" && lease.Status != "busy" {
+		a.pending.unresolvedRequestID = requestID
+	}
 	nativeBusy := &PrepareSleepBusyResponse{Reason: "busy", Active: []string{"llm_turn"}, Detail: "OpenClaw reports active work"}
 	if lease.Status == "busy" || lease.Status == "draining" {
 		return resp, nativeBusy, nil
@@ -535,9 +588,7 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 		mm.LastSeenPostByChannel = map[string]string{}
 	}
 	resp = PrepareSleepResponse{Ready: true, Epoch: req.Epoch, LastSeenPostByChannel: mm.LastSeenPostByChannel, WalCheckpointed: true, DatabaseSuspended: true, MattermostSuspended: true}
-	a.epoch = req.Epoch
 	a.pending.prepared = &resp
-	a.woke = nil
 	return resp, nil, nil
 }
 
@@ -558,6 +609,20 @@ func mountSleepLifecycleRoutes(
 	}
 
 	var admission sleepAdmission
+	// Keep admission locked through the entire transition, including any
+	// unfinished recovery from the preceding epoch.
+	enter := func(w http.ResponseWriter, r *http.Request, rpc GatewayRPCClient, epoch int64, preparing bool) bool {
+		if !admission.enter(w, opts, lookup, epoch, preparing) {
+			return false
+		}
+		if err := admission.finishPreviousWake(r.Context(), rpc); err != nil {
+			admission.mu.Unlock()
+			logFn(fmt.Sprintf("[sleep-lifecycle] previous wake failed: %v", err))
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "previous wake incomplete"})
+			return false
+		}
+		return true
+	}
 	mux.HandleFunc("POST "+PrepareSleepPath, func(w http.ResponseWriter, r *http.Request) {
 		rawBody, err := readLimitedRawBody(r, DefaultMaxJSONBodyBytes)
 		if err != nil {
@@ -587,13 +652,13 @@ func mountSleepLifecycleRoutes(
 		}
 		edgeBaseURL := resolveEdgeBaseURL(opts, lookup)
 
-		if !admission.enter(w, opts, lookup, req.Epoch, true) {
+		if !enter(w, r, rpc, req.Epoch, true) {
 			return
 		}
 		defer admission.mu.Unlock()
 
-		// A higher epoch supersedes an abandoned preparation. Restore it or
-		// any interrupted wake before probing activity or returning a clean 409.
+		// Restore an abandoned preparation before probing activity or
+		// returning a clean 409.
 		if c := admission.pending; c != nil && (c.prepared == nil || req.Epoch > c.epoch) {
 			if err := admission.rollback(r.Context(), rpc); err != nil {
 				logFn(fmt.Sprintf("[sleep-lifecycle] pending rollback failed: %v", err))
@@ -747,10 +812,6 @@ func mountSleepLifecycleRoutes(
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sleptAtMs is required"})
 			return
 		}
-		if !admission.enter(w, opts, lookup, req.Epoch, false) {
-			return
-		}
-		defer admission.mu.Unlock()
 		if req.WokeAtMs <= 0 {
 			req.WokeAtMs = nowMs
 		}
@@ -761,7 +822,11 @@ func mountSleepLifecycleRoutes(
 		}
 		edgeBaseURL := resolveEdgeBaseURL(opts, lookup)
 
-		admission.beginWake(req)
+		if !enter(w, r, rpc, req.Epoch, false) {
+			return
+		}
+		defer admission.mu.Unlock()
+		admission.beginWake(req, opts.Lifecycle.BuilderSlug)
 
 		// Step 1: Re-read Pod UID from Downward API file and re-bind ProcessGate & ReadinessGate.
 		podUID := identity.CurrentPodUID(lookup)
@@ -815,30 +880,10 @@ func mountSleepLifecycleRoutes(
 			return
 		}
 
-		// A lost wake response must not replay messages or schedules twice.
-		// Recheck live connectivity and service health even on retries.
-		if admission.pending != nil {
-			if err := admission.restore(r.Context(), rpc); err != nil {
-				logFn(fmt.Sprintf("[sleep-lifecycle] post-wake restore failed: %v", err))
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "gateway restore failed"})
-				return
-			}
-		}
-		// Connectivity is a live probe. A failure does not invalidate completed
-		// replay work, even if it happens on a later duplicate wake.
-		status, err := rpc.MattermostStatus(r.Context())
-		if err != nil || coachConfirmedAt(status, opts.Lifecycle.BuilderSlug) < req.SleptAtMs {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "Mattermost Coach connection not confirmed"})
+		if err := admission.finishWake(r.Context(), rpc); err != nil {
+			logFn(fmt.Sprintf("[sleep-lifecycle] post-wake restore failed: %v", err))
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "gateway restore failed"})
 			return
-		}
-		if admission.cronEpoch != req.Epoch {
-			cronRes, err := rpc.CronReconcileAfterSleep(r.Context(), req.SleptAtMs, req.WokeAtMs)
-			if err != nil || !cronRes.Reconciled {
-				logFn(fmt.Sprintf("[sleep-lifecycle] post-wake cron.reconcileAfterSleep failed: err=%v reconciled=%v", err, cronRes.Reconciled))
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "cron reconcile failed"})
-				return
-			}
-			admission.cronEpoch = req.Epoch
 		}
 
 		// Step 5: Verify :3001 (gateway-edge) and :18789 (OpenClaw /healthz) readiness.
@@ -851,11 +896,10 @@ func mountSleepLifecycleRoutes(
 			return
 		}
 
-		response := *admission.woke
+		response := admission.wake.result
 		response.Ready = true
 		response.PodUID = podUID
 		response.TokensRefreshed = tokensRefreshed
-		response.CronReconciled = true
 		response.DashboardBridgeRefreshed = edgeWake.DashboardBridgeRefreshed
 		writeJSON(w, http.StatusOK, response)
 	})
