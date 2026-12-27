@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
@@ -98,7 +99,7 @@ func (s preflightScope) authorized(ctx context.Context, tx recoveryStore) (bool,
 		return false, err
 	}
 	op, err := tx.GetOperation(ctx, s.migration[4:])
-	if err != nil || op == nil || op.ID != s.migration[4:] || op.Kind != "migrate-user" || op.Status != "running" || str(op.Origin) != "automatic" || op.StartedAt == nil || *op.StartedAt != s.started || op.CutoverCommittedAt != nil || op.CancellationRequestedAt != nil {
+	if err != nil || op == nil || op.ID != s.migration[4:] || op.Kind != "migrate-user" || op.Status != "running" || op.StartedAt == nil || *op.StartedAt != s.started || op.CutoverCommittedAt != nil || op.CancellationRequestedAt != nil {
 		return false, err
 	}
 	input := op.Input
@@ -110,9 +111,12 @@ func (s preflightScope) authorized(ctx context.Context, tx recoveryStore) (bool,
 		return false, err
 	}
 	if s.kind == "disklessConfigPreflight" {
+		if str(op.Origin) != "automatic" {
+			return false, nil
+		}
 		return s.diskless(ctx, tx, u, assignment, source, from, rt, op, transfer)
 	}
-	if input["source"] != "continuous-placement-policy" || input["durableRebuild"] != true || !sameRecoveryValue(input["plannedSharedRestore"], recoveryObject{"targetPodUid": b.PodUID, "targetPodName": b.PodName}) || !sameRecoveryValue(input["targetRelease"], s.pin) {
+	if !sharedRebuildAuthority(op, "saved") || input["durableRebuild"] != true || !sameRecoveryValue(input["plannedSharedRestore"], recoveryObject{"targetPodUid": b.PodUID, "targetPodName": b.PodName}) || !sameRecoveryValue(input["targetRelease"], s.pin) {
 		return false, nil
 	}
 	saved := op.SourceRuntimeRecovery
@@ -151,6 +155,21 @@ func (s preflightScope) authorized(ctx context.Context, tx recoveryStore) (bool,
 		return false, nil
 	}
 	return transfer["migrationId"] == s.migration && transfer["slug"] == s.slug && transfer["sourceGatewayId"] == s.source && transfer["targetGatewayId"] == b.GatewayID && transfer["nativeExport"] != nil && sameInt(transfer["snapshotAt"], savedAt), nil
+}
+
+// Operator moves have no placement-policy source. Require the journal identity
+// written by the admin API and the matching controller step in addition to
+// the same checkpoint, custody and pod checks as an automatic rebuild.
+func sharedRebuildAuthority(op *platformstate.OperationRecord, phase string) bool {
+	in := op.Input
+	if str(op.Origin) == "automatic" {
+		return in["source"] == "continuous-placement-policy"
+	}
+	return str(op.Origin) == "operator" && strings.TrimSpace(str(op.CreatedBy)) != "" &&
+		op.CompletedAt == nil && op.Output["sharedRebuildVersion"] == "1" && op.Output["phase"] == phase &&
+		str(op.InputUID) == in["uid"] && str(op.GatewayID) == in["toGatewayId"] &&
+		in["source"] == nil && in["builderLease"] == nil && in["returnLease"] == nil &&
+		in["durableRecovery"] == nil && in["sharedRebuildRetryOf"] == nil && in["sharedRebuildRetryAuditId"] == nil
 }
 
 func retargetedRecovery(op *platformstate.OperationRecord) bool {
