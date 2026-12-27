@@ -141,25 +141,50 @@ func (d *deploymentReconciler) assignedSurge(ctx context.Context, s *sharedSessi
 			return err
 		}
 	}
+	// An interrupted transfer can finish while custody is unchanged.
+	// Never combine a fresh standby roster with the original source read.
+	readRosters := func(ctx context.Context, p surge.SurgePod, id string) (*surge.SurgePodHealth, error) {
+		src, err := d.surge.ReadPodHealth(ctx, source, id)
+		if err != nil {
+			return nil, err
+		}
+		dst, err := d.surge.ReadPodHealth(ctx, p, id)
+		if err != nil {
+			return nil, err
+		}
+		if !src.HandoffReleased || src.Status != "ready" || dst.HandoffReleased || dst.Version != th.Version || !s.surgeRoster(src, dst) {
+			return nil, errors.New("surge rosters changed during handoff")
+		}
+		return dst, nil
+	}
 	deps := surge.SurgeHandoffDeps{
 		ReadAssignments: s.assignments,
 		ListPods: func(ctx context.Context, id string) (surge.SurgePodSnapshot, error) {
 			return d.freshPods(ctx, id, observed)
 		},
-		ReadPodHealth: func(ctx context.Context, p surge.SurgePod, id string) (*surge.SurgePodHealth, error) {
-			current, err := d.surge.ReadPodHealth(ctx, p, id)
+		ReadPodHealth: readRosters,
+		Scheduler: func(ctx context.Context, req surge.SchedulerMigrationReq) (*surge.SchedulerMigrationResult, error) {
+			// A concurrent import can finish before export or between export
+			// and stage. Reconcile its pin before sending either request.
+			current, err := readRosters(ctx, target, id)
 			if err != nil {
 				return nil, err
 			}
-			if current.HandoffReleased || current.Version != th.Version || !s.surgeRoster(sh, current) {
-				return nil, errors.New("standby roster changed before transfer")
+			if slices.Contains(current.MigratingIn, req.Slug) {
+				return nil, errors.New("standby import appeared during scheduler transfer")
 			}
-			return current, nil
+			return d.surge.CallSchedulerMigration(ctx, req)
 		},
-		Scheduler: d.surge.CallSchedulerMigration,
 		TransferUser: func(ctx context.Context, req surge.SurgeUserTransferReq) error {
 			if err := check(ctx); err != nil {
 				return err
+			}
+			current, err := readRosters(ctx, target, id)
+			if err != nil {
+				return err
+			}
+			if slices.Contains(current.MigratingIn, req.Slug) != req.ResumeFinal || current.StandbyImport(req.Slug, req.MigrationID) {
+				return errors.New("standby import changed before transfer")
 			}
 			if err := s.change(ctx, "forward", req.Slug); err != nil {
 				return err
@@ -180,11 +205,11 @@ func (d *deploymentReconciler) assignedSurge(ctx context.Context, s *sharedSessi
 			}
 			// New transfers acquire pins after the initial roster check.
 			// Verify the whole standby immediately before releasing it.
-			current, err := d.surge.ReadPodHealth(ctx, p, id)
+			current, err := readRosters(ctx, p, id)
 			if err != nil {
 				return err
 			}
-			if current.Version != th.Version || !s.exactRoster(current.MountedCustomers) ||
+			if !s.exactRoster(current.MountedCustomers) ||
 				!s.exactRoster(current.MigratingIn) || len(current.FinishedImports) != len(s.rows) {
 				return errors.New("standby roster changed before release")
 			}

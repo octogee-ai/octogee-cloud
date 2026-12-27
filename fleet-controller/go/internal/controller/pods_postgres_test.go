@@ -753,7 +753,14 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 		source := []string{"bob"}
 		target := []string{"alice"}
 		pins := []string{"alice"}
-		var readsUntilLatePin int
+		var readsUntilLatePin, readsUntilRemount, readsUntilImport int
+		var activateOK, finishDuringExport bool
+		finishBob := func() {
+			source = []string{}
+			target = []string{"bob", "alice"}
+			pins = target
+			receipts["bob"] = deadOwner
+		}
 		released := false
 		activated := []string{}
 		var phases []string
@@ -769,6 +776,18 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 				pod, mounted, migrating, finished := standby, target, pins, receipts
 				if req.URL.Host == "10.0.0.1:3003" {
 					pod, mounted, migrating, finished = sourceUID, source, []string{}, nil
+					if readsUntilRemount > 0 {
+						readsUntilRemount--
+						if readsUntilRemount == 0 {
+							mounted = []string{"alice"}
+						}
+					}
+				} else if readsUntilImport > 0 {
+					readsUntilImport--
+					if readsUntilImport == 0 {
+						// Finish after encoding this stale observation.
+						defer finishBob()
+					}
 				} else if readsUntilLatePin > 0 {
 					readsUntilLatePin--
 					if readsUntilLatePin == 0 {
@@ -792,6 +811,11 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 						b.Mode = "activate"
 					}
 					phases = append(phases, b.Mode)
+					if activateOK && b.Mode == "activate" {
+						finishBob()
+						_ = json.NewEncoder(w).Encode(map[string]any{"imported": true, "migrationId": deadOwner, "slug": "bob"})
+						break
+					}
 					w.WriteHeader(http.StatusConflict)
 					w.WriteString(`{"error":"fixture-stop"}`)
 					break
@@ -800,6 +824,9 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 				ids := []string{"octogee-bob-coach"}
 				result := surge.SchedulerMigrationResult{OperationID: b.MigrationID, Phase: b.Phase, Drained: true, AgentIDs: ids}
 				if b.Phase == "export" {
+					if finishDuringExport {
+						finishBob()
+					}
 					result.Snapshot = &surge.SchedulerSnapshot{Version: 1, OperationID: b.MigrationID, AgentIDs: ids, Jobs: []any{}, Scratch: []any{}}
 				}
 				_ = json.NewEncoder(w).Encode(result)
@@ -846,6 +873,28 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "fixture-stop") || !reflect.DeepEqual(phases, []string{"export", "stage", "keys"}) || len(*f.quiesceCalls) != 1 || (*f.quiesceCalls)[0].slug != "bob" || len(*f.handoffs) != 0 {
 			t.Fatalf("pending transfer not safely resumed: %v, phases=%v quiesce=%v", err, phases, *f.quiesceCalls)
 		}
+		for _, duringExport := range []bool{false, true} {
+			t.Run(fmt.Sprintf("competing import during export %t", duringExport), func(t *testing.T) {
+				phases = nil
+				source, target = []string{"bob"}, []string{"alice"}
+				pins = target
+				delete(receipts, "bob")
+				finishDuringExport = duringExport
+				var want []string
+				if duringExport {
+					want = []string{"export"}
+				} else {
+					readsUntilImport = 2
+				}
+				err := f.d.sharedReadiness(ctx, *f.root, payload)
+				if err == nil || receipts["bob"] != deadOwner || !reflect.DeepEqual(phases, want) || len(*f.handoffs) != 0 {
+					t.Errorf("replayed scheduler against completed import: phases=%v handoffs=%v err=%v", phases, *f.handoffs, err)
+				}
+			})
+		}
+		finishDuringExport = false
+		delete(receipts, "bob")
+		target = []string{"alice"}
 		// An unfinished publication has a pin but no completion receipt.
 		// Its final import must still run, without sending keys again.
 		pins = []string{"alice", "bob"}
@@ -855,12 +904,25 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "fixture-stop") || !reflect.DeepEqual(phases, []string{"activate"}) || len(*f.handoffs) != 0 {
 			t.Fatalf("pending publication not retried: %v, phases=%v", err, phases)
 		}
-		// Simulate the final import succeeding while its reply was lost.
-		// No scheduler or import work should be repeated before release.
-		source = []string{}
-		target = []string{"bob", "alice"}
-		pins = target
-		receipts["bob"] = deadOwner
+		// A positive activation receipt must release the standby in this pass.
+		activateOK = true
+		phases = nil
+		check(t, f.d.sharedReadiness(ctx, *f.root, payload))
+		if len(*f.handoffs) != 1 || !reflect.DeepEqual(phases, []string{"activate"}) {
+			t.Fatalf("successful activation did not release directly: phases=%v handoffs=%v", phases, *f.handoffs)
+		}
+		// Retry with completed imports after losing the handoff reply.
+		*f.handoffs = nil
+		for _, read := range []int{2, 3} {
+			t.Run(fmt.Sprintf("source remount on read %d", read), func(t *testing.T) {
+				readsUntilRemount = read
+				if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || len(*f.handoffs) != 0 || readsUntilRemount != 0 {
+					t.Errorf("released with source remount: handoffs=%v err=%v", *f.handoffs, err)
+				}
+				readsUntilRemount = 0
+				*f.handoffs = nil
+			})
+		}
 		// The standby reports another pin after reservation and transfer
 		// selection. The original two receipts no longer cover its roster.
 		readsUntilLatePin = 3
