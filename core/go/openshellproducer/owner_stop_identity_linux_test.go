@@ -180,6 +180,8 @@ func TestLiveStopCorrectionRejectsUnrelated(t *testing.T) {
 	if _, err := o.WitnessForStage(peer); !errors.Is(err, errInvalid) {
 		t.Fatal("unrelated work consumed the correction clock", err)
 	}
+	// A fresh clock sample must differ from the retained observation.
+	time.Sleep(10 * time.Millisecond)
 	corrected := issue(w)
 	if corrected.MonotonicMS != wrong.MonotonicMS || corrected.UnixMS != wrong.UnixMS {
 		t.Fatal("lost observation while correcting against a retained session")

@@ -38,14 +38,23 @@ block_client() {
     exec "$PYTHON" -I -c 'import time; time.sleep(0.8); open("outlived", "w").close(); raise SystemExit(45)'
   fi
 }
-context=original
-if [[ -e switched ]]; then context=other; fi
+context=${DOCKER_CONTEXT:-original}
+if [[ -e switched && ! ${DOCKER_CONTEXT:-} ]]; then context=other; fi
 if [[ $1 == context && $2 == show ]]; then
   touch resolved
   echo "$context"
   exit 0
 fi
-echo "${DOCKER_CONTEXT:-${DOCKER_HOST:-$context}}" >> endpoints
+endpoint=unix:///$context.sock
+if [[ -e edited ]]; then endpoint=unix:///replacement.sock; fi
+if [[ ${NONLOCAL_CONTEXT:-} ]]; then endpoint=ssh://remote; fi
+if [[ $1 == context && $2 == inspect ]]; then
+  touch resolved
+  echo "$endpoint"
+  exit 0
+fi
+if [[ ! ${DOCKER_CONTEXT:-} && ${DOCKER_HOST:-} ]]; then endpoint=$DOCKER_HOST; fi
+echo "$endpoint" >> endpoints
 case "$1" in
   image)
     touch inspected
@@ -65,6 +74,7 @@ case "$1" in
       shift
     done
     block_client launch
+    if [[ ${EDIT_CONTEXT:-} ]]; then touch edited; fi
     case "$STARTUP" in
       missing|late|seventh|absent|ambiguous) exit 143 ;;
       empty) : > "$cid"; exit 143 ;;
@@ -382,8 +392,9 @@ class RunnerTests(unittest.TestCase):
                         if not harness_timeout:
                             self.fail("runner left a client waiting on exit")
                         out = "harness timeout after all three mock clients started"
-                    if image != IMAGE:
+                    if image != IMAGE or modes.get("NONLOCAL_CONTEXT"):
                         self.assertFalse((root / "inspected").exists(), out)
+                        self.assertFalse((root / "go-started").exists(), out)
                         self.assertEqual(proc.returncode, expected, out)
                         return
                     self.assertEqual(proc.returncode, expected, out)
@@ -453,11 +464,14 @@ class RunnerTests(unittest.TestCase):
                         else:
                             with self.assertRaises(ProcessLookupError):
                                 os.kill(pid, 0)
-                    if modes.get("SWITCH_CONTEXT"):
-                        target = modes.get("DOCKER_CONTEXT") or modes.get("DOCKER_HOST")
-                        self.assertEqual((root / "resolved").exists(), not target)
+                    if modes.get("EDIT_CONTEXT"):
+                        self.assertTrue((root / "edited").exists(), out)
+                    if modes.get("SWITCH_CONTEXT") or modes.get("EDIT_CONTEXT"):
+                        context = modes.get("DOCKER_CONTEXT", "original")
+                        host = modes.get("DOCKER_HOST") if not modes.get("DOCKER_CONTEXT") else None
                         self.assertEqual(set((root / "endpoints").read_text().splitlines()),
-                                         {target or "original"})
+                                         {host or f"unix:///{context}.sock"})
+                        self.assertEqual((root / "resolved").exists(), not host)
                     if modes.get("CHECK_BIND"):
                         args = (root / "run-args").read_text().splitlines()
                         self.assertNotIn("-v", args)
@@ -551,10 +565,10 @@ class RunnerTests(unittest.TestCase):
         self.invoke(0, TRACE_REAP="go")
 
     def test_darwin_termination_race_rechecks_before_reaping(self):
-        self.invoke(124, BLOCK="inspect", TRACE_REAP="docker", DARWIN_EPERM="exited", DOCKER_CONTEXT="pinned")
+        self.invoke(124, BLOCK="inspect", TRACE_REAP="docker", DARWIN_EPERM="exited", DOCKER_HOST="unix:///test.sock")
 
     def test_darwin_permission_error_for_live_child_is_preserved(self):
-        self.invoke(1, BLOCK="inspect", TRACE_REAP="docker", DARWIN_EPERM="live", DOCKER_CONTEXT="pinned")
+        self.invoke(1, BLOCK="inspect", TRACE_REAP="docker", DARWIN_EPERM="live", DOCKER_HOST="unix:///test.sock")
 
     def test_docker_group_signals_precede_reap(self):
         self.invoke(0, TRACE_REAP="docker")
@@ -586,6 +600,14 @@ class RunnerTests(unittest.TestCase):
     def test_explicit_docker_target_is_preserved(self):
         self.invoke(0, SWITCH_CONTEXT="yes", DOCKER_HOST="unix:///test.sock")
         self.invoke(0, SWITCH_CONTEXT="yes", DOCKER_CONTEXT="chosen")
+
+    def test_named_context_endpoint_edit_keeps_original_socket(self):
+        self.invoke(0, EDIT_CONTEXT="yes", DOCKER_CONTEXT="chosen", DOCKER_HOST="unix:///ignored.sock",
+                    REMOVE="1", AUTO_REMOVED="yes")
+        self.invoke(143, EDIT_CONTEXT="yes", STARTUP="missing")
+
+    def test_nonlocal_named_context_stops_before_build(self):
+        self.invoke(1, NONLOCAL_CONTEXT="yes", DOCKER_CONTEXT="remote")
 
     def test_bind_mount_requires_existing_source(self):
         self.invoke(0, CHECK_BIND="yes")

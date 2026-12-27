@@ -93,10 +93,16 @@ func TestPersistBeforeSlowCleanup(t *testing.T) {
 						time.Sleep(time.Millisecond)
 					}
 				} else {
-					select {
-					case <-h.settled:
-						persisted = true
-					case <-time.After(time.Second):
+					// The fourth lookup only signals that confirmation
+					// started. Hold the monitor until both stops have
+					// committed and the owner reports no open work.
+					for until := time.Now().Add(time.Second); time.Now().Before(until); {
+						status, err := r.state.owner.Status()
+						if err == nil && status.Confirmed == 4 && status.OpenSessions == 0 && status.RunningWorkloads == 0 {
+							persisted = true
+							break
+						}
+						time.Sleep(time.Millisecond)
 					}
 				}
 				r.state.mu.Lock()

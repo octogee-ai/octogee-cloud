@@ -198,13 +198,14 @@ def qualify():
 
 def run():
     global label, container
-    # Freeze the CLI selection before the first daemon call. Explicit
-    # endpoint/context overrides are already stable in our environment.
-    if not docker_env.get("DOCKER_CONTEXT") and not docker_env.get("DOCKER_HOST"):
-        context = checked(10, "docker", "context", "show")
-        if not context:
-            raise ValueError("Missing Docker context")
-        docker_env["DOCKER_CONTEXT"] = context
+    # Contexts can be edited in place. Resolve once and use the original
+    # socket through cleanup. Never flatten a remote context's TLS settings.
+    if docker_env.get("DOCKER_CONTEXT") or not docker_env.get("DOCKER_HOST"):
+        host = checked(10, "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+        if not host.startswith("unix:///"):
+            raise ValueError("Offline fixture requires a Docker context with a local Unix socket")
+        docker_env.pop("DOCKER_CONTEXT", None)
+        docker_env["DOCKER_HOST"] = host
     arch = checked(10, "docker", "image", "inspect", "--format", "{{.Architecture}}", image)
     scratch = work / "go-tmp"
     scratch.mkdir(mode=0o700)
