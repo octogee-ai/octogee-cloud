@@ -177,6 +177,11 @@ def verify_account(root):
     for row in records("shadow", 9):
         if row[0] == name:
             worker.require(row[1].startswith((b"!", b"*")))
+            # Blank fields are unset. Keep populated aging fields within
+            # Debian amd64's signed long range and the reserved field empty.
+            worker.require(not row[8])
+            worker.require(all(not value or (value.isdigit() and len(value) <= 19 and int(value) < 2**63)
+                               for value in row[2:8]))
 
 
 def verify_staged(root, expected, revision, toolchain, reviewer, signature):

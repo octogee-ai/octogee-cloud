@@ -213,6 +213,10 @@ class Release(unittest.TestCase):
             ("group", records["group"] + "extra:x: 59243:\n"),
             ("group", "openshell-worker:x:59243:other\n"),
             ("shadow", "openshell-worker::20800::::::\n"),
+            ("shadow", "openshell-worker:!*:invalid::::::\n"),
+            ("shadow", "openshell-worker:!*:20800:::invalid:::\n"),
+            ("shadow", "openshell-worker:!*:20800:::::9223372036854775808:\n"),
+            ("shadow", "openshell-worker:!*:20800::::::invalid\n"),
         ]:
             account = root / "etc" / name
             account.write_text(bad)
