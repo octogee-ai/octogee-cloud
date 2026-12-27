@@ -3,12 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"io"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	service "github.com/octogee-ai/octogee-cloud/core/go/openshellservice"
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
 
 func TestRejectUnsafeRequests(t *testing.T) {
@@ -125,5 +130,38 @@ func TestManualReindex(t *testing.T) {
 		if _, err := decode(strings.NewReader(job + suffix)); err == nil {
 			t.Fatal("invalid migration accepted", suffix)
 		}
+	}
+}
+
+func TestVerifyReportInvocation(t *testing.T) {
+	base := `{"op":"verify","environment":"test","tenantId":"tenant","builderId":"b","fromMs":1,"toMs":1011,"proofs":[{}]`
+	body := base + `,"report":{"environment":"test","tenantId":"tenant","builderId":"b","fromMs":1,"toMs":1011,"builderMs":1010,"sessionMs":1010,"runningMs":1010,"allocatedMs":2000,"sessions":[{"sessionId":"id","activeMs":1010}],"pending":0}}`
+	r, err := invocation(strings.NewReader(body), nil)
+	if err != nil {
+		t.Fatal("read-only comparison request rejected", err)
+	}
+	trial := service.WitnessedReport{Report: usage.Report{Query: r.Query, BuilderMS: 1010, SessionMS: 1010, RunningMS: 1010, AllocatedMS: 2000, Sessions: []usage.Session{{SessionID: "id", ActiveMS: 1010}}}}
+	saved := string(r.Report)
+	result, err := compareReport(r.Report, trial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := json.Marshal(result)
+	if err != nil || !bytes.Contains(out, []byte(`"builderSeconds":"1.010"`)) || !bytes.Contains(out, []byte(`"provisional":true`)) {
+		t.Fatal("missing exact provisional duration", err, string(out))
+	}
+	for _, substitution := range [][2]string{{`"sessionId":"id"`, `"sessionId":"other"`}, {`,"pending":0`, ""}, {`"builderMs":1010`, `"builderMs":1011`}, {`"builderId":"b"`, `"builderId":"caller"`}} {
+		altered := strings.Replace(saved, substitution[0], substitution[1], 1)
+		if _, err := compareReport(jsontext.Value(altered), trial); err == nil {
+			t.Error("accepted altered report", substitution)
+		}
+	}
+	for _, bad := range []string{base + "}", strings.Replace(body, `"verify"`, `"refresh","expectedRevision":1`, 1), strings.Replace(body, `"pending":0`, `"pending":1,"pending":0`, 1)} {
+		if _, err := invocation(strings.NewReader(bad), nil); err == nil {
+			t.Fatal("ambiguous report request accepted")
+		}
+	}
+	if _, err := invocation(strings.NewReader(body), []string{"--scheduled"}); err == nil {
+		t.Fatal("scheduled comparison accepted")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	service "github.com/octogee-ai/octogee-cloud/core/go/openshellservice"
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
+	"golang.org/x/sys/unix"
 )
 
 // One process owns the runtime and one owns the meter and test collector.
@@ -320,6 +322,34 @@ func runCollector(t *testing.T, ctx context.Context, cfg live.Config, leases inv
 		t.Fatal("report does not match confirmed durations", r)
 	}
 	t.Logf("after verified retry and cancellation: builder=%dms session=%dms running=%dms", r.BuilderMS, r.SessionMS, r.RunningMS)
+	// Take a fresh measurement on the collector side. This is an isolated
+	// fixture for the independent clock input, not a hosted authority.
+	var elapsed unix.Timespec
+	before := time.Now().UnixMilli()
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &elapsed); err != nil {
+		t.Fatal(err)
+	}
+	after := time.Now().UnixMilli()
+	sample := service.ClockSample{WorkerID: p.WorkerID, BootID: cfg.Lifecycle.BootID, MonotonicMS: elapsed.Nano() / 1e6, UTCMS: after, UncertaintyMS: after - before + 1}
+	raw, err := json.Marshal(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := service.ClockProof{Sample: sample, Signature: ed25519.Sign(key, append([]byte("openshell-test-clock-v1\n"), raw...))}
+	archive := service.UsageArchive{DB: db, Authority: pub}
+	if err := archive.Install(ctx); err != nil {
+		t.Fatal(err)
+	}
+	closed := r.Query
+	closed.ToMS = max(after, observed[len(observed)-1].UnixMS)
+	trial, err := archive.WitnessReport(ctx, closed, []service.ClockProof{proof})
+	if err != nil || trial.Report.BuilderMS != r.BuilderMS || trial.Report.SessionMS != r.SessionMS || trial.Report.RunningMS != r.RunningMS {
+		t.Fatal("witnessed trial differs from the live collector", trial, err)
+	}
 	release("reported")
 }
 
