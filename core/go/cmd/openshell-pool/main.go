@@ -190,8 +190,11 @@ func runController(ctx context.Context, path, tmp string) error {
 	if configErr != nil {
 		return configErr
 	}
-	if cfg.TrustedRuntime != nil && (runtime.GOOS != "linux" || os.Geteuid() != 59244 || os.Getegid() != 65532) {
-		return errRuntime
+	if cfg.TrustedRuntime != nil {
+		node := os.Getenv("POD_NODE")
+		if node == "" || node != os.Getenv("EXPECTED_NODE") || runtime.GOOS != "linux" || os.Geteuid() != 59244 || os.Getegid() != 65532 {
+			return errRuntime
+		}
 	}
 	roots := x509.NewCertPool()
 	pem, err := os.ReadFile(cfg.ClientCA)

@@ -242,6 +242,7 @@ chmod -R a+rX "$work/identity" "$work/pool/config"
 
 create_owned create --label "fixture-owner=$owner" --pull=never --network "$network_id" --ip "$ip" \
   --user 59244:65532 --cap-drop=ALL --read-only --security-opt=no-new-privileges -e POD_IP="$ip" \
+  -e POD_NODE=worker-node -e EXPECTED_NODE=worker-node \
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 \
   --tmpfs /state/journal:rw,noexec,nosuid,nodev,size=4m,uid=59244,mode=0700 \
   --tmpfs /state/evidence:rw,noexec,nosuid,nodev,size=4m,uid=59244,mode=0700 \

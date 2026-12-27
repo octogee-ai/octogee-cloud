@@ -93,7 +93,8 @@ func runInput(path string, input io.Reader) error {
 	if o := c.Observer; o != nil {
 		if o.Sidecar {
 			ip, err := netip.ParseAddr(os.Getenv("POD_IP"))
-			if err != nil || !ip.Is4() || !ip.IsPrivate() || !o.Readiness {
+			node := os.Getenv("POD_NODE")
+			if node == "" || node != os.Getenv("EXPECTED_NODE") || err != nil || !ip.Is4() || !ip.IsPrivate() || !o.Readiness {
 				return invalid
 			}
 		}

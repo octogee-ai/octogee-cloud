@@ -84,7 +84,15 @@ class PoolChart < Minitest::Test
     assert_equal 'west', meter['workerId']
     assert_equal runtime['bootId'], meter['bootId']
     pod = docs['Deployment'].dig('spec','template','spec')
-    assert_equal 'worker-node', pod.dig('nodeSelector','kubernetes.io/hostname')
+    # Autopilot accepts workload separation with a matching custom
+    # selector and Equal/NoSchedule toleration, not a hostname selector.
+    assert_equal({'openshell-audit'=>'example-test-west'}, pod['nodeSelector'])
+    assert_equal [{'key'=>'openshell-audit','value'=>'example-test-west',
+                   'operator'=>'Equal','effect'=>'NoSchedule'}], pod['tolerations']
+    refute base['Deployment'].dig('spec','template','spec').key?('tolerations')
+    identities = pod['containers'].first.fetch('env').to_h { |v| [v['name'], v] }
+    assert_equal 'spec.nodeName', identities.dig('POD_NODE','valueFrom','fieldRef','fieldPath')
+    assert_equal 'worker-node', identities.dig('EXPECTED_NODE','value')
     assert_equal 'OnRootMismatch', pod.dig('securityContext','fsGroupChangePolicy')
     owner = pod.fetch('containers').first
     sidecar = pod.fetch('initContainers').find { |c| c['name'] == 'meter' }

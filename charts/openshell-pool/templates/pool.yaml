@@ -116,8 +116,11 @@ spec:
       enableServiceLinks: false
       terminationGracePeriodSeconds: 40
       {{- with .Values.trustedRuntime }}
+      {{- $group := printf "%s-%s" $.Values.projectId .workerId }}
       nodeSelector:
-        kubernetes.io/hostname: {{ .node | quote }}
+        openshell-audit: {{ $group | quote }}
+      tolerations:
+        - { key: openshell-audit, operator: Equal, value: {{ $group | quote }}, effect: NoSchedule }
       {{- end }}
       securityContext:
         runAsNonRoot: true
@@ -171,6 +174,11 @@ spec:
           image: {{ printf "us-central1-docker.pkg.dev/%s/octogee/openshell-meter@sha256:%s" $.Values.projectId .meterDigest | quote }}
           args: [/etc/meter/meter.json]
           env:
+            - &nodeName
+              name: POD_NODE
+              valueFrom:
+                fieldRef: { fieldPath: spec.nodeName }
+            - &expectedNode { name: EXPECTED_NODE, value: {{ .node | quote }} }
             - name: POD_IP
               valueFrom:
                 fieldRef: { fieldPath: status.podIP }
@@ -200,6 +208,10 @@ spec:
           image: {{ .Values.image | quote }}
           args: [/etc/pool/config/pool.json]
           env:
+            {{- if $meter }}
+            - *nodeName
+            - *expectedNode
+            {{- end }}
             - name: POD_IP
               valueFrom:
                 fieldRef: { fieldPath: status.podIP }

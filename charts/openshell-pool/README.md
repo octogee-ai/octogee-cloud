@@ -34,11 +34,13 @@ For a separately authorized TEST qualification run, use a single disposable rout
 | Field under `trustedRuntime` | Requirement |
 | --- | --- |
 | `enabled`, `workerId` | Explicit true and the sole registered route |
-| `node`, `bootId` | Hostname label and boot UUID of the controller node running the operation |
+| `node`, `bootId` | Verified Kubernetes node name and Linux boot UUID of the controller node running the operation |
 | `ownerClaim`, `meterClaim` | Separate encrypted, retained ReadWriteOncePod claims for this worker and boot |
 | `credentialSecret` | Immutable versioned Secret with the meter's client `tls.crt`, `tls.key` and serving roots `ca.crt` |
 | `serverSHA256`, `meterDigest` | Verified serving leaf DER and openshell-meter image SHA-256 in lowercase hex |
 | `assignment` | Omit for delivery only. A run requires a tenant-scoped reporter plus verified placementId, epoch, workspaceId, tenantId, builderId, workloadId and a unique sessionId. Use opaque, non-secret identifiers. |
+
+Use [Autopilot workload separation](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/workload-separation). Reserve a dedicated group with the rendered `openshell-audit=<projectId>-<workerId>` label and matching `NoSchedule` taint. Before replacing a controller, check admission of the rendered pod and verify a single reserved node, its capacity, boot identity and volume topology. Budget for the cluster's separation minimums. A group can scale or rotate. Both processes compare the downward API node name with the approved node at startup and independently check the Linux boot ID. A mismatch stops service and requires recovery. Never update the expected identity just to clear readiness.
 
 1. Check the volume driver honors `OnRootMismatch`. Preconfigure each volume root with group 65532, setgid and mode 2770 to prevent recursive ownership changes. On the owner claim provision `evidence/` and `journal/` with 59244:65532 mode 0700 and `socket/` with 59244:65532 mode 0750. On the meter claim provision `journal/` with 65532:65532 mode 0700. Check ownership after mounting. Require filesystem sync, locks and Unix sockets.
 2. Start with delivery only. Check both probes and database ownership. The meter connects to the local pod address on 9443 using the pinned service identity. It has no DNS fallback. Its probe confirms the local socket handshake only. Before dispatch verify the assignment can survive the short interruption during controller replacement. Retain the same authoritative database, claims and boot.
