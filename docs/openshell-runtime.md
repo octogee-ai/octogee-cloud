@@ -4,6 +4,24 @@ The [worker runtime](../core/go/openshellruntime/) runs a fixed, cooperative Go 
 
 The deployed gateway and [workspace-only image candidate](openshell-worker-image.md) have no path to this dispatcher. Leave Shared exec, process, collection and billing disabled. The [controller chart](../charts/openshell-pool/README.md#trusted-placement-audit) has an opt-in, single-assignment placement audit with a separate meter. This path has no command endpoint. The controller node supplies the clock and boot identity. No activity on the workspace VM is inferred.
 
+## Verify a controller inventory receipt
+
+For the opt-in TEST placement audit, the trusted host uses [AuditPlacement](../core/go/openshellruntime/audit_linux.go) inside a single owner. The immutable assignment names one session. The controller claims its ID before dispatch. Inside that metered session, the operation rereads the lease and calls the [guarded provider check](../core/go/openshellservice/reconcile.go). The [OpenShell client](../core/go/openshellworker/worker.go) verifies the operator, inventory, marker, workspace identity, exclusive grant and empty sandbox list. The check has a three-second deadline within a 30-second job budget and the original lease. Cleanup and evidence confirmation can continue after cancellation.
+
+A successful operation returns a [controller-placement-audit-v1 receipt](../core/go/openshellusage/audit.go). It carries the worker, controller boot, tenant, Builder, placement, epoch, workspace, workload and session identifiers. Its UTC millisecond boundaries cover the lease reread and fresh provider check inside the session. They can coincide. Independent millisecond rounding can shift the measured duration by one millisecond relative to the journal. A backwards interval or elapsed wall time diverging from the local monotonic clock by more than one millisecond invalidates the receipt. The callback samples its own boundaries separately from the meter. Both use the controller node clock. Keep independent clock proofs and the authenticated collector records.
+
+The controller writes the receipt and completion bit together only after both local stops are confirmed. A receipt cannot establish successful collection. On a trusted read-only database connection, bind the opaque session ID as the first text parameter and inspect the claim by primary key.
+
+```sql
+SELECT completed, encode(binding, 'hex') AS binding_sha256, result
+FROM openshell_test.runtime_claims
+WHERE id = sha256(convert_to($1, 'UTF8'));
+```
+
+Compare the binding against the original immutable assignment using `TrustedRuntime.Binding`. Check every identifier and compare the interval with the witnessed session in [accounting](openshell-accounting.md). Keep the evidence separate from empty workspace checks and customer reports. This operation measures controller inventory work only. It cannot prove customer execution, isolation or billable seconds.
+
+The first claimed audit after upgrade adds the nullable result column and an owner index. Allow for the schema lock and index scan during maintenance. A completed legacy row without a receipt stays consumed. A failed or ambiguous attempt can have real activity in the journals even without a result. Stop and reconcile any missing or disputed evidence before another assignment. Never delete claim identities or reset completion to retry work. Keep the restricted database, raw journals and receipts through every covering retention period and while any discrepancy is unresolved. No automatic deletion runs here.
+
 ## Connect the controller
 
 Use one authority and one private owner per worker boot. Run in the trusted controller boundary with allocation metering enabled and a pinned route. Supply the controller method from [the placement change](https://github.com/octogee-ai/octogee-cloud/pull/1765) directly. The controller retains its own database pool and provider credentials. Never give a workload or the standalone collection chart those credentials.
