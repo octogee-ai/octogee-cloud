@@ -352,6 +352,9 @@ func previewAudits(t *testing.T, s *Service, a UsageArchive, q usage.Query, proo
 			}
 		})
 		t.Run("multiple sessions", func(t *testing.T) {
+			appendJob("prior", "prior", [4]int64{8100, 8100, 8110, 8110})
+			requireOK(t, s.Collect(ctx, "node", extra[len(extra)-4:]))
+			add("prior", 8101, 8109)
 			first := len(extra)
 			appendJob("multi", "multi", [4]int64{9000, 9000, 9000, 9020})
 			stop := extra[first+3]
@@ -367,7 +370,7 @@ func previewAudits(t *testing.T, s *Service, a UsageArchive, q usage.Query, proo
 			stop.Sequence += 2
 			extra = append(extra, stop)
 			requireOK(t, s.Collect(ctx, "node", extra[first:]))
-			if r, err := preview(8000, 9000); err != nil || r.BuilderSeconds != "0.000" {
+			if r, err := preview(8000, 9000); err != nil || r.BuilderSeconds != "0.010" {
 				t.Errorf("subsequent sessions affected previous report: %v %v", r.BuilderSeconds, err)
 			}
 			if _, err := preview(9000, 9100); !errors.Is(err, pool.ErrConflict) {
