@@ -88,11 +88,38 @@ describe("agent-store credential provisioning", () => {
     expect(statements().join("\n")).not.toContain("hashtextextended('octogee-agent-store-credentials', 0)");
   });
 
-  it.each([-1, 16, 80])("sets the shared gateway login budget when the previous limit is %i", async rolconnlimit => {
+  it.each([-1, 16, 40, 100])("sets the shared gateway login budget when the previous limit is %i", async rolconnlimit => {
     const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
     on("SELECT rolconnlimit FROM pg_roles", rows({ rolconnlimit }));
     await provision({ gatewayId: "shared-a", gatewayClass: "shared", token: "token" }, current);
-    expect(statements()).toContain(`ALTER ROLE "${loginRole("shared-a")}" CONNECTION LIMIT 40`);
+    expect(statements()).toContain(`ALTER ROLE "${loginRole("shared-a")}" CONNECTION LIMIT 80`);
+  });
+
+  it.each(["shared", "isolated"] as const)("respects a hold installed while waiting for the %s login lock", async gatewayClass => {
+    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
+    let locked = false;
+    on(`ALTER ROLE "${loginRole("gateway-a")}" LOGIN PASSWORD`, () => {
+      locked = true;
+      return rows();
+    });
+    on("SELECT rolconnlimit FROM pg_roles", () => rows({ rolconnlimit: locked ? 0 : 16 }));
+    await provision({ gatewayId: "gateway-a", gatewayClass, token: "token" }, current);
+    expect(locked).toBe(true);
+    expect(statements().some(sql => sql.includes("CONNECTION LIMIT"))).toBe(false);
+  });
+
+  it.each([0, 3, 24, 64, 80])("leaves a shared login limit of %i intact", async rolconnlimit => {
+    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
+    on("SELECT rolconnlimit FROM pg_roles", rows({ rolconnlimit }));
+    await provision({ gatewayId: "shared-a", gatewayClass: "shared", token: "token" }, current);
+    expect(statements().some(sql => sql.includes("CONNECTION LIMIT"))).toBe(false);
+  });
+
+  it.each([-1, 16, 80])("keeps the single-pod budget for isolated logins previously at %i", async rolconnlimit => {
+    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
+    on("SELECT rolconnlimit FROM pg_roles", rows({ rolconnlimit }));
+    await provision({ gatewayId: "isolated-1", gatewayClass: "isolated", token: "token" }, current);
+    expect(statements()).toContain(`ALTER ROLE "${loginRole("isolated-1")}" CONNECTION LIMIT 40`);
   });
 
   it.each([0, 3, 24, 40])("preserves a held, custom or current gateway limit of %i", async rolconnlimit => {
