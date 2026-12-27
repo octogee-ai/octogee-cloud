@@ -130,7 +130,7 @@ function runGoPostgresSuites({ failures, env, run, runGoFleet = true, runGoOther
   if (runGoFleet) {
     // Go applies this limit to the entire package. The controller race suite simulates
     // hours of restart and recovery ticks against PostgreSQL, so independent tests run in parallel.
-    recordStepFailure(failures, "Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "300s", "-count=1", "-run", "^TestPostgres", "./internal/controller", "./internal/adminapi", "./internal/migration"], { cwd: join(root, "fleet-controller/go"), env }));
+    recordStepFailure(failures, "Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "300s", "-count=1", "-run", "^TestPostgres", "./internal/controller", "./internal/adminapi", "./internal/migration"], { cwd: join(root, "fleet-controller/go"), env: { ...env, OCTOGEE_TEST_RESET_HOST: new URL(env.OCTOGEE_TEST_POSTGRES_DSN).searchParams.get("host") } }));
   }
   if (runGoOther) {
     recordStepFailure(failures, "Go platform API PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "-run", "^TestPostgres", "./internal/...", "./cmd/octogee-api"], { cwd: join(root, "platform-api/go"), env }));
@@ -175,6 +175,11 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
     run(join(bin, "psql"), [...connection, "-d", "postgres", "-c", "CREATE ROLE octogee_ci_admin LOGIN NOSUPERUSER NOCREATEDB CREATEROLE NOREPLICATION NOBYPASSRLS"]);
     run(join(bin, "createdb"), ["-h", socket, "-U", "postgres", "-O", "octogee_ci_admin", "octogee_ci"]);
     run(join(bin, "psql"), [...connection, "-d", "octogee_ci", "-c", "CREATE EXTENSION vector; CREATE EXTENSION unaccent; CREATE EXTENSION pg_trgm"]);
+    if (runGoFleet) {
+      // The reset script evicts clients and removes schemas. Keep it off the shared test database.
+      run(join(bin, "createdb"), ["-h", socket, "-U", "postgres", "-O", "octogee_ci_admin", "octogee_ci_reset"]);
+      run(join(bin, "psql"), [...connection, "-d", "octogee_ci_reset", "-c", "CREATE EXTENSION vector; CREATE EXTENSION unaccent; CREATE EXTENSION pg_trgm"]);
+    }
     const dsn = new URL("postgresql://octogee_ci_admin@localhost/octogee_ci");
     dsn.searchParams.set("host", socket);
     const env = { ...process.env, OCTOGEE_TEST_POSTGRES_DSN: dsn.href, PATH: [bin, process.env.PATH].filter(Boolean).join(":") };
