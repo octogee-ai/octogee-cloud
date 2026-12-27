@@ -224,7 +224,7 @@ func (l PreparationLease) remaining(target GatewaySleepTarget, now int64) time.D
 // ResumeAfterFailedSleep compensates even if a prepare acknowledgement was
 // lost. If the pod is unreachable or paused, leave the durable transition
 // fenced for the expired-transition reaper instead of advertising readiness.
-func ResumeAfterFailedSleep(ctx context.Context, supervisor SupervisorLifecycleClient, target GatewaySleepTarget, lease PreparationLease, start, now int64, posts map[string]string) error {
+func ResumeAfterFailedSleep(ctx context.Context, supervisor SupervisorLifecycleClient, target GatewaySleepTarget, lease PreparationLease, now int64, posts map[string]string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -239,7 +239,7 @@ func ResumeAfterFailedSleep(ctx context.Context, supervisor SupervisorLifecycleC
 	defer cancel()
 	result, err := supervisor.PostWake(recovery, target.PreviousOrigin, target, PostWakeRequest{
 		Epoch: target.SleepEpoch, GatewayID: target.GatewayID, WakeMode: target.WakeMode,
-		SleptAtMs: start, WokeAtMs: now, LastSeenPostByChannel: posts,
+		SleptAtMs: lease.State.ReplayFrom(), WokeAtMs: now, LastSeenPostByChannel: posts,
 	})
 	if err != nil {
 		return err

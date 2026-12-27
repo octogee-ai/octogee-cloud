@@ -525,7 +525,7 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 			return
 		}
 		lease := sleepdriver.PreparationLease{Root: root, State: live, Owner: r.ownerIdentity, GatewayOwner: ownerUID}
-		if err := sleepdriver.ResumeAfterFailedSleep(ctx, r.supervisor, target, lease, nowMs, r.now().UnixMilli(), lastSeenPosts); err != nil {
+		if err := sleepdriver.ResumeAfterFailedSleep(ctx, r.supervisor, target, lease, r.now().UnixMilli(), lastSeenPosts); err != nil {
 			r.warn("resume after failed sleep", gwID, err)
 			return
 		}

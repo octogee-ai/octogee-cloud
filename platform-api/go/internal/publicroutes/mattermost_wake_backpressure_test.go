@@ -19,13 +19,13 @@ type blockedWakeStore struct {
 	release chan struct{}
 }
 
-func (s *blockedWakeStore) RecordMattermostWake(ctx context.Context, gatewayID string, occurredAtMs int64) error {
-	s.started <- occurredAtMs
+func (s *blockedWakeStore) RecordMattermostWake(ctx context.Context, gatewayID string, observedAt time.Time) (int64, error) {
+	s.started <- observedAt.UnixMilli()
 	select {
 	case <-s.release:
-		return nil
+		return observedAt.UnixMilli(), nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return 0, ctx.Err()
 	}
 }
 

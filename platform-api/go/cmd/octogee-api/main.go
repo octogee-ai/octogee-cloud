@@ -965,8 +965,22 @@ func (a *mmProxyStoreAdapter) FindUserByMattermostUserID(ctx context.Context, mm
 	return a.store.Users.FindByMattermostUserID(ctx, mmUserID)
 }
 
-func (a *mmProxyStoreAdapter) RecordMattermostWake(ctx context.Context, gatewayID string, occurredAtMs int64) error {
-	return a.store.SleepState.RequestMattermostWake(ctx, gatewayID, occurredAtMs)
+func (a *mmProxyStoreAdapter) RecordMattermostWake(ctx context.Context, gatewayID string, observedAt time.Time) (int64, error) {
+	// Preserve queue and connection wait time without comparing wall clocks
+	// from the API and controller. The replay boundary uses PostgreSQL time.
+	conn, err := a.store.Pool().Acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	age := max(int64(0), time.Since(observedAt).Milliseconds())
+	var now int64
+	err = conn.QueryRow(ctx, `SELECT floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint`).Scan(&now)
+	conn.Release()
+	if err != nil {
+		return 0, err
+	}
+	at := max(int64(1), now-age)
+	return at, a.store.SleepState.RequestMattermostWake(ctx, gatewayID, at)
 }
 
 func (a *mmProxyStoreAdapter) GetGatewaySleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {

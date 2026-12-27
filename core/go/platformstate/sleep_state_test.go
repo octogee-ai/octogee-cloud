@@ -570,6 +570,16 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if cur, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || cur == nil || cur.NextScheduledWakeAt == nil || *cur.NextScheduledWakeAt != posted || cur.ReplayFrom() > posted {
 		t.Errorf("fast controller lost a current wake: %+v err=%v", cur, err)
 	}
+	// A fast producer must still advance an existing, earlier automation deadline.
+	if _, err := store.Pool().Exec(ctx, Qualify(`UPDATE $schema.gateway_sleep_state SET next_scheduled_wake_at=$1 WHERE gateway_id='gw-sleep-1'`, store.Schema()), posted+60000); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SleepState.RequestMattermostWake(ctx, "gw-sleep-1", fast); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || cur == nil || cur.NextScheduledWakeAt == nil || *cur.NextScheduledWakeAt >= posted+60000 {
+		t.Errorf("fast producer failed to advance the automation deadline: %+v %v", cur, err)
+	}
 	if err := store.SleepState.AbortSleepPrep(ctx, "gw-sleep-1", skewEpoch, fast+1, "restart"); err != nil {
 		t.Fatal(err)
 	}

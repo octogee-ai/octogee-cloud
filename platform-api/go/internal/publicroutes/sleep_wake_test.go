@@ -51,6 +51,10 @@ func (w *recordingWaker) WakeAsync(gatewayID, reason string) {
 	w.ch <- call
 }
 
+func (w *recordingWaker) WakeAsyncForEvent(gatewayID, reason string, _ int64) {
+	w.WakeAsync(gatewayID, reason)
+}
+
 func (w *recordingWaker) count() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -66,11 +70,11 @@ type sleepWakeProxyFakeStore struct {
 	recordErr      error
 }
 
-func (s *sleepWakeProxyFakeStore) RecordMattermostWake(_ context.Context, gatewayID string, occurredAtMs int64) error {
+func (s *sleepWakeProxyFakeStore) RecordMattermostWake(_ context.Context, gatewayID string, observedAt time.Time) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.recorded = append(s.recorded, gatewayID)
-	return s.recordErr
+	return observedAt.UnixMilli(), s.recordErr
 }
 
 func (s *sleepWakeProxyFakeStore) FindWorkspaceChannelByMattermostID(_ context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error) {

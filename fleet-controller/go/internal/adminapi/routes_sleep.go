@@ -390,9 +390,10 @@ func handleSleepEvents(deps *ServerDeps) http.HandlerFunc {
 
 // WakeRequest matches POST /internal/sleep/{gatewayId}/wake in docs/sleep-wake-contract.md §2.3.
 type WakeRequest struct {
-	Reason    string `json:"reason"`
-	TimeoutMs *int   `json:"timeoutMs,omitempty"`
-	Async     bool   `json:"async,omitempty"`
+	OccurredAtMs int64  `json:"occurredAtMs,omitempty"`
+	Reason       string `json:"reason"`
+	TimeoutMs    *int   `json:"timeoutMs,omitempty"`
+	Async        bool   `json:"async,omitempty"`
 }
 
 // WakeResponse matches the 200 OK / 202 Accepted response payloads in §2.3.
@@ -461,7 +462,7 @@ type SleepWakeStore interface {
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
 	ResolveNextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error)
-	BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
+	BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs int64) (int64, error)
 	AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error
 	CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, nowMs int64) error
 	RebindEphemeralWriter(ctx context.Context, gatewayID, podName, podUID string) error
@@ -704,8 +705,8 @@ func (s *PlatformSleepWakeStore) ResolveNextScheduledWakeAt(ctx context.Context,
 	return s.Store.SleepState.NextScheduledWakeAt(ctx, gatewayID, ownerUID, nowMs)
 }
 
-func (s *PlatformSleepWakeStore) BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {
-	return s.Store.SleepState.BeginWake(ctx, gatewayID, owner, nowMs, deadlineMs)
+func (s *PlatformSleepWakeStore) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs int64) (int64, error) {
+	return s.Store.SleepState.BeginWakeForEvent(ctx, gatewayID, owner, nowMs, deadlineMs, occurredAtMs)
 }
 
 func (s *PlatformSleepWakeStore) AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error {
@@ -1098,7 +1099,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 			return
 		}
 		lease := sleepdriver.PreparationLease{Root: &live.Root, State: live.SleepState, Owner: o.ownerIdentity, GatewayOwner: ptrStringValue(pre.Root.OwnerUID)}
-		if err := sleepdriver.ResumeAfterFailedSleep(ctx, o.supervisor, target, lease, nowMs, o.now().UnixMilli(), lastSeenPosts); err != nil {
+		if err := sleepdriver.ResumeAfterFailedSleep(ctx, o.supervisor, target, lease, o.now().UnixMilli(), lastSeenPosts); err != nil {
 			o.log(fmt.Sprintf("[sleep-admin] resume after failed sleep gateway=%s: %v", gatewayID, err))
 			return
 		}
@@ -1301,9 +1302,16 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 		}, http.StatusOK, nil
 	}
 
+	if req.OccurredAtMs > 0 && ss.ReplayFromMs != nil && req.OccurredAtMs < *ss.ReplayFromMs {
+		return WakeResponse{GatewayID: gatewayID, SleepState: ss.SleepState, SleepEpoch: ss.SleepEpoch}, http.StatusAccepted, nil
+	}
 	if ss.SleepState == platformstate.SleepStateSleepingPrep {
 		if req.Async && (req.Reason == "mattermost_post" || req.Reason == "mattermost_callback") {
-			if err := o.store.RequestMattermostWake(ctx, gatewayID, o.now().UnixMilli()); err != nil {
+			at := req.OccurredAtMs
+			if at == 0 {
+				at = o.now().UnixMilli()
+			}
+			if err := o.store.RequestMattermostWake(ctx, gatewayID, at); err != nil {
 				return WakeResponse{}, http.StatusServiceUnavailable, err
 			}
 			return WakeResponse{GatewayID: gatewayID, SleepState: ss.SleepState, SleepEpoch: ss.SleepEpoch}, http.StatusAccepted, nil
@@ -1383,7 +1391,7 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 
 	nowMs := o.now().UnixMilli()
 	beginCtx, beginCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	epoch, err := o.store.BeginWake(beginCtx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.transitionLeaseMs)
+	epoch, err := o.store.BeginWakeForEvent(beginCtx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.transitionLeaseMs, req.OccurredAtMs)
 	if err != nil {
 		var fence *platformstate.FenceMismatchError
 		if errors.As(err, &fence) {
@@ -1783,6 +1791,10 @@ func handleSleepWake(deps *ServerDeps) http.HandlerFunc {
 				"error": fmt.Sprintf("invalid wake reason %q", req.Reason),
 				"code":  "invalid_reason",
 			})
+			return
+		}
+		if req.OccurredAtMs < 0 || (req.OccurredAtMs != 0 && (!req.Async || (req.Reason != "mattermost_post" && req.Reason != "mattermost_callback"))) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid wake event timestamp", "code": "invalid_request"})
 			return
 		}
 		if req.TimeoutMs != nil && *req.TimeoutMs <= 0 {

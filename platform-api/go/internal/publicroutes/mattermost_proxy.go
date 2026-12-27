@@ -282,7 +282,7 @@ func IsAllowedMMRestRequest(method, rawURL string) bool {
 }
 
 type MattermostSleepWakeStore interface {
-	RecordMattermostWake(context.Context, string, int64) error
+	RecordMattermostWake(context.Context, string, time.Time) (int64, error)
 	FindWorkspaceChannelByMattermostID(ctx context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error)
 	FindUserByMattermostUserID(ctx context.Context, mmUserID string) (*platformstate.PlatformUserRecord, error)
 	GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error)
@@ -488,6 +488,9 @@ func wakeGatewayIfSleeping(
 	if getSleepState != nil {
 		state, err := getSleepState(ctx, gatewayID)
 		if err != nil {
+			if occurredAtMs > 0 {
+				return false
+			}
 			if logger != nil {
 				logger.Warn("[sleepwake] sleep state lookup failed; firing best-effort async wake", servicelogger.Fields{
 					"gatewayId": gatewayID,
@@ -500,7 +503,11 @@ func wakeGatewayIfSleeping(
 			return false
 		}
 	}
-	waker.WakeAsync(gatewayID, reason)
+	if occurredAtMs > 0 {
+		waker.WakeAsyncForEvent(gatewayID, reason, occurredAtMs)
+	} else {
+		waker.WakeAsync(gatewayID, reason)
+	}
 	return true
 }
 
@@ -592,7 +599,7 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 		}
 		defer upResp.Body.Close()
 		// Capture acceptance before streaming the response or waiting for a writer.
-		occurredAtMs := time.Now().UnixMilli()
+		observedAt := time.Now()
 
 		for k, vals := range upResp.Header {
 			// The API owns CORS for proxied requests. Mattermost may also
@@ -657,8 +664,14 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				if gwID == "" {
 					return
 				}
-				if err := sleepStore.RecordMattermostWake(ctx, gwID, occurredAtMs); err != nil && deps.Logger != nil {
-					deps.Logger.Warn("[mm-proxy] wake persistence failed", servicelogger.Fields{"gatewayId": gwID, "error": err.Error()})
+				occurredAtMs, err := sleepStore.RecordMattermostWake(ctx, gwID, observedAt)
+				if err != nil {
+					if deps.Logger != nil {
+						deps.Logger.Warn("[mm-proxy] wake persistence failed", servicelogger.Fields{"gatewayId": gwID, "error": err.Error()})
+					}
+					if occurredAtMs <= 0 {
+						return
+					}
 				}
 				wakeGatewayIfSleeping(ctx, deps.SleepWaker, sleepStore.GetGatewaySleepState, gwID, wakeReason, occurredAtMs, deps.Logger)
 			}()

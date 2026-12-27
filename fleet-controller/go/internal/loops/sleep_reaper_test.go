@@ -2321,7 +2321,14 @@ func TestIdleSleepFailedFreezeRespectsCurrentLease(t *testing.T) {
 			deadline := now + 5000
 			store := &fakeReaperStore{candidates: []SleepCandidate{cand}, roots: map[string]*platformstate.GatewayRoot{"iso": &root},
 				liveStates: map[string]*platformstate.GatewaySleepState{"iso": {GatewayID: "iso", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 11, TransitionOwner: &tc.owner, TransitionDeadlineAt: &deadline}}}
-			sup := &mockSupervisor{}
+			boundary := now - 150
+			store.liveStates["iso"].ReplayFromMs = &boundary
+			sup := &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+				if req.SleptAtMs != boundary {
+					t.Errorf("resume from %d, want %d", req.SleptAtMs, boundary)
+				}
+				return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil
+			}}
 			reaper := NewSleepReaper(SleepReaperDeps{Store: store, Driver: &mockDriver{name: "gke-pod-snapshot", freezeErr: errors.New("freeze failed")}, Supervisor: sup, OwnerIdentity: "leader", Now: func() time.Time { return time.UnixMilli(now) }})
 			if res, err := reaper.RunIdleSleepTick(t.Context()); err != nil || res.Failed != 1 || sup.postWakeCalls != tc.want || store.abortPrepCalls != tc.want {
 				t.Fatalf("tick=%+v err=%v resumes=%d aborts=%d", res, err, sup.postWakeCalls, store.abortPrepCalls)

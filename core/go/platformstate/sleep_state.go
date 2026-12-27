@@ -893,6 +893,12 @@ func (r *SleepStateRepo) BindCleanupOwner(ctx context.Context, gatewayID string,
 // BeginWake atomically transitions sleeping -> waking, increments sleep_epoch,
 // records the transition owner and deadline, and returns the new fencing epoch.
 func (r *SleepStateRepo) BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {
+	return r.BeginWakeForEvent(ctx, gatewayID, owner, nowMs, deadlineMs, 0)
+}
+
+// BeginWakeForEvent repeats the replay check under the transition lock.
+// Untimed wakes (for example, an administrator) pass zero.
+func (r *SleepStateRepo) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs int64) (int64, error) {
 	key := sleepStateKey(gatewayID)
 	if strings.TrimSpace(gatewayID) == "" {
 		return 0, &MalformedRecordError{Record: key, Detail: "gatewayId is required"}
@@ -921,8 +927,9 @@ func (r *SleepStateRepo) BeginWake(ctx context.Context, gatewayID, owner string,
 			     last_sleep_error = NULL
 			 WHERE gateway_id = $1::text
 			   AND sleep_state = 'sleeping'
+			   AND ($5::bigint = 0 OR replay_from_ms IS NULL OR replay_from_ms <= $5::bigint)
 			 RETURNING sleep_epoch`,
-			gatewayID, owner, nowMs, deadlineMs,
+			gatewayID, owner, nowMs, deadlineMs, occurredAtMs,
 		)
 		if err != nil {
 			return TranslateWriteError(err, key)
@@ -1244,7 +1251,7 @@ func (r *SleepStateRepo) RequestMattermostWake(ctx context.Context, gatewayID st
 		 SET next_scheduled_wake_at = LEAST(next_scheduled_wake_at, $2::bigint, floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint)
 		 WHERE gateway_id = $1::text AND sleep_state <> 'awake'
 		   AND (replay_from_ms IS NULL OR replay_from_ms <= $2::bigint)
-		   AND (next_scheduled_wake_at IS NULL OR next_scheduled_wake_at > $2::bigint)`,
+		   AND (next_scheduled_wake_at IS NULL OR next_scheduled_wake_at > LEAST($2::bigint, floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint))`,
 		gatewayID, nowMs)
 	return err
 }

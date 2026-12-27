@@ -373,12 +373,13 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 			return
 		}
 
+		received := nowFn()
 		if !VerifyMattermostWakeWebhook(
 			rawBody,
 			r.Header.Get(SleepWakeTimestampHeader),
 			r.Header.Get(SleepWakeSignatureHeader),
 			secret,
-			nowFn(),
+			received,
 		) {
 			if deps.Logger != nil {
 				deps.Logger.Warn("[sleep-mm-webhook] rejected webhook with invalid signature or timestamp")
@@ -412,11 +413,16 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 			return
 		}
 
-		if err := deps.Store.RecordMattermostWake(r.Context(), gwID, payload.OccurredAtMs); err != nil {
+		// Both timestamps are signed by the producer. Translate only the age
+		// of the event so clock skew cannot make a fresh post look stale.
+		signedAt, _ := strconv.ParseInt(strings.TrimSpace(r.Header.Get(SleepWakeTimestampHeader)), 10, 64)
+		age := max(time.Duration(0), time.UnixMilli(signedAt).Sub(time.UnixMilli(payload.OccurredAtMs)))
+		occurredAtMs, err := deps.Store.RecordMattermostWake(r.Context(), gwID, received.Add(-age))
+		if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "wake_persistence_failed")
 			return
 		}
-		woke := wakeGatewayIfSleeping(r.Context(), deps.SleepWaker, deps.Store.GetGatewaySleepState, gwID, sleepwake.ReasonMattermostPost, payload.OccurredAtMs, deps.Logger)
+		woke := wakeGatewayIfSleeping(r.Context(), deps.SleepWaker, deps.Store.GetGatewaySleepState, gwID, sleepwake.ReasonMattermostPost, occurredAtMs, deps.Logger)
 
 		server.WriteJSON(w, http.StatusAccepted, map[string]any{
 			"accepted":  true,

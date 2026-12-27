@@ -133,6 +133,7 @@ Idempotent, single-flighted wake request on the leader `fleet-controller`.
 ```
 
 - `reason` (required): `"http" | "ws" | "mattermost_post" | "mattermost_callback" | "schedule" | "migration" | "admin"`
+- Async Mattermost wakes can carry `occurredAtMs`. The API uses the signed producer age and elapsed queue time to express the event in PostgreSQL time. The controller ignores events before the active replay window. During rolling upgrades the durable deadline still works if a previous controller rejects the new field.
 - `timeoutMs` (optional): positive integer, default `15000`, server ceiling `30000`.
 - `async` (optional): boolean, default `false`. When `true` (used by `octogee-api` post-2xx speculative wake), starts the wake asynchronously and returns `202 Accepted` without blocking for readiness.
 

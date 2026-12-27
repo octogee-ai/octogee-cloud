@@ -269,6 +269,12 @@ func signMattermostWakeTest(secret, ts string, body []byte) string {
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
+type unavailableSleepLookup struct{ *sleepWakeProxyFakeStore }
+
+func (*unavailableSleepLookup) GetGatewaySleepState(context.Context, string) (*platformstate.GatewaySleepState, error) {
+	return nil, context.DeadlineExceeded
+}
+
 func TestSleepMattermostWebhookReceiver(t *testing.T) {
 	const (
 		secret   = "octogee-wake-hmac-test-secret-0123456789"
@@ -401,6 +407,26 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 		t.Fatal("retried webhook woke a later sleep cycle", rec.Code, waker.count())
 	}
 
+	t.Run("lookup failure cannot bypass the durable boundary", func(t *testing.T) {
+		unavailable := newRecordingWaker()
+		handler := NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: &unavailableSleepLookup{store}, SleepWaker: unavailable, Secret: secret, Now: func() time.Time { return now }})
+		req := httptest.NewRequest(http.MethodPost, "/internal/sleep/mattermost-webhook", bytes.NewReader(retryBody))
+		req.Header.Set(SleepWakeTimestampHeader, tsNow)
+		req.Header.Set(SleepWakeSignatureHeader, signMattermostWakeTest(secret, tsNow, retryBody))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted || unavailable.count() != 0 {
+			t.Fatalf("unverified dispatch: code=%d count=%d", rec.Code, unavailable.count())
+		}
+	})
+	t.Run("slow producer sends a current event", func(t *testing.T) {
+		at := strconv.FormatInt(now.UnixMilli()-1000, 10)
+		before := waker.count()
+		if rec := sendSigned(retryBody, at, signMattermostWakeTest(secret, at, retryBody)); rec.Code != http.StatusAccepted || waker.count() != before+1 {
+			t.Errorf("current event lost to producer clock skew: code=%d count=%d", rec.Code, waker.count())
+		}
+	})
+	wakesBefore = waker.count()
 	// 4. Unknown channel returns 202 without waking.
 	store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleeping})
 	bodyUnknownCh := []byte(`{"channelId":"unknownchannel123456789012","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)

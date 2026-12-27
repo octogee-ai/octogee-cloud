@@ -198,6 +198,10 @@ func (s *fakeSleepWakeStore) ResolveNextScheduledWakeAt(_ context.Context, _, _ 
 	return &v, nil
 }
 
+func (s *fakeSleepWakeStore) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, _ int64) (int64, error) {
+	return s.BeginWake(ctx, gatewayID, owner, nowMs, deadlineMs)
+}
+
 func (s *fakeSleepWakeStore) BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {
 	if s.beginWakeFn != nil {
 		return s.beginWakeFn(ctx, gatewayID, owner, nowMs, deadlineMs)
@@ -1885,13 +1889,15 @@ func TestSleepRecoveryAfterUncertainPreparation(t *testing.T) {
 			}
 			sup := &fakeSupervisorClient{
 				prepareSleepFn: func(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
+					boundary := int64(2850)
+					store.sleepState.ReplayFromMs = &boundary
 					if tc.prepareLost {
 						return sleepdriver.PrepareSleepResponse{}, context.DeadlineExceeded
 					}
 					return sleepdriver.PrepareSleepResponse{Ready: true, Epoch: 4, LastSeenPostByChannel: map[string]string{"dm": "p1"}}, nil
 				},
 				postWakeFn: func(_ context.Context, _ string, _ sleepdriver.GatewaySleepTarget, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-					if req.Epoch != 4 || req.SleptAtMs != 3000 || (!tc.prepareLost && req.LastSeenPostByChannel["dm"] != "p1") {
+					if req.Epoch != 4 || req.SleptAtMs != 2850 || (!tc.prepareLost && req.LastSeenPostByChannel["dm"] != "p1") {
 						t.Fatalf("recovery lost cursor: %+v", req)
 					}
 					if tc.resumeLost {
@@ -1939,6 +1945,15 @@ func TestMattermostPostDuringSleepPrep(t *testing.T) {
 	}
 	drv := &fakeSleepDriver{}
 	orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: drv, Now: func() time.Time { return time.UnixMilli(5500) }})
+	boundary := int64(5000)
+	store.sleepState.ReplayFromMs = &boundary
+	var stale WakeRequest
+	if err := json.Unmarshal([]byte(`{"reason":"mattermost_post","async":true,"occurredAtMs":4000}`), &stale); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := orch.Wake(t.Context(), "iso", stale); err != nil || store.sleepState.NextScheduledWakeAt != nil {
+		t.Errorf("delayed dispatch armed a new preparation: %+v %v", store.sleepState, err)
+	}
 	_, status, err := orch.Wake(t.Context(), "iso", WakeRequest{Reason: "mattermost_post", Async: true})
 	if err != nil || status != http.StatusAccepted || store.sleepState.NextScheduledWakeAt == nil || *store.sleepState.NextScheduledWakeAt != 5500 || drv.restoreCalls.Load() != 0 {
 		t.Fatalf("expected deferred wake before snapshot completion, got %d %v state=%+v", status, err, store.sleepState)
