@@ -88,7 +88,7 @@ function turnAuthFields(ctx: ToolCtx): {
     ...(turnToken ? { turnToken } : {}),
     ...(channelId ? { channelId } : {}),
     ...(turnId ? { turnId } : {}),
-    ...(channelId && runId ? { runId } : {}),
+    ...((channelId || turnId) && runId ? { runId } : {}),
     ...(typeof ctx.senderIsOwner === "boolean" ? { senderIsOwner: ctx.senderIsOwner } : {}),
   };
 }

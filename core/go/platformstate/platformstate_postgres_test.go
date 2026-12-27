@@ -349,4 +349,20 @@ func TestPostgresGatewayDeleteCascadesTurnCapabilityKey(t *testing.T) {
 	if err != nil || got == nil || got.KID != "kid-new" {
 		t.Fatalf("GetTurnCapabilityKey(new) = %+v, err=%v", got, err)
 	}
+
+	// Key rotation under the same gateway revision advances updatedAt and rejects older replays.
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-rotated", "-----BEGIN PUBLIC KEY-----\nrotated\n-----END PUBLIC KEY-----", 3000, newRev); err != nil {
+		t.Fatalf("PutTurnCapabilityKey(rotated): %v", err)
+	}
+	var staleErr *FenceMismatchError
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-new", "-----BEGIN PUBLIC KEY-----\nnew\n-----END PUBLIC KEY-----", 2005, newRev); !errors.As(err, &staleErr) || staleErr.Fence != "updatedAt" {
+		t.Fatalf("expected FenceMismatchError(updatedAt) replaying older key after rotation, got %v", err)
+	}
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-rotated", "-----BEGIN PUBLIC KEY-----\nrotated\n-----END PUBLIC KEY-----", 2500, newRev); err != nil {
+		t.Fatalf("expected idempotent replay of identical rotated key to succeed, got %v", err)
+	}
+	got, err = store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+	if err != nil || got == nil || got.KID != "kid-rotated" || got.UpdatedAt != 3000 {
+		t.Fatalf("GetTurnCapabilityKey(after replay) = %+v, err=%v", got, err)
+	}
 }

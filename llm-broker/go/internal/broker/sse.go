@@ -15,6 +15,7 @@ const (
 	maxSSEMeteringBufferChars     = 1_000_000
 	charsPerFallbackToken         = 4.0
 	maxOversizedScannerTokenBytes = 128
+	maxOversizedUsageBytes        = 4096
 )
 
 type PayloadExtraction struct {
@@ -569,28 +570,158 @@ const (
 	sseLineIgnore
 )
 
+type jsonKeyKind uint8
+
+const (
+	jsonKeyNone jsonKeyKind = iota
+	jsonKeyType
+	jsonKeyID
+	jsonKeyModel
+	jsonKeyUsage
+	jsonKeyResponse
+)
+
 type jsonTypeScanner struct {
-	started      bool
-	done         bool
-	invalid      bool
-	depth        int
-	inString     bool
-	escaped      bool
-	expectKey    bool
-	expectColon  bool
-	expectValue  bool
-	keyIsType    bool
-	capturingKey bool
-	capturingVal bool
-	strOverflow  bool
-	strLen       int
-	strBuf       [maxOversizedScannerTokenBytes]byte
-	topLevelType string
+	started               bool
+	done                  bool
+	invalid               bool
+	depth                 int
+	inString              bool
+	escaped               bool
+	expectKey             bool
+	expectColon           bool
+	expectValue           bool
+	keyKind               jsonKeyKind
+	inResponseObj         bool
+	respExpectKey         bool
+	respExpectColon       bool
+	respExpectValue       bool
+	respKeyKind           jsonKeyKind
+	capturingKey          bool
+	capturingVal          bool
+	captureForResp        bool
+	captureKeyKind        jsonKeyKind
+	strOverflow           bool
+	strLen                int
+	strBuf                [maxOversizedScannerTokenBytes]byte
+	capturingUsage        bool
+	usageForResponse      bool
+	usageStartDepth       int
+	usageOverflow         bool
+	usageBuf              []byte
+	topLevelType          string
+	topLevelID            string
+	topLevelModel         string
+	topLevelUsageJSON     []byte
+	topLevelUsageOverflow bool
+	respID                string
+	respModel             string
+	respUsageJSON         []byte
+	respUsageOverflow     bool
+}
+
+func (j *jsonTypeScanner) appendUsageByte(ch byte) {
+	if j.usageOverflow {
+		return
+	}
+	if len(j.usageBuf) >= maxOversizedUsageBytes {
+		j.usageOverflow = true
+		j.usageBuf = nil
+		return
+	}
+	j.usageBuf = append(j.usageBuf, ch)
+}
+
+func (j *jsonTypeScanner) finishUsageCapture() {
+	j.capturingUsage = false
+	if j.usageOverflow {
+		if j.usageForResponse {
+			j.respUsageOverflow = true
+			j.respUsageJSON = nil
+		} else {
+			j.topLevelUsageOverflow = true
+			j.topLevelUsageJSON = nil
+		}
+		j.usageBuf = nil
+		return
+	}
+	cloned := bytes.Clone(j.usageBuf)
+	if j.usageForResponse {
+		j.respUsageJSON = cloned
+		j.respUsageOverflow = false
+	} else {
+		j.topLevelUsageJSON = cloned
+		j.topLevelUsageOverflow = false
+	}
+	j.usageBuf = nil
+}
+
+func classifyJSONScannerKey(key string, forResponse bool) jsonKeyKind {
+	switch key {
+	case "id":
+		return jsonKeyID
+	case "model":
+		return jsonKeyModel
+	case "usage":
+		return jsonKeyUsage
+	case "type":
+		if !forResponse {
+			return jsonKeyType
+		}
+	case "response":
+		if !forResponse {
+			return jsonKeyResponse
+		}
+	}
+	return jsonKeyNone
+}
+
+func (j *jsonTypeScanner) clearScalarTarget(kind jsonKeyKind, forResponse bool) {
+	if forResponse {
+		switch kind {
+		case jsonKeyID:
+			j.respID = ""
+		case jsonKeyModel:
+			j.respModel = ""
+		}
+		return
+	}
+	switch kind {
+	case jsonKeyType:
+		j.topLevelType = ""
+	case jsonKeyID:
+		j.topLevelID = ""
+	case jsonKeyModel:
+		j.topLevelModel = ""
+	}
+}
+
+func (j *jsonTypeScanner) setScalarTarget(kind jsonKeyKind, forResponse bool, val string) {
+	if forResponse {
+		switch kind {
+		case jsonKeyID:
+			j.respID = val
+		case jsonKeyModel:
+			j.respModel = val
+		}
+		return
+	}
+	switch kind {
+	case jsonKeyType:
+		j.topLevelType = val
+	case jsonKeyID:
+		j.topLevelID = val
+	case jsonKeyModel:
+		j.topLevelModel = val
+	}
 }
 
 func (j *jsonTypeScanner) feedByte(ch byte) {
 	if j.done || j.invalid {
 		return
+	}
+	if j.capturingUsage {
+		j.appendUsageByte(ch)
 	}
 	if j.inString {
 		if j.capturingKey || j.capturingVal {
@@ -613,28 +744,40 @@ func (j *jsonTypeScanner) feedByte(ch byte) {
 			j.inString = false
 			if j.capturingKey {
 				j.capturingKey = false
-				j.expectKey = false
-				j.expectColon = true
-				j.keyIsType = false
+				var kind jsonKeyKind
 				if !j.strOverflow {
 					var key string
-					if err := json.Unmarshal(j.strBuf[:j.strLen], &key); err == nil && key == "type" {
-						j.keyIsType = true
+					if err := json.Unmarshal(j.strBuf[:j.strLen], &key); err == nil {
+						kind = classifyJSONScannerKey(key, j.captureForResp)
 					}
+				}
+				if j.captureForResp {
+					j.respExpectKey = false
+					j.respExpectColon = true
+					j.respKeyKind = kind
+				} else {
+					j.expectKey = false
+					j.expectColon = true
+					j.keyKind = kind
 				}
 			} else if j.capturingVal {
 				j.capturingVal = false
-				j.expectValue = false
-				j.keyIsType = false
+				if j.captureForResp {
+					j.respExpectValue = false
+					j.respKeyKind = jsonKeyNone
+				} else {
+					j.expectValue = false
+					j.keyKind = jsonKeyNone
+				}
 				if !j.strOverflow {
 					var val string
 					if err := json.Unmarshal(j.strBuf[:j.strLen], &val); err == nil {
-						j.topLevelType = val
+						j.setScalarTarget(j.captureKeyKind, j.captureForResp, val)
 					} else {
-						j.topLevelType = ""
+						j.clearScalarTarget(j.captureKeyKind, j.captureForResp)
 					}
 				} else {
-					j.topLevelType = ""
+					j.clearScalarTarget(j.captureKeyKind, j.captureForResp)
 				}
 			}
 		}
@@ -653,16 +796,40 @@ func (j *jsonTypeScanner) feedByte(ch byte) {
 		j.escaped = false
 		if j.depth == 1 && j.expectKey {
 			j.capturingKey = true
-			j.strOverflow = false
-			j.strBuf[0] = '"'
-			j.strLen = 1
-		} else if j.depth == 1 && j.expectValue && j.keyIsType {
-			j.capturingVal = true
+			j.captureForResp = false
 			j.strOverflow = false
 			j.strBuf[0] = '"'
 			j.strLen = 1
 		} else if j.depth == 1 && j.expectValue {
-			j.expectValue = false
+			if j.keyKind == jsonKeyType || j.keyKind == jsonKeyID || j.keyKind == jsonKeyModel {
+				j.capturingVal = true
+				j.captureForResp = false
+				j.captureKeyKind = j.keyKind
+				j.strOverflow = false
+				j.strBuf[0] = '"'
+				j.strLen = 1
+			} else {
+				j.expectValue = false
+				j.keyKind = jsonKeyNone
+			}
+		} else if j.depth == 2 && j.inResponseObj && j.respExpectKey {
+			j.capturingKey = true
+			j.captureForResp = true
+			j.strOverflow = false
+			j.strBuf[0] = '"'
+			j.strLen = 1
+		} else if j.depth == 2 && j.inResponseObj && j.respExpectValue {
+			if j.respKeyKind == jsonKeyID || j.respKeyKind == jsonKeyModel {
+				j.capturingVal = true
+				j.captureForResp = true
+				j.captureKeyKind = j.respKeyKind
+				j.strOverflow = false
+				j.strBuf[0] = '"'
+				j.strLen = 1
+			} else {
+				j.respExpectValue = false
+				j.respKeyKind = jsonKeyNone
+			}
 		}
 	case '{':
 		if !j.started {
@@ -672,11 +839,38 @@ func (j *jsonTypeScanner) feedByte(ch byte) {
 			return
 		}
 		if j.depth == 1 && j.expectValue {
-			if j.keyIsType {
-				j.topLevelType = ""
-				j.keyIsType = false
-			}
+			kind := j.keyKind
 			j.expectValue = false
+			j.keyKind = jsonKeyNone
+			switch kind {
+			case jsonKeyResponse:
+				j.inResponseObj = true
+				j.respExpectKey = true
+				j.respExpectColon = false
+				j.respExpectValue = false
+				j.respKeyKind = jsonKeyNone
+			case jsonKeyUsage:
+				j.capturingUsage = true
+				j.usageForResponse = false
+				j.usageStartDepth = 1
+				j.usageOverflow = false
+				j.usageBuf = append(j.usageBuf[:0], '{')
+			default:
+				j.clearScalarTarget(kind, false)
+			}
+		} else if j.depth == 2 && j.inResponseObj && j.respExpectValue {
+			kind := j.respKeyKind
+			j.respExpectValue = false
+			j.respKeyKind = jsonKeyNone
+			if kind == jsonKeyUsage {
+				j.capturingUsage = true
+				j.usageForResponse = true
+				j.usageStartDepth = 2
+				j.usageOverflow = false
+				j.usageBuf = append(j.usageBuf[:0], '{')
+			} else {
+				j.clearScalarTarget(kind, true)
+			}
 		}
 		j.depth++
 	case '[':
@@ -685,11 +879,13 @@ func (j *jsonTypeScanner) feedByte(ch byte) {
 			return
 		}
 		if j.depth == 1 && j.expectValue {
-			if j.keyIsType {
-				j.topLevelType = ""
-				j.keyIsType = false
-			}
+			j.clearScalarTarget(j.keyKind, false)
 			j.expectValue = false
+			j.keyKind = jsonKeyNone
+		} else if j.depth == 2 && j.inResponseObj && j.respExpectValue {
+			j.clearScalarTarget(j.respKeyKind, true)
+			j.respExpectValue = false
+			j.respKeyKind = jsonKeyNone
 		}
 		j.depth++
 	case '}':
@@ -698,6 +894,16 @@ func (j *jsonTypeScanner) feedByte(ch byte) {
 			return
 		}
 		j.depth--
+		if j.capturingUsage && j.depth == j.usageStartDepth {
+			j.finishUsageCapture()
+		}
+		if j.depth == 1 && j.inResponseObj {
+			j.inResponseObj = false
+			j.respExpectKey = false
+			j.respExpectColon = false
+			j.respExpectValue = false
+			j.respKeyKind = jsonKeyNone
+		}
 		if j.depth == 0 {
 			j.done = true
 		}
@@ -711,13 +917,21 @@ func (j *jsonTypeScanner) feedByte(ch byte) {
 		if j.depth == 1 && j.expectColon {
 			j.expectColon = false
 			j.expectValue = true
+		} else if j.depth == 2 && j.inResponseObj && j.respExpectColon {
+			j.respExpectColon = false
+			j.respExpectValue = true
 		}
 	case ',':
 		if j.depth == 1 {
 			j.expectKey = true
 			j.expectColon = false
 			j.expectValue = false
-			j.keyIsType = false
+			j.keyKind = jsonKeyNone
+		} else if j.depth == 2 && j.inResponseObj {
+			j.respExpectKey = true
+			j.respExpectColon = false
+			j.respExpectValue = false
+			j.respKeyKind = jsonKeyNone
 		}
 	default:
 		if !j.started {
@@ -725,11 +939,13 @@ func (j *jsonTypeScanner) feedByte(ch byte) {
 			return
 		}
 		if j.depth == 1 && j.expectValue {
-			if j.keyIsType {
-				j.topLevelType = ""
-				j.keyIsType = false
-			}
+			j.clearScalarTarget(j.keyKind, false)
 			j.expectValue = false
+			j.keyKind = jsonKeyNone
+		} else if j.depth == 2 && j.inResponseObj && j.respExpectValue {
+			j.clearScalarTarget(j.respKeyKind, true)
+			j.respExpectValue = false
+			j.respKeyKind = jsonKeyNone
 		}
 	}
 }
@@ -738,8 +954,11 @@ type sseOversizedEventScanner struct {
 	lineMode          sseLineMode
 	prefixLen         int
 	prefix            [6]byte
-	hasNonCommentLine bool
 	dataLinesFed      int
+	dataTrimLen       int
+	dataTrimPendingWS bool
+	dataTrimOverflow  bool
+	dataTrimBuf       [8]byte
 	eventNameOverflow bool
 	eventNameLen      int
 	eventNameBuf      [maxOversizedScannerTokenBytes]byte
@@ -752,6 +971,26 @@ func (s *sseOversizedEventScanner) appendEventNameByte(ch byte) {
 		s.eventNameLen++
 	} else {
 		s.eventNameOverflow = true
+	}
+}
+
+func (s *sseOversizedEventScanner) feedDataByte(ch byte) {
+	s.jsonScanner.feedByte(ch)
+	if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+		if s.dataTrimLen > 0 {
+			s.dataTrimPendingWS = true
+		}
+		return
+	}
+	if s.dataTrimPendingWS {
+		s.dataTrimOverflow = true
+		return
+	}
+	if s.dataTrimLen < len(s.dataTrimBuf) {
+		s.dataTrimBuf[s.dataTrimLen] = ch
+		s.dataTrimLen++
+	} else {
+		s.dataTrimOverflow = true
 	}
 }
 
@@ -771,12 +1010,11 @@ func (s *sseOversizedEventScanner) feed(b []byte) {
 				s.lineMode = sseLineComment
 				continue
 			}
-			s.hasNonCommentLine = true
 			s.prefix[s.prefixLen] = ch
 			s.prefixLen++
 			if s.prefixLen == 5 && string(s.prefix[:5]) == "data:" {
 				if s.dataLinesFed > 0 {
-					s.jsonScanner.feedByte('\n')
+					s.feedDataByte('\n')
 				}
 				s.dataLinesFed++
 				s.lineMode = sseLineDataLeadWS
@@ -804,21 +1042,31 @@ func (s *sseOversizedEventScanner) feed(b []byte) {
 				continue
 			}
 			s.lineMode = sseLineData
-			s.jsonScanner.feedByte(ch)
+			s.feedDataByte(ch)
 		case sseLineData:
-			s.jsonScanner.feedByte(ch)
+			s.feedDataByte(ch)
 		}
 	}
 }
 
-func (s *sseOversizedEventScanner) classify() oversizedEventKind {
-	if !s.hasNonCommentLine {
-		return oversizedKindComment
-	}
+func (s *sseOversizedEventScanner) resolvedEventType() string {
 	eventType := s.jsonScanner.topLevelType
 	if eventType == "" && !s.eventNameOverflow && s.eventNameLen > 0 {
 		eventType = strings.TrimSpace(string(s.eventNameBuf[:s.eventNameLen]))
 	}
+	return eventType
+}
+
+func (s *sseOversizedEventScanner) classify() oversizedEventKind {
+	// Any SSE event with no data: payload (comments, id:, retry:, event: only)
+	// or a trimmed [DONE] sentinel produces no output in the normal parser.
+	if s.dataTrimLen == 0 && !s.dataTrimOverflow {
+		return oversizedKindComment
+	}
+	if !s.dataTrimOverflow && string(s.dataTrimBuf[:s.dataTrimLen]) == "[DONE]" {
+		return oversizedKindComment
+	}
+	eventType := s.resolvedEventType()
 	if isNonOutputLifecycleEventType(eventType) {
 		return oversizedKindLifecycle
 	}
@@ -828,10 +1076,77 @@ func (s *sseOversizedEventScanner) classify() oversizedEventKind {
 	return oversizedKindOutput
 }
 
-func classifyOversizedSSEEvent(raw []byte) oversizedEventKind {
+func (s *sseOversizedEventScanner) recoveredTerminalPayload() (*sseEventPayload, bool) {
+	eventType := s.resolvedEventType()
+	switch eventType {
+	case "response.completed", "response.incomplete", "response.failed":
+	default:
+		return nil, false
+	}
+	j := &s.jsonScanner
+	if j.respUsageOverflow || j.topLevelUsageOverflow {
+		return nil, true
+	}
+	if len(j.respUsageJSON) > 0 {
+		respFields := map[string]any{
+			"usage": json.RawMessage(j.respUsageJSON),
+		}
+		if j.respID != "" {
+			respFields["id"] = j.respID
+		}
+		if j.respModel != "" {
+			respFields["model"] = j.respModel
+		}
+		rawResp, err := json.Marshal(respFields)
+		if err != nil {
+			return nil, true
+		}
+		return &sseEventPayload{
+			usagePayload: usagePayload{
+				Response: rawResp,
+			},
+			Type: eventType,
+		}, false
+	}
+	if len(j.topLevelUsageJSON) > 0 {
+		var usageVal any
+		if err := json.Unmarshal(j.topLevelUsageJSON, &usageVal); err != nil {
+			return nil, true
+		}
+		return &sseEventPayload{
+			usagePayload: usagePayload{
+				ID:    j.topLevelID,
+				Model: j.topLevelModel,
+				Usage: usageVal,
+			},
+			Type: eventType,
+		}, false
+	}
+	return nil, false
+}
+
+type oversizedEventResult struct {
+	kind             oversizedEventKind
+	eventBytes       int
+	recovered        *sseEventPayload
+	unrecoveredUsage bool
+}
+
+func scanOversizedSSEEvent(raw []byte) oversizedEventResult {
 	var scanner sseOversizedEventScanner
 	scanner.feed(raw)
-	return scanner.classify()
+	kind := scanner.classify()
+	var recovered *sseEventPayload
+	var unrecoveredUsage bool
+	if kind == oversizedKindLifecycle {
+		recovered, unrecoveredUsage = scanner.recoveredTerminalPayload()
+	}
+	return oversizedEventResult{
+		kind:             kind,
+		eventBytes:       len(raw),
+		recovered:        recovered,
+		unrecoveredUsage: unrecoveredUsage,
+	}
 }
 
 type oversizedEventTracker struct {
@@ -879,30 +1194,50 @@ func (t *oversizedEventTracker) feed(chunk []byte) {
 	t.tail = append([]byte(nil), combined[len(combined)-3:]...)
 }
 
-func (t *oversizedEventTracker) finalize() (oversizedEventKind, int) {
+func (t *oversizedEventTracker) finalize() oversizedEventResult {
 	t.scanner.feed(t.tail)
-	return t.scanner.classify(), t.committedBytes + len(t.tail)
+	kind := t.scanner.classify()
+	var recovered *sseEventPayload
+	var unrecoveredUsage bool
+	if kind == oversizedKindLifecycle {
+		recovered, unrecoveredUsage = t.scanner.recoveredTerminalPayload()
+	}
+	return oversizedEventResult{
+		kind:             kind,
+		eventBytes:       t.committedBytes + len(t.tail),
+		recovered:        recovered,
+		unrecoveredUsage: unrecoveredUsage,
+	}
+}
+
+func (t *oversizedEventTracker) cloneForPreview() oversizedEventTracker {
+	cp := *t
+	if len(t.scanner.jsonScanner.usageBuf) > 0 {
+		cp.scanner.jsonScanner.usageBuf = bytes.Clone(t.scanner.jsonScanner.usageBuf)
+	}
+	return cp
 }
 
 type SSEUsageCollector struct {
-	extract                 PayloadUsageExtractor
-	buffered                []byte
-	bufferOverflowed        bool
-	skippingOversized       bool
-	oversized               oversizedEventTracker
-	skippedOutputEventBytes int
-	maxSkippedSnapshotBytes int
-	sawFinalOutputUsage     bool
-	emittedVisibleChars     int
-	emittedReasoningChars   int
-	reportedReasoningTokens float64
-	Usage                   *model.AnthropicTokenUsage
-	Model                   string
-	MessageID               string
-	InvalidUsageFields      []string
-	ReportedCostUsd         *float64
-	EmittedOutputChars      int
-	ReceivedBytes           int
+	extract                  PayloadUsageExtractor
+	buffered                 []byte
+	bufferOverflowed         bool
+	skippingOversized        bool
+	oversized                oversizedEventTracker
+	skippedOutputEventBytes  int
+	maxSkippedSnapshotBytes  int
+	unrecoveredTerminalUsage bool
+	sawFinalOutputUsage      bool
+	emittedVisibleChars      int
+	emittedReasoningChars    int
+	reportedReasoningTokens  float64
+	Usage                    *model.AnthropicTokenUsage
+	Model                    string
+	MessageID                string
+	InvalidUsageFields       []string
+	ReportedCostUsd          *float64
+	EmittedOutputChars       int
+	ReceivedBytes            int
 }
 
 func NewSSEUsageCollector(extractor PayloadUsageExtractor) *SSEUsageCollector {
@@ -941,21 +1276,27 @@ func isRedundantCompletionSnapshotEventType(eventType string) bool {
 	}
 }
 
-func (c *SSEUsageCollector) commitOversizedEvent(kind oversizedEventKind, eventBytes int) {
-	switch kind {
+func (c *SSEUsageCollector) commitOversizedEvent(res oversizedEventResult) {
+	switch res.kind {
 	case oversizedKindComment:
-		// Comment-only events are keep-alives: preserve authoritative usage and add 0 output bytes.
+		// Comment/metadata-only events and [DONE] sentinels preserve authoritative usage and add 0 output bytes.
 	case oversizedKindLifecycle:
 		c.bufferOverflowed = true
+		if res.recovered != nil {
+			c.applyParsedEvent(res.recovered)
+		}
+		if res.unrecoveredUsage {
+			c.unrecoveredTerminalUsage = true
+		}
 	case oversizedKindSnapshot:
 		c.bufferOverflowed = true
-		if eventBytes > c.maxSkippedSnapshotBytes {
-			c.maxSkippedSnapshotBytes = eventBytes
+		if res.eventBytes > c.maxSkippedSnapshotBytes {
+			c.maxSkippedSnapshotBytes = res.eventBytes
 		}
 	default:
 		c.bufferOverflowed = true
 		c.sawFinalOutputUsage = false
-		c.skippedOutputEventBytes += eventBytes
+		c.skippedOutputEventBytes += res.eventBytes
 	}
 }
 
@@ -973,10 +1314,20 @@ func (c *SSEUsageCollector) consumeRemainderAfterOversized(chunk []byte) error {
 			t.scanner.feed(bridge[:idx])
 			eventBytes := t.committedBytes + idx
 			kind := t.scanner.classify()
+			var recovered *sseEventPayload
+			var unrecoveredUsage bool
+			if kind == oversizedKindLifecycle {
+				recovered, unrecoveredUsage = t.scanner.recoveredTerminalPayload()
+			}
 			afterInChunk := idx + sepLen - len(t.tail)
 			c.skippingOversized = false
 			c.oversized = oversizedEventTracker{}
-			c.commitOversizedEvent(kind, eventBytes)
+			c.commitOversizedEvent(oversizedEventResult{
+				kind:             kind,
+				eventBytes:       eventBytes,
+				recovered:        recovered,
+				unrecoveredUsage: unrecoveredUsage,
+			})
 			return c.pushBuffered(chunk[afterInChunk:])
 		}
 	}
@@ -985,9 +1336,19 @@ func (c *SSEUsageCollector) consumeRemainderAfterOversized(chunk []byte) error {
 		t.scanner.feed(chunk[:idx])
 		eventBytes := t.committedBytes + len(t.tail) + idx
 		kind := t.scanner.classify()
+		var recovered *sseEventPayload
+		var unrecoveredUsage bool
+		if kind == oversizedKindLifecycle {
+			recovered, unrecoveredUsage = t.scanner.recoveredTerminalPayload()
+		}
 		c.skippingOversized = false
 		c.oversized = oversizedEventTracker{}
-		c.commitOversizedEvent(kind, eventBytes)
+		c.commitOversizedEvent(oversizedEventResult{
+			kind:             kind,
+			eventBytes:       eventBytes,
+			recovered:        recovered,
+			unrecoveredUsage: unrecoveredUsage,
+		})
 		return c.pushBuffered(chunk[idx+sepLen:])
 	}
 	t.feed(chunk)
@@ -1008,7 +1369,7 @@ func (c *SSEUsageCollector) pushBuffered(data []byte) error {
 		}
 		ev := c.buffered[consumed : consumed+idx]
 		if idx > maxSSEMeteringBufferChars {
-			c.commitOversizedEvent(classifyOversizedSSEEvent(ev), idx)
+			c.commitOversizedEvent(scanOversizedSSEEvent(ev))
 			overflowedNow = true
 		} else {
 			c.processEvent(ev)
@@ -1029,10 +1390,15 @@ func (c *SSEUsageCollector) pushBuffered(data []byte) error {
 		} else {
 			c.buffered = c.buffered[:0]
 		}
-	} else if cap(c.buffered) > maxSSEMeteringBufferChars {
+	} else if consumed > 0 {
+		if cap(c.buffered) > 2*maxSSEMeteringBufferChars ||
+			(cap(c.buffered) > maxSSEMeteringBufferChars && len(rem) <= maxSSEMeteringBufferChars/2) {
+			c.buffered = bytes.Clone(rem)
+		} else {
+			c.buffered = c.buffered[:copy(c.buffered, rem)]
+		}
+	} else if cap(c.buffered) > 2*maxSSEMeteringBufferChars {
 		c.buffered = bytes.Clone(rem)
-	} else {
-		c.buffered = c.buffered[:copy(c.buffered, rem)]
 	}
 	if overflowedNow {
 		return errors.New("LLM broker SSE metering buffer exceeded cap")
@@ -1050,11 +1416,11 @@ func (c *SSEUsageCollector) Push(chunk []byte) error {
 
 func (c *SSEUsageCollector) Finish() {
 	if c.skippingOversized {
-		kind, eventBytes := c.oversized.finalize()
+		res := c.oversized.finalize()
 		c.skippingOversized = false
 		c.oversized = oversizedEventTracker{}
 		c.buffered = nil
-		c.commitOversizedEvent(kind, eventBytes)
+		c.commitOversizedEvent(res)
 		return
 	}
 	if trailing := bytes.TrimSpace(c.buffered); len(trailing) > 0 {
@@ -1068,22 +1434,50 @@ func (c *SSEUsageCollector) ToMeteredUsage(aborted bool, requestBodyBytes int) M
 	bufferOverflowed := c.bufferOverflowed
 	skippedOutputBytes := c.skippedOutputEventBytes
 	maxSkippedSnapshotBytes := c.maxSkippedSnapshotBytes
+	unrecoveredTerminalUsage := c.unrecoveredTerminalUsage
+	usage := c.Usage
+	modelName := c.Model
+	messageID := c.MessageID
+	reportedCost := c.ReportedCostUsd
+	reportedReasoning := c.reportedReasoningTokens
 	if c.skippingOversized {
-		preview := c.oversized
-		kind, eventBytes := preview.finalize()
-		switch kind {
+		preview := c.oversized.cloneForPreview()
+		res := preview.finalize()
+		switch res.kind {
 		case oversizedKindComment:
 		case oversizedKindLifecycle:
 			bufferOverflowed = true
+			if res.recovered != nil {
+				extracted := c.extract(&res.recovered.usagePayload)
+				if isTerminalUsageEvent(res.recovered, extracted, 0) {
+					hasFinalOutputUsage = true
+				}
+				usage = MergeAnthropicUsage(usage, extracted.Usage)
+				if extracted.ReasoningOutputTokens > reportedReasoning {
+					reportedReasoning = extracted.ReasoningOutputTokens
+				}
+				if extracted.Model != "" {
+					modelName = extracted.Model
+				}
+				if extracted.MessageID != "" {
+					messageID = extracted.MessageID
+				}
+				if extracted.ReportedCostUsd != nil {
+					reportedCost = extracted.ReportedCostUsd
+				}
+			}
+			if res.unrecoveredUsage {
+				unrecoveredTerminalUsage = true
+			}
 		case oversizedKindSnapshot:
 			bufferOverflowed = true
-			if eventBytes > maxSkippedSnapshotBytes {
-				maxSkippedSnapshotBytes = eventBytes
+			if res.eventBytes > maxSkippedSnapshotBytes {
+				maxSkippedSnapshotBytes = res.eventBytes
 			}
 		default:
 			bufferOverflowed = true
 			hasFinalOutputUsage = false
-			skippedOutputBytes += eventBytes
+			skippedOutputBytes += res.eventBytes
 		}
 	}
 	if !aborted && bufferOverflowed && !hasFinalOutputUsage {
@@ -1091,40 +1485,50 @@ func (c *SSEUsageCollector) ToMeteredUsage(aborted bool, requestBodyBytes int) M
 	}
 	if !aborted {
 		return MeteredUsage{
-			Usage:           c.Usage,
-			Model:           c.Model,
-			MessageID:       c.MessageID,
-			ReportedCostUsd: c.ReportedCostUsd,
+			Usage:           usage,
+			Model:           modelName,
+			MessageID:       messageID,
+			ReportedCostUsd: reportedCost,
 		}
 	}
 	estimatedOutputTokens := 0.0
 	if !hasFinalOutputUsage {
 		if skippedOutputBytes > 0 {
-			if c.reportedReasoningTokens > 0 {
-				estVisible := math.Max(1, math.Ceil(float64(c.emittedVisibleChars+skippedOutputBytes)/charsPerFallbackToken))
+			rawSkippedEst := math.Max(1, math.Ceil(float64(c.EmittedOutputChars+skippedOutputBytes)/charsPerFallbackToken))
+			if reportedReasoning > 0 {
+				estVisible := 0.0
+				if c.emittedVisibleChars > 0 {
+					estVisible = math.Max(1, math.Ceil(float64(c.emittedVisibleChars)/charsPerFallbackToken))
+				}
 				estReasoning := 0.0
 				if c.emittedReasoningChars > 0 {
 					estReasoning = math.Max(1, math.Ceil(float64(c.emittedReasoningChars)/charsPerFallbackToken))
 				}
-				estimatedOutputTokens = estVisible + math.Max(c.reportedReasoningTokens, estReasoning)
+				// Skipped oversized events may themselves be reasoning deltas (e.g. Vertex
+				// reasoning_content), so reconcile raw skipped bytes against visible+reported
+				// reasoning instead of summing both.
+				estimatedOutputTokens = math.Max(rawSkippedEst, estVisible+math.Max(reportedReasoning, estReasoning))
 			} else {
-				fallbackChars := float64(c.EmittedOutputChars + skippedOutputBytes)
-				estimatedOutputTokens = math.Max(1, math.Ceil(fallbackChars/charsPerFallbackToken))
+				estimatedOutputTokens = rawSkippedEst
 			}
-		} else if c.reportedReasoningTokens > 0 {
+		} else if reportedReasoning > 0 {
 			estVisible := 0.0
 			if c.emittedVisibleChars > 0 {
 				estVisible = math.Max(1, math.Ceil(float64(c.emittedVisibleChars)/charsPerFallbackToken))
+			} else if maxSkippedSnapshotBytes > 0 {
+				estVisible = math.Max(1, math.Ceil(float64(maxSkippedSnapshotBytes)/charsPerFallbackToken))
 			}
 			estReasoning := 0.0
 			if c.emittedReasoningChars > 0 {
 				estReasoning = math.Max(1, math.Ceil(float64(c.emittedReasoningChars)/charsPerFallbackToken))
 			}
-			estimatedOutputTokens = estVisible + math.Max(c.reportedReasoningTokens, estReasoning)
+			estimatedOutputTokens = estVisible + math.Max(reportedReasoning, estReasoning)
 		} else if c.EmittedOutputChars > 0 {
 			estimatedOutputTokens = math.Max(1, math.Ceil(float64(c.EmittedOutputChars)/charsPerFallbackToken))
 		} else if maxSkippedSnapshotBytes > 0 {
 			estimatedOutputTokens = math.Max(1, math.Ceil(float64(maxSkippedSnapshotBytes)/charsPerFallbackToken))
+		} else if unrecoveredTerminalUsage {
+			estimatedOutputTokens = 1
 		} else if !bufferOverflowed && c.ReceivedBytes > 0 {
 			estimatedOutputTokens = math.Max(1, math.Ceil(float64(c.ReceivedBytes)/charsPerFallbackToken))
 		}
@@ -1133,7 +1537,6 @@ func (c *SSEUsageCollector) ToMeteredUsage(aborted bool, requestBodyBytes int) M
 	if requestBodyBytes > 0 {
 		estimatedInputTokens = math.Max(1, math.Ceil(float64(requestBodyBytes)/charsPerFallbackToken))
 	}
-	usage := c.Usage
 	if usage != nil {
 		promptTokens := usage.InputTokens + usage.CacheCreationInputTokens + usage.CacheReadInputTokens
 		inTok := usage.InputTokens
@@ -1155,9 +1558,9 @@ func (c *SSEUsageCollector) ToMeteredUsage(aborted bool, requestBodyBytes int) M
 	}
 	return MeteredUsage{
 		Usage:           usage,
-		Model:           c.Model,
-		MessageID:       c.MessageID,
-		ReportedCostUsd: c.ReportedCostUsd,
+		Model:           modelName,
+		MessageID:       messageID,
+		ReportedCostUsd: reportedCost,
 	}
 }
 
@@ -1259,22 +1662,14 @@ func isTerminalUsageEvent(parsed *sseEventPayload, extracted PayloadExtraction, 
 	return deltaChars == 0
 }
 
-func (c *SSEUsageCollector) processEvent(raw []byte) {
-	data := sseEventData(raw)
-	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
-		return
-	}
-	var parsed sseEventPayload
-	if err := json.Unmarshal(data, &parsed); err != nil {
-		return
-	}
-	deltaCounts := emittedDeltaChars(&parsed)
+func (c *SSEUsageCollector) applyParsedEvent(parsed *sseEventPayload) {
+	deltaCounts := emittedDeltaChars(parsed)
 	deltaChars := deltaCounts.total()
 	c.emittedVisibleChars += deltaCounts.visible
 	c.emittedReasoningChars += deltaCounts.reasoning
 	c.EmittedOutputChars += deltaChars
 	extracted := c.extract(&parsed.usagePayload)
-	if isTerminalUsageEvent(&parsed, extracted, deltaChars) {
+	if isTerminalUsageEvent(parsed, extracted, deltaChars) {
 		c.sawFinalOutputUsage = true
 	} else if deltaChars > 0 {
 		c.sawFinalOutputUsage = false
@@ -1295,4 +1690,16 @@ func (c *SSEUsageCollector) processEvent(raw []byte) {
 	if len(extracted.InvalidUsageFields) > 0 {
 		c.InvalidUsageFields = append(c.InvalidUsageFields, extracted.InvalidUsageFields...)
 	}
+}
+
+func (c *SSEUsageCollector) processEvent(raw []byte) {
+	data := sseEventData(raw)
+	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
+		return
+	}
+	var parsed sseEventPayload
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return
+	}
+	c.applyParsedEvent(&parsed)
 }

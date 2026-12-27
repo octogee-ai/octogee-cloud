@@ -78,6 +78,30 @@ describe("workspace_commit", () => {
     });
   });
 
+  it("forwards runId alongside a canonical turnId even without nativeChannelId", async () => {
+    commit.mockClear().mockResolvedValueOnce({ committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 });
+    const { default: plugin } = await import("../index.js");
+    const tools: Array<(ctx: unknown) => { execute(id: string, params: Record<string, unknown>): Promise<unknown> }> = [];
+    plugin.register({ pluginConfig: {}, registerTool: (factory: (typeof tools)[number]) => tools.push(factory) } as never);
+
+    await tools[0]!({
+      agentId: "octogee-acme-coach",
+      turnId: "canonical-turn-1",
+      runId: "local-run-2",
+      senderIsOwner: true,
+    }).execute("call-4", { message: "canonical turn without channel" });
+
+    expect(commit).toHaveBeenCalledWith("octogee-acme-coach", "acme", {
+      message: "canonical turn without channel",
+      project: undefined,
+      completeOnboarding: false,
+      deletePaths: undefined,
+      turnId: "canonical-turn-1",
+      runId: "local-run-2",
+      senderIsOwner: true,
+    });
+  });
+
   it("propagates canonical ctx.turnId alongside ctx.runId and fails closed without substituting runId when TURN_CAPABILITY_ENFORCE=true", async () => {
     const prevEnforce = process.env.TURN_CAPABILITY_ENFORCE;
     process.env.TURN_CAPABILITY_ENFORCE = "true";

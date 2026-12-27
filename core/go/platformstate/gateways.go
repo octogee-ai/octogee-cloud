@@ -923,12 +923,56 @@ func (r *GatewaysRepo) PutTurnCapabilityKey(ctx context.Context, gatewayID, kid,
 				Actual:   actualRevision,
 			}
 		}
-		return InsertRecord(ctx, tx, "gateways.turnCapabilityKey.put", gatewayTurnCapabilityKeysTable, map[string]any{
-			"gatewayId":    gatewayID,
-			"kid":          kid,
-			"publicKeyPem": publicKeyPEM,
-			"updatedAt":    updatedAt,
-		}, true)
+		tag, err := tx.Exec(
+			ctx,
+			"gateways.turnCapabilityKey.put",
+			record,
+			`INSERT INTO $schema.gateway_turn_capability_keys AS existing (gateway_id, kid, public_key_pem, updated_at)
+ VALUES ($1::text, $2::text, $3::text, $4::bigint)
+ ON CONFLICT (gateway_id) DO UPDATE SET
+   kid = EXCLUDED.kid,
+   public_key_pem = EXCLUDED.public_key_pem,
+   updated_at = EXCLUDED.updated_at
+ WHERE EXCLUDED.updated_at >= existing.updated_at`,
+			gatewayID,
+			kid,
+			publicKeyPEM,
+			updatedAt,
+		)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() > 0 {
+			return nil
+		}
+		existingRaw, err := tx.Query(
+			ctx,
+			"gateways.turnCapabilityKey.put",
+			"SELECT kid, public_key_pem, updated_at FROM $schema.gateway_turn_capability_keys WHERE gateway_id = $1::text",
+			gatewayID,
+		)
+		if err != nil {
+			return err
+		}
+		existingRows, err := scanRows(existingRaw)
+		if err != nil {
+			return err
+		}
+		if len(existingRows) == 0 {
+			return &MissingRecordError{Record: record}
+		}
+		existingKID, _ := rowString(existingRows[0], "kid")
+		existingPEM, _ := rowString(existingRows[0], "public_key_pem")
+		existingUpdatedAt, _ := rowInt64(existingRows[0], "updated_at")
+		if existingKID == kid && existingPEM == publicKeyPEM {
+			return nil
+		}
+		return &FenceMismatchError{
+			Record:   record,
+			Fence:    "updatedAt",
+			Expected: updatedAt,
+			Actual:   existingUpdatedAt,
+		}
 	})
 }
 

@@ -218,7 +218,7 @@ describe("optional GCP SSL Policy wiring across edge charts", () => {
 
     it("renders spec.sslPolicy on FrontendConfig/grafana-https-redirect when configured", () => {
       const frontend = findResource(
-        renderMonitoringChart(`${monitoringBase}\n    sslPolicy: octogee-edge-tls`),
+        renderMonitoringChart(`${monitoringBase}\n    sslPolicy: octogee-custom-tls-policy`),
         "FrontendConfig",
         "grafana-https-redirect",
       );
@@ -228,7 +228,7 @@ describe("optional GCP SSL Policy wiring across edge charts", () => {
           enabled: true,
           responseCodeName: "MOVED_PERMANENTLY_DEFAULT",
         },
-        sslPolicy: "octogee-edge-tls",
+        sslPolicy: "octogee-custom-tls-policy",
       });
     });
 
@@ -306,11 +306,31 @@ describe("optional GCP SSL Policy wiring across edge charts", () => {
       expect(httpRoutes.length).toBeGreaterThan(0);
       for (const route of httpRoutes) {
         const hostnames = (route.spec.hostnames as string[] | undefined) ?? [];
-        const refsGitea = JSON.stringify(route.spec.rules ?? []).includes("octogee-gitea-http");
+        const routeRules =
+          (route.spec.rules as Array<{ backendRefs?: Array<{ name?: string; port?: number }> }> | undefined) ?? [];
+        const backendRefs = routeRules.flatMap((rule) => rule.backendRefs ?? []);
+        const giteaBackendRefs = backendRefs.filter((ref) => ref.name === "octogee-gitea-http");
+        const refsGitea =
+          giteaBackendRefs.length > 0 || JSON.stringify(route.spec.rules ?? []).includes("octogee-gitea-http");
         if (refsGitea) {
           expect(hostnames, `HTTPRoute/${route.metadata.name} must bind gitea only to git.example.com`).toEqual([
             "git.example.com",
           ]);
+        }
+        if (hostnames.includes("git.example.com")) {
+          expect(
+            giteaBackendRefs.length,
+            `HTTPRoute/${route.metadata.name} must route git.example.com to octogee-gitea-http:3000`,
+          ).toBeGreaterThan(0);
+          for (const ref of backendRefs) {
+            expect(
+              ref,
+              `HTTPRoute/${route.metadata.name} must route git.example.com exclusively to octogee-gitea-http:3000`,
+            ).toMatchObject({
+              name: "octogee-gitea-http",
+              port: 3000,
+            });
+          }
         }
       }
       const ingresses = resources.filter((doc) => doc.kind === "Ingress");
