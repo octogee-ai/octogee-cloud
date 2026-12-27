@@ -203,7 +203,14 @@ class Release(unittest.TestCase):
             ("passwd", identity.replace("/usr/sbin/nologin", "/bin/sh")),
             ("passwd", identity + "other:x:0059243:1000::/:/bin/sh\n"),
             ("passwd", identity + "other:x:1000:59243::/:/bin/sh\n"),
+            ("passwd", "other:x:1000:1000::/:/bin/sh\r" + identity),
+            ("passwd", identity.replace("\n", "\r\n")),
+            ("passwd", identity + "other:x:+59243:1000::/:/bin/sh\n"),
+            ("passwd", identity + "other:x:1000: 59243::/:/bin/sh\n"),
             ("group", records["group"] + "extra:x:1000:openshell-worker\n"),
+            ("group", records["group"] + "extra:x:1000:other, openshell-worker\n"),
+            ("group", records["group"] + "extra:x:+59243:\n"),
+            ("group", records["group"] + "extra:x: 59243:\n"),
             ("group", "openshell-worker:x:59243:other\n"),
             ("shadow", "openshell-worker::20800::::::\n"),
         ]:
@@ -212,6 +219,14 @@ class Release(unittest.TestCase):
             with self.subTest(account=name, case=bad), self.assertRaises(ValueError):
                 verify(digest)
             account.write_text(records[name])
+        if os.geteuid() == 0:
+            protected = root / "etc/shadow"
+            saved = protected.stat().st_gid
+            os.chown(protected, -1, 59243)
+            with self.subTest(case="worker-readable shadow"), self.assertRaises(ValueError):
+                verify(digest)
+            os.chown(protected, -1, saved)
+        verify(digest)
         moved = install.with_name("retired")
         install.rename(moved)
         install.symlink_to(moved, target_is_directory=True)
