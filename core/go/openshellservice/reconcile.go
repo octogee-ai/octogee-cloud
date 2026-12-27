@@ -320,6 +320,33 @@ func (s *Service) retryReleases(ctx context.Context) {
 // already in progress time to record their outcome before cancellation.
 // For queue claims the caller owns the provider slot through dispatch.
 func (s *Service) runProvider(stop, work context.Context, id string, renewal *pool.Command, claim *queueClaim) (pool.Result, bool, error) {
+	return s.providerCall(stop, work, id, renewal, claim, nil)
+}
+
+// CheckWorkspace verifies the exact active lease against the live provider
+// before a trusted workload starts. A fence racing the read may never turn
+// this operation into a create, a grant, a renewal or a removal.
+func (a *PlacementAuthority) CheckWorkspace(ctx context.Context, p pool.Placement) error {
+	current, err := a.Admit(ctx, p.PlacementID, p.Epoch)
+	if err != nil {
+		return err
+	}
+	if current != p {
+		return pool.ErrStale
+	}
+	s := a.service
+	if !s.foreground.TryRLock() {
+		return pool.ErrCapacity
+	}
+	defer s.foreground.RUnlock()
+	if s.stopped {
+		return pool.ErrStale
+	}
+	_, _, err = s.providerCall(ctx, ctx, p.PlacementID, nil, nil, &p)
+	return err
+}
+
+func (s *Service) providerCall(stop, work context.Context, id string, renewal *pool.Command, claim *queueClaim, expected *pool.Placement) (pool.Result, bool, error) {
 	if id == "" || len(id) > 63 {
 		return pool.Result{}, false, pool.ErrInvalid
 	}
@@ -362,7 +389,7 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 	var token string
 	var creating bool
 	var err error
-	if renewal == nil {
+	if renewal == nil && expected == nil {
 		token, creating, err = s.guardWrite(ctx, id)
 		if err != nil {
 			return pool.Result{}, false, err
@@ -384,6 +411,9 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 		}
 	}
 	if token == "" {
+		if expected != nil {
+			return pool.Result{}, false, pool.ErrStale
+		}
 		// Another placement may own the realm's create guard. Without
 		// a durable intent we cannot safely observe lease expiry.
 		st, err := s.Inspect(ctx, id)
@@ -450,6 +480,9 @@ func (s *Service) runProvider(stop, work context.Context, id string, renewal *po
 			var floor time.Time
 			err := tx.QueryRow(ctx, query, args...).Scan(&p, &now, &removed, &blocked, &floor)
 			if errors.Is(err, pgx.ErrNoRows) {
+				return pool.ErrStale
+			}
+			if err == nil && expected != nil && p != *expected {
 				return pool.ErrStale
 			}
 			if err == nil && checking && p.Phase == "active" {
