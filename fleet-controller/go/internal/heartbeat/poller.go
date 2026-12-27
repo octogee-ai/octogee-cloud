@@ -3,6 +3,7 @@ package heartbeat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"regexp"
 	"slices"
 	"sync"
@@ -192,6 +193,11 @@ func DepartedFromAssigned(present, assigned []string) []string {
 	return out
 }
 
+// ErrObservationSuperseded tells the poller that the guest snapshot lost a
+// write race. It cannot confirm a departure, even if a revocation was saved.
+// An unchanged, current observation deduplicated by the writer returns nil.
+var ErrObservationSuperseded = errors.New("heartbeat observation superseded")
+
 type PollerDeps struct {
 	ListGatewayIDs       func(ctx context.Context) ([]string, error)
 	FetchFleetState      func(ctx context.Context, gatewayID string) (*GatewayFleetState, error)
@@ -339,7 +345,7 @@ func (p *Poller) applyObservation(ctx context.Context, gatewayID string, state *
 		StartedAt:        state.StartedAt,
 	}
 	if err := p.deps.WriteHeartbeat(ctx, gatewayID, rec); err != nil {
-		if p.deps.Logger != nil {
+		if p.deps.Logger != nil && !errors.Is(err, ErrObservationSuperseded) {
 			p.deps.Logger.Error("write gateway heartbeat failed", servicelogger.Fields{"gatewayId": gatewayID, "error": err.Error()})
 		}
 		return

@@ -346,8 +346,9 @@ func (r *FleetRegistryRepo) lockWakeTarget(ctx context.Context, id string) (bool
 // WakeHeartbeatWrite describes the committed transition under the registry
 // lock. Skipped names why a report was not recorded. It then has no transition.
 type WakeHeartbeatWrite struct {
-	Before, After map[string]any
-	Skipped       string
+	Before, After  map[string]any
+	Skipped        string
+	RevocationOnly bool // A replay revoked Coach readiness but kept a newer health observation.
 }
 
 // The config endpoint rewrites configStatus on its own schedule, and no
@@ -418,7 +419,7 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 			h := maps.Clone(live.Heartbeat)
 			h["mountedCustomers"], h["coachMount"] = mounted, nextMount
 			h["coachReadyForBoot"], h["coachGeneration"] = float64(0), live.Revision
-			written = &WakeHeartbeatWrite{Before: live.Heartbeat, After: h}
+			written = &WakeHeartbeatWrite{Before: live.Heartbeat, After: h, RevocationOnly: true}
 			return r.Patch(ctx, id, map[string]any{"heartbeat": h}, nil)
 		}
 		h := maps.Clone(report)

@@ -1122,6 +1122,7 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 				return nil
 			}
 			before, after := rt.Heartbeat, report
+			var result error
 			if gated {
 				written, err := store.RecordWakeHeartbeat(ctx, rt, report)
 				if err != nil {
@@ -1129,18 +1130,21 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 				}
 				if written.Skipped != "" {
 					skipped.log(logger, id, written.Skipped, nowFn())
-					return nil
+					return heartbeat.ErrObservationSuperseded
 				}
 				// A replay can revoke readiness on top of a newer heartbeat.
 				// Notify on the committed transition, not the poll snapshot.
 				before, after = written.Before, written.After
+				if written.RevocationOnly {
+					result = heartbeat.ErrObservationSuperseded
+				}
 			} else if err := store.FleetRegistry.RecordHeartbeat(ctx, id, report); err != nil {
 				return err
 			}
 			if heartbeatWakeKey(before) != heartbeatWakeKey(after) {
 				d.notifyGatewayTransition(ctx, id)
 			}
-			return nil
+			return result
 		},
 		ReadAssignedSlugs: store.Users.ListSlugsByGateway,
 		ListActiveMigrations: func(ctx context.Context) ([]heartbeat.ActiveMigrationSource, error) {
