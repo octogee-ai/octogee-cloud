@@ -282,14 +282,15 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		}
 	}
 
-	drainedBuilder := func(t *testing.T) *absentTargetMove {
+	drainedBuilder := func(t *testing.T, phase string) *absentTargetMove {
 		t.Helper()
 		db := setup(t)
 		a := newIsolatedActivation(t, db, 80, "gce-vm")
 		m := wire(a)
 		src, err := m.d.movePod(ctx, a.from)
 		check(err)
-		a.stopAt = "final-sync-state"
+		a.stopAt = phase
+		a.replying = phase == "resume-busy-source"
 		if err := a.moveFrom("fleet", src, isolatedPod("dst", "10.0.0.2")).Run(ctx, a.load()); !errors.Is(err, errStopMove) {
 			t.Fatal("did not reach final drain", err)
 		}
@@ -304,8 +305,20 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		return m
 	}
 
+	t.Run("resume Shared after a busy final drain while the guest sleeps", func(t *testing.T) {
+		m := drainedBuilder(t, "resume-busy-source")
+		for range 2 {
+			if err := m.d.sharedMove(ctx, m.load()); !errors.Is(err, migration.ErrWakePending) {
+				t.Fatal(err)
+			}
+			if owner, serving := m.served(); !serving || owner != m.from || m.sends["resume"] != 1 || m.sends["restore"] != 0 || migration.RollingBack(m.load()) {
+				t.Fatal("busy reply should keep its pending move", owner, m.sends)
+			}
+		}
+	})
+
 	t.Run("resume Shared requests wake despite a replaced source", func(t *testing.T) {
-		m := drainedBuilder(t)
+		m := drainedBuilder(t, "final-sync-state")
 		m.cluster.pods[m.from] = []map[string]any{clusterPod(m.from, "replacement", "10.0.0.7", "Running", absentTargetImage("octogee-gateway"), true, false)}
 		if err := m.d.sharedMove(ctx, m.load()); err == nil || m.sends["resume"] != 0 || m.sends["restore"] != 0 {
 			t.Fatal("unexpected recovery on replaced source", err, m.sends)
@@ -318,7 +331,7 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 	})
 
 	t.Run("resume Shared after controller restart between schedule restore and commit", func(t *testing.T) {
-		m := drainedBuilder(t)
+		m := drainedBuilder(t, "final-sync-state")
 		// Interrupt the final source verification after the restore response.
 		m.cluster.onList = func(id string) {
 			if id == m.from && m.sends["restore"] == 1 {
@@ -339,21 +352,36 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		}
 	})
 
-	t.Run("resume Shared while the unclaimed guest wakes after final drain", func(t *testing.T) {
-		m := drainedBuilder(t)
-		a := m.isolatedActivation
-		for range 2 {
-			err := m.d.sharedMove(ctx, a.load())
-			if !errors.Is(err, migration.ErrWakePending) {
-				t.Fatal("expected cleanup to wait for the target", err)
+	for _, phase := range []string{"quiesce-source", "remove-schedules", "flush-source", "final-sync-state"} {
+		t.Run("resume Shared while the unclaimed guest wakes at "+phase, func(t *testing.T) {
+			m := drainedBuilder(t, phase)
+			wantRestore := 1
+			if phase == "quiesce-source" {
+				wantRestore = 0
 			}
-			owner, serving := a.served()
-			if !serving || owner != a.from || a.sends["resume@10.0.0.1"] != 1 || a.sends["restore@10.0.0.1"] != 1 ||
-				a.sends["finish-rsync-import-final"] != 0 || !migration.RollingBack(a.load()) {
-				t.Fatal("Shared is unavailable while waiting for cleanup", owner, a.sends)
+			for range 2 {
+				err := m.d.sharedMove(ctx, m.load())
+				if !errors.Is(err, migration.ErrWakePending) {
+					t.Fatal("expected cleanup to wait for the target", err)
+				}
+				owner, serving := m.served()
+				if !serving || owner != m.from || m.sends["resume@10.0.0.1"] != 1 || m.sends["restore@10.0.0.1"] != wantRestore || m.sends["finish-rsync-import-final"] != 0 || !migration.RollingBack(m.load()) {
+					t.Fatal("Shared is unavailable while waiting for cleanup", owner, m.sends)
+				}
 			}
-		}
-	})
+			rt, err := m.db.FleetRegistry.Get(ctx, m.to)
+			check(err)
+			delete(rt.VMHome, "idleSleep")
+			check(m.db.FleetRegistry.Patch(ctx, m.to, map[string]any{"vmHome": rt.VMHome}, nil))
+			src, err := m.d.movePod(ctx, m.from)
+			check(err)
+			sm := m.moveFrom("fleet", src, isolatedPod("dst", "10.0.0.2"))
+			check(sm.Run(ctx, m.load()))
+			if owner, serving := m.served(); !serving || owner != m.from || m.sends["resume"] != 1 || m.sends["restore"] != wantRestore || m.sends["unmount-"+m.to+"@10.0.0.2"] != 1 || m.load().Status != "failed" {
+				t.Fatal("rollback did not finish cleanup with Shared still serving", owner, m.sends, m.load().Status)
+			}
+		})
+	}
 
 	t.Run("a quiesced activation whose target pod was evicted and cannot be scheduled is stuck, then a cancel rolls it back without the target", func(t *testing.T) {
 		db := setup(t)
