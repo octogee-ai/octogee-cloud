@@ -1,5 +1,11 @@
 name: Reproduce OpenShell workspace package
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/openshell-package.yml'
+      - 'desktop/image/openshell-worker/**'
+      - 'docs/openshell-releases/**'
   pull_request:
     paths:
       - '.github/workflows/openshell-package.yml'
@@ -34,3 +40,29 @@ jobs:
         run: |
           shellcheck desktop/image/openshell-worker/reproduce.sh
           bash desktop/image/openshell-worker/reproduce.sh .worker-source
+
+  attest:
+    # A trusted main build signs the exact canonical record after byte-for-byte
+    # reproduction. Never run the packaging scripts in the signing job.
+    needs: reproduce
+    if: github.repository == 'octogee-ai/octogee-cloud' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/openshell-releases
+      - name: Confirm the reviewed record before signing
+        run: |
+          record=docs/openshell-releases/workspace-entry-8f3991846.json
+          test -f "$record" && test ! -L "$record" || exit 1
+          printf '%s  %s\n' e5ab226ec3b3054f9a8d497691a9cf01dc5c8108e9c6357713b22723799a4ed7 "$record" | sha256sum -c -
+      - name: Attest the reproduced workspace package record
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: docs/openshell-releases/workspace-entry-8f3991846.json
