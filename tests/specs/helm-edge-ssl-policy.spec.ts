@@ -317,7 +317,7 @@ describe("optional GCP SSL Policy wiring across edge charts", () => {
             "git.example.com",
           ]);
         }
-        if (hostnames.includes("git.example.com")) {
+        if (hostnames.some((hostname) => hostname === "git.example.com")) {
           expect(
             giteaBackendRefs.length,
             `HTTPRoute/${route.metadata.name} must route git.example.com to octogee-gitea-http:3000`,

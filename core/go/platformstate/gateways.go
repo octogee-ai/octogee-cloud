@@ -923,6 +923,35 @@ func (r *GatewaysRepo) PutTurnCapabilityKey(ctx context.Context, gatewayID, kid,
 				Actual:   actualRevision,
 			}
 		}
+		existingRaw, err := tx.Query(
+			ctx,
+			"gateways.turnCapabilityKey.put",
+			"SELECT kid, public_key_pem, updated_at FROM $schema.gateway_turn_capability_keys WHERE gateway_id = $1::text FOR UPDATE",
+			gatewayID,
+		)
+		if err != nil {
+			return err
+		}
+		existingRows, err := scanRows(existingRaw)
+		if err != nil {
+			return err
+		}
+		if len(existingRows) > 0 {
+			existingKID, _ := rowString(existingRows[0], "kid")
+			existingPEM, _ := rowString(existingRows[0], "public_key_pem")
+			existingUpdatedAt, _ := rowInt64(existingRows[0], "updated_at")
+			if updatedAt < existingUpdatedAt {
+				if existingKID == kid && existingPEM == publicKeyPEM {
+					return nil
+				}
+				return &FenceMismatchError{
+					Record:   record,
+					Fence:    "updatedAt",
+					Expected: updatedAt,
+					Actual:   existingUpdatedAt,
+				}
+			}
+		}
 		tag, err := tx.Exec(
 			ctx,
 			"gateways.turnCapabilityKey.put",
@@ -942,37 +971,14 @@ func (r *GatewaysRepo) PutTurnCapabilityKey(ctx context.Context, gatewayID, kid,
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() > 0 {
-			return nil
+		if tag.RowsAffected() == 0 {
+			return &FenceMismatchError{
+				Record:   record,
+				Fence:    "updatedAt",
+				Expected: updatedAt,
+			}
 		}
-		existingRaw, err := tx.Query(
-			ctx,
-			"gateways.turnCapabilityKey.put",
-			"SELECT kid, public_key_pem, updated_at FROM $schema.gateway_turn_capability_keys WHERE gateway_id = $1::text",
-			gatewayID,
-		)
-		if err != nil {
-			return err
-		}
-		existingRows, err := scanRows(existingRaw)
-		if err != nil {
-			return err
-		}
-		if len(existingRows) == 0 {
-			return &MissingRecordError{Record: record}
-		}
-		existingKID, _ := rowString(existingRows[0], "kid")
-		existingPEM, _ := rowString(existingRows[0], "public_key_pem")
-		existingUpdatedAt, _ := rowInt64(existingRows[0], "updated_at")
-		if existingKID == kid && existingPEM == publicKeyPEM {
-			return nil
-		}
-		return &FenceMismatchError{
-			Record:   record,
-			Fence:    "updatedAt",
-			Expected: updatedAt,
-			Actual:   existingUpdatedAt,
-		}
+		return nil
 	})
 }
 

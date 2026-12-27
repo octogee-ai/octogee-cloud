@@ -269,6 +269,7 @@ type fakeTurnKeySession struct {
 	keys       map[string]fakeTurnKeyRecord
 	atomicUsed bool
 	forShare   bool
+	wrote      bool
 }
 
 func (s *fakeTurnKeySession) SchemaIdent() string { return `"platform"` }
@@ -285,9 +286,14 @@ func (s *fakeTurnKeySession) QueryRaw(context.Context, string, ...any) (pgx.Rows
 }
 func (s *fakeTurnKeySession) Atomically(_ context.Context, _ string, fn func(Session) error) error {
 	s.atomicUsed = true
+	s.wrote = false
+	defer func() { s.wrote = false }()
 	return fn(s)
 }
-func (s *fakeTurnKeySession) Query(_ context.Context, _ string, sql string, args ...any) (pgx.Rows, error) {
+func (s *fakeTurnKeySession) Query(_ context.Context, op string, sql string, args ...any) (pgx.Rows, error) {
+	if s.wrote {
+		return nil, &UnsupportedOperationError{Backend: "postgresql", Operation: op, Reason: "read-after-write"}
+	}
 	if strings.Contains(sql, "FROM $schema.gateways") && strings.Contains(sql, "FOR SHARE") {
 		s.forShare = true
 		gwID, _ := args[0].(string)
@@ -308,6 +314,7 @@ func (s *fakeTurnKeySession) Query(_ context.Context, _ string, sql string, args
 	return nil, fmt.Errorf("unexpected Query: %s", sql)
 }
 func (s *fakeTurnKeySession) Exec(_ context.Context, _ string, _ RecordKey, sql string, args ...any) (pgconn.CommandTag, error) {
+	s.wrote = true
 	if !strings.Contains(sql, "INSERT INTO $schema.gateway_turn_capability_keys") || !strings.Contains(sql, "WHERE EXCLUDED.updated_at >= existing.updated_at") {
 		return pgconn.CommandTag{}, fmt.Errorf("unexpected Exec: %s", sql)
 	}
