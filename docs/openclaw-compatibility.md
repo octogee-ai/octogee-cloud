@@ -8,9 +8,9 @@ We have not tested the complete fleet workflow on a stock OpenClaw release.
 ## Which build does the fleet use?
 
 The [latest refresh](../gateway/openclaw-tarball/README.md#latest-gateway-refresh)
-records the frozen upstream and signed overlay commits for each package pair.
+records the frozen upstream and signed overlay commits for the current build.
 The [package pin](../gateway/openclaw-tarball/current.json) gives the release
-tag and SHA-256 hashes for OpenClaw and its Mattermost plugin.
+tag and SHA-256 hashes for OpenClaw, Mattermost and the Linux AOT archive.
 
 ## What octogee-cloud needs from OpenClaw
 
@@ -39,7 +39,7 @@ tag and SHA-256 hashes for OpenClaw and its Mattermost plugin.
 | Change a shared gateway account | Limit reloads to affected accounts when possible and wait for startup and cleanup when stopping one. | Upstream passes the same reload, interrupted startup and sibling-account checks. |
 | Reclaim workers | Share one deadline with the worker and reject late authorization. | Upstream workers enforce the same deadline and cancellation checks. |
 | Manage chat access | Revoke grants even when the new membership list is empty. Keep one session per Mattermost channel while preserving reply threads. | Upstream supports equivalent revocation and session scope, or Cloud adopts thread sessions. |
-| Suspend and wake isolated Builder gateways | `ceckert:feat/gateway-sleep-lifecycle` (fork-only for now; staged on `ceckert:gateway-refresh-20261226`, not upstreamed yet) adds five operator-scoped sleep/wake lifecycle RPCs (`channels.mattermost.suspend`, `channels.mattermost.resume`, `database.suspend`, `database.resume`, `cron.reconcileAfterSleep`) so `gateway-supervisor` can cleanly park and resume Mattermost WebSockets (with catch-up replay), Postgres pools/bridges, and cron timers across Pod Snapshots / suspend cycles. Verification tests: `extensions/mattermost/src/mattermost/monitor-sleep.test.ts`, `src/gateway/server-methods/sleep-lifecycle.test.ts`, `src/infra/gateway-postgres-owner.sleep.test.ts`. | Upstream OpenClaw provides equivalent channel/database/cron quiesce and resume RPCs and passes the sleep-lifecycle regression suites. |
+| Suspend and wake isolated Builder gateways | [Fork #16](https://github.com/ceckert/openclaw/pull/16) on `ceckert:gateway-refresh-20261227-final` retains five operator-scoped methods (`channels.mattermost.suspend`, `channels.mattermost.resume`, `database.suspend`, `database.resume`, `cron.reconcileAfterSleep`). They pause Mattermost, release PostgreSQL resources and reconcile cron after wake. Mattermost recovery requires socket authentication and complete channel history. The regression suites are `extensions/mattermost/src/mattermost/monitor-sleep.test.ts`, `src/gateway/server-methods/sleep-lifecycle.test.ts` and `src/infra/gateway-postgres-owner.sleep.test.ts`. | Retire when native OpenClaw offers equivalent channel, database and cron lifecycle methods and passes the three regression suites. |
 
 Track [#219359](https://github.com/openclaw/openclaw/pull/219359) for SQLite FTS5
 fingerprints and [#211128](https://github.com/openclaw/openclaw/pull/211128)
