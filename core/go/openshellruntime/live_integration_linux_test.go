@@ -346,9 +346,9 @@ func runCollector(t *testing.T, ctx context.Context, cfg live.Config, leases inv
 	}
 	closed := r.Query
 	closed.ToMS = max(after, observed[len(observed)-1].UnixMS)
-	trial, err := archive.WitnessReport(ctx, closed, []service.ClockProof{proof})
-	if err != nil || trial.Report.BuilderMS != r.BuilderMS || trial.Report.SessionMS != r.SessionMS || trial.Report.RunningMS != r.RunningMS {
-		t.Fatal("witnessed trial differs from the live collector", trial, err)
+	witnessed, err := archive.WitnessReport(ctx, closed, []service.ClockProof{proof})
+	if err != nil || witnessed.Report.BuilderMS != r.BuilderMS || witnessed.Report.SessionMS != r.SessionMS || witnessed.Report.RunningMS != r.RunningMS {
+		t.Fatal("witnessed report differs from the live collector", witnessed, err)
 	}
 	release("reported")
 }

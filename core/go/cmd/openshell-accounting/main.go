@@ -110,21 +110,21 @@ func decode(input io.Reader) (request, error) {
 	return r, nil
 }
 
-// Accept ordinary key reordering, escaping and whitespace, but never
-// default missing fields to zero or round integer milliseconds via floats.
-func compareReport(raw jsontext.Value, trial service.WitnessedReport) (any, error) {
-	encoded, err := jsonv2.Marshal(trial.Report)
+// Format uses the shortest string escapes by default. Reorder object
+// keys too, without rounding integers or filling in omitted fields.
+func compareReport(raw jsontext.Value, witnessed service.WitnessedReport) (any, error) {
+	encoded, err := jsonv2.Marshal(witnessed.Report)
 	check := jsontext.Value(encoded)
 	order := jsontext.ReorderRawObjects(true)
 	if err != nil || raw.Format(order) != nil || check.Format(order) != nil || !bytes.Equal(raw, check) {
 		return nil, pool.ErrConflict
 	}
-	ms := trial.Report.BuilderMS
+	ms := witnessed.Report.BuilderMS
 	return struct {
 		service.WitnessedReport
 		BuilderSeconds string `json:"builderSeconds"`
 		Provisional    bool   `json:"provisional"`
-	}{trial, fmt.Sprintf("%d.%03d", ms/1000, ms%1000), true}, nil
+	}{witnessed, fmt.Sprintf("%d.%03d", ms/1000, ms%1000), true}, nil
 }
 
 func run(ctx context.Context, r request) (any, error) {
@@ -167,11 +167,11 @@ func run(ctx context.Context, r request) (any, error) {
 		}
 		a.Authority = key
 		if r.Op == "verify" {
-			trial, err := a.WitnessReport(ctx, r.Query, r.Proofs)
+			witnessed, err := a.WitnessReport(ctx, r.Query, r.Proofs)
 			if err != nil {
 				return nil, err
 			}
-			return compareReport(r.Report, trial)
+			return compareReport(r.Report, witnessed)
 		}
 		if r.Op == "reconcile" {
 			return a.ReconcileDays(ctx, r.TenantID, r.BuilderID, r.Lookback, r.Proofs)

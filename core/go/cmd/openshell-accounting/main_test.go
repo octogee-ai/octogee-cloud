@@ -140,9 +140,9 @@ func TestVerifyReportInvocation(t *testing.T) {
 	if err != nil {
 		t.Fatal("read-only comparison request rejected", err)
 	}
-	trial := service.WitnessedReport{Report: usage.Report{Query: r.Query, BuilderMS: 1010, SessionMS: 1010, RunningMS: 1010, AllocatedMS: 2000, Sessions: []usage.Session{{SessionID: "id", ActiveMS: 1010}}}}
+	witnessed := service.WitnessedReport{Report: usage.Report{Query: r.Query, BuilderMS: 1010, SessionMS: 1010, RunningMS: 1010, AllocatedMS: 2000, Sessions: []usage.Session{{SessionID: "id", ActiveMS: 1010}}}}
 	saved := string(r.Report)
-	result, err := compareReport(r.Report, trial)
+	result, err := compareReport(r.Report, witnessed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestVerifyReportInvocation(t *testing.T) {
 	}
 	for _, substitution := range [][2]string{{`"sessionId":"id"`, `"sessionId":"other"`}, {`,"pending":0`, ""}, {`"builderMs":1010`, `"builderMs":1011`}, {`"builderId":"b"`, `"builderId":"caller"`}} {
 		altered := strings.Replace(saved, substitution[0], substitution[1], 1)
-		if _, err := compareReport(jsontext.Value(altered), trial); err == nil {
+		if _, err := compareReport(jsontext.Value(altered), witnessed); err == nil {
 			t.Error("accepted altered report", substitution)
 		}
 	}
@@ -163,5 +163,43 @@ func TestVerifyReportInvocation(t *testing.T) {
 	}
 	if _, err := invocation(strings.NewReader(body), []string{"--scheduled"}); err == nil {
 		t.Fatal("scheduled comparison accepted")
+	}
+}
+
+// Exercise saved wire representations independently of ledger admission.
+// The large timestamp and non-ASCII value test the comparator's precision.
+func TestVerifyReportWireEquivalence(t *testing.T) {
+	report := usage.Report{
+		Query:     usage.Query{Environment: "test", TenantID: "<t>&", BuilderID: "a/b", FromMS: 9007199254740992, ToMS: 9007199254741992},
+		BuilderMS: 1000, SessionMS: 1000, RunningMS: 1000,
+		Sessions: []usage.Session{{SessionID: "café🚀", ActiveMS: 1000}},
+	}
+	witnessed := service.WitnessedReport{Report: report}
+	encoded, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const escaped = `{
+        "toMs":9007199254741992, "fromMs":9007199254740992,
+        "pending":0, "allocatedMs":0, "runningMs":1000,
+        "sessions":[{"activeMs":1000,"sessionId":"caf\u00e9\uD83D\uDE80"}],
+        "builderMs":1000, "sessionMs":1000,
+        "builder\u0049d":"a\/b", "tenantId":"\u003Ct\u003e\u0026", "environment":"test"
+    }`
+	for _, saved := range []string{string(encoded), escaped} {
+		if _, err := compareReport(jsontext.Value(saved), witnessed); err != nil {
+			t.Errorf("equivalent wire report rejected: %v", err)
+		}
+	}
+	for _, change := range [][2]string{
+		{"9007199254740992", "9007199254740993"},
+		{`"pending":0`, `"pending":0,"p\u0065nding":0`},
+		{`\uD83D\uDE80`, `\uD83D`},
+		{`caf\u00e9`, `cafe\u0301`},
+	} {
+		altered := strings.Replace(escaped, change[0], change[1], 1)
+		if _, err := compareReport(jsontext.Value(altered), witnessed); err == nil {
+			t.Errorf("altered wire report accepted: %s", change[1])
+		}
 	}
 }

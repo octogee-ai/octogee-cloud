@@ -18,7 +18,7 @@ type WitnessedReport struct {
 	WitnessDigest string       `json:"witnessDigest"`
 }
 
-// WitnessReport replays a closed TEST trial against the collector's journal.
+// WitnessReport replays a closed TEST window against the collector's journal.
 // Keep the live replay budget and check withdrawals in the same snapshot.
 // Nothing in this path installs tables or advances an accounting revision.
 func (a UsageArchive) WitnessReport(ctx context.Context, q usage.Query, proofs []ClockProof) (WitnessedReport, error) {
