@@ -684,9 +684,12 @@ func (m *MigrationHTTPState) sessionCurrent(ctx context.Context, s *rsyncImportS
 	if s.surge != nil {
 		return s.surge.current(ctx) == nil
 	}
-	if s.finalClaim == nil || !m.targetTransferAllowed(ctx, s.transferScope, *s.finalClaim) {
+	if s.finalClaim == nil {
 		return false
 	}
 	now, err := m.awaitClaim(ctx, s.transferScope, false)
-	return err == nil && s.finalClaim.unchanged(now) == nil
+	if err != nil || s.finalClaim.unchanged(now) != nil || !m.targetTransferAllowed(ctx, s.transferScope, *s.finalClaim) {
+		return false
+	}
+	return s.mode == "final" || m.untouchedTarget(ctx, s.slug)
 }
