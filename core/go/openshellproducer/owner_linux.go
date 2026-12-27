@@ -41,6 +41,7 @@ type Owner struct {
 	dispatchDirty bool // accepted dispatch awaiting the next atomic checkpoint
 	index         []recordIndex
 	issued        map[int64]Confirmation
+	correction    *stopCorrection
 	state         activityState
 }
 
@@ -196,6 +197,13 @@ func (o *Owner) witnessAt(a Confirmation, stage bool, elapsed, offset int64) (Co
 	} else if a.Withdrawal != o.head.Withdrawal {
 		return Confirmation{}, errInvalid
 	}
+	correcting := o.correction != nil && o.correction.rejected.Sequence == a.Sequence
+	if correcting {
+		if !stage || !validStageIDs(a) || !o.canCorrectStop(a) {
+			return Confirmation{}, errInvalid
+		}
+		elapsed = o.correction.rejected.MonotonicMS
+	}
 	if stage {
 		if _, outstanding := o.issued[a.Sequence]; outstanding {
 			// A captured time is single-use. A second witness must not
@@ -247,6 +255,9 @@ func (o *Owner) witnessAt(a Confirmation, stage bool, elapsed, offset int64) (Co
 			o.issued = make(map[int64]Confirmation)
 		}
 		o.issued[a.Sequence] = a
+		if correcting {
+			o.correction = nil
+		}
 	}
 	return a, nil
 }
@@ -257,7 +268,8 @@ func (o *Owner) witnessAt(a Confirmation, stage bool, elapsed, offset int64) (Co
 func (o *Owner) accepts(a Confirmation) bool {
 	if len(o.head.Pending) == 0 {
 		_, reserved := o.issued[a.Sequence]
-		return !reserved && !a.RequiresStage && a.StageID == "" && a.Withdrawal == o.head.Withdrawal
+		correcting := o.correction != nil && o.correction.rejected.Sequence == a.Sequence
+		return !reserved && !correcting && !a.RequiresStage && a.StageID == "" && a.Withdrawal == o.head.Withdrawal
 	}
 	return o.head.Pending[0] == a && (!o.head.intent || len(o.head.Pending) > 1)
 }

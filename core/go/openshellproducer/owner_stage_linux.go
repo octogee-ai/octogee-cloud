@@ -142,14 +142,86 @@ func (o *Owner) withdraw(before ownerHead, reason error) (error, error) {
 func (o *Owner) StageStops(session, workload Confirmation) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if o.err != nil {
+		return o.err
+	}
 	if session.Kind != usage.SessionStop || workload.Kind != usage.WorkloadStop ||
-		workload.Sequence != session.Sequence+1 || session.PlacementID != workload.PlacementID ||
-		session.WorkloadID != workload.WorkloadID {
+		workload.Sequence != session.Sequence+1 {
 		return errInvalid
 	}
-	// Validate each exact stamp against the placement's retained endpoint.
-	// Comparing endpoints here cannot tell which sibling needs correction.
+	// Only two genuine, adjacent witnesses at the current tail can
+	// authorize correction. Never release a slot for a modified copy.
+	tail := o.head.Count + int64(len(o.head.Pending))
+	issued := session.Sequence == tail+1 && o.issued[session.Sequence] == session
+	retained := session.Sequence == tail && o.retainedStop(session)
+	if (issued || retained) && o.issued[workload.Sequence] == workload {
+		first, last := retained || o.matchesOpening(session), o.matchesOpening(workload)
+		if first != last {
+			bad, peer := session, workload
+			if first {
+				bad, peer = workload, session
+			}
+			o.correction = &stopCorrection{bad, peer}
+			delete(o.issued, bad.Sequence)
+			return errInvalid
+		}
+	}
+	if !sameWorkload(session, workload) {
+		return errInvalid
+	}
 	return o.stage(false, session, workload)
+}
+
+// At most one pair can occupy the next two ordinals. Retain the rejected
+// observation clock only while its exact sibling is still accounted for.
+type stopCorrection struct{ rejected, peer Confirmation }
+
+func sameWorkload(a, b Confirmation) bool {
+	return a.PlacementID == b.PlacementID && a.WorkloadID == b.WorkloadID
+}
+
+func (o *Owner) canCorrectStop(a Confirmation) bool {
+	c := o.correction
+	if c.rejected.Kind != a.Kind || !sameWorkload(a, c.peer) || !o.matchesOpening(a) {
+		return false
+	}
+	// A different attempt and a different activity cannot be attributed
+	// to the captured stop, even within the same workload.
+	if a.AttemptID != c.rejected.AttemptID &&
+		(a.SessionID != c.rejected.SessionID || a.WorkloadID != c.rejected.WorkloadID) {
+		return false
+	}
+	return o.issued[c.peer.Sequence] == c.peer || o.retainedStop(c.peer)
+}
+
+func (o *Owner) retainedStop(peer Confirmation) bool {
+	if o.head.Last.Change == peer {
+		return true
+	}
+	i := peer.Sequence - o.head.Count - 1
+	return i >= 0 && i < int64(len(o.head.Pending)) && o.head.Pending[i] == peer
+}
+
+// Check each stop independently, including a workload whose session is
+// still active. Another real job's stop is never a correctable typo.
+func (o *Owner) matchesOpening(a Confirmation) bool {
+	for i := len(o.head.Pending) - 1; i >= 0; i-- {
+		p := o.head.Pending[i]
+		if p.PlacementID != a.PlacementID || p.SessionID != a.SessionID ||
+			a.SessionID == "" && p.WorkloadID != a.WorkloadID {
+			continue
+		}
+		return isOpening(p.Kind) && p.WorkloadID == a.WorkloadID &&
+			p.AttemptID == a.AttemptID && stageEndpoint(p) == stageEndpoint(a)
+	}
+	if o.state.placements[identity(a.PlacementID)].endpoint != stageEndpoint(a) {
+		return false
+	}
+	work, session, attempt := activityKeys(a)
+	if a.Kind == usage.SessionStop {
+		return o.state.sessions[session] == identity(a.WorkloadID, a.AttemptID)
+	}
+	return o.state.workloads[work].attempt == attempt
 }
 
 // A fence discovered while confirming an earlier stop can make a

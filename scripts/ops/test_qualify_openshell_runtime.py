@@ -115,6 +115,7 @@ esac
 
 GO = """#!/bin/bash
 set -eu
+touch ../../go-started
 [[ "$TMPDIR" = /* ]] || { echo "relative build TMPDIR" >&2; exit 48; }
 if [[ ${TRACE_REAP:-} ]]; then echo $$ > ../../leader; fi
 if [[ $STARTUP == build ]]; then exit 46; fi
@@ -227,6 +228,14 @@ kill() {
 """)
                 env["BASH_ENV"] = str(hook)
             runner = RUNNER
+            if modes.get("NO_WAITID"):
+                runner = root / "missing-waitid.sh"
+                marker = "import os, signal, subprocess, sys, time"
+                source = RUNNER.read_text()
+                self.assertEqual(source.count(marker), 1)
+                runner.write_text(source.replace(
+                    marker, marker + '\nif hasattr(os, "waitid"): del os.waitid'
+                ))
             if during_cleanup:
                 runner = root / "cleanup.sh"
                 marker = "trap - EXIT"
@@ -279,6 +288,9 @@ kill() {
                         self.assertEqual(proc.returncode, expected, out)
                         return
                     self.assertEqual(proc.returncode, expected, out)
+                    if modes.get("NO_WAITID"):
+                        self.assertIn("os.waitid", out)
+                        self.assertFalse((root / "go-started").exists(), out)
                     if during_cleanup:
                         self.assertTrue((root / "second").exists(), out)
                     if modes.get("BLOCK") == "build":
@@ -403,6 +415,9 @@ kill() {
             0, CHECK_CACHE_ONLY="yes", GOPROXY="direct", GONOPROXY="*",
             GOSUMDB="sum.golang.org", GOTOOLCHAIN="auto",
         )
+
+    def test_missing_waitid_before_build(self):
+        self.invoke(2, STARTUP="build", NO_WAITID="yes")
 
     def test_no_group_signal_after_build_reap(self):
         self.invoke(0, TRACE_REAP="yes")

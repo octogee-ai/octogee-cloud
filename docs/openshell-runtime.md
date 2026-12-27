@@ -40,7 +40,7 @@ The runtime retries a timed-out or capacity-limited historical lookup twice with
 
 ## Reproduce the isolated check
 
-Use Bash, Python 3, Docker and a local Go toolchain matching [the module](../core/go/go.mod). Prepopulate the verified Go module cache for the Linux target and the CI-pinned PostgreSQL Alpine image before entering the offline environment. The fixture disables toolchain and dependency downloads, including direct module fetches. Run from the repository root.
+Use Bash, Python 3.13 or later with `os.waitid` and `WNOWAIT`, Docker and a local Go toolchain matching [the module](../core/go/go.mod). The supervisor checks for these process controls before starting Go. Prepopulate the verified Go module cache for the Linux target and the CI-pinned PostgreSQL Alpine image before entering the offline environment. The fixture disables toolchain and dependency downloads, including direct module fetches. Run from the repository root.
 
 ```sh
 bash scripts/ops/qualify-openshell-runtime.sh postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93

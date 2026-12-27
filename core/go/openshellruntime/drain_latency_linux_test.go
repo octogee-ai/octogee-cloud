@@ -55,8 +55,10 @@ func TestPersistBeforeSlowCleanup(t *testing.T) {
 				job, cancel := context.WithCancel(ctx)
 				defer cancel()
 				done := make(chan error, 1)
+				var entered atomic.Bool
 				go func() {
 					done <- r.Do(job, q, func(job context.Context) error {
+						entered.Store(true)
 						if h.probe == nil {
 							return errors.New("entered after cancellation")
 						}
@@ -103,7 +105,10 @@ func TestPersistBeforeSlowCleanup(t *testing.T) {
 				if !persisted || !busy {
 					return errors.New("stop stalled or slot released before cleanup")
 				}
-				if h.start != nil && errors.Is(err, context.Canceled) {
+				if h.start != nil {
+					if entered.Load() || err != context.Canceled {
+						return errors.New("expected cancellation without callback")
+					}
 					return nil
 				}
 				return err

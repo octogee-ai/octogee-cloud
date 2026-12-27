@@ -141,6 +141,10 @@ GOTMPDIR="$work/go-tmp" GOTOOLCHAIN=local GOPROXY=off GONOPROXY=none GOSUMDB=off
 GOOS=linux GOARCH="$arch" CGO_ENABLED=0 python3 -I -c '
 import os, signal, subprocess, sys, time
 
+if not callable(getattr(os, "waitid", None)) or not hasattr(os, "WNOWAIT"):
+    print("Fixture requires os.waitid with WNOWAIT (use Python 3.13+)", file=sys.stderr)
+    sys.exit(2)
+
 running = True
 def stop(*args):
     global running
@@ -152,23 +156,27 @@ for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
 active = os.path.join(os.environ["GOTMPDIR"], "active")
 parent = int(sys.argv[1])
 deadline = time.monotonic() + 300
+ended = None
 child = subprocess.Popen(sys.argv[2:], cwd="core/go", start_new_session=True)
-while True:
-    ended = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-    if ended or not running or os.getppid() != parent or not os.path.exists(active):
-        break
-    if time.monotonic() >= deadline:
-        break
-    time.sleep(0.05)
 try:
-    os.killpg(child.pid, signal.SIGKILL)
-except ProcessLookupError:
-    pass
-except PermissionError:
-    # Darwin returns EPERM for a group containing only its zombie leader.
-    if sys.platform != "darwin" or not ended:
-        raise
-code = child.wait()
+    while True:
+        ended = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if ended or not running or os.getppid() != parent or not os.path.exists(active):
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+finally:
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin returns EPERM for a group containing only its zombie leader.
+        if sys.platform != "darwin" or not ended:
+            raise
+    finally:
+        code = child.wait()
 sys.exit(code if code >= 0 else 128 - code)
 ' "$$" go test -mod=readonly -c -o "$work/live.test" ./openshellruntime &
 client=$!
