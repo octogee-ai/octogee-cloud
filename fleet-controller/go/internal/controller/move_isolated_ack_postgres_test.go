@@ -24,23 +24,24 @@ import (
 )
 
 type isolatedActivation struct {
-	t           *testing.T
-	db          *platformstate.Store
-	id, uid     string
-	slug        string
-	from, to    string
-	epoch       int
-	sends       map[string]int
-	pods        map[string]string
-	client      *surge.SurgeRuntimeClient
-	clock       time.Time
-	replying    bool
-	stopOnAck   bool
-	stopAt      string
-	stopCommit  bool
-	stopFinal   bool
-	failOnceAck bool
-	duringFinal func()
+	t               *testing.T
+	db              *platformstate.Store
+	id, uid         string
+	slug            string
+	from, to        string
+	epoch           int
+	sends           map[string]int
+	pods            map[string]string
+	client          *surge.SurgeRuntimeClient
+	clock           time.Time
+	replying        bool
+	busyBeforeDrain bool
+	stopOnAck       bool
+	stopAt          string
+	stopCommit      bool
+	stopFinal       bool
+	failOnceAck     bool
+	duringFinal     func()
 }
 
 func (a *isolatedActivation) check(err error) {
@@ -145,7 +146,7 @@ func (a *isolatedActivation) serve(req *http.Request) (*http.Response, error) {
 		rsp["imported"] = false
 	case "quiesce":
 		rsp["drained"], rsp["runningCount"] = true, 0
-		if a.replying && body["stopMattermost"] != false {
+		if a.busyBeforeDrain || a.replying && body["stopMattermost"] != false {
 			rsp["drained"], rsp["runningCount"] = false, 1
 		}
 	case "schedules":

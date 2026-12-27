@@ -282,7 +282,8 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		}
 	}
 
-	t.Run("resume Shared while the unclaimed guest wakes after final drain", func(t *testing.T) {
+	drainedBuilder := func(t *testing.T) *absentTargetMove {
+		t.Helper()
 		db := setup(t)
 		a := newIsolatedActivation(t, db, 80, "gce-vm")
 		m := wire(a)
@@ -300,6 +301,47 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		}
 		home["idleSleep"] = map[string]any{"epoch": 10}
 		check(db.FleetRegistry.Patch(ctx, a.to, map[string]any{"vmHome": home}, nil))
+		return m
+	}
+
+	t.Run("resume Shared requests wake despite a replaced source", func(t *testing.T) {
+		m := drainedBuilder(t)
+		m.cluster.pods[m.from] = []map[string]any{clusterPod(m.from, "replacement", "10.0.0.7", "Running", absentTargetImage("octogee-gateway"), true, false)}
+		if err := m.d.sharedMove(ctx, m.load()); err == nil || m.sends["resume"] != 0 || m.sends["restore"] != 0 {
+			t.Fatal("unexpected recovery on replaced source", err, m.sends)
+		}
+		rt, err := m.db.FleetRegistry.Get(ctx, m.to)
+		check(err)
+		if nestedMap(rt.VMHome, "idleSleep")["wakeRequestedAt"] == nil {
+			t.Fatal("replaced source prevented wake demand")
+		}
+	})
+
+	t.Run("resume Shared after controller restart between schedule restore and commit", func(t *testing.T) {
+		m := drainedBuilder(t)
+		// Interrupt the final source verification after the restore response.
+		m.cluster.onList = func(id string) {
+			if id == m.from && m.sends["restore"] == 1 {
+				m.cluster.pods[id] = nil
+			}
+		}
+		if err := m.d.sharedMove(ctx, m.load()); err == nil || errors.Is(err, migration.ErrWakePending) || m.sends["restore"] != 1 {
+			t.Fatal("did not interrupt before commit", err, m.sends)
+		}
+		restarted := wire(m.isolatedActivation)
+		for range 2 {
+			if err := restarted.d.sharedMove(ctx, restarted.load()); !errors.Is(err, migration.ErrWakePending) {
+				t.Fatal(err)
+			}
+		}
+		if gw, ok := restarted.served(); !ok || gw != m.from || m.sends["restore@10.0.0.1"] != 2 || m.sends["finish-rsync-import-final"] != 0 {
+			t.Fatal("restart did not reconcile the uncertain restore once", gw, m.sends)
+		}
+	})
+
+	t.Run("resume Shared while the unclaimed guest wakes after final drain", func(t *testing.T) {
+		m := drainedBuilder(t)
+		a := m.isolatedActivation
 		for range 2 {
 			err := m.d.sharedMove(ctx, a.load())
 			if !errors.Is(err, migration.ErrWakePending) {

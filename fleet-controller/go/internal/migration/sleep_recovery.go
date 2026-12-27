@@ -67,6 +67,9 @@ func RecoverDrainedBuilder(ctx context.Context, w TransferWorker, initial MoveSt
 	if err := m.check(ctx); err != nil {
 		return err
 	}
+	// The response can be lost before the transaction below. Retry the
+	// original records unchanged: scheduleTransfer.restoreOne recognizes
+	// their declaration keys or source job IDs and leaves restored jobs intact.
 	if err := w.Client.RestoreJobs(ctx, source, initial.Transfer.Records); err != nil {
 		return err
 	}

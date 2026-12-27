@@ -442,7 +442,7 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 		return excludeCompetingTransfers(ctx, tx, a, live.Operation.ID)
 	})
 }
-func (d *deploymentReconciler) ensureSourceAwakeForMigration(ctx context.Context, source platformstate.GatewayRoot) error {
+func (d *deploymentReconciler) requestVMWakeForMigration(ctx context.Context, source platformstate.GatewayRoot) error {
 	if source.GatewayClass != "isolated" {
 		return nil
 	}
@@ -466,6 +466,20 @@ func (d *deploymentReconciler) ensureSourceAwakeForMigration(ctx context.Context
 			}
 			return dependencyWaitError{err: migration.ErrWakePending}
 		}
+	}
+	return nil
+}
+
+func (d *deploymentReconciler) ensureSourceAwakeForMigration(ctx context.Context, source platformstate.GatewayRoot) error {
+	if err := d.requestVMWakeForMigration(ctx, source); err != nil {
+		return err
+	}
+	return d.ensurePodAwakeForMigration(ctx, source)
+}
+
+func (d *deploymentReconciler) ensurePodAwakeForMigration(ctx context.Context, source platformstate.GatewayRoot) error {
+	if source.GatewayClass != "isolated" {
+		return nil
 	}
 	ss, err := d.readSleepState(ctx, source.GatewayID)
 	if err != nil || ss == nil || ss.SleepState == platformstate.SleepStateAwake {
@@ -507,6 +521,13 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		return err
 	}
 	from, to := initial.Request.From, initial.Request.To
+	building := initial.Request.BuilderLease != ""
+	var wakeErr error
+	if building {
+		// Demand survives a missing or replaced Shared pod. Defer returning the
+		// wait until the original source has had a chance to resume ingress.
+		wakeErr = d.requestVMWakeForMigration(ctx, initial.Target)
+	}
 	returning := initial.Request.ReturnLease != ""
 	var src surge.SurgePod
 	if returning {
@@ -531,7 +552,6 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		return err
 	}
 	var dst surge.SurgePod
-	building := initial.Request.BuilderLease != ""
 	if building {
 		if err := migration.RecoverDrainedBuilder(ctx, w, initial, src, func(ctx context.Context, _ migration.MoveState) error {
 			_, err := d.freshPods(ctx, from, []surge.SurgePod{src})
@@ -539,7 +559,10 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		}); err != nil {
 			return err
 		}
-		if err := d.ensureSourceAwakeForMigration(ctx, initial.Target); err != nil {
+		if wakeErr != nil {
+			return wakeErr
+		}
+		if err := d.ensurePodAwakeForMigration(ctx, initial.Target); err != nil {
 			return err
 		}
 		dst, err = d.isolatedEndpoint(ctx, initial.Target, true, initial.Request.MigrationID)
