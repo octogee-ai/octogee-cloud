@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -228,6 +229,20 @@ func (a *registryAuthority) resolveManifest(ctx context.Context, sha string, all
 	raw, err := releaseJSON(blob)
 	if err != nil {
 		return nil, err
+	}
+	// The release producer and readers agree on exact identity keys.
+	// JSON v2 rejects duplicate names, including duplicates inside surfaces.
+	// Allow unrelated metadata, but never aliases of the fields we consume.
+	var fields map[string]json.RawMessage
+	if err := jsonv2.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	for key := range fields {
+		for _, name := range []string{"sourceSha", "repository", "openclawVersion", "openclawSourceSha", "openclawUpstreamRef", "surfaces"} {
+			if key != name && strings.EqualFold(key, name) {
+				return nil, fmt.Errorf("invalid release field spelling for %s", name)
+			}
+		}
 	}
 	var m registryManifest
 	if err := json.Unmarshal(raw, &m); err != nil {

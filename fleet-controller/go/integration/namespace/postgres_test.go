@@ -82,9 +82,20 @@ func run(t *testing.T, namespace, missing string) (int, string, string) {
 	for _, name := range strings.Fields("gcloud kubectl helm terraform psql sleep cloud-sql-proxy") {
 		write("bin/"+name, tool)
 	}
-	node, err := exec.LookPath("node")
-	check(err)
-	check(os.Symlink(node, root+"/bin/node"))
+	if namespace != "" {
+		// Only namespace preflight derives a CIDR. Keep the standalone
+		// materialization test independent of the Node installation.
+		if node, err := exec.LookPath("node"); err == nil {
+			check(os.Symlink(node, root+"/bin/node"))
+		} else {
+			write("bin/node", `#!/bin/bash
+set -eu
+[[ $# == 3 && $1 == --input-type=module && $2 == - && $(cat "$3") == postgres://192.0.2.7/client-fixture ]]
+cat >/dev/null
+echo 192.0.2.7/32
+`)
+		}
+	}
 	check(os.MkdirAll(root+"/terraform/environments/custom", 0700))
 	check(os.Mkdir(root+"/private", 0700))
 	write("trace", "")

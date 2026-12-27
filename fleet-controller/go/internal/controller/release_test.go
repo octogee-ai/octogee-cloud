@@ -66,6 +66,11 @@ func makeVersionedRelease(t *testing.T, sha, repoURL, openclawSHA, version, ref,
 	if err != nil {
 		t.Fatal(err)
 	}
+	return packagedRelease(t, payload, gwDigest, builderDigest, edgeDigest, openclawSHA)
+}
+
+func packagedRelease(t *testing.T, payload []byte, gwDigest, builderDigest, edgeDigest, openclawSHA string) releaseFixture {
+	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)

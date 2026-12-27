@@ -197,6 +197,7 @@ func TestRenderSelectedRegistry(t *testing.T) {
 		reject             bool
 	}{
 		{"only retired repository", "2026.12.13", "", true},
+		{"ambiguous source", "2026.12.13", "", true},
 		{"unset", "2026.12.13", "", false},
 		{"main", "2026.12.13", "main", false},
 		{"tag", "2026.12.13", "v2026.12.13", false},
@@ -205,6 +206,14 @@ func TestRenderSelectedRegistry(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := makeVersionedRelease(t, sha, root+splitGatewayRuntimeRepository, native, tc.version, tc.ref, "1", "2", "3", images...)
+			if tc.name == "ambiguous source" {
+				payload, err := releaseJSON(fx.layer)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw := fmt.Sprintf(`{"sourceSha":%q,%s`, native, strings.Replace(string(payload[1:]), `"sourceSha"`, `"sourceSHA"`, 1))
+				fx = packagedRelease(t, []byte(raw), fx.gwDigest, fx.builderDigest, fx.edgeDigest, native)
+			}
 			primary := &fx
 			if tc.name == "only retired repository" {
 				primary = nil
@@ -226,6 +235,10 @@ func TestRenderSelectedRegistry(t *testing.T) {
 			case primary == nil:
 				if err == nil || !isRegistryNotFound(err) || len(raw) != 0 {
 					t.Fatal("expected active registry miss", err)
+				}
+			case tc.name == "ambiguous source":
+				if err == nil || err.Error() != "invalid release field spelling for sourceSha" || len(raw) != 0 {
+					t.Fatal("accepted conflicting source identities", err)
 				}
 			case tc.reject:
 				if err == nil || err.Error() != "invalid OpenClaw upstream ref" || len(raw) != 0 {
