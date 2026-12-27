@@ -169,6 +169,24 @@ func (o *Owner) StageStops(session, workload Confirmation) error {
 	retained := session.Sequence == tail && o.retainedStop(session)
 	if (issued || retained) && o.issued[workload.Sequence] == workload {
 		first, last := retained || o.matchesOpening(session), o.matchesOpening(workload)
+		// A future ordinal may have been issued before a newer preceding
+		// observation committed. Never tie a repair to a stale timestamp
+		// or a different placement. Keep independently usable witnesses.
+		prior := o.state.elapsed
+		if n := len(o.head.Pending); n > 0 {
+			prior = o.head.Pending[n-1].MonotonicMS
+		}
+		if session.PlacementID != workload.PlacementID ||
+			session.MonotonicMS < prior || workload.MonotonicMS < session.MonotonicMS {
+			if !first || session.MonotonicMS < prior {
+				delete(o.issued, session.Sequence)
+			}
+			if !last || workload.MonotonicMS < prior ||
+				first && sameWorkload(session, workload) && workload.MonotonicMS < session.MonotonicMS {
+				delete(o.issued, workload.Sequence)
+			}
+			return errInvalid
+		}
 		if first != last {
 			bad, peer := session, workload
 			if first {
@@ -176,7 +194,7 @@ func (o *Owner) StageStops(session, workload Confirmation) error {
 			}
 			o.correction = o.stopRepair(bad, peer)
 			delete(o.issued, bad.Sequence)
-			if !first && o.correction == nil {
+			if !first && o.correction == nil && sameWorkload(session, workload) {
 				// No admissible session end can precede this workload
 				// end. Require fresh observations in their real order.
 				delete(o.issued, peer.Sequence)
@@ -207,11 +225,6 @@ type stopCorrection struct {
 // this job's active identities through the pending prefix before deciding
 // whether the invalid stamp could ever be corrected.
 func (o *Owner) stopRepair(bad, peer Confirmation) *stopCorrection {
-	// A placement is an attribution boundary, even when both workers
-	// use identical workload, session or attempt identifiers.
-	if bad.PlacementID != peer.PlacementID {
-		return nil
-	}
 	_, _, wantAttempt := activityKeys(bad)
 	_, knownAttempt := o.state.attempts[wantAttempt]
 	work, _, _ := activityKeys(peer)
@@ -254,6 +267,9 @@ func (o *Owner) stopRepair(bad, peer Confirmation) *stopCorrection {
 		return c
 	}
 	if len(sessions) == 0 {
+		if bad.WorkloadID != peer.WorkloadID {
+			return nil
+		}
 		// The session never opened or already closed. Retain only the
 		// genuine workload clock at the now-vacant first ordinal.
 		delete(o.issued, peer.Sequence)

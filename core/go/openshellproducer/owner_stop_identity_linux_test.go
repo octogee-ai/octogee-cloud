@@ -69,6 +69,11 @@ func TestLiveStopIdentityCorrection(t *testing.T) {
 						t.Fatal("copied a different placement's clock")
 					}
 					if bad == 0 {
+						// The independent workload stamp was preserved. Only
+						// its own ordering failure can now require reissue.
+						if !errors.Is(o.StageStops(fixed, stamps[1]), errInvalid) {
+							t.Fatal("accepted a workload end before its session end")
+						}
 						stamps[1], err = o.WitnessForStage(original[1])
 						if err != nil {
 							t.Fatal(err)

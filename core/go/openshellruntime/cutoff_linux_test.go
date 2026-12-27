@@ -86,11 +86,13 @@ func TestRenewalCannotReplaceSuspendedLease(t *testing.T) {
 
 func TestExpiredCompletionKeepsBothCauses(t *testing.T) {
 	cfg, p := concurrentOwner(t)
+	entered := false
 	p.ExpiresAt = time.Now().Add(1125 * time.Millisecond).UTC()
 	checkCompletion(t, cfg, p, func(ctx context.Context, r *Runtime, q Request) error {
 		// An earlier caller deadline suppresses the child's normal timer.
 		caller := unsignaledDeadline{ctx, p.ExpiresAt.Add(-time.Nanosecond)}
 		return r.Do(caller, q, func(leased context.Context) error {
+			entered = true
 			select {
 			case <-leased.Done():
 				if cause := context.Cause(leased); !errors.Is(cause, pool.ErrStale) || !errors.Is(cause, context.DeadlineExceeded) {
@@ -98,8 +100,13 @@ func TestExpiredCompletionKeepsBothCauses(t *testing.T) {
 				}
 				return nil
 			case <-time.After(2 * time.Second):
-				return errors.New("lease timer did not cancel work")
+				err := errors.New("lease timer did not cancel work")
+				t.Error(err)
+				return err
 			}
 		})
 	}, pool.ErrStale, context.DeadlineExceeded)
+	if !entered {
+		t.Fatal("did not exercise lease timer during work")
+	}
 }

@@ -310,6 +310,21 @@ func (w *worker) admit(ctx context.Context, q Request) (pool.Placement, error) {
 	return p, nil
 }
 
+// A caller can report a deadline before delivering cancellation. Keep
+// its Done channel, cause and values, but always arm a probe's own timer
+// at the earlier cutoff, even when the caller would supply the deadline.
+type probeParent struct{ context.Context }
+
+func (probeParent) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+func boundedProbe(parent context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	now := time.Now()
+	if d, ok := parent.Deadline(); ok {
+		limit = min(limit, d.Sub(now), d.Round(0).Sub(now))
+	}
+	return context.WithDeadline(probeParent{parent}, now.Add(limit))
+}
+
 // Do reserves one placement slot for a single bounded job. It returns only
 // after work and its deferred cleanup have exited and evidence has settled.
 // Callers must not automatically retry a failed job as new work.
@@ -340,7 +355,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	// Include preflight in the same monotonic slot budget as execution.
 	anchor := time.Now()
 	preflight := context.WithValue(child, submissionKey{}, submission{caller: ctx})
-	first, done := context.WithTimeout(preflight, 3*time.Second)
+	first, done := boundedProbe(preflight, 3*time.Second)
 	initial, err := w.admit(first, q)
 	done()
 	if err != nil {
@@ -360,10 +375,13 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	}
 	leased, expire := context.WithDeadlineCause(job, deadline, leaseExpired)
 	defer expire()
-	if err := w.checkWorkspace(leased, initial); err != nil {
-		return err
+	provider, finish := boundedProbe(leased, 3*time.Second)
+	err = w.checkWorkspace(provider, initial)
+	var p pool.Placement
+	if err == nil {
+		p, err = w.admit(provider, q)
 	}
-	p, err := w.admit(leased, q)
+	finish()
 	if err != nil {
 		return err
 	}
@@ -373,7 +391,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	base := producer.Confirmation{WorkerID: p.WorkerID, BootID: w.cfg.Lifecycle.BootID, PlacementID: p.PlacementID, Epoch: p.Epoch, Realm: p.Realm, WorkspaceID: p.WorkspaceID, WorkloadID: q.WorkloadID, AttemptID: rand.Text()}
 	// Revalidate after all waits for the ordered writer and local sync.
 	validate := func() error {
-		probe, end := context.WithTimeout(leased, 10*time.Second)
+		probe, end := boundedProbe(leased, 10*time.Second)
 		defer end()
 		fresh, err := w.admit(probe, q)
 		if err != nil {
@@ -421,7 +439,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		session.AttemptID = rand.Text()
 		session.SessionID = q.SessionID
 		final := func() error {
-			probe, end := context.WithTimeout(leased, 10*time.Second)
+			probe, end := boundedProbe(leased, 10*time.Second)
 			defer end()
 			return w.verifyWorkspace(probe, q, initial, deadline)
 		}
@@ -520,7 +538,7 @@ func (w *worker) watchLease(ctx context.Context, cancel context.CancelCauseFunc,
 				return
 			}
 		case <-ticker.C:
-			probe, end := context.WithTimeout(ctx, 3*time.Second)
+			probe, end := boundedProbe(ctx, 3*time.Second)
 			err := w.verifyWorkspace(probe, q, p, deadline)
 			end()
 			if ctx.Err() != nil {
