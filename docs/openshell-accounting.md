@@ -28,6 +28,39 @@ Stop older writers before upgrading. The manual-only schema stored digests witho
 3. If original evidence is missing, recover it from the independent archive. There is no blanket approval. A normal `refresh` cannot bypass pending earlier corrections on that day. A single-revision day has no prior withdrawal to reconstruct. The scheduler may report it unchanged. Before appending a correction, index it by repeating manual `refresh` with its matching proofs or using `reindex`. The existing retention floor excludes expired days from the migration check.
 4. If a missing index on revision 2 or later precedes an already indexed correction, keep scheduling off and restore a consistent history from the independent archive. The command refuses to replay a withdrawal behind later decisions or append corrections across that gap.
 
+## Verify a completed activity report
+
+Use the manual `verify` operation after the trusted runtime drains and the bound collector acknowledges every journal entry. Wait for any controller allocation to close. Keep all credentials and evidence private. Use the local ledger and [independent clock input](#independent-clock-input) described here. No daily snapshot or enabled timer is needed. The accounting schema must already exist. Use a local database identity with read-only access.
+
+1. Record the intended TEST tenant, Builder and closed half-open UTC millisecond window as a [report query](../core/go/openshellusage/usage.go) in `query.json`. Derive the scope independently from the trusted assignment. Request that query using the tenant-scoped reporter on `/v1/report`. Save its authenticated JSON response unchanged in `report.json`.
+2. Save the independent signed clock proof array in `proofs.json`. Pin its public key separately. Run the comparison with the strict query and saved evidence.
+
+   ```sh
+   python3 -I -c '
+   import json, sys
+   def read(name, kind):
+       with open(name, "rb") as f:
+           data = f.read(4194305)
+       if len(data) > 4194304:
+           raise ValueError(name)
+       raw = data.decode("utf-8").strip(" \t\r\n")
+       if not isinstance(json.loads(raw), kind):
+           raise ValueError(name)
+       return raw
+   query = read("query.json", dict)
+   report = read("report.json", dict)
+   proofs = read("proofs.json", list)
+   sys.stdout.write(query[:-1] + ",\"op\":\"verify\",\"report\":" + report + ",\"proofs\":" + proofs + "}")
+   ' | "$PRIVATE_DIR/openshell-accounting"
+   ```
+
+   Preserve each original JSON value. The Python 3 command checks the file boundaries without reserializing numbers or discarding duplicate keys. The strict Go decoder rejects duplicates and invalid syntax. Retain the original records for independent review.
+3. Require exit zero. The response includes the exact report, its read snapshot time, visible witness digest, `provisional: true` and `builderSeconds` as a decimal string with three fractional digits. Overlapping sessions count once in Builder time. Never sum session durations to obtain that value.
+
+The comparison uses one read-only repeatable-read snapshot and the live replay limit. It rejects future windows, expired history, unresolved historical corrections, withdrawn proofs, incomplete clocks, journal gaps, pending attempts and mismatches including session IDs and durations. It requires positive Builder time and running time at least as large as session time. Use the [empty-workspace procedure](openshell-evidence.md) for idle runs.
+
+This checks the report against retained collector facts and an independent clock. It cannot prove a worker submitted every fact or validate the authenticity of a saved HTTP response. Review source journals, omitted or post-receipt observations and independent session boundaries separately. Repeat after late arrivals or corrections. Nothing here enables collection, Shared execution or billing.
+
 ## Capture or correct one closed UTC day
 
 For refreshes pin the independent authority's 32-byte Ed25519 public key in hexadecimal in `OCTOGEE_TEST_CLOCK_PUBLIC_KEY`. Provision it separately from the input. Supply all applicable signed observations. An empty proof list leaves worker attempts pending. The controller's independently observed allocation pairs keep their existing clock and dispute checks.

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
@@ -25,6 +26,7 @@ import (
 
 type request struct {
 	usage.Query
+	Report     jsontext.Value       `json:"report"`
 	Generation *int64               `json:"expectedGeneration"`
 	Op         string               `json:"op"`
 	Expected   *int                 `json:"expectedRevision"`
@@ -70,7 +72,8 @@ func decode(input io.Reader) (request, error) {
 		r = read.request
 	}
 	manual := r.Op == "refresh" || r.Op == "reindex"
-	if !manual && r.Expected != nil || !manual && r.Op != "reconcile" && r.Proofs != nil ||
+	if (r.Op == "verify") != (r.Report != nil) ||
+		!manual && r.Expected != nil || !manual && r.Op != "reconcile" && r.Op != "verify" && r.Proofs != nil ||
 		r.Op != "reconcile" && r.Op != "monitor" && r.Lookback != 0 ||
 		r.Op != "prune" && (r.KeepDays != 0 || r.Generation != nil) {
 		return r, pool.ErrInvalid
@@ -88,6 +91,10 @@ func decode(input io.Reader) (request, error) {
 		if r.FromMS != 0 || r.ToMS != 0 || r.Lookback < 1 || r.Lookback > 3 || r.TenantID == "" || r.BuilderID == "" {
 			return r, pool.ErrInvalid
 		}
+	case "verify":
+		if len(r.Proofs) == 0 || r.Report.Kind() != '{' {
+			return r, pool.ErrInvalid
+		}
 	case "read", "history":
 	case "retention":
 		if r.FromMS != 0 || r.ToMS != 0 {
@@ -101,6 +108,23 @@ func decode(input io.Reader) (request, error) {
 		return r, pool.ErrInvalid
 	}
 	return r, nil
+}
+
+// Format uses the shortest string escapes by default. Reorder object
+// keys too, without rounding integers or filling in omitted fields.
+func compareReport(raw jsontext.Value, witnessed service.WitnessedReport) (any, error) {
+	encoded, err := jsonv2.Marshal(witnessed.Report)
+	check := jsontext.Value(encoded)
+	order := jsontext.ReorderRawObjects(true)
+	if err != nil || raw.Format(order) != nil || check.Format(order) != nil || !bytes.Equal(raw, check) {
+		return nil, pool.ErrConflict
+	}
+	ms := witnessed.Report.BuilderMS
+	return struct {
+		service.WitnessedReport
+		BuilderSeconds string `json:"builderSeconds"`
+		Provisional    bool   `json:"provisional"`
+	}{witnessed, fmt.Sprintf("%d.%03d", ms/1000, ms%1000), true}, nil
 }
 
 func run(ctx context.Context, r request) (any, error) {
@@ -142,6 +166,13 @@ func run(ctx context.Context, r request) (any, error) {
 			return nil, pool.ErrInvalid
 		}
 		a.Authority = key
+		if r.Op == "verify" {
+			witnessed, err := a.WitnessReport(ctx, r.Query, r.Proofs)
+			if err != nil {
+				return nil, err
+			}
+			return compareReport(r.Report, witnessed)
+		}
 		if r.Op == "reconcile" {
 			return a.ReconcileDays(ctx, r.TenantID, r.BuilderID, r.Lookback, r.Proofs)
 		}

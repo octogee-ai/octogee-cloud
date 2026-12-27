@@ -429,13 +429,20 @@ func validateBindings(ctx context.Context, tx pgx.Tx, ids []string, events []usa
 	return &markers, nil
 }
 
+const liveReplay = 50000
+
+func validLiveQuery(q usage.Query) bool {
+	_, err := usage.Project(nil, q)
+	return err == nil && q.Environment == "test" && q.ToMS-q.FromMS <= int64(31*24*time.Hour/time.Millisecond)
+}
+
 // Report reads one consistent snapshot of the owner-scoped journal. Late
 // stops and clock disputes can change prior projections. Worker sequences
 // require full replay. Controller allocations have independent bounds that
 // can exclude a placement after checking its evidence in this snapshot.
 func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, error) {
 	var empty usage.Report
-	if _, err := usage.Project(nil, q); err != nil || q.Environment != "test" || q.ToMS-q.FromMS > int64(31*24*time.Hour/time.Millisecond) {
+	if !validLiveQuery(q) {
 		return empty, pool.ErrInvalid
 	}
 	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
@@ -443,7 +450,7 @@ func (s *Service) Report(ctx context.Context, q usage.Query) (usage.Report, erro
 		return empty, err
 	}
 	defer rollbackUsage(ctx, tx)
-	data, err := readProjection(ctx, tx, q, 50000, false)
+	data, err := readProjection(ctx, tx, q, liveReplay, false)
 	if err != nil {
 		return empty, err
 	}
