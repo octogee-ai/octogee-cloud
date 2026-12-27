@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -119,8 +118,9 @@ func operatorRebuildFixture(op *platformstate.OperationRecord, phase string) {
 }
 
 func TestSharedConfigPreflights(t *testing.T) {
-	for _, diskless := range []bool{false, true} {
-		t.Run(fmt.Sprint(diskless), func(t *testing.T) {
+	for _, scenario := range []string{"automatic", "operator", "diskless"} {
+		t.Run(scenario, func(t *testing.T) {
+			diskless := scenario == "diskless"
 			f, b, req := preflightFixture(t)
 			cluster, automatic := "cluster", "automatic"
 			started := int64(900000)
@@ -183,14 +183,13 @@ func TestSharedConfigPreflights(t *testing.T) {
 				f.transfer = recoveryObject{"migrationId": "mig-test", "slug": "alice", "sourceGatewayId": "gw1", "targetGatewayId": "gw2", "nativeExport": recoveryObject{}, "snapshotAt": 950000}
 			}
 			s := preflightScope{kind: kind, bound: b, source: "gw1", uid: "u1", slug: "alice", migration: "mig-" + op.ID, commit: commit, pin: pin, started: started, now: 1000000}
+			if scenario == "operator" {
+				operatorRebuildFixture(op, "saved")
+			}
 			if ok, err := s.authorized(t.Context(), f); err != nil || !ok {
 				t.Fatalf("preflight rejected %v", err)
 			}
-			operatorRebuildFixture(op, "saved")
-			if ok, err := s.authorized(t.Context(), f); err != nil || ok == diskless {
-				t.Fatalf("operator preflight allowed=%v, diskless=%v, err=%v", ok, diskless, err)
-			}
-			if !diskless {
+			if scenario == "operator" {
 				for _, key := range []string{"source", "builderLease", "returnLease", "durableRecovery", "sharedRebuildRetryOf", "sharedRebuildRetryAuditId"} {
 					input[key] = "unexpected"
 					if ok, _ := s.authorized(t.Context(), f); ok {
@@ -214,7 +213,12 @@ func TestSharedConfigPreflights(t *testing.T) {
 					}
 					*field = prev
 				}
-			} else {
+			} else if diskless {
+				op.Origin = new(string)
+				*op.Origin = "operator"
+				if ok, err := s.authorized(t.Context(), f); err != nil || ok {
+					t.Fatalf("operator diskless preflight allowed=%v err=%v", ok, err)
+				}
 				op.Origin = &automatic
 			}
 			rt.Kubernetes["observedAt"] = 1
