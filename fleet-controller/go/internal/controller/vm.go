@@ -680,11 +680,14 @@ func firstSpotRecoveryBlocked(rt *platformstate.FleetRegistryRecord) bool {
 
 // A heartbeat on an unassigned target normally has no mountedCustomers
 // even if a guest reported a mount. Only accept a held, unoccupied report
-// from this allocation, or an image report before the very first heartbeat.
+// from this allocation, or image or boot recovery telemetry before the first heartbeat.
 func interruptedPrelaunch(rt *platformstate.FleetRegistryRecord, now int64) bool {
 	h, images := rt.Heartbeat, rt.VMImages
 	boot := number(rt.VM["startedAt"])
 	if boot <= 0 || rt.VMInstance["firstOperatorHome"] == nil || h["coachMount"] != nil && h["coachMount"] != "" {
+		return false
+	}
+	if number(rt.VMBootRecovery["observedAt"]) > now {
 		return false
 	}
 	if images != nil {
@@ -694,7 +697,7 @@ func interruptedPrelaunch(rt *platformstate.FleetRegistryRecord, now int64) bool
 		}
 	}
 	if h["lastHeartbeatAt"] == nil && h["startedAt"] == nil {
-		return images != nil && h["status"] == "unknown" && h["openclawProcess"] == nil && h["configuredBuilder"] == nil
+		return (images != nil || rt.VMBootRecovery != nil) && h["status"] == "unknown" && h["openclawProcess"] == nil && h["configuredBuilder"] == nil
 	}
 	process, configured := nestedMap(h, "openclawProcess"), nestedMap(h, "configuredBuilder")
 	started, at := number(h["startedAt"]), number(h["lastHeartbeatAt"])
@@ -714,7 +717,7 @@ func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platfo
 		rt.OpenClawHealthyBuild != nil {
 		return errors.New("first Spot boot is not eligible for restart")
 	}
-	partial := rt.VMImages != nil || rt.Heartbeat["lastHeartbeatAt"] != nil || rt.Heartbeat["startedAt"] != nil || rt.Heartbeat["openclawProcess"] != nil || rt.Heartbeat["configuredBuilder"] != nil || rt.Heartbeat["status"] != "unknown"
+	partial := rt.VMImages != nil || rt.VMBootRecovery != nil || rt.Heartbeat["lastHeartbeatAt"] != nil || rt.Heartbeat["startedAt"] != nil || rt.Heartbeat["openclawProcess"] != nil || rt.Heartbeat["configuredBuilder"] != nil || rt.Heartbeat["status"] != "unknown"
 	if partial && !interruptedPrelaunch(rt, d.now().UnixMilli()) {
 		return errors.New("first Spot prelaunch evidence changed")
 	}

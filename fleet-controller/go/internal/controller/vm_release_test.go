@@ -398,7 +398,7 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 	})
 	t.Run("admission", func(t *testing.T) { testDetachedAdmission(t, &d, payload) })
 	t.Run("prewarm", func(t *testing.T) { testRetainedGuest(t, &d, payload, rt.VM, false) })
-	for _, slug := range []string{"echo", "retained", "spot", "spotimage", "spotpulse", "spotboth", "detached", "rearmed", "replaced", "interruption", "expired", "expiredimage", "operator"} {
+	for _, slug := range []string{"echo", "retained", "spot", "spotimage", "spotpulse", "spotboth", "spotrecovery", "detached", "rearmed", "replaced", "interruption", "expired", "expiredimage", "operator"} {
 		t.Run(slug, func(t *testing.T) { verifyFirstBoot(t, &d, payload, checks, slug) })
 	}
 }
@@ -451,7 +451,7 @@ func (v *firstVMFixture) PlaceAcrossZones(_ context.Context, zones []string, opt
 	at := time.UnixMilli(10).UTC().Format(time.RFC3339Nano)
 	v.state = compute.VmDescription{ID: map[bool]string{true: "457", false: "456"}[v.retained], Name: opts.Name, Zone: zones[0], InternalIP: "10.1.1.3", Status: "RUNNING", LastStartTimestamp: at, CreationTimestamp: at, Metadata: opts.Metadata, Labels: opts.Labels, MachineType: opts.MachineType, ProvisioningModel: opts.ProvisioningModel, ServiceAccounts: []compute.ServiceAccount{{Email: opts.ServiceAccount, Scopes: []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}}}}
 	if opts.ProvisioningModel == compute.ProvisioningSpot {
-		v.state.ID = map[string]string{"gw-spot": "458", "gw-spotimage": "459", "gw-spotpulse": "460", "gw-spotboth": "461"}[opts.Metadata["gateway-id"]]
+		v.state.ID = map[string]string{"gw-spot": "458", "gw-spotimage": "459", "gw-spotpulse": "460", "gw-spotboth": "461", "gw-spotrecovery": "462"}[opts.Metadata["gateway-id"]]
 	}
 	return &v.state, nil
 }
@@ -783,13 +783,13 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 		}
 	}
 	recovery := map[string]any{"instanceId": m.state.ID, "bundleVersion": "original", "ready": true, "observedAt": time.Now().UnixMilli(), "currentPointId": "boot-" + strings.Repeat("a", 32), "retainedPoints": 1, "freeBytes": int64(4 << 30)}
-	if id == "gw-spotimage" {
+	if id == "gw-spotimage" || id == "gw-spotrecovery" {
 		patch(map[string]any{"vmBootRecovery": recovery})
 	}
-	if id != "gw-spotpulse" {
+	if id != "gw-spotpulse" && id != "gw-spotrecovery" {
 		image(time.Now().UnixMilli())
 	}
-	if id != "gw-spotimage" {
+	if id != "gw-spotimage" && id != "gw-spotrecovery" {
 		poll()
 	}
 	m.state.Status = "TERMINATED"
@@ -812,6 +812,11 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 		poll()
 	}
 	if id == "gw-spotboth" {
+		vm.afterDisks = func() { reply["customers"] = []string{"unexpected"}; poll() }
+		deny("new occupant during disk verification")
+		vm.afterDisks = nil
+		reply["customers"] = []string{}
+		poll()
 		for field, value := range map[string]any{
 			"customers":         []string{"unexpected"},
 			"migratingIn":       []string{"incoming"},
@@ -874,7 +879,7 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 			t.Fatalf("admitted or restarted with %s", reason)
 		}
 	}
-	if id == "gw-spotpulse" {
+	if id == "gw-spotpulse" || id == "gw-spotrecovery" {
 		// The provider started the VM, but Fleet never recorded RUNNING.
 		// A pause saves the newer boot timestamp while both states are off.
 		setDesired := func(status string) {
@@ -884,12 +889,16 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 			root = *current
 		}
 		m.state.Status = "TERMINATED"
-		setDesired("paused")
-		check(observe())
-		if m.writes != 2 {
-			t.Fatal("restarted while paused")
+		if id == "gw-spotpulse" {
+			setDesired("paused")
 		}
-		setDesired("running")
+		check(observe())
+		if m.writes != 2 || number(read().VM["startedAt"]) != started.UnixMilli() {
+			t.Fatal("missed the interrupted start or retried before recording it")
+		}
+		if id == "gw-spotpulse" {
+			setDesired("running")
+		}
 	} else {
 		wait("pre-restart observations")
 		if id == "gw-spotboth" {
@@ -915,7 +924,7 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 		t.Fatal("a second preemption stranded the guest")
 	}
 	now = now.Add(2 * time.Second)
-	if id == "gw-spotimage" {
+	if id == "gw-spotimage" || id == "gw-spotrecovery" {
 		recovery["observedAt"] = now.UnixMilli()
 		patch(map[string]any{"vmBootRecovery": recovery})
 	}
