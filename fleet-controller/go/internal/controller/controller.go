@@ -513,21 +513,30 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	authEnsurer := &kube.AuthSecretEnsurer{Client: k8sClient}
 	sharedSecrets := &kube.SharedGatewaySecretsEnsurer{Client: k8sClient}
-	helmRunner := helm.NewSubprocessRunner(helm.RunnerDeps{
-		SAEnsurer:            &kube.ServiceAccountEnsurer{Client: k8sClient},
-		SharedSecretsEnsurer: sharedSecrets,
-		K8sClient:            k8sClient,
-		K8sCache:             informerCache,
-		Logger:               logger,
-		Now:                  nowFn,
-	})
-	deployments := &deploymentReconciler{fleet: fleet, routinesDir: "/app/fleet-controller", emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, sharedSecrets: sharedSecrets, cache: informerCache, store: store, env: env, namespace: namespace, gatewayNamespace: gatewayNamespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
-	if project := env["GATEWAY_COMPUTE_PROJECT_ID"]; project != "" {
-		client := compute.NewGCEVmClient(compute.NewComputeHTTPClient(project, &compute.MetadataTokenProvider{}, nil))
-		client.Claim = func(ctx context.Context, project, zone, name string, send func(context.Context) error) error {
-			return store.WithVMClaim(ctx, project, zone, name, func(ctx context.Context, _ *platformstate.Store) error { return send(ctx) })
+	var registerTurnKey func(context.Context, string, string, string, string) error
+	var inspectTurnState func(context.Context, string) (helm.TurnCapabilityGatewayState, error)
+	if store != nil {
+		registerTurnKey = func(ctx context.Context, gatewayID, expectedGatewayRevision, pubPEM, kid string) error {
+			return registerTurnCapabilityKey(ctx, store, nowFn, gatewayID, expectedGatewayRevision, pubPEM, kid)
 		}
-		deployments.vm = client
+		inspectTurnState = func(ctx context.Context, gatewayID string) (helm.TurnCapabilityGatewayState, error) {
+			return inspectTurnCapabilityGatewayState(ctx, store, gatewayID)
+		}
+	}
+	helmRunner := helm.NewSubprocessRunner(helm.RunnerDeps{
+		AuthEnsurer:                authEnsurer,
+		SAEnsurer:                  &kube.ServiceAccountEnsurer{Client: k8sClient},
+		SharedSecretsEnsurer:       sharedSecrets,
+		RegisterTurnPublicKey:      registerTurnKey,
+		InspectTurnCapabilityState: inspectTurnState,
+		K8sClient:                  k8sClient,
+		K8sCache:                   informerCache,
+		Logger:                     logger,
+		Now:                        nowFn,
+	})
+	deployments := &deploymentReconciler{fleet: fleet, routinesDir: "/app/fleet-controller", emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, sharedSecrets: sharedSecrets, registerTurnKey: registerTurnKey, inspectTurnState: inspectTurnState, cache: informerCache, store: store, env: env, namespace: namespace, gatewayNamespace: gatewayNamespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
+	if project := env["GATEWAY_COMPUTE_PROJECT_ID"]; project != "" {
+		deployments.vm = newControllerGCEVmClient(project, store)
 	}
 	if provisioning != nil {
 		deployments.initializeSharedConfig = provisioning.InitializeSharedSystemConfig
@@ -1267,4 +1276,63 @@ func valueOr(v, fallback string) string {
 		return fallback
 	}
 	return trimmed
+}
+
+func newControllerGCEVmClient(project string, store *platformstate.Store) *compute.GCEVmClient {
+	client := compute.NewGCEVmClient(compute.NewComputeHTTPClient(project, &compute.MetadataTokenProvider{}, nil))
+	if store != nil {
+		client.Claim = func(ctx context.Context, project, zone, name string, send func(context.Context) error) error {
+			return store.WithVMClaim(ctx, project, zone, name, func(ctx context.Context, _ *platformstate.Store) error {
+				return send(ctx)
+			})
+		}
+	}
+	return client
+}
+
+func registerTurnCapabilityKey(ctx context.Context, store *platformstate.Store, nowFn func() time.Time, gatewayID, expectedGatewayRevision, pubPEM, kid string) error {
+	if store == nil {
+		return nil
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, kid, pubPEM, nowFn().UnixMilli(), expectedGatewayRevision)
+	if err != nil {
+		var missing *platformstate.MissingRecordError
+		var stale *platformstate.FenceMismatchError
+		if errors.As(err, &missing) || errors.As(err, &stale) {
+			return fmt.Errorf("gateway changed during turn capability key registration: %w", err)
+		}
+		return err
+	}
+	return nil
+}
+
+func inspectTurnCapabilityGatewayState(ctx context.Context, store *platformstate.Store, gatewayID string) (helm.TurnCapabilityGatewayState, error) {
+	if store == nil {
+		return helm.TurnCapabilityGatewayState{}, errors.New("platformstate store is nil")
+	}
+	root, err := store.Gateways.GetRoot(ctx, gatewayID)
+	if err != nil {
+		return helm.TurnCapabilityGatewayState{}, err
+	}
+	if root == nil {
+		return helm.TurnCapabilityGatewayState{GatewayExists: false}, nil
+	}
+	desired := strings.ToLower(strings.TrimSpace(root.DesiredStatus))
+	retiring := root.RetirementClaim != nil || desired == "retiring" || desired == "retired"
+	keyRec, err := store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+	if err != nil {
+		return helm.TurnCapabilityGatewayState{}, err
+	}
+	registeredKID := ""
+	if keyRec != nil {
+		registeredKID = strings.TrimSpace(keyRec.KID)
+	}
+	return helm.TurnCapabilityGatewayState{
+		GatewayExists:   true,
+		GatewayRetiring: retiring,
+		RegisteredKeyID: registeredKID,
+	}, nil
 }

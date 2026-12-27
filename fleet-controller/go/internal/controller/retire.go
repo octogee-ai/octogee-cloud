@@ -561,7 +561,13 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	if err := scoped.retire(ctx, check); err != nil {
 		return finish(fmt.Errorf("gateway store retirement failed: %w", err))
 	}
-	resources := [][2]string{{"Secret", kube.DefaultGatewayAuthSecretName(id)}}
+	resources := [][2]string{
+		{"Secret", kube.DefaultGatewayAuthSecretName(id)},
+		{"OwnedSecret", kube.DefaultGatewayTurnCapabilitySecretName(id)},
+	}
+	if customTurnSecret := d.effectiveCustomTurnCapabilitySecretName(op, id); customTurnSecret != "" {
+		resources = append(resources, [2]string{"OwnedSecret", customTurnSecret})
+	}
 	if external != nil {
 		stage = "source-cleanup"
 		if err := check(); err != nil {
@@ -677,6 +683,7 @@ func (d *deploymentReconciler) deleteRetiredResources(ctx context.Context, id st
 	var errs []error
 	homeDeleteFailed := false
 	for _, ns := range d.gatewayNamespaces() {
+		handledSecrets := make(map[string]struct{}, len(resources))
 		for _, resource := range resources {
 			if check != nil {
 				if err := check(); err != nil {
@@ -695,8 +702,48 @@ func (d *deploymentReconciler) deleteRetiredResources(ctx context.Context, id st
 				}
 				continue
 			}
+			if resource[0] == "OwnedSecret" {
+				handledSecrets[resource[1]] = struct{}{}
+				if err := d.k8s.DeleteOwnedGatewaySecret(ctx, ns, resource[1], id); err != nil {
+					errs = append(errs, err)
+				}
+				continue
+			}
+			if resource[0] == "Secret" {
+				handledSecrets[resource[1]] = struct{}{}
+			}
 			if err := d.k8s.DeleteObservedResource(ctx, resource[0], ns, resource[1]); err != nil {
 				errs = append(errs, err)
+			}
+		}
+		// Discover any gateway-owned custom turn capability signing Secrets by
+		// label selector so retirement still removes them when operation input
+		// and environment variables do not specify the custom Secret name.
+		if id != "" {
+			listed, listErr := d.k8s.ListResources(ctx, "v1", "Secret", ns, kube.GatewayTurnCapabilitySecretLabelSelector(id))
+			if listErr != nil {
+				if !kube.IsNotFoundError(listErr) {
+					errs = append(errs, listErr)
+				}
+			} else if listed != nil {
+				for _, item := range listed.Items {
+					name := strings.TrimSpace(item.Metadata.Name)
+					if name == "" {
+						continue
+					}
+					if _, already := handledSecrets[name]; already {
+						continue
+					}
+					if check != nil {
+						if err := check(); err != nil {
+							return &retirementCustodyError{err: err}
+						}
+					}
+					handledSecrets[name] = struct{}{}
+					if err := d.k8s.DeleteOwnedGatewaySecret(ctx, ns, name, id); err != nil {
+						errs = append(errs, err)
+					}
+				}
 			}
 		}
 	}
@@ -704,6 +751,22 @@ func (d *deploymentReconciler) deleteRetiredResources(ctx context.Context, id st
 		*stage = "home-delete"
 	}
 	return errors.Join(errs...)
+}
+
+func (d *deploymentReconciler) effectiveCustomTurnCapabilitySecretName(op platformstate.OperationRecord, gatewayID string) string {
+	candidates := []string{
+		textField(op.Input, "turnCapabilitySecretName"),
+		d.env["TURN_CAPABILITY_SECRET_NAME"],
+		d.env["GATEWAY_TURN_CAPABILITY_SECRET_NAME"],
+	}
+	defaultName := kube.DefaultGatewayTurnCapabilitySecretName(gatewayID)
+	for _, raw := range candidates {
+		name := strings.TrimSpace(raw)
+		if name != "" && name != defaultName {
+			return name
+		}
+	}
+	return ""
 }
 
 func retirementPodStatusSeverity(status kube.GatewayPodDiagnosticsStatus) int {
