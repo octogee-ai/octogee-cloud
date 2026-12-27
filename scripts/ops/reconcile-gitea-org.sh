@@ -103,8 +103,10 @@ fi
 # ── 0. kubectl context ────────────────────────────────────────────────────
 info "Setting kubectl context: $K8S_CONTEXT"
 gcloud container clusters get-credentials "$CLUSTER_NAME" \
-  --region "$REGION" --project "$CLUSTER_PROJECT" 2>/dev/null || true
-kubectl config use-context "$K8S_CONTEXT" >/dev/null
+  --region "$REGION" --project "$CLUSTER_PROJECT" --dns-endpoint >/dev/null \
+  || { echo -e "  ${RED}❌ Could not refresh kubectl credentials for $CLUSTER_NAME in $CLUSTER_PROJECT${NC}" >&2; exit 1; }
+kubectl config use-context "$K8S_CONTEXT" >/dev/null \
+  || { echo -e "  ${RED}❌ Could not switch kubectl context to $K8S_CONTEXT${NC}" >&2; exit 1; }
 CURRENT_CTX=$(kubectl config current-context)
 [[ "$CURRENT_CTX" == "$K8S_CONTEXT" ]] || fail "kubectl context mismatch: '$CURRENT_CTX'"
 ok "kubectl context: $CURRENT_CTX  (ns: $K8S_NAMESPACE)"

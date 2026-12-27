@@ -62,6 +62,8 @@ type GatewayRoot struct {
 	LastPreStopFlush                map[string]any             `json:"lastPreStopFlush,omitempty"`
 	EphemeralWriter                 map[string]any             `json:"ephemeralWriter,omitempty"`
 	ConfigBackfill                  *GatewayConfigBackfill     `json:"configBackfill,omitempty"`
+	TurnCapabilityPublicKey         *string                    `json:"turnCapabilityPublicKey,omitempty"`
+	TurnCapabilityKeyID             *string                    `json:"turnCapabilityKeyId,omitempty"`
 	Revision                        string                     `json:"revision"`
 }
 
@@ -225,6 +227,26 @@ var gatewayVMRuntimeTable = TableSpec{
 	Columns: []ColumnSpec{
 		col("gatewayId", ColText),
 		col("bundle", ColJSONB),
+	},
+}
+
+type GatewayTurnCapabilityKey struct {
+	GatewayID    string `json:"gatewayId"`
+	KID          string `json:"kid"`
+	PublicKeyPEM string `json:"publicKeyPem"`
+	UpdatedAt    int64  `json:"updatedAt"`
+	Revision     string `json:"revision"`
+}
+
+var gatewayTurnCapabilityKeysTable = TableSpec{
+	Table:      "gateway_turn_capability_keys",
+	Aggregate:  "gateway",
+	KeyColumns: []string{"gateway_id"},
+	Columns: []ColumnSpec{
+		col("gatewayId", ColText),
+		col("kid", ColText),
+		col("publicKeyPem", ColText),
+		col("updatedAt", ColBigint),
 	},
 }
 
@@ -847,6 +869,117 @@ func (r *GatewaysRepo) PutVMRuntime(ctx context.Context, gatewayID string, bundl
 
 func (r *GatewaysRepo) DeleteVMRuntime(ctx context.Context, gatewayID string) error {
 	return DeleteRecord(ctx, r.session, "gateways.vmRuntime.delete", RecordTarget{Table: gatewayVMRuntimeTable, Key: []any{gatewayID}}, nil)
+}
+
+func (r *GatewaysRepo) GetTurnCapabilityKey(ctx context.Context, gatewayID string) (*GatewayTurnCapabilityKey, error) {
+	row, err := SelectByKey(ctx, r.session, "gateways.turnCapabilityKey.get", RecordTarget{Table: gatewayTurnCapabilityKeysTable, Key: []any{gatewayID}})
+	if err != nil || row == nil {
+		return nil, err
+	}
+	gwID, _ := rowString(row, "gateway_id")
+	kid, _ := rowString(row, "kid")
+	pubPEM, _ := rowString(row, "public_key_pem")
+	updatedAt, _ := rowInt64(row, "updated_at")
+	return &GatewayTurnCapabilityKey{
+		GatewayID:    gwID,
+		KID:          kid,
+		PublicKeyPEM: pubPEM,
+		UpdatedAt:    updatedAt,
+		Revision:     revisionOfRow(row),
+	}, nil
+}
+
+func (r *GatewaysRepo) PutTurnCapabilityKey(ctx context.Context, gatewayID, kid, publicKeyPEM string, updatedAt int64, expectedGatewayRevision string) error {
+	record := RecordKey{Aggregate: gatewayTurnCapabilityKeysTable.Aggregate, Key: gatewayID}
+	if strings.TrimSpace(expectedGatewayRevision) == "" {
+		return &MalformedRecordError{
+			Record: record,
+			Detail: "expected gateway revision is required to publish a turn capability key",
+		}
+	}
+	return r.session.Atomically(ctx, "gateways.turnCapabilityKey.put", func(tx Session) error {
+		rowsRaw, err := tx.Query(
+			ctx,
+			"gateways.turnCapabilityKey.put",
+			"SELECT revision FROM $schema.gateways WHERE gateway_id = $1::text FOR SHARE",
+			gatewayID,
+		)
+		if err != nil {
+			return err
+		}
+		rows, err := scanRows(rowsRaw)
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return &MissingRecordError{Record: record}
+		}
+		actualRevision := revisionOfRow(rows[0])
+		if actualRevision != expectedGatewayRevision {
+			return &FenceMismatchError{
+				Record:   record,
+				Fence:    "revision",
+				Expected: expectedGatewayRevision,
+				Actual:   actualRevision,
+			}
+		}
+		existingRaw, err := tx.Query(
+			ctx,
+			"gateways.turnCapabilityKey.put",
+			"SELECT kid, public_key_pem, updated_at FROM $schema.gateway_turn_capability_keys WHERE gateway_id = $1::text FOR UPDATE",
+			gatewayID,
+		)
+		if err != nil {
+			return err
+		}
+		existingRows, err := scanRows(existingRaw)
+		if err != nil {
+			return err
+		}
+		if len(existingRows) > 0 {
+			existingKID, _ := rowString(existingRows[0], "kid")
+			existingPEM, _ := rowString(existingRows[0], "public_key_pem")
+			existingUpdatedAt, _ := rowInt64(existingRows[0], "updated_at")
+			if updatedAt < existingUpdatedAt {
+				if existingKID == kid && existingPEM == publicKeyPEM {
+					return nil
+				}
+				return &FenceMismatchError{
+					Record:   record,
+					Fence:    "updatedAt",
+					Expected: updatedAt,
+					Actual:   existingUpdatedAt,
+				}
+			}
+		}
+		tag, err := tx.Exec(
+			ctx,
+			"gateways.turnCapabilityKey.put",
+			record,
+			`INSERT INTO $schema.gateway_turn_capability_keys AS existing (gateway_id, kid, public_key_pem, updated_at)
+ VALUES ($1::text, $2::text, $3::text, $4::bigint)
+ ON CONFLICT (gateway_id) DO UPDATE SET
+   kid = EXCLUDED.kid,
+   public_key_pem = EXCLUDED.public_key_pem,
+   updated_at = EXCLUDED.updated_at
+ WHERE EXCLUDED.updated_at >= existing.updated_at`,
+			gatewayID,
+			kid,
+			publicKeyPEM,
+			updatedAt,
+		)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return &FenceMismatchError{
+				Record:   record,
+				Fence:    "updatedAt",
+				Expected: updatedAt,
+			}
+		}
+		return nil
+	})
 }
 
 func (r *GatewaysRepo) ListFleetReleases(ctx context.Context) (map[string]map[int]GatewayRelease, error) {

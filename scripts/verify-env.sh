@@ -158,8 +158,10 @@ else
 fi
 
 gcloud container clusters get-credentials "$CLUSTER_NAME" \
-  --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" 2>/dev/null || true
-kubectl config use-context "$K8S_CONTEXT" >/dev/null 2>&1 || true
+  --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" --dns-endpoint >/dev/null \
+  || { echo -e "  ${RED}❌ Could not refresh kubectl credentials for $CLUSTER_NAME in $CLUSTER_PROJECT${NC}" >&2; exit 1; }
+kubectl config use-context "$K8S_CONTEXT" >/dev/null \
+  || { echo -e "  ${RED}❌ Could not switch kubectl context to $K8S_CONTEXT${NC}" >&2; exit 1; }
 
 # The shared pool is unnamed: automation adds `shared-N` slots through the Admin API, so the
 # caller supplies the pool floor as SHARED_POOL_MIN_REPLICAS. Every Ready slot is an
