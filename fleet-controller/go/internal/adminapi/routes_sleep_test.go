@@ -307,12 +307,16 @@ func (s *fakeSleepWakeStore) TouchActivityBatch(_ context.Context, timestamps ma
 }
 
 type fakeSleepDriver struct {
-	name                string
-	freezeCalls         atomic.Int32
-	freezeFn            func(ctx context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.SnapshotRef, error)
-	restoreCalls        atomic.Int32
-	restoreFn           func(ctx context.Context, target sleepdriver.GatewaySleepTarget, ref sleepdriver.SnapshotRef) (sleepdriver.WakeResult, error)
-	deleteSnapshotCalls atomic.Int32
+	name                 string
+	freezeCalls          atomic.Int32
+	freezeFn             func(ctx context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.SnapshotRef, error)
+	restoreCalls         atomic.Int32
+	restoreFn            func(ctx context.Context, target sleepdriver.GatewaySleepTarget, ref sleepdriver.SnapshotRef) (sleepdriver.WakeResult, error)
+	deleteSnapshotCalls  atomic.Int32
+	clearAnnotationCalls atomic.Int32
+	clearAnnotationFn    func(ctx context.Context, target sleepdriver.GatewaySleepTarget, expectedSnapshotID string) (bool, error)
+	clearMu              sync.Mutex
+	clearedSnapshotIDs   []string
 }
 
 func (d *fakeSleepDriver) Name() string {
@@ -352,6 +356,17 @@ func (d *fakeSleepDriver) Restore(ctx context.Context, target sleepdriver.Gatewa
 func (d *fakeSleepDriver) DeleteSnapshot(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.SnapshotRef) error {
 	d.deleteSnapshotCalls.Add(1)
 	return nil
+}
+
+func (d *fakeSleepDriver) ClearRestoreAnnotation(ctx context.Context, target sleepdriver.GatewaySleepTarget, expectedSnapshotID string) (bool, error) {
+	d.clearAnnotationCalls.Add(1)
+	d.clearMu.Lock()
+	d.clearedSnapshotIDs = append(d.clearedSnapshotIDs, expectedSnapshotID)
+	d.clearMu.Unlock()
+	if d.clearAnnotationFn != nil {
+		return d.clearAnnotationFn(ctx, target, expectedSnapshotID)
+	}
+	return true, nil
 }
 
 type fakeSupervisorClient struct {
