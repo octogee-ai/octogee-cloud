@@ -3,9 +3,10 @@
 materialize_agent_store_postgres_secret() (
   set -euo pipefail
   umask 077
-  local project="$1" namespace="$2" context="$3" secret_prefix="${4:-agent-store-postgres}" secret_dir
+  local project="$1" namespace="$2" context="$3" secret_prefix="${4:-agent-store-postgres}"
+  # The subshell owns this directory. Bash 3 pops function locals before its EXIT trap.
   secret_dir="$(mktemp -d)"
-  trap 'rm -rf "$secret_dir"' EXIT
+  trap 'rm -rf -- "$secret_dir"' EXIT
   local key
   for key in admin-dsn client-dsn; do
     gcloud secrets versions access latest \
@@ -24,9 +25,10 @@ materialize_agent_store_postgres_secret() (
 require_agent_store_postgres_secrets() (
   set -euo pipefail
   umask 077
-  local project="$1" prefix="${2:-agent-store-postgres}" key secret_dir
+  local project="$1" prefix="${2:-agent-store-postgres}" key
+  # The subshell owns this directory. Bash 3 pops function locals before its EXIT trap.
   secret_dir="$(mktemp -d)"
-  trap 'rm -rf "$secret_dir"' EXIT
+  trap 'rm -rf -- "$secret_dir"' EXIT
   for key in admin-dsn client-dsn; do
     if ! gcloud secrets versions access latest --secret="$prefix-$key" --project="$project" > "$secret_dir/$key" || [[ ! -s "$secret_dir/$key" ]]; then
       echo "Prepare non-empty $prefix-$key in $project before recreating this namespace; see docs/operations/POSTGRES-AGENT-STORE.md." >&2
