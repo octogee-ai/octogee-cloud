@@ -240,7 +240,7 @@ func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platform
 				// Recheck before invoking GCE. If suspension already happened,
 				// still record it so the next pass can resume the guest.
 				if !cancel && root.DesiredStatus == "running" && vm.Status == "RUNNING" && (actual["wakeRequestedAt"] != nil ||
-					user.ActivationLease["returnRequestedAt"] != nil || number(user.ActivationLease["lastActiveAt"]) >= number(actual["epoch"])) {
+					user.ActivationLease["returnRequestedAt"] != nil || d.idleVMLeaseActive(user, number(actual["epoch"]))) {
 					return invalid
 				}
 			}

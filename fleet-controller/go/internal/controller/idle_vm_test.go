@@ -62,6 +62,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 		"lost-prepare", "wake-before-rpc", "clock-jump", "zero-epoch", "wrong-slug", "reassign-before-rpc",
 		"owner-lock", "late-lease", "late-return", "db-activity", "paused-unassigned", "prepare-lock", "reassigned-post", "wake-contention", "invalid-replacement",
 		"overlap", "renewed-post", "dispatch-claim", "parallel-ingress", "root-change", "crash-before-dispatch", "delayed-claim",
+		"late-prepare", "lease-before-rpc", "renew-after-retirement",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
@@ -135,6 +136,68 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 						t.Errorf("owner writable during lifecycle: %s %v", table, e)
 					}
 				}
+			}
+			// Trigger a competing pass immediately after a committed claim or
+			// lifecycle call, before the first pass can persist its next step.
+			afterCommit := func() *afterVMCommit {
+				trace := &afterVMCommit{}
+				cfg := db.Pool().Config()
+				cfg.ConnConfig.Tracer = trace
+				pool, e := pgxpool.NewWithConfig(ctx, cfg)
+				check(e)
+				t.Cleanup(func() { d.store = db; pool.Close() })
+				d.store = platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: db.Schema()})
+				return trace
+			}
+			if scenario == "late-prepare" {
+				hook.unrecordedPreparation = true
+				current, e := db.Gateways.GetRoot(ctx, id)
+				check(e)
+				trace := afterCommit()
+				hook.onPrepare = func() {
+					trace.after = func() {
+						trace.after = nil
+						hook.fail = true
+						if !errors.Is(d.observeVM(ctx, *current, live()), errIdleVMWakeUnavailable) || hook.replays != 1 {
+							t.Fatal("expected uncertain wake before persisting preparation")
+						}
+						hook.fail = false
+					}
+				}
+				e = d.observeVM(ctx, *current, live())
+				if e != nil && !errors.Is(e, errIdleVMChanged) {
+					t.Fatal(e)
+				}
+				if rt := live(); nestedMap(rt.VMHome, "idleSleep")["lastSeenPostByChannel"] != nil || rt.VMHome["parkRequestedAt"] != nil {
+					t.Fatal("late preparation overwrote dispatched wake")
+				}
+				if observe().ParkUnsettled() || hook.replays != 2 {
+					t.Fatal("failed to complete interrupted wake")
+				}
+				return
+			}
+			if scenario == "lease-before-rpc" {
+				owner, e := db.Users.Get(ctx, uid)
+				check(e)
+				defer func() {
+					check(db.Users.SetActivationLease(ctx, uid, owner.ActivationLease, platformstate.ActivationLeaseFence{}))
+				}()
+				trace := afterCommit()
+				updated := false
+				trace.after = func() {
+					if nestedMap(live().VMHome, "idleSleep")["stage"] != "preparing" {
+						return
+					}
+					trace.after = nil
+					lease := maps.Clone(owner.ActivationLease)
+					lease["lastActiveAt"] = *now - 1
+					check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{}))
+					updated = true
+				}
+				if observe().ParkUnsettled() || hook.prepared != 0 || hook.replays != 0 || !updated {
+					t.Fatal("prepared despite recent activity committed just before dispatch")
+				}
+				return
 			}
 			if scenario == "overlap" {
 				current, e := db.Gateways.GetRoot(ctx, id)
@@ -445,7 +508,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 					if scenario == "late-return" {
 						key = "returnRequestedAt"
 					}
-					lease[key] = *now
+					lease[key] = *now - 1001 // activity predates prepare but committed after it
 					check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{}))
 					defer func() {
 						check(db.Users.SetActivationLease(ctx, uid, owner.ActivationLease, platformstate.ActivationLeaseFence{}))
@@ -530,6 +593,35 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 					t.Fatal("unconfirmed guest published after allocation removal")
 				}
 				return
+			case "renew-after-retirement":
+				intent["generation"] = root.Allocation.Generation - 1
+				patch(cp.VMHome)
+				owner, e := db.Users.Get(ctx, uid)
+				check(e)
+				defer func() {
+					check(db.Users.SetActivationLease(ctx, uid, owner.ActivationLease, platformstate.ActivationLeaseFence{}))
+				}()
+				lease := maps.Clone(owner.ActivationLease)
+				lease["status"] = "activating"
+				check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{}))
+				if rt := observe(); rt.ParkUnsettled() || !rt.IdleCoachPending() || hook.replays != 0 {
+					t.Fatal("failed to retire obsolete receipt during activation")
+				}
+				activated, e := db.FleetRegistry.ServerNowMillis(ctx)
+				check(e)
+				lease["status"], lease["activeAt"] = "active", activated
+				check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{}))
+				posted, e := db.FleetRegistry.ServerNowMillis(ctx)
+				check(e)
+				check(db.SleepState.RequestMattermostWake(ctx, id, posted))
+				hook.recoveryFloor = activated
+				if rt := observe(); !rt.ParkUnsettled() || hook.replays != 0 {
+					t.Fatal("lost pending reconnect after lease activation")
+				}
+				if rt := observe(); rt.ParkUnsettled() || rt.IdleCoachPending() || hook.replays != 1 || hook.sleptAt > posted {
+					t.Fatal("active lease did not recover pending posts")
+				}
+				return
 			case "invalid-replacement":
 				check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"epoch": 2}, nil))
 				owner, e := db.Users.Get(ctx, uid)
@@ -588,14 +680,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				observe()
 				current, e := db.Gateways.GetRoot(ctx, id)
 				check(e)
-				trace := &afterVMCommit{}
-				cfg := db.Pool().Config()
-				cfg.ConnConfig.Tracer = trace
-				pool, e := pgxpool.NewWithConfig(ctx, cfg)
-				check(e)
-				defer pool.Close()
-				defer func() { d.store = db }()
-				d.store = platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: db.Schema()})
+				trace := afterCommit()
 				holder, e := db.Pool().Begin(ctx)
 				check(e)
 				defer holder.Rollback(ctx)
