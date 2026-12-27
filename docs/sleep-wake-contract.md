@@ -44,6 +44,12 @@ deadline for a sleeping, preparing or waking gateway. The earliest request wins
 even if the snapshot finishes later. A controller restart can rediscover it
 through the scheduled wake loop. A failed proxy-side wake write cannot roll back
 a committed Mattermost post. The webhook returns 503 on persistence failure.
+The proxy uses up to 64 concurrent writers with 256 outstanding hints. Hints
+above that limit are dropped and logged. Configure the signed webhook for
+independent retryable delivery of the wake event.
+
+A live owner automation ticket without a next run time prevents idle sleep.
+A controller unable to read the schedule ledger defers sleep as well.
 
 On lost preparation acknowledgement or failed freeze, the controller asks the
 supervisor to resume before advertising the gateway as awake. Failed compensation

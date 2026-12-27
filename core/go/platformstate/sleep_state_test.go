@@ -578,3 +578,25 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 		t.Fatalf("List after DeleteRow = %+v err=%v", all, err)
 	}
 }
+
+func TestPostgresSleepDefersForUntimedOwnerAutomation(t *testing.T) {
+	store, cleanup := openTestPool(t, "go_sleep_schedule")
+	defer cleanup()
+	ctx := t.Context()
+	ticket := GatewayTicket{TicketID: "job1", UID: "owner", GatewayID: "iso", ExpiresAt: 8000, Grant: map[string]any{"purpose": "owner-automation-schedule", "nextRunAtMs": 6000}}
+	if err := store.Access.PutScheduleTicket(ctx, ticket); err != nil {
+		t.Fatal(err)
+	}
+	ticket.TicketID = "job2"
+	ticket.ExpiresAt = 4000
+	delete(ticket.Grant, "nextRunAtMs")
+	if err := store.Access.PutScheduleTicket(ctx, ticket); err != nil {
+		t.Fatal(err)
+	}
+	for now, want := range map[int64]int64{3000: 3000, 5000: 6000} {
+		next, err := store.SleepState.NextScheduledWakeAt(ctx, "iso", "owner", now)
+		if err != nil || next == nil || *next != want {
+			t.Fatalf("at %d: next=%v err=%v", now, next, err)
+		}
+	}
+}

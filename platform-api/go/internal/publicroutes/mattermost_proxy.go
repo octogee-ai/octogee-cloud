@@ -517,6 +517,10 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 	if sleepStore == nil && deps.Store != nil {
 		sleepStore, _ = deps.Store.(MattermostSleepWakeStore)
 	}
+	// The signed webhook is independently retryable. Limit speculative proxy
+	// work, including time spent waiting for a connection to platform state.
+	wakeSlots := make(chan struct{}, 64)
+	wakeQueue := make(chan struct{}, 256)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqPath := r.URL.Path
@@ -624,25 +628,33 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 			deps.OnPostCreated(upResp.StatusCode, captured)
 		}
 		if wantsWake && upResp.StatusCode >= http.StatusOK && upResp.StatusCode < http.StatusMultipleChoices {
-			// Release the post response before waiting on platform state.
-			_ = http.NewResponseController(w).Flush()
-			// A post may land while the gateway is disconnecting. Persist a
-			// wake before dispatching the optional async hint. Never retry the
-			// already committed Mattermost mutation on a wake failure.
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-			defer cancel()
 			if overflow {
 				captured = nil
 			}
 			channelID, mmUserID := extractMattermostWakeHints(captured)
-			gwID := resolveMattermostGatewayForWake(ctx, sleepStore, deps.CredsCache, channelID, mmUserID, mmToken)
-			if gwID == "" {
+			select {
+			case wakeQueue <- struct{}{}:
+			default:
+				if deps.Logger != nil {
+					deps.Logger.Warn("[mm-proxy] speculative wake backlog full", servicelogger.Fields{"path": reqPath})
+				}
 				return
 			}
-			if err := sleepStore.RecordMattermostWake(ctx, gwID); err != nil && deps.Logger != nil {
-				deps.Logger.Warn("[mm-proxy] wake persistence failed", servicelogger.Fields{"gatewayId": gwID, "error": err.Error()})
-			}
-			wakeGatewayIfSleeping(ctx, deps.SleepWaker, sleepStore.GetGatewaySleepState, gwID, wakeReason, deps.Logger)
+			go func() {
+				defer func() { <-wakeQueue }()
+				wakeSlots <- struct{}{}
+				defer func() { <-wakeSlots }()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				gwID := resolveMattermostGatewayForWake(ctx, sleepStore, deps.CredsCache, channelID, mmUserID, mmToken)
+				if gwID == "" {
+					return
+				}
+				if err := sleepStore.RecordMattermostWake(ctx, gwID); err != nil && deps.Logger != nil {
+					deps.Logger.Warn("[mm-proxy] wake persistence failed", servicelogger.Fields{"gatewayId": gwID, "error": err.Error()})
+				}
+				wakeGatewayIfSleeping(ctx, deps.SleepWaker, sleepStore.GetGatewaySleepState, gwID, wakeReason, deps.Logger)
+			}()
 		}
 	})
 }

@@ -161,26 +161,7 @@ func (s *PlatformSleepReaperStore) ResolveNextScheduledWakeAt(ctx context.Contex
 	if s == nil || s.Store == nil || s.Store.Pool() == nil {
 		return nil, nil
 	}
-	schema := s.Store.Schema()
-	if schema == "" {
-		schema = platformstate.DefaultSchema
-	}
-	query := fmt.Sprintf(`
-		SELECT MIN((access_grant->>'nextRunAtMs')::bigint)
-		FROM %q.gateway_tickets
-		WHERE gateway_id = $1::text
-		  AND ($2::text = '' OR uid = $2::text)
-		  AND expires_at > $3::bigint
-		  AND access_grant->>'purpose' = 'owner-automation-schedule'
-		  AND (access_grant->>'nextRunAtMs') ~ '^[0-9]+$'
-		  AND (access_grant->>'nextRunAtMs')::bigint > 0`, schema)
-
-	var nextWake *int64
-	err := s.Store.Pool().QueryRow(ctx, query, gatewayID, ownerUID, nowMs).Scan(&nextWake)
-	if err != nil {
-		return nil, err
-	}
-	return nextWake, nil
+	return s.Store.SleepState.NextScheduledWakeAt(ctx, gatewayID, ownerUID, nowMs)
 }
 
 func (s *PlatformSleepReaperStore) GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error) {
@@ -477,6 +458,18 @@ func (r *SleepReaper) RunIdleSleepTick(ctx context.Context) (IdleSleepResult, er
 
 func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs int64) string {
 	gwID := cand.Root.GatewayID
+	ownerUID := ""
+	if cand.Root.OwnerUID != nil {
+		ownerUID = *cand.Root.OwnerUID
+	}
+	nextWakeAt, err := r.store.ResolveNextScheduledWakeAt(ctx, gwID, ownerUID, nowMs)
+	if err != nil {
+		r.warn("read schedule before sleep", gwID, err)
+		return "failed"
+	}
+	if nextWakeAt != nil && *nextWakeAt <= nowMs {
+		return "deferred"
+	}
 	epoch, err := r.store.BeginSleepPrep(ctx, gwID, r.ownerIdentity, nowMs, nowMs+r.prepLeaseMs)
 	if err != nil {
 		var fence *platformstate.FenceMismatchError
@@ -564,17 +557,7 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 		return "failed"
 	}
 
-	ownerUID := ""
-	if cand.Root.OwnerUID != nil {
-		ownerUID = *cand.Root.OwnerUID
-	}
 	commitNow := r.now().UnixMilli()
-	nextWakeAt, err := r.store.ResolveNextScheduledWakeAt(ctx, gwID, ownerUID, commitNow)
-	if err != nil {
-		r.warn("resolve schedule ledger next wake failed; defaulting to nil", gwID, err)
-		nextWakeAt = nil
-	}
-
 	snapHash := snapRef.PayloadHash
 	if snapHash == "" {
 		snapHash = payloadHash

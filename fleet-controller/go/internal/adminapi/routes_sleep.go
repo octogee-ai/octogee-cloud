@@ -701,26 +701,7 @@ func (s *PlatformSleepWakeStore) ResolveNextScheduledWakeAt(ctx context.Context,
 	if s == nil || s.Store == nil || s.Store.Pool() == nil {
 		return nil, nil
 	}
-	schema := s.Store.Schema()
-	if schema == "" {
-		schema = platformstate.DefaultSchema
-	}
-	query := fmt.Sprintf(`
-		SELECT MIN((access_grant->>'nextRunAtMs')::bigint)
-		FROM %q.gateway_tickets
-		WHERE gateway_id = $1::text
-		  AND ($2::text = '' OR uid = $2::text)
-		  AND expires_at > $3::bigint
-		  AND access_grant->>'purpose' = 'owner-automation-schedule'
-		  AND (access_grant->>'nextRunAtMs') ~ '^[0-9]+$'
-		  AND (access_grant->>'nextRunAtMs')::bigint > 0`, schema)
-
-	var nextWake *int64
-	err := s.Store.Pool().QueryRow(ctx, query, gatewayID, ownerUID, nowMs).Scan(&nextWake)
-	if err != nil {
-		return nil, err
-	}
-	return nextWake, nil
+	return s.Store.SleepState.NextScheduledWakeAt(ctx, gatewayID, ownerUID, nowMs)
 }
 
 func (s *PlatformSleepWakeStore) BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {
@@ -1049,6 +1030,13 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		}
 	}
 
+	nextWakeAt, err := o.store.ResolveNextScheduledWakeAt(ctx, gatewayID, ptrStringValue(pre.Root.OwnerUID), nowMs)
+	if err != nil {
+		return SleepResponse{}, http.StatusServiceUnavailable, err
+	}
+	if nextWakeAt != nil && *nextWakeAt <= nowMs {
+		return SleepResponse{}, http.StatusConflict, &SleepHTTPError{Status: http.StatusConflict, Code: "busy", Message: "owner automation due or missing next run time"}
+	}
 	epoch, err := o.store.BeginSleepPrep(ctx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.prepLeaseMs)
 	if err != nil {
 		var fence *platformstate.FenceMismatchError
@@ -1170,14 +1158,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		}
 	}
 
-	ownerUID := ptrStringValue(pre.Root.OwnerUID)
 	commitNow := o.now().UnixMilli()
-	nextWakeAt, err := o.store.ResolveNextScheduledWakeAt(ctx, gatewayID, ownerUID, commitNow)
-	if err != nil {
-		o.log(fmt.Sprintf("[sleep-admin] resolve schedule ledger next wake failed gateway=%s: %s", gatewayID, err.Error()))
-		nextWakeAt = nil
-	}
-
 	snapHash := snapRef.PayloadHash
 	if snapHash == "" {
 		snapHash = payloadHash

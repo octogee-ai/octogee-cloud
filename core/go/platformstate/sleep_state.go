@@ -1247,3 +1247,17 @@ func (r *SleepStateRepo) RequestMattermostWake(ctx context.Context, gatewayID st
 		gatewayID, nowMs)
 	return err
 }
+
+// NextScheduledWakeAt treats a live schedule without a known next run as
+// due now. Owner automation tickets can exist without a nextRunAtMs field.
+func (r *SleepStateRepo) NextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error) {
+	var next *int64
+	err := r.session.QueryRow(ctx, "sleepState.nextScheduledWakeAt", `
+		SELECT MIN(CASE WHEN access_grant->>'nextRunAtMs' ~ '^[1-9][0-9]{0,17}$'
+		             THEN (access_grant->>'nextRunAtMs')::bigint ELSE $3::bigint END)
+		  FROM $schema.gateway_tickets
+		 WHERE gateway_id=$1::text AND ($2::text='' OR uid=$2::text)
+		   AND expires_at > $3::bigint
+		   AND access_grant->>'purpose'='owner-automation-schedule'`, gatewayID, ownerUID, nowMs).Scan(&next)
+	return next, err
+}

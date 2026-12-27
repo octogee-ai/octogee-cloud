@@ -532,6 +532,13 @@ func TestIdleSleepUsesAuthoritativePGScheduleNotUntrustedContainerTimestamp(t *t
 		Now:        func() time.Time { return time.UnixMilli(now) },
 	})
 
+	due := now
+	store.authoritativeNextWake = &due
+	deferred, err := reaper.RunIdleSleepTick(t.Context())
+	if err != nil || deferred.Deferred != 1 || drv.freezeCalls != 0 {
+		t.Fatalf("froze a gateway with work due now: %+v, %v", deferred, err)
+	}
+	store.authoritativeNextWake = &authoritativePGWake
 	res, err := reaper.RunIdleSleepTick(context.Background())
 	if err != nil {
 		t.Fatal(err)
