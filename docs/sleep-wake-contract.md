@@ -1,7 +1,7 @@
 # Sleep & Wake Wire Contract (Wave 1 Frozen)
 
 **Status:** Frozen for Wave 1 parallel implementation (`WS-1A` through `WS-1F`) and Wave 2 drivers (`WS-2A` through `WS-2D`)  
-**Schema Source of Truth:** Migration #39 (`gateway-sleep-state`) in [`core/go/platformstate/migrations.go`](../core/go/platformstate/migrations.go) and [`core/go/platformstate/sleep_state.go`](../core/go/platformstate/sleep_state.go)
+**Schema Source of Truth:** Migrations #43 (replay boundary) and #39 (`gateway-sleep-state`) in [`core/go/platformstate/migrations.go`](../core/go/platformstate/migrations.go) and [`core/go/platformstate/sleep_state.go`](../core/go/platformstate/sleep_state.go)
 
 This document pins the exact HTTP paths, authentication boundaries, SSE wire format, JSON payloads, Go driver interfaces, and OpenClaw RPCs shared across `fleet-controller`, `gateway-router`, `mattermost-callback-router`, `platform-api`, `llm-broker`, `gateway-supervisor`, `gateway-edge`, and OpenClaw.
 
@@ -31,6 +31,35 @@ awake ──(BeginSleepPrep, epoch++)──► sleeping_prep ──(CommitSleepi
 6. **Leader transition recovery:** `ListExpiredTransitions` reaps `sleeping_prep` and `waking` rows whose `transition_deadline_at <= nowMs` on leader startup and periodic tick.
 
 ---
+
+### Mattermost delivery during sleep
+
+Before disconnecting, the controller records the start of preparation in
+`replay_from_ms`. Restore and recovery use that same lower bound through retries,
+release changes and leadership changes. Legacy snapshots replay conservatively from gateway
+creation because the previous controller clock could have been fast. A successful wake or aborted preparation clears it.
+
+Successful Mattermost mutations and signed webhook events advance the due wake
+deadline for a sleeping, preparing or waking gateway. The earliest request wins
+even if the snapshot finishes later. A controller restart can rediscover it
+through the scheduled wake loop. A failed proxy-side wake write cannot roll back
+a committed Mattermost post. The webhook returns 503 on persistence failure.
+The proxy uses up to 64 concurrent writers with 256 outstanding hints. Hints
+above that limit are dropped and logged. Configure the signed webhook for
+independent retryable delivery of the wake event. On every retry, the sender
+must refresh the signed delivery timestamp and signature while preserving
+the event and its original `occurredAtMs`. If both database writes fail,
+another replica cannot distinguish a reused signature from a slow sender.
+
+A live owner automation ticket without a next run time prevents idle sleep.
+A controller unable to read the schedule ledger defers sleep as well.
+
+On lost preparation acknowledgement or failed freeze, the controller asks the
+supervisor to resume before advertising the gateway as awake. Failed compensation
+leaves the transition for leader recovery. The sampled wake time caps cron
+catch-up only. Mattermost reconnects and authenticates before fetching
+history from the replay start with no upper cutoff. This includes posts
+accepted between the cron timestamp and socket readiness.
 
 ## 2. `fleet-controller` Sleep Control API (`/internal/sleep/*`)
 
@@ -110,6 +139,7 @@ Idempotent, single-flighted wake request on the leader `fleet-controller`.
 ```
 
 - `reason` (required): `"http" | "ws" | "mattermost_post" | "mattermost_callback" | "schedule" | "migration" | "admin"`
+- Async Mattermost wakes can carry `occurredAtMs`. The API uses signed event age and a sampled PostgreSQL clock. A second sample narrows the uncertainty of a slow query. If the event could be inside the replay window, prefer waking. PostgreSQL pins the signed event fingerprint and earliest observed time before channel lookup. Successful resolution attaches the gateway for deletion on retirement. A lookup failure returns 503. A confirmed unknown channel returns 202 without a wake. A proxy response with matching post metadata uses the mutation time for the same fingerprint. When the proxy arrives first, the response header time is the safe upper bound. If preparation overlaps that request, an extra wake is preferable to losing the post. When the schedule write fails after recording a receipt, the API still attempts a cycle-checked immediate wake and returns 503. If recording the receipt failed, the API retries just the receipt with an independent one-second deadline. A bounded cache keeps up to 1,024 pending or failed timestamps on that replica. When storage is unavailable and a retry cannot use that cache, a reused signature can cause an extra wake. The API collects expired fingerprints on later deliveries after the ten-minute signature window. The controller ignores events before the active replay window. A gateway already sleeping during upgrade replays from creation or an earlier recorded transition, so the first recovery may include older events. During rolling upgrades the durable deadline still works if a previous controller rejects the new field.
 - `timeoutMs` (optional): positive integer, default `15000`, server ceiling `30000`.
 - `async` (optional): boolean, default `false`. When `true` (used by `octogee-api` post-2xx speculative wake), starts the wake asynchronously and returns `202 Accepted` without blocking for readiness.
 

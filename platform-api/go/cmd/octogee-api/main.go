@@ -401,16 +401,17 @@ func main() {
 	}
 	sleepWaker := sleepwake.NewClientFromEnv(os.Getenv, logger)
 	mmProxyDeps := publicroutes.MattermostProxyDeps{
-		ActivityScope:  runtimeDeps.ActivityScope,
-		Store:          mmProxyAdapter,
-		SleepWakeStore: mmProxyAdapter,
-		SleepWaker:     sleepWaker,
-		VerifyToken:    userVerifier,
-		APIPublicURL:   apiPublicURL,
-		MMInternalURL:  mmURL,
-		CredsCache:     mmCredsCache,
-		MintLimiter:    middleware.NewRateLimiter(120, time.Minute, nil, logger),
-		Logger:         logger,
+		WakeObservations: &publicroutes.MattermostWakeObservations{},
+		ActivityScope:    runtimeDeps.ActivityScope,
+		Store:            mmProxyAdapter,
+		SleepWakeStore:   mmProxyAdapter,
+		SleepWaker:       sleepWaker,
+		VerifyToken:      userVerifier,
+		APIPublicURL:     apiPublicURL,
+		MMInternalURL:    mmURL,
+		CredsCache:       mmCredsCache,
+		MintLimiter:      middleware.NewRateLimiter(120, time.Minute, nil, logger),
+		Logger:           logger,
 	}
 	mmProxyDeps.OnPostCreated = events.postObserver(os.Getenv("PRODUCT_EVENTS_INCLUDE_CHAT_POSTS"))
 	profileAppearanceSource := publicroutes.PlatformStateUserProfileAppearance(userGWAdapter, blobs)
@@ -766,10 +767,11 @@ func main() {
 		Logger:     logger,
 	}))
 	sleepRoutesMux.Handle("/mattermost-webhook", publicroutes.NewSleepMattermostWebhookHandler(publicroutes.SleepMattermostWebhookDeps{
-		Store:      mmProxyAdapter,
-		SleepWaker: sleepWaker,
-		Secret:     os.Getenv(publicroutes.SleepWakeWebhookSecretEnv),
-		Logger:     logger,
+		WakeObservations: mmProxyDeps.WakeObservations,
+		Store:            mmProxyAdapter,
+		SleepWaker:       sleepWaker,
+		Secret:           os.Getenv(publicroutes.SleepWakeWebhookSecretEnv),
+		Logger:           logger,
 	}))
 	routesMux.Handle("/internal/sleep/", stripMount("/internal/sleep", sleepRoutesMux))
 
@@ -989,6 +991,81 @@ func (a *mmProxyStoreAdapter) FindWorkspaceChannelByMattermostID(ctx context.Con
 
 func (a *mmProxyStoreAdapter) FindUserByMattermostUserID(ctx context.Context, mmUserID string) (*platformstate.PlatformUserRecord, error) {
 	return a.store.Users.FindByMattermostUserID(ctx, mmUserID)
+}
+
+func (a *mmProxyStoreAdapter) RecordMattermostWake(ctx context.Context, gatewayID string, observedAt time.Time) (int64, error) {
+	return a.recordWake(ctx, gatewayID, observedAt, nil)
+}
+
+func (a *mmProxyStoreAdapter) RecordMattermostWebhook(ctx context.Context, gatewayID string, observedAt time.Time, key [32]byte) (int64, error) {
+	return a.recordWake(ctx, gatewayID, observedAt, &key)
+}
+
+func (a *mmProxyStoreAdapter) recordWake(ctx context.Context, gatewayID string, observedAt time.Time, key *[32]byte) (int64, error) {
+	at, err := a.observeWake(ctx, gatewayID, observedAt, key)
+	if err != nil {
+		return 0, err
+	}
+	err = a.store.SleepState.RequestMattermostWake(ctx, gatewayID, at)
+	// Only a pinned webhook receipt can supply a durable timestamp
+	// for an immediate wake when the schedule update fails.
+	if err != nil && key == nil {
+		return 0, err
+	}
+	return at, err
+}
+
+func (a *mmProxyStoreAdapter) PreserveMattermostReceipt(ctx context.Context, gatewayID string, observedAt time.Time, key [32]byte) error {
+	_, err := a.observeWake(ctx, gatewayID, observedAt, &key)
+	return err
+}
+
+func (a *mmProxyStoreAdapter) observeWake(ctx context.Context, gatewayID string, observedAt time.Time, key *[32]byte) (int64, error) {
+	// Preserve queue and connection wait time without comparing wall clocks
+	// from the API and controller. The replay boundary uses PostgreSQL time.
+	conn, err := a.store.Pool().Acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	at, err := wakeTime(observedAt, time.Now, func() (int64, error) {
+		var now int64
+		err := conn.QueryRow(ctx, `SELECT floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint`).Scan(&now)
+		return now, err
+	})
+	conn.Release()
+	if err != nil {
+		return 0, err
+	}
+	if key != nil {
+		at, err = a.store.SleepState.RememberWebhookTime(ctx, gatewayID, *key, at)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return at, nil
+}
+
+// The database clock sample falls between sending the query and receiving
+// the result. Use the latest possible event time to avoid dropping a real
+// wake. Resample a slow round trip and intersect the two upper bounds so a
+// pause before the first query cannot push an old post into a later cycle.
+func wakeTime(observed time.Time, now func() time.Time, sample func() (int64, error)) (int64, error) {
+	var latest int64
+	for attempt := 0; attempt < 2; attempt++ {
+		start := now()
+		db, err := sample()
+		if err != nil {
+			return 0, err
+		}
+		upper := max(int64(1), db-max(int64(0), start.Sub(observed).Milliseconds()))
+		if attempt == 0 || upper < latest {
+			latest = upper
+		}
+		if now().Sub(start) < time.Millisecond {
+			break
+		}
+	}
+	return latest, nil
 }
 
 func (a *mmProxyStoreAdapter) GetGatewaySleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
