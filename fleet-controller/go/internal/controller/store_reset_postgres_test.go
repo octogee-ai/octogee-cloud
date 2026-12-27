@@ -162,6 +162,14 @@ func testDisposableReset(t *testing.T, host string, interrupted bool) {
 		reset(refusal)
 		c = connect(config)
 		checkRoles(len(roles)-1, 0)
+		for i, session := range sessions {
+			execSQL(session, fmt.Sprintf("SELECT * FROM reset_slot_%d.t_1", i))
+		}
+		var remaining int
+		must(c.QueryRow(ctx, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'reset_slot_%'").Scan(&remaining))
+		if remaining != slots-1 {
+			t.Fatalf("refusal left %d of %d schemas", remaining, slots-1)
+		}
 	}
 	execSQL(c, "REVOKE CONNECT ON DATABASE "+db+" FROM reset_foreign; DROP ROLE reset_foreign")
 	must(c.Close(ctx))

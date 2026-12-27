@@ -273,6 +273,16 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 	if err := <-done; !errors.Is(err, lost) {
 		t.Fatalf("queued refresh: %v", err)
 	}
+	assertRetired := func() {
+		t.Helper()
+		var intact bool
+		check(db.QueryRow(ctx, `SELECT NOT l.rolcanlogin AND n.nspowner=o.oid
+ FROM pg_roles l, pg_roles o, pg_namespace n WHERE l.rolname=$1 AND o.rolname=$2 AND n.oid=$3`, target.login(), target.binding().Owner, oid).Scan(&intact))
+		if !intact || grant() != original {
+			t.Fatal("retired login re-enabled or schema ownership changed")
+		}
+	}
+	assertRetired()
 	// Losing the claim at commit must roll back the login change too.
 	checks = 0
 	err = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
@@ -287,6 +297,7 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 	if !errors.Is(err, lost) {
 		t.Fatalf("stale commit: %v", err)
 	}
+	assertRetired()
 	retire := func(slot gatewayStore) {
 		t.Helper()
 		check(pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return slot.revoke(ctx, tx, current) }))
@@ -296,10 +307,5 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 	if grantees() != before {
 		t.Fatal("retirement changed gateway role grantees or grant options")
 	}
-	var intact bool
-	check(db.QueryRow(ctx, `SELECT NOT l.rolcanlogin AND n.nspowner=o.oid
- FROM pg_roles l, pg_roles o, pg_namespace n WHERE l.rolname=$1 AND o.rolname=$2 AND n.oid=$3`, target.login(), target.binding().Owner, oid).Scan(&intact))
-	if !intact || grant() != original {
-		t.Fatal("retired login re-enabled or schema ownership changed")
-	}
+	assertRetired()
 }
