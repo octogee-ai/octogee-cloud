@@ -195,6 +195,7 @@ func TestPrepareSleepRejectsBusyAndExternalChannelsUnlessForced(t *testing.T) {
 	priv, pubPEM := makeFleetKeyPair(t)
 	dir := t.TempDir()
 
+	healthChecks := 0
 	edgeSummary := map[string]any{
 		"activeWebSockets":        2,
 		"activeControlUISessions": 1,
@@ -268,9 +269,12 @@ func TestPrepareSleepRejectsBusyAndExternalChannelsUnlessForced(t *testing.T) {
 		LookupEnv:          lookup,
 		Runtime:            rt,
 		Lifecycle:          lifecycle,
-		ProbeHealthz:       func(context.Context) bool { return true },
 		SleepLifecycle: &SleepLifecycleOptions{
 			HTTPClient: edgeClient,
+		},
+		ProbeHealthz: func(context.Context) bool {
+			healthChecks++
+			return true
 		},
 	})
 
@@ -418,6 +422,10 @@ func TestPrepareSleepRejectsBusyAndExternalChannelsUnlessForced(t *testing.T) {
 	handler.ServeHTTP(duplicate, signedLifecycleRequest(t, priv, PostWakePath, PostWakeJobID(42, "gw-starter-1"), PostWakeRequest{Epoch: 42, GatewayID: "gw-starter-1", SleptAtMs: 1798216000000}))
 	if duplicate.Code != http.StatusOK || len(rpc.cronCalls) != 1 || len(rpc.mmResumeParams) != 1 {
 		t.Fatalf("duplicate wake repeated scheduled work: %d %v", duplicate.Code, rpc.callOrder)
+	}
+
+	if healthChecks != 2 {
+		t.Fatalf("expected a fresh readiness check for both wake requests, got %d", healthChecks)
 	}
 
 	// 5. Force can bypass an idle socket and external channels.
