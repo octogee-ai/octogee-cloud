@@ -1,7 +1,9 @@
 package controller
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,6 +16,17 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// libpq treats commas as host separators even inside socket paths.
+func privateResetHost(host string) bool {
+	return host == "127.0.0.1" || filepath.IsAbs(host) && !strings.Contains(host, ",") && filepath.Base(host) == "socket" && strings.HasPrefix(filepath.Base(filepath.Dir(host)), "oc-pg-")
+}
+
+func TestResetHost(t *testing.T) {
+	if !privateResetHost("/tmp/oc-pg-test/socket") || privateResetHost("/tmp/a,/tmp/oc-pg-test/socket") || privateResetHost("localhost,/tmp/oc-pg-test/socket") {
+		t.Fatal("expected a single private socket")
+	}
+}
+
 // TestPostgresDisposableReset runs only in the reset database created by CI.
 // Never derive a reset target from the connection string for ordinary tests.
 func TestPostgresDisposableReset(t *testing.T) {
@@ -21,7 +34,7 @@ func TestPostgresDisposableReset(t *testing.T) {
 	if host == "" {
 		t.Skip("requires a private PostgreSQL reset fixture")
 	}
-	if host != "127.0.0.1" && (!filepath.IsAbs(host) || filepath.Base(host) != "socket" || !strings.HasPrefix(filepath.Base(filepath.Dir(host)), "oc-pg-")) {
+	if !privateResetHost(host) {
 		t.Fatal("expected a private test cluster")
 	}
 	for _, interrupted := range []bool{false, true} {
@@ -83,13 +96,16 @@ func testDisposableReset(t *testing.T, host string, interrupted bool) {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, "psql", "-XqAtw", "-p", port, "-v", "ON_ERROR_STOP=1", "-h", host, "-U", admin, "-d", db, "-f", "../../../../core/src/agent-store-reset.sql")
 		cmd.Env = []string{"PGPASSWORD=" + password, "PGSSLMODE=disable", "LC_ALL=C"}
-		out, err := cmd.CombinedOutput()
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
 		if want != "" {
-			if err == nil || !strings.Contains(string(out), want) {
-				t.Fatalf("expected refusal %q, got %v: %s", want, err, out)
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 3 || !strings.Contains(stderr.String(), want) {
+				t.Fatalf("expected psql refusal %q, got %v: %s", want, err, stderr.String())
 			}
-		} else if err != nil || !strings.HasSuffix(strings.TrimSpace(string(out)), "OCTOGEE_AGENT_STORE_RESET="+db) {
-			t.Fatalf("reset: %v: %s", err, out)
+		} else if err != nil || strings.TrimSpace(string(out)) != "OCTOGEE_AGENT_STORE_RESET="+db {
+			t.Fatalf("reset: %v: stdout %q stderr %s", err, out, stderr.String())
 		}
 	}
 	c := connect(config)
