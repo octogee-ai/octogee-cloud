@@ -66,28 +66,47 @@ func TestRsyncStagingScope(t *testing.T) {
 	}
 }
 
-func TestNativeRsyncSigned(t *testing.T) {
+func requireLinuxRsync(t *testing.T) {
+	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("requires Linux rsync 3 and openssl")
 	}
 	if _, err := os.Stat(rsyncBin); err != nil {
 		t.Skip("requires rsync")
 	}
+}
+
+type signedTransfer struct {
+	from, to *MigrationHTTPState
+	src, dst string
+	call     func(*MigrationHTTPState, string, map[string]any, int) map[string]any
+}
+
+// override may replace a broker answer; an empty body keeps the usual one.
+func newSignedTransfer(t *testing.T, override func(path string) (int, string)) signedTransfer {
+	t.Helper()
+	answers := map[string]string{
+		"/internal/fleet/user-snapshot":      `{"user":{"uid":"u","slug":"alice","gatewayId":"src","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"test"}}`,
+		"/internal/fleet/uid-for-slug":       `{"uid":"u"}`,
+		"/internal/fleet/assignment-roster":  `{"assignments":[{"uid":"u","epoch":1,"state":"quiescing"}]}`,
+		"/internal/fleet/agent-anchors/read": `{"anchors":[{"agentId":"octogee-alice-coach","storeId":"11111111-aaaa-bbbb-cccc-dddddddddddd","schema":"test"}]}`,
+	}
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/internal/fleet/user-snapshot":
-			fmt.Fprint(w, `{"user":{"uid":"u","slug":"alice","gatewayId":"src","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"test"}}`)
-		case "/internal/fleet/uid-for-slug":
-			fmt.Fprint(w, `{"uid":"u"}`)
-		case "/internal/fleet/assignment-roster":
-			fmt.Fprint(w, `{"assignments":[{"uid":"u","epoch":1,"state":"quiescing"}]}`)
-		case "/internal/fleet/agent-anchors/read":
-			fmt.Fprint(w, `{"anchors":[{"agentId":"octogee-alice-coach","storeId":"11111111-aaaa-bbbb-cccc-dddddddddddd","schema":"test"}]}`)
-		default:
-			http.NotFound(w, r)
+		if override != nil {
+			if status, body := override(r.URL.Path); body != "" {
+				w.WriteHeader(status)
+				fmt.Fprint(w, body)
+				return
+			}
 		}
+		body, ok := answers[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, body)
 	}))
-	defer broker.Close()
+	t.Cleanup(broker.Close)
 	fixture := filepath.Join(t.TempDir(), "fixture")
 	if err := os.WriteFile(fixture, []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
@@ -112,20 +131,29 @@ func TestNativeRsyncSigned(t *testing.T) {
 		return ""
 	}
 	pub, key := testEd25519Pair(t)
-	src, dst := t.TempDir(), t.TempDir()
-	source := &LifecycleService{Broker: NewProvisionerBroker("src", "r", env, broker.Client())}
-	state := func(id, dir string, life *LifecycleService) *MigrationHTTPState {
-		return &MigrationHTTPState{GatewayID: id, OpenClawDir: dir, PublicKey: pub, LookupEnv: env, Runtime: NewRuntimeTracker(), Lifecycle: life, ReadImportPermit: func(context.Context, string) (string, error) { return "permitted", nil }}
-	}
-	from, to := state("src", src, source), state("dst", dst, &LifecycleService{})
-	defer to.closeAllReceiving()
-	call := signedTransferCall(t, key)
-	for _, rel := range []string{"customers/alice/data", "customers/alice/workspace/.mounted", "customers/alice/.system/.mounted", "agents/octogee-alice-coach/openclaw-agent.sqlite", "customer-keys/alice/fixture", "customers/bob/other"} {
-		p := filepath.Join(src, rel)
-		if err = os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+	state := func(id string, life *LifecycleService) *MigrationHTTPState {
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err = os.WriteFile(p, []byte("fixture"), 0600); err != nil {
+		return &MigrationHTTPState{GatewayID: id, OpenClawDir: dir, PublicKey: pub, LookupEnv: env, Runtime: NewRuntimeTracker(), Lifecycle: life, ReadImportPermit: func(context.Context, string) (string, error) { return "permitted", nil }}
+	}
+	from := state("src", &LifecycleService{Broker: NewProvisionerBroker("src", "r", env, broker.Client())})
+	to := state("dst", &LifecycleService{})
+	t.Cleanup(to.closeAllReceiving)
+	return signedTransfer{from, to, from.OpenClawDir, to.OpenClawDir, signedTransferCall(t, key)}
+}
+
+func TestNativeRsyncSigned(t *testing.T) {
+	requireLinuxRsync(t)
+	f := newSignedTransfer(t, nil)
+	from, to, src, dst, call := f.from, f.to, f.src, f.dst, f.call
+	for _, rel := range []string{"customers/alice/data", "customers/alice/workspace/.mounted", "customers/alice/.system/.mounted", "agents/octogee-alice-coach/openclaw-agent.sqlite", "customer-keys/alice/fixture", "customers/bob/other"} {
+		p := filepath.Join(src, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("fixture"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -180,7 +208,7 @@ func TestNativeRsyncSigned(t *testing.T) {
 		}
 	}
 	for _, rel := range []string{"agents", "customers/bob", "customers/alice/.system/.mounted"} {
-		if _, err = os.Lstat(filepath.Join(dst, rel)); !os.IsNotExist(err) {
+		if _, err := os.Lstat(filepath.Join(dst, rel)); !os.IsNotExist(err) {
 			t.Fatalf("published %s during pre-copy", rel)
 		}
 	}
