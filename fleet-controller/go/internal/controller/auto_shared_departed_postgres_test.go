@@ -27,6 +27,7 @@ type sharedPairFake struct {
 	unmounted                            [][]string
 	editExport                           func(snapshot map[string]any)
 
+	runningSessions  int
 	loseUnmountReply bool
 	onUnmount        func()
 }
@@ -51,7 +52,7 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 		status := http.StatusOK
 		switch action {
 		case "quiesce":
-			out["drained"], out["runningCount"] = true, 0
+			out["drained"], out["runningCount"] = p.runningSessions == 0, p.runningSessions
 		case "scheduler":
 			agents := p.target
 			if onSource {
@@ -951,5 +952,78 @@ func TestProjectCoachIDs(t *testing.T) {
 		if got := isProjectCoach("resil", id); got != want {
 			t.Errorf("isProjectCoach(%q)=%v; want %v", id, got, want)
 		}
+	}
+}
+
+func (p *sharedPairFake) attachPending(t *testing.T, f *autoSharedFixture) {
+	t.Helper()
+	p.attach(t, f)
+	f.d.namespace = "ns"
+	f.d.env["POD_NAME"], f.d.env["POD_UID"] = "fleet", "live"
+	next := f.d.surge.Transport
+	f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
+		i := 0
+		id, customers := f.from, []string{f.slug}
+		if req.URL.Hostname() == f.pods[1].PodIP {
+			i, id, customers = 1, f.to, []string{}
+		}
+		var out map[string]any
+		switch req.URL.Path {
+		case "/health":
+			out = map[string]any{"podUid": f.pods[i].UID, "status": "ready"}
+		case "/surge-ready":
+			out = map[string]any{"handoffReleased": true, "openclawUp": true}
+		case "/fleet-state/" + id:
+			if len(p.source) == 0 {
+				return next.RoundTrip(req)
+			}
+			out = map[string]any{"status": "ready", "gatewayId": id, "podUid": f.pods[i].UID, "version": f.tags[i], "startedAt": 1, "customers": customers, "migratingIn": []string{}}
+		case "/durable-rebuild-preflight/" + id:
+			if i == 0 {
+				out = map[string]any{"durableExclusionReceipts": true, "sourcePodUid": f.pods[i].UID, "sourceOpenClawSourceSha": f.shas[i]}
+			} else {
+				out = map[string]any{"eligible": true, "targetPodUid": f.pods[i].UID, "targetOpenClawSourceSha": f.shas[i], "configRevision": f.rev, "skippedSettings": []any{}}
+			}
+		default:
+			return next.RoundTrip(req)
+		}
+		w := httptest.NewRecorder()
+		err := json.NewEncoder(w).Encode(out)
+		return w.Result(), err
+	})
+}
+
+func TestPostgresSharedRebuildStartsOnClaim(t *testing.T) {
+	for _, scenario := range []string{"idle", "busy", "lost unmount reply"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newAutoSharedFixture(t, "pending")
+			p := &sharedPairFake{source: []string{f.agent}, jobs: []any{}, scratch: []any{}}
+			p.attachPending(t, f)
+			run := func() error { return f.d.operationTick(t.Context()) }
+			switch scenario {
+			case "busy":
+				p.runningSessions = 1
+				err := run()
+				op := f.mustOp(t)
+				if !errors.Is(err, errRebuildDrain) || op.Status != "running" || op.SourceRuntimeRecovery != nil ||
+					len(p.unmounted) != 0 || f.mustUser(t).Gateway.GatewayID != f.from {
+					t.Fatalf("busy user must remain on source for retry: phase=%v err=%v", op.Output["phase"], err)
+				}
+				p.runningSessions = 0
+			case "lost unmount reply":
+				p.loseUnmountReply = true
+				err := run()
+				op := f.mustOp(t)
+				if err == nil || len(p.unmounted) != 1 || op.CutoverCommittedAt != nil || op.SourceRuntimeRecovery["sharedSourceRollback"] != nil || number(op.Output["failures"]) != 1 {
+					t.Fatalf("lost reply did not stay with the claimed rebuild: phase=%v err=%v", op.Output["phase"], err)
+				}
+			}
+			if err := run(); err != nil {
+				t.Fatal(err)
+			}
+			if op := f.mustOp(t); op.Status != "succeeded" || f.mustUser(t).Gateway.GatewayID != f.to || !slices.Equal(p.target, []string{f.agent}) {
+				t.Fatalf("worker left move %s in phase %v", op.Status, op.Output["phase"])
+			}
+		})
 	}
 }
