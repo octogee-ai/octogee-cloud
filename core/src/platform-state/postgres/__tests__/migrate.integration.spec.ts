@@ -249,7 +249,7 @@ describe.skipIf(!dsn)("migratePlatformState", () => {
   it("keeps replay boundaries scoped to a single legacy sleep cycle", async () => {
     const { pool, schema } = isolated();
     const table = pg.escapeIdentifier(schema);
-    await migratePlatformState(pool, { schema, through: 40 });
+    await migratePlatformState(pool, { schema, through: 41 });
     await pool.query(`
       INSERT INTO ${table}.gateways
         (gateway_id, created_at, created_by, updated_at, updated_by, latest_release, desired_release,
@@ -262,13 +262,14 @@ describe.skipIf(!dsn)("migratePlatformState", () => {
     const boundary = async () => (await pool.query(
       `SELECT replay_from_ms FROM ${table}.gateway_sleep_state WHERE gateway_id = 'iso'`,
     )).rows[0].replay_from_ms;
-    expect(Number(await boundary())).toBe(10);
-    // Controllers from before migration 41 update state without writing replay_from_ms.
-    for (const [state, at, expected] of [
-      ["awake", 20, null],
-      ["sleeping_prep", 30, 30],
-      ["sleeping", 40, 30],
-      ["waking", 50, 30],
+    expect(Number(await boundary())).toBe(1);
+    let prepared: number | null = null;
+    // Controllers from before migration 42 update state without writing replay_from_ms.
+    for (const [state, at] of [
+      ["awake", 20],
+      ["sleeping_prep", 30],
+      ["sleeping", 40],
+      ["waking", 50],
     ] as const) {
       await pool.query(
         `UPDATE ${table}.gateway_sleep_state SET sleep_state = $1, last_state_change_at = $2,
@@ -277,13 +278,15 @@ describe.skipIf(!dsn)("migratePlatformState", () => {
         [state, at],
       );
       if (state === "sleeping_prep") {
+        prepared = Number(await boundary());
+        expect(prepared).toBeGreaterThan(at);
         await pool.query(`UPDATE ${table}.gateway_sleep_state SET next_scheduled_wake_at = 35 WHERE gateway_id = 'iso'`);
       } else if (state === "sleeping") {
         const row = await pool.query(`SELECT next_scheduled_wake_at FROM ${table}.gateway_sleep_state WHERE gateway_id = 'iso'`);
         expect(Number(row.rows[0].next_scheduled_wake_at)).toBe(35);
       }
       const value = await boundary();
-      expect(value === null ? null : Number(value)).toBe(expected);
+      expect(value === null ? null : Number(value)).toBe(prepared);
     }
   });
 

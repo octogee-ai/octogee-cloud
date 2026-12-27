@@ -486,6 +486,7 @@ func TestPlatformErasureCoversAllMigratedTablesAndRestrictGrants(t *testing.T) {
 		"gateways":                     true, // checked empty WHERE owner_uid = @uid in EraseUserPlatformData
 		"gateway_releases":             true, // ON DELETE CASCADE from gateways
 		"gateway_turn_capability_keys": true, // ON DELETE CASCADE from gateways
+		"gateway_wake_receipts":        true, // ON DELETE CASCADE from gateways
 		"gateway_sleep_state":          true, // retired with gateways (ON DELETE RESTRICT after snapshot cleanup)
 		"gateway_vm_runtime":           true, // retired with gateways
 		"fleet_registry":               true, // retired with gateways

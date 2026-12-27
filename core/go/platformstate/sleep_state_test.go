@@ -610,7 +610,7 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if err := store.SleepState.CommitSleeping(ctx, "gw-sleep-1", epoch4, "ps-final", "sha256:rel2", 2, nil, nil, 7100); err != nil {
 		t.Fatalf("CommitSleeping 4: %v", err)
 	}
-	// A controller predating migration 41 completes this cycle, then freezes
+	// A controller predating migration 42 completes this cycle, then freezes
 	// again. Neither old statement knows about the replay boundary.
 	for _, update := range []string{
 		"sleep_state='awake', last_state_change_at=7200",
@@ -662,6 +662,13 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if err := store.SleepState.DeleteRow(ctx, "gw-sleep-1"); err != nil {
 		t.Fatalf("idempotent DeleteRow: %v", err)
 	}
+	if _, err := store.Pool().Exec(ctx, Qualify("DELETE FROM $schema.gateways WHERE gateway_id=$1", store.Schema()), "gw-sleep-1"); err != nil {
+		t.Fatal(err)
+	}
+	var retained bool
+	if err := store.Pool().QueryRow(ctx, Qualify("SELECT EXISTS(SELECT 1 FROM $schema.gateway_wake_receipts WHERE gateway_id=$1)", store.Schema()), "gw-sleep-1").Scan(&retained); err != nil || retained {
+		t.Fatal("wake receipts survived erasure", retained, err)
+	}
 	all, err := store.SleepState.List(ctx)
 	if err != nil || len(all) != 0 {
 		t.Fatalf("List after DeleteRow = %+v err=%v", all, err)
@@ -707,7 +714,7 @@ func TestPostgresSleepUpgradeAfterCommitAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	// Exercise the actual upgrade SQL against a v40 snapshot and a later wake retry.
+	// Exercise the actual upgrade SQL against a v41 snapshot and a later wake retry.
 	_, err = tx.Exec(ctx, Qualify(`SET LOCAL search_path TO $schema;
  DROP TABLE gateway_wake_receipts;
  DROP TRIGGER gateway_replay_cycle ON gateway_sleep_state;
@@ -716,7 +723,7 @@ func TestPostgresSleepUpgradeAfterCommitAndRetry(t *testing.T) {
  INSERT INTO gateways(gateway_id,created_at,created_by,updated_at,updated_by,latest_release,desired_release,desired_status,config_schema_version,gateway_class,image_profile)
  SELECT id,1000,'test',1000,'test',1,1,'running',1,'isolated','isolated' FROM (VALUES ('snapshot'),('retry')) AS ids(id);
  INSERT INTO gateway_sleep_state(gateway_id,sleep_state,last_activity_at,last_state_change_at,last_woke_at)
- VALUES ('snapshot','sleeping',1500,3100,NULL),('retry','waking',4500,4200,2000);`, store.Schema())+Migrations[40].SQL)
+ VALUES ('snapshot','sleeping',1500,3100,NULL),('retry','waking',4500,4200,2000);`, store.Schema())+Migrations[41].SQL)
 	if err != nil {
 		t.Fatal(err)
 	}
