@@ -167,8 +167,10 @@ func (o *Owner) recover(ctx context.Context) error {
 		if err != nil || o.state.elapsed > elapsed || !matchesClock(o.state.offset, offset) {
 			return ErrClockOffset
 		}
-		if len(o.head.Pending) > 0 && (o.head.Offset == 0 || o.validatePending(o.head.Pending, elapsed) != nil) {
-			return errStorage
+		if len(o.head.Pending) > 0 {
+			if _, err := o.validatePending(o.head.Pending, elapsed); err != nil || o.head.Offset == 0 {
+				return errStorage
+			}
 		}
 	}
 	suffix, err := io.ReadAll(io.LimitReader(reader, maxRecordBytes+1))

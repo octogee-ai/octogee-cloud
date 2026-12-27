@@ -35,7 +35,8 @@ func stageEndpoint(a Confirmation) ownerKey {
 
 // CaptureForStage takes the actual observation time before waiting for the
 // ordered writer. Only the ordinal is assigned later. The returned closure
-// is single-use and cannot change the activity, owner or clock reading.
+// issues one stamp. After ErrFull, retry the same ordinal once capacity
+// returns. Retrying never changes the activity, owner or clock reading.
 // Callers must queue observations in capture order and reject a competing
 // StageDispatch in its accept callback if a stop arrived during admission.
 // The runtime does this under its clock lock. Out-of-order evidence needs
@@ -53,8 +54,16 @@ func (o *Owner) CaptureForStage(a Confirmation) (func(int64) (Confirmation, erro
 		if used.Swap(true) {
 			return Confirmation{}, errInvalid
 		}
+		if a.Sequence != 0 && seq != a.Sequence {
+			used.Store(false)
+			return Confirmation{}, errInvalid
+		}
 		a.Sequence = seq
-		return o.witnessAt(a, true, elapsed, offset)
+		stamp, err := o.witnessAt(a, true, elapsed, offset)
+		if err == ErrFull {
+			used.Store(false)
+		}
+		return stamp, err
 	}, nil
 }
 
@@ -143,6 +152,18 @@ func (o *Owner) StageStops(session, workload Confirmation) error {
 	return o.stage(false, session, workload)
 }
 
+// A fence discovered while confirming an earlier stop can make a
+// retained opening impossible to confirm. Do not dispatch work behind
+// it. Earlier evidence, observed cleanup and recovery must still work.
+func (o *Owner) fencedOpening() bool {
+	for _, pending := range o.head.Pending {
+		if isOpening(pending.Kind) && o.state.placements[identity(pending.PlacementID)].fenced {
+			return true
+		}
+	}
+	return false
+}
+
 func (o *Owner) stage(intent bool, changes ...Confirmation) error {
 	if o.err != nil {
 		return o.err
@@ -176,10 +197,14 @@ func (o *Owner) stage(intent bool, changes ...Confirmation) error {
 		if index >= maxPending {
 			return ErrFull
 		}
+		if intent && o.fencedOpening() {
+			return pool.ErrStale
+		}
 		if isOpening(a.Kind) && o.state.placements[identity(a.PlacementID)].fenced {
 			if intent {
 				return pool.ErrStale
 			}
+			delete(o.issued, a.Sequence)
 			return errInvalid
 		}
 		next.Pending = append(next.Pending, a)
@@ -198,7 +223,12 @@ func (o *Owner) stage(intent bool, changes ...Confirmation) error {
 	next.Withdrawal = 0
 	next.intent = intent
 	next.Offset = o.state.offset
-	if err := o.validatePending(next.Pending, added[len(added)-1].MonotonicMS); err != nil {
+	if invalid, err := o.validatePending(next.Pending, added[len(added)-1].MonotonicMS); err != nil {
+		// Only release the rejected transition. A valid sibling in an
+		// atomic pair and capacity-blocked observations remain retryable.
+		if invalid != 0 {
+			delete(o.issued, invalid)
+		}
 		return err
 	}
 	if err := o.publish(next); err != nil {
@@ -224,15 +254,16 @@ func (o *Owner) Staged() ([]Confirmation, error) {
 
 // Project only the affected keys. Never copy the boot's full attempt
 // history or modify any committed state during a speculative check.
-func (o *Owner) validatePending(pending []Confirmation, elapsed int64) error {
+// Return the invalid ordinal for definitive rejection, zero on capacity failure.
+func (o *Owner) validatePending(pending []Confirmation, elapsed int64) (int64, error) {
 	if len(pending) > maxPending || o.head.Count+int64(len(pending)) > maxRecords {
-		return ErrFull
+		return 0, ErrFull
 	}
 	// Leave room for replacement of the most recent confirmed record and
 	// its envelope even when the remaining observations are JSON escaped.
 	body, err := json.Marshal(pending)
 	if err != nil || len(body) > maxBody-2*maxRecordBytes {
-		return ErrFull
+		return 0, ErrFull
 	}
 	preview := activityState{
 		attempts:   make(map[ownerKey]struct{}),
@@ -243,14 +274,14 @@ func (o *Owner) validatePending(pending []Confirmation, elapsed int64) error {
 	prior := o.state.elapsed
 	starts := o.status().AvailableStarts
 	for i, a := range pending {
-		if !o.cfg.validConfirmation(a, o.head.Count+int64(i)+1) || !validStageIDs(a) || a.MonotonicMS < prior || a.MonotonicMS > elapsed || a.UnixMS-a.MonotonicMS != o.state.offset {
-			return errInvalid
+		if !o.cfg.validConfirmation(a, o.head.Count+int64(i)+1) || !validStageIDs(a) || a.MonotonicMS < prior || a.UnixMS-a.MonotonicMS != o.state.offset {
+			return a.Sequence, errInvalid
 		}
 		prior = a.MonotonicMS
 		if isOpening(a.Kind) {
 			starts--
 			if starts < 0 {
-				return ErrFull
+				return 0, ErrFull
 			}
 		}
 		work, session, attempt := activityKeys(a)
@@ -264,6 +295,11 @@ func (o *Owner) validatePending(pending []Confirmation, elapsed int64) error {
 			preview.attempts[attempt] = struct{}{}
 		}
 	}
+	// Only check the upper bound after establishing order. A stale
+	// addition must not blame an earlier retained observation.
+	if len(pending) > 0 && prior > elapsed {
+		return pending[len(pending)-1].Sequence, errInvalid
+	}
 	for _, a := range pending {
 		key := identity(a.PlacementID)
 		endpoint := stageEndpoint(a)
@@ -272,13 +308,13 @@ func (o *Owner) validatePending(pending []Confirmation, elapsed int64) error {
 			lease, known = o.state.placements[key]
 		}
 		if known && lease.endpoint != endpoint {
-			return errInvalid
+			return a.Sequence, errInvalid
 		}
 		lease.endpoint = endpoint
 		preview.placements[key] = lease
 		if err := preview.transition(a); err != nil {
-			return err
+			return a.Sequence, err
 		}
 	}
-	return nil
+	return 0, nil
 }

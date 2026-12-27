@@ -39,8 +39,12 @@ func (h *witnessHistory) Placement(ctx context.Context, id string, epoch uint64,
 		read, cancel := context.WithTimeout(ctx, 5*time.Second)
 		var err error
 		p, err = h.History.Placement(read, id, epoch, seq)
-		if err == nil {
-			err = read.Err()
+		// The lookup may finish just as the timer fires. A complete
+		// revocation is irreversible. Validate it below even if the
+		// waiter resumed late, rather than retrying it on another
+		// replica. An expired active response never grants authority.
+		if err == nil && p.Phase != "fenced" && p.Phase != "verified" {
+			err = contextFailure(read)
 		}
 		cancel()
 		if err == nil {
