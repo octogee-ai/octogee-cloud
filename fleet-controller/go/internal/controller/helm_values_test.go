@@ -2,8 +2,10 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,7 +24,7 @@ func TestSelectedHelmFamily(t *testing.T) {
 		valid                bool
 	}{
 		{"older", sha, source, required, true}, {"current", sha, source, append(required, optional...), true},
-		{"missing controller", sha, source, required[:3], false}, {"source mismatch", source, source, required, false}, {"missing native", sha, "", required, false},
+		{"missing controller", sha, source, required[:3], false}, {"missing runner", sha, source, required[1:], false}, {"source mismatch", source, source, required, false}, {"missing native", sha, "", required, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := makeReleaseFixture(t, tc.commit, repo, tc.native, "1", "2", "3", tc.platform...)
@@ -44,11 +46,21 @@ func TestSelectedHelmFamily(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			type section struct{ Image helmImage }
 			var values struct {
-				ReleaseImages                                                map[string]struct{ Repository, Tag, Digest string }
-				GLM                                                          struct{ PlatformRelease map[string]string } `json:"glm-controller"`
-				Edge                                                         struct{ Router any }                        `json:"gateway-edge"`
-				ProvisioningService, NpmCacheProxy, MattermostCallbackRouter any
+				ReleaseImages map[string]helmImage
+				Global        struct{ ProjectRunnerImage helmImage }
+				API           section `json:"octogee-api"`
+				LLMBroker     section
+				GLM           struct {
+					Image           helmImage
+					PlatformRelease map[string]string
+				} `json:"glm-controller"`
+				Edge struct {
+					Image  helmImage
+					Router *section
+				} `json:"gateway-edge"`
+				ProvisioningService, NpmCacheProxy, MattermostCallbackRouter *section
 			}
 			if err = json.Unmarshal(raw, &values); err != nil {
 				t.Fatal(err)
@@ -62,9 +74,24 @@ func TestSelectedHelmFamily(t *testing.T) {
 					t.Errorf("%s: %+v", name, im)
 				}
 			}
-			for _, section := range []any{values.Edge.Router, values.ProvisioningService, values.NpmCacheProxy, values.MattermostCallbackRouter} {
-				if (section != nil) != (tc.name == "current") {
-					t.Fatal("optional services must follow the selected manifest")
+			for name, got := range map[string]helmImage{
+				"octogee-project-runner": values.Global.ProjectRunnerImage, "octogee-api": values.API.Image,
+				"llm-broker": values.LLMBroker.Image, "glm-controller": values.GLM.Image,
+			} {
+				if got != values.ReleaseImages[name] {
+					t.Errorf("wrong chart image for %s: %+v", name, got)
+				}
+			}
+			if values.Edge.Image != (helmImage{repo + "/gateway-edge", sha[:7], fx.edgeDigest}) {
+				t.Errorf("wrong edge image %+v", values.Edge.Image)
+			}
+			for name, got := range map[string]*section{
+				"gateway-router": values.Edge.Router, "provisioning-service": values.ProvisioningService,
+				"npm-cache-proxy": values.NpmCacheProxy, "mattermost-callback-router": values.MattermostCallbackRouter,
+			} {
+				want, built := values.ReleaseImages[name]
+				if built != (got != nil) || got != nil && got.Image != want {
+					t.Errorf("wrong optional image for %s: %+v", name, got)
 				}
 			}
 			pinned := values.GLM.PlatformRelease
@@ -98,6 +125,31 @@ func TestRenderRequiresActiveTestRegistry(t *testing.T) {
 		raw, err := RenderReleaseHelmValues(t.Context(), file, strings.Repeat("a", 40), nil)
 		if err == nil || len(raw) != 0 {
 			t.Fatal("invalid registry accepted")
+		}
+	}
+}
+
+func TestHelmRegistryUnavailable(t *testing.T) {
+	unavailable := errors.New("registry unavailable")
+	a := registryAuthority{registryConfig{"test", "us-central1", "images"}, compute.StaticTokenProvider{Token: "fixture"}, &http.Client{Transport: registryTransport(func(*http.Request) (*http.Response, error) { return nil, unavailable })}}
+	raw, err := a.helmValues(t.Context(), strings.Repeat("a", 40))
+	if !errors.Is(err, unavailable) || len(raw) != 0 {
+		t.Fatalf("expected registry failure without output, got %q %v", raw, err)
+	}
+}
+
+func TestNamespaceRejectsInvalidReleaseBeforeProvisioning(t *testing.T) {
+	// Isolate the script from cloud tools, credentials and deployment settings.
+	dir := t.TempDir()
+	if err := os.Symlink("/usr/bin/dirname", filepath.Join(dir, "dirname")); err != nil {
+		t.Fatal(err)
+	}
+	for _, sha := range []string{"", "abc1234", strings.Repeat("g", 40)} {
+		cmd := exec.CommandContext(t.Context(), "/bin/bash", "../../../../scripts/provision-namespace.sh", "synthetic-identity-check", "--sha="+sha)
+		cmd.Env = []string{"HOME=" + dir, "PATH=" + dir}
+		output, err := cmd.CombinedOutput()
+		if err == nil || cmd.ProcessState.ExitCode() != 1 || !strings.Contains(string(output), "before any destructive step") {
+			t.Fatalf("release %q: %s %v", sha, output, err)
 		}
 	}
 }
