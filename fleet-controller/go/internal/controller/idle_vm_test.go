@@ -42,7 +42,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 		"busy-on-claim", "busy-on-enroll", "late-wake", "move-wake", "held-wake", "hydrated-wake",
 		"busy-on-prepare", "future-owner", "new-deadline", "new-job", "terminated", "bad-schedule",
 		"lost-prepare", "wake-before-rpc", "clock-jump", "zero-epoch", "wrong-slug", "reassign-before-rpc",
-		"owner-lock", "late-lease", "late-return", "db-activity", "paused-unassigned",
+		"owner-lock", "late-lease", "late-return", "db-activity", "paused-unassigned", "prepare-lock", "reassigned-post", "wake-contention", "invalid-replacement",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
@@ -108,6 +108,22 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				check(db.FleetRegistry.Patch(ctx, id, map[string]any{"release": 1, "vmInstance": instance}, nil))
 			}
 			*now += 1_000_000
+			verifyOwnerLock := func() {
+				for _, table := range []string{"users", "gateway_assignments"} {
+					_, e := db.Pool().Exec(ctx, "SELECT 1 FROM "+db.Schema()+"."+table+" WHERE uid=$1 FOR NO KEY UPDATE NOWAIT", uid)
+					var pgErr *pgconn.PgError
+					if !errors.As(e, &pgErr) || pgErr.Code != "55P03" {
+						t.Errorf("owner writable during lifecycle: %s %v", table, e)
+					}
+				}
+			}
+			if scenario == "prepare-lock" {
+				hook.onPrepare = verifyOwnerLock
+				if !observe().ParkUnsettled() || hook.prepared == 0 {
+					t.Fatal("could not prepare under ownership lock")
+				}
+				return
+			}
 			if scenario == "lost-prepare" {
 				hook.unavailable = true
 				current, e := db.Gateways.GetRoot(ctx, id)
@@ -447,20 +463,59 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 					t.Fatal("unconfirmed guest published after allocation removal")
 				}
 				return
+			case "invalid-replacement":
+				check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"epoch": 2}, nil))
+				owner, e := db.Users.Get(ctx, uid)
+				check(e)
+				lease := maps.Clone(owner.ActivationLease)
+				lease["generation"] = 4
+				check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{}))
+				defer func() {
+					check(db.Users.SetActivationLease(ctx, uid, owner.ActivationLease, platformstate.ActivationLeaseFence{}))
+				}()
+				if rt := observe(); rt.ParkUnsettled() || !rt.IdleCoachPending() || hook.replays != 0 {
+					t.Fatal("obsolete sleep blocked disconnected retirement")
+				}
+				return
+			case "reassigned-post":
+				assigned, e := db.FleetRegistry.ServerNowMillis(ctx)
+				check(e)
+				check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"epoch": 2, "updatedAt": assigned}, nil))
+				posted, e := db.FleetRegistry.ServerNowMillis(ctx)
+				check(e)
+				check(db.SleepState.RequestMattermostWake(ctx, id, posted))
+				hook.recoveryFloor = assigned
+				observe()
+				if observe().ParkUnsettled() || hook.replays != 1 || hook.sleptAt > posted {
+					t.Fatal("post between reassignment and retirement excluded", assigned, posted, hook.sleptAt)
+				}
+				return
+			case "wake-contention":
+				check(db.SleepState.RequestMattermostWake(ctx, id, *now))
+				observe()
+				current, e := db.Gateways.GetRoot(ctx, id)
+				check(e)
+				holder, e := db.Pool().Begin(ctx)
+				check(e)
+				defer holder.Rollback(ctx)
+				_, e = holder.Exec(ctx, "SELECT 1 FROM "+db.Schema()+".users WHERE uid=$1 FOR NO KEY UPDATE", uid)
+				check(e)
+				if d.observeVM(ctx, *current, live()) == nil || hook.replays != 0 {
+					t.Fatal("replayed during ownership conflict")
+				}
+				check(holder.Rollback(ctx))
+				retry, e := db.FleetRegistry.ServerNowMillis(ctx)
+				check(e)
+				if observe().ParkUnsettled() || hook.replays != 1 || hook.wokeAt < retry {
+					t.Fatal("undispatched wake retained stale cron cutoff", hook.wokeAt, retry)
+				}
+				return
 			case "reassign-before-rpc", "owner-lock":
 				check(db.SleepState.RequestMattermostWake(ctx, id, *now))
 				observe()
 				schema := db.Schema()
 				if scenario == "owner-lock" {
-					hook.onReplay = func() {
-						for _, table := range []string{"users", "gateway_assignments"} {
-							_, e := db.Pool().Exec(ctx, "SELECT 1 FROM "+schema+"."+table+" WHERE uid=$1 FOR NO KEY UPDATE NOWAIT", uid)
-							var pgErr *pgconn.PgError
-							if !errors.As(e, &pgErr) || pgErr.Code != "55P03" {
-								t.Errorf("owner writable during replay: %s %v", table, e)
-							}
-						}
-					}
+					hook.onReplay = verifyOwnerLock
 					if observe().ParkUnsettled() || hook.replays != 1 {
 						t.Fatal("owner lock prevented recovery")
 					}

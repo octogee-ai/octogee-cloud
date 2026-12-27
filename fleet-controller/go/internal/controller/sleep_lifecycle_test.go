@@ -278,7 +278,7 @@ func TestCleanupSleepSnapshotUsesGatewayNamespace(t *testing.T) {
 }
 
 type idleVMHook struct {
-	onReplay                    func()
+	onPrepare, onReplay         func()
 	unsupported, unavailable    bool
 	recoveryFloor               int64
 	t                           *testing.T
@@ -294,6 +294,9 @@ func (h *idleVMHook) SupportsIdleSleep(context.Context, string, string) bool { r
 func (h *idleVMHook) PrepareSleep(_ context.Context, t sleepdriver.GatewaySleepTarget, r sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
 	if r.Force || h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || t.PreviousOrigin != "http://"+h.vm.state.InternalIP {
 		h.t.Fatal("prepare misdirected", t, r)
+	}
+	if h.onPrepare != nil {
+		h.onPrepare()
 	}
 	if h.unavailable {
 		return sleepdriver.PrepareSleepResponse{}, errors.New("prepare unavailable")

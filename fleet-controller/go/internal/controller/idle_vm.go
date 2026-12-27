@@ -67,26 +67,34 @@ func (d *deploymentReconciler) retireStaleIdleVM(ctx context.Context, root platf
 		disconnected := s["instanceId"] == live.VM["instanceId"] && s["stage"] != "requested"
 		sameOwner := a != nil && a.State == "serving" && live.HasWakeOwner() && allocation != nil &&
 			a.Slug == value(current.BuilderSlug) && a.UID == s["uid"] && a.Slug == s["slug"] && a.UID == value(current.OwnerUID)
-		if disconnected && !sameOwner {
-			// The old lease cannot reconnect a different (or missing)
-			// owner. Release migration custody and wait for the new owner's
-			// own Coach proof before publishing this instance.
-			home["idleDisconnected"] = map[string]any{"instanceId": live.VM["instanceId"], "at": d.now().UnixMilli()}
-		}
 		if disconnected && sameOwner {
 			owner, err := tx.Users.Get(ctx, a.UID)
 			if err != nil {
 				return err
 			}
-			if !leaseCurrent(*current, owner) || checkVMStorage(*current, owner) != nil {
-				return errIdleVMChanged
+			sameOwner = leaseCurrent(*current, owner) && checkVMStorage(*current, owner) == nil
+		}
+		if disconnected && !sameOwner {
+			// Retire obsolete custody even if the replacement lease cannot
+			// resume yet. Routing still requires a fresh Coach observation.
+			home["idleDisconnected"] = map[string]any{"instanceId": live.VM["instanceId"], "at": platformstate.ServerNowMarker}
+		}
+		if disconnected && sameOwner {
+			// The assignment can predate this reconciliation. Include posts
+			// from its creation (or an in-place epoch transition) without
+			// carrying over channel cursors from the old owner.
+			var from any = platformstate.ServerNowMarker
+			if a.CreatedAt > number(s["assignedAt"]) {
+				from = a.CreatedAt
+			} else if int64(a.Epoch) != number(s["assignmentEpoch"]) && a.UpdatedAt >= number(s["eventFromMs"]) && a.UpdatedAt > 0 {
+				from = a.UpdatedAt
 			}
 			now := d.now().UnixMilli()
 			epoch := max(now, number(s["epoch"])+1, number(s["wakeEpoch"])+1, a.CreatedAt)
 			home["idleSleep"] = map[string]any{
 				"epoch": epoch, "uid": a.UID, "slug": a.Slug, "assignmentEpoch": a.Epoch, "assignedAt": a.CreatedAt,
 				"leaseId": allocation.LeaseID, "generation": allocation.Generation, "instanceId": live.VM["instanceId"],
-				"prepared": true, "eventFromMs": platformstate.ServerNowMarker, "wakeRequestedAt": platformstate.ServerNowMarker,
+				"prepared": true, "eventFromMs": from, "wakeRequestedAt": platformstate.ServerNowMarker,
 			}
 		}
 		at := number(home["parkRequestedAt"])
@@ -445,11 +453,57 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 	return true, d.postWakeIdleVM(ctx, root, rt, target)
 }
 
+// Lock and revalidate ownership for exactly one lifecycle call. The
+// registry stays writable for wake requests during the bounded call.
+func (d *deploymentReconciler) callIdleVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, run func(context.Context, map[string]any, *platformstate.PlatformUserRecord) error) error {
+	id := root.GatewayID
+	s := nestedMap(rt.VMHome, "idleSleep")
+	rpcCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	uid := value(root.OwnerUID)
+	return d.store.WithIdleVMOwner(rpcCtx, id, uid, func(tx *platformstate.Store) error {
+		current, err := tx.Gateways.GetRoot(rpcCtx, id)
+		if err != nil {
+			return err
+		}
+		owner, err := tx.Users.Get(rpcCtx, uid)
+		if err != nil {
+			return err
+		}
+		assigned, err := tx.Gateways.GetAssignment(rpcCtx, id, uid)
+		if err != nil {
+			return err
+		}
+		live, err := tx.FleetRegistry.Get(rpcCtx, id)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.Revision != root.Revision || live == nil || !leaseCurrent(root, owner) || checkVMStorage(root, owner) != nil ||
+			!sameIdleVM(root, live, assigned) || live.VM["startedAt"] != rt.VM["startedAt"] || live.VM["internalIp"] != rt.VM["internalIp"] ||
+			live.VM["instanceId"] != rt.VM["instanceId"] || live.VM["status"] != "RUNNING" || live.VMHome["checkpointRequestedAt"] != nil || live.VMHome["returnOperationId"] != nil || live.VMStopOnPark != nil {
+			return errIdleVMChanged
+		}
+		actual := nestedMap(live.VMHome, "idleSleep")
+		if actual["epoch"] != s["epoch"] || actual["wakeEpoch"] != s["wakeEpoch"] || actual["stage"] != s["stage"] || actual["prepared"] != s["prepared"] {
+			return errIdleVMChanged
+		}
+		return run(rpcCtx, actual, owner)
+	})
+}
+
 func (d *deploymentReconciler) prepareIdleVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, target sleepdriver.GatewaySleepTarget) error {
 	id, epoch := target.GatewayID, target.SleepEpoch
-	resp, err := d.vmSleep.PrepareSleep(ctx, target, sleepdriver.PrepareSleepRequest{GatewayID: id, Epoch: epoch, IdleSinceMs: number(rt.VMHome["idleActivityAt"])})
+	var resp sleepdriver.PrepareSleepResponse
+	err := d.callIdleVM(ctx, root, rt, func(rpcCtx context.Context, actual map[string]any, owner *platformstate.PlatformUserRecord) error {
+		if actual["wakeRequestedAt"] != nil || owner.ActivationLease["returnRequestedAt"] != nil || number(owner.ActivationLease["lastActiveAt"]) >= epoch {
+			return errIdleVMActive
+		}
+		var err error
+		resp, err = d.vmSleep.PrepareSleep(rpcCtx, target, sleepdriver.PrepareSleepRequest{GatewayID: id, Epoch: epoch, IdleSinceMs: number(rt.VMHome["idleActivityAt"])})
+		return err
+	})
 	var busy *sleepdriver.PrepareSleepBusyError
-	if errors.As(err, &busy) && busy.Reason == "busy" {
+	if errors.Is(err, errIdleVMActive) || errors.As(err, &busy) && busy.Reason == "busy" {
 		return d.finishIdleVM(ctx, root, rt)
 	}
 	if err != nil {
@@ -479,6 +533,7 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 	s := nestedMap(rt.VMHome, "idleSleep")
 	// Persist the upper bound before replay. Retries after a timeout must
 	// reconcile the same cron window even if the controller restarted.
+	created := false
 	wokeAt := number(s["wokeAt"])
 	if wokeAt == 0 {
 		// Read the same clock used to persist the ingress replay floor.
@@ -490,7 +545,8 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 		if err := d.withIdleVM(ctx, root, rt, func(home map[string]any, _ *platformstate.GatewayAssignment) {
 			intent := nestedMap(home, "idleSleep")
 			wokeAt = number(intent["wokeAt"])
-			if wokeAt == 0 {
+			created = wokeAt == 0
+			if created {
 				wokeAt = at
 				intent["wokeAt"] = wokeAt
 				if intent["wakeAttemptAt"] == nil {
@@ -504,35 +560,9 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 			return err
 		}
 	}
-	// The durable replay window is not authorization. Lock ownership
-	// after persisting it so a handoff cannot cross the supervisor call.
-	rpcCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	uid := value(root.OwnerUID)
-	err := d.store.WithIdleVMOwner(rpcCtx, id, uid, func(tx *platformstate.Store) error {
-		current, err := tx.Gateways.GetRoot(rpcCtx, id)
-		if err != nil {
-			return err
-		}
-		owner, err := tx.Users.Get(rpcCtx, uid)
-		if err != nil {
-			return err
-		}
-		assigned, err := tx.Gateways.GetAssignment(rpcCtx, id, uid)
-		if err != nil {
-			return err
-		}
-		live, err := tx.FleetRegistry.Get(rpcCtx, id)
-		if err != nil {
-			return err
-		}
-		if current == nil || current.Revision != root.Revision || live == nil || !leaseCurrent(root, owner) || checkVMStorage(root, owner) != nil ||
-			!sameIdleVM(root, live, assigned) || live.VM["startedAt"] != rt.VM["startedAt"] || live.VM["internalIp"] != rt.VM["internalIp"] ||
-			live.VM["status"] != "RUNNING" || live.VMHome["checkpointRequestedAt"] != nil || live.VMHome["returnOperationId"] != nil || live.VMStopOnPark != nil {
-			return errIdleVMChanged
-		}
-		actual := nestedMap(live.VMHome, "idleSleep")
-		if actual["epoch"] != s["epoch"] || actual["wakeEpoch"] != s["wakeEpoch"] || number(actual["wokeAt"]) != wokeAt {
+	dispatched := false
+	err := d.callIdleVM(ctx, root, rt, func(rpcCtx context.Context, actual map[string]any, _ *platformstate.PlatformUserRecord) error {
+		if number(actual["wokeAt"]) != wokeAt {
 			return errIdleVMChanged
 		}
 		seen := map[string]string{}
@@ -544,6 +574,7 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 			sleptAt = number(s["epoch"])
 		}
 		sleptAt = max(sleptAt, number(actual["assignedAt"]))
+		dispatched = true
 		resp, err := d.vmSleep.PostWake(rpcCtx, target.PreviousOrigin, target, sleepdriver.PostWakeRequest{
 			GatewayID: id, Epoch: epoch, WakeMode: platformstate.WakeModeSnapshot,
 			SleptAtMs: sleptAt, WokeAtMs: max(sleptAt, wokeAt), LastSeenPostByChannel: seen,
@@ -556,6 +587,17 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 		}
 		return nil
 	})
+	if err != nil && created && !dispatched {
+		// No supervisor call used this new window. A retry after lock
+		// contention must include work due during the wait. Never change
+		// a cutoff inherited from an earlier, possibly dispatched attempt.
+		return errors.Join(err, d.withIdleVM(ctx, root, rt, func(home map[string]any, _ *platformstate.GatewayAssignment) {
+			intent := nestedMap(home, "idleSleep")
+			if number(intent["wokeAt"]) == wokeAt {
+				delete(intent, "wokeAt")
+			}
+		}))
+	}
 	if err != nil {
 		return err
 	}
