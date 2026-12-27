@@ -1808,6 +1808,18 @@ CREATE TRIGGER users_openshell_cleanup BEFORE DELETE ON users
   EXECUTE FUNCTION require_openshell_cleanup();
 `;
 
+const GATEWAY_TURN_CAPABILITY_KEYS = `
+CREATE TABLE gateway_turn_capability_keys (
+  gateway_id     text PRIMARY KEY REFERENCES gateways (gateway_id) ON DELETE CASCADE,
+  kid            text NOT NULL CHECK (kid <> ''),
+  public_key_pem text NOT NULL CHECK (public_key_pem <> ''),
+  updated_at     bigint NOT NULL,
+  revision       bigint NOT NULL DEFAULT nextval('record_revision_seq')
+);
+CREATE TRIGGER gateway_turn_capability_keys_revision BEFORE UPDATE ON gateway_turn_capability_keys
+  FOR EACH ROW EXECUTE FUNCTION bump_revision();
+`;
+
 const RETIRED_PROJECT_STORES = String.raw`
 CREATE TABLE retired_project_stores (
   uid      text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
@@ -1863,5 +1875,6 @@ export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 38, name: "prune-erased-transfer-orphans", sql: PRUNE_ERASED_TRANSFER_ORPHANS },
   { version: 39, name: "gateway-sleep-state", sql: GATEWAY_SLEEP_STATE },
   { version: 40, name: "openshell-fleet-enrollment", sql: OPENSHELL_FLEET_ENROLLMENT },
-  { version: 41, name: "retired-project-stores", sql: RETIRED_PROJECT_STORES },
+  { version: 41, name: "gateway-turn-capability-keys", sql: GATEWAY_TURN_CAPABILITY_KEYS },
+  { version: 42, name: "retired-project-stores", sql: RETIRED_PROJECT_STORES },
 ];

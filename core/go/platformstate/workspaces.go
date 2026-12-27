@@ -660,3 +660,20 @@ func (r *WorkspacesRepo) PutProjectMember(ctx context.Context, member map[string
 func (r *WorkspacesRepo) DeleteProjectMember(ctx context.Context, workspaceSlug, projectSlug, uid string) error {
 	return DeleteRecord(ctx, r.session, "workspaces.projectMembers.delete", RecordTarget{Table: workspaceProjectMembersTable, Key: []any{workspaceSlug, projectSlug, uid}}, nil)
 }
+
+// LockRepositorySelection keeps a workspace's repository coordinates stable
+// while an operator transfers repositories. Call before reading the plan.
+func (r *WorkspacesRepo) LockRepositorySelection(ctx context.Context, slug string) error {
+	if !r.session.Transactional() {
+		return fmt.Errorf("repository selection requires a transaction")
+	}
+	for _, q := range []string{
+		"SELECT w.slug FROM $schema.workspaces w JOIN $schema.users u ON u.uid=w.owner_uid WHERE w.slug=$1 FOR UPDATE OF w,u",
+		"SELECT project_slug FROM $schema.workspace_projects WHERE workspace_slug=$1 ORDER BY project_slug FOR UPDATE",
+	} {
+		if _, err := r.session.ExecRaw(ctx, q, slug); err != nil {
+			return err
+		}
+	}
+	return nil
+}

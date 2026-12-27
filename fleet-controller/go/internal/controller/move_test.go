@@ -1428,6 +1428,7 @@ func testMoveImportPin(t *testing.T, db *platformstate.Store, op platformstate.O
 	check(err)
 	refuse(&state)
 	check(db.Journal.DeleteOperation(ctx, other))
+	check(db.Gateways.PatchRoot(ctx, id, map[string]any{"lastError": map[string]any{"slug": "another-user", "message": "provisioning failed", "at": platformstate.ServerNowMarker}}, nil))
 	check(d.checkMoveRoster(ctx, id, pod, &state))
 }
 
@@ -1460,6 +1461,9 @@ func testNativeBuilderTarget(t *testing.T, db *platformstate.Store, s migration.
 	gate.generation = 2
 	refuse(s)
 	gate.generation = 1
+	if err := db.Gateways.PatchRoot(ctx, in.To, map[string]any{"lastError": map[string]any{"slug": "another-user", "message": "provisioning failed", "at": platformstate.ServerNowMarker}}, nil); err != nil {
+		t.Fatal(err)
+	}
 	h, err := d.readBuilderTargetHealth(ctx, pod, s)
 	if err != nil || h.TerminalTarget == nil || *h.TerminalTarget != in.MigrationID || h.Status != "ready" {
 		t.Fatalf("terminal rejected after builder ACK: %v", err)

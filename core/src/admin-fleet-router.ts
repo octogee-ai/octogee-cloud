@@ -1,8 +1,4 @@
 import { EnvironmentBuilderRolloutConflictError } from "./environment-builder-rollout.js";
-import type {
-  UncommittedSharedRebuildStoreCleanupResult,
-  UncommittedSharedRebuildStoreCleanupScope,
-} from "./agent-store-credentials.js";
 import { SharedHeldReturnMaintenanceConflict, type SharedHeldReturnMaintenanceAdmin, type SharedHeldReturnMaintenanceCommand } from "./shared-held-return-maintenance.js";
 export { archivedSchedulerSourceImage, archiveSchedulerCustodyMatches, enqueueParkedHomeArchive, isAuthorizedHomeArchiveOrigin, planArchiveAfterBackupRelease, planReturnedHomeArchive, readParkedHomeArchiveGrant, resolveParkedHomeArchiveGrant, retainedBootPreservesScheduler, simpleHomePreparation } from "./parked-home-archive.js";
 import { bindHeldNativeStoppedOriginal, HeldNativeReturnConflict, recordHeldNativeOriginalRestart, requestHeldNativeReturnRepair, reserveHeldNativeOfflineSource, reserveNativeReturnTargetDrain,
@@ -211,6 +207,21 @@ import {
   ReleaseDigestManifestNotFoundError,
   resolveImmutableGatewayRelease,
 } from "./artifact-registry.js";
+
+export interface UncommittedSharedRebuildStoreCleanupScope {
+  uid: string;
+  slug: string;
+  oldTargetGatewayId: string;
+  agentStoreShardId?: string | null;
+  sourceSchemas: readonly string[];
+  requireSourceSchemasPresent?: boolean;
+  assertCurrent: () => Promise<void>;
+}
+
+export interface UncommittedSharedRebuildStoreCleanupResult {
+  droppedSchemas: string[];
+  revokedSourceSchemas: string[];
+}
 
 export interface FleetLogger {
   info: (msg: string, meta?: Record<string, unknown>) => void;

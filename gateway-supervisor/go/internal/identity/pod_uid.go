@@ -15,11 +15,13 @@ func CurrentPodUID(lookup func(string) string) string {
 	if lookup == nil {
 		lookup = os.Getenv
 	}
-	if path := strings.TrimSpace(lookup("OCTOGEE_POD_UID_FILE")); path != "" {
-		if raw, err := os.ReadFile(path); err == nil {
-			if uid := strings.TrimSpace(string(raw)); uid != "" {
-				return uid
-			}
+	path := strings.TrimSpace(lookup("OCTOGEE_POD_UID_FILE"))
+	if path == "" {
+		path = DefaultPodUIDFile
+	}
+	if raw, err := os.ReadFile(path); err == nil {
+		if uid := strings.TrimSpace(string(raw)); uid != "" {
+			return uid
 		}
 	}
 	return strings.TrimSpace(lookup("POD_UID"))

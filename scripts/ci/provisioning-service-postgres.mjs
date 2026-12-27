@@ -38,7 +38,7 @@ export function runProvisioningServicePostgresChecks() {
     };
     const env = { ...process.env, OCTOGEE_TEST_POSTGRES_DSN: dsn("provisioning_ci"), PROVISIONING_CONFORMANCE_DSN: dsn("provisioning_conformance") };
     const failures = [];
-    try { run("npm", ["test", "--", "--maxWorkers=1", "--no-file-parallelism"], { cwd: service, env }); }
+    try { run("npm", ["test"], { cwd: service, env }); }
     catch (error) { failures.push(`Provisioning service tests failed: ${error.message}`); }
     try { run("npm", ["run", "conformance"], { cwd: service, env }); }
     catch (error) { failures.push(`Provisioning conformance suite failed: ${error.message}`); }

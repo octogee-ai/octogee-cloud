@@ -24,6 +24,7 @@ import (
 const (
 	SleepControlAudience         = "octogee-fleet-sleep"
 	DefaultSleepSSEKeepalive     = 15 * time.Second
+	defaultSleepSSEWriteTimeout  = 10 * time.Second
 	DefaultWakeTimeoutMs         = 15000
 	MaxWakeTimeoutMs             = 30000
 	DefaultWakeExecutionTimeout  = 60 * time.Second
@@ -33,6 +34,7 @@ const (
 	DefaultWakeThrashWindow      = 5 * time.Minute
 	DefaultMaxWakeWaiters        = 64
 	MaxSleepActivityBatchSize    = 500
+	maxFutureActivitySkewMs      = int64(5 * 60_000)
 )
 
 var DefaultSleepAllowedServiceAccounts = []string{
@@ -248,10 +250,14 @@ func writeSleepSSEEvent(w http.ResponseWriter, flusher http.Flusher, id, event s
 	sb.WriteString("data: ")
 	sb.Write(raw)
 	sb.WriteString("\n\n")
-	if _, err := w.Write([]byte(sb.String())); err != nil {
-		return err
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(defaultSleepSSEWriteTimeout))
+	_, writeErr := w.Write([]byte(sb.String()))
+	if writeErr != nil {
+		return writeErr
 	}
 	flusher.Flush()
+	_ = rc.SetWriteDeadline(time.Time{})
 	return nil
 }
 
@@ -300,10 +306,13 @@ func handleSleepEvents(deps *ServerDeps) http.HandlerFunc {
 				if deps.LeaderStatus != nil && !deps.LeaderStatus().IsLeader {
 					return
 				}
+				rc := http.NewResponseController(w)
+				_ = rc.SetWriteDeadline(time.Now().Add(defaultSleepSSEWriteTimeout))
 				if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
 					return
 				}
 				flusher.Flush()
+				_ = rc.SetWriteDeadline(time.Time{})
 			case watchErr, ok := <-sub.Errors:
 				if !ok {
 					return
@@ -777,6 +786,7 @@ type SleepWakeOrchestratorDeps struct {
 
 type inFlightWake struct {
 	epoch   int64
+	ready   chan struct{}
 	done    chan struct{}
 	result  WakeResponse
 	err     error
@@ -1165,19 +1175,26 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		snapRelease = int64(pre.Root.DesiredRelease)
 	}
 	if err := o.store.CommitSleeping(ctx, gatewayID, epoch, snapRef.ID, snapHash, snapRelease, nextWakeAt, lastSeenPosts, commitNow); err != nil {
-		if snapRef.ID != "" {
-			delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			_ = o.driver.DeleteSnapshot(delCtx, target, snapRef)
-			cancel()
-		}
 		var fence *platformstate.FenceMismatchError
 		if errors.As(err, &fence) {
+			// Another writer already moved the row past (sleeping_prep, epoch)
+			// without referencing snapRef; clean up the unreferenced snapshot.
+			o.log(fmt.Sprintf("[sleep-admin] CommitSleeping fence mismatch after freeze gateway=%s epoch=%d: %s", gatewayID, epoch, err.Error()))
+			if snapRef.ID != "" {
+				delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = o.driver.DeleteSnapshot(delCtx, target, snapRef)
+				cancel()
+			}
 			return SleepResponse{}, http.StatusConflict, &SleepHTTPError{
 				Status:  http.StatusConflict,
 				Code:    "gateway_not_sleepable",
 				Message: err.Error(),
 			}
 		}
+		// Freeze already scaled the Deployment to 0 replicas. Do NOT delete
+		// snapRef or call AbortSleepPrep (which would mark the gateway awake
+		// with 0 replicas); leave the row in sleeping_prep so SleepReaper's
+		// stuck-prep recovery restores the Deployment before reverting state.
 		return SleepResponse{}, http.StatusInternalServerError, err
 	}
 
@@ -1225,15 +1242,6 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 	// Fast path: join an already-in-flight single-flight wake for this gateway.
 	o.mu.Lock()
 	if existing, ok := o.inFlight[gatewayID]; ok {
-		if req.Async {
-			epoch := existing.epoch
-			o.mu.Unlock()
-			return WakeResponse{
-				GatewayID:  gatewayID,
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: epoch,
-			}, http.StatusAccepted, nil
-		}
 		if existing.waiters >= o.maxWaiters {
 			o.mu.Unlock()
 			return WakeResponse{}, http.StatusTooManyRequests, &WakeHTTPError{
@@ -1245,6 +1253,9 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 		}
 		existing.waiters++
 		o.mu.Unlock()
+		if req.Async {
+			return o.awaitAsyncFlightReady(ctx, gatewayID, existing)
+		}
 		return o.awaitFlight(ctx, gatewayID, existing, time.Duration(timeoutMs)*time.Millisecond)
 	}
 	o.mu.Unlock()
@@ -1305,15 +1316,6 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 	// Single-flight admission under lock.
 	o.mu.Lock()
 	if existing, ok := o.inFlight[gatewayID]; ok {
-		if req.Async {
-			epoch := existing.epoch
-			o.mu.Unlock()
-			return WakeResponse{
-				GatewayID:  gatewayID,
-				SleepState: platformstate.SleepStateWaking,
-				SleepEpoch: epoch,
-			}, http.StatusAccepted, nil
-		}
 		if existing.waiters >= o.maxWaiters {
 			o.mu.Unlock()
 			return WakeResponse{}, http.StatusTooManyRequests, &WakeHTTPError{
@@ -1325,6 +1327,9 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 		}
 		existing.waiters++
 		o.mu.Unlock()
+		if req.Async {
+			return o.awaitAsyncFlightReady(ctx, gatewayID, existing)
+		}
 		return o.awaitFlight(ctx, gatewayID, existing, time.Duration(timeoutMs)*time.Millisecond)
 	}
 
@@ -1354,6 +1359,7 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 	}
 
 	flight := &inFlightWake{
+		ready:   make(chan struct{}),
 		done:    make(chan struct{}),
 		waiters: 1,
 	}
@@ -1364,18 +1370,12 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 	o.mu.Unlock()
 
 	nowMs := o.now().UnixMilli()
-	epoch, err := o.store.BeginWake(ctx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.transitionLeaseMs)
+	beginCtx, beginCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	epoch, err := o.store.BeginWake(beginCtx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.transitionLeaseMs)
 	if err != nil {
-		o.mu.Lock()
-		delete(o.inFlight, gatewayID)
-		o.mu.Unlock()
-		o.thrashLimiter.Refund(gatewayID)
-		flight.err = err
-		close(flight.done)
-
 		var fence *platformstate.FenceMismatchError
 		if errors.As(err, &fence) {
-			if cur, gErr := o.store.GetSleepState(ctx, gatewayID); gErr == nil && cur != nil && cur.SleepState == platformstate.SleepStateAwake {
+			if cur, gErr := o.store.GetSleepState(beginCtx, gatewayID); gErr == nil && cur != nil && cur.SleepState == platformstate.SleepStateAwake {
 				origin := ""
 				if cur.ActiveEndpointOrigin != nil {
 					origin = *cur.ActiveEndpointOrigin
@@ -1383,7 +1383,7 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 				if origin == "" {
 					origin = o.fallbackOrigin(gatewayID)
 				}
-				return WakeResponse{
+				resp := WakeResponse{
 					GatewayID:     gatewayID,
 					SleepState:    platformstate.SleepStateAwake,
 					SleepEpoch:    cur.SleepEpoch,
@@ -1391,20 +1391,47 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 					WakeMode:      cur.WakeMode,
 					CacheTier:     "already_awake",
 					WakeLatencyMs: 0,
-				}, http.StatusOK, nil
+				}
+				beginCancel()
+				o.mu.Lock()
+				delete(o.inFlight, gatewayID)
+				o.mu.Unlock()
+				o.thrashLimiter.Refund(gatewayID)
+				flight.epoch = cur.SleepEpoch
+				flight.result = resp
+				close(flight.done)
+				close(flight.ready)
+				return resp, http.StatusOK, nil
 			}
-			return WakeResponse{}, http.StatusConflict, &WakeHTTPError{
+			beginCancel()
+			conflictErr := &WakeHTTPError{
 				Status:  http.StatusConflict,
 				Code:    "gateway_not_wakeable",
 				Message: err.Error(),
 			}
+			o.mu.Lock()
+			delete(o.inFlight, gatewayID)
+			o.mu.Unlock()
+			o.thrashLimiter.Refund(gatewayID)
+			flight.err = conflictErr
+			close(flight.done)
+			close(flight.ready)
+			return WakeResponse{}, http.StatusConflict, conflictErr
 		}
+		beginCancel()
+		o.mu.Lock()
+		delete(o.inFlight, gatewayID)
+		o.mu.Unlock()
+		o.thrashLimiter.Refund(gatewayID)
+		flight.err = err
+		close(flight.done)
+		close(flight.ready)
 		return WakeResponse{}, http.StatusInternalServerError, err
 	}
+	beginCancel()
 
-	o.mu.Lock()
 	flight.epoch = epoch
-	o.mu.Unlock()
+	close(flight.ready)
 
 	go o.executeWake(gatewayID, pre, epoch, nowMs, flight)
 
@@ -1416,6 +1443,46 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 		}, http.StatusAccepted, nil
 	}
 	return o.awaitFlight(ctx, gatewayID, flight, time.Duration(timeoutMs)*time.Millisecond)
+}
+
+func (o *SleepWakeOrchestrator) awaitAsyncFlightReady(ctx context.Context, gatewayID string, flight *inFlightWake) (WakeResponse, int, error) {
+	defer func() {
+		o.mu.Lock()
+		if flight.waiters > 0 {
+			flight.waiters--
+		}
+		o.mu.Unlock()
+	}()
+	select {
+	case <-flight.ready:
+	case <-ctx.Done():
+		return WakeResponse{}, http.StatusGatewayTimeout, &WakeHTTPError{
+			Status:  http.StatusGatewayTimeout,
+			Code:    "wake_timeout",
+			Message: "caller context cancelled while waiting for wake",
+		}
+	}
+	select {
+	case <-flight.done:
+		if flight.err != nil {
+			var wErr *WakeHTTPError
+			if errors.As(flight.err, &wErr) {
+				return WakeResponse{}, wErr.Status, wErr
+			}
+			return WakeResponse{}, http.StatusBadGateway, &WakeHTTPError{
+				Status:  http.StatusBadGateway,
+				Code:    "wake_failed",
+				Message: flight.err.Error(),
+			}
+		}
+		return flight.result, http.StatusOK, nil
+	default:
+		return WakeResponse{
+			GatewayID:  gatewayID,
+			SleepState: platformstate.SleepStateWaking,
+			SleepEpoch: flight.epoch,
+		}, http.StatusAccepted, nil
+	}
 }
 
 func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePreconditionState, epoch, startedAtMs int64, flight *inFlightWake) {
@@ -1774,8 +1841,13 @@ func handleSleepActivity(deps *ServerDeps) http.HandlerFunc {
 			})
 			return
 		}
+		nowFn := deps.Now
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		maxAllowedTs := nowFn().UnixMilli() + maxFutureActivitySkewMs
 		for gwID, ts := range req.Gateways {
-			if !isValidGatewayID(gwID) || ts <= 0 {
+			if !isValidGatewayID(gwID) || ts <= 0 || ts > maxAllowedTs {
 				writeJSON(w, http.StatusBadRequest, map[string]any{
 					"error": fmt.Sprintf("invalid gateway activity entry %q", gwID),
 					"code":  "invalid_request",

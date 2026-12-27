@@ -995,6 +995,7 @@ func (r *RuntimeTracker) UnmarkMounted(slug string) {
 }
 
 type LifecycleService struct {
+	wakeCoach      wakeCoachProbes
 	SyncProfiles   profileSyncFunc
 	mountAnchorOps runtimerestore.AnchorOps
 	birthInit      func(context.Context, string, string) error
@@ -2028,6 +2029,14 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		if err := l.SyncProfiles(ctx, snap.Slug, ""); err != nil {
 			return err
 		}
+		secretsChanged = true
+	}
+	// A previous mount may have persisted the profiles and then timed out
+	// applying the config, before the live gateway acknowledged a reload.
+	// Retry that acknowledgement before reporting a new project ready.
+	if !l.Isolated && heldCurrent == nil && slices.ContainsFunc(snap.ProjectAgents, func(p BrokerProjectAgent) bool {
+		return p.Active() && p.Status != nil && *p.Status == "provisioning" && p.ActivationID != nil && *p.ActivationID != ""
+	}) {
 		secretsChanged = true
 	}
 	if !secretsChanged {

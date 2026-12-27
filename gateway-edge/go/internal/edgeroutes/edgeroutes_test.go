@@ -473,7 +473,8 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 	}
 
 	channels := snap.Channels.(map[string]any)
-	account := channels["channelAccounts"].(map[string]any)["mattermost"].([]any)[0].(map[string]any)
+	accounts := channels["channelAccounts"].(map[string]any)
+	account := accounts["mattermost"].([]any)[0].(map[string]any)
 	account["ingressUnavailable"] = true
 	if ChannelAgentReady(scope, snap) {
 		t.Fatal("unavailable connector reported ready")
@@ -487,7 +488,7 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 	}{
 		{nil, 120001, false},
 		{json.Number("119999"), 164999, false},
-		{json.Number("120000"), 120001, true},
+		{json.Number("120000"), 120001, false},
 		{120000.5, 120001, false},
 		{json.Number("119999"), 165000, false},
 		{json.Number("119999"), 720000, false},
@@ -497,15 +498,126 @@ func TestChannelReadinessAfterResume(t *testing.T) {
 		{json.Number("735000"), 720000, true},
 		{json.Number("735001"), 720000, false},
 		{json.Number("119999"), 120001, false},
-		{json.Number("120001"), 720000, true},
+		{json.Number("135000"), 720000, false},
+		{json.Number("135001"), 720000, true},
 	} {
 		account["lastConnectedAt"] = tt.connected
 		if got := channelAgentReadyAt(scope, snap, tt.now); got != tt.want {
 			t.Errorf("connected=%v now=%d ready=%t", tt.connected, tt.now, got)
 		}
 	}
+	t.Run("legacy broker receipt", func(t *testing.T) {
+		// A legacy login within the skew window stays unchanged even ten
+		// minutes later. Neither the client nor channels.status can opt in.
+		path := filepath.Join(t.TempDir(), "projected")
+		if err := os.WriteFile(path, []byte("synthetic-gateway"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		account["legacyCoachLogin"] = true
+		defer delete(account, "legacyCoachLogin")
+		for _, tt := range []struct {
+			flag     any
+			login    int
+			activity bool
+			want     bool
+		}{
+			{true, 123000, false, true},
+			{true, 119999, false, false},
+			{true, 735001, false, false},
+			{true, 123000, true, false},
+			{nil, 123000, false, false},
+			{"true", 123000, false, false},
+			{false, 123000, false, false},
+		} {
+			account["lastConnectedAt"] = tt.login
+			delete(account, "lastTransportActivityAt")
+			if tt.activity {
+				account["lastTransportActivityAt"] = 127000
+			}
+			broker := map[string]any{"gatewayId": scope.GatewayID, "channelId": chID, "workspaceId": "alice", "agentId": scope.AgentID, "agentMmUserId": chID, "peerKind": "channel", "vmStartedAt": scope.VMStartedAt}
+			if tt.flag != nil {
+				broker["legacyCoachLogin"] = tt.flag
+			}
+			handler := NewChannelAgentReadinessHandler(ChannelAgentReadinessConfig{
+				TokenPath: path,
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					writeJSON(rec, 200, broker)
+					return rec.Result(), nil
+				})},
+				Getenv: func(k string) string {
+					return map[string]string{"GATEWAY_ID": scope.GatewayID, "OPENCLAW_RUNTIME_BROKER_URL": "http://octogee-api"}[k]
+				},
+				Read: func(_ context.Context, authorized ChannelReadinessScope) (bool, error) {
+					return channelAgentReadyAt(authorized, snap, 720000), nil
+				},
+			})
+			req := WithGatewayID(httptest.NewRequest("GET", "/"+chID+"?legacyCoachLogin=true", nil), scope.GatewayID)
+			req.Header.Set("Authorization", "Bearer synthetic-user")
+			result := httptest.NewRecorder()
+			handler.ServeHTTP(result, req)
+			var response struct{ Ready *bool }
+			if result.Code != 200 || json.Unmarshal(result.Body.Bytes(), &response) != nil || response.Ready == nil || *response.Ready != tt.want {
+				t.Errorf("broker=%#v login=%d transport=%v want ready=%v got %d %s", tt.flag, tt.login, tt.activity, tt.want, result.Code, result.Body.String())
+			}
+		}
+	})
+	// A retained socket can prove liveness without authenticating again.
+	// The timestamp is when the acknowledged challenge was sent.
+	const now = 720000
+	for _, tt := range []struct {
+		login, activity any
+		want            bool
+	}{
+		// Sent three seconds before suspension by a guest ten seconds fast.
+		{119999, 127000, false},
+		{119999, json.Number("135000"), false},
+		{119999, json.Number("135001"), true},
+		{119999, 119999, false},
+		{119999, 735000, true},
+		{119999, 735001, false},
+		{119999, 120000.5, false},
+		{nil, 135001, false},
+		{0, 135001, false},
+		{119999.5, 135001, false},
+		{735001, 135001, false},
+		{135001, 735001, false},
+		{135001, json.Number("9007199254740992"), false},
+		{135001, 119999, true},
+		{135001, 120000.5, true},
+		{135001, "ignored", true},
+		{119999, "135001", false},
+	} {
+		account["lastConnectedAt"], account["lastTransportActivityAt"] = tt.login, tt.activity
+		if got := channelAgentReadyAt(scope, snap, now); got != tt.want {
+			t.Errorf("login=%v activity=%v ready=%t", tt.login, tt.activity, got)
+		}
+	}
+	account["lastConnectedAt"] = 119999
+	other := map[string]any{"accountId": "bob-coach", "running": true, "connected": true, "lifecycle": "ready", "lastConnectedAt": 119999, "lastTransportActivityAt": 135001}
+	accounts["mattermost"] = []any{other, account}
+	if channelAgentReadyAt(scope, snap, now) {
+		t.Fatal("borrowed transport proof from another account")
+	}
+	account["lastTransportActivityAt"] = 135001
+	if !channelAgentReadyAt(scope, snap, now) {
+		t.Fatal("current account's post-resume liveness was ignored")
+	}
+	other["accountId"] = "alice-coach"
+	if channelAgentReadyAt(scope, snap, now) {
+		t.Fatal("ambiguous account reported ready")
+	}
+	accounts["mattermost"] = []any{account}
+	for key, value := range map[string]any{"connected": false, "running": false, "ingressUnavailable": true, "lifecycle": "starting", "lastError": "disconnected"} {
+		previous := account[key]
+		account[key] = value
+		if channelAgentReadyAt(scope, snap, now) {
+			t.Errorf("transport activity overrode %s=%v", key, value)
+		}
+		account[key] = previous
+	}
 	// OpenClaw reports connected on WebSocket open, before authentication.
-	account["lastConnectedAt"] = json.Number("120001")
+	account["lastConnectedAt"] = json.Number("135001")
 	account["lifecycle"] = "starting"
 	if ChannelAgentReady(scope, snap) {
 		t.Fatal("unauthenticated socket reported ready")

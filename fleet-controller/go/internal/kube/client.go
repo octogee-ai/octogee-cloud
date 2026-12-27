@@ -477,11 +477,26 @@ func (c *Client) PatchJSONMerge(ctx context.Context, path string, patch any, out
 }
 
 func (c *Client) Delete(ctx context.Context, path string, query map[string]string) (bool, error) {
+	return c.DeleteWithOptions(ctx, path, query, nil)
+}
+
+func (c *Client) DeleteWithOptions(ctx context.Context, path string, query map[string]string, body any) (bool, error) {
+	headers := map[string]string{"Accept": "application/json"}
+	var raw []byte
+	if body != nil {
+		var err error
+		raw, err = json.Marshal(body)
+		if err != nil {
+			return false, err
+		}
+		headers["Content-Type"] = "application/json"
+	}
 	err := c.doJSON(ctx, HTTPRequest{
 		Method:  http.MethodDelete,
 		Path:    path,
 		Query:   query,
-		Headers: map[string]string{"Accept": "application/json"},
+		Headers: headers,
+		Body:    raw,
 	}, nil)
 	if err != nil {
 		if IsNotFoundError(err) {

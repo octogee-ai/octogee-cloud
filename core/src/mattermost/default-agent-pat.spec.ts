@@ -89,15 +89,18 @@ describe("mintAndPersistDefaultAgentToken", () => {
     });
   });
 
-  it("returns null without writing when the agent user id or minted token is missing", async () => {
+  it("returns null without writing when the agent user id is missing", async () => {
     const d = deps();
     d.mmApiCall = mm({ mintResult: { token: "default-agent-pat" } });
 
     await expect(mintAndPersistDefaultAgentToken(mintDeps(d), "uid-coach", "")).resolves.toBeNull();
     expect(d.mmApiCall).not.toHaveBeenCalled();
     expect(d.put).not.toHaveBeenCalled();
+  });
 
-    d.mmApiCall = mm({ mintResult: { ok: true } });
+  it.each([{ mintError: new Error("mint failed") }, { mintResult: {} }])("never stores a failed mint", async (response) => {
+    const d = deps();
+    d.mmApiCall = mm(response);
     await expect(mintAndPersistDefaultAgentToken(mintDeps(d), "uid-coach", "mm-coach")).resolves.toBeNull();
     expect(d.put).not.toHaveBeenCalled();
   });

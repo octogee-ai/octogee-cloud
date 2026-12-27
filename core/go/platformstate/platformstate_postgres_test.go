@@ -2,6 +2,7 @@ package platformstate
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -35,7 +36,7 @@ func openTestPool(t *testing.T, schema string) (*Store, func()) {
 		pool.Close()
 		t.Fatalf("Migrate 1: %v", err)
 	}
-	if res1.Version != 41 || len(res1.Applied) != 41 {
+	if res1.Version != 42 || len(res1.Applied) != 42 {
 		pool.Close()
 		t.Fatalf("unexpected migration 1 result: %+v", res1)
 	}
@@ -47,7 +48,7 @@ func openTestPool(t *testing.T, schema string) (*Store, func()) {
 		pool.Close()
 		t.Fatalf("Migrate 2 (idempotent): %v", err)
 	}
-	if res2.Version != 41 || len(res2.Applied) != 0 {
+	if res2.Version != 42 || len(res2.Applied) != 0 {
 		pool.Close()
 		t.Fatalf("expected idempotent 2nd migrate, got %+v", res2)
 	}
@@ -147,6 +148,17 @@ func TestPostgresPlatformStateEndToEnd(t *testing.T) {
 		Payload:     map[string]any{"v": 1},
 	}); err != nil {
 		t.Fatalf("CreateInitialRelease: %v", err)
+	}
+	gwRoot, err := store.Gateways.GetRoot(ctx, "shared-a")
+	if err != nil || gwRoot == nil {
+		t.Fatalf("GetRoot: %+v err=%v", gwRoot, err)
+	}
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, "shared-a", "kid-1", "-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----", 1005, gwRoot.Revision); err != nil {
+		t.Fatalf("PutTurnCapabilityKey: %v", err)
+	}
+	gotTurnKey, err := store.Gateways.GetTurnCapabilityKey(ctx, "shared-a")
+	if err != nil || gotTurnKey == nil || gotTurnKey.KID != "kid-1" || gotTurnKey.UpdatedAt != 1005 {
+		t.Fatalf("GetTurnCapabilityKey: %+v err=%v", gotTurnKey, err)
 	}
 	nextRel, err := store.Gateways.AppendRelease(ctx, AppendGatewayReleaseInput{
 		GatewayID:             "shared-a",
@@ -254,5 +266,103 @@ func TestPostgresPlatformStateEndToEnd(t *testing.T) {
 	sweep, err := store.SweepExpired(ctx, 1000, 10)
 	if err != nil || sweep.Operations != 1 {
 		t.Fatalf("SweepExpired: %+v err=%v", sweep, err)
+	}
+}
+
+func TestPostgresGatewayDeleteCascadesTurnCapabilityKey(t *testing.T) {
+	store, cleanup := openTestPool(t, "platform_state_turn_key_cascade_test")
+	defer cleanup()
+	ctx := context.Background()
+
+	const gatewayID = "shared-reuse"
+	createGateway := func(createdAt int64) string {
+		t.Helper()
+		if err := store.Gateways.CreateRoot(ctx, map[string]any{
+			"gatewayId":           gatewayID,
+			"createdAt":           createdAt,
+			"createdBy":           "op",
+			"updatedAt":           createdAt,
+			"updatedBy":           "op",
+			"latestRelease":       1,
+			"desiredRelease":      1,
+			"desiredStatus":       "running",
+			"configSchemaVersion": 1,
+			"gatewayClass":        "shared",
+			"imageProfile":        "standard",
+		}); err != nil {
+			t.Fatalf("CreateRoot(%d): %v", createdAt, err)
+		}
+		root, err := store.Gateways.GetRoot(ctx, gatewayID)
+		if err != nil || root == nil {
+			t.Fatalf("GetRoot(%d): %+v err=%v", createdAt, root, err)
+		}
+		return root.Revision
+	}
+
+	err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-orphan", "-----BEGIN PUBLIC KEY-----\norphan\n-----END PUBLIC KEY-----", 900, "1")
+	var missing *MissingRecordError
+	if !errors.As(err, &missing) {
+		t.Fatalf("expected MissingRecordError inserting key without gateway row, got %v", err)
+	}
+
+	oldRev := createGateway(1000)
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-old", "-----BEGIN PUBLIC KEY-----\nold\n-----END PUBLIC KEY-----", 1005, oldRev); err != nil {
+		t.Fatalf("PutTurnCapabilityKey(old): %v", err)
+	}
+	got, err := store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+	if err != nil || got == nil || got.KID != "kid-old" {
+		t.Fatalf("GetTurnCapabilityKey(old) = %+v, err=%v", got, err)
+	}
+
+	if err := store.Gateways.DeleteRoot(ctx, gatewayID, nil); err != nil {
+		t.Fatalf("DeleteRoot: %v", err)
+	}
+	got, err = store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+	if err != nil || got != nil {
+		t.Fatalf("expected turn capability key to cascade-delete with gateway, got %+v err=%v", got, err)
+	}
+
+	newRev := createGateway(2000)
+	if newRev == oldRev {
+		t.Fatalf("expected distinct gateway revision after recreate, both were %q", newRev)
+	}
+	got, err = store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+	if err != nil || got != nil {
+		t.Fatalf("expected reused gateway ID to start without predecessor key, got %+v err=%v", got, err)
+	}
+
+	// Delayed publication carrying the predecessor gateway's revision must be rejected.
+	err = store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-old-delayed", "-----BEGIN PUBLIC KEY-----\ndelayed\n-----END PUBLIC KEY-----", 2001, oldRev)
+	var fenceErr *FenceMismatchError
+	if !errors.As(err, &fenceErr) || fenceErr.Fence != "revision" || fenceErr.Expected != oldRev || fenceErr.Actual != newRev {
+		t.Fatalf("expected FenceMismatchError on delayed predecessor publication, got %v", err)
+	}
+	got, err = store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+	if err != nil || got != nil {
+		t.Fatalf("expected replacement gateway to remain without key after rejected delayed write, got %+v err=%v", got, err)
+	}
+
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-new", "-----BEGIN PUBLIC KEY-----\nnew\n-----END PUBLIC KEY-----", 2005, newRev); err != nil {
+		t.Fatalf("PutTurnCapabilityKey(new): %v", err)
+	}
+	got, err = store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+	if err != nil || got == nil || got.KID != "kid-new" {
+		t.Fatalf("GetTurnCapabilityKey(new) = %+v, err=%v", got, err)
+	}
+
+	// Key rotation under the same gateway revision advances updatedAt and rejects older replays.
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-rotated", "-----BEGIN PUBLIC KEY-----\nrotated\n-----END PUBLIC KEY-----", 3000, newRev); err != nil {
+		t.Fatalf("PutTurnCapabilityKey(rotated): %v", err)
+	}
+	var staleErr *FenceMismatchError
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-new", "-----BEGIN PUBLIC KEY-----\nnew\n-----END PUBLIC KEY-----", 2005, newRev); !errors.As(err, &staleErr) || staleErr.Fence != "updatedAt" {
+		t.Fatalf("expected FenceMismatchError(updatedAt) replaying older key after rotation, got %v", err)
+	}
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-rotated", "-----BEGIN PUBLIC KEY-----\nrotated\n-----END PUBLIC KEY-----", 2500, newRev); err != nil {
+		t.Fatalf("expected idempotent replay of identical rotated key to succeed, got %v", err)
+	}
+	got, err = store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+	if err != nil || got == nil || got.KID != "kid-rotated" || got.UpdatedAt != 3000 {
+		t.Fatalf("GetTurnCapabilityKey(after replay) = %+v, err=%v", got, err)
 	}
 }

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -522,7 +523,11 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	})
 	deployments := &deploymentReconciler{fleet: fleet, routinesDir: "/app/fleet-controller", emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, sharedSecrets: sharedSecrets, cache: informerCache, store: store, env: env, namespace: namespace, gatewayNamespace: gatewayNamespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
 	if project := env["GATEWAY_COMPUTE_PROJECT_ID"]; project != "" {
-		deployments.vm = compute.NewGCEVmClient(compute.NewComputeHTTPClient(project, &compute.MetadataTokenProvider{}, nil))
+		client := compute.NewGCEVmClient(compute.NewComputeHTTPClient(project, &compute.MetadataTokenProvider{}, nil))
+		client.Claim = func(ctx context.Context, project, zone, name string, send func(context.Context) error) error {
+			return store.WithVMClaim(ctx, project, zone, name, func(ctx context.Context, _ *platformstate.Store) error { return send(ctx) })
+		}
+		deployments.vm = client
 	}
 	if provisioning != nil {
 		deployments.initializeSharedConfig = provisioning.InitializeSharedSystemConfig
@@ -551,10 +556,11 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			return nil, fmt.Errorf("configure sleep driver: %w", drvErr)
 		}
 	}
+	targetGatewayNS := deployments.gatewayNS()
 	sleepSupervisor := &SupervisorSleepClient{
 		PrivateKey: env["FLEET_CONTROLLER_PRIVATE_KEY"],
 		Port:       valueOr(env["FLEET_CONTROLLER_PORT"], "3003"),
-		Namespace:  namespace,
+		Namespace:  targetGatewayNS,
 		Now:        nowFn,
 	}
 	sleepOrchestrator := adminapi.NewSleepWakeOrchestrator(adminapi.SleepWakeOrchestratorDeps{
@@ -562,7 +568,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Driver:         drv,
 		Supervisor:     sleepSupervisor,
 		TryLockGateway: deployments.tryGatewayMutation,
-		Namespace:      namespace,
+		Namespace:      targetGatewayNS,
 		OwnerIdentity:  leaderCfg.Identity,
 		Now:            nowFn,
 		Log:            logFn,
@@ -616,13 +622,18 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		if idleSleepMs <= 0 {
 			idleSleepMs = int64(parsePositiveDurationMs(env, "SLEEP_IDLE_MS", time.Duration(loops.DefaultIdleSleepMs)*time.Millisecond) / time.Millisecond)
 		}
+		var reaperKubeClient sleepdriver.KubeRESTClient
+		if k8sClient != nil {
+			reaperKubeClient = k8sClient
+		}
 		sleepReaper := loops.NewSleepReaper(loops.SleepReaperDeps{
 			Store:          &loops.PlatformSleepReaperStore{Store: store},
 			Driver:         drv,
+			KubeClient:     reaperKubeClient,
 			Supervisor:     sleepSupervisor,
 			WakeGateway:    deployments.wakeGateway,
 			TryLockGateway: deployments.tryGatewayMutation,
-			Namespace:      namespace,
+			Namespace:      targetGatewayNS,
 			OwnerIdentity:  leaderCfg.Identity,
 			IdleSleepMs:    idleSleepMs,
 			Now:            nowFn,
@@ -1049,6 +1060,7 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 	port := valueOr(d.env["FLEET_CONTROLLER_PORT"], "3003")
 	var records map[string]platformstate.FleetRegistryRecord
 	var isolated map[string]bool
+	var skipped skippedHeartbeats
 	var nsMu sync.RWMutex
 	var gatewayNSByID map[string]string
 	resolveNS := func(id string) string {
@@ -1061,6 +1073,14 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 		return d.gatewayNS()
 	}
 	client := &heartbeat.FleetStateClient{PrivateKey: d.env["FLEET_CONTROLLER_PRIVATE_KEY"], ResolveBaseURL: func(id string) string { return fleetURL(records[id], resolveNS(id), port) }, Logger: logger, Now: nowFn}
+	client.WakeCoach = func(id string) (string, string) {
+		rt := records[id]
+		if slug := wakeCoachSlug(rt); isolated[id] && slug != "" {
+			// Never join an in-flight probe for a prior assignment or mount.
+			return slug, fmt.Sprintf("%x", sha256.Sum256([]byte(rt.WakeAssignment+":"+rt.WakeGeneration())))
+		}
+		return "", ""
+	}
 	return heartbeat.PollerDeps{
 		ListGatewayIDs: func(ctx context.Context) ([]string, error) {
 			roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
@@ -1094,18 +1114,57 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			report := heartbeatReport(id, ns, rec)
 			if runtime := records[id]; value(runtime.Runtime) == "gce-vm" {
 				report["internalUrl"] = fleetURL(runtime, ns, "18789")
+				if isolated[id] {
+					now := nowFn().UnixMilli()
+					recordWakeCoach(report, runtime, rec, now)
+					if runtime.Lifecycle == "provisioning" && runtime.WakeAssignment == "" && runtime.VMInstance["firstOperatorHome"] != nil {
+						// Preserve negative evidence too. Heartbeats are deep merged.
+						report["emptyPrelaunchRoster"] = rec.EmptyRoster && !rec.HasAssignment && rec.CoachMount == "" &&
+							heldPrelaunchReport(report, number(runtime.VM["startedAt"]), now, false)
+					}
+				}
 			}
-			if sameHeartbeat(records[id].Heartbeat, report, nowFn().UnixMilli()) {
+			rt := records[id]
+			// Even an identical legacy response must refresh a heartbeat
+			// that predates this boot or came from a nonparticipating writer.
+			_, gated := report["coachReadyForBoot"]
+			fresh := rt.WakeReceiptCurrent() && number(rt.Heartbeat["lastHeartbeatAt"]) >= number(rt.VM["startedAt"])
+			// An assigned guest reporting no mount can race a confirmation
+			// even if it was empty at poll start. Fence that observation in
+			// the database. Idle unassigned guests retain normal deduplication.
+			if empty, prelaunch := report["emptyPrelaunchRoster"].(bool); prelaunch && (!empty || !currentEmptyPrelaunch(rt.Heartbeat)) {
+				// A negative sample can overlap an empty poll even if the
+				// roster was already occupied when we began.
+				fresh = false
+			}
+			unmounted := gated && rt.HasWakeOwner() && rec.HasAssignment && len(rec.MountedCustomers) == 0
+			if !unmounted && (!gated || fresh) && sameHeartbeat(rt.Heartbeat, report, nowFn().UnixMilli()) {
 				return nil
 			}
-			prevKey := heartbeatWakeKey(records[id].Heartbeat)
-			if err := store.FleetRegistry.RecordHeartbeat(ctx, id, report); err != nil {
+			before, after := rt.Heartbeat, report
+			var result error
+			if gated {
+				written, err := store.RecordWakeHeartbeat(ctx, rt, report)
+				if err != nil {
+					return err
+				}
+				if written.Skipped != "" {
+					skipped.log(logger, id, written.Skipped, nowFn())
+					return heartbeat.ErrObservationSuperseded
+				}
+				// A replay can revoke readiness on top of a newer heartbeat.
+				// Notify on the committed transition, not the poll snapshot.
+				before, after = written.Before, written.After
+				if written.RevocationOnly {
+					result = heartbeat.ErrObservationSuperseded
+				}
+			} else if err := store.FleetRegistry.RecordHeartbeat(ctx, id, report); err != nil {
 				return err
 			}
-			if prevKey != heartbeatWakeKey(report) {
+			if heartbeatWakeKey(before) != heartbeatWakeKey(after) {
 				d.notifyGatewayTransition(ctx, id)
 			}
-			return nil
+			return result
 		},
 		ReadAssignedSlugs: store.Users.ListSlugsByGateway,
 		ListActiveMigrations: func(ctx context.Context) ([]heartbeat.ActiveMigrationSource, error) {

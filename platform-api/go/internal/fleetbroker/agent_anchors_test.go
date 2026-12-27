@@ -298,13 +298,21 @@ func freshFixture(t *testing.T, shared bool) (*anchorFixture, middleware.BoundTe
 	return f, b, FleetDeps{Store: f, Now: func() time.Time { return time.UnixMilli(1000000) }}, recoveryObject{"revisionId": "gw2", "uid": "u1", "slug": "alice", "configuredAgentIds": []string{"octogee-alice-coach"}, "freshRuntimeStoreRestore": recoveryObject{"attemptId": "a", "assignmentEpoch": 3, "migrationId": "mig-test"}}
 }
 func TestFreshAgentAnchors(t *testing.T) {
-	for _, kind := range []string{"shared", "isolated"} {
+	for _, kind := range []string{"shared", "operator", "isolated"} {
 		t.Run(kind, func(t *testing.T) {
-			f, b, d, body := freshFixture(t, kind == "shared")
+			f, b, d, body := freshFixture(t, kind != "isolated")
 			call := func(route string, status int) recoveryObject {
 				t.Helper()
 				raw, _ := json.Marshal(body)
 				return postFleet(t, d, b, "/agent-anchors/"+route, string(raw), status)
+			}
+			if kind == "operator" {
+				operatorRebuildFixture(f.operation, "saved")
+				call("read", 403)
+				f.operation.Output["phase"] = "holding"
+				f.operation.Input["source"] = "continuous-placement-policy"
+				call("read", 403)
+				delete(f.operation.Input, "source")
 			}
 			user := asObject(postFleet(t, d, b, "/user-snapshot", `{"uid":"u1"}`, 200)["user"])
 			if user["gatewayId"] != "gw2" || user["runtimeMutationFenced"] != true || asObject(user["restoreAuthority"])["migrationId"] != "mig-test" {

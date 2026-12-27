@@ -14,6 +14,7 @@ const (
 	maxReservedOutputTokens     = 65536.0
 	charsPerTokenEstimate       = 4.0
 	fallbackReservationUsd      = 0.01
+	maxFiniteReservationUsd     = 1e18
 )
 
 type GateDecision struct {
@@ -82,7 +83,7 @@ func EstimateRequestReservationUsd(input EstimateRequestReservationInput) float6
 	outputTokens := 0.0
 	if input.Purpose != model.PurposeEmbeddings {
 		if input.MaxOutputTokens != nil && !math.IsNaN(*input.MaxOutputTokens) && !math.IsInf(*input.MaxOutputTokens, 0) && *input.MaxOutputTokens > 0 {
-			outputTokens = math.Min(math.Ceil(*input.MaxOutputTokens), maxReservedOutputTokens)
+			outputTokens = math.Ceil(*input.MaxOutputTokens)
 		} else {
 			outputTokens = defaultReservedOutputTokens
 		}
@@ -102,8 +103,11 @@ func EstimateRequestReservationUsd(input EstimateRequestReservationInput) float6
 		InputTokens:  inputTokens,
 		OutputTokens: outputTokens,
 	}, ttl)
-	if err != nil || math.IsNaN(cost.Total) || math.IsInf(cost.Total, 0) || cost.Total <= 0 {
+	if err != nil || math.IsNaN(cost.Total) || cost.Total <= 0 {
 		return fallbackReservationUsd
+	}
+	if math.IsInf(cost.Total, 1) || cost.Total > maxFiniteReservationUsd {
+		return maxFiniteReservationUsd
 	}
 	return cost.Total
 }

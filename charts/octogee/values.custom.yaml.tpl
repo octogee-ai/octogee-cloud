@@ -38,8 +38,8 @@ cloud-sql-proxy:
 mattermost:
   image:
     repository: us-central1-docker.pkg.dev/octogee/octogee/mattermost
-    tag: "12.0.1-octogee-4ee2e9ab"
-    digest: "sha256:6fa50729743aaf50e839e33d33c709bdf3cbdbde718b0306cb9574f112fdf2a4"
+    tag: "12.0.1-octogee-5178d31"
+    digest: "sha256:66b8e37865fbcd4f5ed3f5057210df2696e979188691870507479cce004a1b1f"
   db:
     host: cloud-sql-proxy
     name: mattermost___DB_SLUG__

@@ -24,6 +24,7 @@ type committedGuestMove struct {
 	vm              *warmVM
 	sends           map[string]int
 	stopAfterCommit bool
+	duringFinal     func()
 }
 
 func (c *committedGuestMove) guestIP() string { return "10.1.1.2" }
@@ -44,6 +45,9 @@ func (c *committedGuestMove) serve(req *http.Request) (*http.Response, error) {
 	case "prepare-rsync-import", "push-rsync-state", "finish-rsync-import":
 		rsp["imported"], rsp["certificatePem"], rsp["port"] = true, "fixture", 4321
 		action += "-" + fmt.Sprint(body["mode"])
+		if action == "finish-rsync-import-final" && c.duringFinal != nil {
+			c.duringFinal()
+		}
 		if action == "finish-rsync-import-final" && !c.returning {
 			op := c.load()
 			rsp["builderHandoff"] = map[string]any{"uid": c.uid, "slug": slug, "migrationId": "mig-" + c.opID, "sourceGatewayId": c.shared, "gatewayId": c.iso, "sourceEpoch": 1, "claimStartedAt": *op.StartedAt, "targetPodUid": compute.GatewayVMPodName(c.iso, "123"), "systemConfigCommit": strings.Repeat("a", 40), "transferAttemptId": body["transferAttemptId"]}
@@ -395,5 +399,31 @@ func TestPostgresCommittedActivationWithAnUnstartableGuest(t *testing.T) {
 	}
 	if end.op.StallPark == nil || value(end.op.WaitingOn) == "" {
 		t.Fatalf("the committed activation was not parked for an operator: %+v", end.op)
+	}
+}
+
+func TestPostgresReturnFinishesWhileItsGatewaysRecordErrors(t *testing.T) {
+	t.Parallel()
+	c := newCommittedGuestMove(t, true)
+	report := func(gateway string) {
+		c.check(c.db.Gateways.PatchRoot(c.ctx, gateway, map[string]any{"lastError": map[string]any{"slug": "another-user", "message": "provisioning failed", "at": platformstate.ServerNowMarker}}, nil))
+	}
+	c.duringFinal = func() { report(c.shared) }
+	sm := c.move()
+	park, parks := sm.Park, 0
+	sm.Park = func(ctx context.Context, s migration.MoveState, stop *compute.GuestDisks, check func(context.Context) error) error {
+		err := park(ctx, s, stop, check)
+		parks++
+		report(c.iso)
+		return err
+	}
+	end := c.drive(sm, time.Hour)
+	root, err := c.db.Gateways.GetRoot(c.ctx, c.iso)
+	c.check(err)
+	if end.op.Status != "succeeded" || end.served != c.shared || root.DesiredStatus != "paused" {
+		t.Fatal("the return did not finish", end.op.Status, lastStep(end.op), end.lastErr, end.served, root.DesiredStatus)
+	}
+	if finals := c.sends["finish-rsync-import-final@10.2.0.2"]; finals != 1 || parks == 0 {
+		t.Fatal("the final transfer ran again or the source was never parked", finals, parks)
 	}
 }

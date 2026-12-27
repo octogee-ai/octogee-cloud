@@ -259,9 +259,6 @@ describe("cell-aware credentials, handoffs, erasure, and cross-cell refusal", ()
             if (sql.includes("SELECT pg_try_advisory_xact_lock")) {
               return { rowCount: 1, rows: [{ acquired: true }] };
             }
-            if (sql.includes("SELECT rolconnlimit")) {
-              return { rowCount: 1, rows: [{ rolconnlimit: 16 }] };
-            }
             return { rowCount: 0, rows: [] };
           },
           release: () => undefined,

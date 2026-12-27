@@ -49,6 +49,7 @@ const (
 	DefaultTicketCacheMaxEntries    = 1024
 	maxOpaqueTicketLength           = 512
 	maxOpaqueTicketsPerRequest      = 4
+	maxSSEEventBytes                = 16 * 1024 * 1024
 
 	DefaultEdgeSessionCookieName     = "octogee_gw_session"
 	DefaultOpenClawSessionCookieName = "__Secure-octogee-openclaw"
@@ -147,9 +148,10 @@ type wakeFlight struct {
 }
 
 type gatewayActivity struct {
-	activeConnections atomic.Int64
-	lastActivityMs    atomic.Int64
-	dirty             atomic.Bool
+	activeConnections int64
+	lastActivityMs    int64
+	dirty             bool
+	inFlightFlushes   int
 }
 
 // SleepWakeCoordinator maintains a lock-free view of gateway sleep state from
@@ -333,14 +335,14 @@ func parseHMACSecrets(raw string) [][]byte {
 		if b64, ok := strings.CutPrefix(s, "base64:"); ok {
 			if dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64)); err == nil && len(dec) > 0 {
 				out = append(out, dec)
-				continue
 			}
+			continue
 		}
 		if hx, ok := strings.CutPrefix(s, "hex:"); ok {
 			if dec, err := hex.DecodeString(strings.TrimSpace(hx)); err == nil && len(dec) > 0 {
 				out = append(out, dec)
-				continue
 			}
+			continue
 		}
 		out = append(out, []byte(s))
 	}
@@ -892,10 +894,20 @@ func NewSleepWakeCoordinator(opts SleepWakeOptions) *SleepWakeCoordinator {
 			IdleConnTimeout:     60 * time.Second,
 		}
 		if httpClient == nil {
-			httpClient = &http.Client{Transport: ownTransport}
+			httpClient = &http.Client{
+				Transport: ownTransport,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
 		}
 		if sseHTTPClient == nil {
-			sseHTTPClient = &http.Client{Transport: ownTransport}
+			sseHTTPClient = &http.Client{
+				Transport: ownTransport,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
 		}
 	}
 
@@ -1046,12 +1058,19 @@ func (c *SleepWakeCoordinator) cacheVerifiedTicket(key [sha256.Size]byte, now ti
 	c.ticketCacheMu.Lock()
 	defer c.ticketCacheMu.Unlock()
 	if _, exists := c.ticketCache[key]; !exists {
-		if len(c.ticketCache) >= c.ticketCacheMaxEntries {
+		if len(c.ticketCache) >= c.ticketCacheMaxEntries || len(c.ticketCacheOrder) >= c.ticketCacheMaxEntries*2 {
 			for k, exp := range c.ticketCache {
 				if !exp.After(now) {
 					delete(c.ticketCache, k)
 				}
 			}
+			compacted := c.ticketCacheOrder[:0]
+			for _, k := range c.ticketCacheOrder {
+				if _, stillPresent := c.ticketCache[k]; stillPresent {
+					compacted = append(compacted, k)
+				}
+			}
+			c.ticketCacheOrder = compacted
 			for len(c.ticketCache) >= c.ticketCacheMaxEntries && len(c.ticketCacheOrder) > 0 {
 				oldest := c.ticketCacheOrder[0]
 				c.ticketCacheOrder = c.ticketCacheOrder[1:]
@@ -1153,7 +1172,7 @@ func (c *SleepWakeCoordinator) ValidateOrigin(rawOrigin string) error {
 		}
 	}
 	addr, err := netip.ParseAddr(u.Hostname())
-	if err != nil {
+	if err != nil || addr.Zone() != "" {
 		return ErrOriginNotAllowed
 	}
 	addr = addr.Unmap()
@@ -1217,6 +1236,12 @@ func (c *SleepWakeCoordinator) removeState(gatewayID string) {
 	delete(next, gatewayID)
 	c.states.Store(&next)
 	c.stateWriteMu.Unlock()
+
+	c.activityMu.Lock()
+	if entry := c.activity[gatewayID]; entry != nil && entry.activeConnections <= 0 && !entry.dirty && entry.inFlightFlushes == 0 {
+		delete(c.activity, gatewayID)
+	}
+	c.activityMu.Unlock()
 }
 
 func (c *SleepWakeCoordinator) applyAuthHeader(req *http.Request) error {
@@ -1323,18 +1348,21 @@ func (c *SleepWakeCoordinator) consumeSSEStream(lastEventID string) (receivedEve
 		return false, nextEventID, ra, fmt.Errorf("unexpected SSE HTTP status %d", resp.StatusCode)
 	}
 
-	reader := bufio.NewReaderSize(resp.Body, 64*1024)
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), maxSSEEventBytes)
 	var (
 		eventType string
 		eventID   string
 		hasID     bool
 		dataLines []string
+		dataBytes int
 	)
 
 	dispatch := func() {
 		if eventType == "" && len(dataLines) == 0 {
 			eventID = ""
 			hasID = false
+			dataBytes = 0
 			return
 		}
 		data := strings.Join(dataLines, "\n")
@@ -1389,44 +1417,46 @@ func (c *SleepWakeCoordinator) consumeSSEStream(lastEventID string) (receivedEve
 		eventID = ""
 		hasID = false
 		dataLines = dataLines[:0]
+		dataBytes = 0
 	}
 
-	for {
-		line, readErr := reader.ReadString('\n')
-		if len(line) > 0 {
-			line = strings.TrimRight(line, "\r\n")
-			if line == "" {
-				dispatch()
-			} else if strings.HasPrefix(line, ":") {
-				// SSE comment / keepalive (: keepalive)
-			} else {
-				field, val, hasColon := strings.Cut(line, ":")
-				if hasColon && strings.HasPrefix(val, " ") {
-					val = val[1:]
-				}
-				switch field {
-				case "event":
-					eventType = val
-				case "data":
-					dataLines = append(dataLines, val)
-				case "id":
-					if !strings.ContainsRune(val, '\x00') {
-						eventID = val
-						hasID = true
-					}
-				}
-			}
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			dispatch()
+			continue
 		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				if eventType != "" || len(dataLines) > 0 {
-					dispatch()
-				}
-				return receivedEvent, nextEventID, 0, io.EOF
+		if strings.HasPrefix(line, ":") {
+			// SSE comment / keepalive (: keepalive)
+			continue
+		}
+		field, val, hasColon := strings.Cut(line, ":")
+		if hasColon && strings.HasPrefix(val, " ") {
+			val = val[1:]
+		}
+		switch field {
+		case "event":
+			eventType = val
+		case "data":
+			dataBytes += len(val) + 1
+			if dataBytes > maxSSEEventBytes {
+				return receivedEvent, nextEventID, 0, errors.New("SSE event payload exceeded maximum size")
 			}
-			return receivedEvent, nextEventID, 0, readErr
+			dataLines = append(dataLines, val)
+		case "id":
+			if !strings.ContainsRune(val, '\x00') {
+				eventID = val
+				hasID = true
+			}
 		}
 	}
+	if scanErr := scanner.Err(); scanErr != nil {
+		return receivedEvent, nextEventID, 0, scanErr
+	}
+	if eventType != "" || len(dataLines) > 0 {
+		dispatch()
+	}
+	return receivedEvent, nextEventID, 0, io.EOF
 }
 
 // --- Single-Flight Hold-and-Wake & Bounded Concurrency ---
@@ -1664,20 +1694,16 @@ func (c *SleepWakeCoordinator) executeWake(ctx context.Context, gatewayID, reaso
 
 // --- Active Connection & Byte-Transfer Activity Tracker ---
 
-func (c *SleepWakeCoordinator) getOrCreateActivity(gatewayID string) *gatewayActivity {
-	c.activityMu.RLock()
+func (c *SleepWakeCoordinator) recordActivityLocked(gatewayID string, nowMs int64) *gatewayActivity {
 	entry := c.activity[gatewayID]
-	c.activityMu.RUnlock()
-	if entry != nil {
-		return entry
-	}
-	c.activityMu.Lock()
-	entry = c.activity[gatewayID]
 	if entry == nil {
 		entry = &gatewayActivity{}
 		c.activity[gatewayID] = entry
 	}
-	c.activityMu.Unlock()
+	if nowMs > entry.lastActivityMs {
+		entry.lastActivityMs = nowMs
+	}
+	entry.dirty = true
 	return entry
 }
 
@@ -1686,18 +1712,9 @@ func (c *SleepWakeCoordinator) RecordActivity(gatewayID string) {
 	if c == nil || gatewayID == "" {
 		return
 	}
-	entry := c.getOrCreateActivity(gatewayID)
-	nowMs := c.now().UnixMilli()
-	for {
-		prev := entry.lastActivityMs.Load()
-		if prev >= nowMs {
-			break
-		}
-		if entry.lastActivityMs.CompareAndSwap(prev, nowMs) {
-			break
-		}
-	}
-	entry.dirty.Store(true)
+	c.activityMu.Lock()
+	c.recordActivityLocked(gatewayID, c.now().UnixMilli())
+	c.activityMu.Unlock()
 }
 
 // TrackConnection increments the active connection counter for gatewayID across
@@ -1706,14 +1723,21 @@ func (c *SleepWakeCoordinator) TrackConnection(gatewayID string) func() {
 	if c == nil || gatewayID == "" {
 		return func() {}
 	}
-	entry := c.getOrCreateActivity(gatewayID)
-	entry.activeConnections.Add(1)
-	c.RecordActivity(gatewayID)
+	c.activityMu.Lock()
+	entry := c.recordActivityLocked(gatewayID, c.now().UnixMilli())
+	entry.activeConnections++
+	c.activityMu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			c.RecordActivity(gatewayID)
-			entry.activeConnections.Add(-1)
+			c.activityMu.Lock()
+			relMs := c.now().UnixMilli()
+			if relMs > entry.lastActivityMs {
+				entry.lastActivityMs = relMs
+			}
+			entry.dirty = true
+			entry.activeConnections--
+			c.activityMu.Unlock()
 		})
 	}
 }
@@ -1724,12 +1748,12 @@ func (c *SleepWakeCoordinator) ActiveConnections(gatewayID string) int64 {
 		return 0
 	}
 	c.activityMu.RLock()
-	entry := c.activity[gatewayID]
-	c.activityMu.RUnlock()
-	if entry == nil {
-		return 0
+	var count int64
+	if entry := c.activity[gatewayID]; entry != nil {
+		count = entry.activeConnections
 	}
-	return entry.activeConnections.Load()
+	c.activityMu.RUnlock()
+	return count
 }
 
 type activityTrackingReader struct {
@@ -1776,41 +1800,35 @@ func (c *SleepWakeCoordinator) FlushActivity(ctx context.Context) error {
 	if c == nil || c.controllerURL == "" {
 		return nil
 	}
-	nowMs := c.now().UnixMilli()
-
 	type pendingEntry struct {
 		gatewayID string
 		tsMs      int64
 		entry     *gatewayActivity
 	}
 
-	c.activityMu.RLock()
+	c.activityMu.Lock()
+	nowMs := c.now().UnixMilli()
 	pending := make([]pendingEntry, 0, len(c.activity))
 	for gwID, entry := range c.activity {
-		if entry.activeConnections.Load() > 0 {
-			for {
-				prev := entry.lastActivityMs.Load()
-				if prev >= nowMs {
-					break
-				}
-				if entry.lastActivityMs.CompareAndSwap(prev, nowMs) {
-					break
-				}
+		if entry.activeConnections > 0 {
+			if nowMs > entry.lastActivityMs {
+				entry.lastActivityMs = nowMs
 			}
-			entry.dirty.Store(true)
+			entry.dirty = true
 		}
-		if entry.dirty.Swap(false) {
-			ts := entry.lastActivityMs.Load()
-			if ts > 0 {
+		if entry.dirty {
+			entry.dirty = false
+			if entry.lastActivityMs > 0 {
+				entry.inFlightFlushes++
 				pending = append(pending, pendingEntry{
 					gatewayID: gwID,
-					tsMs:      ts,
+					tsMs:      entry.lastActivityMs,
 					entry:     entry,
 				})
 			}
 		}
 	}
-	c.activityMu.RUnlock()
+	c.activityMu.Unlock()
 
 	if len(pending) == 0 {
 		return nil
@@ -1830,13 +1848,30 @@ func (c *SleepWakeCoordinator) FlushActivity(ctx context.Context) error {
 			payload.Gateways[item.gatewayID] = item.tsMs
 		}
 		if err := c.postActivityBatch(ctx, payload); err != nil {
-			// Restore dirty flags so failed chunks retry on the next tick.
+			// Restore dirty flags under activityMu and release the in-flight pin
+			// so failed chunks retry on the next tick without being evicted.
+			c.activityMu.Lock()
 			for _, item := range chunk {
-				item.entry.dirty.Store(true)
+				item.entry.inFlightFlushes--
+				item.entry.dirty = true
+				if c.activity[item.gatewayID] == nil {
+					c.activity[item.gatewayID] = item.entry
+				}
 			}
+			c.activityMu.Unlock()
 			if firstErr == nil {
 				firstErr = err
 			}
+		} else {
+			c.activityMu.Lock()
+			for _, item := range chunk {
+				item.entry.inFlightFlushes--
+				cur := c.activity[item.gatewayID]
+				if cur == item.entry && cur.activeConnections <= 0 && !cur.dirty && cur.inFlightFlushes == 0 {
+					delete(c.activity, item.gatewayID)
+				}
+			}
+			c.activityMu.Unlock()
 		}
 	}
 	return firstErr

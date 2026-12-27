@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
@@ -60,6 +62,195 @@ describe("deployment target consumers", () => {
       expect(contents, script).not.toContain("us-central1");
       expect(contents, script).not.toContain("gke_octogee_");
       expect(contents, script).not.toContain("-docker.pkg.dev/octogee/octogee");
+    }
+  });
+
+  it("passes --dns-endpoint on every cluster get-credentials call across cluster and monitoring scripts", () => {
+    for (const script of [
+      "scripts/setup-monitoring.sh",
+      "scripts/setup-monitoring-iap.sh",
+      "scripts/verify-monitoring.sh",
+      "scripts/setup-mattermost.sh",
+      "scripts/setup-gitea.sh",
+      "scripts/ops/reconcile-gitea-org.sh",
+      "scripts/provision-namespace.sh",
+      "scripts/verify-env.sh",
+      "scripts/teardown-env.sh",
+    ]) {
+      const contents = source(script);
+      const invocations = contents.match(/gcloud container clusters get-credentials[\s\S]*?(?:\n(?![ \t]*--)|\s*>|\s*2>|\s*\|\||$)/g) ?? [];
+      expect(invocations.length, `${script} get-credentials count`).toBeGreaterThan(0);
+      for (const call of invocations) {
+        expect(call, `${script}: ${call}`).toContain("--dns-endpoint");
+      }
+    }
+
+    for (const sourcedScript of [
+      "scripts/setup-monitoring-secrets.sh",
+      "scripts/setup-secrets.sh",
+      "scripts/rotate-secret.sh",
+    ]) {
+      expect(source(sourcedScript), sourcedScript).toContain("lib/deployment-target.sh");
+    }
+
+    const binDir = mkdtempSync(`${tmpdir()}/octogee-dns-endpoint-`);
+    try {
+      const fakeGcloud = `${binDir}/gcloud`;
+      writeFileSync(fakeGcloud, '#!/usr/bin/env bash\nprintf "%s\\n" "$*"\n');
+      chmodSync(fakeGcloud, 0o755);
+      const helperPath = resolve(repoRoot, "scripts/lib/deployment-target.sh");
+      const out = execFileSync(
+        "bash",
+        ["-c", `source "${helperPath}" && gcloud container clusters get-credentials octogee-prod --region us-central1 --project octogee`],
+        { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
+      ).trim();
+      expect(out).toBe("container clusters get-credentials octogee-prod --region us-central1 --project octogee --dns-endpoint");
+
+      const alreadySet = execFileSync(
+        "bash",
+        ["-c", `source "${helperPath}" && gcloud container clusters get-credentials octogee-prod --region us-central1 --project octogee --dns-endpoint`],
+        { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
+      ).trim();
+      expect(alreadySet).toBe("container clusters get-credentials octogee-prod --region us-central1 --project octogee --dns-endpoint");
+
+      const withSeparateProjectFlag = execFileSync(
+        "bash",
+        ["-c", `source "${helperPath}" && gcloud --project octogee container clusters get-credentials octogee-prod --region us-central1`],
+        { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
+      ).trim();
+      expect(withSeparateProjectFlag).toBe("--project octogee container clusters get-credentials octogee-prod --region us-central1 --dns-endpoint");
+
+      const withEqualsAndQuietFlags = execFileSync(
+        "bash",
+        ["-c", `source "${helperPath}" && gcloud --project=octogee --quiet --log-http container clusters get-credentials octogee-prod --region us-central1`],
+        { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
+      ).trim();
+      expect(withEqualsAndQuietFlags).toBe("--project=octogee --quiet --log-http container clusters get-credentials octogee-prod --region us-central1 --dns-endpoint");
+
+      const nonGetCredentials = execFileSync(
+        "bash",
+        ["-c", `source "${helperPath}" && gcloud --project octogee container clusters list`],
+        { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
+      ).trim();
+      expect(nonGetCredentials).toBe("--project octogee container clusters list");
+
+      const withAccessTokenFile = execFileSync(
+        "bash",
+        ["-c", `source "${helperPath}" && gcloud --access-token-file /tmp/token container clusters get-credentials octogee-prod --region us-central1`],
+        { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
+      ).trim();
+      expect(withAccessTokenFile).toBe("--access-token-file /tmp/token container clusters get-credentials octogee-prod --region us-central1 --dns-endpoint");
+
+      const withInterleavedFlags = execFileSync(
+        "bash",
+        ["-c", `source "${helperPath}" && gcloud container --project octogee clusters --quiet get-credentials octogee-prod --region us-central1`],
+        { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
+      ).trim();
+      expect(withInterleavedFlags).toBe("container --project octogee clusters --quiet get-credentials octogee-prod --region us-central1 --dns-endpoint");
+
+      const callerFunctionPreserved = execFileSync(
+        "bash",
+        [
+          "-c",
+          [
+            'gcloud() { command gcloud --impersonate-service-account=caller@example.iam.gserviceaccount.com "$@"; }',
+            `source "${helperPath}"`,
+            `source "${helperPath}"`,
+            "gcloud container clusters get-credentials octogee-prod --region us-central1",
+            "gcloud secrets versions access latest --secret=example",
+          ].join(" && "),
+        ],
+        { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
+      )
+        .trim()
+        .split("\n");
+      expect(callerFunctionPreserved).toEqual([
+        "--impersonate-service-account=caller@example.iam.gserviceaccount.com container clusters get-credentials octogee-prod --region us-central1 --dns-endpoint",
+        "--impersonate-service-account=caller@example.iam.gserviceaccount.com secrets versions access latest --secret=example",
+      ]);
+    } finally {
+      rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not shadow a missing gcloud binary when sourcing deployment-target.sh or running monitoring preflights", () => {
+    const binDir = mkdtempSync(`${tmpdir()}/octogee-no-gcloud-`);
+    try {
+      symlinkSync(process.execPath, `${binDir}/node`);
+      for (const tool of [
+        "bash",
+        "basename",
+        "cat",
+        "date",
+        "dirname",
+        "env",
+        "grep",
+        "head",
+        "id",
+        "mktemp",
+        "printf",
+        "rm",
+        "sed",
+        "sh",
+        "tr",
+        "uname",
+      ]) {
+        const candidate = ["/bin", "/usr/bin"].map((dir) => `${dir}/${tool}`).find((p) => existsSync(p));
+        if (candidate) {
+          symlinkSync(candidate, `${binDir}/${tool}`);
+        }
+      }
+      for (const tool of ["kubectl", "helm", "openssl", "curl"]) {
+        const stub = `${binDir}/${tool}`;
+        writeFileSync(stub, "#!/usr/bin/env bash\nexit 0\n");
+        chmodSync(stub, 0o755);
+      }
+      const noGcloudPath = binDir;
+      const cleanEnv: NodeJS.ProcessEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([key]) => !key.startsWith("BASH_FUNC_")),
+      );
+      const helperPath = resolve(repoRoot, "scripts/lib/deployment-target.sh");
+
+      const checkWrapper = spawnSync(
+        "bash",
+        ["-c", `source "${helperPath}" && ! type -P gcloud >/dev/null 2>&1 && ! type -t gcloud >/dev/null 2>&1`],
+        { env: { ...cleanEnv, PATH: noGcloudPath }, encoding: "utf8" },
+      );
+      expect(checkWrapper.status, checkWrapper.stderr).toBe(0);
+
+      for (const script of [
+        "scripts/setup-monitoring.sh",
+        "scripts/setup-monitoring-iap.sh",
+        "scripts/verify-monitoring.sh",
+        "scripts/setup-monitoring-secrets.sh",
+      ]) {
+        const result = spawnSync(
+          "bash",
+          [resolve(repoRoot, script), "--env=test"],
+          {
+            env: {
+              ...cleanEnv,
+              PATH: noGcloudPath,
+            },
+            encoding: "utf8",
+          },
+        );
+        expect(result.status, `${script} stdout=${result.stdout} stderr=${result.stderr}`).toBe(1);
+        expect(result.stderr, script).toContain("gcloud is required");
+        expect(result.stderr, script).not.toContain("command not found");
+      }
+
+      // Even if a shell function named gcloud is already defined in the caller's environment,
+      // the monitoring preflight must reject it via type -P.
+      const shadowed = spawnSync(
+        "bash",
+        ["-c", `gcloud() { return 0; }; export -f gcloud; bash "${resolve(repoRoot, "scripts/setup-monitoring.sh")}" --env=test`],
+        { env: { ...cleanEnv, PATH: noGcloudPath }, encoding: "utf8" },
+      );
+      expect(shadowed.status, shadowed.stderr).toBe(1);
+      expect(shadowed.stderr).toContain("gcloud is required");
+    } finally {
+      rmSync(binDir, { recursive: true, force: true });
     }
   });
 

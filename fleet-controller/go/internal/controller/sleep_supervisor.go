@@ -68,7 +68,13 @@ func (c *SupervisorSleepClient) signedLifecyclePost(ctx context.Context, gateway
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	httpClient := &http.Client{Transport: c.Transport, Timeout: timeout}
+	httpClient := &http.Client{
+		Transport: c.Transport,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	base := c.baseURL(gatewayID, origin)
 	jobID := heartbeat.GatewayScopedJobID(opID, gatewayID)
 

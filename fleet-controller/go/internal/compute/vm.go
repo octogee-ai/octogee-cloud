@@ -116,6 +116,16 @@ type VmClient interface {
 
 type GCEVmClient struct {
 	HTTP *ComputeHTTPClient
+	// Claim serializes lifecycle requests with the orphan sweeper. Release
+	// once GCE accepts the operation so polling never holds a DB connection.
+	Claim func(context.Context, string, string, string, func(context.Context) error) error
+}
+
+func (c *GCEVmClient) submit(ctx context.Context, zone, name string, send func(context.Context) error) error {
+	if c.Claim == nil {
+		return send(ctx)
+	}
+	return c.Claim(ctx, c.HTTP.ProjectID, zone, name, send)
 }
 
 func NewGCEVmClient(httpClient *ComputeHTTPClient) *GCEVmClient {
@@ -394,7 +404,9 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 		}}
 	}
 	var op ComputeOperation
-	if err := c.HTTP.doJSON(ctx, false, http.MethodPost, c.instancePath(opts.Zone, ""), payload, &op); err != nil {
+	if err := c.submit(ctx, opts.Zone, opts.Name, func(ctx context.Context) error {
+		return c.HTTP.doJSON(ctx, false, http.MethodPost, c.instancePath(opts.Zone, ""), payload, &op)
+	}); err != nil {
 		return nil, err
 	}
 	if err := c.HTTP.WaitZoneOperation(ctx, false, opts.Zone, op.Name); err != nil {
@@ -405,7 +417,9 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 
 func (c *GCEVmClient) Start(ctx context.Context, zone, name string) error {
 	var op ComputeOperation
-	if err := c.HTTP.doJSON(ctx, false, http.MethodPost, c.instancePath(zone, name)+"/start", nil, &op); err != nil {
+	if err := c.submit(ctx, zone, name, func(ctx context.Context) error {
+		return c.HTTP.doJSON(ctx, false, http.MethodPost, c.instancePath(zone, name)+"/start", nil, &op)
+	}); err != nil {
 		return err
 	}
 	return c.HTTP.WaitZoneOperation(ctx, false, zone, op.Name)
@@ -429,7 +443,9 @@ func (c *GCEVmClient) Suspend(ctx context.Context, zone, name string) error {
 
 func (c *GCEVmClient) Resume(ctx context.Context, zone, name string) error {
 	var op ComputeOperation
-	if err := c.HTTP.doJSON(ctx, false, http.MethodPost, c.instancePath(zone, name)+"/resume", nil, &op); err != nil {
+	if err := c.submit(ctx, zone, name, func(ctx context.Context) error {
+		return c.HTTP.doJSON(ctx, false, http.MethodPost, c.instancePath(zone, name)+"/resume", nil, &op)
+	}); err != nil {
 		return err
 	}
 	return c.HTTP.WaitZoneOperation(ctx, false, zone, op.Name)
@@ -437,7 +453,9 @@ func (c *GCEVmClient) Resume(ctx context.Context, zone, name string) error {
 
 func (c *GCEVmClient) Delete(ctx context.Context, zone, name string) error {
 	var op ComputeOperation
-	err := c.HTTP.doJSON(ctx, false, http.MethodDelete, c.instancePath(zone, name), nil, &op)
+	err := c.submit(ctx, zone, name, func(ctx context.Context) error {
+		return c.HTTP.doJSON(ctx, false, http.MethodDelete, c.instancePath(zone, name), nil, &op)
+	})
 	if err != nil {
 		if IsNotFoundError(err) {
 			return nil

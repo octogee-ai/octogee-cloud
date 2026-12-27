@@ -58,6 +58,33 @@ func CheckDisklessWriter(ctx context.Context, tx *platformstate.Store, r platfor
 	return nil
 }
 
+// recordedWriter returns the root as it was before its writer was proven gone.
+// Only an uncommitted activation may read it, to return the user to the source.
+// A live writer is still required for every step towards the target.
+func recordedWriter(r *platformstate.GatewayRoot) *platformstate.GatewayRoot {
+	if r == nil || !diskless(*r) || r.EphemeralWriter["exclusion"] == nil {
+		return r
+	}
+	root := *r
+	root.EphemeralWriter = maps.Clone(r.EphemeralWriter)
+	delete(root.EphemeralWriter, "exclusion")
+	return &root
+}
+
+// DisklessTarget names the pod that holds the only copy of an uncommitted
+// activation. The move cannot continue once that pod is gone.
+func (s MoveState) DisklessTarget() (surge.SurgePod, bool) {
+	if !s.Request.Diskless || s.Request.BuilderLease == "" || s.Operation.Status != "running" || s.Operation.CutoverCommittedAt != nil {
+		return surge.SurgePod{}, false
+	}
+	return surge.SurgePod{UID: retirementText(s.Target.EphemeralWriter, "podUid"), Name: retirementText(s.Target.EphemeralWriter, "podName")}, true
+}
+
+func (m *moveSession) lostDisklessTarget() bool {
+	_, uncommitted := m.DisklessTarget()
+	return m.TargetGone && uncommitted
+}
+
 func disklessPin(r platformstate.GatewayRoot) map[string]any {
 	return map[string]any{"gatewayId": r.GatewayID, "sizeGiB": float64(*r.Allocation.EphemeralHomeGiB), "writer": r.EphemeralWriter}
 }

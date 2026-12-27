@@ -70,45 +70,26 @@ func (d *deploymentReconciler) sharedEvictionProof(ctx context.Context, tx *plat
 	if root == nil || root.GatewayClass != "shared" || root.DesiredStatus != "running" || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || root.RetirementClaim != nil || root.RuntimeRestartFence != nil {
 		return none, errDeletionChanged
 	}
-	moves, err := tx.Journal.ListOperationsForUID(ctx, uid, "migrate-user", nil)
+	moves, err := tx.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"succeeded"})
 	if err != nil {
 		return none, err
 	}
-	if len(moves) != 2 {
-		return none, errDeletionChanged
+	// The pod keeps the receipt of the last departure only, and confirms the
+	// proof against it. Suspension retires the owner's computers afterwards.
+	var out, back platformstate.OperationRecord
+	for _, m := range moves {
+		if m.CompletedAt == nil {
+			continue
+		}
+		if m.Input["fromGatewayId"] == gateway && m.Output["sourcePodUid"] == pod.UID && (out.CompletedAt == nil || *m.CompletedAt > *out.CompletedAt) {
+			out = m
+		}
+		if m.Input["toGatewayId"] == gateway && nestedMap(m.Output, "targetEndpoint")["uid"] == pod.UID && (back.CompletedAt == nil || *m.CompletedAt > *back.CompletedAt) {
+			back = m
+		}
 	}
-	out, back := moves[0], moves[1]
-	if back.Input["source"] == "operator-isolated-gateway" {
-		out, back = back, out
-	}
-	guest := textField(out.Input, "toGatewayId")
-	if guest == "" || guest == gateway || out.Input["source"] != "operator-isolated-gateway" ||
-		value(back.Origin) != "operator" || back.Input["source"] != nil || !completedEvictionMove(out, uid, slug, gateway, guest) || !completedEvictionMove(back, uid, slug, guest, gateway) ||
-		*out.CompletedAt > *back.StartedAt || *back.CompletedAt > j.RequestedAt ||
-		out.Output["sourcePodUid"] != pod.UID || nestedMap(back.Output, "targetEndpoint")["uid"] != pod.UID ||
-		textField(out.Output, "targetPodUid") == "" || out.Output["targetPodUid"] != back.Output["sourcePodUid"] ||
-		nestedMap(back.Output, "nativeSourcePark")["parked"] != "suspended" {
-		return none, errDeletionChanged
-	}
-	builder, err := tx.Gateways.GetRoot(ctx, guest)
-	if err != nil {
-		return none, err
-	}
-	if builder == nil || builder.GatewayClass != "isolated" || value(builder.OwnerUID) != uid || value(builder.BuilderSlug) != slug || builder.DesiredStatus != "retired" {
-		return none, errDeletionChanged
-	}
-	retired, err := tx.Journal.GetOperation(ctx, textField(builder.RetirementClaim, "operationId"))
-	if err != nil {
-		return none, err
-	}
-	if retired == nil || retired.Kind != "retire-gateway" || retired.Status != "succeeded" || retired.Input["gatewayId"] != guest || !matchesRetirement(builder, *retired) || retired.CompletedAt == nil || *retired.CompletedAt < *back.CompletedAt || *retired.CompletedAt > j.RequestedAt {
-		return none, errDeletionChanged
-	}
-	rt, err := tx.FleetRegistry.Get(ctx, guest)
-	if err != nil {
-		return none, err
-	}
-	if rt != nil {
+	if !completedEvictionMove(out, uid, slug) || !completedEvictionMove(back, uid, slug) ||
+		*out.CompletedAt > *back.StartedAt || *back.CompletedAt > j.RequestedAt {
 		return none, errDeletionChanged
 	}
 	active, err := tx.Journal.ListOperationsForUID(ctx, uid, "", []string{"running", "pending"})
@@ -128,18 +109,19 @@ func (d *deploymentReconciler) sharedEvictionProof(ctx context.Context, tx *plat
 		return none, err
 	}
 	for _, task := range tasks {
-		if task.Slug == slug || task.SourceGatewayID == guest || task.TargetGatewayID == guest {
+		if task.Slug == slug {
 			return none, errDeletionChanged
 		}
 	}
 	return surge.SuspensionProof{UID: uid, DeletionID: j.DeletionID, PodUID: pod.UID, RetiredMigrationID: "mig-" + out.ID, ReturnedMigrationID: "mig-" + back.ID}, nil
 }
 
-func completedEvictionMove(m platformstate.OperationRecord, uid, slug, from, to string) bool {
-	return m.ID != "" && m.Kind == "migrate-user" && m.Status == "succeeded" && m.SupersededBy == nil && m.CancelledByDeletionID == nil && m.CancellationRequestedAt == nil &&
+func completedEvictionMove(m platformstate.OperationRecord, uid, slug string) bool {
+	from, to := textField(m.Input, "fromGatewayId"), textField(m.Input, "toGatewayId")
+	return from != "" && to != "" && from != to && m.ID != "" && m.Kind == "migrate-user" && m.Status == "succeeded" && m.SupersededBy == nil && m.CancelledByDeletionID == nil && m.CancellationRequestedAt == nil &&
 		m.RolledBack != nil && !*m.RolledBack && m.StartedAt != nil && *m.StartedAt > 0 && m.CutoverCommittedAt != nil && *m.CutoverCommittedAt >= *m.StartedAt && m.CompletedAt != nil && *m.CompletedAt >= *m.CutoverCommittedAt &&
 		m.SchedulerHandoffReleased != nil && *m.SchedulerHandoffReleased && m.SchedulerHandoffLost == nil && m.SchedulerHandoffReleasedAt != nil && *m.SchedulerHandoffReleasedAt == *m.CompletedAt &&
-		m.Input["uid"] == uid && m.Input["userSlug"] == slug && m.Input["fromGatewayId"] == from && m.Input["toGatewayId"] == to && value(m.GatewayID) == to && m.Output["sharedMoveVersion"] == "1" &&
+		m.Input["uid"] == uid && m.Input["userSlug"] == slug && value(m.GatewayID) == to && m.Output["sharedMoveVersion"] == "1" &&
 		m.SchedulerHandoff["uid"] == uid && m.SchedulerHandoff["slug"] == slug && m.SchedulerHandoff["fromGatewayId"] == from && m.SchedulerHandoff["toGatewayId"] == to &&
 		hasUnmountSource(m.Steps)
 }

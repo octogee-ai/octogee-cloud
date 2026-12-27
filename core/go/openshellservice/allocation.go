@@ -115,7 +115,7 @@ func parseEvidenceTime(raw *string) (time.Time, bool) {
 
 // Never join controller evidence into a worker's clock or deduplication
 // domain. Read both sources in the same snapshot and share the replay cap.
-func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, overlaps []string) (allocations, error) {
+func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, overlaps []string, offline bool) (allocations, error) {
 	var a allocations
 	// A raw row limit could hide the only overlapping allocation behind
 	// years of clean removals. Stream the owner snapshot with a separate
@@ -161,11 +161,16 @@ func readAllocations(ctx context.Context, tx pgx.Tx, q usage.Query, limit int, o
 		if err != nil {
 			return a, err
 		}
-		if err := a.readBatch(ctx, rows, q, limit); err != nil {
+		err = a.readBatch(ctx, rows, q, limit)
+		if err != nil || rows.CommandTag().RowsAffected() == 0 {
+			// Offline replay may retry at the compact limit or continue to
+			// the next closed day within this same repeatable-read view.
+			if offline && (err == nil || err == ErrReportLimit) {
+				if _, closeErr := tx.Exec(ctx, "CLOSE report_allocations"); closeErr != nil {
+					return a, closeErr
+				}
+			}
 			return a, err
-		}
-		if rows.CommandTag().RowsAffected() == 0 {
-			return a, nil
 		}
 	}
 }

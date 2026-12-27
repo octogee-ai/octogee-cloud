@@ -7,19 +7,25 @@ We have not tested the complete fleet workflow on a stock OpenClaw release.
 
 ## Which build does the fleet use?
 
-The [latest refresh](../gateway/openclaw-tarball/README.md#current-gateway-overlay)
-records the frozen upstream and signed overlay commits for each package pair.
+The [latest refresh](../gateway/openclaw-tarball/README.md#latest-gateway-refresh)
+records the frozen upstream and signed overlay commits for the current build.
 The [package pin](../gateway/openclaw-tarball/current.json) gives the release
-tag and SHA-256 hashes for OpenClaw and its Mattermost plugin.
+tag and SHA-256 hashes for OpenClaw, Mattermost and the Linux AOT archive.
 
 ## What octogee-cloud needs from OpenClaw
 
 | Operation | What the overlay adds | When we can remove it |
 | --- | --- | --- |
+| Load bundled JavaScript plugins on Bun | AOT 0003 ([#228206](https://github.com/openclaw/openclaw/pull/228206)) follows lazy imports. [Bun #51326](https://github.com/oven-sh/bun/pull/51326) tracks file URL query handling separately. | The native scanner follows the same lazy imports in the compiled runtime without losing query strings. |
+| Launch a standalone node host | AOT 0004 (closed [#230685](https://github.com/openclaw/openclaw/pull/230685)) lets a compiled executable start its own child without a JavaScript entry path. | Native child launch succeeds in the standalone image and normal Node launches still use the script entry. |
+| Recover and rewrite configuration | [#230591](https://github.com/openclaw/openclaw/pull/230591) selects PostgreSQL before bootstrap and preserves the first accepted config reduction. | Native recovery honors the configured engine and distinguishes accepted first writes from inherited truncation. |
+| Reload after agent removal | [#211130](https://github.com/openclaw/openclaw/pull/211130) avoids a full model rebuild. [#230576](https://github.com/openclaw/openclaw/pull/230576) settles superseded writes with waiting roots. | Native reload completes pending writes and leaves sibling runtimes intact under the same concurrency tests. |
+| Deliver Mattermost replies | [#186893](https://github.com/openclaw/openclaw/pull/186893) supports message actions and multiple attachments. [#230582](https://github.com/openclaw/openclaw/pull/230582) exposes final replies to message hooks. | Native actions, file delivery and final-reply events pass the hosted consumer checks. |
 | Archive transcripts while agents start | AOT patch 0005 retries read-only discovery once after a registry change. It refreshes custody before archival starts. | Remove after a single concurrent registration succeeds upstream and repeated changes safely defer writes. |
 | Order checkpoints across Bun workers | AOT patch 0006 selects a shared monotonic clock on Linux x64, keeps local waits on elapsed time and withdraws abandoned requests. | Remove after the packaged runtime passes interleaved and rollback probes, delayed authorization tests and PostgreSQL transcript recovery without the patch. |
 | Answer the first message after a restart or move | [Compile-time patch](../gateway/openclaw-tarball/aot/patches) 0007 lets the transcript index worker hold a database's first-open turn only while it opens the database. Before, it held the turn for its whole run and while it was queued. If the main thread needed the same turn to store a result, both waited until the 180-second limit. Patch 0008 logs which operation invalidated the schema check that makes the turn necessary. | Upstream passes the regression tests in patch 0007, which invalidate that check before the worker starts, at its first plan and while a second run is queued. |
 | Recover when the transcript index is not ready | Patch 0009 rebuilds the index a second time with the same model, for at most 60 seconds. If that fails too, the turn ends with a message instead of trying another model. Model provider errors still use the fallback chain. | Upstream retries locally and does not treat an unavailable index as a model failure. |
+| Confirm a retained Mattermost session after VM resume | AOT patch 0010 records the send time of a matching authenticated session ping on GCE. Fleet and Edge check the VM start and clock skew. | Remove when upstream exposes an equivalent post-resume confirmation and a retained socket passes immediate-send and readiness-gated tests. |
 | Prepare an agent database at startup | [#226726](https://github.com/openclaw/openclaw/pull/226726) (closed fork-only) retries once when a valid file appears between an unclaimed absence observation and the worker open. Explicit creation witnesses still fence competing writers. This is a fork-only exception to [upstream’s ownership policy](https://github.com/openclaw/openclaw/issues/183449#issuecomment-6525221697). | Native preparation accepts the valid concurrent file, refuses foreign bytes and preserves existing creation claims and owner boundaries. |
 | Reload plugins across agent workspaces | [#226727](https://github.com/openclaw/openclaw/pull/226727) reuses resolved regular POSIX parent paths during discovery (`-23.3%` reload after dropping the regressing uncaptured derived-index cache), [#230560](https://github.com/openclaw/openclaw/pull/230560) caches per-workspace metadata inputs on miss, and [#211122](https://github.com/openclaw/openclaw/pull/211122) reuses plugin metadata on agent-only reloads. | Upstream removes the repeated workspace/path work while preserving workspace selection, changed manifests, symlink handling and Doctor fleet reuse. |
 | Select an OpenShell workspace and image | Keep per-agent placement settings and the original placement metadata for later sandbox operations. | Upstream supports equivalent overrides, isolated workspaces and persisted placement. |
@@ -33,9 +39,15 @@ tag and SHA-256 hashes for OpenClaw and its Mattermost plugin.
 | Change a shared gateway account | Limit reloads to affected accounts when possible and wait for startup and cleanup when stopping one. | Upstream passes the same reload, interrupted startup and sibling-account checks. |
 | Reclaim workers | Share one deadline with the worker and reject late authorization. | Upstream workers enforce the same deadline and cancellation checks. |
 | Manage chat access | Revoke grants even when the new membership list is empty. Keep one session per Mattermost channel while preserving reply threads. | Upstream supports equivalent revocation and session scope, or Cloud adopts thread sessions. |
+| Suspend and wake isolated Builder gateways | [Fork #16](https://github.com/ceckert/openclaw/pull/16) on `ceckert:gateway-refresh-20261227-final` retains five operator-scoped methods (`channels.mattermost.suspend`, `channels.mattermost.resume`, `database.suspend`, `database.resume`, `cron.reconcileAfterSleep`). They pause Mattermost, release PostgreSQL resources and reconcile cron after wake. Mattermost recovery requires socket authentication and complete channel history. The regression suites are `extensions/mattermost/src/mattermost/monitor-sleep.test.ts`, `src/gateway/server-methods/sleep-lifecycle.test.ts` and `src/infra/gateway-postgres-owner.sleep.test.ts`. | Retire when native OpenClaw offers equivalent channel, database and cron lifecycle methods and passes the three regression suites. |
 
-Other changes support Mattermost actions and file sends, voice relay, desktop
-control, final-reply notifications and diagnostics. The
+Track [#219359](https://github.com/openclaw/openclaw/pull/219359) for SQLite FTS5
+fingerprints and [#211128](https://github.com/openclaw/openclaw/pull/211128)
+for persistent backup reads independently of the overlay. The native launcher
+size guard (#228198) and pruned-workspace staging (#228203) replace AOT
+patches 0001 and 0002.
+
+Other changes support voice relay, desktop control and diagnostics. The
 [build notes](../gateway/openclaw-tarball/README.md#retained-boundaries-and-removal-conditions)
 describe the removal tests. The npm distribution patch is a packaging change.
 

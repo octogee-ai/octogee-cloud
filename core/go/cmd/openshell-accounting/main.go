@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
@@ -25,11 +26,13 @@ import (
 
 type request struct {
 	usage.Query
+	Report     jsontext.Value       `json:"report"`
 	Generation *int64               `json:"expectedGeneration"`
 	Op         string               `json:"op"`
 	Expected   *int                 `json:"expectedRevision"`
 	Proofs     []service.ClockProof `json:"proofs"`
 	KeepDays   int                  `json:"keepDays"`
+	Lookback   int                  `json:"lookbackDays"`
 }
 
 func decode(input io.Reader) (request, error) {
@@ -68,7 +71,11 @@ func decode(input io.Reader) (request, error) {
 		}
 		r = read.request
 	}
-	if r.Op != "refresh" && (r.Expected != nil || r.Proofs != nil) || r.Op != "prune" && (r.KeepDays != 0 || r.Generation != nil) {
+	manual := r.Op == "refresh" || r.Op == "reindex"
+	if (r.Op == "verify") != (r.Report != nil) ||
+		!manual && r.Expected != nil || !manual && r.Op != "reconcile" && r.Op != "verify" && r.Proofs != nil ||
+		r.Op != "reconcile" && r.Op != "monitor" && r.Lookback != 0 ||
+		r.Op != "prune" && (r.KeepDays != 0 || r.Generation != nil) {
 		return r, pool.ErrInvalid
 	}
 	switch r.Op {
@@ -76,8 +83,16 @@ func decode(input io.Reader) (request, error) {
 		if r.Query != (usage.Query{Environment: "test"}) {
 			return r, pool.ErrInvalid
 		}
-	case "refresh":
-		if r.Expected == nil {
+	case "refresh", "reindex":
+		if r.Expected == nil || r.Op == "reindex" && (*r.Expected < 1 || *r.Expected > 64) {
+			return r, pool.ErrInvalid
+		}
+	case "reconcile", "monitor":
+		if r.FromMS != 0 || r.ToMS != 0 || r.Lookback < 1 || r.Lookback > 3 || r.TenantID == "" || r.BuilderID == "" {
+			return r, pool.ErrInvalid
+		}
+	case "verify":
+		if len(r.Proofs) == 0 || r.Report.Kind() != '{' {
 			return r, pool.ErrInvalid
 		}
 	case "read", "history":
@@ -93,6 +108,23 @@ func decode(input io.Reader) (request, error) {
 		return r, pool.ErrInvalid
 	}
 	return r, nil
+}
+
+// Format uses the shortest string escapes by default. Reorder object
+// keys too, without rounding integers or filling in omitted fields.
+func compareReport(raw jsontext.Value, witnessed service.WitnessedReport) (any, error) {
+	encoded, err := jsonv2.Marshal(witnessed.Report)
+	check := jsontext.Value(encoded)
+	order := jsontext.ReorderRawObjects(true)
+	if err != nil || raw.Format(order) != nil || check.Format(order) != nil || !bytes.Equal(raw, check) {
+		return nil, pool.ErrConflict
+	}
+	ms := witnessed.Report.BuilderMS
+	return struct {
+		service.WitnessedReport
+		BuilderSeconds string `json:"builderSeconds"`
+		Provisional    bool   `json:"provisional"`
+	}{witnessed, fmt.Sprintf("%d.%03d", ms/1000, ms%1000), true}, nil
 }
 
 func run(ctx context.Context, r request) (any, error) {
@@ -122,6 +154,8 @@ func run(ctx context.Context, r request) (any, error) {
 		return "installed", a.Install(ctx)
 	case "read", "history":
 		return a.Read(ctx, r.Query, r.Op == "history")
+	case "monitor":
+		return a.Monitor(ctx, r.TenantID, r.BuilderID, r.Lookback)
 	case "retention":
 		return a.Retention(ctx, r.TenantID, r.BuilderID)
 	case "prune":
@@ -132,18 +166,57 @@ func run(ctx context.Context, r request) (any, error) {
 			return nil, pool.ErrInvalid
 		}
 		a.Authority = key
+		if r.Op == "verify" {
+			witnessed, err := a.WitnessReport(ctx, r.Query, r.Proofs)
+			if err != nil {
+				return nil, err
+			}
+			return compareReport(r.Report, witnessed)
+		}
+		if r.Op == "reconcile" {
+			return a.ReconcileDays(ctx, r.TenantID, r.BuilderID, r.Lookback, r.Proofs)
+		}
+		if r.Op == "reindex" {
+			return "indexed", a.Reindex(ctx, r.Query, *r.Expected, r.Proofs)
+		}
 		return a.Refresh(ctx, r.Query, *r.Expected, r.Proofs)
 	}
 }
 
+// A scheduled process accepts exactly one operation. A rotated job file
+// can never request DDL, manual correction or irreversible retention.
+func invocation(input io.Reader, args []string) (request, error) {
+	r, err := decode(input)
+	if err != nil {
+		return r, err
+	}
+	if r.Op == "reconcile" {
+		if len(args) != 1 || args[0] != "--scheduled" || os.Getenv("OCTOGEE_TEST_ACCOUNTING_SCHEDULE") != "enabled" {
+			return request{}, pool.ErrInvalid
+		}
+	} else if len(args) != 0 {
+		return request{}, pool.ErrInvalid
+	}
+	return r, nil
+}
+
 func main() {
-	r, err := decode(os.Stdin)
+	r, err := invocation(os.Stdin, os.Args[1:])
 	if err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		budget := time.Minute
+		if r.Op == "reconcile" {
+			budget = 130 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
 		var result any
 		result, err = run(ctx, r)
 		cancel()
 		if err == nil && json.NewEncoder(os.Stdout).Encode(result) == nil {
+			if status, ok := result.(service.ReconciliationStatus); ok && status.State != "healthy" {
+				// A completed job may still have unresolved days. Distinguish
+				// attention from an operational error without logging IDs.
+				os.Exit(2)
+			}
 			return
 		}
 	}

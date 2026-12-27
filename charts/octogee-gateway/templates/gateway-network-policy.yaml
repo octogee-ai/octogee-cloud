@@ -45,6 +45,8 @@ spec:
           {{- end }}
       ports:
         - protocol: TCP
+          port: {{ .Values.gatewayEdge.port }}
+        - protocol: TCP
           port: {{ .Values.env.fleetControllerPort | default "3003" }}
     - from:
         - {{- if $crossNamespace }}

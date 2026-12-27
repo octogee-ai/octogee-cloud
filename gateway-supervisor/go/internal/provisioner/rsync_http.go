@@ -260,7 +260,7 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 				claim = surge.claim
 			}
 		} else {
-			claim, err = m.transferClaim(r.Context(), p.transferScope, false)
+			claim, err = m.awaitClaim(r.Context(), p.transferScope, false)
 		}
 		if err == nil && m.Lifecycle.Isolated && surge == nil {
 			_, err = m.checkBuilder(r.Context(), p.transferScope, claim, true)
@@ -522,7 +522,6 @@ func (m *MigrationHTTPState) HandlePushRsyncState(w http.ResponseWriter, r *http
 	}
 	sources, err := m.exportSources(r.Context(), p)
 	if err != nil {
-		m.syncFailure("source-authority", err)
 		writeJSON(w, 409, map[string]string{"error": "source ownership or inventory unavailable"})
 		return
 	}
@@ -559,11 +558,17 @@ func (m *MigrationHTTPState) sourceCustody(ctx context.Context, slug string) (tr
 	}
 	b := m.Lifecycle.Broker
 	uid, err := b.Base.UIDForSlug(ctx, slug)
-	if err != nil || uid == "" {
+	if err != nil {
+		return result, err
+	}
+	if uid == "" {
 		return result, staleSource
 	}
 	snap, err := b.UserSnapshot(ctx, uid)
-	if err != nil || snap == nil || snap.Slug != slug || snap.UID != uid || snap.GatewayID != m.GatewayID || snap.Status != "complete" {
+	if err != nil {
+		return result, err
+	}
+	if snap == nil || snap.Slug != slug || snap.UID != uid || snap.GatewayID != m.GatewayID || snap.Status != "complete" {
 		return result, staleSource
 	}
 	// Ordinary assigned reads do not carry migration metadata. Reuse
@@ -604,16 +609,47 @@ func (m *MigrationHTTPState) sourceCustody(ctx context.Context, slug string) (tr
 func (m *MigrationHTTPState) exportSources(ctx context.Context, p transferRequest) ([]sourcetransferstage.TransferSource, error) {
 	claim, err := m.initialExportClaim(ctx, p.transferScope)
 	if err != nil {
+		m.syncFailure(authorityRefusal(err, "source-authority-refused"), err)
 		return nil, err
 	}
 	sources, err := m.transferPaths(p.transferScope, claim)
 	if err != nil {
+		m.syncFailure(inventoryRefusal(err), err)
 		return nil, err
 	}
-	if err := m.stillCurrent(p.transferScope, true, claim)(ctx); err != nil {
+	now, err := m.awaitClaim(ctx, p.transferScope, true)
+	if err == nil {
+		err = claim.unchanged(now)
+	}
+	if err != nil {
+		m.syncFailure(authorityRefusal(err, "source-authority-changed"), err)
 		return nil, staleSource
 	}
 	return sources, nil
+}
+
+func authorityRefusal(err error, refused string) string {
+	var busy *provisioningBuilder
+	switch {
+	case errors.As(err, &busy):
+		return "source-authority-busy"
+	case platformUnavailable(err):
+		return "source-authority-unavailable"
+	default:
+		return refused
+	}
+}
+
+func inventoryRefusal(err error) string {
+	var refusal sourcetransferstage.TreeRefusal
+	switch {
+	case errors.As(err, &refusal):
+		return "source-inventory-" + refusal.Code
+	case errors.Is(err, fs.ErrNotExist):
+		return "source-inventory-missing"
+	default:
+		return "source-inventory-unreadable"
+	}
 }
 
 func (m *MigrationHTTPState) transferPaths(p transferScope, claim transferClaim) ([]sourcetransferstage.TransferSource, error) {
@@ -648,5 +684,12 @@ func (m *MigrationHTTPState) sessionCurrent(ctx context.Context, s *rsyncImportS
 	if s.surge != nil {
 		return s.surge.current(ctx) == nil
 	}
-	return s.finalClaim != nil && m.targetTransferAllowed(ctx, s.transferScope, *s.finalClaim) && m.stillCurrent(s.transferScope, false, *s.finalClaim)(ctx) == nil
+	if s.finalClaim == nil {
+		return false
+	}
+	now, err := m.awaitClaim(ctx, s.transferScope, false)
+	if err != nil || s.finalClaim.unchanged(now) != nil || !m.targetTransferAllowed(ctx, s.transferScope, *s.finalClaim) {
+		return false
+	}
+	return s.mode == "final" || m.untouchedTarget(ctx, s.slug)
 }

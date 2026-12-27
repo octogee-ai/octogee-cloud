@@ -12,6 +12,7 @@ import (
 	trust "github.com/octogee-ai/octogee-cloud/core/go/openshelltrust"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -80,6 +81,37 @@ func NewSender(workerID string, caPEM []byte, cert tls.Certificate, serverSHA256
 		DisableCompression: true, MaxResponseHeaderBytes: 8192, MaxConnsPerHost: 1, DisableKeepAlives: true,
 	}
 	return &Sender{transport: tr, worker: workerID}, nil
+}
+
+// NewSidecarSender reaches the co-located listener before Service readiness.
+// Only the TCP destination changes. Keep the TEST service SAN, pinned leaf,
+// client identity and fixed collection URL. No DNS or proxy fallback.
+func NewSidecarSender(workerID string, ca []byte, cert tls.Certificate, pin, podIP string) (*Sender, error) {
+	ip, err := netip.ParseAddr(podIP)
+	if err != nil || !ip.Is4() || !ip.IsPrivate() {
+		return nil, errors.New("invalid TEST pod address")
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	for _, addr := range addrs {
+		prefix, err := netip.ParsePrefix(addr.String())
+		if err != nil || prefix.Addr() != ip {
+			continue
+		}
+		s, err := NewSender(workerID, ca, cert, pin)
+		if err != nil {
+			return nil, err
+		}
+		target := netip.AddrPortFrom(ip, 9443).String()
+		dial := s.transport.DialContext
+		s.transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dial(ctx, "tcp4", target)
+		}
+		return s, nil
+	}
+	return nil, errors.New("TEST pod address is not local")
 }
 
 func (s *Sender) Close() { s.transport.CloseIdleConnections() }

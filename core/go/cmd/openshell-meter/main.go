@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 const readinessDir = "/run/meter-ready"
 
 type observerConfig struct {
+	Sidecar   bool   `json:"sidecar,omitempty"`
 	Readiness bool   `json:"readiness,omitempty"`
 	Socket    string `json:"socket"`
 	UID       uint32 `json:"uid"`
@@ -89,6 +91,13 @@ func runInput(path string, input io.Reader) error {
 		}
 	}
 	if o := c.Observer; o != nil {
+		if o.Sidecar {
+			ip, err := netip.ParseAddr(os.Getenv("POD_IP"))
+			node := os.Getenv("POD_NODE")
+			if node == "" || node != os.Getenv("EXPECTED_NODE") || err != nil || !ip.Is4() || !ip.IsPrivate() || !o.Readiness {
+				return invalid
+			}
+		}
 		if !producer.ValidObserverSocket(o.Socket) || !producer.ValidPeerUID(o.UID) || o.UID == uint32(os.Geteuid()) {
 			return invalid
 		}
@@ -161,6 +170,9 @@ func (c config) sender() (*producer.Sender, error) {
 	cert, err := tls.LoadX509KeyPair(c.CertFile, c.KeyFile)
 	if err != nil {
 		return nil, invalid
+	}
+	if c.Observer != nil && c.Observer.Sidecar {
+		return producer.NewSidecarSender(c.WorkerID, ca, cert, c.ServerSHA256, os.Getenv("POD_IP"))
 	}
 	return producer.NewSender(c.WorkerID, ca, cert, c.ServerSHA256)
 }

@@ -1598,6 +1598,7 @@ describe("charts/octogee-gateway/ — gateway ingress policy", () => {
 
     expect(sourcesForPort(3001)).toEqual([
       "gateway-router",
+      "glm-controller",
       "mattermost-callback-router",
       "octogee-api",
     ]);
@@ -2202,7 +2203,7 @@ describe("charts/octogee-gateway/ — isolated gateway namespace (controlPlaneNa
         },
         {
           from: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "octogee-test" } }, podSelector: { matchLabels: { app: "glm-controller" } } }],
-          ports: [{ protocol: "TCP", port: 3003 }],
+          ports: [{ protocol: "TCP", port: 3001 }, { protocol: "TCP", port: 3003 }],
         },
         {
           from: [

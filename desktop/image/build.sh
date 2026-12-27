@@ -282,6 +282,17 @@ run_preload_from_base() {
   [[ "${installed_omarchy%-*}" == "$OMARCHY_VERSION" && "$installed_omarchy" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || { echo "unexpected installed Omarchy version: $installed_omarchy" >&2; exit 1; }
   image_labels+=",omarchy=${installed_omarchy//./-}"
 
+  log "installing step-up verification configuration into preload staging"
+  COPYFILE_DISABLE=1 tar -C "$payload/rootfs" -cf - \
+    etc/sudoers.d/octo-desktop \
+    etc/pam.d/sudo \
+    etc/pam.d/polkit-1 \
+    etc/polkit-1/rules.d/49-octogee-builder.rules \
+    etc/systemd/system/octo-stepup-verify.socket \
+    etc/systemd/system/octo-stepup-verify.service \
+    usr/local/bin/octo-pam-stepup \
+    | pssh 'sudo -n sh -c "install -d -m 0755 /usr/share/octogee-image-stage/stepup && tar -C /usr/share/octogee-image-stage/stepup -xf - --no-same-owner"'
+
   log "enabling runtime units, recording identity, and sealing preload VM"
   pssh "sudo -n env IMAGE_NAME='$IMAGE_NAME' OMARCHY_VERSION='$OMARCHY_VERSION' INSTALLED_OMARCHY='$installed_omarchy' bash -s" <<'SEAL'
 set -euo pipefail
@@ -290,8 +301,42 @@ for dropin in docker.service.d/10-octogee-home.conf sshd.service.d/10-octogee-ho
   install -d "/etc/systemd/system/$(dirname "$dropin")"
   mv "/usr/share/octogee-image-stage/systemd/$dropin" "/etc/systemd/system/$dropin"
 done
+for stepup_file in \
+  etc/sudoers.d/octo-desktop \
+  etc/pam.d/sudo \
+  etc/pam.d/polkit-1 \
+  etc/polkit-1/rules.d/49-octogee-builder.rules \
+  etc/systemd/system/octo-stepup-verify.socket \
+  etc/systemd/system/octo-stepup-verify.service \
+  usr/local/bin/octo-pam-stepup; do
+  if [ -f "/usr/share/octogee-image-stage/stepup/$stepup_file" ]; then
+    install -d "/$(dirname "$stepup_file")"
+    mv "/usr/share/octogee-image-stage/stepup/$stepup_file" "/$stepup_file"
+  fi
+done
+if [ -f /etc/sudoers.d/octo-desktop ]; then
+  chown root:root /etc/sudoers.d/octo-desktop
+  chmod 0440 /etc/sudoers.d/octo-desktop
+  visudo -cf /etc/sudoers.d/octo-desktop >/dev/null
+fi
+for pam_file in \
+  /etc/pam.d/sudo \
+  /etc/pam.d/polkit-1 \
+  /etc/polkit-1/rules.d/49-octogee-builder.rules \
+  /etc/systemd/system/octo-stepup-verify.socket \
+  /etc/systemd/system/octo-stepup-verify.service; do
+  if [ -f "$pam_file" ]; then
+    chown root:root "$pam_file"
+    chmod 0644 "$pam_file"
+  fi
+done
+if [ -f /usr/local/bin/octo-pam-stepup ]; then
+  chown root:root /usr/local/bin/octo-pam-stepup
+  chmod 0755 /usr/local/bin/octo-pam-stepup
+fi
 rm -rf /usr/share/octogee-image-stage
-systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-gateway-agent.service
+systemctl daemon-reload
+systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-gateway-agent.service octo-stepup-verify.socket
 openshell_version=""
 if [ -x /usr/local/bin/openshell ] || [ -x /usr/local/bin/openshell-gateway ]; then
   systemctl enable octo-openshell-gateway.service

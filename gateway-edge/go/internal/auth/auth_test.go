@@ -285,6 +285,63 @@ func TestBrokeredUserIdentityInvalidateUserPreventsInFlightRepopulation(t *testi
 	if calls != 2 {
 		t.Fatalf("expected 2 broker calls, got %d", calls)
 	}
+
+	// Verify Flush() also increments generation so an in-flight VerifyBearer cannot repopulate caches after post-wake flush.
+	flushInFlight := make(chan struct{})
+	flushRelease := make(chan struct{})
+	flushCalls := 0
+	flushClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			flushCalls++
+			if flushCalls == 1 {
+				close(flushInFlight)
+				<-flushRelease
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"uid":      "user-flush-race",
+					"authTime": 1700000000,
+					"user":     map[string]any{"username": "alice"},
+				})
+				return rec.Result(), nil
+			}
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusUnauthorized)
+			return rec.Result(), nil
+		}),
+	}
+	flushProvider, err := NewBrokeredUserIdentityProvider(BrokeredUserIdentityOptions{
+		BrokerURL: "http://localhost:3001",
+		GatewayID: "gw-1",
+		Client:    flushClient,
+		TokenPath: saTokPath,
+		CredentialHeaders: func() (http.Header, error) {
+			return SidecarBrokerHeaders(sidecarTokPath, nil)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flushDone := make(chan error, 1)
+	go func() {
+		_, vErr := flushProvider.VerifyBearer(t.Context(), "tok-flush-race")
+		flushDone <- vErr
+	}()
+	<-flushInFlight
+	flushProvider.Flush()
+	close(flushRelease)
+	if err := <-flushDone; err != nil {
+		t.Fatalf("in-flight verify across Flush returned error: %v", err)
+	}
+	if _, err := flushProvider.LoadUser(t.Context(), "user-flush-race"); err == nil {
+		t.Fatal("in-flight verify must not repopulate byUID after concurrent Flush")
+	}
+	if _, err := flushProvider.VerifyBearer(t.Context(), "tok-flush-race"); !errors.Is(err, ErrUserCredentialRejected) {
+		t.Fatalf("expected post-Flush VerifyBearer to hit broker, got %v", err)
+	}
+	if flushCalls != 2 {
+		t.Fatalf("expected 2 broker calls after Flush, got %d", flushCalls)
+	}
 }
 
 func TestGatewayInternalAuthK8sAndGCE(t *testing.T) {

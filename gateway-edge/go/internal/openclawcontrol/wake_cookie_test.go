@@ -263,3 +263,15 @@ func TestWakeSessionCookieOmittedWhenSecretUnset(t *testing.T) {
 		t.Fatalf("expected only %s on asset proxy when secret unset, got %v", SessionCookieName, hdrs)
 	}
 }
+
+func TestParseWakeHMACSecretSkipsMalformedPrefixedSecrets(t *testing.T) {
+	if got := parseWakeHMACSecret("base64:!!!not-base64!!!"); got != nil {
+		t.Fatalf("expected nil for invalid base64 secret, got %q", string(got))
+	}
+	if got := parseWakeHMACSecret("hex:zzzz"); got != nil {
+		t.Fatalf("expected nil for invalid hex secret, got %q", string(got))
+	}
+	if got := parseWakeHMACSecret("base64:!!!bad!!!,hex:" + hex.EncodeToString([]byte("good-key"))); string(got) != "good-key" {
+		t.Fatalf("expected fallback to next valid key in rotation list, got %q", string(got))
+	}
+}

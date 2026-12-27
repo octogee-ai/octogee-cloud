@@ -512,6 +512,11 @@ func TestPostgresDeployToStallParkedActivationTarget(t *testing.T) {
 					}
 				}
 				if action == "finish-rsync-import" && mode == "final" {
+					if !targetServing && body["readBuilderHandoffOnly"] == true {
+						w.WriteHeader(http.StatusNotFound)
+						w.WriteString(`{"error":"Builder handoff acknowledgment unavailable"}`)
+						return w.Result(), nil
+					}
 					if !targetServing {
 						// Real gateway-supervisor (rsync_http.go:323, rsync_delivery.go:254) rejects preserveSource=true
 						// on a held Builder target and requires omitting preserveSource and loadStrategy while sending

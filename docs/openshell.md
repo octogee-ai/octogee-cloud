@@ -1,5 +1,7 @@
 # NVIDIA OpenShell in Octogee Cloud
 
+Use the [qualification checklist and offline index](openshell-evidence.md) to separate disposable Builder evidence from empty Shared workspace runs. Keep live claims limited to independently reviewed results.
+
 ## Hosted gateway staging
 
 The controller supports one disposable gateway of each class at a time through

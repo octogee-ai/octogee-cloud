@@ -30,6 +30,15 @@ type Confirmation struct {
 	Epoch                                             uint64
 	Sequence, MonotonicMS, UnixMS                     int64
 	WorkloadID, SessionID, AttemptID, Kind            string
+	// StageID distinguishes private owner reservations even within one
+	// millisecond. Omit it on direct and legacy records to preserve log
+	// bytes. It is never included in a usage event.
+	StageID string `json:"stageId,omitempty"`
+	// Keep the intended path separate from the optional identifier. A
+	// missing identifier must never convert a reservation to direct use.
+	RequiresStage bool `json:"requiresStage,omitempty"`
+	// A withdrawal invalidates existing direct witnesses at its ordinal.
+	Withdrawal uint64 `json:"withdrawal,omitempty"`
 }
 
 // LifecycleOwner runs in the same trusted process. Confirmation reads a
@@ -62,18 +71,30 @@ func RunLifecycle(ctx context.Context, c LifecycleConfig, owner LifecycleOwner) 
 	return source.runLifecycle(ctx, c, owner)
 }
 
+func (c LifecycleConfig) validConfirmation(a Confirmation, seq int64) bool {
+	return a.BootID == c.BootID && a.WorkerID == c.WorkerID && a.Sequence == seq && activity(a.Kind) && a.Realm != "" && a.WorkspaceID != "" && a.UnixMS > 0
+}
+
 func (c LifecycleConfig) observation(ctx context.Context, owner LifecycleOwner, seq int64) (usage.Event, error) {
 	var row usage.Event
 	a, err := owner.Confirmation(ctx, c.BootID, seq)
 	if err != nil {
 		return row, err
 	}
-	if a.BootID != c.BootID || a.WorkerID != c.WorkerID || a.Sequence != seq || !activity(a.Kind) || a.Realm == "" || a.WorkspaceID == "" || a.UnixMS <= 0 {
+	if !c.validConfirmation(a, seq) {
 		return row, errInvalid
 	}
 	p, err := owner.Placement(ctx, a.PlacementID, a.Epoch, seq)
 	if err != nil {
 		return row, err
+	}
+	return c.boundEvent(a, p, seq)
+}
+
+func (c LifecycleConfig) boundEvent(a Confirmation, p pool.Placement, seq int64) (usage.Event, error) {
+	var row usage.Event
+	if !c.validConfirmation(a, seq) {
+		return row, errInvalid
 	}
 	if p.WorkerID != c.WorkerID || p.Realm != a.Realm || p.WorkspaceID != a.WorkspaceID || p.PlacementID != a.PlacementID || p.Epoch != a.Epoch || p.ConfirmedAt.IsZero() || a.UnixMS < p.ConfirmedAt.UnixMilli() {
 		return row, errInvalid
@@ -92,12 +113,45 @@ func (c LifecycleConfig) observation(ctx context.Context, owner LifecycleOwner, 
 	return row, usage.Validate(row)
 }
 
-func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner LifecycleOwner) error {
+type meterProbeKey struct{}
+type probeReply chan error
+
+// ProbeMeter requires a fresh receipt through this owner's authenticated
+// stream. Use the live callback context or a bounded child. A directory lock
+// alone may outlive the previous owner. Neither proves collector delivery.
+func ProbeMeter(ctx context.Context, dir string) bool {
+	probes, _ := ctx.Value(meterProbeKey{}).(chan probeReply)
+	if probes == nil || ctx.Err() != nil || !IntakeReady(dir) {
+		return false
+	}
+	wait, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	reply := make(probeReply, 1)
+	select {
+	case <-wait.Done():
+		return false
+	case probes <- reply:
+	}
+	select {
+	case <-wait.Done():
+		return false
+	case err := <-reply:
+		return err == nil && IntakeReady(dir) && wait.Err() == nil
+	}
+}
+
+func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner LifecycleOwner) (result error) {
 	// No delivery goroutine exists yet. Verify the last receipt and every
 	// pending record before publishing the socket, including after a crash
 	// between append and the meter's receipt. Never skip a disputed offset.
 	j := s.journal
 	next := j.tail().Last + 1
+	live, _ := owner.(*Owner)
+	if live != nil {
+		if err := live.checkPrefix(c, next-1); err != nil {
+			return err
+		}
+	}
 	for seq := max(int64(1), j.ack.Last); seq < next; seq++ {
 		row, err := c.observation(ctx, owner, seq)
 		if err != nil {
@@ -124,6 +178,7 @@ func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner Life
 		return err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
+	probes := make(chan probeReply)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -133,7 +188,7 @@ func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner Life
 				cancel(err)
 				return
 			}
-			err = s.Deliver(ctx, conn, c.MeterUID)
+			err = s.deliver(ctx, conn, c.MeterUID, probes)
 			conn.Close()
 			// Only a lost connection or failed peer is disposable. Corrupt
 			// source storage must also wake a blocked read on the owner log.
@@ -144,6 +199,21 @@ func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner Life
 		}
 	}()
 	defer func() { cancel(nil); ln.Close(); <-done; os.Remove(c.Socket) }()
+	if live != nil && live.watch != nil {
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			err := live.watch(context.WithValue(ctx, meterProbeKey{}, probes), live)
+			if err == nil {
+				err = errInvalid
+			}
+			cancel(err)
+		}()
+		// A tail read can observe a storage fault before the writer
+		// unwinds. Preserve it for the watcher. An earlier cancellation
+		// from the parent or delivery loop remains authoritative.
+		defer func() { cancel(result); <-stopped }()
+	}
 	for seq := next; ; seq++ {
 		row, err := c.observation(ctx, owner, seq)
 		if ctx.Err() != nil {

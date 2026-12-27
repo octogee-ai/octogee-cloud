@@ -64,7 +64,7 @@ func TestTenantBindingSleepStateGate(t *testing.T) {
 			return ExtendedReviewResult{
 				ReviewResult: k8sauth.ReviewResult{
 					Authenticated: true,
-					SAName:        "octogee-product-api",
+					SAName:        "octogee-glm-controller",
 					Namespace:     "octogee",
 					Audiences:     []string{k8sauth.TenantBindingAudience},
 				},
@@ -159,7 +159,7 @@ func TestTenantBindingSleepStateGate(t *testing.T) {
 	}
 
 	// 4. Platform actors are NOT blocked when a gateway is sleeping.
-	platReq := httptest.NewRequest(http.MethodGet, "/internal/platform/users/u1", nil)
+	platReq := httptest.NewRequest(http.MethodPost, "/internal/model-keys/issue", nil)
 	platReq.Header.Set(k8sauth.K8sSATokenHeader, makeWellFormedJWT("platform"))
 	platRec := httptest.NewRecorder()
 	mw.ServeHTTP(platRec, platReq)

@@ -485,6 +485,7 @@ func (p *BrokeredUserIdentityProvider) VerifyBearer(ctx context.Context, token s
 
 func (p *BrokeredUserIdentityProvider) Flush() {
 	p.mu.Lock()
+	p.generation++
 	clear(p.byBearer)
 	p.bearerOrder = nil
 	clear(p.byUID)

@@ -31,6 +31,16 @@ type MoveState struct {
 }
 
 func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformstate.OperationRecord) (MoveState, error) {
+	return readMove(ctx, tx, expected, false)
+}
+
+// ReadLostMove also reads an uncommitted move whose target writer was proven
+// gone. ReadMove refuses it, because the move may only return to the source.
+func ReadLostMove(ctx context.Context, tx *platformstate.Store, expected platformstate.OperationRecord) (MoveState, error) {
+	return readMove(ctx, tx, expected, true)
+}
+
+func readMove(ctx context.Context, tx *platformstate.Store, expected platformstate.OperationRecord, targetLost bool) (MoveState, error) {
 	var state MoveState
 	errScope := errors.New("migration scope changed")
 	op, err := tx.Journal.GetOperation(ctx, expected.ID)
@@ -86,6 +96,9 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		root, err := tx.Gateways.GetRoot(ctx, id)
 		if err != nil {
 			return state, err
+		}
+		if targetLost && id == req.To && op.Status == "running" && op.CutoverCommittedAt == nil {
+			root = recordedWriter(root)
 		}
 		if root == nil || !moveGateway(*root, req) || root.RuntimeRestartFence != nil || root.RetirementClaim != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || !sameShard(root.AgentStoreShardID, user.AgentStoreShardID) {
 			return state, errScope
@@ -295,7 +308,10 @@ func currentPodTarget(rt *platformstate.FleetRegistryRecord) bool {
 func currentPodSource(rt *platformstate.FleetRegistryRecord, in HandoffRequest, op platformstate.OperationRecord) bool {
 	return rt != nil && rt.Runtime != nil && *rt.Runtime == "cluster" && rt.Release == in.FromRelease && rt.VM == nil && rt.VMInstance == nil && rt.VMHome == nil && rt.VMBootRecovery == nil && rt.VMStopOnPark == nil && op.Output["returnInstance"] == nil
 }
-func sharedLeaseAvailable(l platformstate.UserActivationLease) bool {
+
+// ActivationLeaseSettled reports whether a user has no computer request on file,
+// or only a parked one that nothing is waiting for.
+func ActivationLeaseSettled(l platformstate.UserActivationLease) bool {
 	return len(l) == 0 || l["status"] == "parked" && l["pendingDemand"] == nil
 }
 
@@ -319,7 +335,7 @@ func requestedLeaseReady(l platformstate.UserActivationLease, from string, epoch
 // a Shared-to-Shared move before cutover (excluding failed leases, which require
 // ConfirmedFailedDrain).
 func SharedLeaseAllowsSharedMove(l platformstate.UserActivationLease, from string, epoch int) bool {
-	return sharedLeaseAvailable(l) || requestedLeaseReady(l, from, epoch)
+	return ActivationLeaseSettled(l) || requestedLeaseReady(l, from, epoch)
 }
 
 // An omitted pin selects the first cell, just as it does during assignment
@@ -479,6 +495,17 @@ func JobIDs(in HandoffRequest, records []any) ([]string, error) {
 	return ids, nil
 }
 
+// SameGateway reports whether a gateway still has everything a move read from
+// it. Any of its users can add an error report, and a stopping pod adds a
+// shutdown report. Neither changes what the move relies on, so both are left
+// out. Every other field counts, including fields added later.
+func SameGateway(a, b platformstate.GatewayRoot) bool {
+	for _, r := range []*platformstate.GatewayRoot{&a, &b} {
+		r.Revision, r.LastError, r.LastPreStopFlush = "", nil, nil
+	}
+	return reflect.DeepEqual(a, b)
+}
+
 func moveGateway(r platformstate.GatewayRoot, in HandoffRequest) bool {
 	switch r.GatewayClass {
 	case "shared":
@@ -491,7 +518,7 @@ func moveGateway(r platformstate.GatewayRoot, in HandoffRequest) bool {
 }
 func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, op platformstate.OperationRecord, proof *retirementPlan) bool {
 	l := u.ActivationLease
-	manual := op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil && u.OpenClaw.ManagedBy == "operator" && sharedLeaseAvailable(l) && u.Admitted && u.Fences.PendingNativeSchedulerRetirement == nil
+	manual := op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil && u.OpenClaw.ManagedBy == "operator" && ActivationLeaseSettled(l) && u.Admitted && u.Fences.PendingNativeSchedulerRetirement == nil
 	if in.ReturnLease != "" {
 		a := source.Allocation
 		if manual {
@@ -513,7 +540,7 @@ func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot,
 		return strings.HasPrefix(a.LeaseID, "operator-")
 	}
 	if op.Input["source"] == "operator-isolated-gateway" {
-		if u.OpenClaw.ManagedBy != "operator" || !sharedLeaseAvailable(l) {
+		if u.OpenClaw.ManagedBy != "operator" || !ActivationLeaseSettled(l) {
 			return false
 		}
 		if u.Fences.PendingNativeSchedulerRetirement == nil {

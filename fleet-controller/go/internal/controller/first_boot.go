@@ -445,6 +445,14 @@ func vmState(vm compute.VmDescription, started, now int64) map[string]any {
 	return map[string]any{"instanceName": vm.Name, "zone": vm.Zone, "instanceId": vm.ID, "internalIp": vm.InternalIP, "status": vm.Status, "startedAt": started, "provisioningModel": vm.ProvisioningModel, "updatedAt": now, "stopReason": nil}
 }
 
+func firstOperatorReceipt(root platformstate.GatewayRoot, move, source string, epoch int, instance string, disks compute.GuestDisks) map[string]any {
+	return map[string]any{
+		"operationId": move, "leaseId": root.Allocation.LeaseID, "sourceGatewayId": source,
+		"sourceEpoch": float64(epoch), "instanceId": instance, "bootDiskId": disks.BootDiskID, "bootImageId": disks.BootImageID,
+		"homeDiskId": disks.Home["id"], "homeDiskSource": disks.Home["source"],
+	}
+}
+
 func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) error {
 	if d.vm == nil || d.beforeWrite == nil || d.chartFP == "" || d.chartFP == "unknown" {
 		return errors.New("VM provisioning unavailable")
@@ -589,11 +597,7 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 				if err != nil {
 					return err
 				}
-				instance["firstOperatorHome"] = map[string]any{
-					"operationId": move, "leaseId": root.Allocation.LeaseID, "sourceGatewayId": owner.Gateway.GatewayID,
-					"sourceEpoch": epoch, "instanceId": vm.ID, "bootDiskId": disks.BootDiskID, "bootImageId": disks.BootImageID,
-					"homeDiskId": disks.Home["id"], "homeDiskSource": disks.Home["source"],
-				}
+				instance["firstOperatorHome"] = firstOperatorReceipt(root, move, owner.Gateway.GatewayID, epoch, vm.ID, disks)
 			}
 			if candidate := nestedMap(status.VMHome, "durableRebuildCandidate"); candidate != nil {
 				original, err := tx.Users.Get(ctx, owner.UID)
@@ -866,6 +870,14 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 				return errors.New("waiting for a verified held candidate")
 			}
 			return tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": root.DesiredRelease}, &platformstate.GatewayRootFence{Revision: root.Revision})
+		}
+		// The original bundle predates an interrupted first boot. A fresh
+		// image alone cannot make the previous supervisor's report current.
+		if initialBoot && rt.VMInstance["firstOperatorHome"] != nil && rt.VM["provisioningModel"] == "SPOT" {
+			boot := number(rt.VM["startedAt"])
+			if boot <= 0 || number(rt.Heartbeat["startedAt"]) < boot || number(rt.Heartbeat["lastHeartbeatAt"]) < boot {
+				return errors.New("waiting for current first Spot heartbeat")
+			}
 		}
 		if !guestReady(root, rt, rel, bundle, d.now().UnixMilli()) && !heldGuest(root, rt, rel, bundle, d.now().UnixMilli(), "") {
 			return errors.New("waiting for first guest boot proof")

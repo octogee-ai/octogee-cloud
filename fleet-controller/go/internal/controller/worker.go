@@ -576,7 +576,23 @@ func executeOperations(
 func (d *deploymentReconciler) runOperation(ctx context.Context, op platformstate.OperationRecord) error {
 	started := d.now().UnixMilli()
 	wasTerminal := isTerminalOperationStatus(op.Status)
-	if err := d.advanceOperation(ctx, op); err != nil {
+	err := d.advanceOperation(ctx, op)
+	// A cross-runtime Shared move commits its claim with the source already
+	// quiescing. Keep its worker slot instead of waiting for the slowest peer
+	// to finish this batch. Use the committed record for rebuild recovery too.
+	if err == nil && op.Status == "pending" && isSharedPairMove(op) && op.Input["durableRebuild"] == nil {
+		claimed, readErr := d.store.Journal.GetOperation(ctx, op.ID)
+		if readErr != nil {
+			return fmt.Errorf("reload Shared move %s: %w", op.ID, readErr)
+		}
+		if claimed != nil && claimed.Status == "running" && claimed.Input["durableRebuild"] == true &&
+			claimed.Output["sharedRebuildVersion"] == "1" && claimed.Output["phase"] == "quiescing" &&
+			claimed.CancellationRequestedAt == nil && !isParked(*claimed) && claimed.SupersededBy == nil {
+			op = *claimed
+			err = d.durableRebuild(ctx, op)
+		}
+	}
+	if err != nil {
 		if errors.Is(err, errGatewayMutationBusy) {
 			d.observeMigrationAttempt(ctx, op, wasTerminal, "busy")
 			return nil

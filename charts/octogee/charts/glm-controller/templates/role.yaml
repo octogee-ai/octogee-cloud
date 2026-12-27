@@ -51,8 +51,9 @@ rules:
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   # GKE Pod Snapshots (podsnapshot.gke.io/v1): GKEPodSnapshotDriver performs
   # CRUD on PodSnapshotManualTriggers and PodSnapshots for isolated gateway
-  # sleep/wake, and `helm upgrade` patches the umbrella-managed
-  # PodSnapshotPolicies and PodSnapshotStorageConfigs on every revision.
+  # sleep/wake. Umbrella Helm upgrades run under this ServiceAccount and must
+  # manage PodSnapshotPolicies and PodSnapshotStorageConfigs in the release
+  # namespace regardless of custom umbrella gatewayFleet.podSnapshots names.
   - apiGroups: ["podsnapshot.gke.io"]
     resources: ["podsnapshotmanualtriggers", "podsnapshots", "podsnapshotpolicies", "podsnapshotstorageconfigs"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

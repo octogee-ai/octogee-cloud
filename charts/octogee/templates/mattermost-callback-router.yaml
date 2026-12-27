@@ -213,6 +213,7 @@ spec:
       ports:
         - protocol: TCP
           port: 3001
+    {{- if or $sleepWake.enabled $sleepWake.controllerUrl }}
     - to:
         - podSelector:
             matchLabels:
@@ -220,6 +221,7 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    {{- end }}
     {{- if $computer.enabled }}
     - to:
         - ipBlock:

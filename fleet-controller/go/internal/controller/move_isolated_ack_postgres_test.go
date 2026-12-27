@@ -38,6 +38,7 @@ type isolatedActivation struct {
 	stopCommit  bool
 	stopFinal   bool
 	failOnceAck bool
+	duringFinal func()
 }
 
 func (a *isolatedActivation) check(err error) {
@@ -132,6 +133,9 @@ func (a *isolatedActivation) serve(req *http.Request) (*http.Response, error) {
 		rsp["imported"], rsp["certificatePem"], rsp["port"] = true, "fixture", 4321
 		action += "-" + fmt.Sprint(body["mode"])
 		if action == "finish-rsync-import-final" {
+			if a.duringFinal != nil {
+				a.duringFinal()
+			}
 			op := a.load()
 			rsp["builderHandoff"] = map[string]any{"uid": a.uid, "slug": a.slug, "migrationId": "mig-" + a.id, "sourceGatewayId": a.from, "gatewayId": a.to, "sourceEpoch": a.epoch, "claimStartedAt": *op.StartedAt, "targetPodUid": a.pods[req.URL.Hostname()], "systemConfigCommit": strings.Repeat("a", 40), "transferAttemptId": body["transferAttemptId"]}
 		}
@@ -812,4 +816,54 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 			t.Fatal("a committed activation rolled back", op.Status, last, a.sends)
 		}
 	})
+	report := map[string]any{"lastError": map[string]any{"slug": "another-user", "message": "provisioning failed", "at": platformstate.ServerNowMarker}}
+	for i, tc := range []struct {
+		name   string
+		target bool
+		patch  map[string]any
+	}{
+		{"the shared source records another user's error", false, report},
+		{"the shared source records a shutdown report", false, map[string]any{"lastPreStopFlush": map[string]any{"at": 1}}},
+		{"the isolated target records an error", true, report},
+	} {
+		t.Run("an activation finishes when "+tc.name+" during the final transfer", func(t *testing.T) {
+			a := newIsolatedActivation(t, db, 40+i, "cluster")
+			endAbandonedMove(t, db, a.id)
+			gateway := a.from
+			if tc.target {
+				gateway = a.to
+			}
+			a.duringFinal = func() { a.check(db.Gateways.PatchRoot(ctx, gateway, tc.patch, nil)) }
+			err := a.tick(&deploymentReconciler{store: db, now: a.now}, a.move("fleet", isolatedPod("dst", "10.0.0.2")))
+			op := a.load()
+			if gw, ok := a.served(); err != nil || op.Status != "succeeded" || !ok || gw != a.to || a.sends["finish-rsync-import-final"] != 1 {
+				t.Fatal("the report stopped the move", err, op.Status, gw, a.sends)
+			}
+		})
+	}
+	for i, tc := range []struct {
+		name   string
+		target bool
+		patch  map[string]any
+	}{
+		{"the isolated target changes its access", true, map[string]any{"builderAccess": map[string]any{"controlUiEnabled": false}}},
+		{"the shared source starts draining", false, map[string]any{"desiredStatus": "draining"}},
+	} {
+		t.Run("an activation does not commit when "+tc.name+" during the final transfer", func(t *testing.T) {
+			a := newIsolatedActivation(t, db, 50+i, "cluster")
+			endAbandonedMove(t, db, a.id)
+			gateway := a.from
+			if tc.target {
+				gateway = a.to
+			}
+			a.duringFinal = func() { a.check(db.Gateways.PatchRoot(ctx, gateway, tc.patch, nil)) }
+			err := a.tick(&deploymentReconciler{store: db, now: a.now}, a.move("fleet", isolatedPod("dst", "10.0.0.2")))
+			op := a.load()
+			src, e := db.Gateways.GetAssignment(ctx, a.from, a.uid)
+			check(e)
+			if err == nil || err.Error() != "migration state changed" || op.Status != "running" || op.CutoverCommittedAt != nil || src == nil || src.State != "quiescing" {
+				t.Fatal("the move ignored a gateway change", err, op.Status, op.CutoverCommittedAt, src)
+			}
+		})
+	}
 }
