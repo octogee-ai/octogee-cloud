@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
@@ -33,6 +34,7 @@ type isolatedActivation struct {
 	pods        map[string]string
 	client      *surge.SurgeRuntimeClient
 	clock       time.Time
+	replying    bool
 	stopOnAck   bool
 	stopAt      string
 	stopCommit  bool
@@ -143,6 +145,9 @@ func (a *isolatedActivation) serve(req *http.Request) (*http.Response, error) {
 		rsp["imported"] = false
 	case "quiesce":
 		rsp["drained"], rsp["runningCount"] = true, 0
+		if a.replying {
+			rsp["drained"], rsp["runningCount"] = false, 1
+		}
 	case "schedules":
 		rsp["op"] = body["op"]
 		action = fmt.Sprint(body["op"])
@@ -438,6 +443,72 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 	opts := helm.UpsertInstanceOpts{GatewayID: "shared-a", ImageTag: "build", ImageRepository: "reg/octogee-gateway", Replicas: &replicas}
 	check(boot.recordDeployment(ctx, *root, opts, false))
 	check(boot.recordDeployment(ctx, *root, opts, true))
+
+	t.Run("a VM wake still in progress after the pre-drain leaves the Shared Coach online", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 76, "gce-vm")
+		a.hook(func(req *http.Request) {
+			if strings.HasPrefix(req.URL.Path, "/quiesce/") && a.sends["quiesce"] == 0 {
+				a.check(db.FleetRegistry.Patch(ctx, a.to, map[string]any{"vmHome": map[string]any{"idleSleep": map[string]any{"epoch": 10}}}, nil))
+			}
+		})
+		sm := a.move("fleet", isolatedPod("dst", "10.0.0.2"))
+		err := sm.Run(ctx, a.load())
+		snap, snapshotErr := usersnapshot.Load(ctx, db, a.uid, a.from)
+		a.check(snapshotErr)
+		if owner, ok := a.served(); !ok || owner != a.from || snap["runtimeMutationFenced"] != false ||
+			a.sends["quiesce"] != 1 || a.sends["snapshot"] != 0 || !errors.Is(err, migration.ErrWakePending) {
+			t.Fatal("stopped the Shared Coach before the VM was ready", owner, a.sends, err)
+		}
+		a.check(db.FleetRegistry.Patch(ctx, a.to, map[string]any{"vmHome": map[string]any{}}, nil))
+		a.check(sm.Run(ctx, a.load()))
+		if owner, ok := a.served(); !ok || owner != a.to {
+			t.Fatal("transfer did not finish after the VM settled", owner)
+		}
+	})
+
+	t.Run("Shared Coach keeps serving until the isolated wake and reply both complete", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 75, "cluster")
+		_, err := db.SleepState.EnsureAwake(ctx, a.to, "gke-pod-snapshot", "", 1)
+		a.check(err)
+		sleep, err := db.SleepState.BeginSleepPrep(ctx, a.to, "fleet", 10, 100)
+		a.check(err)
+		a.check(db.SleepState.CommitSleeping(ctx, a.to, sleep, "snap", "hash", 1, nil, map[string]string{"coach": "before-move"}, 20))
+		wake, err := db.SleepState.BeginWake(ctx, a.to, "fleet", 30, 100)
+		a.check(err)
+
+		// A ready pod can still be waiting for Mattermost replay or retrying a failed wake.
+		sm := a.move("fleet", isolatedPod("dst", "10.0.0.2"))
+		for attempt := range 2 {
+			if err := sm.Run(ctx, a.load()); !errors.Is(err, migration.ErrWakePending) {
+				t.Fatalf("expected wake deferral, got %v", err)
+			}
+			snap, err := usersnapshot.Load(ctx, db, a.uid, a.from)
+			a.check(err)
+			rows, err := db.Gateways.ListAssignmentsForUID(ctx, a.uid)
+			a.check(err)
+			if len(rows) != 1 || rows[0].GatewayID != a.from || rows[0].State != "serving" ||
+				snap["runtimeMutationFenced"] != false || a.sends["quiesce"] != 0 || a.load().CutoverCommittedAt != nil {
+				t.Fatal("Shared lost the conversation before wake completed", rows, a.sends)
+			}
+			if attempt == 0 {
+				a.check(db.SleepState.AbortWake(ctx, a.to, wake, 40, "cold_boot", "restore interrupted"))
+			}
+		}
+		wake, err = db.SleepState.BeginWake(ctx, a.to, "fleet", 50, 100)
+		a.check(err)
+		a.check(db.SleepState.CommitAwake(ctx, a.to, wake, "http://10.0.0.2", 60))
+		a.replying = true
+		a.check(sm.Run(ctx, a.load()))
+		if owner, ok := a.served(); !ok || owner != a.from || a.load().NextAttemptAt == nil || a.sends["snapshot"] != 0 {
+			t.Fatal("the live reply lost its source", owner, a.sends)
+		}
+		a.replying = false
+		a.clock = a.clock.Add(time.Minute)
+		a.check(sm.Run(ctx, a.load()))
+		if owner, ok := a.served(); !ok || owner != a.to || a.load().Status != "succeeded" {
+			t.Fatal("activation did not finish after the reply", owner, a.sends)
+		}
+	})
 
 	t.Run("a failed tick after the acknowledgment commits on the next controller without a second transfer", func(t *testing.T) {
 		a := newIsolatedActivation(t, db, 1, "cluster")

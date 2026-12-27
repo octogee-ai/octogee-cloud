@@ -92,6 +92,13 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
 	if !reflect.DeepEqual(s.first, m.first) || !reflect.DeepEqual(s.warm, m.warm) || !reflect.DeepEqual(s.retirement, m.retirement) || !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || !SameGateway(s.Source, m.MoveState.Source) || !SameGateway(s.Target, m.MoveState.Target) || !reflect.DeepEqual(s.Transfer, m.Transfer) {
 		return errors.New("migration state changed")
 	}
+	// Check before starting the copy and on both sides of the pre-drain
+	// while Shared is still serving. A failed restore must not silence it.
+	if m.phase == "" || m.phase == drainStep {
+		if _, err := checkReplayBoundary(ctx, tx, m.Request); err != nil {
+			return err
+		}
+	}
 	if m.Request.Diskless && !m.lostDisklessTarget() {
 		root, pod := m.disklessPod()
 		if root.EphemeralWriter["podUid"] != pod.UID || root.EphemeralWriter["podName"] != pod.Name || pod.Terminating || pod.CrashLooping || !pod.GatewayContainerRunning {

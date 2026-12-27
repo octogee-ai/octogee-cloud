@@ -576,21 +576,27 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	qRes, err := prestopflush.QuiesceUserSessions(r.Context(), env.Slug, prestopflush.QuiesceOptions{
+	opts := prestopflush.QuiesceOptions{
 		StateDir: m.OpenClawDir,
 		Reader:   activeSessionReader{rpc: m.RPC},
 		Timeout:  time.Duration(timeoutMs) * time.Millisecond,
 		LogFn:    m.Log,
-	})
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "quiesce failed", "message": err.Error()})
-		return
 	}
-	if qRes.Drained && stopMM {
+	qRes, err := prestopflush.QuiesceUserSessions(r.Context(), env.Slug, opts)
+	if err == nil && qRes.Drained && stopMM {
 		if err := m.drainUserChat(r.Context(), env.Slug, env.MigrationID); err != nil {
 			writeJSON(w, 500, map[string]string{"error": "channel quiescence not confirmed"})
 			return
 		}
+		// A post can start a turn between the idle poll and the account stop.
+		// Return busy immediately so the controller resumes this source and
+		// retries after the reply, before exporting any state.
+		opts.Timeout = 0
+		qRes, err = prestopflush.QuiesceUserSessions(r.Context(), env.Slug, opts)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "quiesce failed", "message": err.Error()})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"migrationId":  env.MigrationID,

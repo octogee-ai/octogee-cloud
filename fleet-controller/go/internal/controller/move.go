@@ -594,7 +594,10 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				if building {
 					migrationID = s.Request.MigrationID
 				}
-				active, e := d.isolatedEndpoint(ctx, pair.root, lastVMRevision != s.Operation.Revision, migrationID)
+				// The pre-drain can wait 30s without changing the journal. Recheck
+				// the isolated endpoint before taking the Shared Coach offline.
+				probe := lastVMRevision != s.Operation.Revision || building && s.Assignment.State == "serving" && s.User.Fences.Migration["phase"] == "waiting"
+				active, e := d.isolatedEndpoint(ctx, pair.root, probe, migrationID)
 				if e != nil {
 					return e
 				}
@@ -605,7 +608,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				if !reflect.DeepEqual(active, pair.pod) {
 					return errors.New("isolated migration endpoint changed")
 				}
-				if building && lastVMRevision != s.Operation.Revision {
+				if building && probe {
 					h, e := d.readBuilderTargetHealth(ctx, active, s)
 					if e != nil {
 						return e
@@ -789,7 +792,11 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	}, Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, TargetGone: targetGone, TargetHeld: func() bool { return held }, CheckPair: check, Preflight: d.rehearseStores, RevertStores: d.revertStores, OnPhase: func(phase, status string, durationMs int64) {
 		d.recordMigrationPhase(phaseOp, normalizeSharedMovePhase(phase), status, durationMs)
 	}}
-	return sm.Run(ctx, op)
+	err = sm.Run(ctx, op)
+	if errors.Is(err, migration.ErrWakePending) {
+		return dependencyWaitError{err: err}
+	}
+	return err
 }
 
 func (d *deploymentReconciler) provePriorDestinationPodGone(ctx context.Context, prior surge.SurgePod) error {
