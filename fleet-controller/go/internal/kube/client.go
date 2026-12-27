@@ -991,6 +991,89 @@ func (c *Client) DeleteOwnedPodHome(ctx context.Context, ns, id string) error {
 	return c.deleteObserved(ctx, "PersistentVolumeClaim", ns, "octogee-gateway-"+id+"-data", id)
 }
 
+const maxOwnedSecretDeleteAttempts = 4
+
+// DeleteOwnedGatewaySecret deletes Secret ns/name with UID and resourceVersion
+// preconditions only when it carries metadata.labels["octogee.io/gateway-id"] == owner.
+// Missing Secrets (404), Secrets owned by a different gateway, unlabeled Secrets,
+// or a Secret whose UID or provisioning-adoption state changed (confirmed
+// replacement or adoption by an active gateway) are left untouched and return nil.
+// On 409 Conflict where the same UID is still owned by owner without concurrent
+// adoption/commit (e.g. unrelated resourceVersion bump), it re-reads and retries
+// up to maxOwnedSecretDeleteAttempts times before returning an error.
+func (c *Client) DeleteOwnedGatewaySecret(ctx context.Context, ns, name, owner string) error {
+	if ns == "" || name == "" || owner == "" {
+		return errors.New("secret namespace, name, and gateway owner required")
+	}
+	path, err := ResourcePath("v1", "Secret", ns, name)
+	if err != nil {
+		return err
+	}
+	var (
+		initialUID            string
+		initialAdoptedRev     string
+		initialCommittedNonce string
+		initialUnregistered   bool
+		lastConflictErr       error
+	)
+	for attempt := 0; attempt < maxOwnedSecretDeleteAttempts; attempt++ {
+		obj, found, err := c.GetResource(ctx, "v1", "Secret", ns, name)
+		if err != nil || !found {
+			return err
+		}
+		meta, _ := obj["metadata"].(map[string]any)
+		labels, _ := meta["labels"].(map[string]any)
+		gotOwner, _ := labels["octogee.io/gateway-id"].(string)
+		if strings.TrimSpace(gotOwner) != owner || meta["name"] != name || meta["namespace"] != ns {
+			return nil
+		}
+		uid, _ := meta["uid"].(string)
+		rev, _ := meta["resourceVersion"].(string)
+		if uid == "" || rev == "" {
+			return errors.New("resource identity missing")
+		}
+		curAdoptedRev := objectAnnotation(obj, ProvisioningAdoptedRevisionAnnotKey)
+		curCommittedNonce := objectAnnotation(obj, ProvisioningCommittedNonceAnnotKey)
+		curUnregistered := isProvisioningUnregistered(obj)
+		if initialUID == "" {
+			initialUID = uid
+			initialAdoptedRev = curAdoptedRev
+			initialCommittedNonce = curCommittedNonce
+			initialUnregistered = curUnregistered
+		} else if uid != initialUID || curAdoptedRev != initialAdoptedRev || curCommittedNonce != initialCommittedNonce || (initialUnregistered && !curUnregistered) {
+			// Original Secret was replaced or concurrently adopted/committed by
+			// an active gateway; stop retrying so we never delete an active Secret.
+			return nil
+		}
+		raw, err := json.Marshal(map[string]any{
+			"apiVersion": "v1",
+			"kind":       "DeleteOptions",
+			"preconditions": map[string]string{
+				"uid":             uid,
+				"resourceVersion": rev,
+			},
+		})
+		if err != nil {
+			return err
+		}
+		err = c.doJSON(ctx, HTTPRequest{
+			Method:  http.MethodDelete,
+			Path:    path,
+			Body:    raw,
+			Headers: map[string]string{"Content-Type": "application/json", "Accept": "application/json"},
+		}, nil)
+		if err == nil || IsNotFoundError(err) {
+			return nil
+		}
+		if IsConflictError(err) {
+			lastConflictErr = err
+			continue
+		}
+		return err
+	}
+	return fmt.Errorf("delete owned gateway secret %s/%s after %d attempts: %w", ns, name, maxOwnedSecretDeleteAttempts, lastConflictErr)
+}
+
 func (c *Client) deleteObserved(ctx context.Context, kind, ns, name, owner string) error {
 	if ns == "" || name == "" {
 		return errors.New("resource namespace and name required")

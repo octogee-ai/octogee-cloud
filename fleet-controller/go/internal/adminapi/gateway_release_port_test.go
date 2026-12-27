@@ -262,6 +262,13 @@ func TestPostgresGatewayReleaseWaitsForARunningComputer(t *testing.T) {
 			if after := p.gateway(id); after.DesiredRelease != 1 {
 				t.Fatalf("desired release %d after returning to the installed release", after.DesiredRelease)
 			}
+			if tc.name == "running" {
+				status, body := p.call("PATCH", "/gateways/"+id, `{"desiredStatus":"paused","desiredRelease":2}`)
+				after := p.gateway(id)
+				if status != 409 || body["reasonCode"] != "computer-park-unsettled" || after.DesiredStatus != "running" || after.DesiredRelease != 1 {
+					t.Fatalf("combined pause+release PATCH on running computer: %d %v, status=%s desired=%d", status, body, after.DesiredStatus, after.DesiredRelease)
+				}
+			}
 		})
 	}
 }
