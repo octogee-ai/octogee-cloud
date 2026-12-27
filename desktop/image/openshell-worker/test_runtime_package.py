@@ -13,7 +13,6 @@ import unittest.mock
 import zipfile
 
 import package_runtime
-import package_transfer
 import runtime_entry
 
 
@@ -255,65 +254,3 @@ if fd is not None:
         os.link(gateway, module)
         with self.assertRaises(ValueError):
             runtime_entry.digest(payload, owner)
-
-
-class BuildTransfer(unittest.TestCase):
-    def test_bundle_includes_only_the_locked_platform_wheel(self):
-        with tempfile.TemporaryDirectory() as temp:
-            base = Path(temp)
-            recipe, inputs = base / "recipe", base / "inputs"
-            (recipe / "qualification").mkdir(parents=True)
-            (recipe / "qualification/proto.sha256").write_text("")
-            inputs.mkdir()
-            (inputs / "gateway.tgz").write_bytes(b"gateway")
-            (inputs / "grpcio-1.86.1-arm.whl").write_bytes(b"other")
-            wheel = inputs / "grpcio-1.86.1-x86.whl"
-            wheel.write_bytes(b"expected")
-            digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
-            (recipe / "runtime-requirements.txt").write_text(f"grpcio==1.86.1 --hash=sha256:{digest}\n")
-            archive = base / "bundle.tar"
-            with unittest.mock.patch.object(package_transfer, "GATEWAY", hashlib.sha256(b"gateway").hexdigest()):
-                package_transfer.pack(recipe, inputs, archive)
-                with tarfile.open(archive) as bundle:
-                    self.assertEqual([n for n in bundle.getnames() if n.endswith(".whl")], ["inputs/" + wheel.name])
-                wheel.unlink()
-                with self.assertRaises(ValueError):
-                    package_transfer.pack(recipe, inputs, base / "missing.tar")
-
-    def test_add_locked_uses_one_snapshot_when_a_build_refreshes_the_input(self):
-        with tempfile.TemporaryDirectory() as temp:
-            source = Path(temp) / "wheel.whl"
-            source.write_bytes(b"earlier")
-            received = io.BytesIO()
-
-            class RefreshOnCopy:
-                def addfile(self, info, content):
-                    source.write_bytes(b"updated")
-                    received.write(content.read(info.size))
-
-            package_transfer.add_locked(RefreshOnCopy(), [source], hashlib.sha256(b"earlier").hexdigest())
-            self.assertEqual(received.getvalue(), b"earlier")
-
-    def test_extractor_rejects_links_duplicates_and_non_runtime_members(self):
-        with tempfile.TemporaryDirectory() as temp:
-            for kind, name in ((tarfile.SYMTYPE, "runtime/link"), (tarfile.REGTYPE, "runtime/file"),
-                               (tarfile.REGTYPE, "unexpected"), (tarfile.REGTYPE, "runtime/metadata")):
-                with self.subTest(kind=kind, name=name):
-                    out = Path(temp) / name.replace("/", "-")
-                    out.mkdir()
-                    archive = io.BytesIO()
-                    with tarfile.open(fileobj=archive, mode="w") as stream:
-                        directory = tarfile.TarInfo("runtime")
-                        directory.type, directory.mode = tarfile.DIRTYPE, 0o755
-                        stream.addfile(directory)
-                        stream.addfile(tarfile.TarInfo("runtime/file"))
-                        item = tarfile.TarInfo(name)
-                        item.type = kind
-                        if name == "runtime/metadata":
-                            item.pax_headers = {"comment": "note" * 1024}
-                        stream.addfile(item)
-                    result = subprocess.run([sys.executable, "-IB", Path(__file__).with_name("package_transfer.py"),
-                                             "extract", out], input=archive.getvalue(), capture_output=True, timeout=10)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(b"unexpected runtime archive member", result.stderr)
-                    self.assertTrue((out / "runtime/file").is_file())

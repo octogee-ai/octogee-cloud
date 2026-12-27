@@ -704,23 +704,12 @@ class Worker(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.initialize(path)
 
-    def test_unpinned_gate_never_fetches_credentials_or_launches(self):
-        self.enterContext(mock.patch.object(worker, "QUALIFIED_SHA256", None))
+    def test_default_gate_never_fetches_credentials_or_launches(self):
         with mock.patch("worker.metadata") as metadata, mock.patch("os.execve") as start:
             with self.assertRaises(ValueError):
                 worker.serve()
             metadata.assert_not_called()
             start.assert_not_called()
-
-    def test_release_pin_rejects_missing_or_different_entry_before_bootstrap(self):
-        entry = Path(self.enterContext(tempfile.TemporaryDirectory())) / "entry.py"
-        with mock.patch.object(worker, "RUNTIME", entry), mock.patch.object(worker, "bootstrap") as bootstrap:
-            with self.assertRaises(FileNotFoundError):
-                worker.serve()
-            entry.write_bytes(b"unexpected entry")
-            with self.assertRaises(ValueError):
-                worker.serve()
-            bootstrap.assert_not_called()
 
     def test_truncated_response_retries_before_parsing(self):
         def response(raw):

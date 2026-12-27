@@ -27,7 +27,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID
 
 # No release gateway has qualified. Never take a binary or digest from metadata.
 RUNTIME = Path("/usr/lib/openshell-worker/runtime/entry.py")
-QUALIFIED_SHA256 = "cf996d9369cc5d11cb164524a115d4320c3785cdccd1a932014aece342c56678"
+QUALIFIED_SHA256 = None
 STATE = Path("/srv/openshell")
 MOUNTINFO = Path("/proc/self/mountinfo")
 UID = 59243

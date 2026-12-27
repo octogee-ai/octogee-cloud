@@ -1,0 +1,8 @@
+#%PAM-1.0
+auth       sufficient   pam_exec.so quiet /usr/local/bin/octo-pam-stepup --is-passwordless
+# Linux-PAM PAM_MAX_RESP_SIZE is 512 bytes, truncating RS256 OIDC JWTs passed via expose_authtok.
+# Full tokens are read from the owner-only (0600) /run/user/1000/octogee-stepup-token tmpfs file.
+auth       [success=done default=die] pam_exec.so quiet /usr/local/bin/octo-pam-stepup
+auth       required     pam_deny.so
+account    include      system-auth
+session    include      system-auth
