@@ -1507,6 +1507,14 @@ func TestSleepLifecycleResumeRetries(t *testing.T) {
 		if err := os.Rename(marker+".saved", marker); err != nil {
 			t.Fatal(err)
 		}
+		rpc.callOrder = nil
+		call(PrepareSleepPath, 10, false, http.StatusServiceUnavailable)
+		if len(rpc.callOrder) != 0 {
+			t.Fatalf("stale prepare bypassed preserved wake fence: %v", rpc.callOrder)
+		}
 		call(PostWakePath, 10, false, http.StatusOK)
+		if len(rpc.mmResumeParams) != 1 || len(rpc.cronCalls) != 1 || slices.Contains(rpc.callOrder, "database.resume") {
+			t.Fatalf("replayed completed wake after failed prepare checkpoint: calls=%v mm=%v cron=%v", rpc.callOrder, rpc.mmResumeParams, rpc.cronCalls)
+		}
 	})
 }

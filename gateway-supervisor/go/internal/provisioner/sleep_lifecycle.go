@@ -897,9 +897,6 @@ func mountSleepLifecycleRoutes(
 			}
 			i++
 		}
-		if drainAll && len(admission.wakes) > 0 {
-			admission.wakes = nil
-		}
 		return true
 	}
 	mux.HandleFunc("POST "+PrepareSleepPath, func(w http.ResponseWriter, r *http.Request) {
@@ -946,11 +943,14 @@ func mountSleepLifecycleRoutes(
 		}
 		// Advance and fence the prepare epoch only after outstanding wakes
 		// finish so a failed drain does not reject retries of an unready wake.
-		if req.Epoch > admission.epoch || admission.dirty {
+		if req.Epoch > admission.epoch || admission.dirty || len(admission.wakes) > 0 {
 			prevEpoch := admission.epoch
+			prevWakes := admission.wakes
 			admission.epoch = req.Epoch
+			admission.wakes = nil
 			if err := admission.saveCheckpoint(); err != nil {
 				admission.epoch = prevEpoch
+				admission.wakes = prevWakes
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "sleep epoch checkpoint unavailable"})
 				return
 			}
