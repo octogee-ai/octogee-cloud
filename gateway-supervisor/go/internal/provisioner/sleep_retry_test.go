@@ -32,6 +32,7 @@ type sleepRetryRPC struct {
 	leaseIDs             []string
 	activeLease          string
 	podUID               string
+	podUIDFile           string
 	wakeUntil            int64
 	omitWakeUntil        bool
 	dir                  string
@@ -142,6 +143,9 @@ func newSleepRetryHandlerAt(t *testing.T, dir, podUID string) (*sleepRetryRPC, f
 		if k == "POD_UID" {
 			return rpc.podUID
 		}
+		if k == "OCTOGEE_POD_UID_FILE" {
+			return rpc.podUIDFile
+		}
 		if k == "GATEWAY_CLASS" {
 			return "isolated"
 		}
@@ -190,17 +194,23 @@ func newSleepRetryHandlerAt(t *testing.T, dir, podUID string) (*sleepRetryRPC, f
 		if path == PostWakePath {
 			job = PostWakeJobID(epoch, "gw")
 			seen := map[string]string{"channel": rpc.wakeCursor}
+			includeCursor := true
 			switch rpc.wakeCursor {
 			case "empty":
 				seen = map[string]string{}
-			case "omitted":
+			case "null":
 				seen = nil
+			case "omitted":
+				includeCursor = false
 			}
 			until := rpc.wakeUntil
 			if until == 0 {
 				until = rpc.wakeSince + 1050
 			}
-			wake := map[string]any{"epoch": epoch, "gatewayId": "gw", "sleptAtMs": rpc.wakeSince, "lastSeenPostByChannel": seen}
+			wake := map[string]any{"epoch": epoch, "gatewayId": "gw", "sleptAtMs": rpc.wakeSince}
+			if includeCursor {
+				wake["lastSeenPostByChannel"] = seen
+			}
 			if !rpc.omitWakeUntil {
 				wake["wokeAtMs"] = until
 			}
@@ -683,7 +693,7 @@ func TestSleepLifecycleAdmission(t *testing.T) {
 			t.Fatalf("released lease persisted: %v", rpc.callOrder)
 		}
 	})
-	for _, name := range []string{"empty", "omitted"} {
+	for _, name := range []string{"empty", "null", "omitted"} {
 		t.Run(name, func(t *testing.T) {
 			rpc, call := newSleepRetryHandler(t)
 			call(PrepareSleepPath, 1, false, http.StatusOK)
@@ -1247,6 +1257,105 @@ func TestSleepLifecycleResumeRetries(t *testing.T) {
 		call(PostWakePath, 3, false, http.StatusOK)
 		if !slices.Equal(rpc.cronCalls, [][2]int64{{950, 2000}, {3000, 4050}}) || len(rpc.mmResumeParams) != 2 || rpc.mmResumeParams[1].SinceMs != 3000 {
 			t.Fatalf("takeover repeated a completed replay: %v %v", rpc.cronCalls, rpc.mmResumeParams)
+		}
+	})
+	t.Run("takeover-first-window-extends-cron", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.coachDisconnected = true
+		call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+		rpc.wakeSince = 3000
+		call(PostWakePath, 2, false, http.StatusServiceUnavailable)
+		rpc.coachDisconnected = false
+		rpc.wakeSince = 950
+		rpc.wakeUntil = 2600
+		call(PostWakePath, 3, false, http.StatusOK)
+		if !slices.Equal(rpc.cronCalls, [][2]int64{{950, 2600}, {3000, 4050}}) {
+			t.Fatalf("takeover did not extend first window cron interval: %v", rpc.cronCalls)
+		}
+	})
+	t.Run("takeover-completed-predecessor-after-successor-fails", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.failEdgeWake = true
+		call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+		rpc.failEdgeWake = false
+		rpc.failEdgeEpoch = 2
+		rpc.wakeSince = 3000
+		call(PostWakePath, 2, false, http.StatusServiceUnavailable)
+		rpc.failEdgeEpoch = 0
+		rpc.wakeSince = 950
+		call(PostWakePath, 3, false, http.StatusOK)
+		if !slices.Equal(rpc.cronCalls, [][2]int64{{950, 2000}, {3000, 4050}}) || len(rpc.mmResumeParams) != 2 {
+			t.Fatalf("takeover repeated completed predecessor replay or cron: %v %v", rpc.cronCalls, rpc.mmResumeParams)
+		}
+	})
+	t.Run("lost-prepare-recovered-lease-checkpointed", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.lostReplies = 1
+		rpc.resumeErr = context.DeadlineExceeded
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+		if len(rpc.requests) != 2 || len(rpc.leaseIDs) != 1 {
+			t.Fatalf("expected initial prepare, recovery probe, and failed resume: %v %v", rpc.requests, rpc.leaseIDs)
+		}
+		rpc.restart()
+		rpc.resumeErr = nil
+		rpc.callOrder = nil
+		call(PostWakePath, 2, false, http.StatusOK)
+		if len(rpc.requests) != 2 || len(rpc.callOrder) == 0 || rpc.callOrder[0] != "gateway.suspend.resume" || rpc.activeLease != "" {
+			t.Fatalf("restart re-probed prepare instead of releasing checkpointed lease: requests=%v calls=%v active=%q", rpc.requests, rpc.callOrder, rpc.activeLease)
+		}
+	})
+	t.Run("snapshot-restore-restarted-provisioner", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		// Snapshot restored into a replacement pod whose provisioner restarts
+		// under the new POD_UID while OpenClaw retains the native lease.
+		rpc.podUID = "isolated-pod-2"
+		rpc.restart()
+		rpc.wakeCursor = "omitted"
+		rpc.callOrder = nil
+		call(PostWakePath, 2, false, http.StatusOK)
+		wantOrder := []string{"gateway.suspend.status", "gateway.suspend.resume", "database.resume", "channels.mattermost.resume", "channels.status", "cron.reconcileAfterSleep"}
+		if !slices.Equal(rpc.callOrder, wantOrder) || rpc.activeLease != "" || rpc.mmResumeParams[0].LastSeenPostByChannel["channel"] != "cursor" {
+			t.Fatalf("restarted restored provisioner did not recover native lease: calls=%v active=%q mm=%v", rpc.callOrder, rpc.activeLease, rpc.mmResumeParams)
+		}
+		_ = sleepIntentPath(t, rpc.dir)
+	})
+	t.Run("snapshot-restore-transfers-owner-before-restart", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		uidFile := filepath.Join(t.TempDir(), "pod-uid")
+		if err := os.WriteFile(uidFile, []byte("isolated-pod-2\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		rpc.podUIDFile = uidFile
+		rpc.resumeErr = context.DeadlineExceeded
+		call(PostWakePath, 2, false, http.StatusServiceUnavailable)
+		// Provisioner restarts with the new pod's environment after transfer.
+		rpc.podUID = "isolated-pod-2"
+		rpc.restart()
+		rpc.resumeErr = nil
+		rpc.callOrder = nil
+		call(PostWakePath, 2, false, http.StatusOK)
+		if len(rpc.callOrder) == 0 || rpc.callOrder[0] != "gateway.suspend.resume" || rpc.activeLease != "" {
+			t.Fatalf("transferred checkpoint did not survive restart: calls=%v active=%q", rpc.callOrder, rpc.activeLease)
+		}
+		_ = sleepIntentPath(t, rpc.dir)
+	})
+	t.Run("reclaim-retired-markers", func(t *testing.T) {
+		pod1, call1 := newSleepRetryHandler(t)
+		call1(PrepareSleepPath, 1, false, http.StatusOK)
+		call1(PostWakePath, 2, false, http.StatusOK)
+		pod2, call2 := newSleepRetryHandlerAt(t, pod1.dir, "isolated-pod-2")
+		call2(PrepareSleepPath, 3, false, http.StatusOK)
+		call2(PostWakePath, 4, false, http.StatusOK)
+		marker := sleepIntentPath(t, pod2.dir)
+		raw, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var intent sleepLeaseIntent
+		if err := json.Unmarshal(raw, &intent); err != nil || intent.PodUID != "isolated-pod-2" {
+			t.Fatalf("expected only current owner marker, got %+v (%v)", intent, err)
 		}
 	})
 }

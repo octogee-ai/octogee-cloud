@@ -326,16 +326,17 @@ func isMethodNotFoundRPCError(err error) bool {
 // from that same start until Ready. A local expiry timer would also fire
 // on a resumed snapshot, before Fleet has verified the restored owner.
 type sleepAdmission struct {
-	mu         sync.Mutex
-	epoch      int64
-	pending    *sleepCheckpoint
-	wakes      []wakeCheckpoint
-	runtime    *RuntimeTracker
-	markerPath string
-	gatewayID  string
-	dirty      bool
-	markerErr  error
-	podUID     string
+	mu          sync.Mutex
+	epoch       int64
+	pending     *sleepCheckpoint
+	wakes       []wakeCheckpoint
+	runtime     *RuntimeTracker
+	markerPath  string
+	openClawDir string
+	gatewayID   string
+	dirty       bool
+	markerErr   error
+	podUID      string
 }
 
 // Persist the bounded wake queue and completed steps in the boot checkpoint.
@@ -477,7 +478,9 @@ func refusedSuspension(err error) bool {
 
 // A lost prepare reply can hide a committed lease. Only a retry with the
 // original idempotency key can recover its ID while ordinary RPCs are barred.
-func (c *sleepCheckpoint) releaseLease(ctx context.Context, rpc GatewayRPCClient) error {
+func (a *sleepAdmission) releaseLease(ctx context.Context, rpc GatewayRPCClient) error {
+	c := a.pending
+	var checkpointErr error
 	if c.unresolvedRequestID != "" {
 		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
@@ -490,10 +493,15 @@ func (c *sleepCheckpoint) releaseLease(ctx context.Context, rpc GatewayRPCClient
 		}
 		c.id = lease.SuspensionID
 		c.unresolvedRequestID = ""
+		if c.id != "" {
+			// Persist the recovered lease ID before releasing so a restart
+			// retries resume directly instead of issuing another prepare probe.
+			checkpointErr = a.saveCheckpoint()
+		}
 	}
 	if c.id != "" {
 		if err := rpc.GatewaySuspendResume(ctx, c.id); err != nil {
-			return err
+			return errors.Join(err, checkpointErr)
 		}
 		c.id = ""
 	}
@@ -513,7 +521,7 @@ func (a *sleepAdmission) restore(ctx context.Context, rpc GatewayRPCClient, resu
 		}
 		defer a.releaseProvisioning()
 	}
-	if err := c.releaseLease(ctx, rpc); err != nil {
+	if err := a.releaseLease(ctx, rpc); err != nil {
 		return fmt.Errorf("gateway admission did not resume: %w", err)
 	}
 	// A filesystem fault must not prevent independent service recovery.
@@ -586,6 +594,11 @@ func (a *sleepAdmission) beginWake(req PostWakeRequest) error {
 
 func (a *sleepAdmission) finishWake(ctx context.Context, rpc GatewayRPCClient, wake *wakeCheckpoint, builderSlug string) error {
 	if !wake.Result.MattermostResumed {
+		if a.pending == nil {
+			if err := a.adoptRestoredLease(ctx, rpc); err != nil {
+				return err
+			}
+		}
 		// An interrupted rollback can count toward this wake only if both
 		// replay boundaries match. Otherwise finish it independently.
 		if c := a.pending; c != nil && c.epoch < wake.Epoch && c.rollingBack &&
@@ -780,6 +793,13 @@ func mountSleepLifecycleRoutes(
 		// Step 1: Re-read Pod UID from Downward API file and re-bind ProcessGate & ReadinessGate.
 		podUID := identity.CurrentPodUID(lookup)
 		if podUID != "" {
+			if err := admission.transferOwner(podUID); err != nil {
+				logFn(fmt.Sprintf("[sleep-lifecycle] post-wake checkpoint transfer failed: %v", err))
+				if admission.pending == nil {
+					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "wake checkpoint unavailable"})
+					return false
+				}
+			}
 			if opts.Lifecycle != nil && opts.Lifecycle.ProcessGate != nil {
 				if _, err := opts.Lifecycle.ProcessGate.RebindPodUID(podUID); err != nil {
 					logFn(fmt.Sprintf("[sleep-lifecycle] post-wake ProcessGate rebind failed: %v", err))
@@ -853,16 +873,29 @@ func mountSleepLifecycleRoutes(
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "wake checkpoint unavailable"})
 			return false
 		}
+		admission.reclaimRetiredMarkers()
 		return true
 	}
 
-	// Drain older wake requests in order, retaining only the current response
-	// for idempotent retries. Both routes hold admission.mu throughout.
+	// Drain older wake requests in order, retaining a completed predecessor
+	// while its successor remains outstanding so a takeover of the older window
+	// preserves its replay and cron results. Both routes hold admission.mu.
 	runWakes := func(w http.ResponseWriter, ctx context.Context, rpc GatewayRPCClient, keep int) bool {
-		for len(admission.wakes) > keep {
-			wake := &admission.wakes[0]
+		for i := 0; len(admission.wakes) > keep && i < len(admission.wakes); {
+			wake := &admission.wakes[i]
 			if wake.Epoch == admission.epoch {
-				return runWake(w, ctx, rpc, wake)
+				if !runWake(w, ctx, rpc, wake) {
+					return false
+				}
+				if i > 0 {
+					admission.wakes = append([]wakeCheckpoint(nil), admission.wakes[i:]...)
+					if err := admission.saveCheckpoint(); err != nil {
+						writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "wake checkpoint unavailable"})
+						return false
+					}
+					admission.reclaimRetiredMarkers()
+				}
+				return true
 			}
 			if !wake.Result.Ready {
 				recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -872,8 +905,12 @@ func mountSleepLifecycleRoutes(
 					return false
 				}
 			}
-			admission.wakes[0] = wakeCheckpoint{}
-			admission.wakes = admission.wakes[1:]
+			if keep > 0 || !admission.hasWake(admission.epoch) {
+				admission.wakes[i] = wakeCheckpoint{}
+				admission.wakes = append(admission.wakes[:i], admission.wakes[i+1:]...)
+				continue
+			}
+			i++
 		}
 		return true
 	}
@@ -1089,12 +1126,17 @@ func mountSleepLifecycleRoutes(
 			req.WokeAtMs = nowMs
 		}
 		// A takeover can target the active window while a distinct successor
-		// waits. Finish the active restore in order before moving its completed
-		// checkpoint to the new epoch. Never replay the same window twice.
+		// waits. Apply the takeover timestamp before finishing the active
+		// restore so cron reconciliation covers the extended interval.
 		if len(admission.wakes) == 2 && !admission.hasWake(req.Epoch) && admission.wakes[0].matches(req) {
 			first := &admission.wakes[0]
-			if !first.Result.Ready && !runWake(w, r.Context(), rpc, first) {
-				return
+			if !first.Result.Ready {
+				prevWokeAtMs := first.WokeAtMs
+				first.WokeAtMs = req.WokeAtMs
+				if !runWake(w, r.Context(), rpc, first) {
+					first.WokeAtMs = prevWokeAtMs
+					return
+				}
 			}
 			admission.wakes[0], admission.wakes[1] = admission.wakes[1], admission.wakes[0]
 		}

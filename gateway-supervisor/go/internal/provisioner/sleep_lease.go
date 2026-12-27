@@ -1,6 +1,7 @@
 package provisioner
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -42,6 +43,11 @@ type sleepLeaseIntent struct {
 	Wakes       []wakeCheckpoint `json:",omitempty"`
 }
 
+func markerPathFor(openClawDir, gatewayID, podUID string) string {
+	key := sha256.Sum256([]byte(gatewayID + "\x00" + podUID))
+	return filepath.Join(openClawDir, fmt.Sprintf(".gateway-suspend-intent-%x.json", key))
+}
+
 func (a *sleepAdmission) initLease(opts ServerOptions, lookup func(string) string) {
 	if opts.Lifecycle == nil || !opts.Lifecycle.Isolated {
 		return
@@ -56,6 +62,7 @@ func (a *sleepAdmission) initLease(opts ServerOptions, lookup func(string) strin
 	}
 	// The boot environment identifies a single pod lifetime. Downward API file
 	// updates during snapshot restore do not change this environment.
+	a.openClawDir = opts.OpenClawDir
 	a.gatewayID = opts.GatewayID
 	a.podUID = strings.TrimSpace(lookup("POD_UID"))
 	// A shared filesystem without a boot identity cannot prove ownership.
@@ -64,8 +71,7 @@ func (a *sleepAdmission) initLease(opts ServerOptions, lookup func(string) strin
 	}
 	// A replacement can share the same directory while the old owner
 	// finishes waking. Never replace or remove another owner's intent.
-	key := sha256.Sum256([]byte(a.gatewayID + "\x00" + a.podUID))
-	a.markerPath = filepath.Join(opts.OpenClawDir, fmt.Sprintf(".gateway-suspend-intent-%x.json", key))
+	a.markerPath = markerPathFor(a.openClawDir, a.gatewayID, a.podUID)
 	a.loadLease()
 }
 
@@ -202,4 +208,138 @@ func (a *sleepAdmission) finishRestore() error {
 	a.pending = nil
 	a.releaseProvisioning()
 	return a.saveCheckpoint()
+}
+
+// Transfer the durable checkpoint to the restored pod's identity before
+// releasing a snapshot lease so a mid-wake restart recovers under the new UID.
+func (a *sleepAdmission) transferOwner(podUID string) error {
+	podUID = strings.TrimSpace(podUID)
+	if podUID == "" || a.podUID == "" || podUID == a.podUID || a.openClawDir == "" {
+		return nil
+	}
+	oldPodUID, oldPath := a.podUID, a.markerPath
+	a.podUID = podUID
+	a.markerPath = markerPathFor(a.openClawDir, a.gatewayID, podUID)
+	if err := a.saveCheckpoint(); err != nil {
+		a.podUID, a.markerPath = oldPodUID, oldPath
+		return err
+	}
+	_ = os.Remove(oldPath)
+	return nil
+}
+
+// When a restored snapshot's provisioner restarts under the replacement pod's
+// environment before PostWake runs, adopt the previous pod's suspended marker
+// only after local OpenClaw confirms it still holds that exact native lease.
+func (a *sleepAdmission) adoptRestoredLease(ctx context.Context, rpc GatewayRPCClient) error {
+	if a.pending != nil || a.openClawDir == "" || a.gatewayID == "" || a.podUID == "" {
+		return nil
+	}
+	files, err := filepath.Glob(filepath.Join(a.openClawDir, ".gateway-suspend-intent-*.json"))
+	if err != nil {
+		return nil
+	}
+	for _, path := range files {
+		if path == a.markerPath {
+			continue
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var intent sleepLeaseIntent
+		if json.Unmarshal(raw, &intent) != nil || intent.Epoch <= 0 ||
+			intent.GatewayID != a.gatewayID || intent.PodUID == "" || intent.PodUID == a.podUID {
+			continue
+		}
+		if intent.Through != "" && intent.Through != suspendedGateway {
+			continue
+		}
+		leaseID := intent.ReleasingLeaseID
+		if leaseID == "" && !intent.RollingBack {
+			leaseID = intent.AcknowledgedLeaseID
+		}
+		if leaseID == "" || intent.SinceMs <= 0 {
+			continue
+		}
+		status, err := rpc.GatewaySuspendStatus(ctx, leaseID)
+		if err != nil {
+			if refusedSuspension(err) {
+				continue
+			}
+			return err
+		}
+		if (status.Status != "ready" && status.Status != "draining") ||
+			(status.SuspensionID != "" && status.SuspensionID != leaseID) {
+			continue
+		}
+		if !a.reserveProvisioning() {
+			return errors.New("active provisioning during wake")
+		}
+		a.pending = &sleepCheckpoint{
+			epoch:       intent.Epoch,
+			leaseEpoch:  intent.Epoch,
+			id:          leaseID,
+			database:    true,
+			rollingBack: intent.RollingBack,
+			stage:       suspendedGateway,
+			mattermost: MattermostResumeParams{
+				SinceMs:               intent.SinceMs,
+				ImmediateReconnect:    true,
+				LastSeenPostByChannel: intent.LastSeenPostByChannel,
+			},
+		}
+		a.epoch = max(a.epoch, intent.Epoch, intent.Fence)
+		if a.saveCheckpoint() == nil {
+			_ = os.Remove(path)
+		}
+		return nil
+	}
+	return nil
+}
+
+// Reclaim obsolete markers written by retired pods that have no active
+// suspension or unfinished wake once a newer owner has completed a later epoch.
+func (a *sleepAdmission) reclaimRetiredMarkers() {
+	if a.pending != nil || a.openClawDir == "" || a.gatewayID == "" || a.podUID == "" || a.epoch <= 0 {
+		return
+	}
+	for i := range a.wakes {
+		if !a.wakes[i].Result.Ready {
+			return
+		}
+	}
+	files, err := filepath.Glob(filepath.Join(a.openClawDir, ".gateway-suspend-intent-*.json"))
+	if err != nil {
+		return
+	}
+	for _, path := range files {
+		if path == a.markerPath {
+			continue
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var intent sleepLeaseIntent
+		if json.Unmarshal(raw, &intent) != nil || intent.Epoch <= 0 ||
+			intent.GatewayID != a.gatewayID || intent.PodUID == "" || intent.PodUID == a.podUID {
+			continue
+		}
+		if intent.Through != servicesRunning {
+			continue
+		}
+		retiredEpoch := max(intent.Epoch, intent.Fence)
+		allReady := true
+		for i := range intent.Wakes {
+			if !intent.Wakes[i].Result.Ready {
+				allReady = false
+				break
+			}
+			retiredEpoch = max(retiredEpoch, intent.Wakes[i].Epoch)
+		}
+		if allReady && retiredEpoch < a.epoch {
+			_ = os.Remove(path)
+		}
+	}
 }
