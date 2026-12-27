@@ -114,10 +114,12 @@ func (d *deploymentReconciler) retireStaleIdleVM(ctx context.Context, root platf
 				from = max(number(s["at"]), a.CreatedAt, activated)
 				delete(home, "idleDisconnected")
 			}
+			// Cutover starts routing at the serving assignment. A later
+			// lease activation cannot move that boundary forward.
 			if a.CreatedAt > number(s["assignedAt"]) {
-				from = max(activated, a.CreatedAt)
+				from = a.CreatedAt
 			} else if int64(a.Epoch) != number(s["assignmentEpoch"]) && a.UpdatedAt >= number(s["eventFromMs"]) && a.UpdatedAt > 0 {
-				from = max(activated, a.UpdatedAt)
+				from = max(a.CreatedAt, a.UpdatedAt)
 			} else if activated > 0 {
 				// The lease can turn over without a new assignment. Include
 				// posts since activation, bounded by this guest's disconnect.
@@ -266,15 +268,26 @@ func (d *deploymentReconciler) finishIdleVM(ctx context.Context, root platformst
 
 // A missing schedule ledger defers an optional sleep and wakes a sleeping
 // guest. In either case the regular VM observation path remains available.
-func (d *deploymentReconciler) idleVMSchedule(ctx context.Context, id, uid string, now int64) *int64 {
-	next, err := (&loops.PlatformSleepReaperStore{Store: d.store}).ResolveNextScheduledWakeAt(ctx, id, uid, now)
-	if err != nil {
-		if d.logger != nil {
-			d.logger.Warn("could not check VM schedule before sleep", servicelogger.Fields{"gatewayId": id, "error": err.Error()})
-		}
-		return &now
+func (d *deploymentReconciler) idleVMSchedule(ctx context.Context, id, uid string, saved int64) (*int64, bool) {
+	store := &loops.PlatformSleepReaperStore{Store: d.store}
+	next, err := sleepdriver.ReadSchedule(ctx, store, id, uid)
+	// Retain the earliest checkpoint deadline, even if the ledger changes.
+	if saved > 0 && (next == nil || saved < *next) {
+		next = &saved
 	}
-	return next
+	if err == nil && next != nil {
+		// VM resume needs a lead time. Sample the same database clock
+		// after the lookup, independent of the controller's epoch clock.
+		var at int64
+		at, err = store.DatabaseTime(ctx)
+		if err == nil {
+			return next, *next <= at+idleVMTransitionMs
+		}
+	}
+	if err != nil && d.logger != nil {
+		d.logger.Warn("could not check VM schedule before sleep", servicelogger.Fields{"gatewayId": id, "error": err.Error()})
+	}
+	return nil, err != nil
 }
 
 // Enrolment is per gateway. The root stays running throughout an idle cycle.
@@ -365,8 +378,8 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		if now-max(number(owner.ActivationLease["lastActiveAt"]), number(owner.ActivationLease["activeAt"])) < idle {
 			return false, nil
 		}
-		next := d.idleVMSchedule(ctx, id, owner.UID, now)
-		if next != nil && *next <= now+idleVMTransitionMs {
+		next, due := d.idleVMSchedule(ctx, id, owner.UID, 0)
+		if due {
 			return false, nil
 		}
 		// Persist the replay floor before disconnecting. An inbound post can
@@ -411,14 +424,13 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 	now = d.now().UnixMilli()
 	epoch := number(s["epoch"])
 	next := number(s["nextWakeAt"])
-	wake := rollout || !enabled || s["wakeRequestedAt"] != nil || next > 0 && now+idleVMTransitionMs >= next ||
+	wake := rollout || !enabled || s["wakeRequestedAt"] != nil ||
 		owner.ActivationLease["returnRequestedAt"] != nil || d.idleVMLeaseActive(owner, epoch)
 	// The initial deadline is a conservative bound. Owner tickets can
 	// also appear or move earlier while preparing, parked or suspended.
 	if !wake {
-		latest := d.idleVMSchedule(ctx, id, owner.UID, now)
+		_, wake = d.idleVMSchedule(ctx, id, owner.UID, next)
 		now = d.now().UnixMilli()
-		wake = latest != nil && *latest <= now+idleVMTransitionMs
 	}
 	// Only the pass claiming preparation can safely interpret a busy
 	// response. A persisted preparing receipt may already be disconnected.
@@ -566,6 +578,7 @@ func (d *deploymentReconciler) prepareIdleVM(ctx context.Context, root platforms
 	if !resp.Ready || !resp.MattermostSuspended || !resp.DatabaseSuspended || resp.Epoch != epoch {
 		return errors.New("VM suspension unconfirmed")
 	}
+	_, due := d.idleVMSchedule(ctx, id, value(root.OwnerUID), number(nestedMap(rt.VMHome, "idleSleep")["nextWakeAt"]))
 	return d.withIdleVM(ctx, root, rt, func(h map[string]any, _ *platformstate.GatewayAssignment) {
 		intent := nestedMap(h, "idleSleep")
 		// A recovery dispatched after prepare returned owns the replay
@@ -577,7 +590,7 @@ func (d *deploymentReconciler) prepareIdleVM(ctx context.Context, root platforms
 		intent["prepared"] = true
 		intent["lastSeenPostByChannel"] = resp.LastSeenPostByChannel
 		at := d.now().UnixMilli()
-		if next := number(intent["nextWakeAt"]); intent["wakeRequestedAt"] == nil && next > 0 && next <= at+idleVMTransitionMs {
+		if intent["wakeRequestedAt"] == nil && due {
 			intent["wakeRequestedAt"] = at
 		}
 		if intent["wakeRequestedAt"] == nil {

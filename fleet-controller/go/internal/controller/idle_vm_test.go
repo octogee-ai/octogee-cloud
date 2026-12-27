@@ -66,7 +66,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 		"lost-prepare", "wake-before-rpc", "clock-jump", "zero-epoch", "wrong-slug", "reassign-before-rpc",
 		"owner-lock", "late-lease", "late-return", "db-activity", "paused-unassigned", "prepare-lock", "reassigned-post", "wake-contention", "invalid-replacement",
 		"overlap", "renewed-post", "dispatch-claim", "parallel-ingress", "root-change", "crash-before-dispatch", "delayed-claim",
-		"late-prepare", "lease-before-rpc", "renew-after-retirement",
+		"late-prepare", "lease-before-rpc", "renew-after-retirement", "post-before-activation", "epoch-before-activation", "active-ticket", "later-ticket",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
@@ -365,6 +365,39 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				}
 				return
 			}
+			dbTime := func() int64 {
+				at, e := db.FleetRegistry.ServerNowMillis(ctx)
+				check(e)
+				return at
+			}
+			schedule := func() func() {
+				at := dbTime()
+				ticket := platformstate.GatewayTicket{TicketID: scenario, UID: uid, GatewayID: id, ExpiresAt: at + 300_000, Grant: map[string]any{"purpose": "owner-automation-schedule", "nextRunAtMs": at + 10_000}}
+				switch scenario {
+				case "active-ticket":
+					delete(ticket.Grant, "nextRunAtMs")
+				case "later-ticket":
+					ticket.ExpiresAt = at + 2_000_000
+					ticket.Grant["nextRunAtMs"] = at + 240_000
+				}
+				check(db.Access.PutScheduleTicket(ctx, ticket))
+				return func() {
+					liveTicket, e := db.Access.GetGatewayTicket(ctx, scenario)
+					check(e)
+					check(db.Access.DeleteGatewayTicket(ctx, scenario, liveTicket.Revision))
+				}
+			}
+			if scenario == "active-ticket" || scenario == "later-ticket" {
+				defer schedule()()
+				rt := observe()
+				if scenario == "active-ticket" && (rt.ParkUnsettled() || hook.prepared != 0) {
+					t.Fatal("controller skew expired an active ticket with no known run time")
+				}
+				if scenario == "later-ticket" && (rt.VMHome["parkRequestedAt"] == nil || hook.prepared == 0) {
+					t.Fatal("controller skew treated a future schedule as imminent")
+				}
+				return
+			}
 			if scenario == "bad-schedule" {
 				rename := func(from, to string) {
 					_, e := db.Pool().Exec(ctx, "ALTER TABLE "+db.Schema()+"."+from+" RENAME TO "+to)
@@ -381,7 +414,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 			if scenario == "unstarted" || scenario == "stale" || scenario == "imminent-schedule" || scenario == "busy-on-prepare" {
 				old.VMHome["idleSleep"] = map[string]any{"epoch": *now, "uid": uid, "slug": value(root.BuilderSlug), "leaseId": root.Allocation.LeaseID, "generation": root.Allocation.Generation, "instanceId": guest.state.ID, "assignmentEpoch": 1, "assignedAt": 1, "stage": "requested"}
 				if scenario == "imminent-schedule" {
-					nestedMap(old.VMHome, "idleSleep")["nextWakeAt"] = *now + 100000
+					nestedMap(old.VMHome, "idleSleep")["nextWakeAt"] = dbTime() + 20000
 					patch(old.VMHome)
 					*now += 80000
 					if observe().ParkUnsettled() || hook.prepared != 0 {
@@ -421,15 +454,6 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				t.Fatal("not prepared")
 			}
 			*now += 1000
-			schedule := func() func() {
-				ticket := platformstate.GatewayTicket{TicketID: scenario, UID: uid, GatewayID: id, ExpiresAt: *now + 1_000_000, Grant: map[string]any{"purpose": "owner-automation-schedule", "nextRunAtMs": *now + 10_000}}
-				check(db.Access.PutScheduleTicket(ctx, ticket))
-				return func() {
-					liveTicket, e := db.Access.GetGatewayTicket(ctx, scenario)
-					check(e)
-					check(db.Access.DeleteGatewayTicket(ctx, scenario, liveTicket.Revision))
-				}
-			}
 			switch scenario {
 			case "clock-jump":
 				// The supervisor pins the end when it accepts the wake,
@@ -466,7 +490,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				return
 			case "near-checkpoint", "cancel", "missing-activity":
 				if scenario == "near-checkpoint" {
-					intent["nextWakeAt"] = *now + 100000
+					intent["nextWakeAt"] = dbTime() + 20000
 					*now += 80000
 				} else {
 					*now += 100000
@@ -602,7 +626,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 					t.Fatal("unconfirmed guest published after allocation removal")
 				}
 				return
-			case "renew-after-retirement":
+			case "renew-after-retirement", "post-before-activation", "epoch-before-activation":
 				intent["generation"] = root.Allocation.Generation - 1
 				patch(cp.VMHome)
 				owner, e := db.Users.Get(ctx, uid)
@@ -616,14 +640,27 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				if rt := observe(); rt.ParkUnsettled() || !rt.IdleCoachPending() || hook.replays != 0 {
 					t.Fatal("failed to retire obsolete receipt during activation")
 				}
-				activated, e := db.FleetRegistry.ServerNowMillis(ctx)
-				check(e)
+				assigned := dbTime()
+				posted, activated := assigned+1, assigned
+				if scenario != "renew-after-retirement" {
+					// Cutover creates the serving assignment before the active
+					// lease is published. A post can arrive in between.
+					replacement := *assignment
+					replacement.Epoch++
+					replacement.UpdatedAt = assigned
+					if scenario == "post-before-activation" {
+						replacement.CreatedAt = assigned
+					}
+					check(db.Gateways.PutAssignment(ctx, replacement))
+					check(db.SleepState.RequestMattermostWake(ctx, id, posted))
+					activated = posted + 1
+				}
 				lease["status"], lease["activeAt"] = "active", activated
 				check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{}))
-				posted, e := db.FleetRegistry.ServerNowMillis(ctx)
-				check(e)
-				check(db.SleepState.RequestMattermostWake(ctx, id, posted))
-				hook.recoveryFloor = activated
+				if scenario == "renew-after-retirement" {
+					check(db.SleepState.RequestMattermostWake(ctx, id, posted))
+				}
+				hook.recoveryFloor = assigned
 				fresh := live()
 				heartbeat := maps.Clone(fresh.Heartbeat)
 				heartbeat["lastHeartbeatAt"], heartbeat["coachObservedAt"] = posted+1, posted+1
@@ -639,8 +676,8 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				if rt := observe(); !rt.ParkUnsettled() || hook.replays != 0 {
 					t.Fatal("lost pending reconnect after lease activation")
 				}
-				if rt := observe(); rt.ParkUnsettled() || rt.IdleCoachPending() || hook.replays != 1 || hook.sleptAt > posted {
-					t.Fatal("active lease did not recover pending posts")
+				if rt := observe(); rt.ParkUnsettled() || rt.IdleCoachPending() || hook.replays != 1 || hook.sleptAt != assigned {
+					t.Fatal("active lease did not recover from serving boundary", hook.sleptAt, assigned)
 				}
 				return
 			case "invalid-replacement":
@@ -866,7 +903,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				}
 			}
 			if scenario == "scheduled" {
-				intent["nextWakeAt"] = *now + 1_000_000
+				intent["nextWakeAt"] = dbTime() + 240_000
 			}
 			ack(cp)
 			if scenario == "new-job" {
@@ -879,6 +916,12 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 			}
 			if scenario == "scheduled" {
 				*now += 1_000_000
+				parked := observe()
+				if guest.state.Status != "SUSPENDED" {
+					t.Fatal("early wake on controller time")
+				}
+				nestedMap(parked.VMHome, "idleSleep")["nextWakeAt"] = dbTime() + 20_000
+				patch(parked.VMHome)
 				home := observe().VMHome
 				if guest.state.Status != "RUNNING" || number(nestedMap(home, "idleSleep")["wakeRequestedAt"]) != *now {
 					t.Fatal("missing scheduled wake transition time")
