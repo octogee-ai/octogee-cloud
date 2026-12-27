@@ -163,6 +163,9 @@ func (c client) inspect(ctx context.Context, db *platformstate.Store, slug strin
 		return p, err
 	}
 	for _, proj := range p.projects {
+		if proj.OwnerUID != ws.OwnerUID || proj.ProjectSlug == hosts.WorkspaceRepo || proj.ProjectSlug == hosts.SystemConfigRepo {
+			return p, errors.New("ambiguous project ownership or reserved repository name")
+		}
 		from := value(proj.GiteaRepoName)
 		if from != proj.ProjectSlug {
 			p.stale = true
@@ -183,56 +186,97 @@ func (c client) locate(ctx context.Context, p *plan, slug, from, to string) erro
 		return errors.New("invalid repository name")
 	}
 	dest := "/repos/" + slug + "/"
-	if done, err := c.exists(ctx, dest+url.PathEscape(to)); err != nil || done {
+	done, err := c.exists(ctx, dest+url.PathEscape(to))
+	if err != nil {
 		return err
+	}
+	if from == to {
+		if !done {
+			return fmt.Errorf("missing migrated repository %s/%s", slug, to)
+		}
+		return nil
+	}
+	if from != slug+"-"+to {
+		return fmt.Errorf("unverified legacy repository %q for %s", from, slug)
 	}
 	old := url.PathEscape(from)
 	moved, err := c.exists(ctx, dest+old)
 	if err != nil {
 		return err
 	}
-	if !moved {
-		source := "/repos/octogee/" + old
-		exists, err := c.exists(ctx, source)
-		if err != nil {
-			return err
+	source := "/repos/octogee/" + old
+	exists, err := c.exists(ctx, source)
+	if err != nil {
+		return err
+	}
+	if done {
+		if moved || exists {
+			return fmt.Errorf("occupied destination for %s", from)
 		}
+		return nil
+	}
+	if moved && exists {
+		return fmt.Errorf("ambiguous transfer state for %s", from)
+	}
+	if !moved {
 		if !exists {
 			return fmt.Errorf("cannot locate %s for %s", from, slug)
 		}
 		p.changes = append(p.changes, action{"POST", source + "/transfer", map[string]any{"new_owner": slug}})
 	}
-	if from != to {
-		p.changes = append(p.changes, action{"PATCH", dest + old, map[string]any{"name": to}})
+	p.changes = append(p.changes, action{"PATCH", dest + old, map[string]any{"name": to}})
+	return nil
+}
+
+func (p plan) publish(ctx context.Context, tx *platformstate.Store) error {
+	ws := p.workspace
+	if err := tx.Workspaces.Patch(ctx, ws.Slug, map[string]any{"giteaOrgName": ws.Slug, "giteaRepoName": hosts.WorkspaceRepo}, ws.Revision); err != nil {
+		return err
+	}
+	if p.nextURL != p.owner.Provisioning.GitRepoURL {
+		patch := map[string]any{"provisioning": map[string]any{"gitRepoUrl": p.nextURL}}
+		if err := tx.Users.Patch(ctx, ws.OwnerUID, patch, &platformstate.UserFence{Revision: p.owner.Revision}); err != nil {
+			return err
+		}
+	}
+	for _, proj := range p.projects {
+		if value(proj.GiteaRepoName) == proj.ProjectSlug {
+			continue
+		}
+		if err := tx.Workspaces.PatchProject(ctx, ws.Slug, proj.ProjectSlug, map[string]any{"giteaRepoName": proj.ProjectSlug}, proj.Revision); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func (p plan) publish(ctx context.Context, db *platformstate.Store) error {
-	return db.Transaction(ctx, platformstate.TransactionOptions{Label: "operator.repointGitea"}, func(tx *platformstate.Store) error {
-		ws := p.workspace
-		if err := tx.Workspaces.Patch(ctx, ws.Slug, map[string]any{"giteaOrgName": ws.Slug, "giteaRepoName": hosts.WorkspaceRepo}, ws.Revision); err != nil {
+func reconcile(ctx context.Context, db *platformstate.Store, c client, slug string, apply bool, out io.Writer) error {
+	if !apply {
+		return execute(ctx, db, c, slug, false, out)
+	}
+	// Never replay external writes on a transaction retry. A subsequent explicit
+	// run inspects both source and destination before resuming the transfer.
+	err := db.Transaction(ctx, platformstate.TransactionOptions{Label: "operator.repointGitea", MaxAttempts: 1, IdleInTxSessionTimeout: "120s"}, func(tx *platformstate.Store) error {
+		if err := tx.Workspaces.LockRepositorySelection(ctx, slug); err != nil {
 			return err
 		}
-		if p.nextURL != p.owner.Provisioning.GitRepoURL {
-			patch := map[string]any{"provisioning": map[string]any{"gitRepoUrl": p.nextURL}}
-			if err := tx.Users.Patch(ctx, ws.OwnerUID, patch, &platformstate.UserFence{Revision: p.owner.Revision}); err != nil {
-				return err
-			}
-		}
-		for _, proj := range p.projects {
-			if value(proj.GiteaRepoName) == proj.ProjectSlug {
-				continue
-			}
-			if err := tx.Workspaces.PatchProject(ctx, ws.Slug, proj.ProjectSlug, map[string]any{"giteaRepoName": proj.ProjectSlug}, proj.Revision); err != nil {
-				return err
-			}
-		}
-		return nil
+		return execute(ctx, tx, c, slug, true, out)
 	})
+	if err != nil {
+		return err
+	}
+	next, err := c.inspect(ctx, db, slug)
+	if err != nil {
+		return err
+	}
+	if next.stale || len(next.changes) > 0 {
+		return errors.New("reconciliation incomplete")
+	}
+	fmt.Fprintln(out, "Reconciled", slug)
+	return nil
 }
 
-func reconcile(ctx context.Context, db *platformstate.Store, c client, slug string, apply bool, out io.Writer) error {
+func execute(ctx context.Context, db *platformstate.Store, c client, slug string, apply bool, out io.Writer) error {
 	p, err := c.inspect(ctx, db, slug)
 	if err != nil {
 		return err
@@ -270,14 +314,6 @@ func reconcile(ctx context.Context, db *platformstate.Store, c client, slug stri
 			return err
 		}
 	}
-	next, err := c.inspect(ctx, db, slug)
-	if err != nil {
-		return err
-	}
-	if next.stale || len(next.changes) > 0 {
-		return errors.New("reconciliation incomplete")
-	}
-	fmt.Fprintln(out, "Reconciled", slug)
 	return nil
 }
 

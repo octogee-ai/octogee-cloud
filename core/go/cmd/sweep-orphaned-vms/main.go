@@ -131,23 +131,29 @@ func sweep(ctx context.Context, store *platformstate.Store, target operator.Depl
 		return nil
 	}
 	for _, vm := range planned {
-		zone := "--zone=" + vm.Zone
-		raw, err := compute(ctx, "describe", vm.Name, zone, project, "--format=json")
+		err := store.WithVMClaim(ctx, target.Project, vm.Zone, vm.Name, func(ctx context.Context, tx *platformstate.Store) error {
+			why, err := reason(ctx, tx, vm)
+			if err != nil {
+				return err
+			}
+			if why != "no-owner" && why != "owner-gone" {
+				return fmt.Errorf("%s now has a reference: %s", vm.Name, why)
+			}
+			zone := "--zone=" + vm.Zone
+			raw, err := compute(ctx, "describe", vm.Name, zone, project, "--format=json")
+			if err != nil {
+				return err
+			}
+			now, err := decode(raw, prefix)
+			if err != nil || now != vm {
+				return fmt.Errorf("refusing to remove changed VM %s", vm.Name)
+			}
+			if _, err = compute(ctx, "delete", vm.Name, zone, project, "--quiet"); err != nil {
+				return err
+			}
+			return nil
+		})
 		if err != nil {
-			return err
-		}
-		now, err := decode(raw, prefix)
-		if err != nil || now != vm {
-			return fmt.Errorf("refusing to remove changed VM %s", vm.Name)
-		}
-		why, err := reason(ctx, store, now)
-		if err != nil {
-			return err
-		}
-		if why != "no-owner" && why != "owner-gone" {
-			return fmt.Errorf("%s now has a reference: %s", vm.Name, why)
-		}
-		if _, err = compute(ctx, "delete", vm.Name, zone, project, "--quiet"); err != nil {
 			return err
 		}
 	}

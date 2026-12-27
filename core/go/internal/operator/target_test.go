@@ -12,8 +12,8 @@ func TestDeploymentBinding(t *testing.T) {
 	t.Setenv("OCTOGEE_DEPLOYMENT_TARGETS", file)
 	t.Setenv("DEPLOYMENT_TARGET_ID", "test-central")
 	const manifest = `{"schemaVersion":1,"activeTargets":{"test":"test-central","prod":"prod-central"},"targets":{
- "test-central":{"environment":"test","lifecycle":"active","clusterProjectId":"example","namespace":"sandbox"},
- "prod-central":{"environment":"prod","lifecycle":"active","clusterProjectId":"example","namespace":"published"}}}`
+ "test-central":{"environment":"test","lifecycle":"active","clusterProjectId":"example","firebaseProjectId":"test-firebase","namespace":"sandbox"},
+ "prod-central":{"environment":"prod","lifecycle":"active","clusterProjectId":"example","firebaseProjectId":"prod-firebase","namespace":"published"}}}`
 	write := func(data string) {
 		t.Helper()
 		if err := os.WriteFile(file, []byte(data), 0600); err != nil {

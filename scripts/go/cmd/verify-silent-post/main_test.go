@@ -7,6 +7,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -24,7 +25,7 @@ func TestObserver(t *testing.T) {
 		persistent int
 		noisy      bool
 	}{
-		{"denied", 400, false}, {"unsupported", 501, false}, {"silent post changed counts", 400, true},
+		{"denied", 400, false}, {"auth", 401, false}, {"limited", 429, false}, {"outage", 503, false}, {"unsupported", 501, false}, {"silent post changed counts", 400, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -45,6 +46,11 @@ func TestObserver(t *testing.T) {
 				if err := wsjson.Read(ctx, conn, &challenge); err != nil || challenge.Action != "authentication_challenge" || challenge.Data.Token != "observer" {
 					t.Error("wrong observer")
 					return
+				}
+				if tc.name == "denied" {
+					if err := wsjson.Write(ctx, conn, map[string]any{"event": "posted", "data": map[string]string{"post": strings.Repeat("x", 64000)}}); err != nil {
+						return
+					}
 				}
 				if err := wsjson.Write(ctx, conn, map[string]any{"seq_reply": 1, "status": "OK"}); err != nil {
 					t.Error(err)
@@ -131,7 +137,8 @@ func TestObserver(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if result.ok() == tc.noisy || result.UnreadUnchanged == tc.noisy || result.MentionUnchanged == tc.noisy {
+			wantOK := tc.name == "denied" || tc.name == "unsupported"
+			if result.ok() != wantOK || result.UnreadUnchanged == tc.noisy || result.MentionUnchanged == tc.noisy {
 				t.Fatalf("unexpected result: %+v", result)
 			}
 		})

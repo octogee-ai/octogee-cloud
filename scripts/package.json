@@ -11,7 +11,7 @@
     "test": "go -C go test -race ./... && npx vitest run __tests__",
     "sweep-orphaned-vms": "go -C ../core/go run ./cmd/sweep-orphaned-vms",
     "audit-coverage": "go -C go run ./cmd/audit-coverage",
-    "verify-silent-post": "go -C go run ./cmd/verify-silent-post",
+    "verify-silent-post": "sh ops/verify-silent-post.sh",
     "verify:mattermost-capability": "go -C go run ./cmd/verify-mattermost-capability",
     "audit-duplication": "node ops/audit-duplication.mjs",
     "gate": "tsx ci/factory-deny-list-scan.ts ..",

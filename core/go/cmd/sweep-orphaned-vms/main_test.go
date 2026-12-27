@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"os"
@@ -101,6 +102,15 @@ esac`
 		t.Fatal("deleted during preview or replacement")
 	}
 	t.Setenv("CURRENT", "444")
+	must(db.WithVMClaim(ctx, target.Project, "west", "octogee-computer-test-d", func(ctx context.Context, _ *platformstate.Store) error {
+		if err := sweep(ctx, db, target, true, &out); !errors.Is(err, platformstate.ErrVMClaimed) {
+			t.Errorf("sweep during replacement: %v", err)
+		}
+		return nil
+	}))
+	if _, err = os.Stat(log); !os.IsNotExist(err) {
+		t.Fatal("deleted a claimed VM")
+	}
 	must(sweep(ctx, db, target, true, &out))
 	raw, err := os.ReadFile(log)
 	must(err)

@@ -3,6 +3,8 @@ package main
 import (
 	"crypto/rand"
 	"encoding/json"
+	"errors"
+	"github.com/jackc/pgx/v5/pgconn"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -66,6 +68,7 @@ func TestPostgresResume(t *testing.T) {
 	var mu sync.Mutex
 	exists := map[string]bool{"/repos/octogee/alice-workspace": true}
 	writes := 0
+	locked := false
 	interrupt := true
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -90,6 +93,15 @@ func TestPostgresResume(t *testing.T) {
 			exists["/orgs/alice"] = true
 		case r.Method == "POST" && p == "/orgs/alice/repos" && body["name"] == "system_config" && body["private"] == true:
 			exists["/repos/alice/system_config"] = true
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer tx.Rollback(ctx)
+			_, err = tx.Exec(ctx, "SELECT project_slug FROM "+schema+".workspace_projects WHERE workspace_slug='alice' FOR UPDATE NOWAIT")
+			var pgerr *pgconn.PgError
+			locked = errors.As(err, &pgerr) && pgerr.Code == "55P03"
 		case r.Method == "POST" && strings.HasSuffix(p, "/transfer") && body["new_owner"] == "alice":
 			src := strings.TrimSuffix(p, "/transfer")
 			if !exists[src] {
@@ -146,5 +158,17 @@ func TestPostgresResume(t *testing.T) {
 	must(run(true))
 	if count() != after {
 		t.Fatal("retry wrote to Gitea")
+	}
+
+	mu.Lock()
+	protected := locked
+	exists["/repos/octogee/bob-demo"] = true
+	mu.Unlock()
+	if !protected {
+		t.Error("project selection was mutable during apply")
+	}
+	must(db.Workspaces.PutProject(ctx, map[string]any{"workspaceSlug": "alice", "projectSlug": "bob-demo", "ownerUid": "owner", "ownerActive": true, "giteaRepoName": "bob-demo", "visibility": "private", "provisioningState": "active"}))
+	if run(true) == nil || count() != after {
+		t.Fatal("adopted another workspace's repository")
 	}
 }

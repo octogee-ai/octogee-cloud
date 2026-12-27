@@ -164,6 +164,7 @@ func probe(ctx context.Context, c config) (report, error) {
 		return r, err
 	}
 	defer conn.CloseNow()
+	conn.SetReadLimit(4 << 20)
 	challenge := map[string]any{"seq": 1, "action": "authentication_challenge", "data": map[string]string{"token": c.observer}}
 	if err = wsjson.Write(ctx, conn, challenge); err != nil {
 		return r, err
@@ -209,7 +210,7 @@ func probe(ctx context.Context, c config) (report, error) {
 		Persisted: true, Delivered: true,
 		UnreadUnchanged: *quiet.Messages == *before.Messages, MentionUnchanged: *quiet.Mentions == *before.Mentions,
 		FinalNotifies: *normal.Messages > *quiet.Messages && *normal.Mentions > *quiet.Mentions,
-		HumanDenied:   human == 403, PersistentDenied: persistent >= 400 && persistent < 600,
+		HumanDenied:   human == 403, PersistentDenied: persistent == http.StatusBadRequest || persistent == http.StatusNotImplemented,
 	}, nil
 }
 
