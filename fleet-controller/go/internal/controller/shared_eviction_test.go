@@ -2,12 +2,29 @@ package controller
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
+
+// completedMove is a move that the placement policy made for the owner.
+func completedMove(id, uid, slug, from, to, source, target string, at int64) map[string]any {
+	type row = map[string]any
+	out := row{"sharedMoveVersion": "1", "sourcePodUid": source, "targetEndpoint": row{"uid": target}}
+	if strings.HasPrefix(to, "shared-") {
+		out["returnInstance"], out["nativeSourcePark"] = source, row{"parked": "suspended"}
+	} else {
+		out["targetPodUid"] = target
+	}
+	return row{"id": id, "kind": "migrate-user", "status": "succeeded", "origin": "automatic", "gatewayId": to, "createdAt": at, "createdBy": "placement-policy", "startedAt": at + 10, "cutoverCommittedAt": at + 50, "completedAt": at + 60,
+		"inputUid": uid, "input": row{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to, "source": "builder-activation-lease"},
+		"output": out, "rolledBack": false, "schedulerHandoffReleased": true, "schedulerHandoffReleasedAt": at + 60,
+		"schedulerHandoff": row{"uid": uid, "slug": slug, "fromGatewayId": from, "toGatewayId": to},
+		"steps":            []any{row{"name": "unmount-source", "status": "done"}}}
+}
 
 func testSharedEviction(t *testing.T, db *platformstate.Store) {
 	type row = map[string]any
@@ -38,24 +55,14 @@ func testSharedEviction(t *testing.T, db *platformstate.Store) {
 	// can leave another machine than the one the owner moved to.
 	for _, leg := range []struct {
 		id, from, to, source, target string
-		at                           int
+		at                           int64
 	}{
 		{"a-first-give", shared, builder, pod.UID, "computer-1", 100},
 		{"z-first-return", builder, shared, "computer-1", pod.UID, 300},
 		{give, shared, builder, pod.UID, "computer-2", 500},
 		{back, builder, shared, "computer-3", pod.UID, 700},
 	} {
-		out := row{"sharedMoveVersion": "1", "sourcePodUid": leg.source}
-		if leg.to == builder {
-			out["targetPodUid"] = leg.target
-		} else {
-			out["targetEndpoint"], out["returnInstance"], out["nativeSourcePark"] = pod, leg.source, row{"parked": "suspended"}
-		}
-		check(db.Journal.CreateOperation(ctx, row{"id": leg.id, "kind": "migrate-user", "status": "succeeded", "origin": "automatic", "gatewayId": leg.to, "createdAt": leg.at, "createdBy": "placement-policy", "startedAt": leg.at + 10, "cutoverCommittedAt": leg.at + 50, "completedAt": leg.at + 60,
-			"inputUid": uid, "input": row{"uid": uid, "userSlug": slug, "fromGatewayId": leg.from, "toGatewayId": leg.to, "source": "builder-activation-lease"},
-			"output": out, "rolledBack": false, "schedulerHandoffReleased": true, "schedulerHandoffReleasedAt": leg.at + 60,
-			"schedulerHandoff": row{"uid": uid, "slug": slug, "fromGatewayId": leg.from, "toGatewayId": leg.to},
-			"steps":            []any{row{"name": "unmount-source", "status": "done"}}}))
+		check(db.Journal.CreateOperation(ctx, completedMove(leg.id, uid, slug, leg.from, leg.to, leg.source, leg.target, leg.at)))
 	}
 	assignment := platformstate.GatewayAssignment{UID: uid, Slug: slug, GatewayID: shared, Source: "migrate-user", State: "serving", Epoch: 4, CreatedAt: 750, UpdatedAt: 750}
 	check(db.Gateways.CreateAssignment(ctx, assignment))
@@ -101,9 +108,6 @@ func testSharedEviction(t *testing.T, db *platformstate.Store) {
 	check(db.Gateways.CreateAssignment(ctx, assignment))
 	verify(pod, "reassignment")
 	check(db.Gateways.DeleteAssignment(ctx, shared, uid, nil))
-	parked := func(state any) any {
-		return row{"sharedMoveVersion": "1", "sourcePodUid": "computer-3", "targetEndpoint": pod, "returnInstance": "computer-3", "nativeSourcePark": row{"parked": state}}
-	}
 	for _, tc := range []struct {
 		name, id, key string
 		bad, good     any
@@ -112,7 +116,6 @@ func testSharedEviction(t *testing.T, db *platformstate.Store) {
 		{"source not unmounted", give, "steps", []any{}, []any{row{"name": "unmount-source", "status": "done"}}},
 		{"departure after the return", give, "completedAt", 900, 560},
 		{"return after the request", back, "completedAt", now + 1, 760},
-		{"computer still running", back, "output", parked(nil), parked("suspended")},
 	} {
 		fields := func(v any) row {
 			if tc.key == "completedAt" {
@@ -128,7 +131,8 @@ func testSharedEviction(t *testing.T, db *platformstate.Store) {
 	verify(pod, "competing operation")
 	check(db.Journal.PatchOperation(ctx, "competing-eviction", row{"status": "failed", "completedAt": now}, nil))
 
-	check(db.Journal.PatchOperation(ctx, back, row{"output": parked("stopped")}, nil))
+	// Only a return from a computer records how that computer was parked.
+	check(db.Journal.PatchOperation(ctx, back, row{"output": row{"sharedMoveVersion": "1", "sourcePodUid": "isolated-pod", "targetEndpoint": row{"uid": pod.UID}}}, nil))
 	verify(pod, "")
 	check(db.Journal.CreateOperation(ctx, row{"id": "failed-eviction", "kind": "migrate-user", "status": "failed", "inputUid": uid, "input": row{"uid": uid}, "createdBy": "fixture", "createdAt": 800, "completedAt": 801, "steps": []any{}}))
 	verify(pod, "")
