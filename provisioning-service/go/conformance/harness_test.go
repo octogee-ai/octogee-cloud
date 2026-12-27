@@ -67,7 +67,18 @@ func review(w http.ResponseWriter, r *http.Request) {
 type service struct {
 	url    string
 	cmd    *exec.Cmd
+	done   <-chan struct{}
 	client *http.Client
+}
+
+// Replicas may be launched through a package-manager wrapper. End the
+// process group so the actual service and its database sessions disappear.
+func (s *service) crash() error {
+	if err := syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL); err != nil {
+		return err
+	}
+	<-s.done
+	return nil
 }
 
 func check(t *testing.T, err error) {
@@ -224,7 +235,7 @@ func startReplicas(t *testing.T, count int, extra func(int) []string) []*service
 				t.Log(logs)
 			}
 		})
-		s := &service{url: "http://" + addr.String(), cmd: cmd, client: &http.Client{Timeout: 160 * time.Second}}
+		s := &service{url: "http://" + addr.String(), cmd: cmd, done: done, client: &http.Client{Timeout: 160 * time.Second}}
 		startup, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		for {

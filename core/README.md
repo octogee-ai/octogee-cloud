@@ -13,6 +13,20 @@ Check downstream imports before upgrading. Gateway login issuance and
 retirement run in the Go fleet controller. The remaining TypeScript
 credential fixture is for database tests only and is excluded from the build.
 
+## Migrating PostgreSQL key rotation
+
+This is a breaking change for consumers of `createPostgresSecretStore`.
+The returned store no longer exposes `rotate()`. Migrate callers before
+upgrading to the next major version. The Go operator command owns key
+rotation and returns a JSON report with the `rotated` count.
+
+For an approved rotation, use the selected deployment's `PLATFORM_DB_*`
+settings and `DEPLOYMENT_TARGET_ID`. Supply the current and previous keys
+through `SECRET_STORE_ROOT_KEY` and `SECRET_STORE_PREVIOUS_ROOT_KEY`.
+With the PostgreSQL backend selected, run
+`npm --prefix scripts run rotate-secret-store-key -- --apply` from the
+Cloud repository root. This command writes to the selected database.
+
 ## Find a project's Gitea repository
 
 Which repository holds Lin's Garden Planner project if her username differs

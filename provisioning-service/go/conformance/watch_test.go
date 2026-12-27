@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-
 	"net/http"
 	"strconv"
 	"strings"
@@ -204,7 +203,12 @@ func TestLeaseRecoveryAfterReplicaLoss(t *testing.T) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	check(t, replicas[1].cmd.Process.Kill())
+	victim := replicas[1]
+	check(t, victim.crash())
+	// A wrapper exiting is not evidence the replica itself stopped.
+	if _, err := victim.send(t.Context(), "GET", "/readyz", "", nil); err == nil {
+		t.Fatal("victim still serves requests after replica loss")
+	}
 	for i := range total {
 		replicas[0].ready(t, fmt.Sprintf("user-%d", i), 1)
 	}

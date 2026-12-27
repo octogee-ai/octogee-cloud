@@ -58,7 +58,7 @@ func TestRefusedWriteDoesNotConsumeOtherCallersQuota(t *testing.T) {
 func TestReadyFilterExcludesPendingWork(t *testing.T) {
 	s := start(t, 1, "PROVISIONING_FAKE_HOST_DELAY_MS=600000")[0]
 	// The fake host is deliberately blocked beyond the graceful drain window.
-	t.Cleanup(func() { _ = s.cmd.Process.Kill() })
+	t.Cleanup(func() { _ = s.crash() })
 	s.put(t, "pending", spec("pending"), 201)
 	if pending := s.get(t, list+"?ready=false").Items; len(pending) != 1 || pending[0].UID != "pending" {
 		t.Fatal("pending provisioning not listed")
