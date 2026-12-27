@@ -18,7 +18,7 @@ FROM openshell_test.runtime_claims
 WHERE id = sha256(convert_to($1, 'UTF8'));
 ```
 
-Compare the binding against the original immutable assignment using `TrustedRuntime.Binding`. Check every identifier and compare the interval with the witnessed session in [accounting](openshell-accounting.md). Keep the evidence separate from empty workspace trials and customer reports. This operation measures controller inventory work only. It cannot prove customer execution, isolation or billable seconds.
+Compare the binding against the original immutable assignment using `TrustedRuntime.Binding`. Check every identifier and compare the interval with the witnessed session in [accounting](openshell-accounting.md). Keep the evidence separate from empty workspace checks and customer reports. This operation measures controller inventory work only. It cannot prove customer execution, isolation or billable seconds.
 
 The first claimed audit after upgrade adds the nullable result column and an owner index. Allow for the schema lock and index scan during maintenance. A completed legacy row without a receipt stays consumed. A failed or ambiguous attempt can have real activity in the journals even without a result. Stop and reconcile any missing or disputed evidence before another assignment. Never delete claim identities or reset completion to retry work. Keep the restricted database, raw journals and receipts through every covering retention period and while any discrepancy is unresolved. No automatic deletion runs here.
 
