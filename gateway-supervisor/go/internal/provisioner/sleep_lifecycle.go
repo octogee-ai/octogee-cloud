@@ -342,7 +342,10 @@ type sleepAdmission struct {
 // Fleet supplies the outstanding replay window, including on lease takeover.
 type wakeCheckpoint struct {
 	request PostWakeRequest
-	result  PostWakeResponse
+	// The takeover owner's retry timestamp may be later than the upper
+	// bound originally submitted for cron reconciliation.
+	cronUntilMs int64
+	result      PostWakeResponse
 }
 
 // Keep the original cursor and each outstanding restore step until wake or
@@ -415,8 +418,7 @@ func (a *sleepAdmission) takeOverWake(req PostWakeRequest) bool {
 	if c := a.pending; c != nil && c.epoch == last.request.Epoch {
 		c.epoch = req.Epoch
 	}
-	last.request.Epoch = req.Epoch
-	last.request.WakeMode = req.WakeMode
+	last.request = req
 	last.result.Epoch = req.Epoch
 	return true
 }
@@ -551,7 +553,7 @@ func (a *sleepAdmission) finishWake(ctx context.Context, rpc GatewayRPCClient, w
 		return errors.Join(errors.New("Mattermost Coach connection not confirmed"), err)
 	}
 	if !wake.result.CronReconciled {
-		cron, err := rpc.CronReconcileAfterSleep(ctx, wake.request.SleptAtMs, wake.request.WokeAtMs)
+		cron, err := rpc.CronReconcileAfterSleep(ctx, wake.request.SleptAtMs, wake.cronUntilMs)
 		if err != nil || !cron.Reconciled {
 			return errors.Join(errors.New("cron reconcile failed"), err)
 		}
@@ -1011,7 +1013,7 @@ func mountSleepLifecycleRoutes(
 			if len(admission.wakes) >= 2 && !runWakes(w, r.Context(), rpc, 1) {
 				return
 			}
-			admission.wakes = append(admission.wakes, wakeCheckpoint{request: req, result: PostWakeResponse{Epoch: req.Epoch}})
+			admission.wakes = append(admission.wakes, wakeCheckpoint{request: req, cronUntilMs: req.WokeAtMs, result: PostWakeResponse{Epoch: req.Epoch}})
 		}
 		admission.epoch = req.Epoch
 		if !runWakes(w, r.Context(), rpc, 0) {

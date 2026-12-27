@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
 )
@@ -42,7 +43,11 @@ func (a *sleepAdmission) initLease(opts ServerOptions, lookup func(string) strin
 	// The boot environment identifies a single pod lifetime. Downward API file
 	// updates during snapshot restore do not change this environment.
 	a.gatewayID = opts.GatewayID
-	a.podUID = lookup("POD_UID")
+	a.podUID = strings.TrimSpace(lookup("POD_UID"))
+	// A shared filesystem without a boot identity cannot prove ownership.
+	if a.podUID == "" {
+		return
+	}
 	a.markerPath = filepath.Join(opts.OpenClawDir, ".gateway-suspend-intent.json")
 	raw, err := os.ReadFile(a.markerPath)
 	if errors.Is(err, os.ErrNotExist) {
