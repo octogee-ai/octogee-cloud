@@ -701,9 +701,18 @@ func prelaunchHeartbeat(h map[string]any, boot, now int64, unchanged bool) bool 
 	if h["lastHeartbeatAt"] == nil && h["startedAt"] == nil {
 		return h["status"] == "unknown" && h["openclawProcess"] == nil && h["configuredBuilder"] == nil
 	}
+	at := number(h["lastHeartbeatAt"])
+	return at <= now && currentEmptyPrelaunch(h) && heldPrelaunchReport(h, boot, at, unchanged)
+}
+
+// Apply the same checks before classifying a poll and after locking its
+// stored proof. A conflicting sample must never be treated as positive just
+// because its raw rosters are empty. Only a previously validated fingerprint
+// can exempt a stored report from the current boot boundary.
+func heldPrelaunchReport(h map[string]any, boot, at int64, unchanged bool) bool {
 	process, configured := nestedMap(h, "openclawProcess"), nestedMap(h, "configuredBuilder")
-	started, at := number(h["startedAt"]), number(h["lastHeartbeatAt"])
-	return h["status"] == "booting" && currentEmptyPrelaunch(h) && (started >= boot || unchanged) && at >= started && at <= now &&
+	started := number(h["startedAt"])
+	return boot > 0 && started > 0 && started <= at && (started >= boot || unchanged) && h["status"] == "booting" &&
 		process["state"] == "held" && process["migrationId"] == nil && configured["state"] == "claimed" && number(configured["generation"]) == 1
 }
 

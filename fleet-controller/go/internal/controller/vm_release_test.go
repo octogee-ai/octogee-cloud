@@ -845,31 +845,60 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 			return finish
 		}
 		occupied := []string{"unexpected"}
-		// Two controllers can sample from the same unassigned snapshot.
-		// Neither completion order may revive an empty roster.
-		for _, delayed := range []string{"empty", "occupied", "unchanged occupied"} {
-			reply["customers"] = []string{}
-			if delayed == "unchanged occupied" {
-				reply["customers"] = occupied
-			}
-			reply["version"] = "initial"
-			poll()
-			if delayed != "unchanged occupied" {
+		// Each conflicting report must revoke an overlapping proof, even
+		// when the two roster arrays themselves are both empty.
+		valid := maps.Clone(reply)
+		for _, conflict := range []struct {
+			reason, field string
+			value         any
+		}{
+			{"wrong generation", "configuredBuilder", map[string]any{"state": "claimed", "generation": 2}},
+			{"missing generation", "configuredBuilder", map[string]any{"state": "claimed"}},
+			{"wrong state", "configuredBuilder", map[string]any{"state": "pending", "generation": 1}},
+			{"stale supervisor", "startedAt", 1},
+			{"future supervisor", "startedAt", time.Now().Add(time.Hour).UnixMilli()},
+			{"invalid time", "startedAt", 100.5},
+			{"unexpected status", "status", "ready"},
+			{"mount marker", "coachMount", strings.Repeat("a", 64)},
+			{"malformed marker", "coachMount", "invalid"},
+			{"unexpected authentication", "coachConfirmedAt", 123},
+			{"occupant", "customers", occupied},
+			{"transfer", "migratingIn", occupied},
+			{"missing process", "openclawProcess", nil},
+			{"running process", "openclawProcess", map[string]any{"state": "serving"}},
+			{"pending migration", "openclawProcess", map[string]any{"state": "held", "migrationId": "mig-other"}},
+		} {
+			for _, delayConflict := range []bool{true, false} {
+				reply = maps.Clone(valid)
+				reply["version"] = "initial"
+				poll()
 				reply["version"] = "delayed"
-			}
-			roster := occupied
-			if delayed != "empty" {
-				reply["customers"], roster = occupied, []string{}
-			}
-			finish := pausePoll(false)
-			reply["version"], reply["customers"] = "newer", roster
-			poll()
-			finish()
-			deny("delayed " + delayed + " roster")
-			if read().Heartbeat["version"] != "newer" {
-				t.Fatal("late observation replaced newer guest health")
+				if delayConflict {
+					reply[conflict.field] = conflict.value
+				}
+				finish := pausePoll(false)
+				reply = maps.Clone(valid)
+				reply["version"] = "newer"
+				if !delayConflict {
+					reply[conflict.field] = conflict.value
+				}
+				check(poller.PollOnce(ctx))
+				finish()
+				deny(conflict.reason)
+				if read().Heartbeat["version"] != "newer" {
+					t.Fatal("late observation replaced newer guest health")
+				}
 			}
 		}
+		// Even an unchanged negative must bypass deduplication.
+		reply = maps.Clone(valid)
+		reply["customers"] = occupied
+		poll()
+		finish := pausePoll(false)
+		reply["customers"] = []string{}
+		poll()
+		finish()
+		deny("delayed unchanged occupied roster")
 		// A reads the registry. B records occupancy. C observes empty.
 		// Then A sees a new occupant, while C has yet to commit.
 		finishA := pausePoll(true)
@@ -899,18 +928,6 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 		vm.afterDisks = nil
 		reply["customers"] = []string{}
 		poll()
-		for field, value := range map[string]any{
-			"customers":         []string{"unexpected"},
-			"migratingIn":       []string{"incoming"},
-			"openclawProcess":   map[string]any{"state": "held", "migrationId": "mig-other"},
-			"configuredBuilder": map[string]any{"state": "claimed", "generation": 2},
-		} {
-			original := reply[field]
-			reply[field] = value
-			poll()
-			deny(field)
-			reply[field] = original
-		}
 		reply["migratingIn"] = nil
 		poll()
 		deny("malformed raw roster")

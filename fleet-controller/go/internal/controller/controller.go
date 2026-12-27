@@ -1106,11 +1106,12 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			if runtime := records[id]; value(runtime.Runtime) == "gce-vm" {
 				report["internalUrl"] = fleetURL(runtime, ns, "18789")
 				if isolated[id] {
-					recordWakeCoach(report, runtime, rec, nowFn().UnixMilli())
+					now := nowFn().UnixMilli()
+					recordWakeCoach(report, runtime, rec, now)
 					if runtime.Lifecycle == "provisioning" && runtime.WakeAssignment == "" && runtime.VMInstance["firstOperatorHome"] != nil {
 						// Preserve negative evidence too. Heartbeats are deep merged.
-						report["emptyPrelaunchRoster"] = rec.EmptyRoster && rec.ConfiguredUser != nil && rec.StartedAt != nil &&
-							rec.OpenClawProcess != nil && rec.OpenClawProcess.State == "held" && rec.OpenClawProcess.MigrationID == nil
+						report["emptyPrelaunchRoster"] = rec.EmptyRoster && !rec.HasAssignment && rec.CoachMount == "" &&
+							heldPrelaunchReport(report, number(runtime.VM["startedAt"]), now, false)
 					}
 				}
 			}

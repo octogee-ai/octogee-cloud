@@ -109,7 +109,11 @@ func ParseFleetStateResponse(raw []byte) *GatewayFleetState {
 	if migRaw, ok := m["migratingIn"].([]any); ok {
 		// Check the raw arrays. Parsing discards malformed entries and the
 		// poller filters mounted customers against the current assignment.
-		out.EmptyRoster = len(customersRaw) == 0 && len(migRaw) == 0
+		// Check the wire values before normalization can hide a conflicting
+		// marker or truncate a malformed supervisor start timestamp.
+		started, _ := m["startedAt"].(float64)
+		out.EmptyRoster = len(customersRaw) == 0 && len(migRaw) == 0 && (!hasMount || marker == "") && !hasConfirmation &&
+			started > 0 && started <= 9007199254740991 && started == float64(int64(started))
 		for _, item := range migRaw {
 			if s, ok := item.(string); ok {
 				out.MigratingIn = append(out.MigratingIn, s)
