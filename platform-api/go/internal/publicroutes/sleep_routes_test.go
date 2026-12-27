@@ -276,6 +276,30 @@ func (*unavailableSleepLookup) GetGatewaySleepState(context.Context, string) (*p
 	return nil, context.DeadlineExceeded
 }
 
+type failingWakeLookup struct {
+	*sleepWakeProxyFakeStore
+	fail string
+}
+
+func (s *failingWakeLookup) FindWorkspaceChannelByMattermostID(ctx context.Context, id string) (*platformstate.WorkspaceChannel, error) {
+	if s.fail == "channel" {
+		return nil, context.DeadlineExceeded
+	}
+	return s.sleepWakeProxyFakeStore.FindWorkspaceChannelByMattermostID(ctx, id)
+}
+func (s *failingWakeLookup) GetWorkspace(ctx context.Context, id string) (*platformstate.WorkspaceRecord, error) {
+	if s.fail == "workspace" {
+		return nil, context.DeadlineExceeded
+	}
+	return s.sleepWakeProxyFakeStore.GetWorkspace(ctx, id)
+}
+func (s *failingWakeLookup) GetUser(ctx context.Context, id string) (*platformstate.PlatformUserRecord, error) {
+	if s.fail == "user" {
+		return nil, context.DeadlineExceeded
+	}
+	return s.sleepWakeProxyFakeStore.GetUser(ctx, id)
+}
+
 type blockedChannelStore struct {
 	*sleepWakeProxyFakeStore
 	first            atomic.Bool
@@ -497,6 +521,27 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 			t.Errorf("retry moved past preparation: %d %d", rec.Code, waker.count())
 		}
 	})
+	for i, stage := range []string{"channel", "workspace", "user"} {
+		t.Run("retry after lookup error "+stage, func(t *testing.T) {
+			old, initial := h, now
+			defer func() { h, now = old, initial }()
+			lookup := &failingWakeLookup{store, stage}
+			h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: lookup, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
+			body := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post123456789012345678903"+strconv.Itoa(i)))
+			sig := signMattermostWakeTest(secret, tsNow, body)
+			first := sendSigned(body, tsNow, sig)
+			if first.Code != http.StatusServiceUnavailable || first.Header().Get("Retry-After") == "" {
+				t.Fatalf("acknowledged failed %s lookup: %d", stage, first.Code)
+			}
+			lookup.fail = ""
+			now = initial.Add(2 * time.Second)
+			cutoff := initial.Add(time.Second).UnixMilli()
+			store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
+			if rec := sendSigned(body, tsNow, sig); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
+				t.Errorf("retry crossed into later sleep: status=%d wakes=%d", rec.Code, waker.count()-wakesBefore)
+			}
+		})
+	}
 	t.Run("retry overtakes channel lookup after unknown channels", func(t *testing.T) {
 		blocked := &blockedChannelStore{sleepWakeProxyFakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
 		before := waker.count()

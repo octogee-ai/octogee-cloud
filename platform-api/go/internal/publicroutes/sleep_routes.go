@@ -486,7 +486,13 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 		// fields so an old delivery cannot move forward into the next cycle.
 		key := payload.fingerprint()
 		observed, finish := observations.reserve(key, received.Add(-age), received)
-		gwID := resolveMattermostGatewayForWake(r.Context(), deps.Store, nil, payload.ChannelID, "", "")
+		gwID, lookupErr := resolveMattermostGatewayForWake(r.Context(), deps.Store, nil, payload.ChannelID, "", "")
+		if lookupErr != nil {
+			finish(false, true)
+			w.Header().Set("Retry-After", "1")
+			server.WriteError(w, http.StatusServiceUnavailable, "wake_lookup_failed")
+			return
+		}
 		if gwID == "" {
 			finish(false, false)
 			server.WriteJSON(w, http.StatusAccepted, map[string]any{

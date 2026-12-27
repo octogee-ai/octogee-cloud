@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -464,32 +465,54 @@ func resolveMattermostGatewayForWake(
 	store MattermostSleepWakeStore,
 	credsCache *MMCredsCache,
 	channelID, mmUserID, mmToken string,
-) string {
+) (string, error) {
 	if store == nil {
-		return ""
+		return "", errors.New("Mattermost wake store unavailable")
 	}
+	// A lookup error is retryable. Only a completed lookup without a
+	// mapping permits falling back to the authenticated posting user.
 	if channelID != "" {
-		if ch, err := store.FindWorkspaceChannelByMattermostID(ctx, channelID); err == nil && ch != nil && ch.Scope.WorkspaceSlug != "" {
-			if ws, err := store.GetWorkspace(ctx, ch.Scope.WorkspaceSlug); err == nil && ws != nil && ws.OwnerUID != "" {
-				if owner, err := store.GetUser(ctx, ws.OwnerUID); err == nil && owner != nil && owner.Gateway != nil && owner.Gateway.GatewayID != "" {
-					return owner.Gateway.GatewayID
+		ch, err := store.FindWorkspaceChannelByMattermostID(ctx, channelID)
+		if err != nil {
+			return "", err
+		}
+		if ch != nil && ch.Scope.WorkspaceSlug != "" {
+			ws, err := store.GetWorkspace(ctx, ch.Scope.WorkspaceSlug)
+			if err != nil {
+				return "", err
+			}
+			if ws != nil && ws.OwnerUID != "" {
+				owner, err := store.GetUser(ctx, ws.OwnerUID)
+				if err != nil {
+					return "", err
+				}
+				if owner != nil && owner.Gateway != nil && owner.Gateway.GatewayID != "" {
+					return owner.Gateway.GatewayID, nil
 				}
 			}
 		}
 	}
 	if mmUserID != "" {
-		if user, err := store.FindUserByMattermostUserID(ctx, mmUserID); err == nil && user != nil && user.Gateway != nil && user.Gateway.GatewayID != "" {
-			return user.Gateway.GatewayID
+		user, err := store.FindUserByMattermostUserID(ctx, mmUserID)
+		if err != nil {
+			return "", err
+		}
+		if user != nil && user.Gateway != nil && user.Gateway.GatewayID != "" {
+			return user.Gateway.GatewayID, nil
 		}
 	}
 	if mmToken != "" && credsCache != nil {
 		if uid, _, ok := credsCache.LookupByToken(mmToken); ok && uid != "" {
-			if user, err := store.GetUser(ctx, uid); err == nil && user != nil && user.Gateway != nil && user.Gateway.GatewayID != "" {
-				return user.Gateway.GatewayID
+			user, err := store.GetUser(ctx, uid)
+			if err != nil {
+				return "", err
+			}
+			if user != nil && user.Gateway != nil {
+				return user.Gateway.GatewayID, nil
 			}
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // The direct wake is an optimization. Apply the same cycle check as the
@@ -688,10 +711,13 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				defer func() { <-wakeSlots }()
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				gwID := resolveMattermostGatewayForWake(ctx, sleepStore, deps.CredsCache, channelID, mmUserID, mmToken)
+				gwID, lookupErr := resolveMattermostGatewayForWake(ctx, sleepStore, deps.CredsCache, channelID, mmUserID, mmToken)
 				if gwID == "" {
 					if finish != nil {
-						finish(false, false)
+						finish(false, lookupErr != nil)
+					}
+					if lookupErr != nil && deps.Logger != nil {
+						deps.Logger.Warn("[mm-proxy] wake gateway lookup failed")
 					}
 					return
 				}
