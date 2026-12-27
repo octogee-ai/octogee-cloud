@@ -412,6 +412,11 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 			// before shutdown. A recorded deletion wins even if a delayed
 			// report names a different, previously unregistered store.
 			if project == nil {
+				if !shared && removed[row.AgentID] && s.body["supportsRemovedProjectAgentIds"] != true {
+					// Older supervisors cannot reconcile a dropped row at
+					// shutdown. Do not acknowledge an unreadable checkpoint.
+					return nil, errAnchorConflict
+				}
 				if !shared && !removed[row.AgentID] {
 					if retired[row.StoreID] {
 						return nil, errAnchorConflict

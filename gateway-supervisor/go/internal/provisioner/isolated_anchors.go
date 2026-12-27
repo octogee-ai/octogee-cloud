@@ -190,14 +190,15 @@ func (l *LifecycleService) reportServingAnchors(ctx context.Context) error {
 		return err
 	}
 	input := fleetbroker.ReportAgentAnchorsInput{
-		UID:                desired.UID,
-		Slug:               slug,
-		ConfiguredAgentIDs: ids,
-		Anchors:            agents,
-		State:              state,
-		Auxiliary:          aux,
-		AssignmentEpoch:    &roster[0].Epoch,
-		AssignmentState:    roster[0].State,
+		SupportsRemovedProjectAgentIDs: true,
+		UID:                            desired.UID,
+		Slug:                           slug,
+		ConfiguredAgentIDs:             ids,
+		Anchors:                        agents,
+		State:                          state,
+		Auxiliary:                      aux,
+		AssignmentEpoch:                &roster[0].Epoch,
+		AssignmentState:                roster[0].State,
 	}
 	wire, err := json.Marshal(input)
 	if err != nil {

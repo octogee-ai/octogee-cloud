@@ -117,7 +117,7 @@ func TestCheckpointDetachedProjectRequiresConfirmedRemoval(t *testing.T) {
 					t.Fatal("missing checkpoint roster")
 				}
 				if r.URL.Path == "/internal/fleet/agent-anchors/report" {
-					reported = len(body["anchors"].([]any)) == 2
+					reported = len(body["anchors"].([]any)) == 2 && body["supportsRemovedProjectAgentIds"] == true
 					return jsonResponse(204, nil, nil), nil
 				}
 				if !reported || r.URL.Path != "/internal/fleet/agent-anchors/read" {

@@ -54,6 +54,20 @@ func (l *LifecycleService) recoverPublication(base *os.File, store, generation s
 		return errRefuseStage
 	}
 	file, err := os.OpenFile(store, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		// A crash can leave intent on either side of a rename. Flush the
+		// empty destination before retiring the marker. Keep any candidate.
+		if err := current(); err != nil {
+			return err
+		}
+		if !untouchedProjectStore(store) {
+			return errRefuseStage
+		}
+		if err := base.Sync(); err != nil {
+			return err
+		}
+		return clearPublication(base)
+	}
 	if err != nil {
 		return err
 	}

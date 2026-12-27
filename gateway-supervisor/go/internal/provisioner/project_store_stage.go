@@ -94,13 +94,11 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	if err != nil {
 		return err
 	}
+	if err := l.recoverPublication(base, store, generation, current); err != nil {
+		return err
+	}
 	if !untouchedProjectStore(store) {
-		if err := l.recoverPublication(base, store, generation, current); err != nil {
-			return err
-		}
-		if !untouchedProjectStore(store) {
-			return nil
-		}
+		return nil
 	}
 	stage := filepath.Join(parent, fmt.Sprintf(".octogee-birth-%x", sha256.Sum256([]byte(generation))))
 	path := filepath.Join(stage, filepath.Base(store))

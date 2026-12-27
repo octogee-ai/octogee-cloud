@@ -188,7 +188,7 @@ func TestIsolatedReportDuringRemoval(t *testing.T) {
 			ids := []any{coach["agentId"], id}
 			report := func(want int) {
 				t.Helper()
-				anchorCall(t, f, b, recoveryObject{"uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "configuredAgentIds": ids, "anchors": []any{coach, app}}, want)
+				anchorCall(t, f, b, recoveryObject{"supportsRemovedProjectAgentIds": true, "uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "configuredAgentIds": ids, "anchors": []any{coach, app}}, want)
 			}
 			read := func() recoveryObject {
 				return anchorCall(t, f, b, recoveryObject{"uid": "u1", "configuredAgentIds": ids}, 200)
@@ -385,7 +385,7 @@ func TestProjectAnchorCustodyAcrossRosterRefresh(t *testing.T) {
 				for _, row := range rows {
 					ids = append(ids, row["agentId"])
 				}
-				anchorCall(t, f, bound, recoveryObject{"uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "configuredAgentIds": ids, "anchors": rows, "projectStoreBirths": proofs}, code)
+				anchorCall(t, f, bound, recoveryObject{"supportsRemovedProjectAgentIds": true, "uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "configuredAgentIds": ids, "anchors": rows, "projectStoreBirths": proofs}, code)
 			}
 			read := func(want ...recoveryObject) {
 				t.Helper()
@@ -629,5 +629,32 @@ func TestIsolatedCheckpointRequiresProjectProof(t *testing.T) {
 	got := anchorCall(t, f, b, recoveryObject{"uid": "u1", "configuredAgentIds": ids}, 200)
 	if !sameRecoveryValue(got["anchors"], []any{coach, app}) {
 		t.Fatal("checkpoint retry incomplete", got)
+	}
+}
+
+func TestLegacyIsolatedRemovalCheckpoint(t *testing.T) {
+	f, b := isolatedAnchorFixture()
+	f.projects["alice"] = nil
+	coach, app := testAnchor("1", "coach"), testAnchor("2", "app")
+	id := "octogee-alice-proj-app1-coach"
+	app["agentId"] = id
+	f.removed = map[string]bool{id: true}
+	ids := []any{coach["agentId"], id}
+	report := recoveryObject{"uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "anchors": []any{coach, app}, "configuredAgentIds": ids}
+	for _, value := range []any{nil, false, "true"} {
+		if value != nil {
+			report["supportsRemovedProjectAgentIds"] = value
+		}
+		anchorCall(t, f, b, report, 409)
+		got := anchorCall(t, f, b, recoveryObject{"uid": "u1"}, 200)
+		if len(f.rows) != 0 || got["removedProjectAgentIds"] != nil {
+			t.Fatal("legacy checkpoint committed a partial roster")
+		}
+	}
+	report["supportsRemovedProjectAgentIds"] = true
+	anchorCall(t, f, b, report, 204)
+	got := anchorCall(t, f, b, recoveryObject{"uid": "u1", "configuredAgentIds": ids}, 200)
+	if !sameRecoveryValue(got["anchors"], []any{coach}) || !sameRecoveryValue(got["removedProjectAgentIds"], []string{id}) {
+		t.Fatal("missing removal evidence")
 	}
 }

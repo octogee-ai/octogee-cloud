@@ -228,6 +228,49 @@ func TestProjectStoreFences(t *testing.T) {
 			t.Fatal("stale publication blocked replacement after restart")
 		}
 	})
+	t.Run("empty-after-interruption", func(t *testing.T) {
+		dest := runtimerestore.AgentStorePath(filepath.Join(root, "interruption"), first.AgentID)
+		l := &LifecycleService{mountAnchorOps: ops, birthInit: func(_ context.Context, dir, id string) error {
+			write(filepath.Join(dir, filepath.Base(dest)), first)
+			return nil
+		}}
+		err := l.stageProjectBirth(ctx, dest, first.AgentID, "prior", func() error {
+			if untouchedProjectStore(dest) {
+				return nil
+			}
+			must(os.Rename(dest, dest+".preserved"))
+			return errRefuseStage
+		})
+		if err == nil || !untouchedProjectStore(dest) {
+			t.Fatal("interruption missed")
+		}
+		parent := filepath.Dir(dest)
+		pending := func() bool {
+			var buf [64]byte
+			n, err := unix.Getxattr(parent, publishAttr, buf[:])
+			return err == nil && n == len(buf)
+		}
+		if !pending() {
+			t.Fatal("no interrupted intent")
+		}
+		must(os.WriteFile(dest+"-wal", []byte("pending"), 0600))
+		if err := l.stageProjectBirth(ctx, dest, first.AgentID, "next", ctx.Err); err == nil || !pending() {
+			t.Fatal("cleared despite journal")
+		}
+		must(os.Remove(dest + "-wal"))
+		init := l.birthInit
+		l.birthInit = func(context.Context, string, string) error { return context.DeadlineExceeded }
+		if err := l.stageProjectBirth(ctx, dest, first.AgentID, "next", ctx.Err); !errors.Is(err, context.DeadlineExceeded) || pending() {
+			t.Fatal("prior intent survived into the next initialization", err)
+		}
+		l.birthInit = init
+		must(l.stageProjectBirth(ctx, dest, first.AgentID, "next", ctx.Err))
+		if pending() || untouchedProjectStore(dest) {
+			t.Fatal("did not recover")
+		}
+		_, err = os.Stat(dest + ".preserved")
+		must(err)
+	})
 	t.Run("resume-detached", func(t *testing.T) {
 		c := transferClaim{}
 		c.roster.Anchors = []fleetbroker.AgentAnchor{{AgentID: "octogee-alice-coach"}, first}

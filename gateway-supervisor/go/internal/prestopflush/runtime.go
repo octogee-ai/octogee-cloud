@@ -89,11 +89,12 @@ func CheckpointUserStoreAnchors(ctx context.Context, input CheckpointUserAnchors
 		}
 	}
 	if err := input.Broker.ReportAgentAnchors(ctx, fleetbroker.ReportAgentAnchorsInput{
-		Slug:               input.Slug,
-		Anchors:            anchors,
-		ConfiguredAgentIDs: configuredAgentIDs,
-		State:              state,
-		Auxiliary:          auxiliary,
+		SupportsRemovedProjectAgentIDs: true,
+		Slug:                           input.Slug,
+		Anchors:                        anchors,
+		ConfiguredAgentIDs:             configuredAgentIDs,
+		State:                          state,
+		Auxiliary:                      auxiliary,
 	}); err != nil {
 		return err
 	}
