@@ -357,6 +357,12 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if err != nil || epoch2 != 2 {
 		t.Fatalf("BeginSleepPrep 2: epoch=%d err=%v", epoch2, err)
 	}
+	// A post can arrive after disconnect and before the snapshot commits.
+	for _, at := range []int64{3050, 3080} {
+		if err := store.SleepState.RequestMattermostWake(ctx, "gw-sleep-1", at); err != nil {
+			t.Fatal(err)
+		}
+	}
 	nextWake := int64(5000)
 	if err := store.SleepState.CommitSleeping(ctx, "gw-sleep-1", epoch1, "ps-stale", "sha-stale", 1, &nextWake, nil, 3100); !errors.As(err, &fenceErr) {
 		t.Fatalf("CommitSleeping stale epoch expected FenceMismatchError, got %v", err)
@@ -372,11 +378,11 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	}
 
 	// Due scheduled wakes uses idx_gateway_sleep_due_wake.
-	dueBefore, err := store.SleepState.ListDueScheduledWakes(ctx, 4999, 10)
+	dueBefore, err := store.SleepState.ListDueScheduledWakes(ctx, 3049, 10)
 	if err != nil || len(dueBefore) != 0 {
 		t.Fatalf("ListDueScheduledWakes before due = %+v err=%v", dueBefore, err)
 	}
-	dueAt, err := store.SleepState.ListDueScheduledWakes(ctx, 5000, 10)
+	dueAt, err := store.SleepState.ListDueScheduledWakes(ctx, 3050, 10)
 	if err != nil || len(dueAt) != 1 || dueAt[0].GatewayID != "gw-sleep-1" {
 		t.Fatalf("ListDueScheduledWakes at due = %+v err=%v", dueAt, err)
 	}
@@ -415,7 +421,7 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if err != nil || epoch3Claimed != 4 {
 		t.Fatalf("ClaimExpiredWaking: epoch=%d err=%v", epoch3Claimed, err)
 	}
-	if st, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || st == nil || st.LastStateChangeAt != 6000 || st.TransitionStartedAt == nil || *st.TransitionStartedAt != 6600 || st.TransitionDeadlineAt == nil || *st.TransitionDeadlineAt != 7000 {
+	if st, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || st == nil || st.ReplayFrom() != 3000 || st.LastStateChangeAt != 6000 || st.TransitionStartedAt == nil || *st.TransitionStartedAt != 6600 || st.TransitionDeadlineAt == nil || *st.TransitionDeadlineAt != 7000 {
 		t.Fatalf("after ClaimExpiredWaking = %+v err=%v", st, err)
 	}
 	mustFence("CommitAwake stale epoch3", store.SleepState.CommitAwake(ctx, "gw-sleep-1", epoch3, "http://10.4.0.21:3001", 6650))
@@ -441,7 +447,7 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 		t.Fatalf("CommitAwake recovery: %v", err)
 	}
 	if awake, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || awake == nil || awake.SleepState != SleepStateAwake || awake.SleepEpoch != recEpoch2 ||
-		awake.ActiveEndpointOrigin == nil || *awake.ActiveEndpointOrigin != "http://10.4.0.23:3001" || awake.LastWokeAt == nil || *awake.LastWokeAt != 6850 || awake.NextScheduledWakeAt != nil || awake.SnapshotRef != nil {
+		awake.ActiveEndpointOrigin == nil || *awake.ActiveEndpointOrigin != "http://10.4.0.23:3001" || awake.LastWokeAt == nil || *awake.LastWokeAt != 6850 || awake.ReplayFromMs != nil || awake.NextScheduledWakeAt != nil || awake.SnapshotRef != nil {
 		t.Fatalf("after ClaimRecoveryWake + CommitAwake: %+v err=%v", awake, err)
 	}
 

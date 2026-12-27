@@ -452,6 +452,7 @@ type WakePreconditionState struct {
 // SleepWakeStore abstracts PostgreSQL operations needed by SleepWakeOrchestrator
 // and POST /internal/sleep/activity.
 type SleepWakeStore interface {
+	RequestMattermostWake(ctx context.Context, gatewayID string, nowMs int64) error
 	CheckWakePreconditions(ctx context.Context, gatewayID, reason string) (*WakePreconditionState, error)
 	CheckSleepPreconditions(ctx context.Context, gatewayID string) (*WakePreconditionState, error)
 	GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
@@ -470,6 +471,10 @@ type SleepWakeStore interface {
 // PlatformSleepWakeStore implements SleepWakeStore against *platformstate.Store.
 type PlatformSleepWakeStore struct {
 	Store *platformstate.Store
+}
+
+func (s *PlatformSleepWakeStore) RequestMattermostWake(ctx context.Context, gatewayID string, nowMs int64) error {
+	return s.Store.SleepState.RequestMattermostWake(ctx, gatewayID, nowMs)
 }
 
 func (s *PlatformSleepWakeStore) CheckWakePreconditions(ctx context.Context, gatewayID, reason string) (*WakePreconditionState, error) {
@@ -1098,6 +1103,13 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 	}
 
 	var lastSeenPosts map[string]string
+	recoverPrep := func(reason string) {
+		if err := sleepdriver.ResumeAfterFailedSleep(ctx, o.supervisor, target, nowMs, o.now().UnixMilli(), lastSeenPosts); err != nil {
+			o.log(fmt.Sprintf("[sleep-admin] resume after failed sleep gateway=%s: %v", gatewayID, err))
+			return
+		}
+		abortPrep(reason)
+	}
 	if o.supervisor != nil {
 		prepResp, err := o.supervisor.PrepareSleep(ctx, target, sleepdriver.PrepareSleepRequest{
 			Epoch:       epoch,
@@ -1121,7 +1133,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 					Detail:  busyErr.Detail,
 				}
 			}
-			abortPrep(fmt.Sprintf("prepare-sleep failed: %s", err.Error()))
+			recoverPrep(fmt.Sprintf("prepare-sleep failed: %s", err.Error()))
 			return SleepResponse{}, http.StatusBadGateway, &SleepHTTPError{
 				Status:  http.StatusBadGateway,
 				Code:    "prepare_sleep_failed",
@@ -1129,7 +1141,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 			}
 		}
 		if !prepResp.Ready {
-			abortPrep("prepare-sleep reported ready=false")
+			recoverPrep("prepare-sleep reported ready=false")
 			return SleepResponse{}, http.StatusBadGateway, &SleepHTTPError{
 				Status:  http.StatusBadGateway,
 				Code:    "prepare_sleep_failed",
@@ -1143,7 +1155,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 
 	snapRef, err := o.driver.Freeze(ctx, target)
 	if err != nil {
-		abortPrep(fmt.Sprintf("freeze failed: %s", err.Error()))
+		recoverPrep(fmt.Sprintf("freeze failed: %s", err.Error()))
 		if errors.Is(err, sleepdriver.ErrSleepUnsupported) {
 			return SleepResponse{}, http.StatusConflict, &SleepHTTPError{
 				Status:  http.StatusConflict,
@@ -1296,6 +1308,12 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 	}
 
 	if ss.SleepState == platformstate.SleepStateSleepingPrep {
+		if req.Async && (req.Reason == "mattermost_post" || req.Reason == "mattermost_callback") {
+			if err := o.store.RequestMattermostWake(ctx, gatewayID, o.now().UnixMilli()); err != nil {
+				return WakeResponse{}, http.StatusServiceUnavailable, err
+			}
+			return WakeResponse{GatewayID: gatewayID, SleepState: ss.SleepState, SleepEpoch: ss.SleepEpoch}, http.StatusAccepted, nil
+		}
 		return WakeResponse{}, http.StatusConflict, &WakeHTTPError{
 			Status:  http.StatusConflict,
 			Code:    "gateway_not_wakeable",
@@ -1587,7 +1605,7 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 			Epoch:                 epoch,
 			GatewayID:             gatewayID,
 			WakeMode:              wakeMode,
-			SleptAtMs:             ss.LastStateChangeAt,
+			SleptAtMs:             ss.ReplayFrom(),
 			WokeAtMs:              o.now().UnixMilli(),
 			LastSeenPostByChannel: lastSeen,
 		}

@@ -100,6 +100,7 @@ type GatewaySleepState struct {
 	WakeMode             string            `json:"wakeMode"`
 	LastActivityAt       int64             `json:"lastActivityAt"`
 	LastStateChangeAt    int64             `json:"lastStateChangeAt"`
+	ReplayFromMs         *int64            `json:"replayFromMs,omitempty"`
 	LastWokeAt           *int64            `json:"lastWokeAt,omitempty"`
 	NextScheduledWakeAt  *int64            `json:"nextScheduledWakeAt,omitempty"`
 	LastSeenPosts        map[string]string `json:"lastSeenPosts"`
@@ -109,6 +110,15 @@ type GatewaySleepState struct {
 	TransitionDeadlineAt *int64            `json:"transitionDeadlineAt,omitempty"`
 	LastSleepError       *string           `json:"lastSleepError,omitempty"`
 	Revision             string            `json:"revision"`
+}
+
+// ReplayFrom is fixed at the start of a sleep cycle. Wake retries, leader
+// changes and snapshot invalidation all move LastStateChangeAt forward.
+func (s GatewaySleepState) ReplayFrom() int64 {
+	if s.ReplayFromMs != nil {
+		return *s.ReplayFromMs
+	}
+	return s.LastStateChangeAt // Snapshot created before migration 41.
 }
 
 func isValidWakeMode(mode string) bool {
@@ -201,6 +211,9 @@ func DecodeGatewaySleepStateRow(row map[string]any) (*GatewaySleepState, error) 
 	}
 	if v, ok := rowInt64(row, "snapshot_release"); ok {
 		rec.SnapshotRelease = &v
+	}
+	if v, ok := rowInt64(row, "replay_from_ms"); ok {
+		rec.ReplayFromMs = &v
 	}
 	if v, ok := rowInt64(row, "last_woke_at"); ok {
 		rec.LastWokeAt = &v
@@ -347,6 +360,8 @@ func (r *SleepStateRepo) BeginSleepPrep(ctx context.Context, gatewayID, owner st
 			ctx,
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_state = 'sleeping_prep',
+			     replay_from_ms = $3::bigint,
+			     next_scheduled_wake_at = NULL,
 			     sleep_epoch = sleep_epoch + 1,
 			     last_state_change_at = $3::bigint,
 			     transition_owner = $2::text,
@@ -417,7 +432,7 @@ func (r *SleepStateRepo) CommitSleeping(
 			     snapshot_release = CASE WHEN $5::bigint < 0 THEN NULL ELSE $5::bigint END,
 			     wake_mode = CASE WHEN NULLIF($3::text, '') IS NULL THEN 'cold_boot' ELSE 'snapshot' END,
 			     last_state_change_at = $6::bigint,
-			     next_scheduled_wake_at = $7::bigint,
+			     next_scheduled_wake_at = LEAST(next_scheduled_wake_at, $7::bigint),
 			     last_seen_posts_json = $8::jsonb,
 			     active_endpoint_origin = NULL,
 			     transition_owner = NULL,
@@ -457,6 +472,8 @@ func (r *SleepStateRepo) AbortSleepPrep(ctx context.Context, gatewayID string, e
 			ctx, "sleepState.abortSleepPrep", key,
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_state = 'awake',
+			     replay_from_ms = NULL,
+			     next_scheduled_wake_at = NULL,
 			     last_state_change_at = $3::bigint,
 			     transition_owner = NULL,
 			     transition_started_at = NULL,
@@ -988,6 +1005,7 @@ func (r *SleepStateRepo) CommitAwake(ctx context.Context, gatewayID string, expe
 			ctx, "sleepState.commitAwake", key,
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_state = 'awake',
+			     replay_from_ms = NULL,
 			     snapshot_ref = NULL,
 			     snapshot_payload_hash = NULL,
 			     snapshot_release = NULL,
@@ -1210,4 +1228,22 @@ func failSleepStateFence(ctx context.Context, fenced Session, key RecordKey, exp
 		}
 	}
 	return &FenceMismatchError{Record: key, Fence: "sleepState", Expected: expectedState, Actual: curState}
+}
+
+// RequestMattermostWake coalesces wake signals into the durable due-wake
+// schedule, including posts that race with freeze or a failed restore.
+// CommitSleeping retains the earlier deadline. Only an awake gateway
+// consumes it. An untracked or already awake gateway needs no wake.
+func (r *SleepStateRepo) RequestMattermostWake(ctx context.Context, gatewayID string, nowMs int64) error {
+	key := sleepStateKey(gatewayID)
+	if strings.TrimSpace(gatewayID) == "" || nowMs <= 0 {
+		return &MalformedRecordError{Record: key, Detail: "gatewayId and wake timestamp required"}
+	}
+	_, err := r.session.Exec(ctx, "sleepState.requestMattermostWake", key,
+		`UPDATE $schema.gateway_sleep_state
+		 SET next_scheduled_wake_at = $2::bigint
+		 WHERE gateway_id = $1::text AND sleep_state <> 'awake'
+		   AND (next_scheduled_wake_at IS NULL OR next_scheduled_wake_at > $2::bigint)`,
+		gatewayID, nowMs)
+	return err
 }

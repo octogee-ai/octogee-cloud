@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
@@ -192,4 +193,26 @@ func NewFromConfig(cfg EnvConfig, client KubeRESTClient, transport kube.HTTPTran
 	default:
 		return nil, fmt.Errorf("unsupported SLEEP_DRIVER %q (expected %q, %q, or %q)", cfg.DriverName, NoopDriverName, GKEPodSnapshotDriverName, K8sCheckpointDriverName)
 	}
+}
+
+// ResumeAfterFailedSleep compensates even if a prepare acknowledgement was
+// lost. If the pod is unreachable or paused, leave the durable transition
+// fenced for the expired-transition reaper instead of advertising readiness.
+func ResumeAfterFailedSleep(ctx context.Context, supervisor SupervisorLifecycleClient, target GatewaySleepTarget, start, now int64, posts map[string]string) error {
+	if supervisor == nil {
+		return nil
+	}
+	recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	result, err := supervisor.PostWake(recovery, target.PreviousOrigin, target, PostWakeRequest{
+		Epoch: target.SleepEpoch, GatewayID: target.GatewayID, WakeMode: target.WakeMode,
+		SleptAtMs: start, WokeAtMs: now, LastSeenPostByChannel: posts,
+	})
+	if err != nil {
+		return err
+	}
+	if !result.Ready || result.Epoch != target.SleepEpoch {
+		return errors.New("supervisor did not confirm recovery of this sleep attempt")
+	}
+	return nil
 }

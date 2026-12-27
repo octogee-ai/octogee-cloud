@@ -1948,4 +1948,13 @@ CREATE TRIGGER gateway_turn_capability_keys_revision BEFORE UPDATE ON gateway_tu
   FOR EACH ROW EXECUTE FUNCTION bump_revision();
 `,
 	},
+	{
+		Version: 42,
+		Name:    "gateway-replay-boundary",
+		SQL: `
+ALTER TABLE gateway_sleep_state ADD COLUMN replay_from_ms bigint;
+UPDATE gateway_sleep_state SET replay_from_ms = last_state_change_at
+  WHERE sleep_state <> 'awake';
+`,
+	},
 }

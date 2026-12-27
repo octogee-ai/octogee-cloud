@@ -62,6 +62,15 @@ type sleepWakeProxyFakeStore struct {
 	mu             sync.RWMutex
 	channelsByMMID map[string]*platformstate.WorkspaceChannel
 	sleepStates    map[string]*platformstate.GatewaySleepState
+	recorded       []string
+	recordErr      error
+}
+
+func (s *sleepWakeProxyFakeStore) RecordMattermostWake(_ context.Context, gatewayID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.recorded = append(s.recorded, gatewayID)
+	return s.recordErr
 }
 
 func (s *sleepWakeProxyFakeStore) FindWorkspaceChannelByMattermostID(_ context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error) {
@@ -205,6 +214,9 @@ func TestMattermostRestProxySpeculativeWakeOn2xxMutations(t *testing.T) {
 			}
 			rec := httptest.NewRecorder()
 			proxy.ServeHTTP(rec, req)
+			if !rec.Flushed {
+				t.Fatal("committed post response buffered behind wake bookkeeping")
+			}
 			if rec.Code != tc.status {
 				t.Fatalf("status = %d, want %d", rec.Code, tc.status)
 			}
@@ -218,6 +230,11 @@ func TestMattermostRestProxySpeculativeWakeOn2xxMutations(t *testing.T) {
 			}
 		})
 	}
+	store.mu.RLock()
+	if len(store.recorded) != len(cases) || store.recorded[0] != gwID {
+		t.Errorf("durable wake requests before async dispatch = %v", store.recorded)
+	}
+	store.mu.RUnlock()
 	if onPostCreatedCalls != 1 {
 		t.Fatalf("OnPostCreated calls = %d, want 1", onPostCreatedCalls)
 	}

@@ -1738,6 +1738,8 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 		wk.getStatus = http.StatusInternalServerError
 		s, row := liveRow("gw-sleptat", stWaking, 10, wmBoot, "")
 		row.LastStateChangeAt, s.expired[0].LastStateChangeAt = orig, orig
+		replayStart := orig - 10000
+		row.ReplayFromMs, s.expired[0].ReplayFromMs = &replayStart, &replayStart
 		var mu sync.Mutex
 		var seen []int64
 		sup := &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req pwReq) (pwResp, error) {
@@ -1760,7 +1762,7 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 		mu.Lock()
 		got := append([]int64(nil), seen...)
 		mu.Unlock()
-		if err != nil || res3.ReapedWake != 1 || s.commitAwakeCalls != 1 || len(got) != 1 || got[0] != orig {
+		if err != nil || res3.ReapedWake != 1 || s.commitAwakeCalls != 1 || len(got) != 1 || got[0] != replayStart {
 			t.Fatalf("t3=(%+v,%v) seen=%v", res3, err, got)
 		}
 	})

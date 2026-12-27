@@ -965,6 +965,10 @@ func (a *mmProxyStoreAdapter) FindUserByMattermostUserID(ctx context.Context, mm
 	return a.store.Users.FindByMattermostUserID(ctx, mmUserID)
 }
 
+func (a *mmProxyStoreAdapter) RecordMattermostWake(ctx context.Context, gatewayID string) error {
+	return a.store.SleepState.RequestMattermostWake(ctx, gatewayID, time.Now().UnixMilli())
+}
+
 func (a *mmProxyStoreAdapter) GetGatewaySleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
 	return a.store.SleepState.Get(ctx, gatewayID)
 }

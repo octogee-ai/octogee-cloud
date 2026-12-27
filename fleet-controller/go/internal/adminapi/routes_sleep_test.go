@@ -1853,3 +1853,70 @@ func TestSleepWakeAsyncJoinersObserveTerminalBeginWakeOutcomesAndRespectWaiterLi
 		}
 	})
 }
+
+func TestSleepRecoveryAfterUncertainPreparation(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		prepareLost, resumeLost bool
+	}{
+		{"lost prepare response", true, false},
+		{"freeze failed", false, false},
+		{"unconfirmed resume leaves fenced prep for recovery", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner, release := "owner", 1
+			store := &fakeSleepWakeStore{
+				precondition: &WakePreconditionState{Root: platformstate.GatewayRoot{
+					GatewayID: "iso", GatewayClass: "isolated", DesiredStatus: "running",
+					DesiredRelease: 1, LiveRelease: &release, OwnerUID: &owner,
+				}},
+				sleepState: &platformstate.GatewaySleepState{GatewayID: "iso", SleepState: platformstate.SleepStateAwake, SleepEpoch: 3},
+			}
+			sup := &fakeSupervisorClient{
+				prepareSleepFn: func(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
+					if tc.prepareLost {
+						return sleepdriver.PrepareSleepResponse{}, context.DeadlineExceeded
+					}
+					return sleepdriver.PrepareSleepResponse{Ready: true, Epoch: 4, LastSeenPostByChannel: map[string]string{"dm": "p1"}}, nil
+				},
+				postWakeFn: func(_ context.Context, _ string, _ sleepdriver.GatewaySleepTarget, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+					if req.Epoch != 4 || req.SleptAtMs != 3000 || (!tc.prepareLost && req.LastSeenPostByChannel["dm"] != "p1") {
+						t.Fatalf("recovery lost cursor: %+v", req)
+					}
+					if tc.resumeLost {
+						return sleepdriver.PostWakeResponse{}, context.DeadlineExceeded
+					}
+					return sleepdriver.PostWakeResponse{Ready: true, Epoch: 4}, nil
+				},
+			}
+			drv := &fakeSleepDriver{freezeFn: func(context.Context, sleepdriver.GatewaySleepTarget) (sleepdriver.SnapshotRef, error) {
+				return sleepdriver.SnapshotRef{}, errors.New("checkpoint failed")
+			}}
+			orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: drv, Supervisor: sup, Now: func() time.Time { return time.UnixMilli(3000) }})
+			_, _, err := orch.TriggerSleep(t.Context(), "iso", "admin", false)
+			if err == nil || sup.postWakeCalls.Load() != 1 || (store.sleepState.SleepState == platformstate.SleepStateAwake) == tc.resumeLost {
+				t.Fatalf("failed preparation: err=%v resumes=%d state=%s", err, sup.postWakeCalls.Load(), store.sleepState.SleepState)
+			}
+		})
+	}
+}
+
+func TestMattermostPostDuringSleepPrep(t *testing.T) {
+	store := &fakeSleepWakeStore{
+		precondition: &WakePreconditionState{Root: platformstate.GatewayRoot{GatewayID: "iso", GatewayClass: "isolated", DesiredStatus: "running"}},
+		sleepState:   &platformstate.GatewaySleepState{GatewayID: "iso", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 5},
+	}
+	drv := &fakeSleepDriver{}
+	orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: drv, Now: func() time.Time { return time.UnixMilli(5500) }})
+	_, status, err := orch.Wake(t.Context(), "iso", WakeRequest{Reason: "mattermost_post", Async: true})
+	if err != nil || status != http.StatusAccepted || store.sleepState.NextScheduledWakeAt == nil || *store.sleepState.NextScheduledWakeAt != 5500 || drv.restoreCalls.Load() != 0 {
+		t.Fatalf("expected deferred wake before snapshot completion, got %d %v state=%+v", status, err, store.sleepState)
+	}
+}
+
+func (s *fakeSleepWakeStore) RequestMattermostWake(_ context.Context, _ string, at int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sleepState.NextScheduledWakeAt = &at
+	return nil
+}

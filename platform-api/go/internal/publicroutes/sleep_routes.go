@@ -412,6 +412,10 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 			return
 		}
 
+		if err := deps.Store.RecordMattermostWake(r.Context(), gwID); err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "wake_persistence_failed")
+			return
+		}
 		woke := false
 		if deps.SleepWaker != nil {
 			state, serr := deps.Store.GetGatewaySleepState(r.Context(), gwID)

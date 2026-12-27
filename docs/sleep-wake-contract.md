@@ -1,7 +1,7 @@
 # Sleep & Wake Wire Contract (Wave 1 Frozen)
 
 **Status:** Frozen for Wave 1 parallel implementation (`WS-1A` through `WS-1F`) and Wave 2 drivers (`WS-2A` through `WS-2D`)  
-**Schema Source of Truth:** Migration #39 (`gateway-sleep-state`) in [`core/go/platformstate/migrations.go`](../core/go/platformstate/migrations.go) and [`core/go/platformstate/sleep_state.go`](../core/go/platformstate/sleep_state.go)
+**Schema Source of Truth:** Migrations #41 (replay boundary) and #39 (`gateway-sleep-state`) in [`core/go/platformstate/migrations.go`](../core/go/platformstate/migrations.go) and [`core/go/platformstate/sleep_state.go`](../core/go/platformstate/sleep_state.go)
 
 This document pins the exact HTTP paths, authentication boundaries, SSE wire format, JSON payloads, Go driver interfaces, and OpenClaw RPCs shared across `fleet-controller`, `gateway-router`, `mattermost-callback-router`, `platform-api`, `llm-broker`, `gateway-supervisor`, `gateway-edge`, and OpenClaw.
 
@@ -31,6 +31,23 @@ awake ──(BeginSleepPrep, epoch++)──► sleeping_prep ──(CommitSleepi
 6. **Leader transition recovery:** `ListExpiredTransitions` reaps `sleeping_prep` and `waking` rows whose `transition_deadline_at <= nowMs` on leader startup and periodic tick.
 
 ---
+
+### Mattermost delivery during sleep
+
+Before disconnecting, the controller records the start of preparation in
+`replay_from_ms`. Restore and recovery use that same lower bound through retries,
+release changes and leadership changes. Older snapshots retain the best available
+transition time at upgrade. A successful wake or aborted preparation clears it.
+
+Successful Mattermost mutations and signed webhook events advance the due wake
+deadline for a sleeping, preparing or waking gateway. The earliest request wins
+even if the snapshot finishes later. A controller restart can rediscover it
+through the scheduled wake loop. A failed proxy-side wake write cannot roll back
+a committed Mattermost post. The webhook returns 503 on persistence failure.
+
+On lost preparation acknowledgement or failed freeze, the controller asks the
+supervisor to resume before advertising the gateway as awake. Failed compensation
+leaves the transition for leader recovery.
 
 ## 2. `fleet-controller` Sleep Control API (`/internal/sleep/*`)
 

@@ -1820,6 +1820,12 @@ CREATE TRIGGER gateway_turn_capability_keys_revision BEFORE UPDATE ON gateway_tu
   FOR EACH ROW EXECUTE FUNCTION bump_revision();
 `;
 
+const GATEWAY_REPLAY_BOUNDARY = `
+ALTER TABLE gateway_sleep_state ADD COLUMN replay_from_ms bigint;
+UPDATE gateway_sleep_state SET replay_from_ms = last_state_change_at
+  WHERE sleep_state <> 'awake';
+`;
+
 export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 1, name: "core-schema", sql: CORE_SCHEMA },
   { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1862,4 +1868,5 @@ export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 39, name: "gateway-sleep-state", sql: GATEWAY_SLEEP_STATE },
   { version: 40, name: "openshell-fleet-enrollment", sql: OPENSHELL_FLEET_ENROLLMENT },
   { version: 41, name: "gateway-turn-capability-keys", sql: GATEWAY_TURN_CAPABILITY_KEYS },
+  { version: 42, name: "gateway-replay-boundary", sql: GATEWAY_REPLAY_BOUNDARY },
 ];

@@ -372,6 +372,16 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 		}
 	}
 
+	if len(store.recorded) != 3 || store.recorded[0] != gwID {
+		t.Errorf("durable wake requests for webhook events = %v", store.recorded)
+	}
+	store.recordErr = context.DeadlineExceeded
+	retryBody := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)
+	if rec := sendSigned(retryBody, tsNow, signMattermostWakeTest(secret, tsNow, retryBody)); rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("webhook acknowledged failed wake write, status = %d", rec.Code)
+	}
+	store.recordErr = nil
+
 	// 3. Awake gateway returns 202 without waking.
 	wakesBefore := waker.count()
 	store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateAwake})

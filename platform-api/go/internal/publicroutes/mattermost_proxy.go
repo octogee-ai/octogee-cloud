@@ -282,6 +282,7 @@ func IsAllowedMMRestRequest(method, rawURL string) bool {
 }
 
 type MattermostSleepWakeStore interface {
+	RecordMattermostWake(context.Context, string) error
 	FindWorkspaceChannelByMattermostID(ctx context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error)
 	FindUserByMattermostUserID(ctx context.Context, mmUserID string) (*platformstate.PlatformUserRecord, error)
 	GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error)
@@ -516,7 +517,7 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 	if sleepStore == nil && deps.Store != nil {
 		sleepStore, _ = deps.Store.(MattermostSleepWakeStore)
 	}
-	wakeSem := make(chan struct{}, 64)
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqPath := r.URL.Path
 		if strings.HasPrefix(reqPath, "/api/mm/") {
@@ -565,7 +566,7 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 		}
 		wantsPostObserver := deps.OnPostCreated != nil && r.Method == http.MethodPost && reqPath == "/api/v4/posts"
 		wakeReason := mattermostSpeculativeWakeReason(r.Method, reqPath)
-		wantsWake := deps.SleepWaker != nil && sleepStore != nil && wakeReason != ""
+		wantsWake := sleepStore != nil && wakeReason != ""
 		capture := wantsPostObserver || wantsWake
 		if capture {
 			upReq.Header.Del("Accept-Encoding")
@@ -623,30 +624,25 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 			deps.OnPostCreated(upResp.StatusCode, captured)
 		}
 		if wantsWake && upResp.StatusCode >= http.StatusOK && upResp.StatusCode < http.StatusMultipleChoices {
-			var bodyCopy []byte
-			if !overflow && len(captured) > 0 {
-				bodyCopy = append([]byte(nil), captured...)
+			// Release the post response before waiting on platform state.
+			_ = http.NewResponseController(w).Flush()
+			// A post may land while the gateway is disconnecting. Persist a
+			// wake before dispatching the optional async hint. Never retry the
+			// already committed Mattermost mutation on a wake failure.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			defer cancel()
+			if overflow {
+				captured = nil
 			}
-			select {
-			case wakeSem <- struct{}{}:
-				go func() {
-					defer func() { <-wakeSem }()
-					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer cancel()
-					channelID, mmUserID := extractMattermostWakeHints(bodyCopy)
-					gwID := resolveMattermostGatewayForWake(ctx, sleepStore, deps.CredsCache, channelID, mmUserID, mmToken)
-					if gwID == "" {
-						return
-					}
-					wakeGatewayIfSleeping(ctx, deps.SleepWaker, sleepStore.GetGatewaySleepState, gwID, wakeReason, deps.Logger)
-				}()
-			default:
-				if deps.Logger != nil {
-					deps.Logger.Warn("[mm-proxy] speculative wake concurrency limit reached", servicelogger.Fields{
-						"path": reqPath,
-					})
-				}
+			channelID, mmUserID := extractMattermostWakeHints(captured)
+			gwID := resolveMattermostGatewayForWake(ctx, sleepStore, deps.CredsCache, channelID, mmUserID, mmToken)
+			if gwID == "" {
+				return
 			}
+			if err := sleepStore.RecordMattermostWake(ctx, gwID); err != nil && deps.Logger != nil {
+				deps.Logger.Warn("[mm-proxy] wake persistence failed", servicelogger.Fields{"gatewayId": gwID, "error": err.Error()})
+			}
+			wakeGatewayIfSleeping(ctx, deps.SleepWaker, sleepStore.GetGatewaySleepState, gwID, wakeReason, deps.Logger)
 		}
 	})
 }
