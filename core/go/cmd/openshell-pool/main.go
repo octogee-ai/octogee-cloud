@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	jsonv1 "encoding/json"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -39,7 +40,7 @@ import (
 const podListen = "${POD_IP}:9443"
 
 type config struct {
-	TrustedRuntime           *trustedRuntime `json:"trustedRuntime,omitempty"`
+	TrustedRuntime           *trustedRuntime `json:"trustedRuntime,omitempty,case:strict"`
 	serverRoots, clientRoots []byte
 	ObserveAllocations       bool                     `json:"observeAllocations"`
 	AdminPins                map[string]string        `json:"adminPins,omitempty"`
@@ -139,7 +140,10 @@ func readConfig(path string) (config, error) {
 		return cfg, errors.New("cannot open configuration")
 	}
 	defer f.Close()
-	if json.UnmarshalRead(f, &cfg, json.RejectUnknownMembers(true)) != nil || cfg.Environment != "test" || len(cfg.Clients) == 0 || len(cfg.Routes) == 0 {
+	// Keep legacy case folding without also accepting inserted hyphens or
+	// underscores. V2 rejects duplicate bindings even across case variants.
+	if json.UnmarshalRead(f, &cfg, json.RejectUnknownMembers(true),
+		json.MatchCaseInsensitiveNames(true), jsonv1.MatchCaseSensitiveDelimiter(true)) != nil || cfg.Environment != "test" || len(cfg.Clients) == 0 || len(cfg.Routes) == 0 {
 		return cfg, errors.New("expected TEST configuration with worker routes")
 	}
 	if cfg.Listen != podListen && (cfg.AdminPins != nil || cfg.ProjectID != "" || cfg.ServerCA != "" || os.Getenv("POD_IP") != "" || os.Getenv("KUBERNETES_SERVICE_HOST") != "") {

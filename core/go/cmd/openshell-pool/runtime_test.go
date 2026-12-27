@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -16,6 +17,29 @@ const auditConfig = `{"environment":"test","listen":"${POD_IP}:9443","observeAll
 "clients":[{"role":"reporter","tenantId":"t","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},{"role":"worker","workerId":"node","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
 "trustedRuntime":{"workerId":"node","bootId":"01234567-89ab-4def-8123-0123456789ab",
 "assignment":{"builderId":"b","tenantId":"t","workspaceId":"w","placementId":"p","epoch":1,"sessionId":"s","workloadId":"audit"}}}`
+
+func TestLegacyWorkspaceConfigCase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pool.json")
+	legacy := `{"Environment":"test","Listen":"${POD_IP}:9443","Routes":{"node":{"realm":"test-node"}},"Clients":[{"Role":"worker","workerID":"node","SHA256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}`
+	requireOK(t, os.WriteFile(path, []byte(legacy), 0600))
+	cfg, err := readConfig(path)
+	requireOK(t, err)
+	if cfg.Routes["node"].Realm != "test-node" || cfg.TrustedRuntime != nil {
+		t.Fatal("workspace-only route changed")
+	}
+	for _, raw := range []string{
+		strings.Replace(legacy, `"Environment"`, `"environment":"prod","Environment"`, 1),
+		strings.Replace(legacy, `"realm"`, `"Realm":"other","realm"`, 1),
+		strings.Replace(legacy, `"workerID"`, `"worker_id"`, 1),
+		strings.Replace(auditConfig, `"trustedRuntime"`, `"TrustedRuntime"`, 1),
+		strings.Replace(auditConfig, `"assignment"`, `"Assignment"`, 1),
+	} {
+		requireOK(t, os.WriteFile(path, []byte(raw), 0600))
+		if _, err := readConfig(path); err == nil {
+			t.Fatal("accepted ambiguous or unsupported field name", raw)
+		}
+	}
+}
 
 func TestTrustedRuntimeConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pool.json")
@@ -53,33 +77,47 @@ func TestTrustedRuntimeConfig(t *testing.T) {
 func TestAuditClaimSurvivesControllerHandoff(t *testing.T) {
 	opts, _ := ownershipFixture(t)
 	ctx := t.Context()
-	start := func() (*pgxpool.Pool, func()) {
+	start := func() (context.Context, *pgxpool.Pool, func()) {
 		cfg := opts.Copy()
-		_, release, err := ownController(ctx, ctx, cfg)
+		owner, release, err := ownController(ctx, ctx, cfg)
 		requireOK(t, err)
 		db, err := pgxpool.NewWithConfig(ctx, cfg)
 		requireOK(t, err)
-		return db, func() { db.Close(); release() }
+		t.Cleanup(db.Close)
+		return owner, db, sync.OnceFunc(release)
 	}
 	onBoot := func(q assignment) trustedRuntime {
 		return trustedRuntime{WorkerID: "node", BootID: "01234567-89ab-4def-8123-0123456789ab", Assignment: &q}
 	}
-	old, stop := start()
+	owner, old, stop := start()
 	completed := assignment{TenantID: "tenant", BuilderID: "builder", PlacementID: "placement", WorkspaceID: "ws", Epoch: 1, WorkloadID: "audit", SessionID: "first"}
 	uncertain := completed
 	uncertain.SessionID = "second"
+	lost := completed
+	lost.SessionID = "lost"
 	func() {
 		defer stop()
 		calls := 0
-		requireOK(t, onBoot(completed).auditOnce(ctx, old, func(context.Context) error { calls++; return nil }))
+		// SIGTERM stops dispatch, but retains the ownership session through drain.
+		draining, signal := context.WithCancel(owner)
+		defer signal()
+		if err := onBoot(completed).auditOnce(draining, old, func(context.Context) error { calls++; signal(); return nil }); err != nil {
+			t.Fatal("lost successful result during graceful drain", err)
+		}
 		if err := onBoot(uncertain).auditOnce(ctx, old, func(context.Context) error { calls++; return errors.New("lost response") }); err == nil || calls != 2 {
 			t.Fatal("expected one success and one attempted dispatch", calls, err)
 		}
+		if err := onBoot(lost).auditOnce(owner, old, func(context.Context) error { stop(); return nil }); err == nil {
+			t.Fatal("committed completion after ownership loss")
+		}
 	}()
-	current, stop := start()
+	_, current, stop := start()
 	defer stop()
 	never := func(context.Context) error { t.Fatal("duplicate dispatch on restart"); return nil }
 	requireOK(t, onBoot(completed).auditOnce(ctx, current, never))
+	if err := onBoot(lost).auditOnce(ctx, current, never); err == nil {
+		t.Fatal("unowned outcome reported complete")
+	}
 	if err := onBoot(uncertain).auditOnce(ctx, current, never); err == nil {
 		t.Fatal("ambiguous work reported complete")
 	}

@@ -17,19 +17,19 @@ var errRuntime = errors.New("trusted TEST runtime unavailable")
 // There is deliberately no job transport or operation selector. A new audit
 // requires a new operator-approved immutable pod configuration and session.
 type trustedRuntime struct {
-	WorkerID   string      `json:"workerId"`
-	BootID     string      `json:"bootId"`
-	Assignment *assignment `json:"assignment,omitempty"`
+	WorkerID   string      `json:"workerId,case:strict"`
+	BootID     string      `json:"bootId,case:strict"`
+	Assignment *assignment `json:"assignment,omitempty,case:strict"`
 }
 
 type assignment struct {
-	TenantID    string `json:"tenantId"`
-	BuilderID   string `json:"builderId"`
-	PlacementID string `json:"placementId"`
-	WorkspaceID string `json:"workspaceId"`
-	Epoch       uint64 `json:"epoch"`
-	WorkloadID  string `json:"workloadId"`
-	SessionID   string `json:"sessionId"`
+	TenantID    string `json:"tenantId,case:strict"`
+	BuilderID   string `json:"builderId,case:strict"`
+	PlacementID string `json:"placementId,case:strict"`
+	WorkspaceID string `json:"workspaceId,case:strict"`
+	Epoch       uint64 `json:"epoch,case:strict"`
+	WorkloadID  string `json:"workloadId,case:strict"`
+	SessionID   string `json:"sessionId,case:strict"`
 }
 
 func (c config) validRuntime() bool {
@@ -95,10 +95,13 @@ func (r trustedRuntime) auditOnce(ctx context.Context, db *pgxpool.Pool, audit f
 	}
 	job, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
-	if audit(job) != nil || job.Err() != nil {
+	if audit(job) != nil {
 		return errRuntime
 	}
-	finish, done := context.WithTimeout(ctx, 5*time.Second)
+	// Submit already checked the lease and returned a confirmed result.
+	// Allow a short write during graceful drain, but retain the independent
+	// ownership context and the DB connection generation fence.
+	finish, done := context.WithTimeout(ownership(ctx), 5*time.Second)
 	defer done()
 	tag, err = db.Exec(finish, `UPDATE openshell_test.runtime_claims SET completed=true WHERE id=$1 AND binding=$2 AND NOT completed`, key[:], binding[:])
 	if err != nil || tag.RowsAffected() != 1 {
