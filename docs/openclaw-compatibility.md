@@ -16,6 +16,11 @@ tag and SHA-256 hashes for OpenClaw and its Mattermost plugin.
 
 | Operation | What the overlay adds | When we can remove it |
 | --- | --- | --- |
+| Load bundled JavaScript plugins on Bun | AOT 0003 ([#228206](https://github.com/openclaw/openclaw/pull/228206)) follows lazy imports. [Bun #51326](https://github.com/oven-sh/bun/pull/51326) tracks file URL query handling separately. | The native scanner follows the same lazy imports in the compiled runtime without losing query strings. |
+| Launch a standalone node host | AOT 0004 (closed [#230685](https://github.com/openclaw/openclaw/pull/230685)) lets a compiled executable start its own child without a JavaScript entry path. | Native child launch succeeds in the standalone image and normal Node launches still use the script entry. |
+| Recover and rewrite configuration | [#230591](https://github.com/openclaw/openclaw/pull/230591) selects PostgreSQL before bootstrap and preserves the first accepted config reduction. | Native recovery honors the configured engine and distinguishes accepted first writes from inherited truncation. |
+| Reload after agent removal | [#211130](https://github.com/openclaw/openclaw/pull/211130) avoids a full model rebuild. [#230576](https://github.com/openclaw/openclaw/pull/230576) settles superseded writes with waiting roots. | Native reload completes pending writes and leaves sibling runtimes intact under the same concurrency tests. |
+| Deliver Mattermost replies | [#186893](https://github.com/openclaw/openclaw/pull/186893) supports message actions and multiple attachments. [#230582](https://github.com/openclaw/openclaw/pull/230582) exposes final replies to message hooks. | Native actions, file delivery and final-reply events pass the hosted consumer checks. |
 | Archive transcripts while agents start | AOT patch 0005 retries read-only discovery once after a registry change. It refreshes custody before archival starts. | Remove after a single concurrent registration succeeds upstream and repeated changes safely defer writes. |
 | Order checkpoints across Bun workers | AOT patch 0006 selects a shared monotonic clock on Linux x64, keeps local waits on elapsed time and withdraws abandoned requests. | Remove after the packaged runtime passes interleaved and rollback probes, delayed authorization tests and PostgreSQL transcript recovery without the patch. |
 | Answer the first message after a restart or move | [Compile-time patch](../gateway/openclaw-tarball/aot/patches) 0007 lets the transcript index worker hold a database's first-open turn only while it opens the database. Before, it held the turn for its whole run and while it was queued. If the main thread needed the same turn to store a result, both waited until the 180-second limit. Patch 0008 logs which operation invalidated the schema check that makes the turn necessary. | Upstream passes the regression tests in patch 0007, which invalidate that check before the worker starts, at its first plan and while a second run is queued. |
@@ -36,8 +41,13 @@ tag and SHA-256 hashes for OpenClaw and its Mattermost plugin.
 | Manage chat access | Revoke grants even when the new membership list is empty. Keep one session per Mattermost channel while preserving reply threads. | Upstream supports equivalent revocation and session scope, or Cloud adopts thread sessions. |
 | Suspend and wake isolated Builder gateways | `ceckert:feat/gateway-sleep-lifecycle` (fork-only for now; staged on `ceckert:gateway-refresh-20261226`, not upstreamed yet) adds five operator-scoped sleep/wake lifecycle RPCs (`channels.mattermost.suspend`, `channels.mattermost.resume`, `database.suspend`, `database.resume`, `cron.reconcileAfterSleep`) so `gateway-supervisor` can cleanly park and resume Mattermost WebSockets (with catch-up replay), Postgres pools/bridges, and cron timers across Pod Snapshots / suspend cycles. Verification tests: `extensions/mattermost/src/mattermost/monitor-sleep.test.ts`, `src/gateway/server-methods/sleep-lifecycle.test.ts`, `src/infra/gateway-postgres-owner.sleep.test.ts`. | Upstream OpenClaw provides equivalent channel/database/cron quiesce and resume RPCs and passes the sleep-lifecycle regression suites. |
 
-Other changes support Mattermost actions and file sends, voice relay, desktop
-control, final-reply notifications and diagnostics. The
+Track [#219359](https://github.com/openclaw/openclaw/pull/219359) for SQLite FTS5
+fingerprints and [#211128](https://github.com/openclaw/openclaw/pull/211128)
+for persistent backup reads independently of the overlay. The native launcher
+size guard (#228198) and pruned-workspace staging (#228203) replace AOT
+patches 0001 and 0002.
+
+Other changes support voice relay, desktop control and diagnostics. The
 [build notes](../gateway/openclaw-tarball/README.md#retained-boundaries-and-removal-conditions)
 describe the removal tests. The npm distribution patch is a packaging change.
 
