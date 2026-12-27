@@ -198,6 +198,14 @@ func TestSharedConfigPreflights(t *testing.T) {
 					}
 					delete(input, key)
 				}
+				for name, field := range map[string]*string{"InputUID": op.InputUID, "GatewayID": op.GatewayID} {
+					prev := *field
+					*field = "other"
+					if ok, _ := s.authorized(t.Context(), f); ok {
+						t.Fatalf("accepted mismatched %s", name)
+					}
+					*field = prev
+				}
 				for _, field := range []**string{&op.CreatedBy, &op.GatewayID, &op.InputUID} {
 					prev := *field
 					*field = nil
