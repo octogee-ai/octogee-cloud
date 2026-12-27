@@ -854,6 +854,7 @@ type RuntimeTracker struct {
 	mu                 sync.Mutex
 	activeProvisioning int
 	sleepReserved      bool
+	sleepContended     bool
 	globalProvisioning int
 	slugProvisioning   map[string]int
 	drainCond          *sync.Cond
@@ -892,6 +893,7 @@ func (r *RuntimeTracker) BeginSlugProvisioning(slug string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.sleepReserved {
+		r.sleepContended = true
 		return false
 	}
 	if slug == "" {

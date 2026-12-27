@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -22,6 +24,10 @@ type sleepRetryRPC struct {
 	failHealth           bool
 	runtime              *RuntimeTracker
 	duringStatus         func()
+	duringDB             func()
+	leaseIDs             []string
+	wakeUntil            int64
+	dir                  string
 	restart              func()
 	now                  func() time.Time
 	failEdgeEpoch        int64
@@ -63,7 +69,18 @@ func (r *sleepRetryRPC) GatewaySuspendStatus(context.Context, string) (GatewaySu
 	return GatewaySuspension{Status: r.status, ExpiresAtMs: time.Now().Add(time.Minute).UnixMilli()}, nil
 }
 
-func (r *sleepRetryRPC) GatewaySuspendResume(context.Context, string) error {
+func (r *sleepRetryRPC) DatabaseSuspend(ctx context.Context, wal bool) (DatabaseSuspendResult, error) {
+	result, err := r.sleepLifecycleFakeRPC.DatabaseSuspend(ctx, wal)
+	if r.duringDB != nil {
+		r.duringDB()
+	}
+	return result, err
+}
+func (r *sleepRetryRPC) GatewaySuspendResume(_ context.Context, id string) error {
+	r.leaseIDs = append(r.leaseIDs, id)
+	if id != "lease" {
+		return errors.New("foreign lease")
+	}
 	r.record("gateway.suspend.resume")
 	return r.resumeErr
 }
@@ -109,6 +126,7 @@ func newSleepRetryHandler(t *testing.T) (*sleepRetryRPC, func(string, int64, boo
 		_ = json.NewEncoder(rec).Encode(map[string]bool{"ok": true, "busy": rpc.edgeBusy})
 		return rec.Result(), nil
 	})}
+	rpc.dir = dir
 	rpc.now = time.Now
 	var handler http.Handler
 	rpc.restart = func() {
@@ -133,7 +151,11 @@ func newSleepRetryHandler(t *testing.T) (*sleepRetryRPC, func(string, int64, boo
 			case "omitted":
 				seen = nil
 			}
-			body = PostWakeRequest{Epoch: epoch, GatewayID: "gw", SleptAtMs: rpc.wakeSince, WokeAtMs: rpc.wakeSince + 1050, LastSeenPostByChannel: seen}
+			until := rpc.wakeUntil
+			if until == 0 {
+				until = rpc.wakeSince + 1050
+			}
+			body = PostWakeRequest{Epoch: epoch, GatewayID: "gw", SleptAtMs: rpc.wakeSince, WokeAtMs: until, LastSeenPostByChannel: seen}
 		}
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, signedLifecycleRequest(t, priv, path, job, body))
@@ -176,6 +198,7 @@ func TestSleepLifecycleRetry(t *testing.T) {
 			rpc, call := newSleepRetryHandler(t)
 			if name == "duplicate-disconnect" {
 				call(PostWakePath, 1, false, http.StatusOK)
+				rpc.callOrder = nil
 				rpc.coachDisconnected = true
 			} else {
 				rpc.statusErr = errors.New("status unavailable")
@@ -183,7 +206,9 @@ func TestSleepLifecycleRetry(t *testing.T) {
 			call(PostWakePath, 1, false, http.StatusServiceUnavailable)
 			rpc.statusErr = nil
 			rpc.coachDisconnected = false
-			rpc.callOrder = nil
+			if name != "duplicate-disconnect" {
+				rpc.callOrder = nil
+			}
 			call(PostWakePath, 1, false, http.StatusOK)
 			if len(rpc.mmResumeParams) != 1 || len(rpc.cronCalls) != 1 || slices.Contains(rpc.callOrder, "database.resume") || !slices.Contains(rpc.callOrder, "channels.status") {
 				t.Fatalf("probe retry must not repeat completed wake steps: %v, replays %d, reconciles %d", rpc.callOrder, len(rpc.mmResumeParams), len(rpc.cronCalls))
@@ -268,7 +293,7 @@ func TestSleepLifecycleRecovery(t *testing.T) {
 			rpc.callOrder = nil
 			call(path, 2, false, http.StatusOK)
 			want := []string{"gateway.suspend.prepare", "gateway.suspend.resume", "database.resume", "channels.mattermost.resume"}
-			if len(rpc.callOrder) < len(want) || !slices.Equal(rpc.callOrder[:len(want)], want) || len(rpc.requests) < 3 || rpc.requests[2] != PrepareSleepJobID(1, "gw") {
+			if !slices.Equal(rpc.leaseIDs, []string{"lease"}) || len(rpc.callOrder) < len(want) || !slices.Equal(rpc.callOrder[:len(want)], want) || len(rpc.requests) < 3 || rpc.requests[2] != PrepareSleepJobID(1, "gw") {
 				t.Fatalf("lost original request identity or restore order: %v %v", rpc.callOrder, rpc.requests)
 			}
 		})
@@ -470,6 +495,7 @@ func TestSleepLifecycleTakeover(t *testing.T) {
 			rpc, call := newSleepRetryHandler(t)
 			switch name {
 			case "after-replay":
+				rpc.callOrder = nil
 				rpc.coachDisconnected = true
 			case "after-cron":
 				rpc.failHealth = true
@@ -498,6 +524,7 @@ func TestSleepLifecycleTakeover(t *testing.T) {
 		rpc.failEdgeWake = true
 		call(PostWakePath, 1, false, http.StatusServiceUnavailable)
 		rpc.failEdgeWake = false
+		rpc.wakeUntil = 2000
 		rpc.wakeSince--
 		call(PostWakePath, 1, false, http.StatusConflict)
 		rpc.wakeSince++
@@ -533,8 +560,12 @@ func TestSleepLifecycleTakeover(t *testing.T) {
 		call(PostWakePath, 33, false, http.StatusOK)
 		rpc.wakeSince = 5000
 		call(PostWakePath, 34, false, http.StatusOK)
-		if len(rpc.mmResumeParams) != 3 || len(rpc.cronCalls) != 3 {
-			t.Fatalf("unbounded takeover work: %d replays, %d schedules", len(rpc.mmResumeParams), len(rpc.cronCalls))
+		var starts []int64
+		for _, p := range rpc.mmResumeParams {
+			starts = append(starts, p.SinceMs)
+		}
+		if !slices.Equal(starts, []int64{950, 3000, 5000}) || !slices.Equal(rpc.cronCalls, [][2]int64{{950, 2000}, {3000, 4050}, {5000, 6050}}) {
+			t.Fatalf("duplicate or missing takeover windows: %v %v", starts, rpc.cronCalls)
 		}
 	})
 }
@@ -602,7 +633,7 @@ func TestSleepLifecycleAdmission(t *testing.T) {
 		rpc.restart()
 		rpc.callOrder = nil
 		call(PostWakePath, 2, false, http.StatusOK)
-		if slices.Index(rpc.callOrder, "gateway.suspend.resume") < 0 || slices.Index(rpc.callOrder, "gateway.suspend.resume") > slices.Index(rpc.callOrder, "database.resume") {
+		if !slices.Equal(rpc.leaseIDs, []string{"lease"}) || slices.Index(rpc.callOrder, "gateway.suspend.resume") < 0 || slices.Index(rpc.callOrder, "gateway.suspend.resume") > slices.Index(rpc.callOrder, "database.resume") {
 			t.Fatalf("restarted provisioner attempted restore before releasing the native lease: %v", rpc.callOrder)
 		}
 		rpc.restart()
@@ -623,4 +654,92 @@ func TestSleepLifecycleAdmission(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSleepLifecycleStages(t *testing.T) {
+	for _, name := range []string{"during-suspension", "restart-during-suspension"} {
+		t.Run(name, func(t *testing.T) {
+			rpc, call := newSleepRetryHandler(t)
+			rpc.duringDB = func() {
+				if name == "restart-during-suspension" {
+					rpc.restart()
+				}
+				if rpc.runtime.BeginSlugProvisioning("alice") {
+					rpc.runtime.FinishSlugProvisioning("alice")
+					t.Fatal("provisioning ran against a suspended database")
+				}
+			}
+			if name == "during-suspension" {
+				call(PrepareSleepPath, 1, false, http.StatusConflict)
+			} else {
+				call(PrepareSleepPath, 1, false, http.StatusOK)
+			}
+		})
+	}
+	t.Run("restart-after-release", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		rpc.mmResumeErr = errors.New("offline")
+		call(PostWakePath, 2, false, http.StatusServiceUnavailable)
+		rpc.restart()
+		if rpc.runtime.BeginSlugProvisioning("alice") {
+			t.Fatal("lost reservation with Mattermost still suspended")
+		}
+		rpc.mmResumeErr = nil
+		rpc.callOrder = nil
+		call(PostWakePath, 2, false, http.StatusOK)
+		if len(rpc.callOrder) == 0 || rpc.callOrder[0] != "channels.mattermost.resume" {
+			t.Fatalf("repeated completed restore: %v", rpc.callOrder)
+		}
+	})
+	t.Run("cleanup-failure", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		marker := filepath.Join(rpc.dir, ".gateway-suspend-intent.json")
+		if err := os.Rename(marker, marker+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(marker, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(marker, "block"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		call(PostWakePath, 2, false, http.StatusServiceUnavailable)
+		if len(rpc.mmResumeParams) != 1 || !slices.Contains(rpc.callOrder, "database.resume") {
+			t.Fatalf("failed cleanup prevented service recovery: %v", rpc.callOrder)
+		}
+		if err := os.Rename(marker, marker+".blocked"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(marker+".saved", marker); err != nil {
+			t.Fatal(err)
+		}
+		call(PostWakePath, 2, false, http.StatusOK)
+		if len(rpc.mmResumeParams) != 1 {
+			t.Fatal("cleanup retry duplicated replay")
+		}
+	})
+	t.Run("restart-cursor", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.mmSuspendRes.LastSeenPostByChannel = nil
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		rpc.restart()
+		rpc.wakeSince = 1500
+		call(PostWakePath, 2, false, http.StatusOK)
+		if p := rpc.mmResumeParams[0]; p.SinceMs != 1000 || p.LastSeenPostByChannel["channel"] != "wake-cursor" {
+			t.Fatalf("lost earlier boundary or Fleet cursor: %v", p)
+		}
+	})
+	t.Run("conflicting-upper-bound", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.failEdgeWake = true
+		call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+		rpc.failEdgeWake = false
+		rpc.wakeUntil = 2100
+		call(PostWakePath, 1, false, http.StatusConflict)
+		if len(rpc.cronCalls) != 0 {
+			t.Fatalf("reconciled a conflicting window: %v", rpc.cronCalls)
+		}
+	})
 }

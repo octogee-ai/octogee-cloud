@@ -326,14 +326,16 @@ func isMethodNotFoundRPCError(err error) bool {
 // from that same start until Ready. A local expiry timer would also fire
 // on a resumed snapshot, before Fleet has verified the restored owner.
 type sleepAdmission struct {
-	mu         sync.Mutex
-	epoch      int64
-	pending    *sleepCheckpoint
-	wakes      []wakeCheckpoint
-	runtime    *RuntimeTracker
-	markerPath string
-	markerErr  error
-	podUID     string
+	mu             sync.Mutex
+	epoch          int64
+	pending        *sleepCheckpoint
+	wakes          []wakeCheckpoint
+	runtime        *RuntimeTracker
+	markerPath     string
+	gatewayID      string
+	cleanupPending bool
+	markerErr      error
+	podUID         string
 }
 
 // These are retry checkpoints for the running process. After a restart
@@ -371,7 +373,7 @@ func (a *sleepAdmission) enter(w http.ResponseWriter, opts ServerOptions, lookup
 		writeJSON(w, conflict, map[string]any{"ready": false, "error": "sleep transition in progress"})
 		return false
 	}
-	if a.markerErr != nil {
+	if a.markerErr != nil || a.clearMarker() != nil {
 		a.mu.Unlock()
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "sleep lease checkpoint unavailable"})
 		return false
@@ -407,6 +409,9 @@ func (a *sleepAdmission) takeOverWake(req PostWakeRequest) bool {
 	if last.request.SleptAtMs != req.SleptAtMs || !maps.Equal(last.request.LastSeenPostByChannel, req.LastSeenPostByChannel) {
 		return false
 	}
+	if last.request.Epoch == req.Epoch && last.request.WokeAtMs != req.WokeAtMs {
+		return false
+	}
 	if c := a.pending; c != nil && c.epoch == last.request.Epoch {
 		c.epoch = req.Epoch
 	}
@@ -422,15 +427,12 @@ func (a *sleepAdmission) commitReady(ctx context.Context, now func() time.Time, 
 	if a.runtime != nil {
 		a.runtime.mu.Lock()
 		defer a.runtime.mu.Unlock()
-		if a.runtime.activeProvisioning > 0 {
+		if a.runtime.activeProvisioning > 0 || a.runtime.sleepContended {
 			return false, nil
 		}
 	}
 	if expiresAtMs <= now().UnixMilli() || ctx.Err() != nil {
 		return false, errors.New("OpenClaw suspension expired during readiness check")
-	}
-	if a.runtime != nil {
-		a.runtime.sleepReserved = true
 	}
 	a.pending.prepared = &resp
 	return true, nil
@@ -474,34 +476,30 @@ func (a *sleepAdmission) restore(ctx context.Context, rpc GatewayRPCClient, resu
 	if err := c.releaseLease(ctx, rpc); err != nil {
 		return fmt.Errorf("gateway admission did not resume: %w", err)
 	}
-	if c.marked {
-		if err := os.Remove(a.markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		c.marked = false
-	}
+	// A filesystem fault must not prevent independent service recovery.
+	var stageErr error
 	if c.database {
+		if c.marked {
+			stageErr = a.recordLease(suspendedDatabase)
+		}
 		if db, err := rpc.DatabaseResume(ctx); err != nil || !db.Resumed {
-			return errors.Join(errors.New("database resume failed"), err)
+			return errors.Join(errors.New("database resume failed"), err, stageErr)
 		}
 		c.database = false
 	}
+	if c.marked {
+		stageErr = a.recordLease(suspendedMattermost)
+	}
 	resumed, err := rpc.ChannelsMattermostResume(ctx, c.mattermost)
 	if err != nil || !resumed.Resumed || resumed.ChannelsChecked <= 0 {
-		return errors.Join(errors.New("Mattermost resume failed"), err)
+		return errors.Join(errors.New("Mattermost resume failed"), err, stageErr)
 	}
 	if result != nil {
 		result.DatabaseResumed = true
 		result.MattermostResumed = true
 		result.ReplayedPosts = resumed.ReplayedEvents
 	}
-	a.pending = nil
-	if a.runtime != nil {
-		a.runtime.mu.Lock()
-		a.runtime.sleepReserved = false
-		a.runtime.mu.Unlock()
-	}
-	return nil
+	return a.finishRestore()
 }
 
 func (a *sleepAdmission) rollback(ctx context.Context, rpc GatewayRPCClient) error {
@@ -523,11 +521,12 @@ func (a *sleepAdmission) beginWake(req PostWakeRequest) {
 	c.epoch = req.Epoch
 	c.prepared = nil
 	// The socket can close before Fleet records the sleep timestamp.
-	if c.mattermost.SinceMs == 0 || req.SleptAtMs <= c.mattermost.SinceMs {
+	earlier := c.mattermost.SinceMs == 0 || req.SleptAtMs <= c.mattermost.SinceMs
+	if earlier {
 		c.mattermost.SinceMs = req.SleptAtMs
-		if len(req.LastSeenPostByChannel) > 0 {
-			c.mattermost.LastSeenPostByChannel = req.LastSeenPostByChannel
-		}
+	}
+	if len(req.LastSeenPostByChannel) > 0 && (earlier || len(c.mattermost.LastSeenPostByChannel) == 0) {
+		c.mattermost.LastSeenPostByChannel = req.LastSeenPostByChannel
 	}
 	c.mattermost.ImmediateReconnect = true
 }
@@ -581,22 +580,27 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 		}
 		return *c.prepared, nil, nil
 	}
-	since := now().UnixMilli()
+	if !a.reserveProvisioning() {
+		return resp, provisioningBusy, nil
+	}
+	a.pending = &sleepCheckpoint{epoch: req.Epoch, force: req.Force, mattermost: MattermostResumeParams{SinceMs: now().UnixMilli(), ImmediateReconnect: true}}
+	if e := a.recordLease(suspendedMattermost); e != nil {
+		return resp, nil, errors.Join(e, a.finishRestore())
+	}
 	mm, err := rpc.ChannelsMattermostSuspend(ctx)
-	// An explicit refusal leaves the socket running. A lost reply is ambiguous
-	// and must be unwound just like an acknowledged suspension.
+	if mm.SuspendedAtMs > 0 {
+		a.pending.mattermost.SinceMs = mm.SuspendedAtMs
+	}
+	a.pending.mattermost.LastSeenPostByChannel = mm.LastSeenPostByChannel
+	// Explicit refusal leaves the socket running. A lost reply is ambiguous.
 	if mm.Suspended || err != nil {
-		if mm.SuspendedAtMs > 0 {
-			since = mm.SuspendedAtMs
-		}
-		a.pending = &sleepCheckpoint{epoch: req.Epoch, force: req.Force, mattermost: MattermostResumeParams{
-			SinceMs: since, LastSeenPostByChannel: mm.LastSeenPostByChannel, ImmediateReconnect: true,
-		}}
 		defer func() {
 			if !resp.Ready {
 				err = errors.Join(err, a.rollback(ctx, rpc))
 			}
 		}()
+	} else if e := a.finishRestore(); e != nil {
+		return resp, nil, e
 	}
 	if err == nil && len(mm.ActiveExternalChannels) > 0 && !req.Force {
 		return resp, &PrepareSleepBusyResponse{Reason: "busy", Active: []string{"external_channel_active"}, Detail: "active external channels: " + strings.Join(mm.ActiveExternalChannels, ", ")}, nil
@@ -612,13 +616,16 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 	if len(active) > 0 {
 		return resp, &PrepareSleepBusyResponse{Reason: "busy", Active: []string{"llm_turn"}, Detail: "active turn during sleep preparation"}, nil
 	}
+	if err := a.recordLease(suspendedDatabase); err != nil {
+		return resp, nil, err
+	}
 	a.pending.database = true
 	db, err := rpc.DatabaseSuspend(ctx, true)
 	if err != nil || !db.Suspended || !db.WalCheckpointed {
 		return resp, nil, errors.Join(errors.New("database suspension failed"), err)
 	}
 	requestID := PrepareSleepJobID(req.Epoch, req.GatewayID)
-	if err := a.recordLease(req); err != nil {
+	if err := a.recordLease(suspendedGateway); err != nil {
 		return resp, nil, err
 	}
 	lease, err := rpc.GatewaySuspendPrepare(ctx, requestID)
@@ -978,9 +985,6 @@ func mountSleepLifecycleRoutes(
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sleptAtMs is required"})
 			return
 		}
-		if req.WokeAtMs <= 0 {
-			req.WokeAtMs = nowMs
-		}
 		rpc := resolveSleepRPC(opts)
 		if rpc == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "openclaw RPC client unavailable"})
@@ -990,6 +994,12 @@ func mountSleepLifecycleRoutes(
 			return
 		}
 		defer admission.mu.Unlock()
+		if req.WokeAtMs <= 0 {
+			req.WokeAtMs = nowMs
+			if admission.hasWake(req.Epoch) {
+				req.WokeAtMs = admission.wakes[len(admission.wakes)-1].request.WokeAtMs
+			}
+		}
 		if !admission.takeOverWake(req) {
 			if admission.hasWake(req.Epoch) {
 				writeJSON(w, http.StatusConflict, map[string]any{"ready": false, "error": "wake replay window does not match"})
