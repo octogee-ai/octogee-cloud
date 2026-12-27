@@ -187,8 +187,9 @@ class Release(unittest.TestCase):
         digest = final_digest()
         self.assertEqual(proposal["proposedManifestSHA256"], digest)
         # systemd must resolve both numeric IDs before it can run Python.
+        identity = "openshell-worker:x:59243:59243:OpenShell worker:/nonexistent:/usr/sbin/nologin\n"
         records = {
-            "passwd": "openshell-worker:x:59243:59243:OpenShell worker:/nonexistent:/usr/sbin/nologin\n",
+            "passwd": identity,
             "group": "openshell-worker:x:59243:\n",
             "shadow": "openshell-worker:!*:20800::::::\n",
         }
@@ -199,9 +200,9 @@ class Release(unittest.TestCase):
         verify(digest)
         for name, bad in [
             ("passwd", ""), ("group", ""), ("shadow", ""),
-            ("passwd", records["passwd"].replace("/usr/sbin/nologin", "/bin/sh")),
-            ("passwd", records["passwd"] + "other:x:0059243:1000::/:/bin/sh\n"),
-            ("passwd", records["passwd"] + "other:x:1000:59243::/:/bin/sh\n"),
+            ("passwd", identity.replace("/usr/sbin/nologin", "/bin/sh")),
+            ("passwd", identity + "other:x:0059243:1000::/:/bin/sh\n"),
+            ("passwd", identity + "other:x:1000:59243::/:/bin/sh\n"),
             ("group", records["group"] + "extra:x:1000:openshell-worker\n"),
             ("group", "openshell-worker:x:59243:other\n"),
             ("shadow", "openshell-worker::20800::::::\n"),
