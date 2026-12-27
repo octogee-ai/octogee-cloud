@@ -228,7 +228,7 @@ func (o *Owner) stopRepair(bad, peer Confirmation) *stopCorrection {
 	_, _, wantAttempt := activityKeys(bad)
 	_, knownAttempt := o.state.attempts[wantAttempt]
 	work, _, _ := activityKeys(peer)
-	running := o.state.workloads[work].attempt
+	running := o.state.workloads[work]
 	sessions := make(map[ownerKey]ownerKey)
 	if bad.Kind == usage.SessionStop {
 		for id, s := range o.state.sessions {
@@ -247,12 +247,14 @@ func (o *Owner) stopRepair(bad, peer Confirmation) *stopCorrection {
 		}
 		switch change.Kind {
 		case usage.WorkloadStart:
-			running = attempt
+			running = activeWork{attempt: attempt}
 		case usage.WorkloadStop:
-			running = ownerKey{}
+			running = activeWork{}
 		case usage.SessionStart:
+			running.sessions++
 			sessions[id] = attempt
 		case usage.SessionStop:
+			running.sessions--
 			delete(sessions, id)
 		}
 	}
@@ -260,11 +262,22 @@ func (o *Owner) stopRepair(bad, peer Confirmation) *stopCorrection {
 	// on this workload, even when the activity name has been reused.
 	c := &stopCorrection{rejected: bad, peer: peer, knownAttempt: knownAttempt}
 	if bad.Kind == usage.WorkloadStop {
-		if running == (ownerKey{}) || running != wantAttempt &&
+		// A retained session stop is already projected. An issued one
+		// must be the only session left for the workload to end next.
+		if !o.retainedStop(peer) {
+			running.sessions--
+		}
+		if running.sessions != 0 || running.attempt == (ownerKey{}) || running.attempt != wantAttempt &&
 			(knownAttempt || bad.WorkloadID != peer.WorkloadID) {
 			return nil
 		}
 		return c
+	}
+	if len(sessions) > 1 {
+		// Even a replacement from another workload cannot make this
+		// ordinal usable. At least two session stops must precede it.
+		delete(o.issued, peer.Sequence)
+		return nil
 	}
 	if len(sessions) == 0 {
 		if bad.WorkloadID != peer.WorkloadID {

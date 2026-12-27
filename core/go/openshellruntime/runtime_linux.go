@@ -311,18 +311,21 @@ func (w *worker) admit(ctx context.Context, q Request) (pool.Placement, error) {
 }
 
 // A caller can report a deadline before delivering cancellation. Keep
-// its Done channel, cause and values, but always arm a probe's own timer
+// its Done channel, cause and values, but always arm our own timer
 // at the earlier cutoff, even when the caller would supply the deadline.
-type probeParent struct{ context.Context }
+type timerParent struct{ context.Context }
 
-func (probeParent) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (timerParent) Deadline() (time.Time, bool) { return time.Time{}, false }
 
 func boundedProbe(parent context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
-	now := time.Now()
-	if d, ok := parent.Deadline(); ok {
-		limit = min(limit, d.Sub(now), d.Round(0).Sub(now))
+	return boundedDeadline(parent, time.Now().Add(limit), context.DeadlineExceeded)
+}
+
+func boundedDeadline(parent context.Context, cutoff time.Time, cause error) (context.Context, context.CancelFunc) {
+	if d, ok := parent.Deadline(); ok && d.Before(cutoff) {
+		cutoff, cause = d, context.DeadlineExceeded
 	}
-	return context.WithDeadline(probeParent{parent}, now.Add(limit))
+	return context.WithDeadlineCause(timerParent{parent}, cutoff, cause)
 }
 
 // Do reserves one placement slot for a single bounded job. It returns only
@@ -366,14 +369,10 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	// Later reads may observe renewals but cannot move either limit.
 	deadline := anchor.Add(min(pool.LeaseDuration, initial.ExpiresAt.Sub(anchor), initial.ExpiresAt.Round(0).Sub(anchor)))
 	job := context.WithValue(child, submissionKey{}, submission{caller: ctx, deadline: deadline})
-	// Go inherits an earlier parent deadline without scheduling the
-	// later child timer. In that case enforce the fixed lease ourselves,
-	// independent of cancellation delivery by the caller.
-	if parent, ok := job.Deadline(); ok && parent.Before(deadline) {
-		timer := time.AfterFunc(time.Until(deadline), func() { cancel(leaseExpired) })
-		defer timer.Stop()
-	}
-	leased, expire := context.WithDeadlineCause(job, deadline, leaseExpired)
+	// This timer also covers the wait for workload confirmation before
+	// the periodic monitor starts. Completion still checks the lease
+	// independently if cleanup outlasts an earlier caller cutoff.
+	leased, expire := boundedDeadline(job, deadline, leaseExpired)
 	defer expire()
 	provider, finish := boundedProbe(leased, 3*time.Second)
 	err = w.checkWorkspace(provider, initial)

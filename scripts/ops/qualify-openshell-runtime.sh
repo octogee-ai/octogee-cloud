@@ -66,8 +66,9 @@ def finish(child):
     except ProcessLookupError:
         pass
     except PermissionError:
-        # Darwin returns EPERM for a group containing only its zombie leader.
-        if sys.platform != "darwin" or not ended:
+        # Darwin returns EPERM for a lone zombie. The leader may have
+        # exited since the first observation and is still safe to inspect.
+        if sys.platform != "darwin" or not (ended or observe(child)):
             raise
     finally:
         status = child.wait(timeout=2)

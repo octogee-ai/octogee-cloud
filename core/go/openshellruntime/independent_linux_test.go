@@ -14,7 +14,7 @@ func TestLeaseTimerIndependentOfCaller(t *testing.T) {
 	cfg, p := concurrentOwner(t)
 	p.ExpiresAt = time.Now().Add(time.Second)
 	checkCompletion(t, cfg, p, func(ctx context.Context, r *Runtime, q Request) error {
-		caller := unsignaledDeadline{ctx, p.ExpiresAt.Add(-time.Millisecond)}
+		caller := unsignaledDeadline{ctx, p.ExpiresAt.Add(time.Second)}
 		return r.Do(caller, q, func(leased context.Context) error {
 			select {
 			case <-leased.Done():

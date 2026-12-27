@@ -89,8 +89,8 @@ func TestExpiredCompletionKeepsBothCauses(t *testing.T) {
 	entered := false
 	p.ExpiresAt = time.Now().Add(1125 * time.Millisecond).UTC()
 	checkCompletion(t, cfg, p, func(ctx context.Context, r *Runtime, q Request) error {
-		// An earlier caller deadline suppresses the child's normal timer.
-		caller := unsignaledDeadline{ctx, p.ExpiresAt.Add(-time.Nanosecond)}
+		// When the two cutoffs coincide, retain the lease attribution.
+		caller := unsignaledDeadline{ctx, p.ExpiresAt}
 		return r.Do(caller, q, func(leased context.Context) error {
 			entered = true
 			select {

@@ -84,7 +84,7 @@ func (d unsignaledDeadline) Deadline() (time.Time, bool) { return d.at, true }
 func TestCompletionEnforcesDeadlineWithoutTimer(t *testing.T) {
 	for _, failure := range []error{nil, errors.New("callback failed")} {
 		name := "success"
-		want := []error{pool.ErrStale}
+		want := []error{pool.ErrStale, context.DeadlineExceeded}
 		if failure != nil {
 			name = "failure"
 			want = append(want, failure)
@@ -96,7 +96,7 @@ func TestCompletionEnforcesDeadlineWithoutTimer(t *testing.T) {
 				job := unsignaledDeadline{ctx, p.ExpiresAt.Add(-time.Millisecond)}
 				return r.Do(job, q, func(leased context.Context) error {
 					<-time.After(time.Until(p.ExpiresAt))
-					if leased.Err() != nil && !errors.Is(context.Cause(leased), pool.ErrStale) {
+					if leased.Err() != nil && !errors.Is(context.Cause(leased), context.DeadlineExceeded) {
 						t.Error("unexpected cancellation at lease expiry", context.Cause(leased))
 					}
 					return failure

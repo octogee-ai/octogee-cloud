@@ -1,7 +1,9 @@
 package openshellproducer
 
 import (
+	"bytes"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 )
@@ -118,8 +120,22 @@ func TestLiveUnrelatedStopPair(t *testing.T) {
 	a := witness(f.log[2], 4)
 	other.Kind = f.log[5].Kind
 	b := witness(other, 5)
+	before, err := o.Staged()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := loadPrivate(o.root, ledgerHead)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := o.StageStops(a, b); !errors.Is(err, errInvalid) {
 		t.Fatal("mixed separate jobs", err)
+	}
+	if pending, err := o.Staged(); err != nil || !slices.Equal(pending, before) {
+		t.Fatal("rejection changed pending observations", pending, err)
+	}
+	if saved, err := loadPrivate(o.root, ledgerHead); err != nil || !bytes.Equal(saved, checkpoint) {
+		t.Fatal("rejection changed the durable checkpoint", err)
 	}
 	for _, stamp := range []Confirmation{a, b} {
 		if err := o.Stage(stamp); err != nil {

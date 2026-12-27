@@ -206,6 +206,9 @@ time.sleep = sleep
 
 if m.get("TRACE_REAP"):
     waitid, killpg = os.waitid, os.killpg
+    race = m.get("DARWIN_EPERM")
+    if race:
+        sys.platform = "darwin"
     reaped = set()
     def note(pid, action):
         with open("trace", "a") as log:
@@ -216,6 +219,9 @@ if m.get("TRACE_REAP"):
             note(self.pid, Path(args[0]).name)
         def wait(self, *args, **kwargs):
             note(self.pid, "wait")
+            if race == "live" and self.returncode is None:
+                # Keep the blocked client live through the second observation.
+                os.kill(self.pid, signal.SIGKILL)
             reaped.add(self.pid)
             return super().wait(*args, **kwargs)
     def observe(kind, pid, flags):
@@ -227,6 +233,20 @@ if m.get("TRACE_REAP"):
         if pid in reaped:
             raise AssertionError("signal after wait")
         note(pid, "signal")
+        if race:
+            flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+            assert not waitid(os.P_PID, pid, flags), "client already exited"
+            if race == "exited":
+                # Make the real client a waitable zombie between the
+                # supervisor's observation and the simulated Darwin EPERM.
+                os.kill(pid, signal.SIGKILL)
+                for _ in range(100):
+                    if waitid(os.P_PID, pid, flags):
+                        break
+                    delay(0.005)
+                else:
+                    raise AssertionError("client did not exit")
+            raise PermissionError("simulated Darwin EPERM")
         return killpg(pid, sig)
     subprocess.Popen, os.waitid, os.killpg = Child, observe, stop
 
@@ -395,10 +415,14 @@ class RunnerTests(unittest.TestCase):
                             commands.setdefault(pid, []).append(action)
                         target = modes["TRACE_REAP"]
                         traces = [steps for steps in commands.values() if steps[0] == target]
-                        self.assertEqual(len(traces), 1 if target == "go" else 8)
+                        race = modes.get("DARWIN_EPERM")
+                        self.assertEqual(len(traces), 1 if race or target == "go" else 8)
+                        ending = ["signal", "observe", "wait"] if race else ["signal", "wait"]
                         for steps in traces:
-                            self.assertEqual(set(steps[1:-2]), {"observe"}, steps)
-                            self.assertEqual(steps[-2:], ["signal", "wait"], steps)
+                            self.assertEqual(set(steps[1:-len(ending)]), {"observe"}, steps)
+                            self.assertEqual(steps[-len(ending):], ending, steps)
+                        if race == "live":
+                            self.assertIn("simulated Darwin EPERM", out)
                     if modes.get("CHECK_LIFETIME"):
                         args = (root / "run-args").read_text().splitlines()
                         self.assertIn("--rm", args)
@@ -466,6 +490,12 @@ class RunnerTests(unittest.TestCase):
 
     def test_no_group_signal_after_build_reap(self):
         self.invoke(0, TRACE_REAP="go")
+
+    def test_darwin_termination_race_rechecks_before_reaping(self):
+        self.invoke(124, BLOCK="inspect", TRACE_REAP="docker", DARWIN_EPERM="exited")
+
+    def test_darwin_permission_error_for_live_child_is_preserved(self):
+        self.invoke(1, BLOCK="inspect", TRACE_REAP="docker", DARWIN_EPERM="live")
 
     def test_docker_group_signals_precede_reap(self):
         self.invoke(0, TRACE_REAP="docker")

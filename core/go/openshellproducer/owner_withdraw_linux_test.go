@@ -41,6 +41,12 @@ func TestLiveWithdrawQueuedConfirm(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	check := &enteringConfirm{Context: ctx, entered: make(chan struct{})}
+	// Direct observations expose the durable withdrawal generation,
+	// even when staging stamps would already require a pending entry.
+	direct, err := o.Witness(start)
+	if err != nil {
+		t.Fatal(err)
+	}
 	first, err := o.WitnessForStage(start)
 	if err != nil {
 		t.Fatal(err)
@@ -65,6 +71,10 @@ func TestLiveWithdrawQueuedConfirm(t *testing.T) {
 	if err := o.Confirm(ctx, first); !errors.Is(err, errInvalid) {
 		t.Fatal("retry admitted a refused workload", err)
 	}
+	retry, err := o.Witness(start)
+	if err != nil {
+		t.Fatal(err)
+	}
 	next, err := o.WitnessForStage(start)
 	if err != nil {
 		t.Fatal(err)
@@ -77,18 +87,30 @@ func TestLiveWithdrawQueuedConfirm(t *testing.T) {
 	if rejected != refused || failed != nil {
 		t.Fatal(rejected, failed)
 	}
-	if err := o.Close(); err != nil {
-		t.Fatal(err)
-	}
-	o = open()
-	later, err := o.WitnessForStage(start)
+	// Reopen from the exact refusal boundary. Neither graceful close
+	// nor a replacement reservation may mask an unsynced withdrawal.
+	checkpoint, err := loadPrivate(o.root, ledgerHead)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, a := range []Confirmation{first, next, effective} {
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDispatchCheckpoint(dir, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	o = open()
+	if pending, err := o.Staged(); err != nil || len(pending) != 0 {
+		t.Fatal("recovered a withdrawn intent", pending, err)
+	}
+	for _, a := range []Confirmation{first, next, effective, direct, retry} {
 		if err := o.Confirm(ctx, a); !errors.Is(err, errInvalid) {
 			t.Fatal("restart admitted a withdrawn reservation", err)
 		}
+	}
+	later, err := o.WitnessForStage(start)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if err := o.Stage(later); err != nil {
 		t.Fatal(err)
