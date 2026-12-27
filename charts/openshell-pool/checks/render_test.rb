@@ -55,6 +55,67 @@ class PoolChart < Minitest::Test
     render(fixture.merge('observeAllocations' => 'true'), reject: true)
   end
 
+  def test_trusted_assignment_is_separate_from_workspace_only_mode
+    fixture['workers'].delete('east')
+    fixture['routeAuth'].delete('east')
+    fixture['observeAllocations'] = true
+    base = render
+    refute base['ConfigMap']['data'].key?('meter.json')
+    refute JSON.parse(base['ConfigMap']['data']['pool.json']).key?('trustedRuntime')
+    runtime = fixture['trustedRuntime'] = {
+      'enabled'=>true, 'workerId'=>'west', 'bootId'=>'34c35dbf-cab4-47be-8812-c94c15067dd3',
+      'node'=>'worker-node', 'ownerClaim'=>'owner-west', 'meterClaim'=>'meter-west',
+      'credentialSecret'=>'worker-v1', 'meterDigest'=>'f'*64, 'serverSHA256'=>'0'*64
+    }
+    delivery = render
+    File.write(ENV.fetch('POOL_FIXTURE_PATH') + '.delivery', JSON.generate(delivery['ConfigMap']['data'])) if ENV['POOL_FIXTURE_PATH']
+    refute JSON.parse(delivery['ConfigMap']['data']['pool.json'])['trustedRuntime'].key?('assignment')
+    runtime['assignment'] = {
+      'placementId'=>'p1', 'workspaceId'=>'w1', 'tenantId'=>'owner', 'builderId'=>'b1',
+      'epoch'=>1, 'workloadId'=>'audit', 'sessionId'=>'trial'
+    }
+    docs = render
+    assert_equal base['NetworkPolicy'], docs['NetworkPolicy']
+    refute_equal delivery['ConfigMap']['metadata']['name'], docs['ConfigMap']['metadata']['name']
+    data = docs['ConfigMap']['data']
+    cfg = JSON.parse(data.fetch('pool.json'))
+    assert_equal runtime.slice('workerId','bootId','assignment'), cfg['trustedRuntime']
+    meter = JSON.parse(data.fetch('meter.json'))
+    assert_equal 'west', meter['workerId']
+    assert_equal runtime['bootId'], meter['bootId']
+    pod = docs['Deployment'].dig('spec','template','spec')
+    assert_equal 'worker-node', pod.dig('nodeSelector','kubernetes.io/hostname')
+    assert_equal 'OnRootMismatch', pod.dig('securityContext','fsGroupChangePolicy')
+    owner = pod.fetch('containers').first
+    sidecar = pod.fetch('initContainers').find { |c| c['name'] == 'meter' }
+    assert_equal 'Always', sidecar['restartPolicy']
+    assert_equal 59244, owner.dig('securityContext','runAsUser')
+    assert_equal 65532, sidecar.dig('securityContext','runAsUser')
+    assert_equal 59244, meter.dig('observer','uid')
+    assert_equal true, meter.dig('observer','sidecar')
+    mounts = ->(c) { c.fetch('volumeMounts').to_h { |m| [m.fetch('mountPath'), m] } }
+    source, sink = mounts.call(owner), mounts.call(sidecar)
+    assert_equal %w[/etc/identity /etc/meter /run/meter-ready /run/observer /state/journal], sink.keys.sort
+    assert sink['/run/observer']['readOnly']
+    assert_equal source['/run/observer']['name'], sink['/run/observer']['name']
+    refute_equal source['/state/journal']['name'], sink['/state/journal']['name']
+    refute source.values.any? { |m| m['name'] == sink['/etc/identity']['name'] }
+    render(fixture.merge('observeAllocations'=>false), reject: true)
+    %w[workerId node meterDigest credentialSecret bootId enabled].each do |key|
+      render(fixture.merge('trustedRuntime'=>runtime.except(key)), reject: true)
+    end
+    [{'enabled'=>false}, {'workerId'=>'east'}, {'meterClaim'=>'owner-west'},
+     {'credentialSecret'=>'pool-url'}, {'credentialSecret'=>'admin-west'}, {'meterDigest'=>'a'*64},
+     {'assignment'=>runtime['assignment'].merge('tenantId'=>'elsewhere')},
+     {'assignment'=>runtime['assignment'].merge('command'=>'no')},
+     {'assignment'=>runtime['assignment'].merge('epoch'=>0)}].each do |change|
+      render(fixture.merge('trustedRuntime'=>runtime.merge(change)), reject: true)
+    end
+    render(fixture.merge('clients'=>fixture['clients'].reject { |p| p['role']=='worker' }), reject: true)
+    duplicate = {'role'=>'worker', 'workerId'=>'west', 'sha256'=>'7'*64}
+    render(fixture.merge('clients'=>fixture['clients']+[duplicate]), reject: true)
+  end
+
   def test_enabled_lint
     out, err, status = Open3.capture3('helm','lint','--strict',ROOT,'--namespace',NS,'--kube-version','1.36.6','-f','-',
       stdin_data: JSON.generate(fixture))

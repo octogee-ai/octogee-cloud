@@ -23,6 +23,8 @@ COPY core/go/openshelltrust/*.go ./openshelltrust/
 COPY core/go/go.mod core/go/go.sum ./
 RUN go mod download
 COPY core/go/openshellpool/*.go ./openshellpool/
+COPY core/go/openshellproducer/*.go ./openshellproducer/
+COPY core/go/openshellruntime/*.go ./openshellruntime/
 COPY core/go/openshellservice/*.go ./openshellservice/
 COPY core/go/openshellusage/*.go ./openshellusage/
 COPY core/go/openshellworker/*.go ./openshellworker/
