@@ -315,7 +315,7 @@ func (h *idleVMHook) PostWake(_ context.Context, origin string, t sleepdriver.Ga
 	if h.onReplay != nil {
 		h.onReplay()
 	}
-	if h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || origin != "http://"+h.vm.state.InternalIP || r.Epoch < h.prepared || r.Epoch != t.SleepEpoch || r.SleptAtMs <= 0 || r.WokeAtMs != 0 && r.SleptAtMs > r.WokeAtMs {
+	if h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || origin != "http://"+h.vm.state.InternalIP || r.Epoch <= 0 || r.Epoch < h.prepared || r.Epoch != t.SleepEpoch || r.SleptAtMs <= 0 || r.WokeAtMs != 0 && r.SleptAtMs > r.WokeAtMs {
 		h.t.Fatal("bad replay destination or window", origin, t, r)
 	}
 	suspensions := 0

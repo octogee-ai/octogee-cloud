@@ -53,6 +53,10 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 	if err != nil {
 		t.Fatal(err)
 	}
+	assignment, err := db.Gateways.GetAssignment(t.Context(), id, uid)
+	if err != nil || assignment == nil {
+		t.Fatal("missing fixture assignment", err)
+	}
 	for _, scenario := range []string{
 		"activity", "unstarted", "pending", "return", "instance", "generation",
 		"assignment", "rollout", "pause", "stale", "imminent-schedule", "near-checkpoint",
@@ -75,7 +79,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 			defer func() {
 				*now, d.vmSleep, *guest = start, originalHook, originalVM
 				check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running", "desiredRelease": 2, "liveRelease": 2}, nil))
-				check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"epoch": 1}, nil))
+				check(db.Gateways.PutAssignment(ctx, *assignment))
 				check(db.FleetRegistry.Patch(ctx, id, map[string]any{"release": before.Release, "vmHome": before.VMHome, "vm": before.VM, "vmInstance": before.VMInstance}, nil))
 			}()
 			hook := &idleVMHook{t: t, id: id, vm: guest}
