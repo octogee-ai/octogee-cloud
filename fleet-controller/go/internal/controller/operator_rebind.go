@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 // A parked computer may outlive its allocation. Only the operator move
@@ -18,7 +19,7 @@ func operatorRebindMove(ctx context.Context, tx *platformstate.Store, root platf
 		root.DesiredStatus != "running" || u.Home.HomeArchive != nil || len(u.Home.HomeErasure) != 0 ||
 		u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" ||
 		u.Fences.Migration != nil || u.Fences.ComputerRecovery != nil || u.Fences.RestoreFence != nil || u.Fences.RuntimeResetPending() ||
-		len(u.ActivationLease) != 0 && (u.ActivationLease["status"] != "parked" || u.ActivationLease["pendingDemand"] != nil) {
+		!migration.ActivationLeaseSettled(u.ActivationLease) {
 		return "", 0, errComputerChanged
 	}
 	id, source := root.GatewayID, u.Gateway.GatewayID
