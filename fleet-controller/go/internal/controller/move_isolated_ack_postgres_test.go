@@ -510,6 +510,28 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 		}
 	})
 
+	t.Run("recover Shared after an interrupted drain if the destination fell asleep", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 77, "cluster")
+		target := isolatedPod("dst", "10.0.0.2")
+		a.stopAt = "final-sync-state"
+		if err := a.move("fleet", target).Run(ctx, a.load()); !errors.Is(err, errStopMove) {
+			t.Fatalf("expected interruption before final transfer, got %v", err)
+		}
+		if _, serving := a.served(); serving {
+			t.Fatal("expected Shared to be quiescing")
+		}
+		_, err := db.SleepState.EnsureAwake(ctx, a.to, "gke-pod-snapshot", "", 1)
+		a.check(err)
+		epoch, err := db.SleepState.BeginSleepPrep(ctx, a.to, "fleet", 10, 100)
+		a.check(err)
+		a.check(db.SleepState.CommitSleeping(ctx, a.to, epoch, "snap", "hash", 1, nil, nil, 20))
+		err = a.move("new-controller", target).Run(ctx, a.load())
+		owner, serving := a.served()
+		if err != nil || !serving || owner != a.from || a.sends["resume@10.0.0.1"] != 1 || a.sends["finish-rsync-import-final"] != 0 {
+			t.Fatal("stranded Shared after target sleep", owner, err, a.sends)
+		}
+	})
+
 	t.Run("a failed tick after the acknowledgment commits on the next controller without a second transfer", func(t *testing.T) {
 		a := newIsolatedActivation(t, db, 1, "cluster")
 		d := &deploymentReconciler{store: db, now: a.now}

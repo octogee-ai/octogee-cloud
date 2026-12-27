@@ -94,7 +94,8 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
 	}
 	// Check before starting the copy and on both sides of the pre-drain
 	// while Shared is still serving. A failed restore must not silence it.
-	if m.phase == "" || m.phase == drainStep {
+	beforeDrain := m.phase == "" || m.phase == drainStep && s.User.Fences.Migration["phase"] == "waiting"
+	if beforeDrain && s.Assignment.State == "serving" && s.Operation.CutoverCommittedAt == nil {
 		if _, err := checkReplayBoundary(ctx, tx, m.Request); err != nil {
 			return err
 		}
@@ -196,6 +197,17 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			return err
 		}
 		in, op, a := m.Request, m.Operation, m.Assignment
+		// A competing worker may already have started writing the destination.
+		// Once a final import exists only its normal recovery path can proceed.
+		if m.phase == finalStep && next == revertStep && in.BuilderLease != "" {
+			task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
+			if err != nil {
+				return err
+			}
+			if task != nil {
+				return errors.New("final import already claimed")
+			}
+		}
 		now := m.Worker.Now().UnixMilli()
 		fields := map[string]any{"lastProgressAt": now}
 		if waitsToPause(op) {
@@ -590,6 +602,15 @@ func (m *moveSession) do(ctx context.Context) error {
 		next = finalStep
 	case finalStep:
 		if m.Operation.CutoverCommittedAt == nil {
+			// A restart after draining Shared can find the destination asleep.
+			// Restore the source before starting a final import in that case.
+			if in.BuilderLease != "" && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil {
+				if _, err = checkReplayBoundary(ctx, m.Worker.DB, in); errors.Is(err, ErrWakePending) {
+					return m.advance(ctx, revertStep, nil)
+				} else if err != nil {
+					return err
+				}
+			}
 			if err = m.transfer(ctx, "final"); err != nil {
 				return err
 			}
