@@ -113,15 +113,19 @@ type VmAgentDeps struct {
 	restoreBackoffMu sync.Mutex
 	restoreBackoff   *restoreBackoffState
 
-	tokenCache        BrokerTokenCache
-	scratchCache      ScratchPermissionCache
-	hostDirCache      hostDirPermissionCache
-	tokenWriteMu      sync.Mutex
-	activeTokenBundle *GatewayVmRuntimeBundle
-	tokenBundleEpoch  uint64
+	tokenCache             BrokerTokenCache
+	scratchCache           ScratchPermissionCache
+	hostDirCache           hostDirPermissionCache
+	tokenWriteMu           sync.Mutex
+	activeTokenBundle      *GatewayVmRuntimeBundle
+	tokenBundleEpoch       uint64
+	pendingTokenContainers map[string]int
 
 	identityMu     sync.Mutex
 	cachedIdentity *InstanceIdentity
+
+	sudoMu         sync.Mutex
+	sudoGeneration uint64
 
 	vncAuthMu         sync.Mutex
 	vncAuthConfigured bool
@@ -383,9 +387,6 @@ func volumeOwnerIDs(bundle *GatewayVmRuntimeBundle, volumeName string) (uid, gid
 		}
 		return gwUID, SharedVolumeGID, 0o770, 0o640
 	case usedByGateway && usedByEdge && usedByDesktop:
-		if x11 {
-			return DesktopUID, EdgeGID, 0o770, 0o640
-		}
 		return gwUID, SharedThreeWayVolumeGID, 0o770, 0o640
 	default:
 		return gwUID, gwGID, 0o700, 0o600
@@ -478,6 +479,15 @@ func sudoRequiresPreReplacementRevoke(deps *VmAgentDeps, bundle *GatewayVmRuntim
 	if deps == nil || deps.Fs == nil || (deps.SudoModeFile == "" && deps.BuilderIdentityFile == "") {
 		return false, nil
 	}
+	deps.sudoMu.Lock()
+	defer deps.sudoMu.Unlock()
+	return sudoRequiresPreReplacementRevokeLocked(deps, bundle)
+}
+
+func sudoRequiresPreReplacementRevokeLocked(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) (bool, error) {
+	if deps == nil || deps.Fs == nil || (deps.SudoModeFile == "" && deps.BuilderIdentityFile == "") {
+		return false, nil
+	}
 	if bundle == nil || !bundle.AllowPasswordlessSudo {
 		return true, nil
 	}
@@ -521,10 +531,49 @@ func sudoRequiresPreReplacementRevoke(deps *VmAgentDeps, bundle *GatewayVmRuntim
 	return false, nil
 }
 
+func prepareSudoPrivilegePreReplacement(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) (uint64, error) {
+	if deps == nil || deps.Fs == nil {
+		return 0, nil
+	}
+	deps.sudoMu.Lock()
+	defer deps.sudoMu.Unlock()
+	deps.sudoGeneration++
+	gen := deps.sudoGeneration
+	revokePre, err := sudoRequiresPreReplacementRevokeLocked(deps, bundle)
+	if err != nil {
+		return gen, err
+	}
+	if revokePre {
+		if err := writeSudoPrivilegeModeLocked(deps, bundle, false); err != nil {
+			return gen, err
+		}
+	}
+	return gen, nil
+}
+
+func ensureSudoPrivilegeModeIfCurrent(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, allow bool, expectedGen uint64) error {
+	if deps == nil || deps.Fs == nil {
+		return nil
+	}
+	deps.sudoMu.Lock()
+	defer deps.sudoMu.Unlock()
+	if deps.sudoGeneration != expectedGen {
+		return nil
+	}
+	return writeSudoPrivilegeModeLocked(deps, bundle, allow)
+}
+
 func ensureSudoPrivilegeModeWithAllow(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, allow bool) error {
 	if deps == nil || deps.Fs == nil {
 		return nil
 	}
+	deps.sudoMu.Lock()
+	defer deps.sudoMu.Unlock()
+	deps.sudoGeneration++
+	return writeSudoPrivilegeModeLocked(deps, bundle, allow)
+}
+
+func writeSudoPrivilegeModeLocked(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, allow bool) error {
 	modeFile := strings.TrimSpace(deps.SudoModeFile)
 	if modeFile == "" {
 		modeFile = defaultSudoModeFile
@@ -683,6 +732,63 @@ func (d *VmAgentDeps) setActiveTokenBundle(bundle *GatewayVmRuntimeBundle) {
 	d.tokenWriteMu.Unlock()
 }
 
+func (d *VmAgentDeps) beginPendingTokenContainersLocked(names []string) {
+	if d == nil || len(names) == 0 {
+		return
+	}
+	if d.pendingTokenContainers == nil {
+		d.pendingTokenContainers = make(map[string]int, len(names))
+	}
+	for _, name := range names {
+		if name != "" {
+			d.pendingTokenContainers[name]++
+		}
+	}
+}
+
+func (d *VmAgentDeps) endPendingTokenContainersLocked(names []string) {
+	if d == nil || len(names) == 0 {
+		return
+	}
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		if d.pendingTokenContainers[name] <= 1 {
+			delete(d.pendingTokenContainers, name)
+		} else {
+			d.pendingTokenContainers[name]--
+		}
+	}
+}
+
+func (d *VmAgentDeps) endPendingTokenContainers(names []string) {
+	if d == nil || len(names) == 0 {
+		return
+	}
+	d.tokenWriteMu.Lock()
+	d.endPendingTokenContainersLocked(names)
+	d.tokenWriteMu.Unlock()
+}
+
+func (d *VmAgentDeps) effectivePendingTokenContainersLocked(extra map[string]bool) map[string]bool {
+	if d == nil || len(d.pendingTokenContainers) == 0 {
+		return extra
+	}
+	merged := make(map[string]bool, len(d.pendingTokenContainers)+len(extra))
+	for name, count := range d.pendingTokenContainers {
+		if count > 0 {
+			merged[name] = true
+		}
+	}
+	for name, ok := range extra {
+		if ok {
+			merged[name] = true
+		}
+	}
+	return merged
+}
+
 func expectedContainerUID(bundle *GatewayVmRuntimeBundle, containerName string) int {
 	x11 := bundle != nil && bundle.Desktop != nil && *bundle.Desktop == "x11"
 	switch containerName {
@@ -817,7 +923,34 @@ func reconcileTokenOwnership(ctx context.Context, deps *VmAgentDeps, bundle *Gat
 	}
 	deps.tokenWriteMu.Lock()
 	defer deps.tokenWriteMu.Unlock()
+	return reconcileTokenOwnershipLocked(ctx, deps, bundle, starting)
+}
+
+func reconcileAndHoldTokenOwnership(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, startingContainers ...string) (func(), error) {
+	if deps == nil || deps.Fs == nil || bundle == nil {
+		return func() {}, nil
+	}
+	held := append([]string(nil), startingContainers...)
+	deps.tokenWriteMu.Lock()
+	deps.beginPendingTokenContainersLocked(held)
+	err := reconcileTokenOwnershipLocked(ctx, deps, bundle, nil)
+	if err != nil {
+		deps.endPendingTokenContainersLocked(held)
+		deps.tokenWriteMu.Unlock()
+		return nil, err
+	}
+	deps.tokenWriteMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			deps.endPendingTokenContainers(held)
+		})
+	}, nil
+}
+
+func reconcileTokenOwnershipLocked(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, extraStarting map[string]bool) error {
 	deps.setActiveTokenBundleLocked(bundle)
+	starting := deps.effectivePendingTokenContainersLocked(extraStarting)
 	for _, volume := range bundle.Volumes {
 		if volume.Kind != "identityToken" && volume.Kind != "kubernetesApi" {
 			continue
@@ -948,8 +1081,9 @@ func writeTokens(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntim
 		if err := deps.Fs.Chmod(tokensRoot, 0o711); err != nil {
 			return false, errors.Join(append(fetchErrs, err)...)
 		}
+		pending := deps.effectivePendingTokenContainersLocked(nil)
 		for _, item := range fetched {
-			uid, gid, dirMode, fileMode, err := tokenVolumeOwnerIDs(ctx, deps, bundle, item.volume.Name)
+			uid, gid, dirMode, fileMode, err := tokenVolumeOwnerIDsWithPending(ctx, deps, bundle, item.volume.Name, pending)
 			if err != nil {
 				writeErrs = append(writeErrs, err)
 				continue
@@ -1052,11 +1186,27 @@ func (q *volumeQuiescer) stopConsumers(ctx context.Context, volumeNames []string
 	return q.stopContainers(ctx, names)
 }
 
+func (q *volumeQuiescer) restartContainers(ctx context.Context, containers []DockerContainerSpec) error {
+	if q == nil || len(containers) == 0 {
+		return nil
+	}
+	names := make([]string, len(containers))
+	for i, svc := range containers {
+		names[i] = svc.Name
+	}
+	releasePending, err := reconcileAndHoldTokenOwnership(ctx, q.deps, q.bundle, names...)
+	if err != nil {
+		return err
+	}
+	defer releasePending()
+	return replaceContainersConcurrently(ctx, q.deps, q.bundle.Version, "restarting", containers)
+}
+
 func (q *volumeQuiescer) restartStopped(ctx context.Context) error {
 	if q == nil || len(q.stoppedList) == 0 {
 		return nil
 	}
-	return replaceContainersConcurrently(ctx, q.deps, q.bundle.Version, "restarting", q.stoppedList)
+	return q.restartContainers(ctx, q.stoppedList)
 }
 
 type volumePrepError struct {
@@ -1103,7 +1253,7 @@ func (q *volumeQuiescer) restartReadyStopped(ctx context.Context, failedVolumes 
 	if len(ready) == 0 {
 		return nil
 	}
-	return replaceContainersConcurrently(ctx, q.deps, q.bundle.Version, "restarting", ready)
+	return q.restartContainers(ctx, ready)
 }
 
 type hostDirPermissionCache struct {
@@ -1432,14 +1582,16 @@ func hostDirTreeCompliantOS(rootPath string, uid, gid int, dirMode os.FileMode) 
 			if uint64(st.Dev) != rootDev {
 				continue
 			}
-			if int(st.Uid) != uid || int(st.Gid) != gid {
-				return false, nil
-			}
 			if groupShared {
-				cur := uint32(st.Mode) & 0o7777
-				if hostDirExpectedSharedMode(info.IsDir(), cur) != cur {
+				if int(st.Gid) != gid {
 					return false, nil
 				}
+				cur := uint32(st.Mode) & 0o7777
+				if cur&0o007 != 0 || hostDirExpectedSharedMode(info.IsDir(), cur) != cur {
+					return false, nil
+				}
+			} else if int(st.Uid) != uid || int(st.Gid) != gid {
+				return false, nil
 			}
 			if info.IsDir() {
 				childRoot, err := dirRoot.OpenRoot(name)
@@ -1483,17 +1635,17 @@ func hostDirTreeCompliantAgentFs(afs AgentFs, rootDir string, uid, gid int, dirM
 			return false
 		}
 		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || int(st.Uid) != uid || int(st.Gid) != gid {
+		if !ok || int(st.Gid) != gid {
 			return false
 		}
 		cur := uint32(st.Mode) & 0o7777
 		if isRoot {
-			return cur == wantRootPosix
+			return int(st.Uid) == uid && cur == wantRootPosix
 		}
 		if groupShared {
-			return hostDirExpectedSharedMode(info.IsDir(), cur) == cur
+			return cur&0o007 == 0 && hostDirExpectedSharedMode(info.IsDir(), cur) == cur
 		}
-		return true
+		return int(st.Uid) == uid
 	}
 	rootInfo, err := afs.Lstat(rootDir)
 	if err != nil {
@@ -1535,6 +1687,16 @@ func hostDirTreeCompliantAgentFs(afs AgentFs, rootDir string, uid, gid int, dirM
 	return walk(rootDir)
 }
 
+func hostDirCacheShape(uid, gid int, wantPosix uint32, info fs.FileInfo) string {
+	base := fmt.Sprintf("%d:%d:%04o", uid, gid, wantPosix)
+	if info != nil {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && (st.Dev != 0 || st.Ino != 0) {
+			return fmt.Sprintf("%s@%d:%d", base, uint64(st.Dev), uint64(st.Ino))
+		}
+	}
+	return base
+}
+
 func ensureHostDir(afs AgentFs, dir string, uid, gid int, dirMode os.FileMode, forceShared bool, beforeMigrate func() error) error {
 	return ensureHostDirWithCache(afs, nil, "", dir, uid, gid, dirMode, forceShared, beforeMigrate)
 }
@@ -1548,7 +1710,6 @@ func ensureHostDirWithCache(afs AgentFs, cache *hostDirPermissionCache, stateRoo
 	}
 	groupShared := dirMode&0o070 == 0o070
 	wantPosix := sharedDirRootMode(dirMode)
-	shape := fmt.Sprintf("%d:%d:%04o", uid, gid, wantPosix)
 	if isOSAgentFs(afs) {
 		info, err := afs.Lstat(dir)
 		if err != nil {
@@ -1557,6 +1718,7 @@ func ensureHostDirWithCache(afs AgentFs, cache *hostDirPermissionCache, stateRoo
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return fmt.Errorf("volume path %s is not a directory", dir)
 		}
+		shape := hostDirCacheShape(uid, gid, wantPosix, info)
 		st, ok := info.Sys().(*syscall.Stat_t)
 		metaMismatch := !ok || int(st.Uid) != uid || int(st.Gid) != gid || (uint32(st.Mode)&0o7777) != wantPosix
 		if metaMismatch || !cache.Has(dir, shape) || (groupShared && forceShared) {
@@ -1575,6 +1737,9 @@ func ensureHostDirWithCache(afs AgentFs, cache *hostDirPermissionCache, stateRoo
 			if err := MigrateScratchDir(dir, uid, gid, dirMode); err != nil {
 				return err
 			}
+			if postInfo, statErr := afs.Lstat(dir); statErr == nil {
+				shape = hostDirCacheShape(uid, gid, wantPosix, postInfo)
+			}
 			cache.Record(dir, shape)
 		}
 		return nil
@@ -1586,6 +1751,7 @@ func ensureHostDirWithCache(afs AgentFs, cache *hostDirPermissionCache, stateRoo
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return fmt.Errorf("volume path %s is not a directory", dir)
 	}
+	shape := hostDirCacheShape(uid, gid, wantPosix, info)
 	metaMismatch := false
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		metaMismatch = int(st.Uid) != uid || int(st.Gid) != gid || (uint32(st.Mode)&0o7777) != wantPosix
@@ -1605,6 +1771,9 @@ func ensureHostDirWithCache(afs AgentFs, cache *hostDirPermissionCache, stateRoo
 		}
 		if err := migrateAgentFsDir(afs, dir, uid, gid, dirMode); err != nil {
 			return err
+		}
+		if postInfo, statErr := afs.Lstat(dir); statErr == nil {
+			shape = hostDirCacheShape(uid, gid, wantPosix, postInfo)
 		}
 		cache.Record(dir, shape)
 	}
@@ -2322,6 +2491,36 @@ func ApplyBundle(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntim
 	return applyBundle(ctx, deps, bundle, plan, nil, nil)
 }
 
+func initVolumesReady(bundle *GatewayVmRuntimeBundle, failedVolumes map[string]bool) bool {
+	if bundle == nil || bundle.Init == nil {
+		return true
+	}
+	for _, m := range bundle.Init.Mounts {
+		if failedVolumes[m.Volume] {
+			return false
+		}
+	}
+	return true
+}
+
+func runPlanInit(ctx context.Context, deps *VmAgentDeps, initSpec *DockerContainerSpec) error {
+	if initSpec == nil {
+		return nil
+	}
+	deps.Log("[vm-agent] running init " + initSpec.Name)
+	if err := replaceContainer(ctx, deps.Engine, *initSpec); err != nil {
+		return err
+	}
+	code, err := WaitContainer(ctx, deps.Engine, initSpec.Name)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("init container %s exited %d", initSpec.Name, code)
+	}
+	return RemoveContainer(ctx, deps.Engine, initSpec.Name)
+}
+
 func applyBundle(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, plan BundlePlan, preflight, prepareVolumes func() error) error {
 	if err := ensureImages(ctx, deps, ImagesToPull(bundle)); err != nil {
 		return err
@@ -2343,35 +2542,50 @@ func applyBundle(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntim
 		return err
 	}
 	if prepareVolumes != nil {
-		if err := prepareVolumes(); err != nil {
-			return err
+		if prepErr := prepareVolumes(); prepErr != nil {
+			var partial *volumePrepError
+			if errors.As(prepErr, &partial) && initVolumesReady(bundle, partial.failedVolumes) {
+				ready := filterReadyServices(bundle, plan.Services, partial.failedVolumes, partial.failedDocuments)
+				if len(ready) > 0 {
+					readyNames := make([]string, len(ready))
+					for i, svc := range ready {
+						readyNames[i] = svc.Name
+					}
+					releasePending, tokErr := reconcileAndHoldTokenOwnership(ctx, deps, bundle, readyNames...)
+					if tokErr != nil {
+						return errors.Join(prepErr, tokErr)
+					}
+					defer releasePending()
+					if !partial.failedVolumes[HomeVolumeName] {
+						if claimErr := WriteBundleUserClaim(deps, bundle); claimErr != nil {
+							return errors.Join(prepErr, claimErr)
+						}
+					}
+					if initErr := runPlanInit(ctx, deps, plan.Init); initErr != nil {
+						return errors.Join(prepErr, initErr)
+					}
+					if startErr := replaceContainersConcurrently(ctx, deps, bundle.Version, "starting", ready); startErr != nil {
+						return errors.Join(prepErr, startErr)
+					}
+				}
+			}
+			return prepErr
 		}
 		starting := make([]string, len(plan.Services))
 		for i, svc := range plan.Services {
 			starting[i] = svc.Name
 		}
-		if err := reconcileTokenOwnership(ctx, deps, bundle, starting...); err != nil {
+		releasePending, err := reconcileAndHoldTokenOwnership(ctx, deps, bundle, starting...)
+		if err != nil {
 			return err
 		}
+		defer releasePending()
 	}
 	if err := WriteBundleUserClaim(deps, bundle); err != nil {
 		return err
 	}
-	if plan.Init != nil {
-		deps.Log("[vm-agent] running init " + plan.Init.Name)
-		if err := replaceContainer(ctx, deps.Engine, *plan.Init); err != nil {
-			return err
-		}
-		code, err := WaitContainer(ctx, deps.Engine, plan.Init.Name)
-		if err != nil {
-			return err
-		}
-		if code != 0 {
-			return fmt.Errorf("init container %s exited %d", plan.Init.Name, code)
-		}
-		if err := RemoveContainer(ctx, deps.Engine, plan.Init.Name); err != nil {
-			return err
-		}
+	if err := runPlanInit(ctx, deps, plan.Init); err != nil {
+		return err
 	}
 	return replaceContainersConcurrently(ctx, deps, bundle.Version, "starting", plan.Services)
 }
@@ -2442,11 +2656,44 @@ func applyServices(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 	}
 	if prepareVolumes != nil {
 		starting := make([]string, len(services))
+		removed := make([]DockerContainerSpec, 0, len(services))
 		for i, svc := range services {
 			starting[i] = svc.Name
-			if err := RemoveContainer(ctx, deps.Engine, svc.Name); err != nil {
-				return err
+			if rmErr := RemoveContainer(ctx, deps.Engine, svc.Name); rmErr != nil {
+				if len(removed) > 0 {
+					var (
+						ready   []DockerContainerSpec
+						prepErr = prepareVolumes()
+					)
+					if prepErr == nil {
+						ready = removed
+					} else {
+						var partial *volumePrepError
+						if errors.As(prepErr, &partial) {
+							ready = filterReadyServices(bundle, removed, partial.failedVolumes, partial.failedDocuments)
+						} else {
+							return errors.Join(rmErr, prepErr)
+						}
+					}
+					if len(ready) > 0 {
+						readyNames := make([]string, len(ready))
+						for j, rsvc := range ready {
+							readyNames[j] = rsvc.Name
+						}
+						releasePending, tokErr := reconcileAndHoldTokenOwnership(ctx, deps, bundle, readyNames...)
+						if tokErr != nil {
+							return errors.Join(rmErr, prepErr, tokErr)
+						}
+						defer releasePending()
+						if startErr := replaceContainersConcurrently(ctx, deps, bundle.Version, "replacing", ready); startErr != nil {
+							return errors.Join(rmErr, prepErr, startErr)
+						}
+					}
+					return errors.Join(rmErr, prepErr)
+				}
+				return rmErr
 			}
+			removed = append(removed, svc)
 		}
 		if prepErr := prepareVolumes(); prepErr != nil {
 			var partial *volumePrepError
@@ -2457,9 +2704,11 @@ func applyServices(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 					for i, svc := range ready {
 						readyNames[i] = svc.Name
 					}
-					if tokErr := reconcileTokenOwnership(ctx, deps, bundle, readyNames...); tokErr != nil {
+					releasePending, tokErr := reconcileAndHoldTokenOwnership(ctx, deps, bundle, readyNames...)
+					if tokErr != nil {
 						return errors.Join(prepErr, tokErr)
 					}
+					defer releasePending()
 					if startErr := replaceContainersConcurrently(ctx, deps, bundle.Version, "replacing", ready); startErr != nil {
 						return errors.Join(prepErr, startErr)
 					}
@@ -2467,9 +2716,11 @@ func applyServices(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 			}
 			return prepErr
 		}
-		if err := reconcileTokenOwnership(ctx, deps, bundle, starting...); err != nil {
+		releasePending, err := reconcileAndHoldTokenOwnership(ctx, deps, bundle, starting...)
+		if err != nil {
 			return err
 		}
+		defer releasePending()
 	}
 	return replaceContainersConcurrently(ctx, deps, bundle.Version, "replacing", services)
 }
@@ -3121,16 +3372,13 @@ func ConvergeOnce(
 		observeCheckpointCursor(fetched.CheckpointCursor)
 	}
 	logBundleDiagnostics(deps, bundle, signal)
+	var sudoDecisionGen uint64
 	if deps.SudoModeFile != "" || deps.BuilderIdentityFile != "" {
-		revokePre, err := sudoRequiresPreReplacementRevoke(deps, bundle)
+		gen, err := prepareSudoPrivilegePreReplacement(deps, bundle)
 		if err != nil {
 			return state, err
 		}
-		if revokePre {
-			if err := ensureSudoPrivilegeModeWithAllow(deps, bundle, false); err != nil {
-				return state, err
-			}
-		}
+		sudoDecisionGen = gen
 	}
 	if (bundle.OpenShell != nil || bundle.OpenShellWithdrawal) && state.AppliedVersion != nil && *state.AppliedVersion == bundle.Version {
 		state.AppliedVersion = nil
@@ -3223,7 +3471,7 @@ func ConvergeOnce(
 		}
 	}
 	if bundle.AllowPasswordlessSudo && (deps.SudoModeFile != "" || deps.BuilderIdentityFile != "") {
-		if err := EnsureSudoPrivilegeMode(deps, bundle); err != nil {
+		if err := ensureSudoPrivilegeModeIfCurrent(deps, bundle, true, sudoDecisionGen); err != nil {
 			return state, err
 		}
 	}
