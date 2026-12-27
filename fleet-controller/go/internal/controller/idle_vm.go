@@ -280,7 +280,7 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		return true, errIdleVMChanged
 	}
 	// Schedule resolution and the claim transaction may have consumed
-	// part of the safety margin since enrollment.
+	// part of the time reserved for wake-up since enrollment.
 	now = d.now().UnixMilli()
 	epoch := number(s["epoch"])
 	next := number(s["nextWakeAt"])

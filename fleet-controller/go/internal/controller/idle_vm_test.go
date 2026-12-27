@@ -14,7 +14,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"activity", "unstarted", "pending", "return", "instance", "generation", "assignment", "rollout", "pause", "stale", "margin", "near-checkpoint", "scheduled", "cancel", "missing-activity"} {
+	for _, scenario := range []string{"activity", "unstarted", "pending", "return", "instance", "generation", "assignment", "rollout", "pause", "stale", "imminent-schedule", "near-checkpoint", "scheduled", "cancel", "missing-activity"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			check := func(e error) {
@@ -62,9 +62,9 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				}
 				return
 			}
-			if scenario == "unstarted" || scenario == "stale" || scenario == "margin" {
+			if scenario == "unstarted" || scenario == "stale" || scenario == "imminent-schedule" {
 				old.VMHome["idleSleep"] = map[string]any{"epoch": *now, "uid": uid, "slug": value(root.BuilderSlug), "leaseId": root.Allocation.LeaseID, "generation": root.Allocation.Generation, "instanceId": guest.state.ID, "assignmentEpoch": 1, "assignedAt": 1, "stage": "requested"}
-				if scenario == "margin" {
+				if scenario == "imminent-schedule" {
 					nestedMap(old.VMHome, "idleSleep")["nextWakeAt"] = *now + 100000
 					patch(old.VMHome)
 					*now += 80000
