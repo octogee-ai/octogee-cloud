@@ -311,7 +311,7 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 		t.Run("interleavings", func(t *testing.T) { verifyIdleVMInterleavings(t, &d, guest, root, &virtualNow) })
 		root, err = db.Gateways.GetRoot(ctx, id)
 		check(err)
-		observe() // Enroll the current VM for idle activity tracking.
+		ageIdleVM(t, db, observe()) // Enroll the current VM for idle activity tracking.
 		virtualNow += 1_000_000
 		hook.busy = true
 		if busy := observe(); busy.ParkUnsettled() || len(guest.events) != 0 {
@@ -373,6 +373,7 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 			t.Fatal("stale observation repeated completed replay")
 		}
 		guest.events = nil
+		ageIdleVM(t, db, ready)
 		virtualNow += 1_000_000
 		if observe().VMHome["checkpointRequestedAt"] == nil {
 			t.Fatal("missing repeat sleep checkpoint")

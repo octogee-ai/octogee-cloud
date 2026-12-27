@@ -278,6 +278,7 @@ func TestCleanupSleepSnapshotUsesGatewayNamespace(t *testing.T) {
 }
 
 type idleVMHook struct {
+	onReplay                    func()
 	unsupported, unavailable    bool
 	recoveryFloor               int64
 	t                           *testing.T
@@ -305,6 +306,9 @@ func (h *idleVMHook) PrepareSleep(_ context.Context, t sleepdriver.GatewaySleepT
 }
 func (h *idleVMHook) PostWake(_ context.Context, origin string, t sleepdriver.GatewaySleepTarget, r sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
 	h.replays++
+	if h.onReplay != nil {
+		h.onReplay()
+	}
 	if h.unavailable {
 		return sleepdriver.PostWakeResponse{}, errors.New("wake unavailable")
 	}

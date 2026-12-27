@@ -1,10 +1,31 @@
 package controller
 
 import (
+	"errors"
+	"maps"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
+
+// Advance the fixture's inactivity window without advancing PostgreSQL time.
+func ageIdleVM(t *testing.T, db *platformstate.Store, rt *platformstate.FleetRegistryRecord) *platformstate.FleetRegistryRecord {
+	t.Helper()
+	at, err := db.FleetRegistry.ServerNowMillis(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.VMHome["idleActivityAt"] = at - 1_000_000
+	if err := db.FleetRegistry.Patch(t.Context(), rt.GatewayID, map[string]any{"vmHome": rt.VMHome}, nil); err != nil {
+		t.Fatal(err)
+	}
+	rt, err = db.FleetRegistry.Get(t.Context(), rt.GatewayID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rt
+}
 
 func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *warmVM, root *platformstate.GatewayRoot, now *int64) {
 	id, uid := root.GatewayID, value(root.OwnerUID)
@@ -14,7 +35,15 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"activity", "unstarted", "pending", "return", "instance", "generation", "assignment", "rollout", "pause", "stale", "imminent-schedule", "near-checkpoint", "scheduled", "cancel", "missing-activity", "removed", "unsupported", "unavailable", "busy-on-claim", "busy-on-enroll", "late-wake", "move-wake", "held-wake", "hydrated-wake", "busy-on-prepare", "future-owner", "new-deadline", "new-job", "terminated", "bad-schedule", "lost-prepare", "wake-before-rpc", "clock-jump"} {
+	for _, scenario := range []string{
+		"activity", "unstarted", "pending", "return", "instance", "generation",
+		"assignment", "rollout", "pause", "stale", "imminent-schedule", "near-checkpoint",
+		"scheduled", "cancel", "missing-activity", "removed", "unsupported", "unavailable",
+		"busy-on-claim", "busy-on-enroll", "late-wake", "move-wake", "held-wake", "hydrated-wake",
+		"busy-on-prepare", "future-owner", "new-deadline", "new-job", "terminated", "bad-schedule",
+		"lost-prepare", "wake-before-rpc", "clock-jump", "zero-epoch", "wrong-slug", "reassign-before-rpc",
+		"owner-lock", "late-lease", "late-return", "db-activity", "paused-unassigned",
+	} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			check := func(e error) {
@@ -48,7 +77,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 			}
 			if scenario == "busy-on-enroll" || scenario == "busy-on-claim" {
 				if scenario == "busy-on-claim" {
-					observe()
+					ageIdleVM(t, db, observe())
 					*now += 1_000_000
 				}
 				defer pendingMove()()
@@ -60,8 +89,9 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 			}
 			stuckProcess := scenario == "held-wake" || scenario == "hydrated-wake"
 			hook.unsupported = scenario == "unsupported"
-			old := observe()
-			if scenario == "rollout" || scenario == "unavailable" || stuckProcess {
+			old := ageIdleVM(t, db, observe())
+			enrolled := number(old.VMHome["idleActivityAt"])
+			if scenario == "rollout" || scenario == "unavailable" || stuckProcess || scenario == "paused-unassigned" {
 				// Use the fixture's previous release for the running guest,
 				// then select its staged successor while suspended.
 				rel, e := db.Gateways.GetRelease(ctx, id, 2)
@@ -161,6 +191,15 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				check(er)
 				if !live().ParkUnsettled() || (beforeRev == afterRev && *current.LiveRelease == 1) {
 					t.Fatal("unavailable supervisor blocked repair rollout", e)
+				}
+				return
+			}
+			if scenario == "db-activity" {
+				posted, e := db.FleetRegistry.ServerNowMillis(ctx)
+				check(e)
+				check(db.SleepState.RequestMattermostWake(ctx, id, posted))
+				if observe().ParkUnsettled() || hook.prepared != 0 {
+					t.Fatal("fast controller slept after fresh database activity")
 				}
 				return
 			}
@@ -315,7 +354,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 					t.Fatal("waiting migration prevented wake cancellation")
 				}
 				return
-			case "late-wake":
+			case "late-wake", "late-lease", "late-return":
 				at := cp.VMHome["parkRequestedAt"]
 				cp.VMHome["checkpointAcknowledgedAt"] = at
 				cp.VMHome["lastCheckpoint"] = map[string]any{"completedAt": at, "instanceId": guest.state.ID}
@@ -323,8 +362,28 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				stale := live()
 				current, e := db.Gateways.GetRoot(ctx, id)
 				check(e)
-				check(db.SleepState.RequestMattermostWake(ctx, id, *now))
-				_ = d.observeVM(ctx, *current, stale)
+				if scenario == "late-wake" {
+					check(db.SleepState.RequestMattermostWake(ctx, id, *now))
+					_ = d.observeVM(ctx, *current, stale)
+				} else {
+					owner, e := db.Users.Get(ctx, uid)
+					check(e)
+					lease := maps.Clone(owner.ActivationLease)
+					key := "lastActiveAt"
+					if scenario == "late-return" {
+						key = "returnRequestedAt"
+					}
+					lease[key] = *now
+					check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{}))
+					defer func() {
+						check(db.Users.SetActivationLease(ctx, uid, owner.ActivationLease, platformstate.ActivationLeaseFence{}))
+					}()
+					_ = d.parkAssignedVM(ctx, *current, stale, &guest.state)
+					if len(guest.events) > 0 {
+						t.Fatal("suspended despite renewed lease demand", key)
+					}
+					observe()
+				}
 				if guest.state.Status != "RUNNING" || len(guest.events) > 0 {
 					t.Fatal("suspended after a post committed before park validation")
 				}
@@ -342,7 +401,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				var posted int64
 				check(db.Pool().QueryRow(ctx, "SELECT floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint").Scan(&posted))
 				check(db.SleepState.RequestMattermostWake(ctx, id, posted-10000))
-				if home := live().VMHome; nestedMap(home, "idleSleep")["wakeRequestedAt"] != nil || number(home["idleActivityAt"]) != start {
+				if home := live().VMHome; nestedMap(home, "idleSleep")["wakeRequestedAt"] != nil || number(home["idleActivityAt"]) != enrolled {
 					t.Fatal("delayed pre-sleep post woke the guest")
 				}
 				check(db.SleepState.RequestMattermostWake(ctx, id, posted))
@@ -365,7 +424,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				patch(cp.VMHome)
 				observe()
 				observe()
-				if rt := observe(); rt.ParkUnsettled() || number(rt.VMHome["idleActivityAt"]) != start {
+				if rt := observe(); rt.ParkUnsettled() || number(rt.VMHome["idleActivityAt"]) != enrolled {
 					t.Fatal("return retry lost its hold or reset user activity")
 				}
 				*now += 1_000_000
@@ -388,8 +447,75 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 					t.Fatal("unconfirmed guest published after allocation removal")
 				}
 				return
-			case "instance", "generation", "assignment":
+			case "reassign-before-rpc", "owner-lock":
+				check(db.SleepState.RequestMattermostWake(ctx, id, *now))
+				observe()
+				schema := db.Schema()
+				if scenario == "owner-lock" {
+					hook.onReplay = func() {
+						for _, table := range []string{"users", "gateway_assignments"} {
+							_, e := db.Pool().Exec(ctx, "SELECT 1 FROM "+schema+"."+table+" WHERE uid=$1 FOR NO KEY UPDATE NOWAIT", uid)
+							var pgErr *pgconn.PgError
+							if !errors.As(e, &pgErr) || pgErr.Code != "55P03" {
+								t.Errorf("owner writable during replay: %s %v", table, e)
+							}
+						}
+					}
+					if observe().ParkUnsettled() || hook.replays != 1 {
+						t.Fatal("owner lock prevented recovery")
+					}
+					return
+				}
+				_, e := db.Pool().Exec(ctx, `CREATE FUNCTION `+schema+`.change_owner() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					UPDATE `+schema+`.gateway_assignments SET epoch=epoch+1 WHERE gateway_id=NEW.gateway_id;
+					RETURN NEW;
+				END $$;
+				CREATE TRIGGER change_owner AFTER UPDATE ON `+schema+`.fleet_registry FOR EACH ROW
+				WHEN (OLD.vm_home#>>'{idleSleep,wokeAt}' IS NULL AND NEW.vm_home#>>'{idleSleep,wokeAt}' IS NOT NULL)
+				EXECUTE FUNCTION `+schema+`.change_owner()`)
+				check(e)
+				defer func() {
+					_, e := db.Pool().Exec(ctx, "DROP TRIGGER change_owner ON "+schema+".fleet_registry; DROP FUNCTION "+schema+".change_owner()")
+					check(e)
+				}()
+				current, e := db.Gateways.GetRoot(ctx, id)
+				check(e)
+				if d.observeVM(ctx, *current, live()) == nil || hook.replays != 0 || !live().ParkUnsettled() {
+					t.Fatal("old assignment replayed after wake commit")
+				}
+				return
+			case "wrong-slug", "paused-unassigned":
+				a, e := db.Gateways.GetAssignment(ctx, id, uid)
+				check(e)
+				if scenario == "wrong-slug" {
+					defer func() { check(db.Gateways.PutAssignment(ctx, *a)) }()
+					check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"slug": "different"}, nil))
+				} else {
+					check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "remove-owner"}, func(tx *platformstate.Store) error {
+						if e := tx.Gateways.DeleteAssignment(ctx, id, uid, nil); e != nil {
+							return e
+						}
+						return tx.Users.SetGatewayMirror(ctx, uid, nil, nil)
+					}))
+					defer func() {
+						check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "restore-owner"}, func(tx *platformstate.Store) error {
+							if e := tx.Gateways.PutAssignment(ctx, *a); e != nil {
+								return e
+							}
+							return tx.Users.SetGatewayMirror(ctx, uid, map[string]any{"gatewayId": id, "gatewayAssignedAt": a.CreatedAt}, nil)
+						}))
+					}()
+					check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused", "desiredRelease": 2}, nil))
+				}
+				if observe().ParkUnsettled() || hook.replays != 0 {
+					t.Fatal("unassigned guest kept prior sleep")
+				}
+				return
+			case "instance", "generation", "assignment", "zero-epoch":
 				switch scenario {
+				case "zero-epoch":
+					intent["epoch"] = 0
 				case "instance":
 					intent["instanceId"] = "111"
 				case "generation":
@@ -399,6 +525,8 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				}
 				patch(cp.VMHome)
 				check(db.FleetRegistry.RequestIdleVMWake(ctx, id, *now))
+				floor, e := db.FleetRegistry.ServerNowMillis(ctx)
+				check(e)
 				rt := observe()
 				if hook.replays != 0 || len(guest.events) > 0 {
 					t.Fatal("obsolete receipt caused replay")
@@ -414,8 +542,10 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				if !rt.ParkUnsettled() || routes[id] != "" {
 					t.Fatal("unrecovered VM published after assignment change")
 				}
-				hook.recoveryFloor = *now
-				if observe().ParkUnsettled() || hook.replays != 1 {
+				hook.recoveryFloor = floor
+				posted, e := db.FleetRegistry.ServerNowMillis(ctx)
+				check(e)
+				if observe().ParkUnsettled() || hook.sleptAt > posted || hook.replays != 1 {
 					t.Fatal("current owner failed to recover")
 				}
 				return

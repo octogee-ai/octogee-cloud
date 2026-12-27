@@ -52,7 +52,8 @@ func (d *deploymentReconciler) retireStaleIdleVM(ctx context.Context, root platf
 		allocation := current.Allocation
 		replaced := s["instanceId"] != live.VM["instanceId"] || s["uid"] != value(current.OwnerUID) || s["slug"] != value(current.BuilderSlug) ||
 			allocation == nil || s["leaseId"] != allocation.LeaseID || number(s["generation"]) != int64(allocation.Generation) ||
-			a == nil || number(s["assignmentEpoch"]) != int64(a.Epoch) || number(s["assignedAt"]) != a.CreatedAt
+			a == nil || a.Slug != value(current.BuilderSlug) || number(s["epoch"]) <= 0 || number(s["epoch"]) < a.CreatedAt ||
+			number(s["assignmentEpoch"]) != int64(a.Epoch) || number(s["assignedAt"]) != a.CreatedAt
 		if !replaced || s == nil {
 			return errIdleVMChanged
 		}
@@ -85,7 +86,7 @@ func (d *deploymentReconciler) retireStaleIdleVM(ctx context.Context, root platf
 			home["idleSleep"] = map[string]any{
 				"epoch": epoch, "uid": a.UID, "slug": a.Slug, "assignmentEpoch": a.Epoch, "assignedAt": a.CreatedAt,
 				"leaseId": allocation.LeaseID, "generation": allocation.Generation, "instanceId": live.VM["instanceId"],
-				"prepared": true, "wakeRequestedAt": now,
+				"prepared": true, "eventFromMs": platformstate.ServerNowMarker, "wakeRequestedAt": platformstate.ServerNowMarker,
 			}
 		}
 		at := number(home["parkRequestedAt"])
@@ -143,9 +144,16 @@ func (d *deploymentReconciler) withIdleVM(ctx context.Context, root platformstat
 			// before creating the receipt even if another writer also bumped
 			// the registry revision.
 			now := d.now().UnixMilli()
-			if number(rt.VMHome["idleActivityAt"]) > 0 && (now < number(live.VMHome["idleRetryAfter"]) ||
-				now-max(number(live.VMHome["idleActivityAt"]), number(owner.ActivationLease["lastActiveAt"]), number(owner.ActivationLease["activeAt"])) < d.idleVMDurationMs()) {
-				return errIdleVMActive
+			if number(rt.VMHome["idleActivityAt"]) > 0 {
+				at, err := tx.FleetRegistry.ServerNowMillis(ctx)
+				if err != nil {
+					return err
+				}
+				idle := d.idleVMDurationMs()
+				if now < number(live.VMHome["idleRetryAfter"]) || at-number(live.VMHome["idleActivityAt"]) < idle ||
+					now-max(number(owner.ActivationLease["lastActiveAt"]), number(owner.ActivationLease["activeAt"])) < idle {
+					return errIdleVMActive
+				}
 			}
 			if live.Revision != rt.Revision || owner.ActivationLease["returnRequestedAt"] != nil || owner.ActivationLease["returnOperationId"] != nil {
 				return errIdleVMChanged
@@ -259,8 +267,18 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		}
 		last := number(rt.VMHome["idleActivityAt"])
 		idle := d.idleVMDurationMs()
-		if now < number(rt.VMHome["idleRetryAfter"]) || last != 0 && now-max(last, number(rt.VM["startedAt"])) < idle {
+		if now < number(rt.VMHome["idleRetryAfter"]) || last != 0 && now-number(rt.VM["startedAt"]) < idle {
 			return false, nil
+		}
+		// Enrollment and Mattermost activity share the PostgreSQL clock.
+		if last != 0 {
+			at, err := d.store.FleetRegistry.ServerNowMillis(ctx)
+			if err != nil {
+				return true, err
+			}
+			if at-last < idle {
+				return false, nil
+			}
 		}
 		owner, err := d.store.Users.Get(ctx, value(root.OwnerUID))
 		if err != nil {
@@ -275,7 +293,7 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		if last == 0 {
 			err := d.withIdleVM(ctx, root, rt, func(h map[string]any, _ *platformstate.GatewayAssignment) {
 				delete(h, "idleDisconnected")
-				h["idleActivityAt"] = now
+				h["idleActivityAt"] = platformstate.ServerNowMarker
 			})
 			if errors.Is(err, errIdleVMDeferred) {
 				return false, nil
@@ -486,24 +504,60 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 			return err
 		}
 	}
-	seen := map[string]string{}
-	for channel, post := range nestedMap(s, "lastSeenPostByChannel") {
-		seen[channel], _ = post.(string)
-	}
-	sleptAt := number(s["eventFromMs"])
-	if sleptAt == 0 {
-		sleptAt = number(s["epoch"])
-	}
-	sleptAt = max(sleptAt, number(s["assignedAt"]))
-	resp, err := d.vmSleep.PostWake(ctx, target.PreviousOrigin, target, sleepdriver.PostWakeRequest{
-		GatewayID: id, Epoch: epoch, WakeMode: platformstate.WakeModeSnapshot,
-		SleptAtMs: sleptAt, WokeAtMs: max(sleptAt, wokeAt), LastSeenPostByChannel: seen,
+	// The durable replay window is not authorization. Lock ownership
+	// after persisting it so a handoff cannot cross the supervisor call.
+	rpcCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	uid := value(root.OwnerUID)
+	err := d.store.WithIdleVMOwner(rpcCtx, id, uid, func(tx *platformstate.Store) error {
+		current, err := tx.Gateways.GetRoot(rpcCtx, id)
+		if err != nil {
+			return err
+		}
+		owner, err := tx.Users.Get(rpcCtx, uid)
+		if err != nil {
+			return err
+		}
+		assigned, err := tx.Gateways.GetAssignment(rpcCtx, id, uid)
+		if err != nil {
+			return err
+		}
+		live, err := tx.FleetRegistry.Get(rpcCtx, id)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.Revision != root.Revision || live == nil || !leaseCurrent(root, owner) || checkVMStorage(root, owner) != nil ||
+			!sameIdleVM(root, live, assigned) || live.VM["startedAt"] != rt.VM["startedAt"] || live.VM["internalIp"] != rt.VM["internalIp"] ||
+			live.VM["status"] != "RUNNING" || live.VMHome["checkpointRequestedAt"] != nil || live.VMHome["returnOperationId"] != nil || live.VMStopOnPark != nil {
+			return errIdleVMChanged
+		}
+		actual := nestedMap(live.VMHome, "idleSleep")
+		if actual["epoch"] != s["epoch"] || actual["wakeEpoch"] != s["wakeEpoch"] || number(actual["wokeAt"]) != wokeAt {
+			return errIdleVMChanged
+		}
+		seen := map[string]string{}
+		for channel, post := range nestedMap(actual, "lastSeenPostByChannel") {
+			seen[channel], _ = post.(string)
+		}
+		sleptAt := number(actual["eventFromMs"])
+		if sleptAt == 0 {
+			sleptAt = number(s["epoch"])
+		}
+		sleptAt = max(sleptAt, number(actual["assignedAt"]))
+		resp, err := d.vmSleep.PostWake(rpcCtx, target.PreviousOrigin, target, sleepdriver.PostWakeRequest{
+			GatewayID: id, Epoch: epoch, WakeMode: platformstate.WakeModeSnapshot,
+			SleptAtMs: sleptAt, WokeAtMs: max(sleptAt, wokeAt), LastSeenPostByChannel: seen,
+		})
+		if err != nil {
+			return errors.Join(errIdleVMWakeUnavailable, err)
+		}
+		if !resp.Ready || !resp.DatabaseResumed || !resp.MattermostResumed || !resp.CronReconciled || resp.Epoch != epoch {
+			return errIdleVMWakeUnavailable
+		}
+		return nil
 	})
 	if err != nil {
-		return errors.Join(errIdleVMWakeUnavailable, err)
-	}
-	if !resp.Ready || !resp.DatabaseResumed || !resp.MattermostResumed || !resp.CronReconciled || resp.Epoch != epoch {
-		return errIdleVMWakeUnavailable
+		return err
 	}
 	return d.finishIdleVM(ctx, root, rt)
 }

@@ -34,6 +34,9 @@ func TestIdleSleepCapability(t *testing.T) {
 			}
 			r := httptest.NewRecorder()
 			NewHTTPHandler(opts).ServeHTTP(r, httptest.NewRequest(http.MethodGet, "/health", nil))
+			if r.Code != http.StatusOK {
+				t.Fatal("unexpected health status", r.Code)
+			}
 			var body struct {
 				IdleSleepSupported bool `json:"idleSleepSupported"`
 			}

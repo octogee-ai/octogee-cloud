@@ -206,6 +206,24 @@ func (r *FleetRegistryRepo) ServerNowMillis(ctx context.Context) (int64, error) 
 	return ServerNowMillis(ctx, r.session)
 }
 
+// WithIdleVMOwner holds the current owner, assignment and lease through
+// one bounded supervisor RPC. Never retry the RPC inside the transaction.
+// Leave the VM registry writable for inbound wake requests and heartbeats.
+func (s *Store) WithIdleVMOwner(ctx context.Context, id, uid string, run func(*Store) error) error {
+	return s.Transaction(ctx, TransactionOptions{Label: "fleetRegistry.idleVMOwner", MaxAttempts: 1, IdleInTxSessionTimeout: "40s"}, func(tx *Store) error {
+		var locked bool
+		err := tx.FleetRegistry.session.QueryRow(ctx, "fleetRegistry.lockIdleVMOwner", `
+			SELECT true FROM $schema.gateways g
+			JOIN $schema.gateway_assignments a ON a.gateway_id=g.gateway_id
+			JOIN $schema.users u ON u.uid=a.uid
+			WHERE g.gateway_id=$1 AND a.uid=$2 FOR SHARE OF g,a,u NOWAIT`, id, uid).Scan(&locked)
+		if err != nil {
+			return err
+		}
+		return run(tx)
+	})
+}
+
 // RequestIdleVMWake records activity only for enrolled VM guests. A post
 // racing a checkpoint must survive the handoff between prepare and suspend.
 // An operator pause has no idleSleep receipt, so it never causes a start.
