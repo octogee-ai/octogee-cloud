@@ -204,7 +204,7 @@ func TestPostgresGatewayStore(t *testing.T) {
 			"gateway:" + isolated.id + "-other": true, "user:" + isolated.uid + "-other": true,
 		} {
 			var got bool
-			if err := peer.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", "octogee-agent-store-credentials:"+subject).Scan(&got); err != nil {
+			if err := peer.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:"+subject).Scan(&got); err != nil {
 				t.Fatal(err)
 			}
 			if got != available {

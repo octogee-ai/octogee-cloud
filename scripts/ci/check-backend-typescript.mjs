@@ -20,7 +20,7 @@ export function violations(paths, previous) {
 }
 
 function files(...args) {
-  return execFileSync("git", args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }).split("\0");
+  return execFileSync("/usr/bin/git", args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }).split("\0");
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
