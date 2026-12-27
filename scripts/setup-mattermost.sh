@@ -359,7 +359,7 @@ if ! kubectl get deployment mattermost -n "$K8S_NAMESPACE" >/dev/null 2>&1; then
   echo ""
   echo "  PLATFORM_SOURCE_SHA='<full 40-character source SHA from the tested Central release manifest>'"
   echo "  RELEASE_VALUES_FILE=\$(mktemp)"
-  echo "  ./scripts/node_modules/.bin/tsx scripts/ops/render-release-helm-values.ts \"\$PLATFORM_SOURCE_SHA\" > \"\$RELEASE_VALUES_FILE\" || exit 1"
+  echo "  ./scripts/distribution/render-release-helm-values.sh \"\$PLATFORM_SOURCE_SHA\" > \"\$RELEASE_VALUES_FILE\" || exit 1"
   echo "  UMBRELLA_CHART_DIR=\$(mktemp -d)"
   echo "  UMBRELLA_CHART=\$(./scripts/package-umbrella-chart.sh --output-dir \"\$UMBRELLA_CHART_DIR\")"
   echo "  helm upgrade --install octogee \"\$UMBRELLA_CHART\" \\"

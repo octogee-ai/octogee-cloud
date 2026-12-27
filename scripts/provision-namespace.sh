@@ -197,7 +197,7 @@ step() { echo ""; echo -e "${CYAN}▶ $1${NC}"; }
 
 RELEASE_VALUES=""
 if ! $DESTROY_ONLY; then
-  RELEASE_VALUES="$("$SCRIPT_DIR/node_modules/.bin/tsx" "$SCRIPT_DIR/ops/render-release-helm-values.ts" "$SOURCE_SHA")"
+  RELEASE_VALUES="$("$SCRIPT_DIR/distribution/render-release-helm-values.sh" "$SOURCE_SHA")"
 fi
 
 confirm() {

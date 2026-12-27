@@ -32,11 +32,15 @@ type releaseFixture struct {
 	openclawSHA    string
 }
 
-func makeReleaseFixture(t *testing.T, sha, repoURL, openclawSHA string, gwChar, builderChar, edgeChar string) releaseFixture {
+func makeReleaseFixture(t *testing.T, sha, repoURL, openclawSHA string, gwChar, builderChar, edgeChar string, images ...string) releaseFixture {
 	t.Helper()
 	gwDigest := "sha256:" + strings.Repeat(gwChar, 64)
 	builderDigest := "sha256:" + strings.Repeat(builderChar, 64)
 	edgeDigest := "sha256:" + strings.Repeat(edgeChar, 64)
+	platform := map[string]string{}
+	for _, name := range images {
+		platform[name] = "sha256:" + strings.Repeat("4", 64)
+	}
 	payload, err := json.Marshal(map[string]any{
 		"sourceSha":         sha,
 		"repository":        repoURL,
@@ -48,7 +52,7 @@ func makeReleaseFixture(t *testing.T, sha, repoURL, openclawSHA string, gwChar, 
 				"gateway-edge":            edgeDigest,
 				"octogee-gateway-builder": builderDigest,
 			},
-			"platform": map[string]string{},
+			"platform": platform,
 		},
 	})
 	if err != nil {

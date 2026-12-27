@@ -18,9 +18,9 @@ describe("Mattermost fresh-database bootstrap contract", () => {
       env: { ...process.env, ENV: environment, TARGET_ID: environment, K8S_NAMESPACE: `octogee-${environment}`, K8S_CONTEXT: "test-context" },
     });
     expect(printed.status, printed.stderr).toBe(0);
-    expect(printed.stdout).toContain('scripts/ops/render-release-helm-values.ts "$PLATFORM_SOURCE_SHA" > "$RELEASE_VALUES_FILE" || exit 1');
+    expect(printed.stdout).toContain('scripts/distribution/render-release-helm-values.sh "$PLATFORM_SOURCE_SHA" > "$RELEASE_VALUES_FILE" || exit 1');
     expect(printed.stdout).toContain('-f "$RELEASE_VALUES_FILE"');
-    expect(printed.stdout.indexOf("render-release-helm-values.ts")).toBeLessThan(printed.stdout.indexOf("helm upgrade"));
+    expect(printed.stdout.indexOf("render-release-helm-values.sh")).toBeLessThan(printed.stdout.indexOf("helm upgrade"));
     expect(printed.stdout.indexOf('-f "$RELEASE_VALUES_FILE"')).toBeGreaterThan(printed.stdout.indexOf("render-deployment-target-helm-values.js"));
     const syntax = spawnSync("bash", ["-n"], { input: printed.stdout, encoding: "utf8" });
     expect(syntax.status, syntax.stderr).toBe(0);

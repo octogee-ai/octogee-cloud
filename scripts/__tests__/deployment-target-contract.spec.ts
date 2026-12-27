@@ -374,7 +374,7 @@ describe("deployment target consumers", () => {
       "PLATFORM_SOURCE_SHA=<full 40-character source SHA from the tested Central release manifest>",
     );
     expect(teardown).toContain(
-      "scripts/ops/render-release-helm-values.ts",
+      "scripts/distribution/render-release-helm-values.sh",
     );
     expect(teardown).toContain(
       "\\\"\\$PLATFORM_SOURCE_SHA\\\" > \\\"\\$RELEASE_VALUES_FILE\\\" || exit 1",
