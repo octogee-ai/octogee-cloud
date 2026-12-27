@@ -280,18 +280,37 @@ class BuildTransfer(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     package_transfer.pack(recipe, inputs, base / "missing.tar")
 
+    def test_add_locked_uses_one_snapshot_when_a_build_refreshes_the_input(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "wheel.whl"
+            source.write_bytes(b"earlier")
+            received = io.BytesIO()
+
+            class RefreshOnCopy:
+                def addfile(self, info, content):
+                    source.write_bytes(b"updated")
+                    received.write(content.read(info.size))
+
+            package_transfer.add_locked(RefreshOnCopy(), [source], hashlib.sha256(b"earlier").hexdigest())
+            self.assertEqual(received.getvalue(), b"earlier")
+
     def test_extractor_rejects_links_duplicates_and_non_runtime_members(self):
         with tempfile.TemporaryDirectory() as temp:
             for kind, name in ((tarfile.SYMTYPE, "runtime/link"), (tarfile.REGTYPE, "runtime/file"),
-                               (tarfile.REGTYPE, "unexpected")):
+                               (tarfile.REGTYPE, "unexpected"), (tarfile.REGTYPE, "runtime/metadata")):
                 with self.subTest(kind=kind, name=name):
                     out = Path(temp) / name.replace("/", "-")
                     out.mkdir()
                     archive = io.BytesIO()
                     with tarfile.open(fileobj=archive, mode="w") as stream:
+                        directory = tarfile.TarInfo("runtime")
+                        directory.type, directory.mode = tarfile.DIRTYPE, 0o755
+                        stream.addfile(directory)
                         stream.addfile(tarfile.TarInfo("runtime/file"))
                         item = tarfile.TarInfo(name)
                         item.type = kind
+                        if name == "runtime/metadata":
+                            item.pax_headers = {"comment": "note" * 1024}
                         stream.addfile(item)
                     result = subprocess.run([sys.executable, "-IB", Path(__file__).with_name("package_transfer.py"),
                                              "extract", out], input=archive.getvalue(), capture_output=True, timeout=10)

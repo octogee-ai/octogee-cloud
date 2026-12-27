@@ -52,7 +52,8 @@ for build in first second; do
       cd private
       tar -xf - --no-same-owner
       python3.13 -IBS recipe/package_runtime.py inputs runtime >&2
-      tar -cf - runtime
+      tar --format=ustar --blocking-factor=1 -cf result.tar runtime
+      cat result.tar
     ' < "$work/input.tar" | python3 -IB "$here/package_transfer.py" extract "$work/$build"
 done
 

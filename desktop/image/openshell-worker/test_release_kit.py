@@ -187,6 +187,13 @@ class Release(unittest.TestCase):
         digest = final_digest()
         self.assertEqual(proposal["proposedManifestSHA256"], digest)
         verify(digest)
+        moved = install.with_name("retired")
+        install.rename(moved)
+        install.symlink_to(moved, target_is_directory=True)
+        with self.assertRaises(OSError):
+            verify(digest)
+        install.unlink()
+        moved.rename(install)
         deployed.chmod(0o600)
         with self.assertRaises(ValueError):
             verify(digest)

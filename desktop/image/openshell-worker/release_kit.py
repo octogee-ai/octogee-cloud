@@ -138,6 +138,14 @@ def verify_staged(root, expected, revision, toolchain, reviewer, signature):
     """Compare the offline worker files to the approved pinned recipe and original review."""
     install = root / stage_image.WORKER
     runtime = install / "runtime"
+    # Never import modules or run binaries from the image. The caller
+    # requires a quiescent, read-only mount without nested mounts.
+    dirs = [root, root / "usr", root / "usr/lib", install, runtime, root / "etc",
+            root / "etc/systemd", root / stage_image.UNITS, root / stage_image.WANTS]
+    for path in dirs:
+        with stage_image.descriptor(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=None) as fd:
+            stage_image.require_worker_access(fd)
+    worker.require(set(os.listdir(install)) == {*stage_image.FILES[stage_image.WORKER], "runtime"})
     manifest = material(runtime)
     worker.require(hashlib.sha256(encode(manifest)).hexdigest() == expected)
 
@@ -146,14 +154,6 @@ def verify_staged(root, expected, revision, toolchain, reviewer, signature):
     original, _ = launcher_change(manifest, reverse=True)
     verify_signature(original, revision, toolchain, reviewer, signature)
 
-    # Never import modules or run binaries from the image. The caller
-    # requires a quiescent, read-only mount without nested mounts.
-    dirs = [root, root / "usr", root / "usr/lib", install, root / "etc",
-            root / "etc/systemd", root / stage_image.UNITS, root / stage_image.WANTS]
-    for path in dirs:
-        with stage_image.descriptor(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=None) as fd:
-            stage_image.require_worker_access(fd)
-    worker.require(set(os.listdir(install)) == {*stage_image.FILES[stage_image.WORKER], "runtime"})
     for folder, names in stage_image.FILES.items():
         for name in names:
             path = root / folder / name
