@@ -158,6 +158,9 @@ func (d *deploymentReconciler) withIdleVM(ctx context.Context, root platformstat
 				live.VMHome["returnOperationId"] != nil || live.VMStopOnPark != nil {
 				return errIdleVMChanged
 			}
+			if update == nil && expected["stage"] == "preparing" && expected["wakeRequestedAt"] == nil && actual["wakeRequestedAt"] != nil {
+				return errIdleVMActive
+			}
 		}
 		if update == nil {
 			if live.VMHome["parkRequestedAt"] != nil || live.VMHome["checkpointRequestedAt"] != nil || live.VMHome["returnOperationId"] != nil || live.VMStopOnPark != nil {
@@ -337,7 +340,10 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		now = d.now().UnixMilli()
 		wake = latest != nil && *latest <= now+idleVMTransitionMs
 	}
-	if s["stage"] == "requested" {
+	// Only the pass claiming preparation can safely interpret a busy
+	// response. A persisted preparing receipt may already be disconnected.
+	claimPrepare := s["stage"] == "requested"
+	if claimPrepare {
 		if wake || now-epoch >= idleVMTransitionMs {
 			return true, d.finishIdleVM(ctx, root, rt)
 		}
@@ -389,10 +395,13 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		return true, errIdleVMChanged
 	}
 	if err := d.withIdleVM(ctx, root, rt, nil); err != nil {
+		if claimPrepare && errors.Is(err, errIdleVMActive) {
+			return true, d.finishIdleVM(ctx, root, rt)
+		}
 		return true, err
 	}
 	target := sleepdriver.GatewaySleepTarget{GatewayID: id, SleepEpoch: max(epoch, number(s["wakeEpoch"])), PreviousOrigin: "http://" + vm.InternalIP}
-	if s["prepared"] != true && !wake && now-epoch < idleVMTransitionMs {
+	if claimPrepare {
 		return true, d.prepareIdleVM(ctx, root, rt, target)
 	}
 	if state := nestedMap(rt.Heartbeat, "openclawProcess")["state"]; state == "held" || state == "hydrated" {
@@ -454,12 +463,21 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 	// reconcile the same cron window even if the controller restarted.
 	wokeAt := number(s["wokeAt"])
 	if wokeAt == 0 {
+		// Read the same clock used to persist the ingress replay floor.
+		// Controller time is only used for the local repair timeout.
+		at, err := d.store.FleetRegistry.ServerNowMillis(ctx)
+		if err != nil {
+			return err
+		}
 		if err := d.withIdleVM(ctx, root, rt, func(home map[string]any, _ *platformstate.GatewayAssignment) {
 			intent := nestedMap(home, "idleSleep")
 			wokeAt = number(intent["wokeAt"])
 			if wokeAt == 0 {
-				wokeAt = d.now().UnixMilli()
+				wokeAt = at
 				intent["wokeAt"] = wokeAt
+				if intent["wakeAttemptAt"] == nil {
+					intent["wakeAttemptAt"] = d.now().UnixMilli()
+				}
 				if intent["wakeRequestedAt"] == nil {
 					intent["wakeRequestedAt"] = wokeAt
 				}
@@ -476,9 +494,6 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 	if sleptAt == 0 {
 		sleptAt = number(s["epoch"])
 	}
-	// Preserve the elapsed lifecycle window on the database clock.
-	// A fast controller must not advance cron by the clock difference.
-	wokeAt = sleptAt + max(int64(0), wokeAt-number(s["epoch"]))
 	sleptAt = max(sleptAt, number(s["assignedAt"]))
 	resp, err := d.vmSleep.PostWake(ctx, target.PreviousOrigin, target, sleepdriver.PostWakeRequest{
 		GatewayID: id, Epoch: epoch, WakeMode: platformstate.WakeModeSnapshot,

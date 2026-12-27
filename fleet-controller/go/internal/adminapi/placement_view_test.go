@@ -43,6 +43,10 @@ func TestIdleSleepEnrollment(t *testing.T) {
 	if ss = gatewaySleepView(root, rt, nil); ss == nil || ss.SleepState != "waking" || ss.LastStateChangeAt != 99000 {
 		t.Fatal("old sleep time used for waking transition", ss)
 	}
+	rt.VMHome["idleSleep"] = placementRow{"epoch": int64(120000), "eventFromMs": int64(10000), "wakeRequestedAt": int64(99000)}
+	if ss = gatewaySleepView(root, rt, nil); ss == nil || ss.LastStateChangeAt != 99000 || ss.SleepEpoch != 120000 {
+		t.Fatal("controller clock displaced wake time", ss)
+	}
 	root.DesiredStatus = "paused"
 	if gatewaySleepView(root, rt, nil) != nil {
 		t.Fatal("operator pause projected as an idle sleep")

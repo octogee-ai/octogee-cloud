@@ -201,6 +201,11 @@ func (r *FleetRegistryRecord) ParkUnsettled() bool {
 	return r.VMHome["idleSleep"] != nil || r.VMHome["parkRequestedAt"] != nil && r.VMHome["returnOperationId"] == nil
 }
 
+// ServerNowMillis samples the database clock used by ServerNowMarker.
+func (r *FleetRegistryRepo) ServerNowMillis(ctx context.Context) (int64, error) {
+	return ServerNowMillis(ctx, r.session)
+}
+
 // RequestIdleVMWake records activity only for enrolled VM guests. A post
 // racing a checkpoint must survive the handoff between prepare and suspend.
 // An operator pause has no idleSleep receipt, so it never causes a start.

@@ -14,7 +14,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"activity", "unstarted", "pending", "return", "instance", "generation", "assignment", "rollout", "pause", "stale", "imminent-schedule", "near-checkpoint", "scheduled", "cancel", "missing-activity", "removed", "unsupported", "unavailable", "busy-on-claim", "busy-on-enroll", "late-wake", "move-wake", "held-wake", "hydrated-wake", "busy-on-prepare", "future-owner", "new-deadline", "new-job", "terminated", "bad-schedule"} {
+	for _, scenario := range []string{"activity", "unstarted", "pending", "return", "instance", "generation", "assignment", "rollout", "pause", "stale", "imminent-schedule", "near-checkpoint", "scheduled", "cancel", "missing-activity", "removed", "unsupported", "unavailable", "busy-on-claim", "busy-on-enroll", "late-wake", "move-wake", "held-wake", "hydrated-wake", "busy-on-prepare", "future-owner", "new-deadline", "new-job", "terminated", "bad-schedule", "lost-prepare", "wake-before-rpc", "clock-jump"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			check := func(e error) {
@@ -78,6 +78,47 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				check(db.FleetRegistry.Patch(ctx, id, map[string]any{"release": 1, "vmInstance": instance}, nil))
 			}
 			*now += 1_000_000
+			if scenario == "lost-prepare" {
+				hook.unavailable = true
+				current, e := db.Gateways.GetRoot(ctx, id)
+				check(e)
+				if d.observeVM(ctx, *current, live()) == nil {
+					t.Fatal("expected lost prepare reply")
+				}
+				// A repeated prepare would return busy. The first may
+				// already have disconnected the guest, so require recovery.
+				hook.unavailable, hook.busy, hook.fail = false, true, true
+				if d.observeVM(ctx, *current, live()) == nil || !live().ParkUnsettled() || hook.replays != 1 {
+					t.Fatal("uncertain preparation cleared before confirmed recovery")
+				}
+				hook.fail = false
+				if observe().ParkUnsettled() || hook.replays != 2 {
+					t.Fatal("lost preparation failed to recover")
+				}
+				return
+			}
+			if scenario == "wake-before-rpc" {
+				// Commit wake demand with the preparation transition so the
+				// controller's local snapshot predates it.
+				schema := db.Schema()
+				_, e := db.Pool().Exec(ctx, `CREATE FUNCTION `+schema+`.wake_during_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					NEW.vm_home := jsonb_set(NEW.vm_home,'{idleSleep,wakeRequestedAt}',NEW.vm_home#>'{idleSleep,epoch}');
+					RETURN NEW;
+				END $$;
+				CREATE TRIGGER wake_during_claim BEFORE UPDATE ON `+schema+`.fleet_registry FOR EACH ROW
+				WHEN (OLD.vm_home#>>'{idleSleep,stage}'='requested' AND NEW.vm_home#>>'{idleSleep,stage}'='preparing')
+				EXECUTE FUNCTION `+schema+`.wake_during_claim()`)
+				check(e)
+				defer func() {
+					_, e := db.Pool().Exec(ctx, "DROP TRIGGER wake_during_claim ON "+schema+".fleet_registry; DROP FUNCTION "+schema+".wake_during_claim()")
+					check(e)
+				}()
+				if observe().ParkUnsettled() || hook.prepared != 0 || hook.replays != 0 {
+					t.Fatal("disconnected after a post committed before preparation")
+				}
+				return
+			}
 			if scenario == "unsupported" {
 				if observe().ParkUnsettled() || hook.prepared != 0 {
 					t.Fatal("guest without lifecycle support lost its route")
@@ -210,6 +251,19 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				}
 			}
 			switch scenario {
+			case "clock-jump":
+				// A controller delay or clock change cannot bring the
+				// database's cron replay cutoff into the future.
+				*now += 30000
+				check(db.FleetRegistry.RequestIdleVMWake(ctx, id, *now))
+				observe()
+				observe()
+				var dbNow int64
+				check(db.Pool().QueryRow(ctx, "SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint").Scan(&dbNow))
+				if hook.replays != 1 || hook.wokeAt > dbNow {
+					t.Fatal("cron wake extended past database time", hook.wokeAt, dbNow)
+				}
+				return
 			case "new-deadline":
 				defer schedule()()
 				at := cp.VMHome["parkRequestedAt"]
@@ -415,7 +469,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 			if e = d.observeVM(ctx, *current, live()); e == nil || hook.wokeAt == 0 {
 				t.Fatal("expected failed replay")
 			}
-			firstEpoch := hook.wakeEpoch
+			firstEpoch, firstWake := hook.wakeEpoch, hook.wokeAt
 			hook.fail, hook.wokeAt = false, 0
 			*now += 1000
 			check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
@@ -423,7 +477,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 			*now += 50000
 			check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
 			observe()
-			if observe().ParkUnsettled() || hook.wokeAt-hook.sleptAt != *now-hook.prepared || hook.wakeEpoch <= firstEpoch {
+			if observe().ParkUnsettled() || hook.wokeAt <= firstWake || hook.wakeEpoch <= firstEpoch {
 				t.Fatal("replay window omitted second suspension")
 			}
 		})

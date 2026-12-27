@@ -345,7 +345,12 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 		hook.fail = true
 		pending, err := db.FleetRegistry.Get(ctx, id)
 		check(err)
-		if err := d.observeVM(ctx, *root, pending); err == nil || !pending.ParkUnsettled() {
+		if err := d.observeVM(ctx, *root, pending); !errors.Is(err, errIdleVMWakeUnavailable) {
+			t.Fatal("expected failed replay", err)
+		}
+		pending, err = db.FleetRegistry.Get(ctx, id)
+		check(err)
+		if !pending.ParkUnsettled() {
 			t.Fatal("published before replay succeeded")
 		}
 		hook.fail = false
@@ -355,7 +360,7 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 		replaced := maps.Clone(owner.ActivationLease)
 		replaced["generation"] = 4
 		check(db.Users.SetActivationLease(ctx, uid, replaced, platformstate.ActivationLeaseFence{}))
-		if err := d.observeVM(ctx, *root, pending); err == nil || hook.replays != 1 {
+		if err := d.observeVM(ctx, *root, pending); !errors.Is(err, errIdleVMChanged) || hook.replays != 1 {
 			t.Fatal("replayed after ownership generation changed")
 		}
 		check(db.Users.SetActivationLease(ctx, uid, owner.ActivationLease, platformstate.ActivationLeaseFence{}))

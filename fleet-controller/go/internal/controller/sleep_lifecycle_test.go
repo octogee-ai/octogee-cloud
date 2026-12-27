@@ -316,7 +316,7 @@ func (h *idleVMHook) PostWake(_ context.Context, origin string, t sleepdriver.Ga
 		if r.SleptAtMs < h.recoveryFloor || r.Epoch <= h.prepared || len(r.LastSeenPostByChannel) != 0 {
 			h.t.Fatal("previous owner replay leaked into replacement")
 		}
-	} else if h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || origin != "http://"+h.vm.state.InternalIP || r.Epoch < h.prepared || r.Epoch != t.SleepEpoch || r.SleptAtMs <= 0 || r.SleptAtMs > r.WokeAtMs || r.LastSeenPostByChannel["coach"] != "seen" {
+	} else if h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || origin != "http://"+h.vm.state.InternalIP || r.Epoch < h.prepared || r.Epoch != t.SleepEpoch || r.SleptAtMs <= 0 || r.SleptAtMs > r.WokeAtMs || h.prepared != 0 && r.LastSeenPostByChannel["coach"] != "seen" {
 		h.t.Fatal("bad replay boundary", origin, t, r)
 	}
 	if h.fail {

@@ -61,13 +61,16 @@ func gatewaySleepView(root platformstate.GatewayRoot, rt *platformstate.FleetReg
 		ss.LastStateChangeAt = last
 		return ss
 	}
+	if since, ok := parseJSONNumberInt64(intent["eventFromMs"]); ok && since > 0 {
+		ss.LastStateChangeAt = since
+	}
 	if next, ok := parseJSONNumberInt64(intent["nextWakeAt"]); ok && next > 0 {
 		ss.NextScheduledWakeAt = &next
 	}
 	switch {
 	case intent["wakeRequestedAt"] != nil || (intent["prepared"] == true && rt.VMHome["parkRequestedAt"] == nil && rt.VM["status"] == "RUNNING"):
 		ss.SleepState = platformstate.SleepStateWaking
-		if at, valid := parseJSONNumberInt64(intent["wakeRequestedAt"]); valid && at > epoch {
+		if at, valid := parseJSONNumberInt64(intent["wakeRequestedAt"]); valid && at > ss.LastStateChangeAt {
 			ss.LastStateChangeAt = at
 		}
 	case rt.VM["status"] == "SUSPENDED":
