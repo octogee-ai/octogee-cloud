@@ -193,6 +193,13 @@ func (r *FleetRegistryRecord) WakeGateActive() bool {
 	return r.WakeAssignment != "" && r.WakeReceiptCurrent() && (!r.WakeOwnerMatches() || r.Heartbeat["coachReadyForBoot"] != nil)
 }
 
+// ParkUnsettled reports a park the controller has not finished or cancelled.
+// The VM may already be suspended, so its recorded boot proves nothing yet.
+// A return move holds the same fields after its owner is served elsewhere.
+func (r *FleetRegistryRecord) ParkUnsettled() bool {
+	return r.VMHome["parkRequestedAt"] != nil && r.VMHome["returnOperationId"] == nil
+}
+
 func (r *FleetRegistryRecord) WakeOwnerMatches() bool {
 	return r.HasWakeOwner() && r.Heartbeat["coachAssignment"] == r.WakeAssignment
 }

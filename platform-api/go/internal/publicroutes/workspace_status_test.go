@@ -78,6 +78,13 @@ func TestWorkspaceGatewayStatusWire(t *testing.T) {
 	}
 	reg.Heartbeat["coachReadyForBoot"] = boot
 	verify("ready", "null")
+	reg.VMHome = map[string]any{"parkRequestedAt": now - 1000}
+	s.registry[id] = reg
+	verify("booting", "null")
+	reg.VMHome["returnOperationId"] = "move"
+	verify("ready", "null")
+	reg.VMHome = nil
+	s.registry[id] = reg
 	reg.WakeAssignment = "next-assignment"
 	s.registry[id] = reg
 	verify("booting", "null")

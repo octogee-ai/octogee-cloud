@@ -81,6 +81,38 @@ func TestResumedBuilderReadiness(t *testing.T) {
 	}
 }
 
+func TestReadinessWhileParkIsUnsettled(t *testing.T) {
+	const now = int64(1797899508000)
+	root := platformstate.GatewayRoot{GatewayID: "builder", GatewayClass: "isolated", DesiredStatus: "running"}
+	for _, tc := range []struct {
+		name, want string
+		home       placementRow
+	}{
+		// The guest can already be suspended while its last recorded state,
+		// heartbeat and Coach receipt still describe the previous boot.
+		{"resumed before the park settled", "booting", placementRow{"parkRequestedAt": now - 60000, "checkpointRequestedAt": now - 60000}},
+		{"park cancelled before suspension", "ready", placementRow{}},
+		{"checkpoint held for a move", "ready", placementRow{"parkRequestedAt": now - 60000, "checkpointRequestedAt": now - 60000, "returnOperationId": "move"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := platformstate.FleetRegistryRecord{GatewayID: root.GatewayID, Runtime: new("gce-vm"), WakeAssignment: "fixture", VMHome: tc.home,
+				VM: placementRow{"status": "RUNNING", "startedAt": now - 600000}, VMInstance: placementRow{"replicas": 1},
+				Heartbeat: placementRow{"status": "ready", "lastHeartbeatAt": now - 77000, "coachObservedAt": now - 77000, "coachAssignment": "fixture", "coachReadyForBoot": now - 600000}}
+			summary := placementRow{}
+			enrichGatewaySummary(summary, root, rt, nil, nil, now)
+			snapshot := placementSnapshot{roots: []platformstate.GatewayRoot{root}, runtimes: []platformstate.FleetRegistryRecord{rt}, now: time.UnixMilli(now)}
+			view, err := snapshot.view()
+			if err != nil {
+				t.Fatal(err)
+			}
+			placement := view["gateways"].([]placementRow)[0]
+			if summary["status"] != tc.want || placement["status"] != tc.want {
+				t.Fatalf("gateway status %v, placement %v, want %s", summary["status"], placement["status"], tc.want)
+			}
+		})
+	}
+}
+
 type placementRow = map[string]any
 
 type placementFixture struct {
