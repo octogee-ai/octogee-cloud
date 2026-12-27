@@ -71,19 +71,26 @@ describe("pnpm workspace contract", () => {
   });
 
   it("keeps shared/dist, core/dist, and core-testing/dist untracked and gitignored", () => {
-    for (const pkg of ["shared", "core", "core-testing"]) {
-      const tracked = execFileSync(GIT_BIN, ["ls-files", `${pkg}/dist`], {
-        cwd: REPO_ROOT,
-        encoding: "utf8",
-      }).trim();
-      expect(tracked, `${pkg}/dist must not be tracked in git`).toBe("");
-
-      const ignored = execFileSync(
-        GIT_BIN,
-        ["check-ignore", "--no-index", `${pkg}/dist/index.js`],
-        { cwd: REPO_ROOT, encoding: "utf8" },
-      ).trim();
-      expect(ignored).toBe(`${pkg}/dist/index.js`);
+    // Source archives contain no Git index. Exercise their ignore rules in a
+    // fresh repository while checking the real index in every checkout.
+    const archive = !fs.existsSync(path.join(REPO_ROOT, ".git"));
+    const cwd = archive ? fs.mkdtempSync(path.join(os.tmpdir(), "octogee-ignore-")) : REPO_ROOT;
+    try {
+      if (archive) {
+        execFileSync(GIT_BIN, ["init", "--quiet"], { cwd });
+        fs.copyFileSync(path.join(REPO_ROOT, ".gitignore"), path.join(cwd, ".gitignore"));
+      }
+      for (const pkg of ["shared", "core", "core-testing"]) {
+        if (!archive) {
+          const tracked = execFileSync(GIT_BIN, ["ls-files", `${pkg}/dist`], { cwd, encoding: "utf8" });
+          expect(tracked, `${pkg}/dist must not be tracked in git`).toBe("");
+        }
+        const file = `${pkg}/dist/index.js`;
+        const ignored = execFileSync(GIT_BIN, ["check-ignore", "--no-index", file], { cwd, encoding: "utf8" });
+        expect(ignored.trim()).toBe(file);
+      }
+    } finally {
+      if (archive) fs.rmSync(cwd, { recursive: true, force: true });
     }
   });
 
