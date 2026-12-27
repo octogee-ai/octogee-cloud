@@ -235,7 +235,7 @@ func (s auditSnapshot) reconcile(w WitnessedReport) (AuditPreview, error) {
 			return AuditPreview{}, pool.ErrConflict
 		}
 		slices.SortFunc(trace, func(a, b *usage.Event) int { return cmp.Compare(a.Sequence, b.Sequence) })
-		for len(trace) > 0 {
+		for len(trace) >= 4 {
 			id := trace[1].SessionID
 			if jobs[id] != nil {
 				return AuditPreview{}, pool.ErrConflict
