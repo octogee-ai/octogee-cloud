@@ -1914,6 +1914,8 @@ func (s *Surface) BridgeMobileDesktop(browser *ws.Conn, sess Session, upstreamPa
 }
 
 type pendingControlRPC struct {
+	history       *dashboardHistoryRequest
+	cancelRestore context.CancelFunc
 	category      RpcCategory
 	method        string
 	internal      bool
@@ -2124,6 +2126,12 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 
 	var wg sync.WaitGroup
 	wg.Add(2)
+	var restoring bool
+	var history dashboardHistory
+	dashboardBroker, _ := s.opts.Broker.(*HTTPBroker)
+	if !perUser || mobile != nil || dashboardBroker != nil && !dashboardMMOrigin.MatchString(strings.TrimSpace(dashboardBroker.getenv("MM_INTERNAL_URL"))) {
+		dashboardBroker = nil
+	}
 
 	go func() {
 		defer wg.Done()
@@ -2192,6 +2200,38 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					continue
 				}
 				req = pending[id]
+				if req != nil && req.cancelRestore != nil {
+					mu.Unlock()
+					continue
+				}
+				if req != nil && req.history != nil && req.history.older && frame["ok"] == true {
+					if restoring {
+						frame = historyFailure(id)
+					} else {
+						restoring = true
+						restoreCtx, cancelRestore := context.WithCancel(ctx)
+						req.cancelRestore = cancelRestore
+						mu.Unlock()
+						wg.Go(func() {
+							page := history.restore(restoreCtx, dashboardBroker, sess, req.history, frame)
+							cancelRestore()
+							mu.Lock()
+							restoring = false
+							if pending[id] != req {
+								mu.Unlock()
+								return
+							}
+							delete(pending, id)
+							mu.Unlock()
+							req.timer.Stop()
+							req.leaseRelease()
+							if err := browser.WriteText(SanitizeServerFrame(page, []string{gwToken})); err != nil {
+								closeBoth("browser-closed")
+							}
+						})
+						continue
+					}
+				}
 				if req != nil {
 					delete(pending, id)
 				}
@@ -2218,9 +2258,13 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				nativeAdmin = admin
 				mu.Unlock()
 			}
-			if perUser && mobile == nil && req != nil && req.method == "sessions.list" && !time.Now().Before(labelsAfter) {
-				if broker, ok := s.opts.Broker.(*HTTPBroker); ok && !broker.refreshDashboardRows(ctx, sess, dashboardChannelRows(frame)) {
+			if dashboardBroker != nil && req != nil {
+				if req.method == "sessions.list" && !time.Now().Before(labelsAfter) && !dashboardBroker.refreshDashboardRows(ctx, sess, dashboardChannelRows(frame)) {
 					labelsAfter = time.Now().Add(dashboardLabelCooldown)
+				}
+				if req.history != nil && !req.history.older && frame["ok"] == true {
+					payload, _ := frame["payload"].(map[string]any)
+					history.attach(req.history, payload)
 				}
 			}
 			if req != nil {
@@ -2440,6 +2484,15 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				leaseRelease:  leaseRel,
 				mutationLease: mutLease,
 			}
+			if dashboardBroker != nil {
+				var allowed bool
+				pr.history, allowed = history.prepare(method, dec.Outbound)
+				if !allowed {
+					leaseRel()
+					_ = browser.WriteText(PolicyErrorJSON(id, "invalid-history-cursor"))
+					continue
+				}
+			}
 			pr.timer = time.AfterFunc(deadline, func() {
 				mu.Lock()
 				cur := pending[id]
@@ -2448,7 +2501,11 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					return
 				}
 				delete(pending, id)
-				timedOut[id] = pr.mutationLease
+				if pr.cancelRestore != nil {
+					pr.cancelRestore()
+				} else {
+					timedOut[id] = pr.mutationLease
+				}
 				mu.Unlock()
 				pr.leaseRelease()
 				_ = browser.WriteText(TimeoutErrorJSON(id))
