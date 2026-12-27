@@ -108,7 +108,24 @@ func testDisposableReset(t *testing.T, host string, interrupted bool) {
 			t.Fatalf("reset: %v: stdout %q stderr %s", err, out, stderr.String())
 		}
 	}
+	// An interrupted run can leave the refusal fixture in this dedicated
+	// database. Remove only our non-login role, then run the same guarded
+	// reset used at the end of the test before seeding any new slots.
 	c := connect(config)
+	var leftover bool
+	must(c.QueryRow(ctx, `SELECT EXISTS (
+        SELECT FROM pg_roles r JOIN pg_auth_members m ON m.roleid=r.oid
+        JOIN pg_roles a ON a.oid=m.member
+        WHERE r.rolname='reset_foreign' AND NOT r.rolcanlogin
+        AND a.rolname=current_user AND m.admin_option
+        AND EXISTS (SELECT FROM pg_namespace WHERE nspname='reset_admin' AND nspowner=a.oid)
+    )`).Scan(&leftover))
+	if leftover {
+		execSQL(c, "REVOKE CONNECT ON DATABASE "+db+" FROM reset_foreign; DROP ROLE reset_foreign")
+	}
+	must(c.Close(ctx))
+	reset("")
+	c = connect(config)
 	var tables int
 	// The fleet must exceed the available lock table, but each slot must fit.
 	slots := 12

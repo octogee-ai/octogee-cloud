@@ -264,6 +264,9 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 	retiring, err := db.Begin(ctx)
 	check(err)
 	defer retiring.Rollback(context.Background())
+	// A second client becomes active after the transaction opens. Verify
+	// the committed state independently of either connection's local state.
+	second := connect(login)
 	check(target.revoke(ctx, retiring, current))
 	if active.Ping(ctx) == nil {
 		t.Fatal("retired session survived")
@@ -296,6 +299,9 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 	}
 	expired.Store(true)
 	check(retiring.Commit(ctx))
+	if second.Ping(ctx) == nil {
+		t.Fatal("second session survived retirement")
+	}
 	check(neighbour.Ping(ctx))
 	if err := <-done; !errors.Is(err, lost) {
 		t.Fatalf("queued refresh: %v", err)
@@ -304,9 +310,10 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 		t.Helper()
 		var intact bool
 		check(db.QueryRow(ctx, `SELECT NOT l.rolcanlogin AND n.nspowner=o.oid
+ AND NOT EXISTS (SELECT FROM pg_stat_activity WHERE usesysid=l.oid)
  FROM pg_roles l, pg_roles o, pg_namespace n WHERE l.rolname=$1 AND o.rolname=$2 AND n.oid=$3`, target.login(), target.binding().Owner, oid).Scan(&intact))
 		if !intact || grant() != original {
-			t.Fatal("retired login re-enabled or schema ownership changed")
+			t.Fatal("retired login still enabled, connected, or schema ownership changed")
 		}
 	}
 	assertRetired()
