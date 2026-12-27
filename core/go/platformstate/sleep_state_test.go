@@ -717,6 +717,27 @@ func TestPostgresSleepDefersForUntimedOwnerAutomation(t *testing.T) {
 	if err := store.Access.PutScheduleTicket(ctx, ticket); err != nil {
 		t.Fatal(err)
 	}
+	for _, tc := range []struct {
+		id, raw string
+		want    int64
+	}{
+		{"maximum", "9223372036854775807", 9223372036854775807},
+		{"overflow", "9223372036854775808", 3000},
+	} {
+		far := ticket
+		far.TicketID, far.GatewayID = tc.id, tc.id
+		far.Grant = map[string]any{"purpose": "owner-automation-schedule", "nextRunAtMs": tc.raw}
+		if err := store.Access.PutScheduleTicket(ctx, far); err != nil {
+			t.Fatal(err)
+		}
+		next, err := store.SleepState.NextScheduledWakeAt(ctx, tc.id, "owner", 3000)
+		if err != nil || next == nil {
+			t.Fatal(err)
+		}
+		if *next != tc.want {
+			t.Errorf("%s got %d want %d", tc.id, *next, tc.want)
+		}
+	}
 	ticket.TicketID = "padded"
 	ticket.Grant["nextRunAtMs"] = "00005500"
 	if err := store.Access.PutScheduleTicket(ctx, ticket); err != nil {

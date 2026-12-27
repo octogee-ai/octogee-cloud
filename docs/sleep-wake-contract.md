@@ -46,14 +46,20 @@ through the scheduled wake loop. A failed proxy-side wake write cannot roll back
 a committed Mattermost post. The webhook returns 503 on persistence failure.
 The proxy uses up to 64 concurrent writers with 256 outstanding hints. Hints
 above that limit are dropped and logged. Configure the signed webhook for
-independent retryable delivery of the wake event.
+independent retryable delivery of the wake event. On every retry, the sender
+must refresh the signed delivery timestamp and signature while preserving
+the event and its original `occurredAtMs`. If both database writes fail,
+another replica cannot distinguish a reused signature from a slow sender.
 
 A live owner automation ticket without a next run time prevents idle sleep.
 A controller unable to read the schedule ledger defers sleep as well.
 
 On lost preparation acknowledgement or failed freeze, the controller asks the
 supervisor to resume before advertising the gateway as awake. Failed compensation
-leaves the transition for leader recovery.
+leaves the transition for leader recovery. The sampled wake time caps cron
+catch-up only. Mattermost reconnects and authenticates before fetching
+history from the replay start with no upper cutoff. This includes posts
+accepted between the cron timestamp and socket readiness.
 
 ## 2. `fleet-controller` Sleep Control API (`/internal/sleep/*`)
 
@@ -133,7 +139,7 @@ Idempotent, single-flighted wake request on the leader `fleet-controller`.
 ```
 
 - `reason` (required): `"http" | "ws" | "mattermost_post" | "mattermost_callback" | "schedule" | "migration" | "admin"`
-- Async Mattermost wakes can carry `occurredAtMs`. The API uses signed event age and a sampled PostgreSQL clock. A second sample narrows the uncertainty of a slow query. If the event could be inside the replay window, prefer waking. PostgreSQL pins each webhook fingerprint to the first observation across retries and replicas. A proxy response with matching post metadata shares the same fingerprint and uses the mutation time when it falls within the measured upstream request. After a failed first insert, the API retries just the receipt with an independent one-second deadline before returning 503. A bounded cache keeps up to 1,024 pending or failed timestamps on that replica. A retry on another replica during a database outage can cause an extra wake. The API collects expired fingerprints on later deliveries after the ten-minute signature window. The controller ignores events before the active replay window. A gateway already sleeping during upgrade replays from creation or an earlier recorded transition, so the first recovery may include older events. During rolling upgrades the durable deadline still works if a previous controller rejects the new field.
+- Async Mattermost wakes can carry `occurredAtMs`. The API uses signed event age and a sampled PostgreSQL clock. A second sample narrows the uncertainty of a slow query. If the event could be inside the replay window, prefer waking. PostgreSQL pins each webhook fingerprint to the first observation across retries and replicas. A proxy response with matching post metadata uses the mutation time for the same fingerprint. When the proxy arrives first, the response header time is the safe upper bound. If preparation overlaps that request, an extra wake is preferable to losing the post. After a failed first insert, the API retries just the receipt with an independent one-second deadline before returning 503. A bounded cache keeps up to 1,024 pending or failed timestamps on that replica. A retry on another replica during a database outage can cause an extra wake. The API collects expired fingerprints on later deliveries after the ten-minute signature window. The controller ignores events before the active replay window. A gateway already sleeping during upgrade replays from creation or an earlier recorded transition, so the first recovery may include older events. During rolling upgrades the durable deadline still works if a previous controller rejects the new field.
 - `timeoutMs` (optional): positive integer, default `15000`, server ceiling `30000`.
 - `async` (optional): boolean, default `false`. When `true` (used by `octogee-api` post-2xx speculative wake), starts the wake asynchronously and returns `202 Accepted` without blocking for readiness.
 

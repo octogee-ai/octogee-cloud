@@ -298,6 +298,10 @@ func (s *Store) ResumePreparation(ctx context.Context, gatewayID string, epoch i
 		if err != nil {
 			return err
 		}
+		// through caps cron catch-up only. Mattermost reconnects first,
+		// then scans from ReplayFrom with no upper cutoff. A successful
+		// resume covers posts made during this call, including ones that
+		// wrote a deadline after the cron sample.
 		if err := resume(root, state, through); err != nil {
 			return err
 		}
@@ -1315,6 +1319,7 @@ func (r *SleepStateRepo) NextScheduledWakeAt(ctx context.Context, gatewayID, own
 	var next *int64
 	err := r.session.QueryRow(ctx, "sleepState.nextScheduledWakeAt", `
 		SELECT MIN(CASE WHEN scheduled.ms ~ '^[1-9][0-9]{0,17}$'
+		             OR (scheduled.ms ~ '^[1-9][0-9]{18}$' AND scheduled.ms COLLATE "C" <= '9223372036854775807')
 		             THEN scheduled.ms::bigint ELSE $3::bigint END)
 		  FROM $schema.gateway_tickets
 		  CROSS JOIN LATERAL (SELECT ltrim(access_grant->>'nextRunAtMs', '0') AS ms) scheduled

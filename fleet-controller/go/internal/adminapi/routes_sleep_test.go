@@ -2010,6 +2010,12 @@ func (s *fakeSleepWakeStore) RequestMattermostWake(_ context.Context, _ string, 
 }
 
 func TestSleepWakeStaleEventDoesNotFailJoiner(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		t.Run(map[bool]string{true: "blocked", false: "ready"}[blocked], func(t *testing.T) { checkStaleWakeJoiner(t, blocked) })
+	}
+}
+
+func checkStaleWakeJoiner(t *testing.T, blocked bool) {
 	start := int64(1000)
 	store := &fakeSleepWakeStore{
 		precondition: &WakePreconditionState{Root: platformstate.GatewayRoot{GatewayID: "iso", GatewayClass: "isolated", DesiredStatus: "running", DesiredRelease: 1}},
@@ -2025,6 +2031,17 @@ func TestSleepWakeStaleEventDoesNotFailJoiner(t *testing.T) {
 		store.sleepState.ReplayFromMs = &next
 		store.sleepState.SleepEpoch = 3
 		store.beginWakeFn = nil
+		if blocked {
+			store.beginWakeFn = func(ctx context.Context, _ string, _ string, _, _ int64) (int64, error) {
+				until, ok := ctx.Deadline()
+				if !ok || time.Until(until) > 500*time.Millisecond {
+					t.Errorf("retry ignored joiner's deadline: %v", until)
+					return 0, context.DeadlineExceeded
+				}
+				<-ctx.Done()
+				return 0, ctx.Err()
+			}
+		}
 		return 0, &platformstate.FenceMismatchError{Fence: "sleepState", Expected: "sleeping", Actual: "sleeping"}
 	}
 	driver := &fakeSleepDriver{}
@@ -2035,10 +2052,18 @@ func TestSleepWakeStaleEventDoesNotFailJoiner(t *testing.T) {
 		stale <- status
 	}()
 	<-entered
-	go func() { _, status, _ := o.Wake(t.Context(), "iso", WakeRequest{Reason: "http"}); joined <- status }()
+	budget := 500
+	go func() {
+		_, status, _ := o.Wake(t.Context(), "iso", WakeRequest{Reason: "http", TimeoutMs: &budget})
+		joined <- status
+	}()
 	waitForFlightWaiters(t, o, "iso", 1)
 	close(release)
-	if a, b := <-stale, <-joined; a != http.StatusAccepted || b != http.StatusOK || driver.restoreCalls.Load() != 1 {
+	want, restores := http.StatusOK, int32(1)
+	if blocked {
+		want, restores = http.StatusGatewayTimeout, 0
+	}
+	if a, b := <-stale, <-joined; a != http.StatusAccepted || b != want || driver.restoreCalls.Load() != restores {
 		t.Errorf("stale=%d joined=%d restores=%d", a, b, driver.restoreCalls.Load())
 	}
 }

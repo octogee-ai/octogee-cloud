@@ -419,15 +419,9 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 			return
 		}
 
-		gwID := resolveMattermostGatewayForWake(r.Context(), deps.Store, nil, payload.ChannelID, "", "")
-		if gwID == "" {
-			server.WriteJSON(w, http.StatusAccepted, map[string]any{
-				"accepted": true,
-				"woke":     false,
-			})
-			return
-		}
-
+		// Producers must sign each delivery attempt at send time, preserving
+		// occurredAtMs. After a complete storage outage, a second replica
+		// cannot distinguish an unchanged signature from a slow producer.
 		// Both timestamps are signed by the producer. Translate only the age
 		// of the event so clock skew cannot make a fresh post look stale.
 		signedAt, _ := strconv.ParseInt(strings.TrimSpace(r.Header.Get(SleepWakeTimestampHeader)), 10, 64)
@@ -454,6 +448,15 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 			pending[key] = observation{observed, received.Add(2 * mattermostWebhookReplaySkew)}
 		}
 		mu.Unlock()
+		gwID := resolveMattermostGatewayForWake(r.Context(), deps.Store, nil, payload.ChannelID, "", "")
+		if gwID == "" {
+			server.WriteJSON(w, http.StatusAccepted, map[string]any{
+				"accepted": true,
+				"woke":     false,
+			})
+			return
+		}
+
 		occurredAtMs, err := deps.Store.RecordMattermostWebhook(r.Context(), gwID, observed, key)
 		durable := err == nil || occurredAtMs > 0
 		if !durable {
@@ -470,6 +473,7 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 			mu.Unlock()
 		}
 		if err != nil {
+			w.Header().Set("Retry-After", "1")
 			server.WriteError(w, http.StatusServiceUnavailable, "wake_persistence_failed")
 			return
 		}

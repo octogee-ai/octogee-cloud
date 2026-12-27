@@ -324,27 +324,45 @@ func TestMattermostRestProxySpeculativeWakeOn2xxMutations(t *testing.T) {
 		t.Fatal("missing correlated dispatch")
 	}
 
-	// Upstream accepted a post before preparation but delayed its headers.
-	// The proxy is the first observer, with no webhook receipt to reuse.
-	t.Run("delayed headers before webhook", func(t *testing.T) {
+	// Mattermost's clock trails the API. A fresh create_at appears
+	// inside the request but before preparation. The first proxy receipt
+	// must admit the post and keep its original identity for webhooks.
+	t.Run("slow upstream with delayed headers before webhook", func(t *testing.T) {
 		original := mmClient.Transport
 		defer func() { mmClient.Transport = original }()
-		var posted int64
+		var posted, cutoff int64
 		mmClient.Transport = sleepWakeRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 			posted = time.Now().UnixMilli()
-			body := `{"id":"` + postID + `","channel_id":"` + chID + `","create_at":` + strconv.FormatInt(posted, 10) + `}`
+			cutoff = posted + store.durableOffset + 1
+			store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
 			<-time.After(5 * time.Millisecond)
+			body := `{"id":"` + postID + `","channel_id":"` + chID + `","create_at":` + strconv.FormatInt(posted, 10) + `}`
 			return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
 		})
+		started, release := make(chan int64, 1), make(chan struct{})
+		store.mu.Lock()
+		store.started, store.release = started, release
+		store.mu.Unlock()
 		proxy.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v4/posts", strings.NewReader("{}")))
+		durableAt := <-started
+		close(release)
+		store.mu.Lock()
+		store.started, store.release = nil, nil
+		store.mu.Unlock()
+		if durableAt < cutoff {
+			t.Fatalf("slow upstream suppressed current post: %d < %d", durableAt, cutoff)
+		}
 		select {
 		case got := <-waker.ch:
-			if got.OccurredAtMs != posted+store.durableOffset {
-				t.Errorf("post time %d became header time %d", posted, got.OccurredAtMs-store.durableOffset)
+			event.OccurredAtMs = posted
+			retry, err := store.RecordMattermostWebhook(t.Context(), gwID, time.Now().Add(time.Minute), event.fingerprint())
+			if err != nil || got.OccurredAtMs < cutoff || retry != got.OccurredAtMs {
+				t.Errorf("cutoff=%d proxy=%d webhook=%d err=%v", cutoff, got.OccurredAtMs, retry, err)
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatal("missing post observation")
+			t.Error("slow upstream suppressed current post")
 		}
+		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleeping})
 	})
 
 	// Non-2xx responses MUST NOT fire speculative wake.

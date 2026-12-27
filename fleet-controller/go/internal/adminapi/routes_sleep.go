@@ -1267,12 +1267,18 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 
 	// If a stale event lost admission, its joiners still need independent
 	// wake decisions. Keep their original wait budget across re-admission.
-	until := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	until, _ := ctx.Deadline()
+	// Initial admission belongs to the whole flight, even if its first
+	// caller disconnects. A re-admitted joiner has only its remaining budget.
+	admission := context.Background()
 	for {
-		resp, status, err := o.admitWake(ctx, gatewayID, req, timeoutMs)
+		resp, status, err := o.admitWake(ctx, admission, gatewayID, req, timeoutMs)
 		if !errors.Is(err, errRetryWakeAdmission) {
 			return resp, status, err
 		}
+		admission = ctx
 		timeoutMs = int(time.Until(until).Milliseconds())
 		if timeoutMs <= 0 || ctx.Err() != nil {
 			return WakeResponse{}, http.StatusGatewayTimeout, &WakeHTTPError{Status: http.StatusGatewayTimeout, Code: "wake_timeout", Message: "timed out waiting for wake admission"}
@@ -1286,7 +1292,7 @@ func staleWakeEvent(ss *platformstate.GatewaySleepState, at int64) bool {
 	return at > 0 && ss.ReplayFromMs != nil && at < *ss.ReplayFromMs
 }
 
-func (o *SleepWakeOrchestrator) admitWake(ctx context.Context, gatewayID string, req WakeRequest, timeoutMs int) (WakeResponse, int, error) {
+func (o *SleepWakeOrchestrator) admitWake(ctx, admission context.Context, gatewayID string, req WakeRequest, timeoutMs int) (WakeResponse, int, error) {
 	// Fast path: join an already-in-flight single-flight wake for this gateway.
 	o.mu.Lock()
 	if existing, ok := o.inFlight[gatewayID]; ok {
@@ -1432,7 +1438,7 @@ func (o *SleepWakeOrchestrator) admitWake(ctx context.Context, gatewayID string,
 	o.mu.Unlock()
 
 	nowMs := o.now().UnixMilli()
-	beginCtx, beginCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	beginCtx, beginCancel := context.WithTimeout(admission, 10*time.Second)
 	epoch, err := o.store.BeginWakeForEvent(beginCtx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.transitionLeaseMs, req.OccurredAtMs)
 	if err != nil {
 		var fence *platformstate.FenceMismatchError
@@ -1497,6 +1503,13 @@ func (o *SleepWakeOrchestrator) admitWake(ctx context.Context, gatewayID string,
 		delete(o.inFlight, gatewayID)
 		o.mu.Unlock()
 		o.thrashLimiter.Refund(gatewayID)
+		if admission.Err() != nil {
+			// Independent callers can retry within their own deadline.
+			flight.err = errRetryWakeAdmission
+			close(flight.done)
+			close(flight.ready)
+			return WakeResponse{}, http.StatusGatewayTimeout, &WakeHTTPError{Status: http.StatusGatewayTimeout, Code: "wake_timeout", Message: "timed out waiting for wake admission"}
+		}
 		flight.err = err
 		close(flight.done)
 		close(flight.ready)
