@@ -438,16 +438,17 @@ func verifyAuditPreview(t *testing.T, ctx context.Context, archive service.Usage
 		id bytea PRIMARY KEY, binding bytea NOT NULL, completed boolean NOT NULL DEFAULT false, result jsonb)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := archive.DB.Exec(ctx, `INSERT INTO openshell_test.runtime_claims(id,binding) VALUES($1,$2)`, id[:], binding[:]); err != nil {
+	// Keep every other input valid to isolate the completion gate.
+	if _, err := archive.DB.Exec(ctx, `INSERT INTO openshell_test.runtime_claims(id,binding,result) VALUES($1,$2,$3)`, id[:], binding[:], result); err != nil {
 		t.Fatal(err)
 	}
 	policy := service.AuditPolicy{Environment: "test", TenantID: q.TenantID, BuilderID: q.BuilderID,
 		PayerRef: "candidate", Revision: 1, FromMS: q.FromMS, ToMS: q.ToMS, KeepDays: 90}
 	proofs := []service.ClockProof{proof}
-	if _, err := archive.PreviewAudit(ctx, q, proofs, policy); err == nil {
-		t.Fatal("unfinished claim accepted as a completed audit")
+	if _, err := archive.PreviewAudit(ctx, q, proofs, policy); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("expected a conflict for a populated but unfinished claim", err)
 	}
-	if _, err := archive.DB.Exec(ctx, `UPDATE openshell_test.runtime_claims SET completed=true,result=$2 WHERE id=$1`, id[:], result); err != nil {
+	if _, err := archive.DB.Exec(ctx, `UPDATE openshell_test.runtime_claims SET completed=true WHERE id=$1`, id[:]); err != nil {
 		t.Fatal(err)
 	}
 	preview, err := archive.PreviewAudit(ctx, q, proofs, policy)

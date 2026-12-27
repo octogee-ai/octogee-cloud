@@ -268,4 +268,20 @@ func previewAudits(t *testing.T, s *Service, a UsageArchive, q usage.Query, proo
 	})
 	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_retention(tenant,builder,floor_ms,keep_days,generation) VALUES ('owner','builder',0,30,1)`)
 	reject("retention too short")
+	// Cover exactly two UTC dates even during a run close to midnight.
+	// The earlier date needs one extra day to reach the common horizon.
+	window, policy := q, p
+	endDay := time.UnixMilli(q.ToMS - 1).UTC().Truncate(24 * time.Hour)
+	window.FromMS = endDay.AddDate(0, 0, -1).UnixMilli()
+	policy.FromMS = window.FromMS
+	s.mustExec(t, ctx, `UPDATE openshell_test.usage_retention SET keep_days=90 WHERE tenant='owner' AND builder='builder'`)
+	if _, err := a.PreviewAudit(ctx, window, proofs, policy); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("90 days cannot preserve both dates through the common horizon", err)
+	}
+	s.mustExec(t, ctx, `UPDATE openshell_test.usage_retention SET keep_days=91 WHERE tenant='owner' AND builder='builder'`)
+	covered, err := a.PreviewAudit(ctx, window, proofs, policy)
+	requireOK(t, err)
+	if covered.RetainUntilMS != endDay.AddDate(0, 0, 91).UnixMilli() || covered.BuilderSeconds != resumed.BuilderSeconds {
+		t.Fatal("unexpected two-day retention horizon or usage", covered)
+	}
 }
