@@ -83,7 +83,7 @@ The signed request binds the original **unpinned** launcher. The post-review man
 
 1. After independent package approval, review a separate change replacing only the `QUALIFIED_SHA256 = None` line in `worker.py` with `QUALIFIED_SHA256 = "<approved entrySHA256>"`. Use the exact lowercase hex digest and double quotes. Require a new package review for any other recipe change.
 2. From the trusted pinned checkout use `compare` on two clean assemblies again. Have the reviewer authenticate the final manifest digest independently. Supply that digest as `PINNED_MANIFEST_SHA256`. Keep the original signed request's source revision, toolchain digest, trusted public key and detached signature for the command below.
-3. Follow the [worker staging procedure](openshell-worker-image.md#prepare-a-non-serving-image) from that pinned checkout. Install the reviewed runtime tree preserving file modes. Unmount, then mount the dedicated offline filesystem read-only at its root in a private mount namespace with no nested mounts or concurrent writers. Never use the mounted volume as the verifier checkout or source of trust.
+3. Follow the [worker staging procedure](openshell-worker-image.md#prepare-a-non-serving-image) from that pinned checkout, including the locked Debian service account after staging. Install the reviewed runtime tree preserving file modes. Unmount, then mount the dedicated offline filesystem read-only at its root in a private mount namespace with no nested mounts or concurrent writers. Never use the mounted volume as the verifier checkout or source of trust.
 4. Run as root on the isolated Linux build host from the trusted pinned recipe directory.
 
 ```sh

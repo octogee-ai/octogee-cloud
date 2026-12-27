@@ -186,6 +186,53 @@ class Release(unittest.TestCase):
             path.write_bytes(pinned)
         digest = final_digest()
         self.assertEqual(proposal["proposedManifestSHA256"], digest)
+        # systemd must resolve both numeric IDs before it can run Python.
+        identity = "openshell-worker:x:59243:59243:OpenShell worker:/nonexistent:/usr/sbin/nologin\n"
+        records = {
+            "passwd": identity,
+            "group": "openshell-worker:x:59243:\n",
+            "shadow": "openshell-worker:!*:20800::::::\n",
+        }
+        for name, line in records.items():
+            account = root / "etc" / name
+            account.write_text(line)
+            account.chmod(0o640 if name == "shadow" else 0o644)
+        verify(digest)
+        for name, bad in [
+            ("passwd", ""), ("group", ""), ("shadow", ""),
+            ("passwd", identity.replace("/usr/sbin/nologin", "/bin/sh")),
+            ("passwd", identity + "other:x:0059243:1000::/:/bin/sh\n"),
+            ("passwd", identity + "other:x:1000:59243::/:/bin/sh\n"),
+            ("passwd", "other:x:1000:1000::/:/bin/sh\r" + identity),
+            ("passwd", identity.replace("\n", "\r\n")),
+            ("passwd", identity + "other:x:+59243:1000::/:/bin/sh\n"),
+            ("passwd", identity + "other:x:1000: 59243::/:/bin/sh\n"),
+            ("passwd", identity + "other:x:4295026539:1000::/:/bin/sh\n"),
+            ("passwd", identity + "other:x:1000:4294967295::/:/bin/sh\n"),
+            ("group", records["group"] + "extra:x:4295026539:\n"),
+            ("group", records["group"] + "extra:x:1000:openshell-worker\n"),
+            ("group", records["group"] + "extra:x:1000:other, openshell-worker\n"),
+            ("group", records["group"] + "extra:x:+59243:\n"),
+            ("group", records["group"] + "extra:x: 59243:\n"),
+            ("group", "openshell-worker:x:59243:other\n"),
+            ("shadow", "openshell-worker::20800::::::\n"),
+            ("shadow", "openshell-worker:!*:invalid::::::\n"),
+            ("shadow", "openshell-worker:!*:20800:::invalid:::\n"),
+            ("shadow", "openshell-worker:!*:20800:::::9223372036854775808:\n"),
+            ("shadow", "openshell-worker:!*:20800::::::invalid\n"),
+        ]:
+            account = root / "etc" / name
+            account.write_text(bad)
+            with self.subTest(account=name, case=bad), self.assertRaises(ValueError):
+                verify(digest)
+            account.write_text(records[name])
+        if os.geteuid() == 0:
+            protected = root / "etc/shadow"
+            saved = protected.stat().st_gid
+            os.chown(protected, -1, 59243)
+            with self.subTest(case="worker-readable shadow"), self.assertRaises(ValueError):
+                verify(digest)
+            os.chown(protected, -1, saved)
         verify(digest)
         moved = install.with_name("retired")
         install.rename(moved)

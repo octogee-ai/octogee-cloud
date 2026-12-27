@@ -134,6 +134,60 @@ def propose_pin(manifest, revision, toolchain, reviewer, signature):
                 proposedManifestSHA256=hashlib.sha256(encode(proposed)).hexdigest())
 
 
+def verify_account(root):
+    """Check the offline Debian identity without executing guest NSS or logging records."""
+    name = b"openshell-worker"
+    number = str(worker.UID).encode("ascii")
+
+    def records(file, fields):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with stage_image.descriptor(root / "etc" / file, flags, dir_fd=None) as fd:
+            info = os.fstat(fd)
+            worker.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                           info.st_uid == os.geteuid() and not info.st_mode & 0o022)
+            if file == "shadow":
+                worker.require(not info.st_mode & 0o007 and
+                               not (info.st_gid == worker.UID and info.st_mode & stat.S_IRGRP))
+                if sys.platform == "linux":
+                    worker.require("system.posix_acl_access" not in os.listxattr(fd))
+            else:
+                stage_image.require_worker_access(fd, read=True)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                data = stream.read(1048577)
+        worker.require(len(data) <= 1048576 and not re.search(rb"[\x00-\x09\x0b-\x1f\x7f]", data))
+        rows = [line.split(b":") for line in data.split(b"\n") if line]
+        worker.require(all(len(row) == fields and row[0] and b" " not in row[0] for row in rows))
+        worker.require(sum(row[0] == name for row in rows) == 1)
+        return rows
+
+    def unrelated(value):
+        if not value.isdigit() or len(value) > 10:
+            return False
+        identifier = int(value)
+        # uid_t and gid_t reserve the all-ones value for an invalid ID.
+        return identifier < 2**32 - 1 and identifier != worker.UID
+
+    for row in records("passwd", 7):
+        if row[0] == name:
+            worker.require(row[1:4] == [b"x", number, number] and
+                           row[5:] == [b"/nonexistent", b"/usr/sbin/nologin"])
+        else:
+            worker.require(all(unrelated(value) for value in row[2:4]))
+    for group, password, gid, members in records("group", 4):
+        if group == name:
+            worker.require(password == b"x" and gid == number and not members)
+        else:
+            worker.require(unrelated(gid) and b" " not in members and name not in members.split(b","))
+    for row in records("shadow", 9):
+        if row[0] == name:
+            worker.require(row[1].startswith((b"!", b"*")))
+            # Blank fields are unset. Keep populated aging fields within
+            # Debian amd64's signed long range and the reserved field empty.
+            worker.require(not row[8])
+            worker.require(all(not value or (value.isdigit() and len(value) <= 19 and int(value) < 2**63)
+                               for value in row[2:8]))
+
+
 def verify_staged(root, expected, revision, toolchain, reviewer, signature):
     """Compare the offline worker files to the approved pinned recipe and original review."""
     install = root / stage_image.WORKER
@@ -153,6 +207,7 @@ def verify_staged(root, expected, revision, toolchain, reviewer, signature):
     # that line, keeping every other byte of the final recipe in scope.
     original, _ = launcher_change(manifest, reverse=True)
     verify_signature(original, revision, toolchain, reviewer, signature)
+    verify_account(root)
 
     for folder, names in stage_image.FILES.items():
         for name in names:

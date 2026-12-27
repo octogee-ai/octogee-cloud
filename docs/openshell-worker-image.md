@@ -37,6 +37,18 @@ Use a trusted clean offline Debian 13 amd64 GCE root filesystem compatible with 
 desktop/image/openshell-worker/stage-image.sh /mnt/worker-candidate
 ```
 
+After staging succeeds, create the locked service identity **on the offline volume**. The stager checks that UID and GID 59243 are free. Debian 13 systemd needs a resolvable account at boot even with numeric `User=` and `Group=`. An empty reservation can fail with `217/USER` before Python starts.
+
+Require a clean base without an existing `openshell-worker` user or group, an installed `/usr/sbin/nologin` and no other source of accounts. From the trusted Linux preparation host use its `systemd-sysusers` with the explicit mount root. Keep the mount isolated throughout. Reject any collision, warning or unexpected account instead of reusing it.
+
+```sh
+systemd-sysusers --root=/mnt/worker-candidate --inline \
+  'g openshell-worker 59243' \
+  'u openshell-worker 59243:59243 "OpenShell worker" /nonexistent /usr/sbin/nologin'
+```
+
+Check the unique UID and primary GID, locked password, disabled login shell and absence of supplemental memberships. Keep this identity in the base image record. On a disposable unpinned boot with a correctly mounted test volume and private data directory, require the launcher message `OpenShell TEST worker prerequisites failed. Listener disabled.` and exit status 1. Verify no worker listener after first boot and reboot. A systemd setup failure does not exercise the launcher.
+
 After independent approval and a separate pin review, install the runtime as described above and [verify the staged files](openshell-offline-release.md#verify-the-staged-worker-files-after-the-pin-review) against both review records on a read-only mount. Keep an unpinned candidate offline.
 
 Inspect guest networking independently with the masked guest agents. The unit denies general IP access, permits only 127.0.0.1 for the internal channel plus metadata, the restricted Google APIs VIPs and the TEST pod range, and limits worker resources. The [Terraform firewall](../terraform/openshell-test/workers.tf) governs ports. Confirm the effective systemd sandbox, Secure Boot, absence of SSH and metadata script execution, and boot failure with no listener on an unqualified image.
