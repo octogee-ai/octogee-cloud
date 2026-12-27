@@ -1914,7 +1914,6 @@ func (s *Surface) BridgeMobileDesktop(browser *ws.Conn, sess Session, upstreamPa
 }
 
 type pendingControlRPC struct {
-	projecting    bool
 	category      RpcCategory
 	method        string
 	internal      bool
@@ -2125,7 +2124,6 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 
 	var wg sync.WaitGroup
 	wg.Add(2)
-	var refreshing bool
 
 	go func() {
 		defer wg.Done()
@@ -2193,36 +2191,6 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					continue
 				}
 				req = pending[id]
-				if req != nil && req.projecting {
-					mu.Unlock()
-					continue
-				}
-				// Keep the native reader and the RPC deadline live while looking
-				// up labels. Only one page per socket may trigger enrichment.
-				if b, ok := s.opts.Broker.(*HTTPBroker); ok && mobile == nil && perUser && !refreshing && req != nil && req.method == "sessions.list" {
-					if rows := dashboardChannelRows(frame); len(rows) > 0 {
-						req.projecting = true
-						refreshing = true
-						mu.Unlock()
-						wg.Go(func() {
-							b.refreshDashboardRows(ctx, sess, rows)
-							mu.Lock()
-							refreshing = false
-							if pending[id] != req {
-								mu.Unlock()
-								return
-							}
-							delete(pending, id)
-							mu.Unlock()
-							req.timer.Stop()
-							req.leaseRelease()
-							if err := browser.WriteText(SanitizeServerFrame(frame, []string{gwToken})); err != nil {
-								closeBoth("browser-closed")
-							}
-						})
-						continue
-					}
-				}
 				if req != nil {
 					delete(pending, id)
 				}
@@ -2248,6 +2216,11 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				mu.Lock()
 				nativeAdmin = admin
 				mu.Unlock()
+			}
+			if perUser && mobile == nil && req != nil && req.method == "sessions.list" {
+				if broker, ok := s.opts.Broker.(*HTTPBroker); ok {
+					broker.refreshDashboardRows(ctx, sess, dashboardChannelRows(frame))
+				}
 			}
 			if req != nil {
 				if snap := ConfigSnapshotFromGetResponse(frame, req.method); snap != nil {
@@ -2474,9 +2447,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					return
 				}
 				delete(pending, id)
-				if !pr.projecting {
-					timedOut[id] = pr.mutationLease
-				}
+				timedOut[id] = pr.mutationLease
 				mu.Unlock()
 				pr.leaseRelease()
 				_ = browser.WriteText(TimeoutErrorJSON(id))

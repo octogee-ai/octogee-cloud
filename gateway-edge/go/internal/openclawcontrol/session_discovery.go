@@ -22,6 +22,19 @@ type dashboardChannelRow struct {
 	agent, peer, channel string
 }
 
+func dashboardRoute(key string) (dashboardChannelRow, bool) {
+	parts := strings.SplitN(key, ":", 6)
+	if len(parts) != 5 || parts[0] != "agent" || parts[1] == "" || parts[2] != "mattermost" ||
+		parts[3] != "group" && parts[3] != "channel" {
+		return dashboardChannelRow{}, false
+	}
+	channel := parts[4]
+	if !dashboardMMID.MatchString(channel) {
+		return dashboardChannelRow{}, false
+	}
+	return dashboardChannelRow{agent: parts[1], peer: parts[3], channel: channel}, true
+}
+
 func dashboardChannelRows(frame map[string]any) []dashboardChannelRow {
 	if frame["ok"] != true {
 		return nil
@@ -32,18 +45,20 @@ func dashboardChannelRows(frame map[string]any) []dashboardChannelRow {
 	for _, v := range sessions {
 		row, _ := v.(map[string]any)
 		key, _ := row["key"].(string)
-		parts := strings.SplitN(key, ":", 6)
-		if len(parts) != 5 || parts[0] != "agent" || parts[1] == "" || parts[2] != "mattermost" ||
-			parts[3] != "group" && parts[3] != "channel" || !dashboardMMID.MatchString(parts[4]) {
+		route, ok := dashboardRoute(key)
+		if !ok {
 			continue
 		}
-		rows = append(rows, dashboardChannelRow{row, parts[1], parts[3], parts[4]})
+		route.row = row
+		rows = append(rows, route)
 		if len(rows) == 32 {
 			break
 		}
 	}
 	return rows
 }
+
+var dashboardBearer = regexp.MustCompile(`^[!-~]{16,}$`)
 
 // Fleet renders this exact in-cluster origin. No bearer grant is requested
 // until its destination has been established. Never follow redirects.
@@ -111,7 +126,7 @@ func (b *HTTPBroker) authorizeDashboardChannel(ctx context.Context, client *http
 		Token, CallerMmUserID string
 		Target                struct{ WorkspaceSlug, AgentID, AgentMmUserID string }
 	}
-	if !readDashboardJSON(resp, &grant) || grant.Forbidden == nil || *grant.Forbidden || strings.TrimSpace(grant.Token) == "" ||
+	if !readDashboardJSON(resp, &grant) || grant.Forbidden == nil || *grant.Forbidden || !dashboardBearer.MatchString(grant.Token) || len(grant.Token) > 4096 ||
 		!dashboardMMID.MatchString(grant.CallerMmUserID) || !dashboardMMID.MatchString(grant.Target.AgentMmUserID) ||
 		grant.Target.WorkspaceSlug != s.WorkspaceSlug || grant.Target.AgentID != r.agent {
 		return nil, false
