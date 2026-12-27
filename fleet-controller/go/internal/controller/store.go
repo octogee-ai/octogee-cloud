@@ -258,14 +258,31 @@ func (s gatewayStore) capLogin(ctx context.Context, tx pgx.Tx) (int, error) {
 	if s.owner == "shared" {
 		budget *= 2
 	}
-	var limit int
-	if err := tx.QueryRow(ctx, "SELECT rolconnlimit FROM pg_roles WHERE rolname=$1", s.login()).Scan(&limit); err != nil {
+	login := pgx.Identifier{s.login()}.Sanitize()
+	read := func() (int, error) {
+		var limit int
+		err := tx.QueryRow(ctx, "SELECT rolconnlimit FROM pg_roles WHERE rolname=$1", s.login()).Scan(&limit)
+		return limit, err
+	}
+	needsChange := func(limit int) bool {
+		return limit < 0 || limit > budget || limit == 16 || (s.owner == "shared" && limit == connectionsPerGatewayPod)
+	}
+	limit, err := read()
+	if err != nil || !needsChange(limit) {
+		return limit, err
+	}
+	// The gateway advisory lock doesn't cover an operator's direct ALTER
+	// ROLE. An optionless ALTER takes the catalog tuple lock without
+	// changing any attribute. Recheck after acquiring it so a newer hold
+	// or custom limit wins. Keep the steady-state path read-only.
+	if _, err := tx.Exec(ctx, "ALTER ROLE "+login); err != nil {
 		return 0, err
 	}
-	if limit >= 0 && limit <= budget && limit != 16 && !(s.owner == "shared" && limit == connectionsPerGatewayPod) {
-		return limit, nil
+	limit, err = read()
+	if err != nil || !needsChange(limit) {
+		return limit, err
 	}
-	_, err := tx.Exec(ctx, fmt.Sprintf("ALTER ROLE %s CONNECTION LIMIT %d", pgx.Identifier{s.login()}.Sanitize(), budget))
+	_, err = tx.Exec(ctx, fmt.Sprintf("ALTER ROLE %s CONNECTION LIMIT %d", login, budget))
 	return budget, err
 }
 
@@ -279,7 +296,7 @@ func (d *deploymentReconciler) prepareSharedLogin(ctx context.Context, root plat
 	if s.owner != "shared" {
 		return errors.New("expected shared gateway")
 	}
-	return s.withAdmin(ctx, func(tx pgx.Tx) error {
+	return s.withAdmin(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SET LOCAL search_path = pg_catalog"); err != nil {
 			return err
 		}
@@ -291,7 +308,7 @@ func (d *deploymentReconciler) prepareSharedLogin(ctx context.Context, root plat
 		}
 		var valid bool
 		if err := tx.QueryRow(ctx, `
-            SELECT current_database()=$1 AND count(*)=1 AND bool_and(
+            SELECT current_database()=$1 AND count(DISTINCT o.oid)=1 AND bool_and(
                 l.rolcanlogin AND NOT l.rolsuper AND NOT l.rolcreaterole
                 AND NOT o.rolcanlogin AND o.rolname IN ($3,$4))
             FROM pg_roles l JOIN pg_auth_members m ON m.member=l.oid
@@ -355,10 +372,10 @@ func connectAgentStore(ctx context.Context, raw string) (*pgx.Conn, error) {
 }
 
 func (s gatewayStore) provision(ctx context.Context, token string, check func() error) error {
-	return s.withAdmin(ctx, func(tx pgx.Tx) error { return s.issue(ctx, tx, token, check) })
+	return s.withAdmin(ctx, func(ctx context.Context, tx pgx.Tx) error { return s.issue(ctx, tx, token, check) })
 }
 
-func (s gatewayStore) withAdmin(ctx context.Context, run func(pgx.Tx) error) error {
+func (s gatewayStore) withAdmin(ctx context.Context, run func(context.Context, pgx.Tx) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	conn, err := connectAgentStore(ctx, s.admin)
@@ -366,7 +383,7 @@ func (s gatewayStore) withAdmin(ctx context.Context, run func(pgx.Tx) error) err
 		return errors.New("store administration connection failed")
 	}
 	defer conn.Close(ctx)
-	return pgx.BeginFunc(ctx, conn, run)
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return run(ctx, tx) })
 }
 
 func (d *deploymentReconciler) prepareGateway(ctx context.Context, root platformstate.GatewayRoot) error {

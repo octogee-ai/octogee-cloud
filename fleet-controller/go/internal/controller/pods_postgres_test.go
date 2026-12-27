@@ -796,6 +796,28 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 		}
 	})
 
+	t.Run("two grantors of one slot owner", func(t *testing.T) {
+		f := newFixture(t, true, true, false)
+		f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
+		check(t, f.cache.SyncOnce(ctx))
+		grantor := fmt.Sprintf("fixture_%x", time.Now().UnixNano())
+		_, err := pool.Exec(ctx, "CREATE ROLE "+grantor+"; GRANT "+owner+" TO "+grantor+" WITH ADMIN OPTION; SET LOCAL ROLE "+grantor+"; GRANT "+owner+" TO "+login)
+		check(t, err)
+		defer func() {
+			_, err := pool.Exec(ctx, "REVOKE "+owner+" FROM "+grantor+" CASCADE; DROP ROLE "+grantor)
+			check(t, err)
+		}()
+		var grants int
+		check(t, pool.QueryRow(ctx, "SELECT count(DISTINCT grantor) FROM pg_auth_members WHERE member=$1::text::regrole AND roleid=$2::text::regrole", login, owner).Scan(&grants))
+		if grants != 2 {
+			t.Fatalf("expected two distinct grantors, got %d", grants)
+		}
+		err = f.d.sharedReadiness(ctx, *f.root, payload)
+		if err == nil || !strings.Contains(err.Error(), "fixture-stop") || len(*f.quiesceCalls) != 2 {
+			t.Fatalf("single owner rejected: quiesce calls %v, err %v", *f.quiesceCalls, err)
+		}
+	})
+
 	t.Run("legacy standby without import receipts", func(t *testing.T) {
 		f := newFixture(t, true, true, false)
 		f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
