@@ -1964,11 +1964,10 @@ CREATE TABLE gateway_wake_receipts (
 CREATE INDEX gateway_wake_receipts_expiry ON gateway_wake_receipts(expires_at);
 
 ALTER TABLE gateway_sleep_state ADD COLUMN replay_from_ms bigint;
--- A legacy snapshot commit or wake retry has overwritten the preparation
--- time. Start at the previous wake (creation for a first sleep). Activity
--- can advance even during sleep, so it cannot establish this boundary.
+-- A legacy controller could be fast at both wake and snapshot commit.
+-- Prefer replaying older posts to dropping posts during preparation.
 UPDATE gateway_sleep_state AS s
-  SET replay_from_ms = GREATEST(1, LEAST(COALESCE(s.last_woke_at, g.created_at),
+  SET replay_from_ms = GREATEST(1, LEAST(g.created_at, s.last_woke_at,
     s.last_state_change_at, floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint))
   FROM gateways AS g WHERE s.gateway_id = g.gateway_id AND s.sleep_state <> 'awake';
 
@@ -1977,6 +1976,14 @@ UPDATE gateway_sleep_state AS s
 CREATE FUNCTION track_gateway_replay_cycle() RETURNS trigger
 LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
 BEGIN
+  -- ResumePreparation holds this transaction lock during the supervisor
+  -- call. Do not wait here while holding the row it needs to finish.
+  IF OLD.sleep_state = 'sleeping_prep' AND
+     (NEW.sleep_state, NEW.sleep_epoch, NEW.transition_owner) IS DISTINCT FROM
+     (OLD.sleep_state, OLD.sleep_epoch, OLD.transition_owner) AND
+     NOT pg_try_advisory_xact_lock(hashtextextended(TG_RELID::text || ':' || OLD.gateway_id, 0)) THEN
+    RAISE EXCEPTION 'sleep preparation in progress' USING ERRCODE = '55P03';
+  END IF;
   IF NEW.sleep_state = 'awake' THEN
     NEW.replay_from_ms := NULL;
   ELSIF OLD.sleep_state = 'awake' AND NEW.sleep_state = 'sleeping_prep' THEN
@@ -1991,7 +1998,7 @@ BEGIN
 END
 $$;
 CREATE TRIGGER gateway_replay_cycle
-  BEFORE UPDATE OF sleep_state ON gateway_sleep_state
+  BEFORE UPDATE OF sleep_state, sleep_epoch, transition_owner ON gateway_sleep_state
   FOR EACH ROW EXECUTE FUNCTION track_gateway_replay_cycle();
 `,
 	},

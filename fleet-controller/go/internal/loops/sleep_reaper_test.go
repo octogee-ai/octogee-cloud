@@ -16,6 +16,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 )
 
+func (s *fakeReaperStore) DatabaseTime(context.Context) (int64, error) { return 1798220005000, nil }
+
 type fakeReaperStore struct {
 	mu                     sync.Mutex
 	candidates             []SleepCandidate
@@ -79,7 +81,7 @@ func (s *fakeReaperStore) GetGatewayRoot(_ context.Context, gatewayID string) (*
 	return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: "running"}, nil
 }
 
-func (s *fakeReaperStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error {
+func (s *fakeReaperStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error {
 	state, err := s.GetSleepState(ctx, gatewayID)
 	if err != nil {
 		return err
@@ -88,7 +90,8 @@ func (s *fakeReaperStore) ResumePreparation(ctx context.Context, gatewayID strin
 	if err != nil {
 		return err
 	}
-	if err := resume(root, state); err != nil {
+	through, _ := s.DatabaseTime(ctx)
+	if err := resume(root, state, through); err != nil {
 		return err
 	}
 	return s.AbortSleepPrep(ctx, gatewayID, epoch, time.Now().UnixMilli(), reason)
@@ -1770,6 +1773,9 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 		var seen []int64
 		sup := &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req pwReq) (pwResp, error) {
 			mu.Lock()
+			if req.WokeAtMs != 1798220005000 {
+				t.Errorf("recovery used controller clock: %+v", req)
+			}
 			seen = append(seen, req.SleptAtMs)
 			mu.Unlock()
 			return pwResp{Ready: true, Epoch: req.Epoch}, nil
@@ -2348,7 +2354,7 @@ func TestIdleSleepFailedFreezeRespectsCurrentLease(t *testing.T) {
 				}
 			}
 			sup := &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-				if req.SleptAtMs != boundary {
+				if req.SleptAtMs != boundary || req.WokeAtMs != 1798220005000 {
 					t.Errorf("resume from %d, want %d", req.SleptAtMs, boundary)
 				}
 				return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil

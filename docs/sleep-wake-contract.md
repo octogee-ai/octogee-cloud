@@ -36,8 +36,8 @@ awake ──(BeginSleepPrep, epoch++)──► sleeping_prep ──(CommitSleepi
 
 Before disconnecting, the controller records the start of preparation in
 `replay_from_ms`. Restore and recovery use that same lower bound through retries,
-release changes and leadership changes. Older snapshots retain the best available
-transition time at upgrade. A successful wake or aborted preparation clears it.
+release changes and leadership changes. Legacy snapshots replay conservatively from gateway
+creation because the previous controller clock could have been fast. A successful wake or aborted preparation clears it.
 
 Successful Mattermost mutations and signed webhook events advance the due wake
 deadline for a sleeping, preparing or waking gateway. The earliest request wins
@@ -133,7 +133,7 @@ Idempotent, single-flighted wake request on the leader `fleet-controller`.
 ```
 
 - `reason` (required): `"http" | "ws" | "mattermost_post" | "mattermost_callback" | "schedule" | "migration" | "admin"`
-- Async Mattermost wakes can carry `occurredAtMs`. The API uses signed event age and a sampled PostgreSQL clock. A second sample narrows the uncertainty of a slow query. If the event could be inside the replay window, prefer waking. PostgreSQL pins each webhook fingerprint to the first observation across retries and replicas. A proxy response with matching post metadata shares the same fingerprint. Failed first inserts return 503. A bounded cache keeps up to 1,024 failed timestamps on that replica. A retry on another replica during a database outage can cause an extra wake. The API collects expired fingerprints on later deliveries after the ten-minute signature window. The controller ignores events before the active replay window. A gateway already sleeping during upgrade replays from its last wake or creation, so the first recovery may include older events. During rolling upgrades the durable deadline still works if a previous controller rejects the new field.
+- Async Mattermost wakes can carry `occurredAtMs`. The API uses signed event age and a sampled PostgreSQL clock. A second sample narrows the uncertainty of a slow query. If the event could be inside the replay window, prefer waking. PostgreSQL pins each webhook fingerprint to the first observation across retries and replicas. A proxy response with matching post metadata shares the same fingerprint. Failed first inserts return 503. A bounded cache keeps up to 1,024 pending or failed timestamps on that replica. A retry on another replica during a database outage can cause an extra wake. The API collects expired fingerprints on later deliveries after the ten-minute signature window. The controller ignores events before the active replay window. A gateway already sleeping during upgrade replays from creation or an earlier recorded transition, so the first recovery may include older events. During rolling upgrades the durable deadline still works if a previous controller rejects the new field.
 - `timeoutMs` (optional): positive integer, default `15000`, server ceiling `30000`.
 - `async` (optional): boolean, default `false`. When `true` (used by `octogee-api` post-2xx speculative wake), starts the wake asynchronously and returns `202 Accepted` without blocking for readiness.
 

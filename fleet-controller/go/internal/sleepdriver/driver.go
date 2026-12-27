@@ -196,12 +196,28 @@ func NewFromConfig(cfg EnvConfig, client KubeRESTClient, transport kube.HTTPTran
 	}
 }
 
+// ReplayClock keeps both ends of the replay window on the same clock,
+// independent of controller wall time and transition lease calculations.
+type ReplayClock interface {
+	DatabaseTime(context.Context) (int64, error)
+}
+
+func PostWake(ctx context.Context, clock ReplayClock, supervisor SupervisorLifecycleClient, origin string, target GatewaySleepTarget, req PostWakeRequest) (PostWakeResponse, error) {
+	at, err := clock.DatabaseTime(ctx)
+	if err != nil {
+		return PostWakeResponse{}, fmt.Errorf("sample replay clock: %w", err)
+	}
+	req.WokeAtMs = max(req.SleptAtMs, at)
+	return supervisor.PostWake(ctx, origin, target, req)
+}
+
 // PreparationLease is read again after a failed freeze. A former owner
 // must not resume the pod even when its subsequent abort would be fenced.
 type PreparationLease struct {
 	Root                *platformstate.GatewayRoot
 	State               *platformstate.GatewaySleepState
 	Owner, GatewayOwner string
+	ReplayThroughMs     int64
 }
 
 func (l PreparationLease) remaining(target GatewaySleepTarget, now int64) time.Duration {
@@ -239,7 +255,7 @@ func ResumeAfterFailedSleep(ctx context.Context, supervisor SupervisorLifecycleC
 	defer cancel()
 	result, err := supervisor.PostWake(recovery, target.PreviousOrigin, target, PostWakeRequest{
 		Epoch: target.SleepEpoch, GatewayID: target.GatewayID, WakeMode: target.WakeMode,
-		SleptAtMs: lease.State.ReplayFrom(), WokeAtMs: now, LastSeenPostByChannel: posts,
+		SleptAtMs: lease.State.ReplayFrom(), WokeAtMs: max(lease.State.ReplayFrom(), lease.ReplayThroughMs), LastSeenPostByChannel: posts,
 	})
 	if err != nil {
 		return err

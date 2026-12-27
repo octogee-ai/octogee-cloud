@@ -361,7 +361,10 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if err := store.SleepState.AbortSleepPrep(ctx, "gw-sleep-1", 999, 2200, "wrong-epoch"); !errors.As(err, &fenceErr) {
 		t.Fatalf("AbortSleepPrep wrong epoch expected FenceMismatchError, got %v", err)
 	}
-	if err := store.ResumePreparation(ctx, "gw-sleep-1", epoch1, "failed freeze", func(root *GatewayRoot, state *GatewaySleepState) error {
+	if err := store.ResumePreparation(ctx, "gw-sleep-1", epoch1, "failed freeze", func(root *GatewayRoot, state *GatewaySleepState, through int64) error {
+		if through < state.ReplayFrom() {
+			t.Errorf("inverted replay window: %d < %d", through, state.ReplayFrom())
+		}
 		// A concurrent stop must wait for the awake commit. In contrast the
 		// webhook foreign key check and deadline update must remain available.
 		var id string
@@ -371,6 +374,9 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 		}
 		webhook, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
+		if _, err := store.SleepState.ClaimExpiredSleepPrep(webhook, root.GatewayID, epoch1, "leader-b", 2600, 3100); SQLState(err) != "55P03" {
+			t.Errorf("concurrent takeover not fenced during resume: %v", err)
+		}
 		at, err := store.SleepState.RememberWebhookTime(webhook, root.GatewayID, [32]byte{3}, state.ReplayFrom())
 		if err != nil {
 			return err
@@ -613,6 +619,15 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if cur, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || cur == nil || cur.NextScheduledWakeAt == nil || *cur.NextScheduledWakeAt >= posted+60000 {
 		t.Errorf("fast producer failed to advance the automation deadline: %+v %v", cur, err)
 	}
+	key := [32]byte{5}
+	first, err := store.SleepState.RememberWebhookTime(ctx, "gw-sleep-1", key, fast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Advance the database clock past the first observation before the next cycle.
+	if _, err := store.Pool().Exec(ctx, "SELECT pg_sleep(0.005)"); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.SleepState.AbortSleepPrep(ctx, "gw-sleep-1", skewEpoch, fast+1, "restart"); err != nil {
 		t.Fatal(err)
 	}
@@ -642,6 +657,10 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	// A slow legacy controller must not move the cutoff into a previous cycle.
 	if current.ReplayFrom() < posted {
 		t.Errorf("slow controller admitted previous cycle: %d < %d", current.ReplayFrom(), posted)
+	}
+	retry, err := store.SleepState.RememberWebhookTime(ctx, "gw-sleep-1", key, fast+1)
+	if err != nil || first != retry || retry >= current.ReplayFrom() {
+		t.Errorf("fast producer crossed replay boundary: first=%d retry=%d boundary=%d err=%v", first, retry, current.ReplayFrom(), err)
 	}
 	// A delayed writer from the previous cycle must not wake this one.
 	if err := store.SleepState.RequestMattermostWake(ctx, "gw-sleep-1", posted-1); err != nil {
@@ -729,7 +748,8 @@ func TestPostgresSleepUpgradeAfterCommitAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	// Exercise the actual upgrade SQL against a v41 snapshot and a later wake retry.
+	// The retry's controller was already fast at the previous wake.
+	// Both timestamps it wrote are later than the actual post at 3050.
 	_, err = tx.Exec(ctx, Qualify(`SET LOCAL search_path TO $schema;
  DROP TABLE gateway_wake_receipts;
  DROP TRIGGER gateway_replay_cycle ON gateway_sleep_state;
@@ -738,7 +758,7 @@ func TestPostgresSleepUpgradeAfterCommitAndRetry(t *testing.T) {
  INSERT INTO gateways(gateway_id,created_at,created_by,updated_at,updated_by,latest_release,desired_release,desired_status,config_schema_version,gateway_class,image_profile)
  SELECT id,1000,'test',1000,'test',1,1,'running',1,'isolated','isolated' FROM (VALUES ('snapshot'),('retry')) AS ids(id);
  INSERT INTO gateway_sleep_state(gateway_id,sleep_state,last_activity_at,last_state_change_at,last_woke_at)
- VALUES ('snapshot','sleeping',1500,3100,NULL),('retry','waking',4500,4200,2000);`, store.Schema())+Migrations[41].SQL)
+ VALUES ('snapshot','sleeping',1500,3100,NULL),('retry','waking',4500,4200,3900);`, store.Schema())+Migrations[41].SQL)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -275,6 +275,18 @@ func (*unavailableSleepLookup) GetGatewaySleepState(context.Context, string) (*p
 	return nil, context.DeadlineExceeded
 }
 
+type overlappingWebhookStore struct {
+	*sleepWakeProxyFakeStore
+	observations chan time.Time
+	release      chan struct{}
+}
+
+func (s *overlappingWebhookStore) RecordMattermostWebhook(_ context.Context, _ string, at time.Time, _ [32]byte) (int64, error) {
+	s.observations <- at
+	<-s.release
+	return 0, context.DeadlineExceeded
+}
+
 func TestSleepMattermostWebhookReceiver(t *testing.T) {
 	const (
 		secret   = "octogee-wake-hmac-test-secret-0123456789"
@@ -355,6 +367,32 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 	}
 
 	tsNow := strconv.FormatInt(now.UnixMilli(), 10)
+
+	t.Run("overlapping signed retry keeps the first observation", func(t *testing.T) {
+		blocked := &overlappingWebhookStore{store, make(chan time.Time, 2), make(chan struct{})}
+		original := h
+		received := now
+		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, Secret: secret, Now: func() time.Time { return received }})
+		body := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)
+		sig := signMattermostWakeTest(secret, tsNow, body)
+		done := make(chan int, 2)
+		send := func() { done <- sendSigned(body, tsNow, sig).Code }
+		go send()
+		first := <-blocked.observations
+		received = now.Add(time.Second)
+		go send()
+		second := <-blocked.observations
+		close(blocked.release)
+		for range 2 {
+			if code := <-done; code != http.StatusServiceUnavailable {
+				t.Errorf("status %d", code)
+			}
+		}
+		h = original
+		if !first.Equal(now) || !second.Equal(first) {
+			t.Errorf("observations %v and %v", first, second)
+		}
+	})
 
 	store.durableOffset = 17
 	// 2. Valid metadata-only events wake sleeping / sleeping_prep / waking gateways.

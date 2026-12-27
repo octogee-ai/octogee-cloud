@@ -23,6 +23,8 @@ import (
 
 const testValidSleepJWT = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6ZGVmYXVsdDpnYXRld2F5LXJvdXRlciJ9.c2lnbmF0dXJlMTIzNDU2Nzg5MDEyMzQ1Njc4OTA"
 
+func (s *fakeSleepWakeStore) DatabaseTime(context.Context) (int64, error) { return 1798220000000, nil }
+
 type fakeSleepWakeStore struct {
 	mu                   sync.Mutex
 	precondition         *WakePreconditionState
@@ -84,12 +86,13 @@ func (s *fakeSleepWakeStore) CheckSleepPreconditions(_ context.Context, gatewayI
 	return &cp, nil
 }
 
-func (s *fakeSleepWakeStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error {
+func (s *fakeSleepWakeStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error {
 	live, err := s.CheckSleepPreconditions(ctx, gatewayID)
 	if err != nil {
 		return err
 	}
-	if err := resume(&live.Root, live.SleepState); err != nil {
+	through, _ := s.DatabaseTime(ctx)
+	if err := resume(&live.Root, live.SleepState, through); err != nil {
 		return err
 	}
 	return s.AbortSleepPrep(ctx, gatewayID, epoch, time.Now().UnixMilli(), reason)
@@ -699,7 +702,14 @@ func TestSleepWakeSingleFlightRebindsWriterAsyncAndThrashRateLimit(t *testing.T)
 			}, nil
 		},
 	}
-	sup := &fakeSupervisorClient{}
+	boundary := int64(1798219999500)
+	store.sleepState.ReplayFromMs = &boundary
+	sup := &fakeSupervisorClient{postWakeFn: func(_ context.Context, _ string, _ sleepdriver.GatewaySleepTarget, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+		if req.SleptAtMs != boundary || req.WokeAtMs != 1798220000000 {
+			t.Errorf("slow controller replay: %+v", req)
+		}
+		return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch, PodUID: "supervisor-confirmed-pod-uid-42"}, nil
+	}}
 	orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{
 		Store:        store,
 		Driver:       drv,
@@ -1908,7 +1918,7 @@ func TestSleepRecoveryAfterUncertainPreparation(t *testing.T) {
 					return sleepdriver.PrepareSleepResponse{Ready: true, Epoch: 4, LastSeenPostByChannel: map[string]string{"dm": "p1"}}, nil
 				},
 				postWakeFn: func(_ context.Context, _ string, _ sleepdriver.GatewaySleepTarget, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
-					if req.Epoch != 4 || req.SleptAtMs != 2850 || (!tc.prepareLost && req.LastSeenPostByChannel["dm"] != "p1") {
+					if req.Epoch != 4 || req.SleptAtMs != 2850 || req.WokeAtMs != 1798220000000 || (!tc.prepareLost && req.LastSeenPostByChannel["dm"] != "p1") {
 						t.Fatalf("recovery lost cursor: %+v", req)
 					}
 					if tc.resumeLost {
@@ -1949,6 +1959,16 @@ func TestSleepRecoveryAfterUncertainPreparation(t *testing.T) {
 	}
 }
 
+type newPreparationStore struct{ *fakeSleepWakeStore }
+
+func (s newPreparationStore) RequestMattermostWake(ctx context.Context, id string, at int64) error {
+	// Cycle A finished between the precondition check and the write.
+	s.sleepState.SleepEpoch++
+	boundary := int64(9050)
+	s.sleepState.ReplayFromMs = &boundary
+	return s.fakeSleepWakeStore.RequestMattermostWake(ctx, id, at)
+}
+
 func TestMattermostPostDuringSleepPrep(t *testing.T) {
 	store := &fakeSleepWakeStore{
 		precondition: &WakePreconditionState{Root: platformstate.GatewayRoot{GatewayID: "iso", GatewayClass: "isolated", DesiredStatus: "running"}},
@@ -1966,9 +1986,15 @@ func TestMattermostPostDuringSleepPrep(t *testing.T) {
 		t.Errorf("delayed dispatch armed a new preparation: %+v %v", store.sleepState, err)
 	}
 	_, status, err := orch.Wake(t.Context(), "iso", WakeRequest{Reason: "mattermost_post", Async: true})
-	if err != nil || status != http.StatusAccepted || store.sleepState.NextScheduledWakeAt == nil || *store.sleepState.NextScheduledWakeAt != 9100 || drv.restoreCalls.Load() != 0 {
+	if err != nil || status != http.StatusAccepted || store.sleepState.NextScheduledWakeAt == nil || *store.sleepState.NextScheduledWakeAt != boundary || drv.restoreCalls.Load() != 0 {
 		t.Fatalf("expected deferred wake before snapshot completion, got %d %v state=%+v", status, err, store.sleepState)
 	}
+	store.sleepState.NextScheduledWakeAt = nil
+	orch.store = newPreparationStore{store}
+	if _, status, err := orch.Wake(t.Context(), "iso", WakeRequest{Reason: "mattermost_post", Async: true}); err != nil || status != http.StatusAccepted || store.sleepState.NextScheduledWakeAt != nil {
+		t.Errorf("untimed request crossed into newer preparation: status=%d err=%v state=%+v", status, err, store.sleepState)
+	}
+
 }
 
 func (s *fakeSleepWakeStore) RequestMattermostWake(_ context.Context, _ string, at int64) error {
@@ -1981,4 +2007,38 @@ func (s *fakeSleepWakeStore) RequestMattermostWake(_ context.Context, _ string, 
 		s.sleepState.NextScheduledWakeAt = &at
 	}
 	return nil
+}
+
+func TestSleepWakeStaleEventDoesNotFailJoiner(t *testing.T) {
+	start := int64(1000)
+	store := &fakeSleepWakeStore{
+		precondition: &WakePreconditionState{Root: platformstate.GatewayRoot{GatewayID: "iso", GatewayClass: "isolated", DesiredStatus: "running", DesiredRelease: 1}},
+		sleepState:   &platformstate.GatewaySleepState{GatewayID: "iso", SleepState: platformstate.SleepStateSleeping, SleepEpoch: 1, ReplayFromMs: &start, WakeMode: platformstate.WakeModeColdBoot},
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	store.beginWakeFn = func(ctx context.Context, id, owner string, at, deadline int64) (int64, error) {
+		close(entered)
+		<-release
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		next := int64(2000)
+		store.sleepState.ReplayFromMs = &next
+		store.sleepState.SleepEpoch = 3
+		store.beginWakeFn = nil
+		return 0, &platformstate.FenceMismatchError{Fence: "sleepState", Expected: "sleeping", Actual: "sleeping"}
+	}
+	driver := &fakeSleepDriver{}
+	o := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: driver, ThrashLimit: 1})
+	stale, joined := make(chan int, 1), make(chan int, 1)
+	go func() {
+		_, status, _ := o.Wake(t.Context(), "iso", WakeRequest{Async: true, Reason: "mattermost_post", OccurredAtMs: 1100})
+		stale <- status
+	}()
+	<-entered
+	go func() { _, status, _ := o.Wake(t.Context(), "iso", WakeRequest{Reason: "http"}); joined <- status }()
+	waitForFlightWaiters(t, o, "iso", 1)
+	close(release)
+	if a, b := <-stale, <-joined; a != http.StatusAccepted || b != http.StatusOK || driver.restoreCalls.Load() != 1 {
+		t.Errorf("stale=%d joined=%d restores=%d", a, b, driver.restoreCalls.Load())
+	}
 }

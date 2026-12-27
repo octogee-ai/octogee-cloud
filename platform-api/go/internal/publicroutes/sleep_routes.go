@@ -358,10 +358,11 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 	}
 
 	// A database outage can prevent even the fingerprint insert. Keep a
-	// bounded, per-replica fallback for those failed deliveries only. Never
+	// bounded, per-replica fallback for pending and failed deliveries. Never
 	// acknowledge a webhook on the strength of this cache.
 	var mu sync.Mutex
-	failed := make(map[[32]byte]time.Time)
+	type observation struct{ at, expires time.Time }
+	pending := make(map[[32]byte]observation)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
@@ -433,27 +434,29 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 		key := payload.fingerprint()
 		observed := received.Add(-age)
 		mu.Lock()
-		if first, ok := failed[key]; ok && first.Before(observed) {
-			observed = first
+		// Reserve before entering the store. Another delivery can race a
+		// blocked first insert, including one that eventually fails.
+		if len(pending) >= 1024 {
+			for k, entry := range pending {
+				if received.After(entry.expires) {
+					delete(pending, k)
+				}
+			}
+		}
+		prior, ok := pending[key]
+		if ok && prior.at.Before(observed) {
+			observed = prior.at
+		}
+		if ok || len(pending) < 1024 {
+			pending[key] = observation{observed, received.Add(2 * mattermostWebhookReplaySkew)}
 		}
 		mu.Unlock()
 		occurredAtMs, err := deps.Store.RecordMattermostWebhook(r.Context(), gwID, observed, key)
-		mu.Lock()
 		if err == nil {
-			delete(failed, key)
-		} else {
-			if len(failed) >= 1024 {
-				for k, at := range failed {
-					if received.Sub(at) > 2*mattermostWebhookReplaySkew {
-						delete(failed, k)
-					}
-				}
-			}
-			if prior, ok := failed[key]; (!ok && len(failed) < 1024) || (ok && observed.Before(prior)) {
-				failed[key] = observed
-			}
+			mu.Lock()
+			delete(pending, key)
+			mu.Unlock()
 		}
-		mu.Unlock()
 		if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "wake_persistence_failed")
 			return

@@ -265,7 +265,7 @@ func sleepStateKey(gatewayID string) RecordKey {
 // ResumePreparation serializes a failed-freeze resume with stop, retirement
 // and pod replacement. A supervisor call cannot be retried by the transaction.
 // Leave the sleep row writable for incoming posts during the bounded RPC.
-func (s *Store) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*GatewayRoot, *GatewaySleepState) error) error {
+func (s *Store) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*GatewayRoot, *GatewaySleepState, int64) error) error {
 	return s.Transaction(ctx, TransactionOptions{Label: "sleep.resume-preparation", readCommitted: true, MaxAttempts: 1, IdleInTxSessionTimeout: "40s"}, func(tx *Store) error {
 		// A webhook insert takes KEY SHARE on the gateway. Only serialize
 		// changes to the root itself. The final epoch CAS fences the sleep row.
@@ -277,6 +277,16 @@ func (s *Store) ResumePreparation(ctx context.Context, gatewayID string, epoch i
 			return &MissingRecordError{Record: sleepStateKey(gatewayID)}
 		}
 		root := decodeGatewayRootRow(rows[0])
+		// Match the transition trigger, including on old controllers. Acquire
+		// before reading so a prior takeover is visible under READ COMMITTED.
+		var acquired bool
+		if err := tx.SleepState.session.QueryRow(ctx, "sleepState.lockPreparation",
+			`SELECT pg_try_advisory_xact_lock(hashtextextended('$schema.gateway_sleep_state'::regclass::oid::text || ':' || $1::text, 0))`, gatewayID).Scan(&acquired); err != nil {
+			return err
+		}
+		if !acquired {
+			return fmt.Errorf("sleep preparation is changing")
+		}
 		state, err := tx.SleepState.Get(ctx, gatewayID)
 		if err != nil {
 			return err
@@ -284,7 +294,11 @@ func (s *Store) ResumePreparation(ctx context.Context, gatewayID string, epoch i
 		if state == nil || state.SleepEpoch != epoch || state.SleepState != SleepStateSleepingPrep {
 			return fmt.Errorf("preparation changed before resume")
 		}
-		if err := resume(root, state); err != nil {
+		through, err := tx.SleepState.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		if err := resume(root, state, through); err != nil {
 			return err
 		}
 		at, err := tx.SleepState.DatabaseTime(ctx)
@@ -295,7 +309,7 @@ func (s *Store) ResumePreparation(ctx context.Context, gatewayID string, epoch i
 	})
 }
 
-// DatabaseTime uses the replay clock for untimed wakes from older API replicas.
+// DatabaseTime samples the same clock as replay boundaries and wake receipts.
 func (r *SleepStateRepo) DatabaseTime(ctx context.Context) (int64, error) {
 	var now int64
 	err := r.session.QueryRow(ctx, "sleepState.databaseTime", `SELECT floor(extract(epoch FROM statement_timestamp())*1000)::bigint`).Scan(&now)
@@ -1325,7 +1339,8 @@ func (r *SleepStateRepo) RememberWebhookTime(ctx context.Context, gatewayID stri
    )
  )
  INSERT INTO $schema.gateway_wake_receipts AS saved (gateway_id,event_key,occurred_at_ms,expires_at)
- VALUES ($1,$2,$3,floor(extract(epoch FROM statement_timestamp())*1000)::bigint+600000)
+ VALUES ($1,$2,LEAST($3::bigint,floor(extract(epoch FROM statement_timestamp())*1000)::bigint),
+   floor(extract(epoch FROM statement_timestamp())*1000)::bigint+600000)
  ON CONFLICT (gateway_id,event_key) DO UPDATE SET expires_at = GREATEST(saved.expires_at,EXCLUDED.expires_at)
  RETURNING occurred_at_ms`, gatewayID, key[:], observed).Scan(&at)
 	return at, err
