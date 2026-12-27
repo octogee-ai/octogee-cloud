@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduce the historical, unsigned request. No signing key, publish step or VM.
+# Reproduce the historical workspace record. No signing key, publish step or VM.
 set -euo pipefail
 umask 077
 if (( $# < 1 || $# > 2 || EUID == 0 )); then
@@ -74,7 +74,7 @@ body = json.loads(Path(sys.argv[1]).read_bytes())
 summary = """### OpenShell workspace package reproduction
 
 Two isolated Linux amd64 assemblies matched the recorded request. Staging tests used simulated mounts.
-This checks reproducibility only. The worker still needs a release signature and separate boot qualification.
+This checks reproducibility only. Verify the main build attestation, launcher review and boot evidence separately.
 
 | Input or result | Digest |
 | --- | --- |
@@ -86,7 +86,7 @@ for name, value in (
     ("Runtime payload", body["manifest"]["payloadSHA256"]),
     ("Entry", body["manifest"]["entrySHA256"]),
     ("Manifest", body["manifestSHA256"]),
-    ("Unsigned request", sys.argv[2]),
+    ("Workspace record", sys.argv[2]),
 ):
     summary += f"| {name} | `{value}` |\n"
 print(summary)

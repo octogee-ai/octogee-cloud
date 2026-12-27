@@ -17,11 +17,11 @@ Require success before using the file. Independently verify the source revision,
 python3 -IB release_kit.py verify "$FIRST" "$REVIEWED_MANIFEST_SHA256"
 ```
 
-A matching digest only checks integrity. Require an independent review before proposing a launcher pin.
+A matching digest only checks integrity. Use normal Cloud PR review and verify the GitHub build attestation before proposing a launcher pin.
 
-## Verify an independent package review
+## Verify GitHub build provenance
 
-The [unsigned December 26 request](openshell-releases/workspace-entry-8f3991846.json) records two matching local assemblies of the workspace-only Linux amd64 runtime. Both used the following source and packaging environment on one host. Each ran as an unprivileged user in a separate network-disabled container with a fresh private working directory. Both used the same read-only inputs, including the pinned Linux 0.1.12 gateway archive, four locked wheels and six pinned protobuf files. No boot image was built. This request carries **no approval**.
+The [December 26 package record](openshell-releases/workspace-entry-8f3991846.json) records two matching local assemblies of the workspace-only Linux amd64 runtime. Both used the following source and packaging environment on one host. Each ran as an unprivileged user in a separate network-disabled container with a fresh private working directory. Both used the same read-only inputs, including the pinned Linux 0.1.12 gateway archive, four locked wheels and six pinned protobuf files. No boot image was built. The JSON alone carries no approval.
 
 ```sh
 SOURCE_REVISION=8f39918468649d42dbf03798c0966349613b7c58
@@ -36,9 +36,7 @@ python3 -IB release_kit.py request-review "$FIRST" "$SECOND" \
 sha256sum candidate-review.json
 ```
 
-On the December 26 candidate the request SHA-256 was `e5ab226ec3b3054f9a8d497691a9cf01dc5c8108e9c6357713b22723799a4ed7`. Compare the exact bytes, including the final newline. The independent reviewer must authenticate the source and toolchain, reproduce the package on a separately trusted host, compare the request and inspect the stage policy. If approving the proposed TEST workspace entry, the reviewer supplies a detached Ed25519 signature over the entire canonical request through the release process. Keep signing keys outside the workspace.
-
-The [reproduction workflow](../.github/workflows/openshell-package.yml) checks out that historical revision, runs two Linux amd64 builds with networking disabled, exercises staging with simulated mounts, and compares the canonical request byte for byte. Its job summary records the input and result digests. This evidence cannot substitute for an independent signature or boot acceptance.
+On the December 26 candidate the request SHA-256 was `e5ab226ec3b3054f9a8d497691a9cf01dc5c8108e9c6357713b22723799a4ed7`. Compare the exact bytes, including the final newline. Use the Cloud review of the recipe, release inputs and staging policy. The [reproduction workflow](../.github/workflows/openshell-package.yml) checks out the historical revision, runs two Linux amd64 builds without networking, exercises staging with simulated mounts and compares the record byte for byte. On a push to Cloud main, a separate GitHub-hosted job then attests the canonical record. That record binds the entry, payload, gateway archive and recipe hashes. Pull requests cannot publish a release attestation. The attestation proves build provenance. The launcher pin still gets a separate code review. Builders provide no release credentials or approval.
 
 To repeat the proof on a separate trusted Linux amd64 host, use a checkout containing the source commit. Install Docker, curl, Git, sha256sum and a Python 3.13 environment with pip and cryptography. Run unprivileged from the repository root. The script streams only the archived recipe and hash-checked package inputs through standard input. Each build uses a nonzero container UID and a private 512 MiB temporary filesystem. Rootless Docker needs no host bind mounts or permission changes. The first form downloads pinned inputs before assembly. The second requires the exact packaging image in the local Docker cache and a dedicated directory containing the locked wheels, gateway archive and protobuf files.
 
@@ -47,18 +45,30 @@ bash desktop/image/openshell-worker/reproduce.sh .
 bash desktop/image/openshell-worker/reproduce.sh . "$INPUTS"
 ```
 
-Obtain the authorized reviewer's current 32-byte Ed25519 public key as 64 lowercase hex characters from a separate trusted channel. Never accept a key from the package, signature sender or build job. Supply the independently checked revision, packaging image digest and raw 64-byte signature file. The verifier rebuilds the signed statement from the local runtime and recipe without executing the runtime.
+On a trusted connected host, verify the reviewed Cloud merge and successful push run in GitHub. Set `CLOUD_BUILD_SHA` to that full commit, independently of the supplied bundle. It differs from the historical recipe revision. From the matching checkout root, use a trusted installation of the [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) with current public trust roots. Run in a private workspace.
+
+```sh
+record=docs/openshell-releases/workspace-entry-8f3991846.json
+gh attestation verify "$record" --repo octogee-ai/octogee-cloud \
+  --cert-identity https://github.com/octogee-ai/octogee-cloud/.github/workflows/openshell-package.yml@refs/heads/main \
+  --source-ref refs/heads/main --source-digest "$CLOUD_BUILD_SHA" --deny-self-hosted-runners
+gh attestation download "$record" --repo octogee-ai/octogee-cloud
+```
+
+Transfer the downloaded JSONL bundle as `BUNDLE`. Provision `TRUSTED_ROOT` independently on the verifier host using `gh attestation trusted-root` through the trusted administration channel. Never accept roots, verifier binaries, PATH entries or the approved build SHA from the package, bundle or mounted image. Check current repository ownership and refresh roots before each offline release. Offline verification cannot detect a repository transfer or a withdrawn approval by itself.
+
+From the trusted recipe directory with GitHub CLI on a trusted PATH, verify the reconstructed record offline. Neither the package nor mounted files supply executable verifier code.
 
 ```sh
 python3 -IB release_kit.py verify-review "$FIRST" "$SOURCE_REVISION" \
-  "$PACKAGING_IMAGE_SHA256" "$TRUSTED_REVIEWER_KEY_HEX" "$SIGNATURE_FILE"
+  "$PACKAGING_IMAGE_SHA256" "$CLOUD_BUILD_SHA" "$TRUSTED_ROOT" "$BUNDLE"
 ```
 
-Stop on any mismatch, revoked key, missing approval or ambiguous source. A matching signature only records review of this package. It cannot qualify a base image, modify the launcher or grant access. A separate reviewed change must pin the entry digest in `worker.py`. Regenerate and review the resulting changed manifest before staging. Never use a CI fixture digest as an approved release pin. Verify boot, recovery and withdrawal separately under the [worker image procedure](openshell-worker-image.md).
+Stop on any mismatch, missing review, stale trust roots or ambiguous source. A successful verification cannot qualify the OS image, change the launcher or grant access. Never use a CI fixture digest as an approved release pin. Verify boot, recovery and withdrawal separately under the [worker image procedure](openshell-worker-image.md).
 
 ## Prepare a launcher proposal
 
-The operator signed off on the proposed workspace-only package. [Hosted reproduction run 52115890505](https://github.com/octogee-ai/octogee-cloud/actions/runs/52115890505) independently matched the recorded request. That signoff covers this candidate only. Release authority still requires the detached reviewer signature, a separately reviewed launcher change and boot qualification.
+The operator signed off on the proposed workspace-only package. [Hosted reproduction run 52115890505](https://github.com/octogee-ai/octogee-cloud/actions/runs/52115890505) independently matched the recorded request. That signoff covers this candidate only. Require verified GitHub provenance, a separately reviewed launcher change and boot qualification.
 
 | December 26 candidate | SHA-256 |
 | --- | --- |
@@ -68,31 +78,31 @@ The operator signed off on the proposed workspace-only package. [Hosted reproduc
 | Unpinned manifest | `3ca4c52dce3892319f08633a76de84fcf37ee07de38e8c27ca7142625bcc6d47` |
 | Original request | `e5ab226ec3b3054f9a8d497691a9cf01dc5c8108e9c6357713b22723799a4ed7` |
 
-After receiving the authorized signature, run the following command from the trusted unpinned recipe directory.
+After verifying the Cloud build, run the following command from the trusted unpinned recipe directory.
 
 ```sh
 python3 -IB release_kit.py propose-pin "$FIRST" "$SECOND" "$SOURCE_REVISION" \
-  "$PACKAGING_IMAGE_SHA256" "$TRUSTED_REVIEWER_KEY_HEX" "$SIGNATURE_FILE"
+  "$PACKAGING_IMAGE_SHA256" "$CLOUD_BUILD_SHA" "$TRUSTED_ROOT" "$BUNDLE"
 ```
 
-The command compares both packages and verifies the signature over the original canonical request. It writes a JSON proposal to standard output with the request digest, one-line launcher change, proposed manifest and proposed manifest digest. It leaves the checkout and packages unchanged. Compare the request digest with the independently verified original and review the proposed change. Never feed proposal output directly into staging as an approved digest.
+The command compares both packages and verifies GitHub provenance for the original canonical request. It writes a JSON proposal to standard output with the request digest, one-line launcher change, proposed manifest and proposed manifest digest. It leaves the checkout and packages unchanged. Compare the request digest with the independently verified original and review the proposed change. Never feed proposal output directly into staging as an approved digest.
 
 ## Verify the staged worker files after the pin review
 
-The signed request binds the original **unpinned** launcher. The post-review manifest changes when the launcher is pinned. Keep both records. The current request is unsigned and the current launcher will fail this check.
+The attested record binds the original **unpinned** launcher. The post-review manifest changes when the launcher is pinned. Keep both records. An unpinned launcher fails this check.
 
-1. After independent package approval, review a separate change replacing only the `QUALIFIED_SHA256 = None` line in `worker.py` with `QUALIFIED_SHA256 = "<approved entrySHA256>"`. Use the exact lowercase hex digest and double quotes. Require a new package review for any other recipe change.
-2. From the trusted pinned checkout use `compare` on two clean assemblies again. Have the reviewer authenticate the final manifest digest independently. Supply that digest as `PINNED_MANIFEST_SHA256`. Keep the original signed request's source revision, toolchain digest, trusted public key and detached signature for the command below.
+1. After package review and provenance verification, review a separate change replacing only the `QUALIFIED_SHA256 = None` line in `worker.py` with `QUALIFIED_SHA256 = "<approved entrySHA256>"`. Use the exact lowercase hex digest and double quotes. Require a new package review for any other recipe change.
+2. From the trusted pinned checkout use `compare` on two clean assemblies again. Have the reviewer authenticate the final manifest digest independently. Supply that digest as `PINNED_MANIFEST_SHA256`. Keep the original source revision, toolchain digest, Cloud build SHA, independent trust roots and attestation bundle for the command below.
 3. Follow the [worker staging procedure](openshell-worker-image.md#prepare-a-non-serving-image) from that pinned checkout, including the locked Debian service account after staging. Install the reviewed runtime tree preserving file modes. Unmount, then mount the dedicated offline filesystem read-only at its root in a private mount namespace with no nested mounts or concurrent writers. Never use the mounted volume as the verifier checkout or source of trust.
 4. Run as root on the isolated Linux build host from the trusted pinned recipe directory.
 
 ```sh
 python3 -IB release_kit.py verify-stage /mnt/worker-candidate \
   "$PINNED_MANIFEST_SHA256" "$SOURCE_REVISION" "$PACKAGING_IMAGE_SHA256" \
-  "$TRUSTED_REVIEWER_KEY_HEX" "$SIGNATURE_FILE"
+  "$CLOUD_BUILD_SHA" "$TRUSTED_ROOT" "$BUNDLE"
 ```
 
-The check compares the staged runtime and pinned recipe with the independently supplied final digest. It reconstructs the original launcher by undoing only the entry pin in memory and verifies the independent signature on the resulting request. It also compares installed launcher, rollback module, units, service link and masks to the recipe. Nothing on the mounted volume is executed or updated. Quarantine any mismatch.
+The check compares the staged runtime and pinned recipe with the independently supplied final digest. It reconstructs the original launcher by undoing only the entry pin in memory and verifies GitHub provenance for the resulting record. It also compares installed launcher, rollback module, units, service link and masks to the recipe. Nothing on the mounted volume is executed or updated. Quarantine any mismatch.
 
 This is a check of the staged worker files only. Independently authenticate the base image, inspect effective systemd policy including overrides, and verify Secure Boot, identity, network isolation, recovery and withdrawal before release. No image label, route, publication or activation is authorized by this command.
 

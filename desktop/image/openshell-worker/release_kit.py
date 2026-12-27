@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -15,7 +16,6 @@ import uuid
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.x509.oid import ExtendedKeyUsageOID as EKU, NameOID
 
 HERE = Path(__file__).resolve().parent
@@ -84,25 +84,52 @@ def review_request(manifest, revision, toolchain):
                        manifest=manifest))
 
 
-def verify_review(runtime, revision, toolchain, reviewer, signature):
-    verify_signature(material(runtime), revision, toolchain, reviewer, signature)
-
-
-def verify_signature(manifest, revision, toolchain, reviewer, signature):
-    # Trust comes only from the separately provisioned reviewer key.
-    # Reconstruct the exact signed bytes instead of parsing a supplied claim.
-    worker.require(re.fullmatch("[0-9a-f]{64}", reviewer))
-    key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(reviewer))
-    fd = os.open(signature, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def evidence(path):
+    # Read a bounded snapshot from a single descriptor. Only the trusted
+    # verifier host supplies the root, separately from the downloaded bundle.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
-        worker.require(stat.S_ISREG(info.st_mode) and info.st_size == 64)
-        raw = os.read(fd, 65)
+        worker.require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= (8 << 20))
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            content = stream.read(info.st_size + 1)
+        worker.require(len(content) == info.st_size)
+        return content
     finally:
         os.close(fd)
-    worker.require(len(raw) == 64)
+
+
+def verify_review(runtime, revision, toolchain, build, roots, bundle):
+    verify_provenance(material(runtime), revision, toolchain, build, roots, bundle)
+
+
+def verify_provenance(manifest, revision, toolchain, build, roots, bundle):
+    """Verify the reconstructed record against one reviewed Cloud main build."""
+    worker.require(re.fullmatch("[0-9a-f]{40}", build))
     request = review_request(manifest, revision, toolchain)
-    key.verify(raw, request)
+    trust = evidence(roots)
+    proof = evidence(bundle)
+    worker.require(trust != proof)
+    repo = "octogee-ai/octogee-cloud"
+    identity = f"https://github.com/{repo}/.github/workflows/openshell-package.yml@refs/heads/main"
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder).resolve()
+        subject, trusted, attestation = (root / name for name in ("request.json", "roots.jsonl", "bundle.jsonl"))
+        subject.write_bytes(request)
+        trusted.write_bytes(trust)
+        attestation.write_bytes(proof)
+        # gh verifies Sigstore provenance offline. No GitHub login or network
+        # credentials are inherited. The build SHA is distinct from the source
+        # revision of the historical workspace recipe inside the record.
+        result = subprocess.run([
+            "gh", "attestation", "verify", subject, "--repo", repo,
+            "--cert-identity", identity, "--source-ref", "refs/heads/main",
+            "--source-digest", build, "--predicate-type", "https://slsa.dev/provenance/v1",
+            "--deny-self-hosted-runners", "--custom-trusted-root", trusted, "--bundle", attestation,
+        ], cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=45, env={"PATH": os.environ["PATH"], "HOME": str(root), "GH_HOST": "github.com",
+                             "GH_NO_UPDATE_NOTIFIER": "1", "GH_PROMPT_DISABLED": "1"})
+        worker.require(result.returncode == 0)
     return request
 
 
@@ -124,12 +151,12 @@ def launcher_change(manifest, *, reverse=False):
     return manifest | {"recipe": recipe}, f"-{before}{ending.decode()}+{after}{ending.decode()}"
 
 
-def propose_pin(manifest, revision, toolchain, reviewer, signature):
+def propose_pin(manifest, revision, toolchain, build, roots, bundle):
     """Produce review material only. The separately approved final digest stays external."""
-    request = verify_signature(manifest, revision, toolchain, reviewer, signature)
+    request = verify_provenance(manifest, revision, toolchain, build, roots, bundle)
     proposed, change = launcher_change(manifest)
     return dict(scope="octogee/openshell/test/pin-proposal/v1",
-                requestSHA256=hashlib.sha256(request).hexdigest(),
+                cloudBuildSHA=build, requestSHA256=hashlib.sha256(request).hexdigest(),
                 change=change, proposedManifest=proposed,
                 proposedManifestSHA256=hashlib.sha256(encode(proposed)).hexdigest())
 
@@ -188,7 +215,7 @@ def verify_account(root):
                                for value in row[2:8]))
 
 
-def verify_staged(root, expected, revision, toolchain, reviewer, signature):
+def verify_staged(root, expected, revision, toolchain, build, roots, bundle):
     """Compare the offline worker files to the approved pinned recipe and original review."""
     install = root / stage_image.WORKER
     runtime = install / "runtime"
@@ -203,10 +230,10 @@ def verify_staged(root, expected, revision, toolchain, reviewer, signature):
     manifest = material(runtime)
     worker.require(hashlib.sha256(encode(manifest)).hexdigest() == expected)
 
-    # The original signature covers the unpinned recipe. Reconstruct only
+    # The main build attestation covers the unpinned recipe. Reconstruct only
     # that line, keeping every other byte of the final recipe in scope.
     original, _ = launcher_change(manifest, reverse=True)
-    verify_signature(original, revision, toolchain, reviewer, signature)
+    verify_provenance(original, revision, toolchain, build, roots, bundle)
     verify_account(root)
 
     for folder, names in stage_image.FILES.items():
@@ -378,8 +405,9 @@ def main():
             command.add_argument("source_revision")
             command.add_argument("packaging_image_sha256")
         if op in ("verify-review", "verify-stage", "propose-pin"):
-            command.add_argument("reviewer_public_key_hex")
-            command.add_argument("signature", type=Path)
+            command.add_argument("cloud_build_sha")
+            command.add_argument("trusted_root", type=Path)
+            command.add_argument("bundle", type=Path)
     args = parser.parse_args()
     if args.command in ("compare", "request-review", "propose-pin"):
         manifest = compare(args.first.absolute(), args.second.absolute())
@@ -387,22 +415,22 @@ def main():
             sys.stdout.buffer.write(encode(manifest))
         elif args.command == "propose-pin":
             proposal = propose_pin(manifest, args.source_revision, args.packaging_image_sha256,
-                                   args.reviewer_public_key_hex, args.signature)
+                                   args.cloud_build_sha, args.trusted_root, args.bundle)
             sys.stdout.buffer.write(encode(proposal))
         else:
             sys.stdout.buffer.write(review_request(manifest, args.source_revision, args.packaging_image_sha256))
         return
     if args.command == "verify-review":
         verify_review(args.runtime.absolute(), args.source_revision, args.packaging_image_sha256,
-                      args.reviewer_public_key_hex, args.signature)
-        print("Reviewer signature matches this workspace entry candidate. Activation still requires a separate launcher pin.")
+                      args.cloud_build_sha, args.trusted_root, args.bundle)
+        print("GitHub build provenance verified. Review the launcher pin separately.")
         return
     if args.command == "verify-stage":
         worker.require(sys.platform == "linux" and os.getuid() == os.geteuid() == 0)
         mount = stage_image.image_mount(args.root)
         worker.require(os.statvfs(args.root).f_flag & os.ST_RDONLY)
         verify_staged(args.root, args.manifest_sha256, args.source_revision, args.packaging_image_sha256,
-                      args.reviewer_public_key_hex, args.signature)
+                      args.cloud_build_sha, args.trusted_root, args.bundle)
         worker.require(stage_image.image_mount(args.root) == mount)
         print("Worker files match the signed package and pinned manifest. Boot and host policy remain unverified.")
         return
