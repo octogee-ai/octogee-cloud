@@ -15,9 +15,10 @@ import (
 const dashboardCursorPrefix = "mattermost-history:v2:"
 
 type dashboardCursor struct {
-	key, sessionID, postID, seam string
-	before                       int64
-	expires                      time.Time
+	key, sessionID string
+	before         historyPosition
+	nativeTurns    map[string]bool
+	expires        time.Time
 }
 type dashboardHistory struct {
 	mu      sync.Mutex
@@ -140,25 +141,25 @@ func (h *dashboardHistory) attach(req *dashboardHistoryRequest, payload map[stri
 	if k, ok := payload["sessionKey"]; ok && k != req.key {
 		return
 	}
-	c := dashboardCursor{key: req.key, sessionID: nativeHistoryID(payload), before: time.Now().UnixMilli()}
+	c := dashboardCursor{key: req.key, sessionID: nativeHistoryID(payload), before: historyPosition{timestamp: time.Now().UnixMilli()}, nativeTurns: map[string]bool{}}
 	if len(c.sessionID) > 1024 {
 		return
 	}
 	if len(messages) > 0 {
-		c.before = math.MaxInt64
+		c.before.timestamp = math.MaxInt64
 		for _, raw := range messages {
 			msg, _ := raw.(map[string]any)
 			if ts := historyInt(msg["timestamp"], 0, 1<<53-1, -1); ts >= 0 {
-				c.before = min(c.before, int64(ts))
+				c.before.timestamp = min(c.before.timestamp, int64(ts))
 			}
-			if c.seam == "" && msg["role"] == "user" {
+			if msg["role"] == "user" {
 				meta, _ := msg["__openclaw"].(map[string]any)
 				if key, _ := meta["idempotencyKey"].(string); len(key) == len("channel-user:v1:")+64 && strings.HasPrefix(key, "channel-user:v1:") {
-					c.seam = key
+					c.nativeTurns[key] = true
 				}
 			}
 		}
-		if c.before == math.MaxInt64 {
+		if c.before.timestamp == math.MaxInt64 {
 			return
 		}
 	}
@@ -216,8 +217,7 @@ func (h *dashboardHistory) restore(ctx context.Context, b *HTTPBroker, s Session
 		payload["sessionId"] = r.sessionID
 	}
 	if from > 0 {
-		msg := messages[from]
-		payload["olderCursor"] = h.remember(dashboardCursor{key: r.key, sessionID: r.sessionID, before: msg.Timestamp, postID: msg.Metadata.ID, seam: r.seam})
+		payload["olderCursor"] = h.remember(dashboardCursor{key: r.key, sessionID: r.sessionID, before: messages[from].position(), nativeTurns: r.nativeTurns})
 	}
 	return map[string]any{"id": id, "type": "res", "ok": true, "payload": payload}
 }

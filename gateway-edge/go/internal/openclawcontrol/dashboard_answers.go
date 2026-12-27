@@ -53,8 +53,8 @@ func (r *dashboardHistoryRequest) validCommit(p dashboardPost, agent string) (da
 
 // Join immutable answer receipts only to matching human turns and physical
 // agent posts. Collapse a retried answer to its latest successful delivery.
-// Missing dependencies trigger another page read rather than a partial answer.
-func (r *dashboardHistoryRequest) answers(posts map[string]dashboardPost, agent string) ([]dashboardMessage, map[string]bool, bool) {
+// Withhold every part of an answer that no longer matches its receipt.
+func (r *dashboardHistoryRequest) answers(posts map[string]dashboardPost, agent string) ([]dashboardMessage, map[string]bool) {
 	commits := map[string]dashboardCommit{}
 	runs := map[string]int{}
 	owners := map[string]int{}
@@ -72,23 +72,21 @@ func (r *dashboardHistoryRequest) answers(posts map[string]dashboardPost, agent 
 	consumed := map[string]bool{}
 	latest := map[string]dashboardMessage{}
 	for id, c := range commits {
-		p := posts[id]
-		root, ok := posts[p.Root]
-		input, exists := posts[c.InputPostID]
-		if !ok || !exists {
-			return nil, nil, false
+		for _, pid := range c.Answer.PostIDs {
+			if posts[pid].User == agent {
+				consumed[pid] = true
+			}
 		}
-		if runs[c.RunID] != 1 || root.Root != "" || root.Type != "" || root.Deleted != 0 || root.User == agent || input.User == agent || input.Deleted != 0 || input.Type != "" ||
+		p := posts[id]
+		root, input := posts[p.Root], posts[c.InputPostID]
+		if root.ID == "" || input.ID == "" || runs[c.RunID] != 1 || root.Root != "" || root.Type != "" || root.Deleted != 0 || root.User == agent || input.User == agent || input.Deleted != 0 || input.Type != "" ||
 			input.Created > p.Created || input.ID != root.ID && input.Root != root.ID {
 			continue
 		}
 		var fragments []string
 		var when int64
 		for _, entry := range c.Answer.Parts {
-			part, ok := posts[entry.PostID]
-			if !ok {
-				return nil, nil, false
-			}
+			part := posts[entry.PostID]
 			if owners[part.ID] != 1 || part.User != agent || part.Root != p.Root || part.Type != "" || part.Deleted != 0 || part.Created < input.Created || part.Created > p.Created ||
 				part.Edited > p.Created || part.internal() || strings.TrimSpace(part.text("")) == "" {
 				break
@@ -105,9 +103,6 @@ func (r *dashboardHistoryRequest) answers(posts map[string]dashboardPost, agent 
 		if len(fragments) != len(c.Answer.Parts) {
 			continue
 		}
-		for _, pid := range c.Answer.PostIDs {
-			consumed[pid] = true
-		}
 		previous, ok := latest[input.ID]
 		prev := posts[previous.Metadata.ID]
 		if !ok || p.Created > prev.Created || p.Created == prev.Created && id > prev.ID {
@@ -120,5 +115,5 @@ func (r *dashboardHistoryRequest) answers(posts map[string]dashboardPost, agent 
 	for _, m := range latest {
 		out = append(out, m)
 	}
-	return out, consumed, true
+	return out, consumed
 }

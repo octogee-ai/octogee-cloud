@@ -1,0 +1,354 @@
+package openclawcontrol
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// mattermostPage follows GET /channels/{id}/posts in Mattermost 12.0: deleted
+// posts are omitted, before selects strictly older create times, threads of the
+// listed posts accompany them, and prev_post_id names the next older post.
+func mattermostPage(rows []map[string]any, q url.Values) string {
+	when := func(p map[string]any) int { return p["create_at"].(int) }
+	live := slices.DeleteFunc(slices.Clone(rows), func(p map[string]any) bool { return p["delete_at"] != 0 })
+	slices.SortStableFunc(live, func(a, b map[string]any) int { return when(b) - when(a) })
+	listed := live
+	if before := q.Get("before"); before != "" {
+		anchor := slices.IndexFunc(rows, func(p map[string]any) bool { return p["id"] == before })
+		listed = slices.DeleteFunc(slices.Clone(live), func(p map[string]any) bool { return anchor < 0 || when(p) >= when(rows[anchor]) })
+	}
+	size, _ := strconv.Atoi(q.Get("per_page"))
+	page, _ := strconv.Atoi(q.Get("page"))
+	listed = listed[min(len(listed), page*size):]
+	listed = listed[:min(len(listed), size)]
+	order, posts, previous := []string{}, map[string]any{}, ""
+	roots := map[any]bool{}
+	for _, p := range listed {
+		order = append(order, p["id"].(string))
+		posts[p["id"].(string)] = p
+		if p["root_id"] != "" {
+			roots[p["root_id"]] = true
+		}
+	}
+	for _, p := range live {
+		if roots[p["id"]] || roots[p["root_id"]] {
+			posts[p["id"].(string)] = p
+		}
+		if previous == "" && len(listed) > 0 && when(p) < when(listed[len(listed)-1]) {
+			previous = p["id"].(string)
+		}
+	}
+	raw, _ := json.Marshal(map[string]any{"order": order, "posts": posts, "prev_post_id": previous})
+	return string(raw)
+}
+
+type historyChannel struct {
+	t      *testing.T
+	ctx    context.Context
+	posts  []map[string]any
+	reads  int
+	reply  func(url.Values) string
+	socket dashboardHistory
+	broker *HTTPBroker
+}
+
+func newHistoryChannel(t *testing.T, posts ...map[string]any) *historyChannel {
+	c := &historyChannel{t: t, ctx: t.Context(), posts: posts}
+	c.reply = func(q url.Values) string { return mattermostPage(c.posts, q) }
+	client := &http.Client{Transport: brokerTransport(func(r *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, ""
+		switch r.URL.Path {
+		case "/internal/openclaw-control/mattermost/authorize":
+			body = dashboardGrant
+		case "/internal/openclaw-control/profile":
+			status = http.StatusNoContent
+		case "/api/v4/channels/" + dashboardChannel:
+			body = dashboardMetadata
+		case "/api/v4/channels/" + dashboardChannel + "/posts":
+			c.reads++
+			body = c.reply(r.URL.Query())
+		default:
+			t.Errorf("unexpected route %s", r.URL.Path)
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	c.broker = NewHTTPBroker("https://broker.test", client, t.TempDir()+"/missing", func(k string) string {
+		if k == "MM_INTERNAL_URL" {
+			return "http://mattermost.test.svc.cluster.local:8065"
+		}
+		return ""
+	})
+	return c
+}
+
+func nativeTurn(when int, digest string) any {
+	return map[string]any{"timestamp": float64(when), "role": "user", "__openclaw": map[string]any{"idempotencyKey": "channel-user:v1:" + digest}}
+}
+
+func (c *historyChannel) open(native ...any) any {
+	c.t.Helper()
+	req, ok := c.socket.prepare("chat.history", map[string]any{"params": map[string]any{"sessionKey": dashboardSession}})
+	payload := map[string]any{"messages": native}
+	if ok {
+		c.socket.attach(req, payload)
+	}
+	if payload["olderCursor"] == nil {
+		c.t.Fatal("the native transcript ended without a continuation")
+	}
+	return payload["olderCursor"]
+}
+
+func (c *historyChannel) older(cursor any, limit int) ([]dashboardMessage, any, bool) {
+	c.t.Helper()
+	req, ok := c.socket.prepare("chat.history", map[string]any{"params": map[string]any{"sessionKey": dashboardSession, "cursor": cursor, "limit": float64(limit), "maxBytes": float64(3 << 20), "toolResultMaxChars": float64(2000)}})
+	if !ok {
+		c.t.Fatal("rejected its own cursor")
+	}
+	out := c.socket.restore(c.ctx, c.broker, Session{WorkspaceSlug: "alice"}, req, map[string]any{"payload": map[string]any{"messages": []any{}}})
+	if out["ok"] != true {
+		return nil, nil, false
+	}
+	payload := out["payload"].(map[string]any)
+	return payload["messages"].([]dashboardMessage), payload["olderCursor"], true
+}
+
+func (c *historyChannel) all(cursor any, limit int) []dashboardMessage {
+	c.t.Helper()
+	var out []dashboardMessage
+	for cursor != nil {
+		page, next, ok := c.older(cursor, limit)
+		if !ok || len(page) == 0 && next != nil {
+			c.t.Fatal("earlier history became unavailable")
+		}
+		out, cursor = append(page, out...), next
+	}
+	return out
+}
+
+func historyTexts(messages []dashboardMessage) []string {
+	out := []string{}
+	for _, m := range messages {
+		out = append(out, m.Content[0]["text"])
+	}
+	return out
+}
+
+func (c *historyChannel) expect(got []dashboardMessage, want ...string) {
+	c.t.Helper()
+	if texts := historyTexts(got); !slices.Equal(texts, want) {
+		c.t.Fatalf("restored %q, want %q", texts, want)
+	}
+}
+
+func postID(letter string) string { return strings.Repeat(letter, 26) }
+
+func fixtureReply(id, root, author, text string, when int) map[string]any {
+	p := fixtureDashboardPost(id, author, text, when)
+	p["root_id"] = root
+	return p
+}
+
+func fixtureReceipt(id, root, input, run string, when int, parts ...string) map[string]any {
+	entries := []map[string]any{}
+	for i, part := range parts {
+		entries = append(entries, map[string]any{"postId": part, "index": i, "kind": "text"})
+	}
+	p := fixtureReply(id, root, dashboardAgent, "Answer committed", when)
+	p["props"] = map[string]any{"octogee": map[string]any{
+		"schemaVersion": 3, "semanticVersion": 1, "ordinal": 4, "projectionKind": "run", "itemId": "octogee:answer-commit", "kind": "agent.answer-commit", "agentId": "octogee-alice-coach",
+		"sessionKey": dashboardSession, "runId": run, "conversationId": dashboardChannel, "mainChannelId": dashboardChannel, "mainRootPostId": root, "inputPostId": input, "turnId": root, "status": "completed",
+		"answer": map[string]any{"terminalOutcome": "completed", "deliveryOutcome": "delivered", "postIds": parts, "parts": entries},
+	}}
+	return p
+}
+
+func TestDashboardHistoryJoinsAnswerPartsAndHidesActivity(t *testing.T) {
+	two := fixtureReply(postID("f"), postID("d"), dashboardAgent, "second", 3)
+	two["file_ids"] = []string{postID("i")}
+	receipt := fixtureReceipt(postID("g"), postID("d"), postID("d"), "run-1", 4, postID("e"), postID("f"))
+	receipt["props"].(map[string]any)["octogee"].(map[string]any)["answer"].(map[string]any)["parts"].([]map[string]any)[1]["kind"] = "media"
+	tool := fixtureReply(postID("h"), postID("d"), dashboardAgent, "internal tool", 4)
+	tool["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
+	c := newHistoryChannel(t, fixtureDashboardPost(postID("d"), dashboardHuman, "question", 1), fixtureReply(postID("e"), postID("d"), dashboardAgent, "first", 2), two, receipt, tool)
+	got := c.all(c.open(nativeTurn(100, "")), 100)
+	c.expect(got, "question", "first\n\nsecond\n\n[media attachment]")
+	if got[0].Role != "user" || got[1].Metadata.ID != postID("g") || got[1].Metadata.RunID != "run-1" || got[1].Timestamp != 3 {
+		t.Fatalf("lost answer identity: %+v", got)
+	}
+}
+
+func TestDashboardHistoryWithholdsOnlyTheAnswerThatNoLongerMatchesItsReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name, post, field string
+		want              []string
+	}{
+		{"deleted input", postID("e"), "delete_at", []string{"earlier", "question", "later"}},
+		{"deleted part", postID("f"), "delete_at", []string{"earlier", "question", "follow-up", "later"}},
+		{"edited part", postID("g"), "edit_at", []string{"earlier", "question", "follow-up", "later"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := postID("d")
+			c := newHistoryChannel(t,
+				fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 1),
+				fixtureDashboardPost(root, dashboardHuman, "question", 10),
+				fixtureReply(postID("e"), root, dashboardHuman, "follow-up", 20),
+				fixtureReply(postID("f"), root, dashboardAgent, "part one", 21),
+				fixtureReply(postID("g"), root, dashboardAgent, "part two", 22),
+				fixtureReceipt(postID("h"), root, postID("e"), "run-1", 23, postID("f"), postID("g")),
+				fixtureDashboardPost(postID("j"), dashboardHuman, "later", 30),
+			)
+			for _, p := range c.posts {
+				if p["id"] == tc.post {
+					p[tc.field], p["update_at"] = 90, 90
+				}
+			}
+			c.expect(c.all(c.open(nativeTurn(100, "")), 100), tc.want...)
+		})
+	}
+}
+
+func TestDashboardHistoryContinuesAfterARetryReplacesTheLastRestoredAnswer(t *testing.T) {
+	root := postID("d")
+	c := newHistoryChannel(t,
+		fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 1),
+		fixtureDashboardPost(root, dashboardHuman, "question", 10),
+		fixtureReply(postID("f"), root, dashboardAgent, "first try", 20),
+		fixtureReceipt(postID("g"), root, root, "run-1", 21, postID("f")),
+	)
+	page, next, _ := c.older(c.open(nativeTurn(100, "")), 1)
+	c.expect(page, "first try")
+	c.posts = append(c.posts, fixtureReply(postID("h"), root, dashboardAgent, "second try", 30), fixtureReceipt(postID("j"), root, root, "run-2", 31, postID("h")))
+	c.expect(c.all(next, 100), "earlier", "question")
+}
+
+func TestDashboardHistoryExcludesEveryNativeTurnQueuedBeforeTheFirstWasRecorded(t *testing.T) {
+	c := newHistoryChannel(t,
+		fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 90),
+		fixtureDashboardPost(postID("g"), dashboardHuman, "first queued", 100),
+		fixtureDashboardPost(postID("j"), dashboardHuman, "never recorded", 105),
+		fixtureDashboardPost(postID("h"), dashboardHuman, "second queued", 110),
+	)
+	cursor := c.open(nativeTurn(120, "57e3630fdaf49a6cbf09661b1703ecfa4454d5c4928673b908d3733963b556bd"), nativeTurn(130, "41fcfe614207849474e812e3743f8b3a5f6e9357eaebf69f532aa9973926c596"))
+	c.expect(c.all(cursor, 1), "earlier", "never recorded")
+}
+
+func TestDashboardHistoryIgnoresTurnIdentityClaimedByAChannelMember(t *testing.T) {
+	c := newHistoryChannel(t)
+	for i, id := range []string{postID("g"), postID("h")} {
+		p := fixtureDashboardPost(id, dashboardHuman, "claim", i+1)
+		p["pending_post_id"] = "run-1"
+		p["props"] = map[string]any{"octogeeControlSubmission": map[string]any{"id": "run-1", "userId": dashboardHuman}}
+		c.posts = append(c.posts, p)
+	}
+	for _, m := range c.all(c.open(nativeTurn(100, "")), 100) {
+		if m.Metadata.RunID != m.Metadata.ID || m.Metadata.IdempotencyKey != m.Metadata.ID+":user" {
+			t.Fatalf("a member chose the turn identity %q (%q)", m.Metadata.RunID, m.Metadata.IdempotencyKey)
+		}
+	}
+}
+
+func TestDashboardHistoryKeepsPostsThatShareATimestampAcrossPages(t *testing.T) {
+	var mixed, burst []map[string]any
+	for i := range 48 {
+		mixed = append(mixed, fixtureDashboardPost(fmt.Sprintf("%026d", 900-i), dashboardAgent, "line", 100-i))
+	}
+	mixed = append(mixed,
+		fixtureDashboardPost(postID("g"), dashboardHuman, "line", 5), fixtureDashboardPost(postID("h"), dashboardHuman, "line", 5),
+		fixtureDashboardPost(postID("i"), dashboardAgent, "line", 5), fixtureDashboardPost(postID("j"), dashboardHuman, "line", 1),
+	)
+	for i := range 120 {
+		burst = append(burst, fixtureDashboardPost(fmt.Sprintf("%026d", i), dashboardHuman, "line", 7))
+	}
+	burst = append(burst, fixtureDashboardPost(postID("g"), dashboardHuman, "line", 1))
+	for name, posts := range map[string][]map[string]any{"mixed roles at a page boundary": mixed, "more than a page at once": burst} {
+		t.Run(name, func(t *testing.T) {
+			for _, limit := range []int{49, 1000} {
+				c := newHistoryChannel(t, posts...)
+				seen := map[string]bool{}
+				for _, m := range c.all(c.open(nativeTurn(1000, "")), limit) {
+					if seen[m.Metadata.ID] {
+						t.Fatalf("limit %d repeated %s", limit, m.Metadata.ID)
+					}
+					seen[m.Metadata.ID] = true
+				}
+				if len(seen) != len(posts) {
+					t.Fatalf("limit %d restored %d of %d posts", limit, len(seen), len(posts))
+				}
+			}
+		})
+	}
+}
+
+// The pinned browser requests 1,000 older messages with a 3 MiB limit.
+func TestDashboardHistoryRecoversPinnedBrowserPageWithoutRepeatingNativeTurn(t *testing.T) {
+	c := newHistoryChannel(t)
+	for n := 1; n <= 1022; n++ {
+		author := dashboardAgent
+		if n == 1022 {
+			author = dashboardHuman
+		}
+		c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", n), author, strconv.Itoa(n), 1+n/3))
+	}
+	page, next, ok := c.older(c.open(nativeTurn(350, "891d4e69b7d0e309427690b7afa39e4ecab5e2b60e51ce005942d7f42e0d97cf")), 1000)
+	if !ok || len(page) != 1000 || next == nil || c.reads > 22 {
+		t.Fatalf("first page restored %d messages in %d reads", len(page), c.reads)
+	}
+	last, end, ok := c.older(next, 1000)
+	if !ok || len(last) != 21 || end != nil {
+		t.Fatalf("last page restored %d messages", len(last))
+	}
+	for i, m := range append(last, page...) {
+		if m.Metadata.ID != fmt.Sprintf("%026d", i+1) {
+			t.Fatalf("position %d holds %s", i, m.Metadata.ID)
+		}
+	}
+}
+
+func TestDashboardHistoryRejectsUnusableUpstreamPages(t *testing.T) {
+	for name, damage := range map[string]func(*historyChannel){
+		"repeated page": func(c *historyChannel) {
+			first := mattermostPage(c.posts, url.Values{"per_page": {"50"}})
+			c.reply = func(url.Values) string { return first }
+		},
+		"different channel":   func(c *historyChannel) { c.posts[59]["channel_id"] = dashboardNextChannel },
+		"malformed timestamp": func(c *historyChannel) { c.posts[59]["edit_at"] = nil },
+		"duplicate post": func(c *historyChannel) {
+			page := mattermostPage(c.posts, url.Values{"per_page": {"50"}})
+			c.reply = func(url.Values) string {
+				return strings.Replace(page, fmt.Sprintf("%026d", 58), fmt.Sprintf("%026d", 59), 1)
+			}
+		},
+		"oversized": func(c *historyChannel) {
+			c.reply = func(q url.Values) string { return mattermostPage(c.posts, q) + strings.Repeat(" ", 8<<20) }
+		},
+		"canceled": func(c *historyChannel) {
+			ctx, cancel := context.WithTimeout(c.t.Context(), time.Second)
+			cancel()
+			c.ctx = ctx
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newHistoryChannel(t)
+			for i := range 60 {
+				c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", i), dashboardHuman, "line", i+1))
+			}
+			cursor := c.open(nativeTurn(1000, ""))
+			damage(c)
+			if page, _, ok := c.older(cursor, 1000); ok {
+				t.Fatalf("returned %d messages from an unusable page", len(page))
+			}
+			if c.reads > 2 {
+				t.Fatalf("continued for %d reads", c.reads)
+			}
+		})
+	}
+}

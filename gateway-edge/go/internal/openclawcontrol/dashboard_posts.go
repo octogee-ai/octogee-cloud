@@ -1,15 +1,18 @@
 package openclawcontrol
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -24,7 +27,6 @@ type dashboardPost struct {
 	Channel string                     `json:"channel_id"`
 	User    string                     `json:"user_id"`
 	Root    string                     `json:"root_id"`
-	Pending string                     `json:"pending_post_id"`
 	Type    string                     `json:"type"`
 	Message string                     `json:"message"`
 	Created int64                      `json:"create_at"`
@@ -36,9 +38,8 @@ type dashboardPost struct {
 }
 
 type dashboardPostPage struct {
-	Order    []string                   `json:"order"`
-	Posts    map[string]json.RawMessage `json:"posts"`
-	Previous *string                    `json:"prev_post_id"`
+	Order []string                   `json:"order"`
+	Posts map[string]json.RawMessage `json:"posts"`
 }
 
 func decodeDashboardPost(raw json.RawMessage, id, channel string) (dashboardPost, error) {
@@ -47,7 +48,7 @@ func decodeDashboardPost(raw json.RawMessage, id, channel string) (dashboardPost
 	if json.Unmarshal(raw, &fields) != nil || json.Unmarshal(raw, &p) != nil || p.ID != id || p.Channel != channel || !dashboardMMID.MatchString(id) || !dashboardMMID.MatchString(p.User) || p.Root != "" && !dashboardMMID.MatchString(p.Root) || p.Props == nil {
 		return p, errDashboardPosts
 	}
-	for _, key := range []string{"root_id", "type", "pending_post_id", "message", "create_at", "update_at", "edit_at", "delete_at"} {
+	for _, key := range []string{"root_id", "type", "message", "create_at", "update_at", "edit_at", "delete_at"} {
 		if fields[key] == nil || string(fields[key]) == "null" {
 			return p, errDashboardPosts
 		}
@@ -65,10 +66,10 @@ func decodeDashboardPost(raw json.RawMessage, id, channel string) (dashboardPost
 	return p, nil
 }
 
-func (a *dashboardAccess) page(ctx context.Context, client *http.Client, base *url.URL, channel, before string, remaining int) (dashboardPostPage, int, error) {
+func (a *dashboardAccess) page(ctx context.Context, client *http.Client, base *url.URL, channel, before string, offset, remaining int) (dashboardPostPage, int, error) {
 	var page dashboardPostPage
 	endpoint := base.JoinPath("api/v4/channels", channel, "posts")
-	q := url.Values{"per_page": {"50"}}
+	q := url.Values{"per_page": {strconv.Itoa(dashboardPageSize)}, "page": {strconv.Itoa(offset)}}
 	if before != "" {
 		q.Set("before", before)
 	}
@@ -90,56 +91,64 @@ func (a *dashboardAccess) page(ctx context.Context, client *http.Client, base *u
 	if err != nil || len(body) > remaining || json.Unmarshal(body, &page) != nil || page.Order == nil || len(page.Order) > dashboardPageSize || page.Posts == nil {
 		return page, 0, errDashboardPosts
 	}
-	if page.Previous != nil && *page.Previous != "" && !dashboardMMID.MatchString(*page.Previous) {
-		return page, 0, errDashboardPosts
-	}
 	return page, len(body), nil
 }
 
+// Mattermost returns every live post in a listed post's thread, so an absent
+// dependency was deleted. Its before parameter skips posts that share the
+// anchor's create time, so anchor on the oldest strictly newer post instead.
 func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest) ([]dashboardMessage, error) {
 	posts := map[string]dashboardPost{}
-	seen := map[string]bool{}
-	before := ""
+	listed := map[string]bool{}
+	before, offset := "", 0
 	remaining := dashboardByteLimit
 	nextProjection := dashboardPageSize
-	for scanned := 0; scanned < dashboardPostLimit && remaining > 0; {
-		page, used, err := a.page(ctx, client, base, r.route.channel, before, remaining)
+	for len(listed) < dashboardPostLimit && remaining > 0 {
+		page, used, err := a.page(ctx, client, base, r.route.channel, before, offset, remaining)
 		if err != nil {
 			return nil, err
 		}
 		remaining -= used
-		scanned += len(page.Order)
-		pageIDs := map[string]bool{}
-		for _, id := range page.Order {
-			post, err := decodeDashboardPost(page.Posts[id], id, r.route.channel)
-			if err != nil || pageIDs[id] {
-				return nil, errDashboardPosts
+		for id, raw := range page.Posts {
+			post, err := decodeDashboardPost(raw, id, r.route.channel)
+			if err != nil {
+				return nil, err
 			}
-			pageIDs[id] = true
 			if prev, ok := posts[id]; !ok || post.Updated > prev.Updated {
 				posts[id] = post
 			}
 		}
-		end := len(page.Order) < dashboardPageSize || page.Previous != nil && *page.Previous == ""
-		// Doubling the projection interval bounds revisits across large histories.
-		if end || scanned >= nextProjection {
-			messages, complete := r.project(posts, a.agentMMID)
-			if complete && (end || len(messages) > r.limit) {
-				return messages, nil
-			}
-			if end {
+		known := len(listed)
+		pageIDs := map[string]bool{}
+		oldest := int64(math.MaxInt64)
+		for _, id := range page.Order {
+			if page.Posts[id] == nil || pageIDs[id] {
 				return nil, errDashboardPosts
 			}
-			nextProjection = min(2*scanned, dashboardPostLimit)
+			pageIDs[id], listed[id] = true, true
+			oldest = min(oldest, posts[id].Created)
 		}
-		before = page.Order[len(page.Order)-1]
-		if page.Previous != nil {
-			before = *page.Previous
-		}
-		if seen[before] {
+		end := len(page.Order) < dashboardPageSize
+		if !end && len(listed) == known {
 			return nil, errDashboardPosts
 		}
-		seen[before] = true
+		if end || len(listed) >= nextProjection {
+			if end {
+				oldest = -1
+			}
+			messages := r.project(posts, a.agentMMID, oldest)
+			if end || len(messages) > r.limit {
+				return messages, nil
+			}
+			nextProjection = min(2*len(listed), dashboardPostLimit)
+		}
+		offset++
+		for _, id := range slices.Backward(page.Order) {
+			if posts[id].Created > oldest {
+				before, offset = id, 0
+				break
+			}
+		}
 	}
 	return nil, errDashboardPosts
 }
@@ -151,7 +160,6 @@ type dashboardMessage struct {
 	Timestamp int64               `json:"timestamp"`
 	Metadata  struct {
 		ID             string `json:"id"`
-		Seq            int    `json:"seq"`
 		RunID          string `json:"runId"`
 		IdempotencyKey string `json:"idempotencyKey,omitempty"`
 		SenderName     string `json:"senderName,omitempty"`
@@ -176,6 +184,26 @@ func (p dashboardPost) text(kind string) string {
 	return fmt.Sprintf("%s[%d %sattachments]", text, len(p.Files), kind)
 }
 
+type historyPosition struct {
+	timestamp int64
+	assistant bool
+	postID    string
+}
+
+func (m dashboardMessage) position() historyPosition {
+	return historyPosition{m.Timestamp, m.Role == "assistant", m.Metadata.ID}
+}
+
+func (a historyPosition) compare(b historyPosition) int {
+	if a.timestamp == b.timestamp && a.assistant != b.assistant {
+		if b.assistant {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Or(cmp.Compare(a.timestamp, b.timestamp), strings.Compare(a.postID, b.postID))
+}
+
 func (p dashboardPost) message(role, text, run string) dashboardMessage {
 	m := dashboardMessage{Role: role, Timestamp: p.Created, Content: []map[string]string{{"type": "text", "text": text}}}
 	m.Metadata.ID = p.ID
@@ -185,30 +213,16 @@ func (p dashboardPost) message(role, text, run string) dashboardMessage {
 		m.Metadata.SenderName = "Mattermost user"
 		m.Metadata.TurnBoundary = true
 		m.Metadata.IdempotencyKey = p.ID + ":user"
-		if run != p.ID {
-			m.Metadata.IdempotencyKey = run
-		}
 	}
 	return m
-}
-
-func (p dashboardPost) userRunID() string {
-	var source struct{ ID, UserID string }
-	if json.Unmarshal(p.Props["octogeeControlSubmission"], &source) == nil && source.UserID == p.User && validHistoryRun(source.ID) {
-		return source.ID
-	}
-	if validHistoryRun(p.Pending) {
-		return p.Pending
-	}
-	return p.ID
 }
 
 func validHistoryRun(s string) bool {
 	return s != "" && len(s) <= 256 && strings.TrimSpace(s) == s && strings.IndexFunc(s, func(r rune) bool { return r < 32 || r >= 127 && r <= 159 }) < 0
 }
 
-func (r *dashboardHistoryRequest) isSeam(id string) bool {
-	if r.seam == "" {
+func (r *dashboardHistoryRequest) recordedNatively(id string) bool {
+	if len(r.nativeTurns) == 0 {
 		return false
 	}
 	account := strings.TrimPrefix(r.route.agent, "octogee-")
@@ -216,30 +230,24 @@ func (r *dashboardHistoryRequest) isSeam(id string) bool {
 		account = strings.TrimSuffix(account, "-coach")
 	}
 	raw, _ := json.Marshal([]string{"mattermost", strings.ToLower(account), "channel:" + r.route.channel, id})
-	return fmt.Sprintf("channel-user:v1:%x", sha256.Sum256(raw)) == r.seam
+	return r.nativeTurns[fmt.Sprintf("channel-user:v1:%x", sha256.Sum256(raw))]
 }
 
-func (r *dashboardHistoryRequest) project(posts map[string]dashboardPost, agent string) ([]dashboardMessage, bool) {
-	messages, consumed, complete := r.answers(posts, agent)
-	if !complete {
-		return nil, false
-	}
+func (r *dashboardHistoryRequest) project(posts map[string]dashboardPost, agent string, after int64) []dashboardMessage {
+	messages, consumed := r.answers(posts, agent)
 	for id, p := range posts {
 		if p.Deleted != 0 || p.Type != "" || consumed[id] {
 			continue
 		}
 		if p.Root != "" {
 			root, ok := posts[p.Root]
-			if !ok {
-				return nil, false
-			}
-			if root.Root != "" || root.Deleted != 0 || root.Type != "" || root.User == agent && root.internal() {
+			if !ok || root.Root != "" || root.Deleted != 0 || root.Type != "" || root.User == agent && root.internal() {
 				continue
 			}
 		}
 		if p.User != agent {
-			if !r.isSeam(p.ID) {
-				messages = append(messages, p.message("user", p.text(""), p.userRunID()))
+			if !r.recordedNatively(p.ID) {
+				messages = append(messages, p.message("user", p.text(""), p.ID))
 			}
 			continue
 		}
@@ -253,33 +261,11 @@ func (r *dashboardHistoryRequest) project(posts map[string]dashboardPost, agent 
 		}
 		messages = append(messages, p.message("assistant", p.text(""), run))
 	}
-	slices.SortFunc(messages, func(a, b dashboardMessage) int {
-		if a.Timestamp < b.Timestamp {
-			return -1
-		}
-		if a.Timestamp > b.Timestamp {
-			return 1
-		}
-		if a.Role != b.Role {
-			return strings.Compare(b.Role, a.Role)
-		}
-		return strings.Compare(a.Metadata.ID, b.Metadata.ID)
+	messages = slices.DeleteFunc(messages, func(m dashboardMessage) bool {
+		return m.Timestamp <= after || m.position().compare(r.before) >= 0
 	})
-	for i := range messages {
-		messages[i].Metadata.Seq = i + 1
-		if messages[i].Metadata.ID == r.postID {
-			return messages[:i], true
-		}
-	}
-	if r.postID != "" {
-		return nil, false
-	}
-	for i, m := range messages {
-		if m.Timestamp >= r.before {
-			return messages[:i], true
-		}
-	}
-	return messages, true
+	slices.SortFunc(messages, func(a, b dashboardMessage) int { return a.position().compare(b.position()) })
+	return messages
 }
 
 func (p dashboardPost) internal() bool {
