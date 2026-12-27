@@ -223,6 +223,21 @@ jq -e --arg boot "$boot" --arg server "${server_pin%% *}" '
   .["meter.json"] | fromjson | select(.observer.sidecar and .observer.readiness and .workerId=="west")
   | .bootId=$boot | .serverSHA256=$server | .journalDir="/state/meter"
 ' "$fixture.delivery" > "$work/identity/meter.json"
+# Stage a simulated interruption after a durable meter append but before
+# delivery. The batch process has no CA, so only the sidecar can deliver.
+jq 'del(.observer) | .caFile="/etc/identity/missing"' "$work/identity/meter.json" > "$work/identity/offline.json"
+psql -X -v ON_ERROR_STOP=1 -d openshell_pool_test <<'SQL'
+INSERT INTO openshell_test.placements(id,body,retry_after) VALUES ('fixture-only',
+  '{"placementId":"fixture-only","tenantId":"owner","builderId":"builder","workerId":"west",
+    "epoch":1,"workspaceId":"workspace","phase":"fenced","realm":"test-west",
+    "reservedAt":"2025-01-01T00:00:00Z","confirmedAt":"2025-01-01T00:00:01Z",
+    "fencedAt":"2025-01-01T00:00:05Z","expiresAt":"2025-01-01T00:01:00Z"}', 'infinity');
+SQL
+jq -n --arg boot "$boot" '[range(1;3) as $i |
+  {version:1,environment:"test",tenantId:"owner",builderId:"builder",workerId:"west",bootId:$boot,
+   placementId:"fixture-only",epoch:1,workloadId:"audit",attemptId:"one",sequence:$i,
+   kind:(if $i==1 then "workload_start" else "workload_stop" end),
+   unixMs:(1735689600000+1000*$i),monotonicMs:(1000*$i)}]' > "$work/expected.json"
 chmod -R a+rX "$work/identity" "$work/pool/config"
 
 create_owned create --label "fixture-owner=$owner" --pull=never --network "$network_id" --ip "$ip" \
@@ -243,10 +258,25 @@ created_container=$(<"$work/created")
 [[ "$created_container" =~ ^[a-f0-9]{64}$ ]]
 container_id=$created_container
 docker start "$container_id"
+if docker exec -i --user 65532:65532 "$container_id" /meter /etc/identity/offline.json \
+    < "$work/expected.json" > "$work/offline.log" 2>&1; then
+  echo "unexpected delivery without a CA" >&2
+  exit 1
+fi
+grep -Fq 'cannot read TEST meter CA' "$work/offline.log"
 docker exec -d --user 65532:65532 "$container_id" /meter /etc/identity/meter.json
+delivered() {
+  local result
+  result=$(psql -XAt -v ON_ERROR_STOP=1 -d openshell_pool_test -v events="$(cat "$work/expected.json")" <<'SQL'
+SELECT jsonb_agg(body ORDER BY seq) = :'events'::jsonb AND bool_and(NOT excluded)
+FROM openshell_test.usage_events WHERE worker='west';
+SQL
+  ) || return 1
+  [[ "$result" == t ]]
+}
 for _ in {1..30}; do
   if docker exec "$container_id" /usr/local/bin/openshell-pool ready &&
-     docker exec --user 65532:65532 "$container_id" /meter ready; then
+     docker exec --user 65532:65532 "$container_id" /meter ready && delivered; then
     docker stop -t 35 "$container_id"
     [[ "$(wait_container "$container_id")" == 0 ]]
     exit 0

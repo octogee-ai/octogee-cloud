@@ -29,7 +29,7 @@ Keep the controller as the direct entrypoint and PID 1 in its private container 
 
 Omit `trustedRuntime` for the normal workspace service. No gateway, client request or tenant can select this operation. It checks the lease, binding and provider grant of one existing workspace. This is controller work only. It creates no sandbox, runs no tenant code and cannot demonstrate customer runtime or physical erasure.
 
-For a separately authorized TEST trial, use a single disposable route, `observeAllocations: true`, a dedicated worker client pin and the [existing render test](checks/render_test.rb) as an input reference. Require a trusted dedicated Linux node, independently verified boot UUID and no other source for the same worker. Never pair this mode with the standalone collection chart. Require approval of the controller and meter images as one trust boundary. The sidecar shares the pod network and cloud identity. It receives only its own client credential, configuration, journal, intake status and a read-only socket mount.
+For a separately authorized TEST qualification run, use a single disposable route, `observeAllocations: true`, a dedicated worker client pin and the [existing render test](checks/render_test.rb) as an input reference. Require a trusted dedicated Linux node, independently verified boot UUID and no other source for the same worker. Never pair this mode with the standalone collection chart. Require approval of the controller and meter images as one trust boundary. The sidecar shares the pod network and cloud identity. It receives only its own client credential, configuration, journal, intake status and a read-only socket mount.
 
 | Field under `trustedRuntime` | Requirement |
 | --- | --- |
@@ -38,7 +38,7 @@ For a separately authorized TEST trial, use a single disposable route, `observeA
 | `ownerClaim`, `meterClaim` | Separate encrypted, retained ReadWriteOncePod claims for this worker and boot |
 | `credentialSecret` | Immutable versioned Secret with the meter's client `tls.crt`, `tls.key` and serving roots `ca.crt` |
 | `serverSHA256`, `meterDigest` | Verified serving leaf DER and openshell-meter image SHA-256 in lowercase hex |
-| `assignment` | Omit for delivery only. A trial requires a tenant-scoped reporter plus verified placementId, epoch, workspaceId, tenantId, builderId, workloadId and a unique sessionId. Use opaque, non-secret identifiers. |
+| `assignment` | Omit for delivery only. A run requires a tenant-scoped reporter plus verified placementId, epoch, workspaceId, tenantId, builderId, workloadId and a unique sessionId. Use opaque, non-secret identifiers. |
 
 1. Check the volume driver honors `OnRootMismatch`. Preconfigure each volume root with group 65532, setgid and mode 2770 to prevent recursive ownership changes. On the owner claim provision `evidence/` and `journal/` with 59244:65532 mode 0700 and `socket/` with 59244:65532 mode 0750. On the meter claim provision `journal/` with 65532:65532 mode 0700. Check ownership after mounting. Require filesystem sync, locks and Unix sockets.
 2. Start with delivery only. Check both probes and database ownership. The meter connects to the local pod address on 9443 using the pinned service identity. It has no DNS fallback. Its probe confirms the local socket handshake only. Before dispatch verify the assignment can survive the short interruption during controller replacement. Retain the same authoritative database, claims and boot.

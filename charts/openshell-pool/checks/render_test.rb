@@ -72,7 +72,7 @@ class PoolChart < Minitest::Test
     refute JSON.parse(delivery['ConfigMap']['data']['pool.json'])['trustedRuntime'].key?('assignment')
     runtime['assignment'] = {
       'placementId'=>'p1', 'workspaceId'=>'w1', 'tenantId'=>'owner', 'builderId'=>'b1',
-      'epoch'=>1, 'workloadId'=>'audit', 'sessionId'=>'trial'
+      'epoch'=>1, 'workloadId'=>'audit', 'sessionId'=>'check-1'
     }
     docs = render
     assert_equal base['NetworkPolicy'], docs['NetworkPolicy']
