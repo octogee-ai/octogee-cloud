@@ -73,8 +73,8 @@ def verify_release(runtime, expected):
 
 
 def review_request(manifest, revision, toolchain):
-    # These two identifiers are supplied by the operator. The reviewer
-    # authenticates their provenance before signing the complete request.
+    # The attested record binds these historical package inputs separately
+    # from the Cloud merge that reproduced them.
     worker.require(re.fullmatch("[0-9a-f]{40}", revision))
     worker.require(re.fullmatch("[0-9a-f]{64}", toolchain))
     return encode(dict(scope="octogee/openshell/test/workspace-entry-review/v1",
@@ -125,11 +125,20 @@ def verify_provenance(manifest, revision, toolchain, build, roots, bundle):
             "gh", "attestation", "verify", subject, "--repo", repo,
             "--cert-identity", identity, "--source-ref", "refs/heads/main",
             "--source-digest", build, "--predicate-type", "https://slsa.dev/provenance/v1",
+            "--format=json",
             "--deny-self-hosted-runners", "--custom-trusted-root", trusted, "--bundle", attestation,
-        ], cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ], cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=45, env={"PATH": os.environ["PATH"], "HOME": str(root), "GH_HOST": "github.com",
                              "GH_NO_UPDATE_NOTIFIER": "1", "GH_PROMPT_DISABLED": "1"})
         worker.require(result.returncode == 0)
+        # Offline name checks alone cannot detect repository recreation.
+        # Use verified certificate fields, never workflow-authored predicates.
+        verified = json.loads(result.stdout)
+        worker.require(isinstance(verified, list))
+        expected = dict(sourceRepositoryIdentifier="1449543405", sourceRepositoryOwnerIdentifier="268220204",
+                        buildTrigger="push", buildSignerDigest=build)
+        certificates = (item["verificationResult"]["signature"]["certificate"] for item in verified)
+        worker.require(any(all(cert.get(k) == value for k, value in expected.items()) for cert in certificates))
     return request
 
 

@@ -41,6 +41,14 @@ assert flag('--cert-identity') == 'https://github.com/octogee-ai/octogee-cloud/.
 assert flag('--predicate-type') == 'https://slsa.dev/provenance/v1'
 key = Ed25519PublicKey.from_public_bytes(Path(flag('--custom-trusted-root')).read_bytes())
 key.verify(Path(flag('--bundle')).read_bytes(), Path(sys.argv[3]).read_bytes())
+if '--format=json' in cmd:
+    import json
+    cert = dict(sourceRepositoryIdentifier="1449543405", sourceRepositoryOwnerIdentifier="268220204",
+                buildTrigger="push", buildSignerDigest=flag('--source-digest'))
+    override = Path(__file__).with_name("claims")
+    if override.is_file():
+        cert.update(json.loads(override.read_text()))
+    print(json.dumps([dict(verificationResult=dict(signature=dict(certificate=cert)))]))
 """)
         verifier.chmod(0o700)
         self.enterContext(mock.patch.dict(os.environ, PATH=str(self.base) + os.pathsep + os.environ["PATH"]))
@@ -131,6 +139,13 @@ key.verify(Path(flag('--bundle')).read_bytes(), Path(sys.argv[3]).read_bytes())
         invoke(*verify, accept=False)
         signature.write_bytes(signer.sign(request))
         invoke(*verify)
+        claims = self.base / "claims"
+        for field, bad in (("sourceRepositoryIdentifier", "9999"), ("sourceRepositoryOwnerIdentifier", "8888"),
+                           ("buildTrigger", "pull_request"), ("buildSignerDigest", "f" * 40)):
+            claims.write_text(json.dumps({field:bad}))
+            with self.subTest(field=field):
+                invoke(*verify, accept=False)
+        claims.unlink()
         invoke("verify-review", other, source, toolchain, "b"*40, self.roots, signature, accept=False)
         invoke("verify-review", other, source, toolchain, "main", self.roots, signature, accept=False)
         invoke("verify-review", other, source, toolchain, self.build, signature, signature, accept=False)
