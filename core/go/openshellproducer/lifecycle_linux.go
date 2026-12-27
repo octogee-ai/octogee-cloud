@@ -113,7 +113,7 @@ func (c LifecycleConfig) boundEvent(a Confirmation, p pool.Placement, seq int64)
 	return row, usage.Validate(row)
 }
 
-func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner LifecycleOwner) error {
+func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner LifecycleOwner) (result error) {
 	// No delivery goroutine exists yet. Verify the last receipt and every
 	// pending record before publishing the socket, including after a crash
 	// between append and the meter's receipt. Never skip a disputed offset.
@@ -181,7 +181,10 @@ func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner Life
 			}
 			cancel(err)
 		}()
-		defer func() { cancel(nil); <-stopped }()
+		// A tail read can observe a storage fault before the writer
+		// unwinds. Preserve it for the watcher. An earlier cancellation
+		// from the parent or delivery loop remains authoritative.
+		defer func() { cancel(result); <-stopped }()
 	}
 	for seq := next; ; seq++ {
 		row, err := c.observation(ctx, owner, seq)
