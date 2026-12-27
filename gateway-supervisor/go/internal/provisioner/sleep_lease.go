@@ -230,10 +230,12 @@ func (a *sleepAdmission) transferOwner(podUID string) error {
 	return nil
 }
 
+var errStaleSleepEpoch = errors.New("sleep epoch does not match")
+
 // When a restored snapshot's provisioner restarts under the replacement pod's
 // environment before PostWake runs, adopt the previous pod's suspended marker
 // only after local OpenClaw confirms it still holds that exact native lease.
-func (a *sleepAdmission) adoptRestoredLease(ctx context.Context, rpc GatewayRPCClient) error {
+func (a *sleepAdmission) adoptRestoredLease(ctx context.Context, rpc GatewayRPCClient, wakeEpoch int64) error {
 	if a.pending != nil || a.openClawDir == "" || a.gatewayID == "" || a.podUID == "" {
 		return nil
 	}
@@ -275,6 +277,9 @@ func (a *sleepAdmission) adoptRestoredLease(ctx context.Context, rpc GatewayRPCC
 			(status.SuspensionID != "" && status.SuspensionID != leaseID) {
 			continue
 		}
+		if wakeEpoch < max(intent.Epoch, intent.Fence) {
+			return errStaleSleepEpoch
+		}
 		if !a.reserveProvisioning() {
 			return errors.New("active provisioning during wake")
 		}
@@ -302,8 +307,9 @@ func (a *sleepAdmission) adoptRestoredLease(ctx context.Context, rpc GatewayRPCC
 
 // Reclaim obsolete markers written by retired pods once a newer owner has
 // completed a later epoch. Running markers with all wakes ready are safe to
-// remove directly; suspended markers require local OpenClaw to confirm the
-// native lease is absent so an active snapshot lease is never discarded.
+// remove directly; suspended gateway markers with a known lease require local
+// OpenClaw to confirm the lease is absent. Markers at database, mattermost,
+// scan, unresolved-lease, or unready-wake stages are preserved.
 func (a *sleepAdmission) reclaimRetiredMarkers(ctx context.Context, rpc GatewayRPCClient) {
 	if a.pending != nil || a.openClawDir == "" || a.gatewayID == "" || a.podUID == "" || a.epoch <= 0 {
 		return
@@ -339,13 +345,11 @@ func (a *sleepAdmission) reclaimRetiredMarkers(ctx context.Context, rpc GatewayR
 			}
 			retiredEpoch = max(retiredEpoch, intent.Wakes[i].Epoch)
 		}
-		if retiredEpoch >= a.epoch {
+		if !allReady || retiredEpoch >= a.epoch {
 			continue
 		}
 		if intent.Through == servicesRunning {
-			if allReady {
-				_ = os.Remove(path)
-			}
+			_ = os.Remove(path)
 			continue
 		}
 		if intent.Through == "" || intent.Through == suspendedGateway {
@@ -353,21 +357,19 @@ func (a *sleepAdmission) reclaimRetiredMarkers(ctx context.Context, rpc GatewayR
 			if leaseID == "" && !intent.RollingBack {
 				leaseID = intent.AcknowledgedLeaseID
 			}
-			if leaseID != "" {
-				if rpc == nil {
-					continue
-				}
-				status, err := rpc.GatewaySuspendStatus(ctx, leaseID)
-				if err != nil {
-					if !refusedSuspension(err) {
-						continue
-					}
-				} else if (status.Status == "ready" || status.Status == "draining") &&
-					(status.SuspensionID == "" || status.SuspensionID == leaseID) {
-					continue
-				}
+			if leaseID == "" || rpc == nil {
+				continue
 			}
+			status, err := rpc.GatewaySuspendStatus(ctx, leaseID)
+			if err != nil {
+				if !refusedSuspension(err) {
+					continue
+				}
+			} else if (status.Status == "ready" || status.Status == "draining") &&
+				(status.SuspensionID == "" || status.SuspensionID == leaseID) {
+				continue
+			}
+			_ = os.Remove(path)
 		}
-		_ = os.Remove(path)
 	}
 }

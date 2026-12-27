@@ -584,11 +584,6 @@ func (a *sleepAdmission) beginWake(req PostWakeRequest) error {
 
 func (a *sleepAdmission) finishWake(ctx context.Context, rpc GatewayRPCClient, wake *wakeCheckpoint, builderSlug string) error {
 	if !wake.Result.MattermostResumed {
-		if a.pending == nil {
-			if err := a.adoptRestoredLease(ctx, rpc); err != nil {
-				return err
-			}
-		}
 		// An interrupted rollback can count toward this wake only if both
 		// replay boundaries match. Otherwise finish it independently.
 		if c := a.pending; c != nil && c.epoch < wake.Epoch && c.rollingBack &&
@@ -952,8 +947,10 @@ func mountSleepLifecycleRoutes(
 		// Advance and fence the prepare epoch only after outstanding wakes
 		// finish so a failed drain does not reject retries of an unready wake.
 		if req.Epoch > admission.epoch || admission.dirty {
+			prevEpoch := admission.epoch
 			admission.epoch = req.Epoch
 			if err := admission.saveCheckpoint(); err != nil {
+				admission.epoch = prevEpoch
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "sleep epoch checkpoint unavailable"})
 				return
 			}
@@ -1124,6 +1121,17 @@ func mountSleepLifecycleRoutes(
 			return
 		}
 		defer admission.mu.Unlock()
+		if admission.pending == nil {
+			if err := admission.adoptRestoredLease(r.Context(), rpc, req.Epoch); err != nil {
+				if errors.Is(err, errStaleSleepEpoch) {
+					writeJSON(w, http.StatusConflict, map[string]any{"ready": false, "error": "sleep epoch does not match"})
+					return
+				}
+				logFn(fmt.Sprintf("[sleep-lifecycle] post-wake lease adoption failed: %v", err))
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "gateway restore failed"})
+				return
+			}
+		}
 		if req.WokeAtMs <= 0 {
 			req.WokeAtMs = nowMs
 		}

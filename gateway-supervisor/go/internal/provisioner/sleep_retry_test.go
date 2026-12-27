@@ -1422,4 +1422,91 @@ func TestSleepLifecycleResumeRetries(t *testing.T) {
 			t.Fatalf("takeover after failed prepare drain repeated window 1: %v %v", rpc.cronCalls, rpc.mmResumeParams)
 		}
 	})
+	t.Run("snapshot-restore-rejects-stale-wake", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 5, false, http.StatusOK)
+		rpc.podUID = "isolated-pod-2"
+		rpc.restart()
+		rpc.callOrder = nil
+		call(PostWakePath, 4, false, http.StatusConflict)
+		if rpc.activeLease != "lease-"+PrepareSleepJobID(5, "gw") || slices.Contains(rpc.callOrder, "gateway.suspend.resume") {
+			t.Fatalf("stale wake disturbed adopted snapshot lease: active=%q calls=%v", rpc.activeLease, rpc.callOrder)
+		}
+		rpc.callOrder = nil
+		call(PostWakePath, 5, false, http.StatusOK)
+		if rpc.activeLease != "" || !slices.Equal(rpc.leaseIDs, []string{"lease-" + PrepareSleepJobID(5, "gw")}) {
+			t.Fatalf("matching wake did not release adopted lease: active=%q leases=%v", rpc.activeLease, rpc.leaseIDs)
+		}
+	})
+	t.Run("reclaim-preserves-unfinished-foreign-markers", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			intent sleepLeaseIntent
+		}{
+			{
+				name: "database",
+				intent: sleepLeaseIntent{
+					Through: suspendedDatabase, GatewayID: "gw", PodUID: "old-pod", Epoch: 1, SinceMs: 900,
+				},
+			},
+			{
+				name: "mattermost",
+				intent: sleepLeaseIntent{
+					Through: suspendedMattermost, GatewayID: "gw", PodUID: "old-pod", Epoch: 1, SinceMs: 900,
+				},
+			},
+			{
+				name: "unresolved-gateway",
+				intent: sleepLeaseIntent{
+					Through: suspendedGateway, GatewayID: "gw", PodUID: "old-pod", Epoch: 1, SinceMs: 900,
+				},
+			},
+			{
+				name: "unready-wake",
+				intent: sleepLeaseIntent{
+					Through: servicesRunning, GatewayID: "gw", PodUID: "old-pod", Epoch: 1,
+					Wakes: []wakeCheckpoint{newWakeCheckpoint(PostWakeRequest{Epoch: 1, GatewayID: "gw", SleptAtMs: 900})},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				oldPath := markerPathFor(dir, "gw", "old-pod")
+				raw, err := json.Marshal(tc.intent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(oldPath, raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+				_, call := newSleepRetryHandlerAt(t, dir, "new-pod")
+				call(PostWakePath, 5, false, http.StatusOK)
+				if _, err := os.Stat(oldPath); err != nil {
+					t.Fatalf("reclaimed unfinished %s marker: %v", tc.name, err)
+				}
+			})
+		}
+	})
+	t.Run("prepare-checkpoint-error-preserves-earlier-epoch", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PostWakePath, 10, false, http.StatusOK)
+		marker := sleepIntentPath(t, rpc.dir)
+		if err := os.Rename(marker, marker+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(marker, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(marker, "block"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		call(PrepareSleepPath, 11, false, http.StatusServiceUnavailable)
+		if err := os.RemoveAll(marker); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(marker+".saved", marker); err != nil {
+			t.Fatal(err)
+		}
+		call(PostWakePath, 10, false, http.StatusOK)
+	})
 }
