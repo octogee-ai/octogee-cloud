@@ -213,9 +213,14 @@ func (s *fakeSleepWakeStore) ResolveNextScheduledWakeAt(_ context.Context, _, _ 
 	return &v, nil
 }
 
-func (s *fakeSleepWakeStore) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, eventMs int64) (int64, error) {
+func (s *fakeSleepWakeStore) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, eventMs, expectedEpoch int64) (int64, error) {
 	s.mu.Lock()
 	s.eventTimes = append(s.eventTimes, eventMs)
+	if state := s.sleepState; state != nil && state.SleepEpoch != expectedEpoch {
+		actual := state.SleepEpoch
+		s.mu.Unlock()
+		return 0, &platformstate.FenceMismatchError{Fence: "sleepEpoch", Expected: expectedEpoch, Actual: actual}
+	}
 	s.mu.Unlock()
 	return s.BeginWake(ctx, gatewayID, owner, nowMs, deadlineMs)
 }
@@ -2072,5 +2077,67 @@ func checkStaleWakeJoiner(t *testing.T, blocked bool) {
 	}
 	if got := store.eventTimes; len(got) != 2 || got[0] != 1100 || got[1] != 0 {
 		t.Errorf("admission times=%v", got)
+	}
+}
+
+func TestSleepWakeEpochChangeRechecksAuthorization(t *testing.T) {
+	denied := &WakeHTTPError{Status: http.StatusConflict, Code: "gateway_not_wakeable", Message: "owner migration is in progress"}
+	store := &fakeSleepWakeStore{
+		precondition: &WakePreconditionState{Root: platformstate.GatewayRoot{GatewayID: "iso", GatewayClass: "isolated", DesiredStatus: "running"}},
+		sleepState:   &platformstate.GatewaySleepState{GatewayID: "iso", SleepState: platformstate.SleepStateSleeping, SleepEpoch: 1},
+	}
+	store.beginWakeFn = func(context.Context, string, string, int64, int64) (int64, error) {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		store.sleepState.SleepEpoch = 3
+		store.preconditionErr = denied
+		return 0, &platformstate.FenceMismatchError{Fence: "sleepEpoch", Expected: int64(1), Actual: int64(3)}
+	}
+	driver := &fakeSleepDriver{}
+	o := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: driver})
+	if _, status, err := o.Wake(t.Context(), "iso", WakeRequest{Reason: "admin"}); err != denied || status != http.StatusConflict || driver.restoreCalls.Load() != 0 {
+		t.Fatalf("wake after changed authorization: status=%d restores=%d err=%v", status, driver.restoreCalls.Load(), err)
+	}
+}
+
+type failingSleepLedger struct {
+	*PlatformSleepWakeStore
+	unavailable bool
+}
+
+func (s *failingSleepLedger) ResolveNextScheduledWakeAt(ctx context.Context, id, uid string, at int64) (*int64, error) {
+	if s.unavailable {
+		return nil, errors.New("schedule read unavailable")
+	}
+	return s.PlatformSleepWakeStore.ResolveNextScheduledWakeAt(ctx, id, uid, at)
+}
+
+func TestPostgresSleepScheduleAfterFreeze(t *testing.T) {
+	for _, name := range []string{"new-untimed-job", "lookup-failure"} {
+		t.Run(name, func(t *testing.T) {
+			p := sleepAdmissionFixture(t)
+			ctx := t.Context()
+			now, err := p.db.SleepState.DatabaseTime(ctx)
+			p.check(err)
+			store := &failingSleepLedger{PlatformSleepWakeStore: &PlatformSleepWakeStore{Store: p.db}}
+			driver := &fakeSleepDriver{freezeFn: func(ctx context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.SnapshotRef, error) {
+				store.unavailable = name == "lookup-failure"
+				if !store.unavailable {
+					p.check(p.db.Access.PutScheduleTicket(ctx, platformstate.GatewayTicket{TicketID: "late-job", UID: "uid-sleeptest", GatewayID: target.GatewayID, ExpiresAt: now + 60_000, Grant: map[string]any{"purpose": "owner-automation-schedule"}}))
+				}
+				return sleepdriver.SnapshotRef{ID: "frozen", Release: 1}, nil
+			}}
+			o := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: driver, Now: func() time.Time { return time.UnixMilli(now + 120_000) }})
+			_, status, err := o.TriggerSleep(ctx, "builder-sleeptest", "admin", false)
+			if err != nil || status != http.StatusOK {
+				t.Fatalf("sleep status=%d err=%v", status, err)
+			}
+			at, err := p.db.SleepState.DatabaseTime(ctx)
+			p.check(err)
+			due, err := p.db.SleepState.ListDueScheduledWakes(ctx, at, 10)
+			if err != nil || len(due) != 1 || due[0].GatewayID != "builder-sleeptest" {
+				t.Fatalf("newly frozen gateway should already be due: %v %v", due, err)
+			}
+		})
 	}
 }

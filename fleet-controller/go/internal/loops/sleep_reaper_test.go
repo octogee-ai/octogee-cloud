@@ -16,9 +16,16 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 )
 
-func (s *fakeReaperStore) DatabaseTime(context.Context) (int64, error) { return 1798220005000, nil }
+func (s *fakeReaperStore) DatabaseTime(context.Context) (int64, error) {
+	if s.dbNow != nil {
+		return s.dbNow(), nil
+	}
+	return 1798220005000, nil
+}
 
 type fakeReaperStore struct {
+	dbNow                  func() int64
+	dueQueryTime           int64
 	mu                     sync.Mutex
 	candidates             []SleepCandidate
 	roots                  map[string]*platformstate.GatewayRoot
@@ -401,9 +408,10 @@ func (s *fakeReaperStore) ListExpiredTransitions(_ context.Context, _ int64, _ i
 	return append([]platformstate.GatewaySleepState(nil), s.expired...), nil
 }
 
-func (s *fakeReaperStore) ListDueScheduledWakes(_ context.Context, _ int64, _ int) ([]platformstate.GatewaySleepState, error) {
+func (s *fakeReaperStore) ListDueScheduledWakes(_ context.Context, at int64, _ int) ([]platformstate.GatewaySleepState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dueQueryTime = at
 	return append([]platformstate.GatewaySleepState(nil), s.dueWakes...), nil
 }
 
@@ -527,7 +535,7 @@ func TestIdleSleepNoopDriverDoesNothing(t *testing.T) {
 func TestIdleSleepDeadlinePassesDuringScheduleLookup(t *testing.T) {
 	now := int64(2_000_000)
 	due := now + 500
-	store := &fakeReaperStore{candidates: []SleepCandidate{makeIdleCandidate("iso", "builder", now-1_000_000)}, authoritativeNextWake: &due, onScheduleRead: func() { now = due + 1 }}
+	store := &fakeReaperStore{candidates: []SleepCandidate{makeIdleCandidate("iso", "builder", now-1_000_000)}, authoritativeNextWake: &due, dbNow: func() int64 { return now }, onScheduleRead: func() { now = due + 1 }}
 	r := NewSleepReaper(SleepReaperDeps{Store: store, Driver: &mockDriver{name: "gke-pod-snapshot"}, Now: func() time.Time { return time.UnixMilli(now) }})
 	if result, err := r.RunIdleSleepTick(t.Context()); err != nil || result.Deferred != 1 || store.beginPrepCalls != 0 {
 		t.Fatalf("lease granted despite overdue work: %+v %v", result, err)
@@ -730,6 +738,9 @@ func TestDueScheduledWakesBoundedConcurrencyAndJitter(t *testing.T) {
 	res, err := reaper.RunDueScheduledWakesTick(context.Background())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if dbNow, _ := store.DatabaseTime(t.Context()); store.dueQueryTime != dbNow {
+		t.Fatalf("poll used %d, want the database clock %d", store.dueQueryTime, dbNow)
 	}
 	if res.Due != 8 || res.Succeeded != 8 || res.Failed != 0 {
 		t.Fatalf("scheduled wake result = %+v, want Due=8 Succeeded=8", res)

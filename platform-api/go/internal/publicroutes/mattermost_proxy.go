@@ -724,7 +724,9 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				var occurredAtMs int64
 				var err error
 				if event != nil {
-					occurredAtMs, err = sleepStore.RecordMattermostWebhook(ctx, gwID, observedAt, event.fingerprint())
+					key := event.fingerprint()
+					observedAt = deps.WakeObservations.earliest(key, observedAt)
+					occurredAtMs, err = sleepStore.RecordMattermostWebhook(ctx, gwID, observedAt, key)
 					if finish != nil {
 						finish(err == nil || occurredAtMs > 0, err != nil)
 					}

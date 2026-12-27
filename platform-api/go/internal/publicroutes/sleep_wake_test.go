@@ -69,6 +69,8 @@ type sleepWakeProxyFakeStore struct {
 	channelsByMMID map[string]*platformstate.WorkspaceChannel
 	sleepStates    map[string]*platformstate.GatewaySleepState
 	recorded       []string
+	scheduledAt    int64
+	lastAttempt    int64
 	recordErr      error
 	receiptErr     error
 	durableOffset  int64
@@ -85,15 +87,21 @@ func (s *sleepWakeProxyFakeStore) RecordMattermostWake(_ context.Context, gatewa
 		<-s.release
 	}
 	s.recorded = append(s.recorded, gatewayID)
-	return observedAt.UnixMilli() + s.durableOffset, s.recordErr
+	at := observedAt.UnixMilli() + s.durableOffset
+	s.lastAttempt = at
+	state := s.sleepStates[gatewayID]
+	if s.recordErr == nil && state != nil && state.SleepState != platformstate.SleepStateAwake && (state.ReplayFromMs == nil || *state.ReplayFromMs <= at) && (s.scheduledAt == 0 || s.scheduledAt > at) {
+		s.scheduledAt = at
+	}
+	return at, s.recordErr
 }
 
 func (s *sleepWakeProxyFakeStore) RecordMattermostWebhook(ctx context.Context, gatewayID string, observedAt time.Time, key [32]byte) (int64, error) {
-	at, err := s.RecordMattermostWake(ctx, gatewayID, observedAt)
-	if err != nil {
-		return 0, err
+	if s.receiptErr != nil {
+		return 0, s.receiptErr
 	}
-	return s.pin(key, at), nil
+	at := s.pin(key, observedAt.UnixMilli()+s.durableOffset)
+	return s.RecordMattermostWake(ctx, gatewayID, time.UnixMilli(at-s.durableOffset))
 }
 
 func (s *sleepWakeProxyFakeStore) PreserveMattermostReceipt(_ context.Context, _ string, observed time.Time, key [32]byte) error {
@@ -110,7 +118,7 @@ func (s *sleepWakeProxyFakeStore) pin(key [32]byte, at int64) int64 {
 	if s.events == nil {
 		s.events = make(map[[32]byte]int64)
 	}
-	if old, ok := s.events[key]; ok {
+	if old, ok := s.events[key]; ok && old < at {
 		return old
 	}
 	s.events[key] = at
@@ -367,14 +375,14 @@ func TestMattermostRestProxySpeculativeWakeOn2xxMutations(t *testing.T) {
 		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleeping})
 	})
 
-	t.Run("proxy overtakes initial webhook lookup", func(t *testing.T) {
+	t.Run("proxy on another replica overtakes initial webhook lookup", func(t *testing.T) {
 		const secret = "test-only-webhook-key"
 		initial := time.Now().Add(-time.Second)
 		id := "post1234567890123456789020"
 		at := strconv.FormatInt(initial.UnixMilli(), 10)
 		body := []byte(`{"channelId":"` + chID + `","postId":"` + id + `","event":"posted","occurredAtMs":` + at + `}`)
 		blocked := &blockedChannelStore{sleepWakeProxyFakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
-		h := NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, WakeObservations: observations, Secret: secret, Now: func() time.Time { return initial }})
+		h := NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, Secret: secret, Now: func() time.Time { return initial }})
 		req := httptest.NewRequest(http.MethodPost, "/internal/sleep/mattermost-webhook", bytes.NewReader(body))
 		req.Header.Set(SleepWakeTimestampHeader, at)
 		req.Header.Set(SleepWakeSignatureHeader, signMattermostWakeTest(secret, at, body))

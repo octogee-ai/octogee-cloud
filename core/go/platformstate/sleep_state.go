@@ -950,12 +950,16 @@ func (r *SleepStateRepo) BindCleanupOwner(ctx context.Context, gatewayID string,
 // BeginWake atomically transitions sleeping -> waking, increments sleep_epoch,
 // records the transition owner and deadline, and returns the new fencing epoch.
 func (r *SleepStateRepo) BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {
-	return r.BeginWakeForEvent(ctx, gatewayID, owner, nowMs, deadlineMs, 0)
+	return r.beginWake(ctx, gatewayID, owner, nowMs, deadlineMs, 0, nil)
 }
 
-// BeginWakeForEvent repeats the replay check under the transition lock.
-// Untimed wakes (for example, an administrator) pass zero.
-func (r *SleepStateRepo) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs int64) (int64, error) {
+// BeginWakeForEvent binds the authorized snapshot and replay window to the
+// observed epoch. Untimed requests skip only the event cutoff.
+func (r *SleepStateRepo) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs, expectedEpoch int64) (int64, error) {
+	return r.beginWake(ctx, gatewayID, owner, nowMs, deadlineMs, occurredAtMs, &expectedEpoch)
+}
+
+func (r *SleepStateRepo) beginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs int64, expectedEpoch *int64) (int64, error) {
 	key := sleepStateKey(gatewayID)
 	if strings.TrimSpace(gatewayID) == "" {
 		return 0, &MalformedRecordError{Record: key, Detail: "gatewayId is required"}
@@ -984,9 +988,10 @@ func (r *SleepStateRepo) BeginWakeForEvent(ctx context.Context, gatewayID, owner
 			     last_sleep_error = NULL
 			 WHERE gateway_id = $1::text
 			   AND sleep_state = 'sleeping'
+			   AND ($6::bigint IS NULL OR sleep_epoch = $6::bigint)
 			   AND ($5::bigint = 0 OR replay_from_ms IS NULL OR replay_from_ms <= $5::bigint)
 			 RETURNING sleep_epoch`,
-			gatewayID, owner, nowMs, deadlineMs, occurredAtMs,
+			gatewayID, owner, nowMs, deadlineMs, occurredAtMs, expectedEpoch,
 		)
 		if err != nil {
 			return TranslateWriteError(err, key)
@@ -1003,7 +1008,7 @@ func (r *SleepStateRepo) BeginWakeForEvent(ctx context.Context, gatewayID, owner
 			newEpoch = epoch
 			return nil
 		}
-		return failSleepStateFence(ctx, fenced, key, SleepStateSleeping, nil)
+		return failSleepStateFence(ctx, fenced, key, SleepStateSleeping, expectedEpoch)
 	})
 	return newEpoch, err
 }
@@ -1329,8 +1334,9 @@ func (r *SleepStateRepo) NextScheduledWakeAt(ctx context.Context, gatewayID, own
 	return next, err
 }
 
-// RememberWebhookTime pins the first observation across deliveries, even if
+// RememberWebhookTime pins the earliest observation across deliveries, even if
 // wake persistence fails and a different API replica handles the next attempt.
+// An empty gatewayID reserves a signed event before resolving its channel.
 // Collect a bounded batch of expired fingerprints with each new delivery.
 func (r *SleepStateRepo) RememberWebhookTime(ctx context.Context, gatewayID string, key [32]byte, observed int64) (int64, error) {
 	var at int64
@@ -1339,14 +1345,17 @@ func (r *SleepStateRepo) RememberWebhookTime(ctx context.Context, gatewayID stri
    DELETE FROM $schema.gateway_wake_receipts WHERE ctid IN (
      SELECT ctid FROM $schema.gateway_wake_receipts
      WHERE expires_at < floor(extract(epoch FROM statement_timestamp())*1000)::bigint
-       AND (gateway_id,event_key) <> ($1::text,$2::bytea)
+       AND event_key <> $2::bytea
      ORDER BY expires_at LIMIT 16 FOR UPDATE SKIP LOCKED
    )
  )
  INSERT INTO $schema.gateway_wake_receipts AS saved (gateway_id,event_key,occurred_at_ms,expires_at)
- VALUES ($1,$2,LEAST($3::bigint,floor(extract(epoch FROM statement_timestamp())*1000)::bigint),
+ VALUES (NULLIF($1::text,''),$2,LEAST($3::bigint,floor(extract(epoch FROM statement_timestamp())*1000)::bigint),
    floor(extract(epoch FROM statement_timestamp())*1000)::bigint+600000)
- ON CONFLICT (gateway_id,event_key) DO UPDATE SET expires_at = GREATEST(saved.expires_at,EXCLUDED.expires_at)
+ ON CONFLICT (event_key) DO UPDATE SET
+   gateway_id = COALESCE(saved.gateway_id, EXCLUDED.gateway_id),
+   occurred_at_ms = LEAST(saved.occurred_at_ms, EXCLUDED.occurred_at_ms),
+   expires_at = GREATEST(saved.expires_at, EXCLUDED.expires_at)
  RETURNING occurred_at_ms`, gatewayID, key[:], observed).Scan(&at)
 	return at, err
 }

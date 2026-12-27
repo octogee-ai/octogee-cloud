@@ -45,3 +45,29 @@ func TestMattermostWakeFailedScheduleNeedsDurableReceipt(t *testing.T) {
 		t.Fatalf("pinned webhook wake: at=%d err=%v", at, err)
 	}
 }
+
+func TestMattermostWakeBeforeLookup(t *testing.T) {
+	store := newTransferStore(t)
+	ctx := t.Context()
+	writer := &mmProxyStoreAdapter{store: store}
+	key := [32]byte{23}
+	if err := writer.PreserveMattermostReceipt(ctx, "", time.Now().Add(-time.Minute), key); err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.SleepState.RememberWebhookTime(ctx, "", key, time.Now().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := &mmProxyStoreAdapter{store: store}
+	at, err := other.RecordMattermostWebhook(ctx, transferGateway, time.Now(), key)
+	if err != nil || at != first {
+		t.Fatalf("another replica moved the receipt: %d => %d (%v)", first, at, err)
+	}
+	var owner string
+	if err := store.Pool().QueryRow(ctx, "SELECT gateway_id FROM "+store.Schema()+".gateway_wake_receipts WHERE event_key=$1", key[:]).Scan(&owner); err != nil || owner != transferGateway {
+		t.Fatalf("receipt owner=%q err=%v", owner, err)
+	}
+	if earlier, err := store.SleepState.RememberWebhookTime(ctx, transferGateway, key, first-100); err != nil || earlier != first-100 {
+		t.Fatalf("delayed writer: at=%d err=%v", earlier, err)
+	}
+}

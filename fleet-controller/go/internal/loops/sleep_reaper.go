@@ -38,12 +38,11 @@ type SleepCandidate struct {
 // used by SleepReaper so it works directly with *platformstate.Store and can be
 // exercised deterministically in unit tests.
 type SleepReaperStore interface {
-	sleepdriver.ReplayClock
+	sleepdriver.ScheduleStore
 	ListIdleSleepCandidates(ctx context.Context, nowMs, idleSleepMs int64) ([]SleepCandidate, error)
 	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
 	ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error
 	GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
-	ResolveNextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error)
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
@@ -472,13 +471,13 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 	if cand.Root.OwnerUID != nil {
 		ownerUID = *cand.Root.OwnerUID
 	}
-	nextWakeAt, err := r.store.ResolveNextScheduledWakeAt(ctx, gwID, ownerUID, nowMs)
+	due, err := sleepdriver.ScheduleDue(ctx, r.store, gwID, ownerUID)
 	if err != nil {
 		r.warn("read schedule before sleep", gwID, err)
 		return "failed"
 	}
 	nowMs = r.now().UnixMilli()
-	if nextWakeAt != nil && *nextWakeAt <= nowMs {
+	if due {
 		return "deferred"
 	}
 	epoch, err := r.store.BeginSleepPrep(ctx, gwID, r.ownerIdentity, nowMs, nowMs+r.prepLeaseMs)
@@ -574,10 +573,10 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 	commitNow := r.now().UnixMilli()
 	// Tickets can change during prepare or freeze. The deployment is already
 	// stopped, so preserve the snapshot and wake immediately on lookup failure.
-	nextWakeAt, err = r.store.ResolveNextScheduledWakeAt(ctx, gwID, ownerUID, commitNow)
+	nextWakeAt, err := sleepdriver.ReadSchedule(ctx, r.store, gwID, ownerUID)
 	if err != nil {
 		r.warn("schedule lookup after freeze failed, requesting immediate wake", gwID, err)
-		nextWakeAt = &commitNow
+		nextWakeAt = new(int64(1)) // Due immediately even if the controller clock runs ahead.
 	}
 	snapHash := snapRef.PayloadHash
 	if snapHash == "" {
@@ -2136,7 +2135,10 @@ func (r *SleepReaper) RunDueScheduledWakesTick(ctx context.Context) (ScheduledWa
 	if r.wakeGateway == nil {
 		return ScheduledWakeResult{}, nil
 	}
-	nowMs := r.now().UnixMilli()
+	nowMs, err := r.store.DatabaseTime(ctx)
+	if err != nil {
+		return ScheduledWakeResult{}, err
+	}
 	due, err := r.store.ListDueScheduledWakes(ctx, nowMs, r.queryLimit)
 	if err != nil {
 		return ScheduledWakeResult{}, err

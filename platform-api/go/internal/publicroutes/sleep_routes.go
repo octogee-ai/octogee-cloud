@@ -344,6 +344,19 @@ func (c *MattermostWakeObservations) reserve(key [32]byte, at, received time.Tim
 	}
 }
 
+// Another delivery may have observed the same mutation earlier but
+// finished reading the response body while this caller was in lookup.
+func (c *MattermostWakeObservations) earliest(key [32]byte, at time.Time) time.Time {
+	if c != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if entry := c.pending[key]; entry != nil && entry.at.Before(at) {
+			return entry.at
+		}
+	}
+	return at
+}
+
 type SleepMattermostWebhookDeps struct {
 	WakeObservations *MattermostWakeObservations
 	Store            interface {
@@ -486,9 +499,13 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 		// fields so an old delivery cannot move forward into the next cycle.
 		key := payload.fingerprint()
 		observed, finish := observations.reserve(key, received.Add(-age), received)
+		// Publish the cutoff before a slow channel lookup lets another
+		// replica handle a retry or a delayed REST response. Only the hash
+		// and timing are stored until the gateway is known.
+		pinned := deps.Store != nil && deps.Store.PreserveMattermostReceipt(r.Context(), "", observed, key) == nil
 		gwID, lookupErr := resolveMattermostGatewayForWake(r.Context(), deps.Store, nil, payload.ChannelID, "", "")
 		if lookupErr != nil {
-			finish(false, true)
+			finish(pinned, !pinned)
 			w.Header().Set("Retry-After", "1")
 			server.WriteError(w, http.StatusServiceUnavailable, "wake_lookup_failed")
 			return
@@ -502,6 +519,7 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 			return
 		}
 
+		observed = observations.earliest(key, observed)
 		occurredAtMs, err := deps.Store.RecordMattermostWebhook(r.Context(), gwID, observed, key)
 		durable := err == nil || occurredAtMs > 0
 		if !durable {
@@ -512,13 +530,13 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 			durable = deps.Store.PreserveMattermostReceipt(save, gwID, observed, key) == nil
 			cancel()
 		}
-		finish(durable, !durable)
+		finish(durable || pinned, !durable && !pinned)
+		woke := occurredAtMs > 0 && wakeGatewayIfSleeping(r.Context(), deps.SleepWaker, deps.Store.GetGatewaySleepState, gwID, sleepwake.ReasonMattermostPost, occurredAtMs, deps.Logger)
 		if err != nil {
 			w.Header().Set("Retry-After", "1")
 			server.WriteError(w, http.StatusServiceUnavailable, "wake_persistence_failed")
 			return
 		}
-		woke := wakeGatewayIfSleeping(r.Context(), deps.SleepWaker, deps.Store.GetGatewaySleepState, gwID, sleepwake.ReasonMattermostPost, occurredAtMs, deps.Logger)
 
 		server.WriteJSON(w, http.StatusAccepted, map[string]any{
 			"accepted":  true,

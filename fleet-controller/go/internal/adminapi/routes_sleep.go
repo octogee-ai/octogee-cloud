@@ -453,7 +453,7 @@ type WakePreconditionState struct {
 // SleepWakeStore abstracts PostgreSQL operations needed by SleepWakeOrchestrator
 // and POST /internal/sleep/activity.
 type SleepWakeStore interface {
-	sleepdriver.ReplayClock
+	sleepdriver.ScheduleStore
 	RequestMattermostWake(ctx context.Context, gatewayID string, nowMs int64) error
 	CheckWakePreconditions(ctx context.Context, gatewayID, reason string) (*WakePreconditionState, error)
 	CheckSleepPreconditions(ctx context.Context, gatewayID string) (*WakePreconditionState, error)
@@ -463,8 +463,7 @@ type SleepWakeStore interface {
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
-	ResolveNextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error)
-	BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs int64) (int64, error)
+	BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs, expectedEpoch int64) (int64, error)
 	AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error
 	CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, nowMs int64) error
 	RebindEphemeralWriter(ctx context.Context, gatewayID, podName, podUID string) error
@@ -722,8 +721,8 @@ func (s *PlatformSleepWakeStore) ResolveNextScheduledWakeAt(ctx context.Context,
 	return s.Store.SleepState.NextScheduledWakeAt(ctx, gatewayID, ownerUID, nowMs)
 }
 
-func (s *PlatformSleepWakeStore) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs int64) (int64, error) {
-	return s.Store.SleepState.BeginWakeForEvent(ctx, gatewayID, owner, nowMs, deadlineMs, occurredAtMs)
+func (s *PlatformSleepWakeStore) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs, expectedEpoch int64) (int64, error) {
+	return s.Store.SleepState.BeginWakeForEvent(ctx, gatewayID, owner, nowMs, deadlineMs, occurredAtMs, expectedEpoch)
 }
 
 func (s *PlatformSleepWakeStore) AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error {
@@ -1048,12 +1047,12 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		}
 	}
 
-	nextWakeAt, err := o.store.ResolveNextScheduledWakeAt(ctx, gatewayID, ptrStringValue(pre.Root.OwnerUID), nowMs)
+	due, err := sleepdriver.ScheduleDue(ctx, o.store, gatewayID, ptrStringValue(pre.Root.OwnerUID))
 	if err != nil {
 		return SleepResponse{}, http.StatusServiceUnavailable, err
 	}
 	nowMs = o.now().UnixMilli()
-	if nextWakeAt != nil && *nextWakeAt <= nowMs {
+	if due {
 		return SleepResponse{}, http.StatusConflict, &SleepHTTPError{Status: http.StatusConflict, Code: "busy", Message: "owner automation due or missing next run time"}
 	}
 	epoch, err := o.store.BeginSleepPrep(ctx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.prepLeaseMs)
@@ -1188,10 +1187,10 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 	commitNow := o.now().UnixMilli()
 	// Tickets can change during prepare or freeze. The deployment is already
 	// stopped, so preserve the snapshot and wake immediately on lookup failure.
-	nextWakeAt, err = o.store.ResolveNextScheduledWakeAt(ctx, gatewayID, ptrStringValue(pre.Root.OwnerUID), commitNow)
+	nextWakeAt, err := sleepdriver.ReadSchedule(ctx, o.store, gatewayID, ptrStringValue(pre.Root.OwnerUID))
 	if err != nil {
 		o.log(fmt.Sprintf("[sleep-admin] schedule lookup after freeze failed, requesting immediate wake gateway=%s: %s", gatewayID, err))
-		nextWakeAt = &commitNow
+		nextWakeAt = new(int64(1)) // Due immediately even if the controller clock runs ahead.
 	}
 	snapHash := snapRef.PayloadHash
 	if snapHash == "" {
@@ -1440,12 +1439,12 @@ func (o *SleepWakeOrchestrator) admitWake(ctx, admission context.Context, gatewa
 
 	nowMs := o.now().UnixMilli()
 	beginCtx, beginCancel := context.WithTimeout(admission, 10*time.Second)
-	epoch, err := o.store.BeginWakeForEvent(beginCtx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.transitionLeaseMs, req.OccurredAtMs)
+	epoch, err := o.store.BeginWakeForEvent(beginCtx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.transitionLeaseMs, req.OccurredAtMs, ss.SleepEpoch)
 	if err != nil {
 		var fence *platformstate.FenceMismatchError
 		if errors.As(err, &fence) {
 			cur, gErr := o.store.GetSleepState(beginCtx, gatewayID)
-			if gErr == nil && cur != nil && staleWakeEvent(cur, req.OccurredAtMs) {
+			if gErr == nil && cur != nil && (cur.SleepEpoch != ss.SleepEpoch || staleWakeEvent(cur, req.OccurredAtMs)) {
 				beginCancel()
 				o.mu.Lock()
 				delete(o.inFlight, gatewayID)
@@ -1454,6 +1453,10 @@ func (o *SleepWakeOrchestrator) admitWake(ctx, admission context.Context, gatewa
 				flight.err = errRetryWakeAdmission
 				close(flight.done)
 				close(flight.ready)
+				if !staleWakeEvent(cur, req.OccurredAtMs) {
+					// Re-read eligibility and snapshot together within the original budget.
+					return WakeResponse{}, 0, errRetryWakeAdmission
+				}
 				return WakeResponse{GatewayID: gatewayID, SleepState: cur.SleepState, SleepEpoch: cur.SleepEpoch}, http.StatusAccepted, nil
 			}
 			if gErr == nil && cur != nil && cur.SleepState == platformstate.SleepStateAwake {
