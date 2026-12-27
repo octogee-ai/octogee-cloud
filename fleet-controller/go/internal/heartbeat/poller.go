@@ -3,9 +3,11 @@ package heartbeat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"regexp"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 )
@@ -31,6 +33,7 @@ type OpenClawProcessReport struct {
 }
 
 type GatewayFleetState struct {
+	EmptyRoster      bool                   `json:"-"`
 	CoachMount       string                 `json:"coachMount,omitempty"`
 	CoachConfirmedAt *int64                 `json:"coachConfirmedAt,omitempty"`
 	Status           string                 `json:"status"`
@@ -44,6 +47,7 @@ type GatewayFleetState struct {
 }
 
 type GatewayHeartbeatRecord struct {
+	EmptyRoster      bool                   `json:"-"`
 	CoachMount       string                 `json:"-"`
 	CoachConfirmedAt *int64                 `json:"-"`
 	HasAssignment    bool                   `json:"-"`
@@ -105,6 +109,13 @@ func ParseFleetStateResponse(raw []byte) *GatewayFleetState {
 		out.StartedAt = &v
 	}
 	if migRaw, ok := m["migratingIn"].([]any); ok {
+		// Check the raw arrays. Parsing discards malformed entries and the
+		// poller filters mounted customers against the current assignment.
+		// Check the wire values before normalization can hide a conflicting
+		// marker or truncate a malformed supervisor start timestamp.
+		started, _ := m["startedAt"].(float64)
+		out.EmptyRoster = len(customersRaw) == 0 && len(migRaw) == 0 && (!hasMount || marker == "") && !hasConfirmation &&
+			started > 0 && started <= 9007199254740991 && started == float64(int64(started))
 		for _, item := range migRaw {
 			if s, ok := item.(string); ok {
 				out.MigratingIn = append(out.MigratingIn, s)
@@ -192,6 +203,11 @@ func DepartedFromAssigned(present, assigned []string) []string {
 	return out
 }
 
+// ErrObservationSuperseded tells the poller that the guest snapshot lost a
+// write race. It cannot confirm a departure, even if a revocation was saved.
+// An unchanged, current observation deduplicated by the writer returns nil.
+var ErrObservationSuperseded = errors.New("heartbeat observation superseded")
+
 type PollerDeps struct {
 	ListGatewayIDs       func(ctx context.Context) ([]string, error)
 	FetchFleetState      func(ctx context.Context, gatewayID string) (*GatewayFleetState, error)
@@ -264,49 +280,91 @@ func (p *Poller) PollOnce(ctx context.Context) error {
 		}
 	}
 
-	states := make([]*GatewayFleetState, len(gatewayIDs))
-	var reachable []string
-	p.forEach(gatewayIDs, func(i int, id string) {
-		state, err := p.deps.FetchFleetState(ctx, id)
-		if err != nil || state == nil {
+	// Keep fetching while completed replies are persisted. Close the channel
+	// only after every fetch returns. The next tick replaces the registry snapshot.
+	type reply struct {
+		id    string
+		state *GatewayFleetState
+	}
+	replies := make(chan reply, len(gatewayIDs))
+	go func() {
+		p.forEach(gatewayIDs, func(id string) {
+			state, err := p.deps.FetchFleetState(ctx, id)
+			if err != nil {
+				state = nil
+			}
+			replies <- reply{id, state}
+		})
+		close(replies)
+	}()
+
+	// Read assignments after the corresponding replies, once per batch. A
+	// prompt fleet still needs one query. A slow peer cannot keep extending
+	// the window because it starts with the first good reply in each batch.
+	const batchWindow = 50 * time.Millisecond
+	var deadline <-chan time.Time
+	var ready []string
+	states := make(map[string]*GatewayFleetState)
+	flush := func() {
+		if len(ready) == 0 {
 			return
 		}
-		states[i] = state
-	})
-	for i, state := range states {
-		if state != nil {
-			reachable = append(reachable, gatewayIDs[i])
-		}
-	}
-	var assigned map[string][]string
-	if len(reachable) > 0 {
-		assigned, err = p.deps.ReadAssignedSlugs(ctx, reachable)
+		assigned, err := p.deps.ReadAssignedSlugs(ctx, ready)
 		if err != nil {
 			if p.deps.Logger != nil {
-				p.deps.Logger.Error("read assigned slugs failed", servicelogger.Fields{"gatewayIds": reachable, "error": err.Error()})
+				p.deps.Logger.Error("read assigned slugs failed", servicelogger.Fields{"gatewayIds": ready, "error": err.Error()})
 			}
-			p.mu.Lock()
-			clear(p.streaks)
-			p.mu.Unlock()
-			return nil
+			// Break the streak only for gateways with unknown assignment.
+			p.resetStreaks(ready...)
+		} else {
+			p.forEach(ready, func(id string) {
+				p.applyObservation(ctx, id, states[id], assigned[id], unknownMigrations || movingGateways[id])
+			})
+		}
+		clear(states)
+		ready = nil
+		deadline = nil
+	}
+	for {
+		select {
+		case r, ok := <-replies:
+			if !ok {
+				flush()
+				return nil
+			}
+			if r.state == nil {
+				p.resetStreaks(r.id)
+				continue
+			}
+			if len(ready) == 0 {
+				deadline = time.After(batchWindow)
+			}
+			ready = append(ready, r.id)
+			states[r.id] = r.state
+		case <-deadline:
+			flush()
 		}
 	}
-	p.forEach(gatewayIDs, func(i int, id string) {
-		p.applyObservation(ctx, id, states[i], assigned[id], unknownMigrations || movingGateways[id])
-	})
-	return nil
 }
 
-func (p *Poller) forEach(gatewayIDs []string, fn func(i int, id string)) {
+func (p *Poller) resetStreaks(ids ...string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, id := range ids {
+		delete(p.streaks, id)
+	}
+}
+
+func (p *Poller) forEach(gatewayIDs []string, fn func(id string)) {
 	sem := make(chan struct{}, p.deps.Concurrency)
 	var wg sync.WaitGroup
-	for i, id := range gatewayIDs {
+	for _, id := range gatewayIDs {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			fn(i, id)
+			fn(id)
 		}()
 	}
 	wg.Wait()
@@ -317,9 +375,7 @@ func (p *Poller) applyObservation(ctx context.Context, gatewayID string, state *
 	confirmed := false
 	defer func() {
 		if !confirmed {
-			p.mu.Lock()
-			delete(p.streaks, gatewayID)
-			p.mu.Unlock()
+			p.resetStreaks(gatewayID)
 		}
 	}()
 	if state == nil {
@@ -327,6 +383,7 @@ func (p *Poller) applyObservation(ctx context.Context, gatewayID string, state *
 	}
 	mounted := IntersectMounted(state.Users, assigned)
 	rec := GatewayHeartbeatRecord{
+		EmptyRoster:      state.EmptyRoster,
 		Status:           state.Status,
 		HasAssignment:    len(assigned) > 0,
 		CoachConfirmedAt: state.CoachConfirmedAt,
@@ -339,7 +396,7 @@ func (p *Poller) applyObservation(ctx context.Context, gatewayID string, state *
 		StartedAt:        state.StartedAt,
 	}
 	if err := p.deps.WriteHeartbeat(ctx, gatewayID, rec); err != nil {
-		if p.deps.Logger != nil {
+		if p.deps.Logger != nil && !errors.Is(err, ErrObservationSuperseded) {
 			p.deps.Logger.Error("write gateway heartbeat failed", servicelogger.Fields{"gatewayId": gatewayID, "error": err.Error()})
 		}
 		return

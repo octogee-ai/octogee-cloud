@@ -4,6 +4,8 @@ This prototype provisions **empty workspaces** and collects usage observations i
 
 The [original proposal](https://github.com/octogee-ai/octogee-cloud/issues/1457) left backend choice open. Each worker is one inventoried realm with fixed capacity and endpoint. Never load-balance independent Docker databases behind one route. Coordinate via placements. Qualify isolation, capacity, autoscaling, storage and failover separately for any Kubernetes backend.
 
+The separate [trusted Linux worker](openshell-runtime.md) can bind one fixed in-process operation to a verified placement and meter its lifecycle. The workspace API has no route to that worker.
+
 ## Lifecycle
 
 Run `go test -race ./openshell... ./cmd/openshell-pool` from `core/go` with OCTOGEE_TEST_POSTGRES_DSN set to a disposable PostgreSQL database. Use one private, pinned mTLS realm per worker. Never share admin credentials with gateways.

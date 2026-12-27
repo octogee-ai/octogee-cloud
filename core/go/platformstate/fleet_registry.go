@@ -193,6 +193,13 @@ func (r *FleetRegistryRecord) WakeGateActive() bool {
 	return r.WakeAssignment != "" && r.WakeReceiptCurrent() && (!r.WakeOwnerMatches() || r.Heartbeat["coachReadyForBoot"] != nil)
 }
 
+// ParkUnsettled reports a park the controller has not finished or cancelled.
+// The VM may already be suspended, so its recorded boot proves nothing yet.
+// A return move holds the same fields after its owner is served elsewhere.
+func (r *FleetRegistryRecord) ParkUnsettled() bool {
+	return r.VMHome["parkRequestedAt"] != nil && r.VMHome["returnOperationId"] == nil
+}
+
 func (r *FleetRegistryRecord) WakeOwnerMatches() bool {
 	return r.HasWakeOwner() && r.Heartbeat["coachAssignment"] == r.WakeAssignment
 }
@@ -295,6 +302,7 @@ func (r *FleetRegistryRepo) writeHeartbeat(ctx context.Context, gatewayID string
 		 UPDATE $schema.fleet_registry
 		 SET heartbeat = $schema.jsonb_merge_deep(heartbeat, $1::jsonb
 		   || jsonb_build_object('lastHeartbeatAt', stamp.ms)
+		   || CASE WHEN $1::jsonb ? 'emptyPrelaunchRoster' THEN jsonb_build_object('prelaunchObservedAt', stamp.ms) ELSE '{}'::jsonb END
 		   || CASE WHEN $1::jsonb ? 'coachReadyForBoot' THEN jsonb_build_object('coachObservedAt', stamp.ms) ELSE '{}'::jsonb END)
 		 FROM stamp WHERE gateway_id = $2::text`
 	if after != nil {
@@ -346,8 +354,9 @@ func (r *FleetRegistryRepo) lockWakeTarget(ctx context.Context, id string) (bool
 // WakeHeartbeatWrite describes the committed transition under the registry
 // lock. Skipped names why a report was not recorded. It then has no transition.
 type WakeHeartbeatWrite struct {
-	Before, After map[string]any
-	Skipped       string
+	Before, After  map[string]any
+	Skipped        string
+	RevocationOnly bool // A replay revoked Coach readiness but kept a newer health observation.
 }
 
 // The config endpoint rewrites configStatus on its own schedule, and no
@@ -375,7 +384,9 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 	}
 	nextMount, _ := report["coachMount"].(string)
 	mayRevoke := unmounted || previousMount != nextMount
-	if _, bounded := ctx.Deadline(); mayRevoke && !bounded {
+	invalidatePrelaunch := report["emptyPrelaunchRoster"] == false && observed.WakeAssignment == ""
+	retryConflict := mayRevoke || invalidatePrelaunch
+	if _, bounded := ctx.Deadline(); retryConflict && !bounded {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, DefaultRetryBudget)
 		defer cancel()
@@ -411,6 +422,18 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 		revoke := unmounted || mayRevoke && live.WakeOwnerMatches() && liveMount != "" && liveMount != nextMount
 		generation := observed.WakeGeneration()
 		if !sameWakeObservation(live.Heartbeat, observed.Heartbeat) {
+			// Overlapping polls cannot establish the order of a guest
+			// becoming occupied and an empty observation. Withdraw only the
+			// vacancy proof. Preserve newer health, timestamps and config.
+			// Even an already negative row can have a newer empty poll
+			// in flight. Invalidate that snapshot with a distinct generation.
+			if invalidatePrelaunch {
+				h := maps.Clone(live.Heartbeat)
+				h["emptyPrelaunchRoster"] = false
+				h["prelaunchGeneration"] = live.Revision
+				written.Skipped = "heartbeat changed"
+				return r.Patch(ctx, id, map[string]any{"heartbeat": h}, nil)
+			}
 			if !revoke || generation == "" || generation != live.WakeGeneration() || !live.WakeOwnerMatches() {
 				written.Skipped = "heartbeat changed"
 				return nil
@@ -418,13 +441,22 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 			h := maps.Clone(live.Heartbeat)
 			h["mountedCustomers"], h["coachMount"] = mounted, nextMount
 			h["coachReadyForBoot"], h["coachGeneration"] = float64(0), live.Revision
-			written = &WakeHeartbeatWrite{Before: live.Heartbeat, After: h}
+			written = &WakeHeartbeatWrite{Before: live.Heartbeat, After: h, RevocationOnly: true}
 			return r.Patch(ctx, id, map[string]any{"heartbeat": h}, nil)
 		}
 		h := maps.Clone(report)
 		if revoke {
 			generation = live.Revision
 			h["coachReadyForBoot"] = float64(0)
+		}
+		// Before assignment every older gated writer sets coachGeneration
+		// to "". Pair it with this report to distinguish those writes even
+		// when they land in the same millisecond as an empty observation.
+		if invalidatePrelaunch {
+			h["prelaunchGeneration"] = live.Revision
+		} else if !revoke && live.WakeAssignment == "" && h["emptyPrelaunchRoster"] == true {
+			generation = live.Revision
+			h["prelaunchGeneration"] = generation
 		}
 		h["coachGeneration"] = generation
 		written = &WakeHeartbeatWrite{Before: live.Heartbeat}
@@ -439,7 +471,7 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 		if SQLState(err) != sqlStateLockNotAvailable {
 			return nil, err
 		}
-		if !mayRevoke {
+		if !retryConflict {
 			return &WakeHeartbeatWrite{Skipped: "gateway locked"}, nil
 		}
 		// An unmount may be observable for only one poll. Release every

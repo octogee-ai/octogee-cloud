@@ -30,6 +30,15 @@ type Confirmation struct {
 	Epoch                                             uint64
 	Sequence, MonotonicMS, UnixMS                     int64
 	WorkloadID, SessionID, AttemptID, Kind            string
+	// StageID distinguishes private owner reservations even within one
+	// millisecond. Omit it on direct and legacy records to preserve log
+	// bytes. It is never included in a usage event.
+	StageID string `json:"stageId,omitempty"`
+	// Keep the intended path separate from the optional identifier. A
+	// missing identifier must never convert a reservation to direct use.
+	RequiresStage bool `json:"requiresStage,omitempty"`
+	// A withdrawal invalidates existing direct witnesses at its ordinal.
+	Withdrawal uint64 `json:"withdrawal,omitempty"`
 }
 
 // LifecycleOwner runs in the same trusted process. Confirmation reads a

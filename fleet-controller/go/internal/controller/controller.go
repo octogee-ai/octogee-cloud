@@ -618,9 +618,14 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		if idleSleepMs <= 0 {
 			idleSleepMs = int64(parsePositiveDurationMs(env, "SLEEP_IDLE_MS", time.Duration(loops.DefaultIdleSleepMs)*time.Millisecond) / time.Millisecond)
 		}
+		var reaperKubeClient sleepdriver.KubeRESTClient
+		if k8sClient != nil {
+			reaperKubeClient = k8sClient
+		}
 		sleepReaper := loops.NewSleepReaper(loops.SleepReaperDeps{
 			Store:          &loops.PlatformSleepReaperStore{Store: store},
 			Driver:         drv,
+			KubeClient:     reaperKubeClient,
 			Supervisor:     sleepSupervisor,
 			WakeGateway:    deployments.wakeGateway,
 			TryLockGateway: deployments.tryGatewayMutation,
@@ -1106,7 +1111,13 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			if runtime := records[id]; value(runtime.Runtime) == "gce-vm" {
 				report["internalUrl"] = fleetURL(runtime, ns, "18789")
 				if isolated[id] {
-					recordWakeCoach(report, runtime, rec, nowFn().UnixMilli())
+					now := nowFn().UnixMilli()
+					recordWakeCoach(report, runtime, rec, now)
+					if runtime.Lifecycle == "provisioning" && runtime.WakeAssignment == "" && runtime.VMInstance["firstOperatorHome"] != nil {
+						// Preserve negative evidence too. Heartbeats are deep merged.
+						report["emptyPrelaunchRoster"] = rec.EmptyRoster && !rec.HasAssignment && rec.CoachMount == "" &&
+							heldPrelaunchReport(report, number(runtime.VM["startedAt"]), now, false)
+					}
 				}
 			}
 			rt := records[id]
@@ -1117,11 +1128,17 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			// An assigned guest reporting no mount can race a confirmation
 			// even if it was empty at poll start. Fence that observation in
 			// the database. Idle unassigned guests retain normal deduplication.
+			if empty, prelaunch := report["emptyPrelaunchRoster"].(bool); prelaunch && (!empty || !currentEmptyPrelaunch(rt.Heartbeat)) {
+				// A negative sample can overlap an empty poll even if the
+				// roster was already occupied when we began.
+				fresh = false
+			}
 			unmounted := gated && rt.HasWakeOwner() && rec.HasAssignment && len(rec.MountedCustomers) == 0
 			if !unmounted && (!gated || fresh) && sameHeartbeat(rt.Heartbeat, report, nowFn().UnixMilli()) {
 				return nil
 			}
 			before, after := rt.Heartbeat, report
+			var result error
 			if gated {
 				written, err := store.RecordWakeHeartbeat(ctx, rt, report)
 				if err != nil {
@@ -1129,18 +1146,21 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 				}
 				if written.Skipped != "" {
 					skipped.log(logger, id, written.Skipped, nowFn())
-					return nil
+					return heartbeat.ErrObservationSuperseded
 				}
 				// A replay can revoke readiness on top of a newer heartbeat.
 				// Notify on the committed transition, not the poll snapshot.
 				before, after = written.Before, written.After
+				if written.RevocationOnly {
+					result = heartbeat.ErrObservationSuperseded
+				}
 			} else if err := store.FleetRegistry.RecordHeartbeat(ctx, id, report); err != nil {
 				return err
 			}
 			if heartbeatWakeKey(before) != heartbeatWakeKey(after) {
 				d.notifyGatewayTransition(ctx, id)
 			}
-			return nil
+			return result
 		},
 		ReadAssignedSlugs: store.Users.ListSlugsByGateway,
 		ListActiveMigrations: func(ctx context.Context) ([]heartbeat.ActiveMigrationSource, error) {

@@ -288,10 +288,21 @@ describe("umbrella chart security hardening", () => {
     // 2. Step-1 safe upgrade default: useGatewayNamespace defaults to false so
     // PodSnapshotPolicy and PodSnapshotStorageConfig stay in the control-plane
     // namespace while Role/glm-controller-gateways installs the new RBAC first.
+    // No podsnapshot.gke.io objects are emitted in the isolated gateway
+    // namespace during Step 1, so an existing isolated installation upgrading
+    // under the previous gateway Role (which lacked podsnapshot.gke.io) never
+    // hits a Forbidden GET before the new gateway Role is installed.
     const policyDocDefault = findParsed(docs, "PodSnapshotPolicy", "custom-sleep-policy");
     const storageDocDefault = findParsed(docs, "PodSnapshotStorageConfig", "custom-snap-storage");
     expect(policyDocDefault?.metadata.namespace).toBe("octogee-test");
     expect(storageDocDefault?.metadata.namespace).toBe("octogee-test");
+    expect(
+      docs.filter(
+        (d) =>
+          d.apiVersion === "podsnapshot.gke.io/v1" &&
+          d.metadata?.namespace === "octogee-test-gateways",
+      ),
+    ).toEqual([]);
 
     // Step-2 opt-in: setting useGatewayNamespace=true moves both CRs into the
     // isolated gateway namespace once Role/glm-controller-gateways RBAC is live.
@@ -349,6 +360,50 @@ describe("umbrella chart security hardening", () => {
       apiGroups: ["podsnapshot.gke.io"],
       resources: ["podsnapshotstorageconfigs"],
       resourceNames: ["custom-snap-storage"],
+      verbs: ["get", "update", "patch", "delete"],
+    });
+
+    // 3. Conflicting global.gatewayFleet.podSnapshots.* and local
+    // gatewayFleet.podSnapshots.* names resolve consistently with global taking
+    // precedence across PodSnapshotPolicy, PodSnapshotStorageConfig, and
+    // Role/glm-controller-gateways (while control-plane Role/glm-controller
+    // remains unscoped CRUD).
+    const docsGlobalWins = parseAll(
+      chart.helmTemplate({
+        namespace: "octogee-test",
+        sets: {
+          "networkPolicy.enforceDefaultDeny": "true",
+          "networkPolicy.controlPlaneCidr": "172.16.0.0/28",
+          "networkPolicy.privateServicesCidr": "10.10.0.0/16",
+          "networkPolicy.serviceCidr": "10.96.0.0/12",
+          "projectRunner.apiServerEgressCidrs[0]": "10.0.0.1/32",
+          "gatewayFleet.isolatedNamespace.enabled": "true",
+          "global.gatewayFleet.isolatedNamespace.enabled": "true",
+          "gatewayFleet.podSnapshots.enabled": "true",
+          "gatewayFleet.podSnapshots.useGatewayNamespace": "true",
+          "gatewayFleet.podSnapshots.gcsBucket": "gs-test-snapshots",
+          "gatewayFleet.podSnapshots.policyName": "local-sleep-policy",
+          "gatewayFleet.podSnapshots.storageConfigName": "local-snap-storage",
+          "global.gatewayFleet.podSnapshots.policyName": "global-sleep-policy",
+          "global.gatewayFleet.podSnapshots.storageConfigName": "global-snap-storage",
+        },
+      }),
+    );
+    expect(findParsed(docsGlobalWins, "PodSnapshotPolicy", "global-sleep-policy")?.metadata.namespace).toBe("octogee-test-gateways");
+    expect(findParsed(docsGlobalWins, "PodSnapshotStorageConfig", "global-snap-storage")?.metadata.namespace).toBe("octogee-test-gateways");
+    expect(findParsed(docsGlobalWins, "PodSnapshotPolicy", "local-sleep-policy")).toBeUndefined();
+    expect(findParsed(docsGlobalWins, "PodSnapshotStorageConfig", "local-snap-storage")).toBeUndefined();
+    const gwRoleGlobal = findParsed(docsGlobalWins, "Role", "glm-controller-gateways");
+    expect(gwRoleGlobal!.rules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotpolicies"],
+      resourceNames: ["global-sleep-policy"],
+      verbs: ["get", "update", "patch", "delete"],
+    });
+    expect(gwRoleGlobal!.rules).toContainEqual({
+      apiGroups: ["podsnapshot.gke.io"],
+      resources: ["podsnapshotstorageconfigs"],
+      resourceNames: ["global-snap-storage"],
       verbs: ["get", "update", "patch", "delete"],
     });
   });

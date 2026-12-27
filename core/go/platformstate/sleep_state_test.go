@@ -181,6 +181,57 @@ func TestSleepStateRepoInputValidation(t *testing.T) {
 	if _, err := repo.ClaimExpiredSleepPrep(ctx, "gw-1", 1, "leader-1", 200, 100); !errors.As(err, &malformed) {
 		t.Fatalf("ClaimExpiredSleepPrep deadline < now: got %v", err)
 	}
+	if _, err := repo.ClaimExpiredWaking(ctx, "gw-1", -1, "leader-1", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimExpiredWaking negative epoch: got %v", err)
+	}
+	if _, err := repo.ClaimExpiredWaking(ctx, "gw-1", 1, "", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimExpiredWaking empty owner: got %v", err)
+	}
+	if _, err := repo.ClaimExpiredWaking(ctx, "gw-1", 1, "leader-1", 200, 100); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimExpiredWaking deadline < now: got %v", err)
+	}
+	if _, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateSleeping, 1, "leader-1", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimRecoveryWake sleeping expectedState: got %v", err)
+	}
+	if _, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateAwake, -1, "leader-1", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimRecoveryWake negative epoch: got %v", err)
+	}
+	if _, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateAwake, 1, "", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimRecoveryWake empty owner: got %v", err)
+	}
+	if _, err := repo.ClaimRecoveryWake(ctx, "gw-1", SleepStateAwake, 1, "leader-1", 200, 100); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimRecoveryWake deadline < now: got %v", err)
+	}
+	if _, _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", -1, TransitionOwnerCleanupScaleDown, 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimSleepingCleanup negative epoch: got %v", err)
+	}
+	if _, _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", 1, "", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimSleepingCleanup empty owner: got %v", err)
+	}
+	if _, _, err := repo.ClaimSleepingCleanup(ctx, "gw-1", 1, TransitionOwnerCleanupScaleDown, 200, 100); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimSleepingCleanup deadline < now: got %v", err)
+	}
+	if _, err := repo.BindCleanupOwner(ctx, "", 1, CleanupReasonSleepingCleanup, "uid-1"); !errors.As(err, &malformed) {
+		t.Fatalf("BindCleanupOwner empty gatewayID: got %v", err)
+	}
+	if _, err := repo.BindCleanupOwner(ctx, "gw-1", -1, CleanupReasonSleepingCleanup, "uid-1"); !errors.As(err, &malformed) {
+		t.Fatalf("BindCleanupOwner negative epoch: got %v", err)
+	}
+	if _, err := repo.BindCleanupOwner(ctx, "gw-1", 1, "", "uid-1"); !errors.As(err, &malformed) {
+		t.Fatalf("BindCleanupOwner empty reason: got %v", err)
+	}
+	if _, err := repo.BindCleanupOwner(ctx, "gw-1", 1, CleanupReasonSleepingCleanup, ""); !errors.As(err, &malformed) {
+		t.Fatalf("BindCleanupOwner empty deploymentUID: got %v", err)
+	}
+	if _, err := repo.ClaimOwnedCleanup(ctx, "", 1, "owner-a", TransitionOwnerCleanupScaleDown, 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimOwnedCleanup empty gatewayID: got %v", err)
+	}
+	if _, err := repo.ClaimOwnedCleanup(ctx, "gw-1", 1, "", TransitionOwnerCleanupScaleDown, 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimOwnedCleanup empty expectedOwner: got %v", err)
+	}
+	if _, err := repo.ClaimOwnedCleanup(ctx, "gw-1", 1, "owner-a", "not-cleanup", 100, 200); !errors.As(err, &malformed) {
+		t.Fatalf("ClaimOwnedCleanup non-cleanup owner: got %v", err)
+	}
 	if err := repo.CommitAwake(ctx, "gw-1", -1, "http://10.0.0.1:3001", 100); !errors.As(err, &malformed) {
 		t.Fatalf("CommitAwake negative epoch: got %v", err)
 	}
@@ -344,17 +395,156 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 		t.Fatalf("unexpected state after InvalidateSnapshot: %+v err=%v", afterInv, err)
 	}
 
-	// BeginWake -> CommitAwake consumes snapshot and records last_woke_at.
+	// BeginWake -> ClaimExpiredWaking rejects live lease, succeeds after deadline -> CommitAwake consumes snapshot and records last_woke_at.
+	mustFence := func(label string, err error) {
+		t.Helper()
+		if !errors.As(err, &fenceErr) {
+			t.Fatalf("%s expected FenceMismatchError, got %v", label, err)
+		}
+	}
 	epoch3, err := store.SleepState.BeginWake(ctx, "gw-sleep-1", "leader-a", 6000, 6500)
 	if err != nil || epoch3 != 3 {
 		t.Fatalf("BeginWake: epoch=%d err=%v", epoch3, err)
 	}
-	if err := store.SleepState.CommitAwake(ctx, "gw-sleep-1", epoch3, "http://10.4.0.22:3001", 6200); err != nil {
+	_, err = store.SleepState.ClaimExpiredWaking(ctx, "gw-sleep-1", epoch3, "leader-b", 6400, 7000)
+	mustFence("early ClaimExpiredWaking", err)
+	if st, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || st == nil || st.SleepEpoch != epoch3 || st.TransitionOwner == nil || *st.TransitionOwner != "leader-a" {
+		t.Fatalf("unexpired waking mutated: %+v err=%v", st, err)
+	}
+	epoch3Claimed, err := store.SleepState.ClaimExpiredWaking(ctx, "gw-sleep-1", epoch3, "leader-b", 6600, 7000)
+	if err != nil || epoch3Claimed != 4 {
+		t.Fatalf("ClaimExpiredWaking: epoch=%d err=%v", epoch3Claimed, err)
+	}
+	if st, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || st == nil || st.LastStateChangeAt != 6000 || st.TransitionStartedAt == nil || *st.TransitionStartedAt != 6600 || st.TransitionDeadlineAt == nil || *st.TransitionDeadlineAt != 7000 {
+		t.Fatalf("after ClaimExpiredWaking = %+v err=%v", st, err)
+	}
+	mustFence("CommitAwake stale epoch3", store.SleepState.CommitAwake(ctx, "gw-sleep-1", epoch3, "http://10.4.0.21:3001", 6650))
+	if err := store.SleepState.CommitAwake(ctx, "gw-sleep-1", epoch3Claimed, "http://10.4.0.22:3001", 6700); err != nil {
 		t.Fatalf("CommitAwake: %v", err)
 	}
-	awake, err := store.SleepState.Get(ctx, "gw-sleep-1")
-	if err != nil || awake == nil || awake.SleepState != SleepStateAwake || awake.LastWokeAt == nil || *awake.LastWokeAt != 6200 || awake.NextScheduledWakeAt != nil || awake.SnapshotRef != nil {
-		t.Fatalf("unexpected state after CommitAwake: %+v err=%v", awake, err)
+	_, err = store.SleepState.ClaimExpiredWaking(ctx, "gw-sleep-1", epoch3Claimed, "leader-c", 6750, 7100)
+	mustFence("ClaimExpiredWaking awake", err)
+
+	recEpoch, err := store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateAwake, epoch3Claimed, "leader-a", 6800, 7200)
+	if err != nil || recEpoch != 5 {
+		t.Fatalf("ClaimRecoveryWake: epoch=%d err=%v", recEpoch, err)
+	}
+	_, err = store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateAwake, epoch3Claimed, "leader-b", 6810, 7210)
+	mustFence("ClaimRecoveryWake awake stale", err)
+	_, err = store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateWaking, epoch3Claimed, "leader-b", 6815, 7215)
+	mustFence("ClaimRecoveryWake waking stale", err)
+	recEpoch2, err := store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateWaking, recEpoch, "leader-b", 6820, 7220)
+	if err != nil || recEpoch2 != 6 {
+		t.Fatalf("ClaimRecoveryWake waking current: epoch=%d err=%v", recEpoch2, err)
+	}
+	if err := store.SleepState.CommitAwake(ctx, "gw-sleep-1", recEpoch2, "http://10.4.0.23:3001", 6850); err != nil {
+		t.Fatalf("CommitAwake recovery: %v", err)
+	}
+	if awake, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || awake == nil || awake.SleepState != SleepStateAwake || awake.SleepEpoch != recEpoch2 ||
+		awake.ActiveEndpointOrigin == nil || *awake.ActiveEndpointOrigin != "http://10.4.0.23:3001" || awake.LastWokeAt == nil || *awake.LastWokeAt != 6850 || awake.NextScheduledWakeAt != nil || awake.SnapshotRef != nil {
+		t.Fatalf("after ClaimRecoveryWake + CommitAwake: %+v err=%v", awake, err)
+	}
+
+	// ClaimSleepingCleanup + BindCleanupOwner + ClaimOwnedCleanup + cold_upgrade preservation.
+	prepClean, err := store.SleepState.BeginSleepPrep(ctx, "gw-sleep-1", "leader-a", 6900, 6950)
+	if err != nil {
+		t.Fatalf("BeginSleepPrep cleanup: %v", err)
+	}
+	if err := store.SleepState.CommitSleeping(ctx, "gw-sleep-1", prepClean, "ps-upg", "sha256:upg", 1, nil, nil, 6910); err != nil {
+		t.Fatalf("CommitSleeping cleanup: %v", err)
+	}
+	if err := store.SleepState.InvalidateSnapshot(ctx, "gw-sleep-1", WakeModeColdUpgrade, 6915); err != nil {
+		t.Fatalf("InvalidateSnapshot: %v", err)
+	}
+	cleanupOwner := FormatCleanupOwner(CleanupReasonSleepingCleanup, "")
+	var malformedErr *MalformedRecordError
+	if _, _, err := store.SleepState.ClaimSleepingCleanup(ctx, "gw-sleep-1", prepClean, "not-a-cleanup-owner", 6920, 6990); !errors.As(err, &malformedErr) {
+		t.Fatalf("ClaimSleepingCleanup non-cleanup owner expected MalformedRecordError, got %v", err)
+	}
+	cleanupEpoch, claimedMode, err := store.SleepState.ClaimSleepingCleanup(ctx, "gw-sleep-1", prepClean, cleanupOwner, 6920, 6990)
+	if err != nil || cleanupEpoch != prepClean+1 || claimedMode != WakeModeColdUpgrade {
+		t.Fatalf("ClaimSleepingCleanup: ep=%d mode=%q err=%v", cleanupEpoch, claimedMode, err)
+	}
+	if _, err := store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", cleanupEpoch, "bad:reason", "dep-uid-clean-1"); !errors.As(err, &malformedErr) {
+		t.Fatalf("BindCleanupOwner colon reason expected MalformedRecordError, got %v", err)
+	}
+	if ok, r, u := ParseCleanupOwner(FormatCleanupOwner("bad:reason", "uid-1")); !ok || r != "bad_reason" || u != "uid-1" {
+		t.Fatalf("FormatCleanupOwner colon sanitize = (%v,%q,%q)", ok, r, u)
+	}
+	_, err = store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", cleanupEpoch-1, CleanupReasonSleepingCleanup, "dep-uid-clean-1")
+	mustFence("BindCleanupOwner stale", err)
+	boundEpoch, err := store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", cleanupEpoch, CleanupReasonSleepingCleanup, "dep-uid-clean-1")
+	if err != nil || boundEpoch != cleanupEpoch+1 {
+		t.Fatalf("BindCleanupOwner initial: ep=%d err=%v", boundEpoch, err)
+	}
+	_, err = store.SleepState.ClaimExpiredWaking(ctx, "gw-sleep-1", cleanupEpoch, cleanupOwner, 7000, 7100)
+	mustFence("ClaimExpiredWaking pre-bind", err)
+	_, err = store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", boundEpoch, CleanupReasonSleepingCleanup, "dep-uid-other")
+	mustFence("BindCleanupOwner conflicting UID", err)
+	_, err = store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", boundEpoch, CleanupReasonStopped, "dep-uid-clean-1")
+	mustFence("BindCleanupOwner conflicting reason", err)
+	replayedEpoch, err := store.SleepState.BindCleanupOwner(ctx, "gw-sleep-1", boundEpoch, CleanupReasonSleepingCleanup, "dep-uid-clean-1")
+	if err != nil || replayedEpoch != boundEpoch+1 {
+		t.Fatalf("BindCleanupOwner replay: ep=%d err=%v", replayedEpoch, err)
+	}
+	cleanupEpoch = replayedEpoch
+	if row, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || row == nil || row.SleepState != SleepStateWaking || row.LastStateChangeAt != 6915 || row.WakeMode != WakeModeColdUpgrade || row.TransitionOwner == nil || !IsCleanupScaleDownOwner(*row.TransitionOwner) {
+		t.Fatalf("cleanup row: %+v err=%v", row, err)
+	} else if ok, reason, uid := ParseCleanupOwner(*row.TransitionOwner); !ok || reason != CleanupReasonSleepingCleanup || uid != "dep-uid-clean-1" {
+		t.Fatalf("ParseCleanupOwner(%q) = (%v,%q,%q)", *row.TransitionOwner, ok, reason, uid)
+	}
+	_, err = store.SleepState.BeginWake(ctx, "gw-sleep-1", "leader-c", 6925, 6995)
+	mustFence("BeginWake during cleanup", err)
+	_, err = store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateWaking, cleanupEpoch, "leader-c", 6930, 6995)
+	mustFence("ClaimRecoveryWake on cleanup", err)
+	if err := store.SleepState.AbortWake(ctx, "gw-sleep-1", cleanupEpoch, 6940, WakeModeColdBoot, "cleanup done"); err != nil {
+		t.Fatalf("AbortWake cleanup: %v", err)
+	}
+	if st, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || st == nil || st.SleepState != SleepStateSleeping || st.WakeMode != WakeModeColdUpgrade {
+		t.Fatalf("after cleanup AbortWake: %+v err=%v", st, err)
+	}
+
+	ownedEpoch, err := store.SleepState.BeginWake(ctx, "gw-sleep-1", "leader-owned", 6945, 7050)
+	if err != nil {
+		t.Fatalf("BeginWake owned: %v", err)
+	}
+	ownedCleanup := FormatCleanupOwner(CleanupReasonRollback, "dep-uid-owned")
+	_, err = store.SleepState.ClaimOwnedCleanup(ctx, "gw-sleep-1", ownedEpoch, "wrong-owner", ownedCleanup, 6946, 7060)
+	mustFence("ClaimOwnedCleanup wrong owner", err)
+	_, err = store.SleepState.ClaimOwnedCleanup(ctx, "gw-sleep-1", ownedEpoch-1, "leader-owned", ownedCleanup, 6946, 7060)
+	mustFence("ClaimOwnedCleanup stale epoch", err)
+	claimedOwnedEpoch, err := store.SleepState.ClaimOwnedCleanup(ctx, "gw-sleep-1", ownedEpoch, "leader-owned", ownedCleanup, 6946, 7060)
+	if err != nil || claimedOwnedEpoch != ownedEpoch+1 {
+		t.Fatalf("ClaimOwnedCleanup: ep=%d err=%v", claimedOwnedEpoch, err)
+	}
+	if _, err := store.SleepState.ClaimOwnedCleanup(ctx, "gw-sleep-1", claimedOwnedEpoch, ownedCleanup, FormatCleanupOwner(CleanupReasonStopped, "dep-other"), 6947, 7070); !errors.As(err, &malformedErr) {
+		t.Fatalf("ClaimOwnedCleanup on already-cleanup owner expected MalformedRecordError, got %v", err)
+	}
+	if err := store.SleepState.AbortWake(ctx, "gw-sleep-1", claimedOwnedEpoch, 6948, WakeModeColdBoot, "owned cleanup done"); err != nil {
+		t.Fatalf("AbortWake owned: %v", err)
+	}
+	backEp, err := store.SleepState.BeginWake(ctx, "gw-sleep-1", "leader-a", 6950, 6999)
+	if err != nil {
+		t.Fatalf("BeginWake upgrade: %v", err)
+	}
+	recUpgEp, err := store.SleepState.ClaimRecoveryWake(ctx, "gw-sleep-1", SleepStateWaking, backEp, "leader-b", 6955, 6999)
+	if err != nil || recUpgEp != backEp+1 {
+		t.Fatalf("ClaimRecoveryWake upgrade: ep=%d err=%v", recUpgEp, err)
+	}
+	if row, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || row == nil || row.SleepState != SleepStateWaking || row.WakeMode != WakeModeColdUpgrade {
+		t.Fatalf("after ClaimRecoveryWake upgrade: %+v err=%v", row, err)
+	} else if err := store.SleepState.AbortWake(ctx, "gw-sleep-1", recUpgEp, 6958, row.WakeMode, "restore failed"); err != nil {
+		t.Fatalf("AbortWake upgrade: %v", err)
+	}
+	if st, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || st == nil || st.SleepState != SleepStateSleeping || st.WakeMode != WakeModeColdUpgrade {
+		t.Fatalf("after AbortWake upgrade: %+v err=%v", st, err)
+	}
+	backEp2, err := store.SleepState.BeginWake(ctx, "gw-sleep-1", "leader-a", 6959, 6999)
+	if err != nil {
+		t.Fatalf("BeginWake back2: %v", err)
+	}
+	if err := store.SleepState.CommitAwake(ctx, "gw-sleep-1", backEp2, "http://10.4.0.24:3001", 6960); err != nil {
+		t.Fatalf("CommitAwake back2: %v", err)
 	}
 
 	// Erasure flow: Commit a snapshot, verify FK ON DELETE RESTRICT, clear snapshot, delete row, delete gateway.

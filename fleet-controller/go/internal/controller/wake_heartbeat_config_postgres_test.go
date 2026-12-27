@@ -19,7 +19,7 @@ import (
 )
 
 type wakeConfigGuest struct {
-	mounted   bool
+	mounted   string
 	confirmed int64
 	reports   int
 	answer    func(context.Context) // Runs while the poll waits for this guest.
@@ -74,8 +74,8 @@ func newWakeConfigFixture(t *testing.T, ids ...string) *wakeConfigFixture {
 			return
 		}
 		reply := map[string]any{"status": "ready", "gatewayId": id, "customers": []string{}}
-		if guest.mounted {
-			reply["customers"], reply["coachMount"] = []string{"user-" + id}, strings.Repeat("a", 64)
+		if guest.mounted != "" {
+			reply["customers"], reply["coachMount"] = []string{guest.mounted}, strings.Repeat("a", 64)
 			if body["wakeCoachSlug"] != nil {
 				reply["coachConfirmedAt"] = guest.confirmed
 			}
@@ -126,7 +126,7 @@ func (f *wakeConfigFixture) assign(id string) {
 		}
 		return tx.Users.Patch(f.t.Context(), uid, map[string]any{"slug": slug, "gateway": map[string]any{"gatewayId": id}}, nil)
 	}))
-	f.guests[id].mounted = true
+	f.guests[id].mounted = slug
 }
 
 // report replaces the config status the way the config endpoint does: the
@@ -185,7 +185,7 @@ func TestPostgresHeartbeatSurvivesConfigReports(t *testing.T) {
 			t.Fatalf("mount or chat proof was not recorded: %v", rec.Heartbeat)
 		}
 	}
-	f.guests[id].mounted = false
+	f.guests[id].mounted = ""
 	if rec := poll("unmounted computer"); number(rec.Heartbeat["coachReadyForBoot"]) != 0 || rec.Heartbeat["coachMount"] != "" {
 		t.Fatalf("unmount kept the chat proof: %v", rec.Heartbeat)
 	}
@@ -248,7 +248,7 @@ func TestPostgresReplayedUnmountKeepsNewestConfigReport(t *testing.T) {
 	f.check(err)
 	f.check(f.db.FleetRegistry.RecordHeartbeat(t.Context(), id, map[string]any{"version": "newer"}))
 	f.report(id)
-	f.check(deps.WriteHeartbeat(t.Context(), id, heartbeat.GatewayHeartbeatRecord{Status: "ready", HasAssignment: true}))
+	checkObservation(t, true, deps.WriteHeartbeat(t.Context(), id, heartbeat.GatewayHeartbeatRecord{Status: "ready", HasAssignment: true}))
 	rec := f.live(id)
 	if number(rec.Heartbeat["coachReadyForBoot"]) != 0 || rec.Heartbeat["version"] != "newer" {
 		t.Errorf("replayed unmount was lost or overwrote a newer heartbeat: %v", rec.Heartbeat)
@@ -304,6 +304,61 @@ func TestPostgresSkippedHeartbeatIsLoggedOnce(t *testing.T) {
 		if got := f.skipped()[2+i]["reason"]; got != change.reason {
 			t.Errorf("skip was logged as %v, want %q", got, change.reason)
 		}
+	}
+}
+
+func TestPostgresInterruptedDepartureStreak(t *testing.T) {
+	for _, mode := range []string{"skipped", "replayed unmount"} {
+		t.Run(mode, func(t *testing.T) {
+			const id, slug = "gw-departed", "departed"
+			f := newWakeConfigFixture(t, id)
+			if mode == "replayed unmount" {
+				f.assign(id)
+			}
+			// The guest still reports a workspace absent from Fleet's assignment list.
+			guest := f.guests[id]
+			guest.mounted = slug
+			deps := f.d.heartbeatDeps(servicelogger.New("test", servicelogger.WithWriter(f.logs)))
+			evictions := 0
+			deps.EvictSlug = func(_ context.Context, gatewayID, customer string) error {
+				if gatewayID != id || customer != slug {
+					t.Errorf("unexpected cleanup of %s on %s", customer, gatewayID)
+				}
+				evictions++
+				return nil
+			}
+			poller := heartbeat.NewPoller(deps)
+			poll := func(stage string, want int) {
+				t.Helper()
+				f.check(poller.PollOnce(t.Context()))
+				poller.WaitBackgroundEvictions()
+				if evictions != want {
+					t.Fatalf("%s: got %d cleanup attempts, want %d", stage, evictions, want)
+				}
+			}
+			poll("first departure", 0)
+			f.now = f.now.Add(time.Minute) // Force the second observation past deduplication.
+			guest.answer = func(ctx context.Context) {
+				if err := f.db.FleetRegistry.RecordHeartbeat(ctx, id, map[string]any{"version": "newer"}); err != nil {
+					t.Error(err)
+				}
+			}
+			poll("competing writer", 0)
+			if f.live(id).Heartbeat["version"] != "newer" {
+				t.Fatal("competing heartbeat was lost")
+			}
+			guest.answer = nil
+			poll("first departure after conflict", 0)
+			last := f.live(id)
+			f.now = time.UnixMilli(number(last.Heartbeat["lastHeartbeatAt"])).Add(5 * time.Second)
+			poll("second consecutive departure", 1)
+			if mode == "skipped" && f.live(id).Revision != last.Revision {
+				t.Error("the unchanged, unassigned gateway should have been deduplicated")
+			}
+			if strings.Contains(f.logs.String(), "write gateway heartbeat failed") {
+				t.Error("expected contention was logged as a write failure")
+			}
+		})
 	}
 }
 
