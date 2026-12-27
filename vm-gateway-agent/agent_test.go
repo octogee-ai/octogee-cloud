@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1966,5 +1968,158 @@ func TestEnsureVolumesTightensEmptyDirFrom0770To0700(t *testing.T) {
 	}
 	if !foundDir || dirUID != GatewayUID || dirGID != GatewayGID {
 		t.Fatalf("tightened emptyDir owner = (%d:%d ok=%v), want %s %d:%d", dirUID, dirGID, foundDir, dir, GatewayUID, GatewayGID)
+	}
+}
+
+type failVolumeMkdirFs struct {
+	AgentFs
+	fail bool
+}
+
+func (f *failVolumeMkdirFs) Mkdir(p string) error {
+	if f.fail && strings.Contains(p, "/volumes/") {
+		return errors.New("simulated volume mkdir failure")
+	}
+	return f.AgentFs.Mkdir(p)
+}
+
+func TestConvergeOnceRevokesPasswordlessSudoDespiteEnsureVolumesFailure(t *testing.T) {
+	b := homeBundleFixture()
+	b.AllowPasswordlessSudo = true
+	h := newAgentHarness(func() (int, any) {
+		return 200, map[string]any{"bundle": b}
+	}, nil, nil, nil, nil, "")
+	h.d.SudoModeFile = h.d.StateRoot + "/run-octogee/allow-passwordless-sudo"
+	h.d.BuilderIdentityFile = h.d.StateRoot + "/run-octogee/builder-identity.json"
+	wrappedFs := &failVolumeMkdirFs{AgentFs: h.d.Fs}
+	h.d.Fs = wrappedFs
+
+	state, err := ConvergeOnce(t.Context(), h.d, VmAgentState{}, nil, nil)
+	if err != nil {
+		t.Fatalf("initial ConvergeOnce(allow=true) failed: %v", err)
+	}
+	if got := h.afs.files[h.d.SudoModeFile].content; got != "true\n" {
+		t.Fatalf("initial sudo mode = %q, want true", got)
+	}
+
+	// Revoke passwordless sudo while EnsureVolumes fails: revocation must still take effect.
+	b.Version = "v2"
+	b.AllowPasswordlessSudo = false
+	wrappedFs.fail = true
+	if _, err := ConvergeOnce(t.Context(), h.d, state, nil, nil); err == nil || !strings.Contains(err.Error(), "simulated volume mkdir failure") {
+		t.Fatalf("expected volume mkdir failure, got %v", err)
+	}
+	if got := h.afs.files[h.d.SudoModeFile].content; got != "false\n" {
+		t.Fatalf("revoked sudo mode after EnsureVolumes error = %q, want false", got)
+	}
+
+	// Re-enabling while EnsureVolumes is still failing must not prematurely re-grant sudo.
+	b.Version = "v3"
+	b.AllowPasswordlessSudo = true
+	if _, err := ConvergeOnce(t.Context(), h.d, state, nil, nil); err == nil {
+		t.Fatal("expected volume mkdir failure on re-enable")
+	}
+	if got := h.afs.files[h.d.SudoModeFile].content; got != "false\n" {
+		t.Fatalf("sudo mode after failed enable = %q, want false", got)
+	}
+}
+
+func TestVolumeOwnerIDsAllConsumerCombinations(t *testing.T) {
+	parsePlannedIdentity := func(t *testing.T, spec DockerContainerSpec) (uid, gid int, groups []int) {
+		t.Helper()
+		parts := strings.Split(spec.Config.User, ":")
+		if len(parts) != 2 {
+			t.Fatalf("unexpected User %q for %s", spec.Config.User, spec.Name)
+		}
+		var err error
+		if uid, err = strconv.Atoi(parts[0]); err != nil {
+			t.Fatalf("parse uid %q: %v", parts[0], err)
+		}
+		if gid, err = strconv.Atoi(parts[1]); err != nil {
+			t.Fatalf("parse gid %q: %v", parts[1], err)
+		}
+		for _, g := range spec.Config.HostConfig.GroupAdd {
+			parsed, err := strconv.Atoi(g)
+			if err != nil {
+				t.Fatalf("parse GroupAdd %q: %v", g, err)
+			}
+			groups = append(groups, parsed)
+		}
+		return uid, gid, groups
+	}
+	posixAllows := func(cUID, cGID int, cGroups []int, dirUID, dirGID int, mode, wantBits os.FileMode) bool {
+		if cUID == dirUID {
+			return (mode>>6)&wantBits == wantBits
+		}
+		if cGID == dirGID || slices.Contains(cGroups, dirGID) {
+			return (mode>>3)&wantBits == wantBits
+		}
+		return mode&wantBits == wantBits
+	}
+
+	consumers := []string{"gateway", "gateway-edge", GatewayDesktopNodeContainer}
+	for _, desktop := range []string{"omarchy", "x11"} {
+		for mask := 1; mask < 1<<len(consumers); mask++ {
+			b := bundleFixture()
+			b.Init = nil
+			b.Desktop = strPtr(desktop)
+			b.Volumes = []GatewayVmRuntimeVolume{
+				{Name: "target-vol", Kind: "emptyDir"},
+				{Name: "gw-edge-only", Kind: "emptyDir"},
+			}
+			b.Containers = []GatewayVmRuntimeContainer{
+				{Name: "gateway", Image: "img:gw", Env: map[string]string{}, Mounts: []GatewayVmRuntimeMount{{Volume: "gw-edge-only", MountPath: "/ge"}}},
+				{Name: "gateway-edge", Image: "img:edge", Env: map[string]string{}, Mounts: []GatewayVmRuntimeMount{{Volume: "gw-edge-only", MountPath: "/ge"}}},
+				{Name: GatewayDesktopNodeContainer, Image: "img:desk", Env: map[string]string{}},
+			}
+			selected := map[string]bool{}
+			for i, name := range consumers {
+				if mask&(1<<i) != 0 {
+					selected[name] = true
+					b.Containers[i].Mounts = append(b.Containers[i].Mounts, GatewayVmRuntimeMount{Volume: "target-vol", MountPath: "/target"})
+				}
+			}
+
+			plan, err := PlanBundle(b, PlanContext{StateRoot: "/srv/octogee", InstanceID: "4242"})
+			if err != nil {
+				t.Fatalf("desktop=%s mask=%03b PlanBundle: %v", desktop, mask, err)
+			}
+			vUID, vGID, dirMode, fileMode := volumeOwnerIDs(b, "target-vol")
+			if dirMode&0o007 != 0 || fileMode&0o007 != 0 {
+				t.Fatalf("desktop=%s mask=%03b world bits set: dir=%04o file=%04o", desktop, mask, dirMode, fileMode)
+			}
+
+			selectedUIDs := map[int]bool{}
+			for i, name := range consumers {
+				cUID, _, _ := parsePlannedIdentity(t, plan.Services[i])
+				if selected[name] {
+					selectedUIDs[cUID] = true
+				}
+			}
+			for i, name := range consumers {
+				cUID, cGID, cGroups := parsePlannedIdentity(t, plan.Services[i])
+				canDir := posixAllows(cUID, cGID, cGroups, vUID, vGID, dirMode, 0o7)
+				canFile := posixAllows(cUID, cGID, cGroups, vUID, vGID, fileMode, 0o4)
+				if selected[name] {
+					if !canDir || !canFile {
+						t.Fatalf("desktop=%s mask=%03b consumer %s (%d:%d groups=%v) denied on %d:%d dir=%04o file=%04o", desktop, mask, name, cUID, cGID, cGroups, vUID, vGID, dirMode, fileMode)
+					}
+				} else if !selectedUIDs[cUID] {
+					if canDir || canFile {
+						t.Fatalf("desktop=%s mask=%03b non-consumer %s (%d:%d groups=%v) granted access on %d:%d dir=%04o file=%04o", desktop, mask, name, cUID, cGID, cGroups, vUID, vGID, dirMode, fileMode)
+					}
+				}
+			}
+
+			// Even when desktop-node joins SharedVolumeGID for a 3-way volume on non-X11,
+			// it must remain excluded from a separate {gateway, edge}-only volume.
+			if desktop != "x11" {
+				geUID, geGID, geDirMode, geFileMode := volumeOwnerIDs(b, "gw-edge-only")
+				dUID, dGID, dGroups := parsePlannedIdentity(t, plan.Services[2])
+				if posixAllows(dUID, dGID, dGroups, geUID, geGID, geDirMode, 0o1) || posixAllows(dUID, dGID, dGroups, geUID, geGID, geFileMode, 0o4) {
+					t.Fatalf("mask=%03b desktop-node (%d:%d groups=%v) leaked access to gw-edge-only (%d:%d)", mask, dUID, dGID, dGroups, geUID, geGID)
+				}
+			}
+		}
 	}
 }

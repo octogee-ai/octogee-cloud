@@ -362,3 +362,205 @@ func TestSSEUsageCollectorLargeToolCallDoesNotCollapseToOneToken(t *testing.T) {
 		}
 	})
 }
+
+func TestSSEUsageCollectorExactCapSeparatorSplits(t *testing.T) {
+	prefix := `data: {"type":"message_delta","usage":{"output_tokens":42},"pad":"`
+	suffix := `"}`
+	padLen := maxSSEMeteringBufferChars - len(prefix) - len(suffix)
+	exactEvent := prefix + strings.Repeat("a", padLen) + suffix
+	if len(exactEvent) != maxSSEMeteringBufferChars {
+		t.Fatalf("exactEvent len = %d, want %d", len(exactEvent), maxSSEMeteringBufferChars)
+	}
+
+	splitCases := []struct {
+		name   string
+		chunks []string
+	}{
+		{"lf_lf_together", []string{exactEvent + "\n\n"}},
+		{"crlf_crlf_together", []string{exactEvent + "\r\n\r\n"}},
+		{"lf_split", []string{exactEvent + "\n", "\n"}},
+		{"lf_cr_lf_split_after_lf", []string{exactEvent + "\n", "\r\n"}},
+		{"lf_cr_lf_split_after_cr", []string{exactEvent + "\n\r", "\n"}},
+		{"cr_lf_lf_split_after_cr", []string{exactEvent + "\r", "\n\n"}},
+		{"cr_lf_lf_split_after_crlf", []string{exactEvent + "\r\n", "\n"}},
+		{"crlf_split_after_cr", []string{exactEvent + "\r", "\n\r\n"}},
+		{"crlf_split_after_crlf", []string{exactEvent + "\r\n", "\r\n"}},
+		{"crlf_split_after_crlf_cr", []string{exactEvent + "\r\n\r", "\n"}},
+	}
+	for _, tc := range splitCases {
+		t.Run(tc.name, func(t *testing.T) {
+			collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
+			for i, chunk := range tc.chunks {
+				if err := collector.Push([]byte(chunk)); err != nil {
+					t.Fatalf("push %d: unexpected error: %v", i, err)
+				}
+			}
+			collector.Finish()
+			if collector.bufferOverflowed {
+				t.Fatal("expected exact-cap event not to overflow")
+			}
+			if collector.Usage == nil || collector.Usage.OutputTokens != 42 {
+				t.Fatalf("expected output_tokens=42, got %+v", collector.Usage)
+			}
+		})
+	}
+
+	overflowCases := []struct {
+		name   string
+		chunks []string
+	}{
+		{"payload_over_cap_no_sep", []string{exactEvent + "x"}},
+		{"payload_over_cap_with_lf", []string{exactEvent + "x\n"}},
+		{"payload_over_cap_with_crlf_cr", []string{exactEvent + "x\r\n\r"}},
+		{"partial_crlf_then_payload_byte", []string{exactEvent + "\r\n", "x"}},
+	}
+	for _, tc := range overflowCases {
+		t.Run(tc.name, func(t *testing.T) {
+			collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
+			var lastErr error
+			for i, chunk := range tc.chunks {
+				lastErr = collector.Push([]byte(chunk))
+				if i < len(tc.chunks)-1 && lastErr != nil {
+					t.Fatalf("push %d: unexpected early error: %v", i, lastErr)
+				}
+			}
+			if lastErr == nil {
+				t.Fatal("expected overflow error on last push")
+			}
+		})
+	}
+}
+
+func TestSSEUsageCollectorIntermediateUsageDoesNotSuppressAbortEstimate(t *testing.T) {
+	more := strings.Repeat("x", 400)
+	cases := []struct {
+		name          string
+		provider      model.ModelBrokerProvider
+		path          string
+		events        []string
+		wantExactOut  float64
+		wantMinEstOut float64
+	}{
+		{
+			name:     "chat intermediate cumulative usage with null finish_reason",
+			provider: model.ProviderOpenRouter,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}],"usage":{"prompt_tokens":50,"completion_tokens":2,"total_tokens":52}}`,
+				`{"id":"c1","choices":[{"index":0,"delta":{"content":"` + more + `"},"finish_reason":null}]}`,
+			},
+			wantMinEstOut: 100,
+		},
+		{
+			name:     "chat terminal usage with finish_reason",
+			provider: model.ProviderOpenRouter,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"id":"c2","choices":[{"index":0,"delta":{"content":"` + more + `"},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":15,"total_tokens":65}}`,
+			},
+			wantExactOut: 15,
+		},
+		{
+			name:     "chat terminal usage-only chunk with empty choices",
+			provider: model.ProviderOpenRouter,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"id":"c3","choices":[{"index":0,"delta":{"content":"` + more + `"},"finish_reason":null}]}`,
+				`{"id":"c3","choices":[],"usage":{"prompt_tokens":50,"completion_tokens":15,"total_tokens":65}}`,
+			},
+			wantExactOut: 15,
+		},
+		{
+			name:     "responses intermediate event with usage",
+			provider: model.ProviderOpenAI,
+			path:     "/v1/responses",
+			events: []string{
+				`{"type":"response.output_text.delta","delta":"hi","response":{"id":"r1","usage":{"input_tokens":50,"output_tokens":2,"total_tokens":52}}}`,
+				`{"type":"response.output_text.delta","delta":"` + more + `"}`,
+			},
+			wantMinEstOut: 100,
+		},
+		{
+			name:     "responses completed event is terminal",
+			provider: model.ProviderOpenAI,
+			path:     "/v1/responses",
+			events: []string{
+				`{"type":"response.output_text.delta","delta":"` + more + `"}`,
+				`{"type":"response.completed","response":{"id":"r2","usage":{"input_tokens":50,"output_tokens":15,"total_tokens":65}}}`,
+			},
+			wantExactOut: 15,
+		},
+		{
+			name:     "gemini intermediate candidates usageMetadata without finishReason",
+			provider: model.ProviderVertex,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":null}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":2},"usage":{"prompt_tokens":50,"completion_tokens":2,"total_tokens":52}}`,
+				`{"candidates":[{"content":{"parts":[{"text":"` + more + `"}]},"finishReason":null}]}`,
+			},
+			wantMinEstOut: 100,
+		},
+		{
+			name:     "gemini terminal candidates usageMetadata with finishReason",
+			provider: model.ProviderVertex,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"` + more + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":15},"usage":{"prompt_tokens":50,"completion_tokens":15,"total_tokens":65}}`,
+			},
+			wantExactOut: 15,
+		},
+		{
+			name:     "generic usage followed by later output delta resets final flag",
+			provider: model.ProviderOpenRouter,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"usage":{"prompt_tokens":50,"completion_tokens":2,"total_tokens":52}}`,
+				`{"choices":[{"index":0,"delta":{"content":"` + more + `"},"finish_reason":null}]}`,
+			},
+			wantMinEstOut: 100,
+		},
+		{
+			name:     "anthropic message_delta followed by message_stop stays final",
+			provider: model.ProviderAnthropic,
+			path:     "/v1/messages",
+			events: []string{
+				`{"type":"content_block_delta","delta":{"text":"` + more + `"}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}`,
+				`{"type":"message_stop"}`,
+			},
+			wantExactOut: 15,
+		},
+		{
+			name:     "anthropic message_delta followed by more delta resets final flag",
+			provider: model.ProviderAnthropic,
+			path:     "/v1/messages",
+			events: []string{
+				`{"type":"message_delta","usage":{"output_tokens":2}}`,
+				`{"type":"content_block_delta","delta":{"text":"` + more + `"}}`,
+			},
+			wantMinEstOut: 100,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			collector := NewSSEUsageCollector(UsageExtractorFor(tc.provider, tc.path))
+			for _, ev := range tc.events {
+				if err := collector.Push([]byte("data: " + ev + "\n\n")); err != nil {
+					t.Fatalf("push: %v", err)
+				}
+			}
+			collector.Finish()
+			metered := collector.ToMeteredUsage(true, 400)
+			if metered.Usage == nil {
+				t.Fatal("expected non-nil usage")
+			}
+			if tc.wantExactOut > 0 && metered.Usage.OutputTokens != tc.wantExactOut {
+				t.Fatalf("output tokens = %v, want exact %v", metered.Usage.OutputTokens, tc.wantExactOut)
+			}
+			if tc.wantMinEstOut > 0 && metered.Usage.OutputTokens < tc.wantMinEstOut {
+				t.Fatalf("output tokens = %v, want estimate >= %v", metered.Usage.OutputTokens, tc.wantMinEstOut)
+			}
+		})
+	}
+}

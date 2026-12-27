@@ -10,10 +10,15 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 )
+
+const scratchMigrateBinary = "/usr/local/bin/octogee-vm-gateway-agent"
 
 var (
 	scratchNameRe   = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
@@ -219,7 +224,8 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 	if err := RemoveContainer(ctx, input.Engine, helper); err != nil {
 		return err
 	}
-	chownCmds := make([]string, len(names))
+	entrypoint := make([]string, 0, len(names)+2)
+	entrypoint = append(entrypoint, scratchMigrateBinary, "--migrate-scratch")
 	binds := make([]string, len(names))
 	for i, name := range names {
 		uid, gid := 1000, 1000
@@ -230,18 +236,15 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 				mode = perm.Mode
 			}
 		}
-		cmd := fmt.Sprintf("find /scratch-%d -xdev ! -type l -exec chown -h %d:%d {} + && chmod %04o /scratch-%d", i, uid, gid, mode, i)
-		if mode&0o070 == 0o070 {
-			cmd += fmt.Sprintf(" && find /scratch-%d -xdev -type d -exec chmod g+rwX {} + && find /scratch-%d -xdev -type f -exec chmod g+r {} +", i, i)
-		}
-		chownCmds[i] = cmd
-		binds[i] = fmt.Sprintf("%s:/scratch-%d", name, i)
+		target := fmt.Sprintf("/scratch-%d", i)
+		entrypoint = append(entrypoint, fmt.Sprintf("%s:%d:%d:%04o", target, uid, gid, mode.Perm()))
+		binds[i] = fmt.Sprintf("%s:%s", name, target)
 	}
 	config := map[string]any{
 		"Image":           input.Image,
 		"User":            "0:0",
 		"NetworkDisabled": true,
-		"Entrypoint":      []string{"sh", "-ec", strings.Join(chownCmds, "; ")},
+		"Entrypoint":      entrypoint,
 		"HostConfig": map[string]any{
 			"Binds":          binds,
 			"ReadonlyRootfs": true,
@@ -276,6 +279,252 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 	}
 	input.ReadyCache.Record(verified)
 	return opErr
+}
+
+func parseScratchMigrationSpec(spec string) (target string, uid, gid int, mode os.FileMode, err error) {
+	iMode := strings.LastIndexByte(spec, ':')
+	if iMode <= 0 {
+		return "", 0, 0, 0, fmt.Errorf("invalid scratch migration spec %q", spec)
+	}
+	rest := spec[:iMode]
+	iGID := strings.LastIndexByte(rest, ':')
+	if iGID <= 0 {
+		return "", 0, 0, 0, fmt.Errorf("invalid scratch migration spec %q", spec)
+	}
+	rest = rest[:iGID]
+	iUID := strings.LastIndexByte(rest, ':')
+	if iUID <= 0 {
+		return "", 0, 0, 0, fmt.Errorf("invalid scratch migration spec %q", spec)
+	}
+	target = rest[:iUID]
+	if !filepath.IsAbs(target) {
+		return "", 0, 0, 0, fmt.Errorf("scratch migration target must be absolute: %q", target)
+	}
+	uid, err = strconv.Atoi(rest[iUID+1:])
+	if err != nil || uid < 0 {
+		return "", 0, 0, 0, fmt.Errorf("invalid uid in scratch migration spec %q", spec)
+	}
+	gid, err = strconv.Atoi(spec[iGID+1 : iMode])
+	if err != nil || gid < 0 {
+		return "", 0, 0, 0, fmt.Errorf("invalid gid in scratch migration spec %q", spec)
+	}
+	parsedMode, err := strconv.ParseUint(spec[iMode+1:], 8, 32)
+	if err != nil || parsedMode == 0 || parsedMode&^0o777 != 0 {
+		return "", 0, 0, 0, fmt.Errorf("invalid mode in scratch migration spec %q", spec)
+	}
+	return target, uid, gid, os.FileMode(parsedMode), nil
+}
+
+func RunScratchMigrationCLI(args []string) error {
+	if len(args) == 0 {
+		return errors.New("at least one scratch migration target is required")
+	}
+	for _, spec := range args {
+		target, uid, gid, mode, err := parseScratchMigrationSpec(spec)
+		if err != nil {
+			return err
+		}
+		if err := MigrateScratchDir(target, uid, gid, mode); err != nil {
+			return fmt.Errorf("%s: %w", target, err)
+		}
+	}
+	return nil
+}
+
+func MigrateScratchDir(rootPath string, uid, gid int, rootMode os.FileMode) error {
+	return migrateScratchDirWithHook(rootPath, uid, gid, rootMode, nil)
+}
+
+func migrateScratchDirWithHook(rootPath string, uid, gid int, rootMode os.FileMode, afterLstat func(relPath string)) error {
+	if rootPath == "" || !filepath.IsAbs(rootPath) {
+		return fmt.Errorf("scratch migration root must be an absolute path: %q", rootPath)
+	}
+	if rootMode == 0 {
+		rootMode = 0o755
+	}
+	rootFile, err := os.OpenFile(rootPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer rootFile.Close()
+
+	var rootSt syscall.Stat_t
+	if err := syscall.Fstat(int(rootFile.Fd()), &rootSt); err != nil {
+		return err
+	}
+	if uint32(rootSt.Mode)&syscall.S_IFMT != syscall.S_IFDIR {
+		return fmt.Errorf("scratch migration root is not a directory: %s", rootPath)
+	}
+	rootDev := uint64(rootSt.Dev)
+
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	if err := verifySameDirInode(root, rootDev, uint64(rootSt.Ino)); err != nil {
+		return err
+	}
+
+	groupShared := rootMode&0o070 == 0o070
+	if err := migrateScratchChildren(root, "", rootDev, uid, gid, groupShared, afterLstat); err != nil {
+		return err
+	}
+	if err := syscall.Fchown(int(rootFile.Fd()), uid, gid); err != nil {
+		return err
+	}
+	return syscall.Fchmod(int(rootFile.Fd()), uint32(rootMode.Perm()))
+}
+
+func verifySameDirInode(dirRoot *os.Root, wantDev, wantIno uint64) error {
+	f, err := dirRoot.Open(".")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		return err
+	}
+	if uint32(st.Mode)&syscall.S_IFMT != syscall.S_IFDIR || uint64(st.Dev) != wantDev || uint64(st.Ino) != wantIno {
+		return errors.New("directory changed during traversal")
+	}
+	return nil
+}
+
+func migrateScratchChildren(dirRoot *os.Root, relDir string, rootDev uint64, uid, gid int, groupShared bool, afterLstat func(relPath string)) error {
+	dirFile, err := dirRoot.Open(".")
+	if err != nil {
+		return err
+	}
+	names, err := dirFile.Readdirnames(-1)
+	closeErr := dirFile.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	for _, name := range names {
+		relPath := name
+		if relDir != "" {
+			relPath = relDir + "/" + name
+		}
+		if err := migrateScratchEntry(dirRoot, name, relPath, rootDev, uid, gid, groupShared, afterLstat); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateScratchEntry(dirRoot *os.Root, name, relPath string, rootDev uint64, uid, gid int, groupShared bool, afterLstat func(relPath string)) error {
+	info, err := dirRoot.Lstat(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return nil
+	}
+	if afterLstat != nil {
+		afterLstat(relPath)
+	}
+
+	f, err := dirRoot.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
+			return nil
+		}
+		if postInfo, lerr := dirRoot.Lstat(name); lerr == nil && !postInfo.IsDir() && !postInfo.Mode().IsRegular() {
+			return nil
+		} else if errors.Is(lerr, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if uint64(st.Dev) != rootDev {
+		_ = f.Close()
+		return nil
+	}
+	fileType := uint32(st.Mode) & syscall.S_IFMT
+	if fileType != syscall.S_IFDIR && fileType != syscall.S_IFREG {
+		_ = f.Close()
+		return nil
+	}
+	postInfo, err := dirRoot.Lstat(name)
+	if err != nil {
+		_ = f.Close()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !postInfo.IsDir() && !postInfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil
+	}
+	postSt, ok := postInfo.Sys().(*syscall.Stat_t)
+	if !ok || uint64(postSt.Dev) != uint64(st.Dev) || uint64(postSt.Ino) != uint64(st.Ino) {
+		_ = f.Close()
+		return nil
+	}
+
+	if err := syscall.Fchown(int(f.Fd()), uid, gid); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if groupShared {
+		if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+			_ = f.Close()
+			return err
+		}
+		cur := uint32(st.Mode) & 0o7777
+		want := cur | 0o040
+		if fileType == syscall.S_IFDIR {
+			want = cur | 0o070
+		}
+		if want != cur {
+			if err := syscall.Fchmod(int(f.Fd()), want); err != nil {
+				_ = f.Close()
+				return err
+			}
+		}
+	}
+
+	if fileType != syscall.S_IFDIR {
+		return f.Close()
+	}
+
+	childRoot, err := dirRoot.OpenRoot(name)
+	closeErr := f.Close()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if linfo, lerr := dirRoot.Lstat(name); lerr == nil && !linfo.IsDir() {
+			return nil
+		} else if errors.Is(lerr, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer childRoot.Close()
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := verifySameDirInode(childRoot, uint64(st.Dev), uint64(st.Ino)); err != nil {
+		return nil
+	}
+	return migrateScratchChildren(childRoot, relPath, rootDev, uid, gid, groupShared, afterLstat)
 }
 
 type containerMount struct {

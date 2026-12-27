@@ -1,2 +1,2 @@
-Defaults:octo !rootpw, timestamp_timeout=5
+Defaults:octo !rootpw, timestamp_timeout=0
 octo ALL=(ALL) ALL

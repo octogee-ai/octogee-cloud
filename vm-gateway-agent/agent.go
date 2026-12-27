@@ -314,8 +314,9 @@ func FetchRuntimeBundle(ctx context.Context, deps *VmAgentDeps, checkScheduledHo
 
 func volumeOwnerIDs(bundle *GatewayVmRuntimeBundle, volumeName string) (uid, gid int, dirMode, fileMode os.FileMode) {
 	var usedByEdge, usedByGateway, usedByDesktop bool
+	x11 := bundle != nil && bundle.Desktop != nil && *bundle.Desktop == "x11"
 	gwUID, gwGID := GatewayUID, GatewayGID
-	if bundle != nil && bundle.Desktop != nil && *bundle.Desktop == "x11" {
+	if x11 {
 		gwUID, gwGID = DesktopUID, DesktopGID
 	}
 	if bundle != nil {
@@ -347,8 +348,22 @@ func volumeOwnerIDs(bundle *GatewayVmRuntimeBundle, volumeName string) (uid, gid
 		return EdgeUID, EdgeGID, 0o700, 0o600
 	case usedByDesktop && !usedByGateway && !usedByEdge:
 		return DesktopUID, DesktopGID, 0o700, 0o600
+	case usedByGateway && !usedByEdge && !usedByDesktop:
+		return gwUID, gwGID, 0o700, 0o600
 	case usedByGateway && usedByEdge && !usedByDesktop:
 		return gwUID, EdgeGID, 0o770, 0o640
+	case usedByDesktop && usedByEdge && !usedByGateway:
+		return DesktopUID, EdgeGID, 0o770, 0o640
+	case usedByGateway && usedByDesktop && !usedByEdge:
+		if x11 {
+			return DesktopUID, DesktopGID, 0o700, 0o600
+		}
+		return gwUID, DesktopGID, 0o770, 0o640
+	case usedByGateway && usedByEdge && usedByDesktop:
+		if x11 {
+			return DesktopUID, EdgeGID, 0o770, 0o640
+		}
+		return gwUID, SharedVolumeGID, 0o770, 0o640
 	default:
 		return gwUID, gwGID, 0o700, 0o600
 	}
@@ -1865,6 +1880,11 @@ func ConvergeOnce(
 		observeCheckpointCursor(fetched.CheckpointCursor)
 	}
 	logBundleDiagnostics(deps, bundle, signal)
+	if !bundle.AllowPasswordlessSudo && (deps.SudoModeFile != "" || deps.BuilderIdentityFile != "") {
+		if err := EnsureSudoPrivilegeMode(deps, bundle); err != nil {
+			return state, err
+		}
+	}
 	if (bundle.OpenShell != nil || bundle.OpenShellWithdrawal) && state.AppliedVersion != nil && *state.AppliedVersion == bundle.Version {
 		state.AppliedVersion = nil
 	}
@@ -1885,7 +1905,7 @@ func ConvergeOnce(
 	if err := EnsureVolumes(ctx, deps, bundle, identity.InstanceID); err != nil {
 		return state, err
 	}
-	if deps.SudoModeFile != "" || deps.BuilderIdentityFile != "" {
+	if bundle.AllowPasswordlessSudo && (deps.SudoModeFile != "" || deps.BuilderIdentityFile != "") {
 		if err := EnsureSudoPrivilegeMode(deps, bundle); err != nil {
 			return state, err
 		}

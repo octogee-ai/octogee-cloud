@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strings"
 	"unicode/utf16"
 
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
@@ -35,9 +36,11 @@ type usagePayload struct {
 
 type sseEventPayload struct {
 	usagePayload
-	Type    any `json:"type,case:strict"`
-	Delta   any `json:"delta,case:strict"`
-	Choices any `json:"choices,case:strict"`
+	Type          any `json:"type,case:strict"`
+	Delta         any `json:"delta,case:strict"`
+	Choices       any `json:"choices,case:strict"`
+	Candidates    any `json:"candidates,case:strict"`
+	UsageMetadata any `json:"usageMetadata,case:strict"`
 }
 
 func nestedUsagePayload(raw json.RawMessage) *usagePayload {
@@ -303,6 +306,25 @@ func choiceDeltaChars(choices any) int {
 	return chars
 }
 
+func candidateDeltaChars(candidates any) int {
+	arr, ok := candidates.([]any)
+	if !ok {
+		return 0
+	}
+	chars := 0
+	for _, candidate := range arr {
+		content := asObjectMap(asObjectMap(candidate)["content"])
+		parts, ok := content["parts"].([]any)
+		if !ok {
+			continue
+		}
+		for _, part := range parts {
+			chars += stringLengthSum(asObjectMap(part), []string{"text"})
+		}
+	}
+	return chars
+}
+
 func emittedDeltaChars(data *sseEventPayload) int {
 	chars := 0
 	if s, ok := data.Delta.(string); ok {
@@ -310,7 +332,7 @@ func emittedDeltaChars(data *sseEventPayload) int {
 	} else if delta := asObjectMap(data.Delta); delta != nil {
 		chars += stringLengthSum(delta, []string{"text", "thinking", "partial_json"})
 	}
-	return chars + choiceDeltaChars(data.Choices)
+	return chars + choiceDeltaChars(data.Choices) + candidateDeltaChars(data.Candidates)
 }
 
 type SSEUsageCollector struct {
@@ -385,7 +407,7 @@ func (c *SSEUsageCollector) pushBuffered(data []byte) error {
 		consumed += idx + sepLen
 	}
 	rem := c.buffered[consumed:]
-	if len(rem) > maxSSEMeteringBufferChars {
+	if len(rem)-trailingPartialSSEBoundaryLen(rem) > maxSSEMeteringBufferChars {
 		c.bufferOverflowed = true
 		c.skippingOversized = true
 		c.skipTail = saveSkipTail(rem)
@@ -522,6 +544,56 @@ func sseEventData(raw []byte) []byte {
 	return bytes.TrimSpace(data)
 }
 
+func trailingPartialSSEBoundaryLen(b []byte) int {
+	switch {
+	case bytes.HasSuffix(b, []byte("\r\n\r")):
+		return 3
+	case bytes.HasSuffix(b, []byte("\r\n")), bytes.HasSuffix(b, []byte("\n\r")):
+		return 2
+	case bytes.HasSuffix(b, []byte("\r")), bytes.HasSuffix(b, []byte("\n")):
+		return 1
+	default:
+		return 0
+	}
+}
+
+func hasNonEmptyStringField(items []any, field string) bool {
+	for _, item := range items {
+		if m := asObjectMap(item); m != nil && nonEmptyString(m[field]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isTerminalUsageEvent(parsed *sseEventPayload, extracted PayloadExtraction, deltaChars int) bool {
+	if extracted.Usage == nil || extracted.Usage.OutputTokens <= 0 {
+		return false
+	}
+	if parsed.Usage == nil && len(parsed.Response) == 0 && parsed.UsageMetadata == nil {
+		return false
+	}
+	eventType := nonEmptyString(parsed.Type)
+	switch eventType {
+	case "message_delta", "message_stop", "response.completed", "response.incomplete", "response.failed":
+		return true
+	case "message_start", "content_block_start", "content_block_delta", "content_block_stop":
+		return false
+	}
+	if strings.HasPrefix(eventType, "response.") {
+		return false
+	}
+	if parsed.Choices != nil {
+		choices, ok := parsed.Choices.([]any)
+		return ok && (len(choices) == 0 || hasNonEmptyStringField(choices, "finish_reason"))
+	}
+	if parsed.Candidates != nil {
+		candidates, ok := parsed.Candidates.([]any)
+		return ok && (len(candidates) == 0 || hasNonEmptyStringField(candidates, "finishReason"))
+	}
+	return deltaChars == 0
+}
+
 func (c *SSEUsageCollector) processEvent(raw []byte) {
 	data := sseEventData(raw)
 	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
@@ -531,10 +603,13 @@ func (c *SSEUsageCollector) processEvent(raw []byte) {
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return
 	}
-	c.EmittedOutputChars += emittedDeltaChars(&parsed)
+	deltaChars := emittedDeltaChars(&parsed)
+	c.EmittedOutputChars += deltaChars
 	extracted := c.extract(&parsed.usagePayload)
-	if extracted.Usage != nil && extracted.Usage.OutputTokens > 0 && nonEmptyString(parsed.Type) != "message_start" && (parsed.Usage != nil || len(parsed.Response) > 0) {
+	if isTerminalUsageEvent(&parsed, extracted, deltaChars) {
 		c.sawFinalOutputUsage = true
+	} else if deltaChars > 0 {
+		c.sawFinalOutputUsage = false
 	}
 	c.Usage = MergeAnthropicUsage(c.Usage, extracted.Usage)
 	if extracted.Model != "" {

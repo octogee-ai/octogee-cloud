@@ -644,10 +644,220 @@ class RoutingTest(unittest.TestCase):
 
 class TestPamStepUp(unittest.TestCase):
     def setUp(self):
-        self.mod = importlib.machinery.SourceFileLoader(
-            'pam_stepup',
-            str(Path(__file__).parent / 'rootfs/usr/local/bin/octo-pam-stepup'),
-        ).load_module()
+        stepup_path = Path(__file__).parent / 'rootfs/usr/local/bin/octo-pam-stepup'
+        loader = importlib.machinery.SourceFileLoader('pam_stepup', str(stepup_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        self.mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.mod)
+        self._isolated_defaults = tempfile.TemporaryDirectory()
+        self.addCleanup(self._isolated_defaults.cleanup)
+        iso = Path(self._isolated_defaults.name)
+        for attr, name in (
+            ('DEFAULT_SUDO_MODE_FILE', 'allow-passwordless-sudo'),
+            ('DEFAULT_BUILDER_IDENTITY_FILE', 'builder-identity.json'),
+            ('DEFAULT_STEPUP_TOKEN_FILE', 'octogee-stepup-token'),
+        ):
+            p = patch.object(self.mod, attr, str(iso / name))
+            p.start()
+            self.addCleanup(p.stop)
+        uid_patch = patch.object(os, 'geteuid', return_value=self.mod.OCTO_UID)
+        uid_patch.start()
+        self.addCleanup(uid_patch.stop)
+
+    def _fake_stat(self, path, mode=None, uid=None):
+        st = os.lstat(path)
+        return os.stat_result((
+            (stat.S_IFREG | mode) if mode is not None else st.st_mode,
+            st.st_ino,
+            st.st_dev,
+            st.st_nlink,
+            st.st_uid if uid is None else uid,
+            st.st_gid,
+            st.st_size,
+            int(st.st_atime),
+            int(st.st_mtime),
+            int(st.st_ctime),
+        ))
+
+    def _fake_urlopen(self, valid_token, auth_time_fn, uid='uid-owner', gateway_id='gw-1'):
+        def urlopen_fn(req, timeout=5):
+            body = json.loads(req.data.decode('utf-8'))
+            auth = req.headers.get('Authorization', '')
+            if req.full_url.endswith('/api/auth/step-up') and body.get('gatewayId') == gateway_id and auth == 'Bearer ' + valid_token:
+                status, payload = 200, json.dumps({'authorized': True, 'uid': uid, 'authTime': auth_time_fn()}).encode('utf-8')
+            else:
+                status, payload = 401, b'{}'
+
+            class Resp:
+                def __init__(self):
+                    self.status = status
+
+                def read(self, _n=-1):
+                    return payload
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_exc):
+                    return False
+
+            return Resp()
+
+        return urlopen_fn
+
+    def _write_pam_wrapper(self, fx, mode_file, ident_file, token_file, now_file):
+        import sys
+
+        stepup_src = Path(__file__).parent / 'rootfs/usr/local/bin/octo-pam-stepup'
+        wrapper = fx.root / 'octo-pam-stepup-wrapper'
+        wrapper.write_text(
+            f'#!{sys.executable}\n'
+            'import importlib.machinery, importlib.util, os, sys\n'
+            'from pathlib import Path\n'
+            f'loader = importlib.machinery.SourceFileLoader("octo_pam_stepup", {str(stepup_src)!r})\n'
+            'spec = importlib.util.spec_from_loader(loader.name, loader)\n'
+            'mod = importlib.util.module_from_spec(spec)\n'
+            'loader.exec_module(mod)\n'
+            'os.geteuid = lambda: mod.OCTO_UID\n'
+            f'mod.DEFAULT_SUDO_MODE_FILE = {str(mode_file)!r}\n'
+            f'mod.DEFAULT_BUILDER_IDENTITY_FILE = {str(ident_file)!r}\n'
+            f'mod.DEFAULT_STEPUP_TOKEN_FILE = {str(token_file)!r}\n'
+            'sys.exit(mod.main(\n'
+            '    argv=sys.argv[1:],\n'
+            f'    mode_file={str(mode_file)!r},\n'
+            f'    identity_file={str(ident_file)!r},\n'
+            f'    token_file={str(token_file)!r},\n'
+            f'    now_fn=lambda: int(Path({str(now_file)!r}).read_text().strip()),\n'
+            '    allow_insecure_http=True,\n'
+            '))\n',
+            encoding='utf-8',
+        )
+        os.chmod(wrapper, 0o700)
+        return wrapper
+
+    def _run_pam_service(self, fx, service, wrapper, user='octo', conv_token=''):
+        import ctypes
+        import ctypes.util
+        import subprocess
+        import sys
+
+        pam_raw = (Path(__file__).parent / 'rootfs/etc/pam.d' / service).read_text(encoding='utf-8')
+        libpam = None
+        if sys.platform.startswith('linux'):
+            try:
+                candidate = ctypes.CDLL('libpam.so.0')
+                if hasattr(candidate, 'pam_start_confdir'):
+                    libpam = candidate
+            except OSError:
+                libpam = None
+
+        if libpam is not None:
+            confdir = fx.root / 'pam.d'
+            confdir.mkdir(exist_ok=True)
+            (confdir / 'system-auth').write_text(
+                'account required pam_permit.so\nsession required pam_permit.so\n',
+                encoding='utf-8',
+            )
+            os.chmod(confdir / 'system-auth', 0o600)
+            rewritten = [
+                line.replace('/usr/local/bin/octo-pam-stepup', str(wrapper))
+                for line in pam_raw.splitlines()
+                if line.strip() and not line.strip().startswith('#') and 'pam_rootok.so' not in line
+            ]
+            (confdir / service).write_text('\n'.join(rewritten) + '\n', encoding='utf-8')
+            os.chmod(confdir / service, 0o600)
+
+            class PamMessage(ctypes.Structure):
+                _fields_ = [('msg_style', ctypes.c_int), ('msg', ctypes.c_char_p)]
+
+            class PamResponse(ctypes.Structure):
+                _fields_ = [('resp', ctypes.c_void_p), ('resp_retcode', ctypes.c_int)]
+
+            CONV_FN = ctypes.CFUNCTYPE(
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.POINTER(PamMessage)),
+                ctypes.POINTER(ctypes.POINTER(PamResponse)),
+                ctypes.c_void_p,
+            )
+
+            class PamConv(ctypes.Structure):
+                _fields_ = [('conv', CONV_FN), ('appdata_ptr', ctypes.c_void_p)]
+
+            libc = ctypes.CDLL(ctypes.util.find_library('c') or 'libc.so.6')
+            libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+            libc.calloc.restype = ctypes.c_void_p
+            libc.strdup.argtypes = [ctypes.c_char_p]
+            libc.strdup.restype = ctypes.c_void_p
+
+            @CONV_FN
+            def pam_conv_cb(num_msg, _msg, resp, _appdata):
+                if num_msg <= 0:
+                    return 19
+                arr_ptr = libc.calloc(num_msg, ctypes.sizeof(PamResponse))
+                if not arr_ptr:
+                    return 5
+                arr = ctypes.cast(arr_ptr, ctypes.POINTER(PamResponse))
+                for idx in range(num_msg):
+                    arr[idx].resp = libc.strdup(conv_token.encode('utf-8'))
+                    arr[idx].resp_retcode = 0
+                resp[0] = arr
+                return 0
+
+            conv = PamConv(pam_conv_cb, None)
+            libpam.pam_start_confdir.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.POINTER(PamConv),
+                ctypes.c_char_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            libpam.pam_start_confdir.restype = ctypes.c_int
+            libpam.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            libpam.pam_authenticate.restype = ctypes.c_int
+            libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            libpam.pam_end.restype = ctypes.c_int
+
+            pamh = ctypes.c_void_p()
+            rc_start = libpam.pam_start_confdir(
+                service.encode('utf-8'),
+                user.encode('utf-8'),
+                ctypes.byref(conv),
+                str(confdir).encode('utf-8'),
+                ctypes.byref(pamh),
+            )
+            self.assertEqual(rc_start, 0)
+            try:
+                return libpam.pam_authenticate(pamh, 0)
+            finally:
+                libpam.pam_end(pamh, 0)
+
+        exec_lines = [
+            line.strip()
+            for line in pam_raw.splitlines()
+            if line.strip() and not line.strip().startswith('#') and 'pam_exec.so' in line
+        ]
+        self.assertGreaterEqual(len(exec_lines), 2)
+        for line in exec_lines:
+            parts = line.split()
+            idx = parts.index('pam_exec.so')
+            expose = 'expose_authtok' in parts[idx + 1:]
+            cmd_idx = next(i for i, p in enumerate(parts) if p.endswith('octo-pam-stepup'))
+            cmd = [str(wrapper), *parts[cmd_idx + 1:]]
+            pam_stdin = (conv_token[:511] + '\x00') if expose else ''
+            res = subprocess.run(
+                cmd,
+                input=pam_stdin,
+                text=True,
+                capture_output=True,
+                env={**os.environ, 'PAM_USER': user, 'PAM_TYPE': 'auth', 'PAM_SERVICE': service},
+                timeout=10,
+            )
+            if 'sufficient' in line and res.returncode == 0:
+                return 0
+            if '[success=done' in line:
+                return res.returncode
+        return 1
 
     def test_is_passwordless_and_symlink_rejection(self):
         with _stack() as stack:
@@ -660,20 +870,7 @@ class TestPamStepUp(unittest.TestCase):
             mode_file.write_text('true\n', encoding='utf-8')
             self.assertTrue(self.mod.is_passwordless_enabled(str(mode_file)))
             # Group/world-writable file MUST fail closed.
-            real_st = os.lstat(mode_file)
-            writable_st = os.stat_result((
-                stat.S_IFREG | 0o622,
-                real_st.st_ino,
-                real_st.st_dev,
-                real_st.st_nlink,
-                real_st.st_uid,
-                real_st.st_gid,
-                real_st.st_size,
-                int(real_st.st_atime),
-                int(real_st.st_mtime),
-                int(real_st.st_ctime),
-            ))
-            with patch.object(os, 'fstat', return_value=writable_st):
+            with patch.object(os, 'fstat', return_value=self._fake_stat(mode_file, mode=0o622)):
                 self.assertFalse(self.mod.is_passwordless_enabled(str(mode_file)))
             # Symlink MUST fail closed.
             link = fx.root / 'symlink-mode'
@@ -691,10 +888,211 @@ class TestPamStepUp(unittest.TestCase):
             fx = Fixture(stack)
             evil_mode = fx.root / 'evil-mode'
             evil_mode.write_text('true\n', encoding='utf-8')
+            os.chmod(evil_mode, 0o600)
             with patch.dict(os.environ, {'OCTO_SUDO_MODE_FILE': str(evil_mode), 'OCTOGEE_API_URL': 'http://127.0.0.1:9'}), \
                  patch.object(os, 'geteuid', return_value=0):
-                self.assertFalse(self.mod.is_passwordless_enabled(str(evil_mode)))
+                self.assertFalse(self.mod.is_passwordless_enabled())
+                with patch.object(os, 'fstat', return_value=self._fake_stat(evil_mode, uid=self.mod.OCTO_UID)):
+                    self.assertFalse(self.mod.is_passwordless_enabled(str(evil_mode)))
                 self.assertEqual(self.mod.validate_api_url('http://127.0.0.1:9', allow_insecure_http=True), '')
+
+    def test_non_octo_pam_user_denied_even_when_passwordless_enabled(self):
+        with _stack() as stack:
+            fx = Fixture(stack)
+            mode_file = fx.root / 'allow-passwordless-sudo'
+            mode_file.write_text('true\n', encoding='utf-8')
+            os.chmod(mode_file, 0o600)
+            ident_file = fx.root / 'builder-identity.json'
+            ident_file.write_text('{}', encoding='utf-8')
+            os.chmod(ident_file, 0o600)
+            now_file = fx.root / 'now'
+            now_file.write_text('1700000500\n', encoding='utf-8')
+            os.chmod(now_file, 0o600)
+            wrapper = self._write_pam_wrapper(fx, mode_file, ident_file, fx.root / 'missing-tok', now_file)
+
+            with patch.dict(os.environ, {'PAM_USER': 'nobody', 'PAM_SERVICE': 'sudo', 'PAM_TYPE': 'auth'}):
+                self.assertEqual(self.mod.main(argv=['--is-passwordless'], mode_file=str(mode_file)), 1)
+            with patch.dict(os.environ, {'PAM_USER': '', 'PAM_SERVICE': 'sudo', 'PAM_TYPE': 'auth'}):
+                self.assertEqual(self.mod.main(argv=['--is-passwordless'], mode_file=str(mode_file)), 1)
+            with patch.dict(os.environ, {'PAM_USER': 'octo', 'PAM_SERVICE': 'sudo', 'PAM_TYPE': 'auth'}):
+                self.assertEqual(self.mod.main(argv=['--is-passwordless'], mode_file=str(mode_file)), 0)
+
+            self.assertNotEqual(self._run_pam_service(fx, 'sudo', wrapper, user='nobody'), 0)
+            self.assertEqual(self._run_pam_service(fx, 'sudo', wrapper, user='octo'), 0)
+
+    def test_polkit_rule_and_pam_stepup_fresh_and_expired_tokens(self):
+        import re
+
+        rules_text = (Path(__file__).parent / 'rootfs/etc/polkit-1/rules.d/49-octogee-builder.rules').read_text(encoding='utf-8')
+        match = re.search(r'polkit\.spawn\((\[[^\]]+\])\)', rules_text)
+        self.assertIsNotNone(match)
+        spawn_cmd = json.loads(match.group(1))
+        self.assertEqual(spawn_cmd, ['/usr/local/bin/octo-pam-stepup'])
+
+        now = 1_700_000_500
+        with _stack() as stack:
+            fx = Fixture(stack)
+            mode_file = fx.root / 'allow-passwordless-sudo'
+            mode_file.write_text('false\n', encoding='utf-8')
+            os.chmod(mode_file, 0o600)
+            ident_file = fx.root / 'builder-identity.json'
+            ident_file.write_text(json.dumps({
+                'octogeeApiUrl': 'https://api.octogee.ai',
+                'gatewayId': 'gw-1',
+                'ownerUid': 'uid-owner',
+            }), encoding='utf-8')
+            os.chmod(ident_file, 0o600)
+            token_file = fx.root / 'octogee-stepup-token'
+            self.assertEqual(
+                self.mod.main(argv=['--stage-token'], token_file=str(token_file), stdin_stream=io.StringIO('owner-tok\n')),
+                0,
+            )
+
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith('PAM_')}
+            with patch.dict(os.environ, clean_env, clear=True):
+                rc_fresh = self.mod.main(
+                    argv=spawn_cmd[1:],
+                    mode_file=str(mode_file),
+                    identity_file=str(ident_file),
+                    token_file=str(token_file),
+                    stdin_stream=io.StringIO(''),
+                    now_fn=lambda: now,
+                    urlopen_fn=self._fake_urlopen('owner-tok', lambda: now - 30),
+                )
+                self.assertEqual(rc_fresh, 0)
+
+                rc_expired = self.mod.main(
+                    argv=spawn_cmd[1:],
+                    mode_file=str(mode_file),
+                    identity_file=str(ident_file),
+                    token_file=str(token_file),
+                    stdin_stream=io.StringIO(''),
+                    now_fn=lambda: now,
+                    urlopen_fn=self._fake_urlopen('owner-tok', lambda: now - 301),
+                )
+                self.assertEqual(rc_expired, 1)
+
+            # polkit-1 PAM service also enforces octo-only step-up.
+            now_file = fx.root / 'now'
+            now_file.write_text(f'{now}\n', encoding='utf-8')
+            os.chmod(now_file, 0o600)
+            mode_file.write_text('true\n', encoding='utf-8')
+            wrapper = self._write_pam_wrapper(fx, mode_file, ident_file, token_file, now_file)
+            self.assertEqual(self._run_pam_service(fx, 'polkit-1', wrapper, user='octo'), 0)
+            self.assertNotEqual(self._run_pam_service(fx, 'polkit-1', wrapper, user='nobody'), 0)
+
+    def test_sudoers_disables_timestamp_cache_and_revokes_immediately(self):
+        import shutil
+        import subprocess
+
+        sudoers_file = Path(__file__).parent / 'rootfs/etc/sudoers.d/octo-desktop'
+        content = sudoers_file.read_text(encoding='utf-8')
+        self.assertIn('Defaults:octo', content)
+        self.assertIn('timestamp_timeout=0', content)
+        if shutil.which('visudo'):
+            check = subprocess.run(['visudo', '-cf', str(sudoers_file)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(check.returncode, 0, check.stderr)
+
+        now = [1_700_000_500]
+        with _stack() as stack:
+            fx = Fixture(stack)
+            mode_file = fx.root / 'allow-passwordless-sudo'
+            mode_file.write_text('true\n', encoding='utf-8')
+            os.chmod(mode_file, 0o600)
+            ident_file = fx.root / 'builder-identity.json'
+            ident_file.write_text(json.dumps({
+                'octogeeApiUrl': 'https://api.octogee.ai',
+                'gatewayId': 'gw-1',
+                'ownerUid': 'uid-owner',
+            }), encoding='utf-8')
+            os.chmod(ident_file, 0o600)
+            now_file = fx.root / 'now'
+            now_file.write_text(f'{now[0]}\n', encoding='utf-8')
+            os.chmod(now_file, 0o600)
+            wrapper = self._write_pam_wrapper(fx, mode_file, ident_file, fx.root / 'missing-tok', now_file)
+
+            # Disabling passwordless mode revokes immediately on the next invocation.
+            self.assertEqual(self._run_pam_service(fx, 'sudo', wrapper, user='octo'), 0)
+            mode_file.write_text('false\n', encoding='utf-8')
+            self.assertNotEqual(self._run_pam_service(fx, 'sudo', wrapper, user='octo'), 0)
+
+            # Reaching the 5-minute token freshness limit revokes immediately on the next invocation.
+            token_file = fx.root / 'octogee-stepup-token'
+            self.assertEqual(
+                self.mod.main(argv=['--stage-token'], token_file=str(token_file), stdin_stream=io.StringIO('owner-tok\n')),
+                0,
+            )
+            auth_time = now[0] - 10
+            urlopen_fn = self._fake_urlopen('owner-tok', lambda: auth_time)
+            self.assertEqual(
+                self.mod.main(
+                    argv=[],
+                    mode_file=str(mode_file),
+                    identity_file=str(ident_file),
+                    token_file=str(token_file),
+                    stdin_stream=io.StringIO(''),
+                    now_fn=lambda: now[0],
+                    urlopen_fn=urlopen_fn,
+                ),
+                0,
+            )
+            now[0] = auth_time + 300
+            self.assertEqual(
+                self.mod.main(
+                    argv=[],
+                    mode_file=str(mode_file),
+                    identity_file=str(ident_file),
+                    token_file=str(token_file),
+                    stdin_stream=io.StringIO(''),
+                    now_fn=lambda: now[0],
+                    urlopen_fn=urlopen_fn,
+                ),
+                1,
+            )
+
+    def test_root_isolation_and_stage_token_ownership(self):
+        with _stack() as stack:
+            fx = Fixture(stack)
+            token_file = fx.root / 'root-staged-token'
+            chowned = []
+
+            def spy_fchown(_fd, uid, gid):
+                chowned.append((uid, gid))
+
+            with patch.object(os, 'geteuid', return_value=0):
+                rc = self.mod.stage_stepup_token(
+                    stdin_stream=io.StringIO('root-staged-tok\n'),
+                    token_file=str(token_file),
+                    fchown_fn=spy_fchown,
+                )
+                self.assertEqual(rc, 0)
+                self.assertTrue(token_file.exists())
+                self.assertFalse(Path(self.mod.DEFAULT_STEPUP_TOKEN_FILE).exists())
+                self.assertEqual(stat.S_IMODE(os.lstat(token_file).st_mode), 0o600)
+                self.assertEqual(chowned, [(self.mod.OCTO_UID, self.mod.OCTO_UID)])
+
+                # Reader as root accepts the OCTO_UID-owned staged file and rejects a root-owned file.
+                with patch.object(os, 'fstat', return_value=self._fake_stat(token_file, mode=0o600, uid=chowned[0][0])):
+                    self.assertEqual(
+                        self.mod.read_stepup_token(stdin_stream=io.StringIO(''), token_file=str(token_file)),
+                        'root-staged-tok',
+                    )
+                with patch.object(os, 'fstat', return_value=self._fake_stat(token_file, mode=0o600, uid=0)):
+                    self.assertEqual(
+                        self.mod.read_stepup_token(stdin_stream=io.StringIO(''), token_file=str(token_file)),
+                        '',
+                    )
+
+                # fchown failure fails closed without leaving a target or temp file behind.
+                failed_file = fx.root / 'failed-stage-token'
+                rc_fail = self.mod.stage_stepup_token(
+                    stdin_stream=io.StringIO('root-staged-tok\n'),
+                    token_file=str(failed_file),
+                    fchown_fn=lambda *_a: (_ for _ in ()).throw(PermissionError('EPERM')),
+                )
+                self.assertEqual(rc_fail, 1)
+                self.assertFalse(failed_file.exists())
+                self.assertEqual(list(fx.root.glob('failed-stage-token.tmp.*')), [])
 
     def test_stepup_token_verification_fresh_expired_owner_mismatch(self):
         import http.server
@@ -802,13 +1200,9 @@ class TestPamStepUp(unittest.TestCase):
 
     def test_pam_sudo_stack_authenticates_long_oidc_token(self):
         import base64
-        import ctypes
-        import ctypes.util
         import http.server
         import io
         import json
-        import subprocess
-        import sys
         import threading
 
         def b64u(raw):
@@ -863,6 +1257,9 @@ class TestPamStepUp(unittest.TestCase):
                 }), encoding='utf-8')
                 os.chmod(ident_file, 0o600)
                 token_file = fx.root / 'octogee-stepup-token'
+                now_file = fx.root / 'now'
+                now_file.write_text(f'{now}\n', encoding='utf-8')
+                os.chmod(now_file, 0o600)
 
                 # Stage full >1500-byte token atomically via --stage-token.
                 stage_rc = self.mod.main(
@@ -873,158 +1270,20 @@ class TestPamStepUp(unittest.TestCase):
                 self.assertEqual(stage_rc, 0)
                 self.assertEqual(stat.S_IMODE(os.lstat(token_file).st_mode), 0o600)
 
-                stepup_src = Path(__file__).parent / 'rootfs/usr/local/bin/octo-pam-stepup'
-                wrapper = fx.root / 'octo-pam-stepup-wrapper'
-                wrapper.write_text(
-                    f'#!{sys.executable}\n'
-                    'import importlib.machinery, importlib.util, sys\n'
-                    f'loader = importlib.machinery.SourceFileLoader("octo_pam_stepup", {str(stepup_src)!r})\n'
-                    'spec = importlib.util.spec_from_loader(loader.name, loader)\n'
-                    'mod = importlib.util.module_from_spec(spec)\n'
-                    'loader.exec_module(mod)\n'
-                    'sys.exit(mod.main(\n'
-                    '    argv=sys.argv[1:],\n'
-                    f'    mode_file={str(mode_file)!r},\n'
-                    f'    identity_file={str(ident_file)!r},\n'
-                    f'    token_file={str(token_file)!r},\n'
-                    f'    now_fn=lambda: {now},\n'
-                    '    allow_insecure_http=True,\n'
-                    '))\n',
-                    encoding='utf-8',
-                )
-                os.chmod(wrapper, 0o700)
+                wrapper = self._write_pam_wrapper(fx, mode_file, ident_file, token_file, now_file)
+                self.assertEqual(self._run_pam_service(fx, 'sudo', wrapper, user='octo', conv_token=long_jwt), 0)
+                self.assertEqual(seen_auth[-1], 'Bearer ' + long_jwt)
+                self.assertEqual(self._run_pam_service(fx, 'polkit-1', wrapper, user='octo', conv_token=long_jwt), 0)
 
-                pam_sudo_raw = (Path(__file__).parent / 'rootfs/etc/pam.d/sudo').read_text(encoding='utf-8')
-                libpam = None
-                if sys.platform.startswith('linux'):
-                    try:
-                        candidate = ctypes.CDLL('libpam.so.0')
-                        if hasattr(candidate, 'pam_start_confdir'):
-                            libpam = candidate
-                    except OSError:
-                        libpam = None
+                # Expired token immediately fails both sudo and polkit-1 PAM stacks.
+                now_file.write_text(f'{now + 301}\n', encoding='utf-8')
+                self.assertNotEqual(self._run_pam_service(fx, 'sudo', wrapper, user='octo', conv_token=long_jwt), 0)
+                self.assertNotEqual(self._run_pam_service(fx, 'polkit-1', wrapper, user='octo', conv_token=long_jwt), 0)
 
-                if libpam is not None:
-                    # Exercise the real Linux-PAM libpam.so.0 + pam_exec.so stack via pam_start_confdir.
-                    confdir = fx.root / 'pam.d'
-                    confdir.mkdir()
-                    (confdir / 'system-auth').write_text(
-                        'account required pam_permit.so\nsession required pam_permit.so\n',
-                        encoding='utf-8',
-                    )
-                    os.chmod(confdir / 'system-auth', 0o600)
-                    rewritten_lines = []
-                    for line in pam_sudo_raw.splitlines():
-                        stripped = line.strip()
-                        if not stripped or stripped.startswith('#') or 'pam_rootok.so' in stripped:
-                            continue
-                        rewritten_lines.append(line.replace('/usr/local/bin/octo-pam-stepup', str(wrapper)))
-                    (confdir / 'sudo').write_text('\n'.join(rewritten_lines) + '\n', encoding='utf-8')
-                    os.chmod(confdir / 'sudo', 0o600)
-
-                    class PamMessage(ctypes.Structure):
-                        _fields_ = [('msg_style', ctypes.c_int), ('msg', ctypes.c_char_p)]
-
-                    class PamResponse(ctypes.Structure):
-                        _fields_ = [('resp', ctypes.c_void_p), ('resp_retcode', ctypes.c_int)]
-
-                    CONV_FN = ctypes.CFUNCTYPE(
-                        ctypes.c_int,
-                        ctypes.c_int,
-                        ctypes.POINTER(ctypes.POINTER(PamMessage)),
-                        ctypes.POINTER(ctypes.POINTER(PamResponse)),
-                        ctypes.c_void_p,
-                    )
-
-                    class PamConv(ctypes.Structure):
-                        _fields_ = [('conv', CONV_FN), ('appdata_ptr', ctypes.c_void_p)]
-
-                    libc = ctypes.CDLL(ctypes.util.find_library('c') or 'libc.so.6')
-                    libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
-                    libc.calloc.restype = ctypes.c_void_p
-                    libc.strdup.argtypes = [ctypes.c_char_p]
-                    libc.strdup.restype = ctypes.c_void_p
-
-                    @CONV_FN
-                    def pam_conv_cb(num_msg, _msg, resp, _appdata):
-                        if num_msg <= 0:
-                            return 19  # PAM_CONV_ERR
-                        arr_ptr = libc.calloc(num_msg, ctypes.sizeof(PamResponse))
-                        if not arr_ptr:
-                            return 5  # PAM_BUF_ERR
-                        arr = ctypes.cast(arr_ptr, ctypes.POINTER(PamResponse))
-                        for idx in range(num_msg):
-                            arr[idx].resp = libc.strdup(long_jwt.encode('utf-8'))
-                            arr[idx].resp_retcode = 0
-                        resp[0] = arr
-                        return 0
-
-                    conv = PamConv(pam_conv_cb, None)
-                    libpam.pam_start_confdir.argtypes = [
-                        ctypes.c_char_p,
-                        ctypes.c_char_p,
-                        ctypes.POINTER(PamConv),
-                        ctypes.c_char_p,
-                        ctypes.POINTER(ctypes.c_void_p),
-                    ]
-                    libpam.pam_start_confdir.restype = ctypes.c_int
-                    libpam.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
-                    libpam.pam_authenticate.restype = ctypes.c_int
-                    libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
-                    libpam.pam_end.restype = ctypes.c_int
-
-                    def run_pam_auth():
-                        pamh = ctypes.c_void_p()
-                        rc_start = libpam.pam_start_confdir(b'sudo', b'octo', ctypes.byref(conv), str(confdir).encode('utf-8'), ctypes.byref(pamh))
-                        self.assertEqual(rc_start, 0)
-                        try:
-                            rc_auth = libpam.pam_authenticate(pamh, 0)
-                            return rc_auth
-                        finally:
-                            libpam.pam_end(pamh, 0)
-
-                    self.assertEqual(run_pam_auth(), 0)
-                    self.assertEqual(seen_auth[-1], 'Bearer ' + long_jwt)
-
-                    # Without staged token file, even a PAM conversation returning long_jwt fails closed.
-                    token_file.unlink()
-                    self.assertNotEqual(run_pam_auth(), 0)
-                else:
-                    # Fallback on non-Linux hosts (e.g. macOS OpenPAM): parse pam.d/sudo pam_exec chain and execute subprocess.
-                    exec_lines = [
-                        line.strip()
-                        for line in pam_sudo_raw.splitlines()
-                        if line.strip() and not line.strip().startswith('#') and 'pam_exec.so' in line
-                    ]
-                    self.assertGreaterEqual(len(exec_lines), 2)
-
-                    def run_pam_exec_chain():
-                        for line in exec_lines:
-                            parts = line.split()
-                            idx = parts.index('pam_exec.so')
-                            expose = 'expose_authtok' in parts[idx + 1:]
-                            cmd_idx = next(i for i, p in enumerate(parts) if p.endswith('octo-pam-stepup'))
-                            cmd = [str(wrapper), *parts[cmd_idx + 1:]]
-                            pam_stdin = (long_jwt[:511] + '\x00') if expose else ''
-                            res = subprocess.run(
-                                cmd,
-                                input=pam_stdin,
-                                text=True,
-                                capture_output=True,
-                                env={**os.environ, 'PAM_USER': 'octo', 'PAM_TYPE': 'auth', 'PAM_SERVICE': 'sudo'},
-                                timeout=10,
-                            )
-                            if 'sufficient' in line and res.returncode == 0:
-                                return 0
-                            if '[success=done' in line:
-                                return res.returncode
-                        return 1
-
-                    self.assertEqual(run_pam_exec_chain(), 0)
-                    self.assertEqual(seen_auth[-1], 'Bearer ' + long_jwt)
-
-                    token_file.unlink()
-                    self.assertNotEqual(run_pam_exec_chain(), 0)
+                # Without staged token file, even a fresh clock + PAM conversation returning long_jwt fails closed.
+                now_file.write_text(f'{now}\n', encoding='utf-8')
+                token_file.unlink()
+                self.assertNotEqual(self._run_pam_service(fx, 'sudo', wrapper, user='octo', conv_token=long_jwt), 0)
         finally:
             srv.shutdown()
             srv.server_close()
@@ -1066,20 +1325,7 @@ class TestPamStepUp(unittest.TestCase):
             self.assertEqual(got, long_jwt)
 
             # Group/world-readable token file MUST be rejected.
-            real_st = os.lstat(token_file)
-            permissive_st = os.stat_result((
-                stat.S_IFREG | 0o640,
-                real_st.st_ino,
-                real_st.st_dev,
-                real_st.st_nlink,
-                real_st.st_uid,
-                real_st.st_gid,
-                real_st.st_size,
-                int(real_st.st_atime),
-                int(real_st.st_mtime),
-                int(real_st.st_ctime),
-            ))
-            with patch.object(os, 'fstat', return_value=permissive_st):
+            with patch.object(os, 'fstat', return_value=self._fake_stat(token_file, mode=0o640)):
                 self.assertEqual(
                     self.mod.read_stepup_token(stdin_stream=io.StringIO(''), token_file=str(token_file)),
                     '',

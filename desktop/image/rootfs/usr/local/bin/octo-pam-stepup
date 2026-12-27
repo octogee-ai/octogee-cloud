@@ -61,7 +61,7 @@ def _require_root_ownership():
 
 def is_passwordless_enabled(mode_file=None):
     is_root = _require_root_ownership()
-    path = DEFAULT_SUDO_MODE_FILE if (is_root or mode_file is None) else mode_file
+    path = DEFAULT_SUDO_MODE_FILE if mode_file is None else mode_file
     expected_uid = 0 if (is_root or mode_file is None) else None
     raw = _read_verified_file(path, expected_uid=expected_uid, max_forbidden_bits=0o022)
     return raw is not None and raw.strip() == "true"
@@ -87,7 +87,7 @@ def validate_api_url(api_url, allow_insecure_http=False):
 
 def load_builder_identity(identity_file=None, allow_insecure_http=False):
     is_root = _require_root_ownership()
-    path = DEFAULT_BUILDER_IDENTITY_FILE if (is_root or identity_file is None) else identity_file
+    path = DEFAULT_BUILDER_IDENTITY_FILE if identity_file is None else identity_file
     expected_uid = 0 if (is_root or identity_file is None) else None
     raw = _read_verified_file(path, expected_uid=expected_uid, max_forbidden_bits=0o022)
     data = {}
@@ -107,7 +107,7 @@ def load_builder_identity(identity_file=None, allow_insecure_http=False):
 
 def read_stepup_token(stdin_stream=None, token_file=None):
     is_root = _require_root_ownership()
-    path = DEFAULT_STEPUP_TOKEN_FILE if (is_root or token_file is None) else token_file
+    path = DEFAULT_STEPUP_TOKEN_FILE if token_file is None else token_file
     expected_uid = OCTO_UID if (is_root or token_file is None) else None
     raw = _read_verified_file(path, expected_uid=expected_uid, max_forbidden_bits=0o077)
     if raw:
@@ -162,9 +162,9 @@ def verify_stepup_token(token, identity, now_fn=time.time, allow_insecure_http=F
     return -30 <= age < MAX_AUTH_AGE_SECONDS
 
 
-def stage_stepup_token(stdin_stream=None, token_file=None):
+def stage_stepup_token(stdin_stream=None, token_file=None, fchown_fn=None):
     is_root = _require_root_ownership()
-    path = DEFAULT_STEPUP_TOKEN_FILE if (is_root or token_file is None) else token_file
+    path = DEFAULT_STEPUP_TOKEN_FILE if token_file is None else token_file
     stream = sys.stdin if stdin_stream is None else stdin_stream
     if hasattr(stream, "isatty") and stream.isatty():
         return 1
@@ -180,6 +180,8 @@ def stage_stepup_token(stdin_stream=None, token_file=None):
     try:
         fd = os.open(tmp_path, flags, 0o600)
         os.fchmod(fd, 0o600)
+        if is_root:
+            (os.fchown if fchown_fn is None else fchown_fn)(fd, OCTO_UID, OCTO_UID)
         payload = (token + "\n").encode("utf-8")
         written = 0
         while written < len(payload):
@@ -204,14 +206,17 @@ def stage_stepup_token(stdin_stream=None, token_file=None):
 
 def main(argv=None, mode_file=None, identity_file=None, token_file=None, stdin_stream=None, now_fn=time.time, allow_insecure_http=False, urlopen_fn=urllib.request.urlopen):
     args = sys.argv[1:] if argv is None else argv
-    if args == ["--is-passwordless"]:
-        return 0 if is_passwordless_enabled(mode_file=mode_file) else 1
     if args == ["--stage-token"]:
         return stage_stepup_token(stdin_stream=stdin_stream, token_file=token_file)
 
     pam_user = os.environ.get("PAM_USER", "").strip()
     if pam_user and pam_user != "octo":
         return 1
+    if (os.environ.get("PAM_SERVICE") or os.environ.get("PAM_TYPE")) and pam_user != "octo":
+        return 1
+
+    if args == ["--is-passwordless"]:
+        return 0 if is_passwordless_enabled(mode_file=mode_file) else 1
 
     if is_passwordless_enabled(mode_file=mode_file):
         return 0

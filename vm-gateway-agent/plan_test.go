@@ -196,6 +196,30 @@ func TestPlanBundle(t *testing.T) {
 		if p.Services[2].Name != "octogee-desktop-node" || p.Services[2].Config.User != "1000:1000" || p.Services[2].Config.HostConfig.PidMode != "" {
 			t.Fatalf("unexpected desktop-node (must run as 1000:1000 without host PidMode): %+v", p.Services[2])
 		}
+		if len(p.Services[2].Config.HostConfig.GroupAdd) != 0 {
+			t.Fatalf("expected no GroupAdd without 3-way shared volume, got %v", p.Services[2].Config.HostConfig.GroupAdd)
+		}
+		// Sharing a volume across all three distinct non-X11 identities attaches SharedVolumeGID to participants.
+		bShared := bundleFixture()
+		bShared.Volumes = append(bShared.Volumes, GatewayVmRuntimeVolume{Name: "tri-shared", Kind: "emptyDir"})
+		bShared.Containers[0].Mounts = append(bShared.Containers[0].Mounts, GatewayVmRuntimeMount{Volume: "tri-shared", MountPath: "/tri"})
+		bShared.Containers[1].Mounts = append(bShared.Containers[1].Mounts, GatewayVmRuntimeMount{Volume: "tri-shared", MountPath: "/tri"})
+		bShared.Containers = append(bShared.Containers, GatewayVmRuntimeContainer{
+			Name:    GatewayDesktopNodeContainer,
+			Image:   bShared.Containers[0].Image,
+			Env:     map[string]string{},
+			Command: &cmd,
+			Mounts:  []GatewayVmRuntimeMount{{Volume: "tri-shared", MountPath: "/tri"}},
+		})
+		pShared, err := PlanBundle(bShared, ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, svc := range pShared.Services {
+			if !reflect.DeepEqual(svc.Config.HostConfig.GroupAdd, []string{"1999"}) {
+				t.Fatalf("%s GroupAdd = %v, want [1999]", svc.Name, svc.Config.HostConfig.GroupAdd)
+			}
+		}
 		if p.Services[0].Config.HostConfig.PidMode != "" || len(p.Services[0].Config.HostConfig.Mounts) != 1 {
 			t.Fatalf("unexpected gateway mounts/pidMode: %+v", p.Services[0].Config.HostConfig)
 		}

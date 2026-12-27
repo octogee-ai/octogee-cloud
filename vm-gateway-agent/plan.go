@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -26,6 +27,7 @@ const (
 	GatewayGID                               = 999
 	DesktopUID                               = 1000
 	DesktopGID                               = 1000
+	SharedVolumeGID                          = 1999
 	EdgeRuntimeUID                           = "998:998"
 	GatewayRuntimeUID                        = "999:999"
 	DesktopRuntimeUID                        = "1000:1000"
@@ -74,6 +76,7 @@ type DockerHostConfig struct {
 	PidMode       string              `json:"PidMode,omitempty"`
 	Privileged    bool                `json:"Privileged,omitempty"`
 	CapDrop       *[]string           `json:"CapDrop,omitempty"`
+	GroupAdd      []string            `json:"GroupAdd,omitempty"`
 	SecurityOpt   *[]string           `json:"SecurityOpt,omitempty"`
 	Binds         *[]string           `json:"Binds,omitempty"`
 	Mounts        []DockerMount       `json:"Mounts,omitempty"`
@@ -564,6 +567,14 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 	if role == "service" {
 		restartName = ServiceRestartPolicy
 	}
+	var groupAdd []string
+	for _, m := range bound.Mounts {
+		_, gid, _, _ := volumeOwnerIDs(bundle, m.Volume)
+		if gid == SharedVolumeGID {
+			groupAdd = []string{strconv.Itoa(SharedVolumeGID)}
+			break
+		}
+	}
 
 	config := DockerContainerConfig{
 		Image:      container.Image,
@@ -575,6 +586,7 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 			NetworkMode:   "host",
 			PidMode:       pidMode,
 			CapDrop:       &capDrop,
+			GroupAdd:      groupAdd,
 			SecurityOpt:   &secOpts,
 			Binds:         &binds,
 			Mounts:        mounts,
