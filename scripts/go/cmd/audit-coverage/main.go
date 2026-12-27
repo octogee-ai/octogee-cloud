@@ -78,6 +78,9 @@ func audit(root string, prefixes []string, changes map[string]int) (report, erro
 			return err
 		}
 		if d.IsDir() {
+			if name != "." && len(prefixes) > 0 && !slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(name+"/", p) || strings.HasPrefix(p, name+"/") }) {
+				return fs.SkipDir
+			}
 			switch d.Name() {
 			case "node_modules", "dist", ".git", ".claude", "coverage", "build", ".next", "out", "tmp":
 				return fs.SkipDir
@@ -168,7 +171,7 @@ func run(args []string) error {
 		return err
 	}
 	date := regexp.MustCompile(`^([0-9]+)d$`).ReplaceAllString(*since, "${1} days ago")
-	log, err := exec.Command("git", "log", "--since="+date, "--name-only", "--pretty=format:", "-z").Output()
+	log, err := exec.Command("git", "log", "--no-relative", "--since="+date, "--name-only", "--pretty=format:", "-z").Output()
 	if err != nil {
 		return fmt.Errorf("reading Git history: %w", err)
 	}

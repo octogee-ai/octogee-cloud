@@ -93,8 +93,14 @@ func TestProvisioningContract(t *testing.T) {
 			t.Error("missing chat identity")
 		}
 		repos := out.Git.Repositories
-		if len(repos) != 3 || repos["workspace"] == nil || repos["system-config"] == nil || repos["project-coaches"] == nil {
+		if len(repos) != 3 {
 			t.Errorf("repositories: %v", repos)
+		}
+		for _, name := range []string{"workspace", "system-config", "project-coaches"} {
+			repo := repos[name]
+			if repo.CloneURL == "" || repo.SSHURL == "" {
+				t.Errorf("missing repository output for %s", name)
+			}
 		}
 		names := out.Credentials
 		if len(names) != 2 || !slices.Contains(names, "user-chat-token") || !slices.Contains(names, "agent-chat-token") {

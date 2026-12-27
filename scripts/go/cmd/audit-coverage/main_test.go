@@ -32,6 +32,11 @@ func TestDirectCoverage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	unrelated := filepath.Join(root, "elsewhere")
+	if err := os.Chmod(unrelated, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(unrelated, 0700)
 	got, err := audit(root, []string{"app/", "shared/"}, map[string]int{"app/src/same/index.ts": 3, "app/src/hot.ts": 2, "app/src/ignored.ts": 2, "app/src/view.tsx": 10})
 	if err != nil {
 		t.Fatal(err)

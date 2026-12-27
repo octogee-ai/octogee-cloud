@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
 	"net"
@@ -219,14 +220,20 @@ func startReplicas(t *testing.T, count int, extra func(int) []string) []*service
 		done := make(chan struct{})
 		go func() { cmd.Wait(); close(done) }()
 		t.Cleanup(func() {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-			select {
-			case <-done:
-			case <-time.After(25 * time.Second):
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				<-done
-				t.Error("shutdown timed out")
+			// Wait for the process group as well as the wrapper. A descendant
+			// can close both pipes while draining its last database operation.
+			group := -cmd.Process.Pid
+			_ = syscall.Kill(group, syscall.SIGTERM)
+			deadline := time.Now().Add(25 * time.Second)
+			for syscall.Kill(group, 0) == nil {
+				if time.Now().After(deadline) {
+					_ = syscall.Kill(group, syscall.SIGKILL)
+					t.Error("shutdown timed out")
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
 			}
+			<-done
 			if t.Failed() {
 				logs := output.String()
 				if len(logs) > 4096 {
@@ -323,35 +330,54 @@ func spec(uid string) object {
 }
 
 // Describe the public wire fields independently of the server's Go structs.
+// Independent, case-sensitive wire types keep the conformance suite from
+// accepting a rename merely because the service changed its own structs.
 type observedCondition struct {
-	Type, Status, Reason string
-	ObservedGeneration   int
+	Type               string `json:"type"`
+	Status             string `json:"status"`
+	Reason             string `json:"reason"`
+	ObservedGeneration int    `json:"observedGeneration"`
 }
 
 type resource struct {
-	UID, ResourceVersion, NextPageToken string
-	Generation                          int
-	Spec                                struct{ Slug string }
-	Status                              struct {
-		ObservedGeneration int
-		Conditions         []observedCondition
-		Work               struct{ State string }
-		Outputs            struct {
+	UID             string `json:"uid"`
+	ResourceVersion string `json:"resourceVersion"`
+	NextPageToken   string `json:"nextPageToken"`
+	Generation      int    `json:"generation"`
+	Spec            struct {
+		Slug string `json:"slug"`
+	} `json:"spec"`
+	Status struct {
+		ObservedGeneration int                 `json:"observedGeneration"`
+		Conditions         []observedCondition `json:"conditions"`
+		Work               struct {
+			State string `json:"state"`
+		} `json:"work"`
+		Outputs struct {
 			Chat struct {
-				UserID, TeamID string
-				Channels       struct{ General string }
-			}
-			Git         struct{ Repositories map[string]json.RawMessage }
-			Credentials []string
-		}
-	}
-	Items, Deleted []resource
+				UserID   string `json:"userId"`
+				TeamID   string `json:"teamId"`
+				Channels struct {
+					General string `json:"general"`
+				} `json:"channels"`
+			} `json:"chat"`
+			Git struct {
+				Repositories map[string]struct {
+					CloneURL string `json:"cloneUrl"`
+					SSHURL   string `json:"sshUrl"`
+				} `json:"repositories"`
+			} `json:"git"`
+			Credentials []string `json:"credentials"`
+		} `json:"outputs"`
+	} `json:"status"`
+	Items   []resource `json:"items"`
+	Deleted []resource `json:"deleted"`
 }
 
 func (r reply) resource(t *testing.T) resource {
 	t.Helper()
 	var b resource
-	check(t, json.Unmarshal(r.data, &b))
+	check(t, jsonv2.Unmarshal(r.data, &b))
 	return b
 }
 
