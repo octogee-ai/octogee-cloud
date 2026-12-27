@@ -184,6 +184,8 @@ spec:
                 fieldRef: { fieldPath: status.podIP }
             - { name: GOMAXPROCS, value: "1" }
             - { name: GOMEMLIMIT, value: 64MiB }
+          # The controller creates the socket after this native sidecar
+          # starts. Gate Pod readiness only. A startupProbe would deadlock.
           readinessProbe:
             exec:
               command: [/usr/local/bin/openshell-meter, ready]

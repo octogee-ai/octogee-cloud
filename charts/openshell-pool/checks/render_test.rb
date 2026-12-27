@@ -95,8 +95,16 @@ class PoolChart < Minitest::Test
     assert_equal 'worker-node', identities.dig('EXPECTED_NODE','value')
     assert_equal 'OnRootMismatch', pod.dig('securityContext','fsGroupChangePolicy')
     owner = pod.fetch('containers').first
-    sidecar = pod.fetch('initContainers').find { |c| c['name'] == 'meter' }
+    assert_equal 'controller', owner.fetch('name')
+    assert_equal delivery.dig('Deployment','spec','template','spec','initContainers'), pod.fetch('initContainers')
+    proxy, sidecar = pod.fetch('initContainers')
+    assert_equal %w[cloud-sql-proxy meter], pod.fetch('initContainers').map { |c| c.fetch('name') }
+    assert_equal '/cloud-sql-proxy', proxy.dig('startupProbe','exec','command',0)
     assert_equal 'Always', sidecar['restartPolicy']
+    # Only the controller can create the observer socket. Kubelet must
+    # start it while the meter is running but still waiting for that socket.
+    refute sidecar.key?('startupProbe')
+    assert_equal %w[/usr/local/bin/openshell-meter ready], sidecar.dig('readinessProbe','exec','command')
     assert_equal 59244, owner.dig('securityContext','runAsUser')
     assert_equal 65532, sidecar.dig('securityContext','runAsUser')
     assert_equal 59244, meter.dig('observer','uid')
