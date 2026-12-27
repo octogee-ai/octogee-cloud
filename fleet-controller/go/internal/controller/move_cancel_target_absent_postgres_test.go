@@ -307,7 +307,8 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 
 	t.Run("paused target cannot inherit a stale wake", func(t *testing.T) {
 		m := drainedBuilder(t, "final-sync-state")
-		paused := false
+		paused, discovered := false, false
+		m.cluster.onList = func(id string) { discovered = true }
 		m.cluster.onGet = func(name string) {
 			if name == "fleet" && !paused {
 				check(m.db.Gateways.PatchRoot(ctx, m.to, map[string]any{"desiredStatus": "paused"}, nil))
@@ -320,7 +321,53 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		if err == nil || !paused || nestedMap(rt.VMHome, "idleSleep")["wakeRequestedAt"] != nil {
 			t.Fatal("stale move requested wake after pause", err, paused, rt.VMHome)
 		}
+		if discovered {
+			t.Fatal("continued source discovery after placement changed")
+		}
 	})
+
+	for _, tc := range []struct{ phase, action string }{{"quiesce-source", "quiesce"}, {"remove-schedules", "schedules"}} {
+		t.Run("recovery waits for "+tc.phase, func(t *testing.T) {
+			m := drainedBuilder(t, tc.phase)
+			rt, err := m.db.FleetRegistry.Get(ctx, m.to)
+			check(err)
+			delete(rt.VMHome, "idleSleep")
+			check(m.db.FleetRegistry.Patch(ctx, m.to, map[string]any{"vmHome": rt.VMHome}, nil))
+			src, err := m.d.movePod(ctx, m.from)
+			check(err)
+			first := m.moveFrom("fleet", src, isolatedPod("dst", "10.0.0.2"))
+			observed := false
+			// The first worker has sent the request, but the supervisor has
+			// not yet stopped chat or removed the schedules.
+			first.Worker.Client = &surge.SurgeRuntimeClient{PrivateKey: m.client.PrivateKey, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+				if !observed && strings.HasPrefix(req.URL.Path, "/"+tc.action+"/") {
+					observed = true
+					rt.VMHome["idleSleep"] = map[string]any{"epoch": 10}
+					check(m.db.FleetRegistry.Patch(ctx, m.to, map[string]any{"vmHome": rt.VMHome}, nil))
+					err := m.d.sharedMove(ctx, m.load())
+					if !errors.Is(err, migration.ErrWakePending) || m.sends["resume"] != 0 || m.sends["restore"] != 0 {
+						t.Errorf("recovery overtook %s: %v %v", tc.phase, err, m.sends)
+					}
+					if tc.action == "quiesce" {
+						m.stopAt = "remove-schedules"
+					} else {
+						m.stopAt = "flush-source"
+					}
+				}
+				return m.serve(req)
+			})}
+			_ = first.Run(ctx, m.load())
+			if !observed {
+				t.Fatal("source mutation never reached supervisor")
+			}
+			if err := m.d.sharedMove(ctx, m.load()); !errors.Is(err, migration.ErrWakePending) {
+				t.Fatal(err)
+			}
+			if owner, serving := m.served(); !serving || owner != m.from || m.sends["resume"] != 1 || m.sends["restore"] != 1 {
+				t.Fatal("did not restore Shared after the outstanding mutation", owner, m.sends)
+			}
+		})
+	}
 
 	t.Run("schedule restore holds the transfer until commit", func(t *testing.T) {
 		m := drainedBuilder(t, "final-sync-state")

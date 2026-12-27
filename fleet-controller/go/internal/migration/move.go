@@ -461,6 +461,16 @@ func (m *moveSession) transfer(ctx context.Context, mode string) error {
 	return w.Run(ctx, in, m.SharedMove.Source, m.SharedMove.Target, mode)
 }
 func (m *moveSession) do(ctx context.Context) error {
+	if m.Request.BuilderLease != "" {
+		switch m.phase {
+		case drainStep, stopStep, removeStep, resumeStep, revertStep:
+			return withBuilderSource(ctx, m.Worker, m.Request, m.runStep)
+		}
+	}
+	return m.runStep(ctx)
+}
+
+func (m *moveSession) runStep(ctx context.Context) error {
 	in, client := m.Request, m.Worker.Client
 	src := surge.MoveEndpoint{Pod: m.SharedMove.Source, GatewayID: in.From, MigrationID: in.MigrationID, Slug: in.Slug}
 	dst := surge.MoveEndpoint{Pod: m.SharedMove.Target, GatewayID: in.To, MigrationID: in.MigrationID, Slug: in.Slug}

@@ -553,6 +553,13 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	// Resume uses this same per-user lock. A disconnected controller may
+	// release its database claim before this handler actually returns.
+	if !m.tryLockSlug(env.Slug) {
+		busyImport(w)
+		return
+	}
+	defer m.unlockSlug(env.Slug)
 	calls, err := m.drainVoice(r.Context(), env.Slug, env.MigrationID)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "voice hold unavailable"})

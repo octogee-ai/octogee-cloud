@@ -534,6 +534,9 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		// Demand survives a missing or replaced Shared pod. Defer returning the
 		// wait until the original source has had a chance to resume ingress.
 		wakeErr = d.requestVMWakeForMigration(ctx, initial, initial.Target, excluded)
+		if wakeErr != nil && !errors.Is(wakeErr, migration.ErrWakePending) {
+			return wakeErr
+		}
 	}
 	returning := initial.Request.ReturnLease != ""
 	var src surge.SurgePod

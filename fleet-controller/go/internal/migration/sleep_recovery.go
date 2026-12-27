@@ -11,6 +11,37 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
+// A quiesce may still be polling, or a schedule removal may already be on
+// the wire when another replica sees a sleeping target. Serialize only this
+// user's source mutations and their journal transitions. Try once so a busy
+// source never ties up a second migration worker. The transaction owns only
+// an advisory lock, never the external effects or their retry policy.
+func withBuilderSource(ctx context.Context, w TransferWorker, in HandoffRequest, work func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, 14*time.Minute)
+	defer cancel()
+	tx, err := w.DB.Pool().Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		cleanup, done := context.WithTimeout(context.Background(), 5*time.Second)
+		defer done()
+		_ = tx.Rollback(cleanup)
+	}()
+	if _, err := tx.Exec(ctx, "SET LOCAL idle_in_transaction_session_timeout = '15min'"); err != nil {
+		return err
+	}
+	var locked bool
+	key := "builder-source:" + w.DB.Schema() + ":" + in.UID
+	if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))", key).Scan(&locked); err != nil {
+		return err
+	}
+	if !locked {
+		return ErrWakePending
+	}
+	return work(ctx)
+}
+
 // RecoverDrainedBuilder restores ingress while an isolated target is unavailable.
 // A pre-copy has no serving rights. Retain the rollback and its cleanup obligation
 // until the normal worker can unmount it. Never reverse a claimed final transfer.
@@ -47,6 +78,13 @@ func RecoverDrainedBuilder(ctx context.Context, w TransferWorker, initial MoveSt
 	default:
 		return nil
 	}
+	return withBuilderSource(ctx, w, in, func(ctx context.Context) error {
+		return recoverBuilderSource(ctx, w, initial, src, verify, phase, start)
+	})
+}
+
+func recoverBuilderSource(ctx context.Context, w TransferWorker, initial MoveState, src surge.SurgePod, verify func(context.Context, MoveState) error, phase string, start bool) error {
+	op, in := initial.Operation, initial.Request
 	if _, err := checkReplayBoundary(ctx, w.DB, in); !errors.Is(err, ErrWakePending) {
 		return err
 	}
