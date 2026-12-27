@@ -64,6 +64,25 @@ func authenticatedUserBroker(prefix string, verify middleware.TokenVerifier, h h
 	return stripMount(prefix, middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(verify, h)))
 }
 
+func gatewayTurnCapabilityKeyLookup(
+	getKey func(context.Context, string) (*platformstate.GatewayTurnCapabilityKey, error),
+) brokers.GatewayTurnKeyLookup {
+	return func(ctx context.Context, gatewayID string) (string, error) {
+		entry, err := getKey(ctx, gatewayID)
+		if err != nil {
+			var missing *platformstate.MissingRecordError
+			if errors.As(err, &missing) {
+				return "", nil
+			}
+			return "", err
+		}
+		if entry == nil {
+			return "", nil
+		}
+		return entry.PublicKeyPEM, nil
+	}
+}
+
 func firstNonEmptyFrom(getenv func(string) string, keys ...string) string {
 	for _, k := range keys {
 		if v := strings.TrimSpace(getenv(k)); v != "" {
@@ -314,7 +333,10 @@ func main() {
 	}
 	productRoutes := middleware.MergeInternalUpstreamTenantRoutes(middleware.ProductTenantRoutes{TenantBoundAPIRoutes: middleware.SubscriptionRoutes()}, upstreamRoutes)
 
-	userVerifier, err := middleware.UserVerifierFromEnv(store)
+	mmCredsCache := publicroutes.NewMMCredsCache(nil)
+	userVerifier, err := middleware.UserVerifierFromEnv(store, middleware.WithOnAccountRevoked(func(_ context.Context, uid string) {
+		mmCredsCache.Invalidate(uid)
+	}))
 	if err != nil {
 		logger.Error("Invalid user identity configuration")
 		os.Exit(1)
@@ -359,7 +381,7 @@ func main() {
 	if events == nil && os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL") != "" {
 		logger.Warn("Product notifications disabled for unverified service configuration")
 	}
-	turnVerifier, err := brokers.TurnVerifierFromEnv(os.Getenv)
+	turnVerifier, err := brokers.TurnVerifierFromEnvWithLookup(os.Getenv, gatewayTurnCapabilityKeyLookup(store.Gateways.GetTurnCapabilityKey))
 	if err != nil {
 		logger.Error("Invalid turn capability public key configuration", servicelogger.Fields{"error": err.Error()})
 		os.Exit(1)
@@ -386,7 +408,7 @@ func main() {
 		VerifyToken:    userVerifier,
 		APIPublicURL:   apiPublicURL,
 		MMInternalURL:  mmURL,
-		CredsCache:     publicroutes.NewMMCredsCache(nil),
+		CredsCache:     mmCredsCache,
 		MintLimiter:    middleware.NewRateLimiter(120, time.Minute, nil, logger),
 		Logger:         logger,
 	}
@@ -642,6 +664,7 @@ func main() {
 		MMRestProxyHandler:         publicroutes.NewMattermostRestProxyHandler(mmProxyDeps),
 		MattermostMintHandler:      publicroutes.NewMattermostMintHandler(mmProxyDeps),
 		MattermostTokenHandler:     publicroutes.NewMattermostTokenHandler(mmProxyDeps),
+		StepUpAuthHandler:          publicroutes.NewStepUpAuthHandler(publicroutes.StepUpAuthDeps{Store: userGWAdapter, VerifyToken: userVerifier, Limiter: middleware.NewRateLimiter(60, time.Minute, nil, logger)}),
 		OpenClawTicketHandler:      publicroutes.NewOpenClawTicketHandler(mmProxyDeps),
 		AdminHandler:               adminHandler,
 		UserGatewaysHandler:        userGatewaysHandler,
@@ -839,9 +862,12 @@ func main() {
 	})
 
 	mmWSProxy := publicroutes.NewMattermostWSProxy(publicroutes.MattermostWSDeps{
-		MMInternalURL: mmURL,
-		ShutdownCtx:   ctx,
-		Logger:        logger,
+		MMInternalURL:           mmURL,
+		ShutdownCtx:             ctx,
+		Store:                   mmProxyAdapter,
+		VerifyToken:             userVerifier,
+		VerifyAuthChallengeUser: publicroutes.NewMattermostWSChallengeUserVerifier(mmURL, mmCredsCache, mmProxyAdapter, nil),
+		Logger:                  logger,
 	})
 	defer mmWSProxy.Close()
 
