@@ -2,8 +2,6 @@ package provisioner
 
 import (
 	"context"
-	"errors"
-	"io/fs"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -17,6 +15,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 )
 
@@ -40,56 +39,40 @@ var liveSourceFiles = map[string]string{
 	"agents/octogee-alice-coach/openclaw-agent.sqlite": "fixture",
 }
 
-// A working agent and its git process create and remove files all the time.
-func keepWorking(t *testing.T, dir string) {
-	t.Helper()
-	stop, done := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(done)
-		for {
-			for i := range 40 {
-				_ = os.WriteFile(filepath.Join(dir, "index-"+strconv.Itoa(i)+".lock"), nil, 0600)
-				_ = os.MkdirAll(filepath.Join(dir, "incoming-"+strconv.Itoa(i), "pack"), 0700)
+func TestOnlyThePreCopyAdmitsAFileThatDisappearsDuringTheCheck(t *testing.T) {
+	for _, tc := range []struct{ mode, listed, removed, code string }{
+		{"pre", "git-metadata/alice/workspace.git", "git-metadata/alice/workspace.git/HEAD", ""},
+		{"pre", "git-metadata/alice", "git-metadata/alice/workspace.git", ""},
+		{"pre", "git-metadata/alice", "git-metadata/alice", "source-inventory-missing"},
+		{"pre", "customers/alice", "customers", "source-inventory-missing"},
+		{"keys", "customer-keys/alice", "customer-keys/alice/key", "source-inventory-missing"},
+		{"final", "git-metadata/alice/workspace.git", "git-metadata/alice/workspace.git/HEAD", "source-inventory-missing"},
+	} {
+		t.Run(tc.mode+" "+tc.removed, func(t *testing.T) {
+			f := newSignedTransfer(t, nil)
+			writeSource(t, f.src, liveSourceFiles)
+			claim, err := f.from.transferClaim(t.Context(), transferScope{"mig", "alice", "pre"}, true)
+			if err != nil {
+				t.Fatal(err)
 			}
-			for i := range 40 {
-				_ = os.Remove(filepath.Join(dir, "index-"+strconv.Itoa(i)+".lock"))
-				_ = os.RemoveAll(filepath.Join(dir, "incoming-"+strconv.Itoa(i)))
+			list := sourcetransferstage.ReadSourceDir
+			t.Cleanup(func() { sourcetransferstage.ReadSourceDir = list })
+			removed := false
+			sourcetransferstage.ReadSourceDir = func(dir string) ([]os.DirEntry, error) {
+				entries, err := list(dir)
+				if dir == filepath.Join(f.src, tc.listed) {
+					removed = true
+					if err := os.RemoveAll(filepath.Join(f.src, tc.removed)); err != nil {
+						t.Error(err)
+					}
+				}
+				return entries, err
 			}
-			select {
-			case <-stop:
-				return
-			default:
+			_, err = f.from.transferPaths(transferScope{"mig", "alice", tc.mode}, claim)
+			if !removed || tc.code == "" && err != nil || tc.code != "" && (err == nil || inventoryRefusal(err) != tc.code) {
+				t.Fatalf("removed %v: %v", removed, err)
 			}
-		}
-	}()
-	t.Cleanup(func() { close(stop); <-done })
-}
-
-func TestPreCopyAdmitsASourceThatIsStillInUse(t *testing.T) {
-	f := newSignedTransfer(t, nil)
-	writeSource(t, f.src, liveSourceFiles)
-	keepWorking(t, filepath.Join(f.src, "git-metadata/alice/workspace.git"))
-	pre := transferRequest{transferScope: transferScope{"mig", "alice", "pre"}}
-	for i := range 200 {
-		if sources, err := f.from.exportSources(t.Context(), pre); err != nil || len(sources) != 3 {
-			t.Fatalf("read %d of a source in use: %d sources, %v", i, len(sources), err)
-		}
-	}
-
-	final := transferScope{"mig", "alice", "final"}
-	claim, err := f.from.transferClaim(t.Context(), pre.transferScope, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for deadline := time.Now().Add(20 * time.Second); ; {
-		if _, err := f.from.transferPaths(final, claim); errors.Is(err, fs.ErrNotExist) {
-			break
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the final copy accepted a source that kept changing")
-		}
+		})
 	}
 }
 
@@ -206,24 +189,28 @@ func TestSourceCheckOutlastsAPlatformRestart(t *testing.T) {
 }
 
 func TestSourceCheckGivesUpOnALongOutage(t *testing.T) {
-	unavailable := func() (int, string, error) { return http.StatusServiceUnavailable, "{}", nil }
-	for _, mode := range []string{"keys", "pre"} {
-		t.Run(mode, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				f := newSignedTransfer(t, platformOutage(time.Hour, unavailable))
-				writeSource(t, f.src, liveSourceFiles)
-				var logged []string
-				f.from.Log = func(line string) { logged = append(logged, line) }
-				start := time.Now()
-				_, err := f.from.exportSources(t.Context(), transferRequest{transferScope: transferScope{"mig", "alice", mode}})
-				if waited := time.Since(start); err == nil || waited != 30*time.Second {
-					t.Fatalf("stopped after %v: %v", waited, err)
-				}
-				if !slices.Equal(logged, []string{"[native-sync] waiting for the platform", "[native-sync] source-authority-unavailable failed"}) {
-					t.Fatalf("logged %q", logged)
-				}
+	for name, failure := range map[string]func() (int, string, error){
+		"unavailable": func() (int, string, error) { return http.StatusServiceUnavailable, "{}", nil },
+		"no answer":   func() (int, string, error) { return 0, "", context.DeadlineExceeded },
+	} {
+		for _, mode := range []string{"keys", "pre"} {
+			t.Run(name+" "+mode, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := newSignedTransfer(t, platformOutage(time.Hour, failure))
+					writeSource(t, f.src, liveSourceFiles)
+					var logged []string
+					f.from.Log = func(line string) { logged = append(logged, line) }
+					start := time.Now()
+					_, err := f.from.exportSources(t.Context(), transferRequest{transferScope: transferScope{"mig", "alice", mode}})
+					if waited := time.Since(start); err == nil || waited != 30*time.Second {
+						t.Fatalf("stopped after %v: %v", waited, err)
+					}
+					if !slices.Equal(logged, []string{"[native-sync] waiting for the platform", "[native-sync] source-authority-unavailable failed"}) {
+						t.Fatalf("logged %q", logged)
+					}
+				})
 			})
-		})
+		}
 	}
 }
 

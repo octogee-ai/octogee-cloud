@@ -491,6 +491,10 @@ type TreeRefusal struct{ Code, reason string }
 
 func (r TreeRefusal) Error() string { return r.reason }
 
+// ReadSourceDir lists a directory for the source checks. Tests replace it to
+// change a source between listing a directory and reading its entries.
+var ReadSourceDir = os.ReadDir
+
 func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, error) {
 	return admitSourceTree(root, slug, sources, false)
 }
@@ -534,7 +538,7 @@ func admitSourceTree(root, slug string, sources []TransferSource, live bool) (in
 			return TreeRefusal{"type", "unsupported source file type"}
 		}
 		if info.IsDir() {
-			children, err := os.ReadDir(file)
+			children, err := ReadSourceDir(file)
 			if err != nil {
 				return err
 			}
