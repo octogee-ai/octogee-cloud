@@ -222,6 +222,7 @@ func TestPostgresGatewayReleaseWaitsForARunningComputer(t *testing.T) {
 	}{
 		{"paused", "paused", "SUSPENDED", placementRow{}, false, true, "computer-not-running"},
 		{"waking", "running", "SUSPENDED", placementRow{}, false, false, "computer-not-running"},
+		{"paused before its computer stopped", "paused", "RUNNING", placementRow{}, false, false, "computer-park-unsettled"},
 		{"resumed before its park settled", "running", "RUNNING", placementRow{"checkpointRequestedAt": 7, "parkRequestedAt": 7}, false, false, "computer-park-unsettled"},
 		{"running", "running", "RUNNING", placementRow{}, true, true, ""},
 	} {

@@ -503,8 +503,10 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 					if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
 						return err
 					}
-					if err := refuseReleaseForStoppedComputer(ctx, tx, root, newDesired); err != nil {
-						return err
+					if root.LiveRelease != nil && newDesired != *root.LiveRelease {
+						if err := refuseReleaseForStoppedComputer(ctx, tx, root, newDesired); err != nil {
+							return err
+						}
 					}
 					var err error
 					sleepState, err = readSleepStateForReleaseChange(ctx, tx, id)
@@ -763,7 +765,7 @@ func checkGatewayReleaseAppend(ctx context.Context, tx *platformstate.Store, id 
 }
 
 func refuseReleaseForStoppedComputer(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, release int) error {
-	if root.GatewayClass != "isolated" || root.LiveRelease == nil || release == *root.LiveRelease {
+	if root.GatewayClass != "isolated" || root.LiveRelease == nil {
 		return nil
 	}
 	rt, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
@@ -773,12 +775,16 @@ func refuseReleaseForStoppedComputer(ctx context.Context, tx *platformstate.Stor
 	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" {
 		return nil
 	}
-	if root.DesiredStatus != "paused" && rt.VM["status"] == "RUNNING" {
-		if !rt.ParkUnsettled() {
+	paused := root.DesiredStatus == "paused"
+	if rt.VM["status"] == "RUNNING" {
+		if !paused && !rt.ParkUnsettled() {
 			return nil
 		}
-		// Only a gateway on its installed release can settle or cancel a park.
-		return sharedRefusal("computer-park-unsettled", "the gateway's computer is still settling a park and cannot install a release; retry in a few seconds, or set desiredRelease back to the installed release if it stays this way")
+		// The controller settles or cancels a park only on the installed release.
+		return sharedRefusal("computer-park-unsettled", "the gateway's computer is still settling a park and cannot take a new release; retry in a few seconds; if it stays this way, set desiredRelease back to the installed release or check the controller's error for this gateway")
+	}
+	if paused && release == *root.LiveRelease {
+		return nil
 	}
 	return sharedRefusal("computer-not-running", "the gateway's computer is not running and cannot install a release; wake it and deploy once it runs, use prewarm-guest-release while it is parked, or set desiredRelease back to the installed release if the wake is stuck")
 }
