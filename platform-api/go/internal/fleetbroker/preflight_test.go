@@ -18,9 +18,10 @@ import (
 
 type recoveryFixture struct {
 	*mockFleetStore
-	release   map[string]*platformstate.GatewayRelease
-	transfer  recoveryObject
-	operation *platformstate.OperationRecord
+	release     map[string]*platformstate.GatewayRelease
+	transfer    recoveryObject
+	scheduleErr error
+	operation   *platformstate.OperationRecord
 }
 
 func (f *recoveryFixture) Transaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
@@ -33,7 +34,7 @@ func (f *recoveryFixture) recoveryRelease(_ context.Context, id string, _ int) (
 	return f.release[id], nil
 }
 func (f *recoveryFixture) recoverySchedule(context.Context, string, string) (recoveryObject, error) {
-	return f.transfer, nil
+	return f.transfer, f.scheduleErr
 }
 func (f *recoveryFixture) GetOperation(_ context.Context, id string) (*platformstate.OperationRecord, error) {
 	if f.operation != nil && id == f.operation.ID {
@@ -216,9 +217,11 @@ func TestSharedConfigPreflights(t *testing.T) {
 			} else if diskless {
 				op.Origin = new(string)
 				*op.Origin = "operator"
+				f.scheduleErr = context.DeadlineExceeded
 				if ok, err := s.authorized(t.Context(), f); err != nil || ok {
 					t.Fatalf("operator diskless preflight allowed=%v err=%v", ok, err)
 				}
+				f.scheduleErr = nil
 				op.Origin = &automatic
 			}
 			rt.Kubernetes["observedAt"] = 1

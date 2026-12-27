@@ -106,17 +106,21 @@ func (s preflightScope) authorized(ctx context.Context, tx recoveryStore) (bool,
 	if input["uid"] != s.uid || input["userSlug"] != s.slug || input["fromGatewayId"] != s.source || input["toGatewayId"] != b.GatewayID {
 		return false, nil
 	}
+	if s.kind == "disklessConfigPreflight" {
+		if str(op.Origin) != "automatic" {
+			return false, nil
+		}
+	} else if !sharedRebuildAuthority(op, "saved") || input["durableRebuild"] != true {
+		return false, nil
+	}
 	transfer, err := tx.recoverySchedule(ctx, s.uid, s.migration)
 	if err != nil {
 		return false, err
 	}
 	if s.kind == "disklessConfigPreflight" {
-		if str(op.Origin) != "automatic" {
-			return false, nil
-		}
 		return s.diskless(ctx, tx, u, assignment, source, from, rt, op, transfer)
 	}
-	if !sharedRebuildAuthority(op, "saved") || input["durableRebuild"] != true || !sameRecoveryValue(input["plannedSharedRestore"], recoveryObject{"targetPodUid": b.PodUID, "targetPodName": b.PodName}) || !sameRecoveryValue(input["targetRelease"], s.pin) {
+	if !sameRecoveryValue(input["plannedSharedRestore"], recoveryObject{"targetPodUid": b.PodUID, "targetPodName": b.PodName}) || !sameRecoveryValue(input["targetRelease"], s.pin) {
 		return false, nil
 	}
 	saved := op.SourceRuntimeRecovery
