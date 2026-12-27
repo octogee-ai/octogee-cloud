@@ -18,27 +18,40 @@ import (
 )
 
 var (
-	comments  = regexp.MustCompile(`(?ms)/\*.*?\*/|(?:^|[^:])//[^\n]*`)
+	comments  = regexp.MustCompile(`(?ms)/\*.*?\*/|(^|[^:])//[^\n]*`)
 	imports   = regexp.MustCompile(`(?m)(?:\bfrom\s*|\b(?:import|require)\s*\(\s*|^[ \t]*import\s+)['"]([^'"\n]+)['"]`)
 	extension = regexp.MustCompile(`\.(?:tsx?|jsx?|mjs|cjs)$`)
 	spec      = regexp.MustCompile(`\.(?:spec|test)\.tsx?$`)
 )
 
-func key(name string) string {
-	return strings.TrimSuffix(extension.ReplaceAllString(name, ""), "/index")
+func sourceFor(ref string, sources map[string]bool) string {
+	if ref == "" {
+		return ""
+	}
+	if sources[ref] {
+		return ref
+	}
+	stem := extension.ReplaceAllString(ref, "")
+	for _, suffix := range []string{".ts", ".tsx", "/index.ts", "/index.tsx"} {
+		if sources[stem+suffix] {
+			return stem + suffix
+		}
+	}
+	return ""
 }
+
 func resolve(from, ref string) string {
 	if i := strings.IndexAny(ref, "?#"); i >= 0 {
 		ref = ref[:i]
 	}
 	switch {
 	case strings.HasPrefix(ref, "."):
-		return key(path.Join(path.Dir(from), ref))
+		return path.Join(path.Dir(from), ref)
 	case ref == "@shared" || strings.HasPrefix(ref, "@shared/"):
-		return key(path.Clean(ref[1:]))
+		return path.Clean(ref[1:])
 	case strings.HasPrefix(ref, "@/"):
 		if root, _, found := strings.Cut("/"+from, "/src/"); found {
-			return key(path.Join(strings.TrimPrefix(root, "/"), "src", ref[2:]))
+			return path.Join(strings.TrimPrefix(root, "/"), "src", ref[2:])
 		}
 	}
 	return ""
@@ -55,7 +68,8 @@ type report struct {
 
 func audit(root string, prefixes []string, changes map[string]int) (report, error) {
 	var r report
-	covered := map[string]bool{}
+	refs := map[string]bool{}
+	known := map[string]bool{}
 	var sources []string
 	err := fs.WalkDir(os.DirFS(root), ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -76,6 +90,7 @@ func audit(root string, prefixes []string, changes map[string]int) (report, erro
 		}
 		if !spec.MatchString(name) {
 			sources = append(sources, name)
+			known[name] = true
 			return nil
 		}
 		r.tests++
@@ -83,17 +98,21 @@ func audit(root string, prefixes []string, changes map[string]int) (report, erro
 		if err != nil {
 			return err
 		}
-		for _, match := range imports.FindAllSubmatch(comments.ReplaceAll(data, nil), -1) {
-			covered[resolve(name, string(match[1]))] = true
+		for _, match := range imports.FindAllSubmatch(comments.ReplaceAll(data, []byte("$1")), -1) {
+			refs[resolve(name, string(match[1]))] = true
 		}
 		return nil
 	})
 	if err != nil {
 		return r, err
 	}
+	covered := map[string]bool{}
+	for ref := range refs {
+		covered[sourceFor(ref, known)] = true
+	}
 	r.sources = len(sources)
 	for _, name := range sources {
-		if covered[key(name)] {
+		if covered[name] {
 			continue
 		}
 		if changes[name] == 0 {
@@ -115,9 +134,19 @@ func run(args []string) error {
 	since := flags.String("since", "120d", "Git date or duration in days")
 	top := flags.Int("top", 25, "maximum changed files to show")
 	var paths, options []string
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "--") {
+	for len(args) > 0 {
+		arg := args[0]
+		args = args[1:]
+		if arg == "--" {
+			paths = append(paths, args...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
 			options = append(options, arg)
+			if !strings.Contains(arg, "=") && len(args) > 0 {
+				options = append(options, args[0])
+				args = args[1:]
+			}
 		} else {
 			paths = append(paths, arg)
 		}

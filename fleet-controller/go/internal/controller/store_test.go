@@ -182,6 +182,10 @@ func TestPostgresGatewayStore(t *testing.T) {
 		if len(parents) != 1 || parents[0] != legacy {
 			t.Fatalf("legacy refresh changed membership: %v", parents)
 		}
+		var defaultRole bool
+		if err := nested.QueryRow(ctx, "SELECT COALESCE($2 = ANY(rolconfig),false) FROM pg_roles WHERE rolname=$1", s.login(), "role="+legacy).Scan(&defaultRole); err != nil || !defaultRole {
+			t.Fatalf("legacy login must default to %s: %v", legacy, err)
+		}
 		if _, err := nested.Exec(ctx, "GRANT "+qOwner+" TO "+qLogin); err != nil {
 			t.Fatal(err)
 		}
@@ -189,7 +193,7 @@ func TestPostgresGatewayStore(t *testing.T) {
 			t.Fatal("refreshed a login owned by both slot and pool")
 		}
 	})
-	t.Run("isolated refresh fences only its gateway and user", func(t *testing.T) {
+	t.Run("isolated refresh fences its gateway and user without the legacy fleet lock", func(t *testing.T) {
 		isolated := gatewayStore{id: s.id + "-isolated", scope: s.scope, owner: "builder:" + s.id, uid: s.id}
 		if err := isolated.issue(ctx, tx, "isolated", check); err != nil {
 			t.Fatal(err)
@@ -199,6 +203,11 @@ func TestPostgresGatewayStore(t *testing.T) {
 			t.Fatal("peer connection failed")
 		}
 		defer peer.Close(ctx)
+		// The legacy fleet lock is distinct from the catalog lock for database grants.
+		var available bool
+		if err := peer.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended('octogee-agent-store-credentials', 0))").Scan(&available); err != nil || !available {
+			t.Fatalf("legacy fleet lock unavailable: %v", err)
+		}
 		for subject, available := range map[string]bool{
 			"gateway:" + isolated.id: false, "user:" + isolated.uid: false,
 			"gateway:" + isolated.id + "-other": true, "user:" + isolated.uid + "-other": true,

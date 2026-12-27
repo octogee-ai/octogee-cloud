@@ -26,8 +26,8 @@ function files(...args) {
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const base = process.argv[2];
   if (!base) throw new Error("Expected a base commit for the backend TypeScript check");
-  const oldFiles = files("ls-tree", "-rz", "--name-only", base);
-  const added = violations(files("ls-files", "-z"), oldFiles);
+  const oldFiles = files("ls-tree", "--full-tree", "-rz", "--name-only", base);
+  const added = violations(files("ls-files", "-z", "--full-name", "--", ":/"), oldFiles);
   if (added.length) {
     console.error("Use Go for backend code and tests. New TypeScript paths:");
     for (const path of added) console.error(JSON.stringify(path));

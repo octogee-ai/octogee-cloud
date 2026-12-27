@@ -1,3 +1,8 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { violations } from "./check-backend-typescript.mjs";
@@ -29,4 +34,19 @@ test("rejects new services, tests, tools, and renamed or reintroduced backend fi
 test("the migrated service stays Go-only even against a pre-migration base", () => {
   const old = ["provisioning-service/conformance/__tests__/api.conformance.ts"];
   assert.deepEqual(violations(old, old), old);
+});
+
+test("a check from a nested directory includes its siblings", t => {
+  const root = mkdtempSync(join(tmpdir(), "backend-guard-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("/usr/bin/git", args, { cwd: root, encoding: "utf8" });
+  git("init", "-q");
+  const base = git("write-tree").trim();
+  mkdirSync(join(root, "nested"));
+  writeFileSync(join(root, "outside.ts"), "");
+  git("add", "outside.ts");
+  const script = fileURLToPath(new URL("./check-backend-typescript.mjs", import.meta.url));
+  const run = spawnSync(process.execPath, [script, base], { cwd: join(root, "nested"), encoding: "utf8" });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /"outside[.]ts"/);
 });

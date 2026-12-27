@@ -78,12 +78,75 @@ func check(t *testing.T, err error) {
 }
 
 func start(t *testing.T, count int, extra ...string) []*service {
+	return startReplicas(t, count, func(int) []string { return extra })
+}
+
+func transportEnv(dsn string) ([]string, error) {
+	u, err := url.Parse(dsn)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+		return nil, fmt.Errorf("expected a PostgreSQL URL")
+	}
+	q := u.Query()
+	mode := q.Get("sslmode")
+	if mode == "" {
+		mode = os.Getenv("PGSSLMODE")
+	}
+	if mode == "" && strings.HasPrefix(q.Get("host"), "/") {
+		mode = "disable"
+	}
+	switch mode {
+	case "verify-full", "verify-ca", "require", "disable":
+	default:
+		return nil, fmt.Errorf("set an explicit supported sslmode for the disposable database")
+	}
+	root := q.Get("sslrootcert")
+	if root == "" {
+		root = os.Getenv("PGSSLROOTCERT")
+	}
+	if q.Has("sslcert") || q.Has("sslkey") || os.Getenv("PGSSLCERT") != "" || os.Getenv("PGSSLKEY") != "" {
+		return nil, fmt.Errorf("replica client certificates are unsupported")
+	}
+	var env []string
+	if root != "" && mode != "disable" {
+		if mode == "require" {
+			mode = "verify-ca"
+		}
+		if root != "system" {
+			cert, err := os.ReadFile(root)
+			if err != nil {
+				return nil, err
+			}
+			env = append(env, "PROVISIONING_DB_CA_CERT="+string(cert))
+		}
+	}
+	return append(env, "PROVISIONING_DB_SSLMODE="+mode), nil
+}
+
+func TestReplicaTransport(t *testing.T) {
+	for _, k := range []string{"PGSSLROOTCERT", "PGSSLMODE", "PGSSLCERT", "PGSSLKEY"} {
+		t.Setenv(k, "")
+	}
+	const base = "postgresql://test@localhost/conformance?"
+	for query, want := range map[string]string{"host=/tmp/socket": "disable", "sslmode=require": "require", "sslmode=verify-full": "verify-full", "sslmode=disable": "disable"} {
+		got, err := transportEnv(base + query)
+		if err != nil || !slices.Contains(got, "PROVISIONING_DB_SSLMODE="+want) {
+			t.Error(query, got, err)
+		}
+	}
+	if _, err := transportEnv(base + "sslmode=prefer"); err == nil {
+		t.Fatal("replicas cannot negotiate prefer")
+	}
+}
+
+func startReplicas(t *testing.T, count int, extra func(int) []string) []*service {
 	t.Helper()
 	dsn := os.Getenv("PROVISIONING_CONFORMANCE_DSN")
 	if dsn == "" {
 		t.Skip("PROVISIONING_CONFORMANCE_DSN is unset")
 	}
 	ctx := t.Context()
+	transport, err := transportEnv(dsn)
+	check(t, err)
 	db, err := pgx.Connect(ctx, dsn)
 	check(t, err)
 	t.Cleanup(func() { db.Close(context.Background()) })
@@ -114,13 +177,14 @@ func start(t *testing.T, count int, extra ...string) []*service {
 		"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"),
 		"PROVISIONING_DB_HOST=" + cfg.Host, "PROVISIONING_DB_PORT=" + strconv.Itoa(int(cfg.Port)),
 		"PROVISIONING_DB_NAME=" + cfg.Database, "PROVISIONING_DB_USER=" + cfg.User,
-		"PROVISIONING_DB_PASSWORD=" + password, "PROVISIONING_DB_SSLMODE=disable",
+		"PROVISIONING_DB_PASSWORD=" + password,
 		"PROVISIONING_DATABASE_SCHEMA=" + schema, "PROVISIONING_CALLER_NAMESPACE=conformance",
 		"PROVISIONING_FLEET_CONTROLLER_SERVICE_ACCOUNT=glm-controller", "PROVISIONING_PLATFORM_API_SERVICE_ACCOUNT=octogee-api",
 		"PROVISIONING_CREDENTIAL_KEY=" + base64.StdEncoding.EncodeToString(key),
 		"PROVISIONING_TOKEN_REVIEW_URL=" + server.URL + "/apis/authentication.k8s.io/v1/tokenreviews",
 		"PROVISIONING_TOKEN_REVIEW_TOKEN_FILE=" + token, "PROVISIONING_HOST_ADAPTERS=fake", "PROVISIONING_ALLOW_FAKE_HOST_ADAPTERS=for-tests-only",
 	}
+	env = append(env, transport...)
 	var replicas []*service
 	for i := range count {
 		socket, err := net.Listen("tcp", "127.0.0.1:0")
@@ -133,7 +197,7 @@ func start(t *testing.T, count int, extra ...string) []*service {
 		}
 		cmd := exec.Command("sh", "-c", "exec "+command)
 		cmd.Dir = "../.."
-		cmd.Env = append(append(slices.Clone(env), extra...), fmt.Sprintf("PROVISIONING_PORT=%d", addr.Port), fmt.Sprintf("HOSTNAME=replica-%d", i))
+		cmd.Env = append(append(slices.Clone(env), extra(i)...), fmt.Sprintf("PROVISIONING_PORT=%d", addr.Port), fmt.Sprintf("HOSTNAME=replica-%d", i))
 		var output bytes.Buffer
 		cmd.Stdout = &output
 		cmd.Stderr = &output

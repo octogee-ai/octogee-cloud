@@ -189,7 +189,13 @@ func (s *service) gauge(t *testing.T, name string) float64 {
 
 func TestLeaseRecoveryAfterReplicaLoss(t *testing.T) {
 	const total = 60
-	replicas := start(t, 2, "PROVISIONING_FAKE_HOST_DELAY_MS=100")
+	// The victim's fake operation must outlive the observation and kill window.
+	replicas := startReplicas(t, 2, func(i int) []string {
+		if i == 1 {
+			return []string{"PROVISIONING_FAKE_HOST_DELAY_MS=600000"}
+		}
+		return []string{"PROVISIONING_FAKE_HOST_DELAY_MS=100"}
+	})
 	check(t, writeUsers(t.Context(), replicas, total))
 	deadline := time.Now().Add(5 * time.Second)
 	for replicas[1].gauge(t, "provisioning_leases_held") <= 0 {
