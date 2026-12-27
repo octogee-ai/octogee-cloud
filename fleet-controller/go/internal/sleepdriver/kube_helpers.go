@@ -226,17 +226,17 @@ func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespac
 		var readyPod *GatewayPodInfo
 		var readyPodObj kube.K8sObject
 		var activePod *GatewayPodInfo
-		var activePodObj kube.K8sObject
+		var activePodObjs []kube.K8sObject
 		for _, item := range list.Items {
 			if isPodRunningOrPending(item) {
 				status.ActivePods++
+				activePodObjs = append(activePodObjs, item)
 				if status.ActivePods == 1 {
 					info := extractPodInfo(item)
 					if info.PodIP != "" {
 						info.Origin = edgeOriginForPodIP(info.PodIP, edgePort)
 					}
 					activePod = &info
-					activePodObj = item
 				} else {
 					activePod = nil
 				}
@@ -263,18 +263,23 @@ func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespac
 				status.ReadyPod = readyPod
 			}
 		}
-		if !status.AmbiguousRollout && status.ActivePods == 1 && activePod != nil {
-			if readyPod == nil || readyPod.Name != activePod.Name || readyPod.UID != activePod.UID {
-				owned, ownErr := verifyPodOwnedByDeployment(ctx, client, ns, gatewayID, activePodObj, status)
+		if !status.AmbiguousRollout && len(activePodObjs) > 0 {
+			for _, obj := range activePodObjs {
+				if readyPod != nil && obj.Metadata.Name == readyPod.Name && obj.Metadata.UID == readyPod.UID {
+					continue
+				}
+				owned, ownErr := verifyPodOwnedByDeployment(ctx, client, ns, gatewayID, obj, status)
 				if ownErr != nil {
 					return GatewayWorkloadStatus{}, ownErr
 				}
 				if !owned {
 					status.AmbiguousRollout = true
-				} else {
-					status.ActivePod = activePod
+					status.ReadyPod = nil
+					status.ActivePod = nil
+					break
 				}
-			} else {
+			}
+			if !status.AmbiguousRollout && status.ActivePods == 1 {
 				status.ActivePod = activePod
 			}
 		}
@@ -388,9 +393,7 @@ func verifyPodOwnedByDeployment(ctx context.Context, client KubeRESTClient, name
 	if !found {
 		return false, nil
 	}
-	refUID := strings.TrimSpace(rsRef.UID)
-	rsUID := strings.TrimSpace(rs.Metadata.UID)
-	if refUID == "" || rsUID == "" || rsUID != refUID {
+	if rsRef.UID == "" || rs.Metadata.UID == "" || rs.Metadata.UID != rsRef.UID {
 		return false, nil
 	}
 	for _, ref := range rs.Metadata.OwnerReferences {
@@ -403,7 +406,7 @@ func verifyPodOwnedByDeployment(ctx context.Context, client KubeRESTClient, name
 		if ref.Name != "" && ref.Name != expectedDepName {
 			return false, nil
 		}
-		if strings.TrimSpace(ref.UID) != status.DeploymentUID {
+		if ref.UID == "" || ref.UID != status.DeploymentUID {
 			return false, nil
 		}
 		return true, nil
