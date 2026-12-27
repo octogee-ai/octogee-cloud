@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1662,12 +1663,11 @@ func TestPrepareScratchVolumesSerializesConcurrentMigrations(t *testing.T) {
 		return nil, false, nil
 	}
 
-	var lockAttempts atomic.Int32
 	bAtLock := make(chan struct{})
 	var closeBAtLock sync.Once
 	cache := &ScratchPermissionCache{
-		onBeforeLock: func() {
-			if lockAttempts.Add(1) == 2 {
+		onLockWait: func(vmID string) {
+			if vmID == "4242" {
 				closeBAtLock.Do(func() { close(bAtLock) })
 			}
 		},
@@ -2760,7 +2760,7 @@ func TestPrepareScratchVolumesLegacyRootOnlyAndMountedMigrationBinary(t *testing
 		t.Fatalf("expected 1 helper config, got %d", len(helperConfigs))
 	}
 	legacyEntry := helperConfigs[0]["Entrypoint"].([]string)
-	if len(legacyEntry) < 5 || legacyEntry[0] != "sh" || legacyEntry[1] != "-ec" || legacyEntry[4] != "/scratch-0" {
+	if len(legacyEntry) < 5 || legacyEntry[0] != "sh" || legacyEntry[1] != "-euc" || legacyEntry[4] != "/scratch-0" {
 		t.Fatalf("expected legacy sh root-only entrypoint, got %v", legacyEntry)
 	}
 	for _, arg := range legacyEntry {
@@ -2787,7 +2787,7 @@ func TestPrepareScratchVolumesLegacyRootOnlyAndMountedMigrationBinary(t *testing
 		t.Fatal(err)
 	}
 	localScript := strings.ReplaceAll(legacyEntry[2], "1000:1000", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()))
-	cmd := exec.Command("sh", "-ec", localScript, legacyEntry[3], rootDir)
+	cmd := exec.Command(legacyEntry[0], legacyEntry[1], localScript, legacyEntry[3], rootDir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("legacy root-only shell command failed: %v (%s)", err, string(out))
 	}
@@ -2800,6 +2800,24 @@ func TestPrepareScratchVolumesLegacyRootOnlyAndMountedMigrationBinary(t *testing
 		t.Fatalf("lstat nestedFile: %v", err)
 	} else if info.Mode().Perm() != 0o600 {
 		t.Fatalf("nestedFile perm mutated by legacy root-only helper = %04o, want 0600", info.Mode().Perm())
+	}
+
+	// Multi-volume failure propagation: when chown fails on the first target and the last
+	// target is valid, the legacy shell loop must exit nonzero immediately (must NOT swallow
+	// chown failure on the left of && under POSIX errexit).
+	missingFirstDir := filepath.Join(t.TempDir(), "missing-vol-1")
+	validSecondDir := t.TempDir()
+	if err := os.Chmod(validSecondDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	failCmd := exec.Command(legacyEntry[0], legacyEntry[1], localScript, legacyEntry[3], missingFirstDir, validSecondDir)
+	if out, err := failCmd.CombinedOutput(); err == nil {
+		t.Fatalf("expected legacy shell script to exit nonzero when first volume chown fails (output=%q)", string(out))
+	}
+	if info, err := os.Lstat(validSecondDir); err != nil {
+		t.Fatalf("lstat validSecondDir: %v", err)
+	} else if info.Mode().Perm() != 0o700 {
+		t.Fatalf("validSecondDir perm = %04o after first volume failed, want untouched 0700", info.Mode().Perm())
 	}
 
 	// (b) Custom VolumeOwners bind-mounts the host migration executable read-only at
@@ -2840,8 +2858,14 @@ func TestPrepareScratchVolumesLegacyRootOnlyAndMountedMigrationBinary(t *testing
 
 	// Reject invalid MigrationBinaryHostPath values before contacting Docker.
 	for _, badPath := range []string{"relative/agent", "/opt/bin:evil/agent"} {
+		badDocker := newFakeDocker()
+		dockerCalls := 0
+		badDocker.override = func(_ context.Context, _, _ string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+			dockerCalls++
+			return nil, false, nil
+		}
 		err := PrepareScratchVolumes(context.Background(), PrepareScratchInput{
-			Engine:                  d,
+			Engine:                  badDocker,
 			Image:                   "legacy-gateway:old",
 			VMID:                    "4242",
 			StateRoot:               "/srv/octogee",
@@ -2850,6 +2874,9 @@ func TestPrepareScratchVolumesLegacyRootOnlyAndMountedMigrationBinary(t *testing
 		})
 		if err == nil {
 			t.Fatalf("expected invalid MigrationBinaryHostPath %q to fail", badPath)
+		}
+		if dockerCalls != 0 {
+			t.Fatalf("expected 0 Docker requests for invalid MigrationBinaryHostPath %q, got %d", badPath, dockerCalls)
 		}
 	}
 }
@@ -2895,13 +2922,12 @@ func TestPrepareScratchVolumesLockRespectsContextAndPerVMIsolation(t *testing.T)
 		return nil, false, nil
 	}
 
-	var lockAttempts atomic.Int32
-	waiterAtLock := make(chan struct{})
-	var closeWaiterAtLock sync.Once
+	waiterBlocked := make(chan struct{})
+	var closeWaiterBlocked sync.Once
 	cache := &ScratchPermissionCache{
-		onBeforeLock: func() {
-			if lockAttempts.Add(1) == 2 {
-				closeWaiterAtLock.Do(func() { close(waiterAtLock) })
+		onLockWait: func(vmID string) {
+			if vmID == "vm-a" {
+				closeWaiterBlocked.Do(func() { close(waiterBlocked) })
 			}
 		},
 	}
@@ -2927,7 +2953,8 @@ func TestPrepareScratchVolumesLockRespectsContextAndPerVMIsolation(t *testing.T)
 		t.Fatal("timed out waiting for vm-a to enter helper wait")
 	}
 
-	// (a) A waiter for the SAME VM must abort promptly when its context is canceled while vm-a holds the lock.
+	// (a) A waiter for the SAME VM must abort promptly when its context is canceled
+	// AFTER registering as blocked on vm-a's held lock.
 	cancelCtx, cancelWaiter := context.WithCancel(context.Background())
 	defer cancelWaiter()
 	errChWaiter := make(chan error, 1)
@@ -2944,11 +2971,14 @@ func TestPrepareScratchVolumesLockRespectsContextAndPerVMIsolation(t *testing.T)
 	}()
 
 	select {
-	case <-waiterAtLock:
+	case <-waiterBlocked:
 	case err := <-errChWaiter:
-		t.Fatalf("same-VM waiter exited before reaching lock: %v", err)
+		t.Fatalf("same-VM waiter exited before registering as blocked: %v", err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for same-VM waiter to reach lock")
+		t.Fatal("timed out waiting for same-VM waiter to register as blocked")
+	}
+	if got := cache.waiterCount("vm-a"); got != 1 {
+		t.Fatalf("expected 1 blocked waiter registered on vm-a before cancel, got %d", got)
 	}
 
 	cancelWaiter()
@@ -2959,6 +2989,9 @@ func TestPrepareScratchVolumesLockRespectsContextAndPerVMIsolation(t *testing.T)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("canceled waiter remained blocked while vm-a held the lock")
+	}
+	if got := cache.waiterCount("vm-a"); got != 0 {
+		t.Fatalf("expected 0 blocked waiters on vm-a after cancel, got %d", got)
 	}
 
 	// (b) A migration for a DIFFERENT VM (vm-b) must NOT be blocked by vm-a holding its lock.
@@ -3163,4 +3196,292 @@ func TestMigrateScratchDirDetectsFileCreatedDuringVerification(t *testing.T) {
 			t.Fatalf("expected %d verification passes before failing closed, got %d", maxScratchMigrationPasses, seq)
 		}
 	})
+}
+
+func TestMigrateScratchDirRejectsTrailingSlashAndNonCanonicalRoot(t *testing.T) {
+	uid, gid := os.Getuid(), os.Getgid()
+	targetDir := t.TempDir()
+	if err := os.Chmod(targetDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := filepath.Join(targetDir, "secret.txt")
+	if err := os.WriteFile(targetFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(targetFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	linkParent := t.TempDir()
+	linkPath := filepath.Join(linkParent, "link")
+	if err := os.Symlink(targetDir, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	badRoots := []string{
+		linkPath + "/",
+		linkPath + "/.",
+		targetDir + "/",
+		targetDir + "/.",
+		targetDir + "/sub/..",
+		"/" + targetDir,
+		"/",
+		"",
+		"relative/path",
+	}
+	for _, bad := range badRoots {
+		if err := MigrateScratchDir(bad, uid, gid, 0o770); err == nil {
+			t.Fatalf("expected MigrateScratchDir(%q) to fail", bad)
+		}
+		if bad != "" {
+			spec := fmt.Sprintf("%s:%d:%d:0770", bad, uid, gid)
+			if err := RunScratchMigrationCLI([]string{spec}); err == nil {
+				t.Fatalf("expected RunScratchMigrationCLI(%q) to fail", spec)
+			}
+		}
+	}
+
+	// Verify symlink target directory and its nested file were never mutated.
+	if info, err := os.Lstat(targetDir); err != nil {
+		t.Fatalf("lstat targetDir: %v", err)
+	} else if info.Mode().Perm() != 0o700 {
+		t.Fatalf("targetDir perm mutated via trailing-slash symlink = %04o, want 0700", info.Mode().Perm())
+	}
+	if info, err := os.Lstat(targetFile); err != nil {
+		t.Fatalf("lstat targetFile: %v", err)
+	} else if info.Mode().Perm() != 0o600 {
+		t.Fatalf("targetFile perm mutated via trailing-slash symlink = %04o, want 0600", info.Mode().Perm())
+	}
+}
+
+func TestMigrateScratchDirDetectsNestedFileCreatedInEarlierSubdirDuringVerification(t *testing.T) {
+	uid, gid := os.Getuid(), os.Getgid()
+
+	t.Run("detects and migrates nested file created in already-verified subdir while walking sibling subdir", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, sub := range []string{"subA", "subB"} {
+			subPath := filepath.Join(dir, sub)
+			if err := os.Mkdir(subPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(subPath, "seed.txt"), []byte("seed"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var firstVerifiedSub string
+		var latePath string
+		created := false
+		err := migrateScratchDirWithHooks(dir, uid, gid, 0o770, scratchMigrateHooks{
+			afterVerifyEntry: func(relPath string) {
+				if relPath == "subA" || relPath == "subB" {
+					if firstVerifiedSub == "" {
+						firstVerifiedSub = relPath
+					}
+					return
+				}
+				// Once firstVerifiedSub has already finished verification, create a new
+				// private file inside firstVerifiedSub while the sibling subdir is being verified.
+				if firstVerifiedSub != "" && !created && !strings.HasPrefix(relPath, firstVerifiedSub+"/") {
+					created = true
+					latePath = filepath.Join(dir, firstVerifiedSub, "late-nested.txt")
+					if err := os.WriteFile(latePath, []byte("late"), 0o600); err != nil {
+						t.Errorf("write late-nested.txt: %v", err)
+					}
+					_ = os.Chmod(latePath, 0o600)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("migrateScratchDirWithHooks: %v", err)
+		}
+		if !created || latePath == "" {
+			t.Fatalf("expected hook to create late-nested.txt inside %q during sibling verification", firstVerifiedSub)
+		}
+		info, err := os.Lstat(latePath)
+		if err != nil {
+			t.Fatalf("lstat %s: %v", latePath, err)
+		}
+		if info.Mode().Perm() != 0o660 {
+			t.Fatalf("%s perm = %04o, want 0660", latePath, info.Mode().Perm())
+		}
+	})
+
+	t.Run("fails closed when nested files keep appearing in earlier subdir during sibling verification", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, sub := range []string{"subA", "subB"} {
+			subPath := filepath.Join(dir, sub)
+			if err := os.Mkdir(subPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(subPath, "seed.txt"), []byte("seed"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var firstVerifiedSub string
+		seq := 0
+		createdThisPass := 0
+		err := migrateScratchDirWithHooks(dir, uid, gid, 0o770, scratchMigrateHooks{
+			afterVerifyEntry: func(relPath string) {
+				if relPath == "subA" || relPath == "subB" {
+					if firstVerifiedSub == "" {
+						firstVerifiedSub = relPath
+					}
+					if relPath != firstVerifiedSub {
+						createdThisPass = 0
+					}
+					return
+				}
+				if firstVerifiedSub != "" && createdThisPass == 0 && !strings.HasPrefix(relPath, firstVerifiedSub+"/") {
+					createdThisPass++
+					seq++
+					p := filepath.Join(dir, firstVerifiedSub, fmt.Sprintf("late-nested-%d.txt", seq))
+					_ = os.WriteFile(p, []byte("late"), 0o600)
+					_ = os.Chmod(p, 0o600)
+				}
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "changed concurrently during migration") {
+			t.Fatalf("expected fail-closed concurrent migration error, got %v", err)
+		}
+		if seq != maxScratchMigrationPasses {
+			t.Fatalf("expected %d verification passes before failing closed, got %d", maxScratchMigrationPasses, seq)
+		}
+	})
+}
+
+func maxOpenFileDescriptor() int {
+	maxFD := 32
+	for _, fdDir := range []string{"/dev/fd", "/proc/self/fd"} {
+		entries, err := os.ReadDir(fdDir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if n, err := strconv.Atoi(e.Name()); err == nil && n > maxFD {
+				maxFD = n
+			}
+		}
+		return maxFD
+	}
+	return maxFD
+}
+
+func TestMigrateScratchDirHardLinksAcrossManySubdirsUnderTightFDBudget(t *testing.T) {
+	uid, gid := os.Getuid(), os.Getgid()
+
+	t.Run("migrates internal hard links across many distinct subdirs with bounded open FDs", func(t *testing.T) {
+		const numSubdirs = 160
+		dir := t.TempDir()
+		var linkPaths []string
+		var firstLink string
+		for i := 0; i < numSubdirs; i++ {
+			sub := filepath.Join(dir, fmt.Sprintf("sub-%03d", i))
+			if err := os.Mkdir(sub, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			p := filepath.Join(sub, "shared.bin")
+			if i == 0 {
+				if err := os.WriteFile(p, []byte("many-links"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(p, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				firstLink = p
+			} else {
+				if err := os.Link(firstLink, p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			linkPaths = append(linkPaths, p)
+		}
+
+		// Lower RLIMIT_NOFILE soft limit well below numSubdirs (and far below 2*numSubdirs)
+		// so holding simultaneous open parent handles across all subdirs would hit EMFILE.
+		var origLim syscall.Rlimit
+		if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &origLim); err == nil {
+			tightCur := uint64(maxOpenFileDescriptor() + 48)
+			if tightCur < uint64(numSubdirs) && tightCur < origLim.Cur {
+				tightLim := syscall.Rlimit{Cur: tightCur, Max: origLim.Max}
+				if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &tightLim); err == nil {
+					defer func() {
+						_ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &origLim)
+					}()
+				}
+			}
+		}
+
+		if err := MigrateScratchDir(dir, uid, gid, 0o770); err != nil {
+			t.Fatalf("MigrateScratchDir across %d hard-linked subdirs under tight FD limit failed: %v", numSubdirs, err)
+		}
+		for _, p := range linkPaths {
+			info, err := os.Lstat(p)
+			if err != nil {
+				t.Fatalf("lstat %s: %v", p, err)
+			}
+			if info.Mode().Perm() != 0o660 {
+				t.Fatalf("%s perm = %04o, want 0660", p, info.Mode().Perm())
+			}
+		}
+	})
+
+	if os.Geteuid() != 0 {
+		t.Run("propagates parent open resource/permission errors instead of misreporting external hard link", func(t *testing.T) {
+			dir := t.TempDir()
+			sub1 := filepath.Join(dir, "sub1")
+			sub2 := filepath.Join(dir, "sub2")
+			if err := os.Mkdir(sub1, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(sub2, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			link1 := filepath.Join(sub1, "f.txt")
+			link2 := filepath.Join(sub2, "f.txt")
+			if err := os.WriteFile(link1, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(link1, link2); err != nil {
+				t.Fatal(err)
+			}
+
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			f, err := os.OpenFile(link1, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			var st syscall.Stat_t
+			if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+				t.Fatal(err)
+			}
+			links, err := countScratchTreeLinks(root, uint64(st.Dev))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Make sub2 unreadable before verifyInTreeHardLinks so opening sub2 fails with EACCES.
+			if err := os.Chmod(sub2, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(sub2, 0o700) })
+
+			err = verifyInTreeHardLinks(root, int(f.Fd()), "sub1/f.txt", &st, links)
+			if err == nil {
+				t.Fatal("expected verifyInTreeHardLinks to fail when sibling parent directory returns EACCES")
+			}
+			if !errors.Is(err, syscall.EACCES) {
+				t.Fatalf("expected EACCES to be propagated, got %v", err)
+			}
+			if strings.Contains(err.Error(), "links outside scratch root") {
+				t.Fatalf("unexpected misleading external hard-link error on EACCES: %v", err)
+			}
+		})
+	}
 }
