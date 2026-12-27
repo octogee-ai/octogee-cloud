@@ -10,6 +10,7 @@ host-bind-mounted /run/octogee directory.
 import base64
 import fcntl
 import json
+import math
 import os
 import pwd
 import re
@@ -168,7 +169,36 @@ def read_stepup_token(stdin_stream=None, token_file=None, allow_stdin=True):
     return "" if token is None else token
 
 
-def verify_stepup_token(token, identity, now_fn=time.time, allow_insecure_http=False, urlopen_fn=urllib.request.urlopen):
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Refusing HTTP redirect ({code})",
+            headers,
+            fp,
+        )
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Refusing HTTP redirect ({code})",
+            headers,
+            fp,
+        )
+
+    http_error_301 = http_error_302
+    http_error_303 = http_error_302
+    http_error_307 = http_error_302
+    http_error_308 = http_error_302
+
+
+def _no_redirect_urlopen(req, timeout=5):
+    return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout)
+
+
+def verify_stepup_token(token, identity, now_fn=time.time, allow_insecure_http=False, urlopen_fn=_no_redirect_urlopen):
     if not token or len(token) > MAX_TOKEN_BYTES or any(c.isspace() for c in token):
         return False
     api_url = validate_api_url(identity.get("apiUrl", ""), allow_insecure_http=allow_insecure_http)
@@ -202,10 +232,14 @@ def verify_stepup_token(token, identity, now_fn=time.time, allow_insecure_http=F
     if body.get("uid") != expected_uid:
         return False
     auth_time = body.get("authTime")
-    if not isinstance(auth_time, (int, float)) or isinstance(auth_time, bool):
+    if not isinstance(auth_time, (int, float)) or isinstance(auth_time, bool) or not math.isfinite(auth_time):
         return False
-    now_sec = int(now_fn())
-    age = now_sec - int(auth_time)
+    try:
+        auth_sec = int(auth_time)
+        now_sec = int(now_fn())
+    except (OverflowError, ValueError):
+        return False
+    age = now_sec - auth_sec
     return -30 <= age < MAX_AUTH_AGE_SECONDS
 
 
@@ -317,7 +351,7 @@ def stage_stepup_token(
             builder_uid_file=builder_uid_file,
             identity_file=identity_file,
         )
-        if expected_owner_uid and incoming_sub != expected_owner_uid:
+        if not expected_owner_uid or incoming_sub != expected_owner_uid:
             return 1
 
         staging_name = base + ".staging"
@@ -417,7 +451,7 @@ def evaluate_stepup(
     allow_stdin=True,
     now_fn=time.time,
     allow_insecure_http=False,
-    urlopen_fn=urllib.request.urlopen,
+    urlopen_fn=_no_redirect_urlopen,
 ):
     if is_passwordless_enabled(mode_file=mode_file):
         return True
@@ -445,7 +479,7 @@ def handle_verify_connection(
     token_file=None,
     now_fn=time.time,
     allow_insecure_http=False,
-    urlopen_fn=urllib.request.urlopen,
+    urlopen_fn=_no_redirect_urlopen,
     allowed_uids=None,
     peer_uid_fn=None,
 ):
@@ -454,7 +488,7 @@ def handle_verify_connection(
             conn.settimeout(2.0)
         effective_uids = _allowed_verify_uids() if allowed_uids is None else set(allowed_uids)
         peer_uid = _get_peer_uid(conn) if peer_uid_fn is None else peer_uid_fn(conn)
-        if peer_uid is not None and peer_uid not in effective_uids:
+        if peer_uid is None or peer_uid not in effective_uids:
             allowed = False
         else:
             allowed = evaluate_stepup(
@@ -497,7 +531,7 @@ def serve_verify_socket(
     token_file=None,
     now_fn=time.time,
     allow_insecure_http=False,
-    urlopen_fn=urllib.request.urlopen,
+    urlopen_fn=_no_redirect_urlopen,
     allowed_uids=None,
     peer_uid_fn=None,
     max_requests=None,
@@ -610,7 +644,7 @@ def main(
     stdin_stream=None,
     now_fn=time.time,
     allow_insecure_http=False,
-    urlopen_fn=urllib.request.urlopen,
+    urlopen_fn=_no_redirect_urlopen,
     socket_path=None,
     connect_fn=None,
     builder_uid_file=None,
