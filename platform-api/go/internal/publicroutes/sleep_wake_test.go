@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"net/http"
@@ -68,7 +69,10 @@ type sleepWakeProxyFakeStore struct {
 	channelsByMMID map[string]*platformstate.WorkspaceChannel
 	sleepStates    map[string]*platformstate.GatewaySleepState
 	recorded       []string
+	scheduledAt    int64
+	lastAttempt    int64
 	recordErr      error
+	receiptErr     error
 	durableOffset  int64
 	events         map[[32]byte]int64
 	started        chan int64
@@ -83,24 +87,42 @@ func (s *sleepWakeProxyFakeStore) RecordMattermostWake(_ context.Context, gatewa
 		<-s.release
 	}
 	s.recorded = append(s.recorded, gatewayID)
-	return observedAt.UnixMilli() + s.durableOffset, s.recordErr
+	at := observedAt.UnixMilli() + s.durableOffset
+	s.lastAttempt = at
+	state := s.sleepStates[gatewayID]
+	if s.recordErr == nil && state != nil && state.SleepState != platformstate.SleepStateAwake && (state.ReplayFromMs == nil || *state.ReplayFromMs <= at) && (s.scheduledAt == 0 || s.scheduledAt > at) {
+		s.scheduledAt = at
+	}
+	return at, s.recordErr
 }
 
 func (s *sleepWakeProxyFakeStore) RecordMattermostWebhook(ctx context.Context, gatewayID string, observedAt time.Time, key [32]byte) (int64, error) {
-	at, err := s.RecordMattermostWake(ctx, gatewayID, observedAt)
-	if err != nil {
-		return 0, err
+	if s.receiptErr != nil {
+		return 0, s.receiptErr
 	}
+	at := s.pin(key, observedAt.UnixMilli()+s.durableOffset)
+	return s.RecordMattermostWake(ctx, gatewayID, time.UnixMilli(at-s.durableOffset))
+}
+
+func (s *sleepWakeProxyFakeStore) PreserveMattermostReceipt(_ context.Context, _ string, observed time.Time, key [32]byte) error {
+	if s.receiptErr != nil {
+		return s.receiptErr
+	}
+	s.pin(key, observed.UnixMilli()+s.durableOffset)
+	return nil
+}
+
+func (s *sleepWakeProxyFakeStore) pin(key [32]byte, at int64) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.events == nil {
 		s.events = make(map[[32]byte]int64)
 	}
-	if old, ok := s.events[key]; ok {
-		return old, nil
+	if old, ok := s.events[key]; ok && old < at {
+		return old
 	}
 	s.events[key] = at
-	return at, nil
+	return at
 }
 
 func (s *sleepWakeProxyFakeStore) FindWorkspaceChannelByMattermostID(_ context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error) {
@@ -179,13 +201,15 @@ func TestMattermostRestProxySpeculativeWakeOn2xxMutations(t *testing.T) {
 
 	waker := newRecordingWaker()
 	var onPostCreatedCalls int
+	observations := &MattermostWakeObservations{}
 	proxy := NewMattermostRestProxyHandler(MattermostProxyDeps{
-		Store:          store,
-		SleepWakeStore: store,
-		SleepWaker:     waker,
-		MMInternalURL:  "http://mattermost.octogee.svc.cluster.local:8065",
-		HTTPClient:     mmClient,
-		CredsCache:     credsCache,
+		WakeObservations: observations,
+		Store:            store,
+		SleepWakeStore:   store,
+		SleepWaker:       waker,
+		MMInternalURL:    "http://mattermost.octogee.svc.cluster.local:8065",
+		HTTPClient:       mmClient,
+		CredsCache:       credsCache,
 		OnPostCreated: func(status int, body []byte) {
 			if status == http.StatusCreated && len(body) > 0 {
 				onPostCreatedCalls++
@@ -281,6 +305,109 @@ func TestMattermostRestProxySpeculativeWakeOn2xxMutations(t *testing.T) {
 	if onPostCreatedCalls != 1 {
 		t.Fatalf("OnPostCreated calls = %d, want 1", onPostCreatedCalls)
 	}
+
+	// The signed webhook was accepted before a new preparation. Late
+	// upstream headers must dispatch with the same original timestamp.
+	store.mu.Lock()
+	store.started = nil
+	store.release = nil
+	store.mu.Unlock()
+	original := time.UnixMilli(1234)
+	event := mattermostWakeWebhookPayload{ChannelID: chID, PostID: postID, Event: "posted", OccurredAtMs: original.UnixMilli()}
+	canonical, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	durable, err := store.RecordMattermostWebhook(t.Context(), gwID, original, sha256.Sum256(canonical))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstreamStatus = http.StatusCreated
+	upstreamBody = `{"id":"` + postID + `","channel_id":"` + chID + `","create_at":1234}`
+	proxy.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v4/posts", strings.NewReader("{}")))
+	select {
+	case got := <-waker.ch:
+		if got.OccurredAtMs != durable {
+			t.Errorf("delayed response advanced post time from %d to %d", durable, got.OccurredAtMs)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing correlated dispatch")
+	}
+
+	// Mattermost's clock trails the API. A fresh create_at appears
+	// inside the request but before preparation. The first proxy receipt
+	// must admit the post and keep its original identity for webhooks.
+	t.Run("slow upstream with delayed headers before webhook", func(t *testing.T) {
+		original := mmClient.Transport
+		defer func() { mmClient.Transport = original }()
+		var posted, cutoff int64
+		mmClient.Transport = sleepWakeRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			posted = time.Now().UnixMilli()
+			cutoff = posted + store.durableOffset + 1
+			store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
+			<-time.After(5 * time.Millisecond)
+			body := `{"id":"` + postID + `","channel_id":"` + chID + `","create_at":` + strconv.FormatInt(posted, 10) + `}`
+			return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		started, release := make(chan int64, 1), make(chan struct{})
+		store.mu.Lock()
+		store.started, store.release = started, release
+		store.mu.Unlock()
+		proxy.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v4/posts", strings.NewReader("{}")))
+		durableAt := <-started
+		close(release)
+		store.mu.Lock()
+		store.started, store.release = nil, nil
+		store.mu.Unlock()
+		if durableAt < cutoff {
+			t.Fatalf("slow upstream suppressed current post: %d < %d", durableAt, cutoff)
+		}
+		select {
+		case got := <-waker.ch:
+			event.OccurredAtMs = posted
+			retry, err := store.RecordMattermostWebhook(t.Context(), gwID, time.Now().Add(time.Minute), event.fingerprint())
+			if err != nil || got.OccurredAtMs < cutoff || retry != got.OccurredAtMs {
+				t.Errorf("cutoff=%d proxy=%d webhook=%d err=%v", cutoff, got.OccurredAtMs, retry, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("slow upstream suppressed current post")
+		}
+		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleeping})
+	})
+
+	t.Run("proxy on another replica overtakes initial webhook lookup", func(t *testing.T) {
+		const secret = "test-only-webhook-key"
+		initial := time.Now().Add(-time.Second)
+		id := "post1234567890123456789020"
+		at := strconv.FormatInt(initial.UnixMilli(), 10)
+		body := []byte(`{"channelId":"` + chID + `","postId":"` + id + `","event":"posted","occurredAtMs":` + at + `}`)
+		blocked := &blockedChannelStore{sleepWakeProxyFakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
+		h := NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, Secret: secret, Now: func() time.Time { return initial }})
+		req := httptest.NewRequest(http.MethodPost, "/internal/sleep/mattermost-webhook", bytes.NewReader(body))
+		req.Header.Set(SleepWakeTimestampHeader, at)
+		req.Header.Set(SleepWakeSignatureHeader, signMattermostWakeTest(secret, at, body))
+		done := make(chan int, 1)
+		go func() { rec := httptest.NewRecorder(); h.ServeHTTP(rec, req); done <- rec.Code }()
+		select {
+		case <-blocked.entered:
+		case code := <-done:
+			t.Fatalf("lookup skipped: %d", code)
+		}
+		upstreamBody = `{"id":"` + id + `","channel_id":"` + chID + `","create_at":` + at + `}`
+		proxy.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v4/posts", strings.NewReader("{}")))
+		select {
+		case got := <-waker.ch:
+			if got.OccurredAtMs != initial.UnixMilli()+store.durableOffset {
+				t.Errorf("proxy skipped pending receipt: %d", got.OccurredAtMs)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("missing proxy observation")
+		}
+		close(blocked.release)
+		if code := <-done; code != http.StatusAccepted {
+			t.Errorf("webhook status %d", code)
+		}
+	})
 
 	// Non-2xx responses MUST NOT fire speculative wake.
 	before := waker.count()

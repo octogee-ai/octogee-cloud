@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -282,6 +283,7 @@ func IsAllowedMMRestRequest(method, rawURL string) bool {
 }
 
 type MattermostSleepWakeStore interface {
+	RecordMattermostWebhook(context.Context, string, time.Time, [32]byte) (int64, error)
 	RecordMattermostWake(context.Context, string, time.Time) (int64, error)
 	FindWorkspaceChannelByMattermostID(ctx context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error)
 	FindUserByMattermostUserID(ctx context.Context, mmUserID string) (*platformstate.PlatformUserRecord, error)
@@ -291,18 +293,19 @@ type MattermostSleepWakeStore interface {
 }
 
 type MattermostProxyDeps struct {
-	ActivityScope  func(context.Context, string, string, string) (map[string]any, error)
-	Store          MattermostProxyStore
-	SleepWakeStore MattermostSleepWakeStore
-	SleepWaker     sleepwake.Waker
-	VerifyToken    middleware.TokenVerifier
-	MMInternalURL  string
-	APIPublicURL   string
-	HTTPClient     *http.Client
-	CredsCache     *MMCredsCache
-	MintLimiter    *middleware.RateLimiter
-	Logger         *servicelogger.Logger
-	OnPostCreated  func(status int, body []byte)
+	WakeObservations *MattermostWakeObservations
+	ActivityScope    func(context.Context, string, string, string) (map[string]any, error)
+	Store            MattermostProxyStore
+	SleepWakeStore   MattermostSleepWakeStore
+	SleepWaker       sleepwake.Waker
+	VerifyToken      middleware.TokenVerifier
+	MMInternalURL    string
+	APIPublicURL     string
+	HTTPClient       *http.Client
+	CredsCache       *MMCredsCache
+	MintLimiter      *middleware.RateLimiter
+	Logger           *servicelogger.Logger
+	OnPostCreated    func(status int, body []byte)
 }
 
 func NewMattermostMintHandler(deps MattermostProxyDeps) http.Handler {
@@ -411,11 +414,15 @@ func extractMattermostTokenFromRequest(r *http.Request) string {
 	return ""
 }
 
-func extractMattermostWakeHints(body []byte) (channelID, mmUserID string) {
+func extractMattermostWakeHints(body []byte, path string) (channelID, mmUserID string, event *mattermostWakeWebhookPayload) {
 	if len(body) == 0 {
-		return "", ""
+		return "", "", nil
 	}
 	var payload struct {
+		ID        string `json:"id"`
+		PostID    string `json:"post_id"`
+		Created   int64  `json:"create_at"`
+		Edited    int64  `json:"edit_at"`
 		ChannelID string `json:"channel_id"`
 		UserID    string `json:"user_id"`
 		Update    *struct {
@@ -424,7 +431,7 @@ func extractMattermostWakeHints(body []byte) (channelID, mmUserID string) {
 		} `json:"update"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return "", ""
+		return "", "", nil
 	}
 	channelID = strings.TrimSpace(payload.ChannelID)
 	mmUserID = strings.TrimSpace(payload.UserID)
@@ -436,7 +443,21 @@ func extractMattermostWakeHints(body []byte) (channelID, mmUserID string) {
 			mmUserID = strings.TrimSpace(payload.Update.UserID)
 		}
 	}
-	return channelID, mmUserID
+	// Mattermost may deliver the webhook while this HTTP response is
+	// still buffered. Correlate both paths using the original event.
+	postID, kind, at := payload.ID, "posted", payload.Created
+	switch {
+	case path == "/api/v4/reactions":
+		postID, kind = payload.PostID, "reaction_added"
+	case mmPostPatchPathRe.MatchString(path):
+		kind, at = "post_edited", payload.Edited
+	case path != "/api/v4/posts":
+		return channelID, mmUserID, nil
+	}
+	if channelID != "" && postID != "" && at > 0 {
+		event = &mattermostWakeWebhookPayload{ChannelID: channelID, PostID: postID, Event: kind, OccurredAtMs: at}
+	}
+	return channelID, mmUserID, event
 }
 
 func resolveMattermostGatewayForWake(
@@ -444,32 +465,54 @@ func resolveMattermostGatewayForWake(
 	store MattermostSleepWakeStore,
 	credsCache *MMCredsCache,
 	channelID, mmUserID, mmToken string,
-) string {
+) (string, error) {
 	if store == nil {
-		return ""
+		return "", errors.New("Mattermost wake store unavailable")
 	}
+	// A lookup error is retryable. Only a completed lookup without a
+	// mapping permits falling back to the authenticated posting user.
 	if channelID != "" {
-		if ch, err := store.FindWorkspaceChannelByMattermostID(ctx, channelID); err == nil && ch != nil && ch.Scope.WorkspaceSlug != "" {
-			if ws, err := store.GetWorkspace(ctx, ch.Scope.WorkspaceSlug); err == nil && ws != nil && ws.OwnerUID != "" {
-				if owner, err := store.GetUser(ctx, ws.OwnerUID); err == nil && owner != nil && owner.Gateway != nil && owner.Gateway.GatewayID != "" {
-					return owner.Gateway.GatewayID
+		ch, err := store.FindWorkspaceChannelByMattermostID(ctx, channelID)
+		if err != nil {
+			return "", err
+		}
+		if ch != nil && ch.Scope.WorkspaceSlug != "" {
+			ws, err := store.GetWorkspace(ctx, ch.Scope.WorkspaceSlug)
+			if err != nil {
+				return "", err
+			}
+			if ws != nil && ws.OwnerUID != "" {
+				owner, err := store.GetUser(ctx, ws.OwnerUID)
+				if err != nil {
+					return "", err
+				}
+				if owner != nil && owner.Gateway != nil && owner.Gateway.GatewayID != "" {
+					return owner.Gateway.GatewayID, nil
 				}
 			}
 		}
 	}
 	if mmUserID != "" {
-		if user, err := store.FindUserByMattermostUserID(ctx, mmUserID); err == nil && user != nil && user.Gateway != nil && user.Gateway.GatewayID != "" {
-			return user.Gateway.GatewayID
+		user, err := store.FindUserByMattermostUserID(ctx, mmUserID)
+		if err != nil {
+			return "", err
+		}
+		if user != nil && user.Gateway != nil && user.Gateway.GatewayID != "" {
+			return user.Gateway.GatewayID, nil
 		}
 	}
 	if mmToken != "" && credsCache != nil {
 		if uid, _, ok := credsCache.LookupByToken(mmToken); ok && uid != "" {
-			if user, err := store.GetUser(ctx, uid); err == nil && user != nil && user.Gateway != nil && user.Gateway.GatewayID != "" {
-				return user.Gateway.GatewayID
+			user, err := store.GetUser(ctx, uid)
+			if err != nil {
+				return "", err
+			}
+			if user != nil && user.Gateway != nil {
+				return user.Gateway.GatewayID, nil
 			}
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // The direct wake is an optimization. Apply the same cycle check as the
@@ -645,7 +688,11 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 			if overflow {
 				captured = nil
 			}
-			channelID, mmUserID := extractMattermostWakeHints(captured)
+			channelID, mmUserID, event := extractMattermostWakeHints(captured, reqPath)
+			// Use the server timestamp for identity only. Even a value
+			// inside the HTTP round trip can be behind the replay boundary
+			// because the clocks differ. Receipt of headers bounds acceptance
+			// from above. An earlier durable webhook receipt always wins.
 			select {
 			case wakeQueue <- struct{}{}:
 			default:
@@ -654,17 +701,38 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				}
 				return
 			}
+			var finish func(bool, bool)
+			if event != nil && deps.WakeObservations != nil {
+				observedAt, finish = deps.WakeObservations.reserve(event.fingerprint(), observedAt, observedAt)
+			}
 			go func() {
 				defer func() { <-wakeQueue }()
 				wakeSlots <- struct{}{}
 				defer func() { <-wakeSlots }()
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				gwID := resolveMattermostGatewayForWake(ctx, sleepStore, deps.CredsCache, channelID, mmUserID, mmToken)
+				gwID, lookupErr := resolveMattermostGatewayForWake(ctx, sleepStore, deps.CredsCache, channelID, mmUserID, mmToken)
 				if gwID == "" {
+					if finish != nil {
+						finish(false, lookupErr != nil)
+					}
+					if lookupErr != nil && deps.Logger != nil {
+						deps.Logger.Warn("[mm-proxy] wake gateway lookup failed")
+					}
 					return
 				}
-				occurredAtMs, err := sleepStore.RecordMattermostWake(ctx, gwID, observedAt)
+				var occurredAtMs int64
+				var err error
+				if event != nil {
+					key := event.fingerprint()
+					observedAt = deps.WakeObservations.earliest(key, observedAt)
+					occurredAtMs, err = sleepStore.RecordMattermostWebhook(ctx, gwID, observedAt, key)
+					if finish != nil {
+						finish(err == nil || occurredAtMs > 0, err != nil)
+					}
+				} else {
+					occurredAtMs, err = sleepStore.RecordMattermostWake(ctx, gwID, observedAt)
+				}
 				if err != nil {
 					if deps.Logger != nil {
 						deps.Logger.Warn("[mm-proxy] wake persistence failed", servicelogger.Fields{"gatewayId": gwID, "error": err.Error()})
