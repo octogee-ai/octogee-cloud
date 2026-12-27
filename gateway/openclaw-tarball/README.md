@@ -366,7 +366,7 @@ directly from `gs://octogee-openclaw-fork` and verifies the SHA-256 hashes from
 The pin roll installs the old and new builds in their own npm prefixes and runs
 `tests/specs/openclaw-state-pin-roll.spec.ts` against the disposable database,
 reached the way gateways connect: a non-superuser role holding only `CONNECT,
-CREATE`, like the roles `core/src/agent-store-credentials.ts` provisions. The
+CREATE`, like the roles `fleet-controller/go/internal/controller/store.go` provisions. The
 spec creates state with the older pin, then writes an isolated agent entry with
 the new build twice. It checks that the setup rows survive, that
 `workspace_setup_state.bootstrap_deferred` is a nullable `bigint` with no

@@ -114,9 +114,6 @@ func TestPostgresGatewayStore(t *testing.T) {
 	if limit != 40 || owner != storeRole("shared", s.scope+":"+s.id) {
 		t.Fatal("gateway role was not scoped to shared slot")
 	}
-	if _, err := tx.Exec(ctx, "ALTER ROLE "+pgx.Identifier{s.login()}.Sanitize()+" CONNECTION LIMIT 0"); err != nil {
-		t.Fatal(err)
-	}
 	refresh := func(membership, database int) {
 		t.Helper()
 		trace := &storeGrantTrace{Tx: tx}
@@ -127,7 +124,21 @@ func TestPostgresGatewayStore(t *testing.T) {
 			t.Fatalf("owner grant writes: membership=%d database=%d, want %d and %d", trace.membership, trace.database, membership, database)
 		}
 	}
-	refresh(0, 0)
+	// On refresh the old default and unbounded logins move to the current
+	// budget. A tighter operator setting and the migration hold must survive.
+	budget := limit
+	for _, tc := range []struct{ before, want int }{
+		{-1, budget}, {16, budget}, {budget + 1, budget}, {3, 3}, {24, 24}, {budget, budget}, {0, 0},
+	} {
+		if _, err := tx.Exec(ctx, fmt.Sprintf("ALTER ROLE %s CONNECTION LIMIT %d", pgx.Identifier{s.login()}.Sanitize(), tc.before)); err != nil {
+			t.Fatal(err)
+		}
+		refresh(0, 0)
+		read()
+		if limit != tc.want {
+			t.Fatalf("refreshed limit %d to %d, want %d", tc.before, limit, tc.want)
+		}
+	}
 	qOwner, qDB := pgx.Identifier{owner}.Sanitize(), pgx.Identifier{s.scope}.Sanitize()
 	for _, privilege := range []string{"CONNECT", "CREATE"} {
 		if _, err := tx.Exec(ctx, "REVOKE "+privilege+" ON DATABASE "+qDB+" FROM "+qOwner); err != nil {
@@ -146,6 +157,61 @@ func TestPostgresGatewayStore(t *testing.T) {
 	if limit != 0 {
 		t.Fatal("issued through a migration hold")
 	}
+	t.Run("legacy shared login", func(t *testing.T) {
+		// A separate transaction scope leaves the original slot intact for retirement.
+		nested, err := tx.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer nested.Rollback(ctx)
+		legacy := storeRole("shared", s.scope)
+		qLegacy := pgx.Identifier{legacy}.Sanitize()
+		qLogin := pgx.Identifier{s.login()}.Sanitize()
+		for _, sql := range []string{"CREATE ROLE " + qLegacy + " NOLOGIN", "REVOKE " + qOwner + " FROM " + qLogin, "GRANT " + qLegacy + " TO " + qLogin} {
+			if _, err := nested.Exec(ctx, sql); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.issue(ctx, nested, "refresh", check); err != nil {
+			t.Fatal(err)
+		}
+		var parents []string
+		if err := nested.QueryRow(ctx, "SELECT array_agg(parent.rolname::text) FROM pg_auth_members m JOIN pg_roles parent ON parent.oid=m.roleid WHERE m.member=$1::regrole", s.login()).Scan(&parents); err != nil {
+			t.Fatal(err)
+		}
+		if len(parents) != 1 || parents[0] != legacy {
+			t.Fatalf("legacy refresh changed membership: %v", parents)
+		}
+		if _, err := nested.Exec(ctx, "GRANT "+qOwner+" TO "+qLogin); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.issue(ctx, nested, "mixed", check); err == nil {
+			t.Fatal("refreshed a login owned by both slot and pool")
+		}
+	})
+	t.Run("isolated refresh fences only its gateway and user", func(t *testing.T) {
+		isolated := gatewayStore{id: s.id + "-isolated", scope: s.scope, owner: "builder:" + s.id, uid: s.id}
+		if err := isolated.issue(ctx, tx, "isolated", check); err != nil {
+			t.Fatal(err)
+		}
+		peer, err := connectAgentStore(ctx, dsn)
+		if err != nil {
+			t.Fatal("peer connection failed")
+		}
+		defer peer.Close(ctx)
+		for subject, available := range map[string]bool{
+			"gateway:" + isolated.id: false, "user:" + isolated.uid: false,
+			"gateway:" + isolated.id + "-other": true, "user:" + isolated.uid + "-other": true,
+		} {
+			var got bool
+			if err := peer.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", "octogee-agent-store-credentials:"+subject).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != available {
+				t.Errorf("%s lock availability: %v, want %v", subject, got, available)
+			}
+		}
+	})
 	calls = 0
 	if err := s.revoke(ctx, tx, check); err != nil {
 		t.Fatal(err)

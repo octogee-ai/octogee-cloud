@@ -7,14 +7,14 @@
   "type": "module",
   "scripts": {
     "with-platform-state": "node ops/with-platform-state.mjs",
-    "rotate-secret-store-key": "tsx ops/rotate-secret-store-key.ts",
-    "test": "npx vitest run __tests__",
-    "audit-coverage": "tsx ops/audit-coverage.ts",
+    "rotate-secret-store-key": "go -C ../core/go run ./cmd/rotate-secret-store-key",
+    "test": "go -C go test -race ./... && npx vitest run __tests__",
+    "audit-coverage": "go -C go run ./cmd/audit-coverage",
     "verify-silent-post": "tsx ops/verify-silent-post.ts",
     "verify:mattermost-capability": "tsx ops/verify-mattermost-capability-artifact.ts",
     "audit-duplication": "node ops/audit-duplication.mjs",
     "gate": "tsx ci/factory-deny-list-scan.ts ..",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && (cd go && test -z \"$(gofmt -l .)\" && go vet ./...)"
   },
   "nativeModules": [],
   "dependencies": {
