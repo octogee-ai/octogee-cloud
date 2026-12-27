@@ -3,6 +3,7 @@ package platformstate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -1258,6 +1259,10 @@ func failSleepStateFence(ctx context.Context, fenced Session, key RecordKey, exp
 // CommitSleeping retains the earlier deadline. Only an awake gateway
 // consumes it. An untracked or already awake gateway needs no wake.
 func (r *SleepStateRepo) RequestMattermostWake(ctx context.Context, gatewayID string, nowMs int64) error {
+	return errors.Join(r.requestPodWake(ctx, gatewayID, nowMs), (&FleetRegistryRepo{session: r.session}).RequestIdleVMWake(ctx, gatewayID, nowMs))
+}
+
+func (r *SleepStateRepo) requestPodWake(ctx context.Context, gatewayID string, nowMs int64) error {
 	key := sleepStateKey(gatewayID)
 	if strings.TrimSpace(gatewayID) == "" || nowMs <= 0 {
 		return &MalformedRecordError{Record: key, Detail: "gatewayId and wake timestamp required"}

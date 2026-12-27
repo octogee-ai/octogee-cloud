@@ -494,3 +494,12 @@ the inbound webhook record wake demand without waiting for GCE. A lease
 return also requests wake and retries after the same owner has resumed.
 After resume, the supervisor must confirm Mattermost recovery, database
 access, and cron reconciliation before the VM can be routed again.
+
+Before enrollment and before claiming an idle cycle, the controller reads
+the VM supervisor's existing `GET /health` response. It requires a ready
+guest advertising `idleSleepSupported: true`. A missing flag defers sleep.
+If a previously enrolled guest cannot recover, a new desired release may
+begin rolling out after 90 seconds of failed wake attempts. The route stays
+closed until recovery succeeds. Removing a lease clears its sleep record,
+and a disconnected guest must present a fresh Coach observation for the
+new assignment before traffic can return.

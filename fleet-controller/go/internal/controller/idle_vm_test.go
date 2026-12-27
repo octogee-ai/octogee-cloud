@@ -14,7 +14,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"activity", "unstarted", "pending", "return", "instance", "generation", "assignment", "rollout", "pause", "stale", "imminent-schedule", "near-checkpoint", "scheduled", "cancel", "missing-activity"} {
+	for _, scenario := range []string{"activity", "unstarted", "pending", "return", "instance", "generation", "assignment", "rollout", "pause", "stale", "imminent-schedule", "near-checkpoint", "scheduled", "cancel", "missing-activity", "removed", "unsupported", "unavailable", "busy-on-claim", "busy-on-enroll"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			check := func(e error) {
@@ -40,18 +40,75 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				return live()
 			}
 			patch := func(home map[string]any) { check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": home}, nil)) }
+			if scenario == "busy-on-enroll" || scenario == "busy-on-claim" {
+				if scenario == "busy-on-claim" {
+					observe()
+					*now += 1_000_000
+				}
+				check(db.Journal.CreateOperation(ctx, map[string]any{"id": scenario, "kind": "migrate-user", "status": "pending", "createdAt": *now, "gatewayId": id, "inputUid": uid, "input": map[string]any{"uid": uid, "fromGatewayId": id}, "steps": []any{}}))
+				defer func() {
+					check(db.Journal.PatchOperation(ctx, scenario, map[string]any{"status": "failed", "completedAt": *now + 100}, nil))
+				}()
+				guest.state.LastStartTimestamp = "1970-01-01T00:00:00.123Z"
+				if rt := observe(); number(rt.VM["startedAt"]) != 123 || rt.ParkUnsettled() || hook.prepared != 0 {
+					t.Fatal("pending work stalled normal observation")
+				}
+				return
+			}
+			hook.unsupported = scenario == "unsupported"
 			old := observe()
-			if scenario == "rollout" {
+			if scenario == "rollout" || scenario == "unavailable" {
 				// Use the fixture's previous release for the running guest,
 				// then select its staged successor while suspended.
 				rel, e := db.Gateways.GetRelease(ctx, id, 2)
 				check(e)
 				rel.Release = 1
-				check(db.Gateways.CreateInitialRelease(ctx, *rel))
+				previous, e := db.Gateways.GetRelease(ctx, id, 1)
+				check(e)
+				if previous == nil {
+					check(db.Gateways.CreateInitialRelease(ctx, *rel))
+				}
 				check(db.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": 1, "desiredRelease": 1}, nil))
-				check(db.FleetRegistry.Patch(ctx, id, map[string]any{"release": 1}, nil))
+				instance := live().VMInstance
+				instance["deploymentIntentFingerprint"] = "previous-release"
+				check(db.FleetRegistry.Patch(ctx, id, map[string]any{"release": 1, "vmInstance": instance}, nil))
 			}
 			*now += 1_000_000
+			if scenario == "unsupported" {
+				if observe().ParkUnsettled() || hook.prepared != 0 {
+					t.Fatal("guest without lifecycle support lost its route")
+				}
+				return
+			}
+			if scenario == "unavailable" {
+				hook.unavailable = true
+				step := func() error {
+					current, e := db.Gateways.GetRoot(ctx, id)
+					check(e)
+					return d.observeVM(ctx, *current, live())
+				}
+				if step() == nil {
+					t.Fatal("expected uncertain prepare")
+				}
+				*now += 100000
+				if step() == nil || !live().ParkUnsettled() {
+					t.Fatal("guest with failed wake was published")
+				}
+				check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": 2}, nil))
+				*now += 100000
+				beforeRuntime, beforeRev, e := db.Gateways.GetVMRuntime(ctx, id)
+				check(e)
+				defer func() { check(db.Gateways.PutVMRuntime(ctx, id, beforeRuntime)) }()
+				e = step()
+				_, afterRev, er := db.Gateways.GetVMRuntime(ctx, id)
+				check(er)
+				current, er := db.Gateways.GetRoot(ctx, id)
+				check(er)
+				if !live().ParkUnsettled() || (beforeRev == afterRev && *current.LiveRelease == 1) {
+					t.Fatal("unavailable supervisor blocked repair rollout", e)
+				}
+				return
+			}
 			if scenario == "activity" {
 				check(db.FleetRegistry.RequestIdleVMWake(ctx, id, *now))
 				current, e := db.Gateways.GetRoot(ctx, id)
@@ -120,8 +177,15 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				}
 				return
 			case "pending":
+				if e := db.SleepState.RequestMattermostWake(ctx, id, 0); e == nil {
+					t.Fatal("invalid wake accepted")
+				}
+				check(db.SleepState.RequestMattermostWake(ctx, id, hook.prepared-1))
+				if home := live().VMHome; nestedMap(home, "idleSleep")["wakeRequestedAt"] != nil || number(home["idleActivityAt"]) != start {
+					t.Fatal("delayed pre-sleep post woke the guest")
+				}
 				first := *now
-				check(db.FleetRegistry.RequestIdleVMWake(ctx, id, first))
+				check(db.SleepState.RequestMattermostWake(ctx, id, first))
 				*now += 3000
 				check(db.FleetRegistry.RequestIdleVMWake(ctx, id, *now))
 				home := live().VMHome
@@ -140,6 +204,21 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				*now += 1_000_000
 				if !observe().ParkUnsettled() {
 					t.Fatal("abandoned return blocked sleep indefinitely")
+				}
+				return
+			case "removed":
+				check(db.Gateways.PatchRoot(ctx, id, map[string]any{"allocation": nil}, nil))
+				defer func() {
+					check(db.Gateways.PatchRoot(ctx, id, map[string]any{"allocation": map[string]any{"kind": "disposable-builder", "schemaVersion": 1, "leaseId": root.Allocation.LeaseID, "generation": root.Allocation.Generation, "claimedByUid": uid}}, nil))
+				}()
+				rt := observe()
+				if rt.ParkUnsettled() || hook.replays != 0 {
+					t.Fatal("removed allocation retained the prior owner's sleep receipt")
+				}
+				routes, e := vmRoutes([]platformstate.FleetRegistryRecord{*rt})
+				check(e)
+				if routes[id] != "" {
+					t.Fatal("unconfirmed guest published after allocation removal")
 				}
 				return
 			case "instance", "generation", "assignment":

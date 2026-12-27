@@ -17,7 +17,7 @@ import (
 func vmRoutes(records []platformstate.FleetRegistryRecord) (map[string]string, error) {
 	out := map[string]string{}
 	for _, r := range records {
-		if value(r.Runtime) != "gce-vm" || r.VM["status"] != "RUNNING" || r.VMHome["idleSleep"] != nil {
+		if value(r.Runtime) != "gce-vm" || r.VM["status"] != "RUNNING" || r.VMHome["idleSleep"] != nil || r.IdleCoachPending() {
 			continue
 		}
 		ip := net.ParseIP(textField(r.VM, "internalIp"))

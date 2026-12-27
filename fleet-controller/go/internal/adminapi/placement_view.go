@@ -23,7 +23,7 @@ func waitingForVMHeartbeat(rt *platformstate.FleetRegistryRecord) bool {
 	}
 	started, ok := parseJSONNumberInt64(rt.VM["startedAt"])
 	at, reported := parseJSONNumberInt64(rt.Heartbeat["lastHeartbeatAt"])
-	if rt.ParkUnsettled() || rt.VM["status"] != "RUNNING" || !ok || started <= 0 || !reported || at < started {
+	if rt.ParkUnsettled() || rt.IdleCoachPending() || rt.VM["status"] != "RUNNING" || !ok || started <= 0 || !reported || at < started {
 		return true
 	}
 	// A responsive supervisor can precede the owner's Mattermost subscription.

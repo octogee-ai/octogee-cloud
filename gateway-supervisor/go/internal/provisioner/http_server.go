@@ -133,6 +133,12 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 			"startedAt":           startedAt,
 			"rsyncAttemptFencing": true,
 		}
+		// Older supervisors omit this flag. Fleet must not try suspending a
+		// guest that cannot perform both authenticated lifecycle operations.
+		if l := opts.Lifecycle; l != nil && l.Isolated && l.BuilderSlug != "" && opts.PublicKey != "" &&
+			lookup("GATEWAY_RUNTIME_KIND") == "gce-vm" && identity.IsIsolatedGatewayClassValue(lookup("GATEWAY_CLASS")) && resolveSleepRPC(opts) != nil {
+			body["idleSleepSupported"] = true
+		}
 		if opts.StateStore != nil {
 			if anchor := opts.StateStore(); anchor != nil {
 				body["stateStore"] = anchor

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"reflect"
+	"strings"
 	"time"
 )
 
@@ -204,6 +205,9 @@ func (r *FleetRegistryRecord) ParkUnsettled() bool {
 // racing a checkpoint must survive the handoff between prepare and suspend.
 // An operator pause has no idleSleep receipt, so it never causes a start.
 func (r *FleetRegistryRepo) RequestIdleVMWake(ctx context.Context, gatewayID string, nowMs int64) error {
+	if strings.TrimSpace(gatewayID) == "" || nowMs <= 0 {
+		return &MalformedRecordError{Record: RecordKey{Aggregate: "fleet-registry", Key: gatewayID}, Detail: "gatewayId and wake timestamp required"}
+	}
 	_, err := r.session.Exec(ctx, "fleetRegistry.requestIdleVMWake", RecordKey{Aggregate: "fleet-registry", Key: gatewayID},
 		`UPDATE $schema.fleet_registry
         SET vm_home = jsonb_set(
@@ -211,8 +215,24 @@ func (r *FleetRegistryRepo) RequestIdleVMWake(ctx context.Context, gatewayID str
             THEN jsonb_set(vm_home,'{idleSleep,wakeRequestedAt}',to_jsonb($2::bigint))
             ELSE vm_home END,
           '{idleActivityAt}',to_jsonb(GREATEST((vm_home->>'idleActivityAt')::bigint, $2::bigint)))
-        WHERE gateway_id=$1::text AND runtime='gce-vm' AND (vm_home ? 'idleActivityAt' OR jsonb_typeof(vm_home->'idleSleep')='object')`, gatewayID, nowMs)
+        WHERE gateway_id=$1::text AND runtime='gce-vm' AND (vm_home ? 'idleActivityAt' OR jsonb_typeof(vm_home->'idleSleep')='object')
+          AND (vm_home#>>'{idleSleep,epoch}' IS NULL OR (vm_home#>>'{idleSleep,epoch}')::bigint <= $2::bigint)`, gatewayID, nowMs)
 	return err
+}
+
+// IdleCoachPending keeps a disconnected guest off the route after its
+// allocation disappears. Unlike an active sleep receipt it never blocks a
+// new lease or migration. A fresh Coach observation or replacement clears it.
+func (r *FleetRegistryRecord) IdleCoachPending() bool {
+	pending, _ := r.VMHome["idleDisconnected"].(map[string]any)
+	if pending == nil || pending["instanceId"] != r.VM["instanceId"] {
+		return false
+	}
+	since, _ := rowInt64(pending, "at")
+	at, _ := rowInt64(r.Heartbeat, "coachObservedAt")
+	boot, _ := rowInt64(r.VM, "startedAt")
+	ready, _ := rowInt64(r.Heartbeat, "coachReadyForBoot")
+	return !r.WakeOwnerMatches() || !r.WakeReceiptCurrent() || at <= since || boot <= 0 || ready != boot
 }
 
 func (r *FleetRegistryRecord) WakeOwnerMatches() bool {

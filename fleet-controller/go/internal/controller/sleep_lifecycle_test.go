@@ -278,6 +278,7 @@ func TestCleanupSleepSnapshotUsesGatewayNamespace(t *testing.T) {
 }
 
 type idleVMHook struct {
+	unsupported, unavailable    bool
 	recoveryFloor               int64
 	t                           *testing.T
 	id                          string
@@ -287,9 +288,13 @@ type idleVMHook struct {
 	replays                     int
 }
 
+func (h *idleVMHook) SupportsIdleSleep(context.Context, string, string) bool { return !h.unsupported }
 func (h *idleVMHook) PrepareSleep(_ context.Context, t sleepdriver.GatewaySleepTarget, r sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
 	if r.Force || h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || t.PreviousOrigin != "http://"+h.vm.state.InternalIP {
 		h.t.Fatal("prepare misdirected", t, r)
+	}
+	if h.unavailable {
+		return sleepdriver.PrepareSleepResponse{}, errors.New("prepare unavailable")
 	}
 	if h.busy {
 		return sleepdriver.PrepareSleepResponse{}, &sleepdriver.PrepareSleepBusyError{Reason: "busy"}
@@ -299,6 +304,9 @@ func (h *idleVMHook) PrepareSleep(_ context.Context, t sleepdriver.GatewaySleepT
 }
 func (h *idleVMHook) PostWake(_ context.Context, origin string, t sleepdriver.GatewaySleepTarget, r sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
 	h.replays++
+	if h.unavailable {
+		return sleepdriver.PostWakeResponse{}, errors.New("wake unavailable")
+	}
 	if h.wokeAt != 0 && h.wokeAt != r.WokeAtMs {
 		h.t.Fatal("retry changed replay window")
 	}

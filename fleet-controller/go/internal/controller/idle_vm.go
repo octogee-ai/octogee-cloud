@@ -19,6 +19,8 @@ const idleVMTransitionMs int64 = 90_000
 
 var errIdleVMChanged = errors.New("idle VM assignment changed")
 var errIdleVMActive = errors.New("VM is no longer idle")
+var errIdleVMDeferred = errors.New("VM work pending")
+var errIdleVMWakeUnavailable = errors.New("VM wake unavailable")
 
 func (d *deploymentReconciler) idleVMDurationMs() int64 {
 	return parsePositiveDurationMs(d.env, "SLEEP_IDLE_MS", time.Duration(loops.DefaultIdleSleepMs)*time.Millisecond).Milliseconds()
@@ -60,11 +62,16 @@ func (d *deploymentReconciler) retireStaleIdleVM(ctx context.Context, root platf
 		// A new owner epoch on the same guest does not reconnect the old
 		// process. Retain the routing fence, but recover using only the new
 		// assignment and a fresh replay floor with no old post cursors.
-		if s["instanceId"] == live.VM["instanceId"] && s["stage"] != "requested" {
-			if a == nil || a.State != "serving" || !live.HasWakeOwner() || allocation == nil || a.Slug != value(current.BuilderSlug) ||
-				a.UID != s["uid"] || a.Slug != s["slug"] || a.UID != value(current.OwnerUID) {
-				return errIdleVMChanged
-			}
+		disconnected := s["instanceId"] == live.VM["instanceId"] && s["stage"] != "requested"
+		sameOwner := a != nil && a.State == "serving" && live.HasWakeOwner() && allocation != nil &&
+			a.Slug == value(current.BuilderSlug) && a.UID == s["uid"] && a.Slug == s["slug"] && a.UID == value(current.OwnerUID)
+		if disconnected && !sameOwner {
+			// The old lease cannot reconnect a different (or missing)
+			// owner. Release migration custody and wait for the new owner's
+			// own Coach proof before publishing this instance.
+			home["idleDisconnected"] = map[string]any{"instanceId": live.VM["instanceId"], "at": d.now().UnixMilli()}
+		}
+		if disconnected && sameOwner {
 			owner, err := tx.Users.Get(ctx, a.UID)
 			if err != nil {
 				return err
@@ -143,7 +150,10 @@ func (d *deploymentReconciler) withIdleVM(ctx context.Context, root platformstat
 			if err != nil {
 				return err
 			}
-			if len(ops) > 0 || live.Revision != rt.Revision || owner.ActivationLease["returnRequestedAt"] != nil || owner.ActivationLease["returnOperationId"] != nil {
+			if len(ops) > 0 {
+				return errIdleVMDeferred
+			}
+			if live.Revision != rt.Revision || owner.ActivationLease["returnRequestedAt"] != nil || owner.ActivationLease["returnOperationId"] != nil {
 				return errIdleVMChanged
 			}
 		} else {
@@ -216,7 +226,7 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 	}
 	now := d.now().UnixMilli()
 	if s == nil {
-		if !rt.HasWakeOwner() || !eligibleVM(root, rt, vm) || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.Heartbeat["status"] != "ready" {
+		if rt.IdleCoachPending() || !rt.HasWakeOwner() || !eligibleVM(root, rt, vm) || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.Heartbeat["status"] != "ready" {
 			return false, nil
 		}
 		if d.vmSleep == nil {
@@ -234,8 +244,18 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		if !leaseCurrent(root, owner) || owner.ActivationLease["returnRequestedAt"] != nil || checkVMStorage(root, owner) != nil {
 			return false, nil
 		}
+		if !net.ParseIP(vm.InternalIP).IsPrivate() || !d.vmSleep.SupportsIdleSleep(ctx, id, "http://"+vm.InternalIP) {
+			return false, nil
+		}
 		if last == 0 {
-			return true, d.withIdleVM(ctx, root, rt, func(h map[string]any, _ *platformstate.GatewayAssignment) { h["idleActivityAt"] = now })
+			err := d.withIdleVM(ctx, root, rt, func(h map[string]any, _ *platformstate.GatewayAssignment) {
+				delete(h, "idleDisconnected")
+				h["idleActivityAt"] = now
+			})
+			if errors.Is(err, errIdleVMDeferred) {
+				return false, nil
+			}
+			return true, err
 		}
 		if now-max(number(owner.ActivationLease["lastActiveAt"]), number(owner.ActivationLease["activeAt"])) < idle {
 			return false, nil
@@ -257,6 +277,9 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 				"leaseId": root.Allocation.LeaseID, "generation": root.Allocation.Generation, "instanceId": vm.ID, "nextWakeAt": next,
 			}
 		})
+		if errors.Is(err, errIdleVMDeferred) {
+			return false, nil
+		}
 		if errors.Is(err, errIdleVMActive) {
 			return true, nil
 		}
@@ -405,10 +428,10 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 		SleptAtMs: number(s["epoch"]), WokeAtMs: wokeAt, LastSeenPostByChannel: seen,
 	})
 	if err != nil {
-		return err
+		return errors.Join(errIdleVMWakeUnavailable, err)
 	}
 	if !resp.Ready || !resp.DatabaseResumed || !resp.MattermostResumed || !resp.CronReconciled || resp.Epoch != epoch {
-		return errors.New("VM wake unconfirmed")
+		return errIdleVMWakeUnavailable
 	}
 	return d.finishIdleVM(ctx, root, rt)
 }

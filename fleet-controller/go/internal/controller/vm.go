@@ -253,11 +253,22 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 	// Finish recovery against the pinned live release before staging a
 	// rollout. Only this observation uses the old release. The persistent
 	// desired release remains unchanged.
+	desired := root.DesiredRelease
 	rollout := rt.VMHome["idleSleep"] != nil && root.LiveRelease != nil && rt.Release == *root.LiveRelease && rt.Release != root.DesiredRelease
 	if rollout {
 		root.DesiredRelease = rt.Release
 	}
 	if handled, err := d.reconcileIdleVM(ctx, root, rt, vm, rollout); handled || err != nil {
+		// A broken supervisor must not prevent deploying its own repair.
+		// Keep the guest unrouted, try recovery on every pass, then allow the
+		// usual fenced rollout after a full unsuccessful wake interval.
+		if rollout && errors.Is(err, errIdleVMWakeUnavailable) && ctx.Err() == nil && eligibleVM(root, rt, vm) {
+			wokeAt := number(nestedMap(rt.VMHome, "idleSleep")["wokeAt"])
+			if wokeAt > 0 && d.now().UnixMilli()-wokeAt >= idleVMTransitionMs {
+				root.DesiredRelease = desired
+				return d.convergeVMRelease(ctx, root, vm)
+			}
+		}
 		return err
 	}
 	if candidate := nestedMap(rt.VMHome, "durableRebuildCandidate"); candidate["phase"] == "preparing" {
