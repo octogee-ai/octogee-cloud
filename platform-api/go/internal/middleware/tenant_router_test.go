@@ -71,3 +71,40 @@ func TestTenantAccessLogScope(t *testing.T) {
 		t.Fatalf("unexpected access event %s", buf.String())
 	}
 }
+
+func TestInternalUpstreamProxyForwardsTurnTokenHeader(t *testing.T) {
+	const route = "/internal/sample"
+	const turnTok = "v1.payload.sig"
+	rules := []InternalUpstreamRoute{{Prefix: route, Policy: "self-scoped-gateway", Upstream: "http://product-api.internal:8080"}}
+
+	var gotTurnHeader string
+	var gotVerifiedHeader string
+	policy := TenantEnforcementOptions{ProductRoutes: MergeInternalUpstreamTenantRoutes(ProductTenantRoutes{}, rules)}
+	proxy := InternalUpstreamProxyOptions{
+		Routes:     rules,
+		SigningKey: "unit-test",
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			gotTurnHeader = req.Header.Get("X-Octogee-Turn-Token")
+			gotVerifiedHeader = req.Header.Get("X-Octogee-Verified-Tenant")
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"ok":true}`))}, nil
+		}),
+	}
+	h, err := NewTenantRouter(policy, proxy, http.NotFoundHandler())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, route, strings.NewReader(`{"gatewayId":"g1"}`))
+	req.Header.Set("X-Octogee-Turn-Token", turnTok)
+	req = req.WithContext(WithBoundTenant(req.Context(), BoundTenant{Kind: "gateway", GatewayID: "g1"}))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s, want 200", w.Code, w.Body.String())
+	}
+	if gotTurnHeader != turnTok {
+		t.Fatalf("X-Octogee-Turn-Token = %q, want %q", gotTurnHeader, turnTok)
+	}
+	if gotVerifiedHeader == "" {
+		t.Fatal("expected X-Octogee-Verified-Tenant to be set")
+	}
+}
