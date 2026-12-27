@@ -101,7 +101,35 @@ def verify_signature(manifest, revision, toolchain, reviewer, signature):
     finally:
         os.close(fd)
     worker.require(len(raw) == 64)
-    key.verify(raw, review_request(manifest, revision, toolchain))
+    request = review_request(manifest, revision, toolchain)
+    key.verify(raw, request)
+    return request
+
+
+def launcher_change(manifest, *, reverse=False):
+    """Hash the exact proposed change, or undo it in memory during stage verification."""
+    launcher = (HERE / "worker.py").read_bytes()
+    worker.require(hashlib.sha256(launcher).hexdigest() == manifest["recipe"]["worker.py"])
+    before = "QUALIFIED_SHA256 = None"
+    after = f'QUALIFIED_SHA256 = "{manifest["entrySHA256"]}"'
+    if reverse:
+        before, after = after, before
+    old = f"\n{before}\n".encode()
+    assignments = [line for line in launcher.splitlines() if line.startswith(b"QUALIFIED_SHA256")]
+    worker.require(launcher.count(old) == 1 and len(assignments) == 1)
+    changed = launcher.replace(old, f"\n{after}\n".encode())
+    recipe = manifest["recipe"] | {"worker.py": hashlib.sha256(changed).hexdigest()}
+    return manifest | {"recipe": recipe}, f"-{before}\n+{after}\n"
+
+
+def propose_pin(manifest, revision, toolchain, reviewer, signature):
+    """Produce review material only. The separately approved final digest stays external."""
+    request = verify_signature(manifest, revision, toolchain, reviewer, signature)
+    proposed, change = launcher_change(manifest)
+    return dict(scope="octogee/openshell/test/pin-proposal/v1",
+                requestSHA256=hashlib.sha256(request).hexdigest(),
+                change=change, proposedManifest=proposed,
+                proposedManifestSHA256=hashlib.sha256(encode(proposed)).hexdigest())
 
 
 def verify_staged(root, expected, revision, toolchain, reviewer, signature):
@@ -113,12 +141,8 @@ def verify_staged(root, expected, revision, toolchain, reviewer, signature):
 
     # The original signature covers the unpinned recipe. Reconstruct only
     # that line, keeping every other byte of the final recipe in scope.
-    launcher = (HERE / "worker.py").read_bytes()
-    pin = f'\nQUALIFIED_SHA256 = "{manifest["entrySHA256"]}"\n'.encode()
-    worker.require(launcher.count(pin) == 1)
-    original = launcher.replace(pin, b"\nQUALIFIED_SHA256 = None\n")
-    recipe = manifest["recipe"] | {"worker.py": hashlib.sha256(original).hexdigest()}
-    verify_signature(manifest | {"recipe": recipe}, revision, toolchain, reviewer, signature)
+    original, _ = launcher_change(manifest, reverse=True)
+    verify_signature(original, revision, toolchain, reviewer, signature)
 
     # Never import modules or run binaries from the image. The caller
     # requires a quiescent, read-only mount without nested mounts.
@@ -274,9 +298,9 @@ def private_opener(path, flags):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for op in ("compare", "verify", "request-review", "verify-review", "verify-stage", "prepare", "check"):
+    for op in ("compare", "verify", "request-review", "verify-review", "propose-pin", "verify-stage", "prepare", "check"):
         command = commands.add_parser(op)
-        if op in ("compare", "request-review"):
+        if op in ("compare", "request-review", "propose-pin"):
             command.add_argument("first", type=Path)
             command.add_argument("second", type=Path)
         elif op == "verify-stage":
@@ -291,17 +315,21 @@ def main():
             command.add_argument("directory", type=Path)
             if op == "check":
                 command.add_argument("admin_sha256")
-        if op in ("request-review", "verify-review", "verify-stage"):
+        if op in ("request-review", "verify-review", "verify-stage", "propose-pin"):
             command.add_argument("source_revision")
             command.add_argument("packaging_image_sha256")
-        if op in ("verify-review", "verify-stage"):
+        if op in ("verify-review", "verify-stage", "propose-pin"):
             command.add_argument("reviewer_public_key_hex")
             command.add_argument("signature", type=Path)
     args = parser.parse_args()
-    if args.command in ("compare", "request-review"):
+    if args.command in ("compare", "request-review", "propose-pin"):
         manifest = compare(args.first.absolute(), args.second.absolute())
         if args.command == "compare":
             sys.stdout.buffer.write(encode(manifest))
+        elif args.command == "propose-pin":
+            proposal = propose_pin(manifest, args.source_revision, args.packaging_image_sha256,
+                                   args.reviewer_public_key_hex, args.signature)
+            sys.stdout.buffer.write(encode(proposal))
         else:
             sys.stdout.buffer.write(review_request(manifest, args.source_revision, args.packaging_image_sha256))
         return

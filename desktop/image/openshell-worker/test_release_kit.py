@@ -70,8 +70,16 @@ class Release(unittest.TestCase):
         other, seal = self.package_pair()
         source, toolchain = "1" * 40, "2" * 64
 
+        # Exercise the command against an unpinned fixture even after the
+        # repository launcher moves to a separately reviewed release pin.
+        recipe = self.base / "review"
+        shutil.copytree(kit.HERE, recipe)
+        launcher = recipe / "worker.py"
+        launcher.write_bytes(b"def require(ok):\n    if not ok: raise ValueError()\nQUALIFIED_SHA256 = None\n")
+        original = launcher.read_bytes()
+
         def invoke(*args, accept=True):
-            result = subprocess.run([sys.executable, "-IB", kit.__file__, *args], timeout=10, capture_output=True)
+            result = subprocess.run([sys.executable, "-IB", recipe / "release_kit.py", *args], timeout=10, capture_output=True)
             if accept:
                 self.assertEqual(result.returncode, 0, result.stderr)
             else:
@@ -97,16 +105,37 @@ class Release(unittest.TestCase):
         invoke(*verify, accept=False)
         signature.write_bytes(signer.sign(request))
         invoke(*verify)
+        propose = ("propose-pin", self.out, other, source, toolchain, reviewer, signature)
+        proposal = json.loads(invoke(*propose))
+        self.assertEqual(proposal["requestSHA256"], hashlib.sha256(request).hexdigest())
+        self.assertEqual(launcher.read_bytes(), original)
+        before, after = proposal["change"].splitlines()
+        self.assertEqual(before, "-QUALIFIED_SHA256 = None")
+        self.assertEqual(after, f'+QUALIFIED_SHA256 = "{body["manifest"]["entrySHA256"]}"')
+        launcher.write_bytes(original.replace(before[1:].encode(), after[1:].encode()))
+        final = invoke("compare", self.out, other)
+        self.assertEqual(proposal["proposedManifest"], json.loads(final))
+        self.assertEqual(proposal["proposedManifestSHA256"], hashlib.sha256(final).hexdigest())
+        signature.write_bytes(signer.sign(invoke("request-review", self.out, other, source, toolchain)))
+        invoke(*propose, accept=False)
+        launcher.write_bytes(original + b"QUALIFIED_SHA256 = None\n")
+        signature.write_bytes(signer.sign(invoke("request-review", self.out, other, source, toolchain)))
+        invoke(*propose, accept=False)
+        launcher.write_bytes(original)
+        signature.write_bytes(signer.sign(request))
         invoke("verify-review", other, "3"*40, toolchain, reviewer, signature, accept=False)
         invoke("verify-review", other, source, "4"*64, reviewer, signature, accept=False)
         signature.write_bytes(Ed25519PrivateKey.generate().sign(request))
         invoke(*verify, accept=False)
+        invoke(*propose, accept=False)
         signature.write_bytes(signer.sign(invoke("compare", self.out, other)))
         invoke(*verify, accept=False)
         signature.write_bytes(signer.sign(request))
         (other / "openshell-gateway").write_bytes(b"different runtime")
         seal(other)
         invoke(*verify, accept=False)
+        invoke(*propose, accept=False)
+        self.assertEqual(launcher.read_bytes(), original)
 
     def test_staged_release_requires_both_reviews_and_exact_installed_outputs(self):
         other, seal = self.package_pair()

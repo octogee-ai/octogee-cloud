@@ -56,6 +56,27 @@ python3 -IB release_kit.py verify-review "$FIRST" "$SOURCE_REVISION" \
 
 Stop on any mismatch, revoked key, missing approval or ambiguous source. A matching signature only records review of this package. It cannot qualify a base image, modify the launcher or grant access. A separate reviewed change must pin the entry digest in `worker.py`. Regenerate and review the resulting changed manifest before staging. Never use a CI fixture digest as an approved release pin. Verify boot, recovery and withdrawal separately under the [worker image procedure](openshell-worker-image.md).
 
+## Prepare a launcher proposal
+
+The operator signed off on the proposed workspace-only package. [Hosted reproduction run 52115890505](https://github.com/octogee-ai/octogee-cloud/actions/runs/52115890505) independently matched the recorded request. That signoff covers this candidate only. Release authority still requires the detached reviewer signature, a separately reviewed launcher change and boot qualification.
+
+| December 26 candidate | SHA-256 |
+| --- | --- |
+| Gateway archive | `7bc66d05fce1f374f5d1b3a03b85ffb3feeb89a90c3caec60fed597b7577b6b5` |
+| Runtime payload | `39dcd9a1f127d938576a8ab8bea02a88c31c3a59d9b551f7cfd48fac5d7b1e1e` |
+| Entry | `cf996d9369cc5d11cb164524a115d4320c3785cdccd1a932014aece342c56678` |
+| Unpinned manifest | `3ca4c52dce3892319f08633a76de84fcf37ee07de38e8c27ca7142625bcc6d47` |
+| Original request | `e5ab226ec3b3054f9a8d497691a9cf01dc5c8108e9c6357713b22723799a4ed7` |
+
+After receiving the authorized signature, run the following command from the trusted unpinned recipe directory.
+
+```sh
+python3 -IB release_kit.py propose-pin "$FIRST" "$SECOND" "$SOURCE_REVISION" \
+  "$PACKAGING_IMAGE_SHA256" "$TRUSTED_REVIEWER_KEY_HEX" "$SIGNATURE_FILE"
+```
+
+The command compares both packages and verifies the signature over the original canonical request. It writes a JSON proposal to standard output with the request digest, one-line launcher change, proposed manifest and proposed manifest digest. It leaves the checkout and packages unchanged. Compare the request digest with the independently verified original and review the proposed change. Never feed proposal output directly into staging as an approved digest.
+
 ## Verify the staged worker files after the pin review
 
 The signed request binds the original **unpinned** launcher. The post-review manifest changes when the launcher is pinned. Keep both records. The current request is unsigned and the current launcher will fail this check.
