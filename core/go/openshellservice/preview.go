@@ -109,17 +109,18 @@ func (s *auditSnapshot) read(ctx context.Context, tx pgx.Tx, q usage.Query, even
 		}
 		// The owner replay cap and structural checks cover all history.
 		// Only in-scope results depend on retained placement bindings.
-		if r.FromMS == r.ToMS && (r.FromMS == q.FromMS || r.FromMS == q.ToMS) {
+		inWindow := r.FromMS < q.ToMS && (r.ToMS > q.FromMS || r.FromMS == q.FromMS)
+		if nearBoundary(r, q) {
 			if boundaries == nil {
 				boundaries = boundarySessions(events)
 			}
-			// A point observation belongs to the closing window only
-			// when its metered session actually ended there. An orphan
-			// stays in the opening window and fails reconciliation.
-			if boundaries[r.SessionID].closedBy(r) != (r.FromMS == q.ToMS) {
-				continue
+			// Only a matched session can move an observation across an
+			// edge. Orphans retain their raw interval and block comparison.
+			if pair := boundaries[r.SessionID]; pair.matches(r) {
+				inWindow = pair.start.UnixMS < q.ToMS && pair.stop.UnixMS > q.FromMS
 			}
-		} else if r.ToMS <= q.FromMS || r.FromMS >= q.ToMS {
+		}
+		if !inWindow {
 			continue
 		}
 		key := sha256.Sum256([]byte(r.SessionID))
@@ -139,7 +140,17 @@ type boundarySession struct {
 	ambiguous   bool
 }
 
-// Index only when a controller callback rounded to a point at a query edge.
+func nearBoundary(r usage.AuditReceipt, q usage.Query) bool {
+	return r.ToMS >= q.FromMS-callbackSlackMS && r.FromMS <= q.ToMS+callbackSlackMS &&
+		(r.FromMS <= q.FromMS+callbackSlackMS || r.ToMS >= q.ToMS-callbackSlackMS)
+}
+
+func withinSession(r usage.AuditReceipt, start, stop int64) bool {
+	return r.FromMS >= start-callbackSlackMS && r.ToMS <= stop+callbackSlackMS &&
+		r.ToMS-r.FromMS <= stop-start+callbackSlackMS
+}
+
+// Index only when the callback could be rounded across a query edge.
 // The journal may be unordered. A bare stop is insufficient to move a
 // receipt into a previous window, and a controller session cannot resume.
 func boundarySessions(events []usage.Event) map[string]boundarySession {
@@ -162,10 +173,10 @@ func boundarySessions(events []usage.Event) map[string]boundarySession {
 	return m
 }
 
-func (p boundarySession) closedBy(r usage.AuditReceipt) bool {
+func (p boundarySession) matches(r usage.AuditReceipt) bool {
 	a, b := p.start, p.stop
 	if p.ambiguous || a == nil || b == nil || a.AttemptID != b.AttemptID || a.Sequence >= b.Sequence ||
-		a.UnixMS >= b.UnixMS || b.UnixMS > r.FromMS || b.UnixMS < r.FromMS-callbackSlackMS ||
+		a.UnixMS >= b.UnixMS || !withinSession(r, a.UnixMS, b.UnixMS) ||
 		b.UnixMS-a.UnixMS != b.MonotonicMS-a.MonotonicMS {
 		return false
 	}
@@ -198,8 +209,7 @@ func (j *auditEvents) matches(r usage.AuditReceipt, active int64) bool {
 		w.AttemptID == z.AttemptID && a.AttemptID == b.AttemptID && a.SessionID == r.SessionID && b.SessionID == r.SessionID &&
 		// Active time is projected from this exact pair on one anchored
 		// journal clock. Only the callback sampled an independent clock.
-		b.MonotonicMS-a.MonotonicMS == active && r.FromMS >= a.UnixMS-callbackSlackMS &&
-		r.ToMS <= b.UnixMS+callbackSlackMS && r.ToMS-r.FromMS <= active+callbackSlackMS
+		b.MonotonicMS-a.MonotonicMS == active && withinSession(r, a.UnixMS, b.UnixMS)
 }
 
 func (s auditSnapshot) reconcile(w WitnessedReport) (AuditPreview, error) {
@@ -248,7 +258,7 @@ func (s auditSnapshot) reconcile(w WitnessedReport) (AuditPreview, error) {
 	for _, session := range w.Report.Sessions {
 		r, ok := s.receipts[session.SessionID]
 		j := jobs[session.SessionID]
-		if !ok || !j.matches(r, session.ActiveMS) || r.FromMS < q.FromMS || r.ToMS > q.ToMS {
+		if !ok || !j.matches(r, session.ActiveMS) {
 			return AuditPreview{}, pool.ErrConflict
 		}
 		if err := enc.Encode(r); err != nil {

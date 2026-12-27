@@ -164,6 +164,11 @@ func previewAudits(t *testing.T, s *Service, a UsageArchive, q usage.Query, proo
 		e := rows[i]
 		e.UnixMS += 3000
 		e.MonotonicMS += 3000
+		if i == 0 {
+			// Allow the next report to open exactly at both starts.
+			e.UnixMS = rows[1].UnixMS + 3000
+			e.MonotonicMS = rows[1].MonotonicMS + 3000
+		}
 		e.Sequence = int64(len(rows) + len(again) + 1)
 		e.AttemptID = "run-c"
 		if e.SessionID != "" {
@@ -202,6 +207,26 @@ func previewAudits(t *testing.T, s *Service, a UsageArchive, q usage.Query, proo
 		add("a", 97, 1250)
 		if _, err := a.PreviewAudit(ctx, q, proofs, p); err == nil {
 			t.Fatal("excessive callback drift accepted")
+		}
+	})
+	t.Run("rounded edges", func(t *testing.T) {
+		t.Cleanup(func() {
+			add("b", 511, 1800)
+			add("c", 3300, 3300)
+		})
+		add("b", 1700, 2002)
+		add("c", 3099, 3300)
+		for _, edge := range []int64{rows[6].UnixMS, again[1].UnixMS} {
+			left, right := q, q
+			left.ToMS, right.FromMS = edge, edge
+			previous, err := a.PreviewAudit(ctx, left, proofs, p)
+			if err != nil || previous.AuditMS != 1302 || previous.BuilderSeconds != "1.901" {
+				t.Errorf("closing report at %d lost measured operation: %v", edge, err)
+			}
+			next, err := a.PreviewAudit(ctx, right, proofs, p)
+			if err != nil || next.AuditMS != 201 || next.BuilderSeconds != "1.150" {
+				t.Errorf("opening report at %d lost measured operation: %v", edge, err)
+			}
 		}
 	})
 	t.Run("adjacent windows", func(t *testing.T) {
