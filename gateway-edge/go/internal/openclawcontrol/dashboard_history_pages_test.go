@@ -347,6 +347,26 @@ func TestDashboardHistoryPassesAThreadLargerThanTheReadBudget(t *testing.T) {
 	}
 }
 
+func TestDashboardHistoryKeepsAnAnswerWholeWhenALaterPageMeetsAnOversizedThread(t *testing.T) {
+	root, busy := postID("d"), postID("b")
+	c := newHistoryChannel(t,
+		fixtureDashboardPost(busy, dashboardHuman, "other", 8), fixtureDashboardPost(root, dashboardHuman, "question", 9),
+		fixtureReply(postID("f"), root, dashboardAgent, "first", 10), fixtureReply(postID("g"), root, dashboardAgent, "second", 400),
+		fixtureReceipt(postID("h"), root, root, "run-1", 401, postID("f"), postID("g")),
+	)
+	want := []string{"other", "question"}
+	for i := range 60 {
+		c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", 1000+i), dashboardHuman, strconv.Itoa(i), 330+i))
+		want = append(want, strconv.Itoa(i))
+	}
+	for i := range 220 {
+		p := fixtureReply(fmt.Sprintf("%026d", i), busy, dashboardAgent, strings.Repeat("a", 40<<10), 100+i)
+		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
+		c.posts = append(c.posts, p)
+	}
+	c.expect(c.all(c.open(nativeTurn(1000, "")), 40), append(want, "first\n\nsecond")...)
+}
+
 func TestDashboardHistorySendsAnEmptyListWhenAPageHoldsOnlyActivity(t *testing.T) {
 	root := postID("d")
 	c := newHistoryChannel(t, fixtureDashboardPost(root, dashboardAgent, "Answer committed", 1))

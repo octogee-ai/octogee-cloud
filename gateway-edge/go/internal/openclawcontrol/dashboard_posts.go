@@ -178,12 +178,9 @@ func (s *dashboardScan) newerThan(timestamp int64) string {
 	return anchor
 }
 
-// Receipts precede the answers they describe in a scan. Without whole threads,
-// a later page needs those whose human turn it has yet to reach.
+// A later page may have to skip threads, so give it the receipts whose human
+// turn it has yet to reach.
 func (s *dashboardScan) openReceipts(r *dashboardHistoryRequest, agent string, timestamp int64) []string {
-	if !s.skipThreads && len(r.receipts) == 0 {
-		return nil
-	}
 	var open []string
 	for id, p := range s.posts {
 		if c, ok := r.validCommit(p, agent); ok && s.posts[c.InputPostID].Created <= timestamp {
