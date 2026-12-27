@@ -311,4 +311,54 @@ func TestSSEUsageCollectorLargeToolCallDoesNotCollapseToOneToken(t *testing.T) {
 			t.Fatalf("expected ReceivedBytes-based output token fallback (>100000) when message_delta absent after overflow, got %+v", metered.Usage)
 		}
 	})
+
+	t.Run("oversized SSE comment before message_start output_tokens=1 and oversized tool call does not classify message_start as final usage", func(t *testing.T) {
+		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
+		oversizedComment := ": " + largeJSON + "\n\n"
+		startEvt := "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_comment\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n"
+		oversizedToolEvt := "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON + "\"}}\n\n"
+
+		if err := collector.Push([]byte(oversizedComment)); err == nil {
+			t.Fatal("expected overflow error on oversized SSE comment")
+		}
+		if err := collector.Push([]byte(startEvt)); err != nil {
+			t.Fatalf("message_start push: %v", err)
+		}
+		if err := collector.Push([]byte(oversizedToolEvt)); err == nil {
+			t.Fatal("expected overflow error on oversized tool call chunk")
+		}
+		collector.Finish()
+
+		metered := collector.ToMeteredUsage(false, 400)
+		if metered.Usage == nil || metered.Usage.OutputTokens <= 100_000 {
+			t.Fatalf("expected ReceivedBytes-based output token fallback (>100000) when message_start followed overflow without message_delta, got %+v", metered.Usage)
+		}
+	})
+
+	t.Run("aborted stream after overflow and trailing final usage bills exact provider output count", func(t *testing.T) {
+		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
+		startEvt := "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_abort_final\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n"
+		oversizedPart1 := "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON
+		oversizedPart2 := "\"}}\n\n"
+		endEvt := "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":500}}\n\n"
+
+		if err := collector.Push([]byte(startEvt)); err != nil {
+			t.Fatalf("start push: %v", err)
+		}
+		if err := collector.Push([]byte(oversizedPart1)); err == nil {
+			t.Fatal("expected overflow error on oversized tool call chunk")
+		}
+		if err := collector.Push([]byte(oversizedPart2)); err != nil {
+			t.Fatalf("tail of oversized event push: %v", err)
+		}
+		if err := collector.Push([]byte(endEvt)); err != nil {
+			t.Fatalf("trailing message_delta push: %v", err)
+		}
+		collector.Finish()
+
+		metered := collector.ToMeteredUsage(true, 400)
+		if metered.Usage == nil || metered.Usage.InputTokens != 50 || metered.Usage.OutputTokens != 500 {
+			t.Fatalf("expected exact final provider usage {Input:50 Output:500} on abort after overflow, got %+v", metered.Usage)
+		}
+	})
 }

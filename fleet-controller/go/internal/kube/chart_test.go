@@ -318,4 +318,26 @@ func TestAuthSecretEnsurerEnsureGatewayTurnCapabilitySecret(t *testing.T) {
 	if !pubKey1.Equal(priv.Public().(ed25519.PublicKey)) {
 		t.Fatal("private key does not match returned public key")
 	}
+
+	// Custom secretName provisions/reads that exact secret without touching the default per-gateway secret.
+	customPub, customKID, err := ensurer.EnsureGatewayTurnCapabilitySecretNamed(context.Background(), "gw-ns", "gw-3", "  custom-turn-cap-secret  ")
+	if err != nil || customPub == "" || customKID == "" {
+		t.Fatalf("custom EnsureGatewayTurnCapabilitySecretNamed failed: pub=%q kid=%q err=%v", customPub, customKID, err)
+	}
+	if _, ok := secrets["/api/v1/namespaces/gw-ns/secrets/custom-turn-cap-secret"]; !ok {
+		t.Fatal("expected custom-turn-cap-secret to be created")
+	}
+	if _, ok := secrets["/api/v1/namespaces/gw-ns/secrets/"+DefaultGatewayTurnCapabilitySecretName("gw-3")]; ok {
+		t.Fatal("must not create default per-gateway secret when custom secretName is specified")
+	}
+	// Calling again returns the same custom keypair.
+	customPubAgain, customKIDAgain, err := ensurer.EnsureGatewayTurnCapabilitySecretNamed(context.Background(), "gw-ns", "gw-3", "custom-turn-cap-secret")
+	if err != nil || customPubAgain != customPub || customKIDAgain != customKID {
+		t.Fatalf("custom idempotency failed: (%q,%q) vs (%q,%q) err=%v", customPubAgain, customKIDAgain, customPub, customKID, err)
+	}
+	// Empty/whitespace secretName falls back to default per-gateway secret name.
+	fallbackPub, fallbackKID, err := ensurer.EnsureGatewayTurnCapabilitySecretNamed(context.Background(), "gw-ns", "gw-1", "   ")
+	if err != nil || fallbackPub != pub1 || fallbackKID != kid1 {
+		t.Fatalf("whitespace fallback failed: (%q,%q) vs (%q,%q) err=%v", fallbackPub, fallbackKID, pub1, kid1, err)
+	}
 }

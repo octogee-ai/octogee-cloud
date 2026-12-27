@@ -534,7 +534,9 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 		return SnapshotRef{}, claimErr
 	}
 
-	if err := scaleGatewayDeploymentWithPrecondition(ctx, d.client, ns, target.GatewayID, 0, preScale.DeploymentUID, preScale.DeploymentResourceVersion, nil); err != nil {
+	if err := scaleGatewayDeploymentWithPrecondition(ctx, d.client, ns, target.GatewayID, 0, preScale.DeploymentUID, preScale.DeploymentResourceVersion, map[string]any{
+		GKEPodSnapshotAnnotation: nil,
+	}); err != nil {
 		// Never delete the Ready PodSnapshot (Restore only requires PodSnapshot,
 		// so an overlapping attempt that already adopted snapName never loses data).
 		// On a definite non-commit (400/403/422 or 409 Conflict):
@@ -929,11 +931,75 @@ func (d *GKEPodSnapshotDriver) Restore(ctx context.Context, target GatewaySleepT
 	}, nil
 }
 
-func (d *GKEPodSnapshotDriver) ClearRestoreAnnotation(ctx context.Context, target GatewaySleepTarget) error {
+func deploymentTemplateAnnotation(obj kube.K8sObject, key string) (string, bool) {
+	tmpl, ok := obj.Spec["template"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	meta, ok := tmpl["metadata"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	ann, ok := meta["annotations"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	raw, exists := ann[key]
+	if !exists || raw == nil {
+		return "", false
+	}
+	val, ok := raw.(string)
+	if !ok {
+		return "", false
+	}
+	return strings.TrimSpace(val), true
+}
+
+func (d *GKEPodSnapshotDriver) ClearRestoreAnnotation(ctx context.Context, target GatewaySleepTarget, expectedSnapshotID string) error {
 	if strings.TrimSpace(target.GatewayID) == "" {
 		return nil
 	}
 	ns := defaultNamespace(target.Namespace)
+
+	var dep kube.K8sObject
+	found, err := d.client.Get(ctx, deploymentPath(ns, target.GatewayID), &dep)
+	if err != nil {
+		return fmt.Errorf("read deployment %s/%s before clearing restore annotation: %w", ns, gatewayDeploymentName(target.GatewayID), err)
+	}
+	if !found {
+		return nil
+	}
+	// Never mutate the pod template of a running Deployment: changing template
+	// annotations while replicas > 0 triggers a second rollout that replaces
+	// the freshly restored pod with a cold pod.
+	if deploymentSpecReplicas(dep) != 0 {
+		return nil
+	}
+	curAnn, hasAnn := deploymentTemplateAnnotation(dep, GKEPodSnapshotAnnotation)
+	if !hasAnn || curAnn == "" {
+		return nil
+	}
+	if expected := strings.TrimSpace(expectedSnapshotID); expected != "" && curAnn != expected {
+		return nil
+	}
+
+	depUID := strings.TrimSpace(dep.Metadata.UID)
+	depRV := strings.TrimSpace(dep.Metadata.ResourceVersion)
+
+	workload, err := InspectGatewayWorkload(ctx, d.client, ns, target.GatewayID, d.edgePort)
+	if err != nil {
+		return fmt.Errorf("inspect workload %s/%s before clearing restore annotation: %w", ns, gatewayDeploymentName(target.GatewayID), err)
+	}
+	if !workload.DeploymentExists || !workload.IsFullyStopped() {
+		return nil
+	}
+	if depUID != "" && workload.DeploymentUID != depUID {
+		return nil
+	}
+	if depRV != "" && workload.DeploymentResourceVersion != depRV {
+		return nil
+	}
+
 	patch := map[string]any{
 		"spec": map[string]any{
 			"template": map[string]any{
@@ -945,8 +1011,18 @@ func (d *GKEPodSnapshotDriver) ClearRestoreAnnotation(ctx context.Context, targe
 			},
 		},
 	}
+	meta := map[string]any{}
+	if depUID != "" {
+		meta["uid"] = depUID
+	}
+	if depRV != "" {
+		meta["resourceVersion"] = depRV
+	}
+	if len(meta) > 0 {
+		patch["metadata"] = meta
+	}
 	if err := d.client.PatchJSONMerge(ctx, deploymentPath(ns, target.GatewayID), patch, nil); err != nil {
-		if kube.IsNotFoundError(err) {
+		if kube.IsNotFoundError(err) || kube.IsConflictError(err) {
 			return nil
 		}
 		return fmt.Errorf("clear pod snapshot annotation on %s/%s: %w", ns, gatewayDeploymentName(target.GatewayID), err)
@@ -954,51 +1030,129 @@ func (d *GKEPodSnapshotDriver) ClearRestoreAnnotation(ctx context.Context, targe
 	return nil
 }
 
-func findGSURI(v any) (bucket, prefix string) {
-	switch val := v.(type) {
-	case string:
-		trimmed := strings.TrimSpace(val)
-		if rest, ok := strings.CutPrefix(trimmed, "gs://"); ok {
-			b, p, _ := strings.Cut(rest, "/")
-			b = strings.TrimSpace(b)
-			p = strings.TrimLeft(strings.TrimSpace(p), "/")
-			if b != "" && p != "" {
-				return b, p
-			}
-		}
-	case map[string]any:
-		for _, child := range val {
-			if b, p := findGSURI(child); b != "" && p != "" {
-				return b, p
-			}
-		}
-	case []any:
-		for _, child := range val {
-			if b, p := findGSURI(child); b != "" && p != "" {
-				return b, p
-			}
-		}
+var (
+	podSnapshotStatusURIFields = []string{
+		"snapshotPath",
+		"storageLocation",
+		"gcsUri",
+		"gcsPath",
+		"location",
 	}
-	return "", ""
+	podSnapshotSpecURIFields = []string{
+		"storageLocation",
+		"snapshotPath",
+		"gcsUri",
+		"gcsPath",
+		"location",
+	}
+)
+
+func parseGSURI(raw string) (bucket, prefix string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	rest, hasPrefix := strings.CutPrefix(trimmed, "gs://")
+	if !hasPrefix {
+		return "", "", false
+	}
+	b, p, _ := strings.Cut(rest, "/")
+	b = strings.TrimSpace(b)
+	p = strings.Trim(strings.TrimSpace(p), "/")
+	if b == "" || p == "" {
+		return "", "", false
+	}
+	return b, p, true
 }
 
-func extractPodSnapshotGCSLocation(snap map[string]any, defaultBucket, snapID string) (string, string) {
+func gcsPrefixMatchesSnapshotName(prefix, snapID string) bool {
+	snapID = strings.TrimSpace(snapID)
+	if snapID == "" || strings.Contains(snapID, "/") || snapID == "." || snapID == ".." {
+		return false
+	}
+	clean := strings.Trim(strings.TrimSpace(prefix), "/")
+	if clean == "" {
+		return false
+	}
+	matched := false
+	for _, seg := range strings.Split(clean, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		if seg == snapID {
+			matched = true
+		}
+	}
+	return matched
+}
+
+func gcsObjectMatchesSnapshotPrefix(objectName, prefix string) bool {
+	clean := strings.Trim(strings.TrimSpace(prefix), "/")
+	if clean == "" {
+		return false
+	}
+	return objectName == clean || strings.HasPrefix(objectName, clean+"/")
+}
+
+func extractPodSnapshotGCSLocation(snap map[string]any, defaultBucket, snapID string) (string, string, error) {
+	snapID = strings.TrimSpace(snapID)
 	if snap != nil {
 		if status, ok := snap["status"].(map[string]any); ok {
-			if b, p := findGSURI(status); b != "" && p != "" {
-				return b, p
+			for _, field := range podSnapshotStatusURIFields {
+				raw, ok := status[field].(string)
+				if !ok {
+					continue
+				}
+				trimmed := strings.TrimSpace(raw)
+				if !strings.HasPrefix(trimmed, "gs://") {
+					continue
+				}
+				b, p, valid := parseGSURI(trimmed)
+				if !valid {
+					return "", "", fmt.Errorf("PodSnapshot %q has invalid GCS URI in status.%s: %q", snapID, field, trimmed)
+				}
+				if !gcsPrefixMatchesSnapshotName(p, snapID) {
+					return "", "", fmt.Errorf("PodSnapshot %q status.%s location gs://%s/%s does not match expected snapshot name", snapID, field, b, p)
+				}
+				return b, p, nil
 			}
 			b, _ := status["gcsBucket"].(string)
 			p, _ := status["gcsPrefix"].(string)
-			if strings.TrimSpace(b) != "" && strings.TrimSpace(p) != "" {
-				return strings.TrimSpace(b), strings.TrimLeft(strings.TrimSpace(p), "/")
+			b = strings.TrimSpace(b)
+			p = strings.Trim(strings.TrimSpace(p), "/")
+			if b != "" && p != "" {
+				if !gcsPrefixMatchesSnapshotName(p, snapID) {
+					return "", "", fmt.Errorf("PodSnapshot %q status.gcsBucket/gcsPrefix location gs://%s/%s does not match expected snapshot name", snapID, b, p)
+				}
+				return b, p, nil
+			}
+		}
+		if spec, ok := snap["spec"].(map[string]any); ok {
+			for _, field := range podSnapshotSpecURIFields {
+				raw, ok := spec[field].(string)
+				if !ok {
+					continue
+				}
+				trimmed := strings.TrimSpace(raw)
+				if !strings.HasPrefix(trimmed, "gs://") {
+					continue
+				}
+				b, p, valid := parseGSURI(trimmed)
+				if !valid {
+					return "", "", fmt.Errorf("PodSnapshot %q has invalid GCS URI in spec.%s: %q", snapID, field, trimmed)
+				}
+				if !gcsPrefixMatchesSnapshotName(p, snapID) {
+					return "", "", fmt.Errorf("PodSnapshot %q spec.%s location gs://%s/%s does not match expected snapshot name", snapID, field, b, p)
+				}
+				return b, p, nil
 			}
 		}
 	}
+	defaultBucket = strings.TrimSpace(defaultBucket)
 	if defaultBucket != "" && snapID != "" {
-		return defaultBucket, snapID
+		if !gcsPrefixMatchesSnapshotName(snapID, snapID) {
+			return "", "", fmt.Errorf("refusing GCS snapshot delete for invalid snapshot ID %q", snapID)
+		}
+		return defaultBucket, snapID, nil
 	}
-	return "", ""
+	return "", "", nil
 }
 
 func newDefaultGCSObjectDeleter(baseClient *http.Client) func(ctx context.Context, bucket, prefix string) error {
@@ -1020,7 +1174,7 @@ func newDefaultGCSObjectDeleter(baseClient *http.Client) func(ctx context.Contex
 	}
 	return func(ctx context.Context, bucket, prefix string) error {
 		bucket = strings.TrimSpace(bucket)
-		prefix = strings.TrimLeft(strings.TrimSpace(prefix), "/")
+		prefix = strings.Trim(strings.TrimSpace(prefix), "/")
 		if bucket == "" || prefix == "" {
 			return nil
 		}
@@ -1059,7 +1213,7 @@ func newDefaultGCSObjectDeleter(baseClient *http.Client) func(ctx context.Contex
 				return fmt.Errorf("list snapshot GCS objects %s/%s failed: status=%d err=%v", bucket, prefix, resp.StatusCode, decodeErr)
 			}
 			for _, item := range page.Items {
-				if strings.HasPrefix(item.Name, prefix) && item.Generation != "" {
+				if gcsObjectMatchesSnapshotPrefix(item.Name, prefix) && item.Generation != "" {
 					targets = append(targets, item)
 				}
 			}
@@ -1107,8 +1261,14 @@ func (d *GKEPodSnapshotDriver) DeleteSnapshot(ctx context.Context, target Gatewa
 			}
 			var bucket, prefix string
 			if found {
-				bucket, prefix = extractPodSnapshotGCSLocation(snap, d.storageBucket, snapID)
+				bucket, prefix, err = extractPodSnapshotGCSLocation(snap, d.storageBucket, snapID)
+				if err != nil {
+					return fmt.Errorf("resolve backing GCS snapshot for %s/%s: %w", ns, snapID, err)
+				}
 			} else if d.storageBucket != "" {
+				if !gcsPrefixMatchesSnapshotName(snapID, snapID) {
+					return fmt.Errorf("refusing GCS snapshot delete for invalid snapshot ID %q", snapID)
+				}
 				bucket, prefix = d.storageBucket, snapID
 			}
 			if bucket != "" && prefix != "" {

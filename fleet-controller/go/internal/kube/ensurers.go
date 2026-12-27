@@ -201,10 +201,11 @@ func parseExistingTurnCapabilitySecret(obj map[string]any) (pubPEM, kid string, 
 	return derivedPubPEM, turncap.KeyIDFromPublicKey(pub), true
 }
 
-// EnsureGatewayTurnCapabilitySecret idempotently provisions a unique Ed25519
-// signing keypair for gatewayID inside namespace so gateways never share a
+// EnsureGatewayTurnCapabilitySecretNamed idempotently ensures an Ed25519
+// signing keypair in secretName (falling back to the default per-gateway secret
+// name when empty) for gatewayID inside namespace so gateways never share a
 // global signing key.
-func (e *AuthSecretEnsurer) EnsureGatewayTurnCapabilitySecret(ctx context.Context, namespace, gatewayID string) (pubPEM, kid string, err error) {
+func (e *AuthSecretEnsurer) EnsureGatewayTurnCapabilitySecretNamed(ctx context.Context, namespace, gatewayID, secretName string) (pubPEM, kid string, err error) {
 	if e == nil || e.Client == nil {
 		return "", "", errors.New("auth secret ensurer client is nil")
 	}
@@ -212,7 +213,10 @@ func (e *AuthSecretEnsurer) EnsureGatewayTurnCapabilitySecret(ctx context.Contex
 	if gatewayID == "" {
 		return "", "", errors.New("gatewayID is required")
 	}
-	secretName := DefaultGatewayTurnCapabilitySecretName(gatewayID)
+	secretName = strings.TrimSpace(secretName)
+	if secretName == "" {
+		secretName = DefaultGatewayTurnCapabilitySecretName(gatewayID)
+	}
 	obj, found, err := e.Client.GetResource(ctx, "v1", "Secret", namespace, secretName)
 	if err != nil {
 		return "", "", err
@@ -266,6 +270,13 @@ func (e *AuthSecretEnsurer) EnsureGatewayTurnCapabilitySecret(ctx context.Contex
 		return "", "", err
 	}
 	return pubPEM, kid, nil
+}
+
+// EnsureGatewayTurnCapabilitySecret idempotently provisions a unique Ed25519
+// signing keypair for gatewayID inside namespace using the default per-gateway
+// secret name.
+func (e *AuthSecretEnsurer) EnsureGatewayTurnCapabilitySecret(ctx context.Context, namespace, gatewayID string) (pubPEM, kid string, err error) {
+	return e.EnsureGatewayTurnCapabilitySecretNamed(ctx, namespace, gatewayID, "")
 }
 
 type ServiceAccountEnsurer struct {

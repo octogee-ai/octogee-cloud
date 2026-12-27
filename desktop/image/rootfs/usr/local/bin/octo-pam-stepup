@@ -24,21 +24,35 @@ OCTO_UID = 1000
 
 
 def _read_verified_file(path, expected_uid=0, max_forbidden_bits=0o022):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        st = os.lstat(path)
+        fd = os.open(path, flags)
     except OSError:
         return None
-    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-        return None
-    if expected_uid is not None and st.st_uid != expected_uid:
-        return None
-    if (st.st_mode & max_forbidden_bits) != 0:
-        return None
     try:
-        with open(path, encoding="utf-8") as handle:
-            return handle.read(65536)
-    except OSError:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if expected_uid is not None and st.st_uid != expected_uid:
+            return None
+        if (st.st_mode & max_forbidden_bits) != 0:
+            return None
+        chunks = []
+        remaining = 65536
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
         return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _require_root_ownership():
@@ -92,16 +106,19 @@ def load_builder_identity(identity_file=None, allow_insecure_http=False):
 
 
 def read_stepup_token(stdin_stream=None, token_file=None):
-    stream = sys.stdin if stdin_stream is None else stdin_stream
-    raw_stdin = stream.read()
-    token = raw_stdin.rstrip("\x00\r\n").strip()
-    if token:
-        return token
     is_root = _require_root_ownership()
     path = DEFAULT_STEPUP_TOKEN_FILE if (is_root or token_file is None) else token_file
     expected_uid = OCTO_UID if (is_root or token_file is None) else None
     raw = _read_verified_file(path, expected_uid=expected_uid, max_forbidden_bits=0o077)
-    return raw.strip() if raw else ""
+    if raw:
+        token = raw.strip()
+        if token:
+            return token
+    stream = sys.stdin if stdin_stream is None else stdin_stream
+    if hasattr(stream, "isatty") and stream.isatty():
+        return ""
+    raw_stdin = stream.read(32769)
+    return raw_stdin.rstrip("\x00\r\n").strip()
 
 
 def verify_stepup_token(token, identity, now_fn=time.time, allow_insecure_http=False, urlopen_fn=urllib.request.urlopen):
@@ -145,10 +162,52 @@ def verify_stepup_token(token, identity, now_fn=time.time, allow_insecure_http=F
     return -30 <= age < MAX_AUTH_AGE_SECONDS
 
 
+def stage_stepup_token(stdin_stream=None, token_file=None):
+    is_root = _require_root_ownership()
+    path = DEFAULT_STEPUP_TOKEN_FILE if (is_root or token_file is None) else token_file
+    stream = sys.stdin if stdin_stream is None else stdin_stream
+    if hasattr(stream, "isatty") and stream.isatty():
+        return 1
+    token = stream.read(32769).rstrip("\x00\r\n").strip()
+    if not token or len(token) > 32768 or any(c.isspace() for c in token):
+        return 1
+    parent = os.path.dirname(path) or "."
+    if not os.path.isdir(parent):
+        return 1
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = -1
+    try:
+        fd = os.open(tmp_path, flags, 0o600)
+        os.fchmod(fd, 0o600)
+        payload = (token + "\n").encode("utf-8")
+        written = 0
+        while written < len(payload):
+            written += os.write(fd, payload[written:])
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, path)
+        return 0
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        return 1
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def main(argv=None, mode_file=None, identity_file=None, token_file=None, stdin_stream=None, now_fn=time.time, allow_insecure_http=False, urlopen_fn=urllib.request.urlopen):
     args = sys.argv[1:] if argv is None else argv
     if args == ["--is-passwordless"]:
         return 0 if is_passwordless_enabled(mode_file=mode_file) else 1
+    if args == ["--stage-token"]:
+        return stage_stepup_token(stdin_stream=stdin_stream, token_file=token_file)
 
     pam_user = os.environ.get("PAM_USER", "").strip()
     if pam_user and pam_user != "octo":

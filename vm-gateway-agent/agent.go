@@ -381,11 +381,10 @@ func SyncDesktopVNCAuth(deps *VmAgentDeps) error {
 		return deps.Fs.Remove(targetFile)
 	}
 	curRaw, err := deps.Fs.ReadFile(targetFile)
-	if err == nil && curRaw != nil && *curRaw == *srcRaw {
-		return nil
-	}
-	if err := deps.Fs.WriteFile(targetFile, *srcRaw, 0o400); err != nil {
-		return err
+	if err != nil || curRaw == nil || *curRaw != *srcRaw {
+		if err := deps.Fs.WriteFile(targetFile, *srcRaw, 0o400); err != nil {
+			return err
+		}
 	}
 	if err := deps.Fs.Chown(targetFile, GatewayUID, GatewayGID); err != nil {
 		return err
@@ -612,10 +611,8 @@ func EnsureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 		if err := deps.Fs.Chown(dir, uid, gid); err != nil {
 			return err
 		}
-		if dirMode != 0o700 {
-			if err := deps.Fs.Chmod(dir, dirMode); err != nil {
-				return err
-			}
+		if err := deps.Fs.Chmod(dir, dirMode); err != nil {
+			return err
 		}
 	}
 	for _, c := range bundle.Containers {

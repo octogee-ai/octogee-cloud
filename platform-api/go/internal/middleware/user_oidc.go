@@ -732,7 +732,7 @@ func (v *userVerifier) verify(ctx context.Context, token string) (AuthUser, erro
 		return AuthUser{}, ErrIdentityService
 	}
 	if record == nil || record.AccountLifecycle != nil && record.AccountLifecycle.Status != "" && record.AccountLifecycle.Status != "active" {
-		if record != nil && v.onAccountRevoked != nil {
+		if v.onAccountRevoked != nil {
 			v.onAccountRevoked(ctx, user.UID)
 		}
 		return AuthUser{}, errUserCredential
@@ -778,8 +778,32 @@ func NewUserVerifier(opts UserVerifierOptions) (TokenVerifier, error) {
 	return v.verify, nil
 }
 
-func newUserVerifierFromEnv(db *platformstate.Store) (*userVerifier, error) {
-	client := defaultIdentityHTTPClient()
+// UserVerifierOption configures optional behavior on UserVerifierFromEnv.
+type UserVerifierOption func(*UserVerifierOptions)
+
+// WithOnAccountRevoked registers a callback invoked during in-process OIDC and
+// platform-store user verification when a presented token belongs to a disabled,
+// revoked, or inactive user account.
+func WithOnAccountRevoked(fn func(ctx context.Context, uid string)) UserVerifierOption {
+	return func(o *UserVerifierOptions) {
+		o.OnAccountRevoked = fn
+	}
+}
+
+func newUserVerifierFromEnv(db *platformstate.Store, opts ...UserVerifierOption) (*userVerifier, error) {
+	verifierOpts := UserVerifierOptions{
+		Store:      db,
+		HTTPClient: defaultIdentityHTTPClient(),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&verifierOpts)
+		}
+	}
+	if verifierOpts.HTTPClient == nil {
+		verifierOpts.HTTPClient = defaultIdentityHTTPClient()
+	}
+	client := verifierOpts.HTTPClient
 	issuer := strings.TrimSpace(os.Getenv("USER_OIDC_ISSUER"))
 	var checker RevocationChecker
 	if strings.TrimSpace(os.Getenv("USER_OIDC_CHECK_REVOKED")) != "false" {
@@ -838,21 +862,18 @@ func newUserVerifierFromEnv(db *platformstate.Store) (*userVerifier, error) {
 		}
 	}
 
-	return newUserVerifier(UserVerifierOptions{
-		Issuer:            issuer,
-		Audience:          os.Getenv("USER_OIDC_AUDIENCE"),
-		JWKSURI:           os.Getenv("USER_OIDC_JWKS_URI"),
-		Store:             db,
-		HTTPClient:        client,
-		RevocationChecker: checker,
-	})
+	verifierOpts.Issuer = issuer
+	verifierOpts.Audience = os.Getenv("USER_OIDC_AUDIENCE")
+	verifierOpts.JWKSURI = os.Getenv("USER_OIDC_JWKS_URI")
+	verifierOpts.RevocationChecker = checker
+	return newUserVerifier(verifierOpts)
 }
 
-func UserVerifierFromEnv(db *platformstate.Store) (TokenVerifier, error) {
+func UserVerifierFromEnv(db *platformstate.Store, opts ...UserVerifierOption) (TokenVerifier, error) {
 	if remote := DefaultTokenVerifierFromEnv(nil); remote != nil {
 		return remote, nil
 	}
-	v, err := newUserVerifierFromEnv(db)
+	v, err := newUserVerifierFromEnv(db, opts...)
 	if err != nil {
 		return nil, err
 	}

@@ -68,13 +68,21 @@ func NewStepUpAuthHandler(deps StepUpAuthDeps) http.Handler {
 			return
 		}
 
-		if gwID := strings.TrimSpace(req.GatewayID); gwID != "" && deps.Store != nil {
-			rec, err := deps.Store.GetUser(r.Context(), user.UID)
-			if err != nil {
-				server.WriteError(w, http.StatusServiceUnavailable, "User lookup unavailable")
-				return
-			}
-			if rec == nil || !UserAllowsInteractive(rec) || rec.Gateway == nil || rec.Gateway.GatewayID != gwID {
+		if deps.Store == nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		rec, err := deps.Store.GetUser(r.Context(), user.UID)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable", "User lookup unavailable")
+			return
+		}
+		if rec == nil || !UserAllowsInteractive(rec) {
+			server.WriteError(w, http.StatusForbidden, "account_inactive", "Account is not active")
+			return
+		}
+		if gwID := strings.TrimSpace(req.GatewayID); gwID != "" {
+			if rec.Gateway == nil || rec.Gateway.GatewayID != gwID {
 				server.WriteError(w, http.StatusForbidden, "gateway_ownership_mismatch", "Gateway is not assigned to authenticated user")
 				return
 			}

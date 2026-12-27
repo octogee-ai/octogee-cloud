@@ -16,6 +16,7 @@ import (
 
 const (
 	defaultGatewayTurnKeyCacheTTL      = 60 * time.Second
+	defaultGatewayTurnKeyStaleGrace    = 30 * time.Second
 	defaultGatewayTurnKeyRefreshWindow = 5 * time.Second
 	defaultGatewayTurnKeyCacheMax      = 2048
 )
@@ -38,6 +39,11 @@ type cachedGatewayTurnVerifier struct {
 	lastMissAt    time.Time
 }
 
+type gatewayLookupLock struct {
+	ch   chan struct{}
+	refs int
+}
+
 // TurnVerifier wraps core/go/turncap.Verifier for HTTP broker request verification.
 // A nil *TurnVerifier always fails closed on VerifyRequest; AllowLegacyFallback
 // controls whether tokenless requests may fall back to legacy validation during
@@ -47,9 +53,13 @@ type TurnVerifier struct {
 	enforce       bool
 	gatewayLookup GatewayTurnKeyLookup
 	verifierOpts  []turncap.VerifierOption
+	now           func() time.Time
+	cacheTTL      time.Duration
+	staleGrace    time.Duration
 	mu            sync.Mutex
 	byGateway     map[string]cachedGatewayTurnVerifier
 	order         []string
+	gwLocks       map[string]*gatewayLookupLock
 }
 
 // NewTurnVerifier constructs a strict TurnVerifier from an initialized core turncap.Verifier.
@@ -80,7 +90,10 @@ func (v *TurnVerifier) WithEnforce(enforce bool) *TurnVerifier {
 		verifier:      v.verifier,
 		enforce:       enforce,
 		gatewayLookup: v.gatewayLookup,
-		verifierOpts:  v.verifierOpts,
+		verifierOpts:  append([]turncap.VerifierOption(nil), v.verifierOpts...),
+		now:           v.now,
+		cacheTTL:      v.cacheTTL,
+		staleGrace:    v.staleGrace,
 		byGateway:     make(map[string]cachedGatewayTurnVerifier),
 	}
 }
@@ -154,6 +167,7 @@ func TurnVerifierFromEnvWithLookup(getenv func(string) string, gatewayLookup Gat
 	if single := strings.TrimSpace(getenv("TURN_CAPABILITY_PUBLIC_KEY")); single != "" {
 		parts = append(parts, normalizeTurnPublicKeyBundle(single))
 	}
+	optsCopy := append([]turncap.VerifierOption(nil), opts...)
 	if len(parts) == 0 {
 		if gatewayLookup == nil {
 			if enforce {
@@ -164,11 +178,11 @@ func TurnVerifierFromEnvWithLookup(getenv func(string) string, gatewayLookup Gat
 		return &TurnVerifier{
 			enforce:       enforce,
 			gatewayLookup: gatewayLookup,
-			verifierOpts:  opts,
+			verifierOpts:  optsCopy,
 			byGateway:     make(map[string]cachedGatewayTurnVerifier),
 		}, nil
 	}
-	v, err := turncap.NewVerifierFromPEM(strings.Join(parts, "\n"), opts...)
+	v, err := turncap.NewVerifierFromPEM(strings.Join(parts, "\n"), optsCopy...)
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +190,7 @@ func TurnVerifierFromEnvWithLookup(getenv func(string) string, gatewayLookup Gat
 		verifier:      v,
 		enforce:       enforce,
 		gatewayLookup: gatewayLookup,
-		verifierOpts:  opts,
+		verifierOpts:  optsCopy,
 		byGateway:     make(map[string]cachedGatewayTurnVerifier),
 	}, nil
 }
@@ -203,35 +217,146 @@ func extractTurnTokenKID(tok string) string {
 	return hdr.KeyID
 }
 
+func (v *TurnVerifier) currentTime() time.Time {
+	if v.now != nil {
+		return v.now()
+	}
+	return time.Now()
+}
+
+func (v *TurnVerifier) keyCacheTTL() time.Duration {
+	if v.cacheTTL > 0 {
+		return v.cacheTTL
+	}
+	return defaultGatewayTurnKeyCacheTTL
+}
+
+func (v *TurnVerifier) keyStaleGrace() time.Duration {
+	if v.staleGrace > 0 {
+		return v.staleGrace
+	}
+	return defaultGatewayTurnKeyStaleGrace
+}
+
+func (v *TurnVerifier) deleteCachedLocked(gatewayID string) {
+	if _, exists := v.byGateway[gatewayID]; !exists {
+		return
+	}
+	delete(v.byGateway, gatewayID)
+	for i, id := range v.order {
+		if id == gatewayID {
+			v.order = append(v.order[:i], v.order[i+1:]...)
+			break
+		}
+	}
+}
+
+func (v *TurnVerifier) lockGateway(ctx context.Context, gatewayID string) (func(), error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	v.mu.Lock()
+	if v.gwLocks == nil {
+		v.gwLocks = make(map[string]*gatewayLookupLock)
+	}
+	l := v.gwLocks[gatewayID]
+	if l == nil {
+		l = &gatewayLookupLock{ch: make(chan struct{}, 1)}
+		v.gwLocks[gatewayID] = l
+	}
+	l.refs++
+	v.mu.Unlock()
+
+	releaseRef := func() {
+		v.mu.Lock()
+		l.refs--
+		if l.refs == 0 && v.gwLocks[gatewayID] == l {
+			delete(v.gwLocks, gatewayID)
+		}
+		v.mu.Unlock()
+	}
+
+	if ctx == nil {
+		l.ch <- struct{}{}
+	} else {
+		select {
+		case l.ch <- struct{}{}:
+		case <-ctx.Done():
+			releaseRef()
+			return nil, ctx.Err()
+		}
+	}
+
+	return func() {
+		<-l.ch
+		releaseRef()
+	}, nil
+}
+
 func (v *TurnVerifier) verifierForGateway(ctx context.Context, gatewayID, missedKID string) (*turncap.Verifier, error) {
-	if v.gatewayLookup == nil {
+	if v.gatewayLookup == nil || gatewayID == "" {
 		return nil, nil
 	}
-	now := time.Now()
+	ttl := v.keyCacheTTL()
+	staleGrace := v.keyStaleGrace()
+	forceRefresh := missedKID != ""
+
+	now := v.currentTime()
 	v.mu.Lock()
-	entry, ok := v.byGateway[gatewayID]
-	if ok && now.Sub(entry.fetchedAt) < defaultGatewayTurnKeyCacheTTL {
-		if missedKID == "" || (missedKID == entry.lastMissedKID && now.Sub(entry.lastMissAt) < defaultGatewayTurnKeyRefreshWindow) {
+	if entry, ok := v.byGateway[gatewayID]; ok && entry.verifier != nil && now.Sub(entry.fetchedAt) < ttl {
+		if !forceRefresh || (missedKID == entry.lastMissedKID && now.Sub(entry.lastMissAt) < defaultGatewayTurnKeyRefreshWindow) {
 			v.mu.Unlock()
 			return entry.verifier, nil
 		}
 	}
 	v.mu.Unlock()
 
+	unlockGW, err := v.lockGateway(ctx, gatewayID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockGW()
+
+	now = v.currentTime()
+	v.mu.Lock()
+	entry, ok := v.byGateway[gatewayID]
+	if ok && entry.verifier != nil && now.Sub(entry.fetchedAt) < ttl {
+		if !forceRefresh || (missedKID == entry.lastMissedKID && now.Sub(entry.lastMissAt) < defaultGatewayTurnKeyRefreshWindow) {
+			v.mu.Unlock()
+			return entry.verifier, nil
+		}
+	}
+	v.mu.Unlock()
+
+	fetchTime := v.currentTime()
 	rawPEM, err := v.gatewayLookup(ctx, gatewayID)
 	if err != nil {
+		checkNow := v.currentTime()
 		if ok && entry.verifier != nil {
-			return entry.verifier, nil
+			if checkNow.Sub(entry.fetchedAt) > ttl+staleGrace {
+				v.mu.Lock()
+				v.deleteCachedLocked(gatewayID)
+				v.mu.Unlock()
+				return nil, err
+			}
+			if !forceRefresh {
+				return entry.verifier, nil
+			}
 		}
 		return nil, err
 	}
+
 	normalized := normalizeTurnPublicKeyBundle(rawPEM)
-	var perGW *turncap.Verifier
-	if normalized != "" {
-		perGW, err = turncap.NewVerifierFromPEM(normalized, v.verifierOpts...)
-		if err != nil {
-			return nil, err
-		}
+	if normalized == "" {
+		v.mu.Lock()
+		v.deleteCachedLocked(gatewayID)
+		v.mu.Unlock()
+		return nil, nil
+	}
+
+	perGW, err := turncap.NewVerifierFromPEM(normalized, v.verifierOpts...)
+	if err != nil {
+		return nil, err
 	}
 
 	v.mu.Lock()
@@ -249,11 +374,11 @@ func (v *TurnVerifier) verifierForGateway(ctx context.Context, gatewayID, missed
 	updated := cachedGatewayTurnVerifier{
 		pubPEM:    normalized,
 		verifier:  perGW,
-		fetchedAt: now,
+		fetchedAt: fetchTime,
 	}
-	if missedKID != "" {
+	if forceRefresh {
 		updated.lastMissedKID = missedKID
-		updated.lastMissAt = now
+		updated.lastMissAt = fetchTime
 	}
 	v.byGateway[gatewayID] = updated
 	v.mu.Unlock()
@@ -329,6 +454,8 @@ func (v *TurnVerifier) VerifyRequest(r *http.Request, body map[string]any, bound
 						} else {
 							verifyErr = rVerifyErr
 						}
+					} else if refErr != nil {
+						verifyErr = refErr
 					}
 				}
 			}

@@ -230,7 +230,11 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 				mode = perm.Mode
 			}
 		}
-		chownCmds[i] = fmt.Sprintf("chown %d:%d /scratch-%d; chmod %04o /scratch-%d", uid, gid, i, mode, i)
+		cmd := fmt.Sprintf("find /scratch-%d -xdev ! -type l -exec chown -h %d:%d {} + && chmod %04o /scratch-%d", i, uid, gid, mode, i)
+		if mode&0o070 == 0o070 {
+			cmd += fmt.Sprintf(" && find /scratch-%d -xdev -type d -exec chmod g+rwX {} + && find /scratch-%d -xdev -type f -exec chmod g+r {} +", i, i)
+		}
+		chownCmds[i] = cmd
 		binds[i] = fmt.Sprintf("%s:/scratch-%d", name, i)
 	}
 	config := map[string]any{
@@ -242,7 +246,7 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 			"Binds":          binds,
 			"ReadonlyRootfs": true,
 			"CapDrop":        []string{"ALL"},
-			"CapAdd":         []string{"CHOWN", "FOWNER"},
+			"CapAdd":         []string{"CHOWN", "FOWNER", "DAC_READ_SEARCH"},
 			"SecurityOpt":    []string{"no-new-privileges"},
 			"RestartPolicy":  map[string]string{"Name": "no"},
 		},

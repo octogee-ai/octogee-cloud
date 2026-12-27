@@ -757,12 +757,14 @@ func (r *SubprocessRunner) UpsertInstance(ctx context.Context, opts UpsertInstan
 		if _, err := r.deps.AuthEnsurer.EnsureGatewayAuthSecret(ctx, opts.Namespace, opts.GatewayID, "", ""); err != nil {
 			return err
 		}
-		pubPEM, kid, err := r.deps.AuthEnsurer.EnsureGatewayTurnCapabilitySecret(ctx, opts.Namespace, opts.GatewayID)
+		effectiveSecretName := strings.TrimSpace(opts.TurnCapabilitySecretName)
+		if effectiveSecretName == "" && opts.GatewayID != "" {
+			effectiveSecretName = kube.DefaultGatewayTurnCapabilitySecretName(opts.GatewayID)
+		}
+		opts.TurnCapabilitySecretName = effectiveSecretName
+		pubPEM, kid, err := r.deps.AuthEnsurer.EnsureGatewayTurnCapabilitySecretNamed(ctx, opts.Namespace, opts.GatewayID, effectiveSecretName)
 		if err != nil {
 			return err
-		}
-		if opts.TurnCapabilitySecretName == "" && opts.GatewayID != "" {
-			opts.TurnCapabilitySecretName = kube.DefaultGatewayTurnCapabilitySecretName(opts.GatewayID)
 		}
 		if r.deps.RegisterTurnPublicKey != nil && pubPEM != "" {
 			if err := r.deps.RegisterTurnPublicKey(ctx, opts.GatewayID, pubPEM, kid); err != nil {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -360,13 +361,19 @@ func TestGKEPodSnapshotFreezeAndRestoreHappyPath(t *testing.T) {
 	}
 
 	// Verify scale-to-0 patch bound to inspected Deployment UID & resourceVersion
-	// and restore patch carried ps-name annotation.
+	// atomically cleared stale ps-name annotation while scaling to 0, and restore
+	// patch carried ps-name annotation without a post-wake clearing rollout.
 	if len(deploymentPatches) != 2 {
 		t.Fatalf("deploymentPatches len = %d, want 2", len(deploymentPatches))
 	}
 	scaleMeta, _ := deploymentPatches[0]["metadata"].(map[string]any)
 	if scaleMeta["uid"] != "dep-starter-1" || scaleMeta["resourceVersion"] != "1001" {
 		t.Fatalf("scale-to-0 patch metadata = %v, want uid=dep-starter-1 resourceVersion=1001", scaleMeta)
+	}
+	scaleSpec := deploymentPatches[0]["spec"].(map[string]any)
+	scaleAnn := scaleSpec["template"].(map[string]any)["metadata"].(map[string]any)["annotations"].(map[string]any)
+	if val, exists := scaleAnn[GKEPodSnapshotAnnotation]; !exists || val != nil {
+		t.Fatalf("scale-to-0 patch should clear ps-name annotation while scaled down, got (%v, exists=%v)", val, exists)
 	}
 	restoreSpec := deploymentPatches[1]["spec"].(map[string]any)
 	tmpl := restoreSpec["template"].(map[string]any)
@@ -2919,17 +2926,49 @@ func TestGKEPodSnapshotClearRestoreAnnotationAndGCSDeletion(t *testing.T) {
 	var deletedCRPaths []string
 	var gcsDeletes []string
 	var gcsFail error
+	depReplicas := 0
+	depAnnotation := "ps-gw-1-5"
+	depRV := "4001"
+	patchConflict := false
+	activePods := []any{}
 
 	k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-1":
+			annotations := map[string]any{}
+			if depAnnotation != "" {
+				annotations[GKEPodSnapshotAnnotation] = depAnnotation
+			}
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"metadata": map[string]any{
+					"name":            "octogee-gateway-gw-1",
+					"uid":             "dep-uid-gw-1",
+					"resourceVersion": depRV,
+				},
+				"spec": map[string]any{
+					"replicas": depReplicas,
+					"template": map[string]any{
+						"metadata": map[string]any{
+							"annotations": annotations,
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+			writeJSONResp(w, http.StatusOK, map[string]any{"items": activePods})
 		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-1":
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Fatalf("decode patch: %v", err)
 			}
 			patches = append(patches, body)
+			if patchConflict {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"reason":"Conflict"}`))
+				return
+			}
 			writeJSONResp(w, http.StatusOK, map[string]any{})
 		case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshots/ps-gw-1-5":
 			writeJSONResp(w, http.StatusOK, map[string]any{
@@ -2963,22 +3002,93 @@ func TestGKEPodSnapshotClearRestoreAnnotationAndGCSDeletion(t *testing.T) {
 	}
 
 	target := GatewaySleepTarget{GatewayID: "gw-1", Namespace: "prod", SleepEpoch: 5}
-	if err := drv.ClearRestoreAnnotation(context.Background(), target); err != nil {
+
+	// Guard 1: Running Deployment (replicas > 0) MUST NOT be patched.
+	mu.Lock()
+	depReplicas = 1
+	depAnnotation = "ps-gw-1-5"
+	mu.Unlock()
+	if err := drv.ClearRestoreAnnotation(context.Background(), target, "ps-gw-1-5"); err != nil {
+		t.Fatalf("ClearRestoreAnnotation while running err = %v", err)
+	}
+	mu.Lock()
+	if len(patches) != 0 {
+		mu.Unlock()
+		t.Fatalf("ClearRestoreAnnotation patched a running Deployment (replicas=1): %v", patches)
+	}
+	mu.Unlock()
+
+	// Guard 2: Scaled to 0 but annotation already names a newer snapshot MUST NOT be patched.
+	mu.Lock()
+	depReplicas = 0
+	depAnnotation = "ps-gw-1-6"
+	mu.Unlock()
+	if err := drv.ClearRestoreAnnotation(context.Background(), target, "ps-gw-1-5"); err != nil {
+		t.Fatalf("ClearRestoreAnnotation mismatched snapshot err = %v", err)
+	}
+	mu.Lock()
+	if len(patches) != 0 {
+		mu.Unlock()
+		t.Fatalf("ClearRestoreAnnotation erased newer snapshot annotation ps-gw-1-6: %v", patches)
+	}
+	mu.Unlock()
+
+	// Guard 3: Scaled to 0 with matching annotation, but active pod still exists MUST NOT be patched.
+	mu.Lock()
+	depReplicas = 0
+	depAnnotation = "ps-gw-1-5"
+	activePods = []any{
+		map[string]any{
+			"metadata": map[string]any{"name": "octogee-gateway-gw-1-old", "uid": "uid-old"},
+			"status":   map[string]any{"phase": "Running"},
+		},
+	}
+	mu.Unlock()
+	if err := drv.ClearRestoreAnnotation(context.Background(), target, "ps-gw-1-5"); err != nil {
+		t.Fatalf("ClearRestoreAnnotation with active pod err = %v", err)
+	}
+	mu.Lock()
+	if len(patches) != 0 {
+		mu.Unlock()
+		t.Fatalf("ClearRestoreAnnotation patched while active pod remained: %v", patches)
+	}
+	activePods = nil
+	mu.Unlock()
+
+	// Guard 4: Scaled to 0 with 0 active pods and matching snapshot clears annotation with UID+RV preconditions.
+	if err := drv.ClearRestoreAnnotation(context.Background(), target, "ps-gw-1-5"); err != nil {
 		t.Fatalf("ClearRestoreAnnotation err = %v", err)
 	}
 	mu.Lock()
 	if len(patches) != 1 {
+		mu.Unlock()
 		t.Fatalf("patches=%d, want 1", len(patches))
+	}
+	patchMeta, _ := patches[0]["metadata"].(map[string]any)
+	if patchMeta["uid"] != "dep-uid-gw-1" || patchMeta["resourceVersion"] != "4001" {
+		mu.Unlock()
+		t.Fatalf("ClearRestoreAnnotation patch metadata = %v, want uid=dep-uid-gw-1 resourceVersion=4001", patchMeta)
 	}
 	spec := patches[0]["spec"].(map[string]any)
 	if _, hasReplicas := spec["replicas"]; hasReplicas {
+		mu.Unlock()
 		t.Fatalf("ClearRestoreAnnotation must not overwrite replicas: %v", spec)
 	}
 	ann := spec["template"].(map[string]any)["metadata"].(map[string]any)["annotations"].(map[string]any)
 	val, exists := ann[GKEPodSnapshotAnnotation]
 	if !exists || val != nil {
+		mu.Unlock()
 		t.Fatalf("annotation = (%v, exists=%v), want explicit nil", val, exists)
 	}
+
+	// Guard 5: 409 Conflict (concurrent scale-up or annotation update) is a safe no-op.
+	patchConflict = true
+	mu.Unlock()
+	if err := drv.ClearRestoreAnnotation(context.Background(), target, "ps-gw-1-5"); err != nil {
+		t.Fatalf("ClearRestoreAnnotation on 409 Conflict err = %v, want nil", err)
+	}
+	mu.Lock()
+	patchConflict = false
 	mu.Unlock()
 
 	ref := SnapshotRef{Driver: GKEPodSnapshotDriverName, ID: "ps-gw-1-5"}
@@ -3035,6 +3145,416 @@ func TestGKEPodSnapshotClearRestoreAnnotationAndGCSDeletion(t *testing.T) {
 	if len(gcsRequests) < 3 {
 		t.Fatalf("expected metadata token + GCS list + GCS delete calls, got %v", gcsRequests)
 	}
+}
+
+func TestGKEPodSnapshotGCSDeletionPrefixBoundary(t *testing.T) {
+	type bucketObj struct {
+		Name       string `json:"name"`
+		Generation string `json:"generation"`
+	}
+
+	cases := []struct {
+		name          string
+		podSnapStatus map[string]any
+		defaultBucket string
+		objects       []bucketObj
+		wantDeleted   map[string]bool
+		wantRemaining map[string]bool
+	}{
+		{
+			name: "nested path deletes exact object and slash-delimited descendants only",
+			podSnapStatus: map[string]any{
+				"snapshotPath": "gs://snap-bucket/snapshots/gw-1/ps-gw-1-5",
+			},
+			objects: []bucketObj{
+				{Name: "snapshots/gw-1/ps-gw-1-5", Generation: "1"},
+				{Name: "snapshots/gw-1/ps-gw-1-5", Generation: "2"},
+				{Name: "snapshots/gw-1/ps-gw-1-5/mem.bin", Generation: "3"},
+				{Name: "snapshots/gw-1/ps-gw-1-5/pages/0.bin", Generation: "4"},
+				{Name: "snapshots/gw-1/ps-gw-1-50", Generation: "10"},
+				{Name: "snapshots/gw-1/ps-gw-1-50/mem.bin", Generation: "11"},
+				{Name: "snapshots/gw-1/ps-gw-1-51", Generation: "20"},
+				{Name: "snapshots/gw-1/ps-gw-1-51/mem.bin", Generation: "21"},
+			},
+			wantDeleted: map[string]bool{
+				"snapshots/gw-1/ps-gw-1-5#1":             true,
+				"snapshots/gw-1/ps-gw-1-5#2":             true,
+				"snapshots/gw-1/ps-gw-1-5/mem.bin#3":     true,
+				"snapshots/gw-1/ps-gw-1-5/pages/0.bin#4": true,
+			},
+			wantRemaining: map[string]bool{
+				"snapshots/gw-1/ps-gw-1-50#10":         true,
+				"snapshots/gw-1/ps-gw-1-50/mem.bin#11": true,
+				"snapshots/gw-1/ps-gw-1-51#20":         true,
+				"snapshots/gw-1/ps-gw-1-51/mem.bin#21": true,
+			},
+		},
+		{
+			name:          "root snapshot ID fallback deletes ps-gw-1-5 without touching ps-gw-1-50 or ps-gw-1-51",
+			podSnapStatus: map[string]any{},
+			defaultBucket: "snap-bucket",
+			objects: []bucketObj{
+				{Name: "ps-gw-1-5", Generation: "1"},
+				{Name: "ps-gw-1-5/checkpoint.img", Generation: "2"},
+				{Name: "ps-gw-1-50", Generation: "3"},
+				{Name: "ps-gw-1-50/checkpoint.img", Generation: "4"},
+				{Name: "ps-gw-1-51", Generation: "5"},
+				{Name: "ps-gw-1-51/checkpoint.img", Generation: "6"},
+			},
+			wantDeleted: map[string]bool{
+				"ps-gw-1-5#1":                true,
+				"ps-gw-1-5/checkpoint.img#2": true,
+			},
+			wantRemaining: map[string]bool{
+				"ps-gw-1-50#3":                true,
+				"ps-gw-1-50/checkpoint.img#4": true,
+				"ps-gw-1-51#5":                true,
+				"ps-gw-1-51/checkpoint.img#6": true,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			remaining := make(map[string]bucketObj, len(tc.objects))
+			for _, obj := range tc.objects {
+				remaining[obj.Name+"#"+obj.Generation] = obj
+			}
+			deleted := map[string]bool{}
+
+			k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshots/ps-gw-1-5":
+					writeJSONResp(w, http.StatusOK, map[string]any{
+						"metadata": map[string]any{"name": "ps-gw-1-5"},
+						"status":   tc.podSnapStatus,
+					})
+				case r.Method == http.MethodDelete:
+					writeJSONResp(w, http.StatusOK, map[string]any{})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+
+			gcsRT := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Host == "metadata.google.internal":
+					_, _ = rec.WriteString(`{"access_token":"tok","expires_in":3600}`)
+				case r.Method == http.MethodGet && r.URL.Host == "storage.googleapis.com":
+					prefix := r.URL.Query().Get("prefix")
+					mu.Lock()
+					var items []bucketObj
+					for _, obj := range remaining {
+						if strings.HasPrefix(obj.Name, prefix) {
+							items = append(items, obj)
+						}
+					}
+					mu.Unlock()
+					_ = json.NewEncoder(rec).Encode(map[string]any{"items": items})
+				case r.Method == http.MethodDelete && r.URL.Host == "storage.googleapis.com":
+					const marker = "/storage/v1/b/snap-bucket/o/"
+					rawObj := strings.TrimPrefix(r.URL.EscapedPath(), marker)
+					objName, err := url.PathUnescape(rawObj)
+					if err != nil {
+						rec.WriteHeader(http.StatusBadRequest)
+						return rec.Result(), nil
+					}
+					gen := r.URL.Query().Get("generation")
+					key := objName + "#" + gen
+					mu.Lock()
+					deleted[key] = true
+					delete(remaining, key)
+					mu.Unlock()
+					rec.WriteHeader(http.StatusNoContent)
+				default:
+					rec.WriteHeader(http.StatusNotFound)
+				}
+				return rec.Result(), nil
+			})
+
+			drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+				Client:        newFakeKubeClient(t, k8sHandler, "prod"),
+				StorageBucket: tc.defaultBucket,
+				HTTPClient:    &http.Client{Transport: gcsRT},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = drv.DeleteSnapshot(
+				context.Background(),
+				GatewaySleepTarget{GatewayID: "gw-1", Namespace: "prod", SleepEpoch: 5},
+				SnapshotRef{Driver: GKEPodSnapshotDriverName, ID: "ps-gw-1-5"},
+			)
+			if err != nil {
+				t.Fatalf("DeleteSnapshot err = %v", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(deleted) != len(tc.wantDeleted) {
+				t.Fatalf("deleted = %v, want %v", deleted, tc.wantDeleted)
+			}
+			for key := range tc.wantDeleted {
+				if !deleted[key] {
+					t.Errorf("expected object %s to be deleted", key)
+				}
+			}
+			for key := range tc.wantRemaining {
+				if _, stillPresent := remaining[key]; !stillPresent {
+					t.Errorf("overlapping snapshot object %s was erroneously deleted", key)
+				}
+			}
+		})
+	}
+}
+
+func TestGKEPodSnapshotGCSLocationResolutionAndValidation(t *testing.T) {
+	t.Run("ignores unrelated gs:// URIs in status and deterministically resolves documented fields", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			snap       map[string]any
+			wantTarget string
+		}{
+			{
+				name: "status.snapshotPath wins over unrelated status fields",
+				snap: map[string]any{
+					"metadata": map[string]any{"name": "ps-gw-1-5"},
+					"status": map[string]any{
+						"unrelatedUri":    "gs://unrelated-bucket/prod/other-data",
+						"sourceLocation":  "gs://unrelated-bucket/snapshots/gw-1/ps-gw-1-4",
+						"message":         "gs://unrelated-bucket/logs/ps-gw-1-5",
+						"conditions":      []any{map[string]any{"message": "gs://unrelated-bucket/cond/foo"}},
+						"snapshotPath":    "gs://snap-bucket/snapshots/gw-1/ps-gw-1-5",
+						"storageLocation": "gs://fallback-bucket/snapshots/gw-1/ps-gw-1-5",
+					},
+				},
+				wantTarget: "snap-bucket/snapshots/gw-1/ps-gw-1-5",
+			},
+			{
+				name: "status.storageLocation resolved when snapshotPath absent",
+				snap: map[string]any{
+					"metadata": map[string]any{"name": "ps-gw-1-5"},
+					"status": map[string]any{
+						"previousSnapshotUri": "gs://unrelated-bucket/snapshots/gw-1/ps-gw-1-4",
+						"storageLocation":     "gs://snap-bucket/ns/prod/ps-gw-1-5/checkpoint",
+					},
+				},
+				wantTarget: "snap-bucket/ns/prod/ps-gw-1-5/checkpoint",
+			},
+			{
+				name: "status.gcsPath resolved deterministically",
+				snap: map[string]any{
+					"metadata": map[string]any{"name": "ps-gw-1-5"},
+					"status": map[string]any{
+						"debugUri": "gs://unrelated-bucket/debug/anything",
+						"gcsPath":  "gs://snap-bucket/snapshots/gw-1/ps-gw-1-5",
+					},
+				},
+				wantTarget: "snap-bucket/snapshots/gw-1/ps-gw-1-5",
+			},
+			{
+				name: "status.location resolved deterministically",
+				snap: map[string]any{
+					"metadata": map[string]any{"name": "ps-gw-1-5"},
+					"status": map[string]any{
+						"otherUri": "gs://unrelated-bucket/other/file",
+						"location": "gs://snap-bucket/snapshots/gw-1/ps-gw-1-5",
+					},
+				},
+				wantTarget: "snap-bucket/snapshots/gw-1/ps-gw-1-5",
+			},
+			{
+				name: "status.gcsBucket and status.gcsPrefix resolved deterministically",
+				snap: map[string]any{
+					"metadata": map[string]any{"name": "ps-gw-1-5"},
+					"status": map[string]any{
+						"otherUri":  "gs://unrelated-bucket/other/file",
+						"gcsBucket": "snap-bucket",
+						"gcsPrefix": "/snapshots/gw-1/ps-gw-1-5/",
+					},
+				},
+				wantTarget: "snap-bucket/snapshots/gw-1/ps-gw-1-5",
+			},
+			{
+				name: "spec.storageLocation resolved when status has only unrelated URI",
+				snap: map[string]any{
+					"metadata": map[string]any{"name": "ps-gw-1-5"},
+					"spec": map[string]any{
+						"storageLocation": "gs://snap-bucket/snapshots/gw-1/ps-gw-1-5",
+					},
+					"status": map[string]any{
+						"unrelatedUri": "gs://unrelated-bucket/prod/other-data",
+					},
+				},
+				wantTarget: "snap-bucket/snapshots/gw-1/ps-gw-1-5",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				// Run repeatedly to prove deterministic field priority regardless of map iteration order.
+				for i := 0; i < 16; i++ {
+					var gcsDeletes []string
+					k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						switch {
+						case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshots/ps-gw-1-5":
+							writeJSONResp(w, http.StatusOK, tc.snap)
+						case r.Method == http.MethodDelete:
+							writeJSONResp(w, http.StatusOK, map[string]any{})
+						default:
+							w.WriteHeader(http.StatusNotFound)
+						}
+					})
+					drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+						Client: newFakeKubeClient(t, k8sHandler, "prod"),
+						SnapshotGCSDeleter: func(_ context.Context, bucket, prefix string) error {
+							gcsDeletes = append(gcsDeletes, bucket+"/"+prefix)
+							return nil
+						},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = drv.DeleteSnapshot(
+						context.Background(),
+						GatewaySleepTarget{GatewayID: "gw-1", Namespace: "prod", SleepEpoch: 5},
+						SnapshotRef{Driver: GKEPodSnapshotDriverName, ID: "ps-gw-1-5"},
+					)
+					if err != nil {
+						t.Fatalf("iter %d DeleteSnapshot err = %v", i, err)
+					}
+					if len(gcsDeletes) != 1 || gcsDeletes[0] != tc.wantTarget {
+						t.Fatalf("iter %d gcsDeletes = %v, want [%s]", i, gcsDeletes, tc.wantTarget)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("refuses deletion when documented storage field points to a different or invalid snapshot path", func(t *testing.T) {
+		cases := []struct {
+			name string
+			snap map[string]any
+		}{
+			{
+				name: "different snapshot ID in status.snapshotPath",
+				snap: map[string]any{
+					"metadata": map[string]any{"name": "ps-gw-1-5"},
+					"status": map[string]any{
+						"snapshotPath": "gs://snap-bucket/snapshots/gw-1/ps-gw-1-99",
+					},
+				},
+			},
+			{
+				name: "overlapping prefix snapshot ID ps-gw-1-50 in status.gcsUri",
+				snap: map[string]any{
+					"metadata": map[string]any{"name": "ps-gw-1-5"},
+					"status": map[string]any{
+						"gcsUri": "gs://snap-bucket/snapshots/gw-1/ps-gw-1-50",
+					},
+				},
+			},
+			{
+				name: "parent directory without snapshot segment in status.storageLocation",
+				snap: map[string]any{
+					"metadata": map[string]any{"name": "ps-gw-1-5"},
+					"status": map[string]any{
+						"storageLocation": "gs://snap-bucket/snapshots/gw-1",
+					},
+				},
+			},
+			{
+				name: "path traversal segment in status.snapshotPath",
+				snap: map[string]any{
+					"metadata": map[string]any{"name": "ps-gw-1-5"},
+					"status": map[string]any{
+						"snapshotPath": "gs://snap-bucket/snapshots/gw-1/ps-gw-1-5/../ps-gw-1-6",
+					},
+				},
+			},
+			{
+				name: "bucket-only URI without object prefix",
+				snap: map[string]any{
+					"metadata": map[string]any{"name": "ps-gw-1-5"},
+					"status": map[string]any{
+						"snapshotPath": "gs://snap-bucket",
+					},
+				},
+			},
+			{
+				name: "mismatched status.gcsPrefix",
+				snap: map[string]any{
+					"metadata": map[string]any{"name": "ps-gw-1-5"},
+					"status": map[string]any{
+						"gcsBucket": "snap-bucket",
+						"gcsPrefix": "snapshots/gw-1/ps-gw-1-other",
+					},
+				},
+			},
+			{
+				name: "mismatched spec.storageLocation",
+				snap: map[string]any{
+					"metadata": map[string]any{"name": "ps-gw-1-5"},
+					"spec": map[string]any{
+						"storageLocation": "gs://snap-bucket/snapshots/gw-1/ps-gw-1-99",
+					},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var gcsDeletes []string
+				var crDeletes []string
+				k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshots/ps-gw-1-5":
+						writeJSONResp(w, http.StatusOK, tc.snap)
+					case r.Method == http.MethodDelete:
+						crDeletes = append(crDeletes, r.URL.Path)
+						writeJSONResp(w, http.StatusOK, map[string]any{})
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				})
+				drv, err := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
+					Client:        newFakeKubeClient(t, k8sHandler, "prod"),
+					StorageBucket: "default-bucket",
+					SnapshotGCSDeleter: func(_ context.Context, bucket, prefix string) error {
+						gcsDeletes = append(gcsDeletes, bucket+"/"+prefix)
+						return nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = drv.DeleteSnapshot(
+					context.Background(),
+					GatewaySleepTarget{GatewayID: "gw-1", Namespace: "prod", SleepEpoch: 5},
+					SnapshotRef{Driver: GKEPodSnapshotDriverName, ID: "ps-gw-1-5"},
+				)
+				if err == nil {
+					t.Fatalf("expected DeleteSnapshot to refuse mismatched GCS location, got nil error")
+				}
+				if len(gcsDeletes) != 0 {
+					t.Fatalf("refused location must not delete any GCS objects, got %v", gcsDeletes)
+				}
+				if len(crDeletes) != 0 {
+					t.Fatalf("refused location must fail closed before deleting CRs, got %v", crDeletes)
+				}
+			})
+		}
+	})
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
 
 type stubGCSAndMetadataRT struct {

@@ -1562,6 +1562,12 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 		defer abortCancel()
 		if aErr := o.store.AbortWake(abortCtx, gatewayID, epoch, o.now().UnixMilli(), abortMode, abortErr.Error()); aErr != nil {
 			o.log(fmt.Sprintf("[sleep-wake] AbortWake failed gateway=%s epoch=%d: %s", gatewayID, epoch, aErr.Error()))
+		} else if snapID != "" {
+			if cleaner, ok := o.driver.(sleepdriver.RestoreAnnotationCleaner); ok {
+				if clearErr := cleaner.ClearRestoreAnnotation(abortCtx, target, snapID); clearErr != nil {
+					o.log(fmt.Sprintf("[sleep-wake] ClearRestoreAnnotation on abort failed gateway=%s epoch=%d: %s", gatewayID, epoch, clearErr.Error()))
+				}
+			}
 		}
 		flight.err = abortErr
 	}
@@ -1619,11 +1625,6 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 	if err := o.store.CommitAwake(wakeCtx, gatewayID, epoch, origin, completedAtMs); err != nil {
 		abortWake(fmt.Errorf("commit awake failed: %w", err))
 		return
-	}
-	if cleaner, ok := o.driver.(sleepdriver.RestoreAnnotationCleaner); ok {
-		if clearErr := cleaner.ClearRestoreAnnotation(wakeCtx, target); clearErr != nil {
-			o.log(fmt.Sprintf("[sleep-wake] ClearRestoreAnnotation failed gateway=%s epoch=%d: %s", gatewayID, epoch, clearErr.Error()))
-		}
 	}
 
 	latencyMs := wakeRes.WakeLatencyMs

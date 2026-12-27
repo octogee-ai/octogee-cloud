@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/leader"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 )
@@ -287,6 +289,8 @@ type fakeSleepDriver struct {
 	restoreFn            func(ctx context.Context, target sleepdriver.GatewaySleepTarget, ref sleepdriver.SnapshotRef) (sleepdriver.WakeResult, error)
 	deleteSnapshotCalls  atomic.Int32
 	clearAnnotationCalls atomic.Int32
+	clearMu              sync.Mutex
+	clearedSnapshotIDs   []string
 }
 
 func (d *fakeSleepDriver) Name() string {
@@ -328,8 +332,11 @@ func (d *fakeSleepDriver) DeleteSnapshot(context.Context, sleepdriver.GatewaySle
 	return nil
 }
 
-func (d *fakeSleepDriver) ClearRestoreAnnotation(context.Context, sleepdriver.GatewaySleepTarget) error {
+func (d *fakeSleepDriver) ClearRestoreAnnotation(_ context.Context, _ sleepdriver.GatewaySleepTarget, expectedSnapshotID string) error {
 	d.clearAnnotationCalls.Add(1)
+	d.clearMu.Lock()
+	d.clearedSnapshotIDs = append(d.clearedSnapshotIDs, expectedSnapshotID)
+	d.clearMu.Unlock()
 	return nil
 }
 
@@ -1860,37 +1867,356 @@ func TestSleepWakeAsyncJoinersObserveTerminalBeginWakeOutcomesAndRespectWaiterLi
 	})
 }
 
-func TestWakeOrchestratorClearsRestoreAnnotationOnCommitAwake(t *testing.T) {
-	snapRef := "ps-iso-wake-clear-11"
-	snapHash := "hash-1"
-	snapRel := int64(1)
-	liveRel := 1
-	store := &fakeSleepWakeStore{
-		precondition: &WakePreconditionState{Root: isolatedRootFixture("iso-wake-clear", "running")},
-		sleepState: &platformstate.GatewaySleepState{
-			GatewayID:           "iso-wake-clear",
-			SleepState:          platformstate.SleepStateSleeping,
-			SleepDriver:         platformstate.SleepDriverGKEPodSnapshot,
-			SleepEpoch:          11,
-			WakeMode:            platformstate.WakeModeSnapshot,
-			SnapshotRef:         &snapRef,
-			SnapshotPayloadHash: &snapHash,
-			SnapshotRelease:     &snapRel,
-		},
-	}
-	store.precondition.Root.DesiredRelease = 1
-	store.precondition.Root.LiveRelease = &liveRel
+type sleepTestRoundTripperFunc func(*http.Request) (*http.Response, error)
 
-	drv := &fakeSleepDriver{name: platformstate.SleepDriverGKEPodSnapshot}
-	sup := &fakeSupervisorClient{}
-	leader := true
-	srv := newTestAdminSleepServer(store, drv, sup, &leader, nil)
+func (f sleepTestRoundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
 
-	rec := doAdminSleepReq(srv, http.MethodPost, "/api/admin/gateways/iso-wake-clear/wake", `{}`, true)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("wake got %d (%s), want 200", rec.Code, rec.Body.String())
-	}
-	if drv.clearAnnotationCalls.Load() != 1 {
-		t.Fatalf("ClearRestoreAnnotation calls=%d, want 1", drv.clearAnnotationCalls.Load())
-	}
+func TestWakeOrchestratorPreservesRestoreAnnotationOnCommitAwake(t *testing.T) {
+	t.Run("successful snapshot wake does not invoke ClearRestoreAnnotation on fake driver", func(t *testing.T) {
+		snapRef := "ps-iso-wake-clear-11"
+		snapHash := "hash-1"
+		snapRel := int64(1)
+		liveRel := 1
+		store := &fakeSleepWakeStore{
+			precondition: &WakePreconditionState{Root: isolatedRootFixture("iso-wake-clear", "running")},
+			sleepState: &platformstate.GatewaySleepState{
+				GatewayID:           "iso-wake-clear",
+				SleepState:          platformstate.SleepStateSleeping,
+				SleepDriver:         platformstate.SleepDriverGKEPodSnapshot,
+				SleepEpoch:          11,
+				WakeMode:            platformstate.WakeModeSnapshot,
+				SnapshotRef:         &snapRef,
+				SnapshotPayloadHash: &snapHash,
+				SnapshotRelease:     &snapRel,
+			},
+		}
+		store.precondition.Root.DesiredRelease = 1
+		store.precondition.Root.LiveRelease = &liveRel
+
+		drv := &fakeSleepDriver{name: platformstate.SleepDriverGKEPodSnapshot}
+		sup := &fakeSupervisorClient{}
+		leader := true
+		srv := newTestAdminSleepServer(store, drv, sup, &leader, nil)
+
+		rec := doAdminSleepReq(srv, http.MethodPost, "/api/admin/gateways/iso-wake-clear/wake", `{}`, true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("wake got %d (%s), want 200", rec.Code, rec.Body.String())
+		}
+		if drv.clearAnnotationCalls.Load() != 0 {
+			t.Fatalf("ClearRestoreAnnotation calls=%d, want 0 after successful wake", drv.clearAnnotationCalls.Load())
+		}
+	})
+
+	t.Run("running restored Deployment template is unchanged after wake and cleared on next scale-to-zero sleep", func(t *testing.T) {
+		const gwID = "iso-wake-preserve"
+		const ns = "default"
+		const snapID = "ps-iso-wake-preserve-11"
+		const nextSnapID = "ps-iso-wake-preserve-13"
+
+		var mu sync.Mutex
+		replicas := 0
+		depRV := 100
+		depAnnotations := map[string]any{}
+		var deploymentPatches []map[string]any
+		var createdTrigger map[string]any
+		triggerRev := 0
+
+		k8sHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			writeResp := func(status int, payload any) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_ = json.NewEncoder(w).Encode(payload)
+			}
+
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/"+ns+"/deployments/octogee-gateway-"+gwID:
+				annCopy := make(map[string]any, len(depAnnotations))
+				for k, v := range depAnnotations {
+					annCopy[k] = v
+				}
+				writeResp(http.StatusOK, map[string]any{
+					"metadata": map[string]any{
+						"name":            "octogee-gateway-" + gwID,
+						"uid":             "dep-uid-" + gwID,
+						"resourceVersion": fmt.Sprintf("%d", depRV),
+					},
+					"spec": map[string]any{
+						"replicas": replicas,
+						"template": map[string]any{
+							"metadata": map[string]any{
+								"annotations": annCopy,
+							},
+						},
+					},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/"+ns+"/replicasets/octogee-gateway-"+gwID+"-rs":
+				writeResp(http.StatusOK, map[string]any{
+					"metadata": map[string]any{
+						"name": "octogee-gateway-" + gwID + "-rs",
+						"uid":  "rs-uid-" + gwID,
+						"ownerReferences": []any{
+							map[string]any{
+								"apiVersion": "apps/v1",
+								"kind":       "Deployment",
+								"name":       "octogee-gateway-" + gwID,
+								"uid":        "dep-uid-" + gwID,
+								"controller": true,
+							},
+						},
+					},
+				})
+			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/"+ns+"/deployments/octogee-gateway-"+gwID:
+				var patch map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if pMeta, ok := patch["metadata"].(map[string]any); ok {
+					if rv, _ := pMeta["resourceVersion"].(string); rv != "" && rv != fmt.Sprintf("%d", depRV) {
+						w.WriteHeader(http.StatusConflict)
+						return
+					}
+				}
+				deploymentPatches = append(deploymentPatches, patch)
+				if spec, ok := patch["spec"].(map[string]any); ok {
+					if rep, ok := spec["replicas"].(float64); ok {
+						replicas = int(rep)
+					}
+					if tmpl, ok := spec["template"].(map[string]any); ok {
+						if tMeta, ok := tmpl["metadata"].(map[string]any); ok {
+							if pAnn, ok := tMeta["annotations"].(map[string]any); ok {
+								for k, v := range pAnn {
+									if v == nil {
+										delete(depAnnotations, k)
+									} else {
+										depAnnotations[k] = v
+									}
+								}
+							}
+						}
+					}
+				}
+				depRV++
+				writeResp(http.StatusOK, map[string]any{"metadata": map[string]any{"name": "octogee-gateway-" + gwID}})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/"+ns+"/pods":
+				if replicas == 0 {
+					writeResp(http.StatusOK, map[string]any{"items": []any{}})
+					return
+				}
+				writeResp(http.StatusOK, map[string]any{
+					"items": []any{
+						map[string]any{
+							"metadata": map[string]any{
+								"name": "octogee-gateway-" + gwID + "-restored",
+								"uid":  "uid-restored-11",
+								"ownerReferences": []any{
+									map[string]any{
+										"apiVersion": "apps/v1",
+										"kind":       "ReplicaSet",
+										"name":       "octogee-gateway-" + gwID + "-rs",
+										"uid":        "rs-uid-" + gwID,
+										"controller": true,
+									},
+								},
+							},
+							"spec": map[string]any{"nodeName": "gke-node-1"},
+							"status": map[string]any{
+								"phase":      "Running",
+								"podIP":      "10.4.2.33",
+								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+							},
+						},
+					},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/"+ns+"/podsnapshotmanualtriggers":
+				if err := json.NewDecoder(r.Body).Decode(&createdTrigger); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				triggerRev = 1
+				meta := createdTrigger["metadata"].(map[string]any)
+				meta["uid"] = "trig-uid-next"
+				meta["resourceVersion"] = "trig-rv-1"
+				writeResp(http.StatusCreated, createdTrigger)
+			case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/apis/podsnapshot.gke.io/v1/namespaces/"+ns+"/podsnapshotmanualtriggers/"):
+				triggerRev++
+				meta := createdTrigger["metadata"].(map[string]any)
+				meta["resourceVersion"] = fmt.Sprintf("trig-rv-%d", triggerRev)
+				writeResp(http.StatusOK, createdTrigger)
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/apis/podsnapshot.gke.io/v1/namespaces/"+ns+"/podsnapshotmanualtriggers/"):
+				if createdTrigger == nil {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				writeResp(http.StatusOK, map[string]any{
+					"apiVersion": "podsnapshot.gke.io/v1",
+					"kind":       "PodSnapshotManualTrigger",
+					"metadata":   createdTrigger["metadata"],
+					"spec":       createdTrigger["spec"],
+					"status":     map[string]any{"snapshotCreated": map[string]any{"name": nextSnapID}},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/"+ns+"/podsnapshots/"+nextSnapID:
+				writeResp(http.StatusOK, map[string]any{
+					"metadata": map[string]any{"name": nextSnapID},
+					"status":   map[string]any{"ready": true, "nodeName": "gke-node-1"},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+
+		kubeRT := sleepTestRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			k8sHandler.ServeHTTP(rec, req)
+			return rec.Result(), nil
+		})
+		tr, err := kube.NewRoundTripperTransport("https://kube.test.local", "test-token", kubeRT, nil)
+		if err != nil {
+			t.Fatalf("NewRoundTripperTransport: %v", err)
+		}
+		edgeRT := sleepTestRoundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("ok")),
+				Header:     make(http.Header),
+			}, nil
+		})
+		gkeDrv, err := sleepdriver.NewGKEPodSnapshotDriver(sleepdriver.GKEPodSnapshotConfig{
+			Client:       kube.NewClient(ns, tr),
+			HTTPClient:   &http.Client{Transport: edgeRT},
+			PollInterval: 2 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewGKEPodSnapshotDriver: %v", err)
+		}
+
+		snapRef := snapID
+		snapHash := "hash-1"
+		snapRel := int64(1)
+		liveRel := 1
+		root := isolatedRootFixture(gwID, "running")
+		root.DesiredRelease = 1
+		root.LiveRelease = &liveRel
+		root.EphemeralWriter = map[string]any{"podName": "octogee-gateway-" + gwID + "-restored", "podUid": "uid-restored-11"}
+		store := &fakeSleepWakeStore{
+			precondition: &WakePreconditionState{
+				Root:    root,
+				Release: &platformstate.GatewayRelease{PayloadHash: snapHash},
+			},
+			sleepState: &platformstate.GatewaySleepState{
+				GatewayID:           gwID,
+				SleepState:          platformstate.SleepStateSleeping,
+				SleepDriver:         platformstate.SleepDriverGKEPodSnapshot,
+				SleepEpoch:          11,
+				WakeMode:            platformstate.WakeModeSnapshot,
+				SnapshotRef:         &snapRef,
+				SnapshotPayloadHash: &snapHash,
+				SnapshotRelease:     &snapRel,
+			},
+		}
+		sup := &fakeSupervisorClient{
+			postWakeFn: func(_ context.Context, _ string, _ sleepdriver.GatewaySleepTarget, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+				return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch, PodUID: "uid-restored-11"}, nil
+			},
+		}
+		isLeader := true
+		srv := newTestAdminSleepServer(store, gkeDrv, sup, &isLeader, nil)
+
+		// 1. Successful wake sets ps-name while scaling 0 -> 1 and leaves running Deployment untouched.
+		rec := doAdminSleepReq(srv, http.MethodPost, "/api/admin/gateways/"+gwID+"/wake", `{}`, true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("wake got %d (%s), want 200", rec.Code, rec.Body.String())
+		}
+		mu.Lock()
+		if len(deploymentPatches) != 1 {
+			mu.Unlock()
+			t.Fatalf("deploymentPatches after wake = %d, want 1 (no post-wake template mutation/rollout)", len(deploymentPatches))
+		}
+		if replicas != 1 {
+			mu.Unlock()
+			t.Fatalf("replicas after wake = %d, want 1", replicas)
+		}
+		if depAnnotations[sleepdriver.GKEPodSnapshotAnnotation] != snapID {
+			mu.Unlock()
+			t.Fatalf("running Deployment annotation = %v, want %q unchanged after wake", depAnnotations[sleepdriver.GKEPodSnapshotAnnotation], snapID)
+		}
+		mu.Unlock()
+
+		// 2. Attempting to clear restore annotation while Deployment is running (replicas=1) is a no-op.
+		if err := gkeDrv.ClearRestoreAnnotation(context.Background(), sleepdriver.GatewaySleepTarget{GatewayID: gwID, Namespace: ns}, snapID); err != nil {
+			t.Fatalf("ClearRestoreAnnotation while running err = %v", err)
+		}
+		mu.Lock()
+		if len(deploymentPatches) != 1 || depAnnotations[sleepdriver.GKEPodSnapshotAnnotation] != snapID {
+			mu.Unlock()
+			t.Fatalf("ClearRestoreAnnotation modified running Deployment: patches=%d ann=%v", len(deploymentPatches), depAnnotations)
+		}
+		mu.Unlock()
+
+		// 3. Putting gateway back to sleep scales to 0 and clears stale ps-name annotation while scaled down.
+		sleepRec := doAdminSleepReq(srv, http.MethodPost, "/api/admin/gateways/"+gwID+"/sleep", `{}`, true)
+		if sleepRec.Code != http.StatusOK {
+			t.Fatalf("sleep got %d (%s), want 200", sleepRec.Code, sleepRec.Body.String())
+		}
+		mu.Lock()
+		if replicas != 0 {
+			mu.Unlock()
+			t.Fatalf("replicas after sleep = %d, want 0", replicas)
+		}
+		if _, exists := depAnnotations[sleepdriver.GKEPodSnapshotAnnotation]; exists {
+			mu.Unlock()
+			t.Fatalf("stale ps-name annotation was not cleared during scale-to-0 sleep: %v", depAnnotations)
+		}
+		mu.Unlock()
+	})
+
+	t.Run("aborted snapshot wake clears restore annotation guarded by expected snapshot ID", func(t *testing.T) {
+		snapRef := "ps-iso-wake-abort-12"
+		snapHash := "hash-1"
+		snapRel := int64(1)
+		liveRel := 1
+		store := &fakeSleepWakeStore{
+			precondition: &WakePreconditionState{Root: isolatedRootFixture("iso-wake-abort", "running")},
+			sleepState: &platformstate.GatewaySleepState{
+				GatewayID:           "iso-wake-abort",
+				SleepState:          platformstate.SleepStateSleeping,
+				SleepDriver:         platformstate.SleepDriverGKEPodSnapshot,
+				SleepEpoch:          12,
+				WakeMode:            platformstate.WakeModeSnapshot,
+				SnapshotRef:         &snapRef,
+				SnapshotPayloadHash: &snapHash,
+				SnapshotRelease:     &snapRel,
+			},
+		}
+		store.precondition.Root.DesiredRelease = 1
+		store.precondition.Root.LiveRelease = &liveRel
+
+		drv := &fakeSleepDriver{
+			name: platformstate.SleepDriverGKEPodSnapshot,
+			restoreFn: func(context.Context, sleepdriver.GatewaySleepTarget, sleepdriver.SnapshotRef) (sleepdriver.WakeResult, error) {
+				return sleepdriver.WakeResult{}, errors.New("snapshot restore timed out")
+			},
+		}
+		sup := &fakeSupervisorClient{}
+		leader := true
+		srv := newTestAdminSleepServer(store, drv, sup, &leader, nil)
+
+		rec := doAdminSleepReq(srv, http.MethodPost, "/api/admin/gateways/iso-wake-abort/wake", `{}`, true)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("aborted wake got %d (%s), want 502", rec.Code, rec.Body.String())
+		}
+		if drv.clearAnnotationCalls.Load() != 1 {
+			t.Fatalf("ClearRestoreAnnotation calls=%d, want 1 on aborted snapshot wake", drv.clearAnnotationCalls.Load())
+		}
+		drv.clearMu.Lock()
+		gotIDs := append([]string(nil), drv.clearedSnapshotIDs...)
+		drv.clearMu.Unlock()
+		if len(gotIDs) != 1 || gotIDs[0] != snapRef {
+			t.Fatalf("clearedSnapshotIDs = %v, want [%s]", gotIDs, snapRef)
+		}
+	})
 }

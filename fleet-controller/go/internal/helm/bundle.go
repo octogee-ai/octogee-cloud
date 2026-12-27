@@ -121,9 +121,10 @@ func (in RuntimeBundleInput) environment(ctx context.Context, c vmContainer) (ma
 			continue
 		}
 		if ref := v.ValueFrom.Secret; ref != nil {
+			customTurnSecret := strings.TrimSpace(in.Options.TurnCapabilitySecretName)
 			allowed := ref.Name == "gateway-auth-token-"+in.Options.GatewayID && (ref.Key == "token" || ref.Key == "agent-store-dsn") ||
 				(ref.Name == "octogee-fleet-controller" || ref.Name == "agent-control-router" || ref.Name == "byot-sync-internal") && ref.Key == "public-key" ||
-				c.Name == "gateway-edge" && (ref.Name == kube.DefaultGatewayTurnCapabilitySecretName(in.Options.GatewayID) || ref.Name == "gateway-turn-capability") && ref.Key == "private-key"
+				c.Name == "gateway-edge" && (ref.Name == kube.DefaultGatewayTurnCapabilitySecretName(in.Options.GatewayID) || ref.Name == "gateway-turn-capability" || (customTurnSecret != "" && ref.Name == customTurnSecret)) && ref.Key == "private-key"
 			if !allowed || in.ReadSecret == nil {
 				return nil, fmt.Errorf("VM environment reference refused for %s", v.Name)
 			}

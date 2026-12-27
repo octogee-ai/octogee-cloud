@@ -85,12 +85,14 @@ func (d *deploymentReconciler) renderVMRelease(ctx context.Context, root platfor
 		return nil, err
 	}
 	if d.k8s != nil {
-		pubPEM, kid, err := (&kube.AuthSecretEnsurer{Client: d.k8s}).EnsureGatewayTurnCapabilitySecret(ctx, opts.Namespace, root.GatewayID)
+		effectiveSecretName := strings.TrimSpace(opts.TurnCapabilitySecretName)
+		if effectiveSecretName == "" {
+			effectiveSecretName = kube.DefaultGatewayTurnCapabilitySecretName(root.GatewayID)
+		}
+		opts.TurnCapabilitySecretName = effectiveSecretName
+		pubPEM, kid, err := (&kube.AuthSecretEnsurer{Client: d.k8s}).EnsureGatewayTurnCapabilitySecretNamed(ctx, opts.Namespace, root.GatewayID, effectiveSecretName)
 		if err != nil {
 			return nil, err
-		}
-		if opts.TurnCapabilitySecretName == "" {
-			opts.TurnCapabilitySecretName = kube.DefaultGatewayTurnCapabilitySecretName(root.GatewayID)
 		}
 		if d.store != nil && pubPEM != "" {
 			if err := d.store.Gateways.PutTurnCapabilityKey(ctx, root.GatewayID, kid, pubPEM, d.now().UnixMilli()); err != nil {

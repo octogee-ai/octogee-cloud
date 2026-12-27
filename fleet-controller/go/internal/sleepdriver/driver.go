@@ -54,9 +54,13 @@ type SandboxSleepDriver interface {
 }
 
 // RestoreAnnotationCleaner is optionally implemented by sleep drivers that set
-// a Deployment pod-template restore annotation and need to clear it once awake.
+// a Deployment pod-template restore annotation. Implementations MUST only clear
+// the annotation while the Deployment is scaled to zero (spec.replicas == 0 and
+// zero active pods), and when expectedSnapshotID is non-empty, only when the
+// current annotation matches expectedSnapshotID so delayed calls cannot trigger
+// a rollout on a running pod or erase a newer wake cycle's annotation.
 type RestoreAnnotationCleaner interface {
-	ClearRestoreAnnotation(ctx context.Context, target GatewaySleepTarget) error
+	ClearRestoreAnnotation(ctx context.Context, target GatewaySleepTarget, expectedSnapshotID string) error
 }
 
 // PrepareSleepRequest matches POST /internal/lifecycle/prepare-sleep in docs/sleep-wake-contract.md §3.1.

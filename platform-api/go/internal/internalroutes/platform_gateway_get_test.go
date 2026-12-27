@@ -366,3 +366,91 @@ func TestPatchGatewayBuilderSudo(t *testing.T) {
 		t.Fatalf("stored builderAccess = %+v, want allowPasswordlessSudo:false", gw.BuilderAccess)
 	}
 }
+
+type builderSudoFenceTrackingStore struct {
+	*mockPlatformStore
+	patchCalls  int
+	lastFence   *platformstate.GatewayRootFence
+	beforePatch func(gwID string)
+}
+
+func (s *builderSudoFenceTrackingStore) PatchGatewayRoot(ctx context.Context, gwID string, patch map[string]any, fence *platformstate.GatewayRootFence) error {
+	s.patchCalls++
+	s.lastFence = fence
+	if s.beforePatch != nil {
+		s.beforePatch(gwID)
+	}
+	return s.mockPlatformStore.PatchGatewayRoot(ctx, gwID, patch, fence)
+}
+
+func TestPatchGatewayBuilderSudoRequiresRevisionFence(t *testing.T) {
+	owner := "u-alice"
+
+	for _, tc := range []struct {
+		name     string
+		revision string
+	}{
+		{name: "empty revision", revision: ""},
+		{name: "whitespace revision", revision: "   "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &builderSudoFenceTrackingStore{
+				mockPlatformStore: &mockPlatformStore{
+					gateways: map[string]*platformstate.GatewayRoot{
+						"gw-revless": {
+							GatewayID:     "gw-revless",
+							OwnerUID:      &owner,
+							BuilderAccess: map[string]any{"allowPasswordlessSudo": false},
+							Revision:      tc.revision,
+						},
+					},
+				},
+			}
+			h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: store})
+
+			rec := productCall(h, http.MethodPatch, "/gateways/gw-revless/builder-sudo", `{"ownerUid":"u-alice","allowPasswordlessSudo":true}`)
+			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"revision_required"`) {
+				t.Fatalf("revisionless gateway got %d %s, want 409 revision_required", rec.Code, rec.Body.String())
+			}
+			if store.patchCalls != 0 {
+				t.Fatalf("expected 0 PatchGatewayRoot calls for revisionless gateway, got %d", store.patchCalls)
+			}
+			if store.gateways["gw-revless"].BuilderAccess["allowPasswordlessSudo"] != false {
+				t.Fatalf("expected BuilderAccess unchanged, got %+v", store.gateways["gw-revless"].BuilderAccess)
+			}
+		})
+	}
+
+	t.Run("fences write on revision and rejects concurrent ownership transfer", func(t *testing.T) {
+		newOwner := "u-bob"
+		store := &builderSudoFenceTrackingStore{
+			mockPlatformStore: &mockPlatformStore{
+				gateways: map[string]*platformstate.GatewayRoot{
+					"gw-transfer": {
+						GatewayID:     "gw-transfer",
+						OwnerUID:      &owner,
+						BuilderAccess: map[string]any{"allowPasswordlessSudo": false},
+						Revision:      "rev-1",
+					},
+				},
+			},
+		}
+		store.beforePatch = func(gwID string) {
+			gw := store.gateways[gwID]
+			gw.OwnerUID = &newOwner
+			gw.Revision = "rev-2"
+		}
+		h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: store})
+
+		rec := productCall(h, http.MethodPatch, "/gateways/gw-transfer/builder-sudo", `{"ownerUid":"u-alice","allowPasswordlessSudo":true}`)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"conflict"`) {
+			t.Fatalf("concurrent ownership transfer got %d %s, want 409 conflict", rec.Code, rec.Body.String())
+		}
+		if store.lastFence == nil || store.lastFence.Revision != "rev-1" {
+			t.Fatalf("expected write fence rev-1, got %+v", store.lastFence)
+		}
+		if store.gateways["gw-transfer"].BuilderAccess["allowPasswordlessSudo"] != false {
+			t.Fatalf("expected BuilderAccess unchanged after transfer conflict, got %+v", store.gateways["gw-transfer"].BuilderAccess)
+		}
+	})
+}

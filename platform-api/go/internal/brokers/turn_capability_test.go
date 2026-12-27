@@ -8,10 +8,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -695,5 +697,367 @@ func TestTurnVerifierPerGatewayRegistryAndDualAccept(t *testing.T) {
 	}
 	if _, err := strictPerGW.VerifyRequest(nil, map[string]any{"turnToken": tokLegacyForUnregistered}, "gw-legacy"); err == nil {
 		t.Fatal("expected unregistered gateway without legacy key to be rejected")
+	}
+}
+
+func mintTestPerGatewayToken(t *testing.T, privPEM, gatewayID string, clock func() time.Time) string {
+	t.Helper()
+	signer, err := turncap.NewSignerFromPEM(privPEM, turncap.WithSignerClock(clock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := signer.Mint(turncap.Claims{
+		GatewayID:   gatewayID,
+		WorkspaceID: "ws-1",
+		AgentID:     "octogee-ws-1-coach",
+		ActorUID:    "u-owner",
+		IsOwner:     true,
+		ChannelID:   "ch-1",
+		TurnID:      "turn-1",
+		TaintClass:  turncap.TaintTrustedOwner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
+func TestTurnCapabilityStaleCacheGraceAndExpiryOnLookupFailure(t *testing.T) {
+	pubA, privA := generateTestTurnKeyPair(t)
+	pubA2, privA2 := generateTestTurnKeyPair(t)
+	pubLegacy, _ := generateTestTurnKeyPair(t)
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	outageErr := errors.New("registry unavailable")
+	var currentPEM atomic.Value
+	currentPEM.Store(pubA)
+	var failLookup atomic.Bool
+
+	lookup := func(_ context.Context, gatewayID string) (string, error) {
+		if failLookup.Load() {
+			return "", outageErr
+		}
+		if gatewayID == "gw-1" {
+			return currentPEM.Load().(string), nil
+		}
+		return "", nil
+	}
+
+	strictVerifier, err := TurnVerifierFromEnvWithLookup(func(k string) string {
+		if k == "TURN_CAPABILITY_ENFORCE" {
+			return "true"
+		}
+		return ""
+	}, lookup, turncap.WithVerifierClock(clock))
+	if err != nil {
+		t.Fatalf("TurnVerifierFromEnvWithLookup strict: %v", err)
+	}
+	strictVerifier.now = clock
+
+	dualVerifier, err := TurnVerifierFromEnvWithLookup(func(k string) string {
+		switch k {
+		case "TURN_CAPABILITY_ENFORCE":
+			return "true"
+		case "TURN_CAPABILITY_PUBLIC_KEY":
+			return pubLegacy
+		default:
+			return ""
+		}
+	}, lookup, turncap.WithVerifierClock(clock))
+	if err != nil {
+		t.Fatalf("TurnVerifierFromEnvWithLookup dual: %v", err)
+	}
+	dualVerifier.now = clock
+
+	// T=0: populate cache for gw-1 with pubA.
+	tokA := mintTestPerGatewayToken(t, privA, "gw-1", clock)
+	if _, err := strictVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokA}, "gw-1"); err != nil {
+		t.Fatalf("initial strict verify failed: %v", err)
+	}
+	if _, err := dualVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokA}, "gw-1"); err != nil {
+		t.Fatalf("initial dual verify failed: %v", err)
+	}
+
+	// T=65s (past 60s TTL, within 30s stale grace): outage falls back to cached key.
+	failLookup.Store(true)
+	advance(defaultGatewayTurnKeyCacheTTL + 5*time.Second)
+	tokA = mintTestPerGatewayToken(t, privA, "gw-1", clock)
+	if _, err := strictVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokA}, "gw-1"); err != nil {
+		t.Fatalf("expected stale grace fallback within TTL+staleGrace, got: %v", err)
+	}
+
+	// T=90s (exact TTL + staleGrace boundary): still allowed.
+	advance(defaultGatewayTurnKeyStaleGrace - 5*time.Second)
+	tokA = mintTestPerGatewayToken(t, privA, "gw-1", clock)
+	if _, err := strictVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokA}, "gw-1"); err != nil {
+		t.Fatalf("expected stale grace fallback at exact boundary, got: %v", err)
+	}
+
+	// T=91s (past TTL + staleGrace): MUST evict stale entry and fail closed!
+	advance(time.Second)
+	tokA = mintTestPerGatewayToken(t, privA, "gw-1", clock)
+	if _, err := strictVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokA}, "gw-1"); !errors.Is(err, outageErr) {
+		t.Fatalf("expected outage error past stale grace, got: %v", err)
+	}
+	if _, err := dualVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokA}, "gw-1"); err == nil {
+		t.Fatal("expected dual verifier to reject expired per-gateway key past stale grace")
+	}
+
+	// Subsequent attempt during continued outage must remain rejected (evicted).
+	advance(time.Second)
+	tokA = mintTestPerGatewayToken(t, privA, "gw-1", clock)
+	if _, err := strictVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokA}, "gw-1"); !errors.Is(err, outageErr) {
+		t.Fatalf("expected continued rejection after eviction, got: %v", err)
+	}
+
+	// Outage recovers with rotated key pubA2: old key stays rejected, new key succeeds.
+	currentPEM.Store(pubA2)
+	failLookup.Store(false)
+	if _, err := strictVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokA}, "gw-1"); err == nil {
+		t.Fatal("expected revoked key privA to be rejected after recovery")
+	}
+	tokA2 := mintTestPerGatewayToken(t, privA2, "gw-1", clock)
+	if _, err := strictVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokA2}, "gw-1"); err != nil {
+		t.Fatalf("expected rotated key privA2 to succeed after recovery, got: %v", err)
+	}
+}
+
+func TestTurnCapabilityConcurrentLookupSerializationDuringRotation(t *testing.T) {
+	pubA, privA := generateTestTurnKeyPair(t)
+	pubA2, privA2 := generateTestTurnKeyPair(t)
+	pubB, privB := generateTestTurnKeyPair(t)
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	var gwACalls atomic.Int32
+	var gwAActive atomic.Int32
+	var gwAMaxConcurrent atomic.Int32
+	slowLookupEntered := make(chan struct{})
+	releaseSlowLookup := make(chan struct{})
+
+	lookup := func(_ context.Context, gatewayID string) (string, error) {
+		if gatewayID == "gw-b" {
+			return pubB, nil
+		}
+		if gatewayID != "gw-a" {
+			return "", nil
+		}
+		cur := gwAActive.Add(1)
+		for {
+			prev := gwAMaxConcurrent.Load()
+			if cur <= prev || gwAMaxConcurrent.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer gwAActive.Add(-1)
+
+		call := gwACalls.Add(1)
+		switch call {
+		case 1:
+			// Initial cache warm-up.
+			return pubA, nil
+		case 2:
+			// Slow pre-rotation lookup that returns retired key pubA.
+			close(slowLookupEntered)
+			<-releaseSlowLookup
+			return pubA, nil
+		default:
+			// Post-rotation lookup returns replacement key pubA2.
+			return pubA2, nil
+		}
+	}
+
+	v, err := TurnVerifierFromEnvWithLookup(func(k string) string {
+		if k == "TURN_CAPABILITY_ENFORCE" {
+			return "true"
+		}
+		return ""
+	}, lookup, turncap.WithVerifierClock(clock))
+	if err != nil {
+		t.Fatalf("TurnVerifierFromEnvWithLookup: %v", err)
+	}
+	v.now = clock
+
+	// Warm cache with pubA, then expire TTL so the next call triggers slow pre-rotation refresh.
+	tokAInitial := mintTestPerGatewayToken(t, privA, "gw-a", clock)
+	if _, err := v.VerifyRequest(nil, map[string]any{"turnToken": tokAInitial}, "gw-a"); err != nil {
+		t.Fatalf("initial verify failed: %v", err)
+	}
+	advance(defaultGatewayTurnKeyCacheTTL + 5*time.Second)
+
+	tokA := mintTestPerGatewayToken(t, privA, "gw-a", clock)
+	tokA2 := mintTestPerGatewayToken(t, privA2, "gw-a", clock)
+	tokB := mintTestPerGatewayToken(t, privB, "gw-b", clock)
+
+	var wg sync.WaitGroup
+	errCh1 := make(chan error, 1)
+	errCh2 := make(chan error, 1)
+
+	// Caller 1 starts slow pre-rotation refresh for gw-a.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := v.VerifyRequest(nil, map[string]any{"turnToken": tokA}, "gw-a")
+		errCh1 <- err
+	}()
+
+	<-slowLookupEntered
+
+	// While gw-a lookup is blocked, a different gateway (gw-b) must not be blocked.
+	if _, err := v.VerifyRequest(nil, map[string]any{"turnToken": tokB}, "gw-b"); err != nil {
+		t.Fatalf("gw-b should not be blocked by gw-a lookup: %v", err)
+	}
+
+	// A canceled request waiting on gw-a's per-gateway lock must return context.Canceled cleanly.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledReq := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(cancelCtx)
+	canceledReq.Header.Set(turncap.HeaderName, tokA2)
+	if _, err := v.VerifyRequest(canceledReq, nil, "gw-a"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for canceled waiting request, got: %v", err)
+	}
+
+	// Caller 2 arrives concurrently with a token signed by the rotated replacement key pubA2.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := v.VerifyRequest(nil, map[string]any{"turnToken": tokA2}, "gw-a")
+		errCh2 <- err
+	}()
+
+	// Release slow pre-rotation lookup; serialization guarantees it completes before Caller 2's
+	// rotation refresh, so pubA can never overwrite pubA2.
+	close(releaseSlowLookup)
+	wg.Wait()
+
+	if err := <-errCh1; err != nil {
+		t.Fatalf("caller 1 (pre-rotation token) failed: %v", err)
+	}
+	if err := <-errCh2; err != nil {
+		t.Fatalf("caller 2 (post-rotation token) failed: %v", err)
+	}
+	if got := gwAMaxConcurrent.Load(); got != 1 {
+		t.Fatalf("expected serialized per-gateway lookups (max concurrent=1), got %d", got)
+	}
+
+	// Cache must now hold pubA2: tokA2 succeeds with zero additional lookups, and retired tokA is rejected.
+	callsBefore := gwACalls.Load()
+	if _, err := v.VerifyRequest(nil, map[string]any{"turnToken": tokA2}, "gw-a"); err != nil {
+		t.Fatalf("cached rotated key verification failed: %v", err)
+	}
+	if gwACalls.Load() != callsBefore {
+		t.Fatalf("expected cached hit for tokA2, got extra lookups: before=%d after=%d", callsBefore, gwACalls.Load())
+	}
+	if _, err := v.VerifyRequest(nil, map[string]any{"turnToken": tokA}, "gw-a"); err == nil {
+		t.Fatal("expected retired key tokA to be rejected after rotation")
+	}
+}
+
+func TestTurnCapabilityNoNegativeCacheOnUnregisteredGateway(t *testing.T) {
+	pubLegacy, privLegacy := generateTestTurnKeyPair(t)
+	pubGW, privGW := generateTestTurnKeyPair(t)
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	var keysMu sync.Mutex
+	registered := map[string]string{}
+	lookup := func(_ context.Context, gatewayID string) (string, error) {
+		keysMu.Lock()
+		defer keysMu.Unlock()
+		return registered[gatewayID], nil
+	}
+
+	dualVerifier, err := TurnVerifierFromEnvWithLookup(func(k string) string {
+		switch k {
+		case "TURN_CAPABILITY_ENFORCE":
+			return "true"
+		case "TURN_CAPABILITY_PUBLIC_KEY":
+			return pubLegacy
+		default:
+			return ""
+		}
+	}, lookup, turncap.WithVerifierClock(clock))
+	if err != nil {
+		t.Fatalf("TurnVerifierFromEnvWithLookup dual: %v", err)
+	}
+	dualVerifier.now = clock
+
+	strictVerifier, err := TurnVerifierFromEnvWithLookup(func(k string) string {
+		if k == "TURN_CAPABILITY_ENFORCE" {
+			return "true"
+		}
+		return ""
+	}, lookup, turncap.WithVerifierClock(clock))
+	if err != nil {
+		t.Fatalf("TurnVerifierFromEnvWithLookup strict: %v", err)
+	}
+	strictVerifier.now = clock
+
+	// Step 1: gw-rollout has no per-gateway key yet; legacy token verifies via fallback,
+	// and strict per-gateway verifier rejects it.
+	tokLegacy := mintTestPerGatewayToken(t, privLegacy, "gw-rollout", clock)
+	if _, err := dualVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokLegacy}, "gw-rollout"); err != nil {
+		t.Fatalf("legacy fallback verify failed: %v", err)
+	}
+	if _, err := strictVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokLegacy}, "gw-rollout"); err == nil {
+		t.Fatal("expected strict verifier to reject unregistered gateway")
+	}
+
+	// Step 2: Register gw-rollout's per-gateway key WITHOUT advancing the clock (0s elapsed).
+	keysMu.Lock()
+	registered["gw-rollout"] = pubGW
+	keysMu.Unlock()
+
+	// Step 3: Token signed by the newly registered per-gateway key MUST verify immediately!
+	tokGW := mintTestPerGatewayToken(t, privGW, "gw-rollout", clock)
+	if _, err := dualVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokGW}, "gw-rollout"); err != nil {
+		t.Fatalf("dual verifier failed to pick up newly registered per-gateway key immediately: %v", err)
+	}
+	if _, err := strictVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokGW}, "gw-rollout"); err != nil {
+		t.Fatalf("strict verifier failed to pick up newly registered per-gateway key immediately: %v", err)
+	}
+
+	// Step 4: If the per-gateway key is later removed and TTL expires, cached verifier is evicted.
+	keysMu.Lock()
+	delete(registered, "gw-rollout")
+	keysMu.Unlock()
+	advance(defaultGatewayTurnKeyCacheTTL + time.Second)
+	tokGW = mintTestPerGatewayToken(t, privGW, "gw-rollout", clock)
+	if _, err := strictVerifier.VerifyRequest(nil, map[string]any{"turnToken": tokGW}, "gw-rollout"); err == nil {
+		t.Fatal("expected removed per-gateway key to be evicted after TTL expiry")
 	}
 }

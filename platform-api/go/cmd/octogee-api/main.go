@@ -314,7 +314,10 @@ func main() {
 	}
 	productRoutes := middleware.MergeInternalUpstreamTenantRoutes(middleware.ProductTenantRoutes{TenantBoundAPIRoutes: middleware.SubscriptionRoutes()}, upstreamRoutes)
 
-	userVerifier, err := middleware.UserVerifierFromEnv(store)
+	mmCredsCache := publicroutes.NewMMCredsCache(nil)
+	userVerifier, err := middleware.UserVerifierFromEnv(store, middleware.WithOnAccountRevoked(func(_ context.Context, uid string) {
+		mmCredsCache.Invalidate(uid)
+	}))
 	if err != nil {
 		logger.Error("Invalid user identity configuration")
 		os.Exit(1)
@@ -392,7 +395,7 @@ func main() {
 		VerifyToken:    userVerifier,
 		APIPublicURL:   apiPublicURL,
 		MMInternalURL:  mmURL,
-		CredsCache:     publicroutes.NewMMCredsCache(nil),
+		CredsCache:     mmCredsCache,
 		MintLimiter:    middleware.NewRateLimiter(120, time.Minute, nil, logger),
 		Logger:         logger,
 	}
@@ -846,11 +849,12 @@ func main() {
 	})
 
 	mmWSProxy := publicroutes.NewMattermostWSProxy(publicroutes.MattermostWSDeps{
-		MMInternalURL:       mmURL,
-		ShutdownCtx:         ctx,
-		VerifyToken:         userVerifier,
-		VerifyAuthChallenge: publicroutes.NewMattermostWSChallengeVerifier(mmURL, mmProxyDeps.CredsCache, mmProxyAdapter, nil),
-		Logger:              logger,
+		MMInternalURL:           mmURL,
+		ShutdownCtx:             ctx,
+		Store:                   mmProxyAdapter,
+		VerifyToken:             userVerifier,
+		VerifyAuthChallengeUser: publicroutes.NewMattermostWSChallengeUserVerifier(mmURL, mmCredsCache, mmProxyAdapter, nil),
+		Logger:                  logger,
 	})
 	defer mmWSProxy.Close()
 

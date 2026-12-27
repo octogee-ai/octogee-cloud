@@ -243,15 +243,16 @@ func registerPlatformGatewayAndConfigRoutes(mux *http.ServeMux, deps PlatformSta
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
+		if strings.TrimSpace(root.Revision) == "" {
+			server.WriteError(w, http.StatusConflict, "revision_required")
+			return
+		}
 		nextAccess := maps.Clone(root.BuilderAccess)
 		if nextAccess == nil {
 			nextAccess = map[string]any{}
 		}
 		nextAccess["allowPasswordlessSudo"] = allow
-		var fence *platformstate.GatewayRootFence
-		if root.Revision != "" {
-			fence = &platformstate.GatewayRootFence{Revision: root.Revision}
-		}
+		fence := &platformstate.GatewayRootFence{Revision: root.Revision}
 		err = deps.Store.PatchGatewayRoot(ctx, gatewayID, map[string]any{
 			"builderAccess": nextAccess,
 			"updatedAt":     deps.millis(),

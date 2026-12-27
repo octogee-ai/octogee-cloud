@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -237,5 +241,129 @@ func TestPrepareScratchVolumesCachesPermissionReadiness(t *testing.T) {
 	}
 	if createHelperCalls != 2 {
 		t.Fatalf("expected recreated volume to re-run permission helper, got %d", createHelperCalls)
+	}
+}
+
+func TestPrepareScratchVolumesMigratesContentsOnOwnerChange(t *testing.T) {
+	d := newFakeDocker()
+	var helperConfigs []map[string]any
+	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
+		if method == http.MethodPost && reqPath == "/volumes/create" {
+			m := body.(map[string]any)
+			name := m["Name"].(string)
+			d.mu.Lock()
+			d.volumes[name] = map[string]any{
+				"Name":       name,
+				"Driver":     m["Driver"],
+				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
+				"Labels":     m["Labels"],
+				"Options":    map[string]any{},
+			}
+			d.mu.Unlock()
+			return &DockerResponse{Status: 201, Body: d.volumes[name]}, true, nil
+		}
+		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
+			helperConfigs = append(helperConfigs, body.(map[string]any))
+		}
+		return nil, false, nil
+	}
+
+	cache := &ScratchPermissionCache{}
+	run := func(owner ScratchOwnerPerm) {
+		t.Helper()
+		err := PrepareScratchVolumes(context.Background(), PrepareScratchInput{
+			Engine:       d,
+			Image:        "sha256:agent",
+			VMID:         "4242",
+			StateRoot:    "/srv/octogee",
+			Names:        []string{"builder-cache"},
+			VolumeOwners: map[string]ScratchOwnerPerm{"builder-cache": owner},
+			ReadyCache:   cache,
+		})
+		if err != nil {
+			t.Fatalf("PrepareScratchVolumes(%+v): %v", owner, err)
+		}
+	}
+
+	// Initial preparation under previous UID 1000:1000 (0700).
+	run(ScratchOwnerPerm{UID: 1000, GID: 1000, Mode: 0o700})
+	// Repeating the same owner hits the cache.
+	run(ScratchOwnerPerm{UID: 1000, GID: 1000, Mode: 0o700})
+	if len(helperConfigs) != 1 {
+		t.Fatalf("expected 1 helper run before owner change, got %d", len(helperConfigs))
+	}
+
+	// Reusing the volume for UID 999:999 must invalidate cache and recursively migrate contents safely.
+	run(ScratchOwnerPerm{UID: 999, GID: 999, Mode: 0o700})
+	if len(helperConfigs) != 2 {
+		t.Fatalf("expected owner change 1000->999 to re-run helper, got %d", len(helperConfigs))
+	}
+	cfg999 := helperConfigs[1]
+	hc999 := cfg999["HostConfig"].(map[string]any)
+	caps, _ := hc999["CapAdd"].([]string)
+	wantCaps := []string{"CHOWN", "FOWNER", "DAC_READ_SEARCH"}
+	if !reflect.DeepEqual(caps, wantCaps) {
+		t.Fatalf("CapAdd = %v, want %v", caps, wantCaps)
+	}
+	entry999 := cfg999["Entrypoint"].([]string)
+	if len(entry999) != 3 || entry999[0] != "sh" || entry999[1] != "-ec" {
+		t.Fatalf("unexpected Entrypoint: %v", entry999)
+	}
+	if !strings.Contains(entry999[2], "find /scratch-0 -xdev ! -type l -exec chown -h 999:999 {} +") ||
+		!strings.Contains(entry999[2], "chmod 0700 /scratch-0") {
+		t.Fatalf("unexpected recursive migration command: %q", entry999[2])
+	}
+
+	// Reusing the volume as shared (999:998, 0770) must invalidate cache and repair group bits on nested entries.
+	run(ScratchOwnerPerm{UID: 999, GID: 998, Mode: 0o770})
+	if len(helperConfigs) != 3 {
+		t.Fatalf("expected owner change 999:999->999:998 to re-run helper, got %d", len(helperConfigs))
+	}
+	entryShared := helperConfigs[2]["Entrypoint"].([]string)[2]
+	if !strings.Contains(entryShared, "chown -h 999:998 {} +") ||
+		!strings.Contains(entryShared, "chmod 0770 /scratch-0") ||
+		!strings.Contains(entryShared, "chmod g+rwX {} +") ||
+		!strings.Contains(entryShared, "chmod g+r {} +") {
+		t.Fatalf("unexpected shared migration command: %q", entryShared)
+	}
+
+	// Execute the generated shell command against a real temp directory containing a private dir,
+	// private file, and external symlink (substituting current uid:gid for non-root test execution).
+	scratchDir := t.TempDir()
+	outsideFile := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	privDir := filepath.Join(scratchDir, "private-dir")
+	privFile := filepath.Join(privDir, "secret.txt")
+	if err := os.Mkdir(privDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(privFile, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(scratchDir, "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	localCmd := strings.ReplaceAll(entryShared, "/scratch-0", scratchDir)
+	localCmd = strings.ReplaceAll(localCmd, "999:998", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()))
+	if out, err := exec.Command("sh", "-ec", localCmd).CombinedOutput(); err != nil {
+		t.Fatalf("migration command failed: %v\noutput: %s\ncmd: %s", err, out, localCmd)
+	}
+	if info, err := os.Stat(privDir); err != nil {
+		t.Fatalf("stat privDir: %v", err)
+	} else if info.Mode().Perm() != 0o770 {
+		t.Fatalf("privDir perm = %04o, want 0770", info.Mode().Perm())
+	}
+	if info, err := os.Stat(privFile); err != nil {
+		t.Fatalf("stat privFile: %v", err)
+	} else if info.Mode().Perm() != 0o640 {
+		t.Fatalf("privFile perm = %04o, want 0640", info.Mode().Perm())
+	}
+	if info, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("stat outsideFile: %v", err)
+	} else if info.Mode().Perm() != 0o600 {
+		t.Fatalf("outsideFile perm changed via symlink: %04o, want 0600", info.Mode().Perm())
 	}
 }

@@ -1066,3 +1066,195 @@ func TestMattermostWSUpgradeAuthedIdleSurvivesPreAuthDeadline(t *testing.T) {
 		t.Fatal("timed out waiting for upstream echo")
 	}
 }
+
+type wsRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f wsRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestMattermostWSUpgradeAuthLifecycleAndChallengeVerification(t *testing.T) {
+	aliceMM := "mmalice1234567890123456789"
+	bobMM := "mmbob123456789012345678901"
+	suspendedMM := "mmsuspended123456789012345"
+
+	store := newFakePublicStore()
+	store.users["u-alice"] = &platformstate.PlatformUserRecord{
+		UID:              "u-alice",
+		MattermostUserID: &aliceMM,
+	}
+	store.users["u-bob"] = &platformstate.PlatformUserRecord{
+		UID:              "u-bob",
+		MattermostUserID: &bobMM,
+	}
+	store.users["u-suspended"] = &platformstate.PlatformUserRecord{
+		UID:              "u-suspended",
+		MattermostUserID: &suspendedMM,
+		AccountLifecycle: &platformstate.AccountLifecycle{Status: "suspended"},
+	}
+
+	mmClient := &http.Client{
+		Transport: wsRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			if r.URL.Path == "/api/v4/users/me" {
+				switch r.Header.Get("Authorization") {
+				case "Bearer alice-mm-pat":
+					rec.Header().Set("Content-Type", "application/json")
+					_, _ = rec.WriteString(`{"id":"` + aliceMM + `","delete_at":0}`)
+					return rec.Result(), nil
+				case "Bearer bob-mm-pat":
+					rec.Header().Set("Content-Type", "application/json")
+					_, _ = rec.WriteString(`{"id":"` + bobMM + `","delete_at":0}`)
+					return rec.Result(), nil
+				case "Bearer suspended-mm-pat":
+					rec.Header().Set("Content-Type", "application/json")
+					_, _ = rec.WriteString(`{"id":"` + suspendedMM + `","delete_at":0}`)
+					return rec.Result(), nil
+				}
+			}
+			rec.WriteHeader(http.StatusUnauthorized)
+			return rec.Result(), nil
+		}),
+	}
+
+	var upstreamDials atomic.Int32
+	var relayedMu sync.Mutex
+	var relayed []string
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamDials.Add(1)
+		conn, err := ws.Upgrade(w, r, ws.DefaultMaxPayload)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			relayedMu.Lock()
+			relayed = append(relayed, string(data))
+			relayedMu.Unlock()
+			_ = conn.WriteText([]byte(`{"event":"hello"}`))
+		}
+	})
+
+	cache := NewMMCredsCache(nil)
+	proxy := NewMattermostWSProxy(MattermostWSDeps{
+		MMInternalURL:   "http://mattermost.internal:8065",
+		AllowedOrigins:  []string{"https://app.example.com"},
+		DialContext:     pipeDialHandler(t, upstream),
+		PreAuthDeadline: 500 * time.Millisecond,
+		Store:           store,
+		VerifyToken: func(_ context.Context, tok string) (middleware.AuthUser, error) {
+			switch tok {
+			case "alice-oidc":
+				return middleware.AuthUser{UID: "u-alice"}, nil
+			case "suspended-oidc":
+				return middleware.AuthUser{UID: "u-suspended"}, nil
+			default:
+				return middleware.AuthUser{}, errors.New("invalid oidc")
+			}
+		},
+		VerifyAuthChallengeUser: NewMattermostWSChallengeUserVerifier("http://mattermost.internal:8065", cache, store, mmClient),
+	})
+	t.Cleanup(proxy.Close)
+
+	// 0. Nil Store with challenge verification active fails closed (503) on upgrade bearer.
+	nilStoreProxy := NewMattermostWSProxy(MattermostWSDeps{
+		MMInternalURL:  "http://mattermost.internal:8065",
+		AllowedOrigins: []string{"https://app.example.com"},
+		DialContext:    pipeDialHandler(t, upstream),
+		VerifyToken: func(_ context.Context, _ string) (middleware.AuthUser, error) {
+			return middleware.AuthUser{UID: "u-alice"}, nil
+		},
+		VerifyAuthChallengeUser: NewMattermostWSChallengeUserVerifier("http://mattermost.internal:8065", cache, store, mmClient),
+	})
+	t.Cleanup(nilStoreProxy.Close)
+	if got := wsUpgradeStatus(nilStoreProxy, http.MethodGet, http.Header{
+		"Origin":        {"https://app.example.com"},
+		"Authorization": {"Bearer alice-oidc"},
+	}); got != http.StatusServiceUnavailable {
+		t.Fatalf("nil store with challenge verifier status=%d, want 503", got)
+	}
+
+	// 1. Valid upgrade bearer for a suspended user is rejected 403 before WS upgrade or upstream dial.
+	if got := wsUpgradeStatus(proxy, http.MethodGet, http.Header{
+		"Origin":        {"https://app.example.com"},
+		"Authorization": {"Bearer suspended-oidc"},
+	}); got != http.StatusForbidden {
+		t.Fatalf("suspended upgrade bearer status=%d, want 403", got)
+	}
+	if upstreamDials.Load() != 0 {
+		t.Fatalf("expected 0 upstream dials for suspended upgrade bearer, got %d", upstreamDials.Load())
+	}
+
+	// 2. Valid upgrade bearer + rejected/invalid authentication_challenge token closes 1008 and never relays frame.
+	cBad, err := dialWSHandler(t, proxy, http.Header{
+		"Origin":        {"https://app.example.com"},
+		"Authorization": {"Bearer alice-oidc"},
+	})
+	if err != nil {
+		t.Fatalf("dial alice-oidc failed: %v", err)
+	}
+	_ = cBad.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := cBad.WriteText([]byte(`{"seq":1,"action":"authentication_challenge","data":{"token":"revoked-pat"}}`)); err != nil {
+		t.Fatalf("write bad challenge failed: %v", err)
+	}
+	_, _, err = cBad.ReadMessage()
+	var ce *ws.CloseError
+	if !errors.As(err, &ce) || ce.Code != 1008 {
+		t.Fatalf("expected CloseError(1008) on invalid challenge after upgrade auth, got %v", err)
+	}
+	_ = cBad.Close()
+
+	// 3. Valid upgrade bearer for Alice + valid Mattermost PAT for Bob (identity mismatch) closes 1008 and never relays frame.
+	cMismatch, err := dialWSHandler(t, proxy, http.Header{
+		"Origin":        {"https://app.example.com"},
+		"Authorization": {"Bearer alice-oidc"},
+	})
+	if err != nil {
+		t.Fatalf("dial alice-oidc (mismatch) failed: %v", err)
+	}
+	_ = cMismatch.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := cMismatch.WriteText([]byte(`{"seq":1,"action":"authentication_challenge","data":{"token":"bob-mm-pat"}}`)); err != nil {
+		t.Fatalf("write mismatched challenge failed: %v", err)
+	}
+	_, _, err = cMismatch.ReadMessage()
+	ce = nil
+	if !errors.As(err, &ce) || ce.Code != 1008 {
+		t.Fatalf("expected CloseError(1008) on mismatched challenge identity, got %v", err)
+	}
+	_ = cMismatch.Close()
+
+	relayedMu.Lock()
+	if len(relayed) != 0 {
+		relayedMu.Unlock()
+		t.Fatalf("expected 0 relayed frames for rejected/mismatched challenges, got %v", relayed)
+	}
+	relayedMu.Unlock()
+
+	// 4. Valid upgrade bearer for Alice + Alice's valid Mattermost PAT succeeds and relays upstream.
+	cGood, err := dialWSHandler(t, proxy, http.Header{
+		"Origin":        {"https://app.example.com"},
+		"Authorization": {"Bearer alice-oidc"},
+	})
+	if err != nil {
+		t.Fatalf("dial alice-oidc (good) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = cGood.Close() })
+	_ = cGood.SetReadDeadline(time.Now().Add(2 * time.Second))
+	goodChallenge := `{"seq":1,"action":"authentication_challenge","data":{"token":"alice-mm-pat"}}`
+	if err := cGood.WriteText([]byte(goodChallenge)); err != nil {
+		t.Fatalf("write good challenge failed: %v", err)
+	}
+	op, data, err := cGood.ReadMessage()
+	if err != nil || op != ws.OpText || string(data) != `{"event":"hello"}` {
+		t.Fatalf("expected hello frame for matching upgrade+challenge identity, got (%d, %q, %v)", op, data, err)
+	}
+	relayedMu.Lock()
+	defer relayedMu.Unlock()
+	if len(relayed) != 1 || relayed[0] != goodChallenge {
+		t.Fatalf("relayed=%v, want [%q]", relayed, goodChallenge)
+	}
+}

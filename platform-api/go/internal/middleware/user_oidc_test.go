@@ -974,3 +974,163 @@ func TestGoogleIdentityToolkitProjectScopedEndpointAndHeader(t *testing.T) {
 		t.Fatalf("X-Goog-User-Project = %q, want %q", gotUserProject, "my-firebase-project")
 	}
 }
+
+func TestUserVerifierFromEnvInvokesOnAccountRevoked(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.RawURLEncoding.EncodeToString
+	jwksBody, err := json.Marshal(map[string]any{
+		"keys": []jwk{{Kid: "k1", Kty: "RSA", Alg: "RS256", Use: "sig", N: enc(key.N.Bytes()), E: "AQAB"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign := func(claims map[string]any) string {
+		t.Helper()
+		header := enc([]byte(`{"alg":"RS256","kid":"k1"}`))
+		body, _ := json.Marshal(claims)
+		payload := enc(body)
+		digest := sha256.Sum256([]byte(header + "." + payload))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return header + "." + payload + "." + enc(sig)
+	}
+
+	now := time.Unix(1_700_000_500, 0)
+	const (
+		jwksURL       = "https://jwks.example.test/keys"
+		revocationURL = "https://identity.example.test/v1/revocation"
+	)
+
+	t.Setenv("USER_IDENTITY_VERIFY_URL", "")
+	t.Setenv("USER_OIDC_ISSUER", "https://issuer.example.test")
+	t.Setenv("USER_OIDC_AUDIENCE", "aud-1")
+	t.Setenv("USER_OIDC_JWKS_URI", jwksURL)
+	t.Setenv("USER_OIDC_CHECK_REVOKED", "")
+	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "http")
+	t.Setenv("USER_OIDC_REVOCATION_URL", revocationURL)
+	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "")
+
+	revocationBySub := map[string]RevocationStatus{
+		"u-active":    {Disabled: false},
+		"u-disabled":  {Disabled: true},
+		"u-revoked":   {Disabled: false, ValidSince: now.Unix() - 10},
+		"u-suspended": {Disabled: false},
+	}
+
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			switch r.URL.String() {
+			case jwksURL:
+				rec.Header().Set("Content-Type", "application/json")
+				rec.Header().Set("Cache-Control", "public, max-age=60")
+				_, _ = rec.Write(jwksBody)
+				return rec.Result(), nil
+			case revocationURL:
+				var req struct {
+					Subject string `json:"subject"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				st := revocationBySub[req.Subject]
+				rec.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(rec).Encode(st)
+				return rec.Result(), nil
+			default:
+				rec.WriteHeader(http.StatusNotFound)
+				return rec.Result(), nil
+			}
+		}),
+	}
+
+	var evictedMu sync.Mutex
+	var evicted []string
+	verifier, err := UserVerifierFromEnv(
+		nil,
+		WithOnAccountRevoked(func(_ context.Context, uid string) {
+			evictedMu.Lock()
+			evicted = append(evicted, uid)
+			evictedMu.Unlock()
+		}),
+		func(o *UserVerifierOptions) {
+			o.HTTPClient = httpClient
+			o.Clock = func() time.Time { return now }
+			o.LookupUser = func(_ context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
+				if uid == "u-suspended" {
+					return &platformstate.PlatformUserRecord{
+						UID:              uid,
+						AccountLifecycle: &platformstate.AccountLifecycle{Status: "suspended"},
+					}, nil
+				}
+				return &platformstate.PlatformUserRecord{UID: uid}, nil
+			}
+		},
+	)
+	if err != nil {
+		t.Fatalf("UserVerifierFromEnv failed: %v", err)
+	}
+
+	// Active user succeeds without triggering revocation callback.
+	activeTok := sign(map[string]any{
+		"iss": "https://issuer.example.test",
+		"aud": "aud-1",
+		"sub": "u-active",
+		"iat": now.Unix() - 5,
+		"exp": now.Unix() + 600,
+	})
+	if user, err := verifier(t.Context(), activeTok); err != nil || user.UID != "u-active" {
+		t.Fatalf("expected active user to pass, got user=%+v err=%v", user, err)
+	}
+
+	// Disabled user triggers OnAccountRevoked.
+	disabledTok := sign(map[string]any{
+		"iss": "https://issuer.example.test",
+		"aud": "aud-1",
+		"sub": "u-disabled",
+		"iat": now.Unix() - 5,
+		"exp": now.Unix() + 600,
+	})
+	if _, err := verifier(t.Context(), disabledTok); err == nil {
+		t.Fatal("expected disabled user token to fail")
+	}
+
+	// Token issued before validSince triggers OnAccountRevoked.
+	revokedTok := sign(map[string]any{
+		"iss": "https://issuer.example.test",
+		"aud": "aud-1",
+		"sub": "u-revoked",
+		"iat": now.Unix() - 60,
+		"exp": now.Unix() + 600,
+	})
+	if _, err := verifier(t.Context(), revokedTok); err == nil {
+		t.Fatal("expected revoked token to fail")
+	}
+
+	// Suspended user in store triggers OnAccountRevoked.
+	suspendedTok := sign(map[string]any{
+		"iss": "https://issuer.example.test",
+		"aud": "aud-1",
+		"sub": "u-suspended",
+		"iat": now.Unix() - 5,
+		"exp": now.Unix() + 600,
+	})
+	if _, err := verifier(t.Context(), suspendedTok); err == nil {
+		t.Fatal("expected suspended user token to fail")
+	}
+
+	evictedMu.Lock()
+	defer evictedMu.Unlock()
+	want := []string{"u-disabled", "u-revoked", "u-suspended"}
+	if len(evicted) != len(want) {
+		t.Fatalf("evicted=%v, want %v", evicted, want)
+	}
+	for i := range want {
+		if evicted[i] != want[i] {
+			t.Fatalf("evicted[%d]=%q, want %q (all=%v)", i, evicted[i], want[i], evicted)
+		}
+	}
+}

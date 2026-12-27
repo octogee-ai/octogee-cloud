@@ -35,6 +35,7 @@ type usagePayload struct {
 
 type sseEventPayload struct {
 	usagePayload
+	Type    any `json:"type,case:strict"`
 	Delta   any `json:"delta,case:strict"`
 	Choices any `json:"choices,case:strict"`
 }
@@ -419,7 +420,8 @@ func (c *SSEUsageCollector) Finish() {
 }
 
 func (c *SSEUsageCollector) ToMeteredUsage(aborted bool, requestBodyBytes int) MeteredUsage {
-	if !aborted && c.bufferOverflowed && (c.Usage == nil || c.Usage.OutputTokens == 0 || !c.sawFinalOutputUsage) {
+	hasFinalOutputUsage := c.sawFinalOutputUsage && c.Usage != nil && c.Usage.OutputTokens > 0
+	if !aborted && c.bufferOverflowed && !hasFinalOutputUsage {
 		aborted = true
 	}
 	if !aborted {
@@ -431,13 +433,15 @@ func (c *SSEUsageCollector) ToMeteredUsage(aborted bool, requestBodyBytes int) M
 		}
 	}
 	estimatedOutputTokens := 0.0
-	if c.bufferOverflowed && c.ReceivedBytes > 0 {
-		fallbackChars := math.Max(float64(c.EmittedOutputChars), float64(c.ReceivedBytes))
-		estimatedOutputTokens = math.Max(1, math.Ceil(fallbackChars/charsPerFallbackToken))
-	} else if c.EmittedOutputChars > 0 {
-		estimatedOutputTokens = math.Max(1, math.Ceil(float64(c.EmittedOutputChars)/charsPerFallbackToken))
-	} else if c.ReceivedBytes > 0 {
-		estimatedOutputTokens = math.Max(1, math.Ceil(float64(c.ReceivedBytes)/charsPerFallbackToken))
+	if !hasFinalOutputUsage {
+		if c.bufferOverflowed && c.ReceivedBytes > 0 {
+			fallbackChars := math.Max(float64(c.EmittedOutputChars), float64(c.ReceivedBytes))
+			estimatedOutputTokens = math.Max(1, math.Ceil(fallbackChars/charsPerFallbackToken))
+		} else if c.EmittedOutputChars > 0 {
+			estimatedOutputTokens = math.Max(1, math.Ceil(float64(c.EmittedOutputChars)/charsPerFallbackToken))
+		} else if c.ReceivedBytes > 0 {
+			estimatedOutputTokens = math.Max(1, math.Ceil(float64(c.ReceivedBytes)/charsPerFallbackToken))
+		}
 	}
 	estimatedInputTokens := 0.0
 	if requestBodyBytes > 0 {
@@ -529,7 +533,7 @@ func (c *SSEUsageCollector) processEvent(raw []byte) {
 	}
 	c.EmittedOutputChars += emittedDeltaChars(&parsed)
 	extracted := c.extract(&parsed.usagePayload)
-	if extracted.Usage != nil && extracted.Usage.OutputTokens > 0 && (c.bufferOverflowed || parsed.Usage != nil || len(parsed.Response) > 0) {
+	if extracted.Usage != nil && extracted.Usage.OutputTokens > 0 && nonEmptyString(parsed.Type) != "message_start" && (parsed.Usage != nil || len(parsed.Response) > 0) {
 		c.sawFinalOutputUsage = true
 	}
 	c.Usage = MergeAnthropicUsage(c.Usage, extracted.Usage)

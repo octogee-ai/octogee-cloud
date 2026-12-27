@@ -1895,4 +1895,76 @@ func TestWriteTokensSplitsUIDsAndEnsureSudoPrivilegeMode(t *testing.T) {
 	if got := h.afs.files[mirroredPath]; got.content != "Rotated99\n" {
 		t.Fatalf("rotated VNC password = %q, want Rotated99", got.content)
 	}
+
+	// Matching content with wrong ownership or looser mode must still be repaired without rewriting.
+	h.afs.chmods[mirroredPath] = 0o644
+	h.afs.chownCalls = append(h.afs.chownCalls, struct {
+		path     string
+		uid, gid int
+	}{path: mirroredPath, uid: 1000, gid: 1000})
+	writes := 0
+	h.afs.writeHook = func(p, _ string, _ os.FileMode) {
+		if p == mirroredPath {
+			writes++
+		}
+	}
+	if err := SyncDesktopVNCAuth(h.d); err != nil {
+		t.Fatalf("SyncDesktopVNCAuth repair: %v", err)
+	}
+	h.afs.writeHook = nil
+	if writes != 0 {
+		t.Fatalf("expected matching content not to be rewritten, got %d writes", writes)
+	}
+	if uid, gid, ok := lastChown(mirroredPath); !ok || uid != GatewayUID || gid != GatewayGID || h.afs.chmods[mirroredPath] != 0o400 {
+		t.Fatalf("repaired VNC password owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0400", uid, gid, ok, h.afs.chmods[mirroredPath], GatewayUID, GatewayGID)
+	}
+}
+
+func TestEnsureVolumesTightensEmptyDirFrom0770To0700(t *testing.T) {
+	h := newAgentHarness(nil, nil, nil, nil, nil, "")
+	vol := GatewayVmRuntimeVolume{Name: "shared-dir", Kind: "emptyDir"}
+	dir, err := VolumeHostPath(h.d.StateRoot, vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedBundle := &GatewayVmRuntimeBundle{
+		GatewayID: "b-x",
+		Volumes:   []GatewayVmRuntimeVolume{vol},
+		Containers: []GatewayVmRuntimeContainer{
+			{Name: "gateway", Mounts: []GatewayVmRuntimeMount{{Volume: vol.Name, MountPath: "/shared"}}},
+			{Name: "gateway-edge", Mounts: []GatewayVmRuntimeMount{{Volume: vol.Name, MountPath: "/shared"}}},
+		},
+	}
+	if err := EnsureVolumes(t.Context(), h.d, sharedBundle, "vm-1"); err != nil {
+		t.Fatalf("EnsureVolumes shared: %v", err)
+	}
+	if got := h.afs.chmods[dir]; got != 0o770 {
+		t.Fatalf("shared emptyDir mode = %o, want 0770", got)
+	}
+
+	singleBundle := &GatewayVmRuntimeBundle{
+		GatewayID: "b-x",
+		Volumes:   []GatewayVmRuntimeVolume{vol},
+		Containers: []GatewayVmRuntimeContainer{
+			{Name: "gateway", Mounts: []GatewayVmRuntimeMount{{Volume: vol.Name, MountPath: "/shared"}}},
+		},
+	}
+	if err := EnsureVolumes(t.Context(), h.d, singleBundle, "vm-1"); err != nil {
+		t.Fatalf("EnsureVolumes single-owner: %v", err)
+	}
+	if got := h.afs.chmods[dir]; got != 0o700 {
+		t.Fatalf("tightened emptyDir mode = %o, want 0700", got)
+	}
+	var foundDir bool
+	var dirUID, dirGID int
+	for i := len(h.afs.chownCalls) - 1; i >= 0; i-- {
+		if h.afs.chownCalls[i].path == dir {
+			dirUID, dirGID, foundDir = h.afs.chownCalls[i].uid, h.afs.chownCalls[i].gid, true
+			break
+		}
+	}
+	if !foundDir || dirUID != GatewayUID || dirGID != GatewayGID {
+		t.Fatalf("tightened emptyDir owner = (%d:%d ok=%v), want %s %d:%d", dirUID, dirGID, foundDir, dir, GatewayUID, GatewayGID)
+	}
 }
