@@ -162,8 +162,6 @@ describe("OpenClaw AOT carry patches and verifier CLI", () => {
   it("ships the ordered production carry patches and the 88-plugin closure", () => {
     const patches = readdirSync(defaultPatchesDir).filter(name => name.endsWith(".patch")).sort();
     expect(patches).toEqual([
-      "0001-bound-launcher-inspection.patch",
-      "0002-bun-standalone-support-staging.patch",
       "0003-bun-plugin-scanner-lazy-imports.patch",
       "0004-node-host-launcher-standalone-entry.patch",
       "0005-retry-cold-storage-discovery.patch",
