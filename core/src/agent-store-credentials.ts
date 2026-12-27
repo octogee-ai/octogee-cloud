@@ -38,7 +38,7 @@ const SHARED_CATALOG_LOCK_KEY = "octogee-agent-store-credentials:shared-catalog"
 // One login serves the whole gateway, including Native workers and the supervisor.
 // A single KIND agent turn exhausted the old cap before reaching the model broker.
 const PREVIOUS_GATEWAY_LOGIN_CONNECTION_LIMIT = 16;
-const GATEWAY_LOGIN_CONNECTION_LIMIT = 40;
+const CONNECTIONS_PER_GATEWAY_POD = 40;
 const AGENT_STORE_CREDENTIAL_LOCK_WAIT = "SET LOCAL lock_timeout = '60s'";
 const AGENT_STORE_RELATION_LOCK_WAIT = "SET LOCAL lock_timeout = '2s'";
 const AGENT_STORE_HANDOFF_STATEMENT_TIMEOUT = "SET LOCAL statement_timeout = '30s'";
@@ -114,13 +114,15 @@ async function adoptRole(client: Queryable, admin: string, role: string): Promis
   await client.query(`GRANT ${identifier(role)} TO ${identifier(admin)} WITH INHERIT TRUE, SET TRUE`);
 }
 
-async function capGatewayLoginConnections(client: Queryable, login: string): Promise<void> {
+async function capGatewayLoginConnections(client: Queryable, login: string, shared: boolean): Promise<void> {
   const { rows: [role] } = await client.query<{ rolconnlimit: number }>("SELECT rolconnlimit FROM pg_roles WHERE rolname = $1", [login]);
-  // Reconcile the old platform default on credential refresh. Preserve other
-  // tighter limits, especially the zero-connection hold during a handoff.
-  if (role && role.rolconnlimit !== PREVIOUS_GATEWAY_LOGIN_CONNECTION_LIMIT &&
-      role.rolconnlimit >= 0 && role.rolconnlimit <= GATEWAY_LOGIN_CONNECTION_LIMIT) return;
-  await client.query(`ALTER ROLE ${identifier(login)} CONNECTION LIMIT ${GATEWAY_LOGIN_CONNECTION_LIMIT}`);
+  // Both Shared pods authenticate as the same login during replacement.
+  const budget = shared ? 2 * CONNECTIONS_PER_GATEWAY_POD : CONNECTIONS_PER_GATEWAY_POD;
+  const limit = role?.rolconnlimit;
+  if (limit !== undefined && limit >= 0 && limit <= budget &&
+      limit !== PREVIOUS_GATEWAY_LOGIN_CONNECTION_LIMIT &&
+      !(shared && limit === CONNECTIONS_PER_GATEWAY_POD)) return;
+  await client.query(`ALTER ROLE ${identifier(login)} CONNECTION LIMIT ${budget}`);
 }
 
 export interface AgentStoreGatewayIdentity {
@@ -479,7 +481,7 @@ function createSingleCellCredentialProvisioner(adminDsn: string, clientDsn: stri
       await grantDatabaseAccess(client, database, owner);
       await grantGatewayOwner(client, login, owner, unclaimedRole, Boolean(identity.user));
       await client.query(`ALTER ROLE ${identifier(login)} LOGIN PASSWORD ${literal(identity.token)}`);
-      await capGatewayLoginConnections(client, login);
+      await capGatewayLoginConnections(client, login, sharedOwner);
       await client.query(`ALTER ROLE ${identifier(login)} SET role = ${literal(owner)}`);
       if (identity.user) {
         await claimNeutralStores(client, unclaimedRole, owner);

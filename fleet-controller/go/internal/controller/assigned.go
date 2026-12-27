@@ -106,6 +106,10 @@ func (d *deploymentReconciler) assignedSurge(ctx context.Context, s *sharedSessi
 	if err := d.verifySurgeBuild(ctx, s.root, payload, source, target); err != nil {
 		return err
 	}
+	// The standby opens store connections even before reporting healthy.
+	if err := d.prepareSharedLogin(ctx, s.root); err != nil {
+		return err
+	}
 	sh, err := d.surge.ReadPodHealth(ctx, source, id)
 	if err != nil {
 		return err

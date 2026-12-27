@@ -236,14 +236,8 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 			return err
 		}
 	}
-	var limit int
-	if err := tx.QueryRow(ctx, "SELECT rolconnlimit FROM pg_roles WHERE rolname=$1", login).Scan(&limit); err != nil {
+	if _, err := s.capLogin(ctx, tx); err != nil {
 		return err
-	}
-	if limit < 0 || limit == 16 || limit > 40 {
-		if err := exec("ALTER ROLE " + ident(login) + " CONNECTION LIMIT 40"); err != nil {
-			return err
-		}
 	}
 	var password string
 	if err := tx.QueryRow(ctx, "SELECT quote_literal($1::text)", token).Scan(&password); err != nil {
@@ -253,6 +247,70 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 		return errors.New("failed to configure gateway login")
 	}
 	return check()
+}
+
+// A Shared replacement has two pods using one login. Upgrade only managed
+// defaults (16 and 40), leaving holds and tighter operator limits intact.
+const connectionsPerGatewayPod = 40
+
+func (s gatewayStore) capLogin(ctx context.Context, tx pgx.Tx) (int, error) {
+	budget := connectionsPerGatewayPod
+	if s.owner == "shared" {
+		budget *= 2
+	}
+	var limit int
+	if err := tx.QueryRow(ctx, "SELECT rolconnlimit FROM pg_roles WHERE rolname=$1", s.login()).Scan(&limit); err != nil {
+		return 0, err
+	}
+	if limit >= 0 && limit <= budget && limit != 16 && !(s.owner == "shared" && limit == connectionsPerGatewayPod) {
+		return limit, nil
+	}
+	_, err := tx.Exec(ctx, fmt.Sprintf("ALTER ROLE %s CONNECTION LIMIT %d", pgx.Identifier{s.login()}.Sanitize(), budget))
+	return budget, err
+}
+
+// A rollout can reuse a published Secret without issuing credentials. Check
+// the live slot under its credential lock, without rotating passwords or grants.
+func (d *deploymentReconciler) prepareSharedLogin(ctx context.Context, root platformstate.GatewayRoot) error {
+	s, err := resolveStore(root, nil, d.env)
+	if err != nil {
+		return err
+	}
+	if s.owner != "shared" {
+		return errors.New("expected shared gateway")
+	}
+	return s.withAdmin(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SET LOCAL search_path = pg_catalog"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+s.id); err != nil {
+			return err
+		}
+		if err := d.checkWrite(ctx, root); err != nil {
+			return err
+		}
+		var valid bool
+		if err := tx.QueryRow(ctx, `
+            SELECT current_database()=$1 AND count(*)=1 AND bool_and(
+                l.rolcanlogin AND NOT l.rolsuper AND NOT l.rolcreaterole
+                AND NOT o.rolcanlogin AND o.rolname IN ($3,$4))
+            FROM pg_roles l JOIN pg_auth_members m ON m.member=l.oid
+            JOIN pg_roles o ON o.oid=m.roleid WHERE l.rolname=$2`,
+			s.scope, s.login(), storeRole("shared", s.scope+":"+s.id), storeRole("shared", s.scope)).Scan(&valid); err != nil {
+			return err
+		}
+		if !valid {
+			return errors.New("cannot verify shared gateway login owner")
+		}
+		limit, err := s.capLogin(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if limit < connectionsPerGatewayPod {
+			return errors.New("shared gateway login held or connection limit below one pod budget")
+		}
+		return d.checkWrite(ctx, root)
+	})
 }
 
 // Node's uselibpqcompat flag selects semantics pgx already implements.
@@ -297,6 +355,10 @@ func connectAgentStore(ctx context.Context, raw string) (*pgx.Conn, error) {
 }
 
 func (s gatewayStore) provision(ctx context.Context, token string, check func() error) error {
+	return s.withAdmin(ctx, func(tx pgx.Tx) error { return s.issue(ctx, tx, token, check) })
+}
+
+func (s gatewayStore) withAdmin(ctx context.Context, run func(pgx.Tx) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	conn, err := connectAgentStore(ctx, s.admin)
@@ -304,7 +366,7 @@ func (s gatewayStore) provision(ctx context.Context, token string, check func() 
 		return errors.New("store administration connection failed")
 	}
 	defer conn.Close(ctx)
-	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return s.issue(ctx, tx, token, check) })
+	return pgx.BeginFunc(ctx, conn, run)
 }
 
 func (d *deploymentReconciler) prepareGateway(ctx context.Context, root platformstate.GatewayRoot) error {

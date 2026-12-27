@@ -536,12 +536,28 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 	check(t, err)
 	privPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: rawKey}))
 
-	const gw = "shared-a"
+	gw := fmt.Sprintf("shared-%x", time.Now().UnixNano())
+	scope := pool.Config().ConnConfig.Database
+	env := map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_CLIENT_DSN": "postgresql://client/" + scope}
+	login := storeRole("gateway", scope+":"+gw)
+	owner := storeRole("shared", scope+":"+gw)
+	_, err = pool.Exec(ctx, "CREATE ROLE "+owner+" NOLOGIN; CREATE ROLE "+login+" LOGIN CONNECTION LIMIT 40 IN ROLE "+owner)
+	check(t, err)
+	defer func() {
+		_, err := pool.Exec(ctx, "DROP ROLE "+login+", "+owner)
+		check(t, err)
+	}()
+	readLimit := func(t *testing.T) int {
+		t.Helper()
+		var limit int
+		check(t, pool.QueryRow(ctx, "SELECT rolconnlimit FROM pg_roles WHERE rolname=$1", login).Scan(&limit))
+		return limit
+	}
 	const sourceUID = "uid-source"
 	const deadUID = "uid-dead"
 	const targetUID = "uid-target"
-	const deadOwner = "surge-" + gw + "-" + deadUID
-	const targetOwner = "surge-" + gw + "-" + targetUID
+	deadOwner := "surge-" + gw + "-" + deadUID
+	targetOwner := "surge-" + gw + "-" + targetUID
 	const buildSHA = "build-sha-1"
 	tag := "876d077-oc2026.12.16@sha256:" + strings.Repeat("1", 64)
 	edgeTag := "876d077@sha256:" + strings.Repeat("3", 64)
@@ -693,7 +709,7 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 			}),
 		}
 		d := &deploymentReconciler{
-			store: db, k8s: k8s, cache: cache, surge: surgeClient, namespace: "ns",
+			store: db, k8s: k8s, cache: cache, surge: surgeClient, namespace: "ns", env: env,
 			logger: servicelogger.New("fleet-controller-test", servicelogger.WithWriter(&logs)),
 			now:    func() time.Time { return time.UnixMilli(nowMs) },
 		}
@@ -742,6 +758,43 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("existing login has room for both pods before handoff", func(t *testing.T) {
+		f := newFixture(t, true, true, false)
+		f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
+		check(t, f.cache.SyncOnce(ctx))
+		setLimit := func(n int) {
+			_, err := pool.Exec(ctx, fmt.Sprintf("ALTER ROLE %s CONNECTION LIMIT %d", login, n))
+			check(t, err)
+		}
+		defer setLimit(80)
+		for _, n := range []int{0, 24} {
+			setLimit(n)
+			migs, states, markers, owners := snapshot(t, f)
+			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || readLimit(t) != n {
+				t.Fatalf("expected to preserve restricted login at %d and stop before quiesce, got %v", n, err)
+			}
+			assertUnchanged(t, f, migs, states, markers, owners)
+		}
+		setLimit(40)
+		t.Run("missing slot membership", func(t *testing.T) {
+			_, err := pool.Exec(ctx, "REVOKE "+owner+" FROM "+login)
+			check(t, err)
+			defer func() {
+				_, err := pool.Exec(ctx, "GRANT "+owner+" TO "+login)
+				check(t, err)
+			}()
+			migs, states, markers, owners := snapshot(t, f)
+			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || readLimit(t) != 40 {
+				t.Fatalf("changed an unverified login or allowed handoff, got %v", err)
+			}
+			assertUnchanged(t, f, migs, states, markers, owners)
+		})
+		err := f.d.sharedReadiness(ctx, *f.root, payload)
+		if err == nil || !strings.Contains(err.Error(), "fixture-stop") || len(*f.quiesceCalls) != 2 || readLimit(t) != 80 {
+			t.Fatalf("existing login limit %d, quiesce calls %v, err %v", readLimit(t), *f.quiesceCalls, err)
+		}
+	})
 
 	t.Run("legacy standby without import receipts", func(t *testing.T) {
 		f := newFixture(t, true, true, false)
