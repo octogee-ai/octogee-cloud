@@ -1106,7 +1106,13 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			if runtime := records[id]; value(runtime.Runtime) == "gce-vm" {
 				report["internalUrl"] = fleetURL(runtime, ns, "18789")
 				if isolated[id] {
-					recordWakeCoach(report, runtime, rec, nowFn().UnixMilli())
+					now := nowFn().UnixMilli()
+					recordWakeCoach(report, runtime, rec, now)
+					if runtime.Lifecycle == "provisioning" && runtime.WakeAssignment == "" && runtime.VMInstance["firstOperatorHome"] != nil {
+						// Preserve negative evidence too. Heartbeats are deep merged.
+						report["emptyPrelaunchRoster"] = rec.EmptyRoster && !rec.HasAssignment && rec.CoachMount == "" &&
+							heldPrelaunchReport(report, number(runtime.VM["startedAt"]), now, false)
+					}
 				}
 			}
 			rt := records[id]
@@ -1117,6 +1123,11 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			// An assigned guest reporting no mount can race a confirmation
 			// even if it was empty at poll start. Fence that observation in
 			// the database. Idle unassigned guests retain normal deduplication.
+			if empty, prelaunch := report["emptyPrelaunchRoster"].(bool); prelaunch && (!empty || !currentEmptyPrelaunch(rt.Heartbeat)) {
+				// A negative sample can overlap an empty poll even if the
+				// roster was already occupied when we began.
+				fresh = false
+			}
 			unmounted := gated && rt.HasWakeOwner() && rec.HasAssignment && len(rec.MountedCustomers) == 0
 			if !unmounted && (!gated || fresh) && sameHeartbeat(rt.Heartbeat, report, nowFn().UnixMilli()) {
 				return nil
