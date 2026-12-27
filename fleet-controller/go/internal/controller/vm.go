@@ -219,6 +219,7 @@ func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platfor
 		patch["vmInstance"] = instance
 		if intent := nestedMap(rt.VMHome, "idleSleep"); intent != nil {
 			now := d.now().UnixMilli()
+			delete(intent, "wakeAttemptAt")
 			if intent["wokeAt"] != nil {
 				// A second suspension invalidates the old cron upper bound and
 				// the supervisor's per-epoch wake cache. Keep the replay floor.
@@ -263,8 +264,12 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		// Keep the guest unrouted, try recovery on every pass, then allow the
 		// usual fenced rollout after a full unsuccessful wake interval.
 		if rollout && errors.Is(err, errIdleVMWakeUnavailable) && ctx.Err() == nil && eligibleVM(root, rt, vm) {
-			wokeAt := number(nestedMap(rt.VMHome, "idleSleep")["wokeAt"])
-			if wokeAt > 0 && d.now().UnixMilli()-wokeAt >= idleVMTransitionMs {
+			intent := nestedMap(rt.VMHome, "idleSleep")
+			began := number(intent["wakeAttemptAt"])
+			if began == 0 {
+				began = number(intent["wokeAt"])
+			}
+			if began > 0 && d.now().UnixMilli()-began >= idleVMTransitionMs {
 				root.DesiredRelease = desired
 				return d.convergeVMRelease(ctx, root, vm)
 			}

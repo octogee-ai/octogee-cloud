@@ -364,6 +364,23 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		return true, d.prepareIdleVM(ctx, root, rt, target)
 	}
 	if state := nestedMap(rt.Heartbeat, "openclawProcess")["state"]; state == "held" || state == "hydrated" {
+		// A stale process heartbeat can hold us here even before the first
+		// post-wake RPC. Bound that wait independently of the cron window.
+		if began := number(s["wakeAttemptAt"]); began == 0 {
+			if err := d.withIdleVM(ctx, root, rt, func(home map[string]any, _ *platformstate.GatewayAssignment) {
+				intent := nestedMap(home, "idleSleep")
+				if intent["wakeAttemptAt"] == nil {
+					intent["wakeAttemptAt"] = now
+				}
+				if intent["wakeRequestedAt"] == nil {
+					intent["wakeRequestedAt"] = now
+				}
+			}); err != nil {
+				return true, err
+			}
+		} else if rollout && now-began >= idleVMTransitionMs {
+			return true, errIdleVMWakeUnavailable
+		}
 		return true, d.resumeOwnedVM(ctx, root, rt, vm)
 	}
 	return true, d.postWakeIdleVM(ctx, root, rt, target)

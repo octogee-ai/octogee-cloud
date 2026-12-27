@@ -14,7 +14,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"activity", "unstarted", "pending", "return", "instance", "generation", "assignment", "rollout", "pause", "stale", "imminent-schedule", "near-checkpoint", "scheduled", "cancel", "missing-activity", "removed", "unsupported", "unavailable", "busy-on-claim", "busy-on-enroll"} {
+	for _, scenario := range []string{"activity", "unstarted", "pending", "return", "instance", "generation", "assignment", "rollout", "pause", "stale", "imminent-schedule", "near-checkpoint", "scheduled", "cancel", "missing-activity", "removed", "unsupported", "unavailable", "busy-on-claim", "busy-on-enroll", "late-wake", "move-wake", "held-wake", "hydrated-wake"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			check := func(e error) {
@@ -40,24 +40,28 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				return live()
 			}
 			patch := func(home map[string]any) { check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": home}, nil)) }
+			pendingMove := func() func() {
+				check(db.Journal.CreateOperation(ctx, map[string]any{"id": scenario, "kind": "migrate-user", "status": "pending", "createdAt": *now, "gatewayId": id, "inputUid": uid, "input": map[string]any{"uid": uid, "fromGatewayId": id}, "steps": []any{}}))
+				return func() {
+					check(db.Journal.PatchOperation(ctx, scenario, map[string]any{"status": "failed", "completedAt": *now + 100}, nil))
+				}
+			}
 			if scenario == "busy-on-enroll" || scenario == "busy-on-claim" {
 				if scenario == "busy-on-claim" {
 					observe()
 					*now += 1_000_000
 				}
-				check(db.Journal.CreateOperation(ctx, map[string]any{"id": scenario, "kind": "migrate-user", "status": "pending", "createdAt": *now, "gatewayId": id, "inputUid": uid, "input": map[string]any{"uid": uid, "fromGatewayId": id}, "steps": []any{}}))
-				defer func() {
-					check(db.Journal.PatchOperation(ctx, scenario, map[string]any{"status": "failed", "completedAt": *now + 100}, nil))
-				}()
+				defer pendingMove()()
 				guest.state.LastStartTimestamp = "1970-01-01T00:00:00.123Z"
 				if rt := observe(); number(rt.VM["startedAt"]) != 123 || rt.ParkUnsettled() || hook.prepared != 0 {
 					t.Fatal("pending work stalled normal observation")
 				}
 				return
 			}
+			stuckProcess := scenario == "held-wake" || scenario == "hydrated-wake"
 			hook.unsupported = scenario == "unsupported"
 			old := observe()
-			if scenario == "rollout" || scenario == "unavailable" {
+			if scenario == "rollout" || scenario == "unavailable" || stuckProcess {
 				// Use the fixture's previous release for the running guest,
 				// then select its staged successor while suspended.
 				rel, e := db.Gateways.GetRelease(ctx, id, 2)
@@ -80,7 +84,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				}
 				return
 			}
-			if scenario == "unavailable" {
+			if scenario == "unavailable" || stuckProcess {
 				hook.unavailable = true
 				step := func() error {
 					current, e := db.Gateways.GetRoot(ctx, id)
@@ -90,8 +94,18 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				if step() == nil {
 					t.Fatal("expected uncertain prepare")
 				}
+				if stuckProcess {
+					state := "held"
+					if scenario == "hydrated-wake" {
+						state = "hydrated"
+					}
+					hb := live().Heartbeat
+					hb["openclawProcess"] = map[string]any{"state": state}
+					check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": hb}, nil))
+					defer func() { check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": before.Heartbeat}, nil)) }()
+				}
 				*now += 100000
-				if step() == nil || !live().ParkUnsettled() {
+				if step() == nil && !stuckProcess || !live().ParkUnsettled() {
 					t.Fatal("guest with failed wake was published")
 				}
 				check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": 2}, nil))
@@ -174,6 +188,33 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				observe()
 				if rt := observe(); rt.ParkUnsettled() || rt.VMHome["idleActivityAt"] != cp.VMHome["idleActivityAt"] {
 					t.Fatal("cancelled park reset user activity")
+				}
+				return
+			case "move-wake":
+				defer pendingMove()()
+				intent["wakeRequestedAt"] = *now
+				patch(cp.VMHome)
+				observe()
+				if observe().ParkUnsettled() || hook.replays != 1 || len(guest.events) != 0 {
+					t.Fatal("waiting migration prevented wake cancellation")
+				}
+				return
+			case "late-wake":
+				at := cp.VMHome["parkRequestedAt"]
+				cp.VMHome["checkpointAcknowledgedAt"] = at
+				cp.VMHome["lastCheckpoint"] = map[string]any{"completedAt": at, "instanceId": guest.state.ID}
+				patch(cp.VMHome)
+				stale := live()
+				current, e := db.Gateways.GetRoot(ctx, id)
+				check(e)
+				check(db.SleepState.RequestMattermostWake(ctx, id, *now))
+				_ = d.observeVM(ctx, *current, stale)
+				if guest.state.Status != "RUNNING" || len(guest.events) > 0 {
+					t.Fatal("suspended after a post committed before park validation")
+				}
+				observe()
+				if observe().ParkUnsettled() || hook.replays != 1 {
+					t.Fatal("interrupted park lost wake recovery")
 				}
 				return
 			case "pending":
