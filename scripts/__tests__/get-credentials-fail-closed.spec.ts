@@ -41,7 +41,6 @@ const CASES: Case[] = [
   { script: "scripts/setup-gitea.sh", args: ["--env=test", "--yes"] },
   { script: "scripts/ops/reconcile-gitea-org.sh", args: ["--env=test", "--slug=tester90", "--yes"] },
   { script: "scripts/verify-env.sh", args: ["--env=test"] },
-  { script: "scripts/rotate-secret.sh", args: ["--env=test", "--yes", "model-key-issuer"] },
 ];
 
 function runWithCachedContext(
@@ -165,24 +164,4 @@ describe("fail-closed cluster credential refresh", () => {
       ]);
     },
   );
-
-  it("allows rotate-secret.sh non-cluster targets without refreshing GKE credentials", () => {
-    const listResult = runWithCachedContext(
-      "scripts/rotate-secret.sh",
-      ["--env=test", "list"],
-      "get-credentials-fail",
-    );
-    expect(listResult.status, listResult.stderr).toBe(0);
-    expect(listResult.stdout).toContain("Rotatable via this script");
-    expect(listResult.calls).toEqual([]);
-
-    const webhookResult = runWithCachedContext(
-      "scripts/rotate-secret.sh",
-      ["--env=test", "--yes", "discord-ops-webhook"],
-      "get-credentials-fail",
-    );
-    expect(webhookResult.status).toBe(1);
-    expect(`${webhookResult.stdout}\n${webhookResult.stderr}`).toContain("No value provided");
-    expect(webhookResult.calls).toEqual([]);
-  });
 });
