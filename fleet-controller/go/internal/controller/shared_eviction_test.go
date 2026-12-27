@@ -12,7 +12,7 @@ import (
 func testSharedEviction(t *testing.T, db *platformstate.Store) {
 	type row = map[string]any
 	const uid, slug, shared, builder = "fixtureSharedEviction", "sharedalice", "shared-eviction", "gw-eviction"
-	const give, back, retire = "eviction-give", "eviction-return", "eviction-retire"
+	const give, back = "eviction-give", "eviction-return"
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -31,33 +31,35 @@ func testSharedEviction(t *testing.T, db *platformstate.Store) {
 	rt["runtime"], rt["release"], rt["lifecycle"] = "cluster", 1, "serving"
 	rt["heartbeat"] = row{"status": "ready", "lastHeartbeatAt": now, "mountedCustomers": []string{slug}, "migratingIn": []string{}, "startedAt": 2, "version": "v1", "openclawVersion": "v1"}
 	check(db.FleetRegistry.Create(ctx, rt))
-	check(db.Gateways.CreateRoot(ctx, row{"gatewayId": builder, "createdAt": 100, "createdBy": "fixture", "updatedAt": 400, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "retired", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug,
-		"allocation":        row{"leaseId": "operator-eviction", "generation": 1, "claimedByUid": uid},
-		"retirementVersion": 1, "retirementClaim": row{"operationId": retire, "version": 1, "phase": "claimed", "claimedAt": 400}}))
+	check(db.Gateways.CreateRoot(ctx, row{"gatewayId": builder, "createdAt": 100, "createdBy": "fixture", "updatedAt": 750, "updatedBy": back, "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "paused", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug,
+		"allocation": row{"kind": "disposable-builder", "schemaVersion": 1, "leaseId": "lease-eviction", "generation": 2, "claimedByUid": uid}}))
+	check(db.FleetRegistry.Create(ctx, initialRegistry(builder, 1)))
+	// A computer can be replaced while its owner works on it, so a return
+	// can leave another machine than the one the owner moved to.
 	for _, leg := range []struct {
-		id, from, to string
-		at           int
-	}{{give, shared, builder, 100}, {back, builder, shared, 300}} {
-		in := row{"uid": uid, "userSlug": slug, "fromGatewayId": leg.from, "toGatewayId": leg.to}
-		out := row{"sharedMoveVersion": "1"}
-		move := row{"id": leg.id, "kind": "migrate-user", "status": "succeeded", "gatewayId": leg.to, "createdAt": leg.at, "createdBy": "fixture", "startedAt": leg.at + 10, "cutoverCommittedAt": leg.at + 50, "completedAt": leg.at + 60,
-			"inputUid": uid, "input": in, "output": out, "rolledBack": false, "schedulerHandoffReleased": true, "schedulerHandoffReleasedAt": leg.at + 60,
-			"schedulerHandoff": row{"uid": uid, "slug": slug, "fromGatewayId": leg.from, "toGatewayId": leg.to},
-			"steps":            []any{row{"name": "unmount-source", "status": "done"}}}
-		if leg.id == give {
-			in["source"] = "operator-isolated-gateway"
-			out["sourcePodUid"], out["targetPodUid"] = pod.UID, "builder-pod"
+		id, from, to, source, target string
+		at                           int
+	}{
+		{"a-first-give", shared, builder, pod.UID, "computer-1", 100},
+		{"z-first-return", builder, shared, "computer-1", pod.UID, 300},
+		{give, shared, builder, pod.UID, "computer-2", 500},
+		{back, builder, shared, "computer-3", pod.UID, 700},
+	} {
+		out := row{"sharedMoveVersion": "1", "sourcePodUid": leg.source}
+		if leg.to == builder {
+			out["targetPodUid"] = leg.target
 		} else {
-			move["origin"] = "operator"
-			out["sourcePodUid"], out["targetEndpoint"] = "builder-pod", pod
-			out["nativeSourcePark"] = row{"parked": "suspended"}
+			out["targetEndpoint"], out["returnInstance"], out["nativeSourcePark"] = pod, leg.source, row{"parked": "suspended"}
 		}
-		check(db.Journal.CreateOperation(ctx, move))
+		check(db.Journal.CreateOperation(ctx, row{"id": leg.id, "kind": "migrate-user", "status": "succeeded", "origin": "automatic", "gatewayId": leg.to, "createdAt": leg.at, "createdBy": "placement-policy", "startedAt": leg.at + 10, "cutoverCommittedAt": leg.at + 50, "completedAt": leg.at + 60,
+			"inputUid": uid, "input": row{"uid": uid, "userSlug": slug, "fromGatewayId": leg.from, "toGatewayId": leg.to, "source": "builder-activation-lease"},
+			"output": out, "rolledBack": false, "schedulerHandoffReleased": true, "schedulerHandoffReleasedAt": leg.at + 60,
+			"schedulerHandoff": row{"uid": uid, "slug": slug, "fromGatewayId": leg.from, "toGatewayId": leg.to},
+			"steps":            []any{row{"name": "unmount-source", "status": "done"}}}))
 	}
-	check(db.Journal.CreateOperation(ctx, row{"id": retire, "kind": "retire-gateway", "status": "succeeded", "gatewayId": builder, "createdAt": 400, "createdBy": "fixture", "startedAt": 410, "completedAt": 430, "input": row{"gatewayId": builder, "retirementClaimVersion": 1}, "steps": []any{}}))
-	assignment := platformstate.GatewayAssignment{UID: uid, Slug: slug, GatewayID: shared, Source: "migrate-user", State: "serving", Epoch: 2, CreatedAt: 350, UpdatedAt: 350}
+	assignment := platformstate.GatewayAssignment{UID: uid, Slug: slug, GatewayID: shared, Source: "migrate-user", State: "serving", Epoch: 4, CreatedAt: 750, UpdatedAt: 750}
 	check(db.Gateways.CreateAssignment(ctx, assignment))
-	check(db.Users.Patch(ctx, uid, row{"gateway": row{"gatewayId": shared, "gatewayAssignedAt": 350}, "openclaw": row{"managedBy": "operator"}}, nil))
+	check(db.Users.Patch(ctx, uid, row{"gateway": row{"gatewayId": shared, "gatewayAssignedAt": 750}}, nil))
 	plan, err := db.ScheduleCustomerDeletion(ctx, platformstate.DeletionRequest{UID: uid, Actor: uid, Now: now - 10, EraseNow: true})
 	check(err)
 	defer func() {
@@ -99,29 +101,45 @@ func testSharedEviction(t *testing.T, db *platformstate.Store) {
 	check(db.Gateways.CreateAssignment(ctx, assignment))
 	verify(pod, "reassignment")
 	check(db.Gateways.DeleteAssignment(ctx, shared, uid, nil))
-	check(db.Gateways.PatchRoot(ctx, builder, row{"retirementVersion": 2}, nil))
-	verify(pod, "changed retirement claim")
-	check(db.Gateways.PatchRoot(ctx, builder, row{"retirementVersion": 1}, nil))
-	check(db.FleetRegistry.Create(ctx, initialRegistry(builder, 1)))
-	verify(pod, "Builder still present")
-	check(db.FleetRegistry.Delete(ctx, builder))
+	parked := func(state any) any {
+		return row{"sharedMoveVersion": "1", "sourcePodUid": "computer-3", "targetEndpoint": pod, "returnInstance": "computer-3", "nativeSourcePark": row{"parked": state}}
+	}
 	for _, tc := range []struct {
 		name, id, key string
 		bad, good     any
 	}{
 		{"unreleased handoff", back, "schedulerHandoffReleased", false, true},
 		{"source not unmounted", give, "steps", []any{}, []any{row{"name": "unmount-source", "status": "done"}}},
-		{"retirement before return", retire, "completedAt", 320, 430},
-		{"retirement after deletion", retire, "completedAt", now + 1, 430},
+		{"departure after the return", give, "completedAt", 900, 560},
+		{"return after the request", back, "completedAt", now + 1, 760},
+		{"computer still running", back, "output", parked(nil), parked("suspended")},
 	} {
-		check(db.Journal.PatchOperation(ctx, tc.id, row{tc.key: tc.bad}, nil))
+		fields := func(v any) row {
+			if tc.key == "completedAt" {
+				return row{tc.key: v, "schedulerHandoffReleasedAt": v}
+			}
+			return row{tc.key: v}
+		}
+		check(db.Journal.PatchOperation(ctx, tc.id, fields(tc.bad), nil))
 		verify(pod, tc.name)
-		check(db.Journal.PatchOperation(ctx, tc.id, row{tc.key: tc.good}, nil))
+		check(db.Journal.PatchOperation(ctx, tc.id, fields(tc.good), nil))
 	}
 	check(db.Journal.CreateOperation(ctx, row{"id": "competing-eviction", "kind": "suspend-user", "status": "pending", "inputUid": uid, "input": row{"uid": uid}, "createdBy": "fixture", "createdAt": now, "steps": []any{}}))
 	verify(pod, "competing operation")
 	check(db.Journal.PatchOperation(ctx, "competing-eviction", row{"status": "failed", "completedAt": now}, nil))
+
+	check(db.Journal.PatchOperation(ctx, back, row{"output": parked("stopped")}, nil))
 	verify(pod, "")
-	check(db.Journal.CreateOperation(ctx, row{"id": "extra-eviction", "kind": "migrate-user", "status": "failed", "inputUid": uid, "input": row{"uid": uid}, "createdBy": "fixture", "createdAt": 500, "completedAt": 501, "steps": []any{}}))
-	verify(pod, "ambiguous migration history")
+	check(db.Journal.CreateOperation(ctx, row{"id": "failed-eviction", "kind": "migrate-user", "status": "failed", "inputUid": uid, "input": row{"uid": uid}, "createdBy": "fixture", "createdAt": 800, "completedAt": 801, "steps": []any{}}))
+	verify(pod, "")
+	check(db.FleetRegistry.Delete(ctx, builder))
+	check(db.Gateways.DeleteRoot(ctx, builder, nil))
+	verify(pod, "")
+	for id, change := range map[string]row{
+		give: {"origin": "operator", "input": row{"uid": uid, "userSlug": slug, "fromGatewayId": shared, "toGatewayId": builder, "source": "operator-isolated-gateway"}},
+		back: {"origin": "operator", "input": row{"uid": uid, "userSlug": slug, "fromGatewayId": builder, "toGatewayId": shared}},
+	} {
+		check(db.Journal.PatchOperation(ctx, id, change, nil))
+	}
+	verify(pod, "")
 }
