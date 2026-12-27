@@ -745,6 +745,12 @@ type GatewayTerminalSummary struct {
 	Exited    bool   `json:"exited,omitempty"`
 }
 
+type GatewaySuspension struct {
+	Status       string `json:"status"`
+	SuspensionID string `json:"suspensionId"`
+	ExpiresAtMs  int64  `json:"expiresAtMs"`
+}
+
 type MattermostSuspendResult struct {
 	Suspended              bool              `json:"suspended"`
 	SuspendedAtMs          int64             `json:"suspendedAtMs"`
@@ -812,6 +818,9 @@ type GatewayRPCClient interface {
 	GatewayRestartRequest(ctx context.Context, reason string, skipDeferral bool) (map[string]any, error)
 	ActiveSessions(ctx context.Context, agentID string) ([]GatewaySessionSummary, error)
 	TerminalList(ctx context.Context) ([]GatewayTerminalSummary, error)
+	GatewaySuspendPrepare(ctx context.Context, requestID string) (GatewaySuspension, error)
+	GatewaySuspendStatus(ctx context.Context, suspensionID string) (GatewaySuspension, error)
+	GatewaySuspendResume(ctx context.Context, suspensionID string) error
 	ChannelsMattermostSuspend(ctx context.Context) (MattermostSuspendResult, error)
 	ChannelsMattermostResume(ctx context.Context, params MattermostResumeParams) (MattermostResumeResult, error)
 	DatabaseSuspend(ctx context.Context, checkpointWal bool) (DatabaseSuspendResult, error)
@@ -1685,6 +1694,45 @@ func (w *wsGatewayRPCClient) TerminalList(ctx context.Context) ([]GatewayTermina
 		return direct, nil
 	}
 	return nil, &OpenclawWireError{Code: "invalid-response", Message: "terminal.list returned invalid payload"}
+}
+
+func (w *wsGatewayRPCClient) gatewaySuspension(ctx context.Context, method string, params map[string]any) (GatewaySuspension, error) {
+	payload, err := w.call(ctx, method, params, 0)
+	if err != nil {
+		return GatewaySuspension{}, err
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return GatewaySuspension{}, err
+	}
+	var result GatewaySuspension
+	if json.Unmarshal(raw, &result) != nil || result.Status == "" {
+		return result, &OpenclawWireError{Code: "invalid-response", Message: method + " returned invalid payload"}
+	}
+	return result, nil
+}
+
+func (w *wsGatewayRPCClient) GatewaySuspendPrepare(ctx context.Context, requestID string) (GatewaySuspension, error) {
+	// OpenClaw's drain mode waits for writes but allows active turns.
+	return w.gatewaySuspension(ctx, "gateway.suspend.prepare", map[string]any{
+		"requestId": requestID, "terminalPolicy": "preserve", "drain": false,
+	})
+}
+
+func (w *wsGatewayRPCClient) GatewaySuspendStatus(ctx context.Context, suspensionID string) (GatewaySuspension, error) {
+	return w.gatewaySuspension(ctx, "gateway.suspend.status", map[string]any{"suspensionId": suspensionID})
+}
+
+func (w *wsGatewayRPCClient) GatewaySuspendResume(ctx context.Context, suspensionID string) error {
+	payload, err := w.call(ctx, "gateway.suspend.resume", map[string]any{"suspensionId": suspensionID}, 0)
+	if err != nil {
+		return err
+	}
+	// A lease may already have expired while the host slept.
+	if res := asMap(payload); res["ok"] != true || res["status"] != "running" {
+		return &OpenclawWireError{Code: "invalid-response", Message: "gateway.suspend.resume did not confirm admission"}
+	}
+	return nil
 }
 
 func (w *wsGatewayRPCClient) ChannelsMattermostSuspend(ctx context.Context) (MattermostSuspendResult, error) {

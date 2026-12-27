@@ -212,10 +212,11 @@ Invoked by `fleet-controller` after `BeginSleepPrep` succeeds and before `Sandbo
 
 - `nextScheduledWakeAt`: epoch milliseconds or `null`. **Security rule:** `fleet-controller` treats in-container `nextScheduledWakeAt` as advisory only and derives the authoritative `next_scheduled_wake_at` from the PostgreSQL schedule ledger (preventing untrusted UID 1000 code from scheduling wake storms).
 - Required steps before returning `200 OK`:
-  1. Query `gateway-edge` `GET /internal/activity-summary` and OpenClaw `sessions.list` + `terminal.list` + active exec processes; fail with `409 Conflict` if busy (unless `force: true`).
+  1. Require an isolated gateway with a Builder identity. Check Edge activity, OpenClaw sessions, terminals and provisioning. A forced request can skip the Edge check. Active turns, terminals and provisioning still return `409 Conflict`.
   2. Call OpenClaw `channels.mattermost.suspend` (abort with `409 Conflict` reason `external_channel_active` if active Slack/Discord/Telegram/WhatsApp sockets exist and `!force`).
-  3. Call OpenClaw `database.suspend` (`checkpointWal: true`, draining all 4 `pg.Client` sync workers and releasing the PostgreSQL advisory lock).
-  4. Flush in-memory short-lived credentials/tokens (Gitea HTTP token, platform-api capability token, cached K8s SA tokens) so they are not frozen into snapshot RAM.
+  3. Recheck active turns after closing Mattermost. Call OpenClaw `database.suspend` (`checkpointWal: true`, draining all 4 `pg.Client` sync workers and releasing the PostgreSQL advisory lock).
+  4. Call `gateway.suspend.prepare` with `drain: false` and `terminalPolicy: "preserve"`. Verify `gateway.suspend.status` reports a ready, unexpired lease. Only suspension control methods remain available at this point. Unwind a refusal in reverse order.
+  5. Flush in-memory short-lived credentials/tokens (Gitea HTTP token, platform-api capability token, cached K8s SA tokens) so they are not frozen into snapshot RAM.
 
 **Busy Response (`409 Conflict`):**
 ```json
@@ -267,7 +268,7 @@ Required steps before returning `200 OK`:
 1. Re-read Pod UID from the mounted Kubernetes Downward API file (not frozen `os.Getenv("POD_UID")`) and re-bind `ProcessGate` / readiness probes.
 2. Reload all 5 projected ServiceAccount tokens from disk before making any control-plane or broker calls.
 3. Notify `gateway-edge` to flush all monotonic-clock / authorization / ticket caches (all security TTLs MUST use wall-clock Unix timestamps, never `time.Since` across freeze) and synchronously rewrite `dashboard_bridge.capability.json` (eliminating the 5s ticker stall).
-4. Call OpenClaw `database.resume`, `channels.mattermost.resume` (with `sinceMs: sleptAtMs`, `lastSeenPostByChannel`, `immediateReconnect: true`), and `cron.reconcileAfterSleep`.
+4. Release any retained native suspension through `gateway.suspend.resume` before calling `database.resume` and `channels.mattermost.resume` (with `sinceMs: sleptAtMs`, `lastSeenPostByChannel`, `immediateReconnect: true`). Require a nonempty channel scan and live Coach confirmation since sleep before `cron.reconcileAfterSleep`. A cold boot has no native suspension lease.
 5. Verify `:3001` (`gateway-edge`) and `:18789` (OpenClaw `/healthz`) are ready.
 
 ---
