@@ -429,12 +429,14 @@ type activeWork struct {
 	attempt  ownerKey
 	sessions int
 }
+type activeSession struct{ work, attempt ownerKey }
+
 type activityState struct {
 	elapsed, offset int64
 	placements      map[ownerKey]leaseState
 	attempts        map[ownerKey]struct{}
 	workloads       map[ownerKey]activeWork
-	sessions        map[ownerKey]ownerKey
+	sessions        map[ownerKey]activeSession
 }
 
 // All IDs here have already passed the visible ASCII wire contract.
@@ -463,7 +465,7 @@ func (s *activityState) apply(c LifecycleConfig, r ownerRecord, seq int64) error
 		s.placements = make(map[ownerKey]leaseState)
 		s.attempts = make(map[ownerKey]struct{})
 		s.workloads = make(map[ownerKey]activeWork)
-		s.sessions = make(map[ownerKey]ownerKey)
+		s.sessions = make(map[ownerKey]activeSession)
 	}
 	placement := identity(p.PlacementID)
 	b := identity(p.TenantID, p.BuilderID, p.WorkerID, p.Realm, p.WorkspaceID, p.ConfirmedAt.UTC().Format(time.RFC3339Nano), fmt.Sprint(p.Epoch))
@@ -514,12 +516,12 @@ func (s *activityState) transition(a Confirmation) error {
 		if _, active := s.sessions[session]; !running || active {
 			return errInvalid
 		}
-		s.sessions[session] = identity(a.WorkloadID, a.AttemptID)
+		s.sessions[session] = activeSession{work, attempt}
 		w.sessions++
 		s.workloads[work] = w
 	case usage.SessionStop:
 		saved, active := s.sessions[session]
-		if !running || !active || saved != identity(a.WorkloadID, a.AttemptID) {
+		if !running || !active || saved != (activeSession{work, attempt}) {
 			return errInvalid
 		}
 		delete(s.sessions, session)

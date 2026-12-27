@@ -2,6 +2,7 @@ package openshellproducer
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"strconv"
 	"sync/atomic"
@@ -102,7 +103,16 @@ func (o *Owner) StageDispatch(a Confirmation, check func() error, accept func(Co
 	if rejection == nil {
 		elapsed, offset, err := clockReader(linuxClock).sample()
 		if err != nil || elapsed < a.MonotonicMS || !matchesClock(o.state.offset, offset) {
-			return nil, o.stop(ErrClockOffset)
+			// No handoff occurred. Remove the known-unused intent before
+			// stopping the owner so recovery does not infer ambiguity.
+			cause := ErrClockOffset
+			if err != nil {
+				cause = errors.Join(cause, err)
+			}
+			if rejection, failure := o.withdraw(before, cause); failure != nil {
+				return rejection, failure
+			}
+			return nil, o.stop(cause)
 		}
 		a.MonotonicMS, a.UnixMS = elapsed, elapsed+o.state.offset
 		rejection = accept(a)
@@ -126,10 +136,10 @@ func (o *Owner) StageDispatch(a Confirmation, check func() error, accept func(Co
 func (o *Owner) withdraw(before ownerHead, reason error) (error, error) {
 	before.Withdrawal++
 	if before.Withdrawal == 0 {
-		return nil, o.stop(errStorage)
+		return reason, o.stop(errStorage)
 	}
 	if err := o.publish(before); err != nil {
-		return nil, o.stop(err)
+		return reason, o.stop(err)
 	}
 	o.head = before
 	delete(o.issued, before.Count+int64(len(before.Pending))+1)
@@ -139,6 +149,9 @@ func (o *Owner) withdraw(before ownerHead, reason error) (error, error) {
 // StageStops retains a completed session and its enclosing workload in a
 // single checkpoint. Confirmation can only see the pair after both stops
 // are durable. A retry may overlap pending or already committed evidence.
+// If the session is absent or already closed, the pair is rejected.
+// WitnessForStage can then reissue the genuine workload stop alone at
+// the vacated ordinal, preserving its original observation time.
 func (o *Owner) StageStops(session, workload Confirmation) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -161,8 +174,13 @@ func (o *Owner) StageStops(session, workload Confirmation) error {
 			if first {
 				bad, peer = workload, session
 			}
-			o.correction = &stopCorrection{bad, peer}
+			o.correction = o.stopRepair(bad, peer)
 			delete(o.issued, bad.Sequence)
+			return errInvalid
+		}
+		if !first { // Neither stop matches an open activity.
+			delete(o.issued, session.Sequence)
+			delete(o.issued, workload.Sequence)
 			return errInvalid
 		}
 	}
@@ -174,7 +192,67 @@ func (o *Owner) StageStops(session, workload Confirmation) error {
 
 // At most one pair can occupy the next two ordinals. Retain the rejected
 // observation clock only while its exact sibling is still accounted for.
-type stopCorrection struct{ rejected, peer Confirmation }
+type stopCorrection struct {
+	rejected, peer Confirmation
+	workloadOnly   bool
+}
+
+// Only invoked for an exact pair with a single invalid stop. Project
+// this job's active identities through the pending prefix before deciding
+// whether the invalid stamp could ever be corrected.
+func (o *Owner) stopRepair(bad, peer Confirmation) *stopCorrection {
+	work, _, _ := activityKeys(peer)
+	running := o.state.workloads[work].attempt
+	sessions := make(map[ownerKey]ownerKey)
+	if bad.Kind == usage.SessionStop {
+		for id, s := range o.state.sessions {
+			if s.work == work {
+				sessions[id] = s.attempt
+			}
+		}
+	}
+	for _, change := range o.head.Pending {
+		if !sameWorkload(change, peer) {
+			continue
+		}
+		_, id, attempt := activityKeys(change)
+		switch change.Kind {
+		case usage.WorkloadStart:
+			running = attempt
+		case usage.WorkloadStop:
+			running = ownerKey{}
+		case usage.SessionStart:
+			sessions[id] = attempt
+		case usage.SessionStop:
+			delete(sessions, id)
+		}
+	}
+	c := &stopCorrection{rejected: bad, peer: peer}
+	if bad.Kind == usage.WorkloadStop {
+		if running == (ownerKey{}) || bad.WorkloadID != peer.WorkloadID &&
+			running != identity(peer.PlacementID, "workload", bad.AttemptID) {
+			return nil
+		}
+		return c
+	}
+	if len(sessions) == 0 {
+		// The session never opened or already closed. Retain only the
+		// genuine workload clock at the now-vacant first ordinal.
+		delete(o.issued, peer.Sequence)
+		c.rejected = peer
+		c.rejected.Sequence = bad.Sequence
+		c.workloadOnly = true
+		return c
+	}
+	wantAttempt := identity(peer.PlacementID, "session", bad.AttemptID)
+	wantID := identity(peer.PlacementID, bad.SessionID)
+	for id, attempt := range sessions {
+		if attempt == wantAttempt || bad.WorkloadID == peer.WorkloadID && id == wantID {
+			return c
+		}
+	}
+	return nil
+}
 
 func sameWorkload(a, b Confirmation) bool {
 	return a.PlacementID == b.PlacementID && a.WorkloadID == b.WorkloadID
@@ -184,6 +262,9 @@ func (o *Owner) canCorrectStop(a Confirmation) bool {
 	c := o.correction
 	if c.rejected.Kind != a.Kind || !sameWorkload(a, c.peer) || !o.matchesOpening(a) {
 		return false
+	}
+	if c.workloadOnly {
+		return a.AttemptID == c.peer.AttemptID && stageEndpoint(a) == stageEndpoint(c.peer)
 	}
 	// A different attempt and a different activity cannot be attributed
 	// to the captured stop, even within the same workload.
@@ -219,7 +300,7 @@ func (o *Owner) matchesOpening(a Confirmation) bool {
 	}
 	work, session, attempt := activityKeys(a)
 	if a.Kind == usage.SessionStop {
-		return o.state.sessions[session] == identity(a.WorkloadID, a.AttemptID)
+		return o.state.sessions[session] == (activeSession{work, attempt})
 	}
 	return o.state.workloads[work].attempt == attempt
 }
@@ -340,7 +421,7 @@ func (o *Owner) validatePending(pending []Confirmation, elapsed int64) (int64, e
 	preview := activityState{
 		attempts:   make(map[ownerKey]struct{}),
 		workloads:  make(map[ownerKey]activeWork),
-		sessions:   make(map[ownerKey]ownerKey),
+		sessions:   make(map[ownerKey]activeSession),
 		placements: make(map[ownerKey]leaseState),
 	}
 	prior := o.state.elapsed

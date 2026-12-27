@@ -139,10 +139,9 @@ func (w *worker) capture(ctx context.Context, c producer.Confirmation, opening b
 				case <-prev:
 					continue
 				case <-ctx.Done():
-					return nil, nil, nil, context.Cause(ctx)
 				case <-w.ctx.Done():
-					return nil, nil, nil, context.Cause(w.ctx)
 				}
+				return nil, nil, nil, w.cancellation(ctx)
 			}
 		}
 		next := make(chan struct{})
@@ -195,11 +194,8 @@ func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirm
 		return nil, err
 	}
 	if opening {
-		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
-		}
-		if w.ctx.Err() != nil {
-			return nil, context.Cause(w.ctx)
+		if cause := w.cancellation(ctx); cause != nil {
+			return nil, cause
 		}
 		if time.Now().UnixMilli() >= p.ExpiresAt.UnixMilli() {
 			return nil, pool.ErrStale
@@ -221,7 +217,7 @@ func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirm
 		// Once issued, the reservation must either be admitted or
 		// withdrawn by the owner, even if cancellation won during sync.
 		check := func() error {
-			if cause := combine(contextFailure(ctx), contextFailure(w.ctx)); cause != nil {
+			if cause := w.cancellation(ctx); cause != nil {
 				return cause
 			}
 			if stamped.UnixMS >= p.ExpiresAt.UnixMilli() || time.Now().UnixMilli() >= p.ExpiresAt.UnixMilli() {
@@ -230,7 +226,7 @@ func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirm
 			return validate()
 		}
 		rejected, err = w.owner.StageDispatch(stamped, check, func(effective producer.Confirmation) error {
-			if cause := combine(contextFailure(ctx), contextFailure(w.ctx)); cause != nil {
+			if cause := w.cancellation(ctx); cause != nil {
 				return cause
 			}
 			if effective.UnixMS >= p.ExpiresAt.UnixMilli() || time.Now().UnixMilli() >= p.ExpiresAt.UnixMilli() {
@@ -248,6 +244,12 @@ func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirm
 			stamped = effective
 			return nil
 		})
+		if err != nil {
+			// A failed rollback must fence the worker even when the
+			// original refusal was local or a request to yield.
+			w.fail(err)
+			return nil, combine(rejected, err)
+		}
 		if rejected != nil {
 			return nil, rejected
 		}

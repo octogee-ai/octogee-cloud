@@ -1,6 +1,7 @@
 """Offline runner regression checks. Pass RUNNER=/path/to/qualify-openshell-runtime.sh to test another copy."""
 
 from contextlib import suppress
+from unittest.mock import patch
 import os
 from pathlib import Path
 import signal
@@ -16,9 +17,14 @@ RUNNER = Path(
 IMAGE = "postgres@sha256:" + "1" * 64
 DOCKER = """#!/bin/bash
 set -eu
+# A client can be killed between open and write during registration.
+publish_pid() {
+  echo $$ > "$1.pending.$$"
+  mv "$1.pending.$$" "$1.pid"
+}
 block_client() {
   if [[ $BLOCK == "$1" ]]; then
-    echo $$ > blocked.pid
+    publish_pid blocked
     exec "$PYTHON" -I -c 'import time; time.sleep(0.8); open("outlived", "w").close(); raise SystemExit(45)'
   fi
 }
@@ -81,11 +87,11 @@ case "$1" in
       *" date +%s") block_client stamp; echo 1 ;;
       *" cat /tmp/password")
         if [[ $PASSWORD == delayed ]]; then
-          echo $$ > password.pid
+          publish_pid password
           exec "$PYTHON" -I -c 'import time; time.sleep(0.6); open("password-finished", "w").close(); raise SystemExit(43)'
         fi
         while [[ ! -s owner.pid ]]; do sleep 0.01; done
-        if [[ $PASSWORD == hang ]]; then echo $$ > password.pid; exec sleep 10; fi
+        if [[ $PASSWORD == hang ]]; then publish_pid password; exec sleep 10; fi
         echo fake; exit "$PASSWORD" ;;
       *" sh -ec "*) block_client ready ;;
       *"59244:65532"*) role=owner; mode=$OWNER ;;
@@ -93,7 +99,7 @@ case "$1" in
       *) exit 98 ;;
     esac
     if [[ -n ${role:-} ]]; then
-      echo $$ > "$role.pid"
+      publish_pid "$role"
       if [[ $PASSWORD == delayed ]]; then
         while [[ ! -s password.pid || ! -s owner.pid ]]; do sleep 0.01; done
       elif [[ "$role" == collector && "$PASSWORD" != hang ]]; then
@@ -117,7 +123,6 @@ GO = """#!/bin/bash
 set -eu
 touch ../../go-started
 [[ "$TMPDIR" = /* ]] || { echo "relative build TMPDIR" >&2; exit 48; }
-if [[ ${TRACE_REAP:-} ]]; then echo $$ > ../../leader; fi
 if [[ $STARTUP == build ]]; then exit 46; fi
 if [[ ${CHECK_CACHE_ONLY:-} ]]; then
   printf '%s\n' "$GOPROXY" "$GONOPROXY" "$GOSUMDB" "$GOTOOLCHAIN" > ../../goenv
@@ -131,8 +136,10 @@ scratch = Path(os.environ.get("GOTMPDIR", os.environ["TMPDIR"]))
 partial = scratch / "go-build123" / "b001"
 partial.mkdir(parents=True)
 (partial / "partial.a").touch()
-Path("compiler.pid").write_text(str(os.getpid()))
-Path("blocked.pid").write_text(str(os.getppid()))
+for name, pid in (("compiler", os.getpid()), ("blocked", os.getppid())):
+    pending = Path(name + ".pending")
+    pending.write_text(str(pid))
+    pending.replace(name + ".pid")
 time.sleep(0.8)
 Path("compiler-outlived").touch()
 ' &
@@ -162,6 +169,67 @@ def compiler_running(pid):
     return True
 
 
+# Inject hooks into the isolated runner interpreter, leaving the supervisor
+# itself and the test process untouched. Support both -c and stdin scripts.
+PROBE = r'''import os, signal, subprocess, sys, time, secrets
+from pathlib import Path
+
+if sys.argv[2] == "-c":
+    source, sys.argv = sys.argv[3], ["-c", *sys.argv[4:]]
+else:
+    source, sys.argv = sys.stdin.read(), ["-", *sys.argv[3:]]
+m = os.environ
+stage = m["STARTUP"]
+blocked = m["BLOCK"]
+if m.get("NO_WAITID"):
+    del os.waitid
+if stage == "bad_nonce":
+    secrets.token_hex = lambda n: "invalid"
+
+clock, delay, offset = time.monotonic, time.sleep, 0
+def sleep(duration):
+    global offset
+    if duration == 0.5 and stage in ("seventh", "absent"):
+        offset += duration
+        if offset >= 7:
+            Path("visible").touch()
+    elif blocked and m.get("FAST_CLOCK") and not offset and Path("blocked.pid").is_file():
+        offset = 4 if blocked == "slow_lookup" else 600
+    else:
+        delay(duration)
+time.monotonic = lambda: clock() + offset
+time.sleep = sleep
+
+if m.get("TRACE_REAP"):
+    waitid, killpg = os.waitid, os.killpg
+    reaped = set()
+    def note(pid, action):
+        with open("trace", "a") as log:
+            print(pid, action, file=log)
+    class Child(subprocess.Popen):
+        def __init__(self, args, *rest, **kwargs):
+            super().__init__(args, *rest, **kwargs)
+            note(self.pid, Path(args[0]).name)
+        def wait(self, *args, **kwargs):
+            note(self.pid, "wait")
+            reaped.add(self.pid)
+            return super().wait(*args, **kwargs)
+    def observe(kind, pid, flags):
+        result = waitid(kind, pid, flags)
+        if flags & os.WNOWAIT:
+            note(pid, "observe")
+        return result
+    def stop(pid, sig):
+        if pid in reaped:
+            raise AssertionError("signal after wait")
+        note(pid, "signal")
+        return killpg(pid, sig)
+    subprocess.Popen, os.waitid, os.killpg = Child, observe, stop
+
+exec(compile(source, "runner", "exec"), {"__name__": "__main__"})
+'''
+
+
 class RunnerTests(unittest.TestCase):
     def invoke(self, expected, *, interrupt=None, image=IMAGE, during_launch=False,
                during_cleanup=False, relative_temp=False, **modes):
@@ -169,7 +237,9 @@ class RunnerTests(unittest.TestCase):
             root = Path(tmp)
             (root / "core/go").mkdir(parents=True)
             (root / "temp").mkdir()
-            (root / "python3").symlink_to(sys.executable)
+            (root / "probe.py").write_text(PROBE)
+            (root / "python3").write_text('#!/bin/bash\nexec "$PYTHON" -I "$PWD/probe.py" "$@"\n')
+            (root / "python3").chmod(0o755)
             for name, script in {"docker": DOCKER, "go": GO}.items():
                 (root / name).write_text(script)
                 (root / name).chmod(0o755)
@@ -188,68 +258,28 @@ class RunnerTests(unittest.TestCase):
                 COLLECTOR="pass",
             )
             env.update(modes)
-            if modes.get("STARTUP") in ("absent", "seventh"):
-                # Advance the retry clock by a second per pair of half-second
-                # pauses. The daemon exposes the fixture after seven seconds.
-                clock = root / "clock"
-                clock.write_text("""
-ticks=0
-sleep() {
-  if [[ $1 != 0.5 ]]; then command sleep "$@"; return; fi
-  ticks=$((ticks+1))
-  if (( ticks % 2 == 0 )); then SECONDS=$((SECONDS+1)); fi
-  if (( ticks == 14 )); then touch visible; fi
-}
-""")
-                env["BASH_ENV"] = str(clock)
             if modes.get("BLOCK") and not interrupt and not modes.get("LEADER_EXIT"):
-                # Advance Bash's clock only once the offline client has started.
-                clock = root / "clock"
-                clock.write_text(
-                    'sleep() { if [[ -s blocked.pid && ! -f advanced ]]; then '
-                    ': > advanced; '
-                    'if [[ "$BLOCK" == slow_lookup ]]; then SECONDS=$((SECONDS+4)); '
-                    'else SECONDS=$((SECONDS+600)); fi; '
-                    'else command sleep "$@"; fi; }\n'
-                )
-                env["BASH_ENV"] = str(clock)
-            if modes.get("TRACE_REAP"):
-                # Intercept a released ID in the shell instead of relying on
-                # another, unrelated process actually reusing the number.
-                hook = root / "probe"
-                hook.write_text("""
-kill() {
-  if [[ -s leader && ${!#} == "-$(<leader)" ]] && ! builtin kill -0 "$(<leader)" 2>/dev/null; then
-    touch unsafe-signal
-    return 1
-  fi
-  builtin kill "$@"
-}
-""")
-                env["BASH_ENV"] = str(hook)
+                env["FAST_CLOCK"] = "1"
             runner = RUNNER
-            if modes.get("NO_WAITID"):
-                runner = root / "missing-waitid.sh"
-                marker = "import os, signal, subprocess, sys, time"
-                source = RUNNER.read_text()
+            if during_launch or during_cleanup:
+                source = runner.read_text()
+                marker = "    active.add(child)" if during_launch else "    cleaning = True"
                 self.assertEqual(source.count(marker), 1)
-                runner.write_text(source.replace(
-                    marker, marker + '\nif hasattr(os, "waitid"): del os.waitid'
-                ))
-            if during_cleanup:
-                runner = root / "cleanup.sh"
-                marker = "trap - EXIT"
-                source = RUNNER.read_text()
-                self.assertEqual(source.count(marker), 1)
-                runner.write_text(source.replace(marker, marker + '\ntouch second\nkill -TERM "$$"'))
-            if during_launch:
-                # Signal the parent at the exact boundary between fork and
-                # registration. The child cannot open its FIFO until later.
-                runner = root / "registration.sh"
-                marker = "credential=$!"
-                source = RUNNER.read_text()
-                self.assertEqual(source.count(marker), 1)
-                runner.write_text(source.replace(marker, 'echo "$!" > writer.pid\nkill -TERM "$$"\n' + marker))
+                if during_launch:
+                    injection = """
+    if args[-1] == "/tmp/password":
+        Path("writer.pending").write_text(str(child.pid))
+        Path("writer.pending").replace("writer.pid")
+        os.kill(os.getpid(), signal.SIGTERM)
+"""
+                    source = source.replace(marker, injection + marker)
+                else:
+                    source = source.replace(marker, marker + """
+    Path("second").touch()
+    os.kill(os.getpid(), signal.SIGTERM)
+""")
+                runner = root / "boundary.sh"
+                runner.write_text(source)
             with subprocess.Popen(
                 ["/bin/bash", runner, image],
                 cwd=root,
@@ -353,8 +383,16 @@ kill() {
                             with self.assertRaises(ProcessLookupError):
                                 os.kill(pid, 0)
                     if modes.get("TRACE_REAP"):
-                        self.assertTrue((root / "leader").is_file())
-                        self.assertFalse((root / "unsafe-signal").exists(), out)
+                        commands = {}
+                        for line in (root / "trace").read_text().splitlines():
+                            pid, action = line.split()
+                            commands.setdefault(pid, []).append(action)
+                        target = modes["TRACE_REAP"]
+                        traces = [steps for steps in commands.values() if steps[0] == target]
+                        self.assertEqual(len(traces), 1 if target == "go" else 8)
+                        for steps in traces:
+                            self.assertEqual(set(steps[1:-2]), {"observe"}, steps)
+                            self.assertEqual(steps[-2:], ["signal", "wait"], steps)
                     if modes.get("CHECK_LIFETIME"):
                         args = (root / "run-args").read_text().splitlines()
                         self.assertIn("--rm", args)
@@ -369,10 +407,11 @@ kill() {
                         self.assertNotIn("cleanup failed", out)
                     elif modes.get("REMOVE"):
                         self.assertIn("cleanup", out)
-                finally:
-                    # Normal teardown already reaped the entire fixture group.
-                    with suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
+                except BaseException:
+                    if proc.returncode is None:
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                    raise
 
     def test_unpinned_image(self):
         self.invoke(2, image="postgres:latest")
@@ -420,7 +459,15 @@ kill() {
         self.invoke(2, STARTUP="build", NO_WAITID="yes")
 
     def test_no_group_signal_after_build_reap(self):
-        self.invoke(0, TRACE_REAP="yes")
+        self.invoke(0, TRACE_REAP="go")
+
+    def test_docker_group_signals_precede_reap(self):
+        self.invoke(0, TRACE_REAP="docker")
+
+    def test_completed_runner_never_signalled(self):
+        with patch("os.killpg") as terminate:
+            self.invoke(0)
+            terminate.assert_not_called()
 
     def test_fixture_has_independent_lifetime(self):
         self.invoke(0, CHECK_LIFETIME="yes")

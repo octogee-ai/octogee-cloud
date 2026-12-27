@@ -177,6 +177,9 @@ func TestLiveWithdrawLegacyCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer recovered.Close()
+	if pending, err := recovered.Staged(); err != nil || len(pending) != 1 || pending[0] != direct {
+		t.Fatal("missing legacy pending evidence", pending, err)
+	}
 	if err := recovered.Confirm(t.Context(), direct); err != nil {
 		t.Fatal("legacy pending evidence could not be confirmed", err)
 	}

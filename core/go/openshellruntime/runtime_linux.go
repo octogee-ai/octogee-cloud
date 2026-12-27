@@ -246,12 +246,16 @@ func (w *worker) release(id string, unused int64) {
 // may lag the clock, including on a child inheriting an earlier deadline.
 func contextFailure(ctx context.Context) error {
 	if err := context.Cause(ctx); err != nil {
-		return err
+		return combine(err, ctx.Err())
 	}
 	if until, ok := ctx.Deadline(); ok && !time.Now().Before(until) {
 		return context.DeadlineExceeded
 	}
 	return nil
+}
+
+func (w *worker) cancellation(ctx context.Context) error {
+	return combine(contextFailure(ctx), contextFailure(w.ctx))
 }
 
 func (w *worker) checkWorkspace(ctx context.Context, p pool.Placement) error {
@@ -374,7 +378,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	case <-leased.Done():
 	case <-w.ctx.Done():
 	}
-	err = combine(err, combine(contextFailure(leased), contextFailure(w.ctx)))
+	err = combine(err, w.cancellation(leased))
 	if err != nil {
 		err = combine(err, contextFailure(ctx))
 		stopped, stopErr := w.observe(leased, p, base, usage.WorkloadStop, nil)
@@ -437,7 +441,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 // The worker can fail while an accepted dispatch installs its cleanup
 // handlers. Its cancellation propagates asynchronously to caller contexts.
 func (w *worker) execute(leased context.Context, deadline time.Time, work func(context.Context) error) error {
-	err := combine(contextFailure(leased), contextFailure(w.ctx))
+	err := w.cancellation(leased)
 	if !time.Now().Before(deadline) {
 		return combine(err, pool.ErrStale)
 	}

@@ -35,11 +35,15 @@ func TestAdmissionKeepsCancellationCause(t *testing.T) {
 		job, cancel := context.WithCancelCause(t.Context())
 		reason := errors.New("owner withdrew submission")
 		h := cancelAdmission{completionAuthority{p}, func() { cancel(reason) }, provider}
+		entered := false
 		q := Request{PlacementID: p.PlacementID, WorkspaceID: p.WorkspaceID, TenantID: p.TenantID, BuilderID: p.BuilderID, Epoch: p.Epoch, WorkloadID: "work", SessionID: "session"}
 		err := Run(t.Context(), cfg, h, func(_ context.Context, r *Runtime) error {
-			return r.Do(job, q, func(context.Context) error { return errors.New("unexpected dispatch") })
+			return r.Do(job, q, func(context.Context) error { entered = true; return errors.New("unexpected dispatch") })
 		})
 		cancel(nil)
+		if entered {
+			t.Errorf("provider=%t entered canceled callback", provider)
+		}
 		if !errors.Is(err, context.Canceled) || !errors.Is(err, reason) {
 			t.Errorf("provider=%t lost cancellation cause: %v", provider, err)
 		}
