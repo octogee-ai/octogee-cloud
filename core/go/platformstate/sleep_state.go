@@ -1104,6 +1104,28 @@ func (r *SleepStateRepo) CommitAwake(ctx context.Context, gatewayID string, expe
 	})
 }
 
+// ResetAssignmentCursor expires the prior owner's Mattermost positions during
+// a placement change. Preserve the driver's sleep epoch and endpoint. A wake
+// still replaying the old owner's history must finish before this can commit.
+func (r *SleepStateRepo) ResetAssignmentCursor(ctx context.Context, gatewayID string, epoch, assignedAt int64) error {
+	key := sleepStateKey(gatewayID)
+	if strings.TrimSpace(gatewayID) == "" || epoch < 0 || assignedAt <= 0 {
+		return &MalformedRecordError{Record: key, Detail: "invalid assignment replay boundary"}
+	}
+	return r.session.Atomically(ctx, "sleepState.resetAssignmentCursor", func(fenced Session) error {
+		tag, err := fenced.Exec(ctx, "sleepState.resetAssignmentCursor", key,
+			`UPDATE $schema.gateway_sleep_state
+			 SET last_seen_posts_json = '{}'::jsonb,
+			     last_activity_at = GREATEST(last_activity_at, $3::bigint)
+			 WHERE gateway_id = $1::text AND sleep_state = 'awake' AND sleep_epoch = $2::bigint
+			 RETURNING revision`, gatewayID, epoch, assignedAt)
+		if err == nil && tag.RowsAffected() == 0 {
+			return failSleepStateFence(ctx, fenced, key, SleepStateAwake, &epoch)
+		}
+		return err
+	})
+}
+
 // InvalidateSnapshot nulls snapshot_ref, snapshot_payload_hash, and
 // snapshot_release and updates wake_mode (defaulting to cold_upgrade) while
 // preserving sleep_state and last_seen_posts_json for rolling releases.
