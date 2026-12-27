@@ -19,7 +19,7 @@ func (s *Store) WithVMClaim(ctx context.Context, project, zone, name string, fn 
 	return s.Transaction(ctx, TransactionOptions{Label: "fleet.vmClaim", MaxAttempts: 1, IdleInTxSessionTimeout: "150s", readCommitted: true}, func(tx *Store) error {
 		var acquired bool
 		key := "octogee:vm:" + project + "/" + zone + "/" + name
-		if err := tx.FleetRegistry.session.QueryRow(ctx, "fleet.vmClaim", "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", key).Scan(&acquired); err != nil {
+		if err := tx.FleetRegistry.session.QueryRow(ctx, "fleet.vmClaim", "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))", key).Scan(&acquired); err != nil {
 			return err
 		}
 		if !acquired {
