@@ -19,6 +19,9 @@ type sleepRetryRPC struct {
 	leaseStatusErr       error
 	externalRefusal      error
 	failEdgeWake         bool
+	failHealth           bool
+	runtime              *RuntimeTracker
+	duringStatus         func()
 	edgeEpochs           []int64
 	malformed            bool
 	wakeSince            int64
@@ -48,6 +51,9 @@ func (r *sleepRetryRPC) GatewaySuspendPrepare(_ context.Context, requestID strin
 
 func (r *sleepRetryRPC) GatewaySuspendStatus(context.Context, string) (GatewaySuspension, error) {
 	r.record("gateway.suspend.status")
+	if r.duringStatus != nil {
+		r.duringStatus()
+	}
 	if r.leaseStatusErr != nil {
 		return GatewaySuspension{}, r.leaseStatusErr
 	}
@@ -100,10 +106,11 @@ func newSleepRetryHandler(t *testing.T) (*sleepRetryRPC, func(string, int64, boo
 		_ = json.NewEncoder(rec).Encode(map[string]bool{"ok": true, "busy": rpc.edgeBusy})
 		return rec.Result(), nil
 	})}
-	handler := NewHTTPHandler(ServerOptions{
+	rpc.runtime = NewRuntimeTracker()
+	handler := NewHTTPHandler(ServerOptions{Runtime: rpc.runtime,
 		GatewayID: "gw", OpenClawDir: dir, PublicKey: pub, InternalServiceKey: randomUUID(), LookupEnv: lookup,
-		Lifecycle:      NewLifecycleService("gw", "isolated", dir, true, "alice", nil, rpc, NewRuntimeTracker(), lookup, nil),
-		SleepLifecycle: &SleepLifecycleOptions{HTTPClient: edge}, ProbeHealthz: func(context.Context) bool { return true },
+		Lifecycle:      NewLifecycleService("gw", "isolated", dir, true, "alice", nil, rpc, rpc.runtime, lookup, nil),
+		SleepLifecycle: &SleepLifecycleOptions{HTTPClient: edge}, ProbeHealthz: func(context.Context) bool { return !rpc.failHealth },
 	})
 	return rpc, func(path string, epoch int64, force bool, want int) *httptest.ResponseRecorder {
 		t.Helper()
@@ -438,6 +445,81 @@ func TestSleepLifecycleIndeterminateResults(t *testing.T) {
 		call(PrepareSleepPath, 2, true, http.StatusOK)
 		if len(rpc.edgeEpochs) != 2 || len(rpc.mmResumeParams) != 1 || len(rpc.cronCalls) != 1 {
 			t.Fatalf("failed duplicate invalidated completed wake: %v %v", rpc.edgeEpochs, rpc.callOrder)
+		}
+	})
+}
+
+func TestSleepLifecycleTakeover(t *testing.T) {
+	for _, name := range []string{"after-replay", "after-cron", "after-database"} {
+		t.Run(name, func(t *testing.T) {
+			rpc, call := newSleepRetryHandler(t)
+			switch name {
+			case "after-replay":
+				rpc.coachDisconnected = true
+			case "after-cron":
+				rpc.failHealth = true
+			case "after-database":
+				rpc.mmResumeErr = errors.New("unavailable")
+			}
+			call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+			rpc.coachDisconnected = false
+			rpc.failHealth = false
+			rpc.mmResumeErr = nil
+			rpc.callOrder = nil
+			rec := call(PostWakePath, 2, false, http.StatusOK)
+			var result PostWakeResponse
+			wantResume := 1
+			if name == "after-database" {
+				wantResume = 2
+			}
+			if json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.Epoch != 2 || !result.Ready || len(rpc.mmResumeParams) != wantResume || len(rpc.cronCalls) != 1 || slices.Contains(rpc.callOrder, "database.resume") {
+				t.Fatalf("takeover repeated completed work: %v %v %v", rpc.callOrder, rpc.mmResumeParams, rpc.cronCalls)
+			}
+			call(PostWakePath, 1, false, http.StatusConflict)
+		})
+	}
+	t.Run("conflicting-retry", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.failEdgeWake = true
+		call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+		rpc.failEdgeWake = false
+		rpc.wakeSince--
+		call(PostWakePath, 1, false, http.StatusConflict)
+		rpc.wakeSince++
+		rpc.wakeCursor = "changed"
+		call(PostWakePath, 1, false, http.StatusConflict)
+		if len(rpc.mmResumeParams) != 0 {
+			t.Fatal("accepted conflicting replay window")
+		}
+		rpc.wakeCursor = "wake-cursor"
+		call(PostWakePath, 1, false, http.StatusOK)
+	})
+	t.Run("provisioning", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.duringStatus = func() { rpc.runtime.BeginSlugProvisioning("alice") }
+		call(PrepareSleepPath, 1, true, http.StatusConflict)
+		if !slices.Equal(rpc.callOrder[len(rpc.callOrder)-3:], []string{"gateway.suspend.resume", "database.resume", "channels.mattermost.resume"}) {
+			t.Fatalf("failed to restore while project provisioning: %v", rpc.callOrder)
+		}
+		rpc.runtime.FinishSlugProvisioning("alice")
+	})
+	t.Run("bounded-outage", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.failEdgeWake = true
+		for epoch := int64(1); epoch <= 32; epoch++ {
+			call(PostWakePath, epoch, false, http.StatusServiceUnavailable)
+		}
+		rpc.wakeSince = 3000
+		call(PostWakePath, 33, false, http.StatusServiceUnavailable)
+		rpc.wakeSince = 5000
+		call(PostWakePath, 34, false, http.StatusServiceUnavailable)
+		rpc.failEdgeWake = false
+		rpc.wakeSince = 3000
+		call(PostWakePath, 33, false, http.StatusOK)
+		rpc.wakeSince = 5000
+		call(PostWakePath, 34, false, http.StatusOK)
+		if len(rpc.mmResumeParams) != 3 || len(rpc.cronCalls) != 3 {
+			t.Fatalf("unbounded takeover work: %d replays, %d schedules", len(rpc.mmResumeParams), len(rpc.cronCalls))
 		}
 	})
 }

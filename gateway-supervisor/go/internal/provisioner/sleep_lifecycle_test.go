@@ -761,11 +761,12 @@ func TestSleepLifecycleFailureModesFailClosed(t *testing.T) {
 			t.Errorf("unexpected readiness: %s", rec.Body)
 		}
 	}
+	// A distinct sleep window must resume Mattermost again.
 	rpc.mmResumeRes.ChannelsChecked = 0
-	checkDenied(PostWakePath, `{"epoch":3,"gatewayId":"gw-fail-1","sleptAtMs":1000,"wokeAtMs":2000}`)
+	checkDenied(PostWakePath, `{"epoch":3,"gatewayId":"gw-fail-1","sleptAtMs":3000,"wokeAtMs":4000}`)
 	rpc.mmResumeRes.ChannelsChecked = 1
 	rpc.coachDisconnected = true
-	checkDenied(PostWakePath, `{"epoch":3,"gatewayId":"gw-fail-1","sleptAtMs":1000,"wokeAtMs":2000}`)
+	checkDenied(PostWakePath, `{"epoch":3,"gatewayId":"gw-fail-1","sleptAtMs":3000,"wokeAtMs":4000}`)
 	rpc.coachDisconnected = false
 	env["GATEWAY_CLASS"] = "shared"
 	rpc.callOrder = nil
@@ -775,7 +776,7 @@ func TestSleepLifecycleFailureModesFailClosed(t *testing.T) {
 		t.Errorf("shared gateway hit global RPCs: %v", rpc.callOrder)
 	}
 	env["GATEWAY_CLASS"] = "isolated"
-	wakeReq3 := httptest.NewRequest(http.MethodPost, PostWakePath, bytes.NewReader([]byte(`{"epoch":3,"gatewayId":"gw-fail-1","sleptAtMs":1000,"wokeAtMs":2000}`)))
+	wakeReq3 := httptest.NewRequest(http.MethodPost, PostWakePath, bytes.NewReader([]byte(`{"epoch":3,"gatewayId":"gw-fail-1","sleptAtMs":3000,"wokeAtMs":4000}`)))
 	wakeReq3.Header.Set(InternalServiceKeyHeader, internalKey)
 	wakeRec3 := httptest.NewRecorder()
 	handler.ServeHTTP(wakeRec3, wakeReq3)

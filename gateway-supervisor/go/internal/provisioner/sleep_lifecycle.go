@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -373,7 +374,9 @@ func (a *sleepAdmission) enter(w http.ResponseWriter, opts ServerOptions, lookup
 	}
 	// Fence older requests before superseding their intent, including when
 	// this attempt subsequently encounters a busy gateway.
-	a.epoch = epoch
+	if preparing {
+		a.epoch = epoch
+	}
 	return true
 }
 
@@ -381,6 +384,39 @@ func (a *sleepAdmission) enter(w http.ResponseWriter, opts ServerOptions, lookup
 // retrying older work, so an interrupted recovery cannot lose a later window.
 func (a *sleepAdmission) hasWake(epoch int64) bool {
 	return len(a.wakes) > 0 && a.wakes[len(a.wakes)-1].request.Epoch == epoch
+}
+
+// Fleet can transfer the same replay window to a new owner.
+// Retain completed steps and the original cron interval when changing epochs.
+func (a *sleepAdmission) takeOverWake(req PostWakeRequest) bool {
+	if len(a.wakes) == 0 {
+		return false
+	}
+	last := &a.wakes[len(a.wakes)-1]
+	if last.request.SleptAtMs != req.SleptAtMs || !maps.Equal(last.request.LastSeenPostByChannel, req.LastSeenPostByChannel) {
+		return false
+	}
+	if c := a.pending; c != nil && c.epoch == last.request.Epoch {
+		c.epoch = req.Epoch
+	}
+	last.request.Epoch = req.Epoch
+	last.request.WakeMode = req.WakeMode
+	last.result.Epoch = req.Epoch
+	return true
+}
+
+// Commit the readiness decision under the same lock used to start local
+// provisioning. Never hold it across a gateway round trip.
+func (c *sleepCheckpoint) commitReady(runtime *RuntimeTracker, resp PrepareSleepResponse) bool {
+	if runtime != nil {
+		runtime.mu.Lock()
+		defer runtime.mu.Unlock()
+		if runtime.activeProvisioning > 0 {
+			return false
+		}
+	}
+	c.prepared = &resp
+	return true
 }
 
 // A lost prepare reply can hide a committed lease. Only a retry with the
@@ -494,7 +530,8 @@ func (a *sleepAdmission) finishWake(ctx context.Context, rpc GatewayRPCClient, w
 
 // Only gateway.suspend.* is admitted after prepare. Close the Mattermost
 // socket and database first, and unwind in reverse order on any refusal.
-func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req PrepareSleepRequest, now func() time.Time) (resp PrepareSleepResponse, busy *PrepareSleepBusyResponse, err error) {
+func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req PrepareSleepRequest, now func() time.Time, runtime *RuntimeTracker) (resp PrepareSleepResponse, busy *PrepareSleepBusyResponse, err error) {
+	provisioningBusy := &PrepareSleepBusyResponse{Reason: "busy", Active: []string{"project_build"}, Detail: "active provisioning during sleep preparation"}
 	if c := a.pending; c != nil {
 		if c.force != req.Force {
 			return resp, nil, errors.Join(errors.New("sleep force policy changed"), a.rollback(ctx, rpc))
@@ -505,6 +542,9 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 		}
 		if status.Status != "ready" || status.ExpiresAtMs <= now().UnixMilli() {
 			return resp, nil, errors.Join(errors.New("OpenClaw suspension no longer ready"), a.rollback(ctx, rpc))
+		}
+		if !c.commitReady(runtime, *c.prepared) {
+			return resp, provisioningBusy, a.rollback(ctx, rpc)
 		}
 		return *c.prepared, nil, nil
 	}
@@ -580,7 +620,9 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 		mm.LastSeenPostByChannel = map[string]string{}
 	}
 	resp = PrepareSleepResponse{Ready: true, Epoch: req.Epoch, LastSeenPostByChannel: mm.LastSeenPostByChannel, WalCheckpointed: true, DatabaseSuspended: true, MattermostSuspended: true}
-	a.pending.prepared = &resp
+	if !a.pending.commitReady(runtime, resp) {
+		return PrepareSleepResponse{}, provisioningBusy, nil
+	}
 	return resp, nil, nil
 }
 
@@ -835,7 +877,11 @@ func mountSleepLifecycleRoutes(
 				details = append(details, fmt.Sprintf("%d active project build(s)", activeBuilds))
 			}
 		}
-		if opts.Runtime != nil && opts.Runtime.ActiveProvisioning() > 0 {
+		runtime := opts.Runtime
+		if runtime == nil {
+			runtime = opts.Lifecycle.Runtime
+		}
+		if runtime != nil && runtime.ActiveProvisioning() > 0 {
 			appendUniqueBusyToken(&active, seen, "project_build")
 			details = append(details, "active provisioning in progress")
 		}
@@ -855,7 +901,7 @@ func mountSleepLifecycleRoutes(
 			return
 		}
 
-		resp, busy, err := admission.prepare(r.Context(), rpc, req, nowFn)
+		resp, busy, err := admission.prepare(r.Context(), rpc, req, nowFn, runtime)
 		if err != nil {
 			logFn(fmt.Sprintf("[sleep-lifecycle] prepare-sleep failed: %v", err))
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "sleep preparation failed"})
@@ -908,9 +954,20 @@ func mountSleepLifecycleRoutes(
 			return
 		}
 		defer admission.mu.Unlock()
-		if !admission.hasWake(req.Epoch) {
+		if !admission.takeOverWake(req) {
+			if admission.hasWake(req.Epoch) {
+				writeJSON(w, http.StatusConflict, map[string]any{"ready": false, "error": "wake replay window does not match"})
+				return
+			}
+			// Keep at most one active window and one waiting successor. A third
+			// distinct request must make progress before advancing the epoch, so
+			// an outage cannot accumulate cursor maps or fence a blocked retry.
+			if len(admission.wakes) >= 2 && !runWakes(w, r.Context(), rpc) {
+				return
+			}
 			admission.wakes = append(admission.wakes, wakeCheckpoint{request: req, result: PostWakeResponse{Epoch: req.Epoch}})
 		}
+		admission.epoch = req.Epoch
 		if !runWakes(w, r.Context(), rpc) {
 			return
 		}
