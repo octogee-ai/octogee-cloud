@@ -252,7 +252,7 @@ func NewMattermostCommandsHandler(deps MattermostCommandsDeps) http.Handler {
 							defer func() { <-wakeSem }()
 							ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 							defer cancel()
-							wakeGatewayIfSleeping(ctx, deps.SleepWaker, getSleepState, gwID, sleepwake.ReasonHTTP, deps.Logger)
+							wakeGatewayIfSleeping(ctx, deps.SleepWaker, getSleepState, gwID, sleepwake.ReasonHTTP, 0, deps.Logger)
 						}()
 					default:
 						if deps.Logger != nil {

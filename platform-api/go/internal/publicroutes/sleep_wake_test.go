@@ -66,7 +66,7 @@ type sleepWakeProxyFakeStore struct {
 	recordErr      error
 }
 
-func (s *sleepWakeProxyFakeStore) RecordMattermostWake(_ context.Context, gatewayID string) error {
+func (s *sleepWakeProxyFakeStore) RecordMattermostWake(_ context.Context, gatewayID string, occurredAtMs int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.recorded = append(s.recorded, gatewayID)

@@ -282,7 +282,7 @@ func IsAllowedMMRestRequest(method, rawURL string) bool {
 }
 
 type MattermostSleepWakeStore interface {
-	RecordMattermostWake(context.Context, string) error
+	RecordMattermostWake(context.Context, string, int64) error
 	FindWorkspaceChannelByMattermostID(ctx context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error)
 	FindUserByMattermostUserID(ctx context.Context, mmUserID string) (*platformstate.PlatformUserRecord, error)
 	GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error)
@@ -472,15 +472,18 @@ func resolveMattermostGatewayForWake(
 	return ""
 }
 
+// The direct wake is an optimization. Apply the same cycle check as the
+// durable write so an old webhook or queued proxy hint cannot bypass it.
 func wakeGatewayIfSleeping(
 	ctx context.Context,
 	waker sleepwake.Waker,
 	getSleepState func(context.Context, string) (*platformstate.GatewaySleepState, error),
 	gatewayID, reason string,
+	occurredAtMs int64,
 	logger *servicelogger.Logger,
-) {
+) bool {
 	if waker == nil || gatewayID == "" || reason == "" {
-		return
+		return false
 	}
 	if getSleepState != nil {
 		state, err := getSleepState(ctx, gatewayID)
@@ -492,11 +495,13 @@ func wakeGatewayIfSleeping(
 					"error":     err.Error(),
 				})
 			}
-		} else if state == nil || state.SleepState == platformstate.SleepStateAwake {
-			return
+		} else if state == nil || state.SleepState == platformstate.SleepStateAwake ||
+			(occurredAtMs > 0 && state.ReplayFromMs != nil && occurredAtMs < *state.ReplayFromMs) {
+			return false
 		}
 	}
 	waker.WakeAsync(gatewayID, reason)
+	return true
 }
 
 func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
@@ -586,6 +591,8 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 			return
 		}
 		defer upResp.Body.Close()
+		// Capture acceptance before streaming the response or waiting for a writer.
+		occurredAtMs := time.Now().UnixMilli()
 
 		for k, vals := range upResp.Header {
 			// The API owns CORS for proxied requests. Mattermost may also
@@ -650,10 +657,10 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				if gwID == "" {
 					return
 				}
-				if err := sleepStore.RecordMattermostWake(ctx, gwID); err != nil && deps.Logger != nil {
+				if err := sleepStore.RecordMattermostWake(ctx, gwID, occurredAtMs); err != nil && deps.Logger != nil {
 					deps.Logger.Warn("[mm-proxy] wake persistence failed", servicelogger.Fields{"gatewayId": gwID, "error": err.Error()})
 				}
-				wakeGatewayIfSleeping(ctx, deps.SleepWaker, sleepStore.GetGatewaySleepState, gwID, wakeReason, deps.Logger)
+				wakeGatewayIfSleeping(ctx, deps.SleepWaker, sleepStore.GetGatewaySleepState, gwID, wakeReason, occurredAtMs, deps.Logger)
 			}()
 		}
 	})

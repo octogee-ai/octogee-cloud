@@ -15,12 +15,12 @@ import (
 
 type blockedWakeStore struct {
 	*sleepWakeProxyFakeStore
-	started chan struct{}
+	started chan int64
 	release chan struct{}
 }
 
-func (s *blockedWakeStore) RecordMattermostWake(ctx context.Context, gatewayID string) error {
-	s.started <- struct{}{}
+func (s *blockedWakeStore) RecordMattermostWake(ctx context.Context, gatewayID string, occurredAtMs int64) error {
+	s.started <- occurredAtMs
 	select {
 	case <-s.release:
 		return nil
@@ -40,7 +40,7 @@ func TestMattermostWakeBackpressure(t *testing.T) {
 			base := newFakePublicStore()
 			base.users["owner"] = &platformstate.PlatformUserRecord{UID: "owner", Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "isolated"}}
 			base.workspaces["alice"] = &platformstate.WorkspaceRecord{Slug: "alice", OwnerUID: "owner"}
-			store := &blockedWakeStore{sleepWakeProxyFakeStore: &sleepWakeProxyFakeStore{fakePublicStore: base, channelsByMMID: map[string]*platformstate.WorkspaceChannel{"dm": {Scope: platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice"}}}}, started: make(chan struct{}, n), release: make(chan struct{})}
+			store := &blockedWakeStore{sleepWakeProxyFakeStore: &sleepWakeProxyFakeStore{fakePublicStore: base, channelsByMMID: map[string]*platformstate.WorkspaceChannel{"dm": {Scope: platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice"}}}}, started: make(chan int64, n), release: make(chan struct{})}
 			client := &http.Client{Transport: sleepWakeRoundTripFunc(func(*http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: 201, ContentLength: -1, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})}
@@ -93,10 +93,14 @@ func TestMattermostWakeBackpressure(t *testing.T) {
 					t.Fatal("client did not reach EOF while wake persistence was blocked")
 				}
 			}
+			completedAt := time.Now().UnixMilli()
 			release()
 			if n > 1 {
 				select {
-				case <-store.started:
+				case at := <-store.started:
+					if at <= 0 || at > completedAt {
+						t.Fatalf("queued event timestamp %d after responses completed at %d", at, completedAt)
+					}
 				case <-deadline:
 					t.Fatal("queued wake never reached persistence after capacity returned")
 				}

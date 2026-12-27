@@ -553,6 +553,27 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 		t.Fatalf("CommitAwake back2: %v", err)
 	}
 
+	// A fast controller must not put the start of replay ahead of a post
+	// that the API observes after preparation has committed.
+	fast := time.Now().Add(3 * time.Minute).UnixMilli()
+	skewEpoch, err := store.SleepState.BeginSleepPrep(ctx, "gw-sleep-1", "fast-controller", fast, fast+30000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var posted int64
+	if err := store.Pool().QueryRow(ctx, `SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint`).Scan(&posted); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SleepState.RequestMattermostWake(ctx, "gw-sleep-1", posted); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || cur == nil || cur.NextScheduledWakeAt == nil || *cur.NextScheduledWakeAt != posted || cur.ReplayFrom() > posted {
+		t.Errorf("fast controller lost a current wake: %+v err=%v", cur, err)
+	}
+	if err := store.SleepState.AbortSleepPrep(ctx, "gw-sleep-1", skewEpoch, fast+1, "restart"); err != nil {
+		t.Fatal(err)
+	}
+
 	// Erasure flow: Commit a snapshot, verify FK ON DELETE RESTRICT, clear snapshot, delete row, delete gateway.
 	epoch4, err := store.SleepState.BeginSleepPrep(ctx, "gw-sleep-1", "leader-a", 7000, 7500)
 	if err != nil {
@@ -619,13 +640,21 @@ func TestPostgresSleepDefersForUntimedOwnerAutomation(t *testing.T) {
 	if err := store.Access.PutScheduleTicket(ctx, ticket); err != nil {
 		t.Fatal(err)
 	}
+	ticket.TicketID = "padded"
+	ticket.Grant["nextRunAtMs"] = "00005500"
+	if err := store.Access.PutScheduleTicket(ctx, ticket); err != nil {
+		t.Fatal(err)
+	}
+	if next, err := store.SleepState.NextScheduledWakeAt(ctx, "iso", "owner", 3000); err != nil || next == nil || *next != 5500 {
+		t.Fatalf("lost zero-padded deadline: next=%v err=%v", next, err)
+	}
 	ticket.TicketID = "job2"
 	ticket.ExpiresAt = 4000
 	delete(ticket.Grant, "nextRunAtMs")
 	if err := store.Access.PutScheduleTicket(ctx, ticket); err != nil {
 		t.Fatal(err)
 	}
-	for now, want := range map[int64]int64{3000: 3000, 5000: 6000} {
+	for now, want := range map[int64]int64{3000: 3000, 5000: 5500} {
 		next, err := store.SleepState.NextScheduledWakeAt(ctx, "iso", "owner", now)
 		if err != nil || next == nil || *next != want {
 			t.Fatalf("at %d: next=%v err=%v", now, next, err)

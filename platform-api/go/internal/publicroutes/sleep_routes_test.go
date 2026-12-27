@@ -376,7 +376,7 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 		t.Errorf("durable wake requests for webhook events = %v", store.recorded)
 	}
 	store.recordErr = context.DeadlineExceeded
-	retryBody := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)
+	retryBody := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798216999456}`)
 	if rec := sendSigned(retryBody, tsNow, signMattermostWakeTest(secret, tsNow, retryBody)); rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("webhook acknowledged failed wake write, status = %d", rec.Code)
 	}
@@ -392,6 +392,13 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 	}
 	if waker.count() != wakesBefore {
 		t.Fatalf("expected 0 wakes for awake gateway, got %d", waker.count()-wakesBefore)
+	}
+
+	// A retry still belongs to the previous cycle even with a fresh signature.
+	boundary := now.UnixMilli() - 100
+	store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleeping, ReplayFromMs: &boundary})
+	if rec := sendSigned(retryBody, tsNow, signMattermostWakeTest(secret, tsNow, retryBody)); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
+		t.Fatal("retried webhook woke a later sleep cycle", rec.Code, waker.count())
 	}
 
 	// 4. Unknown channel returns 202 without waking.

@@ -412,27 +412,11 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 			return
 		}
 
-		if err := deps.Store.RecordMattermostWake(r.Context(), gwID); err != nil {
+		if err := deps.Store.RecordMattermostWake(r.Context(), gwID, payload.OccurredAtMs); err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "wake_persistence_failed")
 			return
 		}
-		woke := false
-		if deps.SleepWaker != nil {
-			state, serr := deps.Store.GetGatewaySleepState(r.Context(), gwID)
-			if serr != nil {
-				if deps.Logger != nil {
-					deps.Logger.Warn("[sleep-mm-webhook] sleep state lookup failed; firing best-effort async wake", servicelogger.Fields{
-						"gatewayId": gwID,
-						"error":     serr.Error(),
-					})
-				}
-				deps.SleepWaker.WakeAsync(gwID, sleepwake.ReasonMattermostPost)
-				woke = true
-			} else if state != nil && state.SleepState != platformstate.SleepStateAwake {
-				deps.SleepWaker.WakeAsync(gwID, sleepwake.ReasonMattermostPost)
-				woke = true
-			}
-		}
+		woke := wakeGatewayIfSleeping(r.Context(), deps.SleepWaker, deps.Store.GetGatewaySleepState, gwID, sleepwake.ReasonMattermostPost, payload.OccurredAtMs, deps.Logger)
 
 		server.WriteJSON(w, http.StatusAccepted, map[string]any{
 			"accepted":  true,

@@ -1241,7 +1241,7 @@ func (r *SleepStateRepo) RequestMattermostWake(ctx context.Context, gatewayID st
 	}
 	_, err := r.session.Exec(ctx, "sleepState.requestMattermostWake", key,
 		`UPDATE $schema.gateway_sleep_state
-		 SET next_scheduled_wake_at = $2::bigint
+		 SET next_scheduled_wake_at = LEAST(next_scheduled_wake_at, $2::bigint, floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint)
 		 WHERE gateway_id = $1::text AND sleep_state <> 'awake'
 		   AND (replay_from_ms IS NULL OR replay_from_ms <= $2::bigint)
 		   AND (next_scheduled_wake_at IS NULL OR next_scheduled_wake_at > $2::bigint)`,
@@ -1254,9 +1254,10 @@ func (r *SleepStateRepo) RequestMattermostWake(ctx context.Context, gatewayID st
 func (r *SleepStateRepo) NextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error) {
 	var next *int64
 	err := r.session.QueryRow(ctx, "sleepState.nextScheduledWakeAt", `
-		SELECT MIN(CASE WHEN access_grant->>'nextRunAtMs' ~ '^[1-9][0-9]{0,17}$'
-		             THEN (access_grant->>'nextRunAtMs')::bigint ELSE $3::bigint END)
+		SELECT MIN(CASE WHEN scheduled.ms ~ '^[1-9][0-9]{0,17}$'
+		             THEN scheduled.ms::bigint ELSE $3::bigint END)
 		  FROM $schema.gateway_tickets
+		  CROSS JOIN LATERAL (SELECT ltrim(access_grant->>'nextRunAtMs', '0') AS ms) scheduled
 		 WHERE gateway_id=$1::text AND ($2::text='' OR uid=$2::text)
 		   AND expires_at > $3::bigint
 		   AND access_grant->>'purpose'='owner-automation-schedule'`, gatewayID, ownerUID, nowMs).Scan(&next)
