@@ -18,6 +18,7 @@ const dashboardCursorPrefix = "mattermost-history:v2:"
 type dashboardCursor struct {
 	key, sessionID, anchor string
 	before                 historyPosition
+	receipts               []string
 	expires                time.Time
 }
 
@@ -59,23 +60,32 @@ func (h *dashboardHistory) observe(r *dashboardHistoryRequest, sessionID string,
 	if r.first {
 		seen.oldest = math.MaxInt64
 	}
-	for _, raw := range messages {
-		msg, _ := raw.(map[string]any)
-		if ts := historyInt(msg["timestamp"], 0, 1<<53-1, -1); ts >= 0 {
-			seen.oldest = min(seen.oldest, int64(ts))
-		}
-		meta, _ := msg["__openclaw"].(map[string]any)
-		if id, _ := meta["idempotencyKey"].(string); msg["role"] == "user" && len(id) == len("channel-user:v1:")+64 && strings.HasPrefix(id, "channel-user:v1:") {
-			seen.turns[id] = true
-		}
-	}
+	seen.add(messages)
 	return seen.oldest, seen.oldest != math.MaxInt64
 }
 
-func (h *dashboardHistory) recordedTurns(key string) map[string]bool {
+func (n *nativeTranscript) add(messages []any) {
+	for _, raw := range messages {
+		msg, _ := raw.(map[string]any)
+		if ts := historyInt(msg["timestamp"], 0, 1<<53-1, -1); ts >= 0 {
+			n.oldest = min(n.oldest, int64(ts))
+		}
+		meta, _ := msg["__openclaw"].(map[string]any)
+		if id, _ := meta["idempotencyKey"].(string); msg["role"] == "user" && len(id) == len("channel-user:v1:")+64 && strings.HasPrefix(id, "channel-user:v1:") {
+			n.turns[id] = true
+		}
+	}
+}
+
+func (h *dashboardHistory) recordedTurns(key, sessionID string, recent []any) (map[string]bool, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return maps.Clone(h.native[key].turns)
+	seen := h.native[key]
+	if seen == nil || seen.sessionID != sessionID {
+		return nil, false
+	}
+	seen.add(recent)
+	return maps.Clone(seen.turns), true
 }
 
 func (h *dashboardHistory) remember(c dashboardCursor) string {
@@ -166,7 +176,12 @@ func (h *dashboardHistory) prepare(method string, frame map[string]any) (*dashbo
 	}
 	// Require a fresh successful native read under this same subject before
 	// evaluating the platform grant. An edge cursor never goes to OpenClaw.
-	frame["params"] = map[string]any{"sessionKey": key, "limit": 1}
+	// The first page also reads recent turns recorded since the cursor.
+	limit := 1
+	if req.before.postID == "" && req.anchor == "" {
+		limit = 100
+	}
+	frame["params"] = map[string]any{"sessionKey": key, "limit": limit}
 	return req, true
 }
 
@@ -238,8 +253,9 @@ func (h *dashboardHistory) restore(ctx context.Context, b *HTTPBroker, s Session
 	if !ok {
 		return historyFailure(id)
 	}
-	h.observe(r, r.sessionID, recent)
-	r.nativeTurns = h.recordedTurns(r.key)
+	if r.nativeTurns, ok = h.recordedTurns(r.key, r.sessionID, recent); !ok {
+		return historyFailure(id)
+	}
 	scan, err := access.readEarlier(ctx, client, base, r)
 	if err != nil || ctx.Err() != nil {
 		return historyFailure(id)
@@ -272,6 +288,7 @@ func (h *dashboardHistory) restore(ctx context.Context, b *HTTPBroker, s Session
 			next.before = messages[from].position()
 		}
 		next.anchor = scan.newerThan(next.before.timestamp)
+		next.receipts = scan.openReceipts(r, access.agentMMID, next.before.timestamp)
 		payload["olderCursor"] = h.remember(next)
 	}
 	return map[string]any{"id": id, "type": "res", "ok": true, "payload": payload}

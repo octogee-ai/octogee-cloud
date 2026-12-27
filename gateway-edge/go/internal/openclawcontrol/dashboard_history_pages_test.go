@@ -56,6 +56,8 @@ type historyChannel struct {
 	ctx    context.Context
 	posts  []map[string]any
 	native []any
+	id     string
+	grant  func()
 	reads  int
 	bytes  int
 	reply  func(url.Values) string
@@ -71,6 +73,18 @@ func newHistoryChannel(t *testing.T, posts ...map[string]any) *historyChannel {
 		switch r.URL.Path {
 		case "/internal/openclaw-control/mattermost/authorize":
 			body = dashboardGrant
+			if c.grant != nil {
+				c.grant()
+			}
+		case "/api/v4/posts/ids":
+			var ids []string
+			_ = json.NewDecoder(r.Body).Decode(&ids)
+			found := slices.DeleteFunc(slices.Clone(c.posts), func(p map[string]any) bool { return !slices.Contains(ids, p["id"].(string)) })
+			raw, _ := json.Marshal(found)
+			body = string(raw)
+			if len(found) == 0 {
+				status = http.StatusNotFound
+			}
 		case "/internal/openclaw-control/profile":
 			status = http.StatusNoContent
 		case "/api/v4/channels/" + dashboardChannel:
@@ -100,7 +114,7 @@ func nativeTurn(when int, digest string) any {
 func (c *historyChannel) open(native ...any) any {
 	c.t.Helper()
 	req, ok := c.socket.prepare("chat.history", map[string]any{"params": map[string]any{"sessionKey": dashboardSession}})
-	payload := map[string]any{"messages": native}
+	payload := map[string]any{"sessionId": c.id, "messages": native}
 	if ok {
 		c.socket.attach(req, payload)
 	}
@@ -112,11 +126,13 @@ func (c *historyChannel) open(native ...any) any {
 
 func (c *historyChannel) older(cursor any, limit int) ([]dashboardMessage, any, bool) {
 	c.t.Helper()
-	req, ok := c.socket.prepare("chat.history", map[string]any{"params": map[string]any{"sessionKey": dashboardSession, "cursor": cursor, "limit": float64(limit), "maxBytes": float64(3 << 20), "toolResultMaxChars": float64(2000)}})
+	frame := map[string]any{"params": map[string]any{"sessionKey": dashboardSession, "cursor": cursor, "limit": float64(limit), "maxBytes": float64(3 << 20), "toolResultMaxChars": float64(2000)}}
+	req, ok := c.socket.prepare("chat.history", frame)
 	if !ok {
 		c.t.Fatal("rejected its own cursor")
 	}
-	out := c.socket.restore(c.ctx, c.broker, Session{WorkspaceSlug: "alice"}, req, map[string]any{"payload": map[string]any{"messages": append([]any{}, c.native...)}})
+	fresh := c.native[max(0, len(c.native)-frame["params"].(map[string]any)["limit"].(int)):]
+	out := c.socket.restore(c.ctx, c.broker, Session{WorkspaceSlug: "alice"}, req, map[string]any{"payload": map[string]any{"sessionId": c.id, "messages": append([]any{}, fresh...)}})
 	if out["ok"] != true {
 		return nil, nil, false
 	}
@@ -274,7 +290,7 @@ func TestDashboardHistoryExcludesATurnRecordedAfterTheCursorWasIssued(t *testing
 		fixtureDashboardPost(postID("h"), dashboardHuman, "still queued", 110),
 	)
 	cursor := c.open(nativeTurn(120, ""))
-	c.native = []any{nativeTurn(130, "41fcfe614207849474e812e3743f8b3a5f6e9357eaebf69f532aa9973926c596")}
+	c.native = []any{nativeTurn(130, "41fcfe614207849474e812e3743f8b3a5f6e9357eaebf69f532aa9973926c596"), map[string]any{"timestamp": float64(140), "role": "assistant"}}
 	c.expect(c.all(cursor, 100), "earlier")
 }
 
@@ -299,15 +315,82 @@ func TestDashboardHistoryDropsAnAnswerWhosePartIsDeletedDuringTheScan(t *testing
 }
 
 func TestDashboardHistoryPassesAThreadLargerThanTheReadBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name, deleted string
+		want          []string
+	}{
+		{"live", "", []string{"earlier", "root", "question", "first\n\nsecond"}},
+		{"retried", "", []string{"earlier", "root", "question", "first\n\nsecond"}},
+		{"deleted input", postID("e"), []string{"earlier", "root"}},
+		{"deleted part", postID("f"), []string{"earlier", "root", "question"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := postID("d")
+			c := newHistoryChannel(t, fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 1), fixtureDashboardPost(root, dashboardHuman, "root", 2),
+				fixtureReply(postID("e"), root, dashboardHuman, "question", 3), fixtureReply(postID("f"), root, dashboardAgent, "first", 4))
+			for i := range 220 {
+				p := fixtureReply(fmt.Sprintf("%026d", i), root, dashboardAgent, strings.Repeat("a", 40<<10), 10+i)
+				p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
+				c.posts = append(c.posts, p)
+			}
+			c.posts = append(c.posts, fixtureReply(postID("g"), root, dashboardAgent, "second", 400), fixtureReceipt(postID("h"), root, postID("e"), "run-1", 401, postID("f"), postID("g")))
+			if tc.name == "retried" {
+				c.posts = append(c.posts, fixtureReply(postID("j"), root, dashboardAgent, "abandoned", 5), fixtureReceipt(postID("k"), root, postID("e"), "run-0", 6, postID("j")))
+			}
+			for _, p := range c.posts {
+				if p["id"] == tc.deleted {
+					p["delete_at"] = 500
+				}
+			}
+			c.expect(c.all(c.open(nativeTurn(1000, "")), 1), tc.want...)
+		})
+	}
+}
+
+func TestDashboardHistorySendsAnEmptyListWhenAPageHoldsOnlyActivity(t *testing.T) {
 	root := postID("d")
-	c := newHistoryChannel(t, fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 1), fixtureDashboardPost(root, dashboardHuman, "question", 2))
-	for i := range 300 {
+	c := newHistoryChannel(t, fixtureDashboardPost(root, dashboardAgent, "Answer committed", 1))
+	for i := range 400 {
 		p := fixtureReply(fmt.Sprintf("%026d", i), root, dashboardAgent, strings.Repeat("a", 40<<10), 10+i)
 		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
 		c.posts = append(c.posts, p)
 	}
-	c.posts = append(c.posts, fixtureReply(postID("f"), root, dashboardAgent, "answer", 400), fixtureReceipt(postID("g"), root, root, "run-1", 401, postID("f")))
-	c.expect(c.all(c.open(nativeTurn(1000, "")), 1000), "earlier", "question", "answer")
+	page, next, ok := c.older(c.open(nativeTurn(1000, "")), 100)
+	raw, _ := json.Marshal(page)
+	if !ok || next == nil || string(raw) != "[]" {
+		t.Fatalf("activity page sent %s, continuation %v", raw, next)
+	}
+}
+
+func TestDashboardHistoryRefusesAPageWhoseNativeTranscriptWasReplaced(t *testing.T) {
+	posts := []map[string]any{fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 90), fixtureDashboardPost(postID("h"), dashboardHuman, "queued", 110)}
+	t.Run("by a new session", func(t *testing.T) {
+		c := newHistoryChannel(t, posts...)
+		c.id = "first"
+		stale := c.open(nativeTurn(120, ""))
+		var current any
+		c.grant = func() {
+			c.grant, c.id = nil, "second"
+			current = c.open(nativeTurn(130, "41fcfe614207849474e812e3743f8b3a5f6e9357eaebf69f532aa9973926c596"))
+		}
+		if _, _, ok := c.older(stale, 100); ok {
+			t.Fatal("restored history for a superseded session")
+		}
+		c.expect(c.all(current, 100), "earlier")
+	})
+	t.Run("by eviction", func(t *testing.T) {
+		c := newHistoryChannel(t, posts...)
+		stale := c.open(nativeTurn(120, ""))
+		c.grant = func() {
+			for i := range 64 {
+				req, _ := c.socket.prepare("chat.history", map[string]any{"params": map[string]any{"sessionKey": fmt.Sprintf("agent:octogee-alice-coach:mattermost:group:%026d", i)}})
+				c.socket.attach(req, map[string]any{"messages": []any{nativeTurn(130, "")}})
+			}
+		}
+		if _, _, ok := c.older(stale, 100); ok {
+			t.Fatal("restored history without the recorded turns")
+		}
+	})
 }
 
 func TestDashboardHistoryRestoresAnswersInThreadsTheAgentStarted(t *testing.T) {
