@@ -75,7 +75,9 @@ func (d *deploymentReconciler) verifySurgeBuild(ctx context.Context, root platfo
 // An owned pin permits resuming that publication, never skipping it.
 func (s *sharedSession) surgeRoster(source, target *surge.SurgePodHealth) bool {
 	pins := target.MigratingIn
-	if len(source.MigratingIn) != 0 || len(target.MountedCustomers) != len(target.FinishedImports) {
+	// Receipt-capable supervisors always return an object, even when
+	// empty. A legacy standby cannot prove completion after detach.
+	if target.FinishedImports == nil || len(source.MigratingIn) != 0 || len(target.MountedCustomers) != len(target.FinishedImports) {
 		return false
 	}
 	if len(pins) == 0 {
@@ -84,7 +86,9 @@ func (s *sharedSession) surgeRoster(source, target *surge.SurgePodHealth) bool {
 	if !source.BoundReady() || !target.BoundStandby() || !s.exactRoster(slices.Concat(source.MountedCustomers, pins)) {
 		return false
 	}
-	for _, slug := range target.MountedCustomers {
+	// The map keys are unique. With equal lengths, checking every key
+	// proves a one-to-one match even if the wire roster has duplicates.
+	for slug := range target.FinishedImports {
 		if !target.StandbyImport(slug, s.owner()) {
 			return false
 		}
@@ -112,6 +116,9 @@ func (d *deploymentReconciler) assignedSurge(ctx context.Context, s *sharedSessi
 	}
 	if th.HandoffReleased {
 		return nil
+	}
+	if th.FinishedImports == nil {
+		return errors.New("assigned surge requires standby import receipt support")
 	}
 	tag := textField(payload, "imageTag")
 	ref, _, _ := strings.Cut(tag, "@")

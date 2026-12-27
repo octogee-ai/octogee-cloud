@@ -667,7 +667,7 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 				case "/fleet-state/" + gw:
 					b, _ := json.Marshal(map[string]any{
 						"gatewayId": gw, "podUid": podUID, "startedAt": 20_000, "status": "ready",
-						"version": "876d077-oc2026.12.16", "customers": customers, "migratingIn": []string{},
+						"version": "876d077-oc2026.12.16", "customers": customers, "migratingIn": []string{}, "finishedImports": map[string]string{},
 					})
 					w.Write(b)
 				case "/quiesce/" + gw:
@@ -742,6 +742,24 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("legacy standby without import receipts", func(t *testing.T) {
+		f := newFixture(t, true, true, false)
+		f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
+		check(t, f.cache.SyncOnce(ctx))
+		base := f.d.surge.Transport
+		f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host != "10.0.0.3:3003" || req.URL.Path != "/fleet-state/"+gw {
+				return base.RoundTrip(req)
+			}
+			w := httptest.NewRecorder()
+			_ = json.NewEncoder(w).Encode(map[string]any{"gatewayId": gw, "podUid": deadUID, "startedAt": 20000, "status": "ready", "version": "876d077-oc2026.12.16", "customers": []string{}, "migratingIn": []string{}})
+			return w.Result(), nil
+		})
+		if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || len(*f.quiesceCalls) != 0 || len(*f.handoffs) != 0 {
+			t.Fatalf("legacy standby allowed quiescence: calls=%v err=%v", *f.quiesceCalls, err)
+		}
+	})
 
 	t.Run("resume interrupted handoff on the same standby", func(t *testing.T) {
 		f := newFixture(t, true, true, true)
@@ -841,6 +859,14 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 				t.Fatalf("unproven handoff proceeded: %v", err)
 			}
 		}
+		t.Run("duplicate mount masks foreign receipt", func(t *testing.T) {
+			target = []string{"alice", "alice"}
+			receipts["eve"] = deadOwner
+			defer func() { target = []string{"alice"}; delete(receipts, "eve") }()
+			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || len(*f.quiesceCalls) != 0 || len(*f.handoffs) != 0 || len(phases) != 0 {
+				t.Fatalf("accepted duplicate mount with foreign receipt: calls=%v err=%v", *f.quiesceCalls, err)
+			}
+		})
 		receipts["alice"] = targetOwner
 		refuse()
 		receipts["alice"] = deadOwner
