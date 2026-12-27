@@ -282,7 +282,7 @@ func runController(ctx context.Context, path, tmp string) error {
 	}
 	ctx, stopController := context.WithCancel(ctx)
 	defer stopController()
-	var recovered atomic.Bool
+	var recovered atomic.Pointer[meterProbe]
 	var runtimeErr error
 	dispatchAll := func(dispatch context.Context) {
 		if cfg.TrustedRuntime != nil {
@@ -298,7 +298,7 @@ func runController(ctx context.Context, path, tmp string) error {
 		svc.RunOwned(dispatch, ownership(ctx))
 	}
 	serveErr := serve(ctx, server, listener, dispatchAll, 15*time.Second, probe, func(ctx context.Context) error {
-		if cfg.TrustedRuntime != nil && !recovered.Load() {
+		if probe := recovered.Load(); cfg.TrustedRuntime != nil && (probe == nil || !(*probe)(ctx)) {
 			return errRuntime
 		}
 		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {

@@ -60,10 +60,12 @@ func (c config) validRuntime() bool {
 		visible.MatchString(q.WorkspaceID) && visible.MatchString(q.WorkloadID) && visible.MatchString(q.SessionID)
 }
 
+type meterProbe func(context.Context) bool
+
 // Reserve a session before calling Submit. Do not put the operation inside
 // the transaction: losing a commit reply must never repeat work on restart.
 // Keep even ambiguous claims across boot and credential rotations.
-func (r trustedRuntime) auditOnce(ctx context.Context, db *pgxpool.Pool, audit func(context.Context) error) error {
+func (r trustedRuntime) auditOnce(ctx context.Context, db *pgxpool.Pool, ready meterProbe, audit func(context.Context) error) error {
 	q := r.Assignment
 	key := sha256.Sum256([]byte(q.PlacementID + "\x00" + q.SessionID))
 	body, err := json.Marshal(r)
@@ -75,6 +77,9 @@ func (r trustedRuntime) auditOnce(ctx context.Context, db *pgxpool.Pool, audit f
 	defer cancel()
 	if _, err := db.Exec(claim, `CREATE TABLE IF NOT EXISTS openshell_test.runtime_claims(
   id bytea PRIMARY KEY, binding bytea NOT NULL, completed boolean NOT NULL DEFAULT false)`); err != nil {
+		return errRuntime
+	}
+	if ready == nil || !ready(claim) {
 		return errRuntime
 	}
 	tag, err := db.Exec(claim, `INSERT INTO openshell_test.runtime_claims(id,binding)
@@ -95,7 +100,7 @@ func (r trustedRuntime) auditOnce(ctx context.Context, db *pgxpool.Pool, audit f
 	}
 	job, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
-	if audit(job) != nil {
+	if !ready(job) || audit(job) != nil {
 		return errRuntime
 	}
 	// Submit already checked the lease and returned a confirmed result.

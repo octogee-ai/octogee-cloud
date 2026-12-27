@@ -27,7 +27,7 @@ func auditPlacement(ctx context.Context, authority trusted.History, q trusted.Re
 }
 
 func waitForMeter(ctx context.Context, dir string) error {
-	// IntakeReady reflects the authenticated socket handshake. It does not
+	// ProbeMeter checks this boot owner's authenticated socket. It does not
 	// prove that the collector has received a particular observation.
 	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -37,7 +37,7 @@ func waitForMeter(ctx context.Context, dir string) error {
 		if wait.Err() != nil {
 			return errRuntime
 		}
-		if producer.IntakeReady(dir) {
+		if producer.ProbeMeter(wait, dir) {
 			return nil
 		}
 		select {
@@ -48,7 +48,7 @@ func waitForMeter(ctx context.Context, dir string) error {
 	}
 }
 
-func (c config) runRuntime(ctx context.Context, db *pgxpool.Pool, svc *service.Service, recovered *atomic.Bool) error {
+func (c config) runRuntime(ctx context.Context, db *pgxpool.Pool, svc *service.Service, recovered *atomic.Pointer[meterProbe]) error {
 	r := c.TrustedRuntime
 	cfg := trusted.Config{
 		Lifecycle:   producer.LifecycleConfig{Enabled: true, WorkerID: r.WorkerID, BootID: r.BootID, JournalDir: "/state/journal", Socket: "/run/observer/events.sock", MeterUID: 65532},
@@ -71,12 +71,17 @@ func (c config) runRuntime(ctx context.Context, db *pgxpool.Pool, svc *service.S
 			}
 			return errRuntime
 		}
-		recovered.Store(true)
+		probe := meterProbe(func(request context.Context) bool {
+			// Carry this owner's private link while respecting the caller's timeout.
+			check, cancel := context.WithCancel(ctx)
+			defer cancel()
+			defer context.AfterFunc(request, cancel)()
+			return request.Err() == nil && producer.ProbeMeter(check, meterReady) && request.Err() == nil
+		})
+		recovered.Store(&probe)
+		defer recovered.Store(nil)
 		if q := r.Assignment; q != nil {
-			err := r.auditOnce(ctx, db, func(job context.Context) error {
-				if !producer.IntakeReady(meterReady) {
-					return errRuntime
-				}
+			err := r.auditOnce(ctx, db, probe, func(job context.Context) error {
 				return submit(job, trusted.Request{
 					PlacementID: q.PlacementID, Epoch: q.Epoch, WorkspaceID: q.WorkspaceID,
 					TenantID: q.TenantID, BuilderID: q.BuilderID, WorkloadID: q.WorkloadID, SessionID: q.SessionID,
@@ -91,7 +96,6 @@ func (c config) runRuntime(ctx context.Context, db *pgxpool.Pool, svc *service.S
 		<-ctx.Done()
 		return context.Cause(ctx)
 	})
-	recovered.Store(false)
 	if ctx.Err() != nil && (err == context.Canceled || err == context.Cause(ctx)) {
 		return nil
 	}

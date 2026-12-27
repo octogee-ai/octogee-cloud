@@ -10,6 +10,6 @@ import (
 	service "github.com/octogee-ai/octogee-cloud/core/go/openshellservice"
 )
 
-func (config) runRuntime(context.Context, *pgxpool.Pool, *service.Service, *atomic.Bool) error {
+func (config) runRuntime(context.Context, *pgxpool.Pool, *service.Service, *atomic.Pointer[meterProbe]) error {
 	return errRuntime
 }

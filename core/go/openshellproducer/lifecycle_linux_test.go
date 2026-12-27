@@ -409,6 +409,18 @@ func TestCollectionPair(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := RunOwner(ctx, cfg, evidence, f, func(live context.Context, o *Owner) error {
+			// After replay starts, the same connection must acknowledge a fresh
+			// keepalive before the owner can dispatch additional work.
+			for !IntakeReady(ready) {
+				select {
+				case <-live.Done():
+					return live.Err()
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			if !ProbeMeter(live, ready) {
+				return errors.New("meter did not confirm the current owner")
+			}
 			for _, a := range f.log[2:] {
 				if err := confirm(o, a); err != nil {
 					return err

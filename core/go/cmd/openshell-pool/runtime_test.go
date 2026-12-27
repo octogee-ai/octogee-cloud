@@ -90,6 +90,7 @@ func TestAuditClaimSurvivesControllerHandoff(t *testing.T) {
 		return trustedRuntime{WorkerID: "node", BootID: "01234567-89ab-4def-8123-0123456789ab", Assignment: &q}
 	}
 	owner, old, stop := start()
+	ready := func(context.Context) bool { return true }
 	completed := assignment{TenantID: "tenant", BuilderID: "builder", PlacementID: "placement", WorkspaceID: "ws", Epoch: 1, WorkloadID: "audit", SessionID: "first"}
 	uncertain := completed
 	uncertain.SessionID = "second"
@@ -101,45 +102,59 @@ func TestAuditClaimSurvivesControllerHandoff(t *testing.T) {
 		// SIGTERM stops dispatch, but retains the ownership session through drain.
 		draining, signal := context.WithCancel(owner)
 		defer signal()
-		if err := onBoot(completed).auditOnce(draining, old, func(context.Context) error { calls++; signal(); return nil }); err != nil {
+		if err := onBoot(completed).auditOnce(draining, old, ready, func(context.Context) error { calls++; signal(); return nil }); err != nil {
 			t.Fatal("lost successful result during graceful drain", err)
 		}
-		if err := onBoot(uncertain).auditOnce(ctx, old, func(context.Context) error { calls++; return errors.New("lost response") }); err == nil || calls != 2 {
+		if err := onBoot(uncertain).auditOnce(ctx, old, ready, func(context.Context) error { calls++; return errors.New("lost response") }); err == nil || calls != 2 {
 			t.Fatal("expected one success and one attempted dispatch", calls, err)
 		}
-		if err := onBoot(lost).auditOnce(owner, old, func(context.Context) error { stop(); return nil }); err == nil {
+		if err := onBoot(lost).auditOnce(owner, old, ready, func(context.Context) error { stop(); return nil }); err == nil {
 			t.Fatal("committed completion after ownership loss")
 		}
 	}()
 	_, current, stop := start()
 	defer stop()
 	never := func(context.Context) error { t.Fatal("duplicate dispatch on restart"); return nil }
-	requireOK(t, onBoot(completed).auditOnce(ctx, current, never))
-	if err := onBoot(lost).auditOnce(ctx, current, never); err == nil {
+	requireOK(t, onBoot(completed).auditOnce(ctx, current, ready, never))
+	if err := onBoot(lost).auditOnce(ctx, current, ready, never); err == nil {
 		t.Fatal("unowned outcome reported complete")
 	}
-	if err := onBoot(uncertain).auditOnce(ctx, current, never); err == nil {
+	if err := onBoot(uncertain).auditOnce(ctx, current, ready, never); err == nil {
 		t.Fatal("ambiguous work reported complete")
 	}
 	rebound := completed
 	rebound.BuilderID = "other"
-	if err := onBoot(rebound).auditOnce(ctx, current, never); err == nil {
+	if err := onBoot(rebound).auditOnce(ctx, current, ready, never); err == nil {
 		t.Fatal("completed work attributed to another builder")
 	}
 	moved := onBoot(completed)
 	moved.BootID = "11234567-89ab-4def-8123-0123456789ab"
-	if err := moved.auditOnce(ctx, current, never); err == nil {
+	if err := moved.auditOnce(ctx, current, ready, never); err == nil {
 		t.Fatal("claimed completion on another boot")
 	}
 	fresh := completed
 	fresh.SessionID = "new"
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := onBoot(fresh).auditOnce(canceled, current, never); err == nil {
+	if err := onBoot(fresh).auditOnce(canceled, current, ready, never); err == nil {
 		t.Fatal("canceled dispatch claimed success")
 	}
+	missing := func(context.Context) bool { return false }
+	if err := onBoot(fresh).auditOnce(ctx, current, missing, never); err == nil {
+		t.Fatal("claimed without a live meter")
+	}
+	interrupted := fresh
+	interrupted.SessionID = "disconnected"
+	probes := 0
+	disconnect := func(context.Context) bool { probes++; return probes == 1 }
+	if err := onBoot(interrupted).auditOnce(ctx, current, disconnect, never); err == nil || probes != 2 {
+		t.Fatal("submitted after meter loss")
+	}
+	if err := onBoot(interrupted).auditOnce(ctx, current, ready, never); err == nil {
+		t.Fatal("replayed an interrupted claim")
+	}
 	called := false
-	requireOK(t, onBoot(fresh).auditOnce(ctx, current, func(context.Context) error { called = true; return nil }))
+	requireOK(t, onBoot(fresh).auditOnce(ctx, current, ready, func(context.Context) error { called = true; return nil }))
 	if !called {
 		t.Fatal("canceled call consumed the claim")
 	}
