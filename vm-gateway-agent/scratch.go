@@ -22,11 +22,12 @@ import (
 )
 
 const (
-	scratchMigrateBinary      = "/usr/local/bin/octogee-vm-gateway-agent"
-	maxScratchMigrationPasses = 3
+	scratchMigrateContainerPath     = "/.octogee-migrate-scratch"
+	defaultScratchMigrateHostBinary = "/usr/local/bin/octogee-vm-gateway-agent"
+	maxScratchMigrationPasses       = 3
 	// Linux UIDs and GIDs are unsigned 32-bit integers, and 0xffffffff (-1) is
 	// reserved by chown(2)/fchown(2) to mean "leave unchanged".
-	maxScratchID = math.MaxUint32 - 1
+	maxScratchID uint64 = math.MaxUint32 - 1
 )
 
 var (
@@ -87,10 +88,40 @@ type scratchVolume struct {
 }
 
 type ScratchPermissionCache struct {
-	opMu         sync.Mutex
 	mu           sync.Mutex
 	ready        map[string]string
+	locks        map[string]chan struct{}
 	onBeforeLock func()
+}
+
+func (c *ScratchPermissionCache) lockVM(ctx context.Context, vmID string) (func(), error) {
+	if c == nil {
+		return func() {}, nil
+	}
+	c.mu.Lock()
+	if c.locks == nil {
+		c.locks = make(map[string]chan struct{})
+	}
+	sem, ok := c.locks[vmID]
+	if !ok {
+		sem = make(chan struct{}, 1)
+		c.locks[vmID] = sem
+	}
+	hook := c.onBeforeLock
+	c.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (c *ScratchPermissionCache) HasAll(entries map[string]string) bool {
@@ -191,23 +222,48 @@ type ScratchOwnerPerm struct {
 }
 
 type PrepareScratchInput struct {
-	Engine        DockerEngine
-	Image         string
-	VMID          string
-	StateRoot     string
-	Names         []string
-	VolumeOwners  map[string]ScratchOwnerPerm
-	BeforeCreate  func() error
-	BeforeMigrate func(ctx context.Context) error
-	ReadyCache    *ScratchPermissionCache
+	Engine                  DockerEngine
+	Image                   string
+	VMID                    string
+	StateRoot               string
+	Names                   []string
+	VolumeOwners            map[string]ScratchOwnerPerm
+	MigrationBinaryHostPath string
+	BeforeCreate            func() error
+	BeforeMigrate           func(ctx context.Context) error
+	ReadyCache              *ScratchPermissionCache
+}
+
+func resolveScratchMigrateHostBinary(configured string) (string, error) {
+	if p := strings.TrimSpace(configured); p != "" {
+		if !filepath.IsAbs(p) || strings.Contains(p, ":") {
+			return "", fmt.Errorf("invalid scratch migration binary path %q: must be an absolute path without ':'", p)
+		}
+		return filepath.Clean(p), nil
+	}
+	if runtime.GOOS == "linux" {
+		if exe, err := os.Executable(); err == nil && exe != "" {
+			if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil && resolved != "" {
+				exe = resolved
+			}
+			if !strings.Contains(exe, ":") {
+				if info, serr := os.Stat(exe); serr == nil && info.Mode().IsRegular() {
+					return filepath.Clean(exe), nil
+				}
+			}
+		}
+	}
+	return defaultScratchMigrateHostBinary, nil
 }
 
 func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error {
 	if len(input.Names) == 0 {
 		return nil
 	}
+	hasDeclaredOwner := false
 	for _, name := range input.Names {
 		if perm, ok := input.VolumeOwners[name]; ok {
+			hasDeclaredOwner = true
 			if !validScratchID(perm.UID) {
 				return fmt.Errorf("invalid uid %d for scratch volume %q: must be in [0, %d]", perm.UID, name, maxScratchID)
 			}
@@ -216,12 +272,21 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 			}
 		}
 	}
-	if input.ReadyCache != nil {
-		if input.ReadyCache.onBeforeLock != nil {
-			input.ReadyCache.onBeforeLock()
+	useMigrateBinary := hasDeclaredOwner || strings.TrimSpace(input.MigrationBinaryHostPath) != ""
+	var migrateHostBin string
+	if useMigrateBinary {
+		var err error
+		migrateHostBin, err = resolveScratchMigrateHostBinary(input.MigrationBinaryHostPath)
+		if err != nil {
+			return err
 		}
-		input.ReadyCache.opMu.Lock()
-		defer input.ReadyCache.opMu.Unlock()
+	}
+	if input.ReadyCache != nil {
+		unlock, err := input.ReadyCache.lockVM(ctx, input.VMID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
 	}
 	root, err := scratchRoot(ctx, input.Engine, input.StateRoot)
 	if err != nil {
@@ -272,27 +337,50 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 	if err := RemoveContainer(ctx, input.Engine, helper); err != nil {
 		return err
 	}
-	entrypoint := make([]string, 0, len(names)+2)
-	entrypoint = append(entrypoint, scratchMigrateBinary, "--migrate-scratch")
-	binds := make([]string, len(names))
-	for i, name := range names {
-		uid, gid := 1000, 1000
-		mode := os.FileMode(0o755)
-		perm, hasOwner := input.VolumeOwners[input.Names[i]]
-		if hasOwner {
-			uid, gid = perm.UID, perm.GID
-			mode = perm.Mode
-			if mode.Perm() == 0 {
-				mode |= 0o755
+	var entrypoint []string
+	var binds []string
+	var capAdd []string
+	if !useMigrateBinary {
+		// Legacy root-only preparation works on any POSIX workload image lacking vm-gateway-agent.
+		entrypoint = make([]string, 0, len(names)+4)
+		entrypoint = append(
+			entrypoint,
+			"sh", "-ec",
+			`for dir in "$@"; do chown 1000:1000 "$dir" && chmod 0755 "$dir"; done`,
+			"octogee-scratch-permissions",
+		)
+		binds = make([]string, len(names))
+		for i, name := range names {
+			target := fmt.Sprintf("/scratch-%d", i)
+			entrypoint = append(entrypoint, target)
+			binds[i] = fmt.Sprintf("%s:%s", name, target)
+		}
+		capAdd = []string{"CHOWN", "FOWNER"}
+	} else {
+		entrypoint = make([]string, 0, len(names)+2)
+		entrypoint = append(entrypoint, scratchMigrateContainerPath, "--migrate-scratch")
+		binds = make([]string, 0, len(names)+1)
+		for i, name := range names {
+			uid, gid := 1000, 1000
+			mode := os.FileMode(0o755)
+			perm, hasOwner := input.VolumeOwners[input.Names[i]]
+			if hasOwner {
+				uid, gid = perm.UID, perm.GID
+				mode = perm.Mode
+				if mode.Perm() == 0 {
+					mode |= 0o755
+				}
 			}
+			target := fmt.Sprintf("/scratch-%d", i)
+			spec := fmt.Sprintf("%s:%d:%d:%04o", target, uid, gid, scratchPosixMode(mode))
+			if !hasOwner {
+				spec += ":root"
+			}
+			entrypoint = append(entrypoint, spec)
+			binds = append(binds, fmt.Sprintf("%s:%s", name, target))
 		}
-		target := fmt.Sprintf("/scratch-%d", i)
-		spec := fmt.Sprintf("%s:%d:%d:%04o", target, uid, gid, scratchPosixMode(mode))
-		if !hasOwner {
-			spec += ":root"
-		}
-		entrypoint = append(entrypoint, spec)
-		binds[i] = fmt.Sprintf("%s:%s", name, target)
+		binds = append(binds, fmt.Sprintf("%s:%s:ro", migrateHostBin, scratchMigrateContainerPath))
+		capAdd = []string{"CHOWN", "FOWNER", "DAC_READ_SEARCH", "FSETID"}
 	}
 	config := map[string]any{
 		"Image":           input.Image,
@@ -303,7 +391,7 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 			"Binds":          binds,
 			"ReadonlyRootfs": true,
 			"CapDrop":        []string{"ALL"},
-			"CapAdd":         []string{"CHOWN", "FOWNER", "DAC_READ_SEARCH", "FSETID"},
+			"CapAdd":         capAdd,
 			"SecurityOpt":    []string{"no-new-privileges"},
 			"RestartPolicy":  map[string]string{"Name": "no"},
 		},
@@ -348,11 +436,14 @@ func scratchPosixMode(mode os.FileMode) uint32 {
 	if mode&os.ModeSetgid != 0 {
 		posix |= syscall.S_ISGID
 	}
+	if mode&os.ModeSticky != 0 {
+		posix |= syscall.S_ISVTX
+	}
 	return posix
 }
 
 func validScratchID(id int) bool {
-	return id >= 0 && uint64(id) <= maxScratchID
+	return id >= 0 && uint64(int64(id)) <= maxScratchID
 }
 
 func parseScratchID(raw string) (int, error) {
@@ -397,12 +488,15 @@ func parseScratchMigrationSpec(spec string) (scratchMigrationSpec, error) {
 		return scratchMigrationSpec{}, fmt.Errorf("invalid gid in scratch migration spec %q", spec)
 	}
 	parsedMode, err := strconv.ParseUint(raw[iMode+1:], 8, 32)
-	if err != nil || parsedMode&0o777 == 0 || parsedMode&^0o2777 != 0 {
+	if err != nil || parsedMode&0o777 == 0 || parsedMode&^0o3777 != 0 {
 		return scratchMigrationSpec{}, fmt.Errorf("invalid mode in scratch migration spec %q", spec)
 	}
 	mode := os.FileMode(parsedMode & 0o777)
 	if parsedMode&0o2000 != 0 {
 		mode |= os.ModeSetgid
+	}
+	if parsedMode&0o1000 != 0 {
+		mode |= os.ModeSticky
 	}
 	return scratchMigrationSpec{
 		target:    target,
@@ -438,24 +532,71 @@ func RunScratchMigrationCLI(args []string) error {
 }
 
 type scratchMigrateHooks struct {
-	afterLstat   func(relPath string)
-	afterOpen    func(relPath string)
-	fchmod       func(fd int, mode uint32) error
-	fchown       func(fd, uid, gid int) error
-	ownerOf      func(st *syscall.Stat_t) (uid, gid int)
-	verifySetgid bool
-	rootOnly     bool
+	afterLstat       func(relPath string)
+	afterOpen        func(relPath string)
+	afterVerifyEntry func(relPath string)
+	fchmod           func(fd int, mode uint32) error
+	fchown           func(fd, uid, gid int) error
+	ownerOf          func(st *syscall.Stat_t) (uid, gid int)
+	verifySetgid     bool
+	rootOnly         bool
 }
 
-var statCtimeField = func() []int {
+var (
+	statCtimeField = findStatTimeField("Ctim", "Ctimespec")
+	statMtimeField = findStatTimeField("Mtim", "Mtimespec")
+)
+
+func findStatTimeField(names ...string) []int {
 	t := reflect.TypeOf(syscall.Stat_t{})
-	for _, name := range []string{"Ctim", "Ctimespec"} {
+	for _, name := range names {
 		if f, ok := t.FieldByName(name); ok {
 			return f.Index
 		}
 	}
 	return nil
-}()
+}
+
+func statTimePair(st *syscall.Stat_t, field []int) (sec, nsec int64, ok bool) {
+	if len(field) == 0 {
+		return 0, 0, false
+	}
+	v := reflect.ValueOf(st).Elem().FieldByIndex(field)
+	secVal := v.FieldByName("Sec")
+	if !secVal.IsValid() || !secVal.CanInt() {
+		return 0, 0, false
+	}
+	sec = secVal.Int()
+	if nsecVal := v.FieldByName("Nsec"); nsecVal.IsValid() && nsecVal.CanInt() {
+		nsec = nsecVal.Int()
+	}
+	return sec, nsec, true
+}
+
+type dirMutationSnapshot struct {
+	dev       uint64
+	ino       uint64
+	nlink     uint64
+	size      int64
+	ctimeSec  int64
+	ctimeNsec int64
+	hasCtime  bool
+	mtimeSec  int64
+	mtimeNsec int64
+	hasMtime  bool
+}
+
+func dirSnapshot(st *syscall.Stat_t) dirMutationSnapshot {
+	snap := dirMutationSnapshot{
+		dev:   uint64(st.Dev),
+		ino:   uint64(st.Ino),
+		nlink: uint64(st.Nlink),
+		size:  st.Size,
+	}
+	snap.ctimeSec, snap.ctimeNsec, snap.hasCtime = statTimePair(st, statCtimeField)
+	snap.mtimeSec, snap.mtimeNsec, snap.hasMtime = statTimePair(st, statMtimeField)
+	return snap
+}
 
 type migratedEntryIdentity struct {
 	valid     bool
@@ -474,16 +615,7 @@ func statIdentity(st *syscall.Stat_t) migratedEntryIdentity {
 		ino:      uint64(st.Ino),
 		fileType: uint32(st.Mode) & syscall.S_IFMT,
 	}
-	if len(statCtimeField) > 0 {
-		v := reflect.ValueOf(st).Elem().FieldByIndex(statCtimeField)
-		if sec := v.FieldByName("Sec"); sec.IsValid() && sec.CanInt() {
-			id.ctimeSec = sec.Int()
-			if nsec := v.FieldByName("Nsec"); nsec.IsValid() && nsec.CanInt() {
-				id.ctimeNsec = nsec.Int()
-			}
-			id.hasCtime = true
-		}
-	}
+	id.ctimeSec, id.ctimeNsec, id.hasCtime = statTimePair(st, statCtimeField)
 	return id
 }
 
@@ -499,7 +631,10 @@ func MigrateScratchDir(rootPath string, uid, gid int, rootMode os.FileMode) erro
 func sharedDirRootMode(rootMode os.FileMode) uint32 {
 	perm := uint32(rootMode.Perm())
 	if rootMode&0o070 == 0o070 || rootMode&os.ModeSetgid != 0 {
-		perm |= 0o2000
+		perm |= syscall.S_ISGID
+	}
+	if rootMode&os.ModeSticky != 0 {
+		perm |= syscall.S_ISVTX
 	}
 	return perm
 }
@@ -550,13 +685,18 @@ func fchmodEntry(fd int, isDir bool, want uint32, label string, hooks scratchMig
 	if err := fchmod(fd, want); err != nil {
 		return err
 	}
-	if isDir && want&syscall.S_ISGID != 0 && hooks.verifySetgid {
+	checkSetgid := isDir && want&syscall.S_ISGID != 0 && hooks.verifySetgid
+	checkSticky := isDir && want&syscall.S_ISVTX != 0
+	if checkSetgid || checkSticky {
 		var st syscall.Stat_t
 		if err := syscall.Fstat(fd, &st); err != nil {
 			return err
 		}
-		if uint32(st.Mode)&syscall.S_ISGID == 0 {
+		if checkSetgid && uint32(st.Mode)&syscall.S_ISGID == 0 {
 			return fmt.Errorf("scratch migration could not preserve setgid bit on %q (want %04o, got %04o)", label, want, uint32(st.Mode)&0o7777)
+		}
+		if checkSticky && uint32(st.Mode)&syscall.S_ISVTX == 0 {
+			return fmt.Errorf("scratch migration could not preserve sticky bit on %q (want %04o, got %04o)", label, want, uint32(st.Mode)&0o7777)
 		}
 	}
 	return nil
@@ -592,7 +732,86 @@ func verifyRootPathIdentity(rootPath string, wantDev, wantIno uint64) error {
 	return nil
 }
 
-func checkHardLinkCount(relPath string, st *syscall.Stat_t, inTreeLinks map[inodeKey]uint64, extraNlinks ...uint64) error {
+type scratchTreeLink struct {
+	relPath   string
+	parentDir string
+	baseName  string
+	parentDev uint64
+	parentIno uint64
+}
+
+func openNoFollowSubdir(treeRoot *os.Root, relDir string) (*os.Root, *os.File, syscall.Stat_t, bool, error) {
+	cur := treeRoot
+	owned := false
+	if relDir != "" {
+		for _, seg := range strings.Split(relDir, "/") {
+			info, err := cur.Lstat(seg)
+			if err != nil {
+				if owned {
+					_ = cur.Close()
+				}
+				return nil, nil, syscall.Stat_t{}, false, err
+			}
+			if !info.IsDir() {
+				if owned {
+					_ = cur.Close()
+				}
+				return nil, nil, syscall.Stat_t{}, false, syscall.ENOTDIR
+			}
+			st, ok := info.Sys().(*syscall.Stat_t)
+			if !ok {
+				if owned {
+					_ = cur.Close()
+				}
+				return nil, nil, syscall.Stat_t{}, false, errors.New("missing stat info for directory")
+			}
+			next, err := cur.OpenRoot(seg)
+			if err != nil {
+				if owned {
+					_ = cur.Close()
+				}
+				return nil, nil, syscall.Stat_t{}, false, err
+			}
+			if _, err := dirRootIdentity(next, uint64(st.Dev), uint64(st.Ino)); err != nil {
+				_ = next.Close()
+				if owned {
+					_ = cur.Close()
+				}
+				return nil, nil, syscall.Stat_t{}, false, err
+			}
+			if owned {
+				_ = cur.Close()
+			}
+			cur = next
+			owned = true
+		}
+	}
+	dirFile, err := cur.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if owned {
+			_ = cur.Close()
+		}
+		return nil, nil, syscall.Stat_t{}, false, err
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(dirFile.Fd()), &st); err != nil {
+		_ = dirFile.Close()
+		if owned {
+			_ = cur.Close()
+		}
+		return nil, nil, syscall.Stat_t{}, false, err
+	}
+	return cur, dirFile, st, owned, nil
+}
+
+func verifyInTreeHardLinks(
+	treeRoot *os.Root,
+	fileFd int,
+	relPath string,
+	st *syscall.Stat_t,
+	inTreeLinks map[inodeKey][]scratchTreeLink,
+	extraNlinks ...uint64,
+) error {
 	maxNlink := uint64(st.Nlink)
 	for _, n := range extraNlinks {
 		if n > maxNlink {
@@ -603,11 +822,89 @@ func checkHardLinkCount(relPath string, st *syscall.Stat_t, inTreeLinks map[inod
 		return nil
 	}
 	key := inodeKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}
-	if inTreeLinks[key] < maxNlink {
+	links := inTreeLinks[key]
+	if uint64(len(links)) < maxNlink {
 		return fmt.Errorf(
 			"refusing to migrate hard-linked file %q with links outside scratch root (in-tree links=%d, total nlink=%d)",
-			relPath, inTreeLinks[key], maxNlink,
+			relPath, len(links), maxNlink,
 		)
+	}
+
+	type openedParent struct {
+		root   *os.Root
+		file   *os.File
+		owned  bool
+		before dirMutationSnapshot
+	}
+	parents := make(map[string]*openedParent, len(links))
+	defer func() {
+		for _, p := range parents {
+			_ = p.file.Close()
+			if p.owned {
+				_ = p.root.Close()
+			}
+		}
+	}()
+
+	seenPaths := make(map[string]struct{}, len(links))
+	verifiedCount := uint64(0)
+	for _, link := range links {
+		if _, dup := seenPaths[link.relPath]; dup {
+			continue
+		}
+		seenPaths[link.relPath] = struct{}{}
+		parent, ok := parents[link.parentDir]
+		if !ok {
+			pRoot, pFile, pSt, owned, err := openNoFollowSubdir(treeRoot, link.parentDir)
+			if err != nil {
+				continue
+			}
+			if uint64(pSt.Dev) != link.parentDev || uint64(pSt.Ino) != link.parentIno {
+				_ = pFile.Close()
+				if owned {
+					_ = pRoot.Close()
+				}
+				continue
+			}
+			parent = &openedParent{
+				root:   pRoot,
+				file:   pFile,
+				owned:  owned,
+				before: dirSnapshot(&pSt),
+			}
+			parents[link.parentDir] = parent
+		}
+		info, err := parent.root.Lstat(link.baseName)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		lst, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || uint64(lst.Dev) != key.dev || uint64(lst.Ino) != key.ino {
+			continue
+		}
+		verifiedCount++
+	}
+
+	if err := syscall.Fstat(fileFd, st); err != nil {
+		return err
+	}
+	if uint64(st.Nlink) > maxNlink {
+		maxNlink = uint64(st.Nlink)
+	}
+	if verifiedCount < maxNlink {
+		return fmt.Errorf(
+			"refusing to migrate hard-linked file %q with links outside scratch root (in-tree links=%d, total nlink=%d)",
+			relPath, verifiedCount, maxNlink,
+		)
+	}
+	for parentDir, parent := range parents {
+		var afterSt syscall.Stat_t
+		if err := syscall.Fstat(int(parent.file.Fd()), &afterSt); err != nil {
+			return err
+		}
+		if dirSnapshot(&afterSt) != parent.before {
+			return fmt.Errorf("refusing to migrate hard-linked file %q: parent directory %q changed during verification", relPath, parentDir)
+		}
 	}
 	return nil
 }
@@ -664,7 +961,7 @@ func migrateScratchDirWithHooks(rootPath string, uid, gid int, rootMode os.FileM
 				return err
 			}
 			migrated := make(map[string]migratedEntryIdentity)
-			if err := migrateScratchChildren(root, "", rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks); err != nil {
+			if err := migrateScratchChildren(root, root, "", rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks); err != nil {
 				return err
 			}
 			if _, err := dirRootIdentity(root, rootDev, uint64(rootSt.Ino)); err != nil {
@@ -694,20 +991,38 @@ func migrateScratchDirWithHooks(rootPath string, uid, gid int, rootMode os.FileM
 	return verifyRootPathIdentity(rootPath, rootDev, uint64(rootSt.Ino))
 }
 
-func countScratchTreeLinks(root *os.Root, rootDev uint64) (map[inodeKey]uint64, error) {
-	counts := make(map[inodeKey]uint64)
-	if err := countScratchDirLinks(root, rootDev, counts); err != nil {
+func countScratchTreeLinks(root *os.Root, rootDev uint64) (map[inodeKey][]scratchTreeLink, error) {
+	links := make(map[inodeKey][]scratchTreeLink)
+	if err := countScratchDirLinks(root, "", rootDev, links); err != nil {
 		return nil, err
 	}
-	return counts, nil
+	return links, nil
 }
 
-func countScratchDirLinks(dirRoot *os.Root, rootDev uint64, counts map[inodeKey]uint64) error {
-	names, err := readRootDirNames(dirRoot)
+func countScratchDirLinks(dirRoot *os.Root, relDir string, rootDev uint64, links map[inodeKey][]scratchTreeLink) error {
+	dirFile, err := dirRoot.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
+	var parentSt syscall.Stat_t
+	if err := syscall.Fstat(int(dirFile.Fd()), &parentSt); err != nil {
+		_ = dirFile.Close()
+		return err
+	}
+	names, err := dirFile.Readdirnames(-1)
+	closeErr := dirFile.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	parentDev, parentIno := uint64(parentSt.Dev), uint64(parentSt.Ino)
 	for _, name := range names {
+		relPath := name
+		if relDir != "" {
+			relPath = relDir + "/" + name
+		}
 		info, err := dirRoot.Lstat(name)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -724,7 +1039,14 @@ func countScratchDirLinks(dirRoot *os.Root, rootDev uint64, counts map[inodeKey]
 		}
 		if info.Mode().IsRegular() {
 			if uint64(st.Nlink) > 1 {
-				counts[inodeKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}]++
+				key := inodeKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}
+				links[key] = append(links[key], scratchTreeLink{
+					relPath:   relPath,
+					parentDir: relDir,
+					baseName:  name,
+					parentDev: parentDev,
+					parentIno: parentIno,
+				})
 			}
 			continue
 		}
@@ -739,7 +1061,7 @@ func countScratchDirLinks(dirRoot *os.Root, rootDev uint64, counts map[inodeKey]
 			_ = childRoot.Close()
 			continue
 		}
-		walkErr := countScratchDirLinks(childRoot, rootDev, counts)
+		walkErr := countScratchDirLinks(childRoot, relPath, rootDev, links)
 		closeErr := childRoot.Close()
 		if walkErr != nil {
 			return walkErr
@@ -787,11 +1109,25 @@ func verifyScratchDir(
 	expectedLinks map[inodeKey]uint64,
 	hooks scratchMigrateHooks,
 ) (bool, error) {
-	names, err := readRootDirNames(dirRoot)
+	dirFile, err := dirRoot.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return false, err
 	}
+	defer dirFile.Close()
+
+	var beforeSt syscall.Stat_t
+	if err := syscall.Fstat(int(dirFile.Fd()), &beforeSt); err != nil {
+		return false, err
+	}
+	beforeSnap := dirSnapshot(&beforeSt)
+
+	names, err := dirFile.Readdirnames(-1)
+	if err != nil {
+		return false, err
+	}
+	seenNames := make(map[string]struct{}, len(names))
 	for _, name := range names {
+		seenNames[name] = struct{}{}
 		relPath := name
 		if relDir != "" {
 			relPath = relDir + "/" + name
@@ -812,9 +1148,15 @@ func verifyScratchDir(
 			return true, nil
 		}
 		if !info.IsDir() && !info.Mode().IsRegular() {
+			if hooks.afterVerifyEntry != nil {
+				hooks.afterVerifyEntry(relPath)
+			}
 			continue
 		}
 		if uint64(st.Dev) != rootDev {
+			if hooks.afterVerifyEntry != nil {
+				hooks.afterVerifyEntry(relPath)
+			}
 			continue
 		}
 		curUID, curGID := entryOwner(st, hooks)
@@ -853,6 +1195,29 @@ func verifyScratchDir(
 				return false, closeErr
 			}
 		}
+		if hooks.afterVerifyEntry != nil {
+			hooks.afterVerifyEntry(relPath)
+		}
+	}
+
+	var afterSt syscall.Stat_t
+	if err := syscall.Fstat(int(dirFile.Fd()), &afterSt); err != nil {
+		return false, err
+	}
+	if dirSnapshot(&afterSt) != beforeSnap {
+		return true, nil
+	}
+	afterNames, err := readRootDirNames(dirRoot)
+	if err != nil {
+		return false, err
+	}
+	if len(afterNames) != len(seenNames) {
+		return true, nil
+	}
+	for _, name := range afterNames {
+		if _, ok := seenNames[name]; !ok {
+			return true, nil
+		}
 	}
 	return false, nil
 }
@@ -890,12 +1255,13 @@ func readRootDirNames(dirRoot *os.Root) ([]string, error) {
 }
 
 func migrateScratchChildren(
+	treeRoot *os.Root,
 	dirRoot *os.Root,
 	relDir string,
 	rootDev uint64,
 	uid, gid int,
 	rootMode os.FileMode,
-	inTreeLinks map[inodeKey]uint64,
+	inTreeLinks map[inodeKey][]scratchTreeLink,
 	migrated map[string]migratedEntryIdentity,
 	hooks scratchMigrateHooks,
 ) error {
@@ -941,7 +1307,7 @@ func migrateScratchChildren(
 			if relDir != "" {
 				relPath = relDir + "/" + name
 			}
-			id, changed, err := migrateScratchEntry(dirRoot, name, relPath, rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks)
+			id, changed, err := migrateScratchEntry(treeRoot, dirRoot, name, relPath, rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks)
 			if err != nil {
 				return err
 			}
@@ -958,12 +1324,13 @@ func migrateScratchChildren(
 }
 
 func migrateScratchEntry(
+	treeRoot *os.Root,
 	dirRoot *os.Root,
 	name, relPath string,
 	rootDev uint64,
 	uid, gid int,
 	rootMode os.FileMode,
-	inTreeLinks map[inodeKey]uint64,
+	inTreeLinks map[inodeKey][]scratchTreeLink,
 	migrated map[string]migratedEntryIdentity,
 	hooks scratchMigrateHooks,
 ) (migratedEntryIdentity, bool, error) {
@@ -1059,7 +1426,7 @@ func migrateScratchEntry(
 	}
 	isDir := fileType == syscall.S_IFDIR
 	if !isDir {
-		if err := checkHardLinkCount(relPath, &st, inTreeLinks, prevNlink, uint64(postSt.Nlink)); err != nil {
+		if err := verifyInTreeHardLinks(treeRoot, int(f.Fd()), relPath, &st, inTreeLinks, prevNlink, uint64(postSt.Nlink)); err != nil {
 			_ = f.Close()
 			return migratedEntryIdentity{}, false, err
 		}
@@ -1076,7 +1443,7 @@ func migrateScratchEntry(
 			return migratedEntryIdentity{}, false, err
 		}
 		if !isDir {
-			if err := checkHardLinkCount(relPath, &st, inTreeLinks); err != nil {
+			if err := verifyInTreeHardLinks(treeRoot, int(f.Fd()), relPath, &st, inTreeLinks); err != nil {
 				_ = f.Close()
 				return migratedEntryIdentity{}, false, err
 			}
@@ -1126,7 +1493,7 @@ func migrateScratchEntry(
 	if _, err := dirRootIdentity(childRoot, uint64(st.Dev), uint64(st.Ino)); err != nil {
 		return migratedEntryIdentity{}, true, nil
 	}
-	if err := migrateScratchChildren(childRoot, relPath, rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks); err != nil {
+	if err := migrateScratchChildren(treeRoot, childRoot, relPath, rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks); err != nil {
 		return migratedEntryIdentity{}, false, err
 	}
 	dirID, err := dirRootIdentity(childRoot, uint64(st.Dev), uint64(st.Ino))

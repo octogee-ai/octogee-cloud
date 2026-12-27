@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -365,9 +367,20 @@ func TestPrepareScratchVolumesMigratesContentsOnOwnerChange(t *testing.T) {
 		t.Fatalf("CapAdd = %v, want %v", caps, wantCaps)
 	}
 	entry999 := cfg999["Entrypoint"].([]string)
-	want999 := []string{scratchMigrateBinary, "--migrate-scratch", "/scratch-0:999:999:0700"}
+	want999 := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:999:999:0700"}
 	if !reflect.DeepEqual(entry999, want999) {
 		t.Fatalf("Entrypoint = %v, want %v", entry999, want999)
+	}
+	binds999, _ := hc999["Binds"].([]string)
+	foundMigrateBind := false
+	for _, b := range binds999 {
+		if strings.HasSuffix(b, ":"+scratchMigrateContainerPath+":ro") {
+			foundMigrateBind = true
+			break
+		}
+	}
+	if !foundMigrateBind {
+		t.Fatalf("expected read-only migration binary bind mount in Binds = %v", binds999)
 	}
 
 	// Reusing the volume as shared (999:998, 0770) must invalidate cache and repair group bits on nested entries.
@@ -376,7 +389,7 @@ func TestPrepareScratchVolumesMigratesContentsOnOwnerChange(t *testing.T) {
 		t.Fatalf("expected owner change 999:999->999:998 to re-run helper, got %d", len(helperConfigs))
 	}
 	entryShared := helperConfigs[2]["Entrypoint"].([]string)
-	wantShared := []string{scratchMigrateBinary, "--migrate-scratch", "/scratch-0:999:998:0770"}
+	wantShared := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:999:998:0770"}
 	if !reflect.DeepEqual(entryShared, wantShared) {
 		t.Fatalf("Entrypoint = %v, want %v", entryShared, wantShared)
 	}
@@ -1206,7 +1219,7 @@ func TestPrepareScratchVolumesUndeclaredDefaultIsRootOnly(t *testing.T) {
 	}
 	entry := helperConfigs[0]["Entrypoint"].([]string)
 	wantEntry := []string{
-		scratchMigrateBinary,
+		scratchMigrateContainerPath,
 		"--migrate-scratch",
 		"/scratch-0:1000:1000:0755:root",
 		"/scratch-1:999:998:0770",
@@ -1234,7 +1247,7 @@ func TestPrepareScratchVolumesUndeclaredDefaultIsRootOnly(t *testing.T) {
 	if len(helperConfigs) != 2 {
 		t.Fatalf("expected declaring VolumeOwners to re-run helper, got %d runs", len(helperConfigs))
 	}
-	wantExplicit := []string{scratchMigrateBinary, "--migrate-scratch", "/scratch-0:1000:1000:0755"}
+	wantExplicit := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:1000:1000:0755"}
 	if got := helperConfigs[1]["Entrypoint"].([]string); !reflect.DeepEqual(got, wantExplicit) {
 		t.Fatalf("explicit Entrypoint = %v, want %v", got, wantExplicit)
 	}
@@ -1484,9 +1497,10 @@ func TestScratchMigrationPreservesModeSetgid(t *testing.T) {
 
 	for _, bad := range []string{
 		"/scratch-0:999:998:0000",
+		"/scratch-0:999:998:1000",
 		"/scratch-0:999:998:2000",
 		"/scratch-0:999:998:4755",
-		"/scratch-0:999:998:1755",
+		"/scratch-0:999:998:6755",
 		"/scratch-0:999:998:0755:bogus",
 	} {
 		if _, err := parseScratchMigrationSpec(bad); err == nil {
@@ -1542,11 +1556,11 @@ func TestScratchMigrationPreservesModeSetgid(t *testing.T) {
 	if len(helperConfigs) != 2 {
 		t.Fatalf("expected 2 helper runs (0750 -> 2750, then cache hit), got %d", len(helperConfigs))
 	}
-	wantFirst := []string{scratchMigrateBinary, "--migrate-scratch", "/scratch-0:999:998:0750"}
+	wantFirst := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:999:998:0750"}
 	if got := helperConfigs[0]["Entrypoint"].([]string); !reflect.DeepEqual(got, wantFirst) {
 		t.Fatalf("first Entrypoint = %v, want %v", got, wantFirst)
 	}
-	wantSetgid := []string{scratchMigrateBinary, "--migrate-scratch", "/scratch-0:999:998:2750"}
+	wantSetgid := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:999:998:2750"}
 	if got := helperConfigs[1]["Entrypoint"].([]string); !reflect.DeepEqual(got, wantSetgid) {
 		t.Fatalf("setgid Entrypoint = %v, want %v", got, wantSetgid)
 	}
@@ -2035,6 +2049,90 @@ func TestMigrateScratchDirHardLinks(t *testing.T) {
 		assertPathOwner(t, outsideLink, uid, gid)
 	})
 
+	t.Run("rejects two internal hard links when one is moved outside scratch tree before mutation", func(t *testing.T) {
+		scratchDir := t.TempDir()
+		outsideDir := t.TempDir()
+		link1 := filepath.Join(scratchDir, "link1.txt")
+		link2 := filepath.Join(scratchDir, "link2.txt")
+		if err := os.WriteFile(link1, []byte("shared-secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(link1, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(link1, link2); err != nil {
+			t.Fatal(err)
+		}
+		movedOutside := filepath.Join(outsideDir, "moved-outside.txt")
+		sharedKey := pathInodeKey(t, link1)
+
+		moved := false
+		fchownCalled := false
+		fchmodCalled := false
+		err := migrateScratchDirWithHooks(scratchDir, 999, 998, 0o770, scratchMigrateHooks{
+			afterOpen: func(relPath string) {
+				if moved {
+					return
+				}
+				switch relPath {
+				case "link1.txt":
+					moved = true
+					if err := os.Rename(link2, movedOutside); err != nil {
+						t.Errorf("move link2 outside scratch tree: %v", err)
+					}
+				case "link2.txt":
+					moved = true
+					if err := os.Rename(link1, movedOutside); err != nil {
+						t.Errorf("move link1 outside scratch tree: %v", err)
+					}
+				}
+			},
+			ownerOf: func(st *syscall.Stat_t) (int, int) {
+				if (inodeKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}) == sharedKey {
+					return 1000, 1000
+				}
+				return 999, 998
+			},
+			fchown: func(fd, wantUID, wantGID int) error {
+				var st syscall.Stat_t
+				if err := syscall.Fstat(fd, &st); err != nil {
+					return err
+				}
+				if (inodeKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}) == sharedKey {
+					fchownCalled = true
+				}
+				return nil
+			},
+			fchmod: func(fd int, mode uint32) error {
+				var st syscall.Stat_t
+				if err := syscall.Fstat(fd, &st); err != nil {
+					return err
+				}
+				if (inodeKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}) == sharedKey {
+					fchmodCalled = true
+				}
+				return syscall.Fchmod(fd, mode)
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "hard-linked") {
+			t.Fatalf("expected hard-linked error when one internal link moved outside scratch tree, got %v", err)
+		}
+		if !moved {
+			t.Fatal("expected afterOpen hook to move sibling hard link outside scratch tree")
+		}
+		if fchownCalled || fchmodCalled {
+			t.Fatalf("expected no mutation on moved hard-linked inode (fchown=%v fchmod=%v)", fchownCalled, fchmodCalled)
+		}
+		info, err := os.Lstat(movedOutside)
+		if err != nil {
+			t.Fatalf("lstat movedOutside: %v", err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("movedOutside perm mutated to %04o, want 0600", info.Mode().Perm())
+		}
+		assertPathOwner(t, movedOutside, uid, gid)
+	})
+
 	t.Run("accepts two in-tree hard links across subdirectories", func(t *testing.T) {
 		scratchDir := t.TempDir()
 		sub1 := filepath.Join(scratchDir, "sub1")
@@ -2499,10 +2597,10 @@ func TestMigrateScratchDirDetectsRootReplacementDuringTraversal(t *testing.T) {
 }
 
 func TestScratchMigrationRejectsInvalidUIDGIDBounds(t *testing.T) {
-	// Boundary values: 0 and 4294967294 (math.MaxUint32-1) are valid 32-bit Linux IDs.
+	// Boundary values valid on both 32-bit and 64-bit platforms.
 	for _, spec := range []string{
 		"/scratch-0:0:0:0755",
-		fmt.Sprintf("/scratch-0:%d:%d:0755", uint64(math.MaxUint32-1), uint64(math.MaxUint32-1)),
+		fmt.Sprintf("/scratch-0:%d:%d:0755", math.MaxInt32, math.MaxInt32),
 	} {
 		if _, err := parseScratchMigrationSpec(spec); err != nil {
 			t.Fatalf("expected valid spec %q to parse, got %v", spec, err)
@@ -2510,7 +2608,7 @@ func TestScratchMigrationRejectsInvalidUIDGIDBounds(t *testing.T) {
 	}
 
 	// Negative IDs, 4294967295 (0xffffffff = unchanged in chown), and >= 4294967296 (truncates to 0)
-	// must be rejected.
+	// must be rejected on all architectures.
 	invalidSpecs := []string{
 		"/scratch-0:-1:1000:0755",
 		"/scratch-0:1000:-1:0755",
@@ -2545,10 +2643,6 @@ func TestScratchMigrationRejectsInvalidUIDGIDBounds(t *testing.T) {
 	}{
 		{"negative uid", -1, gid},
 		{"negative gid", uid, -1},
-		{"maxuint32 uid (4294967295)", math.MaxUint32, gid},
-		{"maxuint32 gid (4294967295)", uid, math.MaxUint32},
-		{"overflow uid (4294967296)", math.MaxUint32 + 1, gid},
-		{"overflow gid (4294967296)", uid, math.MaxUint32 + 1},
 	} {
 		if err := MigrateScratchDir(dir, tc.uid, tc.gid, 0o770); err == nil {
 			t.Fatalf("expected MigrateScratchDir(%s) to fail", tc.name)
@@ -2567,6 +2661,21 @@ func TestScratchMigrationRejectsInvalidUIDGIDBounds(t *testing.T) {
 			t.Fatalf("file perm modified after rejected %s: %04o", tc.name, info.Mode().Perm())
 		}
 	}
+	for _, rawSpec := range []string{
+		fmt.Sprintf("%s:4294967295:%d:0770", dir, gid),
+		fmt.Sprintf("%s:%d:4294967295:0770", dir, uid),
+		fmt.Sprintf("%s:4294967296:%d:0770", dir, gid),
+		fmt.Sprintf("%s:%d:4294967296:0770", dir, uid),
+	} {
+		if err := RunScratchMigrationCLI([]string{rawSpec}); err == nil {
+			t.Fatalf("expected RunScratchMigrationCLI(%q) to fail", rawSpec)
+		}
+		if info, err := os.Lstat(file); err != nil {
+			t.Fatalf("lstat file after %q: %v", rawSpec, err)
+		} else if info.Mode().Perm() != 0o600 {
+			t.Fatalf("file perm modified after rejected %q: %04o", rawSpec, info.Mode().Perm())
+		}
+	}
 
 	// Verify RunScratchMigrationCLI validates all specs before migrating the first directory.
 	secondDir := t.TempDir()
@@ -2583,7 +2692,7 @@ func TestScratchMigrationRejectsInvalidUIDGIDBounds(t *testing.T) {
 		t.Fatalf("first dir file mutated before invalid second spec rejected: %04o", info.Mode().Perm())
 	}
 
-	// Verify PrepareScratchVolumes rejects out-of-bounds VolumeOwners before touching Docker.
+	// Verify PrepareScratchVolumes rejects negative VolumeOwners before touching Docker.
 	d := newFakeDocker()
 	dockerCalls := 0
 	d.override = func(_ context.Context, _, _ string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
@@ -2591,10 +2700,8 @@ func TestScratchMigrationRejectsInvalidUIDGIDBounds(t *testing.T) {
 		return nil, false, nil
 	}
 	for _, badOwner := range []ScratchOwnerPerm{
-		{UID: math.MaxUint32, GID: 1000, Mode: 0o770},
-		{UID: 1000, GID: math.MaxUint32, Mode: 0o770},
-		{UID: math.MaxUint32 + 1, GID: 1000, Mode: 0o770},
-		{UID: 1000, GID: math.MaxUint32 + 1, Mode: 0o770},
+		{UID: -1, GID: 1000, Mode: 0o770},
+		{UID: 1000, GID: -1, Mode: 0o770},
 	} {
 		err := PrepareScratchVolumes(context.Background(), PrepareScratchInput{
 			Engine:       d,
@@ -2605,10 +2712,455 @@ func TestScratchMigrationRejectsInvalidUIDGIDBounds(t *testing.T) {
 			VolumeOwners: map[string]ScratchOwnerPerm{"builder-cache": badOwner},
 		})
 		if err == nil {
-			t.Fatalf("expected PrepareScratchVolumes(%+v) to reject out-of-bounds id", badOwner)
+			t.Fatalf("expected PrepareScratchVolumes(%+v) to reject negative id", badOwner)
 		}
 	}
 	if dockerCalls != 0 {
-		t.Fatalf("expected 0 Docker API calls on invalid UID/GID bounds, got %d", dockerCalls)
+		t.Fatalf("expected 0 Docker API calls on negative UID/GID, got %d", dockerCalls)
 	}
+}
+
+func TestPrepareScratchVolumesLegacyRootOnlyAndMountedMigrationBinary(t *testing.T) {
+	d := newFakeDocker()
+	var helperConfigs []map[string]any
+	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
+		if method == http.MethodPost && reqPath == "/volumes/create" {
+			m := body.(map[string]any)
+			name := m["Name"].(string)
+			d.mu.Lock()
+			d.volumes[name] = map[string]any{
+				"Name":       name,
+				"Driver":     m["Driver"],
+				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
+				"Labels":     m["Labels"],
+				"Options":    map[string]any{},
+			}
+			d.mu.Unlock()
+			return &DockerResponse{Status: 201, Body: d.volumes[name]}, true, nil
+		}
+		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
+			helperConfigs = append(helperConfigs, body.(map[string]any))
+		}
+		return nil, false, nil
+	}
+
+	// (a) Root-only preparation without VolumeOwners uses the legacy POSIX shell command
+	// so workload/legacy helper images lacking vm-gateway-agent work without bind-mounting it.
+	err := PrepareScratchVolumes(context.Background(), PrepareScratchInput{
+		Engine:    d,
+		Image:     "legacy-gateway:old",
+		VMID:      "4242",
+		StateRoot: "/srv/octogee",
+		Names:     []string{"builder-cache"},
+	})
+	if err != nil {
+		t.Fatalf("legacy root-only PrepareScratchVolumes: %v", err)
+	}
+	if len(helperConfigs) != 1 {
+		t.Fatalf("expected 1 helper config, got %d", len(helperConfigs))
+	}
+	legacyEntry := helperConfigs[0]["Entrypoint"].([]string)
+	if len(legacyEntry) < 5 || legacyEntry[0] != "sh" || legacyEntry[1] != "-ec" || legacyEntry[4] != "/scratch-0" {
+		t.Fatalf("expected legacy sh root-only entrypoint, got %v", legacyEntry)
+	}
+	for _, arg := range legacyEntry {
+		if strings.Contains(arg, "migrate-scratch") || strings.Contains(arg, "octogee-vm-gateway-agent") {
+			t.Fatalf("legacy root-only entrypoint unexpectedly depends on migration binary: %v", legacyEntry)
+		}
+	}
+	legacyBinds := helperConfigs[0]["HostConfig"].(map[string]any)["Binds"].([]string)
+	if len(legacyBinds) != 1 || strings.Contains(legacyBinds[0], scratchMigrateContainerPath) {
+		t.Fatalf("expected only volume bind in legacy root-only mode, got %v", legacyBinds)
+	}
+
+	// Execute the legacy shell script against a real temp dir (substituting current uid:gid)
+	// and verify only the root directory mode changes while nested files stay untouched.
+	rootDir := t.TempDir()
+	if err := os.Chmod(rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nestedFile := filepath.Join(rootDir, "private.txt")
+	if err := os.WriteFile(nestedFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nestedFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	localScript := strings.ReplaceAll(legacyEntry[2], "1000:1000", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()))
+	cmd := exec.Command("sh", "-ec", localScript, legacyEntry[3], rootDir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("legacy root-only shell command failed: %v (%s)", err, string(out))
+	}
+	if info, err := os.Lstat(rootDir); err != nil {
+		t.Fatalf("lstat rootDir: %v", err)
+	} else if info.Mode().Perm() != 0o755 {
+		t.Fatalf("rootDir perm = %04o, want 0755", info.Mode().Perm())
+	}
+	if info, err := os.Lstat(nestedFile); err != nil {
+		t.Fatalf("lstat nestedFile: %v", err)
+	} else if info.Mode().Perm() != 0o600 {
+		t.Fatalf("nestedFile perm mutated by legacy root-only helper = %04o, want 0600", info.Mode().Perm())
+	}
+
+	// (b) Custom VolumeOwners bind-mounts the host migration executable read-only at
+	// /.octogee-migrate-scratch:ro and invokes /.octogee-migrate-scratch --migrate-scratch.
+	hostBin := "/opt/octogee/bin/octogee-vm-gateway-agent"
+	err = PrepareScratchVolumes(context.Background(), PrepareScratchInput{
+		Engine:                  d,
+		Image:                   "legacy-gateway:old",
+		VMID:                    "4242",
+		StateRoot:               "/srv/octogee",
+		Names:                   []string{"builder-cache"},
+		VolumeOwners:            map[string]ScratchOwnerPerm{"builder-cache": {UID: 999, GID: 998, Mode: 0o770}},
+		MigrationBinaryHostPath: hostBin,
+	})
+	if err != nil {
+		t.Fatalf("custom VolumeOwners PrepareScratchVolumes: %v", err)
+	}
+	if len(helperConfigs) != 2 {
+		t.Fatalf("expected 2 helper configs, got %d", len(helperConfigs))
+	}
+	migEntry := helperConfigs[1]["Entrypoint"].([]string)
+	wantMigEntry := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:999:998:0770"}
+	if !reflect.DeepEqual(migEntry, wantMigEntry) {
+		t.Fatalf("migration Entrypoint = %v, want %v", migEntry, wantMigEntry)
+	}
+	migBinds := helperConfigs[1]["HostConfig"].(map[string]any)["Binds"].([]string)
+	wantBinBind := hostBin + ":" + scratchMigrateContainerPath + ":ro"
+	foundBinBind := false
+	for _, b := range migBinds {
+		if b == wantBinBind {
+			foundBinBind = true
+			break
+		}
+	}
+	if !foundBinBind {
+		t.Fatalf("expected bind %q in Binds = %v", wantBinBind, migBinds)
+	}
+
+	// Reject invalid MigrationBinaryHostPath values before contacting Docker.
+	for _, badPath := range []string{"relative/agent", "/opt/bin:evil/agent"} {
+		err := PrepareScratchVolumes(context.Background(), PrepareScratchInput{
+			Engine:                  d,
+			Image:                   "legacy-gateway:old",
+			VMID:                    "4242",
+			StateRoot:               "/srv/octogee",
+			Names:                   []string{"builder-cache"},
+			MigrationBinaryHostPath: badPath,
+		})
+		if err == nil {
+			t.Fatalf("expected invalid MigrationBinaryHostPath %q to fail", badPath)
+		}
+	}
+}
+
+func TestPrepareScratchVolumesLockRespectsContextAndPerVMIsolation(t *testing.T) {
+	d := newFakeDocker()
+	inWaitA := make(chan struct{})
+	releaseWaitA := make(chan struct{})
+	var closeInWaitA sync.Once
+	var closeReleaseWaitA sync.Once
+	releaseA := func() {
+		closeReleaseWaitA.Do(func() { close(releaseWaitA) })
+	}
+	t.Cleanup(releaseA)
+
+	sumA := fmt.Sprintf("octogee-scratch-permissions-%s", func() string {
+		n, _ := ScratchVolumeName("vm-a", "builder-cache")
+		// prefix is octogee-scratch-<16hex>-builder-cache
+		parts := strings.Split(n, "-")
+		return parts[2]
+	}())
+
+	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
+		if method == http.MethodPost && reqPath == "/volumes/create" {
+			m := body.(map[string]any)
+			name := m["Name"].(string)
+			d.mu.Lock()
+			d.volumes[name] = map[string]any{
+				"Name":       name,
+				"Driver":     m["Driver"],
+				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
+				"Labels":     m["Labels"],
+				"Options":    map[string]any{},
+			}
+			d.mu.Unlock()
+			return &DockerResponse{Status: 201, Body: d.volumes[name]}, true, nil
+		}
+		if method == http.MethodPost && strings.Contains(reqPath, sumA) && strings.HasSuffix(reqPath, "/wait") {
+			closeInWaitA.Do(func() { close(inWaitA) })
+			<-releaseWaitA
+			return &DockerResponse{Status: 200, Body: map[string]any{"StatusCode": 0}}, true, nil
+		}
+		return nil, false, nil
+	}
+
+	var lockAttempts atomic.Int32
+	waiterAtLock := make(chan struct{})
+	var closeWaiterAtLock sync.Once
+	cache := &ScratchPermissionCache{
+		onBeforeLock: func() {
+			if lockAttempts.Add(1) == 2 {
+				closeWaiterAtLock.Do(func() { close(waiterAtLock) })
+			}
+		},
+	}
+
+	errChA := make(chan error, 1)
+	go func() {
+		errChA <- PrepareScratchVolumes(context.Background(), PrepareScratchInput{
+			Engine:       d,
+			Image:        "sha256:agent",
+			VMID:         "vm-a",
+			StateRoot:    "/srv/octogee",
+			Names:        []string{"builder-cache"},
+			VolumeOwners: map[string]ScratchOwnerPerm{"builder-cache": {UID: 1000, GID: 1000, Mode: 0o700}},
+			ReadyCache:   cache,
+		})
+	}()
+
+	select {
+	case <-inWaitA:
+	case err := <-errChA:
+		t.Fatalf("vm-a exited before helper wait: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for vm-a to enter helper wait")
+	}
+
+	// (a) A waiter for the SAME VM must abort promptly when its context is canceled while vm-a holds the lock.
+	cancelCtx, cancelWaiter := context.WithCancel(context.Background())
+	defer cancelWaiter()
+	errChWaiter := make(chan error, 1)
+	go func() {
+		errChWaiter <- PrepareScratchVolumes(cancelCtx, PrepareScratchInput{
+			Engine:       d,
+			Image:        "sha256:agent",
+			VMID:         "vm-a",
+			StateRoot:    "/srv/octogee",
+			Names:        []string{"builder-cache"},
+			VolumeOwners: map[string]ScratchOwnerPerm{"builder-cache": {UID: 999, GID: 998, Mode: 0o770}},
+			ReadyCache:   cache,
+		})
+	}()
+
+	select {
+	case <-waiterAtLock:
+	case err := <-errChWaiter:
+		t.Fatalf("same-VM waiter exited before reaching lock: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for same-VM waiter to reach lock")
+	}
+
+	cancelWaiter()
+	select {
+	case err := <-errChWaiter:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from canceled waiter, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled waiter remained blocked while vm-a held the lock")
+	}
+
+	// (b) A migration for a DIFFERENT VM (vm-b) must NOT be blocked by vm-a holding its lock.
+	errChOtherVM := make(chan error, 1)
+	go func() {
+		errChOtherVM <- PrepareScratchVolumes(context.Background(), PrepareScratchInput{
+			Engine:       d,
+			Image:        "sha256:agent",
+			VMID:         "vm-b",
+			StateRoot:    "/srv/octogee",
+			Names:        []string{"builder-cache"},
+			VolumeOwners: map[string]ScratchOwnerPerm{"builder-cache": {UID: 999, GID: 998, Mode: 0o770}},
+			ReadyCache:   cache,
+		})
+	}()
+	select {
+	case err := <-errChOtherVM:
+		if err != nil {
+			t.Fatalf("different-VM migration vm-b failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("different-VM migration vm-b was blocked by vm-a")
+	}
+
+	releaseA()
+	select {
+	case err := <-errChA:
+		if err != nil {
+			t.Fatalf("vm-a failed after release: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for vm-a to finish")
+	}
+}
+
+func TestScratchMigrationPreservesModeSticky(t *testing.T) {
+	parsed, err := parseScratchMigrationSpec("/scratch-0:1000:1000:1777")
+	if err != nil {
+		t.Fatalf("parseScratchMigrationSpec(1777): %v", err)
+	}
+	wantParsed := scratchMigrationSpec{
+		target:    "/scratch-0",
+		uid:       1000,
+		gid:       1000,
+		mode:      os.ModeSticky | 0o777,
+		recursive: true,
+	}
+	if parsed != wantParsed {
+		t.Fatalf("parsed = %+v, want %+v", parsed, wantParsed)
+	}
+	if got := scratchPosixMode(os.ModeSticky | 0o777); got != 0o1777 {
+		t.Fatalf("scratchPosixMode(ModeSticky|0777) = %04o, want 1777", got)
+	}
+	if got := sharedDirRootMode(os.ModeSticky | 0o777); got != 0o3777 {
+		t.Fatalf("sharedDirRootMode(ModeSticky|0777) = %04o, want 3777", got)
+	}
+	if got := sharedDirRootMode(os.ModeSticky | 0o755); got != 0o1755 {
+		t.Fatalf("sharedDirRootMode(ModeSticky|0755) = %04o, want 1755", got)
+	}
+
+	d := newFakeDocker()
+	var helperConfigs []map[string]any
+	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
+		if method == http.MethodPost && reqPath == "/volumes/create" {
+			m := body.(map[string]any)
+			name := m["Name"].(string)
+			d.mu.Lock()
+			d.volumes[name] = map[string]any{
+				"Name":       name,
+				"Driver":     m["Driver"],
+				"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
+				"Labels":     m["Labels"],
+				"Options":    map[string]any{},
+			}
+			d.mu.Unlock()
+			return &DockerResponse{Status: 201, Body: d.volumes[name]}, true, nil
+		}
+		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
+			helperConfigs = append(helperConfigs, body.(map[string]any))
+		}
+		return nil, false, nil
+	}
+
+	cache := &ScratchPermissionCache{}
+	run := func(mode os.FileMode) {
+		t.Helper()
+		err := PrepareScratchVolumes(context.Background(), PrepareScratchInput{
+			Engine:    d,
+			Image:     "sha256:agent",
+			VMID:      "4242",
+			StateRoot: "/srv/octogee",
+			Names:     []string{"shared-tmp"},
+			VolumeOwners: map[string]ScratchOwnerPerm{
+				"shared-tmp": {UID: 1000, GID: 1000, Mode: mode},
+			},
+			ReadyCache: cache,
+		})
+		if err != nil {
+			t.Fatalf("PrepareScratchVolumes(%v): %v", mode, err)
+		}
+	}
+
+	run(0o777)
+	run(os.ModeSticky | 0o777)
+	run(os.ModeSticky | 0o777) // cache hit
+	if len(helperConfigs) != 2 {
+		t.Fatalf("expected 2 helper runs (0777 -> 1777, then cache hit), got %d", len(helperConfigs))
+	}
+	wantSticky := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:1000:1000:1777"}
+	if got := helperConfigs[1]["Entrypoint"].([]string); !reflect.DeepEqual(got, wantSticky) {
+		t.Fatalf("sticky Entrypoint = %v, want %v", got, wantSticky)
+	}
+
+	// Execute the 1777 CLI spec on a real directory and verify sticky bit + 0777 are applied.
+	dir := t.TempDir()
+	uid, gid := os.Getuid(), os.Getgid()
+	localSpec := strings.ReplaceAll(wantSticky[2], "/scratch-0", dir)
+	localSpec = strings.ReplaceAll(localSpec, "1000:1000", fmt.Sprintf("%d:%d", uid, gid))
+	if err := RunScratchMigrationCLI([]string{localSpec}); err != nil {
+		t.Fatalf("RunScratchMigrationCLI(1777): %v", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat dir: %v", err)
+	}
+	if info.Mode().Perm() != 0o777 {
+		t.Fatalf("dir perm = %04o, want 0777", info.Mode().Perm())
+	}
+	if info.Mode()&os.ModeSticky == 0 {
+		t.Fatalf("dir mode = %v, want sticky bit (01777)", info.Mode())
+	}
+
+	// Verify sticky verification fails when fchmod strips S_ISVTX.
+	err = migrateScratchDirWithHooks(dir, uid, gid, os.ModeSticky|0o777, scratchMigrateHooks{
+		fchmod: func(fd int, mode uint32) error {
+			return syscall.Fchmod(fd, mode&^syscall.S_ISVTX)
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "sticky") {
+		t.Fatalf("expected sticky preservation error, got %v", err)
+	}
+}
+
+func TestMigrateScratchDirDetectsFileCreatedDuringVerification(t *testing.T) {
+	uid, gid := os.Getuid(), os.Getgid()
+
+	t.Run("catches and migrates file created mid-verification walk", func(t *testing.T) {
+		dir := t.TempDir()
+		seed := filepath.Join(dir, "seed.txt")
+		if err := os.WriteFile(seed, []byte("seed"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		late := filepath.Join(dir, "created-during-verify.txt")
+		created := false
+		err := migrateScratchDirWithHooks(dir, uid, gid, 0o770, scratchMigrateHooks{
+			afterVerifyEntry: func(relPath string) {
+				if relPath == "seed.txt" && !created {
+					created = true
+					if err := os.WriteFile(late, []byte("late"), 0o600); err != nil {
+						t.Errorf("write late file during verification: %v", err)
+					}
+					_ = os.Chmod(late, 0o600)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("migrateScratchDirWithHooks: %v", err)
+		}
+		if !created {
+			t.Fatal("expected afterVerifyEntry hook to create late file during verification")
+		}
+		info, err := os.Lstat(late)
+		if err != nil {
+			t.Fatalf("lstat late file: %v", err)
+		}
+		if info.Mode().Perm() != 0o660 {
+			t.Fatalf("late file created during verification perm = %04o, want 0660", info.Mode().Perm())
+		}
+	})
+
+	t.Run("fails closed when files are continuously created during verification", func(t *testing.T) {
+		dir := t.TempDir()
+		seed := filepath.Join(dir, "seed.txt")
+		if err := os.WriteFile(seed, []byte("seed"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		seq := 0
+		err := migrateScratchDirWithHooks(dir, uid, gid, 0o770, scratchMigrateHooks{
+			afterVerifyEntry: func(relPath string) {
+				if relPath == "seed.txt" {
+					seq++
+					p := filepath.Join(dir, fmt.Sprintf("verify-stream-%d.txt", seq))
+					_ = os.WriteFile(p, []byte("stream"), 0o600)
+					_ = os.Chmod(p, 0o600)
+				}
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "changed concurrently during migration") {
+			t.Fatalf("expected concurrent migration failure when verification keeps observing new files, got %v", err)
+		}
+		if seq != maxScratchMigrationPasses {
+			t.Fatalf("expected %d verification passes before failing closed, got %d", maxScratchMigrationPasses, seq)
+		}
+	})
 }
