@@ -36,6 +36,7 @@ type KubeRESTClient interface {
 	Create(ctx context.Context, path string, body any, out any) error
 	PatchJSONMerge(ctx context.Context, path string, patch any, out any) error
 	Delete(ctx context.Context, path string, query map[string]string) (bool, error)
+	DeleteWithOptions(ctx context.Context, path string, query map[string]string, body any) (bool, error)
 }
 
 // GatewayPodInfo describes an observed gateway Pod in Kubernetes.
@@ -262,7 +263,7 @@ func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespac
 				status.ReadyPod = readyPod
 			}
 		}
-		if status.ActivePods == 1 && activePod != nil {
+		if !status.AmbiguousRollout && status.ActivePods == 1 && activePod != nil {
 			if readyPod == nil || readyPod.Name != activePod.Name || readyPod.UID != activePod.UID {
 				owned, ownErr := verifyPodOwnedByDeployment(ctx, client, ns, gatewayID, activePodObj, status)
 				if ownErr != nil {
@@ -273,7 +274,7 @@ func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespac
 				} else {
 					status.ActivePod = activePod
 				}
-			} else if !status.AmbiguousRollout {
+			} else {
 				status.ActivePod = activePod
 			}
 		}
