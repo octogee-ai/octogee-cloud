@@ -9,6 +9,7 @@ host-bind-mounted /run/octogee directory.
 """
 import base64
 import fcntl
+import http.client
 import json
 import math
 import os
@@ -224,7 +225,7 @@ def verify_stepup_token(token, identity, now_fn=time.time, allow_insecure_http=F
             if resp.status != 200:
                 return False
             body = json.loads(resp.read(65536).decode("utf-8"))
-    except (urllib.error.URLError, urllib.error.HTTPError, ValueError, OSError):
+    except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException, ValueError, OSError):
         return False
 
     if not isinstance(body, dict) or body.get("authorized") is not True:
@@ -295,6 +296,10 @@ def _is_older_token(incoming_ts, existing_ts):
             return existing_auth > incoming_auth
         if existing_iat is not None and incoming_iat is not None:
             return existing_iat > incoming_iat
+        return False
+    if existing_auth is not None and incoming_auth is None:
+        return True
+    if incoming_auth is not None and existing_auth is None:
         return False
     if incoming_iat is not None and existing_iat is not None:
         return existing_iat > incoming_iat
@@ -387,20 +392,26 @@ def stage_stepup_token(
             written += os.write(fd, payload[written:])
         os.close(fd)
         fd = -1
+        expected_owner_uid = load_expected_owner_uid(
+            builder_uid_file=builder_uid_file,
+            identity_file=identity_file,
+        )
+        if not expected_owner_uid or incoming_sub != expected_owner_uid:
+            return 1
         os.replace(tmp_path, path)
         created_tmp = False
         return 0
     except OSError:
-        if locked and created_tmp:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
         return 1
     finally:
         if fd >= 0:
             try:
                 os.close(fd)
+            except OSError:
+                pass
+        if locked and created_tmp:
+            try:
+                os.unlink(tmp_path)
             except OSError:
                 pass
         if lock_fd >= 0:
@@ -491,15 +502,18 @@ def handle_verify_connection(
         if peer_uid is None or peer_uid not in effective_uids:
             allowed = False
         else:
-            allowed = evaluate_stepup(
-                mode_file=mode_file,
-                identity_file=identity_file,
-                token_file=token_file,
-                allow_stdin=False,
-                now_fn=now_fn,
-                allow_insecure_http=allow_insecure_http,
-                urlopen_fn=urlopen_fn,
-            )
+            try:
+                allowed = evaluate_stepup(
+                    mode_file=mode_file,
+                    identity_file=identity_file,
+                    token_file=token_file,
+                    allow_stdin=False,
+                    now_fn=now_fn,
+                    allow_insecure_http=allow_insecure_http,
+                    urlopen_fn=urlopen_fn,
+                )
+            except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException, ValueError, OSError):
+                allowed = False
         conn.sendall(b"ALLOW\n" if allowed else b"DENY\n")
     except OSError:
         pass

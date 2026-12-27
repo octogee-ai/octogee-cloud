@@ -1280,12 +1280,17 @@ class TestPamStepUp(unittest.TestCase):
             )
 
             auth_age = [30]
+            handled_requests = []
             sock_path = os.path.join(short_tmp, 'stepup.sock')
             srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv_sock.bind(sock_path)
             os.chmod(sock_path, 0o600)
             srv_sock.listen(4)
             srv_sock.settimeout(2.0)
+
+            def record_peer(_c):
+                handled_requests.append(polkitd_uid)
+                return polkitd_uid
 
             server_thread = threading.Thread(
                 target=self.mod.serve_verify_socket,
@@ -1297,7 +1302,7 @@ class TestPamStepUp(unittest.TestCase):
                     'now_fn': lambda: now,
                     'urlopen_fn': self._fake_urlopen(owner_tok, lambda: now - auth_age[0]),
                     'allowed_uids': {0, self.mod.OCTO_UID, polkitd_uid},
-                    'peer_uid_fn': lambda _c: polkitd_uid,
+                    'peer_uid_fn': record_peer,
                     'max_requests': 2,
                 },
                 daemon=True,
@@ -1318,6 +1323,7 @@ class TestPamStepUp(unittest.TestCase):
             finally:
                 srv_sock.close()
                 server_thread.join(timeout=3)
+            self.assertEqual(len(handled_requests), 2)
 
     def test_sudoers_disables_timestamp_cache_and_revokes_immediately(self):
         import http.server
@@ -1327,10 +1333,15 @@ class TestPamStepUp(unittest.TestCase):
         import subprocess
         import sys
 
+        def has_positive_directive(text, directive):
+            return bool(re.search(rf'(?m)^Defaults:octo\b.*(?<![!\w]){re.escape(directive)}\b', text))
+
         sudoers_file = Path(__file__).parent / 'rootfs/etc/sudoers.d/octo-desktop'
         content = sudoers_file.read_text(encoding='utf-8')
-        self.assertRegex(content, r'(?m)^Defaults:octo\b.*\bnoninteractive_auth\b')
-        self.assertRegex(content, r'(?m)^Defaults:octo\b.*\btimestamp_timeout=0\b')
+        self.assertTrue(has_positive_directive(content, 'noninteractive_auth'))
+        self.assertTrue(has_positive_directive(content, 'timestamp_timeout=0'))
+        self.assertFalse(has_positive_directive('Defaults:octo !noninteractive_auth\n', 'noninteractive_auth'))
+        self.assertFalse(has_positive_directive('Defaults:octo !rootpw, !noninteractive_auth, timestamp_timeout=0\n', 'noninteractive_auth'))
 
         def parse_sudo_version(binary):
             ver_out = subprocess.run([binary, '-V'], capture_output=True, text=True, timeout=10)
@@ -1364,8 +1375,8 @@ class TestPamStepUp(unittest.TestCase):
             if sudo_ver is not None and sudo_ver >= (1, 9, 10) and has_octo and installed.exists() and installed.read_text(encoding='utf-8') == content:
                 policy = subprocess.run(['sudo', '-n', '-l', '-U', 'octo'], capture_output=True, text=True, timeout=10)
                 self.assertEqual(policy.returncode, 0, policy.stderr)
-                self.assertIn('noninteractive_auth', policy.stdout)
-                self.assertIn('timestamp_timeout=0', policy.stdout)
+                self.assertRegex(policy.stdout, r'(?<![!\w])noninteractive_auth\b')
+                self.assertRegex(policy.stdout, r'(?<![!\w])timestamp_timeout=0\b')
 
         now = [1_700_000_500]
         auth_time = now[0] - 10
@@ -1434,8 +1445,9 @@ class TestPamStepUp(unittest.TestCase):
             os.chmod(uid_file, 0o600)
             chowned = []
 
-            def spy_fchown(_fd, uid, gid):
-                chowned.append((uid, gid))
+            def spy_fchown(fd, uid, gid):
+                st = real_fstat(fd)
+                chowned.append((st.st_dev, st.st_ino, uid, gid))
 
             real_open = os.open
             real_fstat = os.fstat
@@ -1465,10 +1477,18 @@ class TestPamStepUp(unittest.TestCase):
                 self.assertTrue(token_file.exists())
                 self.assertFalse(Path(self.mod.DEFAULT_STEPUP_TOKEN_FILE).exists())
                 self.assertEqual(stat.S_IMODE(os.lstat(token_file).st_mode), 0o600)
-                self.assertEqual(chowned, [(self.mod.OCTO_UID, self.mod.OCTO_UID), (self.mod.OCTO_UID, self.mod.OCTO_UID)])
+                lock_st = os.lstat(f'{token_file}.lock')
+                tok_st = os.lstat(token_file)
+                self.assertEqual(
+                    chowned,
+                    [
+                        (lock_st.st_dev, lock_st.st_ino, self.mod.OCTO_UID, self.mod.OCTO_UID),
+                        (tok_st.st_dev, tok_st.st_ino, self.mod.OCTO_UID, self.mod.OCTO_UID),
+                    ],
+                )
 
                 # Reader as root accepts the OCTO_UID-owned staged file and rejects a root-owned file.
-                with patch.object(os, 'fstat', return_value=self._fake_stat(token_file, mode=0o600, uid=chowned[0][0])):
+                with patch.object(os, 'fstat', return_value=self._fake_stat(token_file, mode=0o600, uid=chowned[1][2])):
                     self.assertEqual(
                         self.mod.read_stepup_token(stdin_stream=io.StringIO(''), token_file=str(token_file)),
                         staged_jwt,
@@ -1800,6 +1820,34 @@ class TestPamStepUp(unittest.TestCase):
             self.assertEqual(stale_rc['rc'], 1)
             self.assertEqual(token_file.read_text(encoding='utf-8').strip(), owner_b_earlier_jwt)
 
+            # Ownership transfer AFTER the staging file is written (before os.replace) MUST reject,
+            # preserve the existing token file, and clean up the staging file.
+            uid_file.write_text('uid-owner-a\n', encoding='utf-8')
+            os.chmod(uid_file, 0o600)
+            staging_path = fx.root / 'octogee-stepup-token.staging'
+            real_write = os.write
+            mutated = []
+
+            def mutate_after_stage_write(fd, data):
+                n = real_write(fd, data)
+                if staging_path.exists() and not mutated:
+                    mutated.append(True)
+                    uid_file.write_text('uid-owner-b\n', encoding='utf-8')
+                return n
+
+            with patch.object(os, 'write', side_effect=mutate_after_stage_write):
+                rc_post_write = self.mod.main(
+                    argv=['--stage-token'],
+                    token_file=str(token_file),
+                    builder_uid_file=str(uid_file),
+                    identity_file=str(ident_file),
+                    stdin_stream=io.StringIO(owner_a_delayed_newer + '\n'),
+                )
+            self.assertEqual(mutated, [True])
+            self.assertEqual(rc_post_write, 1)
+            self.assertEqual(token_file.read_text(encoding='utf-8').strip(), owner_b_earlier_jwt)
+            self.assertFalse(staging_path.exists())
+
             # Symlink builder-uid is ignored safely without crashing or matching target content.
             symlink_uid = fx.root / 'symlink-builder-uid'
             target_uid = fx.root / 'target-uid'
@@ -1828,19 +1876,38 @@ class TestPamStepUp(unittest.TestCase):
                 done['passwordless'] = self.mod.is_passwordless_enabled(mode_file=str(fifo_mode))
                 done['expected_uid'] = self.mod.load_expected_owner_uid(builder_uid_file=str(fifo_uid))
                 # Replacing the lock file itself with a FIFO must also fail fast without blocking.
+                uid_file = fx.root / 'builder-uid'
+                uid_file.write_text('uid-owner\n', encoding='utf-8')
+                os.chmod(uid_file, 0o600)
                 fifo_lock_base = fx.root / 'fifo-lock-target'
                 os.mkfifo(str(fifo_lock_base) + '.lock', 0o600)
                 jwt = self._make_jwt(auth_time=1_700_000_400, iat=1_700_000_400)
                 done['stage_fifo_lock'] = self.mod.stage_stepup_token(
                     stdin_stream=io.StringIO(jwt + '\n'),
                     token_file=str(fifo_lock_base),
+                    builder_uid_file=str(uid_file),
                 )
+                # Positive control: identical inputs succeed when the lock path is a regular file.
+                regular_lock_base = fx.root / 'regular-lock-target'
+                done['stage_regular_lock'] = self.mod.stage_stepup_token(
+                    stdin_stream=io.StringIO(jwt + '\n'),
+                    token_file=str(regular_lock_base),
+                    builder_uid_file=str(uid_file),
+                )
+                done['regular_written'] = regular_lock_base.read_text(encoding='utf-8').strip() == jwt
 
             worker = threading.Thread(target=run_checks, daemon=True)
             worker.start()
             worker.join(timeout=2)
             self.assertFalse(worker.is_alive(), 'FIFO must fail immediately with O_NONBLOCK instead of hanging')
-            self.assertEqual(done, {'token': '', 'passwordless': False, 'expected_uid': '', 'stage_fifo_lock': 1})
+            self.assertEqual(done, {
+                'token': '',
+                'passwordless': False,
+                'expected_uid': '',
+                'stage_fifo_lock': 1,
+                'stage_regular_lock': 0,
+                'regular_written': True,
+            })
 
     def test_stage_stepup_token_compares_auth_time_and_iat_distinctly(self):
         with _stack() as stack:
@@ -1865,7 +1932,7 @@ class TestPamStepUp(unittest.TestCase):
             )
             self.assertEqual(token_file.read_text(encoding='utf-8').strip(), refresh_earlier_auth_newer_iat)
 
-            # Existing has only iat=120; incoming has auth_time=80, iat=90 -> MUST preserve existing.
+            # Existing has only iat=120; incoming has auth_time=80, iat=90 -> MUST upgrade to auth_time-bearing token.
             existing_iat_120 = self._make_jwt(auth_time=None, iat=1_700_000_120)
             token_file.write_text(existing_iat_120 + '\n', encoding='utf-8')
             os.chmod(token_file, 0o600)
@@ -1873,7 +1940,25 @@ class TestPamStepUp(unittest.TestCase):
                 self.mod.stage_stepup_token(stdin_stream=io.StringIO(stale_earlier_auth_older_iat + '\n'), token_file=str(token_file), builder_uid_file=str(uid_file)),
                 0,
             )
-            self.assertEqual(token_file.read_text(encoding='utf-8').strip(), existing_iat_120)
+            self.assertEqual(token_file.read_text(encoding='utf-8').strip(), stale_earlier_auth_older_iat)
+
+            # Reverse order: existing has auth_time=80, iat=90; incoming lacks auth_time with newer iat=200 -> MUST keep auth_time token.
+            newer_iat_only = self._make_jwt(auth_time=None, iat=1_700_000_200)
+            self.assertEqual(
+                self.mod.stage_stepup_token(stdin_stream=io.StringIO(newer_iat_only + '\n'), token_file=str(token_file), builder_uid_file=str(uid_file)),
+                0,
+            )
+            self.assertEqual(token_file.read_text(encoding='utf-8').strip(), stale_earlier_auth_older_iat)
+
+            # When BOTH lack auth_time, newer iat wins.
+            older_iat_only = self._make_jwt(auth_time=None, iat=1_700_000_100)
+            token_file.write_text(older_iat_only + '\n', encoding='utf-8')
+            os.chmod(token_file, 0o600)
+            self.assertEqual(
+                self.mod.stage_stepup_token(stdin_stream=io.StringIO(newer_iat_only + '\n'), token_file=str(token_file), builder_uid_file=str(uid_file)),
+                0,
+            )
+            self.assertEqual(token_file.read_text(encoding='utf-8').strip(), newer_iat_only)
 
             # When BOTH have auth_time, auth_time wins over iat (with iat as tie-breaker).
             auth_100_iat_100 = self._make_jwt(auth_time=1_700_000_100, iat=1_700_000_100)
@@ -2554,6 +2639,69 @@ class TestPamStepUp(unittest.TestCase):
                     method(req, io.BytesIO(b''), code, 'Redirect', {'Location': 'https://evil.example/'})
                 self.assertEqual(ctx.exception.code, code)
 
+    def test_verify_daemon_survives_incomplete_read_and_serves_next_request(self):
+        import http.client
+        import socket
+
+        now = 1_700_000_500
+        owner_tok = self._make_jwt(auth_time=now - 30, iat=now - 30)
+        polkitd_uid = 997
+        with _stack() as stack:
+            fx = Fixture(stack)
+            mode_file = fx.root / 'allow-passwordless-sudo'
+            mode_file.write_text('false\n', encoding='utf-8')
+            os.chmod(mode_file, 0o600)
+            ident_file = fx.root / 'builder-identity.json'
+            ident_file.write_text(json.dumps({
+                'octogeeApiUrl': 'https://api.octogee.ai',
+                'gatewayId': 'gw-1',
+                'ownerUid': 'uid-owner',
+            }), encoding='utf-8')
+            os.chmod(ident_file, 0o600)
+            token_file = fx.root / 'octogee-stepup-token'
+            self.assertEqual(
+                self.mod.stage_stepup_token(
+                    stdin_stream=io.StringIO(owner_tok + '\n'),
+                    token_file=str(token_file),
+                    identity_file=str(ident_file),
+                ),
+                0,
+            )
+
+            # First call raises IncompleteRead (truncated chunked response); second call succeeds.
+            calls = [0]
+            ok_urlopen = self._fake_urlopen(owner_tok, lambda: now - 30)
+
+            def flaky_urlopen(req, timeout=5):
+                calls[0] += 1
+                if calls[0] == 1:
+                    raise http.client.IncompleteRead(b'{"authorized": tr', 42)
+                return ok_urlopen(req, timeout=timeout)
+
+            srv1, cli1 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv2, cli2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            pairs = [(srv1, ''), (srv2, '')]
+
+            class PairAcceptor:
+                def accept(self):
+                    return pairs.pop(0)
+
+            srv_rc = self.mod.serve_verify_socket(
+                sock=PairAcceptor(),
+                mode_file=str(mode_file),
+                identity_file=str(ident_file),
+                token_file=str(token_file),
+                now_fn=lambda: now,
+                urlopen_fn=flaky_urlopen,
+                allowed_uids={0, self.mod.OCTO_UID, polkitd_uid},
+                peer_uid_fn=lambda _c: polkitd_uid,
+                max_requests=2,
+            )
+            self.assertEqual(srv_rc, 0)
+            self.assertEqual(calls[0], 2)
+            self.assertEqual(self.mod.polkit_check(connect_fn=lambda _p: cli1), 1)
+            self.assertEqual(self.mod.polkit_check(connect_fn=lambda _p: cli2), 0)
+
     def test_verify_stepup_token_does_not_forward_authorization_on_302_redirect(self):
         import http.server
         import threading
@@ -2568,6 +2716,8 @@ class TestPamStepUp(unittest.TestCase):
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(json.dumps({'authorized': True, 'uid': 'uid-owner', 'authTime': now - 10}).encode())
+
+            do_GET = do_POST
 
             def log_message(self, *_args):
                 pass
