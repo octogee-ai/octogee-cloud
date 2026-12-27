@@ -31,6 +31,7 @@ name=$(basename "$0")
 echo "$name $*" >> "$HOME/trace"
 case "$name $*" in
  "gcloud secrets versions access "*)
+  [[ "$#" == 6 && "$6" == --project=demo-fixture ]] || exit 11
   case "$*" in
    *admin-dsn*) key=admin ;;
    *client-dsn*) key=client ;;
@@ -133,7 +134,7 @@ func TestPrivateMaterialization(t *testing.T) {
 func TestNamespacePreflight(t *testing.T) {
 	for _, name := range []string{"shared-test", "shared-test-west"} {
 		code, calls, out := run(t, name, "")
-		if code != 1 || calls != "" || !strings.Contains(out, "IS A SHARED TEST ENV") {
+		if code != 1 || calls != "" || !strings.Contains(out, "NAMESPACE '"+name+"' IS A SHARED TEST ENV") {
 			t.Fatalf("shared namespace %s: %s %s", name, calls, out)
 		}
 	}
