@@ -415,29 +415,55 @@ func TestShutdownDrainsAcceptedWorkAndFencesNewJobs(t *testing.T) {
 	ctx, end := context.WithTimeout(t.Context(), 10*time.Second)
 	defer end()
 	completed := make(chan error, 1)
+	cleaning, release := make(chan struct{}), make(chan struct{})
+	returned := make(chan error, 1)
 	var worker *live.Runtime
-	err := live.Run(ctx, c, h, func(ctx context.Context, r *live.Runtime) error {
-		worker = r
-		active := make(chan struct{})
-		go func() {
-			completed <- r.Do(context.Background(), q, func(job context.Context) error { close(active); <-job.Done(); return job.Err() })
-		}()
-		select {
-		case <-active:
-		case <-ctx.Done():
-			return ctx.Err()
-		case e := <-completed:
-			return e
-		}
-		other := q
-		other.PlacementID = "second"
-		other.WorkspaceID = "second-space"
-		if err := r.Do(ctx, other, func(context.Context) error { return nil }); !errors.Is(err, pool.ErrCapacity) {
-			return errors.New("worker slot not enforced")
-		}
-		return nil
-	})
-	if err != nil {
+	go func() {
+		returned <- live.Run(ctx, c, h, func(ctx context.Context, r *live.Runtime) error {
+			worker = r
+			active := make(chan struct{})
+			go func() {
+				completed <- r.Do(context.Background(), q, func(job context.Context) error {
+					close(active)
+					<-job.Done()
+					close(cleaning)
+					<-release
+					return job.Err()
+				})
+			}()
+			select {
+			case <-active:
+			case <-ctx.Done():
+				return ctx.Err()
+			case e := <-completed:
+				return e
+			}
+			other := q
+			other.PlacementID = "second"
+			other.WorkspaceID = "second-space"
+			if err := r.Do(ctx, other, func(context.Context) error { return nil }); !errors.Is(err, pool.ErrCapacity) {
+				return errors.New("worker slot not enforced")
+			}
+			return nil
+		})
+	}()
+	select {
+	case <-cleaning:
+	case err := <-returned:
+		close(release)
+		t.Fatal("Run returned before cleanup", err)
+	case <-ctx.Done():
+		close(release)
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case err := <-returned:
+		close(release)
+		t.Fatal("Run returned during cleanup", err)
+	case <-time.After(100 * time.Millisecond):
+		close(release)
+	}
+	if err := <-returned; err != nil {
 		t.Fatal(err)
 	}
 	if err := <-completed; !errors.Is(err, context.Canceled) {

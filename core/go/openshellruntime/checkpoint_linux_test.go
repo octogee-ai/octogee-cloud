@@ -73,11 +73,9 @@ func TestStopCheckpointBeforeFirstEnqueue(t *testing.T) {
 	// Pause the writer at its first enqueue. No record has reached
 	// the historical reader yet. Both observations must be durable.
 	w := &worker{ctx: ctx, cancel: cancel, owner: o, sequence: 2, records: make(chan record)}
-	monitor := make(chan struct{})
-	close(monitor)
 	done := make(chan error, 1)
 	go func() {
-		_, err := w.write(ctx, p, session, usage.SessionStop, nil, &stopPair{base, monitor})
+		_, err := w.write(ctx, p, session, usage.SessionStop, nil, &base)
 		done <- err
 		close(w.records)
 	}()

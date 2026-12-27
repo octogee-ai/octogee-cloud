@@ -140,15 +140,15 @@ func (o *Owner) withdraw(before ownerHead, reason error) (error, error) {
 // single checkpoint. Confirmation can only see the pair after both stops
 // are durable. A retry may overlap pending or already committed evidence.
 func (o *Owner) StageStops(session, workload Confirmation) error {
-	if session.Kind != usage.SessionStop || workload.Kind != usage.WorkloadStop ||
-		workload.Sequence != session.Sequence+1 || session.PlacementID != workload.PlacementID ||
-		session.WorkloadID != workload.WorkloadID || session.WorkerID != workload.WorkerID ||
-		session.BootID != workload.BootID || session.Epoch != workload.Epoch ||
-		session.Realm != workload.Realm || session.WorkspaceID != workload.WorkspaceID {
-		return errInvalid
-	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if session.Kind != usage.SessionStop || workload.Kind != usage.WorkloadStop ||
+		workload.Sequence != session.Sequence+1 || session.PlacementID != workload.PlacementID ||
+		session.WorkloadID != workload.WorkloadID {
+		return errInvalid
+	}
+	// Validate each exact stamp against the placement's retained endpoint.
+	// Comparing endpoints here cannot tell which sibling needs correction.
 	return o.stage(false, session, workload)
 }
 
@@ -225,7 +225,7 @@ func (o *Owner) stage(intent bool, changes ...Confirmation) error {
 	next.Offset = o.state.offset
 	if invalid, err := o.validatePending(next.Pending, added[len(added)-1].MonotonicMS); err != nil {
 		// Only release the rejected transition. A valid sibling in an
-		// atomic pair and capacity-blocked observations remain retryable.
+		// atomic pair and temporarily blocked observations remain retryable.
 		if invalid != 0 {
 			delete(o.issued, invalid)
 		}
@@ -254,7 +254,7 @@ func (o *Owner) Staged() ([]Confirmation, error) {
 
 // Project only the affected keys. Never copy the boot's full attempt
 // history or modify any committed state during a speculative check.
-// Return the invalid ordinal for definitive rejection, zero on capacity failure.
+// Return the rejected ordinal for permanent failures, zero for transient pressure.
 func (o *Owner) validatePending(pending []Confirmation, elapsed int64) (int64, error) {
 	if len(pending) > maxPending || o.head.Count+int64(len(pending)) > maxRecords {
 		return 0, ErrFull
@@ -281,7 +281,9 @@ func (o *Owner) validatePending(pending []Confirmation, elapsed int64) (int64, e
 		if isOpening(a.Kind) {
 			starts--
 			if starts < 0 {
-				return 0, ErrFull
+				// Confirming a stop consumes its reserved slot. It cannot
+				// restore this boot's start budget. Free the ordinal for cleanup.
+				return a.Sequence, ErrFull
 			}
 		}
 		work, session, attempt := activityKeys(a)

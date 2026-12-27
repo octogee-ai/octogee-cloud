@@ -26,6 +26,7 @@ case "$1" in
   image) touch inspected; block_client inspect; echo amd64 ;;
   run)
     touch launched
+    printf '%s\n' "$@" > run-args
     id=$(printf '%064d' 7)
     while (( $# > 1 )); do
       case "$1" in
@@ -46,6 +47,11 @@ case "$1" in
     if [[ $STARTUP != ok ]]; then exit 45; fi
     echo "$id" ;;
   ps)
+    if [[ "$*" == "ps --all --quiet --no-trunc --filter id=$(printf '%064d' 7)" ]]; then
+      touch checked-removal
+      if [[ ${AUTO_REMOVED:-} != yes ]]; then printf '%064d\n' 7; fi
+      exit 0
+    fi
     echo query >> queried
     block_client lookup
     if [[ ! -s blocked.pid ]]; then block_client slow_lookup; fi
@@ -110,6 +116,7 @@ esac
 GO = """#!/bin/bash
 set -eu
 [[ "$TMPDIR" = /* ]] || { echo "relative build TMPDIR" >&2; exit 48; }
+if [[ ${TRACE_REAP:-} ]]; then echo $$ > ../../leader; fi
 if [[ $STARTUP == build ]]; then exit 46; fi
 if [[ ${CHECK_CACHE_ONLY:-} ]]; then
   printf '%s\n' "$GOPROXY" "$GONOPROXY" "$GOSUMDB" "$GOTOOLCHAIN" > ../../goenv
@@ -205,6 +212,20 @@ sleep() {
                     'else command sleep "$@"; fi; }\n'
                 )
                 env["BASH_ENV"] = str(clock)
+            if modes.get("TRACE_REAP"):
+                # Intercept a released ID in the shell instead of relying on
+                # another, unrelated process actually reusing the number.
+                hook = root / "probe"
+                hook.write_text("""
+kill() {
+  if [[ -s leader && ${!#} == "-$(<leader)" ]] && ! builtin kill -0 "$(<leader)" 2>/dev/null; then
+    touch unsafe-signal
+    return 1
+  fi
+  builtin kill "$@"
+}
+""")
+                env["BASH_ENV"] = str(hook)
             runner = RUNNER
             if during_cleanup:
                 runner = root / "cleanup.sh"
@@ -319,7 +340,22 @@ sleep() {
                         else:
                             with self.assertRaises(ProcessLookupError):
                                 os.kill(pid, 0)
-                    if modes.get("REMOVE"):
+                    if modes.get("TRACE_REAP"):
+                        self.assertTrue((root / "leader").is_file())
+                        self.assertFalse((root / "unsafe-signal").exists(), out)
+                    if modes.get("CHECK_LIFETIME"):
+                        args = (root / "run-args").read_text().splitlines()
+                        self.assertIn("--rm", args)
+                        self.assertIn("--init", args)
+                        entry = args.index("--entrypoint")
+                        self.assertEqual(
+                            args[entry + 1:entry + 8],
+                            ["timeout", image, "-s", "KILL", "180", "sh", "-ec"],
+                        )
+                    if modes.get("AUTO_REMOVED"):
+                        self.assertTrue((root / "checked-removal").is_file())
+                        self.assertNotIn("cleanup failed", out)
+                    elif modes.get("REMOVE"):
                         self.assertIn("cleanup", out)
                 finally:
                     # Normal teardown already reaped the entire fixture group.
@@ -367,6 +403,16 @@ sleep() {
             0, CHECK_CACHE_ONLY="yes", GOPROXY="direct", GONOPROXY="*",
             GOSUMDB="sum.golang.org", GOTOOLCHAIN="auto",
         )
+
+    def test_no_group_signal_after_build_reap(self):
+        self.invoke(0, TRACE_REAP="yes")
+
+    def test_fixture_has_independent_lifetime(self):
+        self.invoke(0, CHECK_LIFETIME="yes")
+
+    def test_auto_removed_fixture_is_clean(self):
+        self.invoke(0, REMOVE="1", AUTO_REMOVED="yes")
+        self.invoke(45, STARTUP="fail", REMOVE="1", AUTO_REMOVED="yes")
 
     def test_failed_build_leader_leaves_no_compiler(self):
         self.invoke(46, BLOCK="build", LEADER_EXIT="yes")

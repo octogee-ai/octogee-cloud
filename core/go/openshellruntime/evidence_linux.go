@@ -123,15 +123,10 @@ type stamp func(int64) (producer.Confirmation, error)
 
 var yieldToStop = errors.New("a stop preceded effective dispatch")
 
-type stopPair struct {
-	workload    producer.Confirmation
-	monitorDone <-chan struct{}
-}
-
 // Stops take their place immediately. New starts wait outside the clock
 // lock until earlier observations have cleared, so they cannot pass a
 // queued stop or count time waiting for a previous admission.
-func (w *worker) capture(ctx context.Context, c producer.Confirmation, opening bool, pair *stopPair) (stamp, stamp, chan struct{}, error) {
+func (w *worker) capture(ctx context.Context, c producer.Confirmation, opening bool, pair *producer.Confirmation) (stamp, stamp, chan struct{}, error) {
 	for {
 		w.clock.Lock()
 		prev := w.tail
@@ -155,16 +150,11 @@ func (w *worker) capture(ctx context.Context, c producer.Confirmation, opening b
 		first, err := w.owner.CaptureForStage(c)
 		var second stamp
 		if pair != nil && err == nil {
-			end := pair.workload
+			end := *pair
 			end.Kind = usage.WorkloadStop
 			second, err = w.owner.CaptureForStage(end)
 		}
 		w.clock.Unlock()
-		// Neither draining a cancelled probe nor waiting for a prior
-		// admission may inflate session time. Join before persistence.
-		if pair != nil {
-			<-pair.monitorDone
-		}
 		if prev != nil {
 			<-prev
 		}
@@ -192,7 +182,7 @@ func (w *worker) observe(ctx context.Context, p pool.Placement, c producer.Confi
 	}
 }
 
-func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirmation, kind string, validate func() error, pair *stopPair) (<-chan error, error) {
+func (w *worker) write(ctx context.Context, p pool.Placement, c producer.Confirmation, kind string, validate func() error, pair *producer.Confirmation) (<-chan error, error) {
 	opening := kind == usage.SessionStart || kind == usage.WorkloadStart
 	c.Kind = kind
 	first, second, finished, err := w.capture(ctx, c, opening, pair)

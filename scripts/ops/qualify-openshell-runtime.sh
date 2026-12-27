@@ -33,8 +33,12 @@ resume_signals() {
   if (( interrupted )); then trap '' INT TERM; exit "$interrupted"; fi
 }
 stop_client() {
-  kill -KILL "$1" 2>/dev/null || :
-  if [[ "$1" == "$build" ]]; then kill -KILL -- "-$build" 2>/dev/null || :; fi
+  if [[ "$1" == "$build" ]]; then
+    # The supervisor owns cancellation until its child is reaped.
+    rm -f "$work/go-tmp/active" || :
+  else
+    kill -KILL "$1" 2>/dev/null || :
+  fi
   wait "$1" 2>/dev/null || :
 }
 # A foreground command defers Bash traps until the client exits.
@@ -50,11 +54,6 @@ wait_client() {
     sleep 0.05
   done
   wait "$client" || status=$?
-  # A failed build leader may have left its compiler children running.
-  # Quiesce the private process group before releasing the scratch tree.
-  if [[ "$client" == "$build" ]]; then
-    kill -KILL -- "-$build" 2>/dev/null || :
-  fi
   client=''
   return "$status"
 }
@@ -113,8 +112,11 @@ cleanup() {
   if [[ -n "$label" && -z "$container" ]]; then
     read_container || recover_container || failed=1
   fi
-  if [[ -n "$container" ]]; then
-    docker_call 10 rm -f -v "$container" || failed=1
+  if [[ -n "$container" ]] && ! docker_call 7 rm -f -v "$container"; then
+    # Automatic removal can win the race. Require proof of absence.
+    if ! docker_call 3 ps --all --quiet --no-trunc --filter "id=$container" || [[ -s "$work/reply" ]]; then
+      failed=1
+    fi
   fi
   rm -f "$work/reply" "$work/cid" "$work/live.test" "$work/owner.log" "$work/collector.log" "$work/password" || failed=1
   # A killed compiler cannot clean its own scratch tree.
@@ -131,16 +133,44 @@ resume_signals
 docker_call 10 image inspect --format '{{.Architecture}}' "$image"
 arch=$(<"$work/reply")
 mkdir -m 700 "$work/go-tmp"
-# exec preserves the tracked PID. A dedicated process group lets cancellation
-# stop compiler children too, without signalling the caller's process group.
+# Keep the group leader waitable until compiler cleanup. Once reaped its
+# numeric ID could refer to a different process group.
+: > "$work/go-tmp/active"
 defer_signals
 GOTMPDIR="$work/go-tmp" GOTOOLCHAIN=local GOPROXY=off GONOPROXY=none GOSUMDB=off \
 GOOS=linux GOARCH="$arch" CGO_ENABLED=0 python3 -I -c '
-import os, sys
-os.setpgrp()
-os.chdir("core/go")
-os.execvp("go", sys.argv[1:])
-' go test -mod=readonly -c -o "$work/live.test" ./openshellruntime &
+import os, signal, subprocess, sys, time
+
+running = True
+def stop(*args):
+    global running
+    running = False
+
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(sig, stop)
+active = os.path.join(os.environ["GOTMPDIR"], "active")
+parent = int(sys.argv[1])
+deadline = time.monotonic() + 300
+child = subprocess.Popen(sys.argv[2:], cwd="core/go", start_new_session=True)
+while True:
+    ended = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if ended or not running or os.getppid() != parent or not os.path.exists(active):
+        break
+    if time.monotonic() >= deadline:
+        break
+    time.sleep(0.05)
+try:
+    os.killpg(child.pid, signal.SIGKILL)
+except ProcessLookupError:
+    pass
+except PermissionError:
+    # Darwin returns EPERM for a group containing only its zombie leader.
+    if sys.platform != "darwin" or not ended:
+        raise
+code = child.wait()
+sys.exit(code if code >= 0 else 128 - code)
+' "$$" go test -mod=readonly -c -o "$work/live.test" ./openshellruntime &
 client=$!
 build=$client
 resume_signals
@@ -153,13 +183,13 @@ nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
   exit 1
 }
 label="com.octogee.openshell-runtime=$nonce"
-docker_call 30 run -d --label "$label" --cidfile "$work/cid" --pull=never --read-only --network=none \
+docker_call 30 run -d --rm --init --label "$label" --cidfile "$work/cid" --pull=never --read-only --network=none \
   --add-host openshell-pool.octogee-openshell-test.svc:127.0.0.1 \
   --user postgres --cap-drop=ALL --security-opt no-new-privileges \
   --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=256m \
   --tmpfs /var/lib/postgresql:rw,nosuid,nodev,noexec \
   --tmpfs /var/lib/postgresql/data:rw,nosuid,nodev,noexec \
-  -v "$work/live.test:/live.test:ro" --entrypoint sh "$image" -ec '
+  -v "$work/live.test:/live.test:ro" --entrypoint timeout "$image" -s KILL 180 sh -ec '
     umask 077
     head -c 48 /dev/urandom | base64 > /tmp/password
     initdb -D /tmp/db --auth-host=reject --auth-local=scram-sha-256 --pwfile=/tmp/password --no-locale -E UTF8 >/dev/null

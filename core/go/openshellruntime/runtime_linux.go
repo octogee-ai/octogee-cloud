@@ -364,13 +364,27 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		return err
 	}
 	unused--
-	if err = <-started; err != nil {
-		// A durable start outlives the failed lookup. Preserve the actual
-		// release time too, even though neither can be delivered yet.
-		if _, stopErr := w.observe(leased, p, base, usage.WorkloadStop, nil); stopErr != nil {
-			return errors.Join(err, stopErr)
+	// A canceled job cannot dispatch a session. Record its end now,
+	// before waiting for history, but retain the slot until both
+	// observations have settled.
+	ack := started
+	select {
+	case err = <-started:
+		ack = nil
+	case <-leased.Done():
+	case <-w.ctx.Done():
+	}
+	err = combine(err, combine(contextFailure(leased), contextFailure(w.ctx)))
+	if err != nil {
+		err = combine(err, contextFailure(ctx))
+		stopped, stopErr := w.observe(leased, p, base, usage.WorkloadStop, nil)
+		if ack != nil {
+			err = combine(err, <-ack)
 		}
-		return err
+		if stopped != nil {
+			stopErr = combine(stopErr, <-stopped)
+		}
+		return combine(err, stopErr)
 	}
 	var stopped <-chan error
 	var leaseErr, workerErr, callerErr, stopErr error
@@ -400,7 +414,10 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 			callerErr = contextFailure(ctx)
 			leaseErr, workerErr = contextFailure(leased), contextFailure(w.ctx)
 			stop()
-			stopped, stopErr = w.write(leased, p, session, usage.SessionStop, nil, &stopPair{base, checked})
+			stopped, stopErr = w.write(leased, p, session, usage.SessionStop, nil, &base)
+			// The monitor may still be unwinding a canceled provider
+			// call. Join it outside the writer, before releasing the slot.
+			<-checked
 		}()
 		return w.execute(leased, deadline, work)
 	})
