@@ -106,6 +106,37 @@ The check compares the staged runtime and pinned recipe with the independently s
 
 This is a check of the staged worker files only. Independently authenticate the base image, inspect effective systemd policy including overrides, and verify Secure Boot, identity, network isolation, recovery and withdrawal before release. No image label, route, publication or activation is authorized by this command.
 
+## Assemble and verify a raw boot disk
+
+[boot_image.py](../desktop/image/openshell-worker/boot_image.py) creates a **local candidate only**. It never boots the disk, publishes an image or supplies credentials. The installed worker can contact metadata on boot. Leave all disks offline, including the replay copy. Keep Shared exec, process and billing disabled.
+
+Use disposable, network-disconnected Debian 13 preparation and verification VMs with private mount namespaces, no other users or concurrent writers, loop support and no external devices. Use root inside each VM. Install trusted Python 3.13 with cryptography, GitHub CLI, util-linux, dpkg and systemd-sysusers from the same reviewed toolchain. Use a trusted PATH. Run the commands in the pinned recipe checkout. Never feed an untrusted filesystem to the kernel.
+
+1. Independently authenticate the clean [Debian base](openshell-worker-image.md#prepare-a-non-serving-image), signed boot chain, package list, service policy and OS configuration. Preserve the original provider image ID, preparation recipe and independently approved SHA-256 of the **complete prepared raw disk** as `BASE_SHA256`. Obtain this digest from the trusted OS release record. The tool checks the supplied digest. It cannot establish who approved the base.
+2. Use a GPT disk with 512-byte sectors, EFI system partition first and an amd64 or generic Linux root second. Require clean journaled ext4, no pending recovery, no other partitions, a single Debian 13 amd64 package architecture plus architecture-independent packages, signed shim and GRUB, cloud kernel, systemd, Python 3.13, python3-cryptography 42 or newer and system CAs. Use ordinary directories, files and symlinks only. Check that the kernel and initrd resolve this root and that the EFI boot path uses the reviewed loader. Verify the numeric UID and GID reservation and the clean base requirements in the manual recipe.
+3. Transfer regular, root-owned private input files and the reviewed runtime tree, preserving its exact modes. Use canonical absolute paths, a new root-owned 0700 output directory, no earlier loop associations and enough local storage for each full disk. Use a fresh independent runtime assembly and trusted roots on the verifier. Obtain all package pins and attestation inputs as in the staged verification procedure above. Never derive trust inputs from a candidate receipt.
+
+```sh
+python3 -IB boot_image.py assemble "$BASE_RAW" "$BASE_SHA256" "$RUNTIME" \
+  "$PRIVATE/candidate.raw" "$PINNED_MANIFEST_SHA256" "$SOURCE_REVISION" \
+  "$PACKAGING_IMAGE_SHA256" "$CLOUD_BUILD_SHA" "$TRUSTED_ROOT" "$BUNDLE" \
+  > "$PRIVATE/assembly.json"
+```
+
+The command checks the reviewed manifest and original GitHub attestation before copying the base. It stages the launcher, masks and locked service identity on the new copy, installs the runtime and verifies the result from a read-only mount. The package list hash covers sorted tab-separated Debian package, version, architecture and installation status rows, each ending in LF. The tool sets a fixed creation day for the locked sysusers record so its bytes can be compared across builds.
+
+Transfer the candidate read-only. Independently confirm its complete raw SHA-256 through the trusted build handoff as `CANDIDATE_SHA256` before mounting. Start with a fresh verifier VM and independent base copy. Use a new output path for the replay disk. Preserve both successful receipts and compare them byte for byte.
+
+```sh
+python3 -IB boot_image.py verify "$BASE_RAW" "$BASE_SHA256" "$RUNTIME" \
+  "$PRIVATE/replay.raw" "$PINNED_MANIFEST_SHA256" "$SOURCE_REVISION" \
+  "$PACKAGING_IMAGE_SHA256" "$CLOUD_BUILD_SHA" "$TRUSTED_ROOT" "$BUNDLE" \
+  "$CANDIDATE_RAW" "$CANDIDATE_SHA256" > "$PRIVATE/verification.json"
+cmp "$ASSEMBLY_RECEIPT" "$PRIVATE/verification.json"
+```
+
+Replay compares the complete visible root tree, including account backups, contents, names, owners, modes, hard links, symlink targets and visible extended attributes. It checks every byte outside the root partition against the authenticated base. Root filesystem allocation, timestamps, free space and journal bytes can differ between assemblies. The raw disk digest binds the exact candidate. The tree comparison alone cannot authenticate those raw details. A failure leaves the scratch disk for quarantine. Discard incomplete outputs and the disposable VM before retrying. Independent Secure Boot, systemd, networking, recovery and withdrawal qualification remain mandatory before any hosted rollout.
+
 ## Prepare one generation in isolation
 
 Use independently verified Terraform and disk records plus a marker pinned after authorized offline initialization. Supply an operator-owned JSON object with exactly the following fields. The data here is fictitious.
