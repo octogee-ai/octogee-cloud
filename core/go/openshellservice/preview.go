@@ -198,9 +198,11 @@ func (s auditSnapshot) dispatches(q usage.Query) (map[string]*auditEvents, error
 			from, to := j.WorkloadStart.UnixMS, j.WorkloadStop.UnixMS
 			r, ok := s.receipts[id]
 
+			// Avoid allocating a journal key per event when no endpoints
+			// are quarantined, as in the ordinary report projection.
 			matches := ok && j.matches(r) &&
-				!s.pending.Starts[j.WorkloadStart.Key()] && !s.pending.Starts[j.SessionStart.Key()] &&
-				!s.pending.Stops[j.SessionStop.Key()] && !s.pending.Stops[j.WorkloadStop.Key()]
+				(len(s.pending.Starts) == 0 || (!s.pending.Starts[j.WorkloadStart.Key()] && !s.pending.Starts[j.SessionStart.Key()])) &&
+				(len(s.pending.Stops) == 0 || (!s.pending.Stops[j.SessionStop.Key()] && !s.pending.Stops[j.WorkloadStop.Key()]))
 			if !overlapsAudit(q, from, to) {
 				// A verified callback can round across an edge. Only its
 				// own dispatch may move it out of the raw callback window.
