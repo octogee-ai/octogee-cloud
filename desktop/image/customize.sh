@@ -262,8 +262,8 @@ log "desktop session files"
 configure_omarchy_suspend_lock /usr/bin/omarchy-system-sleep-lock
 cp -R --no-preserve=all "$HERE/desktop-rootfs/." /
 cp -R --no-preserve=all "$HERE/rootfs/." /
-chown -R root:root /usr/local/bin/octo-shims /usr/share/omarchy/octo-desktop /etc/systemd/system/octo-*.service /etc/systemd/system/octo-*.timer /etc/systemd/logind.conf.d/octo-desktop.conf /etc/modules-load.d/octo-desktop.conf /etc/sudoers.d/octo-desktop /etc/octogee /usr/local/bin/octo-desktop-* /usr/local/bin/octo-metadata-ssh-keys /usr/local/bin/octo-openshell-gateway /usr/local/bin/octo-openshell-bridge /usr/local/bin/octo-openshell-quota
-chmod 0755 /usr/local/bin/octo-desktop-* /usr/local/bin/octo-shims/* /usr/local/bin/octo-metadata-ssh-keys /usr/local/bin/octo-gateway-agent /usr/local/bin/octo-gateway-firewall /usr/local/bin/octo-openshell-gateway /usr/local/bin/octo-openshell-bridge /usr/local/bin/octo-openshell-quota /usr/local/bin/octo-grow-root /usr/local/bin/octo-home-disk /usr/local/bin/octo-home-migrate /usr/local/bin/octo-home-recovery /usr/local/bin/octo-scratch-storage /usr/local/bin/octo-limine-enroll /usr/local/bin/octo-desktop-tool-storage /usr/local/bin/docker-credential-octogee
+chown -R root:root /usr/local/bin/octo-shims /usr/share/omarchy/octo-desktop /etc/systemd/system/octo-*.service /etc/systemd/system/octo-*.socket /etc/systemd/system/octo-*.timer /etc/systemd/logind.conf.d/octo-desktop.conf /etc/modules-load.d/octo-desktop.conf /etc/sudoers.d/octo-desktop /etc/octogee /usr/local/bin/octo-desktop-* /usr/local/bin/octo-metadata-ssh-keys /usr/local/bin/octo-openshell-gateway /usr/local/bin/octo-openshell-bridge /usr/local/bin/octo-openshell-quota /usr/local/bin/octo-pam-stepup
+chmod 0755 /usr/local/bin/octo-desktop-* /usr/local/bin/octo-shims/* /usr/local/bin/octo-metadata-ssh-keys /usr/local/bin/octo-gateway-agent /usr/local/bin/octo-gateway-firewall /usr/local/bin/octo-openshell-gateway /usr/local/bin/octo-openshell-bridge /usr/local/bin/octo-openshell-quota /usr/local/bin/octo-grow-root /usr/local/bin/octo-home-disk /usr/local/bin/octo-home-migrate /usr/local/bin/octo-home-recovery /usr/local/bin/octo-scratch-storage /usr/local/bin/octo-limine-enroll /usr/local/bin/octo-desktop-tool-storage /usr/local/bin/docker-credential-octogee /usr/local/bin/octo-pam-stepup
 chmod 0644 /etc/octogee/openshell-builder-policy.yaml
 install -d -o root -g root -m 0700 /var/lib/octogee/openshell
 chmod 0440 /etc/sudoers.d/octo-desktop
@@ -316,6 +316,20 @@ if [[ "${BASE_ONLY:-0}" == 1 ]]; then
     install -d "/usr/share/octogee-image-stage/systemd/$(dirname "$dropin")"
     mv "/etc/systemd/system/$dropin" "/usr/share/octogee-image-stage/systemd/$dropin"
   done
+  for stepup_file in etc/sudoers.d/octo-desktop etc/pam.d/sudo etc/pam.d/polkit-1 etc/polkit-1/rules.d/49-octogee-builder.rules; do
+    install -d "/usr/share/octogee-image-stage/stepup/$(dirname "$stepup_file")"
+    mv "/$stepup_file" "/usr/share/octogee-image-stage/stepup/$stepup_file"
+  done
+  install -m 0440 /dev/stdin /etc/sudoers.d/octo-desktop <<< 'octo ALL=(ALL) NOPASSWD: ALL'
+  visudo -cf /etc/sudoers.d/octo-desktop >/dev/null
+  for pam_file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
+    install -m 0644 /dev/stdin "$pam_file" <<'PAM'
+#%PAM-1.0
+auth       include      system-auth
+account    include      system-auth
+session    include      system-auth
+PAM
+  done
   install -d /etc/systemd/system/sshd.service.d
   cat > /etc/systemd/system/sshd.service.d/10-octogee-preload-keys.conf <<'DROPIN'
 [Unit]
@@ -327,7 +341,7 @@ ExecStartPre=/usr/local/bin/octo-metadata-ssh-keys
 DROPIN
   systemctl enable octo-metadata-ssh-keys.timer sshd.service NetworkManager.service NetworkManager-wait-online.service docker.service
 else
-  systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-metadata-ssh-keys.timer octo-gateway-agent.service sshd.service NetworkManager.service NetworkManager-wait-online.service docker.service
+  systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-metadata-ssh-keys.timer octo-gateway-agent.service octo-stepup-verify.socket sshd.service NetworkManager.service NetworkManager-wait-online.service docker.service
 fi
 systemctl disable --now greetd.service
 systemctl mask greetd.service
