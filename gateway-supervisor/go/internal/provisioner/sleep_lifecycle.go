@@ -415,6 +415,10 @@ func (a *sleepAdmission) hasWake(epoch int64) bool {
 	return len(a.wakes) > 0 && a.wakes[len(a.wakes)-1].Epoch == epoch
 }
 
+func (wake *wakeCheckpoint) matches(req PostWakeRequest) bool {
+	return wake.SleptAtMs == req.SleptAtMs && maps.Equal(wake.LastSeenPostByChannel, req.LastSeenPostByChannel)
+}
+
 // Fleet can transfer the same replay window to a new owner.
 // Retain completed steps and the original cron interval when changing epochs.
 func (a *sleepAdmission) takeOverWake(req PostWakeRequest) bool {
@@ -422,11 +426,13 @@ func (a *sleepAdmission) takeOverWake(req PostWakeRequest) bool {
 		return false
 	}
 	last := &a.wakes[len(a.wakes)-1]
-	if last.SleptAtMs != req.SleptAtMs || !maps.Equal(last.LastSeenPostByChannel, req.LastSeenPostByChannel) {
+	if !last.matches(req) {
 		return false
 	}
-	if last.Epoch == req.Epoch && last.WokeAtMs != req.WokeAtMs {
-		return false
+	if last.Epoch == req.Epoch {
+		// Fleet can regenerate the timestamp on a retry. Keep the first
+		// accepted bound, including one computed locally for an omitted value.
+		req.WokeAtMs = last.WokeAtMs
 	}
 	if c := a.pending; c != nil && !c.rollingBack && c.epoch == last.Epoch {
 		c.epoch = req.Epoch
@@ -640,12 +646,16 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 	if c := a.pending; c != nil {
 		status, e := rpc.GatewaySuspendStatus(ctx, c.id)
 		if e != nil {
-			return resp, nil, errors.Join(e, a.rollback(ctx, rpc))
+			// An inconclusive retry must not release an acknowledged lease.
+			return resp, nil, e
 		}
 		if status.Status != "ready" || status.ExpiresAtMs <= now().UnixMilli() {
 			return resp, nil, errors.Join(errors.New("OpenClaw suspension no longer ready"), a.rollback(ctx, rpc))
 		}
 		if ok, e := a.commitReady(ctx, now, status.ExpiresAtMs, *c.prepared); !ok {
+			if ctx.Err() != nil {
+				return resp, nil, ctx.Err()
+			}
 			return resp, provisioningBusy, errors.Join(e, a.rollback(ctx, rpc))
 		}
 		return *c.prepared, nil, nil
@@ -928,7 +938,7 @@ func mountSleepLifecycleRoutes(
 		if !req.Force {
 			edgeSummary, err := fetchEdgeActivitySummary(r.Context(), edgeBaseURL, httpClient, lookup)
 			if err != nil {
-				logFn(fmt.Sprintf("[sleep-lifecycle] prepare-sleep edge activity check failed: %v", errors.Join(err, admission.rollback(r.Context(), rpc))))
+				logFn(fmt.Sprintf("[sleep-lifecycle] prepare-sleep edge activity check failed: %v", err))
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "gateway-edge activity check failed"})
 				return
 			}
@@ -1010,9 +1020,10 @@ func mountSleepLifecycleRoutes(
 		}
 
 		if len(active) > 0 {
-			if err := admission.rollback(r.Context(), rpc); err != nil {
-				logFn(fmt.Sprintf("[sleep-lifecycle] busy rollback failed: %v", err))
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "sleep rollback failed"})
+			// A 409 means nothing was suspended. A duplicate arriving after
+			// readiness must preserve the lease until Fleet explicitly recovers it.
+			if admission.pending != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "activity changed after sleep preparation"})
 				return
 			}
 			writeJSON(w, http.StatusConflict, PrepareSleepBusyResponse{
@@ -1076,9 +1087,16 @@ func mountSleepLifecycleRoutes(
 		defer admission.mu.Unlock()
 		if req.WokeAtMs <= 0 {
 			req.WokeAtMs = nowMs
-			if admission.hasWake(req.Epoch) {
-				req.WokeAtMs = admission.wakes[len(admission.wakes)-1].WokeAtMs
+		}
+		// A takeover can target the active window while a distinct successor
+		// waits. Finish the active restore in order before moving its completed
+		// checkpoint to the new epoch. Never replay the same window twice.
+		if len(admission.wakes) == 2 && !admission.hasWake(req.Epoch) && admission.wakes[0].matches(req) {
+			first := &admission.wakes[0]
+			if !first.Result.Ready && !runWake(w, r.Context(), rpc, first) {
+				return
 			}
+			admission.wakes[0], admission.wakes[1] = admission.wakes[1], admission.wakes[0]
 		}
 		if !admission.takeOverWake(req) {
 			if admission.hasWake(req.Epoch) {

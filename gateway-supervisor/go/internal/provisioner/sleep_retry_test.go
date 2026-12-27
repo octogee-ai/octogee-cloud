@@ -21,6 +21,9 @@ type sleepRetryRPC struct {
 	leaseStatusErr       error
 	externalRefusal      error
 	failEdgeWake         bool
+	failActivity         bool
+	lostReleaseReply     bool
+	releasedLease        string
 	failHealth           bool
 	runtime              *RuntimeTracker
 	serverRuntime        *RuntimeTracker
@@ -92,6 +95,10 @@ func (r *sleepRetryRPC) DatabaseSuspend(ctx context.Context, wal bool) (Database
 }
 func (r *sleepRetryRPC) GatewaySuspendResume(_ context.Context, id string) error {
 	r.leaseIDs = append(r.leaseIDs, id)
+	if id != "" && id == r.releasedLease && r.activeLease == "" {
+		r.record("gateway.suspend.resume")
+		return nil
+	}
 	if id == "" || id != r.activeLease {
 		return errors.New("foreign lease")
 	}
@@ -99,6 +106,11 @@ func (r *sleepRetryRPC) GatewaySuspendResume(_ context.Context, id string) error
 		r.activeLease = ""
 	}
 	r.record("gateway.suspend.resume")
+	if r.lostReleaseReply {
+		r.lostReleaseReply = false
+		r.releasedLease = id
+		return context.DeadlineExceeded
+	}
 	return r.resumeErr
 }
 
@@ -136,6 +148,9 @@ func newSleepRetryHandlerAt(t *testing.T, dir, podUID string) (*sleepRetryRPC, f
 	}
 	edge := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		rec := httptest.NewRecorder()
+		if req.URL.Path == "/internal/activity-summary" && rpc.failActivity {
+			return nil, errors.New("edge unavailable")
+		}
 		if req.URL.Path == PostWakePath {
 			var posted PostWakeRequest
 			if err := json.NewDecoder(req.Body).Decode(&posted); err != nil {
@@ -254,16 +269,7 @@ func TestSleepLifecycleRetry(t *testing.T) {
 			t.Fatalf("clean refusal must leave channels running: %s %v", rec.Body.String(), rpc.callOrder)
 		}
 	})
-	t.Run("new-edge-activity", func(t *testing.T) {
-		rpc, call := newSleepRetryHandler(t)
-		call(PrepareSleepPath, 1, false, http.StatusOK)
-		rpc.edgeBusy = true
-		rpc.callOrder = nil
-		call(PrepareSleepPath, 1, false, http.StatusConflict)
-		if !slices.Equal(rpc.callOrder, rollback) {
-			t.Fatalf("unsafe cached preparation must be unwound: %v", rpc.callOrder)
-		}
-	})
+
 }
 
 func TestSleepLifecycleRecovery(t *testing.T) {
@@ -276,7 +282,11 @@ func TestSleepLifecycleRecovery(t *testing.T) {
 		if len(rpc.callOrder) < len(want) || !slices.Equal(rpc.callOrder[:len(want)], want) || len(rpc.requests) != 2 || rpc.requests[1] != PrepareSleepJobID(2, "gw") {
 			t.Fatalf("new epoch failed to recover abandoned suspension before preflight: %v %v", rpc.callOrder, rpc.requests)
 		}
+		beforeRPC, beforeEdge := slices.Clone(rpc.callOrder), slices.Clone(rpc.edgeEpochs)
 		call(PostWakePath, 1, false, http.StatusConflict)
+		if !slices.Equal(rpc.callOrder, beforeRPC) || !slices.Equal(rpc.edgeEpochs, beforeEdge) || rpc.runtime.BeginSlugProvisioning("alice") {
+			t.Fatal("stale wake disturbed a newer suspension")
+		}
 		if !slices.Equal(rpc.leaseIDs, []string{"lease-" + PrepareSleepJobID(1, "gw")}) || rpc.activeLease != "lease-"+PrepareSleepJobID(2, "gw") {
 			t.Fatalf("wrong lease after takeover: active %s, released %v", rpc.activeLease, rpc.leaseIDs)
 		}
@@ -409,16 +419,7 @@ func TestSleepLifecycleEpochs(t *testing.T) {
 			t.Fatalf("distinct wake windows were merged: %v %v", rpc.mmResumeParams, rpc.cronCalls)
 		}
 	})
-	t.Run("lease-status-error", func(t *testing.T) {
-		rpc, call := newSleepRetryHandler(t)
-		call(PrepareSleepPath, 1, false, http.StatusOK)
-		rpc.leaseStatusErr = errors.New("transport unavailable")
-		rpc.callOrder = nil
-		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
-		if !slices.Equal(rpc.callOrder, []string{"gateway.suspend.status", "gateway.suspend.resume", "database.resume", "channels.mattermost.resume"}) {
-			t.Fatalf("could not unwind after status failure: %v", rpc.callOrder)
-		}
-	})
+
 	t.Run("missing-lease-id", func(t *testing.T) {
 		rpc, call := newSleepRetryHandler(t)
 		rpc.malformed = true
@@ -788,17 +789,7 @@ func TestSleepLifecycleStages(t *testing.T) {
 			t.Fatalf("lost earlier boundary or Fleet cursor: %v", p)
 		}
 	})
-	t.Run("conflicting-upper-bound", func(t *testing.T) {
-		rpc, call := newSleepRetryHandler(t)
-		rpc.failEdgeWake = true
-		call(PostWakePath, 1, false, http.StatusServiceUnavailable)
-		rpc.failEdgeWake = false
-		rpc.wakeUntil = 2100
-		call(PostWakePath, 1, false, http.StatusConflict)
-		if len(rpc.cronCalls) != 0 {
-			t.Fatalf("reconciled a conflicting window: %v", rpc.cronCalls)
-		}
-	})
+
 }
 
 func TestSleepLifecycleIdentity(t *testing.T) {
@@ -1153,6 +1144,87 @@ func TestSleepLifecycleAcknowledgement(t *testing.T) {
 		call(PostWakePath, 2, false, http.StatusOK)
 		if !slices.Equal(rpc.callOrder, []string{"channels.mattermost.resume", "channels.status", "cron.reconcileAfterSleep"}) || len(rpc.mmResumeParams) != 2 {
 			t.Fatalf("matching takeover repeated completed restores: %v %v", rpc.callOrder, rpc.mmResumeParams)
+		}
+	})
+}
+
+func TestSleepLifecycleResumeRetries(t *testing.T) {
+	for _, name := range []string{"edge-busy", "edge-error", "status-error", "cancelled"} {
+		t.Run(name, func(t *testing.T) {
+			rpc, call := newSleepRetryHandler(t)
+			call(PrepareSleepPath, 1, false, http.StatusOK)
+			rpc.callOrder = nil
+			switch name {
+			case "edge-busy":
+				rpc.edgeBusy = true
+			case "edge-error":
+				rpc.failActivity = true
+			case "status-error":
+				rpc.leaseStatusErr = errors.New("transport unavailable")
+			case "cancelled":
+				rpc.leaseStatusErr = context.Canceled
+			}
+			call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+			if rpc.activeLease == "" || len(rpc.leaseIDs) > 0 || len(rpc.mmResumeParams) > 0 || slices.Contains(rpc.callOrder, "database.resume") || rpc.runtime.BeginSlugProvisioning("alice") {
+				t.Fatalf("retry released an acknowledged lease: %v", rpc.callOrder)
+			}
+			rpc.edgeBusy, rpc.failActivity, rpc.leaseStatusErr = false, false, nil
+			rpc.callOrder = nil
+			call(PrepareSleepPath, 1, false, http.StatusOK)
+			if !slices.Equal(rpc.callOrder, []string{"gateway.suspend.status"}) {
+				t.Fatalf("lease should only need revalidation: %v", rpc.callOrder)
+			}
+			call(PostWakePath, 2, false, http.StatusOK)
+		})
+	}
+	t.Run("lost-release", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		rpc.lostReleaseReply = true
+		call(PostWakePath, 2, false, http.StatusServiceUnavailable)
+		if rpc.activeLease != "" || len(rpc.mmResumeParams) != 0 {
+			t.Fatalf("expected released lease and pending restore: %v", rpc.callOrder)
+		}
+		rpc.restart()
+		rpc.callOrder = nil
+		call(PostWakePath, 2, false, http.StatusOK)
+		if !slices.Equal(rpc.callOrder, []string{"gateway.suspend.resume", "database.resume", "channels.mattermost.resume", "channels.status", "cron.reconcileAfterSleep"}) || !rpc.runtime.BeginSlugProvisioning("alice") {
+			t.Fatalf("lost reply blocked remaining services: %v", rpc.callOrder)
+		}
+		rpc.runtime.FinishSlugProvisioning("alice")
+	})
+	for _, name := range []string{"refresh", "omitted"} {
+		t.Run(name, func(t *testing.T) {
+			rpc, call := newSleepRetryHandler(t)
+			want := int64(2000)
+			if name == "omitted" {
+				now := time.Now()
+				rpc.now = func() time.Time { return now }
+				rpc.wakeUntil = -1
+				want = now.UnixMilli()
+			}
+			rpc.failEdgeWake = true
+			call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+			rpc.failEdgeWake = false
+			rpc.wakeUntil = want + 100
+			call(PostWakePath, 1, false, http.StatusOK)
+			if !slices.Equal(rpc.cronCalls, [][2]int64{{950, want}}) {
+				t.Fatalf("changed accepted timestamp: %v", rpc.cronCalls)
+			}
+		})
+	}
+	t.Run("first-window", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.failHealth = true
+		call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+		rpc.wakeSince = 3000
+		call(PostWakePath, 2, false, http.StatusServiceUnavailable)
+		rpc.failHealth = false
+		rpc.wakeSince = 950
+		call(PostWakePath, 3, false, http.StatusOK)
+		call(PostWakePath, 3, false, http.StatusOK)
+		if !slices.Equal(rpc.cronCalls, [][2]int64{{950, 2000}, {3000, 4050}}) || len(rpc.mmResumeParams) != 2 || rpc.mmResumeParams[1].SinceMs != 3000 {
+			t.Fatalf("takeover repeated a completed replay: %v %v", rpc.cronCalls, rpc.mmResumeParams)
 		}
 	})
 }
