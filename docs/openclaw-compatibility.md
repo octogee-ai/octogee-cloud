@@ -7,7 +7,7 @@ We have not tested the complete fleet workflow on a stock OpenClaw release.
 
 ## Which build does the fleet use?
 
-The [latest refresh](../gateway/openclaw-tarball/README.md#current-gateway-overlay)
+The [latest refresh](../gateway/openclaw-tarball/README.md#latest-gateway-refresh)
 records the frozen upstream and signed overlay commits for each package pair.
 The [package pin](../gateway/openclaw-tarball/current.json) gives the release
 tag and SHA-256 hashes for OpenClaw and its Mattermost plugin.
