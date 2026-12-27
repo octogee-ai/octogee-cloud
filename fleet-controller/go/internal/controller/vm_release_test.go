@@ -813,6 +813,59 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 		poll()
 	}
 	if id == "gw-spotboth" {
+		// Two controllers can sample from the same unassigned snapshot.
+		// Neither completion order may revive an empty roster.
+		for _, delayed := range []string{"empty", "occupied", "unchanged occupied"} {
+			slow := d.heartbeatDeps(nil)
+			captured, resume := make(chan struct{}), make(chan struct{})
+			slow.FetchFleetState = func(ctx context.Context, gateway string) (*heartbeat.GatewayFleetState, error) {
+				state, err := deps.FetchFleetState(ctx, gateway)
+				if gateway == id {
+					close(captured)
+					<-resume
+				}
+				return state, err
+			}
+			occupied := []string{"unexpected"}
+			reply["customers"] = []string{}
+			if delayed == "unchanged occupied" {
+				reply["customers"] = occupied
+			}
+			reply["version"] = "initial"
+			poll()
+			if delayed != "unchanged occupied" {
+				reply["version"] = "delayed"
+			}
+			roster := occupied
+			if delayed != "empty" {
+				reply["customers"], roster = occupied, []string{}
+			}
+			done := make(chan error, 1)
+			go func() { done <- heartbeat.NewPoller(slow).PollOnce(ctx) }()
+			select {
+			case <-captured:
+			case err := <-done:
+				t.Fatalf("delayed poll missed VM: %v", err)
+			}
+			reply["version"] = "newer"
+			reply["customers"] = roster
+			latest := func() error { defer close(resume); return poller.PollOnce(ctx) }()
+			check(<-done)
+			check(latest)
+			deny("delayed " + delayed + " roster")
+			if read().Heartbeat["version"] != "newer" {
+				t.Fatal("late observation replaced newer guest health")
+			}
+		}
+		reply["customers"] = []string{}
+		delete(reply, "version")
+		poll()
+		originalProcess := reply["openclawProcess"]
+		delete(reply, "openclawProcess")
+		poll()
+		deny("missing process report")
+		reply["openclawProcess"] = originalProcess
+		poll()
 		vm.afterDisks = func() { reply["customers"] = []string{"unexpected"}; poll() }
 		deny("new occupant during disk verification")
 		vm.afterDisks = nil
@@ -912,9 +965,21 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 		m.state.Status = "TERMINATED"
 		check(observe())
 	}
+	if id == "gw-spotboth" {
+		old := read().Heartbeat
+		modified := maps.Clone(old)
+		modified["version"] = "changed"
+		patch(map[string]any{"heartbeat": modified})
+		wait("a different stale heartbeat")
+		patch(map[string]any{"heartbeat": old})
+	}
 	if id == "gw-spotimage" {
 		wait("incomplete heartbeat after restart")
 		poll() // Complete the held report, while the earlier image is still stored.
+		oldImage := read().VMImages
+		image(prior.UnixMilli() + 1)
+		wait("a different stale image sample")
+		patch(map[string]any{"vmImages": oldImage})
 	}
 	if id == "gw-spotrecovery" {
 		recovery["ready"] = false

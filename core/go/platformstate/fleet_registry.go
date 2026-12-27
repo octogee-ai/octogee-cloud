@@ -376,7 +376,9 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 	}
 	nextMount, _ := report["coachMount"].(string)
 	mayRevoke := unmounted || previousMount != nextMount
-	if _, bounded := ctx.Deadline(); mayRevoke && !bounded {
+	invalidatePrelaunch := report["emptyPrelaunchRoster"] == false && observed.WakeAssignment == ""
+	retryConflict := mayRevoke || invalidatePrelaunch
+	if _, bounded := ctx.Deadline(); retryConflict && !bounded {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, DefaultRetryBudget)
 		defer cancel()
@@ -412,6 +414,15 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 		revoke := unmounted || mayRevoke && live.WakeOwnerMatches() && liveMount != "" && liveMount != nextMount
 		generation := observed.WakeGeneration()
 		if !sameWakeObservation(live.Heartbeat, observed.Heartbeat) {
+			// Overlapping polls cannot establish the order of a guest
+			// becoming occupied and an empty observation. Withdraw only the
+			// vacancy proof. Preserve newer health, timestamps and config.
+			if invalidatePrelaunch && live.Heartbeat["emptyPrelaunchRoster"] == true {
+				h := maps.Clone(live.Heartbeat)
+				h["emptyPrelaunchRoster"] = false
+				written.Skipped = "heartbeat changed"
+				return r.Patch(ctx, id, map[string]any{"heartbeat": h}, nil)
+			}
 			if !revoke || generation == "" || generation != live.WakeGeneration() || !live.WakeOwnerMatches() {
 				written.Skipped = "heartbeat changed"
 				return nil
@@ -430,7 +441,7 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 		// Before assignment every older gated writer sets coachGeneration
 		// to "". Pair it with this report to distinguish those writes even
 		// when they land in the same millisecond as an empty observation.
-		if live.WakeAssignment == "" && h["emptyPrelaunchRoster"] == true {
+		if !revoke && live.WakeAssignment == "" && h["emptyPrelaunchRoster"] == true {
 			generation = live.Revision
 			h["prelaunchGeneration"] = generation
 		}
@@ -447,7 +458,7 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 		if SQLState(err) != sqlStateLockNotAvailable {
 			return nil, err
 		}
-		if !mayRevoke {
+		if !retryConflict {
 			return &WakeHeartbeatWrite{Skipped: "gateway locked"}, nil
 		}
 		// An unmount may be observable for only one poll. Release every

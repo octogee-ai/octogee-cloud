@@ -1107,9 +1107,10 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 				report["internalUrl"] = fleetURL(runtime, ns, "18789")
 				if isolated[id] {
 					recordWakeCoach(report, runtime, rec, nowFn().UnixMilli())
-					if runtime.Lifecycle == "provisioning" && runtime.VMInstance["firstOperatorHome"] != nil {
+					if runtime.Lifecycle == "provisioning" && runtime.WakeAssignment == "" && runtime.VMInstance["firstOperatorHome"] != nil {
 						// Preserve negative evidence too. Heartbeats are deep merged.
-						report["emptyPrelaunchRoster"] = rec.EmptyRoster && rec.ConfiguredUser != nil && rec.StartedAt != nil
+						report["emptyPrelaunchRoster"] = rec.EmptyRoster && rec.ConfiguredUser != nil && rec.StartedAt != nil &&
+							rec.OpenClawProcess != nil && rec.OpenClawProcess.State == "held" && rec.OpenClawProcess.MigrationID == nil
 					}
 				}
 			}
@@ -1121,8 +1122,10 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			// An assigned guest reporting no mount can race a confirmation
 			// even if it was empty at poll start. Fence that observation in
 			// the database. Idle unassigned guests retain normal deduplication.
-			if report["emptyPrelaunchRoster"] == true && !currentEmptyPrelaunch(rt.Heartbeat) {
-				fresh = false // An older writer invalidated the receipt. Refresh it even inside the dedup window.
+			if empty, prelaunch := report["emptyPrelaunchRoster"].(bool); prelaunch && (!empty || !currentEmptyPrelaunch(rt.Heartbeat)) {
+				// A negative sample can overlap an empty poll even if the
+				// roster was already occupied when we began.
+				fresh = false
 			}
 			unmounted := gated && rt.HasWakeOwner() && rec.HasAssignment && len(rec.MountedCustomers) == 0
 			if !unmounted && (!gated || fresh) && sameHeartbeat(rt.Heartbeat, report, nowFn().UnixMilli()) {
