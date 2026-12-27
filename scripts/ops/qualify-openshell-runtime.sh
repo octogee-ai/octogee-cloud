@@ -118,12 +118,12 @@ def read_container():
     try:
         if not stat.S_ISREG(path.lstat().st_mode):
             raise ValueError("Invalid fixture ID file")
-        value = path.read_text().strip()
+        value = path.read_bytes().strip()
     except FileNotFoundError:
         return None
-    if value and not re.fullmatch("[0-9a-f]{64}", value):
-        raise ValueError("Invalid fixture ID")
-    return value or None
+    # An interrupted launch may leave a prefix. Never pass a partial ID
+    # to Docker. Only a unique match on the random label can recover it.
+    return value.decode("ascii") if re.fullmatch(rb"[0-9a-f]{64}", value) else None
 
 
 def recover():

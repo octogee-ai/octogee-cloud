@@ -78,6 +78,7 @@ case "$1" in
     case "$STARTUP" in
       missing|late|seventh|absent|ambiguous) exit 143 ;;
       empty) : > "$cid"; exit 143 ;;
+      partial|partial-ambiguous) printf 'abcdef123456' > "$cid"; exit 143 ;;
       invalid) id=unrelated ;;
     esac
     printf '%s' "$id" > "$cid"
@@ -97,7 +98,7 @@ case "$1" in
     if [[ $STARTUP == absent || ( $STARTUP == seventh && ! -e visible ) ]]; then exit 0; fi
     if [[ $STARTUP == late && ! -e visible ]]; then touch visible; exit 0; fi
     printf '%064d\n' 7
-    if [[ $STARTUP == ambiguous ]]; then printf '%064d\n' 8; fi ;;
+    if [[ $STARTUP == ambiguous || $STARTUP == partial-ambiguous ]]; then printf '%064d\n' 8; fi ;;
   rm)
     block_client remove
     if [[ ${INTERRUPT_REMOVAL:-} ]]; then
@@ -426,7 +427,7 @@ class RunnerTests(unittest.TestCase):
                     if blocked in ("build", "inspect") or startup in ("build", "bad_nonce"):
                         self.assertFalse((root / "launched").exists(), out)
                     if blocked in ("build", "inspect", "lookup", "remove") or startup in (
-                        "invalid", "build", "bad_nonce", "ambiguous", "absent"
+                        "build", "bad_nonce", "ambiguous", "partial-ambiguous", "absent"
                     ):
                         self.assertFalse((root / "removed").exists(), out)
                     else:
@@ -435,7 +436,8 @@ class RunnerTests(unittest.TestCase):
                             (root / "removed").read_text().splitlines(), [f"{7:064d}"]
                         )
                     if blocked == "launch" or startup in (
-                        "missing", "empty", "ambiguous", "late", "absent", "seventh"
+                        "missing", "empty", "ambiguous", "late", "absent", "seventh",
+                        "invalid", "partial", "partial-ambiguous"
                     ):
                         self.assertTrue((root / "queried").exists(), out)
                         self.assertRegex(
@@ -448,7 +450,7 @@ class RunnerTests(unittest.TestCase):
                         self.assertIn("Docker ps timed out", out)
                     if startup == "late" or blocked == "slow_lookup":
                         self.assertEqual((root / "queried").read_text().splitlines(), ["query", "query"])
-                    if blocked in ("lookup", "remove") or startup == "absent":
+                    if blocked in ("lookup", "remove") or startup in ("absent", "ambiguous", "partial-ambiguous"):
                         self.assertIn("cleanup failed", out)
                         self.assertIn((root / "label").read_text().strip(), out)
                     if modes.get("VOLUMES"):
@@ -681,6 +683,10 @@ class RunnerTests(unittest.TestCase):
 
     def test_invalid_cid_never_removed(self):
         self.invoke(45, STARTUP="invalid")
+
+    def test_partial_id_uses_only_unique_label(self):
+        self.invoke(143, STARTUP="partial", VOLUMES="check")
+        self.invoke(143, STARTUP="partial-ambiguous")
 
     def test_failed_collector_preempts_delayed_password(self):
         self.invoke(42, OWNER="hang", COLLECTOR="fail", PASSWORD="delayed")

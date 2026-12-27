@@ -96,7 +96,7 @@ func TestLiveWithdrawalFailureCauses(t *testing.T) {
 }
 
 func TestLiveOrphanStopRecovery(t *testing.T) {
-	for _, mode := range []string{"no session", "duplicate", "pending duplicate"} {
+	for _, mode := range []string{"no session", "wrong workload", "duplicate", "pending duplicate"} {
 		t.Run(mode, func(t *testing.T) {
 			f, cfg, _, _ := ownerEdges(t)
 			o, err := OpenOwner(t.Context(), cfg, privateDir(t), f)
@@ -117,7 +117,7 @@ func TestLiveOrphanStopRecovery(t *testing.T) {
 				}
 				return w
 			}
-			if mode != "no session" {
+			if mode == "duplicate" || mode == "pending duplicate" {
 				for i := 1; i <= 2; i++ {
 					w := witness(f.log[i], seq)
 					if err := o.Stage(w); err != nil {
@@ -131,7 +131,11 @@ func TestLiveOrphanStopRecovery(t *testing.T) {
 					seq++
 				}
 			}
-			orphan := witness(f.log[2], seq)
+			unmatched := f.log[2]
+			if mode == "wrong workload" {
+				unmatched.WorkloadID = "other"
+			}
+			orphan := witness(unmatched, seq)
 			time.Sleep(10 * time.Millisecond)
 			work := witness(f.log[5], seq+1)
 			if !errors.Is(o.StageStops(orphan, work), errInvalid) {
@@ -156,7 +160,9 @@ func TestLiveOrphanStopRecovery(t *testing.T) {
 			}
 			next := f.log[0]
 			next.AttemptID = "next"
-			witness(next, seq+1)
+			if err := o.Stage(witness(next, seq+1)); err != nil {
+				t.Fatal("workload retained the vacated ordinal", err)
+			}
 		})
 	}
 }

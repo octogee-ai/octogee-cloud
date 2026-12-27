@@ -280,11 +280,9 @@ func (o *Owner) stopRepair(bad, peer Confirmation) *stopCorrection {
 		return nil
 	}
 	if len(sessions) == 0 {
-		if bad.WorkloadID != peer.WorkloadID {
-			return nil
-		}
-		// The session never opened or already closed. Retain only the
-		// genuine workload clock at the now-vacant first ordinal.
+		// Only the genuine workload is open. Discard the unmatched
+		// session's identity and time completely, including when it
+		// names another workload on this placement.
 		delete(o.issued, peer.Sequence)
 		c.rejected = peer
 		c.rejected.Sequence = bad.Sequence
