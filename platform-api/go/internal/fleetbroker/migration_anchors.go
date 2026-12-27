@@ -382,19 +382,8 @@ func (m *anchorMigration) apply(ctx context.Context, tx anchorStore, s *anchorSe
 	if !s.report {
 		out := normalizeAnchors(owned)
 		if slices.ContainsFunc(owned, func(row agentRow) bool { return row.AgentID != "octogee-"+s.slug+"-coach" }) {
-			archived, err := s.archivedProjectAnchors(ctx, tx)
-			if err != nil {
+			if err := s.transferProjectState(ctx, tx, known, out); err != nil {
 				return nil, err
-			}
-			var ids []string
-			for id := range known {
-				if archived[id] {
-					ids = append(ids, id)
-				}
-			}
-			if len(ids) > 0 {
-				slices.Sort(ids)
-				out["archivedAgentIds"] = ids
 			}
 		}
 		if !m.isolatedSource {

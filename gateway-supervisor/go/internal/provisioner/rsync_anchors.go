@@ -133,8 +133,8 @@ func (m *MigrationHTTPState) transferClaim(ctx context.Context, scope transferSc
 	if err != nil {
 		return claim, err
 	}
-	if source && input.MigrationID == "" && roster.Migration == nil && len(roster.ArchivedAgentIDs) == 0 {
-		assigned.retainArchived(&roster)
+	if source && input.MigrationID == "" && roster.Migration == nil && (len(roster.ArchivedAgentIDs)+len(roster.InactiveProjectAgentIDs)) == 0 {
+		assigned.retainUnmounted(&roster)
 	}
 	claim.roster = roster
 	if source {
@@ -157,7 +157,7 @@ func (m *MigrationHTTPState) transferClaim(ctx context.Context, scope transferSc
 		seen[a.AgentID] = true
 		claim.roster.Anchors = append(claim.roster.Anchors, a)
 	}
-	for _, id := range roster.ArchivedAgentIDs {
+	for _, id := range slices.Concat(roster.ArchivedAgentIDs, roster.InactiveProjectAgentIDs) {
 		if !seen[id] || identity.ParseAgentID(id).Kind != identity.AgentKindProject {
 			return claim, staleSource
 		}
@@ -240,15 +240,15 @@ func (m *MigrationHTTPState) handoff(scope transferScope, claim transferClaim, r
 	return handoff, workspace
 }
 
-// An archived store travels under the same custody and schema checks as
-// a live one. Only the broker can authorize its omission from OpenClaw.
-func (c transferClaim) archived(id string) bool {
-	return slices.Contains(c.roster.ArchivedAgentIDs, id)
+// Stores always travel under the same custody and schema checks.
+// Only the broker can authorize omission from the running configuration.
+func (c transferClaim) unmounted(id string) bool {
+	return slices.Contains(c.roster.ArchivedAgentIDs, id) || slices.Contains(c.roster.InactiveProjectAgentIDs, id)
 }
 func (c transferClaim) activeRoster(dirs map[string]string) ([]fleetbroker.AgentAnchor, error) {
 	var active []fleetbroker.AgentAnchor
 	for _, a := range c.roster.Anchors {
-		if c.archived(a.AgentID) {
+		if c.unmounted(a.AgentID) {
 			continue
 		}
 		if dirs[a.AgentID] == "" {
@@ -262,10 +262,17 @@ func (c transferClaim) activeRoster(dirs map[string]string) ([]fleetbroker.Agent
 	return active, nil
 }
 
-func (s transferCustody) retainArchived(roster *fleetbroker.AgentAnchorsResponse) {
+func (s transferCustody) retainUnmounted(roster *fleetbroker.AgentAnchorsResponse) {
 	for _, anchor := range roster.Anchors {
 		if s.archived[anchor.AgentID] {
 			roster.ArchivedAgentIDs = append(roster.ArchivedAgentIDs, anchor.AgentID)
+		} else if s.snapshot != nil {
+			for _, agent := range s.snapshot.ProjectAgents {
+				if !agent.Active() && identity.IsValidProjectID(agent.ProjectID) && anchor.AgentID == "octogee-"+s.snapshot.Slug+"-proj-"+agent.ProjectID+"-coach" {
+					roster.InactiveProjectAgentIDs = append(roster.InactiveProjectAgentIDs, anchor.AgentID)
+					break
+				}
+			}
 		}
 	}
 }

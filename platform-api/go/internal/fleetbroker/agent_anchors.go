@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -563,16 +564,41 @@ func (s *anchorSession) projectAgents(ctx context.Context, tx anchorStore) (map[
 	return byID, nil
 }
 
-func (s *anchorSession) archivedProjectAnchors(ctx context.Context, tx anchorStore) (map[string]bool, error) {
-	projects, err := s.projectAgents(ctx, tx)
+// Transfer every store. Only project agents absent from the authenticated
+// serving snapshot can be left out of the activation configuration.
+func (s *anchorSession) transferProjectState(ctx context.Context, tx anchorStore, known map[string]agentRow, out recoveryObject) error {
+	projects, err := tx.ListWorkspaceProjects(ctx, s.slug)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	archived := map[string]bool{}
-	for id, project := range projects {
-		if project.OwnerUID == s.uid && project.Agent != nil && (str(project.Status) == "archived" || str(project.CommercialLifecycleStatus) == "archived") {
-			archived[id] = true
+	creds, err := tx.ProjectAgents(ctx, s.uid)
+	if err != nil {
+		return err
+	}
+	rows, _ := usersnapshot.Agents(projects, creds, s.uid)
+	serving := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		serving[stringField(row, "projectId")] = usersnapshot.Serves(row)
+	}
+	var archived, inactive []string
+	for _, pr := range projects {
+		id := "octogee-" + s.slug + "-proj-" + pr.ProjectSlug + "-coach"
+		if _, ok := known[id]; !ok || pr.OwnerUID != s.uid {
+			continue
+		}
+		if pr.Agent != nil && (str(pr.Status) == "archived" || str(pr.CommercialLifecycleStatus) == "archived") {
+			archived = append(archived, id)
+		} else if !serving[pr.ProjectSlug] {
+			inactive = append(inactive, id)
 		}
 	}
-	return archived, nil
+	if len(archived) > 0 {
+		slices.Sort(archived)
+		out["archivedAgentIds"] = archived
+	}
+	if len(inactive) > 0 {
+		slices.Sort(inactive)
+		out["inactiveProjectAgentIds"] = inactive
+	}
+	return nil
 }

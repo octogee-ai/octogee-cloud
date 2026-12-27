@@ -168,10 +168,10 @@ func TestPostgresBuilderReturn(t *testing.T) {
 	anchorCall(t, store, src, read, 403)
 }
 
-func TestPostgresHandoffKeepsFailedActivationInRequiredRoster(t *testing.T) {
+func TestPostgresHandoffRetainsInactiveProjectWithoutActivatingIt(t *testing.T) {
 	for _, class := range []string{"shared", "isolated"} {
 		t.Run(class, func(t *testing.T) {
-			store, src, _, coach, project := postgresHandoff(t, class)
+			store, src, dst, coach, project := postgresHandoff(t, class)
 			err := store.Store.Workspaces.PatchProject(t.Context(), "alice", "app1", recoveryObject{
 				"status": "building", "archived": false, "commercialLifecycleStatus": "active",
 				"agent": recoveryObject{"enabled": true, "status": "error"},
@@ -185,7 +185,24 @@ func TestPostgresHandoffKeepsFailedActivationInRequiredRoster(t *testing.T) {
 			}
 			got := anchorCall(t, store, src, read, 200)
 			if got["archivedAgentIds"] != nil || !sameRecoveryValue(got["anchors"], []any{anchorWire(coach), anchorWire(project)}) {
-				t.Fatalf("failed activation made a live store optional: %v", got)
+				t.Fatalf("lost or archived live store: %v", got)
+			}
+			if !sameRecoveryValue(got["inactiveProjectAgentIds"], []string{project.AgentID}) {
+				t.Fatal("failed activation required a runtime entry", got)
+			}
+			if class == "isolated" {
+				// The receiver cannot take custody until the assignment is quiesced.
+				anchorCall(t, store, dst, read, 403)
+				return
+			}
+			target := anchorCall(t, store, dst, recoveryObject{"migrationId": "mig-test"}, 200)
+			if !sameRecoveryValue(target["inactiveProjectAgentIds"], []string{project.AgentID}) {
+				t.Fatal("target activation scope changed", target)
+			}
+			anchorCall(t, store, dst, recoveryObject{"uid": "u1", "assignmentEpoch": 2, "assignmentState": "quiescing", "migration": target["migration"], "anchors": []any{anchorWire(coach)}, "configuredAgentIds": []string{coach.AgentID}}, 204)
+			stores, err := store.Store.AgentStores.List(t.Context(), "u1")
+			if err != nil || len(stores) != 2 {
+				t.Fatal("partial target report pruned retained project", err)
 			}
 		})
 	}

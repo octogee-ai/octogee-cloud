@@ -188,7 +188,7 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 		if cache := m.Lifecycle.ConfigCache; cache != nil {
 			defer cache.Invalidate()
 		}
-		ids = slices.DeleteFunc(ids, claim.archived)
+		ids = slices.DeleteFunc(ids, claim.unmounted)
 		phase = "detach"
 		if err := m.lockConfig(ctx); err != nil {
 			return err
