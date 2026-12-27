@@ -291,6 +291,28 @@ func (s gatewayStore) lockLogin(ctx context.Context, tx pgx.Tx) error {
 	return err
 }
 
+// PostgreSQL 16 serializes GRANT and REVOKE on the granted role, not
+// the login tuple. Membership cycles are forbidden, so revoking a role
+// from itself takes that lock without adding or removing any grant.
+// Use only inside the rollback-only guard. Revalidate the locked owner
+// after waiting, including SET rights and any additional memberships.
+func (s gatewayStore) lockMembership(ctx context.Context, tx pgx.Tx) (string, error) {
+	var owner string
+	if err := tx.QueryRow(ctx, `
+        SELECT DISTINCT o.rolname FROM pg_roles l
+        JOIN pg_auth_members m ON m.member=l.oid JOIN pg_roles o ON o.oid=m.roleid
+        WHERE l.rolname=$1 AND o.rolname IN ($2,$3)`,
+		s.login(), storeRole("shared", s.scope+":"+s.id), storeRole("shared", s.scope)).Scan(&owner); err != nil {
+		return "", err
+	}
+	role := pgx.Identifier{owner}.Sanitize()
+	// Suppress the expected warning about the nonexistent self-grant.
+	if _, err := tx.Exec(ctx, "SET LOCAL client_min_messages = error; REVOKE "+role+" FROM "+role); err != nil {
+		return "", err
+	}
+	return owner, nil
+}
+
 // A rollout can reuse a published Secret. Commit any budget increase before
 // standby startup, then lock and revalidate the login through the separate
 // assignment reservation. Never depend on a pending budget change to serve
@@ -303,7 +325,11 @@ func (d *deploymentReconciler) withSharedLogin(ctx context.Context, root platfor
 	if s.owner != "shared" {
 		return errors.New("expected shared gateway")
 	}
-	return s.withAdmin(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	mode := commitChanges
+	if reserve != nil {
+		mode = reservationGuard
+	}
+	return s.withAdmin(ctx, mode, func(ctx context.Context, tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SET LOCAL search_path = pg_catalog"); err != nil {
 			return err
 		}
@@ -313,12 +339,20 @@ func (d *deploymentReconciler) withSharedLogin(ctx context.Context, root platfor
 		if err := d.checkWrite(ctx, root); err != nil {
 			return err
 		}
+		var lockedOwner string
 		if reserve == nil {
 			if _, err := s.capLogin(ctx, tx); err != nil {
 				return err
 			}
-		} else if err := s.lockLogin(ctx, tx); err != nil {
-			return err
+		} else {
+			if err := s.lockLogin(ctx, tx); err != nil {
+				return err
+			}
+			owner, err := s.lockMembership(ctx, tx)
+			if err != nil {
+				return err
+			}
+			lockedOwner = owner
 		}
 		// Verify after any lock wait. A concurrent NOLOGIN, lost SET grant
 		// or hold invalidates admission, even on a retry at the new default.
@@ -328,11 +362,11 @@ func (d *deploymentReconciler) withSharedLogin(ctx context.Context, root platfor
                 l.rolcanlogin AND NOT l.rolsuper AND NOT l.rolcreaterole
                 AND l.rolconnlimit > $5 AND l.rolconnlimit <= $6
                 AND NOT o.rolcanlogin AND o.rolname IN ($3,$4)
-                AND pg_has_role(l.oid,o.oid,'SET'))
+                AND ($7::text='' OR o.rolname=$7) AND pg_has_role(l.oid,o.oid,'SET'))
             FROM pg_roles l JOIN pg_auth_members m ON m.member=l.oid
             JOIN pg_roles o ON o.oid=m.roleid WHERE l.rolname=$2`,
 			s.scope, s.login(), storeRole("shared", s.scope+":"+s.id), storeRole("shared", s.scope),
-			connectionsPerGatewayPod, 2*connectionsPerGatewayPod).Scan(&valid); err != nil {
+			connectionsPerGatewayPod, 2*connectionsPerGatewayPod, lockedOwner).Scan(&valid); err != nil {
 			return err
 		}
 		if !valid {
@@ -390,10 +424,17 @@ func connectAgentStore(ctx context.Context, raw string) (*pgx.Conn, error) {
 }
 
 func (s gatewayStore) provision(ctx context.Context, token string, check func() error) error {
-	return s.withAdmin(ctx, func(ctx context.Context, tx pgx.Tx) error { return s.issue(ctx, tx, token, check) })
+	return s.withAdmin(ctx, commitChanges, func(ctx context.Context, tx pgx.Tx) error { return s.issue(ctx, tx, token, check) })
 }
 
-func (s gatewayStore) withAdmin(ctx context.Context, run func(context.Context, pgx.Tx) error) error {
+type storeAdminMode int
+
+const (
+	commitChanges storeAdminMode = iota
+	reservationGuard
+)
+
+func (s gatewayStore) withAdmin(ctx context.Context, mode storeAdminMode, run func(context.Context, pgx.Tx) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	conn, err := connectAgentStore(ctx, s.admin)
@@ -401,7 +442,21 @@ func (s gatewayStore) withAdmin(ctx context.Context, run func(context.Context, p
 		return errors.New("store administration connection failed")
 	}
 	defer conn.Close(ctx)
-	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return run(ctx, tx) })
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := run(ctx, tx); err != nil {
+		return err
+	}
+	// The platform transaction has already reserved the roster. This
+	// separate connection held only locks. Its cleanup must never turn
+	// a successful reservation into a failed handoff.
+	if mode == reservationGuard {
+		return nil
+	}
+	return tx.Commit(ctx)
 }
 
 func (d *deploymentReconciler) prepareGateway(ctx context.Context, root platformstate.GatewayRoot) error {

@@ -114,7 +114,10 @@ async function adoptRole(client: Queryable, admin: string, role: string): Promis
   await client.query(`GRANT ${identifier(role)} TO ${identifier(admin)} WITH INHERIT TRUE, SET TRUE`);
 }
 
-async function capGatewayLoginConnections(client: Queryable, login: string, shared: boolean): Promise<void> {
+async function configureGatewayLogin(client: Queryable, login: string, token: string, shared: boolean): Promise<void> {
+  // This ALTER locks the PostgreSQL role tuple until COMMIT. Read the limit
+  // only after the lock so a hold installed while we waited takes priority.
+  await client.query(`ALTER ROLE ${identifier(login)} LOGIN PASSWORD ${literal(token)}`);
   const { rows: [role] } = await client.query<{ rolconnlimit: number }>("SELECT rolconnlimit FROM pg_roles WHERE rolname = $1", [login]);
   // Both Shared pods authenticate as the same login during replacement.
   const budget = shared ? 2 * CONNECTIONS_PER_GATEWAY_POD : CONNECTIONS_PER_GATEWAY_POD;
@@ -480,8 +483,7 @@ function createSingleCellCredentialProvisioner(adminDsn: string, clientDsn: stri
       if (sharedOwner) await isolateSharedRole(client, owner);
       await grantDatabaseAccess(client, database, owner);
       await grantGatewayOwner(client, login, owner, unclaimedRole, Boolean(identity.user));
-      await client.query(`ALTER ROLE ${identifier(login)} LOGIN PASSWORD ${literal(identity.token)}`);
-      await capGatewayLoginConnections(client, login, sharedOwner);
+      await configureGatewayLogin(client, login, identity.token, sharedOwner);
       await client.query(`ALTER ROLE ${identifier(login)} SET role = ${literal(owner)}`);
       if (identity.user) {
         await claimNeutralStores(client, unclaimedRole, owner);

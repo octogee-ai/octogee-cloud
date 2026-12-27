@@ -2,21 +2,25 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
@@ -840,6 +844,58 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 			assertUnchanged(t, f, migs, states, markers, owners)
 		})
 	}
+
+	t.Run("membership protected during reservation", func(t *testing.T) {
+		f := newFixture(t, true, true, false)
+		_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 80")
+		check(t, err)
+		defer func() {
+			_, err := pool.Exec(ctx, "GRANT "+owner+" TO "+login+" WITH SET TRUE")
+			check(t, err)
+		}()
+		disable := func(ctx context.Context) error {
+			_, err := pool.Exec(ctx, "SET LOCAL lock_timeout='300ms'; GRANT "+owner+" TO "+login+" WITH SET FALSE")
+			return err
+		}
+		attempted := false
+		err = f.d.withSharedLogin(ctx, *f.root, func(ctx context.Context) error {
+			attempted = true
+			err := disable(ctx)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+				return fmt.Errorf("expected SET revoke to wait for reservation, got %v", err)
+			}
+			return nil
+		})
+		check(t, err)
+		if !attempted {
+			t.Fatal("reservation not attempted")
+		}
+		check(t, disable(ctx))
+		if err := f.d.withSharedLogin(ctx, *f.root, func(context.Context) error { return nil }); err == nil {
+			t.Fatal("subsequent reservation ignored lost SET permission")
+		}
+	})
+
+	t.Run("guard disconnect after reservation", func(t *testing.T) {
+		f := newFixture(t, true, true, false)
+		_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 80")
+		check(t, err)
+		// Only this fixture's guard connection has this application name.
+		u, err := url.Parse(dsn)
+		check(t, err)
+		q := u.Query()
+		q.Set("application_name", gw)
+		u.RawQuery = q.Encode()
+		f.d.env = map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": u.String(), "OPENCLAW_AGENT_STORE_CLIENT_DSN": env["OPENCLAW_AGENT_STORE_CLIENT_DSN"]}
+		reserved := false
+		err = f.d.withSharedLogin(ctx, *f.root, func(ctx context.Context) error {
+			return pool.QueryRow(ctx, "SELECT pg_terminate_backend(pid,3000) FROM pg_stat_activity WHERE application_name=$1 AND usename=current_user AND datname=current_database()", gw).Scan(&reserved)
+		})
+		if err != nil || !reserved {
+			t.Fatalf("lost completed reservation after guard disconnected: reserved=%t error=%v", reserved, err)
+		}
+	})
 
 	t.Run("two grantors of one slot owner", func(t *testing.T) {
 		f := newFixture(t, true, true, false)
