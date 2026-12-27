@@ -113,6 +113,29 @@ func sharedAssignmentAllowsBroker(ctx context.Context, store any, bound middlewa
 	return err == nil && ok
 }
 
+// A Shared replacement reloads its agents before it can become serving.
+// Only the receiving pod with both controller records may obtain the
+// short-lived model token. Other broker operations still require serving.
+func surgeModelReceiver(ctx context.Context, store ByokBrokerStore, b middleware.BoundTenant, u *platformstate.PlatformUserRecord) bool {
+	if b.OwnerUID != "" || b.PodUID == "" || b.PodName == "" || u.Gateway == nil || u.Gateway.GatewayID != b.GatewayID || u.Slug == nil || u.OpenClaw.Status != "complete" {
+		return false
+	}
+	owner := "surge-" + b.GatewayID + "-" + b.PodUID
+	if u.Fences.Migration["operationId"] != owner || u.Fences.Migration["state"] != "moving" || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil {
+		return false
+	}
+	g, err := store.GetGatewayRoot(ctx, b.GatewayID)
+	if err != nil || g == nil || g.GatewayID != b.GatewayID || g.GatewayClass != "shared" || (g.DesiredStatus != "running" && g.DesiredStatus != "draining") || g.RuntimeRestartFence != nil || g.RetirementClaim != nil {
+		return false
+	}
+	a, err := store.GetAssignment(ctx, b.GatewayID, u.UID)
+	if err != nil || a == nil || a.UID != u.UID || a.Slug != *u.Slug || a.GatewayID != b.GatewayID || a.State != "quiescing" || a.Epoch < 0 || a.UpdatedAt <= 0 || val(a.UpdatedByOperationID) != owner {
+		return false
+	}
+	marker := a.SharedSurgeForwardRecovery
+	return marker["operationId"] == owner && marker["receivingPodUid"] == b.PodUID && marker["targetPodUid"] == b.PodUID
+}
+
 // A running inbound transfer or a specifically configured bootstrap pod can
 // precede the gateway mirror. Outbound overlap is limited to short-lived model tokens.
 func credentialOwner(ctx context.Context, store ByokBrokerStore, b middleware.BoundTenant, agent string, allowOutbound bool) (*platformstate.PlatformUserRecord, bool) {
@@ -134,7 +157,7 @@ func credentialOwner(ctx context.Context, store ByokBrokerStore, b middleware.Bo
 		if sharedAssignmentAllowsBroker(ctx, store, b, u) {
 			return u, false
 		}
-		if allowOutbound && migratingTo(ctx, store, u.UID, b.GatewayID, "fromGatewayId") {
+		if allowOutbound && (surgeModelReceiver(ctx, store, b, u) || migratingTo(ctx, store, u.UID, b.GatewayID, "fromGatewayId")) {
 			return u, true
 		}
 		return nil, false

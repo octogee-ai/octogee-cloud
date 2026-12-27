@@ -743,6 +743,146 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 		}
 	}
 
+	t.Run("resume interrupted handoff on the same standby", func(t *testing.T) {
+		f := newFixture(t, true, true, true)
+		f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
+		check(t, f.cache.SyncOnce(ctx))
+		base := f.d.surge.Transport
+		receipts := map[string]string{"alice": deadOwner}
+		standby := deadUID
+		source := []string{"bob"}
+		target := []string{"alice"}
+		pins := []string{"alice"}
+		released := false
+		activated := []string{}
+		var phases []string
+		f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			switch req.URL.Path {
+			case "/surge-ready":
+				if !released {
+					return base.RoundTrip(req)
+				}
+				w.WriteString(`{"handoffReleased":true,"openclawUp":true}`)
+			case "/fleet-state/" + gw:
+				pod, mounted, migrating, finished := standby, target, pins, receipts
+				if req.URL.Host == "10.0.0.1:3003" {
+					pod, mounted, migrating, finished = sourceUID, source, []string{}, nil
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"gatewayId": gw, "podUid": pod, "startedAt": 20000, "status": "ready", "version": "876d077-oc2026.12.16", "customers": mounted, "migratingIn": migrating, "finishedImports": finished})
+			case "/scheduler/" + gw, "/prepare-rsync-import/" + gw, "/activate-import/" + gw:
+				var b struct{ Slug, MigrationID, Phase, Mode string }
+				_ = json.NewDecoder(req.Body).Decode(&b)
+				if b.Phase == "activate" && released {
+					activated = append(activated, b.Slug)
+					_ = json.NewEncoder(w).Encode(surge.SchedulerMigrationResult{OperationID: b.MigrationID, Phase: b.Phase, Drained: true, AgentIDs: []string{"octogee-" + b.Slug + "-coach"}})
+					break
+				}
+				if b.Slug != "bob" {
+					t.Fatalf("replayed completed import for %s", b.Slug)
+				}
+				if b.Phase == "" {
+					if req.URL.Path == "/activate-import/"+gw && b.MigrationID == deadOwner {
+						b.Mode = "activate"
+					}
+					phases = append(phases, b.Mode)
+					w.WriteHeader(http.StatusConflict)
+					w.WriteString(`{"error":"fixture-stop"}`)
+					break
+				}
+				phases = append(phases, b.Phase)
+				ids := []string{"octogee-bob-coach"}
+				result := surge.SchedulerMigrationResult{OperationID: b.MigrationID, Phase: b.Phase, Drained: true, AgentIDs: ids}
+				if b.Phase == "export" {
+					result.Snapshot = &surge.SchedulerSnapshot{Version: 1, OperationID: b.MigrationID, AgentIDs: ids, Jobs: []any{}, Scratch: []any{}}
+				}
+				_ = json.NewEncoder(w).Encode(result)
+			default:
+				return base.RoundTrip(req)
+			}
+			return w.Result(), nil
+		})
+		refuse := func() {
+			t.Helper()
+			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || len(*f.quiesceCalls) != 0 || len(*f.handoffs) != 0 || len(phases) != 0 {
+				t.Fatalf("unproven handoff proceeded: %v", err)
+			}
+		}
+		receipts["alice"] = targetOwner
+		refuse()
+		receipts["alice"] = deadOwner
+		standby = targetUID
+		refuse()
+		standby = deadUID
+		source = []string{"alice", "bob"}
+		refuse()
+		source = []string{"bob"}
+		pins = []string{}
+		refuse()
+		pins = []string{"alice"}
+		source = []string{}
+		refuse()
+		source = []string{"bob"}
+		target = []string{"alice", "eve"}
+		refuse()
+		target = []string{"alice"}
+		// A matching import without a durable forward marker is insufficient.
+		source = []string{}
+		target = []string{"alice", "bob"}
+		pins = target
+		receipts["bob"] = deadOwner
+		refuse()
+		delete(receipts, "bob")
+		target = []string{"alice"}
+		pins = target
+		source = []string{"bob"}
+		err := f.d.sharedReadiness(ctx, *f.root, payload)
+		if err == nil || !strings.Contains(err.Error(), "fixture-stop") || !reflect.DeepEqual(phases, []string{"export", "stage", "keys"}) || len(*f.quiesceCalls) != 1 || (*f.quiesceCalls)[0].slug != "bob" || len(*f.handoffs) != 0 {
+			t.Fatalf("pending transfer not safely resumed: %v, phases=%v quiesce=%v", err, phases, *f.quiesceCalls)
+		}
+		// An unfinished publication has a pin but no completion receipt.
+		// Its final import must still run, without sending keys again.
+		pins = []string{"alice", "bob"}
+		source = []string{}
+		phases = nil
+		err = f.d.sharedReadiness(ctx, *f.root, payload)
+		if err == nil || !strings.Contains(err.Error(), "fixture-stop") || !reflect.DeepEqual(phases, []string{"activate"}) || len(*f.handoffs) != 0 {
+			t.Fatalf("pending publication not retried: %v, phases=%v", err, phases)
+		}
+		// Simulate the final import succeeding while its reply was lost.
+		// No scheduler or import work should be repeated before release.
+		source = []string{}
+		target = []string{"bob", "alice"}
+		pins = target
+		receipts["bob"] = deadOwner
+		check(t, f.d.sharedReadiness(ctx, *f.root, payload))
+		if len(*f.handoffs) != 1 || len(phases) != 1 || len(*f.quiesceCalls) != 1 {
+			t.Fatalf("completed imports replayed or not released: handoffs=%v phases=%v quiesce=%v", *f.handoffs, phases, *f.quiesceCalls)
+		}
+
+		// The gateway clears completed pins only after assignments serve.
+		released = true
+		f.tr.pods = []kube.K8sObject{sharedFixturePod(gw, "pod-dead", deadUID, "10.0.0.3", "rs-2", "rs-2-uid", "hash-2", tag, edgeTag, true)}
+		check(t, f.cache.SyncOnce(ctx))
+		receipts["bob"] = targetOwner
+		if err := f.d.activateShared(ctx, *f.root); err == nil || len(activated) > 0 {
+			t.Fatal("released scheduler with foreign receipt")
+		}
+		receipts["bob"] = deadOwner
+		check(t, f.d.activateShared(ctx, *f.root))
+		if len(activated) != 2 {
+			t.Fatalf("scheduler activation missing: %v", activated)
+		}
+		rows, err := f.db.Gateways.ListAssignments(ctx, gw, 0)
+		check(t, err)
+		for _, a := range rows {
+			if a.State != "serving" || a.SharedSurgeForwardRecovery != nil {
+				t.Fatalf("did not restore serving assignment for %s", a.Slug)
+			}
+		}
+
+	})
+
 	for _, tc := range []struct {
 		name           string
 		partialForward bool

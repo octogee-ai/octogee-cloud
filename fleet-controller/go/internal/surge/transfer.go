@@ -30,6 +30,24 @@ func (c *SurgeRuntimeClient) TransferShared(ctx context.Context, in SurgeUserTra
 	if !slugRe.MatchString(in.Slug) || in.GatewayID == "" || in.SourcePod.UID == "" || in.TargetPod.UID == "" || in.SourcePod.UID == in.TargetPod.UID || net.ParseIP(in.SourcePod.PodIP) == nil || net.ParseIP(in.TargetPod.PodIP) == nil || in.SourcePod.PodIP == in.TargetPod.PodIP || in.MigrationID != "surge-"+in.GatewayID+"-"+in.TargetPod.UID {
 		return errors.New("invalid shared migration identity")
 	}
+	// The gateway revalidates its pending journal and source receipt.
+	// The source has already detached, so never start another export.
+	if in.ResumeFinal {
+		if err := check(ctx); err != nil {
+			return err
+		}
+		var receipt importReceipt
+		client := *c
+		client.Timeout = 45 * time.Minute
+		_, err := client.signedPost(ctx, in.TargetPod, in.GatewayID, "/activate-import/"+in.GatewayID, in.MigrationID, map[string]any{"slug": in.Slug, "migrationId": in.MigrationID}, &receipt)
+		if err != nil {
+			return fmt.Errorf("resume standby publication: %w", err)
+		}
+		if receipt.Imported == nil || !*receipt.Imported || receipt.MigrationID != in.MigrationID || receipt.Slug != in.Slug {
+			return errors.New("invalid standby activation receipt")
+		}
+		return nil
+	}
 	for _, mode := range []string{"keys", "final"} {
 		if err := c.transferMode(ctx, in, mode, check, nil); err != nil {
 			return err

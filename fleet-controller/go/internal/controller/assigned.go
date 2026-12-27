@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -70,6 +71,32 @@ func (d *deploymentReconciler) verifySurgeBuild(ctx context.Context, root platfo
 	return nil
 }
 
+// Export detaches the source before the standby confirms activation.
+// An owned pin permits resuming that publication, never skipping it.
+func (s *sharedSession) surgeRoster(source, target *surge.SurgePodHealth) bool {
+	pins := target.MigratingIn
+	if len(source.MigratingIn) != 0 || len(target.MountedCustomers) != len(target.FinishedImports) {
+		return false
+	}
+	if len(pins) == 0 {
+		return len(target.MountedCustomers) == 0 && s.exactRoster(source.MountedCustomers)
+	}
+	if !source.BoundReady() || !target.BoundStandby() || !s.exactRoster(slices.Concat(source.MountedCustomers, pins)) {
+		return false
+	}
+	for _, slug := range target.MountedCustomers {
+		if !target.StandbyImport(slug, s.owner()) {
+			return false
+		}
+	}
+	for _, a := range s.rows {
+		if slices.Contains(pins, a.Slug) && (!s.owns(a) || a.SharedSurgeForwardRecovery == nil) {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *deploymentReconciler) assignedSurge(ctx context.Context, s *sharedSession, payload map[string]any, observed []surge.SurgePod, source, target surge.SurgePod) error {
 	id := s.root.GatewayID
 	if err := d.verifySurgeBuild(ctx, s.root, payload, source, target); err != nil {
@@ -88,19 +115,8 @@ func (d *deploymentReconciler) assignedSurge(ctx context.Context, s *sharedSessi
 	}
 	tag := textField(payload, "imageTag")
 	ref, _, _ := strings.Cut(tag, "@")
-	if th.Version != ref && th.Version != tag || !sh.HandoffReleased || sh.Status != "ready" || !s.exactRoster(sh.MountedCustomers) || len(sh.MigratingIn) > 0 || len(th.MigratingIn) > 0 {
+	if th.Version != ref && th.Version != tag || !sh.HandoffReleased || sh.Status != "ready" || !s.surgeRoster(sh, th) {
 		return errors.New("waiting for exact signed surge rosters")
-	}
-	for _, slug := range th.MountedCustomers {
-		owned := false
-		for _, a := range s.rows {
-			if a.Slug == slug && s.owns(a) && a.SharedSurgeForwardRecovery != nil {
-				owned = true
-			}
-		}
-		if !owned {
-			return errors.New("unowned user on standby")
-		}
 	}
 	if _, err := d.freshPods(ctx, id, observed); err != nil {
 		return err
@@ -130,8 +146,17 @@ func (d *deploymentReconciler) assignedSurge(ctx context.Context, s *sharedSessi
 		ListPods: func(ctx context.Context, id string) (surge.SurgePodSnapshot, error) {
 			return d.freshPods(ctx, id, observed)
 		},
-		ReadPodHealth: d.surge.ReadPodHealth,
-		Scheduler:     d.surge.CallSchedulerMigration,
+		ReadPodHealth: func(ctx context.Context, p surge.SurgePod, id string) (*surge.SurgePodHealth, error) {
+			current, err := d.surge.ReadPodHealth(ctx, p, id)
+			if err != nil {
+				return nil, err
+			}
+			if current.HandoffReleased || current.Version != th.Version || !s.surgeRoster(sh, current) {
+				return nil, errors.New("standby roster changed before transfer")
+			}
+			return current, nil
+		},
+		Scheduler: d.surge.CallSchedulerMigration,
 		TransferUser: func(ctx context.Context, req surge.SurgeUserTransferReq) error {
 			if err := check(ctx); err != nil {
 				return err
@@ -153,11 +178,44 @@ func (d *deploymentReconciler) assignedSurge(ctx context.Context, s *sharedSessi
 			if err := d.verifySurgeBuild(ctx, s.root, payload, source, target); err != nil {
 				return err
 			}
+			if len(th.MigratingIn) > 0 {
+				current, err := d.surge.ReadPodHealth(ctx, p, id)
+				if err != nil {
+					return err
+				}
+				for _, slug := range th.MigratingIn {
+					if !current.StandbyImport(slug, mig) {
+						return errors.New("lost completed standby import")
+					}
+				}
+			}
 			return d.surge.CompleteSurgeHandoff(ctx, p, id, mig)
 		},
 	}
 	_, err = surge.OrchestrateSurgeHandoff(ctx, deps, id, target.Image)
 	return err
+}
+
+// A released standby may retain import pins until its assignments serve.
+// Only the matching pod's completed imports can cross this boundary.
+func (s *sharedSession) completedPins(h *surge.SurgePodHealth) bool {
+	if len(h.MigratingIn) != len(h.FinishedImports) {
+		return false
+	}
+	if len(h.MigratingIn) == 0 {
+		return true
+	}
+	if !h.BoundImportPins() {
+		return false
+	}
+	seen := make(map[string]bool)
+	for _, slug := range h.MigratingIn {
+		if seen[slug] || h.FinishedImports[slug] != s.owner() || !slices.Contains(h.MountedCustomers, slug) {
+			return false
+		}
+		seen[slug] = true
+	}
+	return true
 }
 
 func (d *deploymentReconciler) activateShared(ctx context.Context, root platformstate.GatewayRoot) error {
@@ -191,7 +249,7 @@ func (d *deploymentReconciler) activateShared(ctx context.Context, root platform
 	if err != nil {
 		return err
 	}
-	if !health.HandoffReleased || health.Status != "ready" || !s.exactRoster(health.MountedCustomers) || len(health.MigratingIn) > 0 {
+	if !health.HandoffReleased || health.Status != "ready" || !s.exactRoster(health.MountedCustomers) || !s.completedPins(health) {
 		return errors.New("waiting for assigned roster on released target")
 	}
 	for _, a := range s.rows {
