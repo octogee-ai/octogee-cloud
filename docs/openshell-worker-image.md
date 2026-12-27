@@ -37,6 +37,8 @@ Use a trusted clean offline Debian 13 amd64 GCE root filesystem compatible with 
 desktop/image/openshell-worker/stage-image.sh /mnt/worker-candidate
 ```
 
+After independent approval and a separate pin review, install the runtime as described above and [verify the staged files](openshell-offline-release.md#verify-the-staged-worker-files-after-the-pin-review) against both review records on a read-only mount. Keep an unpinned candidate offline.
+
 Inspect guest networking independently with the masked guest agents. The unit denies general IP access, permits only 127.0.0.1 for the internal channel plus metadata, the restricted Google APIs VIPs and the TEST pod range, and limits worker resources. The [Terraform firewall](../terraform/openshell-test/workers.tf) governs ports. Confirm the effective systemd sandbox, Secure Boot, absence of SSH and metadata script execution, and boot failure with no listener on an unqualified image.
 
 ## Prepare the state volume offline

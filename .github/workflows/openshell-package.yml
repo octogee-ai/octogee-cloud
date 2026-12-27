@@ -1,0 +1,36 @@
+name: Reproduce OpenShell workspace package
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/openshell-package.yml'
+      - 'desktop/image/openshell-worker/**'
+      - 'docs/openshell-releases/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8f39918468649d42dbf03798c0966349613b7c58
+          path: .worker-source
+          sparse-checkout: desktop/image/openshell-worker
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Prepare verifier
+        run: |
+          python3 -m venv "$RUNNER_TEMP/worker-venv"
+          "$RUNNER_TEMP/worker-venv/bin/python" -m pip install --only-binary=:all: cryptography==51.0.1
+          echo "$RUNNER_TEMP/worker-venv/bin" >> "$GITHUB_PATH"
+      - name: Compare two clean assemblies against the recorded request
+        run: |
+          shellcheck desktop/image/openshell-worker/reproduce.sh
+          bash desktop/image/openshell-worker/reproduce.sh .worker-source
