@@ -255,3 +255,48 @@ func TestIsolatedTargetOutlastsAPlatformRestart(t *testing.T) {
 		}
 	})
 }
+
+func TestImportStopsWhenTheTargetChangesDuringAnOutage(t *testing.T) {
+	for _, change := range []string{"nothing", "assigned", "mounted"} {
+		for _, mode := range []string{"keys", "pre"} {
+			t.Run(change+" "+mode, func(t *testing.T) {
+				root, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				target, _ := retainedBuilderTarget(t, root, 1, "lease-1", "mig", nil)
+				synctest.Test(t, func(t *testing.T) {
+					outage := platformOutage(8*time.Second, func() (int, string, error) { return http.StatusServiceUnavailable, "{}", nil })
+					down := false
+					target.Lifecycle.Broker = NewProvisionerBroker("builder", "builder", target.LookupEnv, &http.Client{Transport: platformAnswers(func(path string) (int, string, error) {
+						if status, body, err := outage(path); status != 0 || err != nil {
+							down = true
+							if change == "mounted" {
+								target.Runtime.MarkMounted("alice")
+							}
+							return status, body, err
+						}
+						switch {
+						case path == "/internal/fleet/user-snapshot":
+							return http.StatusOK, `{"user":{"uid":"u1","slug":"alice","gatewayId":"shared-a","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture"}}`, nil
+						case path == "/internal/fleet/assignment-roster" && down && change == "assigned":
+							return http.StatusOK, `{"assignments":[{"uid":"u1","epoch":1,"state":"serving"}]}`, nil
+						case path == "/internal/fleet/assignment-roster":
+							return http.StatusOK, `{"assignments":[]}`, nil
+						}
+						return http.StatusNotFound, "{}", nil
+					})})
+					scope := transferScope{"mig", "alice", mode}
+					claim, err := target.transferClaim(t.Context(), scope, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					current := target.sessionCurrent(t.Context(), &rsyncImportSession{transferScope: scope, finalClaim: &claim})
+					if !down || current != (change == "nothing") {
+						t.Fatalf("outage %v, import continues %v", down, current)
+					}
+				})
+			})
+		}
+	}
+}
