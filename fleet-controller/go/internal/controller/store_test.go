@@ -71,6 +71,48 @@ func (s *storeGrantTrace) Exec(ctx context.Context, stmt string, args ...any) (p
 	return s.Tx.Exec(ctx, stmt, args...)
 }
 
+func TestPostgresGatewayStoreRefreshLimits(t *testing.T) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
+	}
+	ctx := t.Context()
+	conn, err := connectAgentStore(ctx, dsn)
+	if err != nil {
+		t.Fatal("test database unavailable")
+	}
+	defer conn.Close(ctx)
+	for _, tc := range []struct {
+		owner       string
+		prior, want int
+	}{
+		{"shared", -1, 80}, {"shared", 16, 80}, {"shared", 40, 80}, {"shared", 100, 80}, {"shared", 64, 64},
+		{"shared", 24, 24}, {"shared", 0, 0}, {"unclaimed", 16, 40}, {"unclaimed", 80, 40},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", tc.owner, tc.prior), func(t *testing.T) {
+			tx, err := conn.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			s := gatewayStore{id: fmt.Sprintf("fixture-%d", time.Now().UnixNano()), scope: conn.Config().Database, owner: tc.owner}
+			if _, err := tx.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN CONNECTION LIMIT %d", pgx.Identifier{s.login()}.Sanitize(), tc.prior)); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.issue(ctx, tx, "fixture-refresh", func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			var got int
+			if err := tx.QueryRow(ctx, "SELECT rolconnlimit FROM pg_roles WHERE rolname=$1", s.login()).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("login limit %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestPostgresGatewayStore(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -111,7 +153,7 @@ func TestPostgresGatewayStore(t *testing.T) {
 		}
 	}
 	read()
-	if limit != 40 || owner != storeRole("shared", s.scope+":"+s.id) {
+	if limit != 80 || owner != storeRole("shared", s.scope+":"+s.id) {
 		t.Fatal("gateway role was not scoped to shared slot")
 	}
 	refresh := func(membership, database int) {
@@ -124,20 +166,9 @@ func TestPostgresGatewayStore(t *testing.T) {
 			t.Fatalf("owner grant writes: membership=%d database=%d, want %d and %d", trace.membership, trace.database, membership, database)
 		}
 	}
-	// On refresh the old default and unbounded logins move to the current
-	// budget. A tighter operator setting and the migration hold must survive.
-	budget := limit
-	for _, tc := range []struct{ before, want int }{
-		{-1, budget}, {16, budget}, {budget + 1, budget}, {3, 3}, {24, 24}, {budget, budget}, {0, 0},
-	} {
-		if _, err := tx.Exec(ctx, fmt.Sprintf("ALTER ROLE %s CONNECTION LIMIT %d", pgx.Identifier{s.login()}.Sanitize(), tc.before)); err != nil {
-			t.Fatal(err)
-		}
-		refresh(0, 0)
-		read()
-		if limit != tc.want {
-			t.Fatalf("refreshed limit %d to %d, want %d", tc.before, limit, tc.want)
-		}
+	// Keep the migration hold through every grant repair below.
+	if _, err := tx.Exec(ctx, "ALTER ROLE "+pgx.Identifier{s.login()}.Sanitize()+" CONNECTION LIMIT 0"); err != nil {
+		t.Fatal(err)
 	}
 	qOwner, qDB := pgx.Identifier{owner}.Sanitize(), pgx.Identifier{s.scope}.Sanitize()
 	for _, privilege := range []string{"CONNECT", "CREATE"} {

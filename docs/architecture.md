@@ -269,10 +269,14 @@ its desired state, including recreating a preempted virtual machine.
 | Users, gateways, assignments, operations journal, schedule and VM approval ledgers, platform configuration | PostgreSQL, through `core/go/platformstate/` (Go services) and `PlatformStateStore` in `core/src/platform-state/` (TypeScript libraries and tooling) |
 | Secrets the platform creates | AAD-encrypted rows in PostgreSQL (including encrypted `user_secrets` and Mattermost `personal_token` bound to `${table}:${uid}:${secretId}`) under the root key / Cloud KMS, or Google Secret Manager |
 | Provisioning specs, work, encrypted chat credentials and legacy Git key holders | The provisioning service's PostgreSQL schema |
-| Each agent's store | Horizontal PostgreSQL agent-store cells (`agentStoreShardId` `agent_store_01..N`, ~1,750 users per cell via a least-loaded sticky allocator, with same-cell Shared placement). Each Shared gateway slot uses its own `octogee_shared_<hash>` owner role (preserving the legacy pool role only for draining pre-Wave-1 logins), per-gateway logins enforce `CONNECTION LIMIT 40`, and `CREATE ON DATABASE` is revoked on retirement and erasure. |
+| Each agent's store | Horizontal PostgreSQL agent-store cells (`agentStoreShardId` `agent_store_01..N`, ~1,750 users per cell via a least-loaded sticky allocator, with same-cell Shared placement). Each Shared gateway slot uses its own `octogee_shared_<hash>` owner role (preserving the legacy pool role only for draining pre-Wave-1 logins), gateway logins default to 80 connections for Shared and 40 for isolated, and `CREATE ON DATABASE` is revoked on retirement and erasure. |
 | Users' files and home checkpoints | S3-compatible object storage |
 | Chat history | Mattermost's own database (stock Mattermost Team Edition, under 250 human users) |
 | Repositories | Gitea |
+
+During a rolling replacement both Shared pods connect as the same PostgreSQL login. The 80-connection limit covers two 40-connection pod budgets and stays in effect after cutover. It reserves no server slots. Size the cell for concurrent replacements and other database clients.
+
+Credential refresh and assigned Shared replacement upgrade the old managed limits of 16 and 40. The controller checks the slot owner and adjusts the limit before handoff even when the gateway reuses its existing Secret. A zero-connection hold or a custom limit below 40 blocks handoff before the controller pauses builders. Other tighter custom limits stay in place and can still constrain busy replacements.
 
 The platform needs no Firebase project. `scripts/__tests__/firebase-reach.spec.ts`
 fails if a platform entrypoint loads the Firebase SDK.

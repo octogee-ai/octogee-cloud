@@ -31,12 +31,10 @@ func (s *sharedTopologyTransport) Request(_ context.Context, req kube.HTTPReques
 		}
 		return &kube.HTTPResponse{Status: http.StatusOK, Body: b}, nil
 	}
-	switch req.Path {
-	case "/apis/apps/v1/namespaces/ns/deployments/octogee-gateway-shared-a":
-		if s.dep == nil {
-			return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{}`)}, nil
-		}
+	if s.dep != nil && req.Path == "/apis/apps/v1/namespaces/ns/deployments/"+s.dep.Metadata.Name {
 		return encode(s.dep)
+	}
+	switch req.Path {
 	case "/apis/apps/v1/namespaces/ns/deployments":
 		var items []kube.K8sObject
 		if s.dep != nil {
