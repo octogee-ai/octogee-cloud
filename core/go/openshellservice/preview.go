@@ -109,7 +109,8 @@ func (s *auditSnapshot) read(ctx context.Context, tx pgx.Tx, q usage.Query, even
 		}
 		// The owner replay cap and structural checks cover all history.
 		// Only in-scope results depend on retained placement bindings.
-		inWindow := r.FromMS < q.ToMS && (r.ToMS > q.FromMS || r.FromMS == q.FromMS)
+		callbackInWindow := r.FromMS < q.ToMS && (r.ToMS > q.FromMS || r.FromMS == q.FromMS)
+		sessionInWindow := callbackInWindow
 		if nearBoundary(r, q) {
 			if boundaries == nil {
 				boundaries = boundarySessions(events)
@@ -117,10 +118,12 @@ func (s *auditSnapshot) read(ctx context.Context, tx pgx.Tx, q usage.Query, even
 			// Only a matched session can move an observation across an
 			// edge. Orphans retain their raw interval and block comparison.
 			if pair := boundaries[r.SessionID]; pair.matches(r) {
-				inWindow = pair.start.UnixMS < q.ToMS && pair.stop.UnixMS > q.FromMS
+				sessionInWindow = pair.start.UnixMS < q.ToMS && pair.stop.UnixMS > q.FromMS
 			}
 		}
-		if !inWindow {
+		// A claim touching either window must prove its own identity.
+		// A copied session ID alone cannot excuse an unmatched claim.
+		if !callbackInWindow && !sessionInWindow {
 			continue
 		}
 		key := sha256.Sum256([]byte(r.SessionID))
@@ -128,7 +131,9 @@ func (s *auditSnapshot) read(ctx context.Context, tx pgx.Tx, q usage.Query, even
 		if err != nil || r.WorkspaceID != workspace || !bytes.Equal(id, key[:]) || !bytes.Equal(binding, expected[:]) {
 			return pool.ErrConflict
 		}
-		s.receipts[r.SessionID] = r
+		if sessionInWindow {
+			s.receipts[r.SessionID] = r
+		}
 	}
 	return rows.Err()
 }

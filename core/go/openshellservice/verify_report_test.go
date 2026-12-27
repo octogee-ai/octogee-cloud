@@ -246,6 +246,21 @@ func previewAudits(t *testing.T, s *Service, a UsageArchive, q usage.Query, proo
 		if err != nil || next.AuditMS != 0 || next.BuilderSeconds != "1.150" {
 			t.Fatal("prior boundary receipt rejected following window", err)
 		}
+		// A different claim cannot borrow the previous session to move
+		// its own point observation out of the opening window.
+		s.mustExec(t, ctx, `INSERT INTO openshell_test.runtime_claims
+			SELECT sha256('copy'::bytea),binding,completed,result FROM openshell_test.runtime_claims
+			WHERE id=sha256('b'::bytea)`)
+		if _, err := a.PreviewAudit(ctx, right, proofs, p); !errors.Is(err, pool.ErrConflict) {
+			t.Errorf("duplicate boundary result under another claim: %v", err)
+		}
+		s.mustExec(t, ctx, `DELETE FROM openshell_test.runtime_claims WHERE id=sha256('copy'::bytea)`)
+		s.mustExec(t, ctx, `UPDATE openshell_test.runtime_claims SET binding='wrong' WHERE id=sha256('b'::bytea)`)
+		if _, err := a.PreviewAudit(ctx, right, proofs, p); !errors.Is(err, pool.ErrConflict) {
+			t.Errorf("boundary claim with mismatched assignment: %v", err)
+		}
+		s.mustExec(t, ctx, `DELETE FROM openshell_test.runtime_claims WHERE id=sha256('b'::bytea)`)
+		add("b", 2001, 2001)
 		add("orphan", 2001, 2001)
 		if _, err := a.PreviewAudit(ctx, right, proofs, p); err == nil {
 			t.Fatal("unmatched boundary receipt ignored")
