@@ -456,6 +456,7 @@ type SleepWakeStore interface {
 	RequestMattermostWake(ctx context.Context, gatewayID string, nowMs int64) error
 	CheckWakePreconditions(ctx context.Context, gatewayID, reason string) (*WakePreconditionState, error)
 	CheckSleepPreconditions(ctx context.Context, gatewayID string) (*WakePreconditionState, error)
+	WithPreparationRoot(ctx context.Context, gatewayID string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error
 	GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
 	EnsureAwake(ctx context.Context, gatewayID, driver, origin string, nowMs int64) (*platformstate.GatewaySleepState, error)
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
@@ -673,6 +674,10 @@ func (s *PlatformSleepWakeStore) CheckSleepPreconditions(ctx context.Context, ga
 		return nil
 	})
 	return result, err
+}
+
+func (s *PlatformSleepWakeStore) WithPreparationRoot(ctx context.Context, gatewayID string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error {
+	return s.Store.WithPreparationRoot(ctx, gatewayID, resume)
 }
 
 func (s *PlatformSleepWakeStore) GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
@@ -1098,8 +1103,11 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 			o.log(fmt.Sprintf("[sleep-admin] cannot revalidate preparation gateway=%s: %v", gatewayID, err))
 			return
 		}
-		lease := sleepdriver.PreparationLease{Root: &live.Root, State: live.SleepState, Owner: o.ownerIdentity, GatewayOwner: ptrStringValue(pre.Root.OwnerUID)}
-		if err := sleepdriver.ResumeAfterFailedSleep(ctx, o.supervisor, target, lease, o.now().UnixMilli(), lastSeenPosts); err != nil {
+		err = o.store.WithPreparationRoot(ctx, gatewayID, func(root *platformstate.GatewayRoot, state *platformstate.GatewaySleepState) error {
+			lease := sleepdriver.PreparationLease{Root: root, State: state, Owner: o.ownerIdentity, GatewayOwner: ptrStringValue(pre.Root.OwnerUID)}
+			return sleepdriver.ResumeAfterFailedSleep(ctx, o.supervisor, target, lease, o.now().UnixMilli(), lastSeenPosts)
+		})
+		if err != nil {
 			o.log(fmt.Sprintf("[sleep-admin] resume after failed sleep gateway=%s: %v", gatewayID, err))
 			return
 		}

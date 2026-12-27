@@ -84,6 +84,14 @@ func (s *fakeSleepWakeStore) CheckSleepPreconditions(_ context.Context, gatewayI
 	return &cp, nil
 }
 
+func (s *fakeSleepWakeStore) WithPreparationRoot(ctx context.Context, gatewayID string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error {
+	live, err := s.CheckSleepPreconditions(ctx, gatewayID)
+	if err != nil {
+		return err
+	}
+	return resume(&live.Root, live.SleepState)
+}
+
 func (s *fakeSleepWakeStore) GetSleepState(_ context.Context, _ string) (*platformstate.GatewaySleepState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

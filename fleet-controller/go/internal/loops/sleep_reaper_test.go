@@ -79,6 +79,18 @@ func (s *fakeReaperStore) GetGatewayRoot(_ context.Context, gatewayID string) (*
 	return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: "running"}, nil
 }
 
+func (s *fakeReaperStore) WithPreparationRoot(ctx context.Context, gatewayID string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error {
+	state, err := s.GetSleepState(ctx, gatewayID)
+	if err != nil {
+		return err
+	}
+	root, err := s.GetGatewayRoot(ctx, gatewayID)
+	if err != nil {
+		return err
+	}
+	return resume(root, state)
+}
+
 func (s *fakeReaperStore) GetSleepState(_ context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
 	s.mu.Lock()
 	fn := s.getSleepStateFn
@@ -2311,7 +2323,7 @@ func TestIdleSleepFailedFreezeRespectsCurrentLease(t *testing.T) {
 		owner, status string
 		want          int
 	}{
-		{"leader", "running", 1}, {"successor", "running", 0}, {"leader", "stopped", 0},
+		{"leader", "running", 1}, {"successor", "running", 0}, {"leader", "stopped", 0}, {"leader", "stop-during-read", 0},
 	} {
 		t.Run(tc.owner+"-"+tc.status, func(t *testing.T) {
 			const now = int64(1798220000000)
@@ -2323,6 +2335,15 @@ func TestIdleSleepFailedFreezeRespectsCurrentLease(t *testing.T) {
 				liveStates: map[string]*platformstate.GatewaySleepState{"iso": {GatewayID: "iso", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 11, TransitionOwner: &tc.owner, TransitionDeadlineAt: &deadline}}}
 			boundary := now - 150
 			store.liveStates["iso"].ReplayFromMs = &boundary
+			if tc.status == "stop-during-read" {
+				root.DesiredStatus = "running"
+				store.getSleepStateFn = func(id string) (*platformstate.GatewaySleepState, error) {
+					stopped := root
+					stopped.DesiredStatus = "paused"
+					store.roots[id] = &stopped
+					return store.liveStates[id], nil
+				}
+			}
 			sup := &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
 				if req.SleptAtMs != boundary {
 					t.Errorf("resume from %d, want %d", req.SleptAtMs, boundary)

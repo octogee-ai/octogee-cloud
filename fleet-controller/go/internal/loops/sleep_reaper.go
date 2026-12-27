@@ -40,6 +40,7 @@ type SleepCandidate struct {
 type SleepReaperStore interface {
 	ListIdleSleepCandidates(ctx context.Context, nowMs, idleSleepMs int64) ([]SleepCandidate, error)
 	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
+	WithPreparationRoot(ctx context.Context, gatewayID string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error
 	GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
 	ResolveNextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error)
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
@@ -169,6 +170,10 @@ func (s *PlatformSleepReaperStore) GetGatewayRoot(ctx context.Context, gatewayID
 		return nil, nil
 	}
 	return s.Store.Gateways.GetRoot(ctx, gatewayID)
+}
+
+func (s *PlatformSleepReaperStore) WithPreparationRoot(ctx context.Context, gatewayID string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error {
+	return s.Store.WithPreparationRoot(ctx, gatewayID, resume)
 }
 
 func (s *PlatformSleepReaperStore) GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
@@ -514,18 +519,11 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 
 	var lastSeenPosts map[string]string
 	recoverPrep := func(reason string) {
-		root, err := r.store.GetGatewayRoot(ctx, gwID)
+		err := r.store.WithPreparationRoot(ctx, gwID, func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState) error {
+			lease := sleepdriver.PreparationLease{Root: root, State: live, Owner: r.ownerIdentity, GatewayOwner: ownerUID}
+			return sleepdriver.ResumeAfterFailedSleep(ctx, r.supervisor, target, lease, r.now().UnixMilli(), lastSeenPosts)
+		})
 		if err != nil {
-			r.warn("recheck gateway before resume", gwID, err)
-			return
-		}
-		live, err := r.store.GetSleepState(ctx, gwID)
-		if err != nil {
-			r.warn("recheck preparation before resume", gwID, err)
-			return
-		}
-		lease := sleepdriver.PreparationLease{Root: root, State: live, Owner: r.ownerIdentity, GatewayOwner: ownerUID}
-		if err := sleepdriver.ResumeAfterFailedSleep(ctx, r.supervisor, target, lease, r.now().UnixMilli(), lastSeenPosts); err != nil {
 			r.warn("resume after failed sleep", gwID, err)
 			return
 		}

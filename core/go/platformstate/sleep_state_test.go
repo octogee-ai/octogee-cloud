@@ -357,13 +357,18 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if err != nil || epoch2 != 2 {
 		t.Fatalf("BeginSleepPrep 2: epoch=%d err=%v", epoch2, err)
 	}
+	prepared, err := store.SleepState.Get(ctx, "gw-sleep-1")
+	if err != nil || prepared == nil || prepared.ReplayFromMs == nil {
+		t.Fatal("missing replay boundary", err)
+	}
+	start := prepared.ReplayFrom()
 	// A post can arrive after disconnect and before the snapshot commits.
-	for _, at := range []int64{3050, 3080} {
+	for _, at := range []int64{start, start + 1} {
 		if err := store.SleepState.RequestMattermostWake(ctx, "gw-sleep-1", at); err != nil {
 			t.Fatal(err)
 		}
 	}
-	nextWake := int64(5000)
+	nextWake := start + 2000
 	if err := store.SleepState.CommitSleeping(ctx, "gw-sleep-1", epoch1, "ps-stale", "sha-stale", 1, &nextWake, nil, 3100); !errors.As(err, &fenceErr) {
 		t.Fatalf("CommitSleeping stale epoch expected FenceMismatchError, got %v", err)
 	}
@@ -378,11 +383,11 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	}
 
 	// Due scheduled wakes uses idx_gateway_sleep_due_wake.
-	dueBefore, err := store.SleepState.ListDueScheduledWakes(ctx, 3049, 10)
+	dueBefore, err := store.SleepState.ListDueScheduledWakes(ctx, start-1, 10)
 	if err != nil || len(dueBefore) != 0 {
 		t.Fatalf("ListDueScheduledWakes before due = %+v err=%v", dueBefore, err)
 	}
-	dueAt, err := store.SleepState.ListDueScheduledWakes(ctx, 3050, 10)
+	dueAt, err := store.SleepState.ListDueScheduledWakes(ctx, start, 10)
 	if err != nil || len(dueAt) != 1 || dueAt[0].GatewayID != "gw-sleep-1" {
 		t.Fatalf("ListDueScheduledWakes at due = %+v err=%v", dueAt, err)
 	}
@@ -421,7 +426,7 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if err != nil || epoch3Claimed != 4 {
 		t.Fatalf("ClaimExpiredWaking: epoch=%d err=%v", epoch3Claimed, err)
 	}
-	if st, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || st == nil || st.ReplayFrom() != 3000 || st.LastStateChangeAt != 6000 || st.TransitionStartedAt == nil || *st.TransitionStartedAt != 6600 || st.TransitionDeadlineAt == nil || *st.TransitionDeadlineAt != 7000 {
+	if st, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || st == nil || st.ReplayFrom() != start || st.LastStateChangeAt != 6000 || st.TransitionStartedAt == nil || *st.TransitionStartedAt != 6600 || st.TransitionDeadlineAt == nil || *st.TransitionDeadlineAt != 7000 {
 		t.Fatalf("after ClaimExpiredWaking = %+v err=%v", st, err)
 	}
 	mustFence("CommitAwake stale epoch3", store.SleepState.CommitAwake(ctx, "gw-sleep-1", epoch3, "http://10.4.0.21:3001", 6650))
@@ -602,14 +607,22 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	current, err := store.SleepState.Get(ctx, "gw-sleep-1")
+	if err != nil || current == nil {
+		t.Fatal(err)
+	}
+	// A slow legacy controller must not move the cutoff into a previous cycle.
+	if current.ReplayFrom() < posted {
+		t.Errorf("slow controller admitted previous cycle: %d < %d", current.ReplayFrom(), posted)
+	}
 	// A delayed writer from the previous cycle must not wake this one.
-	if err := store.SleepState.RequestMattermostWake(ctx, "gw-sleep-1", 7050); err != nil {
+	if err := store.SleepState.RequestMattermostWake(ctx, "gw-sleep-1", posted-1); err != nil {
 		t.Fatal(err)
 	}
 	if cur, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || cur == nil || cur.NextScheduledWakeAt != nil {
 		t.Errorf("prior cycle scheduled a stale wake: %+v err=%v", cur, err)
 	}
-	if err := store.SleepState.RequestMattermostWake(ctx, "gw-sleep-1", 7350); err != nil {
+	if err := store.SleepState.RequestMattermostWake(ctx, "gw-sleep-1", current.ReplayFrom()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Pool().Exec(ctx, Qualify(`UPDATE $schema.gateway_sleep_state
@@ -618,10 +631,10 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacy, err := store.SleepState.Get(ctx, "gw-sleep-1")
-	if err != nil || legacy == nil || legacy.ReplayFrom() != 7300 {
+	if err != nil || legacy == nil || legacy.ReplayFrom() != current.ReplayFrom() {
 		t.Fatalf("prior cycle leaked into legacy replay: %+v, err=%v", legacy, err)
 	}
-	if legacy.NextScheduledWakeAt == nil || *legacy.NextScheduledWakeAt != 7350 {
+	if legacy.NextScheduledWakeAt == nil || *legacy.NextScheduledWakeAt != current.ReplayFrom() {
 		t.Errorf("legacy commit lost pending Mattermost wake: %+v", legacy)
 	}
 	if _, err := store.Pool().Exec(ctx, Qualify("DELETE FROM $schema.gateways WHERE gateway_id = $1", store.Schema()), "gw-sleep-1"); SQLState(err) != sqlStateForeignKeyViolation {
@@ -669,5 +682,32 @@ func TestPostgresSleepDefersForUntimedOwnerAutomation(t *testing.T) {
 		if err != nil || next == nil || *next != want {
 			t.Fatalf("at %d: next=%v err=%v", now, next, err)
 		}
+	}
+}
+
+func TestPostgresSleepUpgradeAfterCommitAndRetry(t *testing.T) {
+	store, cleanup := openTestPool(t, "go_sleep_upgrade")
+	defer cleanup()
+	ctx := t.Context()
+	tx, err := store.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	// Exercise the actual upgrade SQL against a v40 snapshot and a later wake retry.
+	_, err = tx.Exec(ctx, Qualify(`SET LOCAL search_path TO $schema;
+ DROP TRIGGER gateway_replay_cycle ON gateway_sleep_state;
+ DROP FUNCTION track_gateway_replay_cycle();
+ ALTER TABLE gateway_sleep_state DROP COLUMN replay_from_ms;
+ INSERT INTO gateways(gateway_id,created_at,created_by,updated_at,updated_by,latest_release,desired_release,desired_status,config_schema_version,gateway_class,image_profile)
+ SELECT id,1000,'test',1000,'test',1,1,'running',1,'isolated','isolated' FROM (VALUES ('snapshot'),('retry')) AS ids(id);
+ INSERT INTO gateway_sleep_state(gateway_id,sleep_state,last_activity_at,last_state_change_at,last_woke_at)
+ VALUES ('snapshot','sleeping',1500,3100,NULL),('retry','waking',4500,4200,2000);`, store.Schema())+Migrations[40].SQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var accepted int
+	if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+store.Schema()+".gateway_sleep_state WHERE replay_from_ms BETWEEN 1 AND 3050").Scan(&accepted); err != nil || accepted != 2 {
+		t.Fatalf("post sent during preparation rejected after upgrade: accepted=%d err=%v", accepted, err)
 	}
 }

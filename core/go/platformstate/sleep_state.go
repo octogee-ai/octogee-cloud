@@ -262,6 +262,23 @@ func sleepStateKey(gatewayID string) RecordKey {
 	return RecordKey{Aggregate: "sleep-state", Key: gatewayID}
 }
 
+// WithPreparationRoot serializes a failed-freeze resume with stop, retirement
+// and pod replacement. A supervisor call cannot be retried by the transaction.
+// Leave the sleep row writable for incoming posts during the bounded RPC.
+func (s *Store) WithPreparationRoot(ctx context.Context, gatewayID string, resume func(*GatewayRoot, *GatewaySleepState) error) error {
+	return s.Transaction(ctx, TransactionOptions{Label: "sleep.resume-preparation", MaxAttempts: 1, IdleInTxSessionTimeout: "40s"}, func(tx *Store) error {
+		root, err := tx.Gateways.GetRootForUpdate(ctx, gatewayID)
+		if err != nil {
+			return err
+		}
+		state, err := tx.SleepState.Get(ctx, gatewayID)
+		if err != nil {
+			return err
+		}
+		return resume(root, state)
+	})
+}
+
 func (r *SleepStateRepo) Get(ctx context.Context, gatewayID string) (*GatewaySleepState, error) {
 	rows, err := SelectRecords(ctx, r.session, "sleepState.get", "SELECT * FROM $schema.gateway_sleep_state WHERE gateway_id = $1::text", gatewayID)
 	if err != nil || len(rows) == 0 {
@@ -360,7 +377,6 @@ func (r *SleepStateRepo) BeginSleepPrep(ctx context.Context, gatewayID, owner st
 			ctx,
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_state = 'sleeping_prep',
-			     replay_from_ms = $3::bigint,
 			     next_scheduled_wake_at = NULL,
 			     sleep_epoch = sleep_epoch + 1,
 			     last_state_change_at = $3::bigint,

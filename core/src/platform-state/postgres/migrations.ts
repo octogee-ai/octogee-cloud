@@ -1822,8 +1822,13 @@ CREATE TRIGGER gateway_turn_capability_keys_revision BEFORE UPDATE ON gateway_tu
 
 const GATEWAY_REPLAY_BOUNDARY = `
 ALTER TABLE gateway_sleep_state ADD COLUMN replay_from_ms bigint;
-UPDATE gateway_sleep_state SET replay_from_ms = LEAST(last_state_change_at, floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint)
-  WHERE sleep_state <> 'awake';
+-- A legacy snapshot commit or wake retry has overwritten the preparation
+-- time. Start at the previous wake (creation for a first sleep). Activity
+-- can advance even during sleep, so it cannot establish this boundary.
+UPDATE gateway_sleep_state AS s
+  SET replay_from_ms = GREATEST(1, LEAST(COALESCE(s.last_woke_at, g.created_at),
+    s.last_state_change_at, floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint))
+  FROM gateways AS g WHERE s.gateway_id = g.gateway_id AND s.sleep_state <> 'awake';
 
 -- Older controllers do not write replay_from_ms during a rolling upgrade.
 -- Preserve it across retries, but never across an awake interval.
@@ -1833,9 +1838,8 @@ BEGIN
   IF NEW.sleep_state = 'awake' THEN
     NEW.replay_from_ms := NULL;
   ELSIF OLD.sleep_state = 'awake' AND NEW.sleep_state = 'sleeping_prep' THEN
-    -- A controller ahead of the database must not move the cutoff into
-    -- the future. Keep the earlier boundary for a conservative replay.
-    NEW.replay_from_ms := LEAST(NEW.last_state_change_at, floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint);
+    -- Use the same clock as the API's durable wake writer in both directions.
+    NEW.replay_from_ms := floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint;
     NEW.next_scheduled_wake_at := NULL;
   ELSIF OLD.sleep_state = 'sleeping_prep' AND NEW.sleep_state = 'sleeping' THEN
     -- Legacy snapshot commits overwrite the wake recorded during preparation.
