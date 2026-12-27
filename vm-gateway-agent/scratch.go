@@ -7,11 +7,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"os"
 	"path"
+	"path/filepath"
+	"reflect"
 	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+)
+
+const (
+	scratchMigrateBinary      = "/usr/local/bin/octogee-vm-gateway-agent"
+	maxScratchMigrationPasses = 3
+	// Linux UIDs and GIDs are unsigned 32-bit integers, and 0xffffffff (-1) is
+	// reserved by chown(2)/fchown(2) to mean "leave unchanged".
+	maxScratchID = math.MaxUint32 - 1
 )
 
 var (
@@ -72,8 +87,10 @@ type scratchVolume struct {
 }
 
 type ScratchPermissionCache struct {
-	mu    sync.Mutex
-	ready map[string]string
+	opMu         sync.Mutex
+	mu           sync.Mutex
+	ready        map[string]string
+	onBeforeLock func()
 }
 
 func (c *ScratchPermissionCache) HasAll(entries map[string]string) bool {
@@ -104,6 +121,17 @@ func (c *ScratchPermissionCache) Record(entries map[string]string) {
 	}
 }
 
+func (c *ScratchPermissionCache) Delete(entries map[string]string) {
+	if c == nil || len(entries) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range entries {
+		delete(c.ready, k)
+	}
+}
+
 func prepareVolume(ctx context.Context, engine DockerEngine, name, vmID, root string, beforeCreate func() error) (string, bool, error) {
 	labels := map[string]string{
 		"ai.octogee.computer-id": vmID,
@@ -115,9 +143,10 @@ func prepareVolume(ctx context.Context, engine DockerEngine, name, vmID, root st
 	}
 	createdNew := false
 	if inspected.Status == http.StatusNotFound {
+		createdNew = true
 		if beforeCreate != nil {
 			if err := beforeCreate(); err != nil {
-				return "", false, err
+				return "", createdNew, err
 			}
 		}
 		created, err := engine.Request(ctx, http.MethodPost, "/volumes/create", map[string]any{
@@ -126,49 +155,73 @@ func prepareVolume(ctx context.Context, engine DockerEngine, name, vmID, root st
 			"Labels": labels,
 		}, nil)
 		if err != nil {
-			return "", false, err
+			return "", createdNew, err
 		}
 		if err := assertScratchResponse(created.Status, "create Docker scratch volume"); err != nil {
-			return "", false, err
+			return "", createdNew, err
 		}
-		createdNew = true
 		inspected, err = engine.Request(ctx, http.MethodGet, "/volumes/"+name, nil, nil)
 		if err != nil {
-			return "", false, err
+			return "", createdNew, err
 		}
 	}
 	if err := assertScratchResponse(inspected.Status, "inspect Docker scratch volume"); err != nil {
-		return "", false, err
+		return "", createdNew, err
 	}
 	vol, err := decodeDockerBody[scratchVolume](inspected)
 	if err != nil {
-		return "", false, err
+		return "", createdNew, err
 	}
 	expectedMount := fmt.Sprintf("%s/volumes/%s/_data", root, name)
 	if vol.Driver != "local" || vol.Mountpoint != expectedMount || len(vol.Options) != 0 {
-		return "", false, errors.New("scratch volume has unverified owner or backing storage")
+		return "", createdNew, errors.New("scratch volume has unverified owner or backing storage")
 	}
 	for k, v := range labels {
 		if vol.Labels[k] != v {
-			return "", false, errors.New("scratch volume has unverified owner or backing storage")
+			return "", createdNew, errors.New("scratch volume has unverified owner or backing storage")
 		}
 	}
 	return vol.Mountpoint, createdNew, nil
 }
 
+type ScratchOwnerPerm struct {
+	UID  int
+	GID  int
+	Mode os.FileMode
+}
+
 type PrepareScratchInput struct {
-	Engine       DockerEngine
-	Image        string
-	VMID         string
-	StateRoot    string
-	Names        []string
-	BeforeCreate func() error
-	ReadyCache   *ScratchPermissionCache
+	Engine        DockerEngine
+	Image         string
+	VMID          string
+	StateRoot     string
+	Names         []string
+	VolumeOwners  map[string]ScratchOwnerPerm
+	BeforeCreate  func() error
+	BeforeMigrate func(ctx context.Context) error
+	ReadyCache    *ScratchPermissionCache
 }
 
 func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error {
 	if len(input.Names) == 0 {
 		return nil
+	}
+	for _, name := range input.Names {
+		if perm, ok := input.VolumeOwners[name]; ok {
+			if !validScratchID(perm.UID) {
+				return fmt.Errorf("invalid uid %d for scratch volume %q: must be in [0, %d]", perm.UID, name, maxScratchID)
+			}
+			if !validScratchID(perm.GID) {
+				return fmt.Errorf("invalid gid %d for scratch volume %q: must be in [0, %d]", perm.GID, name, maxScratchID)
+			}
+		}
+	}
+	if input.ReadyCache != nil {
+		if input.ReadyCache.onBeforeLock != nil {
+			input.ReadyCache.onBeforeLock()
+		}
+		input.ReadyCache.opMu.Lock()
+		defer input.ReadyCache.opMu.Unlock()
 	}
 	root, err := scratchRoot(ctx, input.Engine, input.StateRoot)
 	if err != nil {
@@ -184,18 +237,34 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 	}
 	verified := make(map[string]string, len(names))
 	anyCreated := false
-	for _, name := range names {
+	for i, name := range names {
+		cacheKey := input.VMID + ":" + name
 		mountpoint, created, err := prepareVolume(ctx, input.Engine, name, input.VMID, root, input.BeforeCreate)
+		if created {
+			anyCreated = true
+			input.ReadyCache.Delete(map[string]string{cacheKey: ""})
+		}
 		if err != nil {
 			return err
 		}
-		verified[input.VMID+":"+name] = mountpoint
-		if created {
-			anyCreated = true
+		cacheVal := mountpoint
+		if perm, ok := input.VolumeOwners[input.Names[i]]; ok {
+			mode := perm.Mode
+			if mode.Perm() == 0 {
+				mode |= 0o755
+			}
+			cacheVal = fmt.Sprintf("%s#%d:%d:%04o", mountpoint, perm.UID, perm.GID, scratchPosixMode(mode))
 		}
+		verified[cacheKey] = cacheVal
 	}
 	if !anyCreated && input.ReadyCache.HasAll(verified) {
 		return nil
+	}
+	input.ReadyCache.Delete(verified)
+	if input.BeforeMigrate != nil {
+		if err := input.BeforeMigrate(ctx); err != nil {
+			return err
+		}
 	}
 
 	sum := sha256.Sum256([]byte(input.VMID))
@@ -203,22 +272,38 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 	if err := RemoveContainer(ctx, input.Engine, helper); err != nil {
 		return err
 	}
-	chownCmds := make([]string, len(names))
+	entrypoint := make([]string, 0, len(names)+2)
+	entrypoint = append(entrypoint, scratchMigrateBinary, "--migrate-scratch")
 	binds := make([]string, len(names))
 	for i, name := range names {
-		chownCmds[i] = fmt.Sprintf("chown 1000:1000 /scratch-%d; chmod 0755 /scratch-%d", i, i)
-		binds[i] = fmt.Sprintf("%s:/scratch-%d", name, i)
+		uid, gid := 1000, 1000
+		mode := os.FileMode(0o755)
+		perm, hasOwner := input.VolumeOwners[input.Names[i]]
+		if hasOwner {
+			uid, gid = perm.UID, perm.GID
+			mode = perm.Mode
+			if mode.Perm() == 0 {
+				mode |= 0o755
+			}
+		}
+		target := fmt.Sprintf("/scratch-%d", i)
+		spec := fmt.Sprintf("%s:%d:%d:%04o", target, uid, gid, scratchPosixMode(mode))
+		if !hasOwner {
+			spec += ":root"
+		}
+		entrypoint = append(entrypoint, spec)
+		binds[i] = fmt.Sprintf("%s:%s", name, target)
 	}
 	config := map[string]any{
 		"Image":           input.Image,
 		"User":            "0:0",
 		"NetworkDisabled": true,
-		"Entrypoint":      []string{"sh", "-ec", strings.Join(chownCmds, "; ")},
+		"Entrypoint":      entrypoint,
 		"HostConfig": map[string]any{
 			"Binds":          binds,
 			"ReadonlyRootfs": true,
 			"CapDrop":        []string{"ALL"},
-			"CapAdd":         []string{"CHOWN", "FOWNER"},
+			"CapAdd":         []string{"CHOWN", "FOWNER", "DAC_READ_SEARCH", "FSETID"},
 			"SecurityOpt":    []string{"no-new-privileges"},
 			"RestartPolicy":  map[string]string{"Name": "no"},
 		},
@@ -248,6 +333,807 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 	}
 	input.ReadyCache.Record(verified)
 	return opErr
+}
+
+type scratchMigrationSpec struct {
+	target    string
+	uid       int
+	gid       int
+	mode      os.FileMode
+	recursive bool
+}
+
+func scratchPosixMode(mode os.FileMode) uint32 {
+	posix := uint32(mode.Perm())
+	if mode&os.ModeSetgid != 0 {
+		posix |= syscall.S_ISGID
+	}
+	return posix
+}
+
+func validScratchID(id int) bool {
+	return id >= 0 && uint64(id) <= maxScratchID
+}
+
+func parseScratchID(raw string) (int, error) {
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id < 0 || uint64(id) > maxScratchID || id > math.MaxInt {
+		return 0, fmt.Errorf("invalid id %q", raw)
+	}
+	return int(id), nil
+}
+
+func parseScratchMigrationSpec(spec string) (scratchMigrationSpec, error) {
+	recursive := true
+	raw := spec
+	if strings.HasSuffix(raw, ":root") {
+		recursive = false
+		raw = strings.TrimSuffix(raw, ":root")
+	}
+	iMode := strings.LastIndexByte(raw, ':')
+	if iMode <= 0 {
+		return scratchMigrationSpec{}, fmt.Errorf("invalid scratch migration spec %q", spec)
+	}
+	rest := raw[:iMode]
+	iGID := strings.LastIndexByte(rest, ':')
+	if iGID <= 0 {
+		return scratchMigrationSpec{}, fmt.Errorf("invalid scratch migration spec %q", spec)
+	}
+	rest = rest[:iGID]
+	iUID := strings.LastIndexByte(rest, ':')
+	if iUID <= 0 {
+		return scratchMigrationSpec{}, fmt.Errorf("invalid scratch migration spec %q", spec)
+	}
+	target := rest[:iUID]
+	if !filepath.IsAbs(target) {
+		return scratchMigrationSpec{}, fmt.Errorf("scratch migration target must be absolute: %q", target)
+	}
+	uid, err := parseScratchID(rest[iUID+1:])
+	if err != nil {
+		return scratchMigrationSpec{}, fmt.Errorf("invalid uid in scratch migration spec %q", spec)
+	}
+	gid, err := parseScratchID(raw[iGID+1 : iMode])
+	if err != nil {
+		return scratchMigrationSpec{}, fmt.Errorf("invalid gid in scratch migration spec %q", spec)
+	}
+	parsedMode, err := strconv.ParseUint(raw[iMode+1:], 8, 32)
+	if err != nil || parsedMode&0o777 == 0 || parsedMode&^0o2777 != 0 {
+		return scratchMigrationSpec{}, fmt.Errorf("invalid mode in scratch migration spec %q", spec)
+	}
+	mode := os.FileMode(parsedMode & 0o777)
+	if parsedMode&0o2000 != 0 {
+		mode |= os.ModeSetgid
+	}
+	return scratchMigrationSpec{
+		target:    target,
+		uid:       uid,
+		gid:       gid,
+		mode:      mode,
+		recursive: recursive,
+	}, nil
+}
+
+func RunScratchMigrationCLI(args []string) error {
+	if len(args) == 0 {
+		return errors.New("at least one scratch migration target is required")
+	}
+	specs := make([]scratchMigrationSpec, len(args))
+	for i, rawSpec := range args {
+		spec, err := parseScratchMigrationSpec(rawSpec)
+		if err != nil {
+			return err
+		}
+		specs[i] = spec
+	}
+	for _, spec := range specs {
+		err := migrateScratchDirWithHooks(spec.target, spec.uid, spec.gid, spec.mode, scratchMigrateHooks{
+			verifySetgid: runtime.GOOS == "linux",
+			rootOnly:     !spec.recursive,
+		})
+		if err != nil {
+			return fmt.Errorf("%s: %w", spec.target, err)
+		}
+	}
+	return nil
+}
+
+type scratchMigrateHooks struct {
+	afterLstat   func(relPath string)
+	afterOpen    func(relPath string)
+	fchmod       func(fd int, mode uint32) error
+	fchown       func(fd, uid, gid int) error
+	ownerOf      func(st *syscall.Stat_t) (uid, gid int)
+	verifySetgid bool
+	rootOnly     bool
+}
+
+var statCtimeField = func() []int {
+	t := reflect.TypeOf(syscall.Stat_t{})
+	for _, name := range []string{"Ctim", "Ctimespec"} {
+		if f, ok := t.FieldByName(name); ok {
+			return f.Index
+		}
+	}
+	return nil
+}()
+
+type migratedEntryIdentity struct {
+	valid     bool
+	dev       uint64
+	ino       uint64
+	fileType  uint32
+	ctimeSec  int64
+	ctimeNsec int64
+	hasCtime  bool
+}
+
+func statIdentity(st *syscall.Stat_t) migratedEntryIdentity {
+	id := migratedEntryIdentity{
+		valid:    true,
+		dev:      uint64(st.Dev),
+		ino:      uint64(st.Ino),
+		fileType: uint32(st.Mode) & syscall.S_IFMT,
+	}
+	if len(statCtimeField) > 0 {
+		v := reflect.ValueOf(st).Elem().FieldByIndex(statCtimeField)
+		if sec := v.FieldByName("Sec"); sec.IsValid() && sec.CanInt() {
+			id.ctimeSec = sec.Int()
+			if nsec := v.FieldByName("Nsec"); nsec.IsValid() && nsec.CanInt() {
+				id.ctimeNsec = nsec.Int()
+			}
+			id.hasCtime = true
+		}
+	}
+	return id
+}
+
+func MigrateScratchDir(rootPath string, uid, gid int, rootMode os.FileMode) error {
+	return migrateScratchDirWithHooks(rootPath, uid, gid, rootMode, scratchMigrateHooks{
+		// Linux requires S_ISGID on directories for group inheritance and silently
+		// clears it on fchmod when CAP_FSETID is missing for a non-member GID.
+		// macOS inherits parent GID natively and strips S_ISGID under Seatbelt.
+		verifySetgid: runtime.GOOS == "linux",
+	})
+}
+
+func sharedDirRootMode(rootMode os.FileMode) uint32 {
+	perm := uint32(rootMode.Perm())
+	if rootMode&0o070 == 0o070 || rootMode&os.ModeSetgid != 0 {
+		perm |= 0o2000
+	}
+	return perm
+}
+
+func sharedEntryMode(isDir bool, cur uint32) uint32 {
+	if isDir {
+		return cur | 0o2070
+	}
+	mode := cur | 0o040
+	if cur&0o200 != 0 {
+		mode |= 0o020
+	}
+	if cur&0o100 != 0 {
+		mode |= 0o010
+	}
+	return mode
+}
+
+func desiredEntryMode(rootMode os.FileMode, isDir bool, cur uint32) uint32 {
+	if rootMode&0o070 == 0o070 {
+		return sharedEntryMode(isDir, cur)
+	}
+	if rootMode&0o020 == 0 {
+		strip := uint32(0o020) | (^uint32(rootMode.Perm()) & 0o007)
+		return cur &^ strip
+	}
+	return cur
+}
+
+func entryModeCompliant(rootMode os.FileMode, isDir bool, cur uint32, verifySetgid bool) bool {
+	want := desiredEntryMode(rootMode, isDir, cur)
+	if isDir && !verifySetgid {
+		return (cur &^ syscall.S_ISGID) == (want &^ syscall.S_ISGID)
+	}
+	return cur == want
+}
+
+type inodeKey struct {
+	dev uint64
+	ino uint64
+}
+
+func fchmodEntry(fd int, isDir bool, want uint32, label string, hooks scratchMigrateHooks) error {
+	fchmod := hooks.fchmod
+	if fchmod == nil {
+		fchmod = syscall.Fchmod
+	}
+	if err := fchmod(fd, want); err != nil {
+		return err
+	}
+	if isDir && want&syscall.S_ISGID != 0 && hooks.verifySetgid {
+		var st syscall.Stat_t
+		if err := syscall.Fstat(fd, &st); err != nil {
+			return err
+		}
+		if uint32(st.Mode)&syscall.S_ISGID == 0 {
+			return fmt.Errorf("scratch migration could not preserve setgid bit on %q (want %04o, got %04o)", label, want, uint32(st.Mode)&0o7777)
+		}
+	}
+	return nil
+}
+
+func entryOwner(st *syscall.Stat_t, hooks scratchMigrateHooks) (int, int) {
+	if hooks.ownerOf != nil {
+		return hooks.ownerOf(st)
+	}
+	return int(st.Uid), int(st.Gid)
+}
+
+func fchownEntry(fd, uid, gid int, hooks scratchMigrateHooks) error {
+	if hooks.fchown != nil {
+		return hooks.fchown(fd, uid, gid)
+	}
+	return syscall.Fchown(fd, uid, gid)
+}
+
+func verifyRootPathIdentity(rootPath string, wantDev, wantIno uint64) error {
+	reopened, err := os.OpenFile(rootPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("scratch migration root %q changed during migration: %w", rootPath, err)
+	}
+	defer reopened.Close()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(reopened.Fd()), &st); err != nil {
+		return fmt.Errorf("scratch migration root %q changed during migration: %w", rootPath, err)
+	}
+	if uint32(st.Mode)&syscall.S_IFMT != syscall.S_IFDIR || uint64(st.Dev) != wantDev || uint64(st.Ino) != wantIno {
+		return fmt.Errorf("scratch migration root %q was replaced during migration", rootPath)
+	}
+	return nil
+}
+
+func checkHardLinkCount(relPath string, st *syscall.Stat_t, inTreeLinks map[inodeKey]uint64, extraNlinks ...uint64) error {
+	maxNlink := uint64(st.Nlink)
+	for _, n := range extraNlinks {
+		if n > maxNlink {
+			maxNlink = n
+		}
+	}
+	if maxNlink <= 1 {
+		return nil
+	}
+	key := inodeKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}
+	if inTreeLinks[key] < maxNlink {
+		return fmt.Errorf(
+			"refusing to migrate hard-linked file %q with links outside scratch root (in-tree links=%d, total nlink=%d)",
+			relPath, inTreeLinks[key], maxNlink,
+		)
+	}
+	return nil
+}
+
+func migrateScratchDirWithHook(rootPath string, uid, gid int, rootMode os.FileMode, afterLstat func(relPath string)) error {
+	return migrateScratchDirWithHooks(rootPath, uid, gid, rootMode, scratchMigrateHooks{
+		afterLstat:   afterLstat,
+		verifySetgid: runtime.GOOS == "linux",
+	})
+}
+
+func migrateScratchDirWithHooks(rootPath string, uid, gid int, rootMode os.FileMode, hooks scratchMigrateHooks) error {
+	if rootPath == "" || !filepath.IsAbs(rootPath) {
+		return fmt.Errorf("scratch migration root must be an absolute path: %q", rootPath)
+	}
+	if !validScratchID(uid) {
+		return fmt.Errorf("invalid scratch migration uid %d: must be in [0, %d]", uid, maxScratchID)
+	}
+	if !validScratchID(gid) {
+		return fmt.Errorf("invalid scratch migration gid %d: must be in [0, %d]", gid, maxScratchID)
+	}
+	if rootMode.Perm() == 0 {
+		rootMode |= 0o755
+	}
+	rootFile, err := os.OpenFile(rootPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer rootFile.Close()
+
+	var rootSt syscall.Stat_t
+	if err := syscall.Fstat(int(rootFile.Fd()), &rootSt); err != nil {
+		return err
+	}
+	if uint32(rootSt.Mode)&syscall.S_IFMT != syscall.S_IFDIR {
+		return fmt.Errorf("scratch migration root is not a directory: %s", rootPath)
+	}
+	rootDev := uint64(rootSt.Dev)
+
+	if !hooks.rootOnly {
+		root, err := os.OpenRoot(rootPath)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+
+		if _, err := dirRootIdentity(root, rootDev, uint64(rootSt.Ino)); err != nil {
+			return err
+		}
+
+		for pass := 0; pass < maxScratchMigrationPasses; pass++ {
+			inTreeLinks, err := countScratchTreeLinks(root, rootDev)
+			if err != nil {
+				return err
+			}
+			migrated := make(map[string]migratedEntryIdentity)
+			if err := migrateScratchChildren(root, "", rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks); err != nil {
+				return err
+			}
+			if _, err := dirRootIdentity(root, rootDev, uint64(rootSt.Ino)); err != nil {
+				return err
+			}
+			dirty, err := verifyScratchTree(root, rootDev, uid, gid, rootMode, migrated, hooks)
+			if err != nil {
+				return err
+			}
+			if !dirty {
+				break
+			}
+			if pass == maxScratchMigrationPasses-1 {
+				return fmt.Errorf("scratch directory %q changed concurrently during migration (subtree verification failed after %d passes)", rootPath, maxScratchMigrationPasses)
+			}
+		}
+	}
+	if err := verifyRootPathIdentity(rootPath, rootDev, uint64(rootSt.Ino)); err != nil {
+		return err
+	}
+	if err := fchownEntry(int(rootFile.Fd()), uid, gid, hooks); err != nil {
+		return err
+	}
+	if err := fchmodEntry(int(rootFile.Fd()), true, sharedDirRootMode(rootMode), rootPath, hooks); err != nil {
+		return err
+	}
+	return verifyRootPathIdentity(rootPath, rootDev, uint64(rootSt.Ino))
+}
+
+func countScratchTreeLinks(root *os.Root, rootDev uint64) (map[inodeKey]uint64, error) {
+	counts := make(map[inodeKey]uint64)
+	if err := countScratchDirLinks(root, rootDev, counts); err != nil {
+		return nil, err
+	}
+	return counts, nil
+}
+
+func countScratchDirLinks(dirRoot *os.Root, rootDev uint64, counts map[inodeKey]uint64) error {
+	names, err := readRootDirNames(dirRoot)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		info, err := dirRoot.Lstat(name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			continue
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || uint64(st.Dev) != rootDev {
+			continue
+		}
+		if info.Mode().IsRegular() {
+			if uint64(st.Nlink) > 1 {
+				counts[inodeKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}]++
+			}
+			continue
+		}
+		childRoot, err := dirRoot.OpenRoot(name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+				continue
+			}
+			return err
+		}
+		if _, err := dirRootIdentity(childRoot, uint64(st.Dev), uint64(st.Ino)); err != nil {
+			_ = childRoot.Close()
+			continue
+		}
+		walkErr := countScratchDirLinks(childRoot, rootDev, counts)
+		closeErr := childRoot.Close()
+		if walkErr != nil {
+			return walkErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	return nil
+}
+
+func verifyScratchTree(
+	root *os.Root,
+	rootDev uint64,
+	uid, gid int,
+	rootMode os.FileMode,
+	migrated map[string]migratedEntryIdentity,
+	hooks scratchMigrateHooks,
+) (bool, error) {
+	observedLinks := make(map[inodeKey]uint64)
+	expectedLinks := make(map[inodeKey]uint64)
+	dirty, err := verifyScratchDir(root, "", rootDev, uid, gid, rootMode, migrated, observedLinks, expectedLinks, hooks)
+	if err != nil || dirty {
+		return dirty, err
+	}
+	for key, want := range expectedLinks {
+		if observedLinks[key] < want {
+			return false, fmt.Errorf(
+				"refusing to converge scratch tree with external hard link (dev=%d ino=%d in-tree=%d total=%d)",
+				key.dev, key.ino, observedLinks[key], want,
+			)
+		}
+	}
+	return false, nil
+}
+
+func verifyScratchDir(
+	dirRoot *os.Root,
+	relDir string,
+	rootDev uint64,
+	uid, gid int,
+	rootMode os.FileMode,
+	migrated map[string]migratedEntryIdentity,
+	observedLinks map[inodeKey]uint64,
+	expectedLinks map[inodeKey]uint64,
+	hooks scratchMigrateHooks,
+) (bool, error) {
+	names, err := readRootDirNames(dirRoot)
+	if err != nil {
+		return false, err
+	}
+	for _, name := range names {
+		relPath := name
+		if relDir != "" {
+			relPath = relDir + "/" + name
+		}
+		info, err := dirRoot.Lstat(name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return true, nil
+			}
+			return false, err
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return true, nil
+		}
+		prev, seen := migrated[relPath]
+		if !seen || statIdentity(st) != prev {
+			return true, nil
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			continue
+		}
+		if uint64(st.Dev) != rootDev {
+			continue
+		}
+		curUID, curGID := entryOwner(st, hooks)
+		if curUID != uid || curGID != gid {
+			return true, nil
+		}
+		cur := uint32(st.Mode) & 0o7777
+		if !entryModeCompliant(rootMode, info.IsDir(), cur, hooks.verifySetgid) {
+			return true, nil
+		}
+		if info.Mode().IsRegular() && uint64(st.Nlink) > 1 {
+			key := inodeKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}
+			observedLinks[key]++
+			if uint64(st.Nlink) > expectedLinks[key] {
+				expectedLinks[key] = uint64(st.Nlink)
+			}
+		}
+		if info.IsDir() {
+			childRoot, err := dirRoot.OpenRoot(name)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+					return true, nil
+				}
+				return false, err
+			}
+			if _, err := dirRootIdentity(childRoot, uint64(st.Dev), uint64(st.Ino)); err != nil {
+				_ = childRoot.Close()
+				return true, nil
+			}
+			dirty, err := verifyScratchDir(childRoot, relPath, rootDev, uid, gid, rootMode, migrated, observedLinks, expectedLinks, hooks)
+			closeErr := childRoot.Close()
+			if err != nil || dirty {
+				return dirty, err
+			}
+			if closeErr != nil {
+				return false, closeErr
+			}
+		}
+	}
+	return false, nil
+}
+
+func dirRootIdentity(dirRoot *os.Root, wantDev, wantIno uint64) (migratedEntryIdentity, error) {
+	f, err := dirRoot.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return migratedEntryIdentity{}, err
+	}
+	defer f.Close()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		return migratedEntryIdentity{}, err
+	}
+	if uint32(st.Mode)&syscall.S_IFMT != syscall.S_IFDIR || uint64(st.Dev) != wantDev || uint64(st.Ino) != wantIno {
+		return migratedEntryIdentity{}, errors.New("directory changed during traversal")
+	}
+	return statIdentity(&st), nil
+}
+
+func readRootDirNames(dirRoot *os.Root) ([]string, error) {
+	dirFile, err := dirRoot.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	names, err := dirFile.Readdirnames(-1)
+	closeErr := dirFile.Close()
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return names, nil
+}
+
+func migrateScratchChildren(
+	dirRoot *os.Root,
+	relDir string,
+	rootDev uint64,
+	uid, gid int,
+	rootMode os.FileMode,
+	inTreeLinks map[inodeKey]uint64,
+	migrated map[string]migratedEntryIdentity,
+	hooks scratchMigrateHooks,
+) error {
+	completed := make(map[string]migratedEntryIdentity)
+	for pass := 0; pass <= maxScratchMigrationPasses; pass++ {
+		names, err := readRootDirNames(dirRoot)
+		if err != nil {
+			return err
+		}
+		var pending []string
+		for _, name := range names {
+			prev, ok := completed[name]
+			if !ok {
+				pending = append(pending, name)
+				continue
+			}
+			info, err := dirRoot.Lstat(name)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					delete(completed, name)
+					continue
+				}
+				return err
+			}
+			curSt, ok := info.Sys().(*syscall.Stat_t)
+			if !ok || statIdentity(curSt) != prev {
+				delete(completed, name)
+				pending = append(pending, name)
+			}
+		}
+		if len(pending) == 0 {
+			return nil
+		}
+		if pass == maxScratchMigrationPasses {
+			loc := relDir
+			if loc == "" {
+				loc = "."
+			}
+			return fmt.Errorf("scratch directory %q changed concurrently during migration (%d pending entries after %d passes)", loc, len(pending), maxScratchMigrationPasses)
+		}
+		for _, name := range pending {
+			relPath := name
+			if relDir != "" {
+				relPath = relDir + "/" + name
+			}
+			id, changed, err := migrateScratchEntry(dirRoot, name, relPath, rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks)
+			if err != nil {
+				return err
+			}
+			if !changed && id.valid {
+				completed[name] = id
+				migrated[relPath] = id
+			} else {
+				delete(completed, name)
+				delete(migrated, relPath)
+			}
+		}
+	}
+	return nil
+}
+
+func migrateScratchEntry(
+	dirRoot *os.Root,
+	name, relPath string,
+	rootDev uint64,
+	uid, gid int,
+	rootMode os.FileMode,
+	inTreeLinks map[inodeKey]uint64,
+	migrated map[string]migratedEntryIdentity,
+	hooks scratchMigrateHooks,
+) (migratedEntryIdentity, bool, error) {
+	info, err := dirRoot.Lstat(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return migratedEntryIdentity{}, true, nil
+		}
+		return migratedEntryIdentity{}, false, err
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			return statIdentity(st), false, nil
+		}
+		return migratedEntryIdentity{}, true, nil
+	}
+	if hooks.afterLstat != nil {
+		hooks.afterLstat(relPath)
+	}
+
+	openFlags := os.O_RDONLY | syscall.O_NONBLOCK | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	if info.IsDir() {
+		openFlags |= syscall.O_DIRECTORY
+	}
+	f, err := dirRoot.OpenFile(name, openFlags, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return migratedEntryIdentity{}, true, nil
+		}
+		if postInfo, lerr := dirRoot.Lstat(name); lerr == nil {
+			if !postInfo.IsDir() && !postInfo.Mode().IsRegular() {
+				if postSt, ok := postInfo.Sys().(*syscall.Stat_t); ok {
+					return statIdentity(postSt), false, nil
+				}
+				return migratedEntryIdentity{}, true, nil
+			}
+			if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+				return migratedEntryIdentity{}, true, nil
+			}
+		} else if errors.Is(lerr, os.ErrNotExist) {
+			return migratedEntryIdentity{}, true, nil
+		}
+		return migratedEntryIdentity{}, false, err
+	}
+
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		_ = f.Close()
+		return migratedEntryIdentity{}, false, err
+	}
+	if uint64(st.Dev) != rootDev {
+		id := statIdentity(&st)
+		_ = f.Close()
+		return id, false, nil
+	}
+	fileType := uint32(st.Mode) & syscall.S_IFMT
+	if fileType != syscall.S_IFDIR && fileType != syscall.S_IFREG {
+		id := statIdentity(&st)
+		_ = f.Close()
+		return id, false, nil
+	}
+	if hooks.afterOpen != nil {
+		hooks.afterOpen(relPath)
+	}
+	postInfo, err := dirRoot.Lstat(name)
+	if err != nil {
+		_ = f.Close()
+		if errors.Is(err, os.ErrNotExist) {
+			return migratedEntryIdentity{}, true, nil
+		}
+		return migratedEntryIdentity{}, false, err
+	}
+	if !postInfo.IsDir() && !postInfo.Mode().IsRegular() {
+		_ = f.Close()
+		if postSt, ok := postInfo.Sys().(*syscall.Stat_t); ok {
+			return statIdentity(postSt), false, nil
+		}
+		return migratedEntryIdentity{}, true, nil
+	}
+	postSt, ok := postInfo.Sys().(*syscall.Stat_t)
+	if !ok ||
+		postInfo.IsDir() != (fileType == syscall.S_IFDIR) ||
+		uint64(postSt.Dev) != uint64(st.Dev) ||
+		uint64(postSt.Ino) != uint64(st.Ino) {
+		_ = f.Close()
+		return migratedEntryIdentity{}, true, nil
+	}
+
+	prevNlink := uint64(st.Nlink)
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		_ = f.Close()
+		return migratedEntryIdentity{}, false, err
+	}
+	isDir := fileType == syscall.S_IFDIR
+	if !isDir {
+		if err := checkHardLinkCount(relPath, &st, inTreeLinks, prevNlink, uint64(postSt.Nlink)); err != nil {
+			_ = f.Close()
+			return migratedEntryIdentity{}, false, err
+		}
+	}
+
+	curUID, curGID := entryOwner(&st, hooks)
+	if curUID != uid || curGID != gid {
+		if err := fchownEntry(int(f.Fd()), uid, gid, hooks); err != nil {
+			_ = f.Close()
+			return migratedEntryIdentity{}, false, err
+		}
+		if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+			_ = f.Close()
+			return migratedEntryIdentity{}, false, err
+		}
+		if !isDir {
+			if err := checkHardLinkCount(relPath, &st, inTreeLinks); err != nil {
+				_ = f.Close()
+				return migratedEntryIdentity{}, false, err
+			}
+		}
+	}
+	cur := uint32(st.Mode) & 0o7777
+	want := desiredEntryMode(rootMode, isDir, cur)
+	if want != cur {
+		if err := fchmodEntry(int(f.Fd()), isDir, want, relPath, hooks); err != nil {
+			_ = f.Close()
+			return migratedEntryIdentity{}, false, err
+		}
+		if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+			_ = f.Close()
+			return migratedEntryIdentity{}, false, err
+		}
+	}
+
+	if !isDir {
+		id := statIdentity(&st)
+		return id, false, f.Close()
+	}
+
+	childRoot, err := dirRoot.OpenRoot(name)
+	closeErr := f.Close()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return migratedEntryIdentity{}, true, nil
+		}
+		if linfo, lerr := dirRoot.Lstat(name); lerr == nil && !linfo.IsDir() {
+			if linfo.Mode().IsRegular() {
+				return migratedEntryIdentity{}, true, nil
+			}
+			if lst, ok := linfo.Sys().(*syscall.Stat_t); ok {
+				return statIdentity(lst), false, nil
+			}
+			return migratedEntryIdentity{}, true, nil
+		} else if errors.Is(lerr, os.ErrNotExist) {
+			return migratedEntryIdentity{}, true, nil
+		}
+		return migratedEntryIdentity{}, false, err
+	}
+	defer childRoot.Close()
+	if closeErr != nil {
+		return migratedEntryIdentity{}, false, closeErr
+	}
+	if _, err := dirRootIdentity(childRoot, uint64(st.Dev), uint64(st.Ino)); err != nil {
+		return migratedEntryIdentity{}, true, nil
+	}
+	if err := migrateScratchChildren(childRoot, relPath, rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks); err != nil {
+		return migratedEntryIdentity{}, false, err
+	}
+	dirID, err := dirRootIdentity(childRoot, uint64(st.Dev), uint64(st.Ino))
+	if err != nil {
+		return migratedEntryIdentity{}, true, nil
+	}
+	return dirID, false, nil
 }
 
 type containerMount struct {
