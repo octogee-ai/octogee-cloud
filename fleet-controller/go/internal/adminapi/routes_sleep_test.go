@@ -23,8 +23,6 @@ import (
 
 const testValidSleepJWT = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6ZGVmYXVsdDpnYXRld2F5LXJvdXRlciJ9.c2lnbmF0dXJlMTIzNDU2Nzg5MDEyMzQ1Njc4OTA"
 
-func (s *fakeSleepWakeStore) DatabaseTime(context.Context) (int64, error) { return 1798220000000, nil }
-
 type fakeSleepWakeStore struct {
 	mu                   sync.Mutex
 	precondition         *WakePreconditionState
@@ -85,6 +83,8 @@ func (s *fakeSleepWakeStore) CheckSleepPreconditions(_ context.Context, gatewayI
 	}
 	return &cp, nil
 }
+
+func (s *fakeSleepWakeStore) DatabaseTime(context.Context) (int64, error) { return 1798220000000, nil }
 
 func (s *fakeSleepWakeStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error {
 	live, err := s.CheckSleepPreconditions(ctx, gatewayID)
