@@ -216,11 +216,14 @@ func TestPostgresGatewayReleaseWaitsForARunningComputer(t *testing.T) {
 	deploy := `{"sourceSha":"` + strings.Repeat("a", 40) + `"}`
 	for _, tc := range []struct {
 		name, desired, power  string
+		home                  placementRow
 		newRelease, reinstall bool
+		reason                string
 	}{
-		{"paused", "paused", "SUSPENDED", false, true},
-		{"waking", "running", "SUSPENDED", false, false},
-		{"running", "running", "RUNNING", true, true},
+		{"paused", "paused", "SUSPENDED", placementRow{}, false, true, "computer-not-running"},
+		{"waking", "running", "SUSPENDED", placementRow{}, false, false, "computer-not-running"},
+		{"resumed before its park settled", "running", "RUNNING", placementRow{"checkpointRequestedAt": 7, "parkRequestedAt": 7}, false, false, "computer-park-unsettled"},
+		{"running", "running", "RUNNING", placementRow{}, true, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newGatewayReleasePort(t)
@@ -228,7 +231,7 @@ func TestPostgresGatewayReleaseWaitsForARunningComputer(t *testing.T) {
 			p.isolated(id, uid, "gamma", placementRow{"desiredStatus": tc.desired})
 			p.release(id, 1, "abc1234")
 			p.appendRelease(id, 1, "deadbee")
-			p.check(p.db.FleetRegistry.Create(t.Context(), placementRow{"gatewayId": id, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": placementRow{}, "lastError": placementRow{}, "heartbeat": p.ready(),
+			p.check(p.db.FleetRegistry.Create(t.Context(), placementRow{"gatewayId": id, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": placementRow{}, "lastError": placementRow{}, "heartbeat": p.ready(), "vmHome": tc.home,
 				"vm": placementRow{"instanceName": "name", "zone": "zone", "instanceId": "123", "status": tc.power, "startedAt": 5}}))
 
 			for _, change := range []struct {
@@ -250,7 +253,7 @@ func TestPostgresGatewayReleaseWaitsForARunningComputer(t *testing.T) {
 					continue
 				}
 				after := p.gateway(id)
-				if status != 409 || body["reasonCode"] != "computer-not-running" || after.LatestRelease != before.LatestRelease || after.DesiredRelease != before.DesiredRelease || p.rollouts(id) != queued {
+				if status != 409 || body["reasonCode"] != tc.reason || after.LatestRelease != before.LatestRelease || after.DesiredRelease != before.DesiredRelease || p.rollouts(id) != queued {
 					t.Fatalf("%s %s: %d %v, release %d/%d", change.method, change.path, status, body, after.DesiredRelease, after.LatestRelease)
 				}
 			}

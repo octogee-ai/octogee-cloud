@@ -770,8 +770,15 @@ func refuseReleaseForStoppedComputer(ctx context.Context, tx *platformstate.Stor
 	if err != nil {
 		return err
 	}
-	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || root.DesiredStatus != "paused" && rt.VM["status"] == "RUNNING" {
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" {
 		return nil
+	}
+	if root.DesiredStatus != "paused" && rt.VM["status"] == "RUNNING" {
+		if !rt.ParkUnsettled() {
+			return nil
+		}
+		// Only a gateway on its installed release can settle or cancel a park.
+		return sharedRefusal("computer-park-unsettled", "the gateway's computer is still settling a park and cannot install a release; retry in a few seconds, or set desiredRelease back to the installed release if it stays this way")
 	}
 	return sharedRefusal("computer-not-running", "the gateway's computer is not running and cannot install a release; wake it and deploy once it runs, use prewarm-guest-release while it is parked, or set desiredRelease back to the installed release if the wake is stuck")
 }
