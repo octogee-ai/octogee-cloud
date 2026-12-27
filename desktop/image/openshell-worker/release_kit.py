@@ -134,6 +134,45 @@ def propose_pin(manifest, revision, toolchain, reviewer, signature):
                 proposedManifestSHA256=hashlib.sha256(encode(proposed)).hexdigest())
 
 
+def verify_account(root):
+    """Check the offline Debian identity without executing guest NSS or logging records."""
+    name = b"openshell-worker"
+    number = str(worker.UID).encode("ascii")
+
+    def records(file, fields):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with stage_image.descriptor(root / "etc" / file, flags, dir_fd=None) as fd:
+            info = os.fstat(fd)
+            worker.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                           info.st_uid == os.geteuid() and not info.st_mode & 0o022)
+            if file == "shadow":
+                worker.require(not info.st_mode & 0o007)
+            else:
+                stage_image.require_worker_access(fd, read=True)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                data = stream.read(1048577)
+        worker.require(len(data) <= 1048576 and b"\x00" not in data)
+        rows = [line.split(b":") for line in data.splitlines() if line]
+        worker.require(all(len(row) == fields for row in rows))
+        worker.require(sum(row[0] == name for row in rows) == 1)
+        return rows
+
+    for row in records("passwd", 7):
+        if row[0] == name:
+            worker.require(row[1:4] == [b"x", number, number] and
+                           row[5:] == [b"/nonexistent", b"/usr/sbin/nologin"])
+        else:
+            worker.require(all(value.lstrip(b"0") != number for value in row[2:4]))
+    for group, password, gid, members in records("group", 4):
+        if group == name:
+            worker.require(password == b"x" and gid == number and not members)
+        else:
+            worker.require(gid.lstrip(b"0") != number and name not in members.split(b","))
+    for row in records("shadow", 9):
+        if row[0] == name:
+            worker.require(row[1].startswith((b"!", b"*")))
+
+
 def verify_staged(root, expected, revision, toolchain, reviewer, signature):
     """Compare the offline worker files to the approved pinned recipe and original review."""
     install = root / stage_image.WORKER
@@ -153,6 +192,7 @@ def verify_staged(root, expected, revision, toolchain, reviewer, signature):
     # that line, keeping every other byte of the final recipe in scope.
     original, _ = launcher_change(manifest, reverse=True)
     verify_signature(original, revision, toolchain, reviewer, signature)
+    verify_account(root)
 
     for folder, names in stage_image.FILES.items():
         for name in names:

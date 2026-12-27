@@ -186,7 +186,31 @@ class Release(unittest.TestCase):
             path.write_bytes(pinned)
         digest = final_digest()
         self.assertEqual(proposal["proposedManifestSHA256"], digest)
+        # systemd must resolve both numeric IDs before it can run Python.
+        records = {
+            "passwd": "openshell-worker:x:59243:59243:OpenShell worker:/nonexistent:/usr/sbin/nologin\n",
+            "group": "openshell-worker:x:59243:\n",
+            "shadow": "openshell-worker:!*:20800::::::\n",
+        }
+        for name, line in records.items():
+            account = root / "etc" / name
+            account.write_text(line)
+            account.chmod(0o640 if name == "shadow" else 0o644)
         verify(digest)
+        for name, bad in [
+            ("passwd", ""), ("group", ""), ("shadow", ""),
+            ("passwd", records["passwd"].replace("/usr/sbin/nologin", "/bin/sh")),
+            ("passwd", records["passwd"] + "other:x:0059243:1000::/:/bin/sh\n"),
+            ("passwd", records["passwd"] + "other:x:1000:59243::/:/bin/sh\n"),
+            ("group", records["group"] + "extra:x:1000:openshell-worker\n"),
+            ("group", "openshell-worker:x:59243:other\n"),
+            ("shadow", "openshell-worker::20800::::::\n"),
+        ]:
+            account = root / "etc" / name
+            account.write_text(bad)
+            with self.subTest(account=name, case=bad), self.assertRaises(ValueError):
+                verify(digest)
+            account.write_text(records[name])
         moved = install.with_name("retired")
         install.rename(moved)
         install.symlink_to(moved, target_is_directory=True)
