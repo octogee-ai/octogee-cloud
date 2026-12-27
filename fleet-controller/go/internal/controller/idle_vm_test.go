@@ -574,10 +574,15 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				patch(cp.VMHome)
 				observe()
 				observe()
-				if rt := observe(); rt.ParkUnsettled() || number(rt.VMHome["idleActivityAt"]) != enrolled {
+				deadline := *now + int64(5*time.Minute/time.Millisecond)
+				if rt := observe(); rt.ParkUnsettled() || number(rt.VMHome["idleActivityAt"]) != enrolled || number(rt.VMHome["idleRetryAfter"]) != deadline {
 					t.Fatal("return retry lost its hold or reset user activity")
 				}
-				*now += 1_000_000
+				*now = deadline - 1
+				if observe().ParkUnsettled() {
+					t.Fatal("return retry window expired early")
+				}
+				*now = deadline
 				if !observe().ParkUnsettled() {
 					t.Fatal("abandoned return blocked sleep indefinitely")
 				}
@@ -619,6 +624,18 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				check(e)
 				check(db.SleepState.RequestMattermostWake(ctx, id, posted))
 				hook.recoveryFloor = activated
+				fresh := live()
+				heartbeat := maps.Clone(fresh.Heartbeat)
+				heartbeat["lastHeartbeatAt"], heartbeat["coachObservedAt"] = posted+1, posted+1
+				heartbeat["coachAssignment"], heartbeat["coachReadyForBoot"] = fresh.WakeAssignment, fresh.VM["startedAt"]
+				check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": heartbeat}, nil))
+				defer func() { check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": before.Heartbeat}, nil)) }()
+				fresh = live()
+				routes, e := vmRoutes([]platformstate.FleetRegistryRecord{*fresh})
+				check(e)
+				if !fresh.WakeOwnerMatches() || !fresh.WakeReceiptCurrent() || !fresh.IdleCoachPending() || routes[id] != "" {
+					t.Fatal("fresh Coach heartbeat bypassed required same-owner replay")
+				}
 				if rt := observe(); !rt.ParkUnsettled() || hook.replays != 0 {
 					t.Fatal("lost pending reconnect after lease activation")
 				}

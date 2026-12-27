@@ -32,18 +32,27 @@ func TestGatewayTelemetry(t *testing.T) {
 	}
 }
 
+func setCurrentVMSleep(root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, intent placementRow) {
+	root.OwnerUID, root.BuilderSlug = new("uid"), new("alex")
+	root.Allocation = &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", ClaimedByUID: "uid", LeaseID: "lease", Generation: 1}
+	rt.WakeAssignment, rt.IdleAssignmentCurrent = "fixture", true
+	rt.VM["instanceId"] = "42"
+	maps.Copy(intent, placementRow{"uid": "uid", "slug": "alex", "leaseId": "lease", "generation": 1, "instanceId": "42", "assignmentEpoch": 1, "assignedAt": 1})
+	rt.VMHome["idleSleep"] = intent
+}
+
 func TestIdleSleepEnrollment(t *testing.T) {
 	root := platformstate.GatewayRoot{GatewayID: "builder", GatewayClass: "isolated", DesiredStatus: "running"}
-	rt := &platformstate.FleetRegistryRecord{Runtime: new("gce-vm"), VMHome: placementRow{"idleActivityAt": int64(9000)}}
+	rt := &platformstate.FleetRegistryRecord{Runtime: new("gce-vm"), VM: placementRow{}, VMHome: placementRow{"idleActivityAt": int64(9000)}}
 	ss := gatewaySleepView(root, rt, nil)
 	if ss == nil || ss.SleepState != "awake" || ss.LastActivityAt != 9000 || ss.SleepDriver != "gce-suspend" {
 		t.Fatal("missing active driver before the first sleep", ss)
 	}
-	rt.VMHome["idleSleep"] = placementRow{"epoch": int64(10000), "wakeRequestedAt": int64(99000)}
+	setCurrentVMSleep(&root, rt, placementRow{"epoch": int64(10000), "wakeRequestedAt": int64(99000)})
 	if ss = gatewaySleepView(root, rt, nil); ss == nil || ss.SleepState != "waking" || ss.LastStateChangeAt != 99000 {
 		t.Fatal("old sleep time used for waking transition", ss)
 	}
-	rt.VMHome["idleSleep"] = placementRow{"epoch": int64(120000), "eventFromMs": int64(10000), "wakeRequestedAt": int64(99000)}
+	setCurrentVMSleep(&root, rt, placementRow{"epoch": int64(120000), "eventFromMs": int64(10000), "wakeRequestedAt": int64(99000)})
 	if ss = gatewaySleepView(root, rt, nil); ss == nil || ss.LastStateChangeAt != 99000 || ss.SleepEpoch != 120000 {
 		t.Fatal("controller clock displaced wake time", ss)
 	}
@@ -77,6 +86,7 @@ func TestResumedBuilderReadiness(t *testing.T) {
 		{"heartbeat expired", "RUNNING", "unreachable", now - 400000, now - 300000, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			root := root
 			rt := platformstate.FleetRegistryRecord{GatewayID: root.GatewayID, Runtime: new("gce-vm"),
 				VM: placementRow{"startedAt": tc.start}, VMInstance: placementRow{"replicas": 1},
 				Heartbeat: placementRow{"status": "ready", "startedAt": now - 600000, "lastHeartbeatAt": tc.heartbeat, "mountedCustomers": []any{"alex"}}}
@@ -84,7 +94,8 @@ func TestResumedBuilderReadiness(t *testing.T) {
 				rt.VM["status"] = tc.power
 			}
 			if tc.want == "sleeping" {
-				rt.VMHome = placementRow{"idleSleep": placementRow{"epoch": now - 77000}}
+				rt.VMHome = placementRow{}
+				setCurrentVMSleep(&root, &rt, placementRow{"epoch": now - 77000})
 				fleet := fleetSnapshot{roots: []platformstate.GatewayRoot{root}, runtimes: map[string]*platformstate.FleetRegistryRecord{root.GatewayID: &rt}}
 				wire, err := json.Marshal(fleet.gatewayViews())
 				if err != nil || !strings.Contains(string(wire), `"state":"sleeping"`) || !strings.Contains(string(wire), `"driver":"gce-suspend"`) {

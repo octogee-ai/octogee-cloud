@@ -47,6 +47,16 @@ func gatewaySleepView(root platformstate.GatewayRoot, rt *platformstate.FleetReg
 	if root.DesiredStatus != "running" || root.GatewayClass != "isolated" {
 		return nil
 	}
+	if rt.VMHome["idleSleep"] != nil {
+		a := root.Allocation
+		generation, _ := parseJSONNumberInt64(intent["generation"])
+		if !ok || epoch <= 0 || !rt.HasWakeOwner() || !rt.IdleAssignmentCurrent || root.OwnerUID == nil || root.BuilderSlug == nil ||
+			intent["uid"] != *root.OwnerUID || intent["slug"] != *root.BuilderSlug || a == nil || a.Kind != "disposable-builder" ||
+			a.ClaimedByUID != *root.OwnerUID || a.LeaseID == "" || intent["leaseId"] != a.LeaseID || generation <= 0 || generation != int64(a.Generation) ||
+			asString(intent["instanceId"]) == "" || intent["instanceId"] != rt.VM["instanceId"] {
+			return nil
+		}
+	}
 	last, _ := parseJSONNumberInt64(rt.VMHome["idleActivityAt"])
 	ss := &platformstate.GatewaySleepState{
 		GatewayID: root.GatewayID, SleepState: platformstate.SleepStateSleepingPrep,
