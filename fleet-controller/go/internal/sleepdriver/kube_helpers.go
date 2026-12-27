@@ -357,10 +357,7 @@ func WaitForGatewayZeroPods(ctx context.Context, client KubeRESTClient, namespac
 }
 
 func verifyPodOwnedByDeployment(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pod kube.K8sObject, status GatewayWorkloadStatus) (bool, error) {
-	if len(pod.Metadata.OwnerReferences) == 0 {
-		return true, nil
-	}
-	if !status.DeploymentExists {
+	if !status.DeploymentExists || status.DeploymentUID == "" {
 		return false, nil
 	}
 	expectedDepName := gatewayDeploymentName(gatewayID)
@@ -403,7 +400,7 @@ func verifyPodOwnedByDeployment(ctx context.Context, client KubeRESTClient, name
 		if ref.Name != "" && ref.Name != expectedDepName {
 			return false, nil
 		}
-		if status.DeploymentUID == "" || strings.TrimSpace(ref.UID) != status.DeploymentUID {
+		if strings.TrimSpace(ref.UID) != status.DeploymentUID {
 			return false, nil
 		}
 		return true, nil

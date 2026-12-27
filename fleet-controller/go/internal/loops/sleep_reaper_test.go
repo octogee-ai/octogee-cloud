@@ -989,7 +989,11 @@ func (f *fakeKubeWorkload) stats() (rep, patches, lists int) {
 
 func (f *fakeKubeWorkload) client(t *testing.T) *kube.Client {
 	t.Helper()
-	depPath := "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-" + f.gwID
+	depName := "octogee-gateway-" + f.gwID
+	depPath := "/apis/apps/v1/namespaces/prod/deployments/" + depName
+	rsName := depName + "-rs"
+	rsUID := "rs-uid-" + f.gwID
+	rsPath := "/apis/apps/v1/namespaces/prod/replicasets/" + rsName
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -1005,7 +1009,20 @@ func (f *fakeKubeWorkload) client(t *testing.T) *kube.Client {
 				w.WriteHeader(st)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": "octogee-gateway-" + f.gwID, "uid": uid, "resourceVersion": rv}, "spec": map[string]any{"replicas": rep}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": depName, "uid": uid, "resourceVersion": rv}, "spec": map[string]any{"replicas": rep}})
+		case r.Method == http.MethodGet && r.URL.Path == rsPath:
+			f.mu.Lock()
+			uid := f.depUID
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"metadata": map[string]any{
+					"name": rsName,
+					"uid":  rsUID,
+					"ownerReferences": []any{
+						map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "name": depName, "uid": uid, "controller": true},
+					},
+				},
+			})
 		case r.Method == http.MethodPatch && r.URL.Path == depPath:
 			var body struct {
 				Metadata struct {
@@ -1069,7 +1086,16 @@ func (f *fakeKubeWorkload) client(t *testing.T) *kube.Client {
 			if f.podReady {
 				ready = "True"
 			}
-			item := map[string]any{"metadata": map[string]any{"name": f.podName, "uid": f.podUID}, "status": map[string]any{"phase": f.podPhase, "podIP": f.podIP, "conditions": []any{map[string]any{"type": "Ready", "status": ready}}}}
+			item := map[string]any{
+				"metadata": map[string]any{
+					"name": f.podName,
+					"uid":  f.podUID,
+					"ownerReferences": []any{
+						map[string]any{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": rsName, "uid": rsUID, "controller": true},
+					},
+				},
+				"status": map[string]any{"phase": f.podPhase, "podIP": f.podIP, "conditions": []any{map[string]any{"type": "Ready", "status": ready}}},
+			}
 			f.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{item}})
 		default:

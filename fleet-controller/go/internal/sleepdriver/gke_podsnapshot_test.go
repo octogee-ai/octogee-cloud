@@ -144,6 +144,8 @@ func TestGKEPodSnapshotFreezeAndRestoreHappyPath(t *testing.T) {
 				"spec": map[string]any{"replicas": replicas},
 			})
 
+		case serveOwnedReplicaSet(w, r, "gw-starter-1", "dep-starter-1"):
+
 		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-starter-1":
 			var patch map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
@@ -163,19 +165,9 @@ func TestGKEPodSnapshotFreezeAndRestoreHappyPath(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
 			if len(deploymentPatches) == 0 {
 				// Pre-freeze pod discovery / pre-scale workload re-inspection.
-				writeJSONResp(w, http.StatusOK, map[string]any{
-					"items": []any{
-						map[string]any{
-							"metadata": map[string]any{"name": "octogee-gateway-gw-starter-1-abc", "uid": "uid-old"},
-							"spec":     map[string]any{"nodeName": "gke-n2-spot-node-1"},
-							"status": map[string]any{
-								"phase":      "Running",
-								"podIP":      "10.4.2.10",
-								"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
-							},
-						},
-					},
-				})
+				pod := testOwnedPod(testReadyPodItem("octogee-gateway-gw-starter-1-abc", "uid-old", "10.4.2.10"), "gw-starter-1")
+				pod["spec"] = map[string]any{"nodeName": "gke-n2-spot-node-1"}
+				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{pod}})
 				return
 			}
 			podListPolls++
@@ -670,7 +662,7 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 		}
 	})
 
-	t.Run("preserves ready snapshot on deterministic 4xx scale rejection because shared epoch trigger can be adopted concurrently", func(t *testing.T) {
+	t.Run("preserves ready snapshot and invalidates trigger on deterministic 4xx scale rejection", func(t *testing.T) {
 		var mu sync.Mutex
 		var deleted []string
 		var createdTrigger map[string]any
@@ -678,13 +670,14 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
+			case serveOwnedReplicaSet(w, r, "gw-2", "dep-gw-2"):
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
 				writeJSONResp(w, http.StatusOK, map[string]any{
 					"items": []any{
-						map[string]any{
+						testOwnedPod(map[string]any{
 							"metadata": map[string]any{"name": "octogee-gateway-gw-2-abc", "uid": "uid-2"},
 							"status":   map[string]any{"phase": "Running"},
-						},
+						}, "gw-2"),
 					},
 				})
 			case r.Method == http.MethodPost && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshotmanualtriggers":
@@ -734,8 +727,9 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if len(deleted) != 0 {
-			t.Fatalf("expected Ready snapshot preserved on 403 scale rejection, got deleted=%v", deleted)
+		wantTrig := podSnapshotTriggerPath("prod", manualTriggerName("gw-2", 9))
+		if len(deleted) != 1 || deleted[0] != wantTrig {
+			t.Fatalf("expected only trigger deleted (preserving Ready PodSnapshot), got deleted=%v want [%s]", deleted, wantTrig)
 		}
 	})
 
@@ -749,13 +743,14 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
+			case serveOwnedReplicaSet(w, r, "gw-2b", "dep-gw-2b"):
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
 				writeJSONResp(w, http.StatusOK, map[string]any{
 					"items": []any{
-						map[string]any{
+						testOwnedPod(map[string]any{
 							"metadata": map[string]any{"name": "octogee-gateway-gw-2b-abc", "uid": "uid-2b"},
 							"status":   map[string]any{"phase": "Running"},
-						},
+						}, "gw-2b"),
 					},
 				})
 			case r.Method == http.MethodPost && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshotmanualtriggers":
@@ -817,9 +812,10 @@ func TestGKEPodSnapshotFreezePodUIDFenceAndScaleFailureCleanup(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
+			case serveOwnedReplicaSet(w, r, gwID, "dep-"+gwID):
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
 				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{
-					map[string]any{"metadata": map[string]any{"name": "octogee-gateway-" + gwID + "-abc", "uid": "uid-" + gwID}, "status": map[string]any{"phase": "Running"}},
+					testOwnedPod(map[string]any{"metadata": map[string]any{"name": "octogee-gateway-" + gwID + "-abc", "uid": "uid-" + gwID}, "status": map[string]any{"phase": "Running"}}, gwID),
 				}})
 			case r.Method == http.MethodPost && r.URL.Path == "/apis/podsnapshot.gke.io/v1/namespaces/prod/podsnapshotmanualtriggers":
 				_ = json.NewDecoder(r.Body).Decode(&createdTrigger)
@@ -908,6 +904,43 @@ func testReadyPodItem(name, uid, ip string) map[string]any {
 	}
 }
 
+func testOwnedPod(item map[string]any, gwID string) map[string]any {
+	meta := item["metadata"].(map[string]any)
+	meta["ownerReferences"] = []any{
+		map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "ReplicaSet",
+			"name":       "octogee-gateway-" + gwID + "-rs",
+			"uid":        "rs-uid-" + gwID,
+			"controller": true,
+		},
+	}
+	return item
+}
+
+func serveOwnedReplicaSet(w http.ResponseWriter, r *http.Request, gwID, depUID string) bool {
+	rsName := "octogee-gateway-" + gwID + "-rs"
+	if r.Method != http.MethodGet || r.URL.Path != "/apis/apps/v1/namespaces/prod/replicasets/"+rsName {
+		return false
+	}
+	writeJSONResp(w, http.StatusOK, map[string]any{
+		"metadata": map[string]any{
+			"name": rsName,
+			"uid":  "rs-uid-" + gwID,
+			"ownerReferences": []any{
+				map[string]any{
+					"apiVersion": "apps/v1",
+					"kind":       "Deployment",
+					"name":       "octogee-gateway-" + gwID,
+					"uid":        depUID,
+					"controller": true,
+				},
+			},
+		},
+	})
+	return true
+}
+
 func TestInspectGatewayWorkloadAndScaleToZero(t *testing.T) {
 	var mu sync.Mutex
 	depExists, depUID, depRV, replicas := true, "dep-uid-1", "1001", 1
@@ -919,6 +952,7 @@ func TestInspectGatewayWorkloadAndScaleToZero(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
+		case serveOwnedReplicaSet(w, r, "gw-insp", depUID):
 		case r.Method == http.MethodGet && r.URL.Path == depPath:
 			if !depExists {
 				w.WriteHeader(http.StatusNotFound)
@@ -969,10 +1003,10 @@ func TestInspectGatewayWorkloadAndScaleToZero(t *testing.T) {
 			if podReady {
 				conds = append(conds, map[string]any{"type": "Ready", "status": "True"})
 			}
-			writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{map[string]any{
+			writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{testOwnedPod(map[string]any{
 				"metadata": map[string]any{"name": "octogee-gateway-gw-insp-pod", "uid": "uid-insp"},
 				"status":   map[string]any{"phase": "Running", "podIP": "10.4.2.50", "conditions": conds},
-			}}})
+			}, "gw-insp")}})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -1119,15 +1153,16 @@ func TestInspectGatewayWorkloadAndScaleToZero(t *testing.T) {
 		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rMu.Lock()
 			defer rMu.Unlock()
-			switch r.URL.Path {
-			case "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-swap-live":
+			switch {
+			case serveOwnedReplicaSet(w, r, "gw-swap-live", depUID):
+			case r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-swap-live":
 				writeJSONResp(w, http.StatusOK, map[string]any{"metadata": map[string]any{"name": "octogee-gateway-gw-swap-live", "uid": depUID, "resourceVersion": depRV}, "spec": map[string]any{"replicas": 1}})
-			case "/api/v1/namespaces/prod/pods":
+			case r.URL.Path == "/api/v1/namespaces/prod/pods":
 				podLists++
 				if podLists == 1 {
 					depUID, depRV = "dep-uid-B", "5002"
 				}
-				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{testReadyPodItem("octogee-gateway-gw-swap-live-pod-b", "uid-pod-b", "10.4.2.95")}})
+				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{testOwnedPod(testReadyPodItem("octogee-gateway-gw-swap-live-pod-b", "uid-pod-b", "10.4.2.95"), "gw-swap-live")}})
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
@@ -1135,6 +1170,31 @@ func TestInspectGatewayWorkloadAndScaleToZero(t *testing.T) {
 		swapSt, err := InspectGatewayWorkload(context.Background(), newFakeKubeClient(t, h, "prod"), "prod", "gw-swap-live", 3001)
 		if err != nil || swapSt.DeploymentUID != "dep-uid-B" || swapSt.DeploymentResourceVersion != "5002" || swapSt.ReadyPod == nil || swapSt.ReadyPod.UID != "uid-pod-b" || podLists != 2 {
 			t.Fatalf("live replacement = (%+v, %v) podLists=%d", swapSt, err, podLists)
+		}
+	})
+
+	t.Run("orphan pod with no ownerReferences is flagged ambiguous against Deployment", func(t *testing.T) {
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-orphan":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": map[string]any{"name": "octogee-gateway-gw-orphan", "uid": "dep-uid-orphan", "resourceVersion": "6100"},
+					"spec":     map[string]any{"replicas": 1},
+				})
+			case "/api/v1/namespaces/prod/pods":
+				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{
+					testReadyPodItem("octogee-gateway-gw-orphan-pod", "uid-orphan", "10.4.2.98"),
+				}})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		st, err := InspectGatewayWorkload(context.Background(), newFakeKubeClient(t, h, "prod"), "prod", "gw-orphan", 3001)
+		if err != nil {
+			t.Fatalf("InspectGatewayWorkload err = %v", err)
+		}
+		if !st.AmbiguousRollout || st.ReadyPod != nil || st.ActivePod != nil {
+			t.Fatalf("expected orphan pod flagged AmbiguousRollout=true ReadyPod=nil ActivePod=nil, got %+v", st)
 		}
 	})
 
@@ -1344,6 +1404,12 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
+			case serveOwnedReplicaSet(w, r, "gw-pending-repl", "dep-pending-repl"):
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-pending-repl":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": map[string]any{"name": "octogee-gateway-gw-pending-repl", "uid": "dep-pending-repl", "resourceVersion": "7100"},
+					"spec":     map[string]any{"replicas": replicas},
+				})
 			case r.Method == http.MethodGet && r.URL.Path == podSnapshotTriggerPath("prod", triggerName):
 				triggerGets++
 				status := map[string]any{}
@@ -1369,7 +1435,7 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 					return
 				}
 				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{
-					testReadyPodItem("octogee-gateway-gw-pending-repl-b", "uid-pod-b", "10.4.2.77"),
+					testOwnedPod(testReadyPodItem("octogee-gateway-gw-pending-repl-b", "uid-pod-b", "10.4.2.77"), "gw-pending-repl"),
 				}})
 			case r.Method == http.MethodPatch:
 				patches++
@@ -1385,8 +1451,8 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 		_, err := drv.Freeze(ctx, GatewaySleepTarget{
 			GatewayID: "gw-pending-repl", Namespace: "prod", SleepEpoch: 16,
 		})
-		if err == nil || patches != 0 {
-			t.Fatalf("expected AlreadyExists trigger for pod A rejected for pod B, got err=%v patches=%d", err, patches)
+		if err == nil || !strings.Contains(err.Error(), "does not match live pod") || patches != 0 {
+			t.Fatalf("expected AlreadyExists trigger identity mismatch error with 0 patches, got err=%v patches=%d", err, patches)
 		}
 	})
 
@@ -1405,20 +1471,44 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 				triggerName := manualTriggerName("gw-legacy", 17)
 				var mu sync.Mutex
 				replicas, patches := 1, 0
+				triggerRV := "trig-rv-17"
+				triggerAnn := map[string]any{}
 				h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					mu.Lock()
 					defer mu.Unlock()
 					switch {
+					case serveOwnedReplicaSet(w, r, "gw-legacy", "dep-legacy"):
 					case r.Method == http.MethodGet && r.URL.Path == podSnapshotTriggerPath("prod", triggerName):
+						meta := map[string]any{
+							"name":              triggerName,
+							"uid":               "trig-uid-17",
+							"resourceVersion":   triggerRV,
+							"creationTimestamp": "2026-12-26T10:00:05Z",
+							"labels":            map[string]any{"gateway-id": "gw-legacy", "octogee.ai/sleep-epoch": "17"},
+						}
+						if len(triggerAnn) > 0 {
+							meta["annotations"] = triggerAnn
+						}
 						writeJSONResp(w, http.StatusOK, map[string]any{
-							"metadata": map[string]any{
-								"name":              triggerName,
-								"creationTimestamp": "2026-12-26T10:00:05Z",
-								"labels":            map[string]any{"gateway-id": "gw-legacy", "octogee.ai/sleep-epoch": "17"},
-							},
-							"spec":   map[string]any{"targetPod": "octogee-gateway-gw-legacy-pod"},
-							"status": map[string]any{"snapshotName": "snap-gw-legacy-17"},
+							"metadata": meta,
+							"spec":     map[string]any{"targetPod": "octogee-gateway-gw-legacy-pod"},
+							"status":   map[string]any{"snapshotName": "snap-gw-legacy-17"},
 						})
+					case r.Method == http.MethodPatch && r.URL.Path == podSnapshotTriggerPath("prod", triggerName):
+						var body map[string]any
+						_ = json.NewDecoder(r.Body).Decode(&body)
+						meta, _ := body["metadata"].(map[string]any)
+						if meta["resourceVersion"] != triggerRV {
+							w.WriteHeader(http.StatusConflict)
+							return
+						}
+						if ann, ok := meta["annotations"].(map[string]any); ok {
+							for k, v := range ann {
+								triggerAnn[k] = v
+							}
+						}
+						triggerRV = "trig-rv-18"
+						writeJSONResp(w, http.StatusOK, map[string]any{})
 					case r.Method == http.MethodGet && r.URL.Path == podSnapshotPath("prod", "snap-gw-legacy-17"):
 						writeJSONResp(w, http.StatusOK, map[string]any{
 							"metadata": map[string]any{"name": "snap-gw-legacy-17"},
@@ -1434,7 +1524,7 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 							writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
 							return
 						}
-						pod := testReadyPodItem("octogee-gateway-gw-legacy-pod", "uid-legacy-17", "10.4.2.80")
+						pod := testOwnedPod(testReadyPodItem("octogee-gateway-gw-legacy-pod", "uid-legacy-17", "10.4.2.80"), "gw-legacy")
 						pod["metadata"].(map[string]any)["creationTimestamp"] = tc.podCreated
 						writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{pod}})
 					case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-legacy":
@@ -1452,10 +1542,207 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 				if (err != nil) != tc.wantErr || patches != tc.wantPatches {
 					t.Fatalf("err=%v wantErr=%v patches=%d wantPatches=%d ref=%+v", err, tc.wantErr, patches, tc.wantPatches, ref)
 				}
-				if !tc.wantErr && ref.ID != "snap-gw-legacy-17" {
-					t.Fatalf("ref.ID = %q, want snap-gw-legacy-17", ref.ID)
+				if !tc.wantErr && (ref.ID != "snap-gw-legacy-17" || triggerAnn[annotationSourcePodUID] != "uid-legacy-17") {
+					t.Fatalf("ref.ID = %q ann=%v, want snap-gw-legacy-17 and persisted UID", ref.ID, triggerAnn)
 				}
 			})
+		}
+	})
+
+	t.Run("adopted legacy trigger persists UID before scale so 0-pod retry recovers after lost scale response", func(t *testing.T) {
+		triggerName := manualTriggerName("gw-legacy-rec", 22)
+		var mu sync.Mutex
+		replicas, depPatches, trigPatches := 1, 0, 0
+		triggerRV := "trig-rv-22"
+		triggerAnn := map[string]any{}
+
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case serveOwnedReplicaSet(w, r, "gw-legacy-rec", "dep-legacy-rec"):
+			case r.Method == http.MethodGet && r.URL.Path == podSnapshotTriggerPath("prod", triggerName):
+				meta := map[string]any{
+					"name":              triggerName,
+					"uid":               "trig-uid-22",
+					"resourceVersion":   triggerRV,
+					"creationTimestamp": "2026-12-26T10:00:05Z",
+					"labels":            map[string]any{"gateway-id": "gw-legacy-rec", "octogee.ai/sleep-epoch": "22"},
+				}
+				if len(triggerAnn) > 0 {
+					meta["annotations"] = triggerAnn
+				}
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": meta,
+					"spec":     map[string]any{"targetPod": "octogee-gateway-gw-legacy-rec-pod"},
+					"status":   map[string]any{"snapshotName": "snap-gw-legacy-rec-22"},
+				})
+			case r.Method == http.MethodPatch && r.URL.Path == podSnapshotTriggerPath("prod", triggerName):
+				trigPatches++
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				meta, _ := body["metadata"].(map[string]any)
+				if meta["resourceVersion"] != triggerRV {
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				if ann, ok := meta["annotations"].(map[string]any); ok {
+					for k, v := range ann {
+						triggerAnn[k] = v
+					}
+				}
+				triggerRV = "trig-rv-23"
+				writeJSONResp(w, http.StatusOK, map[string]any{})
+			case r.Method == http.MethodGet && r.URL.Path == podSnapshotPath("prod", "snap-gw-legacy-rec-22"):
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": map[string]any{"name": "snap-gw-legacy-rec-22"},
+					"status":   map[string]any{"ready": true, "nodeName": "gke-legacy-rec-node"},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-legacy-rec":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": map[string]any{"name": "octogee-gateway-gw-legacy-rec", "uid": "dep-legacy-rec", "resourceVersion": "8201"},
+					"spec":     map[string]any{"replicas": replicas},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+				if replicas == 0 {
+					writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
+					return
+				}
+				pod := testOwnedPod(testReadyPodItem("octogee-gateway-gw-legacy-rec-pod", "uid-legacy-22", "10.4.2.85"), "gw-legacy-rec")
+				pod["metadata"].(map[string]any)["creationTimestamp"] = "2026-12-26T10:00:00Z"
+				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{pod}})
+			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-legacy-rec":
+				depPatches++
+				// Scale-down commits at API server, but response is lost (504).
+				replicas = 0
+				w.WriteHeader(http.StatusGatewayTimeout)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+
+		drv, _ := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{Client: newFakeKubeClient(t, h, "prod"), PollInterval: 2 * time.Millisecond})
+		tgt := GatewaySleepTarget{GatewayID: "gw-legacy-rec", Namespace: "prod", PodName: "octogee-gateway-gw-legacy-rec-pod", PodUID: "uid-legacy-22", SleepEpoch: 22}
+		if _, err := drv.Freeze(context.Background(), tgt); err == nil {
+			t.Fatal("expected first Freeze to fail on lost 504 scale response")
+		}
+		ref, err := drv.Freeze(context.Background(), tgt)
+		if err != nil || ref.ID != "snap-gw-legacy-rec-22" || trigPatches != 1 || depPatches != 1 {
+			t.Fatalf("0-pod retry after legacy adoption = (%+v, %v) trigPatches=%d depPatches=%d", ref, err, trigPatches, depPatches)
+		}
+	})
+
+	t.Run("rejected 403 scale invalidates trigger while preserving PodSnapshot so retry captures fresh snapshot", func(t *testing.T) {
+		triggerName := manualTriggerName("gw-stale-retry", 23)
+		var mu sync.Mutex
+		var deleted []string
+		var activeTrigger map[string]any
+		attempt, replicas, depPatches := 0, 1, 0
+		depRV := "8301"
+
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case serveOwnedReplicaSet(w, r, "gw-stale-retry", "dep-stale-retry"):
+			case r.Method == http.MethodPost && r.URL.Path == podSnapshotTriggerCollectionPath("prod"):
+				if activeTrigger != nil {
+					writeJSONResp(w, http.StatusConflict, map[string]any{"reason": "AlreadyExists"})
+					return
+				}
+				attempt++
+				_ = json.NewDecoder(r.Body).Decode(&activeTrigger)
+				meta := activeTrigger["metadata"].(map[string]any)
+				if attempt == 1 {
+					meta["uid"] = "trig-uid-1"
+					meta["creationTimestamp"] = "2026-12-26T10:00:00Z"
+				} else {
+					meta["uid"] = "trig-uid-2"
+					meta["creationTimestamp"] = "2026-12-26T10:05:00Z"
+				}
+				writeJSONResp(w, http.StatusCreated, activeTrigger)
+			case r.Method == http.MethodGet && r.URL.Path == podSnapshotTriggerPath("prod", triggerName):
+				if activeTrigger == nil {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				snapName := "ps-stale-a"
+				if attempt >= 2 {
+					snapName = "ps-fresh-b"
+				}
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": activeTrigger["metadata"],
+					"spec":     activeTrigger["spec"],
+					"status":   map[string]any{"snapshotCreated": map[string]any{"name": snapName}},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == podSnapshotCollectionPath("prod"):
+				// Stale snapshot A remains present in the cluster (never deleted).
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"items": []any{
+						map[string]any{
+							"metadata": map[string]any{
+								"name":              "ps-stale-a",
+								"creationTimestamp": "2026-12-26T10:00:01Z",
+								"ownerReferences":   []any{map[string]any{"name": triggerName, "uid": "trig-uid-1"}},
+							},
+							"spec":   map[string]any{"podName": "octogee-gateway-gw-stale-retry-pod"},
+							"status": map[string]any{"ready": true},
+						},
+					},
+				})
+			case r.Method == http.MethodGet && (r.URL.Path == podSnapshotPath("prod", "ps-stale-a") || r.URL.Path == podSnapshotPath("prod", "ps-fresh-b")):
+				writeJSONResp(w, http.StatusOK, map[string]any{"status": map[string]any{"ready": true}})
+			case r.Method == http.MethodDelete && r.URL.Path == podSnapshotTriggerPath("prod", triggerName):
+				deleted = append(deleted, r.URL.Path)
+				activeTrigger = nil
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodDelete:
+				deleted = append(deleted, r.URL.Path)
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-stale-retry":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": map[string]any{"name": "octogee-gateway-gw-stale-retry", "uid": "dep-stale-retry", "resourceVersion": depRV},
+					"spec":     map[string]any{"replicas": replicas},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+				if replicas == 0 {
+					writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
+					return
+				}
+				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{
+					testOwnedPod(testReadyPodItem("octogee-gateway-gw-stale-retry-pod", "uid-stale-23", "10.4.2.86"), "gw-stale-retry"),
+				}})
+			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-stale-retry":
+				depPatches++
+				if depPatches == 1 {
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte("forbidden"))
+					return
+				}
+				replicas, depRV = 0, "8302"
+				writeJSONResp(w, http.StatusOK, map[string]any{})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+
+		drv, _ := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{Client: newFakeKubeClient(t, h, "prod"), PollInterval: 2 * time.Millisecond})
+		tgt := GatewaySleepTarget{GatewayID: "gw-stale-retry", Namespace: "prod", PodName: "octogee-gateway-gw-stale-retry-pod", PodUID: "uid-stale-23", SleepEpoch: 23}
+		if _, err := drv.Freeze(context.Background(), tgt); err == nil {
+			t.Fatal("expected first Freeze to fail on 403 scale rejection")
+		}
+		mu.Lock()
+		deletedAfterFirst := append([]string(nil), deleted...)
+		mu.Unlock()
+		wantTrigPath := podSnapshotTriggerPath("prod", triggerName)
+		if len(deletedAfterFirst) != 1 || deletedAfterFirst[0] != wantTrigPath {
+			t.Fatalf("after 403 expected only trigger deleted, got %v", deletedAfterFirst)
+		}
+
+		// Pod resumes writes; same-epoch retry must create a fresh trigger and return ps-fresh-b.
+		ref, err := drv.Freeze(context.Background(), tgt)
+		if err != nil || ref.ID != "ps-fresh-b" || attempt != 2 {
+			t.Fatalf("retry Freeze = (%+v, %v) attempt=%d, want ps-fresh-b on attempt 2", ref, err, attempt)
 		}
 	})
 
@@ -1467,6 +1754,7 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
+			case serveOwnedReplicaSet(w, r, "gw-nodehint", "dep-nh"):
 			case r.Method == http.MethodGet && r.URL.Path == podSnapshotTriggerPath("prod", triggerName):
 				writeJSONResp(w, http.StatusOK, map[string]any{
 					"metadata": map[string]any{
@@ -1492,7 +1780,7 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 					writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
 					return
 				}
-				pod := testReadyPodItem("octogee-gateway-gw-nodehint-pod", "uid-nodehint-18", "10.4.2.81")
+				pod := testOwnedPod(testReadyPodItem("octogee-gateway-gw-nodehint-pod", "uid-nodehint-18", "10.4.2.81"), "gw-nodehint")
 				pod["spec"] = map[string]any{"nodeName": "gke-live-node-3"}
 				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{pod}})
 			case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-nodehint":
@@ -1520,8 +1808,12 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 		var createdTrigger map[string]any
 		var deleted []string
 		replicas, patchCount := 1, 0
+		depRV := "9100"
 		creatorAtPatch := make(chan struct{})
 		releaseCreator := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseCreator) }) }
+		defer release()
 
 		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-overlap" {
@@ -1538,7 +1830,7 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 					return
 				}
 				mu.Lock()
-				replicas = 0
+				replicas, depRV = 0, "9101"
 				mu.Unlock()
 				writeJSONResp(w, http.StatusOK, map[string]any{})
 				return
@@ -1546,6 +1838,7 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
+			case serveOwnedReplicaSet(w, r, "gw-overlap", "dep-overlap"):
 			case r.Method == http.MethodPost && r.URL.Path == podSnapshotTriggerCollectionPath("prod"):
 				if createdTrigger != nil {
 					writeJSONResp(w, http.StatusConflict, map[string]any{"reason": "AlreadyExists"})
@@ -1567,7 +1860,7 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 				writeJSONResp(w, http.StatusOK, map[string]any{"metadata": map[string]any{"name": "snap-gw-overlap-19"}, "status": map[string]any{"ready": true}})
 			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-overlap":
 				writeJSONResp(w, http.StatusOK, map[string]any{
-					"metadata": map[string]any{"name": "octogee-gateway-gw-overlap", "uid": "dep-overlap", "resourceVersion": "9100"},
+					"metadata": map[string]any{"name": "octogee-gateway-gw-overlap", "uid": "dep-overlap", "resourceVersion": depRV},
 					"spec":     map[string]any{"replicas": replicas},
 				})
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
@@ -1576,7 +1869,7 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 					return
 				}
 				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{
-					testReadyPodItem("octogee-gateway-gw-overlap-pod", "uid-overlap-19", "10.4.2.82"),
+					testOwnedPod(testReadyPodItem("octogee-gateway-gw-overlap-pod", "uid-overlap-19", "10.4.2.82"), "gw-overlap"),
 				}})
 			case r.Method == http.MethodDelete:
 				deleted = append(deleted, r.URL.Path)
@@ -1595,21 +1888,98 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 			creatorDone <- err
 		}()
 
-		<-creatorAtPatch
+		select {
+		case <-creatorAtPatch:
+		case err := <-creatorDone:
+			t.Fatalf("creator exited before reaching scale PATCH: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for creator to reach scale PATCH")
+		}
 		retryRef, retryErr := drv.Freeze(context.Background(), tgt)
 		if retryErr != nil || retryRef.ID != "snap-gw-overlap-19" {
-			close(releaseCreator)
 			t.Fatalf("overlapping retry Freeze = (%+v, %v), want snap-gw-overlap-19", retryRef, retryErr)
 		}
-		close(releaseCreator)
+		release()
 
-		if creatorErr := <-creatorDone; creatorErr == nil {
-			t.Fatal("expected creator Freeze to fail on 403")
+		select {
+		case creatorErr := <-creatorDone:
+			if creatorErr == nil {
+				t.Fatal("expected creator Freeze to fail on 403")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for creator Freeze completion")
 		}
 		mu.Lock()
 		defer mu.Unlock()
 		if len(deleted) != 0 {
-			t.Fatalf("creator must not delete snapshot after retry scaled Deployment to 0, deleted=%v", deleted)
+			t.Fatalf("creator must not delete trigger or snapshot after retry scaled Deployment to 0, deleted=%v", deleted)
+		}
+	})
+
+	t.Run("overlapping scale-to-0 while captured pod is terminating skips patch and waits for zero pods", func(t *testing.T) {
+		triggerName := manualTriggerName("gw-term-wait", 24)
+		var mu sync.Mutex
+		var createdTrigger map[string]any
+		replicas, patches, termPolls := 1, 0, 0
+
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case serveOwnedReplicaSet(w, r, "gw-term-wait", "dep-term-wait"):
+			case r.Method == http.MethodPost && r.URL.Path == podSnapshotTriggerCollectionPath("prod"):
+				_ = json.NewDecoder(r.Body).Decode(&createdTrigger)
+				writeJSONResp(w, http.StatusCreated, createdTrigger)
+			case r.Method == http.MethodGet && r.URL.Path == podSnapshotTriggerPath("prod", triggerName):
+				if createdTrigger == nil {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": createdTrigger["metadata"],
+					"spec":     createdTrigger["spec"],
+					"status":   map[string]any{"snapshotCreated": map[string]any{"name": "snap-term-24"}},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == podSnapshotPath("prod", "snap-term-24"):
+				// Overlapping Freeze commits replicas=0 right as snapshot becomes Ready.
+				replicas = 0
+				writeJSONResp(w, http.StatusOK, map[string]any{"status": map[string]any{"ready": true}})
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments/octogee-gateway-gw-term-wait":
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"metadata": map[string]any{"name": "octogee-gateway-gw-term-wait", "uid": "dep-term-wait", "resourceVersion": "9401"},
+					"spec":     map[string]any{"replicas": replicas},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod/pods":
+				if replicas == 0 {
+					termPolls++
+					if termPolls >= 3 {
+						writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
+						return
+					}
+					pod := testOwnedPod(testReadyPodItem("octogee-gateway-gw-term-wait-pod", "uid-term-24", "10.4.2.87"), "gw-term-wait")
+					pod["metadata"].(map[string]any)["deletionTimestamp"] = "2026-12-26T10:10:00Z"
+					writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{pod}})
+					return
+				}
+				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{
+					testOwnedPod(testReadyPodItem("octogee-gateway-gw-term-wait-pod", "uid-term-24", "10.4.2.87"), "gw-term-wait"),
+				}})
+			case r.Method == http.MethodPatch:
+				patches++
+				writeJSONResp(w, http.StatusOK, map[string]any{})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+
+		drv, _ := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{Client: newFakeKubeClient(t, h, "prod"), PollInterval: 2 * time.Millisecond})
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		ref, err := drv.Freeze(ctx, GatewaySleepTarget{
+			GatewayID: "gw-term-wait", Namespace: "prod", PodName: "octogee-gateway-gw-term-wait-pod", PodUID: "uid-term-24", SleepEpoch: 24,
+		})
+		if err != nil || ref.ID != "snap-term-24" || patches != 0 || termPolls < 3 {
+			t.Fatalf("Freeze = (%+v, %v) patches=%d termPolls=%d, want snap-term-24 patches=0 termPolls>=3", ref, err, patches, termPolls)
 		}
 	})
 
@@ -1624,6 +1994,7 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
+			case serveOwnedReplicaSet(w, r, "gw-midwait-swap", "dep-midwait"):
 			case r.Method == http.MethodPost && r.URL.Path == podSnapshotTriggerCollectionPath("prod"):
 				_ = json.NewDecoder(r.Body).Decode(&createdTrigger)
 				writeJSONResp(w, http.StatusCreated, createdTrigger)
@@ -1658,12 +2029,12 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 				}
 				if podSwapped {
 					writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{
-						testReadyPodItem("octogee-gateway-gw-midwait-swap-b", "uid-midwait-b", "10.4.2.84"),
+						testOwnedPod(testReadyPodItem("octogee-gateway-gw-midwait-swap-b", "uid-midwait-b", "10.4.2.84"), "gw-midwait-swap"),
 					}})
 					return
 				}
 				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{
-					testReadyPodItem("octogee-gateway-gw-midwait-swap-a", "uid-midwait-a", "10.4.2.83"),
+					testOwnedPod(testReadyPodItem("octogee-gateway-gw-midwait-swap-a", "uid-midwait-a", "10.4.2.83"), "gw-midwait-swap"),
 				}})
 			case r.Method == http.MethodPatch:
 				patches++
@@ -1680,7 +2051,7 @@ func TestGKEPodSnapshotFreezeTriggerFencingAndRecoveryRegressions(t *testing.T) 
 		_, err := drv.Freeze(ctx, GatewaySleepTarget{
 			GatewayID: "gw-midwait-swap", Namespace: "prod", PodName: "octogee-gateway-gw-midwait-swap-a", PodUID: "uid-midwait-a", SleepEpoch: 20,
 		})
-		if err == nil || patches != 0 {
+		if err == nil || !strings.Contains(err.Error(), "replaced captured pod") || patches != 0 {
 			t.Fatalf("expected Freeze abort with 0 scale patches when pod A replaced by pod B during wait, got err=%v patches=%d", err, patches)
 		}
 	})
@@ -1733,6 +2104,7 @@ func TestGKEPodSnapshotFreezeRecoversExistingReadyTriggerAfterPodGone(t *testing
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
+			case serveOwnedReplicaSet(w, r, "gw-retry-snap", "dep-retry-9"):
 			case r.Method == http.MethodGet && r.URL.Path == podSnapshotTriggerPath("prod", triggerName):
 				writeJSONResp(w, http.StatusOK, map[string]any{
 					"metadata": map[string]any{
@@ -1771,7 +2143,7 @@ func TestGKEPodSnapshotFreezeRecoversExistingReadyTriggerAfterPodGone(t *testing
 		}
 	}
 	baseTgt := GatewaySleepTarget{GatewayID: "gw-retry-snap", Namespace: "prod", PodName: "octogee-gateway-gw-retry-snap-pod", PodUID: "uid-orig-9", SleepEpoch: 9, Release: 3, PayloadHash: "hash-3"}
-	orig := testReadyPodItem("octogee-gateway-gw-retry-snap-pod", "uid-orig-9", "10.4.2.98")
+	orig := testOwnedPod(testReadyPodItem("octogee-gateway-gw-retry-snap-pod", "uid-orig-9", "10.4.2.98"), "gw-retry-snap")
 
 	t.Run("recovers when source pod is gone, deployment is stopped, and UID matches without issuing scale patch", func(t *testing.T) {
 		var deleted []string
@@ -1783,17 +2155,18 @@ func TestGKEPodSnapshotFreezeRecoversExistingReadyTriggerAfterPodGone(t *testing
 		}
 	})
 
-	t.Run("recovered trigger does not delete snapshot on 403 scale retry", func(t *testing.T) {
+	t.Run("recovered trigger does not delete PodSnapshot on 403 scale retry", func(t *testing.T) {
 		var deleted []string
 		var patches, creates int
 		drv, _ := NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{Client: newFakeKubeClient(t, mkHandler(1, []any{orig}, http.StatusForbidden, &deleted, &patches, &creates), "prod"), PollInterval: 2 * time.Millisecond})
-		if _, err := drv.Freeze(context.Background(), baseTgt); err == nil || patches != 1 || creates != 0 || len(deleted) != 0 {
-			t.Fatalf("err=%v patches=%d creates=%d deleted=%v", err, patches, creates, deleted)
+		wantTrig := podSnapshotTriggerPath("prod", triggerName)
+		if _, err := drv.Freeze(context.Background(), baseTgt); err == nil || patches != 1 || creates != 0 || len(deleted) != 1 || deleted[0] != wantTrig {
+			t.Fatalf("err=%v patches=%d creates=%d deleted=%v want [%s]", err, patches, creates, deleted, wantTrig)
 		}
 	})
 
 	t.Run("rejects existing Ready trigger when live replacement pod has different UID or competing pod", func(t *testing.T) {
-		repl := testReadyPodItem("octogee-gateway-gw-retry-snap-new", "uid-repl-9", "10.4.2.99")
+		repl := testOwnedPod(testReadyPodItem("octogee-gateway-gw-retry-snap-new", "uid-repl-9", "10.4.2.99"), "gw-retry-snap")
 		for _, tc := range []struct {
 			name string
 			pods []any
