@@ -30,7 +30,7 @@ func assertReleaseHold(t *testing.T, err error) {
 func TestPostgresLiveReturnAdmission(t *testing.T) {
 	ctx := t.Context()
 	db := postgresAdminFixture(t)
-	for i, scenario := range []string{"idle", "admin", "legacy-admin", "advance-first", "prepared", "prepared-explicit", "unrequested", "wrong-actor", "wrong-epoch", "wrong-operation", "missing-activation", "wrong-generation", "wrong-target", "target-unready", "release-mismatch", "release-missing"} {
+	for i, scenario := range []string{"idle", "direct", "admin", "legacy-admin", "advance-first", "prepared", "prepared-explicit", "unrequested", "wrong-actor", "wrong-epoch", "wrong-operation", "missing-activation", "wrong-generation", "wrong-target", "target-unready", "release-mismatch", "release-missing"} {
 		t.Run(scenario, func(t *testing.T) {
 			suffix := strconv.Itoa(i)
 			uid, slug, from, to := "u-ret-"+suffix, "bob"+suffix, "builder-bob"+suffix, "shared-blue"+suffix
@@ -99,12 +99,65 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 					t.Fatal("changed state on refusal or preview")
 				}
 			}
-			success := scenario == "idle" || scenario == "admin" || scenario == "legacy-admin" || scenario == "advance-first" || scenario == "prepared-explicit"
+			success := scenario == "direct" || scenario == "idle" || scenario == "admin" || scenario == "legacy-admin" || scenario == "advance-first" || scenario == "prepared-explicit"
 			_, err := m.Enqueue(ctx, f.db, f.now, true)
 			if success != (err == nil) {
 				t.Fatal("dry-run", err)
 			}
 			assertUnchanged()
+			var retryAfter int64
+			if scenario == "idle" || scenario == "direct" {
+				f.check(f.db.FleetRegistry.Create(ctx, placementRow{"gatewayId": from, "runtime": "gce-vm", "lifecycle": "serving", "createdAt": 1, "release": 1, "helm": placementRow{}, "lastError": placementRow{}, "heartbeat": f.ready(slug), "vmHome": placementRow{"idleActivityAt": 1800, "idleSleep": placementRow{"epoch": 5000}}}))
+				q := leaseCommand{uid: uid, id: "lease", from: "active", to: "returning", operation: m.ID, generation: 19}
+				deps := &ServerDeps{Store: f.db, Now: func() time.Time { return time.UnixMilli(f.now) }}
+				if scenario == "direct" {
+					_, err = q.apply(ctx, deps, true)
+					var refusal *HTTPRefusalError
+					if !errors.As(err, &refusal) || refusal.Status != 409 || refusal.Body["reasonCode"] != "isolated-fence" || refusal.Body["reason"] != "isolated gateway must wake before changing the return lease" {
+						t.Fatal("expected a retryable wake hold on lease preview", err)
+					}
+					assertUnchanged()
+					preview, e := f.db.FleetRegistry.Get(ctx, from)
+					f.check(e)
+					if preview.VMHome["idleSleep"].(placementRow)["wakeRequestedAt"] != nil {
+						t.Fatal("preview requested wake")
+					}
+					if _, e = q.apply(ctx, deps, false); e == nil {
+						t.Fatal("lease changed before wake")
+					}
+				} else {
+					_, err = m.Enqueue(ctx, f.db, f.now, true)
+					assertReleaseHold(t, err)
+					preview, e := f.db.FleetRegistry.Get(ctx, from)
+					f.check(e)
+					if preview.VMHome["idleSleep"].(placementRow)["wakeRequestedAt"] != nil {
+						t.Fatal("preview requested wake")
+					}
+					_, err = m.Enqueue(ctx, f.db, f.now, false)
+					assertReleaseHold(t, err)
+				}
+				assertUnchanged()
+				guest, e := f.db.FleetRegistry.Get(ctx, from)
+				f.check(e)
+				receipt := guest.VMHome["idleSleep"].(placementRow)
+				if receipt["wakeRequestedAt"] != float64(f.now) || receipt["returnRequestedAt"] != float64(f.now) || guest.VMHome["idleActivityAt"] != float64(1800) {
+					t.Fatal("no durable wake before return")
+				}
+				// Simulate controller completion, then retry within the
+				// return-specific deadline without inventing user activity.
+				retryAfter = f.now + int64(5*time.Minute/time.Millisecond)
+				delete(guest.VMHome, "idleSleep")
+				guest.VMHome["idleRetryAfter"] = retryAfter
+				f.check(f.db.FleetRegistry.Patch(ctx, from, placementRow{"vmHome": guest.VMHome}, nil))
+				f.now++
+				if scenario == "direct" {
+					_, err = q.apply(ctx, deps, false)
+					f.check(err)
+					if user().ActivationLease["status"] != "returning" {
+						t.Fatal("direct return could not retry after wake")
+					}
+				}
+			}
 			out, err := m.Enqueue(ctx, f.db, f.now, false)
 			if !success {
 				if err == nil {
@@ -127,6 +180,13 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 			next := after.ActivationLease
 			if out["outcome"] != "created" || next["status"] != "returning" || next["returnOperationId"] != m.ID || next["returningAt"] == nil || next["pendingDemand"] == nil {
 				t.Fatal("incomplete atomic return", next)
+			}
+			if scenario == "idle" || scenario == "direct" {
+				guest, e := f.db.FleetRegistry.Get(ctx, from)
+				f.check(e)
+				if guest.VMHome["idleActivityAt"] != float64(1800) || guest.VMHome["idleRetryAfter"] != float64(retryAfter) {
+					t.Fatal("return admission changed activity or retry window")
+				}
 			}
 			if scenario == "legacy-admin" && (next["returnRequestedAt"] != float64(1500) || next["returnRequestedBy"] != "admin" || next["metadata"] == nil) {
 				t.Fatal("request evidence lost", next)
@@ -432,5 +492,44 @@ func TestPostgresRearmPreStartFailedReturn(t *testing.T) {
 				t.Fatalf("replay mutated rearmed return: out=%v", again)
 			}
 		})
+	}
+}
+
+func TestPostgresVMSleepProjection(t *testing.T) {
+	ctx := t.Context()
+	f := placementFixture{t: t, db: postgresAdminFixture(t)}
+	const id, uid, slug = "builder-bob", "uid-bob", "bob"
+	f.user(uid, slug, "", nil)
+	f.isolated(id, uid, slug, nil)
+	f.check(f.db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: id, UID: uid, Slug: slug, State: "serving", Source: "migrate-user", Epoch: 2, CreatedAt: 1000, UpdatedAt: 1000}))
+	f.mirror(uid, id)
+	f.check(f.db.FleetRegistry.Create(ctx, placementRow{
+		"gatewayId": id, "runtime": "gce-vm", "lifecycle": "serving", "createdAt": 1, "release": 1, "helm": placementRow{}, "lastError": placementRow{}, "heartbeat": f.ready(slug),
+		"vmInstance": placementRow{"ownerUid": uid, "builderSlug": slug}, "vm": placementRow{"instanceId": "42", "status": "SUSPENDED", "startedAt": 10},
+		"vmHome": placementRow{"idleActivityAt": 1800, "idleSleep": placementRow{"epoch": 5000, "assignmentEpoch": 2, "assignedAt": 1000, "uid": uid, "slug": slug, "leaseId": "lease-bob", "generation": 1, "instanceId": "42", "nextWakeAt": 12000}},
+	}))
+	root, e := f.db.Gateways.GetRoot(ctx, id)
+	f.check(e)
+	project := func() *platformstate.GatewaySleepState {
+		rt, e := f.db.FleetRegistry.Get(ctx, id)
+		f.check(e)
+		return gatewaySleepView(*root, rt, nil)
+	}
+	if ss := project(); ss == nil || ss.SleepState != "sleeping" || ss.NextScheduledWakeAt == nil || *ss.NextScheduledWakeAt != 12000 {
+		t.Fatal("missing current sleep receipt", ss)
+	}
+	root.Allocation.Generation++
+	if project() != nil {
+		t.Fatal("previous lease projected on replacement")
+	}
+	root.Allocation.Generation--
+	f.check(f.db.FleetRegistry.Patch(ctx, id, placementRow{"vm": placementRow{"instanceId": "43", "status": "SUSPENDED", "startedAt": 10}}, nil))
+	if project() != nil {
+		t.Fatal("previous instance projected on replacement")
+	}
+	f.check(f.db.FleetRegistry.Patch(ctx, id, placementRow{"vm": placementRow{"instanceId": "42", "status": "SUSPENDED", "startedAt": 10}}, nil))
+	f.check(f.db.Gateways.PatchAssignment(ctx, id, uid, placementRow{"epoch": 3}, nil))
+	if project() != nil {
+		t.Fatal("previous assignment projected on replacement")
 	}
 }

@@ -87,6 +87,7 @@ type deploymentReconciler struct {
 	k8s                                         *kube.Client
 	surge                                       *surge.SurgeRuntimeClient
 	sleepDriver                                 sleepdriver.SandboxSleepDriver
+	vmSleep                                     vmSleepClient
 	wakeGateway                                 func(ctx context.Context, gatewayID, reason string) error
 	getSleepState                               func(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
 	registerTurnKey                             func(ctx context.Context, gatewayID, expectedGatewayRevision, pubPEM, kid string) error

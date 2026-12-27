@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"reflect"
+	"strings"
 	"time"
 )
 
@@ -12,6 +13,7 @@ type FleetRegistryRecord struct {
 	// WakeAssignment is derived in the same snapshot as the heartbeat, never
 	// written back as registry metadata or exposed on the registry wire.
 	WakeAssignment          string         `json:"-"`
+	IdleAssignmentCurrent   bool           `json:"-"`
 	GatewayID               string         `json:"gatewayId"`
 	Release                 int            `json:"release"`
 	Lifecycle               string         `json:"lifecycle"`
@@ -93,6 +95,7 @@ func decodeFleetRegistryRow(row map[string]any) (*FleetRegistryRecord, error) {
 	var rec FleetRegistryRecord
 	rec.GatewayID = gwID
 	rec.WakeAssignment, _ = rowString(row, "wake_assignment")
+	rec.IdleAssignmentCurrent, _ = row["idle_assignment_current"].(bool)
 	rec.Release, _ = rowInt(row, "release")
 	rec.Lifecycle, _ = rowString(row, "lifecycle")
 	if v, ok := rowInt64(row, "retired_at"); ok {
@@ -164,7 +167,17 @@ const wakeAssignmentSQL = `CASE WHEN f.runtime='gce-vm' THEN (
  ELSE 'conflict' END
  FROM $schema.gateway_assignments a WHERE a.gateway_id=f.gateway_id
  ) END`
-const fleetRead = `SELECT f.*, ` + wakeAssignmentSQL + ` AS wake_assignment FROM $schema.fleet_registry f`
+
+// The boot-specific WakeAssignment changes on suspend and resume. Project
+// the stable assignment boundary separately, only for outstanding VM sleeps.
+const fleetRead = `SELECT f.*, ` + wakeAssignmentSQL + ` AS wake_assignment,
+ CASE WHEN f.runtime='gce-vm' AND f.vm_home ? 'idleSleep' THEN EXISTS (
+   SELECT 1 FROM $schema.gateway_assignments a
+   WHERE a.gateway_id=f.gateway_id AND a.state='serving'
+     AND a.uid=f.vm_home#>>'{idleSleep,uid}' AND a.slug=f.vm_home#>>'{idleSleep,slug}'
+     AND a.epoch::text=f.vm_home#>>'{idleSleep,assignmentEpoch}'
+     AND a.created_at::text=f.vm_home#>>'{idleSleep,assignedAt}'
+ ) ELSE false END AS idle_assignment_current FROM $schema.fleet_registry f`
 
 func (r *FleetRegistryRecord) HasWakeOwner() bool {
 	return r.WakeAssignment != "" && r.WakeAssignment != "conflict"
@@ -197,7 +210,77 @@ func (r *FleetRegistryRecord) WakeGateActive() bool {
 // The VM may already be suspended, so its recorded boot proves nothing yet.
 // A return move holds the same fields after its owner is served elsewhere.
 func (r *FleetRegistryRecord) ParkUnsettled() bool {
-	return r.VMHome["parkRequestedAt"] != nil && r.VMHome["returnOperationId"] == nil
+	return r.VMHome["idleSleep"] != nil || r.VMHome["parkRequestedAt"] != nil && r.VMHome["returnOperationId"] == nil
+}
+
+// ServerNowMillis samples the database clock used by ServerNowMarker.
+func (r *FleetRegistryRepo) ServerNowMillis(ctx context.Context) (int64, error) {
+	return ServerNowMillis(ctx, r.session)
+}
+
+// WithIdleVMOwner holds the current owner, assignment and lease through
+// one bounded supervisor RPC. Never retry the RPC inside the transaction.
+// Leave the VM registry writable for inbound wake requests and heartbeats.
+// The explicit row locks protect ownership. READ COMMITTED avoids delaying
+// unrelated serializable, deferrable readers for the duration of the RPC.
+// NO KEY UPDATE serializes lifecycle calls but permits webhook FK checks.
+func (s *Store) WithIdleVMOwner(ctx context.Context, id, uid string, run func(*Store) error) error {
+	return s.Transaction(ctx, TransactionOptions{Label: "fleetRegistry.idleVMOwner", readCommitted: true, MaxAttempts: 1, IdleInTxSessionTimeout: "40s"}, func(tx *Store) error {
+		var locked bool
+		err := tx.FleetRegistry.session.QueryRow(ctx, "fleetRegistry.lockIdleVMOwner", `
+			SELECT true FROM $schema.gateways g
+			JOIN $schema.gateway_assignments a ON a.gateway_id=g.gateway_id
+			JOIN $schema.users u ON u.uid=a.uid
+			WHERE g.gateway_id=$1 AND a.uid=$2
+			FOR NO KEY UPDATE OF g NOWAIT FOR SHARE OF a,u NOWAIT`, id, uid).Scan(&locked)
+		if err != nil {
+			return err
+		}
+		return run(tx)
+	})
+}
+
+// RequestIdleVMWake records activity only for enrolled VM guests. A post
+// racing a checkpoint must survive the handoff between prepare and suspend.
+// Include recent activity that predates the claim, but never move a replay
+// boundary after a supervisor may have accepted it. An operator pause has no
+// idleSleep receipt, so it never causes a start.
+func (r *FleetRegistryRepo) RequestIdleVMWake(ctx context.Context, gatewayID string, nowMs int64) error {
+	if strings.TrimSpace(gatewayID) == "" || nowMs <= 0 {
+		return &MalformedRecordError{Record: RecordKey{Aggregate: "fleet-registry", Key: gatewayID}, Detail: "gatewayId and wake timestamp required"}
+	}
+	_, err := r.session.Exec(ctx, "fleetRegistry.requestIdleVMWake", RecordKey{Aggregate: "fleet-registry", Key: gatewayID},
+		`UPDATE $schema.fleet_registry
+        SET vm_home = jsonb_set(
+          CASE WHEN jsonb_typeof(vm_home->'idleSleep')='object'
+            THEN jsonb_set(vm_home,'{idleSleep}', (vm_home->'idleSleep') ||
+              jsonb_build_object('wakeRequestedAt', COALESCE((vm_home#>>'{idleSleep,wakeRequestedAt}')::bigint,$2::bigint)) ||
+              CASE WHEN vm_home#>>'{idleSleep,wakeDispatch}' IS NULL AND $2::bigint < (vm_home#>>'{idleSleep,eventFromMs}')::bigint
+                THEN jsonb_build_object('eventFromMs',$2::bigint) ELSE '{}'::jsonb END)
+            ELSE vm_home END,
+          '{idleActivityAt}',to_jsonb(GREATEST((vm_home->>'idleActivityAt')::bigint, $2::bigint)))
+        WHERE gateway_id=$1::text AND runtime='gce-vm' AND (vm_home ? 'idleActivityAt' OR jsonb_typeof(vm_home->'idleSleep')='object')
+          AND COALESCE((vm_home#>>'{idleSleep,activityFromMs}')::bigint, (vm_home#>>'{idleSleep,eventFromMs}')::bigint, (vm_home#>>'{idleSleep,epoch}')::bigint, 0) <= $2::bigint`, gatewayID, nowMs)
+	return err
+}
+
+// IdleCoachPending keeps a disconnected guest off the route after its
+// allocation disappears. Unlike an active sleep receipt it never blocks a
+// new lease or migration. The same owner on the same instance must complete
+// recovery. A replacement owner needs a fresh Coach observation.
+func (r *FleetRegistryRecord) IdleCoachPending() bool {
+	pending, _ := r.VMHome["idleDisconnected"].(map[string]any)
+	if pending == nil || pending["instanceId"] != r.VM["instanceId"] {
+		return false
+	}
+	if pending["uid"] != nil && pending["uid"] == r.VMInstance["ownerUid"] && pending["slug"] == r.VMInstance["builderSlug"] {
+		return true
+	}
+	since, _ := rowInt64(pending, "at")
+	at, _ := rowInt64(r.Heartbeat, "coachObservedAt")
+	boot, _ := rowInt64(r.VM, "startedAt")
+	ready, _ := rowInt64(r.Heartbeat, "coachReadyForBoot")
+	return !r.WakeOwnerMatches() || !r.WakeReceiptCurrent() || at <= since || boot <= 0 || ready != boot
 }
 
 func (r *FleetRegistryRecord) WakeOwnerMatches() bool {

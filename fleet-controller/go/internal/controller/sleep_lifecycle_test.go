@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"testing"
@@ -275,4 +276,75 @@ func TestCleanupSleepSnapshotUsesGatewayNamespace(t *testing.T) {
 	if len(drv.deletedTargets) != 1 || drv.deletedTargets[0].Namespace != "octogee-gateways" {
 		t.Fatalf("deletedTargets = %+v, want namespace octogee-gateways", drv.deletedTargets)
 	}
+}
+
+type idleVMHook struct {
+	onPrepare, onReplay         func()
+	unsupported, unavailable    bool
+	unrecordedPreparation       bool
+	recoveryFloor               int64
+	t                           *testing.T
+	id                          string
+	vm                          *warmVM
+	busy, fail                  bool
+	prepared, wokeAt, wakeEpoch int64
+	sleptAt                     int64
+	cursors                     map[string]string
+	replays, suspensions        int
+}
+
+func (h *idleVMHook) SupportsIdleSleep(context.Context, string, string) bool { return !h.unsupported }
+func (h *idleVMHook) PrepareSleep(_ context.Context, t sleepdriver.GatewaySleepTarget, r sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
+	if r.Force || h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || t.PreviousOrigin != "http://"+h.vm.state.InternalIP {
+		h.t.Fatal("prepare misdirected", t, r)
+	}
+	if h.onPrepare != nil {
+		h.onPrepare()
+	}
+	if h.unavailable {
+		return sleepdriver.PrepareSleepResponse{}, errors.New("prepare unavailable")
+	}
+	if h.busy {
+		return sleepdriver.PrepareSleepResponse{}, &sleepdriver.PrepareSleepBusyError{Reason: "busy"}
+	}
+	h.prepared, h.sleptAt, h.wokeAt, h.wakeEpoch = r.Epoch, 0, 0, 0
+	return sleepdriver.PrepareSleepResponse{Ready: true, Epoch: r.Epoch, MattermostSuspended: true, DatabaseSuspended: true, LastSeenPostByChannel: map[string]string{"coach": "seen"}}, nil
+}
+func (h *idleVMHook) PostWake(_ context.Context, origin string, t sleepdriver.GatewaySleepTarget, r sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+	h.replays++
+	if h.onReplay != nil {
+		h.onReplay()
+	}
+	if h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || origin != "http://"+h.vm.state.InternalIP || r.Epoch <= 0 || r.Epoch < h.prepared || r.Epoch != t.SleepEpoch || r.SleptAtMs <= 0 || r.WokeAtMs != 0 && r.SleptAtMs > r.WokeAtMs {
+		h.t.Fatal("bad replay destination or window", origin, t, r)
+	}
+	suspensions := 0
+	for _, event := range h.vm.events {
+		if event == "suspend" {
+			suspensions++
+		}
+	}
+	if h.wakeEpoch != 0 && suspensions == h.suspensions && (h.wakeEpoch != r.Epoch || h.wokeAt != r.WokeAtMs || h.sleptAt != r.SleptAtMs || !maps.Equal(h.cursors, r.LastSeenPostByChannel)) {
+		h.t.Fatal("retry changed replay epoch or window")
+	}
+	h.cursors = maps.Clone(r.LastSeenPostByChannel)
+	h.sleptAt, h.wokeAt, h.wakeEpoch, h.suspensions = r.SleptAtMs, r.WokeAtMs, r.Epoch, suspensions
+	if h.recoveryFloor > 0 {
+		if r.SleptAtMs < h.recoveryFloor || r.Epoch <= h.prepared || len(r.LastSeenPostByChannel) != 0 {
+			h.t.Fatal("previous owner replay leaked into replacement")
+		}
+	} else if h.unrecordedPreparation {
+		if len(r.LastSeenPostByChannel) != 0 {
+			h.t.Fatal("uncommitted cursors leaked into wake")
+		}
+	} else if h.prepared != 0 && r.LastSeenPostByChannel["coach"] != "seen" {
+		h.t.Fatal("lost replay cursor")
+	}
+	if h.unavailable {
+		return sleepdriver.PostWakeResponse{}, errors.New("wake unavailable")
+	}
+	if h.fail {
+		return sleepdriver.PostWakeResponse{}, errors.New("lost replay response")
+	}
+	return sleepdriver.PostWakeResponse{Ready: true, Epoch: r.Epoch, DatabaseResumed: true, MattermostResumed: true, CronReconciled: true}, nil
 }

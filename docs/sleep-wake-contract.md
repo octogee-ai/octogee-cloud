@@ -474,3 +474,42 @@ Invoked by `gateway-supervisor` over the local OpenClaw control RPC interface.
     "nextScheduledWakeAt": 1798220400000
   }
   ```
+
+## Isolated GCE Builder idle sleep
+
+To enable a canary, first deploy the Mattermost wake recorder and the
+gateway supervisor with OpenClaw suspension and post-wake recovery.
+Configure `glm-controller.idleSleepVMGateways` with explicit gateway IDs
+(for example, `["builder-demo"]`). This sets `SLEEP_VM_GATEWAYS` on the
+fleet controller. The default list is empty. Removing a gateway wakes an
+auto-parked guest on reconciliation. An explicit operator pause stays in
+force.
+
+The guest must own a serving isolated Builder assignment and its active
+lease. The reconciler starts measuring inactivity on enrollment, with a
+15-minute default controlled by `SLEEP_IDLE_MS`. A busy supervisor or
+imminent or unknown scheduled work prevents suspension. Shared gateways,
+empty prewarms, and guests retained after a return do not participate.
+
+The existing VM checkpoint and suspend path owns GCE power changes.
+`fleet_registry.vm_home.idleSleep` records the owner, assignment, instance,
+lease, replay boundary, and pending wake across controller restarts. Its
+read-only fleet view uses the `gce-suspend` driver. The VM does not use a
+pod snapshot or require the pod reaper. Successful Mattermost writes and
+the inbound webhook record wake demand without waiting for GCE. A lease
+return also requests wake and retries after the same owner has resumed.
+After resume, the supervisor must confirm Mattermost recovery, database
+access, and cron reconciliation before the VM can be routed again.
+The controller sends a zero `wokeAtMs` so the supervisor records the first
+accepted wake time. Retries use the same epoch, start time, and cursors.
+This covers jobs due between a controller interruption and first delivery.
+
+Before enrollment and before claiming an idle cycle, the controller reads
+the VM supervisor's existing `GET /health` response. It requires a ready
+guest advertising `idleSleepSupported: true`. A missing flag defers sleep.
+If a previously enrolled guest cannot recover, a new desired release may
+begin rolling out after 90 seconds of failed wake attempts. The route stays
+closed until recovery succeeds. Removing a lease retires its sleep receipt.
+A new lease for the same owner on the same VM must still complete post-wake
+recovery before routing. A different owner must present a fresh Coach
+observation for the new assignment.
