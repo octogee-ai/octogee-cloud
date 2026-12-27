@@ -853,6 +853,7 @@ func CreateFleetControllerRequestedFlush(deps FlushDeps) func(ctx context.Contex
 type RuntimeTracker struct {
 	mu                 sync.Mutex
 	activeProvisioning int
+	sleepReserved      bool
 	globalProvisioning int
 	slugProvisioning   map[string]int
 	drainCond          *sync.Cond
@@ -867,11 +868,8 @@ func NewRuntimeTracker() *RuntimeTracker {
 	return rt
 }
 
-func (r *RuntimeTracker) BeginProvisioning() {
-	r.mu.Lock()
-	r.activeProvisioning++
-	r.globalProvisioning++
-	r.mu.Unlock()
+func (r *RuntimeTracker) BeginProvisioning() bool {
+	return r.BeginSlugProvisioning("")
 }
 
 func (r *RuntimeTracker) FinishProvisioning() {
@@ -888,18 +886,24 @@ func (r *RuntimeTracker) FinishProvisioning() {
 	r.mu.Unlock()
 }
 
-func (r *RuntimeTracker) BeginSlugProvisioning(slug string) {
-	if slug == "" {
-		r.BeginProvisioning()
-		return
-	}
+// Return false while isolated sleep owns the runtime. The next reconciliation
+// can retry once the database and Mattermost have resumed.
+func (r *RuntimeTracker) BeginSlugProvisioning(slug string) bool {
 	r.mu.Lock()
-	if r.slugProvisioning == nil {
-		r.slugProvisioning = make(map[string]int)
+	defer r.mu.Unlock()
+	if r.sleepReserved {
+		return false
 	}
-	r.slugProvisioning[slug]++
+	if slug == "" {
+		r.globalProvisioning++
+	} else {
+		if r.slugProvisioning == nil {
+			r.slugProvisioning = make(map[string]int)
+		}
+		r.slugProvisioning[slug]++
+	}
 	r.activeProvisioning++
-	r.mu.Unlock()
+	return true
 }
 
 func (r *RuntimeTracker) FinishSlugProvisioning(slug string) {
@@ -1402,7 +1406,9 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 }
 
 func (l *LifecycleService) ensureSlug(ctx context.Context, slug string) {
-	l.Runtime.BeginSlugProvisioning(slug)
+	if !l.Runtime.BeginSlugProvisioning(slug) {
+		return
+	}
 	defer l.Runtime.FinishSlugProvisioning(slug)
 
 	ok, err := l.CanEnsureSlug(ctx, slug)
