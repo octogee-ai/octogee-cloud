@@ -15,6 +15,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 )
 
+const idleVMTransitionMs int64 = 90_000
+
 var errIdleVMChanged = errors.New("idle VM assignment changed")
 var errIdleVMActive = errors.New("VM is no longer idle")
 
@@ -54,7 +56,30 @@ func (d *deploymentReconciler) retireStaleIdleVM(ctx context.Context, root platf
 		home := maps.Clone(live.VMHome)
 		delete(home, "idleSleep")
 		delete(home, "idleActivityAt")
-		delete(home, "idleReturnHoldUntil")
+		delete(home, "idleRetryAfter")
+		// A new owner epoch on the same guest does not reconnect the old
+		// process. Retain the routing fence, but recover using only the new
+		// assignment and a fresh replay floor with no old post cursors.
+		if s["instanceId"] == live.VM["instanceId"] && s["stage"] != "requested" {
+			if a == nil || a.State != "serving" || !live.HasWakeOwner() || allocation == nil || a.Slug != value(current.BuilderSlug) ||
+				a.UID != s["uid"] || a.Slug != s["slug"] || a.UID != value(current.OwnerUID) {
+				return errIdleVMChanged
+			}
+			owner, err := tx.Users.Get(ctx, a.UID)
+			if err != nil {
+				return err
+			}
+			if !leaseCurrent(*current, owner) || checkVMStorage(*current, owner) != nil {
+				return errIdleVMChanged
+			}
+			now := d.now().UnixMilli()
+			epoch := max(now, number(s["epoch"])+1, number(s["wakeEpoch"])+1, a.CreatedAt)
+			home["idleSleep"] = map[string]any{
+				"epoch": epoch, "uid": a.UID, "slug": a.Slug, "assignmentEpoch": a.Epoch, "assignedAt": a.CreatedAt,
+				"leaseId": allocation.LeaseID, "generation": allocation.Generation, "instanceId": live.VM["instanceId"],
+				"prepared": true, "wakeRequestedAt": now,
+			}
+		}
 		at := number(home["parkRequestedAt"])
 		if home["returnOperationId"] == nil && s["prepared"] == true && at > 0 && at >= number(s["epoch"]) &&
 			at == number(home["checkpointRequestedAt"]) && (s["checkpointAt"] == nil || number(s["checkpointAt"]) == at) {
@@ -110,7 +135,7 @@ func (d *deploymentReconciler) withIdleVM(ctx context.Context, root platformstat
 			// before creating the receipt even if another writer also bumped
 			// the registry revision.
 			now := d.now().UnixMilli()
-			if number(rt.VMHome["idleActivityAt"]) > 0 && (now < number(live.VMHome["idleReturnHoldUntil"]) ||
+			if number(rt.VMHome["idleActivityAt"]) > 0 && (now < number(live.VMHome["idleRetryAfter"]) ||
 				now-max(number(live.VMHome["idleActivityAt"]), number(owner.ActivationLease["lastActiveAt"]), number(owner.ActivationLease["activeAt"])) < d.idleVMDurationMs()) {
 				return errIdleVMActive
 			}
@@ -121,8 +146,14 @@ func (d *deploymentReconciler) withIdleVM(ctx context.Context, root platformstat
 			if len(ops) > 0 || live.Revision != rt.Revision || owner.ActivationLease["returnRequestedAt"] != nil || owner.ActivationLease["returnOperationId"] != nil {
 				return errIdleVMChanged
 			}
-		} else if !sameIdleVM(root, live, assigned) || number(nestedMap(live.VMHome, "idleSleep")["epoch"]) != number(nestedMap(rt.VMHome, "idleSleep")["epoch"]) {
-			return errIdleVMChanged
+		} else {
+			expected, actual := nestedMap(rt.VMHome, "idleSleep"), nestedMap(live.VMHome, "idleSleep")
+			if !sameIdleVM(root, live, assigned) || actual["epoch"] != expected["epoch"] || actual["wakeEpoch"] != expected["wakeEpoch"] ||
+				actual["stage"] != expected["stage"] || actual["prepared"] != expected["prepared"] ||
+				live.VMHome["parkRequestedAt"] != rt.VMHome["parkRequestedAt"] || live.VMHome["checkpointRequestedAt"] != rt.VMHome["checkpointRequestedAt"] ||
+				live.VMHome["returnOperationId"] != nil || live.VMStopOnPark != nil {
+				return errIdleVMChanged
+			}
 		}
 		if update == nil {
 			if live.VMHome["parkRequestedAt"] != nil || live.VMHome["checkpointRequestedAt"] != nil || live.VMHome["returnOperationId"] != nil || live.VMStopOnPark != nil {
@@ -143,9 +174,11 @@ func (d *deploymentReconciler) finishIdleVM(ctx context.Context, root platformst
 		if nestedMap(home, "idleSleep")["returnRequestedAt"] != nil {
 			// A return can cancel a checkpoint without changing VM start
 			// time. Give placement a retry window without faking user activity.
-			home["idleReturnHoldUntil"] = now + int64(5*time.Minute/time.Millisecond)
+			home["idleRetryAfter"] = now + int64(5*time.Minute/time.Millisecond)
 		} else {
-			home["idleActivityAt"] = max(now, number(home["idleActivityAt"]))
+			// A busy or recovering guest gets a retry delay, not an invented
+			// activity timestamp. Only user activity advances idleActivityAt.
+			home["idleRetryAfter"] = now + d.idleVMDurationMs()
 		}
 		delete(home, "idleSleep")
 	})
@@ -161,7 +194,7 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		if rt.VMHome["idleActivityAt"] != nil {
 			home := maps.Clone(rt.VMHome)
 			delete(home, "idleActivityAt")
-			delete(home, "idleReturnHoldUntil")
+			delete(home, "idleRetryAfter")
 			return true, d.store.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": home}, &platformstate.FleetRegistryFence{Revision: rt.Revision})
 		}
 		return false, nil
@@ -191,7 +224,7 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		}
 		last := number(rt.VMHome["idleActivityAt"])
 		idle := d.idleVMDurationMs()
-		if now < number(rt.VMHome["idleReturnHoldUntil"]) || last != 0 && now-max(last, number(rt.VM["startedAt"])) < idle {
+		if now < number(rt.VMHome["idleRetryAfter"]) || last != 0 && now-max(last, number(rt.VM["startedAt"])) < idle {
 			return false, nil
 		}
 		owner, err := d.store.Users.Get(ctx, value(root.OwnerUID))
@@ -211,13 +244,13 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		if err != nil {
 			return true, err
 		}
-		if next != nil && *next <= now+90_000 {
+		if next != nil && *next <= now+idleVMTransitionMs {
 			return false, nil
 		}
 		// Persist the replay floor before disconnecting. An inbound post can
 		// now set wakeRequestedAt even during the supervisor round trip.
 		err = d.withIdleVM(ctx, root, rt, func(h map[string]any, a *platformstate.GatewayAssignment) {
-			delete(h, "idleReturnHoldUntil")
+			delete(h, "idleRetryAfter")
 			h["idleSleep"] = map[string]any{
 				"stage": "requested",
 				"epoch": now, "uid": a.UID, "slug": a.Slug, "assignmentEpoch": a.Epoch, "assignedAt": a.CreatedAt,
@@ -246,12 +279,15 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 	if s == nil || d.vmSleep == nil || !leaseCurrent(root, owner) || checkVMStorage(root, owner) != nil {
 		return true, errIdleVMChanged
 	}
+	// Schedule resolution and the claim transaction may have consumed
+	// part of the safety margin since enrollment.
+	now = d.now().UnixMilli()
 	epoch := number(s["epoch"])
 	next := number(s["nextWakeAt"])
-	wake := rollout || !enabled || s["wakeRequestedAt"] != nil || next > 0 && now >= next ||
+	wake := rollout || !enabled || s["wakeRequestedAt"] != nil || next > 0 && now+idleVMTransitionMs >= next ||
 		owner.ActivationLease["returnRequestedAt"] != nil || number(owner.ActivationLease["lastActiveAt"]) >= epoch
 	if s["stage"] == "requested" {
-		if wake || now-epoch >= 90_000 {
+		if wake || now-epoch >= idleVMTransitionMs {
 			return true, d.finishIdleVM(ctx, root, rt)
 		}
 		// Commit the start before the RPC. A crash after this point is an
@@ -269,10 +305,20 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		if cancelled {
 			return true, d.finishIdleVM(ctx, root, rt)
 		}
+		// Subsequent checks must observe the same phase that we claimed.
+		s["stage"] = "preparing"
 	}
 	if rt.VMHome["parkRequestedAt"] != nil {
-		if vm.Status == "RUNNING" && s["wakeRequestedAt"] == nil && (wake || now-epoch > 90_000) {
-			return true, d.store.FleetRegistry.RequestIdleVMWake(ctx, id, now)
+		if vm.Status == "RUNNING" && s["wakeRequestedAt"] == nil && (wake || now-epoch > idleVMTransitionMs) {
+			return true, d.withIdleVM(ctx, root, rt, func(home map[string]any, _ *platformstate.GatewayAssignment) {
+				intent := nestedMap(home, "idleSleep")
+				if intent["wakeRequestedAt"] == nil {
+					intent["wakeRequestedAt"] = now
+				}
+				if owner.ActivationLease["returnRequestedAt"] != nil && intent["returnRequestedAt"] == nil {
+					intent["returnRequestedAt"] = now
+				}
+			})
 		}
 		return true, d.parkAssignedVM(ctx, root, rt, vm)
 	}
@@ -291,7 +337,7 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		return true, err
 	}
 	target := sleepdriver.GatewaySleepTarget{GatewayID: id, SleepEpoch: max(epoch, number(s["wakeEpoch"])), PreviousOrigin: "http://" + vm.InternalIP}
-	if s["prepared"] != true && !wake && now-epoch < 90_000 {
+	if s["prepared"] != true && !wake && now-epoch < idleVMTransitionMs {
 		return true, d.prepareIdleVM(ctx, root, rt, target)
 	}
 	if state := nestedMap(rt.Heartbeat, "openclawProcess")["state"]; state == "held" || state == "hydrated" {
@@ -318,8 +364,11 @@ func (d *deploymentReconciler) prepareIdleVM(ctx context.Context, root platforms
 		delete(intent, "stage")
 		intent["prepared"] = true
 		intent["lastSeenPostByChannel"] = resp.LastSeenPostByChannel
+		at := d.now().UnixMilli()
+		if next := number(intent["nextWakeAt"]); intent["wakeRequestedAt"] == nil && next > 0 && next <= at+idleVMTransitionMs {
+			intent["wakeRequestedAt"] = at
+		}
 		if intent["wakeRequestedAt"] == nil {
-			at := d.now().UnixMilli()
 			intent["checkpointAt"] = at
 			h["checkpointRequestedAt"], h["parkRequestedAt"] = at, at
 		}
@@ -339,6 +388,9 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 			if wokeAt == 0 {
 				wokeAt = d.now().UnixMilli()
 				intent["wokeAt"] = wokeAt
+				if intent["wakeRequestedAt"] == nil {
+					intent["wakeRequestedAt"] = wokeAt
+				}
 			}
 		}); err != nil {
 			return err

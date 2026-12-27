@@ -120,6 +120,13 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 						t.Fatal("lease changed before wake")
 					}
 				} else {
+					_, err = m.Enqueue(ctx, f.db, f.now, true)
+					assertReleaseHold(t, err)
+					preview, e := f.db.FleetRegistry.Get(ctx, from)
+					f.check(e)
+					if preview.VMHome["idleSleep"].(placementRow)["wakeRequestedAt"] != nil {
+						t.Fatal("preview requested wake")
+					}
 					_, err = m.Enqueue(ctx, f.db, f.now, false)
 					assertReleaseHold(t, err)
 				}

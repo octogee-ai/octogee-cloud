@@ -14,7 +14,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"activity", "unstarted", "pending", "return", "instance", "generation", "assignment", "rollout", "pause"} {
+	for _, scenario := range []string{"activity", "unstarted", "pending", "return", "instance", "generation", "assignment", "rollout", "pause", "stale", "margin", "near-checkpoint", "scheduled", "cancel", "missing-activity"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			check := func(e error) {
@@ -62,9 +62,30 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				}
 				return
 			}
-			if scenario == "unstarted" {
+			if scenario == "unstarted" || scenario == "stale" || scenario == "margin" {
 				old.VMHome["idleSleep"] = map[string]any{"epoch": *now, "uid": uid, "slug": value(root.BuilderSlug), "leaseId": root.Allocation.LeaseID, "generation": root.Allocation.Generation, "instanceId": guest.state.ID, "assignmentEpoch": 1, "assignedAt": 1, "stage": "requested"}
+				if scenario == "margin" {
+					nestedMap(old.VMHome, "idleSleep")["nextWakeAt"] = *now + 100000
+					patch(old.VMHome)
+					*now += 80000
+					if observe().ParkUnsettled() || hook.prepared != 0 {
+						t.Fatal("started preparation with work imminent")
+					}
+					return
+				}
 				patch(old.VMHome)
+				if scenario == "stale" {
+					stale := live()
+					current, e := db.Gateways.GetRoot(ctx, id)
+					check(e)
+					observe()
+					*now += 100000
+					_ = d.observeVM(ctx, *current, stale)
+					if rt := live(); nestedMap(rt.VMHome, "idleSleep")["prepared"] != true || rt.VMHome["parkRequestedAt"] == nil {
+						t.Fatal("stale request erased a prepared sleep")
+					}
+					return
+				}
 				check(db.FleetRegistry.RequestIdleVMWake(ctx, id, *now))
 				if observe().ParkUnsettled() || hook.prepared != 0 || hook.replays != 0 {
 					t.Fatal("unstarted sleep replayed")
@@ -78,6 +99,26 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 			}
 			*now += 1000
 			switch scenario {
+			case "near-checkpoint", "cancel", "missing-activity":
+				if scenario == "near-checkpoint" {
+					intent["nextWakeAt"] = *now + 100000
+					*now += 80000
+				} else {
+					*now += 100000
+				}
+				if scenario == "missing-activity" {
+					delete(cp.VMHome, "idleActivityAt")
+				}
+				patch(cp.VMHome)
+				home := observe().VMHome
+				if nestedMap(home, "idleSleep")["wakeRequestedAt"] == nil || home["idleActivityAt"] != cp.VMHome["idleActivityAt"] {
+					t.Fatal("checkpoint cancellation lost wake or changed user activity")
+				}
+				observe()
+				if rt := observe(); rt.ParkUnsettled() || rt.VMHome["idleActivityAt"] != cp.VMHome["idleActivityAt"] {
+					t.Fatal("cancelled park reset user activity")
+				}
+				return
 			case "pending":
 				first := *now
 				check(db.FleetRegistry.RequestIdleVMWake(ctx, id, first))
@@ -112,8 +153,24 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				}
 				patch(cp.VMHome)
 				check(db.FleetRegistry.RequestIdleVMWake(ctx, id, *now))
-				if rt := observe(); rt.ParkUnsettled() || hook.replays != 0 || len(guest.events) > 0 {
-					t.Fatal("obsolete receipt blocked new owner or caused replay")
+				rt := observe()
+				if hook.replays != 0 || len(guest.events) > 0 {
+					t.Fatal("obsolete receipt caused replay")
+				}
+				if scenario == "instance" {
+					if rt.ParkUnsettled() {
+						t.Fatal("obsolete receipt blocked replacement")
+					}
+					return
+				}
+				routes, e := vmRoutes([]platformstate.FleetRegistryRecord{*rt})
+				check(e)
+				if !rt.ParkUnsettled() || routes[id] != "" {
+					t.Fatal("unrecovered VM published after assignment change")
+				}
+				hook.recoveryFloor = *now
+				if observe().ParkUnsettled() || hook.replays != 1 {
+					t.Fatal("current owner failed to recover")
 				}
 				return
 			}
@@ -126,7 +183,18 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 					t.Fatal("not parked")
 				}
 			}
+			if scenario == "scheduled" {
+				intent["nextWakeAt"] = *now + 1_000_000
+			}
 			ack(cp)
+			if scenario == "scheduled" {
+				*now += 1_000_000
+				home := observe().VMHome
+				if guest.state.Status != "RUNNING" || number(nestedMap(home, "idleSleep")["wakeRequestedAt"]) != *now {
+					t.Fatal("missing scheduled wake transition time")
+				}
+				return
+			}
 			if scenario == "rollout" {
 				check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": 2}, nil))
 			}

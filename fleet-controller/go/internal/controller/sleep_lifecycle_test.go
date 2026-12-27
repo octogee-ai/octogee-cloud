@@ -278,6 +278,7 @@ func TestCleanupSleepSnapshotUsesGatewayNamespace(t *testing.T) {
 }
 
 type idleVMHook struct {
+	recoveryFloor               int64
 	t                           *testing.T
 	id                          string
 	vm                          *warmVM
@@ -302,7 +303,11 @@ func (h *idleVMHook) PostWake(_ context.Context, origin string, t sleepdriver.Ga
 		h.t.Fatal("retry changed replay window")
 	}
 	h.wokeAt, h.wakeEpoch = r.WokeAtMs, r.Epoch
-	if h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || origin != "http://"+h.vm.state.InternalIP || r.Epoch < h.prepared || r.Epoch != t.SleepEpoch || r.SleptAtMs != h.prepared || r.LastSeenPostByChannel["coach"] != "seen" {
+	if h.recoveryFloor > 0 {
+		if r.SleptAtMs < h.recoveryFloor || r.Epoch <= h.prepared || len(r.LastSeenPostByChannel) != 0 {
+			h.t.Fatal("previous owner replay leaked into replacement")
+		}
+	} else if h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || origin != "http://"+h.vm.state.InternalIP || r.Epoch < h.prepared || r.Epoch != t.SleepEpoch || r.SleptAtMs != h.prepared || r.LastSeenPostByChannel["coach"] != "seen" {
 		h.t.Fatal("bad replay boundary", origin, t, r)
 	}
 	if h.fail {

@@ -404,9 +404,9 @@ func (m PlacementMove) Enqueue(ctx context.Context, db *platformstate.Store, now
 		outcome, err = m.apply(ctx, tx, now, dry)
 		return err
 	})
-	// Commit the wake, then signal the retryable placement hold without
+	// Signal the same retryable placement hold for previews and committed wakes without
 	// creating a migration or consuming the serving assignment.
-	if err == nil && outcome == "awaiting-vm-wake" && !dry {
+	if err == nil && outcome == "awaiting-vm-wake" {
 		return nil, (placementRequest{first: true}).refuse("assignment-changed", "migration endpoints not settled")
 	}
 	return map[string]any{"operationId": m.ID, "outcome": outcome}, err

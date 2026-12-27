@@ -217,11 +217,17 @@ func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platfor
 		instance := maps.Clone(rt.VMInstance)
 		instance["replicas"] = 1
 		patch["vmInstance"] = instance
-		if intent := nestedMap(rt.VMHome, "idleSleep"); intent["wokeAt"] != nil {
-			// A second suspension invalidates the old cron upper bound and
-			// the supervisor's per-epoch wake cache. Keep the replay floor.
-			intent["wakeEpoch"] = max(number(intent["epoch"]), number(intent["wakeEpoch"]), d.now().UnixMilli()) + 1
-			delete(intent, "wokeAt")
+		if intent := nestedMap(rt.VMHome, "idleSleep"); intent != nil {
+			now := d.now().UnixMilli()
+			if intent["wokeAt"] != nil {
+				// A second suspension invalidates the old cron upper bound and
+				// the supervisor's per-epoch wake cache. Keep the replay floor.
+				intent["wakeEpoch"] = max(number(intent["epoch"]), number(intent["wakeEpoch"]), now) + 1
+				delete(intent, "wokeAt")
+				intent["wakeRequestedAt"] = now
+			} else if intent["wakeRequestedAt"] == nil {
+				intent["wakeRequestedAt"] = now
+			}
 			patch["vmHome"] = rt.VMHome
 		}
 	}
