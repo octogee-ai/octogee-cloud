@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -780,5 +781,19 @@ func TestSleepLifecycleFailureModesFailClosed(t *testing.T) {
 	handler.ServeHTTP(wakeRec3, wakeReq3)
 	if wakeRec3.Code != http.StatusOK {
 		t.Fatalf("expected 200 once token fresh and healthz healthy, got %d: %s", wakeRec3.Code, wakeRec3.Body.String())
+	}
+}
+
+// Fleet persists the replay start before preparation. Its transition reaper
+// can take over with a new epoch while retaining the same outstanding window.
+func TestSleepLifecycleFleetRecoveryAfterRestart(t *testing.T) {
+	first, call := newSleepRetryHandler(t)
+	first.cronReconcileErr = errors.New("cron unavailable")
+	call(PostWakePath, 21, false, http.StatusServiceUnavailable)
+
+	restored, retry := newSleepRetryHandler(t)
+	retry(PostWakePath, 22, false, http.StatusOK)
+	if len(restored.mmResumeParams) != 1 || restored.mmResumeParams[0].SinceMs != first.wakeSince || restored.mmResumeParams[0].LastSeenPostByChannel["channel"] != first.wakeCursor || !slices.Equal(first.cronCalls, restored.cronCalls) || len(restored.cronCalls) != 1 {
+		t.Fatalf("fresh supervisor lost the Fleet replay interval: %+v, %v", restored.mmResumeParams, restored.cronCalls)
 	}
 }

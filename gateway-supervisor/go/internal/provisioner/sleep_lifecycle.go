@@ -320,6 +320,10 @@ func isMethodNotFoundRPCError(err error) bool {
 
 // The native lease belongs to one running OpenClaw process. A snapshot
 // retains this supervisor and its lease. A cold boot has no lease to release.
+// Fleet owns the durable sleep interval and transition deadline. Before
+// preparation it records the replay start, and its reaper retries PostWake
+// from that same start until Ready. A local expiry timer would also fire
+// on a resumed snapshot, before Fleet has verified the restored owner.
 type sleepAdmission struct {
 	mu      sync.Mutex
 	epoch   int64
@@ -327,8 +331,8 @@ type sleepAdmission struct {
 	wakes   []wakeCheckpoint
 }
 
-// Replay and cron use different windows. Keep the original schedule interval
-// until reconciliation succeeds, even after replay has already completed.
+// These are retry checkpoints for the running process. After a restart
+// Fleet supplies the outstanding replay window, including on lease takeover.
 type wakeCheckpoint struct {
 	request PostWakeRequest
 	result  PostWakeResponse
@@ -379,11 +383,6 @@ func (a *sleepAdmission) hasWake(epoch int64) bool {
 	return len(a.wakes) > 0 && a.wakes[len(a.wakes)-1].request.Epoch == epoch
 }
 
-func definitiveSuspensionRefusal(err error) bool {
-	var wire *OpenclawWireError
-	return errors.As(err, &wire) && wire.Code == "rpc-error"
-}
-
 // A lost prepare reply can hide a committed lease. Only a retry with the
 // original idempotency key can recover its ID while ordinary RPCs are barred.
 func (c *sleepCheckpoint) releaseLease(ctx context.Context, rpc GatewayRPCClient) error {
@@ -391,7 +390,7 @@ func (c *sleepCheckpoint) releaseLease(ctx context.Context, rpc GatewayRPCClient
 		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		lease, err := rpc.GatewaySuspendPrepare(probeCtx, c.unresolvedRequestID)
-		if err != nil && !definitiveSuspensionRefusal(err) {
+		if err != nil && !isMethodNotFoundRPCError(err) {
 			return err
 		}
 		if err == nil && lease.SuspensionID == "" && lease.Status != "busy" {
@@ -548,10 +547,10 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 	requestID := PrepareSleepJobID(req.Epoch, req.GatewayID)
 	lease, err := rpc.GatewaySuspendPrepare(ctx, requestID)
 	if err != nil {
-		// Retain the key across failed recovery probes. A server refusal is
-		// definitive, while a disconnect or timeout can hide an acquired lease.
+		// An unsupported method cannot acquire a lease. Transient server errors
+		// and lost replies can hide one, so keep the key across recovery probes.
 		a.pending.id = lease.SuspensionID
-		if lease.SuspensionID == "" && !definitiveSuspensionRefusal(err) {
+		if lease.SuspensionID == "" && !isMethodNotFoundRPCError(err) {
 			a.pending.unresolvedRequestID = requestID
 		}
 		return resp, nil, err
@@ -607,7 +606,8 @@ func mountSleepLifecycleRoutes(
 	runWake := func(w http.ResponseWriter, ctx context.Context, rpc GatewayRPCClient, wake *wakeCheckpoint) bool {
 		req := wake.request
 		edgeBaseURL := resolveEdgeBaseURL(opts, lookup)
-		wake.result.Ready = false
+		// A failed live probe returns an error for this request. Preserve a
+		// previously completed wake so later epochs do not repeat its work.
 		// Step 1: Re-read Pod UID from Downward API file and re-bind ProcessGate & ReadinessGate.
 		podUID := identity.CurrentPodUID(lookup)
 		if podUID != "" {

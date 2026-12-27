@@ -412,3 +412,32 @@ func TestSleepLifecycleInterruptedTransitions(t *testing.T) {
 		}
 	})
 }
+
+func TestSleepLifecycleIndeterminateResults(t *testing.T) {
+	t.Run("transient-refusal", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.lostReplies = 1
+		rpc.externalRefusal = &OpenclawWireError{Code: "rpc-error", ServerCode: "INTERNAL_ERROR", Message: "unavailable"}
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+		if slices.Contains(rpc.callOrder, "database.resume") {
+			t.Fatalf("ordinary RPCs attempted before lease recovery: %v", rpc.callOrder)
+		}
+		rpc.externalRefusal = nil
+		rpc.callOrder = nil
+		call(PrepareSleepPath, 2, false, http.StatusOK)
+		key := PrepareSleepJobID(1, "gw")
+		if !slices.Equal(rpc.requests, []string{key, key, key, PrepareSleepJobID(2, "gw")}) || !slices.Equal(rpc.callOrder[:2], []string{"gateway.suspend.prepare", "gateway.suspend.resume"}) {
+			t.Fatalf("recovery lost the idempotency key: %v %v", rpc.requests, rpc.callOrder)
+		}
+	})
+	t.Run("failed-duplicate", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PostWakePath, 1, false, http.StatusOK)
+		rpc.failEdgeWake = true
+		call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+		call(PrepareSleepPath, 2, true, http.StatusOK)
+		if len(rpc.edgeEpochs) != 2 || len(rpc.mmResumeParams) != 1 || len(rpc.cronCalls) != 1 {
+			t.Fatalf("failed duplicate invalidated completed wake: %v %v", rpc.edgeEpochs, rpc.callOrder)
+		}
+	})
+}
