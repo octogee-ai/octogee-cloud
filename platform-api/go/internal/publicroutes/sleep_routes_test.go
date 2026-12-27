@@ -281,6 +281,10 @@ type overlappingWebhookStore struct {
 	release      chan struct{}
 }
 
+func (*overlappingWebhookStore) PreserveMattermostReceipt(context.Context, string, time.Time, [32]byte) error {
+	return context.DeadlineExceeded
+}
+
 func (s *overlappingWebhookStore) RecordMattermostWebhook(_ context.Context, _ string, at time.Time, _ [32]byte) (int64, error) {
 	s.observations <- at
 	<-s.release
@@ -440,6 +444,8 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 	}
 
 	t.Run("failed delivery retried during a later preparation", func(t *testing.T) {
+		store.receiptErr = context.DeadlineExceeded
+		defer func() { store.receiptErr = nil }()
 		initial := now
 		defer func() { now = initial }()
 		failed := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post1234567890123456789013"))
@@ -449,6 +455,26 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 			t.Fatal(rec.Code)
 		}
 		store.recordErr = nil
+		now = now.Add(2 * time.Second)
+		cutoff := initial.Add(time.Second).UnixMilli()
+		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
+		if rec := sendSigned(failed, tsNow, sig); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
+			t.Errorf("retry moved past preparation: %d %d", rec.Code, waker.count())
+		}
+	})
+	t.Run("failed delivery retried through another replica", func(t *testing.T) {
+		initial := now
+		defer func() { now = initial }()
+		failed := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post1234567890123456789014"))
+		sig := signMattermostWakeTest(secret, tsNow, failed)
+		store.recordErr = context.DeadlineExceeded
+		if rec := sendSigned(failed, tsNow, sig); rec.Code != http.StatusServiceUnavailable {
+			t.Fatal(rec.Code)
+		}
+		store.recordErr = nil
+		original := h
+		defer func() { h = original }()
+		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: store, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
 		now = now.Add(2 * time.Second)
 		cutoff := initial.Add(time.Second).UnixMilli()
 		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})

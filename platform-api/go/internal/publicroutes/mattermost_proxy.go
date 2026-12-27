@@ -611,6 +611,7 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 			mmToken = extractMattermostTokenFromRequest(r)
 		}
 
+		sentAt := time.Now()
 		upResp, err := client.Do(upReq)
 		if err != nil {
 			server.WriteError(w, http.StatusBadGateway, "Mattermost upstream unavailable")
@@ -665,6 +666,12 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				captured = nil
 			}
 			channelID, mmUserID, event := extractMattermostWakeHints(captured, reqPath)
+			// A post may have committed before a long wait for headers. Use
+			// its server timestamp inside the observed round trip. Outside
+			// that interval the clocks disagree, so prefer a possible wake.
+			if event != nil && event.OccurredAtMs >= sentAt.UnixMilli() && event.OccurredAtMs < observedAt.UnixMilli() {
+				observedAt = observedAt.Add(time.Duration(event.OccurredAtMs-observedAt.UnixMilli()) * time.Millisecond)
+			}
 			select {
 			case wakeQueue <- struct{}{}:
 			default:

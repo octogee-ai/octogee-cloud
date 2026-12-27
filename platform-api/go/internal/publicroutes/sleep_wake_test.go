@@ -70,6 +70,7 @@ type sleepWakeProxyFakeStore struct {
 	sleepStates    map[string]*platformstate.GatewaySleepState
 	recorded       []string
 	recordErr      error
+	receiptErr     error
 	durableOffset  int64
 	events         map[[32]byte]int64
 	started        chan int64
@@ -92,16 +93,28 @@ func (s *sleepWakeProxyFakeStore) RecordMattermostWebhook(ctx context.Context, g
 	if err != nil {
 		return 0, err
 	}
+	return s.pin(key, at), nil
+}
+
+func (s *sleepWakeProxyFakeStore) PreserveMattermostReceipt(_ context.Context, _ string, observed time.Time, key [32]byte) error {
+	if s.receiptErr != nil {
+		return s.receiptErr
+	}
+	s.pin(key, observed.UnixMilli()+s.durableOffset)
+	return nil
+}
+
+func (s *sleepWakeProxyFakeStore) pin(key [32]byte, at int64) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.events == nil {
 		s.events = make(map[[32]byte]int64)
 	}
 	if old, ok := s.events[key]; ok {
-		return old, nil
+		return old
 	}
 	s.events[key] = at
-	return at, nil
+	return at
 }
 
 func (s *sleepWakeProxyFakeStore) FindWorkspaceChannelByMattermostID(_ context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error) {
@@ -310,6 +323,29 @@ func TestMattermostRestProxySpeculativeWakeOn2xxMutations(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("missing correlated dispatch")
 	}
+
+	// Upstream accepted a post before preparation but delayed its headers.
+	// The proxy is the first observer, with no webhook receipt to reuse.
+	t.Run("delayed headers before webhook", func(t *testing.T) {
+		original := mmClient.Transport
+		defer func() { mmClient.Transport = original }()
+		var posted int64
+		mmClient.Transport = sleepWakeRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			posted = time.Now().UnixMilli()
+			body := `{"id":"` + postID + `","channel_id":"` + chID + `","create_at":` + strconv.FormatInt(posted, 10) + `}`
+			<-time.After(5 * time.Millisecond)
+			return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		proxy.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v4/posts", strings.NewReader("{}")))
+		select {
+		case got := <-waker.ch:
+			if got.OccurredAtMs != posted+store.durableOffset {
+				t.Errorf("post time %d became header time %d", posted, got.OccurredAtMs-store.durableOffset)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing post observation")
+		}
+	})
 
 	// Non-2xx responses MUST NOT fire speculative wake.
 	before := waker.count()

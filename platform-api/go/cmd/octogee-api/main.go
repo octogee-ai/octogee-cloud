@@ -974,6 +974,19 @@ func (a *mmProxyStoreAdapter) RecordMattermostWebhook(ctx context.Context, gatew
 }
 
 func (a *mmProxyStoreAdapter) recordWake(ctx context.Context, gatewayID string, observedAt time.Time, key *[32]byte) (int64, error) {
+	at, err := a.observeWake(ctx, gatewayID, observedAt, key)
+	if err != nil {
+		return 0, err
+	}
+	return at, a.store.SleepState.RequestMattermostWake(ctx, gatewayID, at)
+}
+
+func (a *mmProxyStoreAdapter) PreserveMattermostReceipt(ctx context.Context, gatewayID string, observedAt time.Time, key [32]byte) error {
+	_, err := a.observeWake(ctx, gatewayID, observedAt, &key)
+	return err
+}
+
+func (a *mmProxyStoreAdapter) observeWake(ctx context.Context, gatewayID string, observedAt time.Time, key *[32]byte) (int64, error) {
 	// Preserve queue and connection wait time without comparing wall clocks
 	// from the API and controller. The replay boundary uses PostgreSQL time.
 	conn, err := a.store.Pool().Acquire(ctx)
@@ -995,7 +1008,7 @@ func (a *mmProxyStoreAdapter) recordWake(ctx context.Context, gatewayID string, 
 			return 0, err
 		}
 	}
-	return at, a.store.SleepState.RequestMattermostWake(ctx, gatewayID, at)
+	return at, nil
 }
 
 // The database clock sample falls between sending the query and receiving

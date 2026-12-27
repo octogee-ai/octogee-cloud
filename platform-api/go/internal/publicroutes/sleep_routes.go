@@ -288,7 +288,10 @@ func NewSleepEdgeTicketVerifyHandler(deps SleepEdgeTicketVerifyDeps) http.Handle
 }
 
 type SleepMattermostWebhookDeps struct {
-	Store      MattermostSleepWakeStore
+	Store interface {
+		MattermostSleepWakeStore
+		PreserveMattermostReceipt(context.Context, string, time.Time, [32]byte) error
+	}
 	SleepWaker sleepwake.Waker
 	Secret     string
 	Logger     *servicelogger.Logger
@@ -452,7 +455,16 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 		}
 		mu.Unlock()
 		occurredAtMs, err := deps.Store.RecordMattermostWebhook(r.Context(), gwID, observed, key)
-		if err == nil {
+		durable := err == nil || occurredAtMs > 0
+		if !durable {
+			// A cancelled request or transient pool failure can precede the
+			// fingerprint insert. Make one bounded receipt-only attempt before
+			// returning 503 so even a retry on another replica has the cutoff.
+			save, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Second)
+			durable = deps.Store.PreserveMattermostReceipt(save, gwID, observed, key) == nil
+			cancel()
+		}
+		if durable {
 			mu.Lock()
 			delete(pending, key)
 			mu.Unlock()
