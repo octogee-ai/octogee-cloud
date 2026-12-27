@@ -21,7 +21,6 @@ var JournalForwardedUnits = []string{
 	"octo-openshell-quota.service",
 	"octo-openshell-relay.service",
 	"octo-seatd.service",
-	"octo-stepup-verify.service",
 }
 
 var unitsWithoutLifecycleLines = map[string]bool{

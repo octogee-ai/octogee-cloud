@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -21,24 +20,12 @@ const (
 	ContainerRoleLabel                       = "ai.octogee.role"
 	UserSlugLabel                            = "ai.octogee.builder-slug"
 	HomeRestoreLabel                         = "ai.octogee.home-restore"
-	EdgeUID                                  = 998
-	EdgeGID                                  = 998
-	GatewayUID                               = 999
-	GatewayGID                               = 999
-	DesktopUID                               = 1000
-	DesktopGID                               = 1000
-	SharedVolumeGID                          = 1999
-	EdgeRuntimeUID                           = "998:998"
-	GatewayRuntimeUID                        = "999:999"
-	DesktopRuntimeUID                        = "1000:1000"
-	RuntimeUID                               = DesktopRuntimeUID
+	RuntimeUID                               = "1000:1000"
 	ServiceRestartPolicy                     = "on-failure"
 	TokenFile                                = "token"
 	CAFile                                   = "ca.crt"
 	HostDesktopControlSecretDir              = "/run/octogee-desktop-control"
-	HostEdgeDesktopControlSecretDir          = "/run/octogee-desktop-control-edge"
 	GatewayEdgeDesktopControlSecretDir       = "/var/run/secrets/octogee-desktop-control"
-	GatewayMirroredDesktopAuthDir            = "/run/octogee/gateway-openclaw-vnc"
 	olderPlatformSlugEnv                     = "GATEWAY_BUILDER_SLUG"
 	olderPlatformOwnerEnv                    = "GATEWAY_OWNER_UID"
 	x11ShmBytes                        int64 = 256 * 1024 * 1024
@@ -76,7 +63,6 @@ type DockerHostConfig struct {
 	PidMode       string              `json:"PidMode,omitempty"`
 	Privileged    bool                `json:"Privileged,omitempty"`
 	CapDrop       *[]string           `json:"CapDrop,omitempty"`
-	GroupAdd      []string            `json:"GroupAdd,omitempty"`
 	SecurityOpt   *[]string           `json:"SecurityOpt,omitempty"`
 	Binds         *[]string           `json:"Binds,omitempty"`
 	Mounts        []DockerMount       `json:"Mounts,omitempty"`
@@ -458,7 +444,7 @@ func containerBinds(
 		binds = append(binds, HostDesktopControlSecretDir+":"+HostDesktopControlSecretDir+":ro")
 	}
 	if edgeService {
-		binds = append(binds, HostEdgeDesktopControlSecretDir+":"+GatewayEdgeDesktopControlSecretDir+":ro")
+		binds = append(binds, HostDesktopControlSecretDir+":"+GatewayEdgeDesktopControlSecretDir+":ro")
 	}
 	if desktopService {
 		binds = append(binds, GatewayDesktopRuntimeDir+":"+GatewayDesktopRuntimeDir, "/tmp/.X11-unix:/tmp/.X11-unix:ro")
@@ -511,7 +497,7 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 	if gatewayService && ctx.DesktopAuth && !x11Gateway {
 		mounts = append(mounts, DockerMount{
 			Type:     "bind",
-			Source:   GatewayMirroredDesktopAuthDir,
+			Source:   GatewayDesktopRuntimeDir + "/octogee-openclaw-vnc",
 			Target:   GatewayHostDesktopAuthDir,
 			ReadOnly: true,
 		})
@@ -544,15 +530,8 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 		shmSize = &v
 	}
 	pidMode := ""
-	initX11 := role == "init" && bundle.Desktop != nil && *bundle.Desktop == "x11"
-	user := GatewayRuntimeUID
-	switch {
-	case edgeService:
-		user = EdgeRuntimeUID
-	case desktopService, x11Gateway, initX11:
-		user = DesktopRuntimeUID
-	case gatewayService, role == "init":
-		user = GatewayRuntimeUID
+	if desktopService {
+		pidMode = "host"
 	}
 	hostAliasesKeys := make([]string, 0, len(bundle.HostAliases))
 	for host := range bundle.HostAliases {
@@ -567,18 +546,10 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 	if role == "service" {
 		restartName = ServiceRestartPolicy
 	}
-	var groupAdd []string
-	for _, m := range bound.Mounts {
-		_, gid, _, _ := volumeOwnerIDs(bundle, m.Volume)
-		if gid == SharedVolumeGID {
-			groupAdd = []string{strconv.Itoa(SharedVolumeGID)}
-			break
-		}
-	}
 
 	config := DockerContainerConfig{
 		Image:      container.Image,
-		User:       user,
+		User:       RuntimeUID,
 		Env:        &envSlice,
 		Entrypoint: container.Command,
 		Cmd:        container.Args,
@@ -586,7 +557,6 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 			NetworkMode:   "host",
 			PidMode:       pidMode,
 			CapDrop:       &capDrop,
-			GroupAdd:      groupAdd,
 			SecurityOpt:   &secOpts,
 			Binds:         &binds,
 			Mounts:        mounts,

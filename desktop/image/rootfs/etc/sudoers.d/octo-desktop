@@ -1,2 +1,2 @@
-Defaults:octo !rootpw, noninteractive_auth, timestamp_timeout=0
-octo ALL=(ALL) ALL
+Defaults:octo verifypw=any
+octo ALL=(ALL) NOPASSWD: ALL

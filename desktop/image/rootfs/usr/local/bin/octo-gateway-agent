@@ -48,23 +48,17 @@ wait_for_metadata_change() {
 
 for _ in $(seq 1 60); do meta instance/id >/dev/null 2>&1 && break; sleep 2; done
 
-# The agent (root) may read the metadata server; the host-networked gateway-edge (998),
-# gateway (999), and desktop/octo (1000) runtimes may not: the VM's identity reaches
-# the runtime only as the token files the agent writes, the same posture the pod has.
-# Bridged containers (including OpenShell sandboxes) are fenced in DOCKER-USER by octo-gateway-firewall.
-for uid in 998 999 1000; do
-  iptables -w -C OUTPUT -d 169.254.169.254 -m owner --uid-owner "$uid" -j REJECT 2>/dev/null \
-    || iptables -w -I OUTPUT -d 169.254.169.254 -m owner --uid-owner "$uid" -j REJECT
-done
+# The agent (root) may read the metadata server; the host-networked gateway
+# runtime (uid 1000) may not: the VM's identity reaches the runtime only as the
+# token files the agent writes, the same posture the pod has. Bridged containers
+# (including OpenShell sandboxes) are fenced in DOCKER-USER by octo-gateway-firewall.
+iptables -w -C OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT 2>/dev/null \
+  || iptables -w -I OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT
 
 CLUSTER_POD_CIDR="$(attr cluster-pod-cidr)"
 OCTO_CLUSTER_POD_CIDR="$CLUSTER_POD_CIDR" "$GATEWAY_FIREWALL_BIN"
 
-OCTO_RUNTIME_UID=1000 /usr/local/bin/octo-desktop-control-secret
-if [ "$(id -u)" -eq 0 ] && [ -f /run/octogee-desktop-control/secret ]; then
-  install -d -m 0700 -o 998 -g 998 /run/octogee-desktop-control-edge
-  install -m 0400 -o 998 -g 998 /run/octogee-desktop-control/secret /run/octogee-desktop-control-edge/secret
-fi
+/usr/local/bin/octo-desktop-control-secret
 
 ensure_state_dirs() {
   install -d -m 0755 "$STATE_ROOT" "$STATE_ROOT/volumes"
@@ -141,13 +135,6 @@ if [ -x "$HOME_DISK_BIN" ] && { [ -e "$HOME_DEVICE" ] || [ "$waiting" -eq 1 ]; }
   "$HOME_DISK_BIN"
 fi
 ensure_state_dirs
-if [ "$(id -u)" -eq 0 ]; then
-  RUN_OCTOGEE_DIR="/run/octogee"
-  install -d -m 0755 -o root -g root "$RUN_OCTOGEE_DIR"
-else
-  RUN_OCTOGEE_DIR="${OCTO_RUN_DIR:-$STATE_ROOT/run-octogee}"
-  install -d -m 0755 "$RUN_OCTOGEE_DIR"
-fi
 
 # A VM without OpenShell must still boot. Never let Docker create missing
 # credential paths, or give the agent the gateway's signing and server keys.
@@ -162,11 +149,10 @@ fi
 docker rm -f octo-gateway-agent >/dev/null 2>&1 || true
 docker run --rm --name octo-gateway-agent \
   --network host --user 0:0 \
-  ${openshell_mounts[@]+"${openshell_mounts[@]}"} \
+  "${openshell_mounts[@]}" \
   --entrypoint /bin/sh \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$STATE_ROOT:$STATE_ROOT" \
-  -v "$RUN_OCTOGEE_DIR:/run/octogee" \
   -v /run/octogee-desktop:/run/octogee-desktop \
   -v /run/octogee-desktop-control:/run/octogee-desktop-control:ro \
   -e GATEWAY_ID="$GATEWAY_ID" \
