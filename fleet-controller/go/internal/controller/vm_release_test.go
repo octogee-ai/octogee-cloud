@@ -293,7 +293,8 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 			check(err)
 			return live
 		}
-		virtualNow := int64(2_000_000)
+		// The controller advances independently of the ingress database clock.
+		virtualNow := time.Now().UnixMilli()
 		d.now = func() time.Time { return time.UnixMilli(virtualNow) }
 		d.env["SLEEP_VM_GATEWAYS"] = id
 		defer delete(d.env, "SLEEP_VM_GATEWAYS")

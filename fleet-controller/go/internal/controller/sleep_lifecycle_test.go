@@ -285,6 +285,7 @@ type idleVMHook struct {
 	vm                          *warmVM
 	busy, fail                  bool
 	prepared, wokeAt, wakeEpoch int64
+	sleptAt                     int64
 	replays                     int
 }
 
@@ -299,7 +300,7 @@ func (h *idleVMHook) PrepareSleep(_ context.Context, t sleepdriver.GatewaySleepT
 	if h.busy {
 		return sleepdriver.PrepareSleepResponse{}, &sleepdriver.PrepareSleepBusyError{Reason: "busy"}
 	}
-	h.prepared, h.wokeAt = r.Epoch, 0
+	h.prepared, h.sleptAt, h.wokeAt = r.Epoch, 0, 0
 	return sleepdriver.PrepareSleepResponse{Ready: true, Epoch: r.Epoch, MattermostSuspended: true, DatabaseSuspended: true, LastSeenPostByChannel: map[string]string{"coach": "seen"}}, nil
 }
 func (h *idleVMHook) PostWake(_ context.Context, origin string, t sleepdriver.GatewaySleepTarget, r sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
@@ -307,15 +308,15 @@ func (h *idleVMHook) PostWake(_ context.Context, origin string, t sleepdriver.Ga
 	if h.unavailable {
 		return sleepdriver.PostWakeResponse{}, errors.New("wake unavailable")
 	}
-	if h.wokeAt != 0 && h.wokeAt != r.WokeAtMs {
+	if h.wokeAt != 0 && (h.wokeAt != r.WokeAtMs || h.sleptAt != r.SleptAtMs) {
 		h.t.Fatal("retry changed replay window")
 	}
-	h.wokeAt, h.wakeEpoch = r.WokeAtMs, r.Epoch
+	h.sleptAt, h.wokeAt, h.wakeEpoch = r.SleptAtMs, r.WokeAtMs, r.Epoch
 	if h.recoveryFloor > 0 {
 		if r.SleptAtMs < h.recoveryFloor || r.Epoch <= h.prepared || len(r.LastSeenPostByChannel) != 0 {
 			h.t.Fatal("previous owner replay leaked into replacement")
 		}
-	} else if h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || origin != "http://"+h.vm.state.InternalIP || r.Epoch < h.prepared || r.Epoch != t.SleepEpoch || r.SleptAtMs != h.prepared || r.LastSeenPostByChannel["coach"] != "seen" {
+	} else if h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || origin != "http://"+h.vm.state.InternalIP || r.Epoch < h.prepared || r.Epoch != t.SleepEpoch || r.SleptAtMs <= 0 || r.SleptAtMs > r.WokeAtMs || r.LastSeenPostByChannel["coach"] != "seen" {
 		h.t.Fatal("bad replay boundary", origin, t, r)
 	}
 	if h.fail {

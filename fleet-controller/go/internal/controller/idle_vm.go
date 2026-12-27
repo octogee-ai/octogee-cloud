@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
@@ -146,13 +147,6 @@ func (d *deploymentReconciler) withIdleVM(ctx context.Context, root platformstat
 				now-max(number(live.VMHome["idleActivityAt"]), number(owner.ActivationLease["lastActiveAt"]), number(owner.ActivationLease["activeAt"])) < d.idleVMDurationMs()) {
 				return errIdleVMActive
 			}
-			ops, err := tx.Journal.ListOperationsForUID(ctx, owner.UID, "", []string{"pending", "running"})
-			if err != nil {
-				return err
-			}
-			if len(ops) > 0 {
-				return errIdleVMDeferred
-			}
 			if live.Revision != rt.Revision || owner.ActivationLease["returnRequestedAt"] != nil || owner.ActivationLease["returnOperationId"] != nil {
 				return errIdleVMChanged
 			}
@@ -174,6 +168,21 @@ func (d *deploymentReconciler) withIdleVM(ctx context.Context, root platformstat
 		next := map[string]any{}
 		maps.Copy(next, live.VMHome)
 		update(next, assigned)
+		// Work may arrive between claiming an idle cycle and beginning
+		// preparation, including while a controller is restarting.
+		before, after := nestedMap(rt.VMHome, "idleSleep"), nestedMap(next, "idleSleep")
+		if before == nil || before["stage"] == "requested" && after["stage"] == "preparing" {
+			if after != nil && number(after["epoch"]) < assigned.CreatedAt {
+				return errIdleVMDeferred
+			}
+			ops, err := tx.Journal.ListOperationsForUID(ctx, owner.UID, "", []string{"pending", "running"})
+			if err != nil {
+				return err
+			}
+			if len(ops) > 0 {
+				return errIdleVMDeferred
+			}
+		}
 		return tx.FleetRegistry.Patch(ctx, root.GatewayID, map[string]any{"vmHome": next}, &platformstate.FleetRegistryFence{Revision: live.Revision})
 	})
 }
@@ -192,6 +201,19 @@ func (d *deploymentReconciler) finishIdleVM(ctx context.Context, root platformst
 		}
 		delete(home, "idleSleep")
 	})
+}
+
+// A missing schedule ledger defers an optional sleep and wakes a sleeping
+// guest. In either case the regular VM observation path remains available.
+func (d *deploymentReconciler) idleVMSchedule(ctx context.Context, id, uid string, now int64) *int64 {
+	next, err := (&loops.PlatformSleepReaperStore{Store: d.store}).ResolveNextScheduledWakeAt(ctx, id, uid, now)
+	if err != nil {
+		if d.logger != nil {
+			d.logger.Warn("could not check VM schedule before sleep", servicelogger.Fields{"gatewayId": id, "error": err.Error()})
+		}
+		return &now
+	}
+	return next
 }
 
 // Enrolment is per gateway. The root stays running throughout an idle cycle.
@@ -260,10 +282,7 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		if now-max(number(owner.ActivationLease["lastActiveAt"]), number(owner.ActivationLease["activeAt"])) < idle {
 			return false, nil
 		}
-		next, err := (&loops.PlatformSleepReaperStore{Store: d.store}).ResolveNextScheduledWakeAt(ctx, id, owner.UID, now)
-		if err != nil {
-			return true, err
-		}
+		next := d.idleVMSchedule(ctx, id, owner.UID, now)
 		if next != nil && *next <= now+idleVMTransitionMs {
 			return false, nil
 		}
@@ -272,7 +291,9 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		err = d.withIdleVM(ctx, root, rt, func(h map[string]any, a *platformstate.GatewayAssignment) {
 			delete(h, "idleRetryAfter")
 			h["idleSleep"] = map[string]any{
-				"stage": "requested",
+				// Ingress timestamps are on the PostgreSQL clock. The
+				// controller epoch only sequences lifecycle operations.
+				"stage": "requested", "eventFromMs": platformstate.ServerNowMarker,
 				"epoch": now, "uid": a.UID, "slug": a.Slug, "assignmentEpoch": a.Epoch, "assignedAt": a.CreatedAt,
 				"leaseId": root.Allocation.LeaseID, "generation": root.Allocation.Generation, "instanceId": vm.ID, "nextWakeAt": next,
 			}
@@ -309,6 +330,13 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 	next := number(s["nextWakeAt"])
 	wake := rollout || !enabled || s["wakeRequestedAt"] != nil || next > 0 && now+idleVMTransitionMs >= next ||
 		owner.ActivationLease["returnRequestedAt"] != nil || number(owner.ActivationLease["lastActiveAt"]) >= epoch
+	// The initial deadline is a conservative bound. Owner tickets can
+	// also appear or move earlier while preparing, parked or suspended.
+	if !wake {
+		latest := d.idleVMSchedule(ctx, id, owner.UID, now)
+		now = d.now().UnixMilli()
+		wake = latest != nil && *latest <= now+idleVMTransitionMs
+	}
 	if s["stage"] == "requested" {
 		if wake || now-epoch >= idleVMTransitionMs {
 			return true, d.finishIdleVM(ctx, root, rt)
@@ -316,13 +344,17 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		// Commit the start before the RPC. A crash after this point is an
 		// uncertain preparation and needs resume even if the response was lost.
 		var cancelled bool
-		if err := d.withIdleVM(ctx, root, rt, func(home map[string]any, _ *platformstate.GatewayAssignment) {
+		err := d.withIdleVM(ctx, root, rt, func(home map[string]any, _ *platformstate.GatewayAssignment) {
 			intent := nestedMap(home, "idleSleep")
 			cancelled = intent["wakeRequestedAt"] != nil
 			if !cancelled {
 				intent["stage"] = "preparing"
 			}
-		}); err != nil {
+		})
+		if errors.Is(err, errIdleVMDeferred) {
+			return true, d.finishIdleVM(ctx, root, rt)
+		}
+		if err != nil {
 			return true, err
 		}
 		if cancelled {
@@ -440,9 +472,17 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 	for channel, post := range nestedMap(s, "lastSeenPostByChannel") {
 		seen[channel], _ = post.(string)
 	}
+	sleptAt := number(s["eventFromMs"])
+	if sleptAt == 0 {
+		sleptAt = number(s["epoch"])
+	}
+	// Preserve the elapsed lifecycle window on the database clock.
+	// A fast controller must not advance cron by the clock difference.
+	wokeAt = sleptAt + max(int64(0), wokeAt-number(s["epoch"]))
+	sleptAt = max(sleptAt, number(s["assignedAt"]))
 	resp, err := d.vmSleep.PostWake(ctx, target.PreviousOrigin, target, sleepdriver.PostWakeRequest{
 		GatewayID: id, Epoch: epoch, WakeMode: platformstate.WakeModeSnapshot,
-		SleptAtMs: number(s["epoch"]), WokeAtMs: wokeAt, LastSeenPostByChannel: seen,
+		SleptAtMs: sleptAt, WokeAtMs: max(sleptAt, wokeAt), LastSeenPostByChannel: seen,
 	})
 	if err != nil {
 		return errors.Join(errIdleVMWakeUnavailable, err)

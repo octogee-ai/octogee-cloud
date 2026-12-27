@@ -184,16 +184,19 @@ func (d *deploymentReconciler) parkUnassignedPausedVM(ctx context.Context, root 
 func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) error {
 	id, uid := root.GatewayID, value(root.OwnerUID)
 	invalid := errors.New("assigned VM parking authority changed")
-	if vm.Status != "RUNNING" && vm.Status != "SUSPENDED" {
-		return invalid
-	}
 	home := rt.VMHome
 	requested := number(home["parkRequestedAt"])
+	intent := nestedMap(home, "idleSleep")
+	// A terminated guest cannot finish a checkpoint. Cancel only the
+	// pending idle hold, retaining the receipt for fenced restart/replay.
+	stopped := root.DesiredStatus == "running" && intent != nil && requested > 0 && (vm.Status == "TERMINATED" || vm.Status == "STOPPED")
+	if vm.Status != "RUNNING" && vm.Status != "SUSPENDED" && !stopped {
+		return invalid
+	}
 	if home["returnOperationId"] != nil || home["checkpointRequestedAt"] != home["parkRequestedAt"] || rt.VMStopOnPark != nil || vmhealth.ParkCheckpointBlocked(rt) || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) {
 		return invalid
 	}
-	intent := nestedMap(home, "idleSleep")
-	cancel := root.DesiredStatus == "running" && (intent == nil || intent["wakeRequestedAt"] != nil && vm.Status == "RUNNING")
+	cancel := root.DesiredStatus == "running" && (intent == nil || stopped || intent["wakeRequestedAt"] != nil && vm.Status == "RUNNING")
 	request := requested <= 0 && !cancel
 	var proof compute.GuestDisks
 	check := func(commit bool) error {

@@ -216,7 +216,7 @@ func (r *FleetRegistryRepo) RequestIdleVMWake(ctx context.Context, gatewayID str
             ELSE vm_home END,
           '{idleActivityAt}',to_jsonb(GREATEST((vm_home->>'idleActivityAt')::bigint, $2::bigint)))
         WHERE gateway_id=$1::text AND runtime='gce-vm' AND (vm_home ? 'idleActivityAt' OR jsonb_typeof(vm_home->'idleSleep')='object')
-          AND (vm_home#>>'{idleSleep,epoch}' IS NULL OR (vm_home#>>'{idleSleep,epoch}')::bigint <= $2::bigint)`, gatewayID, nowMs)
+          AND COALESCE((vm_home#>>'{idleSleep,eventFromMs}')::bigint, (vm_home#>>'{idleSleep,epoch}')::bigint, 0) <= $2::bigint`, gatewayID, nowMs)
 	return err
 }
 
