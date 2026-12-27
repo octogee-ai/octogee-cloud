@@ -753,6 +753,7 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 		source := []string{"bob"}
 		target := []string{"alice"}
 		pins := []string{"alice"}
+		var readsUntilLatePin int
 		released := false
 		activated := []string{}
 		var phases []string
@@ -768,6 +769,11 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 				pod, mounted, migrating, finished := standby, target, pins, receipts
 				if req.URL.Host == "10.0.0.1:3003" {
 					pod, mounted, migrating, finished = sourceUID, source, []string{}, nil
+				} else if readsUntilLatePin > 0 {
+					readsUntilLatePin--
+					if readsUntilLatePin == 0 {
+						migrating = append(migrating, "eve")
+					}
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"gatewayId": gw, "podUid": pod, "startedAt": 20000, "status": "ready", "version": "876d077-oc2026.12.16", "customers": mounted, "migratingIn": migrating, "finishedImports": finished})
 			case "/scheduler/" + gw, "/prepare-rsync-import/" + gw, "/activate-import/" + gw:
@@ -855,6 +861,12 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 		target = []string{"bob", "alice"}
 		pins = target
 		receipts["bob"] = deadOwner
+		// The standby reports another pin after reservation and transfer
+		// selection. The original two receipts no longer cover its roster.
+		readsUntilLatePin = 3
+		if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || len(*f.handoffs) != 0 {
+			t.Fatalf("released standby with a late unverified import: handoffs=%v err=%v", *f.handoffs, err)
+		}
 		check(t, f.d.sharedReadiness(ctx, *f.root, payload))
 		if len(*f.handoffs) != 1 || len(phases) != 1 || len(*f.quiesceCalls) != 1 {
 			t.Fatalf("completed imports replayed or not released: handoffs=%v phases=%v quiesce=%v", *f.handoffs, phases, *f.quiesceCalls)

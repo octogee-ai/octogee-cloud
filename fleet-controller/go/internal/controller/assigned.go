@@ -178,15 +178,19 @@ func (d *deploymentReconciler) assignedSurge(ctx context.Context, s *sharedSessi
 			if err := d.verifySurgeBuild(ctx, s.root, payload, source, target); err != nil {
 				return err
 			}
-			if len(th.MigratingIn) > 0 {
-				current, err := d.surge.ReadPodHealth(ctx, p, id)
-				if err != nil {
-					return err
-				}
-				for _, slug := range th.MigratingIn {
-					if !current.StandbyImport(slug, mig) {
-						return errors.New("lost completed standby import")
-					}
+			// New transfers acquire pins after the initial roster check.
+			// Verify the whole standby immediately before releasing it.
+			current, err := d.surge.ReadPodHealth(ctx, p, id)
+			if err != nil {
+				return err
+			}
+			if current.Version != th.Version || !s.exactRoster(current.MountedCustomers) ||
+				!s.exactRoster(current.MigratingIn) || len(current.FinishedImports) != len(s.rows) {
+				return errors.New("standby roster changed before release")
+			}
+			for _, a := range s.rows {
+				if !current.StandbyImport(a.Slug, mig) {
+					return errors.New("lost completed standby import")
 				}
 			}
 			return d.surge.CompleteSurgeHandoff(ctx, p, id, mig)
