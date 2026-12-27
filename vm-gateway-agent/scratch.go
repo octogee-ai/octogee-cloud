@@ -316,18 +316,6 @@ func hasScratchRecursiveMarker(stateRoot, fullVolName string) bool {
 	return err == nil
 }
 
-func liveMountpointNeedsReconcile(mountpoint string) bool {
-	info, err := os.Lstat(mountpoint)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return false
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return false
-	}
-	return int(st.Uid) != 1000 || int(st.Gid) != 1000 || (uint32(st.Mode)&0o7777) != 0o0755
-}
-
 func liveMountpointMatches(mountpoint string, hasOwner bool, perm ScratchOwnerPerm) bool {
 	info, err := os.Lstat(mountpoint)
 	if err != nil {
@@ -637,8 +625,7 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 		perm, hasOwner := input.VolumeOwners[input.Names[i]]
 		if !hasOwner && !created {
 			if globalScratchCoord.isRecursiveTouched(mountpoint) ||
-				hasScratchRecursiveMarker(input.StateRoot, name) ||
-				liveMountpointNeedsReconcile(mountpoint) {
+				hasScratchRecursiveMarker(input.StateRoot, name) {
 				volNeedsReconcile[i] = true
 				anyNeedReconcile = true
 			}
@@ -885,16 +872,17 @@ func RunScratchMigrationCLI(args []string) error {
 }
 
 type scratchMigrateHooks struct {
-	afterLstat       func(relPath string)
-	afterOpen        func(relPath string)
-	beforeMutate     func(relPath string)
-	afterVerifyEntry func(relPath string)
-	afterRecheckDir  func(relDir string)
-	fchmod           func(fd int, mode uint32) error
-	fchown           func(fd, uid, gid int) error
-	ownerOf          func(st *syscall.Stat_t) (uid, gid int)
-	verifySetgid     bool
-	rootOnly         bool
+	afterLstat        func(relPath string)
+	afterOpen         func(relPath string)
+	beforeMutate      func(relPath string)
+	afterVerifyEntry  func(relPath string)
+	afterRecheckDir   func(relDir string)
+	fchmod            func(fd int, mode uint32) error
+	fchown            func(fd, uid, gid int) error
+	ownerOf           func(st *syscall.Stat_t) (uid, gid int)
+	verifySetgid      bool
+	rootOnly          bool
+	forceRootLockdown bool
 }
 
 var (
@@ -1403,14 +1391,21 @@ func migrateScratchDirWithHooks(rootPath string, uid, gid int, rootMode os.FileM
 
 	rootDev := uint64(rootSt.Dev)
 	origRootMode := uint32(rootSt.Mode) & 0o7777
+	origRootUID, origRootGID := entryOwner(&rootSt, hooks)
 	lockedDownRoot := false
-	if !hooks.rootOnly && os.Geteuid() == 0 && origRootMode != 0o0700 {
+	chownedRoot := false
+	if !hooks.rootOnly && (os.Geteuid() == 0 || hooks.forceRootLockdown) && origRootMode != 0o0700 {
 		if err := syscall.Fchmod(int(rootFile.Fd()), 0o0700); err != nil {
 			return err
 		}
 		lockedDownRoot = true
 		defer func() {
 			if retErr != nil && lockedDownRoot {
+				if chownedRoot {
+					if err := fchownEntry(int(rootFile.Fd()), origRootUID, origRootGID, hooks); err != nil {
+						return
+					}
+				}
 				_ = syscall.Fchmod(int(rootFile.Fd()), origRootMode)
 			}
 		}()
@@ -1457,6 +1452,7 @@ func migrateScratchDirWithHooks(rootPath string, uid, gid int, rootMode os.FileM
 	if err := fchownEntry(int(rootFile.Fd()), uid, gid, hooks); err != nil {
 		return err
 	}
+	chownedRoot = true
 	if err := fchmodEntry(int(rootFile.Fd()), true, sharedDirRootMode(rootMode), rootPath, hooks); err != nil {
 		return err
 	}

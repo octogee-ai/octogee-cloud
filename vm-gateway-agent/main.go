@@ -154,9 +154,13 @@ func main() {
 			Fs:      CreateHomeFs(stateRoot),
 			Desktop: CreateDesktopControl(),
 		},
-		Now:      func() int64 { return time.Now().UnixMilli() },
-		Log:      runtimeLogger.Info,
-		LogError: runtimeLogger.Error,
+		Now:                     func() int64 { return time.Now().UnixMilli() },
+		Log:                     runtimeLogger.Info,
+		LogError:                runtimeLogger.Error,
+		SudoModeFile:            defaultSudoModeFile,
+		BuilderIdentityFile:     defaultBuilderIdentityFile,
+		DesktopVNCAuthSourceDir: GatewayDesktopRuntimeDir + "/octogee-openclaw-vnc",
+		DesktopVNCAuthTargetDir: GatewayMirroredDesktopAuthDir,
 	}
 
 	RunVmGatewayAgent(ctx, deps, RunAgentOptions{

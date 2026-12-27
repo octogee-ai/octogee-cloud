@@ -3780,14 +3780,21 @@ func TestPrepareScratchVolumesRevertFromDeclaredOwnerReconcilesDescendants(t *te
 
 	// Verify descendants were recursively reconciled (group-write stripped: 0660 -> 0640, 0770 -> 0750)
 	// and root directory is 0755.
-	if info, err := os.Lstat(volDir); err != nil || info.Mode().Perm() != 0o755 {
-		t.Fatalf("volDir perm = %04o (err=%v), want 0755", info.Mode().Perm(), err)
-	}
-	if info, err := os.Lstat(nestedDir); err != nil || info.Mode().Perm() != 0o750 {
-		t.Fatalf("nestedDir perm after revert = %04o (err=%v), want 0750", info.Mode().Perm(), err)
-	}
-	if info, err := os.Lstat(nestedFile); err != nil || info.Mode().Perm() != 0o640 {
-		t.Fatalf("nestedFile perm after revert = %04o (err=%v), want 0640", info.Mode().Perm(), err)
+	for _, tc := range []struct {
+		path string
+		want os.FileMode
+	}{
+		{volDir, 0o755},
+		{nestedDir, 0o750},
+		{nestedFile, 0o640},
+	} {
+		info, err := os.Lstat(tc.path)
+		if err != nil {
+			t.Fatalf("lstat %s: %v", tc.path, err)
+		}
+		if info.Mode().Perm() != tc.want {
+			t.Fatalf("%s perm after revert = %04o, want %04o", tc.path, info.Mode().Perm(), tc.want)
+		}
 	}
 
 	// Once reconciled back to default, repeating default hits freshCache.
@@ -3947,4 +3954,117 @@ func TestMigrateScratchDirDetectsChmodDuringRecheckVerifiedDirs(t *testing.T) {
 			t.Fatalf("expected %d recheck passes before failing closed, got %d", maxScratchMigrationPasses, chmodCount)
 		}
 	})
+}
+
+func TestPrepareScratchVolumesUndeclaredRootMismatchStaysRootOnly(t *testing.T) {
+	dockerRoot := t.TempDir()
+	vmID := "vm-undeclared-root-mismatch"
+	fullName, _ := ScratchVolumeName(vmID, "builder-cache")
+	mp := filepath.Join(dockerRoot, "volumes", fullName, "_data")
+	nested := filepath.Join(mp, "nested.txt")
+	if err := os.MkdirAll(mp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(mp, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nested, []byte("keep"), 0o664); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nested, 0o664); err != nil {
+		t.Fatal(err)
+	}
+	d := newFakeDocker()
+	d.volumes[fullName] = map[string]any{
+		"Name": fullName, "Driver": "local", "Mountpoint": mp, "Options": map[string]any{},
+		"Labels": map[string]any{"ai.octogee.computer-id": vmID, "ai.octogee.storage": "ephemeral"},
+	}
+	var entrypoints [][]string
+	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
+		if reqPath == "/info" {
+			return &DockerResponse{Status: 200, Body: map[string]any{"DockerRootDir": dockerRoot}}, true, nil
+		}
+		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
+			entrypoints = append(entrypoints, append([]string(nil), body.(map[string]any)["Entrypoint"].([]string)...))
+		}
+		return nil, false, nil
+	}
+	cache := &ScratchPermissionCache{}
+	cache.Record(map[string]string{vmID + ":" + fullName: fmt.Sprintf("%s@g%d", mp, globalScratchCoord.generation(mp))})
+	if err := PrepareScratchVolumes(context.Background(), PrepareScratchInput{
+		Engine: d, Image: "sha256:agent", VMID: vmID, StateRoot: t.TempDir(),
+		Names: []string{"builder-cache"}, MigrationBinaryHostPath: "/opt/octogee/bin/octogee-vm-gateway-agent", ReadyCache: cache,
+	}); err != nil {
+		t.Fatalf("PrepareScratchVolumes: %v", err)
+	}
+	wantEp := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:1000:1000:0755:root"}
+	if len(entrypoints) != 1 || !reflect.DeepEqual(entrypoints[0], wantEp) {
+		t.Fatalf("entrypoints = %v, want root-only %v", entrypoints, wantEp)
+	}
+	localSpec := strings.ReplaceAll(strings.ReplaceAll(wantEp[2], "/scratch-0", mp), "1000:1000", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()))
+	if err := RunScratchMigrationCLI([]string{localSpec}); err != nil {
+		t.Fatalf("RunScratchMigrationCLI(:root): %v", err)
+	}
+	if info, err := os.Lstat(mp); err != nil || info.Mode().Perm() != 0o755 {
+		t.Fatalf("mp perm = %v (err=%v), want 0755", info, err)
+	}
+	if info, err := os.Lstat(nested); err != nil || info.Mode().Perm() != 0o664 {
+		t.Fatalf("nested perm = %v (err=%v), want untouched 0664", info, err)
+	}
+	if err := os.Chmod(mp, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := PrepareScratchVolumes(context.Background(), PrepareScratchInput{
+		Engine: d, Image: "legacy:old", VMID: vmID, StateRoot: t.TempDir(), Names: []string{"builder-cache"}, ReadyCache: cache,
+	}); err != nil {
+		t.Fatalf("legacy root-only repair: %v", err)
+	}
+	if len(entrypoints) != 2 || entrypoints[1][0] != "sh" {
+		t.Fatalf("expected legacy sh root-only helper on mismatch, got %v", entrypoints)
+	}
+}
+
+func TestMigrateScratchDirRollbackRestoresOwnerBeforeMode(t *testing.T) {
+	for _, failOwnerRestore := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failOwnerRestore=%v", failOwnerRestore), func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			curUID, curGID := 1000, 1000
+			var chownSeq [][2]int
+			err := migrateScratchDirWithHooks(dir, 999, 998, 0o770, scratchMigrateHooks{
+				forceRootLockdown: true,
+				ownerOf:           func(*syscall.Stat_t) (int, int) { return curUID, curGID },
+				fchown: func(_ int, uid, gid int) error {
+					chownSeq = append(chownSeq, [2]int{uid, gid})
+					if uid == 1000 && gid == 1000 && failOwnerRestore {
+						return syscall.EPERM
+					}
+					curUID, curGID = uid, gid
+					return nil
+				},
+				fchmod: func(int, uint32) error { return syscall.EIO },
+			})
+			if !errors.Is(err, syscall.EIO) {
+				t.Fatalf("expected EIO, got %v", err)
+			}
+			if !reflect.DeepEqual(chownSeq, [][2]int{{999, 998}, {1000, 1000}}) {
+				t.Fatalf("chown sequence = %v, want [[999 998] [1000 1000]]", chownSeq)
+			}
+			info, err := os.Lstat(dir)
+			if err != nil {
+				t.Fatalf("lstat dir: %v", err)
+			}
+			wantPerm := os.FileMode(0o755)
+			if failOwnerRestore {
+				wantPerm = 0o700
+			} else if curUID != 1000 || curGID != 1000 {
+				t.Fatalf("owner = %d:%d, want restored 1000:1000", curUID, curGID)
+			}
+			if info.Mode().Perm() != wantPerm {
+				t.Fatalf("dir perm = %04o, want %04o", info.Mode().Perm(), wantPerm)
+			}
+		})
+	}
 }
