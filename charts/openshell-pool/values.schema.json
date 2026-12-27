@@ -5,6 +5,34 @@
   "properties": {
     "enabled": {"type": "boolean"},
     "observeAllocations": {"type": "boolean"},
+    "trustedRuntime": {
+      "type": "object", "additionalProperties": false,
+      "required": ["enabled","workerId","bootId","node","meterClaim","ownerClaim","credentialSecret","meterDigest","serverSHA256"],
+      "properties": {
+        "enabled": {"const":true},
+        "workerId": {"$ref":"#/definitions/workerID"},
+        "bootId": {"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
+        "node": {"$ref":"#/definitions/name"},
+        "meterClaim": {"$ref":"#/definitions/name"},
+        "ownerClaim": {"$ref":"#/definitions/name"},
+        "credentialSecret": {"$ref":"#/definitions/name"},
+        "meterDigest": {"$ref":"#/definitions/digest"},
+        "serverSHA256": {"$ref":"#/definitions/digest"},
+        "assignment": {
+          "type":"object", "additionalProperties":false,
+          "required":["placementId","workspaceId","tenantId","builderId","epoch","workloadId","sessionId"],
+          "properties":{
+            "placementId":{"type":"string","pattern":"^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$"},
+            "workspaceId":{"$ref":"#/definitions/opaque"},
+            "tenantId":{"$ref":"#/definitions/id"},
+            "builderId":{"$ref":"#/definitions/id"},
+            "workloadId":{"$ref":"#/definitions/opaque"},
+            "sessionId":{"$ref":"#/definitions/opaque"},
+            "epoch":{"type":"integer","minimum":1,"maximum":9007199254740991}
+          }
+        }
+      }
+    },
     "projectId": {"type":"string","pattern":"^[a-z][a-z0-9-]{0,24}-test$"},
     "databasePrivateIP": {"type":"string","pattern":"^10[.]89[.][0-9]{1,3}[.][0-9]{1,3}$"},
     "image": {"type": "string", "maxLength": 327, "pattern": "^us-central1-docker[.]pkg[.]dev/[a-z][a-z0-9-]{0,24}-test/[a-z0-9]+(-+[a-z0-9]+)*(/[a-z0-9]+(([.]|__?|-+)[a-z0-9]+)*)+@sha256:[a-f0-9]{64}$"},
@@ -64,6 +92,8 @@
     }
   },
   "definitions": {
+    "opaque": {"type":"string","pattern":"^[!-~]{1,256}$"},
+    "digest": {"type":"string","pattern":"^[a-f0-9]{64}$"},
     "name": {"type":"string","pattern":"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"},
     "id": {"type":"string","pattern":"^[A-Za-z0-9][a-zA-Z0-9_.-]{0,127}$"},
     "principal": {"type":"string","pattern":"^[!-~]+$"},

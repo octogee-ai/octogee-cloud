@@ -279,6 +279,10 @@ func peer(c *net.UnixConn, uid uint32) error {
 // listener and accepts another connection after disconnect. An empty
 // keepalive exercises the channel only, never the journal or the collector.
 func (s *Source) Deliver(ctx context.Context, c *net.UnixConn, meterUID uint32) error {
+	return s.deliver(ctx, c, meterUID, nil)
+}
+
+func (s *Source) deliver(ctx context.Context, c *net.UnixConn, meterUID uint32, probes <-chan probeReply) error {
 	if err := peer(c, meterUID); err != nil {
 		return err
 	}
@@ -321,6 +325,14 @@ func (s *Source) Deliver(ctx context.Context, c *net.UnixConn, meterUID uint32) 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case reply := <-probes:
+			// Only this loop writes frames and consumes receipts. Probe outside
+			// the journal lock, and never wait for a caller that timed out.
+			err := send(ctx, nil)
+			reply <- err
+			if err != nil {
+				return err
+			}
 		case <-time.After(30 * time.Second):
 			if err := send(ctx, nil); err != nil {
 				return err

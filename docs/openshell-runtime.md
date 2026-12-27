@@ -2,7 +2,7 @@
 
 The [worker runtime](../core/go/openshellruntime/) runs a fixed, cooperative Go operation in a trusted process. A controller checks the empty OpenShell workspace before each dispatch. The operation runs in the trusted host process. It receives a bounded context and the expected opaque assignment identifiers. This is suitable only for code reviewed as part of that host. It provides no sandbox for user code. Never accept a command, gateway function, path, user script or tenant-selected handler.
 
-The deployed gateway and [workspace-only image candidate](openshell-worker-image.md) have no path to this dispatcher. Leave Shared exec, process, collection and billing disabled. The runtime changes no chart, VM image, identity, listener or route.
+The deployed gateway and [workspace-only image candidate](openshell-worker-image.md) have no path to this dispatcher. Leave Shared exec, process, collection and billing disabled. The [controller chart](../charts/openshell-pool/README.md#trusted-placement-audit) has an opt-in, single-assignment placement audit with a separate meter. This path has no command endpoint. The controller node supplies the clock and boot identity. No activity on the workspace VM is inferred.
 
 ## Connect the controller
 
