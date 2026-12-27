@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -82,8 +83,21 @@ type signedTransfer struct {
 	call     func(*MigrationHTTPState, string, map[string]any, int) map[string]any
 }
 
-// override may replace a broker answer; an empty body keeps the usual one.
-func newSignedTransfer(t *testing.T, override func(path string) (int, string)) signedTransfer {
+type platformAnswers func(path string) (status int, body string, err error)
+
+func (answer platformAnswers) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		_ = r.Body.Close()
+	}
+	status, body, err := answer(r.URL.Path)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+}
+
+// override may replace a platform answer; status zero keeps the usual one.
+func newSignedTransfer(t *testing.T, override platformAnswers) signedTransfer {
 	t.Helper()
 	answers := map[string]string{
 		"/internal/fleet/user-snapshot":      `{"user":{"uid":"u","slug":"alice","gatewayId":"src","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"test"}}`,
@@ -91,22 +105,17 @@ func newSignedTransfer(t *testing.T, override func(path string) (int, string)) s
 		"/internal/fleet/assignment-roster":  `{"assignments":[{"uid":"u","epoch":1,"state":"quiescing"}]}`,
 		"/internal/fleet/agent-anchors/read": `{"anchors":[{"agentId":"octogee-alice-coach","storeId":"11111111-aaaa-bbbb-cccc-dddddddddddd","schema":"test"}]}`,
 	}
-	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	platform := &http.Client{Transport: platformAnswers(func(path string) (int, string, error) {
 		if override != nil {
-			if status, body := override(r.URL.Path); body != "" {
-				w.WriteHeader(status)
-				fmt.Fprint(w, body)
-				return
+			if status, body, err := override(path); status != 0 || err != nil {
+				return status, body, err
 			}
 		}
-		body, ok := answers[r.URL.Path]
-		if !ok {
-			http.NotFound(w, r)
-			return
+		if body, ok := answers[path]; ok {
+			return http.StatusOK, body, nil
 		}
-		fmt.Fprint(w, body)
-	}))
-	t.Cleanup(broker.Close)
+		return http.StatusNotFound, "{}", nil
+	})}
 	fixture := filepath.Join(t.TempDir(), "fixture")
 	if err := os.WriteFile(fixture, []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
@@ -122,7 +131,7 @@ func newSignedTransfer(t *testing.T, override func(path string) (int, string)) s
 		case "OCTOGEE_API_SA_TOKEN_PATH", "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH":
 			return fixture
 		case "FLEET_BROKER_URL", "OCTOGEE_API_URL":
-			return broker.URL
+			return "http://platform.test"
 		case "POD_UID":
 			return "pod"
 		case "MIGRATION_RSYNC_PORT":
@@ -138,7 +147,7 @@ func newSignedTransfer(t *testing.T, override func(path string) (int, string)) s
 		}
 		return &MigrationHTTPState{GatewayID: id, OpenClawDir: dir, PublicKey: pub, LookupEnv: env, Runtime: NewRuntimeTracker(), Lifecycle: life, ReadImportPermit: func(context.Context, string) (string, error) { return "permitted", nil }}
 	}
-	from := state("src", &LifecycleService{Broker: NewProvisionerBroker("src", "r", env, broker.Client())})
+	from := state("src", &LifecycleService{Broker: NewProvisionerBroker("src", "r", env, platform)})
 	to := state("dst", &LifecycleService{})
 	t.Cleanup(to.closeAllReceiving)
 	return signedTransfer{from, to, from.OpenClawDir, to.OpenClawDir, signedTransferCall(t, key)}
