@@ -398,8 +398,13 @@ func (a *sleepAdmission) enter(w http.ResponseWriter, opts ServerOptions, lookup
 	}
 	// Fence older requests before superseding their intent, including when
 	// this attempt subsequently encounters a busy gateway.
-	if preparing {
+	if preparing && (epoch > a.epoch || a.dirty) {
 		a.epoch = epoch
+		if err := a.saveCheckpoint(); err != nil {
+			a.mu.Unlock()
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "sleep epoch checkpoint unavailable"})
+			return false
+		}
 	}
 	return true
 }
@@ -611,9 +616,6 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 	}
 	provisioningBusy := &PrepareSleepBusyResponse{Reason: "busy", Active: []string{"project_build"}, Detail: "active provisioning during sleep preparation"}
 	if c := a.pending; c != nil {
-		if c.force != req.Force {
-			return resp, nil, errors.Join(errors.New("sleep force policy changed"), a.rollback(ctx, rpc))
-		}
 		status, e := rpc.GatewaySuspendStatus(ctx, c.id)
 		if e != nil {
 			return resp, nil, errors.Join(e, a.rollback(ctx, rpc))
@@ -879,6 +881,12 @@ func mountSleepLifecycleRoutes(
 			return
 		}
 		defer admission.mu.Unlock()
+		// A conflicting retry cannot invalidate an acknowledged lease while
+		// Fleet may be freezing the gateway. Only recheck an identical prepare.
+		if c := admission.pending; c != nil && c.prepared != nil && c.epoch == req.Epoch && c.force != req.Force {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "sleep force policy changed"})
+			return
+		}
 		if !runWakes(w, r.Context(), rpc, 0) {
 			return
 		}

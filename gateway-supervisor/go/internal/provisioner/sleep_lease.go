@@ -43,9 +43,10 @@ func (a *sleepAdmission) initLease(opts ServerOptions, lookup func(string) strin
 	if opts.Lifecycle == nil || !opts.Lifecycle.Isolated {
 		return
 	}
-	a.runtime = opts.Runtime
+	// ensureSlug acquires the lifecycle tracker. Admission must share it.
+	a.runtime = opts.Lifecycle.Runtime
 	if a.runtime == nil {
-		a.runtime = opts.Lifecycle.Runtime
+		a.runtime = opts.Runtime
 	}
 	if strings.TrimSpace(opts.OpenClawDir) == "" || strings.TrimSpace(opts.GatewayID) == "" {
 		return

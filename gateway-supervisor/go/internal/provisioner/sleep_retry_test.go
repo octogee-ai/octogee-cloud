@@ -23,6 +23,7 @@ type sleepRetryRPC struct {
 	failEdgeWake         bool
 	failHealth           bool
 	runtime              *RuntimeTracker
+	serverRuntime        *RuntimeTracker
 	duringStatus         func()
 	duringDB             func()
 	leaseIDs             []string
@@ -155,7 +156,11 @@ func newSleepRetryHandlerAt(t *testing.T, dir, podUID string) (*sleepRetryRPC, f
 	var handler http.Handler
 	rpc.restart = func() {
 		rpc.runtime = NewRuntimeTracker()
-		handler = NewHTTPHandler(ServerOptions{Runtime: rpc.runtime,
+		serverRuntime := rpc.serverRuntime
+		if serverRuntime == nil {
+			serverRuntime = rpc.runtime
+		}
+		handler = NewHTTPHandler(ServerOptions{Runtime: serverRuntime,
 			GatewayID: "gw", OpenClawDir: dir, PublicKey: pub, InternalServiceKey: randomUUID(), LookupEnv: lookup,
 			Lifecycle:      NewLifecycleService("gw", "isolated", dir, true, "alice", nil, rpc, rpc.runtime, lookup, nil),
 			SleepLifecycle: &SleepLifecycleOptions{HTTPClient: edge, Now: func() time.Time { return rpc.now() }}, ProbeHealthz: func(context.Context) bool { return !rpc.failHealth },
@@ -249,19 +254,16 @@ func TestSleepLifecycleRetry(t *testing.T) {
 			t.Fatalf("clean refusal must leave channels running: %s %v", rec.Body.String(), rpc.callOrder)
 		}
 	})
-	for _, name := range []string{"force-change", "new-edge-activity"} {
-		t.Run(name, func(t *testing.T) {
-			rpc, call := newSleepRetryHandler(t)
-			rpc.edgeBusy = name == "force-change"
-			call(PrepareSleepPath, 1, rpc.edgeBusy, http.StatusOK)
-			rpc.edgeBusy = true
-			rpc.callOrder = nil
-			call(PrepareSleepPath, 1, false, http.StatusConflict)
-			if !slices.Equal(rpc.callOrder, rollback) {
-				t.Fatalf("unsafe cached preparation must be unwound: %v", rpc.callOrder)
-			}
-		})
-	}
+	t.Run("new-edge-activity", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		rpc.edgeBusy = true
+		rpc.callOrder = nil
+		call(PrepareSleepPath, 1, false, http.StatusConflict)
+		if !slices.Equal(rpc.callOrder, rollback) {
+			t.Fatalf("unsafe cached preparation must be unwound: %v", rpc.callOrder)
+		}
+	})
 }
 
 func TestSleepLifecycleRecovery(t *testing.T) {
@@ -985,8 +987,10 @@ func TestSleepLifecycleWakeJournal(t *testing.T) {
 		call(PostWakePath, 3, false, http.StatusServiceUnavailable)
 		rpc.restart()
 		rpc.cronReconcileErr = nil
-		call(PostWakePath, 3, false, http.StatusOK)
-		if !slices.Equal(rpc.cronCalls, [][2]int64{{950, 2000}, {950, 2000}, {3000, 4050}}) || len(rpc.mmResumeParams) != 2 {
+		rpc.callOrder = nil
+		rpc.edgeBusy = true
+		call(PrepareSleepPath, 4, false, http.StatusConflict)
+		if !slices.Equal(rpc.callOrder, []string{"channels.status", "cron.reconcileAfterSleep", "database.resume", "channels.mattermost.resume", "channels.status", "cron.reconcileAfterSleep", "sessions.list", "terminal.list"}) || !slices.Equal(rpc.cronCalls, [][2]int64{{950, 2000}, {950, 2000}, {3000, 4050}}) || len(rpc.mmResumeParams) != 2 {
 			t.Fatalf("lost or repeated wake steps across restart: %v %v", rpc.cronCalls, rpc.mmResumeParams)
 		}
 	})
@@ -1032,7 +1036,11 @@ func TestSleepLifecycleWakeJournal(t *testing.T) {
 		if !rpc.runtime.BeginSlugProvisioning("alice") {
 			t.Fatal("restart blocked channel repair")
 		}
+		replays := len(rpc.mmResumeParams)
 		call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+		if len(rpc.mmResumeParams) != replays {
+			t.Fatal("replay overlapped active channel repair")
+		}
 		rpc.runtime.FinishSlugProvisioning("alice")
 		rpc.callOrder = nil
 		rpc.mmResumeRes.ChannelsChecked = 1
@@ -1052,5 +1060,51 @@ func TestSleepLifecycleWakeJournal(t *testing.T) {
 		if !slices.Equal(rpc.cronCalls, [][2]int64{{950, 2000}, {950, 2000}}) || len(rpc.mmResumeParams) != 1 {
 			t.Fatalf("changed submitted interval or repeated replay: %v %v", rpc.cronCalls, rpc.mmResumeParams)
 		}
+	})
+}
+
+func TestSleepLifecyclePrepareFence(t *testing.T) {
+	t.Run("busy-restart", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.edgeBusy = true
+		call(PrepareSleepPath, 2, false, http.StatusConflict)
+		rpc.restart()
+		rpc.edgeBusy = false
+		rpc.callOrder = nil
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+		if len(rpc.callOrder) > 0 {
+			t.Fatalf("stale preparation entered preflight: %v", rpc.callOrder)
+		}
+		call(PrepareSleepPath, 3, false, http.StatusOK)
+	})
+	t.Run("conflicting-force", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, true, http.StatusOK)
+		rpc.callOrder = nil
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+		rpc.edgeBusy = true
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+		if len(rpc.callOrder) > 0 || rpc.activeLease == "" {
+			t.Fatalf("conflicting request disturbed acknowledged lease: %v", rpc.callOrder)
+		}
+		call(PrepareSleepPath, 1, true, http.StatusOK)
+		call(PostWakePath, 2, false, http.StatusOK)
+		if len(rpc.leaseIDs) != 1 {
+			t.Fatalf("lost original lease: %v", rpc.leaseIDs)
+		}
+	})
+	t.Run("lifecycle-tracker", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.serverRuntime = NewRuntimeTracker()
+		rpc.restart()
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		if rpc.runtime.BeginSlugProvisioning("alice") {
+			t.Fatal("lifecycle tracker allowed work while suspended")
+		}
+		call(PostWakePath, 2, false, http.StatusOK)
+		if !rpc.runtime.BeginSlugProvisioning("alice") {
+			t.Fatal("lifecycle tracker remained reserved after wake")
+		}
+		rpc.runtime.FinishSlugProvisioning("alice")
 	})
 }
