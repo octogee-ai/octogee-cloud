@@ -661,7 +661,7 @@ func workspaceRuntimeStatus(reg *platformstate.FleetRegistryRecord, id string, n
 		// omit Coach proof, but must still report the current VM boot.
 		if status == "ready" && reg.Runtime != nil && *reg.Runtime == "gce-vm" {
 			boot := controlMillis(reg.VM["startedAt"])
-			if reg.VM["status"] != "RUNNING" || boot <= 0 || at < boot {
+			if reg.ParkUnsettled() || reg.VM["status"] != "RUNNING" || boot <= 0 || at < boot {
 				return "booting"
 			}
 			if reg.WakeGateActive() && (!reg.WakeOwnerMatches() || controlMillis(reg.Heartbeat["coachReadyForBoot"]) != boot) {
