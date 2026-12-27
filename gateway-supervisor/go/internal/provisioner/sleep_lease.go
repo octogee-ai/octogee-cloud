@@ -33,6 +33,7 @@ type sleepLeaseIntent struct {
 	SinceMs               int64
 	LastSeenPostByChannel map[string]string `json:",omitempty"`
 	AcknowledgedLeaseID   string            `json:",omitempty"`
+	ReleasingLeaseID      string            `json:",omitempty"`
 	Force                 bool              `json:",omitempty"`
 	// Keep the wake fence and at most two replay windows after services
 	// resume. None of this work runs without a request from Fleet.
@@ -106,7 +107,10 @@ func (a *sleepAdmission) readLease() error {
 		switch intent.Through {
 		case "", suspendedGateway:
 			c.stage = suspendedGateway
-			if intent.AcknowledgedLeaseID != "" && !intent.RollingBack {
+			if intent.ReleasingLeaseID != "" {
+				// A known lease can be released without a new prepare probe.
+				c.id = intent.ReleasingLeaseID
+			} else if intent.AcknowledgedLeaseID != "" && !intent.RollingBack {
 				c.id, c.force = intent.AcknowledgedLeaseID, intent.Force
 				response := preparedSleepResponse(intent.Epoch, intent.LastSeenPostByChannel)
 				c.prepared = &response
@@ -151,6 +155,8 @@ func (a *sleepAdmission) saveCheckpoint() error {
 		intent.RollingBack = c.rollingBack
 		if c.prepared != nil && !c.rollingBack {
 			intent.AcknowledgedLeaseID, intent.Force = c.id, c.force
+		} else {
+			intent.ReleasingLeaseID = c.id
 		}
 		intent.SinceMs = c.mattermost.SinceMs
 		intent.LastSeenPostByChannel = c.mattermost.LastSeenPostByChannel

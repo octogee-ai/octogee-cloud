@@ -33,6 +33,7 @@ type sleepRetryRPC struct {
 	activeLease          string
 	podUID               string
 	wakeUntil            int64
+	omitWakeUntil        bool
 	dir                  string
 	restart              func()
 	now                  func() time.Time
@@ -199,7 +200,11 @@ func newSleepRetryHandlerAt(t *testing.T, dir, podUID string) (*sleepRetryRPC, f
 			if until == 0 {
 				until = rpc.wakeSince + 1050
 			}
-			body = PostWakeRequest{Epoch: epoch, GatewayID: "gw", SleptAtMs: rpc.wakeSince, WokeAtMs: until, LastSeenPostByChannel: seen}
+			wake := map[string]any{"epoch": epoch, "gatewayId": "gw", "sleptAtMs": rpc.wakeSince, "lastSeenPostByChannel": seen}
+			if !rpc.omitWakeUntil {
+				wake["wokeAtMs"] = until
+			}
+			body = wake
 		}
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, signedLifecycleRequest(t, priv, path, job, body))
@@ -1177,12 +1182,28 @@ func TestSleepLifecycleResumeRetries(t *testing.T) {
 			call(PostWakePath, 2, false, http.StatusOK)
 		})
 	}
+	t.Run("rollback-restart", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		rpc.resumeErr = context.DeadlineExceeded
+		call(PrepareSleepPath, 2, false, http.StatusServiceUnavailable)
+		rpc.restart()
+		rpc.resumeErr = nil
+		rpc.externalRefusal = errors.New("prepare unavailable")
+		rpc.edgeBusy = true
+		rpc.callOrder = nil
+		call(PrepareSleepPath, 2, false, http.StatusConflict)
+		if !slices.Equal(rpc.callOrder, []string{"gateway.suspend.resume", "database.resume", "channels.mattermost.resume", "sessions.list", "terminal.list"}) || rpc.activeLease != "" || !rpc.runtime.BeginSlugProvisioning("alice") {
+			t.Fatalf("rollback lost a known lease after restart: %v", rpc.callOrder)
+		}
+		rpc.runtime.FinishSlugProvisioning("alice")
+	})
 	t.Run("lost-release", func(t *testing.T) {
 		rpc, call := newSleepRetryHandler(t)
 		call(PrepareSleepPath, 1, false, http.StatusOK)
 		rpc.lostReleaseReply = true
 		call(PostWakePath, 2, false, http.StatusServiceUnavailable)
-		if rpc.activeLease != "" || len(rpc.mmResumeParams) != 0 {
+		if rpc.activeLease != "" || len(rpc.mmResumeParams) != 0 || slices.Contains(rpc.callOrder, "database.resume") {
 			t.Fatalf("expected released lease and pending restore: %v", rpc.callOrder)
 		}
 		rpc.restart()
@@ -1200,12 +1221,13 @@ func TestSleepLifecycleResumeRetries(t *testing.T) {
 			if name == "omitted" {
 				now := time.Now()
 				rpc.now = func() time.Time { return now }
-				rpc.wakeUntil = -1
+				rpc.omitWakeUntil = true
 				want = now.UnixMilli()
 			}
 			rpc.failEdgeWake = true
 			call(PostWakePath, 1, false, http.StatusServiceUnavailable)
 			rpc.failEdgeWake = false
+			rpc.omitWakeUntil = false
 			rpc.wakeUntil = want + 100
 			call(PostWakePath, 1, false, http.StatusOK)
 			if !slices.Equal(rpc.cronCalls, [][2]int64{{950, want}}) {
