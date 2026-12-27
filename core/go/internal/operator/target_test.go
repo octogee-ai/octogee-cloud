@@ -38,3 +38,12 @@ func TestDeploymentBinding(t *testing.T) {
 		t.Fatal("accepted overlapping active deployments")
 	}
 }
+
+func TestDeploymentRejectsPartialTunnelSettings(t *testing.T) {
+	t.Setenv("PLATFORM_DB_HOST", "127.0.0.1")
+	t.Setenv("PLATFORM_DB_SSLMODE", "")
+	_, err := (Deployment{ID: "test-central"}).Open(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "PLATFORM_DB_SSLMODE is required") {
+		t.Fatalf("expected a configuration error before connecting, got %v", err)
+	}
+}

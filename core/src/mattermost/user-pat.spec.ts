@@ -75,24 +75,28 @@ describe("revokeAndMintUserPat", () => {
     expect(d.writeUserSecret).not.toHaveBeenCalled();
   });
 
-  it("treats list and revoke failures as non-blocking but does not persist failed mints", async () => {
+  it.each([
+    { listError: new Error("list failed") },
+    { tokens: [{ id: "old", description: USER_PAT_DESCRIPTION }], revokeError: new Error("revoke failed") },
+  ])("keeps rotating after a stale-token cleanup error", async (failure) => {
     const d = deps();
-    d.mmApiCall = mm({
-      listError: new Error("list failed"),
-      mintResult: { token: "pat-new-1234" },
-    });
-
+    d.mmApiCall = mm({ ...failure, mintResult: { token: "pat-new-1234" } });
     await expect(revokeAndMintUserPat(d, "uid-user", "mm-user")).resolves.toMatchObject({
       outcome: "rotated",
       revokedTokenIds: [],
     });
-
-    d.writeUserSecret.mockClear();
-    d.mmApiCall = mm({ mintError: new Error("mint failed") });
-
-    await expect(revokeAndMintUserPat(d, "uid-user", "mm-user")).resolves.toMatchObject({
-      outcome: "mint-failed",
-    });
-    expect(d.writeUserSecret).not.toHaveBeenCalled();
+    expect(d.writeUserSecret).toHaveBeenCalledOnce();
   });
+
+  it.each([{ mintError: new Error("mint failed") }, { mintResult: {} }])(
+    "does not persist a failed or incomplete mint",
+    async (response) => {
+      const d = deps();
+      d.mmApiCall = mm(response);
+      await expect(revokeAndMintUserPat(d, "uid-user", "mm-user")).resolves.toMatchObject({
+        outcome: "mint-failed",
+      });
+      expect(d.writeUserSecret).not.toHaveBeenCalled();
+    },
+  );
 });
