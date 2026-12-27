@@ -2,27 +2,9 @@
 set -euo pipefail
 
 # ═══════════════════════════════════════════════════════════════════════════
-# Octogee Gitea Reconcile — env/creds runner for ops/reconcile-gitea-org.ts
-# ═══════════════════════════════════════════════════════════════════════════
-#
-# The PLANNING is in the tested TypeScript tool — this script owns ONLY the
-# cluster wiring it needs:
-#
-#   • kubectl context + Gitea readiness        (same idioms as setup-gitea.sh)
-#   • port-forward Gitea → localhost:13000
-#   • GITEA_ADMIN_TOKEN  ← existing `gitea-token` K8s secret (NOT minted here;
-#                           run ./scripts/setup-gitea.sh --env=$ENV if absent)
-#   • Firestore ADC for the env's Firebase project
-#   • invoke `npx tsx ops/reconcile-gitea-org.ts --env=$ENV --slug=$SLUG …`
-#
-# It does NOT bootstrap Gitea, rotate tokens, or create orgs (that is
-# setup-gitea.sh's job) and it does NOT restart gateways (you drive that —
-# the tool prints the exact command on success).
-#
-# Lossless + non-destructive + idempotent + resumable: the tool only
-# ensure-org / transfer-repo / rename-repo / firestore-repoint, Firestore
-# LAST, and self-verifies (re-plan must be empty). Re-runnable any time.
-# Spec: docs/specs/GITEA-PER-WORKSPACE-ORGS-SPEC.md (AD6).
+# The Go command plans transfers, verifies remote repositories and then
+# updates PostgreSQL. This wrapper selects the target, establishes the
+# Gitea port forward and runs the command through with-platform-state.
 #
 # Usage:
 #   # TEST dress rehearsal — dry-run first, ALWAYS:
@@ -70,7 +52,6 @@ done
 octogee_load_deployment_target "$SELECTOR"
 ENV="$TARGET_ENVIRONMENT"
 K8S_NAMESPACE="$TARGET_NAMESPACE"
-FIREBASE_PROJECT="$TARGET_FIREBASE_PROJECT"
 CLUSTER_PROJECT="$TARGET_CLUSTER_PROJECT"
 CLUSTER_NAME="$TARGET_CLUSTER_NAME"
 K8S_CONTEXT="$TARGET_KUBE_CONTEXT"
@@ -93,7 +74,7 @@ echo ""
 
 # ── PROD --apply safety gate ──────────────────────────────────────────────
 if [[ "$ENV" == "prod" && "$APPLY" == true && "$YES" != true ]]; then
-  warn "About to MUTATE production Gitea + Firestore for: ${SLUGS[*]}"
+  warn "About to MUTATE production Gitea + PostgreSQL for: ${SLUGS[*]}"
   warn "Run a dry-run first and confirm the plan. The reconcile is lossless,"
   warn "but this is the real cutover."
   read -r -p "  Type 'reconcile prod' to proceed: " CONFIRM
@@ -103,18 +84,13 @@ fi
 # ── 0. kubectl context ────────────────────────────────────────────────────
 info "Setting kubectl context: $K8S_CONTEXT"
 gcloud container clusters get-credentials "$CLUSTER_NAME" \
-  --region "$REGION" --project "$CLUSTER_PROJECT" 2>/dev/null || true
-kubectl config use-context "$K8S_CONTEXT" >/dev/null
+  --region "$REGION" --project "$CLUSTER_PROJECT" --dns-endpoint >/dev/null \
+  || { echo -e "  ${RED}❌ Could not refresh kubectl credentials for $CLUSTER_NAME in $CLUSTER_PROJECT${NC}" >&2; exit 1; }
+kubectl config use-context "$K8S_CONTEXT" >/dev/null \
+  || { echo -e "  ${RED}❌ Could not switch kubectl context to $K8S_CONTEXT${NC}" >&2; exit 1; }
 CURRENT_CTX=$(kubectl config current-context)
 [[ "$CURRENT_CTX" == "$K8S_CONTEXT" ]] || fail "kubectl context mismatch: '$CURRENT_CTX'"
 ok "kubectl context: $CURRENT_CTX  (ns: $K8S_NAMESPACE)"
-
-# ── 1. Firestore ADC for this env's Firebase project ──────────────────────
-info "Ensuring Firestore Application Default Credentials ($FIREBASE_PROJECT)..."
-gcloud auth application-default print-access-token >/dev/null 2>&1 \
-  || gcloud auth application-default login
-gcloud auth application-default set-quota-project "$FIREBASE_PROJECT" >/dev/null 2>&1 || true
-ok "ADC present (quota project: $FIREBASE_PROJECT)"
 
 # ── 2. Gitea ready ────────────────────────────────────────────────────────
 kubectl get deployment -n "$K8S_NAMESPACE" -l "app.kubernetes.io/name=gitea" >/dev/null 2>&1 \
@@ -166,8 +142,8 @@ for slug in "${SLUGS[@]}"; do
   echo ""
   echo -e "${CYAN}── reconcile: $slug ($ENV) ──────────────────────────────${NC}"
   # The tool prints the ordered plan, refuses --apply if problems[], applies
-  # in fixed order (Firestore LAST), then self-verifies (re-plan == empty).
-  node ops/with-platform-state.mjs --env="$ENV" -- npx tsx ops/reconcile-gitea-org.ts --env="$ENV" --slug="$slug" $TOOL_ARGS
+  # in fixed order (PostgreSQL last), then self-verifies (re-plan == empty).
+  node ops/with-platform-state.mjs --env="$ENV" -- go -C ../core/go run ./cmd/reconcile-gitea-org --env="$ENV" --slug="$slug" $TOOL_ARGS
 done
 
 echo ""

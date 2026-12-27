@@ -563,3 +563,50 @@ func TestRegistryRefusesRebindingSubagentToDifferentRoot(t *testing.T) {
 		t.Fatalf("expected child-1 to remain bound to u-collab, got %+v err=%v", claims, err)
 	}
 }
+
+func TestMintForTurnRunRejectsRunIDAsTurnID(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := coreturncap.NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := coreturncap.NewVerifier(map[string]ed25519.PublicKey{"": pub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry(RegistryConfig{GatewayID: "gw-strict", Signer: signer})
+	const agent = "octogee-alice-coach"
+	const ch = "ch123456789012345678901234"
+	if err := reg.RecordTurn(TurnRecord{
+		WorkspaceID: "alice",
+		AgentID:     agent,
+		ActorUID:    "u-owner",
+		IsOwner:     true,
+		ChannelID:   ch,
+		TurnID:      "turn-real",
+		RunID:       "run-only",
+		TaintClass:  coreturncap.TaintTrustedOwner,
+	}); err != nil {
+		t.Fatalf("RecordTurn: %v", err)
+	}
+
+	// Passing runId in place of turnId MUST fail with ErrTurnNotFound.
+	if _, _, err := reg.MintForTurnRun(agent, ch, "run-only", ""); err != ErrTurnNotFound {
+		t.Fatalf("MintForTurnRun with runId as turnId got %v, want ErrTurnNotFound", err)
+	}
+	if _, _, err := reg.MintForTurnRun(agent, ch, "", "run-only"); err != ErrTurnNotFound {
+		t.Fatalf("MintForTurnRun with empty turnId got %v, want ErrTurnNotFound", err)
+	}
+
+	// Exact turnId + runId succeeds and verifies.
+	tok, _, err := reg.MintForTurnRun(agent, ch, "turn-real", "run-only")
+	if err != nil {
+		t.Fatalf("MintForTurnRun exact failed: %v", err)
+	}
+	if claims, err := verifier.Verify(tok, "gw-strict"); err != nil || claims.TurnID != "turn-real" {
+		t.Fatalf("Verify got (%+v, %v)", claims, err)
+	}
+}

@@ -119,7 +119,9 @@ printf 'verify:%s\n' "$*" >>"$OCTOGEE_MONITORING_TEST_LOG"
   executable(
     join(bin, "gcloud"),
     `#!/usr/bin/env bash
-if [[ "$*" == *"compute addresses describe"* ]]; then
+if [[ "$*" == *"container clusters get-credentials"* ]]; then
+  printf 'gcloud:%s\n' "$*" >>"$OCTOGEE_MONITORING_TEST_LOG"
+elif [[ "$*" == *"compute addresses describe"* ]]; then
   printf 'static-ip:%s\n' "$*" >>"$OCTOGEE_MONITORING_TEST_LOG"
 fi
 exit 0
@@ -259,8 +261,10 @@ describe("monitoring setup", () => {
     const result = runHarness();
 
     expect(result.status).toBe(0);
-    expect(result.calls[0]).toBe("secrets:--target=test-west");
-    expect(result.calls[1]).toContain("helm:upgrade --install grafana");
+    expect(result.calls[0]).toContain("gcloud:container clusters get-credentials");
+    expect(result.calls[0]).toContain("--dns-endpoint");
+    expect(result.calls[1]).toBe("secrets:--target=test-west");
+    expect(result.calls[2]).toContain("helm:upgrade --install grafana");
     expect(result.calls.every((call) => !call.startsWith("computeclass:"))).toBe(true);
     expect(result.calls.at(-1)).toBe("verify:--target=test-west");
   });
@@ -349,7 +353,11 @@ describe("monitoring setup", () => {
 
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain(`No monitoring chart at ${missing} (set OCTOGEE_MONITORING_CHART`);
-    expect(readFileSync(harness.log, { encoding: "utf8", flag: "a+" })).toBe("");
+    const postCredCalls = readFileSync(harness.log, { encoding: "utf8", flag: "a+" })
+      .trim()
+      .split("\n")
+      .filter((line) => line.length > 0 && !line.startsWith("gcloud:"));
+    expect(postCredCalls).toEqual([]);
   });
 
   it("passes no compute class to the monitoring Helm release", () => {
@@ -364,20 +372,25 @@ describe("monitoring setup", () => {
     const result = runHarness(["--uninstall"]);
 
     expect(result.status).toBe(0);
-    expect(result.calls).toEqual([
+    expect(result.calls[0]).toContain("gcloud:container clusters get-credentials");
+    expect(result.calls[0]).toContain("--dns-endpoint");
+    expect(result.calls[1]).toBe(
       "helm:uninstall grafana --namespace monitoring --kube-context gke_us-west1_octogee --ignore-not-found",
-    ]);
+    );
+    expect(result.calls).toHaveLength(2);
   });
 
   it("runs the IAP path through secrets, static IP, then Helm", () => {
     const result = runHarness([], "iap");
 
     expect(result.status).toBe(0);
-    expect(result.calls[0]).toBe("secrets:--target=test-west --iap");
-    expect(result.calls[1]).toContain("static-ip:compute addresses describe grafana-ip");
-    expect(result.calls.findIndex((call) => call.startsWith("helm:"))).toBeGreaterThan(1);
+    expect(result.calls[0]).toContain("gcloud:container clusters get-credentials");
+    expect(result.calls[0]).toContain("--dns-endpoint");
+    expect(result.calls[1]).toBe("secrets:--target=test-west --iap");
+    expect(result.calls[2]).toContain("static-ip:compute addresses describe grafana-ip");
+    expect(result.calls.findIndex((call) => call.startsWith("helm:"))).toBeGreaterThan(2);
     expect(result.calls.every((call) => !call.startsWith("computeclass:"))).toBe(true);
     const helmCall = result.calls.find((call) => call.startsWith("helm:upgrade")) ?? "";
-    expect(helmCall).toContain("--set iap.enabled=true --set iap.domain=grafana.example.test");
+    expect(helmCall).toContain("--set iap.enabled=true --set iap.domain=grafana.example.test --set iap.ingress.sslPolicy=octogee-edge-tls");
   });
 });

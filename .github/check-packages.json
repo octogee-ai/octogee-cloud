@@ -3,6 +3,7 @@
     {
       "name": "scripts",
       "installs": "scripts",
+      "go": true,
       "gateway-npm": true,
       "helm": true,
       "run": "cd scripts\npnpm run typecheck\npnpm test\npnpm run gate\n"
@@ -56,9 +57,10 @@
     {
       "name": "provisioning-service",
       "installs": "provisioning-service",
+      "goOnly": true,
       "go": true,
       "postgres": true,
-      "run": "cd provisioning-service\npnpm run typecheck\nnode ../scripts/ci/provisioning-service-postgres.mjs\n"
+      "run": "cd provisioning-service\nnpm run typecheck\nnode ../scripts/ci/provisioning-service-postgres.mjs\n"
     },
     {
       "name": "gateway-edge",

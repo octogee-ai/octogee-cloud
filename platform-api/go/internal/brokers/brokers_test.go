@@ -596,6 +596,36 @@ func TestSharedGatewayBrokersRequireServingAssignment(t *testing.T) {
 
 	checkAll("serving", http.StatusOK)
 	checkAll("quiescing", http.StatusForbidden)
+	t.Run("only the journaled standby may reload the assigned agent", func(t *testing.T) {
+		const pod = "11111111-2222-4333-8444-555555555555"
+		owner := "surge-shared-a-" + pod
+		a := store.assignments["shared-a:u1"]
+		a.UpdatedByOperationID = &owner
+		a.UpdatedAt = 5000
+		u := store.users["u1"]
+		u.Fences.Migration = map[string]any{"operationId": owner, "state": "moving", "startedAt": 5000}
+		check := func(uid, path string, status int) {
+			t.Helper()
+			bound := middleware.BoundTenant{Kind: "gateway", GatewayID: "shared-a", PodUID: uid, PodName: "octogee-gateway-shared-a-standby"}
+			rec := httptest.NewRecorder()
+			body := strings.NewReader(`{"agentId":"octogee-alice-coach","provider":"anthropic","purpose":"chat"}`)
+			byokH.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, body).WithContext(middleware.WithBoundTenant(t.Context(), bound)))
+			if rec.Code != status {
+				t.Fatalf("%s got %d want %d", path, rec.Code, status)
+			}
+		}
+		const path = "/agent-model-token"
+		check(pod, path, 403)
+		a.SharedSurgeForwardRecovery = map[string]any{"operationId": owner, "receivingPodUid": pod, "targetPodUid": pod}
+		check("33333333-2222-4333-8444-555555555555", path, 403)
+		check(pod, "/agent-usage-status", 403)
+		check(pod, path, 200)
+		a.SharedSurgeForwardRecovery["receivingPodUid"] = "other"
+		check(pod, path, 403)
+		a.SharedSurgeForwardRecovery["receivingPodUid"] = pod
+		u.Fences.Migration = nil
+		check(pod, path, 403)
+	})
 	checkAll("migrating", http.StatusForbidden)
 
 	// Missing assignment (nil) MUST fail closed (403) even when user.Gateway mirror still points to shared-a!

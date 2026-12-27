@@ -252,8 +252,10 @@ ok "All required tools present"
 
 # ── kubectl context ────────────────────────────────────────────────────────
 step "Setting kubectl context"
-gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" 2>/dev/null || true
-kubectl config use-context "$K8S_CONTEXT" >/dev/null
+gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" --dns-endpoint >/dev/null \
+  || { echo -e "  ${RED}❌ Could not refresh kubectl credentials for $CLUSTER_NAME in $CLUSTER_PROJECT${NC}" >&2; exit 1; }
+kubectl config use-context "$K8S_CONTEXT" >/dev/null \
+  || { echo -e "  ${RED}❌ Could not switch kubectl context to $K8S_CONTEXT${NC}" >&2; exit 1; }
 [[ "$(kubectl config current-context)" == "$K8S_CONTEXT" ]] || fail "Wrong kubectl context"
 ok "kubectl context: $K8S_CONTEXT"
 

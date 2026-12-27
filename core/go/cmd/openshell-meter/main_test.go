@@ -128,6 +128,27 @@ func TestObserverNeverAcceptsBatchInput(t *testing.T) {
 		t.Fatal("expected missing CA", err)
 	}
 	valid := c.Observer.Socket
+	// The sidecar may only talk to the co-located controller. A missing
+	// or non-pod address must not fall back to the cluster DNS route.
+	c.Observer.Sidecar = true
+	c.Observer.Readiness = true
+	t.Setenv("POD_IP", "10.117.1.5")
+	t.Setenv("POD_NODE", "assigned")
+	for _, expected := range []string{"", "other", "assigned"} {
+		t.Setenv("EXPECTED_NODE", expected)
+		err := runObserver()
+		if expected == "assigned" && !errors.Is(err, errReadCA) || expected != "assigned" && err != invalid {
+			t.Fatalf("sidecar node %q: %v", expected, err)
+		}
+	}
+	for _, ip := range []string{"", "localhost", "127.0.0.1", "8.8.8.8", "10.0.0.1:9443", "::1"} {
+		t.Setenv("POD_IP", ip)
+		if err := runObserver(); err != invalid {
+			t.Fatalf("accepted invalid pod address %q: %v", ip, err)
+		}
+	}
+	c.Observer.Sidecar = false
+	c.Observer.Readiness = false
 	for _, path := range []string{valid + "x", "/run/o\x00.sock", "/", "/run/", "/run/../s"} {
 		c.Observer.Socket = path
 		if err := runObserver(); err != invalid {

@@ -523,7 +523,11 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	})
 	deployments := &deploymentReconciler{fleet: fleet, routinesDir: "/app/fleet-controller", emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, sharedSecrets: sharedSecrets, cache: informerCache, store: store, env: env, namespace: namespace, gatewayNamespace: gatewayNamespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
 	if project := env["GATEWAY_COMPUTE_PROJECT_ID"]; project != "" {
-		deployments.vm = compute.NewGCEVmClient(compute.NewComputeHTTPClient(project, &compute.MetadataTokenProvider{}, nil))
+		client := compute.NewGCEVmClient(compute.NewComputeHTTPClient(project, &compute.MetadataTokenProvider{}, nil))
+		client.Claim = func(ctx context.Context, project, zone, name string, send func(context.Context) error) error {
+			return store.WithVMClaim(ctx, project, zone, name, func(ctx context.Context, _ *platformstate.Store) error { return send(ctx) })
+		}
+		deployments.vm = client
 	}
 	if provisioning != nil {
 		deployments.initializeSharedConfig = provisioning.InitializeSharedSystemConfig

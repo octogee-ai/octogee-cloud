@@ -158,7 +158,7 @@ func (s *anchorSession) excluded(op *platformstate.OperationRecord) bool {
 	fence := u.Fences.RestoreFence
 	scope := recoveryObject{"targetPodName": b.PodName, "targetPodUid": b.PodUID}
 	exclusion := asObject(intent["sharedSourceExclusion"])
-	if str(op.Origin) != "automatic" || input["source"] != "continuous-placement-policy" || !sameRecoveryValue(scope, input["plannedSharedRestore"]) || !sameRecoveryValue(scope, intent["plannedSharedRestore"]) || !sameRecoveryValue(scope, fence["plannedSharedRestore"]) || !sameRecoveryValue(exclusion, fence["sharedSourceExclusion"]) || stringField(exclusion, "podUid") == "" || exclusion["podUid"] != input["sourcePodUid"] || exclusion["podUid"] == b.PodUID {
+	if !sharedRebuildAuthority(op, "holding") || !sameRecoveryValue(scope, input["plannedSharedRestore"]) || !sameRecoveryValue(scope, intent["plannedSharedRestore"]) || !sameRecoveryValue(scope, fence["plannedSharedRestore"]) || !sameRecoveryValue(exclusion, fence["sharedSourceExclusion"]) || stringField(exclusion, "podUid") == "" || exclusion["podUid"] != input["sourcePodUid"] || exclusion["podUid"] == b.PodUID {
 		return false
 	}
 	ids := []string{"octogee-" + s.slug + "-coach"}

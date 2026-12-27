@@ -432,27 +432,7 @@ importers:
         specifier: 0.0.14
         version: 0.0.14
 
-  provisioning-service:
-    dependencies:
-      '@octogee/shared':
-        specifier: workspace:*
-        version: link:../shared
-      pg:
-        specifier: ^8.23.1
-        version: 8.23.1
-    devDependencies:
-      '@types/node':
-        specifier: ^26.6.12
-        version: 26.6.12
-      '@types/pg':
-        specifier: ^8.23.1
-        version: 8.23.1
-      typescript:
-        specifier: ^7.0.2
-        version: 7.0.2
-      vitest:
-        specifier: ^5.1.2
-        version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.6.12)(@vitest/coverage-v8@5.1.2)(vite@8.4.1(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))
+  provisioning-service: {}
 
   scripts:
     dependencies:
@@ -474,9 +454,6 @@ importers:
       tsx:
         specifier: ^4.23.16
         version: 4.23.16
-      ws:
-        specifier: ^8.23.2
-        version: 8.23.2
       yaml:
         specifier: ^2.9.1
         version: 2.9.1
@@ -490,9 +467,6 @@ importers:
       '@types/supertest':
         specifier: ^7.2.1
         version: 7.2.1
-      '@types/ws':
-        specifier: ^8.18.1
-        version: 8.18.2
       esbuild:
         specifier: ^0.28.1
         version: 0.28.2

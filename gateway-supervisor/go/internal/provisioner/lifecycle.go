@@ -998,6 +998,8 @@ type LifecycleService struct {
 	wakeCoach      wakeCoachProbes
 	SyncProfiles   profileSyncFunc
 	mountAnchorOps runtimerestore.AnchorOps
+	birthInit      func(context.Context, string, string) error
+	readBirthAttr  func(int, string, []byte) (int, error)
 	mountProfiles  prebootconfig.BrokerProfileSweepOptions
 	GatewayID      string
 	GatewayClass   string
@@ -1658,6 +1660,10 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 			return err
 		}
 	}
+	snap, err = l.projectMountSnapshot(ctx, snap, true)
+	if err != nil {
+		return err
+	}
 	pending, err := captureProjectBaselines(ctx, l.RPC, snap)
 	if err != nil {
 		return err
@@ -1918,6 +1924,13 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		BuildPatch: func(current any) (any, error) {
 			if heldCurrent != nil {
 				if err := heldCurrent(); err != nil {
+					return nil, err
+				}
+			}
+			// The per-user mount guard spans activation. Revalidate after
+			// config reads and on every retry before supplying credentials.
+			if l.Isolated && heldCurrent == nil {
+				if _, err := l.projectMountSnapshot(ctx, snap, false); err != nil {
 					return nil, err
 				}
 			}

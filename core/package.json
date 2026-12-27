@@ -486,10 +486,6 @@
       "types": "./dist/auth-profile-store.d.ts",
       "default": "./dist/auth-profile-store.js"
     },
-    "./agent-store-credentials": {
-      "types": "./dist/agent-store-credentials.d.ts",
-      "default": "./dist/agent-store-credentials.js"
-    },
     "./agent-store-cells": {
       "types": "./dist/agent-store-cells.d.ts",
       "default": "./dist/agent-store-cells.js"
@@ -876,9 +872,6 @@
       ],
       "auth-profile-store": [
         "dist/auth-profile-store.d.ts"
-      ],
-      "agent-store-credentials": [
-        "dist/agent-store-credentials.d.ts"
       ],
       "agent-store-cells": [
         "dist/agent-store-cells.d.ts"

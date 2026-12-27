@@ -987,4 +987,95 @@ describe("plugin contract", () => {
 
     expect((declared as string[]).slice().sort()).toEqual(registeredNames);
   });
+
+  it("passes canonical ctx.turnId alongside ctx.runId and fails closed without substituting runId when TURN_CAPABILITY_ENFORCE=true", async () => {
+    const root = mkdtempSync(join(tmpdir(), "chat-turn-enforce-"));
+    const tokenPath = join(root, "token");
+    writeFileSync(tokenPath, "gateway-test-token");
+    const prevGwToken = process.env.OPENCLAW_GATEWAY_TOKEN;
+    const prevEnforce = process.env.TURN_CAPABILITY_ENFORCE;
+    process.env.OPENCLAW_GATEWAY_TOKEN = "gw-loopback-secret";
+    process.env.TURN_CAPABILITY_ENFORCE = "true";
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/internal/turn-capability/token")) {
+        return new Response(JSON.stringify({ token: "v1.edge-minted.sig", expiresAt: 1_900_000_000 }), { status: 200 });
+      }
+      if (url.endsWith("/set-coach-identity")) {
+        return new Response(JSON.stringify({ updated: ["name"] }), { status: 200 });
+      }
+      if (url.endsWith("/chat-search")) {
+        return new Response(JSON.stringify({ results: [], total_returned: 0 }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ messages: [], has_more: false }), { status: 200 });
+    });
+
+    try {
+      const { default: plugin } = await import("../index.js");
+      const { api, registered } = buildFakeApi();
+      api.pluginConfig = { ...config, brokerUrl: "http://broker", edgeUrl: "http://127.0.0.1:3001", tokenPath, customersRoot: root };
+      plugin.register(api);
+
+      // Missing ctx.turnId with ctx.runId present MUST fail closed (no runId substitution, no network calls).
+      for (const ctx of [
+        {
+          agentId: "octogee-alice-coach",
+          agentAccountId: "alice-coach",
+          requesterSenderId: "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+          runId: "run-must-not-masquerade-as-turn",
+          senderIsOwner: true,
+        },
+        {
+          agentId: "octogee-alice-coach",
+          agentAccountId: "alice-coach",
+          runId: "local-run-without-turn-id",
+          senderIsOwner: true,
+        },
+      ]) {
+        fetchSpy.mockClear();
+        const searchOut = await registered.find((r) => r.name === "octogee_chat_search")!.factory(ctx).execute("c1", { query: "notes" });
+        const histOut = await registered.find((r) => r.name === "octogee_chat_history")!.factory(ctx).execute("c2", { channel: "alice-coach" });
+        const identOut = await registered.find((r) => r.name === "octogee_chat_set_identity")!.factory(ctx).execute("c3", { name: "Scout" });
+        expect(searchOut.result.code).toBe("auth-unavailable");
+        expect(histOut.result.code).toBe("auth-unavailable");
+        expect(identOut.result.code).toBe("auth-unavailable");
+        expect(fetchSpy).not.toHaveBeenCalled();
+      }
+
+      // Canonical ctx.turnId + distinct ctx.runId forwards both distinctly to /internal/turn-capability/token.
+      fetchSpy.mockClear();
+      const validCtx = {
+        agentId: "octogee-alice-coach",
+        agentAccountId: "alice-coach",
+        requesterSenderId: "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        turnId: "root-post-turn-1",
+        runId: "per-run-uuid-2",
+        senderIsOwner: true,
+      };
+      await registered.find((r) => r.name === "octogee_chat_search")!.factory(validCtx).execute("c4", { query: "notes" });
+      await registered.find((r) => r.name === "octogee_chat_history")!.factory(validCtx).execute("c5", {});
+      await registered.find((r) => r.name === "octogee_chat_set_identity")!.factory(validCtx).execute("c6", { name: "Scout" });
+
+      const tokenCalls = fetchSpy.mock.calls.filter(([u]) => String(u).endsWith("/internal/turn-capability/token"));
+      expect(tokenCalls).toHaveLength(3);
+      for (const [, init] of tokenCalls) {
+        expect(JSON.parse(String(init?.body))).toEqual({
+          agentId: "octogee-alice-coach",
+          channelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+          turnId: "root-post-turn-1",
+          runId: "per-run-uuid-2",
+        });
+      }
+    } finally {
+      if (prevGwToken === undefined) delete process.env.OPENCLAW_GATEWAY_TOKEN;
+      else process.env.OPENCLAW_GATEWAY_TOKEN = prevGwToken;
+      if (prevEnforce === undefined) delete process.env.TURN_CAPABILITY_ENFORCE;
+      else process.env.TURN_CAPABILITY_ENFORCE = prevEnforce;
+      fetchSpy.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

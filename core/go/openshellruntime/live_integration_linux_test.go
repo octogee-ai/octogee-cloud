@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	service "github.com/octogee-ai/octogee-cloud/core/go/openshellservice"
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 	worker "github.com/octogee-ai/octogee-cloud/core/go/openshellworker"
+	"golang.org/x/sys/unix"
 )
 
 // One process owns the runtime and one owns the meter and test collector.
@@ -53,7 +55,11 @@ func TestLiveRuntimeCollection(t *testing.T) {
 	second := req
 	second.PlacementID, second.WorkspaceID = other.PlacementID, other.WorkspaceID
 	second.SessionID, second.WorkloadID = "second-session", "second-work"
-	leases := inventory{p.PlacementID: p, other.PlacementID: other}
+	audit := p
+	audit.BuilderID, audit.PlacementID, audit.WorkspaceID = "operator", "audit", "audit-space"
+	check := live.Request{TenantID: audit.TenantID, BuilderID: audit.BuilderID, Epoch: audit.Epoch,
+		PlacementID: audit.PlacementID, WorkspaceID: audit.WorkspaceID, WorkloadID: "inventory", SessionID: "audit-session"}
+	leases := inventory{p.PlacementID: p, other.PlacementID: other, audit.PlacementID: audit}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	switch os.Geteuid() {
@@ -113,8 +119,35 @@ func TestLiveRuntimeCollection(t *testing.T) {
 			t.Fatal(err)
 		}
 		retained(t, cfg, 8)
+		// Restart on the same boot and use the actual fixed operation. Only
+		// the collector has database access in this two-UID fixture.
+		err = live.Run(ctx, cfg, leases, func(ctx context.Context, runtime *live.Runtime) error {
+			receipt, err := runtime.AuditPlacement(ctx, check)
+			if err != nil {
+				return err
+			}
+			body, err := json.Marshal(receipt)
+			if err != nil {
+				return err
+			}
+			path := "/tmp/observe/audit.json"
+			if err := os.WriteFile(path, body, 0600); err != nil {
+				return err
+			}
+			if err := os.Chmod(path, 0640); err != nil {
+				return err
+			}
+			if err := os.Mkdir("/tmp/completed", 0700); err != nil {
+				return err
+			}
+			return waitMarker(ctx, "reconciled")
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		retained(t, cfg, 12)
 	case 65532:
-		runCollector(t, ctx, cfg, leases, req, second)
+		runCollector(t, ctx, cfg, leases, req, second, check)
 	default:
 		t.Fatal("wrong fixture identity")
 	}
@@ -142,6 +175,13 @@ func (i inventory) Admit(ctx context.Context, id string, epoch uint64) (pool.Pla
 func (i inventory) CheckWorkspace(ctx context.Context, p pool.Placement) error {
 	if p != i[p.PlacementID] {
 		return pool.ErrStale
+	}
+	if p.PlacementID == "audit" {
+		// Simulate a provider round trip across the meter's resolution.
+		select {
+		case <-ctx.Done():
+		case <-time.After(12 * time.Millisecond):
+		}
 	}
 	return ctx.Err()
 }
@@ -187,7 +227,7 @@ func (c *collector) Collect(ctx context.Context, workerID string, batch []usage.
 	return nil
 }
 
-func runCollector(t *testing.T, ctx context.Context, cfg live.Config, leases inventory, first, second live.Request) {
+func runCollector(t *testing.T, ctx context.Context, cfg live.Config, leases inventory, first, second, check live.Request) {
 	t.Helper()
 	p := leases[first.PlacementID]
 	pass, err := io.ReadAll(io.LimitReader(os.Stdin, 128))
@@ -320,7 +360,105 @@ func runCollector(t *testing.T, ctx context.Context, cfg live.Config, leases inv
 		t.Fatal("report does not match confirmed durations", r)
 	}
 	t.Logf("after verified retry and cancellation: builder=%dms session=%dms running=%dms", r.BuilderMS, r.SessionMS, r.RunningMS)
+	// Take a fresh measurement on the collector side. This is an isolated
+	// fixture for the independent clock input, not a hosted authority.
+	var elapsed unix.Timespec
+	before := time.Now().UnixMilli()
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &elapsed); err != nil {
+		t.Fatal(err)
+	}
+	after := time.Now().UnixMilli()
+	sample := service.ClockSample{WorkerID: p.WorkerID, BootID: cfg.Lifecycle.BootID, MonotonicMS: elapsed.Nano() / 1e6, UTCMS: after, UncertaintyMS: after - before + 1}
+	raw, err := json.Marshal(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := service.ClockProof{Sample: sample, Signature: ed25519.Sign(key, append([]byte("openshell-test-clock-v1\n"), raw...))}
+	archive := service.UsageArchive{DB: db, Authority: pub}
+	if err := archive.Install(ctx); err != nil {
+		t.Fatal(err)
+	}
+	closed := r.Query
+	closed.ToMS = max(after, observed[len(observed)-1].UnixMS)
+	witnessed, err := archive.WitnessReport(ctx, closed, []service.ClockProof{proof})
+	if err != nil || witnessed.Report.BuilderMS != r.BuilderMS || witnessed.Report.SessionMS != r.SessionMS || witnessed.Report.RunningMS != r.RunningMS {
+		t.Fatal("witnessed report differs from the live collector", witnessed, err)
+	}
 	release("reported")
+	if err := waitMarker(ctx, "completed"); err != nil {
+		t.Fatal(err)
+	}
+	var activity [4]usage.Event
+	for i, kind := range []string{usage.WorkloadStart, usage.SessionStart, usage.SessionStop, usage.WorkloadStop} {
+		event := next()
+		if event.Sequence != int64(i+9) || event.Kind != kind || event.BuilderID != check.BuilderID ||
+			event.PlacementID != check.PlacementID || event.WorkloadID != check.WorkloadID {
+			t.Fatal("unexpected audit confirmation after restart", event)
+		}
+		activity[i] = event
+	}
+	if n, err := meter.Flush(ctx, sender); err != nil || n != 0 {
+		t.Fatalf("audit delivery incomplete: %d, %v", n, err)
+	}
+	if report(p.BuilderID).BuilderMS != r.BuilderMS {
+		t.Fatal("operator audit changed another Builder's time")
+	}
+	query := report(check.BuilderID).Query
+	query.ToMS = time.Now().UnixMilli()
+	verifyAuditPreview(t, ctx, archive, query, proof, check, activity)
+	release("reconciled")
+}
+
+// The fixture replaces the controller's SQL handoff but computes the claim
+// from the original assignment, independently of the returned receipt.
+func verifyAuditPreview(t *testing.T, ctx context.Context, archive service.UsageArchive, q usage.Query, proof service.ClockProof, check live.Request, events [4]usage.Event) {
+	t.Helper()
+	body, err := os.ReadFile("/tmp/observe/audit.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result usage.AuditReceipt
+	if err := json.Unmarshal(body, &result); err != nil || !result.Valid() || result.ToMS <= result.FromMS {
+		t.Fatal("no measured provider operation", result, err)
+	}
+	claim := usage.TrustedRuntime{WorkerID: events[0].WorkerID, BootID: events[0].BootID, Assignment: &usage.TrustedAssignment{
+		TenantID: check.TenantID, BuilderID: check.BuilderID, PlacementID: check.PlacementID, WorkspaceID: check.WorkspaceID,
+		Epoch: check.Epoch, WorkloadID: check.WorkloadID, SessionID: check.SessionID,
+	}}
+	binding, err := claim.Binding()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := sha256.Sum256([]byte(check.SessionID))
+	if _, err := archive.DB.Exec(ctx, `CREATE TABLE IF NOT EXISTS openshell_test.runtime_claims(
+		id bytea PRIMARY KEY, binding bytea NOT NULL, completed boolean NOT NULL DEFAULT false, result jsonb)`); err != nil {
+		t.Fatal(err)
+	}
+	// Keep every other input valid to isolate the completion gate.
+	if _, err := archive.DB.Exec(ctx, `INSERT INTO openshell_test.runtime_claims(id,binding,result) VALUES($1,$2,$3)`, id[:], binding[:], result); err != nil {
+		t.Fatal(err)
+	}
+	policy := service.AuditPolicy{Environment: "test", TenantID: q.TenantID, BuilderID: q.BuilderID,
+		PayerRef: "candidate", Revision: 1, FromMS: q.FromMS, ToMS: q.ToMS, KeepDays: 90}
+	proofs := []service.ClockProof{proof}
+	if _, err := archive.PreviewAudit(ctx, q, proofs, policy); !errors.Is(err, pool.ErrConflict) {
+		t.Fatal("expected a conflict for a populated but unfinished claim", err)
+	}
+	if _, err := archive.DB.Exec(ctx, `UPDATE openshell_test.runtime_claims SET completed=true WHERE id=$1`, id[:]); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := archive.PreviewAudit(ctx, q, proofs, policy)
+	active := events[2].MonotonicMS - events[1].MonotonicMS
+	if err != nil || preview.Billable || !preview.Provisional || preview.PayerRef != policy.PayerRef ||
+		preview.AuditMS != result.ToMS-result.FromMS || preview.Report.BuilderMS != active ||
+		preview.BuilderSeconds != fmt.Sprintf("%d.%03d", active/1000, active%1000) {
+		t.Fatal("controller result and witnessed usage disagree", preview, err)
+	}
+	t.Logf("after restart: controller check=%dms occupied session=%ss billable=%t", preview.AuditMS, preview.BuilderSeconds, preview.Billable)
 }
 
 // Keep the real sender's fixed address, peer verification and leaf pins.

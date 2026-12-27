@@ -20,7 +20,7 @@ iap:
   oauthSecretName: grafana-iap-oauth
   ingress:
     enabled: true
-    sslPolicy: null
+    sslPolicy: octogee-edge-tls
 
 grafana:
   image:

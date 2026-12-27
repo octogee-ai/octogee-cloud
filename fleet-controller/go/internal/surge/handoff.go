@@ -80,6 +80,7 @@ func AssertSurgeAssignmentCoverage(assignments []SurgeAssignment) error {
 }
 
 type SurgeUserTransferReq struct {
+	ResumeFinal bool
 	GatewayID   string
 	Slug        string
 	SourcePod   SurgePod
@@ -129,6 +130,17 @@ func SelectSurgeSourceAndTarget(snapshot SurgePodSnapshot, desiredImage string) 
 	return source, target, nil
 }
 
+func (h *SurgePodHealth) BoundStandby() bool {
+	return h.boundToPod && !h.HandoffReleased && h.Status == "ready"
+}
+
+// StandbyImport binds an import receipt to a mounted, pinned user on
+// the unreleased pod. The caller must also validate assignment custody.
+func (h *SurgePodHealth) StandbyImport(slug, owner string) bool {
+	return h.BoundStandby() && owner != "" &&
+		h.FinishedImports[slug] == owner && slices.Contains(h.MountedCustomers, slug) && slices.Contains(h.MigratingIn, slug)
+}
+
 func OrchestrateSurgeHandoff(ctx context.Context, deps SurgeHandoffDeps, gatewayID, desiredImage string) (*SurgeHandoffOutcome, error) {
 	if deps.ListPods == nil || deps.ReadPodHealth == nil || deps.ReadAssignments == nil || deps.CompleteHandoff == nil {
 		return nil, errors.New("surge handoff missing required dependencies")
@@ -172,10 +184,21 @@ func OrchestrateSurgeHandoff(ctx context.Context, deps SurgeHandoffDeps, gateway
 	}
 	var transferred []string
 	for _, a := range assignments {
-		if err := stageScheduler(ctx, deps, gatewayID, a, *source, *target); err != nil {
+		// Staging precedes the forward marker and final import. Replaying
+		// either step against a completed account can overwrite live state.
+		resumeFinal := slices.Contains(targetHealth.MigratingIn, a.Slug)
+		if resumeFinal {
+			marker := a.SharedSurgeForwardRecovery
+			if !targetHealth.BoundStandby() || marker["operationId"] != migID || marker["targetPodUid"] != target.UID || marker["receivingPodUid"] != target.UID {
+				return nil, errors.New("unowned standby import")
+			}
+			if targetHealth.StandbyImport(a.Slug, migID) {
+				continue
+			}
+		} else if err := stageScheduler(ctx, deps, gatewayID, a, *source, *target); err != nil {
 			return nil, err
 		}
-		if err := deps.TransferUser(ctx, SurgeUserTransferReq{GatewayID: gatewayID, Slug: a.Slug, SourcePod: *source, TargetPod: *target, MigrationID: migID}); err != nil {
+		if err := deps.TransferUser(ctx, SurgeUserTransferReq{GatewayID: gatewayID, Slug: a.Slug, SourcePod: *source, TargetPod: *target, MigrationID: migID, ResumeFinal: resumeFinal}); err != nil {
 			return nil, err
 		}
 		transferred = append(transferred, a.Slug)

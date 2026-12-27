@@ -1,5 +1,10 @@
 polkit.addRule(function (action, subject) {
   if (subject.user === "octo") {
-    return polkit.Result.YES;
+    try {
+      polkit.spawn(["/usr/local/bin/octo-pam-stepup", "--polkit-check"]);
+      return polkit.Result.YES;
+    } catch (e) {
+      return polkit.Result.NOT_HANDLED;
+    }
   }
 });

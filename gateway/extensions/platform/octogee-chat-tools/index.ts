@@ -501,6 +501,10 @@ export default definePluginEntry({
         }),
         async execute(_toolCallId: string, rawParams: Record<string, unknown>): Promise<unknown> {
           try {
+            const turnId = requireTurnIdWhenEnforced(
+              ctx,
+              (msg) => new ChatToolError("auth-unavailable", msg),
+            );
             const requestContext = requestContextFromCtx(ctx);
             const payload = await chatClient.search({
               agentId: ctx.agentId,
@@ -512,7 +516,7 @@ export default definePluginEntry({
               ...(requestContext !== undefined ? { requestContext } : {}),
               ...(typeof ctx.senderIsOwner === "boolean" ? { senderIsOwner: ctx.senderIsOwner } : {}),
               turnToken: turnTokenFromCtx(ctx),
-              turnId: turnIdFromCtx(ctx),
+              turnId,
               runId: optionalTrimmedString(ctx.runId),
             });
             return jsonResult(payload);
@@ -554,6 +558,10 @@ export default definePluginEntry({
         }),
         async execute(_toolCallId: string, rawParams: Record<string, unknown>): Promise<unknown> {
           try {
+            const turnId = requireTurnIdWhenEnforced(
+              ctx,
+              (msg) => new ChatToolError("auth-unavailable", msg),
+            );
             const requestContext = requestContextFromCtx(ctx);
             const payload = await chatClient.history({
               agentId: ctx.agentId,
@@ -567,7 +575,7 @@ export default definePluginEntry({
               ...(requestContext !== undefined ? { requestContext } : {}),
               ...(typeof ctx.senderIsOwner === "boolean" ? { senderIsOwner: ctx.senderIsOwner } : {}),
               turnToken: turnTokenFromCtx(ctx),
-              turnId: turnIdFromCtx(ctx),
+              turnId,
               runId: optionalTrimmedString(ctx.runId),
             });
             return jsonResult(payload);
@@ -661,6 +669,10 @@ async function executeIdentityTool(
     );
   }
 
+  const turnId = requireTurnIdWhenEnforced(
+    ctx,
+    (msg) => new IdentityToolError("auth-unavailable", msg),
+  );
   const requestContext = requestContextFromCtx(ctx);
   const result = await identityClient.setDefaultAgentIdentity({
     workspaceSlug: slug,
@@ -673,7 +685,7 @@ async function executeIdentityTool(
     ...(typeof ctx.senderIsOwner === "boolean" ? { senderIsOwner: ctx.senderIsOwner } : {}),
     turnToken: turnTokenFromCtx(ctx),
     channelId: currentChannelIdFromCtx(ctx),
-    turnId: turnIdFromCtx(ctx),
+    turnId,
     runId: optionalTrimmedString(ctx.runId),
   });
   return jsonResult({
@@ -734,8 +746,26 @@ function turnTokenFromCtx(ctx: ToolCtx): string | undefined {
   return optionalTrimmedString(ctx.turnToken);
 }
 
+function turnCapabilityEnforced(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = env.TURN_CAPABILITY_ENFORCE?.trim().toLowerCase();
+  return v === "true" || v === "1";
+}
+
 function turnIdFromCtx(ctx: ToolCtx): string | undefined {
-  return optionalTrimmedString(ctx.turnId) ?? optionalTrimmedString(ctx.runId);
+  const canonical = optionalTrimmedString(ctx.turnId);
+  if (canonical) return canonical;
+  return turnCapabilityEnforced() ? undefined : optionalTrimmedString(ctx.runId);
+}
+
+function requireTurnIdWhenEnforced(
+  ctx: ToolCtx,
+  makeError: (message: string) => Error,
+): string | undefined {
+  const turnId = turnIdFromCtx(ctx);
+  if (!turnId && turnCapabilityEnforced() && !turnTokenFromCtx(ctx)) {
+    throw makeError("ctx.turnId is required when TURN_CAPABILITY_ENFORCE is enabled");
+  }
+  return turnId;
 }
 
 /**

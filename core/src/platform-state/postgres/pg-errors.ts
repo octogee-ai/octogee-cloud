@@ -30,6 +30,7 @@ export const TABLE_AGGREGATES: Readonly<Record<string, PlatformAggregate>> = {
   gateway_releases: "gateway-release",
   gateway_assignments: "gateway-assignment",
   gateway_vm_runtime: "gateway-vm-runtime",
+  gateway_turn_capability_keys: "gateway",
   fleet_registry: "fleet-registry",
   shared_pool_scaler_state: "shared-pool-scaler",
   platform_release_record: "platform-release",

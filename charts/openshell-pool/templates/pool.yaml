@@ -1,7 +1,13 @@
 {{- if .Values.enabled }}
 {{- $config := include "openshell-pool.config" . }}
 {{- $network := printf "openshell-pool-%s" (sha256sum (toJson (list .Values.databasePrivateIP .Values.workers)) | trunc 20) }}
-{{- $configName := printf "openshell-pool-%s" (sha256sum $config | trunc 20) }}
+{{- $meter := "" }}
+{{- with .Values.trustedRuntime }}
+{{- $meter = dict "workerId" .workerId "bootId" .bootId "journalDir" "/state/journal"
+  "caFile" "/etc/identity/ca.crt" "certFile" "/etc/identity/tls.crt" "keyFile" "/etc/identity/tls.key"
+  "serverSHA256" .serverSHA256 "observer" (dict "uid" 59244 "socket" "/run/observer/events.sock" "readiness" true "sidecar" true) | mustToJson }}
+{{- end }}
+{{- $configName := printf "openshell-pool-%s" (sha256sum (print $config $meter) | trunc 20) }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -21,6 +27,9 @@ metadata:
 data:
   pool.json: |-
     {{ $config }}
+  {{- if $meter }}
+  meter.json: {{ $meter | quote }}
+  {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -106,11 +115,21 @@ spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 40
+      {{- with .Values.trustedRuntime }}
+      {{- $group := printf "%s-%s" $.Values.projectId .workerId }}
+      nodeSelector:
+        openshell-audit: {{ $group | quote }}
+      tolerations:
+        - { key: openshell-audit, operator: Equal, value: {{ $group | quote }}, effect: NoSchedule }
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
+        {{- if $meter }}
+        fsGroupChangePolicy: OnRootMismatch
+        {{- end }}
         seccompProfile: { type: RuntimeDefault }
       hostAliases:
         {{- range $i := untilStep 4 8 1 }}
@@ -149,11 +168,52 @@ spec:
           volumeMounts:
             - name: cloudsql
               mountPath: /cloudsql
+        {{- with .Values.trustedRuntime }}
+        - name: meter
+          restartPolicy: Always
+          image: {{ printf "us-central1-docker.pkg.dev/%s/octogee/openshell-meter@sha256:%s" $.Values.projectId .meterDigest | quote }}
+          args: [/etc/meter/meter.json]
+          env:
+            - &nodeName
+              name: POD_NODE
+              valueFrom:
+                fieldRef: { fieldPath: spec.nodeName }
+            - &expectedNode { name: EXPECTED_NODE, value: {{ .node | quote }} }
+            - name: POD_IP
+              valueFrom:
+                fieldRef: { fieldPath: status.podIP }
+            - { name: GOMAXPROCS, value: "1" }
+            - { name: GOMEMLIMIT, value: 64MiB }
+          # The controller creates the socket after this native sidecar
+          # starts. Gate Pod readiness only. A startupProbe would deadlock.
+          readinessProbe:
+            exec:
+              command: [/usr/local/bin/openshell-meter, ready]
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 1
+          securityContext:
+            <<: *locked
+            runAsUser: 65532
+          resources:
+            requests: { cpu: 25m, memory: 48Mi, ephemeral-storage: 8Mi }
+            limits: { cpu: 200m, memory: 96Mi, ephemeral-storage: 16Mi }
+          volumeMounts:
+            - { name: meter-config, mountPath: /etc/meter, readOnly: true }
+            - { name: meter-identity, mountPath: /etc/identity, readOnly: true }
+            - { name: meter-state, mountPath: /state/journal, subPath: journal }
+            - { name: owner-state, mountPath: /run/observer, subPath: socket, readOnly: true }
+            - { name: meter-ready, mountPath: /run/meter-ready, readOnly: true }
+        {{- end }}
       containers:
         - name: controller
           image: {{ .Values.image | quote }}
           args: [/etc/pool/config/pool.json]
           env:
+            {{- if $meter }}
+            - *nodeName
+            - *expectedNode
+            {{- end }}
             - name: POD_IP
               valueFrom:
                 fieldRef: { fieldPath: status.podIP }
@@ -161,7 +221,13 @@ spec:
               value: 384MiB
             - name: GOMAXPROCS
               value: "1"
+          {{- if $meter }}
+          securityContext:
+            <<: *locked
+            runAsUser: 59244
+          {{- else }}
           securityContext: *locked
+          {{- end }}
           ports:
             - name: mtls
               containerPort: 9443
@@ -180,6 +246,12 @@ spec:
             requests: { cpu: 200m, memory: 416Mi, ephemeral-storage: 128Mi }
             limits: { cpu: 750m, memory: 512Mi, ephemeral-storage: 128Mi }
           volumeMounts:
+            {{- if $meter }}
+            - { name: owner-state, mountPath: /run/observer, subPath: socket }
+            - { name: owner-state, mountPath: /state/journal, subPath: journal }
+            - { name: owner-state, mountPath: /state/evidence, subPath: evidence }
+            - { name: meter-ready, mountPath: /run/meter-ready, readOnly: true }
+            {{- end }}
             - name: cloudsql
               mountPath: /cloudsql
               readOnly: true
@@ -208,6 +280,27 @@ spec:
               mountPath: /var/run/openshell/{{ $id }}/openshell/known_hosts
             {{- end }}
       volumes:
+        {{- with .Values.trustedRuntime }}
+        - name: owner-state
+          persistentVolumeClaim: { claimName: {{ .ownerClaim | quote }} }
+        - name: meter-state
+          persistentVolumeClaim: { claimName: {{ .meterClaim | quote }} }
+        - name: meter-ready
+          emptyDir: { medium: Memory, sizeLimit: 1Mi }
+        - name: meter-config
+          configMap:
+            name: {{ $configName }}
+            items:
+              - { key: meter.json, path: meter.json }
+        - name: meter-identity
+          secret:
+            secretName: {{ .credentialSecret | quote }}
+            defaultMode: 288
+            items:
+              - { key: ca.crt, path: ca.crt }
+              - { key: tls.crt, path: tls.crt }
+              - { key: tls.key, path: tls.key }
+        {{- end }}
         - name: cloudsql
           emptyDir: { medium: Memory, sizeLimit: 1Mi }
         - name: tmp
@@ -215,6 +308,10 @@ spec:
         - name: config
           configMap:
             name: {{ $configName }}
+            {{- if $meter }}
+            items:
+              - { key: pool.json, path: pool.json }
+            {{- end }}
         - name: database
           secret:
             secretName: {{ .Values.databaseSecret | quote }}

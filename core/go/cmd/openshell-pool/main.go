@@ -12,10 +12,10 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -28,6 +28,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -39,6 +40,7 @@ import (
 const podListen = "${POD_IP}:9443"
 
 type config struct {
+	TrustedRuntime           *trustedRuntime `json:"trustedRuntime,omitempty,case:strict"`
 	serverRoots, clientRoots []byte
 	ObserveAllocations       bool                     `json:"observeAllocations"`
 	AdminPins                map[string]string        `json:"adminPins,omitempty"`
@@ -138,9 +140,10 @@ func readConfig(path string) (config, error) {
 		return cfg, errors.New("cannot open configuration")
 	}
 	defer f.Close()
-	d := json.NewDecoder(f)
-	d.DisallowUnknownFields()
-	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || cfg.Environment != "test" || len(cfg.Clients) == 0 || len(cfg.Routes) == 0 {
+	// Keep legacy case folding without also accepting inserted hyphens or
+	// underscores. V2 rejects duplicate bindings even across case variants.
+	if json.UnmarshalRead(f, &cfg, json.RejectUnknownMembers(true),
+		json.MatchCaseInsensitiveNames(true), jsonv1.MatchCaseSensitiveDelimiter(true)) != nil || cfg.Environment != "test" || len(cfg.Clients) == 0 || len(cfg.Routes) == 0 {
 		return cfg, errors.New("expected TEST configuration with worker routes")
 	}
 	if cfg.Listen != podListen && (cfg.AdminPins != nil || cfg.ProjectID != "" || cfg.ServerCA != "" || os.Getenv("POD_IP") != "" || os.Getenv("KUBERNETES_SERVICE_HOST") != "") {
@@ -153,6 +156,9 @@ func readConfig(path string) (config, error) {
 		if _, ok := cfg.Routes[p.WorkerID]; p.Role == "worker" && !ok {
 			return cfg, errors.New("unknown worker identity")
 		}
+	}
+	if cfg.TrustedRuntime != nil && !cfg.validRuntime() {
+		return cfg, errRuntime
 	}
 	return cfg, nil
 }
@@ -183,6 +189,12 @@ func runController(ctx context.Context, path, tmp string) error {
 	}
 	if configErr != nil {
 		return configErr
+	}
+	if cfg.TrustedRuntime != nil {
+		node := os.Getenv("POD_NODE")
+		if node == "" || node != os.Getenv("EXPECTED_NODE") || runtime.GOOS != "linux" || os.Geteuid() != 59244 || os.Getegid() != 65532 {
+			return errRuntime
+		}
 	}
 	roots := x509.NewCertPool()
 	pem, err := os.ReadFile(cfg.ClientCA)
@@ -268,12 +280,33 @@ func runController(ctx context.Context, path, tmp string) error {
 	if err := context.Cause(initCtx); err != nil {
 		return err
 	}
-	return serve(ctx, server, listener, func(dispatch context.Context) { svc.RunOwned(dispatch, ownership(ctx)) }, 15*time.Second, probe, func(ctx context.Context) error {
+	ctx, stopController := context.WithCancel(ctx)
+	defer stopController()
+	var recovered atomic.Pointer[meterProbe]
+	var runtimeErr error
+	dispatchAll := func(dispatch context.Context) {
+		if cfg.TrustedRuntime != nil {
+			// Join before releasing the DB fence, even on a listener failure.
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				runtimeErr = cfg.runRuntime(dispatch, db, svc, &recovered)
+				stopController()
+			}()
+			defer func() { <-done }()
+		}
+		svc.RunOwned(dispatch, ownership(ctx))
+	}
+	serveErr := serve(ctx, server, listener, dispatchAll, 15*time.Second, probe, func(ctx context.Context) error {
+		if probe := recovered.Load(); cfg.TrustedRuntime != nil && (probe == nil || !(*probe)(ctx)) {
+			return errRuntime
+		}
 		if err := cfg.validatePodTLS(cert, time.Now()); err != nil {
 			return err
 		}
 		return db.Ping(ctx)
 	})
+	return errors.Join(serveErr, runtimeErr)
 }
 
 // A forced http.Server.Close can return before its handlers unwind. Hold

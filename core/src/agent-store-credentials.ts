@@ -1,3 +1,7 @@
+// PostgreSQL fixtures for the remaining custody, recovery and reset suites.
+// The fleet controller owns login issuance and connection limits.
+import type { SharedStoreProof, AgentStoreHandoffIdentity } from "./shared-return-stores.js";
+import type { UncommittedSharedRebuildStoreCleanupResult, UncommittedSharedRebuildStoreCleanupScope } from "./admin-fleet-router.js";
 export type { HeldSharedDatabaseBarrier, HeldSharedDatabaseBinding, HeldSharedDatabaseWriterScope } from "./held-return-database-barrier.js";
 import { heldReturnDatabaseBarrier, heldSharedDatabaseBarrier, type CredentialLockSubjects, type HeldReturnDatabaseBarrier, type HeldSharedDatabaseBarrier } from "./held-return-database-barrier.js";
 export type { HeldDatabaseWriterBinding, HeldDatabaseWriterScope } from "./held-return-database-barrier.js";
@@ -35,10 +39,6 @@ const AGENT_STORE_SEARCH_PATH = "SET LOCAL search_path = pg_catalog";
 const AGENT_STORE_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
 const AGENT_STORE_TRY_LOCK = "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired";
 const SHARED_CATALOG_LOCK_KEY = "octogee-agent-store-credentials:shared-catalog";
-// One login serves the whole gateway, including Native workers and the supervisor.
-// A single KIND agent turn exhausted the old cap before reaching the model broker.
-const PREVIOUS_GATEWAY_LOGIN_CONNECTION_LIMIT = 16;
-const GATEWAY_LOGIN_CONNECTION_LIMIT = 40;
 const AGENT_STORE_CREDENTIAL_LOCK_WAIT = "SET LOCAL lock_timeout = '60s'";
 const AGENT_STORE_RELATION_LOCK_WAIT = "SET LOCAL lock_timeout = '2s'";
 const AGENT_STORE_HANDOFF_STATEMENT_TIMEOUT = "SET LOCAL statement_timeout = '30s'";
@@ -112,15 +112,6 @@ async function adoptRole(client: Queryable, admin: string, role: string): Promis
   if (held.rowCount) return;
   await client.query(AGENT_STORE_LOCK, [SHARED_CATALOG_LOCK_KEY]);
   await client.query(`GRANT ${identifier(role)} TO ${identifier(admin)} WITH INHERIT TRUE, SET TRUE`);
-}
-
-async function capGatewayLoginConnections(client: Queryable, login: string): Promise<void> {
-  const { rows: [role] } = await client.query<{ rolconnlimit: number }>("SELECT rolconnlimit FROM pg_roles WHERE rolname = $1", [login]);
-  // Reconcile the old platform default on credential refresh. Preserve other
-  // tighter limits, especially the zero-connection hold during a handoff.
-  if (role && role.rolconnlimit !== PREVIOUS_GATEWAY_LOGIN_CONNECTION_LIMIT &&
-      role.rolconnlimit >= 0 && role.rolconnlimit <= GATEWAY_LOGIN_CONNECTION_LIMIT) return;
-  await client.query(`ALTER ROLE ${identifier(login)} CONNECTION LIMIT ${GATEWAY_LOGIN_CONNECTION_LIMIT}`);
 }
 
 export interface AgentStoreGatewayIdentity {
@@ -263,12 +254,6 @@ async function assertSafeSchemaOwnershipTransfer(client: Pick<PoolClient, "query
   if (unsafe.rowCount) throw new Error(`unsafe agent-store schema ${schema}: ${unsafe.rows[0].reason}`);
 }
 
-export interface AgentStoreHandoffIdentity {
-  agentId: string;
-  storeId: string;
-  schema: string;
-}
-
 async function assertAgentStoreIdentity(client: Queryable, store: AgentStoreHandoffIdentity): Promise<void> {
   const { schema } = store;
   const tables = await client.query("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname IN ('schema_meta', 'openclaw_schema_meta') AND c.relkind = 'r'", [schema]);
@@ -301,14 +286,6 @@ async function validateStoreSourceOwner(
   }
   await assertAgentStoreIdentity(client, store);
   return source;
-}
-
-export interface SharedStoreProof {
-  uid: string;
-  slug: string;
-  gatewayId: string;
-  agentStoreShardId?: string;
-  stores: readonly AgentStoreHandoffIdentity[];
 }
 
 export async function verifySharedStoreCustody(
@@ -479,7 +456,6 @@ function createSingleCellCredentialProvisioner(adminDsn: string, clientDsn: stri
       await grantDatabaseAccess(client, database, owner);
       await grantGatewayOwner(client, login, owner, unclaimedRole, Boolean(identity.user));
       await client.query(`ALTER ROLE ${identifier(login)} LOGIN PASSWORD ${literal(identity.token)}`);
-      await capGatewayLoginConnections(client, login);
       await client.query(`ALTER ROLE ${identifier(login)} SET role = ${literal(owner)}`);
       if (identity.user) {
         await claimNeutralStores(client, unclaimedRole, owner);
@@ -1211,21 +1187,6 @@ async function dropAgentStoreObjectsRestricted(client: pg.Client, target: AgentS
   const configurations = await client.query("SELECT cfgname FROM pg_catalog.pg_ts_config WHERE cfgnamespace = $1::oid ORDER BY oid", [target.namespaceOid]);
   for (const row of configurations.rows) await client.query(`DROP TEXT SEARCH CONFIGURATION ${qualified(row.cfgname)} RESTRICT`);
   await client.query(`DROP SCHEMA ${identifier(target.namespace)} RESTRICT`);
-}
-
-export interface UncommittedSharedRebuildStoreCleanupScope {
-  uid: string;
-  slug: string;
-  oldTargetGatewayId: string;
-  agentStoreShardId?: string | null;
-  sourceSchemas: readonly string[];
-  requireSourceSchemasPresent?: boolean;
-  assertCurrent: () => Promise<void>;
-}
-
-export interface UncommittedSharedRebuildStoreCleanupResult {
-  droppedSchemas: string[];
-  revokedSourceSchemas: string[];
 }
 
 const SAFE_PG_SCHEMA_NAME_RE = /^[a-z_][a-z0-9_]{0,62}$/;

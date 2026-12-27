@@ -2,21 +2,25 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
@@ -536,12 +540,28 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 	check(t, err)
 	privPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: rawKey}))
 
-	const gw = "shared-a"
+	gw := fmt.Sprintf("shared-%x", time.Now().UnixNano())
+	scope := pool.Config().ConnConfig.Database
+	env := map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_CLIENT_DSN": "postgresql://client/" + scope}
+	login := storeRole("gateway", scope+":"+gw)
+	owner := storeRole("shared", scope+":"+gw)
+	_, err = pool.Exec(ctx, "CREATE ROLE "+owner+" NOLOGIN; CREATE ROLE "+login+" LOGIN CONNECTION LIMIT 40 IN ROLE "+owner)
+	check(t, err)
+	defer func() {
+		_, err := pool.Exec(ctx, "DROP ROLE "+login+", "+owner)
+		check(t, err)
+	}()
+	readLimit := func(t *testing.T) int {
+		t.Helper()
+		var limit int
+		check(t, pool.QueryRow(ctx, "SELECT rolconnlimit FROM pg_roles WHERE rolname=$1", login).Scan(&limit))
+		return limit
+	}
 	const sourceUID = "uid-source"
 	const deadUID = "uid-dead"
 	const targetUID = "uid-target"
-	const deadOwner = "surge-" + gw + "-" + deadUID
-	const targetOwner = "surge-" + gw + "-" + targetUID
+	deadOwner := "surge-" + gw + "-" + deadUID
+	targetOwner := "surge-" + gw + "-" + targetUID
 	const buildSHA = "build-sha-1"
 	tag := "876d077-oc2026.12.16@sha256:" + strings.Repeat("1", 64)
 	edgeTag := "876d077@sha256:" + strings.Repeat("3", 64)
@@ -667,7 +687,7 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 				case "/fleet-state/" + gw:
 					b, _ := json.Marshal(map[string]any{
 						"gatewayId": gw, "podUid": podUID, "startedAt": 20_000, "status": "ready",
-						"version": "876d077-oc2026.12.16", "customers": customers, "migratingIn": []string{},
+						"version": "876d077-oc2026.12.16", "customers": customers, "migratingIn": []string{}, "finishedImports": map[string]string{},
 					})
 					w.Write(b)
 				case "/quiesce/" + gw:
@@ -693,7 +713,7 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 			}),
 		}
 		d := &deploymentReconciler{
-			store: db, k8s: k8s, cache: cache, surge: surgeClient, namespace: "ns",
+			store: db, k8s: k8s, cache: cache, surge: surgeClient, namespace: "ns", env: env,
 			logger: servicelogger.New("fleet-controller-test", servicelogger.WithWriter(&logs)),
 			now:    func() time.Time { return time.UnixMilli(nowMs) },
 		}
@@ -742,6 +762,408 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("existing login has room for both pods before handoff", func(t *testing.T) {
+		f := newFixture(t, true, true, false)
+		f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
+		check(t, f.cache.SyncOnce(ctx))
+		setLimit := func(n int) {
+			_, err := pool.Exec(ctx, fmt.Sprintf("ALTER ROLE %s CONNECTION LIMIT %d", login, n))
+			check(t, err)
+		}
+		defer setLimit(80)
+		for _, n := range []int{0, 24} {
+			setLimit(n)
+			migs, states, markers, owners := snapshot(t, f)
+			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || readLimit(t) != n {
+				t.Fatalf("expected to preserve restricted login at %d and stop before quiesce, got %v", n, err)
+			}
+			assertUnchanged(t, f, migs, states, markers, owners)
+		}
+		setLimit(40)
+		t.Run("missing slot membership", func(t *testing.T) {
+			_, err := pool.Exec(ctx, "REVOKE "+owner+" FROM "+login)
+			check(t, err)
+			defer func() {
+				_, err := pool.Exec(ctx, "GRANT "+owner+" TO "+login)
+				check(t, err)
+			}()
+			migs, states, markers, owners := snapshot(t, f)
+			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || readLimit(t) != 40 {
+				t.Fatalf("changed an unverified login or allowed handoff, got %v", err)
+			}
+			assertUnchanged(t, f, migs, states, markers, owners)
+		})
+		err := f.d.sharedReadiness(ctx, *f.root, payload)
+		if err == nil || !strings.Contains(err.Error(), "fixture-stop") || len(*f.quiesceCalls) != 2 || readLimit(t) != 80 {
+			t.Fatalf("existing login limit %d, quiesce calls %v, err %v", readLimit(t), *f.quiesceCalls, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, change, restore string
+		duringHealth          bool
+	}{
+		{"hold on retry", "ALTER ROLE " + login + " CONNECTION LIMIT 0", "ALTER ROLE " + login + " CONNECTION LIMIT 80", true},
+		{"cannot assume owner", "GRANT " + owner + " TO " + login + " WITH INHERIT FALSE, SET FALSE", "GRANT " + owner + " TO " + login + " WITH INHERIT TRUE, SET TRUE", false},
+		{"login disabled", "ALTER ROLE " + login + " NOLOGIN", "ALTER ROLE " + login + " LOGIN", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, true, true, false)
+			f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
+			check(t, f.cache.SyncOnce(ctx))
+			migs, states, markers, owners := snapshot(t, f)
+			_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 80")
+			check(t, err)
+			defer func() {
+				_, err := pool.Exec(ctx, tc.restore)
+				check(t, err)
+			}()
+			changed := false
+			change := func() error {
+				_, err := pool.Exec(ctx, tc.change)
+				changed = err == nil
+				return err
+			}
+			if tc.duringHealth {
+				base := f.d.surge.Transport
+				f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
+					if !changed && req.URL.Host == "10.0.0.3:3003" && req.URL.Path == "/fleet-state/"+gw {
+						if err := change(); err != nil {
+							return nil, err
+						}
+					}
+					return base.RoundTrip(req)
+				})
+			} else {
+				check(t, change())
+			}
+			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || !changed {
+				t.Fatalf("expected changed role to block handoff, changed=%t err=%v", changed, err)
+			}
+			assertUnchanged(t, f, migs, states, markers, owners)
+		})
+	}
+
+	t.Run("membership protected during reservation", func(t *testing.T) {
+		f := newFixture(t, true, true, false)
+		_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 80")
+		check(t, err)
+		defer func() {
+			_, err := pool.Exec(ctx, "GRANT "+owner+" TO "+login+" WITH SET TRUE")
+			check(t, err)
+		}()
+		disable := func(ctx context.Context) error {
+			_, err := pool.Exec(ctx, "SET LOCAL lock_timeout='300ms'; GRANT "+owner+" TO "+login+" WITH SET FALSE")
+			return err
+		}
+		attempted := false
+		err = f.d.withSharedLogin(ctx, *f.root, func(ctx context.Context) error {
+			attempted = true
+			err := disable(ctx)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+				return fmt.Errorf("expected SET revoke to wait for reservation, got %v", err)
+			}
+			return nil
+		})
+		check(t, err)
+		if !attempted {
+			t.Fatal("reservation not attempted")
+		}
+		check(t, disable(ctx))
+		if err := f.d.withSharedLogin(ctx, *f.root, func(context.Context) error { return nil }); err == nil {
+			t.Fatal("subsequent reservation ignored lost SET permission")
+		}
+	})
+
+	t.Run("guard disconnect after reservation", func(t *testing.T) {
+		f := newFixture(t, true, true, false)
+		_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 80")
+		check(t, err)
+		// Only this fixture's guard connection has this application name.
+		u, err := url.Parse(dsn)
+		check(t, err)
+		q := u.Query()
+		q.Set("application_name", gw)
+		u.RawQuery = q.Encode()
+		f.d.env = map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": u.String(), "OPENCLAW_AGENT_STORE_CLIENT_DSN": env["OPENCLAW_AGENT_STORE_CLIENT_DSN"]}
+		reserved := false
+		err = f.d.withSharedLogin(ctx, *f.root, func(ctx context.Context) error {
+			return pool.QueryRow(ctx, "SELECT pg_terminate_backend(pid,3000) FROM pg_stat_activity WHERE application_name=$1 AND usename=current_user AND datname=current_database()", gw).Scan(&reserved)
+		})
+		if err != nil || !reserved {
+			t.Fatalf("lost completed reservation after guard disconnected: reserved=%t error=%v", reserved, err)
+		}
+	})
+
+	t.Run("two grantors of one slot owner", func(t *testing.T) {
+		f := newFixture(t, true, true, false)
+		f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
+		check(t, f.cache.SyncOnce(ctx))
+		grantor := fmt.Sprintf("fixture_%x", time.Now().UnixNano())
+		// The non-superuser CI owner can administer roles it creates but
+		// needs explicit SET permission to act as the second grantor.
+		_, err := pool.Exec(ctx, "CREATE ROLE "+grantor+
+			"; GRANT "+grantor+" TO CURRENT_USER WITH SET TRUE"+
+			"; GRANT "+owner+" TO "+grantor+" WITH ADMIN OPTION"+
+			"; SET LOCAL ROLE "+grantor+
+			"; GRANT "+owner+" TO "+login)
+		check(t, err)
+		defer func() {
+			_, err := pool.Exec(ctx, "REVOKE "+owner+" FROM "+grantor+" CASCADE; DROP ROLE "+grantor)
+			check(t, err)
+		}()
+		var grants int
+		check(t, pool.QueryRow(ctx, "SELECT count(DISTINCT grantor) FROM pg_auth_members WHERE member=$1::text::regrole AND roleid=$2::text::regrole", login, owner).Scan(&grants))
+		if grants != 2 {
+			t.Fatalf("expected two distinct grantors, got %d", grants)
+		}
+		err = f.d.sharedReadiness(ctx, *f.root, payload)
+		if err == nil || !strings.Contains(err.Error(), "fixture-stop") || len(*f.quiesceCalls) != 2 {
+			t.Fatalf("single owner rejected: quiesce calls %v, err %v", *f.quiesceCalls, err)
+		}
+	})
+
+	t.Run("legacy standby without import receipts", func(t *testing.T) {
+		f := newFixture(t, true, true, false)
+		f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
+		check(t, f.cache.SyncOnce(ctx))
+		base := f.d.surge.Transport
+		f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host != "10.0.0.3:3003" || req.URL.Path != "/fleet-state/"+gw {
+				return base.RoundTrip(req)
+			}
+			w := httptest.NewRecorder()
+			_ = json.NewEncoder(w).Encode(map[string]any{"gatewayId": gw, "podUid": deadUID, "startedAt": 20000, "status": "ready", "version": "876d077-oc2026.12.16", "customers": []string{}, "migratingIn": []string{}})
+			return w.Result(), nil
+		})
+		if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || len(*f.quiesceCalls) != 0 || len(*f.handoffs) != 0 {
+			t.Fatalf("legacy standby allowed quiescence: calls=%v err=%v", *f.quiesceCalls, err)
+		}
+	})
+
+	t.Run("resume interrupted handoff on the same standby", func(t *testing.T) {
+		f := newFixture(t, true, true, true)
+		f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
+		check(t, f.cache.SyncOnce(ctx))
+		base := f.d.surge.Transport
+		receipts := map[string]string{"alice": deadOwner}
+		standby := deadUID
+		source := []string{"bob"}
+		target := []string{"alice"}
+		pins := []string{"alice"}
+		var readsUntilLatePin, readsUntilRemount, readsUntilImport int
+		var activateOK, finishDuringExport bool
+		finishBob := func() {
+			source = []string{}
+			target = []string{"bob", "alice"}
+			pins = target
+			receipts["bob"] = deadOwner
+		}
+		released := false
+		activated := []string{}
+		var phases []string
+		f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			switch req.URL.Path {
+			case "/surge-ready":
+				if !released {
+					return base.RoundTrip(req)
+				}
+				w.WriteString(`{"handoffReleased":true,"openclawUp":true}`)
+			case "/fleet-state/" + gw:
+				pod, mounted, migrating, finished := standby, target, pins, receipts
+				if req.URL.Host == "10.0.0.1:3003" {
+					pod, mounted, migrating, finished = sourceUID, source, []string{}, nil
+					if readsUntilRemount > 0 {
+						readsUntilRemount--
+						if readsUntilRemount == 0 {
+							mounted = []string{"alice"}
+						}
+					}
+				} else if readsUntilImport > 0 {
+					readsUntilImport--
+					if readsUntilImport == 0 {
+						// Finish after encoding this stale observation.
+						defer finishBob()
+					}
+				} else if readsUntilLatePin > 0 {
+					readsUntilLatePin--
+					if readsUntilLatePin == 0 {
+						migrating = append(migrating, "eve")
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"gatewayId": gw, "podUid": pod, "startedAt": 20000, "status": "ready", "version": "876d077-oc2026.12.16", "customers": mounted, "migratingIn": migrating, "finishedImports": finished})
+			case "/scheduler/" + gw, "/prepare-rsync-import/" + gw, "/activate-import/" + gw:
+				var b struct{ Slug, MigrationID, Phase, Mode string }
+				_ = json.NewDecoder(req.Body).Decode(&b)
+				if b.Phase == "activate" && released {
+					activated = append(activated, b.Slug)
+					_ = json.NewEncoder(w).Encode(surge.SchedulerMigrationResult{OperationID: b.MigrationID, Phase: b.Phase, Drained: true, AgentIDs: []string{"octogee-" + b.Slug + "-coach"}})
+					break
+				}
+				if b.Slug != "bob" {
+					t.Fatalf("replayed completed import for %s", b.Slug)
+				}
+				if b.Phase == "" {
+					if req.URL.Path == "/activate-import/"+gw && b.MigrationID == deadOwner {
+						b.Mode = "activate"
+					}
+					phases = append(phases, b.Mode)
+					if activateOK && b.Mode == "activate" {
+						finishBob()
+						_ = json.NewEncoder(w).Encode(map[string]any{"imported": true, "migrationId": deadOwner, "slug": "bob"})
+						break
+					}
+					w.WriteHeader(http.StatusConflict)
+					w.WriteString(`{"error":"fixture-stop"}`)
+					break
+				}
+				phases = append(phases, b.Phase)
+				ids := []string{"octogee-bob-coach"}
+				result := surge.SchedulerMigrationResult{OperationID: b.MigrationID, Phase: b.Phase, Drained: true, AgentIDs: ids}
+				if b.Phase == "export" {
+					if finishDuringExport {
+						finishBob()
+					}
+					result.Snapshot = &surge.SchedulerSnapshot{Version: 1, OperationID: b.MigrationID, AgentIDs: ids, Jobs: []any{}, Scratch: []any{}}
+				}
+				_ = json.NewEncoder(w).Encode(result)
+			default:
+				return base.RoundTrip(req)
+			}
+			return w.Result(), nil
+		})
+		refuse := func() {
+			t.Helper()
+			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || len(*f.quiesceCalls) != 0 || len(*f.handoffs) != 0 || len(phases) != 0 {
+				t.Fatalf("unproven handoff proceeded: %v", err)
+			}
+		}
+		t.Run("duplicate mount masks foreign receipt", func(t *testing.T) {
+			target = []string{"alice", "alice"}
+			receipts["eve"] = deadOwner
+			defer func() { target = []string{"alice"}; delete(receipts, "eve") }()
+			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || len(*f.quiesceCalls) != 0 || len(*f.handoffs) != 0 || len(phases) != 0 {
+				t.Fatalf("accepted duplicate mount with foreign receipt: calls=%v err=%v", *f.quiesceCalls, err)
+			}
+		})
+		receipts["alice"] = targetOwner
+		refuse()
+		receipts["alice"] = deadOwner
+		standby = targetUID
+		refuse()
+		standby = deadUID
+		source = []string{"alice", "bob"}
+		refuse()
+		source = []string{"bob"}
+		pins = []string{}
+		refuse()
+		pins = []string{"alice"}
+		source = []string{}
+		refuse()
+		source = []string{"bob"}
+		target = []string{"alice", "eve"}
+		refuse()
+		target = []string{"alice"}
+		// A matching import without a durable forward marker is insufficient.
+		source = []string{}
+		target = []string{"alice", "bob"}
+		pins = target
+		receipts["bob"] = deadOwner
+		refuse()
+		delete(receipts, "bob")
+		target = []string{"alice"}
+		pins = target
+		source = []string{"bob"}
+		err := f.d.sharedReadiness(ctx, *f.root, payload)
+		if err == nil || !strings.Contains(err.Error(), "fixture-stop") || !reflect.DeepEqual(phases, []string{"export", "stage", "keys"}) || len(*f.quiesceCalls) != 1 || (*f.quiesceCalls)[0].slug != "bob" || len(*f.handoffs) != 0 {
+			t.Fatalf("pending transfer not safely resumed: %v, phases=%v quiesce=%v", err, phases, *f.quiesceCalls)
+		}
+		for _, duringExport := range []bool{false, true} {
+			t.Run(fmt.Sprintf("competing import during export %t", duringExport), func(t *testing.T) {
+				phases = nil
+				source, target = []string{"bob"}, []string{"alice"}
+				pins = target
+				delete(receipts, "bob")
+				finishDuringExport = duringExport
+				var want []string
+				if duringExport {
+					want = []string{"export"}
+				} else {
+					readsUntilImport = 2
+				}
+				err := f.d.sharedReadiness(ctx, *f.root, payload)
+				if err == nil || receipts["bob"] != deadOwner || !reflect.DeepEqual(phases, want) || len(*f.handoffs) != 0 {
+					t.Errorf("replayed scheduler against completed import: phases=%v handoffs=%v err=%v", phases, *f.handoffs, err)
+				}
+			})
+		}
+		finishDuringExport = false
+		delete(receipts, "bob")
+		target = []string{"alice"}
+		// An unfinished publication has a pin but no completion receipt.
+		// Its final import must still run, without sending keys again.
+		pins = []string{"alice", "bob"}
+		source = []string{}
+		phases = nil
+		err = f.d.sharedReadiness(ctx, *f.root, payload)
+		if err == nil || !strings.Contains(err.Error(), "fixture-stop") || !reflect.DeepEqual(phases, []string{"activate"}) || len(*f.handoffs) != 0 {
+			t.Fatalf("pending publication not retried: %v, phases=%v", err, phases)
+		}
+		// A positive activation receipt must release the standby in this pass.
+		activateOK = true
+		phases = nil
+		check(t, f.d.sharedReadiness(ctx, *f.root, payload))
+		if len(*f.handoffs) != 1 || !reflect.DeepEqual(phases, []string{"activate"}) {
+			t.Fatalf("successful activation did not release directly: phases=%v handoffs=%v", phases, *f.handoffs)
+		}
+		// Retry with completed imports after losing the handoff reply.
+		*f.handoffs = nil
+		for _, read := range []int{2, 3} {
+			t.Run(fmt.Sprintf("source remount on read %d", read), func(t *testing.T) {
+				readsUntilRemount = read
+				if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || len(*f.handoffs) != 0 || readsUntilRemount != 0 {
+					t.Errorf("released with source remount: handoffs=%v err=%v", *f.handoffs, err)
+				}
+				readsUntilRemount = 0
+				*f.handoffs = nil
+			})
+		}
+		// The standby reports another pin after reservation and transfer
+		// selection. The original two receipts no longer cover its roster.
+		readsUntilLatePin = 3
+		if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || len(*f.handoffs) != 0 {
+			t.Fatalf("released standby with a late unverified import: handoffs=%v err=%v", *f.handoffs, err)
+		}
+		check(t, f.d.sharedReadiness(ctx, *f.root, payload))
+		if len(*f.handoffs) != 1 || len(phases) != 1 || len(*f.quiesceCalls) != 1 {
+			t.Fatalf("completed imports replayed or not released: handoffs=%v phases=%v quiesce=%v", *f.handoffs, phases, *f.quiesceCalls)
+		}
+
+		// The gateway clears completed pins only after assignments serve.
+		released = true
+		f.tr.pods = []kube.K8sObject{sharedFixturePod(gw, "pod-dead", deadUID, "10.0.0.3", "rs-2", "rs-2-uid", "hash-2", tag, edgeTag, true)}
+		check(t, f.cache.SyncOnce(ctx))
+		receipts["bob"] = targetOwner
+		if err := f.d.activateShared(ctx, *f.root); err == nil || len(activated) > 0 {
+			t.Fatal("released scheduler with foreign receipt")
+		}
+		receipts["bob"] = deadOwner
+		check(t, f.d.activateShared(ctx, *f.root))
+		if len(activated) != 2 {
+			t.Fatalf("scheduler activation missing: %v", activated)
+		}
+		rows, err := f.db.Gateways.ListAssignments(ctx, gw, 0)
+		check(t, err)
+		for _, a := range rows {
+			if a.State != "serving" || a.SharedSurgeForwardRecovery != nil {
+				t.Fatalf("did not restore serving assignment for %s", a.Slug)
+			}
+		}
+
+	})
 
 	for _, tc := range []struct {
 		name           string

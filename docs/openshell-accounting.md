@@ -28,6 +28,60 @@ Stop older writers before upgrading. The manual-only schema stored digests witho
 3. If original evidence is missing, recover it from the independent archive. There is no blanket approval. A normal `refresh` cannot bypass pending earlier corrections on that day. A single-revision day has no prior withdrawal to reconstruct. The scheduler may report it unchanged. Before appending a correction, index it by repeating manual `refresh` with its matching proofs or using `reindex`. The existing retention floor excludes expired days from the migration check.
 4. If a missing index on revision 2 or later precedes an already indexed correction, keep scheduling off and restore a consistent history from the independent archive. The command refuses to replay a withdrawal behind later decisions or append corrections across that gap.
 
+## Verify a completed activity report
+
+Use the manual `verify` operation after the trusted runtime drains and the bound collector acknowledges every journal entry. Wait for any controller allocation to close. Keep all credentials and evidence private. Use the local ledger and [independent clock input](#independent-clock-input) described here. No daily snapshot or enabled timer is needed. The accounting schema must already exist. Use a local database identity with read-only access.
+
+1. Record the intended TEST tenant, Builder and closed half-open UTC millisecond window as a [report query](../core/go/openshellusage/usage.go) in `query.json`. Derive the scope independently from the trusted assignment. Request that query using the tenant-scoped reporter on `/v1/report`. Save its authenticated JSON response unchanged in `report.json`.
+2. Save the independent signed clock proof array in `proofs.json`. Pin its public key separately. Run the comparison with the strict query and saved evidence.
+
+   ```sh
+   python3 -I -c '
+   import json, sys
+   def read(name, kind):
+       with open(name, "rb") as f:
+           data = f.read(4194305)
+       if len(data) > 4194304:
+           raise ValueError(name)
+       raw = data.decode("utf-8").strip(" \t\r\n")
+       if not isinstance(json.loads(raw), kind):
+           raise ValueError(name)
+       return raw
+   query = read("query.json", dict)
+   report = read("report.json", dict)
+   proofs = read("proofs.json", list)
+   sys.stdout.write(query[:-1] + ",\"op\":\"verify\",\"report\":" + report + ",\"proofs\":" + proofs + "}")
+   ' | "$PRIVATE_DIR/openshell-accounting"
+   ```
+
+   Preserve each original JSON value. The Python 3 command checks the file boundaries without reserializing numbers or discarding duplicate keys. The strict Go decoder rejects duplicates and invalid syntax. Retain the original records for independent review.
+3. Require exit zero. The response includes the exact report, its read snapshot time, visible witness digest, `provisional: true` and `builderSeconds` as a decimal string with three fractional digits. Overlapping sessions count once in Builder time. Never sum session durations to obtain that value.
+
+The comparison uses one read-only repeatable-read snapshot and the live replay limit. It rejects future windows, expired history, unresolved historical corrections, withdrawn proofs, incomplete clocks, journal gaps, pending attempts and mismatches including session IDs and durations. It requires positive Builder time and running time at least as large as session time. Use the [empty-workspace procedure](openshell-evidence.md) for idle runs.
+
+This checks the report against retained collector facts and an independent clock. It cannot prove a worker submitted every fact or validate the authenticity of a saved HTTP response. Review source journals, omitted or post-receipt observations and independent session boundaries separately. Repeat after late arrivals or corrections. Nothing here enables collection, Shared execution or billing.
+
+## Preview a controller audit
+
+Use `preview` to reconcile completed [placement audits](openshell-runtime.md) against both the controller's recorded operation and the signed-clock journal. This measures a trusted controller checking workspace inventory. It says nothing about customer compute on the workspace VM. Every successful result has `kind: controller-placement-audit-v1`, `provisional: true` and `billable: false`. No price, credit, payment account or billing API participates.
+
+1. Use the local, read-only procedure above, including an independent clock authority. Grant the operator read access to `openshell_test.runtime_claims` as well. Preserve the exact query, reporter response, clock bundle and original controller evidence outside the ledger.
+2. Select one independently reviewed, effective mapping from the operator's private policy history. Supply it separately through `OCTOGEE_TEST_AUDIT_POLICY` as one JSON object, at most 4 KiB. Use a non-sensitive opaque reporting reference, for example a hypothetical team ID. Never supply an actual financial identifier. Keep this environment separate from the reporter, controller and gateway.
+
+   ```json
+   {"environment":"test","tenantId":"owner","builderId":"builder","payerRef":"future-team","revision":1,"fromMs":1767225600000,"toMs":1769904000000,"keepDays":90}
+   ```
+
+   Use a positive revision and UTC millisecond boundaries. The mapping must cover the full half-open query for exactly one tenant and Builder. Reject overlapping mappings in the operator registry. Preserve earlier revisions and select the one effective during the activity. The command validates the supplied scope and interval. It cannot authenticate the operator's registry or discover a newer revision. Do not assign historical TEST activity to a future bill.
+3. Run the `verify` example above with only the operation name changed to `preview`. Choose a closed interval containing whole workloads. Keep all activity in that window to successful audits. Require a unique session per invocation. A later session can reuse a finished workload ID. Partial attempts, failed claims with metered activity, missing receipts, substituted bindings and unmatched completed audits in the window block comparison. An incomplete claim with no visible facts still needs a separate operational review. The read uses the same snapshot for the historical placement, claim, retention policy and journal. The existing 50,000-fact bound applies, with a separate 50,000 completed receipt cap per owner across retained history.
+4. Inspect `builderSeconds` for the union of metered dispatch intervals. `auditMs` sums only the controller samples inside the callbacks, including overlaps. A sub-millisecond check may contribute zero. The matcher allows two milliseconds of truncation between the independently sampled callback and the metered session without changing either observation. The meter itself must preserve one UTC offset from the boot clock. Keep a complete workload in one window. The full metered workload determines window ownership even when callback rounding crosses an edge. A zero-length workload belongs to the window opening at that instant. A zero-length session still requires a matching receipt and contributes zero active time. The window as a whole requires positive Builder time. An unmatched callback retains its own interval and blocks comparison. Unmatched points belong to the window that opens at that instant. The historical cap covers all retained owner receipts, while only relevant receipts require the original placement binding. Treat larger clock drift as unresolved. The callback and meter share a host, so these measurements still need an independent clock and external review. `evidenceDigest` fingerprints the policy, projected report, witness digest and matching ordered controller and journal observations. Repeating the same evidence preserves this digest. It provides no proof of authenticity.
+
+### Retain the evidence
+
+`keepDays` must be 30–3,650. The preview rejects a configured derived retention period that cannot cover every selected day through `retainUntilMs`, including migrated policies with unknown duration. The returned minimum horizon is midnight UTC after the final covered day plus the requested days. No existing retention policy means no scheduled expiration. A preview does not create a hold or prevent later administrative changes. Before any manual prune, compare every outstanding horizon with the planned cutoff and preserve all required independent copies.
+
+Keep raw journals, signed clock inputs, full controller results and placement evidence indefinitely until a separate archive and deletion policy has been approved. Never retire them on the strength of the minimum horizon. Preserve disputes and incomplete work for reconciliation and retain the durable controller claim identity and completion status across any later redaction. Neither preview nor derived retention deletes the raw evidence. If a correction arrives, preserve the earlier preview, regenerate the report and compare the new evidence before relying on it.
+
 ## Capture or correct one closed UTC day
 
 For refreshes pin the independent authority's 32-byte Ed25519 public key in hexadecimal in `OCTOGEE_TEST_CLOCK_PUBLIC_KEY`. Provision it separately from the input. Supply all applicable signed observations. An empty proof list leaves worker attempts pending. The controller's independently observed allocation pairs keep their existing clock and dispute checks.

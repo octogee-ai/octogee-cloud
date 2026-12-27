@@ -27,6 +27,7 @@ type TeardownOptions = {
   secretFailure?: "absent" | "error";
   storageFailure?: boolean;
   storageDescribeFailure?: boolean;
+  getCredentialsFailure?: boolean;
   firebaseProbeFailure?: boolean;
   sqlWritersAbsent?: boolean;
   platformWritersAbsent?: boolean;
@@ -114,7 +115,12 @@ if [[ "$1 $2" == "sql databases" && "$*" == *"--instance=$FAKE_PLATFORM_STATE_IN
   exit 0
 fi
 case "$1 $2 $3" in
-  "container clusters get-credentials") ;;
+  "container clusters get-credentials")
+    if [[ "$FAKE_GET_CREDENTIALS_FAILURE" == "true" ]]; then
+      printf 'ERROR: (gcloud.container.clusters.get-credentials) unrecognized arguments: --dns-endpoint\\n' >&2
+      exit 2
+    fi
+    ;;
   "secrets versions access")
     case "$FAKE_SECRET_FAILURE" in
       absent) printf 'NOT_FOUND: secret does not exist\\n' >&2; exit 1 ;;
@@ -480,6 +486,7 @@ fi
       FAKE_SECRET_FAILURE: options.secretFailure ?? "",
       FAKE_STORAGE_FAILURE: options.storageFailure ? "true" : "false",
       FAKE_STORAGE_DESCRIBE_FAILURE: options.storageDescribeFailure ? "true" : "false",
+      FAKE_GET_CREDENTIALS_FAILURE: options.getCredentialsFailure ? "true" : "false",
       FAKE_FIREBASE_PROBE_FAILURE: options.firebaseProbeFailure ? "true" : "false",
       FAKE_SQL_WRITERS_ABSENT: options.sqlWritersAbsent ? "true" : "false",
       FAKE_PLATFORM_WRITERS_ABSENT: options.platformWritersAbsent ? "true" : "false",
@@ -1039,6 +1046,21 @@ describe("full teardown for private-only Cloud SQL", { timeout: 180_000 }, () =>
     expect(result.calls.some((call) => call.startsWith("kubectl scale"))).toBe(false);
     expect(result.calls.some((call) => call.startsWith("helm uninstall"))).toBe(false);
     expect(result.calls.some((call) => call.startsWith("functions delete"))).toBe(false);
+    expect(result.sqlOwnerManifest).toBe("");
+  });
+
+  it("stops before any destructive step when credential refresh fails even with a matching cached context", () => {
+    const result = runPrivateCentralTeardown({ getCredentialsFailure: true });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("unrecognized arguments: --dns-endpoint");
+    expect(result.stderr).toContain(`Could not refresh kubectl credentials for ${TEST_TARGET.clusterName} in ${TEST_TARGET.clusterProjectId}`);
+    expect(result.calls.some((call) => call.startsWith("kubectl config use-context"))).toBe(false);
+    expect(result.calls.some((call) => call.startsWith("kubectl delete"))).toBe(false);
+    expect(result.calls.some((call) => call.startsWith("kubectl scale"))).toBe(false);
+    expect(result.calls.some((call) => call.startsWith("helm uninstall"))).toBe(false);
+    expect(result.calls.some((call) => call.startsWith("sql databases"))).toBe(false);
+    expect(result.calls.some((call) => call.startsWith("firebase firestore:delete"))).toBe(false);
     expect(result.sqlOwnerManifest).toBe("");
   });
 
