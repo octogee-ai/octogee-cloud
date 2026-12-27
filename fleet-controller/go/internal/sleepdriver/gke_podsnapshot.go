@@ -2,19 +2,15 @@ package sleepdriver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
@@ -25,15 +21,13 @@ const (
 
 // GKEPodSnapshotConfig configures GKEPodSnapshotDriver.
 type GKEPodSnapshotConfig struct {
-	Client             KubeRESTClient
-	StorageConfigName  string
-	StorageBucket      string
-	SnapshotGCSDeleter func(ctx context.Context, bucket, prefix string) error
-	EdgePort           int
-	HealthPath         string
-	HTTPClient         *http.Client
-	PollInterval       time.Duration
-	Now                func() time.Time
+	Client            KubeRESTClient
+	StorageConfigName string
+	EdgePort          int
+	HealthPath        string
+	HTTPClient        *http.Client
+	PollInterval      time.Duration
+	Now               func() time.Time
 }
 
 // GKEPodSnapshotDriver implements SandboxSleepDriver using GKE Pod Snapshots
@@ -42,8 +36,6 @@ type GKEPodSnapshotConfig struct {
 type GKEPodSnapshotDriver struct {
 	client            KubeRESTClient
 	storageConfigName string
-	storageBucket     string
-	gcsDeleter        func(ctx context.Context, bucket, prefix string) error
 	edgePort          int
 	healthPath        string
 	httpClient        *http.Client
@@ -72,16 +64,9 @@ func NewGKEPodSnapshotDriver(cfg GKEPodSnapshotConfig) (*GKEPodSnapshotDriver, e
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	storageBucket := strings.TrimSpace(cfg.StorageBucket)
-	gcsDeleter := cfg.SnapshotGCSDeleter
-	if gcsDeleter == nil {
-		gcsDeleter = newDefaultGCSObjectDeleter(cfg.HTTPClient)
-	}
 	return &GKEPodSnapshotDriver{
 		client:            cfg.Client,
 		storageConfigName: strings.TrimSpace(cfg.StorageConfigName),
-		storageBucket:     storageBucket,
-		gcsDeleter:        gcsDeleter,
 		edgePort:          edgePort,
 		healthPath:        healthPath,
 		httpClient:        cfg.HTTPClient,
@@ -534,9 +519,7 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 		return SnapshotRef{}, claimErr
 	}
 
-	if err := scaleGatewayDeploymentWithPrecondition(ctx, d.client, ns, target.GatewayID, 0, preScale.DeploymentUID, preScale.DeploymentResourceVersion, map[string]any{
-		GKEPodSnapshotAnnotation: nil,
-	}); err != nil {
+	if err := scaleGatewayDeploymentWithPrecondition(ctx, d.client, ns, target.GatewayID, 0, preScale.DeploymentUID, preScale.DeploymentResourceVersion, nil); err != nil {
 		// Never delete the Ready PodSnapshot (Restore only requires PodSnapshot,
 		// so an overlapping attempt that already adopted snapName never loses data).
 		// On a definite non-commit (400/403/422 or 409 Conflict):
@@ -931,352 +914,10 @@ func (d *GKEPodSnapshotDriver) Restore(ctx context.Context, target GatewaySleepT
 	}, nil
 }
 
-func deploymentTemplateAnnotation(obj kube.K8sObject, key string) (string, bool) {
-	tmpl, ok := obj.Spec["template"].(map[string]any)
-	if !ok {
-		return "", false
-	}
-	meta, ok := tmpl["metadata"].(map[string]any)
-	if !ok {
-		return "", false
-	}
-	ann, ok := meta["annotations"].(map[string]any)
-	if !ok {
-		return "", false
-	}
-	raw, exists := ann[key]
-	if !exists || raw == nil {
-		return "", false
-	}
-	val, ok := raw.(string)
-	if !ok {
-		return "", false
-	}
-	return strings.TrimSpace(val), true
-}
-
-func (d *GKEPodSnapshotDriver) ClearRestoreAnnotation(ctx context.Context, target GatewaySleepTarget, expectedSnapshotID string) error {
-	if strings.TrimSpace(target.GatewayID) == "" {
-		return nil
-	}
-	ns := defaultNamespace(target.Namespace)
-
-	var dep kube.K8sObject
-	found, err := d.client.Get(ctx, deploymentPath(ns, target.GatewayID), &dep)
-	if err != nil {
-		return fmt.Errorf("read deployment %s/%s before clearing restore annotation: %w", ns, gatewayDeploymentName(target.GatewayID), err)
-	}
-	if !found {
-		return nil
-	}
-	// Never mutate the pod template of a running Deployment: changing template
-	// annotations while replicas > 0 triggers a second rollout that replaces
-	// the freshly restored pod with a cold pod.
-	if deploymentSpecReplicas(dep) != 0 {
-		return nil
-	}
-	curAnn, hasAnn := deploymentTemplateAnnotation(dep, GKEPodSnapshotAnnotation)
-	if !hasAnn || curAnn == "" {
-		return nil
-	}
-	if expected := strings.TrimSpace(expectedSnapshotID); expected != "" && curAnn != expected {
-		return nil
-	}
-
-	depUID := strings.TrimSpace(dep.Metadata.UID)
-	depRV := strings.TrimSpace(dep.Metadata.ResourceVersion)
-
-	workload, err := InspectGatewayWorkload(ctx, d.client, ns, target.GatewayID, d.edgePort)
-	if err != nil {
-		return fmt.Errorf("inspect workload %s/%s before clearing restore annotation: %w", ns, gatewayDeploymentName(target.GatewayID), err)
-	}
-	if !workload.DeploymentExists || !workload.IsFullyStopped() {
-		return nil
-	}
-	if depUID != "" && workload.DeploymentUID != depUID {
-		return nil
-	}
-	if depRV != "" && workload.DeploymentResourceVersion != depRV {
-		return nil
-	}
-
-	patch := map[string]any{
-		"spec": map[string]any{
-			"template": map[string]any{
-				"metadata": map[string]any{
-					"annotations": map[string]any{
-						GKEPodSnapshotAnnotation: nil,
-					},
-				},
-			},
-		},
-	}
-	meta := map[string]any{}
-	if depUID != "" {
-		meta["uid"] = depUID
-	}
-	if depRV != "" {
-		meta["resourceVersion"] = depRV
-	}
-	if len(meta) > 0 {
-		patch["metadata"] = meta
-	}
-	if err := d.client.PatchJSONMerge(ctx, deploymentPath(ns, target.GatewayID), patch, nil); err != nil {
-		if kube.IsNotFoundError(err) || kube.IsConflictError(err) {
-			return nil
-		}
-		return fmt.Errorf("clear pod snapshot annotation on %s/%s: %w", ns, gatewayDeploymentName(target.GatewayID), err)
-	}
-	return nil
-}
-
-var (
-	podSnapshotStatusURIFields = []string{
-		"snapshotPath",
-		"storageLocation",
-		"gcsUri",
-		"gcsPath",
-		"location",
-	}
-	podSnapshotSpecURIFields = []string{
-		"storageLocation",
-		"snapshotPath",
-		"gcsUri",
-		"gcsPath",
-		"location",
-	}
-)
-
-func parseGSURI(raw string) (bucket, prefix string, ok bool) {
-	trimmed := strings.TrimSpace(raw)
-	rest, hasPrefix := strings.CutPrefix(trimmed, "gs://")
-	if !hasPrefix {
-		return "", "", false
-	}
-	b, p, _ := strings.Cut(rest, "/")
-	b = strings.TrimSpace(b)
-	p = strings.Trim(strings.TrimSpace(p), "/")
-	if b == "" || p == "" {
-		return "", "", false
-	}
-	return b, p, true
-}
-
-func gcsPrefixMatchesSnapshotName(prefix, snapID string) bool {
-	snapID = strings.TrimSpace(snapID)
-	if snapID == "" || strings.Contains(snapID, "/") || snapID == "." || snapID == ".." {
-		return false
-	}
-	clean := strings.Trim(strings.TrimSpace(prefix), "/")
-	if clean == "" {
-		return false
-	}
-	matched := false
-	for _, seg := range strings.Split(clean, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return false
-		}
-		if seg == snapID {
-			matched = true
-		}
-	}
-	return matched
-}
-
-func gcsObjectMatchesSnapshotPrefix(objectName, prefix string) bool {
-	clean := strings.Trim(strings.TrimSpace(prefix), "/")
-	if clean == "" {
-		return false
-	}
-	return objectName == clean || strings.HasPrefix(objectName, clean+"/")
-}
-
-func extractPodSnapshotGCSLocation(snap map[string]any, defaultBucket, snapID string) (string, string, error) {
-	snapID = strings.TrimSpace(snapID)
-	if snap != nil {
-		if status, ok := snap["status"].(map[string]any); ok {
-			for _, field := range podSnapshotStatusURIFields {
-				raw, ok := status[field].(string)
-				if !ok {
-					continue
-				}
-				trimmed := strings.TrimSpace(raw)
-				if !strings.HasPrefix(trimmed, "gs://") {
-					continue
-				}
-				b, p, valid := parseGSURI(trimmed)
-				if !valid {
-					return "", "", fmt.Errorf("PodSnapshot %q has invalid GCS URI in status.%s: %q", snapID, field, trimmed)
-				}
-				if !gcsPrefixMatchesSnapshotName(p, snapID) {
-					return "", "", fmt.Errorf("PodSnapshot %q status.%s location gs://%s/%s does not match expected snapshot name", snapID, field, b, p)
-				}
-				return b, p, nil
-			}
-			b, _ := status["gcsBucket"].(string)
-			p, _ := status["gcsPrefix"].(string)
-			b = strings.TrimSpace(b)
-			p = strings.Trim(strings.TrimSpace(p), "/")
-			if b != "" && p != "" {
-				if !gcsPrefixMatchesSnapshotName(p, snapID) {
-					return "", "", fmt.Errorf("PodSnapshot %q status.gcsBucket/gcsPrefix location gs://%s/%s does not match expected snapshot name", snapID, b, p)
-				}
-				return b, p, nil
-			}
-		}
-		if spec, ok := snap["spec"].(map[string]any); ok {
-			for _, field := range podSnapshotSpecURIFields {
-				raw, ok := spec[field].(string)
-				if !ok {
-					continue
-				}
-				trimmed := strings.TrimSpace(raw)
-				if !strings.HasPrefix(trimmed, "gs://") {
-					continue
-				}
-				b, p, valid := parseGSURI(trimmed)
-				if !valid {
-					return "", "", fmt.Errorf("PodSnapshot %q has invalid GCS URI in spec.%s: %q", snapID, field, trimmed)
-				}
-				if !gcsPrefixMatchesSnapshotName(p, snapID) {
-					return "", "", fmt.Errorf("PodSnapshot %q spec.%s location gs://%s/%s does not match expected snapshot name", snapID, field, b, p)
-				}
-				return b, p, nil
-			}
-		}
-	}
-	defaultBucket = strings.TrimSpace(defaultBucket)
-	if defaultBucket != "" && snapID != "" {
-		if !gcsPrefixMatchesSnapshotName(snapID, snapID) {
-			return "", "", fmt.Errorf("refusing GCS snapshot delete for invalid snapshot ID %q", snapID)
-		}
-		return defaultBucket, snapID, nil
-	}
-	return "", "", nil
-}
-
-func newDefaultGCSObjectDeleter(baseClient *http.Client) func(ctx context.Context, bucket, prefix string) error {
-	client := baseClient
-	if client == nil {
-		client = &http.Client{
-			Timeout: 30 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-	}
-	var tokens compute.TokenProvider = &compute.MetadataTokenProvider{Transport: client.Transport}
-	if file := strings.TrimSpace(os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")); file != "" {
-		if service, err := compute.LoadServiceAccountTokenProviderFromFile(file, nil); err == nil {
-			service.Scopes = []string{"https://www.googleapis.com/auth/devstorage.read_write"}
-			tokens = service
-		}
-	}
-	return func(ctx context.Context, bucket, prefix string) error {
-		bucket = strings.TrimSpace(bucket)
-		prefix = strings.Trim(strings.TrimSpace(prefix), "/")
-		if bucket == "" || prefix == "" {
-			return nil
-		}
-		tok, err := tokens.AccessToken(ctx)
-		if err != nil {
-			return fmt.Errorf("gcs snapshot cleanup auth: %w", err)
-		}
-		base := "https://storage.googleapis.com/storage/v1/b/" + url.PathEscape(bucket) + "/o"
-		query := url.Values{"prefix": {prefix}, "versions": {"true"}, "fields": {"items(name,generation),nextPageToken"}}
-		type gcsItem struct {
-			Name       string `json:"name"`
-			Generation string `json:"generation"`
-		}
-		var targets []gcsItem
-		seenPages := map[string]bool{}
-		for {
-			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, base+"?"+query.Encode(), nil)
-			if reqErr != nil {
-				return reqErr
-			}
-			req.Header.Set("Authorization", "Bearer "+tok)
-			resp, doErr := client.Do(req)
-			if doErr != nil {
-				return doErr
-			}
-			var page struct {
-				Items         []gcsItem `json:"items"`
-				NextPageToken string    `json:"nextPageToken"`
-			}
-			decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&page)
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusNotFound {
-				return nil
-			}
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 || decodeErr != nil {
-				return fmt.Errorf("list snapshot GCS objects %s/%s failed: status=%d err=%v", bucket, prefix, resp.StatusCode, decodeErr)
-			}
-			for _, item := range page.Items {
-				if gcsObjectMatchesSnapshotPrefix(item.Name, prefix) && item.Generation != "" {
-					targets = append(targets, item)
-				}
-			}
-			if page.NextPageToken == "" {
-				break
-			}
-			if seenPages[page.NextPageToken] {
-				return errors.New("gcs snapshot pagination cycle")
-			}
-			seenPages[page.NextPageToken] = true
-			query.Set("pageToken", page.NextPageToken)
-		}
-		for _, item := range targets {
-			q := url.Values{"generation": {item.Generation}, "ifGenerationMatch": {item.Generation}}
-			delReq, reqErr := http.NewRequestWithContext(ctx, http.MethodDelete, base+"/"+url.PathEscape(item.Name)+"?"+q.Encode(), nil)
-			if reqErr != nil {
-				return reqErr
-			}
-			delReq.Header.Set("Authorization", "Bearer "+tok)
-			delResp, delErr := client.Do(delReq)
-			if delErr != nil {
-				return delErr
-			}
-			_ = delResp.Body.Close()
-			if delResp.StatusCode == http.StatusNotFound {
-				continue
-			}
-			if delResp.StatusCode < 200 || delResp.StatusCode >= 300 {
-				return fmt.Errorf("delete snapshot GCS object %s/%s failed: status=%d", bucket, item.Name, delResp.StatusCode)
-			}
-		}
-		return nil
-	}
-}
-
 func (d *GKEPodSnapshotDriver) DeleteSnapshot(ctx context.Context, target GatewaySleepTarget, ref SnapshotRef) error {
 	ns := defaultNamespace(target.Namespace)
 
 	if snapID := strings.TrimSpace(ref.ID); snapID != "" {
-		if d.gcsDeleter != nil {
-			var snap map[string]any
-			found, err := d.client.Get(ctx, podSnapshotPath(ns, snapID), &snap)
-			if err != nil {
-				return fmt.Errorf("get PodSnapshot %s/%s before GCS delete: %w", ns, snapID, err)
-			}
-			var bucket, prefix string
-			if found {
-				bucket, prefix, err = extractPodSnapshotGCSLocation(snap, d.storageBucket, snapID)
-				if err != nil {
-					return fmt.Errorf("resolve backing GCS snapshot for %s/%s: %w", ns, snapID, err)
-				}
-			} else if d.storageBucket != "" {
-				if !gcsPrefixMatchesSnapshotName(snapID, snapID) {
-					return fmt.Errorf("refusing GCS snapshot delete for invalid snapshot ID %q", snapID)
-				}
-				bucket, prefix = d.storageBucket, snapID
-			}
-			if bucket != "" && prefix != "" {
-				if err := d.gcsDeleter(ctx, bucket, prefix); err != nil {
-					return fmt.Errorf("delete backing GCS snapshot %s/%s: %w", bucket, prefix, err)
-				}
-			}
-		}
 		if _, err := d.client.Delete(ctx, podSnapshotPath(ns, snapID), nil); err != nil {
 			return fmt.Errorf("delete PodSnapshot %s/%s: %w", ns, snapID, err)
 		}

@@ -63,11 +63,6 @@ func TestOwnerLedger(t *testing.T) {
 	schedule["requesterSenderId"] = mm
 	s.schedule.Grant["accountId"] = "other"
 	check("/schedules/verify", schedule, 200, "schedule_ledger_mismatch")
-	// Omitting jobId (even with valid requesterSenderId) must be rejected 400 and never bypass GatewayTicket verification.
-	noJob := map[string]any{"agentId": agent, "ownerUid": uid, "gatewayId": "gw1", "accountId": "alice-coach", "routeKind": "user", "routeId": mm, "requesterSenderId": mm}
-	check("/schedules/verify", noJob, 400, "invalid_schedule_verification_input")
-	noJob["jobId"] = ""
-	check("/schedules/verify", noJob, 400, "invalid_schedule_verification_input")
 	for i := 0; i < 2; i++ {
 		if r := productCall(h, "DELETE", "/schedules/gw1/"+agent+"/daily", ""); r.Code != 204 {
 			t.Fatal(r.Body)

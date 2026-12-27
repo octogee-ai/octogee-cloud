@@ -84,22 +84,6 @@ func (d *deploymentReconciler) renderVMRelease(ctx context.Context, root platfor
 	if err != nil {
 		return nil, err
 	}
-	if d.k8s != nil {
-		effectiveSecretName := strings.TrimSpace(opts.TurnCapabilitySecretName)
-		if effectiveSecretName == "" {
-			effectiveSecretName = kube.DefaultGatewayTurnCapabilitySecretName(root.GatewayID)
-		}
-		opts.TurnCapabilitySecretName = effectiveSecretName
-		pubPEM, kid, err := (&kube.AuthSecretEnsurer{Client: d.k8s}).EnsureGatewayTurnCapabilitySecretNamed(ctx, opts.Namespace, root.GatewayID, effectiveSecretName)
-		if err != nil {
-			return nil, err
-		}
-		if d.store != nil && pubPEM != "" {
-			if err := d.store.Gateways.PutTurnCapabilityKey(ctx, root.GatewayID, kid, pubPEM, d.now().UnixMilli()); err != nil {
-				return nil, err
-			}
-		}
-	}
 	args, err := helm.BuildTemplateArgs(opts, helm.ReleaseNameForGateway(root.GatewayID), "")
 	if err != nil {
 		return nil, err

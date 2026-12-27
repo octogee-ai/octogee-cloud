@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
-	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
 func bundleFixture(t *testing.T) RuntimeBundleInput {
@@ -243,51 +242,5 @@ func TestRuntimeBundleTurnCapabilityKeyIsolation(t *testing.T) {
 	)
 	if _, err := RenderRuntimeBundle(t.Context(), in, badManifest); err == nil || !strings.Contains(err.Error(), "VM environment reference refused for TURN_CAPABILITY_SIGNING_KEY") {
 		t.Fatalf("expected gateway container secret ref to be refused, got %v", err)
-	}
-
-	// Per-gateway gateway-turn-capability-<gatewayId> secret is accepted for gateway-edge and refused for gateway.
-	perGWSecretName := kube.DefaultGatewayTurnCapabilitySecretName(in.Options.GatewayID)
-	perGWManifest := strings.ReplaceAll(optManifest, "name: gateway-turn-capability\n", "name: "+perGWSecretName+"\n")
-	inPerGW := in
-	inPerGW.ReadSecret = func(_ context.Context, name, key string) (string, error) {
-		if name == perGWSecretName && key == "private-key" {
-			return "per-gateway-private-key", nil
-		}
-		return "fixture-" + key, nil
-	}
-	perGWBundle, err := RenderRuntimeBundle(t.Context(), inPerGW, perGWManifest)
-	if err != nil {
-		t.Fatalf("RenderRuntimeBundle with per-gateway turn capability secret failed: %v", err)
-	}
-	var foundEdgePerGW bool
-	for _, raw := range perGWBundle["containers"].([]any) {
-		m, _ := raw.(map[string]any)
-		if m["name"] == "gateway-edge" && m["env"].(map[string]any)["TURN_CAPABILITY_SIGNING_KEY"] == "per-gateway-private-key" {
-			foundEdgePerGW = true
-		}
-	}
-	if !foundEdgePerGW {
-		t.Fatal("expected gateway-edge to receive per-gateway TURN_CAPABILITY_SIGNING_KEY")
-	}
-}
-
-func TestRenderRuntimeBundleProjectsAllowPasswordlessSudo(t *testing.T) {
-	in := bundleFixture(t)
-	defaultBundle, err := RenderRuntimeBundle(t.Context(), in, fixtureManifest(in))
-	if err != nil {
-		t.Fatalf("RenderRuntimeBundle default: %v", err)
-	}
-	if _, present := defaultBundle["allowPasswordlessSudo"]; present {
-		t.Fatalf("expected allowPasswordlessSudo omitted by default, got %v", defaultBundle["allowPasswordlessSudo"])
-	}
-
-	inOptIn := bundleFixture(t)
-	inOptIn.Options.UserAccess = map[string]any{"allowPasswordlessSudo": true}
-	optInBundle, err := RenderRuntimeBundle(t.Context(), inOptIn, fixtureManifest(inOptIn))
-	if err != nil {
-		t.Fatalf("RenderRuntimeBundle opt-in: %v", err)
-	}
-	if optInBundle["allowPasswordlessSudo"] != true {
-		t.Fatalf("expected allowPasswordlessSudo=true in bundle, got %v", optInBundle["allowPasswordlessSudo"])
 	}
 }

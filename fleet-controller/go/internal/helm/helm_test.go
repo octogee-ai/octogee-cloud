@@ -2,13 +2,7 @@ package helm
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
@@ -88,7 +81,6 @@ func TestBuildUpgradeArgsForAnIsolatedGateway(t *testing.T) {
 		"--force-conflicts",
 		"--take-ownership",
 		"--set-string imageTag=12345",
-		"--set-string turnCapability.secretName=gateway-turn-capability-gw-s-0a1b2c3d",
 		"--wait",
 	} {
 		if !strings.Contains(joined, want) {
@@ -312,156 +304,5 @@ func TestBuildUpgradeArgsPassesControlPlaneNamespaceWhenIsolated(t *testing.T) {
 	}
 	if strings.Contains(joined, "mattermost.control-plane-gateways.svc.cluster.local") {
 		t.Fatalf("mmInternalUrl must not target the isolated gateway namespace: %s", joined)
-	}
-}
-
-func makeTestTurnSecret(t *testing.T, name, namespace string) (doc map[string]any, pubPEM, kid string) {
-	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pubDER, err := x509.MarshalPKIXPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	privPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER})
-	pubPEM = string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))
-	kid = turncap.KeyIDFromPublicKey(pub)
-	doc = map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Secret",
-		"metadata":   map[string]any{"name": name, "namespace": namespace},
-		"type":       "Opaque",
-		"data": map[string]string{
-			"private-key": base64.StdEncoding.EncodeToString(privPEM),
-			"public-key":  base64.StdEncoding.EncodeToString([]byte(pubPEM)),
-			"kid":         base64.StdEncoding.EncodeToString([]byte(kid)),
-		},
-	}
-	return doc, pubPEM, kid
-}
-
-func TestUpsertInstanceUsesCustomTurnCapabilitySecretName(t *testing.T) {
-	const (
-		ns           = "octogee"
-		gatewayID    = "gw-1"
-		customSecret = "custom-turn-cap-secret"
-	)
-	defaultSecret := kube.DefaultGatewayTurnCapabilitySecretName(gatewayID)
-	customDoc, customPubPEM, customKID := makeTestTurnSecret(t, customSecret, ns)
-	defaultDoc, defaultPubPEM, defaultKID := makeTestTurnSecret(t, defaultSecret, ns)
-	if customKID == defaultKID {
-		t.Fatal("test keypairs must differ")
-	}
-
-	secrets := map[string]map[string]any{
-		"/api/v1/namespaces/" + ns + "/secrets/" + customSecret:  customDoc,
-		"/api/v1/namespaces/" + ns + "/secrets/" + defaultSecret: defaultDoc,
-	}
-	var gotPaths []string
-	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		gotPaths = append(gotPaths, req.Method+" "+req.URL.Path)
-		rec := httptest.NewRecorder()
-		rec.Header().Set("Content-Type", "application/json")
-		switch req.Method {
-		case http.MethodGet:
-			if doc, ok := secrets[req.URL.Path]; ok {
-				rec.WriteHeader(http.StatusOK)
-				_ = json.NewEncoder(rec).Encode(doc)
-				return rec.Result(), nil
-			}
-			rec.WriteHeader(http.StatusNotFound)
-			return rec.Result(), nil
-		case http.MethodPost:
-			var body map[string]any
-			raw, _ := io.ReadAll(req.Body)
-			_ = json.Unmarshal(raw, &body)
-			meta, _ := body["metadata"].(map[string]any)
-			name, _ := meta["name"].(string)
-			secrets[req.URL.Path+"/"+name] = body
-			rec.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(rec).Encode(body)
-			return rec.Result(), nil
-		default:
-			rec.WriteHeader(http.StatusMethodNotAllowed)
-			return rec.Result(), nil
-		}
-	})
-	tr, err := kube.NewRoundTripperTransport((&url.URL{Scheme: "https", Host: "kubernetes.default.svc"}).String(), "tok", rt, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := kube.NewClient(ns, tr)
-
-	var (
-		regGW, regPub, regKID string
-		regCalls              int
-		helmArgs              []string
-	)
-	runner := NewSubprocessRunner(RunnerDeps{
-		AuthEnsurer: &kube.AuthSecretEnsurer{Client: client},
-		RegisterTurnPublicKey: func(_ context.Context, gwID, pubPEM, kid string) error {
-			regCalls++
-			regGW, regPub, regKID = gwID, pubPEM, kid
-			return nil
-		},
-		RunHelm: func(_ context.Context, args []string, _ int) (SubprocessResult, error) {
-			if len(args) > 0 && args[0] == "status" {
-				return SubprocessResult{Code: 1, Stderr: "release: not found"}, nil
-			}
-			if len(args) > 0 && args[0] == "upgrade" {
-				helmArgs = args
-			}
-			return SubprocessResult{Code: 0}, nil
-		},
-	})
-
-	err = runner.UpsertInstance(context.Background(), UpsertInstanceOpts{
-		Namespace:                ns,
-		GatewayID:                gatewayID,
-		ImageRepository:          "ghcr.io/octogee-ai/gateway",
-		ImageTag:                 "sha-abc",
-		ChartPath:                "/charts/gw",
-		GatewayClass:             "isolated",
-		TurnCapabilitySecretName: "  " + customSecret + "  ",
-	})
-	if err != nil {
-		t.Fatalf("UpsertInstance with custom TurnCapabilitySecretName failed: %v", err)
-	}
-	if regCalls != 1 || regGW != gatewayID || regPub != customPubPEM || regKID != customKID {
-		t.Fatalf("registered wrong key: calls=%d gw=%q kid=%q want=%q", regCalls, regGW, regKID, customKID)
-	}
-	if !strings.Contains(strings.Join(helmArgs, " "), "--set-string turnCapability.secretName="+customSecret) {
-		t.Fatalf("helm upgrade did not receive trimmed custom secretName: %v", helmArgs)
-	}
-	for _, p := range gotPaths {
-		if strings.Contains(p, defaultSecret) {
-			t.Fatalf("must not touch default secret when custom override is set: %v", gotPaths)
-		}
-	}
-
-	// Empty override still resolves and registers the default per-gateway secret.
-	regCalls, gotPaths, helmArgs = 0, nil, nil
-	err = runner.UpsertInstance(context.Background(), UpsertInstanceOpts{
-		Namespace:       ns,
-		GatewayID:       gatewayID,
-		ImageRepository: "ghcr.io/octogee-ai/gateway",
-		ImageTag:        "sha-abc",
-		ChartPath:       "/charts/gw",
-		GatewayClass:    "isolated",
-	})
-	if err != nil {
-		t.Fatalf("UpsertInstance with default TurnCapabilitySecretName failed: %v", err)
-	}
-	if regCalls != 1 || regPub != defaultPubPEM || regKID != defaultKID {
-		t.Fatalf("registered wrong default key: calls=%d kid=%q want=%q", regCalls, regKID, defaultKID)
-	}
-	if !strings.Contains(strings.Join(helmArgs, " "), "--set-string turnCapability.secretName="+defaultSecret) {
-		t.Fatalf("helm upgrade did not receive default secretName: %v", helmArgs)
 	}
 }

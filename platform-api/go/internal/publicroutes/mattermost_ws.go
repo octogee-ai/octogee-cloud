@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,7 +16,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/ws"
@@ -33,7 +31,6 @@ const (
 	defaultMMWSInitialAuthTimeout        = 15 * time.Second
 	defaultMMWSReadIdle                  = 90 * time.Second
 	defaultMMWSPingInterval              = 30 * time.Second
-	defaultMMWSWriteTimeout              = 10 * time.Second
 	wsCloseGoingAway                     = 1001
 	wsClosePolicyViolation               = 1008
 
@@ -45,52 +42,37 @@ const (
 var mmWSLocalhostOriginRe = regexp.MustCompile(`^http://localhost:\d+$`)
 
 type MattermostWSDeps struct {
-	MMInternalURL           string
-	AllowedOrigins          []string
-	AllowLocalOrigins       bool
-	Getenv                  func(string) string
-	DialContext             func(ctx context.Context, network, addr string) (net.Conn, error)
-	ShutdownCtx             context.Context
-	MaxPayloadBytes         int64
-	MaxConnections          int
-	MaxConnsPerIP           int
-	UpgradeLimiter          *middleware.RateLimiter
-	InitialAuthTimeout      time.Duration
-	PreAuthDeadline         time.Duration
-	ReadIdleTimeout         time.Duration
-	IdleTimeout             time.Duration
-	PingInterval            time.Duration
-	WriteTimeout            time.Duration
-	UpstreamDialTimeout     time.Duration
-	VerifyToken             middleware.TokenVerifier
-	RequireUpgradeAuth      bool
-	Store                   MattermostUserStore
-	VerifyAuthChallenge     func(ctx context.Context, token string) error
-	VerifyAuthChallengeUser func(ctx context.Context, token string) (string, error)
-	Logger                  *servicelogger.Logger
+	MMInternalURL       string
+	AllowedOrigins      []string
+	AllowLocalOrigins   bool
+	Getenv              func(string) string
+	DialContext         func(ctx context.Context, network, addr string) (net.Conn, error)
+	ShutdownCtx         context.Context
+	MaxPayloadBytes     int64
+	MaxConnections      int
+	MaxConnsPerIP       int
+	UpgradeLimiter      *middleware.RateLimiter
+	InitialAuthTimeout  time.Duration
+	PingInterval        time.Duration
+	ReadIdleTimeout     time.Duration
+	UpstreamDialTimeout time.Duration
+	Logger              *servicelogger.Logger
 }
 
 type MattermostWSProxy struct {
-	mmWSURL                 string
-	allowed                 map[string]struct{}
-	allowLocal              func() bool
-	dialContext             func(ctx context.Context, network, addr string) (net.Conn, error)
-	maxPayload              int64
-	maxConnections          int
-	maxConnsPerIP           int
-	upgradeLimiter          *middleware.RateLimiter
-	initialAuthTimeout      time.Duration
-	enforcePreAuth          bool
-	pingInterval            time.Duration
-	readIdleTimeout         time.Duration
-	writeTimeout            time.Duration
-	dialTimeout             time.Duration
-	verifyToken             middleware.TokenVerifier
-	requireUpgradeAuth      bool
-	store                   MattermostUserStore
-	verifyAuthChallenge     func(ctx context.Context, token string) error
-	verifyAuthChallengeUser func(ctx context.Context, token string) (string, error)
-	logger                  *servicelogger.Logger
+	mmWSURL            string
+	allowed            map[string]struct{}
+	allowLocal         func() bool
+	dialContext        func(ctx context.Context, network, addr string) (net.Conn, error)
+	maxPayload         int64
+	maxConnections     int
+	maxConnsPerIP      int
+	upgradeLimiter     *middleware.RateLimiter
+	initialAuthTimeout time.Duration
+	pingInterval       time.Duration
+	readIdleTimeout    time.Duration
+	dialTimeout        time.Duration
+	logger             *servicelogger.Logger
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -227,15 +209,9 @@ func NewMattermostWSProxy(deps MattermostWSDeps) *MattermostWSProxy {
 
 	initialAuthTimeout := deps.InitialAuthTimeout
 	if initialAuthTimeout <= 0 {
-		initialAuthTimeout = deps.PreAuthDeadline
-	}
-	if initialAuthTimeout <= 0 {
 		initialAuthTimeout = defaultMMWSInitialAuthTimeout
 	}
 	readIdle := deps.ReadIdleTimeout
-	if readIdle <= 0 {
-		readIdle = deps.IdleTimeout
-	}
 	if readIdle <= 0 {
 		readIdle = defaultMMWSReadIdle
 	}
@@ -251,15 +227,10 @@ func NewMattermostWSProxy(deps MattermostWSDeps) *MattermostWSProxy {
 			pingInterval = max(readIdle/2, time.Nanosecond)
 		}
 	}
-	writeTimeout := deps.WriteTimeout
-	if writeTimeout <= 0 {
-		writeTimeout = defaultMMWSWriteTimeout
-	}
 	dialTimeout := deps.UpstreamDialTimeout
 	if dialTimeout <= 0 {
 		dialTimeout = defaultMMWSDialTimeout
 	}
-	enforcePreAuth := deps.VerifyAuthChallenge != nil || deps.VerifyAuthChallengeUser != nil || deps.InitialAuthTimeout > 0 || deps.PreAuthDeadline > 0
 	parentCtx := deps.ShutdownCtx
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -272,26 +243,19 @@ func NewMattermostWSProxy(deps MattermostWSDeps) *MattermostWSProxy {
 		allowLocal: func() bool {
 			return deps.AllowLocalOrigins || (getenv != nil && getenv("OCTOGEE_ALLOW_LOCAL_ORIGINS") == "true")
 		},
-		dialContext:             deps.DialContext,
-		maxPayload:              maxPayload,
-		maxConnections:          maxConns,
-		maxConnsPerIP:           maxConnsPerIP,
-		upgradeLimiter:          upgradeLimiter,
-		initialAuthTimeout:      initialAuthTimeout,
-		enforcePreAuth:          enforcePreAuth,
-		pingInterval:            pingInterval,
-		readIdleTimeout:         readIdle,
-		writeTimeout:            writeTimeout,
-		dialTimeout:             dialTimeout,
-		verifyToken:             deps.VerifyToken,
-		requireUpgradeAuth:      deps.RequireUpgradeAuth,
-		store:                   deps.Store,
-		verifyAuthChallenge:     deps.VerifyAuthChallenge,
-		verifyAuthChallengeUser: deps.VerifyAuthChallengeUser,
-		logger:                  deps.Logger,
-		ctx:                     ctx,
-		cancel:                  cancel,
-		activePerIP:             make(map[string]int),
+		dialContext:        deps.DialContext,
+		maxPayload:         maxPayload,
+		maxConnections:     maxConns,
+		maxConnsPerIP:      maxConnsPerIP,
+		upgradeLimiter:     upgradeLimiter,
+		initialAuthTimeout: initialAuthTimeout,
+		pingInterval:       pingInterval,
+		readIdleTimeout:    readIdle,
+		dialTimeout:        dialTimeout,
+		logger:             deps.Logger,
+		ctx:                ctx,
+		cancel:             cancel,
+		activePerIP:        make(map[string]int),
 	}
 }
 
@@ -309,18 +273,6 @@ func mattermostWSClientKey(r *http.Request) string {
 		return "unknown"
 	}
 	return key
-}
-
-func extractBearerTokenFromHeader(r *http.Request) (string, bool) {
-	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	if auth == "" {
-		return "", false
-	}
-	parts := strings.SplitN(auth, " ", 2)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "bearer") {
-		return "", true
-	}
-	return strings.TrimSpace(parts[1]), true
 }
 
 func extractUpstreamAuthHeaders(r *http.Request) http.Header {
@@ -380,48 +332,6 @@ func (p *MattermostWSProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		ws.RejectHTTP(w, http.StatusBadGateway, "Chat service misconfigured")
 		return
-	}
-
-	var upgradeUser middleware.AuthUser
-	upgradeAuthed := false
-	if p.verifyToken != nil {
-		bearerTok, hasAuth := extractBearerTokenFromHeader(r)
-		if hasAuth || p.requireUpgradeAuth {
-			if bearerTok == "" {
-				ws.RejectHTTP(w, http.StatusUnauthorized, "Unauthorized")
-				return
-			}
-			authUser, err := p.verifyToken(r.Context(), bearerTok)
-			if err != nil {
-				if errors.Is(err, middleware.ErrIdentityService) {
-					ws.RejectHTTP(w, http.StatusServiceUnavailable, "Authentication unavailable")
-					return
-				}
-				ws.RejectHTTP(w, http.StatusUnauthorized, "Unauthorized")
-				return
-			}
-			if strings.TrimSpace(authUser.UID) == "" {
-				ws.RejectHTTP(w, http.StatusUnauthorized, "Unauthorized")
-				return
-			}
-			if p.store == nil && p.hasChallengeVerifier() {
-				ws.RejectHTTP(w, http.StatusServiceUnavailable, "Authentication unavailable")
-				return
-			}
-			if p.store != nil {
-				rec, err := p.store.GetUser(r.Context(), authUser.UID)
-				if err != nil {
-					ws.RejectHTTP(w, http.StatusServiceUnavailable, "Authentication unavailable")
-					return
-				}
-				if rec == nil || !UserAllowsInteractive(rec) {
-					ws.RejectHTTP(w, http.StatusForbidden, "Forbidden")
-					return
-				}
-			}
-			upgradeUser = authUser
-			upgradeAuthed = true
-		}
 	}
 
 	p.mu.Lock()
@@ -488,7 +398,7 @@ func (p *MattermostWSProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ws.RejectHTTP(w, http.StatusBadRequest, "Bad Request")
 		return
 	}
-	go p.runBridge(browser, clientKey, upstreamHeaders, upgradeAuthed, upgradeUser.UID)
+	go p.runBridge(browser, clientKey, upstreamHeaders)
 }
 
 func relayCloseCode(code int) int {
@@ -498,10 +408,7 @@ func relayCloseCode(code int) int {
 	return wsCloseGoingAway
 }
 
-func writeRelayedFrame(dst *ws.Conn, op byte, data []byte, writeTimeout time.Duration) error {
-	if writeTimeout > 0 {
-		_ = dst.SetWriteDeadline(time.Now().Add(writeTimeout))
-	}
+func writeRelayedFrame(dst *ws.Conn, op byte, data []byte) error {
 	if op == ws.OpBinary {
 		return dst.WriteBinary(data)
 	}
@@ -526,60 +433,7 @@ func isTimeoutError(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
-type mmWSAuthChallenge struct {
-	Action string          `json:"action"`
-	Data   json.RawMessage `json:"data"`
-}
-
-func parseMattermostWSAuthChallenge(op byte, data []byte) (string, bool) {
-	if op != ws.OpText || len(data) == 0 {
-		return "", false
-	}
-	var env mmWSAuthChallenge
-	if json.Unmarshal(data, &env) != nil {
-		return "", false
-	}
-	if !strings.EqualFold(strings.TrimSpace(env.Action), "authentication_challenge") {
-		return "", false
-	}
-	var payload struct {
-		Token string `json:"token"`
-	}
-	if len(env.Data) > 0 && json.Unmarshal(env.Data, &payload) == nil {
-		return strings.TrimSpace(payload.Token), true
-	}
-	return "", true
-}
-
-func (p *MattermostWSProxy) hasChallengeVerifier() bool {
-	return p.verifyAuthChallenge != nil || p.verifyAuthChallengeUser != nil
-}
-
-func (p *MattermostWSProxy) checkChallenge(ctx context.Context, token, expectedUID string) (string, error) {
-	var verifiedUID string
-	if p.verifyAuthChallengeUser != nil {
-		uid, err := p.verifyAuthChallengeUser(ctx, token)
-		if err != nil {
-			return "", err
-		}
-		uid = strings.TrimSpace(uid)
-		if uid == "" {
-			return "", errors.New("missing verified challenge user")
-		}
-		if expectedUID != "" && uid != expectedUID {
-			return "", errors.New("challenge identity mismatch")
-		}
-		verifiedUID = uid
-	}
-	if p.verifyAuthChallenge != nil {
-		if err := p.verifyAuthChallenge(ctx, token); err != nil {
-			return "", err
-		}
-	}
-	return verifiedUID, nil
-}
-
-func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstreamHeaders http.Header, upgradeAuthed bool, upgradeUID string) {
+func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstreamHeaders http.Header) {
 	defer p.releaseConn(clientKey)
 
 	bridgeCtx, cancelBridge := context.WithCancel(p.ctx)
@@ -591,9 +445,6 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 		closed    bool
 		authState atomic.Int32
 	)
-	if upgradeAuthed || !p.enforcePreAuth {
-		authState.Store(authStateAuthed)
-	}
 	isAuthed := func() bool {
 		return authState.Load() == authStateAuthed
 	}
@@ -609,16 +460,18 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 		mu.Unlock()
 
 		cancelBridge()
-		if browserCode > 0 {
-			_ = browser.SetWriteDeadline(time.Now().Add(p.writeTimeout))
-			_ = browser.WriteClose(relayCloseCode(browserCode), browserReason)
+		if browserCode == 0 {
+			_ = browser.Close()
 		}
-		_ = browser.Close()
-		if up != nil {
-			if upstreamCode > 0 {
-				_ = up.SetWriteDeadline(time.Now().Add(p.writeTimeout))
-				_ = up.WriteClose(relayCloseCode(upstreamCode), upstreamReason)
-			}
+		if up != nil && upstreamCode == 0 {
+			_ = up.Close()
+		}
+		if browserCode > 0 {
+			_ = browser.WriteClose(relayCloseCode(browserCode), browserReason)
+			_ = browser.Close()
+		}
+		if up != nil && upstreamCode > 0 {
+			_ = up.WriteClose(relayCloseCode(upstreamCode), upstreamReason)
 			_ = up.Close()
 		}
 	}
@@ -636,63 +489,14 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 	}
 	browser.SetOnPong(refreshBrowserDeadline)
 	browser.SetOnPing(refreshBrowserDeadline)
+	_ = browser.SetReadDeadline(time.Now().Add(p.initialAuthTimeout))
 
-	var authTimer *time.Timer
-	if !isAuthed() {
-		_ = browser.SetReadDeadline(time.Now().Add(p.initialAuthTimeout))
-		authTimer = time.AfterFunc(p.initialAuthTimeout, func() {
-			if authState.CompareAndSwap(authStatePending, authStateTimedOut) {
-				closeBoth(wsClosePolicyViolation, "auth_timeout", wsCloseGoingAway, "auth_timeout")
-			}
-		})
-		defer authTimer.Stop()
-	} else {
-		_ = browser.SetReadDeadline(time.Now().Add(p.readIdleTimeout))
-	}
-
-	var pendingOp byte
-	var pendingData []byte
-	hasPendingFrame := false
-	expectedUID := strings.TrimSpace(upgradeUID)
-
-	if p.hasChallengeVerifier() && !upgradeAuthed {
-		op, data, rerr := browser.ReadMessage()
-		if rerr != nil {
-			var ce *ws.CloseError
-			if errors.As(rerr, &ce) {
-				closeBoth(0, "", 0, "")
-				return
-			}
-			if isTimeoutError(rerr) {
-				closeBoth(wsClosePolicyViolation, "auth_timeout", 0, "")
-				return
-			}
-			closeBoth(wsClosePolicyViolation, "authentication_required", 0, "")
-			return
+	authTimer := time.AfterFunc(p.initialAuthTimeout, func() {
+		if authState.CompareAndSwap(authStatePending, authStateTimedOut) {
+			closeBoth(wsClosePolicyViolation, "auth_timeout", wsCloseGoingAway, "auth_timeout")
 		}
-		token, isChallenge := parseMattermostWSAuthChallenge(op, data)
-		if !isChallenge || token == "" {
-			closeBoth(wsClosePolicyViolation, "authentication_required", 0, "")
-			return
-		}
-		authCtx, cancelAuth := context.WithTimeout(bridgeCtx, p.initialAuthTimeout)
-		verifiedUID, aErr := p.checkChallenge(authCtx, token, expectedUID)
-		cancelAuth()
-		if aErr != nil {
-			closeBoth(wsClosePolicyViolation, "unauthorized", 0, "")
-			return
-		}
-		if expectedUID == "" && verifiedUID != "" {
-			expectedUID = verifiedUID
-		}
-		authState.Store(authStateAuthed)
-		if authTimer != nil {
-			authTimer.Stop()
-		}
-		pendingOp = op
-		pendingData = data
-		hasPendingFrame = true
-	}
+	})
+	defer authTimer.Stop()
 
 	dialCtx, cancelDial := context.WithTimeout(bridgeCtx, p.dialTimeout)
 	up, err := ws.Dial(dialCtx, p.mmWSURL, ws.DialOptions{
@@ -730,17 +534,6 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 	upstream = up
 	mu.Unlock()
 
-	if isAuthed() {
-		_ = browser.SetReadDeadline(time.Now().Add(p.readIdleTimeout))
-		_ = up.SetReadDeadline(time.Now().Add(p.readIdleTimeout))
-	}
-	if hasPendingFrame {
-		if werr := writeRelayedFrame(up, pendingOp, pendingData, p.writeTimeout); werr != nil {
-			closeBoth(wsCloseGoingAway, "upstream_closed", 0, "")
-			return
-		}
-	}
-
 	pingDone := make(chan struct{})
 	go func() {
 		defer close(pingDone)
@@ -754,12 +547,10 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 				if !isAuthed() {
 					continue
 				}
-				_ = up.SetWriteDeadline(time.Now().Add(p.writeTimeout))
 				if err := up.WritePing(nil); err != nil {
 					closeBoth(wsCloseGoingAway, "upstream_ping_failed", 0, "")
 					return
 				}
-				_ = browser.SetWriteDeadline(time.Now().Add(p.writeTimeout))
 				if err := browser.WritePing(nil); err != nil {
 					closeBoth(0, "", wsCloseGoingAway, "browser_ping_failed")
 					return
@@ -785,15 +576,13 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 			refreshUpstreamDeadline()
 			if authState.Load() == authStatePending && isMattermostHelloFrame(op, data) {
 				if authState.CompareAndSwap(authStatePending, authStateAuthed) {
-					if authTimer != nil {
-						authTimer.Stop()
-					}
+					authTimer.Stop()
 					deadline := time.Now().Add(p.readIdleTimeout)
 					_ = browser.SetReadDeadline(deadline)
 					_ = up.SetReadDeadline(deadline)
 				}
 			}
-			if werr := writeRelayedFrame(browser, op, data, p.writeTimeout); werr != nil {
+			if werr := writeRelayedFrame(browser, op, data); werr != nil {
 				closeBoth(0, "", wsCloseGoingAway, "downstream_closed")
 				return
 			}
@@ -820,28 +609,7 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 		if isAuthed() {
 			refreshBrowserDeadline()
 		}
-		if p.hasChallengeVerifier() {
-			if token, isChallenge := parseMattermostWSAuthChallenge(op, data); isChallenge {
-				if token == "" {
-					closeBoth(wsClosePolicyViolation, "unauthorized", wsCloseGoingAway, "unauthorized")
-					break
-				}
-				authCtx, cancelAuth := context.WithTimeout(bridgeCtx, p.initialAuthTimeout)
-				verifiedUID, aErr := p.checkChallenge(authCtx, token, expectedUID)
-				cancelAuth()
-				if aErr != nil {
-					closeBoth(wsClosePolicyViolation, "unauthorized", wsCloseGoingAway, "unauthorized")
-					break
-				}
-				if expectedUID == "" && verifiedUID != "" {
-					expectedUID = verifiedUID
-				}
-				if isAuthed() {
-					refreshBrowserDeadline()
-				}
-			}
-		}
-		if werr := writeRelayedFrame(up, op, data, p.writeTimeout); werr != nil {
+		if werr := writeRelayedFrame(up, op, data); werr != nil {
 			closeBoth(wsCloseGoingAway, "upstream_closed", 0, "")
 			break
 		}
@@ -849,92 +617,4 @@ func (p *MattermostWSProxy) runBridge(browser *ws.Conn, clientKey string, upstre
 
 	<-upDone
 	<-pingDone
-}
-
-// MattermostUserStore resolves user lifecycle state for Mattermost WebSocket connections.
-type MattermostUserStore interface {
-	GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
-}
-
-// MattermostChallengeStore resolves users for Mattermost WebSocket authentication challenges.
-type MattermostChallengeStore interface {
-	MattermostUserStore
-	FindUserByMattermostUserID(ctx context.Context, mmUserID string) (*platformstate.PlatformUserRecord, error)
-}
-
-// NewMattermostWSChallengeUserVerifier verifies that a Mattermost WS authentication_challenge
-// token belongs to an active, non-suspended Octogee user and returns that user's Octogee UID.
-func NewMattermostWSChallengeUserVerifier(mmInternalURL string, cache *MMCredsCache, store MattermostChallengeStore, client *http.Client) func(ctx context.Context, token string) (string, error) {
-	base := strings.TrimRight(strings.TrimSpace(mmInternalURL), "/")
-	if client == nil {
-		client = &http.Client{
-			Timeout: 5 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-	}
-	return func(ctx context.Context, token string) (string, error) {
-		token = strings.TrimSpace(token)
-		if token == "" || store == nil {
-			return "", errors.New("missing token or store")
-		}
-		if cache != nil {
-			if uid, _, ok := cache.LookupByToken(token); ok {
-				rec, err := store.GetUser(ctx, uid)
-				if err != nil {
-					return "", err
-				}
-				if rec == nil || !UserAllowsInteractive(rec) {
-					cache.Delete(uid)
-					return "", errors.New("account inactive")
-				}
-				if strings.TrimSpace(rec.UID) != "" {
-					return rec.UID, nil
-				}
-				return uid, nil
-			}
-		}
-		if base == "" {
-			return "", errors.New("mattermost URL misconfigured")
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v4/users/me", nil)
-		if err != nil {
-			return "", err
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		resp, err := client.Do(req)
-		if err != nil {
-			return "", err
-		}
-		defer resp.Body.Close()
-		var me struct {
-			ID      string `json:"id"`
-			Deleted int64  `json:"delete_at"`
-		}
-		if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&me) != nil || me.ID == "" || me.Deleted != 0 {
-			return "", errors.New("invalid mattermost token")
-		}
-		rec, err := store.FindUserByMattermostUserID(ctx, me.ID)
-		if err != nil {
-			return "", err
-		}
-		if rec == nil || strings.TrimSpace(rec.UID) == "" || !UserAllowsInteractive(rec) {
-			return "", errors.New("account inactive")
-		}
-		if cache != nil {
-			cache.Set(rec.UID, token, me.ID)
-		}
-		return rec.UID, nil
-	}
-}
-
-// NewMattermostWSChallengeVerifier verifies that a Mattermost WS authentication_challenge
-// token belongs to an active, non-suspended Octogee user before allowing upstream relay.
-func NewMattermostWSChallengeVerifier(mmInternalURL string, cache *MMCredsCache, store MattermostChallengeStore, client *http.Client) func(ctx context.Context, token string) error {
-	verifyUser := NewMattermostWSChallengeUserVerifier(mmInternalURL, cache, store, client)
-	return func(ctx context.Context, token string) error {
-		_, err := verifyUser(ctx, token)
-		return err
-	}
 }

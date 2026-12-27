@@ -139,8 +139,9 @@ describe("charts/octogee-gateway/ — revision-aware render (revisionId != gatew
     expect(out).not.toContain("gateway-auth-token-default-r7");
   });
 
-  it("omits PodDisruptionBudget for single-replica isolated gateway revisions", () => {
-    expect(byKind(helmTemplate({ ...REVISION, profile: "isolated" }), "PodDisruptionBudget")).toHaveLength(0);
+  it("names an isolated gateway PodDisruptionBudget by revisionId", () => {
+    const pdb = byKind(helmTemplate({ ...REVISION, profile: "isolated" }), "PodDisruptionBudget")[0];
+    expect(pdb?.metadata?.name).toBe("octogee-gateway-default-r7");
   });
 });
 

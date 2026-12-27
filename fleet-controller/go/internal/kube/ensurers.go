@@ -3,22 +3,17 @@ package kube
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"io"
 	"maps"
 	"net/http"
 	"strings"
-
-	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
-	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 )
 
 const WorkloadIdentityAnnotation = "iam.gke.io/gcp-service-account"
@@ -158,127 +153,6 @@ func (e *AuthSecretEnsurer) EnsureGatewayAuthSecret(ctx context.Context, namespa
 	return token, nil
 }
 
-func DefaultGatewayTurnCapabilitySecretName(gatewayID string) string {
-	return "gateway-turn-capability-" + gatewayID
-}
-
-func encodeTurnKeyPairPEM(pub ed25519.PublicKey, priv ed25519.PrivateKey) (pubPEM, privPEM string, err error) {
-	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		return "", "", err
-	}
-	pubDER, err := x509.MarshalPKIXPublicKey(pub)
-	if err != nil {
-		return "", "", err
-	}
-	privBlock := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER})
-	pubBlock := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
-	return string(pubBlock), string(privBlock), nil
-}
-
-func parseExistingTurnCapabilitySecret(obj map[string]any) (pubPEM, kid string, ok bool) {
-	data, _ := obj["data"].(map[string]any)
-	encPriv, _ := data["private-key"].(string)
-	if encPriv == "" {
-		return "", "", false
-	}
-	rawPriv, err := base64.StdEncoding.DecodeString(encPriv)
-	if err != nil {
-		return "", "", false
-	}
-	priv, err := turncap.ParsePrivateKeyPEM(string(rawPriv))
-	if err != nil {
-		return "", "", false
-	}
-	pub, isEd := priv.Public().(ed25519.PublicKey)
-	if !isEd {
-		return "", "", false
-	}
-	derivedPubPEM, _, err := encodeTurnKeyPairPEM(pub, priv)
-	if err != nil {
-		return "", "", false
-	}
-	return derivedPubPEM, turncap.KeyIDFromPublicKey(pub), true
-}
-
-// EnsureGatewayTurnCapabilitySecretNamed idempotently ensures an Ed25519
-// signing keypair in secretName (falling back to the default per-gateway secret
-// name when empty) for gatewayID inside namespace so gateways never share a
-// global signing key.
-func (e *AuthSecretEnsurer) EnsureGatewayTurnCapabilitySecretNamed(ctx context.Context, namespace, gatewayID, secretName string) (pubPEM, kid string, err error) {
-	if e == nil || e.Client == nil {
-		return "", "", errors.New("auth secret ensurer client is nil")
-	}
-	gatewayID = strings.TrimSpace(gatewayID)
-	if gatewayID == "" {
-		return "", "", errors.New("gatewayID is required")
-	}
-	secretName = strings.TrimSpace(secretName)
-	if secretName == "" {
-		secretName = DefaultGatewayTurnCapabilitySecretName(gatewayID)
-	}
-	obj, found, err := e.Client.GetResource(ctx, "v1", "Secret", namespace, secretName)
-	if err != nil {
-		return "", "", err
-	}
-	if found {
-		if pub, k, ok := parseExistingTurnCapabilitySecret(obj); ok {
-			return pub, k, nil
-		}
-	}
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return "", "", err
-	}
-	pubPEM, privPEM, err := encodeTurnKeyPairPEM(pub, priv)
-	if err != nil {
-		return "", "", err
-	}
-	kid = turncap.KeyIDFromPublicKey(pub)
-	manifest := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Secret",
-		"metadata": map[string]any{
-			"name":      secretName,
-			"namespace": namespace,
-			"labels": map[string]string{
-				"app.kubernetes.io/part-of":    "octogee-gateway",
-				"app.kubernetes.io/managed-by": "glm-controller",
-				"octogee.io/gateway-id":        gatewayID,
-			},
-		},
-		"type": "Opaque",
-		"data": map[string]string{
-			"private-key": base64.StdEncoding.EncodeToString([]byte(privPEM)),
-			"public-key":  base64.StdEncoding.EncodeToString([]byte(pubPEM)),
-			"kid":         base64.StdEncoding.EncodeToString([]byte(kid)),
-		},
-	}
-	path, err := ResourcePath("v1", "Secret", namespace, "")
-	if err != nil {
-		return "", "", err
-	}
-	if err := e.Client.Create(ctx, path, manifest, nil); err != nil {
-		if IsAlreadyExistsError(err) || IsConflictError(err) {
-			existing, exFound, readErr := e.Client.GetResource(ctx, "v1", "Secret", namespace, secretName)
-			if readErr == nil && exFound {
-				if p, k, ok := parseExistingTurnCapabilitySecret(existing); ok {
-					return p, k, nil
-				}
-			}
-		}
-		return "", "", err
-	}
-	return pubPEM, kid, nil
-}
-
-// EnsureGatewayTurnCapabilitySecret idempotently provisions a unique Ed25519
-// signing keypair for gatewayID inside namespace using the default per-gateway
-// secret name.
-func (e *AuthSecretEnsurer) EnsureGatewayTurnCapabilitySecret(ctx context.Context, namespace, gatewayID string) (pubPEM, kid string, err error) {
-	return e.EnsureGatewayTurnCapabilitySecretNamed(ctx, namespace, gatewayID, "")
-}
-
 type ServiceAccountEnsurer struct {
 	Client *Client
 }
@@ -293,6 +167,7 @@ var sharedGatewaySecretSpecs = []sharedGatewaySecretSpec{
 	{name: "octogee-fleet-controller", key: "public-key", optional: false},
 	{name: "agent-control-router", key: "public-key", optional: false},
 	{name: "byot-sync-internal", key: "public-key", optional: false},
+	{name: "gateway-turn-capability", key: "private-key", optional: true},
 }
 
 // SharedGatewaySecretsEnsurer projects only gateway-safe secret keys from the

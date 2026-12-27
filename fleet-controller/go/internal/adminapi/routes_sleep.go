@@ -1562,12 +1562,6 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 		defer abortCancel()
 		if aErr := o.store.AbortWake(abortCtx, gatewayID, epoch, o.now().UnixMilli(), abortMode, abortErr.Error()); aErr != nil {
 			o.log(fmt.Sprintf("[sleep-wake] AbortWake failed gateway=%s epoch=%d: %s", gatewayID, epoch, aErr.Error()))
-		} else if snapID != "" {
-			if cleaner, ok := o.driver.(sleepdriver.RestoreAnnotationCleaner); ok {
-				if clearErr := cleaner.ClearRestoreAnnotation(abortCtx, target, snapID); clearErr != nil {
-					o.log(fmt.Sprintf("[sleep-wake] ClearRestoreAnnotation on abort failed gateway=%s epoch=%d: %s", gatewayID, epoch, clearErr.Error()))
-				}
-			}
 		}
 		flight.err = abortErr
 	}

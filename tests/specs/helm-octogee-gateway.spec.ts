@@ -266,7 +266,7 @@ describe("charts/octogee-gateway/ — single-instance rendering", () => {
     expect(dep).not.toBeNull();
   });
 
-  it("selects the Spot-first compute class for both shared and owner-bound gateways when computeClass is set", () => {
+  it("uses the platform lane for shared gateways and the Spot-first class for owner-bound gateways", () => {
     const shared = findDoc(helmTemplate("octogee-gw-default", {
       computeClass: "octogee-gateway-test",
       gatewayClass: "shared",
@@ -276,16 +276,9 @@ describe("charts/octogee-gateway/ — single-instance rendering", () => {
       computeClass: "octogee-gateway-test",
       gatewayClass: "isolated",
     }), "Deployment", "octogee-gateway-walter") ?? "";
-    const fallback = findDoc(helmTemplate("octogee-gw-default", {
-      computeClass: "",
-      gatewayClass: "shared",
-      "nodeSelector.pool": "custom",
-    }), "Deployment", "octogee-gateway-default") ?? "";
 
-    expect(shared).toMatch(/cloud\.google\.com\/compute-class:\s*"octogee-gateway-test"/);
+    expect(shared).not.toContain("cloud.google.com/compute-class");
     expect(user).toMatch(/cloud\.google\.com\/compute-class:\s*"octogee-gateway-test"/);
-    expect(fallback).not.toContain("cloud.google.com/compute-class");
-    expect(fallback).toMatch(/pool:\s*custom/);
   });
 
   it("keeps shared slots on different nodes and spread across Central zones", () => {
@@ -818,17 +811,34 @@ const out = helmTemplate();
     ]);
   });
 
-  it("omits PodDisruptionBudget when replicas <= 1 so single-replica gateways never block node drains", () => {
-    const cases: Array<Record<string, string>> = [
-      { gatewayId: "walter", gatewayClass: "isolated" },
-      { gatewayId: "walter", gatewayClass: "isolated", replicas: "0" },
-      { gatewayId: "default", gatewayClass: "shared" },
-      { gatewayId: "default", gatewayClass: "shared", replicas: "0" },
-    ];
-    for (const values of cases) {
-      const out = helmTemplate(`octogee-gw-${values.gatewayId}`, values);
-      expect(findDoc(out, "PodDisruptionBudget", `octogee-gateway-${values.gatewayId}`)).toBeNull();
-    }
+  it("renders a PodDisruptionBudget keyed by gateway-instance for an isolated gateway", () => {
+    const out = helmTemplate("octogee-gw-walter", {
+      gatewayId: "walter",
+      gatewayClass: "isolated",
+    });
+    const pdb = findDoc(out, "PodDisruptionBudget", "octogee-gateway-walter");
+    expect(pdb).not.toBeNull();
+    expect(pdb).toMatch(/gateway-instance:\s*walter/);
+  });
+
+  it("renders a shared slot's own PodDisruptionBudget keyed by gateway-instance", () => {
+    const out = helmTemplate();
+    const pdb = findDoc(out, "PodDisruptionBudget", "octogee-gateway-default");
+    expect(pdb).not.toBeNull();
+    expect(pdb).toMatch(/gateway-instance:\s*default/);
+    expect(pdb).toMatch(/^\s*minAvailable:\s*1\s*$/m);
+  });
+
+  it("protects a healthy isolated gateway from voluntary eviction", () => {
+    const pdb =
+      findDoc(
+        helmTemplate("octogee-gw-walter", { gatewayId: "walter", profile: "isolated" }),
+        "PodDisruptionBudget",
+        "octogee-gateway-walter",
+      ) ?? "";
+    expect(pdb).toMatch(/^\s*minAvailable:\s*1\s*$/m);
+    expect(pdb).not.toMatch(/^\s*maxUnavailable:/m);
+    expect(pdb).toMatch(/^\s*unhealthyPodEvictionPolicy:\s*AlwaysAllow\s*$/m);
   });
 
   it("pdb.enabled=false renders no PodDisruptionBudget", () => {

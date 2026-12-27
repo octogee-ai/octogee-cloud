@@ -314,10 +314,7 @@ func main() {
 	}
 	productRoutes := middleware.MergeInternalUpstreamTenantRoutes(middleware.ProductTenantRoutes{TenantBoundAPIRoutes: middleware.SubscriptionRoutes()}, upstreamRoutes)
 
-	mmCredsCache := publicroutes.NewMMCredsCache(nil)
-	userVerifier, err := middleware.UserVerifierFromEnv(store, middleware.WithOnAccountRevoked(func(_ context.Context, uid string) {
-		mmCredsCache.Invalidate(uid)
-	}))
+	userVerifier, err := middleware.UserVerifierFromEnv(store)
 	if err != nil {
 		logger.Error("Invalid user identity configuration")
 		os.Exit(1)
@@ -362,13 +359,7 @@ func main() {
 	if events == nil && os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL") != "" {
 		logger.Warn("Product notifications disabled for unverified service configuration")
 	}
-	turnVerifier, err := brokers.TurnVerifierFromEnvWithLookup(os.Getenv, func(ctx context.Context, gatewayID string) (string, error) {
-		entry, gerr := store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
-		if gerr != nil || entry == nil {
-			return "", gerr
-		}
-		return entry.PublicKeyPEM, nil
-	})
+	turnVerifier, err := brokers.TurnVerifierFromEnv(os.Getenv)
 	if err != nil {
 		logger.Error("Invalid turn capability public key configuration", servicelogger.Fields{"error": err.Error()})
 		os.Exit(1)
@@ -395,7 +386,7 @@ func main() {
 		VerifyToken:    userVerifier,
 		APIPublicURL:   apiPublicURL,
 		MMInternalURL:  mmURL,
-		CredsCache:     mmCredsCache,
+		CredsCache:     publicroutes.NewMMCredsCache(nil),
 		MintLimiter:    middleware.NewRateLimiter(120, time.Minute, nil, logger),
 		Logger:         logger,
 	}
@@ -651,7 +642,6 @@ func main() {
 		MMRestProxyHandler:         publicroutes.NewMattermostRestProxyHandler(mmProxyDeps),
 		MattermostMintHandler:      publicroutes.NewMattermostMintHandler(mmProxyDeps),
 		MattermostTokenHandler:     publicroutes.NewMattermostTokenHandler(mmProxyDeps),
-		StepUpAuthHandler:          publicroutes.NewStepUpAuthHandler(publicroutes.StepUpAuthDeps{Store: userGWAdapter, VerifyToken: userVerifier, Limiter: middleware.NewRateLimiter(60, time.Minute, nil, logger)}),
 		OpenClawTicketHandler:      publicroutes.NewOpenClawTicketHandler(mmProxyDeps),
 		AdminHandler:               adminHandler,
 		UserGatewaysHandler:        userGatewaysHandler,
@@ -849,12 +839,9 @@ func main() {
 	})
 
 	mmWSProxy := publicroutes.NewMattermostWSProxy(publicroutes.MattermostWSDeps{
-		MMInternalURL:           mmURL,
-		ShutdownCtx:             ctx,
-		Store:                   mmProxyAdapter,
-		VerifyToken:             userVerifier,
-		VerifyAuthChallengeUser: publicroutes.NewMattermostWSChallengeUserVerifier(mmURL, mmCredsCache, mmProxyAdapter, nil),
-		Logger:                  logger,
+		MMInternalURL: mmURL,
+		ShutdownCtx:   ctx,
+		Logger:        logger,
 	})
 	defer mmWSProxy.Close()
 

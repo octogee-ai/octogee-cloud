@@ -513,21 +513,13 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	authEnsurer := &kube.AuthSecretEnsurer{Client: k8sClient}
 	sharedSecrets := &kube.SharedGatewaySecretsEnsurer{Client: k8sClient}
-	var registerTurnKey func(context.Context, string, string, string) error
-	if store != nil {
-		registerTurnKey = func(ctx context.Context, gatewayID, pubPEM, kid string) error {
-			return store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, kid, pubPEM, nowFn().UnixMilli())
-		}
-	}
 	helmRunner := helm.NewSubprocessRunner(helm.RunnerDeps{
-		AuthEnsurer:           authEnsurer,
-		SAEnsurer:             &kube.ServiceAccountEnsurer{Client: k8sClient},
-		SharedSecretsEnsurer:  sharedSecrets,
-		RegisterTurnPublicKey: registerTurnKey,
-		K8sClient:             k8sClient,
-		K8sCache:              informerCache,
-		Logger:                logger,
-		Now:                   nowFn,
+		SAEnsurer:            &kube.ServiceAccountEnsurer{Client: k8sClient},
+		SharedSecretsEnsurer: sharedSecrets,
+		K8sClient:            k8sClient,
+		K8sCache:             informerCache,
+		Logger:               logger,
+		Now:                  nowFn,
 	})
 	deployments := &deploymentReconciler{fleet: fleet, routinesDir: "/app/fleet-controller", emit: logFn, releaseEnvironment: releaseEnv, runner: helmRunner, sharedSecrets: sharedSecrets, cache: informerCache, store: store, env: env, namespace: namespace, gatewayNamespace: gatewayNamespace, chart: chartPath, chartFP: chartFP, metrics: metrics, logger: logger, now: nowFn}
 	if project := env["GATEWAY_COMPUTE_PROJECT_ID"]; project != "" {

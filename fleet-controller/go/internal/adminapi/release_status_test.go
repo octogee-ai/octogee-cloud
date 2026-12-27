@@ -40,12 +40,6 @@ func TestReleaseStatusObservations(t *testing.T) {
 			r.ImageProfile = "isolated"
 		}},
 		{"bad override", "invalid-root", func(r *root, _ *runtime, _ map[string]string) { r.BuilderAccess = map[string]any{"unknown": true} }},
-		{"allowPasswordlessSudo bool", "converged", func(r *root, _ *runtime, _ map[string]string) {
-			r.BuilderAccess = map[string]any{"allowPasswordlessSudo": true}
-		}},
-		{"bad allowPasswordlessSudo type", "invalid-root", func(r *root, _ *runtime, _ map[string]string) {
-			r.BuilderAccess = map[string]any{"allowPasswordlessSudo": "yes"}
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := releaseRoot("shared-a", "running")

@@ -53,7 +53,6 @@ type PlatformStateAPIStore interface {
 	GetConnectFlow(ctx context.Context, flowID string) (map[string]any, error)
 	PatchConnectFlow(ctx context.Context, flowID string, patch map[string]any) error
 	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
-	PatchGatewayRoot(ctx context.Context, gatewayID string, patch map[string]any, fence *platformstate.GatewayRootFence) error
 	PutControlSession(ctx context.Context, cs platformstate.ControlSession) error
 	DeleteControlSession(ctx context.Context, sessionHash string) error
 	DeleteControlSessionsByAttachment(ctx context.Context, attachmentID string) (int, error)
@@ -263,25 +262,7 @@ func (a *FullPlatformStateAdapter) PatchConnectFlow(ctx context.Context, id stri
 	return a.Store.Users.PatchConnectFlow(ctx, id, patch)
 }
 func (a *FullPlatformStateAdapter) GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error) {
-	root, err := a.Store.Gateways.GetRoot(ctx, gatewayID)
-	if err != nil || root == nil {
-		return root, err
-	}
-	if key, kerr := a.Store.Gateways.GetTurnCapabilityKey(ctx, gatewayID); kerr == nil && key != nil {
-		if key.PublicKeyPEM != "" {
-			pem := key.PublicKeyPEM
-			root.TurnCapabilityPublicKey = &pem
-		}
-		if key.KID != "" {
-			kid := key.KID
-			root.TurnCapabilityKeyID = &kid
-		}
-	}
-	return root, nil
-}
-
-func (a *FullPlatformStateAdapter) PatchGatewayRoot(ctx context.Context, gatewayID string, patch map[string]any, fence *platformstate.GatewayRootFence) error {
-	return a.Store.Gateways.PatchRoot(ctx, gatewayID, patch, fence)
+	return a.Store.Gateways.GetRoot(ctx, gatewayID)
 }
 
 func (a *FullPlatformStateAdapter) PutControlSession(ctx context.Context, cs platformstate.ControlSession) error {

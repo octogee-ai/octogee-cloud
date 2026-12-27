@@ -2,12 +2,8 @@ package controller
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"maps"
 	"os"
@@ -25,18 +21,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
-var testVMTurnPrivateKeyPEM = func() string {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		panic(err)
-	}
-	der, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		panic(err)
-	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
-}()
-
 type vmChartTransport struct{ mockKubeTransport }
 
 func (m *vmChartTransport) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
@@ -48,8 +32,7 @@ func (m *vmChartTransport) Request(_ context.Context, req kube.HTTPRequest) (*ku
 	}
 	if strings.Contains(req.Path, "/secrets/") {
 		encoded := base64.StdEncoding.EncodeToString([]byte("fixture"))
-		privEnc := base64.StdEncoding.EncodeToString([]byte(testVMTurnPrivateKeyPEM))
-		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"data":{"token":"` + encoded + `","agent-store-dsn":"` + encoded + `","public-key":"` + encoded + `","private-key":"` + privEnc + `"}}`)}, nil
+		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"data":{"token":"` + encoded + `","agent-store-dsn":"` + encoded + `","public-key":"` + encoded + `"}}`)}, nil
 	}
 	return nil, context.Canceled
 }
@@ -1146,115 +1129,5 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 	check(err)
 	if live.LiveRelease != nil || op.Status != "pending" || len(op.Steps) > 0 || read().Release != 0 {
 		t.Fatal("restart advanced authority")
-	}
-}
-
-type recordingVMChartTransport struct {
-	mu    sync.Mutex
-	paths []string
-}
-
-func (m *recordingVMChartTransport) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
-	m.mu.Lock()
-	m.paths = append(m.paths, req.Method+" "+req.Path)
-	m.mu.Unlock()
-	if req.Method != "GET" {
-		return nil, context.Canceled
-	}
-	if strings.Contains(req.Path, "/services/") {
-		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"status":{"loadBalancer":{"ingress":[{"ip":"10.0.0.1"}]}}}`)}, nil
-	}
-	if strings.Contains(req.Path, "/secrets/") {
-		encoded := base64.StdEncoding.EncodeToString([]byte("fixture"))
-		privEnc := base64.StdEncoding.EncodeToString([]byte(testVMTurnPrivateKeyPEM))
-		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"data":{"token":"` + encoded + `","agent-store-dsn":"` + encoded + `","public-key":"` + encoded + `","private-key":"` + privEnc + `"}}`)}, nil
-	}
-	return nil, context.Canceled
-}
-
-func TestRenderVMReleaseUsesCustomTurnCapabilitySecretName(t *testing.T) {
-	if _, err := exec.LookPath("helm"); err != nil {
-		t.Skip("requires Helm")
-	}
-	dir := t.TempDir()
-	ca, values := filepath.Join(dir, "ca"), filepath.Join(dir, "values.yaml")
-	if err := os.WriteFile(ca, []byte("fixture-ca"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(values, []byte("gatewayEdge:\n  enabled: true\n  publicAppOrigins: [https://app.example.com]\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	const (
-		ns           = "fixture"
-		gatewayID    = "gw-alice"
-		customSecret = "custom-turn-cap-secret"
-	)
-	defaultSecret := kube.DefaultGatewayTurnCapabilitySecretName(gatewayID)
-	digest := "sha256:" + strings.Repeat("1", 64)
-	tag := "aaaaaaa-oc2026.12.13@" + digest
-	ownerUID, slug := "u-alice", "alice"
-	root := platformstate.GatewayRoot{
-		GatewayID:      gatewayID,
-		GatewayClass:   "isolated",
-		DesiredRelease: 1,
-		OwnerUID:       &ownerUID,
-		BuilderSlug:    &slug,
-		Allocation:     &platformstate.IsolatedGatewayAllocation{LeaseID: "lease-1", Generation: 2},
-	}
-	rt := &platformstate.FleetRegistryRecord{GatewayID: gatewayID, VMSpec: map[string]any{"desktop": "omarchy"}}
-	user := &platformstate.PlatformUserRecord{
-		UID:  ownerUID,
-		Home: platformstate.UserHomeState{HomeStorage: map[string]any{"disk": map[string]any{"id": "123"}}},
-	}
-	opts := helm.UpsertInstanceOpts{
-		Namespace:                  ns,
-		GatewayID:                  gatewayID,
-		ImageRepository:            "registry/octogee-gateway-builder",
-		ImageTag:                   tag,
-		GatewayEdgeImageRepository: "registry/gateway-edge",
-		GatewayEdgeImageTag:        tag,
-		ChartPath:                  "../../../../charts/octogee-gateway",
-		ValuesFile:                 values,
-		GatewayClass:               "isolated",
-		Profile:                    "isolated",
-		ImageProfile:               "isolated",
-		SizingTier:                 "s",
-		TurnCapabilitySecretName:   "  " + customSecret + "  ",
-	}
-
-	tr := &recordingVMChartTransport{}
-	d := deploymentReconciler{
-		k8s:       kube.NewClient(ns, tr),
-		namespace: ns,
-		now:       func() time.Time { return time.UnixMilli(1700000000000) },
-		env: map[string]string{
-			"GATEWAY_VM_KUBERNETES_CA_PATH":  ca,
-			"GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2",
-			"GATEWAY_COMPUTE_PROJECT_ID":     "project",
-			"GATEWAY_VM_SPEC_JSON":           `{"desktop":"omarchy","serviceAccountEmail":"fixture"}`,
-		},
-	}
-
-	if _, err := d.renderVMRelease(t.Context(), root, rt, user, opts, "10.0.0.4", nil); err != nil {
-		t.Fatalf("unexpected renderVMRelease error: %v", err)
-	}
-
-	tr.mu.Lock()
-	paths := append([]string(nil), tr.paths...)
-	tr.mu.Unlock()
-
-	wantCustom := "GET /api/v1/namespaces/" + ns + "/secrets/" + customSecret
-	foundCustom := false
-	for _, p := range paths {
-		if p == wantCustom {
-			foundCustom = true
-		}
-		if strings.Contains(p, defaultSecret) {
-			t.Fatalf("renderVMRelease touched default secret %q when custom override was set: %v", defaultSecret, paths)
-		}
-	}
-	if !foundCustom {
-		t.Fatalf("renderVMRelease did not look up custom secret %q: %v", wantCustom, paths)
 	}
 }
