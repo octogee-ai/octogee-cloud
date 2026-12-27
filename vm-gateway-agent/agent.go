@@ -100,6 +100,8 @@ type VmAgentDeps struct {
 	PreemptionFlushTimeout     time.Duration
 	SudoModeFile               string
 	BuilderIdentityFile        string
+	DesktopVNCAuthSourceDir    string
+	DesktopVNCAuthTargetDir    string
 	OnPreempted                func(ctx context.Context)
 
 	bootRecoveryMu      sync.Mutex
@@ -312,6 +314,10 @@ func FetchRuntimeBundle(ctx context.Context, deps *VmAgentDeps, checkScheduledHo
 
 func volumeOwnerIDs(bundle *GatewayVmRuntimeBundle, volumeName string) (uid, gid int, dirMode, fileMode os.FileMode) {
 	var usedByEdge, usedByGateway, usedByDesktop bool
+	gwUID, gwGID := GatewayUID, GatewayGID
+	if bundle != nil && bundle.Desktop != nil && *bundle.Desktop == "x11" {
+		gwUID, gwGID = DesktopUID, DesktopGID
+	}
 	if bundle != nil {
 		check := func(c *GatewayVmRuntimeContainer) {
 			if c == nil {
@@ -342,10 +348,49 @@ func volumeOwnerIDs(bundle *GatewayVmRuntimeBundle, volumeName string) (uid, gid
 	case usedByDesktop && !usedByGateway && !usedByEdge:
 		return DesktopUID, DesktopGID, 0o700, 0o600
 	case usedByGateway && usedByEdge && !usedByDesktop:
-		return GatewayUID, EdgeGID, 0o750, 0o640
+		return gwUID, EdgeGID, 0o770, 0o640
 	default:
-		return GatewayUID, GatewayGID, 0o700, 0o600
+		return gwUID, gwGID, 0o700, 0o600
 	}
+}
+
+func SyncDesktopVNCAuth(deps *VmAgentDeps) error {
+	if deps == nil || deps.Fs == nil || strings.TrimSpace(deps.DesktopVNCAuthTargetDir) == "" {
+		return nil
+	}
+	targetDir := strings.TrimRight(strings.TrimSpace(deps.DesktopVNCAuthTargetDir), "/")
+	if err := deps.Fs.Mkdir(targetDir); err != nil {
+		return err
+	}
+	if err := deps.Fs.Chown(targetDir, GatewayUID, GatewayGID); err != nil {
+		return err
+	}
+	if err := deps.Fs.Chmod(targetDir, 0o700); err != nil {
+		return err
+	}
+	sourceDir := strings.TrimRight(strings.TrimSpace(deps.DesktopVNCAuthSourceDir), "/")
+	if sourceDir == "" {
+		sourceDir = GatewayDesktopRuntimeDir + "/octogee-openclaw-vnc"
+	}
+	srcRaw, err := deps.Fs.ReadFile(sourceDir + "/password")
+	if err != nil {
+		return err
+	}
+	targetFile := targetDir + "/password"
+	if srcRaw == nil || strings.TrimSpace(*srcRaw) == "" {
+		return deps.Fs.Remove(targetFile)
+	}
+	curRaw, err := deps.Fs.ReadFile(targetFile)
+	if err == nil && curRaw != nil && *curRaw == *srcRaw {
+		return nil
+	}
+	if err := deps.Fs.WriteFile(targetFile, *srcRaw, 0o400); err != nil {
+		return err
+	}
+	if err := deps.Fs.Chown(targetFile, GatewayUID, GatewayGID); err != nil {
+		return err
+	}
+	return deps.Fs.Chmod(targetFile, 0o400)
 }
 
 func EnsureSudoPrivilegeMode(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) error {
@@ -520,13 +565,22 @@ func EnsureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 		}
 		for _, owner := range groupOrder {
 			selected := groups[owner]
+			owners := make(map[string]ScratchOwnerPerm, len(selected))
+			for _, rawName := range selected {
+				uid, gid, dirMode, _ := volumeOwnerIDs(bundle, rawName)
+				if dirMode == 0 {
+					dirMode = 0o755
+				}
+				owners[rawName] = ScratchOwnerPerm{UID: uid, GID: gid, Mode: dirMode}
+			}
 			err := PrepareScratchVolumes(ctx, PrepareScratchInput{
-				Engine:     deps.Engine,
-				Image:      agent.Image,
-				VMID:       owner,
-				StateRoot:  deps.StateRoot,
-				Names:      selected,
-				ReadyCache: &deps.scratchCache,
+				Engine:       deps.Engine,
+				Image:        agent.Image,
+				VMID:         owner,
+				StateRoot:    deps.StateRoot,
+				Names:        selected,
+				VolumeOwners: owners,
+				ReadyCache:   &deps.scratchCache,
 				BeforeCreate: func() error {
 					boot, err := deps.Fs.DiskUsage("/")
 					if err != nil {
@@ -1839,6 +1893,11 @@ func ConvergeOnce(
 			return state, err
 		}
 	}
+	if deps.DesktopVNCAuthTargetDir != "" {
+		if err := SyncDesktopVNCAuth(deps); err != nil {
+			return state, err
+		}
+	}
 	running := make([]*ContainerInspection, len(bundle.Containers))
 	for i, c := range bundle.Containers {
 		insp, err := InspectContainer(ctx, deps.Engine, ContainerName(c.Name))
@@ -2124,6 +2183,11 @@ func watchTokenFreshness(
 		if ctx.Err() != nil {
 			return
 		}
+		if deps.DesktopVNCAuthTargetDir != "" {
+			if err := SyncDesktopVNCAuth(deps); err != nil {
+				deps.Log(fmt.Sprintf("[vm-agent] desktop VNC auth mirror failed: %s", err.Error()))
+			}
+		}
 		now := deps.Now()
 		jumpMs := now - previousWallMs
 		previousWallMs = now
@@ -2206,6 +2270,8 @@ func pollWarmStandbyBinding(ctx context.Context, deps *VmAgentDeps) *VmAgentDeps
 		PreemptionFlushTimeout:     deps.PreemptionFlushTimeout,
 		SudoModeFile:               deps.SudoModeFile,
 		BuilderIdentityFile:        deps.BuilderIdentityFile,
+		DesktopVNCAuthSourceDir:    deps.DesktopVNCAuthSourceDir,
+		DesktopVNCAuthTargetDir:    deps.DesktopVNCAuthTargetDir,
 		OnPreempted:                deps.OnPreempted,
 	}
 	bound.Log(fmt.Sprintf("[vm-agent] warm standby bound to gateway %s", bound.GatewayID))

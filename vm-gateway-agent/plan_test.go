@@ -81,7 +81,7 @@ func TestPlanBundle(t *testing.T) {
 			t.Fatalf("unexpected edge: %+v", edge)
 		}
 		edgeBinds := strings.Join(*edge.Config.HostConfig.Binds, ",")
-		if !strings.Contains(edgeBinds, "/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro") {
+		if !strings.Contains(edgeBinds, "/run/octogee-desktop-control-edge:/var/run/secrets/octogee-desktop-control:ro") {
 			t.Fatalf("edge missing desktop control secret bind: %s", edgeBinds)
 		}
 	})
@@ -158,6 +158,9 @@ func TestPlanBundle(t *testing.T) {
 			return p
 		}
 		x11 := withShm(strPtr("x11"))
+		if x11.Services[0].Config.User != "1000:1000" || x11.Init.Config.User != "1000:1000" || x11.Services[1].Config.User != "998:998" {
+			t.Fatalf("expected x11 gateway/init 1000:1000 and edge 998:998, got gw=%s init=%s edge=%s", x11.Services[0].Config.User, x11.Init.Config.User, x11.Services[1].Config.User)
+		}
 		gw := x11.Services[0].Config.HostConfig
 		if gw.ShmSize == nil || *gw.ShmSize != 256*1024*1024 {
 			t.Fatalf("expected 256MiB ShmSize, got %v", gw.ShmSize)

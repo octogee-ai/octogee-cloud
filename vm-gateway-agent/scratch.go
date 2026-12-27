@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path"
 	"regexp"
 	"strings"
@@ -156,12 +157,19 @@ func prepareVolume(ctx context.Context, engine DockerEngine, name, vmID, root st
 	return vol.Mountpoint, createdNew, nil
 }
 
+type ScratchOwnerPerm struct {
+	UID  int
+	GID  int
+	Mode os.FileMode
+}
+
 type PrepareScratchInput struct {
 	Engine       DockerEngine
 	Image        string
 	VMID         string
 	StateRoot    string
 	Names        []string
+	VolumeOwners map[string]ScratchOwnerPerm
 	BeforeCreate func() error
 	ReadyCache   *ScratchPermissionCache
 }
@@ -184,12 +192,20 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 	}
 	verified := make(map[string]string, len(names))
 	anyCreated := false
-	for _, name := range names {
+	for i, name := range names {
 		mountpoint, created, err := prepareVolume(ctx, input.Engine, name, input.VMID, root, input.BeforeCreate)
 		if err != nil {
 			return err
 		}
-		verified[input.VMID+":"+name] = mountpoint
+		cacheVal := mountpoint
+		if perm, ok := input.VolumeOwners[input.Names[i]]; ok {
+			mode := perm.Mode
+			if mode == 0 {
+				mode = 0o755
+			}
+			cacheVal = fmt.Sprintf("%s#%d:%d:%04o", mountpoint, perm.UID, perm.GID, mode)
+		}
+		verified[input.VMID+":"+name] = cacheVal
 		if created {
 			anyCreated = true
 		}
@@ -206,7 +222,15 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 	chownCmds := make([]string, len(names))
 	binds := make([]string, len(names))
 	for i, name := range names {
-		chownCmds[i] = fmt.Sprintf("chown 1000:1000 /scratch-%d; chmod 0755 /scratch-%d", i, i)
+		uid, gid := 1000, 1000
+		mode := os.FileMode(0o755)
+		if perm, ok := input.VolumeOwners[input.Names[i]]; ok {
+			uid, gid = perm.UID, perm.GID
+			if perm.Mode != 0 {
+				mode = perm.Mode
+			}
+		}
+		chownCmds[i] = fmt.Sprintf("chown %d:%d /scratch-%d; chmod %04o /scratch-%d", uid, gid, i, mode, i)
 		binds[i] = fmt.Sprintf("%s:/scratch-%d", name, i)
 	}
 	config := map[string]any{

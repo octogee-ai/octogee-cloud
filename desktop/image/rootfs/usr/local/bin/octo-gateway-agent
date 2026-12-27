@@ -60,7 +60,9 @@ done
 CLUSTER_POD_CIDR="$(attr cluster-pod-cidr)"
 OCTO_CLUSTER_POD_CIDR="$CLUSTER_POD_CIDR" "$GATEWAY_FIREWALL_BIN"
 
-OCTO_RUNTIME_UID=1000 OCTO_RUNTIME_GID=998 /usr/local/bin/octo-desktop-control-secret
+OCTO_RUNTIME_UID=1000 /usr/local/bin/octo-desktop-control-secret
+install -d -m 0700 -o 998 -g 998 /run/octogee-desktop-control-edge
+install -m 0400 -o 998 -g 998 /run/octogee-desktop-control/secret /run/octogee-desktop-control-edge/secret
 
 ensure_state_dirs() {
   install -d -m 0755 "$STATE_ROOT" "$STATE_ROOT/volumes"

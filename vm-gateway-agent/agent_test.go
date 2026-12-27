@@ -1875,4 +1875,24 @@ func TestWriteTokensSplitsUIDsAndEnsureSudoPrivilegeMode(t *testing.T) {
 	if got, exists := h.afs.files[h.d.SudoModeFile]; !exists || got.content != "false\n" {
 		t.Fatalf("sudo-mode revoked = (%v, %+v), want false", exists, got)
 	}
+
+	// SyncDesktopVNCAuth mirrors host 1000:1000 VNC password into 999:999 0400 gateway auth dir and tracks rotations.
+	h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
+	h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
+	h.afs.files["/run/octogee-desktop/octogee-openclaw-vnc/password"] = fakeAgentFile{content: "AbCd1234\n", mode: 0o600}
+	if err := SyncDesktopVNCAuth(h.d); err != nil {
+		t.Fatalf("SyncDesktopVNCAuth initial: %v", err)
+	}
+	mirroredPath := GatewayMirroredDesktopAuthDir + "/password"
+	vncUID, vncGID, hasVNCChown := lastChown(mirroredPath)
+	if got, exists := h.afs.files[mirroredPath]; !exists || got.content != "AbCd1234\n" || !hasVNCChown || vncUID != GatewayUID || vncGID != GatewayGID || h.afs.chmods[mirroredPath] != 0o400 {
+		t.Fatalf("mirrored VNC password = (exists=%v uid=%d gid=%d mode=%o content=%q)", exists, vncUID, vncGID, h.afs.chmods[mirroredPath], got.content)
+	}
+	h.afs.files["/run/octogee-desktop/octogee-openclaw-vnc/password"] = fakeAgentFile{content: "Rotated99\n", mode: 0o600}
+	if err := SyncDesktopVNCAuth(h.d); err != nil {
+		t.Fatalf("SyncDesktopVNCAuth rotated: %v", err)
+	}
+	if got := h.afs.files[mirroredPath]; got.content != "Rotated99\n" {
+		t.Fatalf("rotated VNC password = %q, want Rotated99", got.content)
+	}
 }

@@ -48,7 +48,7 @@ def _require_root_ownership():
 def is_passwordless_enabled(mode_file=None):
     is_root = _require_root_ownership()
     path = DEFAULT_SUDO_MODE_FILE if (is_root or mode_file is None) else mode_file
-    expected_uid = 0 if is_root else None
+    expected_uid = 0 if (is_root or mode_file is None) else None
     raw = _read_verified_file(path, expected_uid=expected_uid, max_forbidden_bits=0o022)
     return raw is not None and raw.strip() == "true"
 
@@ -74,7 +74,7 @@ def validate_api_url(api_url, allow_insecure_http=False):
 def load_builder_identity(identity_file=None, allow_insecure_http=False):
     is_root = _require_root_ownership()
     path = DEFAULT_BUILDER_IDENTITY_FILE if (is_root or identity_file is None) else identity_file
-    expected_uid = 0 if is_root else None
+    expected_uid = 0 if (is_root or identity_file is None) else None
     raw = _read_verified_file(path, expected_uid=expected_uid, max_forbidden_bits=0o022)
     data = {}
     if raw:
@@ -99,7 +99,7 @@ def read_stepup_token(stdin_stream=None, token_file=None):
         return token
     is_root = _require_root_ownership()
     path = DEFAULT_STEPUP_TOKEN_FILE if (is_root or token_file is None) else token_file
-    expected_uid = OCTO_UID if is_root else None
+    expected_uid = OCTO_UID if (is_root or token_file is None) else None
     raw = _read_verified_file(path, expected_uid=expected_uid, max_forbidden_bits=0o077)
     return raw.strip() if raw else ""
 

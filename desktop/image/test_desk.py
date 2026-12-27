@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import threading
 from pathlib import Path
 import tempfile
@@ -654,13 +655,26 @@ class TestPamStepUp(unittest.TestCase):
             mode_file = fx.root / 'allow-passwordless-sudo'
             self.assertFalse(self.mod.is_passwordless_enabled(str(mode_file)))
             mode_file.write_text('false\n', encoding='utf-8')
-            os.chmod(mode_file, 0o644)
+            os.chmod(mode_file, 0o600)
             self.assertFalse(self.mod.is_passwordless_enabled(str(mode_file)))
             mode_file.write_text('true\n', encoding='utf-8')
             self.assertTrue(self.mod.is_passwordless_enabled(str(mode_file)))
             # Group/world-writable file MUST fail closed.
-            os.chmod(mode_file, 0o666)
-            self.assertFalse(self.mod.is_passwordless_enabled(str(mode_file)))
+            real_st = os.lstat(mode_file)
+            writable_st = os.stat_result((
+                stat.S_IFREG | 0o622,
+                real_st.st_ino,
+                real_st.st_dev,
+                real_st.st_nlink,
+                real_st.st_uid,
+                real_st.st_gid,
+                real_st.st_size,
+                int(real_st.st_atime),
+                int(real_st.st_mtime),
+                int(real_st.st_ctime),
+            ))
+            with patch.object(os, 'lstat', return_value=writable_st):
+                self.assertFalse(self.mod.is_passwordless_enabled(str(mode_file)))
             # Symlink MUST fail closed.
             link = fx.root / 'symlink-mode'
             link.symlink_to(mode_file)
@@ -726,14 +740,14 @@ class TestPamStepUp(unittest.TestCase):
                 fx = Fixture(stack)
                 mode_file = fx.root / 'allow-passwordless-sudo'
                 mode_file.write_text('false\n', encoding='utf-8')
-                os.chmod(mode_file, 0o644)
+                os.chmod(mode_file, 0o600)
                 ident_file = fx.root / 'builder-identity.json'
                 ident_file.write_text(json.dumps({
                     'octogeeApiUrl': f'http://127.0.0.1:{srv.server_address[1]}',
                     'gatewayId': 'gw-1',
                     'ownerUid': 'uid-owner',
                 }), encoding='utf-8')
-                os.chmod(ident_file, 0o644)
+                os.chmod(ident_file, 0o600)
 
                 # Fresh token succeeds.
                 rc = self.mod.main(

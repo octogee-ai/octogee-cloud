@@ -34,7 +34,9 @@ const (
 	TokenFile                                = "token"
 	CAFile                                   = "ca.crt"
 	HostDesktopControlSecretDir              = "/run/octogee-desktop-control"
+	HostEdgeDesktopControlSecretDir          = "/run/octogee-desktop-control-edge"
 	GatewayEdgeDesktopControlSecretDir       = "/var/run/secrets/octogee-desktop-control"
+	GatewayMirroredDesktopAuthDir            = "/run/octogee/gateway-openclaw-vnc"
 	olderPlatformSlugEnv                     = "GATEWAY_BUILDER_SLUG"
 	olderPlatformOwnerEnv                    = "GATEWAY_OWNER_UID"
 	x11ShmBytes                        int64 = 256 * 1024 * 1024
@@ -453,7 +455,7 @@ func containerBinds(
 		binds = append(binds, HostDesktopControlSecretDir+":"+HostDesktopControlSecretDir+":ro")
 	}
 	if edgeService {
-		binds = append(binds, HostDesktopControlSecretDir+":"+GatewayEdgeDesktopControlSecretDir+":ro")
+		binds = append(binds, HostEdgeDesktopControlSecretDir+":"+GatewayEdgeDesktopControlSecretDir+":ro")
 	}
 	if desktopService {
 		binds = append(binds, GatewayDesktopRuntimeDir+":"+GatewayDesktopRuntimeDir, "/tmp/.X11-unix:/tmp/.X11-unix:ro")
@@ -506,7 +508,7 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 	if gatewayService && ctx.DesktopAuth && !x11Gateway {
 		mounts = append(mounts, DockerMount{
 			Type:     "bind",
-			Source:   GatewayDesktopRuntimeDir + "/octogee-openclaw-vnc",
+			Source:   GatewayMirroredDesktopAuthDir,
 			Target:   GatewayHostDesktopAuthDir,
 			ReadOnly: true,
 		})
@@ -539,11 +541,12 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 		shmSize = &v
 	}
 	pidMode := ""
+	initX11 := role == "init" && bundle.Desktop != nil && *bundle.Desktop == "x11"
 	user := GatewayRuntimeUID
 	switch {
 	case edgeService:
 		user = EdgeRuntimeUID
-	case desktopService:
+	case desktopService, x11Gateway, initX11:
 		user = DesktopRuntimeUID
 	case gatewayService, role == "init":
 		user = GatewayRuntimeUID
