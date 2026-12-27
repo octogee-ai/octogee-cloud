@@ -14,6 +14,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  WORKSPACE_RECORD: docs/openshell-releases/workspace-entry-8f3991846.json
 jobs:
   reproduce:
     runs-on: ubuntu-24.04
@@ -22,6 +24,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - &check-record
+        name: Confirm the reviewed workspace record
+        run: |
+          test -f "$WORKSPACE_RECORD"
+          test ! -L "$WORKSPACE_RECORD"
+          printf '%s  %s\n' e5ab226ec3b3054f9a8d497691a9cf01dc5c8108e9c6357713b22723799a4ed7 "$WORKSPACE_RECORD" | sha256sum -c -
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: 8f39918468649d42dbf03798c0966349613b7c58
@@ -57,12 +65,10 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: docs/openshell-releases
-      - name: Confirm the reviewed record before signing
-        run: |
-          record=docs/openshell-releases/workspace-entry-8f3991846.json
-          test -f "$record" && test ! -L "$record" || exit 1
-          printf '%s  %s\n' e5ab226ec3b3054f9a8d497691a9cf01dc5c8108e9c6357713b22723799a4ed7 "$record" | sha256sum -c -
+      - *check-record
+      # Pinned actions/attest src/detect.ts defaults to SLSA build
+      # provenance when no custom predicate or SBOM is supplied.
       - name: Attest the reproduced workspace package record
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
-          subject-path: docs/openshell-releases/workspace-entry-8f3991846.json
+          subject-path: ${{ env.WORKSPACE_RECORD }}
