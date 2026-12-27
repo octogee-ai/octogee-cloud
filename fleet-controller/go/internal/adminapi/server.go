@@ -238,6 +238,9 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /gateway-releases/{sourceSha}", handleGetGatewayReleaseBySHA(&deps))
 
 	adminMux.HandleFunc("GET /fleet/state", handleGetFleetState(&deps))
+	adminMux.HandleFunc("PATCH /placement/autoscaling", handleFleetSettings(&deps, true))
+	adminMux.HandleFunc("GET /platform-runtime-config", handleFleetSettings(&deps, false))
+	adminMux.HandleFunc("PATCH /platform-runtime-config", handleFleetSettings(&deps, false))
 	adminMux.HandleFunc("GET /placement", handleGetPlacement(&deps))
 	adminMux.HandleFunc("GET /user-distribution", handleGetUserDistribution(&deps))
 
