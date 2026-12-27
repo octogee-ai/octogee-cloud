@@ -88,7 +88,7 @@ func (r *dashboardHistoryRequest) answers(posts map[string]dashboardPost, agent 
 		for _, entry := range c.Answer.Parts {
 			part := posts[entry.PostID]
 			if owners[part.ID] != 1 || part.User != agent || part.Root != p.Root || part.Type != "" || part.Deleted != 0 || part.Created < input.Created || part.Created > p.Created ||
-				part.Edited > p.Created || part.internal() || strings.TrimSpace(part.text("")) == "" {
+				part.Edited > p.Created || part.internal() {
 				break
 			}
 			if raw, ok := part.Props["octogee"]; ok {
@@ -97,8 +97,15 @@ func (r *dashboardHistoryRequest) answers(posts map[string]dashboardPost, agent 
 					break
 				}
 			}
+			text := part.text(entry.Kind)
+			if strings.TrimSpace(text) == "" {
+				if entry.Kind == "text" {
+					break
+				}
+				text = "[" + entry.Kind + "]"
+			}
 			when = max(when, part.Created)
-			fragments = append(fragments, part.text(entry.Kind))
+			fragments = append(fragments, text)
 		}
 		if len(fragments) != len(c.Answer.Parts) {
 			continue

@@ -332,6 +332,17 @@ func (a *dashboardAccess) collectReceipts(ctx context.Context, client *http.Clie
 // If whole threads exhaust the budget before the scan passes the boundary, scan
 // again without them and look up the posts each answer receipt names.
 func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest) (*dashboardScan, error) {
+	deadline := time.Now().Add(dashboardScanTime)
+	if parentDeadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(parentDeadline)
+		reserved := parentDeadline.Add(-time.Second)
+		if remaining <= 2*time.Second {
+			reserved = time.Now().Add(remaining / 2)
+		}
+		if reserved.Before(deadline) {
+			deadline = reserved
+		}
+	}
 	start, unscannedFrom := r.anchor, r.unscannedFrom
 	if start == "" {
 		var err error
@@ -340,18 +351,17 @@ func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, 
 		}
 	}
 	if r.receiptAnchor != "" {
-		return a.scan(ctx, client, base, r, start, unscannedFrom, true)
+		return a.scan(ctx, client, base, r, start, unscannedFrom, true, deadline)
 	}
-	scan, err := a.scan(ctx, client, base, r, start, unscannedFrom, false)
+	scan, err := a.scan(ctx, client, base, r, start, unscannedFrom, false, deadline)
 	if errors.Is(err, errDashboardBudget) {
-		return a.scan(ctx, client, base, r, start, unscannedFrom, true)
+		return a.scan(ctx, client, base, r, start, unscannedFrom, true, deadline)
 	}
 	return scan, err
 }
 
-func (a *dashboardAccess) scan(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest, start string, unscannedFrom int64, skipThreads bool) (*dashboardScan, error) {
+func (a *dashboardAccess) scan(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest, start string, unscannedFrom int64, skipThreads bool, deadline time.Time) (*dashboardScan, error) {
 	scan := &dashboardScan{posts: map[string]dashboardPost{}, listed: map[string]bool{}, start: start, unscannedFrom: unscannedFrom}
-	deadline := time.Now().Add(dashboardScanTime)
 	finishedReceipts := false
 	advanced := func() bool {
 		return len(scan.listed) > 0 && (scan.oldest+1 < r.before.timestamp || len(r.project(scan.posts, a.agentMMID, scan.oldest)) > 0) || finishedReceipts

@@ -211,6 +211,15 @@ func TestDashboardHistoryJoinsAnswerPartsAndHidesActivity(t *testing.T) {
 	}
 }
 
+func TestDashboardHistoryRestoresTextAndBlankCardAnswerParts(t *testing.T) {
+	root := postID("d")
+	card := fixtureReply(postID("f"), root, dashboardAgent, "", 3)
+	receipt := fixtureReceipt(postID("g"), root, root, "run-1", 4, postID("e"), postID("f"))
+	receipt["props"].(map[string]any)["octogee"].(map[string]any)["answer"].(map[string]any)["parts"].([]map[string]any)[1]["kind"] = "card"
+	c := newHistoryChannel(t, fixtureDashboardPost(root, dashboardHuman, "question", 1), fixtureReply(postID("e"), root, dashboardAgent, "summary", 2), card, receipt)
+	c.expect(c.all(c.open(nativeTurn(100, "")), 100), "question", "summary\n\n[card]")
+}
+
 func TestDashboardHistoryWithholdsOnlyTheAnswerThatNoLongerMatchesItsReceipt(t *testing.T) {
 	for _, tc := range []struct {
 		name, post, field string
@@ -344,6 +353,22 @@ func TestDashboardHistoryRefusesRestoreWhenNativeRefreshDoesNotOverlap(t *testin
 			t.Fatal("a disjoint first-page refresh hid the native gap")
 		}
 	})
+	t.Run("recovers after native pagination bridges the gap", func(t *testing.T) {
+		c := newHistoryChannel(t,
+			fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 90),
+			fixtureDashboardPost(postID("h"), dashboardHuman, "still queued", 110),
+		)
+		cursor := c.open(nativeTurn(120, ""))
+		c.native = []any{nativeTurn(130, "41fcfe614207849474e812e3743f8b3a5f6e9357eaebf69f532aa9973926c596")}
+		for i := range 101 {
+			c.native = append(c.native, map[string]any{"timestamp": float64(131 + i), "role": "assistant"})
+		}
+		refresh, _ := c.socket.prepare("chat.history", map[string]any{"params": map[string]any{"sessionKey": dashboardSession}})
+		c.socket.attach(refresh, map[string]any{"sessionId": c.id, "messages": append([]any{}, c.native[len(c.native)-100:]...), "hasMore": true, "olderCursor": "bridge-tok"})
+		bridge, _ := c.socket.prepare("chat.history", map[string]any{"params": map[string]any{"sessionKey": dashboardSession, "cursor": "bridge-tok"}})
+		c.socket.attach(bridge, map[string]any{"sessionId": c.id, "messages": []any{nativeTurn(115, ""), c.native[0], c.native[1]}, "hasMore": true, "olderCursor": "older-tok"})
+		c.expect(c.all(cursor, 100), "earlier")
+	})
 }
 
 func TestDashboardHistoryReplacesAMessageLargerThanTheResponseBudget(t *testing.T) {
@@ -467,6 +492,47 @@ func TestDashboardHistoryResumesReceiptCollectionAcrossOverEightMebibytesOfCover
 		c.posts = append(c.posts, p)
 	}
 	c.expect(c.all(c.open(nativeTurn(300, "")), 100), "question")
+}
+
+func TestDashboardHistoryKeepsBoundaryWhenFallbackStopsAtBoundaryAfterReceiptCollection(t *testing.T) {
+	root := postID("d")
+	c := newHistoryChannel(t,
+		fixtureDashboardPost(root, dashboardHuman, "question", 1),
+		fixtureDashboardPost(postID("e"), dashboardHuman, "at boundary", 300),
+		fixtureReply(postID("f"), root, dashboardAgent, "first", 2),
+		fixtureReply(postID("g"), root, dashboardAgent, "second", 700),
+		fixtureReceipt(postID("h"), root, root, "run-1", 701, postID("f"), postID("g")),
+	)
+	for i := range 100 {
+		p := fixtureReply(fmt.Sprintf("%026d", i), root, dashboardAgent, strings.Repeat("a", 40<<10), 400+i)
+		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
+		c.posts = append(c.posts, p)
+	}
+	for i := range 120 {
+		p := fixtureReply(fmt.Sprintf("%026d", 200+i), root, dashboardAgent, strings.Repeat("a", 40<<10), 10+i)
+		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
+		c.posts = append(c.posts, p)
+	}
+	for i := range 49 {
+		c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", 1000+i), dashboardHuman, "covered", 301+i))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	c.ctx = ctx
+	c.reply = func(q url.Values) string {
+		if q.Get("per_page") == "50" {
+			time.Sleep(150 * time.Millisecond)
+		}
+		return mattermostPage(c.posts, q)
+	}
+	cursor := c.open(nativeTurn(300, ""))
+	page, next, ok := c.older(cursor, 100)
+	if !ok || next == nil || len(page) != 0 {
+		t.Fatalf("expected partial continuation before context deadline, got ok=%v next=%v len=%d", ok, next, len(page))
+	}
+	c.ctx = t.Context()
+	c.reply = func(q url.Values) string { return mattermostPage(c.posts, q) }
+	c.expect(c.all(next, 100), "question")
 }
 
 func TestDashboardHistoryKeepsAnAnswerWholeWhenALaterPageMeetsAnOversizedThread(t *testing.T) {

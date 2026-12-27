@@ -1,11 +1,13 @@
 package openclawcontrol
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"maps"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,12 +26,31 @@ type dashboardCursor struct {
 	expires                               time.Time
 }
 
+type nativeRange struct{ oldest, newest int64 }
+
+func mergeNativeRanges(ranges []nativeRange, add nativeRange) []nativeRange {
+	ranges = append(ranges, add)
+	slices.SortFunc(ranges, func(a, b nativeRange) int {
+		return cmp.Or(cmp.Compare(a.oldest, b.oldest), cmp.Compare(a.newest, b.newest))
+	})
+	out := ranges[:1]
+	for _, r := range ranges[1:] {
+		last := &out[len(out)-1]
+		if r.oldest == -1 || r.oldest < last.newest {
+			last.newest = max(last.newest, r.newest)
+		} else {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 type nativeTranscript struct {
 	sessionID string
 	turns     map[string]bool
 	oldest    int64
-	newest    int64
-	observed  bool
+	ranges    []nativeRange
+	cursors   map[string]int64
 	used      time.Time
 }
 
@@ -40,7 +61,7 @@ type dashboardHistory struct {
 	native  map[string]*nativeTranscript
 }
 
-func (h *dashboardHistory) observe(r *dashboardHistoryRequest, sessionID string, messages []any, truncated bool) (int64, bool) {
+func (h *dashboardHistory) observe(r *dashboardHistoryRequest, sessionID string, messages []any, olderCursor string, truncated bool) (int64, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	seen := h.native[r.key]
@@ -57,15 +78,29 @@ func (h *dashboardHistory) observe(r *dashboardHistoryRequest, sessionID string,
 			}
 			delete(h.native, stale)
 		}
-		seen = &nativeTranscript{sessionID: sessionID, turns: map[string]bool{}, oldest: math.MaxInt64, newest: -1}
+		seen = &nativeTranscript{sessionID: sessionID, turns: map[string]bool{}, oldest: math.MaxInt64, cursors: map[string]int64{}}
 		h.native[r.key] = seen
 	}
 	seen.used = time.Now()
 	oldest, newest := seen.add(messages)
-	if !seen.observed || !truncated || (seen.newest >= 0 && oldest < seen.newest) {
-		seen.newest = max(seen.newest, newest)
+	if olderCursor != "" && oldest != math.MaxInt64 {
+		if len(seen.cursors) >= 64 {
+			clear(seen.cursors)
+		}
+		seen.cursors[olderCursor] = oldest
 	}
-	seen.observed = true
+	span := nativeRange{oldest: oldest, newest: newest}
+	if !truncated {
+		span.oldest = -1
+	}
+	if r.nativeCursor != "" {
+		if upper, ok := seen.cursors[r.nativeCursor]; ok {
+			span.newest = max(span.newest, upper+1)
+		}
+	}
+	if span.oldest != math.MaxInt64 {
+		seen.ranges = mergeNativeRanges(seen.ranges, span)
+	}
 	if !r.first {
 		oldest = seen.oldest
 	}
@@ -103,20 +138,28 @@ func (h *dashboardHistory) recordedTurns(key, sessionID string, recent []any, tr
 	if seen == nil || seen.sessionID != sessionID {
 		return nil, false
 	}
-	if truncated {
-		oldest := int64(math.MaxInt64)
-		for _, raw := range recent {
-			msg, _ := raw.(map[string]any)
-			if ts := historyInt(msg["timestamp"], 0, 1<<53-1, -1); ts >= 0 {
-				oldest = min(oldest, int64(ts))
-			}
-		}
-		if seen.newest < 0 || oldest >= seen.newest {
-			return nil, false
+	if !truncated {
+		_, newest := seen.add(recent)
+		seen.ranges = []nativeRange{{-1, newest}}
+		return maps.Clone(seen.turns), true
+	}
+	oldest, newest := int64(math.MaxInt64), int64(-1)
+	for _, raw := range recent {
+		msg, _ := raw.(map[string]any)
+		if ts := historyInt(msg["timestamp"], 0, 1<<53-1, -1); ts >= 0 {
+			oldest = min(oldest, int64(ts))
+			newest = max(newest, int64(ts))
 		}
 	}
-	_, newest := seen.add(recent)
-	seen.newest = max(seen.newest, newest)
+	if oldest == math.MaxInt64 {
+		return nil, false
+	}
+	merged := mergeNativeRanges(slices.Clone(seen.ranges), nativeRange{oldest: oldest, newest: newest})
+	if len(merged) != 1 {
+		return nil, false
+	}
+	seen.add(recent)
+	seen.ranges = merged
 	return maps.Clone(seen.turns), true
 }
 
@@ -140,6 +183,7 @@ func (h *dashboardHistory) remember(c dashboardCursor) string {
 type dashboardHistoryRequest struct {
 	dashboardCursor
 	subscription, older, first bool
+	nativeCursor               string
 	limit, maxBytes            int
 	route                      dashboardChannelRow
 	nativeTurns                map[string]bool
@@ -178,6 +222,7 @@ func (h *dashboardHistory) prepare(method string, frame map[string]any) (*dashbo
 	req := &dashboardHistoryRequest{route: route, subscription: sub, older: older, first: token == "" && params["offset"] == nil && params["messageId"] == nil}
 	req.key = key
 	if !older {
+		req.nativeCursor = token
 		return req, true
 	}
 	h.mu.Lock()
@@ -241,8 +286,9 @@ func (h *dashboardHistory) attach(req *dashboardHistoryRequest, payload map[stri
 	if len(sessionID) > 1024 {
 		return
 	}
-	hasMore := payload["hasMore"] == true || payload["olderCursor"] != nil && payload["olderCursor"] != ""
-	oldest, known := h.observe(req, sessionID, messages, hasMore)
+	olderCursor, _ := payload["olderCursor"].(string)
+	hasMore := payload["hasMore"] == true || olderCursor != ""
+	oldest, known := h.observe(req, sessionID, messages, olderCursor, hasMore)
 	if hasMore {
 		return
 	}
@@ -323,7 +369,7 @@ func (h *dashboardHistory) restore(ctx context.Context, b *HTTPBroker, s Session
 		next := dashboardCursor{key: r.key, sessionID: r.sessionID, before: r.before}
 		if from > 0 {
 			next.before = messages[from].position()
-		} else if len(scan.listed) > 0 {
+		} else if len(scan.listed) > 0 && scan.oldest+1 < r.before.timestamp {
 			next.before = historyPosition{timestamp: scan.oldest + 1}
 		}
 		next.anchor = scan.newerThan(next.before.timestamp)
