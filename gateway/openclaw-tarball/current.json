@@ -1,12 +1,12 @@
 {
   "upstreamRef": "main",
-  "sourceSha": "da1ebf2d7439ccc65f6f126f16ecf3bffa02a922",
-  "openclawObject": "openclaw-fork-b5573d7d.tgz",
-  "mattermostObject": "openclaw-mattermost-591c4733.tgz",
-  "openclawSha256": "b5573d7dd4830a540e334942c70fc1de7fedbb157d91c8a2961e11461a2e6452",
-  "mattermostSha256": "591c47338b2fc3ebc1b98fd07e48560fc3ede0d826e721bcb429b693d111f4f2",
-  "aotObject": "openclaw-aot-e34c6790.tgz",
-  "aotSha256": "e34c6790a9c4c8470fbfadb2febe48a4c7a936a1b5ac11ecc620627dda6ec4e1",
+  "sourceSha": "a4b9f1e087c7f0556d1ad37c3d70bd767a6db4e0",
+  "openclawObject": "openclaw-fork-4acaf0f7.tgz",
+  "mattermostObject": "openclaw-mattermost-b061795c.tgz",
+  "openclawSha256": "4acaf0f7159d4c8a891812338cf140eace99ca9950bcc7bc984dc0fe143670d8",
+  "mattermostSha256": "b061795c1510b462a1432667785939c9cf90878a8196d09cbc3d54735a7adae6",
+  "aotObject": "openclaw-aot-211bf8cb.tgz",
+  "aotSha256": "211bf8cbb4cc75069c14760086b30e39e7239bd902342bc58a16118d4ae459b6",
   "aotCarryPatches": {
     "0001-bound-launcher-inspection.patch": "433dac84f728174ee8033345876d6fbfbd8df507c856d6617a6c2279fcdd500b",
     "0002-bun-standalone-support-staging.patch": "d4fa7ee3f9526be9234a78828701dbd8f5cdf12220c8b0ee1b3c47a484fd366e",
@@ -17,9 +17,9 @@
     "0007-release-transcript-planner-admission-turn.patch": "5edfb5ed3c122161fbc1478e6cf524cf7c876e10f011328e4d6f67a7ce712b51",
     "0008-log-schema-admission-invalidation.patch": "20991915d80255caba5b33f0194dfc7f2458f48fff8e3aed5fe16eab16a63549",
     "0009-retry-transcript-projection-recovery.patch": "ef04934c6bb96fe5c9c2b9b358fa077804fccc98e374ebeb70cc7a41438209b1",
-    "0010-confirm-mattermost-socket-after-wake.patch": "9e220bb8d0a8d8c6d88dc5765c179c57ef2ceed8fadee1898d5201d2b9a54c22"
+    "0010-confirm-mattermost-socket-after-wake.patch": "7919d9fa46532da63676f50892f0fc78f0073b122e90ab861d9682b74d5cb5cf"
   },
   "runtimeMode": "bun-aot",
   "releaseRepository": "ceckert/openclaw",
-  "releaseTag": "gateway-da1ebf2d7439-20261226-wake"
+  "releaseTag": "gateway-a4b9f1e087c7-20261226-sleep"
 }

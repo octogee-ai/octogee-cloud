@@ -352,6 +352,53 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 26 sleep/wake lifecycle RPCs overlay
+
+The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261226)
+ends at `a4b9f1e087c7f0556d1ad37c3d70bd767a6db4e0` on top of December 25’s
+qualified `da1ebf2d7439ccc65f6f126f16ecf3bffa02a922` (frozen OpenClaw 2026.12.20
+`7fc51d68d26b0dc1357faa8d99949e693ed1d574`), adding the fork-only sleep/wake
+lifecycle RPCs commit (`feat(gateway): add sleep/wake lifecycle RPCs for
+Mattermost, Postgres, and cron`, from `ceckert:feat/gateway-sleep-lifecycle`
+`9305d26e690c1f750b04929115a6a340dfb35885`). Carry patch
+`0010-confirm-mattermost-socket-after-wake.patch` was refreshed so all ten
+[carry patches](aot/patches) apply cleanly alongside the Mattermost suspend
+abort path.
+
+- `ci/gateway-refresh.mjs build` passed under Node `v24.22.2` (SQLite `3.53.4`):
+  all 11 SQLite catalog files matched byte-for-byte, `pnpm build package`
+  matched clean HEAD `a4b9f1e087c7f0556d1ad37c3d70bd767a6db4e0` in
+  `dist/build-info.json`, and isolated `server-reload-hot.superseded-tail.test.ts`
+  passed 17/17.
+- Focused OpenClaw checks passed: `pnpm tsgo:core`, `pnpm tsgo:extensions`,
+  `pnpm config:channels:check`, and all three sleep-lifecycle suites
+  (`monitor-sleep.test.ts`, `sleep-lifecycle.test.ts`,
+  `gateway-postgres-owner.sleep.test.ts`: 7/7). (`pnpm tsgo:ui` reported an
+  inherited pre-existing error in untouched `ui/src/components/solid/menu-runtime.ts`.)
+- Root and Mattermost packers passed all three SDK contracts, broker runtime
+  contract, bundled channel entry smoke, and
+  `scripts/check-openclaw-package-tarball.mjs`. Only `sourceSha` and
+  `provenance.json` digests changed in `gateway/openclaw-plugin-types/`. Go
+  Browser/Tool route tests passed (`0.240s`).
+- [Linux x64 Bun 1.5 AOT build 52048277686](https://github.com/octogee-ai/octogee-cloud/actions/runs/52048277686)
+  succeeded with `apply_carry_patches=true` and all ten carry patches applied.
+- [Release mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-a4b9f1e087c7-20261226-sleep)
+  and all three write-once archives passed generation-specific and SHA-256
+  readback verification:
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-4acaf0f7.tgz` | `1798346000521415` | `4acaf0f7159d4c8a891812338cf140eace99ca9950bcc7bc984dc0fe143670d8` |
+| `openclaw-mattermost-b061795c.tgz` | `1798345650717197` | `b061795c1510b462a1432667785939c9cf90878a8196d09cbc3d54735a7adae6` |
+| `openclaw-aot-211bf8cb.tgz` | `1798345962093755` | `211bf8cbb4cc75069c14760086b30e39e7239bd902342bc58a16118d4ae459b6` |
+
+- Model catalog: OpenRouter snapshot `2026-12-27` (`306` models), all four
+  TS/Go mirrors synced; untracked direct models deferred (no changes to
+  `shared/types/model-catalog-direct.ts`).
+- Cloud Build qualification:
+  - [Installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/b73eac1b-591d-471e-9a10-0695cea21bfc?project=octogee): `SUCCESS` (first attempt).
+  - [PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/a53468e4-ccb9-41b3-a743-eb0311f32dbf?project=octogee): `SUCCESS` (first attempt) from `openclaw-fork-ff0f8c62.tgz#1794261747834210` (`e9c9cd30ff6d`), 5 passed / 1 skipped; only `sourceSha` changed in agent catalog generation `1798347467266625` and Builder state catalog generation `1798347467360318`.
+
 ### December 26 Mattermost readiness after VM resume
 
 [Linux x64 build 52009924553](https://github.com/octogee-ai/octogee-cloud/actions/runs/52009924553)
