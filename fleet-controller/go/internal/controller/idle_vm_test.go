@@ -1,13 +1,31 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 )
+
+// Pause the initiating pass as soon as PostgreSQL commits the first
+// replay window. A second reconciler can then dispatch that window.
+type afterVMCommit struct {
+	queryCounter
+	after func()
+}
+
+func (c *afterVMCommit) TraceQueryEnd(_ context.Context, _ *pgx.Conn, event pgx.TraceQueryEndData) {
+	if event.CommandTag.String() == "COMMIT" && c.after != nil {
+		c.after()
+	}
+}
 
 // Advance the fixture's inactivity window without advancing PostgreSQL time.
 func ageIdleVM(t *testing.T, db *platformstate.Store, rt *platformstate.FleetRegistryRecord) *platformstate.FleetRegistryRecord {
@@ -43,6 +61,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 		"busy-on-prepare", "future-owner", "new-deadline", "new-job", "terminated", "bad-schedule",
 		"lost-prepare", "wake-before-rpc", "clock-jump", "zero-epoch", "wrong-slug", "reassign-before-rpc",
 		"owner-lock", "late-lease", "late-return", "db-activity", "paused-unassigned", "prepare-lock", "reassigned-post", "wake-contention", "invalid-replacement",
+		"overlap", "renewed-post", "dispatch-claim", "parallel-ingress",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
@@ -116,6 +135,45 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 						t.Errorf("owner writable during lifecycle: %s %v", table, e)
 					}
 				}
+			}
+			if scenario == "overlap" {
+				current, e := db.Gateways.GetRoot(ctx, id)
+				check(e)
+				hook.onPrepare = func() {
+					target := sleepdriver.GatewaySleepTarget{GatewayID: id, SleepEpoch: *now, PreviousOrigin: "http://" + guest.state.InternalIP}
+					_ = d.postWakeIdleVM(ctx, *current, live(), target)
+					if hook.replays != 0 || !live().ParkUnsettled() {
+						t.Fatal("recovery overlapped active preparation")
+					}
+				}
+				observe()
+				if hook.prepared == 0 {
+					t.Fatal("preparation did not run")
+				}
+				return
+			}
+			if scenario == "parallel-ingress" {
+				other := "shared-independent"
+				check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": other, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+				defer func() { check(db.Gateways.DeleteRoot(ctx, other, nil)) }()
+				hook.onPrepare = func() {
+					short, cancel := context.WithTimeout(ctx, 2*time.Second)
+					defer cancel()
+					// Simulate a webhook referencing this gateway and an
+					// independent controller changing a shared gateway.
+					_, e := db.Pool().Exec(short, "SELECT 1 FROM "+db.Schema()+".gateways WHERE gateway_id=$1 FOR KEY SHARE NOWAIT", id)
+					check(e)
+					check(db.Gateways.PatchRoot(short, other, map[string]any{"updatedBy": "shared"}, nil))
+					check(db.SleepState.RequestMattermostWake(short, id, *now))
+					check(db.Transaction(short, platformstate.TransactionOptions{Label: "other-gateway", ReadOnly: true}, func(tx *platformstate.Store) error {
+						_, e := tx.Gateways.GetRoot(short, other)
+						return e
+					}))
+				}
+				if rt := observe(); nestedMap(rt.VMHome, "idleSleep")["wakeRequestedAt"] == nil || rt.VMHome["parkRequestedAt"] != nil {
+					t.Fatal("ingress not recorded during prepare")
+				}
+				return
 			}
 			if scenario == "prepare-lock" {
 				hook.onPrepare = verifyOwnerLock
@@ -477,10 +535,23 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 					t.Fatal("obsolete sleep blocked disconnected retirement")
 				}
 				return
-			case "reassigned-post":
+			case "reassigned-post", "renewed-post":
 				assigned, e := db.FleetRegistry.ServerNowMillis(ctx)
 				check(e)
-				check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"epoch": 2, "updatedAt": assigned}, nil))
+				if scenario == "renewed-post" {
+					intent["generation"] = root.Allocation.Generation - 1
+					patch(cp.VMHome)
+					owner, e := db.Users.Get(ctx, uid)
+					check(e)
+					lease := maps.Clone(owner.ActivationLease)
+					lease["activeAt"] = assigned
+					check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{}))
+					defer func() {
+						check(db.Users.SetActivationLease(ctx, uid, owner.ActivationLease, platformstate.ActivationLeaseFence{}))
+					}()
+				} else {
+					check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"epoch": 2, "updatedAt": assigned}, nil))
+				}
 				posted, e := db.FleetRegistry.ServerNowMillis(ctx)
 				check(e)
 				check(db.SleepState.RequestMattermostWake(ctx, id, posted))
@@ -488,6 +559,47 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				observe()
 				if observe().ParkUnsettled() || hook.replays != 1 || hook.sleptAt > posted {
 					t.Fatal("post between reassignment and retirement excluded", assigned, posted, hook.sleptAt)
+				}
+				return
+			case "dispatch-claim":
+				check(db.SleepState.RequestMattermostWake(ctx, id, *now))
+				observe()
+				current, e := db.Gateways.GetRoot(ctx, id)
+				check(e)
+				trace := &afterVMCommit{}
+				cfg := db.Pool().Config()
+				cfg.ConnConfig.Tracer = trace
+				pool, e := pgxpool.NewWithConfig(ctx, cfg)
+				check(e)
+				defer pool.Close()
+				defer func() { d.store = db }()
+				d.store = platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: db.Schema()})
+				holder, e := db.Pool().Begin(ctx)
+				check(e)
+				defer holder.Rollback(ctx)
+				trace.after = func() {
+					rt := live()
+					if nestedMap(rt.VMHome, "idleSleep")["wokeAt"] == nil {
+						return
+					}
+					trace.after = nil
+					hook.fail = true
+					if d.observeVM(ctx, *current, rt) == nil || hook.replays != 1 {
+						t.Fatal("second pass did not dispatch")
+					}
+					_, e := holder.Exec(ctx, "SELECT 1 FROM "+db.Schema()+".users WHERE uid=$1 FOR NO KEY UPDATE", uid)
+					check(e)
+				}
+				if d.observeVM(ctx, *current, live()) == nil || hook.replays != 1 {
+					t.Fatal("expected creator to lose lock")
+				}
+				if number(nestedMap(live().VMHome, "idleSleep")["wokeAt"]) != hook.wokeAt {
+					t.Fatal("creator erased dispatched recovery window")
+				}
+				check(holder.Rollback(ctx))
+				hook.fail = false
+				if observe().ParkUnsettled() || hook.replays != 2 {
+					t.Fatal("recovery did not complete")
 				}
 				return
 			case "wake-contention":
@@ -655,7 +767,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				t.Fatal("expected failed replay")
 			}
 			firstEpoch, firstWake := hook.wakeEpoch, hook.wokeAt
-			hook.fail, hook.wokeAt = false, 0
+			hook.fail = false
 			*now += 1000
 			check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
 			ack(observe())

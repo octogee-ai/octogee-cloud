@@ -209,14 +209,18 @@ func (r *FleetRegistryRepo) ServerNowMillis(ctx context.Context) (int64, error) 
 // WithIdleVMOwner holds the current owner, assignment and lease through
 // one bounded supervisor RPC. Never retry the RPC inside the transaction.
 // Leave the VM registry writable for inbound wake requests and heartbeats.
+// The explicit row locks protect ownership. READ COMMITTED avoids delaying
+// unrelated serializable, deferrable readers for the duration of the RPC.
+// NO KEY UPDATE serializes lifecycle calls but permits webhook FK checks.
 func (s *Store) WithIdleVMOwner(ctx context.Context, id, uid string, run func(*Store) error) error {
-	return s.Transaction(ctx, TransactionOptions{Label: "fleetRegistry.idleVMOwner", MaxAttempts: 1, IdleInTxSessionTimeout: "40s"}, func(tx *Store) error {
+	return s.Transaction(ctx, TransactionOptions{Label: "fleetRegistry.idleVMOwner", readCommitted: true, MaxAttempts: 1, IdleInTxSessionTimeout: "40s"}, func(tx *Store) error {
 		var locked bool
 		err := tx.FleetRegistry.session.QueryRow(ctx, "fleetRegistry.lockIdleVMOwner", `
 			SELECT true FROM $schema.gateways g
 			JOIN $schema.gateway_assignments a ON a.gateway_id=g.gateway_id
 			JOIN $schema.users u ON u.uid=a.uid
-			WHERE g.gateway_id=$1 AND a.uid=$2 FOR SHARE OF g,a,u NOWAIT`, id, uid).Scan(&locked)
+			WHERE g.gateway_id=$1 AND a.uid=$2
+			FOR NO KEY UPDATE OF g NOWAIT FOR SHARE OF a,u NOWAIT`, id, uid).Scan(&locked)
 		if err != nil {
 			return err
 		}

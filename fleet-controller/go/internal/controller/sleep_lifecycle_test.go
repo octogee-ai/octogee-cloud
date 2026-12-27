@@ -315,7 +315,7 @@ func (h *idleVMHook) PostWake(_ context.Context, origin string, t sleepdriver.Ga
 	if h.unavailable {
 		return sleepdriver.PostWakeResponse{}, errors.New("wake unavailable")
 	}
-	if h.wokeAt != 0 && (h.wokeAt != r.WokeAtMs || h.sleptAt != r.SleptAtMs) {
+	if h.wokeAt != 0 && h.wakeEpoch == r.Epoch && (h.wokeAt != r.WokeAtMs || h.sleptAt != r.SleptAtMs) {
 		h.t.Fatal("retry changed replay window")
 	}
 	h.sleptAt, h.wokeAt, h.wakeEpoch = r.SleptAtMs, r.WokeAtMs, r.Epoch

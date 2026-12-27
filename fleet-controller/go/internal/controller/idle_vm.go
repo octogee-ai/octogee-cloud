@@ -67,12 +67,16 @@ func (d *deploymentReconciler) retireStaleIdleVM(ctx context.Context, root platf
 		disconnected := s["instanceId"] == live.VM["instanceId"] && s["stage"] != "requested"
 		sameOwner := a != nil && a.State == "serving" && live.HasWakeOwner() && allocation != nil &&
 			a.Slug == value(current.BuilderSlug) && a.UID == s["uid"] && a.Slug == s["slug"] && a.UID == value(current.OwnerUID)
+		var activated int64
 		if disconnected && sameOwner {
 			owner, err := tx.Users.Get(ctx, a.UID)
 			if err != nil {
 				return err
 			}
 			sameOwner = leaseCurrent(*current, owner) && checkVMStorage(*current, owner) == nil
+			if sameOwner && (s["leaseId"] != allocation.LeaseID || number(s["generation"]) != int64(allocation.Generation)) {
+				activated = number(owner.ActivationLease["activeAt"])
+			}
 		}
 		if disconnected && !sameOwner {
 			// Retire obsolete custody even if the replacement lease cannot
@@ -85,9 +89,13 @@ func (d *deploymentReconciler) retireStaleIdleVM(ctx context.Context, root platf
 			// carrying over channel cursors from the old owner.
 			var from any = platformstate.ServerNowMarker
 			if a.CreatedAt > number(s["assignedAt"]) {
-				from = a.CreatedAt
+				from = max(activated, a.CreatedAt)
 			} else if int64(a.Epoch) != number(s["assignmentEpoch"]) && a.UpdatedAt >= number(s["eventFromMs"]) && a.UpdatedAt > 0 {
-				from = a.UpdatedAt
+				from = max(activated, a.UpdatedAt)
+			} else if activated > 0 {
+				// The lease can turn over without a new assignment. Include
+				// posts since activation, bounded by this guest's disconnect.
+				from = max(activated, a.CreatedAt, number(s["eventFromMs"]))
 			}
 			now := d.now().UnixMilli()
 			epoch := max(now, number(s["epoch"])+1, number(s["wakeEpoch"])+1, a.CreatedAt)
@@ -530,39 +538,36 @@ func (d *deploymentReconciler) prepareIdleVM(ctx context.Context, root platforms
 
 func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, target sleepdriver.GatewaySleepTarget) error {
 	id, epoch := target.GatewayID, target.SleepEpoch
-	s := nestedMap(rt.VMHome, "idleSleep")
-	// Persist the upper bound before replay. Retries after a timeout must
-	// reconcile the same cron window even if the controller restarted.
+	// Claim the window even on a retry. Another pass may adopt it before
+	// the creator can dispatch, so only the latest claimant can revoke it.
+	var claim, wokeAt int64
 	created := false
-	wokeAt := number(s["wokeAt"])
-	if wokeAt == 0 {
-		// Read the same clock used to persist the ingress replay floor.
-		// Controller time is only used for the local repair timeout.
-		at, err := d.store.FleetRegistry.ServerNowMillis(ctx)
-		if err != nil {
-			return err
-		}
-		if err := d.withIdleVM(ctx, root, rt, func(home map[string]any, _ *platformstate.GatewayAssignment) {
-			intent := nestedMap(home, "idleSleep")
-			wokeAt = number(intent["wokeAt"])
-			created = wokeAt == 0
-			if created {
-				wokeAt = at
-				intent["wokeAt"] = wokeAt
-				if intent["wakeAttemptAt"] == nil {
-					intent["wakeAttemptAt"] = d.now().UnixMilli()
-				}
-				if intent["wakeRequestedAt"] == nil {
-					intent["wakeRequestedAt"] = wokeAt
-				}
+	at, err := d.store.FleetRegistry.ServerNowMillis(ctx)
+	if err != nil {
+		return err
+	}
+	if err := d.withIdleVM(ctx, root, rt, func(home map[string]any, _ *platformstate.GatewayAssignment) {
+		intent := nestedMap(home, "idleSleep")
+		claim = number(intent["wakeDispatch"]) + 1
+		intent["wakeDispatch"] = claim
+		wokeAt = number(intent["wokeAt"])
+		created = wokeAt == 0
+		if created {
+			wokeAt = at
+			intent["wokeAt"] = at
+			if intent["wakeAttemptAt"] == nil {
+				intent["wakeAttemptAt"] = d.now().UnixMilli()
 			}
-		}); err != nil {
-			return err
+			if intent["wakeRequestedAt"] == nil {
+				intent["wakeRequestedAt"] = at
+			}
 		}
+	}); err != nil {
+		return err
 	}
 	dispatched := false
-	err := d.callIdleVM(ctx, root, rt, func(rpcCtx context.Context, actual map[string]any, _ *platformstate.PlatformUserRecord) error {
-		if number(actual["wokeAt"]) != wokeAt {
+	err = d.callIdleVM(ctx, root, rt, func(rpcCtx context.Context, actual map[string]any, _ *platformstate.PlatformUserRecord) error {
+		if number(actual["wokeAt"]) != wokeAt || number(actual["wakeDispatch"]) != claim {
 			return errIdleVMChanged
 		}
 		seen := map[string]string{}
@@ -571,7 +576,7 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 		}
 		sleptAt := number(actual["eventFromMs"])
 		if sleptAt == 0 {
-			sleptAt = number(s["epoch"])
+			sleptAt = number(actual["epoch"])
 		}
 		sleptAt = max(sleptAt, number(actual["assignedAt"]))
 		dispatched = true
@@ -593,7 +598,7 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 		// a cutoff inherited from an earlier, possibly dispatched attempt.
 		return errors.Join(err, d.withIdleVM(ctx, root, rt, func(home map[string]any, _ *platformstate.GatewayAssignment) {
 			intent := nestedMap(home, "idleSleep")
-			if number(intent["wokeAt"]) == wokeAt {
+			if number(intent["wokeAt"]) == wokeAt && number(intent["wakeDispatch"]) == claim {
 				delete(intent, "wokeAt")
 			}
 		}))
