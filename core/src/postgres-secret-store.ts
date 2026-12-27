@@ -43,7 +43,6 @@ type Version = {
 };
 
 type StoredSecret = { last_version: number };
-type KeyLock = "SHARE" | "UPDATE";
 const MAX_SECRET_VERSIONS = 5;
 
 async function transaction<T>(pool: pg.Pool, body: (client: pg.PoolClient) => Promise<T>): Promise<T> {
@@ -103,7 +102,7 @@ export function createPostgresSecretStore(
   pool: pg.Pool,
   keys: SecretStoreKeyRing,
   schema = DEFAULT_PLATFORM_STATE_SCHEMA,
-): SecretStore & { rotate(): Promise<{ rotated: number }> } {
+): SecretStore {
   const identifier = pg.escapeIdentifier(schema);
   const table = `${identifier}.runtime_secrets`;
   const versions = `${identifier}.runtime_secret_versions`;
@@ -114,9 +113,9 @@ export function createPostgresSecretStore(
     return result.rowCount === 1;
   }
 
-  async function lockKey(client: pg.PoolClient, lock: KeyLock): Promise<string> {
+  async function lockKey(client: pg.PoolClient): Promise<string> {
     await client.query(`INSERT INTO ${activeKey} (key_id) VALUES ($1) ON CONFLICT DO NOTHING`, [keys.targetKeyId]);
-    const result = await client.query<{ key_id: string }>(`SELECT key_id FROM ${activeKey} WHERE singleton FOR ${lock}`);
+    const result = await client.query<{ key_id: string }>(`SELECT key_id FROM ${activeKey} WHERE singleton FOR SHARE`);
     const key = result.rows[0]?.key_id;
     if (!key) throw new Error("secret store active key is missing");
     return key;
@@ -183,7 +182,7 @@ export function createPostgresSecretStore(
 
   async function addSecretVersionIfExists(name: string, value: string): Promise<SecretVersionWriteResult> {
     return transaction(pool, async (client) => {
-      const key = await lockKey(client, "SHARE");
+      const key = await lockKey(client);
       const current = await lockSecret(client, secretName(name));
       if (!current) return { ok: false, reason: "not_found" };
       const { versionName } = await writeBoundedVersion(client, { name, value }, key, current);
@@ -193,7 +192,7 @@ export function createPostgresSecretStore(
 
   async function addSecretVersionKeepingLatest(name: string, value: string): Promise<SubscriptionSecretVersionResult> {
     return transaction(pool, async (client) => {
-      const key = await lockKey(client, "SHARE");
+      const key = await lockKey(client);
       const current = await lockSecret(client, secretName(name));
       if (!current) return { ok: false, reason: "not_found" };
       keys.encryptor(key);
@@ -212,7 +211,7 @@ export function createPostgresSecretStore(
   return {
     async writeSecret(input) {
       return transaction(pool, async (client) => {
-        const key = await lockKey(client, "SHARE");
+        const key = await lockKey(client);
         const name = secretName(input.name);
         await ensure(client, name);
         const current = await lockSecret(client, name);
@@ -246,24 +245,6 @@ export function createPostgresSecretStore(
     async provisionGatewayAuthSecret({ gatewayId }) {
       const name = secretName(`gateway-auth-token-${gatewayId}`);
       return { secretName: `secrets/${name}`, created: await ensure(pool, name) };
-    },
-    async rotate() {
-      return transaction(pool, async (client) => {
-        await lockKey(client, "UPDATE");
-        const result = await client.query<Version>(
-          `SELECT * FROM ${versions} WHERE key_id <> $1 FOR UPDATE`, [keys.targetKeyId],
-        );
-        const encryptor = keys.encryptor(keys.targetKeyId);
-        for (const row of result.rows) {
-          const ciphertext = await seal(encryptor, row.name, row.version, await open(keys, row));
-          await client.query(
-            `UPDATE ${versions} SET key_id = $1, ciphertext = $2 WHERE name = $3 AND version = $4`,
-            [keys.targetKeyId, ciphertext, row.name, row.version],
-          );
-        }
-        await client.query(`UPDATE ${activeKey} SET key_id = $1 WHERE singleton`, [keys.targetKeyId]);
-        return { rotated: result.rows.length };
-      });
     },
   };
 }

@@ -2,9 +2,14 @@ package controller
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -21,6 +26,18 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
+var testVMTurnPrivateKeyPEM = func() string {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		panic(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+}()
+
 type vmChartTransport struct{ mockKubeTransport }
 
 func (m *vmChartTransport) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
@@ -31,8 +48,14 @@ func (m *vmChartTransport) Request(_ context.Context, req kube.HTTPRequest) (*ku
 		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"status":{"loadBalancer":{"ingress":[{"ip":"10.0.0.1"}]}}}`)}, nil
 	}
 	if strings.Contains(req.Path, "/secrets/") {
+		secName := req.Path[strings.LastIndex(req.Path, "/")+1:]
+		gwID := "gw-alice"
+		if id, ok := strings.CutPrefix(secName, "gateway-turn-capability-"); ok && id != "" {
+			gwID = id
+		}
 		encoded := base64.StdEncoding.EncodeToString([]byte("fixture"))
-		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"data":{"token":"` + encoded + `","agent-store-dsn":"` + encoded + `","public-key":"` + encoded + `"}}`)}, nil
+		privEnc := base64.StdEncoding.EncodeToString([]byte(testVMTurnPrivateKeyPEM))
+		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"metadata":{"labels":{"octogee.io/gateway-id":"` + gwID + `"}},"data":{"token":"` + encoded + `","agent-store-dsn":"` + encoded + `","public-key":"` + encoded + `","private-key":"` + privEnc + `"}}`)}, nil
 	}
 	return nil, context.Canceled
 }
@@ -1230,4 +1253,378 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 	if live.LiveRelease != nil || op.Status != "pending" || len(op.Steps) > 0 || read().Release != 0 {
 		t.Fatal("restart advanced authority")
 	}
+}
+
+type recordingVMChartTransport struct {
+	mu    sync.Mutex
+	paths []string
+}
+
+func (m *recordingVMChartTransport) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	m.mu.Lock()
+	m.paths = append(m.paths, req.Method+" "+req.Path)
+	m.mu.Unlock()
+	if req.Method != "GET" {
+		return nil, context.Canceled
+	}
+	if strings.Contains(req.Path, "/services/") {
+		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"status":{"loadBalancer":{"ingress":[{"ip":"10.0.0.1"}]}}}`)}, nil
+	}
+	if strings.Contains(req.Path, "/secrets/") {
+		secName := req.Path[strings.LastIndex(req.Path, "/")+1:]
+		gwID := "gw-alice"
+		if id, ok := strings.CutPrefix(secName, "gateway-turn-capability-"); ok && id != "" {
+			gwID = id
+		}
+		encoded := base64.StdEncoding.EncodeToString([]byte("fixture"))
+		privEnc := base64.StdEncoding.EncodeToString([]byte(testVMTurnPrivateKeyPEM))
+		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"metadata":{"labels":{"octogee.io/gateway-id":"` + gwID + `"}},"data":{"token":"` + encoded + `","agent-store-dsn":"` + encoded + `","public-key":"` + encoded + `","private-key":"` + privEnc + `"}}`)}, nil
+	}
+	return nil, context.Canceled
+}
+
+func TestRenderVMReleaseUsesCustomTurnCapabilitySecretName(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("requires Helm")
+	}
+	dir := t.TempDir()
+	ca, values := filepath.Join(dir, "ca"), filepath.Join(dir, "values.yaml")
+	if err := os.WriteFile(ca, []byte("fixture-ca"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(values, []byte("gatewayEdge:\n  enabled: true\n  publicAppOrigins: [https://app.example.com]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		ns           = "fixture"
+		gatewayID    = "gw-alice"
+		customSecret = "custom-turn-cap-secret"
+	)
+	defaultSecret := kube.DefaultGatewayTurnCapabilitySecretName(gatewayID)
+	digest := "sha256:" + strings.Repeat("1", 64)
+	tag := "aaaaaaa-oc2026.12.13@" + digest
+	ownerUID, slug := "u-alice", "alice"
+	root := platformstate.GatewayRoot{
+		GatewayID:      gatewayID,
+		GatewayClass:   "isolated",
+		DesiredRelease: 1,
+		OwnerUID:       &ownerUID,
+		BuilderSlug:    &slug,
+		Allocation:     &platformstate.IsolatedGatewayAllocation{LeaseID: "lease-1", Generation: 2},
+	}
+	rt := &platformstate.FleetRegistryRecord{GatewayID: gatewayID, VMSpec: map[string]any{"desktop": "omarchy"}}
+	user := &platformstate.PlatformUserRecord{
+		UID:  ownerUID,
+		Home: platformstate.UserHomeState{HomeStorage: map[string]any{"disk": map[string]any{"id": "123"}}},
+	}
+	opts := helm.UpsertInstanceOpts{
+		Namespace:                  ns,
+		GatewayID:                  gatewayID,
+		ImageRepository:            "registry/octogee-gateway-builder",
+		ImageTag:                   tag,
+		GatewayEdgeImageRepository: "registry/gateway-edge",
+		GatewayEdgeImageTag:        tag,
+		ChartPath:                  "../../../../charts/octogee-gateway",
+		ValuesFile:                 values,
+		GatewayClass:               "isolated",
+		Profile:                    "isolated",
+		ImageProfile:               "isolated",
+		SizingTier:                 "s",
+		TurnCapabilitySecretName:   "  " + customSecret + "  ",
+	}
+
+	tr := &recordingVMChartTransport{}
+	d := deploymentReconciler{
+		k8s:       kube.NewClient(ns, tr),
+		namespace: ns,
+		now:       func() time.Time { return time.UnixMilli(1700000000000) },
+		env: map[string]string{
+			"GATEWAY_VM_KUBERNETES_CA_PATH":  ca,
+			"GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2",
+			"GATEWAY_COMPUTE_PROJECT_ID":     "project",
+			"GATEWAY_VM_SPEC_JSON":           `{"desktop":"omarchy","serviceAccountEmail":"fixture"}`,
+		},
+	}
+
+	if _, err := d.renderVMRelease(t.Context(), root, rt, user, opts, "10.0.0.4", nil); err != nil {
+		t.Fatalf("unexpected renderVMRelease error: %v", err)
+	}
+
+	tr.mu.Lock()
+	paths := append([]string(nil), tr.paths...)
+	tr.mu.Unlock()
+
+	wantCustom := "GET /api/v1/namespaces/" + ns + "/secrets/" + customSecret
+	foundCustom := false
+	for _, p := range paths {
+		if p == wantCustom {
+			foundCustom = true
+		}
+		if strings.Contains(p, defaultSecret) {
+			t.Fatalf("renderVMRelease touched default secret %q when custom override was set: %v", defaultSecret, paths)
+		}
+	}
+	if !foundCustom {
+		t.Fatalf("renderVMRelease did not look up custom secret %q: %v", wantCustom, paths)
+	}
+}
+
+type vmTurnSecretRaceTransport struct {
+	mu             sync.Mutex
+	secrets        map[string]map[string]any
+	nextUID        int
+	deletePreconds []string
+}
+
+func (t *vmTurnSecretRaceTransport) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.secrets == nil {
+		t.secrets = map[string]map[string]any{}
+	}
+	switch req.Method {
+	case "GET":
+		if strings.HasSuffix(req.Path, "/secrets") {
+			selector := req.Query["labelSelector"]
+			wantLabels := map[string]string{}
+			for _, part := range strings.Split(selector, ",") {
+				if k, v, ok := strings.Cut(strings.TrimSpace(part), "="); ok {
+					wantLabels[strings.TrimSpace(k)] = strings.TrimSpace(v)
+				}
+			}
+			var items []map[string]any
+			prefix := req.Path + "/"
+			for p, doc := range t.secrets {
+				if !strings.HasPrefix(p, prefix) {
+					continue
+				}
+				meta, _ := doc["metadata"].(map[string]any)
+				labels, _ := meta["labels"].(map[string]any)
+				matched := true
+				for k, v := range wantLabels {
+					got, _ := labels[k].(string)
+					if got != v {
+						matched = false
+						break
+					}
+				}
+				if matched {
+					items = append(items, doc)
+				}
+			}
+			raw, _ := json.Marshal(map[string]any{"items": items})
+			return &kube.HTTPResponse{Status: 200, Body: raw}, nil
+		}
+		if doc, ok := t.secrets[req.Path]; ok {
+			raw, _ := json.Marshal(doc)
+			return &kube.HTTPResponse{Status: 200, Body: raw}, nil
+		}
+		return &kube.HTTPResponse{Status: 404, Body: []byte(`{"kind":"Status","status":"Failure","reason":"NotFound"}`)}, nil
+	case "PATCH":
+		doc, ok := t.secrets[req.Path]
+		if !ok {
+			return &kube.HTTPResponse{Status: 404, Body: []byte(`{"kind":"Status","status":"Failure","reason":"NotFound"}`)}, nil
+		}
+		var patch map[string]any
+		_ = json.Unmarshal(req.Body, &patch)
+		exMeta, _ := doc["metadata"].(map[string]any)
+		pMeta, _ := patch["metadata"].(map[string]any)
+		if pAnn, _ := pMeta["annotations"].(map[string]any); pAnn != nil {
+			exAnn, _ := exMeta["annotations"].(map[string]any)
+			if exAnn == nil {
+				exAnn = map[string]any{}
+			}
+			for k, v := range pAnn {
+				if v == nil {
+					delete(exAnn, k)
+				} else {
+					exAnn[k] = v
+				}
+			}
+			exMeta["annotations"] = exAnn
+		}
+		t.nextUID++
+		exMeta["resourceVersion"] = fmt.Sprintf("%d", t.nextUID*10)
+		raw, _ := json.Marshal(doc)
+		return &kube.HTTPResponse{Status: 200, Body: raw}, nil
+	case "POST":
+		var body map[string]any
+		_ = json.Unmarshal(req.Body, &body)
+		meta, _ := body["metadata"].(map[string]any)
+		name, _ := meta["name"].(string)
+		path := req.Path + "/" + name
+		if _, exists := t.secrets[path]; exists {
+			return &kube.HTTPResponse{Status: 409, Body: []byte(`{"kind":"Status","status":"Failure","reason":"AlreadyExists"}`)}, nil
+		}
+		t.nextUID++
+		meta["uid"] = fmt.Sprintf("vm-turn-uid-%d", t.nextUID)
+		meta["resourceVersion"] = fmt.Sprintf("%d", t.nextUID*10)
+		t.secrets[path] = body
+		raw, _ := json.Marshal(body)
+		return &kube.HTTPResponse{Status: 201, Body: raw}, nil
+	case "DELETE":
+		var opts map[string]any
+		if len(req.Body) > 0 {
+			_ = json.Unmarshal(req.Body, &opts)
+		}
+		existing, ok := t.secrets[req.Path]
+		if !ok {
+			return &kube.HTTPResponse{Status: 404, Body: []byte(`{"kind":"Status","status":"Failure","reason":"NotFound"}`)}, nil
+		}
+		if pre, _ := opts["preconditions"].(map[string]any); pre != nil {
+			wantUID, _ := pre["uid"].(string)
+			wantRV, _ := pre["resourceVersion"].(string)
+			t.deletePreconds = append(t.deletePreconds, wantUID+"@"+wantRV)
+			meta, _ := existing["metadata"].(map[string]any)
+			if meta["uid"] != wantUID || meta["resourceVersion"] != wantRV {
+				return &kube.HTTPResponse{Status: 409, Body: []byte(`{"kind":"Status","status":"Failure","reason":"Conflict"}`)}, nil
+			}
+		}
+		delete(t.secrets, req.Path)
+		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"kind":"Status","status":"Success"}`)}, nil
+	default:
+		return &kube.HTTPResponse{Status: 405}, nil
+	}
+}
+
+func TestRenderVMReleaseTurnCapabilityRetirementRaceCleanup(t *testing.T) {
+	dir := t.TempDir()
+	ca := filepath.Join(dir, "ca")
+	if err := os.WriteFile(ca, []byte("fixture-ca"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		ns        = "fixture"
+		gatewayID = "gw-vm-race"
+	)
+	secretName := kube.DefaultGatewayTurnCapabilitySecretName(gatewayID)
+	secretPath := "/api/v1/namespaces/" + ns + "/secrets/" + secretName
+	ownerUID, slug := "u-vm", "vmuser"
+	root := platformstate.GatewayRoot{
+		GatewayID:      gatewayID,
+		Revision:       "rev-1",
+		GatewayClass:   "isolated",
+		DesiredRelease: 1,
+		OwnerUID:       &ownerUID,
+		BuilderSlug:    &slug,
+		Allocation:     &platformstate.IsolatedGatewayAllocation{LeaseID: "lease-1", Generation: 1},
+	}
+	rt := &platformstate.FleetRegistryRecord{GatewayID: gatewayID, VMSpec: map[string]any{"desktop": "omarchy"}}
+	user := &platformstate.PlatformUserRecord{
+		UID:  ownerUID,
+		Home: platformstate.UserHomeState{HomeStorage: map[string]any{"disk": map[string]any{"id": "123"}}},
+	}
+	opts := helm.UpsertInstanceOpts{Namespace: ns, GatewayID: gatewayID}
+	env := map[string]string{
+		"GATEWAY_VM_KUBERNETES_CA_PATH":  ca,
+		"GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2",
+		"GATEWAY_COMPUTE_PROJECT_ID":     "project",
+		"GATEWAY_VM_SPEC_JSON":           `{"desktop":"omarchy","serviceAccountEmail":"fixture"}`,
+	}
+
+	t.Run("stale VM release racing with retirement cleans up newly created turn Secret on MissingRecordError", func(t *testing.T) {
+		tr := &vmTurnSecretRaceTransport{}
+		errMissing := fmt.Errorf("gateway changed: %w", &platformstate.MissingRecordError{
+			Record: platformstate.RecordKey{Aggregate: "gateways", Key: gatewayID},
+		})
+		d := deploymentReconciler{
+			k8s:       kube.NewClient(ns, tr),
+			namespace: ns,
+			now:       func() time.Time { return time.UnixMilli(1700000000000) },
+			env:       env,
+			registerTurnKey: func(_ context.Context, _, _, _, _ string) error {
+				return errMissing
+			},
+			inspectTurnState: func(_ context.Context, _ string) (helm.TurnCapabilityGatewayState, error) {
+				return helm.TurnCapabilityGatewayState{GatewayExists: false}, nil
+			},
+		}
+		if _, err := d.renderVMRelease(t.Context(), root, rt, user, opts, "10.0.0.4", nil); !errors.Is(err, errMissing) {
+			t.Fatalf("expected MissingRecordError, got %v", err)
+		}
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		if _, exists := tr.secrets[secretPath]; exists {
+			t.Fatal("stale VM release left orphaned turn capability Secret after retirement")
+		}
+		if len(tr.deletePreconds) != 1 || tr.deletePreconds[0] != "vm-turn-uid-1@10" {
+			t.Fatalf("expected UID+RV preconditioned cleanup vm-turn-uid-1@10, got %v", tr.deletePreconds)
+		}
+	})
+
+	t.Run("stale VM release preserves turn Secret adopted by overlapping release on FenceMismatchError", func(t *testing.T) {
+		tr := &vmTurnSecretRaceTransport{}
+		errFence := fmt.Errorf("gateway changed: %w", &platformstate.FenceMismatchError{
+			Record:   platformstate.RecordKey{Aggregate: "gateways", Key: gatewayID},
+			Fence:    "revision",
+			Expected: "rev-1",
+			Actual:   "rev-2",
+		})
+		var adoptedKID string
+		d := deploymentReconciler{
+			k8s:       kube.NewClient(ns, tr),
+			namespace: ns,
+			now:       func() time.Time { return time.UnixMilli(1700000000000) },
+			env:       env,
+			registerTurnKey: func(_ context.Context, _, _, _, kid string) error {
+				adoptedKID = kid
+				return errFence
+			},
+			inspectTurnState: func(_ context.Context, _ string) (helm.TurnCapabilityGatewayState, error) {
+				return helm.TurnCapabilityGatewayState{
+					GatewayExists:   true,
+					GatewayRetiring: false,
+					RegisteredKeyID: adoptedKID,
+				}, nil
+			},
+		}
+		if _, err := d.renderVMRelease(t.Context(), root, rt, user, opts, "10.0.0.4", nil); !errors.Is(err, errFence) {
+			t.Fatalf("expected FenceMismatchError, got %v", err)
+		}
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		if _, exists := tr.secrets[secretPath]; !exists {
+			t.Fatal("adopted turn capability Secret must remain intact")
+		}
+		if len(tr.deletePreconds) != 0 {
+			t.Fatalf("expected zero delete calls for adopted Secret, got %v", tr.deletePreconds)
+		}
+	})
+
+	t.Run("stale VM release cleans up un-adopted turn Secret on FenceMismatchError during retirement", func(t *testing.T) {
+		tr := &vmTurnSecretRaceTransport{}
+		errFence := fmt.Errorf("gateway changed: %w", &platformstate.FenceMismatchError{
+			Record:   platformstate.RecordKey{Aggregate: "gateways", Key: gatewayID},
+			Fence:    "revision",
+			Expected: "rev-1",
+			Actual:   "rev-2",
+		})
+		d := deploymentReconciler{
+			k8s:       kube.NewClient(ns, tr),
+			namespace: ns,
+			now:       func() time.Time { return time.UnixMilli(1700000000000) },
+			env:       env,
+			registerTurnKey: func(_ context.Context, _, _, _, _ string) error {
+				return errFence
+			},
+			inspectTurnState: func(_ context.Context, _ string) (helm.TurnCapabilityGatewayState, error) {
+				return helm.TurnCapabilityGatewayState{
+					GatewayExists:   true,
+					GatewayRetiring: true,
+				}, nil
+			},
+		}
+		if _, err := d.renderVMRelease(t.Context(), root, rt, user, opts, "10.0.0.4", nil); !errors.Is(err, errFence) {
+			t.Fatalf("expected FenceMismatchError, got %v", err)
+		}
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		if _, exists := tr.secrets[secretPath]; exists {
+			t.Fatal("stale VM release left orphaned turn capability Secret during retirement")
+		}
+		if len(tr.deletePreconds) != 1 || tr.deletePreconds[0] != "vm-turn-uid-1@10" {
+			t.Fatalf("expected UID+RV preconditioned cleanup vm-turn-uid-1@10, got %v", tr.deletePreconds)
+		}
+	})
 }

@@ -1,7 +1,7 @@
 # Sleep & Wake Wire Contract (Wave 1 Frozen)
 
 **Status:** Frozen for Wave 1 parallel implementation (`WS-1A` through `WS-1F`) and Wave 2 drivers (`WS-2A` through `WS-2D`)  
-**Schema Source of Truth:** Migrations #42 (replay boundary) and #39 (`gateway-sleep-state`) in [`core/go/platformstate/migrations.go`](../core/go/platformstate/migrations.go) and [`core/go/platformstate/sleep_state.go`](../core/go/platformstate/sleep_state.go)
+**Schema Source of Truth:** Migrations #43 (replay boundary) and #39 (`gateway-sleep-state`) in [`core/go/platformstate/migrations.go`](../core/go/platformstate/migrations.go) and [`core/go/platformstate/sleep_state.go`](../core/go/platformstate/sleep_state.go)
 
 This document pins the exact HTTP paths, authentication boundaries, SSE wire format, JSON payloads, Go driver interfaces, and OpenClaw RPCs shared across `fleet-controller`, `gateway-router`, `mattermost-callback-router`, `platform-api`, `llm-broker`, `gateway-supervisor`, `gateway-edge`, and OpenClaw.
 

@@ -1950,6 +1950,23 @@ CREATE TRIGGER gateway_turn_capability_keys_revision BEFORE UPDATE ON gateway_tu
 	},
 	{
 		Version: 42,
+		Name:    "retired-project-stores",
+		SQL: `
+CREATE TABLE retired_project_stores (
+  uid      text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
+  store_id text NOT NULL,
+  PRIMARY KEY (uid, store_id)
+);
+CREATE TABLE project_store_births (
+  uid        text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
+  agent_id   text NOT NULL,
+  generation text NOT NULL DEFAULT gen_random_uuid()::text,
+  PRIMARY KEY (uid, agent_id)
+);
+`,
+	},
+	{
+		Version: 43,
 		Name:    "gateway-replay-boundary",
 		SQL: `
 -- Only event fingerprints and timing. Keep the earliest observed time across

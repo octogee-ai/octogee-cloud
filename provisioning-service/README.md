@@ -341,7 +341,7 @@ CGO_ENABLED=0 go build -trimpath -o ../dist/provisioning-service .
 ```
 
 From the repository root (`pnpm@12.23.0` workspace), the package scripts run
-`gofmt`, `go vet`, `go test -race`, and the TypeScript conformance typecheck:
+`gofmt`, `go vet`, `go test -race`, and the Go conformance suite with a configured PostgreSQL database:
 
 ```bash
 pnpm install --frozen-lockfile
@@ -368,13 +368,14 @@ workflow does.
 
 `pnpm --filter @octogee/provisioning-service run conformance` builds
 `./dist/provisioning-service` and tests an implementation from outside, over
-HTTP only. It starts a fake TokenReview endpoint, empties the database named by
-`PROVISIONING_CONFORMANCE_DSN` (it runs `DROP OWNED BY CURRENT_USER`, so give it
-a database and a non-superuser role of its own), and starts the implementation
+HTTP only. Set `PROVISIONING_CONFORMANCE_DSN` to a disposable PostgreSQL database
+using a PostgreSQL URL with a non-superuser role allowed to create schemas. Specify `sslmode` for TCP. The replica accepts `require`, `verify-ca`, `verify-full` and `disable`. Unix sockets default to `disable`. Each suite creates a unique
+schema and drops only that schema on exit. The harness starts a fake TokenReview
+endpoint and launches the implementation
 with `PROVISIONING_CONFORMANCE_COMMAND` (default: `./dist/provisioning-service`).
 The implementation receives the settings in the environment table above, with
 `PROVISIONING_HOST_ADAPTERS=fake`, `PROVISIONING_ALLOW_FAKE_HOST_ADAPTERS=for-tests-only`,
-`PROVISIONING_DB_SSLMODE=disable` and `PROVISIONING_TOKEN_REVIEW_URL` pointing at
+the database transport selected by the URL and `PROVISIONING_TOKEN_REVIEW_URL` pointing at
 the fake; some cases also set the limits, the retention window or the fake host
 delay. `/metrics` must report `provisioning_leases_held`, the attempts this
 replica holds, and `provisioning_lease_expired_total`, the expired leases it took

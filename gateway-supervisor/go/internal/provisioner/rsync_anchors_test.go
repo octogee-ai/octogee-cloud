@@ -330,3 +330,29 @@ func TestRsyncActiveRoster(t *testing.T) {
 		})
 	}
 }
+
+func TestTransferUnservedProjectKeepsStoreOnly(t *testing.T) {
+	const coach = "octogee-alice-coach"
+	const project = "octogee-alice-proj-app1-coach"
+	for _, reason := range []string{"missing-token", "failed"} {
+		t.Run(reason, func(t *testing.T) {
+			agent := BrokerProjectAgent{ProjectID: "app1", Enabled: true}
+			if reason == "failed" {
+				status, token := "error", "fixture"
+				agent.Status, agent.Token = &status, &token
+			}
+			s := transferCustody{snapshot: &BrokerUserSnapshot{Slug: "alice", ProjectAgents: []BrokerProjectAgent{agent}}}
+			c := transferClaim{}
+			c.roster.Anchors = []fleetbroker.AgentAnchor{{AgentID: coach}, {AgentID: project}}
+			before := rosterDigest(c)
+			s.retainUnmounted(&c.roster)
+			active, err := c.activeRoster(map[string]string{coach: "home"})
+			if err != nil || len(active) != 1 || active[0].AgentID != coach || len(c.roster.Anchors) != 2 || rosterDigest(c) == before {
+				t.Fatal("inactive store lost or required at activation", err)
+			}
+			if _, err := c.activeRoster(map[string]string{coach: "home", project: "stale"}); err == nil {
+				t.Fatal("reactivated unserved project")
+			}
+		})
+	}
+}

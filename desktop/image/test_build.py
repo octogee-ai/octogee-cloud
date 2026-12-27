@@ -243,6 +243,111 @@ class CandidateBuildTests(unittest.TestCase):
             calls = [json.loads(line) for line in (root / 'calls').read_text().splitlines()]
             self.assertEqual(calls[-1][:4], ['compute', 'instances', 'delete', 'builder-x'])
 
+    def test_base_cache_preload_installs_complete_stepup_verification_config(self):
+        import io
+        import tarfile
+
+        stepup_members = {
+            'etc/sudoers.d/octo-desktop',
+            'etc/pam.d/sudo',
+            'etc/pam.d/polkit-1',
+            'etc/polkit-1/rules.d/49-octogee-builder.rules',
+            'etc/systemd/system/octo-stepup-verify.socket',
+            'etc/systemd/system/octo-stepup-verify.service',
+            'usr/local/bin/octo-pam-stepup',
+        }
+        mock_gcloud = '''#!/usr/bin/env python3
+import base64, json, os, sys
+args = sys.argv[1:]
+stdin_data = b''
+if 'ssh' in args:
+    cmd = args[-1]
+    if 'tar -C /usr/share/octogee-image-stage/stepup -xf -' in cmd:
+        stdin_data = sys.stdin.buffer.read()
+        with open(os.environ['STEPUP_TAR'], 'wb') as out:
+            out.write(stdin_data)
+    elif 'bash -s' in cmd:
+        stdin_data = sys.stdin.buffer.read()
+        with open(os.environ['SEAL_SCRIPT'], 'wb') as out:
+            out.write(stdin_data)
+with open(os.environ['BUILD_CALLS'], 'a') as log:
+    log.write(json.dumps(args) + '\\n')
+if args[:3] == ['compute', 'images', 'describe']:
+    # Return READY with the exact computed fingerprint so build.sh reuses a pre-change base image.
+    fp = os.environ['EXPECTED_FP']
+    print(f'READY\\t{fp[:32]}\\t{fp[32:]}')
+elif 'ssh' in args and 'omarchy version' in args[-1]:
+    print('4.6.0-1')
+elif args[:3] == ['auth', 'print-access-token']:
+    print('fake-token')
+'''
+        image_dir = Path(__file__).parent
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gcloud = root / 'gcloud'
+            gcloud.write_text(mock_gcloud, encoding='utf-8')
+            gcloud.chmod(0o755)
+            key = root / 'key'
+            key.touch()
+            (root / 'key.pub').write_text('ssh-ed25519 fixture', encoding='utf-8')
+
+            # Compute the exact base fingerprint matching build.sh's payload so --base-cache hits READY.
+            payload = root / 'payload'
+            payload.mkdir()
+            import shutil
+            for name in ('pipeline.sh', 'customize.sh', 'registry.sh'):
+                shutil.copy2(image_dir / name, payload / name)
+            shutil.copytree(image_dir / 'cidata', payload / 'cidata')
+            shutil.copytree(image_dir / 'rootfs', payload / 'rootfs')
+            shutil.copytree(image_dir.parent / 'rootfs', payload / 'desktop-rootfs')
+            subprocess.run(
+                ['go', 'build', '-trimpath', '-buildvcs=false', '-o', str(payload / 'rootfs/usr/local/bin/octo-openshell-quota'), '.'],
+                cwd=image_dir / 'openshell-quota',
+                env={**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64', 'GOWORK': 'off'},
+                check=True,
+                timeout=30,
+            )
+            fp = subprocess.check_output(
+                ['python3', str(image_dir / 'base-fingerprint.py'), str(payload), '4.6.0',
+                 '84fcde71310d0e121099653788a5e36f7d46658fcbfbb94fa7fbf4462f1b1c55', '40'],
+                text=True,
+            ).strip()
+
+            stepup_tar = root / 'stepup.tar'
+            seal_script = root / 'seal.sh'
+            env = {
+                **os.environ,
+                'PATH': f'{root}:{os.environ["PATH"]}',
+                'OCTOGEE_GCE_SSH_KEY': str(key),
+                'BUILD_CALLS': str(root / 'calls'),
+                'STEPUP_TAR': str(stepup_tar),
+                'SEAL_SCRIPT': str(seal_script),
+                'EXPECTED_FP': fp,
+                'OCTOGEE_DESKTOP_REGISTRY': REGISTRY,
+                'OCTOGEE_DESKTOP_GATEWAY_IMAGE': f'{REGISTRY}/octogee-gateway-builder@sha256:' + 'a' * 64,
+                'OCTOGEE_DESKTOP_EDGE_IMAGE': f'{REGISTRY}/gateway-edge@sha256:' + 'b' * 64,
+            }
+            result = subprocess.run(
+                ['bash', str(image_dir / 'build.sh'), '--project', 'fixture', '--base-cache', '--builder-name', 'builder-x'],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(stepup_tar.exists(), 'preload must upload step-up verification tar before SEAL')
+            with tarfile.open(fileobj=io.BytesIO(stepup_tar.read_bytes()), mode='r:*') as tf:
+                members = {m.name.lstrip('./') for m in tf.getmembers() if m.isfile()}
+            self.assertTrue(stepup_members.issubset(members), f'missing step-up members: {stepup_members - members}')
+
+            seal = seal_script.read_text(encoding='utf-8')
+            for expected in sorted(stepup_members):
+                self.assertIn(expected, seal)
+            self.assertIn('chmod 0755 /usr/local/bin/octo-pam-stepup', seal)
+            self.assertIn('systemctl daemon-reload', seal)
+            self.assertLess(seal.index('systemctl daemon-reload'), seal.index('systemctl enable '))
+            self.assertIn('octo-stepup-verify.socket', seal)
+
 
 if __name__ == '__main__':
     unittest.main()

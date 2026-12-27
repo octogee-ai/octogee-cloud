@@ -105,6 +105,15 @@ func TestSignedScheduleTransfer(t *testing.T) {
 		}
 		return out
 	}
+	if !m.tryLockSlug("alice") {
+		t.Fatal("could not reserve source")
+	}
+	send("schedules", scheduleRow{"op": "remove", "jobIds": []string{"job"}}, 409)
+	send("schedules", scheduleRow{"op": "restore", "records": []any{}}, 409)
+	m.unlockSlug("alice")
+	if len(c.writes) != 0 {
+		t.Fatal("schedule mutation escaped source lock", c.writes)
+	}
 	send("scheduler", scheduleRow{"phase": "stage"}, 400)
 	send("scheduler", scheduleRow{"phase": "hold", "agentIds": []any{"octogee-other-coach"}}, 400)
 	send("scheduler", scheduleRow{"phase": "export", "resolveAgentScope": true}, 200)
@@ -134,6 +143,9 @@ func TestSignedScheduleTransfer(t *testing.T) {
 	}
 	send("schedules", scheduleRow{"op": "check", "records": records}, 200)
 	for i := 0; i < 2; i++ {
+		// Simulate losing the acknowledgement before the controller commits.
+		// Even a fresh supervisor must deduplicate against persisted cron state.
+		m = &MigrationHTTPState{GatewayID: "gw", RPC: c, PublicKey: pub}
 		result = send("schedules", scheduleRow{"op": "restore", "records": records}, 200)
 		if result["created"] != float64(1-i) || result["existing"] != float64(i) || len(result["failed"].([]any)) != 0 || c.scratch["new"] != "state" || c.jobs[2]["enabled"] != true {
 			t.Fatal(result)

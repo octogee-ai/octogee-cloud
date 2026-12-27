@@ -1,10 +1,8 @@
 package controller
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +20,6 @@ func TestPostgresSharedMovesPauseUsersOnlyWhenTheyLeaveNext(t *testing.T) {
 		removing chan struct{}
 		release  chan struct{}
 		done     chan error
-		busy     bool
 	}
 	setup := func(t *testing.T, sources ...string) ([]*mover, *deploymentReconciler, func(time.Duration)) {
 		db, closeStore := openWakeTestStore(t)
@@ -50,11 +47,6 @@ func TestPostgresSharedMovesPauseUsersOnlyWhenTheyLeaveNext(t *testing.T) {
 				if strings.HasPrefix(req.URL.Path, "/push-rsync-state/") && strings.Contains(string(raw), `"final"`) {
 					close(f.removing)
 					<-f.release
-				}
-				if f.busy && strings.HasPrefix(req.URL.Path, "/quiesce/") {
-					rec := httptest.NewRecorder()
-					err := json.NewEncoder(rec).Encode(map[string]any{"slug": f.slug, "migrationId": "mig-" + f.id, "drained": false, "runningCount": 1})
-					return rec.Result(), err
 				}
 				return f.serve(req)
 			})}
@@ -187,18 +179,21 @@ func TestPostgresSharedMovesPauseUsersOnlyWhenTheyLeaveNext(t *testing.T) {
 		leave(t, d, m[2])
 	})
 
-	t.Run("a user who is still busy does not hold the others", func(t *testing.T) {
-		m, d, pass := setup(t, "a", "a")
-		m[0].busy = true
-		m[0].check(m[0].tick(d, m[0].sm))
-		if gw, ok := m[0].served(); !ok || gw != m[0].from {
-			t.Fatal("the busy user was interrupted", gw)
-		}
-		pass(time.Second)
-		leave(t, d, m[1])
-		finish(t, m[1])
-	})
+	for _, phase := range []string{"pre-drain", "final drain"} {
+		t.Run("a user busy at "+phase+" does not hold the others", func(t *testing.T) {
+			m, d, pass := setup(t, "a", "a")
+			m[0].busyBeforeDrain = phase == "pre-drain"
+			m[0].replying = phase == "final drain"
+			m[0].check(m[0].tick(d, m[0].sm))
+			if gw, ok := m[0].served(); !ok || gw != m[0].from {
+				t.Fatal("the busy user was interrupted", gw)
+			}
+			pass(time.Second)
+			leave(t, d, m[1])
+			finish(t, m[1])
+		})
 
+	}
 	t.Run("a waiting move can be cancelled", func(t *testing.T) {
 		m, d, pass := setup(t, "a", "a", "a")
 		leave(t, d, m[0])

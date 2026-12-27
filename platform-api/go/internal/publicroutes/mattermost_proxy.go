@@ -113,13 +113,25 @@ type cachedMMCreds struct {
 	expiresAt time.Time
 }
 
+type mmTokenInvalidationOrderEntry struct {
+	tokenHash [sha256.Size]byte
+	gen       uint64
+}
+
 type MMCredsCache struct {
-	mu          sync.Mutex
-	entries     map[string]cachedMMCreds
-	byTokenHash map[[sha256.Size]byte]string
-	order       []mmCredsOrderEntry
-	seq         uint64
-	now         func() time.Time
+	mu                     sync.Mutex
+	entries                map[string]cachedMMCreds
+	byTokenHash            map[[sha256.Size]byte]string
+	order                  []mmCredsOrderEntry
+	seq                    uint64
+	invalidationSeq        uint64
+	invalidatedAt          map[string]uint64
+	invalidationOrder      []mmCredsOrderEntry
+	invalidationFloor      uint64
+	tokenInvalidatedAt     map[[sha256.Size]byte]uint64
+	tokenInvalidationOrder []mmTokenInvalidationOrderEntry
+	tokenInvalidationFloor uint64
+	now                    func() time.Time
 }
 
 func NewMMCredsCache(now func() time.Time) *MMCredsCache {
@@ -127,9 +139,11 @@ func NewMMCredsCache(now func() time.Time) *MMCredsCache {
 		now = time.Now
 	}
 	return &MMCredsCache{
-		entries:     make(map[string]cachedMMCreds),
-		byTokenHash: make(map[[sha256.Size]byte]string),
-		now:         now,
+		entries:            make(map[string]cachedMMCreds),
+		byTokenHash:        make(map[[sha256.Size]byte]string),
+		invalidatedAt:      make(map[string]uint64),
+		tokenInvalidatedAt: make(map[[sha256.Size]byte]uint64),
+		now:                now,
 	}
 }
 
@@ -144,6 +158,48 @@ func (c *MMCredsCache) deleteLocked(uid string) {
 			delete(c.byTokenHash, e.tokenHash)
 		}
 	}
+}
+
+func (c *MMCredsCache) invalidatedAfterLocked(uid string, snapshotSeq uint64) bool {
+	if gen, ok := c.invalidatedAt[uid]; ok {
+		return gen > snapshotSeq
+	}
+	return c.invalidationFloor > snapshotSeq
+}
+
+func (c *MMCredsCache) tokenInvalidatedAfterLocked(digest [sha256.Size]byte, snapshotSeq uint64) bool {
+	if gen, ok := c.tokenInvalidatedAt[digest]; ok {
+		return gen > snapshotSeq
+	}
+	return c.tokenInvalidationFloor > snapshotSeq
+}
+
+func (c *MMCredsCache) InvalidationSeq() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.invalidationSeq
+}
+
+func (c *MMCredsCache) IsInvalidatedSince(uid string, snapshotSeq uint64) bool {
+	if c == nil || uid == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.invalidatedAfterLocked(uid, snapshotSeq)
+}
+
+func (c *MMCredsCache) IsTokenInvalidatedSince(token string, snapshotSeq uint64) bool {
+	if c == nil || token == "" {
+		return false
+	}
+	digest := sha256.Sum256([]byte(token))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tokenInvalidatedAfterLocked(digest, snapshotSeq)
 }
 
 func (c *MMCredsCache) Get(uid string) (string, string, bool) {
@@ -189,16 +245,7 @@ func (c *MMCredsCache) LookupByToken(token string) (string, string, bool) {
 	return uid, e.userID, true
 }
 
-func (c *MMCredsCache) Set(uid, token, userID string) {
-	if c == nil || uid == "" {
-		return
-	}
-	var digest [sha256.Size]byte
-	if token != "" {
-		digest = sha256.Sum256([]byte(token))
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *MMCredsCache) setLocked(uid, token string, digest [sha256.Size]byte, userID string) {
 	if c.entries == nil {
 		c.entries = make(map[string]cachedMMCreds)
 	}
@@ -252,6 +299,170 @@ func (c *MMCredsCache) Set(uid, token, userID string) {
 	}
 }
 
+func (c *MMCredsCache) Set(uid, token, userID string) {
+	if c == nil || uid == "" {
+		return
+	}
+	var digest [sha256.Size]byte
+	if token != "" {
+		digest = sha256.Sum256([]byte(token))
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.setLocked(uid, token, digest, userID)
+}
+
+func (c *MMCredsCache) SetIfUnchanged(uid, token, userID string, snapshotSeq uint64) bool {
+	return c.SetIfUnchangedSince(uid, token, userID, snapshotSeq, snapshotSeq)
+}
+
+func (c *MMCredsCache) SetIfUnchangedSince(uid, token, userID string, uidSnapshotSeq, tokenSnapshotSeq uint64) bool {
+	if c == nil || uid == "" {
+		return true
+	}
+	var digest [sha256.Size]byte
+	if token != "" {
+		digest = sha256.Sum256([]byte(token))
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.invalidatedAfterLocked(uid, uidSnapshotSeq) {
+		return false
+	}
+	if token != "" && c.tokenInvalidatedAfterLocked(digest, tokenSnapshotSeq) {
+		return false
+	}
+	c.setLocked(uid, token, digest, userID)
+	return true
+}
+
+func (c *MMCredsCache) recordInvalidationLocked(uid string) {
+	c.invalidationSeq++
+	gen := c.invalidationSeq
+	if c.invalidatedAt == nil {
+		c.invalidatedAt = make(map[string]uint64)
+	}
+	c.invalidatedAt[uid] = gen
+	c.invalidationOrder = append(c.invalidationOrder, mmCredsOrderEntry{uid: uid, gen: gen})
+	for len(c.invalidatedAt) > mmCredsCacheMax && len(c.invalidationOrder) > 0 {
+		oldest := c.invalidationOrder[0]
+		c.invalidationOrder[0] = mmCredsOrderEntry{}
+		c.invalidationOrder = c.invalidationOrder[1:]
+		if cur, ok := c.invalidatedAt[oldest.uid]; !ok || cur != oldest.gen {
+			continue
+		}
+		delete(c.invalidatedAt, oldest.uid)
+		if oldest.gen > c.invalidationFloor {
+			c.invalidationFloor = oldest.gen
+		}
+	}
+	if len(c.invalidationOrder) > mmCredsCacheMax*2 {
+		compacted := make([]mmCredsOrderEntry, 0, len(c.invalidatedAt))
+		for _, item := range c.invalidationOrder {
+			if cur, ok := c.invalidatedAt[item.uid]; ok && cur == item.gen {
+				compacted = append(compacted, item)
+			}
+		}
+		c.invalidationOrder = compacted
+	}
+}
+
+func (c *MMCredsCache) recordTokenInvalidationLocked(digest [sha256.Size]byte) uint64 {
+	c.invalidationSeq++
+	gen := c.invalidationSeq
+	if c.tokenInvalidatedAt == nil {
+		c.tokenInvalidatedAt = make(map[[sha256.Size]byte]uint64)
+	}
+	c.tokenInvalidatedAt[digest] = gen
+	c.tokenInvalidationOrder = append(c.tokenInvalidationOrder, mmTokenInvalidationOrderEntry{tokenHash: digest, gen: gen})
+	for len(c.tokenInvalidatedAt) > mmCredsCacheMax && len(c.tokenInvalidationOrder) > 0 {
+		oldest := c.tokenInvalidationOrder[0]
+		c.tokenInvalidationOrder[0] = mmTokenInvalidationOrderEntry{}
+		c.tokenInvalidationOrder = c.tokenInvalidationOrder[1:]
+		if cur, ok := c.tokenInvalidatedAt[oldest.tokenHash]; !ok || cur != oldest.gen {
+			continue
+		}
+		delete(c.tokenInvalidatedAt, oldest.tokenHash)
+		if oldest.gen > c.tokenInvalidationFloor {
+			c.tokenInvalidationFloor = oldest.gen
+		}
+	}
+	if len(c.tokenInvalidationOrder) > mmCredsCacheMax*2 {
+		compacted := make([]mmTokenInvalidationOrderEntry, 0, len(c.tokenInvalidatedAt))
+		for _, item := range c.tokenInvalidationOrder {
+			if cur, ok := c.tokenInvalidatedAt[item.tokenHash]; ok && cur == item.gen {
+				compacted = append(compacted, item)
+			}
+		}
+		c.tokenInvalidationOrder = compacted
+	}
+	return gen
+}
+
+func (c *MMCredsCache) InvalidateToken(token string) {
+	if c == nil || token == "" {
+		return
+	}
+	digest := sha256.Sum256([]byte(token))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if uid, ok := c.byTokenHash[digest]; ok {
+		if e, exists := c.entries[uid]; exists && subtle.ConstantTimeCompare([]byte(e.token), []byte(token)) == 1 {
+			c.deleteLocked(uid)
+		} else {
+			delete(c.byTokenHash, digest)
+		}
+	}
+	c.recordTokenInvalidationLocked(digest)
+}
+
+func (c *MMCredsCache) EvictStaleToken(uid, token string, snapshotSeq uint64) (uint64, bool) {
+	if c == nil || uid == "" {
+		return snapshotSeq, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[uid]
+	if !ok || subtle.ConstantTimeCompare([]byte(e.token), []byte(token)) != 1 {
+		return snapshotSeq, false
+	}
+	tokenHash := e.tokenHash
+	hasToken := e.token != ""
+	alreadyRevoked := hasToken && c.tokenInvalidatedAfterLocked(tokenHash, snapshotSeq)
+	c.deleteLocked(uid)
+	if !hasToken {
+		return snapshotSeq, true
+	}
+	gen := c.recordTokenInvalidationLocked(tokenHash)
+	if alreadyRevoked {
+		return snapshotSeq, true
+	}
+	return gen, true
+}
+
+func (c *MMCredsCache) DeleteIfToken(uid, token string) bool {
+	if c == nil || uid == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[uid]
+	if !ok {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(e.token), []byte(token)) != 1 {
+		return false
+	}
+	tokenHash := e.tokenHash
+	hasToken := e.token != ""
+	c.deleteLocked(uid)
+	c.recordInvalidationLocked(uid)
+	if hasToken {
+		c.recordTokenInvalidationLocked(tokenHash)
+	}
+	return true
+}
+
 func (c *MMCredsCache) Invalidate(uid string) {
 	if c == nil || uid == "" {
 		return
@@ -259,6 +470,11 @@ func (c *MMCredsCache) Invalidate(uid string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.deleteLocked(uid)
+	c.recordInvalidationLocked(uid)
+}
+
+func (c *MMCredsCache) Delete(uid string) {
+	c.Invalidate(uid)
 }
 
 func IsAllowedMMRestRequest(method, rawURL string) bool {
@@ -701,7 +917,7 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				}
 				return
 			}
-			var finish func(bool, bool)
+			var finish finishWakeObservation
 			if event != nil && deps.WakeObservations != nil {
 				observedAt, finish = deps.WakeObservations.reserve(event.fingerprint(), observedAt, observedAt)
 			}
@@ -714,7 +930,7 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				gwID, lookupErr := resolveMattermostGatewayForWake(ctx, sleepStore, deps.CredsCache, channelID, mmUserID, mmToken)
 				if gwID == "" {
 					if finish != nil {
-						finish(false, lookupErr != nil)
+						finish(time.Time{}, lookupErr != nil)
 					}
 					if lookupErr != nil && deps.Logger != nil {
 						deps.Logger.Warn("[mm-proxy] wake gateway lookup failed")
@@ -728,7 +944,11 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 					observedAt = deps.WakeObservations.earliest(key, observedAt)
 					occurredAtMs, err = sleepStore.RecordMattermostWebhook(ctx, gwID, observedAt, key)
 					if finish != nil {
-						finish(err == nil || occurredAtMs > 0, err != nil)
+						var saved time.Time
+						if err == nil || occurredAtMs > 0 {
+							saved = observedAt
+						}
+						finish(saved, err != nil)
 					}
 				} else {
 					occurredAtMs, err = sleepStore.RecordMattermostWake(ctx, gwID, observedAt)

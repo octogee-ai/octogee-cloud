@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
 func bundleFixture(t *testing.T) RuntimeBundleInput {
@@ -242,5 +243,95 @@ func TestRuntimeBundleTurnCapabilityKeyIsolation(t *testing.T) {
 	)
 	if _, err := RenderRuntimeBundle(t.Context(), in, badManifest); err == nil || !strings.Contains(err.Error(), "VM environment reference refused for TURN_CAPABILITY_SIGNING_KEY") {
 		t.Fatalf("expected gateway container secret ref to be refused, got %v", err)
+	}
+
+	// Per-gateway gateway-turn-capability-<gatewayId> secret is accepted for gateway-edge and refused for gateway.
+	perGWSecretName := kube.DefaultGatewayTurnCapabilitySecretName(in.Options.GatewayID)
+	perGWManifest := strings.ReplaceAll(optManifest, "name: gateway-turn-capability\n", "name: "+perGWSecretName+"\n")
+	inPerGW := in
+	inPerGW.ReadSecret = func(_ context.Context, name, key string) (string, error) {
+		if name == perGWSecretName && key == "private-key" {
+			return "per-gateway-private-key", nil
+		}
+		return "fixture-" + key, nil
+	}
+	perGWBundle, err := RenderRuntimeBundle(t.Context(), inPerGW, perGWManifest)
+	if err != nil {
+		t.Fatalf("RenderRuntimeBundle with per-gateway turn capability secret failed: %v", err)
+	}
+	var foundEdgePerGW bool
+	for _, raw := range perGWBundle["containers"].([]any) {
+		m, _ := raw.(map[string]any)
+		if m["name"] == "gateway-edge" && m["env"].(map[string]any)["TURN_CAPABILITY_SIGNING_KEY"] == "per-gateway-private-key" {
+			foundEdgePerGW = true
+		}
+	}
+	if !foundEdgePerGW {
+		t.Fatal("expected gateway-edge to receive per-gateway TURN_CAPABILITY_SIGNING_KEY")
+	}
+	badPerGWManifest := strings.Replace(
+		fixtureManifest(in),
+		"        - name: OPENCLAW_GATEWAY_TOKEN\n          value: fixture\n",
+		"        - name: OPENCLAW_GATEWAY_TOKEN\n          value: fixture\n        - name: TURN_CAPABILITY_SIGNING_KEY\n          valueFrom:\n            secretKeyRef:\n              name: "+perGWSecretName+"\n              key: private-key\n              optional: true\n",
+		1,
+	)
+	if _, err := RenderRuntimeBundle(t.Context(), inPerGW, badPerGWManifest); err == nil || !strings.Contains(err.Error(), "VM environment reference refused for TURN_CAPABILITY_SIGNING_KEY") {
+		t.Fatalf("expected gateway container per-gateway secret ref to be refused, got %v", err)
+	}
+
+	// Explicit custom TurnCapabilitySecretName restricts gateway-edge to ONLY that selected name.
+	const customSecretName = "custom-turn-cap-secret"
+	inCustom := in
+	inCustom.Options.TurnCapabilitySecretName = customSecretName
+	inCustom.ReadSecret = func(_ context.Context, name, key string) (string, error) {
+		if (name == customSecretName || name == perGWSecretName || name == "gateway-turn-capability") && key == "private-key" {
+			return "key-from-" + name, nil
+		}
+		return "fixture-" + key, nil
+	}
+	customManifest := strings.ReplaceAll(optManifest, "name: gateway-turn-capability\n", "name: "+customSecretName+"\n")
+	customBundle, err := RenderRuntimeBundle(t.Context(), inCustom, customManifest)
+	if err != nil {
+		t.Fatalf("RenderRuntimeBundle with custom TurnCapabilitySecretName failed: %v", err)
+	}
+	edgeCustom := customBundle["containers"].([]any)[1].(map[string]any)
+	if edgeCustom["env"].(map[string]any)["TURN_CAPABILITY_SIGNING_KEY"] != "key-from-"+customSecretName {
+		t.Fatalf("expected gateway-edge to receive custom secret key, got %v", edgeCustom["env"])
+	}
+	if _, err := RenderRuntimeBundle(t.Context(), inCustom, perGWManifest); err == nil || !strings.Contains(err.Error(), "VM environment reference refused for TURN_CAPABILITY_SIGNING_KEY") {
+		t.Fatalf("expected default per-gateway secret ref to be refused when custom TurnCapabilitySecretName is set, got %v", err)
+	}
+	if _, err := RenderRuntimeBundle(t.Context(), inCustom, optManifest); err == nil || !strings.Contains(err.Error(), "VM environment reference refused for TURN_CAPABILITY_SIGNING_KEY") {
+		t.Fatalf("expected legacy secret ref to be refused when custom TurnCapabilitySecretName is set, got %v", err)
+	}
+	badCustomManifest := strings.Replace(
+		fixtureManifest(in),
+		"        - name: OPENCLAW_GATEWAY_TOKEN\n          value: fixture\n",
+		"        - name: OPENCLAW_GATEWAY_TOKEN\n          value: fixture\n        - name: TURN_CAPABILITY_SIGNING_KEY\n          valueFrom:\n            secretKeyRef:\n              name: "+customSecretName+"\n              key: private-key\n              optional: true\n",
+		1,
+	)
+	if _, err := RenderRuntimeBundle(t.Context(), inCustom, badCustomManifest); err == nil || !strings.Contains(err.Error(), "VM environment reference refused for TURN_CAPABILITY_SIGNING_KEY") {
+		t.Fatalf("expected gateway container custom secret ref to be refused, got %v", err)
+	}
+}
+
+func TestRenderRuntimeBundleProjectsAllowPasswordlessSudo(t *testing.T) {
+	in := bundleFixture(t)
+	defaultBundle, err := RenderRuntimeBundle(t.Context(), in, fixtureManifest(in))
+	if err != nil {
+		t.Fatalf("RenderRuntimeBundle default: %v", err)
+	}
+	if _, present := defaultBundle["allowPasswordlessSudo"]; present {
+		t.Fatalf("expected allowPasswordlessSudo omitted by default, got %v", defaultBundle["allowPasswordlessSudo"])
+	}
+
+	inOptIn := bundleFixture(t)
+	inOptIn.Options.UserAccess = map[string]any{"allowPasswordlessSudo": true}
+	optInBundle, err := RenderRuntimeBundle(t.Context(), inOptIn, fixtureManifest(inOptIn))
+	if err != nil {
+		t.Fatalf("RenderRuntimeBundle opt-in: %v", err)
+	}
+	if optInBundle["allowPasswordlessSudo"] != true {
+		t.Fatalf("expected allowPasswordlessSudo=true in bundle, got %v", optInBundle["allowPasswordlessSudo"])
 	}
 }

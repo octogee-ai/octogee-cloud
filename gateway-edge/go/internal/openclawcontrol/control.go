@@ -2128,6 +2128,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 	go func() {
 		defer wg.Done()
 		defer cancel()
+		var labelsAfter time.Time
 		for {
 			op, data, err := upstream.ReadMessage()
 			if err != nil {
@@ -2216,6 +2217,11 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				mu.Lock()
 				nativeAdmin = admin
 				mu.Unlock()
+			}
+			if perUser && mobile == nil && req != nil && req.method == "sessions.list" && !time.Now().Before(labelsAfter) {
+				if broker, ok := s.opts.Broker.(*HTTPBroker); ok && !broker.refreshDashboardRows(ctx, sess, dashboardChannelRows(frame)) {
+					labelsAfter = time.Now().Add(dashboardLabelCooldown)
+				}
 			}
 			if req != nil {
 				if snap := ConfigSnapshotFromGetResponse(frame, req.method); snap != nil {

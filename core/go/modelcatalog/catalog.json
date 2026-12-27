@@ -124,6 +124,7 @@
   {"ref":"platform-openrouter/meta/muse-ember","provider":"openrouter","id":"meta/muse-ember","label":"Muse Ember","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high","xhigh"]},
   {"ref":"platform-openrouter/meta/muse-ember-1.1","provider":"openrouter","id":"meta/muse-ember-1.1","label":"Muse Ember 1.1","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high","xhigh"]},
   {"ref":"platform-openrouter/meta/muse-glimmer-1.5","provider":"openrouter","id":"meta/muse-glimmer-1.5","label":"Muse Glimmer 1.5","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high","xhigh"]},
+  {"ref":"platform-openrouter/meta/muse-glimmer-1.5:tee","provider":"openrouter","id":"meta/muse-glimmer-1.5:tee","label":"Muse Glimmer 1.5 (TEE)","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high","xhigh"]},
   {"ref":"platform-openrouter/meta/muse-glimmer-30b","provider":"openrouter","id":"meta/muse-glimmer-30b","label":"Muse Glimmer 30B","billing":"platform","contextTokens":131072,"reasoningEfforts":["high","xhigh"]},
   {"ref":"platform-openrouter/meta/muse-spark-1.1","provider":"openrouter","id":"meta/muse-spark-1.1","label":"Muse Spark 1.1","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high","xhigh"]},
   {"ref":"platform-openrouter/meta/muse-spark-1.2","provider":"openrouter","id":"meta/muse-spark-1.2","label":"Muse Spark 1.2","billing":"platform","contextTokens":1048576,"reasoningEfforts":["high","xhigh"]},

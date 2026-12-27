@@ -91,8 +91,8 @@ func TestMoveAutoWakesSleepingSourceBuilder(t *testing.T) {
 	}
 
 	src := platformstate.GatewayRoot{GatewayID: "gw-src-1", GatewayClass: "isolated", DesiredStatus: "running"}
-	if err := d.ensureSourceAwakeForMigration(context.Background(), src); err != nil {
-		t.Fatalf("ensureSourceAwakeForMigration err = %v", err)
+	if err := d.ensurePodAwakeForMigration(context.Background(), src); err != nil {
+		t.Fatalf("ensurePodAwakeForMigration err = %v", err)
 	}
 	if wakeCalls != 1 || wokeID != "gw-src-1" || wokeReason != "migration" {
 		t.Fatalf("wake = (%d, %q, %q), want (1, gw-src-1, migration)", wakeCalls, wokeID, wokeReason)
@@ -105,7 +105,7 @@ func TestMoveAutoWakesSleepingSourceBuilder(t *testing.T) {
 			SleepState: platformstate.SleepStateSleepingPrep,
 		}, nil
 	}
-	if err := d.ensureSourceAwakeForMigration(context.Background(), src); err == nil {
+	if err := d.ensurePodAwakeForMigration(context.Background(), src); err == nil {
 		t.Fatal("expected retryable error when source is sleeping_prep")
 	}
 	if wakeCalls != 1 {
@@ -114,7 +114,7 @@ func TestMoveAutoWakesSleepingSourceBuilder(t *testing.T) {
 
 	// Shared gateway never triggers sleep wake.
 	shared := platformstate.GatewayRoot{GatewayID: "shared-a", GatewayClass: "shared", DesiredStatus: "running"}
-	if err := d.ensureSourceAwakeForMigration(context.Background(), shared); err != nil {
+	if err := d.ensurePodAwakeForMigration(context.Background(), shared); err != nil {
 		t.Fatalf("shared source err = %v", err)
 	}
 }

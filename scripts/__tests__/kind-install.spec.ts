@@ -80,7 +80,7 @@ describe("kind-install.sh", () => {
   const json = (file: string) => JSON.parse(readFileSync(join(state, "octogee", file), "utf8"));
 
   it("runs as an executable", () => {
-    const result = spawnSync(SCRIPT, ["help"], { encoding: "utf8" });
+    const result = spawnSync(SCRIPT, ["help"], { encoding: "utf8", env: { ...process.env, PATH: `${host.bin}:${process.env.PATH}` } });
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(2);
     expect(result.stderr).toContain("--pull");

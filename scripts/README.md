@@ -23,7 +23,8 @@ tests under `desktop/image/`.
 | --- | --- | --- |
 | [`distribution/`](distribution/README.md) | Product integration | Supported tools for image metadata, deployment targets and integration tests in a pinned Cloud checkout |
 | `lib/` | Operator and CI | The code behind the tools, for example the image build plans, the component import boundary and the workspace dependency check |
-| `ops/` | Operator | The installers `kind-install.sh`, `gke-install.sh` and `eks-install.sh` with their values; `operator-token.mjs`; `with-platform-state.mjs`; `audit-coverage.ts` |
+| `ops/` | Operator | The installers `kind-install.sh`, `gke-install.sh` and `eks-install.sh` with their values; `operator-token.mjs`; `with-platform-state.mjs` |
+| `go/cmd/` | Operator | `audit-coverage` ranks TypeScript modules by recent changes and direct test imports |
 | `*.sh` at the top level | Operator | Setting up, verifying and tearing down an install's namespace, secrets, Mattermost, Gitea, Cloud SQL and monitoring, and shells into a gateway |
 | `ci/` | CI | `cloud-build.mjs` and `image-build.mjs` (what each image builds from), `release-packages.mjs` and `release-charts.mjs`, `factory-deny-list-scan.ts`, `core-postgres.mjs` |
 | `__tests__/` | Specs | Vitest specs; shell scripts are tested against stubbed commands, see `__tests__/deploy/stub-host.ts` |

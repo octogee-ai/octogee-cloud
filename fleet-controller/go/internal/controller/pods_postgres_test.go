@@ -2,21 +2,25 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
@@ -536,12 +540,28 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 	check(t, err)
 	privPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: rawKey}))
 
-	const gw = "shared-a"
+	gw := fmt.Sprintf("shared-%x", time.Now().UnixNano())
+	scope := pool.Config().ConnConfig.Database
+	env := map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_CLIENT_DSN": "postgresql://client/" + scope}
+	login := storeRole("gateway", scope+":"+gw)
+	owner := storeRole("shared", scope+":"+gw)
+	_, err = pool.Exec(ctx, "CREATE ROLE "+owner+" NOLOGIN; CREATE ROLE "+login+" LOGIN CONNECTION LIMIT 40 IN ROLE "+owner)
+	check(t, err)
+	defer func() {
+		_, err := pool.Exec(ctx, "DROP ROLE "+login+", "+owner)
+		check(t, err)
+	}()
+	readLimit := func(t *testing.T) int {
+		t.Helper()
+		var limit int
+		check(t, pool.QueryRow(ctx, "SELECT rolconnlimit FROM pg_roles WHERE rolname=$1", login).Scan(&limit))
+		return limit
+	}
 	const sourceUID = "uid-source"
 	const deadUID = "uid-dead"
 	const targetUID = "uid-target"
-	const deadOwner = "surge-" + gw + "-" + deadUID
-	const targetOwner = "surge-" + gw + "-" + targetUID
+	deadOwner := "surge-" + gw + "-" + deadUID
+	targetOwner := "surge-" + gw + "-" + targetUID
 	const buildSHA = "build-sha-1"
 	tag := "876d077-oc2026.12.16@sha256:" + strings.Repeat("1", 64)
 	edgeTag := "876d077@sha256:" + strings.Repeat("3", 64)
@@ -693,7 +713,7 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 			}),
 		}
 		d := &deploymentReconciler{
-			store: db, k8s: k8s, cache: cache, surge: surgeClient, namespace: "ns",
+			store: db, k8s: k8s, cache: cache, surge: surgeClient, namespace: "ns", env: env,
 			logger: servicelogger.New("fleet-controller-test", servicelogger.WithWriter(&logs)),
 			now:    func() time.Time { return time.UnixMilli(nowMs) },
 		}
@@ -742,6 +762,168 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("existing login has room for both pods before handoff", func(t *testing.T) {
+		f := newFixture(t, true, true, false)
+		f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
+		check(t, f.cache.SyncOnce(ctx))
+		setLimit := func(n int) {
+			_, err := pool.Exec(ctx, fmt.Sprintf("ALTER ROLE %s CONNECTION LIMIT %d", login, n))
+			check(t, err)
+		}
+		defer setLimit(80)
+		for _, n := range []int{0, 24} {
+			setLimit(n)
+			migs, states, markers, owners := snapshot(t, f)
+			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || readLimit(t) != n {
+				t.Fatalf("expected to preserve restricted login at %d and stop before quiesce, got %v", n, err)
+			}
+			assertUnchanged(t, f, migs, states, markers, owners)
+		}
+		setLimit(40)
+		t.Run("missing slot membership", func(t *testing.T) {
+			_, err := pool.Exec(ctx, "REVOKE "+owner+" FROM "+login)
+			check(t, err)
+			defer func() {
+				_, err := pool.Exec(ctx, "GRANT "+owner+" TO "+login)
+				check(t, err)
+			}()
+			migs, states, markers, owners := snapshot(t, f)
+			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || readLimit(t) != 40 {
+				t.Fatalf("changed an unverified login or allowed handoff, got %v", err)
+			}
+			assertUnchanged(t, f, migs, states, markers, owners)
+		})
+		err := f.d.sharedReadiness(ctx, *f.root, payload)
+		if err == nil || !strings.Contains(err.Error(), "fixture-stop") || len(*f.quiesceCalls) != 2 || readLimit(t) != 80 {
+			t.Fatalf("existing login limit %d, quiesce calls %v, err %v", readLimit(t), *f.quiesceCalls, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, change, restore string
+		duringHealth          bool
+	}{
+		{"hold on retry", "ALTER ROLE " + login + " CONNECTION LIMIT 0", "ALTER ROLE " + login + " CONNECTION LIMIT 80", true},
+		{"cannot assume owner", "GRANT " + owner + " TO " + login + " WITH INHERIT FALSE, SET FALSE", "GRANT " + owner + " TO " + login + " WITH INHERIT TRUE, SET TRUE", false},
+		{"login disabled", "ALTER ROLE " + login + " NOLOGIN", "ALTER ROLE " + login + " LOGIN", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, true, true, false)
+			f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
+			check(t, f.cache.SyncOnce(ctx))
+			migs, states, markers, owners := snapshot(t, f)
+			_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 80")
+			check(t, err)
+			defer func() {
+				_, err := pool.Exec(ctx, tc.restore)
+				check(t, err)
+			}()
+			changed := false
+			change := func() error {
+				_, err := pool.Exec(ctx, tc.change)
+				changed = err == nil
+				return err
+			}
+			if tc.duringHealth {
+				base := f.d.surge.Transport
+				f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
+					if !changed && req.URL.Host == "10.0.0.3:3003" && req.URL.Path == "/fleet-state/"+gw {
+						if err := change(); err != nil {
+							return nil, err
+						}
+					}
+					return base.RoundTrip(req)
+				})
+			} else {
+				check(t, change())
+			}
+			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || !changed {
+				t.Fatalf("expected changed role to block handoff, changed=%t err=%v", changed, err)
+			}
+			assertUnchanged(t, f, migs, states, markers, owners)
+		})
+	}
+
+	t.Run("membership protected during reservation", func(t *testing.T) {
+		f := newFixture(t, true, true, false)
+		_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 80")
+		check(t, err)
+		defer func() {
+			_, err := pool.Exec(ctx, "GRANT "+owner+" TO "+login+" WITH SET TRUE")
+			check(t, err)
+		}()
+		disable := func(ctx context.Context) error {
+			_, err := pool.Exec(ctx, "SET LOCAL lock_timeout='300ms'; GRANT "+owner+" TO "+login+" WITH SET FALSE")
+			return err
+		}
+		attempted := false
+		err = f.d.withSharedLogin(ctx, *f.root, func(ctx context.Context) error {
+			attempted = true
+			err := disable(ctx)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+				return fmt.Errorf("expected SET revoke to wait for reservation, got %v", err)
+			}
+			return nil
+		})
+		check(t, err)
+		if !attempted {
+			t.Fatal("reservation not attempted")
+		}
+		check(t, disable(ctx))
+		if err := f.d.withSharedLogin(ctx, *f.root, func(context.Context) error { return nil }); err == nil {
+			t.Fatal("subsequent reservation ignored lost SET permission")
+		}
+	})
+
+	t.Run("guard disconnect after reservation", func(t *testing.T) {
+		f := newFixture(t, true, true, false)
+		_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 80")
+		check(t, err)
+		// Only this fixture's guard connection has this application name.
+		u, err := url.Parse(dsn)
+		check(t, err)
+		q := u.Query()
+		q.Set("application_name", gw)
+		u.RawQuery = q.Encode()
+		f.d.env = map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": u.String(), "OPENCLAW_AGENT_STORE_CLIENT_DSN": env["OPENCLAW_AGENT_STORE_CLIENT_DSN"]}
+		reserved := false
+		err = f.d.withSharedLogin(ctx, *f.root, func(ctx context.Context) error {
+			return pool.QueryRow(ctx, "SELECT pg_terminate_backend(pid,3000) FROM pg_stat_activity WHERE application_name=$1 AND usename=current_user AND datname=current_database()", gw).Scan(&reserved)
+		})
+		if err != nil || !reserved {
+			t.Fatalf("lost completed reservation after guard disconnected: reserved=%t error=%v", reserved, err)
+		}
+	})
+
+	t.Run("two grantors of one slot owner", func(t *testing.T) {
+		f := newFixture(t, true, true, false)
+		f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
+		check(t, f.cache.SyncOnce(ctx))
+		grantor := fmt.Sprintf("fixture_%x", time.Now().UnixNano())
+		// The non-superuser CI owner can administer roles it creates but
+		// needs explicit SET permission to act as the second grantor.
+		_, err := pool.Exec(ctx, "CREATE ROLE "+grantor+
+			"; GRANT "+grantor+" TO CURRENT_USER WITH SET TRUE"+
+			"; GRANT "+owner+" TO "+grantor+" WITH ADMIN OPTION"+
+			"; SET LOCAL ROLE "+grantor+
+			"; GRANT "+owner+" TO "+login)
+		check(t, err)
+		defer func() {
+			_, err := pool.Exec(ctx, "REVOKE "+owner+" FROM "+grantor+" CASCADE; DROP ROLE "+grantor)
+			check(t, err)
+		}()
+		var grants int
+		check(t, pool.QueryRow(ctx, "SELECT count(DISTINCT grantor) FROM pg_auth_members WHERE member=$1::text::regrole AND roleid=$2::text::regrole", login, owner).Scan(&grants))
+		if grants != 2 {
+			t.Fatalf("expected two distinct grantors, got %d", grants)
+		}
+		err = f.d.sharedReadiness(ctx, *f.root, payload)
+		if err == nil || !strings.Contains(err.Error(), "fixture-stop") || len(*f.quiesceCalls) != 2 {
+			t.Fatalf("single owner rejected: quiesce calls %v, err %v", *f.quiesceCalls, err)
+		}
+	})
 
 	t.Run("legacy standby without import receipts", func(t *testing.T) {
 		f := newFixture(t, true, true, false)
