@@ -517,15 +517,23 @@ func (w *worker) verifyWorkspace(ctx context.Context, q Request, p pool.Placemen
 }
 
 func (w *worker) watchLease(ctx context.Context, cancel context.CancelCauseFunc, q Request, p pool.Placement, deadline time.Time) {
-	// Go timers do not count suspend. Recheck the original wall cutoff
-	// locally between provider probes without increasing controller load.
+	// A provider probe can be in flight when Linux resumes. Check wall
+	// expiry independently, and join the probe before returning the slot.
+	probes, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.watchProvider(probes, cancel, q, p, deadline)
+	}()
+	defer func() { stop(); <-done }()
+
 	local := time.NewTicker(250 * time.Millisecond)
 	defer local.Stop()
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-done:
 			return
 		case <-local.C:
 			if deadlinePassed(deadline) || deadlinePassed(p.ExpiresAt) {
@@ -536,6 +544,17 @@ func (w *worker) watchLease(ctx context.Context, cancel context.CancelCauseFunc,
 				cancel(err)
 				return
 			}
+		}
+	}
+}
+
+func (w *worker) watchProvider(ctx context.Context, cancel context.CancelCauseFunc, q Request, p pool.Placement, deadline time.Time) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
 		case <-ticker.C:
 			probe, end := boundedProbe(ctx, 3*time.Second)
 			err := w.verifyWorkspace(probe, q, p, deadline)

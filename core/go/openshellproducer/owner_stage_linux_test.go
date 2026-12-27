@@ -180,7 +180,8 @@ func TestLiveStageCompetingLookup(t *testing.T) {
 	f, cfg, start, _ := ownerEdges(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	h := delayedPlacement{f, make(chan struct{}), make(chan struct{})}
-	o, err := OpenOwner(ctx, cfg, privateDir(t), h)
+	dir := privateDir(t)
+	o, err := OpenOwner(ctx, cfg, dir, h)
 	if err != nil {
 		cancel()
 		t.Fatal(err)
@@ -213,8 +214,36 @@ func TestLiveStageCompetingLookup(t *testing.T) {
 	if err := <-done; !errors.Is(err, errInvalid) {
 		t.Fatal("competing confirmation displaced staged evidence", err)
 	}
-	if pending, err := o.Staged(); err != nil || !slices.Equal(pending, []Confirmation{a}) {
-		t.Fatal(pending, err)
+	check := func(owner *Owner) {
+		t.Helper()
+		if status, err := owner.Status(); err != nil || status.Confirmed != 0 || status.RunningWorkloads != 0 {
+			t.Fatal("competing confirmation advanced the ledger", status, err)
+		}
+		if pending, err := owner.Staged(); err != nil || !slices.Equal(pending, []Confirmation{a}) {
+			t.Fatal("competing confirmation changed pending evidence", pending, err)
+		}
+	}
+	check(o)
+	// Recover the exact result of the rejected append, before Close can
+	// publish another checkpoint. Use the normal history on reopen.
+	checkpoint, err := loadPrivate(o.root, ledgerHead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDispatchCheckpoint(dir, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := OpenOwner(ctx, cfg, dir, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	check(recovered)
+	if err := recovered.Confirm(ctx, a); err != nil {
+		t.Fatal("original evidence no longer confirmable", err)
 	}
 }
 

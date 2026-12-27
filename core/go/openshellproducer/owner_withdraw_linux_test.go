@@ -127,6 +127,65 @@ func TestLiveWithdrawQueuedConfirm(t *testing.T) {
 	}
 }
 
+func TestLiveWithdrawFirstRefusalCheckpoint(t *testing.T) {
+	f, cfg, start, _ := ownerEdges(t)
+	dir := privateDir(t)
+	o, err := OpenOwner(t.Context(), cfg, dir, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	direct, err := o.Witness(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := o.WitnessForStage(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("first refusal")
+	rejected, failed := o.StageDispatch(first, func() error { return refused }, func(Confirmation) error {
+		t.Fatal("dispatched a refused workload")
+		return nil
+	})
+	if rejected != refused || failed != nil {
+		t.Fatal(rejected, failed)
+	}
+	// Stop at the first refusal. A later withdrawal or graceful close
+	// could otherwise persist a generation that was missing at this point.
+	checkpoint, err := loadPrivate(o.root, ledgerHead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDispatchCheckpoint(dir, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := OpenOwner(t.Context(), cfg, dir, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	if pending, err := recovered.Staged(); err != nil || len(pending) != 0 {
+		t.Fatal("recovered a refused dispatch", pending, err)
+	}
+	if err := recovered.Confirm(t.Context(), direct); !errors.Is(err, errInvalid) {
+		t.Fatal("first refusal failed to invalidate the direct witness", err)
+	}
+	if err := recovered.Confirm(t.Context(), first); !errors.Is(err, errInvalid) {
+		t.Fatal("first refusal admitted a speculative opening", err)
+	}
+	fresh, err := recovered.Witness(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recovered.Confirm(t.Context(), fresh); err != nil {
+		t.Fatal("fresh evidence blocked after first refusal", err)
+	}
+}
+
 func TestLiveWithdrawRestageCheckpoint(t *testing.T) {
 	o, f, cfg, dir, _, session := dispatchFixture(t)
 	var effective Confirmation

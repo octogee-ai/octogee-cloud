@@ -3,6 +3,8 @@
 # image and Go modules must already be cached. No external network is needed.
 set -euo pipefail
 exec python3 -I - "$@" <<'PY'
+import csv
+import io
 import os
 import re
 import secrets
@@ -21,6 +23,7 @@ if len(sys.argv) != 2 or not re.fullmatch(r"postgres@sha256:[0-9a-f]{64}", sys.a
     print("Expected a PostgreSQL image pinned by digest", file=sys.stderr)
     sys.exit(2)
 image = sys.argv[1]
+docker_env = os.environ.copy()
 active = set()
 cancelled = 0
 cleaning = False
@@ -47,6 +50,8 @@ def check_cancelled():
 
 def start(args, *, stdin=subprocess.DEVNULL, **kwargs):
     check_cancelled()
+    if args[0] == "docker":
+        kwargs["env"] = docker_env
     child = subprocess.Popen(args, stdin=stdin, start_new_session=True, **kwargs)
     active.add(child)
     return child
@@ -193,6 +198,13 @@ def qualify():
 
 def run():
     global label, container
+    # Freeze the CLI selection before the first daemon call. Explicit
+    # endpoint/context overrides are already stable in our environment.
+    if not docker_env.get("DOCKER_CONTEXT") and not docker_env.get("DOCKER_HOST"):
+        context = checked(10, "docker", "context", "show")
+        if not context:
+            raise ValueError("Missing Docker context")
+        docker_env["DOCKER_CONTEXT"] = context
     arch = checked(10, "docker", "image", "inspect", "--format", "{{.Architecture}}", image)
     scratch = work / "go-tmp"
     scratch.mkdir(mode=0o700)
@@ -202,6 +214,9 @@ def run():
             GOTOOLCHAIN="local", GOPROXY="off", GONOPROXY="none", GOSUMDB="off",
             GOOS="linux", GOARCH=arch, CGO_ENABLED="0"))
     os.chmod(binary, 0o555)
+    # --mount refuses a vanished source. Docker parses this argument as CSV.
+    bind = io.StringIO()
+    csv.writer(bind).writerow(["type=bind", "source=" + binary, "target=/live.test", "readonly"])
     nonce = secrets.token_hex(16)
     if not re.fullmatch("[0-9a-f]{32}", nonce):
         return 1
@@ -214,7 +229,7 @@ def run():
             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,mode=1777,size=256m",
             "--tmpfs", "/var/lib/postgresql:rw,nosuid,nodev,noexec",
             "--tmpfs", "/var/lib/postgresql/data:rw,nosuid,nodev,noexec",
-            "-v", binary + ":/live.test:ro", "--entrypoint", "timeout", image,
+            "--mount", bind.getvalue().rstrip("\r\n"), "--entrypoint", "timeout", image,
             "-s", "KILL", "180", "sh", "-ec", """
         umask 077
         head -c 48 /dev/urandom | base64 > /tmp/password

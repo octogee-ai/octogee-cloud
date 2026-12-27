@@ -291,6 +291,9 @@ func runCollector(t *testing.T, ctx context.Context, cfg live.Config, leases inv
 		}
 		if i == 3 {
 			empty(report(p.BuilderID), 4)
+			// Both starts have reached the collector. Keep both jobs
+			// running across the millisecond boundary of the meter.
+			time.Sleep(2 * time.Millisecond)
 			release("overlap")
 		}
 	}

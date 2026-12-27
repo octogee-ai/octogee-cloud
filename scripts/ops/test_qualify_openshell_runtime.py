@@ -2,6 +2,7 @@
 
 from contextlib import suppress
 from unittest.mock import patch
+import csv
 import os
 from pathlib import Path
 import signal
@@ -22,14 +23,35 @@ publish_pid() {
   echo $$ > "$1.pending.$$"
   mv "$1.pending.$$" "$1.pid"
 }
+# The runner owns separate sessions. Even if it dies before cleanup,
+# no mock should depend indefinitely on another mock publishing a PID.
+wait_for_marker() {
+  local deadline=$((SECONDS + 3))
+  until [[ -s "$1" ]]; do
+    if [[ ! -e waits-open ]] || (( SECONDS >= deadline )); then exit 96; fi
+    sleep 0.02
+  done
+}
 block_client() {
   if [[ $BLOCK == "$1" ]]; then
     publish_pid blocked
     exec "$PYTHON" -I -c 'import time; time.sleep(0.8); open("outlived", "w").close(); raise SystemExit(45)'
   fi
 }
+context=original
+if [[ -e switched ]]; then context=other; fi
+if [[ $1 == context && $2 == show ]]; then
+  touch resolved
+  echo "$context"
+  exit 0
+fi
+echo "${DOCKER_CONTEXT:-${DOCKER_HOST:-$context}}" >> endpoints
 case "$1" in
-  image) touch inspected; block_client inspect; echo amd64 ;;
+  image)
+    touch inspected
+    if [[ ${SWITCH_CONTEXT:-} ]]; then touch switched; fi
+    block_client inspect
+    echo amd64 ;;
   run)
     touch launched
     printf '%s\n' "$@" > run-args
@@ -94,8 +116,8 @@ case "$1" in
           publish_pid password
           exec "$PYTHON" -I -c 'import time; time.sleep(0.6); open("password-finished", "w").close(); raise SystemExit(43)'
         fi
-        while [[ ! -s owner.pid ]]; do sleep 0.01; done
-        if [[ $PASSWORD == hang ]]; then publish_pid password; exec sleep 10; fi
+        wait_for_marker owner.pid
+        if [[ $PASSWORD == hang ]]; then publish_pid password; wait_for_marker never; fi
         echo fake; exit "$PASSWORD" ;;
       *" sh -ec "*) block_client ready ;;
       *"59244:65532"*) role=owner; mode=$OWNER ;;
@@ -105,7 +127,8 @@ case "$1" in
     if [[ -n ${role:-} ]]; then
       publish_pid "$role"
       if [[ $PASSWORD == delayed ]]; then
-        while [[ ! -s password.pid || ! -s owner.pid ]]; do sleep 0.01; done
+        wait_for_marker password.pid
+        wait_for_marker owner.pid
       elif [[ "$role" == collector && "$PASSWORD" != hang ]]; then
         cmp -s - <(printf 'fake\n') || { echo "fixture credential mismatch" >&2; exit 97; }
       fi
@@ -113,7 +136,7 @@ case "$1" in
         pass) echo '--- PASS: TestLiveRuntimeCollection (1.11s)' ;;
         skip) echo '--- SKIP: TestLiveRuntimeCollection (0.00s)' ;;
         missing) echo '--- PASS: TestLiveRuntimeCollectionOther (0.00s)' ;;
-        hang) exec sleep 10 ;;
+        hang) wait_for_marker never ;;
         fail) exit 42 ;;
       esac
       echo PASS
@@ -148,7 +171,8 @@ time.sleep(0.8)
 Path("compiler-outlived").touch()
 ' &
   if [[ ${LEADER_EXIT:-} ]]; then
-    while [[ ! -s blocked.pid ]]; do sleep 0.01; done
+    deadline=$((SECONDS + 2))
+    while [[ ! -s blocked.pid ]] && (( SECONDS < deadline )); do sleep 0.01; done
     exit 46
   fi
   wait
@@ -157,6 +181,7 @@ Path("compiler-outlived").touch()
 fi
 while [[ "$1" != -o ]]; do shift; done
 touch "$2"
+if [[ ${CHECK_BIND:-} ]]; then echo "$2" > ../../binary-path; fi
 """
 
 
@@ -171,6 +196,20 @@ def compiler_running(pid):
     except (ProcessLookupError, FileNotFoundError):
         return False
     return True
+
+
+def stop_runner(proc, root):
+    # Let the supervisor reap its own clients first. On a hard failure,
+    # release mock waits without sending signals to saved client PIDs.
+    proc.terminate()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        (root / "waits-open").unlink(missing_ok=True)
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=2)
 
 
 # Inject hooks into the isolated runner interpreter, leaving the supervisor
@@ -256,9 +295,11 @@ exec(compile(source, "runner", "exec"), {"__name__": "__main__"})
 
 class RunnerTests(unittest.TestCase):
     def invoke(self, expected, *, interrupt=None, image=IMAGE, during_launch=False,
-               during_cleanup=False, relative_temp=False, **modes):
-        with tempfile.TemporaryDirectory() as tmp:
+               during_cleanup=False, relative_temp=False, harness_timeout=False, **modes):
+        prefix = "mock, path " if modes.get("CHECK_BIND") else "fixture-"
+        with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
             root = Path(tmp)
+            (root / "waits-open").touch()
             (root / "core/go").mkdir(parents=True)
             (root / "temp").mkdir()
             (root / "probe.py").write_text(PROBE)
@@ -314,7 +355,7 @@ class RunnerTests(unittest.TestCase):
                 text=True,
             ) as proc:
                 try:
-                    if interrupt:
+                    if interrupt or harness_timeout:
                         roles = ["blocked"] if modes.get("BLOCK") else ["owner", "collector"]
                         if modes.get("PASSWORD") == "hang":
                             roles.append("password")
@@ -327,16 +368,20 @@ class RunnerTests(unittest.TestCase):
                             time.sleep(0.01)
                         else:
                             self.fail("fixture clients did not start")
-                        proc.send_signal(interrupt)
+                        if interrupt:
+                            proc.send_signal(interrupt)
                     try:
                         if during_launch:
                             proc.wait(timeout=3)
                             out = "termination during client registration"
                             self.assertTrue((root / "writer.pid").is_file())
                         else:
-                            out, _ = proc.communicate(timeout=3)
+                            out, _ = proc.communicate(timeout=0 if harness_timeout else 3)
                     except subprocess.TimeoutExpired:
-                        self.fail("runner left a client waiting on exit")
+                        stop_runner(proc, root)
+                        if not harness_timeout:
+                            self.fail("runner left a client waiting on exit")
+                        out = "harness timeout after all three mock clients started"
                     if image != IMAGE:
                         self.assertFalse((root / "inspected").exists(), out)
                         self.assertEqual(proc.returncode, expected, out)
@@ -408,6 +453,21 @@ class RunnerTests(unittest.TestCase):
                         else:
                             with self.assertRaises(ProcessLookupError):
                                 os.kill(pid, 0)
+                    if modes.get("SWITCH_CONTEXT"):
+                        target = modes.get("DOCKER_CONTEXT") or modes.get("DOCKER_HOST")
+                        self.assertEqual((root / "resolved").exists(), not target)
+                        self.assertEqual(set((root / "endpoints").read_text().splitlines()),
+                                         {target or "original"})
+                    if modes.get("CHECK_BIND"):
+                        args = (root / "run-args").read_text().splitlines()
+                        self.assertNotIn("-v", args)
+                        self.assertIn("--mount", args)
+                        binary = (root / "binary-path").read_text().strip()
+                        self.assertIn("mock, path ", binary)
+                        mount = args[args.index("--mount") + 1]
+                        self.assertEqual(next(csv.reader([mount])), [
+                            "type=bind", "source=" + binary, "target=/live.test", "readonly",
+                        ])
                     if modes.get("TRACE_REAP"):
                         commands = {}
                         for line in (root / "trace").read_text().splitlines():
@@ -416,7 +476,7 @@ class RunnerTests(unittest.TestCase):
                         target = modes["TRACE_REAP"]
                         traces = [steps for steps in commands.values() if steps[0] == target]
                         race = modes.get("DARWIN_EPERM")
-                        self.assertEqual(len(traces), 1 if race or target == "go" else 8)
+                        self.assertEqual(len(traces), 1 if race or target == "go" else 9)
                         ending = ["signal", "observe", "wait"] if race else ["signal", "wait"]
                         for steps in traces:
                             self.assertEqual(set(steps[1:-len(ending)]), {"observe"}, steps)
@@ -439,8 +499,7 @@ class RunnerTests(unittest.TestCase):
                         self.assertIn("cleanup", out)
                 except BaseException:
                     if proc.returncode is None:
-                        with suppress(ProcessLookupError):
-                            os.killpg(proc.pid, signal.SIGKILL)
+                        stop_runner(proc, root)
                     raise
 
     def test_unpinned_image(self):
@@ -492,10 +551,10 @@ class RunnerTests(unittest.TestCase):
         self.invoke(0, TRACE_REAP="go")
 
     def test_darwin_termination_race_rechecks_before_reaping(self):
-        self.invoke(124, BLOCK="inspect", TRACE_REAP="docker", DARWIN_EPERM="exited")
+        self.invoke(124, BLOCK="inspect", TRACE_REAP="docker", DARWIN_EPERM="exited", DOCKER_CONTEXT="pinned")
 
     def test_darwin_permission_error_for_live_child_is_preserved(self):
-        self.invoke(1, BLOCK="inspect", TRACE_REAP="docker", DARWIN_EPERM="live")
+        self.invoke(1, BLOCK="inspect", TRACE_REAP="docker", DARWIN_EPERM="live", DOCKER_CONTEXT="pinned")
 
     def test_docker_group_signals_precede_reap(self):
         self.invoke(0, TRACE_REAP="docker")
@@ -504,6 +563,32 @@ class RunnerTests(unittest.TestCase):
         with patch("os.killpg") as terminate:
             self.invoke(0)
             terminate.assert_not_called()
+
+    def test_harness_timeout_drains_mock_clients(self):
+        self.invoke(143, harness_timeout=True, OWNER="hang", PASSWORD="hang", COLLECTOR="hang")
+
+    def test_mock_password_wait_has_hard_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "waits-open").touch()
+            # A fake credential client can start before the owner publishes
+            # its PID. It must terminate even if the runner never returns.
+            client = subprocess.run(
+                ["/bin/bash", "-c", DOCKER, "docker", "exec", "fixture", "cat", "/tmp/password"],
+                cwd=tmp, env={"PATH": "/usr/bin:/bin", "BLOCK": "", "PASSWORD": "0"},
+                capture_output=True, timeout=5,
+            )
+            self.assertEqual(client.returncode, 96, client.stderr)
+
+    def test_context_switch_keeps_fixture_target(self):
+        self.invoke(0, SWITCH_CONTEXT="yes")
+        self.invoke(143, SWITCH_CONTEXT="yes", STARTUP="missing")
+
+    def test_explicit_docker_target_is_preserved(self):
+        self.invoke(0, SWITCH_CONTEXT="yes", DOCKER_HOST="unix:///test.sock")
+        self.invoke(0, SWITCH_CONTEXT="yes", DOCKER_CONTEXT="chosen")
+
+    def test_bind_mount_requires_existing_source(self):
+        self.invoke(0, CHECK_BIND="yes")
 
     def test_fixture_has_independent_lifetime(self):
         self.invoke(0, CHECK_LIFETIME="yes")

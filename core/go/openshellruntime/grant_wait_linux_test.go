@@ -55,48 +55,47 @@ func TestConfirmationCancelsRunningJob(t *testing.T) {
 
 type grantWhileQueued struct {
 	inventory
-	peer            string
-	holding, queued chan struct{}
-	revoked         atomic.Bool
-	calls           atomic.Int32
-	fence           bool
+	peer                         string
+	holding, queued              chan struct{}
+	revoked                      atomic.Bool
+	calls, peerReads, peerChecks atomic.Int32
+	fence                        bool
 }
 
 func (h *grantWhileQueued) CheckWorkspace(ctx context.Context, p pool.Placement) error {
-	if p.PlacementID == h.peer {
-		if h.revoked.Load() {
-			return pool.ErrStale
-		}
-		close(h.queued)
+	if p.PlacementID != h.peer {
+		return h.inventory.CheckWorkspace(ctx, p)
 	}
-	return h.inventory.CheckWorkspace(ctx, p)
-}
-
-func (h *grantWhileQueued) Placement(ctx context.Context, id string, epoch uint64, n int64) (pool.Placement, error) {
-	p, err := h.inventory.Placement(ctx, id, epoch, n)
-	if id == h.peer && h.fence && h.revoked.Load() {
-		p.Phase, p.FencedAt = "fenced", time.Now().Add(-2200*time.Millisecond)
+	h.peerChecks.Add(1)
+	// The fence case retains its grant. The provider must not reject
+	// the placement on behalf of the controller admission check.
+	if !h.fence && h.revoked.Load() {
+		return pool.ErrStale
 	}
-	return p, err
+	return ctx.Err()
 }
 
 func (h *grantWhileQueued) Admit(ctx context.Context, id string, epoch uint64) (pool.Placement, error) {
-	// The third lease read is the first workload's admission with
-	// the writer held. The peer still observes an active lease.
-	if id != h.peer && h.calls.Add(1) == 3 {
+	if id == h.peer {
+		p, err := h.inventory.Admit(ctx, id, epoch)
+		// Both preflight reads see an active lease. Only the post-wait
+		// read observes the fence, independent of historical confirmation.
+		if h.peerReads.Add(1) == 2 {
+			close(h.queued)
+		} else if h.fence && h.revoked.Load() {
+			p.Phase, p.FencedAt = "fenced", time.Now()
+		}
+		return p, err
+	}
+	// Withdraw exactly one permission while the first workload holds
+	// the writer and the peer has finished its preflight reads.
+	if h.calls.Add(1) == 3 {
 		close(h.holding)
 		select {
 		case <-h.queued:
+			h.revoked.Store(true)
 		case <-ctx.Done():
 			return pool.Placement{}, ctx.Err()
-		}
-		h.revoked.Store(true)
-		if h.fence {
-			select {
-			case <-time.After(2100 * time.Millisecond):
-			case <-ctx.Done():
-				return pool.Placement{}, ctx.Err()
-			}
 		}
 	}
 	return h.inventory.Admit(ctx, id, epoch)
@@ -122,8 +121,9 @@ func TestGrantWithdrawalDuringWriterWait(t *testing.T) {
 				case <-ctx.Done():
 					return ctx.Err()
 				}
-				rejection := r.Do(ctx, b, func(context.Context) error { return errors.New("unexpected dispatch") })
-				if !errors.Is(rejection, pool.ErrStale) {
+				entered := false
+				rejection := r.Do(ctx, b, func(context.Context) error { entered = true; return errors.New("unexpected dispatch") })
+				if entered || !errors.Is(rejection, pool.ErrStale) {
 					return errors.Join(errors.New("missing refusal"), rejection)
 				}
 				return <-done
@@ -131,6 +131,13 @@ func TestGrantWithdrawalDuringWriterWait(t *testing.T) {
 			end()
 			if err != nil {
 				t.Fatalf("peer interrupted: %v", err)
+			}
+			wantChecks := int32(2)
+			if fence {
+				wantChecks = 1 // The stale placement must not reach the provider.
+			}
+			if h.peerReads.Load() != 3 || h.peerChecks.Load() != wantChecks {
+				t.Fatalf("unexpected admission path: %d reads, %d grant checks", h.peerReads.Load(), h.peerChecks.Load())
 			}
 			retained(t, cfg, 4)
 			if err := live.Run(t.Context(), cfg, leases, func(context.Context, *live.Runtime) error { return nil }); err != nil {

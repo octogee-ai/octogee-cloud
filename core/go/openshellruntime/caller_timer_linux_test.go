@@ -51,7 +51,19 @@ func TestIndependentCallerTimer(t *testing.T) {
 					first.ack <- nil
 					synctest.Wait()
 				}
-				time.Sleep(time.Until(at))
+				time.Sleep(time.Until(at) - time.Nanosecond)
+				synctest.Wait()
+				// Only the session start can be waiting in the queue.
+				// Check before advancing to the deadline, since a later
+				// receive cannot distinguish a premature observation.
+				before := 0
+				if phase == "work" {
+					before = 1
+				}
+				if len(w.records) != before {
+					t.Errorf("premature cleanup during %s", phase)
+				}
+				time.Sleep(time.Nanosecond)
 				synctest.Wait()
 				expected := 1
 				if phase == "work" {
