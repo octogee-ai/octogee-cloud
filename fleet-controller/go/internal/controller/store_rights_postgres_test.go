@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -190,6 +191,37 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 	var oid uint32
 	check(db.QueryRow(ctx, "SELECT oid FROM pg_namespace WHERE nspname=$1", schema).Scan(&oid))
 
+	grant := func() string {
+		t.Helper()
+		var options string
+		check(db.QueryRow(ctx, `SELECT concat_ws(':',m.grantor,m.admin_option,m.inherit_option,m.set_option)
+ FROM pg_auth_members m JOIN pg_roles l ON l.oid=m.member JOIN pg_roles o ON o.oid=m.roleid
+ WHERE l.rolname=$1 AND o.rolname=$2`, target.login(), target.binding().Owner).Scan(&options))
+		return options
+	}
+	original := grant()
+	lost := errors.New("claim retired")
+	// A claim loss after NOLOGIN rolls back database rights. Session
+	// termination is external to the transaction, so reconnect for the retry.
+	checks := 0
+	err = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		return target.revoke(ctx, tx, func() error {
+			checks++
+			if checks == 2 {
+				return lost
+			}
+			return nil
+		})
+	})
+	if !errors.Is(err, lost) {
+		t.Fatalf("revocation committed without authority: %v", err)
+	}
+	login := config.Copy()
+	login.User, login.Password = target.login(), "synthetic-test-only"
+	active = connect(login)
+	if grant() != original {
+		t.Fatal("rollback changed direct grant")
+	}
 	retiring, err := db.Begin(ctx)
 	check(err)
 	defer retiring.Rollback(context.Background())
@@ -199,7 +231,7 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 	}
 	check(neighbour.Ping(ctx))
 
-	lost := errors.New("claim retired")
+	var expired atomic.Bool
 	done := make(chan error, 1)
 	pid := issuer.PgConn().PID()
 	finished := make(chan struct{})
@@ -207,7 +239,12 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 	go func() {
 		defer close(finished)
 		done <- pgx.BeginFunc(ctx, issuer, func(tx pgx.Tx) error {
-			return target.issue(ctx, tx, "replacement", func() error { return lost })
+			return target.issue(ctx, tx, "replacement", func() error {
+				if expired.Load() {
+					return lost
+				}
+				return nil
+			})
 		})
 	}()
 	for waiting := false; !waiting; {
@@ -218,12 +255,13 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 		}
 		check(watch.QueryRow(ctx, "SELECT $2::int = ANY(pg_blocking_pids($1::int))", pid, db.PgConn().PID()).Scan(&waiting))
 	}
+	expired.Store(true)
 	check(retiring.Commit(ctx))
 	if err := <-done; !errors.Is(err, lost) {
 		t.Fatalf("queued refresh: %v", err)
 	}
 	// Losing the claim at commit must roll back the login change too.
-	checks := 0
+	checks = 0
 	err = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		return target.issue(ctx, tx, "replacement", func() error {
 			checks++
@@ -237,9 +275,9 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 		t.Fatalf("stale commit: %v", err)
 	}
 	var intact bool
-	check(db.QueryRow(ctx, `SELECT NOT l.rolcanlogin AND n.nspowner=o.oid AND pg_has_role(l.oid, o.oid, 'MEMBER')
+	check(db.QueryRow(ctx, `SELECT NOT l.rolcanlogin AND n.nspowner=o.oid
  FROM pg_roles l, pg_roles o, pg_namespace n WHERE l.rolname=$1 AND o.rolname=$2 AND n.oid=$3`, target.login(), target.binding().Owner, oid).Scan(&intact))
-	if !intact {
+	if !intact || grant() != original {
 		t.Fatal("retired login re-enabled or schema ownership changed")
 	}
 }

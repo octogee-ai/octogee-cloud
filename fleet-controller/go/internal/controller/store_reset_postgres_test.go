@@ -24,6 +24,17 @@ func TestPostgresDisposableReset(t *testing.T) {
 	if host != "127.0.0.1" && (!filepath.IsAbs(host) || filepath.Base(host) != "socket" || !strings.HasPrefix(filepath.Base(filepath.Dir(host)), "oc-pg-")) {
 		t.Fatal("expected a private test cluster")
 	}
+	for _, interrupted := range []bool{false, true} {
+		name := "enabled logins"
+		if interrupted {
+			name = "interrupted reset under lock pressure"
+		}
+		if !t.Run(name, func(t *testing.T) { testDisposableReset(t, host, interrupted) }) {
+			return
+		}
+	}
+}
+func testDisposableReset(t *testing.T, host string, interrupted bool) {
 	const db = "octogee_ci_reset"
 	const admin = "octogee_ci_admin"
 	ctx := t.Context()
@@ -84,11 +95,14 @@ func TestPostgresDisposableReset(t *testing.T) {
 	c := connect(config)
 	var tables int
 	// The fleet must exceed the available lock table, but each slot must fit.
-	const slots = 12
+	slots := 12
 	must(c.QueryRow(ctx, `SELECT ceil(3.0 * current_setting('max_locks_per_transaction')::int *
  (current_setting('max_connections')::int + current_setting('autovacuum_max_workers')::int
  + current_setting('max_worker_processes')::int + current_setting('max_wal_senders')::int
  + current_setting('max_prepared_transactions')::int + 1) / (8*$1::int))::int`, slots).Scan(&tables))
+	if !interrupted {
+		slots, tables = 2, 1
+	}
 	execSQL(c, "CREATE SCHEMA reset_admin")
 	var sessions []*pgx.Conn
 	var roles []string
@@ -136,15 +150,19 @@ func TestPostgresDisposableReset(t *testing.T) {
 		}
 	}
 	checkRoles(len(roles), slots)
-	dropped := pgx.Identifier{roles[len(roles)-2]}.Sanitize()
-	execSQL(c, "DROP SCHEMA reset_slot_11 CASCADE; GRANT "+dropped+" TO CURRENT_USER WITH SET TRUE; DROP OWNED BY "+dropped+" CASCADE; DROP ROLE "+dropped)
-	for i := 0; i < slots-1; i++ {
-		execSQL(c, "ALTER ROLE "+pgx.Identifier{roles[2*i]}.Sanitize()+" NOLOGIN")
+	if interrupted {
+		owner := pgx.Identifier{roles[len(roles)-1]}.Sanitize()
+		execSQL(c, "GRANT "+owner+" TO CURRENT_USER WITH INHERIT TRUE")
+		dropped := pgx.Identifier{roles[len(roles)-2]}.Sanitize()
+		execSQL(c, "DROP SCHEMA reset_slot_11 CASCADE; GRANT "+dropped+" TO CURRENT_USER WITH SET TRUE; DROP OWNED BY "+dropped+" CASCADE; DROP ROLE "+dropped)
+		for i := 0; i < slots-1; i++ {
+			execSQL(c, "ALTER ROLE "+pgx.Identifier{roles[2*i]}.Sanitize()+" NOLOGIN")
+		}
+		must(c.Close(ctx))
+		reset(refusal)
+		c = connect(config)
+		checkRoles(len(roles)-1, 0)
 	}
-	must(c.Close(ctx))
-	reset(refusal)
-	c = connect(config)
-	checkRoles(len(roles)-1, 0)
 	execSQL(c, "REVOKE CONNECT ON DATABASE "+db+" FROM reset_foreign; DROP ROLE reset_foreign")
 	must(c.Close(ctx))
 	reset("")
