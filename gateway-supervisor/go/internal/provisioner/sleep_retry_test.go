@@ -993,6 +993,9 @@ func TestSleepLifecycleWakeJournal(t *testing.T) {
 		if !slices.Equal(rpc.callOrder, []string{"channels.status", "cron.reconcileAfterSleep", "database.resume", "channels.mattermost.resume", "channels.status", "cron.reconcileAfterSleep", "sessions.list", "terminal.list"}) || !slices.Equal(rpc.cronCalls, [][2]int64{{950, 2000}, {950, 2000}, {3000, 4050}}) || len(rpc.mmResumeParams) != 2 {
 			t.Fatalf("lost or repeated wake steps across restart: %v %v", rpc.cronCalls, rpc.mmResumeParams)
 		}
+		if queued := rpc.mmResumeParams[1]; queued.SinceMs != 3000 || queued.LastSeenPostByChannel["channel"] != "later" {
+			t.Fatalf("queued wake lost its replay boundary: %v", queued)
+		}
 	})
 	t.Run("stale-preparation", func(t *testing.T) {
 		rpc, call := newSleepRetryHandler(t)
@@ -1106,5 +1109,50 @@ func TestSleepLifecyclePrepareFence(t *testing.T) {
 			t.Fatal("lifecycle tracker remained reserved after wake")
 		}
 		rpc.runtime.FinishSlugProvisioning("alice")
+	})
+}
+
+func TestSleepLifecycleAcknowledgement(t *testing.T) {
+	for _, name := range []string{"denied-provisioning", "restart", "restart-force-policy"} {
+		t.Run(name, func(t *testing.T) {
+			rpc, call := newSleepRetryHandler(t)
+			first := call(PrepareSleepPath, 1, true, http.StatusOK)
+			rpc.callOrder = nil
+			if name != "denied-provisioning" {
+				rpc.restart()
+			}
+			if rpc.runtime.BeginSlugProvisioning("alice") {
+				t.Fatal("provisioning started under lease")
+			}
+			if name == "restart-force-policy" {
+				call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+				if len(rpc.callOrder) != 0 {
+					t.Fatalf("conflicting retry disturbed lease: %v", rpc.callOrder)
+				}
+			}
+			retry := call(PrepareSleepPath, 1, true, http.StatusOK)
+			if retry.Body.String() != first.Body.String() || !slices.Equal(rpc.callOrder, []string{"gateway.suspend.status"}) || rpc.activeLease == "" {
+				t.Fatalf("retry changed acknowledged suspension: %v %s", rpc.callOrder, retry.Body.String())
+			}
+			call(PostWakePath, 2, false, http.StatusOK)
+			if !slices.Equal(rpc.leaseIDs, []string{"lease-" + PrepareSleepJobID(1, "gw")}) {
+				t.Fatalf("released unexpected leases: %v", rpc.leaseIDs)
+			}
+		})
+	}
+	t.Run("matching-rollback", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.status = "draining"
+		rpc.mmResumeErr = context.DeadlineExceeded
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+		rpc.restart()
+		rpc.wakeSince = 1000
+		rpc.wakeCursor = "cursor"
+		rpc.mmResumeErr = nil
+		rpc.callOrder = nil
+		call(PostWakePath, 2, false, http.StatusOK)
+		if !slices.Equal(rpc.callOrder, []string{"channels.mattermost.resume", "channels.status", "cron.reconcileAfterSleep"}) || len(rpc.mmResumeParams) != 2 {
+			t.Fatalf("matching takeover repeated completed restores: %v %v", rpc.callOrder, rpc.mmResumeParams)
+		}
 	})
 }

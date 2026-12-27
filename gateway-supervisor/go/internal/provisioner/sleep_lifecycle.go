@@ -442,14 +442,25 @@ func (a *sleepAdmission) commitReady(ctx context.Context, now func() time.Time, 
 	if a.runtime != nil {
 		a.runtime.mu.Lock()
 		defer a.runtime.mu.Unlock()
-		if a.runtime.activeProvisioning > 0 || a.runtime.sleepContended {
+		// After acknowledgement a denied attempt started no work and
+		// cannot invalidate a lease Fleet may already be freezing.
+		if a.runtime.activeProvisioning > 0 || (a.pending.prepared == nil && a.runtime.sleepContended) {
 			return false, nil
 		}
 	}
 	if expiresAtMs <= now().UnixMilli() || ctx.Err() != nil {
 		return false, errors.New("OpenClaw suspension expired during readiness check")
 	}
-	a.pending.prepared = &resp
+	if a.pending.prepared == nil {
+		a.pending.prepared = &resp
+		if err := a.saveCheckpoint(); err != nil {
+			a.pending.prepared = nil
+			return false, err
+		}
+		if expiresAtMs <= now().UnixMilli() || ctx.Err() != nil {
+			return false, errors.New("OpenClaw suspension expired during checkpoint")
+		}
+	}
 	return true, nil
 }
 
@@ -569,9 +580,10 @@ func (a *sleepAdmission) beginWake(req PostWakeRequest) error {
 
 func (a *sleepAdmission) finishWake(ctx context.Context, rpc GatewayRPCClient, wake *wakeCheckpoint, builderSlug string) error {
 	if !wake.Result.MattermostResumed {
-		// An interrupted rollback owns a separate replay cursor. It cannot count
-		// as the database or channel restore for a subsequent wake.
-		if c := a.pending; c != nil && c.epoch < wake.Epoch && c.rollingBack {
+		// An interrupted rollback can count toward this wake only if both
+		// replay boundaries match. Otherwise finish it independently.
+		if c := a.pending; c != nil && c.epoch < wake.Epoch && c.rollingBack &&
+			(c.mattermost.SinceMs != wake.SleptAtMs || !maps.Equal(c.mattermost.LastSeenPostByChannel, wake.LastSeenPostByChannel)) {
 			if err := a.rollback(ctx, rpc); err != nil {
 				return err
 			}
@@ -606,6 +618,16 @@ func (a *sleepAdmission) finishWake(ctx context.Context, rpc GatewayRPCClient, w
 		return a.saveCheckpoint()
 	}
 	return nil
+}
+
+func preparedSleepResponse(epoch int64, cursors map[string]string) PrepareSleepResponse {
+	if cursors == nil {
+		cursors = map[string]string{}
+	}
+	return PrepareSleepResponse{
+		Ready: true, Epoch: epoch, LastSeenPostByChannel: cursors,
+		WalCheckpointed: true, DatabaseSuspended: true, MattermostSuspended: true,
+	}
 }
 
 // Only gateway.suspend.* is admitted after prepare. Close the Mattermost
@@ -710,10 +732,7 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 	if status.Status != "ready" || status.ExpiresAtMs <= now().UnixMilli() || ctx.Err() != nil {
 		return resp, nil, errors.New("OpenClaw suspension no longer ready")
 	}
-	if mm.LastSeenPostByChannel == nil {
-		mm.LastSeenPostByChannel = map[string]string{}
-	}
-	resp = PrepareSleepResponse{Ready: true, Epoch: req.Epoch, LastSeenPostByChannel: mm.LastSeenPostByChannel, WalCheckpointed: true, DatabaseSuspended: true, MattermostSuspended: true}
+	resp = preparedSleepResponse(req.Epoch, mm.LastSeenPostByChannel)
 	if ok, e := a.commitReady(ctx, now, status.ExpiresAtMs, resp); !ok {
 		return PrepareSleepResponse{}, provisioningBusy, e
 	}

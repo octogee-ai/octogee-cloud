@@ -32,6 +32,8 @@ type sleepLeaseIntent struct {
 	Epoch                 int64
 	SinceMs               int64
 	LastSeenPostByChannel map[string]string `json:",omitempty"`
+	AcknowledgedLeaseID   string            `json:",omitempty"`
+	Force                 bool              `json:",omitempty"`
 	// Keep the wake fence and at most two replay windows after services
 	// resume. None of this work runs without a request from Fleet.
 	Fence       int64
@@ -104,7 +106,13 @@ func (a *sleepAdmission) readLease() error {
 		switch intent.Through {
 		case "", suspendedGateway:
 			c.stage = suspendedGateway
-			c.unresolvedRequestID = PrepareSleepJobID(intent.Epoch, intent.GatewayID)
+			if intent.AcknowledgedLeaseID != "" && !intent.RollingBack {
+				c.id, c.force = intent.AcknowledgedLeaseID, intent.Force
+				response := preparedSleepResponse(intent.Epoch, intent.LastSeenPostByChannel)
+				c.prepared = &response
+			} else {
+				c.unresolvedRequestID = PrepareSleepJobID(intent.Epoch, intent.GatewayID)
+			}
 			c.database = true
 		case suspendedDatabase:
 			c.database = true
@@ -141,6 +149,9 @@ func (a *sleepAdmission) saveCheckpoint() error {
 		intent.Through = c.stage
 		intent.Epoch = c.leaseEpoch
 		intent.RollingBack = c.rollingBack
+		if c.prepared != nil && !c.rollingBack {
+			intent.AcknowledgedLeaseID, intent.Force = c.id, c.force
+		}
 		intent.SinceMs = c.mattermost.SinceMs
 		intent.LastSeenPostByChannel = c.mattermost.LastSeenPostByChannel
 	}
