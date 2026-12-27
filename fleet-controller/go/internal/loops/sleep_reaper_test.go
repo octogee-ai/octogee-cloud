@@ -79,7 +79,7 @@ func (s *fakeReaperStore) GetGatewayRoot(_ context.Context, gatewayID string) (*
 	return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: "running"}, nil
 }
 
-func (s *fakeReaperStore) WithPreparationRoot(ctx context.Context, gatewayID string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error {
+func (s *fakeReaperStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error {
 	state, err := s.GetSleepState(ctx, gatewayID)
 	if err != nil {
 		return err
@@ -88,7 +88,10 @@ func (s *fakeReaperStore) WithPreparationRoot(ctx context.Context, gatewayID str
 	if err != nil {
 		return err
 	}
-	return resume(root, state)
+	if err := resume(root, state); err != nil {
+		return err
+	}
+	return s.AbortSleepPrep(ctx, gatewayID, epoch, time.Now().UnixMilli(), reason)
 }
 
 func (s *fakeReaperStore) GetSleepState(_ context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
@@ -287,10 +288,7 @@ func NewSleepEdgeTicketVerifyHandler(deps SleepEdgeTicketVerifyDeps) http.Handle
 }
 
 type SleepMattermostWebhookDeps struct {
-	Store interface {
-		MattermostSleepWakeStore
-		RecordMattermostWebhook(context.Context, string, time.Time, [32]byte) (int64, error)
-	}
+	Store      MattermostSleepWakeStore
 	SleepWaker sleepwake.Waker
 	Secret     string
 	Logger     *servicelogger.Logger
@@ -345,6 +343,11 @@ func VerifyMattermostWakeWebhook(rawBody []byte, timestamp, signature, secret st
 	return hmac.Equal(providedMAC, expectedMAC)
 }
 
+func (event mattermostWakeWebhookPayload) fingerprint() [32]byte {
+	canonical, _ := json.Marshal(event)
+	return sha256.Sum256(canonical)
+}
+
 // NewSleepMattermostWebhookHandler serves POST /internal/sleep/mattermost-webhook.
 // Fails closed with 503 when OCTOGEE_SLEEP_WAKE_WEBHOOK_SECRET is unset.
 func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Handler {
@@ -354,6 +357,11 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 		nowFn = time.Now
 	}
 
+	// A database outage can prevent even the fingerprint insert. Keep a
+	// bounded, per-replica fallback for those failed deliveries only. Never
+	// acknowledge a webhook on the strength of this cache.
+	var mu sync.Mutex
+	failed := make(map[[32]byte]time.Time)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
@@ -422,8 +430,30 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 		age := max(time.Duration(0), time.UnixMilli(signedAt).Sub(time.UnixMilli(payload.OccurredAtMs)))
 		// Retries can be re-signed or re-encoded. Fingerprint the validated
 		// fields so an old delivery cannot move forward into the next cycle.
-		canonical, _ := json.Marshal(payload)
-		occurredAtMs, err := deps.Store.RecordMattermostWebhook(r.Context(), gwID, received.Add(-age), sha256.Sum256(canonical))
+		key := payload.fingerprint()
+		observed := received.Add(-age)
+		mu.Lock()
+		if first, ok := failed[key]; ok && first.Before(observed) {
+			observed = first
+		}
+		mu.Unlock()
+		occurredAtMs, err := deps.Store.RecordMattermostWebhook(r.Context(), gwID, observed, key)
+		mu.Lock()
+		if err == nil {
+			delete(failed, key)
+		} else {
+			if len(failed) >= 1024 {
+				for k, at := range failed {
+					if received.Sub(at) > 2*mattermostWebhookReplaySkew {
+						delete(failed, k)
+					}
+				}
+			}
+			if prior, ok := failed[key]; (!ok && len(failed) < 1024) || (ok && observed.Before(prior)) {
+				failed[key] = observed
+			}
+		}
+		mu.Unlock()
 		if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "wake_persistence_failed")
 			return

@@ -401,6 +401,23 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 		t.Fatalf("expected 0 wakes for awake gateway, got %d", waker.count()-wakesBefore)
 	}
 
+	t.Run("failed delivery retried during a later preparation", func(t *testing.T) {
+		initial := now
+		defer func() { now = initial }()
+		failed := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post1234567890123456789013"))
+		sig := signMattermostWakeTest(secret, tsNow, failed)
+		store.recordErr = context.DeadlineExceeded
+		if rec := sendSigned(failed, tsNow, sig); rec.Code != http.StatusServiceUnavailable {
+			t.Fatal(rec.Code)
+		}
+		store.recordErr = nil
+		now = now.Add(2 * time.Second)
+		cutoff := initial.Add(time.Second).UnixMilli()
+		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
+		if rec := sendSigned(failed, tsNow, sig); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
+			t.Errorf("retry moved past preparation: %d %d", rec.Code, waker.count())
+		}
+	})
 	t.Run("same signed delivery after new preparation", func(t *testing.T) {
 		initial := now
 		defer func() { now = initial }()

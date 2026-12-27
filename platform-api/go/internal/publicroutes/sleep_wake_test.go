@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"net/http"
@@ -280,6 +281,34 @@ func TestMattermostRestProxySpeculativeWakeOn2xxMutations(t *testing.T) {
 	store.mu.RUnlock()
 	if onPostCreatedCalls != 1 {
 		t.Fatalf("OnPostCreated calls = %d, want 1", onPostCreatedCalls)
+	}
+
+	// The signed webhook was accepted before a new preparation. Late
+	// upstream headers must dispatch with the same original timestamp.
+	store.mu.Lock()
+	store.started = nil
+	store.release = nil
+	store.mu.Unlock()
+	original := time.UnixMilli(1234)
+	event := mattermostWakeWebhookPayload{ChannelID: chID, PostID: postID, Event: "posted", OccurredAtMs: original.UnixMilli()}
+	canonical, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	durable, err := store.RecordMattermostWebhook(t.Context(), gwID, original, sha256.Sum256(canonical))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstreamStatus = http.StatusCreated
+	upstreamBody = `{"id":"` + postID + `","channel_id":"` + chID + `","create_at":1234}`
+	proxy.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v4/posts", strings.NewReader("{}")))
+	select {
+	case got := <-waker.ch:
+		if got.OccurredAtMs != durable {
+			t.Errorf("delayed response advanced post time from %d to %d", durable, got.OccurredAtMs)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing correlated dispatch")
 	}
 
 	// Non-2xx responses MUST NOT fire speculative wake.

@@ -84,12 +84,15 @@ func (s *fakeSleepWakeStore) CheckSleepPreconditions(_ context.Context, gatewayI
 	return &cp, nil
 }
 
-func (s *fakeSleepWakeStore) WithPreparationRoot(ctx context.Context, gatewayID string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error {
+func (s *fakeSleepWakeStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error {
 	live, err := s.CheckSleepPreconditions(ctx, gatewayID)
 	if err != nil {
 		return err
 	}
-	return resume(&live.Root, live.SleepState)
+	if err := resume(&live.Root, live.SleepState); err != nil {
+		return err
+	}
+	return s.AbortSleepPrep(ctx, gatewayID, epoch, time.Now().UnixMilli(), reason)
 }
 
 func (s *fakeSleepWakeStore) GetSleepState(_ context.Context, _ string) (*platformstate.GatewaySleepState, error) {
@@ -1953,7 +1956,7 @@ func TestMattermostPostDuringSleepPrep(t *testing.T) {
 	}
 	drv := &fakeSleepDriver{}
 	orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: drv, Now: func() time.Time { return time.UnixMilli(5500) }})
-	boundary := int64(5000)
+	boundary := int64(9000)
 	store.sleepState.ReplayFromMs = &boundary
 	var stale WakeRequest
 	if err := json.Unmarshal([]byte(`{"reason":"mattermost_post","async":true,"occurredAtMs":4000}`), &stale); err != nil {
@@ -1963,7 +1966,7 @@ func TestMattermostPostDuringSleepPrep(t *testing.T) {
 		t.Errorf("delayed dispatch armed a new preparation: %+v %v", store.sleepState, err)
 	}
 	_, status, err := orch.Wake(t.Context(), "iso", WakeRequest{Reason: "mattermost_post", Async: true})
-	if err != nil || status != http.StatusAccepted || store.sleepState.NextScheduledWakeAt == nil || *store.sleepState.NextScheduledWakeAt != 5500 || drv.restoreCalls.Load() != 0 {
+	if err != nil || status != http.StatusAccepted || store.sleepState.NextScheduledWakeAt == nil || *store.sleepState.NextScheduledWakeAt != 9100 || drv.restoreCalls.Load() != 0 {
 		t.Fatalf("expected deferred wake before snapshot completion, got %d %v state=%+v", status, err, store.sleepState)
 	}
 }
@@ -1971,6 +1974,11 @@ func TestMattermostPostDuringSleepPrep(t *testing.T) {
 func (s *fakeSleepWakeStore) RequestMattermostWake(_ context.Context, _ string, at int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.sleepState.NextScheduledWakeAt = &at
+	if at == 0 {
+		at = 9100
+	} // database clock is ahead of the controller
+	if s.sleepState.ReplayFromMs == nil || at >= *s.sleepState.ReplayFromMs {
+		s.sleepState.NextScheduledWakeAt = &at
+	}
 	return nil
 }

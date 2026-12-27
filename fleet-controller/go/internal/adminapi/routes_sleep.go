@@ -456,7 +456,7 @@ type SleepWakeStore interface {
 	RequestMattermostWake(ctx context.Context, gatewayID string, nowMs int64) error
 	CheckWakePreconditions(ctx context.Context, gatewayID, reason string) (*WakePreconditionState, error)
 	CheckSleepPreconditions(ctx context.Context, gatewayID string) (*WakePreconditionState, error)
-	WithPreparationRoot(ctx context.Context, gatewayID string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error
+	ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error
 	GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
 	EnsureAwake(ctx context.Context, gatewayID, driver, origin string, nowMs int64) (*platformstate.GatewaySleepState, error)
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
@@ -476,6 +476,13 @@ type PlatformSleepWakeStore struct {
 }
 
 func (s *PlatformSleepWakeStore) RequestMattermostWake(ctx context.Context, gatewayID string, nowMs int64) error {
+	if nowMs == 0 {
+		at, err := s.Store.SleepState.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		nowMs = at
+	}
 	return s.Store.SleepState.RequestMattermostWake(ctx, gatewayID, nowMs)
 }
 
@@ -676,8 +683,8 @@ func (s *PlatformSleepWakeStore) CheckSleepPreconditions(ctx context.Context, ga
 	return result, err
 }
 
-func (s *PlatformSleepWakeStore) WithPreparationRoot(ctx context.Context, gatewayID string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error {
-	return s.Store.WithPreparationRoot(ctx, gatewayID, resume)
+func (s *PlatformSleepWakeStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error {
+	return s.Store.ResumePreparation(ctx, gatewayID, epoch, reason, resume)
 }
 
 func (s *PlatformSleepWakeStore) GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
@@ -1103,7 +1110,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 			o.log(fmt.Sprintf("[sleep-admin] cannot revalidate preparation gateway=%s: %v", gatewayID, err))
 			return
 		}
-		err = o.store.WithPreparationRoot(ctx, gatewayID, func(root *platformstate.GatewayRoot, state *platformstate.GatewaySleepState) error {
+		err = o.store.ResumePreparation(ctx, gatewayID, epoch, reason, func(root *platformstate.GatewayRoot, state *platformstate.GatewaySleepState) error {
 			lease := sleepdriver.PreparationLease{Root: root, State: state, Owner: o.ownerIdentity, GatewayOwner: ptrStringValue(pre.Root.OwnerUID)}
 			return sleepdriver.ResumeAfterFailedSleep(ctx, o.supervisor, target, lease, o.now().UnixMilli(), lastSeenPosts)
 		})
@@ -1111,7 +1118,6 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 			o.log(fmt.Sprintf("[sleep-admin] resume after failed sleep gateway=%s: %v", gatewayID, err))
 			return
 		}
-		abortPrep(reason)
 	}
 	if o.supervisor != nil {
 		prepResp, err := o.supervisor.PrepareSleep(ctx, target, sleepdriver.PrepareSleepRequest{
@@ -1315,11 +1321,7 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 	}
 	if ss.SleepState == platformstate.SleepStateSleepingPrep {
 		if req.Async && (req.Reason == "mattermost_post" || req.Reason == "mattermost_callback") {
-			at := req.OccurredAtMs
-			if at == 0 {
-				at = o.now().UnixMilli()
-			}
-			if err := o.store.RequestMattermostWake(ctx, gatewayID, at); err != nil {
+			if err := o.store.RequestMattermostWake(ctx, gatewayID, req.OccurredAtMs); err != nil {
 				return WakeResponse{}, http.StatusServiceUnavailable, err
 			}
 			return WakeResponse{GatewayID: gatewayID, SleepState: ss.SleepState, SleepEpoch: ss.SleepEpoch}, http.StatusAccepted, nil

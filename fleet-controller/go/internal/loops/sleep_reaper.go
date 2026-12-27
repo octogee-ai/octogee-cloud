@@ -40,7 +40,7 @@ type SleepCandidate struct {
 type SleepReaperStore interface {
 	ListIdleSleepCandidates(ctx context.Context, nowMs, idleSleepMs int64) ([]SleepCandidate, error)
 	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
-	WithPreparationRoot(ctx context.Context, gatewayID string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error
+	ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error
 	GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
 	ResolveNextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error)
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
@@ -172,8 +172,8 @@ func (s *PlatformSleepReaperStore) GetGatewayRoot(ctx context.Context, gatewayID
 	return s.Store.Gateways.GetRoot(ctx, gatewayID)
 }
 
-func (s *PlatformSleepReaperStore) WithPreparationRoot(ctx context.Context, gatewayID string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error {
-	return s.Store.WithPreparationRoot(ctx, gatewayID, resume)
+func (s *PlatformSleepReaperStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState) error) error {
+	return s.Store.ResumePreparation(ctx, gatewayID, epoch, reason, resume)
 }
 
 func (s *PlatformSleepReaperStore) GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
@@ -519,7 +519,7 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 
 	var lastSeenPosts map[string]string
 	recoverPrep := func(reason string) {
-		err := r.store.WithPreparationRoot(ctx, gwID, func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState) error {
+		err := r.store.ResumePreparation(ctx, gwID, epoch, reason, func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState) error {
 			lease := sleepdriver.PreparationLease{Root: root, State: live, Owner: r.ownerIdentity, GatewayOwner: ownerUID}
 			return sleepdriver.ResumeAfterFailedSleep(ctx, r.supervisor, target, lease, r.now().UnixMilli(), lastSeenPosts)
 		})
@@ -527,7 +527,6 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 			r.warn("resume after failed sleep", gwID, err)
 			return
 		}
-		abortPrep(reason)
 	}
 	if r.supervisor != nil {
 		prepResp, err := r.supervisor.PrepareSleep(ctx, target, sleepdriver.PrepareSleepRequest{

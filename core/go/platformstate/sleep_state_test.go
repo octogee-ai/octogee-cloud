@@ -361,7 +361,22 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if err := store.SleepState.AbortSleepPrep(ctx, "gw-sleep-1", 999, 2200, "wrong-epoch"); !errors.As(err, &fenceErr) {
 		t.Fatalf("AbortSleepPrep wrong epoch expected FenceMismatchError, got %v", err)
 	}
-	if err := store.SleepState.AbortSleepPrep(ctx, "gw-sleep-1", epoch1, 2200, "busy:llm_turn"); err != nil {
+	if err := store.ResumePreparation(ctx, "gw-sleep-1", epoch1, "failed freeze", func(root *GatewayRoot, state *GatewaySleepState) error {
+		// A concurrent stop must wait for the awake commit. In contrast the
+		// webhook foreign key check and deadline update must remain available.
+		var id string
+		err := store.Pool().QueryRow(ctx, Qualify("SELECT gateway_id FROM $schema.gateways WHERE gateway_id=$1 FOR NO KEY UPDATE NOWAIT", store.Schema()), root.GatewayID).Scan(&id)
+		if SQLState(err) != "55P03" {
+			t.Errorf("stop not fenced during resume: %v", err)
+		}
+		webhook, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		at, err := store.SleepState.RememberWebhookTime(webhook, root.GatewayID, [32]byte{3}, state.ReplayFrom())
+		if err != nil {
+			return err
+		}
+		return store.SleepState.RequestMattermostWake(webhook, root.GatewayID, at)
+	}); err != nil {
 		t.Fatalf("AbortSleepPrep: %v", err)
 	}
 

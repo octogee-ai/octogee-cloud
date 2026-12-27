@@ -980,15 +980,15 @@ func (a *mmProxyStoreAdapter) recordWake(ctx context.Context, gatewayID string, 
 	if err != nil {
 		return 0, err
 	}
-	var now int64
-	err = conn.QueryRow(ctx, `SELECT floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint`).Scan(&now)
-	// Include any pause before PostgreSQL actually sampled its clock.
-	age := max(int64(0), time.Since(observedAt).Milliseconds())
+	at, err := wakeTime(observedAt, time.Now, func() (int64, error) {
+		var now int64
+		err := conn.QueryRow(ctx, `SELECT floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint`).Scan(&now)
+		return now, err
+	})
 	conn.Release()
 	if err != nil {
 		return 0, err
 	}
-	at := max(int64(1), now-age)
 	if key != nil {
 		at, err = a.store.SleepState.RememberWebhookTime(ctx, gatewayID, *key, at)
 		if err != nil {
@@ -996,6 +996,29 @@ func (a *mmProxyStoreAdapter) recordWake(ctx context.Context, gatewayID string, 
 		}
 	}
 	return at, a.store.SleepState.RequestMattermostWake(ctx, gatewayID, at)
+}
+
+// The database clock sample falls between sending the query and receiving
+// the result. Use the latest possible event time to avoid dropping a real
+// wake. Resample a slow round trip and intersect the two upper bounds so a
+// pause before the first query cannot push an old post into a later cycle.
+func wakeTime(observed time.Time, now func() time.Time, sample func() (int64, error)) (int64, error) {
+	var latest int64
+	for attempt := 0; attempt < 2; attempt++ {
+		start := now()
+		db, err := sample()
+		if err != nil {
+			return 0, err
+		}
+		upper := max(int64(1), db-max(int64(0), start.Sub(observed).Milliseconds()))
+		if attempt == 0 || upper < latest {
+			latest = upper
+		}
+		if now().Sub(start) < time.Millisecond {
+			break
+		}
+	}
+	return latest, nil
 }
 
 func (a *mmProxyStoreAdapter) GetGatewaySleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {

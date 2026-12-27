@@ -262,21 +262,44 @@ func sleepStateKey(gatewayID string) RecordKey {
 	return RecordKey{Aggregate: "sleep-state", Key: gatewayID}
 }
 
-// WithPreparationRoot serializes a failed-freeze resume with stop, retirement
+// ResumePreparation serializes a failed-freeze resume with stop, retirement
 // and pod replacement. A supervisor call cannot be retried by the transaction.
 // Leave the sleep row writable for incoming posts during the bounded RPC.
-func (s *Store) WithPreparationRoot(ctx context.Context, gatewayID string, resume func(*GatewayRoot, *GatewaySleepState) error) error {
-	return s.Transaction(ctx, TransactionOptions{Label: "sleep.resume-preparation", MaxAttempts: 1, IdleInTxSessionTimeout: "40s"}, func(tx *Store) error {
-		root, err := tx.Gateways.GetRootForUpdate(ctx, gatewayID)
+func (s *Store) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*GatewayRoot, *GatewaySleepState) error) error {
+	return s.Transaction(ctx, TransactionOptions{Label: "sleep.resume-preparation", readCommitted: true, MaxAttempts: 1, IdleInTxSessionTimeout: "40s"}, func(tx *Store) error {
+		// A webhook insert takes KEY SHARE on the gateway. Only serialize
+		// changes to the root itself. The final epoch CAS fences the sleep row.
+		rows, err := SelectRecords(ctx, tx.Gateways.session, "sleepState.lockIntent", "SELECT * FROM $schema.gateways WHERE gateway_id=$1 FOR NO KEY UPDATE", gatewayID)
 		if err != nil {
 			return err
 		}
+		if len(rows) == 0 {
+			return &MissingRecordError{Record: sleepStateKey(gatewayID)}
+		}
+		root := decodeGatewayRootRow(rows[0])
 		state, err := tx.SleepState.Get(ctx, gatewayID)
 		if err != nil {
 			return err
 		}
-		return resume(root, state)
+		if state == nil || state.SleepEpoch != epoch || state.SleepState != SleepStateSleepingPrep {
+			return fmt.Errorf("preparation changed before resume")
+		}
+		if err := resume(root, state); err != nil {
+			return err
+		}
+		at, err := tx.SleepState.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		return tx.SleepState.AbortSleepPrep(ctx, gatewayID, epoch, at, reason)
 	})
+}
+
+// DatabaseTime uses the replay clock for untimed wakes from older API replicas.
+func (r *SleepStateRepo) DatabaseTime(ctx context.Context) (int64, error) {
+	var now int64
+	err := r.session.QueryRow(ctx, "sleepState.databaseTime", `SELECT floor(extract(epoch FROM statement_timestamp())*1000)::bigint`).Scan(&now)
+	return now, err
 }
 
 func (r *SleepStateRepo) Get(ctx context.Context, gatewayID string) (*GatewaySleepState, error) {

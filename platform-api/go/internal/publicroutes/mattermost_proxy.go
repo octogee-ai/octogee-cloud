@@ -282,6 +282,7 @@ func IsAllowedMMRestRequest(method, rawURL string) bool {
 }
 
 type MattermostSleepWakeStore interface {
+	RecordMattermostWebhook(context.Context, string, time.Time, [32]byte) (int64, error)
 	RecordMattermostWake(context.Context, string, time.Time) (int64, error)
 	FindWorkspaceChannelByMattermostID(ctx context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error)
 	FindUserByMattermostUserID(ctx context.Context, mmUserID string) (*platformstate.PlatformUserRecord, error)
@@ -411,11 +412,15 @@ func extractMattermostTokenFromRequest(r *http.Request) string {
 	return ""
 }
 
-func extractMattermostWakeHints(body []byte) (channelID, mmUserID string) {
+func extractMattermostWakeHints(body []byte, path string) (channelID, mmUserID string, event *mattermostWakeWebhookPayload) {
 	if len(body) == 0 {
-		return "", ""
+		return "", "", nil
 	}
 	var payload struct {
+		ID        string `json:"id"`
+		PostID    string `json:"post_id"`
+		Created   int64  `json:"create_at"`
+		Edited    int64  `json:"edit_at"`
 		ChannelID string `json:"channel_id"`
 		UserID    string `json:"user_id"`
 		Update    *struct {
@@ -424,7 +429,7 @@ func extractMattermostWakeHints(body []byte) (channelID, mmUserID string) {
 		} `json:"update"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return "", ""
+		return "", "", nil
 	}
 	channelID = strings.TrimSpace(payload.ChannelID)
 	mmUserID = strings.TrimSpace(payload.UserID)
@@ -436,7 +441,21 @@ func extractMattermostWakeHints(body []byte) (channelID, mmUserID string) {
 			mmUserID = strings.TrimSpace(payload.Update.UserID)
 		}
 	}
-	return channelID, mmUserID
+	// Mattermost may deliver the webhook while this HTTP response is
+	// still buffered. Correlate both paths using the original event.
+	postID, kind, at := payload.ID, "posted", payload.Created
+	switch {
+	case path == "/api/v4/reactions":
+		postID, kind = payload.PostID, "reaction_added"
+	case mmPostPatchPathRe.MatchString(path):
+		kind, at = "post_edited", payload.Edited
+	case path != "/api/v4/posts":
+		return channelID, mmUserID, nil
+	}
+	if channelID != "" && postID != "" && at > 0 {
+		event = &mattermostWakeWebhookPayload{ChannelID: channelID, PostID: postID, Event: kind, OccurredAtMs: at}
+	}
+	return channelID, mmUserID, event
 }
 
 func resolveMattermostGatewayForWake(
@@ -645,7 +664,7 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 			if overflow {
 				captured = nil
 			}
-			channelID, mmUserID := extractMattermostWakeHints(captured)
+			channelID, mmUserID, event := extractMattermostWakeHints(captured, reqPath)
 			select {
 			case wakeQueue <- struct{}{}:
 			default:
@@ -664,7 +683,13 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				if gwID == "" {
 					return
 				}
-				occurredAtMs, err := sleepStore.RecordMattermostWake(ctx, gwID, observedAt)
+				var occurredAtMs int64
+				var err error
+				if event != nil {
+					occurredAtMs, err = sleepStore.RecordMattermostWebhook(ctx, gwID, observedAt, event.fingerprint())
+				} else {
+					occurredAtMs, err = sleepStore.RecordMattermostWake(ctx, gwID, observedAt)
+				}
 				if err != nil {
 					if deps.Logger != nil {
 						deps.Logger.Warn("[mm-proxy] wake persistence failed", servicelogger.Fields{"gatewayId": gwID, "error": err.Error()})
