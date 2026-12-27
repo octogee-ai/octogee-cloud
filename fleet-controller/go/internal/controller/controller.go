@@ -516,12 +516,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	var registerTurnKey func(context.Context, string, string, string) error
 	if store != nil {
 		registerTurnKey = func(ctx context.Context, gatewayID, pubPEM, kid string) error {
-			return store.Config.PutPlatformConfig(ctx, "gateway-turn-key:"+gatewayID, map[string]any{
-				"gatewayId":    gatewayID,
-				"kid":          kid,
-				"publicKeyPem": pubPEM,
-				"updatedAt":    nowFn().UnixMilli(),
-			}, "fleet-controller", nowFn().UnixMilli())
+			return store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, kid, pubPEM, nowFn().UnixMilli())
 		}
 	}
 	helmRunner := helm.NewSubprocessRunner(helm.RunnerDeps{

@@ -263,7 +263,21 @@ func (a *FullPlatformStateAdapter) PatchConnectFlow(ctx context.Context, id stri
 	return a.Store.Users.PatchConnectFlow(ctx, id, patch)
 }
 func (a *FullPlatformStateAdapter) GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error) {
-	return a.Store.Gateways.GetRoot(ctx, gatewayID)
+	root, err := a.Store.Gateways.GetRoot(ctx, gatewayID)
+	if err != nil || root == nil {
+		return root, err
+	}
+	if key, kerr := a.Store.Gateways.GetTurnCapabilityKey(ctx, gatewayID); kerr == nil && key != nil {
+		if key.PublicKeyPEM != "" {
+			pem := key.PublicKeyPEM
+			root.TurnCapabilityPublicKey = &pem
+		}
+		if key.KID != "" {
+			kid := key.KID
+			root.TurnCapabilityKeyID = &kid
+		}
+	}
+	return root, nil
 }
 
 func (a *FullPlatformStateAdapter) PatchGatewayRoot(ctx context.Context, gatewayID string, patch map[string]any, fence *platformstate.GatewayRootFence) error {

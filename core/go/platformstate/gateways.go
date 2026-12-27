@@ -62,6 +62,8 @@ type GatewayRoot struct {
 	LastPreStopFlush                map[string]any             `json:"lastPreStopFlush,omitempty"`
 	EphemeralWriter                 map[string]any             `json:"ephemeralWriter,omitempty"`
 	ConfigBackfill                  *GatewayConfigBackfill     `json:"configBackfill,omitempty"`
+	TurnCapabilityPublicKey         *string                    `json:"turnCapabilityPublicKey,omitempty"`
+	TurnCapabilityKeyID             *string                    `json:"turnCapabilityKeyId,omitempty"`
 	Revision                        string                     `json:"revision"`
 }
 
@@ -225,6 +227,26 @@ var gatewayVMRuntimeTable = TableSpec{
 	Columns: []ColumnSpec{
 		col("gatewayId", ColText),
 		col("bundle", ColJSONB),
+	},
+}
+
+type GatewayTurnCapabilityKey struct {
+	GatewayID    string `json:"gatewayId"`
+	KID          string `json:"kid"`
+	PublicKeyPEM string `json:"publicKeyPem"`
+	UpdatedAt    int64  `json:"updatedAt"`
+	Revision     string `json:"revision"`
+}
+
+var gatewayTurnCapabilityKeysTable = TableSpec{
+	Table:      "gateway_turn_capability_keys",
+	Aggregate:  "gateway",
+	KeyColumns: []string{"gateway_id"},
+	Columns: []ColumnSpec{
+		col("gatewayId", ColText),
+		col("kid", ColText),
+		col("publicKeyPem", ColText),
+		col("updatedAt", ColBigint),
 	},
 }
 
@@ -847,6 +869,33 @@ func (r *GatewaysRepo) PutVMRuntime(ctx context.Context, gatewayID string, bundl
 
 func (r *GatewaysRepo) DeleteVMRuntime(ctx context.Context, gatewayID string) error {
 	return DeleteRecord(ctx, r.session, "gateways.vmRuntime.delete", RecordTarget{Table: gatewayVMRuntimeTable, Key: []any{gatewayID}}, nil)
+}
+
+func (r *GatewaysRepo) GetTurnCapabilityKey(ctx context.Context, gatewayID string) (*GatewayTurnCapabilityKey, error) {
+	row, err := SelectByKey(ctx, r.session, "gateways.turnCapabilityKey.get", RecordTarget{Table: gatewayTurnCapabilityKeysTable, Key: []any{gatewayID}})
+	if err != nil || row == nil {
+		return nil, err
+	}
+	gwID, _ := rowString(row, "gateway_id")
+	kid, _ := rowString(row, "kid")
+	pubPEM, _ := rowString(row, "public_key_pem")
+	updatedAt, _ := rowInt64(row, "updated_at")
+	return &GatewayTurnCapabilityKey{
+		GatewayID:    gwID,
+		KID:          kid,
+		PublicKeyPEM: pubPEM,
+		UpdatedAt:    updatedAt,
+		Revision:     revisionOfRow(row),
+	}, nil
+}
+
+func (r *GatewaysRepo) PutTurnCapabilityKey(ctx context.Context, gatewayID, kid, publicKeyPEM string, updatedAt int64) error {
+	return InsertRecord(ctx, r.session, "gateways.turnCapabilityKey.put", gatewayTurnCapabilityKeysTable, map[string]any{
+		"gatewayId":    gatewayID,
+		"kid":          kid,
+		"publicKeyPem": publicKeyPEM,
+		"updatedAt":    updatedAt,
+	}, true)
 }
 
 func (r *GatewaysRepo) ListFleetReleases(ctx context.Context) (map[string]map[int]GatewayRelease, error) {

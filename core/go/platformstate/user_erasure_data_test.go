@@ -505,6 +505,7 @@ func TestPlatformErasureCoversAllMigratedTablesAndRestrictGrants(t *testing.T) {
 		"runtime_secret_key":             true,
 		"runtime_secrets":                true,
 		"runtime_secret_versions":        true,
+		"gateway_turn_capability_keys":   true,
 		"anonymous_operational_archives": true,
 	}
 	piiCols := map[string]bool{

@@ -93,12 +93,7 @@ func (d *deploymentReconciler) renderVMRelease(ctx context.Context, root platfor
 			opts.TurnCapabilitySecretName = kube.DefaultGatewayTurnCapabilitySecretName(root.GatewayID)
 		}
 		if d.store != nil && pubPEM != "" {
-			if err := d.store.Config.PutPlatformConfig(ctx, "gateway-turn-key:"+root.GatewayID, map[string]any{
-				"gatewayId":    root.GatewayID,
-				"kid":          kid,
-				"publicKeyPem": pubPEM,
-				"updatedAt":    d.now().UnixMilli(),
-			}, "fleet-controller", d.now().UnixMilli()); err != nil {
+			if err := d.store.Gateways.PutTurnCapabilityKey(ctx, root.GatewayID, kid, pubPEM, d.now().UnixMilli()); err != nil {
 				return nil, err
 			}
 		}

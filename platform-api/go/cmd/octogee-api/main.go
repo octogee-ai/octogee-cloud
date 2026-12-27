@@ -360,12 +360,11 @@ func main() {
 		logger.Warn("Product notifications disabled for unverified service configuration")
 	}
 	turnVerifier, err := brokers.TurnVerifierFromEnvWithLookup(os.Getenv, func(ctx context.Context, gatewayID string) (string, error) {
-		entry, gerr := store.Config.GetPlatformConfig(ctx, "gateway-turn-key:"+gatewayID)
-		if gerr != nil || entry == nil || entry.Value == nil {
+		entry, gerr := store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+		if gerr != nil || entry == nil {
 			return "", gerr
 		}
-		pubPEM, _ := entry.Value["publicKeyPem"].(string)
-		return pubPEM, nil
+		return entry.PublicKeyPEM, nil
 	})
 	if err != nil {
 		logger.Error("Invalid turn capability public key configuration", servicelogger.Fields{"error": err.Error()})

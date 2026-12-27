@@ -168,10 +168,10 @@ func TestTranslateWriteErrorAndContention(t *testing.T) {
 }
 
 func TestMigrationsEmbeddedCount(t *testing.T) {
-	if len(Migrations) != 40 {
-		t.Fatalf("expected 40 migrations, got %d", len(Migrations))
+	if len(Migrations) != 41 {
+		t.Fatalf("expected 41 migrations, got %d", len(Migrations))
 	}
-	if Migrations[0].Version != 1 || Migrations[len(Migrations)-1].Version != 40 {
+	if Migrations[0].Version != 1 || Migrations[len(Migrations)-1].Version != 41 {
 		t.Fatalf("unexpected migration version range: %d..%d", Migrations[0].Version, Migrations[len(Migrations)-1].Version)
 	}
 }
