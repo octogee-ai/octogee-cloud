@@ -44,8 +44,15 @@ func prepareStalledPrewarm(t *testing.T, f placementFixture, a platformstate.Gat
 	f.check(err)
 	deny := func(reason string) {
 		t.Helper()
+		before, err := f.db.Journal.GetOperation(ctx, retry)
+		f.check(err)
 		if _, err := move.Enqueue(ctx, f.db, f.now, false); err == nil {
 			t.Fatalf("unexpected drain with %s", reason)
+		}
+		after, err := f.db.Journal.GetOperation(ctx, retry)
+		f.check(err)
+		if !reflect.DeepEqual(before, after) {
+			t.Fatalf("refusal with %s mutated the retry", reason)
 		}
 	}
 	deny("unpaired replacement")
@@ -126,7 +133,7 @@ func prepareStalledPrewarm(t *testing.T, f placementFixture, a platformstate.Gat
 	pending, err := f.db.Journal.GetOperation(ctx, move.ID)
 	f.check(err)
 	if !reflect.DeepEqual(preview, old) || pending != nil {
-		t.Fatal("refusal or preview mutated the queue")
+		t.Fatal("preview mutated the queue")
 	}
 	return func() {
 		t.Helper()
