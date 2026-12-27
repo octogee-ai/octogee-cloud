@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -12,7 +13,7 @@ import (
 )
 
 func settingsServer(db *platformstate.Store) *Server {
-	return NewServer(ServerDeps{Store: db, Identity: IdentityProviderFunc{Fn: func(ctx context.Context, token string) (VerifiedIdentity, error) {
+	return NewServer(ServerDeps{Store: db, ReleaseEnvironment: "test", Identity: IdentityProviderFunc{Fn: func(ctx context.Context, token string) (VerifiedIdentity, error) {
 		return VerifiedIdentity{OwnerID: token, OperatorOnly: token != "u1"}, nil
 	}}})
 }
@@ -54,7 +55,18 @@ func TestPostgresFleetSettings(t *testing.T) {
 		expect(send(server, "PATCH", autoscale, bad, key), 400)
 	}
 	expect(send(server, "PATCH", idle, `{"disposableGatewayIdleMs":9007199254740992}`, key), 400)
+	before, err := db.Config.GetOrchestrator(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(send(server, "HEAD", idle, `{"disposableGatewayIdleMs":12}`, "readonly"), 200)
+	if readAudit, err := db.Journal.GetAudit(ctx, auditDocumentID("readonly:set platform gateway idle return duration")); err != nil || readAudit != nil {
+		t.Error("HEAD changed journal", err)
+	}
 	expect(send(server, "PATCH", autoscale+"?dryRun=true", patch, key), 200)
+	if current, err := db.Config.GetOrchestrator(ctx); err != nil || !reflect.DeepEqual(current, before) {
+		t.Error("HEAD or preview changed settings", err)
+	}
 	auditID := auditDocumentID(key + ":set shared pool autoscaling")
 	if audit, err := db.Journal.GetAudit(ctx, auditID); err != nil || audit != nil {
 		t.Fatalf("preview created audit: %v %v", audit, err)
@@ -89,7 +101,11 @@ func TestPostgresFleetSettings(t *testing.T) {
 	}
 	other := settingsServer(db)
 	defer other.Shutdown(ctx)
-	expect(send(other, "PATCH", autoscale, `{"enabled":false,"usersPerGateway":12}`, key), 409)
+	mismatch := send(other, "PATCH", autoscale, `{"enabled":false,"usersPerGateway":12}`, key)
+	expect(mismatch, 409)
+	if !strings.Contains(mismatch.Body.String(), "idempotency_conflict") {
+		t.Error("changed mutation treated as completed replay")
+	}
 	expect(send(other, "PATCH", idle, `{"disposableGatewayIdleMs":5400000}`, "previous"), 200)
 	expect(send(other, "PATCH", idle, `{"disposableGatewayIdleMs":0}`, key), 200)
 	idleAudit, err := db.Journal.GetAudit(ctx, auditDocumentID(key+":set platform gateway idle return duration"))
@@ -112,8 +128,11 @@ func TestPostgresFleetSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(send(other, "GET", idle, "", ""), 500)
-	if err := db.Config.PatchOrchestrator(ctx, map[string]any{"disposableGatewayIdleMs": int64(0)}, ""); err != nil {
-		t.Fatal(err)
+	expect(send(other, "PATCH", idle, `{"disposableGatewayIdleMs":0}`, "repair"), 200)
+	repair, err := db.Journal.GetAudit(ctx, auditDocumentID("repair:set platform gateway idle return duration"))
+	raw, _ := json.Marshal(repair["pre_action_status"])
+	if err != nil || !strings.Contains(string(raw), "9007199254740992") {
+		t.Fatal("missing original invalid duration", string(raw), err)
 	}
 	cfg, err = db.Config.GetOrchestrator(ctx)
 	if err != nil {
@@ -127,5 +146,63 @@ func TestPostgresFleetSettings(t *testing.T) {
 	after, err := db.Config.GetOrchestrator(ctx)
 	if err != nil || after.Revision != cfg.Revision {
 		t.Fatalf("failed audit changed settings: %+v %v", after, err)
+	}
+}
+
+func TestPostgresFleetSettingsImport(t *testing.T) {
+	ctx := t.Context()
+	db := postgresAdminFixture(t)
+	s := settingsServer(db)
+	defer s.Shutdown(ctx)
+	call := func(method, query, body string, want int) fleetImport {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/admin/fleet-settings"+query, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer u1")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "preview-key")
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s: got %d want %d: %s", method, body, rec.Code, want, rec.Body.String())
+		}
+		var got fleetImport
+		if method == "GET" {
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return got
+	}
+	read := func() fleetImport { return call("GET", "", "", 200) }
+	initial := read()
+	if initial.Environment != "test" || initial.Auto != nil || initial.Idle != nil {
+		t.Fatal(initial)
+	}
+	body := func(rev string) string {
+		return `{"environment":"test","revision":"` + rev + `","autoscaling":{"enabled":false,"buildersPerGateway":11},"disposableGatewayIdleMs":0}`
+	}
+	call("PATCH", "", strings.Replace(body(initial.Revision), "test", "prod", 1), 409)
+	call("PATCH", "", strings.Replace(body(initial.Revision), `"enabled":false,`, "", 1), 400)
+	call("PATCH", "?dryRun=true", body(initial.Revision), 200)
+	if !reflect.DeepEqual(initial, read()) {
+		t.Fatal("preview mutated state")
+	}
+	if err := db.Config.PatchOrchestrator(ctx, map[string]any{"sizingProfiles": map[string]any{}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	call("PATCH", "", body(initial.Revision), 409)
+	saved := read()
+	if saved.Auto != nil || saved.Idle != nil {
+		t.Fatal("synthesized defaults")
+	}
+	call("PATCH", "", body(saved.Revision), 200)
+	after := read()
+	if after.Auto == nil || after.Auto.Enabled == nil || *after.Auto.Enabled || after.Auto.Capacity != 11 || after.Idle == nil || *after.Idle != 0 {
+		t.Fatal(after)
+	}
+	call("PATCH", "", body(after.Revision), 409)
+	a, err := db.Journal.GetAudit(ctx, auditDocumentID("preview-key:import legacy fleet settings"))
+	if err != nil || a["status"] != "completed" {
+		t.Fatal(a, err)
 	}
 }

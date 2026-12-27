@@ -173,17 +173,23 @@ func RunAuditedMutation[T any](
 
 	return recordMutation(ctx, auditor, input, actorUID, headerKey, action)
 }
-func createAuditClaim(ctx context.Context, tx *platformstate.Store, input MutationInput, actorUID, scopedKey string, claim AuditClaim, nowMs int64) error {
-	auditID, claimID := claim.AuditID, claim.ClaimID
+func auditFingerprint(input MutationInput) (string, error) {
 	var mutation bytes.Buffer
 	encoder := json.NewEncoder(&mutation)
 	encoder.SetEscapeHTML(false)
 	if err := encoder.Encode(nonNilMap(input.Mutation)); err != nil {
-		return err
+		return "", err
 	}
 	mutSum := sha256.Sum256(bytes.TrimSuffix(mutation.Bytes(), []byte("\n")))
-	mutDigest := hex.EncodeToString(mutSum[:])
+	return hex.EncodeToString(mutSum[:]), nil
+}
 
+func createAuditClaim(ctx context.Context, tx *platformstate.Store, input MutationInput, actorUID, scopedKey string, claim AuditClaim, nowMs int64) error {
+	auditID, claimID := claim.AuditID, claim.ClaimID
+	mutDigest, err := auditFingerprint(input)
+	if err != nil {
+		return err
+	}
 	existing, getErr := tx.Journal.GetAudit(ctx, auditID)
 	if getErr != nil {
 		return getErr

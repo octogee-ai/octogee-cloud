@@ -1,10 +1,11 @@
 package adminapi
 
 import (
+	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -64,7 +65,7 @@ func handleFleetSettings(deps *ServerDeps, autoscale bool) http.HandlerFunc {
 			fail()
 			return
 		}
-		if r.Method == http.MethodGet {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			cfg, err := deps.Store.Config.GetOrchestrator(ctx)
 			if err != nil {
 				fail()
@@ -76,6 +77,10 @@ func handleFleetSettings(deps *ServerDeps, autoscale bool) http.HandlerFunc {
 				return
 			}
 			writeJSON(w, 200, idle)
+			return
+		}
+		if r.Method != http.MethodPatch {
+			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
 		input, ok := parseFleetSetting(w, r, autoscale)
@@ -116,26 +121,30 @@ func handleFleetSettings(deps *ServerDeps, autoscale bool) http.HandlerFunc {
 			} else {
 				input.PreActionStatus = currentIdle(cfg)
 				if input.PreActionStatus == nil {
-					return errors.New("invalid persisted idle duration")
+					// Keep the exact rejected value without rounding in JSON clients.
+					input.PreActionStatus = map[string]any{"invalidDisposableGatewayIdleMs": strconv.FormatInt(*cfg.DisposableGatewayIdleMs, 10)}
 				}
 			}
 			if preview {
 				return nil
 			}
-			if err := createAuditClaim(ctx, tx, input, actor.UID, scopedKey, claim, now); err != nil {
-				return err
-			}
-			if err := tx.Config.PatchOrchestrator(ctx, patch, ""); err != nil {
-				return err
-			}
-			return tx.Journal.PatchAudit(ctx, id, map[string]any{"status": "completed", "lifecycleStage": "action-completed", "outcome": "completed", "completedAt": now, "expireAt": now + int64(30*24*time.Hour/time.Millisecond)}, &platformstate.OperationAuditFence{Statuses: []string{"in-progress"}, HasActionClaimID: true, ActionClaimID: &claim.ClaimID})
+			return commitSettings(ctx, tx, input, actor.UID, scopedKey, claim, now, patch)
 		})
 		if err != nil {
 			// A concurrent insert can win after the transaction's initial snapshot.
 			if !preview {
 				if existing, lookupErr := deps.Store.Journal.GetAudit(ctx, id); lookupErr == nil && existing != nil {
 					status := existing["status"]
-					writeJSON(w, 409, map[string]any{"error": "fleet mutation already recorded", "auditId": id, "status": status, "details": map[string]any{"auditId": id, "status": status}})
+					code, message := "idempotency_replay", "fleet mutation already recorded"
+					digest, digestErr := auditFingerprint(input)
+					if digestErr != nil {
+						fail()
+						return
+					}
+					if old, ok := existing["mutation_fingerprint"].(string); ok && old != "" && old != digest {
+						code, message = "idempotency_conflict", "different fleet mutation already recorded for this Idempotency-Key"
+					}
+					writeJSON(w, 409, map[string]any{"code": code, "error": message, "auditId": id, "status": status, "details": map[string]any{"auditId": id, "status": status}})
 					return
 				}
 			}
@@ -152,4 +161,14 @@ func handleFleetSettings(deps *ServerDeps, autoscale bool) http.HandlerFunc {
 		}
 		writeJSON(w, 200, input.Mutation)
 	}
+}
+
+func commitSettings(ctx context.Context, tx *platformstate.Store, input MutationInput, uid, key string, claim AuditClaim, now int64, patch map[string]any) error {
+	if err := createAuditClaim(ctx, tx, input, uid, key, claim, now); err != nil {
+		return err
+	}
+	if err := tx.Config.PatchOrchestrator(ctx, patch, ""); err != nil {
+		return err
+	}
+	return tx.Journal.PatchAudit(ctx, claim.AuditID, map[string]any{"status": "completed", "lifecycleStage": "action-completed", "outcome": "completed", "completedAt": now, "expireAt": now + int64(30*24*time.Hour/time.Millisecond)}, &platformstate.OperationAuditFence{Statuses: []string{"in-progress"}, HasActionClaimID: true, ActionClaimID: &claim.ClaimID})
 }
