@@ -45,3 +45,20 @@ func TestDirectCoverage(t *testing.T) {
 		t.Fatalf("unexpected audit: %+v", got)
 	}
 }
+
+func TestDirectoryAndAdjacentComments(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "pkg"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for file, body := range map[string]string{"pkg.ts": "", "pkg/index.ts": "", "unused.ts": "", "x.spec.ts": `require("./pkg/");
+ /* disabled */// import("./unused")`} {
+		if err := os.WriteFile(filepath.Join(root, file), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := audit(root, nil, map[string]int{"pkg.ts": 3, "pkg/index.ts": 2, "unused.ts": 1})
+	if err != nil || !slices.Equal(got.hot, []entry{{"pkg.ts", 3, 1}, {"unused.ts", 1, 1}}) {
+		t.Fatalf("directory or comments: %+v %v", got, err)
+	}
+}

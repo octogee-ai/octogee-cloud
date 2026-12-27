@@ -19,7 +19,8 @@ import (
 )
 
 var (
-	comments  = regexp.MustCompile(`(?ms)/\*.*?\*/|(^|[^:])//[^\n]*`)
+	blocks    = regexp.MustCompile(`(?s)/\*.*?\*/`)
+	comments  = regexp.MustCompile(`(?m)(^|[^:])//[^\n]*`)
 	imports   = regexp.MustCompile(`(?m)(?:\bfrom\s*|\bimport\s*\(\s*|^[ \t]*import\s+)['"]([^'"\n]+)['"]`)
 	requires  = regexp.MustCompile(`\brequire\s*\(\s*['"]([^'"\n]+)['"]\s*\)`)
 	extension = regexp.MustCompile(`\.(?:tsx?|jsx?|mjs|cjs)$`)
@@ -45,6 +46,9 @@ func sourceFor(ref string, sources map[string]bool) string {
 func resolve(from, ref string) string {
 	if i := strings.IndexAny(ref, "?#"); i >= 0 {
 		ref = ref[:i]
+	}
+	if strings.HasSuffix(ref, "/") {
+		ref += "index"
 	}
 	switch {
 	case strings.HasPrefix(ref, "."):
@@ -103,6 +107,7 @@ func audit(root string, prefixes []string, changes map[string]int) (report, erro
 		if err != nil {
 			return err
 		}
+		data = blocks.ReplaceAll(data, []byte(" "))
 		data = comments.ReplaceAll(data, []byte("$1"))
 		for _, pattern := range []*regexp.Regexp{imports, requires} {
 			for _, match := range pattern.FindAllSubmatch(data, -1) {

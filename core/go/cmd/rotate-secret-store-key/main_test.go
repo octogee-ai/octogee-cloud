@@ -109,10 +109,12 @@ func TestPostgresRotation(t *testing.T) {
 			t.Errorf("changed value at version %s", version)
 		}
 	}
-	if _, err := before.WriteSecret(ctx, secretstore.SecretWrite{Name: "stale", Value: "unavailable"}); err == nil {
-		t.Fatal("stale writer accepted")
+	if _, err := before.WriteSecret(ctx, secretstore.SecretWrite{Name: "stale", Value: "unavailable"}); err == nil || !strings.Contains(err.Error(), "secret store references unavailable key "+current.TargetKeyID()) {
+		t.Fatalf("expected unavailable key, got %v", err)
 	}
 	if _, err := after.ReadSecret(ctx, "stale", "latest"); !secretstore.IsSecretNotFound(err) {
 		t.Fatalf("stale write persisted: %v", err)
 	}
+	_, err = after.WriteSecret(ctx, secretstore.SecretWrite{Name: "stale", Value: "available"})
+	must(err)
 }

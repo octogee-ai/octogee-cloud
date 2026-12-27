@@ -75,6 +75,10 @@ func TestDeletionWakesWaiterAndFencesOldRevision(t *testing.T) {
 	body := spec(uid)
 	body["sourceRevision"] = "2"
 	s.put(t, uid, body, 201)
+	s.request(t, "DELETE", user(uid), writer, object{"sourceRevision": "1"}, 409).problem(t, "stale-source-revision")
+	if got := s.get(t, user(uid)); got.UID != uid {
+		t.Fatal("lost replacement after delayed delete")
+	}
 	page := s.get(t, watch(from, 0))
 	deleted := page.Deleted
 	if len(deleted) != 1 || deleted[0].UID != uid {
@@ -187,32 +191,30 @@ func (s *service) gauge(t *testing.T, name string) float64 {
 }
 
 func TestLeaseRecoveryAfterReplicaLoss(t *testing.T) {
-	const total = 60
-	// The victim's fake operation must outlive the observation and kill window.
-	replicas := startReplicas(t, 2, func(i int) []string {
-		if i == 1 {
-			return []string{"PROVISIONING_FAKE_HOST_DELAY_MS=600000"}
+	const uid = "recover-owner"
+	launch := replicaLauncher(t)
+	victim := launch(0, "PROVISIONING_FAKE_HOST_DELAY_MS=1500")
+	victim.put(t, uid, spec(uid), 201)
+	// Only one provisioning exists. A successful host call and a held lease
+	// must belong to the same unfinished attempt.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		metrics := victim.request(t, "GET", "/metrics", "", nil, 200)
+		if strings.Contains(string(metrics.data), `provisioning_host_call_seconds_count{host="chat",operation="ensureUser",status="ok"} 1`) && victim.gauge(t, "provisioning_leases_held") == 1 {
+			break
 		}
-		return []string{"PROVISIONING_FAKE_HOST_DELAY_MS=100"}
-	})
-	check(t, writeUsers(t.Context(), replicas, total))
-	deadline := time.Now().Add(5 * time.Second)
-	for replicas[1].gauge(t, "provisioning_leases_held") <= 0 {
 		if time.Now().After(deadline) {
-			t.Fatal("second replica never acquired a lease")
+			t.Fatalf("no successful host write during lease: %s", metrics.data)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	victim := replicas[1]
 	check(t, victim.crash())
-	// A wrapper exiting is not evidence the replica itself stopped.
 	if _, err := victim.send(t.Context(), "GET", "/readyz", "", nil); err == nil {
-		t.Fatal("victim still serves requests after replica loss")
+		t.Fatal("victim still serves requests")
 	}
-	for i := range total {
-		replicas[0].ready(t, fmt.Sprintf("user-%d", i), 1)
-	}
-	if replicas[0].gauge(t, "provisioning_lease_expired_total") <= 0 {
-		t.Fatal("survivor never recovered a lease")
+	survivor := launch(1)
+	survivor.ready(t, uid, 1)
+	if survivor.gauge(t, "provisioning_lease_expired_total") <= 0 {
+		t.Fatal("survivor never recovered the interrupted lease")
 	}
 }

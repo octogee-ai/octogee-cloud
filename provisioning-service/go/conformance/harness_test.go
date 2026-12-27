@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -67,18 +68,32 @@ func review(w http.ResponseWriter, r *http.Request) {
 
 type service struct {
 	url    string
-	cmd    *exec.Cmd
-	done   <-chan struct{}
+	stop   func(syscall.Signal) error
 	client *http.Client
 }
 
 // Replicas may be launched through a package-manager wrapper. End the
 // process group so the actual service and its database sessions disappear.
 func (s *service) crash() error {
-	if err := syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL); err != nil {
+	return s.stop(syscall.SIGKILL)
+}
+
+func shutdown(cmd *exec.Cmd, done <-chan struct{}, signal syscall.Signal) error {
+	group := -cmd.Process.Pid
+	err := syscall.Kill(group, signal)
+	if err != nil && err != syscall.ESRCH {
 		return err
 	}
-	<-s.done
+	deadline := time.Now().Add(25 * time.Second)
+	for syscall.Kill(group, 0) == nil {
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(group, syscall.SIGKILL)
+			<-done
+			return fmt.Errorf("shutdown timed out")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	<-done
 	return nil
 }
 
@@ -151,6 +166,15 @@ func TestReplicaTransport(t *testing.T) {
 }
 
 func startReplicas(t *testing.T, count int, extra func(int) []string) []*service {
+	launch := replicaLauncher(t)
+	var replicas []*service
+	for i := range count {
+		replicas = append(replicas, launch(i, extra(i)...))
+	}
+	return replicas
+}
+
+func replicaLauncher(t *testing.T) func(int, ...string) *service {
 	t.Helper()
 	dsn := os.Getenv("PROVISIONING_CONFORMANCE_DSN")
 	if dsn == "" {
@@ -197,8 +221,7 @@ func startReplicas(t *testing.T, count int, extra func(int) []string) []*service
 		"PROVISIONING_TOKEN_REVIEW_TOKEN_FILE=" + token, "PROVISIONING_HOST_ADAPTERS=fake", "PROVISIONING_ALLOW_FAKE_HOST_ADAPTERS=for-tests-only",
 	}
 	env = append(env, transport...)
-	var replicas []*service
-	for i := range count {
+	return func(i int, extra ...string) *service {
 		socket, err := net.Listen("tcp", "127.0.0.1:0")
 		check(t, err)
 		addr := socket.Addr().(*net.TCPAddr)
@@ -212,28 +235,25 @@ func startReplicas(t *testing.T, count int, extra func(int) []string) []*service
 		// Wrappers can leave descendants holding the log pipes after the parent exits.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.WaitDelay = 2 * time.Second
-		cmd.Env = append(append(slices.Clone(env), extra(i)...), fmt.Sprintf("PROVISIONING_PORT=%d", addr.Port), fmt.Sprintf("HOSTNAME=replica-%d", i))
+		cmd.Env = append(append(slices.Clone(env), extra...), fmt.Sprintf("PROVISIONING_PORT=%d", addr.Port), fmt.Sprintf("HOSTNAME=replica-%d", i))
 		var output bytes.Buffer
 		cmd.Stdout = &output
 		cmd.Stderr = &output
 		check(t, cmd.Start())
 		done := make(chan struct{})
 		go func() { cmd.Wait(); close(done) }()
+		// A crashed replica may have been reaped long before cleanup. Never
+		// signal a saved process group again after the first shutdown.
+		var once sync.Once
+		stop := func(signal syscall.Signal) error {
+			var err error
+			once.Do(func() { err = shutdown(cmd, done, signal) })
+			return err
+		}
 		t.Cleanup(func() {
-			// Wait for the process group as well as the wrapper. A descendant
-			// can close both pipes while draining its last database operation.
-			group := -cmd.Process.Pid
-			_ = syscall.Kill(group, syscall.SIGTERM)
-			deadline := time.Now().Add(25 * time.Second)
-			for syscall.Kill(group, 0) == nil {
-				if time.Now().After(deadline) {
-					_ = syscall.Kill(group, syscall.SIGKILL)
-					t.Error("shutdown timed out")
-					break
-				}
-				time.Sleep(25 * time.Millisecond)
+			if err := stop(syscall.SIGTERM); err != nil {
+				t.Error(err)
 			}
-			<-done
 			if t.Failed() {
 				logs := output.String()
 				if len(logs) > 4096 {
@@ -242,7 +262,7 @@ func startReplicas(t *testing.T, count int, extra func(int) []string) []*service
 				t.Log(logs)
 			}
 		})
-		s := &service{url: "http://" + addr.String(), cmd: cmd, done: done, client: &http.Client{Timeout: 160 * time.Second}}
+		s := &service{url: "http://" + addr.String(), stop: stop, client: &http.Client{Timeout: 160 * time.Second}}
 		startup, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		for {
@@ -258,9 +278,8 @@ func startReplicas(t *testing.T, count int, extra func(int) []string) []*service
 			case <-time.After(100 * time.Millisecond):
 			}
 		}
-		replicas = append(replicas, s)
+		return s
 	}
-	return replicas
 }
 
 type reply struct {

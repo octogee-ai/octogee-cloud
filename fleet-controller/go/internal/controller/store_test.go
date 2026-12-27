@@ -220,8 +220,8 @@ func TestPostgresGatewayStore(t *testing.T) {
 		if _, err := nested.Exec(ctx, "GRANT "+qOwner+" TO "+qLogin); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.issue(ctx, nested, "mixed", check); err == nil {
-			t.Fatal("refreshed a login owned by both slot and pool")
+		if err := s.issue(ctx, nested, "mixed", check); err == nil || err.Error() != "gateway login has a different owner" {
+			t.Fatalf("expected ownership conflict, got %v", err)
 		}
 	})
 	t.Run("isolated refresh fences its gateway and user without the legacy fleet lock", func(t *testing.T) {
