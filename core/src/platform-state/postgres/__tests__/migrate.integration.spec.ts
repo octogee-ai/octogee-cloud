@@ -246,6 +246,39 @@ describe.skipIf(!dsn)("migratePlatformState", () => {
     expect(rows.map((row) => row.table_name)).toEqual(["user_secrets", "workspace_members"]);
   });
 
+  it("keeps replay boundaries scoped to a single legacy sleep cycle", async () => {
+    const { pool, schema } = isolated();
+    const table = pg.escapeIdentifier(schema);
+    await migratePlatformState(pool, { schema, through: 40 });
+    await pool.query(`
+      INSERT INTO ${table}.gateways
+        (gateway_id, created_at, created_by, updated_at, updated_by, latest_release, desired_release,
+         desired_status, config_schema_version, gateway_class, image_profile)
+        VALUES ('iso', 1, 'fixture', 1, 'fixture', 0, 0, 'running', 1, 'isolated', 'isolated');
+      INSERT INTO ${table}.gateway_sleep_state (gateway_id, sleep_state, last_activity_at, last_state_change_at)
+        VALUES ('iso', 'sleeping', 1, 10);
+    `);
+    await migratePlatformState(pool, { schema });
+    const boundary = async () => (await pool.query(
+      `SELECT replay_from_ms FROM ${table}.gateway_sleep_state WHERE gateway_id = 'iso'`,
+    )).rows[0].replay_from_ms;
+    expect(Number(await boundary())).toBe(10);
+    // Controllers from before migration 41 update state without writing replay_from_ms.
+    for (const [state, at, expected] of [
+      ["awake", 20, null],
+      ["sleeping_prep", 30, 30],
+      ["sleeping", 40, 30],
+      ["waking", 50, 30],
+    ] as const) {
+      await pool.query(
+        `UPDATE ${table}.gateway_sleep_state SET sleep_state = $1, last_state_change_at = $2 WHERE gateway_id = 'iso'`,
+        [state, at],
+      );
+      const value = await boundary();
+      expect(value === null ? null : Number(value)).toBe(expected);
+    }
+  });
+
   it("rewrites the removed xs size to s on gateways and sizing profiles, and adds the gateway's sizing profile", async () => {
     const { pool, schema } = isolated();
     const table = pg.escapeIdentifier(schema);
