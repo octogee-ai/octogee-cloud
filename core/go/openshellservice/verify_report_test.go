@@ -286,25 +286,24 @@ func previewAudits(t *testing.T, s *Service, a UsageArchive, q usage.Query, proo
 	}
 	t.Run("zero length session at shared edge", func(t *testing.T) {
 		var extra []usage.Event
-		for _, job := range []struct {
-			id string
-			at [4]int64
-		}{
-			{"instant", [4]int64{5000, 5000, 5000, 5001}},
-			{"later", [4]int64{5010, 5011, 5031, 5032}},
-		} {
+		appendJob := func(id, attempt string, at [4]int64) {
 			for i, kind := range []string{usage.WorkloadStart, usage.SessionStart, usage.SessionStop, usage.WorkloadStop} {
+				if (i == 1 || i == 2) && at[i] < 0 {
+					continue
+				}
 				e := rows[0]
 				e.Sequence = int64(len(rows) + len(again) + len(extra) + 1)
-				e.UnixMS += job.at[i]
-				e.MonotonicMS += job.at[i]
-				e.Kind, e.WorkloadID, e.AttemptID = kind, job.id, "work-"+job.id
+				e.UnixMS += at[i]
+				e.MonotonicMS += at[i]
+				e.Kind, e.WorkloadID, e.AttemptID = kind, id, "work-"+attempt
 				if i == 1 || i == 2 {
-					e.SessionID, e.AttemptID = job.id, "session-"+job.id
+					e.SessionID, e.AttemptID = id, "session-"+attempt
 				}
 				extra = append(extra, e)
 			}
 		}
+		appendJob("instant", "instant", [4]int64{5000, 5000, 5000, 5001})
+		appendJob("later", "later", [4]int64{5010, 5011, 5031, 5032})
 		requireOK(t, s.Collect(ctx, "node", extra))
 		add("later", 5012, 5030)
 		left, right := q, q
@@ -321,5 +320,36 @@ func previewAudits(t *testing.T, s *Service, a UsageArchive, q usage.Query, proo
 		if err != nil || after.BuilderSeconds != "0.020" || after.Report.SessionMS != 20 || after.Report.RunningMS != 23 || after.AuditMS != 18 {
 			t.Errorf("point changed measured duration: %+v %v", after, err)
 		}
+		first := len(extra)
+		appendJob("failed", "failed", [4]int64{6000, -1, -1, 6000})
+		appendJob("post", "post", [4]int64{6100, 6100, 6110, 6110})
+		appendJob("reuse", "one", [4]int64{7000, 7000, 7010, 7010})
+		appendJob("reuse", "two", [4]int64{7011, 7011, 7021, 7021})
+		requireOK(t, s.Collect(ctx, "node", extra[first:]))
+		add("post", 6101, 6109)
+		add("reuse", 7010, 7011)
+		preview := func(from, to int64) (AuditPreview, error) {
+			w := q
+			w.FromMS, w.ToMS = q.FromMS+from, q.FromMS+to
+			return a.PreviewAudit(ctx, w, proofs, p)
+		}
+		t.Run("preflight", func(t *testing.T) {
+			if r, err := preview(5000, 6000); err != nil || r.BuilderSeconds != "0.020" {
+				t.Errorf("failed preflight affected preceding report: %v %v", r.BuilderSeconds, err)
+			}
+			if _, err := preview(6000, 6500); !errors.Is(err, pool.ErrConflict) {
+				t.Errorf("failed preflight ignored in its own report: %v", err)
+			}
+			if r, err := preview(6001, 6500); err != nil || r.BuilderSeconds != "0.010" {
+				t.Errorf("failed preflight affected later report: %v %v", r.BuilderSeconds, err)
+			}
+		})
+		t.Run("reuse", func(t *testing.T) {
+			for _, from := range []int64{7000, 7011} {
+				if _, err := preview(from, from+10); !errors.Is(err, pool.ErrConflict) {
+					t.Errorf("shared receipt accepted for attempt at %d: %v", from, err)
+				}
+			}
+		})
 	})
 }

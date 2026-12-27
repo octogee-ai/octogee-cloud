@@ -168,10 +168,18 @@ func (j *auditEvents) matches(r usage.AuditReceipt) bool {
 // round to zero while its enclosing workload occupies a millisecond.
 func (s auditSnapshot) dispatches(q usage.Query) (map[string]*auditEvents, error) {
 	traces := make(map[auditKey][]*usage.Event)
+	// A receipt names a session, not an attempt. Require its single
+	// start and stop across the replay, even outside the chosen window.
+	endpoints := make(map[string]int, len(s.receipts))
 	for i := range s.events {
 		e := &s.events[i]
 		if e.Kind == usage.AllocationStart || e.Kind == usage.AllocationStop {
 			continue
+		}
+		if e.Kind == usage.SessionStart || e.Kind == usage.SessionStop {
+			if _, ok := s.receipts[e.SessionID]; ok {
+				endpoints[e.SessionID]++
+			}
 		}
 		k := auditKey{e.WorkerID, e.BootID, e.PlacementID, e.WorkloadID, e.Epoch}
 		traces[k] = append(traces[k], e)
@@ -182,6 +190,14 @@ func (s auditSnapshot) dispatches(q usage.Query) (map[string]*auditEvents, error
 		for len(trace) > 0 {
 			// A failed preflight may have only workload evidence. Never
 			// join it to the next use of the same workload ID.
+			if len(trace) >= 2 && trace[0].Kind == usage.WorkloadStart && trace[1].Kind == usage.WorkloadStop &&
+				trace[0].AttemptID == trace[1].AttemptID {
+				if overlapsAudit(q, trace[0].UnixMS, trace[1].UnixMS) {
+					return nil, pool.ErrConflict
+				}
+				trace = trace[2:]
+				continue
+			}
 			if len(trace) < 4 || trace[0].Kind != usage.WorkloadStart || trace[1].Kind != usage.SessionStart ||
 				trace[2].Kind != usage.SessionStop || trace[3].Kind != usage.WorkloadStop {
 				e := trace[0]
@@ -200,7 +216,7 @@ func (s auditSnapshot) dispatches(q usage.Query) (map[string]*auditEvents, error
 
 			// Avoid allocating a journal key per event when no endpoints
 			// are quarantined, as in the ordinary report projection.
-			matches := ok && j.matches(r) &&
+			matches := ok && endpoints[id] == 2 && j.matches(r) &&
 				(len(s.pending.Starts) == 0 || (!s.pending.Starts[j.WorkloadStart.Key()] && !s.pending.Starts[j.SessionStart.Key()])) &&
 				(len(s.pending.Stops) == 0 || (!s.pending.Stops[j.SessionStop.Key()] && !s.pending.Stops[j.WorkloadStop.Key()]))
 			if !overlapsAudit(q, from, to) {
