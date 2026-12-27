@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -16,6 +17,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
 type closingRow = map[string]any
@@ -211,6 +213,16 @@ func (f *closingFixture) off() {
 	f.patchGuest(closingRow{"vm": rt.VM})
 }
 
+// parked is a computer that is suspended while its owner does not need it.
+func (f *closingFixture) parked() {
+	f.t.Helper()
+	f.vm.state.Status = "SUSPENDED"
+	rt := f.guest()
+	rt.VM["status"], rt.VM["stopReason"], rt.VMInstance["replicas"] = "SUSPENDED", "idle", 0
+	f.patchGuest(closingRow{"vm": rt.VM, "vmInstance": rt.VMInstance, "vmHome": closingRow{"checkpointAcknowledgedAt": f.now - 1000, "lastCheckpoint": closingRow{"completedAt": f.now - 999, "instanceId": f.vm.state.ID}}})
+	f.patchRoot(closingRow{"desiredStatus": "paused"})
+}
+
 func (f *closingFixture) close() {
 	f.t.Helper()
 	plan, err := f.db.ScheduleCustomerDeletion(f.t.Context(), platformstate.DeletionRequest{UID: f.uid, Actor: "fixture", Now: f.now})
@@ -337,13 +349,7 @@ func TestPostgresClosingAccountStopsItsComputer(t *testing.T) {
 			f.vm.state.Status = "TERMINATED"
 			f.patchRoot(closingRow{"desiredStatus": "paused"})
 		}},
-		"parked while serving": {before: func(f *closingFixture) {
-			f.vm.state.Status = "SUSPENDED"
-			rt := f.guest()
-			rt.VM["status"], rt.VM["stopReason"], rt.VMInstance["replicas"] = "SUSPENDED", "idle", 0
-			f.patchGuest(closingRow{"vm": rt.VM, "vmInstance": rt.VMInstance, "vmHome": closingRow{"checkpointAcknowledgedAt": f.now - 1000, "lastCheckpoint": closingRow{"completedAt": f.now - 999, "instanceId": f.vm.state.ID}}})
-			f.patchRoot(closingRow{"desiredStatus": "paused"})
-		}},
+		"parked while serving":  {before: (*closingFixture).parked},
 		"retirement fails once": {events: "checkpoint,stop", before: func(f *closingFixture) { f.runner.attempts = 0 }},
 		"stopped by hand after a failed retirement": {before: (*closingFixture).neverLive, after: func(f *closingFixture) {
 			f.retireShared()
@@ -386,6 +392,56 @@ func TestPostgresClosingAccountStopsItsComputer(t *testing.T) {
 			}
 			f.wantClosed(tc.events)
 		})
+	}
+}
+
+type returnedSharedPods struct {
+	*retiringGateway
+	shared *sharedCleanupPod
+}
+
+func (p returnedSharedPods) Request(ctx context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	if strings.HasSuffix(req.Path, "/pods") && strings.HasSuffix(req.Query["labelSelector"], "="+p.shared.gatewayID) {
+		return p.shared.Request(ctx, req)
+	}
+	return p.retiringGateway.Request(ctx, req)
+}
+
+// A Shared pod keeps the receipt of a departure and refuses every later
+// unmount of that owner, although it dropped them again after their return.
+func TestPostgresClosingAccountAfterAReturnToTheSameSharedPod(t *testing.T) {
+	t.Parallel()
+	f := newClosingFixture(t)
+	f.parked()
+	f.onShared()
+	const pod = "returned-pod"
+	hour := time.Hour.Milliseconds()
+	f.check(f.db.Journal.CreateOperation(t.Context(), completedMove("departure", f.uid, f.slug, f.shared, f.id, pod, f.vm.state.ID, f.now-2*hour)))
+	f.check(f.db.Journal.CreateOperation(t.Context(), completedMove("return", f.uid, f.slug, f.id, f.shared, f.vm.state.ID, pod, f.now-hour)))
+	f.d.k8s = kube.NewClient("fixture", returnedSharedPods{f.runner, &sharedCleanupPod{gatewayID: f.shared, uid: pod}})
+	var refused, confirmed int
+	f.d.surge = &surge.SurgeRuntimeClient{PrivateKey: testFleetKey(t), Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+		var body closingRow
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil || req.URL.Path != "/unmount/"+f.shared {
+			return nil, fmt.Errorf("unexpected request %s: %w", req.URL.Path, err)
+		}
+		rec := httptest.NewRecorder()
+		proof, _ := body["suspension"].(closingRow)
+		if proof["podUid"] == pod && proof["retiredMigrationId"] == "mig-departure" {
+			confirmed++
+			body["unmounted"] = false
+			err := json.NewEncoder(rec).Encode(body)
+			return rec.Result(), err
+		}
+		refused++
+		rec.WriteHeader(http.StatusConflict)
+		err := json.NewEncoder(rec).Encode(closingRow{"error": "migration import busy or held"})
+		return rec.Result(), err
+	})}
+	f.close()
+	f.wantClosed("")
+	if refused != 1 || confirmed != 1 {
+		t.Fatalf("the pod refused %d and confirmed %d unmounts", refused, confirmed)
 	}
 }
 
