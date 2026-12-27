@@ -310,6 +310,14 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+    {{- with .Values.networkPolicy.serviceCidr }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
     - to:
         - ipBlock:
             cidr: {{ required "networkPolicy.nodeLocalDnsCidr is required" .Values.networkPolicy.nodeLocalDnsCidr }}

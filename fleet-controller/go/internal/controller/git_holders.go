@@ -126,26 +126,39 @@ func (d *deploymentReconciler) liveGitHolders(ctx context.Context) (map[string]b
 		}
 		live[hosts.GatewayKeyOwnerID(r.GatewayID, compute.GatewayVMPodName(r.GatewayID, instance))] = true
 	}
-	var pods struct {
-		Metadata struct{ Continue string }
-		Items    []struct{ Metadata struct{ Name string } }
-	}
-	if err := d.k8s.List(ctx, "/api/v1/namespaces/"+d.namespace+"/pods", nil, &pods); err != nil {
+	if err := d.collectLiveGatewayPodHolders(ctx, ids, live); err != nil {
 		return nil, err
 	}
-	if pods.Items == nil || pods.Metadata.Continue != "" || len(ids) == 0 {
-		return nil, errors.New("incomplete gateway pod inventory")
+	return live, nil
+}
+
+func (d *deploymentReconciler) collectLiveGatewayPodHolders(ctx context.Context, ids map[string]bool, live map[string]bool) error {
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) == 0 || len(ids) == 0 {
+		return errors.New("incomplete gateway pod inventory")
 	}
-	for _, pod := range pods.Items {
-		name := pod.Metadata.Name
-		if name == "" {
-			return nil, errors.New("missing gateway pod identity")
+	for _, ns := range namespaces {
+		var pods struct {
+			Metadata struct{ Continue string }
+			Items    []struct{ Metadata struct{ Name string } }
 		}
-		for id := range ids {
-			if strings.HasPrefix(name, "octogee-gateway-"+id+"-") {
-				live[hosts.GatewayKeyOwnerID(id, name)] = true
+		if err := d.k8s.List(ctx, "/api/v1/namespaces/"+ns+"/pods", nil, &pods); err != nil {
+			return err
+		}
+		if pods.Items == nil || pods.Metadata.Continue != "" {
+			return errors.New("incomplete gateway pod inventory")
+		}
+		for _, pod := range pods.Items {
+			name := pod.Metadata.Name
+			if name == "" {
+				return errors.New("missing gateway pod identity")
+			}
+			for id := range ids {
+				if strings.HasPrefix(name, "octogee-gateway-"+id+"-") {
+					live[hosts.GatewayKeyOwnerID(id, name)] = true
+				}
 			}
 		}
 	}
-	return live, nil
+	return nil
 }

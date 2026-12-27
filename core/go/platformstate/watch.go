@@ -208,6 +208,36 @@ func buildWatchSource(req WatchRequest) (WatchSource, error) {
 			KeyOf:    func(row map[string]any) string { s, _ := rowString(row, "gateway_id"); return s },
 			MayMatch: func(fk map[string][]any) bool { return filterKeyIncludes(fk["gateway_id"], gwID) },
 		}, nil
+	case "sleepState":
+		gwID, _ := f["gatewayId"].(string)
+		sleepState, _ := f["sleepState"].(string)
+		conds := func(p *SQLParams) string {
+			var parts []string
+			if gwID != "" {
+				parts = append(parts, "gateway_id = "+p.Add(gwID, "text"))
+			}
+			if sleepState != "" {
+				parts = append(parts, "sleep_state = "+p.Add(sleepState, "text"))
+			}
+			if len(parts) == 0 {
+				return ""
+			}
+			return " AND " + strings.Join(parts, " AND ")
+		}
+		return WatchSource{
+			Aggregate: "sleepState",
+			Operation: "watch sleepState",
+			SelectAll: func(p *SQLParams) string {
+				return "SELECT * FROM $schema.gateway_sleep_state WHERE true" + conds(p) + " ORDER BY gateway_id"
+			},
+			SelectKeys: func(keys []string, p *SQLParams) string {
+				return "SELECT * FROM $schema.gateway_sleep_state WHERE gateway_id = ANY(" + p.Add(keys, "text[]") + ")" + conds(p)
+			},
+			KeyOf: func(row map[string]any) string { s, _ := rowString(row, "gateway_id"); return s },
+			MayMatch: func(fk map[string][]any) bool {
+				return filterKeyIncludes(fk["gateway_id"], gwID) && filterKeyIncludes(fk["sleep_state"], sleepState)
+			},
+		}, nil
 	case "builders":
 		uid, _ := f["uid"].(string)
 		gwID, _ := f["gatewayId"].(string)

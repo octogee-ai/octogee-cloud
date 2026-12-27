@@ -40,6 +40,10 @@ func (a *UserGatewayStore) GetFleetRegistry(ctx context.Context, gatewayID strin
 	return a.DB.FleetRegistry.Get(ctx, gatewayID)
 }
 
+func (a *UserGatewayStore) GetGatewaySleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
+	return a.DB.SleepState.Get(ctx, gatewayID)
+}
+
 func (a *UserGatewayStore) GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error) {
 	return a.DB.Workspaces.Get(ctx, slug)
 }

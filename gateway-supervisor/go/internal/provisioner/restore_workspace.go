@@ -166,9 +166,9 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 }
 
 func (l *LifecycleService) restoreCheckoutWithLog(ctx context.Context, slug, project, repo, commit string, mounted bool, check func() error, logFn func(string)) error {
-	dir := filepath.Join(l.CustomersDir, slug)
+	dir, agentID := filepath.Join(l.CustomersDir, slug), "octogee-"+slug+"-coach"
 	if project != "" {
-		dir = filepath.Join(dir, "projects", project)
+		dir, agentID = filepath.Join(dir, "projects", project), "octogee-"+slug+"-proj-"+project+"-coach"
 	}
 	metadata := l.metadataPath(slug, project)
 	canonical := func(path string) bool {
@@ -227,7 +227,7 @@ func (l *LifecycleService) restoreCheckoutWithLog(ctx context.Context, slug, pro
 	if err := verify(ctx); err != nil {
 		return err
 	}
-	runAt := func(index string, args ...string) (string, error) {
+	outputAt := func(index string, args ...string) (string, error) {
 		bounded, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(bounded, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.symlinks=false", "--git-dir=" + metadata, "--work-tree=" + dir}, args...)...)
@@ -237,7 +237,11 @@ func (l *LifecycleService) restoreCheckoutWithLog(ctx context.Context, slug, pro
 			cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
 		}
 		out, err := cmd.Output()
-		return strings.TrimSpace(string(out)), err
+		return string(out), err
+	}
+	runAt := func(index string, args ...string) (string, error) {
+		out, err := outputAt(index, args...)
+		return strings.TrimSpace(out), err
 	}
 	run := func(args ...string) (string, error) { return runAt("", args...) }
 	matches := func(expect string, args ...string) bool { s, e := run(args...); return e == nil && s == expect }
@@ -247,10 +251,18 @@ func (l *LifecycleService) restoreCheckoutWithLog(ctx context.Context, slug, pro
 	clean := func() bool {
 		return identityOK() && matches("", "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all")
 	}
-	if !matches(commit, "rev-parse", "HEAD") {
-		if mounted || !identityOK() || !matches(commit, "rev-parse", "refs/remotes/origin/"+branch+"^{commit}") || !matches("", "merge-base", "--is-ancestor", "HEAD", commit) {
-			return errRestoreDrift
+	atCommit := matches(commit, "rev-parse", "HEAD")
+	if !atCommit && (mounted || !identityOK() || !matches(commit, "rev-parse", "refs/remotes/origin/"+branch+"^{commit}") || !matches("", "merge-base", "--is-ancestor", "HEAD", commit)) {
+		return errRestoreDrift
+	}
+	if !mounted {
+		if err := undoRegistration(dir, agentID, identityOK, check, func() (string, error) {
+			return outputAt("", "cat-file", "blob", "HEAD:"+identityFile)
+		}); err != nil {
+			return err
 		}
+	}
+	if !atCommit {
 		if project == "" && !matches("", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD", commit, "--", MigratingInPinFile, MountedMarkerFile) {
 			if err := retireMarkersAndAdvance(dir, metadata, commit, clean(), runAt, check, func() error { return verify(ctx) }); err != nil {
 				return err

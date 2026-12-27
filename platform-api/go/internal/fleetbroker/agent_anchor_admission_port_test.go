@@ -3,6 +3,7 @@ package fleetbroker
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -68,6 +69,91 @@ func TestIsolatedAgentAnchorsAdmitOnlyTheObservedWriterOfTheServingAssignment(t 
 			}
 		})
 	}
+}
+
+func TestAllocatedGatewayOwnsAgentStoresOnlyWhileItHoldsTheUser(t *testing.T) {
+	const project, fallback = "octogee-alice-proj-one-coach", "octogee-unmatched-route"
+	shared, epoch := "shared-a", 7
+	before := []agentRow{
+		{Kind: "agent", AgentID: "octogee-alice-coach", GatewayID: &shared, AssignmentEpoch: &epoch, StoreID: stringField(testAnchor("1", "abc"), "storeId"), Schema: "abc", RecordedAt: 900000},
+		{Kind: "agent", AgentID: project, GatewayID: &shared, AssignmentEpoch: &epoch, StoreID: stringField(testAnchor("2", "project"), "storeId"), Schema: "project", RecordedAt: 900000},
+	}
+	setup := func() (*anchorFixture, middleware.BoundTenant) {
+		f, b := isolatedAnchorFixture()
+		f.roots["gw1"].Allocation = &platformstate.IsolatedGatewayAllocation{LeaseID: "lease", Generation: 2, ClaimedByUID: "u1"}
+		f.assignments["gw1"], f.assignments[shared] = nil, []platformstate.GatewayAssignment{{UID: "u1", Slug: "alice", GatewayID: shared, Epoch: epoch, State: "quiescing"}}
+		f.users["u1"].Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: shared}
+		f.users["u1"].Fences.Migration = recoveryObject{"operationId": "move"}
+		f.rows = slices.Clone(before)
+		return f, b
+	}
+	state := recoveryObject{"storeId": testAnchor("4", "")["storeId"], "schema": "state"}
+	agent := func(id, store, schema string) recoveryObject {
+		return recoveryObject{"agentId": id, "storeId": testAnchor(store, "")["storeId"], "schema": schema}
+	}
+	report := func(t *testing.T, f *anchorFixture, b middleware.BoundTenant, status int, agents ...any) string {
+		t.Helper()
+		var ids []any
+		for _, a := range agents {
+			ids = append(ids, asObject(a)["agentId"])
+		}
+		raw, err := json.Marshal(recoveryObject{"revisionId": "gw1", "slug": "alice", "configuredAgentIds": ids, "anchors": agents, "state": state})
+		if err != nil {
+			t.Fatal(err)
+		}
+		postFleet(t, FleetDeps{Store: f, Now: func() time.Time { return time.UnixMilli(1000000) }}, b, "/agent-anchors/report", string(raw), status)
+		return string(raw)
+	}
+	coach, one, none := agent("octogee-alice-coach", "1", "abc"), agent(project, "2", "project"), agent(fallback, "3", "none")
+
+	for name, fence := range map[string]recoveryObject{"during a move that has not committed": {"operationId": "move"}, "after the user has left": nil} {
+		t.Run("a report "+name+" is refused", func(t *testing.T) {
+			f, b := setup()
+			f.users["u1"].Fences.Migration = fence
+			report(t, f, b, 403, coach, one, none)
+			if !reflect.DeepEqual(f.rows, before) {
+				t.Fatalf("the source lost its stores: %+v", f.rows)
+			}
+		})
+	}
+	t.Run("a report is refused while the user record names another gateway", func(t *testing.T) {
+		f, b := setup()
+		f.assignments["gw1"], f.assignments[shared] = []platformstate.GatewayAssignment{{UID: "u1", Slug: "alice", GatewayID: "gw1", Epoch: 8, State: "serving"}}, nil
+		f.users["u1"].Fences.Migration = nil
+		report(t, f, b, 403, coach, one, none)
+		if !reflect.DeepEqual(f.rows, before) {
+			t.Fatalf("the recorded owner lost its stores: %+v", f.rows)
+		}
+	})
+	t.Run("an empty gateway still records its own stores", func(t *testing.T) {
+		f, b := setup()
+		raw := report(t, f, b, 204, none)
+		if !reflect.DeepEqual(f.rows[:2], before) || len(f.rows) != 4 {
+			t.Fatalf("unexpected rows: %+v", f.rows)
+		}
+		read := postFleet(t, FleetDeps{Store: f, Now: func() time.Time { return time.UnixMilli(1000000) }}, b, "/agent-anchors/read", raw, 200)
+		if !sameRecoveryValue(read["anchors"], []any{none}) || !sameRecoveryValue(read["state"], state) {
+			t.Fatalf("read back %v", read)
+		}
+	})
+	for _, state := range []string{"serving", "quiescing"} {
+		t.Run("the gateway that holds the user records them while "+state, func(t *testing.T) {
+			f, b := setup()
+			f.assignments["gw1"], f.assignments[shared] = []platformstate.GatewayAssignment{{UID: "u1", Slug: "alice", GatewayID: "gw1", Epoch: 8, State: state}}, nil
+			f.users["u1"].Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}
+			report(t, f, b, 204, coach, one, none)
+			for _, row := range f.rows {
+				if *row.GatewayID != "gw1" || row.Generation == nil || *row.Generation != 2 {
+					t.Fatalf("a store is not recorded for the gateway: %+v", row)
+				}
+			}
+		})
+	}
+	t.Run("a user without a gateway yet", func(t *testing.T) {
+		f, b := setup()
+		f.assignments[shared], f.users["u1"].Gateway, f.users["u1"].Fences.Migration, f.rows = nil, nil, nil, nil
+		report(t, f, b, 204, coach, none)
+	})
 }
 
 func TestIsolatedAgentAnchorsNeverServeOrReplaceAnAnchorFromAnOlderAssignment(t *testing.T) {

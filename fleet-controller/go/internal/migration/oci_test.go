@@ -70,22 +70,22 @@ func TestCompareRuntimeDetectsAotLayerDiffs(t *testing.T) {
 	dstAotRuntime := build("opt/openclaw-aot/runtime/dist/index.js", "js-v2")
 	dstAotWhiteout := build("opt/openclaw-aot/.wh.openclaw", "")
 
-	if err := CompareRuntime(t.Context(), read, src, dstSame); !errors.Is(err, ErrRuntimeDifferent) {
+	if err := CompareRuntime(t.Context(), read, read, src, dstSame); !errors.Is(err, ErrRuntimeDifferent) {
 		t.Fatalf("expected ErrRuntimeDifferent when src has opt/openclaw-aot/openclaw and dst does not, got %v", err)
 	}
 	srcNeutral := build("app/docs/readme.txt", "old")
-	if err := CompareRuntime(t.Context(), read, srcNeutral, dstSame); err != nil {
+	if err := CompareRuntime(t.Context(), read, read, srcNeutral, dstSame); err != nil {
 		t.Fatalf("expected identical runtime for non-runtime diff, got %v", err)
 	}
 	for name, dst := range map[string]string{
 		"aot binary":  dstAotBin,
 		"aot runtime": dstAotRuntime,
 	} {
-		if err := CompareRuntime(t.Context(), read, src, dst); !errors.Is(err, ErrRuntimeDifferent) {
+		if err := CompareRuntime(t.Context(), read, read, src, dst); !errors.Is(err, ErrRuntimeDifferent) {
 			t.Fatalf("%s: expected ErrRuntimeDifferent, got %v", name, err)
 		}
 	}
-	if err := CompareRuntime(t.Context(), read, src, dstAotWhiteout); !errors.Is(err, ErrRuntimeBudget) {
+	if err := CompareRuntime(t.Context(), read, read, src, dstAotWhiteout); !errors.Is(err, ErrRuntimeBudget) {
 		t.Fatalf("aot whiteout: expected ErrRuntimeBudget, got %v", err)
 	}
 }

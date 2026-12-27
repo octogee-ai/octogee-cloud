@@ -30,7 +30,7 @@ func TestPrivateSupervisorAdmission(t *testing.T) {
 		{`"Image":`, `"NetworkingConfig":{"EndpointsConfig":{"octo-supervisors":{}}},"Image":`, false},
 	} {
 		data := []byte(strings.Replace(supervisorRequest, tc.from, tc.to, 1))
-		got, err := boundedCreateWithAdmission(data, "", "sha256:test")
+		got, err := defaultQuotaConfig().boundedCreateWithAdmission(data, "", "sha256:test")
 		if !tc.ok {
 			if err == nil {
 				t.Errorf("accepted %q -> %q", tc.from, tc.to)
@@ -50,7 +50,7 @@ func TestNoUntrustedSupervisorNetwork(t *testing.T) {
 		`{"HostConfig":{"NetworkMode":"container:supervisor"}}`,
 		`{"NetworkingConfig":{"EndpointsConfig":{"octo-supervisors":{}}}}`,
 	} {
-		if _, err := boundedCreateWithAdmission([]byte(body), "", "sha256:test"); err == nil {
+		if _, err := defaultQuotaConfig().boundedCreateWithAdmission([]byte(body), "", "sha256:test"); err == nil {
 			t.Errorf("accepted %s", body)
 		}
 	}
@@ -66,7 +66,7 @@ func TestNoUntrustedSupervisorNetwork(t *testing.T) {
 
 func TestPrivateNetworkHelpers(t *testing.T) {
 	for _, body := range []string{`{}`, `{"Labels":{"openshell.ai/managed-by":"openshell","openshell.ai/isolation-role":"identity"}}`} {
-		adm, err := boundedCreateWithAdmission([]byte(body), "", "pin")
+		adm, err := defaultQuotaConfig().boundedCreateWithAdmission([]byte(body), "", "pin")
 		if err != nil || !strings.Contains(string(adm.body), `"NetworkMode":"none"`) || !strings.Contains(string(adm.body), "octosandboxes.slice") {
 			t.Fatalf("%s %v", adm.body, err)
 		}

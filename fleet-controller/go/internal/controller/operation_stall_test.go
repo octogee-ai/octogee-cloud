@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -231,17 +232,228 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 func TestReadinessPollingScope(t *testing.T) {
 	op := platformstate.OperationRecord{Kind: "migrate-user", Status: "pending"}
 	for _, cause := range []error{errMovePodNotReady, errMoveRosterMounting, errPrivateCoachPending} {
-		if !quickReadinessPoll(op, cause) || quickReadinessPoll(op, errors.New(cause.Error())) {
+		if !quickReadinessPoll(op, cause, 1) || quickReadinessPoll(op, errors.New(cause.Error()), 1) {
 			t.Fatal("expected sentinel classification")
 		}
 		started := op
 		started.Steps = []any{"work"}
-		if quickReadinessPoll(started, cause) {
+		if quickReadinessPoll(started, cause, 1) {
 			t.Fatal("started poll")
 		}
 	}
 	rows := []platformstate.GatewayAssignment{{State: "serving", Slug: "a"}, {State: "serving", Slug: "b"}, {State: "serving", Slug: "c"}}
 	if !remountingRoster(rows, []string{"b"}) || remountingRoster(rows, []string{"x"}) || remountingRoster(rows, []string{"a", "a"}) || remountingRoster(rows, nil) {
 		t.Fatal("unexpected roster accepted")
+	}
+}
+
+func TestPostgresAccountClosingThatNeverEnds(t *testing.T) {
+	t.Parallel()
+	db, cleanup := openWakeTestStore(t)
+	defer cleanup()
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := time.Now().UnixMilli()
+	now := started
+	d := deploymentReconciler{store: db, now: func() time.Time { return time.UnixMilli(now) }}
+	metrics := adminapi.NewMetricsRegistry()
+	overdue := func(id string) bool {
+		t.Helper()
+		check(d.observeStalls(ctx, metrics))
+		return strings.Contains(metrics.Render(), `glm_operation_stalled{operation_id="`+id+`"`) && strings.Contains(metrics.Render(), `reason="account-closing",state="overdue"} 1`)
+	}
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "closing", CreatedAt: 1}))
+	plan, err := db.ScheduleCustomerDeletion(ctx, platformstate.DeletionRequest{UID: "closing", Actor: "fixture", Now: now})
+	check(err)
+	read := func() platformstate.OperationRecord {
+		t.Helper()
+		op, err := db.Journal.GetOperation(ctx, plan.SuspensionOperationID)
+		check(err)
+		return *op
+	}
+
+	now = started + closingLimit - 1
+	if overdue(plan.SuspensionOperationID) {
+		t.Fatal("a suspension younger than an hour is not late")
+	}
+	now = started + closingLimit
+	if !overdue(plan.SuspensionOperationID) || overdue(plan.ErasureOperationID) {
+		t.Fatal("a suspension that is an hour old must be reported without a single failed attempt, and only that one")
+	}
+
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	erasure, err := db.Journal.GetOperation(ctx, plan.ErasureOperationID)
+	check(err)
+	if _, err := d.closingOverdue(stopped, *erasure, now); err != nil {
+		t.Fatalf("an erasure that waits for its deadline was looked up: %v", err)
+	}
+
+	first, polls := now, 0
+	for ; now < first+2*stallInterval; polls++ {
+		check(failureErr(d.recordFailure(ctx, read(), now, errIsolatedGuestNotCurrent)))
+		if now += 5000; *read().NextAttemptAt > now {
+			break
+		}
+	}
+	if slowed := now - first; slowed < stallInterval || slowed > stallInterval+60_000 {
+		t.Fatalf("fast retries ended after %d minutes and %d attempts", slowed/60_000, polls)
+	}
+	for range 25 {
+		now = *read().NextAttemptAt
+		check(failureErr(d.recordFailure(ctx, read(), now, errIsolatedGuestNotCurrent)))
+		if wait := *read().NextAttemptAt - now; wait != 480_000 {
+			t.Fatalf("a stalled closing retries after %d ms", wait)
+		}
+	}
+	if !overdue(plan.SuspensionOperationID) || read().StallPark != nil {
+		t.Fatal("a stalled closing must stay visible and keep trying")
+	}
+
+	check(db.Journal.PatchOperation(ctx, plan.SuspensionOperationID, map[string]any{"status": "succeeded", "completedAt": now}, nil))
+	now = plan.EraseAfter + closingLimit - 1
+	if overdue(plan.ErasureOperationID) {
+		t.Fatal("an erasure is not late before its deadline has passed by an hour")
+	}
+	now++
+	if !overdue(plan.ErasureOperationID) {
+		t.Fatal("an erasure an hour past its deadline must be reported")
+	}
+}
+
+func TestPostgresAccountClosingThatFailedIsReported(t *testing.T) {
+	t.Parallel()
+	db, cleanup := openWakeTestStore(t)
+	defer cleanup()
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UnixMilli()
+	d := deploymentReconciler{store: db, now: func() time.Time { return time.UnixMilli(now) }}
+	metrics := adminapi.NewMetricsRegistry()
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "closing", CreatedAt: 1}))
+	plan, err := db.ScheduleCustomerDeletion(ctx, platformstate.DeletionRequest{UID: "closing", Actor: "fixture", Now: now, EraseNow: true})
+	check(err)
+	for _, step := range []struct {
+		name, operation, status, job string
+		reported                     bool
+	}{
+		{"suspension just failed", plan.SuspensionOperationID, "failed", "suspending", true},
+		{"suspension finished", plan.SuspensionOperationID, "succeeded", "hibernating", false},
+		{"erasure just failed", plan.ErasureOperationID, "failed", "hibernating", true},
+		{"failed erasure settled another way", plan.ErasureOperationID, "failed", "verified", false},
+	} {
+		check(db.Journal.PatchOperation(ctx, step.operation, map[string]any{"status": step.status, "completedAt": now}, nil))
+		check(db.Jobs.PatchDeletion(ctx, plan.DeletionID, map[string]any{"status": step.job}, nil))
+		check(d.observeStalls(ctx, metrics))
+		if got := strings.Contains(metrics.Render(), `glm_operation_stalled{operation_id="`+step.operation+`"`) && strings.Contains(metrics.Render(), `reason="account-closing-failed",state="overdue"} 1`); got != step.reported {
+			t.Fatalf("%s: reported %t", step.name, got)
+		}
+	}
+}
+
+func TestPostgresFailedDrainMoveIsReportedUntilTheUserLeaves(t *testing.T) {
+	t.Parallel()
+	db, cleanup := openWakeTestStore(t)
+	defer cleanup()
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UnixMilli()
+	d := deploymentReconciler{store: db, now: func() time.Time { return time.UnixMilli(now) }}
+	metrics := adminapi.NewMetricsRegistry()
+	const uid, from, to = "held", "shared-draining", "shared-replacement"
+	for _, id := range []string{from, to, "shared-other"} {
+		check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+	}
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: uid, CreatedAt: 1, ProvisioningStartedAt: 2}))
+	assign := func(gateway string, at int) {
+		check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: gateway, UID: uid, Slug: uid, Source: "onboarding", State: "serving", Epoch: at, CreatedAt: int64(at), UpdatedAt: int64(at)}))
+		check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": gateway, "gatewayAssignedAt": at}}, nil))
+	}
+	move := func(id, target, status string, at int64) {
+		check(db.Journal.CreateOperation(ctx, map[string]any{"id": id, "kind": "migrate-user", "status": status, "origin": "automatic", "createdBy": "glm-controller-placement-policy", "createdAt": at, "steps": []any{}, "gatewayId": target, "inputUid": uid,
+			"input": map[string]any{"uid": uid, "userSlug": uid, "fromGatewayId": from, "toGatewayId": target, "source": "continuous-placement-policy"}}))
+	}
+	pair := func(target string) {
+		scaler, err := db.ControllerState.GetSharedPoolScaler(ctx)
+		check(err)
+		created := scaler == nil
+		if created {
+			scaler = &platformstate.SharedPoolScalerState{SchemaVersion: 1, ActionSequence: 1}
+		}
+		scaler.Replacements = []map[string]any{{"sourceGatewayId": from, "targetGatewayId": target}}
+		check(db.ControllerState.PutSharedPoolScaler(ctx, *scaler, created, nil))
+	}
+	settle := func(id, status string) {
+		check(db.Journal.PatchOperation(ctx, id, map[string]any{"status": status, "completedAt": now}, nil))
+	}
+	unreadable := false
+	rename := func(table, name string) {
+		_, err := db.Pool().Exec(ctx, "ALTER TABLE "+db.Schema()+"."+table+" RENAME TO "+name)
+		check(err)
+		unreadable = name == "unreadable"
+	}
+	assign(from, 1)
+	move("first", to, "failed", 10)
+	account := func(status string) {
+		check(db.Users.Patch(ctx, uid, map[string]any{"accountLifecycle": map[string]any{"status": status}}, nil))
+	}
+	for _, step := range []struct {
+		name, reported string
+		arrange        func()
+	}{
+		{"source still runs", "", func() {}},
+		{"source drains", "first", func() {
+			check(db.Gateways.PatchRoot(ctx, from, map[string]any{"desiredStatus": "draining"}, nil))
+			pair(to)
+		}},
+		{"retry is queued", "", func() { move("retry", to, "pending", 20) }},
+		{"retry failed", "retry", func() { settle("retry", "failed") }},
+		{"pairing cannot be read", "retry", func() { rename("shared_pool_scaler_state", "unreadable") }},
+		{"pairing can be read again", "retry", func() { rename("unreadable", "shared_pool_scaler_state") }},
+		{"another replacement takes the drain", "", func() { pair("shared-other") }},
+		{"the drain returns to the first replacement", "retry", func() { pair(to) }},
+		{"account is suspended", "retry", func() { account("suspended") }},
+		{"account is active again", "retry", func() { account("active") }},
+		{"user left", "", func() {
+			assign(to, 2)
+			check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.left"}, func(tx *platformstate.Store) error {
+				return tx.Gateways.DeleteAssignment(ctx, from, uid, nil)
+			}))
+		}},
+		{"user came back after the failed moves", "", func() {
+			assign(from, 30)
+			check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.back"}, func(tx *platformstate.Store) error {
+				return tx.Gateways.DeleteAssignment(ctx, to, uid, nil)
+			}))
+		}},
+	} {
+		step.arrange()
+		if err := d.observeStalls(ctx, metrics); (err != nil) != unreadable {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		got, state := metrics.Render(), "parked"
+		if step.name == "account is suspended" {
+			state = "account-inactive"
+		}
+		want := `glm_operation_stalled{operation_id="` + step.reported + `",kind="migrate-user",reason="shared-drain-held",state="` + state + `"} 1`
+		if step.reported == "" && strings.Contains(got, "shared-drain-held") || step.reported != "" && (!strings.Contains(got, want) || strings.Count(got, "shared-drain-held") != 1) {
+			t.Fatalf("%s: want %q in\n%s", step.name, step.reported, got)
+		}
 	}
 }

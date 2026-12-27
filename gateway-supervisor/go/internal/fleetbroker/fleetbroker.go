@@ -214,6 +214,12 @@ func (c *cancelCloser) Close() error {
 
 var defaultHTTPClient = newDefaultHTTPClient()
 
+func CloseIdleConnections() {
+	if defaultHTTPClient != nil {
+		defaultHTTPClient.CloseIdleConnections()
+	}
+}
+
 func newDefaultHTTPClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.IdleConnTimeout = 90 * time.Second
@@ -1208,11 +1214,12 @@ func (c *Client) BlobUploadURL(ctx context.Context, slug, relPath, mimeType stri
 	return res, nil
 }
 
-func (c *Client) WorkspaceManifestWriteURL(ctx context.Context, slug, ifGenerationMatch string) (BlobSignedURL, error) {
+func (c *Client) WorkspaceManifestWriteURL(ctx context.Context, slug, ifGenerationMatch string, size int64) (BlobSignedURL, error) {
 	raw, err := c.postJSON(ctx, "/internal/fleet/blob/manifest/write-url", map[string]any{
 		"gatewayId":         c.gatewayID,
 		"slug":              slug,
 		"ifGenerationMatch": ifGenerationMatch,
+		"size":              size,
 	}, nil, false)
 	if err != nil {
 		return BlobSignedURL{}, err
@@ -1283,7 +1290,10 @@ func byokBrokerBaseURL(lookup func(string) string) string {
 	if configured != "" {
 		return strings.TrimRight(configured, "/")
 	}
-	ns := lookup("K8S_NAMESPACE")
+	ns := strings.TrimSpace(lookup("CONTROL_PLANE_NAMESPACE"))
+	if ns == "" {
+		ns = strings.TrimSpace(lookup("K8S_NAMESPACE"))
+	}
 	if ns == "" {
 		ns = "octogee"
 	}

@@ -312,9 +312,26 @@ describe("monitoring setup", () => {
       "gateway-edge",
       "gitea",
       "glm-controller",
+      "llm-broker",
       "provisioning-service",
     ]));
     expect(names).not.toContain("mattermost");
+  });
+
+  it("includes llm-broker availability, error-rate, and metering alerts in ClusterRules", () => {
+    const spec = renderedResource("ClusterRules", "octogee-alerts").spec as {
+      groups: { name: string; rules: { alert: string; expr: string; labels?: { severity?: string } }[] }[];
+    };
+    const rules = spec.groups.flatMap((group) => group.rules);
+    expect(rules.find((r) => r.alert === "LlmBrokerDown")).toMatchObject({
+      labels: { severity: "critical" },
+    });
+    expect(rules.find((r) => r.alert === "LlmBrokerHighErrorRate")).toMatchObject({
+      labels: { severity: "warning" },
+    });
+    expect(rules.find((r) => r.alert === "LlmBrokerMeteringErrors")).toMatchObject({
+      labels: { severity: "critical" },
+    });
   });
 
   it("exports every rendered pod monitor's job through the collection filter", () => {
@@ -466,13 +483,13 @@ describe("monitoring setup", () => {
     };
 
     const defaults = renderMonitors();
-    for (const name of ["gmp-kube-state-metrics", "octogee-api", "octogee-gateway", "gateway-edge", "glm-controller", "provisioning-service", "gitea"]) {
+    for (const name of ["gmp-kube-state-metrics", "octogee-api", "octogee-gateway", "gateway-edge", "glm-controller", "llm-broker", "provisioning-service", "gitea"]) {
       expect(defaults[name]?.interval, name).toBe("60s");
     }
     expect(defaults.gitea?.timeout).toBe("45s");
 
     const tuned = renderMonitors(["--set", "gmp.scrapeInterval=30s"]);
-    for (const name of ["gmp-kube-state-metrics", "octogee-api", "octogee-gateway", "gateway-edge", "glm-controller", "provisioning-service"]) {
+    for (const name of ["gmp-kube-state-metrics", "octogee-api", "octogee-gateway", "gateway-edge", "glm-controller", "llm-broker", "provisioning-service"]) {
       expect(tuned[name]?.interval, name).toBe("30s");
     }
     expect(tuned.gitea?.interval).toBe("60s");

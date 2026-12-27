@@ -90,7 +90,7 @@ async function postVmBroker(
   const readToken = options.readTokenImpl ?? ((filePath: string) => readFile(filePath, "utf8"));
   const token = (await readToken(options.tokenPath ?? "/var/run/octogee/api-token/token")).trim();
   const baseUrl = options.brokerUrl ?? process.env.FLEET_BROKER_URL ?? process.env.OCTOGEE_API_URL ??
-    `http://octogee-api.${process.env.K8S_NAMESPACE ?? "octogee"}.svc.cluster.local:3001`;
+    `http://octogee-api.${process.env.CONTROL_PLANE_NAMESPACE || process.env.K8S_NAMESPACE || "octogee"}.svc.cluster.local:3001`;
   return (options.fetchImpl ?? fetch)(`${baseUrl.replace(/\/$/u, "")}${path}`, {
     method: "POST",
     headers: { "x-k8s-sa-token": token, "content-type": "application/json" },

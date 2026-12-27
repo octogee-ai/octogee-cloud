@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -66,28 +68,59 @@ func TestRsyncStagingScope(t *testing.T) {
 	}
 }
 
-func TestNativeRsyncSigned(t *testing.T) {
+func requireLinuxRsync(t *testing.T) {
+	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("requires Linux rsync 3 and openssl")
 	}
 	if _, err := os.Stat(rsyncBin); err != nil {
 		t.Skip("requires rsync")
 	}
-	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/internal/fleet/user-snapshot":
-			fmt.Fprint(w, `{"user":{"uid":"u","slug":"alice","gatewayId":"src","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"test"}}`)
-		case "/internal/fleet/uid-for-slug":
-			fmt.Fprint(w, `{"uid":"u"}`)
-		case "/internal/fleet/assignment-roster":
-			fmt.Fprint(w, `{"assignments":[{"uid":"u","epoch":1,"state":"quiescing"}]}`)
-		case "/internal/fleet/agent-anchors/read":
-			fmt.Fprint(w, `{"anchors":[{"agentId":"octogee-alice-coach","storeId":"11111111-aaaa-bbbb-cccc-dddddddddddd","schema":"test"}]}`)
-		default:
-			http.NotFound(w, r)
+}
+
+type signedTransfer struct {
+	from, to *MigrationHTTPState
+	src, dst string
+	call     func(*MigrationHTTPState, string, map[string]any, int) map[string]any
+}
+
+type platformAnswers func(path string) (status int, body string, err error)
+
+func (answer platformAnswers) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		_ = r.Body.Close()
+	}
+	status, body, err := answer(r.URL.Path)
+	if errors.Is(err, context.DeadlineExceeded) {
+		<-r.Context().Done()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+}
+
+// override may replace a platform answer: status zero keeps the usual one, and
+// context.DeadlineExceeded leaves the request without an answer.
+func newSignedTransfer(t *testing.T, override platformAnswers) signedTransfer {
+	t.Helper()
+	answers := map[string]string{
+		"/internal/fleet/user-snapshot":      `{"user":{"uid":"u","slug":"alice","gatewayId":"src","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"test"}}`,
+		"/internal/fleet/uid-for-slug":       `{"uid":"u"}`,
+		"/internal/fleet/assignment-roster":  `{"assignments":[{"uid":"u","epoch":1,"state":"quiescing"}]}`,
+		"/internal/fleet/agent-anchors/read": `{"anchors":[{"agentId":"octogee-alice-coach","storeId":"11111111-aaaa-bbbb-cccc-dddddddddddd","schema":"test"}]}`,
+	}
+	platform := &http.Client{Transport: platformAnswers(func(path string) (int, string, error) {
+		if override != nil {
+			if status, body, err := override(path); status != 0 || err != nil {
+				return status, body, err
+			}
 		}
-	}))
-	defer broker.Close()
+		if body, ok := answers[path]; ok {
+			return http.StatusOK, body, nil
+		}
+		return http.StatusNotFound, "{}", nil
+	})}
 	fixture := filepath.Join(t.TempDir(), "fixture")
 	if err := os.WriteFile(fixture, []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
@@ -103,7 +136,7 @@ func TestNativeRsyncSigned(t *testing.T) {
 		case "OCTOGEE_API_SA_TOKEN_PATH", "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH":
 			return fixture
 		case "FLEET_BROKER_URL", "OCTOGEE_API_URL":
-			return broker.URL
+			return "http://platform.test"
 		case "POD_UID":
 			return "pod"
 		case "MIGRATION_RSYNC_PORT":
@@ -112,20 +145,29 @@ func TestNativeRsyncSigned(t *testing.T) {
 		return ""
 	}
 	pub, key := testEd25519Pair(t)
-	src, dst := t.TempDir(), t.TempDir()
-	source := &LifecycleService{Broker: NewProvisionerBroker("src", "r", env, broker.Client())}
-	state := func(id, dir string, life *LifecycleService) *MigrationHTTPState {
-		return &MigrationHTTPState{GatewayID: id, OpenClawDir: dir, PublicKey: pub, LookupEnv: env, Runtime: NewRuntimeTracker(), Lifecycle: life, ReadImportPermit: func(context.Context, string) (string, error) { return "permitted", nil }}
-	}
-	from, to := state("src", src, source), state("dst", dst, &LifecycleService{})
-	defer to.closeAllReceiving()
-	call := signedTransferCall(t, key)
-	for _, rel := range []string{"customers/alice/data", "customers/alice/workspace/.mounted", "customers/alice/.system/.mounted", "agents/octogee-alice-coach/openclaw-agent.sqlite", "customer-keys/alice/fixture", "customers/bob/other"} {
-		p := filepath.Join(src, rel)
-		if err = os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+	state := func(id string, life *LifecycleService) *MigrationHTTPState {
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err = os.WriteFile(p, []byte("fixture"), 0600); err != nil {
+		return &MigrationHTTPState{GatewayID: id, OpenClawDir: dir, PublicKey: pub, LookupEnv: env, Runtime: NewRuntimeTracker(), Lifecycle: life, ReadImportPermit: func(context.Context, string) (string, error) { return "permitted", nil }}
+	}
+	from := state("src", &LifecycleService{Broker: NewProvisionerBroker("src", "r", env, platform)})
+	to := state("dst", &LifecycleService{})
+	t.Cleanup(to.closeAllReceiving)
+	return signedTransfer{from, to, from.OpenClawDir, to.OpenClawDir, signedTransferCall(t, key)}
+}
+
+func TestNativeRsyncSigned(t *testing.T) {
+	requireLinuxRsync(t)
+	f := newSignedTransfer(t, nil)
+	from, to, src, dst, call := f.from, f.to, f.src, f.dst, f.call
+	for _, rel := range []string{"customers/alice/data", "customers/alice/workspace/.mounted", "customers/alice/.system/.mounted", "agents/octogee-alice-coach/openclaw-agent.sqlite", "customer-keys/alice/fixture", "customers/bob/other"} {
+		p := filepath.Join(src, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("fixture"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -180,7 +222,7 @@ func TestNativeRsyncSigned(t *testing.T) {
 		}
 	}
 	for _, rel := range []string{"agents", "customers/bob", "customers/alice/.system/.mounted"} {
-		if _, err = os.Lstat(filepath.Join(dst, rel)); !os.IsNotExist(err) {
+		if _, err := os.Lstat(filepath.Join(dst, rel)); !os.IsNotExist(err) {
 			t.Fatalf("published %s during pre-copy", rel)
 		}
 	}

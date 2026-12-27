@@ -38,4 +38,14 @@ describe("VM bridge image", () => {
     expect(replicasFor({ "vmBridge.replicas": "1" })).toBe(1);
     expect(replicasFor({ "vmBridge.replicas": "0" })).toBe(0);
   });
+
+  it("renders a PodDisruptionBudget with minAvailable: 1 only when replicas >= 2", () => {
+    const multiOut = chart.helmTemplate({ sets: vms });
+    const pdb = findDoc(multiOut, "PodDisruptionBudget", "octogee-vm-bridge");
+    expect(pdb).not.toBeNull();
+    expect((parse(pdb!) as { spec: { minAvailable: number } }).spec.minAvailable).toBe(1);
+
+    expect(findDoc(chart.helmTemplate({ sets: { ...vms, "vmBridge.replicas": "1" } }), "PodDisruptionBudget", "octogee-vm-bridge")).toBeNull();
+    expect(findDoc(chart.helmTemplate({ sets: { ...vms, "vmBridge.replicas": "0" } }), "PodDisruptionBudget", "octogee-vm-bridge")).toBeNull();
+  });
 });

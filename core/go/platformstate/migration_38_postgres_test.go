@@ -89,6 +89,7 @@ func TestPostgresMigration38PruneErasedTransferOrphans(t *testing.T) {
 
 	res, err := Migrate(ctx, pool, MigrateOptions{
 		Schema:             schema,
+		Through:            38,
 		DeploymentTargetID: "go-ci-target",
 	})
 	if err != nil {
@@ -140,6 +141,7 @@ func TestPostgresMigration38PruneErasedTransferOrphans(t *testing.T) {
 
 	res2, err := Migrate(ctx, pool, MigrateOptions{
 		Schema:             schema,
+		Through:            38,
 		DeploymentTargetID: "go-ci-target",
 	})
 	if err != nil {

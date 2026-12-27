@@ -21,7 +21,9 @@ metadata:
     app: llm-broker
     {{- include "octogee.labels" . | nindent 4 }}
 spec:
+  {{- if not ((.Values.llmBroker.autoscaling).enabled | default false) }}
   replicas: {{ .Values.llmBroker.replicas }}
+  {{- end }}
   minReadySeconds: 5
   strategy:
     type: RollingUpdate
@@ -40,7 +42,14 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: llm-broker
+      terminationGracePeriodSeconds: 60
       serviceAccountName: {{ .Values.llmBroker.serviceAccountName }}
       automountServiceAccountToken: false
       securityContext:
@@ -268,4 +277,18 @@ spec:
         - protocol: TCP
           port: {{ .Values.llmBroker.port }}
     {{- end }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app: octogee-api
+      ports:
+        - protocol: TCP
+          port: {{ .Values.llmBroker.port }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gke-gmp-system
+      ports:
+        - protocol: TCP
+          port: {{ .Values.llmBroker.port }}
 {{- end }}

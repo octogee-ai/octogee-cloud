@@ -70,8 +70,11 @@ func TestBuilderKeysAfterResume(t *testing.T) {
 	for _, tc := range []struct {
 		kind, mode string
 		want       int
+		refusal    string
 	}{
-		{"idle", "keys", 200}, {"finishing", "keys", 200}, {"timeout", "keys", 409}, {"reassigned", "keys", 409}, {"replaced", "keys", 409}, {"cancel", "keys", 409}, {"pre", "pre", 409},
+		{"idle", "keys", 200, ""}, {"finishing", "keys", 200, ""},
+		{"timeout", "keys", 409, "busy"}, {"cancel", "keys", 409, "busy"},
+		{"reassigned", "keys", 409, "refused"}, {"replaced", "keys", 409, "refused"}, {"pre", "pre", 409, "refused"},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			writeClaim := func(at int64) {
@@ -85,12 +88,15 @@ func TestBuilderKeysAfterResume(t *testing.T) {
 			reads.Store(0)
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
-			waited := false
+			waited, refusal := false, ""
 			if tc.kind != "idle" {
 				m.Runtime.BeginProvisioning()
 				defer m.Runtime.FinishProvisioning()
 			}
 			m.Log = func(msg string) {
+				if code, ok := strings.CutPrefix(msg, "[native-sync] source-authority-"); ok {
+					refusal = strings.TrimSuffix(code, " failed")
+				}
 				if msg != "[native-sync] waiting for source provisioning" {
 					return
 				}
@@ -107,9 +113,7 @@ func TestBuilderKeysAfterResume(t *testing.T) {
 				case "reassigned":
 					epoch.Store(2)
 				case "timeout":
-					// Request cancellation must interrupt the bounded poll.
-					time.AfterFunc(10*time.Millisecond, cancel)
-					return
+					return // The request's deadline ends the wait.
 				case "cancel":
 					cancel()
 					return
@@ -122,8 +126,8 @@ func TestBuilderKeysAfterResume(t *testing.T) {
 			req.Header.Set(SignatureHeader, sig)
 			w := httptest.NewRecorder()
 			m.HandlePushRsyncState(w, req, m.GatewayID)
-			if w.Code != tc.want || !alive.Load() || waited != (tc.kind != "idle" && tc.mode == "keys") || tc.want == 200 && reads.Load() < 2 || tc.kind == "finishing" && reads.Load() != 3 {
-				t.Fatalf("status=%d reads=%d waited=%v", w.Code, reads.Load(), waited)
+			if w.Code != tc.want || !alive.Load() || waited != (tc.kind != "idle" && tc.mode == "keys") || tc.want == 200 && reads.Load() < 2 || tc.kind == "finishing" && reads.Load() != 3 || refusal != tc.refusal {
+				t.Fatalf("status=%d reads=%d waited=%v refusal=%q", w.Code, reads.Load(), waited, refusal)
 			}
 		})
 	}

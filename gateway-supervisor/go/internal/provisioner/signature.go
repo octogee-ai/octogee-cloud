@@ -46,6 +46,14 @@ func HeldNativeSourceReconcileJobID(migrationID, gatewayID string) string {
 	return GatewayScopedJobID("held-native-source-reconcile/"+migrationID, gatewayID)
 }
 
+func PrepareSleepJobID(epoch int64, gatewayID string) string {
+	return GatewayScopedJobID("sleep-prep-"+strconv.FormatInt(epoch, 10), gatewayID)
+}
+
+func PostWakeJobID(epoch int64, gatewayID string) string {
+	return GatewayScopedJobID("post-wake-"+strconv.FormatInt(epoch, 10), gatewayID)
+}
+
 func CanonicalHTTPPayload(req FleetHTTPRequest, timestampMs int64) string {
 	return strings.Join([]string{
 		"octogee-fleet-http-v1",

@@ -3,15 +3,20 @@ package controller
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
@@ -30,6 +35,18 @@ func (m *vmChartTransport) Request(_ context.Context, req kube.HTTPRequest) (*ku
 		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"data":{"token":"` + encoded + `","agent-store-dsn":"` + encoded + `","public-key":"` + encoded + `"}}`)}, nil
 	}
 	return nil, context.Canceled
+}
+
+type publishGateVM struct {
+	warmVM
+	publishErr error
+}
+
+func (v *publishGateVM) PublishGuestImage(ctx context.Context, expected compute.VmDescription, gateway, owner, image string) error {
+	if v.publishErr != nil {
+		return v.publishErr
+	}
+	return v.warmVM.PublishGuestImage(ctx, expected, gateway, owner, image)
 }
 
 func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
@@ -71,19 +88,28 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 	payload["openclawSourceSha"] = build
 	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 2, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
 	check(db.Gateways.PutVMRuntime(ctx, id, map[string]any{"gatewayId": id, "builderIdentity": map[string]any{"ownerUid": uid, "builderSlug": slug, "leaseId": "lease", "generation": 3}}))
-	vm := testVM{state: compute.VmDescription{ID: "123", Name: "name", Zone: "zone", InternalIP: "10.1.1.2", Status: "RUNNING", Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid}}}
+	staleImage := "legacy/octogee-gateway-builder@" + digest
+	desiredImage := "registry/octogee-gateway-builder@" + digest
+	vm := testVM{state: compute.VmDescription{ID: "123", Name: "name", Zone: "zone", InternalIP: "10.1.1.2", Status: "RUNNING", Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid, "gateway-image": staleImage}}}
+	guest := &publishGateVM{warmVM: warmVM{testVM: vm}}
 	check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": id, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": map[string]any{}, "lastError": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": 100}, "vm": map[string]any{"instanceName": "name", "zone": "zone", "instanceId": "123", "internalIp": "10.1.1.2", "status": "RUNNING", "startedAt": 10}, "vmInstance": map[string]any{"replicas": 1, "ownerUid": uid, "builderSlug": slug}}))
-	d := deploymentReconciler{store: db, k8s: kube.NewClient("fixture", &vmChartTransport{}), vm: &vm, chart: "../../../../charts/octogee-gateway", chartFP: strings.Repeat("1", 64), namespace: "fixture", now: func() time.Time { return time.UnixMilli(200) }, env: map[string]string{"GATEWAY_VALUES_FILE": values, "GATEWAY_VM_KUBERNETES_CA_PATH": ca, "GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2", "GATEWAY_COMPUTE_PROJECT_ID": "project", "GATEWAY_VM_SPEC_JSON": `{"desktop":"omarchy","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`}}
+	d := deploymentReconciler{store: db, k8s: kube.NewClient("fixture", &vmChartTransport{}), vm: guest, chart: "../../../../charts/octogee-gateway", chartFP: strings.Repeat("1", 64), namespace: "fixture", now: func() time.Time { return time.UnixMilli(200) }, env: map[string]string{"GATEWAY_VALUES_FILE": values, "GATEWAY_VM_KUBERNETES_CA_PATH": ca, "GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2", "GATEWAY_COMPUTE_PROJECT_ID": "project", "GATEWAY_VM_SPEC_JSON": `{"desktop":"omarchy","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`}}
 	root, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
-	check(d.convergeVMRelease(ctx, *root, &vm.state))
+	check(d.convergeVMRelease(ctx, *root, &guest.state))
 	bundle, revision, err := db.Gateways.GetVMRuntime(ctx, id)
 	check(err)
 	if bundle["imageTag"] != tag {
 		t.Fatal("bundle not published")
 	}
-	if err := d.convergeVMRelease(ctx, *root, &vm.state); err == nil {
+	if len(guest.events) != 0 || guest.state.Metadata["gateway-image"] != staleImage {
+		t.Fatalf("published guest image before verification: events=%v image=%q", guest.events, guest.state.Metadata["gateway-image"])
+	}
+	if err := d.convergeVMRelease(ctx, *root, &guest.state); err == nil {
 		t.Fatal("guest evidence missing")
+	}
+	if len(guest.events) != 0 || guest.state.Metadata["gateway-image"] != staleImage {
+		t.Fatalf("published guest image without vmImages: events=%v image=%q", guest.events, guest.state.Metadata["gateway-image"])
 	}
 	_, again, err := db.Gateways.GetVMRuntime(ctx, id)
 	check(err)
@@ -95,11 +121,39 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 	}
 	checks := []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": map[string]any{"instanceId": "123", "observedAt": 200, "containers": checks}, "openclawHealthyBuild": build}, nil))
-	if err := d.convergeVMRelease(ctx, *root, &vm.state); err == nil {
+	if err := d.convergeVMRelease(ctx, *root, &guest.state); err == nil {
 		t.Fatal("stale heartbeat accepted")
 	}
+	if len(guest.events) != 0 || guest.state.Metadata["gateway-image"] != staleImage {
+		t.Fatalf("published guest image with stale heartbeat: events=%v image=%q", guest.events, guest.state.Metadata["gateway-image"])
+	}
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": 200}}, nil))
-	check(d.convergeVMRelease(ctx, *root, &vm.state))
+	check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"state": "quiescing"}, nil))
+	if err := d.convergeVMRelease(ctx, *root, &guest.state); err == nil || len(guest.events) != 0 || guest.state.Metadata["gateway-image"] != staleImage {
+		t.Fatalf("published guest image without serving authority: err=%v events=%v image=%q", err, guest.events, guest.state.Metadata["gateway-image"])
+	}
+	check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"state": "serving"}, nil))
+	guest.publishErr = errors.New("metadata conflict")
+	if err := d.convergeVMRelease(ctx, *root, &guest.state); err == nil || !strings.Contains(err.Error(), "metadata conflict") {
+		t.Fatalf("expected publish error, got %v", err)
+	}
+	if afterErr, err := db.Gateways.GetRoot(ctx, id); err != nil || afterErr.LiveRelease == nil || *afterErr.LiveRelease != 1 {
+		t.Fatalf("advanced liveRelease despite publish failure: err=%v live=%v", err, afterErr)
+	}
+	guest.publishErr = nil
+	check(d.convergeVMRelease(ctx, *root, &guest.state))
+	if strings.Join(guest.events, ",") != "publish" || guest.state.Metadata["gateway-image"] != desiredImage {
+		t.Fatalf("serving rollout did not publish updated gateway-image: events=%v image=%q", guest.events, guest.state.Metadata["gateway-image"])
+	}
+	if beforeAdvance, err := db.Gateways.GetRoot(ctx, id); err != nil || beforeAdvance.LiveRelease == nil || *beforeAdvance.LiveRelease != 1 {
+		t.Fatalf("advanced liveRelease before observing published gateway-image: err=%v live=%v", err, beforeAdvance)
+	}
+	check(d.convergeVMRelease(ctx, *root, &guest.state))
+	if strings.Join(guest.events, ",") != "publish" {
+		t.Fatalf("re-published matching gateway-image: events=%v", guest.events)
+	}
+	vm = guest.testVM
+	d.vm = &vm
 	after, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
 	rt, err := db.FleetRegistry.Get(ctx, id)
@@ -345,7 +399,7 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 	})
 	t.Run("admission", func(t *testing.T) { testDetachedAdmission(t, &d, payload) })
 	t.Run("prewarm", func(t *testing.T) { testRetainedGuest(t, &d, payload, rt.VM, false) })
-	for _, slug := range []string{"echo", "retained", "spot", "detached", "rearmed", "replaced", "interruption", "expired", "expiredimage", "operator"} {
+	for _, slug := range []string{"echo", "retained", "spot", "spotimage", "spotpulse", "spotboth", "spotrecovery", "requested", "detached", "rearmed", "replaced", "interruption", "expired", "expiredimage", "operator"} {
 		t.Run(slug, func(t *testing.T) { verifyFirstBoot(t, &d, payload, checks, slug) })
 	}
 }
@@ -398,7 +452,7 @@ func (v *firstVMFixture) PlaceAcrossZones(_ context.Context, zones []string, opt
 	at := time.UnixMilli(10).UTC().Format(time.RFC3339Nano)
 	v.state = compute.VmDescription{ID: map[bool]string{true: "457", false: "456"}[v.retained], Name: opts.Name, Zone: zones[0], InternalIP: "10.1.1.3", Status: "RUNNING", LastStartTimestamp: at, CreationTimestamp: at, Metadata: opts.Metadata, Labels: opts.Labels, MachineType: opts.MachineType, ProvisioningModel: opts.ProvisioningModel, ServiceAccounts: []compute.ServiceAccount{{Email: opts.ServiceAccount, Scopes: []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}}}}
 	if opts.ProvisioningModel == compute.ProvisioningSpot {
-		v.state.ID = "458"
+		v.state.ID = map[string]string{"gw-spot": "458", "gw-spotimage": "459", "gw-spotpulse": "460", "gw-spotboth": "461", "gw-spotrecovery": "462", "gw-requested": "463"}[opts.Metadata["gateway-id"]]
 	}
 	return &v.state, nil
 }
@@ -419,19 +473,21 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	operator := slug == "operator"
 	detached := operator || slug == "detached" || slug == "rearmed" || slug == "replaced" || slug == "interruption" || slug == "expired" || slug == "expiredimage"
 	generation := 1
-	if detached && !operator {
+	if detached && !operator || slug == "requested" {
 		generation = 3
 	}
-	lease := map[string]any{"leaseId": "lease", "generation": generation, "sourceGatewayId": from, "sourceAssignmentEpoch": 0, "targetGatewayId": id, "status": "provisioning"}
-	spot := slug == "spot"
+	lease := map[string]any{"leaseId": "lease", "generation": generation, "sourceGatewayId": from, "sourceAssignmentEpoch": 0, "targetGatewayId": id, "status": "provisioning", "provisionedAt": 1}
+	spot, requested := strings.HasPrefix(slug, "spot"), slug == "requested"
 	model, leaseID := "STANDARD", "lease"
+	if requested {
+		model = "SPOT"
+	}
 	if spot || operator {
 		leaseID = "operator-" + slug
 		if spot {
 			model = "SPOT"
-		} else {
-			check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "previous", "generation": 1, "status": "parked"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 		}
+		check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "previous", "generation": 1, "status": "parked"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 		check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil))
 	} else {
 		check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true}))
@@ -456,6 +512,10 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 		}
 		check(db.Users.Patch(ctx, uid, map[string]any{"home": home}, nil))
 	}
+	if spot || requested {
+		machine.home["name"] = computerName("test", uid) + "-home"
+		machine.home["source"] = "projects/project/zones/zone/disks/" + textField(machine.home, "name")
+	}
 	d.vm = machine
 	d.releaseEnvironment = "test"
 	d.beforeWrite = d.checkWrite
@@ -467,10 +527,6 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 		defer func() {
 			check(db.Journal.PatchOperation(ctx, move, map[string]any{"status": "failed", "completedAt": 201, "error": "end of test"}, nil))
 		}()
-		if spot {
-			machine.home["name"] = computerName("test", uid) + "-home"
-			machine.home["source"] = "projects/project/zones/zone/disks/" + textField(machine.home, "name")
-		}
 		check(db.Journal.CreateOperation(ctx, map[string]any{"id": move, "kind": "migrate-user", "status": "pending", "createdBy": "fixture", "createdAt": 1, "steps": []any{}, "gatewayId": id, "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": id, "source": "operator-isolated-gateway"}}))
 	} else {
 		lease["sourceAssignmentEpoch"] = 1
@@ -508,7 +564,7 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	}
 	first := nestedMap(staged.VMInstance, "firstOperatorHome")
 	if spot {
-		if first["operationId"] != "spot-move" || first["leaseId"] != leaseID || first["sourceGatewayId"] != from ||
+		if first["operationId"] != slug+"-move" || first["leaseId"] != leaseID || first["sourceGatewayId"] != from ||
 			first["sourceEpoch"] != float64(1) || first["instanceId"] != machine.state.ID ||
 			first["homeDiskId"] != "11" || first["homeDiskSource"] != machine.home["source"] || first["bootDiskId"] != "102" || first["bootImageId"] != "101" {
 			t.Fatal("first operator VM did not bind the new home to the original move")
@@ -523,16 +579,26 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 		t.Fatal("recreated a retained computer")
 	}
 	writes := 1
-	if spot {
-		testInterruptedFirstBoot(t, d, *root, machine)
+	if spot || requested {
+		if slug == "spot" || requested {
+			testInterruptedFirstBoot(t, d, *root, machine, requested)
+		} else {
+			original := d.now
+			defer func() { d.now = original }()
+			writes++ // Repeat preemption before admission.
+			testPartialSpot(t, d, *root, machine, checks, payload["openclawSourceSha"])
+		}
 		writes++
+		root, err = db.Gateways.GetRoot(ctx, id)
+		check(err)
 		staged, err = db.FleetRegistry.Get(ctx, id)
 		check(err)
 	}
 	if !machine.retained {
-		for _, generation := range []int{2, 1} {
-			check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": map[string]any{"instanceId": machine.state.ID, "observedAt": 200, "containers": checks}, "heartbeat": map[string]any{"status": "booting", "lastHeartbeatAt": 200, "startedAt": 200, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": generation}}}, nil))
-			if generation == 2 && d.observeVM(ctx, *root, staged) == nil {
+		at := d.now().UnixMilli()
+		for _, claimed := range []int{generation + 1, generation} {
+			check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": map[string]any{"instanceId": machine.state.ID, "observedAt": at, "containers": checks}, "heartbeat": map[string]any{"status": "booting", "lastHeartbeatAt": at, "startedAt": at, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": claimed}}}, nil))
+			if claimed != generation && d.observeVM(ctx, *root, staged) == nil {
 				t.Fatal("held guest admitted under a different allocation")
 			}
 		}
@@ -555,6 +621,7 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 type spotVerification struct {
 	*firstVMFixture
 	afterDisks func()
+	startTime  string
 }
 
 func (s *spotVerification) VerifiedGuestDisks(ctx context.Context, vm compute.VmDescription, uid, id string) (compute.GuestDisks, error) {
@@ -564,7 +631,7 @@ func (s *spotVerification) VerifiedGuestDisks(ctx context.Context, vm compute.Vm
 	}
 	return disks, err
 }
-func testInterruptedFirstBoot(t *testing.T, d *deploymentReconciler, root platformstate.GatewayRoot, m *firstVMFixture) {
+func testInterruptedFirstBoot(t *testing.T, d *deploymentReconciler, root platformstate.GatewayRoot, m *firstVMFixture, requested bool) {
 	t.Helper()
 	ctx, db, id := t.Context(), d.store, root.GatewayID
 	check := func(e error) {
@@ -573,7 +640,7 @@ func testInterruptedFirstBoot(t *testing.T, d *deploymentReconciler, root platfo
 			t.Fatal(e)
 		}
 	}
-	vm := &spotVerification{firstVMFixture: m}
+	vm := &spotVerification{firstVMFixture: m, startTime: time.UnixMilli(100).UTC().Format(time.RFC3339Nano)}
 	d.vm = vm
 	defer func() { d.vm = m }()
 	observe := func() error { rt, e := db.FleetRegistry.Get(ctx, id); check(e); return d.observeVM(ctx, root, rt) }
@@ -583,11 +650,25 @@ func testInterruptedFirstBoot(t *testing.T, d *deploymentReconciler, root platfo
 			t.Fatalf("started unproven guest: %s", reason)
 		}
 	}
+	desire := func(status string) {
+		t.Helper()
+		check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": status}, nil))
+		current, e := db.Gateways.GetRoot(ctx, id)
+		check(e)
+		root = *current
+	}
+	if requested {
+		desire("paused")
+		reject("paused computer still running")
+		desire("running")
+	}
 	m.state.Status = "TERMINATED"
+	check(observe())
 	rt, e := db.FleetRegistry.Get(ctx, id)
 	check(e)
-	rt.VM["status"] = "TERMINATED"
-	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": rt.VM}, nil))
+	if rt.VM["status"] != "TERMINATED" || m.writes != 1 {
+		t.Fatal("did not record the interruption before restarting")
+	}
 	uid, slug := *root.OwnerUID, *root.BuilderSlug
 	source := "shared-" + slug
 	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"state": "quiescing"}, nil))
@@ -609,18 +690,81 @@ func testInterruptedFirstBoot(t *testing.T, d *deploymentReconciler, root platfo
 	m.state.Labels["purpose"] = "other"
 	reject("incorrect owner labels")
 	m.state.Labels["purpose"] = "octogee-computer"
+	instance := m.state.ID
 	vm.afterDisks = func() { m.state.ID = "999" }
 	reject("replacement during observation")
-	m.state.ID = "458"
-	vm.afterDisks = func() {
-		check(db.Journal.PatchOperation(ctx, "spot-move", map[string]any{"cancellationRequestedAt": int64(100)}, nil))
-	}
-	reject("cancel during proof")
-	vm.afterDisks = nil
-	check(db.Journal.PatchOperation(ctx, "spot-move", map[string]any{"cancellationRequestedAt": platformstate.Clear}, nil))
+	m.state.ID, vm.afterDisks = instance, nil
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": 100}}, nil))
 	reject("previous heartbeat")
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": initialRegistry(id, 1)["heartbeat"]}, nil))
+	owner, e := db.Users.Get(ctx, uid)
+	check(e)
+	original := owner.ActivationLease
+	request := func(fields map[string]any) {
+		t.Helper()
+		lease := maps.Clone(original)
+		maps.Copy(lease, fields)
+		check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{}))
+	}
+	refused := func(reason string) {
+		t.Helper()
+		if e := observe(); e == nil || !strings.Contains(e.Error(), reason) || strings.Contains(e.Error(), uid) || m.writes != 1 {
+			t.Fatalf("refusal must name %q without the owner: %v", reason, e)
+		}
+	}
+	if requested {
+		for _, fields := range []map[string]any{
+			{"status": "requested"},
+			{"status": "activating"},
+			{"status": "active"},
+			{"status": "failed"},
+			{"leaseId": "newer"},
+			{"generation": 2},
+			{"generation": 4},
+			{"targetGatewayId": "gw-other"},
+			{"sourceAssignmentEpoch": 2},
+		} {
+			request(fields)
+			refused("activation changed")
+		}
+		desire("paused")
+		refused("not eligible for restart")
+		desire("running")
+		request(map[string]any{"provisionedAt": 0})
+		refused("computer request is too old")
+		request(nil)
+		now := d.now
+		d.now = func() time.Time { return time.UnixMilli(1).Add(31 * time.Minute) }
+		refused("computer request is too old")
+		d.now = now
+		vm.afterDisks = func() { request(map[string]any{"status": "failed"}) }
+		refused("activation changed")
+		vm.afterDisks = nil
+		request(nil)
+		check(db.Journal.CreateOperation(ctx, map[string]any{"id": slug + "-move", "kind": "migrate-user", "status": "pending", "createdBy": "fixture", "createdAt": 1, "steps": []any{}, "gatewayId": id, "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": source, "toGatewayId": id, "source": "operator-isolated-gateway"}}))
+		refused("conflicting operation")
+		check(db.Journal.PatchOperation(ctx, slug+"-move", map[string]any{"status": "failed", "completedAt": 201, "error": "end of test"}, nil))
+	} else {
+		vm.afterDisks = func() {
+			check(db.Journal.PatchOperation(ctx, "spot-move", map[string]any{"cancellationRequestedAt": int64(100)}, nil))
+		}
+		reject("cancel during proof")
+		vm.afterDisks = nil
+		check(db.Journal.PatchOperation(ctx, "spot-move", map[string]any{"cancellationRequestedAt": platformstate.Clear}, nil))
+		for _, fields := range []map[string]any{
+			{"status": "requested"},
+			{"status": "provisioning", "targetGatewayId": id},
+			{"status": "active", "targetGatewayId": "gw-other"},
+			{"pendingDemand": map[string]any{"cause": "manual", "observedAt": 100, "eventKey": "wake"}},
+		} {
+			request(fields)
+			refused("computer request is not settled")
+		}
+		request(nil)
+	}
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"computer": map[string]any{"gatewayId": "gw-other", "instanceId": "77"}}}, nil))
+	refused("another computer is on file")
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"computer": platformstate.Clear}}, nil))
 	check(observe())
 	if m.writes != 2 || m.state.Status != "RUNNING" {
 		t.Fatal("terminated first boot did not restart exactly once")
@@ -630,9 +774,360 @@ func testInterruptedFirstBoot(t *testing.T, d *deploymentReconciler, root platfo
 	}
 	live, e := db.Gateways.GetRoot(ctx, id)
 	check(e)
-	op, e := db.Journal.GetOperation(ctx, "spot-move")
-	check(e)
-	if live.LiveRelease != nil || op.Status != "pending" || len(op.Steps) > 0 {
+	if live.LiveRelease != nil {
+		t.Fatal("restart admitted the guest")
+	}
+	if !requested {
+		op, e := db.Journal.GetOperation(ctx, "spot-move")
+		check(e)
+		if op.Status != "pending" || len(op.Steps) > 0 {
+			t.Fatal("restart advanced authority")
+		}
+	}
+}
+
+func (v *spotVerification) Start(ctx context.Context, zone, name string) error {
+	if err := v.firstVMFixture.Start(ctx, zone, name); err != nil {
+		return err
+	}
+	v.state.LastStartTimestamp = v.startTime
+	return nil
+}
+
+func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.GatewayRoot, m *firstVMFixture, checks []any, build any) {
+	t.Helper()
+	ctx, db, id := t.Context(), d.store, root.GatewayID
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	vm := &spotVerification{firstVMFixture: m}
+	d.vm = vm
+	defer func() { d.vm = m }()
+	d.now = time.Now
+	read := func() *platformstate.FleetRegistryRecord {
+		rt, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		return rt
+	}
+	observe := func() error { return d.observeVM(ctx, root, read()) }
+	patch := func(fields map[string]any) { t.Helper(); check(db.FleetRegistry.Patch(ctx, id, fields, nil)) }
+	image := func(at int64) {
+		patch(map[string]any{"vmImages": map[string]any{"instanceId": m.state.ID, "containers": checks, "observedAt": at}})
+	}
+	deny := func(reason string) {
+		t.Helper()
+		if err := observe(); err == nil || m.writes != 1 {
+			t.Fatalf("restarted despite %s: %v", reason, err)
+		}
+	}
+	// With no assignment the stored mount list is empty even if the guest reports
+	// customers. Exercise the real parser, assignment intersection and DB writer.
+	reply := map[string]any{"status": "booting", "startedAt": time.Now().UnixMilli() - 1000, "customers": []string{}, "migratingIn": []string{},
+		"configuredBuilder": map[string]any{"state": "claimed", "generation": 1}, "openclawProcess": map[string]any{"state": "held"}}
+	deps := d.heartbeatDeps(nil)
+	deps.FetchFleetState = func(_ context.Context, gateway string) (*heartbeat.GatewayFleetState, error) {
+		if gateway != id {
+			return nil, nil
+		}
+		raw, err := json.Marshal(reply)
+		return heartbeat.ParseFleetStateResponse(raw), err
+	}
+	poller := heartbeat.NewPoller(deps)
+	poll := func() {
+		t.Helper()
+		check(poller.PollOnce(ctx))
+		if read().Heartbeat["status"] != "booting" {
+			t.Fatal("no held heartbeat recorded")
+		}
+	}
+	prior := time.Now().Add(-time.Minute)
+	recovery := map[string]any{"instanceId": m.state.ID, "bundleVersion": "original", "ready": true, "observedAt": prior.UnixMilli(), "currentPointId": "boot-" + strings.Repeat("a", 32), "retainedPoints": 1, "freeBytes": int64(4 << 30)}
+	if id == "gw-spotrecovery" {
+		patch(map[string]any{"vmBootRecovery": recovery})
+	}
+	if id != "gw-spotpulse" && id != "gw-spotrecovery" {
+		image(prior.UnixMilli())
+	}
+	if id != "gw-spotimage" && id != "gw-spotrecovery" {
+		poll()
+	}
+	m.state.Status = "TERMINATED"
+	check(observe()) // persist preemption
+	if id == "gw-spotpulse" {
+		// An older controller writes the filtered empty list even for an
+		// occupied target. Its deep merge leaves new-only properties in place.
+		d.now = func() time.Time { return time.Now().Add(250 * time.Millisecond) }
+		h := read().Heartbeat
+		h["lastHeartbeatAt"] = number(h["lastHeartbeatAt"]) + 1
+		h["coachObservedAt"] = h["lastHeartbeatAt"]
+		h["coachGeneration"] = ""
+		patch(map[string]any{"heartbeat": h})
+		deny("filtered heartbeat from an older poller")
+		poll()
+		h = read().Heartbeat
+		h["coachGeneration"] = ""
+		patch(map[string]any{"heartbeat": h})
+		deny("older writer in the same millisecond")
+		poll()
+	}
+	if id == "gw-spotboth" {
+		// Pause after reading the registry, on either side of observing
+		// the guest. Each controller owns its own poll snapshot.
+		pausePoll := func(beforeGuest bool) func() {
+			slow := d.heartbeatDeps(nil)
+			captured, resume := make(chan struct{}), make(chan struct{})
+			pause := func() { close(captured); <-resume }
+			slow.FetchFleetState = func(ctx context.Context, gateway string) (*heartbeat.GatewayFleetState, error) {
+				if gateway != id {
+					return nil, nil
+				}
+				if beforeGuest {
+					pause()
+				}
+				state, err := deps.FetchFleetState(ctx, gateway)
+				if !beforeGuest {
+					pause()
+				}
+				return state, err
+			}
+			done := make(chan error, 1)
+			go func() { done <- heartbeat.NewPoller(slow).PollOnce(ctx) }()
+			select {
+			case <-captured:
+			case err := <-done:
+				t.Fatalf("delayed poll missed VM: %v", err)
+			}
+			finish := sync.OnceFunc(func() { close(resume); check(<-done) })
+			t.Cleanup(finish)
+			return finish
+		}
+		occupied := []string{"unexpected"}
+		// Each conflicting report must revoke an overlapping proof, even
+		// when the two roster arrays themselves are both empty.
+		valid := maps.Clone(reply)
+		for _, conflict := range []struct {
+			reason, field string
+			value         any
+		}{
+			{"wrong generation", "configuredBuilder", map[string]any{"state": "claimed", "generation": 2}},
+			{"missing generation", "configuredBuilder", map[string]any{"state": "claimed"}},
+			{"wrong state", "configuredBuilder", map[string]any{"state": "pending", "generation": 1}},
+			{"stale supervisor", "startedAt", 1},
+			{"future supervisor", "startedAt", time.Now().Add(time.Hour).UnixMilli()},
+			{"invalid time", "startedAt", 100.5},
+			{"unexpected status", "status", "ready"},
+			{"mount marker", "coachMount", strings.Repeat("a", 64)},
+			{"malformed marker", "coachMount", "invalid"},
+			{"unexpected authentication", "coachConfirmedAt", 123},
+			{"occupant", "customers", occupied},
+			{"transfer", "migratingIn", occupied},
+			{"missing process", "openclawProcess", nil},
+			{"running process", "openclawProcess", map[string]any{"state": "serving"}},
+			{"pending migration", "openclawProcess", map[string]any{"state": "held", "migrationId": "mig-other"}},
+		} {
+			for _, delayConflict := range []bool{true, false} {
+				reply = maps.Clone(valid)
+				reply["version"] = "initial"
+				poll()
+				reply["version"] = "delayed"
+				if delayConflict {
+					reply[conflict.field] = conflict.value
+				}
+				finish := pausePoll(false)
+				reply = maps.Clone(valid)
+				reply["version"] = "newer"
+				if !delayConflict {
+					reply[conflict.field] = conflict.value
+				}
+				check(poller.PollOnce(ctx))
+				finish()
+				deny(conflict.reason)
+				if read().Heartbeat["version"] != "newer" {
+					t.Fatal("late observation replaced newer guest health")
+				}
+			}
+		}
+		// Even an unchanged negative must bypass deduplication.
+		reply = maps.Clone(valid)
+		reply["customers"] = occupied
+		poll()
+		finish := pausePoll(false)
+		reply["customers"] = []string{}
+		poll()
+		finish()
+		deny("delayed unchanged occupied roster")
+		// A reads the registry. B records occupancy. C observes empty.
+		// Then A sees a new occupant, while C has yet to commit.
+		finishA := pausePoll(true)
+		reply["version"], reply["customers"] = "committed", occupied
+		poll()
+		committed := read().Heartbeat
+		reply["version"], reply["customers"] = "empty", []string{}
+		finishC := pausePoll(false)
+		reply["version"], reply["customers"] = "occupied again", occupied
+		finishA()
+		finishC()
+		deny("an empty observation overtaken by another negative")
+		if latest := read().Heartbeat; latest["version"] != "committed" || latest["lastHeartbeatAt"] != committed["lastHeartbeatAt"] {
+			t.Fatal("late polls replaced current heartbeat data")
+		}
+		reply["customers"] = []string{}
+		delete(reply, "version")
+		poll()
+		originalProcess := reply["openclawProcess"]
+		delete(reply, "openclawProcess")
+		poll()
+		deny("missing process report")
+		reply["openclawProcess"] = originalProcess
+		poll()
+		vm.afterDisks = func() { reply["customers"] = []string{"unexpected"}; poll() }
+		deny("new occupant during disk verification")
+		vm.afterDisks = nil
+		reply["customers"] = []string{}
+		poll()
+		reply["migratingIn"] = nil
+		poll()
+		deny("malformed raw roster")
+		reply["migratingIn"] = []string{}
+		poll()
+		instance := read().VMInstance
+		receipt := nestedMap(instance, "firstOperatorHome")
+		for _, key := range []string{"bootDiskId", "sourceEpoch", "operationId"} {
+			original := receipt[key]
+			receipt[key] = "888"
+			patch(map[string]any{"vmInstance": instance})
+			deny(key)
+			receipt[key] = original
+		}
+		patch(map[string]any{"vmInstance": instance})
+		patch(map[string]any{"openclawHealthyBuild": build})
+		deny("guest already ran OpenClaw")
+		patch(map[string]any{"openclawHealthyBuild": platformstate.Clear})
+	}
+	started := time.Now().Add(time.Second)
+	// A successful provider start may be visible before its new timestamp.
+	old := m.state.LastStartTimestamp
+	if observe() == nil {
+		t.Fatal("accepted missing provider timestamp")
+	}
+	for _, timestamp := range []string{old, ""} {
+		m.state.LastStartTimestamp = timestamp
+		if observe() == nil || read().VM["status"] != "TERMINATED" {
+			t.Fatal("promoted a stale boot on retry")
+		}
+	}
+	if id == "gw-spotimage" {
+		// A new guest reports before Fleet records the boot boundary.
+		// Its first incomplete report must not discard the verified old image.
+		started = time.Now().Add(-time.Second)
+		reply["startedAt"] = started.UnixMilli()
+		configured := reply["configuredBuilder"]
+		delete(reply, "configuredBuilder")
+		poll()
+		reply["configuredBuilder"] = configured
+	}
+	m.state.LastStartTimestamp = started.UTC().Format(time.RFC3339Nano)
+	if m.writes != 2 || m.state.Status != "RUNNING" {
+		t.Fatal("did not start interrupted Spot guest exactly once")
+	}
+	now := started.Add(30 * time.Second)
+	d.now = func() time.Time { return now }
+	expectedWrites := 2
+	wait := func(reason string) {
+		t.Helper()
+		if e := observe(); e == nil || m.writes != expectedWrites {
+			t.Fatalf("admitted or restarted with %s", reason)
+		}
+	}
+	if id == "gw-spotpulse" || id == "gw-spotrecovery" {
+		// The provider started the VM, but Fleet never recorded RUNNING.
+		// A pause saves the newer boot timestamp while both states are off.
+		setDesired := func(status string) {
+			check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": status}, nil))
+			current, err := db.Gateways.GetRoot(ctx, id)
+			check(err)
+			root = *current
+		}
+		m.state.Status = "TERMINATED"
+		if id == "gw-spotpulse" {
+			setDesired("paused")
+		}
+		check(observe())
+		if m.writes != 2 || number(read().VM["startedAt"]) != started.UnixMilli() {
+			t.Fatal("missed the interrupted start or retried before recording it")
+		}
+		if id == "gw-spotpulse" {
+			setDesired("running")
+		}
+	} else {
+		wait("pre-restart observations")
+		if id == "gw-spotboth" {
+			image(now.UnixMilli()) // Only one sample refreshed.
+		}
+		m.state.Status = "TERMINATED"
+		check(observe())
+	}
+	if id == "gw-spotboth" {
+		old := read().Heartbeat
+		modified := maps.Clone(old)
+		modified["version"] = "changed"
+		patch(map[string]any{"heartbeat": modified})
+		wait("a different stale heartbeat")
+		patch(map[string]any{"heartbeat": old})
+	}
+	if id == "gw-spotimage" {
+		wait("incomplete heartbeat after restart")
+		poll() // Complete the held report, while the earlier image is still stored.
+		oldImage := read().VMImages
+		image(prior.UnixMilli() + 1)
+		wait("a different stale image sample")
+		patch(map[string]any{"vmImages": oldImage})
+	}
+	if id == "gw-spotrecovery" {
+		recovery["ready"] = false
+		patch(map[string]any{"vmBootRecovery": recovery})
+		wait("invalid recovery sample")
+		recovery["ready"] = true
+		recovery["bundleVersion"] = "different"
+		patch(map[string]any{"vmBootRecovery": recovery})
+		wait("changed stale recovery sample")
+		recovery["bundleVersion"] = "original"
+		patch(map[string]any{"vmBootRecovery": recovery})
+	}
+	vm.startTime = now.Add(time.Second).UTC().Format(time.RFC3339Nano)
+	check(observe())
+	if m.writes != 3 || m.state.Status != "RUNNING" {
+		t.Fatal("a second preemption stranded the guest")
+	}
+	now = now.Add(2 * time.Second)
+	if id == "gw-spotrecovery" {
+		recovery["observedAt"] = now.UnixMilli()
+		patch(map[string]any{"vmBootRecovery": recovery})
+	}
+	expectedWrites = 3
+	wait("reports preceding second restart")
+	if id == "gw-spotimage" {
+		patch(map[string]any{"heartbeat": map[string]any{"status": "ready", "startedAt": now.UnixMilli(), "lastHeartbeatAt": now.UnixMilli()}, "openclawHealthyBuild": build})
+		wait("old images and a fresh heartbeat")
+		patch(map[string]any{"openclawHealthyBuild": platformstate.Clear})
+	}
+	if id == "gw-spotboth" {
+		image(now.UnixMilli())
+		wait("old held heartbeat")
+		patch(map[string]any{"heartbeat": map[string]any{"status": "ready", "startedAt": now.UnixMilli() - 3100, "lastHeartbeatAt": now.UnixMilli() - 3000}, "openclawHealthyBuild": build})
+		wait("old ready heartbeat")
+		patch(map[string]any{"heartbeat": map[string]any{"status": "ready", "startedAt": now.UnixMilli() - 3100, "lastHeartbeatAt": now.UnixMilli()}})
+		wait("delayed ready heartbeat from the previous supervisor")
+		patch(map[string]any{"openclawHealthyBuild": platformstate.Clear})
+	}
+	op, err := db.Journal.GetOperation(ctx, *root.BuilderSlug+"-move")
+	check(err)
+	live, err := db.Gateways.GetRoot(ctx, id)
+	check(err)
+	if live.LiveRelease != nil || op.Status != "pending" || len(op.Steps) > 0 || read().Release != 0 {
 		t.Fatal("restart advanced authority")
 	}
 }

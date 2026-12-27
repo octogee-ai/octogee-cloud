@@ -136,7 +136,11 @@ func summaryHandoffs(entry map[string]any, id string, assignments []platformstat
 
 // Retain the extra Go CLI fields while projecting the same Fleet panel view as
 // core/src/admin-fleet-router.ts. A durable root already names the bare gateway.
-func enrichGatewaySummary(entry map[string]any, root platformstate.GatewayRoot, rt platformstate.FleetRegistryRecord, users []platformstate.PlatformUserRecord, assignments []platformstate.GatewayAssignment, now int64) {
+func enrichGatewaySummary(entry map[string]any, root platformstate.GatewayRoot, rt platformstate.FleetRegistryRecord, users []platformstate.PlatformUserRecord, assignments []platformstate.GatewayAssignment, now int64, sleep ...*platformstate.GatewaySleepState) {
+	var ss *platformstate.GatewaySleepState
+	if len(sleep) > 0 {
+		ss = sleep[0]
+	}
 	class, profile := "shared", "standard"
 	if root.GatewayClass == "isolated" {
 		class = "isolated"
@@ -164,13 +168,13 @@ func enrichGatewaySummary(entry map[string]any, root platformstate.GatewayRoot, 
 	if a := root.Allocation; a != nil && a.Kind == "disposable-builder" && root.OwnerUID != nil && a.ClaimedByUID == *root.OwnerUID && a.Generation >= -(1<<53-1) && a.Generation <= 1<<53-1 {
 		entry["disposableRuntime"] = map[string]any{"ownerUid": a.ClaimedByUID, "generation": a.Generation, "leaseId": a.LeaseID}
 	}
-	status, tag, _, mounted := gatewayTelemetry(root, rt, now)
+	status, tag, _, mounted := gatewayTelemetry(root, rt, now, ss)
 	if list, ok := rt.Heartbeat["mountedCustomers"].([]string); ok {
 		for _, slug := range list {
 			mounted = append(mounted, slug)
 		}
 	}
-	if root.DesiredStatus == "running" || root.DesiredStatus == "draining" {
+	if status != "sleeping" && (root.DesiredStatus == "running" || root.DesiredStatus == "draining") {
 		replicas, ok := parseJSONNumberInt64(rt.Helm["replicas"])
 		if !ok {
 			replicas, ok = parseJSONNumberInt64(rt.VMInstance["replicas"])
@@ -183,6 +187,9 @@ func enrichGatewaySummary(entry map[string]any, root platformstate.GatewayRoot, 
 		}
 	}
 	entry["status"], entry["statusReason"] = status, summaryStatusReason(status, rt.Heartbeat["openclawProcess"])
+	if ss != nil {
+		entry["sleep"] = sleepSummaryView(ss)
+	}
 	entry["imageTag"], entry["version"] = tag, tag
 	entry["openclawVersion"] = summaryOpenClawVersion(asString(rt.Heartbeat["openclawVersion"]), asString(rt.Helm["imageTag"]))
 	entry["lastHeartbeatAt"], entry["heartbeatAgeMs"] = summaryTime(rt.Heartbeat["lastHeartbeatAt"], now)
@@ -235,6 +242,9 @@ func rollupFleetStats(gateways []map[string]any) map[string]any {
 		switch status := asString(g["status"]); status {
 		case "ready", "paused", "unreachable":
 			counts[status] = counts[status].(int) + 1
+		case "sleeping":
+			n, _ := counts["sleeping"].(int)
+			counts["sleeping"] = n + 1
 		}
 		switch s := g["mountedUsers"].(type) {
 		case []any:

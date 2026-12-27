@@ -32,7 +32,7 @@ jobs:
         run: node --test deploy/connectors/*.test.mjs docs/examples/software-factory/*.test.mjs
       - name: Check test hygiene ratchet (no new test-only prod exports or test source-scraping)
         run: |
-          node --test scripts/ci/check-test-hygiene.test.mjs scripts/ci/clawsweeper-vertex-review.test.mjs scripts/ci/weekly-image-refresh.test.mjs
+          node --test scripts/ci/check-test-hygiene.test.mjs scripts/ci/clawsweeper-vertex-review.test.mjs scripts/ci/osv-scan-coverage.test.mjs scripts/ci/weekly-image-refresh.test.mjs
           node scripts/ci/check-test-hygiene.mjs
       - name: Select package checks
         id: packages

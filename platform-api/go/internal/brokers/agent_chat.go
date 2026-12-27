@@ -16,6 +16,10 @@ import (
 type toolChat struct {
 	d                              OpenClawRuntimeDeps
 	owner                          *platformstate.PlatformUserRecord
+	requester                      *platformstate.PlatformUserRecord
+	requesterMMID                  string
+	nonOwner                       bool
+	projectSlug                    string
 	slug, site, token, unread, bot string
 	channels                       map[string]record
 }
@@ -38,18 +42,44 @@ func (c *toolChat) channel(ctx context.Context, id string) record {
 	}
 	c.channels[id] = nil
 	lane, err := c.d.lane(ctx, id)
-	if err != nil || lane.pid == "" && lane.channel.ChannelID == "admin" {
+	if err != nil || lane.slug != c.slug || lane.pid == "" && lane.channel.ChannelID == "admin" {
+		return nil
+	}
+	// Project-scoped agents may only read channels in their own project, never {slug}-coach DM or workspace channels.
+	if c.projectSlug != "" && lane.pid != c.projectSlug {
+		return nil
+	}
+	// Non-owner turns and project-scoped turns must never access the owner's private {slug}-coach DM channel.
+	if (c.nonOwner || c.projectSlug != "") && (lane.channel.ChannelID == "coach-dm" || val(lane.channel.Kind) == "coach-dm") {
 		return nil
 	}
 	role, err := c.d.role(ctx, lane, c.owner.UID, val(c.owner.MattermostUserID))
 	if err != nil || role == "" {
 		return nil
 	}
+	if c.nonOwner {
+		if c.requester == nil {
+			return nil
+		}
+		reqRole, rerr := c.d.role(ctx, lane, c.requester.UID, c.requesterMMID)
+		if rerr != nil || reqRole == "" {
+			return nil
+		}
+	}
 	var ch record
 	if c.d.mmRead(ctx, c.token, "channels/"+id, &ch) != nil || ch["id"] != id || positiveTime(ch["delete_at"]) > 0 {
 		return nil
 	}
 	name := stringValue(ch["name"])
+	chType := stringValue(ch["type"])
+	if (c.nonOwner || c.projectSlug != "") && (name == c.slug+"-coach" || chType == "D" || chType == "G") {
+		return nil
+	}
+	if c.nonOwner {
+		if c.d.mmMember(ctx, c.token, id, c.requesterMMID) != nil {
+			return nil
+		}
+	}
 	display := stringValue(ch["display_name"])
 	if display == "" {
 		display = name

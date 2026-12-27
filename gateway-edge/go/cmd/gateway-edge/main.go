@@ -130,9 +130,22 @@ func Run(ctx context.Context, opts Options) error {
 	case err := <-errCh:
 		return err
 	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		drainTimeout := 15 * time.Second
+		if raw := strings.TrimSpace(getenv("SHUTDOWN_DRAIN_TIMEOUT_SECONDS")); raw != "" {
+			if secs, parseErr := strconv.Atoi(raw); parseErr == nil && secs > 0 && secs <= 60 {
+				drainTimeout = time.Duration(secs) * time.Second
+			}
+		}
+		srv.BeginDrain()
+		shutCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
 		defer cancel()
+		wsDone := make(chan struct{})
+		go func() {
+			srv.Drain(shutCtx)
+			close(wsDone)
+		}()
 		_ = httpSrv.Shutdown(shutCtx)
+		<-wsDone
 		<-errCh
 		return nil
 	}

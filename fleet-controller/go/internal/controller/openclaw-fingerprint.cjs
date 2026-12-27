@@ -5,6 +5,7 @@ const path = require("node:path");
 
 const nativePackage = "/usr/local/lib/node_modules/openclaw";
 const aotRoot = "/opt/openclaw-aot";
+const aotRuntimeDist = "/opt/openclaw-aot/runtime/dist/";
 const nodeExecutable = "/usr/local/bin/node";
 const aotExecutable = "/opt/openclaw-aot/openclaw";
 const imageRoots = [
@@ -24,20 +25,34 @@ const imageFiles = [
   "/etc/ld.so.preload",
 ];
 const args = ["/usr/local/bin/openclaw", "gateway", "run", "--bind", "lan", "--port", "18789"];
-const allowedImageFile = file => imageRoots.some(root => file === root || file.startsWith(root + "/")) ||
-  imageFiles.some(root => file === root || file.startsWith(root + "/")) ||
+const aotLaunchNames = new Set(["openclaw", args[0], aotExecutable]);
+const isAotWorker = (cmd, executable) =>
+  executable === aotExecutable &&
+  cmd[0] === aotExecutable &&
+  cmd[1] === "--no-install" &&
+  typeof cmd[2] === "string" &&
+  path.posix.isAbsolute(cmd[2]) &&
+  path.posix.normalize(cmd[2]) === cmd[2] &&
+  cmd[2].startsWith(aotRuntimeDist);
+const coveredByRoots = file => [...imageRoots, ...imageFiles].some(root => file === root || file.startsWith(root + "/"));
+const allowedImageFile = file => coveredByRoots(file) ||
   /^\/(?:usr\/lib(?:64)?|lib(?:64)?)\//.test(file);
 
 function openClawProcess() {
   const candidates = [];
+  const workers = [];
   for (const pid of fs.readdirSync("/proc").filter(name => /^[1-9]\d*$/.test(name))) {
     const proc = "/proc/" + pid;
     try {
       const cmd = fs.readFileSync(proc + "/cmdline", "utf8").split("\0").filter(Boolean);
-      if (!cmd.includes(args[0]) && !cmd.includes(aotExecutable)) continue;
+      if (!cmd.includes(args[0]) && !cmd.includes(aotExecutable) && !(cmd[0] === "openclaw" && cmd[1] === "gateway")) continue;
       const executable = fs.readlinkSync(proc + "/exe");
+      if (isAotWorker(cmd, executable)) {
+        workers.push(proc);
+        continue;
+      }
       const isNode = executable === nodeExecutable && JSON.stringify(cmd.slice(1)) === JSON.stringify(args);
-      const isAot = executable === aotExecutable && (cmd[0] === args[0] || cmd[0] === aotExecutable) && JSON.stringify(cmd.slice(1)) === JSON.stringify(args.slice(1));
+      const isAot = executable === aotExecutable && aotLaunchNames.has(cmd[0]) && JSON.stringify(cmd.slice(1)) === JSON.stringify(args.slice(1));
       assert.ok(isNode || isAot);
       candidates.push({ proc, executable });
     } catch (error) {
@@ -45,12 +60,31 @@ function openClawProcess() {
     }
   }
   assert.equal(candidates.length, 1);
-  return candidates[0];
+  if (candidates[0].executable !== aotExecutable) assert.equal(workers.length, 0);
+  return { ...candidates[0], workers };
 }
 
-function executableMappings(proc, expectedExe) {
+function inspectProcesses() {
+  const { proc, executable, workers } = openClawProcess();
+  const mappings = mappedExecutables(fs.readFileSync(proc + "/maps", "utf8"), executable);
+  assert.ok(mappings.has(executable));
+  for (const worker of workers) checkWorker(worker);
+  return { proc, executable, mappings: [...mappings].sort() };
+}
+
+function checkWorker(proc) {
+  let maps;
+  try { maps = fs.readFileSync(proc + "/maps", "utf8"); }
+  catch (error) {
+    if (!["ENOENT", "ESRCH"].includes(error.code)) throw error;
+    return;
+  }
+  mappedExecutables(maps, aotExecutable);
+}
+
+function mappedExecutables(maps, expectedExe) {
   const files = new Set();
-  for (const row of fs.readFileSync(proc + "/maps", "utf8").split("\n")) {
+  for (const row of maps.split("\n")) {
     if (!row) continue;
     const permMatch = /^\S+\s+(\S+)/.exec(row);
     assert.ok(permMatch);
@@ -64,13 +98,14 @@ function executableMappings(proc, expectedExe) {
     assert.ok(allowedImageFile(file) && !file.endsWith(" (deleted)"));
     files.add(file);
   }
-  assert.ok(files.has(expectedExe));
-  return [...files].sort();
+  return files;
 }
 
-function fingerprint(proc, executable, mappings) {
+function fingerprint(processes) {
+  const { executable, mappings } = processes;
   const digest = createHash("sha256");
   const chunk = Buffer.allocUnsafe(256 * 1024);
+  const visited = new Set();
   let files = 0;
   let bytes = 0;
   const append = value => digest.update(JSON.stringify(value) + "\0");
@@ -109,8 +144,8 @@ function fingerprint(proc, executable, mappings) {
       return;
     }
     assert.ok(allowedImageFile(real));
-    if ([...imageRoots, ...imageFiles].some(root => real === root || real.startsWith(root + "/")) ||
-        mappings.includes(real)) return;
+    if (coveredByRoots(real) || visited.has(real)) return;
+    visited.add(real);
     const stat = fs.lstatSync(real);
     assert.ok(stat.isFile());
     append([real, stat.mode, stat.uid, stat.gid]);
@@ -118,6 +153,8 @@ function fingerprint(proc, executable, mappings) {
   }
 
   function visit(name, optional = false) {
+    if (visited.has(name)) return;
+    visited.add(name);
     let stat;
     try { stat = fs.lstatSync(name); }
     catch (error) {
@@ -147,18 +184,18 @@ function fingerprint(proc, executable, mappings) {
     const required = input === activeRoot || input === args[0];
     visit(input, !required);
   }
-  for (const mapped of mappings) visit(mapped);
-  assert.deepEqual(openClawProcess(), { proc, executable });
-  assert.deepEqual(executableMappings(proc, executable), mappings);
+  append(mappings);
+  for (const mapped of mappings) {
+    if (!coveredByRoots(mapped)) visit(mapped);
+  }
+  assert.deepEqual(inspectProcesses(), processes);
   return digest.digest("hex");
 }
 
 try {
   assert.equal(process.env.POD_UID, process.argv[1]);
   assert.equal(process.env.GATEWAY_CLASS, "shared");
-  const { proc, executable } = openClawProcess();
-  const mappings = executableMappings(proc, executable);
-  process.stdout.write(fingerprint(proc, executable, mappings));
+  process.stdout.write(fingerprint(inspectProcesses()));
 } catch {
   process.exitCode = 2;
 }

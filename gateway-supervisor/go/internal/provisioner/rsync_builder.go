@@ -311,7 +311,7 @@ func (*provisioningBuilder) Error() string { return "isolated source still provi
 // is still verifying channels. Wait once, before collecting any export
 // paths. Subsequent checks must still fail immediately if work restarts.
 func (m *MigrationHTTPState) initialExportClaim(ctx context.Context, scope transferScope) (transferClaim, error) {
-	first, err := m.transferClaim(ctx, scope, true)
+	first, err := m.awaitClaim(ctx, scope, true)
 	busy, ok := err.(*provisioningBuilder)
 	if !ok {
 		return first, err
@@ -322,11 +322,11 @@ func (m *MigrationHTTPState) initialExportClaim(ctx context.Context, scope trans
 		m.Log("[native-sync] waiting for source provisioning")
 	}
 	for m.Runtime.ActiveProvisioning() != 0 {
-		if err := sleepCtx(wait, 50*time.Millisecond); err != nil {
-			return transferClaim{}, err
+		if sleepCtx(wait, 50*time.Millisecond) != nil {
+			return transferClaim{}, busy
 		}
 	}
-	current, err := m.transferClaim(wait, scope, true)
+	current, err := m.awaitClaim(wait, scope, true)
 	if err != nil {
 		return transferClaim{}, err
 	}

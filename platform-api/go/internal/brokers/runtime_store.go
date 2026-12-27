@@ -57,3 +57,19 @@ func (a *RuntimeStore) GetWorkspaceChannel(ctx context.Context, scope platformst
 func (a *RuntimeStore) ListWorkspaceChannels(ctx context.Context, scope platformstate.WorkspaceChannelScope) ([]platformstate.WorkspaceChannel, error) {
 	return a.DB.Workspaces.ListChannels(ctx, scope)
 }
+
+func (a *RuntimeStore) FindChannelByMattermostID(ctx context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error) {
+	return a.DB.Workspaces.FindChannelByMattermostID(ctx, mmChannelID)
+}
+
+func (a *RuntimeStore) ListWorkspaceMembers(ctx context.Context, slug string) ([]platformstate.WorkspaceMember, error) {
+	return a.DB.Workspaces.ListMembers(ctx, slug)
+}
+
+func (a *RuntimeStore) ListProjectMembers(ctx context.Context, workspaceSlug, projectSlug, uid string) ([]platformstate.WorkspaceProjectMember, error) {
+	return a.DB.Workspaces.ListProjectMembers(ctx, workspaceSlug, projectSlug, uid)
+}
+
+func (a *RuntimeStore) GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error) {
+	return a.DB.Gateways.GetAssignment(ctx, gatewayID, uid)
+}

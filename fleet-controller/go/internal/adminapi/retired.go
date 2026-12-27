@@ -233,6 +233,11 @@ func (q leaseCommand) finishRetirement(ctx context.Context, tx *platformstate.St
 	if e := tx.Gateways.DeleteRootChildren(ctx, q.target); e != nil {
 		return nil, e
 	}
+	if tx.SleepState != nil {
+		if e := tx.SleepState.DeleteRow(ctx, q.target); e != nil {
+			return nil, e
+		}
+	}
 	e = tx.Gateways.DeleteRoot(ctx, q.target, &platformstate.GatewayRootFence{Revision: root.Revision, HasRetirementVersion: true, RetirementVersion: root.RetirementVersion, DesiredStatuses: []string{"retired"}, HasAllocGeneration: true, AllocationGeneration: &q.generation})
 	return out, e
 }

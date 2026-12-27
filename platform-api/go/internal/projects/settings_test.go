@@ -2,6 +2,7 @@ package projects
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
@@ -64,6 +66,43 @@ func TestProjectSettingsValidation(t *testing.T) {
 	for _, route := range []struct{ method, path, body string }{{"PATCH", "settings", `{"checkoutEnabled":true}`}, {"POST", "agent", ""}, {"PUT", "agent/voice", `{"voice":"Sol"}`}, {"POST", "retry-provisioning", ""}} {
 		settingsRequest(t, h, "a", route.method, route.path, route.body, 409, "archived")
 	}
+}
+
+func TestProductProjectRetryChecks(t *testing.T) {
+	archived, deleting := "archived", true
+	f := newFakeProjectsStore()
+	f.projects["alice:app"] = &platformstate.WorkspaceProject{WorkspaceSlug: "alice", ProjectSlug: "app", OwnerUID: "u1"}
+	f.projects["alice:old"] = &platformstate.WorkspaceProject{WorkspaceSlug: "alice", ProjectSlug: "old", OwnerUID: "u1", CommercialLifecycleStatus: &archived}
+	f.projects["alice:gone"] = &platformstate.WorkspaceProject{WorkspaceSlug: "alice", ProjectSlug: "gone", OwnerUID: "u1", PendingDeletion: &deleting}
+	inactive := false
+	f.projects["alice:closed"] = &platformstate.WorkspaceProject{WorkspaceSlug: "alice", ProjectSlug: "closed", OwnerUID: "u1", OwnerActive: &inactive}
+	h := NewProductProjectRetryHandler(ProjectsDeps{Store: f})
+	for _, tc := range []struct {
+		pid, body string
+		code      int
+		contains  string
+	}{
+		{"app", ``, 400, "invalid_retry_input"},
+		{"app", `{}`, 400, "invalid_retry_input"},
+		{"app", `{"actorUid":"u2"}`, 403, "owner"},
+		{"none", `{"actorUid":"u1"}`, 404, "not found"},
+		{"old", `{"actorUid":"u1"}`, 409, `"code":"PROJECT_ARCHIVED"`},
+		{"closed", `{"actorUid":"u1"}`, 403, `"code":"account_inactive"`},
+		{"gone", `{"actorUid":"u1"}`, 409, `"code":"project_pending_deletion"`},
+	} {
+		if res := productRetry(h, tc.pid, tc.body); res.Code != tc.code || !strings.Contains(res.Body.String(), tc.contains) {
+			t.Errorf("%s %s: want %d %s, got %d %s", tc.pid, tc.body, tc.code, tc.contains, res.Code, res.Body)
+		}
+	}
+}
+
+func productRetry(h http.Handler, pid, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("POST", "/", strings.NewReader(body))
+	req.SetPathValue("slug", "alice")
+	req.SetPathValue("pid", pid)
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, req)
+	return res
 }
 
 func TestPostgresProjectSettings(t *testing.T) {
@@ -144,9 +183,13 @@ func TestPostgresProjectSettings(t *testing.T) {
 	chat := hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: mock.URL, AdminToken: "fixture"})
 	adapter := &PlatformStateProjectsStore{Store: db, ChatHost: chat, GitHost: git, GiteaURL: mock.URL}
 	var n int
+	var provisionErr error
 	deps := ProjectsDeps{VerifyToken: settingsUsers(), Store: adapter, ProvisionAgent: func(_ context.Context, uid, wid, pid string) error {
 		if uid != "u1" || wid != "alice" || pid != "app" {
 			t.Fatal(uid, wid, pid)
+		}
+		if provisionErr != nil {
+			return provisionErr
 		}
 		n++
 		return nil
@@ -156,6 +199,38 @@ func TestPostgresProjectSettings(t *testing.T) {
 		t.Helper()
 		settingsRequest(t, h, "a", method, path, body, want, s)
 	}
+	must(db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "parked-move", "state": "preparing", "startedAt": 1}, "absent"))
+	call("POST", "retry-provisioning", "", 409, "Try setting up this project again in a few minutes.")
+	retry := func(want int, contains string) *httptest.ResponseRecorder {
+		t.Helper()
+		res := productRetry(NewProductProjectRetryHandler(deps), "app", `{"actorUid":"u1"}`)
+		if res.Code != want || !strings.Contains(res.Body.String(), contains) {
+			t.Fatalf("product retry: want %d %s, got %d %s", want, contains, res.Code, res.Body)
+		}
+		return res
+	}
+	if res := retry(409, `"code":"owner_moving"`); res.Header().Get("Retry-After") != "120" {
+		t.Fatalf("product retry during a move had headers %v", res.Header())
+	}
+	provisionErr = platformstate.ErrUserMoving
+	call("POST", "agent", "", 409, "Try setting up this agent again in a few minutes.")
+	provisionErr = &pgconn.PgError{Code: "55P03"}
+	call("POST", "agent", "", 503, `"code":"store_busy"`)
+	provisionErr = nil
+	create := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/", strings.NewReader(`{"name":"Tide","slug":"tide"}`))
+		req.Header.Set("Authorization", "Bearer a")
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, req)
+		return res
+	}
+	if res := create(); res.Code != 409 || !strings.Contains(res.Body.String(), "Try creating this project again in a few minutes.") || !strings.Contains(res.Body.String(), `"code":"owner_moving"`) || res.Header().Get("Retry-After") != "120" {
+		t.Fatalf("create during a move returned %d %s", res.Code, res.Body)
+	}
+	if created, err := db.Workspaces.GetProject(ctx, "alice", "tide"); err != nil || created != nil || len(calls) != 0 || n != 0 {
+		t.Fatalf("refused create left project %+v calls %v err %v", created, calls, err)
+	}
+	must(db.Users.SetFence(ctx, "u1", "migration", platformstate.Clear, nil))
 	call("PATCH", "settings", `{"visibility":"private","checkoutEnabled":false,"status":"building","ownerUid":"u2"}`, 200, `"success":true`)
 	call("GET", "settings", "", 200, `"checkoutEnabled":false`)
 	call("PUT", "agent/voice", `{"voice":"Cora 3"}`, 200, "Cora 3")
@@ -185,8 +260,62 @@ func TestPostgresProjectSettings(t *testing.T) {
 		t.Fatal("wrong team was restored", calls)
 	}
 	mismatched.Store(false)
+	provisionErr = platformstate.ErrUserMoving
+	call("POST", "retry-provisioning", "", 502, `"code":"project_agent_pending"`)
+	p, err = db.Workspaces.GetProject(ctx, "alice", "app")
+	must(err)
+	if retryState(p) != "active" {
+		t.Fatalf("setup refused only for its agent left the project %s", retryState(p))
+	}
+	must(db.Workspaces.PatchProject(ctx, "alice", "app", map[string]any{"provisioningState": "failed"}, p.Revision))
+	provisionErr = errors.New("chat is down")
+	retry(502, `"code":"project_agent_failed"`)
+	p, err = db.Workspaces.GetProject(ctx, "alice", "app")
+	must(err)
+	if retryState(p) != "active" || n != 2 {
+		t.Fatalf("a failed agent left the project %s after %d agent setups", retryState(p), n)
+	}
+	must(db.Workspaces.PatchProject(ctx, "alice", "app", map[string]any{"provisioningState": "failed"}, p.Revision))
+	restoreCount.Store(0)
+	provisionErr = nil
 	call("POST", "retry-provisioning", "", 200, `"success":true`)
 	if restoreCount.Load() != 1 || n != 3 || duplicate.Load() != 1 {
 		t.Fatal("missing restore or unexpected agent provisioning", calls)
+	}
+
+	retry(409, `"code":"project_not_retryable"`)
+	p, err = db.Workspaces.GetProject(ctx, "alice", "app")
+	must(err)
+	must(db.Workspaces.PatchProject(ctx, "alice", "app", map[string]any{"provisioningState": "failed"}, p.Revision))
+	calls = nil
+	for _, status := range []string{"suspended", "deletion_scheduled", "erasing"} {
+		must(db.Users.Patch(ctx, "u1", map[string]any{"accountLifecycle": map[string]any{"status": status}}, nil))
+		if res := retry(403, `"code":"account_inactive"`); res.Header().Get("Retry-After") != "" {
+			t.Fatalf("a closed account must not be retried: %v", res.Header())
+		}
+		req := httptest.NewRequest("POST", "/", strings.NewReader(`{"name":"Tide","slug":"tide","actorUid":"u1"}`))
+		req.SetPathValue("slug", "alice")
+		res := httptest.NewRecorder()
+		NewProductProjectHandler(deps).ServeHTTP(res, req)
+		if res.Code != 403 || !strings.Contains(res.Body.String(), `"code":"account_inactive"`) {
+			t.Fatalf("create for a %s account returned %d %s", status, res.Code, res.Body)
+		}
+	}
+	must(db.Users.SetFence(ctx, "u1", "migration", map[string]any{"operationId": "left-behind", "state": "preparing", "startedAt": 1}, "absent"))
+	retry(403, `"code":"account_inactive"`)
+	must(db.Users.SetFence(ctx, "u1", "migration", platformstate.Clear, nil))
+	must(db.Workspaces.PutProject(ctx, map[string]any{"workspaceSlug": "alice", "projectSlug": "orphan", "ownerUid": "erased", "provisioningState": "failed"}))
+	if res := productRetry(NewProductProjectRetryHandler(deps), "orphan", `{"actorUid":"erased"}`); res.Code != 403 || !strings.Contains(res.Body.String(), `"code":"account_inactive"`) {
+		t.Fatalf("retry for an erased owner returned %d %s", res.Code, res.Body)
+	}
+	if created, err := db.Workspaces.GetProject(ctx, "alice", "tide"); err != nil || created != nil || len(calls) != 0 || n != 3 {
+		t.Fatalf("refused changes left project %+v calls %v agent setups %d err %v", created, calls, n, err)
+	}
+	must(db.Users.Patch(ctx, "u1", map[string]any{"accountLifecycle": map[string]any{"status": "active"}}, nil))
+	retry(200, `"channelId":"ch"`)
+	p, err = db.Workspaces.GetProject(ctx, "alice", "app")
+	must(err)
+	if retryState(p) != "active" || n != 4 {
+		t.Fatalf("product retry left the project %s after %d agent setups", retryState(p), n)
 	}
 }

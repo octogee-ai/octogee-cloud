@@ -139,4 +139,17 @@ func TestVmRuntimeThrottlesUnchangedServingReports(t *testing.T) {
 	if s.patches != 3 {
 		t.Fatalf("expected changed container state to patch immediately, got %d", s.patches)
 	}
+
+	nowMs += 5_000
+	agentDigest := "repo@sha256:" + strings.Repeat("b", 64)
+	withAgent := strings.Replace(changedBody, `"containers":[`, `"agent":{"name":"agent","running":true,"imageReference":"`+agentDigest+`","digests":["`+agentDigest+`"]},"containers":[`, 1)
+	postFleet(t, d, b, "/vm-runtime", withAgent, 200)
+	if s.patches != 4 {
+		t.Fatalf("expected new agent image report to bypass throttle and patch immediately, got %d", s.patches)
+	}
+	if asObject(rt.VMImages["agent"])["imageReference"] != agentDigest {
+		t.Fatalf("expected persisted agent image %q, got %#v", agentDigest, rt.VMImages["agent"])
+	}
+	badAgent := strings.Replace(withAgent, `"name":"agent"`, `"name":"other"`, 1)
+	postFleet(t, d, b, "/vm-runtime", badAgent, 400)
 }

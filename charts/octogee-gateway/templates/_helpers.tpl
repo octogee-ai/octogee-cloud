@@ -14,6 +14,15 @@ gateway-scoped on `.Values.gatewayId` — see serviceAccountName / GATEWAY_ID.
 {{- end }}
 
 {{/*
+Resolve the control-plane namespace hosting platform services (octogee-api,
+llm-broker, mattermost, gitea, gateway-router, mattermost-callback-router,
+glm-controller). Defaults to .Release.Namespace when unset.
+*/}}
+{{- define "octogee-gateway.controlPlaneNamespace" -}}
+{{- .Values.controlPlaneNamespace | default .Release.Namespace -}}
+{{- end }}
+
+{{/*
 Common labels for the gateway pod's resources.
 
 `gateway-instance` is the per-revision instance identity that selects this

@@ -53,10 +53,12 @@ type ConvergenceAction struct {
 
 type GatewayConvergencePlanInput struct {
 	Gateway                            platformstate.GatewayRoot
+	SleepState                         string
 	Artifact                           *ReleasePayload
 	Helm                               *ObservedHelmInstance
 	DesiredChartFingerprint            string
 	DesiredDeploymentIntentFingerprint string
+	NonReplicaIntentMatches            bool
 	DeploymentReady                    bool
 	RetirementPolicy                   RetirementUninstallPolicy
 }
@@ -141,8 +143,11 @@ func SupersedingGatewayImageTag(gw platformstate.GatewayRoot, desiredImage Gatew
 	return pendingImg.ImageTag
 }
 
-func DesiredReplicas(gw platformstate.GatewayRoot) int {
+func DesiredReplicas(gw platformstate.GatewayRoot, sleepState ...string) int {
 	if gw.DesiredStatus == "paused" {
+		return 0
+	}
+	if len(sleepState) > 0 && (sleepState[0] == platformstate.SleepStateSleeping || sleepState[0] == platformstate.SleepStateWaking) {
 		return 0
 	}
 	return 1
@@ -156,13 +161,18 @@ func PlanGatewayConvergence(input GatewayConvergencePlanInput) (ConvergenceActio
 		}
 		return ConvergenceAction{Kind: ActionSteady}, nil
 	}
+	// While a gateway is sleeping or waking, compute lifecycle is owned by the
+	// sleep driver; never issue a Helm upsert that would fight scale-to-0 or restore.
+	if input.SleepState == platformstate.SleepStateSleeping || input.SleepState == platformstate.SleepStateWaking {
+		return ConvergenceAction{Kind: ActionSteady}, nil
+	}
 	if input.Artifact == nil {
 		return ConvergenceAction{
 			Kind:  ActionHoldMissingRelease,
 			Error: fmt.Sprintf("gateway %s desired release %d has no readable payload", gw.GatewayID, gw.DesiredRelease),
 		}, nil
 	}
-	replicas := DesiredReplicas(gw)
+	replicas := DesiredReplicas(gw, input.SleepState)
 	img, err := GatewayImageFor(gw, *input.Artifact)
 	if err != nil {
 		return ConvergenceAction{}, err
@@ -174,8 +184,16 @@ func PlanGatewayConvergence(input GatewayConvergencePlanInput) (ConvergenceActio
 		*input.Helm.Replicas != replicas ||
 		(input.DesiredDeploymentIntentFingerprint != "" && input.Helm.DeploymentIntentFingerprint != input.DesiredDeploymentIntentFingerprint)
 
+	replicasOnlyIsolated := gw.GatewayClass == "isolated" &&
+		input.Helm != nil &&
+		input.Helm.ImageRepository == img.ImageRepository &&
+		input.Helm.ImageTag == img.ImageTag &&
+		input.Helm.Replicas != nil &&
+		*input.Helm.Replicas != replicas &&
+		input.NonReplicaIntentMatches
 	if drifted {
 		if !GatewayReleaseAuthorizesChartDrift(gw) &&
+			!replicasOnlyIsolated &&
 			input.Helm != nil &&
 			input.Helm.ChartFingerprint != "" &&
 			input.DesiredChartFingerprint != "" &&
@@ -220,6 +238,9 @@ func GatewayDeploymentIntentFingerprint(opts helm.UpsertInstanceOpts) string {
 		"deploymentProjectId":        opts.DeploymentProjectID,
 		"gatewayServiceAccount":      opts.GatewayServiceAccount,
 		"rollStrategy":               opts.RollStrategy,
+	}
+	if opts.ControlPlaneNamespace != "" && opts.ControlPlaneNamespace != opts.Namespace {
+		payload["controlPlaneNamespace"] = opts.ControlPlaneNamespace
 	}
 	for k, v := range payload {
 		if v == "" {

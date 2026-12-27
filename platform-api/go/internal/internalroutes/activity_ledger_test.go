@@ -3,15 +3,19 @@ package internalroutes
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/brokers"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
@@ -49,6 +53,58 @@ func exerciseActivityLedger(t *testing.T, db *platformstate.Store) {
 	read := map[string]any{"eventKey": key}
 	if call("gw2", "read", read).Code != 403 {
 		t.Fatal("unassigned gateway")
+	}
+	// Shared-gateway receipt calls MUST fail closed (403) for both unassigned users (no gateway_assignments row)
+	// and non-serving assignments (e.g., quiescing while users.gateway_id still mirrors gw1).
+	if err := db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u-unassigned", CreatedAt: 1000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Users.Admit(ctx, "u-unassigned", platformstate.AdmitUserInput{Slug: "unassigned", Persona: map[string]any{"name": "Unassigned"}, CreatedAt: 1000, ProvisioningStartedAt: 1000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Workspaces.Put(ctx, map[string]any{"slug": "unassigned", "id": "ws-unassigned", "ownerUid": "u-unassigned", "ownerActive": true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Workspaces.PutChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: "unassigned"}, map[string]any{"channelId": "general", "kind": "general", "mattermostChannelId": strings.Repeat("c", 26)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u-quiescing", CreatedAt: 1000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Users.Admit(ctx, "u-quiescing", platformstate.AdmitUserInput{Slug: "quiescing", Persona: map[string]any{"name": "Quiescing"}, CreatedAt: 1000, ProvisioningStartedAt: 1000}); err != nil {
+		t.Fatal(err)
+	}
+	err := db.Transaction(ctx, platformstate.TransactionOptions{Label: "quiescing-receipt-fixture"}, func(tx *platformstate.Store) error {
+		if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{UID: "u-quiescing", Slug: "quiescing", GatewayID: "gw1", State: "quiescing", Source: "onboarding", Epoch: 1, CreatedAt: 1000, UpdatedAt: 1000}); err != nil {
+			return err
+		}
+		return tx.Users.SetGatewayMirror(ctx, "u-quiescing", map[string]any{"gatewayId": "gw1", "gatewayAssignedAt": 1000}, nil)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Workspaces.Put(ctx, map[string]any{"slug": "quiescing", "id": "ws-quiescing", "ownerUid": "u-quiescing", "ownerActive": true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Workspaces.PutChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: "quiescing"}, map[string]any{"channelId": "general", "kind": "general", "mattermostChannelId": strings.Repeat("d", 26)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, slug := range []string{"unassigned", "quiescing"} {
+		for _, action := range []string{"read", "claim"} {
+			payload := map[string]any{"channelDocPath": "workspaces/" + slug + "/channels/general", "eventKey": key}
+			if action == "claim" {
+				payload["input"] = map[string]any{"eventKey": key, "historyAnchorPostId": "root", "payloadDigest": strings.Repeat("b", 64), "now": 1000, "leaseMs": 30000, "leaseOwner": "gw1"}
+			}
+			rawBody, _ := json.Marshal(payload)
+			req := httptest.NewRequest("POST", "/activity/write-receipts/"+action, bytes.NewReader(rawBody))
+			req.Header.Set("Content-Type", "application/json")
+			req = req.WithContext(middleware.WithBoundTenant(ctx, middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1"}))
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != 403 {
+				t.Fatalf("expected 403 for %s shared-gateway user on %s, got %d %s", slug, action, rec.Code, rec.Body.String())
+			}
+		}
 	}
 	check("read", read, 404, "not_found")
 	input := map[string]any{"eventKey": key, "historyAnchorPostId": "root", "payloadDigest": strings.Repeat("b", 64), "now": 1000, "leaseMs": 30000, "leaseOwner": "gw1"}
@@ -154,8 +210,17 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 		json.NewEncoder(w).Encode(v)
 	}))
 	defer mm.Close()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	must(err)
+	turnSigner, err := turncap.NewSigner(priv)
+	must(err)
+	coreTurnVerifier, err := turncap.NewVerifier(map[string]ed25519.PublicKey{"": pub})
+	must(err)
+	turnVerifier := brokers.NewTurnVerifier(coreTurnVerifier)
+
 	sent := 0
 	deps := brokers.OpenClawRuntimeDeps{Store: &brokers.RuntimeStore{DB: db}, DB: db, MMInternalURL: mm.URL,
+		TurnVerifier:    turnVerifier,
 		ReadModelAccess: func(context.Context, string) (string, error) { return "house_only", nil },
 		NotifyFinalReply: func(_ context.Context, gw, uid string, signal obj) error {
 			if uid != "u1" || gw != "gw1" || signal["message"] != "fixture" || signal["postId"] != post || signal["channelId"] != ch || signal["defaultAgentMmUserId"] != agent {
@@ -165,14 +230,17 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 			return nil
 		}}
 	var h http.Handler = brokers.NewOpenClawRuntimeHandler(deps)
-	call := func(path string, body obj, code int, want string) obj {
+	callWithToken := func(path string, body obj, turnToken string, code int, want string) obj {
 		t.Helper()
 		raw, err := json.Marshal(body)
 		must(err)
 		req := httptest.NewRequest("POST", path, bytes.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")
+		if turnToken != "" {
+			req.Header.Set(turncap.HeaderName, turnToken)
+		}
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req.WithContext(middleware.WithBoundTenant(ctx, middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1"})))
+		h.ServeHTTP(rec, req.WithContext(middleware.WithBoundTenant(ctx, middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1"})))
 		if rec.Code != code || !strings.Contains(rec.Body.String(), want) {
 			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
 		}
@@ -180,23 +248,41 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 		must(json.Unmarshal(rec.Body.Bytes(), &data))
 		return data
 	}
+	call := func(path string, body obj, code int, want string) obj {
+		t.Helper()
+		return callWithToken(path, body, "", code, want)
+	}
 	agentID := "octogee-alice-coach"
+	ownerTurnTok, _, err := turnSigner.Mint(turncap.Claims{
+		GatewayID:             "gw1",
+		WorkspaceID:           "alice",
+		AgentID:               agentID,
+		ActorUID:              "u1",
+		ActorMattermostUserID: caller,
+		IsOwner:               true,
+		ChannelID:             ch,
+		TurnID:                "turn-ledger-1",
+		TaintClass:            turncap.TaintTrustedOwner,
+	})
+	must(err)
 	oldHandler := h
 	h = fleetbroker.NewHandler(fleetbroker.FleetDeps{Store: &fleetbroker.PlatformStateFleetStore{Store: db}, AgentChat: brokers.AgentChat{Runtime: deps}})
 	chat := obj{"workspaceSlug": "alice", "agentId": agentID, "siteUrl": "https://chat.example", "query": "canonical", "currentChannelId": ch}
-	result := call("/agent/chat-search", chat, 200, "canonical")
+	// Missing turn token MUST fail closed with 403.
+	call("/agent/chat-search", chat, 403, "forbidden")
+	result := callWithToken("/agent/chat-search", chat, ownerTurnTok, 200, "canonical")
 	if len(result["results"].([]any)) != 1 {
 		t.Fatal("unresolved channel escaped authorization")
 	}
-	call("/agent/chat-history", chat, 200, `"self":true`)
+	callWithToken("/agent/chat-history", chat, ownerTurnTok, 200, `"self":true`)
 	chat["direction"] = "unread"
-	call("/agent/chat-history", chat, 200, `"author":{"display_name":"alice-coach"`)
+	callWithToken("/agent/chat-history", chat, ownerTurnTok, 200, `"author":{"display_name":"alice-coach"`)
 	chat["currentChannelId"] = thread
-	call("/agent/chat-history", chat, 403, "channel-forbidden")
+	callWithToken("/agent/chat-history", chat, ownerTurnTok, 403, "channel-forbidden")
 	chat["workspaceSlug"] = "bob"
-	call("/agent/chat-search", chat, 403, "forbidden")
-	call("/agent/set-coach-identity", obj{"workspaceSlug": "alice", "agentId": agentID, "vibe": "warm"}, 200, `"updated":["persona"]`)
-	call("/agent/set-coach-identity", obj{"workspaceSlug": "alice", "agentId": agentID, "emoji": ""}, 400, "invalid_emoji")
+	callWithToken("/agent/chat-search", chat, ownerTurnTok, 403, "forbidden")
+	callWithToken("/agent/set-coach-identity", obj{"workspaceSlug": "alice", "agentId": agentID, "vibe": "warm"}, ownerTurnTok, 200, `"updated":["persona"]`)
+	callWithToken("/agent/set-coach-identity", obj{"workspaceSlug": "alice", "agentId": agentID, "emoji": ""}, ownerTurnTok, 400, "invalid_emoji")
 	h = oldHandler
 	key := "agent:" + agentID + ":mattermost:group:" + ch
 	call("/activity/agent-identity", obj{"agentId": agentID}, 200, agent)
@@ -318,5 +404,86 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 	if flow == nil || flow.GatewayID != "gw1" || flow.UID != "u1" || flow.ModelCredentialProvider == nil || *flow.ModelCredentialProvider != "claude-cli" || flow.ExpireAt-flow.CreatedAt != time.Hour.Milliseconds() {
 		t.Fatal("wrong flow binding")
 	}
+}
 
+func TestPostgresSharedGatewayReceiptFailsClosedWithoutAssignment(t *testing.T) {
+	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
+		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
+	}
+	ctx := t.Context()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	settings, err := platformstate.SettingsFromOS()
+	must(err)
+	pool, err := platformstate.NewPool(ctx, settings, "go-receipt-missing-assignment-test")
+	must(err)
+	defer pool.Close()
+
+	schema := randomPlatformID("receipt_assign_")
+	defer func() {
+		if _, err := pool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
+			t.Error(err)
+		}
+	}()
+	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "go-ci-target"})
+	must(err)
+
+	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	must(db.Gateways.CreateRoot(ctx, map[string]any{
+		"gatewayId": "shared-gw", "gatewayClass": "shared",
+		"createdAt": 1000, "createdBy": "op", "updatedAt": 1000, "updatedBy": "op",
+		"latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running",
+		"configSchemaVersion": 1, "imageProfile": "standard",
+	}))
+	must(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u-orphan-mirror", CreatedAt: 1000}))
+	must(db.Users.Admit(ctx, "u-orphan-mirror", platformstate.AdmitUserInput{
+		Slug: "orphanmirror", Persona: map[string]any{"name": "Orphan"},
+		CreatedAt: 1000, ProvisioningStartedAt: 1000,
+	}))
+	// Drop the mirror trigger in this isolated throwaway schema to simulate a corrupted/stale
+	// users.gateway_id mirror with zero gateway_assignments rows.
+	_, err = pool.Exec(ctx, "DROP TRIGGER users_mirror_assigned ON "+schema+".users")
+	must(err)
+	must(db.Users.SetGatewayMirror(ctx, "u-orphan-mirror", map[string]any{"gatewayId": "shared-gw", "gatewayAssignedAt": 1000}, nil))
+	must(db.Workspaces.Put(ctx, map[string]any{"slug": "orphanmirror", "id": "ws-orphan", "ownerUid": "u-orphan-mirror", "ownerActive": true}))
+	must(db.Workspaces.PutChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: "orphanmirror"}, map[string]any{
+		"channelId": "general", "kind": "general", "mattermostChannelId": strings.Repeat("e", 26),
+	}))
+
+	h := brokers.NewOpenClawRuntimeHandler(brokers.OpenClawRuntimeDeps{DB: db})
+	key := strings.Repeat("a", 64)
+	callReceipt := func(action string) *httptest.ResponseRecorder {
+		payload := map[string]any{"channelDocPath": "workspaces/orphanmirror/channels/general", "eventKey": key}
+		if action == "claim" {
+			payload["input"] = map[string]any{
+				"eventKey": key, "historyAnchorPostId": "root",
+				"payloadDigest": strings.Repeat("b", 64), "now": 1000, "leaseMs": 30000, "leaseOwner": "shared-gw",
+			}
+		}
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest("POST", "/activity/write-receipts/"+action, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(middleware.WithBoundTenant(ctx, middleware.BoundTenant{Kind: "gateway", GatewayID: "shared-gw"}))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for _, action := range []string{"read", "claim"} {
+		if rec := callReceipt(action); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 on %s when gateway_assignments row is missing despite stale mirror, got %d %s", action, rec.Code, rec.Body.String())
+		}
+	}
+
+	must(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{
+		UID: "u-orphan-mirror", Slug: "orphanmirror", GatewayID: "shared-gw",
+		State: "serving", Source: "onboarding", Epoch: 1, CreatedAt: 1000, UpdatedAt: 1000,
+	}))
+	if rec := callReceipt("read"); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 not_found once serving assignment exists, got %d %s", rec.Code, rec.Body.String())
+	}
 }

@@ -11,6 +11,10 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 )
 
+// SuspendedWriterStep records that a suspension stopped the owner's computer
+// instead of unmounting them from a running gateway.
+const SuspendedWriterStep = "suspend-checkpointed-guest"
+
 const ReapedOperationErrorPrefix = "reaped: "
 
 func IsReapedOperationError(msg string) bool {
@@ -35,7 +39,7 @@ func retainsJournalClaim(op platformstate.OperationRecord) bool {
 			return true
 		}
 		step, _ := op.Steps[0].(map[string]any)
-		return op.Kind == "suspend-user" && len(op.Steps) == 1 && step["name"] == "unmount-gateway" && step["status"] == "done"
+		return op.Kind == "suspend-user" && len(op.Steps) == 1 && (step["name"] == "unmount-gateway" || step["name"] == SuspendedWriterStep) && step["status"] == "done"
 	case "add-gateway", "rollout", "retire-gateway":
 		// The worker polls running rows directly. Preserve the original claim
 		// and resource locks through leadership changes, including retirement

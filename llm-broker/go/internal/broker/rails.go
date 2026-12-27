@@ -120,7 +120,7 @@ func houseOnlyGateOutcome(ctx RailGateContext, budgets SpendBudgets) (*DegradeOu
 			HouseModelDial: true,
 		}, nil
 	}
-	degrade, windowCost, weekCost, denied, err := SpendWindowGate(ctx, budgets.SpendWindowUsd, budgets.SpendWeekUsd, 0)
+	degrade, windowCost, weekCost, denied, err := SpendWindowGate(ctx, budgets.SpendWindowUsd, budgets.SpendWeekUsd, ctx.ProjectedChargeUsd)
 	if err != nil {
 		return nil, err
 	}

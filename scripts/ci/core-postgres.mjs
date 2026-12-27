@@ -129,7 +129,7 @@ function runGoPostgresSuites({ failures, env, run, runGoFleet = true, runGoOther
   }
   if (runGoFleet) {
     // Go applies this limit to the entire package. The controller race suite simulates
-    // hours of restart and recovery ticks against PostgreSQL and can exceed two minutes.
+    // hours of restart and recovery ticks against PostgreSQL, so independent tests run in parallel.
     recordStepFailure(failures, "Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "300s", "-count=1", "-run", "^TestPostgres", "./internal/controller", "./internal/adminapi", "./internal/migration"], { cwd: join(root, "fleet-controller/go"), env }));
   }
   if (runGoOther) {
@@ -168,7 +168,7 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
     mkdirSync(socket, { mode: 0o700 });
     if (process.getuid?.() === 0) run("chown", ["-R", "postgres:postgres", directory]);
     server("initdb", ["-D", data, "--username=postgres", "--auth-local=trust", "--auth-host=reject", "--encoding=UTF8", "--no-locale"]);
-    appendFileSync(join(data, "postgresql.conf"), `\nlisten_addresses = ''\nunix_socket_directories = '${socket.replaceAll("'", "''")}'\nunix_socket_permissions = 0700\nmax_locks_per_transaction = ${runTs ? 10 : 64}\n`);
+    appendFileSync(join(data, "postgresql.conf"), `\nlisten_addresses = ''\nunix_socket_directories = '${socket.replaceAll("'", "''")}'\nunix_socket_permissions = 0700\nfsync = off\nmax_locks_per_transaction = ${runTs ? 10 : 64}\n`);
     server("pg_ctl", ["-D", data, "-l", join(directory, "server.log"), "-w", "-t", "30", "start"]);
     started = true;
     const connection = ["-h", socket, "-U", "postgres", "-v", "ON_ERROR_STOP=1"];

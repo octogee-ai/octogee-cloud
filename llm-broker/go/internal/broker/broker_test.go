@@ -842,8 +842,8 @@ func TestOwnerAccessBYOKDoubleCheckAndConcurrencyRails(t *testing.T) {
 		FundedBudget: &model.FundedBudget{
 			LedgerKey:           "fb-u1",
 			OwnerUID:            owner,
-			CapUsd:              0.002,
-			HardCapUsd:          0.01,
+			CapUsd:              0.03,
+			HardCapUsd:          0.10,
 			NextCapIncreaseAtMs: int64Ptr(nowMs + 60000),
 			ExpiresAtMs:         nowMs + 86400000,
 			LedgerBinding:       map[string]any{"grantId": "g-conc"},
@@ -880,3 +880,144 @@ func TestOwnerAccessBYOKDoubleCheckAndConcurrencyRails(t *testing.T) {
 
 func float64Ptr(v float64) *float64 { return &v }
 func int64Ptr(v int64) *int64       { return &v }
+
+func TestFixedWindowRateLimiterBoundsBucketsWithO1Eviction(t *testing.T) {
+	nowMs := int64(1_700_000_000_000)
+	lim := NewFixedWindowRateLimiter(60_000, 1, func() int64 { return nowMs })
+
+	// Exhaust key-0 in the current window.
+	if allowed, _, _ := lim.CheckAndIncrement("key-0"); !allowed {
+		t.Fatal("expected first call for key-0 to be allowed")
+	}
+	if limited, _ := lim.IsLimited("key-0"); !limited {
+		t.Fatal("expected key-0 to be limited after hitting limit=1")
+	}
+
+	// Insert 65,536 more distinct keys in the SAME window to exceed maxBuckets=65536.
+	for i := 1; i <= 65536; i++ {
+		key := fmt.Sprintf("key-%d", i)
+		if allowed, _, _ := lim.CheckAndIncrement(key); !allowed {
+			t.Fatalf("expected first call for %s to be allowed", key)
+		}
+	}
+
+	// key-0 must have been evicted when the 65,537th active key entered, while key-65536 remains tracked & limited.
+	if limited, _ := lim.IsLimited("key-0"); limited {
+		t.Fatal("expected oldest key-0 to be evicted once maxBuckets (65536) was exceeded")
+	}
+	if limited, _ := lim.IsLimited("key-65536"); !limited {
+		t.Fatal("expected most recent key-65536 to remain tracked and limited")
+	}
+}
+
+func TestNon2xxUpstreamErrorScrubsResolvedProviderAPIKey(t *testing.T) {
+	secretAPIKey := "fixture-provider-" + strings.Repeat("z", 16)
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":{"message":"Incorrect API key provided: `+secretAPIKey+`. Check your account."}}`)
+	})
+	h, _, _, cleanup := testBrokerEnv(t, upstream, func(_ *pgstore.InMemoryStateStore, _ *pgstore.InMemoryTokenStore, _ *pgstore.InMemoryUsageLedger, deps *AppDeps) {
+		deps.ProviderKeys[model.ProviderAnthropic] = secretAPIKey
+	})
+	defer cleanup()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer ogk_gw1_tok")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 status forwarded, got %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), secretAPIKey) {
+		t.Fatalf("upstream API key leaked in forwarded non-2xx error body: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "Incorrect API key provided:") {
+		t.Fatalf("expected non-secret error message preserved, got: %s", rec.Body.String())
+	}
+}
+
+func TestPrometheusMetricsEndpointExposesRequestsErrorsAndDurations(t *testing.T) {
+	var failUpstream atomic.Bool
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if failUpstream.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":"overloaded"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":"m1","model":"unknown-future-claude-99","usage":{"input_tokens":10,"output_tokens":5}}`)
+	})
+
+	h, _, _, cleanup := testBrokerEnv(t, upstream, nil)
+	defer cleanup()
+
+	// 1. Successful request (with unknown pricing model -> triggers OnMeteringError).
+	reqOk := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"unknown-future-claude-99","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	reqOk.Header.Set("Authorization", "Bearer ogk_gw1_tok")
+	reqOk.Header.Set("Content-Type", "application/json")
+	recOk := httptest.NewRecorder()
+	h.ServeHTTP(recOk, reqOk)
+	if recOk.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", recOk.Code)
+	}
+
+	// 2. Upstream 503 error.
+	failUpstream.Store(true)
+	reqErr := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	reqErr.Header.Set("Authorization", "Bearer ogk_gw1_tok")
+	reqErr.Header.Set("Content-Type", "application/json")
+	recErr := httptest.NewRecorder()
+	h.ServeHTTP(recErr, reqErr)
+	if recErr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d", recErr.Code)
+	}
+
+	// 2b. Unrecognized / XSS-shaped method and path must map strictly to closed-set constants.
+	xssReq := httptest.NewRequest("GET", "/evil-script-path", nil)
+	xssReq.Method = "<script>alert(1)</script>"
+	xssRec := httptest.NewRecorder()
+	h.ServeHTTP(xssRec, xssReq)
+	if xssRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options=nosniff on broker response, got %q", xssRec.Header().Get("X-Content-Type-Options"))
+	}
+
+	// 3. Scrape GET /metrics.
+	mReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	mRec := httptest.NewRecorder()
+	h.ServeHTTP(mRec, mReq)
+	if mRec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200 (%s)", mRec.Code, mRec.Body.String())
+	}
+	if gotCT := mRec.Header().Get("Content-Type"); gotCT != "text/plain; version=0.0.4; charset=utf-8" {
+		t.Fatalf("unexpected /metrics Content-Type: %q", gotCT)
+	}
+	if gotNosniff := mRec.Header().Get("X-Content-Type-Options"); gotNosniff != "nosniff" {
+		t.Fatalf("expected /metrics X-Content-Type-Options=nosniff, got %q", gotNosniff)
+	}
+	body := mRec.Body.String()
+	for _, forbidden := range []string{"<script>", "evil-script-path"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("/metrics reflected untrusted label content %q:\n%s", forbidden, body)
+		}
+	}
+	for _, want := range []string{
+		"# TYPE llm_broker_requests_total counter",
+		`llm_broker_requests_total{route="other",method="OTHER",status_class="4xx"} 1`,
+		"# TYPE llm_broker_metering_errors_total counter",
+		"llm_broker_metering_errors_total 1",
+		"# TYPE llm_broker_upstream_errors_total counter",
+		`llm_broker_upstream_errors_total{provider="anthropic",reason="http_5xx"} 1`,
+		"# TYPE llm_broker_request_duration_seconds histogram",
+		"llm_broker_request_duration_seconds_bucket{",
+		"llm_broker_request_duration_seconds_count{",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/metrics output missing %q:\n%s", want, body)
+		}
+	}
+}

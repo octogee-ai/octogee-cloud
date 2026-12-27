@@ -6,20 +6,26 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	coreturncap "github.com/octogee-ai/octogee-cloud/core/go/turncap"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/turncap"
 )
 
 var channelDoc = regexp.MustCompile("^workspaces/[a-z0-9][a-z0-9-]{0,62}/(projects/[a-z0-9][a-z0-9-]{0,62}/)?channels/[a-z0-9][a-z0-9-]{0,127}$")
 var mmRoute = regexp.MustCompile("^agent:(octogee-[a-z0-9-]+-coach):mattermost:(direct|group|channel):([a-z0-9]{26})(:thread:([a-z0-9]{26}))?$")
 
 type activityBinding struct {
-	identity            string
-	coach, mention, doc string
-	created             int64
-	mm                  activityMM
+	identity                string
+	coach, mention, doc     string
+	slug, ownerUID, ownerMM string
+	created                 int64
+	mm                      activityMM
 }
 type activityCache struct {
-	mu      sync.Mutex
-	entries map[string]*activityBinding
+	mu             sync.Mutex
+	entries        map[string]*activityBinding
+	finalizedRuns  map[string]struct{}
+	finalizedOrder []string
 }
 type activityWriter struct {
 	ctx                                   context.Context
@@ -27,6 +33,7 @@ type activityWriter struct {
 	envelope, ref                         fields
 	detail                                *activityDetail
 	base, channel, main, root, key, lease string
+	senderMM                              string
 	*activityBinding
 }
 
@@ -66,6 +73,43 @@ func (c *activityCache) release(run string, b *activityBinding) {
 	if c.entries[run] == b {
 		delete(c.entries, run)
 	}
+}
+
+const maxFinalizedRunEntries = 4096
+
+func (c *activityCache) markFinalized(conversationID, runID string) {
+	if conversationID == "" || runID == "" {
+		return
+	}
+	key := conversationID + "\x00" + runID
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.finalizedRuns == nil {
+		c.finalizedRuns = make(map[string]struct{})
+	}
+	if _, exists := c.finalizedRuns[key]; exists {
+		return
+	}
+	for len(c.finalizedRuns) >= maxFinalizedRunEntries && len(c.finalizedOrder) > 0 {
+		oldest := c.finalizedOrder[0]
+		c.finalizedOrder[0] = ""
+		c.finalizedOrder = c.finalizedOrder[1:]
+		delete(c.finalizedRuns, oldest)
+	}
+	if len(c.finalizedOrder) == 0 && cap(c.finalizedOrder) > maxFinalizedRunEntries {
+		c.finalizedOrder = nil
+	}
+	c.finalizedRuns[key] = struct{}{}
+	c.finalizedOrder = append(c.finalizedOrder, key)
+}
+func (c *activityCache) isFinalized(conversationID, runID string) bool {
+	if conversationID == "" || runID == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.finalizedRuns[conversationID+"\x00"+runID]
+	return ok
 }
 func activityRoute(r fields) (agent, peer string, err error) {
 	agent = field(r, "agentId")
@@ -132,6 +176,7 @@ func (w *activityWriter) bind(c *activityCache) error {
 		return err
 	}
 	coach, token, slug := field(identity, "coachMmUserId"), field(identity, "coachToken"), field(identity, "workspaceSlug")
+	ownerUID, ownerMM := field(identity, "uid"), field(identity, "ownerMmUserId")
 	if identity["agentId"] != agent || !nativeID.MatchString(coach) || token == "" || slug == "" || !strings.HasPrefix(agent, "octogee-"+slug+"-") {
 		return denied
 	}
@@ -170,9 +215,144 @@ func (w *activityWriter) bind(c *activityCache) error {
 	} else if ch["type"] != "P" || has(target, "expectedMemberIds") || !required(target, "expectedChannelTeamId expectedChannelName") || ch["team_id"] != target["expectedChannelTeamId"] || ch["name"] != target["expectedChannelName"] {
 		return denied
 	}
-	w.activityBinding = c.store(run, &activityBinding{id, coach, "@" + slug, doc, num(ch, "create_at"), mm})
+	w.activityBinding = c.store(run, &activityBinding{
+		identity: id,
+		coach:    coach,
+		mention:  "@" + slug,
+		doc:      doc,
+		slug:     slug,
+		ownerUID: ownerUID,
+		ownerMM:  ownerMM,
+		created:  num(ch, "create_at"),
+		mm:       mm,
+	})
 	if w.identity != id {
 		return denied
 	}
 	return nil
+}
+
+func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
+	if reg == nil || w.activityBinding == nil || w.slug == "" || w.channel == "" {
+		return
+	}
+	agentID := field(w.ref, "agentId")
+	turnID := field(w.ref, "turnId")
+	runID := field(w.ref, "runId")
+	if agentID == "" || turnID == "" {
+		return
+	}
+	origin := field(w.ref, "origin")
+	senderMM := strings.TrimSpace(w.senderMM)
+	if origin == "subagent" {
+		// Subagents link to their validated parentRunId only when sender attribution matches
+		// the registered root run (never binding a collaborator reply to an owner parent run).
+		if parentRunID := field(w.ref, "parentRunId"); parentRunID != "" && nativeID.MatchString(senderMM) {
+			if reg.RegisterSubagentRun(agentID, turnID, runID, parentRunID, senderMM) {
+				reg.TouchTurnForRun(agentID, turnID, runID)
+			}
+		}
+		return
+	}
+	if origin == "scheduled" {
+		if w.ownerUID == "" {
+			return
+		}
+		// Never grant owner attribution to a claimed scheduled turn when the verified
+		// post author does not match the workspace owner (or ownerMmUserId is unknown).
+		if senderMM != "" && (w.ownerMM == "" || senderMM != w.ownerMM) {
+			return
+		}
+		_ = reg.RecordTurn(turncap.TurnRecord{
+			WorkspaceID:           w.slug,
+			AgentID:               agentID,
+			ActorUID:              w.ownerUID,
+			ActorMattermostUserID: w.ownerMM,
+			IsOwner:               true,
+			ChannelID:             w.channel,
+			TurnID:                turnID,
+			RunID:                 runID,
+			TaintClass:            coreturncap.TaintScheduled,
+		})
+		return
+	}
+	if !nativeID.MatchString(senderMM) {
+		return
+	}
+	if w.ownerMM != "" && senderMM == w.ownerMM && w.ownerUID != "" {
+		_ = reg.RecordTurn(turncap.TurnRecord{
+			WorkspaceID:           w.slug,
+			AgentID:               agentID,
+			ActorUID:              w.ownerUID,
+			ActorMattermostUserID: senderMM,
+			IsOwner:               true,
+			ChannelID:             w.channel,
+			TurnID:                turnID,
+			RunID:                 runID,
+			TaintClass:            coreturncap.TaintTrustedOwner,
+		})
+		return
+	}
+	actorUID := ""
+	if w.broker != nil {
+		if uid, ok, err := w.broker.ResolveOctogeeUIDByMMUser(w.ctx, senderMM); err == nil && ok {
+			actorUID = uid
+		}
+	}
+	if actorUID != "" && w.ownerUID != "" && actorUID == w.ownerUID {
+		_ = reg.RecordTurn(turncap.TurnRecord{
+			WorkspaceID:           w.slug,
+			AgentID:               agentID,
+			ActorUID:              actorUID,
+			ActorMattermostUserID: senderMM,
+			IsOwner:               true,
+			ChannelID:             w.channel,
+			TurnID:                turnID,
+			RunID:                 runID,
+			TaintClass:            coreturncap.TaintTrustedOwner,
+		})
+		return
+	}
+	taint := coreturncap.TaintCollaborator
+	if actorUID == "" {
+		actorUID = "mm:" + senderMM
+		taint = coreturncap.TaintUntrustedExternal
+	}
+	_ = reg.RecordTurn(turncap.TurnRecord{
+		WorkspaceID:           w.slug,
+		AgentID:               agentID,
+		ActorUID:              actorUID,
+		ActorMattermostUserID: senderMM,
+		IsOwner:               false,
+		ChannelID:             w.channel,
+		TurnID:                turnID,
+		RunID:                 runID,
+		TaintClass:            taint,
+	})
+}
+
+func (w *activityWriter) touchAttestedTurn(reg *turncap.Registry) {
+	if reg == nil {
+		return
+	}
+	agentID := field(w.ref, "agentId")
+	turnID := field(w.ref, "turnId")
+	if agentID == "" || turnID == "" {
+		return
+	}
+	// Subagent runs only renew their parent turn if they were sender-verified and
+	// registered under parentRunId during started (recordAttestedTurn).
+	reg.TouchTurnForRun(agentID, turnID, field(w.ref, "runId"))
+}
+
+func (w *activityWriter) removeAttestedTurn(reg *turncap.Registry) {
+	if reg == nil || field(w.ref, "origin") == "subagent" {
+		return
+	}
+	agentID := field(w.ref, "agentId")
+	turnID := field(w.ref, "turnId")
+	if agentID == "" || turnID == "" {
+		return
+	}
+	reg.RemoveTurnForRun(agentID, turnID, field(w.ref, "runId"))
 }

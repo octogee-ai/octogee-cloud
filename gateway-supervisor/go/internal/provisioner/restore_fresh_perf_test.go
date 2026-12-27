@@ -329,13 +329,13 @@ func (r *batchDetachTestRPC) AgentsDetach(_ context.Context, id string) error {
 }
 
 func TestDetachAgentsBatchedChunksAndNotFoundFallback(t *testing.T) {
-	t.Run("chunks multi-agent list into batches of five", func(t *testing.T) {
+	t.Run("chunks multi-agent list into batches of eight", func(t *testing.T) {
 		rpc := &batchDetachTestRPC{}
-		ids := []string{"a1", "a2", "a3", "a4", "a5", "a6", "a7"}
+		ids := []string{"a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10"}
 		if err := detachAgentsBatched(t.Context(), rpc, ids); err != nil {
 			t.Fatal(err)
 		}
-		if len(rpc.manyCalls) != 2 || len(rpc.manyCalls[0]) != 5 || len(rpc.manyCalls[1]) != 2 || len(rpc.singleCalls) != 0 {
+		if len(rpc.manyCalls) != 2 || len(rpc.manyCalls[0]) != 8 || len(rpc.manyCalls[1]) != 2 || len(rpc.singleCalls) != 0 {
 			t.Fatalf("unexpected calls many=%v single=%v", rpc.manyCalls, rpc.singleCalls)
 		}
 	})

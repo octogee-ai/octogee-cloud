@@ -19,9 +19,9 @@ func TestChatHostErrorCutsTheBodyAtTwoHundredCharactersOnACodePoint(t *testing.T
 	mm := NewMattermostChatHost(ChatHostConfig{BaseURL: server.URL, AdminToken: "admin-token", Log: func(s string) { logged = append(logged, s) }})
 	want := "a" + strings.Repeat("é", 199)
 
-	_, err := mm.RevokeTokens(t.Context(), "user-1", "agent")
+	_, err := mm.TokenIDs(t.Context(), "user-1", "agent")
 	if err == nil || !strings.HasSuffix(err.Error(), " 500 "+want) {
-		t.Fatalf("RevokeTokens err has %d bytes, want the body cut to %d bytes", len(errString(err)), len(want))
+		t.Fatalf("TokenIDs err has %d bytes, want the body cut to %d bytes", len(errString(err)), len(want))
 	}
 	logged = nil
 	_, _ = mm.FindUser(t.Context(), "alice")

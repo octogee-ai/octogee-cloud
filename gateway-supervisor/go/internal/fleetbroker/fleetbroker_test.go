@@ -403,6 +403,11 @@ func TestFleetBrokerWave4Methods(t *testing.T) {
 			case "/internal/fleet/blob/upload-url":
 				_, _ = w.Write([]byte(`{"url":"https://signed.test/ul","method":"PUT","gcsPath":"customers/alice/a.bin","expiresAt":"later"}`))
 			case "/internal/fleet/blob/manifest/write-url":
+				if body["size"] != float64(42) {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":"invalid_size"}`))
+					return
+				}
 				_, _ = w.Write([]byte(`{"url":"https://signed.test/mw","method":"PUT","gcsPath":"customers/alice/.files/manifest.json","expiresAt":"later"}`))
 			case "/internal/fleet/git-key/release":
 				if body["slug"] == "missing" {
@@ -481,7 +486,7 @@ func TestFleetBrokerWave4Methods(t *testing.T) {
 	if ul, err := client.BlobUploadURL(ctx, "alice", "a.bin", "application/octet-stream", 5); err != nil || ul.URL != "https://signed.test/ul" {
 		t.Fatalf("BlobUploadURL = %+v, %v", ul, err)
 	}
-	if mw, err := client.WorkspaceManifestWriteURL(ctx, "alice", "0"); err != nil || mw.URL != "https://signed.test/mw" {
+	if mw, err := client.WorkspaceManifestWriteURL(ctx, "alice", "0", 42); err != nil || mw.URL != "https://signed.test/mw" {
 		t.Fatalf("WorkspaceManifestWriteURL = %+v, %v", mw, err)
 	}
 	if rel, err := client.ReleaseGitKey(ctx, "alice", "ssh-ed25519 AAA"); err != nil || rel != "released" {

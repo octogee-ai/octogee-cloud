@@ -29,6 +29,11 @@ interface PluginConfig {
 
 interface ToolCtx extends WorkspaceToolContext {
   agentId?: unknown;
+  turnToken?: unknown;
+  nativeChannelId?: unknown;
+  turnId?: unknown;
+  runId?: unknown;
+  senderIsOwner?: unknown;
 }
 
 interface PluginRegisterApi {
@@ -41,9 +46,51 @@ const COMMIT_DESCRIPTION = [
   "Commit and push your workspace right now.",
   "Use this to commit and push your work explicitly after finishing a task, completing onboarding, or when the user asks.",
   "When onboarding is finished, use complete_onboarding=true to retire the unmodified stock BOOTSTRAP.md and save setup. No separate delete tool is needed.",
+  "To delete files, name them in delete_paths; the delete is committed together with your other changes.",
   "Edits remain local until you intentionally commit and push.",
   "Returns whether anything was committed and pushed; a clean no-op if there were no changes.",
 ].join(" ");
+
+function optionalTrimmed(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function turnAuthFields(ctx: ToolCtx): {
+  turnToken?: string;
+  channelId?: string;
+  turnId?: string;
+  runId?: string;
+  senderIsOwner?: boolean;
+} {
+  const turnToken = optionalTrimmed(ctx.turnToken);
+  const channelId = optionalTrimmed(ctx.nativeChannelId);
+  const runId = optionalTrimmed(ctx.runId);
+  const turnId = channelId ? (optionalTrimmed(ctx.turnId) ?? runId) : undefined;
+  return {
+    ...(turnToken ? { turnToken } : {}),
+    ...(channelId ? { channelId } : {}),
+    ...(turnId ? { turnId } : {}),
+    ...(channelId && runId ? { runId } : {}),
+    ...(typeof ctx.senderIsOwner === "boolean" ? { senderIsOwner: ctx.senderIsOwner } : {}),
+  };
+}
+
+function formatCommitResponse(
+  result: Awaited<ReturnType<ReturnType<typeof createCommitClient>["commit"]>>,
+  complete: boolean,
+): Record<string, unknown> {
+  return {
+    committed: result.committed,
+    pushed: result.pushed,
+    nothing_to_commit: result.nothingToCommit,
+    commit: result.commit,
+    diverted_blobs: result.divertedBlobs,
+    ...(result.deleted ? { deleted: result.deleted } : {}),
+    ...(complete ? { onboarding_complete: true } : {}),
+  };
+}
 
 export default definePluginEntry({
   id: "octogee-workspace-tools",
@@ -74,6 +121,13 @@ export default definePluginEntry({
               description: "Optional commit message. Defaults to 'agent: workspace commit'.",
             }),
           ),
+          delete_paths: Type.Optional(
+            Type.Array(Type.String({ minLength: 1 }), {
+              maxItems: 50,
+              description:
+                "Exact paths of files or folders to delete, relative to your workspace, without patterns. In a project, saved images and other binary files are deleted too; in the main workspace, their stored copies stay. Only saved content can be deleted, so commit new or edited files first. If any path is refused, nothing is deleted or committed.",
+            }),
+          ),
         }),
         async execute(_toolCallId: string, rawParams: Record<string, unknown>): Promise<unknown> {
           const message = typeof rawParams.message === "string" ? rawParams.message : undefined;
@@ -83,15 +137,15 @@ export default definePluginEntry({
             if (complete && lane.project) {
               throw new WorkspaceToolError("not-coach", "Only a workspace coach can complete onboarding.");
             }
-            const result = await client.commit(ctx.agentId as string, lane.slug, message, lane.project ?? undefined, complete);
-            return jsonResult({
-              committed: result.committed,
-              pushed: result.pushed,
-              nothing_to_commit: result.nothingToCommit,
-              commit: result.commit,
-              diverted_blobs: result.divertedBlobs,
-              ...(complete ? { onboarding_complete: true } : {}),
+            const deletePaths = (rawParams.delete_paths ?? undefined) as string[] | undefined;
+            const result = await client.commit(ctx.agentId as string, lane.slug, {
+              message,
+              project: lane.project ?? undefined,
+              completeOnboarding: complete,
+              deletePaths,
+              ...turnAuthFields(ctx),
             });
+            return jsonResult(formatCommitResponse(result, complete));
           } catch (err) {
             return errorResult(err);
           }

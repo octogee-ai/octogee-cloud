@@ -130,6 +130,35 @@ func TestValidRetryParentAndRollbackScheduleAcceptTimedSteps(t *testing.T) {
 		t.Fatal("post-saved rollback with timed steps rejected by rollbackSchedule")
 	}
 
+	for name, c := range map[string]struct {
+		pod, plannedPod any
+		revision        string
+		checkedAt       int64
+		want            bool
+	}{
+		"complete":                  {"pod-dst-1", "pod-dst-1", strings.Repeat("a", 40), savedAt + 100, true},
+		"another pod":               {"pod-dst-2", "pod-dst-1", strings.Repeat("a", 40), savedAt + 100, false},
+		"no pod":                    {nil, nil, strings.Repeat("a", 40), savedAt + 100, false},
+		"empty pod":                 {"", "", strings.Repeat("a", 40), savedAt + 100, false},
+		"another revision":          {"pod-dst-1", "pod-dst-1", strings.Repeat("c", 40), savedAt + 100, false},
+		"checked before the save":   {"pod-dst-1", "pod-dst-1", strings.Repeat("a", 40), savedAt - 100, false},
+		"checked after the failure": {"pod-dst-1", "pod-dst-1", strings.Repeat("a", 40), failedAt + 100, false},
+	} {
+		prepared := postSaved
+		prepared.Input = maps.Clone(postSaved.Input)
+		prepared.Input["plannedSharedRestore"] = map[string]any{"targetPodUid": c.plannedPod, "targetPodName": "shared-target-0"}
+		prepared.SourceRuntimeRecovery = maps.Clone(postSaved.SourceRuntimeRecovery)
+		prepared.SourceRuntimeRecovery["targetPreflight"] = map[string]any{"targetPodUid": c.pod, "configRevision": c.revision}
+		hist := maps.Clone(postSaved.AttemptHistory[0].(map[string]any))
+		hist["steps"] = slices.Replace(slices.Clone(postSavedSteps), 2, 3,
+			any(map[string]any{"name": "preflight-target", "status": "done", "startedAt": savedAt, "completedAt": c.checkedAt}),
+			any(map[string]any{"name": "prepare-source-exclusion", "status": "failed", "startedAt": c.checkedAt, "completedAt": failedAt}))
+		prepared.AttemptHistory = []any{hist}
+		if got := rollbackSchedule(prepared, transfer); got != c.want {
+			t.Errorf("rollback from prepared, %s: accepted=%v, want %v", name, got, c.want)
+		}
+	}
+
 	for _, badName := range []string{"exclude-source", "restore-target"} {
 		bad := postSaved
 		badSteps := append(slices.Clone(postSavedSteps), map[string]any{"name": badName, "status": "done", "startedAt": failedAt, "completedAt": failedAt})

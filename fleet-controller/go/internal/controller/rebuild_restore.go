@@ -85,7 +85,7 @@ func (r *rebuildRun) verify(ctx context.Context, active bool) error {
 	}
 	if r.automatic {
 		if v["ready"] != true {
-			return errRebuildAck
+			return rebuildAck("target is not ready")
 		}
 		return nil
 	}
@@ -93,33 +93,33 @@ func (r *rebuildRun) verify(ctx context.Context, active bool) error {
 		checks := nestedMap(v, "checks")
 		for _, k := range []string{"customerDir", "configuredBuilderOverlay", "mountMarked", "workspaceGit", "gitRemote"} {
 			if checks[k] != true {
-				return errRebuildAck
+				return rebuildAck("target check " + k)
 			}
 		}
 		hb := r.dr.Heartbeat
 		process := nestedMap(hb, "openclawProcess")
 		mounted, ok := hb["mountedCustomers"].([]any)
 		if !ok || process["state"] != "serving" || !adminapi.RebuiltGuestInstalled(*r.dst, r.dr, r.payload, r.d.now().UnixMilli()) {
-			return errRebuildAck
+			return rebuildAck("target guest is not serving the approved release")
 		}
 		if active {
 			if len(mounted) != 1 || mounted[0] != r.slug {
-				return errRebuildAck
+				return rebuildAck("target does not hold only this tenant")
 			}
 		} else if len(mounted) != 0 || process["migrationId"] != r.mig || nestedMap(hb, "configStatus")["runtimeReady"] != true {
-			return errRebuildAck
+			return rebuildAck("target left its held state early")
 		}
 		return nil
 	}
 	if v["ready"] != true || v["prelaunchState"] != "serving" || v["phase"] != "running" || v["handoffReleased"] != active {
-		return errRebuildAck
+		return rebuildAck("target handoff state")
 	}
 	if active {
 		if v["role"] != "normal" || nestedMap(v, "terminalTarget")["migrationId"] != r.mig {
-			return errRebuildAck
+			return rebuildAck("target is still bound to a move")
 		}
 	} else if v["mode"] != "permitted" || v["role"] != "target" {
-		return errRebuildAck
+		return rebuildAck("target is not permitted for this move")
 	}
 	return nil
 }
@@ -194,7 +194,7 @@ func (r *rebuildRun) restore(ctx context.Context) error {
 			return err
 		}
 		if !sameAgentSet(ids, ack["agentIds"]) {
-			return errRebuildAck
+			return rebuildAck("target scheduler " + phase + " covers other agents")
 		}
 		return nil
 	}
@@ -237,7 +237,7 @@ func (r *rebuildRun) restore(ctx context.Context) error {
 				return err
 			}
 			if ack["resumed"] != true {
-				return errRebuildAck
+				return rebuildAck("target resume")
 			}
 			return r.milestone(ctx, "activated", "targetServingAt")
 		}
@@ -270,7 +270,7 @@ func (r *rebuildRun) restore(ctx context.Context) error {
 			}
 			failed, ok := ack["failed"].([]any)
 			if !ok || ack["op"] != "restore" || len(failed) != 0 || number(ack["created"])+number(ack["existing"]) != int64(len(plan.Declarations)) {
-				return errRebuildAck
+				return rebuildAck("target schedule restore")
 			}
 		}
 		return r.tx(ctx, func(tx *platformstate.Store) error {

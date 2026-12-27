@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 const defaultCell = "agent_store_01"
@@ -157,7 +158,7 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 			return errors.New("gateway login has a different owner")
 		}
 	}
-	if err := lock("shared-catalog"); err != nil {
+	if err := migration.LockSharedCatalog(ctx, tx); err != nil {
 		return err
 	}
 	var db, admin string
@@ -335,13 +336,14 @@ func (d *deploymentReconciler) prepareGateway(ctx context.Context, root platform
 		}
 		return nil
 	}
+	ns := d.effectiveGatewayNS(ctx)
 	auth := kube.AuthSecretEnsurer{Client: d.k8s}
-	token, err := auth.EnsureGatewayAuthSecret(ctx, d.namespace, s.id, "", "")
+	token, err := auth.EnsureGatewayAuthSecret(ctx, ns, s.id, "", "")
 	if err != nil {
 		return errors.New("gateway authentication unavailable")
 	}
 	name := kube.DefaultGatewayAuthSecretName(s.id)
-	obj, ok, err := d.k8s.GetResource(ctx, "v1", "Secret", d.namespace, name)
+	obj, ok, err := d.k8s.GetResource(ctx, "v1", "Secret", ns, name)
 	if err != nil || !ok {
 		return errors.New("gateway secret unavailable")
 	}
@@ -362,7 +364,7 @@ func (d *deploymentReconciler) prepareGateway(ctx context.Context, root platform
 	if err := check(); err != nil {
 		return err
 	}
-	path, err := kube.ResourcePath("v1", "Secret", d.namespace, name)
+	path, err := kube.ResourcePath("v1", "Secret", ns, name)
 	if err != nil {
 		return err
 	}
@@ -483,6 +485,9 @@ func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error)
 			return err
 		}
 		if exists {
+			if err := migration.LockSharedCatalog(ctx, tx); err != nil {
+				return err
+			}
 			if err := exec("REVOKE CREATE ON DATABASE " + pgx.Identifier{s.scope}.Sanitize() + " FROM " + pgx.Identifier{name}.Sanitize()); err != nil {
 				return err
 			}

@@ -149,6 +149,9 @@ llmBroker:
   prepaidCreditMarkupMultiplier: "1.25"
 
 networkPolicy:
+  # Disposable custom namespaces opt out of default-deny NetworkPolicies unless
+  # networkPolicy.controlPlaneCidr and networkPolicy.privateServicesCidr are set.
+  enforceDefaultDeny: false
   agentStorePostgresCidr: "__AGENT_STORE_POSTGRES_CIDR__"
 
 gatewayFleet:

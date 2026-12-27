@@ -31,18 +31,19 @@ type SurgePodSnapshot struct {
 
 type SurgePodHealth struct {
 	boundToPod               bool
-	StartedAt                int64    `json:"-"`
-	HeldGeneration           int      `json:"-"`
-	HeldMigrationID          string   `json:"-"`
-	AttemptFencing           bool     `json:"rsyncAttemptFencing,omitempty"`
-	Status                   string   `json:"status"`
-	Version                  string   `json:"version"`
-	FleetSignatureCapability string   `json:"fleetSignatureCapability"`
-	HandoffReleased          bool     `json:"handoffReleased"`
-	PrelaunchState           string   `json:"prelaunchState"`
-	MountedCustomers         []string `json:"mountedCustomers"`
-	MigratingIn              []string `json:"migratingIn,omitempty"`
-	TerminalTarget           *string  `json:"terminalTarget,omitempty"`
+	StartedAt                int64             `json:"-"`
+	HeldGeneration           int               `json:"-"`
+	HeldMigrationID          string            `json:"-"`
+	AttemptFencing           bool              `json:"rsyncAttemptFencing,omitempty"`
+	Status                   string            `json:"status"`
+	Version                  string            `json:"version"`
+	FleetSignatureCapability string            `json:"fleetSignatureCapability"`
+	HandoffReleased          bool              `json:"handoffReleased"`
+	PrelaunchState           string            `json:"prelaunchState"`
+	MountedCustomers         []string          `json:"mountedCustomers"`
+	MigratingIn              []string          `json:"migratingIn,omitempty"`
+	FinishedImports          map[string]string `json:"-"`
+	TerminalTarget           *string           `json:"terminalTarget,omitempty"`
 }
 
 type SurgeAssignment struct {

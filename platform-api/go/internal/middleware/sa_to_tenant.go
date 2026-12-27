@@ -233,16 +233,26 @@ func MapComputeInstanceToTenant(ctx context.Context, store TenantStateReader, in
 }
 
 func MapSAToTenant(ctx context.Context, store TenantStateReader, id ServiceAccountIdentity, expectedNamespace string) (SaToTenantResult, error) {
+	return MapSAToTenantWithGatewayNamespace(ctx, store, id, expectedNamespace, "")
+}
+
+func MapSAToTenantWithGatewayNamespace(ctx context.Context, store TenantStateReader, id ServiceAccountIdentity, expectedNamespace, gatewayNamespace string) (SaToTenantResult, error) {
 	if expectedNamespace == "" {
 		expectedNamespace = "octogee"
 	}
-	if id.Namespace != expectedNamespace {
+	gatewayNamespace = strings.TrimSpace(gatewayNamespace)
+	inControlPlaneNS := id.Namespace == expectedNamespace
+	inGatewayNS := gatewayNamespace != "" && id.Namespace == gatewayNamespace
+	if !inControlPlaneNS && !inGatewayNS {
 		return SaToTenantResult{Result: BindingNSMismatch}, nil
 	}
 	if id.SAName == sharedGatewaySAName {
 		return SaToTenantResult{Result: BindingSharedGateway}, nil
 	}
 	if actor := platformActorFromSA(id.SAName); actor != "" {
+		if !inControlPlaneNS {
+			return SaToTenantResult{Result: BindingNSMismatch}, nil
+		}
 		return SaToTenantResult{
 			Attached: true,
 			Result:   BindingOKPlatform,
@@ -290,6 +300,10 @@ func MapSAToTenant(ctx context.Context, store TenantStateReader, id ServiceAccou
 }
 
 func MapReviewToTenant(ctx context.Context, store TenantStateReader, review ExtendedReviewResult, expectedNamespace string) (SaToTenantResult, error) {
+	return MapReviewToTenantWithGatewayNamespace(ctx, store, review, expectedNamespace, "")
+}
+
+func MapReviewToTenantWithGatewayNamespace(ctx context.Context, store TenantStateReader, review ExtendedReviewResult, expectedNamespace, gatewayNamespace string) (SaToTenantResult, error) {
 	if expectedNamespace == "" {
 		expectedNamespace = "octogee"
 	}
@@ -299,9 +313,9 @@ func MapReviewToTenant(ctx context.Context, store TenantStateReader, review Exte
 		}
 		return MapComputeInstanceToTenant(ctx, store, review.ComputeInstance.InstanceID)
 	}
-	return MapSAToTenant(ctx, store, ServiceAccountIdentity{
+	return MapSAToTenantWithGatewayNamespace(ctx, store, ServiceAccountIdentity{
 		Namespace: review.Namespace,
 		SAName:    review.SAName,
 		PodUID:    review.PodUID,
-	}, expectedNamespace)
+	}, expectedNamespace, gatewayNamespace)
 }
