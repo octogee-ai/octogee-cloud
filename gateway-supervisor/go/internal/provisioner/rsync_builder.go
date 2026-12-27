@@ -322,8 +322,8 @@ func (m *MigrationHTTPState) initialExportClaim(ctx context.Context, scope trans
 		m.Log("[native-sync] waiting for source provisioning")
 	}
 	for m.Runtime.ActiveProvisioning() != 0 {
-		if err := sleepCtx(wait, 50*time.Millisecond); err != nil {
-			return transferClaim{}, err
+		if sleepCtx(wait, 50*time.Millisecond) != nil {
+			return transferClaim{}, busy
 		}
 	}
 	current, err := m.awaitClaim(wait, scope, true)

@@ -629,10 +629,15 @@ func (m *MigrationHTTPState) exportSources(ctx context.Context, p transferReques
 }
 
 func authorityRefusal(err error, refused string) string {
-	if platformUnavailable(err) {
+	var busy *provisioningBuilder
+	switch {
+	case errors.As(err, &busy):
+		return "source-authority-busy"
+	case platformUnavailable(err):
 		return "source-authority-unavailable"
+	default:
+		return refused
 	}
-	return refused
 }
 
 func inventoryRefusal(err error) string {

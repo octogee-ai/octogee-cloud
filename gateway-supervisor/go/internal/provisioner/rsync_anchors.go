@@ -42,18 +42,19 @@ func (m *MigrationHTTPState) awaitClaim(ctx context.Context, scope transferScope
 	if scope.mode != "keys" && scope.mode != "pre" || strings.HasPrefix(scope.migration, "surge-") {
 		return m.transferClaim(ctx, scope, source)
 	}
-	start := time.Now()
+	window, cancel := context.WithTimeout(ctx, platformRetryWindow)
+	defer cancel()
 	for first := true; ; first = false {
-		attempt, cancel := context.WithTimeout(ctx, platformReadLimit)
+		attempt, done := context.WithTimeout(window, platformReadLimit)
 		claim, err := m.transferClaim(attempt, scope, source)
-		cancel()
-		if !platformUnavailable(err) || time.Since(start) >= platformRetryWindow {
+		done()
+		if !platformUnavailable(err) {
 			return claim, err
 		}
 		if first && m.Log != nil {
 			m.Log("[native-sync] waiting for the platform")
 		}
-		if sleepCtx(ctx, platformRetryPause) != nil {
+		if sleepCtx(window, platformRetryPause) != nil {
 			return claim, err
 		}
 	}

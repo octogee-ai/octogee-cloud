@@ -25,7 +25,7 @@ func (m *MigrationHTTPState) syncFailure(stage string, err error) {
 	}
 	switch stage {
 	case "prepare", "prepare-prelaunch-preparing", "prepare-gate-starting", "prepare-hydrate-unavailable", "prepare-not-released",
-		"source-authority", "source-authority-refused", "source-authority-unavailable", "source-authority-changed",
+		"source-authority", "source-authority-refused", "source-authority-unavailable", "source-authority-busy", "source-authority-changed",
 		"source-inventory-path", "source-inventory-type", "source-inventory-limit", "source-inventory-missing", "source-inventory-unreadable",
 		"manifest", "detach", "send", "receive",
 		"anchor-export", "source-schema", "anchor-snapshot", "copy", "portable-export",

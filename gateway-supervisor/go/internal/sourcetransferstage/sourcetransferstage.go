@@ -500,7 +500,8 @@ func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, e
 }
 
 // AdmitLiveSourceTree accepts that a working owner removes entries below a
-// source during the check. Only a copy that a later strict one completes may use it.
+// source during the check, but not the source itself. Only a copy that a later
+// strict one completes may use it.
 func AdmitLiveSourceTree(root, slug string, sources []TransferSource) (int64, int, error) {
 	return admitSourceTree(root, slug, sources, true)
 }
@@ -576,22 +577,33 @@ func admitSourceTree(root, slug string, sources []TransferSource, live bool) (in
 		if filepath.Clean(src.Cwd) != canonical || !owned || badSegment {
 			return 0, 0, TreeRefusal{"path", "foreign source path"}
 		}
-		cur := canonical
-		for _, p := range parts {
-			cur = filepath.Join(cur, p)
-			info, err := os.Lstat(cur)
-			if err != nil {
-				return 0, 0, err
-			}
-			if !info.IsDir() {
-				return 0, 0, TreeRefusal{"path", "source ancestor is not a directory"}
-			}
+		if err := requireSourceDir(canonical, parts); err != nil {
+			return 0, 0, err
 		}
 		if err := walk(filepath.Join(canonical, src.Path)); err != nil {
 			return 0, 0, err
 		}
+		if live {
+			if err := requireSourceDir(canonical, parts); err != nil {
+				return 0, 0, err
+			}
+		}
 	}
 	return bytesCount, filesCount, nil
+}
+
+func requireSourceDir(root string, parts []string) error {
+	for _, part := range parts {
+		root = filepath.Join(root, part)
+		info, err := os.Lstat(root)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return TreeRefusal{"path", "source ancestor is not a directory"}
+		}
+	}
+	return nil
 }
 
 func validateSourceConfigFiles(root, configPath string) error {
