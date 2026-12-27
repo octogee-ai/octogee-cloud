@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"golang.org/x/sys/unix"
 	"io"
 	"net/http"
 	"os"
@@ -17,15 +18,20 @@ import (
 
 type fenceOps struct {
 	*countingSharedMountOps
-	onQuery func()
-	onRead  func(string)
+	onQuery   func()
+	onRead    func(string)
+	afterRead func(string)
 }
 
 func (o fenceOps) ReadPostgresAgentAnchor(ctx context.Context, file string) (*runtimerestore.PostgresAnchor, error) {
 	if o.onRead != nil {
 		o.onRead(file)
 	}
-	return o.countingSharedMountOps.ReadPostgresAgentAnchor(ctx, file)
+	a, err := o.countingSharedMountOps.ReadPostgresAgentAnchor(ctx, file)
+	if o.afterRead != nil {
+		o.afterRead(file)
+	}
+	return a, err
 }
 func (o fenceOps) QueryPostgresStore(ctx context.Context, a runtimerestore.PostgresAnchor, sql string) ([]map[string]any, error) {
 	if o.onQuery != nil {
@@ -124,6 +130,113 @@ func TestProjectStoreFences(t *testing.T) {
 			t.Fatal("deletion during ownership check accepted")
 		}
 	})
+	t.Run("inactive", func(t *testing.T) {
+		defer func() { state.InactiveProjectAgentIDs = nil }()
+		l.mountAnchorOps = fenceOps{countingSharedMountOps: ops, onQuery: func() { state.InactiveProjectAgentIDs = []string{first.AgentID} }}
+		if _, err := l.projectMountSnapshot(ctx, snap, false); err == nil {
+			t.Fatal("inactive project still admitted")
+		}
+	})
+	t.Run("final-read", func(t *testing.T) {
+		defer func() { state.ProjectStoreGenerations[first.AgentID] = "current" }()
+		count := 0
+		l.mountAnchorOps = fenceOps{countingSharedMountOps: ops, afterRead: func(path string) {
+			if path == other {
+				count++
+				if count == 2 {
+					state.ProjectStoreGenerations[first.AgentID] = "new"
+				}
+			}
+		}}
+		if _, err := l.projectMountSnapshot(ctx, snap, false); count != 2 || err == nil {
+			t.Fatal("changed generation accepted after final read", err)
+		}
+	})
+	for _, test := range []string{"proof-write", "proof-batch"} {
+		t.Run(test, func(t *testing.T) {
+			seal := func(path string, a fleetbroker.AgentAnchor, gen string) {
+				write(path, a)
+				st, err := os.Stat(path)
+				must(err)
+				must(unix.Setxattr(path, birthAttr, birthTag(st, gen, a.Schema+"/"+a.StoreID), 0))
+			}
+			seal(file, first, "current")
+			seal(other, second, "other")
+			l.mountAnchorOps = ops
+			if proofs, err := l.projectStoreBirths(ctx, root, snap, state.Anchors, nil); err != nil || len(proofs) != 2 {
+				t.Fatal("missing control proofs", err)
+			}
+			l.mountAnchorOps = fenceOps{countingSharedMountOps: ops, afterRead: func(path string) {
+				if test == "proof-write" && path == file {
+					must(os.WriteFile(file, []byte("replaced"), 0600))
+				}
+				if test == "proof-batch" && path == other {
+					must(os.Rename(file, file+".displaced"))
+					write(file, first)
+				}
+			}}
+			if proofs, err := l.projectStoreBirths(ctx, root, snap, state.Anchors, nil); err == nil || len(proofs) != 0 {
+				t.Fatal("returned stale registration proof", err)
+			}
+		})
+	}
+	t.Run("same-registration", func(t *testing.T) {
+		dest := runtimerestore.AgentStorePath(filepath.Join(root, "race"), first.AgentID)
+		before := state
+		before.Anchors = []fleetbroker.AgentAnchor{second}
+		l.mountAnchorOps = ops
+		l.birthInit = func(_ context.Context, dir, id string) error {
+			write(filepath.Join(dir, filepath.Base(dest)), first)
+			return nil
+		}
+		err := l.stageProjectBirth(ctx, dest, first.AgentID, "current", func() error {
+			if untouchedProjectStore(dest) {
+				return nil
+			}
+			return l.projectGenerationCurrent(ctx, snap, first.AgentID, before)
+		})
+		if err != nil || untouchedProjectStore(dest) {
+			t.Fatal("lost concurrently registered store", err)
+		}
+	})
+	t.Run("restart", func(t *testing.T) {
+		dest := runtimerestore.AgentStorePath(filepath.Join(root, "restart"), first.AgentID)
+		starts := 0
+		fresh := func() *LifecycleService {
+			return &LifecycleService{mountAnchorOps: ops, birthInit: func(_ context.Context, dir, id string) error {
+				starts++
+				write(filepath.Join(dir, filepath.Base(dest)), first)
+				return nil
+			}}
+		}
+		// Unwind immediately after the rename without running post-rename validation.
+		func() {
+			defer func() {
+				if recover() != "interrupted" {
+					t.Fatal("did not reach publication")
+				}
+			}()
+			_ = fresh().stageProjectBirth(ctx, dest, first.AgentID, "prior", func() error {
+				if !untouchedProjectStore(dest) {
+					panic("interrupted")
+				}
+				return nil
+			})
+		}()
+		must(fresh().stageProjectBirth(ctx, dest, first.AgentID, "current", ctx.Err))
+		if starts != 2 || untouchedProjectStore(dest) {
+			t.Fatal("stale publication blocked replacement after restart")
+		}
+	})
+	t.Run("resume-detached", func(t *testing.T) {
+		c := transferClaim{}
+		c.roster.Anchors = []fleetbroker.AgentAnchor{{AgentID: "octogee-alice-coach"}, first}
+		custody := transferCustody{snapshot: &BrokerUserSnapshot{Slug: "alice", UID: "u1"}}
+		custody.retainUnmounted(&c.roster)
+		if _, err := c.activeRoster(map[string]string{"octogee-alice-coach": "home"}); err != nil || len(c.roster.Anchors) != 2 {
+			t.Fatal("detached store blocked resume", err)
+		}
+	})
 	for _, mode := range []string{"replacement", "rewrite"} {
 		t.Run(mode, func(t *testing.T) {
 			write(file, first)
@@ -145,5 +258,34 @@ func TestProjectStoreFences(t *testing.T) {
 				t.Fatal("earlier store changed while reading final anchor", err)
 			}
 		})
+	}
+}
+
+type stoppingSource struct {
+	GatewayRPCClient
+	stopped string
+}
+
+func (r *stoppingSource) AgentsDetach(_ context.Context, id string) error {
+	r.stopped = id
+	return errRefuseStage
+}
+
+func TestDetachUnservedSource(t *testing.T) {
+	plan, root, sources := anchorTransferFixture(t)
+	const project = "octogee-alice-proj-p1-coach"
+	old := plan.Anchors[0].AgentID
+	plan.Anchors[0].AgentID = project
+	if err := os.Rename(filepath.Join(root, "agents", old), filepath.Join(root, "agents", project)); err != nil {
+		t.Fatal(err)
+	}
+	sources[0].Path = filepath.Join("agents", project)
+	rpc := &stoppingSource{}
+	l := NewLifecycleService("src", "shared", root, false, "", nil, rpc, NewRuntimeTracker(), func(string) string { return "" }, func(string) {})
+	m := &MigrationHTTPState{GatewayID: "src", OpenClawDir: root, Lifecycle: l, Runtime: l.Runtime, RPC: rpc}
+	claim := transferClaim{roster: fleetbroker.AgentAnchorsResponse{Anchors: plan.Anchors, InactiveProjectAgentIDs: []string{project}}}
+	err := m.stageSourceFiles(t.Context(), claim, t.TempDir(), sources, plan, nil)
+	if rpc.stopped != project || !errors.Is(err, errRefuseStage) {
+		t.Fatal("transfer did not require source detachment", rpc.stopped, err)
 	}
 }

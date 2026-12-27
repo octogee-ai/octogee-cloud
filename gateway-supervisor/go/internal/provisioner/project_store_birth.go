@@ -28,6 +28,12 @@ func birthTag(st os.FileInfo, generation, payload string) []byte {
 // an identity copied into an unregistered store.
 func (l *LifecycleService) projectStoreBirths(ctx context.Context, root string, snap *BrokerUserSnapshot, verified, recorded []fleetbroker.AgentAnchor) (map[string]string, error) {
 	var proofs map[string]string
+	var batch []projectStoreCheck
+	defer func() {
+		for _, check := range batch {
+			check.file.Close()
+		}
+	}()
 	err := l.visitProjectBirths(root, snap, func(_ int, id, store, generation string) error {
 		for _, a := range verified {
 			if id != a.AgentID || slices.Contains(recorded, a) {
@@ -37,7 +43,12 @@ func (l *LifecycleService) projectStoreBirths(ctx context.Context, root string, 
 			if err != nil {
 				return err
 			}
-			defer f.Close()
+			check := projectStoreCheck{file: f, path: store}
+			if err := unix.Fstat(int(f.Fd()), &check.stat); err != nil {
+				f.Close()
+				return err
+			}
+			batch = append(batch, check)
 			st, err := f.Stat()
 			if err != nil || !st.Mode().IsRegular() {
 				return errRefuseStage
@@ -76,7 +87,18 @@ func (l *LifecycleService) projectStoreBirths(ctx context.Context, root string, 
 		}
 		return nil
 	})
-	return proofs, err
+	if err != nil {
+		return nil, err
+	}
+	for _, check := range batch {
+		if !check.unchanged() {
+			return nil, errRefuseStage
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return proofs, nil
 }
 
 func (l *LifecycleService) visitProjectBirths(root string, snap *BrokerUserSnapshot, visit func(i int, id, store, generation string) error) error {
@@ -137,7 +159,7 @@ func checkProjectGenerations(snap *BrokerUserSnapshot, registered fleetbroker.Ag
 			continue
 		}
 		id := "octogee-" + snap.Slug + "-proj-" + p.ProjectID + "-coach"
-		if slices.Contains(registered.RemovedProjectAgentIDs, id) {
+		if slices.Contains(registered.RemovedProjectAgentIDs, id) || slices.Contains(registered.ArchivedAgentIDs, id) || slices.Contains(registered.InactiveProjectAgentIDs, id) {
 			return errRefuseStage
 		}
 		current, present := registered.ProjectStoreGenerations[id]
@@ -205,7 +227,7 @@ func (l *LifecycleService) projectRoster(ctx context.Context, snap *BrokerUserSn
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if drift != nil {
+			if drift != nil && err != nil {
 				return drift
 			}
 			if err != nil {
@@ -238,7 +260,13 @@ func (l *LifecycleService) projectRoster(ctx context.Context, snap *BrokerUserSn
 	if err != nil {
 		return nil, err
 	}
-	// Recheck authority after the last slow ownership query, even for
+	// Pin every descriptor until all local readers have finished.
+	for _, check := range final {
+		if err := check.verify(); err != nil {
+			return nil, err
+		}
+	}
+	// Recheck authority after all blocking reads, even for
 	// legacy stores that did not require a local birth receipt.
 	if l.Isolated && !prepare && l.Broker != nil {
 		latest, err := l.Broker.Base.ReadAgentAnchors(ctx, projectMountRead(snap))
@@ -254,12 +282,6 @@ func (l *LifecycleService) projectRoster(ctx context.Context, snap *BrokerUserSn
 			if (i < 0) != (j < 0) || (i >= 0 && anchors[i] != latest.Anchors[j]) {
 				return nil, errRefuseStage
 			}
-		}
-	}
-	// Pin every descriptor until all local readers have finished.
-	for _, check := range final {
-		if err := check.verify(); err != nil {
-			return nil, err
 		}
 	}
 	for _, check := range final {

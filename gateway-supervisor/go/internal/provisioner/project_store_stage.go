@@ -53,7 +53,14 @@ func (l *LifecycleService) initializeProjectStore(ctx context.Context, dir, id s
 }
 
 func untouchedProjectStore(path string) bool {
-	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	return noProjectSidecars(path)
+}
+
+func noProjectSidecars(path string) bool {
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 		if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
 			return false
 		}
@@ -68,9 +75,6 @@ func untouchedProjectStore(path string) bool {
 func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, generation string, current func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if !untouchedProjectStore(store) {
-		return nil
 	}
 	parent := filepath.Dir(store)
 	if err := os.MkdirAll(parent, 0700); err != nil {
@@ -89,6 +93,14 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	parentInfo, err := base.Stat()
 	if err != nil {
 		return err
+	}
+	if !untouchedProjectStore(store) {
+		if err := l.recoverPublication(base, store, generation, current); err != nil {
+			return err
+		}
+		if !untouchedProjectStore(store) {
+			return nil
+		}
 	}
 	stage := filepath.Join(parent, fmt.Sprintf(".octogee-birth-%x", sha256.Sum256([]byte(generation))))
 	path := filepath.Join(stage, filepath.Base(store))
@@ -199,10 +211,8 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	if st.Size() == 0 {
 		return errRefuseStage
 	}
-	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-		if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
-			return errRefuseStage
-		}
+	if !noProjectSidecars(path) {
+		return errRefuseStage
 	}
 	// Once initialization has committed a local anchor, finish sealing it
 	// even if the mount was canceled. Only this private recovery step gets
@@ -274,8 +284,22 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := publishNewStore(int(lock.Fd()), int(base.Fd()), name); err != nil {
+	gen := sha256.Sum256([]byte(generation))
+	mark := publicationMark(check.stat, gen[:], bound)
+	if err := unix.Fsetxattr(int(base.Fd()), publishAttr, mark, 0); err != nil {
 		return err
+	}
+	if err := base.Sync(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !currentDirs() || !check.unchanged() || !noProjectSidecars(path) || !untouchedProjectStore(store) {
+		return errRefuseStage
+	}
+	if err := publishNewStore(int(lock.Fd()), int(base.Fd()), name); err != nil {
+		return errors.Join(err, clearPublication(base))
 	}
 	// Close the gap between the broker read and rename. Return only our
 	// own, unchanged file to the locked stage, never overwrite a contender.
@@ -283,8 +307,13 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	if err := unix.Fstat(fd, &check.stat); err != nil {
 		return err
 	}
-	if err := current(); err != nil {
-		if !currentDirs() || !check.unchanged() {
+	err = current()
+	var registered *registeredProject
+	if errors.As(err, &registered) && registered.anchor == a {
+		err = nil
+	}
+	if err != nil {
+		if !currentDirs() || !check.unchanged() || !noProjectSidecars(store) {
 			return errors.Join(err, errRefuseStage)
 		}
 		rollback := publishNewStore(int(base.Fd()), int(lock.Fd()), name)
@@ -294,6 +323,9 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 		return errRefuseStage
 	}
 	if err := errors.Join(lock.Sync(), base.Sync()); err != nil {
+		return err
+	}
+	if err := clearPublication(base); err != nil {
 		return err
 	}
 	if !fresh {
@@ -307,11 +339,17 @@ func (l *LifecycleService) projectGenerationCurrent(ctx context.Context, snap *B
 	if err != nil {
 		return err
 	}
-	if fresh.Anchors == nil || fresh.Migration != nil || slices.ContainsFunc(fresh.Anchors, func(a fleetbroker.AgentAnchor) bool { return a.AgentID == id }) {
+	if fresh.Anchors == nil || fresh.Migration != nil {
 		return errRefuseStage
 	}
 	if !l.Isolated && (previous.Assignment == nil || fresh.Assignment == nil || fresh.Assignment.UID != snap.UID || fresh.Assignment.State != "serving" || fresh.Assignment.RestorePending || fresh.Assignment.Epoch != previous.Assignment.Epoch) {
 		return errRefuseStage
 	}
-	return checkProjectGenerations(snap, fresh)
+	if err := checkProjectGenerations(snap, fresh); err != nil {
+		return err
+	}
+	if i := slices.IndexFunc(fresh.Anchors, func(a fleetbroker.AgentAnchor) bool { return a.AgentID == id }); i >= 0 {
+		return &registeredProject{fresh.Anchors[i]}
+	}
+	return nil
 }

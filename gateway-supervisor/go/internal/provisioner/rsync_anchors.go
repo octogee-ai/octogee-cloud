@@ -263,16 +263,23 @@ func (c transferClaim) activeRoster(dirs map[string]string) ([]fleetbroker.Agent
 }
 
 func (s transferCustody) retainUnmounted(roster *fleetbroker.AgentAnchorsResponse) {
-	for _, anchor := range roster.Anchors {
-		if s.archived[anchor.AgentID] {
-			roster.ArchivedAgentIDs = append(roster.ArchivedAgentIDs, anchor.AgentID)
-		} else if s.snapshot != nil {
-			for _, agent := range s.snapshot.ProjectAgents {
-				if !agent.Active() && identity.IsValidProjectID(agent.ProjectID) && anchor.AgentID == "octogee-"+s.snapshot.Slug+"-proj-"+agent.ProjectID+"-coach" {
-					roster.InactiveProjectAgentIDs = append(roster.InactiveProjectAgentIDs, anchor.AgentID)
-					break
-				}
+	serving := map[string]bool{}
+	if s.snapshot != nil {
+		for _, agent := range s.snapshot.ProjectAgents {
+			if agent.Active() && identity.IsValidProjectID(agent.ProjectID) {
+				serving["octogee-"+s.snapshot.Slug+"-proj-"+agent.ProjectID+"-coach"] = true
 			}
 		}
 	}
+	for _, anchor := range roster.Anchors {
+		id := anchor.AgentID
+		if s.archived[id] {
+			roster.ArchivedAgentIDs = append(roster.ArchivedAgentIDs, id)
+		} else if s.snapshot != nil && identity.ParseAgentID(id).Kind == identity.AgentKindProject && sysconfig.AgentIDBelongsToConfigOwner(id, s.snapshot.Slug) && !serving[id] {
+			// A detached agent can disappear entirely from the snapshot.
+			roster.InactiveProjectAgentIDs = append(roster.InactiveProjectAgentIDs, id)
+		}
+	}
+	slices.Sort(roster.InactiveProjectAgentIDs)
+	slices.Sort(roster.ArchivedAgentIDs)
 }
