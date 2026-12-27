@@ -3,12 +3,13 @@ package openshellruntime_test
 import (
 	"context"
 	"errors"
-	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
-	live "github.com/octogee-ai/octogee-cloud/core/go/openshellruntime"
-	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
+	live "github.com/octogee-ai/octogee-cloud/core/go/openshellruntime"
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
 
 type inventoryProbe struct {

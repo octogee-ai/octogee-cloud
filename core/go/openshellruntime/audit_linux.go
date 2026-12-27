@@ -20,7 +20,7 @@ func (r *Runtime) AuditPlacement(ctx context.Context, q Request) (usage.AuditRec
 		w := r.state
 		// Bound inventory like the provider preflight. A slow provider
 		// cannot consume the rest of the lease doing an audit.
-		probe, cancel := boundedProbe(leased, 3*time.Second)
+		probe, cancel := boundedProbe(leased, usage.AuditCheckLimit)
 		defer cancel()
 		from := time.Now()
 		p, err := w.admit(probe, q)

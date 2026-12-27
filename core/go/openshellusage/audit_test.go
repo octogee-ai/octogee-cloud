@@ -3,8 +3,9 @@ package openshellusage_test
 import (
 	"encoding/json/v2"
 	"fmt"
-	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 	"testing"
+
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
 
 func TestAuditReceiptMatchesPreUpgradeClaim(t *testing.T) {
@@ -15,12 +16,12 @@ func TestAuditReceiptMatchesPreUpgradeClaim(t *testing.T) {
 	}
 	digest, err := receipt.Runtime().Binding()
 	if err != nil || fmt.Sprintf("%x", digest) != "85909c5a83dec1f541fda9d8f971b9600c3b2cefd1ba06123a26535b308a9349" {
-		t.Fatal("existing session could be claimed again", err)
+		t.Fatal("lost the pre-upgrade assignment binding", err)
 	}
 	for _, mutate := range []func(*usage.AuditReceipt){
 		func(a *usage.AuditReceipt) { a.Kind = "customer" },
 		func(a *usage.AuditReceipt) { a.ToMS = a.FromMS - 1 },
-		func(a *usage.AuditReceipt) { a.ToMS = a.FromMS + 30_001 },
+		func(a *usage.AuditReceipt) { a.ToMS = a.FromMS + 3_001 },
 		func(a *usage.AuditReceipt) { a.FromMS = 0 },
 		func(a *usage.AuditReceipt) { a.SessionID = "" },
 		func(a *usage.AuditReceipt) { a.Epoch = 0 },

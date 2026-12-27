@@ -4,11 +4,15 @@ import (
 	"crypto/sha256"
 	"encoding/json/v2"
 	"regexp"
+	"time"
 
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
 )
 
-const PlacementAudit = "controller-placement-audit-v1"
+const (
+	PlacementAudit  = "controller-placement-audit-v1"
+	AuditCheckLimit = 3 * time.Second
+)
 
 // TrustedRuntime is the immutable TEST controller configuration. Keep the
 // field order and encoding of the original claim across upgrades.
@@ -69,5 +73,5 @@ func (a AuditReceipt) Runtime() TrustedRuntime {
 }
 
 func (a AuditReceipt) Valid() bool {
-	return a.Kind == PlacementAudit && a.FromMS > 0 && a.ToMS >= a.FromMS && a.ToMS-a.FromMS <= 30_000 && a.Runtime().Valid()
+	return a.Kind == PlacementAudit && a.FromMS > 0 && a.ToMS >= a.FromMS && a.ToMS-a.FromMS <= AuditCheckLimit.Milliseconds() && a.Runtime().Valid()
 }
