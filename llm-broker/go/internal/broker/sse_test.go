@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -632,6 +633,15 @@ func TestSSEUsageCollectorIntermediateUsageDoesNotSuppressAbortEstimate(t *testi
 			wantMinEstOut: 100,
 		},
 		{
+			name:     "single intermediate chat chunk with 400 visible chars and cumulative usage followed by immediate abort",
+			provider: model.ProviderOpenRouter,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"id":"c1_single","choices":[{"index":0,"delta":{"content":"` + more + `"},"finish_reason":null}],"usage":{"prompt_tokens":10,"completion_tokens":2}}`,
+			},
+			wantExactOut: 100,
+		},
+		{
 			name:     "chat terminal usage with finish_reason",
 			provider: model.ProviderOpenRouter,
 			path:     chatCompletionsPath,
@@ -746,20 +756,195 @@ func TestSSEUsageCollectorIntermediateUsageDoesNotSuppressAbortEstimate(t *testi
 }
 
 func TestSSEUsageCollectorGeminiFunctionCallOutputAccounting(t *testing.T) {
-	largeContent := strings.Repeat("z", 4000)
-	collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderVertex, chatCompletionsPath))
-	ev := `{"candidates":[{"content":{"parts":[{"text":"ok"},{"functionCall":{"name":"write_file","args":{"path":"a.go","content":"` + largeContent + `"}}}]},"finishReason":null}]}`
-	if err := collector.Push([]byte("data: " + ev + "\n\n")); err != nil {
-		t.Fatalf("push: %v", err)
-	}
-	collector.Finish()
+	t.Run("large functionCall args reflected in fallback estimate", func(t *testing.T) {
+		largeContent := strings.Repeat("z", 4000)
+		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderVertex, chatCompletionsPath))
+		ev := `{"candidates":[{"content":{"parts":[{"text":"ok"},{"functionCall":{"name":"write_file","args":{"path":"a.go","content":"` + largeContent + `"}}}]},"finishReason":null}]}`
+		if err := collector.Push([]byte("data: " + ev + "\n\n")); err != nil {
+			t.Fatalf("push: %v", err)
+		}
+		collector.Finish()
 
-	if collector.EmittedOutputChars < 4000 {
-		t.Fatalf("emitted output chars = %d, want >= 4000", collector.EmittedOutputChars)
-	}
-	metered := collector.ToMeteredUsage(true, 400)
-	if metered.Usage == nil || metered.Usage.OutputTokens < 1000 {
-		t.Fatalf("expected output tokens reflecting serialized functionCall args (>=1000), got %+v", metered.Usage)
+		if collector.EmittedOutputChars < 4000 {
+			t.Fatalf("emitted output chars = %d, want >= 4000", collector.EmittedOutputChars)
+		}
+		metered := collector.ToMeteredUsage(true, 400)
+		if metered.Usage == nil || metered.Usage.OutputTokens < 1000 {
+			t.Fatalf("expected output tokens reflecting serialized functionCall args (>=1000), got %+v", metered.Usage)
+		}
+	})
+
+	t.Run("literal HTML characters in functionCall args are not inflated 6x", func(t *testing.T) {
+		htmlPayload := strings.Repeat("<>&", 400) // 1200 chars; HTML-escaped would be 7200 chars
+		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderVertex, chatCompletionsPath))
+		ev := `{"candidates":[{"content":{"parts":[{"functionCall":{"name":"write_html","args":{"html":"` + htmlPayload + `"}}}]},"finishReason":null}]}`
+		if err := collector.Push([]byte("data: " + ev + "\n\n")); err != nil {
+			t.Fatalf("push: %v", err)
+		}
+		collector.Finish()
+
+		// "write_html" (10) + `{"html":"` (9) + 1200 + `"}` (2) = 1221 chars.
+		wantChars := len("write_html") + len(`{"html":"`) + len(htmlPayload) + len(`"}`)
+		if collector.EmittedOutputChars != wantChars {
+			t.Fatalf("emitted output chars = %d, want %d (must not HTML-escape <, >, &)", collector.EmittedOutputChars, wantChars)
+		}
+		metered := collector.ToMeteredUsage(true, 400)
+		if metered.Usage == nil || metered.Usage.OutputTokens != 306 {
+			t.Fatalf("expected exact unescaped fallback output tokens 306, got %+v", metered.Usage)
+		}
+	})
+}
+
+func TestSSEUsageCollectorExactCaseKeyMatching(t *testing.T) {
+	t.Run("gemini stream ignores UsageMetadata and PromptTokenCount case variants", func(t *testing.T) {
+		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderVertex, chatCompletionsPath))
+		events := []string{
+			`{"UsageMetadata":{"promptTokenCount":999,"candidatesTokenCount":999},"ModelVersion":"wrong","ResponseId":"wrong"}`,
+			`{"modelVersion":"gemini-2.5-pro","ModelVersion":"wrong","responseId":"gem_ok","ResponseId":"wrong","usageMetadata":{"promptTokenCount":120,"PromptTokenCount":999,"candidatesTokenCount":30,"CandidatesTokenCount":999},"UsageMetadata":null}`,
+		}
+		for _, ev := range events {
+			if err := collector.Push([]byte("data: " + ev + "\n\n")); err != nil {
+				t.Fatalf("push: %v", err)
+			}
+		}
+		collector.Finish()
+
+		wantUsage := model.AnthropicTokenUsage{InputTokens: 120, OutputTokens: 30}
+		if collector.Usage == nil || *collector.Usage != wantUsage {
+			t.Fatalf("usage = %+v, want %+v", collector.Usage, wantUsage)
+		}
+		if collector.Model != "gemini-2.5-pro" || collector.MessageID != "gem_ok" {
+			t.Fatalf("identity = (%q, %q), want (gemini-2.5-pro, gem_ok)", collector.Model, collector.MessageID)
+		}
+	})
+
+	t.Run("chat completions stream and buffered usagePayload ignore USAGE and PROMPT_TOKENS variants", func(t *testing.T) {
+		raw := `{"id":"ok_1","ID":"bad","model":"gpt-5.4-mini","Model":"bad","usage":{"prompt_tokens":40,"PROMPT_TOKENS":999,"completion_tokens":10,"COMPLETION_TOKENS":999},"USAGE":{"prompt_tokens":888,"completion_tokens":888},"Usage":null}`
+
+		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenRouter, chatCompletionsPath))
+		if err := collector.Push([]byte("data: " + raw + "\n\n")); err != nil {
+			t.Fatalf("push: %v", err)
+		}
+		collector.Finish()
+
+		wantUsage := model.AnthropicTokenUsage{InputTokens: 40, OutputTokens: 10}
+		if collector.Usage == nil || *collector.Usage != wantUsage || collector.Model != "gpt-5.4-mini" || collector.MessageID != "ok_1" {
+			t.Fatalf("collector got usage=%+v model=%q id=%q", collector.Usage, collector.Model, collector.MessageID)
+		}
+
+		var parsed usagePayload
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			t.Fatalf("unmarshal usagePayload: %v", err)
+		}
+		extracted := ExtractOpenRouterPayloadUsage(&parsed)
+		if extracted.Usage == nil || *extracted.Usage != wantUsage || extracted.Model != "gpt-5.4-mini" || extracted.MessageID != "ok_1" {
+			t.Fatalf("buffered extract got usage=%+v model=%q id=%q", extracted.Usage, extracted.Model, extracted.MessageID)
+		}
+	})
+}
+
+func TestSSEUsageCollectorReleasesOversizedBufferCapacity(t *testing.T) {
+	largeJSON := strings.Repeat("a", maxSSEMeteringBufferChars+200_000)
+
+	t.Run("complete oversized event with empty remainder releases backing slice", func(t *testing.T) {
+		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
+		oversizedEvt := "data: {\"type\":\"content_block_delta\",\"delta\":{\"partial_json\":\"" + largeJSON + "\"}}\n\n"
+		if err := collector.Push([]byte(oversizedEvt)); err == nil {
+			t.Fatal("expected overflow error")
+		}
+		if cap(collector.buffered) != 0 {
+			t.Fatalf("cap(collector.buffered) = %d, want 0 after consuming oversized event", cap(collector.buffered))
+		}
+	})
+
+	t.Run("complete oversized event with small trailing remainder clones bounded remainder", func(t *testing.T) {
+		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
+		smallRem := "data: {\"type\":\"message_delta\""
+		chunk := "data: {\"type\":\"content_block_delta\",\"delta\":{\"partial_json\":\"" + largeJSON + "\"}}\n\n" + smallRem
+		if err := collector.Push([]byte(chunk)); err == nil {
+			t.Fatal("expected overflow error")
+		}
+		if cap(collector.buffered) > 1024 {
+			t.Fatalf("cap(collector.buffered) = %d, expected bounded capacity (<=1024) rather than retaining multi-MB slice", cap(collector.buffered))
+		}
+		if string(collector.buffered) != smallRem {
+			t.Fatalf("buffered remainder = %q, want %q", string(collector.buffered), smallRem)
+		}
+		if err := collector.Push([]byte(",\"usage\":{\"output_tokens\":77}}\n\n")); err != nil {
+			t.Fatalf("push remainder completion: %v", err)
+		}
+		collector.Finish()
+		if collector.Usage == nil || collector.Usage.OutputTokens != 77 {
+			t.Fatalf("expected trailing usage 77, got %+v", collector.Usage)
+		}
+	})
+}
+
+func TestSSEUsageCollectorOversizedResponsesLifecycleDoesNotBillEchoedInput(t *testing.T) {
+	hugeInstructions := strings.Repeat("i", maxSSEMeteringBufferChars+150_000)
+
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+	}{
+		{
+			name: "single-chunk oversized response.created and response.completed with event headers",
+			chunks: []string{
+				"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"instructions\":\"" + hugeInstructions + "\"}}\n\n",
+				"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello, \"}\n\n",
+				"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"world!\"}\n\n",
+				"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"instructions\":\"" + hugeInstructions + "\",\"usage\":{\"input_tokens\":300000,\"output_tokens\":4}}}\n\n",
+			},
+		},
+		{
+			name: "split-chunk oversized response.created and response.completed without event headers",
+			chunks: []string{
+				"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",\"instructions\":\"" + hugeInstructions,
+				"\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello, \"}\n\n",
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"world!\"}\n\n",
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"instructions\":\"" + hugeInstructions,
+				"\",\"usage\":{\"input_tokens\":300000,\"output_tokens\":4}}}\n\n",
+			},
+		},
+		{
+			name: "oversized response.completed with response field before type uses event header",
+			chunks: []string{
+				"event: response.created\ndata: {\"response\":{\"instructions\":\"" + hugeInstructions + "\"},\"type\":\"response.created\"}\n\n",
+				"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello, world!\"}\n\n",
+				"event: response.completed\ndata: {\"response\":{\"instructions\":\"" + hugeInstructions + "\"},\"type\":\"response.completed\"}\n\n",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
+			overflows := 0
+			for _, chunk := range tc.chunks {
+				if err := collector.Push([]byte(chunk)); err != nil {
+					overflows++
+				}
+			}
+			collector.Finish()
+			if overflows < 2 {
+				t.Fatalf("expected >=2 overflow errors for oversized lifecycle events, got %d", overflows)
+			}
+			if collector.EmittedOutputChars != len("Hello, world!") {
+				t.Fatalf("emitted output chars = %d, want %d", collector.EmittedOutputChars, len("Hello, world!"))
+			}
+
+			for _, aborted := range []bool{false, true} {
+				metered := collector.ToMeteredUsage(aborted, 1_150_000)
+				if metered.Usage == nil {
+					t.Fatalf("aborted=%v: expected non-nil usage", aborted)
+				}
+				// "Hello, world!" is 13 chars -> ceil(13/4) = 4 tokens (NOT >500,000 from echoed instructions).
+				if metered.Usage.OutputTokens != 4 {
+					t.Fatalf("aborted=%v: output tokens = %v, want 4 (must not bill echoed lifecycle instructions)", aborted, metered.Usage.OutputTokens)
+				}
+				if metered.Usage.InputTokens != 287500 {
+					t.Fatalf("aborted=%v: input tokens = %v, want 287500", aborted, metered.Usage.InputTokens)
+				}
+			}
+		})
 	}
 }
 

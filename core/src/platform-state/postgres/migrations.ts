@@ -1810,7 +1810,7 @@ CREATE TRIGGER users_openshell_cleanup BEFORE DELETE ON users
 
 const GATEWAY_TURN_CAPABILITY_KEYS = `
 CREATE TABLE gateway_turn_capability_keys (
-  gateway_id     text PRIMARY KEY,
+  gateway_id     text PRIMARY KEY REFERENCES gateways (gateway_id) ON DELETE CASCADE,
   kid            text NOT NULL CHECK (kid <> ''),
   public_key_pem text NOT NULL CHECK (public_key_pem <> ''),
   updated_at     bigint NOT NULL,

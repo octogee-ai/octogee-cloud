@@ -4,18 +4,37 @@
 # GKE DNS control-plane endpoint (required once public control-plane :443 closes).
 if [ -n "$(type -P gcloud 2>/dev/null || true)" ]; then
   gcloud() {
-    if [ "${1:-}" = "container" ] && [ "${2:-}" = "clusters" ] && [ "${3:-}" = "get-credentials" ]; then
-      local arg has_endpoint_flag=false
-      for arg in "$@"; do
-        if [ "$arg" = "--dns-endpoint" ] || [ "$arg" = "--internal-ip" ]; then
-          has_endpoint_flag=true
-          break
-        fi
-      done
-      if ! "$has_endpoint_flag"; then
-        command gcloud "$@" --dns-endpoint
-        return $?
+    local arg skip_next=false command_index=0 is_get_credentials=true has_endpoint_flag=false
+    for arg in "$@"; do
+      if "$skip_next"; then
+        skip_next=false
+        continue
       fi
+      if [ "$arg" = "--dns-endpoint" ] || [ "$arg" = "--internal-ip" ]; then
+        has_endpoint_flag=true
+      fi
+      if [ "$command_index" -eq 0 ]; then
+        case "$arg" in
+          --project|--account|--configuration|--impersonate-service-account|--billing-project|--verbosity|--format)
+            skip_next=true
+            continue
+            ;;
+          --quiet|-q|--log-http|--*=*)
+            continue
+            ;;
+        esac
+      fi
+      if [ "$is_get_credentials" = true ] && [ "$command_index" -lt 3 ]; then
+        case "$command_index:$arg" in
+          0:container|1:clusters|2:get-credentials) ;;
+          *) is_get_credentials=false ;;
+        esac
+        command_index=$((command_index + 1))
+      fi
+    done
+    if [ "$is_get_credentials" = true ] && [ "$command_index" -eq 3 ] && ! "$has_endpoint_flag"; then
+      command gcloud "$@" --dns-endpoint
+      return $?
     fi
     command gcloud "$@"
   }

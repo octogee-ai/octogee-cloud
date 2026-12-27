@@ -174,6 +174,17 @@ func TestMigrationsEmbeddedCount(t *testing.T) {
 	if Migrations[0].Version != 1 || Migrations[len(Migrations)-1].Version != 41 {
 		t.Fatalf("unexpected migration version range: %d..%d", Migrations[0].Version, Migrations[len(Migrations)-1].Version)
 	}
+	schema := parseMigratedTables()
+	var hasCascade bool
+	for _, fk := range schema.fks["gateway_turn_capability_keys"] {
+		if fk.target == "gateways" && fk.onDelete == "CASCADE" {
+			hasCascade = true
+			break
+		}
+	}
+	if !hasCascade {
+		t.Fatalf("gateway_turn_capability_keys must reference gateways with ON DELETE CASCADE, got fks=%+v", schema.fks["gateway_turn_capability_keys"])
+	}
 }
 
 func TestTransactionTimeoutSQLSkipsRedundantDefaults(t *testing.T) {

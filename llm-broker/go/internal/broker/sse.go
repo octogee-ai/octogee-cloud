@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	maxSSEMeteringBufferChars = 1_000_000
-	charsPerFallbackToken     = 4.0
+	maxSSEMeteringBufferChars  = 1_000_000
+	charsPerFallbackToken      = 4.0
+	maxSSEEventPrefixScanBytes = 4096
+	maxSSEHeaderScanBytes      = 16 * 1024
 )
 
 type PayloadExtraction struct {
@@ -26,33 +28,91 @@ type PayloadExtraction struct {
 	ReasoningOutputTokens   float64
 }
 
-// Match the original case-sensitive map lookups. An unrelated provider field
-// such as "Usage" must never create a charge or clear a valid usage record.
+// Match exact case-sensitive JSON keys via map[string]json.RawMessage so an
+// unrelated provider field such as "Usage" or "UsageMetadata" can never create
+// a charge or overwrite valid usage under encoding/json's case-insensitive
+// struct matching.
 type usagePayload struct {
-	Model         any             `json:"model,case:strict"`
-	ModelVersion  any             `json:"modelVersion,case:strict"`
-	ID            any             `json:"id,case:strict"`
-	ResponseID    any             `json:"responseId,case:strict"`
-	Usage         any             `json:"usage,case:strict"`
-	UsageMetadata any             `json:"usageMetadata,case:strict"`
-	Message       json.RawMessage `json:"message,case:strict"`
-	Response      json.RawMessage `json:"response,case:strict"`
+	Model         any
+	ModelVersion  any
+	ID            any
+	ResponseID    any
+	Usage         any
+	UsageMetadata any
+	Message       json.RawMessage
+	Response      json.RawMessage
 }
 
 type sseEventPayload struct {
 	usagePayload
-	Type       any `json:"type,case:strict"`
-	Delta      any `json:"delta,case:strict"`
-	Choices    any `json:"choices,case:strict"`
-	Candidates any `json:"candidates,case:strict"`
+	Type       any
+	Delta      any
+	Choices    any
+	Candidates any
+}
+
+func decodeExactJSONValue(fields map[string]json.RawMessage, key string) any {
+	raw, ok := fields[key]
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil
+	}
+	return v
+}
+
+func rawJSONObject(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	return trimmed
+}
+
+func (p *usagePayload) populateFromFields(fields map[string]json.RawMessage) {
+	*p = usagePayload{
+		Model:         decodeExactJSONValue(fields, "model"),
+		ModelVersion:  decodeExactJSONValue(fields, "modelVersion"),
+		ID:            decodeExactJSONValue(fields, "id"),
+		ResponseID:    decodeExactJSONValue(fields, "responseId"),
+		Usage:         decodeExactJSONValue(fields, "usage"),
+		UsageMetadata: decodeExactJSONValue(fields, "usageMetadata"),
+		Message:       rawJSONObject(fields["message"]),
+		Response:      rawJSONObject(fields["response"]),
+	}
+}
+
+func (p *usagePayload) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	p.populateFromFields(fields)
+	return nil
+}
+
+func (p *sseEventPayload) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	p.usagePayload.populateFromFields(fields)
+	p.Type = decodeExactJSONValue(fields, "type")
+	p.Delta = decodeExactJSONValue(fields, "delta")
+	p.Choices = decodeExactJSONValue(fields, "choices")
+	p.Candidates = decodeExactJSONValue(fields, "candidates")
+	return nil
 }
 
 func nestedUsagePayload(raw json.RawMessage) *usagePayload {
-	if len(raw) == 0 || raw[0] != '{' {
+	trimmed := rawJSONObject(raw)
+	if len(trimmed) == 0 {
 		return nil
 	}
 	var nested usagePayload
-	if err := json.Unmarshal(raw, &nested); err != nil {
+	if err := json.Unmarshal(trimmed, &nested); err != nil {
 		return nil
 	}
 	return &nested
@@ -431,10 +491,13 @@ func serializedValueChars(v any) int {
 	if v == nil {
 		return 0
 	}
-	raw, err := json.Marshal(v)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
 		return 0
 	}
+	raw := bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
 	return utf16Len(string(raw))
 }
 
@@ -487,26 +550,151 @@ func emittedDeltaChars(data *sseEventPayload) emittedCharCounts {
 }
 
 type SSEUsageCollector struct {
-	extract                 PayloadUsageExtractor
-	buffered                []byte
-	bufferOverflowed        bool
-	skippingOversized       bool
-	skipTail                []byte
-	sawFinalOutputUsage     bool
-	emittedVisibleChars     int
-	emittedReasoningChars   int
-	reportedReasoningTokens float64
-	Usage                   *model.AnthropicTokenUsage
-	Model                   string
-	MessageID               string
-	InvalidUsageFields      []string
-	ReportedCostUsd         *float64
-	EmittedOutputChars      int
-	ReceivedBytes           int
+	extract                    PayloadUsageExtractor
+	buffered                   []byte
+	bufferOverflowed           bool
+	skippingOversized          bool
+	skippingNonOutputLifecycle bool
+	skipTail                   []byte
+	skippedOutputEventBytes    int
+	sawFinalOutputUsage        bool
+	emittedVisibleChars        int
+	emittedReasoningChars      int
+	reportedReasoningTokens    float64
+	Usage                      *model.AnthropicTokenUsage
+	Model                      string
+	MessageID                  string
+	InvalidUsageFields         []string
+	ReportedCostUsd            *float64
+	EmittedOutputChars         int
+	ReceivedBytes              int
 }
 
 func NewSSEUsageCollector(extractor PayloadUsageExtractor) *SSEUsageCollector {
 	return &SSEUsageCollector{extract: extractor}
+}
+
+func isNonOutputLifecycleEventType(eventType string) bool {
+	switch eventType {
+	case "response.created", "response.queued", "response.in_progress",
+		"response.completed", "response.incomplete", "response.failed",
+		"message_start", "message_stop", "ping":
+		return true
+	default:
+		return false
+	}
+}
+
+func skipJSONTokenValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	var closeDelim json.Delim
+	switch delim {
+	case '{':
+		closeDelim = '}'
+	case '[':
+		closeDelim = ']'
+	default:
+		return nil
+	}
+	for {
+		if !dec.More() {
+			end, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if end != closeDelim {
+				return errors.New("mismatched JSON delimiter")
+			}
+			return nil
+		}
+		if delim == '{' {
+			if _, err := dec.Token(); err != nil {
+				return err
+			}
+		}
+		if err := skipJSONTokenValue(dec); err != nil {
+			return err
+		}
+	}
+}
+
+func extractTopLevelJSONTypePrefix(data []byte) string {
+	if len(data) > maxSSEEventPrefixScanBytes {
+		data = data[:maxSSEEventPrefixScanBytes]
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return ""
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return ""
+		}
+		if key == "type" {
+			valTok, err := dec.Token()
+			if err != nil {
+				return ""
+			}
+			if s, ok := valTok.(string); ok {
+				return s
+			}
+			return ""
+		}
+		if err := skipJSONTokenValue(dec); err != nil {
+			return ""
+		}
+	}
+	return ""
+}
+
+func isNonOutputLifecycleSSEEvent(raw []byte) bool {
+	rem := raw
+	if len(rem) > maxSSEHeaderScanBytes {
+		rem = rem[:maxSSEHeaderScanBytes]
+	}
+	var eventName string
+	var dataPrefix []byte
+	for len(rem) > 0 && len(dataPrefix) < maxSSEEventPrefixScanBytes {
+		var line []byte
+		line, rem, _ = bytes.Cut(rem, []byte{'\n'})
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		if val, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+			eventName = string(bytes.TrimSpace(val))
+			continue
+		}
+		if val, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			val = bytes.TrimLeft(val, " \t")
+			remaining := maxSSEEventPrefixScanBytes - len(dataPrefix)
+			if len(dataPrefix) > 0 {
+				if remaining <= 1 {
+					break
+				}
+				dataPrefix = append(dataPrefix, '\n')
+				remaining--
+			}
+			if len(val) > remaining {
+				val = val[:remaining]
+			}
+			dataPrefix = append(dataPrefix, val...)
+		}
+	}
+	if dataType := extractTopLevelJSONTypePrefix(bytes.TrimSpace(dataPrefix)); dataType != "" {
+		return isNonOutputLifecycleEventType(dataType)
+	}
+	return isNonOutputLifecycleEventType(eventName)
 }
 
 func saveSkipTail(b []byte) []byte {
@@ -525,16 +713,30 @@ func (c *SSEUsageCollector) consumeRemainderAfterOversized(chunk []byte) error {
 		copy(combined, c.skipTail)
 		copy(combined[len(c.skipTail):], chunk)
 		if idx, sepLen := splitSSEEventBoundary(combined); idx >= 0 {
+			if !c.skippingNonOutputLifecycle && idx > len(c.skipTail) {
+				c.skippedOutputEventBytes += idx - len(c.skipTail)
+			}
 			c.skippingOversized = false
+			c.skippingNonOutputLifecycle = false
 			c.skipTail = nil
 			return c.pushBuffered(combined[idx+sepLen:])
+		}
+		if !c.skippingNonOutputLifecycle {
+			c.skippedOutputEventBytes += len(chunk)
 		}
 		c.skipTail = saveSkipTail(combined)
 		return nil
 	}
 	if idx, sepLen := splitSSEEventBoundary(chunk); idx >= 0 {
+		if !c.skippingNonOutputLifecycle {
+			c.skippedOutputEventBytes += idx
+		}
 		c.skippingOversized = false
+		c.skippingNonOutputLifecycle = false
 		return c.pushBuffered(chunk[idx+sepLen:])
+	}
+	if !c.skippingNonOutputLifecycle {
+		c.skippedOutputEventBytes += len(chunk)
 	}
 	c.skipTail = saveSkipTail(chunk)
 	return nil
@@ -552,25 +754,44 @@ func (c *SSEUsageCollector) pushBuffered(data []byte) error {
 		if idx < 0 {
 			break
 		}
+		ev := c.buffered[consumed : consumed+idx]
 		if idx > maxSSEMeteringBufferChars {
 			c.bufferOverflowed = true
-			c.sawFinalOutputUsage = false
+			if !isNonOutputLifecycleSSEEvent(ev) {
+				c.sawFinalOutputUsage = false
+				c.skippedOutputEventBytes += idx
+			}
 			overflowedNow = true
 		} else {
-			c.processEvent(c.buffered[consumed : consumed+idx])
+			c.processEvent(ev)
 		}
 		consumed += idx + sepLen
 	}
 	rem := c.buffered[consumed:]
 	if len(rem)-trailingPartialSSEBoundaryLen(rem) > maxSSEMeteringBufferChars {
 		c.bufferOverflowed = true
-		c.sawFinalOutputUsage = false
+		nonOutputLifecycle := isNonOutputLifecycleSSEEvent(rem)
+		if !nonOutputLifecycle {
+			c.sawFinalOutputUsage = false
+			c.skippedOutputEventBytes += len(rem)
+		}
 		c.skippingOversized = true
+		c.skippingNonOutputLifecycle = nonOutputLifecycle
 		c.skipTail = saveSkipTail(rem)
 		c.buffered = nil
 		return errors.New("LLM broker SSE metering buffer exceeded cap")
 	}
-	c.buffered = c.buffered[:copy(c.buffered, rem)]
+	if len(rem) == 0 {
+		if cap(c.buffered) > maxSSEMeteringBufferChars {
+			c.buffered = nil
+		} else {
+			c.buffered = c.buffered[:0]
+		}
+	} else if cap(c.buffered) > maxSSEMeteringBufferChars {
+		c.buffered = bytes.Clone(rem)
+	} else {
+		c.buffered = c.buffered[:copy(c.buffered, rem)]
+	}
 	if overflowedNow {
 		return errors.New("LLM broker SSE metering buffer exceeded cap")
 	}
@@ -587,6 +808,8 @@ func (c *SSEUsageCollector) Push(chunk []byte) error {
 
 func (c *SSEUsageCollector) Finish() {
 	if c.skippingOversized {
+		c.skippingOversized = false
+		c.skippingNonOutputLifecycle = false
 		c.skipTail = nil
 		c.buffered = nil
 		return
@@ -612,9 +835,18 @@ func (c *SSEUsageCollector) ToMeteredUsage(aborted bool, requestBodyBytes int) M
 	}
 	estimatedOutputTokens := 0.0
 	if !hasFinalOutputUsage {
-		if c.bufferOverflowed && c.ReceivedBytes > 0 {
-			fallbackChars := math.Max(float64(c.EmittedOutputChars), float64(c.ReceivedBytes))
-			estimatedOutputTokens = math.Max(1, math.Ceil(fallbackChars/charsPerFallbackToken))
+		if c.skippedOutputEventBytes > 0 {
+			if c.reportedReasoningTokens > 0 {
+				estVisible := math.Max(1, math.Ceil(float64(c.emittedVisibleChars+c.skippedOutputEventBytes)/charsPerFallbackToken))
+				estReasoning := 0.0
+				if c.emittedReasoningChars > 0 {
+					estReasoning = math.Max(1, math.Ceil(float64(c.emittedReasoningChars)/charsPerFallbackToken))
+				}
+				estimatedOutputTokens = estVisible + math.Max(c.reportedReasoningTokens, estReasoning)
+			} else {
+				fallbackChars := float64(c.EmittedOutputChars + c.skippedOutputEventBytes)
+				estimatedOutputTokens = math.Max(1, math.Ceil(fallbackChars/charsPerFallbackToken))
+			}
 		} else if c.reportedReasoningTokens > 0 {
 			estVisible := 0.0
 			if c.emittedVisibleChars > 0 {
@@ -627,7 +859,7 @@ func (c *SSEUsageCollector) ToMeteredUsage(aborted bool, requestBodyBytes int) M
 			estimatedOutputTokens = estVisible + math.Max(c.reportedReasoningTokens, estReasoning)
 		} else if c.EmittedOutputChars > 0 {
 			estimatedOutputTokens = math.Max(1, math.Ceil(float64(c.EmittedOutputChars)/charsPerFallbackToken))
-		} else if c.ReceivedBytes > 0 {
+		} else if !c.bufferOverflowed && c.ReceivedBytes > 0 {
 			estimatedOutputTokens = math.Max(1, math.Ceil(float64(c.ReceivedBytes)/charsPerFallbackToken))
 		}
 	}

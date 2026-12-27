@@ -2,6 +2,7 @@ package platformstate
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -261,5 +262,68 @@ func TestPostgresPlatformStateEndToEnd(t *testing.T) {
 	sweep, err := store.SweepExpired(ctx, 1000, 10)
 	if err != nil || sweep.Operations != 1 {
 		t.Fatalf("SweepExpired: %+v err=%v", sweep, err)
+	}
+}
+
+func TestPostgresGatewayDeleteCascadesTurnCapabilityKey(t *testing.T) {
+	store, cleanup := openTestPool(t, "platform_state_turn_key_cascade_test")
+	defer cleanup()
+	ctx := context.Background()
+
+	const gatewayID = "shared-reuse"
+	createGateway := func(createdAt int64) {
+		t.Helper()
+		if err := store.Gateways.CreateRoot(ctx, map[string]any{
+			"gatewayId":           gatewayID,
+			"createdAt":           createdAt,
+			"createdBy":           "op",
+			"updatedAt":           createdAt,
+			"updatedBy":           "op",
+			"latestRelease":       1,
+			"desiredRelease":      1,
+			"desiredStatus":       "running",
+			"configSchemaVersion": 1,
+			"gatewayClass":        "shared",
+			"imageProfile":        "standard",
+		}); err != nil {
+			t.Fatalf("CreateRoot(%d): %v", createdAt, err)
+		}
+	}
+
+	err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-orphan", "-----BEGIN PUBLIC KEY-----\norphan\n-----END PUBLIC KEY-----", 900)
+	var missing *MissingRecordError
+	if !errors.As(err, &missing) {
+		t.Fatalf("expected MissingRecordError inserting key without gateway row, got %v", err)
+	}
+
+	createGateway(1000)
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-old", "-----BEGIN PUBLIC KEY-----\nold\n-----END PUBLIC KEY-----", 1005); err != nil {
+		t.Fatalf("PutTurnCapabilityKey(old): %v", err)
+	}
+	got, err := store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+	if err != nil || got == nil || got.KID != "kid-old" {
+		t.Fatalf("GetTurnCapabilityKey(old) = %+v, err=%v", got, err)
+	}
+
+	if err := store.Gateways.DeleteRoot(ctx, gatewayID, nil); err != nil {
+		t.Fatalf("DeleteRoot: %v", err)
+	}
+	got, err = store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+	if err != nil || got != nil {
+		t.Fatalf("expected turn capability key to cascade-delete with gateway, got %+v err=%v", got, err)
+	}
+
+	createGateway(2000)
+	got, err = store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+	if err != nil || got != nil {
+		t.Fatalf("expected reused gateway ID to start without predecessor key, got %+v err=%v", got, err)
+	}
+
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-new", "-----BEGIN PUBLIC KEY-----\nnew\n-----END PUBLIC KEY-----", 2005); err != nil {
+		t.Fatalf("PutTurnCapabilityKey(new): %v", err)
+	}
+	got, err = store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+	if err != nil || got == nil || got.KID != "kid-new" {
+		t.Fatalf("GetTurnCapabilityKey(new) = %+v, err=%v", got, err)
 	}
 }

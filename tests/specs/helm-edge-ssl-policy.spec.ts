@@ -316,6 +316,13 @@ describe("optional GCP SSL Policy wiring across edge charts", () => {
       const ingresses = resources.filter((doc) => doc.kind === "Ingress");
       expect(ingresses.length).toBeGreaterThan(0);
       for (const ingress of ingresses) {
+        const defaultBackendService = (
+          ingress.spec.defaultBackend as { service?: { name?: string } } | undefined
+        )?.service?.name;
+        expect(
+          defaultBackendService,
+          `Ingress/${ingress.metadata.name} must not expose octogee-gitea-http via spec.defaultBackend`,
+        ).not.toBe("octogee-gitea-http");
         const ingressRules =
           (ingress.spec.rules as
             | Array<{

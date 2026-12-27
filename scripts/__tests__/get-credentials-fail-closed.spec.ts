@@ -159,9 +159,10 @@ describe("fail-closed cluster credential refresh", () => {
       expect(result.stderr).toContain(
         `Could not switch kubectl context to ${result.target.kubeContext}`,
       );
-      expect(result.calls.filter((call) => call.startsWith("kubectl"))).toEqual([
-        `kubectl config use-context ${result.target.kubeContext}`,
-      ]);
+      expect(result.calls).toHaveLength(2);
+      expect(result.calls[0]).toContain("gcloud container clusters get-credentials");
+      expect(result.calls[0]).toContain("--dns-endpoint");
+      expect(result.calls[1]).toBe(`kubectl config use-context ${result.target.kubeContext}`);
     },
   );
 });

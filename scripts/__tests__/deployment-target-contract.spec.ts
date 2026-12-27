@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -112,6 +112,27 @@ describe("deployment target consumers", () => {
         { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
       ).trim();
       expect(alreadySet).toBe("container clusters get-credentials octogee-prod --region us-central1 --project octogee --dns-endpoint");
+
+      const withSeparateProjectFlag = execFileSync(
+        "bash",
+        ["-c", `source "${helperPath}" && gcloud --project octogee container clusters get-credentials octogee-prod --region us-central1`],
+        { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
+      ).trim();
+      expect(withSeparateProjectFlag).toBe("--project octogee container clusters get-credentials octogee-prod --region us-central1 --dns-endpoint");
+
+      const withEqualsAndQuietFlags = execFileSync(
+        "bash",
+        ["-c", `source "${helperPath}" && gcloud --project=octogee --quiet --log-http container clusters get-credentials octogee-prod --region us-central1`],
+        { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
+      ).trim();
+      expect(withEqualsAndQuietFlags).toBe("--project=octogee --quiet --log-http container clusters get-credentials octogee-prod --region us-central1 --dns-endpoint");
+
+      const nonGetCredentials = execFileSync(
+        "bash",
+        ["-c", `source "${helperPath}" && gcloud --project octogee container clusters list`],
+        { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
+      ).trim();
+      expect(nonGetCredentials).toBe("--project octogee container clusters list");
     } finally {
       rmSync(binDir, { recursive: true, force: true });
     }
@@ -121,17 +142,40 @@ describe("deployment target consumers", () => {
     const binDir = mkdtempSync(`${tmpdir()}/octogee-no-gcloud-`);
     try {
       symlinkSync(process.execPath, `${binDir}/node`);
+      for (const tool of [
+        "bash",
+        "basename",
+        "cat",
+        "date",
+        "dirname",
+        "env",
+        "grep",
+        "head",
+        "id",
+        "mktemp",
+        "printf",
+        "rm",
+        "sed",
+        "sh",
+        "tr",
+        "uname",
+      ]) {
+        const candidate = ["/bin", "/usr/bin"].map((dir) => `${dir}/${tool}`).find((p) => existsSync(p));
+        if (candidate) {
+          symlinkSync(candidate, `${binDir}/${tool}`);
+        }
+      }
       for (const tool of ["kubectl", "helm", "openssl", "curl"]) {
         const stub = `${binDir}/${tool}`;
         writeFileSync(stub, "#!/usr/bin/env bash\nexit 0\n");
         chmodSync(stub, 0o755);
       }
-      const noGcloudPath = `${binDir}:/usr/bin:/bin`;
+      const noGcloudPath = binDir;
       const helperPath = resolve(repoRoot, "scripts/lib/deployment-target.sh");
 
       const checkWrapper = spawnSync(
         "bash",
-        ["-c", `source "${helperPath}" && ! type -t gcloud >/dev/null 2>&1`],
+        ["-c", `source "${helperPath}" && ! type -P gcloud >/dev/null 2>&1 && ! type -t gcloud >/dev/null 2>&1`],
         { env: { ...process.env, PATH: noGcloudPath }, encoding: "utf8" },
       );
       expect(checkWrapper.status, checkWrapper.stderr).toBe(0);
