@@ -526,8 +526,12 @@ func TestIdleSleepUsesAuthoritativePGScheduleNotUntrustedContainerTimestamp(t *t
 		},
 	}
 	reaper := NewSleepReaper(SleepReaperDeps{
-		Store:      store,
-		Driver:     drv,
+		Store: store,
+		Driver: &pausingFreezeDriver{mockDriver: drv, onFreeze: func(ctx context.Context, target sleepTgt) (sleepdriver.SnapshotRef, error) {
+			// An owner adds an automation during the freeze.
+			store.authoritativeNextWake = &authoritativePGWake
+			return drv.Freeze(ctx, target)
+		}},
 		Supervisor: sup,
 		Now:        func() time.Time { return time.UnixMilli(now) },
 	})
@@ -538,7 +542,7 @@ func TestIdleSleepUsesAuthoritativePGScheduleNotUntrustedContainerTimestamp(t *t
 	if err != nil || deferred.Deferred != 1 || drv.freezeCalls != 0 {
 		t.Fatalf("froze a gateway with work due now: %+v, %v", deferred, err)
 	}
-	store.authoritativeNextWake = &authoritativePGWake
+	store.authoritativeNextWake = nil
 	res, err := reaper.RunIdleSleepTick(context.Background())
 	if err != nil {
 		t.Fatal(err)

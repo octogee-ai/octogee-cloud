@@ -1096,6 +1096,11 @@ func TestAdminWakeAndSleepDryRunAndLiveApply(t *testing.T) {
 	}
 
 	// 6. Live apply sleep executes BeginSleepPrep -> PrepareSleep -> Freeze -> CommitSleeping.
+	// The owner moves the ticket forward while the snapshot is taken.
+	drv.freezeFn = func(ctx context.Context, target sleepdriver.GatewaySleepTarget) (sleepdriver.SnapshotRef, error) {
+		ledgerWake = nowMs + 60_000
+		return (&fakeSleepDriver{}).Freeze(ctx, target)
+	}
 	applySleep := doAdminSleepReq(srv, http.MethodPost, "/api/admin/gateways/iso-grace/sleep", `{"reason":"maintenance"}`, true)
 	if applySleep.Code != http.StatusOK {
 		t.Fatalf("apply sleep got %d (%s), want 200", applySleep.Code, applySleep.Body.String())

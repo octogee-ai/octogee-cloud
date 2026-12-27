@@ -558,6 +558,13 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 	}
 
 	commitNow := r.now().UnixMilli()
+	// Tickets can change during prepare or freeze. The deployment is already
+	// stopped, so preserve the snapshot and wake immediately on lookup failure.
+	nextWakeAt, err = r.store.ResolveNextScheduledWakeAt(ctx, gwID, ownerUID, commitNow)
+	if err != nil {
+		r.warn("schedule lookup after freeze failed, requesting immediate wake", gwID, err)
+		nextWakeAt = &commitNow
+	}
 	snapHash := snapRef.PayloadHash
 	if snapHash == "" {
 		snapHash = payloadHash

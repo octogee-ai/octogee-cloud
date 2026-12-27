@@ -561,6 +561,21 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	if err := store.SleepState.CommitSleeping(ctx, "gw-sleep-1", epoch4, "ps-final", "sha256:rel2", 2, nil, nil, 7100); err != nil {
 		t.Fatalf("CommitSleeping 4: %v", err)
 	}
+	// A controller predating migration 41 completes this cycle, then freezes
+	// again. Neither old statement knows about the replay boundary.
+	for _, update := range []string{
+		"sleep_state='awake', last_state_change_at=7200",
+		"sleep_state='sleeping_prep', sleep_epoch=sleep_epoch+1, last_state_change_at=7300",
+		"sleep_state='sleeping', last_state_change_at=7400",
+	} {
+		if _, err := store.Pool().Exec(ctx, Qualify("UPDATE $schema.gateway_sleep_state SET "+update+" WHERE gateway_id='gw-sleep-1'", store.Schema())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacy, err := store.SleepState.Get(ctx, "gw-sleep-1")
+	if err != nil || legacy == nil || legacy.ReplayFrom() != 7300 {
+		t.Fatalf("prior cycle leaked into legacy replay: %+v, err=%v", legacy, err)
+	}
 	if _, err := store.Pool().Exec(ctx, Qualify("DELETE FROM $schema.gateways WHERE gateway_id = $1", store.Schema()), "gw-sleep-1"); SQLState(err) != sqlStateForeignKeyViolation {
 		t.Fatalf("expected FK ON DELETE RESTRICT violation (23503), got %v", err)
 	}

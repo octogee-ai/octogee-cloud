@@ -1159,6 +1159,13 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 	}
 
 	commitNow := o.now().UnixMilli()
+	// Tickets can change during prepare or freeze. The deployment is already
+	// stopped, so preserve the snapshot and wake immediately on lookup failure.
+	nextWakeAt, err = o.store.ResolveNextScheduledWakeAt(ctx, gatewayID, ptrStringValue(pre.Root.OwnerUID), commitNow)
+	if err != nil {
+		o.log(fmt.Sprintf("[sleep-admin] schedule lookup after freeze failed, requesting immediate wake gateway=%s: %s", gatewayID, err))
+		nextWakeAt = &commitNow
+	}
 	snapHash := snapRef.PayloadHash
 	if snapHash == "" {
 		snapHash = payloadHash

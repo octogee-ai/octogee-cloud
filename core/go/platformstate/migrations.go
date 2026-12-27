@@ -1955,6 +1955,23 @@ CREATE TRIGGER gateway_turn_capability_keys_revision BEFORE UPDATE ON gateway_tu
 ALTER TABLE gateway_sleep_state ADD COLUMN replay_from_ms bigint;
 UPDATE gateway_sleep_state SET replay_from_ms = last_state_change_at
   WHERE sleep_state <> 'awake';
+
+-- Older controllers do not write replay_from_ms during a rolling upgrade.
+-- Preserve it across retries, but never across an awake interval.
+CREATE FUNCTION track_gateway_replay_cycle() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+BEGIN
+  IF NEW.sleep_state = 'awake' THEN
+    NEW.replay_from_ms := NULL;
+  ELSIF OLD.sleep_state = 'awake' AND NEW.sleep_state = 'sleeping_prep' THEN
+    NEW.replay_from_ms := NEW.last_state_change_at;
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER gateway_replay_cycle
+  BEFORE UPDATE OF sleep_state ON gateway_sleep_state
+  FOR EACH ROW EXECUTE FUNCTION track_gateway_replay_cycle();
 `,
 	},
 }
