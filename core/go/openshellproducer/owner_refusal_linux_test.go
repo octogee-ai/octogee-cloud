@@ -10,6 +10,10 @@ import (
 )
 
 func TestLiveAdmissionClockWithdrawal(t *testing.T) {
+	// Both clock phases require the same dedicated journal owner.
+	if !ValidPeerUID(uint32(os.Geteuid())) {
+		t.Skip("requires dedicated UID")
+	}
 	dir := privateDir(t)
 	var cfg LifecycleConfig
 	var f *lifecycleFixture

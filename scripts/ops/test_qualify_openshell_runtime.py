@@ -68,6 +68,10 @@ case "$1" in
     if [[ $STARTUP == ambiguous ]]; then printf '%064d\n' 8; fi ;;
   rm)
     block_client remove
+    if [[ ${INTERRUPT_REMOVAL:-} ]]; then
+      kill -INT "$PPID"
+      touch removal-signalled
+    fi
     shift
     options=1
     for target in "$@"; do
@@ -323,6 +327,8 @@ class RunnerTests(unittest.TestCase):
                         self.assertFalse((root / "go-started").exists(), out)
                     if during_cleanup:
                         self.assertTrue((root / "second").exists(), out)
+                    if modes.get("INTERRUPT_REMOVAL"):
+                        self.assertTrue((root / "removal-signalled").exists(), out)
                     if modes.get("BLOCK") == "build":
                         self.assertTrue((root / "compiler.pid").exists(), out)
                         self.assertFalse((root / "compiler-outlived").exists(), out)
@@ -488,8 +494,18 @@ class RunnerTests(unittest.TestCase):
     def test_second_term_during_cleanup(self):
         self.invoke(143, BLOCK="launch", interrupt=signal.SIGTERM, during_cleanup=True)
 
+    def test_term_after_success_still_cleans_up(self):
+        self.invoke(143, during_cleanup=True)
+
+    def test_signal_during_removal_finishes_cleanup(self):
+        self.invoke(130, INTERRUPT_REMOVAL="yes")
+
+    def test_first_signal_wins_during_cleanup(self):
+        self.invoke(143, during_cleanup=True, INTERRUPT_REMOVAL="yes")
+
     def test_cleanup_signal_preserves_original_failure(self):
         self.invoke(45, STARTUP="fail", during_cleanup=True)
+        self.invoke(42, OWNER="fail", INTERRUPT_REMOVAL="yes")
 
     def test_relative_tmpdir(self):
         self.invoke(0, relative_temp=True)

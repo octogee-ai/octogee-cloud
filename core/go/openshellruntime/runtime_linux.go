@@ -73,10 +73,11 @@ func Serve[A History](ctx context.Context, cfg Config, bind func(string, string)
 }
 
 var (
-	visible     = regexp.MustCompile(`^[!-~]{1,256}$`)
-	placementID = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`)
-	drained     = errors.New("OpenShell worker drained")
-	interrupted = errors.New("OpenShell trusted callback interrupted")
+	visible      = regexp.MustCompile(`^[!-~]{1,256}$`)
+	placementID  = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`)
+	drained      = errors.New("OpenShell worker drained")
+	leaseExpired = errors.Join(pool.ErrStale, context.DeadlineExceeded)
+	interrupted  = errors.New("OpenShell trusted callback interrupted")
 )
 
 // Runtime is valid only during Run's serve callback. Copies share admission,
@@ -242,38 +243,61 @@ func (w *worker) release(id string, unused int64) {
 	w.jobs.Done()
 }
 
+// On Linux, time.Time comparisons between two monotonic readings exclude
+// suspend. Round(0) retains the absolute cutoff without the monotonic reading.
+// Require both clocks so neither suspend nor a wall rollback extends a job.
+func deadlinePassed(deadline time.Time) bool {
+	now := time.Now()
+	return !now.Before(deadline) || !now.Before(deadline.Round(0))
+}
+
 // A caller's deadline can precede the controller lease. Timer delivery
 // may lag the clock, including on a child inheriting an earlier deadline.
 func contextFailure(ctx context.Context) error {
 	if err := context.Cause(ctx); err != nil {
 		return combine(err, ctx.Err())
 	}
-	if until, ok := ctx.Deadline(); ok && !time.Now().Before(until) {
+	if until, ok := ctx.Deadline(); ok && deadlinePassed(until) {
 		return context.DeadlineExceeded
 	}
 	return nil
 }
 
+// A custom caller may notify derived contexts asynchronously. Retain
+// the original context through all child probes and ordered writer waits.
+type submissionKey struct{}
+type submission struct {
+	caller   context.Context
+	deadline time.Time
+}
+
 func (w *worker) cancellation(ctx context.Context) error {
-	return combine(contextFailure(ctx), contextFailure(w.ctx))
+	err := combine(contextFailure(ctx), contextFailure(w.ctx))
+	if job, ok := ctx.Value(submissionKey{}).(submission); ok {
+		err = combine(err, contextFailure(job.caller))
+		if !job.deadline.IsZero() && deadlinePassed(job.deadline) {
+			err = combine(err, leaseExpired)
+		}
+	}
+	return err
 }
 
 func (w *worker) checkWorkspace(ctx context.Context, p pool.Placement) error {
-	if err := contextFailure(ctx); err != nil {
+	if err := w.cancellation(ctx); err != nil {
 		return err
 	}
-	return combine(w.history.CheckWorkspace(ctx, p), contextFailure(ctx))
+	return combine(w.history.CheckWorkspace(ctx, p), w.cancellation(ctx))
 }
 
 func (w *worker) admit(ctx context.Context, q Request) (pool.Placement, error) {
-	if err := contextFailure(ctx); err != nil {
+	if err := w.cancellation(ctx); err != nil {
 		return pool.Placement{}, err
 	}
 	if _, revoked := w.history.fences.Load(q.PlacementID); revoked {
 		return pool.Placement{}, pool.ErrStale
 	}
 	p, err := w.history.Admit(ctx, q.PlacementID, q.Epoch)
-	if err = combine(err, contextFailure(ctx)); err != nil {
+	if err = combine(err, w.cancellation(ctx)); err != nil {
 		return pool.Placement{}, err
 	}
 	now := time.Now()
@@ -304,7 +328,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		return err
 	}
 	w := r.state
-	job, cancel := context.WithCancelCause(ctx)
+	child, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	if err := w.acquire(q, cancel); err != nil {
 		return err
@@ -315,24 +339,26 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	defer detach()
 	// Include preflight in the same monotonic slot budget as execution.
 	anchor := time.Now()
-	first, done := context.WithTimeout(job, 3*time.Second)
+	preflight := context.WithValue(child, submissionKey{}, submission{caller: ctx})
+	first, done := context.WithTimeout(preflight, 3*time.Second)
 	initial, err := w.admit(first, q)
 	done()
 	if err != nil {
 		return err
 	}
-	// A decoded controller timestamp has no monotonic component.
-	// Translate its remaining duration once, relative to the same
-	// preflight anchor, and retain that deadline for the whole job.
-	deadline := anchor.Add(min(pool.LeaseDuration, initial.ExpiresAt.Sub(anchor)))
+	// Anchor the original controller cutoff once, including preflight.
+	// Add preserves both the absolute cutoff and a monotonic budget.
+	// Later reads may observe renewals but cannot move either limit.
+	deadline := anchor.Add(min(pool.LeaseDuration, initial.ExpiresAt.Sub(anchor), initial.ExpiresAt.Round(0).Sub(anchor)))
+	job := context.WithValue(child, submissionKey{}, submission{caller: ctx, deadline: deadline})
 	// Go inherits an earlier parent deadline without scheduling the
 	// later child timer. In that case enforce the fixed lease ourselves,
 	// independent of cancellation delivery by the caller.
 	if parent, ok := job.Deadline(); ok && parent.Before(deadline) {
-		timer := time.AfterFunc(time.Until(deadline), func() { cancel(pool.ErrStale) })
+		timer := time.AfterFunc(time.Until(deadline), func() { cancel(leaseExpired) })
 		defer timer.Stop()
 	}
-	leased, expire := context.WithDeadlineCause(job, deadline, pool.ErrStale)
+	leased, expire := context.WithDeadlineCause(job, deadline, leaseExpired)
 	defer expire()
 	if err := w.checkWorkspace(leased, initial); err != nil {
 		return err
@@ -341,7 +367,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	if err != nil {
 		return err
 	}
-	if !sameBinding(initial, p) || p.ExpiresAt.Before(initial.ExpiresAt) {
+	if !sameBinding(initial, p) || p.ExpiresAt.Round(0).Before(initial.ExpiresAt) {
 		return pool.ErrStale
 	}
 	base := producer.Confirmation{WorkerID: p.WorkerID, BootID: w.cfg.Lifecycle.BootID, PlacementID: p.PlacementID, Epoch: p.Epoch, Realm: p.Realm, WorkspaceID: p.WorkspaceID, WorkloadID: q.WorkloadID, AttemptID: rand.Text()}
@@ -353,10 +379,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		if err != nil {
 			return err
 		}
-		if w.ctx.Err() != nil {
-			return context.Cause(w.ctx)
-		}
-		if !sameBinding(fresh, p) || fresh.ExpiresAt.Before(deadline) || !time.Now().Before(deadline) {
+		if !sameBinding(fresh, p) || fresh.ExpiresAt.Round(0).Before(deadline) {
 			return pool.ErrStale
 		}
 		// The lease can stay active after a grant is withdrawn during
@@ -376,11 +399,11 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	case err = <-started:
 		ack = nil
 	case <-leased.Done():
+	case <-ctx.Done():
 	case <-w.ctx.Done():
 	}
 	err = combine(err, w.cancellation(leased))
 	if err != nil {
-		err = combine(err, contextFailure(ctx))
 		stopped, stopErr := w.observe(leased, p, base, usage.WorkloadStop, nil)
 		if ack != nil {
 			err = combine(err, <-ack)
@@ -400,7 +423,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		final := func() error {
 			probe, end := context.WithTimeout(leased, 10*time.Second)
 			defer end()
-			return w.verifyWorkspace(probe, q, p, deadline)
+			return w.verifyWorkspace(probe, q, initial, deadline)
 		}
 		if _, err := w.observe(leased, p, session, usage.SessionStart, final); err != nil {
 			return err
@@ -408,12 +431,12 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		unused--
 		probe, stop := context.WithCancel(leased)
 		checked := make(chan struct{})
-		go func() { defer close(checked); w.watchLease(probe, cancel, q, p, deadline) }()
+		go func() { defer close(checked); w.watchLease(probe, cancel, q, initial, deadline) }()
 		defer func() {
 			// Snapshot completion even on panic or Goexit. A timer can
 			// fire late, and cancellation during persistence must not
 			// retroactively change the outcome of completed work.
-			expired = !time.Now().Before(deadline)
+			expired = deadlinePassed(deadline)
 			// The child only retains the first cancellation cause.
 			callerErr = contextFailure(ctx)
 			leaseErr, workerErr = contextFailure(leased), contextFailure(w.ctx)
@@ -427,7 +450,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 	})
 	err = combine(combine(combine(err, leaseErr), workerErr), callerErr)
 	if expired {
-		err = combine(err, pool.ErrStale)
+		err = combine(err, leaseExpired)
 	}
 	if stopped == nil && stopErr == nil {
 		stopped, stopErr = w.observe(leased, p, base, usage.WorkloadStop, nil)
@@ -442,8 +465,8 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 // handlers. Its cancellation propagates asynchronously to caller contexts.
 func (w *worker) execute(leased context.Context, deadline time.Time, work func(context.Context) error) error {
 	err := w.cancellation(leased)
-	if !time.Now().Before(deadline) {
-		return combine(err, pool.ErrStale)
+	if deadlinePassed(deadline) {
+		return combine(err, leaseExpired)
 	}
 	if err != nil {
 		return err
@@ -456,30 +479,46 @@ func (w *worker) execute(leased context.Context, deadline time.Time, work func(c
 // with the controller's guarded check on the fresh placement.
 func (w *worker) verifyWorkspace(ctx context.Context, q Request, p pool.Placement, deadline time.Time) error {
 	for range 2 {
+		if deadlinePassed(deadline) || deadlinePassed(p.ExpiresAt) {
+			return leaseExpired
+		}
 		fresh, err := w.admit(ctx, q)
 		if err != nil {
 			return err
 		}
-		if err := contextFailure(w.ctx); err != nil {
-			return err
-		}
-		if !sameBinding(p, fresh) || fresh.ExpiresAt.Before(deadline) || !time.Now().Before(deadline) {
+		if !sameBinding(p, fresh) || fresh.ExpiresAt.Round(0).Before(deadline) {
 			return pool.ErrStale
 		}
 		if err := w.checkWorkspace(ctx, fresh); err != nil {
 			return err
+		}
+		if deadlinePassed(deadline) || deadlinePassed(p.ExpiresAt) {
+			return leaseExpired
 		}
 	}
 	return nil
 }
 
 func (w *worker) watchLease(ctx context.Context, cancel context.CancelCauseFunc, q Request, p pool.Placement, deadline time.Time) {
+	// Go timers do not count suspend. Recheck the original wall cutoff
+	// locally between provider probes without increasing controller load.
+	local := time.NewTicker(250 * time.Millisecond)
+	defer local.Stop()
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-local.C:
+			if deadlinePassed(deadline) || deadlinePassed(p.ExpiresAt) {
+				cancel(leaseExpired)
+				return
+			}
+			if err := w.cancellation(ctx); err != nil {
+				cancel(err)
+				return
+			}
 		case <-ticker.C:
 			probe, end := context.WithTimeout(ctx, 3*time.Second)
 			err := w.verifyWorkspace(probe, q, p, deadline)

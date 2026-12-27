@@ -2,8 +2,12 @@ package openshellproducer
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -149,27 +153,16 @@ func TestLiveWithdrawLegacyCheckpoint(t *testing.T) {
 		t.Fatal("legacy record encoding changed", string(raw), err)
 	}
 
-	f, cfg, start, _ := ownerEdges(t)
+	// Frozen pending-v1 checkpoint and envelope. Only Linux boot identity
+	// and the three clock values are specific to this running machine.
+	const checkpoint = `openshell-pending-v1
+{"Worker":"node","Boot":"%[1]s","Count":0,"offset":%[2]d,"Digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"Last":{"Change":{"BootID":"","WorkerID":"","Realm":"","WorkspaceID":"","PlacementID":"","Epoch":0,"Sequence":0,"MonotonicMS":0,"UnixMS":0,"WorkloadID":"","SessionID":"","AttemptID":"","Kind":""},"Binding":{"placementId":"","workerId":"","realm":"","region":"","tenantId":"","builderId":"","gatewayId":"","agentId":"","epoch":0,"resources":{"milliCPU":0,"memoryMiB":0,"tasks":0,"diskMiB":0,"inodes":0,"slots":0},"workspaceName":"","phase":"","reservedAt":"0001-01-01T00:00:00Z","expiresAt":"0001-01-01T00:00:00Z"}},"pending":[{"BootID":"%[1]s","WorkerID":"node","Realm":"test-node","WorkspaceID":"w","PlacementID":"p","Epoch":3,"Sequence":1,"MonotonicMS":%[3]d,"UnixMS":%[4]d,"WorkloadID":"sandbox","SessionID":"","AttemptID":"running","Kind":"workload_start"}]}`
+	f, cfg, _, _ := ownerEdges(t)
 	dir := privateDir(t)
-	o, err := OpenOwner(t.Context(), cfg, dir, f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer o.Close()
-	direct, err := o.Witness(start)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := o.head
-	h.Pending = []Confirmation{direct}
-	raw, err = json.Marshal(h)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := o.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeDispatchCheckpoint(dir, append([]byte(stagedHeader), raw...)); err != nil {
+	direct := f.log[0]
+	raw = []byte(fmt.Sprintf(checkpoint, cfg.BootID, direct.UnixMS-direct.MonotonicMS, direct.MonotonicMS, direct.UnixMS))
+	sum := sha256.Sum256(raw)
+	if err := os.WriteFile(filepath.Join(dir, "head"), append(sum[:], raw...), 0600); err != nil {
 		t.Fatal(err)
 	}
 	recovered, err := OpenOwner(t.Context(), cfg, dir, f)

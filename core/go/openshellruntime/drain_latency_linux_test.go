@@ -3,6 +3,7 @@ package openshellruntime
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ type delayedCleanup struct {
 	completionAuthority
 	probe, start, release, settled chan struct{}
 	checks                         atomic.Int32
+	startOnce, settledOnce         sync.Once
 }
 
 func (h *delayedCleanup) CheckWorkspace(ctx context.Context, p pool.Placement) error {
@@ -28,11 +30,11 @@ func (h *delayedCleanup) CheckWorkspace(ctx context.Context, p pool.Placement) e
 
 func (h *delayedCleanup) Placement(ctx context.Context, id string, epoch uint64, n int64) (pool.Placement, error) {
 	if h.start != nil && n == 1 {
-		close(h.start)
+		h.startOnce.Do(func() { close(h.start) })
 		<-h.release
 	}
 	if n == 4 {
-		close(h.settled)
+		h.settledOnce.Do(func() { close(h.settled) })
 	}
 	return h.completionAuthority.Placement(ctx, id, epoch, n)
 }

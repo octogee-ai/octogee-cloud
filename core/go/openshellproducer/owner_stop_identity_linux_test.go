@@ -63,7 +63,18 @@ func TestLiveStopIdentityCorrection(t *testing.T) {
 				if err != nil {
 					t.Fatal("could not correct the rejected stop", err)
 				}
-				if fixed.MonotonicMS != stamps[bad].MonotonicMS || fixed.UnixMS != stamps[bad].UnixMS {
+				if field == "placement" {
+					// Never infer a clock across placement boundaries.
+					if fixed.MonotonicMS <= stamps[bad].MonotonicMS {
+						t.Fatal("copied a different placement's clock")
+					}
+					if bad == 0 {
+						stamps[1], err = o.WitnessForStage(original[1])
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+				} else if fixed.MonotonicMS != stamps[bad].MonotonicMS || fixed.UnixMS != stamps[bad].UnixMS {
 					t.Fatal("correction changed the observed stop time", stamps[bad], fixed)
 				}
 				stamps[bad] = fixed

@@ -176,6 +176,11 @@ func (o *Owner) StageStops(session, workload Confirmation) error {
 			}
 			o.correction = o.stopRepair(bad, peer)
 			delete(o.issued, bad.Sequence)
+			if !first && o.correction == nil {
+				// No admissible session end can precede this workload
+				// end. Require fresh observations in their real order.
+				delete(o.issued, peer.Sequence)
+			}
 			return errInvalid
 		}
 		if !first { // Neither stop matches an open activity.
@@ -195,12 +200,20 @@ func (o *Owner) StageStops(session, workload Confirmation) error {
 type stopCorrection struct {
 	rejected, peer Confirmation
 	workloadOnly   bool
+	knownAttempt   bool
 }
 
 // Only invoked for an exact pair with a single invalid stop. Project
 // this job's active identities through the pending prefix before deciding
 // whether the invalid stamp could ever be corrected.
 func (o *Owner) stopRepair(bad, peer Confirmation) *stopCorrection {
+	// A placement is an attribution boundary, even when both workers
+	// use identical workload, session or attempt identifiers.
+	if bad.PlacementID != peer.PlacementID {
+		return nil
+	}
+	_, _, wantAttempt := activityKeys(bad)
+	_, knownAttempt := o.state.attempts[wantAttempt]
 	work, _, _ := activityKeys(peer)
 	running := o.state.workloads[work].attempt
 	sessions := make(map[ownerKey]ownerKey)
@@ -212,10 +225,13 @@ func (o *Owner) stopRepair(bad, peer Confirmation) *stopCorrection {
 		}
 	}
 	for _, change := range o.head.Pending {
+		_, id, attempt := activityKeys(change)
+		if isOpening(change.Kind) && attempt == wantAttempt {
+			knownAttempt = true
+		}
 		if !sameWorkload(change, peer) {
 			continue
 		}
-		_, id, attempt := activityKeys(change)
 		switch change.Kind {
 		case usage.WorkloadStart:
 			running = attempt
@@ -227,10 +243,12 @@ func (o *Owner) stopRepair(bad, peer Confirmation) *stopCorrection {
 			delete(sessions, id)
 		}
 	}
-	c := &stopCorrection{rejected: bad, peer: peer}
+	// A known attempt is never a spelling error. It must still be open
+	// on this workload, even when the activity name has been reused.
+	c := &stopCorrection{rejected: bad, peer: peer, knownAttempt: knownAttempt}
 	if bad.Kind == usage.WorkloadStop {
-		if running == (ownerKey{}) || bad.WorkloadID != peer.WorkloadID &&
-			running != identity(peer.PlacementID, "workload", bad.AttemptID) {
+		if running == (ownerKey{}) || running != wantAttempt &&
+			(knownAttempt || bad.WorkloadID != peer.WorkloadID) {
 			return nil
 		}
 		return c
@@ -244,10 +262,9 @@ func (o *Owner) stopRepair(bad, peer Confirmation) *stopCorrection {
 		c.workloadOnly = true
 		return c
 	}
-	wantAttempt := identity(peer.PlacementID, "session", bad.AttemptID)
 	wantID := identity(peer.PlacementID, bad.SessionID)
 	for id, attempt := range sessions {
-		if attempt == wantAttempt || bad.WorkloadID == peer.WorkloadID && id == wantID {
+		if attempt == wantAttempt || !knownAttempt && bad.WorkloadID == peer.WorkloadID && id == wantID {
 			return c
 		}
 	}
@@ -269,7 +286,7 @@ func (o *Owner) canCorrectStop(a Confirmation) bool {
 	// A different attempt and a different activity cannot be attributed
 	// to the captured stop, even within the same workload.
 	if a.AttemptID != c.rejected.AttemptID &&
-		(a.SessionID != c.rejected.SessionID || a.WorkloadID != c.rejected.WorkloadID) {
+		(c.knownAttempt || a.SessionID != c.rejected.SessionID || a.WorkloadID != c.rejected.WorkloadID) {
 		return false
 	}
 	return o.issued[c.peer.Sequence] == c.peer || o.retainedStop(c.peer)

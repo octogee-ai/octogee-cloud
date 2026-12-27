@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -294,6 +295,19 @@ func TestFailedConfirmationBlocksRestart(t *testing.T) {
 	if err := live.Run(t.Context(), c, h, func(ctx context.Context, r *live.Runtime) error { started = true; return nil }); !errors.Is(err, pool.ErrConflict) || started {
 		t.Fatal("expected unresolved session conflict before serving", err)
 	}
+	assertUnchangedCheckpoint(t, c, stops)
+}
+
+func assertUnchangedCheckpoint(t *testing.T, cfg live.Config, want []producer.Confirmation) {
+	t.Helper()
+	o, err := producer.OpenOwner(t.Context(), cfg.Lifecycle, cfg.EvidenceDir, nil)
+	if err != nil {
+		t.Fatal("cannot read original checkpoint after refused restart", err)
+	}
+	defer o.Close()
+	if got, err := o.Staged(); err != nil || !slices.Equal(got, want) {
+		t.Fatal("refused restart changed checkpoint", got, want, err)
+	}
 }
 
 func TestUnconfirmedFirstEventBlocksAdmissionAfterRestart(t *testing.T) {
@@ -318,6 +332,7 @@ func TestUnconfirmedFirstEventBlocksAdmissionAfterRestart(t *testing.T) {
 	if err := live.Run(t.Context(), c, h, func(context.Context, *live.Runtime) error { return nil }); !errors.Is(err, pool.ErrConflict) {
 		t.Fatal("ignored unconfirmed evidence", err)
 	}
+	assertUnchangedCheckpoint(t, c, pending)
 }
 
 // Simulate an authority change while a session waits to dispatch. Once

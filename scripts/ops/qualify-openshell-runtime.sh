@@ -28,9 +28,10 @@ label = container = None
 
 
 def interrupt(sig, _frame):
-    # Never interrupt a fork, PID registration or cleanup halfway through.
+    # Record the first signal even during cleanup. Only check_cancelled
+    # interrupts work, and it always lets cleanup finish.
     global cancelled
-    if not cleaning and not cancelled:
+    if not cancelled:
         cancelled = 128 + sig
 
 
@@ -249,5 +250,6 @@ finally:
         clean = False
     if not clean:
         print("OpenShell fixture cleanup failed for", label, file=sys.stderr)
-sys.exit(cancelled or result or int(not clean))
+# Late cancellation must not replace an earlier failure.
+sys.exit(result or cancelled or int(not clean))
 PY
