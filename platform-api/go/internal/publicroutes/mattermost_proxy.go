@@ -917,7 +917,7 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				}
 				return
 			}
-			var finish func(bool, bool)
+			var finish finishWakeObservation
 			if event != nil && deps.WakeObservations != nil {
 				observedAt, finish = deps.WakeObservations.reserve(event.fingerprint(), observedAt, observedAt)
 			}
@@ -930,7 +930,7 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				gwID, lookupErr := resolveMattermostGatewayForWake(ctx, sleepStore, deps.CredsCache, channelID, mmUserID, mmToken)
 				if gwID == "" {
 					if finish != nil {
-						finish(false, lookupErr != nil)
+						finish(time.Time{}, lookupErr != nil)
 					}
 					if lookupErr != nil && deps.Logger != nil {
 						deps.Logger.Warn("[mm-proxy] wake gateway lookup failed")
@@ -944,7 +944,11 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 					observedAt = deps.WakeObservations.earliest(key, observedAt)
 					occurredAtMs, err = sleepStore.RecordMattermostWebhook(ctx, gwID, observedAt, key)
 					if finish != nil {
-						finish(err == nil || occurredAtMs > 0, err != nil)
+						var saved time.Time
+						if err == nil || occurredAtMs > 0 {
+							saved = observedAt
+						}
+						finish(saved, err != nil)
 					}
 				} else {
 					occurredAtMs, err = sleepStore.RecordMattermostWake(ctx, gwID, observedAt)

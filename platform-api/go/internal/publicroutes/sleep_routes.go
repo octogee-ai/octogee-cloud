@@ -300,7 +300,11 @@ type wakeObservation struct {
 	failed, durable bool
 }
 
-func (c *MattermostWakeObservations) reserve(key [32]byte, at, received time.Time) (time.Time, func(durable, failed bool)) {
+// Finish reports the local cutoff submitted to storage, or zero if no
+// receipt was saved. Database timestamps can be on a different clock.
+type finishWakeObservation func(saved time.Time, failed bool)
+
+func (c *MattermostWakeObservations) reserve(key [32]byte, at, received time.Time) (time.Time, finishWakeObservation) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.pending == nil {
@@ -320,21 +324,26 @@ func (c *MattermostWakeObservations) reserve(key [32]byte, at, received time.Tim
 			}
 		}
 		if len(c.pending) >= 1024 {
-			return at, func(bool, bool) {}
+			return at, func(time.Time, bool) {}
 		}
 		entry = &wakeObservation{at: at}
 		c.pending[key] = entry
 	}
 	if at.Before(entry.at) {
 		entry.at = at
+		entry.durable = false
 	}
 	entry.active++
 	entry.expires = received.Add(2 * mattermostWebhookReplaySkew)
-	return entry.at, func(durable, failed bool) {
+	return entry.at, func(saved time.Time, failed bool) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		entry.active--
-		entry.durable = entry.durable || durable
+		// A later pin cannot cover an earlier observation that arrived
+		// while this caller was looking up the gateway or saving its hint.
+		if !saved.IsZero() && !saved.After(entry.at) {
+			entry.durable = true
+		}
 		entry.failed = entry.failed || failed
 		// Unknown channels have no persistence obligation. They must not
 		// displace overlapping requests or retain a slot on completion.
@@ -502,16 +511,19 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 		// Publish the cutoff before a slow channel lookup lets another
 		// replica handle a retry or a delayed REST response. Only the hash
 		// and timing are stored until the gateway is known.
-		pinned := deps.Store != nil && deps.Store.PreserveMattermostReceipt(r.Context(), "", observed, key) == nil
+		var saved time.Time
+		if deps.Store != nil && deps.Store.PreserveMattermostReceipt(r.Context(), "", observed, key) == nil {
+			saved = observed
+		}
 		gwID, lookupErr := resolveMattermostGatewayForWake(r.Context(), deps.Store, nil, payload.ChannelID, "", "")
 		if lookupErr != nil {
-			finish(pinned, !pinned)
+			finish(saved, true)
 			w.Header().Set("Retry-After", "1")
 			server.WriteError(w, http.StatusServiceUnavailable, "wake_lookup_failed")
 			return
 		}
 		if gwID == "" {
-			finish(false, false)
+			finish(saved, false)
 			server.WriteJSON(w, http.StatusAccepted, map[string]any{
 				"accepted": true,
 				"woke":     false,
@@ -530,7 +542,10 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 			durable = deps.Store.PreserveMattermostReceipt(save, gwID, observed, key) == nil
 			cancel()
 		}
-		finish(durable || pinned, !durable && !pinned)
+		if durable {
+			saved = observed
+		}
+		finish(saved, !durable)
 		woke := occurredAtMs > 0 && wakeGatewayIfSleeping(r.Context(), deps.SleepWaker, deps.Store.GetGatewaySleepState, gwID, sleepwake.ReasonMattermostPost, occurredAtMs, deps.Logger)
 		if err != nil {
 			w.Header().Set("Retry-After", "1")

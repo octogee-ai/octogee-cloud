@@ -527,6 +527,41 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 			t.Errorf("retry moved past preparation: %d %d", rec.Code, waker.count())
 		}
 	})
+	t.Run("retry retains earlier cutoff after partial receipt failure", func(t *testing.T) {
+		old := h
+		defer func() { h = old; store.receiptErr = nil }()
+		blocked := &blockedChannelStore{sleepWakeProxyFakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
+		obs := &MattermostWakeObservations{}
+		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, WakeObservations: obs, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
+		event := mattermostWakeWebhookPayload{ChannelID: chID, PostID: "post1234567890123456789058", Event: "posted", OccurredAtMs: now.UnixMilli()}
+		body, _ := json.Marshal(event)
+		sig := signMattermostWakeTest(secret, tsNow, body)
+		cutoff := now.Add(-time.Second).UnixMilli()
+		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
+		before := waker.count()
+		done := make(chan int, 1)
+		go func() { done <- sendSigned(body, tsNow, sig).Code }()
+		select {
+		case <-blocked.entered:
+		case code := <-done:
+			t.Fatalf("lookup skipped: %d", code)
+		}
+		// Only the later webhook time made it to storage before the outage.
+		earlier := now.Add(-2 * time.Second)
+		store.receiptErr = context.DeadlineExceeded
+		// A concurrent delivery of the same post reports a two-second age.
+		laterSignature := strconv.FormatInt(now.Add(2*time.Second).UnixMilli(), 10)
+		second := sendSigned(body, laterSignature, signMattermostWakeTest(secret, laterSignature, body))
+		close(blocked.release)
+		if code := <-done; code != http.StatusServiceUnavailable || second.Code != http.StatusServiceUnavailable {
+			t.Fatalf("outage responses = %d, %d", code, second.Code)
+		}
+		store.receiptErr = nil
+		rec := sendSigned(body, tsNow, sig)
+		if rec.Code != http.StatusAccepted || waker.count() != before || store.lastAttempt != earlier.UnixMilli()+store.durableOffset {
+			t.Errorf("retry crossed sleep boundary: status=%d wakes=%d observed=%d want=%d", rec.Code, waker.count()-before, store.lastAttempt, earlier.UnixMilli()+store.durableOffset)
+		}
+	})
 	t.Run("earlier REST observation during webhook lookup", func(t *testing.T) {
 		old := h
 		defer func() { h = old }()
@@ -549,7 +584,7 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 		_, finish := obs.reserve(event.fingerprint(), earlier, earlier)
 		close(blocked.release)
 		code := <-done
-		finish(false, false)
+		finish(time.Time{}, false)
 		if code != 202 || waker.count() != before || store.lastAttempt != earlier.UnixMilli()+store.durableOffset {
 			t.Errorf("status=%d wakes=%d scheduled with %d", code, waker.count()-before, store.lastAttempt)
 		}
@@ -563,7 +598,7 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 			if stage == "channel" {
 				for j := range 1024 {
 					_, finish := obs.reserve(sha256.Sum256([]byte(strconv.Itoa(j))), now, now)
-					finish(false, true)
+					finish(time.Time{}, true)
 				}
 			}
 			h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{WakeObservations: obs, Store: lookup, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
