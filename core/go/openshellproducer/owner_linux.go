@@ -2,12 +2,14 @@ package openshellproducer
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,17 +28,36 @@ type PlacementHistory interface {
 // A trusted backend confirms one ordered change at a time. The adapter may
 // read and replay the committed prefix concurrently. Never copy an Owner.
 type Owner struct {
-	mu           sync.Mutex
-	cfg          LifecycleConfig
-	history      PlacementHistory
-	watch        func(context.Context, *Owner) error
-	root         *os.Root
-	lock, events *os.File
-	notify       chan struct{}
-	err          error
-	head         ownerHead
-	index        []recordIndex
-	state        activityState
+	mu            sync.Mutex
+	cfg           LifecycleConfig
+	history       PlacementHistory
+	watch         func(context.Context, *Owner) error
+	root          *os.Root
+	lock, events  *os.File
+	notify        chan struct{}
+	err           error
+	head          ownerHead
+	withdrawal    atomic.Pointer[withdrawalStamp]
+	dispatchDirty bool // accepted dispatch awaiting the next atomic checkpoint
+	index         []recordIndex
+	issued        map[int64]Confirmation
+	correction    *stopCorrection
+	state         activityState
+}
+
+// Direct observations sample before taking the admission mutex. Bind the
+// generation to its ordinal so it cannot carry over to a later withdrawal.
+type withdrawalStamp struct {
+	ordinal    int64
+	generation uint64
+}
+
+func (o *Owner) syncWithdrawal(h ownerHead) {
+	if h.Withdrawal == 0 {
+		o.withdrawal.Store(nil)
+		return
+	}
+	o.withdrawal.Store(&withdrawalStamp{h.Count + int64(len(h.Pending)) + 1, h.Withdrawal})
 }
 
 var _ LifecycleOwner = (*Owner)(nil)
@@ -45,7 +66,7 @@ var _ LifecycleOwner = (*Owner)(nil)
 // watch is called only after the receipt and pending journal agree with
 // committed evidence. It owns admissions, must honor cancellation and
 // must return upon failure. Neither a gateway nor a client calls watch.
-func RunOwner(ctx context.Context, c LifecycleConfig, dir string, history PlacementHistory, watch func(context.Context, *Owner) error) error {
+func RunOwner(ctx context.Context, c LifecycleConfig, dir string, history PlacementHistory, watch func(context.Context, *Owner) error) (result error) {
 	if history == nil || watch == nil {
 		return errInvalid
 	}
@@ -53,7 +74,11 @@ func RunOwner(ctx context.Context, c LifecycleConfig, dir string, history Placem
 	if err != nil {
 		return err
 	}
-	defer o.Close()
+	defer func() {
+		if err := o.Close(); err != nil {
+			result = errors.Join(result, err)
+		}
+	}()
 	o.watch = watch
 	return RunLifecycle(ctx, c, o)
 }
@@ -119,31 +144,90 @@ func (o *Owner) Close() error {
 	if o.root == nil {
 		return nil
 	}
-	o.stop(errStorage)
 	var err error
+	if o.dispatchDirty && o.err == nil {
+		err = o.publish(o.head)
+	}
+	o.stop(errStorage)
 	if o.events != nil {
-		err = o.events.Close()
+		err = errors.Join(err, o.events.Close())
 	}
 	err = errors.Join(err, o.root.Close(), o.lock.Close())
 	o.root = nil
 	return err
 }
 
-// Witness timestamps a confirmed backend transition immediately, before
-// placement lookup or delivery. The backend retains the returned evidence
-// until Confirm succeeds. Retries must not sample a new time.
+// Witness timestamps a confirmed backend transition for direct Confirm.
+// The backend must retain the stamp until Confirm succeeds and reuse it
+// on retries. Use WitnessForStage instead when the owner retains evidence.
 func (o *Owner) Witness(a Confirmation) (Confirmation, error) {
+	return o.witness(a, false)
+}
+
+// WitnessForStage timestamps a transition for Stage or StageDispatch.
+// Confirm cannot consume it until staging succeeds. ErrFull returns no
+// stamp until earlier confirmations advance the bounded staging window.
+func (o *Owner) WitnessForStage(a Confirmation) (Confirmation, error) {
+	return o.witness(a, true)
+}
+
+func (o *Owner) witness(a Confirmation, stage bool) (Confirmation, error) {
+	a.Withdrawal = 0
+	if w := o.withdrawal.Load(); w != nil && w.ordinal == a.Sequence {
+		a.Withdrawal = w.generation
+	}
 	elapsed, offset, err := clockReader(linuxClock).sample()
 	if err != nil {
 		return Confirmation{}, err
 	}
+	return o.witnessAt(a, stage, elapsed, offset)
+}
+
+func (o *Owner) witnessAt(a Confirmation, stage bool, elapsed, offset int64) (Confirmation, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.err != nil {
 		return Confirmation{}, o.err
 	}
-	if o.history == nil || a.BootID != o.cfg.BootID || a.WorkerID != o.cfg.WorkerID || a.Sequence <= o.head.Count || a.Sequence > maxRecords || a.UnixMS != 0 || a.MonotonicMS != 0 || !activity(a.Kind) {
+	if o.head.intent || o.history == nil || a.BootID != o.cfg.BootID || a.WorkerID != o.cfg.WorkerID || a.Sequence <= o.head.Count+int64(len(o.head.Pending)) || a.Sequence > maxRecords || a.UnixMS != 0 || a.MonotonicMS != 0 || !activity(a.Kind) {
 		return Confirmation{}, errInvalid
+	}
+	if stage || a.Sequence != o.head.Count+int64(len(o.head.Pending))+1 {
+		a.Withdrawal = 0
+	} else if a.Withdrawal != o.head.Withdrawal {
+		return Confirmation{}, errInvalid
+	}
+	correcting := o.correction != nil && o.correction.rejected.Sequence == a.Sequence
+	if correcting {
+		if !stage || !validStageIDs(a) || !o.canCorrectStop(a) {
+			return Confirmation{}, errInvalid
+		}
+		elapsed = o.correction.rejected.MonotonicMS
+	}
+	if stage {
+		if _, outstanding := o.issued[a.Sequence]; outstanding {
+			// A captured time is single-use. A second witness must not
+			// overwrite an observation still waiting to be staged.
+			return Confirmation{}, errInvalid
+		}
+		// Never issue a stamp that cannot follow the retained tail.
+		// The caller must serialize capture with dispatch acceptance.
+		// Moving a real stop forward would overstate running time.
+		tail := o.state.elapsed
+		if n := len(o.head.Pending); n != 0 {
+			tail = o.head.Pending[n-1].MonotonicMS
+		}
+		if elapsed < tail {
+			return Confirmation{}, errInvalid
+		}
+		if !validStageIDs(a) {
+			return Confirmation{}, errInvalid
+		}
+		// Every staged stamp must fit the bounded issuance map, even
+		// when earlier observations are awaiting placement lookups.
+		if a.Sequence > o.head.Count+maxPending {
+			return Confirmation{}, ErrFull
+		}
 	}
 	// More transitions may be acknowledged while the first placement
 	// lookup is outstanding. Pin one offset at the first observation,
@@ -163,7 +247,31 @@ func (o *Owner) Witness(a Confirmation) (Confirmation, error) {
 		return Confirmation{}, ErrClockOffset
 	}
 	a.MonotonicMS, a.UnixMS = elapsed, o.state.offset+elapsed
+	a.StageID = ""
+	a.RequiresStage = stage
+	if stage {
+		a.StageID = rand.Text()
+		if o.issued == nil {
+			o.issued = make(map[int64]Confirmation)
+		}
+		o.issued[a.Sequence] = a
+		if correcting {
+			o.correction = nil
+		}
+	}
 	return a, nil
+}
+
+// Issuance reserves an ordinal for staging. Only an exact pending head
+// can confirm it. Keep the direct path for independently retained facts,
+// never for a provisional stamp or a withdrawn reservation.
+func (o *Owner) accepts(a Confirmation) bool {
+	if len(o.head.Pending) == 0 {
+		_, reserved := o.issued[a.Sequence]
+		correcting := o.correction != nil && o.correction.rejected.Sequence == a.Sequence
+		return !reserved && !correcting && !a.RequiresStage && a.StageID == "" && a.Withdrawal == o.head.Withdrawal
+	}
+	return o.head.Pending[0] == a && (!o.head.intent || len(o.head.Pending) > 1)
 }
 
 // Confirm commits an ordered authoritative callback and its independent
@@ -179,6 +287,10 @@ func (o *Owner) Confirm(ctx context.Context, a Confirmation) error {
 	if o.err != nil || a.Sequence != o.head.Count+1 {
 		defer o.mu.Unlock()
 		return o.replay(a)
+	}
+	if !o.accepts(a) {
+		o.mu.Unlock()
+		return errInvalid
 	}
 	o.mu.Unlock()
 
@@ -309,19 +421,22 @@ func (o *Owner) Status() (OwnerStatus, error) {
 
 type ownerKey = [sha256.Size]byte
 type leaseState struct {
-	binding ownerKey
-	fenced  bool
+	binding  ownerKey
+	endpoint ownerKey
+	fenced   bool
 }
 type activeWork struct {
 	attempt  ownerKey
 	sessions int
 }
+type activeSession struct{ work, attempt ownerKey }
+
 type activityState struct {
 	elapsed, offset int64
 	placements      map[ownerKey]leaseState
 	attempts        map[ownerKey]struct{}
 	workloads       map[ownerKey]activeWork
-	sessions        map[ownerKey]ownerKey
+	sessions        map[ownerKey]activeSession
 }
 
 // All IDs here have already passed the visible ASCII wire contract.
@@ -350,7 +465,7 @@ func (s *activityState) apply(c LifecycleConfig, r ownerRecord, seq int64) error
 		s.placements = make(map[ownerKey]leaseState)
 		s.attempts = make(map[ownerKey]struct{})
 		s.workloads = make(map[ownerKey]activeWork)
-		s.sessions = make(map[ownerKey]ownerKey)
+		s.sessions = make(map[ownerKey]activeSession)
 	}
 	placement := identity(p.PlacementID)
 	b := identity(p.TenantID, p.BuilderID, p.WorkerID, p.Realm, p.WorkspaceID, p.ConfirmedAt.UTC().Format(time.RFC3339Nano), fmt.Sprint(p.Epoch))
@@ -363,13 +478,25 @@ func (s *activityState) apply(c LifecycleConfig, r ownerRecord, seq int64) error
 	if isStart && fenced {
 		return errInvalid
 	}
-	work := identity(a.PlacementID, a.WorkloadID)
-	session := identity(a.PlacementID, a.SessionID)
+	if err := s.transition(a); err != nil {
+		return err
+	}
+	s.placements[placement] = leaseState{binding: b, endpoint: stageEndpoint(a), fenced: fenced}
+	s.elapsed, s.offset = a.MonotonicMS, a.UnixMS-a.MonotonicMS
+	return nil
+}
+
+func activityKeys(a Confirmation) (work, session, attempt ownerKey) {
 	activity := "workload"
 	if a.SessionID != "" {
 		activity = "session"
 	}
-	attempt := identity(a.PlacementID, activity, a.AttemptID)
+	return identity(a.PlacementID, a.WorkloadID), identity(a.PlacementID, a.SessionID), identity(a.PlacementID, activity, a.AttemptID)
+}
+
+func (s *activityState) transition(a Confirmation) error {
+	isStart := isOpening(a.Kind)
+	work, session, attempt := activityKeys(a)
 	if _, seen := s.attempts[attempt]; isStart && seen {
 		return errInvalid
 	}
@@ -389,12 +516,12 @@ func (s *activityState) apply(c LifecycleConfig, r ownerRecord, seq int64) error
 		if _, active := s.sessions[session]; !running || active {
 			return errInvalid
 		}
-		s.sessions[session] = identity(a.WorkloadID, a.AttemptID)
+		s.sessions[session] = activeSession{work, attempt}
 		w.sessions++
 		s.workloads[work] = w
 	case usage.SessionStop:
 		saved, active := s.sessions[session]
-		if !running || !active || saved != identity(a.WorkloadID, a.AttemptID) {
+		if !running || !active || saved != (activeSession{work, attempt}) {
 			return errInvalid
 		}
 		delete(s.sessions, session)
@@ -403,10 +530,8 @@ func (s *activityState) apply(c LifecycleConfig, r ownerRecord, seq int64) error
 	default:
 		return errInvalid
 	}
-	s.placements[placement] = leaseState{binding: b, fenced: fenced}
 	if isStart {
 		s.attempts[attempt] = struct{}{}
 	}
-	s.elapsed, s.offset = a.MonotonicMS, a.UnixMS-a.MonotonicMS
 	return nil
 }
