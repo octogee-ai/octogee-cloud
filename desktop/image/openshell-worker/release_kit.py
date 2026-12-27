@@ -161,7 +161,11 @@ def verify_account(root):
         return rows
 
     def unrelated(value):
-        return value.isdigit() and len(value) <= 10 and int(value) != worker.UID
+        if not value.isdigit() or len(value) > 10:
+            return False
+        identifier = int(value)
+        # uid_t and gid_t reserve the all-ones value for an invalid ID.
+        return identifier < 2**32 - 1 and identifier != worker.UID
 
     for row in records("passwd", 7):
         if row[0] == name:
