@@ -179,8 +179,8 @@ func (s *dashboardScan) newerThan(timestamp int64) string {
 	return anchor
 }
 
-// A later page may have to skip threads, so give it the receipts whose human
-// turn or answer parts it has yet to reach.
+// A later page may have to skip threads, so give it the receipts whose live
+// human turn or answer parts it has yet to reach.
 func (s *dashboardScan) openReceipts(r *dashboardHistoryRequest, agent string, timestamp int64) []string {
 	var open []string
 	for id, p := range s.posts {
@@ -188,7 +188,11 @@ func (s *dashboardScan) openReceipts(r *dashboardHistoryRequest, agent string, t
 		if !ok {
 			continue
 		}
-		if s.posts[c.InputPostID].Created <= timestamp || slices.ContainsFunc(c.Answer.PostIDs, func(pid string) bool { return s.posts[pid].Created <= timestamp }) {
+		if input := s.posts[c.InputPostID]; input.ID != "" && input.Created <= timestamp ||
+			slices.ContainsFunc(c.Answer.PostIDs, func(pid string) bool {
+				part := s.posts[pid]
+				return part.ID != "" && part.Created <= timestamp
+			}) {
 			open = append(open, id)
 		}
 	}
@@ -402,6 +406,20 @@ func (a *dashboardAccess) scan(ctx context.Context, client *http.Client, base *u
 		}
 		if skipThreads {
 			used, err := a.receiptPosts(ctx, client, base, r, scan.posts, page.Order, remaining)
+			if errors.Is(err, errDashboardBudget) && advanced() {
+				break
+			}
+			if err != nil {
+				return nil, err
+			}
+			remaining -= used
+			var roots []string
+			for _, id := range page.Order {
+				if p := scan.posts[id]; p.Root != "" && !p.internal() {
+					roots = append(roots, p.Root)
+				}
+			}
+			used, err = a.lookup(ctx, client, base, r.route.channel, scan.posts, roots, remaining)
 			if errors.Is(err, errDashboardBudget) && advanced() {
 				break
 			}

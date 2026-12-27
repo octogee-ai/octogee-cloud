@@ -40,7 +40,7 @@ func mattermostPage(rows []map[string]any, q url.Values) string {
 		}
 	}
 	for _, p := range live {
-		if roots[p["id"]] || q.Get("skipFetchThreads") != "true" && roots[p["root_id"]] {
+		if q.Get("skipFetchThreads") != "true" && (roots[p["id"]] || roots[p["root_id"]]) {
 			posts[p["id"].(string)] = p
 		}
 		if previous == "" && len(listed) > 0 && when(p) < when(listed[len(listed)-1]) {
