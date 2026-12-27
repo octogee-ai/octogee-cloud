@@ -583,6 +583,8 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 			defer func() { d.now = original }()
 			writes++ // Repeat preemption before admission.
 			testPartialSpot(t, d, *root, machine, checks, payload["openclawSourceSha"])
+			root, err = db.Gateways.GetRoot(ctx, id)
+			check(err)
 		}
 		writes++
 		staged, err = db.FleetRegistry.Get(ctx, id)
@@ -843,7 +845,7 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 	}
 	started := time.Now().Add(time.Second)
 	stamp := started.UTC().Format(time.RFC3339Nano)
-	if id == "gw-spotboth" {
+	if id != "gw-spotimage" {
 		// A successful provider start may be visible before its new timestamp.
 		old := m.state.LastStartTimestamp
 		if observe() == nil {
@@ -872,12 +874,30 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 			t.Fatalf("admitted or restarted with %s", reason)
 		}
 	}
-	wait("pre-restart observations")
-	if id == "gw-spotboth" {
-		image(now.UnixMilli()) // Only one sample refreshed.
+	if id == "gw-spotpulse" {
+		// The provider started the VM, but Fleet never recorded RUNNING.
+		// A pause saves the newer boot timestamp while both states are off.
+		setDesired := func(status string) {
+			check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": status}, nil))
+			current, err := db.Gateways.GetRoot(ctx, id)
+			check(err)
+			root = *current
+		}
+		m.state.Status = "TERMINATED"
+		setDesired("paused")
+		check(observe())
+		if m.writes != 2 {
+			t.Fatal("restarted while paused")
+		}
+		setDesired("running")
+	} else {
+		wait("pre-restart observations")
+		if id == "gw-spotboth" {
+			image(now.UnixMilli()) // Only one sample refreshed.
+		}
+		m.state.Status = "TERMINATED"
+		check(observe())
 	}
-	m.state.Status = "TERMINATED"
-	check(observe())
 	if id == "gw-spotimage" {
 		recovery["ready"] = false
 		patch(map[string]any{"vmBootRecovery": recovery})

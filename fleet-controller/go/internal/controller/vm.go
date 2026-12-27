@@ -173,20 +173,21 @@ func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platfor
 		}
 		state["startedAt"] = float64(started.UnixMilli())
 	}
-	// A later reconcile may observe the start after a provider timeout.
-	// Keep the terminated observation until the new boot is identifiable.
-	if root.LiveRelease == nil && rt.VM["status"] == "TERMINATED" && rt.VM["provisioningModel"] == "SPOT" && rt.VMInstance["firstOperatorHome"] != nil &&
-		vm.Status != "TERMINATED" {
-		if vm.Status != "RUNNING" || number(state["startedAt"]) <= number(rt.VM["startedAt"]) {
+	// A start can be visible only after the next preemption. Preserve the
+	// exact prior samples at every observed boot boundary, even if both
+	// statuses are TERMINATED. Never count these samples toward admission.
+	if root.LiveRelease == nil && rt.VM["provisioningModel"] == "SPOT" && rt.VMInstance["firstOperatorHome"] != nil {
+		priorBoot, boot := number(rt.VM["startedAt"]), number(state["startedAt"])
+		if boot < priorBoot || rt.VM["status"] == "TERMINATED" && vm.Status != "TERMINATED" && (vm.Status != "RUNNING" || boot == priorBoot) {
 			return errors.New("waiting for a new first Spot boot timestamp")
 		}
-		// Keep evidence intact. Only these inert samples can cross this boot
-		// boundary on another preemption, never on release admission.
-		delete(state, "priorPrelaunch")
-		if interruptedPrelaunch(rt, d.now().UnixMilli()) && !firstSpotRecoveryBlocked(rt) && rt.OpenClawHealthyBuild == nil {
-			prior := prelaunchSamples(rt)
-			prior["forBoot"] = state["startedAt"]
-			state["priorPrelaunch"] = prior
+		if boot > priorBoot {
+			delete(state, "priorPrelaunch")
+			if interruptedPrelaunch(rt, d.now().UnixMilli()) && !firstSpotRecoveryBlocked(rt) && rt.OpenClawHealthyBuild == nil {
+				prior := prelaunchSamples(rt)
+				prior["forBoot"] = state["startedAt"]
+				state["priorPrelaunch"] = prior
+			}
 		}
 	}
 	switch action {
@@ -276,6 +277,12 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 			return d.recordVM(ctx, root, vm, "observe")
 		}
 		if vm.Status == "TERMINATED" {
+			if rt.VMInstance["firstOperatorHome"] != nil && vm.ProvisioningModel == compute.ProvisioningSpot && vm.LastStartTimestamp != "" {
+				started, err := time.Parse(time.RFC3339Nano, vm.LastStartTimestamp)
+				if err != nil || started.UnixMilli() != number(rt.VM["startedAt"]) {
+					return d.recordVM(ctx, root, vm, "observe")
+				}
+			}
 			return d.restartFirstSpot(ctx, root, rt, vm)
 		}
 	}
