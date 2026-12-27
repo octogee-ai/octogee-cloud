@@ -139,12 +139,18 @@ echo -e "${BOLD}  Secret Rotation — ${ENV_LABEL} — ${SECRET}${NC}"
 echo -e "${CYAN}═══════════════════════════════════════════════════════════${NC}"
 echo ""
 
-# ── kubectl context ────────────────────────────────────────────────────────
-gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" 2>/dev/null || true
-kubectl config use-context "$K8S_CONTEXT" >/dev/null
-[[ "$(kubectl config current-context)" == "$K8S_CONTEXT" ]] || fail "Wrong kubectl context"
-ok "kubectl context: $K8S_CONTEXT"
-echo ""
+case "$SECRET" in
+  anthropic|model-key-issuer|social-notification-bearer|mm-admin-pat|gitea-pat)
+    # ── kubectl context ────────────────────────────────────────────────────
+    gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" --dns-endpoint >/dev/null \
+      || { echo -e "  ${RED}❌ Could not refresh kubectl credentials for $CLUSTER_NAME in $CLUSTER_PROJECT${NC}" >&2; exit 1; }
+    kubectl config use-context "$K8S_CONTEXT" >/dev/null \
+      || { echo -e "  ${RED}❌ Could not switch kubectl context to $K8S_CONTEXT${NC}" >&2; exit 1; }
+    [[ "$(kubectl config current-context)" == "$K8S_CONTEXT" ]] || fail "Wrong kubectl context"
+    ok "kubectl context: $K8S_CONTEXT"
+    echo ""
+    ;;
+esac
 
 rollout_restart() {
   local deploys=("$@")

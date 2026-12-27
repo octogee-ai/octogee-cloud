@@ -190,12 +190,54 @@ func TestSSEUsageCollectorReadsEveryProviderUsageShape(t *testing.T) {
 			name:     "vertex native gemini usageMetadata reports invalid fields and keeps valid ones",
 			provider: model.ProviderVertex,
 			path:     chatCompletionsPath,
-			events:   []string{`{"id":"gem_3","model":"google/gemini-3.1-flash-lite","usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":"bad","thoughtsTokenCount":-1}}`},
+			events:   []string{`{"id":"gem_3","model":"google/gemini-3.1-flash-lite","usageMetadata":{"promptTokenCount":100,"toolUsePromptTokenCount":-2,"candidatesTokenCount":"bad","thoughtsTokenCount":-1}}`},
 			want: want{
 				usage:     &model.AnthropicTokenUsage{InputTokens: 100},
 				model:     "google/gemini-3.1-flash-lite",
 				messageID: "gem_3",
-				invalid:   []string{"candidatesTokenCount", "thoughtsTokenCount"},
+				invalid:   []string{"toolUsePromptTokenCount", "candidatesTokenCount", "thoughtsTokenCount"},
+			},
+		},
+		{
+			name:     "vertex native gemini usageMetadata meters toolUsePromptTokenCount with cached prompt, thoughts, and candidates",
+			provider: model.ProviderVertex,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"search result"}]},"finishReason":"STOP"}],"modelVersion":"gemini-2.5-pro-001","responseId":"gem_resp_1","usageMetadata":{"promptTokenCount":200,"toolUsePromptTokenCount":80,"cachedContentTokenCount":50,"candidatesTokenCount":20,"thoughtsTokenCount":30,"totalTokenCount":330}}`,
+			},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{InputTokens: 230, OutputTokens: 50, CacheReadInputTokens: 50},
+				model:     "gemini-2.5-pro-001",
+				messageID: "gem_resp_1",
+				emitted:   13,
+			},
+		},
+		{
+			name:     "vertex native gemini usageMetadata clamps cached tokens against prompt plus toolUsePrompt and handles thoughts included in total",
+			provider: model.ProviderVertex,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"modelVersion":"gemini-2.5-pro-001","responseId":"gem_resp_2","usageMetadata":{"promptTokenCount":100,"toolUsePromptTokenCount":50,"cachedContentTokenCount":200,"candidatesTokenCount":50,"thoughtsTokenCount":40,"totalTokenCount":200}}`,
+			},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{InputTokens: 0, OutputTokens: 50, CacheReadInputTokens: 150},
+				model:     "gemini-2.5-pro-001",
+				messageID: "gem_resp_2",
+			},
+		},
+		{
+			name:     "vertex native gemini retains modelVersion and responseId across chunks while ignoring case variants",
+			provider: model.ProviderVertex,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"modelVersion":"gemini-2.5-flash","responseId":"gem_resp_3"}`,
+				`{"candidates":[{"content":{"parts":[{"text":"!"}]},"finishReason":"STOP"}],"ModelVersion":"wrong","ResponseId":"wrong","usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":5}}`,
+			},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{InputTokens: 40, OutputTokens: 5},
+				model:     "gemini-2.5-flash",
+				messageID: "gem_resp_3",
+				emitted:   3,
 			},
 		},
 		{
@@ -718,5 +760,126 @@ func TestSSEUsageCollectorGeminiFunctionCallOutputAccounting(t *testing.T) {
 	metered := collector.ToMeteredUsage(true, 400)
 	if metered.Usage == nil || metered.Usage.OutputTokens < 1000 {
 		t.Fatalf("expected output tokens reflecting serialized functionCall args (>=1000), got %+v", metered.Usage)
+	}
+}
+
+func TestSSEUsageCollectorPartialReasoningTerminalUsage(t *testing.T) {
+	visible := strings.Repeat("v", 400)
+	cases := []struct {
+		name      string
+		events    []string
+		wantInput float64
+		wantOut   float64
+	}{
+		{
+			name: "gemini partial terminal metadata with thoughtsTokenCount=0 and omitted candidatesTokenCount estimates visible text on abort",
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"` + visible + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":0}}`,
+			},
+			wantInput: 50,
+			wantOut:   100,
+		},
+		{
+			name: "gemini partial terminal metadata with thoughtsTokenCount=15 and omitted candidatesTokenCount preserves thoughts plus visible estimate on abort",
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"` + visible + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":15}}`,
+			},
+			wantInput: 50,
+			wantOut:   115,
+		},
+		{
+			name: "gemini partial terminal metadata with thoughtsTokenCount>visible estimate and omitted candidatesTokenCount does not undercount visible text on abort",
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"` + visible + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":250}}`,
+			},
+			wantInput: 50,
+			wantOut:   350,
+		},
+		{
+			name: "gemini partial metadata with thoughtsTokenCount=25, omitted candidatesTokenCount, and zero text deltas bills reported thoughts rather than received bytes on abort",
+			events: []string{
+				`{"candidates":[{"content":{"role":"model"},"finishReason":"STOP"}],"modelVersion":"gemini-2.5-pro-001","responseId":"gem_reasoning_only_1234567890","usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":25}}`,
+			},
+			wantInput: 50,
+			wantOut:   25,
+		},
+		{
+			name: "gemini explicit candidatesTokenCount=0 with no visible text suppresses fallback estimate on abort",
+			events: []string{
+				`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":0}}`,
+			},
+			wantInput: 50,
+			wantOut:   0,
+		},
+		{
+			name: "gemini explicit candidatesTokenCount=0 with thoughtsTokenCount=15 and no visible text preserves exact thoughts count on abort",
+			events: []string{
+				`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":0,"thoughtsTokenCount":15}}`,
+			},
+			wantInput: 50,
+			wantOut:   15,
+		},
+		{
+			name: "vertex openai usage with reasoning_tokens=0 and omitted completion_tokens estimates visible text on abort",
+			events: []string{
+				`{"id":"vtx_r0","model":"google/gemini-3.5-flash","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":0}}}`,
+			},
+			wantInput: 50,
+			wantOut:   100,
+		},
+		{
+			name: "vertex openai usage with reasoning_tokens=15 and omitted completion_tokens preserves reasoning plus visible estimate on abort",
+			events: []string{
+				`{"id":"vtx_r15","model":"google/gemini-3.5-flash","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":null}]}`,
+				`{"id":"vtx_r15","model":"google/gemini-3.5-flash","choices":[],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":15}}}`,
+			},
+			wantInput: 50,
+			wantOut:   115,
+		},
+		{
+			name: "vertex openai usage with reasoning_tokens>visible estimate and omitted completion_tokens does not undercount visible text on abort",
+			events: []string{
+				`{"id":"vtx_r250","model":"google/gemini-3.5-flash","choices":[{"index":0,"delta":{"content":"` + visible + `"},"finish_reason":null}]}`,
+				`{"id":"vtx_r250","model":"google/gemini-3.5-flash","choices":[],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":250}}}`,
+			},
+			wantInput: 50,
+			wantOut:   350,
+		},
+		{
+			name: "vertex openai usage with reasoning_tokens=25, omitted completion_tokens, and zero text deltas bills reported reasoning rather than received bytes on abort",
+			events: []string{
+				`{"id":"vtx_reasoning_only_1234567890","model":"google/gemini-3.5-flash","choices":[],"usage":{"prompt_tokens":50,"completion_tokens_details":{"reasoning_tokens":25}}}`,
+			},
+			wantInput: 50,
+			wantOut:   25,
+		},
+		{
+			name: "vertex openai usage with explicit completion_tokens=0 and reasoning_tokens=15 and no visible text preserves exact count on abort",
+			events: []string{
+				`{"id":"vtx_c0","model":"google/gemini-3.5-flash","choices":[],"usage":{"prompt_tokens":50,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":15}}}`,
+			},
+			wantInput: 50,
+			wantOut:   15,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderVertex, chatCompletionsPath))
+			for _, ev := range tc.events {
+				if err := collector.Push([]byte("data: " + ev + "\n\n")); err != nil {
+					t.Fatalf("push: %v", err)
+				}
+			}
+			collector.Finish()
+			metered := collector.ToMeteredUsage(true, 400)
+			if metered.Usage == nil {
+				t.Fatal("expected non-nil usage")
+			}
+			if metered.Usage.InputTokens != tc.wantInput || metered.Usage.OutputTokens != tc.wantOut {
+				t.Fatalf("usage = {Input:%v Output:%v}, want {Input:%v Output:%v}",
+					metered.Usage.InputTokens, metered.Usage.OutputTokens, tc.wantInput, tc.wantOut)
+			}
+		})
 	}
 }

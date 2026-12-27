@@ -263,6 +263,7 @@ describe("optional GCP SSL Policy wiring across edge charts", () => {
       const rendered = chart.helmTemplate({
         extraValues: [
           EDGE_INGRESS_BASE,
+          PREVIEW_GATEWAY_BASE,
           "gitea:",
           "  webIngress:",
           "    enabled: true",
@@ -281,8 +282,9 @@ describe("optional GCP SSL Policy wiring across edge charts", () => {
         host: string;
         http: { paths: Array<{ path: string; pathType: string; backend: { service: { name: string; port: { name?: string; number?: number } } } }> };
       }>;
-      const gitRule = rules.find((r) => r.host === "git.example.com");
-      expect(gitRule).toEqual({
+      const gitRules = rules.filter((r) => r.host === "git.example.com");
+      expect(gitRules).toHaveLength(1);
+      expect(gitRules[0]).toEqual({
         host: "git.example.com",
         http: {
           paths: [
@@ -294,9 +296,38 @@ describe("optional GCP SSL Policy wiring across edge charts", () => {
           ],
         },
       });
-      const apiRule = rules.find((r) => r.host === "api.example.com");
-      expect(apiRule).toBeDefined();
-      expect(apiRule!.http.paths.some((p) => p.backend.service.name === "octogee-gitea-http")).toBe(false);
+      const nonGitRules = rules.filter((r) => r.host !== "git.example.com");
+      expect(nonGitRules.length).toBeGreaterThan(0);
+      expect(nonGitRules.some((r) => r.host === "api.example.com")).toBe(true);
+      expect(
+        nonGitRules.filter((r) => r.http.paths.some((p) => p.backend.service.name === "octogee-gitea-http")),
+      ).toEqual([]);
+      const httpRoutes = resources.filter((doc) => doc.kind === "HTTPRoute");
+      expect(httpRoutes.length).toBeGreaterThan(0);
+      for (const route of httpRoutes) {
+        const hostnames = (route.spec.hostnames as string[] | undefined) ?? [];
+        const refsGitea = JSON.stringify(route.spec.rules ?? []).includes("octogee-gitea-http");
+        if (refsGitea) {
+          expect(hostnames, `HTTPRoute/${route.metadata.name} must bind gitea only to git.example.com`).toEqual([
+            "git.example.com",
+          ]);
+        }
+      }
+      const ingresses = resources.filter((doc) => doc.kind === "Ingress");
+      expect(ingresses.length).toBeGreaterThan(0);
+      for (const ingress of ingresses) {
+        const ingressRules =
+          (ingress.spec.rules as
+            | Array<{
+                host?: string;
+                http?: { paths?: Array<{ backend?: { service?: { name?: string } } }> };
+              }>
+            | undefined) ?? [];
+        const giteaRules = ingressRules.filter((rule) =>
+          (rule.http?.paths ?? []).some((p) => p.backend?.service?.name === "octogee-gitea-http"),
+        );
+        expect(giteaRules, `Ingress/${ingress.metadata.name} must not expose octogee-gitea-http directly`).toEqual([]);
+      }
 
       expect(findResource(rendered, "Ingress", "gitea-ingress")).toBeUndefined();
       expect(findResource(rendered, "Ingress", "octogee-edge-ingress")).toBeDefined();

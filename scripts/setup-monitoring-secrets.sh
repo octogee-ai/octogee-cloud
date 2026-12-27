@@ -34,7 +34,7 @@ octogee_load_deployment_target "$SELECTOR"
 }
 
 for command in gcloud kubectl openssl; do
-  command -v "$command" >/dev/null || { echo "$command is required" >&2; exit 1; }
+  type -P "$command" >/dev/null || { echo "$command is required" >&2; exit 1; }
 done
 
 SECRET_MANAGER_PROJECT="$TARGET_CLUSTER_PROJECT"
@@ -46,7 +46,7 @@ K8S_SECRET="grafana-admin"
 GRAFANA_ADMIN_USER="admin"
 
 gcloud container clusters get-credentials "$TARGET_CLUSTER_NAME" \
-  --region "$TARGET_REGION" --project "$TARGET_CLUSTER_PROJECT" >/dev/null
+  --region "$TARGET_REGION" --project "$TARGET_CLUSTER_PROJECT" --dns-endpoint >/dev/null
 kubectl config use-context "$TARGET_KUBE_CONTEXT" >/dev/null
 [[ "$(kubectl config current-context)" == "$TARGET_KUBE_CONTEXT" ]] || {
   echo "Wrong kubectl context" >&2

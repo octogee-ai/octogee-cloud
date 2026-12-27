@@ -31,7 +31,7 @@ octogee_load_deployment_target "$SELECTOR"
 }
 
 for command in gcloud kubectl helm; do
-  command -v "$command" >/dev/null || { echo "$command is required" >&2; exit 1; }
+  type -P "$command" >/dev/null || { echo "$command is required" >&2; exit 1; }
 done
 
 gcloud container clusters get-credentials "$TARGET_CLUSTER_NAME" \

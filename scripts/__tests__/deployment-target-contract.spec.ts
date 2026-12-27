@@ -1,5 +1,5 @@
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -112,6 +112,62 @@ describe("deployment target consumers", () => {
         { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
       ).trim();
       expect(alreadySet).toBe("container clusters get-credentials octogee-prod --region us-central1 --project octogee --dns-endpoint");
+    } finally {
+      rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not shadow a missing gcloud binary when sourcing deployment-target.sh or running monitoring preflights", () => {
+    const binDir = mkdtempSync(`${tmpdir()}/octogee-no-gcloud-`);
+    try {
+      symlinkSync(process.execPath, `${binDir}/node`);
+      for (const tool of ["kubectl", "helm", "openssl", "curl"]) {
+        const stub = `${binDir}/${tool}`;
+        writeFileSync(stub, "#!/usr/bin/env bash\nexit 0\n");
+        chmodSync(stub, 0o755);
+      }
+      const noGcloudPath = `${binDir}:/usr/bin:/bin`;
+      const helperPath = resolve(repoRoot, "scripts/lib/deployment-target.sh");
+
+      const checkWrapper = spawnSync(
+        "bash",
+        ["-c", `source "${helperPath}" && ! type -t gcloud >/dev/null 2>&1`],
+        { env: { ...process.env, PATH: noGcloudPath }, encoding: "utf8" },
+      );
+      expect(checkWrapper.status, checkWrapper.stderr).toBe(0);
+
+      for (const script of [
+        "scripts/setup-monitoring.sh",
+        "scripts/setup-monitoring-iap.sh",
+        "scripts/verify-monitoring.sh",
+        "scripts/setup-monitoring-secrets.sh",
+      ]) {
+        const result = spawnSync(
+          "bash",
+          [resolve(repoRoot, script), "--env=test"],
+          {
+            env: {
+              ...process.env,
+              PATH: noGcloudPath,
+              BASH_FUNC_gcloud: undefined,
+            },
+            encoding: "utf8",
+          },
+        );
+        expect(result.status, `${script} stdout=${result.stdout} stderr=${result.stderr}`).toBe(1);
+        expect(result.stderr, script).toContain("gcloud is required");
+        expect(result.stderr, script).not.toContain("command not found");
+      }
+
+      // Even if a shell function named gcloud is already defined in the caller's environment,
+      // the monitoring preflight must reject it via type -P.
+      const shadowed = spawnSync(
+        "bash",
+        ["-c", `gcloud() { return 0; }; export -f gcloud; bash "${resolve(repoRoot, "scripts/setup-monitoring.sh")}" --env=test`],
+        { env: { ...process.env, PATH: noGcloudPath }, encoding: "utf8" },
+      );
+      expect(shadowed.status, shadowed.stderr).toBe(1);
+      expect(shadowed.stderr).toContain("gcloud is required");
     } finally {
       rmSync(binDir, { recursive: true, force: true });
     }
