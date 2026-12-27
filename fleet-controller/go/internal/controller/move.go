@@ -446,6 +446,27 @@ func (d *deploymentReconciler) ensureSourceAwakeForMigration(ctx context.Context
 	if source.GatewayClass != "isolated" {
 		return nil
 	}
+	// An interrupted handoff can have no serving owner to generate traffic.
+	// Record demand before endpoint discovery, even on a return to Shared.
+	if d.store != nil && d.store.FleetRegistry != nil && source.DesiredStatus == "running" {
+		rt, err := d.store.FleetRegistry.Get(ctx, source.GatewayID)
+		if err != nil {
+			return err
+		}
+		if rt != nil && rt.VMHome["idleSleep"] != nil {
+			receipt, ok := rt.VMHome["idleSleep"].(map[string]any)
+			if ok && receipt["wakeRequestedAt"] == nil {
+				home := maps.Clone(rt.VMHome)
+				intent := maps.Clone(receipt)
+				intent["wakeRequestedAt"] = d.now().UnixMilli()
+				home["idleSleep"] = intent
+				if err := d.store.FleetRegistry.Patch(ctx, source.GatewayID, map[string]any{"vmHome": home}, &platformstate.FleetRegistryFence{Revision: rt.Revision}); err != nil {
+					return err
+				}
+			}
+			return dependencyWaitError{err: migration.ErrWakePending}
+		}
+	}
 	ss, err := d.readSleepState(ctx, source.GatewayID)
 	if err != nil || ss == nil || ss.SleepState == platformstate.SleepStateAwake {
 		return err
@@ -512,6 +533,9 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	var dst surge.SurgePod
 	building := initial.Request.BuilderLease != ""
 	if building {
+		if err := d.ensureSourceAwakeForMigration(ctx, initial.Target); err != nil {
+			return err
+		}
 		dst, err = d.isolatedEndpoint(ctx, initial.Target, true, initial.Request.MigrationID)
 	} else {
 		dst, err = d.movePod(ctx, to)

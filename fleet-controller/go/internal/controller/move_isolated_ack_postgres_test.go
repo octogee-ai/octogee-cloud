@@ -532,6 +532,53 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 		}
 	})
 
+	t.Run("claimed import waits for wake without rolling back", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 78, "cluster")
+		target := isolatedPod("dst", "10.0.0.2")
+		a.stopFinal = true
+		if err := a.move("fleet", target).Run(ctx, a.load()); !errors.Is(err, errStopMove) {
+			t.Fatalf("expected interruption after final import claim, got %v", err)
+		}
+		_, err := db.SleepState.EnsureAwake(ctx, a.to, "gke-pod-snapshot", "", 1)
+		a.check(err)
+		epoch, err := db.SleepState.BeginSleepPrep(ctx, a.to, "fleet", 10, 100)
+		a.check(err)
+		a.check(db.SleepState.CommitSleeping(ctx, a.to, epoch, "snap", "hash", 1, nil, nil, 20))
+		wake, err := db.SleepState.BeginWake(ctx, a.to, "fleet", 30, 100)
+		a.check(err)
+		before := a.load()
+		err = a.move("new-controller", target).Run(ctx, before)
+		if !errors.Is(err, migration.ErrWakePending) || a.load().Revision != before.Revision || a.sends["resume@10.0.0.1"] != 0 {
+			t.Fatalf("claimed final import lost wake deferral: %v", err)
+		}
+		a.check(db.SleepState.CommitAwake(ctx, a.to, wake, "http://10.0.0.2", 40))
+		a.check(a.move("new-controller", target).Run(ctx, a.load()))
+		if owner, ok := a.served(); !ok || owner != a.to {
+			t.Fatal("claimed transfer never resumed", owner)
+		}
+	})
+
+	t.Run("return requests wake for a VM that slept after drain", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 79, "gce-vm")
+		root, err := db.Gateways.GetRoot(ctx, a.to)
+		a.check(err)
+		a.check(db.FleetRegistry.Patch(ctx, a.to, map[string]any{"vmHome": map[string]any{"idleSleep": map[string]any{"epoch": 10}}}, nil))
+		d := &deploymentReconciler{store: db, now: a.now}
+		requestedAt := a.clock.UnixMilli()
+		for range 2 {
+			err = d.ensureSourceAwakeForMigration(ctx, *root)
+			if !errors.Is(err, migration.ErrWakePending) {
+				t.Fatalf("return did not wait for VM wake: %v", err)
+			}
+			rt, err := db.FleetRegistry.Get(ctx, a.to)
+			a.check(err)
+			if rt.VMHome["idleSleep"].(map[string]any)["wakeRequestedAt"] != float64(requestedAt) {
+				t.Fatalf("return did not record wake request: %v", rt.VMHome)
+			}
+			a.clock = a.clock.Add(time.Minute)
+		}
+	})
+
 	t.Run("a failed tick after the acknowledgment commits on the next controller without a second transfer", func(t *testing.T) {
 		a := newIsolatedActivation(t, db, 1, "cluster")
 		d := &deploymentReconciler{store: db, now: a.now}

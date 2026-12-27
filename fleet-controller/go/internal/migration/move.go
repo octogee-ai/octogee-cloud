@@ -205,7 +205,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 				return err
 			}
 			if task != nil {
-				return errors.New("final import already claimed")
+				return ErrWakePending
 			}
 		}
 		now := m.Worker.Now().UnixMilli()
@@ -606,6 +606,13 @@ func (m *moveSession) do(ctx context.Context) error {
 			// Restore the source before starting a final import in that case.
 			if in.BuilderLease != "" && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil {
 				if _, err = checkReplayBoundary(ctx, m.Worker.DB, in); errors.Is(err, ErrWakePending) {
+					task, readErr := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
+					if readErr != nil {
+						return readErr
+					}
+					if task != nil {
+						return ErrWakePending
+					}
 					return m.advance(ctx, revertStep, nil)
 				} else if err != nil {
 					return err
