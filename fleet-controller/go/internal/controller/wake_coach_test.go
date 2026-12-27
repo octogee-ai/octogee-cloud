@@ -15,6 +15,17 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 )
 
+func checkObservation(t *testing.T, superseded bool, err error) {
+	t.Helper()
+	if superseded {
+		if !errors.Is(err, heartbeat.ErrObservationSuperseded) {
+			t.Fatalf("expected a superseded heartbeat, got %v", err)
+		}
+	} else if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPostgresWakeCoach(t *testing.T) {
 	db, cleanup := openWakeTestStore(t)
 	defer cleanup()
@@ -122,7 +133,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 		t.Helper()
 		before := current().Revision
 		response.Version = label // Do not suppress a write as an identical heartbeat.
-		check(poll.WriteHeartbeat(ctx, id, response))
+		checkObservation(t, true, poll.WriteHeartbeat(ctx, id, response))
 		if current().Revision != before {
 			t.Errorf("stale heartbeat was published: %s", label)
 		}
@@ -172,12 +183,12 @@ func TestPostgresWakeCoach(t *testing.T) {
 			check(confirm.WriteHeartbeat(ctx, id, positive))
 		}
 		count := notifications.Load()
-		check(lost.WriteHeartbeat(ctx, id, unmounted))
+		checkObservation(t, confirmationFirst, lost.WriteHeartbeat(ctx, id, unmounted))
 		if confirmationFirst && notifications.Load() != count+1 {
 			t.Error("no transition notification on replayed unmount")
 		}
 		if !confirmationFirst {
-			check(confirm.WriteHeartbeat(ctx, id, positive))
+			checkObservation(t, true, confirm.WriteHeartbeat(ctx, id, positive))
 		}
 		live := current()
 		if live.Heartbeat["coachReadyForBoot"] != float64(0) || len(live.Heartbeat["mountedCustomers"].([]any)) != 0 {
@@ -231,7 +242,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 		stale := legacy
 		stale.CoachMount = mount
 		stale.Version = "stale"
-		check(late.WriteHeartbeat(ctx, id, stale))
+		checkObservation(t, true, late.WriteHeartbeat(ctx, id, stale))
 		if live := current(); live.Heartbeat["coachReadyForBoot"] != float64(0) || len(live.Heartbeat["mountedCustomers"].([]any)) != 0 {
 			t.Fatalf("lost unmount after competing %s lock rolled back", table)
 		}
@@ -244,13 +255,14 @@ func TestPostgresWakeCoach(t *testing.T) {
 		_, err := deps.ListGatewayIDs(ctx)
 		check(err)
 		refresh := func() {
-			check(overlap.WriteHeartbeat(ctx, id, heartbeat.GatewayHeartbeatRecord{
+			t.Helper()
+			checkObservation(t, !refreshFirst, overlap.WriteHeartbeat(ctx, id, heartbeat.GatewayHeartbeatRecord{
 				Status: "ready", MountedCustomers: []string{slug}, HasAssignment: true, CoachMount: mount, Version: "refreshed"}))
 		}
 		if refreshFirst {
 			refresh()
 		}
-		check(deps.WriteHeartbeat(ctx, id, heartbeat.GatewayHeartbeatRecord{Status: "ready", HasAssignment: true}))
+		checkObservation(t, refreshFirst, deps.WriteHeartbeat(ctx, id, heartbeat.GatewayHeartbeatRecord{Status: "ready", HasAssignment: true}))
 		if !refreshFirst {
 			refresh()
 		}
@@ -271,7 +283,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 			empty := snapshot()
 			mount = strings.Repeat("c", 64)
 			tick(start+16000, slug, float64(start))
-			check(empty.WriteHeartbeat(ctx, id, unmounted))
+			checkObservation(t, true, empty.WriteHeartbeat(ctx, id, unmounted))
 			if current().Heartbeat["coachReadyForBoot"] != float64(0) {
 				t.Error("confirmation after replay suppressed a concurrent unmount")
 			}
@@ -301,9 +313,9 @@ func TestPostgresWakeCoach(t *testing.T) {
 		next := legacy
 		mount = strings.Repeat("def"[i:i+1], 64)
 		next.CoachMount = mount
-		check(replace.WriteHeartbeat(ctx, id, next))
+		checkObservation(t, order != "replacement first", replace.WriteHeartbeat(ctx, id, next))
 		if order == "replacement first" {
-			check(refresh.WriteHeartbeat(ctx, id, versioned))
+			checkObservation(t, true, refresh.WriteHeartbeat(ctx, id, versioned))
 		}
 		live := current()
 		if live.Heartbeat["coachReadyForBoot"] != float64(0) || live.Heartbeat["coachMount"] != mount ||
@@ -329,9 +341,9 @@ func TestPostgresWakeCoach(t *testing.T) {
 		if readyFirst {
 			check(ready.WriteHeartbeat(ctx, id, a))
 		}
-		check(pending.WriteHeartbeat(ctx, id, b))
+		checkObservation(t, readyFirst, pending.WriteHeartbeat(ctx, id, b))
 		if !readyFirst {
-			check(ready.WriteHeartbeat(ctx, id, a))
+			checkObservation(t, true, ready.WriteHeartbeat(ctx, id, a))
 		}
 		live := current()
 		if live.Heartbeat["coachReadyForBoot"] != float64(0) || live.WakeGeneration() == starting {
@@ -358,9 +370,9 @@ func TestPostgresWakeCoach(t *testing.T) {
 				t.Error("replacement probe incorrectly confirmed its own new generation")
 			}
 		}
-		check(empty.WriteHeartbeat(ctx, id, unmounted))
+		checkObservation(t, replaceFirst, empty.WriteHeartbeat(ctx, id, unmounted))
 		if !replaceFirst {
-			check(replace.WriteHeartbeat(ctx, id, next))
+			checkObservation(t, true, replace.WriteHeartbeat(ctx, id, next))
 		}
 		if current().Heartbeat["coachReadyForBoot"] != float64(0) {
 			t.Errorf("replacement stayed ready after an overlapping unmount (replaceFirst=%v)", replaceFirst)
@@ -446,7 +458,7 @@ func TestPostgresWakeCoach(t *testing.T) {
 	_, err = holder.Exec(ctx, "UPDATE "+db.Schema()+".gateway_assignments SET epoch=epoch+1 WHERE gateway_id=$1", id)
 	check(err)
 	check(holder.Commit(ctx))
-	check(<-done)
+	checkObservation(t, true, <-done)
 	if current().Revision != before {
 		t.Error("heartbeat accepted the assignment epoch from before the lock wait")
 	}
