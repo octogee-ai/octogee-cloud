@@ -275,10 +275,13 @@ func TestFailedConfirmationBlocksRestart(t *testing.T) {
 		}
 		return nil
 	}
+	var receipt usage.AuditReceipt
 	if err := live.Run(t.Context(), c, h, func(ctx context.Context, r *live.Runtime) error {
-		return r.Do(ctx, q, func(context.Context) error { return nil })
-	}); err == nil {
-		t.Fatal("failed stop not reported")
+		var err error
+		receipt, err = r.AuditPlacement(ctx, q)
+		return err
+	}); err == nil || receipt != (usage.AuditReceipt{}) {
+		t.Fatal("failed stop reported as successful work", receipt)
 	}
 	o, err := producer.OpenOwner(t.Context(), c.Lifecycle, c.EvidenceDir, nil)
 	if err != nil {

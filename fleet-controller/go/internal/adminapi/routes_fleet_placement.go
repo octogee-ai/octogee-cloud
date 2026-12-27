@@ -27,6 +27,15 @@ func handleGetPlacement(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
 		}
+		if r.URL.Query().Get("includeAutoscaling") == "true" {
+			cfg, err := deps.Store.Config.GetOrchestrator(r.Context())
+			if err != nil {
+				writeJSON(w, 500, map[string]any{"error": errInternalError})
+				return
+			}
+			auto := currentAutoscaling(cfg)
+			view["config"].(map[string]any)["sharedGatewayAutoscaling"] = map[string]any{"enabled": auto.Enabled, "usersPerGateway": auto.BuildersPerGateway}
+		}
 		writeJSON(w, 200, view)
 	}
 }

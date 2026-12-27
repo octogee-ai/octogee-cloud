@@ -96,6 +96,7 @@ esac
     env: {
       ...process.env,
       PATH: `${temp}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+      SOURCE_SHA: "a".repeat(40),
       FAKE_CALL_LOG: log,
       FAKE_POLICY: options.policy ?? "absent",
       FAKE_SCHEDULE: options.schedule ?? "expected",

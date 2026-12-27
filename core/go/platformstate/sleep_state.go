@@ -118,7 +118,7 @@ func (s GatewaySleepState) ReplayFrom() int64 {
 	if s.ReplayFromMs != nil {
 		return *s.ReplayFromMs
 	}
-	return s.LastStateChangeAt // Snapshot created before migration 41.
+	return s.LastStateChangeAt // Snapshot created before migration 43.
 }
 
 func isValidWakeMode(mode string) bool {

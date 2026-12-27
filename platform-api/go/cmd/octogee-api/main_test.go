@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -16,10 +19,14 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/brokers"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -174,5 +181,145 @@ func TestNewSecretStoreFromEnvPassesGCPRegionToSecretManager(t *testing.T) {
 	}
 	if sawLocation != "us-central1" {
 		t.Fatalf("expected userManaged replica location us-central1 from GCP_REGION, got %q", sawLocation)
+	}
+}
+
+func generateMainTestTurnKeyPair(t *testing.T) (pubPEM, privPEM string) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubDER, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})),
+		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER}))
+}
+
+func mintMainTestTurnToken(t *testing.T, privPEM, gatewayID string, clock func() time.Time) string {
+	t.Helper()
+	signer, err := turncap.NewSignerFromPEM(privPEM, turncap.WithSignerClock(clock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := signer.Mint(turncap.Claims{
+		GatewayID:   gatewayID,
+		WorkspaceID: "ws-1",
+		AgentID:     "octogee-ws-1-coach",
+		ActorUID:    "u-owner",
+		IsOwner:     true,
+		ChannelID:   "ch-1",
+		TurnID:      "turn-1",
+		TaintClass:  turncap.TaintTrustedOwner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
+func TestGatewayTurnCapabilityKeyLookupNormalizesMissingRecord(t *testing.T) {
+	ctx := t.Context()
+	dbErr := errors.New("postgres unavailable")
+
+	// Direct and wrapped MissingRecordError translate to ("", nil); real errors propagate.
+	if got, err := gatewayTurnCapabilityKeyLookup(func(context.Context, string) (*platformstate.GatewayTurnCapabilityKey, error) {
+		return nil, &platformstate.MissingRecordError{}
+	})(ctx, "gw-1"); err != nil || got != "" {
+		t.Fatalf("direct MissingRecordError got (%q, %v), want (\"\", nil)", got, err)
+	}
+	if got, err := gatewayTurnCapabilityKeyLookup(func(context.Context, string) (*platformstate.GatewayTurnCapabilityKey, error) {
+		return nil, fmt.Errorf("lookup failed: %w", &platformstate.MissingRecordError{})
+	})(ctx, "gw-1"); err != nil || got != "" {
+		t.Fatalf("wrapped MissingRecordError got (%q, %v), want (\"\", nil)", got, err)
+	}
+	if got, err := gatewayTurnCapabilityKeyLookup(func(context.Context, string) (*platformstate.GatewayTurnCapabilityKey, error) {
+		return nil, nil
+	})(ctx, "gw-1"); err != nil || got != "" {
+		t.Fatalf("nil entry got (%q, %v), want (\"\", nil)", got, err)
+	}
+	if got, err := gatewayTurnCapabilityKeyLookup(func(context.Context, string) (*platformstate.GatewayTurnCapabilityKey, error) {
+		return nil, dbErr
+	})(ctx, "gw-1"); !errors.Is(err, dbErr) || got != "" {
+		t.Fatalf("real error got (%q, %v), want (\"\", dbErr)", got, err)
+	}
+
+	// End-to-end integration with brokers.TurnVerifier:
+	// (a) removing a gateway's key after TTL immediately evicts the cached verifier (no 30s stale grace acceptance),
+	// (b) MissingRecordError on an uncached gateway does not populate 5s failure backoff when the key is registered next.
+	pubA, privA := generateMainTestTurnKeyPair(t)
+	pubNew, privNew := generateMainTestTurnKeyPair(t)
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	var keysMu sync.Mutex
+	keys := map[string]*platformstate.GatewayTurnCapabilityKey{
+		"gw-removed": {GatewayID: "gw-removed", PublicKeyPEM: pubA},
+	}
+	getKey := func(_ context.Context, gatewayID string) (*platformstate.GatewayTurnCapabilityKey, error) {
+		keysMu.Lock()
+		defer keysMu.Unlock()
+		entry, ok := keys[gatewayID]
+		if !ok {
+			return nil, &platformstate.MissingRecordError{}
+		}
+		return entry, nil
+	}
+
+	verifier, err := brokers.TurnVerifierFromEnvWithLookup(func(k string) string {
+		if k == "TURN_CAPABILITY_ENFORCE" {
+			return "true"
+		}
+		return ""
+	}, gatewayTurnCapabilityKeyLookup(getKey), turncap.WithVerifierClock(clock))
+	if err != nil {
+		t.Fatalf("TurnVerifierFromEnvWithLookup: %v", err)
+	}
+	verifier = verifier.WithClock(clock)
+
+	// (a) Populate cache for gw-removed at T=0, then delete its key and advance 61s (past 60s TTL, inside 30s stale grace).
+	tokA := mintMainTestTurnToken(t, privA, "gw-removed", clock)
+	if _, err := verifier.VerifyRequest(nil, map[string]any{"turnToken": tokA}, "gw-removed"); err != nil {
+		t.Fatalf("initial verify for gw-removed failed: %v", err)
+	}
+	keysMu.Lock()
+	delete(keys, "gw-removed")
+	keysMu.Unlock()
+
+	advance(61 * time.Second)
+	tokA = mintMainTestTurnToken(t, privA, "gw-removed", clock)
+	if _, err := verifier.VerifyRequest(nil, map[string]any{"turnToken": tokA}, "gw-removed"); !errors.Is(err, turncap.ErrKeyNotFound) {
+		t.Fatalf("removed key after TTL must be evicted immediately without stale grace acceptance; got err=%v", err)
+	}
+
+	// (b) Query an uncached gateway while absent (MissingRecordError), then immediately register its key at 0s elapsed.
+	tokNew := mintMainTestTurnToken(t, privNew, "gw-new", clock)
+	if _, err := verifier.VerifyRequest(nil, map[string]any{"turnToken": tokNew}, "gw-new"); !errors.Is(err, turncap.ErrKeyNotFound) {
+		t.Fatalf("uncached missing gateway expected ErrKeyNotFound, got %v", err)
+	}
+	keysMu.Lock()
+	keys["gw-new"] = &platformstate.GatewayTurnCapabilityKey{GatewayID: "gw-new", PublicKeyPEM: pubNew}
+	keysMu.Unlock()
+
+	// Without advancing clock (0s elapsed), newly registered key MUST verify immediately (no 5s failure backoff).
+	if _, err := verifier.VerifyRequest(nil, map[string]any{"turnToken": tokNew}, "gw-new"); err != nil {
+		t.Fatalf("newly registered key after MissingRecordError must verify immediately without failure backoff, got: %v", err)
 	}
 }

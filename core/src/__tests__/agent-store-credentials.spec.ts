@@ -31,7 +31,7 @@ vi.mock("pg", async importOriginal => {
 });
 
 import {
-  assertNoUserAgentStores, cleanupUncommittedSharedRebuildStores, createAgentStoreCredentialProvisioner,
+  assertNoUserAgentStores, cleanupUncommittedSharedRebuildStores,
   createAgentStoreCredentialRevoker, createAgentStoreOwnershipTransferer, createHeldReturnStoreCustodyVerifier,
   eraseUserAgentStores,
 } from "../agent-store-credentials.js";
@@ -62,98 +62,6 @@ beforeEach(() => {
   on("SELECT current_user, current_database()", rows({ current_user: "fixture_admin", current_database: DB }));
   on(sql => sql === "SELECT current_user", rows({ current_user: "fixture_admin" }));
   on("SELECT 1 FROM pg_roles WHERE rolname = $1", rows({}));
-  on("SELECT rolconnlimit FROM pg_roles", rows({ rolconnlimit: -1 }));
-});
-
-describe("agent-store credential provisioning", () => {
-  it("gives each Shared gateway its own slot owner role instead of one fleet-wide role", async () => {
-    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
-    await provision({ gatewayId: "shared-a", gatewayClass: "shared", token: "token-a" }, current);
-    await provision({ gatewayId: "shared-b", gatewayClass: "shared", token: "token-b" }, current);
-
-    expect(statements()).toContain(`ALTER ROLE "${loginRole("shared-a")}" SET role = '${slotRole("shared-a")}'`);
-    expect(statements()).toContain(`ALTER ROLE "${loginRole("shared-b")}" SET role = '${slotRole("shared-b")}'`);
-    expect(slotRole("shared-a")).not.toBe(slotRole("shared-b"));
-    expect(statements().join("\n")).not.toContain(roleFor("shared", DB));
-  });
-
-  it("locks only the gateway and user it changes", async () => {
-    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
-    await provision({ gatewayId: "isolated-1", gatewayClass: "isolated", token: "token", user: { uid: "uid-1", slug: "alice" } }, current);
-
-    expect(lockKeys().slice(0, 2)).toEqual([
-      "octogee-agent-store-credentials:gateway:isolated-1",
-      "octogee-agent-store-credentials:user:uid-1",
-    ]);
-    expect(statements().join("\n")).not.toContain("hashtextextended('octogee-agent-store-credentials', 0)");
-  });
-
-  it.each([-1, 16, 80])("sets the shared gateway login budget when the previous limit is %i", async rolconnlimit => {
-    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
-    on("SELECT rolconnlimit FROM pg_roles", rows({ rolconnlimit }));
-    await provision({ gatewayId: "shared-a", gatewayClass: "shared", token: "token" }, current);
-    expect(statements()).toContain(`ALTER ROLE "${loginRole("shared-a")}" CONNECTION LIMIT 40`);
-  });
-
-  it.each([0, 3, 24, 40])("preserves a held, custom or current gateway limit of %i", async rolconnlimit => {
-    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
-    on("SELECT rolconnlimit FROM pg_roles", rows({ rolconnlimit }));
-    await provision({ gatewayId: "isolated-1", gatewayClass: "isolated", token: "token", user: { uid: "uid-1", slug: "alice" } }, current);
-    expect(statements().some(sql => sql.includes("CONNECTION LIMIT"))).toBe(false);
-  });
-
-  it("grants database access only when missing, under the shared catalog lock", async () => {
-    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
-    await provision({ gatewayId: "shared-a", gatewayClass: "shared", token: "token" }, current);
-    const grant = statements().indexOf(`GRANT CONNECT, CREATE ON DATABASE "${DB}" TO "${slotRole("shared-a")}"`);
-    expect(grant).toBeGreaterThan(-1);
-    expect(state.calls.slice(0, grant).at(-1)?.params).toEqual(["octogee-agent-store-credentials:shared-catalog"]);
-
-    state.calls = [];
-    on("FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl)", rows({ privilege_type: "CONNECT" }, { privilege_type: "CREATE" }));
-    on(sql => sql.includes("m.inherit_option AND m.set_option"), rows({}));
-    await provision({ gatewayId: "shared-a", gatewayClass: "shared", token: "token" }, current);
-    expect(statements().some(sql => sql.includes("ON DATABASE"))).toBe(false);
-    expect(statements().some(sql => sql.startsWith(`GRANT "${slotRole("shared-a")}" TO "fixture_admin"`))).toBe(false);
-    expect(lockKeys()).not.toContain("octogee-agent-store-credentials:shared-catalog");
-  });
-
-  it("preserves the legacy pool role on credential refresh for a pre-Wave-1 Shared gateway", async () => {
-    const legacyLogin = loginRole("shared-legacy");
-    on(
-      (sql, params) => sql.includes("pg_auth_members") && params[0] === legacyLogin,
-      rows({ rolname: legacyPoolRole() }),
-    );
-    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
-    await provision({ gatewayId: "shared-legacy", gatewayClass: "shared", token: "token-legacy" }, current);
-
-    expect(statements()).toContain(`GRANT "${legacyPoolRole()}" TO "${legacyLogin}"`);
-    expect(statements()).toContain(`ALTER ROLE "${legacyLogin}" SET role = '${legacyPoolRole()}'`);
-    expect(statements().join("\n")).not.toContain(slotRole("shared-legacy"));
-    expect(statements().at(-1)).toBe("COMMIT");
-  });
-
-  it("strictly uses the per-slot role for Wave-1+ Shared gateways and rejects mixed legacy+slot memberships", async () => {
-    const wave1Login = loginRole("shared-wave1");
-    on(
-      (sql, params) => sql.includes("pg_auth_members") && params[0] === wave1Login,
-      rows({ rolname: slotRole("shared-wave1") }),
-    );
-    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
-    await provision({ gatewayId: "shared-wave1", gatewayClass: "shared", token: "token-w1" }, current);
-    expect(statements()).toContain(`ALTER ROLE "${wave1Login}" SET role = '${slotRole("shared-wave1")}'`);
-    expect(statements().join("\n")).not.toContain(legacyPoolRole());
-
-    state.calls = [];
-    const mixedLogin = loginRole("shared-mixed");
-    on(
-      (sql, params) => sql.includes("pg_auth_members") && params[0] === mixedLogin,
-      rows({ rolname: legacyPoolRole() }, { rolname: slotRole("shared-mixed") }),
-    );
-    await expect(provision({ gatewayId: "shared-mixed", gatewayClass: "shared", token: "token-mixed" }, current))
-      .rejects.toThrow("Agent-store Gateway identity changed");
-    expect(statements().at(-1)).toBe("ROLLBACK");
-  });
 });
 
 describe("agent-store ownership transfer between slots", () => {

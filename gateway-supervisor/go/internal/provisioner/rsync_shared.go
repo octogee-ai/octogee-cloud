@@ -188,13 +188,22 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 		if cache := m.Lifecycle.ConfigCache; cache != nil {
 			defer cache.Invalidate()
 		}
-		ids = slices.DeleteFunc(ids, claim.archived)
 		phase = "detach"
 		if err := m.lockConfig(ctx); err != nil {
 			return err
 		}
-		detachErr := m.detachTransferAgents(ctx, ids, handoff.Current, time.Second)
-		m.unlockConfig()
+		defer m.unlockConfig()
+		// The desired roster does not prove that a previous local activation
+		// stopped. Drain inactive projects individually so an already absent
+		// agent cannot prevent other agents from being detached.
+		for _, id := range ids {
+			if slices.Contains(claim.roster.InactiveProjectAgentIDs, id) {
+				if err := m.detachTransferAgents(ctx, []string{id}, handoff.Current, time.Second); err != nil {
+					return err
+				}
+			}
+		}
+		detachErr := m.detachTransferAgents(ctx, slices.DeleteFunc(ids, claim.unmounted), handoff.Current, time.Second)
 		if detachErr != nil {
 			return detachErr
 		}

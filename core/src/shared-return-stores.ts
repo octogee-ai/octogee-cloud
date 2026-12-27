@@ -4,8 +4,21 @@ import { activeAgentProjectIds } from "@octogee/shared/types/fleet-broker";
 import { readSchedulerMigrationIdentity } from "@octogee/shared/types/glm";
 import { projectAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { collectStoredProjectAgentStates } from "./user-snapshot-mapping.js";
-import type { SharedStoreProof } from "./agent-store-credentials.js";
 import type { AgentStoreRecord, GatewayAssignment, OperationRecord, PlatformStateTransaction, Stored } from "./platform-state/index.js";
+
+export interface AgentStoreHandoffIdentity {
+  agentId: string;
+  storeId: string;
+  schema: string;
+}
+
+export interface SharedStoreProof {
+  uid: string;
+  slug: string;
+  gatewayId: string;
+  agentStoreShardId?: string;
+  stores: readonly AgentStoreHandoffIdentity[];
+}
 
 export type VerifySharedStores = (proof: SharedStoreProof, commit: () => Promise<boolean>) => Promise<boolean>;
 

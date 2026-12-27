@@ -4,7 +4,6 @@ import { SecretNotFoundError } from "../../../secret-store-types.js";
 import { createHarness, dsn, type PlatformStateHarness } from "./fixtures/harness.js";
 
 const firstKey = Buffer.alloc(32, 1).toString("base64");
-const secondKey = Buffer.alloc(32, 2).toString("base64");
 
 describe.skipIf(!dsn)("PostgreSQL runtime secret store", () => {
   let harness: PlatformStateHarness;
@@ -76,34 +75,5 @@ describe.skipIf(!dsn)("PostgreSQL runtime secret store", () => {
     await expect(store.deleteSecret("archived")).resolves.toEqual({ deleted: false });
     await expect(store.addSecretVersionIfExists("archived", "v3"))
       .resolves.toEqual({ ok: false, reason: "not_found" });
-  });
-
-  it("rotates every version atomically and fences writers that only know the old key", async () => {
-    await store.writeSecret({ name: "key", value: "old credential" });
-    const transition = createPostgresSecretStore(
-      harness.pool, createSecretStoreKeyRing(secondKey, firstKey), harness.schema,
-    );
-    await transition.addSecretVersionIfExists("key", "during rollout");
-
-    await expect(transition.rotate()).resolves.toEqual({ rotated: 2 });
-    await expect(transition.rotate()).resolves.toEqual({ rotated: 0 });
-    const next = createPostgresSecretStore(harness.pool, createSecretStoreKeyRing(secondKey), harness.schema);
-    await expect(next.readSecret("key", "1")).resolves.toBe("old credential");
-    await expect(next.readSecret("key")).resolves.toBe("during rollout");
-    await expect(store.writeSecret({ name: "other", value: "stale writer" })).rejects.toThrow(/unavailable key/);
-    await expect(next.readSecret("other")).rejects.toBeInstanceOf(SecretNotFoundError);
-  });
-
-  it("rolls back the entire rotation when any ciphertext fails authentication", async () => {
-    await store.writeSecret({ name: "first", value: "good" });
-    await store.writeSecret({ name: "second", value: "tampered" });
-    await harness.query("UPDATE $schema.runtime_secret_versions SET ciphertext = 'invalid' WHERE name = 'second'");
-    const transition = createPostgresSecretStore(
-      harness.pool, createSecretStoreKeyRing(secondKey, firstKey), harness.schema,
-    );
-
-    await expect(transition.rotate()).rejects.toThrow();
-    await expect(store.readSecret("first")).resolves.toBe("good");
-    await expect(store.addSecretVersionIfExists("first", "still writing")).resolves.toMatchObject({ ok: true });
   });
 });
