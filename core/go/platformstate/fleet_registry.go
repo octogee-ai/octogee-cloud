@@ -230,7 +230,9 @@ func (s *Store) WithIdleVMOwner(ctx context.Context, id, uid string, run func(*S
 
 // RequestIdleVMWake records activity only for enrolled VM guests. A post
 // racing a checkpoint must survive the handoff between prepare and suspend.
-// An operator pause has no idleSleep receipt, so it never causes a start.
+// Include recent activity that predates the claim, but never move a replay
+// boundary after a supervisor may have accepted it. An operator pause has no
+// idleSleep receipt, so it never causes a start.
 func (r *FleetRegistryRepo) RequestIdleVMWake(ctx context.Context, gatewayID string, nowMs int64) error {
 	if strings.TrimSpace(gatewayID) == "" || nowMs <= 0 {
 		return &MalformedRecordError{Record: RecordKey{Aggregate: "fleet-registry", Key: gatewayID}, Detail: "gatewayId and wake timestamp required"}
@@ -238,12 +240,15 @@ func (r *FleetRegistryRepo) RequestIdleVMWake(ctx context.Context, gatewayID str
 	_, err := r.session.Exec(ctx, "fleetRegistry.requestIdleVMWake", RecordKey{Aggregate: "fleet-registry", Key: gatewayID},
 		`UPDATE $schema.fleet_registry
         SET vm_home = jsonb_set(
-          CASE WHEN jsonb_typeof(vm_home->'idleSleep')='object' AND vm_home#>>'{idleSleep,wakeRequestedAt}' IS NULL
-            THEN jsonb_set(vm_home,'{idleSleep,wakeRequestedAt}',to_jsonb($2::bigint))
+          CASE WHEN jsonb_typeof(vm_home->'idleSleep')='object'
+            THEN jsonb_set(vm_home,'{idleSleep}', (vm_home->'idleSleep') ||
+              jsonb_build_object('wakeRequestedAt', COALESCE((vm_home#>>'{idleSleep,wakeRequestedAt}')::bigint,$2::bigint)) ||
+              CASE WHEN vm_home#>>'{idleSleep,wakeDispatch}' IS NULL AND $2::bigint < (vm_home#>>'{idleSleep,eventFromMs}')::bigint
+                THEN jsonb_build_object('eventFromMs',$2::bigint) ELSE '{}'::jsonb END)
             ELSE vm_home END,
           '{idleActivityAt}',to_jsonb(GREATEST((vm_home->>'idleActivityAt')::bigint, $2::bigint)))
         WHERE gateway_id=$1::text AND runtime='gce-vm' AND (vm_home ? 'idleActivityAt' OR jsonb_typeof(vm_home->'idleSleep')='object')
-          AND COALESCE((vm_home#>>'{idleSleep,eventFromMs}')::bigint, (vm_home#>>'{idleSleep,epoch}')::bigint, 0) <= $2::bigint`, gatewayID, nowMs)
+          AND COALESCE((vm_home#>>'{idleSleep,activityFromMs}')::bigint, (vm_home#>>'{idleSleep,eventFromMs}')::bigint, (vm_home#>>'{idleSleep,epoch}')::bigint, 0) <= $2::bigint`, gatewayID, nowMs)
 	return err
 }
 

@@ -155,6 +155,7 @@ func (d *deploymentReconciler) withIdleVM(ctx context.Context, root platformstat
 			assigned == nil || assigned.State != "serving" || assigned.Slug != value(root.BuilderSlug) {
 			return errIdleVMChanged
 		}
+		var activityFrom int64
 		if rt.VMHome["idleSleep"] == nil {
 			// Activity can race the schedule lookup. Recheck the deadline
 			// before creating the receipt even if another writer also bumped
@@ -166,6 +167,10 @@ func (d *deploymentReconciler) withIdleVM(ctx context.Context, root platformstat
 					return err
 				}
 				idle := d.idleVMDurationMs()
+				// A post signed just before this transaction may reach the
+				// recorder later. Accept current-lease activity within the idle
+				// interval, without replaying that whole interval on every wake.
+				activityFrom = max(at-idle+1, assigned.CreatedAt, assigned.UpdatedAt, number(owner.ActivationLease["activeAt"]))
 				if now < number(live.VMHome["idleRetryAfter"]) || at-number(live.VMHome["idleActivityAt"]) < idle ||
 					now-max(number(owner.ActivationLease["lastActiveAt"]), number(owner.ActivationLease["activeAt"])) < idle {
 					return errIdleVMActive
@@ -198,6 +203,9 @@ func (d *deploymentReconciler) withIdleVM(ctx context.Context, root platformstat
 		// Work may arrive between claiming an idle cycle and beginning
 		// preparation, including while a controller is restarting.
 		before, after := nestedMap(rt.VMHome, "idleSleep"), nestedMap(next, "idleSleep")
+		if before == nil && after != nil && activityFrom > 0 {
+			after["activityFromMs"] = activityFrom
+		}
 		if before == nil || before["stage"] == "requested" && after["stage"] == "preparing" {
 			if after != nil && number(after["epoch"]) < assigned.CreatedAt {
 				return errIdleVMDeferred
@@ -538,36 +546,25 @@ func (d *deploymentReconciler) prepareIdleVM(ctx context.Context, root platforms
 
 func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, target sleepdriver.GatewaySleepTarget) error {
 	id, epoch := target.GatewayID, target.SleepEpoch
-	// Claim the window even on a retry. Another pass may adopt it before
-	// the creator can dispatch, so only the latest claimant can revoke it.
-	var claim, wokeAt int64
-	created := false
-	at, err := d.store.FleetRegistry.ServerNowMillis(ctx)
-	if err != nil {
-		return err
-	}
+	// Freeze the replay start and cursors before dispatch. Leave the end
+	// unset: the supervisor checkpoints its first accepted timestamp per
+	// epoch. A crash before that RPC must not truncate cron recovery.
+	var claim int64
 	if err := d.withIdleVM(ctx, root, rt, func(home map[string]any, _ *platformstate.GatewayAssignment) {
 		intent := nestedMap(home, "idleSleep")
 		claim = number(intent["wakeDispatch"]) + 1
 		intent["wakeDispatch"] = claim
-		wokeAt = number(intent["wokeAt"])
-		created = wokeAt == 0
-		if created {
-			wokeAt = at
-			intent["wokeAt"] = at
-			if intent["wakeAttemptAt"] == nil {
-				intent["wakeAttemptAt"] = d.now().UnixMilli()
-			}
-			if intent["wakeRequestedAt"] == nil {
-				intent["wakeRequestedAt"] = at
-			}
+		if intent["wakeAttemptAt"] == nil {
+			intent["wakeAttemptAt"] = d.now().UnixMilli()
+		}
+		if intent["wakeRequestedAt"] == nil {
+			intent["wakeRequestedAt"] = platformstate.ServerNowMarker
 		}
 	}); err != nil {
 		return err
 	}
-	dispatched := false
-	err = d.callIdleVM(ctx, root, rt, func(rpcCtx context.Context, actual map[string]any, _ *platformstate.PlatformUserRecord) error {
-		if number(actual["wokeAt"]) != wokeAt || number(actual["wakeDispatch"]) != claim {
+	err := d.callIdleVM(ctx, root, rt, func(rpcCtx context.Context, actual map[string]any, _ *platformstate.PlatformUserRecord) error {
+		if number(actual["wakeDispatch"]) != claim {
 			return errIdleVMChanged
 		}
 		seen := map[string]string{}
@@ -579,10 +576,9 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 			sleptAt = number(actual["epoch"])
 		}
 		sleptAt = max(sleptAt, number(actual["assignedAt"]))
-		dispatched = true
 		resp, err := d.vmSleep.PostWake(rpcCtx, target.PreviousOrigin, target, sleepdriver.PostWakeRequest{
 			GatewayID: id, Epoch: epoch, WakeMode: platformstate.WakeModeSnapshot,
-			SleptAtMs: sleptAt, WokeAtMs: max(sleptAt, wokeAt), LastSeenPostByChannel: seen,
+			SleptAtMs: sleptAt, LastSeenPostByChannel: seen,
 		})
 		if err != nil {
 			return errors.Join(errIdleVMWakeUnavailable, err)
@@ -592,17 +588,6 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 		}
 		return nil
 	})
-	if err != nil && created && !dispatched {
-		// No supervisor call used this new window. A retry after lock
-		// contention must include work due during the wait. Never change
-		// a cutoff inherited from an earlier, possibly dispatched attempt.
-		return errors.Join(err, d.withIdleVM(ctx, root, rt, func(home map[string]any, _ *platformstate.GatewayAssignment) {
-			intent := nestedMap(home, "idleSleep")
-			if number(intent["wokeAt"]) == wokeAt && number(intent["wakeDispatch"]) == claim {
-				delete(intent, "wokeAt")
-			}
-		}))
-	}
 	if err != nil {
 		return err
 	}

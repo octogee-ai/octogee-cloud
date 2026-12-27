@@ -110,7 +110,12 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 				q := leaseCommand{uid: uid, id: "lease", from: "active", to: "returning", operation: m.ID, generation: 19}
 				deps := &ServerDeps{Store: f.db, Now: func() time.Time { return time.UnixMilli(f.now) }}
 				if scenario == "direct" {
-					_, _ = q.apply(ctx, deps, true)
+					_, err = q.apply(ctx, deps, true)
+					var refusal *HTTPRefusalError
+					if !errors.As(err, &refusal) || refusal.Status != 409 || refusal.Body["reasonCode"] != "isolated-fence" || refusal.Body["reason"] != "isolated gateway must wake before changing the return lease" {
+						t.Fatal("expected a retryable wake hold on lease preview", err)
+					}
+					assertUnchanged()
 					preview, e := f.db.FleetRegistry.Get(ctx, from)
 					f.check(e)
 					if preview.VMHome["idleSleep"].(placementRow)["wakeRequestedAt"] != nil {

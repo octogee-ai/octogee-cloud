@@ -220,11 +220,11 @@ func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platfor
 		if intent := nestedMap(rt.VMHome, "idleSleep"); intent != nil {
 			now := d.now().UnixMilli()
 			delete(intent, "wakeAttemptAt")
-			if intent["wokeAt"] != nil {
+			if intent["wakeDispatch"] != nil {
 				// A second suspension invalidates the old cron upper bound and
 				// the supervisor's per-epoch wake cache. Keep the replay floor.
 				intent["wakeEpoch"] = max(number(intent["epoch"]), number(intent["wakeEpoch"]), now) + 1
-				delete(intent, "wokeAt")
+				delete(intent, "wakeDispatch")
 				intent["wakeRequestedAt"] = now
 			} else if intent["wakeRequestedAt"] == nil {
 				intent["wakeRequestedAt"] = now
@@ -266,9 +266,6 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		if rollout && errors.Is(err, errIdleVMWakeUnavailable) && ctx.Err() == nil && eligibleVM(root, rt, vm) {
 			intent := nestedMap(rt.VMHome, "idleSleep")
 			began := number(intent["wakeAttemptAt"])
-			if began == 0 {
-				began = number(intent["wokeAt"])
-			}
 			if began > 0 && d.now().UnixMilli()-began >= idleVMTransitionMs {
 				root.DesiredRelease = desired
 				return d.convergeVMRelease(ctx, root, vm)

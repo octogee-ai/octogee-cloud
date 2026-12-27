@@ -494,6 +494,9 @@ the inbound webhook record wake demand without waiting for GCE. A lease
 return also requests wake and retries after the same owner has resumed.
 After resume, the supervisor must confirm Mattermost recovery, database
 access, and cron reconciliation before the VM can be routed again.
+The controller sends a zero `wokeAtMs` so the supervisor records the first
+accepted wake time. Retries use the same epoch, start time, and cursors.
+This covers jobs due between a controller interruption and first delivery.
 
 Before enrollment and before claiming an idle cycle, the controller reads
 the VM supervisor's existing `GET /health` response. It requires a ready

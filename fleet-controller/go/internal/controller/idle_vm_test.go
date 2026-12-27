@@ -61,7 +61,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 		"busy-on-prepare", "future-owner", "new-deadline", "new-job", "terminated", "bad-schedule",
 		"lost-prepare", "wake-before-rpc", "clock-jump", "zero-epoch", "wrong-slug", "reassign-before-rpc",
 		"owner-lock", "late-lease", "late-return", "db-activity", "paused-unassigned", "prepare-lock", "reassigned-post", "wake-contention", "invalid-replacement",
-		"overlap", "renewed-post", "dispatch-claim", "parallel-ingress",
+		"overlap", "renewed-post", "dispatch-claim", "parallel-ingress", "root-change", "crash-before-dispatch", "delayed-claim",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
@@ -365,16 +365,14 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 			}
 			switch scenario {
 			case "clock-jump":
-				// A controller delay or clock change cannot bring the
-				// database's cron replay cutoff into the future.
+				// The supervisor pins the end when it accepts the wake,
+				// independent of the controller clock.
 				*now += 30000
 				check(db.FleetRegistry.RequestIdleVMWake(ctx, id, *now))
 				observe()
 				observe()
-				var dbNow int64
-				check(db.Pool().QueryRow(ctx, "SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint").Scan(&dbNow))
-				if hook.replays != 1 || hook.wokeAt > dbNow {
-					t.Fatal("cron wake extended past database time", hook.wokeAt, dbNow)
+				if hook.replays != 1 || hook.wokeAt != 0 {
+					t.Fatal("controller supplied a cron cutoff", hook.wokeAt)
 				}
 				return
 			case "new-deadline":
@@ -466,6 +464,17 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 					t.Fatal("interrupted park lost wake recovery")
 				}
 				return
+			case "delayed-claim":
+				posted := number(intent["eventFromMs"]) - 1
+				check(db.SleepState.RequestMattermostWake(ctx, id, posted))
+				if home := live().VMHome; number(home["idleActivityAt"]) != posted || number(nestedMap(home, "idleSleep")["wakeRequestedAt"]) != posted {
+					t.Fatal("missed activity immediately preceding the sleep claim")
+				}
+				observe()
+				if observe().ParkUnsettled() || hook.replays != 1 || hook.sleptAt > posted {
+					t.Fatal("recovery excluded delayed post")
+				}
+				return
 			case "pending":
 				if e := db.SleepState.RequestMattermostWake(ctx, id, 0); e == nil {
 					t.Fatal("invalid wake accepted")
@@ -474,7 +483,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				// controller has advanced ahead of it since enrollment.
 				var posted int64
 				check(db.Pool().QueryRow(ctx, "SELECT floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint").Scan(&posted))
-				check(db.SleepState.RequestMattermostWake(ctx, id, posted-10000))
+				check(db.SleepState.RequestMattermostWake(ctx, id, posted-d.idleVMDurationMs()-1000))
 				if home := live().VMHome; nestedMap(home, "idleSleep")["wakeRequestedAt"] != nil || number(home["idleActivityAt"]) != enrolled {
 					t.Fatal("delayed pre-sleep post woke the guest")
 				}
@@ -489,7 +498,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 					t.Fatal("second post reset wake transition time or lost activity")
 				}
 				observe()
-				if observe().ParkUnsettled() || hook.sleptAt <= posted-10000 || hook.sleptAt > posted {
+				if observe().ParkUnsettled() || hook.sleptAt <= posted-d.idleVMDurationMs()-1000 || hook.sleptAt > posted {
 					t.Fatal("replay window missed current post", hook.sleptAt, posted)
 				}
 				return
@@ -561,7 +570,20 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 					t.Fatal("post between reassignment and retirement excluded", assigned, posted, hook.sleptAt)
 				}
 				return
-			case "dispatch-claim":
+			case "crash-before-dispatch":
+				check(db.SleepState.RequestMattermostWake(ctx, id, *now))
+				home := observe().VMHome
+				// Simulate a committed claim from a controller that died before
+				// dispatch. Jobs can become due before its successor takes over.
+				s := nestedMap(home, "idleSleep")
+				s["wakeDispatch"], s["wokeAt"] = 1, number(s["eventFromMs"])
+				patch(home)
+				*now += 30000
+				if observe().ParkUnsettled() || hook.replays != 1 || hook.wokeAt != 0 {
+					t.Fatal("inherited an undispatched cron cutoff")
+				}
+				return
+			case "dispatch-claim", "root-change":
 				check(db.SleepState.RequestMattermostWake(ctx, id, *now))
 				observe()
 				current, e := db.Gateways.GetRoot(ctx, id)
@@ -579,10 +601,14 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				defer holder.Rollback(ctx)
 				trace.after = func() {
 					rt := live()
-					if nestedMap(rt.VMHome, "idleSleep")["wokeAt"] == nil {
+					if nestedMap(rt.VMHome, "idleSleep")["wakeDispatch"] == nil {
 						return
 					}
 					trace.after = nil
+					if scenario == "root-change" {
+						check(db.Gateways.PatchRoot(ctx, id, map[string]any{"updatedBy": "new-observation"}, nil))
+						return
+					}
 					hook.fail = true
 					if d.observeVM(ctx, *current, rt) == nil || hook.replays != 1 {
 						t.Fatal("second pass did not dispatch")
@@ -590,10 +616,19 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 					_, e := holder.Exec(ctx, "SELECT 1 FROM "+db.Schema()+".users WHERE uid=$1 FOR NO KEY UPDATE", uid)
 					check(e)
 				}
+				if scenario == "root-change" {
+					if d.observeVM(ctx, *current, live()) == nil || hook.replays != 0 || nestedMap(live().VMHome, "idleSleep")["wokeAt"] != nil {
+						t.Fatal("stale root retained an undispatched cutoff")
+					}
+					if observe().ParkUnsettled() || hook.replays != 1 {
+						t.Fatal("recovery did not complete after revision change")
+					}
+					return
+				}
 				if d.observeVM(ctx, *current, live()) == nil || hook.replays != 1 {
 					t.Fatal("expected creator to lose lock")
 				}
-				if number(nestedMap(live().VMHome, "idleSleep")["wokeAt"]) != hook.wokeAt {
+				if number(nestedMap(live().VMHome, "idleSleep")["wakeDispatch"]) != 2 {
 					t.Fatal("creator erased dispatched recovery window")
 				}
 				check(holder.Rollback(ctx))
@@ -616,10 +651,8 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 					t.Fatal("replayed during ownership conflict")
 				}
 				check(holder.Rollback(ctx))
-				retry, e := db.FleetRegistry.ServerNowMillis(ctx)
-				check(e)
-				if observe().ParkUnsettled() || hook.replays != 1 || hook.wokeAt < retry {
-					t.Fatal("undispatched wake retained stale cron cutoff", hook.wokeAt, retry)
+				if observe().ParkUnsettled() || hook.replays != 1 || hook.wokeAt != 0 {
+					t.Fatal("undispatched wake retained stale cron cutoff", hook.wokeAt)
 				}
 				return
 			case "reassign-before-rpc", "owner-lock":
@@ -639,7 +672,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 					RETURN NEW;
 				END $$;
 				CREATE TRIGGER change_owner AFTER UPDATE ON `+schema+`.fleet_registry FOR EACH ROW
-				WHEN (OLD.vm_home#>>'{idleSleep,wokeAt}' IS NULL AND NEW.vm_home#>>'{idleSleep,wokeAt}' IS NOT NULL)
+				WHEN (OLD.vm_home#>>'{idleSleep,wakeDispatch}' IS NULL AND NEW.vm_home#>>'{idleSleep,wakeDispatch}' IS NOT NULL)
 				EXECUTE FUNCTION `+schema+`.change_owner()`)
 				check(e)
 				defer func() {
@@ -747,6 +780,22 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				return
 			}
 			if scenario == "rollout" {
+				runtime, rev, e := db.Gateways.GetVMRuntime(ctx, id)
+				check(e)
+				defer func() {
+					check(db.Gateways.PutVMRuntime(ctx, id, runtime))
+					check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": before.VMImages, "heartbeat": before.Heartbeat}, nil))
+				}()
+				hook.onReplay = func() {
+					current, e := db.Gateways.GetRoot(ctx, id)
+					check(e)
+					_, observed, e := db.Gateways.GetVMRuntime(ctx, id)
+					check(e)
+					rt := live()
+					if current.LiveRelease == nil || *current.LiveRelease != 1 || rt.Release != 1 || rt.VMInstance["deploymentIntentFingerprint"] != "previous-release" || rev != observed {
+						t.Fatal("staged successor before recovering pinned guest")
+					}
+				}
 				check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": 2}, nil))
 			}
 			check(db.FleetRegistry.RequestIdleVMWake(ctx, id, *now))
@@ -758,15 +807,25 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 				if observe().ParkUnsettled() || hook.replays != 1 {
 					t.Fatal("no replay before rollout")
 				}
+				observe()
+				images, heartbeat := maps.Clone(before.VMImages), maps.Clone(before.Heartbeat)
+				images["observedAt"], heartbeat["lastHeartbeatAt"] = *now, *now
+				check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": images, "heartbeat": heartbeat}, nil))
+				rt := observe()
+				current, e := db.Gateways.GetRoot(ctx, id)
+				check(e)
+				if current.LiveRelease == nil || *current.LiveRelease != 2 || rt.Release != 2 || hook.replays != 1 {
+					t.Fatal("successor did not converge after replay")
+				}
 				return
 			}
 			hook.fail = true
 			current, e := db.Gateways.GetRoot(ctx, id)
 			check(e)
-			if e = d.observeVM(ctx, *current, live()); e == nil || hook.wokeAt == 0 {
+			if e = d.observeVM(ctx, *current, live()); e == nil || hook.wakeEpoch == 0 {
 				t.Fatal("expected failed replay")
 			}
-			firstEpoch, firstWake := hook.wakeEpoch, hook.wokeAt
+			firstEpoch := hook.wakeEpoch
 			hook.fail = false
 			*now += 1000
 			check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
@@ -774,7 +833,7 @@ func verifyIdleVMInterleavings(t *testing.T, d *deploymentReconciler, guest *war
 			*now += 50000
 			check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
 			observe()
-			if observe().ParkUnsettled() || hook.wokeAt <= firstWake || hook.wakeEpoch <= firstEpoch {
+			if observe().ParkUnsettled() || hook.wokeAt != 0 || hook.wakeEpoch <= firstEpoch {
 				t.Fatal("replay window omitted second suspension")
 			}
 		})

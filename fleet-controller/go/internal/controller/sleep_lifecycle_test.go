@@ -287,7 +287,7 @@ type idleVMHook struct {
 	busy, fail                  bool
 	prepared, wokeAt, wakeEpoch int64
 	sleptAt                     int64
-	replays                     int
+	replays, suspensions        int
 }
 
 func (h *idleVMHook) SupportsIdleSleep(context.Context, string, string) bool { return !h.unsupported }
@@ -304,7 +304,7 @@ func (h *idleVMHook) PrepareSleep(_ context.Context, t sleepdriver.GatewaySleepT
 	if h.busy {
 		return sleepdriver.PrepareSleepResponse{}, &sleepdriver.PrepareSleepBusyError{Reason: "busy"}
 	}
-	h.prepared, h.sleptAt, h.wokeAt = r.Epoch, 0, 0
+	h.prepared, h.sleptAt, h.wokeAt, h.wakeEpoch = r.Epoch, 0, 0, 0
 	return sleepdriver.PrepareSleepResponse{Ready: true, Epoch: r.Epoch, MattermostSuspended: true, DatabaseSuspended: true, LastSeenPostByChannel: map[string]string{"coach": "seen"}}, nil
 }
 func (h *idleVMHook) PostWake(_ context.Context, origin string, t sleepdriver.GatewaySleepTarget, r sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
@@ -312,19 +312,28 @@ func (h *idleVMHook) PostWake(_ context.Context, origin string, t sleepdriver.Ga
 	if h.onReplay != nil {
 		h.onReplay()
 	}
-	if h.unavailable {
-		return sleepdriver.PostWakeResponse{}, errors.New("wake unavailable")
+	if h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || origin != "http://"+h.vm.state.InternalIP || r.Epoch < h.prepared || r.Epoch != t.SleepEpoch || r.SleptAtMs <= 0 || r.WokeAtMs != 0 && r.SleptAtMs > r.WokeAtMs {
+		h.t.Fatal("bad replay destination or window", origin, t, r)
 	}
-	if h.wokeAt != 0 && h.wakeEpoch == r.Epoch && (h.wokeAt != r.WokeAtMs || h.sleptAt != r.SleptAtMs) {
-		h.t.Fatal("retry changed replay window")
+	suspensions := 0
+	for _, event := range h.vm.events {
+		if event == "suspend" {
+			suspensions++
+		}
 	}
-	h.sleptAt, h.wokeAt, h.wakeEpoch = r.SleptAtMs, r.WokeAtMs, r.Epoch
+	if h.wakeEpoch != 0 && suspensions == h.suspensions && (h.wakeEpoch != r.Epoch || h.wokeAt != r.WokeAtMs || h.sleptAt != r.SleptAtMs) {
+		h.t.Fatal("retry changed replay epoch or window")
+	}
+	h.sleptAt, h.wokeAt, h.wakeEpoch, h.suspensions = r.SleptAtMs, r.WokeAtMs, r.Epoch, suspensions
 	if h.recoveryFloor > 0 {
 		if r.SleptAtMs < h.recoveryFloor || r.Epoch <= h.prepared || len(r.LastSeenPostByChannel) != 0 {
 			h.t.Fatal("previous owner replay leaked into replacement")
 		}
-	} else if h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || origin != "http://"+h.vm.state.InternalIP || r.Epoch < h.prepared || r.Epoch != t.SleepEpoch || r.SleptAtMs <= 0 || r.SleptAtMs > r.WokeAtMs || h.prepared != 0 && r.LastSeenPostByChannel["coach"] != "seen" {
-		h.t.Fatal("bad replay boundary", origin, t, r)
+	} else if h.prepared != 0 && r.LastSeenPostByChannel["coach"] != "seen" {
+		h.t.Fatal("lost replay cursor")
+	}
+	if h.unavailable {
+		return sleepdriver.PostWakeResponse{}, errors.New("wake unavailable")
 	}
 	if h.fail {
 		return sleepdriver.PostWakeResponse{}, errors.New("lost replay response")
