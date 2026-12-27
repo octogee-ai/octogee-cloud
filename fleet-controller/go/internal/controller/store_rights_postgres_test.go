@@ -162,15 +162,23 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 	check(err)
 	db, issuer, watch := connect(config), connect(config), connect(config)
 	current := func() error { return nil }
-	openSlot := func() (gatewayStore, *pgx.Conn) {
+	openSlot := func(uid string) (gatewayStore, *pgx.Conn) {
 		t.Helper()
 		s := gatewayStore{id: "retire-" + fixtureSuffix(), scope: config.Database, owner: "shared"}
+		if uid != "" {
+			s.uid = uid
+			s.owner = "builder:" + uid
+		}
 		const password = "synthetic-test-only"
 		check(pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return s.issue(ctx, tx, password, current) }))
 		t.Cleanup(func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
 			defer stop()
-			if err := dropStoreRoles(cleanup, db, s.login(), s.binding().Owner); err != nil {
+			roles := []string{s.login()}
+			if uid == "" {
+				roles = append(roles, s.binding().Owner)
+			}
+			if err := dropStoreRoles(cleanup, db, roles...); err != nil {
 				t.Error(err)
 			}
 		})
@@ -178,8 +186,26 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 		login.User, login.Password = s.login(), password
 		return s, connect(login)
 	}
-	target, active := openSlot()
-	_, neighbour := openSlot()
+	uid := "sibling-" + fixtureSuffix()
+	t.Cleanup(func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stop()
+		if err := dropStoreRoles(cleanup, db, storeRole("builder", config.Database+":"+uid)); err != nil {
+			t.Error(err)
+		}
+	})
+	first, originalSession := openSlot(uid)
+	sibling, siblingSession := openSlot(uid)
+	if first.binding().Owner != sibling.binding().Owner || first.login() == sibling.login() {
+		t.Fatal("expected distinct logins for one builder")
+	}
+	check(pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return first.revoke(ctx, tx, current) }))
+	if originalSession.Ping(ctx) == nil {
+		t.Fatal("retired builder login survived")
+	}
+	check(siblingSession.Ping(ctx))
+	target, active := openSlot("")
+	_, neighbour := openSlot("")
 	schema := "retire_" + fixtureSuffix()
 	_, err = active.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize())
 	check(err)
@@ -270,6 +296,7 @@ func TestPostgresRetirementRacesQueuedRefresh(t *testing.T) {
 	}
 	expired.Store(true)
 	check(retiring.Commit(ctx))
+	check(neighbour.Ping(ctx))
 	if err := <-done; !errors.Is(err, lost) {
 		t.Fatalf("queued refresh: %v", err)
 	}

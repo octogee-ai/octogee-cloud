@@ -21,7 +21,7 @@ func privateResetHost(host string) bool {
 	return host == "127.0.0.1" || filepath.IsAbs(host) && !strings.Contains(host, ",") && filepath.Base(host) == "socket" && strings.HasPrefix(filepath.Base(filepath.Dir(host)), "oc-pg-")
 }
 
-func TestResetHost(t *testing.T) {
+func TestPostgresResetHost(t *testing.T) {
 	if !privateResetHost("/tmp/oc-pg-test/socket") || privateResetHost("/tmp/a,/tmp/oc-pg-test/socket") || privateResetHost("localhost,/tmp/oc-pg-test/socket") {
 		t.Fatal("expected a single private socket")
 	}
