@@ -1051,6 +1051,7 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 	port := valueOr(d.env["FLEET_CONTROLLER_PORT"], "3003")
 	var records map[string]platformstate.FleetRegistryRecord
 	var isolated map[string]bool
+	var skipped skippedHeartbeats
 	var nsMu sync.RWMutex
 	var gatewayNSByID map[string]string
 	resolveNS := func(id string) string {
@@ -1123,8 +1124,12 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			before, after := rt.Heartbeat, report
 			if gated {
 				written, err := store.RecordWakeHeartbeat(ctx, rt, report)
-				if err != nil || written == nil {
+				if err != nil {
 					return err
+				}
+				if written.Skipped != "" {
+					skipped.log(logger, id, written.Skipped, nowFn())
+					return nil
 				}
 				// A replay can revoke readiness on top of a newer heartbeat.
 				// Notify on the committed transition, not the poll snapshot.

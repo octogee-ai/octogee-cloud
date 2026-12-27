@@ -1,7 +1,12 @@
 package controller
 
 import (
+	"maps"
+	"sync"
+	"time"
+
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 )
 
@@ -65,4 +70,41 @@ func recordWakeCoach(report map[string]any, rt platformstate.FleetRegistryRecord
 	if at := *rec.CoachConfirmedAt; at > skew && at-skew > boot && at <= now+skew {
 		report[field] = float64(boot)
 	}
+}
+
+const skippedHeartbeatLogInterval = 5 * time.Minute
+
+// skippedHeartbeats logs a gateway's first skipped heartbeat for each reason,
+// then at most one entry per interval with the number skipped since.
+type skippedHeartbeats struct {
+	mu     sync.Mutex
+	recent map[[2]string]skippedHeartbeat
+}
+
+type skippedHeartbeat struct {
+	loggedAt time.Time
+	count    int
+}
+
+func (s *skippedHeartbeats) log(logger *servicelogger.Logger, id, reason string, now time.Time) {
+	if logger == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.recent == nil {
+		s.recent = map[[2]string]skippedHeartbeat{}
+	}
+	key := [2]string{id, reason}
+	entry, seen := s.recent[key]
+	entry.count++
+	if !seen || now.Sub(entry.loggedAt) >= skippedHeartbeatLogInterval {
+		logger.Warn("gateway heartbeat not recorded", servicelogger.Fields{"gatewayId": id, "reason": reason, "skipped": entry.count})
+		entry = skippedHeartbeat{loggedAt: now}
+	}
+	s.recent[key] = entry
+	// A gateway that still skips heartbeats logs again after one interval.
+	maps.DeleteFunc(s.recent, func(_ [2]string, old skippedHeartbeat) bool {
+		return now.Sub(old.loggedAt) >= 2*skippedHeartbeatLogInterval
+	})
 }
