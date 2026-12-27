@@ -14,13 +14,17 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var errDashboardPosts = errors.New("channel transcript unavailable")
+var errDashboardBudget = errors.New("channel transcript exceeds the read budget")
 
 const dashboardPageSize = 50
 const dashboardPostLimit = 20000
+const dashboardSeekLimit = 1 << 20
 const dashboardByteLimit = 8 << 20
+const dashboardScanTime = 3 * time.Second
 
 type dashboardPost struct {
 	ID      string                     `json:"id"`
@@ -66,13 +70,9 @@ func decodeDashboardPost(raw json.RawMessage, id, channel string) (dashboardPost
 	return p, nil
 }
 
-func (a *dashboardAccess) page(ctx context.Context, client *http.Client, base *url.URL, channel, before string, offset, remaining int) (dashboardPostPage, int, error) {
+func (a *dashboardAccess) page(ctx context.Context, client *http.Client, base *url.URL, channel string, q url.Values, remaining int) (dashboardPostPage, int, error) {
 	var page dashboardPostPage
 	endpoint := base.JoinPath("api/v4/channels", channel, "posts")
-	q := url.Values{"per_page": {strconv.Itoa(dashboardPageSize)}, "page": {strconv.Itoa(offset)}}
-	if before != "" {
-		q.Set("before", before)
-	}
 	endpoint.RawQuery = q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
@@ -88,23 +88,101 @@ func (a *dashboardAccess) page(ctx context.Context, client *http.Client, base *u
 		return page, 0, errDashboardPosts
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(remaining)+1))
-	if err != nil || len(body) > remaining || json.Unmarshal(body, &page) != nil || page.Order == nil || len(page.Order) > dashboardPageSize || page.Posts == nil {
+	if len(body) > remaining {
+		return page, 0, errDashboardBudget
+	}
+	if err != nil || json.Unmarshal(body, &page) != nil || page.Order == nil || len(page.Order) > dashboardPageSize || page.Posts == nil {
 		return page, 0, errDashboardPosts
 	}
 	return page, len(body), nil
 }
 
+type dashboardScan struct {
+	messages []dashboardMessage
+	posts    map[string]dashboardPost
+	listed   map[string]bool
+	start    string
+	oldest   int64
+	more     bool
+}
+
+func (s *dashboardScan) newerThan(timestamp int64) string {
+	anchor, created := s.start, int64(math.MaxInt64)
+	for id := range s.listed {
+		if at := s.posts[id].Created; at > timestamp && at < created {
+			anchor, created = id, at
+		}
+	}
+	return anchor
+}
+
+// Skip posts that the native transcript already covers. Probe single posts by
+// offset and keep the oldest one found after the boundary.
+func (a *dashboardAccess) seek(ctx context.Context, client *http.Client, base *url.URL, channel string, boundary int64) (string, error) {
+	anchor := ""
+	covered := func(offset int) (bool, error) {
+		page, _, err := a.page(ctx, client, base, channel, url.Values{"per_page": {"1"}, "page": {strconv.Itoa(offset)}, "skipFetchThreads": {"true"}}, dashboardByteLimit)
+		if err != nil || len(page.Order) == 0 {
+			return false, err
+		}
+		post, err := decodeDashboardPost(page.Posts[page.Order[0]], page.Order[0], channel)
+		if err != nil || post.Created <= boundary {
+			return false, err
+		}
+		anchor = post.ID
+		return true, nil
+	}
+	low, high := 0, dashboardPageSize
+	for high < dashboardSeekLimit {
+		ok, err := covered(high)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			break
+		}
+		low, high = high, 2*high
+	}
+	for high-low > dashboardPageSize {
+		middle := (low + high) / 2
+		ok, err := covered(middle)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			low = middle
+		} else {
+			high = middle
+		}
+	}
+	return anchor, nil
+}
+
 // Mattermost returns every live post in a listed post's thread, so an absent
 // dependency was deleted. Its before parameter skips posts that share the
 // anchor's create time, so anchor on the oldest strictly newer post instead.
-func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest) ([]dashboardMessage, error) {
-	posts := map[string]dashboardPost{}
-	listed := map[string]bool{}
-	before, offset := "", 0
+func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest) (*dashboardScan, error) {
+	scan := &dashboardScan{posts: map[string]dashboardPost{}, listed: map[string]bool{}, start: r.anchor}
+	deadline := time.Now().Add(dashboardScanTime)
+	if scan.start == "" {
+		start, err := a.seek(ctx, client, base, r.route.channel, r.before.timestamp)
+		if err != nil {
+			return nil, err
+		}
+		scan.start = start
+	}
+	before, offset := scan.start, 0
 	remaining := dashboardByteLimit
 	nextProjection := dashboardPageSize
-	for len(listed) < dashboardPostLimit && remaining > 0 {
-		page, used, err := a.page(ctx, client, base, r.route.channel, before, offset, remaining)
+	for {
+		q := url.Values{"per_page": {strconv.Itoa(dashboardPageSize)}, "page": {strconv.Itoa(offset)}}
+		if before != "" {
+			q.Set("before", before)
+		}
+		page, used, err := a.page(ctx, client, base, r.route.channel, q, remaining)
+		if errors.Is(err, errDashboardBudget) && len(scan.listed) > 0 {
+			break
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -114,43 +192,48 @@ func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, 
 			if err != nil {
 				return nil, err
 			}
-			if prev, ok := posts[id]; !ok || post.Updated > prev.Updated {
-				posts[id] = post
+			if prev, ok := scan.posts[id]; !ok || post.Updated > prev.Updated {
+				scan.posts[id] = post
 			}
 		}
-		known := len(listed)
+		known := len(scan.listed)
 		pageIDs := map[string]bool{}
 		oldest := int64(math.MaxInt64)
 		for _, id := range page.Order {
 			if page.Posts[id] == nil || pageIDs[id] {
 				return nil, errDashboardPosts
 			}
-			pageIDs[id], listed[id] = true, true
-			oldest = min(oldest, posts[id].Created)
+			pageIDs[id], scan.listed[id] = true, true
+			oldest = min(oldest, scan.posts[id].Created)
 		}
-		end := len(page.Order) < dashboardPageSize
-		if !end && len(listed) == known {
+		if len(page.Order) < dashboardPageSize {
+			scan.messages = r.project(scan.posts, a.agentMMID, -1)
+			return scan, nil
+		}
+		if len(scan.listed) == known {
 			return nil, errDashboardPosts
 		}
-		if end || len(listed) >= nextProjection {
-			if end {
-				oldest = -1
+		scan.oldest = oldest
+		if len(scan.listed) >= dashboardPostLimit || time.Now().After(deadline) {
+			break
+		}
+		if len(scan.listed) >= nextProjection {
+			if len(r.project(scan.posts, a.agentMMID, oldest)) > r.limit {
+				break
 			}
-			messages := r.project(posts, a.agentMMID, oldest)
-			if end || len(messages) > r.limit {
-				return messages, nil
-			}
-			nextProjection = min(2*len(listed), dashboardPostLimit)
+			nextProjection = 2 * len(scan.listed)
 		}
 		offset++
 		for _, id := range slices.Backward(page.Order) {
-			if posts[id].Created > oldest {
+			if scan.posts[id].Created > oldest {
 				before, offset = id, 0
 				break
 			}
 		}
 	}
-	return nil, errDashboardPosts
+	scan.more = true
+	scan.messages = r.project(scan.posts, a.agentMMID, scan.oldest)
+	return scan, nil
 }
 
 type dashboardMessage struct {

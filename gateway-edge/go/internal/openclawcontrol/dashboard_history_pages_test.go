@@ -39,6 +39,9 @@ func mattermostPage(rows []map[string]any, q url.Values) string {
 			roots[p["root_id"]] = true
 		}
 	}
+	if q.Get("skipFetchThreads") == "true" {
+		roots = nil
+	}
 	for _, p := range live {
 		if roots[p["id"]] || roots[p["root_id"]] {
 			posts[p["id"].(string)] = p
@@ -56,6 +59,7 @@ type historyChannel struct {
 	ctx    context.Context
 	posts  []map[string]any
 	reads  int
+	bytes  int
 	reply  func(url.Values) string
 	socket dashboardHistory
 	broker *HTTPBroker
@@ -76,6 +80,7 @@ func newHistoryChannel(t *testing.T, posts ...map[string]any) *historyChannel {
 		case "/api/v4/channels/" + dashboardChannel + "/posts":
 			c.reads++
 			body = c.reply(r.URL.Query())
+			c.bytes += len(body)
 		default:
 			t.Errorf("unexpected route %s", r.URL.Path)
 		}
@@ -124,10 +129,10 @@ func (c *historyChannel) older(cursor any, limit int) ([]dashboardMessage, any, 
 func (c *historyChannel) all(cursor any, limit int) []dashboardMessage {
 	c.t.Helper()
 	var out []dashboardMessage
-	for cursor != nil {
+	for pages := 0; cursor != nil; pages++ {
 		page, next, ok := c.older(cursor, limit)
-		if !ok || len(page) == 0 && next != nil {
-			c.t.Fatal("earlier history became unavailable")
+		if !ok || pages > 200 {
+			c.t.Fatalf("earlier history became unavailable after %d pages", pages)
 		}
 		out, cursor = append(page, out...), next
 	}
@@ -241,6 +246,53 @@ func TestDashboardHistoryExcludesEveryNativeTurnQueuedBeforeTheFirstWasRecorded(
 	c.expect(c.all(cursor, 1), "earlier", "never recorded")
 }
 
+func TestDashboardHistoryExcludesATurnRecordedOnANewerNativePage(t *testing.T) {
+	c := newHistoryChannel(t,
+		fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 90),
+		fixtureDashboardPost(postID("g"), dashboardHuman, "first queued", 100),
+		fixtureDashboardPost(postID("h"), dashboardHuman, "second queued", 110),
+	)
+	newest, _ := c.socket.prepare("chat.history", map[string]any{"params": map[string]any{"sessionKey": dashboardSession}})
+	c.socket.attach(newest, map[string]any{"messages": []any{nativeTurn(130, "41fcfe614207849474e812e3743f8b3a5f6e9357eaebf69f532aa9973926c596")}, "hasMore": true, "olderCursor": "native"})
+	c.expect(c.all(c.open(nativeTurn(120, "57e3630fdaf49a6cbf09661b1703ecfa4454d5c4928673b908d3733963b556bd")), 100), "earlier")
+}
+
+func TestDashboardHistoryRestoresAnswersInThreadsTheAgentStarted(t *testing.T) {
+	root := postID("d")
+	c := newHistoryChannel(t,
+		fixtureDashboardPost(root, dashboardAgent, "update", 10),
+		fixtureReply(postID("e"), root, dashboardHuman, "question", 20),
+		fixtureReply(postID("f"), root, dashboardAgent, "answer", 21),
+		fixtureReceipt(postID("g"), root, postID("e"), "run-1", 22, postID("f")),
+	)
+	got := c.all(c.open(nativeTurn(100, "")), 100)
+	c.expect(got, "update", "question", "answer")
+	if got[2].Metadata.ID != postID("g") {
+		t.Fatalf("the answer lost its receipt: %+v", got[2])
+	}
+}
+
+func TestDashboardHistoryReachesPostsBehindMoreActivityThanOneRequestMayRead(t *testing.T) {
+	var posts []map[string]any
+	for i := range 3 {
+		posts = append(posts, fixtureDashboardPost(fmt.Sprintf("%026d", i), dashboardHuman, strconv.Itoa(i), i+1))
+	}
+	for i := range 300 {
+		p := fixtureDashboardPost(fmt.Sprintf("%026d", 100+i), dashboardAgent, strings.Repeat("a", 40<<10), 100+i)
+		p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
+		posts = append(posts, p)
+	}
+	for name, native := range map[string]int{"newer than the native transcript start": 50, "older than the native transcript start": 1000} {
+		t.Run(name, func(t *testing.T) {
+			c := newHistoryChannel(t, posts...)
+			c.expect(c.all(c.open(nativeTurn(native, "")), 1000), "0", "1", "2")
+			if native == 50 && c.bytes > 4<<20 {
+				t.Fatalf("read %d bytes of posts the native transcript already covers", c.bytes)
+			}
+		})
+	}
+}
+
 func TestDashboardHistoryIgnoresTurnIdentityClaimedByAChannelMember(t *testing.T) {
 	c := newHistoryChannel(t)
 	for i, id := range []string{postID("g"), postID("h")} {
@@ -299,7 +351,7 @@ func TestDashboardHistoryRecoversPinnedBrowserPageWithoutRepeatingNativeTurn(t *
 		c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", n), author, strconv.Itoa(n), 1+n/3))
 	}
 	page, next, ok := c.older(c.open(nativeTurn(350, "891d4e69b7d0e309427690b7afa39e4ecab5e2b60e51ce005942d7f42e0d97cf")), 1000)
-	if !ok || len(page) != 1000 || next == nil || c.reads > 22 {
+	if !ok || len(page) != 1000 || next == nil || c.reads > 24 {
 		t.Fatalf("first page restored %d messages in %d reads", len(page), c.reads)
 	}
 	last, end, ok := c.older(next, 1000)
@@ -346,7 +398,7 @@ func TestDashboardHistoryRejectsUnusableUpstreamPages(t *testing.T) {
 			if page, _, ok := c.older(cursor, 1000); ok {
 				t.Fatalf("returned %d messages from an unusable page", len(page))
 			}
-			if c.reads > 2 {
+			if c.reads > 4 {
 				t.Fatalf("continued for %d reads", c.reads)
 			}
 		})

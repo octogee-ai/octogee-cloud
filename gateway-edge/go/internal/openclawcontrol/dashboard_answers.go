@@ -79,7 +79,7 @@ func (r *dashboardHistoryRequest) answers(posts map[string]dashboardPost, agent 
 		}
 		p := posts[id]
 		root, input := posts[p.Root], posts[c.InputPostID]
-		if root.ID == "" || input.ID == "" || runs[c.RunID] != 1 || root.Root != "" || root.Type != "" || root.Deleted != 0 || root.User == agent || input.User == agent || input.Deleted != 0 || input.Type != "" ||
+		if root.ID == "" || input.ID == "" || runs[c.RunID] != 1 || root.Root != "" || root.Type != "" || root.Deleted != 0 || root.User == agent && root.internal() || input.User == agent || input.Deleted != 0 || input.Type != "" ||
 			input.Created > p.Created || input.ID != root.ID && input.Root != root.ID {
 			continue
 		}

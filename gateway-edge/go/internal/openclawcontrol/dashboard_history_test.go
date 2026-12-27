@@ -19,22 +19,10 @@ func fixtureDashboardPost(id, author, text string, when int) map[string]any {
 	return map[string]any{"id": id, "user_id": author, "channel_id": dashboardChannel, "type": "", "root_id": "", "create_at": when, "update_at": when, "delete_at": 0, "edit_at": 0, "pending_post_id": "", "file_ids": []string{}, "message": text, "props": map[string]any{}}
 }
 
-func dashboardPosts(posts ...map[string]any) string {
-	order := []string{}
-	byID := map[string]any{}
-	for _, p := range posts {
-		id := p["id"].(string)
-		order = append(order, id)
-		byID[id] = p
-	}
-	b, _ := json.Marshal(map[string]any{"order": order, "posts": byID, "prev_post_id": ""})
-	return string(b)
-}
-
 func TestDashboardHistoryRestoresOlderChannelPostsOnlyWithCurrentGrant(t *testing.T) {
 	var grants, reads atomic.Int32
 	var denied atomic.Bool
-	body := dashboardPosts(fixtureDashboardPost(strings.Repeat("z", 26), dashboardHuman, "native duplicate", 40), fixtureDashboardPost(strings.Repeat("y", 26), dashboardAgent, "second", 30), fixtureDashboardPost(strings.Repeat("x", 26), dashboardHuman, "first", 10))
+	posts := []map[string]any{fixtureDashboardPost(strings.Repeat("z", 26), dashboardHuman, "native duplicate", 40), fixtureDashboardPost(strings.Repeat("y", 26), dashboardAgent, "second", 30), fixtureDashboardPost(strings.Repeat("x", 26), dashboardHuman, "first", 10)}
 	client := &http.Client{Transport: brokerTransport(func(r *http.Request) (*http.Response, error) {
 		status, result := 200, ""
 		switch r.URL.Path {
@@ -50,10 +38,10 @@ func TestDashboardHistoryRestoresOlderChannelPostsOnlyWithCurrentGrant(t *testin
 			result = dashboardMetadata
 		case "/api/v4/channels/" + dashboardChannel + "/posts":
 			reads.Add(1)
-			if r.Header.Get("Authorization") != "Bearer fixture-only-token" || r.URL.Query().Get("per_page") != "50" {
-				t.Error("unexpected history request")
+			if r.Header.Get("Authorization") != "Bearer fixture-only-token" {
+				t.Error("wrong channel credential")
 			}
-			result = body
+			result = mattermostPage(posts, r.URL.Query())
 		default:
 			t.Error("unexpected route", r.URL.Path)
 		}
@@ -122,12 +110,13 @@ func TestDashboardHistoryRestoresOlderChannelPostsOnlyWithCurrentGrant(t *testin
 		t.Fatal("a restored post claimed a native transcript position, which reorders live messages")
 	}
 	denied.Store(true)
-	if fetch("denied", dashboardSession, first.OlderCursor).OK || reads.Load() != 1 {
+	before := reads.Load()
+	if fetch("denied", dashboardSession, first.OlderCursor).OK || reads.Load() != before {
 		t.Fatal("a revoked grant was reused")
 	}
 	denied.Store(false)
 	last := fetch("last", dashboardSession, first.OlderCursor).Payload
-	if last.HasMore || last.OlderCursor != "" || len(last.Messages) != 1 || !strings.Contains(string(last.Messages[0]), "first") || !strings.Contains(string(last.Messages[0]), `"senderName":"member"`) || grants.Load() != 3 || reads.Load() != 2 {
+	if last.HasMore || last.OlderCursor != "" || len(last.Messages) != 1 || !strings.Contains(string(last.Messages[0]), "first") || !strings.Contains(string(last.Messages[0]), `"senderName":"member"`) || grants.Load() != 3 {
 		t.Fatal("last page was missing or duplicated")
 	}
 }

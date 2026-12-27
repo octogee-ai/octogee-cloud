@@ -3,6 +3,7 @@ package openclawcontrol
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"math"
 	"regexp"
 	"strings"
@@ -15,15 +16,45 @@ import (
 const dashboardCursorPrefix = "mattermost-history:v2:"
 
 type dashboardCursor struct {
-	key, sessionID string
-	before         historyPosition
-	nativeTurns    map[string]bool
-	expires        time.Time
+	key, sessionID, anchor string
+	before                 historyPosition
+	nativeTurns            map[string]bool
+	expires                time.Time
 }
+
+type nativeTurnKeys struct {
+	sessionID string
+	keys      map[string]bool
+}
+
 type dashboardHistory struct {
 	mu      sync.Mutex
 	order   []string
 	cursors map[string]dashboardCursor
+	turns   map[string]nativeTurnKeys
+}
+
+func (h *dashboardHistory) recordTurns(key, sessionID string, messages []any) map[string]bool {
+	turns := h.turns[key]
+	if turns.sessionID != sessionID {
+		turns = nativeTurnKeys{sessionID: sessionID}
+	}
+	turns.keys = maps.Clone(turns.keys)
+	if turns.keys == nil {
+		turns.keys = map[string]bool{}
+	}
+	for _, raw := range messages {
+		msg, _ := raw.(map[string]any)
+		meta, _ := msg["__openclaw"].(map[string]any)
+		if id, _ := meta["idempotencyKey"].(string); msg["role"] == "user" && len(id) == len("channel-user:v1:")+64 && strings.HasPrefix(id, "channel-user:v1:") {
+			turns.keys[id] = true
+		}
+	}
+	if h.turns == nil {
+		h.turns = map[string]nativeTurnKeys{}
+	}
+	h.turns[key] = turns
+	return turns.keys
 }
 
 func (h *dashboardHistory) remember(c dashboardCursor) string {
@@ -135,28 +166,27 @@ func (h *dashboardHistory) attach(req *dashboardHistoryRequest, payload map[stri
 		payload, _ = initial["payload"].(map[string]any)
 	}
 	messages, ok := payload["messages"].([]any)
-	if !ok || payload["kind"] != nil || payload["hasMore"] == true || payload["olderCursor"] != nil && payload["olderCursor"] != "" {
+	if !ok || payload["kind"] != nil {
 		return
 	}
 	if k, ok := payload["sessionKey"]; ok && k != req.key {
 		return
 	}
-	c := dashboardCursor{key: req.key, sessionID: nativeHistoryID(payload), before: historyPosition{timestamp: time.Now().UnixMilli()}, nativeTurns: map[string]bool{}}
-	if len(c.sessionID) > 1024 {
+	sessionID := nativeHistoryID(payload)
+	if len(sessionID) > 1024 {
 		return
 	}
+	turns := h.recordTurns(req.key, sessionID, messages)
+	if payload["hasMore"] == true || payload["olderCursor"] != nil && payload["olderCursor"] != "" {
+		return
+	}
+	c := dashboardCursor{key: req.key, sessionID: sessionID, before: historyPosition{timestamp: time.Now().UnixMilli()}, nativeTurns: turns}
 	if len(messages) > 0 {
 		c.before.timestamp = math.MaxInt64
 		for _, raw := range messages {
 			msg, _ := raw.(map[string]any)
 			if ts := historyInt(msg["timestamp"], 0, 1<<53-1, -1); ts >= 0 {
 				c.before.timestamp = min(c.before.timestamp, int64(ts))
-			}
-			if msg["role"] == "user" {
-				meta, _ := msg["__openclaw"].(map[string]any)
-				if key, _ := meta["idempotencyKey"].(string); len(key) == len("channel-user:v1:")+64 && strings.HasPrefix(key, "channel-user:v1:") {
-					c.nativeTurns[key] = true
-				}
 			}
 		}
 		if c.before.timestamp == math.MaxInt64 {
@@ -191,10 +221,11 @@ func (h *dashboardHistory) restore(ctx context.Context, b *HTTPBroker, s Session
 	if !ok {
 		return historyFailure(id)
 	}
-	messages, err := access.readEarlier(ctx, client, base, r)
+	scan, err := access.readEarlier(ctx, client, base, r)
 	if err != nil || ctx.Err() != nil {
 		return historyFailure(id)
 	}
+	messages := scan.messages
 	count := len(messages)
 	from := max(0, count-r.limit)
 	if err := b.labelDashboardAuthors(ctx, s, r.route.channel, messages[from:]); err != nil || ctx.Err() != nil {
@@ -212,12 +243,17 @@ func (h *dashboardHistory) restore(ctx context.Context, b *HTTPBroker, s Session
 			break
 		}
 	}
-	payload := map[string]any{"sessionKey": r.key, "messages": messages[from:], "hasMore": from > 0}
+	payload := map[string]any{"sessionKey": r.key, "messages": messages[from:], "hasMore": from > 0 || scan.more}
 	if r.sessionID != "" {
 		payload["sessionId"] = r.sessionID
 	}
-	if from > 0 {
-		payload["olderCursor"] = h.remember(dashboardCursor{key: r.key, sessionID: r.sessionID, before: messages[from].position(), nativeTurns: r.nativeTurns})
+	if payload["hasMore"] == true {
+		next := dashboardCursor{key: r.key, sessionID: r.sessionID, before: historyPosition{timestamp: scan.oldest + 1}, nativeTurns: r.nativeTurns}
+		if from > 0 {
+			next.before = messages[from].position()
+		}
+		next.anchor = scan.newerThan(next.before.timestamp)
+		payload["olderCursor"] = h.remember(next)
 	}
 	return map[string]any{"id": id, "type": "res", "ok": true, "payload": payload}
 }
