@@ -25,7 +25,9 @@ func (m *MigrationHTTPState) syncFailure(stage string, err error) {
 	}
 	switch stage {
 	case "prepare", "prepare-prelaunch-preparing", "prepare-gate-starting", "prepare-hydrate-unavailable", "prepare-not-released",
-		"source-authority", "manifest", "detach", "send", "receive",
+		"source-authority", "source-authority-refused", "source-authority-unavailable", "source-authority-busy", "source-authority-changed",
+		"source-inventory-path", "source-inventory-type", "source-inventory-limit", "source-inventory-missing", "source-inventory-unreadable",
+		"manifest", "detach", "send", "receive",
 		"anchor-export", "source-schema", "anchor-snapshot", "copy", "portable-export",
 		"stage", "admission", "publish", "publish-precopy", "publish-retained",
 		"precopy-receipt", "precopy-tree", "precopy-claim", "precopy-identity", "precopy-owner", "precopy-baseline",
@@ -35,6 +37,8 @@ func (m *MigrationHTTPState) syncFailure(stage string, err error) {
 		"publish-agent-retained-roster", "publish-agent-retained-source-tree", "publish-agent-retained-landing-anchor",
 		"publish-agent-retained-stores", "publish-agent-retained-store-verify", "publish-agent-retained-detached-agent-dir",
 		"publish-agent-retained-detached-sqlite", "publish-agent-retained-detached-dir", "publish-agent-retained-detached-file",
+		"publish-agent-retained-unrecognized-store", "publish-agent-retained-unrecognized-auth",
+		"publish-agent-retained-unrecognized-models", "publish-agent-retained-unrecognized-other",
 		"publish-agent-retained-detached-meta", "publish-agent-retained-held-dir", "publish-agent-retained-held-dir-missing", "publish-agent-retained-held-mismatch",
 		"publish-agent-retained-held-missing",
 		"publish-install", "restore", "projects", "profiles",
@@ -102,8 +106,10 @@ func (m *MigrationHTTPState) pushShared(ctx context.Context, p transferRequest, 
 	if err := a.Current(ctx); err != nil {
 		return err
 	}
-	if receipt.version > 0 {
-		m.setVerifiedExport(p.slug, receipt)
+	if receipt.Version > 0 {
+		if err := m.setVerifiedExport(p.slug, receipt); err != nil {
+			return err
+		}
 	}
 	return nil
 }

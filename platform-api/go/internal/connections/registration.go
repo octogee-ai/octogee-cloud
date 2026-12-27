@@ -69,15 +69,24 @@ type grant struct {
 var errSwitched = errors.New("Google account changed")
 var errInactive = errors.New("account inactive")
 
-func (d Deps) encodeGrant(ctx context.Context, id string, g grant, fields map[string]string) (platformstate.UserSecret, error) {
+func (d Deps) encodeGrant(ctx context.Context, uid, id string, g grant, fields map[string]string) (platformstate.UserSecret, error) {
 	s := platformstate.UserSecret{SecretID: id, Kind: "connector", Detail: map[string]any{"provider": id, "updatedAt": d.Now().UnixMilli()}}
 	if d.Encryptor == nil {
 		return s, errors.New("connector storage unavailable")
 	}
+	aadWrite := connectors.ConnectorTokenAADWriteEnabled(d.Getenv)
 	if len(fields) > 0 {
 		encrypted := map[string]string{}
 		for k, v := range fields {
-			x, err := d.Encryptor.Encrypt(ctx, v, "")
+			aad, err := connectors.ConnectorFieldAAD(uid, id, k)
+			if err != nil {
+				return s, err
+			}
+			writeCtx := ""
+			if aadWrite {
+				writeCtx = aad
+			}
+			x, err := d.Encryptor.Encrypt(ctx, v, writeCtx)
 			if err != nil {
 				return s, err
 			}
@@ -89,13 +98,29 @@ func (d Deps) encodeGrant(ctx context.Context, id string, g grant, fields map[st
 	if g.Access == "" {
 		return s, errors.New("missing grant")
 	}
-	access, err := d.Encryptor.Encrypt(ctx, g.Access, "")
+	accessAAD, err := connectors.ConnectorAccessTokenAAD(uid, id)
+	if err != nil {
+		return s, err
+	}
+	writeAccessCtx := ""
+	if aadWrite {
+		writeAccessCtx = accessAAD
+	}
+	access, err := d.Encryptor.Encrypt(ctx, g.Access, writeAccessCtx)
 	if err != nil {
 		return s, err
 	}
 	s.EncryptedAccessToken = &access
 	if g.Refresh != "" {
-		refresh, err := d.Encryptor.Encrypt(ctx, g.Refresh, "")
+		refreshAAD, err := connectors.ConnectorRefreshTokenAAD(uid, id)
+		if err != nil {
+			return s, err
+		}
+		writeRefreshCtx := ""
+		if aadWrite {
+			writeRefreshCtx = refreshAAD
+		}
+		refresh, err := d.Encryptor.Encrypt(ctx, g.Refresh, writeRefreshCtx)
 		if err != nil {
 			return s, err
 		}
@@ -124,7 +149,7 @@ func grantLedger(scopes []string, now int64) []map[string]any {
 	return entries
 }
 func (d Deps) persist(ctx context.Context, uid, id, method, label string, g grant, fields map[string]string, scopes []string, device string) error {
-	secret, err := d.encodeGrant(ctx, id, g, fields)
+	secret, err := d.encodeGrant(ctx, uid, id, g, fields)
 	if err != nil {
 		return err
 	}
@@ -249,7 +274,11 @@ func (d Deps) readFields(ctx context.Context, uid, id string) (map[string]string
 		if str(v) == "" {
 			continue
 		}
-		plain, err := d.Encryptor.Decrypt(ctx, str(v), "")
+		aad, err := connectors.ConnectorFieldAAD(uid, id, k)
+		if err != nil {
+			return nil, err
+		}
+		plain, err := connectors.DecryptConnectorSecret(ctx, d.Encryptor, str(v), aad)
 		if err != nil {
 			return nil, err
 		}
@@ -286,6 +315,9 @@ func (d Deps) disconnect(w http.ResponseWriter, r *http.Request, u *platformstat
 	if err != nil {
 		problem(w, 503, "Cannot disconnect")
 		return
+	}
+	if d.ProductEvents != nil {
+		_ = d.ProductEvents(ctx, "connector.disconnected", map[string]any{"uid": u.UID, "connectorId": id})
 	}
 	jsonReply(w, 200, map[string]any{"ok": true})
 }

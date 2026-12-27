@@ -54,24 +54,45 @@ func identity(r *platformstate.GatewayRoot) (Object, error) {
 	return Object{"gatewayId": r.GatewayID, "gatewayClass": r.GatewayClass, "ownerUid": nil, "builderSlug": nil, "desiredStatus": r.DesiredStatus, "liveRelease": r.DesiredRelease, "desiredRelease": r.DesiredRelease, "latestRelease": r.LatestRelease}, nil
 }
 
+func coachID(row platformstate.GatewayAssignment) string { return "octogee-" + row.Slug + "-coach" }
+
+func assignmentObject(row platformstate.GatewayAssignment) (Object, error) {
+	bytes, err := json.Marshal(row)
+	if err != nil {
+		return nil, err
+	}
+	var assignment Object
+	if err := json.Unmarshal(bytes, &assignment); err != nil {
+		return nil, err
+	}
+	delete(assignment, "revision")
+	return Object{"uid": row.UID, "slug": row.Slug, "assignmentEpoch": row.Epoch, "agentId": coachID(row), "assignment": assignment}, nil
+}
+
+func ownerStore(s platformstate.AgentStoreRecord) bool {
+	return s.Kind != "gateway-state" && (s.Kind != "agent" || s.AgentID != "octogee-unmatched-route")
+}
+
+func storeObject(row platformstate.GatewayAssignment, s platformstate.AgentStoreRecord) Object {
+	return Object{"uid": row.UID, "slug": row.Slug, "assignmentEpoch": row.Epoch, "agentId": s.AgentID, "storeId": s.StoreID, "schema": s.Schema}
+}
+
+func sortStores(stores []Object) {
+	sort.Slice(stores, func(i, j int) bool { return stores[i]["agentId"].(string) < stores[j]["agentId"].(string) })
+}
+
 func (a *Authority) addOwner(gw string, row platformstate.GatewayAssignment, u platformstate.PlatformUserRecord, records []platformstate.AgentStoreRecord, projects []platformstate.WorkspaceProject) error {
-	uid, slug := row.UID, row.Slug
+	uid, slug, coach := row.UID, row.Slug, coachID(row)
 	if row.GatewayID != gw || row.State != "serving" || row.Epoch < 0 || !slugPattern.MatchString(slug) || uid == "" || strings.Contains(uid, "/") || u.UID != uid || value(u.Slug) != slug || u.Gateway == nil || u.Gateway.GatewayID != gw || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil {
 		return ErrConflict
 	}
-	var assignment Object
-	bytes, err := json.Marshal(row)
+	assignment, err := assignmentObject(row)
 	if err != nil {
 		return err
 	}
-	if err = json.Unmarshal(bytes, &assignment); err != nil {
-		return err
-	}
-	delete(assignment, "revision")
-	coach := "octogee-" + slug + "-coach"
 	prefix := "octogee-" + slug + "-proj-"
 	a.Agents = append(a.Agents, Object{"uid": uid, "slug": slug, "assignmentEpoch": row.Epoch, "agentId": coach})
-	a.Assignments = append(a.Assignments, Object{"uid": uid, "slug": slug, "assignmentEpoch": row.Epoch, "agentId": coach, "assignment": assignment})
+	a.Assignments = append(a.Assignments, assignment)
 	required := map[string]bool{coach: true}
 	for _, p := range projects {
 		if p.Agent != nil && value(p.Status) != "archived" && value(p.CommercialLifecycleStatus) != "archived" {
@@ -79,14 +100,14 @@ func (a *Authority) addOwner(gw string, row platformstate.GatewayAssignment, u p
 		}
 	}
 	for _, s := range records {
-		if s.Kind == "gateway-state" || s.Kind == "agent" && s.AgentID == "octogee-unmatched-route" {
+		if !ownerStore(s) {
 			continue
 		}
 		if s.Kind != "agent" || s.AgentID != coach && (!strings.HasPrefix(s.AgentID, prefix) || !strings.HasSuffix(s.AgentID, "-coach") || !slugPattern.MatchString(s.AgentID)) || value(s.GatewayID) != gw || s.AssignmentEpoch == nil || *s.AssignmentEpoch != row.Epoch || !uuidPattern.MatchString(s.StoreID) || !schemaPattern.MatchString(s.Schema) {
 			return ErrConflict
 		}
 		delete(required, s.AgentID)
-		a.Stores = append(a.Stores, Object{"uid": uid, "slug": slug, "assignmentEpoch": row.Epoch, "agentId": s.AgentID, "storeId": s.StoreID, "schema": s.Schema})
+		a.Stores = append(a.Stores, storeObject(row, s))
 	}
 	if len(required) != 0 {
 		return ErrConflict
@@ -154,7 +175,7 @@ func CaptureFor(ctx context.Context, tx *platformstate.Store, r *platformstate.G
 			seen[s[key]] = true
 		}
 	}
-	sort.Slice(a.Stores, func(i, j int) bool { return a.Stores[i]["agentId"].(string) < a.Stores[j]["agentId"].(string) })
+	sortStores(a.Stores)
 	ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 	if err != nil {
 		return

@@ -629,6 +629,13 @@ func (tr *TerminalRouter) Handler() http.Handler {
 	return core
 }
 
+func (tr *TerminalRouter) FlushCaches() {
+	if tr == nil || tr.tickets == nil {
+		return
+	}
+	tr.tickets.Flush()
+}
+
 func (tr *TerminalRouter) RegisterWS(router *ws.UpgradeRouter, allowOrigin func(string, bool) bool) {
 	var redeemedMu sync.Mutex
 	redeemed := make(map[*http.Request]*TerminalSession)

@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -80,15 +81,36 @@ func SharedDrainMove(a platformstate.GatewayAssignment, to string, limit int64) 
 	id := "placement-" + helm.CanonicalFingerprint([]any{a.UID, a.Slug, a.GatewayID, to, a.Epoch})[:32]
 	return PlacementMove{UID: a.UID, Slug: a.Slug, From: a.GatewayID, To: to, ID: id, Source: placementSource, Expected: limit, Drain: true, Pair: to}
 }
+
+// owns reports whether prior is this automatic move. The controller adds its
+// rebuild plan to the input of a started move, so only the enqueued fields count.
+func (m PlacementMove) owns(prior *platformstate.OperationRecord, input map[string]any) bool {
+	for key, want := range input {
+		if prior.Input[key] != want {
+			return false
+		}
+	}
+	return prior.Kind == "migrate-user" && ptrStringValue(prior.CreatedBy) == placementActor && ptrStringValue(prior.Origin) == "automatic" &&
+		ptrStringValue(prior.GatewayID) == m.To && ptrStringValue(prior.InputUID) == m.UID
+}
+
 func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now int64, dry bool) (string, error) {
 	p := placementRequest{uid: m.UID, slug: m.Slug, id: m.To, first: true, expected: m.Expected}
 	refuse := func(msg string) (string, error) { return "", p.refuse("assignment-changed", msg) }
+	// The placement client skips a user on user-held or migration-terminal and
+	// ends its pass on any other code.
+	hold := func(msg string) (string, error) {
+		if m.Source != placementSource {
+			return refuse(msg)
+		}
+		return "", p.refuse("user-held", msg)
+	}
 	u, err := tx.Users.Get(ctx, m.UID)
 	if err != nil {
 		return "", err
 	}
 	if u == nil || ptrStringValue(u.Slug) != m.Slug || u.OpenClaw.ManagedBy == "operator" {
-		return refuse("placement owner or slug changed")
+		return hold("placement owner or slug changed")
 	}
 	source, err := tx.Gateways.GetRoot(ctx, m.From)
 	if err != nil {
@@ -98,8 +120,11 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 	if err != nil {
 		return "", err
 	}
-	if source == nil || target == nil || source.RetirementClaim != nil || target.RetirementClaim != nil || source.RuntimeRestartFence != nil || target.RuntimeRestartFence != nil || effectiveShard(source.AgentStoreShardID) != effectiveShard(u.AgentStoreShardID) || effectiveShard(target.AgentStoreShardID) != effectiveShard(u.AgentStoreShardID) {
+	if source == nil || target == nil || source.RetirementClaim != nil || target.RetirementClaim != nil || source.RuntimeRestartFence != nil || target.RuntimeRestartFence != nil || effectiveShard(source.AgentStoreShardID) != effectiveShard(target.AgentStoreShardID) {
 		return refuse("migration gateway or store cell changed")
+	}
+	if effectiveShard(source.AgentStoreShardID) != effectiveShard(u.AgentStoreShardID) {
+		return hold("user belongs to another store cell")
 	}
 	if m.Drain {
 		scaler, err := tx.ControllerState.GetSharedPoolScaler(ctx)
@@ -139,15 +164,32 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 		prior.CompletedAt != nil && *prior.RetryRequestedAt >= *prior.CompletedAt && *prior.RetryRequestedAt <= now &&
 		rearmableReturn(prior, m.UID, m.From) && u.ActivationLease["status"] == "returning" && u.ActivationLease["returnOperationId"] == m.ID
 	if prior != nil && !rearm && !retryDiskless {
-		if prior.Kind != "migrate-user" || ptrStringValue(prior.CreatedBy) != placementActor || ptrStringValue(prior.Origin) != "automatic" || ptrStringValue(prior.GatewayID) != m.To || ptrStringValue(prior.InputUID) != m.UID || !reflect.DeepEqual(input, prior.Input) || prior.CancellationRequestedAt != nil || prior.SupersededBy != nil || !slices.Contains([]string{"pending", "running", "succeeded"}, prior.Status) {
+		if !m.owns(prior, input) {
 			return refuse("existing migration requires recovery")
+		}
+		if !slices.Contains([]string{"pending", "running", "succeeded"}, prior.Status) {
+			if m.Source == placementSource {
+				return "", p.refuse("migration-terminal", "existing migration requires recovery")
+			}
+			return refuse("existing migration requires recovery")
+		}
+		if !reflect.DeepEqual(input, prior.Input) || prior.CancellationRequestedAt != nil || prior.SupersededBy != nil {
+			return hold("existing migration requires recovery")
 		}
 		return "already-enqueued", nil
 	}
 	if err := p.eligible(u); err != nil {
+		var refusal *HTTPRefusalError
+		if m.Drain && errors.As(err, &refusal) {
+			return hold(asString(refusal.Body["reason"]))
+		}
 		return "", err
 	}
-	if u.Gateway == nil || u.Gateway.GatewayID != m.From || u.OpenClaw.Status != "complete" || source.LiveRelease == nil || *source.LiveRelease != source.DesiredRelease || target.LiveRelease == nil || *target.LiveRelease != target.DesiredRelease || target.DesiredStatus != "running" {
+	settled := u.Gateway != nil && u.Gateway.GatewayID == m.From && u.OpenClaw.Status == "complete"
+	if !settled && m.Source == placementSource {
+		return hold("user is not settled on the source gateway")
+	}
+	if !settled || source.LiveRelease == nil || *source.LiveRelease != source.DesiredRelease || target.LiveRelease == nil || *target.LiveRelease != target.DesiredRelease || target.DesiredStatus != "running" {
 		return refuse("migration endpoints not settled")
 	}
 	if u.Fences.PendingNativeSchedulerRetirement != nil && m.Source == leaseSource && source.GatewayClass == "shared" && target.GatewayClass == "isolated" {
@@ -163,7 +205,7 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 			return "", err
 		}
 		if !confirmed {
-			return refuse("scheduler retirement unconfirmed")
+			return hold("scheduler retirement unconfirmed")
 		}
 	}
 	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, m.UID)
@@ -171,7 +213,7 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 		return "", err
 	}
 	if len(rows) != 1 || rows[0].GatewayID != m.From || rows[0].Slug != m.Slug || rows[0].State != "serving" || rows[0].Epoch < 0 {
-		return refuse("source assignment changed")
+		return hold("source assignment changed")
 	}
 	ops, err := tx.Journal.ListOperationsForUID(ctx, m.UID, "", []string{"pending", "running"})
 	if err != nil {
@@ -204,7 +246,7 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 			if m.Drain && source.DesiredStatus == "draining" && migration.SharedLeaseAllowsSharedMove(l, rows[0].GatewayID, rows[0].Epoch) {
 				// Keep the pending Builder wake request intact while draining off the old Shared release.
 			} else if l["status"] != "failed" {
-				return refuse("continuous placement requires an idle Shared lease")
+				return hold("continuous placement requires an idle Shared lease")
 			} else {
 				// Keep an unresolved owner blocked without starving the rest of
 				// the placement pass. Only automatic drains may use this proof.

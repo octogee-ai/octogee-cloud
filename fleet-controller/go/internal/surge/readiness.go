@@ -108,16 +108,17 @@ func (c *SurgeRuntimeClient) readPodHealthMode(ctx context.Context, at MoveEndpo
 		return nil, err
 	}
 	var raw struct {
-		PodUID      string
-		GatewayID   string
-		Customers   []string
-		MigratingIn []string
+		PodUID          string
+		GatewayID       string
+		Customers       []string
+		MigratingIn     []string
+		FinishedImports map[string]string
 	}
 	state := heartbeat.ParseFleetStateResponse(body)
 	if status != 200 || state == nil || state.Version == "" || json.Unmarshal(body, &raw) != nil || raw.GatewayID != "" && raw.GatewayID != gatewayID || len(raw.Customers) != len(state.Users) || len(raw.MigratingIn) != len(state.MigratingIn) {
 		return nil, errors.New("pod roster unavailable")
 	}
-	result := &SurgePodHealth{AttemptFencing: health.RsyncAttemptFencing, Status: "booting", Version: state.Version, FleetSignatureCapability: "gateway-scoped", HandoffReleased: *ready.HandoffReleased, PrelaunchState: ready.PrelaunchState, MountedCustomers: state.Users, MigratingIn: state.MigratingIn}
+	result := &SurgePodHealth{AttemptFencing: health.RsyncAttemptFencing, Status: "booting", Version: state.Version, FleetSignatureCapability: "gateway-scoped", HandoffReleased: *ready.HandoffReleased, PrelaunchState: ready.PrelaunchState, MountedCustomers: state.Users, MigratingIn: state.MigratingIn, FinishedImports: raw.FinishedImports}
 	result.boundToPod = raw.GatewayID == gatewayID && raw.PodUID == pod.UID && health.PodUID == pod.UID && raw.MigratingIn != nil && state.StartedAt != nil && *state.StartedAt > 0 && (state.Status == "booting" || state.Status == "ready")
 	if result.boundToPod && raw.Customers != nil && state.Status == "ready" && health.Status == "ready" {
 		result.StartedAt = *state.StartedAt

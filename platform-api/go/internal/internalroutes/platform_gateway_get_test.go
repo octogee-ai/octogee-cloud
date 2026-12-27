@@ -1,6 +1,7 @@
 package internalroutes
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -277,4 +278,35 @@ func TestPlatformGatewayGetParity(t *testing.T) {
 			})
 		}
 	})
+}
+
+type projectReadStore struct {
+	*mockPlatformStore
+	project *platformstate.WorkspaceProject
+	err     error
+}
+
+func (s projectReadStore) GetWorkspaceProject(context.Context, string, string) (*platformstate.WorkspaceProject, error) {
+	return s.project, s.err
+}
+
+func TestProjectReadTellsAFailedReadFromAMissingProject(t *testing.T) {
+	for name, c := range map[string]struct {
+		store projectReadStore
+		code  int
+		body  string
+	}{
+		"stored":      {projectReadStore{project: &platformstate.WorkspaceProject{WorkspaceSlug: "alice", ProjectSlug: "app"}}, http.StatusOK, `"projectSlug":"app"`},
+		"missing":     {projectReadStore{}, http.StatusNotFound, `"not_found"`},
+		"failed read": {projectReadStore{err: errors.New("db down")}, http.StatusServiceUnavailable, `"store_unavailable"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c.store.mockPlatformStore = &mockPlatformStore{}
+			h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: c.store})
+			rec := productCall(h, http.MethodGet, "/workspaces/alice/projects/app", "")
+			if rec.Code != c.code || !strings.Contains(rec.Body.String(), c.body) {
+				t.Fatalf("want %d with %s, got %d %s", c.code, c.body, rec.Code, rec.Body.String())
+			}
+		})
+	}
 }

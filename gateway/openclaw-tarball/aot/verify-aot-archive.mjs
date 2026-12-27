@@ -249,6 +249,10 @@ function validateManifests({ manifest, support, sourceSha, bunSha256, pluginsFil
     requireOk(/^[a-f0-9]{64}$/.test(manifest.build?.[field] ?? ""), `manifest.build.${field} must be a 64-char SHA-256`);
     requireOk(manifest.build[field] === support.build?.[field], `support-manifest.json mismatch for build.${field}`);
   }
+  requireOk(
+    manifest.carryPatches && Object.values(manifest.carryPatches).every(digest => /^[a-f0-9]{64}$/.test(digest)),
+    "manifest.carryPatches must name each applied patch with its SHA-256",
+  );
   validatePluginsClosure(manifest, pluginsFile);
 }
 

@@ -15,7 +15,7 @@ func TestSignedSuspensionAfterSharedReturn(t *testing.T) {
 	for _, mode := range []string{
 		"evicted", "assigned", "rebound", "broker-down", "isolated", "wrong-pod", "wrong-owner", "wrong-retirement", "same-move", "mixed-intent",
 		"missing-receipt", "no-epoch", "old-pod", "uid-in-flight", "bad-channel", "bad-agents", "wrong-gateway", "in-flight", "runtime-mount", "customer", "git", "activating",
-		"incoming.json", "pre.json", "publishing", "cancelled.json", "receiving", "exporting", "agent", "account", "binding", "disk-config",
+		"incoming.json", "pre.json", "publishing", "cancelled.json", verifiedExportFile, "receiving", "exporting", "agent", "account", "binding", "disk-config",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -114,7 +114,7 @@ func TestSignedSuspensionAfterSharedReturn(t *testing.T) {
 				put("git-metadata/alice/state", "keep")
 			case "activating":
 				put(".octogee-migration-activation/alice/activation.json", "{}")
-			case "incoming.json", "pre.json", "publishing", "cancelled.json":
+			case "incoming.json", "pre.json", "publishing", "cancelled.json", verifiedExportFile:
 				put(filepath.Join(publicationRoot, "alice", mode), "{}")
 			case "receiving":
 				m.setReceiving("alice", &rsyncImportSession{})

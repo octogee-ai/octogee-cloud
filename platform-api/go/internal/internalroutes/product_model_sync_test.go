@@ -10,9 +10,11 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -113,5 +115,142 @@ func TestModelSync(t *testing.T) {
 	}
 	if got := productCall(NewPlatformStateAPIHandler(d), "POST", "/users/alice/byot-sync", `{"wait":true}`); got.Code != 502 {
 		t.Fatal(got.Code)
+	}
+}
+
+type syncRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f syncRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestModelSyncTargetsSupportMixedFleetPlacementAndFallback(t *testing.T) {
+	t.Setenv("GATEWAY_EDGE_INTERNAL_URL_TEMPLATE", "")
+	t.Setenv("K8S_NAMESPACE", "control-plane")
+	t.Setenv("GATEWAY_NAMESPACE", "control-plane-gateways")
+	mock := &mockPlatformStore{}
+	d := PlatformStateAPIDeps{Store: &modelSyncStore{mock}}
+
+	// 1. Gateway with no recorded placement targets isolated namespace first and falls back to control-plane.
+	targets, err := d.modelSyncTargets(context.Background(), "shared-a")
+	if err != nil {
+		t.Fatalf("modelSyncTargets unrecorded: %v", err)
+	}
+	wantUnrecorded := []string{
+		"http://gateway-edge-shared-a.control-plane-gateways.svc.cluster.local:3001/api/g/shared-a/internal/model-credential-sync",
+		"http://gateway-edge-shared-a.control-plane.svc.cluster.local:3001/api/g/shared-a/internal/model-credential-sync",
+	}
+	if len(targets) != 2 || targets[0] != wantUnrecorded[0] || targets[1] != wantUnrecorded[1] {
+		t.Fatalf("modelSyncTargets unrecorded = %v, want %v", targets, wantUnrecorded)
+	}
+
+	// 2. Legacy gateway recorded in control-plane via heartbeat.internalUrl tries control-plane first and falls back to isolated ns if stale.
+	mock.fleet = &platformstate.FleetRegistryRecord{
+		GatewayID: "legacy-b",
+		Heartbeat: map[string]any{"internalUrl": "http://octogee-gateway-legacy-b.control-plane.svc.cluster.local:18789"},
+	}
+	gotLegacy, err := d.modelSyncTargets(context.Background(), "legacy-b")
+	if err != nil {
+		t.Fatalf("modelSyncTargets legacy heartbeat: %v", err)
+	}
+	wantLegacy := []string{
+		"http://gateway-edge-legacy-b.control-plane.svc.cluster.local:3001/api/g/legacy-b/internal/model-credential-sync",
+		"http://gateway-edge-legacy-b.control-plane-gateways.svc.cluster.local:3001/api/g/legacy-b/internal/model-credential-sync",
+	}
+	if len(gotLegacy) != 2 || gotLegacy[0] != wantLegacy[0] || gotLegacy[1] != wantLegacy[1] {
+		t.Fatalf("modelSyncTargets legacy heartbeat = %v, want %v", gotLegacy, wantLegacy)
+	}
+
+	// 3. Gateway with explicit helm.namespace tries that namespace first and falls back to the other valid namespace if stale.
+	mock.fleet = &platformstate.FleetRegistryRecord{
+		GatewayID: "moved-c",
+		Helm:      map[string]any{"namespace": "control-plane-gateways"},
+		Heartbeat: map[string]any{"internalUrl": "http://octogee-gateway-moved-c.control-plane.svc.cluster.local:18789"},
+	}
+	gotMoved, err := d.modelSyncTargets(context.Background(), "moved-c")
+	if err != nil {
+		t.Fatalf("modelSyncTargets helm namespace: %v", err)
+	}
+	wantMoved := []string{
+		"http://gateway-edge-moved-c.control-plane-gateways.svc.cluster.local:3001/api/g/moved-c/internal/model-credential-sync",
+		"http://gateway-edge-moved-c.control-plane.svc.cluster.local:3001/api/g/moved-c/internal/model-credential-sync",
+	}
+	if len(gotMoved) != 2 || gotMoved[0] != wantMoved[0] || gotMoved[1] != wantMoved[1] {
+		t.Fatalf("modelSyncTargets helm namespace = %v, want %v", gotMoved, wantMoved)
+	}
+
+	// 4. Unrelated namespaces in helm.namespace or heartbeat.internalUrl are strictly ignored.
+	for _, badRecord := range []*platformstate.FleetRegistryRecord{
+		{
+			GatewayID: "rogue-1",
+			Helm:      map[string]any{"namespace": "kube-system"},
+		},
+		{
+			GatewayID: "rogue-2",
+			Heartbeat: map[string]any{"internalUrl": "http://octogee-gateway-rogue-2.other-tenant.svc.cluster.local:18789"},
+		},
+		{
+			GatewayID: "rogue-3",
+			Helm:      map[string]any{"namespace": "attacker-ns"},
+			Heartbeat: map[string]any{"internalUrl": "http://octogee-gateway-rogue-3.control-plane.svc.cluster.local:18789"},
+		},
+	} {
+		mock.fleet = badRecord
+		got, err := d.modelSyncTargets(context.Background(), badRecord.GatewayID)
+		if err != nil {
+			t.Fatalf("%s: modelSyncTargets: %v", badRecord.GatewayID, err)
+		}
+		for _, target := range got {
+			if strings.Contains(target, "kube-system") || strings.Contains(target, "other-tenant") || strings.Contains(target, "attacker-ns") {
+				t.Fatalf("%s: target escaped namespace allowlist: %q", badRecord.GatewayID, target)
+			}
+		}
+		if badRecord.GatewayID == "rogue-3" && !strings.Contains(got[0], ".control-plane.svc.cluster.local") {
+			t.Fatalf("rogue-3: expected valid heartbeat namespace fallback after ignoring disallowed helm.namespace, got %v", got)
+		}
+	}
+
+	// 5. deliverModelSync falls back on DNS not-found, but never retries reset/EOF across namespaces.
+	var seen []string
+	dnsFallbackClient := &http.Client{
+		Transport: syncRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			seen = append(seen, r.URL.Host)
+			if r.URL.Host == "gateway-edge-legacy-b.control-plane.svc.cluster.local:3001" {
+				return nil, &net.DNSError{Err: "no such host", Name: r.URL.Hostname(), IsNotFound: true}
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		}),
+	}
+	if err := deliverModelSync(context.Background(), dnsFallbackClient, wantLegacy, "1", "sig", []byte(`{}`)); err != nil {
+		t.Fatalf("expected DNS not-found fallback to succeed: %v", err)
+	}
+	if len(seen) != 2 {
+		t.Fatalf("expected 2 attempts on DNS not-found fallback, got %v", seen)
+	}
+
+	for _, transportErr := range []error{io.EOF, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}} {
+		seen = nil
+		noReplayClient := &http.Client{
+			Transport: syncRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				seen = append(seen, r.URL.Host)
+				return nil, transportErr
+			}),
+		}
+		if err := deliverModelSync(context.Background(), noReplayClient, wantMoved, "1", "sig", []byte(`{}`)); err == nil {
+			t.Fatalf("expected error for %v", transportErr)
+		}
+		if len(seen) != 1 {
+			t.Fatalf("post-write %v must not retry across namespaces, got %v", transportErr, seen)
+		}
+	}
+
+	// 6. When GATEWAY_NAMESPACE is unset, single-namespace fallback targets K8S_NAMESPACE only.
+	mock.fleet = nil
+	t.Setenv("GATEWAY_NAMESPACE", "")
+	gotFallback, err := d.modelSyncTargets(context.Background(), "shared-a")
+	if err != nil {
+		t.Fatalf("modelSyncTargets single-ns fallback: %v", err)
+	}
+	wantFallback := "http://gateway-edge-shared-a.control-plane.svc.cluster.local:3001/api/g/shared-a/internal/model-credential-sync"
+	if len(gotFallback) != 1 || gotFallback[0] != wantFallback {
+		t.Fatalf("modelSyncTargets single-ns fallback = %v, want [%s]", gotFallback, wantFallback)
 	}
 }

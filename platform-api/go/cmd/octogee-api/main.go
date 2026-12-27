@@ -32,6 +32,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/sleepwake"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/voice"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/whiteboard"
 )
@@ -63,13 +64,41 @@ func authenticatedUserBroker(prefix string, verify middleware.TokenVerifier, h h
 	return stripMount(prefix, middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(verify, h)))
 }
 
-func firstNonEmptyEnv(keys ...string) string {
+func firstNonEmptyFrom(getenv func(string) string, keys ...string) string {
 	for _, k := range keys {
-		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		if v := strings.TrimSpace(getenv(k)); v != "" {
 			return v
 		}
 	}
 	return ""
+}
+
+func firstNonEmptyEnv(keys ...string) string {
+	return firstNonEmptyFrom(os.Getenv, keys...)
+}
+
+func newSecretStoreFromEnv(pool *pgxpool.Pool, getenv func(string) string) (secretstore.SecretStore, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	switch firstNonEmptyFrom(getenv, "SECRET_STORE_BACKEND") {
+	case "secret-manager":
+		return secretstore.NewGCPSecretManagerStore(secretstore.GCPSecretManagerOptions{
+			Location: strings.TrimSpace(getenv("GCP_REGION")),
+			Getenv:   getenv,
+		}), nil
+	case "", "postgres":
+		if key := firstNonEmptyFrom(getenv, "SECRET_STORE_ROOT_KEY", "ENCRYPTION_ROOT_KEY"); key != "" {
+			keyRing, err := secretstore.NewKeyRing(key, firstNonEmptyFrom(getenv, "SECRET_STORE_PREVIOUS_ROOT_KEY", "SECRET_STORE_ROOT_KEY_PREVIOUS"))
+			if err != nil {
+				return nil, err
+			}
+			return secretstore.NewPostgresSecretStore(pool, keyRing), nil
+		}
+		return nil, nil
+	default:
+		return nil, errors.New("invalid SECRET_STORE_BACKEND")
+	}
 }
 
 // The API chart leaves GITEA_URL empty to follow the pod namespace.
@@ -99,6 +128,7 @@ type wsUpgradeMux struct {
 	whiteboard http.Handler
 	voiceRelay http.Handler
 	openAILive http.Handler
+	mattermost http.Handler
 }
 
 func isWebSocketUpgradeRequest(r *http.Request) bool {
@@ -111,6 +141,10 @@ func (m *wsUpgradeMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := r.URL.Path
+	if p == publicroutes.MattermostWSPath && m.mattermost != nil {
+		m.mattermost.ServeHTTP(w, r)
+		return
+	}
 	if strings.HasPrefix(p, whiteboard.WhiteboardWSPrefix) && m.whiteboard != nil {
 		m.whiteboard.ServeHTTP(w, r)
 		return
@@ -156,6 +190,7 @@ func main() {
 	if namespace == "" {
 		namespace = "octogee"
 	}
+	gatewayNamespace := strings.TrimSpace(os.Getenv("GATEWAY_NAMESPACE"))
 
 	dbSettings, err := platformstate.SettingsFromOS()
 	if err != nil {
@@ -183,21 +218,9 @@ func main() {
 		Pool:      pool,
 		Encryptor: encryptor,
 	})
-	var secrets secretstore.SecretStore
-	switch firstNonEmptyEnv("SECRET_STORE_BACKEND") {
-	case "secret-manager":
-		secrets = secretstore.NewGCPSecretManagerStore(secretstore.GCPSecretManagerOptions{})
-	case "", "postgres":
-		if key := firstNonEmptyEnv("SECRET_STORE_ROOT_KEY", "ENCRYPTION_ROOT_KEY"); key != "" {
-			keyRing, err := secretstore.NewKeyRing(key, firstNonEmptyEnv("SECRET_STORE_PREVIOUS_ROOT_KEY", "SECRET_STORE_ROOT_KEY_PREVIOUS"))
-			if err != nil {
-				logger.Error("Failed to initialize secret keyring", servicelogger.Fields{"error": err.Error()})
-				os.Exit(1)
-			}
-			secrets = secretstore.NewPostgresSecretStore(pool, keyRing)
-		}
-	default:
-		logger.Error("Invalid SECRET_STORE_BACKEND", nil)
+	secrets, err := newSecretStoreFromEnv(pool, os.Getenv)
+	if err != nil {
+		logger.Error("Failed to initialize secret store", servicelogger.Fields{"error": err.Error()})
 		os.Exit(1)
 	}
 	ledger := usageledger.NewPostgresUsageLedger(pool)
@@ -336,11 +359,17 @@ func main() {
 	if events == nil && os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL") != "" {
 		logger.Warn("Product notifications disabled for unverified service configuration")
 	}
+	turnVerifier, err := brokers.TurnVerifierFromEnv(os.Getenv)
+	if err != nil {
+		logger.Error("Invalid turn capability public key configuration", servicelogger.Fields{"error": err.Error()})
+		os.Exit(1)
+	}
 	runtimeDeps := brokers.OpenClawRuntimeDeps{
 		NotifyFinalReply: events.finalReply,
 		ReadSizingKey:    readSizingKey,
 		DB:               store, Store: &brokers.RuntimeStore{DB: store}, MMInternalURL: mmURL,
-		ModelLabels: modelcatalog.Labels,
+		ModelLabels:  modelcatalog.Labels,
+		TurnVerifier: turnVerifier,
 		ReadModelAccess: func(ctx context.Context, uid string) (string, error) {
 			if productModelAccess != nil {
 				return productModelAccess.ReadModelAccess(ctx, uid)
@@ -348,15 +377,18 @@ func main() {
 			return "catalog", nil
 		},
 	}
+	sleepWaker := sleepwake.NewClientFromEnv(os.Getenv, logger)
 	mmProxyDeps := publicroutes.MattermostProxyDeps{
-		ActivityScope: runtimeDeps.ActivityScope,
-		Store:         mmProxyAdapter,
-		VerifyToken:   userVerifier,
-		APIPublicURL:  apiPublicURL,
-		MMInternalURL: mmURL,
-		CredsCache:    publicroutes.NewMMCredsCache(nil),
-		MintLimiter:   middleware.NewRateLimiter(120, time.Minute, nil, logger),
-		Logger:        logger,
+		ActivityScope:  runtimeDeps.ActivityScope,
+		Store:          mmProxyAdapter,
+		SleepWakeStore: mmProxyAdapter,
+		SleepWaker:     sleepWaker,
+		VerifyToken:    userVerifier,
+		APIPublicURL:   apiPublicURL,
+		MMInternalURL:  mmURL,
+		CredsCache:     publicroutes.NewMMCredsCache(nil),
+		MintLimiter:    middleware.NewRateLimiter(120, time.Minute, nil, logger),
+		Logger:         logger,
 	}
 	mmProxyDeps.OnPostCreated = events.postObserver(os.Getenv("PRODUCT_EVENTS_INCLUDE_CHAT_POSTS"))
 	profileAppearanceSource := publicroutes.PlatformStateUserProfileAppearance(userGWAdapter, blobs)
@@ -471,7 +503,7 @@ func main() {
 		CreateLimiter:     middleware.NewRateLimiter(30, time.Minute, nil, logger),
 		Logger:            logger,
 	}
-	platformDeps := internalroutes.PlatformStateAPIDeps{RevokeConnectorGrants: connectorReader.RevokeForDeletion, ReadFreshToken: connectorReader.ReadFreshToken, Github: projects.NewGithubClient(nil), Store: fullPlatformAdapter, ChatHost: chatHost, GitHost: gitHost, Secrets: secrets, Intents: projectsDeps.DeliveryIntents}
+	platformDeps := internalroutes.PlatformStateAPIDeps{RevokeConnectorGrants: connectorReader.RevokeForDeletion, ReadFreshToken: connectorReader.ReadFreshToken, Github: projects.NewGithubClient(nil), Store: fullPlatformAdapter, ChatHost: chatHost, GitHost: gitHost, WebhookOrigin: strings.TrimSpace(os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL")), Secrets: secrets, Intents: projectsDeps.DeliveryIntents}
 	var readRuntimePolicies func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
 	if productModelAccess != nil {
 		readRuntimePolicies = productModelAccess.ReadRuntimePolicies
@@ -492,7 +524,6 @@ func main() {
 	} else {
 		projectsDeps.Seeds = projects.BuiltInSeedCatalog()
 	}
-	platformDeps.ProjectCreator = projects.NewProductProjectHandler(projectsDeps)
 	projectsHandler := projects.NewProjectsHandler(projectsDeps)
 	githubWorkspaceHandler := projects.NewGithubWorkspaceRoutesHandler(projectsDeps)
 	projectHomeUIHandler := projects.NewProjectHomeUIHandler(projects.ProjectHomeUIDeps{
@@ -588,8 +619,10 @@ func main() {
 			}
 			return chatHost.CommandTokenMatches(ctx, teamID, trigger, token)
 		},
-		APIPublicURL: apiPublicURL,
-		Logger:       logger,
+		APIPublicURL:         apiPublicURL,
+		SleepWaker:           sleepWaker,
+		GetGatewaySleepState: userGWAdapter.GetGatewaySleepState,
+		Logger:               logger,
 	})
 
 	routesMux := http.NewServeMux()
@@ -600,7 +633,7 @@ func main() {
 	for _, route := range []string{"/api/agent-models", "/api/agent-models/", "/api/channel-session-models/"} {
 		routesMux.Handle(route, picker)
 	}
-	connectionRoutes := connections.NewHandler(connections.Deps{TriggerCredentialSync: platformDeps.TriggerCredentialSync, Store: store, VerifyToken: userVerifier, Secrets: secrets, Encryptor: encryptor, Reader: connectorReader})
+	connectionRoutes := connections.NewHandler(connections.Deps{TriggerCredentialSync: platformDeps.TriggerCredentialSync, ProductEvents: events.emitEvent, Store: store, VerifyToken: userVerifier, Secrets: secrets, Encryptor: encryptor, Reader: connectorReader})
 	for _, path := range []string{"/api/connect", "/api/model-credentials"} {
 		routesMux.Handle(path, connectionRoutes)
 		routesMux.Handle(path+"/", connectionRoutes)
@@ -655,7 +688,7 @@ func main() {
 		Store:   fleetStore,
 	})))
 
-	routesMux.Handle("/internal/platform/", stripMount("/internal/platform", internalroutes.NewPlatformStateAPIHandler(platformDeps)))
+	routesMux.Handle("/internal/platform/", stripMount("/internal/platform", newInternalPlatformHandler(platformDeps, projectsDeps)))
 
 	routesMux.Handle("/internal/computer/", stripMount("/internal/computer", internalroutes.NewGatewayVmContextHandler(internalroutes.GatewayVmContextDeps{
 		Store: fullPlatformAdapter,
@@ -694,12 +727,36 @@ func main() {
 	routesMux.Handle("/internal/openclaw-control/", stripMount("/internal/openclaw-control", combinedControlMux))
 	routesMux.Handle("/internal/voice/", stripMount("/internal/voice", combinedVoiceInternalMux))
 
+	sleepTokenReviewer := k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
+		ReviewerTokenPath: k8sauth.InClusterIdentityTokenPath,
+		CAPath:            k8sauth.InClusterIdentityCAPath,
+		Audience:          sleepwake.Audience,
+	})
+	sleepRoutesMux := http.NewServeMux()
+	sleepRoutesMux.Handle("/verify-edge-ticket", publicroutes.NewSleepEdgeTicketVerifyHandler(publicroutes.SleepEdgeTicketVerifyDeps{
+		Store: mmProxyAdapter,
+		Review: func(ctx context.Context, token string) (k8sauth.ReviewResult, error) {
+			return sleepTokenReviewer.Review(ctx, token)
+		},
+		Namespace:  namespace,
+		AllowedSAs: []string{"gateway-router"},
+		Logger:     logger,
+	}))
+	sleepRoutesMux.Handle("/mattermost-webhook", publicroutes.NewSleepMattermostWebhookHandler(publicroutes.SleepMattermostWebhookDeps{
+		Store:      mmProxyAdapter,
+		SleepWaker: sleepWaker,
+		Secret:     os.Getenv(publicroutes.SleepWakeWebhookSecretEnv),
+		Logger:     logger,
+	}))
+	routesMux.Handle("/internal/sleep/", stripMount("/internal/sleep", sleepRoutesMux))
+
 	routesMux.Handle("/internal/connectors/", stripMount("/internal/connectors", brokers.NewConnectorTokenBrokerHandler(brokers.ConnectorTokenBrokerDeps{
 		Store: fleetStore, ReadFreshToken: connectorReader.ReadFreshToken,
 	})))
 
 	authDeps := brokers.AuthBrokersDeps{
 		ResolveFileTarget:  brokers.NewWorkspaceFileResolver(fullPlatformAdapter),
+		TurnVerifier:       turnVerifier,
 		VerifyOwnerTurn:    runtimeDeps.VerifyOwnerAutomation,
 		Store:              &authBrokersStoreAdapter{store: store},
 		VerifyChannelReady: runtimeDeps.ChannelReadiness,
@@ -732,22 +789,24 @@ func main() {
 		next: routesMux,
 		gatewayCredMW: func(next http.Handler) http.Handler {
 			return middleware.NewGatewayCredentialAuthMiddleware(middleware.GatewayCredentialAuthOptions{
-				Reviewer:    reviewers.Gateway,
-				Store:       tenantAdapter,
-				TokenHeader: k8sauth.GatewayCredentialTokenHeader,
-				Audience:    k8sauth.GatewayCredentialTokenAudience,
-				Namespace:   namespace,
-				Logger:      logger,
+				Reviewer:         reviewers.Gateway,
+				Store:            tenantAdapter,
+				TokenHeader:      k8sauth.GatewayCredentialTokenHeader,
+				Audience:         k8sauth.GatewayCredentialTokenAudience,
+				Namespace:        namespace,
+				GatewayNamespace: gatewayNamespace,
+				Logger:           logger,
 			}, next)
 		},
 		sidecarMW: func(next http.Handler) http.Handler {
 			return middleware.NewGatewayCredentialAuthMiddleware(middleware.GatewayCredentialAuthOptions{
-				Reviewer:    reviewers.Sidecar,
-				Store:       tenantAdapter,
-				TokenHeader: k8sauth.SidecarBrokerTokenHeader,
-				Audience:    k8sauth.SidecarBrokerTokenAudience,
-				Namespace:   namespace,
-				Logger:      logger,
+				Reviewer:         reviewers.Sidecar,
+				Store:            tenantAdapter,
+				TokenHeader:      k8sauth.SidecarBrokerTokenHeader,
+				Audience:         k8sauth.SidecarBrokerTokenAudience,
+				Namespace:        namespace,
+				GatewayNamespace: gatewayNamespace,
+				Logger:           logger,
 			}, next)
 		},
 	}
@@ -779,19 +838,28 @@ func main() {
 		Logger:    logger,
 	})
 
+	mmWSProxy := publicroutes.NewMattermostWSProxy(publicroutes.MattermostWSDeps{
+		MMInternalURL: mmURL,
+		ShutdownCtx:   ctx,
+		Logger:        logger,
+	})
+	defer mmWSProxy.Close()
+
 	wsRouter := &wsUpgradeMux{
 		next:       enforced,
 		whiteboard: wbUpgradeHandler,
 		voiceRelay: voiceRelayUpgradeHandler,
 		openAILive: openAILiveUpgradeHandler,
+		mattermost: mmWSProxy,
 	}
 
 	bound := middleware.NewTenantBindingMiddleware(middleware.TenantBindingMiddlewareOptions{
-		Reviewer:  reviewers.Tenant,
-		Store:     tenantAdapter,
-		Namespace: namespace,
-		Metrics:   metrics,
-		Logger:    logger,
+		Reviewer:         reviewers.Tenant,
+		Store:            tenantAdapter,
+		Namespace:        namespace,
+		GatewayNamespace: gatewayNamespace,
+		Metrics:          metrics,
+		Logger:           logger,
 	}, wsRouter)
 
 	appHandler := server.Wrap(bound, server.Options{
@@ -879,6 +947,26 @@ func (a *mmProxyStoreAdapter) GetWorkspaceChannel(ctx context.Context, scope pla
 
 func (a *mmProxyStoreAdapter) CreateGatewayTicket(ctx context.Context, ticket platformstate.GatewayTicket) error {
 	return a.store.Access.CreateGatewayTicket(ctx, ticket)
+}
+
+func (a *mmProxyStoreAdapter) GetGatewayTicket(ctx context.Context, ticketID string) (*platformstate.GatewayTicket, error) {
+	return a.store.Access.GetGatewayTicket(ctx, ticketID)
+}
+
+func (a *mmProxyStoreAdapter) GetControlTicket(ctx context.Context, ticketHash string) (*platformstate.ControlTicket, error) {
+	return a.store.Access.GetControlTicket(ctx, ticketHash)
+}
+
+func (a *mmProxyStoreAdapter) FindWorkspaceChannelByMattermostID(ctx context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error) {
+	return a.store.Workspaces.FindChannelByMattermostID(ctx, mmChannelID)
+}
+
+func (a *mmProxyStoreAdapter) FindUserByMattermostUserID(ctx context.Context, mmUserID string) (*platformstate.PlatformUserRecord, error) {
+	return a.store.Users.FindByMattermostUserID(ctx, mmUserID)
+}
+
+func (a *mmProxyStoreAdapter) GetGatewaySleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
+	return a.store.SleepState.Get(ctx, gatewayID)
 }
 
 func whiteboardTargetResolver(store *platformstate.Store, pool *pgxpool.Pool) whiteboard.TargetResolver {
@@ -989,6 +1077,14 @@ func (a *authBrokersStoreAdapter) GetWorkspaceChannel(ctx context.Context, scope
 	return a.store.Workspaces.GetChannel(ctx, scope, channelID)
 }
 
+func (a *authBrokersStoreAdapter) FindChannelByMattermostID(ctx context.Context, id string) (*platformstate.WorkspaceChannel, error) {
+	return a.store.Workspaces.FindChannelByMattermostID(ctx, id)
+}
+
+func (a *authBrokersStoreAdapter) ListProjectMembers(ctx context.Context, workspaceSlug, projectSlug, uid string) ([]platformstate.WorkspaceProjectMember, error) {
+	return a.store.Workspaces.ListProjectMembers(ctx, workspaceSlug, projectSlug, uid)
+}
+
 type agentImportStoreAdapter struct {
 	store *platformstate.Store
 }
@@ -1023,4 +1119,10 @@ func mountImportReaper(mux *http.ServeMux, deps internalroutes.AgentImportReaper
 	handler := internalroutes.NewAgentImportReaperHandler(deps)
 	mux.Handle("/api/agent-import-reaper", handler)
 	mux.Handle("/api/agent-import-reaper/{$}", handler)
+}
+
+func newInternalPlatformHandler(platform internalroutes.PlatformStateAPIDeps, project projects.ProjectsDeps) http.Handler {
+	platform.ProjectCreator = projects.NewProductProjectHandler(project)
+	platform.ProjectRetrier = projects.NewProductProjectRetryHandler(project)
+	return internalroutes.NewPlatformStateAPIHandler(platform)
 }

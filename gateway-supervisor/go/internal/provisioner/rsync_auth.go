@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/bits"
 	"os"
 	"path/filepath"
@@ -23,74 +24,82 @@ import (
 
 const rsyncGreetingPrefix = "@RSYNCD: "
 
-var (
-	localRsyncProbeOnce sync.Once
-	localRsyncGreeting  string
-	localRsyncProto     int
-	localRsyncDigests   []string
-	localRsyncProbeErr  error
-)
+type rsyncGreeting struct {
+	line    string
+	proto   int
+	digests []string
+}
 
-func probeLocalRsyncGreeting() (string, int, []string, error) {
-	localRsyncProbeOnce.Do(func() {
-		tmp, err := os.MkdirTemp("", "migration-rsync-probe-")
+// rsyncGreetingCache keeps the installed rsync's greeting for the life of the
+// process. A failed probe is not kept, so the next import can succeed.
+type rsyncGreetingCache struct {
+	mu    sync.Mutex
+	known *rsyncGreeting
+	probe func() (rsyncGreeting, error)
+}
+
+func (c *rsyncGreetingCache) get() (string, int, []string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.known == nil {
+		greeting, err := c.probe()
 		if err != nil {
-			localRsyncProbeErr = err
-			return
+			return "", 0, nil, err
 		}
-		defer os.RemoveAll(tmp)
-		cfg := filepath.Join(tmp, "rsyncd.conf")
-		conf := strings.Join([]string{
-			"use chroot = no", "munge symlinks = yes", "reverse lookup = no",
-			"[state]", "path = " + tmp, "read only = true", "list = false", "hosts allow = 127.0.0.1", "",
-		}, "\n")
-		if err := os.WriteFile(cfg, []byte(conf), 0600); err != nil {
-			localRsyncProbeErr = err
-			return
-		}
-		local, file, err := rsyncSocketPair()
-		if err != nil {
-			localRsyncProbeErr = err
-			return
-		}
-		defer local.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		cmd := rsyncCommand(ctx, "--daemon", "--no-detach", "--config="+cfg)
-		cmd.Stdin = file
-		cmd.Stdout = file
-		if err := cmd.Start(); err != nil {
-			_ = file.Close()
-			localRsyncProbeErr = err
-			return
-		}
+		c.known = &greeting
+	}
+	return c.known.line, c.known.proto, c.known.digests, nil
+}
+
+func probeLocalRsyncGreeting() (rsyncGreeting, error) {
+	tmp, err := os.MkdirTemp("", "migration-rsync-probe-")
+	if err != nil {
+		return rsyncGreeting{}, err
+	}
+	defer os.RemoveAll(tmp)
+	cfg := filepath.Join(tmp, "rsyncd.conf")
+	conf := strings.Join([]string{
+		"use chroot = no", "munge symlinks = yes", "reverse lookup = no",
+		"[state]", "path = " + tmp, "read only = true", "list = false", "hosts allow = 127.0.0.1", "",
+	}, "\n")
+	if err := os.WriteFile(cfg, []byte(conf), 0600); err != nil {
+		return rsyncGreeting{}, err
+	}
+	local, file, err := rsyncSocketPair()
+	if err != nil {
+		return rsyncGreeting{}, err
+	}
+	defer local.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := rsyncCommand(ctx, "--daemon", "--no-detach", "--config="+cfg)
+	cmd.Stdin = file
+	cmd.Stdout = file
+	if err := cmd.Start(); err != nil {
 		_ = file.Close()
-		_ = local.SetReadDeadline(time.Now().Add(3 * time.Second))
-		line, err := bufio.NewReader(local).ReadString('\n')
-		_ = local.Close()
-		_ = cmd.Wait()
-		if err != nil {
-			localRsyncProbeErr = err
-			return
-		}
-		proto, digests, ok := parseRsyncGreeting(line)
-		if !ok {
-			localRsyncProbeErr = errors.New("unexpected rsync daemon greeting")
-			return
-		}
-		localRsyncProto = proto
-		if proto >= 31 && slices.Contains(digests, "sha256") {
-			localRsyncDigests = []string{"sha256"}
-			localRsyncGreeting = rsyncGreetingPrefix + strconv.Itoa(proto) + ".0 sha256\n"
-		} else if proto >= 30 {
-			localRsyncDigests = nil
-			localRsyncGreeting = rsyncGreetingPrefix + strconv.Itoa(proto) + ".0\n"
-		} else {
-			localRsyncDigests = nil
-			localRsyncGreeting = rsyncGreetingPrefix + strconv.Itoa(proto) + "\n"
-		}
-	})
-	return localRsyncGreeting, localRsyncProto, localRsyncDigests, localRsyncProbeErr
+		return rsyncGreeting{}, err
+	}
+	_ = file.Close()
+	_ = local.SetReadDeadline(time.Now().Add(3 * time.Second))
+	line, err := bufio.NewReader(local).ReadString('\n')
+	_ = local.Close()
+	_ = cmd.Wait()
+	if err != nil {
+		return rsyncGreeting{}, fmt.Errorf("rsync greeting: %w", err)
+	}
+	proto, digests, ok := parseRsyncGreeting(line)
+	if !ok {
+		return rsyncGreeting{}, errors.New("unexpected rsync daemon greeting")
+	}
+	version := rsyncGreetingPrefix + strconv.Itoa(proto)
+	switch {
+	case proto >= 31 && slices.Contains(digests, "sha256"):
+		return rsyncGreeting{line: version + ".0 sha256\n", proto: proto, digests: []string{"sha256"}}, nil
+	case proto >= 30:
+		return rsyncGreeting{line: version + ".0\n", proto: proto}, nil
+	default:
+		return rsyncGreeting{line: version + "\n", proto: proto}, nil
+	}
 }
 
 func parseRsyncGreeting(line string) (int, []string, bool) {

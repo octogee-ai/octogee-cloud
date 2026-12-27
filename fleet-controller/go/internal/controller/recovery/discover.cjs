@@ -83,9 +83,11 @@ module.exports = function discover(input) {
   const selected = roster(input, config, agentsRoot);
   const entries = fs.readdirSync(agentsRoot, { withFileTypes: true });
   if (entries.length > 4096) fail('agent directory count exceeds discovery bound');
-  const foreign = entries.filter(entry => entry.isDirectory() && !selected.has(entry.name)).map(entry => entry.name).sort();
-  if (foreign.length) fail('foreign agent directories: ' + foreign.join(', '));
   if (entries.some(entry => entry.isSymbolicLink())) fail('symlink in agent discovery root');
+  // Distinguish a roster conflict from a failed exec without exporting names.
+  if (entries.some(entry => entry.isDirectory() && !selected.has(entry.name))) {
+    return { version: 1, podUid: input.podUid, refusal: 'unexpected-agent-directory' };
+  }
   const files = [...selected].map(([agentId, expected]) => {
     const agentRoot = path.join(agentsRoot, agentId); directory(agentRoot);
     const agentDir = path.join(agentRoot, 'agent'); directory(agentDir);

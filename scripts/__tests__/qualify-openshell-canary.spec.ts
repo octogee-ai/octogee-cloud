@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   evaluateQualificationReceipt,
@@ -428,5 +428,153 @@ describe("qualify-openshell-canary verify-withdrawal subcommand", () => {
       zeroActiveSliceContainers: false,
     });
     expect(failed.failures).toHaveLength(5);
+  });
+});
+
+describe("offline OpenShell evidence index", () => {
+  const run = (kind: string, dir: string) => spawnSync(process.execPath,
+    [path.join(HERE, "../ops/index-openshell-evidence.mjs"), kind, dir], { encoding: "utf8" });
+  function put(dir: string, key: string, data: unknown) {
+    const content = JSON.stringify(data);
+    writeFileSync(path.join(dir, key + ".json"), content);
+    return createHash("sha256").update(content).digest("hex");
+  }
+  const revision = { environment: "test", cloudSha: "c".repeat(40), productSha: "d".repeat(40), gatewayId: "gw-canary-01" };
+
+  it("indexes only the observed Builder, exact live receipt and later withdrawal together", () => {
+    const dir = makeTempDir();
+    const observed = { ...revision, sandboxImage: SANDBOX_IMAGE, qualifiedDesktopImage: DESKTOP_IMAGE };
+    const observedTargetSha256 = put(dir, "observed", observed);
+    const receipt = makeLiveReceipt({ observedTargetSha256 });
+    const digest = put(dir, "receipt", receipt);
+    const withdrawal = { gatewayId: revision.gatewayId, qualificationReceiptSha256: digest,
+      timestamp: "2026-12-20T00:03:00Z", activeSandboxContainers: 0,
+      openclawConfig: { tools: { exec: { mode: "deny" }, deny: ["exec", "process"] } } };
+    put(dir, "withdrawal", withdrawal);
+    const result = run("builder", dir);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ reviewRequired: true, hashes: { receipt: digest, observed: observedTargetSha256 } });
+    expect(result.stdout).not.toContain("openclawConfig");
+    // Container inventory is an array. Even a number rounding to zero is invalid.
+    const inventory = { ...withdrawal, activeSandboxContainers: undefined, sliceContainers: [] };
+    put(dir, "withdrawal", inventory);
+    expect(run("builder", dir).status).toBe(0);
+    for (const literal of ["0", "0.0", "1e-400"]) {
+      writeFileSync(path.join(dir, "withdrawal.json"), JSON.stringify(inventory).replace('"sliceContainers":[]', '"sliceContainers":' + literal));
+      expect(run("builder", dir).status).toBe(1);
+    }
+    put(dir, "withdrawal", withdrawal);
+    if (process.platform !== "win32") {
+      // Both directories are valid. The OS visits archive/child before "..".
+      const archive = path.join(dir, "archive");
+      const child = path.join(archive, "child");
+      mkdirSync(child, { recursive: true });
+      symlinkSync(child, path.join(dir, "current"));
+      const other = put(archive, "observed", { ...observed, productSha: "f".repeat(40) });
+      const hash = put(archive, "receipt", { ...receipt, observedTargetSha256: other });
+      put(archive, "withdrawal", { ...withdrawal, qualificationReceiptSha256: hash });
+      const selected = run("builder", dir + "/current/..");
+      expect(selected.status).toBe(0);
+      expect(JSON.parse(selected.stdout).hashes.receipt).toBe(hash);
+    }
+    // Replace an already indexed input when the next one is opened.
+    // Preload only in this child so the filesystem change is deterministic.
+    const replace = path.join(dir, "replace.mjs");
+    writeFileSync(replace, `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      import { basename, join } from "node:path";
+      const open = fs.openSync;
+      fs.openSync = (file, ...args) => {
+        if (typeof file === "string" && basename(file) === "withdrawal.json") {
+          const original = join(process.argv.at(-1), "observed.json");
+          fs.copyFileSync(original, original + ".next");
+          fs.renameSync(original + ".next", original);
+          process.stderr.write("swapped");
+        }
+        return open(file, ...args);
+      };
+      syncBuiltinESMExports();
+    `);
+    const swapped = spawnSync(process.execPath, ["--import", pathToFileURL(replace).href,
+      path.join(HERE, "../ops/index-openshell-evidence.mjs"), "builder", dir], { encoding: "utf8" });
+    expect(swapped.stderr).toContain("swapped");
+    expect(swapped.status).toBe(1);
+    expect(swapped.stdout).toBe("");
+    // An escaped spelling of a nested key must collide with the plain spelling.
+    const ambiguous = JSON.stringify(withdrawal).replace('"mode":', String.raw`"m\u006fde":"allow","mode":`);
+    writeFileSync(path.join(dir, "withdrawal.json"), ambiguous);
+    expect(run("builder", dir).status).toBe(1);
+    for (const change of [
+      { timestamp: "2026-12-19T00:00:00Z" }, { activeSandboxContainers: 1 },
+      { gatewayId: "different" }, { qualificationReceiptSha256: "e".repeat(64) },
+    ]) {
+      put(dir, "withdrawal", { ...withdrawal, ...change });
+      expect(run("builder", dir).status).toBe(1);
+    }
+    put(dir, "withdrawal", withdrawal);
+    put(dir, "observed", { ...observed, productSha: "e".repeat(40) });
+    expect(run("builder", dir).status).toBe(1);
+    put(dir, "observed", observed);
+    const bad = put(dir, "receipt", { ...receipt, mode: "fixture" });
+    put(dir, "withdrawal", { ...withdrawal, qualificationReceiptSha256: bad });
+    expect(run("builder", dir).status).toBe(1);
+  });
+
+  it("binds an empty workspace to the verifier generation, owner and exact allocation window", () => {
+    const dir = makeTempDir();
+    const identity = { placementId: "p1", workerId: "node", realm: "private", epoch: 1,
+      workspaceName: "name", workspaceId: "w1", removalGeneration: 2 };
+    const owner = { tenantId: "private-tenant", builderId: "private-owner" };
+    put(dir, "observed", { ...revision, ...owner, ...identity, receiptId: "audit1" });
+    const receipt = { ...identity, id: "audit1", verifiedAt: "2026-12-20T00:01:15Z",
+      complete: true, adminScope: true, quiesced: true, absent: true };
+    const placement = { ...owner, ...identity, receipt, gatewayId: revision.gatewayId, phase: "verified",
+      confirmedAt: "2026-12-20T00:00:01.123456Z", fencedAt: "2026-12-20T00:00:02Z" };
+    const inspection = { placement, removedAt: "2026-12-20T00:00:02.001111Z" };
+    put(dir, "inspection", inspection);
+    const report = { ...owner, environment: "test", fromMs: Date.parse("2026-12-20T00:00:00Z"),
+      toMs: Date.parse("2026-12-20T00:01:30Z"), builderMs: 0, runningMs: 0, sessionMs: 0, allocatedMs: 878,
+      sessions: null, pending: 0 };
+    put(dir, "report", report);
+    const result = run("shared-empty", dir);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ reviewRequired: true, allocatedMs: 878 });
+    expect(result.stdout).not.toContain("private-owner");
+    // Removal at .001111 seconds is outside the interval ending at .001.
+    const floor = Date.parse(inspection.removedAt);
+    put(dir, "report", { ...report, toMs: floor + 1 });
+    expect(run("shared-empty", dir).status).toBe(0);
+    put(dir, "report", { ...report, toMs: floor });
+    expect(run("shared-empty", dir).status).toBe(1);
+    put(dir, "inspection", { ...inspection, removedAt: new Date(floor).toISOString() });
+    expect(run("shared-empty", dir).status).toBe(0);
+    put(dir, "inspection", inspection);
+    for (const [file, data, key, token] of [
+      ["report", report, '"pending":0', '"pending":1e-400'],
+      ["inspection", inspection, '"epoch":1', '"epoch":1.0000000000000001'],
+    ] as const) {
+      writeFileSync(path.join(dir, file + ".json"), JSON.stringify(data).replace(key, token));
+      expect(run("shared-empty", dir).status).toBe(1);
+      put(dir, file, data);
+    }
+    writeFileSync(path.join(dir, "report.json"), '{"pending":1,' + JSON.stringify(report).slice(1));
+    expect(run("shared-empty", dir).status).toBe(1);
+    for (const change of [{ pending: 1 }, { builderMs: 878 }, { sessions: [{}] }, { allocatedMs: 879 },
+      { builderId: "wrong" }, { toMs: report.fromMs + 1500 }]) {
+      put(dir, "report", { ...report, ...change });
+      expect(run("shared-empty", dir).status).toBe(1);
+    }
+    put(dir, "report", report);
+    for (const change of [{ removalGeneration: 1 }, { complete: false }, { id: "stale" }, { epoch: 2 },
+      { verifiedAt: "2026-12-20T00:00:02Z" }]) {
+      put(dir, "inspection", { ...inspection, placement: { ...placement, receipt: { ...receipt, ...change } } });
+      expect(run("shared-empty", dir).status).toBe(1);
+    }
+    writeFileSync(path.join(dir, "inspection.json"), "private evidence");
+    const bad = run("shared-empty", dir);
+    expect(bad.status).toBe(1);
+    expect(bad.stdout).toBe("");
+    expect(bad.stderr).not.toContain("private evidence");
   });
 });

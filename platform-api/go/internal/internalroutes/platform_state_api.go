@@ -149,7 +149,9 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 
 	registerProductConnectors(mux, deps)
 	mux.HandleFunc("DELETE /users/{uid}/secrets/{secretId}", func(w http.ResponseWriter, r *http.Request) {
-		if err := deps.Store.DeleteUserSecret(r.Context(), r.PathValue("uid"), r.PathValue("secretId")); err != nil {
+		if err := deps.Store.DeleteUserSecret(r.Context(), r.PathValue("uid"), r.PathValue("secretId")); writeOwnerRefusal(w, err) {
+			return
+		} else if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "secret_delete_failed")
 			return
 		}
@@ -445,7 +447,9 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 			return
 		}
 		body["workspaceSlug"] = r.PathValue("slug")
-		if err := deps.Store.PutWorkspaceProject(r.Context(), body); err != nil {
+		if err := deps.Store.PutWorkspaceProject(r.Context(), body); writeOwnerRefusal(w, err) {
+			return
+		} else if err != nil {
 			server.WriteError(w, http.StatusConflict, "project_put_failed")
 			return
 		}
@@ -455,7 +459,11 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 
 	mux.HandleFunc("GET /workspaces/{slug}/projects/{pid}", func(w http.ResponseWriter, r *http.Request) {
 		proj, err := deps.Store.GetWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"))
-		if err != nil || proj == nil {
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		if proj == nil {
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
@@ -473,7 +481,9 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
-		if err := deps.Store.PatchWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"), body, proj.Revision); err != nil {
+		if err := deps.Store.PatchWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"), body, proj.Revision); writeOwnerRefusal(w, err) {
+			return
+		} else if err != nil {
 			server.WriteError(w, http.StatusConflict, "project_patch_conflict")
 			return
 		}
@@ -518,10 +528,14 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/github-export", func(w http.ResponseWriter, r *http.Request) {
 		publishGithubExport(w, r, deps)
 	})
+	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/github-sync", func(w http.ResponseWriter, r *http.Request) {
+		syncGithubProject(w, r, deps)
+	})
 }
 
 func registerPlatformHostAndLedgerRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 	registerProductHostRoutes(mux, deps)
+	registerRepositoryWebhook(mux, deps)
 	registerMattermostEnsure(mux, deps)
 	mux.HandleFunc("POST /conversations/authorize", func(w http.ResponseWriter, r *http.Request) { authorizeConversation(w, r, deps) })
 	registerProductLedger(mux, deps)

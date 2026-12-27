@@ -11,13 +11,15 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
 var errRedeem = errors.New("invalid ticket")
 var errServing = errors.New("gateway unavailable")
 
-func (d OpenClawRuntimeDeps) redeem(w http.ResponseWriter, ctx context.Context, id, gw, purpose string, now func() time.Time) {
+func (d OpenClawRuntimeDeps) redeem(w http.ResponseWriter, ctx context.Context, id string, bound middleware.BoundTenant, purpose string, now func() time.Time) {
+	gw := bound.GatewayID
 	valid := func(t *platformstate.GatewayTicket) bool {
 		return t != nil && t.UID != "" && t.ExpiresAt > now().UnixMilli() && t.Grant["purpose"] == purpose
 	}
@@ -87,7 +89,7 @@ func (d OpenClawRuntimeDeps) redeem(w http.ResponseWriter, ctx context.Context, 
 		if e != nil {
 			return e
 		}
-		if !userAllowsInteractive(mirror) || mirror.Gateway == nil || mirror.Gateway.GatewayID != gw || val(mirror.Slug) == "" {
+		if !userAllowsInteractive(mirror) || mirror.Gateway == nil || mirror.Gateway.GatewayID != gw || val(mirror.Slug) == "" || !sharedAssignmentAllowsBroker(ctx, store, bound, mirror) {
 			return errBinding
 		}
 		if scope == nil {

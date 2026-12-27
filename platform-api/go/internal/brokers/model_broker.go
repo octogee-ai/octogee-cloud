@@ -68,18 +68,17 @@ type ModelBrokerTokenStore interface {
 }
 
 type IssueModelTokenInput struct {
-	GatewayID                 string
-	OwnerUID                  string
-	SecretName                string
-	PointerKey                string
-	Provider                  string
-	Purpose                   string
-	TTLSeconds                *int64
-	Limits                    ModelBrokerTokenLimits
-	Policy                    ModelBrokerTokenPolicy
-	Trace                     map[string]any
-	PreservePreviousOnReissue bool
-	NowMs                     int64
+	GatewayID  string
+	OwnerUID   string
+	SecretName string
+	PointerKey string
+	Provider   string
+	Purpose    string
+	TTLSeconds *int64
+	Limits     ModelBrokerTokenLimits
+	Policy     ModelBrokerTokenPolicy
+	Trace      map[string]any
+	NowMs      int64
 }
 
 type IssuedModelToken struct {
@@ -323,7 +322,7 @@ func (s *PlatformStateTokenStore) IssueToken(ctx context.Context, input IssueMod
 		Trace: input.Trace,
 	}
 	err := s.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "modelBroker.issue"}, func(tx *platformstate.Store) error {
-		if input.PointerKey != "" && !input.PreservePreviousOnReissue {
+		if input.PointerKey != "" {
 			if _, err := revokeModelPointers(ctx, tx, input.PointerKey, input.GatewayID, input.Provider, input.SecretName, input.NowMs); err != nil {
 				return err
 			}
@@ -345,8 +344,8 @@ func (s *PlatformStateTokenStore) IssueToken(ctx context.Context, input IssueMod
 }
 
 // TypeScript and the fleet issuer use the gateway ID. Also retire the
-// provider-qualified pointer written by early Go builds. Agent pointers have
-// an independent lifetime and are never included in a gateway rotation.
+// provider-qualified pointer written by early Go builds. Agent tokens have no
+// pointer and are never included in a gateway rotation.
 func revokeModelPointers(ctx context.Context, tx *platformstate.Store, key, gatewayID, provider, secretName string, nowMs int64) (bool, error) {
 	keys := []string{key}
 	if key == gatewayID && secretName == "gateway-model-key-"+gatewayID {

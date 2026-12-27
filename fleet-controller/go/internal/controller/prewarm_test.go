@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -91,6 +92,28 @@ type fixtureAuthority struct {
 func (a fixtureAuthority) ResolveBySourceSHA(context.Context, string) (*adminapi.ResolvedGatewayRelease, error) {
 	return &a.release, nil
 }
+
+func stoppedReturn(uid, id, shared, operation string, home map[string]any, cutover, completed int64) (park, receipt map[string]any) {
+	park = map[string]any{"parked": "stopped", "bootDiskId": "55", "bootImageId": "77", "instanceName": "name", "zone": "zone", "homeDiskId": home["id"], "homeDiskSource": home["source"]}
+	receipt = map[string]any{
+		"uid": uid, "slug": "alice", "sourceGatewayId": id, "sharedGatewayId": shared, "returnOperationId": operation, "migrationId": "mig-" + operation + ":scheduler:1:claim:120",
+		"instanceId": "123", "instanceName": "name", "zone": "zone", "homeDiskId": home["id"], "homeDiskSource": home["source"], "cutoverCommittedAt": cutover, "completedAt": completed,
+	}
+	return park, receipt
+}
+
+func releaseAction(t *testing.T, handler http.Handler, id, sha string) string {
+	t.Helper()
+	req := httptest.NewRequest("GET", "/api/admin/fleet/state?sections=releases&targetSourceSha="+sha, nil)
+	req.Header.Set("X-Internal-Service-Key", "fixture")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	var data map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil || w.Code != 200 {
+		t.Fatal(w.Code, err)
+	}
+	return textField(nestedMap(nestedMap(nestedMap(data, "gatewayReleaseAssessment"), "gateways"), id), "action")
+}
 func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string]any, cold bool) {
 	previousNow, previousVM, previousSurge := d.now, d.vm, d.surge
 	t.Cleanup(func() { d.now, d.vm, d.surge = previousNow, previousVM, previousSurge })
@@ -162,23 +185,14 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		check(db.FleetRegistry.Patch(ctx, id, rec{"vm": live.VM, "vmInstance": live.VMInstance, "vmHome": checkpoint}, nil))
 		const prior = "builder-return-gw-alice-g3"
 		const previous = "shared-original"
-		const scheduler = "mig-" + prior + ":scheduler:1:claim:120"
-		park := rec{"parked": "stopped", "bootDiskId": "55", "bootImageId": "77", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"]}
-		handoff := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": previous, "migrationId": scheduler}
+		park, receipt := stoppedReturn(uid, id, previous, prior, home, 150, 230)
+		handoff := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": previous, "migrationId": receipt["migrationId"]}
 		check(db.Journal.CreateOperation(ctx, rec{"id": prior, "kind": "migrate-user", "origin": "automatic", "status": "succeeded", "createdAt": 110, "startedAt": 120, "cutoverCommittedAt": 150, "completedAt": 230, "schedulerHandoffReleased": true, "schedulerHandoff": handoff, "createdBy": "fixture", "inputUid": uid, "input": rec{"uid": uid, "userSlug": "alice", "source": "builder-activation-lease", "fromGatewayId": id, "toGatewayId": previous}, "output": rec{"returnInstance": "123", "nativeSourcePark": park}, "steps": []any{}}))
-		receipt := rec{"uid": uid, "slug": "alice", "sourceGatewayId": id, "sharedGatewayId": previous, "returnOperationId": prior, "migrationId": scheduler, "instanceId": "123", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"], "cutoverCommittedAt": 150, "completedAt": 230}
 		check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", receipt, "absent"))
 		assessment := func(want string) {
 			t.Helper()
-			req := httptest.NewRequest("GET", "/api/admin/fleet/state?sections=releases&targetSourceSha="+sha, nil)
-			req.Header.Set("X-Internal-Service-Key", "fixture")
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, req)
-			var data rec
-			check(json.Unmarshal(w.Body.Bytes(), &data))
-			result := nestedMap(nestedMap(nestedMap(data, "gatewayReleaseAssessment"), "gateways"), id)
-			if w.Code != 200 || result["action"] != want {
-				t.Fatalf("cold release decision %d: %v", w.Code, result)
+			if got := releaseAction(t, handler, id, sha); got != want {
+				t.Fatalf("cold release decision: %s", got)
 			}
 		}
 		assessment("none")
@@ -266,19 +280,8 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if failed.Status != "failed" || failed.RolledBack == nil || !*failed.RolledBack || value(failed.Error) != "retained guest or operation authority changed: resumed guest published no boot recovery within 20m0s" || failed.Output["prewarmState"] != "parked" || strings.Join(guest.events, ",") != powerOn+","+powerOff {
 		t.Fatal("overdue guest left running", failed.Status, failed.Error, failed.Output, guest.events)
 	}
-	var bind func()
-	if !cold {
-		bind = seedPrewarmRebuildRetry(t, db, failed, sample, now)
-		now += 4
-	}
 	guest.events = nil
 	operation = enqueue("", 202)
-	if !cold {
-		if err := tick(); err == nil || load().Status != "pending" || len(guest.events) > 0 {
-			t.Fatal("admitted unbound rebuild")
-		}
-		bind()
-	}
 	guest.disks.BootDiskID = "99"
 	if err := tick(); err == nil || load().Status != "pending" || len(guest.events) > 0 ||
 		!cold && !strings.Contains(err.Error(), "rollback retry disks") || cold && !strings.Contains(err.Error(), "stopped return disks") {
@@ -334,8 +337,11 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	container := func(name, repo string) map[string]any {
 		return map[string]any{"name": name, "running": true, "imageReference": "registry/" + repo + "@" + digest, "digests": []any{"registry/" + repo + "@" + digest}}
 	}
-	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
-	for range 5 {
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "agent": container("agent", "octogee-gateway-builder"), "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	check(tick())
+	now += 10
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "agent": container("agent", "octogee-gateway-builder"), "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	for range 4 {
 		check(tick())
 	}
 	op := load()
@@ -397,7 +403,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	rows := frozen.VMImages["containers"].([]any)
 	edge := rows[1].(map[string]any)
 	save := edge["digests"]
-	for _, bad := range []any{nil, []any{"other@" + digest}} {
+	for _, bad := range []any{nil, []any{"registry/gateway-edge@sha256:" + strings.Repeat("9", 64)}} {
 		edge["digests"] = bad
 		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": frozen.VMImages}, nil))
 		checkHome(t, "", 409)
@@ -674,15 +680,13 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		check(err)
 		op, err := db.Journal.GetOperation(ctx, prior)
 		check(err)
-		migrationID := "mig-" + prior + ":scheduler:1:claim:1"
-		scheduler := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": source, "migrationId": migrationID}
-		park := rec{"parked": "stopped", "bootDiskId": "55", "bootImageId": "77", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"]}
+		park, receipt := stoppedReturn(uid, id, source, prior, home, now-70, now-40)
+		scheduler := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": source, "migrationId": receipt["migrationId"]}
 		check(db.Journal.PatchOperation(ctx, prior, rec{"schedulerHandoff": scheduler, "output": rec{"nativeSourcePark": park, "returnInstance": "123"}}, nil))
 		before := guest.writes
 		if err := d.observeVM(ctx, *root, stoppedRT); err == nil || !strings.Contains(err.Error(), "VM no longer eligible for restart") || guest.writes != before {
 			t.Fatal("missing retirement proof should retain ordinary idle checks", err)
 		}
-		receipt := rec{"uid": uid, "slug": "alice", "sourceGatewayId": id, "sharedGatewayId": source, "returnOperationId": prior, "migrationId": migrationID, "instanceId": "123", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"], "cutoverCommittedAt": now - 70, "completedAt": now - 40}
 		check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", receipt, "absent"))
 		check(d.observeVM(ctx, *root, stoppedRT))
 		if guest.writes != before+1 || guest.state.Status != "RUNNING" {
@@ -801,7 +805,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	}
 	sample["observedAt"], sample["bundleVersion"] = now, bundle["version"]
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
-	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "agent": container("agent", "octogee-gateway-builder"), "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
 	pod, err := d.isolatedMovePod(ctx, *root, true)
 	check(err)
 	if pod.UID != "octogee-gateway-gw-alice-vm-123" || pod.PodIP != guest.state.InternalIP || !pod.Ready {
@@ -1000,10 +1004,11 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	digest = "sha256:" + strings.Repeat("1", 64)
 	gen, podUID, migrationID := 5, "octogee-gateway-"+id+"-vm-123", ""
 	d.surge = prelaunchClient(t, id, testFleetKey(t), podUID, "aaaaaaa-oc2026.12.13", &gen, &podUID, &migrationID)
-	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": gen}}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
-	for range 2 {
-		check(d.operationTick(ctx))
-	}
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": gen}}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "agent": container("agent", "octogee-gateway-builder"), "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	check(d.operationTick(ctx))
+	now += 10
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": gen}}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "agent": container("agent", "octogee-gateway-builder"), "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	check(d.operationTick(ctx))
 	warmer, err := db.Journal.GetOperation(ctx, warmID)
 	check(err)
 	move, err = db.Journal.GetOperation(ctx, giveID)
@@ -1111,5 +1116,100 @@ func TestValidateCustomerPrewarmLease(t *testing.T) {
 		if (got == "") != tc.ok {
 			t.Errorf("%s: got=%q wantOk=%v", tc.name, got, tc.ok)
 		}
+	}
+}
+
+func testUnavailableRetryReport(t *testing.T, db *platformstate.Store, op platformstate.OperationRecord, rt *platformstate.FleetRegistryRecord, now int64) {
+	t.Helper()
+	ctx := t.Context()
+	sample := maps.Clone(rt.VMBootRecovery)
+	sample["ready"], sample["bundleVersion"], sample["observedAt"] = false, "unavailable", now
+	if err := db.FleetRegistry.Patch(ctx, rt.GatewayID, map[string]any{"vmBootRecovery": sample}, nil); err != nil {
+		t.Fatal(err)
+	}
+	deadline := number(rt.VM["startedAt"]) + guestResumeReportBound.Milliseconds()
+	if _, err := readParkedGuest(ctx, db, op, deadline-1); err != nil {
+		t.Fatal("negative boot sample should still wait", err)
+	}
+	if _, err := readParkedGuest(ctx, db, op, deadline); !errors.Is(err, errGuestReportOverdue) {
+		t.Fatal("negative boot sample lost rollback deadline", err)
+	}
+}
+
+func TestGuestAgentPublishedWaitsForRestartBeforePrewarmSuspend(t *testing.T) {
+	oldDigest := "sha256:" + strings.Repeat("1", 64)
+	newDigest := "sha256:" + strings.Repeat("2", 64)
+	desired := "registry/octogee-gateway-builder@" + newDigest
+	oldRef := "registry/octogee-gateway-builder@" + oldDigest
+	publishedAt := int64(100_000)
+
+	agentRow := func(ref string, running bool) map[string]any {
+		return map[string]any{"name": "agent", "running": running, "imageReference": ref, "digests": []any{ref}}
+	}
+
+	// Still reporting old agent image after PublishGuestImage must not suspend.
+	if guestAgentPublished(map[string]any{"observedAt": publishedAt + 2_000, "agent": agentRow(oldRef, true)}, desired, publishedAt, publishedAt+2_000) {
+		t.Fatal("allowed suspend while old agent was still running")
+	}
+	// New agent image observed before or at the exact publishedAt millisecond must not suspend.
+	if guestAgentPublished(map[string]any{"observedAt": publishedAt - 1, "agent": agentRow(desired, true)}, desired, publishedAt, publishedAt+2_000) {
+		t.Fatal("allowed suspend on pre-publish agent observation")
+	}
+	if guestAgentPublished(map[string]any{"observedAt": publishedAt, "agent": agentRow(desired, true)}, desired, publishedAt, publishedAt+2_000) {
+		t.Fatal("allowed suspend on same-millisecond pre-publish agent observation")
+	}
+	// Stopped new agent must not suspend.
+	if guestAgentPublished(map[string]any{"observedAt": publishedAt + 5_000, "agent": agentRow(desired, false)}, desired, publishedAt, publishedAt+5_000) {
+		t.Fatal("allowed suspend while new agent was not running")
+	}
+	// Running new agent observed after publishedAt satisfies the gate immediately.
+	if !guestAgentPublished(map[string]any{"observedAt": publishedAt + 12_000, "agent": agentRow(desired, true)}, desired, publishedAt, publishedAt+12_000) {
+		t.Fatal("did not unblock after restarted agent reported desired image")
+	}
+	// Legacy agent (no agent field) must wait out guestAgentRestartGrace plus a fresh observation.
+	beforeGrace := publishedAt + guestAgentRestartGrace.Milliseconds() - 1
+	if guestAgentPublished(map[string]any{"observedAt": beforeGrace}, desired, publishedAt, beforeGrace) {
+		t.Fatal("allowed legacy agent suspend before restart grace elapsed")
+	}
+	atGrace := publishedAt + guestAgentRestartGrace.Milliseconds()
+	if guestAgentPublished(map[string]any{"observedAt": beforeGrace}, desired, publishedAt, atGrace) {
+		t.Fatal("allowed legacy agent suspend on stale pre-grace observation")
+	}
+	if !guestAgentPublished(map[string]any{"observedAt": atGrace}, desired, publishedAt, atGrace) {
+		t.Fatal("did not unblock legacy agent once fresh post-grace observation arrived")
+	}
+	// Matching metadata with no guestImagePublishedAt must still reject an old agent or missing agent row.
+	if guestAgentPublished(map[string]any{"observedAt": publishedAt, "agent": agentRow(oldRef, true)}, desired, 0, publishedAt) {
+		t.Fatal("allowed suspend without publishedAt while agent still ran old digest")
+	}
+	if guestAgentPublished(map[string]any{"observedAt": publishedAt}, desired, 0, publishedAt) {
+		t.Fatal("allowed suspend without publishedAt and without agent row")
+	}
+	if !guestAgentPublished(map[string]any{"observedAt": publishedAt, "agent": agentRow(desired, true)}, desired, 0, publishedAt) {
+		t.Fatal("did not unblock matching metadata when agent already reported desired digest")
+	}
+	// Stalled old agent digest past guestResumeReportBound becomes overdue for rollback.
+	started := publishedAt - 1_000
+	op := platformstate.OperationRecord{
+		Status:    "running",
+		StartedAt: &started,
+		Output:    map[string]any{"prewarmState": "booting", "guestImagePublishedAt": publishedAt},
+	}
+	payload := map[string]any{
+		"imageRepository":  "registry/octogee-gateway",
+		"imageTag":         "tag@" + newDigest,
+		"profileImages":    map[string]any{"isolated": map[string]any{"imageRepository": "registry/octogee-gateway-builder", "imageTag": "tag@" + newDigest}},
+		"gatewayEdgeImage": map[string]any{"imageRepository": "registry/gateway-edge", "imageTag": "tag@" + newDigest},
+	}
+	rt := &platformstate.FleetRegistryRecord{
+		VM:       map[string]any{"status": "RUNNING"},
+		VMImages: map[string]any{"observedAt": publishedAt + guestResumeReportBound.Milliseconds() - 1, "agent": agentRow(oldRef, true)},
+	}
+	if guestAgentPublishOverdue(op, rt, payload, publishedAt+guestResumeReportBound.Milliseconds()-1) {
+		t.Fatal("marked agent wait overdue before bound elapsed")
+	}
+	rt.VMImages["observedAt"] = publishedAt + guestResumeReportBound.Milliseconds()
+	if !guestAgentPublishOverdue(op, rt, payload, publishedAt+guestResumeReportBound.Milliseconds()) {
+		t.Fatal("did not mark stalled old agent overdue at bound")
 	}
 }

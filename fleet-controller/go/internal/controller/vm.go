@@ -12,6 +12,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
@@ -172,6 +173,25 @@ func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platfor
 		}
 		state["startedAt"] = float64(started.UnixMilli())
 	}
+	// A start can be visible only after the next preemption. Preserve the
+	// exact prior samples at every observed boot boundary, even if both
+	// statuses are TERMINATED. Never count these samples toward admission.
+	if root.LiveRelease == nil && rt.VM["provisioningModel"] == "SPOT" && rt.VMInstance["firstOperatorHome"] != nil {
+		priorBoot, boot := number(rt.VM["startedAt"]), number(state["startedAt"])
+		if boot < priorBoot || rt.VM["status"] == "TERMINATED" && vm.Status != "TERMINATED" && (vm.Status != "RUNNING" || boot == priorBoot) {
+			return errors.New("waiting for a new first Spot boot timestamp")
+		}
+		if boot > priorBoot {
+			delete(state, "priorPrelaunch")
+			if priorBoot > 0 && rt.OpenClawHealthyBuild == nil {
+				// The writers report independently. A new but incomplete
+				// heartbeat must not invalidate the previous image proof.
+				prior, _ := verifiedPrelaunch(rt, d.now().UnixMilli())
+				prior["forBoot"] = state["startedAt"]
+				state["priorPrelaunch"] = prior
+			}
+		}
+	}
 	switch action {
 	case "observe":
 		if vm.Status == "RUNNING" && (state["stopReason"] == "preempted" || state["stopReason"] == startRefused) {
@@ -252,13 +272,20 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		}
 		return nil
 	}
-	if root.LiveRelease == nil && rt.Release == 0 && rt.Lifecycle == "provisioning" && root.Allocation != nil && strings.HasPrefix(root.Allocation.LeaseID, "operator-") {
+	if root.LiveRelease == nil && rt.Release == 0 && rt.Lifecycle == "provisioning" && root.Allocation != nil {
 		// A paused or detached first boot cannot authorize a start. Persist the
-		// actual provider observation independently of restart eligibility.
-		if root.DesiredStatus == "paused" || vm.Status == "TERMINATED" && rt.VM["status"] != vm.Status {
+		// actual provider observation independently of restart eligibility. A
+		// paused request keeps failing, because nothing parks its computer.
+		if root.DesiredStatus == "paused" && strings.HasPrefix(root.Allocation.LeaseID, "operator-") || vm.Status == "TERMINATED" && rt.VM["status"] != vm.Status {
 			return d.recordVM(ctx, root, vm, "observe")
 		}
 		if vm.Status == "TERMINATED" {
+			if rt.VMInstance["firstOperatorHome"] != nil && vm.ProvisioningModel == compute.ProvisioningSpot && vm.LastStartTimestamp != "" {
+				started, err := time.Parse(time.RFC3339Nano, vm.LastStartTimestamp)
+				if err != nil || started.UnixMilli() != number(rt.VM["startedAt"]) {
+					return d.recordVM(ctx, root, vm, "observe")
+				}
+			}
 			return d.restartFirstSpot(ctx, root, rt, vm)
 		}
 	}
@@ -272,6 +299,11 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 			}
 		}
 		return d.parkAssignedVM(ctx, root, rt, vm)
+	}
+	if root.DesiredStatus == "paused" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && rt.Release == *root.LiveRelease && rt.Lifecycle == "serving" && rt.VMHome["returnOperationId"] == nil && number(rt.VMInstance["replicas"]) == 1 {
+		if handled, err := d.parkUnassignedPausedVM(ctx, root, rt, vm); handled || err != nil {
+			return err
+		}
 	}
 	if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && (rt.VM["status"] == "SUSPENDED" || rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle") {
 		owner, err := d.store.Users.Get(ctx, value(root.OwnerUID))
@@ -389,6 +421,30 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		return d.admitFirstVM(ctx, root, vm)
 	}
 	if root.LiveRelease == nil || root.DesiredRelease != *root.LiveRelease || rt.Release != root.DesiredRelease {
+		if root.DesiredStatus == "paused" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && rt.Release == *root.LiveRelease && rt.Lifecycle == "serving" && number(rt.VMInstance["replicas"]) == 0 && (vm.Status == "TERMINATED" || vm.Status == "STOPPED" || vm.Status == "SUSPENDED") && value(root.OwnerUID) != "" {
+			owner, err := d.store.Users.Get(ctx, *root.OwnerUID)
+			if err != nil {
+				return err
+			}
+			if unadmittedArchivedUpgrade(root, rt, owner, vm.ID) {
+				err := verifiedDisposal(ctx, d.store, root, owner)
+				if err == nil {
+					return nil
+				}
+				if !errors.Is(err, errComputerChanged) {
+					return err
+				}
+			}
+		}
+		if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && rt.Release == *root.LiveRelease && rt.Lifecycle == "serving" && value(root.OwnerUID) != "" {
+			owner, err := d.store.Users.Get(ctx, *root.OwnerUID)
+			if err != nil {
+				return err
+			}
+			if archivedFirstBootUpgrade(root, rt, owner, vm.ID) {
+				return d.reconcileArchivedFirstBootUpgrade(ctx, root, owner, vm)
+			}
+		}
 		if root.UpdatedBy != "" && root.LiveRelease != nil {
 			op, err := d.store.Journal.GetOperation(ctx, root.UpdatedBy)
 			if err != nil {
@@ -512,7 +568,7 @@ func leaseCurrent(root platformstate.GatewayRoot, u *platformstate.PlatformUserR
 		return false
 	}
 	if strings.HasPrefix(a.LeaseID, "operator-") && u.OpenClaw.ManagedBy == "operator" {
-		return len(l) == 0 || l["status"] == "parked" && l["pendingDemand"] == nil
+		return migration.ActivationLeaseSettled(l)
 	}
 	return l["status"] == "active" && l["leaseId"] == a.LeaseID && number(l["generation"]) == int64(a.Generation) && l["targetGatewayId"] == root.GatewayID
 }
@@ -562,17 +618,132 @@ func activeVMStopped(root platformstate.GatewayRoot, rt *platformstate.FleetRegi
 		(rt.VM["stopReason"] == nil || rt.VM["stopReason"] == "preempted" || rt.VM["stopReason"] == startRefused) && vm.Status == "TERMINATED" && vm.ID == rt.VM["instanceId"] && vm.Zone == rt.VM["zone"] && vm.Name == rt.VM["instanceName"]
 }
 
+// Every start gives a request a new startup deadline. Stop restarting in time
+// for a computer that never stays up to reach that deadline.
+const requestedRestartWindow = 30 * time.Minute
+
+func firstSpotOwnerRefusal(root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord, now time.Time) string {
+	if checkVMStorage(root, u) != nil {
+		return "home storage does not match"
+	}
+	operated, provisionedAt := strings.HasPrefix(root.Allocation.LeaseID, "operator-"), number(u.ActivationLease["provisionedAt"])
+	switch {
+	case u.Gateway == nil:
+		return "no current gateway"
+	case operated && u.OpenClaw.ManagedBy != "operator":
+		return "not managed by an operator"
+	case operated && !migration.ActivationLeaseSettled(u.ActivationLease):
+		return "computer request is not settled"
+	case !operated && (provisionedAt < 1 || now.Sub(time.UnixMilli(provisionedAt)) > requestedRestartWindow):
+		return "computer request is too old"
+	case u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active":
+		return "account is not active"
+	case u.Home.Computer != nil:
+		return "another computer is on file"
+	case len(u.Home.HomeErasure) > 0:
+		return "home erasure is recorded"
+	case u.Fences.Migration != nil:
+		return "a migration holds the account"
+	case u.Fences.RestoreFence != nil:
+		return "a restore holds the account"
+	case u.Fences.RuntimeResetPending():
+		return "a runtime reset is pending"
+	case u.Fences.ComputerRecovery != nil:
+		return "computer recovery is pending"
+	case u.Fences.PendingNativeSchedulerRetirement != nil:
+		return "scheduler retirement is pending"
+	}
+	return ""
+}
+
+func currentEmptyPrelaunch(h map[string]any) bool {
+	return h["emptyPrelaunchRoster"] == true && number(h["lastHeartbeatAt"]) > 0 &&
+		h["prelaunchObservedAt"] == h["lastHeartbeatAt"] && textField(h, "prelaunchGeneration") != "" &&
+		h["prelaunchGeneration"] == h["coachGeneration"]
+}
+
+func prelaunchSamples(rt *platformstate.FleetRegistryRecord) map[string]any {
+	h := maps.Clone(rt.Heartbeat)
+	delete(h, "configStatus") // The guest publishes config independently.
+	return map[string]any{
+		"receipt":   helm.CanonicalFingerprint(rt.VMInstance["firstOperatorHome"]),
+		"heartbeat": helm.CanonicalFingerprint(h),
+		"images":    helm.CanonicalFingerprint(rt.VMImages),
+		"recovery":  helm.CanonicalFingerprint(rt.VMBootRecovery),
+	}
+}
+
+// Return the fingerprints safe to carry across one observed boot boundary.
+// A restart always requires every report to be valid at the same time.
+func verifiedPrelaunch(rt *platformstate.FleetRegistryRecord, now int64) (map[string]any, bool) {
+	boot := number(rt.VM["startedAt"])
+	samples := prelaunchSamples(rt)
+	prior := nestedMap(rt.VM, "priorPrelaunch")
+	unchanged := func(key string) bool {
+		return prior["forBoot"] == rt.VM["startedAt"] && prior["receipt"] == samples["receipt"] && prior[key] == samples[key]
+	}
+	valid := boot > 0 && rt.VMInstance["firstOperatorHome"] != nil
+	if images := rt.VMImages; images != nil {
+		observed := number(images["observedAt"])
+		if images["instanceId"] != rt.VM["instanceId"] || observed > now || observed < boot && !unchanged("images") {
+			delete(samples, "images")
+			valid = false
+		}
+	}
+	if number(rt.VMBootRecovery["observedAt"]) > now || vmhealth.BootRecoveryBlocked(rt) && (!unchanged("recovery") || vmhealth.EarlierBootSampleBlocked(rt)) {
+		delete(samples, "recovery")
+		valid = false
+	}
+	if !prelaunchHeartbeat(rt.Heartbeat, boot, now, unchanged("heartbeat")) {
+		delete(samples, "heartbeat")
+		valid = false
+	}
+	return samples, valid
+}
+
+// The stored mount list is filtered by assignment. A guest must explicitly
+// report empty raw rosters and a held process, unless no heartbeat exists.
+func prelaunchHeartbeat(h map[string]any, boot, now int64, unchanged bool) bool {
+	if h["coachMount"] != nil && h["coachMount"] != "" {
+		return false
+	}
+	if h["lastHeartbeatAt"] == nil && h["startedAt"] == nil {
+		return h["status"] == "unknown" && h["openclawProcess"] == nil && h["configuredBuilder"] == nil
+	}
+	at := number(h["lastHeartbeatAt"])
+	return at <= now && currentEmptyPrelaunch(h) && heldPrelaunchReport(h, boot, at, unchanged)
+}
+
+// Apply the same checks before classifying a poll and after locking its
+// stored proof. A conflicting sample must never be treated as positive just
+// because its raw rosters are empty. Only a previously validated fingerprint
+// can exempt a stored report from the current boot boundary.
+func heldPrelaunchReport(h map[string]any, boot, at int64, unchanged bool) bool {
+	process, configured := nestedMap(h, "openclawProcess"), nestedMap(h, "configuredBuilder")
+	started := number(h["startedAt"])
+	return boot > 0 && started > 0 && started <= at && (started >= boot || unchanged) && h["status"] == "booting" &&
+		process["state"] == "held" && process["migrationId"] == nil && configured["state"] == "claimed" && number(configured["generation"]) == 1
+}
+
 // restartFirstSpot is intentionally separate from assigned-owner recovery.
-// Only an unstarted operator move authorizes starting this same interrupted
-// guest. Never replace it, change its scheduling class, or admit it here.
+// Only an unstarted operator move, or the request that created it, authorizes
+// starting this same interrupted guest. Never replace it, change its scheduling
+// class, or admit it here.
 func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) error {
 	id, uid, slug, a := root.GatewayID, value(root.OwnerUID), value(root.BuilderSlug), root.Allocation
+	operated := strings.HasPrefix(a.LeaseID, "operator-")
 	if root.DesiredStatus != "running" || root.DesiredRelease != 1 || root.LatestRelease != 1 || !activeVMStopped(root, rt, vm) ||
-		!strings.HasPrefix(a.LeaseID, "operator-") || a.Generation != 1 || a.ClaimedByUID != uid || a.EphemeralHomeGiB != nil ||
-		rt.RetiredAt != nil || rt.VMHome != nil || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) ||
+		operated && a.Generation != 1 || a.LeaseID == "" || a.Generation < 1 || a.ClaimedByUID != uid || a.EphemeralHomeGiB != nil ||
+		rt.RetiredAt != nil || rt.VMHome != nil || rt.VMStopOnPark != nil ||
 		rt.VMInstance["gatewayId"] != id || rt.VMSpec["provisioningModel"] != "SPOT" || rt.VM["provisioningModel"] != "SPOT" ||
-		rt.VMImages != nil || rt.OpenClawHealthyBuild != nil || rt.Heartbeat["lastHeartbeatAt"] != nil || rt.Heartbeat["startedAt"] != nil {
+		rt.OpenClawHealthyBuild != nil {
 		return errors.New("first Spot boot is not eligible for restart")
+	}
+	partial := rt.VMImages != nil || rt.VMBootRecovery != nil || rt.Heartbeat["lastHeartbeatAt"] != nil || rt.Heartbeat["startedAt"] != nil || rt.Heartbeat["openclawProcess"] != nil || rt.Heartbeat["configuredBuilder"] != nil || rt.Heartbeat["status"] != "unknown"
+	if partial {
+		if _, ok := verifiedPrelaunch(rt, d.now().UnixMilli()); !ok {
+			return errors.New("first Spot prelaunch evidence changed")
+		}
 	}
 	for _, key := range []string{"mountedCustomers", "migratingIn"} {
 		if items, ok := rt.Heartbeat[key].([]any); rt.Heartbeat[key] != nil && (!ok || len(items) != 0) {
@@ -621,11 +792,11 @@ func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platfo
 			if e != nil {
 				return e
 			}
-			if !empty || checkVMStorage(root, user) != nil || user.Gateway == nil || user.OpenClaw.ManagedBy != "operator" || len(user.ActivationLease) > 0 ||
-				user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" || user.Home.Computer != nil || len(user.Home.HomeErasure) > 0 ||
-				user.Fences.Migration != nil || user.Fences.RestoreFence != nil ||
-				user.Fences.RuntimeResetPending() || user.Fences.ComputerRecovery != nil || user.Fences.PendingNativeSchedulerRetirement != nil {
-				return errors.New("first Spot owner no longer eligible")
+			if !empty {
+				return errors.New("first Spot computer already has an assignment")
+			}
+			if reason := firstSpotOwnerRefusal(root, user, d.now()); reason != "" {
+				return errors.New("first Spot owner no longer eligible: " + reason)
 			}
 			sourceID := user.Gateway.GatewayID
 			source, e := tx.Gateways.GetRoot(ctx, sourceID)
@@ -641,25 +812,27 @@ func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platfo
 				len(rows) != 1 || rows[0].GatewayID != sourceID || rows[0].State != "serving" || rows[0].Slug != slug || rows[0].SharedSurgeForwardRecovery != nil {
 				return errors.New("first Spot shared source changed")
 			}
+			if !operated {
+				if e = firstSource(ctx, tx, root, user); e != nil {
+					return e
+				}
+			}
 			ops, e := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 			if e != nil {
 				return e
 			}
-			var opRevision string
+			var opRevision, move string
 			for _, op := range ops {
 				keys := resources(op)
 				if !slices.Contains(keys, "g:"+id) && !slices.Contains(keys, "u:"+uid) && value(op.InputUID) != uid {
 					continue
 				}
-				if opRevision != "" || op.Kind != "migrate-user" || op.Status != "pending" || op.StartedAt != nil || op.FirstStartedAt != nil || op.CompletedAt != nil ||
-					op.CancellationRequestedAt != nil || op.SupersededBy != nil || op.StallPark != nil || op.SchedulerHandoff != nil || op.SourceTransferExecution != nil ||
-					len(op.Steps) != 0 || op.CreatedAt != root.CreatedAt || value(op.CreatedBy) != root.CreatedBy || value(op.GatewayID) != id || value(op.InputUID) != uid ||
-					!reflect.DeepEqual(op.Input, map[string]any{"uid": uid, "userSlug": slug, "source": "operator-isolated-gateway", "fromGatewayId": sourceID, "toGatewayId": id}) {
+				if !operated || opRevision != "" || !originalMoveTarget(&root, op) || op.Input["fromGatewayId"] != sourceID {
 					return errors.New("conflicting operation before first Spot boot")
 				}
-				opRevision = op.Revision
+				opRevision, move = op.Revision, op.ID
 			}
-			if opRevision == "" {
+			if operated && opRevision == "" {
 				return errors.New("first Spot boot lacks pending operator move")
 			}
 			tasks, e := tx.MigrationTasks.ListByStatus(ctx, []string{"pending", "running"})
@@ -691,6 +864,10 @@ func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platfo
 				return nil
 			}
 			home := user.Home.HomeDisk
+			if partial && (!user.Admitted || user.Home.HomeMigration != nil || user.Home.HomeArchive != nil || user.Home.HomeCheckpoint != nil || home["bootImage"] != nil ||
+				!reflect.DeepEqual(rt.VMInstance["firstOperatorHome"], firstOperatorReceipt(root, move, sourceID, rows[0].Epoch, vm.ID, *disks))) {
+				return errors.New("interrupted Spot guest no longer matches its original move and disks")
+			}
 			if stamp != proof || disks.BootDiskID == "" || disks.BootImageID == "" || !numericID.MatchString(textField(disks.Home, "id")) || textField(disks.Home, "source") == "" ||
 				disks.Home["id"] != home["id"] || disks.Home["source"] != home["source"] || home["bootImage"] != nil && nestedMap(home, "bootImage")["id"] != disks.BootImageID {
 				return errors.New("first Spot evidence changed during verification")

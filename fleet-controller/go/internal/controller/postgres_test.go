@@ -393,7 +393,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	t.Run("shared-roll", func(t *testing.T) { testSharedRoll(t, db) })
 	t.Run("restore-recovery", func(t *testing.T) { testRestoreRecovery(t, db) })
 	t.Run("source-recovery", func(t *testing.T) { testSourceRecovery(t, db) })
-	t.Run("automatic-shared", func(t *testing.T) { testAutomaticShared(t, db) })
+	t.Run("automatic-shared", func(t *testing.T) { testAutomaticShared(t, db, false) })
 }
 
 func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {

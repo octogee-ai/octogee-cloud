@@ -153,6 +153,11 @@ const eraseDependenciesSQL = `WITH RECURSIVE removed(classid, objid, objsubid) A
       UNION
       SELECT d.classid, d.objid, d.objsubid FROM pg_catalog.pg_depend d JOIN removed r
         ON d.refclassid = r.classid AND d.refobjid = r.objid AND (r.objsubid = 0 OR d.refobjsubid = r.objsubid)
+    ), toast(oid) AS MATERIALIZED (
+      SELECT c.reltoastrelid FROM removed r JOIN pg_catalog.pg_class c ON c.oid = r.objid
+      WHERE r.classid = 'pg_catalog.pg_class'::regclass AND c.relnamespace = $1::text::oid AND c.reltoastrelid <> 0
+    ), internal(oid) AS MATERIALIZED (
+      SELECT oid FROM toast UNION SELECT x.indexrelid FROM toast t JOIN pg_catalog.pg_index x ON x.indrelid = t.oid
     )
     SELECT i.type, i.identity FROM removed r
     CROSS JOIN LATERAL pg_catalog.pg_identify_object(r.classid, r.objid, r.objsubid) i
@@ -171,10 +176,7 @@ const eraseDependenciesSQL = `WITH RECURSIVE removed(classid, objid, objsubid) A
       AND d.refobjid <> (SELECT nspowner FROM pg_catalog.pg_namespace WHERE oid = $1::text::oid))
     OR (NOT (r.classid = 'pg_catalog.pg_namespace'::regclass AND r.objid = $1::text::oid)
       AND (COALESCE(i.schema, owned_namespace.nspname) IS DISTINCT FROM $2)
-      AND NOT (r.classid = 'pg_catalog.pg_class'::regclass AND EXISTS (
-        SELECT 1 FROM pg_catalog.pg_class t JOIN pg_catalog.pg_class b ON b.reltoastrelid = t.oid
-        WHERE b.relnamespace = $1::text::oid AND (t.oid = r.objid OR r.objid IN (
-          SELECT indexrelid FROM pg_catalog.pg_index WHERE indrelid = t.oid)))))
+      AND NOT (r.classid = 'pg_catalog.pg_class'::regclass AND r.objid IN (SELECT oid FROM internal)))
     LIMIT 1`
 
 const ownerLoginsSQL = `WITH RECURSIVE members(oid) AS (

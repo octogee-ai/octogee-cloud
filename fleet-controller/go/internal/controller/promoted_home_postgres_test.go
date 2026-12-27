@@ -25,6 +25,7 @@ func (vm promotedGuestVM) List(_ context.Context, _ string, labels map[string]st
 }
 
 func TestPostgresPromotedBuilderReturn(t *testing.T) {
+	t.Parallel()
 	c := newCommittedGuestMove(t, true)
 	c.d.releaseEnvironment = "test"
 	guest := &promotedGuestVM{warmVM: c.vm}

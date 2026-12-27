@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -257,6 +260,48 @@ type RouterOptions struct {
 	DialContext            func(ctx context.Context, network, addr string) (net.Conn, error)
 	AllowedOrigins         []string
 	AllowLocalOrigins      bool
+	SleepWake              *SleepWakeCoordinator
+}
+
+type activeWSProxy struct {
+	clientConn           net.Conn
+	upstreamConn         net.Conn
+	upstreamToClientDone chan struct{}
+	closeBoth            func()
+	drainOnce            sync.Once
+}
+
+func encodeWSCloseFrame(code uint16, reason string) []byte {
+	if len(reason) > 123 {
+		cut := 123
+		for cut > 0 && !utf8.RuneStart(reason[cut]) {
+			cut--
+		}
+		reason = reason[:cut]
+	}
+	payloadLen := 2 + len(reason)
+	frame := make([]byte, 2+payloadLen)
+	frame[0] = 0x88 // FIN + OpcodeClose
+	frame[1] = byte(payloadLen)
+	binary.BigEndian.PutUint16(frame[2:4], code)
+	copy(frame[4:], reason)
+	return frame
+}
+
+func (p *activeWSProxy) sendGoingAway() {
+	p.drainOnce.Do(func() {
+		// Unblock upstream -> client reader so no concurrent write races on clientConn.
+		_ = p.upstreamConn.SetReadDeadline(time.Now())
+		select {
+		case <-p.upstreamToClientDone:
+		case <-time.After(500 * time.Millisecond):
+			p.closeBoth()
+			return
+		}
+		_ = p.clientConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+		_, _ = p.clientConn.Write(encodeWSCloseFrame(1001, "server shutting down"))
+		_ = p.clientConn.SetWriteDeadline(time.Time{})
+	})
 }
 
 type Router struct {
@@ -269,6 +314,11 @@ type Router struct {
 	transport              *http.Transport
 	allowedOrigins         map[string]struct{}
 	allowLocalOrigins      bool
+	draining               atomic.Bool
+	wsMu                   sync.Mutex
+	activeWS               map[*activeWSProxy]struct{}
+	wsWG                   sync.WaitGroup
+	sleepWake              *SleepWakeCoordinator
 }
 
 type idleTimeoutConn struct {
@@ -327,6 +377,8 @@ func NewRouter(opts RouterOptions) *Router {
 		dialContext:            baseDial,
 		allowedOrigins:         allowedOrigins,
 		allowLocalOrigins:      opts.AllowLocalOrigins,
+		activeWS:               make(map[*activeWSProxy]struct{}),
+		sleepWake:              opts.SleepWake,
 	}
 
 	r.transport = &http.Transport{
@@ -351,6 +403,78 @@ func NewRouter(opts RouterOptions) *Router {
 }
 
 func (rt *Router) CloseIdleConnections() {
+	rt.transport.CloseIdleConnections()
+}
+
+func (rt *Router) BeginDrain() {
+	rt.draining.Store(true)
+}
+
+func (rt *Router) ActiveWebSockets() int {
+	rt.wsMu.Lock()
+	defer rt.wsMu.Unlock()
+	return len(rt.activeWS)
+}
+
+func (rt *Router) Drain(ctx context.Context) {
+	rt.BeginDrain()
+	rt.wsMu.Lock()
+	proxies := make([]*activeWSProxy, 0, len(rt.activeWS))
+	for p := range rt.activeWS {
+		proxies = append(proxies, p)
+	}
+	rt.wsMu.Unlock()
+
+	for _, p := range proxies {
+		go p.sendGoingAway()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		rt.wsWG.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		rt.wsMu.Lock()
+		remaining := make([]*activeWSProxy, 0, len(rt.activeWS))
+		for p := range rt.activeWS {
+			remaining = append(remaining, p)
+		}
+		rt.wsMu.Unlock()
+		for _, p := range remaining {
+			p.closeBoth()
+		}
+		<-done
+	}
+}
+
+func (rt *Router) trackWS(p *activeWSProxy) {
+	rt.wsMu.Lock()
+	rt.activeWS[p] = struct{}{}
+	rt.wsWG.Add(1)
+	draining := rt.draining.Load()
+	rt.wsMu.Unlock()
+	if draining {
+		go p.sendGoingAway()
+	}
+}
+
+func (rt *Router) untrackWS(p *activeWSProxy) {
+	rt.wsMu.Lock()
+	if _, ok := rt.activeWS[p]; ok {
+		delete(rt.activeWS, p)
+		rt.wsWG.Done()
+	}
+	rt.wsMu.Unlock()
+}
+
+func (rt *Router) Close() {
+	if rt.sleepWake != nil {
+		rt.sleepWake.Close()
+	}
 	rt.transport.CloseIdleConnections()
 }
 
@@ -430,6 +554,11 @@ func writeRawStatusClose(w http.ResponseWriter, status int, text string) {
 func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rawURL := requestRawURL(r)
 	if isUpgradeRequest(r) {
+		if rt.draining.Load() {
+			w.Header().Set("Retry-After", "2")
+			writeRawStatusClose(w, http.StatusServiceUnavailable, "Service Unavailable")
+			return
+		}
 		target, ok := ResolveGatewaySurfaceTarget(rawURL, rt.namespace, rt.targetOriginForGateway)
 		if !ok {
 			writeRawStatusClose(w, http.StatusNotFound, "Not Found")
@@ -450,6 +579,13 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	pathname, _ := splitRawTarget(rawURL)
 	if pathname == "/health" {
 		rt.writeCORSHeaders(w, r)
+		if rt.draining.Load() {
+			writeJSON(w, http.StatusServiceUnavailable, struct {
+				Status  string `json:"status"`
+				Service string `json:"service"`
+			}{Status: "draining", Service: "gateway-router"})
+			return
+		}
 		writeJSON(w, http.StatusOK, struct {
 			Status  string `json:"status"`
 			Service string `json:"service"`
@@ -533,40 +669,81 @@ func buildTargetURL(origin *url.URL, targetPath string) *url.URL {
 	return u
 }
 
-func (rt *Router) proxyHTTP(w http.ResponseWriter, r *http.Request, target GatewaySurfaceTarget) {
+func (rt *Router) buildUpstreamHTTPRequest(r *http.Request, target GatewaySurfaceTarget, body io.Reader, contentLength int64, transferEncoding []string) (*http.Request, error) {
 	origin, err := url.Parse(target.Origin)
 	if err != nil {
-		rt.log("[gateway-router] upstream HTTP proxy failed", map[string]any{
-			"gatewayId": target.GatewayID,
-			"surface":   target.Surface,
-			"reason":    "gateway_unreachable",
-			"error":     err.Error(),
-		})
-		rt.writeUpstreamUnavailable(w, r, target, "gateway_unreachable")
-		return
+		return nil, err
 	}
-
 	outURL := buildTargetURL(origin, target.Path)
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), r.Body)
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), body)
 	if err != nil {
-		rt.log("[gateway-router] upstream HTTP proxy failed", map[string]any{
-			"gatewayId": target.GatewayID,
-			"surface":   target.Surface,
-			"reason":    "gateway_unreachable",
-			"error":     err.Error(),
-		})
-		rt.writeUpstreamUnavailable(w, r, target, "gateway_unreachable")
-		return
+		return nil, err
 	}
-	outReq.ContentLength = r.ContentLength
-	outReq.TransferEncoding = r.TransferEncoding
+	outReq.ContentLength = contentLength
+	outReq.TransferEncoding = transferEncoding
 	outReq.Host = origin.Host
 	copyFilteredHeaders(outReq.Header, r.Header)
 	if r.Header.Get("User-Agent") == "" {
 		outReq.Header["User-Agent"] = nil
 	}
+	return outReq, nil
+}
+
+func (rt *Router) proxyHTTP(w http.ResponseWriter, r *http.Request, target GatewaySurfaceTarget) {
+	var alreadyWoke bool
+	if rt.sleepWake != nil {
+		var ok bool
+		target, alreadyWoke, ok = rt.prepareGatewayTarget(w, r, target, "http", false)
+		if !ok {
+			return
+		}
+	}
+
+	outReq, err := rt.buildUpstreamHTTPRequest(r, target, r.Body, r.ContentLength, r.TransferEncoding)
+	if err != nil {
+		rt.log("[gateway-router] upstream HTTP proxy failed", map[string]any{
+			"gatewayId": target.GatewayID,
+			"surface":   target.Surface,
+			"reason":    "gateway_unreachable",
+			"error":     err.Error(),
+		})
+		rt.writeUpstreamUnavailable(w, r, target, "gateway_unreachable")
+		return
+	}
 
 	resp, err := rt.transport.RoundTrip(outReq)
+	if rt.sleepWake != nil && !alreadyWoke && r.Context().Err() == nil &&
+		(err != nil || (resp != nil && resp.StatusCode == http.StatusBadGateway)) &&
+		isSafeWakeRetryRequest(r, target) &&
+		rt.sleepWake.AuthenticateWake(r, target.GatewayID) {
+		if resp != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+		}
+		wakeRes, wakeErr := rt.sleepWake.WaitAwakeWithIP(r.Context(), target.GatewayID, "http", clientIPFromRequest(r))
+		if wakeErr != nil {
+			if r.Context().Err() != nil {
+				return
+			}
+			rt.writeSleepWakeError(w, r, target, wakeErr, false)
+			return
+		}
+		if wakeRes.Origin != "" {
+			target.Origin = wakeRes.Origin
+		}
+		retryReq, retryBuildErr := rt.buildUpstreamHTTPRequest(r, target, http.NoBody, 0, nil)
+		if retryBuildErr != nil {
+			rt.log("[gateway-router] upstream HTTP proxy failed", map[string]any{
+				"gatewayId": target.GatewayID,
+				"surface":   target.Surface,
+				"reason":    "gateway_unreachable",
+				"error":     retryBuildErr.Error(),
+			})
+			rt.writeUpstreamUnavailable(w, r, target, "gateway_unreachable")
+			return
+		}
+		resp, err = rt.transport.RoundTrip(retryReq)
+	}
 	if err != nil {
 		if r.Context().Err() != nil {
 			return
@@ -583,6 +760,10 @@ func (rt *Router) proxyHTTP(w http.ResponseWriter, r *http.Request, target Gatew
 	}
 	defer resp.Body.Close()
 
+	if rt.sleepWake != nil {
+		rt.sleepWake.RecordActivity(target.GatewayID)
+	}
+
 	copyFilteredHeaders(w.Header(), resp.Header)
 	if resp.StatusCode >= http.StatusInternalServerError && w.Header().Get("Access-Control-Allow-Origin") == "" {
 		rt.writeCORSHeaders(w, r)
@@ -594,6 +775,9 @@ func (rt *Router) proxyHTTP(w http.ResponseWriter, r *http.Request, target Gatew
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
+			if rt.sleepWake != nil {
+				rt.sleepWake.RecordActivity(target.GatewayID)
+			}
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
 				rt.log("[gateway-router] client response socket error", map[string]any{
 					"gatewayId": target.GatewayID,
@@ -672,6 +856,14 @@ func statusReasonPhrase(resp *http.Response) string {
 }
 
 func (rt *Router) proxyUpgrade(w http.ResponseWriter, r *http.Request, target GatewaySurfaceTarget) {
+	if rt.sleepWake != nil {
+		var ok bool
+		target, _, ok = rt.prepareGatewayTarget(w, r, target, "ws", true)
+		if !ok {
+			return
+		}
+	}
+
 	rc := http.NewResponseController(w)
 	clientConn, clientBuf, err := rc.Hijack()
 	if err != nil {
@@ -820,6 +1012,11 @@ func (rt *Router) proxyUpgrade(w http.ResponseWriter, r *http.Request, target Ga
 
 	stopPreReader()
 
+	if rt.sleepWake != nil {
+		releaseConn := rt.sleepWake.TrackConnection(target.GatewayID)
+		defer releaseConn()
+	}
+
 	var headBuf bytes.Buffer
 	fmt.Fprintf(&headBuf, "HTTP/%d.%d %d %s\r\n", resp.ProtoMajor, resp.ProtoMinor, resp.StatusCode, statusReasonPhrase(resp))
 	_ = resp.Header.Write(&headBuf)
@@ -876,13 +1073,35 @@ func (rt *Router) proxyUpgrade(w http.ResponseWriter, r *http.Request, target Ga
 		})
 	}
 
+	upstreamToClientDone := make(chan struct{})
+	proxy := &activeWSProxy{
+		clientConn:           clientConn,
+		upstreamConn:         upstreamConn,
+		upstreamToClientDone: upstreamToClientDone,
+		closeBoth:            closeBoth,
+	}
+	rt.trackWS(proxy)
+	defer rt.untrackWS(proxy)
+
+	var upstreamSrc io.Reader = upstreamConn
+	var clientSrc io.Reader = clientConn
+	if rt.sleepWake != nil {
+		upstreamSrc = &activityTrackingReader{r: upstreamConn, gatewayID: target.GatewayID, tracker: rt.sleepWake}
+		clientSrc = &activityTrackingReader{r: clientConn, gatewayID: target.GatewayID, tracker: rt.sleepWake}
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	go func() {
 		defer wg.Done()
-		_, copyErr := io.Copy(clientConn, upstreamConn)
+		defer close(upstreamToClientDone)
+		_, copyErr := io.Copy(clientConn, upstreamSrc)
 		if copyErr != nil && !errors.Is(copyErr, net.ErrClosed) && !errors.Is(copyErr, io.ErrClosedPipe) {
+			var netErr net.Error
+			if rt.draining.Load() && errors.As(copyErr, &netErr) && netErr.Timeout() {
+				return
+			}
 			logSocketError("upstream", copyErr)
 			closeBoth()
 			return
@@ -896,7 +1115,7 @@ func (rt *Router) proxyUpgrade(w http.ResponseWriter, r *http.Request, target Ga
 
 	go func() {
 		defer wg.Done()
-		_, copyErr := io.Copy(upstreamConn, clientConn)
+		_, copyErr := io.Copy(upstreamConn, clientSrc)
 		if copyErr != nil && !errors.Is(copyErr, net.ErrClosed) && !errors.Is(copyErr, io.ErrClosedPipe) {
 			logSocketError("client", copyErr)
 			closeBoth()

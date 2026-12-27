@@ -50,9 +50,9 @@ const keepOpenDeletionProofs = `AND NOT EXISTS (
  WHERE d.status IN ('suspension_pending','suspending','hibernating')
    AND u.lifecycle_status IN ('deletion_scheduled','erasing')
    AND u.lifecycle_erase_after = d.erase_after AND u.slug IS NOT DISTINCT FROM d.slug
-   AND d.requested_by <> '' AND candidate.status = 'succeeded'
+   AND d.requested_by <> ''
    AND (
-     (candidate.kind = 'suspend-user' AND candidate.id = d.suspension_operation_id
+     (candidate.kind IN ('suspend-user','erase-user') AND candidate.id IN (d.suspension_operation_id, d.erasure_operation_id)
        AND candidate.input_uid_raw = d.uid AND candidate.input->>'deletionId' = d.deletion_id)
      OR (candidate.kind = 'gateway-vm' AND candidate.input_uid = d.uid
        AND candidate.input->>'ownerUid' = d.uid AND candidate.input->>'action' = 'archive'

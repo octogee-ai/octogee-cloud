@@ -361,6 +361,9 @@ importers:
 
   gateway/extensions/platform/octogee-broker-tools:
     devDependencies:
+      '@octogee/shared':
+        specifier: workspace:*
+        version: link:../../../../shared
       '@types/node':
         specifier: ^26.6.12
         version: 26.6.12

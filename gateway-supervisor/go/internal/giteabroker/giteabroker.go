@@ -312,6 +312,27 @@ func (c *Client) ClearCachedHTTPToken(slug string) {
 	c.generations[slug]++
 }
 
+func (c *Client) FlushAllCachedTokens() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	for slug := range c.tokens {
+		c.generations[slug]++
+	}
+	clear(c.tokens)
+	c.mu.Unlock()
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
+
+func CloseIdleConnections() {
+	if defaultHTTPClient != nil {
+		defaultHTTPClient.CloseIdleConnections()
+	}
+}
+
 func (c *Client) BrokerConfigured() bool {
 	return c.lookupEnv("GITEA_ADMIN_BROKER_URL") != "" ||
 		c.lookupEnv("GATEWAY_EDGE_INTERNAL_URL") != "" ||

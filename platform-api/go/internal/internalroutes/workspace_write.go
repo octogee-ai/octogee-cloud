@@ -12,7 +12,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
-var textExtension = regexp.MustCompile("(?i)^\\.(md|mdx|txt|json|ts|tsx|js|jsx|html|css|yml|yaml|toml|env|sh|py|astro|xml|csv|sql|graphql|svelte|vue)$")
+var textExtension = regexp.MustCompile("(?i)^\\.(md|mdx|txt|json|ts|tsx|js|jsx|html|css|yml|yaml|toml|env|sh|py|astro|xml|csv|sql|graphql|gql|svelte|vue)$")
 
 func (t *workspaceTarget) putContent(ctx context.Context, name, encoded, msg string) (any, error) {
 	filename := fileContents(name, t.checkpoint)

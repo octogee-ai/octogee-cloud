@@ -79,14 +79,14 @@ func sourceStoreCurrent(root platformstate.GatewayRoot, user platformstate.Platf
 	}
 	for _, project := range projects {
 		if project.OwnerUID == a.UID && project.WorkspaceSlug == a.Slug && project.Agent != nil &&
-			row.AgentID == "octogee-"+a.Slug+"-proj-"+project.ProjectSlug+"-coach" && archivedProject(project) {
+			row.AgentID == "octogee-"+a.Slug+"-proj-"+project.ProjectSlug+"-coach" && ArchivedProject(project) {
 			return true
 		}
 	}
 	return false
 }
 
-func archivedProject(p platformstate.WorkspaceProject) bool {
+func ArchivedProject(p platformstate.WorkspaceProject) bool {
 	return p.Status != nil && *p.Status == "archived" || p.CommercialLifecycleStatus != nil && *p.CommercialLifecycleStatus == "archived"
 }
 
@@ -106,7 +106,7 @@ func (a SourceAuthority) assignmentAnchors(complete bool) ([]SourceAnchor, error
 			return nil, errors.New("project roster unavailable")
 		}
 		for _, p := range projects {
-			if complete && p.Agent != nil && !archivedProject(p) {
+			if complete && p.Agent != nil && !ArchivedProject(p) {
 				required[base+"-proj-"+p.ProjectSlug+"-coach"] = true
 			}
 		}

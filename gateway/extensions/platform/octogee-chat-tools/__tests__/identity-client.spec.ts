@@ -58,6 +58,7 @@ describe("identity-client", () => {
         name: "Scout",
         vibe: "Calm and direct",
         avatarBase64: "iVBORw0KGgo=",
+        senderIsOwner: true,
       }),
     ).resolves.toEqual({ updated: ["name", "persona", "avatar"] });
 
@@ -108,8 +109,115 @@ describe("identity-client", () => {
     });
 
     await expect(
-      client.setDefaultAgentIdentity({ workspaceSlug: "alice", agentId: "octogee-alice-coach", name: "Scout" }),
+      client.setDefaultAgentIdentity({
+        workspaceSlug: "alice",
+        agentId: "octogee-alice-coach",
+        name: "Scout",
+        senderIsOwner: true,
+      }),
     ).rejects.toMatchObject({ code: "control-error" });
+  });
+
+  it("fails closed when turn token is unavailable and both senderIsOwner and requestContext are absent", async () => {
+    const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { updated: ["name"] } });
+    const client = createIdentityClient({
+      brokerUrl: "http://octogee-api:3001",
+      fetchImpl: impl,
+      tokenProvider: async () => "gateway-sa-token",
+      turnTokenProvider: async () => null,
+    });
+
+    await expect(
+      client.setDefaultAgentIdentity({
+        workspaceSlug: "alice",
+        agentId: "octogee-alice-coach",
+        name: "Hijack",
+      }),
+    ).rejects.toMatchObject({ code: "auth-unavailable" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("propagates turnTokenProvider errors without falling back to tokenless identity mutations", async () => {
+    const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { updated: ["name"] } });
+    const client = createIdentityClient({
+      brokerUrl: "http://octogee-api:3001",
+      fetchImpl: impl,
+      tokenProvider: async () => "gateway-sa-token",
+      turnTokenProvider: async () => {
+        throw new Error("turn capability token denied (403)");
+      },
+    });
+
+    await expect(
+      client.setDefaultAgentIdentity({
+        workspaceSlug: "alice",
+        agentId: "octogee-alice-coach",
+        name: "Scout",
+        senderIsOwner: true,
+        requestContext: {
+          requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
+          nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+          accountId: "alice-coach",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "auth-unavailable" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("fails closed for project agents when turn token is unavailable and both senderIsOwner and requestContext are absent", async () => {
+    const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { updated: ["name"] } });
+    const client = createIdentityClient({
+      brokerUrl: "http://octogee-api:3001",
+      fetchImpl: impl,
+      tokenProvider: async () => "gateway-sa-token",
+      turnTokenProvider: async () => null,
+    });
+
+    await expect(
+      client.setDefaultAgentIdentity({
+        workspaceSlug: "alice",
+        agentId: "octogee-alice-proj-orbit-coach",
+        name: "Hijack",
+      }),
+    ).rejects.toMatchObject({ code: "auth-unavailable" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("fails closed for non-owner identity mutations and partial channel lookups when no turn token is minted", async () => {
+    const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { updated: ["name"] } });
+    const client = createIdentityClient({
+      brokerUrl: "http://octogee-api:3001",
+      fetchImpl: impl,
+      tokenProvider: async () => "gateway-sa-token",
+      turnTokenProvider: async () => null,
+    });
+
+    await expect(
+      client.setDefaultAgentIdentity({
+        workspaceSlug: "alice",
+        agentId: "octogee-alice-coach",
+        name: "Hijack",
+        senderIsOwner: false,
+        channelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        turnId: "turn-nonowner-1",
+        requestContext: {
+          requesterSenderId: "mmmmmmmmmmmmmmmmmmmmmmmmmm",
+          nativeChannelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+          accountId: "alice-coach",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "auth-unavailable" });
+
+    await expect(
+      client.setDefaultAgentIdentity({
+        workspaceSlug: "alice",
+        agentId: "octogee-alice-coach",
+        name: "Partial",
+        senderIsOwner: true,
+        channelId: "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+      }),
+    ).rejects.toMatchObject({ code: "auth-unavailable" });
+    expect(calls).toHaveLength(0);
   });
 });
 
@@ -179,6 +287,24 @@ describe("resolveIdentitySlug — multi-agent project agents", () => {
 it('routes a project agent identity update to its scoped endpoint', async () => {
   const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { updated: ['name', 'emoji'] } });
   const client = createIdentityClient({ brokerUrl: 'http://broker', fetchImpl: impl, tokenProvider: async () => 'sa' });
-  await client.setDefaultAgentIdentity({ workspaceSlug: 'alice', agentId: 'octogee-alice-proj-orbit-coach', name: 'Chip', emoji: '⛳' });
+  await client.setDefaultAgentIdentity({ workspaceSlug: 'alice', agentId: 'octogee-alice-proj-orbit-coach', name: 'Chip', emoji: '⛳', senderIsOwner: true });
   expect(calls[0].url).toBe('http://broker/internal/agent-projects/identity');
+});
+
+it("forwards X-Octogee-Turn-Token header on set-coach-identity and omits it from JSON body", async () => {
+  const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: { updated: ["name"] } });
+  const client = createIdentityClient({
+    brokerUrl: "http://octogee-api:3001",
+    fetchImpl: impl,
+    tokenProvider: async () => "gateway-sa-token",
+  });
+  await client.setDefaultAgentIdentity({
+    workspaceSlug: "alice",
+    agentId: "octogee-alice-coach",
+    name: "Scout",
+    turnToken: "v1.signed.sig",
+  });
+  expect(calls[0].headers["X-Octogee-Turn-Token"]).toBe("v1.signed.sig");
+  expect(calls[0].body).not.toHaveProperty("turnToken");
+  expect(calls[0].body).not.toHaveProperty("requestContext");
 });

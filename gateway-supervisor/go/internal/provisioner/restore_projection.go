@@ -54,7 +54,7 @@ func (l *LifecycleService) registerMountAgents(ctx context.Context, slug string,
 				return err
 			}
 		}
-		created, err := l.RPC.AgentsCreate(ctx, map[string]any{"name": id, "workspace": workspace})
+		created, err := l.createMountAgent(ctx, id, workspace)
 		if err != nil && !IsAgentAlreadyExistsRPCError(err) {
 			return err
 		}
@@ -80,6 +80,25 @@ func (l *LifecycleService) registerMountAgents(ctx context.Context, slug string,
 	}
 	l.ConfigCache.Invalidate()
 	return current()
+}
+
+func (l *LifecycleService) createMountAgent(ctx context.Context, id, workspace string) (string, error) {
+	dir, err := os.OpenRoot(workspace)
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+	authored, found, err := readWorkspaceIdentity(dir)
+	if err != nil {
+		return "", err
+	}
+	created, err := l.RPC.AgentsCreate(ctx, map[string]any{"name": id, "workspace": workspace})
+	if found {
+		if restoreErr := restoreAuthoredIdentity(dir, id, authored); restoreErr != nil {
+			return "", restoreErr
+		}
+	}
+	return created, err
 }
 
 func (l *LifecycleService) heldConfigFile(slug string) ([]byte, map[string]any, error) {

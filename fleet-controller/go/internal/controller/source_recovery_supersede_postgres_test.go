@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -183,6 +184,7 @@ type sourceRecoveryFixture struct {
 	patchLog  string
 	applied   int
 	setExec   func(any)
+	post      func(path, body string) (int, recoveryMap)
 	call      func(string) (int, recoveryMap)
 }
 
@@ -265,8 +267,8 @@ func newSourceRecoveryFixture(t *testing.T, schemaPrefix string) *sourceRecovery
 	check(db.ControllerState.PutSharedPoolScaler(ctx, *scaler, true, nil))
 
 	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", ReleaseAuthority: registry, Now: now}).Handler()
-	call := func(body string) (int, recoveryMap) {
-		req := httptest.NewRequest("POST", "/api/admin/gateways/"+gw+"/recover-source", strings.NewReader(body))
+	post := func(path, body string) (int, recoveryMap) {
+		req := httptest.NewRequest("POST", "/api/admin"+path, strings.NewReader(body))
 		req.Header.Set("X-Internal-Service-Key", "fixture")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -275,6 +277,7 @@ func newSourceRecoveryFixture(t *testing.T, schemaPrefix string) *sourceRecovery
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
 		return rec.Code, out
 	}
+	call := func(body string) (int, recoveryMap) { return post("/gateways/"+gw+"/recover-source", body) }
 
 	original := recoveryMap{
 		"gateway":      "us-central1-docker.pkg.dev/test/repo/octogee-gateway:old@sha256:" + strings.Repeat("1", 64),
@@ -286,7 +289,7 @@ func newSourceRecoveryFixture(t *testing.T, schemaPrefix string) *sourceRecovery
 	return &sourceRecoveryFixture{
 		ctx: ctx, db: db, gw: gw, agent: agent, sha: sha, registry: registry,
 		workload: workload, d: d, clock: &clock, now: now, patchLog: patchLog,
-		setExec: setExec, call: call,
+		setExec: setExec, post: post, call: call,
 	}
 }
 
@@ -883,5 +886,173 @@ func TestPostgresSourceRecoveryRejectsCrossBuildSupersedeAfterDoctorComplete(t *
 	code, out = call(`{"sourceSha":"` + newSHA + `","supersedeRecoveryId":"` + prior + `"}`)
 	if code != 409 {
 		t.Fatalf("expected 409 for cross-build supersede after doctor completion, got %d %v", code, out)
+	}
+}
+
+func TestPostgresSourceRecoveryUndeclaredDirectory(t *testing.T) {
+	f := newSourceRecoveryFixture(t, "go_fleet_src_undeclared")
+	code, out := f.call(`{"sourceSha":"` + f.sha + `"}`)
+	if code != 202 {
+		t.Fatalf("recover-source: %d %v", code, out)
+	}
+	id := textField(out, "operationId")
+	for _, pod := range []string{"different", "pod-1"} {
+		f.setExec(recoveryMap{"version": 1, "podUid": pod, "refusal": "unexpected-agent-directory"})
+		if pod == "different" {
+			// Claim the restart. Transport and writer errors must remain retryable.
+			_ = f.d.operationTick(f.ctx)
+		}
+		active, err := f.db.Journal.GetOperation(f.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.d.advanceOperation(f.ctx, *active)
+		if pod == "different" && !errors.Is(err, sourcerecovery.ErrConflict) || pod == "pod-1" && err != nil {
+			t.Fatalf("unexpected result for writer %s: %v", pod, err)
+		}
+		f.applyPatches(t)
+		root, err := f.db.Gateways.GetRoot(f.ctx, f.gw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op, err := f.db.Journal.GetOperation(f.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if root.RuntimeRestartFence != nil || f.applied != 0 || op.SourceRuntimeRecovery != nil {
+			t.Fatal("refusal touched the source")
+		}
+		if pod == "different" {
+			if op.Status != "running" {
+				t.Fatalf("wrong writer terminated recovery: %s", op.Status)
+			}
+		} else if op.Status != "failed" || op.CompletedAt == nil || op.Error == nil || !strings.Contains(*op.Error, "unregistered agent") {
+			t.Fatalf("discovery conflict should end the untouched operation: status=%s error=%q", op.Status, ptrString(op.Error))
+		}
+	}
+}
+
+func TestPostgresSourceRecoveryEndsWhenItsRosterIsOutdated(t *testing.T) {
+	const uid, slug = "recover-user", "recover"
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	addAgent := func(t *testing.T, f *sourceRecoveryFixture) {
+		epoch := 7
+		check(t, f.db.AgentStores.Put(f.ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-" + slug + "-proj-tide-coach", GatewayID: &f.gw, AssignmentEpoch: &epoch, StoreID: "22222222-2222-2222-2222-222222222222", Schema: "agent_tide", RecordedAt: 2}))
+	}
+	addProjectWithoutStore := func(t *testing.T, f *sourceRecoveryFixture) {
+		check(t, f.db.Workspaces.Put(f.ctx, recoveryMap{"slug": slug, "id": "ws", "ownerUid": uid, "ownerActive": true}))
+		check(t, f.db.Workspaces.PutProject(f.ctx, recoveryMap{"workspaceSlug": slug, "projectSlug": "reef", "ownerUid": uid, "agent": recoveryMap{"status": "provisioning"}}))
+	}
+	for _, tc := range []struct {
+		name    string
+		touched bool
+		change  func(*testing.T, *sourceRecoveryFixture)
+		ends    string
+	}{
+		{name: "an agent was added", change: addAgent, ends: "the owner's agents changed"},
+		{name: "an agent was added and another has no store yet", change: func(t *testing.T, f *sourceRecoveryFixture) {
+			addAgent(t, f)
+			addProjectWithoutStore(t, f)
+		}, ends: "the owner's agents changed"},
+		{name: "the gateway changed", change: func(t *testing.T, f *sourceRecoveryFixture) {
+			root, err := f.db.Gateways.GetRoot(f.ctx, f.gw)
+			check(t, err)
+			check(t, f.db.Gateways.PatchRoot(f.ctx, f.gw, recoveryMap{"desiredStatus": "running"}, &platformstate.GatewayRootFence{Revision: root.Revision}))
+		}, ends: "the gateway or its users changed"},
+		{name: "a new project agent has no store yet", change: addProjectWithoutStore},
+		{name: "the source Deployment is paused", change: func(t *testing.T, f *sourceRecoveryFixture) {
+			addAgent(t, f)
+			f.workload.set(func(w *crashableSharedWorkload) { w.paused = true })
+		}},
+		{name: "the agent stores cannot be read", change: func(t *testing.T, f *sourceRecoveryFixture) {
+			addAgent(t, f)
+			_, err := f.db.Pool().Exec(f.ctx, "ALTER TABLE "+f.db.Schema()+".agent_stores RENAME TO unreadable")
+			check(t, err)
+		}},
+		{name: "the restart was dispatched", touched: true, change: addAgent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSourceRecoveryFixture(t, "go_fleet_src_outdated")
+			runnable := func() []string {
+				t.Helper()
+				ops, err := f.db.Journal.ListOperationsByStatus(f.ctx, []string{"pending", "running"})
+				check(t, err)
+				selected, err := f.d.runnableOperations(f.ctx, ops)
+				check(t, err)
+				ids := []string{}
+				for _, op := range selected {
+					ids = append(ids, op.ID)
+				}
+				return ids
+			}
+			pending, err := f.db.Journal.ListOperationsByStatus(f.ctx, []string{"pending"})
+			check(t, err)
+			move := pending[0]
+			check(t, f.db.Journal.PatchOperation(f.ctx, move.ID, recoveryMap{"attempts": platformstate.Clear, "attemptHistory": platformstate.Clear, "nextAttemptAt": platformstate.Clear}, opFence(move)))
+
+			code, out := f.call(`{"sourceSha":"` + f.sha + `"}`)
+			if code != 202 {
+				t.Fatalf("recover-source: %d %v", code, out)
+			}
+			id := textField(out, "operationId")
+			if tc.touched {
+				check(t, f.d.operationTick(f.ctx))
+			}
+			tc.change(t, f)
+			_, before := f.read(t, id)
+
+			if tc.ends == "" {
+				for range 4 {
+					_ = f.d.operationTick(f.ctx)
+					*f.clock = f.clock.Add(10 * time.Minute)
+				}
+			} else {
+				op, _ := f.read(t, id)
+				at := f.clock.UnixMilli()
+				history := []any{}
+				for n := range 3 {
+					history = append(history, recoveryMap{"attempt": n + 1, "startedAt": at, "completedAt": at, "error": "restart-gateway failed (fixture)", "classification": "transient", "steps": []any{}})
+				}
+				check(t, f.db.Journal.PatchOperation(f.ctx, id, recoveryMap{"status": "running", "startedAt": at, "firstStartedAt": at, "lastProgressAt": at, "attempts": 3, "attemptHistory": history}, opFence(*op)))
+				*f.clock = f.clock.Add(31 * time.Minute)
+				check(t, f.d.observeStalls(f.ctx, adminapi.NewMetricsRegistry()))
+				if parked, _ := f.read(t, id); !isParked(*parked) || len(runnable()) != 0 {
+					t.Fatalf("fixture is not a parked recovery that holds the gateway: %v, runnable %v", parked.StallPark, runnable())
+				}
+				check(t, f.d.operationTick(f.ctx))
+				if parked, _ := f.read(t, id); parked.Status != "running" || !isParked(*parked) {
+					t.Fatalf("a parked recovery ran without an operator: %s", parked.Status)
+				}
+				if code, out := f.post("/operations/"+id+"/resume-parked", `{"reason":"the roster changed"}`); code != 202 {
+					t.Fatalf("resume-parked: %d %v", code, out)
+				}
+				if err := f.d.operationTick(f.ctx); err != nil {
+					t.Fatalf("an outdated recovery failed again instead of ending: %v", err)
+				}
+			}
+
+			op, root := f.read(t, id)
+			f.applyPatches(t)
+			if f.applied != 0 || !sourcerecovery.Same(root.RuntimeRestartFence, before.RuntimeRestartFence) || (root.RuntimeRestartFence != nil) != tc.touched {
+				t.Fatalf("the source changed: %d patches, fence %v", f.applied, root.RuntimeRestartFence)
+			}
+			if tc.ends == "" {
+				if op.Status != "running" || op.CompletedAt != nil || op.Error != nil || len(op.AttemptHistory) == 0 || slices.Contains(runnable(), move.ID) {
+					t.Fatalf("recovery must stay active and retry: status %s error %q runnable %v", op.Status, ptrString(op.Error), runnable())
+				}
+				return
+			}
+			if op.Status != "failed" || op.CompletedAt == nil || !strings.Contains(ptrString(op.Error), tc.ends) || !strings.Contains(ptrString(op.Error), "request a new one") {
+				t.Fatalf("outdated recovery ended as %s %q", op.Status, ptrString(op.Error))
+			}
+			if got := runnable(); !slices.Equal(got, []string{move.ID}) {
+				t.Fatalf("runnable operations are %v, want the waiting move %s", got, move.ID)
+			}
+		})
 	}
 }

@@ -19,6 +19,8 @@ type FleetStateRequestBody struct {
 	RequestID               string `json:"requestId"`
 	GatewayID               string `json:"gatewayId"`
 	PrivateProjectCoachSlug string `json:"privateProjectCoachSlug,omitempty"`
+	WakeCoachSlug           string `json:"wakeCoachSlug,omitempty"`
+	WakeCoachScope          string `json:"wakeCoachScope,omitempty"`
 }
 
 func DescribeFleetStateRejection(status int) string {
@@ -37,6 +39,7 @@ func DescribeFleetStateRejection(status int) string {
 type FleetStateClient struct {
 	PrivateKey     string
 	ResolveBaseURL func(gatewayID string) string
+	WakeCoach      func(gatewayID string) (slug, scope string)
 	Timeout        time.Duration
 	Transport      http.RoundTripper
 	NewRequestID   func() string
@@ -76,6 +79,9 @@ func (c *FleetStateClient) RequestFleetState(ctx context.Context, baseURL, gatew
 		RequestID:               reqID,
 		GatewayID:               gatewayID,
 		PrivateProjectCoachSlug: privateProjectSlug,
+	}
+	if c.WakeCoach != nil && privateProjectSlug == "" {
+		body.WakeCoachSlug, body.WakeCoachScope = c.WakeCoach(gatewayID)
 	}
 	rawBody, err := json.Marshal(body)
 	if err != nil {

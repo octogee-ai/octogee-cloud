@@ -20,6 +20,9 @@ const (
 	DefaultLeaseDurationSeconds = 15
 	DefaultRenewDeadlineSeconds = 10
 	DefaultRetryPeriodMs        = 2000
+	LeaderPodLabelKey           = "octogee.ai/leader"
+	LeaderPodLabelValue         = "true"
+	podLabelPatchTimeout        = 3 * time.Second
 	microTimeFormat             = "2006-01-02T15:04:05.000000Z"
 )
 
@@ -49,6 +52,7 @@ type Config struct {
 	Namespace            string
 	LeaseName            string
 	Identity             string
+	PodName              string
 	LeaseDurationSeconds int
 	RenewDeadlineSeconds int
 	RetryPeriod          time.Duration
@@ -67,6 +71,7 @@ type ElectorDeps struct {
 	Namespace            string
 	LeaseName            string
 	Identity             string
+	PodName              string
 	LeaseDurationSeconds int
 	RenewDeadlineSeconds int
 	RetryPeriod          time.Duration
@@ -98,7 +103,8 @@ func parsePositiveInt(raw string, fallback int) int {
 
 func ConfigFromEnv(env map[string]string, namespace string) Config {
 	enabled := env["LEADER_ELECTION_ENABLED"] != "false"
-	identity := strings.TrimSpace(env["POD_NAME"])
+	podName := strings.TrimSpace(env["POD_NAME"])
+	identity := podName
 	if identity == "" {
 		host, err := os.Hostname()
 		if err != nil || strings.TrimSpace(host) == "" {
@@ -116,6 +122,7 @@ func ConfigFromEnv(env map[string]string, namespace string) Config {
 		Namespace:            namespace,
 		LeaseName:            leaseName,
 		Identity:             identity,
+		PodName:              podName,
 		LeaseDurationSeconds: parsePositiveInt(env["LEADER_ELECTION_LEASE_DURATION_SECONDS"], DefaultLeaseDurationSeconds),
 		RenewDeadlineSeconds: parsePositiveInt(env["LEADER_ELECTION_RENEW_DEADLINE_SECONDS"], DefaultRenewDeadlineSeconds),
 		RetryPeriod:          time.Duration(retryMs) * time.Millisecond,
@@ -150,6 +157,58 @@ func leaseObjectPath(namespace, leaseName string) string {
 	return leaseCollectionPath(namespace) + "/" + url.PathEscape(leaseName)
 }
 
+func podObjectPath(namespace, podName string) string {
+	return "/api/v1/namespaces/" + url.PathEscape(namespace) + "/pods/" + url.PathEscape(podName)
+}
+
+// isValidPodName validates a Kubernetes Pod metadata.name against the RFC 1123
+// DNS subdomain rules (lowercase alphanumeric, '-', '.', max 253 chars, each
+// label 1..63 chars starting and ending with alphanumeric).
+func isValidPodName(name string) bool {
+	if len(name) == 0 || len(name) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			isLowerAlnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+			if !isLowerAlnum && c != '-' {
+				return false
+			}
+			if (i == 0 || i == len(label)-1) && c == '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+type podLabelPatch struct {
+	Metadata podLabelPatchMetadata `json:"metadata"`
+}
+
+type podLabelPatchMetadata struct {
+	Labels map[string]*string `json:"labels"`
+}
+
+func newLeaderPodLabelPatch(leader bool) podLabelPatch {
+	var value *string
+	if leader {
+		v := LeaderPodLabelValue
+		value = &v
+	}
+	return podLabelPatch{
+		Metadata: podLabelPatchMetadata{
+			Labels: map[string]*string{
+				LeaderPodLabelKey: value,
+			},
+		},
+	}
+}
+
 type Elector struct {
 	deps                 ElectorDeps
 	leaseDurationSeconds int
@@ -158,6 +217,9 @@ type Elector struct {
 	now                  func() time.Time
 	collectionPath       string
 	objectPath           string
+	podNamespace         string
+	podName              string
+	podObjectPath        string
 
 	// tickMu serializes claim, renew and step-down, including manual RunOnce
 	// calls. mu must stay available for Status and cancellation during I/O.
@@ -166,6 +228,7 @@ type Elector struct {
 	started             bool
 	stopped             bool
 	isLeader            bool
+	podLabelSet         bool
 	leadershipTerm      int
 	holderIdentity      string
 	transitions         int
@@ -177,12 +240,22 @@ type Elector struct {
 	lastRenewedAt       time.Time
 	observedFingerprint string
 	observedAt          time.Time
+	leadershipCtx       context.Context
 	leadershipCancel    context.CancelFunc
 	stopCh              chan struct{}
 	doneCh              chan struct{}
 }
 
 func NewElector(deps ElectorDeps) *Elector {
+	rawNamespace := strings.TrimSpace(deps.Namespace)
+	podName := strings.TrimSpace(deps.PodName)
+	if podName == "" {
+		podName = strings.TrimSpace(deps.Identity)
+	}
+	var podPath string
+	if deps.Client != nil && rawNamespace != "" && isValidPodName(podName) {
+		podPath = podObjectPath(rawNamespace, podName)
+	}
 	if deps.LeaseName == "" {
 		deps.LeaseName = DefaultLeaseName
 	}
@@ -212,6 +285,9 @@ func NewElector(deps ElectorDeps) *Elector {
 		now:                  deps.Now,
 		collectionPath:       leaseCollectionPath(deps.Namespace),
 		objectPath:           leaseObjectPath(deps.Namespace, deps.LeaseName),
+		podNamespace:         rawNamespace,
+		podName:              podName,
+		podObjectPath:        podPath,
 		stopCh:               make(chan struct{}),
 		stopDone:             make(chan struct{}),
 		doneCh:               make(chan struct{}),
@@ -267,7 +343,7 @@ func (e *Elector) finishStop(started bool) {
 		<-e.doneCh
 	}
 	e.tickMu.Lock()
-	e.stepDown("controller shutting down")
+	e.stepDown(context.Background(), "controller shutting down")
 	lease := e.lastWritten
 	e.tickMu.Unlock()
 
@@ -327,8 +403,16 @@ func (e *Elector) run(ctx context.Context) {
 	defer func() {
 		e.tickMu.Lock()
 		defer e.tickMu.Unlock()
-		e.stepDown("controller context closed")
+		e.stepDown(ctx, "controller context closed")
 	}()
+	e.tickMu.Lock()
+	e.mu.Lock()
+	shouldClearOnStartup := !e.stopped && !e.isLeader && ctx.Err() == nil
+	e.mu.Unlock()
+	if shouldClearOnStartup {
+		e.clearLeaderPodLabel(ctx)
+	}
+	e.tickMu.Unlock()
 	for {
 		e.mu.Lock()
 		stopped := e.stopped
@@ -358,7 +442,7 @@ func (e *Elector) checkDeadline() {
 	expired := e.isLeader && !e.stopped && !e.now().Before(e.lastRenewedAt.Add(time.Duration(e.renewDeadlineSeconds)*time.Second))
 	e.mu.Unlock()
 	if expired {
-		e.stepDown(fmt.Sprintf("lease renewal deadline (%ds) exceeded", e.renewDeadlineSeconds))
+		e.stepDown(context.Background(), fmt.Sprintf("lease renewal deadline (%ds) exceeded", e.renewDeadlineSeconds))
 	}
 }
 
@@ -390,7 +474,7 @@ func (e *Elector) RunOnce(ctx context.Context) {
 		}
 		e.deps.Log(fmt.Sprintf("[leader-election] tick error lease=%s: %s", e.deps.LeaseName, err.Error()))
 		if isLeader && !e.now().Before(lastRenewed.Add(time.Duration(e.renewDeadlineSeconds)*time.Second)) {
-			e.stepDown(fmt.Sprintf("lease renewal deadline (%ds) exceeded", e.renewDeadlineSeconds))
+			e.stepDown(ctx, fmt.Sprintf("lease renewal deadline (%ds) exceeded", e.renewDeadlineSeconds))
 		}
 	}
 }
@@ -465,7 +549,7 @@ func (e *Elector) tryRenew(ctx context.Context) error {
 	e.mu.Unlock()
 
 	if remaining <= 0 {
-		e.stepDown(fmt.Sprintf("lease renewal deadline (%ds) exceeded", e.renewDeadlineSeconds))
+		e.stepDown(ctx, fmt.Sprintf("lease renewal deadline (%ds) exceeded", e.renewDeadlineSeconds))
 		return nil
 	}
 
@@ -496,7 +580,7 @@ func (e *Elector) tryRenew(ctx context.Context) error {
 		if holder == "" {
 			holder = "none"
 		}
-		e.stepDown("lease holder changed to " + holder)
+		e.stepDown(ctx, "lease holder changed to "+holder)
 		return nil
 	}
 
@@ -516,7 +600,7 @@ func (e *Elector) tryRenew(ctx context.Context) error {
 		return nil
 	}
 	if !e.now().Before(deadlineAt) {
-		e.stepDown(fmt.Sprintf("lease renewal deadline (%ds) exceeded", e.renewDeadlineSeconds))
+		e.stepDown(ctx, fmt.Sprintf("lease renewal deadline (%ds) exceeded", e.renewDeadlineSeconds))
 		return nil
 	}
 	e.enterLeadership(ctx, &saved, now)
@@ -547,7 +631,7 @@ func (e *Elector) handleRenewError(ctx context.Context, term int, deadlineAt tim
 				if label == "" {
 					label = "none"
 				}
-				e.stepDown("lease taken over by " + label)
+				e.stepDown(ctx, "lease taken over by "+label)
 				return nil
 			}
 			e.mu.Lock()
@@ -556,7 +640,7 @@ func (e *Elector) handleRenewError(ctx context.Context, term int, deadlineAt tim
 		}
 	}
 	if !e.now().Before(deadlineAt) {
-		e.stepDown(fmt.Sprintf("lease renewal failed past deadline: %s", err.Error()))
+		e.stepDown(ctx, fmt.Sprintf("lease renewal failed past deadline: %s", err.Error()))
 		return nil
 	}
 	return err
@@ -603,6 +687,49 @@ func (e *Elector) isLeaseExpiredLocked(lease Lease, now time.Time) bool {
 	return false
 }
 
+func (e *Elector) setLeaderPodLabel(ctx, leaderCtx context.Context, term int) {
+	if e.deps.Client == nil || e.podObjectPath == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	patchCtx, cancel := context.WithTimeout(ctx, podLabelPatchTimeout)
+	defer cancel()
+	if leaderCtx != nil {
+		stopWatch := context.AfterFunc(leaderCtx, cancel)
+		defer stopWatch()
+	}
+	if err := e.deps.Client.PatchJSONMerge(patchCtx, e.podObjectPath, newLeaderPodLabelPatch(true), nil); err != nil {
+		if e.sameLeaderTerm(term) {
+			e.deps.Log(fmt.Sprintf("[leader-election] warning: failed to set leader pod label pod=%s/%s: %v", e.podNamespace, e.podName, err))
+		}
+		return
+	}
+	e.mu.Lock()
+	if !e.stopped && e.isLeader && e.leadershipTerm == term {
+		e.podLabelSet = true
+	}
+	e.mu.Unlock()
+}
+
+func (e *Elector) clearLeaderPodLabel(ctx context.Context) {
+	if e.deps.Client == nil || e.podObjectPath == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	patchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), podLabelPatchTimeout)
+	defer cancel()
+	if err := e.deps.Client.PatchJSONMerge(patchCtx, e.podObjectPath, newLeaderPodLabelPatch(false), nil); err != nil {
+		if kube.IsNotFoundError(err) {
+			return
+		}
+		e.deps.Log(fmt.Sprintf("[leader-election] warning: failed to clear leader pod label pod=%s/%s: %v", e.podNamespace, e.podName, err))
+	}
+}
+
 func (e *Elector) enterLeadership(ctx context.Context, lease *Lease, acquiredAt time.Time) {
 	e.mu.Lock()
 	if e.stopped || ctx.Err() != nil {
@@ -621,15 +748,28 @@ func (e *Elector) enterLeadership(ctx context.Context, lease *Lease, acquiredAt 
 	var leaderCtx context.Context
 	if becameLeader {
 		e.isLeader = true
+		e.podLabelSet = false
 		e.leadershipTerm++
 		var cancel context.CancelFunc
 		leaderCtx, cancel = context.WithCancel(context.Background())
 		e.leadershipCancel = cancel
+		e.leadershipCtx = leaderCtx
+	} else {
+		leaderCtx = e.leadershipCtx
 	}
+	term := e.leadershipTerm
+	needsPodLabel := e.podObjectPath != "" && !e.podLabelSet
 	transitions := e.transitions
 	e.mu.Unlock()
 
+	if needsPodLabel {
+		e.setLeaderPodLabel(ctx, leaderCtx, term)
+	}
+
 	if becameLeader {
+		if !e.sameLeaderTerm(term) {
+			return
+		}
 		e.deps.Log(fmt.Sprintf("[leader-election] acquired lease=%s identity=%s transitions=%d", e.deps.LeaseName, e.deps.Identity, transitions))
 		if e.deps.OnStartedLeading != nil {
 			done := make(chan struct{})
@@ -642,16 +782,18 @@ func (e *Elector) enterLeadership(ctx context.Context, lease *Lease, acquiredAt 
 	}
 }
 
-func (e *Elector) stepDown(reason string) {
+func (e *Elector) stepDown(ctx context.Context, reason string) {
 	e.mu.Lock()
 	if !e.isLeader {
 		e.mu.Unlock()
 		return
 	}
 	e.isLeader = false
+	e.podLabelSet = false
 	e.leadershipTerm++
 	cancel := e.leadershipCancel
 	e.leadershipCancel = nil
+	e.leadershipCtx = nil
 	e.mu.Unlock()
 
 	if cancel != nil {
@@ -663,6 +805,7 @@ func (e *Elector) stepDown(reason string) {
 		<-e.startupDone
 		e.startupDone = nil
 	}
+	e.clearLeaderPodLabel(ctx)
 	e.deps.Log(fmt.Sprintf("[leader-election] stepped down lease=%s identity=%s: %s", e.deps.LeaseName, e.deps.Identity, reason))
 	if e.deps.OnStoppedLeading != nil {
 		e.deps.OnStoppedLeading()

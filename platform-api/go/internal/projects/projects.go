@@ -268,9 +268,21 @@ func isolatedGatewayAssigned(ctx context.Context, store ProjectsStore, rec *plat
 		gw.BuilderSlug != nil && *gw.BuilderSlug == wsSlug
 }
 
+const repoSourceNeedsGateway = "dedicated_gateway_required"
+
+// refuseRepoSource answers 403 with the cause as a reason code, so a client
+// can tell the caller what to change. The error text is unchanged.
+func refuseRepoSource(w http.ResponseWriter, access string) {
+	reason := "repo_source_not_enabled"
+	if access == repoSourceNeedsGateway {
+		reason = repoSourceNeedsGateway
+	}
+	server.WriteJSON(w, http.StatusForbidden, map[string]any{"error": "GitHub-backed projects are not enabled for this account", "reason": reason})
+}
+
 func evaluateRepoSourceAccess(ctx context.Context, policy *publicroutes.FeaturePolicy, store ProjectsStore, rec *platformstate.PlatformUserRecord, user middleware.AuthUser, wsSlug, logCtx string) string {
 	if wsSlug == "" || !isolatedGatewayAssigned(ctx, store, rec, user.UID, wsSlug) {
-		return "disabled"
+		return repoSourceNeedsGateway
 	}
 	subj := publicroutes.FeatureSubject{UID: user.UID, IsAdmin: user.IsAdmin, WorkspaceSlug: wsSlug}
 	if publicroutes.FeatureFlagBypassedForAdmin(flagProjectRepoSource, subj) {
@@ -356,7 +368,7 @@ func NewProjectsHandler(deps ProjectsDeps) http.Handler {
 			return
 		}
 		if proj.OwnerUID != user.UID {
-			server.WriteError(w, http.StatusForbidden, "Only the project owner can change the connected repo")
+			server.WriteJSON(w, http.StatusForbidden, map[string]any{"error": "Only the project owner can change the connected repo", "reason": "project_owner_required"})
 			return
 		}
 		body, err := server.ReadJSONMap(r)
@@ -392,7 +404,7 @@ func NewProjectsHandler(deps ProjectsDeps) http.Handler {
 				return
 			}
 			if access != "enabled" {
-				server.WriteError(w, http.StatusForbidden, "GitHub-backed projects are not enabled for this account")
+				refuseRepoSource(w, access)
 				return
 			}
 			st, msg, reason, perr := proveGithubRepoReachable(r.Context(), deps.Store, gh, user.UID, *nextSource)
@@ -952,7 +964,7 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 				return
 			}
 			if access != "enabled" {
-				server.WriteError(w, http.StatusForbidden, "GitHub-backed projects are not enabled for this account")
+				refuseRepoSource(w, access)
 				return
 			}
 			rawBytes, _ := json.Marshal(rsRaw)
@@ -1058,7 +1070,9 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 			projDoc["repoSource"] = map[string]any{"provider": ghRepo.Provider, "owner": ghRepo.Owner, "repo": ghRepo.Repo}
 			projDoc["checkoutEnabled"] = false
 		}
-		if err := deps.Store.PutWorkspaceProject(r.Context(), projDoc); err != nil {
+		if err := deps.Store.PutWorkspaceProject(r.Context(), projDoc); ownerRefused(w, err, "Try creating this project again in a few minutes.") {
+			return
+		} else if err != nil {
 			server.WriteError(w, http.StatusInternalServerError, "Failed to reserve project")
 			return
 		}
@@ -1150,7 +1164,9 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 			deps.welcome(r.Context(), wsSlug, slug, name, repoID)
 		}
 		if deps.ProvisionAgent != nil {
-			if err := deps.ProvisionAgent(r.Context(), user.UID, wsSlug, slug); err != nil {
+			if err := deps.ProvisionAgent(r.Context(), user.UID, wsSlug, slug); agentPending(w, err, "Your project was created, but its agent was not.") {
+				return
+			} else if err != nil {
 				server.WriteError(w, 502, "project_agent_failed")
 				return
 			}

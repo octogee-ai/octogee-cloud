@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -240,7 +241,11 @@ func TestPollerEvictionStreaksAndActiveMigrationGuard(t *testing.T) {
 	}
 }
 
-func TestPollerReadsAssignmentsOncePerTickAfterEveryObservation(t *testing.T) {
+func TestPollerReadsAssignmentsOnceForPromptReplies(t *testing.T) {
+	synctest.Test(t, checkPromptReplies)
+}
+
+func checkPromptReplies(t *testing.T) {
 	var mu sync.Mutex
 	fetched := 0
 	var reads [][]string
@@ -283,4 +288,106 @@ func TestPollerReadsAssignmentsOncePerTickAfterEveryObservation(t *testing.T) {
 	if err := p.PollOnce(t.Context()); err != nil || len(reads) != 1 {
 		t.Fatalf("read assignments with no reachable gateway: %v %v", err, reads)
 	}
+}
+
+func TestPollerRecordsHealthyRepliesBeforeSilentPeerTimesOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		delays := map[string]time.Duration{"first": 0, "second": 0, "late": time.Second, "silent": 5 * time.Second}
+		var reads [][]string
+		var mu sync.Mutex
+		writes := map[string]int{}
+		p := NewPoller(PollerDeps{
+			ListGatewayIDs: func(context.Context) ([]string, error) { return []string{"first", "second", "late", "silent"}, nil },
+			FetchFleetState: func(_ context.Context, id string) (*GatewayFleetState, error) {
+				time.Sleep(delays[id]) // Virtual time.
+				if id == "silent" {
+					return nil, context.DeadlineExceeded
+				}
+				return &GatewayFleetState{Status: "ready", Users: []string{"other", id}}, nil
+			},
+			ReadAssignedSlugs: func(_ context.Context, ids []string) (map[string][]string, error) {
+				reads = append(reads, slices.Sorted(slices.Values(ids)))
+				assigned := map[string][]string{}
+				for _, id := range ids {
+					if time.Since(start) < delays[id] {
+						t.Errorf("read assignment for %s before its response", id)
+					}
+					assigned[id] = []string{id}
+				}
+				return assigned, nil
+			},
+			WriteHeartbeat: func(_ context.Context, id string, rec GatewayHeartbeatRecord) error {
+				if delay := time.Since(start) - delays[id]; delay > 250*time.Millisecond {
+					t.Errorf("%s waited %v after reply", id, delay)
+				}
+				if !slices.Equal(rec.MountedCustomers, []string{id}) {
+					t.Errorf("%s mounted %v", id, rec.MountedCustomers)
+				}
+				mu.Lock()
+				writes[id]++
+				mu.Unlock()
+				return nil
+			},
+		})
+		if err := p.PollOnce(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if len(writes) != 3 || writes["first"] != 1 || writes["second"] != 1 || writes["late"] != 1 {
+			t.Errorf("heartbeat writes %v", writes)
+		}
+		if len(reads) != 2 || !slices.Equal(reads[0], []string{"first", "second"}) || !slices.Equal(reads[1], []string{"late"}) {
+			t.Errorf("assignment reads %v", reads)
+		}
+	})
+}
+
+func TestPollerAssignmentFailureInterruptsOnlyThatBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var evictions []string
+		var tick int
+		p := NewPoller(PollerDeps{
+			ListGatewayIDs: func(context.Context) ([]string, error) { return []string{"first", "late"}, nil },
+			FetchFleetState: func(_ context.Context, id string) (*GatewayFleetState, error) {
+				if id == "late" {
+					time.Sleep(time.Second) // Virtual time.
+					if tick >= 2 {
+						return &GatewayFleetState{Status: "ready"}, nil
+					}
+				}
+				return &GatewayFleetState{Status: "ready", Users: []string{"departed"}}, nil
+			},
+			ReadAssignedSlugs: func(_ context.Context, ids []string) (map[string][]string, error) {
+				if tick == 1 && slices.Contains(ids, "first") {
+					return nil, errors.New("assignment lookup failed")
+				}
+				return nil, nil
+			},
+			WriteHeartbeat: func(_ context.Context, id string, _ GatewayHeartbeatRecord) error {
+				if tick == 1 && id == "first" {
+					t.Error("wrote a heartbeat without assignments")
+				}
+				return nil
+			},
+			EvictSlug: func(_ context.Context, id, slug string) error {
+				mu.Lock()
+				evictions = append(evictions, id)
+				mu.Unlock()
+				return nil
+			},
+		})
+		// Both see a departure. Only the late reply can confirm it on poll two.
+		// The first gateway needs two new observations after its failed lookup.
+		for i, want := range [][]string{nil, {"late"}, {"late"}, {"late", "first"}} {
+			tick = i
+			if err := p.PollOnce(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			p.WaitBackgroundEvictions()
+			if !slices.Equal(evictions, want) {
+				t.Fatalf("poll %d evicted %v, want %v", tick+1, evictions, want)
+			}
+		}
+	})
 }

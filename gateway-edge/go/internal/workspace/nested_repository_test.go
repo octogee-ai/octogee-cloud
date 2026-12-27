@@ -80,7 +80,7 @@ func pushableCheckout(t *testing.T, slug string) (guardFixture, string) {
 	}
 	backend := cgi.Handler{Path: path, Args: []string{"http-backend"}, Env: []string{"GIT_PROJECT_ROOT=" + store, "GIT_HTTP_EXPORT_ALL=1"}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer local-fixture" || !strings.HasPrefix(r.URL.Path, "/"+slug+"/workspace.git/") {
+		if r.Header.Get("Authorization") != "Bearer local-fixture" || !strings.HasPrefix(r.URL.Path, "/"+slug+"/") {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}

@@ -159,7 +159,7 @@ func (r *rebuildRun) rebindAutomaticPod(ctx context.Context, source bool, id, ob
 		}
 		omissions, ok := adminapi.RebuildOmissions(report["skippedSettings"])
 		if !ok || report["configRevision"] != saved["expectedSystemConfigCommit"] {
-			return errRebuildAck
+			return rebuildAck("target preflight")
 		}
 		existingPreflight := nestedMap(saved, "targetPreflight")
 		expectedOmissions, valid := adminapi.RebuildOmissions(existingPreflight["skippedSettings"])
@@ -451,7 +451,7 @@ func (r *rebuildRun) automaticPreflight(ctx context.Context) error {
 	}
 	omissions, ok := adminapi.RebuildOmissions(report["skippedSettings"])
 	if !ok || report["configRevision"] != saved["expectedSystemConfigCommit"] {
-		return errRebuildAck
+		return rebuildAck("target preflight")
 	}
 	if err = r.automaticTarget(ctx); err != nil {
 		return err
@@ -470,13 +470,30 @@ func (r *rebuildRun) automaticPreflight(ctx context.Context) error {
 	})
 }
 func (r *rebuildRun) automaticExclusion(ctx context.Context) error {
-	var excluded []string
+	replay, err := r.bindLegacyDepartures(ctx)
+	if err != nil {
+		return err
+	}
+	var excluded, checked []string
 	if r.phase == "excluding" {
-		var err error
-		excluded, err = r.excludeShared(ctx)
-		if err != nil {
+		excluded, err = r.excludeShared(ctx, replay)
+	} else {
+		// Check all agents before making exclusion irreversible, then compare
+		// against the exact roster under the journal transaction below.
+		err = r.tx(ctx, func(tx *platformstate.Store) error {
+			agents, err := r.sharedAgents(ctx, tx)
+			if err != nil {
+				return err
+			}
+			checked, err = r.withDeparted(agents)
 			return err
+		})
+		if err == nil {
+			err = r.checkProjectOwners(ctx, checked, false)
 		}
+	}
+	if err != nil {
+		return err
 	}
 	return r.tx(ctx, func(tx *platformstate.Store) error {
 		roster, err := r.sharedAgents(ctx, tx)
@@ -490,6 +507,8 @@ func (r *rebuildRun) automaticExclusion(ctx context.Context) error {
 				return errRebuildOwner
 			}
 			phase, key = "excluded", "sharedSourceExclusionConfirmed"
+		} else if err := r.admitExclusion(ctx, tx, roster, checked); err != nil {
+			return err
 		}
 		saved[key] = map[string]any{"podUid": r.sourcePodUID, "excludedAgentIds": roster}
 		return r.patch(ctx, tx, phase, map[string]any{"sourceRuntimeRecovery": saved})

@@ -82,6 +82,10 @@ func TestPublicWorkspace(t *testing.T) {
 				t.Error("lost checkpoint branch")
 			}
 			return projectResponse(200, `{"content":{"sha":"def"}}`), nil
+		case "GET /contents/dataconnect/schema/schema.gql":
+			return projectResponse(404, ""), nil
+		case "POST /contents/dataconnect/schema/schema.gql":
+			return projectResponse(201, `{"content":{"sha":"def"}}`), nil
 		case "GET /issues", "GET /labels":
 			return projectResponse(200, "[]"), nil
 		case "GET /issues/1":
@@ -117,6 +121,8 @@ func TestPublicWorkspace(t *testing.T) {
 		{"u2", "POST", "/files/commits?slug=alice", `{"entries":[{"path":"private.md"}]}`, 403, ""},
 		{"u2", "POST", "/save?slug=alice", save, 200, "def"},
 		{"u2", "POST", "/save?slug=alice", `{"path":"src/test.md","content":"test"}`, 403, "PATH_NOT_WRITABLE"},
+		{"u1", "POST", "/save?slug=alice", `{"path":"dataconnect/schema/schema.gql","content":"type Note @table { text: String! }"}`, 200, "def"},
+		{"u1", "POST", "/save?slug=alice", `{"path":"logo.png","content":"x"}`, 400, "NOT_TEXT"},
 		{"u1", "POST", "/upload?slug=alice", `{"files":[{"path":".git/config","content":"test"}]}`, 200, "blocked"},
 		{"u2", "GET", "/file?slug=team&project=app&path=README.md", "", 200, "Hello"},
 		{"u3", "GET", "/file?slug=team&project=app&path=README.md", "", 403, ""},

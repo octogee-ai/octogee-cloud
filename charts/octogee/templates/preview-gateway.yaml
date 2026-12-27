@@ -75,6 +75,7 @@ spec:
     logging:
       enabled: true
       sampleRate: 1000000
+    timeoutSec: 120
   targetRef:
     group: ""
     kind: Service
@@ -97,4 +98,20 @@ spec:
     group: ""
     kind: Service
     name: {{ $backend }}
+{{- if $preview.sslPolicy }}
+---
+apiVersion: networking.gke.io/v1
+kind: GCPGatewayPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  default:
+    sslPolicy: {{ $preview.sslPolicy | quote }}
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: {{ $name }}
+{{- end }}
 {{- end }}

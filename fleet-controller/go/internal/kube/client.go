@@ -477,11 +477,26 @@ func (c *Client) PatchJSONMerge(ctx context.Context, path string, patch any, out
 }
 
 func (c *Client) Delete(ctx context.Context, path string, query map[string]string) (bool, error) {
+	return c.DeleteWithOptions(ctx, path, query, nil)
+}
+
+func (c *Client) DeleteWithOptions(ctx context.Context, path string, query map[string]string, body any) (bool, error) {
+	headers := map[string]string{"Accept": "application/json"}
+	var raw []byte
+	if body != nil {
+		var err error
+		raw, err = json.Marshal(body)
+		if err != nil {
+			return false, err
+		}
+		headers["Content-Type"] = "application/json"
+	}
 	err := c.doJSON(ctx, HTTPRequest{
 		Method:  http.MethodDelete,
 		Path:    path,
 		Query:   query,
-		Headers: map[string]string{"Accept": "application/json"},
+		Headers: headers,
+		Body:    raw,
 	}, nil)
 	if err != nil {
 		if IsNotFoundError(err) {
@@ -674,6 +689,52 @@ func (f *FleetInformerCache) SyncOnce(ctx context.Context) error {
 	f.synced = true
 	f.mu.Unlock()
 	return nil
+}
+
+func (c *Client) ReadHelmReleaseInNamespace(ctx context.Context, namespace, releaseName string) (*DecodedHelmRelease, bool, error) {
+	if c == nil || strings.TrimSpace(namespace) == "" || strings.TrimSpace(releaseName) == "" {
+		return nil, false, errors.New("helm release lookup scope unavailable")
+	}
+	path, err := ResourcePath("v1", "Secret", namespace, "")
+	if err != nil {
+		return nil, false, err
+	}
+	var newest *helmReleaseEntry
+	query := map[string]string{
+		"labelSelector": "owner=helm,status!=superseded,name=" + releaseName,
+		"limit":         strconv.Itoa(helmReleaseListPageSize),
+	}
+	for {
+		var page K8sList[K8sObject]
+		if err := c.List(ctx, path, query, &page); err != nil {
+			return nil, false, err
+		}
+		for _, obj := range page.Items {
+			if obj.Metadata.Labels["name"] != releaseName {
+				continue
+			}
+			version, err := strconv.Atoi(obj.Metadata.Labels["version"])
+			if err != nil {
+				return nil, false, &UnreadableHelmReleaseError{Release: releaseName, Revision: strconv.Quote(obj.Metadata.Labels["version"])}
+			}
+			if newest == nil || version > newest.version {
+				raw, _ := obj.Data["release"].(string)
+				newest = &helmReleaseEntry{version: version, encoded: raw}
+			}
+		}
+		if page.Metadata.Continue == "" {
+			break
+		}
+		query["continue"] = page.Metadata.Continue
+	}
+	if newest == nil {
+		return nil, false, nil
+	}
+	decoded, err := DecodeHelmReleaseSecret(newest.encoded)
+	if err != nil {
+		return nil, false, &UnreadableHelmReleaseError{Release: releaseName, Revision: strconv.Itoa(newest.version)}
+	}
+	return decoded, true, nil
 }
 
 func (f *FleetInformerCache) listGatewayReleases(ctx context.Context) (map[string]helmReleaseState, error) {

@@ -31,16 +31,16 @@ func (r processRestart) pod(ctx context.Context) (kube.ObjectMeta, error) {
 	if r.d.k8s == nil {
 		return empty, errProcessRestart
 	}
-	l, e := r.d.k8s.ListResources(ctx, "v1", "Pod", r.d.namespace, "app=octogee-gateway,gateway-id="+r.id)
+	items, ns, e := r.d.gatewayPodsAcrossNamespaces(ctx, r.id)
 	if e != nil {
 		return empty, e
 	}
-	if len(l.Items) != 1 {
+	if len(items) != 1 {
 		return empty, errProcessRestart
 	}
-	p := l.Items[0]
+	p := items[0]
 	m := p.Metadata
-	if m.Name == "" || m.UID == "" || m.Namespace != r.d.namespace || m.Labels["gateway-id"] != r.id || m.DeletionTimestamp != "" || p.Status["phase"] != "Running" {
+	if m.Name == "" || m.UID == "" || m.Namespace != ns || m.Labels["gateway-id"] != r.id || m.DeletionTimestamp != "" || p.Status["phase"] != "Running" {
 		return empty, errProcessRestart
 	}
 	return m, nil
@@ -103,7 +103,12 @@ func (r processRestart) authority(ctx context.Context, tx *platformstate.Store) 
 	return f, nil
 }
 
-func (r processRestart) send(ctx context.Context, pod string, f recoveryMap) error {
+func (r processRestart) sendArgs(pod kube.ObjectMeta, before string, sendBy int64) []string {
+	ns := valueOr(pod.Namespace, r.d.gatewayNS())
+	return []string{"-n", ns, "exec", pod.Name, "-c", "gateway", "-i", "--", "node", "--input-type=commonjs", "-", r.op.ID, "restart", before, strconv.FormatInt(sendBy, 10)}
+}
+
+func (r processRestart) send(ctx context.Context, pod kube.ObjectMeta, f recoveryMap) error {
 	target := nestedMap(f, "target")
 	sendBy := number(target["dispatchedAt"]) + time.Minute.Milliseconds()
 	before := textField(target, "beforeBootId")
@@ -112,7 +117,7 @@ func (r processRestart) send(ctx context.Context, pod string, f recoveryMap) err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 50*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "kubectl", "-n", r.d.namespace, "exec", pod, "-c", "gateway", "-i", "--", "node", "--input-type=commonjs", "-", r.op.ID, "restart", before, strconv.FormatInt(sendBy, 10))
+	cmd := exec.CommandContext(ctx, "kubectl", r.sendArgs(pod, before, sendBy)...)
 	cmd.Stdin = strings.NewReader(managementDriver)
 	b, e := cmd.Output()
 	var receipt recoveryMap
@@ -157,8 +162,7 @@ func (d *deploymentReconciler) restartProcess(ctx context.Context, op platformst
 	if f != nil && (target["podName"] != pod.Name || target["podUid"] != pod.UID || !bootIdentity.MatchString(textField(target, "beforeBootId")) || number(target["dispatchedAt"]) < *op.StartedAt) {
 		return errProcessRestart
 	}
-	probe := sourceRepair{d: d, op: op}
-	probe.pod.Name, probe.pod.UID = pod.Name, pod.UID
+	probe := sourceRepair{d: d, op: op, gw: r.id, ns: pod.Namespace, pod: pod}
 	health, e := probe.probe(ctx, true)
 	if e != nil {
 		return e
@@ -167,7 +171,7 @@ func (d *deploymentReconciler) restartProcess(ctx context.Context, op platformst
 	if e != nil {
 		return e
 	}
-	if current.Name != pod.Name || current.UID != pod.UID {
+	if current.Name != pod.Name || current.UID != pod.UID || current.Namespace != pod.Namespace {
 		return errProcessRestart
 	}
 	boot := health["bootId"]
@@ -202,7 +206,7 @@ func (d *deploymentReconciler) restartProcess(ctx context.Context, op platformst
 	if e != nil {
 		return e
 	}
-	if current.Name != pod.Name || current.UID != pod.UID {
+	if current.Name != pod.Name || current.UID != pod.UID || current.Namespace != pod.Namespace {
 		return errProcessRestart
 	}
 	e = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "restart.dispatch", ReadOnly: true}, func(tx *platformstate.Store) error {
@@ -218,5 +222,5 @@ func (d *deploymentReconciler) restartProcess(ctx context.Context, op platformst
 	if e != nil {
 		return e
 	}
-	return r.send(ctx, pod.Name, next)
+	return r.send(ctx, pod, next)
 }

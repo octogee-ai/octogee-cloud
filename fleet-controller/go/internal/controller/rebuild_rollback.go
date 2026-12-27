@@ -227,7 +227,7 @@ func (r *rollbackRun) boot(ctx context.Context) (*compute.VmDescription, error) 
 		return nil, nil
 	}
 	if !r.verified(original) {
-		return nil, errRebuildAck
+		return nil, rebuildAck("original guest changed after restart")
 	}
 	return original, nil
 }
@@ -302,10 +302,10 @@ func (d *deploymentReconciler) rollbackRebuild(ctx context.Context, op platforms
 	}
 	if action == "scheduler" {
 		if ack["operationId"] != endpoint.MigrationID || ack["phase"] != "resume" || ack["drained"] != true {
-			return errRebuildAck
+			return rebuildAck("original scheduler resume")
 		}
 	} else if ack["slug"] != endpoint.Slug || ack["migrationId"] != endpoint.MigrationID || action == "verify" && ack["ready"] != true || action == "resume" && ack["resumed"] != true {
-		return errRebuildAck
+		return rebuildAck("original guest " + action)
 	}
 	if err = r.stopped(ctx); err != nil {
 		return err

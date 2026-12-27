@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -111,5 +112,99 @@ func TestMeteringErrorLoggerCarriesUnrecordedUsage(t *testing.T) {
 		if entry[key] != want {
 			t.Errorf("%s = %v", key, entry[key])
 		}
+	}
+}
+
+func TestLoggerRedactsSensitiveKeysRecursively(t *testing.T) {
+	var buf bytes.Buffer
+	l, err := NewLogger("llm-broker", func(string) string { return "" }, &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sentinel := func(tag string) string { return tag + "-" + strings.Repeat("x", 10) }
+	l.Info("audit", map[string]any{
+		"Authorization":         "Bearer " + sentinel("auth"),
+		"api_key":               sentinel("k1"),
+		"apikey":                sentinel("k2"),
+		"secret":                sentinel("sec"),
+		"token":                 sentinel("tok"),
+		"password":              sentinel("pw"),
+		"inputTokens":           float64(123),
+		"outputTokens":          float64(45),
+		"totalTokens":           float64(168),
+		"brokerTokenHash":       "sha256-safe-hash",
+		"brokerTokenSecretName": "agent-model-token",
+		"nested": map[string]any{
+			"client_secret": sentinel("nsec"),
+			"access_token":  sentinel("ntok"),
+			"headers": http.Header{
+				"Authorization": []string{"Bearer " + sentinel("nhdr")},
+				"Content-Type":  []string{"application/json"},
+			},
+			"items": []any{
+				map[string]string{
+					"apiKey": sentinel("smap"),
+					"safe":   "visible-value",
+				},
+			},
+		},
+	})
+	raw := buf.String()
+	for _, tag := range []string{"auth", "k1", "k2", "sec", "tok", "pw", "nsec", "ntok", "nhdr", "smap"} {
+		secret := sentinel(tag)
+		if strings.Contains(raw, secret) {
+			t.Fatalf("logger leaked secret %q in output: %s", secret, raw)
+		}
+	}
+	var entry map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry["inputTokens"] != float64(123) || entry["outputTokens"] != float64(45) || entry["totalTokens"] != float64(168) {
+		t.Fatalf("non-secret token counts should not be redacted: %+v", entry)
+	}
+	if entry["brokerTokenHash"] != "sha256-safe-hash" || entry["brokerTokenSecretName"] != "agent-model-token" {
+		t.Fatalf("safe identifier fields should not be redacted: %+v", entry)
+	}
+}
+
+func TestRunSharesSingleDatabasePoolAcrossStateUsageAndSecrets(t *testing.T) {
+	env := map[string]string{
+		"PLATFORM_DB_HOST":     "127.0.0.1",
+		"PLATFORM_DB_PORT":     "5432",
+		"PLATFORM_DB_NAME":     "octogee",
+		"PLATFORM_DB_USER":     "broker",
+		"PLATFORM_DB_PASSWORD": "pw",
+		"PLATFORM_DB_SSLMODE":  "disable",
+		"SECRET_STORE_BACKEND": "postgres",
+		"ENCRYPTION_ROOT_KEY":  base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32)),
+	}
+	ctx := t.Context()
+	pool, stateStore, usageLedger, secretReader, err := openBrokerStores(ctx, func(k string) string { return env[k] }, &http.Client{})
+	if err != nil {
+		t.Fatalf("openBrokerStores: %v", err)
+	}
+	cfg := pool.Config()
+	if cfg.MaxConns != 10 {
+		pool.Close()
+		t.Fatalf("expected consolidated pool MaxConns=10, got %d", cfg.MaxConns)
+	}
+	if cfg.ConnConfig.RuntimeParams["application_name"] != "llm-broker" {
+		pool.Close()
+		t.Fatalf("expected application_name=llm-broker, got %q", cfg.ConnConfig.RuntimeParams["application_name"])
+	}
+
+	// Closing the single shared pool must close database access for all three stores
+	// (stateStore, usageLedger, and secretReader) without leaving any secondary pool open.
+	pool.Close()
+
+	if _, err := stateStore.LookupTokenRaw(ctx, strings.Repeat("a", 64)); err == nil || !strings.Contains(err.Error(), "closed pool") {
+		t.Fatalf("expected stateStore to use the closed shared pool, got err=%v", err)
+	}
+	if _, err := usageLedger.ReadBalance(ctx, "u1"); err == nil || !strings.Contains(err.Error(), "closed pool") {
+		t.Fatalf("expected usageLedger to use the closed shared pool, got err=%v", err)
+	}
+	if _, err := secretReader.ReadSecret(ctx, "byok-alice-openai", "latest"); err == nil || !strings.Contains(err.Error(), "closed pool") {
+		t.Fatalf("expected secretReader to use the closed shared pool, got err=%v", err)
 	}
 }

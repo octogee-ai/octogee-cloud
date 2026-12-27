@@ -74,19 +74,25 @@ func (w *activityWriter) requiresAnswer() bool {
 func (w *activityWriter) verifyMain() error {
 	post, err := w.getPost(w.main)
 	if err != nil {
+		w.senderMM = ""
 		return err
 	}
 	if post["root_id"] != "" || !required(post, "user_id") || post["user_id"] == w.coach {
+		w.senderMM = ""
 		return integrity
 	}
-	if input := field(w.ref, "inputPostId"); w.requiresAnswer() && input != w.main {
+	w.senderMM = field(post, "user_id")
+	if input := field(w.ref, "inputPostId"); input != "" && input != w.main {
 		post, err = w.getPost(input)
 		if err != nil {
+			w.senderMM = ""
 			return err
 		}
 		if post["root_id"] != w.main || !required(post, "user_id") || post["user_id"] == w.coach {
+			w.senderMM = ""
 			return integrity
 		}
+		w.senderMM = field(post, "user_id")
 	}
 	return nil
 }

@@ -12,6 +12,7 @@ import (
 )
 
 func TestPostgresNativeReturnHealsWipedCheckpointAckLivelock(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		wipePhase string
@@ -132,6 +133,7 @@ func TestPostgresNativeReturnHealsWipedCheckpointAckLivelock(t *testing.T) {
 }
 
 func TestPostgresNativeReturnWipedAckFailClosedCases(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		mutate func(t *testing.T, c *committedGuestMove, cutover int64)

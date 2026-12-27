@@ -238,7 +238,7 @@ type fakeDocker struct {
 }
 
 func newFakeDocker() *fakeDocker {
-	img := "sha256:agent"
+	img := "sha256:" + repeatChar("c", 64)
 	return &fakeDocker{
 		volumes:    make(map[string]map[string]any),
 		containers: make(map[string]*fakeContainerEntry),
@@ -349,7 +349,12 @@ func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body a
 	}
 	if method == http.MethodGet && reqPath == "/containers/octo-gateway-agent/json" {
 		if f.agentImage != nil {
-			return &DockerResponse{Status: 200, Body: map[string]any{"Id": "agent", "Image": *f.agentImage}}, nil
+			return &DockerResponse{Status: 200, Body: map[string]any{
+				"Id":     "agent",
+				"Image":  *f.agentImage,
+				"State":  map[string]any{"Running": true, "Paused": false},
+				"Config": map[string]any{"Image": "registry.example/actual@sha256:" + repeatChar("a", 64)},
+			}}, nil
 		}
 		return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, nil
 	}

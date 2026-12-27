@@ -159,7 +159,7 @@ func TestPostgresGatewayReleaseLocksRootUntilCommit(t *testing.T) {
 		return p.db.Pool().QueryRow(ctx, query, id).Scan(&one)
 	}
 	p.check(p.db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.gateway-release-lock"}, func(tx *platformstate.Store) error {
-		if err := checkGatewayReleaseAppend(ctx, tx, id); err != nil {
+		if err := checkGatewayReleaseAppend(ctx, tx, id, 0); err != nil {
 			return err
 		}
 		if err := probe(); platformstate.SQLState(err) != "55P03" {
@@ -208,5 +208,60 @@ func TestPostgresGatewayReleaseRechecksRestartAndRetirement(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPostgresGatewayReleaseWaitsForARunningComputer(t *testing.T) {
+	const id, uid = "builder-gamma", "uid-gamma"
+	deploy := `{"sourceSha":"` + strings.Repeat("a", 40) + `"}`
+	for _, tc := range []struct {
+		name, desired, power  string
+		home                  placementRow
+		newRelease, reinstall bool
+		reason                string
+	}{
+		{"paused", "paused", "SUSPENDED", placementRow{}, false, true, "computer-not-running"},
+		{"waking", "running", "SUSPENDED", placementRow{}, false, false, "computer-not-running"},
+		{"paused before its computer stopped", "paused", "RUNNING", placementRow{}, false, false, "computer-park-unsettled"},
+		{"suspended before its park settled", "paused", "SUSPENDED", placementRow{"checkpointRequestedAt": 7, "parkRequestedAt": 7}, false, false, "computer-park-unsettled"},
+		{"resumed before its park settled", "running", "RUNNING", placementRow{"checkpointRequestedAt": 7, "parkRequestedAt": 7}, false, false, "computer-park-unsettled"},
+		{"running", "running", "RUNNING", placementRow{}, true, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newGatewayReleasePort(t)
+			p.user(uid, "gamma", "", nil)
+			p.isolated(id, uid, "gamma", placementRow{"desiredStatus": tc.desired})
+			p.release(id, 1, "abc1234")
+			p.appendRelease(id, 1, "deadbee")
+			p.check(p.db.FleetRegistry.Create(t.Context(), placementRow{"gatewayId": id, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": placementRow{}, "lastError": placementRow{}, "heartbeat": p.ready(), "vmHome": tc.home,
+				"vm": placementRow{"instanceName": "name", "zone": "zone", "instanceId": "123", "status": tc.power, "startedAt": 5}}))
+
+			for _, change := range []struct {
+				method, path, body string
+				accepted           bool
+			}{
+				{"POST", "/deploy", deploy, tc.newRelease},
+				{"POST", "/releases/2/rollback", "{}", tc.newRelease},
+				{"PATCH", "", `{"desiredRelease":2}`, tc.newRelease},
+				{"POST", "/releases/1/rollback", "{}", tc.reinstall},
+				{"PATCH", "", `{"desiredRelease":1}`, true},
+			} {
+				before, queued := p.gateway(id), p.rollouts(id)
+				status, body := p.call(change.method, "/gateways/"+id+change.path, change.body)
+				if change.accepted {
+					if status != 202 {
+						t.Fatalf("%s %s: %d %v", change.method, change.path, status, body)
+					}
+					continue
+				}
+				after := p.gateway(id)
+				if status != 409 || body["reasonCode"] != tc.reason || after.LatestRelease != before.LatestRelease || after.DesiredRelease != before.DesiredRelease || p.rollouts(id) != queued {
+					t.Fatalf("%s %s: %d %v, release %d/%d", change.method, change.path, status, body, after.DesiredRelease, after.LatestRelease)
+				}
+			}
+			if after := p.gateway(id); after.DesiredRelease != 1 {
+				t.Fatalf("desired release %d after returning to the installed release", after.DesiredRelease)
+			}
+		})
 	}
 }

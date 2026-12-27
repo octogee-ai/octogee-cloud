@@ -1,0 +1,281 @@
+diff --git a/src/config/sessions/session-transcript-reconcile-pool.test.ts b/src/config/sessions/session-transcript-reconcile-pool.test.ts
+index 7d1b9b48478..e8296f44d71 100644
+--- a/src/config/sessions/session-transcript-reconcile-pool.test.ts
++++ b/src/config/sessions/session-transcript-reconcile-pool.test.ts
+@@ -8,7 +8,9 @@ import { readGatewayLockProcessNamespace } from "../../infra/gateway-lock-payloa
+ import * as nativeWorkerRecovery from "../../infra/gateway-native-worker-recovery.js";
+ import { acquireGatewayStateOwner } from "../../infra/gateway-state-owner.js";
+ import * as admissionTurn from "../../infra/sqlite-database-admission-turn.js";
++import { revokeSqliteDatabaseAdmissionsForPath as revokeAdmission } from "../../infra/sqlite-database-admission.js";
+ import { createDeferredCore } from "../../shared/deferred.js";
++import { runInDetachedAsyncContext } from "../../shared/detached-async-context.js";
+ import { drainGlobalSingletonLifecycleState } from "../../shared/global-singleton.js";
+ import {
+   closeOpenClawAgentDatabaseByPathAsync as closeDatabase,
+@@ -214,6 +216,171 @@ it("closes a queued admission without dispatching it after shutdown", async () =
+   }
+ });
+ 
++type StartTask = Parameters<Parameters<typeof runOperation>[0]>[0]["startTask"];
++
++async function interceptNextTask(
++  intercept: (start: StartTask, ...args: Parameters<StartTask>) => ReturnType<StartTask>,
++) {
++  const originalRun = runOperation;
++  const pool = await import("./session-transcript-reconcile-pool.js");
++  return vi
++    .spyOn(pool, "runSessionTranscriptReconcileOperation")
++    .mockImplementationOnce((run, ...rest) =>
++      originalRun(
++        (operation) =>
++          run({
++            ...operation,
++            startTask: (input) =>
++              input.mode === "disk"
++                ? intercept((next) => operation.startTask(next), input)
++                : operation.startTask(input),
++          }),
++        ...rest,
++      ),
++    );
++}
++
++it("publishes a plan whose database admission is invalidated before and after it opens", async () => {
++  const { stateDir, options } = fixture("invalidated-admission");
++  const events: string[] = [];
++  let opening: Promise<unknown> | undefined;
++  try {
++    await seed(options, "invalidated", "retained bytes");
++    const { database } = await openDirtyDatabase(options);
++    using _ = await interceptNextTask((start, input) => {
++      revokeAdmission(database.path);
++      return start(input);
++    });
++    observer.onTask = ({ input, observeMessage }) => {
++      if (input.mode !== "disk") {
++        return;
++      }
++      opening = runInDetachedAsyncContext(() =>
++        admissionTurn.runWithSqliteDatabaseAdmissionTurn([database.path], async () => {
++          events.push("next-open");
++        }),
++      );
++      observeMessage((message) => {
++        if (message.type === "plan-start") {
++          revokeAdmission(database.path);
++        }
++        events.push(message.type);
++      });
++    };
++    await expectReconciled(options, 1);
++    await opening;
++    expect(events.slice(0, 2)).toEqual(["plan-start", "next-open"]);
++    expectFts(database, "seed", "retained bytes");
++  } finally {
++    await cleanup(stateDir);
++  }
++}, 20_000);
++
++it("finishes a plan whose admission is invalidated while a second reconcile is queued", async () => {
++  const { stateDir, options } = fixture("queued-reconcile");
++  try {
++    await seed(options, "queued", "retained bytes");
++    const { database } = await openDirtyDatabase(options);
++    let second: Promise<unknown> | undefined;
++    let overlap: Promise<unknown> | undefined;
++    observer.onTask = ({ input, port }) => {
++      if (input.mode !== "disk" || second) {
++        return;
++      }
++      const post = port.postMessage.bind(port);
++      let release: (() => void) | undefined;
++      port.postMessage = (message: unknown, transferList) => {
++        release = () =>
++          post(message, Array.isArray(transferList) ? { transfer: transferList } : transferList);
++        port.postMessage = post;
++        revokeAdmission(database.path);
++        second = runInDetachedAsyncContext(() => reconcile(options));
++        overlap = vi.waitFor(() => expectPool({ pendingTasks: 2 })).finally(release);
++        void overlap.catch(() => {});
++      };
++    };
++    await expectReconciled(options, 1);
++    await overlap;
++    await second;
++    expectFts(database, "seed", "retained bytes");
++  } finally {
++    await cleanup(stateDir);
++  }
++}, 20_000);
++
++it("stops waiting for the database admission turn when its caller cancels", async () => {
++  const { stateDir, options } = fixture("cancelled-turn-wait");
++  const held = createDeferredCore();
++  let holder: Promise<unknown> | undefined;
++  try {
++    await seed(options, "cancelled", "retained bytes");
++    const { database } = await openDirtyDatabase(options);
++    using _ = await interceptNextTask(async (start, input) => {
++      const entered = createDeferredCore();
++      revokeAdmission(database.path);
++      holder = runInDetachedAsyncContext(() =>
++        admissionTurn.runWithSqliteDatabaseAdmissionTurn([database.path], () => {
++          entered.resolve();
++          return held.promise;
++        }),
++      );
++      await entered.promise;
++      return start(input);
++    });
++    const caller = new AbortController();
++    const reconciling = expect(reconcile({ ...options, signal: caller.signal })).rejects.toThrow();
++    await vi.waitFor(() => expectPool({ activeTasks: 1 }));
++    caller.abort(new Error("synthetic cancellation"));
++    await reconciling;
++    held.resolve();
++    await holder;
++    await expectReconciled(options, 1);
++    expectFts(database, "seed", "retained bytes");
++  } finally {
++    held.resolve();
++    await holder;
++    await cleanup(stateDir);
++  }
++}, 20_000);
++
++it.each(["native-exit", "aborted", "failed-open"] as const)(
++  "admits the next open after a planner ends before its first plan (%s)",
++  async (ending) => {
++    const { stateDir, options } = fixture("ended-before-plan");
++    let task: Awaited<ReturnType<StartTask>> | undefined;
++    try {
++      await seed(options, "ended", "retained bytes");
++      const { database } = await openDirtyDatabase(options);
++      const messages: string[] = [];
++      using _ = await interceptNextTask(async (start, input) => {
++        revokeAdmission(database.path);
++        task = await start(ending === "failed-open" ? { ...input, agentId: "other" } : input);
++        return task;
++      });
++      observer.onTask = ({ input, worker, observeMessage }) => {
++        if (input.mode !== "disk") {
++          return;
++        }
++        observeMessage(({ type }) => messages.push(type));
++        if (ending === "native-exit") {
++          void worker.terminate();
++        } else if (ending === "aborted") {
++          expectDefined(task, "planner task").controller.abort();
++        }
++      };
++      await expect(reconcile(options)).rejects.toThrow();
++      expect(messages[0]).toBe(ending === "failed-open" ? "failed" : undefined);
++      observer.onTask = undefined;
++      revokeAdmission(database.path);
++      await expectReconciled(options, 1);
++      expectFts(database, "seed", "retained bytes");
++    } finally {
++      await cleanup(stateDir);
++    }
++  },
++  20_000,
++);
++
+ it("reconciles a dirty projection while the parent retains serving Gateway ownership", async () => {
+   const { stateDir, env, options } = fixture("parent-owner");
+   let owner: ReturnType<typeof acquireGatewayStateOwner> | undefined;
+diff --git a/src/config/sessions/session-transcript-reconcile-pool.ts b/src/config/sessions/session-transcript-reconcile-pool.ts
+index b8573ef2ba6..25d4ccaaf10 100644
+--- a/src/config/sessions/session-transcript-reconcile-pool.ts
++++ b/src/config/sessions/session-transcript-reconcile-pool.ts
+@@ -268,7 +268,9 @@ async function startReconcileWorkerTask(
+   let released = false;
+   let releaseFailed = false;
+   let failure: Error | undefined;
++  const databaseOpened = createDeferredCore();
+   port.on("message", (message: SessionTranscriptReconcileWorkerMessage) => {
++    databaseOpened.resolve();
+     observeWorkerMessage(
+       message,
+       "from_worker",
+@@ -295,45 +297,45 @@ async function startReconcileWorkerTask(
+     (input.mode === "disk" ? 2 * input.agentId.length : 0);
+   let poolCompletion: Promise<void> | undefined;
+   const execute = async (coordination?: SqliteMutationWorkerCoordination) => {
+-    const waiting = new AbortController();
+-    const abort = addAbortListener(controller.signal, () =>
+-      waiting.abort(controller.signal.reason),
+-    );
+-    poolCompletion = racePromiseWithAbortSignal(
+-      () =>
+-        runWithSqliteDatabaseAdmissionTurn(input.mode === "disk" ? [input.path] : [], () => {
+-          abort[Symbol.dispose]();
+-          controller.signal.throwIfAborted();
+-          const execution = createDeferredCore();
+-          const result = pool.run(
+-            {
+-              input,
+-              port: port2,
+-              coordination,
+-              sourceIdentity,
+-            },
+-            {
+-              inputBytes,
+-              timeoutMs: SQLITE_ARCHIVE_TASK_TIMEOUT_MS,
+-              onExecutionSettled: () => execution.resolve(),
+-              transferList: (task) => [
+-                task.port,
+-                ...(task.coordination?.databaseAdmission
+-                  ? [task.coordination.databaseAdmission]
+-                  : []),
+-              ],
+-              signal: controller.signal,
+-            },
+-          );
+-          watchSqliteWorkerSettlement(execution.promise, SQLITE_ARCHIVE_TASK_TIMEOUT_MS);
+-          return result;
+-        }),
+-      waiting.signal,
++    const execution = createDeferredCore();
++    const waiting = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
++    poolCompletion = pool.run(
++      () => {
++        const task = { input, port: port2, coordination, sourceIdentity };
++        const admission = createDeferredCore();
++        let admitted = false;
++        const turn = runWithSqliteDatabaseAdmissionTurn(
++          input.mode === "disk" ? [input.path] : [],
++          () => {
++            admitted = true;
++            admission.resolve();
++            return databaseOpened.promise;
++          },
++          [],
++          waiting,
++        );
++        return admitted
++          ? task
++          : racePromiseWithAbortSignal(Promise.race([admission.promise, turn]), waiting).then(
++              () => task,
++            );
++      },
++      {
++        inputBytes,
++        timeoutMs: SQLITE_ARCHIVE_TASK_TIMEOUT_MS,
++        onExecutionSettled: () => execution.resolve(),
++        transferList: (task) => [
++          task.port,
++          ...(task.coordination?.databaseAdmission ? [task.coordination.databaseAdmission] : []),
++        ],
++        signal: controller.signal,
++      },
+     );
++    watchSqliteWorkerSettlement(execution.promise, SQLITE_ARCHIVE_TASK_TIMEOUT_MS);
+     try {
+       await poolCompletion;
+     } finally {
+-      abort[Symbol.dispose]();
++      databaseOpened.resolve();
+       port2.close();
+       await closed;
+     }

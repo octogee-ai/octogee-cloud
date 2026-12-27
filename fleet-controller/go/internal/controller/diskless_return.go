@@ -263,8 +263,8 @@ func (r *disklessRun) checkpoints(ctx context.Context, tx *platformstate.Store, 
 	}
 	archived := map[string]bool{}
 	for _, p := range projects {
-		if p.OwnerUID == r.UID && p.Agent != nil && (value(p.Status) == "archived" || value(p.CommercialLifecycleStatus) == "archived") {
-			archived["octogee-"+r.Slug+"-proj-"+p.ProjectSlug+"-coach"] = true
+		if p.OwnerUID == r.UID && p.Agent != nil && migration.ArchivedProject(p) {
+			archived[projectCoachID(r.Slug, p.ProjectSlug)] = true
 		}
 	}
 	var roster []any
@@ -388,7 +388,7 @@ func (r *disklessRun) commit(ctx context.Context) error {
 		}
 		omissions, ok := adminapi.RebuildOmissions(report["skippedSettings"])
 		if !ok || report["configRevision"] != r.config["commit"] {
-			return errRebuildAck
+			return rebuildAck("target preflight")
 		}
 		fresh = map[string]any{"configRevision": report["configRevision"], "targetPodUid": r.pod.UID, "configOmissions": omissions}
 	}
@@ -599,10 +599,10 @@ func (r *disklessRun) call(ctx context.Context, action string, body map[string]a
 	}
 	if action == "scheduler" {
 		if out["operationId"] != at.MigrationID || out["phase"] != body["phase"] || out["drained"] != true || body["phase"] != "stage-requester" && !sameAgentSet(r.plan.Snapshot["agentIds"], out["agentIds"]) {
-			return nil, errRebuildAck
+			return nil, rebuildAck(fmt.Sprintf("scheduler %v reply", body["phase"]))
 		}
 	} else if out["migrationId"] != at.MigrationID || out["slug"] != r.Slug {
-		return nil, errRebuildAck
+		return nil, rebuildAck(action + " reply belongs to another operation")
 	}
 	return out, nil
 }
@@ -640,7 +640,7 @@ func (r *disklessRun) receive(ctx context.Context) error {
 		return err
 	}
 	if out["restored"] != true {
-		return errRebuildAck
+		return rebuildAck("target restore")
 	}
 	if r.fresh {
 		if out["configOmissions"] == nil {
@@ -649,7 +649,7 @@ func (r *disklessRun) receive(ctx context.Context) error {
 		actual, ok := adminapi.RebuildOmissions(out["configOmissions"])
 		expected, valid := adminapi.RebuildOmissions(nestedMap(f, "freshPreflight")["configOmissions"])
 		if !ok || !valid || !reflect.DeepEqual(actual, expected) {
-			return errRebuildAck
+			return rebuildAck("target skipped other settings than approved")
 		}
 	}
 	return r.tx(ctx, func(tx *platformstate.Store) error {
@@ -707,7 +707,7 @@ func (r *disklessRun) stage(ctx context.Context) error {
 	ids, ok := ack["agentIds"].([]any)
 	requester := textField(ack, "stageRequesterProfileId")
 	if !ok || len(ids) != 0 || !present || raw != nil && (strings.TrimSpace(requester) == "" || len(requester) > 512) {
-		return errRebuildAck
+		return rebuildAck("target scheduler requester")
 	}
 	snap := disklessSchedules(r.plan, r.mig, requester, r.fresh)
 	if _, err := r.call(ctx, "scheduler", map[string]any{"phase": "abort", "agentIds": snap["agentIds"]}); err != nil {
@@ -749,7 +749,7 @@ func (r *disklessRun) restore(ctx context.Context) error {
 		}
 		checks := nestedMap(ack, "checks")
 		if ack["ready"] != true || ack["configTransferMode"] != nil || checks["customerDir"] != true || checks["mountMarked"] != true || checks["coachWired"] != true {
-			return errRebuildAck
+			return rebuildAck("target is not ready")
 		}
 		return r.tx(ctx, func(tx *platformstate.Store) error {
 			if r.fresh {
@@ -767,7 +767,7 @@ func (r *disklessRun) restore(ctx context.Context) error {
 			return err
 		}
 		if ack["resumed"] != true {
-			return errRebuildAck
+			return rebuildAck("target resume")
 		}
 		return r.tx(ctx, func(tx *platformstate.Store) error {
 			return r.advance(ctx, tx, "resumed", nil, "release-target-ingress")
@@ -796,7 +796,7 @@ func (r *disklessRun) finish(ctx context.Context) error {
 		}
 		failed, ok := ack["failed"].([]any)
 		if !ok || ack["op"] != "restore" || len(failed) != 0 || number(ack["created"])+number(ack["existing"]) != int64(len(plan.Declarations)) {
-			return errRebuildAck
+			return rebuildAck("target schedule restore")
 		}
 	}
 	return r.tx(ctx, func(tx *platformstate.Store) error {
