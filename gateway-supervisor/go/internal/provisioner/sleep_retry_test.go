@@ -46,7 +46,14 @@ type sleepRetryRPC struct {
 func (r *sleepRetryRPC) GatewaySuspendPrepare(_ context.Context, requestID string) (GatewaySuspension, error) {
 	r.record("gateway.suspend.prepare")
 	r.requests = append(r.requests, requestID)
+	id := "lease-" + requestID
+	if r.activeLease != "" && r.activeLease != id {
+		return GatewaySuspension{}, errors.New("previous lease still active")
+	}
 	if r.lostReplies > 0 {
+		if r.externalRefusal == nil {
+			r.activeLease = id
+		}
 		r.lostReplies--
 		return GatewaySuspension{}, &OpenclawWireError{Code: "timeout", Message: "lost reply"}
 	}
@@ -56,10 +63,6 @@ func (r *sleepRetryRPC) GatewaySuspendPrepare(_ context.Context, requestID strin
 	if r.malformed {
 		r.malformed = false
 		return GatewaySuspension{Status: "ready"}, nil
-	}
-	id := "lease-" + requestID
-	if r.activeLease != "" && r.activeLease != id {
-		return GatewaySuspension{}, errors.New("previous lease still active")
 	}
 	r.activeLease = id
 	return GatewaySuspension{Status: "ready", SuspensionID: id}, nil
@@ -105,8 +108,12 @@ func (r *sleepRetryRPC) MattermostStatus(ctx context.Context) (any, error) {
 
 func newSleepRetryHandler(t *testing.T) (*sleepRetryRPC, func(string, int64, bool, int) *httptest.ResponseRecorder) {
 	t.Helper()
+	return newSleepRetryHandlerAt(t, t.TempDir(), "isolated-pod-1")
+}
+
+func newSleepRetryHandlerAt(t *testing.T, dir, podUID string) (*sleepRetryRPC, func(string, int64, bool, int) *httptest.ResponseRecorder) {
+	t.Helper()
 	priv, pub := makeFleetKeyPair(t)
-	dir := t.TempDir()
 	rpc := &sleepRetryRPC{status: "ready", wakeSince: 950, wakeCursor: "wake-cursor", sleepLifecycleFakeRPC: &sleepLifecycleFakeRPC{
 		mmSuspendRes:     MattermostSuspendResult{Suspended: true, SuspendedAtMs: 1000, LastSeenPostByChannel: map[string]string{"channel": "cursor"}},
 		dbSuspendRes:     DatabaseSuspendResult{Suspended: true, WalCheckpointed: true},
@@ -139,7 +146,7 @@ func newSleepRetryHandler(t *testing.T) (*sleepRetryRPC, func(string, int64, boo
 		_ = json.NewEncoder(rec).Encode(map[string]bool{"ok": true, "busy": rpc.edgeBusy})
 		return rec.Result(), nil
 	})}
-	rpc.podUID = "isolated-pod-1"
+	rpc.podUID = podUID
 	rpc.dir = dir
 	rpc.now = time.Now
 	var handler http.Handler
@@ -220,9 +227,10 @@ func TestSleepLifecycleRetry(t *testing.T) {
 			call(PostWakePath, 1, false, http.StatusServiceUnavailable)
 			rpc.statusErr = nil
 			rpc.coachDisconnected = false
-			if name != "duplicate-disconnect" {
-				rpc.callOrder = nil
+			if name == "duplicate-disconnect" && slices.Contains(rpc.callOrder, "database.resume") {
+				t.Fatalf("duplicate resumed database: %v", rpc.callOrder)
 			}
+			rpc.callOrder = nil
 			call(PostWakePath, 1, false, http.StatusOK)
 			if len(rpc.mmResumeParams) != 1 || len(rpc.cronCalls) != 1 || slices.Contains(rpc.callOrder, "database.resume") || !slices.Contains(rpc.callOrder, "channels.status") {
 				t.Fatalf("probe retry must not repeat completed wake steps: %v, replays %d, reconciles %d", rpc.callOrder, len(rpc.mmResumeParams), len(rpc.cronCalls))
@@ -308,7 +316,7 @@ func TestSleepLifecycleRecovery(t *testing.T) {
 			rpc, call := newSleepRetryHandler(t)
 			rpc.lostReplies = 2
 			call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
-			if slices.Contains(rpc.callOrder, "database.resume") || len(rpc.requests) != 2 {
+			if rpc.activeLease != "lease-"+PrepareSleepJobID(1, "gw") || slices.Contains(rpc.callOrder, "database.resume") || len(rpc.requests) != 2 {
 				t.Fatalf("uncertain lease admitted ordinary RPCs before resolution: %v", rpc.callOrder)
 			}
 			rpc.callOrder = nil
@@ -725,7 +733,7 @@ func TestSleepLifecycleStages(t *testing.T) {
 	t.Run("cleanup-failure", func(t *testing.T) {
 		rpc, call := newSleepRetryHandler(t)
 		call(PrepareSleepPath, 1, false, http.StatusOK)
-		marker := filepath.Join(rpc.dir, ".gateway-suspend-intent.json")
+		marker := sleepIntentPath(t, rpc.dir)
 		if err := os.Rename(marker, marker+".saved"); err != nil {
 			t.Fatal(err)
 		}
@@ -814,6 +822,141 @@ func TestSleepLifecycleIdentity(t *testing.T) {
 		call(PostWakePath, 2, false, http.StatusOK)
 		if len(rpc.requests) != 0 || len(rpc.leaseIDs) != 0 {
 			t.Fatalf("recovered a stale cross-pod lease: %v %v", rpc.requests, rpc.leaseIDs)
+		}
+	})
+}
+
+func sleepIntentPath(t *testing.T, dir string) string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, ".gateway-suspend-intent*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected one intent file, got %v: %v", files, err)
+	}
+	return files[0]
+}
+
+func TestSleepLifecycleIntentRecovery(t *testing.T) {
+	t.Run("unsupported-mattermost", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.mmSuspendErr = &OpenclawWireError{Code: "rpc-error", ServerCode: "METHOD_NOT_FOUND", Message: "unsupported"}
+		rpc.mmResumeErr = rpc.mmSuspendErr
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+		if len(rpc.mmResumeParams) != 0 || !rpc.runtime.BeginSlugProvisioning("alice") {
+			t.Fatalf("definitive refusal left Mattermost recovery pending: %v", rpc.callOrder)
+		}
+		rpc.runtime.FinishSlugProvisioning("alice")
+		rpc.restart()
+		if !rpc.runtime.BeginSlugProvisioning("alice") {
+			t.Fatal("unsupported suspend left a marker")
+		}
+		rpc.runtime.FinishSlugProvisioning("alice")
+	})
+	t.Run("takeover-before-cron", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.dbResumeErr = context.DeadlineExceeded
+		call(PostWakePath, 21, false, http.StatusServiceUnavailable)
+		rpc.dbResumeErr = nil
+		rpc.wakeUntil = 2400
+		call(PostWakePath, 22, false, http.StatusOK)
+		if !slices.Equal(rpc.cronCalls, [][2]int64{{950, 2400}}) {
+			t.Fatalf("cron did not cover the extended suspension: %v", rpc.cronCalls)
+		}
+	})
+	t.Run("transient-read", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		path := sleepIntentPath(t, rpc.dir)
+		if err := os.Rename(path, path+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		rpc.restart()
+		call(PostWakePath, 2, false, http.StatusServiceUnavailable)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path+".saved", path); err != nil {
+			t.Fatal(err)
+		}
+		call(PostWakePath, 2, false, http.StatusOK)
+		if rpc.activeLease != "" || len(rpc.leaseIDs) != 1 {
+			t.Fatalf("did not release original lease after read recovered: %v", rpc.callOrder)
+		}
+	})
+	t.Run("independent-markers", func(t *testing.T) {
+		old, oldCall := newSleepRetryHandler(t)
+		oldCall(PrepareSleepPath, 1, false, http.StatusOK)
+		replacement, newCall := newSleepRetryHandlerAt(t, old.dir, "replacement")
+		newCall(PrepareSleepPath, 3, false, http.StatusOK)
+		oldCall(PostWakePath, 2, false, http.StatusOK)
+		replacement.restart()
+		newCall(PostWakePath, 4, false, http.StatusOK)
+		if replacement.activeLease != "" || !slices.Equal(replacement.leaseIDs, []string{"lease-" + PrepareSleepJobID(3, "gw")}) {
+			t.Fatalf("lost replacement lease: %v", replacement.callOrder)
+		}
+	})
+	t.Run("restart-during-prerequisites", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		rpc.failEdgeWake = true
+		call(PostWakePath, 2, false, http.StatusServiceUnavailable)
+		rpc.restart()
+		rpc.callOrder = nil
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+		call(PrepareSleepPath, 2, false, http.StatusServiceUnavailable)
+		if len(rpc.callOrder) > 0 {
+			t.Fatalf("stale request bypassed wake prerequisites: %v", rpc.callOrder)
+		}
+		rpc.failEdgeWake = false
+		call(PostWakePath, 2, false, http.StatusOK)
+		if !slices.Equal(rpc.leaseIDs, []string{"lease-" + PrepareSleepJobID(1, "gw")}) {
+			t.Fatalf("wake takeover changed native identity: %v", rpc.leaseIDs)
+		}
+	})
+	t.Run("missing-boot-identity", func(t *testing.T) {
+		rpc, call := newSleepRetryHandlerAt(t, t.TempDir(), "")
+		call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+		if slices.Contains(rpc.callOrder, "channels.mattermost.suspend") || len(rpc.requests) > 0 {
+			t.Fatalf("started suspension without boot identity: %v", rpc.callOrder)
+		}
+		call(PostWakePath, 1, false, http.StatusOK)
+	})
+	t.Run("cold-reservation", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.mmResumeErr = context.DeadlineExceeded
+		call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+		if rpc.runtime.BeginSlugProvisioning("alice") {
+			t.Fatal("provisioning started while cold replay was pending")
+		}
+		rpc.mmResumeErr = nil
+		call(PostWakePath, 1, false, http.StatusOK)
+		if !rpc.runtime.BeginSlugProvisioning("alice") {
+			t.Fatal("completed replay did not release provisioning")
+		}
+		rpc.runtime.FinishSlugProvisioning("alice")
+	})
+	t.Run("busy-cold-wake", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		if !rpc.runtime.BeginSlugProvisioning("alice") {
+			t.Fatal("could not start provisioning")
+		}
+		call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+		if len(rpc.callOrder) > 0 {
+			t.Fatalf("cold wake raced active provisioning: %v", rpc.callOrder)
+		}
+		rpc.runtime.FinishSlugProvisioning("alice")
+		call(PostWakePath, 1, false, http.StatusOK)
+	})
+	t.Run("rollback-cursor", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		rpc.restart()
+		rpc.edgeBusy = true
+		call(PrepareSleepPath, 2, false, http.StatusConflict)
+		if len(rpc.mmResumeParams) != 1 || rpc.mmResumeParams[0].LastSeenPostByChannel["channel"] != "cursor" {
+			t.Fatalf("rollback lost the captured Mattermost cursor: %v", rpc.mmResumeParams)
 		}
 	})
 }

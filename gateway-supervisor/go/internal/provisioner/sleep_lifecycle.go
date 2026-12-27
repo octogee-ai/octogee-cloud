@@ -338,14 +338,18 @@ type sleepAdmission struct {
 	podUID         string
 }
 
-// These are retry checkpoints for the running process. After a restart
-// Fleet supplies the outstanding replay window, including on lease takeover.
+// While a local suspension exists, persist accepted requests alongside it.
+// After services resume, Fleet supplies the outstanding window on restart.
 type wakeCheckpoint struct {
 	request PostWakeRequest
 	// The takeover owner's retry timestamp may be later than the upper
 	// bound originally submitted for cron reconciliation.
 	cronUntilMs int64
 	result      PostWakeResponse
+}
+
+func newWakeCheckpoint(req PostWakeRequest) wakeCheckpoint {
+	return wakeCheckpoint{request: req, result: PostWakeResponse{Epoch: req.Epoch}}
 }
 
 // Keep the original cursor and each outstanding restore step until wake or
@@ -358,7 +362,8 @@ type sleepCheckpoint struct {
 	prepared            *PrepareSleepResponse
 	database            bool
 	recovered           bool
-	marked              bool
+	stage               suspendedService
+	leaseEpoch          int64 // Stable native identity even when Fleet transfers the wake to a newer epoch.
 	mattermost          MattermostResumeParams
 }
 
@@ -375,6 +380,9 @@ func (a *sleepAdmission) enter(w http.ResponseWriter, opts ServerOptions, lookup
 	if !a.mu.TryLock() {
 		writeJSON(w, conflict, map[string]any{"ready": false, "error": "sleep transition in progress"})
 		return false
+	}
+	if a.markerErr != nil {
+		a.loadLease()
 	}
 	if a.markerErr != nil || a.clearMarker() != nil {
 		a.mu.Unlock()
@@ -481,7 +489,7 @@ func (a *sleepAdmission) restore(ctx context.Context, rpc GatewayRPCClient, resu
 	// A filesystem fault must not prevent independent service recovery.
 	var stageErr error
 	if c.database {
-		if c.marked {
+		if c.stage != "" {
 			stageErr = a.recordLease(suspendedDatabase)
 		}
 		if db, err := rpc.DatabaseResume(ctx); err != nil || !db.Resumed {
@@ -489,7 +497,7 @@ func (a *sleepAdmission) restore(ctx context.Context, rpc GatewayRPCClient, resu
 		}
 		c.database = false
 	}
-	if c.marked {
+	if c.stage != "" {
 		stageErr = a.recordLease(suspendedMattermost)
 	}
 	resumed, err := rpc.ChannelsMattermostResume(ctx, c.mattermost)
@@ -514,9 +522,12 @@ func (a *sleepAdmission) rollback(ctx context.Context, rpc GatewayRPCClient) err
 	return a.restore(recoverCtx, rpc, nil)
 }
 
-func (a *sleepAdmission) beginWake(req PostWakeRequest) {
+func (a *sleepAdmission) beginWake(req PostWakeRequest) error {
 	if a.pending == nil {
 		// A cold boot has no in-memory lease, but still needs both restores.
+		if !a.reserveProvisioning() {
+			return errors.New("active provisioning during wake")
+		}
 		a.pending = &sleepCheckpoint{database: true}
 	}
 	c := a.pending
@@ -531,6 +542,7 @@ func (a *sleepAdmission) beginWake(req PostWakeRequest) {
 		c.mattermost.LastSeenPostByChannel = req.LastSeenPostByChannel
 	}
 	c.mattermost.ImmediateReconnect = true
+	return nil
 }
 
 func (a *sleepAdmission) finishWake(ctx context.Context, rpc GatewayRPCClient, wake *wakeCheckpoint, builderSlug string) error {
@@ -542,7 +554,9 @@ func (a *sleepAdmission) finishWake(ctx context.Context, rpc GatewayRPCClient, w
 				return err
 			}
 		}
-		a.beginWake(wake.request)
+		if err := a.beginWake(wake.request); err != nil {
+			return err
+		}
 		if err := a.restore(ctx, rpc, &wake.result); err != nil {
 			return err
 		}
@@ -553,6 +567,11 @@ func (a *sleepAdmission) finishWake(ctx context.Context, rpc GatewayRPCClient, w
 		return errors.Join(errors.New("Mattermost Coach connection not confirmed"), err)
 	}
 	if !wake.result.CronReconciled {
+		// Until submission, a takeover can extend the suspension window.
+		// Once submitted, retries must reuse that exact interval.
+		if wake.cronUntilMs == 0 {
+			wake.cronUntilMs = wake.request.WokeAtMs
+		}
 		cron, err := rpc.CronReconcileAfterSleep(ctx, wake.request.SleptAtMs, wake.cronUntilMs)
 		if err != nil || !cron.Reconciled {
 			return errors.Join(errors.New("cron reconcile failed"), err)
@@ -585,7 +604,10 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 	if !a.reserveProvisioning() {
 		return resp, provisioningBusy, nil
 	}
-	a.pending = &sleepCheckpoint{epoch: req.Epoch, force: req.Force, mattermost: MattermostResumeParams{SinceMs: now().UnixMilli(), ImmediateReconnect: true}}
+	a.pending = &sleepCheckpoint{
+		epoch: req.Epoch, leaseEpoch: req.Epoch, force: req.Force,
+		mattermost: MattermostResumeParams{SinceMs: now().UnixMilli(), ImmediateReconnect: true},
+	}
 	if e := a.recordLease(suspendedMattermost); e != nil {
 		return resp, nil, errors.Join(e, a.finishRestore())
 	}
@@ -595,7 +617,7 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 	}
 	a.pending.mattermost.LastSeenPostByChannel = mm.LastSeenPostByChannel
 	// Explicit refusal leaves the socket running. A lost reply is ambiguous.
-	if mm.Suspended || err != nil {
+	if mm.Suspended || (err != nil && !refusedSuspension(err)) {
 		defer func() {
 			if !resp.Ready {
 				err = errors.Join(err, a.rollback(ctx, rpc))
@@ -1013,9 +1035,16 @@ func mountSleepLifecycleRoutes(
 			if len(admission.wakes) >= 2 && !runWakes(w, r.Context(), rpc, 1) {
 				return
 			}
-			admission.wakes = append(admission.wakes, wakeCheckpoint{request: req, cronUntilMs: req.WokeAtMs, result: PostWakeResponse{Epoch: req.Epoch}})
+			admission.wakes = append(admission.wakes, newWakeCheckpoint(req))
 		}
 		admission.epoch = req.Epoch
+		if c := admission.pending; c != nil && c.stage != "" {
+			// Fence stale prepares on restart, even if token or Edge refresh
+			// fails. A storage fault must not block independent service recovery.
+			if err := admission.recordLease(c.stage); err != nil {
+				logFn(fmt.Sprintf("[sleep-lifecycle] wake checkpoint unavailable: %v", err))
+			}
+		}
 		if !runWakes(w, r.Context(), rpc, 0) {
 			return
 		}
