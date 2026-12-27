@@ -17,6 +17,8 @@ import (
 // grant from a workspace directory, even when the agent owns a channel.
 var dashboardMMID = regexp.MustCompile(`^[a-z0-9]{26}$`)
 
+const dashboardLabelCooldown = 30 * time.Second
+
 type dashboardChannelRow struct {
 	row                  map[string]any
 	agent, peer, channel string
@@ -82,10 +84,11 @@ func (b *HTTPBroker) dashboardClient() (*http.Client, *url.URL) {
 
 // Preserve the original native payload if optional enrichment is unavailable.
 // Bound the work per socket even when the native page is very large.
-func (b *HTTPBroker) refreshDashboardRows(ctx context.Context, s Session, rows []dashboardChannelRow) {
+// Report whether the lookups finished in time.
+func (b *HTTPBroker) refreshDashboardRows(ctx context.Context, s Session, rows []dashboardChannelRow) bool {
 	client, base := b.dashboardClient()
 	if client == nil {
-		return
+		return true
 	}
 	ctx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
 	defer cancel()
@@ -98,6 +101,7 @@ func (b *HTTPBroker) refreshDashboardRows(ctx context.Context, s Session, rows [
 		wg.Wait()
 		rows = rows[n:]
 	}
+	return ctx.Err() == nil
 }
 
 func readDashboardJSON(resp *http.Response, dst any) bool {

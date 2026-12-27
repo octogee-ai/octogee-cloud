@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -174,8 +175,10 @@ func TestDashboardDiscoveryRefreshesOnlyAuthorizedNativeChannelMetadata(t *testi
 	}
 }
 
-func TestDashboardDiscoveryKeepsNativeOrderWhenTheLabelLookupStalls(t *testing.T) {
+func TestDashboardDiscoveryKeepsNativeOrderAndStallsOnceWhenTheLabelLookupHangs(t *testing.T) {
+	var lookups atomic.Int32
 	client := &http.Client{Transport: brokerTransport(func(r *http.Request) (*http.Response, error) {
+		lookups.Add(1)
 		<-r.Context().Done()
 		return nil, r.Context().Err()
 	})}
@@ -185,6 +188,10 @@ func TestDashboardDiscoveryKeepsNativeOrderWhenTheLabelLookupStalls(t *testing.T
 		}
 		_ = c.WriteText(`{"type":"res","id":"list","ok":true,"payload":{"sessions":[{"key":"` + dashboardSession + `","displayName":"Native"}]}}`)
 		_ = c.WriteText(`{"type":"event","event":"sessions.changed","payload":{"reason":"delete"}}`)
+		if _, _, err := c.ReadMessage(); err != nil {
+			return
+		}
+		_ = c.WriteText(`{"type":"res","id":"again","ok":true,"payload":{"sessions":[{"key":"` + dashboardSession + `","displayName":"Native"}]}}`)
 		_, _, _ = c.ReadMessage()
 	}, 200*time.Millisecond)
 	if err := browser.WriteText(`{"type":"req","id":"list","method":"sessions.list","params":{}}`); err != nil {
@@ -195,6 +202,12 @@ func TestDashboardDiscoveryKeepsNativeOrderWhenTheLabelLookupStalls(t *testing.T
 	}
 	if event := string(read()); !strings.Contains(event, "sessions.changed") {
 		t.Fatalf("the frame after the native page changed: %s", event)
+	}
+	if err := browser.WriteText(`{"type":"req","id":"again","method":"sessions.list","params":{}}`); err != nil {
+		t.Fatal(err)
+	}
+	if page := string(read()); !strings.Contains(page, `"id":"again"`) || !strings.Contains(page, `"ok":true`) || lookups.Load() != 1 {
+		t.Fatalf("the next list waited on the hanging lookup again (%d lookups): %s", lookups.Load(), page)
 	}
 }
 

@@ -2136,6 +2136,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 	go func() {
 		defer wg.Done()
 		defer cancel()
+		var labelsAfter time.Time
 		for {
 			op, data, err := upstream.ReadMessage()
 			if err != nil {
@@ -2258,8 +2259,8 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				mu.Unlock()
 			}
 			if dashboardBroker != nil && req != nil {
-				if req.method == "sessions.list" {
-					dashboardBroker.refreshDashboardRows(ctx, sess, dashboardChannelRows(frame))
+				if req.method == "sessions.list" && !time.Now().Before(labelsAfter) && !dashboardBroker.refreshDashboardRows(ctx, sess, dashboardChannelRows(frame)) {
+					labelsAfter = time.Now().Add(dashboardLabelCooldown)
 				}
 				if req.history != nil && !req.history.older && frame["ok"] == true {
 					payload, _ := frame["payload"].(map[string]any)
