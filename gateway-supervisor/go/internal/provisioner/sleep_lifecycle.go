@@ -323,10 +323,20 @@ func isMethodNotFoundRPCError(err error) bool {
 type sleepAdmission struct {
 	mu        sync.Mutex
 	epoch     int64
-	id        string
-	prepared  *PrepareSleepResponse
+	pending   *sleepCheckpoint
 	woke      *PostWakeResponse
 	cronEpoch int64
+}
+
+// Keep the original cursor and each outstanding restore step until wake or
+// rollback completes. A transient RPC failure must not discard the checkpoint.
+type sleepCheckpoint struct {
+	epoch      int64
+	force      bool
+	id         string
+	prepared   *PrepareSleepResponse
+	database   bool
+	mattermost MattermostResumeParams
 }
 
 func (a *sleepAdmission) enter(w http.ResponseWriter, opts ServerOptions, lookup func(string) string, epoch int64, preparing bool) bool {
@@ -343,8 +353,11 @@ func (a *sleepAdmission) enter(w http.ResponseWriter, opts ServerOptions, lookup
 		writeJSON(w, conflict, map[string]any{"ready": false, "error": "sleep transition in progress"})
 		return false
 	}
-	stale := epoch < a.epoch || (preparing && epoch == a.epoch && a.prepared == nil)
-	overlapping := preparing && epoch > a.epoch && a.id != ""
+	stale := epoch < a.epoch || (preparing && epoch == a.epoch && a.pending == nil)
+	if a.pending != nil && epoch < a.pending.epoch {
+		stale = true
+	}
+	overlapping := preparing && a.pending != nil && epoch > a.pending.epoch && a.pending.prepared != nil
 	if stale || overlapping {
 		a.mu.Unlock()
 		writeJSON(w, conflict, map[string]any{"ready": false, "error": "sleep epoch does not match"})
@@ -353,61 +366,81 @@ func (a *sleepAdmission) enter(w http.ResponseWriter, opts ServerOptions, lookup
 	return true
 }
 
-func (a *sleepAdmission) resume(ctx context.Context, rpc GatewayRPCClient) error {
-	if a.id != "" {
-		if err := rpc.GatewaySuspendResume(ctx, a.id); err != nil {
+func (c *sleepCheckpoint) resume(ctx context.Context, rpc GatewayRPCClient) error {
+	if c != nil && c.id != "" {
+		if err := rpc.GatewaySuspendResume(ctx, c.id); err != nil {
 			return err
 		}
-		a.id = ""
+		c.id = ""
 	}
-	a.prepared = nil
+	return nil
+}
+
+// The caller may already have disconnected. Finish in reverse order and
+// remember partial progress so another prepare can recover before preflight.
+func (a *sleepAdmission) rollback(ctx context.Context, rpc GatewayRPCClient) error {
+	c := a.pending
+	if c == nil {
+		return nil
+	}
+	c.prepared = nil
+	recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := c.resume(recoverCtx, rpc); err != nil {
+		return err
+	}
+	if c.database {
+		if db, err := rpc.DatabaseResume(recoverCtx); err != nil || !db.Resumed {
+			return errors.Join(errors.New("database rollback failed"), err)
+		}
+		c.database = false
+	}
+	resumed, err := rpc.ChannelsMattermostResume(recoverCtx, c.mattermost)
+	if err != nil || !resumed.Resumed || resumed.ChannelsChecked <= 0 {
+		return errors.Join(errors.New("Mattermost rollback failed"), err)
+	}
+	a.pending = nil
 	return nil
 }
 
 // Only gateway.suspend.* is admitted after prepare. Close the Mattermost
 // socket and database first, and unwind in reverse order on any refusal.
 func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req PrepareSleepRequest, now func() time.Time) (resp PrepareSleepResponse, busy *PrepareSleepBusyResponse, err error) {
-	if a.prepared != nil {
-		status, e := rpc.GatewaySuspendStatus(ctx, a.id)
-		if e != nil || status.Status != "ready" || status.ExpiresAtMs <= now().UnixMilli() {
-			return resp, nil, errors.New("OpenClaw suspension no longer ready")
+	if c := a.pending; c != nil {
+		if c.force != req.Force {
+			return resp, nil, errors.Join(errors.New("sleep force policy changed"), a.rollback(ctx, rpc))
 		}
-		return *a.prepared, nil, nil
+		status, e := rpc.GatewaySuspendStatus(ctx, c.id)
+		if e != nil {
+			return resp, nil, e
+		}
+		if status.Status != "ready" || status.ExpiresAtMs <= now().UnixMilli() {
+			return resp, nil, errors.Join(errors.New("OpenClaw suspension no longer ready"), a.rollback(ctx, rpc))
+		}
+		return *c.prepared, nil, nil
 	}
 	since := now().UnixMilli()
 	mm, err := rpc.ChannelsMattermostSuspend(ctx)
-	dbAttempted := false
-	defer func() {
-		if resp.Ready {
-			return
-		}
-		// An HTTP timeout or disconnected Fleet caller must not strand the
-		// running gateway with a paused monitor or a released DB lock.
-		recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-		if e := a.resume(recoverCtx, rpc); e != nil {
-			err = errors.Join(err, e)
-			return
-		}
-		if dbAttempted {
-			if db, e := rpc.DatabaseResume(recoverCtx); e != nil || !db.Resumed {
-				err = errors.Join(err, errors.New("database rollback failed"), e)
-				return
-			}
-		}
+	// An explicit refusal leaves the socket running. A lost reply is ambiguous
+	// and must be unwound just like an acknowledged suspension.
+	if mm.Suspended || err != nil {
 		if mm.SuspendedAtMs > 0 {
 			since = mm.SuspendedAtMs
 		}
-		resumed, e := rpc.ChannelsMattermostResume(recoverCtx, MattermostResumeParams{SinceMs: since, LastSeenPostByChannel: mm.LastSeenPostByChannel, ImmediateReconnect: true})
-		if e != nil || !resumed.Resumed || resumed.ChannelsChecked == 0 {
-			err = errors.Join(err, errors.New("Mattermost rollback failed"), e)
-		}
-	}()
+		a.pending = &sleepCheckpoint{epoch: req.Epoch, force: req.Force, mattermost: MattermostResumeParams{
+			SinceMs: since, LastSeenPostByChannel: mm.LastSeenPostByChannel, ImmediateReconnect: true,
+		}}
+		defer func() {
+			if !resp.Ready {
+				err = errors.Join(err, a.rollback(ctx, rpc))
+			}
+		}()
+	}
+	if err == nil && len(mm.ActiveExternalChannels) > 0 && !req.Force {
+		return resp, &PrepareSleepBusyResponse{Reason: "busy", Active: []string{"external_channel_active"}, Detail: "active external channels: " + strings.Join(mm.ActiveExternalChannels, ", ")}, nil
+	}
 	if err != nil || !mm.Suspended {
 		return resp, nil, errors.Join(errors.New("Mattermost suspension failed"), err)
-	}
-	if len(mm.ActiveExternalChannels) > 0 && !req.Force {
-		return resp, &PrepareSleepBusyResponse{Reason: "busy", Active: []string{"external_channel_active"}, Detail: "active external channels: " + strings.Join(mm.ActiveExternalChannels, ", ")}, nil
 	}
 	// A turn may have arrived while the Mattermost socket was closing.
 	active, err := rpc.ActiveSessions(ctx, "")
@@ -417,7 +450,7 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 	if len(active) > 0 {
 		return resp, &PrepareSleepBusyResponse{Reason: "busy", Active: []string{"llm_turn"}, Detail: "active turn during sleep preparation"}, nil
 	}
-	dbAttempted = true
+	a.pending.database = true
 	db, err := rpc.DatabaseSuspend(ctx, true)
 	if err != nil || !db.Suspended || !db.WalCheckpointed {
 		return resp, nil, errors.Join(errors.New("database suspension failed"), err)
@@ -433,18 +466,18 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 			defer cancel()
 			lease, _ = rpc.GatewaySuspendPrepare(recoverCtx, requestID)
 		}
-		a.id = lease.SuspensionID
+		a.pending.id = lease.SuspensionID
 		return resp, nil, err
 	}
-	a.id = lease.SuspensionID
+	a.pending.id = lease.SuspensionID
 	nativeBusy := &PrepareSleepBusyResponse{Reason: "busy", Active: []string{"llm_turn"}, Detail: "OpenClaw reports active work"}
 	if lease.Status == "busy" || lease.Status == "draining" {
 		return resp, nativeBusy, nil
 	}
-	if lease.Status != "ready" || a.id == "" {
+	if lease.Status != "ready" || a.pending.id == "" {
 		return resp, nil, errors.New("OpenClaw did not issue a suspension lease")
 	}
-	status, err := rpc.GatewaySuspendStatus(ctx, a.id)
+	status, err := rpc.GatewaySuspendStatus(ctx, a.pending.id)
 	if err != nil {
 		return resp, nil, err
 	}
@@ -458,9 +491,9 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 		mm.LastSeenPostByChannel = map[string]string{}
 	}
 	resp = PrepareSleepResponse{Ready: true, Epoch: req.Epoch, LastSeenPostByChannel: mm.LastSeenPostByChannel, WalCheckpointed: true, DatabaseSuspended: true, MattermostSuspended: true}
-	a.prepared = &resp
-	a.woke = nil
 	a.epoch = req.Epoch
+	a.pending.prepared = &resp
+	a.woke = nil
 	return resp, nil, nil
 }
 
@@ -515,44 +548,54 @@ func mountSleepLifecycleRoutes(
 		}
 		defer admission.mu.Unlock()
 
-		// Force may bypass a retained edge connection, never a live turn.
-		if admission.prepared == nil {
-			var active []string
-			seen := make(map[string]bool)
-			var details []string
-
-			if !req.Force {
-				edgeSummary, err := fetchEdgeActivitySummary(r.Context(), edgeBaseURL, httpClient, lookup)
-				if err != nil {
-					logFn(fmt.Sprintf("[sleep-lifecycle] prepare-sleep edge activity check failed: %v", err))
-					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "gateway-edge activity check failed"})
-					return
-				}
-				for _, reason := range edgeSummary.BusyReasons {
-					appendUniqueBusyToken(&active, seen, reason)
-				}
-				if edgeSummary.ActiveWebSockets > 0 || edgeSummary.ActiveControlUISessions > 0 || edgeSummary.ActiveHttpRequests > 0 {
-					appendUniqueBusyToken(&active, seen, "edge_ws")
-					details = append(details, fmt.Sprintf("%d active edge websocket(s)", edgeSummary.ActiveWebSockets))
-				}
-				if edgeSummary.ActiveDesktopStreams > 0 {
-					appendUniqueBusyToken(&active, seen, "desktop_stream")
-					details = append(details, fmt.Sprintf("%d active desktop stream(s)", edgeSummary.ActiveDesktopStreams))
-				}
-				if edgeSummary.ActiveVoiceSessions > 0 {
-					appendUniqueBusyToken(&active, seen, "voice_session")
-					details = append(details, fmt.Sprintf("%d active voice session(s)", edgeSummary.ActiveVoiceSessions))
-				}
-				if edgeSummary.ActiveExecStreams > 0 {
-					appendUniqueBusyToken(&active, seen, "exec_process")
-					details = append(details, fmt.Sprintf("%d active exec stream(s)", edgeSummary.ActiveExecStreams))
-				}
-				if edgeSummary.Busy && len(active) == 0 {
-					appendUniqueBusyToken(&active, seen, "edge_ws")
-					details = append(details, "gateway-edge reported busy")
-				}
-
+		// A failed rollback can leave ordinary RPCs unavailable. Finish it before
+		// probing sessions, even if Fleet has advanced to another idle epoch.
+		if admission.pending != nil && admission.pending.prepared == nil {
+			if err := admission.rollback(r.Context(), rpc); err != nil {
+				logFn(fmt.Sprintf("[sleep-lifecycle] pending rollback failed: %v", err))
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "sleep rollback failed"})
+				return
 			}
+		}
+
+		// Edge activity can change independently of the suspended gateway.
+		var active []string
+		seen := make(map[string]bool)
+		var details []string
+
+		if !req.Force {
+			edgeSummary, err := fetchEdgeActivitySummary(r.Context(), edgeBaseURL, httpClient, lookup)
+			if err != nil {
+				logFn(fmt.Sprintf("[sleep-lifecycle] prepare-sleep edge activity check failed: %v", errors.Join(err, admission.rollback(r.Context(), rpc))))
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "gateway-edge activity check failed"})
+				return
+			}
+			for _, reason := range edgeSummary.BusyReasons {
+				appendUniqueBusyToken(&active, seen, reason)
+			}
+			if edgeSummary.ActiveWebSockets > 0 || edgeSummary.ActiveControlUISessions > 0 || edgeSummary.ActiveHttpRequests > 0 {
+				appendUniqueBusyToken(&active, seen, "edge_ws")
+				details = append(details, fmt.Sprintf("%d active edge websocket(s)", edgeSummary.ActiveWebSockets))
+			}
+			if edgeSummary.ActiveDesktopStreams > 0 {
+				appendUniqueBusyToken(&active, seen, "desktop_stream")
+				details = append(details, fmt.Sprintf("%d active desktop stream(s)", edgeSummary.ActiveDesktopStreams))
+			}
+			if edgeSummary.ActiveVoiceSessions > 0 {
+				appendUniqueBusyToken(&active, seen, "voice_session")
+				details = append(details, fmt.Sprintf("%d active voice session(s)", edgeSummary.ActiveVoiceSessions))
+			}
+			if edgeSummary.ActiveExecStreams > 0 {
+				appendUniqueBusyToken(&active, seen, "exec_process")
+				details = append(details, fmt.Sprintf("%d active exec stream(s)", edgeSummary.ActiveExecStreams))
+			}
+			if edgeSummary.Busy && len(active) == 0 {
+				appendUniqueBusyToken(&active, seen, "edge_ws")
+				details = append(details, "gateway-edge reported busy")
+			}
+		}
+		// Only gateway.suspend.* is admitted with an outstanding native lease.
+		if admission.pending == nil {
 			sessions, err := rpc.ActiveSessions(r.Context(), "")
 			if err != nil {
 				logFn(fmt.Sprintf("[sleep-lifecycle] prepare-sleep sessions.list failed: %v", err))
@@ -598,20 +641,25 @@ func mountSleepLifecycleRoutes(
 				appendUniqueBusyToken(&active, seen, "project_build")
 				details = append(details, fmt.Sprintf("%d active project build(s)", activeBuilds))
 			}
-			if opts.Runtime != nil && opts.Runtime.ActiveProvisioning() > 0 {
-				appendUniqueBusyToken(&active, seen, "project_build")
-				details = append(details, "active provisioning in progress")
-			}
+		}
+		if opts.Runtime != nil && opts.Runtime.ActiveProvisioning() > 0 {
+			appendUniqueBusyToken(&active, seen, "project_build")
+			details = append(details, "active provisioning in progress")
+		}
 
-			if len(active) > 0 {
-				writeJSON(w, http.StatusConflict, PrepareSleepBusyResponse{
-					Ready:  false,
-					Reason: "busy",
-					Active: active,
-					Detail: strings.Join(details, "; "),
-				})
+		if len(active) > 0 {
+			if err := admission.rollback(r.Context(), rpc); err != nil {
+				logFn(fmt.Sprintf("[sleep-lifecycle] busy rollback failed: %v", err))
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "sleep rollback failed"})
 				return
 			}
+			writeJSON(w, http.StatusConflict, PrepareSleepBusyResponse{
+				Ready:  false,
+				Reason: "busy",
+				Active: active,
+				Detail: strings.Join(details, "; "),
+			})
+			return
 		}
 
 		resp, busy, err := admission.prepare(r.Context(), rpc, req, nowFn)
@@ -724,11 +772,12 @@ func mountSleepLifecycleRoutes(
 		// A lost wake response must not replay messages or schedules twice.
 		// Recheck live connectivity and service health even on retries.
 		if admission.woke == nil || admission.woke.Epoch != req.Epoch {
-			if err := admission.resume(r.Context(), rpc); err != nil {
+			if err := admission.pending.resume(r.Context(), rpc); err != nil {
 				logFn(fmt.Sprintf("[sleep-lifecycle] gateway.suspend.resume failed: %v", err))
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "gateway admission did not resume"})
 				return
 			}
+			admission.pending = nil
 			admission.epoch = req.Epoch
 			dbRes, err := rpc.DatabaseResume(r.Context())
 			if err != nil || !dbRes.Resumed {
@@ -748,10 +797,10 @@ func mountSleepLifecycleRoutes(
 			}
 			admission.woke = &PostWakeResponse{Epoch: req.Epoch, DatabaseResumed: true, MattermostResumed: true, ReplayedPosts: mmRes.ReplayedEvents}
 		}
-		// The plugin can acknowledge resume despite reconnect timing out.
+		// Connectivity is a live probe. A failure does not invalidate completed
+		// replay work, even if it happens on a later duplicate wake.
 		status, err := rpc.MattermostStatus(r.Context())
 		if err != nil || coachConfirmedAt(status, opts.Lifecycle.BuilderSlug) < req.SleptAtMs {
-			admission.woke = nil
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "Mattermost Coach connection not confirmed"})
 			return
 		}
