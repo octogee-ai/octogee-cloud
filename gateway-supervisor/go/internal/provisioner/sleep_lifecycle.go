@@ -331,12 +331,14 @@ type sleepAdmission struct {
 // Keep the original cursor and each outstanding restore step until wake or
 // rollback completes. A transient RPC failure must not discard the checkpoint.
 type sleepCheckpoint struct {
-	epoch      int64
-	force      bool
-	id         string
-	prepared   *PrepareSleepResponse
-	database   bool
-	mattermost MattermostResumeParams
+	epoch               int64
+	force               bool
+	id                  string
+	unresolvedRequestID string
+	waking              bool
+	prepared            *PrepareSleepResponse
+	database            bool
+	mattermost          MattermostResumeParams
 }
 
 func (a *sleepAdmission) enter(w http.ResponseWriter, opts ServerOptions, lookup func(string) string, epoch int64, preparing bool) bool {
@@ -353,12 +355,11 @@ func (a *sleepAdmission) enter(w http.ResponseWriter, opts ServerOptions, lookup
 		writeJSON(w, conflict, map[string]any{"ready": false, "error": "sleep transition in progress"})
 		return false
 	}
-	stale := epoch < a.epoch || (preparing && epoch == a.epoch && a.pending == nil)
+	stale := epoch < a.epoch || (preparing && epoch == a.epoch && (a.pending == nil || a.pending.waking))
 	if a.pending != nil && epoch < a.pending.epoch {
 		stale = true
 	}
-	overlapping := preparing && a.pending != nil && epoch > a.pending.epoch && a.pending.prepared != nil
-	if stale || overlapping {
+	if stale {
 		a.mu.Unlock()
 		writeJSON(w, conflict, map[string]any{"ready": false, "error": "sleep epoch does not match"})
 		return false
@@ -366,8 +367,23 @@ func (a *sleepAdmission) enter(w http.ResponseWriter, opts ServerOptions, lookup
 	return true
 }
 
-func (c *sleepCheckpoint) resume(ctx context.Context, rpc GatewayRPCClient) error {
-	if c != nil && c.id != "" {
+// A lost prepare reply can hide a committed lease. Only a retry with the
+// original idempotency key can recover its ID while ordinary RPCs are barred.
+func (c *sleepCheckpoint) releaseLease(ctx context.Context, rpc GatewayRPCClient) error {
+	if c.unresolvedRequestID != "" {
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		lease, err := rpc.GatewaySuspendPrepare(probeCtx, c.unresolvedRequestID)
+		if err != nil {
+			return err
+		}
+		if lease.SuspensionID == "" && lease.Status != "busy" {
+			return errors.New("unresolved OpenClaw suspension")
+		}
+		c.id = lease.SuspensionID
+		c.unresolvedRequestID = ""
+	}
+	if c.id != "" {
 		if err := rpc.GatewaySuspendResume(ctx, c.id); err != nil {
 			return err
 		}
@@ -376,31 +392,61 @@ func (c *sleepCheckpoint) resume(ctx context.Context, rpc GatewayRPCClient) erro
 	return nil
 }
 
-// The caller may already have disconnected. Finish in reverse order and
-// remember partial progress so another prepare can recover before preflight.
-func (a *sleepAdmission) rollback(ctx context.Context, rpc GatewayRPCClient) error {
+// Wake and rollback share a checkpoint so a later prepare can finish either
+// operation without repeating completed steps or losing the replay cursor.
+func (a *sleepAdmission) restore(ctx context.Context, rpc GatewayRPCClient) error {
 	c := a.pending
-	if c == nil {
-		return nil
-	}
 	c.prepared = nil
-	recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-	if err := c.resume(recoverCtx, rpc); err != nil {
-		return err
+	if err := c.releaseLease(ctx, rpc); err != nil {
+		return fmt.Errorf("gateway admission did not resume: %w", err)
 	}
 	if c.database {
-		if db, err := rpc.DatabaseResume(recoverCtx); err != nil || !db.Resumed {
-			return errors.Join(errors.New("database rollback failed"), err)
+		if db, err := rpc.DatabaseResume(ctx); err != nil || !db.Resumed {
+			return errors.Join(errors.New("database resume failed"), err)
 		}
 		c.database = false
 	}
-	resumed, err := rpc.ChannelsMattermostResume(recoverCtx, c.mattermost)
+	resumed, err := rpc.ChannelsMattermostResume(ctx, c.mattermost)
 	if err != nil || !resumed.Resumed || resumed.ChannelsChecked <= 0 {
-		return errors.Join(errors.New("Mattermost rollback failed"), err)
+		return errors.Join(errors.New("Mattermost resume failed"), err)
+	}
+	if c.waking {
+		a.woke = &PostWakeResponse{Epoch: c.epoch, DatabaseResumed: true, MattermostResumed: true, ReplayedPosts: resumed.ReplayedEvents}
 	}
 	a.pending = nil
 	return nil
+}
+
+func (a *sleepAdmission) rollback(ctx context.Context, rpc GatewayRPCClient) error {
+	if a.pending == nil {
+		return nil
+	}
+	// Fleet may already have disconnected.
+	recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	return a.restore(recoverCtx, rpc)
+}
+
+func (a *sleepAdmission) beginWake(req PostWakeRequest) {
+	if a.woke != nil && a.woke.Epoch == req.Epoch {
+		return
+	}
+	if a.pending == nil {
+		// A cold boot has no in-memory lease, but still needs both restores.
+		a.pending = &sleepCheckpoint{database: true}
+	}
+	c := a.pending
+	if !c.waking {
+		c.waking = true
+		c.prepared = nil
+		c.mattermost.SinceMs = req.SleptAtMs
+		if req.LastSeenPostByChannel != nil {
+			c.mattermost.LastSeenPostByChannel = req.LastSeenPostByChannel
+		}
+		c.mattermost.ImmediateReconnect = true
+	}
+	c.epoch = req.Epoch
+	a.epoch = req.Epoch
 }
 
 // Only gateway.suspend.* is admitted after prepare. Close the Mattermost
@@ -458,15 +504,13 @@ func (a *sleepAdmission) prepare(ctx context.Context, rpc GatewayRPCClient, req 
 	requestID := PrepareSleepJobID(req.Epoch, req.GatewayID)
 	lease, err := rpc.GatewaySuspendPrepare(ctx, requestID)
 	if err != nil {
-		// A lost reply may hide a committed lease. The request ID is
-		// idempotent and cannot acquire another caller's suspension.
-		var wire *OpenclawWireError
-		if errors.As(err, &wire) && wire.Code != "rpc-error" {
-			recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			lease, _ = rpc.GatewaySuspendPrepare(recoverCtx, requestID)
-		}
+		// Retain the key across failed recovery probes. A server refusal is
+		// definitive, while a disconnect or timeout can hide an acquired lease.
 		a.pending.id = lease.SuspensionID
+		var wire *OpenclawWireError
+		if lease.SuspensionID == "" && (!errors.As(err, &wire) || wire.Code != "rpc-error") {
+			a.pending.unresolvedRequestID = requestID
+		}
 		return resp, nil, err
 	}
 	a.pending.id = lease.SuspensionID
@@ -548,9 +592,9 @@ func mountSleepLifecycleRoutes(
 		}
 		defer admission.mu.Unlock()
 
-		// A failed rollback can leave ordinary RPCs unavailable. Finish it before
-		// probing sessions, even if Fleet has advanced to another idle epoch.
-		if admission.pending != nil && admission.pending.prepared == nil {
+		// A higher epoch supersedes an abandoned preparation. Restore it or
+		// any interrupted wake before probing activity or returning a clean 409.
+		if c := admission.pending; c != nil && (c.prepared == nil || req.Epoch > c.epoch) {
 			if err := admission.rollback(r.Context(), rpc); err != nil {
 				logFn(fmt.Sprintf("[sleep-lifecycle] pending rollback failed: %v", err))
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "sleep rollback failed"})
@@ -717,6 +761,8 @@ func mountSleepLifecycleRoutes(
 		}
 		edgeBaseURL := resolveEdgeBaseURL(opts, lookup)
 
+		admission.beginWake(req)
+
 		// Step 1: Re-read Pod UID from Downward API file and re-bind ProcessGate & ReadinessGate.
 		podUID := identity.CurrentPodUID(lookup)
 		if podUID != "" {
@@ -771,31 +817,12 @@ func mountSleepLifecycleRoutes(
 
 		// A lost wake response must not replay messages or schedules twice.
 		// Recheck live connectivity and service health even on retries.
-		if admission.woke == nil || admission.woke.Epoch != req.Epoch {
-			if err := admission.pending.resume(r.Context(), rpc); err != nil {
-				logFn(fmt.Sprintf("[sleep-lifecycle] gateway.suspend.resume failed: %v", err))
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "gateway admission did not resume"})
+		if admission.pending != nil {
+			if err := admission.restore(r.Context(), rpc); err != nil {
+				logFn(fmt.Sprintf("[sleep-lifecycle] post-wake restore failed: %v", err))
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "gateway restore failed"})
 				return
 			}
-			admission.pending = nil
-			admission.epoch = req.Epoch
-			dbRes, err := rpc.DatabaseResume(r.Context())
-			if err != nil || !dbRes.Resumed {
-				logFn(fmt.Sprintf("[sleep-lifecycle] post-wake database.resume failed: err=%v resumed=%v", err, dbRes.Resumed))
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "database resume failed"})
-				return
-			}
-			mmRes, err := rpc.ChannelsMattermostResume(r.Context(), MattermostResumeParams{
-				SinceMs:               req.SleptAtMs,
-				LastSeenPostByChannel: req.LastSeenPostByChannel,
-				ImmediateReconnect:    true,
-			})
-			if err != nil || !mmRes.Resumed || mmRes.ChannelsChecked <= 0 {
-				logFn(fmt.Sprintf("[sleep-lifecycle] post-wake channels.mattermost.resume failed: err=%v resumed=%v", err, mmRes.Resumed))
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "mattermost resume failed"})
-				return
-			}
-			admission.woke = &PostWakeResponse{Epoch: req.Epoch, DatabaseResumed: true, MattermostResumed: true, ReplayedPosts: mmRes.ReplayedEvents}
 		}
 		// Connectivity is a live probe. A failure does not invalidate completed
 		// replay work, even if it happens on a later duplicate wake.

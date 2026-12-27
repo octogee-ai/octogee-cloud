@@ -18,20 +18,30 @@ type sleepRetryRPC struct {
 	status               string
 	resumeErr, statusErr error
 	edgeBusy             bool
+	lostReplies          int
+	requests             []string
 }
 
-func (r *sleepRetryRPC) GatewaySuspendPrepare(context.Context, string) (GatewaySuspension, error) {
+func (r *sleepRetryRPC) GatewaySuspendPrepare(_ context.Context, requestID string) (GatewaySuspension, error) {
 	r.record("gateway.suspend.prepare")
+	r.requests = append(r.requests, requestID)
+	if r.lostReplies > 0 {
+		r.lostReplies--
+		return GatewaySuspension{}, &OpenclawWireError{Code: "timeout", Message: "lost reply"}
+	}
 	return GatewaySuspension{Status: "ready", SuspensionID: "lease"}, nil
 }
+
 func (r *sleepRetryRPC) GatewaySuspendStatus(context.Context, string) (GatewaySuspension, error) {
 	r.record("gateway.suspend.status")
 	return GatewaySuspension{Status: r.status, ExpiresAtMs: time.Now().Add(time.Minute).UnixMilli()}, nil
 }
+
 func (r *sleepRetryRPC) GatewaySuspendResume(context.Context, string) error {
 	r.record("gateway.suspend.resume")
 	return r.resumeErr
 }
+
 func (r *sleepRetryRPC) MattermostStatus(ctx context.Context) (any, error) {
 	if r.statusErr != nil {
 		r.record("channels.status")
@@ -73,7 +83,7 @@ func newSleepRetryHandler(t *testing.T) (*sleepRetryRPC, func(string, int64, boo
 		var body any = PrepareSleepRequest{Epoch: epoch, GatewayID: "gw", Force: force}
 		if path == PostWakePath {
 			job = PostWakeJobID(epoch, "gw")
-			body = PostWakeRequest{Epoch: epoch, GatewayID: "gw", SleptAtMs: 1000, WokeAtMs: 2000}
+			body = PostWakeRequest{Epoch: epoch, GatewayID: "gw", SleptAtMs: 950, WokeAtMs: 2000, LastSeenPostByChannel: map[string]string{"channel": "wake-cursor"}}
 		}
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, signedLifecycleRequest(t, priv, path, job, body))
@@ -149,6 +159,67 @@ func TestSleepLifecycleRetry(t *testing.T) {
 			call(PrepareSleepPath, 1, false, http.StatusConflict)
 			if !slices.Equal(rpc.callOrder, rollback) {
 				t.Fatalf("unsafe cached preparation must be unwound: %v", rpc.callOrder)
+			}
+		})
+	}
+}
+
+func TestSleepLifecycleRecovery(t *testing.T) {
+	t.Run("superseded-prepare", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		call(PrepareSleepPath, 1, false, http.StatusOK)
+		rpc.callOrder = nil
+		call(PrepareSleepPath, 2, false, http.StatusOK)
+		want := []string{"gateway.suspend.resume", "database.resume", "channels.mattermost.resume", "sessions.list"}
+		if len(rpc.callOrder) < len(want) || !slices.Equal(rpc.callOrder[:len(want)], want) || len(rpc.requests) != 2 || rpc.requests[1] != PrepareSleepJobID(2, "gw") {
+			t.Fatalf("new epoch failed to recover abandoned suspension before preflight: %v %v", rpc.callOrder, rpc.requests)
+		}
+		call(PostWakePath, 1, false, http.StatusConflict)
+	})
+	for _, name := range []string{"interrupted-wake", "interrupted-cold-wake", "interrupted-db-wake"} {
+		t.Run(name, func(t *testing.T) {
+			rpc, call := newSleepRetryHandler(t)
+			if name != "interrupted-cold-wake" {
+				call(PrepareSleepPath, 1, false, http.StatusOK)
+			}
+			want := []string{"channels.mattermost.resume", "sessions.list"}
+			if name == "interrupted-db-wake" {
+				rpc.dbResumeErr = errors.New("database unavailable")
+				want = append([]string{"database.resume"}, want...)
+			} else {
+				rpc.mmResumeErr = errors.New("replay unavailable")
+			}
+			call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+			rpc.callOrder = nil
+			rpc.mmResumeErr = nil
+			rpc.dbResumeErr = nil
+			rpc.edgeBusy = true
+			call(PrepareSleepPath, 2, false, http.StatusConflict)
+			if len(rpc.callOrder) < len(want) || !slices.Equal(rpc.callOrder[:len(want)], want) {
+				t.Fatalf("clean deferral requires completing interrupted wake first: %v", rpc.callOrder)
+			}
+			if p := rpc.mmResumeParams[len(rpc.mmResumeParams)-1]; p.SinceMs != 950 || p.LastSeenPostByChannel["channel"] != "wake-cursor" {
+				t.Fatalf("lost wake checkpoint: %+v", p)
+			}
+		})
+	}
+	for _, path := range []string{PrepareSleepPath, PostWakePath} {
+		name := "lost-replies-prepare"
+		if path == PostWakePath {
+			name = "lost-replies-wake"
+		}
+		t.Run(name, func(t *testing.T) {
+			rpc, call := newSleepRetryHandler(t)
+			rpc.lostReplies = 2
+			call(PrepareSleepPath, 1, false, http.StatusServiceUnavailable)
+			if slices.Contains(rpc.callOrder, "database.resume") || len(rpc.requests) != 2 {
+				t.Fatalf("uncertain lease admitted ordinary RPCs before resolution: %v", rpc.callOrder)
+			}
+			rpc.callOrder = nil
+			call(path, 2, false, http.StatusOK)
+			want := []string{"gateway.suspend.prepare", "gateway.suspend.resume", "database.resume", "channels.mattermost.resume"}
+			if len(rpc.callOrder) < len(want) || !slices.Equal(rpc.callOrder[:len(want)], want) || len(rpc.requests) < 3 || rpc.requests[2] != PrepareSleepJobID(1, "gw") {
+				t.Fatalf("lost original request identity or restore order: %v %v", rpc.callOrder, rpc.requests)
 			}
 		})
 	}
