@@ -252,10 +252,11 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		}
 		return nil
 	}
-	if root.LiveRelease == nil && rt.Release == 0 && rt.Lifecycle == "provisioning" && root.Allocation != nil && strings.HasPrefix(root.Allocation.LeaseID, "operator-") {
+	if root.LiveRelease == nil && rt.Release == 0 && rt.Lifecycle == "provisioning" && root.Allocation != nil {
 		// A paused or detached first boot cannot authorize a start. Persist the
-		// actual provider observation independently of restart eligibility.
-		if root.DesiredStatus == "paused" || vm.Status == "TERMINATED" && rt.VM["status"] != vm.Status {
+		// actual provider observation independently of restart eligibility. A
+		// paused request keeps failing, because nothing parks its computer.
+		if root.DesiredStatus == "paused" && strings.HasPrefix(root.Allocation.LeaseID, "operator-") || vm.Status == "TERMINATED" && rt.VM["status"] != vm.Status {
 			return d.recordVM(ctx, root, vm, "observe")
 		}
 		if vm.Status == "TERMINATED" {
@@ -591,16 +592,24 @@ func activeVMStopped(root platformstate.GatewayRoot, rt *platformstate.FleetRegi
 		(rt.VM["stopReason"] == nil || rt.VM["stopReason"] == "preempted" || rt.VM["stopReason"] == startRefused) && vm.Status == "TERMINATED" && vm.ID == rt.VM["instanceId"] && vm.Zone == rt.VM["zone"] && vm.Name == rt.VM["instanceName"]
 }
 
-func firstSpotOwnerRefusal(root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord) string {
-	switch {
-	case checkVMStorage(root, u) != nil:
+// Every start gives a request a new startup deadline. Stop restarting in time
+// for a computer that never stays up to reach that deadline.
+const requestedRestartWindow = 30 * time.Minute
+
+func firstSpotOwnerRefusal(root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord, now time.Time) string {
+	if checkVMStorage(root, u) != nil {
 		return "home storage does not match"
+	}
+	operated, provisionedAt := strings.HasPrefix(root.Allocation.LeaseID, "operator-"), number(u.ActivationLease["provisionedAt"])
+	switch {
 	case u.Gateway == nil:
 		return "no current gateway"
-	case u.OpenClaw.ManagedBy != "operator":
+	case operated && u.OpenClaw.ManagedBy != "operator":
 		return "not managed by an operator"
-	case !migration.ActivationLeaseSettled(u.ActivationLease):
+	case operated && !migration.ActivationLeaseSettled(u.ActivationLease):
 		return "computer request is not settled"
+	case !operated && (provisionedAt < 1 || now.Sub(time.UnixMilli(provisionedAt)) > requestedRestartWindow):
+		return "computer request is too old"
 	case u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active":
 		return "account is not active"
 	case u.Home.Computer != nil:
@@ -622,12 +631,14 @@ func firstSpotOwnerRefusal(root platformstate.GatewayRoot, u *platformstate.Plat
 }
 
 // restartFirstSpot is intentionally separate from assigned-owner recovery.
-// Only an unstarted operator move authorizes starting this same interrupted
-// guest. Never replace it, change its scheduling class, or admit it here.
+// Only an unstarted operator move, or the request that created it, authorizes
+// starting this same interrupted guest. Never replace it, change its scheduling
+// class, or admit it here.
 func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) error {
 	id, uid, slug, a := root.GatewayID, value(root.OwnerUID), value(root.BuilderSlug), root.Allocation
+	operated := strings.HasPrefix(a.LeaseID, "operator-")
 	if root.DesiredStatus != "running" || root.DesiredRelease != 1 || root.LatestRelease != 1 || !activeVMStopped(root, rt, vm) ||
-		!strings.HasPrefix(a.LeaseID, "operator-") || a.Generation != 1 || a.ClaimedByUID != uid || a.EphemeralHomeGiB != nil ||
+		operated && a.Generation != 1 || a.LeaseID == "" || a.Generation < 1 || a.ClaimedByUID != uid || a.EphemeralHomeGiB != nil ||
 		rt.RetiredAt != nil || rt.VMHome != nil || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) ||
 		rt.VMInstance["gatewayId"] != id || rt.VMSpec["provisioningModel"] != "SPOT" || rt.VM["provisioningModel"] != "SPOT" ||
 		rt.VMImages != nil || rt.OpenClawHealthyBuild != nil || rt.Heartbeat["lastHeartbeatAt"] != nil || rt.Heartbeat["startedAt"] != nil {
@@ -683,7 +694,7 @@ func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platfo
 			if !empty {
 				return errors.New("first Spot computer already has an assignment")
 			}
-			if reason := firstSpotOwnerRefusal(root, user); reason != "" {
+			if reason := firstSpotOwnerRefusal(root, user, d.now()); reason != "" {
 				return errors.New("first Spot owner no longer eligible: " + reason)
 			}
 			sourceID := user.Gateway.GatewayID
@@ -700,6 +711,11 @@ func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platfo
 				len(rows) != 1 || rows[0].GatewayID != sourceID || rows[0].State != "serving" || rows[0].Slug != slug || rows[0].SharedSurgeForwardRecovery != nil {
 				return errors.New("first Spot shared source changed")
 			}
+			if !operated {
+				if e = firstSource(ctx, tx, root, user); e != nil {
+					return e
+				}
+			}
 			ops, e := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 			if e != nil {
 				return e
@@ -710,7 +726,7 @@ func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platfo
 				if !slices.Contains(keys, "g:"+id) && !slices.Contains(keys, "u:"+uid) && value(op.InputUID) != uid {
 					continue
 				}
-				if opRevision != "" || op.Kind != "migrate-user" || op.Status != "pending" || op.StartedAt != nil || op.FirstStartedAt != nil || op.CompletedAt != nil ||
+				if !operated || opRevision != "" || op.Kind != "migrate-user" || op.Status != "pending" || op.StartedAt != nil || op.FirstStartedAt != nil || op.CompletedAt != nil ||
 					op.CancellationRequestedAt != nil || op.SupersededBy != nil || op.StallPark != nil || op.SchedulerHandoff != nil || op.SourceTransferExecution != nil ||
 					len(op.Steps) != 0 || op.CreatedAt != root.CreatedAt || value(op.CreatedBy) != root.CreatedBy || value(op.GatewayID) != id || value(op.InputUID) != uid ||
 					!reflect.DeepEqual(op.Input, map[string]any{"uid": uid, "userSlug": slug, "source": "operator-isolated-gateway", "fromGatewayId": sourceID, "toGatewayId": id}) {
@@ -718,7 +734,7 @@ func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platfo
 				}
 				opRevision = op.Revision
 			}
-			if opRevision == "" {
+			if operated && opRevision == "" {
 				return errors.New("first Spot boot lacks pending operator move")
 			}
 			tasks, e := tx.MigrationTasks.ListByStatus(ctx, []string{"pending", "running"})
