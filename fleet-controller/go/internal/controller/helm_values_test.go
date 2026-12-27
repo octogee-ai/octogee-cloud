@@ -128,7 +128,11 @@ func TestRenderRequiresActiveTestRegistry(t *testing.T) {
 		if err == nil || len(raw) != 0 {
 			t.Fatal("invalid registry accepted")
 		}
-		if !strings.Contains(doc, "../other") && !strings.Contains(err.Error(), "missing active test deployment target") {
+		want := "missing active test deployment target"
+		if strings.Contains(doc, "../other") {
+			want = "invalid artifact registry coordinates"
+		}
+		if err.Error() != want {
 			t.Fatal(err)
 		}
 	}
@@ -175,5 +179,63 @@ test "$GOOGLE_APPLICATION_CREDENTIALS" = "$PWD/test fixture.json" && test "$OCTO
 	cmd.Env = []string{"HOME=" + dir, "PATH=" + dir + ":/usr/bin:/bin", "GOOGLE_APPLICATION_CREDENTIALS=test fixture.json", "OCTOGEE_DEPLOYMENT_TARGETS=targets.json"}
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("relative caller paths: %v %s", err, output)
+	}
+}
+
+func TestRenderSelectedRegistry(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "targets.json")
+	const targets = `{"activeTargets":{"test":"current"},"targets":{"current":{"environment":"test","lifecycle":"active","artifactRegistry":{"projectId":"test","location":"us-central1","repository":"octogee-gateway-runtime"}}}}`
+	if err := os.WriteFile(file, []byte(targets), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sha, native := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	const root = "us-central1-docker.pkg.dev/test/"
+	images := []string{"octogee-project-runner", "octogee-api", "llm-broker", "glm-controller"}
+	legacy := makeReleaseFixture(t, sha, root+legacyGatewayRepository, native, "1", "2", "3", images...)
+	for _, tc := range []struct {
+		name, version, ref string
+		reject             bool
+	}{
+		{"only retired repository", "2026.12.13", "", true},
+		{"unset", "2026.12.13", "", false},
+		{"main", "2026.12.13", "main", false},
+		{"tag", "2026.12.13", "v2026.12.13", false},
+		{"wrong tag", "2026.12.13", "v2026.12.12", true},
+		{"prerelease", "2026.12.13-rc.1", "v2026.12.13-rc.1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := makeVersionedRelease(t, sha, root+splitGatewayRuntimeRepository, native, tc.version, tc.ref, "1", "2", "3", images...)
+			primary := &fx
+			if tc.name == "only retired repository" {
+				primary = nil
+			}
+			previous := http.DefaultTransport
+			defer func() { http.DefaultTransport = previous }()
+			http.DefaultTransport = registryTransport(func(r *http.Request) (*http.Response, error) {
+				if resp, ok := serveReleaseFixture(splitGatewayRuntimeRepository, sha, primary, r); ok {
+					return resp, nil
+				}
+				t.Errorf("unexpected registry request %s", r.URL.Path)
+				if resp, ok := serveReleaseFixture(legacyGatewayRepository, sha, &legacy, r); ok {
+					return resp, nil
+				}
+				return nil, errors.New("unexpected registry request")
+			})
+			raw, err := RenderReleaseHelmValues(t.Context(), file, sha, compute.StaticTokenProvider{Token: "fixture"})
+			switch {
+			case primary == nil:
+				if err == nil || !isRegistryNotFound(err) || len(raw) != 0 {
+					t.Fatal("expected active registry miss", err)
+				}
+			case tc.reject:
+				if err == nil || err.Error() != "invalid OpenClaw upstream ref" || len(raw) != 0 {
+					t.Fatal("expected upstream rejection", err)
+				}
+			default:
+				if err != nil || !strings.Contains(string(raw), root+splitGatewayRuntimeRepository+"/octogee-gateway") {
+					t.Fatal("expected active registry images", err)
+				}
+			}
+		})
 	}
 }

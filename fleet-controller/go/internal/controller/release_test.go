@@ -36,6 +36,11 @@ type releaseFixture struct {
 
 func makeReleaseFixture(t *testing.T, sha, repoURL, openclawSHA string, gwChar, builderChar, edgeChar string, images ...string) releaseFixture {
 	t.Helper()
+	return makeVersionedRelease(t, sha, repoURL, openclawSHA, "2026.12.13", "", gwChar, builderChar, edgeChar, images...)
+}
+
+func makeVersionedRelease(t *testing.T, sha, repoURL, openclawSHA, version, ref, gwChar, builderChar, edgeChar string, images ...string) releaseFixture {
+	t.Helper()
 	gwDigest := "sha256:" + strings.Repeat(gwChar, 64)
 	builderDigest := "sha256:" + strings.Repeat(builderChar, 64)
 	edgeDigest := "sha256:" + strings.Repeat(edgeChar, 64)
@@ -44,10 +49,11 @@ func makeReleaseFixture(t *testing.T, sha, repoURL, openclawSHA string, gwChar, 
 		platform[name] = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(name)))
 	}
 	payload, err := json.Marshal(map[string]any{
-		"sourceSha":         sha,
-		"repository":        repoURL,
-		"openclawVersion":   "2026.12.13",
-		"openclawSourceSha": openclawSHA,
+		"sourceSha":           sha,
+		"repository":          repoURL,
+		"openclawVersion":     version,
+		"openclawUpstreamRef": ref,
+		"openclawSourceSha":   openclawSHA,
 		"surfaces": map[string]any{
 			"gateway": map[string]string{
 				"octogee-gateway":         gwDigest,
