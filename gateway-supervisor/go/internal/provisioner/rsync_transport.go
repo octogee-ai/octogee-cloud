@@ -34,6 +34,7 @@ const (
 	migrationTransferTimeout = 330 * time.Second
 	migrationServerName      = "octogee-migration"
 	rsyncBin                 = "/usr/bin/rsync"
+	rsyncFilesVanished       = 24
 )
 
 type transferCredentials struct{ user, key string }
@@ -484,7 +485,10 @@ func runAuthenticatedReceiver(ctx context.Context, conn *tls.Conn, clientBR *buf
 	_ = conn.Close()
 	_ = local.Close()
 	<-copied
-	return errors.Join(sendErr, cmd.Wait())
+	if sendErr != nil {
+		return errors.Join(sendErr, cmd.Wait())
+	}
+	return cmd.Wait()
 }
 
 var transferHost = regexp.MustCompile("^[A-Za-z0-9.-]{1,253}$")
@@ -545,7 +549,18 @@ func (d transferDestination) push(ctx context.Context, mode string, sources []so
 	cmd.Stdin = strings.NewReader(list)
 	cmd.Dir = root
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "USER=" + d.credentials.user, "LOGNAME=" + d.credentials.user, "RSYNC_CONNECT_PROG=" + sourcetransferstage.RsyncTLSConnectProgram(cert, d.host, d.port)}
-	return cmd.Run()
+	err = cmd.Run()
+	if mode == "pre" && filesVanished(err) {
+		return nil
+	}
+	return err
+}
+
+// Rsync reports this code only when everything else was copied. The owner still
+// works during a pre-copy, and the final copy settles what changed.
+func filesVanished(err error) bool {
+	exit, ok := err.(*exec.ExitError)
+	return ok && exit.ExitCode() == rsyncFilesVanished
 }
 
 func transferBind(local net.Addr, port string) (netip.AddrPort, error) {

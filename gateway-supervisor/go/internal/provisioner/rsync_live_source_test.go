@@ -188,10 +188,7 @@ func TestSourceCheckOutlastsAPlatformRestart(t *testing.T) {
 			return http.StatusServiceUnavailable, `{"error":"runtime_model_policy_unavailable"}`, nil
 		},
 		"refused connection": func() (int, string, error) { return 0, "", syscall.ECONNREFUSED },
-		"timeout": func() (int, string, error) {
-			time.Sleep(5 * time.Second)
-			return 0, "", context.DeadlineExceeded
-		},
+		"no answer":          func() (int, string, error) { return 0, "", context.DeadlineExceeded },
 	} {
 		for _, mode := range []string{"keys", "pre"} {
 			t.Run(name+" "+mode, func(t *testing.T) {
@@ -254,23 +251,38 @@ func TestSourceCheckStillRefusesAChangeDuringAnOutage(t *testing.T) {
 	})
 }
 
-// The owner is paused during the final copy, so it must not wait here.
-func TestFinalSourceCheckReadsThePlatformOnce(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		reads := 0
-		f := newSignedTransfer(t, func(path string) (int, string, error) {
-			if path != "/internal/fleet/user-snapshot" {
-				return 0, "", nil
-			}
-			reads++
-			return http.StatusServiceUnavailable, "{}", nil
-		})
-		start := time.Now()
-		_, err := f.from.transferClaim(t.Context(), transferScope{"mig", "alice", "final"}, true)
-		if err == nil || reads != 1 || time.Since(start) != 0 {
-			t.Fatalf("%d reads in %v: %v", reads, time.Since(start), err)
+func TestPausedOwnerDoesNotWaitForThePlatform(t *testing.T) {
+	export := func(scope transferScope) func(*MigrationHTTPState, context.Context) error {
+		return func(m *MigrationHTTPState, ctx context.Context) error {
+			_, err := m.exportSources(ctx, transferRequest{transferScope: scope})
+			return err
 		}
-	})
+	}
+	for name, read := range map[string]func(*MigrationHTTPState, context.Context) error{
+		"final copy": export(transferScope{"mig", "alice", "final"}),
+		"surge keys": export(transferScope{"surge-src-dst", "alice", "keys"}),
+		"resume": func(m *MigrationHTTPState, ctx context.Context) error {
+			_, err := m.readDelivery(ctx, transferScope{"mig", "alice", "final"}, true, nil)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reads := 0
+				f := newSignedTransfer(t, func(path string) (int, string, error) {
+					if path != "/internal/fleet/user-snapshot" {
+						return 0, "", nil
+					}
+					reads++
+					return http.StatusServiceUnavailable, "{}", nil
+				})
+				start := time.Now()
+				if err := read(f.from, t.Context()); err == nil || reads != 1 || time.Since(start) != 0 {
+					t.Fatalf("%d reads in %v: %v", reads, time.Since(start), err)
+				}
+			})
+		})
+	}
 }
 
 func TestIsolatedTargetOutlastsAPlatformRestart(t *testing.T) {
@@ -289,7 +301,7 @@ func TestIsolatedTargetOutlastsAPlatformRestart(t *testing.T) {
 		if _, err := identity.WriteUserClaim(f.src, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "dst", OwnerUID: "u", BuilderSlug: "alice", ClaimedAt: at, OverlayAppliedAt: &at}); err != nil {
 			t.Fatal(err)
 		}
-		claim, err := target.transferClaim(t.Context(), transferScope{"mig", "alice", "pre"}, false)
+		claim, err := target.awaitClaim(t.Context(), transferScope{"mig", "alice", "pre"}, false)
 		if err != nil || claim.preSource != "src" {
 			t.Fatalf("source %q, %v", claim.preSource, err)
 		}

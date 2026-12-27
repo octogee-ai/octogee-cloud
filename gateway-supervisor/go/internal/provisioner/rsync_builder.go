@@ -311,7 +311,7 @@ func (*provisioningBuilder) Error() string { return "isolated source still provi
 // is still verifying channels. Wait once, before collecting any export
 // paths. Subsequent checks must still fail immediately if work restarts.
 func (m *MigrationHTTPState) initialExportClaim(ctx context.Context, scope transferScope) (transferClaim, error) {
-	first, err := m.transferClaim(ctx, scope, true)
+	first, err := m.awaitClaim(ctx, scope, true)
 	busy, ok := err.(*provisioningBuilder)
 	if !ok {
 		return first, err
@@ -326,7 +326,7 @@ func (m *MigrationHTTPState) initialExportClaim(ctx context.Context, scope trans
 			return transferClaim{}, err
 		}
 	}
-	current, err := m.transferClaim(wait, scope, true)
+	current, err := m.awaitClaim(wait, scope, true)
 	if err != nil {
 		return transferClaim{}, err
 	}

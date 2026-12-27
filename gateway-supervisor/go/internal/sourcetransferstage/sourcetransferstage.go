@@ -486,13 +486,28 @@ func isSqliteStorePath(candidate string) bool {
 	return strings.HasSuffix(candidate, ".sqlite") && !isSqliteVolatileArtifactPath(candidate)
 }
 
+// TreeRefusal is a source that must not be copied. Its code is safe to log.
+type TreeRefusal struct{ Code, reason string }
+
+func (r TreeRefusal) Error() string { return r.reason }
+
 func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, error) {
+	return admitSourceTree(root, slug, sources, false)
+}
+
+// AdmitLiveSourceTree accepts that a working owner removes entries below a
+// source during the check. Only a copy that a later strict one completes may use it.
+func AdmitLiveSourceTree(root, slug string, sources []TransferSource) (int64, int, error) {
+	return admitSourceTree(root, slug, sources, true)
+}
+
+func admitSourceTree(root, slug string, sources []TransferSource, live bool) (int64, int, error) {
 	canonical, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return 0, 0, err
 	}
 	if canonical != filepath.Clean(root) {
-		return 0, 0, errors.New("source root is not canonical")
+		return 0, 0, TreeRefusal{"path", "source root is not canonical"}
 	}
 	var bytesCount int64
 	var filesCount, entriesCount int
@@ -501,7 +516,7 @@ func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, e
 	walk = func(file string) error {
 		entriesCount++
 		if entriesCount > maxFilesLimit {
-			return errors.New("source exceeds entry limit")
+			return TreeRefusal{"limit", "source exceeds entry limit"}
 		}
 		rel, err := filepath.Rel(canonical, file)
 		if err != nil {
@@ -516,7 +531,7 @@ func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, e
 			return err
 		}
 		if info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
-			return errors.New("unsupported source file type")
+			return TreeRefusal{"type", "unsupported source file type"}
 		}
 		if info.IsDir() {
 			children, err := os.ReadDir(file)
@@ -524,7 +539,8 @@ func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, e
 				return err
 			}
 			for _, child := range children {
-				if err := walk(filepath.Join(file, child.Name())); err != nil {
+				err := walk(filepath.Join(file, child.Name()))
+				if err != nil && !(live && errors.Is(err, os.ErrNotExist)) {
 					return err
 				}
 			}
@@ -537,7 +553,7 @@ func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, e
 		bytesCount += info.Size()
 		filesCount++
 		if bytesCount > maxBytesLimit || filesCount > maxFilesLimit {
-			return errors.New("source exceeds transfer limits")
+			return TreeRefusal{"limit", "source exceeds transfer limits"}
 		}
 		return nil
 	}
@@ -554,7 +570,7 @@ func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, e
 			}
 		}
 		if filepath.Clean(src.Cwd) != canonical || !owned || badSegment {
-			return 0, 0, errors.New("foreign source path")
+			return 0, 0, TreeRefusal{"path", "foreign source path"}
 		}
 		cur := canonical
 		for _, p := range parts {
@@ -564,7 +580,7 @@ func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, e
 				return 0, 0, err
 			}
 			if !info.IsDir() {
-				return 0, 0, errors.New("source ancestor is not a directory")
+				return 0, 0, TreeRefusal{"path", "source ancestor is not a directory"}
 			}
 		}
 		if err := walk(filepath.Join(canonical, src.Path)); err != nil {

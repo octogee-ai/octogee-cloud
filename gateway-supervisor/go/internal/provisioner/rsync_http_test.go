@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -90,13 +91,17 @@ func (answer platformAnswers) RoundTrip(r *http.Request) (*http.Response, error)
 		_ = r.Body.Close()
 	}
 	status, body, err := answer(r.URL.Path)
+	if errors.Is(err, context.DeadlineExceeded) {
+		<-r.Context().Done()
+	}
 	if err != nil {
 		return nil, err
 	}
 	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 }
 
-// override may replace a platform answer; status zero keeps the usual one.
+// override may replace a platform answer: status zero keeps the usual one, and
+// context.DeadlineExceeded leaves the request without an answer.
 func newSignedTransfer(t *testing.T, override platformAnswers) signedTransfer {
 	t.Helper()
 	answers := map[string]string{

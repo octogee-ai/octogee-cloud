@@ -2,9 +2,14 @@ package provisioner
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
@@ -22,6 +27,45 @@ type transferClaim struct {
 	builderClaimedAt int64
 	custody          sourcetransferstage.IdentityCustody
 	roster           fleetbroker.AgentAnchorsResponse
+}
+
+const (
+	platformReadLimit   = 10 * time.Second
+	platformRetryPause  = time.Second
+	platformRetryWindow = 30 * time.Second
+)
+
+// awaitClaim serves the keys and pre handlers of a move, whose owner still
+// works, so waiting costs them nothing. A surge pauses its owners before keys.
+// Only an answer decides whether the source changed; a missing one is read again.
+func (m *MigrationHTTPState) awaitClaim(ctx context.Context, scope transferScope, source bool) (transferClaim, error) {
+	if scope.mode != "keys" && scope.mode != "pre" || strings.HasPrefix(scope.migration, "surge-") {
+		return m.transferClaim(ctx, scope, source)
+	}
+	start := time.Now()
+	for first := true; ; first = false {
+		attempt, cancel := context.WithTimeout(ctx, platformReadLimit)
+		claim, err := m.transferClaim(attempt, scope, source)
+		cancel()
+		if !platformUnavailable(err) || time.Since(start) >= platformRetryWindow {
+			return claim, err
+		}
+		if first && m.Log != nil {
+			m.Log("[native-sync] waiting for the platform")
+		}
+		if sleepCtx(ctx, platformRetryPause) != nil {
+			return claim, err
+		}
+	}
+}
+
+func platformUnavailable(err error) bool {
+	var answer *fleetbroker.HTTPError
+	if errors.As(err, &answer) {
+		return answer.Status >= http.StatusInternalServerError
+	}
+	var transport net.Error
+	return errors.As(err, &transport) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // Match the bundled provisioner's two distinct reads. Sources first
@@ -44,7 +88,10 @@ func (m *MigrationHTTPState) transferClaim(ctx context.Context, scope transferSc
 		claim.builderClaimedAt = owner.ClaimedAt
 		if scope.mode == "keys" || scope.mode == "pre" {
 			snap, err := m.Lifecycle.Broker.UserSnapshot(ctx, owner.OwnerUID)
-			if err != nil || snap == nil || snap.UID != owner.OwnerUID || snap.Slug != scope.slug || snap.GatewayID == m.GatewayID || snap.Status != "complete" {
+			if err != nil {
+				return claim, err
+			}
+			if snap == nil || snap.UID != owner.OwnerUID || snap.Slug != scope.slug || snap.GatewayID == m.GatewayID || snap.Status != "complete" {
 				return claim, staleSource
 			}
 			claim.preSource = snap.GatewayID
@@ -166,11 +213,15 @@ func (m *MigrationHTTPState) stillCurrent(scope transferScope, source bool, prev
 		if err != nil {
 			return err
 		}
-		if previous.preSource != now.preSource || previous.heldFor != now.heldFor || previous.assignmentState != now.assignmentState || previous.builderClaimedAt != now.builderClaimedAt || !previous.custody.Equal(now.custody) || !reflect.DeepEqual(previous.roster, now.roster) {
-			return staleSource
-		}
-		return nil
+		return previous.unchanged(now)
 	}
+}
+
+func (previous transferClaim) unchanged(now transferClaim) error {
+	if previous.preSource != now.preSource || previous.heldFor != now.heldFor || previous.assignmentState != now.assignmentState || previous.builderClaimedAt != now.builderClaimedAt || !previous.custody.Equal(now.custody) || !reflect.DeepEqual(previous.roster, now.roster) {
+		return staleSource
+	}
+	return nil
 }
 
 // Capture a single authority for the workspace witness and anchor files.

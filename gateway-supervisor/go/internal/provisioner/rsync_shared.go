@@ -74,11 +74,13 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 	}
 	claim, err := m.transferClaim(ctx, scope, true)
 	if err != nil {
+		phase = authorityRefusal(err, "source-authority-refused")
 		return nil, nil, err
 	}
 	handoff, workspace := m.handoff(scope, claim, m.OpenClawDir)
 	sources, err := m.transferPaths(scope, claim)
 	if err != nil {
+		phase = inventoryRefusal(err)
 		return nil, nil, err
 	}
 	phase = "manifest"
