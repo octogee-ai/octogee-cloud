@@ -40,12 +40,13 @@ type KubeRESTClient interface {
 
 // GatewayPodInfo describes an observed gateway Pod in Kubernetes.
 type GatewayPodInfo struct {
-	Name     string
-	UID      string
-	PodIP    string
-	NodeName string
-	Phase    string
-	Origin   string
+	Name              string
+	UID               string
+	PodIP             string
+	NodeName          string
+	Phase             string
+	Origin            string
+	CreationTimestamp string
 }
 
 // GatewayWorkloadStatus summarizes the live Kubernetes Deployment and Pod state
@@ -82,6 +83,11 @@ func gatewayDeploymentName(gatewayID string) string {
 func deploymentPath(namespace, gatewayID string) string {
 	return "/apis/apps/v1/namespaces/" + url.PathEscape(defaultNamespace(namespace)) +
 		"/deployments/" + url.PathEscape(gatewayDeploymentName(gatewayID))
+}
+
+func replicaSetPath(namespace, name string) string {
+	return "/apis/apps/v1/namespaces/" + url.PathEscape(defaultNamespace(namespace)) +
+		"/replicasets/" + url.PathEscape(name)
 }
 
 func podsCollectionPath(namespace string) string {
@@ -215,6 +221,7 @@ func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespac
 			return GatewayWorkloadStatus{}, fmt.Errorf("list pods for gateway %s: %w", gatewayID, err)
 		}
 		var readyPod *GatewayPodInfo
+		var readyPodObj kube.K8sObject
 		for _, item := range list.Items {
 			if isPodRunningOrPending(item) {
 				status.ActivePods++
@@ -224,13 +231,22 @@ func InspectGatewayWorkload(ctx context.Context, client KubeRESTClient, namespac
 					info.Origin = edgeOriginForPodIP(info.PodIP, edgePort)
 					cp := info
 					readyPod = &cp
+					readyPodObj = item
 				} else if readyPod.Name != info.Name || readyPod.UID != info.UID {
 					status.AmbiguousRollout = true
 				}
 			}
 		}
-		if !status.AmbiguousRollout {
-			status.ReadyPod = readyPod
+		if !status.AmbiguousRollout && readyPod != nil {
+			owned, ownErr := verifyPodOwnedByDeployment(ctx, client, ns, gatewayID, readyPodObj, status)
+			if ownErr != nil {
+				return GatewayWorkloadStatus{}, ownErr
+			}
+			if !owned {
+				status.AmbiguousRollout = true
+			} else {
+				status.ReadyPod = readyPod
+			}
 		}
 
 		// Re-read the Deployment and confirm neither existence, replicas, UID,
@@ -311,16 +327,78 @@ func WaitForGatewayZeroPods(ctx context.Context, client KubeRESTClient, namespac
 	return waitForZeroRunningPods(ctx, client, defaultNamespace(namespace), gatewayID, pollInterval)
 }
 
+func verifyPodOwnedByDeployment(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pod kube.K8sObject, status GatewayWorkloadStatus) (bool, error) {
+	if len(pod.Metadata.OwnerReferences) == 0 {
+		return true, nil
+	}
+	if !status.DeploymentExists {
+		return false, nil
+	}
+	expectedDepName := gatewayDeploymentName(gatewayID)
+	var rsRef *kube.OwnerReference
+	for i := range pod.Metadata.OwnerReferences {
+		ref := &pod.Metadata.OwnerReferences[i]
+		if ref.Kind == "ReplicaSet" {
+			if ref.Controller != nil && *ref.Controller {
+				rsRef = ref
+				break
+			}
+			if rsRef == nil {
+				rsRef = ref
+			}
+		}
+	}
+	if rsRef == nil {
+		for _, ref := range pod.Metadata.OwnerReferences {
+			if ref.Kind == "Deployment" &&
+				(ref.Name == "" || ref.Name == expectedDepName) &&
+				(status.DeploymentUID == "" || strings.TrimSpace(ref.UID) == status.DeploymentUID) {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	rsName := strings.TrimSpace(rsRef.Name)
+	if rsName == "" {
+		return false, nil
+	}
+	var rs kube.K8sObject
+	found, err := client.Get(ctx, replicaSetPath(namespace, rsName), &rs)
+	if err != nil {
+		return false, fmt.Errorf("get replicaset %s/%s: %w", namespace, rsName, err)
+	}
+	if !found {
+		return false, nil
+	}
+	if refUID := strings.TrimSpace(rsRef.UID); refUID != "" && strings.TrimSpace(rs.Metadata.UID) != "" && strings.TrimSpace(rs.Metadata.UID) != refUID {
+		return false, nil
+	}
+	for _, ref := range rs.Metadata.OwnerReferences {
+		if ref.Kind != "Deployment" {
+			continue
+		}
+		if ref.Name != "" && ref.Name != expectedDepName {
+			continue
+		}
+		if status.DeploymentUID != "" && strings.TrimSpace(ref.UID) != status.DeploymentUID {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func extractPodInfo(obj kube.K8sObject) GatewayPodInfo {
 	phase, _ := obj.Status["phase"].(string)
 	podIP, _ := obj.Status["podIP"].(string)
 	nodeName, _ := obj.Spec["nodeName"].(string)
 	return GatewayPodInfo{
-		Name:     obj.Metadata.Name,
-		UID:      obj.Metadata.UID,
-		PodIP:    strings.TrimSpace(podIP),
-		NodeName: strings.TrimSpace(nodeName),
-		Phase:    strings.TrimSpace(phase),
+		Name:              obj.Metadata.Name,
+		UID:               obj.Metadata.UID,
+		PodIP:             strings.TrimSpace(podIP),
+		NodeName:          strings.TrimSpace(nodeName),
+		Phase:             strings.TrimSpace(phase),
+		CreationTimestamp: strings.TrimSpace(obj.Metadata.CreationTimestamp),
 	}
 }
 
