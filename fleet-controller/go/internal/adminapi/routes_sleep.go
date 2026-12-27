@@ -1052,6 +1052,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 	if err != nil {
 		return SleepResponse{}, http.StatusServiceUnavailable, err
 	}
+	nowMs = o.now().UnixMilli()
 	if nextWakeAt != nil && *nextWakeAt <= nowMs {
 		return SleepResponse{}, http.StatusConflict, &SleepHTTPError{Status: http.StatusConflict, Code: "busy", Message: "owner automation due or missing next run time"}
 	}
@@ -1108,7 +1109,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		LastSeenPosts:  prevLastSeen,
 	}
 
-	var lastSeenPosts map[string]string
+	lastSeenPosts := target.LastSeenPosts
 	recoverPrep := func(reason string) {
 		live, err := o.store.CheckSleepPreconditions(ctx, gatewayID)
 		if err != nil || live == nil {

@@ -193,13 +193,15 @@ func TestMattermostRestProxySpeculativeWakeOn2xxMutations(t *testing.T) {
 
 	waker := newRecordingWaker()
 	var onPostCreatedCalls int
+	observations := &MattermostWakeObservations{}
 	proxy := NewMattermostRestProxyHandler(MattermostProxyDeps{
-		Store:          store,
-		SleepWakeStore: store,
-		SleepWaker:     waker,
-		MMInternalURL:  "http://mattermost.octogee.svc.cluster.local:8065",
-		HTTPClient:     mmClient,
-		CredsCache:     credsCache,
+		WakeObservations: observations,
+		Store:            store,
+		SleepWakeStore:   store,
+		SleepWaker:       waker,
+		MMInternalURL:    "http://mattermost.octogee.svc.cluster.local:8065",
+		HTTPClient:       mmClient,
+		CredsCache:       credsCache,
 		OnPostCreated: func(status int, body []byte) {
 			if status == http.StatusCreated && len(body) > 0 {
 				onPostCreatedCalls++
@@ -363,6 +365,40 @@ func TestMattermostRestProxySpeculativeWakeOn2xxMutations(t *testing.T) {
 			t.Error("slow upstream suppressed current post")
 		}
 		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleeping})
+	})
+
+	t.Run("proxy overtakes initial webhook lookup", func(t *testing.T) {
+		const secret = "test-only-webhook-key"
+		initial := time.Now().Add(-time.Second)
+		id := "post1234567890123456789020"
+		at := strconv.FormatInt(initial.UnixMilli(), 10)
+		body := []byte(`{"channelId":"` + chID + `","postId":"` + id + `","event":"posted","occurredAtMs":` + at + `}`)
+		blocked := &blockedChannelStore{sleepWakeProxyFakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
+		h := NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, WakeObservations: observations, Secret: secret, Now: func() time.Time { return initial }})
+		req := httptest.NewRequest(http.MethodPost, "/internal/sleep/mattermost-webhook", bytes.NewReader(body))
+		req.Header.Set(SleepWakeTimestampHeader, at)
+		req.Header.Set(SleepWakeSignatureHeader, signMattermostWakeTest(secret, at, body))
+		done := make(chan int, 1)
+		go func() { rec := httptest.NewRecorder(); h.ServeHTTP(rec, req); done <- rec.Code }()
+		select {
+		case <-blocked.entered:
+		case code := <-done:
+			t.Fatalf("lookup skipped: %d", code)
+		}
+		upstreamBody = `{"id":"` + id + `","channel_id":"` + chID + `","create_at":` + at + `}`
+		proxy.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v4/posts", strings.NewReader("{}")))
+		select {
+		case got := <-waker.ch:
+			if got.OccurredAtMs != initial.UnixMilli()+store.durableOffset {
+				t.Errorf("proxy skipped pending receipt: %d", got.OccurredAtMs)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("missing proxy observation")
+		}
+		close(blocked.release)
+		if code := <-done; code != http.StatusAccepted {
+			t.Errorf("webhook status %d", code)
+		}
 	})
 
 	// Non-2xx responses MUST NOT fire speculative wake.

@@ -477,6 +477,7 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 		r.warn("read schedule before sleep", gwID, err)
 		return "failed"
 	}
+	nowMs = r.now().UnixMilli()
 	if nextWakeAt != nil && *nextWakeAt <= nowMs {
 		return "deferred"
 	}
@@ -522,7 +523,7 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 		LastSeenPosts:  cand.SleepState.LastSeenPosts,
 	}
 
-	var lastSeenPosts map[string]string
+	lastSeenPosts := target.LastSeenPosts
 	recoverPrep := func(reason string) {
 		err := r.store.ResumePreparation(ctx, gwID, epoch, reason, func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState, through int64) error {
 			lease := sleepdriver.PreparationLease{Root: root, ReplayThroughMs: through, State: live, Owner: r.ownerIdentity, GatewayOwner: ownerUID}

@@ -28,6 +28,7 @@ type fakeReaperStore struct {
 	expired                []platformstate.GatewaySleepState
 	dueWakes               []platformstate.GatewaySleepState
 	authoritativeNextWake  *int64
+	onScheduleRead         func()
 	listCandidatesCalls    int
 	beginPrepCalls         int
 	commitSleepingCalls    int
@@ -118,6 +119,9 @@ func (s *fakeReaperStore) GetSleepState(_ context.Context, gatewayID string) (*p
 func (s *fakeReaperStore) ResolveNextScheduledWakeAt(_ context.Context, _, _ string, _ int64) (*int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.onScheduleRead != nil {
+		s.onScheduleRead()
+	}
 	if s.authoritativeNextWake == nil {
 		return nil, nil
 	}
@@ -517,6 +521,16 @@ func TestIdleSleepNoopDriverDoesNothing(t *testing.T) {
 	}
 	if res.Evaluated != 0 || store.listCandidatesCalls != 0 || store.beginPrepCalls != 0 {
 		t.Fatalf("noop driver should not scan or freeze: res=%+v listCalls=%d", res, store.listCandidatesCalls)
+	}
+}
+
+func TestIdleSleepDeadlinePassesDuringScheduleLookup(t *testing.T) {
+	now := int64(2_000_000)
+	due := now + 500
+	store := &fakeReaperStore{candidates: []SleepCandidate{makeIdleCandidate("iso", "builder", now-1_000_000)}, authoritativeNextWake: &due, onScheduleRead: func() { now = due + 1 }}
+	r := NewSleepReaper(SleepReaperDeps{Store: store, Driver: &mockDriver{name: "gke-pod-snapshot"}, Now: func() time.Time { return time.UnixMilli(now) }})
+	if result, err := r.RunIdleSleepTick(t.Context()); err != nil || result.Deferred != 1 || store.beginPrepCalls != 0 {
+		t.Fatalf("lease granted despite overdue work: %+v %v", result, err)
 	}
 }
 
@@ -2332,13 +2346,17 @@ func TestIdleSleepFailedFreezeRespectsCurrentLease(t *testing.T) {
 		owner, status string
 		want          int
 	}{
-		{"leader", "running", 1}, {"successor", "running", 0}, {"leader", "stopped", 0}, {"leader", "stop-during-read", 0},
+		{"leader", "lost-prepare", 1}, {"leader", "running", 1}, {"successor", "running", 0}, {"leader", "stopped", 0}, {"leader", "stop-during-read", 0},
 	} {
 		t.Run(tc.owner+"-"+tc.status, func(t *testing.T) {
 			const now = int64(1798220000000)
 			cand := makeIdleCandidate("iso", "builder", now-20*60_000)
+			cand.SleepState.LastSeenPosts = map[string]string{"dm": "prior"}
 			root := cand.Root
 			root.DesiredStatus = tc.status
+			if tc.status == "lost-prepare" {
+				root.DesiredStatus = "running"
+			}
 			deadline := now + 5000
 			store := &fakeReaperStore{candidates: []SleepCandidate{cand}, roots: map[string]*platformstate.GatewayRoot{"iso": &root},
 				liveStates: map[string]*platformstate.GatewaySleepState{"iso": {GatewayID: "iso", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 11, TransitionOwner: &tc.owner, TransitionDeadlineAt: &deadline}}}
@@ -2354,11 +2372,19 @@ func TestIdleSleepFailedFreezeRespectsCurrentLease(t *testing.T) {
 				}
 			}
 			sup := &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+				if tc.status == "lost-prepare" && req.LastSeenPostByChannel["dm"] != "prior" {
+					t.Errorf("missing prior cursor: %v", req.LastSeenPostByChannel)
+				}
 				if req.SleptAtMs != boundary || req.WokeAtMs != 1798220005000 {
 					t.Errorf("resume from %d, want %d", req.SleptAtMs, boundary)
 				}
 				return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil
 			}}
+			if tc.status == "lost-prepare" {
+				sup.prepareFn = func(sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
+					return sleepdriver.PrepareSleepResponse{}, context.DeadlineExceeded
+				}
+			}
 			reaper := NewSleepReaper(SleepReaperDeps{Store: store, Driver: &mockDriver{name: "gke-pod-snapshot", freezeErr: errors.New("freeze failed")}, Supervisor: sup, OwnerIdentity: "leader", Now: func() time.Time { return time.UnixMilli(now) }})
 			if res, err := reaper.RunIdleSleepTick(t.Context()); err != nil || res.Failed != 1 || sup.postWakeCalls != tc.want || store.abortPrepCalls != tc.want {
 				t.Fatalf("tick=%+v err=%v resumes=%d aborts=%d", res, err, sup.postWakeCalls, store.abortPrepCalls)

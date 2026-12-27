@@ -379,16 +379,17 @@ func main() {
 	}
 	sleepWaker := sleepwake.NewClientFromEnv(os.Getenv, logger)
 	mmProxyDeps := publicroutes.MattermostProxyDeps{
-		ActivityScope:  runtimeDeps.ActivityScope,
-		Store:          mmProxyAdapter,
-		SleepWakeStore: mmProxyAdapter,
-		SleepWaker:     sleepWaker,
-		VerifyToken:    userVerifier,
-		APIPublicURL:   apiPublicURL,
-		MMInternalURL:  mmURL,
-		CredsCache:     publicroutes.NewMMCredsCache(nil),
-		MintLimiter:    middleware.NewRateLimiter(120, time.Minute, nil, logger),
-		Logger:         logger,
+		WakeObservations: &publicroutes.MattermostWakeObservations{},
+		ActivityScope:    runtimeDeps.ActivityScope,
+		Store:            mmProxyAdapter,
+		SleepWakeStore:   mmProxyAdapter,
+		SleepWaker:       sleepWaker,
+		VerifyToken:      userVerifier,
+		APIPublicURL:     apiPublicURL,
+		MMInternalURL:    mmURL,
+		CredsCache:       publicroutes.NewMMCredsCache(nil),
+		MintLimiter:      middleware.NewRateLimiter(120, time.Minute, nil, logger),
+		Logger:           logger,
 	}
 	mmProxyDeps.OnPostCreated = events.postObserver(os.Getenv("PRODUCT_EVENTS_INCLUDE_CHAT_POSTS"))
 	profileAppearanceSource := publicroutes.PlatformStateUserProfileAppearance(userGWAdapter, blobs)
@@ -743,10 +744,11 @@ func main() {
 		Logger:     logger,
 	}))
 	sleepRoutesMux.Handle("/mattermost-webhook", publicroutes.NewSleepMattermostWebhookHandler(publicroutes.SleepMattermostWebhookDeps{
-		Store:      mmProxyAdapter,
-		SleepWaker: sleepWaker,
-		Secret:     os.Getenv(publicroutes.SleepWakeWebhookSecretEnv),
-		Logger:     logger,
+		WakeObservations: mmProxyDeps.WakeObservations,
+		Store:            mmProxyAdapter,
+		SleepWaker:       sleepWaker,
+		Secret:           os.Getenv(publicroutes.SleepWakeWebhookSecretEnv),
+		Logger:           logger,
 	}))
 	routesMux.Handle("/internal/sleep/", stripMount("/internal/sleep", sleepRoutesMux))
 

@@ -497,12 +497,21 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 			t.Errorf("retry moved past preparation: %d %d", rec.Code, waker.count())
 		}
 	})
-	t.Run("retry overtakes channel lookup", func(t *testing.T) {
+	t.Run("retry overtakes channel lookup after unknown channels", func(t *testing.T) {
 		blocked := &blockedChannelStore{sleepWakeProxyFakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
 		before := waker.count()
 		old, initial := h, now
 		defer func() { h, now = old, initial }()
 		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
+		blocked.first.Store(true)
+		for i := 0; i < 1024; i++ {
+			unknown := bytes.ReplaceAll(bodyAwake, []byte(chID), []byte("unknownchannel123456789012"))
+			unknown = bytes.ReplaceAll(unknown, []byte(postID), []byte("post123456789012345678"+strconv.Itoa(1000+i)))
+			if rec := sendSigned(unknown, tsNow, signMattermostWakeTest(secret, tsNow, unknown)); rec.Code != http.StatusAccepted {
+				t.Fatal(rec.Code)
+			}
+		}
+		blocked.first.Store(false)
 		body := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post1234567890123456789015"))
 		sig := signMattermostWakeTest(secret, tsNow, body)
 		cutoff := initial.Add(time.Second).UnixMilli()

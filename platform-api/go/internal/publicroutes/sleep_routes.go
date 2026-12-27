@@ -287,8 +287,66 @@ func NewSleepEdgeTicketVerifyHandler(deps SleepEdgeTicketVerifyDeps) http.Handle
 	})
 }
 
+// MattermostWakeObservations coordinates concurrent REST and webhook
+// deliveries on one API replica. PostgreSQL remains the durable authority.
+type MattermostWakeObservations struct {
+	mu      sync.Mutex
+	pending map[[32]byte]*wakeObservation
+}
+
+type wakeObservation struct {
+	at, expires     time.Time
+	active          int
+	failed, durable bool
+}
+
+func (c *MattermostWakeObservations) reserve(key [32]byte, at, received time.Time) (time.Time, func(durable, failed bool)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending == nil {
+		c.pending = make(map[[32]byte]*wakeObservation)
+	}
+	entry := c.pending[key]
+	if entry != nil && entry.active == 0 && received.After(entry.expires) {
+		delete(c.pending, key)
+		entry = nil
+	}
+	if entry == nil {
+		if len(c.pending) >= 1024 {
+			for k, v := range c.pending {
+				if v.active == 0 && received.After(v.expires) {
+					delete(c.pending, k)
+				}
+			}
+		}
+		if len(c.pending) >= 1024 {
+			return at, func(bool, bool) {}
+		}
+		entry = &wakeObservation{at: at}
+		c.pending[key] = entry
+	}
+	if at.Before(entry.at) {
+		entry.at = at
+	}
+	entry.active++
+	entry.expires = received.Add(2 * mattermostWebhookReplaySkew)
+	return entry.at, func(durable, failed bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		entry.active--
+		entry.durable = entry.durable || durable
+		entry.failed = entry.failed || failed
+		// Unknown channels have no persistence obligation. They must not
+		// displace overlapping requests or retain a slot on completion.
+		if entry.active == 0 && (entry.durable || !entry.failed) {
+			delete(c.pending, key)
+		}
+	}
+}
+
 type SleepMattermostWebhookDeps struct {
-	Store interface {
+	WakeObservations *MattermostWakeObservations
+	Store            interface {
 		MattermostSleepWakeStore
 		PreserveMattermostReceipt(context.Context, string, time.Time, [32]byte) error
 	}
@@ -360,12 +418,10 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 		nowFn = time.Now
 	}
 
-	// A database outage can prevent even the fingerprint insert. Keep a
-	// bounded, per-replica fallback for pending and failed deliveries. Never
-	// acknowledge a webhook on the strength of this cache.
-	var mu sync.Mutex
-	type observation struct{ at, expires time.Time }
-	pending := make(map[[32]byte]observation)
+	observations := deps.WakeObservations
+	if observations == nil {
+		observations = &MattermostWakeObservations{}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
@@ -429,27 +485,10 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 		// Retries can be re-signed or re-encoded. Fingerprint the validated
 		// fields so an old delivery cannot move forward into the next cycle.
 		key := payload.fingerprint()
-		observed := received.Add(-age)
-		mu.Lock()
-		// Reserve before entering the store. Another delivery can race a
-		// blocked first insert, including one that eventually fails.
-		if len(pending) >= 1024 {
-			for k, entry := range pending {
-				if received.After(entry.expires) {
-					delete(pending, k)
-				}
-			}
-		}
-		prior, ok := pending[key]
-		if ok && prior.at.Before(observed) {
-			observed = prior.at
-		}
-		if ok || len(pending) < 1024 {
-			pending[key] = observation{observed, received.Add(2 * mattermostWebhookReplaySkew)}
-		}
-		mu.Unlock()
+		observed, finish := observations.reserve(key, received.Add(-age), received)
 		gwID := resolveMattermostGatewayForWake(r.Context(), deps.Store, nil, payload.ChannelID, "", "")
 		if gwID == "" {
+			finish(false, false)
 			server.WriteJSON(w, http.StatusAccepted, map[string]any{
 				"accepted": true,
 				"woke":     false,
@@ -467,11 +506,7 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 			durable = deps.Store.PreserveMattermostReceipt(save, gwID, observed, key) == nil
 			cancel()
 		}
-		if durable {
-			mu.Lock()
-			delete(pending, key)
-			mu.Unlock()
-		}
+		finish(durable, !durable)
 		if err != nil {
 			w.Header().Set("Retry-After", "1")
 			server.WriteError(w, http.StatusServiceUnavailable, "wake_persistence_failed")

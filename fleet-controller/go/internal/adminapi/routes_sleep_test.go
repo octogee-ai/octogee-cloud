@@ -38,6 +38,7 @@ type fakeSleepWakeStore struct {
 	lastCommitNextWake   *int64
 	lastCommitSnapRef    string
 	lastAbortPrepReason  string
+	eventTimes           []int64
 	beginWakeCalls       int
 	beginWakeFn          func(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	abortWakeCalls       int
@@ -212,7 +213,10 @@ func (s *fakeSleepWakeStore) ResolveNextScheduledWakeAt(_ context.Context, _, _ 
 	return &v, nil
 }
 
-func (s *fakeSleepWakeStore) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, _ int64) (int64, error) {
+func (s *fakeSleepWakeStore) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, eventMs int64) (int64, error) {
+	s.mu.Lock()
+	s.eventTimes = append(s.eventTimes, eventMs)
+	s.mu.Unlock()
 	return s.BeginWake(ctx, gatewayID, owner, nowMs, deadlineMs)
 }
 
@@ -2065,5 +2069,8 @@ func checkStaleWakeJoiner(t *testing.T, blocked bool) {
 	}
 	if a, b := <-stale, <-joined; a != http.StatusAccepted || b != want || driver.restoreCalls.Load() != restores {
 		t.Errorf("stale=%d joined=%d restores=%d", a, b, driver.restoreCalls.Load())
+	}
+	if got := store.eventTimes; len(got) != 2 || got[0] != 1100 || got[1] != 0 {
+		t.Errorf("admission times=%v", got)
 	}
 }

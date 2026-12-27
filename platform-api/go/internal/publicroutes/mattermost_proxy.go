@@ -292,18 +292,19 @@ type MattermostSleepWakeStore interface {
 }
 
 type MattermostProxyDeps struct {
-	ActivityScope  func(context.Context, string, string, string) (map[string]any, error)
-	Store          MattermostProxyStore
-	SleepWakeStore MattermostSleepWakeStore
-	SleepWaker     sleepwake.Waker
-	VerifyToken    middleware.TokenVerifier
-	MMInternalURL  string
-	APIPublicURL   string
-	HTTPClient     *http.Client
-	CredsCache     *MMCredsCache
-	MintLimiter    *middleware.RateLimiter
-	Logger         *servicelogger.Logger
-	OnPostCreated  func(status int, body []byte)
+	WakeObservations *MattermostWakeObservations
+	ActivityScope    func(context.Context, string, string, string) (map[string]any, error)
+	Store            MattermostProxyStore
+	SleepWakeStore   MattermostSleepWakeStore
+	SleepWaker       sleepwake.Waker
+	VerifyToken      middleware.TokenVerifier
+	MMInternalURL    string
+	APIPublicURL     string
+	HTTPClient       *http.Client
+	CredsCache       *MMCredsCache
+	MintLimiter      *middleware.RateLimiter
+	Logger           *servicelogger.Logger
+	OnPostCreated    func(status int, body []byte)
 }
 
 func NewMattermostMintHandler(deps MattermostProxyDeps) http.Handler {
@@ -677,6 +678,10 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				}
 				return
 			}
+			var finish func(bool, bool)
+			if event != nil && deps.WakeObservations != nil {
+				observedAt, finish = deps.WakeObservations.reserve(event.fingerprint(), observedAt, observedAt)
+			}
 			go func() {
 				defer func() { <-wakeQueue }()
 				wakeSlots <- struct{}{}
@@ -685,12 +690,18 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 				defer cancel()
 				gwID := resolveMattermostGatewayForWake(ctx, sleepStore, deps.CredsCache, channelID, mmUserID, mmToken)
 				if gwID == "" {
+					if finish != nil {
+						finish(false, false)
+					}
 					return
 				}
 				var occurredAtMs int64
 				var err error
 				if event != nil {
 					occurredAtMs, err = sleepStore.RecordMattermostWebhook(ctx, gwID, observedAt, event.fingerprint())
+					if finish != nil {
+						finish(err == nil || occurredAtMs > 0, err != nil)
+					}
 				} else {
 					occurredAtMs, err = sleepStore.RecordMattermostWake(ctx, gwID, observedAt)
 				}
