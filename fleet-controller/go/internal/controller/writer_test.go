@@ -221,3 +221,48 @@ func TestObserveAndReloadWriterContinuesOnNodeBindAndStopsOnExclusion(t *testing
 		}
 	})
 }
+
+func TestObserveWriterSuppressedWhileSleeping(t *testing.T) {
+	for _, state := range []string{
+		platformstate.SleepStateSleeping,
+		platformstate.SleepStateWaking,
+		platformstate.SleepStateSleepingPrep,
+	} {
+		t.Run("suppresses terminal-pod during "+state, func(t *testing.T) {
+			root := platformstate.GatewayRoot{
+				GatewayID:       "gw",
+				Revision:        "r1",
+				CreatedAt:       1000,
+				GatewayClass:    "isolated",
+				DesiredStatus:   "running",
+				OwnerUID:        new("owner"),
+				Allocation:      &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", Generation: 3, LeaseID: "lease", ClaimedByUID: "owner", EphemeralHomeGiB: new(4)},
+				EphemeralWriter: map[string]any{"podName": "pod", "podUid": "pod-uid"},
+			}
+			f := &writerFixture{t: t, observation: kube.WriterObservation{Terminal: true}}
+			changed, err := observeWriter(t.Context(), root, nil, 5000, "writer-fixture", f, f, f, state)
+			if err != nil || changed || f.observed != 0 || f.writes != 0 {
+				t.Fatalf("state=%s: changed=%v err=%v observed=%d writes=%d, want zero observations/writes",
+					state, changed, err, f.observed, f.writes)
+			}
+		})
+	}
+
+	t.Run("still records terminal-pod when awake", func(t *testing.T) {
+		root := platformstate.GatewayRoot{
+			GatewayID:       "gw",
+			Revision:        "r1",
+			CreatedAt:       1000,
+			GatewayClass:    "isolated",
+			DesiredStatus:   "running",
+			OwnerUID:        new("owner"),
+			Allocation:      &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", Generation: 3, LeaseID: "lease", ClaimedByUID: "owner", EphemeralHomeGiB: new(4)},
+			EphemeralWriter: map[string]any{"podName": "pod", "podUid": "pod-uid"},
+		}
+		f := &writerFixture{t: t, observation: kube.WriterObservation{Terminal: true}}
+		changed, err := observeWriter(t.Context(), root, nil, 5000, "writer-fixture", f, f, f, platformstate.SleepStateAwake)
+		if err != nil || !changed || f.writes != 1 {
+			t.Fatalf("awake: changed=%v err=%v writes=%d, want terminal-pod exclusion recorded", changed, err, f.writes)
+		}
+	})
+}

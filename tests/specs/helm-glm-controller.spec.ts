@@ -684,4 +684,31 @@ describe("glm-controller chart", () => {
       { name: "OCTOGEE_DEPLOYMENT_TARGETS", value: "/etc/octogee/configuration/deployment-targets.json" },
     ]);
   });
+
+  it("Role grants unscoped podsnapshot.gke.io CRUD so umbrella Helm upgrades with custom policy/storageConfig names succeed", () => {
+    const defaultRole = parse(findDoc(helmTemplate(), "Role", "glm-controller") ?? "") as {
+      rules: Array<{ apiGroups: string[]; resources: string[]; resourceNames?: string[]; verbs: string[] }>;
+    };
+    const psRules = defaultRole.rules.filter((rule) =>
+      rule.apiGroups.some((group) => group === "podsnapshot.gke.io"),
+    );
+
+    expect(psRules).toEqual([
+      {
+        apiGroups: ["podsnapshot.gke.io"],
+        resources: ["podsnapshotmanualtriggers", "podsnapshots", "podsnapshotpolicies", "podsnapshotstorageconfigs"],
+        verbs: ["get", "list", "watch", "create", "update", "patch", "delete"],
+      },
+    ]);
+  });
+
+  it("renders a PodDisruptionBudget with minAvailable: 1 when replicaCount >= 2 and omits it at <= 1", () => {
+    const defaultOut = helmTemplate();
+    const pdb = findDoc(defaultOut, "PodDisruptionBudget", "glm-controller");
+    expect(pdb).not.toBeNull();
+    expect((parse(pdb!) as { spec: { minAvailable: number } }).spec.minAvailable).toBe(1);
+
+    expect(findDoc(helmTemplate({ replicaCount: "1" }), "PodDisruptionBudget", "glm-controller")).toBeNull();
+    expect(findDoc(helmTemplate({ replicaCount: "0" }), "PodDisruptionBudget", "glm-controller")).toBeNull();
+  });
 });

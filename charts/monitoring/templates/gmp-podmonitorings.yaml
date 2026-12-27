@@ -88,6 +88,21 @@ spec:
 apiVersion: monitoring.googleapis.com/v1
 kind: ClusterPodMonitoring
 metadata:
+  name: llm-broker
+  labels:
+    {{- include "octogee-monitoring.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app: llm-broker
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ $scrapeInterval }}
+---
+apiVersion: monitoring.googleapis.com/v1
+kind: ClusterPodMonitoring
+metadata:
   name: provisioning-service
   labels:
     {{- include "octogee-monitoring.labels" . | nindent 4 }}

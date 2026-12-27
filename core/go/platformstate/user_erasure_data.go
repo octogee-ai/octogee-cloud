@@ -9,6 +9,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+const ownedErasureSlugSQL = `@slug <> '' AND NOT EXISTS (SELECT 1 FROM $schema.workspaces w WHERE w.slug = @slug AND w.owner_uid <> @uid) AND NOT EXISTS (SELECT 1 FROM $schema.users u WHERE u.slug = @slug AND u.uid <> @uid)`
+
 // Use the same predicates for deletion and verification. All SQL identifiers
 // are constants. User values, including literal rate-window prefixes, stay bound.
 var platformErasureRecords = []struct{ table, where string }{
@@ -16,16 +18,45 @@ var platformErasureRecords = []struct{ table, where string }{
 	{"migration_transfer_tasks", `(migration_id IN (SELECT 'mig-' || id FROM $schema.operations
  WHERE (input_uid = @uid OR input_uid_raw = @uid OR created_by = @uid)
  AND id <> @erase AND id <> @suspend)
- OR (@slug <> '' AND slug = @slug))
+ OR (` + ownedErasureSlugSQL + ` AND slug = @slug))
  AND status <> 'running'`},
 	{"operations", `(input_uid = @uid OR input_uid_raw = @uid OR created_by = @uid)
  AND id <> @erase AND id <> @suspend`},
 	{"gateway_recovery_receipts", "input_uid = @uid OR input_uid_raw = @uid"},
 	{"gateway_assignments", "uid = @uid"},
-	{"workspace_members", "uid = @uid"},
-	{"workspace_project_members", "uid = @uid"},
+	{"project_membership_teams", `(EXISTS (
+ SELECT 1 FROM $schema.project_membership_grants g
+ WHERE g.team_id = $schema.project_membership_teams.team_id
+   AND g.chat_user_id = $schema.project_membership_teams.chat_user_id
+   AND ((` + ownedErasureSlugSQL + ` AND g.workspace_slug = @slug) OR g.uid = @uid)
+) AND NOT EXISTS (
+ SELECT 1 FROM $schema.project_membership_grants keep
+ WHERE keep.team_id = $schema.project_membership_teams.team_id
+   AND keep.chat_user_id = $schema.project_membership_teams.chat_user_id
+   AND NOT ((` + ownedErasureSlugSQL + ` AND keep.workspace_slug = @slug) OR keep.uid = @uid)
+))
+ OR team_id IN (
+   SELECT channel_host_team_id FROM $schema.workspaces
+   WHERE slug = @slug AND owner_uid = @uid AND channel_host_team_id IS NOT NULL
+ )
+ OR chat_user_id IN (
+   SELECT external_user_id FROM $schema.channel_identities WHERE owner_kind = 'user' AND owner_id = @uid
+   UNION
+   SELECT channel_host_user_id FROM $schema.user_secrets WHERE uid = @uid AND channel_host_user_id IS NOT NULL
+ )`},
+	{"project_membership_grants", "(" + ownedErasureSlugSQL + " AND workspace_slug = @slug) OR uid = @uid"},
+	{"workspace_project_members", "(" + ownedErasureSlugSQL + " AND workspace_slug = @slug) OR uid = @uid"},
+	{"workspace_members", "(" + ownedErasureSlugSQL + " AND workspace_slug = @slug) OR uid = @uid"},
+	{"project_agent_handoffs", ownedErasureSlugSQL + " AND workspace_slug = @slug"},
+	{"project_agent_delivery_intents", ownedErasureSlugSQL + " AND workspace_slug = @slug"},
+	{"workspace_storage_accounting_entries", ownedErasureSlugSQL + " AND workspace_slug = @slug"},
+	{"workspace_storage_accounting", ownedErasureSlugSQL + " AND workspace_slug = @slug"},
 	{"model_broker_gateway_tokens", "owner_uid = @uid"},
 	{"model_broker_tokens", "owner_uid = @uid"},
+	{"model_broker_balance_adjustments", "owner_uid = @uid"},
+	{"model_broker_balances", "owner_uid = @uid"},
+	{"model_broker_funded_budgets", "owner_uid = @uid"},
+	{"model_broker_owner_grants", "owner_uid = @uid"},
 	{"gateway_tickets", "uid = @uid"},
 	{"gateway_ticket_mint_log", "uid = @uid"},
 	{"control_tickets", "uid = @uid"},
@@ -34,7 +65,7 @@ var platformErasureRecords = []struct{ table, where string }{
 	{"model_broker_usage_events", "owner_key = @uid OR event ->> 'ownerUid' = @uid"},
 	{"model_broker_spend_periods", "owner_key = @uid"},
 	{"model_broker_rate_windows", "owner_key = @uid OR starts_with(owner_key, @uid::text || ':')"},
-	{"chat_artifact_jobs", "owner_uid = @uid"},
+	{"chat_artifact_jobs", "owner_uid = @uid OR workspace_owner_uid = @uid OR (" + ownedErasureSlugSQL + " AND workspace_slug = @slug AND coalesce(workspace_owner_uid, @uid) = @uid)"},
 	{"user_agent_identities", "uid = @uid"},
 	{"workspaces", "slug = @slug AND owner_uid = @uid"},
 	{"user_secrets", "uid = @uid"},

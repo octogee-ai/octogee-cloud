@@ -2,9 +2,13 @@ package helm
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 )
 
 func bundleFixture(t *testing.T) RuntimeBundleInput {
@@ -51,8 +55,11 @@ func TestVMRuntimeBundleFromGatewayChart(t *testing.T) {
 			if item["name"] == "desktop-node" && env["OPENCLAW_GATEWAY_PASSWORD"] != "fixture-token" {
 				t.Fatal("desktop binding missing")
 			}
-			if item["name"] == "gateway-edge" && (env["GATEWAY_COMPUTER_DESKTOP"] != desktop || env["GATEWAY_RUNTIME_KIND"] != "gce-vm") {
-				t.Fatal("missing runtime")
+			if item["name"] == "gateway-edge" && (env["GATEWAY_COMPUTER_DESKTOP"] != desktop || env["GATEWAY_RUNTIME_KIND"] != "gce-vm" || env["TURN_CAPABILITY_SIGNING_KEY"] != "fixture-private-key") {
+				t.Fatal("missing runtime or turn capability signing key on gateway-edge")
+			}
+			if item["name"] == "gateway" && env["TURN_CAPABILITY_SIGNING_KEY"] != nil {
+				t.Fatal("TURN_CAPABILITY_SIGNING_KEY leaked into gateway container")
 			}
 		}
 		in.Previous = bundle
@@ -166,5 +173,74 @@ func TestRetainedBootFingerprint(t *testing.T) {
 	in.Options.GatewayEdgeImageTag = "other@sha256:" + strings.Repeat("b", 64)
 	if stamp(render()) == nil {
 		t.Fatal("changed legacy release requires a fresh recovery label")
+	}
+}
+
+func TestRuntimeBundleTurnCapabilityKeyIsolation(t *testing.T) {
+	in := bundleFixture(t)
+	in.ReadSecret = func(_ context.Context, name, key string) (string, error) {
+		if name == "gateway-turn-capability" && key == "private-key" {
+			return "", nil
+		}
+		return "fixture-" + key, nil
+	}
+	// Optional secret missing on gateway-edge is cleanly omitted rather than failing render.
+	optManifest := fixtureManifest(in) + "        env:\n        - name: TURN_CAPABILITY_SIGNING_KEY\n          valueFrom:\n            secretKeyRef:\n              name: gateway-turn-capability\n              key: private-key\n              optional: true\n"
+	bundle, err := RenderRuntimeBundle(t.Context(), in, optManifest)
+	if err != nil {
+		t.Fatalf("expected optional turn capability key to be omitted cleanly, got %v", err)
+	}
+	edge := bundle["containers"].([]any)[1].(map[string]any)
+	if _, present := edge["env"].(map[string]any)["TURN_CAPABILITY_SIGNING_KEY"]; present {
+		t.Fatal("expected missing optional TURN_CAPABILITY_SIGNING_KEY to be omitted")
+	}
+
+	// Optional secret with typed not-found errors is cleanly omitted.
+	for name, nfErr := range map[string]error{
+		"helm ErrSecretNotFound": fmt.Errorf("missing: %w", ErrSecretNotFound),
+		"secretstore not found":  &secretstore.SecretNotFoundError{},
+	} {
+		in.ReadSecret = func(_ context.Context, secName, key string) (string, error) {
+			if secName == "gateway-turn-capability" && key == "private-key" {
+				return "", nfErr
+			}
+			return "fixture-" + key, nil
+		}
+		bundle, err := RenderRuntimeBundle(t.Context(), in, optManifest)
+		if err != nil {
+			t.Fatalf("%s: expected optional not-found secret to be omitted cleanly, got %v", name, err)
+		}
+		edge := bundle["containers"].([]any)[1].(map[string]any)
+		if _, present := edge["env"].(map[string]any)["TURN_CAPABILITY_SIGNING_KEY"]; present {
+			t.Fatalf("%s: expected omitted TURN_CAPABILITY_SIGNING_KEY", name)
+		}
+	}
+
+	// Optional secret read failures other than not-found (timeout, RBAC 403, 500) MUST fail render.
+	for name, readErr := range map[string]error{
+		"timeout": context.DeadlineExceeded,
+		"rbac":    errors.New("forbidden: cannot read secret"),
+		"500":     errors.New("internal server error"),
+	} {
+		in.ReadSecret = func(_ context.Context, secName, key string) (string, error) {
+			if secName == "gateway-turn-capability" && key == "private-key" {
+				return "", readErr
+			}
+			return "fixture-" + key, nil
+		}
+		if _, err := RenderRuntimeBundle(t.Context(), in, optManifest); err == nil || !errors.Is(err, readErr) {
+			t.Fatalf("%s: expected optional secret non-not-found error to propagate, got %v", name, err)
+		}
+	}
+
+	// Untrusted gateway container MUST NEVER be allowed to reference gateway-turn-capability/private-key.
+	badManifest := strings.Replace(
+		fixtureManifest(in),
+		"        - name: OPENCLAW_GATEWAY_TOKEN\n          value: fixture\n",
+		"        - name: OPENCLAW_GATEWAY_TOKEN\n          value: fixture\n        - name: TURN_CAPABILITY_SIGNING_KEY\n          valueFrom:\n            secretKeyRef:\n              name: gateway-turn-capability\n              key: private-key\n              optional: true\n",
+		1,
+	)
+	if _, err := RenderRuntimeBundle(t.Context(), in, badManifest); err == nil || !strings.Contains(err.Error(), "VM environment reference refused for TURN_CAPABILITY_SIGNING_KEY") {
+		t.Fatalf("expected gateway container secret ref to be refused, got %v", err)
 	}
 }

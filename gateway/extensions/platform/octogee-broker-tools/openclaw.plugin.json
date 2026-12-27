@@ -3,7 +3,7 @@
   "description": "Credential-scoped model discovery and owner-only broker inspection.",
   "categories": ["models"],
   "providers": ["octogee-broker"],
-  "activation": { "onStartup": true },
+  "activation": { "onStartup": true, "onProviders": ["platform-vertex"] },
   "configSchema": { "type": "object", "additionalProperties": false, "properties": {
     "brokerUrl": { "type": "string" }, "tokenPath": { "type": "string" }
   } }

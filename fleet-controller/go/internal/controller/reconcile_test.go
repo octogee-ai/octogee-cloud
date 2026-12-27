@@ -241,3 +241,64 @@ func TestReconcilePodChartDriftAndPausedLifecycle(t *testing.T) {
 		t.Fatalf("expected paused mark-live record call, got %v", recorded)
 	}
 }
+
+func TestReconcilePodResumesParkedIsolatedGatewayAcrossAmbientChartDrift(t *testing.T) {
+	tag := "aaaaaaa-oc2026.12.13@sha256:" + strings.Repeat("1", 64)
+	payload := map[string]any{
+		"imageRepository":  "ghcr.io/octogee-ai/octogee-gateway",
+		"imageTag":         tag,
+		"profileImages":    map[string]any{"isolated": map[string]any{"imageRepository": "ghcr.io/octogee-ai/octogee-gateway-builder", "imageTag": tag}},
+		"gatewayEdgeImage": map[string]any{"imageRepository": "ghcr.io/octogee-ai/gateway-edge", "imageTag": tag},
+	}
+	rel := &platformstate.GatewayRelease{
+		GatewayID: "ada-s-1", Release: 1, Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload),
+	}
+	live := 1
+	ephemeralGiB := 2
+	pausedRoot := platformstate.GatewayRoot{
+		GatewayID: "ada-s-1", GatewayClass: "isolated", ImageProfile: "isolated",
+		DesiredStatus: "paused", DesiredRelease: 1, LatestRelease: 1, LiveRelease: &live, Revision: "1",
+		Allocation: &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", ClaimedByUID: "u-ada", Generation: 1, EphemeralHomeGiB: &ephemeralGiB},
+	}
+	runner := &captureHelm{}
+	d := deploymentReconciler{
+		runner: runner, namespace: "ns", chart: "/test", chartFP: "chart-v2",
+		beforeWrite: func(context.Context, platformstate.GatewayRoot) error { return nil },
+		record:      func(context.Context, platformstate.GatewayRoot, helm.UpsertInstanceOpts, bool) error { return nil },
+	}
+
+	parkedOpts, _, err := d.releaseOptions(context.Background(), pausedRoot, rel)
+	if err != nil {
+		t.Fatalf("releaseOptions failed: %v", err)
+	}
+	parkedOpts.ChartFingerprint = "chart-v1"
+	parkedZero := 0
+	parkedObserved := &helm.HelmInstance{
+		Image:                       helm.ImageSpec{Repository: parkedOpts.ImageRepository, Tag: parkedOpts.ImageTag},
+		GatewayEdgeImage:            &helm.GatewayEdgeImageSpec{ImageRepository: parkedOpts.GatewayEdgeImageRepository, ImageTag: parkedOpts.GatewayEdgeImageTag},
+		Replicas:                    &parkedZero,
+		ChartFingerprint:            "chart-v1",
+		DeploymentIntentFingerprint: convergence.GatewayDeploymentIntentFingerprint(parkedOpts),
+	}
+	rt := &platformstate.FleetRegistryRecord{GatewayID: "ada-s-1", Lifecycle: "paused", Release: 1}
+
+	resumedRoot := pausedRoot
+	resumedRoot.DesiredStatus = "running"
+	if err := d.reconcilePod(context.Background(), resumedRoot, rel, parkedObserved, rt, false); err != nil {
+		t.Fatalf("expected parked isolated gateway resume to succeed across ambient chart drift: %v", err)
+	}
+	if len(runner.writes) != 1 || runner.writes[0].Replicas == nil || *runner.writes[0].Replicas != 1 {
+		t.Fatalf("expected single upsert with replicas=1, got %+v", runner.writes)
+	}
+
+	// Changing a non-replica intent field (builderAccess) alongside resume must still hold for a journaled release.
+	driftedRoot := resumedRoot
+	driftedRoot.BuilderAccess = map[string]any{"controlUiEnabled": true}
+	runner.writes = nil
+	if err := d.reconcilePod(context.Background(), driftedRoot, rel, parkedObserved, rt, false); err == nil {
+		t.Fatal("expected non-replica intent drift alongside resume to hold for unreleased chart")
+	}
+	if len(runner.writes) != 0 {
+		t.Fatalf("expected no upsert on non-replica intent drift, got %+v", runner.writes)
+	}
+}

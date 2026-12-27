@@ -19,6 +19,7 @@ type ProvisioningModel string
 const (
 	ProvisioningStandard ProvisioningModel = "STANDARD"
 	ProvisioningSpot     ProvisioningModel = "SPOT"
+	DefaultBootDiskType                    = "pd-balanced"
 )
 
 type ServiceAccount struct {
@@ -301,15 +302,30 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 	if model == "" {
 		model = ProvisioningStandard
 	}
-	metaItems := make([]map[string]string, 0, len(opts.Metadata))
+	mergedMeta := make(map[string]string)
 	for k, v := range opts.Metadata {
-		metaItems = append(metaItems, map[string]string{"key": k, "value": v})
+		mergedMeta[k] = v
 	}
+	mergedMeta["block-project-ssh-keys"] = "true"
 	if opts.GuestAgentImage != "" {
-		metaItems = append(metaItems, map[string]string{"key": "octogee-guest-agent-image", "value": opts.GuestAgentImage})
+		mergedMeta["octogee-guest-agent-image"] = opts.GuestAgentImage
 	}
 	if opts.GatewayRuntimeRaw != "" {
-		metaItems = append(metaItems, map[string]string{"key": "octogee-gateway-runtime", "value": opts.GatewayRuntimeRaw})
+		mergedMeta["octogee-gateway-runtime"] = opts.GatewayRuntimeRaw
+	}
+	metaItems := make([]map[string]string, 0, len(mergedMeta))
+	for k, v := range mergedMeta {
+		metaItems = append(metaItems, map[string]string{"key": k, "value": v})
+	}
+	bootDiskType := opts.BootDiskType
+	bootDiskSizeGiB := maxInt(opts.BootDiskSizeGiB, 30)
+	if bootDiskType == "" {
+		bootDiskType = DefaultBootDiskType
+	} else {
+		if bootDiskType != "pd-ssd" && bootDiskType != "pd-balanced" || opts.BootDiskSizeGiB < 1 {
+			return nil, errors.New("invalid VM boot disk")
+		}
+		bootDiskSizeGiB = opts.BootDiskSizeGiB
 	}
 	disks := []map[string]any{
 		{
@@ -317,17 +333,10 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 			"autoDelete": true,
 			"initializeParams": map[string]any{
 				"sourceImage": opts.BootImage,
-				"diskSizeGb":  maxInt(opts.BootDiskSizeGiB, 30),
+				"diskSizeGb":  strconv.Itoa(bootDiskSizeGiB),
+				"diskType":    "zones/" + opts.Zone + "/diskTypes/" + bootDiskType,
 			},
 		},
-	}
-	if opts.BootDiskType != "" {
-		if opts.BootDiskType != "pd-ssd" && opts.BootDiskType != "pd-balanced" || opts.BootDiskSizeGiB < 1 {
-			return nil, errors.New("invalid VM boot disk")
-		}
-		params := disks[0]["initializeParams"].(map[string]any)
-		params["diskSizeGb"] = strconv.Itoa(opts.BootDiskSizeGiB)
-		params["diskType"] = "zones/" + opts.Zone + "/diskTypes/" + opts.BootDiskType
 	}
 	if opts.HomeDiskSource != "" {
 		disks = append(disks, map[string]any{
@@ -370,7 +379,10 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 		"networkInterfaces": []map[string]any{netIface},
 		"labels":            opts.Labels,
 		"metadata":          map[string]any{"items": metaItems},
-		"scheduling":        scheduling, "shieldedInstanceConfig": map[string]bool{"enableSecureBoot": false, "enableVtpm": true, "enableIntegrityMonitoring": true},
+		// octogee-computer uses an unsigned Omarchy/Arch UEFI bootloader (UEFI_COMPATIBLE
+		// without Secure Boot signing); enabling Secure Boot causes GCE UEFI firmware to
+		// reject boot with Status: Security Violation. Keep vTPM and Integrity Monitoring on.
+		"scheduling": scheduling, "shieldedInstanceConfig": map[string]bool{"enableSecureBoot": false, "enableVtpm": true, "enableIntegrityMonitoring": true},
 	}
 	if len(opts.Tags) > 0 {
 		payload["tags"] = map[string]any{"items": opts.Tags}
@@ -515,6 +527,9 @@ func (c *GCEVmClient) ClaimStandby(ctx context.Context, zone, name, ownerUID, ga
 	if err != nil || inst == nil {
 		return nil, err
 	}
+	if curOwner := inst.Metadata["octogee-owner-uid"]; curOwner != "" && curOwner != ownerUID {
+		return nil, fmt.Errorf("standby VM %s already owned by another user", name)
+	}
 	curToken := inst.Metadata["octogee-standby-claim-token"]
 	if expectedLeaseToken != "" && curToken != "" && curToken != expectedLeaseToken {
 		return nil, fmt.Errorf("standby VM %s already claimed by another lease", name)
@@ -523,7 +538,7 @@ func (c *GCEVmClient) ClaimStandby(ctx context.Context, zone, name, ownerUID, ga
 	if claimToken == "" {
 		claimToken = fmt.Sprintf("claim-%s-%d", ownerUID, time.Now().UnixMilli())
 	}
-	if err := c.SetMetadata(ctx, zone, name, map[string]string{
+	if err := c.updateMetadata(ctx, zone, name, inst, map[string]string{
 		"octogee-standby-claim-token": claimToken,
 		"octogee-owner-uid":           ownerUID,
 		"gateway-id":                  gatewayID,

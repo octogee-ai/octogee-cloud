@@ -85,6 +85,34 @@ func migratingTo(ctx context.Context, store ByokBrokerStore, uid, id, field stri
 	return false
 }
 
+func sharedAssignmentCheck(ctx context.Context, store any, bound middleware.BoundTenant, u *platformstate.PlatformUserRecord) (bool, error) {
+	if u == nil {
+		return false, nil
+	}
+	if bound.OwnerUID != "" {
+		return true, nil
+	}
+	reader, ok := store.(interface {
+		GetAssignment(context.Context, string, string) (*platformstate.GatewayAssignment, error)
+	})
+	if !ok || reader == nil {
+		return false, nil
+	}
+	a, err := reader.GetAssignment(ctx, bound.GatewayID, u.UID)
+	if err != nil {
+		return false, err
+	}
+	if a == nil {
+		return false, nil
+	}
+	return a.State == "serving", nil
+}
+
+func sharedAssignmentAllowsBroker(ctx context.Context, store any, bound middleware.BoundTenant, u *platformstate.PlatformUserRecord) bool {
+	ok, err := sharedAssignmentCheck(ctx, store, bound, u)
+	return err == nil && ok
+}
+
 // A running inbound transfer or a specifically configured bootstrap pod can
 // precede the gateway mirror. Outbound overlap is limited to short-lived model tokens.
 func credentialOwner(ctx context.Context, store ByokBrokerStore, b middleware.BoundTenant, agent string, allowOutbound bool) (*platformstate.PlatformUserRecord, bool) {
@@ -102,7 +130,16 @@ func credentialOwner(ctx context.Context, store ByokBrokerStore, b middleware.Bo
 	if err != nil || !userAllowsInteractive(u) || b.OwnerUID != "" && b.OwnerUID != u.UID {
 		return nil, false
 	}
-	if assigned || migratingTo(ctx, store, u.UID, b.GatewayID, "toGatewayId") || configuredFor(ctx, store, b, u) {
+	if assigned {
+		if sharedAssignmentAllowsBroker(ctx, store, b, u) {
+			return u, false
+		}
+		if allowOutbound && migratingTo(ctx, store, u.UID, b.GatewayID, "fromGatewayId") {
+			return u, true
+		}
+		return nil, false
+	}
+	if migratingTo(ctx, store, u.UID, b.GatewayID, "toGatewayId") || configuredFor(ctx, store, b, u) {
 		return u, false
 	}
 	if allowOutbound && migratingTo(ctx, store, u.UID, b.GatewayID, "fromGatewayId") {

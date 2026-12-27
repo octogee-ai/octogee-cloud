@@ -25,6 +25,7 @@ type TransferWorker struct {
 	Now            func() time.Time
 	Check          func(context.Context, HandoffRequest) error
 	Recover        func(context.Context, platformstate.MigrationTransferTask, surge.SurgePod) error
+	Finished       func(context.Context, platformstate.MigrationTransferTask, surge.SurgePod) error
 	PrepareStores  func(context.Context, HandoffRequest, func(context.Context) error) ([]SourceAnchor, error)
 }
 
@@ -70,6 +71,10 @@ func (w TransferWorker) Discard(ctx context.Context, prior platformstate.Migrati
 	return w.DB.MigrationTasks.Finish(ctx, task.ID, claim, now.UnixMilli(), &reason)
 }
 
+func verifiesImport(in HandoffRequest) bool {
+	return in.BuilderLease == "" && in.ReturnInstance == "" && !in.Diskless
+}
+
 func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, target surge.SurgePod, mode string) (err error) {
 	if w.Client == nil || w.DB == nil || w.Now == nil || w.Pod.UID == "" || w.Pod.Name == "" || w.RestartCount < 0 || w.Check == nil || w.PrepareStores == nil ||
 		(mode != "keys" && mode != "pre" && mode != "final") || in.OperationID == "" || in.MigrationID != "mig-"+in.OperationID || in.From == in.To || in.UID == "" || in.Epoch < 0 || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 {
@@ -103,6 +108,11 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		if err := w.Recover(ctx, *prior, target); err != nil {
 			return err
 		}
+		if mode == "final" && in.BuilderLease != "" && w.Finished != nil {
+			if err := w.Finished(ctx, *prior, target); err != nil {
+				return err
+			}
+		}
 		revision = prior.Revision
 		task.CreatedAt = prior.CreatedAt
 		task.Attempt = prior.Attempt + 1
@@ -113,7 +123,7 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		if err != nil {
 			return err
 		}
-		if op == nil || op.Kind != "migrate-user" || op.Status != "running" || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.CancellationRequestedAt != nil || op.CutoverCommittedAt != nil || op.Input["uid"] != in.UID || op.Input["userSlug"] != in.Slug || op.Input["fromGatewayId"] != in.From || op.Input["toGatewayId"] != in.To {
+		if op == nil || op.Kind != "migrate-user" || op.Status != "running" || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.CancellationRequestedAt != nil || RollingBack(*op) || op.CutoverCommittedAt != nil || op.Input["uid"] != in.UID || op.Input["userSlug"] != in.Slug || op.Input["fromGatewayId"] != in.From || op.Input["toGatewayId"] != in.To {
 			return errors.New("migration claim changed")
 		}
 		existing, err := tx.MigrationTasks.Get(ctx, task.ID)
@@ -205,7 +215,7 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 	}
 	err = w.Client.TransferAcross(ctx, request, mode, attempt, check)
 	// Diskless returns journal their own verification before the cutover transaction.
-	if err == nil && mode == "final" && in.BuilderLease == "" && in.ReturnInstance == "" && !in.Diskless {
+	if err == nil && mode == "final" && verifiesImport(in) {
 		if err = check(ctx); err == nil {
 			err = w.Client.VerifyTarget(ctx, request)
 		}

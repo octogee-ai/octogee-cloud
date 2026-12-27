@@ -26,21 +26,41 @@ func validateMount(s *BrokerUserSnapshot, uid, slug, gw string) error {
 	return nil
 }
 
-func mattermostAccount(raw any, id string) map[string]any {
+func mattermostAccountRows(raw any) map[string]map[string]any {
 	status := asMap(raw)
+	rows := map[string]map[string]any{}
 	data := asMap(status["channelAccounts"])["mattermost"]
 	if list, ok := data.([]any); ok {
 		for _, item := range list {
-			if asMap(item)["accountId"] == id {
-				return asMap(item)
+			id, _ := asMap(item)["accountId"].(string)
+			if _, seen := rows[id]; id != "" && !seen {
+				rows[id] = asMap(item)
 			}
 		}
-		return nil
+		return rows
 	}
-	if account := asMap(asMap(data)[id]); account != nil {
-		return account
+	for _, accounts := range []any{asMap(asMap(status["channels"])["mattermost"])["accounts"], data} {
+		for id, row := range asMap(accounts) {
+			if account := asMap(row); account != nil {
+				rows[id] = account
+			}
+		}
 	}
-	return asMap(asMap(asMap(asMap(status["channels"])["mattermost"])["accounts"])[id])
+	return rows
+}
+
+func mattermostAccount(raw any, id string) map[string]any {
+	return mattermostAccountRows(raw)[id]
+}
+
+func runningAccounts(raw any, slug string) []string {
+	var running []string
+	for id, row := range mattermostAccountRows(raw) {
+		if ownedAccount(id, slug) && row["running"] == true {
+			running = append(running, id)
+		}
+	}
+	return running
 }
 
 func mattermostAccountHealthy(raw any, id string) bool {

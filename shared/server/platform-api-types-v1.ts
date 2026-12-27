@@ -782,6 +782,13 @@ export interface GiteaCollaboratorResult {
   readonly permission: GiteaCollaboratorPermission;
 }
 
+export interface RepositoryWebhookResult {
+  readonly ok: true;
+  readonly org: string;
+  readonly repo: string;
+  readonly repositoryId: number;
+}
+
 export interface GatewayRecord {
   readonly gatewayId: string;
   readonly gatewayClass?: string;

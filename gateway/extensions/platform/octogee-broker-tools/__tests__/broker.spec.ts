@@ -2,6 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createBrokerCatalog } from "../catalog.js";
 import { readBrokerJson } from "../http.js";
 import { registerBrokerInspection } from "../inspect.js";
+import plugin from "../index.js";
+import manifest from "../openclaw.plugin.json" with { type: "json" };
+import { modelCatalogForProvider } from "@octogee/shared/types/model-catalog";
 const auth = vi.hoisted(() => vi.fn());
 vi.mock("openclaw/plugin-sdk/agent-scope-runtime", () => ({ listAgentIds: (cfg: any) => cfg.agents.list.map((a: any) => a.id), resolveAgentDir: (cfg: any, id: string) => cfg.agents.list.find((a: any) => a.id === id)?.agentDir }));
 vi.mock("openclaw/plugin-sdk/provider-auth-runtime", () => ({ resolveApiKeyForProvider: auth }));
@@ -172,5 +175,36 @@ describe("private inspection", () => {
     let allowed = true;
     const test = inspection(async () => { allowed = false; return Response.json({ schemaVersion: 1, agentId: "a", credits: { balanceUsd: 99 } }); }, () => allowed);
     await test.run(); expect(test.respond.mock.calls[0][0]).toBe(false); expect(JSON.stringify(test.respond.mock.calls)).not.toContain("99");
+  });
+});
+
+describe("Vertex transport", () => {
+  const providers: any[] = [];
+  (plugin as any).register({ registerProvider: (provider: any) => providers.push(provider), registerModelCatalogProvider() {}, registerGatewayMethod() {}, logger: { error() {} } });
+  const vertex = providers.find(provider => provider.id === "platform-vertex");
+  const requestPath = (api: string, baseUrl: string) => {
+    const resolved = { api, baseUrl, ...vertex?.normalizeTransport?.({ provider: "platform-vertex", api, baseUrl }) };
+    const suffix: Record<string, string> = { "anthropic-messages": "/v1/messages", "openai-completions": "/chat/completions" };
+    return new URL(`${resolved.baseUrl.replace(/\/$/u, "")}${suffix[resolved.api]}`).pathname;
+  };
+  it("sends every Vertex catalog model to a route the broker serves from the provider's own base URL", () => {
+    const served: Record<string, string> = { "anthropic-messages": "/v1/messages", "openai-completions": "/v1/chat/completions" };
+    const models = modelCatalogForProvider("vertex");
+    expect(models.map(model => model.id)).toEqual(expect.arrayContaining(["vertex/claude-sonnet-5", "vertex/gemini-3.8-flash"]));
+    for (const base of ["http://broker.example:3010", "http://broker.example:3010/"]) {
+      expect(models.map(model => [model.id, requestPath(model.api!, base)])).toEqual(models.map(model => [model.id, served[model.api!]]));
+    }
+    expect(requestPath("openai-completions", "http://broker.example:3010/v1")).toBe("/v1/chat/completions");
+    for (const base of ["http://v1", "http://v1/", "http://v1/v1/"]) {
+      expect(requestPath("openai-completions", base), base).toBe("/v1/chat/completions");
+    }
+  });
+  it("activates for the Vertex provider without claiming its catalog, and leaves other providers alone", () => {
+    expect(manifest.activation.onProviders).toEqual(["platform-vertex"]);
+    expect(manifest.providers).toEqual(["octogee-broker"]);
+    for (const provider of ["platform-openai", "platform-openrouter"]) {
+      expect(vertex.normalizeTransport({ provider, api: "openai-completions", baseUrl: "http://broker.example:3010" })).toBeUndefined();
+    }
+    expect(vertex.normalizeTransport({ provider: "platform-vertex", api: "openai-completions" })).toBeUndefined();
   });
 });

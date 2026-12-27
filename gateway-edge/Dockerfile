@@ -2,9 +2,11 @@ FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f366835
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 WORKDIR /src
+COPY core/go/go.mod core/go/go.sum ./core/go/
 COPY gateway-supervisor/go/go.mod gateway-supervisor/go/go.sum ./gateway-supervisor/go/
 COPY gateway-edge/go/go.mod gateway-edge/go/go.sum ./gateway-edge/go/
 RUN cd gateway-edge/go && go mod download
+COPY core/go/turncap/ ./core/go/turncap/
 COPY gateway-supervisor/go/modelconfig/ ./gateway-supervisor/go/modelconfig/
 COPY gateway-supervisor/go/workspacegit/ ./gateway-supervisor/go/workspacegit/
 COPY gateway-supervisor/go/configinvariants/ ./gateway-supervisor/go/configinvariants/

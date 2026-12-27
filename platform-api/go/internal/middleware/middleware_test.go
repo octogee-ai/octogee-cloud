@@ -3,11 +3,15 @@ package middleware
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +19,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,18 +37,19 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type mockTenantStore struct {
-	roots      map[string]*platformstate.GatewayRoot
-	saToRoot   map[string]*platformstate.GatewayRoot
-	users      map[string]*platformstate.PlatformUserRecord
-	slugUsers  map[string]*platformstate.PlatformUserRecord
-	gwUsers    map[string][]platformstate.PlatformUserRecord
-	fleet      map[string]*platformstate.FleetRegistryRecord
-	vmLookup   map[string]string
-	inboundMig map[string]bool
-	denials    []string
-	heldAccess string
-	saErr      error
-	slugErr    error
+	roots       map[string]*platformstate.GatewayRoot
+	saToRoot    map[string]*platformstate.GatewayRoot
+	users       map[string]*platformstate.PlatformUserRecord
+	slugUsers   map[string]*platformstate.PlatformUserRecord
+	gwUsers     map[string][]platformstate.PlatformUserRecord
+	fleet       map[string]*platformstate.FleetRegistryRecord
+	vmLookup    map[string]string
+	inboundMig  map[string]bool
+	assignments map[string]*platformstate.GatewayAssignment
+	denials     []string
+	heldAccess  string
+	saErr       error
+	slugErr     error
 }
 
 func (m *mockTenantStore) GetGatewayRoot(_ context.Context, gwID string) (*platformstate.GatewayRoot, error) {
@@ -83,6 +90,13 @@ func (m *mockTenantStore) ListUsersByGateway(_ context.Context, gwID string) ([]
 
 func (m *mockTenantStore) HasRunningInboundMigration(_ context.Context, uid, gwID string) (bool, error) {
 	return m.inboundMig[uid+":"+gwID], nil
+}
+
+func (m *mockTenantStore) GetAssignment(_ context.Context, gwID, uid string) (*platformstate.GatewayAssignment, error) {
+	if m.assignments == nil {
+		return nil, nil
+	}
+	return m.assignments[gwID+":"+uid], nil
 }
 
 func (m *mockTenantStore) ReadHeldBuilderGitAccess(_ context.Context, _ BoundTenant, _, _ string) (string, error) {
@@ -490,5 +504,366 @@ func TestInternalUpstreamRouteTimeoutValidationAndOverride(t *testing.T) {
 	proxyMW.ServeHTTP(recFast, httptest.NewRequest(http.MethodPost, "/internal/fast/ask", strings.NewReader(`{}`)).WithContext(gwCtx))
 	if recFast.Code != http.StatusGatewayTimeout {
 		t.Fatalf("expected 504 for route using default timeout, got %d: %s", recFast.Code, recFast.Body.String())
+	}
+}
+
+func TestGCEIdentityJWKSSingleflightAndNegativeLookupCooldown(t *testing.T) {
+	key1, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key2, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.RawURLEncoding.EncodeToString
+
+	var mu sync.Mutex
+	now := time.Unix(1700000000, 0)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	var fetches atomic.Int32
+	var serveKey2 atomic.Bool
+	firstFetchEntered := make(chan struct{})
+	releaseFirstFetch := make(chan struct{})
+	var gateOnce sync.Once
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			fetches.Add(1)
+			gateOnce.Do(func() {
+				close(firstFetchEntered)
+				<-releaseFirstFetch
+			})
+			keys := []map[string]any{
+				{"kid": "valid-k", "kty": "RSA", "alg": "RS256", "use": "sig", "n": enc(key1.N.Bytes()), "e": "AQAB"},
+			}
+			if serveKey2.Load() {
+				keys = append(keys, map[string]any{"kid": "rotated-k", "kty": "RSA", "alg": "RS256", "use": "sig", "n": enc(key2.N.Bytes()), "e": "AQAB"})
+			}
+			raw, _ := json.Marshal(map[string]any{"keys": keys})
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(bytes.NewReader(raw)),
+			}, nil
+		}),
+	}
+
+	const email = "gw-vm@example.iam.gserviceaccount.com"
+	signWith := func(kid string, k *rsa.PrivateKey) string {
+		hdr := enc([]byte(`{"alg":"RS256","kid":"` + kid + `"}`))
+		claims, _ := json.Marshal(map[string]any{
+			"iss":            "https://accounts.google.com",
+			"aud":            k8sauth.TenantBindingAudience,
+			"exp":            nowFn().Add(time.Hour).Unix(),
+			"email":          email,
+			"email_verified": true,
+			"google": map[string]any{
+				"compute_engine": map[string]any{
+					"project_id":    "example",
+					"zone":          "us-central1-a",
+					"instance_id":   "12345",
+					"instance_name": "vm-12345",
+				},
+			},
+		})
+		pay := enc(claims)
+		digest := sha256.Sum256([]byte(hdr + "." + pay))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, k, crypto.SHA256, digest[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hdr + "." + pay + "." + enc(sig)
+	}
+
+	reviewer := NewGCEIdentityReviewer(GCEIdentityReviewerOptions{
+		Audience:            k8sauth.TenantBindingAudience,
+		ProjectID:           "example",
+		ServiceAccountEmail: email,
+		Namespace:           "octogee",
+		HTTPClient:          client,
+		JWKSURL:             "https://jwks.example/certs",
+		Now:                 nowFn,
+	})
+
+	// 16 concurrent unknown-kid lookups coalesce into a single JWKS HTTP fetch via singleflight.
+	const workers = 16
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range workers {
+		tok := signWith(fmt.Sprintf("unknown-kid-%d", i), key2)
+		go func(jwt string) {
+			defer wg.Done()
+			res, err := reviewer(context.Background(), jwt)
+			if err != nil || res.Authenticated {
+				t.Errorf("unexpected auth for unknown kid: res=%+v err=%v", res, err)
+			}
+		}(tok)
+	}
+	<-firstFetchEntered
+	time.Sleep(15 * time.Millisecond)
+	close(releaseFirstFetch)
+	wg.Wait()
+
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced JWKS fetch for %d concurrent unknown kids, got %d", workers, got)
+	}
+
+	// Within the 15-second negative-lookup cooldown, another unknown kid triggers 0 additional fetches,
+	// while a cached valid kid authenticates immediately.
+	advance(5 * time.Second)
+	resMiss, err := reviewer(context.Background(), signWith("unknown-during-cooldown", key2))
+	if err != nil || resMiss.Authenticated {
+		t.Fatalf("expected rejection for unknown kid during cooldown: %+v %v", resMiss, err)
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("expected 0 extra JWKS fetches during 15s cooldown, total fetches = %d", got)
+	}
+	resValid, err := reviewer(context.Background(), signWith("valid-k", key1))
+	if err != nil || !resValid.Authenticated {
+		t.Fatalf("expected cached valid-k to authenticate during cooldown: %+v %v", resValid, err)
+	}
+
+	// After the 15-second negative-lookup cooldown elapses, a newly rotated kid triggers 1 refresh and succeeds.
+	serveKey2.Store(true)
+	advance(11 * time.Second)
+	resRotated, err := reviewer(context.Background(), signWith("rotated-k", key2))
+	if err != nil || !resRotated.Authenticated {
+		t.Fatalf("expected rotated-k to authenticate after 15s cooldown, got res=%+v err=%v", resRotated, err)
+	}
+	if got := fetches.Load(); got != 2 {
+		t.Fatalf("expected 2 total JWKS fetches after post-cooldown rotation, got %d", got)
+	}
+}
+
+func TestSharedGatewayTenantEnforcementRequiresServingAssignment(t *testing.T) {
+	slug := "alice"
+	user := platformstate.PlatformUserRecord{
+		UID:     "u1",
+		Slug:    &slug,
+		Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "shared-a"},
+	}
+	store := &mockTenantStore{
+		roots: map[string]*platformstate.GatewayRoot{
+			"shared-a": {GatewayID: "shared-a", DesiredStatus: "running", GatewayClass: "shared"},
+		},
+		users:       map[string]*platformstate.PlatformUserRecord{"u1": &user},
+		slugUsers:   map[string]*platformstate.PlatformUserRecord{"alice": &user},
+		gwUsers:     map[string][]platformstate.PlatformUserRecord{"shared-a": {user}},
+		assignments: map[string]*platformstate.GatewayAssignment{},
+	}
+	h := NewTenantEnforcementMiddleware(TenantEnforcementOptions{Store: store}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	sharedCtx := WithBoundTenant(context.Background(), BoundTenant{Kind: "gateway", GatewayID: "shared-a", OwnerUID: ""})
+
+	check := func(state string, seeded bool, want int) {
+		t.Helper()
+		if seeded {
+			store.assignments["shared-a:u1"] = &platformstate.GatewayAssignment{GatewayID: "shared-a", UID: "u1", Slug: "alice", State: state}
+		} else {
+			delete(store.assignments, "shared-a:u1")
+		}
+		for _, body := range []string{`{"uid":"u1"}`, `{"slug":"alice"}`} {
+			req := httptest.NewRequest(http.MethodPost, "/internal/probe", strings.NewReader(body)).WithContext(sharedCtx)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != want {
+				t.Fatalf("state=%q seeded=%v body=%s: got %d, want %d: %s", state, seeded, body, rec.Code, want, rec.Body.String())
+			}
+		}
+	}
+
+	check("", false, http.StatusOK)
+	check("serving", true, http.StatusOK)
+	check("quiescing", true, http.StatusForbidden)
+	check("migrating", true, http.StatusForbidden)
+
+	// Flush-source and migration-handoff routes must remain reachable while a
+	// source shared assignment is quiescing, while still denying migrating targets.
+	for _, route := range []string{
+		"/internal/gitea/http-token",
+		"/internal/gitea/ensure-project-coach-repo",
+		"/internal/fleet/blob/upload-url",
+		"/internal/fleet/blob/manifest/write-url",
+		"/internal/fleet/prestop-flush",
+	} {
+		for _, tc := range []struct {
+			state string
+			want  int
+		}{
+			{"serving", http.StatusOK},
+			{"quiescing", http.StatusOK},
+			{"migrating", http.StatusForbidden},
+		} {
+			store.assignments["shared-a:u1"] = &platformstate.GatewayAssignment{GatewayID: "shared-a", UID: "u1", Slug: "alice", State: tc.state}
+			for _, body := range []string{`{"uid":"u1"}`, `{"slug":"alice"}`} {
+				req := httptest.NewRequest(http.MethodPost, route, strings.NewReader(body)).WithContext(sharedCtx)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != tc.want {
+					t.Fatalf("route=%s state=%q body=%s: got %d, want %d: %s", route, tc.state, body, rec.Code, tc.want, rec.Body.String())
+				}
+			}
+		}
+	}
+}
+
+func TestTenantBindingAndCredentialAuthAcrossIsolatedGatewayNamespace(t *testing.T) {
+	owner := "u1"
+	store := &mockTenantStore{
+		roots: map[string]*platformstate.GatewayRoot{
+			"gw1": {GatewayID: "gw1", DesiredStatus: "running", OwnerUID: &owner},
+		},
+	}
+
+	// Gateway SA from isolated gateway namespace is accepted; platform actors from
+	// the gateway namespace are strictly rejected; unknown namespaces are rejected.
+	gwInIsolated, err := MapSAToTenantWithGatewayNamespace(t.Context(), store, ServiceAccountIdentity{
+		Namespace: "octogee-gateways",
+		SAName:    "octogee-gw-gw1",
+		PodUID:    "pod-1",
+	}, "octogee", "octogee-gateways")
+	if err != nil || !gwInIsolated.Attached || gwInIsolated.Tenant.Kind != "gateway" || gwInIsolated.Tenant.GatewayID != "gw1" {
+		t.Fatalf("expected isolated-ns gateway SA to bind, got %+v err=%v", gwInIsolated, err)
+	}
+
+	platformInIsolated, err := MapSAToTenantWithGatewayNamespace(t.Context(), store, ServiceAccountIdentity{
+		Namespace: "octogee-gateways",
+		SAName:    "octogee-api",
+	}, "octogee", "octogee-gateways")
+	if err != nil || platformInIsolated.Attached || platformInIsolated.Result != BindingNSMismatch {
+		t.Fatalf("expected platform SA in gateway namespace to be rejected with ns_mismatch, got %+v err=%v", platformInIsolated, err)
+	}
+
+	platformInControl, err := MapSAToTenantWithGatewayNamespace(t.Context(), store, ServiceAccountIdentity{
+		Namespace: "octogee",
+		SAName:    "octogee-api",
+	}, "octogee", "octogee-gateways")
+	if err != nil || !platformInControl.Attached || platformInControl.Tenant.Kind != "platform" || platformInControl.Tenant.Actor != "octogee-api" {
+		t.Fatalf("expected platform SA in control-plane namespace to bind, got %+v err=%v", platformInControl, err)
+	}
+
+	gwInRogue, err := MapSAToTenantWithGatewayNamespace(t.Context(), store, ServiceAccountIdentity{
+		Namespace: "other-ns",
+		SAName:    "octogee-gw-gw1",
+		PodUID:    "pod-1",
+	}, "octogee", "octogee-gateways")
+	if err != nil || gwInRogue.Attached || gwInRogue.Result != BindingNSMismatch {
+		t.Fatalf("expected rogue namespace to be rejected with ns_mismatch, got %+v err=%v", gwInRogue, err)
+	}
+
+	// End-to-end primary + secondary gateway-credential middleware check.
+	tokenA := makeWellFormedJWT("isolated-primary")
+	tokenB := makeWellFormedJWT("isolated-cred")
+	tokenCross := makeWellFormedJWT("isolated-cross")
+	reviewer := func(_ context.Context, tok string, _ ...ReviewOptions) (ExtendedReviewResult, error) {
+		switch tok {
+		case tokenA:
+			return ExtendedReviewResult{Authenticated: true, Namespace: "octogee-gateways", SAName: "octogee-gw-gw1", PodName: "octogee-gateway-gw1-0", PodUID: "pod-1", Audiences: []string{k8sauth.TenantBindingAudience}}, nil
+		case tokenB:
+			return ExtendedReviewResult{Authenticated: true, Namespace: "octogee-gateways", SAName: "octogee-gw-gw1", PodName: "octogee-gateway-gw1-0", PodUID: "pod-1", Audiences: []string{k8sauth.GatewayCredentialTokenAudience}}, nil
+		case tokenCross:
+			return ExtendedReviewResult{Authenticated: true, Namespace: "octogee", SAName: "octogee-gw-gw1", PodName: "octogee-gateway-gw1-0", PodUID: "pod-1", Audiences: []string{k8sauth.GatewayCredentialTokenAudience}}, nil
+		default:
+			return ExtendedReviewResult{Authenticated: false}, nil
+		}
+	}
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	cred := NewGatewayCredentialAuthMiddleware(GatewayCredentialAuthOptions{
+		Reviewer:         reviewer,
+		Store:            store,
+		Namespace:        "octogee",
+		GatewayNamespace: "octogee-gateways",
+	}, next)
+	chain := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
+		Reviewer:         reviewer,
+		Store:            store,
+		Namespace:        "octogee",
+		GatewayNamespace: "octogee-gateways",
+		Metrics:          server.NewMetrics(),
+	}, cred)
+
+	reqOK := httptest.NewRequest(http.MethodPost, "/internal/fleet/assigned-users", nil)
+	reqOK.Header.Set(k8sauth.K8sSATokenHeader, tokenA)
+	reqOK.Header.Set(k8sauth.GatewayCredentialTokenHeader, tokenB)
+	recOK := httptest.NewRecorder()
+	chain.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("isolated gateway primary+cred tokens: got %d, want 200", recOK.Code)
+	}
+
+	// Mixing a primary token from octogee-gateways with a credential token from octogee must fail closed.
+	reqMix := httptest.NewRequest(http.MethodPost, "/internal/fleet/assigned-users", nil)
+	reqMix.Header.Set(k8sauth.K8sSATokenHeader, tokenA)
+	reqMix.Header.Set(k8sauth.GatewayCredentialTokenHeader, tokenCross)
+	recMix := httptest.NewRecorder()
+	chain.ServeHTTP(recMix, reqMix)
+	if recMix.Code != http.StatusForbidden {
+		t.Fatalf("cross-namespace token pair: got %d, want 403", recMix.Code)
+	}
+}
+
+func TestMiddlewaresReadGatewayNamespaceEnvWithExplicitNamespace(t *testing.T) {
+	t.Setenv("GATEWAY_NAMESPACE", "control-plane-gateways")
+	owner := "u1"
+	store := &mockTenantStore{
+		roots: map[string]*platformstate.GatewayRoot{
+			"gw1": {GatewayID: "gw1", DesiredStatus: "running", OwnerUID: &owner},
+		},
+	}
+	tokenPrimary := makeWellFormedJWT("env-primary")
+	tokenCred := makeWellFormedJWT("env-cred")
+	reviewer := func(_ context.Context, tok string, _ ...ReviewOptions) (ExtendedReviewResult, error) {
+		switch tok {
+		case tokenPrimary:
+			return ExtendedReviewResult{Authenticated: true, Namespace: "control-plane-gateways", SAName: "octogee-gw-gw1", PodName: "octogee-gateway-gw1-0", PodUID: "pod-1", Audiences: []string{k8sauth.TenantBindingAudience}}, nil
+		case tokenCred:
+			return ExtendedReviewResult{Authenticated: true, Namespace: "control-plane-gateways", SAName: "octogee-gw-gw1", PodName: "octogee-gateway-gw1-0", PodUID: "pod-1", Audiences: []string{k8sauth.GatewayCredentialTokenAudience}}, nil
+		default:
+			return ExtendedReviewResult{Authenticated: false}, nil
+		}
+	}
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bound, ok := BoundTenantFromContext(r.Context())
+		if !ok || bound.Kind != "gateway" || bound.GatewayID != "gw1" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	// Both middlewares receive an explicit opts.Namespace and omit opts.GatewayNamespace;
+	// both must still pick up GATEWAY_NAMESPACE from the environment.
+	cred := NewGatewayCredentialAuthMiddleware(GatewayCredentialAuthOptions{
+		Reviewer:  reviewer,
+		Store:     store,
+		Namespace: "control-plane",
+	}, next)
+	chain := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
+		Reviewer:  reviewer,
+		Store:     store,
+		Namespace: "control-plane",
+		Metrics:   server.NewMetrics(),
+	}, cred)
+
+	req := httptest.NewRequest(http.MethodPost, "/internal/fleet/assigned-users", nil)
+	req.Header.Set(k8sauth.K8sSATokenHeader, tokenPrimary)
+	req.Header.Set(k8sauth.GatewayCredentialTokenHeader, tokenCred)
+	rec := httptest.NewRecorder()
+	chain.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected GATEWAY_NAMESPACE env to apply with explicit opts.Namespace, got %d", rec.Code)
 	}
 }

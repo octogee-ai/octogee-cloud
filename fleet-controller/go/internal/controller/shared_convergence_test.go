@@ -142,6 +142,7 @@ func TestOperatorSharedRebuildStallResumeAndHelmGuard(t *testing.T) {
 }
 
 func TestPostgresOperatorSharedRebuild(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newAutoSharedFixture(t, "quiescing")
 	for _, managedBy := range []string{"operator", "cowboy"} {

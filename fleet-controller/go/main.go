@@ -10,6 +10,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/controller"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 )
 
 type commandMode int
@@ -90,7 +91,9 @@ func run(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stdout, "{\"message\":\"platform state schema is current\",\"version\":%d,\"applied\":%d}\n", res.Version, len(res.Applied))
 		return 0
 	case cmdController:
-		rt, err := controller.Start(ctx, controller.Options{})
+		rt, err := controller.Start(ctx, controller.Options{
+			SleepConfig: sleepdriver.ConfigFromLookup(os.Getenv),
+		})
 		if err != nil {
 			servicelogger.New("glm-controller").Error("startup failed", servicelogger.Fields{"error": err.Error()})
 			return 1

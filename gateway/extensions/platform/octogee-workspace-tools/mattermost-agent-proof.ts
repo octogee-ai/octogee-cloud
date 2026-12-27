@@ -13,7 +13,12 @@ export async function readMattermostAgentProofSecret(
     if ((error as { code?: unknown }).code === "ENOENT") return null;
     throw error;
   }
-  const parsed = JSON.parse(raw) as unknown;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error("Mattermost account secrets file is not valid JSON");
+  }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Mattermost account secrets must contain a JSON object");
   }

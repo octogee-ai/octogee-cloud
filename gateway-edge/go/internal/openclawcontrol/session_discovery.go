@@ -25,10 +25,14 @@ type dashboardChannelRow struct {
 func dashboardRoute(key string) (dashboardChannelRow, bool) {
 	parts := strings.SplitN(key, ":", 6)
 	if len(parts) != 5 || parts[0] != "agent" || parts[1] == "" || parts[2] != "mattermost" ||
-		parts[3] != "group" && parts[3] != "channel" || !dashboardMMID.MatchString(parts[4]) {
+		parts[3] != "group" && parts[3] != "channel" {
 		return dashboardChannelRow{}, false
 	}
-	return dashboardChannelRow{agent: parts[1], peer: parts[3], channel: parts[4]}, true
+	channel := parts[4]
+	if !dashboardMMID.MatchString(channel) {
+		return dashboardChannelRow{}, false
+	}
+	return dashboardChannelRow{agent: parts[1], peer: parts[3], channel: channel}, true
 }
 
 func dashboardChannelRows(frame map[string]any) []dashboardChannelRow {
@@ -54,9 +58,10 @@ func dashboardChannelRows(frame map[string]any) []dashboardChannelRow {
 	return rows
 }
 
+var dashboardBearer = regexp.MustCompile(`^[!-~]{16,}$`)
+
 // Fleet renders this exact in-cluster origin. No bearer grant is requested
 // until its destination has been established. Never follow redirects.
-var dashboardBearer = regexp.MustCompile(`^[!-~]{16,}$`)
 var dashboardMMOrigin = regexp.MustCompile(`^http://mattermost\.[a-z0-9-]+\.svc\.cluster\.local:8065/?$`)
 
 func (b *HTTPBroker) dashboardClient() (*http.Client, *url.URL) {

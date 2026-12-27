@@ -63,6 +63,8 @@ func TestRejectBeforeDocker(t *testing.T) {
 		`null`,
 		`{`,
 		`{"hostconfig":{}}`,
+		`{"HostConfig":{"StorageOpt":{"size":"999G"}}}`,
+		`{"HostConfig":{"storageopt":{"size":"1G"}}}`,
 		`{"HostConfig":{"Memory":-1}}`,
 		`{"HostConfig":{"NanoCpus":1000000001}}`,
 		`{"HostConfig":{"PidsLimit":2049}}`,
@@ -213,13 +215,53 @@ func (info infoResponse) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func TestEngine(t *testing.T) {
 	const info = `{"CgroupDriver":"systemd","CgroupVersion":"2","MemoryLimit":true,"SwapLimit":true,"CpuCfsQuota":true,"PidsLimit":true}`
-	if err := checkEngine(infoResponse(info)); err != nil {
+	cfg := quotaConfig{layerMiB: 12288}
+	btrfs := `{"Driver":"btrfs",` + info[1:]
+	if err := cfg.checkEngine(infoResponse(btrfs)); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{info, strings.Replace(btrfs, "btrfs", "overlay2", 1),
+		`{"DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]],` + btrfs[1:]} {
+		if cfg.checkEngine(infoResponse(bad)) == nil {
+			t.Fatal("accepted unqualified storage driver")
+		}
+	}
+	if err := defaultQuotaConfig().checkEngine(infoResponse(info)); err != nil {
 		t.Fatal(err)
 	}
 	for _, key := range []string{"systemd", "CgroupVersion", "MemoryLimit", "SwapLimit", "CpuCfsQuota", "PidsLimit"} {
-		if checkEngine(infoResponse(strings.Replace(info, key, "missing", 1))) == nil {
+		if defaultQuotaConfig().checkEngine(infoResponse(strings.Replace(info, key, "missing", 1))) == nil {
 			t.Errorf("accepted missing %s", key)
 		}
+	}
+}
+
+func TestOperatorLayerLimit(t *testing.T) {
+	const option = "OCTO_OPENSHELL_LAYER_MIB"
+	for _, bad := range []string{"0", "-1", "1.5", "9223372036854775807"} {
+		t.Setenv(option, bad)
+		if _, err := loadQuotaConfig(); err == nil {
+			t.Fatalf("accepted unsafe layer size %s", bad)
+		}
+	}
+	t.Setenv(option, "12288")
+	cfg, err := loadQuotaConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.supervisorPinFile = ""
+	h := newHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			HostConfig struct{ StorageOpt map[string]string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.HostConfig.StorageOpt) != 1 ||
+			req.HostConfig.StorageOpt["size"] != "12288M" {
+			t.Fatalf("wrong operator storage policy %+v, %v", req, err)
+		}
+		w.WriteHeader(201)
+	}), func() error { return nil }, nil, cfg)
+	for _, body := range []string{`{}`, `{"HostConfig":{"StorageOpt":{}}}`, `{"HostConfig":{"StorageOpt":null}}`} {
+		expectResult(t, h, httptest.NewRequest("POST", "/containers/create", strings.NewReader(body)), 201)
 	}
 }
 

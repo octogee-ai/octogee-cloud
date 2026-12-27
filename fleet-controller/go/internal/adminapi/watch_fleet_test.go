@@ -66,6 +66,9 @@ func TestFleetPlacementChangesFromSQLRows(t *testing.T) {
 	change("assignments", "src/u", nil, true)
 	change("builders", "u", row{"uid": "u", "provisioning_status": "complete", "gateway_id": "src"}, true)
 	change("builders", "u", row{"uid": "u", "provisioning_status": "complete", "gateway_id": "src", "activation_lease": row{"generation": 1.0, "status": "requested"}}, true)
+	for _, status := range []string{"complete", "provisioning", "complete"} {
+		change("builders", "u", row{"uid": "u", "provisioning_status": "complete", "gateway_id": "src", "activation_lease": row{"generation": 1.0, "status": "requested"}, "openclaw_status": status}, true)
+	}
 	change("fleetRegistry", "dst", runtime("ready", 120000, "b", "a"), false)
 	change("fleetRegistry", "dst", runtime("ready", 180001, "b", "a"), true)
 	change("fleetRegistry", "dst", runtime("ready", 0, "b", "a"), true)

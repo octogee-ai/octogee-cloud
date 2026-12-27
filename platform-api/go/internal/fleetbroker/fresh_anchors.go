@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 )
 
 func configuredRoster(ctx context.Context, tx recoveryStore, uid, slug string) ([]string, error) {
@@ -23,7 +24,7 @@ func configuredRoster(ctx context.Context, tx recoveryStore, uid, slug string) (
 	ids := []string{"octogee-" + slug + "-coach"}
 	for _, a := range agents {
 		pid := stringField(a, "projectId")
-		if a["enabled"] == true && a["status"] != "error" && stringField(a, "token") != "" && validProjectRe.MatchString(pid) {
+		if usersnapshot.Serves(a) && validProjectRe.MatchString(pid) {
 			ids = append(ids, "octogee-"+slug+"-proj-"+pid+"-coach")
 		}
 	}

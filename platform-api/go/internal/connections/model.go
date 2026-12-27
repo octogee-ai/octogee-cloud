@@ -57,9 +57,14 @@ var modelName = regexp.MustCompile("^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$")
 func validateKey(provider string, b map[string]any) (string, string) {
 	base, model := str(b["baseUrl"]), str(b["model"])
 	u, err := url.Parse(base)
-	if b["baseUrl"] != nil && b["baseUrl"] != "" && (err != nil || u.Hostname() == "" || u.User != nil || u.Scheme != "https" && u.Scheme != "http" || u.RawQuery != "" || u.Fragment != "") {
-		v, _ := json.Marshal(b["baseUrl"])
-		return "", "Invalid baseUrl: " + string(v) + " — must be http(s) without query/fragment"
+	if b["baseUrl"] != nil && b["baseUrl"] != "" {
+		if provider != "openai-compatible" {
+			return "", "baseUrl is only supported for openai-compatible providers"
+		}
+		if err != nil || u.Hostname() == "" || u.User != nil || u.Scheme != "https" || u.RawQuery != "" || u.Fragment != "" {
+			v, _ := json.Marshal(b["baseUrl"])
+			return "", "Invalid baseUrl: " + string(v) + " — must be https without query/fragment"
+		}
 	}
 	if b["model"] != nil && b["model"] != "" && (!modelName.MatchString(model) || slices.Contains(strings.Split(model, "/"), "..")) {
 		v, _ := json.Marshal(b["model"])
@@ -91,7 +96,7 @@ func validateKey(provider string, b map[string]any) (string, string) {
 func compatibleDial(_ context.Context, _, address string, _ syscall.RawConn) error {
 	ap, err := netip.ParseAddrPort(address)
 	ip := ap.Addr().Unmap()
-	if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || netip.MustParsePrefix("100.64.0.0/10").Contains(ip) || netip.MustParsePrefix("0.0.0.0/8").Contains(ip) {
+	if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || netip.MustParsePrefix("100.64.0.0/10").Contains(ip) || netip.MustParsePrefix("0.0.0.0/8").Contains(ip) || netip.MustParsePrefix("34.118.224.0/20").Contains(ip) {
 		return errProbeHost
 	}
 	return nil
@@ -127,7 +132,7 @@ func compatibleEndpoint(ctx context.Context, base string, lookup probeLookup) (*
 	var pinned netip.AddrPort
 	for _, ip := range ips {
 		ap := netip.AddrPortFrom(ip.Unmap(), uint16(port))
-		if compatibleDial(ctx, "tcp", ap.String(), nil) != nil || netip.MustParsePrefix("34.118.224.0/20").Contains(ap.Addr()) {
+		if compatibleDial(ctx, "tcp", ap.String(), nil) != nil {
 			return nil, "", "", errProbeHost
 		}
 		if !pinned.IsValid() || ap.Addr().Is4() && !pinned.Addr().Is4() {
@@ -310,7 +315,14 @@ func (d Deps) modelKey(w http.ResponseWriter, r *http.Request, u *platformstate.
 		}
 		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(version)))[:12]
 		k := []rune(key)
-		fp = string(k[:min(len(k), 6)]) + "…" + string(k[max(0, len(k)-4):])
+		switch {
+		case len(k) < 12:
+			fp = "••••"
+		case len(k) < 20:
+			fp = "••••" + string(k[len(k)-4:])
+		default:
+			fp = string(k[:6]) + "…" + string(k[len(k)-4:])
+		}
 		err = d.Store.Secrets.PutModelCredential(ctx, platformstate.ModelCredentialRecord{UID: uid, Provider: provider, Mode: "api_key", Active: true, Status: "active", ReasonCode: "ok", SecretName: name, AddedAt: d.Now().UnixMilli(), Fingerprint: &fp, KeyHash: &hash, BaseURL: base, Model: model})
 		if err == nil && previous != "" && previous != provider {
 			_, _ = d.Secrets.ArchiveSecret(ctx, namePrefix+previous)

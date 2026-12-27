@@ -20,6 +20,12 @@
       "maxLength": 64,
       "description": "Disposable revision instance id ({gatewayId}-r{n}). Every per-instance resource NAME (Deployment, Services, PDB, NetworkPolicies) and the gateway-instance selector derive from it. Empty defaults to gatewayId (legacy single-revision render)."
     },
+    "controlPlaneNamespace": {
+      "type": "string",
+      "pattern": "^(?:|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$",
+      "maxLength": 63,
+      "description": "Control-plane Kubernetes namespace hosting octogee-api, llm-broker, mattermost, gitea, gateway-router, mattermost-callback-router, and glm-controller. Empty defaults to .Release.Namespace."
+    },
     "imageTag": {
       "type": "string",
       "minLength": 1
@@ -61,6 +67,14 @@
     "runtimeClassName": {
       "type": "string",
       "description": "Sandbox RuntimeClass for the gateway pod; empty uses the node's default runtime."
+    },
+    "sleepEnabled": {
+      "type": "boolean",
+      "description": "Opt-in pod snapshot sleep label for cluster gateway pods (ignored on gce-vm renders)."
+    },
+    "podSnapshotName": {
+      "type": "string",
+      "description": "Optional GKE PodSnapshot name to restore from via podsnapshot.gke.io/ps-name annotation on cluster gateway pods (ignored on gce-vm renders)."
     },
     "sizingTier": {
       "type": "string",
@@ -217,6 +231,15 @@
     "networkPolicy": {
       "type": "object",
       "additionalProperties": true
+    },
+    "turnCapability": {
+      "type": "object",
+      "description": "Ed25519 per-turn capability token signing key mounted ONLY in gateway-edge.",
+      "properties": {
+        "secretName": { "type": "string" },
+        "optional": { "type": "boolean" }
+      },
+      "additionalProperties": false
     },
     "openshell": {
       "type": "object",

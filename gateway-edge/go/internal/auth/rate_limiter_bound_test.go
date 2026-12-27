@@ -17,7 +17,7 @@ func TestRateLimiterKeyTableStaysBounded(t *testing.T) {
 	if !rl.Allow("tracked") || !rl.Allow("tracked") || rl.Allow("tracked") {
 		t.Fatal("tracked key not limited")
 	}
-	sweep := rl.nextSweepAt
+	sweep := rl.nextSweepAtMs
 	for i := 0; i < 10*rl.maxKeys; i++ {
 		if !rl.Allow("10.0." + strconv.Itoa(i)) {
 			t.Fatalf("untracked key %d refused at capacity", i)
@@ -26,7 +26,7 @@ func TestRateLimiterKeyTableStaysBounded(t *testing.T) {
 	if len(rl.windows) > rl.maxKeys {
 		t.Fatalf("key table grew to %d past its bound %d", len(rl.windows), rl.maxKeys)
 	}
-	if rl.nextSweepAt != sweep {
+	if rl.nextSweepAtMs != sweep {
 		t.Fatal("swept the table more than once per window")
 	}
 	if rl.Allow("tracked") || !rl.Exhausted("tracked") {

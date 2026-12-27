@@ -1,7 +1,6 @@
 package middleware
 
 import (
-	"net"
 	"net/http"
 	"strconv"
 	"sync"
@@ -11,9 +10,14 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
+const maxBuckets = 65536
+
 type RateLimitWindow struct {
+	key   string
 	count int
 	reset time.Time
+	prev  *RateLimitWindow
+	next  *RateLimitWindow
 }
 
 type RateLimiter struct {
@@ -24,7 +28,9 @@ type RateLimiter struct {
 	logger  *servicelogger.Logger
 
 	mu      sync.Mutex
-	buckets map[string]RateLimitWindow
+	buckets map[string]*RateLimitWindow
+	head    *RateLimitWindow
+	tail    *RateLimitWindow
 }
 
 func NewRateLimiter(limit int, window time.Duration, message map[string]any, logger *servicelogger.Logger, now ...func() time.Time) *RateLimiter {
@@ -44,8 +50,34 @@ func NewRateLimiter(limit int, window time.Duration, message map[string]any, log
 		now:     clock,
 		message: message,
 		logger:  logger,
-		buckets: make(map[string]RateLimitWindow),
+		buckets: make(map[string]*RateLimitWindow),
 	}
+}
+
+func (rl *RateLimiter) unlink(b *RateLimitWindow) {
+	if b.prev != nil {
+		b.prev.next = b.next
+	} else {
+		rl.head = b.next
+	}
+	if b.next != nil {
+		b.next.prev = b.prev
+	} else {
+		rl.tail = b.prev
+	}
+	b.prev = nil
+	b.next = nil
+}
+
+func (rl *RateLimiter) pushBack(b *RateLimitWindow) {
+	b.prev = rl.tail
+	b.next = nil
+	if rl.tail != nil {
+		rl.tail.next = b
+	} else {
+		rl.head = b
+	}
+	rl.tail = b
 }
 
 func (rl *RateLimiter) Allow(key string) (allowed bool, remaining int, retryAfterSec int, hitLimitNow bool) {
@@ -56,20 +88,27 @@ func (rl *RateLimiter) Allow(key string) (allowed bool, remaining int, retryAfte
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	if len(rl.buckets) > 10000 {
-		for k, v := range rl.buckets {
-			if !t.Before(v.reset) {
-				delete(rl.buckets, k)
-			}
-		}
-	}
-
 	b, ok := rl.buckets[key]
-	if !ok || !t.Before(b.reset) {
-		b = RateLimitWindow{count: 0, reset: t.Add(rl.window)}
+	if ok {
+		if !t.Before(b.reset) {
+			b.count = 0
+			b.reset = t.Add(rl.window)
+		}
+		b.count++
+		if b != rl.tail {
+			rl.unlink(b)
+			rl.pushBack(b)
+		}
+	} else {
+		if len(rl.buckets) >= maxBuckets && rl.head != nil {
+			oldest := rl.head
+			rl.unlink(oldest)
+			delete(rl.buckets, oldest.key)
+		}
+		b = &RateLimitWindow{key: key, count: 1, reset: t.Add(rl.window)}
+		rl.buckets[key] = b
+		rl.pushBack(b)
 	}
-	b.count++
-	rl.buckets[key] = b
 
 	if b.count > rl.limit {
 		retrySec := int(b.reset.Sub(t).Seconds())
@@ -86,7 +125,6 @@ func (rl *RateLimiter) release(key string) {
 	defer rl.mu.Unlock()
 	if b, ok := rl.buckets[key]; ok && b.count > 0 && rl.now().Before(b.reset) {
 		b.count--
-		rl.buckets[key] = b
 	}
 }
 
@@ -149,10 +187,7 @@ func (rl *RateLimiter) keyForRequest(r *http.Request, scope string) (string, boo
 		}
 		return "user:" + user.UID + ":gateway:" + r.PathValue("gatewayId"), false
 	case "ip":
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil || host == "" {
-			host = r.RemoteAddr
-		}
+		host := ClientAddressKey(r)
 		if host == "" {
 			host = "unknown"
 		}

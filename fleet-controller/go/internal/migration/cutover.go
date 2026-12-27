@@ -197,6 +197,9 @@ func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffR
 	if op == nil || user == nil || source == nil || target == nil || prior == nil || transfer == nil {
 		return CutoverState{}, errors.New("incomplete cutover state")
 	}
+	if RollingBack(*op) {
+		target = recordedWriter(target)
+	}
 	if in.Diskless {
 		for _, r := range []*platformstate.GatewayRoot{source, target} {
 			if err := CheckDisklessWriter(ctx, tx, *r); err != nil {

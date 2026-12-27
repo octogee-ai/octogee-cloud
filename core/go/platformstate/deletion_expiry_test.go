@@ -61,8 +61,12 @@ func TestPostgresDeletionProofExpiry(t *testing.T) {
 			t.Fatalf("%s retained=%v, needed=%v", id, op != nil, needed)
 		}
 	}
+	for _, id := range []string{plan.SuspensionOperationID, plan.ErasureOperationID, "retire-root"} {
+		check(db.Journal.PatchOperation(ctx, id, row{"status": "failed", "completedAt": 700}, nil))
+	}
+	sweep(10, 0)
 	check(db.Jobs.PatchDeletion(ctx, plan.DeletionID, row{"status": "verified"}, nil))
-	sweep(10, 5)
+	sweep(10, 6)
 	// The successful return is independently referenced until settlement.
 	check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", Clear, row{"returnOperationId": "return", "uid": uid}))
 	sweep(10, 1)

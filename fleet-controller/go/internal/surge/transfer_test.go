@@ -68,7 +68,7 @@ func TestTransferMaintainsForwardCustody(t *testing.T) {
 
 func TestCrossGatewayTransfer(t *testing.T) {
 	priv, _ := testKeyPair(t)
-	for _, fail := range []string{"", "prepare", "stores", "finish", "lost", "rejected"} {
+	for _, fail := range []string{"", "prepare", "stores", "finish", "lost", "rejected", "finished"} {
 		var phases []string
 		in := SurgeUserTransferReq{GatewayID: "dest", Slug: "alice", MigrationID: "mig-op", SourcePod: SurgePod{UID: "one", PodIP: "10.0.0.1"}, TargetPod: SurgePod{UID: "two", PodIP: "10.0.0.2"}}
 		client := SurgeRuntimeClient{PrivateKey: priv, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -96,6 +96,8 @@ func TestCrossGatewayTransfer(t *testing.T) {
 			}
 			if phase == "abort-rsync-import" {
 				w.WriteString(`{"migrationId":"mig-op","slug":"alice","imported":false}`)
+			} else if fail == "finished" {
+				w.WriteString(`{"migrationId":"mig-op","slug":"alice","imported":true,"finished":true}`)
 			} else if fail == "rejected" && phase == "finish-rsync-import" {
 				w.WriteHeader(http.StatusConflict)
 				w.WriteString(`{"error":"busy"}`)
@@ -121,7 +123,7 @@ func TestCrossGatewayTransfer(t *testing.T) {
 		})
 		expected := []string{"prepare-rsync-import", "push-rsync-state", "stores", "finish-rsync-import"}
 		switch fail {
-		case "prepare", "lost":
+		case "prepare", "lost", "finished":
 			expected = expected[:1]
 		case "stores":
 			expected = append(expected[:3], "abort-rsync-import")
@@ -134,7 +136,7 @@ func TestCrossGatewayTransfer(t *testing.T) {
 		case "finish":
 			expected = append(expected, "abort-rsync-import")
 		}
-		if (err == nil) != (fail == "") || !slices.Equal(phases, expected) {
+		if (err == nil) != (fail == "" || fail == "finished") || !slices.Equal(phases, expected) {
 			t.Fatalf("%s: %v %v", fail, phases, err)
 		}
 	}

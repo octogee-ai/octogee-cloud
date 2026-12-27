@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"testing"
 )
 
@@ -107,6 +108,7 @@ func TestDetachDepartingAgentsSeedsCacheWhenAlreadyDetached(t *testing.T) {
 
 type channelRPC struct {
 	GatewayRPCClient
+	mu      sync.Mutex
 	config  ConfigGetResult
 	stopped []string
 	started []string
@@ -116,11 +118,15 @@ type channelRPC struct {
 func (r *channelRPC) ConfigGet(context.Context) (ConfigGetResult, error) { return r.config, nil }
 
 func (r *channelRPC) ChannelsStop(_ context.Context, channel, account string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.stopped = append(r.stopped, channel+":"+account)
 	return r.stopErr
 }
 
 func (r *channelRPC) ChannelsStart(_ context.Context, channel, account string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.started = append(r.started, channel+":"+account)
 	return true, nil
 }

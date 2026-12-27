@@ -17,6 +17,7 @@ import (
 type Deps struct {
 	identity              func(context.Context, identityRequest) (providerIdentity, error)
 	TriggerCredentialSync func(context.Context, string) error
+	ProductEvents         func(context.Context, string, map[string]any) error
 	Store                 *platformstate.Store
 	VerifyToken           middleware.TokenVerifier
 	Secrets               secretstore.SecretStore

@@ -40,3 +40,50 @@ spec:
     enabled: true
   whenUnsatisfiable: DoNotScaleUp
 {{- end }}
+{{- if (.Values.gatewayFleet.snapshotComputeClass).enabled }}
+{{- $snap := .Values.gatewayFleet.snapshotComputeClass }}
+{{- $snapZones := $snap.zones | default .Values.gatewayFleet.computeClass.zones }}
+{{- $snapName := required "gatewayFleet.snapshotComputeClass.name is required" $snap.name }}
+---
+apiVersion: cloud.google.com/v1
+kind: ComputeClass
+metadata:
+  name: {{ $snapName }}
+  labels:
+    {{- include "octogee.labels" . | nindent 4 }}
+  annotations:
+    meta.helm.sh/release-name: {{ .Release.Name }}
+    meta.helm.sh/release-namespace: {{ .Release.Namespace }}
+    {{- if .Release.IsInstall }}
+    helm.sh/hook: pre-install
+    {{- end }}
+spec:
+  autopilot:
+    enabled: true
+  priorities:
+    {{- if $snap.preferSpot }}
+    - machineFamily: n2
+      spot: true
+      {{- if $snapZones }}
+      location:
+        zones:
+          {{- toYaml $snapZones | nindent 10 }}
+        locationPolicy: ANY
+      {{- end }}
+    {{- end }}
+    - machineFamily: n2
+      spot: false
+      {{- if $snapZones }}
+      location:
+        zones:
+          {{- toYaml $snapZones | nindent 10 }}
+        locationPolicy: ANY
+      {{- end }}
+  activeMigration:
+    optimizeRulePriority: true
+  nodePoolConfig:
+    ipType: private
+  nodePoolAutoCreation:
+    enabled: true
+  whenUnsatisfiable: DoNotScaleUp
+{{- end }}

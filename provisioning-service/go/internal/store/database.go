@@ -240,6 +240,12 @@ var migrations = []func(table func(string) string) string{
     );`,
 			t("provisionings"), t("deleted_sources"))
 	},
+	func(t func(string) string) string {
+		return fmt.Sprintf(`
+    ALTER TABLE %[1]s ADD COLUMN IF NOT EXISTS deleted_at timestamptz NOT NULL DEFAULT now();
+    CREATE INDEX IF NOT EXISTS deleted_sources_deleted_at ON %[1]s (deleted_at);`,
+			t("deleted_sources"))
+	},
 }
 
 func (d *Database) Migrate(ctx context.Context) (int, int, error) {

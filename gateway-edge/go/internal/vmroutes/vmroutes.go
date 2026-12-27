@@ -449,6 +449,13 @@ func (vr *VMEgressRouter) Handler(gatewayIDFn func(*http.Request) string) http.H
 	})
 }
 
+func (vr *VMEgressRouter) FlushCaches() {
+	if vr == nil || vr.tickets == nil {
+		return
+	}
+	vr.tickets.Flush()
+}
+
 func (vr *VMEgressRouter) RegisterWS(router *ws.UpgradeRouter, allowedOrigins func(string, bool) bool) {
 	var redeemedMu sync.Mutex
 	redeemed := make(map[*http.Request]*wsSession)
@@ -594,6 +601,13 @@ func (pr *VMPasskeysRouter) Handler(gatewayIDFn func(*http.Request) string) http
 			})
 		}).ServeHTTP(w, r)
 	})
+}
+
+func (pr *VMPasskeysRouter) FlushCaches() {
+	if pr == nil || pr.tickets == nil {
+		return
+	}
+	pr.tickets.Flush()
 }
 
 func (pr *VMPasskeysRouter) RegisterWS(router *ws.UpgradeRouter, allowedOrigins func(string, bool) bool) {

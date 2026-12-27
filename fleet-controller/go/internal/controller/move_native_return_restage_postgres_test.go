@@ -181,6 +181,7 @@ func (c *committedGuestMove) wireFakeClient(t *testing.T, sm *migration.SharedMo
 }
 
 func TestPostgresNativeReturnRestagesReboundTargetWithPersistedSnapshot(t *testing.T) {
+	t.Parallel()
 	c, vmPod, oldShared, newShared := newNativeReturnMoveFixture(t)
 	agent := "octogee-ann-coach"
 	exportSnap := testNativeExportSnapshot(agent)
@@ -268,6 +269,7 @@ func TestPostgresNativeReturnRestagesReboundTargetWithPersistedSnapshot(t *testi
 }
 
 func TestPostgresNativeReturnPreFixInFlightRecoversFromScheduleCheckpoint(t *testing.T) {
+	t.Parallel()
 	c, vmPod, oldShared, newShared := newNativeReturnMoveFixture(t)
 	agent := "octogee-ann-coach"
 	exportSnap := testNativeExportSnapshot(agent)
@@ -345,6 +347,7 @@ func TestPostgresNativeReturnPreFixInFlightRecoversFromScheduleCheckpoint(t *tes
 }
 
 func TestPostgresNativeReturnRestageFailClosedCases(t *testing.T) {
+	t.Parallel()
 	agent := "octogee-ann-coach"
 	validCP := func(gw string, epoch int, agentIDs []any, jobs []any) map[string]any {
 		return map[string]any{

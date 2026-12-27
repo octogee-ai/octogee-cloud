@@ -20,19 +20,20 @@ export function renderDeploymentTargetHelmValues(
     ? ""
     : "iap-oauth-credentials";
   const networkBoundary = settings.networkBoundary;
+  const networkPolicySection = networkBoundary === undefined
+    ? ""
+    : `networkPolicy:
+  enforceDefaultDeny: true
+  controlPlaneCidr: ${quoted(networkBoundary.controlPlaneCidr)}
+  privateServicesCidr: ${quoted(networkBoundary.privateServicesCidr)}
+`;
   return `global:
   deploymentTargetId: ${quoted(settings.targetId)}
   deploymentProjectId: ${quoted(dataProject)}
   customerHostingProjectId: ${quoted(settings.customerHostingProjectId)}
-  projectRunnerImage:
-    repository: ${quoted(`${registry}/octogee-project-runner`)}
 projectRunner:
   apiServerEgressCidrs: ${JSON.stringify(settings.projectRunnerApiServerEgressCidrs)}
-networkPolicy:
-  enforceDefaultDeny: ${networkBoundary !== undefined}
-  controlPlaneCidr: ${quoted(networkBoundary?.controlPlaneCidr ?? "")}
-  privateServicesCidr: ${quoted(networkBoundary?.privateServicesCidr ?? "")}
-cloud-sql-proxy:
+${networkPolicySection}cloud-sql-proxy:
   connectionName: ${quoted(settings.cloudSqlConnectionName)}
 edgeIngress:
   staticIpName: ${quoted(settings.edgeStaticIpName)}
@@ -67,7 +68,7 @@ octogee-api:
     OCTOGEE_KMS_KEY_NAME: ${quoted(settings.kmsKeyName)}
 llmBroker:
   image:
-    repository: ${quoted(`${registry}/octogee-api`)}
+    repository: ${quoted(`${registry}/llm-broker`)}
   gcpServiceAccount: ${quoted(`octogee-llm-broker@${dataProject}.iam.gserviceaccount.com`)}
 serviceAccount:
   gcpServiceAccount: ${quoted(`octogee-gateway@${dataProject}.iam.gserviceaccount.com`)}

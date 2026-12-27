@@ -184,7 +184,8 @@ func TestComputerHomeCheckpointURLIsCreateOnlyUnderTheUsersHomePrefix(t *testing
 	if got["name"] != homeCheckpoint || asObject(got["upload"])["gcsPath"] != path || asObject(got["upload"])["method"] != "PUT" {
 		t.Fatalf("upload = %v", got)
 	}
-	want := []BlobSignedURLInput{{Action: "write", GCSPath: path, ContentType: "application/gzip", IfGenerationMatch: "0"}}
+	size := int64(2048)
+	want := []BlobSignedURLInput{{Action: "write", GCSPath: path, ContentType: "application/gzip", ContentLength: &size, IfGenerationMatch: "0"}}
 	if !reflect.DeepEqual(f.signer.signed, want) {
 		t.Fatalf("signed %+v", f.signer.signed)
 	}

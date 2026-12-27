@@ -349,4 +349,5 @@ func registerProjectFiles(mux *http.ServeMux, d PlatformStateAPIDeps) {
 	mux.HandleFunc("GET /workspaces/{slug}/projects/{pid}/repository-access", func(w http.ResponseWriter, r *http.Request) { writeRepositoryAccess(w, r, d) })
 	mux.HandleFunc("GET /workspaces/{slug}/projects/{pid}/files", func(w http.ResponseWriter, r *http.Request) { projectFileRead(w, r, d) })
 	mux.HandleFunc("PUT /workspaces/{slug}/projects/{pid}/files", func(w http.ResponseWriter, r *http.Request) { projectFileWrite(w, r, d) })
+	registerProjectGitCredential(mux, d)
 }

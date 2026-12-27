@@ -28,6 +28,7 @@ const (
 	generationAbsent      = "0"
 	blobSyncMaxConcurrent = 10
 	blobSyncMaxSize       = 100 * 1024 * 1024
+	manifestMaxBytes      = 10 * 1024 * 1024
 	blobTransferTimeout   = 5 * time.Minute
 )
 
@@ -737,7 +738,11 @@ func (m *brokeredManifestStore) Read(ctx context.Context, objectPath string) (*M
 }
 
 func (m *brokeredManifestStore) Write(ctx context.Context, objectPath, contents, ifGenerationMatch string) error {
-	signed, err := m.store.Broker.WorkspaceManifestWriteURL(ctx, m.slug, ifGenerationMatch)
+	size := int64(len(contents))
+	if size <= 0 || size > manifestMaxBytes {
+		return errors.New("invalid manifest size")
+	}
+	signed, err := m.store.Broker.WorkspaceManifestWriteURL(ctx, m.slug, ifGenerationMatch, size)
 	if err != nil {
 		return err
 	}

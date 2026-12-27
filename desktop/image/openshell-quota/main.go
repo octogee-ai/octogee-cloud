@@ -41,6 +41,7 @@ const (
 type object map[string]json.RawMessage
 
 type quotaConfig struct {
+	layerMiB               int
 	supervisorPinFile      string
 	maxContainers          int
 	maxWorkspaceContainers int
@@ -91,6 +92,15 @@ func loadQuotaConfig() (quotaConfig, error) {
 		maxRetainedWS = maxWS
 	}
 	cfg := defaultQuotaConfig()
+	// Leave the existing storage policy in place until a fresh host has
+	// qualified the driver's size enforcement. An invalid setting fails closed.
+	if raw, set := os.LookupEnv("OCTO_OPENSHELL_LAYER_MIB"); set {
+		n, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil || n == 0 || n > 1<<20 {
+			return quotaConfig{}, errors.New("invalid OCTO_OPENSHELL_LAYER_MIB")
+		}
+		cfg.layerMiB = int(n)
+	}
 	// RuntimeDirectory exists only after the gateway starts. Read the pin at admission.
 	cfg.supervisorPinFile = "/run/octogee-openshell/supervisor-id"
 	cfg.maxContainers = maxTotal
@@ -144,6 +154,7 @@ var (
 		"CapAdd",
 		"SecurityOpt",
 		"ShmSize",
+		"StorageOpt",
 	}
 	canonicalMountField = []string{"Type", "Source", "ReadOnly", "VolumeOptions", "BindOptions", "TmpfsOptions"}
 	forbiddenCapAdd     = map[string]bool{
@@ -560,7 +571,7 @@ func extractCreateWorkspace(req object, containerName string, labels map[string]
 	return ""
 }
 
-func boundedCreateWithAdmission(data []byte, containerName string, supervisorPin string) (createAdmission, error) {
+func (cfg quotaConfig) boundedCreateWithAdmission(data []byte, containerName string, supervisorPin string) (createAdmission, error) {
 	req, err := decodeStrictObject(data, []string{"HostConfig", "Labels", "Image", "User", "Entrypoint", "NetworkingConfig"})
 	if err != nil || req == nil {
 		if err != nil && strings.HasPrefix(err.Error(), "ambiguous ") {
@@ -583,6 +594,16 @@ func boundedCreateWithAdmission(data []byte, containerName string, supervisorPin
 	}
 	if host == nil {
 		host = object{}
+	}
+	// Only the operator can set storage options. Apply the cap to helpers
+	// and supervisors too. Never retry a refused create without its cap.
+	if raw, empty := isNullOrAbsent(host, "StorageOpt"); !empty {
+		if options, err := decodeStrictObject(raw, nil); err != nil || len(options) != 0 {
+			return createAdmission{}, errors.New("caller storage options forbidden")
+		}
+	}
+	if cfg.layerMiB > 0 {
+		host["StorageOpt"], _ = json.Marshal(map[string]string{"size": strconv.Itoa(cfg.layerMiB) + "M"})
 	}
 	sharedRefs, err := validateHostConfigSecurity(host)
 	if err != nil {
@@ -639,7 +660,7 @@ func boundedCreateWithAdmission(data []byte, containerName string, supervisorPin
 }
 
 func boundedCreate(data []byte) ([]byte, error) {
-	adm, err := boundedCreateWithAdmission(data, "", "")
+	adm, err := defaultQuotaConfig().boundedCreateWithAdmission(data, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -656,7 +677,7 @@ func checkSlice(dir fs.FS) error {
 	return nil
 }
 
-func checkEngine(t http.RoundTripper) error {
+func (cfg quotaConfig) checkEngine(t http.RoundTripper) error {
 	client := http.Client{Transport: t, Timeout: 8 * time.Second}
 	res, err := client.Get("http://docker/info")
 	if err != nil {
@@ -664,6 +685,8 @@ func checkEngine(t http.RoundTripper) error {
 	}
 	defer res.Body.Close()
 	var info struct {
+		Driver                                         string
+		DriverStatus                                   [][2]string
 		CgroupDriver, CgroupVersion                    string
 		MemoryLimit, SwapLimit, CpuCfsQuota, PidsLimit bool
 	}
@@ -671,6 +694,16 @@ func checkEngine(t http.RoundTripper) error {
 		info.CgroupDriver != "systemd" || info.CgroupVersion != "2" ||
 		!info.MemoryLimit || !info.SwapLimit || !info.CpuCfsQuota || !info.PidsLimit {
 		return errors.New("required Docker cgroup controls unavailable")
+	}
+	if cfg.layerMiB > 0 {
+		if info.Driver != "btrfs" {
+			return errors.New("writable layer limit requires Docker btrfs")
+		}
+		for _, pair := range info.DriverStatus {
+			if strings.EqualFold(pair[0], "driver-type") {
+				return errors.New("snapshotter layer limit unqualified")
+			}
+		}
 	}
 	return nil
 }
@@ -982,7 +1015,7 @@ func newHandler(next http.Handler, check func() error, transport http.RoundTripp
 					return
 				}
 			}
-			adm, err := boundedCreateWithAdmission(b, r.URL.Query().Get("name"), pin)
+			adm, err := cfg.boundedCreateWithAdmission(b, r.URL.Query().Get("name"), pin)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
@@ -1079,17 +1112,17 @@ func main() {
 		}
 	}
 
+	cfg, err := loadQuotaConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
 	check := func() error {
 		if err := checkSlice(os.DirFS("/sys/fs/cgroup/" + slice)); err != nil {
 			return err
 		}
-		return checkEngine(transport)
+		return cfg.checkEngine(transport)
 	}
 	if err := check(); err != nil {
-		log.Fatal(err)
-	}
-	cfg, err := loadQuotaConfig()
-	if err != nil {
 		log.Fatal(err)
 	}
 	checkOnly := len(os.Args) == 2 && os.Args[1] == "check"

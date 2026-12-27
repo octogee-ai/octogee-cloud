@@ -1,0 +1,452 @@
+package publicroutes
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/sleepwake"
+)
+
+const testSleepSAJWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6b2N0b2dlZTpnYXRld2F5LXJvdXRlciJ9.signature_segment_0123456789"
+
+type fakeSleepTicketStore struct {
+	gwTickets   map[string]*platformstate.GatewayTicket
+	ctrlTickets map[string]*platformstate.ControlTicket
+	gwErr       error
+	ctrlErr     error
+}
+
+func (s *fakeSleepTicketStore) GetGatewayTicket(_ context.Context, ticketID string) (*platformstate.GatewayTicket, error) {
+	if s.gwErr != nil {
+		return nil, s.gwErr
+	}
+	return s.gwTickets[ticketID], nil
+}
+
+func (s *fakeSleepTicketStore) GetControlTicket(_ context.Context, ticketHash string) (*platformstate.ControlTicket, error) {
+	if s.ctrlErr != nil {
+		return nil, s.ctrlErr
+	}
+	return s.ctrlTickets[ticketHash], nil
+}
+
+func TestSleepEdgeTicketVerifyAuthAndNonConsumingValidation(t *testing.T) {
+	now := time.UnixMilli(1_798_220_000_000).UTC()
+	redeemedAt := now.Add(-time.Second).UnixMilli()
+
+	const (
+		validWSTicket        = "ws-ticket-valid-0123456789abcdef"
+		validVoiceTicket     = "voice-ticket-valid-0123456789abcd"
+		expiredWSTicket      = "ws-ticket-expired-0123456789abcd"
+		consumedWSTicket     = "ws-ticket-consumed-0123456789abc"
+		scheduleLedgerTicket = "schedule-ledger-ticket-012345678"
+		validLaunchTicket    = "launch-ticket-opaque-0123456789abcdef012345"
+		redeemedLaunchTicket = "launch-ticket-redeemed-0123456789abcdef0123"
+		expiredLaunchTicket  = "launch-ticket-expired-0123456789abcdef01234"
+	)
+
+	store := &fakeSleepTicketStore{
+		gwTickets: map[string]*platformstate.GatewayTicket{
+			validWSTicket: {
+				TicketID:  validWSTicket,
+				UID:       "u1",
+				GatewayID: "gw-1",
+				ExpiresAt: now.Add(30 * time.Second).UnixMilli(),
+				Grant:     map[string]any{"purpose": "openclaw-ws"},
+			},
+			validVoiceTicket: {
+				TicketID:  validVoiceTicket,
+				UID:       "u1",
+				GatewayID: "gw-1",
+				ExpiresAt: now.Add(30 * time.Second).UnixMilli(),
+				Grant:     map[string]any{"purpose": "voice-ws"},
+			},
+			expiredWSTicket: {
+				TicketID:  expiredWSTicket,
+				UID:       "u1",
+				GatewayID: "gw-1",
+				ExpiresAt: now.Add(-time.Second).UnixMilli(),
+				Grant:     map[string]any{"purpose": "openclaw-ws"},
+			},
+			consumedWSTicket: {
+				TicketID:  consumedWSTicket,
+				UID:       "u1",
+				GatewayID: "gw-1",
+				ExpiresAt: now.Add(30 * time.Second).UnixMilli(),
+				Grant:     map[string]any{"purpose": "openclaw-ws", "consumedAt": redeemedAt},
+			},
+			scheduleLedgerTicket: {
+				TicketID:  scheduleLedgerTicket,
+				UID:       "u1",
+				GatewayID: "gw-1",
+				ExpiresAt: now.Add(24 * time.Hour).UnixMilli(),
+				Grant:     map[string]any{"registeredAt": now.UnixMilli(), "version": 1},
+			},
+		},
+		ctrlTickets: map[string]*platformstate.ControlTicket{
+			sha256HexString(validLaunchTicket): {
+				TicketHash: sha256HexString(validLaunchTicket),
+				GatewayID:  "gw-1",
+				UID:        "u1",
+				CreatedAt:  now.UnixMilli(),
+				ExpiresAt:  now.Add(2 * time.Minute).UnixMilli(),
+			},
+			sha256HexString(redeemedLaunchTicket): {
+				TicketHash: sha256HexString(redeemedLaunchTicket),
+				GatewayID:  "gw-1",
+				UID:        "u1",
+				CreatedAt:  now.UnixMilli(),
+				ExpiresAt:  now.Add(2 * time.Minute).UnixMilli(),
+				RedeemedAt: &redeemedAt,
+			},
+			sha256HexString(expiredLaunchTicket): {
+				TicketHash: sha256HexString(expiredLaunchTicket),
+				GatewayID:  "gw-1",
+				UID:        "u1",
+				CreatedAt:  now.Add(-5 * time.Minute).UnixMilli(),
+				ExpiresAt:  now.Add(-time.Second).UnixMilli(),
+			},
+		},
+	}
+
+	reviewResult := k8sauth.ReviewResult{
+		Authenticated: true,
+		SAName:        "gateway-router",
+		Namespace:     "octogee",
+		Audiences:     []string{sleepwake.Audience},
+	}
+	var reviewErr error
+
+	h := NewSleepEdgeTicketVerifyHandler(SleepEdgeTicketVerifyDeps{
+		Store: store,
+		Review: func(context.Context, string) (k8sauth.ReviewResult, error) {
+			return reviewResult, reviewErr
+		},
+		Namespace:  "octogee",
+		AllowedSAs: []string{"gateway-router"},
+		Now:        func() time.Time { return now },
+	})
+
+	call := func(authHeader, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/internal/sleep/verify-edge-ticket", strings.NewReader(body))
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Valid WS, voice, and Control UI launch tickets return 200 {"valid": true} WITHOUT consuming.
+	for _, ticket := range []string{validWSTicket, validVoiceTicket, validLaunchTicket} {
+		for attempt := 1; attempt <= 2; attempt++ {
+			rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"`+ticket+`"}`)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("ticket %q attempt %d: status=%d body=%s, want 200", ticket, attempt, rec.Code, rec.Body.String())
+			}
+			var out map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out["valid"] != true {
+				t.Fatalf("ticket %q attempt %d: unexpected body %s", ticket, attempt, rec.Body.String())
+			}
+		}
+	}
+	if store.ctrlTickets[sha256HexString(validLaunchTicket)].RedeemedAt != nil {
+		t.Fatal("control ticket must NOT be marked redeemed by verify-edge-ticket")
+	}
+
+	// Invalid, expired, consumed, redeemed, schedule-ledger, and cross-gateway tickets return 401 {"valid": false}.
+	invalidCases := []struct {
+		name      string
+		gatewayID string
+		ticket    string
+	}{
+		{"unknown", "gw-1", "does-not-exist"},
+		{"wrong gateway ws", "gw-2", validWSTicket},
+		{"wrong gateway launch", "gw-2", validLaunchTicket},
+		{"expired ws", "gw-1", expiredWSTicket},
+		{"consumed ws", "gw-1", consumedWSTicket},
+		{"schedule ledger record", "gw-1", scheduleLedgerTicket},
+		{"redeemed launch", "gw-1", redeemedLaunchTicket},
+		{"expired launch", "gw-1", expiredLaunchTicket},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"`+tc.gatewayID+`","ticket":"`+tc.ticket+`"}`)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status=%d body=%s, want 401", rec.Code, rec.Body.String())
+			}
+			var out map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out["valid"] != false {
+				t.Fatalf("unexpected body %s", rec.Body.String())
+			}
+		})
+	}
+
+	// Auth failure modes (fail-closed).
+	t.Run("auth failures", func(t *testing.T) {
+		if rec := call("", `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("missing bearer: got %d, want 401", rec.Code)
+		}
+		if rec := call("Bearer not-a-jwt", `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("malformed jwt: got %d, want 401", rec.Code)
+		}
+
+		reviewResult = k8sauth.ReviewResult{Authenticated: false}
+		if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated review: got %d, want 401", rec.Code)
+		}
+
+		reviewResult = k8sauth.ReviewResult{Authenticated: true, SAName: "gateway-router", Namespace: "octogee", Audiences: []string{"wrong-aud"}}
+		if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusForbidden {
+			t.Fatalf("wrong audience: got %d, want 403", rec.Code)
+		}
+
+		reviewResult = k8sauth.ReviewResult{Authenticated: true, SAName: "octogee-gateway", Namespace: "octogee", Audiences: []string{sleepwake.Audience}}
+		if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusForbidden {
+			t.Fatalf("disallowed SA: got %d, want 403", rec.Code)
+		}
+
+		reviewResult = k8sauth.ReviewResult{Authenticated: true, SAName: "gateway-router", Namespace: "other-ns", Audiences: []string{sleepwake.Audience}}
+		if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusForbidden {
+			t.Fatalf("wrong namespace: got %d, want 403", rec.Code)
+		}
+
+		reviewErr = errors.New("apiserver unavailable")
+		if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("reviewer error: got %d, want 503", rec.Code)
+		}
+		reviewErr = nil
+		reviewResult = k8sauth.ReviewResult{Authenticated: true, SAName: "gateway-router", Namespace: "octogee", Audiences: []string{sleepwake.Audience}}
+	})
+
+	// Strict payload validation and method enforcement.
+	t.Run("method and payload validation", func(t *testing.T) {
+		getRec := httptest.NewRecorder()
+		h.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/internal/sleep/verify-edge-ticket", nil))
+		if getRec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("GET status=%d, want 405", getRec.Code)
+		}
+		if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"x","extra":true}`); rec.Code != http.StatusBadRequest {
+			t.Fatalf("unknown field: got %d, want 400", rec.Code)
+		}
+		if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"../bad","ticket":"x"}`); rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad gatewayId: got %d, want 400", rec.Code)
+		}
+		oversized := `{"gatewayId":"gw-1","ticket":"` + strings.Repeat("a", maxVerifyEdgeTicketBodyBytes) + `"}`
+		if rec := call("Bearer "+testSleepSAJWT, oversized); rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized body: got %d, want 413", rec.Code)
+		}
+	})
+
+	// Store error fails closed with 503.
+	store.gwErr = errors.New("postgres down")
+	if rec := call("Bearer "+testSleepSAJWT, `{"gatewayId":"gw-1","ticket":"`+validWSTicket+`"}`); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("store error: got %d, want 503", rec.Code)
+	}
+	store.gwErr = nil
+}
+
+func signMattermostWakeTest(secret, ts string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(ts))
+	mac.Write([]byte("."))
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestSleepMattermostWebhookReceiver(t *testing.T) {
+	const (
+		secret   = "octogee-wake-hmac-test-secret-0123456789"
+		chID     = "chan1234567890123456789012"
+		postID   = "post1234567890123456789012"
+		gwID     = "gw-builder-1"
+		ownerUID = "u-owner-1"
+	)
+	now := time.UnixMilli(1_798_217_000_456).UTC()
+	slug := "alice"
+	chIDCopy := chID
+
+	base := newFakePublicStore()
+	base.users[ownerUID] = &platformstate.PlatformUserRecord{
+		UID:     ownerUID,
+		Slug:    &slug,
+		Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: gwID},
+	}
+	base.workspaces[slug] = &platformstate.WorkspaceRecord{
+		Slug:     slug,
+		OwnerUID: ownerUID,
+	}
+	store := &sleepWakeProxyFakeStore{
+		fakePublicStore: base,
+		channelsByMMID: map[string]*platformstate.WorkspaceChannel{
+			chID: {
+				Scope:               platformstate.WorkspaceChannelScope{WorkspaceSlug: slug},
+				ChannelID:           "coach-dm",
+				MattermostChannelID: &chIDCopy,
+			},
+		},
+		sleepStates: map[string]*platformstate.GatewaySleepState{
+			gwID: {GatewayID: gwID, SleepState: platformstate.SleepStateSleeping},
+		},
+	}
+
+	// 1. Fail closed when OCTOGEE_SLEEP_WAKE_WEBHOOK_SECRET is unset.
+	t.Run("disabled when secret unset", func(t *testing.T) {
+		waker := newRecordingWaker()
+		h := NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{
+			Store:      store,
+			SleepWaker: waker,
+			Secret:     "   ",
+			Now:        func() time.Time { return now },
+		})
+		body := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)
+		req := httptest.NewRequest(http.MethodPost, "/internal/sleep/mattermost-webhook", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("unset secret status=%d, want 503", rec.Code)
+		}
+		if waker.count() != 0 {
+			t.Fatalf("expected 0 wakes when disabled, got %d", waker.count())
+		}
+	})
+
+	waker := newRecordingWaker()
+	h := NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{
+		Store:      store,
+		SleepWaker: waker,
+		Secret:     "  " + secret + "\n",
+		Now:        func() time.Time { return now },
+	})
+
+	sendSigned := func(body []byte, ts string, sig string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/internal/sleep/mattermost-webhook", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if ts != "" {
+			req.Header.Set(SleepWakeTimestampHeader, ts)
+		}
+		if sig != "" {
+			req.Header.Set(SleepWakeSignatureHeader, sig)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	tsNow := strconv.FormatInt(now.UnixMilli(), 10)
+
+	// 2. Valid metadata-only events wake sleeping / sleeping_prep / waking gateways.
+	for _, ev := range []string{"posted", "post_edited", "reaction_added"} {
+		body, _ := json.Marshal(map[string]any{
+			"channelId":    chID,
+			"postId":       postID,
+			"event":        ev,
+			"occurredAtMs": now.UnixMilli(),
+		})
+		rec := sendSigned(body, tsNow, signMattermostWakeTest(secret, tsNow, body))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("event %q status=%d body=%s, want 202", ev, rec.Code, rec.Body.String())
+		}
+		select {
+		case got := <-waker.ch:
+			if got.GatewayID != gwID || got.Reason != sleepwake.ReasonMattermostPost {
+				t.Fatalf("event %q wake=%+v, want {%s %s}", ev, got, gwID, sleepwake.ReasonMattermostPost)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("event %q did not trigger WakeAsync", ev)
+		}
+	}
+
+	// 3. Awake gateway returns 202 without waking.
+	wakesBefore := waker.count()
+	store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateAwake})
+	bodyAwake := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)
+	recAwake := sendSigned(bodyAwake, tsNow, signMattermostWakeTest(secret, tsNow, bodyAwake))
+	if recAwake.Code != http.StatusAccepted {
+		t.Fatalf("awake status=%d, want 202", recAwake.Code)
+	}
+	if waker.count() != wakesBefore {
+		t.Fatalf("expected 0 wakes for awake gateway, got %d", waker.count()-wakesBefore)
+	}
+
+	// 4. Unknown channel returns 202 without waking.
+	store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleeping})
+	bodyUnknownCh := []byte(`{"channelId":"unknownchannel123456789012","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)
+	recUnknown := sendSigned(bodyUnknownCh, tsNow, signMattermostWakeTest(secret, tsNow, bodyUnknownCh))
+	if recUnknown.Code != http.StatusAccepted {
+		t.Fatalf("unknown channel status=%d, want 202", recUnknown.Code)
+	}
+
+	// 5. Replay window (±5m), bad signature, tampered body, unknown fields, bad event, oversized body.
+	validBody := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)
+	tsExpired := strconv.FormatInt(now.Add(-5*time.Minute-time.Second).UnixMilli(), 10)
+	tsFuture := strconv.FormatInt(now.Add(5*time.Minute+time.Second).UnixMilli(), 10)
+
+	if rec := sendSigned(validBody, tsExpired, signMattermostWakeTest(secret, tsExpired, validBody)); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expired ts status=%d, want 401", rec.Code)
+	}
+	if rec := sendSigned(validBody, tsFuture, signMattermostWakeTest(secret, tsFuture, validBody)); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("future ts status=%d, want 401", rec.Code)
+	}
+	if rec := sendSigned(validBody, tsNow, signMattermostWakeTest("wrong-secret", tsNow, validBody)); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong secret status=%d, want 401", rec.Code)
+	}
+	if rec := sendSigned(validBody, tsNow, "md5=deadbeef"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad sig prefix status=%d, want 401", rec.Code)
+	}
+	if rec := sendSigned([]byte(string(validBody)+" "), tsNow, signMattermostWakeTest(secret, tsNow, validBody)); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("tampered body status=%d, want 401", rec.Code)
+	}
+
+	// Unknown JSON field (e.g. accidental PII leak) must be rejected with 400.
+	piiBody := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456,"message":"secret"}`)
+	if rec := sendSigned(piiBody, tsNow, signMattermostWakeTest(secret, tsNow, piiBody)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field status=%d, want 400", rec.Code)
+	}
+
+	// Disallowed event must be rejected with 400.
+	badEvBody := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"deleted","occurredAtMs":1798217000456}`)
+	if rec := sendSigned(badEvBody, tsNow, signMattermostWakeTest(secret, tsNow, badEvBody)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad event status=%d, want 400", rec.Code)
+	}
+
+	// Oversized body must be rejected with 413.
+	bigBody := bytes.Repeat([]byte("a"), maxMattermostWebhookBytes+10)
+	if rec := sendSigned(bigBody, tsNow, signMattermostWakeTest(secret, tsNow, bigBody)); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status=%d, want 413", rec.Code)
+	}
+
+	if waker.count() != wakesBefore {
+		t.Fatalf("expected no extra wakes from rejected/unknown webhook calls, got %d", waker.count()-wakesBefore)
+	}
+}
+
+func TestInternalSleepRoutesPassTenantEnforcementSelfAuth(t *testing.T) {
+	for _, p := range []string{"/internal/sleep/verify-edge-ticket", "/internal/sleep/mattermost-webhook"} {
+		req := httptest.NewRequest(http.MethodPost, p, nil)
+		if middleware.ShouldEnforceTenantBinding(req, nil) {
+			t.Fatalf("expected %s to bypass gateway tenant binding when self-authenticated without gateway SA header", p)
+		}
+		// If a gateway pod presents X-Octogee-K8s-SA-Token, tenant enforcement still engages.
+		gwReq := httptest.NewRequest(http.MethodPost, p, nil)
+		gwReq.Header.Set(k8sauth.K8sSATokenHeader, testSleepSAJWT)
+		if !middleware.ShouldEnforceTenantBinding(gwReq, nil) {
+			t.Fatalf("expected %s to engage tenant enforcement when gateway SA header is supplied", p)
+		}
+	}
+}

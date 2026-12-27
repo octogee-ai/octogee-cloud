@@ -122,6 +122,7 @@ type fleetSnapshot struct {
 	body        map[string]any
 	roots       []platformstate.GatewayRoot
 	runtimes    map[string]*platformstate.FleetRegistryRecord
+	sleepStates map[string]*platformstate.GatewaySleepState
 	assignments []platformstate.GatewayAssignment
 	users       map[string]platformstate.PlatformUserRecord
 	operations  []platformstate.OperationRecord
@@ -167,6 +168,16 @@ func (s *fleetSnapshot) read(ctx context.Context, tx *platformstate.Store) error
 		s.roots, err = tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
 		if err != nil {
 			return err
+		}
+		if tx.SleepState != nil {
+			rows, err := tx.SleepState.List(ctx)
+			if err != nil {
+				return err
+			}
+			s.sleepStates = make(map[string]*platformstate.GatewaySleepState, len(rows))
+			for i := range rows {
+				s.sleepStates[rows[i].GatewayID] = &rows[i]
+			}
 		}
 	}
 	if s.want("users") {

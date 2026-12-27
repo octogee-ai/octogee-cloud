@@ -12,9 +12,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -131,31 +134,93 @@ func (d PlatformStateAPIDeps) modelSyncPayload(ctx context.Context, u *platforms
 	return out, nil
 }
 
-func (d PlatformStateAPIDeps) modelSyncURL(ctx context.Context, id string) (string, error) {
+var validSyncNamespaceRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
+
+func allowedSyncNamespace(ns, controlNS, gatewayNS string) bool {
+	ns = strings.TrimSpace(ns)
+	if !validSyncNamespaceRe.MatchString(ns) {
+		return false
+	}
+	return ns == controlNS || (gatewayNS != "" && ns == gatewayNS)
+}
+
+func recordedGatewayNamespace(record *platformstate.FleetRegistryRecord, controlNS, gatewayNS string) string {
+	if record == nil {
+		return ""
+	}
+	if record.Helm != nil {
+		if ns, ok := record.Helm["namespace"].(string); ok {
+			ns = strings.TrimSpace(ns)
+			if allowedSyncNamespace(ns, controlNS, gatewayNS) {
+				return ns
+			}
+		}
+	}
+	if record.Heartbeat != nil {
+		if raw, ok := record.Heartbeat["internalUrl"].(string); ok {
+			if parsed, err := url.Parse(strings.TrimSpace(raw)); err == nil {
+				parts := strings.Split(strings.ToLower(parsed.Hostname()), ".")
+				if len(parts) == 5 && parts[2] == "svc" && parts[3] == "cluster" && parts[4] == "local" && allowedSyncNamespace(parts[1], controlNS, gatewayNS) {
+					return parts[1]
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func modelSyncEndpoint(base, id string) string {
+	return strings.TrimRight(base, "/") + "/api/g/" + id + "/internal/model-credential-sync"
+}
+
+func clusterModelSyncEndpoint(id, ns string) string {
+	return modelSyncEndpoint(fmt.Sprintf("http://gateway-edge-%s.%s.svc.cluster.local:3001", id, ns), id)
+}
+
+func (d PlatformStateAPIDeps) modelSyncTargets(ctx context.Context, id string) ([]string, error) {
 	base := os.Getenv("GATEWAY_EDGE_INTERNAL_URL_TEMPLATE")
 	if base != "" {
 		base = strings.Replace(base, "{gatewayId}", id, 1)
-	} else {
-		record, err := d.Store.GetFleetRegistry(ctx, id)
-		if err != nil {
-			return "", err
-		}
-		if record != nil && record.Runtime != nil && *record.Runtime == "gce-vm" {
-			value, _ := record.VM["internalIp"].(string)
-			ip, err := netip.ParseAddr(value)
-			if err != nil || !ip.Is4() || record.VM["status"] != "RUNNING" {
-				return "", errors.New("gateway VM unavailable")
-			}
-			base = "http://" + ip.String() + ":3001"
-		} else {
-			ns := os.Getenv("K8S_NAMESPACE")
-			if ns == "" {
-				ns = "octogee"
-			}
-			base = fmt.Sprintf("http://gateway-edge-%s.%s.svc.cluster.local:3001", id, ns)
-		}
+		return []string{modelSyncEndpoint(base, id)}, nil
 	}
-	return strings.TrimRight(base, "/") + "/api/g/" + id + "/internal/model-credential-sync", nil
+	record, err := d.Store.GetFleetRegistry(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if record != nil && record.Runtime != nil && *record.Runtime == "gce-vm" {
+		value, _ := record.VM["internalIp"].(string)
+		ip, err := netip.ParseAddr(value)
+		if err != nil || !ip.Is4() || record.VM["status"] != "RUNNING" {
+			return nil, errors.New("gateway VM unavailable")
+		}
+		return []string{modelSyncEndpoint("http://"+ip.String()+":3001", id)}, nil
+	}
+	controlNS := strings.TrimSpace(os.Getenv("K8S_NAMESPACE"))
+	if controlNS == "" {
+		controlNS = "octogee"
+	}
+	gatewayNS := strings.TrimSpace(os.Getenv("GATEWAY_NAMESPACE"))
+	if gatewayNS == "" || gatewayNS == controlNS {
+		return []string{clusterModelSyncEndpoint(id, controlNS)}, nil
+	}
+	if recorded := recordedGatewayNamespace(record, controlNS, gatewayNS); recorded == controlNS {
+		return []string{
+			clusterModelSyncEndpoint(id, controlNS),
+			clusterModelSyncEndpoint(id, gatewayNS),
+		}, nil
+	}
+	return []string{
+		clusterModelSyncEndpoint(id, gatewayNS),
+		clusterModelSyncEndpoint(id, controlNS),
+	}, nil
+}
+
+func (d PlatformStateAPIDeps) modelSyncURL(ctx context.Context, id string) (string, error) {
+	targets, err := d.modelSyncTargets(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	return targets[0], nil
 }
 
 func (d PlatformStateAPIDeps) postModelSync(parent context.Context, uid, id string, body map[string]any) error {
@@ -188,7 +253,7 @@ func (d PlatformStateAPIDeps) postModelSync(parent context.Context, uid, id stri
 		models = m.Value
 	}
 	body["freeTierModelRef"], body["builderAgentDefault"] = fleetbroker.ModelDials(models)
-	target, err := d.modelSyncURL(ctx, id)
+	targets, err := d.modelSyncTargets(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -196,26 +261,43 @@ func (d PlatformStateAPIDeps) postModelSync(parent context.Context, uid, id stri
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(data))
-	if err != nil {
-		return err
-	}
 	ts := strconv.FormatInt(d.millis(), 10)
-	sig := ed25519.Sign(key, append([]byte("v1\n"+id+"\n"+ts+"\n"), data...))
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("x-byot-sync-timestamp", ts)
-	req.Header.Set("x-byot-sync-signature", hex.EncodeToString(sig))
+	sig := hex.EncodeToString(ed25519.Sign(key, append([]byte("v1\n"+id+"\n"+ts+"\n"), data...)))
 	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	res, err := client.Do(req)
-	if err != nil {
-		return err
+	return deliverModelSync(ctx, &client, targets, ts, sig, data)
+}
+
+func isSyncDNSNotFound(err error) bool {
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
+}
+
+func deliverModelSync(ctx context.Context, client *http.Client, targets []string, ts, sig string, data []byte) error {
+	var lastErr error
+	for i, target := range targets {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(data))
+		if reqErr != nil {
+			return reqErr
+		}
+		req.Header.Set("content-type", "application/json")
+		req.Header.Set("x-byot-sync-timestamp", ts)
+		req.Header.Set("x-byot-sync-signature", sig)
+		res, doErr := client.Do(req)
+		if doErr != nil {
+			lastErr = doErr
+			if i+1 < len(targets) && ctx.Err() == nil && isSyncDNSNotFound(doErr) {
+				continue
+			}
+			return lastErr
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+		res.Body.Close()
+		if res.StatusCode/100 != 2 {
+			return fmt.Errorf("sync failed: %d", res.StatusCode)
+		}
+		return nil
 	}
-	defer res.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
-	if res.StatusCode/100 != 2 {
-		return fmt.Errorf("sync failed: %d", res.StatusCode)
-	}
-	return nil
+	return lastErr
 }
 
 func (d PlatformStateAPIDeps) TriggerCredentialSync(ctx context.Context, uid string) error {

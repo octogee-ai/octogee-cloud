@@ -13,6 +13,7 @@ import (
 )
 
 func TestPostgresNativeReturnRecoverMissingSchedulesEndToEnd(t *testing.T) {
+	t.Parallel()
 	c, vmPod, oldShared, newShared := newNativeReturnMoveFixture(t)
 	agent := "octogee-ann-coach"
 	exportSnap := testNativeExportSnapshot(agent)

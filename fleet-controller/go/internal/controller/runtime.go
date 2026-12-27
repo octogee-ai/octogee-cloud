@@ -61,7 +61,11 @@ func vmSpec(raw string, prior, computer map[string]any) (map[string]any, error) 
 	}
 	maps.Copy(spec, prior)
 	boot, _ := computer["bootDisk"].(map[string]any)
-	spec["diskSizeGb"], spec["bootDiskType"], spec["homeDiskSizeGb"] = boot["sizeGb"], boot["type"], computer["homeSizeGiB"]
+	bootType := boot["type"]
+	if boot != nil && textField(boot, "type") == "" {
+		bootType = "pd-balanced"
+	}
+	spec["diskSizeGb"], spec["bootDiskType"], spec["homeDiskSizeGb"] = boot["sizeGb"], bootType, computer["homeSizeGiB"]
 	for _, key := range []string{"machineType", "desktop", "provisioningModel"} {
 		spec[key] = computer[key]
 	}

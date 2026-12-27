@@ -163,6 +163,17 @@ which is what makes the move possible. The source stops before the final handoff
 so one gateway serves the user at a time. Each phase is recorded, so an
 interrupted move continues from where it stopped.
 
+From the start of a move until it ends or rolls back, the user's projects and
+agents must not change. The platform API refuses to create, delete, archive or
+restore a project, or to set up an agent, with HTTP 409, the code `owner_moving`
+and a `Retry-After` header. The refusal does not expire. The
+`FleetOperationStalled` alert reports a move that stopped making progress, and an
+operator settles it.
+
+An account that is suspended, being deleted or gone gets no new project, agent
+or agent token. Those requests answer HTTP 403 with the code `account_inactive`
+and no `Retry-After`, because repeating them cannot succeed.
+
 ## Services
 
 | Service | Directory | Runs as | What it does |

@@ -342,26 +342,46 @@ type GatewayOpenClawAuth struct {
 
 type TokenCache struct {
 	mu      sync.Mutex
+	now     func() time.Time
 	entries map[string]cachedTokenEntry
 }
 
 type cachedTokenEntry struct {
-	token     string
-	fetchedAt time.Time
+	token       string
+	fetchedAtMs int64
 }
 
 func NewTokenCache() *TokenCache {
-	return &TokenCache{entries: make(map[string]cachedTokenEntry)}
+	return NewTokenCacheWithNow(nil)
+}
+
+func NewTokenCacheWithNow(now func() time.Time) *TokenCache {
+	if now == nil {
+		now = time.Now
+	}
+	return &TokenCache{
+		now:     now,
+		entries: make(map[string]cachedTokenEntry),
+	}
+}
+
+func (c *TokenCache) nowMs() int64 {
+	if c.now != nil {
+		return c.now().UnixMilli()
+	}
+	return time.Now().UnixMilli()
 }
 
 func (c *TokenCache) Get(gatewayID string) (string, bool) {
 	if c == nil {
 		return "", false
 	}
+	nowMs := c.nowMs()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[gatewayID]
-	if !ok || time.Since(e.fetchedAt) >= 30*time.Second {
+	if !ok || nowMs < e.fetchedAtMs || nowMs-e.fetchedAtMs >= int64((30*time.Second)/time.Millisecond) {
+		delete(c.entries, gatewayID)
 		return "", false
 	}
 	return e.token, true
@@ -371,6 +391,7 @@ func (c *TokenCache) Set(gatewayID, token string) {
 	if c == nil {
 		return
 	}
+	nowMs := c.nowMs()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.entries) >= 128 {
@@ -379,7 +400,7 @@ func (c *TokenCache) Set(gatewayID, token string) {
 			break
 		}
 	}
-	c.entries[gatewayID] = cachedTokenEntry{token: token, fetchedAt: time.Now()}
+	c.entries[gatewayID] = cachedTokenEntry{token: token, fetchedAtMs: nowMs}
 }
 
 func (c *TokenCache) Invalidate(gatewayID string) {
@@ -388,6 +409,15 @@ func (c *TokenCache) Invalidate(gatewayID string) {
 	}
 	c.mu.Lock()
 	delete(c.entries, gatewayID)
+	c.mu.Unlock()
+}
+
+func (c *TokenCache) Flush() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
 	c.mu.Unlock()
 }
 

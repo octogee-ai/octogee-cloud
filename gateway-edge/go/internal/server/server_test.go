@@ -2,7 +2,11 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
@@ -16,10 +20,12 @@ import (
 	"testing"
 	"time"
 
+	coreturncap "github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/mobilegateway"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/rollroster"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/turncap"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
 
@@ -721,5 +727,94 @@ func TestServerRefusesInvalidTrustProxyHops(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "OCTOGEE_TRUST_PROXY_HOPS must be a non-negative integer") {
 		t.Fatalf("expected New to fail on invalid OCTOGEE_TRUST_PROXY_HOPS, got %v", err)
+	}
+}
+
+func TestServerMountsTurnCapabilityEndpointAndValidatesSigningKey(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubDER, _ := x509.MarshalPKIXPublicKey(pub)
+	privDER, _ := x509.MarshalPKCS8PrivateKey(priv)
+	pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))
+	privPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER}))
+
+	// Malformed signing key fails server construction fast.
+	if _, err := New(Config{
+		Getenv: func(k string) string {
+			switch k {
+			case "GATEWAY_ID":
+				return "gw-cap"
+			case "PUBLIC_APP_ORIGINS":
+				return "https://app.example.com"
+			case "TURN_CAPABILITY_SIGNING_KEY":
+				return "not-a-pem-key"
+			default:
+				return ""
+			}
+		},
+		DisableBackgroundBoot: true,
+	}); err == nil {
+		t.Fatalf("expected New to fail on invalid TURN_CAPABILITY_SIGNING_KEY")
+	}
+
+	env := map[string]string{
+		"GATEWAY_ID":                  "gw-cap",
+		"PUBLIC_APP_ORIGINS":          "https://app.example.com",
+		"OPENCLAW_GATEWAY_TOKEN":      "gw-cap-token-secret",
+		"TURN_CAPABILITY_SIGNING_KEY": privPEM,
+	}
+	signer, err := coreturncap.NewSignerFromPEM(privPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := turncap.NewRegistry(turncap.RegistryConfig{GatewayID: "gw-cap", Signer: signer})
+	chID := strings.Repeat("c", 26)
+	if err := reg.RecordTurn(turncap.TurnRecord{
+		WorkspaceID: "alice",
+		AgentID:     "octogee-alice-coach",
+		ActorUID:    "u-owner",
+		IsOwner:     true,
+		ChannelID:   chID,
+		TurnID:      "turn-srv-1",
+		TaintClass:  coreturncap.TaintTrustedOwner,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Config{
+		Getenv:                func(k string) string { return env[k] },
+		TurnRegistry:          reg,
+		DisableBackgroundBoot: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer srv.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/internal/turn-capability/token", strings.NewReader(`{"agentId":"octogee-alice-coach","channelId":"`+chID+`","turnId":"turn-srv-1"}`))
+	req.RemoteAddr = "127.0.0.1:41234"
+	req.Header.Set("Authorization", "Bearer gw-cap-token-secret")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on loopback turn capability mint, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Token == "" {
+		t.Fatalf("unexpected response: %s", rec.Body.String())
+	}
+	verifier, err := coreturncap.NewVerifierFromPEM(pubPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, err := verifier.Verify(resp.Token, "gw-cap")
+	if err != nil {
+		t.Fatalf("Verify minted token: %v", err)
+	}
+	if claims.WorkspaceID != "alice" || !claims.IsOwner || claims.TurnID != "turn-srv-1" {
+		t.Fatalf("unexpected claims: %+v", claims)
 	}
 }

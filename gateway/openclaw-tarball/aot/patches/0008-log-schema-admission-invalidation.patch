@@ -1,0 +1,186 @@
+diff --git a/src/config/sessions/session-transcript-reconcile.admission.test.ts b/src/config/sessions/session-transcript-reconcile.admission.test.ts
+index d52329a65cb..3deec2741fe 100644
+--- a/src/config/sessions/session-transcript-reconcile.admission.test.ts
++++ b/src/config/sessions/session-transcript-reconcile.admission.test.ts
+@@ -2,6 +2,7 @@ import fs from "node:fs";
+ import { afterEach, expect, it, vi } from "vitest";
+ import { createDeferred } from "../../../test/helpers/promise.js";
+ import { revokeSqliteDatabaseAdmissionsForPath } from "../../infra/sqlite-database-admission.js";
++import { runSqliteImmediateTransactionSync } from "../../infra/sqlite-transaction.js";
+ import * as admission from "../../infra/sqlite-worker-operation-admission.js";
+ import { sqliteWorkerOwnerProbe as probe } from "../../infra/sqlite-worker-owner-probe.test-support.js";
+ import { withOpenClawAgentDatabaseReadOnly } from "../../state/openclaw-agent-db-readonly.js";
+@@ -23,6 +24,18 @@ import {
+   waitForSessionTranscriptProjection,
+ } from "./session-transcript-reconcile.js";
+ 
++const logger = vi.hoisted(() => ({ info: vi.fn() }));
++vi.mock("../../logging/subsystem.js", async (importOriginal) => {
++  const actual = await importOriginal<typeof import("../../logging/subsystem.js")>();
++  return {
++    ...actual,
++    createSubsystemLogger: (name: string) => {
++      const original = actual.createSubsystemLogger(name);
++      return name === "state/sqlite" ? { ...original, ...logger } : original;
++    },
++  };
++});
++
+ afterEach(() => vi.restoreAllMocks());
+ 
+ it("does not capture the worker environment when no transcript rebuild is running", async () => {
+@@ -107,3 +120,64 @@ it.each(["direct", "deferred"] as const)(
+       expect(fs.readdirSync(nextRoot)).toEqual([]);
+     }),
+ );
++
++it("names the operation that invalidates a published schema admission", () =>
++  fixture(async ({ options }) => {
++    await reconcileSessionTranscriptIndexes(options);
++    const database = openOpenClawAgentDatabase(options);
++    logger.info.mockClear();
++
++    function addSyntheticTable() {
++      runSqliteImmediateTransactionSync(database.db, () => {
++        database.db.exec("CREATE TABLE synthetic_owner (id INTEGER)");
++      });
++    }
++    addSyntheticTable();
++
++    expect(logger.info.mock.calls).toEqual([
++      [
++        expect.stringMatching(
++          /^Schema admission invalidated for .*\.sqlite by .*addSyntheticTable/u,
++        ),
++      ],
++    ]);
++  }));
++
++it.each<[string, "prepareStackTrace" | "stackTraceLimit", PropertyDescriptor]>([
++  [
++    "a stack hook returns structured frames",
++    "prepareStackTrace",
++    { value: (_error: Error, frames: NodeJS.CallSite[]) => frames, writable: true },
++  ],
++  [
++    "a stack hook throws",
++    "prepareStackTrace",
++    {
++      value: () => {
++        throw new Error("synthetic stack hook failure");
++      },
++      writable: true,
++    },
++  ],
++  ["the stack limit is read-only", "stackTraceLimit", { value: 10, writable: false }],
++])("invalidates a schema admission when %s", (_name, property, descriptor) =>
++  fixture(async ({ options }) => {
++    await reconcileSessionTranscriptIndexes(options);
++    const database = openOpenClawAgentDatabase(options);
++    logger.info.mockClear();
++    const { stackTraceLimit } = Error;
++    const original = Object.getOwnPropertyDescriptor(Error, property);
++    try {
++      Object.defineProperty(Error, property, { ...descriptor, configurable: true });
++      revokeSqliteDatabaseAdmissionsForPath(database.path);
++    } finally {
++      Reflect.deleteProperty(Error, property);
++      if (original) {
++        Object.defineProperty(Error, property, original);
++      }
++    }
++    expect(Error.stackTraceLimit).toBe(stackTraceLimit);
++    revokeSqliteDatabaseAdmissionsForPath(database.path);
++    expect(logger.info.mock.calls).toEqual([[expect.stringMatching(/ by unknown$/u)]]);
++  }),
++);
+diff --git a/src/infra/sqlite-database-admission.ts b/src/infra/sqlite-database-admission.ts
+index dabe7cab23c..9758defd6f1 100644
+--- a/src/infra/sqlite-database-admission.ts
++++ b/src/infra/sqlite-database-admission.ts
+@@ -1,5 +1,6 @@
+ import type { DatabaseSync } from "node:sqlite";
+ import { threadId } from "node:worker_threads";
++import { createSubsystemLogger } from "../logging/subsystem.js";
+ import { notifyListeners } from "../shared/listeners.js";
+ import {
+   isPostgresSqlConnection,
+@@ -18,6 +19,7 @@ import {
+   advanceSqliteDatabaseGeneration,
+   publishSqliteDatabaseFact,
+   admitSqliteDatabaseFactValue,
++  hasSqliteDatabaseSchemaAdmission,
+   revokeSqliteDatabaseAdmissionFacts,
+   isSqliteDatabaseAdmissionFactCurrent,
+   isSqliteDatabaseAdmissionRetired as isRetired,
+@@ -54,6 +56,7 @@ export {
+   canShareSqliteDatabaseAdmissions,
+ } from "./sqlite-database-admission-context.js";
+ 
++const log = createSubsystemLogger("state/sqlite");
+ const integrityVerificationKey: SqliteDatabaseAdmissionKey<number> = {
+   name: "sqlite.full-verification",
+   lifetime: "process",
+@@ -495,11 +498,43 @@ export function discardSqliteDatabaseTransactionAdmissions(
+   }
+ }
+ 
++function describeCallers(): string {
++  const stackTraceLimit = Error.stackTraceLimit;
++  try {
++    Error.stackTraceLimit = 30;
++    const { stack } = new Error();
++    return (typeof stack === "string" ? stack : "")
++      .split("\n")
++      .slice(4)
++      .flatMap((line) => {
++        const [, name, file] =
++          line.match(/^\s+at (?:(?:async )?(?:[\w$]+\.)*([\w$]+) \(|.*[/\\]([^/\\]+):\d+:\d+)/u) ??
++          [];
++        return name ?? file ?? [];
++      })
++      .join(" <- ");
++  } finally {
++    Error.stackTraceLimit = stackTraceLimit;
++  }
++}
++
++function logSchemaAdmissionInvalidation(record: Admission | undefined): void {
++  if (!record || !hasSqliteDatabaseSchemaAdmission(record)) {
++    return;
++  }
++  let callers = "";
++  try {
++    callers = describeCallers();
++  } catch {}
++  log.info(`Schema admission invalidated for ${record.location} by ${callers || "unknown"}`);
++}
++
+ export function publishSqliteDatabaseSchemaChange(
+   database: DatabaseSync | PostgresSqlConnection,
+ ): void {
+   const anchor = sqlPublicationAnchor(database);
+   const record = admission(anchor, false);
++  logSchemaAdmissionInvalidation(record);
+   if (record) {
+     const previous = advanceSqliteDatabaseGeneration(record, "schemaRevision");
+     const ddlRevision = state.ddlRevisions.get(anchor) ?? 0;
+@@ -523,7 +558,9 @@ export function publishSqliteDatabaseSchemaChange(
+ }
+ 
+ export function revokeSqliteDatabaseAdmissions(database: DatabaseSync): void {
+-  revokeSqliteDatabaseAdmissionFacts(state.connections.get(database) ?? admission(database));
++  const record = state.connections.get(database) ?? admission(database);
++  logSchemaAdmissionInvalidation(record);
++  revokeSqliteDatabaseAdmissionFacts(record);
+   state.local.delete(database);
+ }
+ 
+@@ -539,6 +576,7 @@ export function revokeSqliteDatabaseAdmissionsForPath(
+     record && verified && isSqliteDatabaseAdmissionFactCurrent(record, verified)
+       ? verified.value
+       : undefined;
++  logSchemaAdmissionInvalidation(record);
+   revokeSqliteDatabaseAdmissionFacts(record);
+   if (record && verifiedAt !== undefined) {
+     publishFact(

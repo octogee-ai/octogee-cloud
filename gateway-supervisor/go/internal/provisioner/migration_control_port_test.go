@@ -27,6 +27,8 @@ type controlRPC struct {
 	activePolls  map[string]int
 	events       []string
 	scheduler    []map[string]any
+	chat         *chatProcess
+	unconfigured string
 }
 
 func (r *controlRPC) record(event string) {
@@ -46,6 +48,7 @@ func (r *controlRPC) ConfigGet(context.Context) (ConfigGetResult, error) {
 		return ConfigGetResult{}, r.configErr
 	}
 	accounts := map[string]any{"chris-coach": map[string]any{}, "chris-proj-web": map[string]any{}, "dana-coach": map[string]any{}}
+	delete(accounts, r.unconfigured)
 	return ConfigGetResult{ConfigRevisionHash: "r1", AppliedConfigHash: "r1", Config: map[string]any{"channels": map[string]any{"mattermost": map[string]any{"accounts": accounts}}}}, nil
 }
 
@@ -62,13 +65,21 @@ func (r *controlRPC) ActiveSessions(_ context.Context, agentID string) ([]Gatewa
 	return []GatewaySessionSummary{{Key: "agent:" + agentID + ":mattermost:group:room", AgentID: agentID, HasActiveRun: true}}, nil
 }
 
-func (r *controlRPC) ChannelsStop(_ context.Context, channel, account string) error {
+func (r *controlRPC) ChannelsStop(ctx context.Context, channel, account string) error {
 	r.record("stop " + channel + ":" + account)
+	if r.chat != nil {
+		return r.chat.stop(ctx, account)
+	}
 	return nil
 }
 
 func (r *controlRPC) ChannelsStart(_ context.Context, channel, account string) (bool, error) {
 	r.record("start " + channel + ":" + account)
+	if r.chat != nil {
+		if err := r.chat.start(account); err != nil {
+			return false, err
+		}
+	}
 	return true, nil
 }
 
@@ -93,6 +104,7 @@ type controlHarness struct {
 	handler http.Handler
 	mu      sync.Mutex
 	voice   []map[string]string
+	onVoice func()
 	logs    []string
 }
 
@@ -107,6 +119,9 @@ func newControlHarness(t *testing.T) *controlHarness {
 		h.voice = append(h.voice, body)
 		h.mu.Unlock()
 		h.rpc.record("voice " + body["phase"])
+		if h.onVoice != nil {
+			h.onVoice()
+		}
 		_, _ = w.Write([]byte(`{"activeCalls":0}`))
 	}))
 	t.Cleanup(voice.Close)

@@ -1,0 +1,439 @@
+package publicroutes
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/sleepwake"
+)
+
+const (
+	SleepWakeWebhookSecretEnv = "OCTOGEE_SLEEP_WAKE_WEBHOOK_SECRET"
+	SleepWakeSignatureHeader  = "X-Octogee-Wake-Signature"
+	SleepWakeTimestampHeader  = "X-Octogee-Wake-Timestamp"
+
+	maxVerifyEdgeTicketBodyBytes = 4096
+	maxEdgeTicketLength          = 512
+	maxMattermostWebhookBytes    = 4096
+	mattermostWebhookReplaySkew  = 5 * time.Minute
+)
+
+var (
+	defaultEdgeTicketVerifyAllowedSAs = []string{"gateway-router"}
+	mattermostWebhookIDRe             = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	mattermostWebhookAllowedEvents    = map[string]struct{}{
+		"posted":         {},
+		"post_edited":    {},
+		"reaction_added": {},
+	}
+)
+
+type SleepEdgeTicketStore interface {
+	GetGatewayTicket(ctx context.Context, ticketID string) (*platformstate.GatewayTicket, error)
+	GetControlTicket(ctx context.Context, ticketHash string) (*platformstate.ControlTicket, error)
+}
+
+type SleepEdgeTicketVerifyDeps struct {
+	Store      SleepEdgeTicketStore
+	Review     func(ctx context.Context, token string) (k8sauth.ReviewResult, error)
+	Namespace  string
+	AllowedSAs []string
+	Logger     *servicelogger.Logger
+	Now        func() time.Time
+}
+
+type verifyEdgeTicketRequest struct {
+	GatewayID string `json:"gatewayId"`
+	Ticket    string `json:"ticket"`
+}
+
+func sha256HexString(val string) string {
+	sum := sha256.Sum256([]byte(val))
+	return hex.EncodeToString(sum[:])
+}
+
+func isValidEdgeGatewayTicket(t *platformstate.GatewayTicket, gatewayID string, nowMs int64) bool {
+	if t == nil || t.GatewayID != gatewayID || t.UID == "" || t.ExpiresAt <= nowMs {
+		return false
+	}
+	if t.Grant != nil {
+		if t.Grant["consumedAt"] != nil || t.Grant["redeemedAt"] != nil || t.Grant["revokedAt"] != nil {
+			return false
+		}
+		if purpose, _ := t.Grant["purpose"].(string); purpose != "" {
+			switch purpose {
+			case "openclaw-ws", "voice-ws":
+				return true
+			default:
+				return false
+			}
+		}
+		if t.Grant["registeredAt"] != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidControlLaunchTicket(t *platformstate.ControlTicket, gatewayID string, nowMs int64) bool {
+	return t != nil && t.GatewayID == gatewayID && t.UID != "" && t.RedeemedAt == nil && t.ExpiresAt > nowMs
+}
+
+func decodeStrictJSON(raw []byte, dst any) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return false
+	}
+	var trailing any
+	return dec.Decode(&trailing) == io.EOF
+}
+
+// NewSleepEdgeTicketVerifyHandler serves POST /internal/sleep/verify-edge-ticket.
+// It authenticates the caller with a projected Kubernetes SA JWT for audience
+// "octogee-fleet-sleep" and SA allowlist (default: ["gateway-router"]), then
+// performs a read-only validity check against platformstate without consuming
+// the ticket.
+func NewSleepEdgeTicketVerifyHandler(deps SleepEdgeTicketVerifyDeps) http.Handler {
+	nowFn := deps.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	saList := deps.AllowedSAs
+	if len(saList) == 0 {
+		saList = defaultEdgeTicketVerifyAllowedSAs
+	}
+	allowedSAs := make(map[string]bool, len(saList))
+	for _, sa := range saList {
+		if trimmed := strings.TrimSpace(sa); trimmed != "" {
+			allowedSAs[trimmed] = true
+		}
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			server.WriteJSON(w, http.StatusMethodNotAllowed, map[string]any{
+				"valid": false,
+				"error": "method_not_allowed",
+			})
+			return
+		}
+
+		authHeader := r.Header.Get("Authorization")
+		if !strings.HasPrefix(authHeader, "Bearer ") {
+			server.WriteJSON(w, http.StatusUnauthorized, map[string]any{
+				"valid": false,
+				"error": "unauthenticated",
+			})
+			return
+		}
+		token := strings.TrimSpace(authHeader[len("Bearer "):])
+		if !k8sauth.IsWellFormedServiceAccountJWT(token) {
+			server.WriteJSON(w, http.StatusUnauthorized, map[string]any{
+				"valid": false,
+				"error": "invalid_token",
+			})
+			return
+		}
+		if deps.Review == nil {
+			server.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"valid": false,
+				"error": "auth_unavailable",
+			})
+			return
+		}
+		res, err := deps.Review(r.Context(), token)
+		if err != nil {
+			if deps.Logger != nil {
+				deps.Logger.Warn("[sleep-ticket-verify] token review failed", servicelogger.Fields{
+					"error": err.Error(),
+				})
+			}
+			server.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"valid": false,
+				"error": "auth_unavailable",
+			})
+			return
+		}
+		if !res.Authenticated {
+			server.WriteJSON(w, http.StatusUnauthorized, map[string]any{
+				"valid": false,
+				"error": "unauthenticated",
+			})
+			return
+		}
+		if !slices.Contains(res.Audiences, sleepwake.Audience) {
+			server.WriteJSON(w, http.StatusForbidden, map[string]any{
+				"valid": false,
+				"error": "forbidden_audience",
+			})
+			return
+		}
+		if deps.Namespace != "" && res.Namespace != deps.Namespace {
+			server.WriteJSON(w, http.StatusForbidden, map[string]any{
+				"valid": false,
+				"error": "forbidden_caller",
+			})
+			return
+		}
+		if !allowedSAs[res.SAName] {
+			server.WriteJSON(w, http.StatusForbidden, map[string]any{
+				"valid": false,
+				"error": "forbidden_caller",
+			})
+			return
+		}
+
+		raw, err := io.ReadAll(io.LimitReader(r.Body, maxVerifyEdgeTicketBodyBytes+1))
+		if err != nil {
+			server.WriteJSON(w, http.StatusBadRequest, map[string]any{
+				"valid": false,
+				"error": "invalid_request",
+			})
+			return
+		}
+		if len(raw) > maxVerifyEdgeTicketBodyBytes {
+			server.WriteJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+				"valid": false,
+				"error": "payload_too_large",
+			})
+			return
+		}
+
+		var req verifyEdgeTicketRequest
+		if !decodeStrictJSON(raw, &req) {
+			server.WriteJSON(w, http.StatusBadRequest, map[string]any{
+				"valid": false,
+				"error": "invalid_request",
+			})
+			return
+		}
+		req.GatewayID = strings.TrimSpace(req.GatewayID)
+		req.Ticket = strings.TrimSpace(req.Ticket)
+		if !validGatewayIDRe.MatchString(req.GatewayID) || req.Ticket == "" || len(req.Ticket) > maxEdgeTicketLength {
+			server.WriteJSON(w, http.StatusBadRequest, map[string]any{
+				"valid": false,
+				"error": "invalid_request",
+			})
+			return
+		}
+		if deps.Store == nil {
+			server.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"valid": false,
+				"error": "ticket_store_unavailable",
+			})
+			return
+		}
+
+		nowMs := nowFn().UnixMilli()
+
+		gwTicket, err := deps.Store.GetGatewayTicket(r.Context(), req.Ticket)
+		if err != nil {
+			if deps.Logger != nil {
+				deps.Logger.Warn("[sleep-ticket-verify] gateway ticket lookup failed", servicelogger.Fields{
+					"gatewayId": req.GatewayID,
+					"error":     err.Error(),
+				})
+			}
+			server.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"valid": false,
+				"error": "ticket_store_unavailable",
+			})
+			return
+		}
+		if isValidEdgeGatewayTicket(gwTicket, req.GatewayID, nowMs) {
+			server.WriteJSON(w, http.StatusOK, map[string]any{"valid": true})
+			return
+		}
+
+		ctrlTicket, err := deps.Store.GetControlTicket(r.Context(), sha256HexString(req.Ticket))
+		if err != nil {
+			if deps.Logger != nil {
+				deps.Logger.Warn("[sleep-ticket-verify] control ticket lookup failed", servicelogger.Fields{
+					"gatewayId": req.GatewayID,
+					"error":     err.Error(),
+				})
+			}
+			server.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"valid": false,
+				"error": "ticket_store_unavailable",
+			})
+			return
+		}
+		if isValidControlLaunchTicket(ctrlTicket, req.GatewayID, nowMs) {
+			server.WriteJSON(w, http.StatusOK, map[string]any{"valid": true})
+			return
+		}
+
+		server.WriteJSON(w, http.StatusUnauthorized, map[string]any{"valid": false})
+	})
+}
+
+type SleepMattermostWebhookDeps struct {
+	Store      MattermostSleepWakeStore
+	SleepWaker sleepwake.Waker
+	Secret     string
+	Logger     *servicelogger.Logger
+	Now        func() time.Time
+}
+
+type mattermostWakeWebhookPayload struct {
+	ChannelID    string `json:"channelId"`
+	PostID       string `json:"postId"`
+	Event        string `json:"event"`
+	OccurredAtMs int64  `json:"occurredAtMs"`
+}
+
+// VerifyMattermostWakeWebhook verifies the metadata-only sleep-wake webhook
+// headers emitted by octogee-mattermost:
+//   - X-Octogee-Wake-Timestamp: Unix milliseconds within ±5m of now
+//   - X-Octogee-Wake-Signature: sha256=<hex(HMAC-SHA256(secret, timestamp + "." + rawBody))>
+func VerifyMattermostWakeWebhook(rawBody []byte, timestamp, signature, secret string, now time.Time) bool {
+	secret = strings.TrimSpace(secret)
+	timestamp = strings.TrimSpace(timestamp)
+	signature = strings.TrimSpace(signature)
+	if secret == "" || timestamp == "" || signature == "" {
+		return false
+	}
+	if !commandDigitsRe.MatchString(timestamp) {
+		return false
+	}
+	tsMs, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil || tsMs <= 0 {
+		return false
+	}
+	delta := now.UTC().UnixMilli() - tsMs
+	if delta < 0 {
+		delta = -delta
+	}
+	if delta > mattermostWebhookReplaySkew.Milliseconds() {
+		return false
+	}
+	hexSig, ok := strings.CutPrefix(signature, "sha256=")
+	if !ok || len(hexSig) != sha256.Size*2 {
+		return false
+	}
+	providedMAC, err := hex.DecodeString(hexSig)
+	if err != nil || len(providedMAC) != sha256.Size {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(timestamp))
+	mac.Write([]byte("."))
+	mac.Write(rawBody)
+	expectedMAC := mac.Sum(nil)
+	return hmac.Equal(providedMAC, expectedMAC)
+}
+
+// NewSleepMattermostWebhookHandler serves POST /internal/sleep/mattermost-webhook.
+// Fails closed with 503 when OCTOGEE_SLEEP_WAKE_WEBHOOK_SECRET is unset.
+func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Handler {
+	secret := strings.TrimSpace(deps.Secret)
+	nowFn := deps.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			server.WriteError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		if secret == "" {
+			server.WriteError(w, http.StatusServiceUnavailable, "sleep_wake_webhook_disabled")
+			return
+		}
+
+		rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxMattermostWebhookBytes+1))
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		if len(rawBody) > maxMattermostWebhookBytes {
+			server.WriteError(w, http.StatusRequestEntityTooLarge, "payload_too_large")
+			return
+		}
+
+		if !VerifyMattermostWakeWebhook(
+			rawBody,
+			r.Header.Get(SleepWakeTimestampHeader),
+			r.Header.Get(SleepWakeSignatureHeader),
+			secret,
+			nowFn(),
+		) {
+			if deps.Logger != nil {
+				deps.Logger.Warn("[sleep-mm-webhook] rejected webhook with invalid signature or timestamp")
+			}
+			server.WriteError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+
+		var payload mattermostWakeWebhookPayload
+		if !decodeStrictJSON(rawBody, &payload) {
+			server.WriteError(w, http.StatusBadRequest, "invalid_payload")
+			return
+		}
+		if !mattermostWebhookIDRe.MatchString(payload.ChannelID) ||
+			!mattermostWebhookIDRe.MatchString(payload.PostID) ||
+			payload.OccurredAtMs <= 0 {
+			server.WriteError(w, http.StatusBadRequest, "invalid_payload")
+			return
+		}
+		if _, ok := mattermostWebhookAllowedEvents[payload.Event]; !ok {
+			server.WriteError(w, http.StatusBadRequest, "invalid_payload")
+			return
+		}
+
+		gwID := resolveMattermostGatewayForWake(r.Context(), deps.Store, nil, payload.ChannelID, "", "")
+		if gwID == "" {
+			server.WriteJSON(w, http.StatusAccepted, map[string]any{
+				"accepted": true,
+				"woke":     false,
+			})
+			return
+		}
+
+		woke := false
+		if deps.SleepWaker != nil {
+			state, serr := deps.Store.GetGatewaySleepState(r.Context(), gwID)
+			if serr != nil {
+				if deps.Logger != nil {
+					deps.Logger.Warn("[sleep-mm-webhook] sleep state lookup failed; firing best-effort async wake", servicelogger.Fields{
+						"gatewayId": gwID,
+						"error":     serr.Error(),
+					})
+				}
+				deps.SleepWaker.WakeAsync(gwID, sleepwake.ReasonMattermostPost)
+				woke = true
+			} else if state != nil && state.SleepState != platformstate.SleepStateAwake {
+				deps.SleepWaker.WakeAsync(gwID, sleepwake.ReasonMattermostPost)
+				woke = true
+			}
+		}
+
+		server.WriteJSON(w, http.StatusAccepted, map[string]any{
+			"accepted":  true,
+			"gatewayId": gwID,
+			"woke":      woke,
+		})
+	})
+}

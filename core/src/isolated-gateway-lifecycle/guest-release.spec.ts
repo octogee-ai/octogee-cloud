@@ -29,8 +29,17 @@ describe("retained guest release identity", () => {
     expect(guestReleaseImagesMatch(release("old"), release("new", "d".repeat(40)))).toBe(false);
     expect(guestReleaseImagesMatch(release("old"), { ...release("new"), gatewayEdgeImage: undefined })).toBe(false);
     expect(guestReleaseInstalled(release("new"), "123", { ...proof,
-      containers: [proof.containers[0], { ...proof.containers[1], digests: ["other@" + edge] }],
+      containers: [proof.containers[0], { ...proof.containers[1], imageReference: `other:old@${edge}` }],
     }, 900)).toBe(false);
+    expect(guestReleaseInstalled(release("new"), "123", { ...proof,
+      containers: [proof.containers[0], { ...proof.containers[1], digests: [edgeRepo + "@" + gateway] }],
+    }, 900)).toBe(false);
+  });
+
+  it("accepts identical image bytes that Docker first recorded under another repository", () => {
+    expect(guestReleaseInstalled(release("new"), "123", { ...proof,
+      containers: [proof.containers[0], { ...proof.containers[1], digests: ["previous/gateway-edge@" + edge] }],
+    }, 900)).toBe(true);
   });
 
   it("requires fresh exact installed images under the same VM identity", () => {
