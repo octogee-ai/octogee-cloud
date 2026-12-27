@@ -22,6 +22,10 @@ type WitnessedReport struct {
 // Keep the live replay budget and check withdrawals in the same snapshot.
 // Nothing in this path installs tables or advances an accounting revision.
 func (a UsageArchive) WitnessReport(ctx context.Context, q usage.Query, proofs []ClockProof) (WitnessedReport, error) {
+	return a.witnessReport(ctx, q, proofs, nil)
+}
+
+func (a UsageArchive) witnessReport(ctx context.Context, q usage.Query, proofs []ClockProof, audit *auditSnapshot) (WitnessedReport, error) {
 	var empty WitnessedReport
 	if !validLiveQuery(q) || len(proofs) == 0 || len(proofs) > MaxClockProofs || len(a.Authority) != ed25519.PublicKeySize {
 		return empty, pool.ErrInvalid
@@ -69,6 +73,11 @@ func (a UsageArchive) WitnessReport(ctx context.Context, q usage.Query, proofs [
 	}
 	if err = day.checkWithdrawals(ctx, tx, q); err != nil {
 		return empty, err
+	}
+	if audit != nil {
+		if err = audit.read(ctx, tx, q, data.events); err != nil {
+			return empty, err
+		}
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return empty, err

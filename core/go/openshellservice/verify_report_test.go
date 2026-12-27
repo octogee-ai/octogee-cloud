@@ -2,6 +2,7 @@ package openshellservice
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -11,6 +12,8 @@ import (
 	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
 
+const auditBoot = "d0a0a1b4-7f51-4d2e-9004-01b178e175ce"
+
 func TestWitnessReport(t *testing.T) {
 	ctx := t.Context()
 	s, q, events := journal(t)
@@ -19,7 +22,7 @@ func TestWitnessReport(t *testing.T) {
 	a := UsageArchive{DB: s.db, Authority: pub}
 	requireOK(t, a.Install(ctx))
 	proof := func(offset int64) []ClockProof {
-		sample := ClockSample{WorkerID: "node", BootID: "boot", MonotonicMS: 21000, UTCMS: events[0].UnixMS + 1000 + offset, UncertaintyMS: 10}
+		sample := ClockSample{WorkerID: "node", BootID: auditBoot, MonotonicMS: 21000, UTCMS: events[0].UnixMS + 1000 + offset, UncertaintyMS: 10}
 		raw, err := json.Marshal(sample)
 		requireOK(t, err)
 		return []ClockProof{{sample, ed25519.Sign(priv, append([]byte("openshell-test-clock-v1\n"), raw...))}}
@@ -36,6 +39,7 @@ func TestWitnessReport(t *testing.T) {
 		} else {
 			e.SessionID = ""
 		}
+		e.BootID = auditBoot
 		e.UnixMS += elapsed
 		e.MonotonicMS += elapsed
 		rows = append(rows, e)
@@ -61,6 +65,9 @@ func TestWitnessReport(t *testing.T) {
 	if r.Report.BuilderMS != 1801 || r.Report.SessionMS != 2551 || r.Report.RunningMS != 2651 || len(r.Report.Sessions) != 2 || r.WitnessDigest == "" {
 		t.Fatal("incorrect witnessed durations", r)
 	}
+	t.Run("controller preview", func(t *testing.T) {
+		previewAudits(t, s, a, q, proofs, rows)
+	})
 	for _, bad := range [][]ClockProof{proof(991), nil, append(proofs, proofs...)} {
 		if _, err := a.WitnessReport(ctx, q, bad); err == nil {
 			t.Fatal("invalid clock evidence accepted")
@@ -82,4 +89,96 @@ func TestWitnessReport(t *testing.T) {
 	if _, err := a.WitnessReport(ctx, q, proofs); !errors.Is(err, pool.ErrConflict) {
 		t.Fatal("withdrawal ignored", err)
 	}
+}
+
+// Two independent observations inside the actual metered sessions.
+// Check both directions of the match, including facts outside the report.
+func previewAudits(t *testing.T, s *Service, a UsageArchive, q usage.Query, proofs []ClockProof, rows []usage.Event) {
+	ctx := t.Context()
+	s.mustExec(t, ctx, `CREATE TABLE openshell_test.runtime_claims(id bytea PRIMARY KEY,binding bytea,completed boolean,result jsonb);
+ INSERT INTO openshell_test.runtime_claims SELECT sha256(i::text::bytea),NULL,true,'{"tenantId":"other","builderId":"builder"}' FROM generate_series(1,5000) i`)
+	q.FromMS -= 200
+	p := AuditPolicy{Environment: "test", TenantID: q.TenantID, BuilderID: q.BuilderID, FromMS: q.FromMS, ToMS: q.ToMS, Revision: 1, PayerRef: "future-team", KeepDays: 90}
+	add := func(session string, from, to int64) {
+		workload := session
+		if session == "c" {
+			workload = "a"
+		}
+		r := usage.AuditReceipt{Kind: usage.PlacementAudit, WorkerID: "node", BootID: auditBoot, FromMS: q.FromMS + from, ToMS: q.FromMS + to, TrustedAssignment: usage.TrustedAssignment{TenantID: q.TenantID, BuilderID: q.BuilderID, PlacementID: "lease", WorkspaceID: "uid", Epoch: 3, WorkloadID: workload, SessionID: session}}
+		id := sha256.Sum256([]byte(session))
+		binding, err := r.Runtime().Binding()
+		requireOK(t, err)
+		s.mustExec(t, ctx, `INSERT INTO openshell_test.runtime_claims VALUES($1,$2,true,$3)
+ ON CONFLICT(id) DO UPDATE SET result=excluded.result`, id[:], binding[:], r)
+	}
+	reject := func(reason string) {
+		t.Helper()
+		if r, err := a.PreviewAudit(ctx, q, proofs, p); err == nil || r.PayerRef != "" {
+			t.Fatal(reason, r, err)
+		}
+	}
+	add("a", 200, 1200)
+	reject("missing result")
+	add("b", 511, 1800)
+	r, err := a.PreviewAudit(ctx, q, proofs, p)
+	requireOK(t, err)
+	if !r.Provisional || r.Billable || r.PayerRef != p.PayerRef || r.AuditMS != 2289 || r.BuilderSeconds != "1.901" || r.Report.SessionMS != 2651 || r.Report.RunningMS != 2851 || r.RetainUntilMS < q.ToMS+90*dayMS || len(r.EvidenceDigest) != 64 {
+		t.Fatal("wrong audit projection", r)
+	}
+	repeat, err := a.PreviewAudit(ctx, q, proofs, p)
+	requireOK(t, err)
+	if repeat.EvidenceDigest != r.EvidenceDigest {
+		t.Fatal("identical evidence changed")
+	}
+	p.TenantID = "wrong"
+	reject("another tenant's payer")
+	p.TenantID = q.TenantID
+	p.FromMS++
+	reject("mapping starts partway through query")
+	p.FromMS--
+	q.FromMS += 200
+	reject("incomplete session window")
+	q.FromMS -= 200
+	add("a", 200, 1500)
+	reject("callback outlasted dispatch")
+	add("a", 200, 1100)
+	changed, err := a.PreviewAudit(ctx, q, proofs, p)
+	requireOK(t, err)
+	if changed.EvidenceDigest == r.EvidenceDigest {
+		t.Fatal("controller correction invisible")
+	}
+	s.mustExec(t, ctx, `UPDATE openshell_test.runtime_claims SET binding='stale' WHERE result->>'sessionId'='a'`)
+	reject("substituted claim")
+	s.mustExec(t, ctx, `DELETE FROM openshell_test.runtime_claims WHERE result->>'sessionId'='a'`)
+	add("a", 200, 1200)
+	add("omitted", 200, 1200)
+	reject("omitted work")
+	s.mustExec(t, ctx, `DELETE FROM openshell_test.runtime_claims WHERE result->>'sessionId'='omitted'`)
+	s.mustExec(t, ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{workerId}','"other"')`)
+	reject("rebound placement")
+	s.mustExec(t, ctx, `UPDATE openshell_test.placements SET body=jsonb_set(body,'{workerId}','"node"')`)
+
+	// Repeat workload a with a new session and two new attempt IDs.
+	var again []usage.Event
+	for _, i := range []int{0, 1, 4, 5} {
+		e := rows[i]
+		e.UnixMS += 3000
+		e.MonotonicMS += 3000
+		e.Sequence = int64(len(rows) + len(again) + 1)
+		e.AttemptID = "run-c"
+		if e.SessionID != "" {
+			e.SessionID = "c"
+			e.AttemptID = "dispatch-c"
+		}
+		again = append(again, e)
+	}
+	requireOK(t, s.Collect(ctx, "node", again))
+	add("c", 3300, 3300)
+	resumed, err := a.PreviewAudit(ctx, q, proofs, p)
+	requireOK(t, err)
+	if resumed.AuditMS != 2289 || resumed.BuilderSeconds != "3.051" {
+		t.Fatal("repeated workload or sub-ms callback", resumed)
+	}
+	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_retention(tenant,builder,floor_ms,keep_days,generation) VALUES ('owner','builder',0,30,1)`)
+	reject("retention too short")
 }

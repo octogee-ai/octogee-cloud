@@ -25,6 +25,7 @@ import (
 )
 
 type request struct {
+	policy service.AuditPolicy
 	usage.Query
 	Report     jsontext.Value       `json:"report"`
 	Generation *int64               `json:"expectedGeneration"`
@@ -72,8 +73,9 @@ func decode(input io.Reader) (request, error) {
 		r = read.request
 	}
 	manual := r.Op == "refresh" || r.Op == "reindex"
-	if (r.Op == "verify") != (r.Report != nil) ||
-		!manual && r.Expected != nil || !manual && r.Op != "reconcile" && r.Op != "verify" && r.Proofs != nil ||
+	comparison := r.Op == "verify" || r.Op == "preview"
+	if comparison != (r.Report != nil) ||
+		!manual && r.Expected != nil || !manual && r.Op != "reconcile" && !comparison && r.Proofs != nil ||
 		r.Op != "reconcile" && r.Op != "monitor" && r.Lookback != 0 ||
 		r.Op != "prune" && (r.KeepDays != 0 || r.Generation != nil) {
 		return r, pool.ErrInvalid
@@ -91,7 +93,7 @@ func decode(input io.Reader) (request, error) {
 		if r.FromMS != 0 || r.ToMS != 0 || r.Lookback < 1 || r.Lookback > 3 || r.TenantID == "" || r.BuilderID == "" {
 			return r, pool.ErrInvalid
 		}
-	case "verify":
+	case "verify", "preview":
 		if len(r.Proofs) == 0 || r.Report.Kind() != '{' {
 			return r, pool.ErrInvalid
 		}
@@ -166,6 +168,16 @@ func run(ctx context.Context, r request) (any, error) {
 			return nil, pool.ErrInvalid
 		}
 		a.Authority = key
+		if r.Op == "preview" {
+			preview, err := a.PreviewAudit(ctx, r.Query, r.Proofs, r.policy)
+			if err != nil {
+				return nil, err
+			}
+			if _, err = compareReport(r.Report, preview.WitnessedReport); err != nil {
+				return nil, err
+			}
+			return preview, nil
+		}
 		if r.Op == "verify" {
 			witnessed, err := a.WitnessReport(ctx, r.Query, r.Proofs)
 			if err != nil {
@@ -196,6 +208,13 @@ func invocation(input io.Reader, args []string) (request, error) {
 		}
 	} else if len(args) != 0 {
 		return request{}, pool.ErrInvalid
+	}
+	if r.Op == "preview" {
+		// The reporter supplies no mapping or retention instructions.
+		raw := os.Getenv("OCTOGEE_TEST_AUDIT_POLICY")
+		if len(raw) > 4096 || jsonv2.Unmarshal([]byte(raw), &r.policy, jsonv2.RejectUnknownMembers(true)) != nil {
+			return request{}, pool.ErrInvalid
+		}
 	}
 	return r, nil
 }
