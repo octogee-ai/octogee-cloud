@@ -237,6 +237,9 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 	if err != nil {
 		return err
 	}
+	if handled, err := d.reconcileIdleVM(ctx, root, rt, vm); handled || err != nil {
+		return err
+	}
 	if candidate := nestedMap(rt.VMHome, "durableRebuildCandidate"); candidate["phase"] == "preparing" {
 		if root.DesiredStatus == "paused" {
 			if vm.Status == "RUNNING" {
@@ -305,7 +308,7 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 			return err
 		}
 	}
-	if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && (rt.VM["status"] == "SUSPENDED" || rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle") {
+	if rt.VMHome["idleSleep"] == nil && root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && (rt.VM["status"] == "SUSPENDED" || rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle") {
 		owner, err := d.store.Users.Get(ctx, value(root.OwnerUID))
 		if err != nil {
 			return err
@@ -316,7 +319,7 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		}
 	}
 	action := "observe"
-	idle := rt.VM["stopReason"] == "idle" && number(rt.VMInstance["replicas"]) == 0 && (vm.Status == "SUSPENDED" || vm.Status == "TERMINATED")
+	idle := rt.VM["stopReason"] == "idle" && number(rt.VMInstance["replicas"]) == 0 && (vm.Status == "SUSPENDED" || vm.Status == "TERMINATED" || vm.Status == "RUNNING" && rt.VMHome["idleSleep"] != nil)
 	stoppedVM := vm
 	restart := activeVMStopped(root, rt, stoppedVM)
 	if root.DesiredStatus == "running" && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && (idle || restart) {
@@ -373,7 +376,7 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 				if err != nil {
 					return err
 				}
-				if assigned == nil || assigned.State != "serving" || assigned.Slug != value(root.BuilderSlug) {
+				if assigned == nil || assigned.State != "serving" || assigned.Slug != value(root.BuilderSlug) || live.VMHome["idleSleep"] != nil && !sameIdleVM(root, live, assigned) {
 					return errors.New("VM assignment changed")
 				}
 				return d.checkPinnedVM(ctx, tx, root, bridge)

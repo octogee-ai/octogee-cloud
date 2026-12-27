@@ -293,6 +293,95 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 			check(err)
 			return live
 		}
+		virtualNow := int64(2_000_000)
+		d.now = func() time.Time { return time.UnixMilli(virtualNow) }
+		d.env["SLEEP_VM_GATEWAYS"] = id
+		defer delete(d.env, "SLEEP_VM_GATEWAYS")
+		root, err := db.Gateways.GetRoot(ctx, id)
+		check(err)
+		before, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		if err := d.observeVM(ctx, *root, before); err == nil {
+			t.Fatal("idle serving VM did not require supervisor preparation")
+		}
+		hook := &idleVMHook{t: t, id: id, vm: guest}
+		d.vmSleep = hook
+		defer func() { d.vmSleep = nil }()
+		observe() // Enroll the current VM for idle activity tracking.
+		virtualNow += 1_000_000
+		hook.busy = true
+		if busy := observe(); busy.ParkUnsettled() || len(guest.events) != 0 {
+			t.Fatal("interrupted busy Coach")
+		}
+		hook.busy = false
+		virtualNow += 1_000_000
+		begin := virtualNow
+		checkpoint := observe()
+		pauseAt := number(checkpoint.VMHome["parkRequestedAt"])
+		if pauseAt == 0 || !checkpoint.ParkUnsettled() || hook.prepared != begin {
+			t.Fatal("no durable pre-checkpoint sleep intent", checkpoint.VMHome)
+		}
+		checkpoint.VMHome["checkpointAcknowledgedAt"] = pauseAt
+		checkpoint.VMHome["lastCheckpoint"] = map[string]any{"completedAt": pauseAt, "instanceId": guest.state.ID}
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": checkpoint.VMHome}, nil))
+		virtualNow += 100
+		parked := observe()
+		if parked.VM["status"] != "SUSPENDED" || !parked.ParkUnsettled() {
+			t.Fatalf("idle suspend: %v %v", parked.VM, parked.VMHome)
+		}
+		if observe().VM["status"] != "SUSPENDED" {
+			t.Fatal("spontaneously resumed an idle VM")
+		}
+		virtualNow += 500
+		check(db.FleetRegistry.RequestIdleVMWake(ctx, id, virtualNow))
+		observe()
+		if guest.state.Status != "RUNNING" {
+			t.Fatal("Mattermost post failed to wake the serving VM")
+		}
+		hook.fail = true
+		pending, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		if err := d.observeVM(ctx, *root, pending); err == nil || !pending.ParkUnsettled() {
+			t.Fatal("published before replay succeeded")
+		}
+		hook.fail = false
+		virtualNow += 200
+		owner, err := db.Users.Get(ctx, uid)
+		check(err)
+		replaced := maps.Clone(owner.ActivationLease)
+		replaced["generation"] = 4
+		check(db.Users.SetActivationLease(ctx, uid, replaced, platformstate.ActivationLeaseFence{}))
+		if err := d.observeVM(ctx, *root, pending); err == nil || hook.replays != 1 {
+			t.Fatal("replayed after ownership generation changed")
+		}
+		check(db.Users.SetActivationLease(ctx, uid, owner.ActivationLease, platformstate.ActivationLeaseFence{}))
+		check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"epoch": 2}, nil))
+		if err := d.observeVM(ctx, *root, pending); err == nil || hook.replays != 1 {
+			t.Fatal("replayed another assignment's messages")
+		}
+		check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"epoch": 1}, nil))
+		ready := observe()
+		if ready.ParkUnsettled() || hook.replays != 2 || strings.Join(guest.events, ",") != "suspend,resume" {
+			t.Fatalf("recovery failed: %v %v", ready.VMHome, guest.events)
+		}
+		observe()
+		if err := d.observeVM(ctx, *root, pending); err == nil || hook.replays != 2 {
+			t.Fatal("stale observation repeated completed replay")
+		}
+		guest.events = nil
+		virtualNow += 1_000_000
+		if observe().VMHome["checkpointRequestedAt"] == nil {
+			t.Fatal("missing repeat sleep checkpoint")
+		}
+		check(db.FleetRegistry.RequestIdleVMWake(ctx, id, virtualNow))
+		if cancelled := observe(); cancelled.VMHome["checkpointRequestedAt"] != nil || !cancelled.ParkUnsettled() {
+			t.Fatal("wake during checkpoint did not release VM writers")
+		}
+		if recovered := observe(); recovered.ParkUnsettled() || hook.replays != 3 || len(guest.events) != 0 {
+			t.Fatal("wake during checkpoint should replay without suspending")
+		}
+		virtualNow += 500
+		// An explicit operator pause must never auto-wake on a post.
 		check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
 		observe()
 		held := observe()
@@ -324,8 +413,14 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 		if paused.VM["status"] != "SUSPENDED" || number(paused.VMInstance["replicas"]) != 0 || paused.VMHome["parkRequestedAt"] != nil {
 			t.Fatal("VM parking incomplete")
 		}
+		check(db.FleetRegistry.RequestIdleVMWake(ctx, id, virtualNow))
+		if observe().VM["status"] != "SUSPENDED" {
+			t.Fatal("operator pause cancelled by chat")
+		}
 		check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
 		awake := observe()
+		delete(d.env, "SLEEP_VM_GATEWAYS")
+		d.now = func() time.Time { return time.UnixMilli(200) }
 		if awake.VM["status"] != "RUNNING" || number(awake.VMInstance["replicas"]) != 1 || strings.Join(guest.events, ",") != "suspend,resume" {
 			t.Fatal("VM not resumed", guest.events)
 		}

@@ -168,6 +168,7 @@ func enrichGatewaySummary(entry map[string]any, root platformstate.GatewayRoot, 
 	if a := root.Allocation; a != nil && a.Kind == "disposable-builder" && root.OwnerUID != nil && a.ClaimedByUID == *root.OwnerUID && a.Generation >= -(1<<53-1) && a.Generation <= 1<<53-1 {
 		entry["disposableRuntime"] = map[string]any{"ownerUid": a.ClaimedByUID, "generation": a.Generation, "leaseId": a.LeaseID}
 	}
+	ss = gatewaySleepView(root, &rt, ss)
 	status, tag, _, mounted := gatewayTelemetry(root, rt, now, ss)
 	if list, ok := rt.Heartbeat["mountedCustomers"].([]string); ok {
 		for _, slug := range list {

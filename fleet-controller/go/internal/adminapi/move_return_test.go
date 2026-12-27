@@ -105,6 +105,18 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 				t.Fatal("dry-run", err)
 			}
 			assertUnchanged()
+			if scenario == "idle" {
+				f.check(f.db.FleetRegistry.Create(ctx, placementRow{"gatewayId": from, "runtime": "gce-vm", "lifecycle": "serving", "createdAt": 1, "release": 1, "helm": placementRow{}, "lastError": placementRow{}, "heartbeat": f.ready(slug), "vmHome": placementRow{"idleActivityAt": 1800, "idleSleep": placementRow{"epoch": 5000}}}))
+				_, err = m.Enqueue(ctx, f.db, f.now, false)
+				assertReleaseHold(t, err)
+				assertUnchanged()
+				guest, e := f.db.FleetRegistry.Get(ctx, from)
+				f.check(e)
+				if guest.VMHome["idleSleep"].(placementRow)["wakeRequestedAt"] != float64(f.now) || guest.VMHome["idleActivityAt"] != float64(1800) {
+					t.Fatal("no durable wake before return")
+				}
+				f.check(f.db.FleetRegistry.Patch(ctx, from, placementRow{"vmHome": placementRow{"idleActivityAt": f.now}}, nil))
+			}
 			out, err := m.Enqueue(ctx, f.db, f.now, false)
 			if !success {
 				if err == nil {

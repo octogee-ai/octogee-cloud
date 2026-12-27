@@ -570,6 +570,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Log:            logFn,
 	})
 	deployments.sleepDriver = drv
+	deployments.vmSleep = sleepSupervisor
 	deployments.wakeGateway = func(wCtx context.Context, gatewayID, reason string) error {
 		_, _, wErr := sleepOrchestrator.Wake(wCtx, gatewayID, adminapi.WakeRequest{Reason: reason})
 		return wErr

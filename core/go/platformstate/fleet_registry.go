@@ -197,7 +197,22 @@ func (r *FleetRegistryRecord) WakeGateActive() bool {
 // The VM may already be suspended, so its recorded boot proves nothing yet.
 // A return move holds the same fields after its owner is served elsewhere.
 func (r *FleetRegistryRecord) ParkUnsettled() bool {
-	return r.VMHome["parkRequestedAt"] != nil && r.VMHome["returnOperationId"] == nil
+	return r.VMHome["idleSleep"] != nil || r.VMHome["parkRequestedAt"] != nil && r.VMHome["returnOperationId"] == nil
+}
+
+// RequestIdleVMWake records activity only for enrolled VM guests. A post
+// racing a checkpoint must survive the handoff between prepare and suspend.
+// An operator pause has no idleSleep receipt, so it never causes a start.
+func (r *FleetRegistryRepo) RequestIdleVMWake(ctx context.Context, gatewayID string, nowMs int64) error {
+	_, err := r.session.Exec(ctx, "fleetRegistry.requestIdleVMWake", RecordKey{Aggregate: "fleet-registry", Key: gatewayID},
+		`UPDATE $schema.fleet_registry
+        SET vm_home = jsonb_set(
+          CASE WHEN jsonb_typeof(vm_home->'idleSleep')='object'
+            THEN jsonb_set(vm_home,'{idleSleep,wakeRequestedAt}',to_jsonb($2::bigint))
+            ELSE vm_home END,
+          '{idleActivityAt}',to_jsonb(GREATEST((vm_home->>'idleActivityAt')::bigint, $2::bigint)))
+        WHERE gateway_id=$1::text AND runtime='gce-vm' AND vm_home ? 'idleActivityAt'`, gatewayID, nowMs)
+	return err
 }
 
 func (r *FleetRegistryRecord) WakeOwnerMatches() bool {

@@ -276,3 +276,37 @@ func TestCleanupSleepSnapshotUsesGatewayNamespace(t *testing.T) {
 		t.Fatalf("deletedTargets = %+v, want namespace octogee-gateways", drv.deletedTargets)
 	}
 }
+
+type idleVMHook struct {
+	t                *testing.T
+	id               string
+	vm               *warmVM
+	busy, fail       bool
+	prepared, wokeAt int64
+	replays          int
+}
+
+func (h *idleVMHook) PrepareSleep(_ context.Context, t sleepdriver.GatewaySleepTarget, r sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
+	if r.Force || h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || t.PreviousOrigin != "http://"+h.vm.state.InternalIP {
+		h.t.Fatal("prepare misdirected", t, r)
+	}
+	if h.busy {
+		return sleepdriver.PrepareSleepResponse{}, &sleepdriver.PrepareSleepBusyError{Reason: "busy"}
+	}
+	h.prepared, h.wokeAt = r.Epoch, 0
+	return sleepdriver.PrepareSleepResponse{Ready: true, Epoch: r.Epoch, MattermostSuspended: true, DatabaseSuspended: true, LastSeenPostByChannel: map[string]string{"coach": "seen"}}, nil
+}
+func (h *idleVMHook) PostWake(_ context.Context, origin string, t sleepdriver.GatewaySleepTarget, r sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+	h.replays++
+	if h.wokeAt != 0 && h.wokeAt != r.WokeAtMs {
+		h.t.Fatal("retry changed replay window")
+	}
+	h.wokeAt = r.WokeAtMs
+	if h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || origin != "http://"+h.vm.state.InternalIP || r.Epoch != h.prepared || r.SleptAtMs != h.prepared || r.LastSeenPostByChannel["coach"] != "seen" {
+		h.t.Fatal("bad replay boundary", origin, t, r)
+	}
+	if h.fail {
+		return sleepdriver.PostWakeResponse{}, errors.New("lost replay response")
+	}
+	return sleepdriver.PostWakeResponse{Ready: true, Epoch: r.Epoch, DatabaseResumed: true, MattermostResumed: true, CronReconciled: true}, nil
+}

@@ -314,6 +314,30 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 			if from == nil || to == nil || !SameGuestImages(from.Payload, to.Payload) {
 				return refuse("migration endpoints not settled")
 			}
+			// Resume the serving guest before transferring its lease. A
+			// returning lease cannot authorize a normal same-owner VM wake.
+			rt, err := tx.FleetRegistry.Get(ctx, m.From)
+			if err != nil {
+				return "", err
+			}
+			if rt != nil && rt.VMHome["idleSleep"] != nil {
+				if err := m.bindReturn(ctx, tx, u, source, rows[0], now, true); err != nil {
+					return "", err
+				}
+				if !dry {
+					// This is not user activity. A new activity timestamp would
+					// reset the idle deadline and postpone a cold return.
+					intent, ok := rt.VMHome["idleSleep"].(map[string]any)
+					if !ok {
+						return refuse("migration endpoints not settled")
+					}
+					intent["wakeRequestedAt"], intent["returnRequestedAt"] = now, now
+					if err := tx.FleetRegistry.Patch(ctx, m.From, map[string]any{"vmHome": rt.VMHome}, &platformstate.FleetRegistryFence{Revision: rt.Revision}); err != nil {
+						return "", err
+					}
+				}
+				return "awaiting-vm-wake", nil
+			}
 			if err := m.bindReturn(ctx, tx, u, source, rows[0], now, dry); err != nil {
 				return "", err
 			}
@@ -389,6 +413,11 @@ func (m PlacementMove) Enqueue(ctx context.Context, db *platformstate.Store, now
 		outcome, err = m.apply(ctx, tx, now, dry)
 		return err
 	})
+	// Commit the wake, then signal the retryable placement hold without
+	// creating a migration or consuming the serving assignment.
+	if err == nil && outcome == "awaiting-vm-wake" && !dry {
+		return nil, (placementRequest{first: true}).refuse("assignment-changed", "migration endpoints not settled")
+	}
 	return map[string]any{"operationId": m.ID, "outcome": outcome}, err
 }
 func handlePlacementMove(deps *ServerDeps) http.HandlerFunc {

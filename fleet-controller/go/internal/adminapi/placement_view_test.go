@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,23 @@ func TestGatewayTelemetry(t *testing.T) {
 	}
 }
 
+func TestIdleSleepEnrollment(t *testing.T) {
+	root := platformstate.GatewayRoot{GatewayID: "builder", GatewayClass: "isolated", DesiredStatus: "running"}
+	rt := &platformstate.FleetRegistryRecord{Runtime: new("gce-vm"), VMHome: placementRow{"idleActivityAt": int64(9000)}}
+	ss := gatewaySleepView(root, rt, nil)
+	if ss == nil || ss.SleepState != "awake" || ss.LastActivityAt != 9000 || ss.SleepDriver != "gce-suspend" {
+		t.Fatal("missing active driver before the first sleep", ss)
+	}
+	rt.VMHome["idleSleep"] = placementRow{"epoch": int64(10000), "wakeRequestedAt": int64(99000)}
+	if ss = gatewaySleepView(root, rt, nil); ss == nil || ss.SleepState != "waking" || ss.LastStateChangeAt != 99000 {
+		t.Fatal("old sleep time used for waking transition", ss)
+	}
+	root.DesiredStatus = "paused"
+	if gatewaySleepView(root, rt, nil) != nil {
+		t.Fatal("operator pause projected as an idle sleep")
+	}
+}
+
 func TestResumedBuilderReadiness(t *testing.T) {
 	const now = int64(1797899508000)
 	root := platformstate.GatewayRoot{GatewayID: "builder", GatewayClass: "isolated", DesiredStatus: "running"}
@@ -38,6 +56,7 @@ func TestResumedBuilderReadiness(t *testing.T) {
 		name, power, want           string
 		start, heartbeat, coachBoot any
 	}{
+		{"idle suspended", "SUSPENDED", "sleeping", now - 300000, now - 77000, nil},
 		{"still suspended", "SUSPENDED", "booting", now - 300000, now - 77000, nil},
 		{"power not yet observed", "", "booting", now - 14000, now - 1000, nil},
 		{"guest provisioning", "PROVISIONING", "booting", now - 14000, now - 1000, nil},
@@ -57,14 +76,22 @@ func TestResumedBuilderReadiness(t *testing.T) {
 			rt := platformstate.FleetRegistryRecord{GatewayID: root.GatewayID, Runtime: new("gce-vm"),
 				VM: placementRow{"startedAt": tc.start}, VMInstance: placementRow{"replicas": 1},
 				Heartbeat: placementRow{"status": "ready", "startedAt": now - 600000, "lastHeartbeatAt": tc.heartbeat, "mountedCustomers": []any{"alex"}}}
+			if tc.power != "" {
+				rt.VM["status"] = tc.power
+			}
+			if tc.want == "sleeping" {
+				rt.VMHome = placementRow{"idleSleep": placementRow{"epoch": now - 77000}}
+				fleet := fleetSnapshot{roots: []platformstate.GatewayRoot{root}, runtimes: map[string]*platformstate.FleetRegistryRecord{root.GatewayID: &rt}}
+				wire, err := json.Marshal(fleet.gatewayViews())
+				if err != nil || !strings.Contains(string(wire), `"state":"sleeping"`) || !strings.Contains(string(wire), `"driver":"gce-suspend"`) {
+					t.Fatalf("fleet policy cannot distinguish sleeping from unavailable: %s %v", wire, err)
+				}
+			}
 			if tc.coachBoot != nil {
 				rt.WakeAssignment = "fixture"
 				rt.Heartbeat["coachAssignment"] = "fixture"
 				rt.Heartbeat["coachObservedAt"] = tc.heartbeat
 				rt.Heartbeat["coachReadyForBoot"] = tc.coachBoot
-			}
-			if tc.power != "" {
-				rt.VM["status"] = tc.power
 			}
 			summary := placementRow{}
 			enrichGatewaySummary(summary, root, rt, nil, nil, now)

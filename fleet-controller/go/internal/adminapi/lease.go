@@ -248,6 +248,13 @@ func (q leaseCommand) transition(ctx context.Context, deps *ServerDeps, dry bool
 		case "activating":
 			next["activatingAt"], next["activationOperationId"] = now, cmd.operation
 		case "returning":
+			rt, e := tx.FleetRegistry.Get(ctx, cmd.target)
+			if e != nil {
+				return e
+			}
+			if rt != nil && rt.VMHome["idleSleep"] != nil {
+				return leaseConflict("isolated gateway must wake before changing the return lease")
+			}
 			if err := cmd.prepareReturn(ctx, tx, lease, now); err != nil {
 				return err
 			}

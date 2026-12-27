@@ -192,7 +192,8 @@ func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platform
 	if home["returnOperationId"] != nil || home["checkpointRequestedAt"] != home["parkRequestedAt"] || rt.VMStopOnPark != nil || vmhealth.ParkCheckpointBlocked(rt) || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) {
 		return invalid
 	}
-	cancel := root.DesiredStatus == "running"
+	intent := nestedMap(home, "idleSleep")
+	cancel := root.DesiredStatus == "running" && (intent == nil || intent["wakeRequestedAt"] != nil && vm.Status == "RUNNING")
 	request := requested <= 0 && !cancel
 	var proof compute.GuestDisks
 	check := func(commit bool) error {
@@ -221,6 +222,9 @@ func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platform
 				return invalid
 			}
 			if !leaseCurrent(root, user) || assigned == nil || assigned.Slug != value(root.BuilderSlug) || assigned.State != "serving" || len(ops) != 0 {
+				return invalid
+			}
+			if intent != nil && (!sameIdleVM(root, live, assigned) || number(nestedMap(live.VMHome, "idleSleep")["epoch"]) != number(intent["epoch"])) {
 				return invalid
 			}
 			if !cancel && !request && (user.Home.HomeDisk["id"] != proof.Home["id"] || user.Home.HomeDisk["source"] != proof.Home["source"]) {
