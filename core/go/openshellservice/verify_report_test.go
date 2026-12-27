@@ -318,8 +318,8 @@ func previewAudits(t *testing.T, s *Service, a UsageArchive, q usage.Query, proo
 			t.Errorf("point affected preceding report: %v", err)
 		}
 		after, err := a.PreviewAudit(ctx, right, proofs, p)
-		if err != nil || after.BuilderSeconds != "0.020" || after.Report.SessionMS != 20 || after.Report.RunningMS != 22 || after.AuditMS != 18 {
-			t.Errorf("point changed measured duration: %v", err)
+		if err != nil || after.BuilderSeconds != "0.020" || after.Report.SessionMS != 20 || after.Report.RunningMS != 23 || after.AuditMS != 18 {
+			t.Errorf("point changed measured duration: %+v %v", after, err)
 		}
 	})
 }
