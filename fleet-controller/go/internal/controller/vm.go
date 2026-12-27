@@ -541,7 +541,7 @@ func leaseCurrent(root platformstate.GatewayRoot, u *platformstate.PlatformUserR
 		return false
 	}
 	if strings.HasPrefix(a.LeaseID, "operator-") && u.OpenClaw.ManagedBy == "operator" {
-		return len(l) == 0 || l["status"] == "parked" && l["pendingDemand"] == nil
+		return migration.ActivationLeaseSettled(l)
 	}
 	return l["status"] == "active" && l["leaseId"] == a.LeaseID && number(l["generation"]) == int64(a.Generation) && l["targetGatewayId"] == root.GatewayID
 }
@@ -589,6 +589,36 @@ func activeVMStopped(root platformstate.GatewayRoot, rt *platformstate.FleetRegi
 	return root.DesiredStatus == "running" && root.Allocation != nil && root.RetirementClaim == nil && root.RuntimeRestartFence == nil && value(root.OwnerUID) != "" && value(root.BuilderSlug) != "" &&
 		rt != nil && rt.GatewayID == root.GatewayID && rt.VMInstance["ownerUid"] == *root.OwnerUID && rt.VMInstance["builderSlug"] == *root.BuilderSlug && number(rt.VMInstance["replicas"]) == 1 &&
 		(rt.VM["stopReason"] == nil || rt.VM["stopReason"] == "preempted" || rt.VM["stopReason"] == startRefused) && vm.Status == "TERMINATED" && vm.ID == rt.VM["instanceId"] && vm.Zone == rt.VM["zone"] && vm.Name == rt.VM["instanceName"]
+}
+
+func firstSpotOwnerRefusal(root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord) string {
+	switch {
+	case checkVMStorage(root, u) != nil:
+		return "home storage does not match"
+	case u.Gateway == nil:
+		return "no current gateway"
+	case u.OpenClaw.ManagedBy != "operator":
+		return "not managed by an operator"
+	case !migration.ActivationLeaseSettled(u.ActivationLease):
+		return "computer request is not settled"
+	case u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active":
+		return "account is not active"
+	case u.Home.Computer != nil:
+		return "another computer is on file"
+	case len(u.Home.HomeErasure) > 0:
+		return "home erasure is recorded"
+	case u.Fences.Migration != nil:
+		return "a migration holds the account"
+	case u.Fences.RestoreFence != nil:
+		return "a restore holds the account"
+	case u.Fences.RuntimeResetPending():
+		return "a runtime reset is pending"
+	case u.Fences.ComputerRecovery != nil:
+		return "computer recovery is pending"
+	case u.Fences.PendingNativeSchedulerRetirement != nil:
+		return "scheduler retirement is pending"
+	}
+	return ""
 }
 
 // restartFirstSpot is intentionally separate from assigned-owner recovery.
@@ -650,11 +680,11 @@ func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platfo
 			if e != nil {
 				return e
 			}
-			if !empty || checkVMStorage(root, user) != nil || user.Gateway == nil || user.OpenClaw.ManagedBy != "operator" || len(user.ActivationLease) > 0 ||
-				user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" || user.Home.Computer != nil || len(user.Home.HomeErasure) > 0 ||
-				user.Fences.Migration != nil || user.Fences.RestoreFence != nil ||
-				user.Fences.RuntimeResetPending() || user.Fences.ComputerRecovery != nil || user.Fences.PendingNativeSchedulerRetirement != nil {
-				return errors.New("first Spot owner no longer eligible")
+			if !empty {
+				return errors.New("first Spot computer already has an assignment")
+			}
+			if reason := firstSpotOwnerRefusal(root, user); reason != "" {
+				return errors.New("first Spot owner no longer eligible: " + reason)
 			}
 			sourceID := user.Gateway.GatewayID
 			source, e := tx.Gateways.GetRoot(ctx, sourceID)

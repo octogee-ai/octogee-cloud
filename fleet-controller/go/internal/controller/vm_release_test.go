@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -479,9 +480,8 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 		leaseID = "operator-" + slug
 		if spot {
 			model = "SPOT"
-		} else {
-			check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "previous", "generation": 1, "status": "parked"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 		}
+		check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "previous", "generation": 1, "status": "parked"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 		check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil))
 	} else {
 		check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true}))
@@ -671,6 +671,31 @@ func testInterruptedFirstBoot(t *testing.T, d *deploymentReconciler, root platfo
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": 100}}, nil))
 	reject("previous heartbeat")
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": initialRegistry(id, 1)["heartbeat"]}, nil))
+	request := func(fields map[string]any) {
+		t.Helper()
+		lease := map[string]any{"leaseId": "previous", "generation": 1, "status": "parked"}
+		maps.Copy(lease, fields)
+		check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{}))
+	}
+	refused := func(reason string) {
+		t.Helper()
+		if e := observe(); e == nil || !strings.Contains(e.Error(), reason) || strings.Contains(e.Error(), uid) || m.writes != 1 {
+			t.Fatalf("refusal must name %q without the owner: %v", reason, e)
+		}
+	}
+	for _, fields := range []map[string]any{
+		{"status": "requested"},
+		{"status": "provisioning", "targetGatewayId": id},
+		{"status": "active", "targetGatewayId": "gw-other"},
+		{"pendingDemand": map[string]any{"cause": "manual", "observedAt": 100, "eventKey": "wake"}},
+	} {
+		request(fields)
+		refused("computer request is not settled")
+	}
+	request(nil)
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"computer": map[string]any{"gatewayId": "gw-other", "instanceId": "77"}}}, nil))
+	refused("another computer is on file")
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"computer": platformstate.Clear}}, nil))
 	check(observe())
 	if m.writes != 2 || m.state.Status != "RUNNING" {
 		t.Fatal("terminated first boot did not restart exactly once")

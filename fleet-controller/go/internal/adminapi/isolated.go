@@ -11,6 +11,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
@@ -74,13 +75,12 @@ func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate
 		ptrStringValue(root.SizingTier) != p.tier || ptrStringValue(root.SizingProfile) != p.profile || ptrStringValue(root.BuilderSlug) != p.slug {
 		return false, nil
 	}
-	lease := u.ActivationLease
 	// Product can release management to cowboy once the owner settles
 	// on Shared. Only this explicit operator request may reclaim the
 	// verified return. commit restores the hold under the user revision.
 	if !p.operator || !u.Admitted || u.OpenClaw.Status != "complete" ||
 		(u.OpenClaw.ManagedBy != "operator" && u.OpenClaw.ManagedBy != "cowboy") || u.Gateway == nil || u.Home.HomeDisk == nil || u.Fences.PendingNativeSchedulerRetirement != nil ||
-		len(u.Home.HomeErasure) != 0 || len(lease) != 0 && (lease["status"] != "parked" || lease["pendingDemand"] != nil) {
+		len(u.Home.HomeErasure) != 0 || !migration.ActivationLeaseSettled(u.ActivationLease) {
 		return false, nil
 	}
 	prior, err := tx.Journal.GetOperation(ctx, root.UpdatedBy)
@@ -234,15 +234,14 @@ func (deps *ServerDeps) planIsolated(ctx context.Context, tx *platformstate.Stor
 	computer, _ := policy["computer"].(map[string]any)
 	h := u.Home
 	if operator && computer["runtime"] == "cluster" && computer["homeStorage"] == "emptyDir" {
-		lease := u.ActivationLease
-		if !u.Admitted || u.OpenClaw.Status != "complete" || u.Fences.PendingNativeSchedulerRetirement != nil || len(lease) != 0 && (lease["status"] != "parked" || lease["pendingDemand"] != nil) {
+		if !u.Admitted || u.OpenClaw.Status != "complete" || u.Fences.PendingNativeSchedulerRetirement != nil || !migration.ActivationLeaseSettled(u.ActivationLease) {
 			return refuse("isolated-owner-busy", "operator home requires a settled owner and no active lease", id)
 		}
 	}
 	// A pending operator move reserves the Shared source until first boot.
 	// Reject unsupported detached homes before the queue can be blocked.
 	if operator && plan.retainedID == "" && computer["runtime"] == "gce-vm" && h.Computer != nil {
-		if h.HomeMigration != nil || len(u.ActivationLease) != 0 && (u.ActivationLease["status"] != "parked" || u.ActivationLease["pendingDemand"] != nil) ||
+		if h.HomeMigration != nil || !migration.ActivationLeaseSettled(u.ActivationLease) ||
 			DetachedOperatorComputer(ctx, tx, u) != nil {
 			return refuse("operator-home-unavailable", "parked computer requires storage or recovery reconciliation", "")
 		}
