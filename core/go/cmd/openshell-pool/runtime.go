@@ -66,8 +66,9 @@ type meterProbe func(context.Context) bool
 // the transaction: losing a commit reply must never repeat work on restart.
 // Keep even ambiguous claims across boot and credential rotations.
 func (r trustedRuntime) auditOnce(ctx context.Context, db *pgxpool.Pool, ready meterProbe, audit func(context.Context) error) error {
-	q := r.Assignment
-	key := sha256.Sum256([]byte(q.PlacementID + "\x00" + q.SessionID))
+	// A session is unique across placements. The full binding below rejects
+	// changes to its placement or any other part of the original assignment.
+	key := sha256.Sum256([]byte(r.Assignment.SessionID))
 	body, err := json.Marshal(r)
 	if err != nil {
 		return errRuntime

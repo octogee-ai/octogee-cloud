@@ -122,6 +122,17 @@ func TestAuditClaimSurvivesControllerHandoff(t *testing.T) {
 	if err := onBoot(uncertain).auditOnce(ctx, current, ready, never); err == nil {
 		t.Fatal("ambiguous work reported complete")
 	}
+	for _, q := range []assignment{completed, uncertain} {
+		q.PlacementID = "another-placement"
+		dispatched := false
+		err := onBoot(q).auditOnce(ctx, current, ready, func(context.Context) error {
+			dispatched = true
+			return nil
+		})
+		if err == nil || dispatched {
+			t.Errorf("rebound session %q to another placement (dispatched=%t, err=%v)", q.SessionID, dispatched, err)
+		}
+	}
 	rebound := completed
 	rebound.BuilderID = "other"
 	if err := onBoot(rebound).auditOnce(ctx, current, ready, never); err == nil {
