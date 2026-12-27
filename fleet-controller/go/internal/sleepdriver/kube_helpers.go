@@ -387,7 +387,9 @@ func verifyPodOwnedByDeployment(ctx context.Context, client KubeRESTClient, name
 	if !found {
 		return false, nil
 	}
-	if refUID := strings.TrimSpace(rsRef.UID); refUID != "" && strings.TrimSpace(rs.Metadata.UID) != "" && strings.TrimSpace(rs.Metadata.UID) != refUID {
+	refUID := strings.TrimSpace(rsRef.UID)
+	rsUID := strings.TrimSpace(rs.Metadata.UID)
+	if refUID == "" || rsUID == "" || rsUID != refUID {
 		return false, nil
 	}
 	for _, ref := range rs.Metadata.OwnerReferences {

@@ -339,7 +339,9 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 			},
 		}
 
-		if err := d.client.Create(ctx, podSnapshotTriggerCollectionPath(ns), triggerObj, nil); err != nil {
+		var createdTrigger map[string]any
+		var initialTriggerUID, initialTriggerCreated string
+		if err := d.client.Create(ctx, podSnapshotTriggerCollectionPath(ns), triggerObj, &createdTrigger); err != nil {
 			if !isKubeAlreadyExists(err) {
 				return SnapshotRef{}, fmt.Errorf("create PodSnapshotManualTrigger %s/%s: %w", ns, triggerName, err)
 			}
@@ -359,9 +361,14 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 					return SnapshotRef{}, err
 				}
 			}
+			initialTriggerUID = triggerUID(existing)
+			initialTriggerCreated = triggerCreationTimestamp(existing)
+		} else {
+			initialTriggerUID = triggerUID(createdTrigger)
+			initialTriggerCreated = triggerCreationTimestamp(createdTrigger)
 		}
 
-		snapName, snapNode, sizeBytes, err = d.waitForPodSnapshotReady(ctx, ns, target.GatewayID, target.SleepEpoch, pod, triggerName)
+		snapName, snapNode, sizeBytes, err = d.waitForPodSnapshotReady(ctx, ns, target.GatewayID, target.SleepEpoch, pod, triggerName, initialTriggerUID, initialTriggerCreated)
 		if err != nil {
 			return SnapshotRef{}, err
 		}
@@ -425,19 +432,33 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 	if err := scaleGatewayDeploymentWithPrecondition(ctx, d.client, ns, target.GatewayID, 0, preScale.DeploymentUID, preScale.DeploymentResourceVersion, nil); err != nil {
 		// Never delete the Ready PodSnapshot (Restore only requires PodSnapshot,
 		// so an overlapping attempt that already adopted snapName never loses data).
-		// On a deterministic 400/403/422 rejection where the Deployment is still
-		// running at the exact same UID & resourceVersion, delete ONLY the
-		// PodSnapshotManualTrigger so a subsequent retry after the pod resumes
-		// work cannot reuse the stale pre-rejection snapshot.
-		if IsDeterministicKubeRejection(err) {
+		// On a definite non-commit (400/403/422 or 409 Conflict):
+		// - If 409 reflects an overlapping Freeze that already scaled Deployment
+		//   to 0 (with 0 pods or the captured pod shutting down), finish cleanly.
+		// - If the same Deployment is still running (replicas > 0, even if an
+		//   unrelated status/metadata update bumped resourceVersion), delete ONLY
+		//   the PodSnapshotManualTrigger with propagationPolicy=Orphan so dependent
+		//   snapshots are preserved while the next retry captures fresh pod state.
+		if kube.IsConflictError(err) || IsDeterministicKubeRejection(err) {
 			cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			if cur, curErr := InspectGatewayWorkload(cleanCtx, d.client, ns, target.GatewayID, d.edgePort); curErr == nil &&
-				cur.DeploymentExists &&
-				cur.Replicas > 0 &&
-				cur.DeploymentUID == preScale.DeploymentUID &&
-				cur.DeploymentResourceVersion == preScale.DeploymentResourceVersion {
-				_, _ = d.client.Delete(cleanCtx, podSnapshotTriggerPath(ns, triggerName), nil)
+			if cur, curErr := InspectGatewayWorkload(cleanCtx, d.client, ns, target.GatewayID, d.edgePort); curErr == nil && cur.DeploymentExists {
+				if kube.IsConflictError(err) && cur.Replicas == 0 && !cur.AmbiguousRollout {
+					if cur.ActivePods == 0 {
+						return ref, nil
+					}
+					if cur.ActivePods == 1 && cur.ActivePod != nil && cur.ActivePod.Name == sourcePod.Name && cur.ActivePod.UID == sourcePod.UID {
+						if waitErr := waitForZeroRunningPods(ctx, d.client, ns, target.GatewayID, d.pollInterval); waitErr != nil {
+							return SnapshotRef{}, waitErr
+						}
+						return ref, nil
+					}
+				}
+				if cur.Replicas > 0 && cur.DeploymentUID == preScale.DeploymentUID {
+					_, _ = d.client.Delete(cleanCtx, podSnapshotTriggerPath(ns, triggerName), map[string]string{
+						"propagationPolicy": "Orphan",
+					})
+				}
 			}
 		}
 		return SnapshotRef{}, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)
@@ -451,7 +472,10 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 	return ref, nil
 }
 
-func (d *GKEPodSnapshotDriver) waitForPodSnapshotReady(ctx context.Context, namespace, gatewayID string, sleepEpoch int64, pod GatewayPodInfo, triggerName string) (string, string, int64, error) {
+func (d *GKEPodSnapshotDriver) waitForPodSnapshotReady(ctx context.Context, namespace, gatewayID string, sleepEpoch int64, pod GatewayPodInfo, triggerName, initialTriggerUID, initialTriggerCreated string) (string, string, int64, error) {
+	observedTriggerUID := strings.TrimSpace(initialTriggerUID)
+	observedTriggerCreated := strings.TrimSpace(initialTriggerCreated)
+
 	verifyTrigger := func(expectedSnap string) error {
 		var trigger map[string]any
 		found, err := d.client.Get(ctx, podSnapshotTriggerPath(namespace, triggerName), &trigger)
@@ -463,6 +487,10 @@ func (d *GKEPodSnapshotDriver) waitForPodSnapshotReady(ctx context.Context, name
 		}
 		if valErr := validateTriggerForLivePod(trigger, gatewayID, sleepEpoch, pod); valErr != nil {
 			return fmt.Errorf("PodSnapshotManualTrigger %s/%s does not match live pod %s (%s): %w", namespace, triggerName, pod.Name, pod.UID, valErr)
+		}
+		curUID := triggerUID(trigger)
+		if observedTriggerUID == "" || curUID != observedTriggerUID {
+			return fmt.Errorf("PodSnapshotManualTrigger %s/%s UID mismatch: got %q, expected %q", namespace, triggerName, curUID, observedTriggerUID)
 		}
 		if expectedSnap != "" {
 			statusSnap, failErr := parseTriggerSnapshotStatus(trigger)
@@ -477,7 +505,6 @@ func (d *GKEPodSnapshotDriver) waitForPodSnapshotReady(ctx context.Context, name
 	}
 
 	var snapName string
-	var observedTriggerUID, observedTriggerCreated string
 	for {
 		if snapName == "" {
 			var trigger map[string]any
@@ -489,8 +516,19 @@ func (d *GKEPodSnapshotDriver) waitForPodSnapshotReady(ctx context.Context, name
 				if valErr := validateTriggerForLivePod(trigger, gatewayID, sleepEpoch, pod); valErr != nil {
 					return "", "", 0, fmt.Errorf("PodSnapshotManualTrigger %s/%s does not match live pod %s (%s): %w", namespace, triggerName, pod.Name, pod.UID, valErr)
 				}
-				observedTriggerUID = triggerUID(trigger)
-				observedTriggerCreated = triggerCreationTimestamp(trigger)
+				curUID := triggerUID(trigger)
+				if curUID == "" {
+					return "", "", 0, fmt.Errorf("PodSnapshotManualTrigger %s/%s missing metadata.uid", namespace, triggerName)
+				}
+				if observedTriggerUID != "" && curUID != observedTriggerUID {
+					return "", "", 0, fmt.Errorf("PodSnapshotManualTrigger %s/%s UID changed from %q to %q", namespace, triggerName, observedTriggerUID, curUID)
+				}
+				if observedTriggerUID == "" {
+					observedTriggerUID = curUID
+				}
+				if observedTriggerCreated == "" {
+					observedTriggerCreated = triggerCreationTimestamp(trigger)
+				}
 				name, failErr := parseTriggerSnapshotStatus(trigger)
 				if failErr != nil {
 					return "", "", 0, failErr
@@ -574,23 +612,39 @@ func (d *GKEPodSnapshotDriver) findReadyPodSnapshotByList(ctx context.Context, n
 
 func podSnapshotMatchesTarget(obj map[string]any, podName, triggerName, trigUID, trigCreated string) bool {
 	meta, _ := obj["metadata"].(map[string]any)
-	if trigCreated != "" {
-		if snapCreated, _ := meta["creationTimestamp"].(string); strings.TrimSpace(snapCreated) != "" {
-			trigTS, okTrig := parseKubeTimestamp(trigCreated)
-			snapTS, okSnap := parseKubeTimestamp(snapCreated)
-			if okTrig && okSnap && snapTS.Before(trigTS) {
-				return false
-			}
-		}
-	}
 	if refs, ok := meta["ownerReferences"].([]any); ok {
 		for _, r := range refs {
 			refMap, _ := r.(map[string]any)
 			if refName, _ := refMap["name"].(string); refName == triggerName {
-				if refUID, _ := refMap["uid"].(string); trigUID != "" && strings.TrimSpace(refUID) != "" && strings.TrimSpace(refUID) != trigUID {
-					return false
+				refUID, _ := refMap["uid"].(string)
+				refUID = strings.TrimSpace(refUID)
+				if trigUID != "" && refUID != "" {
+					if refUID != trigUID {
+						return false
+					}
+					if trigCreated != "" {
+						if snapCreated, _ := meta["creationTimestamp"].(string); strings.TrimSpace(snapCreated) != "" {
+							trigTS, okTrig := parseKubeTimestamp(trigCreated)
+							snapTS, okSnap := parseKubeTimestamp(snapCreated)
+							if okTrig && okSnap && snapTS.Before(trigTS) {
+								return false
+							}
+						}
+					}
+					return true
 				}
-				return true
+			}
+		}
+	}
+	// Without a matching trigger ownerReference UID, require strictly later
+	// creationTimestamp (when timestamps are available) so an older same-second
+	// ownerless snapshot cannot match a recreated trigger solely by pod name.
+	if trigCreated != "" {
+		if snapCreated, _ := meta["creationTimestamp"].(string); strings.TrimSpace(snapCreated) != "" {
+			trigTS, okTrig := parseKubeTimestamp(trigCreated)
+			snapTS, okSnap := parseKubeTimestamp(snapCreated)
+			if okTrig && okSnap && !snapTS.After(trigTS) {
+				return false
 			}
 		}
 	}
