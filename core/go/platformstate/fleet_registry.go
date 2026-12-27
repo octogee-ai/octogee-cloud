@@ -344,9 +344,19 @@ func (r *FleetRegistryRepo) lockWakeTarget(ctx context.Context, id string) (bool
 }
 
 // WakeHeartbeatWrite describes the committed transition under the registry
-// lock. A skipped or superseded report has no transition.
+// lock. Skipped names why a report was not recorded. It then has no transition.
 type WakeHeartbeatWrite struct {
 	Before, After map[string]any
+	Skipped       string
+}
+
+// The config endpoint rewrites configStatus on its own schedule, and no
+// heartbeat report carries it. It says nothing about the order of two polls.
+func sameWakeObservation(a, b map[string]any) bool {
+	a, b = maps.Clone(a), maps.Clone(b)
+	delete(a, "configStatus")
+	delete(b, "configStatus")
+	return reflect.DeepEqual(a, b)
 }
 
 // RecordWakeHeartbeat reads the assignment in a fresh statement after the
@@ -371,17 +381,22 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 		defer cancel()
 	}
 	write := func(tx *Store) error {
-		written = nil
+		written = &WakeHeartbeatWrite{Skipped: "gateway missing"}
 		r := tx.FleetRegistry
 		if locked, err := r.lockWakeTarget(ctx, id); err != nil || !locked {
 			return err
 		}
 		live, err := r.Get(ctx, id)
-		if err != nil || live == nil || live.Runtime == nil || *live.Runtime != "gce-vm" || live.WakeAssignment != observed.WakeAssignment {
+		if err != nil || live == nil || live.Runtime == nil || *live.Runtime != "gce-vm" {
 			return err
+		}
+		if live.WakeAssignment != observed.WakeAssignment {
+			written.Skipped = "assignment changed"
+			return nil
 		}
 		for _, key := range []string{"instanceId", "startedAt", "status"} {
 			if !reflect.DeepEqual(live.VM[key], observed.VM[key]) {
+				written.Skipped = "VM changed"
 				return nil
 			}
 		}
@@ -391,8 +406,9 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 		liveMount, _ := live.Heartbeat["coachMount"].(string)
 		revoke := unmounted || mayRevoke && live.WakeOwnerMatches() && liveMount != "" && liveMount != nextMount
 		generation := observed.WakeGeneration()
-		if !reflect.DeepEqual(live.Heartbeat, observed.Heartbeat) {
+		if !sameWakeObservation(live.Heartbeat, observed.Heartbeat) {
 			if !revoke || generation == "" || generation != live.WakeGeneration() || !live.WakeOwnerMatches() {
+				written.Skipped = "heartbeat changed"
 				return nil
 			}
 			h := maps.Clone(live.Heartbeat)
@@ -420,7 +436,7 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 			return nil, err
 		}
 		if !mayRevoke {
-			return nil, nil
+			return &WakeHeartbeatWrite{Skipped: "gateway locked"}, nil
 		}
 		// An unmount may be observable for only one poll. Release every
 		// lock before retrying with the original boot and mount fences.
