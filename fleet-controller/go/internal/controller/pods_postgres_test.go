@@ -796,12 +796,63 @@ func TestPostgresSharedReadinessDeadSurgeStandbyReplacement(t *testing.T) {
 		}
 	})
 
+	for _, tc := range []struct {
+		name, change, restore string
+		duringHealth          bool
+	}{
+		{"hold on retry", "ALTER ROLE " + login + " CONNECTION LIMIT 0", "ALTER ROLE " + login + " CONNECTION LIMIT 80", true},
+		{"cannot assume owner", "GRANT " + owner + " TO " + login + " WITH INHERIT FALSE, SET FALSE", "GRANT " + owner + " TO " + login + " WITH INHERIT TRUE, SET TRUE", false},
+		{"login disabled", "ALTER ROLE " + login + " NOLOGIN", "ALTER ROLE " + login + " LOGIN", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, true, true, false)
+			f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
+			check(t, f.cache.SyncOnce(ctx))
+			migs, states, markers, owners := snapshot(t, f)
+			_, err := pool.Exec(ctx, "ALTER ROLE "+login+" CONNECTION LIMIT 80")
+			check(t, err)
+			defer func() {
+				_, err := pool.Exec(ctx, tc.restore)
+				check(t, err)
+			}()
+			changed := false
+			change := func() error {
+				_, err := pool.Exec(ctx, tc.change)
+				changed = err == nil
+				return err
+			}
+			if tc.duringHealth {
+				base := f.d.surge.Transport
+				f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
+					if !changed && req.URL.Host == "10.0.0.3:3003" && req.URL.Path == "/fleet-state/"+gw {
+						if err := change(); err != nil {
+							return nil, err
+						}
+					}
+					return base.RoundTrip(req)
+				})
+			} else {
+				check(t, change())
+			}
+			if err := f.d.sharedReadiness(ctx, *f.root, payload); err == nil || !changed {
+				t.Fatalf("expected changed role to block handoff, changed=%t err=%v", changed, err)
+			}
+			assertUnchanged(t, f, migs, states, markers, owners)
+		})
+	}
+
 	t.Run("two grantors of one slot owner", func(t *testing.T) {
 		f := newFixture(t, true, true, false)
 		f.tr.pods = []kube.K8sObject{f.podSource, f.podDead}
 		check(t, f.cache.SyncOnce(ctx))
 		grantor := fmt.Sprintf("fixture_%x", time.Now().UnixNano())
-		_, err := pool.Exec(ctx, "CREATE ROLE "+grantor+"; GRANT "+owner+" TO "+grantor+" WITH ADMIN OPTION; SET LOCAL ROLE "+grantor+"; GRANT "+owner+" TO "+login)
+		// The non-superuser CI owner can administer roles it creates but
+		// needs explicit SET permission to act as the second grantor.
+		_, err := pool.Exec(ctx, "CREATE ROLE "+grantor+
+			"; GRANT "+grantor+" TO CURRENT_USER WITH SET TRUE"+
+			"; GRANT "+owner+" TO "+grantor+" WITH ADMIN OPTION"+
+			"; SET LOCAL ROLE "+grantor+
+			"; GRANT "+owner+" TO "+login)
 		check(t, err)
 		defer func() {
 			_, err := pool.Exec(ctx, "REVOKE "+owner+" FROM "+grantor+" CASCADE; DROP ROLE "+grantor)

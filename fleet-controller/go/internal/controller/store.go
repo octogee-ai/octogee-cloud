@@ -275,7 +275,7 @@ func (s gatewayStore) capLogin(ctx context.Context, tx pgx.Tx) (int, error) {
 	// ROLE. An optionless ALTER takes the catalog tuple lock without
 	// changing any attribute. Recheck after acquiring it so a newer hold
 	// or custom limit wins. Keep the steady-state path read-only.
-	if _, err := tx.Exec(ctx, "ALTER ROLE "+login); err != nil {
+	if err := s.lockLogin(ctx, tx); err != nil {
 		return 0, err
 	}
 	limit, err = read()
@@ -286,9 +286,16 @@ func (s gatewayStore) capLogin(ctx context.Context, tx pgx.Tx) (int, error) {
 	return budget, err
 }
 
-// A rollout can reuse a published Secret without issuing credentials. Check
-// the live slot under its credential lock, without rotating passwords or grants.
-func (d *deploymentReconciler) prepareSharedLogin(ctx context.Context, root platformstate.GatewayRoot) error {
+func (s gatewayStore) lockLogin(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, "ALTER ROLE "+pgx.Identifier{s.login()}.Sanitize())
+	return err
+}
+
+// A rollout can reuse a published Secret. Commit any budget increase before
+// standby startup, then lock and revalidate the login through the separate
+// assignment reservation. Never depend on a pending budget change to serve
+// builders whose assignments have already been paused.
+func (d *deploymentReconciler) withSharedLogin(ctx context.Context, root platformstate.GatewayRoot, reserve func(context.Context) error) error {
 	s, err := resolveStore(root, nil, d.env)
 	if err != nil {
 		return err
@@ -306,27 +313,38 @@ func (d *deploymentReconciler) prepareSharedLogin(ctx context.Context, root plat
 		if err := d.checkWrite(ctx, root); err != nil {
 			return err
 		}
+		if reserve == nil {
+			if _, err := s.capLogin(ctx, tx); err != nil {
+				return err
+			}
+		} else if err := s.lockLogin(ctx, tx); err != nil {
+			return err
+		}
+		// Verify after any lock wait. A concurrent NOLOGIN, lost SET grant
+		// or hold invalidates admission, even on a retry at the new default.
 		var valid bool
 		if err := tx.QueryRow(ctx, `
             SELECT current_database()=$1 AND count(DISTINCT o.oid)=1 AND bool_and(
                 l.rolcanlogin AND NOT l.rolsuper AND NOT l.rolcreaterole
-                AND NOT o.rolcanlogin AND o.rolname IN ($3,$4))
+                AND l.rolconnlimit > $5 AND l.rolconnlimit <= $6
+                AND NOT o.rolcanlogin AND o.rolname IN ($3,$4)
+                AND pg_has_role(l.oid,o.oid,'SET'))
             FROM pg_roles l JOIN pg_auth_members m ON m.member=l.oid
             JOIN pg_roles o ON o.oid=m.roleid WHERE l.rolname=$2`,
-			s.scope, s.login(), storeRole("shared", s.scope+":"+s.id), storeRole("shared", s.scope)).Scan(&valid); err != nil {
+			s.scope, s.login(), storeRole("shared", s.scope+":"+s.id), storeRole("shared", s.scope),
+			connectionsPerGatewayPod, 2*connectionsPerGatewayPod).Scan(&valid); err != nil {
 			return err
 		}
 		if !valid {
-			return errors.New("cannot verify shared gateway login owner")
+			return errors.New("shared gateway login unavailable, restricted or missing its owner")
 		}
-		limit, err := s.capLogin(ctx, tx)
-		if err != nil {
+		if err := d.checkWrite(ctx, root); err != nil {
 			return err
 		}
-		if limit < connectionsPerGatewayPod {
-			return errors.New("shared gateway login held or connection limit below one pod budget")
+		if reserve != nil {
+			return reserve(ctx)
 		}
-		return d.checkWrite(ctx, root)
+		return nil
 	})
 }
 
