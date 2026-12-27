@@ -14,10 +14,12 @@ import (
 // Each socket holds opaque, short-lived continuations. No user-controlled
 // session id, timestamp or post id is trusted as the transcript boundary.
 const dashboardCursorPrefix = "mattermost-history:v2:"
+const dashboardNativeRefreshLimit = 100
 
 type dashboardCursor struct {
 	key, sessionID, anchor string
 	before                 historyPosition
+	unscannedFrom          int64
 	receipts               []string
 	expires                time.Time
 }
@@ -26,6 +28,7 @@ type nativeTranscript struct {
 	sessionID string
 	turns     map[string]bool
 	oldest    int64
+	newest    int64
 	used      time.Time
 }
 
@@ -53,7 +56,7 @@ func (h *dashboardHistory) observe(r *dashboardHistoryRequest, sessionID string,
 			}
 			delete(h.native, stale)
 		}
-		seen = &nativeTranscript{sessionID: sessionID, turns: map[string]bool{}, oldest: math.MaxInt64}
+		seen = &nativeTranscript{sessionID: sessionID, turns: map[string]bool{}, oldest: math.MaxInt64, newest: -1}
 		h.native[r.key] = seen
 	}
 	seen.used = time.Now()
@@ -65,11 +68,12 @@ func (h *dashboardHistory) observe(r *dashboardHistoryRequest, sessionID string,
 }
 
 func (n *nativeTranscript) add(messages []any) int64 {
-	oldest := int64(math.MaxInt64)
+	oldest, newest := int64(math.MaxInt64), int64(-1)
 	for _, raw := range messages {
 		msg, _ := raw.(map[string]any)
 		if ts := historyInt(msg["timestamp"], 0, 1<<53-1, -1); ts >= 0 {
 			oldest = min(oldest, int64(ts))
+			newest = max(newest, int64(ts))
 		}
 		meta, _ := msg["__openclaw"].(map[string]any)
 		if id, _ := meta["idempotencyKey"].(string); msg["role"] == "user" && len(id) == len("channel-user:v1:")+64 && strings.HasPrefix(id, "channel-user:v1:") {
@@ -77,6 +81,7 @@ func (n *nativeTranscript) add(messages []any) int64 {
 		}
 	}
 	n.oldest = min(n.oldest, oldest)
+	n.newest = max(n.newest, newest)
 	return oldest
 }
 
@@ -87,12 +92,24 @@ func (h *dashboardHistory) current(key, sessionID string) bool {
 	return seen != nil && seen.sessionID == sessionID
 }
 
-func (h *dashboardHistory) recordedTurns(key, sessionID string, recent []any) (map[string]bool, bool) {
+func (h *dashboardHistory) recordedTurns(key, sessionID string, recent []any, truncated bool) (map[string]bool, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	seen := h.native[key]
 	if seen == nil || seen.sessionID != sessionID {
 		return nil, false
+	}
+	if truncated {
+		oldest := int64(math.MaxInt64)
+		for _, raw := range recent {
+			msg, _ := raw.(map[string]any)
+			if ts := historyInt(msg["timestamp"], 0, 1<<53-1, -1); ts >= 0 {
+				oldest = min(oldest, int64(ts))
+			}
+		}
+		if seen.newest < 0 || oldest >= seen.newest {
+			return nil, false
+		}
 	}
 	seen.add(recent)
 	return maps.Clone(seen.turns), true
@@ -187,7 +204,7 @@ func (h *dashboardHistory) prepare(method string, frame map[string]any) (*dashbo
 	// Require a fresh successful native read under this same subject before
 	// evaluating the platform grant. An edge cursor never goes to OpenClaw.
 	// Read enough recent messages to find turns recorded since the last page.
-	frame["params"] = map[string]any{"sessionKey": key, "limit": 100}
+	frame["params"] = map[string]any{"sessionKey": key, "limit": dashboardNativeRefreshLimit}
 	return req, true
 }
 
@@ -259,7 +276,8 @@ func (h *dashboardHistory) restore(ctx context.Context, b *HTTPBroker, s Session
 	if !ok {
 		return historyFailure(id)
 	}
-	if r.nativeTurns, ok = h.recordedTurns(r.key, r.sessionID, recent); !ok {
+	truncated := native["hasMore"] == true || native["olderCursor"] != nil && native["olderCursor"] != "" || len(recent) >= dashboardNativeRefreshLimit
+	if r.nativeTurns, ok = h.recordedTurns(r.key, r.sessionID, recent, truncated); !ok {
 		return historyFailure(id)
 	}
 	scan, err := access.readEarlier(ctx, client, base, r)
@@ -301,6 +319,7 @@ func (h *dashboardHistory) restore(ctx context.Context, b *HTTPBroker, s Session
 			next.before = messages[from].position()
 		}
 		next.anchor = scan.newerThan(next.before.timestamp)
+		next.unscannedFrom = scan.unscannedFrom
 		next.receipts = scan.openReceipts(r, access.agentMMID, next.before.timestamp)
 		payload["olderCursor"] = h.remember(next)
 	}

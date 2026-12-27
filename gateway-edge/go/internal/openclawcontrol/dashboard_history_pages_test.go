@@ -132,8 +132,13 @@ func (c *historyChannel) older(cursor any, limit int) ([]dashboardMessage, any, 
 	if !ok {
 		c.t.Fatal("rejected its own cursor")
 	}
-	fresh := c.native[max(0, len(c.native)-frame["params"].(map[string]any)["limit"].(int)):]
-	out := c.socket.restore(c.ctx, c.broker, Session{WorkspaceSlug: "alice"}, req, map[string]any{"payload": map[string]any{"sessionId": c.id, "messages": append([]any{}, fresh...)}})
+	refreshLimit := frame["params"].(map[string]any)["limit"].(int)
+	fresh := c.native[max(0, len(c.native)-refreshLimit):]
+	payloadIn := map[string]any{"sessionId": c.id, "messages": append([]any{}, fresh...)}
+	if len(c.native) > refreshLimit {
+		payloadIn["hasMore"] = true
+	}
+	out := c.socket.restore(c.ctx, c.broker, Session{WorkspaceSlug: "alice"}, req, map[string]any{"payload": payloadIn})
 	if out["ok"] != true {
 		return nil, nil, false
 	}
@@ -308,6 +313,21 @@ func TestDashboardHistoryExcludesATurnRecordedBetweenRestoredPages(t *testing.T)
 	c.expect(c.all(next, 1), "earlier")
 }
 
+func TestDashboardHistoryRefusesRestoreWhenNativeRefreshDoesNotOverlap(t *testing.T) {
+	c := newHistoryChannel(t,
+		fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 90),
+		fixtureDashboardPost(postID("h"), dashboardHuman, "still queued", 110),
+	)
+	cursor := c.open(nativeTurn(120, ""))
+	c.native = []any{nativeTurn(130, "41fcfe614207849474e812e3743f8b3a5f6e9357eaebf69f532aa9973926c596")}
+	for i := range 101 {
+		c.native = append(c.native, map[string]any{"timestamp": float64(131 + i), "role": "assistant"})
+	}
+	if _, _, ok := c.older(cursor, 100); ok {
+		t.Fatal("restored history even though more than 100 native messages hid the queued turn")
+	}
+}
+
 func TestDashboardHistoryReplacesAMessageLargerThanTheResponseBudget(t *testing.T) {
 	c := newHistoryChannel(t, fixtureDashboardPost(postID("i"), dashboardHuman, "earlier", 90), fixtureDashboardPost(postID("k"), dashboardAgent, strings.Repeat("a", 4000), 100))
 	c.budget = 1000
@@ -379,6 +399,40 @@ func TestDashboardHistoryPassesAnOversizedThreadBehindAPageTheNativeTranscriptCo
 		c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", 1000+i), dashboardHuman, "covered", 1000+i))
 	}
 	c.expect(c.all(c.open(nativeTurn(900, "")), 100), "question")
+}
+
+func TestDashboardHistoryWithholdsSplitAnswerPartWhenReceiptIsAboveSeekAnchorInOversizedThread(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		field string
+	}{
+		{"live split across native boundary", ""},
+		{"edited second part", "edit_at"},
+		{"deleted second part", "delete_at"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := postID("d")
+			second := fixtureReply(postID("g"), root, dashboardAgent, "second", 400)
+			if tc.field != "" {
+				second[tc.field], second["update_at"] = 600, 600
+			}
+			c := newHistoryChannel(t,
+				fixtureDashboardPost(root, dashboardHuman, "question", 1),
+				fixtureReply(postID("f"), root, dashboardAgent, "first", 2),
+				second,
+				fixtureReceipt(postID("h"), root, root, "run-1", 500, postID("f"), postID("g")),
+			)
+			for i := range 220 {
+				p := fixtureReply(fmt.Sprintf("%026d", i), root, dashboardAgent, strings.Repeat("a", 40<<10), 10+i)
+				p["props"] = map[string]any{"octogee": map[string]any{"projectionKind": "activity"}}
+				c.posts = append(c.posts, p)
+			}
+			for i := range 60 {
+				c.posts = append(c.posts, fixtureDashboardPost(fmt.Sprintf("%026d", 1000+i), dashboardHuman, "covered", 401+i))
+			}
+			c.expect(c.all(c.open(nativeTurn(300, "")), 100), "question")
+		})
+	}
 }
 
 func TestDashboardHistoryKeepsAnAnswerWholeWhenALaterPageMeetsAnOversizedThread(t *testing.T) {

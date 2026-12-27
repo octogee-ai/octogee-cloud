@@ -159,12 +159,13 @@ func (a *dashboardAccess) page(ctx context.Context, client *http.Client, base *u
 }
 
 type dashboardScan struct {
-	messages []dashboardMessage
-	posts    map[string]dashboardPost
-	listed   map[string]bool
-	start    string
-	oldest   int64
-	more     bool
+	messages      []dashboardMessage
+	posts         map[string]dashboardPost
+	listed        map[string]bool
+	start         string
+	oldest        int64
+	unscannedFrom int64
+	more          bool
 }
 
 func (s *dashboardScan) newerThan(timestamp int64) string {
@@ -178,11 +179,15 @@ func (s *dashboardScan) newerThan(timestamp int64) string {
 }
 
 // A later page may have to skip threads, so give it the receipts whose human
-// turn it has yet to reach.
+// turn or answer parts it has yet to reach.
 func (s *dashboardScan) openReceipts(r *dashboardHistoryRequest, agent string, timestamp int64) []string {
 	var open []string
 	for id, p := range s.posts {
-		if c, ok := r.validCommit(p, agent); ok && s.posts[c.InputPostID].Created <= timestamp {
+		c, ok := r.validCommit(p, agent)
+		if !ok {
+			continue
+		}
+		if s.posts[c.InputPostID].Created <= timestamp || slices.ContainsFunc(c.Answer.PostIDs, func(pid string) bool { return s.posts[pid].Created <= timestamp }) {
 			open = append(open, id)
 		}
 	}
@@ -191,8 +196,8 @@ func (s *dashboardScan) openReceipts(r *dashboardHistoryRequest, agent string, t
 
 // Skip posts that the native transcript already covers. Probe single posts by
 // offset and keep the oldest one found after the boundary.
-func (a *dashboardAccess) seek(ctx context.Context, client *http.Client, base *url.URL, channel string, boundary int64) (string, error) {
-	anchor := ""
+func (a *dashboardAccess) seek(ctx context.Context, client *http.Client, base *url.URL, channel string, boundary int64) (string, int64, error) {
+	anchor, created := "", int64(0)
 	covered := func(offset int) (bool, error) {
 		page, _, err := a.page(ctx, client, base, channel, url.Values{"per_page": {"1"}, "page": {strconv.Itoa(offset)}, "skipFetchThreads": {"true"}}, dashboardByteLimit)
 		if err != nil || len(page.Order) == 0 {
@@ -202,14 +207,14 @@ func (a *dashboardAccess) seek(ctx context.Context, client *http.Client, base *u
 		if err != nil || post.Created <= boundary {
 			return false, err
 		}
-		anchor = post.ID
+		anchor, created = post.ID, post.Created
 		return true, nil
 	}
 	low, high := 0, dashboardPageSize
 	for high < dashboardSeekLimit {
 		ok, err := covered(high)
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 		if !ok {
 			break
@@ -220,7 +225,7 @@ func (a *dashboardAccess) seek(ctx context.Context, client *http.Client, base *u
 		middle := (low + high) / 2
 		ok, err := covered(middle)
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 		if ok {
 			low = middle
@@ -228,7 +233,62 @@ func (a *dashboardAccess) seek(ctx context.Context, client *http.Client, base *u
 			high = middle
 		}
 	}
-	return anchor, nil
+	return anchor, created, nil
+}
+
+// Collect answer receipts that seek skipped so a thread-skipping scan still
+// joins or withholds early answer parts below the native boundary.
+func (a *dashboardAccess) collectReceipts(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest, posts map[string]dashboardPost, since int64, remaining int, deadline time.Time) (int, error) {
+	before, offset, used := "", 0, 0
+	listed := map[string]bool{}
+	var receipts []string
+	for {
+		q := url.Values{"per_page": {strconv.Itoa(dashboardPageSize)}, "page": {strconv.Itoa(offset)}, "skipFetchThreads": {"true"}}
+		if before != "" {
+			q.Set("before", before)
+		}
+		page, n, err := a.page(ctx, client, base, r.route.channel, q, remaining-used)
+		if err != nil {
+			return 0, err
+		}
+		used += n
+		known := len(listed)
+		pageIDs := map[string]bool{}
+		pagePosts := make(map[string]dashboardPost, len(page.Order))
+		oldest := int64(math.MaxInt64)
+		for _, id := range page.Order {
+			if page.Posts[id] == nil || pageIDs[id] {
+				return 0, errDashboardPosts
+			}
+			post, err := decodeDashboardPost(page.Posts[id], id, r.route.channel)
+			if err != nil {
+				return 0, err
+			}
+			pageIDs[id], listed[id], pagePosts[id] = true, true, post
+			oldest = min(oldest, post.Created)
+			if _, ok := r.validCommit(post, a.agentMMID); ok {
+				if prev, exists := posts[id]; !exists || post.Updated > prev.Updated {
+					posts[id] = post
+				}
+				receipts = append(receipts, id)
+			}
+		}
+		if len(page.Order) < dashboardPageSize || oldest < since {
+			break
+		}
+		if len(listed) == known || len(listed) >= dashboardPostLimit || time.Now().After(deadline) {
+			return 0, errDashboardPosts
+		}
+		offset++
+		for _, id := range slices.Backward(page.Order) {
+			if pagePosts[id].Created > oldest {
+				before, offset = id, 0
+				break
+			}
+		}
+	}
+	more, err := a.receiptPosts(ctx, client, base, r, posts, receipts, remaining-used)
+	return used + more, err
 }
 
 // Mattermost returns every live post in a listed post's thread, so an absent
@@ -237,28 +297,36 @@ func (a *dashboardAccess) seek(ctx context.Context, client *http.Client, base *u
 // If whole threads exhaust the budget before the scan passes the boundary, scan
 // again without them and look up the posts each answer receipt names.
 func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest) (*dashboardScan, error) {
-	start := r.anchor
+	start, unscannedFrom := r.anchor, r.unscannedFrom
 	if start == "" {
 		var err error
-		if start, err = a.seek(ctx, client, base, r.route.channel, r.before.timestamp); err != nil {
+		if start, unscannedFrom, err = a.seek(ctx, client, base, r.route.channel, r.before.timestamp); err != nil {
 			return nil, err
 		}
 	}
-	scan, err := a.scan(ctx, client, base, r, start, false)
+	scan, err := a.scan(ctx, client, base, r, start, unscannedFrom, false)
 	if errors.Is(err, errDashboardBudget) {
-		return a.scan(ctx, client, base, r, start, true)
+		return a.scan(ctx, client, base, r, start, unscannedFrom, true)
 	}
 	return scan, err
 }
 
-func (a *dashboardAccess) scan(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest, start string, skipThreads bool) (*dashboardScan, error) {
-	scan := &dashboardScan{posts: map[string]dashboardPost{}, listed: map[string]bool{}, start: start}
+func (a *dashboardAccess) scan(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest, start string, unscannedFrom int64, skipThreads bool) (*dashboardScan, error) {
+	scan := &dashboardScan{posts: map[string]dashboardPost{}, listed: map[string]bool{}, start: start, unscannedFrom: unscannedFrom}
 	deadline := time.Now().Add(dashboardScanTime)
 	advanced := func() bool {
 		return len(scan.listed) > 0 && (scan.oldest+1 < r.before.timestamp || len(r.project(scan.posts, a.agentMMID, scan.oldest)) > 0)
 	}
 	before, offset := scan.start, 0
 	remaining := dashboardByteLimit
+	if skipThreads && unscannedFrom > 0 {
+		used, err := a.collectReceipts(ctx, client, base, r, scan.posts, unscannedFrom, remaining, deadline)
+		if err != nil {
+			return nil, err
+		}
+		remaining -= used
+		scan.unscannedFrom = 0
+	}
 	used, err := a.receiptPosts(ctx, client, base, r, scan.posts, r.receipts, remaining)
 	if err != nil {
 		return nil, err
