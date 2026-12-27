@@ -780,7 +780,7 @@ func refuseReleaseForStoppedComputer(ctx context.Context, tx *platformstate.Stor
 		if !paused && !rt.ParkUnsettled() {
 			return nil
 		}
-		// The controller settles or cancels a park only on the installed release.
+		// An assigned computer's park cannot settle while a new release is waiting.
 		return sharedRefusal("computer-park-unsettled", "the gateway's computer is still settling a park and cannot take a new release; retry in a few seconds; if it stays this way, set desiredRelease back to the installed release or check the controller's error for this gateway")
 	}
 	if paused && release == *root.LiveRelease {
