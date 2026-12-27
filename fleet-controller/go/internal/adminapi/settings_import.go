@@ -55,6 +55,7 @@ func handleFleetImport(deps *ServerDeps) http.HandlerFunc {
 		}
 		conflict := errors.New("fleet settings changed or already configured")
 		input := MutationInput{Req: r, What: "import legacy fleet settings", Why: adminFleetRequestReason, Target: map[string]any{"configPath": "config/orchestrator", "environment": env}}
+		input.Mutation = map[string]any{"import": v}
 		scoped := key + ":" + input.What
 		id := auditDocumentID(scoped)
 		claim := AuditClaim{AuditID: id, ClaimID: newUUIDLike(), ExternalIdempotencyKey: id}
@@ -91,12 +92,14 @@ func handleFleetImport(deps *ServerDeps) http.HandlerFunc {
 				patch["disposableGatewayIdleMs"] = *v.Idle
 			}
 			input.PreActionStatus = state
-			input.Mutation = map[string]any{"import": v}
 			if IsDryRunRequest(r) {
 				return nil
 			}
 			return commitSettings(ctx, tx, input, actor.UID, scoped, claim, now, patch)
 		})
+		if err != nil && !read && !IsDryRunRequest(r) && writeSettingsConflict(w, deps, input, id) {
+			return
+		}
 		switch {
 		case errors.Is(err, conflict):
 			writeJSON(w, 409, map[string]any{"error": conflict.Error()})

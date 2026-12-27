@@ -132,21 +132,8 @@ func handleFleetSettings(deps *ServerDeps, autoscale bool) http.HandlerFunc {
 		})
 		if err != nil {
 			// A concurrent insert can win after the transaction's initial snapshot.
-			if !preview {
-				if existing, lookupErr := deps.Store.Journal.GetAudit(ctx, id); lookupErr == nil && existing != nil {
-					status := existing["status"]
-					code, message := "idempotency_replay", "fleet mutation already recorded"
-					digest, digestErr := auditFingerprint(input)
-					if digestErr != nil {
-						fail()
-						return
-					}
-					if old, ok := existing["mutation_fingerprint"].(string); ok && old != "" && old != digest {
-						code, message = "idempotency_conflict", "different fleet mutation already recorded for this Idempotency-Key"
-					}
-					writeJSON(w, 409, map[string]any{"code": code, "error": message, "auditId": id, "status": status, "details": map[string]any{"auditId": id, "status": status}})
-					return
-				}
+			if !preview && writeSettingsConflict(w, deps, input, id) {
+				return
 			}
 			fail()
 			return
@@ -171,4 +158,26 @@ func commitSettings(ctx context.Context, tx *platformstate.Store, input Mutation
 		return err
 	}
 	return tx.Journal.PatchAudit(ctx, claim.AuditID, map[string]any{"status": "completed", "lifecycleStage": "action-completed", "outcome": "completed", "completedAt": now, "expireAt": now + int64(30*24*time.Hour/time.Millisecond)}, &platformstate.OperationAuditFence{Statuses: []string{"in-progress"}, HasActionClaimID: true, ActionClaimID: &claim.ClaimID})
+}
+
+// Include the first committed audit even if a retry failed a later revision
+// check or lost a race inserting the idempotency key.
+func writeSettingsConflict(w http.ResponseWriter, deps *ServerDeps, input MutationInput, id string) bool {
+	ctx := input.Req.Context()
+	if existing, lookupErr := deps.Store.Journal.GetAudit(ctx, id); lookupErr == nil && existing != nil {
+		status := existing["status"]
+		code, message := "idempotency_replay", "fleet mutation already recorded"
+		digest, digestErr := auditFingerprint(input)
+		if digestErr != nil {
+			writeJSON(w, 500, map[string]any{"error": errInternalError})
+			return true
+		}
+		if old, ok := existing["mutation_fingerprint"].(string); ok && old != "" && old != digest {
+			code, message = "idempotency_conflict", "different fleet mutation already recorded for this Idempotency-Key"
+		}
+		writeJSON(w, 409, map[string]any{"code": code, "error": message, "auditId": id, "status": status, "details": map[string]any{"auditId": id, "status": status}})
+		return true
+	}
+
+	return false
 }

@@ -154,7 +154,7 @@ func TestPostgresFleetSettingsImport(t *testing.T) {
 	db := postgresAdminFixture(t)
 	s := settingsServer(db)
 	defer s.Shutdown(ctx)
-	call := func(method, query, body string, want int) fleetImport {
+	call := func(method, query, body string, want int, codes ...string) fleetImport {
 		t.Helper()
 		req := httptest.NewRequest(method, "/api/admin/fleet-settings"+query, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer u1")
@@ -164,6 +164,12 @@ func TestPostgresFleetSettingsImport(t *testing.T) {
 		s.Handler().ServeHTTP(rec, req)
 		if rec.Code != want {
 			t.Fatalf("%s %s: got %d want %d: %s", method, body, rec.Code, want, rec.Body.String())
+		}
+		for _, code := range codes {
+			var result struct{ Code, AuditID, Status string }
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || result.Code != code || result.AuditID != auditDocumentID("preview-key:import legacy fleet settings") || result.Status != "completed" {
+				t.Fatalf("lost import audit: %s", rec.Body.String())
+			}
 		}
 		var got fleetImport
 		if method == "GET" {
@@ -200,7 +206,8 @@ func TestPostgresFleetSettingsImport(t *testing.T) {
 	if after.Auto == nil || after.Auto.Enabled == nil || *after.Auto.Enabled || after.Auto.Capacity != 11 || after.Idle == nil || *after.Idle != 0 {
 		t.Fatal(after)
 	}
-	call("PATCH", "", body(after.Revision), 409)
+	call("PATCH", "", body(saved.Revision), 409, "idempotency_replay")
+	call("PATCH", "", body(after.Revision), 409, "idempotency_conflict")
 	a, err := db.Journal.GetAudit(ctx, auditDocumentID("preview-key:import legacy fleet settings"))
 	if err != nil || a["status"] != "completed" {
 		t.Fatal(a, err)
