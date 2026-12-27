@@ -278,12 +278,12 @@ func TestCleanupSleepSnapshotUsesGatewayNamespace(t *testing.T) {
 }
 
 type idleVMHook struct {
-	t                *testing.T
-	id               string
-	vm               *warmVM
-	busy, fail       bool
-	prepared, wokeAt int64
-	replays          int
+	t                           *testing.T
+	id                          string
+	vm                          *warmVM
+	busy, fail                  bool
+	prepared, wokeAt, wakeEpoch int64
+	replays                     int
 }
 
 func (h *idleVMHook) PrepareSleep(_ context.Context, t sleepdriver.GatewaySleepTarget, r sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
@@ -301,8 +301,8 @@ func (h *idleVMHook) PostWake(_ context.Context, origin string, t sleepdriver.Ga
 	if h.wokeAt != 0 && h.wokeAt != r.WokeAtMs {
 		h.t.Fatal("retry changed replay window")
 	}
-	h.wokeAt = r.WokeAtMs
-	if h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || origin != "http://"+h.vm.state.InternalIP || r.Epoch != h.prepared || r.SleptAtMs != h.prepared || r.LastSeenPostByChannel["coach"] != "seen" {
+	h.wokeAt, h.wakeEpoch = r.WokeAtMs, r.Epoch
+	if h.vm.state.Status != "RUNNING" || t.GatewayID != h.id || r.GatewayID != h.id || origin != "http://"+h.vm.state.InternalIP || r.Epoch < h.prepared || r.Epoch != t.SleepEpoch || r.SleptAtMs != h.prepared || r.LastSeenPostByChannel["coach"] != "seen" {
 		h.t.Fatal("bad replay boundary", origin, t, r)
 	}
 	if h.fail {

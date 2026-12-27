@@ -307,6 +307,9 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 		hook := &idleVMHook{t: t, id: id, vm: guest}
 		d.vmSleep = hook
 		defer func() { d.vmSleep = nil }()
+		t.Run("interleavings", func(t *testing.T) { verifyIdleVMInterleavings(t, &d, guest, root, &virtualNow) })
+		root, err = db.Gateways.GetRoot(ctx, id)
+		check(err)
 		observe() // Enroll the current VM for idle activity tracking.
 		virtualNow += 1_000_000
 		hook.busy = true
@@ -355,11 +358,6 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 			t.Fatal("replayed after ownership generation changed")
 		}
 		check(db.Users.SetActivationLease(ctx, uid, owner.ActivationLease, platformstate.ActivationLeaseFence{}))
-		check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"epoch": 2}, nil))
-		if err := d.observeVM(ctx, *root, pending); err == nil || hook.replays != 1 {
-			t.Fatal("replayed another assignment's messages")
-		}
-		check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"epoch": 1}, nil))
 		ready := observe()
 		if ready.ParkUnsettled() || hook.replays != 2 || strings.Join(guest.events, ",") != "suspend,resume" {
 			t.Fatalf("recovery failed: %v %v", ready.VMHome, guest.events)

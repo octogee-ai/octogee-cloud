@@ -207,7 +207,7 @@ func (r *FleetRegistryRepo) RequestIdleVMWake(ctx context.Context, gatewayID str
 	_, err := r.session.Exec(ctx, "fleetRegistry.requestIdleVMWake", RecordKey{Aggregate: "fleet-registry", Key: gatewayID},
 		`UPDATE $schema.fleet_registry
         SET vm_home = jsonb_set(
-          CASE WHEN jsonb_typeof(vm_home->'idleSleep')='object'
+          CASE WHEN jsonb_typeof(vm_home->'idleSleep')='object' AND vm_home#>>'{idleSleep,wakeRequestedAt}' IS NULL
             THEN jsonb_set(vm_home,'{idleSleep,wakeRequestedAt}',to_jsonb($2::bigint))
             ELSE vm_home END,
           '{idleActivityAt}',to_jsonb(GREATEST((vm_home->>'idleActivityAt')::bigint, $2::bigint)))

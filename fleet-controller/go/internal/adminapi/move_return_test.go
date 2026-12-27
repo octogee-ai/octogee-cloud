@@ -30,7 +30,7 @@ func assertReleaseHold(t *testing.T, err error) {
 func TestPostgresLiveReturnAdmission(t *testing.T) {
 	ctx := t.Context()
 	db := postgresAdminFixture(t)
-	for i, scenario := range []string{"idle", "admin", "legacy-admin", "advance-first", "prepared", "prepared-explicit", "unrequested", "wrong-actor", "wrong-epoch", "wrong-operation", "missing-activation", "wrong-generation", "wrong-target", "target-unready", "release-mismatch", "release-missing"} {
+	for i, scenario := range []string{"idle", "direct", "admin", "legacy-admin", "advance-first", "prepared", "prepared-explicit", "unrequested", "wrong-actor", "wrong-epoch", "wrong-operation", "missing-activation", "wrong-generation", "wrong-target", "target-unready", "release-mismatch", "release-missing"} {
 		t.Run(scenario, func(t *testing.T) {
 			suffix := strconv.Itoa(i)
 			uid, slug, from, to := "u-ret-"+suffix, "bob"+suffix, "builder-bob"+suffix, "shared-blue"+suffix
@@ -99,16 +99,30 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 					t.Fatal("changed state on refusal or preview")
 				}
 			}
-			success := scenario == "idle" || scenario == "admin" || scenario == "legacy-admin" || scenario == "advance-first" || scenario == "prepared-explicit"
+			success := scenario == "direct" || scenario == "idle" || scenario == "admin" || scenario == "legacy-admin" || scenario == "advance-first" || scenario == "prepared-explicit"
 			_, err := m.Enqueue(ctx, f.db, f.now, true)
 			if success != (err == nil) {
 				t.Fatal("dry-run", err)
 			}
 			assertUnchanged()
-			if scenario == "idle" {
+			if scenario == "idle" || scenario == "direct" {
 				f.check(f.db.FleetRegistry.Create(ctx, placementRow{"gatewayId": from, "runtime": "gce-vm", "lifecycle": "serving", "createdAt": 1, "release": 1, "helm": placementRow{}, "lastError": placementRow{}, "heartbeat": f.ready(slug), "vmHome": placementRow{"idleActivityAt": 1800, "idleSleep": placementRow{"epoch": 5000}}}))
-				_, err = m.Enqueue(ctx, f.db, f.now, false)
-				assertReleaseHold(t, err)
+				q := leaseCommand{uid: uid, id: "lease", from: "active", to: "returning", operation: m.ID, generation: 19}
+				deps := &ServerDeps{Store: f.db, Now: func() time.Time { return time.UnixMilli(f.now) }}
+				if scenario == "direct" {
+					_, _ = q.apply(ctx, deps, true)
+					preview, e := f.db.FleetRegistry.Get(ctx, from)
+					f.check(e)
+					if preview.VMHome["idleSleep"].(placementRow)["wakeRequestedAt"] != nil {
+						t.Fatal("preview requested wake")
+					}
+					if _, e = q.apply(ctx, deps, false); e == nil {
+						t.Fatal("lease changed before wake")
+					}
+				} else {
+					_, err = m.Enqueue(ctx, f.db, f.now, false)
+					assertReleaseHold(t, err)
+				}
 				assertUnchanged()
 				guest, e := f.db.FleetRegistry.Get(ctx, from)
 				f.check(e)
@@ -116,6 +130,13 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 					t.Fatal("no durable wake before return")
 				}
 				f.check(f.db.FleetRegistry.Patch(ctx, from, placementRow{"vmHome": placementRow{"idleActivityAt": f.now}}, nil))
+				if scenario == "direct" {
+					_, err = q.apply(ctx, deps, false)
+					f.check(err)
+					if user().ActivationLease["status"] != "returning" {
+						t.Fatal("direct return could not retry after wake")
+					}
+				}
 			}
 			out, err := m.Enqueue(ctx, f.db, f.now, false)
 			if !success {

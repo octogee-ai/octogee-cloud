@@ -16,6 +16,57 @@ import (
 )
 
 var errIdleVMChanged = errors.New("idle VM assignment changed")
+var errIdleVMActive = errors.New("VM is no longer idle")
+
+func (d *deploymentReconciler) idleVMDurationMs() int64 {
+	return parsePositiveDurationMs(d.env, "SLEEP_IDLE_MS", time.Duration(loops.DefaultIdleSleepMs)*time.Millisecond).Milliseconds()
+}
+
+// A replacement assignment must never consume the previous guest's replay
+// window. Only retire a receipt for a proven identity change, not a transient
+// readiness or lease fence. Re-read the owner and registry under one snapshot.
+func (d *deploymentReconciler) retireStaleIdleVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) error {
+	id := root.GatewayID
+	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.retire-idle-vm"}, func(tx *platformstate.Store) error {
+		current, err := tx.Gateways.GetRoot(ctx, id)
+		if err != nil {
+			return err
+		}
+		live, err := tx.FleetRegistry.Get(ctx, id)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.Revision != root.Revision || live == nil || live.Revision != rt.Revision {
+			return errIdleVMChanged
+		}
+		s := nestedMap(live.VMHome, "idleSleep")
+		a, err := tx.Gateways.GetAssignment(ctx, id, value(current.OwnerUID))
+		if err != nil {
+			return err
+		}
+		allocation := current.Allocation
+		replaced := s["instanceId"] != live.VM["instanceId"] || s["uid"] != value(current.OwnerUID) || s["slug"] != value(current.BuilderSlug) ||
+			allocation == nil || s["leaseId"] != allocation.LeaseID || number(s["generation"]) != int64(allocation.Generation) ||
+			a == nil || number(s["assignmentEpoch"]) != int64(a.Epoch) || number(s["assignedAt"]) != a.CreatedAt
+		if !replaced || s == nil {
+			return errIdleVMChanged
+		}
+		home := maps.Clone(live.VMHome)
+		delete(home, "idleSleep")
+		delete(home, "idleActivityAt")
+		delete(home, "idleReturnHoldUntil")
+		at := number(home["parkRequestedAt"])
+		if home["returnOperationId"] == nil && s["prepared"] == true && at > 0 && at >= number(s["epoch"]) &&
+			at == number(home["checkpointRequestedAt"]) && (s["checkpointAt"] == nil || number(s["checkpointAt"]) == at) {
+			delete(home, "parkRequestedAt")
+			delete(home, "checkpointRequestedAt")
+			if at == number(home["checkpointAcknowledgedAt"]) && live.VM["status"] == "RUNNING" {
+				delete(home, "checkpointAcknowledgedAt")
+			}
+		}
+		return tx.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": home}, &platformstate.FleetRegistryFence{Revision: live.Revision})
+	})
+}
 
 // Neither a retained instance nor its owner metadata proves that this guest
 // still owns the conversation. Only replay into the exact serving assignment.
@@ -55,6 +106,14 @@ func (d *deploymentReconciler) withIdleVM(ctx context.Context, root platformstat
 			return errIdleVMChanged
 		}
 		if rt.VMHome["idleSleep"] == nil {
+			// Activity can race the schedule lookup. Recheck the deadline
+			// before creating the receipt even if another writer also bumped
+			// the registry revision.
+			now := d.now().UnixMilli()
+			if number(rt.VMHome["idleActivityAt"]) > 0 && (now < number(live.VMHome["idleReturnHoldUntil"]) ||
+				now-max(number(live.VMHome["idleActivityAt"]), number(owner.ActivationLease["lastActiveAt"]), number(owner.ActivationLease["activeAt"])) < d.idleVMDurationMs()) {
+				return errIdleVMActive
+			}
 			ops, err := tx.Journal.ListOperationsForUID(ctx, owner.UID, "", []string{"pending", "running"})
 			if err != nil {
 				return err
@@ -80,8 +139,13 @@ func (d *deploymentReconciler) withIdleVM(ctx context.Context, root platformstat
 
 func (d *deploymentReconciler) finishIdleVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) error {
 	return d.withIdleVM(ctx, root, rt, func(home map[string]any, _ *platformstate.GatewayAssignment) {
-		if nestedMap(home, "idleSleep")["returnRequestedAt"] == nil {
-			home["idleActivityAt"] = d.now().UnixMilli()
+		now := d.now().UnixMilli()
+		if nestedMap(home, "idleSleep")["returnRequestedAt"] != nil {
+			// A return can cancel a checkpoint without changing VM start
+			// time. Give placement a retry window without faking user activity.
+			home["idleReturnHoldUntil"] = now + int64(5*time.Minute/time.Millisecond)
+		} else {
+			home["idleActivityAt"] = max(now, number(home["idleActivityAt"]))
 		}
 		delete(home, "idleSleep")
 	})
@@ -89,7 +153,7 @@ func (d *deploymentReconciler) finishIdleVM(ctx context.Context, root platformst
 
 // Enrolment is per gateway. The root stays running throughout an idle cycle.
 // A paused root has separate operator custody and never auto-starts on chat.
-func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) (bool, error) {
+func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription, rollout bool) (bool, error) {
 	id := root.GatewayID
 	enabled := slices.Contains(strings.Split(d.env["SLEEP_VM_GATEWAYS"], ","), id)
 	s := nestedMap(rt.VMHome, "idleSleep")
@@ -97,9 +161,19 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		if rt.VMHome["idleActivityAt"] != nil {
 			home := maps.Clone(rt.VMHome)
 			delete(home, "idleActivityAt")
+			delete(home, "idleReturnHoldUntil")
 			return true, d.store.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": home}, &platformstate.FleetRegistryFence{Revision: rt.Revision})
 		}
 		return false, nil
+	}
+	if s != nil {
+		assigned, err := d.store.Gateways.GetAssignment(ctx, id, value(root.OwnerUID))
+		if err != nil {
+			return true, err
+		}
+		if !sameIdleVM(root, rt, assigned) {
+			return true, d.retireStaleIdleVM(ctx, root, rt)
+		}
 	}
 	if root.GatewayClass != "isolated" || root.DesiredStatus != "running" ||
 		root.Allocation == nil || root.Allocation.Kind != "disposable-builder" || root.EphemeralWriter != nil ||
@@ -116,8 +190,8 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 			return true, errors.New("VM sleep supervisor unavailable")
 		}
 		last := number(rt.VMHome["idleActivityAt"])
-		idle := parsePositiveDurationMs(d.env, "SLEEP_IDLE_MS", time.Duration(loops.DefaultIdleSleepMs)*time.Millisecond).Milliseconds()
-		if last != 0 && now-max(last, number(rt.VM["startedAt"])) < idle {
+		idle := d.idleVMDurationMs()
+		if now < number(rt.VMHome["idleReturnHoldUntil"]) || last != 0 && now-max(last, number(rt.VM["startedAt"])) < idle {
 			return false, nil
 		}
 		owner, err := d.store.Users.Get(ctx, value(root.OwnerUID))
@@ -143,11 +217,16 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		// Persist the replay floor before disconnecting. An inbound post can
 		// now set wakeRequestedAt even during the supervisor round trip.
 		err = d.withIdleVM(ctx, root, rt, func(h map[string]any, a *platformstate.GatewayAssignment) {
+			delete(h, "idleReturnHoldUntil")
 			h["idleSleep"] = map[string]any{
+				"stage": "requested",
 				"epoch": now, "uid": a.UID, "slug": a.Slug, "assignmentEpoch": a.Epoch, "assignedAt": a.CreatedAt,
 				"leaseId": root.Allocation.LeaseID, "generation": root.Allocation.Generation, "instanceId": vm.ID, "nextWakeAt": next,
 			}
 		})
+		if errors.Is(err, errIdleVMActive) {
+			return true, nil
+		}
 		if err != nil {
 			return true, err
 		}
@@ -160,21 +239,37 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 		}
 		s = nestedMap(rt.VMHome, "idleSleep")
 	}
-	assigned, err := d.store.Gateways.GetAssignment(ctx, id, value(root.OwnerUID))
-	if err != nil {
-		return true, err
-	}
 	owner, err := d.store.Users.Get(ctx, value(root.OwnerUID))
 	if err != nil {
 		return true, err
 	}
-	if !sameIdleVM(root, rt, assigned) || d.vmSleep == nil || !leaseCurrent(root, owner) || checkVMStorage(root, owner) != nil {
+	if s == nil || d.vmSleep == nil || !leaseCurrent(root, owner) || checkVMStorage(root, owner) != nil {
 		return true, errIdleVMChanged
 	}
 	epoch := number(s["epoch"])
 	next := number(s["nextWakeAt"])
-	wake := !enabled || s["wakeRequestedAt"] != nil || next > 0 && now >= next ||
+	wake := rollout || !enabled || s["wakeRequestedAt"] != nil || next > 0 && now >= next ||
 		owner.ActivationLease["returnRequestedAt"] != nil || number(owner.ActivationLease["lastActiveAt"]) >= epoch
+	if s["stage"] == "requested" {
+		if wake || now-epoch >= 90_000 {
+			return true, d.finishIdleVM(ctx, root, rt)
+		}
+		// Commit the start before the RPC. A crash after this point is an
+		// uncertain preparation and needs resume even if the response was lost.
+		var cancelled bool
+		if err := d.withIdleVM(ctx, root, rt, func(home map[string]any, _ *platformstate.GatewayAssignment) {
+			intent := nestedMap(home, "idleSleep")
+			cancelled = intent["wakeRequestedAt"] != nil
+			if !cancelled {
+				intent["stage"] = "preparing"
+			}
+		}); err != nil {
+			return true, err
+		}
+		if cancelled {
+			return true, d.finishIdleVM(ctx, root, rt)
+		}
+	}
 	if rt.VMHome["parkRequestedAt"] != nil {
 		if vm.Status == "RUNNING" && s["wakeRequestedAt"] == nil && (wake || now-epoch > 90_000) {
 			return true, d.store.FleetRegistry.RequestIdleVMWake(ctx, id, now)
@@ -195,7 +290,7 @@ func (d *deploymentReconciler) reconcileIdleVM(ctx context.Context, root platfor
 	if err := d.withIdleVM(ctx, root, rt, nil); err != nil {
 		return true, err
 	}
-	target := sleepdriver.GatewaySleepTarget{GatewayID: id, SleepEpoch: epoch, PreviousOrigin: "http://" + vm.InternalIP}
+	target := sleepdriver.GatewaySleepTarget{GatewayID: id, SleepEpoch: max(epoch, number(s["wakeEpoch"])), PreviousOrigin: "http://" + vm.InternalIP}
 	if s["prepared"] != true && !wake && now-epoch < 90_000 {
 		return true, d.prepareIdleVM(ctx, root, rt, target)
 	}
@@ -220,10 +315,12 @@ func (d *deploymentReconciler) prepareIdleVM(ctx context.Context, root platforms
 	}
 	return d.withIdleVM(ctx, root, rt, func(h map[string]any, _ *platformstate.GatewayAssignment) {
 		intent := nestedMap(h, "idleSleep")
+		delete(intent, "stage")
 		intent["prepared"] = true
 		intent["lastSeenPostByChannel"] = resp.LastSeenPostByChannel
 		if intent["wakeRequestedAt"] == nil {
 			at := d.now().UnixMilli()
+			intent["checkpointAt"] = at
 			h["checkpointRequestedAt"], h["parkRequestedAt"] = at, at
 		}
 	})
@@ -253,7 +350,7 @@ func (d *deploymentReconciler) postWakeIdleVM(ctx context.Context, root platform
 	}
 	resp, err := d.vmSleep.PostWake(ctx, target.PreviousOrigin, target, sleepdriver.PostWakeRequest{
 		GatewayID: id, Epoch: epoch, WakeMode: platformstate.WakeModeSnapshot,
-		SleptAtMs: epoch, WokeAtMs: wokeAt, LastSeenPostByChannel: seen,
+		SleptAtMs: number(s["epoch"]), WokeAtMs: wokeAt, LastSeenPostByChannel: seen,
 	})
 	if err != nil {
 		return err

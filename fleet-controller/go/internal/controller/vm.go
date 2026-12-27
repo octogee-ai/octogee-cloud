@@ -217,6 +217,13 @@ func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platfor
 		instance := maps.Clone(rt.VMInstance)
 		instance["replicas"] = 1
 		patch["vmInstance"] = instance
+		if intent := nestedMap(rt.VMHome, "idleSleep"); intent["wokeAt"] != nil {
+			// A second suspension invalidates the old cron upper bound and
+			// the supervisor's per-epoch wake cache. Keep the replay floor.
+			intent["wakeEpoch"] = max(number(intent["epoch"]), number(intent["wakeEpoch"]), d.now().UnixMilli()) + 1
+			delete(intent, "wokeAt")
+			patch["vmHome"] = rt.VMHome
+		}
 	}
 	if len(patch) == 1 && reflect.DeepEqual(state, rt.VM) {
 		return nil
@@ -237,7 +244,14 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 	if err != nil {
 		return err
 	}
-	if handled, err := d.reconcileIdleVM(ctx, root, rt, vm); handled || err != nil {
+	// Finish recovery against the pinned live release before staging a
+	// rollout. Only this observation uses the old release. The persistent
+	// desired release remains unchanged.
+	rollout := rt.VMHome["idleSleep"] != nil && root.LiveRelease != nil && rt.Release == *root.LiveRelease && rt.Release != root.DesiredRelease
+	if rollout {
+		root.DesiredRelease = rt.Release
+	}
+	if handled, err := d.reconcileIdleVM(ctx, root, rt, vm, rollout); handled || err != nil {
 		return err
 	}
 	if candidate := nestedMap(rt.VMHome, "durableRebuildCandidate"); candidate["phase"] == "preparing" {
@@ -416,6 +430,9 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 	}
 	if err := d.recordVM(ctx, root, vm, action); err != nil {
 		return err
+	}
+	if rollout {
+		return nil
 	}
 	if root.LiveRelease == nil && rt.Lifecycle == "provisioning" && rt.Release == 0 {
 		if vm.Status != "RUNNING" {

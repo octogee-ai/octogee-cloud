@@ -324,17 +324,8 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 				if err := m.bindReturn(ctx, tx, u, source, rows[0], now, true); err != nil {
 					return "", err
 				}
-				if !dry {
-					// This is not user activity. A new activity timestamp would
-					// reset the idle deadline and postpone a cold return.
-					intent, ok := rt.VMHome["idleSleep"].(map[string]any)
-					if !ok {
-						return refuse("migration endpoints not settled")
-					}
-					intent["wakeRequestedAt"], intent["returnRequestedAt"] = now, now
-					if err := tx.FleetRegistry.Patch(ctx, m.From, map[string]any{"vmHome": rt.VMHome}, &platformstate.FleetRegistryFence{Revision: rt.Revision}); err != nil {
-						return "", err
-					}
+				if err := requestReturnWake(ctx, tx, rt, now, dry); err != nil {
+					return "", err
 				}
 				return "awaiting-vm-wake", nil
 			}
