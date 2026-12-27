@@ -13,6 +13,33 @@ import (
 	"testing"
 )
 
+func fsSupportsSetgid(t *testing.T) bool {
+	t.Helper()
+	probe := t.TempDir()
+	if err := os.Chmod(probe, os.ModeSetgid|0o770); err != nil {
+		return false
+	}
+	info, err := os.Stat(probe)
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeSetgid != 0
+}
+
+func assertSharedDirMode(t *testing.T, dir string, checkSetgid bool) {
+	t.Helper()
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat %s: %v", dir, err)
+	}
+	if info.Mode().Perm() != 0o770 {
+		t.Fatalf("%s perm = %04o, want 0770", dir, info.Mode().Perm())
+	}
+	if checkSetgid && info.Mode()&os.ModeSetgid == 0 {
+		t.Fatalf("%s mode = %v, want setgid bit (02770)", dir, info.Mode())
+	}
+}
+
 func scratchVolFixture(owner string, name string) map[string]any {
 	full, _ := ScratchVolumeName(owner, name)
 	return map[string]any{
@@ -345,15 +372,13 @@ func TestPrepareScratchVolumesMigratesContentsOnOwnerChange(t *testing.T) {
 	if err := RunScratchMigrationCLI([]string{localSpec}); err != nil {
 		t.Fatalf("RunScratchMigrationCLI failed: %v", err)
 	}
-	if info, err := os.Stat(privDir); err != nil {
-		t.Fatalf("stat privDir: %v", err)
-	} else if info.Mode().Perm() != 0o770 {
-		t.Fatalf("privDir perm = %04o, want 0770", info.Mode().Perm())
-	}
+	checkSetgid := fsSupportsSetgid(t)
+	assertSharedDirMode(t, scratchDir, checkSetgid)
+	assertSharedDirMode(t, privDir, checkSetgid)
 	if info, err := os.Stat(privFile); err != nil {
 		t.Fatalf("stat privFile: %v", err)
-	} else if info.Mode().Perm() != 0o640 {
-		t.Fatalf("privFile perm = %04o, want 0640", info.Mode().Perm())
+	} else if info.Mode().Perm() != 0o660 {
+		t.Fatalf("privFile perm = %04o, want 0660", info.Mode().Perm())
 	}
 	if info, err := os.Stat(outsideFile); err != nil {
 		t.Fatalf("stat outsideFile: %v", err)
@@ -516,11 +541,9 @@ func TestMigrateScratchDirRejectsConcurrentSymlinkSwap(t *testing.T) {
 	if info, err := os.Stat(outsideSubdir); err != nil || info.Mode().Perm() != 0o700 {
 		t.Fatalf("outsideSubdir perm mutated through swapped symlink: err=%v mode=%04o", err, info.Mode().Perm())
 	}
-	if info, err := os.Stat(privDir); err != nil || info.Mode().Perm() != 0o770 {
-		t.Fatalf("privDir perm = %04o (err=%v), want 0770", info.Mode().Perm(), err)
-	}
-	if info, err := os.Stat(privFile); err != nil || info.Mode().Perm() != 0o640 {
-		t.Fatalf("privFile perm = %04o (err=%v), want 0640", info.Mode().Perm(), err)
+	assertSharedDirMode(t, privDir, fsSupportsSetgid(t))
+	if info, err := os.Stat(privFile); err != nil || info.Mode().Perm() != 0o660 {
+		t.Fatalf("privFile perm = %04o (err=%v), want 0660", info.Mode().Perm(), err)
 	}
 
 	// Root itself being a symlink must be rejected and leave the target untouched.
@@ -534,4 +557,122 @@ func TestMigrateScratchDirRejectsConcurrentSymlinkSwap(t *testing.T) {
 	if info, err := os.Stat(outsideSubdir); err != nil || info.Mode().Perm() != 0o700 {
 		t.Fatalf("outsideSubdir perm mutated through symlink root: err=%v mode=%04o", err, info.Mode().Perm())
 	}
+}
+
+func TestMigrateScratchDirSharedPermissionsAndSetgid(t *testing.T) {
+	if got := sharedDirRootMode(0o770); got != 0o2770 {
+		t.Fatalf("sharedDirRootMode(0770) = %04o, want 02770", got)
+	}
+	if got := sharedDirRootMode(0o700); got != 0o0700 {
+		t.Fatalf("sharedDirRootMode(0700) = %04o, want 00700", got)
+	}
+	if got := sharedEntryMode(true, 0o700); got != 0o2770 {
+		t.Fatalf("sharedEntryMode(dir, 0700) = %04o, want 02770", got)
+	}
+	if got := sharedEntryMode(false, 0o600); got != 0o0660 {
+		t.Fatalf("sharedEntryMode(file, 0600) = %04o, want 00660", got)
+	}
+	if got := sharedEntryMode(false, 0o644); got != 0o0664 {
+		t.Fatalf("sharedEntryMode(file, 0644) = %04o, want 00664", got)
+	}
+	if got := sharedEntryMode(false, 0o400); got != 0o0440 {
+		t.Fatalf("sharedEntryMode(file, 0400) = %04o, want 00440", got)
+	}
+
+	scratchDir := t.TempDir()
+	subDir := filepath.Join(scratchDir, "edge-sub")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name     string
+		initMode os.FileMode
+		wantPerm os.FileMode
+	}{
+		{"private-writable.txt", 0o600, 0o660},
+		{"default-writable.txt", 0o644, 0o664},
+		{"readonly.txt", 0o400, 0o440},
+	}
+	for _, tc := range cases {
+		p := filepath.Join(subDir, tc.name)
+		if err := os.WriteFile(p, []byte("x"), tc.initMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, tc.initMode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	checkSetgid := fsSupportsSetgid(t)
+	uid, gid := os.Getuid(), os.Getgid()
+	// Run twice to verify rerunning shared migration (e.g. across container restarts)
+	// preserves secondary-consumer write access and setgid inheritance.
+	for run := 1; run <= 2; run++ {
+		if err := MigrateScratchDir(scratchDir, uid, gid, 0o770); err != nil {
+			t.Fatalf("run %d MigrateScratchDir: %v", run, err)
+		}
+		for _, dir := range []string{scratchDir, subDir} {
+			assertSharedDirMode(t, dir, checkSetgid)
+		}
+		for _, tc := range cases {
+			p := filepath.Join(subDir, tc.name)
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatalf("run %d stat %s: %v", run, tc.name, err)
+			}
+			if info.Mode().Perm() != tc.wantPerm {
+				t.Fatalf("run %d %s perm = %04o, want %04o", run, tc.name, info.Mode().Perm(), tc.wantPerm)
+			}
+		}
+	}
+}
+
+func TestMigrateScratchDirDetectsConcurrentFileCreation(t *testing.T) {
+	uid, gid := os.Getuid(), os.Getgid()
+
+	t.Run("catches and migrates file created during traversal", func(t *testing.T) {
+		dir := t.TempDir()
+		initial := filepath.Join(dir, "initial.txt")
+		if err := os.WriteFile(initial, []byte("a"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		late := filepath.Join(dir, "late.txt")
+		created := false
+		err := migrateScratchDirWithHook(dir, uid, gid, 0o770, func(relPath string) {
+			if relPath == "initial.txt" && !created {
+				created = true
+				_ = os.WriteFile(late, []byte("b"), 0o600)
+			}
+		})
+		if err != nil {
+			t.Fatalf("migrateScratchDirWithHook: %v", err)
+		}
+		if !created {
+			t.Fatal("expected hook to create late.txt")
+		}
+		for _, p := range []string{initial, late} {
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatalf("stat %s: %v", p, err)
+			}
+			if info.Mode().Perm() != 0o660 {
+				t.Fatalf("%s perm = %04o, want 0660", p, info.Mode().Perm())
+			}
+		}
+	})
+
+	t.Run("errors when active writer keeps creating files past max passes", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "seed.txt"), []byte("a"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		seq := 0
+		err := migrateScratchDirWithHook(dir, uid, gid, 0o770, func(string) {
+			seq++
+			_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("stream-%d.txt", seq)), []byte("x"), 0o600)
+		})
+		if err == nil || !strings.Contains(err.Error(), "changed concurrently during migration") {
+			t.Fatalf("expected concurrent write error, got %v", err)
+		}
+	})
 }

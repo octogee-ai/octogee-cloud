@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -115,6 +116,8 @@ type VmAgentDeps struct {
 
 	identityMu     sync.Mutex
 	cachedIdentity *InstanceIdentity
+
+	vncAuthMu sync.Mutex
 }
 
 func (d *VmAgentDeps) brokerDeps() BrokerClientDeps {
@@ -373,6 +376,8 @@ func SyncDesktopVNCAuth(deps *VmAgentDeps) error {
 	if deps == nil || deps.Fs == nil || strings.TrimSpace(deps.DesktopVNCAuthTargetDir) == "" {
 		return nil
 	}
+	deps.vncAuthMu.Lock()
+	defer deps.vncAuthMu.Unlock()
 	targetDir := strings.TrimRight(strings.TrimSpace(deps.DesktopVNCAuthTargetDir), "/")
 	if err := deps.Fs.Mkdir(targetDir); err != nil {
 		return err
@@ -420,31 +425,9 @@ func EnsureSudoPrivilegeMode(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) 
 		identityFile = defaultBuilderIdentityFile
 	}
 	allow := bundle != nil && bundle.AllowPasswordlessSudo
-	for _, target := range []string{modeFile, identityFile} {
-		if dir := path.Dir(target); dir != "" && dir != "." {
-			if err := deps.Fs.Mkdir(dir); err != nil {
-				return err
-			}
-			if err := deps.Fs.Chown(dir, 0, 0); err != nil {
-				return err
-			}
-			if err := deps.Fs.Chmod(dir, 0o755); err != nil {
-				return err
-			}
-		}
-	}
 	modeContent := "false\n"
 	if allow {
 		modeContent = "true\n"
-	}
-	if err := deps.Fs.WriteFile(modeFile, modeContent, 0o644); err != nil {
-		return err
-	}
-	if err := deps.Fs.Chown(modeFile, 0, 0); err != nil {
-		return err
-	}
-	if err := deps.Fs.Chmod(modeFile, 0o644); err != nil {
-		return err
 	}
 
 	var gwID, ownerUID string
@@ -469,13 +452,40 @@ func EnsureSudoPrivilegeMode(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) 
 	if err != nil {
 		return err
 	}
-	if err := deps.Fs.WriteFile(identityFile, string(identPayload)+"\n", 0o644); err != nil {
+
+	writeRootFile := func(target, content string) error {
+		if dir := path.Dir(target); dir != "" && dir != "." {
+			if err := deps.Fs.Mkdir(dir); err != nil {
+				return err
+			}
+			if err := deps.Fs.Chown(dir, 0, 0); err != nil {
+				return err
+			}
+			if err := deps.Fs.Chmod(dir, 0o755); err != nil {
+				return err
+			}
+		}
+		if err := deps.Fs.WriteFile(target, content, 0o644); err != nil {
+			return err
+		}
+		if err := deps.Fs.Chown(target, 0, 0); err != nil {
+			return err
+		}
+		return deps.Fs.Chmod(target, 0o644)
+	}
+
+	// Install builder-identity.json before enabling passwordless sudo, and keep
+	// revoke-first ordering when disabling it.
+	if allow {
+		if err := writeRootFile(identityFile, string(identPayload)+"\n"); err != nil {
+			return err
+		}
+		return writeRootFile(modeFile, modeContent)
+	}
+	if err := writeRootFile(modeFile, modeContent); err != nil {
 		return err
 	}
-	if err := deps.Fs.Chown(identityFile, 0, 0); err != nil {
-		return err
-	}
-	return deps.Fs.Chmod(identityFile, 0o644)
+	return writeRootFile(identityFile, string(identPayload)+"\n")
 }
 
 func writePrivateToken(deps *VmAgentDeps, dir, file, content string, uid, gid int, dirMode, fileMode os.FileMode) error {
@@ -550,7 +560,212 @@ func WriteTokens(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntim
 	return nil
 }
 
+type volumeQuiescer struct {
+	deps        *VmAgentDeps
+	bundle      *GatewayVmRuntimeBundle
+	planByName  map[string]DockerContainerSpec
+	stopped     map[string]bool
+	stoppedList []DockerContainerSpec
+}
+
+func newVolumeQuiescer(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, plan *BundlePlan) *volumeQuiescer {
+	if plan == nil {
+		return nil
+	}
+	byName := make(map[string]DockerContainerSpec, len(plan.Services))
+	for _, svc := range plan.Services {
+		byName[svc.Name] = svc
+	}
+	return &volumeQuiescer{
+		deps:       deps,
+		bundle:     bundle,
+		planByName: byName,
+		stopped:    make(map[string]bool),
+	}
+}
+
+func (q *volumeQuiescer) stopContainers(ctx context.Context, containerNames []string) error {
+	if q == nil || q.bundle == nil || len(containerNames) == 0 {
+		return nil
+	}
+	var toStop []DockerContainerSpec
+	seen := make(map[string]bool, len(containerNames))
+	for _, name := range containerNames {
+		if q.stopped[name] || seen[name] {
+			continue
+		}
+		seen[name] = true
+		spec, ok := q.planByName[name]
+		if !ok {
+			continue
+		}
+		insp, err := InspectContainer(ctx, q.deps.Engine, name)
+		if err != nil {
+			return err
+		}
+		if insp == nil || insp.State == nil || !insp.State.Running {
+			continue
+		}
+		toStop = append(toStop, spec)
+	}
+	if len(toStop) == 0 {
+		return nil
+	}
+	if err := holdGatewayForReplacement(ctx, q.deps, q.bundle, toStop); err != nil {
+		return err
+	}
+	for _, spec := range toStop {
+		if err := RemoveContainer(ctx, q.deps.Engine, spec.Name); err != nil {
+			return err
+		}
+		q.stopped[spec.Name] = true
+		q.stoppedList = append(q.stoppedList, spec)
+	}
+	return nil
+}
+
+func (q *volumeQuiescer) stopConsumers(ctx context.Context, volumeNames []string) error {
+	if q == nil || q.bundle == nil || len(volumeNames) == 0 {
+		return nil
+	}
+	want := make(map[string]bool, len(volumeNames))
+	for _, name := range volumeNames {
+		want[name] = true
+	}
+	var names []string
+	for _, c := range q.bundle.Containers {
+		for _, m := range c.Mounts {
+			if want[m.Volume] {
+				names = append(names, ContainerName(c.Name))
+				break
+			}
+		}
+	}
+	return q.stopContainers(ctx, names)
+}
+
+func (q *volumeQuiescer) restartStopped(ctx context.Context) error {
+	if q == nil || len(q.stoppedList) == 0 {
+		return nil
+	}
+	return replaceContainersConcurrently(ctx, q.deps, q.bundle.Version, "restarting", q.stoppedList)
+}
+
+func isOSAgentFs(afs AgentFs) bool {
+	switch afs.(type) {
+	case osAgentFs, *osAgentFs:
+		return true
+	default:
+		return false
+	}
+}
+
+func migrateAgentFsDir(afs AgentFs, rootDir string, uid, gid int, dirMode os.FileMode) error {
+	groupShared := dirMode&0o070 == 0o070
+	rootPerm := dirMode.Perm()
+	if groupShared || dirMode&os.ModeSetgid != 0 {
+		rootPerm |= os.ModeSetgid
+	}
+	var walk func(dir string) error
+	walk = func(dir string) error {
+		entries, err := afs.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, name := range entries {
+			child := dir + "/" + name
+			info, err := afs.Lstat(child)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return err
+			}
+			mode := info.Mode()
+			if mode&os.ModeSymlink != 0 {
+				continue
+			}
+			if !info.IsDir() && !mode.IsRegular() {
+				continue
+			}
+			if err := afs.Chown(child, uid, gid); err != nil {
+				return err
+			}
+			if groupShared {
+				cur := mode.Perm() | (mode & (os.ModeSetuid | os.ModeSetgid | os.ModeSticky))
+				var want os.FileMode
+				if info.IsDir() {
+					want = cur | os.ModeSetgid | 0o070
+				} else if cur&0o200 != 0 {
+					want = cur | 0o060
+				} else {
+					want = cur | 0o040
+				}
+				if want != cur {
+					if err := afs.Chmod(child, want); err != nil {
+						return err
+					}
+				}
+			}
+			if info.IsDir() {
+				if err := walk(child); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(rootDir); err != nil {
+		return err
+	}
+	if err := afs.Chown(rootDir, uid, gid); err != nil {
+		return err
+	}
+	return afs.Chmod(rootDir, rootPerm)
+}
+
+func ensureHostDir(afs AgentFs, dir string, uid, gid int, dirMode os.FileMode, forceShared bool, beforeMigrate func() error) error {
+	if preInfo, preErr := afs.Lstat(dir); preErr == nil {
+		if preInfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("volume directory %s must not be a symlink", dir)
+		}
+	} else if !errors.Is(preErr, os.ErrNotExist) {
+		return preErr
+	}
+	if err := afs.Mkdir(dir); err != nil {
+		return err
+	}
+	groupShared := dirMode&0o070 == 0o070
+	if isOSAgentFs(afs) {
+		info, err := afs.Lstat(dir)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("volume path %s is not a directory", dir)
+		}
+		wantPosix := sharedDirRootMode(dirMode)
+		st, ok := info.Sys().(*syscall.Stat_t)
+		metaMismatch := !ok || int(st.Uid) != uid || int(st.Gid) != gid || (uint32(st.Mode)&0o7777) != wantPosix
+		if metaMismatch || (groupShared && forceShared) {
+			if beforeMigrate != nil {
+				if err := beforeMigrate(); err != nil {
+					return err
+				}
+			}
+			return MigrateScratchDir(dir, uid, gid, dirMode)
+		}
+		return nil
+	}
+	return migrateAgentFsDir(afs, dir, uid, gid, dirMode)
+}
+
 func EnsureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, vmID string) error {
+	return ensureVolumes(ctx, deps, bundle, vmID, nil, true)
+}
+
+func ensureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, vmID string, plan *BundlePlan, forceShared bool) error {
+	quiescer := newVolumeQuiescer(deps, bundle, plan)
 	var ephemeralNames []string
 	for _, vol := range bundle.Volumes {
 		if vol.Kind == "ephemeral" {
@@ -605,6 +820,9 @@ func EnsureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 					}
 					return nil
 				},
+				BeforeMigrate: func(migrateCtx context.Context) error {
+					return quiescer.stopConsumers(migrateCtx, selected)
+				},
 			})
 			if err != nil {
 				return err
@@ -619,33 +837,31 @@ func EnsureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 		if err != nil {
 			return err
 		}
-		if err := deps.Fs.Mkdir(dir); err != nil {
-			return err
-		}
 		uid, gid, dirMode, _ := volumeOwnerIDs(bundle, volume.Name)
-		if err := deps.Fs.Chown(dir, uid, gid); err != nil {
-			return err
-		}
-		if err := deps.Fs.Chmod(dir, dirMode); err != nil {
+		volName := volume.Name
+		if err := ensureHostDir(deps.Fs, dir, uid, gid, dirMode, forceShared, func() error {
+			return quiescer.stopConsumers(ctx, []string{volName})
+		}); err != nil {
 			return err
 		}
 	}
+	x11 := bundle != nil && bundle.Desktop != nil && *bundle.Desktop == "x11"
 	for _, c := range bundle.Containers {
 		if c.Name == "gateway" {
 			documents := deps.StateRoot + "/desktop-home/Documents"
-			if err := deps.Fs.Mkdir(documents); err != nil {
-				return err
+			docUID, docGID, docMode := GatewayUID, DesktopGID, os.FileMode(0o770)
+			if x11 {
+				docUID, docGID, docMode = DesktopUID, DesktopGID, 0o700
 			}
-			if err := deps.Fs.Chown(documents, DesktopUID, GatewayGID); err != nil {
-				return err
-			}
-			if err := deps.Fs.Chmod(documents, 0o770); err != nil {
+			if err := ensureHostDir(deps.Fs, documents, docUID, docGID, docMode, forceShared, func() error {
+				return quiescer.stopContainers(ctx, []string{ContainerName("gateway")})
+			}); err != nil {
 				return err
 			}
 			break
 		}
 	}
-	return nil
+	return quiescer.restartStopped(ctx)
 }
 
 func EnsureOpenShellState(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) (*MaterializedOpenShellState, error) {
@@ -1220,6 +1436,10 @@ func holdGatewayForReplacement(ctx context.Context, deps *VmAgentDeps, bundle *G
 }
 
 func ApplyBundle(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, plan BundlePlan) error {
+	return applyBundle(ctx, deps, bundle, plan, nil)
+}
+
+func applyBundle(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, plan BundlePlan, prepareVolumes func() error) error {
 	if err := ensureImages(ctx, deps, ImagesToPull(bundle)); err != nil {
 		return err
 	}
@@ -1233,6 +1453,11 @@ func ApplyBundle(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntim
 	}
 	if err := RestoreHomeIfEmpty(ctx, deps, bundle); err != nil {
 		return err
+	}
+	if prepareVolumes != nil {
+		if err := prepareVolumes(); err != nil {
+			return err
+		}
 	}
 	if err := WriteBundleUserClaim(deps, bundle); err != nil {
 		return err
@@ -1286,6 +1511,10 @@ func replaceContainersConcurrently(ctx context.Context, deps *VmAgentDeps, versi
 }
 
 func ApplyServices(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, services []DockerContainerSpec) error {
+	return applyServices(ctx, deps, bundle, services, nil)
+}
+
+func applyServices(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, services []DockerContainerSpec, prepareVolumes func() error) error {
 	seen := make(map[string]bool)
 	var imgs []string
 	for _, svc := range services {
@@ -1310,6 +1539,16 @@ func ApplyServices(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 	}
 	if err := holdGatewayForReplacement(ctx, deps, bundle, services); err != nil {
 		return err
+	}
+	if prepareVolumes != nil {
+		for _, svc := range services {
+			if err := RemoveContainer(ctx, deps.Engine, svc.Name); err != nil {
+				return err
+			}
+		}
+		if err := prepareVolumes(); err != nil {
+			return err
+		}
 	}
 	return replaceContainersConcurrently(ctx, deps, bundle.Version, "replacing", services)
 }
@@ -1803,11 +2042,15 @@ func applyDecision(
 	}
 	deps.Log(fmt.Sprintf("[vm-agent] converging to bundle %s (running: %s; %s)", bundle.Version, joinComma(runningVersions), action))
 	if decision.Kind == "full" {
-		if err := ApplyBundle(ctx, deps, bundle, plan); err != nil {
+		if err := applyBundle(ctx, deps, bundle, plan, func() error {
+			return ensureVolumes(ctx, deps, bundle, vmID, &plan, true)
+		}); err != nil {
 			return err
 		}
 	} else {
-		if err := ApplyServices(ctx, deps, bundle, decision.Services); err != nil {
+		if err := applyServices(ctx, deps, bundle, decision.Services, func() error {
+			return ensureVolumes(ctx, deps, bundle, vmID, &plan, false)
+		}); err != nil {
 			return err
 		}
 	}
@@ -1902,14 +2145,6 @@ func ConvergeOnce(
 	if err != nil {
 		return state, err
 	}
-	if err := EnsureVolumes(ctx, deps, bundle, identity.InstanceID); err != nil {
-		return state, err
-	}
-	if bundle.AllowPasswordlessSudo && (deps.SudoModeFile != "" || deps.BuilderIdentityFile != "") {
-		if err := EnsureSudoPrivilegeMode(deps, bundle); err != nil {
-			return state, err
-		}
-	}
 	if deps.DesktopVNCAuthTargetDir != "" {
 		if err := SyncDesktopVNCAuth(deps); err != nil {
 			return state, err
@@ -1966,6 +2201,15 @@ func ConvergeOnce(
 	}
 	if decision.Kind != "steady" {
 		if err := applyDecision(ctx, deps, bundle, plan, decision, running, identity.InstanceID); err != nil {
+			return state, err
+		}
+	} else {
+		if err := ensureVolumes(ctx, deps, bundle, identity.InstanceID, &plan, false); err != nil {
+			return state, err
+		}
+	}
+	if bundle.AllowPasswordlessSudo && (deps.SudoModeFile != "" || deps.BuilderIdentityFile != "") {
+		if err := EnsureSudoPrivilegeMode(deps, bundle); err != nil {
 			return state, err
 		}
 	}

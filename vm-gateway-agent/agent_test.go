@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -805,7 +807,12 @@ func TestAgentConvergenceBehaviors(t *testing.T) {
 	})
 
 	t.Run("headroom checks, preloaded images, per-registry credentials, and secret-ref 404", func(t *testing.T) {
+		imgRef := "registry.example/actual:deadbee@sha256:" + strings.Repeat("a", 64)
 		lowBundle := bundleFixture()
+		lowBundle.Init.Image = imgRef
+		for i := range lowBundle.Containers {
+			lowBundle.Containers[i].Image = imgRef
+		}
 		lowBundle.Volumes = append(lowBundle.Volumes, GatewayVmRuntimeVolume{Name: "builder-cache", Kind: "ephemeral"})
 		hLow := newAgentHarness(func() (int, any) { return runtimeReplyBody(lowBundle, nil) }, newAtomicClock(1_000), nil, nil, func(string) (GatewayVmDiskSample, error) {
 			return GatewayVmDiskSample{SizeBytes: agentTestDisk.SizeBytes, FreeBytes: 1024 * 1024 * 1024}, nil
@@ -814,7 +821,6 @@ func TestAgentConvergenceBehaviors(t *testing.T) {
 			t.Fatalf("expected boot headroom refusal, got %v", err)
 		}
 
-		imgRef := "registry.example/actual:deadbee@sha256:" + strings.Repeat("a", 64)
 		preBundle := bundleFixture()
 		preBundle.Init.Image = imgRef
 		for i := range preBundle.Containers {
@@ -1941,8 +1947,8 @@ func TestEnsureVolumesTightensEmptyDirFrom0770To0700(t *testing.T) {
 	if err := EnsureVolumes(t.Context(), h.d, sharedBundle, "vm-1"); err != nil {
 		t.Fatalf("EnsureVolumes shared: %v", err)
 	}
-	if got := h.afs.chmods[dir]; got != 0o770 {
-		t.Fatalf("shared emptyDir mode = %o, want 0770", got)
+	if got := h.afs.chmods[dir]; got != os.ModeSetgid|0o770 {
+		t.Fatalf("shared emptyDir mode = %v, want %v", got, os.ModeSetgid|0o770)
 	}
 
 	singleBundle := &GatewayVmRuntimeBundle{
@@ -2122,4 +2128,553 @@ func TestVolumeOwnerIDsAllConsumerCombinations(t *testing.T) {
 			}
 		}
 	}
+}
+
+type hookedAgentFs struct {
+	AgentFs
+	readFileFn  func(p string) (*string, error)
+	writeFileFn func(p, content string, mode os.FileMode) error
+	lstatFn     func(p string) (fs.FileInfo, error)
+	chownFn     func(p string, uid, gid int) error
+}
+
+func (f *hookedAgentFs) ReadFile(p string) (*string, error) {
+	if f.readFileFn != nil {
+		return f.readFileFn(p)
+	}
+	return f.AgentFs.ReadFile(p)
+}
+
+func (f *hookedAgentFs) WriteFile(p, content string, mode os.FileMode) error {
+	if f.writeFileFn != nil {
+		return f.writeFileFn(p, content, mode)
+	}
+	return f.AgentFs.WriteFile(p, content, mode)
+}
+
+func (f *hookedAgentFs) Lstat(p string) (fs.FileInfo, error) {
+	if f.lstatFn != nil {
+		return f.lstatFn(p)
+	}
+	return f.AgentFs.Lstat(p)
+}
+
+func (f *hookedAgentFs) Chown(p string, uid, gid int) error {
+	if f.chownFn != nil {
+		return f.chownFn(p, uid, gid)
+	}
+	return f.AgentFs.Chown(p, uid, gid)
+}
+
+func TestEnsureSudoPrivilegeModeOrdersIdentityAndMode(t *testing.T) {
+	cases := []struct {
+		name         string
+		initialMode  string
+		allow        bool
+		wantMode     string
+		wantModeFile bool
+	}{
+		{
+			name:         "enabling fails identity write leaves absent mode unset",
+			initialMode:  "",
+			allow:        true,
+			wantModeFile: false,
+		},
+		{
+			name:         "enabling fails identity write keeps false mode",
+			initialMode:  "false\n",
+			allow:        true,
+			wantMode:     "false\n",
+			wantModeFile: true,
+		},
+		{
+			name:         "disabling revokes mode before identity write failure",
+			initialMode:  "true\n",
+			allow:        false,
+			wantMode:     "false\n",
+			wantModeFile: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAgentHarness(nil, nil, nil, nil, nil, "")
+			h.d.SudoModeFile = h.d.StateRoot + "/run-octogee/allow-passwordless-sudo"
+			h.d.BuilderIdentityFile = h.d.StateRoot + "/run-octogee/builder-identity.json"
+			if tc.initialMode != "" {
+				h.afs.files[h.d.SudoModeFile] = fakeAgentFile{content: tc.initialMode, mode: 0o644}
+			}
+			h.d.Fs = &hookedAgentFs{
+				AgentFs: h.afs,
+				writeFileFn: func(p, content string, mode os.FileMode) error {
+					if p == h.d.BuilderIdentityFile {
+						return errors.New("disk full writing builder-identity")
+					}
+					return h.afs.WriteFile(p, content, mode)
+				},
+			}
+			b := homeBundleFixture()
+			b.AllowPasswordlessSudo = tc.allow
+
+			err := EnsureSudoPrivilegeMode(h.d, b)
+			if err == nil || !strings.Contains(err.Error(), "builder-identity") {
+				t.Fatalf("expected builder-identity write error, got %v", err)
+			}
+			got, exists := h.afs.files[h.d.SudoModeFile]
+			if exists != tc.wantModeFile {
+				t.Fatalf("mode file exists = %v, want %v (content=%q)", exists, tc.wantModeFile, got.content)
+			}
+			if tc.wantModeFile && got.content != tc.wantMode {
+				t.Fatalf("mode file content = %q, want %q", got.content, tc.wantMode)
+			}
+		})
+	}
+}
+
+func TestSyncDesktopVNCAuthSerializesConcurrentUpdates(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mutateSrc func(afs *fakeAgentFs, src string)
+		wantExist bool
+		wantVal   string
+	}{
+		{
+			name: "overlapping rotation preserves newer password",
+			mutateSrc: func(afs *fakeAgentFs, src string) {
+				afs.mu.Lock()
+				afs.files[src] = fakeAgentFile{content: "new-pass\n", mode: 0o600}
+				afs.mu.Unlock()
+			},
+			wantExist: true,
+			wantVal:   "new-pass\n",
+		},
+		{
+			name: "overlapping deletion does not resurrect stale password",
+			mutateSrc: func(afs *fakeAgentFs, src string) {
+				afs.mu.Lock()
+				delete(afs.files, src)
+				afs.mu.Unlock()
+			},
+			wantExist: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAgentHarness(nil, nil, nil, nil, nil, "")
+			srcDir := "/run/octogee-desktop/octogee-openclaw-vnc"
+			srcFile := srcDir + "/password"
+			targetFile := GatewayMirroredDesktopAuthDir + "/password"
+			h.d.DesktopVNCAuthSourceDir = srcDir
+			h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
+			h.afs.files[srcFile] = fakeAgentFile{content: "old-pass\n", mode: 0o600}
+
+			firstReadDone := make(chan struct{})
+			releaseFirst := make(chan struct{})
+			var srcReads atomic.Int32
+			h.d.Fs = &hookedAgentFs{
+				AgentFs: h.afs,
+				readFileFn: func(p string) (*string, error) {
+					val, err := h.afs.ReadFile(p)
+					if p == srcFile && srcReads.Add(1) == 1 {
+						close(firstReadDone)
+						<-releaseFirst
+					}
+					return val, err
+				},
+			}
+
+			err1 := make(chan error, 1)
+			go func() { err1 <- SyncDesktopVNCAuth(h.d) }()
+			<-firstReadDone
+
+			// Mutate source while the first sync is mid-flight, then start a second sync.
+			tc.mutateSrc(h.afs, srcFile)
+			err2 := make(chan error, 1)
+			go func() { err2 <- SyncDesktopVNCAuth(h.d) }()
+
+			// The second caller must stay serialized behind the first caller's mutex.
+			select {
+			case err := <-err2:
+				t.Fatalf("second SyncDesktopVNCAuth completed concurrently before first released (err=%v)", err)
+			case <-time.After(25 * time.Millisecond):
+			}
+
+			close(releaseFirst)
+			if err := <-err1; err != nil {
+				t.Fatalf("first SyncDesktopVNCAuth: %v", err)
+			}
+			if err := <-err2; err != nil {
+				t.Fatalf("second SyncDesktopVNCAuth: %v", err)
+			}
+
+			h.afs.mu.Lock()
+			got, exists := h.afs.files[targetFile]
+			h.afs.mu.Unlock()
+			if exists != tc.wantExist {
+				t.Fatalf("target exists = %v, want %v (content=%q)", exists, tc.wantExist, got.content)
+			}
+			if tc.wantExist && got.content != tc.wantVal {
+				t.Fatalf("target password = %q, want %q", got.content, tc.wantVal)
+			}
+		})
+	}
+}
+
+func TestConvergeOnceAppliesVolumeOwnershipAfterStoppingOldContainers(t *testing.T) {
+	t.Run("preserves live volume ownership on pre-stop failure and orders stop before chown before start", func(t *testing.T) {
+		b := homeBundleFixture()
+		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+		h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
+		h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
+		h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
+			Running: true,
+			Config:  map[string]any{"Image": "old-uid-1000-image", "HostConfig": map[string]any{}},
+		}
+
+		var mu sync.Mutex
+		var timeline []string
+		failVNC := true
+		h.d.Fs = &hookedAgentFs{
+			AgentFs: h.afs,
+			readFileFn: func(p string) (*string, error) {
+				if failVNC && strings.HasPrefix(p, h.d.DesktopVNCAuthSourceDir) {
+					return nil, errors.New("simulated VNC auth read failure")
+				}
+				return h.afs.ReadFile(p)
+			},
+			chownFn: func(p string, uid, gid int) error {
+				if strings.HasPrefix(p, h.d.StateRoot+"/volumes/") || strings.HasSuffix(p, "/desktop-home/Documents") {
+					mu.Lock()
+					timeline = append(timeline, "chown:"+p)
+					mu.Unlock()
+				}
+				return h.afs.Chown(p, uid, gid)
+			},
+		}
+		h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+			if method == http.MethodDelete && strings.HasPrefix(reqPath, "/containers/octogee-gateway?") {
+				mu.Lock()
+				timeline = append(timeline, "stop:octogee-gateway")
+				mu.Unlock()
+			}
+			if method == http.MethodPost && reqPath == "/containers/octogee-gateway/start" {
+				mu.Lock()
+				timeline = append(timeline, "start:octogee-gateway")
+				mu.Unlock()
+			}
+			return nil, false, nil
+		}
+
+		// Failure before stopping the old container must leave both container and volume dirs untouched.
+		if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil); err == nil || !strings.Contains(err.Error(), "VNC auth") {
+			t.Fatalf("expected VNC auth error, got %v", err)
+		}
+		if !h.docker.containers["octogee-gateway"].Running || h.docker.containers["octogee-gateway"].Config["Image"] != "old-uid-1000-image" {
+			t.Fatalf("expected old container still running after VNC sync failure")
+		}
+		if len(timeline) != 0 {
+			t.Fatalf("expected zero volume chowns or container stops on pre-stop failure, got %v", timeline)
+		}
+
+		// Once VNC auth succeeds, old container must be stopped before volume ownership changes,
+		// and replacement container must start only after volume ownership converges.
+		failVNC = false
+		if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil); err != nil {
+			t.Fatalf("ConvergeOnce after VNC recovery: %v", err)
+		}
+		firstStop := slices.Index(timeline, "stop:octogee-gateway")
+		firstChown := slices.IndexFunc(timeline, func(s string) bool { return strings.HasPrefix(s, "chown:") })
+		lastChown := -1
+		for i, s := range timeline {
+			if strings.HasPrefix(s, "chown:") {
+				lastChown = i
+			}
+		}
+		firstStart := slices.Index(timeline, "start:octogee-gateway")
+		if firstStop < 0 || firstChown < 0 || firstStart < 0 || !(firstStop < firstChown && lastChown < firstStart) {
+			t.Fatalf("unexpected stop/chown/start ordering: %v", timeline)
+		}
+	})
+
+	t.Run("quiesces running scratch consumers before cold-cache scratch migration on steady tick", func(t *testing.T) {
+		b := bundleFixture()
+		b.Volumes = append(b.Volumes, GatewayVmRuntimeVolume{Name: "builder-cache", Kind: "ephemeral"})
+		b.Containers[0].Mounts = append(b.Containers[0].Mounts, GatewayVmRuntimeMount{Volume: "builder-cache", MountPath: "/work/cache"})
+		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+
+		var mu sync.Mutex
+		var events []string
+		h.docker.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
+			if method == http.MethodPost && reqPath == "/volumes/create" {
+				m := body.(map[string]any)
+				name := m["Name"].(string)
+				h.docker.mu.Lock()
+				h.docker.volumes[name] = map[string]any{
+					"Name":       name,
+					"Driver":     m["Driver"],
+					"Mountpoint": "/var/lib/docker/volumes/" + name + "/_data",
+					"Labels":     m["Labels"],
+					"Options":    map[string]any{},
+				}
+				h.docker.mu.Unlock()
+				return &DockerResponse{Status: 201, Body: h.docker.volumes[name]}, true, nil
+			}
+			mu.Lock()
+			switch {
+			case method == http.MethodDelete && strings.HasPrefix(reqPath, "/containers/octogee-gateway?"):
+				events = append(events, "stop:octogee-gateway")
+			case method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasSuffix(reqPath, "/start"):
+				events = append(events, "start:scratch-helper")
+			case method == http.MethodPost && reqPath == "/containers/octogee-gateway/start":
+				events = append(events, "start:octogee-gateway")
+			}
+			mu.Unlock()
+			return nil, false, nil
+		}
+
+		// Initial converge brings up running containers and populates scratchCache.
+		state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
+		if err != nil {
+			t.Fatalf("initial ConvergeOnce: %v", err)
+		}
+
+		// Simulate an agent restart: containers are steady and running, but scratchCache is empty.
+		h.d.scratchCache = ScratchPermissionCache{}
+		mu.Lock()
+		events = nil
+		mu.Unlock()
+
+		state, err = ConvergeOnce(t.Context(), h.d, state, nil, nil)
+		if err != nil {
+			t.Fatalf("steady ConvergeOnce with cold scratchCache: %v", err)
+		}
+		mu.Lock()
+		coldEvents := append([]string(nil), events...)
+		events = nil
+		mu.Unlock()
+		stopIdx := slices.Index(coldEvents, "stop:octogee-gateway")
+		helperIdx := slices.Index(coldEvents, "start:scratch-helper")
+		restartIdx := slices.Index(coldEvents, "start:octogee-gateway")
+		if stopIdx < 0 || helperIdx < 0 || restartIdx < 0 || !(stopIdx < helperIdx && helperIdx < restartIdx) {
+			t.Fatalf("expected gateway stopped before scratch helper and restarted after, got %v", coldEvents)
+		}
+		if !h.docker.containers["octogee-gateway"].Running {
+			t.Fatal("expected octogee-gateway running after quiesced scratch migration")
+		}
+
+		// Subsequent steady tick with warm scratchCache must not disturb running containers or run helper.
+		if _, err := ConvergeOnce(t.Context(), h.d, state, nil, nil); err != nil {
+			t.Fatalf("warm steady ConvergeOnce: %v", err)
+		}
+		mu.Lock()
+		warmEvents := append([]string(nil), events...)
+		mu.Unlock()
+		if len(warmEvents) != 0 {
+			t.Fatalf("expected warm steady tick to skip scratch helper and container restarts, got %v", warmEvents)
+		}
+	})
+}
+
+func TestEnsureVolumesMigratesEmptyDirAndSharedDocuments(t *testing.T) {
+	lastChownOf := func(afs *fakeAgentFs, target string) (int, int, bool) {
+		for i := len(afs.chownCalls) - 1; i >= 0; i-- {
+			if afs.chownCalls[i].path == target {
+				return afs.chownCalls[i].uid, afs.chownCalls[i].gid, true
+			}
+		}
+		return 0, 0, false
+	}
+
+	t.Run("migrates populated legacy 1000:1000 emptyDir to 999:999 without following symlinks", func(t *testing.T) {
+		h := newAgentHarness(nil, nil, nil, nil, nil, "")
+		vol := GatewayVmRuntimeVolume{Name: "private-data", Kind: "emptyDir"}
+		rootDir, err := VolumeHostPath(h.d.StateRoot, vol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		subDir := rootDir + "/nested"
+		privFile := subDir + "/secret.json"
+		linkPath := rootDir + "/outside-link"
+		outsideFile := "/srv/octogee/outside-secret"
+
+		h.afs.dirs[rootDir] = true
+		h.afs.dirs[subDir] = true
+		h.afs.files[privFile] = fakeAgentFile{content: "data", mode: 0o600}
+		h.afs.files[linkPath] = fakeAgentFile{content: outsideFile, mode: 0o777}
+		h.afs.files[outsideFile] = fakeAgentFile{content: "keep", mode: 0o600}
+		h.d.Fs = &hookedAgentFs{
+			AgentFs: h.afs,
+			lstatFn: func(p string) (fs.FileInfo, error) {
+				if p == linkPath {
+					return fakeFileInfo{name: path.Base(p), mode: os.ModeSymlink | 0o777}, nil
+				}
+				if p == subDir {
+					return fakeFileInfo{name: path.Base(p), mode: os.ModeDir | 0o700, isDir: true}, nil
+				}
+				return h.afs.Lstat(p)
+			},
+		}
+
+		b := &GatewayVmRuntimeBundle{
+			GatewayID: "b-x",
+			Desktop:   strPtr("omarchy"),
+			Volumes:   []GatewayVmRuntimeVolume{vol},
+			Containers: []GatewayVmRuntimeContainer{
+				{Name: "gateway", Mounts: []GatewayVmRuntimeMount{{Volume: vol.Name, MountPath: "/data"}}},
+			},
+		}
+		if err := EnsureVolumes(t.Context(), h.d, b, "vm-1"); err != nil {
+			t.Fatalf("EnsureVolumes: %v", err)
+		}
+		for _, target := range []string{rootDir, subDir, privFile} {
+			uid, gid, ok := lastChownOf(h.afs, target)
+			if !ok || uid != GatewayUID || gid != GatewayGID {
+				t.Fatalf("%s owner = (%d:%d ok=%v), want %d:%d", target, uid, gid, ok, GatewayUID, GatewayGID)
+			}
+		}
+		if got := h.afs.chmods[rootDir]; got != 0o700 {
+			t.Fatalf("rootDir mode = %v, want 0700", got)
+		}
+		for _, untouched := range []string{linkPath, outsideFile} {
+			if _, _, ok := lastChownOf(h.afs, untouched); ok {
+				t.Fatalf("expected symlink/outside path %s not to be chowned", untouched)
+			}
+		}
+
+		// Also verify real osAgentFs path uses descriptor-relative MigrateScratchDir without touching symlink targets.
+		realRoot := filepath.Join(t.TempDir(), "volumes", "private-data")
+		realSub := filepath.Join(realRoot, "nested")
+		realFile := filepath.Join(realSub, "secret.json")
+		realOutside := filepath.Join(t.TempDir(), "outside.txt")
+		if err := os.MkdirAll(realSub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(realFile, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(realOutside, []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realOutside, filepath.Join(realRoot, "ext-link")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(realRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureHostDir(osAgentFs{}, realRoot, os.Getuid(), os.Getgid(), 0o700, true, nil); err != nil {
+			t.Fatalf("ensureHostDir(osAgentFs, 0700): %v", err)
+		}
+		if info, err := os.Stat(realRoot); err != nil || info.Mode().Perm() != 0o700 {
+			t.Fatalf("realRoot perm = %v (err=%v), want 0700", info.Mode(), err)
+		}
+		if info, err := os.Stat(realOutside); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("realOutside mutated via symlink: mode=%v err=%v", info.Mode(), err)
+		}
+	})
+
+	t.Run("shared Documents on non-X11 sets 999:1000 setgid 02770 and migrates children for bidirectional write", func(t *testing.T) {
+		h := newAgentHarness(nil, nil, nil, nil, nil, "")
+		docsDir := h.d.StateRoot + "/desktop-home/Documents"
+		subDir := docsDir + "/notes"
+		f600 := subDir + "/private.md"
+		f644 := subDir + "/draft.md"
+		f400 := subDir + "/readonly.md"
+		linkPath := docsDir + "/ext-link"
+
+		h.afs.dirs[docsDir] = true
+		h.afs.dirs[subDir] = true
+		h.afs.files[f600] = fakeAgentFile{content: "a", mode: 0o600}
+		h.afs.files[f644] = fakeAgentFile{content: "b", mode: 0o644}
+		h.afs.files[f400] = fakeAgentFile{content: "c", mode: 0o400}
+		h.afs.files[linkPath] = fakeAgentFile{content: "/etc/hosts", mode: 0o777}
+		h.d.Fs = &hookedAgentFs{
+			AgentFs: h.afs,
+			lstatFn: func(p string) (fs.FileInfo, error) {
+				if p == linkPath {
+					return fakeFileInfo{name: path.Base(p), mode: os.ModeSymlink | 0o777}, nil
+				}
+				if p == subDir {
+					return fakeFileInfo{name: path.Base(p), mode: os.ModeDir | 0o700, isDir: true}, nil
+				}
+				return h.afs.Lstat(p)
+			},
+		}
+
+		b := &GatewayVmRuntimeBundle{
+			GatewayID:  "b-x",
+			Desktop:    strPtr("omarchy"),
+			Containers: []GatewayVmRuntimeContainer{{Name: "gateway"}},
+		}
+		if err := EnsureVolumes(t.Context(), h.d, b, "vm-1"); err != nil {
+			t.Fatalf("EnsureVolumes(non-X11 Documents): %v", err)
+		}
+		for _, target := range []string{docsDir, subDir, f600, f644, f400} {
+			uid, gid, ok := lastChownOf(h.afs, target)
+			if !ok || uid != GatewayUID || gid != DesktopGID {
+				t.Fatalf("%s owner = (%d:%d ok=%v), want %d:%d", target, uid, gid, ok, GatewayUID, DesktopGID)
+			}
+		}
+		if _, _, ok := lastChownOf(h.afs, linkPath); ok {
+			t.Fatal("expected symlink inside Documents not to be chowned")
+		}
+		if got := h.afs.chmods[docsDir]; got != os.ModeSetgid|0o770 {
+			t.Fatalf("Documents mode = %v, want %v", got, os.ModeSetgid|0o770)
+		}
+		if got := h.afs.chmods[subDir]; got != os.ModeSetgid|0o770 {
+			t.Fatalf("Documents/notes mode = %v, want %v", got, os.ModeSetgid|0o770)
+		}
+		for p, want := range map[string]os.FileMode{f600: 0o660, f644: 0o664, f400: 0o440} {
+			if got := h.afs.chmods[p]; got != want {
+				t.Fatalf("%s mode = %04o, want %04o", p, got, want)
+			}
+		}
+
+		// Verify real osAgentFs shared Documents migration sets POSIX setgid and bidirectional write bits.
+		realDocs := filepath.Join(t.TempDir(), "desktop-home", "Documents")
+		realSub := filepath.Join(realDocs, "notes")
+		realOutside := filepath.Join(t.TempDir(), "outside-doc")
+		if err := os.MkdirAll(realSub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for name, mode := range map[string]os.FileMode{"a.md": 0o600, "b.md": 0o644, "c.md": 0o400} {
+			p := filepath.Join(realSub, name)
+			if err := os.WriteFile(p, []byte("x"), mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(realOutside, []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realOutside, filepath.Join(realDocs, "link")); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureHostDir(osAgentFs{}, realDocs, os.Getuid(), os.Getgid(), 0o770, true, nil); err != nil {
+			t.Fatalf("ensureHostDir(osAgentFs, 0770): %v", err)
+		}
+		checkSetgid := fsSupportsSetgid(t)
+		for _, d := range []string{realDocs, realSub} {
+			assertSharedDirMode(t, d, checkSetgid)
+		}
+		for name, want := range map[string]os.FileMode{"a.md": 0o660, "b.md": 0o664, "c.md": 0o440} {
+			info, err := os.Stat(filepath.Join(realSub, name))
+			if err != nil || info.Mode().Perm() != want {
+				t.Fatalf("%s perm = %04o (err=%v), want %04o", name, info.Mode().Perm(), err, want)
+			}
+		}
+		if info, err := os.Stat(realOutside); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("realOutside mutated via Documents symlink: mode=%v err=%v", info.Mode(), err)
+		}
+
+		// X11 keeps Documents single-owner 1000:1000 0700 without setgid.
+		b.Desktop = strPtr("x11")
+		if err := EnsureVolumes(t.Context(), h.d, b, "vm-1"); err != nil {
+			t.Fatalf("EnsureVolumes(x11 Documents): %v", err)
+		}
+		uid, gid, ok := lastChownOf(h.afs, docsDir)
+		if !ok || uid != DesktopUID || gid != DesktopGID || h.afs.chmods[docsDir] != 0o700 {
+			t.Fatalf("x11 Documents = (%d:%d ok=%v mode=%v), want %d:%d 0700", uid, gid, ok, h.afs.chmods[docsDir], DesktopUID, DesktopGID)
+		}
+	})
 }

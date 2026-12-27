@@ -18,7 +18,10 @@ import (
 	"syscall"
 )
 
-const scratchMigrateBinary = "/usr/local/bin/octogee-vm-gateway-agent"
+const (
+	scratchMigrateBinary      = "/usr/local/bin/octogee-vm-gateway-agent"
+	maxScratchMigrationPasses = 3
+)
 
 var (
 	scratchNameRe   = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
@@ -169,14 +172,15 @@ type ScratchOwnerPerm struct {
 }
 
 type PrepareScratchInput struct {
-	Engine       DockerEngine
-	Image        string
-	VMID         string
-	StateRoot    string
-	Names        []string
-	VolumeOwners map[string]ScratchOwnerPerm
-	BeforeCreate func() error
-	ReadyCache   *ScratchPermissionCache
+	Engine        DockerEngine
+	Image         string
+	VMID          string
+	StateRoot     string
+	Names         []string
+	VolumeOwners  map[string]ScratchOwnerPerm
+	BeforeCreate  func() error
+	BeforeMigrate func(ctx context.Context) error
+	ReadyCache    *ScratchPermissionCache
 }
 
 func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error {
@@ -217,6 +221,11 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 	}
 	if !anyCreated && input.ReadyCache.HasAll(verified) {
 		return nil
+	}
+	if input.BeforeMigrate != nil {
+		if err := input.BeforeMigrate(ctx); err != nil {
+			return err
+		}
 	}
 
 	sum := sha256.Sum256([]byte(input.VMID))
@@ -335,6 +344,24 @@ func MigrateScratchDir(rootPath string, uid, gid int, rootMode os.FileMode) erro
 	return migrateScratchDirWithHook(rootPath, uid, gid, rootMode, nil)
 }
 
+func sharedDirRootMode(rootMode os.FileMode) uint32 {
+	perm := uint32(rootMode.Perm())
+	if rootMode&0o070 == 0o070 || rootMode&os.ModeSetgid != 0 {
+		perm |= 0o2000
+	}
+	return perm
+}
+
+func sharedEntryMode(isDir bool, cur uint32) uint32 {
+	if isDir {
+		return cur | 0o2070
+	}
+	if cur&0o200 != 0 {
+		return cur | 0o060
+	}
+	return cur | 0o040
+}
+
 func migrateScratchDirWithHook(rootPath string, uid, gid int, rootMode os.FileMode, afterLstat func(relPath string)) error {
 	if rootPath == "" || !filepath.IsAbs(rootPath) {
 		return fmt.Errorf("scratch migration root must be an absolute path: %q", rootPath)
@@ -374,7 +401,7 @@ func migrateScratchDirWithHook(rootPath string, uid, gid int, rootMode os.FileMo
 	if err := syscall.Fchown(int(rootFile.Fd()), uid, gid); err != nil {
 		return err
 	}
-	return syscall.Fchmod(int(rootFile.Fd()), uint32(rootMode.Perm()))
+	return syscall.Fchmod(int(rootFile.Fd()), sharedDirRootMode(rootMode))
 }
 
 func verifySameDirInode(dirRoot *os.Root, wantDev, wantIno uint64) error {
@@ -393,26 +420,54 @@ func verifySameDirInode(dirRoot *os.Root, wantDev, wantIno uint64) error {
 	return nil
 }
 
-func migrateScratchChildren(dirRoot *os.Root, relDir string, rootDev uint64, uid, gid int, groupShared bool, afterLstat func(relPath string)) error {
+func readRootDirNames(dirRoot *os.Root) ([]string, error) {
 	dirFile, err := dirRoot.Open(".")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	names, err := dirFile.Readdirnames(-1)
 	closeErr := dirFile.Close()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if closeErr != nil {
-		return closeErr
+		return nil, closeErr
 	}
-	for _, name := range names {
-		relPath := name
-		if relDir != "" {
-			relPath = relDir + "/" + name
-		}
-		if err := migrateScratchEntry(dirRoot, name, relPath, rootDev, uid, gid, groupShared, afterLstat); err != nil {
+	return names, nil
+}
+
+func migrateScratchChildren(dirRoot *os.Root, relDir string, rootDev uint64, uid, gid int, groupShared bool, afterLstat func(relPath string)) error {
+	seen := make(map[string]struct{})
+	for pass := 0; pass <= maxScratchMigrationPasses; pass++ {
+		names, err := readRootDirNames(dirRoot)
+		if err != nil {
 			return err
+		}
+		var pending []string
+		for _, name := range names {
+			if _, ok := seen[name]; !ok {
+				pending = append(pending, name)
+			}
+		}
+		if len(pending) == 0 {
+			return nil
+		}
+		if pass == maxScratchMigrationPasses {
+			loc := relDir
+			if loc == "" {
+				loc = "."
+			}
+			return fmt.Errorf("scratch directory %q changed concurrently during migration (%d new entries after %d passes)", loc, len(pending), maxScratchMigrationPasses)
+		}
+		for _, name := range pending {
+			relPath := name
+			if relDir != "" {
+				relPath = relDir + "/" + name
+			}
+			if err := migrateScratchEntry(dirRoot, name, relPath, rootDev, uid, gid, groupShared, afterLstat); err != nil {
+				return err
+			}
+			seen[name] = struct{}{}
 		}
 	}
 	return nil
@@ -488,10 +543,7 @@ func migrateScratchEntry(dirRoot *os.Root, name, relPath string, rootDev uint64,
 			return err
 		}
 		cur := uint32(st.Mode) & 0o7777
-		want := cur | 0o040
-		if fileType == syscall.S_IFDIR {
-			want = cur | 0o070
-		}
+		want := sharedEntryMode(fileType == syscall.S_IFDIR, cur)
 		if want != cur {
 			if err := syscall.Fchmod(int(f.Fd()), want); err != nil {
 				_ = f.Close()

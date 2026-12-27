@@ -17,30 +17,31 @@ const (
 )
 
 type PayloadExtraction struct {
-	Usage              *model.AnthropicTokenUsage
-	Model              string
-	MessageID          string
-	InvalidUsageFields []string
-	ReportedCostUsd    *float64
+	Usage                   *model.AnthropicTokenUsage
+	Model                   string
+	MessageID               string
+	InvalidUsageFields      []string
+	ReportedCostUsd         *float64
+	HasExplicitOutputTokens bool
 }
 
 // Match the original case-sensitive map lookups. An unrelated provider field
 // such as "Usage" must never create a charge or clear a valid usage record.
 type usagePayload struct {
-	Model    any             `json:"model,case:strict"`
-	ID       any             `json:"id,case:strict"`
-	Usage    any             `json:"usage,case:strict"`
-	Message  json.RawMessage `json:"message,case:strict"`
-	Response json.RawMessage `json:"response,case:strict"`
+	Model         any             `json:"model,case:strict"`
+	ID            any             `json:"id,case:strict"`
+	Usage         any             `json:"usage,case:strict"`
+	UsageMetadata any             `json:"usageMetadata,case:strict"`
+	Message       json.RawMessage `json:"message,case:strict"`
+	Response      json.RawMessage `json:"response,case:strict"`
 }
 
 type sseEventPayload struct {
 	usagePayload
-	Type          any `json:"type,case:strict"`
-	Delta         any `json:"delta,case:strict"`
-	Choices       any `json:"choices,case:strict"`
-	Candidates    any `json:"candidates,case:strict"`
-	UsageMetadata any `json:"usageMetadata,case:strict"`
+	Type       any `json:"type,case:strict"`
+	Delta      any `json:"delta,case:strict"`
+	Choices    any `json:"choices,case:strict"`
+	Candidates any `json:"candidates,case:strict"`
 }
 
 func nestedUsagePayload(raw json.RawMessage) *usagePayload {
@@ -84,6 +85,14 @@ func isValidNonNegativeNumber(v any) bool {
 	return ok && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0
 }
 
+func hasValidNonNegativeField(m map[string]any, key string) bool {
+	if m == nil {
+		return false
+	}
+	raw, exists := m[key]
+	return exists && isValidNonNegativeNumber(raw)
+}
+
 var (
 	anthropicUsageFields = []string{
 		"input_tokens",
@@ -95,6 +104,13 @@ var (
 		"prompt_tokens",
 		"completion_tokens",
 		"total_tokens",
+	}
+	geminiUsageFields = []string{
+		"promptTokenCount",
+		"candidatesTokenCount",
+		"thoughtsTokenCount",
+		"cachedContentTokenCount",
+		"totalTokenCount",
 	}
 )
 
@@ -130,11 +146,13 @@ func ExtractAnthropicPayloadUsage(data *usagePayload) PayloadExtraction {
 	if rawUsage == nil && msg != nil {
 		rawUsage = msg.Usage
 	}
+	usageMap := asObjectMap(rawUsage)
 	return PayloadExtraction{
-		Usage:              NormalizeAnthropicUsage(asObjectMap(rawUsage)),
-		Model:              nonEmptyString(modelVal),
-		MessageID:          nonEmptyString(idVal),
-		InvalidUsageFields: invalidFieldsInMap(rawUsage, anthropicUsageFields),
+		Usage:                   NormalizeAnthropicUsage(usageMap),
+		Model:                   nonEmptyString(modelVal),
+		MessageID:               nonEmptyString(idVal),
+		InvalidUsageFields:      invalidFieldsInMap(rawUsage, anthropicUsageFields),
+		HasExplicitOutputTokens: hasValidNonNegativeField(usageMap, "output_tokens"),
 	}
 }
 
@@ -183,11 +201,12 @@ func ExtractOpenRouterPayloadUsage(data *usagePayload) PayloadExtraction {
 		}
 	}
 	return PayloadExtraction{
-		Usage:              normalizeOpenAIUsage(rawUsage, false),
-		Model:              nonEmptyString(data.Model),
-		MessageID:          nonEmptyString(data.ID),
-		InvalidUsageFields: invalidFieldsInMap(rawUsage, openAIUsageFields),
-		ReportedCostUsd:    reportedCost,
+		Usage:                   normalizeOpenAIUsage(rawUsage, false),
+		Model:                   nonEmptyString(data.Model),
+		MessageID:               nonEmptyString(data.ID),
+		InvalidUsageFields:      invalidFieldsInMap(rawUsage, openAIUsageFields),
+		ReportedCostUsd:         reportedCost,
+		HasExplicitOutputTokens: hasValidNonNegativeField(rawUsage, "completion_tokens"),
 	}
 }
 
@@ -212,15 +231,52 @@ func ExtractOpenAIResponsesUsage(data *usagePayload) PayloadExtraction {
 		invalid = append(invalid, "input_tokens_details."+f)
 	}
 	return PayloadExtraction{
-		Usage:              normalizeOpenAIUsage(chatUsage, false),
-		Model:              nonEmptyString(resp.Model),
-		MessageID:          nonEmptyString(resp.ID),
-		InvalidUsageFields: invalid,
+		Usage:                   normalizeOpenAIUsage(chatUsage, false),
+		Model:                   nonEmptyString(resp.Model),
+		MessageID:               nonEmptyString(resp.ID),
+		InvalidUsageFields:      invalid,
+		HasExplicitOutputTokens: hasValidNonNegativeField(rawUsage, "output_tokens"),
 	}
+}
+
+func normalizeGeminiUsageMetadata(rawMeta map[string]any) *model.AnthropicTokenUsage {
+	if rawMeta == nil {
+		return nil
+	}
+	promptTokens := positiveOrZero(rawMeta["promptTokenCount"])
+	cachedTokens := math.Min(promptTokens, positiveOrZero(rawMeta["cachedContentTokenCount"]))
+	candidatesTokens := positiveOrZero(rawMeta["candidatesTokenCount"])
+	thoughtsTokens := positiveOrZero(rawMeta["thoughtsTokenCount"])
+	totalTokenCount := positiveOrZero(rawMeta["totalTokenCount"])
+	candidatesIncludesThoughts := totalTokenCount > 0 && thoughtsTokens > 0 && promptTokens+candidatesTokens >= totalTokenCount
+	outputTokens := candidatesTokens
+	if !candidatesIncludesThoughts {
+		outputTokens += thoughtsTokens
+	}
+	u := model.AnthropicTokenUsage{
+		InputTokens:              promptTokens - cachedTokens,
+		OutputTokens:             outputTokens,
+		CacheCreationInputTokens: 0,
+		CacheReadInputTokens:     cachedTokens,
+	}
+	if TotalTokens(u) <= 0 {
+		return nil
+	}
+	return &u
 }
 
 func ExtractVertexChatCompletionsUsage(data *usagePayload) PayloadExtraction {
 	rawUsage := asObjectMap(data.Usage)
+	if data.Usage == nil && data.UsageMetadata != nil {
+		rawMeta := asObjectMap(data.UsageMetadata)
+		return PayloadExtraction{
+			Usage:                   normalizeGeminiUsageMetadata(rawMeta),
+			Model:                   nonEmptyString(data.Model),
+			MessageID:               nonEmptyString(data.ID),
+			InvalidUsageFields:      invalidFieldsInMap(rawMeta, geminiUsageFields),
+			HasExplicitOutputTokens: hasValidNonNegativeField(rawMeta, "candidatesTokenCount") || hasValidNonNegativeField(rawMeta, "thoughtsTokenCount"),
+		}
+	}
 	promptDetails := asObjectMap(rawUsage["prompt_tokens_details"])
 	completionDetails := asObjectMap(rawUsage["completion_tokens_details"])
 	invalid := invalidFieldsInMap(rawUsage, openAIUsageFields)
@@ -231,10 +287,11 @@ func ExtractVertexChatCompletionsUsage(data *usagePayload) PayloadExtraction {
 		invalid = append(invalid, "completion_tokens_details."+f)
 	}
 	return PayloadExtraction{
-		Usage:              normalizeOpenAIUsage(rawUsage, true),
-		Model:              nonEmptyString(data.Model),
-		MessageID:          nonEmptyString(data.ID),
-		InvalidUsageFields: invalid,
+		Usage:                   normalizeOpenAIUsage(rawUsage, true),
+		Model:                   nonEmptyString(data.Model),
+		MessageID:               nonEmptyString(data.ID),
+		InvalidUsageFields:      invalid,
+		HasExplicitOutputTokens: hasValidNonNegativeField(rawUsage, "completion_tokens") || hasValidNonNegativeField(completionDetails, "reasoning_tokens"),
 	}
 }
 
@@ -306,6 +363,20 @@ func choiceDeltaChars(choices any) int {
 	return chars
 }
 
+func serializedValueChars(v any) int {
+	if s, ok := v.(string); ok {
+		return utf16Len(s)
+	}
+	if v == nil {
+		return 0
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return 0
+	}
+	return utf16Len(string(raw))
+}
+
 func candidateDeltaChars(candidates any) int {
 	arr, ok := candidates.([]any)
 	if !ok {
@@ -319,7 +390,18 @@ func candidateDeltaChars(candidates any) int {
 			continue
 		}
 		for _, part := range parts {
-			chars += stringLengthSum(asObjectMap(part), []string{"text"})
+			record := asObjectMap(part)
+			if record == nil {
+				continue
+			}
+			chars += stringLengthSum(record, []string{"text"})
+			if fc := asObjectMap(record["functionCall"]); fc != nil {
+				chars += stringLengthSum(fc, []string{"name"})
+				chars += serializedValueChars(fc["args"])
+			}
+			if exec := asObjectMap(record["executableCode"]); exec != nil {
+				chars += stringLengthSum(exec, []string{"code"})
+			}
 		}
 	}
 	return chars
@@ -400,6 +482,7 @@ func (c *SSEUsageCollector) pushBuffered(data []byte) error {
 		}
 		if idx > maxSSEMeteringBufferChars {
 			c.bufferOverflowed = true
+			c.sawFinalOutputUsage = false
 			overflowedNow = true
 		} else {
 			c.processEvent(c.buffered[consumed : consumed+idx])
@@ -409,6 +492,7 @@ func (c *SSEUsageCollector) pushBuffered(data []byte) error {
 	rem := c.buffered[consumed:]
 	if len(rem)-trailingPartialSSEBoundaryLen(rem) > maxSSEMeteringBufferChars {
 		c.bufferOverflowed = true
+		c.sawFinalOutputUsage = false
 		c.skippingOversized = true
 		c.skipTail = saveSkipTail(rem)
 		c.buffered = nil
@@ -442,7 +526,7 @@ func (c *SSEUsageCollector) Finish() {
 }
 
 func (c *SSEUsageCollector) ToMeteredUsage(aborted bool, requestBodyBytes int) MeteredUsage {
-	hasFinalOutputUsage := c.sawFinalOutputUsage && c.Usage != nil && c.Usage.OutputTokens > 0
+	hasFinalOutputUsage := c.sawFinalOutputUsage
 	if !aborted && c.bufferOverflowed && !hasFinalOutputUsage {
 		aborted = true
 	}
@@ -567,7 +651,7 @@ func hasNonEmptyStringField(items []any, field string) bool {
 }
 
 func isTerminalUsageEvent(parsed *sseEventPayload, extracted PayloadExtraction, deltaChars int) bool {
-	if extracted.Usage == nil || extracted.Usage.OutputTokens <= 0 {
+	if !extracted.HasExplicitOutputTokens {
 		return false
 	}
 	if parsed.Usage == nil && len(parsed.Response) == 0 && parsed.UsageMetadata == nil {

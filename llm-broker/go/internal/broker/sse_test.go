@@ -164,6 +164,41 @@ func TestSSEUsageCollectorReadsEveryProviderUsageShape(t *testing.T) {
 			},
 		},
 		{
+			name:     "vertex native gemini usageMetadata extracts cached prompt and thoughts tokens",
+			provider: model.ProviderVertex,
+			path:     chatCompletionsPath,
+			events:   []string{`{"id":"gem_1","model":"google/gemini-3.1-flash-lite","candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":200,"cachedContentTokenCount":50,"candidatesTokenCount":10,"thoughtsTokenCount":40,"totalTokenCount":250}}`},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{InputTokens: 150, OutputTokens: 50, CacheReadInputTokens: 50},
+				model:     "google/gemini-3.1-flash-lite",
+				messageID: "gem_1",
+				emitted:   2,
+			},
+		},
+		{
+			name:     "vertex native gemini usageMetadata keeps candidates count when total already includes thoughts",
+			provider: model.ProviderVertex,
+			path:     chatCompletionsPath,
+			events:   []string{`{"id":"gem_2","model":"google/gemini-3.1-flash-lite","usageMetadata":{"promptTokenCount":200,"candidatesTokenCount":50,"thoughtsTokenCount":40,"totalTokenCount":250}}`},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{InputTokens: 200, OutputTokens: 50},
+				model:     "google/gemini-3.1-flash-lite",
+				messageID: "gem_2",
+			},
+		},
+		{
+			name:     "vertex native gemini usageMetadata reports invalid fields and keeps valid ones",
+			provider: model.ProviderVertex,
+			path:     chatCompletionsPath,
+			events:   []string{`{"id":"gem_3","model":"google/gemini-3.1-flash-lite","usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":"bad","thoughtsTokenCount":-1}}`},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{InputTokens: 100},
+				model:     "google/gemini-3.1-flash-lite",
+				messageID: "gem_3",
+				invalid:   []string{"candidatesTokenCount", "thoughtsTokenCount"},
+			},
+		},
+		{
 			name:     "case variants do not create usage, identity or fallback output",
 			provider: model.ProviderAnthropic,
 			path:     "/v1/messages",
@@ -361,6 +396,109 @@ func TestSSEUsageCollectorLargeToolCallDoesNotCollapseToOneToken(t *testing.T) {
 			t.Fatalf("expected exact final provider usage {Input:50 Output:500} on abort after overflow, got %+v", metered.Usage)
 		}
 	})
+
+	t.Run("terminal usage followed by oversized event without trailing usage falls back to received bytes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			oversized string
+			aborted   bool
+		}{
+			{
+				name:      "complete_event_non_aborted",
+				oversized: "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON + "\"}}\n\n",
+				aborted:   false,
+			},
+			{
+				name:      "complete_event_aborted",
+				oversized: "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON + "\"}}\n\n",
+				aborted:   true,
+			},
+			{
+				name:      "trailing_remainder_non_aborted",
+				oversized: "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON,
+				aborted:   false,
+			},
+			{
+				name:      "trailing_remainder_aborted",
+				oversized: "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + largeJSON,
+				aborted:   true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
+				terminalEvt := "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":15}}\n\n"
+				if err := collector.Push([]byte(terminalEvt)); err != nil {
+					t.Fatalf("terminal push: %v", err)
+				}
+				if err := collector.Push([]byte(tc.oversized)); err == nil {
+					t.Fatal("expected overflow error on oversized event")
+				}
+				collector.Finish()
+
+				metered := collector.ToMeteredUsage(tc.aborted, 400)
+				if metered.Usage == nil || metered.Usage.OutputTokens <= 100_000 {
+					t.Fatalf("expected ReceivedBytes-based output token fallback (>100000), got %+v", metered.Usage)
+				}
+			})
+		}
+	})
+
+	t.Run("oversized SSE comment before completed response reporting explicit zero output tokens preserves zero", func(t *testing.T) {
+		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
+		oversizedComment := ": " + largeJSON + "\n\n"
+		completedEvt := "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_zero\",\"model\":\"gpt-5.4-mini\",\"usage\":{\"input_tokens\":50,\"output_tokens\":0,\"total_tokens\":50}}}\n\n"
+
+		if err := collector.Push([]byte(oversizedComment)); err == nil {
+			t.Fatal("expected overflow error on oversized SSE comment")
+		}
+		if err := collector.Push([]byte(completedEvt)); err != nil {
+			t.Fatalf("completed push: %v", err)
+		}
+		collector.Finish()
+
+		metered := collector.ToMeteredUsage(false, 400)
+		if metered.Usage == nil || metered.Usage.InputTokens != 50 || metered.Usage.OutputTokens != 0 {
+			t.Fatalf("expected authoritative {Input:50 Output:0}, got %+v", metered.Usage)
+		}
+	})
+
+	t.Run("oversized SSE comment before completed response reporting zero input and zero output does not estimate from comment bytes", func(t *testing.T) {
+		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
+		oversizedComment := ": " + largeJSON + "\n\n"
+		completedEvt := "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_all_zero\",\"model\":\"gpt-5.4-mini\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"total_tokens\":0}}}\n\n"
+
+		if err := collector.Push([]byte(oversizedComment)); err == nil {
+			t.Fatal("expected overflow error on oversized SSE comment")
+		}
+		if err := collector.Push([]byte(completedEvt)); err != nil {
+			t.Fatalf("completed push: %v", err)
+		}
+		collector.Finish()
+
+		metered := collector.ToMeteredUsage(false, 400)
+		if metered.Usage != nil {
+			t.Fatalf("expected nil usage (no byte-based fallback for authoritative zero), got %+v", metered.Usage)
+		}
+	})
+
+	t.Run("oversized SSE comment before completed response omitting output tokens falls back to received bytes", func(t *testing.T) {
+		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
+		oversizedComment := ": " + largeJSON + "\n\n"
+		completedEvt := "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_no_out\",\"model\":\"gpt-5.4-mini\",\"usage\":{\"input_tokens\":50}}}\n\n"
+
+		if err := collector.Push([]byte(oversizedComment)); err == nil {
+			t.Fatal("expected overflow error on oversized SSE comment")
+		}
+		if err := collector.Push([]byte(completedEvt)); err != nil {
+			t.Fatalf("completed push: %v", err)
+		}
+		collector.Finish()
+
+		metered := collector.ToMeteredUsage(false, 400)
+		if metered.Usage == nil || metered.Usage.OutputTokens <= 100_000 {
+			t.Fatalf("expected ReceivedBytes-based output token fallback (>100000) when output_tokens omitted, got %+v", metered.Usage)
+		}
+	})
 }
 
 func TestSSEUsageCollectorExactCapSeparatorSplits(t *testing.T) {
@@ -495,7 +633,7 @@ func TestSSEUsageCollectorIntermediateUsageDoesNotSuppressAbortEstimate(t *testi
 			provider: model.ProviderVertex,
 			path:     chatCompletionsPath,
 			events: []string{
-				`{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":null}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":2},"usage":{"prompt_tokens":50,"completion_tokens":2,"total_tokens":52}}`,
+				`{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":null}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":2}}`,
 				`{"candidates":[{"content":{"parts":[{"text":"` + more + `"}]},"finishReason":null}]}`,
 			},
 			wantMinEstOut: 100,
@@ -505,7 +643,7 @@ func TestSSEUsageCollectorIntermediateUsageDoesNotSuppressAbortEstimate(t *testi
 			provider: model.ProviderVertex,
 			path:     chatCompletionsPath,
 			events: []string{
-				`{"candidates":[{"content":{"parts":[{"text":"` + more + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":15},"usage":{"prompt_tokens":50,"completion_tokens":15,"total_tokens":65}}`,
+				`{"candidates":[{"content":{"parts":[{"text":"` + more + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":15}}`,
 			},
 			wantExactOut: 15,
 		},
@@ -562,5 +700,23 @@ func TestSSEUsageCollectorIntermediateUsageDoesNotSuppressAbortEstimate(t *testi
 				t.Fatalf("output tokens = %v, want estimate >= %v", metered.Usage.OutputTokens, tc.wantMinEstOut)
 			}
 		})
+	}
+}
+
+func TestSSEUsageCollectorGeminiFunctionCallOutputAccounting(t *testing.T) {
+	largeContent := strings.Repeat("z", 4000)
+	collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderVertex, chatCompletionsPath))
+	ev := `{"candidates":[{"content":{"parts":[{"text":"ok"},{"functionCall":{"name":"write_file","args":{"path":"a.go","content":"` + largeContent + `"}}}]},"finishReason":null}]}`
+	if err := collector.Push([]byte("data: " + ev + "\n\n")); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	collector.Finish()
+
+	if collector.EmittedOutputChars < 4000 {
+		t.Fatalf("emitted output chars = %d, want >= 4000", collector.EmittedOutputChars)
+	}
+	metered := collector.ToMeteredUsage(true, 400)
+	if metered.Usage == nil || metered.Usage.OutputTokens < 1000 {
+		t.Fatalf("expected output tokens reflecting serialized functionCall args (>=1000), got %+v", metered.Usage)
 	}
 }

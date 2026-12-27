@@ -656,6 +656,7 @@ class TestPamStepUp(unittest.TestCase):
             ('DEFAULT_SUDO_MODE_FILE', 'allow-passwordless-sudo'),
             ('DEFAULT_BUILDER_IDENTITY_FILE', 'builder-identity.json'),
             ('DEFAULT_STEPUP_TOKEN_FILE', 'octogee-stepup-token'),
+            ('DEFAULT_VERIFY_SOCKET', 'stepup-verify.sock'),
         ):
             p = patch.object(self.mod, attr, str(iso / name))
             p.start()
@@ -663,6 +664,24 @@ class TestPamStepUp(unittest.TestCase):
         uid_patch = patch.object(os, 'geteuid', return_value=self.mod.OCTO_UID)
         uid_patch.start()
         self.addCleanup(uid_patch.stop)
+
+    def _make_jwt(self, auth_time=None, iat=None, sub='uid-owner', pad_len=0):
+        import base64
+
+        def b64u(raw):
+            return base64.urlsafe_b64encode(raw).rstrip(b'=').decode('ascii')
+
+        claims = {'sub': sub, 'iss': 'https://securetoken.google.com/octogee', 'aud': 'octogee'}
+        if auth_time is not None:
+            claims['auth_time'] = auth_time
+        if iat is not None:
+            claims['iat'] = iat
+        if pad_len:
+            claims['padding'] = 'p' * pad_len
+        header = b64u(json.dumps({'alg': 'RS256', 'typ': 'JWT', 'kid': 'k1'}).encode('utf-8'))
+        payload = b64u(json.dumps(claims).encode('utf-8'))
+        signature = b64u(b'S' * 64)
+        return f'{header}.{payload}.{signature}'
 
     def _fake_stat(self, path, mode=None, uid=None):
         st = os.lstat(path)
@@ -922,14 +941,39 @@ class TestPamStepUp(unittest.TestCase):
 
     def test_polkit_rule_and_pam_stepup_fresh_and_expired_tokens(self):
         import re
+        import socket
+        import struct
 
-        rules_text = (Path(__file__).parent / 'rootfs/etc/polkit-1/rules.d/49-octogee-builder.rules').read_text(encoding='utf-8')
+        image_dir = Path(__file__).parent
+        rules_text = (image_dir / 'rootfs/etc/polkit-1/rules.d/49-octogee-builder.rules').read_text(encoding='utf-8')
         match = re.search(r'polkit\.spawn\((\[[^\]]+\])\)', rules_text)
         self.assertIsNotNone(match)
         spawn_cmd = json.loads(match.group(1))
-        self.assertEqual(spawn_cmd, ['/usr/local/bin/octo-pam-stepup'])
+        self.assertEqual(spawn_cmd, ['/usr/local/bin/octo-pam-stepup', '--polkit-check'])
+
+        socket_unit = (image_dir / 'rootfs/etc/systemd/system/octo-stepup-verify.socket').read_text(encoding='utf-8')
+        for expected in (
+            'ListenStream=/run/octogee/stepup-verify.sock',
+            'SocketUser=root',
+            'SocketGroup=polkitd',
+            'SocketMode=0660',
+            'DirectoryMode=0755',
+            'WantedBy=sockets.target',
+        ):
+            self.assertIn(expected, socket_unit)
+        service_unit = (image_dir / 'rootfs/etc/systemd/system/octo-stepup-verify.service').read_text(encoding='utf-8')
+        for expected in (
+            'Type=simple',
+            'ExecStart=/usr/local/bin/octo-pam-stepup --serve-verify',
+            'User=root',
+            'Group=root',
+        ):
+            self.assertIn(expected, service_unit)
+        customize_sh = (image_dir / 'customize.sh').read_text(encoding='utf-8')
+        self.assertIn('systemctl enable octo-stepup-verify.socket', customize_sh)
 
         now = 1_700_000_500
+        polkitd_uid = 997
         with _stack() as stack:
             fx = Fixture(stack)
             mode_file = fx.root / 'allow-passwordless-sudo'
@@ -948,29 +992,129 @@ class TestPamStepUp(unittest.TestCase):
                 0,
             )
 
+            # Simulate polkitd (UID 997) being denied direct reads of octo's 0600 token file,
+            # while the privileged --serve-verify handler runs under euid=0.
+            real_open = os.open
+            real_fstat = os.fstat
+            token_path_str = str(token_file)
+            mode_path_str = str(mode_file)
+            ident_path_str = str(ident_file)
+            opened_paths = {}
+
+            def simulated_open(path, flags, *args, **kwargs):
+                if os.path.abspath(str(path)) == os.path.abspath(token_path_str) and os.geteuid() == polkitd_uid:
+                    raise PermissionError(13, 'Permission denied', path)
+                fd = real_open(path, flags, *args, **kwargs)
+                opened_paths[fd] = os.path.abspath(str(path))
+                return fd
+
+            def simulated_fstat(fd):
+                st = real_fstat(fd)
+                path = opened_paths.get(fd)
+                if path == os.path.abspath(token_path_str):
+                    return self._fake_stat(token_file, mode=0o600, uid=self.mod.OCTO_UID)
+                if path in (os.path.abspath(mode_path_str), os.path.abspath(ident_path_str)):
+                    return self._fake_stat(path, mode=0o600, uid=0)
+                return st
+
+            def query_via_socketpair(urlopen_fn, peer_uid=polkitd_uid):
+                server_conn, client_conn = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+
+                class SinglePairAcceptor:
+                    def accept(self):
+                        return server_conn, ''
+
+                with patch.object(os, 'open', side_effect=simulated_open), \
+                     patch.object(os, 'fstat', side_effect=simulated_fstat), \
+                     patch.object(self.mod, '_lookup_polkitd_uid', return_value=polkitd_uid):
+                    with patch.object(os, 'geteuid', return_value=0):
+                        srv_rc = self.mod.serve_verify_socket(
+                            sock=SinglePairAcceptor(),
+                            mode_file=mode_path_str,
+                            identity_file=ident_path_str,
+                            token_file=token_path_str,
+                            now_fn=lambda: now,
+                            urlopen_fn=urlopen_fn,
+                            peer_uid_fn=lambda _c: peer_uid,
+                            max_requests=1,
+                        )
+                        self.assertEqual(srv_rc, 0)
+                    with patch.object(os, 'geteuid', return_value=polkitd_uid):
+                        return self.mod.main(
+                            argv=spawn_cmd[1:],
+                            connect_fn=lambda _p: client_conn,
+                        )
+
             clean_env = {k: v for k, v in os.environ.items() if not k.startswith('PAM_')}
             with patch.dict(os.environ, clean_env, clear=True):
-                rc_fresh = self.mod.main(
-                    argv=spawn_cmd[1:],
-                    mode_file=str(mode_file),
-                    identity_file=str(ident_file),
-                    token_file=str(token_file),
-                    stdin_stream=io.StringIO(''),
-                    now_fn=lambda: now,
-                    urlopen_fn=self._fake_urlopen('owner-tok', lambda: now - 30),
-                )
-                self.assertEqual(rc_fresh, 0)
+                # Direct read by unprivileged polkitd MUST fail with PermissionError -> empty token.
+                with patch.object(os, 'open', side_effect=simulated_open), \
+                     patch.object(os, 'geteuid', return_value=polkitd_uid):
+                    self.assertEqual(
+                        self.mod.read_stepup_token(stdin_stream=io.StringIO(''), token_file=token_path_str),
+                        '',
+                    )
 
-                rc_expired = self.mod.main(
-                    argv=spawn_cmd[1:],
-                    mode_file=str(mode_file),
-                    identity_file=str(ident_file),
-                    token_file=str(token_file),
-                    stdin_stream=io.StringIO(''),
-                    now_fn=lambda: now,
-                    urlopen_fn=self._fake_urlopen('owner-tok', lambda: now - 301),
+                # Fresh owner token -> ALLOW (0) via privileged verify socket.
+                self.assertEqual(
+                    query_via_socketpair(self._fake_urlopen('owner-tok', lambda: now - 30)),
+                    0,
                 )
-                self.assertEqual(rc_expired, 1)
+
+                # Expired owner token -> DENY (1) via privileged verify socket.
+                self.assertEqual(
+                    query_via_socketpair(self._fake_urlopen('owner-tok', lambda: now - 301)),
+                    1,
+                )
+
+                # Disallowed peer UID (nobody=65534) -> DENY (1) even with fresh owner token.
+                self.assertEqual(
+                    query_via_socketpair(self._fake_urlopen('owner-tok', lambda: now - 30), peer_uid=65534),
+                    1,
+                )
+
+                # Missing / unreachable verify socket fails closed (1).
+                with patch.object(os, 'geteuid', return_value=polkitd_uid):
+                    self.assertEqual(
+                        self.mod.main(argv=spawn_cmd[1:], socket_path=str(fx.root / 'missing.sock')),
+                        1,
+                    )
+
+            # Verify SO_PEERCRED ucred unpacking and fail-closed OSError behavior.
+            class FakeCredConn:
+                def __init__(self, payload=None, fail=False):
+                    self._payload = payload
+                    self._fail = fail
+
+                def getsockopt(self, _lvl, _opt, _size):
+                    if self._fail:
+                        raise OSError('ENOPROTOOPT')
+                    return self._payload
+
+            with patch.object(self.mod.socket, 'SO_PEERCRED', 17, create=True):
+                self.assertEqual(
+                    self.mod._get_peer_uid(FakeCredConn(struct.pack('iII', 1234, polkitd_uid, polkitd_uid))),
+                    polkitd_uid,
+                )
+                self.assertEqual(self.mod._get_peer_uid(FakeCredConn(fail=True)), -1)
+
+            # Verify systemd LISTEN_FDS socket adoption (fd=3 when LISTEN_PID == os.getpid()).
+            adopted = []
+            with patch.dict(os.environ, {'LISTEN_PID': str(os.getpid()), 'LISTEN_FDS': '1'}), \
+                 patch.object(self.mod.socket, 'socket', side_effect=lambda *a, **kw: adopted.append((a, kw)) or 'fake-sock'):
+                self.assertEqual(self.mod._adopt_systemd_listen_socket(), 'fake-sock')
+            self.assertEqual(adopted, [((socket.AF_UNIX, socket.SOCK_STREAM), {'fileno': 3})])
+
+            # Verify standalone bind creates private 0700 parent dir and 0600 socket, then cleans up.
+            with tempfile.TemporaryDirectory(dir='/tmp') as short_tmp:
+                sock_dir = Path(short_tmp) / 'priv'
+                sock_path = sock_dir / 'verify.sock'
+                self.assertEqual(
+                    self.mod.serve_verify_socket(socket_path=str(sock_path), max_requests=0),
+                    0,
+                )
+                self.assertEqual(stat.S_IMODE(os.lstat(sock_dir).st_mode), 0o700)
+                self.assertFalse(sock_path.exists())
 
             # polkit-1 PAM service also enforces octo-only step-up.
             now_file = fx.root / 'now'
@@ -981,17 +1125,116 @@ class TestPamStepUp(unittest.TestCase):
             self.assertEqual(self._run_pam_service(fx, 'polkit-1', wrapper, user='octo'), 0)
             self.assertNotEqual(self._run_pam_service(fx, 'polkit-1', wrapper, user='nobody'), 0)
 
+    def test_polkit_check_over_unix_domain_socket_file(self):
+        import socket
+
+        now = 1_700_000_500
+        polkitd_uid = 997
+        with _stack() as stack, tempfile.TemporaryDirectory(dir='/tmp') as short_tmp:
+            fx = Fixture(stack)
+            mode_file = fx.root / 'allow-passwordless-sudo'
+            mode_file.write_text('false\n', encoding='utf-8')
+            os.chmod(mode_file, 0o600)
+            ident_file = fx.root / 'builder-identity.json'
+            ident_file.write_text(json.dumps({
+                'octogeeApiUrl': 'https://api.octogee.ai',
+                'gatewayId': 'gw-1',
+                'ownerUid': 'uid-owner',
+            }), encoding='utf-8')
+            os.chmod(ident_file, 0o600)
+            token_file = fx.root / 'octogee-stepup-token'
+            self.assertEqual(
+                self.mod.stage_stepup_token(stdin_stream=io.StringIO('owner-tok\n'), token_file=str(token_file)),
+                0,
+            )
+
+            auth_age = [30]
+            sock_path = os.path.join(short_tmp, 'stepup.sock')
+            srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_sock.bind(sock_path)
+            os.chmod(sock_path, 0o600)
+            srv_sock.listen(4)
+            srv_sock.settimeout(2.0)
+
+            server_thread = threading.Thread(
+                target=self.mod.serve_verify_socket,
+                kwargs={
+                    'sock': srv_sock,
+                    'mode_file': str(mode_file),
+                    'identity_file': str(ident_file),
+                    'token_file': str(token_file),
+                    'now_fn': lambda: now,
+                    'urlopen_fn': self._fake_urlopen('owner-tok', lambda: now - auth_age[0]),
+                    'allowed_uids': {0, self.mod.OCTO_UID, polkitd_uid},
+                    'peer_uid_fn': lambda _c: polkitd_uid,
+                    'max_requests': 2,
+                },
+                daemon=True,
+            )
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith('PAM_')}
+            server_thread.start()
+            try:
+                with patch.dict(os.environ, clean_env, clear=True):
+                    self.assertEqual(
+                        self.mod.main(argv=['--polkit-check'], socket_path=sock_path),
+                        0,
+                    )
+                    auth_age[0] = 301
+                    self.assertEqual(
+                        self.mod.main(argv=['--polkit-check'], socket_path=sock_path),
+                        1,
+                    )
+            finally:
+                srv_sock.close()
+                server_thread.join(timeout=3)
+
     def test_sudoers_disables_timestamp_cache_and_revokes_immediately(self):
+        import pwd
+        import re
         import shutil
         import subprocess
+        import sys
 
         sudoers_file = Path(__file__).parent / 'rootfs/etc/sudoers.d/octo-desktop'
         content = sudoers_file.read_text(encoding='utf-8')
         self.assertIn('Defaults:octo', content)
+        self.assertIn('noninteractive_auth', content)
         self.assertIn('timestamp_timeout=0', content)
+
+        def parse_sudo_version(binary):
+            ver_out = subprocess.run([binary, '-V'], capture_output=True, text=True, timeout=10)
+            m = re.search(r'version\s+(\d+)\.(\d+)\.(\d+)', ver_out.stdout + ver_out.stderr)
+            return tuple(int(part) for part in m.groups()) if m else None
+
         if shutil.which('visudo'):
-            check = subprocess.run(['visudo', '-cf', str(sudoers_file)], capture_output=True, text=True, timeout=10)
-            self.assertEqual(check.returncode, 0, check.stderr)
+            visudo_ver = parse_sudo_version('visudo')
+            if visudo_ver is None or visudo_ver >= (1, 9, 10):
+                check = subprocess.run(['visudo', '-cf', str(sudoers_file)], capture_output=True, text=True, timeout=10)
+                self.assertEqual(check.returncode, 0, check.stderr)
+            else:
+                with tempfile.NamedTemporaryFile('w', suffix='.sudoers', delete=False, encoding='utf-8') as tmp:
+                    tmp_path = tmp.name
+                    tmp.write(content.replace('noninteractive_auth, ', ''))
+                try:
+                    os.chmod(tmp_path, 0o600)
+                    check = subprocess.run(['visudo', '-cf', tmp_path], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(check.returncode, 0, check.stderr)
+                finally:
+                    os.unlink(tmp_path)
+
+        if sys.platform.startswith('linux') and os.getuid() == 0 and shutil.which('sudo'):
+            sudo_ver = parse_sudo_version('sudo')
+            installed = Path('/etc/sudoers.d/octo-desktop')
+            try:
+                pwd.getpwnam('octo')
+                has_octo = True
+            except KeyError:
+                has_octo = False
+            if sudo_ver is not None and sudo_ver >= (1, 9, 10) and has_octo and installed.exists() and installed.read_text(encoding='utf-8') == content:
+                policy = subprocess.run(['sudo', '-n', '-l', '-U', 'octo'], capture_output=True, text=True, timeout=10)
+                self.assertEqual(policy.returncode, 0, policy.stderr)
+                self.assertIn('noninteractive_auth', policy.stdout)
+                self.assertIn('timestamp_timeout=0', policy.stdout)
 
         now = [1_700_000_500]
         with _stack() as stack:
@@ -1069,7 +1312,7 @@ class TestPamStepUp(unittest.TestCase):
                 self.assertTrue(token_file.exists())
                 self.assertFalse(Path(self.mod.DEFAULT_STEPUP_TOKEN_FILE).exists())
                 self.assertEqual(stat.S_IMODE(os.lstat(token_file).st_mode), 0o600)
-                self.assertEqual(chowned, [(self.mod.OCTO_UID, self.mod.OCTO_UID)])
+                self.assertEqual(chowned, [(self.mod.OCTO_UID, self.mod.OCTO_UID), (self.mod.OCTO_UID, self.mod.OCTO_UID)])
 
                 # Reader as root accepts the OCTO_UID-owned staged file and rejects a root-owned file.
                 with patch.object(os, 'fstat', return_value=self._fake_stat(token_file, mode=0o600, uid=chowned[0][0])):
@@ -1093,6 +1336,111 @@ class TestPamStepUp(unittest.TestCase):
                 self.assertEqual(rc_fail, 1)
                 self.assertFalse(failed_file.exists())
                 self.assertEqual(list(fx.root.glob('failed-stage-token.tmp.*')), [])
+                self.assertEqual(list(fx.root.glob('failed-stage-token.staging')), [])
+
+    def test_stage_stepup_token_reclaims_abandoned_staging_files(self):
+        with _stack() as stack:
+            fx = Fixture(stack)
+            token_file = fx.root / 'octogee-stepup-token'
+            abandoned = [
+                fx.root / 'octogee-stepup-token.staging',
+                fx.root / 'octogee-stepup-token.tmp.99999',
+                fx.root / 'octogee-stepup-token.tmp.12345',
+            ]
+            for stale in abandoned:
+                stale.write_text('partial-stale-token\n', encoding='utf-8')
+                os.chmod(stale, 0o600)
+
+            fresh_jwt = self._make_jwt(auth_time=1_700_000_400, iat=1_700_000_400)
+            rc = self.mod.stage_stepup_token(
+                stdin_stream=io.StringIO(fresh_jwt + '\n'),
+                token_file=str(token_file),
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(token_file.read_text(encoding='utf-8').strip(), fresh_jwt)
+            self.assertEqual(stat.S_IMODE(os.lstat(token_file).st_mode), 0o600)
+            self.assertEqual(list(fx.root.glob('octogee-stepup-token.staging')), [])
+            self.assertEqual(list(fx.root.glob('octogee-stepup-token.tmp.*')), [])
+
+            # Interrupted write cleans up its staging file and leaves the existing token intact.
+            with patch.object(os, 'write', side_effect=OSError('ENOSPC')):
+                rc_err = self.mod.stage_stepup_token(
+                    stdin_stream=io.StringIO(self._make_jwt(auth_time=1_700_000_500, iat=1_700_000_500) + '\n'),
+                    token_file=str(token_file),
+                )
+            self.assertEqual(rc_err, 1)
+            self.assertEqual(token_file.read_text(encoding='utf-8').strip(), fresh_jwt)
+            self.assertEqual(list(fx.root.glob('octogee-stepup-token.staging')), [])
+
+    def test_stage_stepup_token_serializes_overlapping_writers_and_preserves_newer_jwt(self):
+        with _stack() as stack:
+            fx = Fixture(stack)
+            token_file = fx.root / 'octogee-stepup-token'
+            older_jwt = self._make_jwt(auth_time=1_700_000_000, iat=1_700_000_000)
+            newer_jwt = self._make_jwt(auth_time=1_700_000_400, iat=1_700_000_400)
+            same_auth_newer_iat_jwt = self._make_jwt(auth_time=1_700_000_400, iat=1_700_000_450)
+
+            entered_read = threading.Event()
+            release_first = threading.Event()
+
+            class BlockingStream:
+                def __init__(self, payload):
+                    self._payload = payload
+
+                def isatty(self):
+                    return False
+
+                def read(self, _n=-1):
+                    entered_read.set()
+                    release_first.wait(timeout=5)
+                    return self._payload
+
+            results = {}
+
+            def run_writer(name, stream):
+                results[name] = self.mod.stage_stepup_token(stdin_stream=stream, token_file=str(token_file))
+
+            # Writer 1 holds the exclusive flock while reading; Writer 2 must wait until Writer 1 finishes.
+            t1 = threading.Thread(target=run_writer, args=('older', BlockingStream(older_jwt + '\n')))
+            t2 = threading.Thread(target=run_writer, args=('newer', io.StringIO(newer_jwt + '\n')))
+            t1.start()
+            self.assertTrue(entered_read.wait(timeout=5))
+            t2.start()
+            t2.join(timeout=0.1)
+            self.assertTrue(t2.is_alive(), 'overlapping writer must serialize behind flock')
+            release_first.set()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+            self.assertEqual(results, {'older': 0, 'newer': 0})
+            self.assertEqual(token_file.read_text(encoding='utf-8').strip(), newer_jwt)
+            self.assertEqual(list(fx.root.glob('octogee-stepup-token.staging')), [])
+            self.assertEqual(list(fx.root.glob('octogee-stepup-token.tmp.*')), [])
+
+            # Out-of-order delayed writer with an older expired JWT MUST NOT overwrite the newer fresh JWT.
+            rc_stale = self.mod.stage_stepup_token(
+                stdin_stream=io.StringIO(older_jwt + '\n'),
+                token_file=str(token_file),
+            )
+            self.assertEqual(rc_stale, 0)
+            self.assertEqual(token_file.read_text(encoding='utf-8').strip(), newer_jwt)
+
+            # Same auth_time with strictly newer iat advances; older iat does not regress.
+            self.assertEqual(
+                self.mod.stage_stepup_token(
+                    stdin_stream=io.StringIO(same_auth_newer_iat_jwt + '\n'),
+                    token_file=str(token_file),
+                ),
+                0,
+            )
+            self.assertEqual(token_file.read_text(encoding='utf-8').strip(), same_auth_newer_iat_jwt)
+            self.assertEqual(
+                self.mod.stage_stepup_token(
+                    stdin_stream=io.StringIO(newer_jwt + '\n'),
+                    token_file=str(token_file),
+                ),
+                0,
+            )
+            self.assertEqual(token_file.read_text(encoding='utf-8').strip(), same_auth_newer_iat_jwt)
 
     def test_stepup_token_verification_fresh_expired_owner_mismatch(self):
         import http.server
