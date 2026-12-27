@@ -300,9 +300,11 @@ func (a *sleepAdmission) adoptRestoredLease(ctx context.Context, rpc GatewayRPCC
 	return nil
 }
 
-// Reclaim obsolete markers written by retired pods that have no active
-// suspension or unfinished wake once a newer owner has completed a later epoch.
-func (a *sleepAdmission) reclaimRetiredMarkers() {
+// Reclaim obsolete markers written by retired pods once a newer owner has
+// completed a later epoch. Running markers with all wakes ready are safe to
+// remove directly; suspended markers require local OpenClaw to confirm the
+// native lease is absent so an active snapshot lease is never discarded.
+func (a *sleepAdmission) reclaimRetiredMarkers(ctx context.Context, rpc GatewayRPCClient) {
 	if a.pending != nil || a.openClawDir == "" || a.gatewayID == "" || a.podUID == "" || a.epoch <= 0 {
 		return
 	}
@@ -328,9 +330,6 @@ func (a *sleepAdmission) reclaimRetiredMarkers() {
 			intent.GatewayID != a.gatewayID || intent.PodUID == "" || intent.PodUID == a.podUID {
 			continue
 		}
-		if intent.Through != servicesRunning {
-			continue
-		}
 		retiredEpoch := max(intent.Epoch, intent.Fence)
 		allReady := true
 		for i := range intent.Wakes {
@@ -340,8 +339,35 @@ func (a *sleepAdmission) reclaimRetiredMarkers() {
 			}
 			retiredEpoch = max(retiredEpoch, intent.Wakes[i].Epoch)
 		}
-		if allReady && retiredEpoch < a.epoch {
-			_ = os.Remove(path)
+		if retiredEpoch >= a.epoch {
+			continue
 		}
+		if intent.Through == servicesRunning {
+			if allReady {
+				_ = os.Remove(path)
+			}
+			continue
+		}
+		if intent.Through == "" || intent.Through == suspendedGateway {
+			leaseID := intent.ReleasingLeaseID
+			if leaseID == "" && !intent.RollingBack {
+				leaseID = intent.AcknowledgedLeaseID
+			}
+			if leaseID != "" {
+				if rpc == nil {
+					continue
+				}
+				status, err := rpc.GatewaySuspendStatus(ctx, leaseID)
+				if err != nil {
+					if !refusedSuspension(err) {
+						continue
+					}
+				} else if (status.Status == "ready" || status.Status == "draining") &&
+					(status.SuspensionID == "" || status.SuspensionID == leaseID) {
+					continue
+				}
+			}
+		}
+		_ = os.Remove(path)
 	}
 }

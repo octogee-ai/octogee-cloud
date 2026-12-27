@@ -863,7 +863,7 @@ func mountSleepLifecycleRoutes(
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "wake checkpoint unavailable"})
 			return false
 		}
-		admission.reclaimRetiredMarkers()
+		admission.reclaimRetiredMarkers(ctx, rpc)
 		return true
 	}
 
@@ -883,7 +883,7 @@ func mountSleepLifecycleRoutes(
 						writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "wake checkpoint unavailable"})
 						return false
 					}
-					admission.reclaimRetiredMarkers()
+					admission.reclaimRetiredMarkers(ctx, rpc)
 				}
 				return true
 			}
@@ -895,12 +895,15 @@ func mountSleepLifecycleRoutes(
 					return false
 				}
 			}
-			if drainAll || keep > 0 {
+			if keep > 0 {
 				admission.wakes[i] = wakeCheckpoint{}
 				admission.wakes = append(admission.wakes[:i], admission.wakes[i+1:]...)
 				continue
 			}
 			i++
+		}
+		if drainAll && len(admission.wakes) > 0 {
+			admission.wakes = nil
 		}
 		return true
 	}

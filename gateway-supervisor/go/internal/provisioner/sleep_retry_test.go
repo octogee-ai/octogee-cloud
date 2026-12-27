@@ -76,14 +76,17 @@ func (r *sleepRetryRPC) GatewaySuspendPrepare(_ context.Context, requestID strin
 
 func (r *sleepRetryRPC) GatewaySuspendStatus(_ context.Context, id string) (GatewaySuspension, error) {
 	r.record("gateway.suspend.status")
-	if id == "" || id != r.activeLease {
-		return GatewaySuspension{}, errors.New("status requested for foreign lease")
-	}
 	if r.duringStatus != nil {
 		r.duringStatus()
 	}
 	if r.leaseStatusErr != nil {
 		return GatewaySuspension{}, r.leaseStatusErr
+	}
+	if id == "" || id != r.activeLease {
+		if r.activeLease == "" {
+			return GatewaySuspension{Status: "running"}, nil
+		}
+		return GatewaySuspension{}, &OpenclawWireError{Code: "rpc-error", ServerCode: "INVALID_REQUEST", Message: "a different gateway suspension is prepared"}
 	}
 	return GatewaySuspension{Status: r.status, ExpiresAtMs: time.Now().Add(time.Minute).UnixMilli()}, nil
 }
@@ -1369,6 +1372,54 @@ func TestSleepLifecycleResumeRetries(t *testing.T) {
 		var intent sleepLeaseIntent
 		if err := json.Unmarshal(raw, &intent); err != nil || intent.PodUID != "isolated-pod-2" {
 			t.Fatalf("expected only current owner marker, got %+v (%v)", intent, err)
+		}
+	})
+	t.Run("reclaim-cold-boot-suspended-markers", func(t *testing.T) {
+		pod1, call1 := newSleepRetryHandler(t)
+		call1(PrepareSleepPath, 1, false, http.StatusOK)
+		// Cold-boot replacement pod has no native lease; completing a later wake
+		// reclaims pod1's stale suspended marker after confirming lease absence.
+		pod2, call2 := newSleepRetryHandlerAt(t, pod1.dir, "isolated-pod-2")
+		call2(PostWakePath, 2, false, http.StatusOK)
+		marker := sleepIntentPath(t, pod2.dir)
+		raw, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var intent sleepLeaseIntent
+		if err := json.Unmarshal(raw, &intent); err != nil || intent.PodUID != "isolated-pod-2" {
+			t.Fatalf("expected pod1 suspended marker reclaimed, got %+v (%v)", intent, err)
+		}
+		// Another cold-boot replacement after pod2 prepares also reclaims pod2.
+		call2(PrepareSleepPath, 3, false, http.StatusOK)
+		pod3, call3 := newSleepRetryHandlerAt(t, pod1.dir, "isolated-pod-3")
+		call3(PostWakePath, 4, false, http.StatusOK)
+		marker = sleepIntentPath(t, pod3.dir)
+		raw, err = os.ReadFile(marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		intent = sleepLeaseIntent{}
+		if err := json.Unmarshal(raw, &intent); err != nil || intent.PodUID != "isolated-pod-3" {
+			t.Fatalf("expected pod2 suspended marker reclaimed, got %+v (%v)", intent, err)
+		}
+	})
+	t.Run("prepare-drain-retains-completed-predecessor-on-successor-failure", func(t *testing.T) {
+		rpc, call := newSleepRetryHandler(t)
+		rpc.failEdgeWake = true
+		call(PostWakePath, 1, false, http.StatusServiceUnavailable)
+		rpc.wakeSince = 3000
+		call(PostWakePath, 2, false, http.StatusServiceUnavailable)
+		rpc.failEdgeWake = false
+		rpc.failEdgeEpoch = 2
+		// Prepare drains window 1 (succeeds) then fails on window 2.
+		call(PrepareSleepPath, 3, false, http.StatusServiceUnavailable)
+		rpc.failEdgeEpoch = 0
+		rpc.wakeSince = 950
+		rpc.wakeUntil = 2500
+		call(PostWakePath, 4, false, http.StatusOK)
+		if !slices.Equal(rpc.cronCalls, [][2]int64{{950, 2000}, {3000, 4050}}) || len(rpc.mmResumeParams) != 2 {
+			t.Fatalf("takeover after failed prepare drain repeated window 1: %v %v", rpc.cronCalls, rpc.mmResumeParams)
 		}
 	})
 }
