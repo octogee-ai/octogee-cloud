@@ -1,8 +1,10 @@
 package controller
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -70,7 +72,7 @@ func TestSelectedHelmFamily(t *testing.T) {
 			}
 			for _, name := range tc.platform {
 				im := values.ReleaseImages[name]
-				if im.Repository != repo+"/"+name || im.Tag != sha[:7] || im.Digest != "sha256:"+strings.Repeat("4", 64) {
+				if im.Repository != repo+"/"+name || im.Tag != sha[:7] || im.Digest != fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(name))) {
 					t.Errorf("%s: %+v", name, im)
 				}
 			}
@@ -115,8 +117,8 @@ func TestInvalidReleaseSelection(t *testing.T) {
 func TestRenderRequiresActiveTestRegistry(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "targets.json")
 	for _, doc := range []string{
-		`{"activeTargets":{"test":"prod"},"targets":{"prod":{"environment":"prod","lifecycle":"active"}}}`,
-		`{"activeTargets":{"test":"old"},"targets":{"old":{"environment":"test","lifecycle":"frozen"}}}`,
+		`{"activeTargets":{"test":"prod"},"targets":{"prod":{"environment":"prod","lifecycle":"active","artifactRegistry":{"projectId":"test","location":"us-central1","repository":"images"}}}}`,
+		`{"activeTargets":{"test":"old"},"targets":{"old":{"environment":"test","lifecycle":"frozen","artifactRegistry":{"projectId":"test","location":"us-central1","repository":"images"}}}}`,
 		`{"activeTargets":{"test":"current"},"targets":{"current":{"environment":"test","lifecycle":"active","artifactRegistry":{"projectId":"test","location":"us-central1","repository":"../other"}}}}`,
 	} {
 		if err := os.WriteFile(file, []byte(doc), 0600); err != nil {
@@ -125,6 +127,9 @@ func TestRenderRequiresActiveTestRegistry(t *testing.T) {
 		raw, err := RenderReleaseHelmValues(t.Context(), file, strings.Repeat("a", 40), nil)
 		if err == nil || len(raw) != 0 {
 			t.Fatal("invalid registry accepted")
+		}
+		if !strings.Contains(doc, "../other") && !strings.Contains(err.Error(), "missing active test deployment target") {
+			t.Fatal(err)
 		}
 	}
 }
@@ -151,5 +156,24 @@ func TestNamespaceRejectsInvalidReleaseBeforeProvisioning(t *testing.T) {
 		if err == nil || cmd.ProcessState.ExitCode() != 1 || !strings.Contains(string(output), "before any destructive step") {
 			t.Fatalf("release %q: %s %v", sha, output, err)
 		}
+	}
+}
+
+func TestHelmWrapperResolvesCallerPaths(t *testing.T) {
+	dir := t.TempDir()
+	script, err := filepath.Abs("../../../../scripts/distribution/render-release-helm-values.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(`#!/bin/sh
+test "$GOOGLE_APPLICATION_CREDENTIALS" = "$PWD/test fixture.json" && test "$OCTOGEE_DEPLOYMENT_TARGETS" = "$PWD/targets.json"
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), "/bin/bash", script, strings.Repeat("a", 40))
+	cmd.Dir = dir
+	cmd.Env = []string{"HOME=" + dir, "PATH=" + dir + ":/usr/bin:/bin", "GOOGLE_APPLICATION_CREDENTIALS=test fixture.json", "OCTOGEE_DEPLOYMENT_TARGETS=targets.json"}
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("relative caller paths: %v %s", err, output)
 	}
 }

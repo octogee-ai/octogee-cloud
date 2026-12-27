@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -39,7 +41,7 @@ func makeReleaseFixture(t *testing.T, sha, repoURL, openclawSHA string, gwChar, 
 	edgeDigest := "sha256:" + strings.Repeat(edgeChar, 64)
 	platform := map[string]string{}
 	for _, name := range images {
-		platform[name] = "sha256:" + strings.Repeat("4", 64)
+		platform[name] = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(name)))
 	}
 	payload, err := json.Marshal(map[string]any{
 		"sourceSha":         sha,

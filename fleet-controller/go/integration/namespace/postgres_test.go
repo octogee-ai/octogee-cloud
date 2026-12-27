@@ -151,7 +151,7 @@ func TestNamespacePreflight(t *testing.T) {
 			if code != 42 || helm <= client || !strings.Contains(calls, "terraform init") {
 				t.Fatalf("unexpected recreation order: %s %s", calls, out)
 			}
-		} else if code == 0 || !strings.Contains(out, "before recreating this namespace") || helm >= 0 || strings.Contains(calls, "kubectl delete") || strings.Contains(calls, "terraform ") {
+		} else if code == 0 || !strings.Contains(out, "before recreating this namespace") || helm >= 0 || strings.Contains(calls, " delete ") || strings.Contains(calls, "terraform ") {
 			t.Fatalf("missing %q: %s %s", missing, calls, out)
 		}
 	}
