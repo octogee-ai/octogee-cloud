@@ -372,7 +372,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		return err
 	}
 	var stopped <-chan error
-	var leaseErr, workerErr, stopErr error
+	var leaseErr, workerErr, callerErr, stopErr error
 	var expired bool
 	err = invoke(func() error {
 		session := base
@@ -381,14 +381,7 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 		final := func() error {
 			probe, end := context.WithTimeout(leased, 10*time.Second)
 			defer end()
-			fresh, err := w.verifyWorkspace(probe, q, p, deadline)
-			if err != nil {
-				return err
-			}
-			// A provider can withdraw access while the last lease read
-			// waits. Make the controller's guarded grant check the final
-			// decision. Do not queue another standalone read after it.
-			return w.checkWorkspace(probe, fresh)
+			return w.verifyWorkspace(probe, q, p, deadline)
 		}
 		if _, err := w.observe(leased, p, session, usage.SessionStart, final); err != nil {
 			return err
@@ -402,13 +395,15 @@ func (r *Runtime) Do(ctx context.Context, q Request, work func(context.Context) 
 			// fire late, and cancellation during persistence must not
 			// retroactively change the outcome of completed work.
 			expired = !time.Now().Before(deadline)
+			// The child only retains the first cancellation cause.
+			callerErr = contextFailure(ctx)
 			leaseErr, workerErr = contextFailure(leased), contextFailure(w.ctx)
 			stop()
 			stopped, stopErr = w.write(leased, p, session, usage.SessionStop, nil, &stopPair{base, checked})
 		}()
 		return w.execute(leased, deadline, work)
 	})
-	err = combine(combine(err, leaseErr), workerErr)
+	err = combine(combine(combine(err, leaseErr), workerErr), callerErr)
 	if expired {
 		err = combine(err, pool.ErrStale)
 	}
@@ -434,30 +429,26 @@ func (w *worker) execute(leased context.Context, deadline time.Time, work func(c
 	return work(leased)
 }
 
-// Check the exact active assignment on both sides of the provider read.
-// The controller can still own the lease after a provider grant is revoked.
-func (w *worker) verifyWorkspace(ctx context.Context, q Request, p pool.Placement, deadline time.Time) (pool.Placement, error) {
-	read := func() (pool.Placement, error) {
+// Re-read the assignment after the provider probe. The grant can be
+// withdrawn during that read, so both dispatch and monitoring must end
+// with the controller's guarded check on the fresh placement.
+func (w *worker) verifyWorkspace(ctx context.Context, q Request, p pool.Placement, deadline time.Time) error {
+	for range 2 {
 		fresh, err := w.admit(ctx, q)
 		if err != nil {
-			return pool.Placement{}, err
+			return err
 		}
-		if w.ctx.Err() != nil {
-			return pool.Placement{}, context.Cause(w.ctx)
+		if err := contextFailure(w.ctx); err != nil {
+			return err
 		}
 		if !sameBinding(p, fresh) || fresh.ExpiresAt.Before(deadline) || !time.Now().Before(deadline) {
-			return pool.Placement{}, pool.ErrStale
+			return pool.ErrStale
 		}
-		return fresh, nil
+		if err := w.checkWorkspace(ctx, fresh); err != nil {
+			return err
+		}
 	}
-	fresh, err := read()
-	if err != nil {
-		return pool.Placement{}, err
-	}
-	if err = w.checkWorkspace(ctx, fresh); err != nil {
-		return pool.Placement{}, err
-	}
-	return read()
+	return nil
 }
 
 func (w *worker) watchLease(ctx context.Context, cancel context.CancelCauseFunc, q Request, p pool.Placement, deadline time.Time) {
@@ -469,7 +460,7 @@ func (w *worker) watchLease(ctx context.Context, cancel context.CancelCauseFunc,
 			return
 		case <-ticker.C:
 			probe, end := context.WithTimeout(ctx, 3*time.Second)
-			_, err := w.verifyWorkspace(probe, q, p, deadline)
+			err := w.verifyWorkspace(probe, q, p, deadline)
 			end()
 			if ctx.Err() != nil {
 				return
