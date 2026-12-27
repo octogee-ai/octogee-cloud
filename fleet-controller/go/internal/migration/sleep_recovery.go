@@ -5,11 +5,43 @@ import (
 	"errors"
 	"maps"
 	"reflect"
+	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
+
+// Each advisory lock needs one connection while its callback uses another.
+// Share the budget across stores backed by the same pool. Never queue a
+// second worker behind a held slot while it may itself hold a connection.
+var builderLocks = struct {
+	sync.Mutex
+	active map[*pgxpool.Pool]int32
+}{active: make(map[*pgxpool.Pool]int32)}
+
+func reserveBuilderLock(pool *pgxpool.Pool) (func(), error) {
+	limit := pool.Stat().MaxConns() / 2
+	if limit == 0 {
+		return nil, errors.New("builder recovery requires at least two database connections")
+	}
+	builderLocks.Lock()
+	defer builderLocks.Unlock()
+	if builderLocks.active[pool] >= limit {
+		return nil, ErrWakePending
+	}
+	builderLocks.active[pool]++
+	return func() {
+		builderLocks.Lock()
+		defer builderLocks.Unlock()
+		builderLocks.active[pool]--
+		if builderLocks.active[pool] == 0 {
+			delete(builderLocks.active, pool)
+		}
+	}, nil
+}
 
 // A quiesce may still be polling, or a schedule removal may already be on
 // the wire when another replica sees a sleeping target. Serialize only this
@@ -19,6 +51,11 @@ import (
 func withBuilderSource(ctx context.Context, w TransferWorker, in HandoffRequest, work func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 14*time.Minute)
 	defer cancel()
+	release, err := reserveBuilderLock(w.DB.Pool())
+	if err != nil {
+		return err
+	}
+	defer release()
 	tx, err := w.DB.Pool().Begin(ctx)
 	if err != nil {
 		return err

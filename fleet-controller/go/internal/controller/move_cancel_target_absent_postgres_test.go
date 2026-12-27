@@ -405,6 +405,35 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		}
 	})
 
+	for _, change := range []string{"paused", "reassigned"} {
+		t.Run("no pod wake after target "+change+" during discovery", func(t *testing.T) {
+			db := setup(t)
+			m := wire(activation(t, db, "pre-sync-state"))
+			_, err := db.SleepState.EnsureAwake(ctx, m.to, "gke-pod-snapshot", "", 1)
+			check(err)
+			epoch, err := db.SleepState.BeginSleepPrep(ctx, m.to, "fleet", 10, 100)
+			check(err)
+			check(db.SleepState.CommitSleeping(ctx, m.to, epoch, "snap", "hash", 1, nil, nil, 20))
+			changed := false
+			m.cluster.onList = func(id string) {
+				if changed || id != m.from {
+					return
+				}
+				patch := map[string]any{"desiredStatus": "paused"}
+				if change == "reassigned" {
+					patch = map[string]any{"ownerUid": "other-user", "builderSlug": "other-builder", "allocation": map[string]any{"leaseId": "another-lease", "generation": 2, "claimedByUid": "other-user"}}
+				}
+				check(db.Gateways.PatchRoot(ctx, m.to, patch, nil))
+				changed = true
+			}
+			wakes := 0
+			m.d.wakeGateway = func(context.Context, string, string) error { wakes++; return errors.New("unexpected stale wake") }
+			if err := m.d.sharedMove(ctx, m.load()); err == nil || !changed || wakes != 0 {
+				t.Fatalf("changed=%v stale wake calls=%d err=%v", changed, wakes, err)
+			}
+		})
+	}
+
 	for _, source := range []string{"missing", "replaced", "unchanged"} {
 		t.Run("pod wake despite Shared source "+source, func(t *testing.T) {
 			db := setup(t)

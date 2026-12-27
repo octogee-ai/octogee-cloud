@@ -448,11 +448,29 @@ func checkMigrationWake(ctx context.Context, tx *platformstate.Store, initial mi
 	if excluded {
 		read = migration.ReadLostMove
 	}
-	live, err := read(ctx, tx, initial.Operation)
+	expected := initial.Operation
+	// A successful source recovery may have moved this same claim to
+	// rollback and restored the original assignment to serving.
+	recovering := initial.TargetPodBacked && initial.Assignment.State == "quiescing" && gateway.GatewayID == initial.Request.To
+	if recovering {
+		current, err := tx.Journal.GetOperation(ctx, expected.ID)
+		if err != nil {
+			return err
+		}
+		if current == nil {
+			return errors.New("migration disappeared before wake")
+		}
+		expected = *current
+	}
+	live, err := read(ctx, tx, expected)
 	if err != nil {
 		return err
 	}
-	if live.Assignment.Revision != initial.Assignment.Revision || !migration.SameGateway(live.Source, initial.Source) || !migration.SameGateway(live.Target, initial.Target) ||
+	restored := recovering && live.Assignment.State == "serving" && live.Assignment.GatewayID == initial.Request.From &&
+		live.Assignment.Epoch == initial.Assignment.Epoch && live.Operation.CutoverCommittedAt == nil &&
+		reflect.DeepEqual(live.Request, initial.Request)
+	if (!restored && (live.Assignment.Revision != initial.Assignment.Revision || live.Operation.Revision != initial.Operation.Revision)) ||
+		live.TargetPodBacked != initial.TargetPodBacked || !migration.SameGateway(live.Source, initial.Source) || !migration.SameGateway(live.Target, initial.Target) ||
 		gateway.GatewayID != live.Source.GatewayID && gateway.GatewayID != live.Target.GatewayID {
 		return errors.New("migration placement changed before wake")
 	}
@@ -591,21 +609,22 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			return err
 		})
 	}
-	if err != nil {
-		// A missing or replaced Shared pod cannot be resumed. The target
-		// must still wake for the normal move or rollback to make progress.
-		// Revalidate after discovery and any failed source RPC.
-		if building && !targetGone && initial.TargetPodBacked && wakeErr == nil {
-			placementErr := d.store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.recheck-pod-wake"}, func(tx *platformstate.Store) error {
+	// A missing or replaced Shared pod cannot be resumed. Still wake its
+	// target for rollback. Revalidate in either case after source discovery.
+	if building && !targetGone && wakeErr == nil && (err == nil || initial.TargetPodBacked) {
+		if initial.TargetPodBacked {
+			wakeErr = d.store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.recheck-pod-wake"}, func(tx *platformstate.Store) error {
 				return checkMigrationWake(ctx, tx, initial, initial.Target, excluded)
 			})
-			if placementErr == nil {
-				wakeErr = d.ensurePodAwakeForMigration(ctx, initial.Target)
-			} else {
-				wakeErr = placementErr
-			}
+		}
+		if wakeErr == nil {
+			wakeErr = d.ensurePodAwakeForMigration(ctx, initial.Target)
+		}
+		if err != nil && wakeErr != nil {
 			err = errors.Join(err, wakeErr)
 		}
+	}
+	if err != nil {
 		if errors.Is(err, migration.ErrWakePending) {
 			return dependencyWaitError{err: err}
 		}
@@ -615,9 +634,6 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	if building && !targetGone {
 		if wakeErr != nil {
 			return wakeErr
-		}
-		if err := d.ensurePodAwakeForMigration(ctx, initial.Target); err != nil {
-			return err
 		}
 		dst, err = d.isolatedEndpoint(ctx, initial.Target, true, initial.Request.MigrationID)
 	} else if !targetGone {
