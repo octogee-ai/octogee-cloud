@@ -212,3 +212,26 @@ func TestVerifyReportWireEquivalence(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewUsesSeparateOperatorPolicy(t *testing.T) {
+	request := `{"op":"preview","environment":"test","tenantId":"tenant","builderId":"builder","fromMs":1,"toMs":1000,"proofs":[{}],"report":{}}`
+	policy := `{"environment":"test","tenantId":"tenant","builderId":"builder","payerRef":"candidate","revision":1,"fromMs":1,"toMs":1000,"keepDays":90}`
+	t.Setenv("OCTOGEE_TEST_AUDIT_POLICY", policy)
+	if _, err := invocation(strings.NewReader(request), nil); err != nil {
+		t.Fatal("manual preview failed", err)
+	}
+	for _, bad := range []string{strings.Replace(request, `"op":`, `"payerRef":"other","op":`, 1), strings.Replace(request, `,"report":{}`, "", 1), strings.Replace(request, `[{}]`, "[]", 1)} {
+		if _, err := invocation(strings.NewReader(bad), nil); err == nil {
+			t.Fatal("unsafe preview", bad)
+		}
+	}
+	if _, err := invocation(strings.NewReader(request), []string{"--scheduled"}); err == nil {
+		t.Fatal("timer accepted a preview")
+	}
+	for _, bad := range []string{"", strings.Replace(policy, `"revision":1`, `"revision":1,"revision":2`, 1), strings.Replace(policy, `"keepDays":90`, `"charge":true`, 1)} {
+		t.Setenv("OCTOGEE_TEST_AUDIT_POLICY", bad)
+		if _, err := invocation(strings.NewReader(request), nil); err == nil {
+			t.Fatal("untrusted policy", bad)
+		}
+	}
+}
