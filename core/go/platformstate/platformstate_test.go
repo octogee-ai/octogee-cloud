@@ -1,6 +1,7 @@
 package platformstate
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -230,5 +232,129 @@ func TestAssignmentsWatchSelectKeysUsesUnnest(t *testing.T) {
 	wantValues := []any{[]string{"gw-1", "gw-2"}, []string{"u1", "u2"}, "gw-1"}
 	if !reflect.DeepEqual(params.Values, wantValues) {
 		t.Fatalf("params = %#v, want %#v", params.Values, wantValues)
+	}
+}
+
+type fakeGatewayRevRows struct {
+	pgx.Rows
+	revs []int64
+	idx  int
+}
+
+func (r *fakeGatewayRevRows) Close()                        {}
+func (r *fakeGatewayRevRows) Err() error                    { return nil }
+func (r *fakeGatewayRevRows) CommandTag() pgconn.CommandTag { return pgconn.CommandTag{} }
+func (r *fakeGatewayRevRows) FieldDescriptions() []pgconn.FieldDescription {
+	return []pgconn.FieldDescription{{Name: "revision"}}
+}
+func (r *fakeGatewayRevRows) Next() bool {
+	if r.idx >= len(r.revs) {
+		return false
+	}
+	r.idx++
+	return true
+}
+func (r *fakeGatewayRevRows) Scan(dest ...any) error { return nil }
+func (r *fakeGatewayRevRows) Values() ([]any, error) { return []any{r.revs[r.idx-1]}, nil }
+func (r *fakeGatewayRevRows) RawValues() [][]byte    { return nil }
+func (r *fakeGatewayRevRows) Conn() *pgx.Conn        { return nil }
+
+type fakeTurnKeySession struct {
+	gateways   map[string]int64
+	keys       map[string]string
+	atomicUsed bool
+	forShare   bool
+}
+
+func (s *fakeTurnKeySession) SchemaIdent() string { return `"platform"` }
+func (s *fakeTurnKeySession) Transactional() bool { return true }
+func (s *fakeTurnKeySession) ReadOnly() bool      { return false }
+func (s *fakeTurnKeySession) QueryRow(context.Context, string, string, ...any) pgx.Row {
+	return nil
+}
+func (s *fakeTurnKeySession) ExecRaw(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, errors.New("unexpected ExecRaw")
+}
+func (s *fakeTurnKeySession) QueryRaw(context.Context, string, ...any) (pgx.Rows, error) {
+	return nil, errors.New("unexpected QueryRaw")
+}
+func (s *fakeTurnKeySession) Atomically(_ context.Context, _ string, fn func(Session) error) error {
+	s.atomicUsed = true
+	return fn(s)
+}
+func (s *fakeTurnKeySession) Query(_ context.Context, _ string, sql string, args ...any) (pgx.Rows, error) {
+	if strings.Contains(sql, "FROM $schema.gateways") && strings.Contains(sql, "FOR SHARE") {
+		s.forShare = true
+		gwID, _ := args[0].(string)
+		if rev, ok := s.gateways[gwID]; ok {
+			return &fakeGatewayRevRows{revs: []int64{rev}}, nil
+		}
+		return &fakeGatewayRevRows{}, nil
+	}
+	return nil, fmt.Errorf("unexpected Query: %s", sql)
+}
+func (s *fakeTurnKeySession) Exec(_ context.Context, _ string, _ RecordKey, sql string, args ...any) (pgconn.CommandTag, error) {
+	if !strings.Contains(sql, "INSERT INTO $schema.gateway_turn_capability_keys") {
+		return pgconn.CommandTag{}, fmt.Errorf("unexpected Exec: %s", sql)
+	}
+	gwID, _ := args[0].(string)
+	kid, _ := args[1].(string)
+	s.keys[gwID] = kid
+	return pgconn.NewCommandTag("INSERT 0 1"), nil
+}
+
+func TestPutTurnCapabilityKeyFencesGatewayRevision(t *testing.T) {
+	ctx := t.Context()
+	sess := &fakeTurnKeySession{
+		gateways: map[string]int64{},
+		keys:     map[string]string{},
+	}
+	repo := &GatewaysRepo{session: sess}
+
+	// Missing expected revision is rejected before touching the database.
+	var malformed *MalformedRecordError
+	if err := repo.PutTurnCapabilityKey(ctx, "shared-a", "kid-1", "pem-1", 1000, ""); !errors.As(err, &malformed) {
+		t.Fatalf("expected MalformedRecordError for empty revision, got %v", err)
+	}
+
+	// Publishing for a non-existent gateway returns MissingRecordError.
+	var missing *MissingRecordError
+	if err := repo.PutTurnCapabilityKey(ctx, "shared-a", "kid-1", "pem-1", 1000, "10"); !errors.As(err, &missing) {
+		t.Fatalf("expected MissingRecordError for missing gateway, got %v", err)
+	}
+	if !sess.atomicUsed || !sess.forShare {
+		t.Fatalf("expected atomic SELECT ... FOR SHARE lock, atomic=%v forShare=%v", sess.atomicUsed, sess.forShare)
+	}
+
+	// First incarnation (revision 10) publishes its key cleanly.
+	sess.gateways["shared-a"] = 10
+	if err := repo.PutTurnCapabilityKey(ctx, "shared-a", "kid-old", "pem-old", 1005, "10"); err != nil {
+		t.Fatalf("PutTurnCapabilityKey(incarnation 1): %v", err)
+	}
+	if sess.keys["shared-a"] != "kid-old" {
+		t.Fatalf("stored key = %q, want kid-old", sess.keys["shared-a"])
+	}
+
+	// Simulate gateway delete (FK cascade removes key) and ID reuse (new revision 25).
+	delete(sess.gateways, "shared-a")
+	delete(sess.keys, "shared-a")
+	sess.gateways["shared-a"] = 25
+
+	// Delayed publication from predecessor incarnation (revision 10) must be rejected.
+	var fence *FenceMismatchError
+	err := repo.PutTurnCapabilityKey(ctx, "shared-a", "kid-old-delayed", "pem-old", 2001, "10")
+	if !errors.As(err, &fence) || fence.Fence != "revision" || fence.Expected != "10" || fence.Actual != "25" {
+		t.Fatalf("expected FenceMismatchError(10 vs 25), got %v", err)
+	}
+	if got := sess.keys["shared-a"]; got != "" {
+		t.Fatalf("replacement gateway inherited delayed predecessor key %q", got)
+	}
+
+	// Replacement incarnation (revision 25) publishes its own key cleanly.
+	if err := repo.PutTurnCapabilityKey(ctx, "shared-a", "kid-new", "pem-new", 2005, "25"); err != nil {
+		t.Fatalf("PutTurnCapabilityKey(incarnation 2): %v", err)
+	}
+	if sess.keys["shared-a"] != "kid-new" {
+		t.Fatalf("stored key = %q, want kid-new", sess.keys["shared-a"])
 	}
 }

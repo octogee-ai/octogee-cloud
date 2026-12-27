@@ -524,13 +524,13 @@ func TestSSEUsageCollectorLargeToolCallDoesNotCollapseToOneToken(t *testing.T) {
 		}
 	})
 
-	t.Run("oversized SSE comment before completed response omitting output tokens falls back to received bytes", func(t *testing.T) {
+	t.Run("oversized output event before completed response omitting output tokens falls back to skipped output bytes", func(t *testing.T) {
 		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
-		oversizedComment := ": " + largeJSON + "\n\n"
+		oversizedDelta := "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"" + largeJSON + "\"}\n\n"
 		completedEvt := "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_no_out\",\"model\":\"gpt-5.4-mini\",\"usage\":{\"input_tokens\":50}}}\n\n"
 
-		if err := collector.Push([]byte(oversizedComment)); err == nil {
-			t.Fatal("expected overflow error on oversized SSE comment")
+		if err := collector.Push([]byte(oversizedDelta)); err == nil {
+			t.Fatal("expected overflow error on oversized delta")
 		}
 		if err := collector.Push([]byte(completedEvt)); err != nil {
 			t.Fatalf("completed push: %v", err)
@@ -539,7 +539,61 @@ func TestSSEUsageCollectorLargeToolCallDoesNotCollapseToOneToken(t *testing.T) {
 
 		metered := collector.ToMeteredUsage(false, 400)
 		if metered.Usage == nil || metered.Usage.OutputTokens <= 100_000 {
-			t.Fatalf("expected ReceivedBytes-based output token fallback (>100000) when output_tokens omitted, got %+v", metered.Usage)
+			t.Fatalf("expected skipped-output fallback (>100000) when output_tokens omitted, got %+v", metered.Usage)
+		}
+	})
+
+	t.Run("oversized SSE comment after terminal usage preserves authoritative usage in both overflow paths", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			chunks []string
+		}{
+			{
+				name: "complete_single_chunk_comment",
+				chunks: []string{
+					": " + largeJSON + "\n\n",
+				},
+			},
+			{
+				name: "split_multi_chunk_comment",
+				chunks: []string{
+					": " + largeJSON,
+					"still-comment\n\n",
+				},
+			},
+			{
+				name: "unterminated_trailing_comment_on_abort",
+				chunks: []string{
+					": " + largeJSON,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
+				if err := collector.Push([]byte("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_c\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n")); err != nil {
+					t.Fatalf("start push: %v", err)
+				}
+				if err := collector.Push([]byte("data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":15}}\n\n")); err != nil {
+					t.Fatalf("terminal push: %v", err)
+				}
+				overflowed := false
+				for _, chunk := range tc.chunks {
+					if err := collector.Push([]byte(chunk)); err != nil {
+						overflowed = true
+					}
+				}
+				if !overflowed {
+					t.Fatal("expected overflow error on oversized comment")
+				}
+				collector.Finish()
+
+				for _, aborted := range []bool{false, true} {
+					metered := collector.ToMeteredUsage(aborted, 400)
+					if metered.Usage == nil || metered.Usage.InputTokens != 50 || metered.Usage.OutputTokens != 15 {
+						t.Fatalf("aborted=%v: expected authoritative {Input:50 Output:15}, got %+v", aborted, metered.Usage)
+					}
+				}
+			})
 		}
 	})
 }
@@ -696,6 +750,42 @@ func TestSSEUsageCollectorIntermediateUsageDoesNotSuppressAbortEstimate(t *testi
 			path:     chatCompletionsPath,
 			events: []string{
 				`{"candidates":[{"content":{"parts":[{"text":"` + more + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":15}}`,
+			},
+			wantExactOut: 15,
+		},
+		{
+			name:     "multi-choice chat with mixed finished and unfinished choices is not terminal",
+			provider: model.ProviderOpenRouter,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"id":"mc1","choices":[{"index":0,"delta":{"content":"` + more + `"},"finish_reason":"stop"},{"index":1,"delta":{"content":""},"finish_reason":null}],"usage":{"prompt_tokens":50,"completion_tokens":2,"total_tokens":52}}`,
+			},
+			wantExactOut: 100,
+		},
+		{
+			name:     "multi-choice chat where every choice has a finish_reason is terminal",
+			provider: model.ProviderOpenRouter,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"id":"mc2","choices":[{"index":0,"delta":{"content":"` + more + `"},"finish_reason":"stop"},{"index":1,"delta":{"content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":50,"completion_tokens":15,"total_tokens":65}}`,
+			},
+			wantExactOut: 15,
+		},
+		{
+			name:     "multi-candidate gemini with mixed finished and unfinished candidates is not terminal",
+			provider: model.ProviderVertex,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"` + more + `"}]},"finishReason":"STOP"},{"content":{"parts":[{"text":""}]},"finishReason":null}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":2}}`,
+			},
+			wantExactOut: 100,
+		},
+		{
+			name:     "multi-candidate gemini where every candidate has a finishReason is terminal",
+			provider: model.ProviderVertex,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"` + more + `"}]},"finishReason":"STOP"},{"content":{"parts":[{"text":""}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":15}}`,
 			},
 			wantExactOut: 15,
 		},
@@ -914,6 +1004,24 @@ func TestSSEUsageCollectorOversizedResponsesLifecycleDoesNotBillEchoedInput(t *t
 				"event: response.completed\ndata: {\"response\":{\"instructions\":\"" + hugeInstructions + "\"},\"type\":\"response.completed\"}\n\n",
 			},
 		},
+		{
+			name: "headerless oversized response.created and response.completed with response field before top-level type (single chunk)",
+			chunks: []string{
+				"data: {\"response\":{\"instructions\":\"" + hugeInstructions + "\",\"nested\":{\"type\":\"response.output_text.delta\"}},\"type\":\"response.created\"}\n\n",
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello, world!\"}\n\n",
+				"data: {\"response\":{\"instructions\":\"" + hugeInstructions + "\",\"nested\":{\"type\":\"response.output_text.delta\"}},\"type\":\"response.completed\"}\n\n",
+			},
+		},
+		{
+			name: "headerless oversized response.created and response.completed with response field before top-level type (split chunks)",
+			chunks: []string{
+				"data: {\"response\":{\"instructions\":\"" + hugeInstructions[:maxSSEMeteringBufferChars+10_000],
+				hugeInstructions[maxSSEMeteringBufferChars+10_000:] + "\",\"nested\":{\"type\":\"response.output_text.delta\"}},\"type\":\"response.created\"}\n\n",
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello, world!\"}\n\n",
+				"data: {\"response\":{\"instructions\":\"" + hugeInstructions[:maxSSEMeteringBufferChars+10_000],
+				hugeInstructions[maxSSEMeteringBufferChars+10_000:] + "\",\"nested\":{\"type\":\"response.output_text.delta\"}},\"type\":\"response.completed\"}\n\n",
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
@@ -943,6 +1051,120 @@ func TestSSEUsageCollectorOversizedResponsesLifecycleDoesNotBillEchoedInput(t *t
 				if metered.Usage.InputTokens != 287500 {
 					t.Fatalf("aborted=%v: input tokens = %v, want 287500", aborted, metered.Usage.InputTokens)
 				}
+			}
+		})
+	}
+}
+
+func TestSSEUsageCollectorOversizedResponsesSnapshotsCountGeneratedTextOnce(t *testing.T) {
+	// Stream 1.1 MB of generated text as 1100 small 1000-char deltas, followed by
+	// oversized redundant completion snapshots (.output_text.done, .content_part.done,
+	// .output_item.done) and an oversized response.completed without recoverable usage.
+	const deltaChunkChars = 1000
+	const deltaCount = 1100 // 1,100,000 chars -> 275,000 tokens
+	deltaText := strings.Repeat("a", deltaChunkChars)
+	fullText := strings.Repeat("a", deltaChunkChars*deltaCount)
+
+	t.Run("deltas plus oversized done snapshots count generated text once", func(t *testing.T) {
+		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
+		deltaEv := []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"" + deltaText + "\"}\n\n")
+		for range deltaCount {
+			if err := collector.Push(deltaEv); err != nil {
+				t.Fatalf("delta push: %v", err)
+			}
+		}
+		snapshots := []string{
+			"data: {\"type\":\"response.output_text.done\",\"text\":\"" + fullText + "\"}\n\n",
+			"data: {\"type\":\"response.content_part.done\",\"part\":{\"type\":\"output_text\",\"text\":\"" + fullText + "\"}}\n\n",
+			"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"" + fullText + "\"}]}}\n\n",
+			"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_snap\",\"output\":[{\"content\":[{\"text\":\"" + fullText + "\"}]}]}}\n\n",
+		}
+		for _, snap := range snapshots {
+			if err := collector.Push([]byte(snap)); err == nil {
+				t.Fatal("expected overflow error on oversized snapshot")
+			}
+		}
+		collector.Finish()
+
+		metered := collector.ToMeteredUsage(false, 4000)
+		if metered.Usage == nil {
+			t.Fatal("expected non-nil usage")
+		}
+		if metered.Usage.OutputTokens != 275_000 {
+			t.Fatalf("output tokens = %v, want 275000 (generated text counted once, not multiplied by .done snapshots)", metered.Usage.OutputTokens)
+		}
+	})
+
+	t.Run("snapshot-only stream without deltas falls back to single largest snapshot", func(t *testing.T) {
+		collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderOpenAI, "/v1/responses"))
+		snap1 := "data: {\"type\":\"response.output_text.done\",\"text\":\"" + fullText + "\"}\n\n"
+		snap2 := "data: {\"type\":\"response.content_part.done\",\"part\":{\"type\":\"output_text\",\"text\":\"" + fullText + "\"}}\n\n"
+		snap3 := "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"" + fullText + "\"}]}}\n\n"
+		for _, snap := range []string{snap1, snap2, snap3} {
+			if err := collector.Push([]byte(snap)); err == nil {
+				t.Fatal("expected overflow error on oversized snapshot")
+			}
+		}
+		collector.Finish()
+
+		metered := collector.ToMeteredUsage(true, 4000)
+		if metered.Usage == nil {
+			t.Fatal("expected non-nil usage")
+		}
+		// Single largest snapshot (~1.1 MB -> ~275,030 tokens), NOT 3x (~825,000) and NOT 0.
+		if metered.Usage.OutputTokens < 275_000 || metered.Usage.OutputTokens > 280_000 {
+			t.Fatalf("output tokens = %v, want single-snapshot estimate in [275000, 280000]", metered.Usage.OutputTokens)
+		}
+	})
+}
+
+func TestSSEUsageCollectorOversizedSplitCRLFSeparatorParity(t *testing.T) {
+	prefix := `data: {"type":"content_block_delta","delta":{"partial_json":"`
+	suffix := `"}}`
+	// Choose exact payload length divisible by 4 (> maxSSEMeteringBufferChars) so even a single
+	// stray separator byte would increase Ceil(bytes/4) by +1 token.
+	targetLen := maxSSEMeteringBufferChars + 4000
+	padLen := targetLen - len(prefix) - len(suffix)
+	payload := prefix + strings.Repeat("b", padLen) + suffix
+	if len(payload) != targetLen || len(payload)%4 != 0 {
+		t.Fatalf("payload len = %d, want %d (divisible by 4)", len(payload), targetLen)
+	}
+	wantTokens := float64(targetLen / 4)
+
+	cases := []struct {
+		name   string
+		chunks []string
+	}{
+		{"unsplit_crlf_crlf", []string{payload + "\r\n\r\n"}},
+		{"split_before_crlf_crlf", []string{payload, "\r\n\r\n"}},
+		{"split_after_cr", []string{payload + "\r", "\n\r\n"}},
+		{"split_after_crlf", []string{payload + "\r\n", "\r\n"}},
+		{"split_after_crlf_cr", []string{payload + "\r\n\r", "\n"}},
+		{"split_byte_by_byte_crlf_crlf", []string{payload, "\r", "\n", "\r", "\n"}},
+		{"unsplit_lf_lf", []string{payload + "\n\n"}},
+		{"split_after_lf", []string{payload + "\n", "\n"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
+			overflowed := false
+			for _, chunk := range tc.chunks {
+				if err := collector.Push([]byte(chunk)); err != nil {
+					overflowed = true
+				}
+			}
+			if !overflowed {
+				t.Fatal("expected overflow error")
+			}
+			collector.Finish()
+
+			if collector.skippedOutputEventBytes != targetLen {
+				t.Fatalf("skippedOutputEventBytes = %d, want exact %d", collector.skippedOutputEventBytes, targetLen)
+			}
+			metered := collector.ToMeteredUsage(false, 400)
+			if metered.Usage == nil || metered.Usage.OutputTokens != wantTokens {
+				t.Fatalf("output tokens = %+v, want exact %v", metered.Usage, wantTokens)
 			}
 		})
 	}

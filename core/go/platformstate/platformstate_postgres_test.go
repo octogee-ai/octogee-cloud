@@ -149,7 +149,11 @@ func TestPostgresPlatformStateEndToEnd(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateInitialRelease: %v", err)
 	}
-	if err := store.Gateways.PutTurnCapabilityKey(ctx, "shared-a", "kid-1", "-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----", 1005); err != nil {
+	gwRoot, err := store.Gateways.GetRoot(ctx, "shared-a")
+	if err != nil || gwRoot == nil {
+		t.Fatalf("GetRoot: %+v err=%v", gwRoot, err)
+	}
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, "shared-a", "kid-1", "-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----", 1005, gwRoot.Revision); err != nil {
 		t.Fatalf("PutTurnCapabilityKey: %v", err)
 	}
 	gotTurnKey, err := store.Gateways.GetTurnCapabilityKey(ctx, "shared-a")
@@ -271,7 +275,7 @@ func TestPostgresGatewayDeleteCascadesTurnCapabilityKey(t *testing.T) {
 	ctx := context.Background()
 
 	const gatewayID = "shared-reuse"
-	createGateway := func(createdAt int64) {
+	createGateway := func(createdAt int64) string {
 		t.Helper()
 		if err := store.Gateways.CreateRoot(ctx, map[string]any{
 			"gatewayId":           gatewayID,
@@ -288,16 +292,21 @@ func TestPostgresGatewayDeleteCascadesTurnCapabilityKey(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("CreateRoot(%d): %v", createdAt, err)
 		}
+		root, err := store.Gateways.GetRoot(ctx, gatewayID)
+		if err != nil || root == nil {
+			t.Fatalf("GetRoot(%d): %+v err=%v", createdAt, root, err)
+		}
+		return root.Revision
 	}
 
-	err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-orphan", "-----BEGIN PUBLIC KEY-----\norphan\n-----END PUBLIC KEY-----", 900)
+	err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-orphan", "-----BEGIN PUBLIC KEY-----\norphan\n-----END PUBLIC KEY-----", 900, "1")
 	var missing *MissingRecordError
 	if !errors.As(err, &missing) {
 		t.Fatalf("expected MissingRecordError inserting key without gateway row, got %v", err)
 	}
 
-	createGateway(1000)
-	if err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-old", "-----BEGIN PUBLIC KEY-----\nold\n-----END PUBLIC KEY-----", 1005); err != nil {
+	oldRev := createGateway(1000)
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-old", "-----BEGIN PUBLIC KEY-----\nold\n-----END PUBLIC KEY-----", 1005, oldRev); err != nil {
 		t.Fatalf("PutTurnCapabilityKey(old): %v", err)
 	}
 	got, err := store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
@@ -313,13 +322,27 @@ func TestPostgresGatewayDeleteCascadesTurnCapabilityKey(t *testing.T) {
 		t.Fatalf("expected turn capability key to cascade-delete with gateway, got %+v err=%v", got, err)
 	}
 
-	createGateway(2000)
+	newRev := createGateway(2000)
+	if newRev == oldRev {
+		t.Fatalf("expected distinct gateway revision after recreate, both were %q", newRev)
+	}
 	got, err = store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
 	if err != nil || got != nil {
 		t.Fatalf("expected reused gateway ID to start without predecessor key, got %+v err=%v", got, err)
 	}
 
-	if err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-new", "-----BEGIN PUBLIC KEY-----\nnew\n-----END PUBLIC KEY-----", 2005); err != nil {
+	// Delayed publication carrying the predecessor gateway's revision must be rejected.
+	err = store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-old-delayed", "-----BEGIN PUBLIC KEY-----\ndelayed\n-----END PUBLIC KEY-----", 2001, oldRev)
+	var fenceErr *FenceMismatchError
+	if !errors.As(err, &fenceErr) || fenceErr.Fence != "revision" || fenceErr.Expected != oldRev || fenceErr.Actual != newRev {
+		t.Fatalf("expected FenceMismatchError on delayed predecessor publication, got %v", err)
+	}
+	got, err = store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+	if err != nil || got != nil {
+		t.Fatalf("expected replacement gateway to remain without key after rejected delayed write, got %+v err=%v", got, err)
+	}
+
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, gatewayID, "kid-new", "-----BEGIN PUBLIC KEY-----\nnew\n-----END PUBLIC KEY-----", 2005, newRev); err != nil {
 		t.Fatalf("PutTurnCapabilityKey(new): %v", err)
 	}
 	got, err = store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)

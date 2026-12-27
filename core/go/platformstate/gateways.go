@@ -889,13 +889,47 @@ func (r *GatewaysRepo) GetTurnCapabilityKey(ctx context.Context, gatewayID strin
 	}, nil
 }
 
-func (r *GatewaysRepo) PutTurnCapabilityKey(ctx context.Context, gatewayID, kid, publicKeyPEM string, updatedAt int64) error {
-	return InsertRecord(ctx, r.session, "gateways.turnCapabilityKey.put", gatewayTurnCapabilityKeysTable, map[string]any{
-		"gatewayId":    gatewayID,
-		"kid":          kid,
-		"publicKeyPem": publicKeyPEM,
-		"updatedAt":    updatedAt,
-	}, true)
+func (r *GatewaysRepo) PutTurnCapabilityKey(ctx context.Context, gatewayID, kid, publicKeyPEM string, updatedAt int64, expectedGatewayRevision string) error {
+	record := RecordKey{Aggregate: gatewayTurnCapabilityKeysTable.Aggregate, Key: gatewayID}
+	if strings.TrimSpace(expectedGatewayRevision) == "" {
+		return &MalformedRecordError{
+			Record: record,
+			Detail: "expected gateway revision is required to publish a turn capability key",
+		}
+	}
+	return r.session.Atomically(ctx, "gateways.turnCapabilityKey.put", func(tx Session) error {
+		rowsRaw, err := tx.Query(
+			ctx,
+			"gateways.turnCapabilityKey.put",
+			"SELECT revision FROM $schema.gateways WHERE gateway_id = $1::text FOR SHARE",
+			gatewayID,
+		)
+		if err != nil {
+			return err
+		}
+		rows, err := scanRows(rowsRaw)
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return &MissingRecordError{Record: record}
+		}
+		actualRevision := revisionOfRow(rows[0])
+		if actualRevision != expectedGatewayRevision {
+			return &FenceMismatchError{
+				Record:   record,
+				Fence:    "revision",
+				Expected: expectedGatewayRevision,
+				Actual:   actualRevision,
+			}
+		}
+		return InsertRecord(ctx, tx, "gateways.turnCapabilityKey.put", gatewayTurnCapabilityKeysTable, map[string]any{
+			"gatewayId":    gatewayID,
+			"kid":          kid,
+			"publicKeyPem": publicKeyPEM,
+			"updatedAt":    updatedAt,
+		}, true)
+	})
 }
 
 func (r *GatewaysRepo) ListFleetReleases(ctx context.Context) (map[string]map[int]GatewayRelease, error) {
