@@ -417,9 +417,12 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 			// Overlapping polls cannot establish the order of a guest
 			// becoming occupied and an empty observation. Withdraw only the
 			// vacancy proof. Preserve newer health, timestamps and config.
-			if invalidatePrelaunch && live.Heartbeat["emptyPrelaunchRoster"] == true {
+			// Even an already negative row can have a newer empty poll
+			// in flight. Invalidate that snapshot with a distinct generation.
+			if invalidatePrelaunch {
 				h := maps.Clone(live.Heartbeat)
 				h["emptyPrelaunchRoster"] = false
+				h["prelaunchGeneration"] = live.Revision
 				written.Skipped = "heartbeat changed"
 				return r.Patch(ctx, id, map[string]any{"heartbeat": h}, nil)
 			}
@@ -441,7 +444,9 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 		// Before assignment every older gated writer sets coachGeneration
 		// to "". Pair it with this report to distinguish those writes even
 		// when they land in the same millisecond as an empty observation.
-		if !revoke && live.WakeAssignment == "" && h["emptyPrelaunchRoster"] == true {
+		if invalidatePrelaunch {
+			h["prelaunchGeneration"] = live.Revision
+		} else if !revoke && live.WakeAssignment == "" && h["emptyPrelaunchRoster"] == true {
 			generation = live.Revision
 			h["prelaunchGeneration"] = generation
 		}

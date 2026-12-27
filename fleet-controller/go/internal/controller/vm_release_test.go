@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -813,20 +814,40 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 		poll()
 	}
 	if id == "gw-spotboth" {
-		// Two controllers can sample from the same unassigned snapshot.
-		// Neither completion order may revive an empty roster.
-		for _, delayed := range []string{"empty", "occupied", "unchanged occupied"} {
+		// Pause after reading the registry, on either side of observing
+		// the guest. Each controller owns its own poll snapshot.
+		pausePoll := func(beforeGuest bool) func() {
 			slow := d.heartbeatDeps(nil)
 			captured, resume := make(chan struct{}), make(chan struct{})
+			pause := func() { close(captured); <-resume }
 			slow.FetchFleetState = func(ctx context.Context, gateway string) (*heartbeat.GatewayFleetState, error) {
+				if gateway != id {
+					return nil, nil
+				}
+				if beforeGuest {
+					pause()
+				}
 				state, err := deps.FetchFleetState(ctx, gateway)
-				if gateway == id {
-					close(captured)
-					<-resume
+				if !beforeGuest {
+					pause()
 				}
 				return state, err
 			}
-			occupied := []string{"unexpected"}
+			done := make(chan error, 1)
+			go func() { done <- heartbeat.NewPoller(slow).PollOnce(ctx) }()
+			select {
+			case <-captured:
+			case err := <-done:
+				t.Fatalf("delayed poll missed VM: %v", err)
+			}
+			finish := sync.OnceFunc(func() { close(resume); check(<-done) })
+			t.Cleanup(finish)
+			return finish
+		}
+		occupied := []string{"unexpected"}
+		// Two controllers can sample from the same unassigned snapshot.
+		// Neither completion order may revive an empty roster.
+		for _, delayed := range []string{"empty", "occupied", "unchanged occupied"} {
 			reply["customers"] = []string{}
 			if delayed == "unchanged occupied" {
 				reply["customers"] = occupied
@@ -840,22 +861,29 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 			if delayed != "empty" {
 				reply["customers"], roster = occupied, []string{}
 			}
-			done := make(chan error, 1)
-			go func() { done <- heartbeat.NewPoller(slow).PollOnce(ctx) }()
-			select {
-			case <-captured:
-			case err := <-done:
-				t.Fatalf("delayed poll missed VM: %v", err)
-			}
-			reply["version"] = "newer"
-			reply["customers"] = roster
-			latest := func() error { defer close(resume); return poller.PollOnce(ctx) }()
-			check(<-done)
-			check(latest)
+			finish := pausePoll(false)
+			reply["version"], reply["customers"] = "newer", roster
+			poll()
+			finish()
 			deny("delayed " + delayed + " roster")
 			if read().Heartbeat["version"] != "newer" {
 				t.Fatal("late observation replaced newer guest health")
 			}
+		}
+		// A reads the registry. B records occupancy. C observes empty.
+		// Then A sees a new occupant, while C has yet to commit.
+		finishA := pausePoll(true)
+		reply["version"], reply["customers"] = "committed", occupied
+		poll()
+		committed := read().Heartbeat
+		reply["version"], reply["customers"] = "empty", []string{}
+		finishC := pausePoll(false)
+		reply["version"], reply["customers"] = "occupied again", occupied
+		finishA()
+		finishC()
+		deny("an empty observation overtaken by another negative")
+		if latest := read().Heartbeat; latest["version"] != "committed" || latest["lastHeartbeatAt"] != committed["lastHeartbeatAt"] {
+			t.Fatal("late polls replaced current heartbeat data")
 		}
 		reply["customers"] = []string{}
 		delete(reply, "version")
