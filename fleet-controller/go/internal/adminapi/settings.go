@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -21,6 +22,9 @@ func currentIdle(cfg *platformstate.OrchestratorConfig) map[string]any {
 	idle := int64(15 * time.Minute / time.Millisecond)
 	if cfg != nil && cfg.DisposableGatewayIdleMs != nil {
 		idle = *cfg.DisposableGatewayIdleMs
+	}
+	if idle < 0 || idle > 9007199254740991 {
+		return nil
 	}
 	return map[string]any{"disposableGatewayIdleMs": idle}
 }
@@ -66,7 +70,12 @@ func handleFleetSettings(deps *ServerDeps, autoscale bool) http.HandlerFunc {
 				fail()
 				return
 			}
-			writeJSON(w, 200, currentIdle(cfg))
+			idle := currentIdle(cfg)
+			if idle == nil {
+				fail()
+				return
+			}
+			writeJSON(w, 200, idle)
 			return
 		}
 		input, ok := parseFleetSetting(w, r, autoscale)
@@ -106,6 +115,9 @@ func handleFleetSettings(deps *ServerDeps, autoscale bool) http.HandlerFunc {
 				patch = map[string]any{"sharedGatewayAutoscaling": input.Mutation["autoscaling"], "placementUpdatedAt": now, "placementUpdatedBy": actor.UID}
 			} else {
 				input.PreActionStatus = currentIdle(cfg)
+				if input.PreActionStatus == nil {
+					return errors.New("invalid persisted idle duration")
+				}
 			}
 			if preview {
 				return nil

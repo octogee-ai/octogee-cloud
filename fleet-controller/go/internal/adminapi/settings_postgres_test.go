@@ -43,6 +43,10 @@ func TestPostgresFleetSettings(t *testing.T) {
 			t.Fatalf("status %d want %d: %s", rec.Code, want, rec.Body.String())
 		}
 	}
+	defaultIdle := send(server, "GET", idle, "", "")
+	if defaultIdle.Code != 200 || !strings.Contains(defaultIdle.Body.String(), `"disposableGatewayIdleMs":900000`) {
+		t.Fatal(defaultIdle.Body.String())
+	}
 	noAuth := httptest.NewRecorder()
 	server.Handler().ServeHTTP(noAuth, httptest.NewRequest("PATCH", "/api/admin/"+autoscale, strings.NewReader(patch)))
 	expect(noAuth, 401)
@@ -86,7 +90,13 @@ func TestPostgresFleetSettings(t *testing.T) {
 	other := settingsServer(db)
 	defer other.Shutdown(ctx)
 	expect(send(other, "PATCH", autoscale, `{"enabled":false,"usersPerGateway":12}`, key), 409)
+	expect(send(other, "PATCH", idle, `{"disposableGatewayIdleMs":5400000}`, "previous"), 200)
 	expect(send(other, "PATCH", idle, `{"disposableGatewayIdleMs":0}`, key), 200)
+	idleAudit, err := db.Journal.GetAudit(ctx, auditDocumentID(key+":set platform gateway idle return duration"))
+	previous, _ := json.Marshal(idleAudit["pre_action_status"])
+	if err != nil || idleAudit["outcome"] != "completed" || !strings.Contains(string(previous), "5400000") {
+		t.Fatalf("idle audit: %s %v", previous, err)
+	}
 	expect(send(other, "PATCH", idle, `{"disposableGatewayIdleMs":0}`, key), 409)
 	expect(send(other, "GET", idle, "", ""), 200)
 	view := send(other, "GET", "placement?includeAutoscaling=true", "", "")
@@ -97,6 +107,17 @@ func TestPostgresFleetSettings(t *testing.T) {
 	cfg, err := db.Config.GetOrchestrator(ctx)
 	if err != nil || cfg == nil || cfg.DisposableGatewayIdleMs == nil || *cfg.DisposableGatewayIdleMs != 0 || cfg.SharedGatewayAutoscaling == nil || cfg.SharedGatewayAutoscaling.BuildersPerGateway != 6 || !cfg.SharedGatewayAutoscaling.Enabled || cfg.PlacementUpdatedBy == nil || *cfg.PlacementUpdatedBy != "u1" {
 		t.Fatalf("orchestrator %+v %v", cfg, err)
+	}
+	if err := db.Config.PatchOrchestrator(ctx, map[string]any{"disposableGatewayIdleMs": int64(9007199254740992)}, ""); err != nil {
+		t.Fatal(err)
+	}
+	expect(send(other, "GET", idle, "", ""), 500)
+	if err := db.Config.PatchOrchestrator(ctx, map[string]any{"disposableGatewayIdleMs": int64(0)}, ""); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = db.Config.GetOrchestrator(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
 	// Reject journal completion after the config patch. Neither setting may survive a failed audit.
 	if _, err := db.Pool().Exec(ctx, "ALTER TABLE "+db.Schema()+".operation_audits ADD CONSTRAINT reject_settings_test CHECK (status <> 'completed') NOT VALID"); err != nil {
