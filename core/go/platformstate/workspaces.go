@@ -37,6 +37,7 @@ type WorkspaceMember struct {
 }
 
 type WorkspaceProject struct {
+	StoreGeneration           string         `json:"-"`
 	WorkspaceSlug             string         `json:"workspaceSlug"`
 	ProjectSlug               string         `json:"projectSlug"`
 	Name                      *string        `json:"name,omitempty"`
@@ -317,6 +318,7 @@ func decodeWorkspaceRow(row map[string]any) WorkspaceRecord {
 
 func decodeProjectRow(row map[string]any) WorkspaceProject {
 	var r WorkspaceProject
+	r.StoreGeneration, _ = rowString(row, "store_generation")
 	r.WorkspaceSlug, _ = rowString(row, "workspace_slug")
 	r.ProjectSlug, _ = rowString(row, "project_slug")
 	if v, ok := rowString(row, "name"); ok {
@@ -492,8 +494,15 @@ func (r *WorkspacesRepo) GetProject(ctx context.Context, workspaceSlug, projectS
 	return &p, nil
 }
 
+// A reused project needs proof on its first report. Read the challenge
+// alongside the project so it cannot be attached to an older snapshot.
+const snapshotProjects = `SELECT p.*, b.generation AS store_generation FROM $schema.workspace_projects p
+ LEFT JOIN $schema.project_store_births b ON b.uid=p.owner_uid
+ AND b.agent_id='octogee-'||p.workspace_slug||'-proj-'||p.project_slug||'-coach'
+ WHERE p.workspace_slug `
+
 func (r *WorkspacesRepo) ListProjects(ctx context.Context, workspaceSlug string) ([]WorkspaceProject, error) {
-	rows, err := SelectRecords(ctx, r.session, "workspaces.projects.list", "SELECT * FROM $schema.workspace_projects WHERE workspace_slug = $1::text ORDER BY workspace_slug, project_slug", workspaceSlug)
+	rows, err := SelectRecords(ctx, r.session, "workspaces.projects.list", snapshotProjects+"= $1::text ORDER BY workspace_slug, project_slug", workspaceSlug)
 	if err != nil {
 		return nil, err
 	}
