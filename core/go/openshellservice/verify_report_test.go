@@ -179,6 +179,53 @@ func previewAudits(t *testing.T, s *Service, a UsageArchive, q usage.Query, proo
 	if resumed.AuditMS != 2289 || resumed.BuilderSeconds != "3.051" {
 		t.Fatal("repeated workload or sub-ms callback", resumed)
 	}
+	t.Run("outside placement", func(t *testing.T) {
+		add("retired", -100, 0)
+		t.Cleanup(func() {
+			s.mustExec(t, ctx, `DELETE FROM openshell_test.runtime_claims WHERE result->>'sessionId'='retired'`)
+		})
+		s.mustExec(t, ctx, `UPDATE openshell_test.runtime_claims SET result=jsonb_set(result,'{placementId}','"retired-lease"'),binding='old' WHERE result->>'sessionId'='retired'`)
+		got, err := a.PreviewAudit(ctx, q, proofs, p)
+		if err != nil || got.EvidenceDigest != resumed.EvidenceDigest {
+			t.Fatal("out-of-window retired placement affected current evidence", err)
+		}
+	})
+	t.Run("separate clocks", func(t *testing.T) {
+		t.Cleanup(func() { add("a", 200, 1200) })
+		// The wall-clock callback spans 1,151 ms. The meter records
+		// 1,150 ms for this session on its single monotonic anchor.
+		add("a", 99, 1250)
+		got, err := a.PreviewAudit(ctx, q, proofs, p)
+		if err != nil || got.AuditMS != 2440 || got.Report.SessionMS != resumed.Report.SessionMS || got.BuilderSeconds != resumed.BuilderSeconds {
+			t.Fatal("independent rounding changed metered time", got, err)
+		}
+		add("a", 97, 1250)
+		if _, err := a.PreviewAudit(ctx, q, proofs, p); err == nil {
+			t.Fatal("excessive callback drift accepted")
+		}
+	})
+	t.Run("adjacent windows", func(t *testing.T) {
+		left, right := q, q
+		left.ToMS = rows[6].UnixMS
+		right.FromMS = left.ToMS
+		add("b", 2001, 2001)
+		t.Cleanup(func() {
+			add("b", 511, 1800)
+			s.mustExec(t, ctx, `DELETE FROM openshell_test.runtime_claims WHERE result->>'sessionId'='orphan'`)
+		})
+		previous, err := a.PreviewAudit(ctx, left, proofs, p)
+		if err != nil || previous.AuditMS != 1000 || previous.BuilderSeconds != "1.901" {
+			t.Fatal("closing session lost its boundary receipt", err)
+		}
+		next, err := a.PreviewAudit(ctx, right, proofs, p)
+		if err != nil || next.AuditMS != 0 || next.BuilderSeconds != "1.150" {
+			t.Fatal("prior boundary receipt rejected following window", err)
+		}
+		add("orphan", 2001, 2001)
+		if _, err := a.PreviewAudit(ctx, right, proofs, p); err == nil {
+			t.Fatal("unmatched boundary receipt ignored")
+		}
+	})
 	s.mustExec(t, ctx, `INSERT INTO openshell_test.usage_retention(tenant,builder,floor_ms,keep_days,generation) VALUES ('owner','builder',0,30,1)`)
 	reject("retention too short")
 }

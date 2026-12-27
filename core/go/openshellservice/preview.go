@@ -92,6 +92,7 @@ func (s *auditSnapshot) read(ctx context.Context, tx pgx.Tx, q usage.Query, even
 	defer rows.Close()
 	s.events = events
 	s.receipts = make(map[string]usage.AuditReceipt)
+	var boundaries map[string]boundarySession
 	for n := 0; rows.Next(); n++ {
 		if n >= liveReplay {
 			return ErrReportLimit
@@ -103,19 +104,78 @@ func (s *auditSnapshot) read(ctx context.Context, tx pgx.Tx, q usage.Query, even
 		}
 		var r usage.AuditReceipt
 		if jsonv2.Unmarshal(body, &r, jsonv2.RejectUnknownMembers(true)) != nil || !r.Valid() ||
-			r.TenantID != q.TenantID || r.BuilderID != q.BuilderID || r.WorkspaceID != workspace {
+			r.TenantID != q.TenantID || r.BuilderID != q.BuilderID {
 			return pool.ErrConflict
+		}
+		// The owner replay cap and structural checks cover all history.
+		// Only in-scope results depend on retained placement bindings.
+		if r.FromMS == r.ToMS && (r.FromMS == q.FromMS || r.FromMS == q.ToMS) {
+			if boundaries == nil {
+				boundaries = boundarySessions(events)
+			}
+			// A point observation belongs to the closing window only
+			// when its metered session actually ended there. An orphan
+			// stays in the opening window and fails reconciliation.
+			if boundaries[r.SessionID].closedBy(r) != (r.FromMS == q.ToMS) {
+				continue
+			}
+		} else if r.ToMS <= q.FromMS || r.FromMS >= q.ToMS {
+			continue
 		}
 		key := sha256.Sum256([]byte(r.SessionID))
 		expected, err := r.Runtime().Binding()
-		if err != nil || !bytes.Equal(id, key[:]) || !bytes.Equal(binding, expected[:]) {
+		if err != nil || r.WorkspaceID != workspace || !bytes.Equal(id, key[:]) || !bytes.Equal(binding, expected[:]) {
 			return pool.ErrConflict
 		}
-		if r.FromMS <= q.ToMS && r.ToMS >= q.FromMS {
-			s.receipts[r.SessionID] = r
-		}
+		s.receipts[r.SessionID] = r
 	}
 	return rows.Err()
+}
+
+const callbackSlackMS = 2
+
+type boundarySession struct {
+	start, stop *usage.Event
+	ambiguous   bool
+}
+
+// Index only when a controller callback rounded to a point at a query edge.
+// The journal may be unordered. A bare stop is insufficient to move a
+// receipt into a previous window, and a controller session cannot resume.
+func boundarySessions(events []usage.Event) map[string]boundarySession {
+	m := make(map[string]boundarySession)
+	for i := range events {
+		e := &events[i]
+		b := m[e.SessionID]
+		switch e.Kind {
+		case usage.SessionStart:
+			b.ambiguous = b.ambiguous || b.start != nil
+			b.start = e
+		case usage.SessionStop:
+			b.ambiguous = b.ambiguous || b.stop != nil
+			b.stop = e
+		default:
+			continue
+		}
+		m[e.SessionID] = b
+	}
+	return m
+}
+
+func (p boundarySession) closedBy(r usage.AuditReceipt) bool {
+	a, b := p.start, p.stop
+	if p.ambiguous || a == nil || b == nil || a.AttemptID != b.AttemptID || a.Sequence >= b.Sequence ||
+		a.UnixMS >= b.UnixMS || b.UnixMS > r.FromMS || b.UnixMS < r.FromMS-callbackSlackMS ||
+		b.UnixMS-a.UnixMS != b.MonotonicMS-a.MonotonicMS {
+		return false
+	}
+	for _, e := range []*usage.Event{a, b} {
+		if e.WorkerID != r.WorkerID || e.BootID != r.BootID || e.PlacementID != r.PlacementID ||
+			e.Epoch != int64(r.Epoch) || e.WorkloadID != r.WorkloadID {
+			return false
+		}
+	}
+	return true
 }
 
 type auditKey struct {
@@ -136,8 +196,10 @@ func (j *auditEvents) matches(r usage.AuditReceipt, active int64) bool {
 	return w.Kind == usage.WorkloadStart && a.Kind == usage.SessionStart && b.Kind == usage.SessionStop && z.Kind == usage.WorkloadStop &&
 		w.WorkerID == r.WorkerID && w.BootID == r.BootID && w.PlacementID == r.PlacementID && w.Epoch == int64(r.Epoch) && w.WorkloadID == r.WorkloadID &&
 		w.AttemptID == z.AttemptID && a.AttemptID == b.AttemptID && a.SessionID == r.SessionID && b.SessionID == r.SessionID &&
-		b.UnixMS-a.UnixMS == active && r.FromMS >= a.UnixMS-2 && r.ToMS <= b.UnixMS+2 &&
-		r.ToMS-r.FromMS <= active+2
+		// Active time is projected from this exact pair on one anchored
+		// journal clock. Only the callback sampled an independent clock.
+		b.MonotonicMS-a.MonotonicMS == active && r.FromMS >= a.UnixMS-callbackSlackMS &&
+		r.ToMS <= b.UnixMS+callbackSlackMS && r.ToMS-r.FromMS <= active+callbackSlackMS
 }
 
 func (s auditSnapshot) reconcile(w WitnessedReport) (AuditPreview, error) {
@@ -200,13 +262,8 @@ func (s auditSnapshot) reconcile(w WitnessedReport) (AuditPreview, error) {
 		delete(s.receipts, session.SessionID)
 		delete(jobs, session.SessionID)
 	}
-	if len(jobs) > 0 || running != w.Report.RunningMS {
+	if len(jobs) > 0 || len(s.receipts) > 0 || running != w.Report.RunningMS {
 		return AuditPreview{}, pool.ErrConflict
-	}
-	for _, r := range s.receipts {
-		if r.FromMS < q.ToMS && (r.ToMS > q.FromMS || r.FromMS == q.FromMS) {
-			return AuditPreview{}, pool.ErrConflict
-		}
 	}
 	ms := w.Report.BuilderMS
 	return AuditPreview{WitnessedReport: w, Kind: usage.PlacementAudit, Provisional: true,
