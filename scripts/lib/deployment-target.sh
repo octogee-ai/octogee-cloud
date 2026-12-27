@@ -1,5 +1,24 @@
 #!/usr/bin/env bash
 
+# Ensure every cluster script sourcing deployment-target.sh connects via the
+# GKE DNS control-plane endpoint (required once public control-plane :443 closes).
+gcloud() {
+  if [ "${1:-}" = "container" ] && [ "${2:-}" = "clusters" ] && [ "${3:-}" = "get-credentials" ]; then
+    local arg has_endpoint_flag=false
+    for arg in "$@"; do
+      if [ "$arg" = "--dns-endpoint" ] || [ "$arg" = "--internal-ip" ]; then
+        has_endpoint_flag=true
+        break
+      fi
+    done
+    if ! "$has_endpoint_flag"; then
+      command gcloud "$@" --dns-endpoint
+      return $?
+    fi
+  fi
+  command gcloud "$@"
+}
+
 octogee_load_deployment_target() {
   if [ "$#" -ne 1 ]; then
     echo "octogee_load_deployment_target requires one --environment= or --target= selector" >&2

@@ -35,7 +35,7 @@ func openTestPool(t *testing.T, schema string) (*Store, func()) {
 		pool.Close()
 		t.Fatalf("Migrate 1: %v", err)
 	}
-	if res1.Version != 40 || len(res1.Applied) != 40 {
+	if res1.Version != 41 || len(res1.Applied) != 41 {
 		pool.Close()
 		t.Fatalf("unexpected migration 1 result: %+v", res1)
 	}
@@ -47,7 +47,7 @@ func openTestPool(t *testing.T, schema string) (*Store, func()) {
 		pool.Close()
 		t.Fatalf("Migrate 2 (idempotent): %v", err)
 	}
-	if res2.Version != 40 || len(res2.Applied) != 0 {
+	if res2.Version != 41 || len(res2.Applied) != 0 {
 		pool.Close()
 		t.Fatalf("expected idempotent 2nd migrate, got %+v", res2)
 	}
@@ -147,6 +147,13 @@ func TestPostgresPlatformStateEndToEnd(t *testing.T) {
 		Payload:     map[string]any{"v": 1},
 	}); err != nil {
 		t.Fatalf("CreateInitialRelease: %v", err)
+	}
+	if err := store.Gateways.PutTurnCapabilityKey(ctx, "shared-a", "kid-1", "-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----", 1005); err != nil {
+		t.Fatalf("PutTurnCapabilityKey: %v", err)
+	}
+	gotTurnKey, err := store.Gateways.GetTurnCapabilityKey(ctx, "shared-a")
+	if err != nil || gotTurnKey == nil || gotTurnKey.KID != "kid-1" || gotTurnKey.UpdatedAt != 1005 {
+		t.Fatalf("GetTurnCapabilityKey: %+v err=%v", gotTurnKey, err)
 	}
 	nextRel, err := store.Gateways.AppendRelease(ctx, AppendGatewayReleaseInput{
 		GatewayID:             "shared-a",

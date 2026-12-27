@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
@@ -67,13 +69,10 @@ describe("deployment target consumers", () => {
     for (const script of [
       "scripts/setup-monitoring.sh",
       "scripts/setup-monitoring-iap.sh",
-      "scripts/setup-monitoring-secrets.sh",
       "scripts/verify-monitoring.sh",
-      "scripts/setup-secrets.sh",
       "scripts/setup-mattermost.sh",
       "scripts/setup-gitea.sh",
       "scripts/ops/reconcile-gitea-org.sh",
-      "scripts/rotate-secret.sh",
       "scripts/provision-namespace.sh",
       "scripts/verify-env.sh",
       "scripts/teardown-env.sh",
@@ -84,6 +83,37 @@ describe("deployment target consumers", () => {
       for (const call of invocations) {
         expect(call, `${script}: ${call}`).toContain("--dns-endpoint");
       }
+    }
+
+    for (const sourcedScript of [
+      "scripts/setup-monitoring-secrets.sh",
+      "scripts/setup-secrets.sh",
+      "scripts/rotate-secret.sh",
+    ]) {
+      expect(source(sourcedScript), sourcedScript).toContain("lib/deployment-target.sh");
+    }
+
+    const binDir = mkdtempSync(`${tmpdir()}/octogee-dns-endpoint-`);
+    try {
+      const fakeGcloud = `${binDir}/gcloud`;
+      writeFileSync(fakeGcloud, '#!/usr/bin/env bash\nprintf "%s\\n" "$*"\n');
+      chmodSync(fakeGcloud, 0o755);
+      const helperPath = resolve(repoRoot, "scripts/lib/deployment-target.sh");
+      const out = execFileSync(
+        "bash",
+        ["-c", `source "${helperPath}" && gcloud container clusters get-credentials octogee-prod --region us-central1 --project octogee`],
+        { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
+      ).trim();
+      expect(out).toBe("container clusters get-credentials octogee-prod --region us-central1 --project octogee --dns-endpoint");
+
+      const alreadySet = execFileSync(
+        "bash",
+        ["-c", `source "${helperPath}" && gcloud container clusters get-credentials octogee-prod --region us-central1 --project octogee --dns-endpoint`],
+        { env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, encoding: "utf8" },
+      ).trim();
+      expect(alreadySet).toBe("container clusters get-credentials octogee-prod --region us-central1 --project octogee --dns-endpoint");
+    } finally {
+      rmSync(binDir, { recursive: true, force: true });
     }
   });
 
