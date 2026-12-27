@@ -114,6 +114,249 @@ func (c *ScratchPermissionCache) unlockVM(vmID string) {
 		return
 	}
 	lk.held = false
+	delete(c.locks, vmID)
+}
+
+type scratchVolumeState struct {
+	gen              uint64
+	recursiveTouched bool
+}
+
+type scratchVolumeCoordinator struct {
+	mu      sync.Mutex
+	locks   map[string]*vmLock
+	volumes map[string]*scratchVolumeState
+}
+
+var globalScratchCoord = &scratchVolumeCoordinator{}
+
+func (c *scratchVolumeCoordinator) unlockKey(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	lk := c.locks[key]
+	if lk == nil {
+		return
+	}
+	if len(lk.waiters) > 0 {
+		next := lk.waiters[0]
+		lk.waiters = lk.waiters[1:]
+		close(next)
+		return
+	}
+	lk.held = false
+	delete(c.locks, key)
+}
+
+func (c *scratchVolumeCoordinator) lockKey(ctx context.Context, key string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if c.locks == nil {
+		c.locks = make(map[string]*vmLock)
+	}
+	lk, ok := c.locks[key]
+	if !ok {
+		lk = &vmLock{}
+		c.locks[key] = lk
+	}
+	if !lk.held {
+		lk.held = true
+		c.mu.Unlock()
+		var once sync.Once
+		return func() { once.Do(func() { c.unlockKey(key) }) }, nil
+	}
+	waitCh := make(chan struct{})
+	lk.waiters = append(lk.waiters, waitCh)
+	c.mu.Unlock()
+
+	select {
+	case <-waitCh:
+		var once sync.Once
+		return func() { once.Do(func() { c.unlockKey(key) }) }, nil
+	case <-ctx.Done():
+		c.mu.Lock()
+		removed := false
+		for i, ch := range lk.waiters {
+			if ch == waitCh {
+				lk.waiters = append(lk.waiters[:i], lk.waiters[i+1:]...)
+				removed = true
+				break
+			}
+		}
+		c.mu.Unlock()
+		if !removed {
+			c.unlockKey(key)
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func (c *scratchVolumeCoordinator) lockKeys(ctx context.Context, keys []string) (func(), error) {
+	unique := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		unique = append(unique, k)
+	}
+	sort.Strings(unique)
+	unlocks := make([]func(), 0, len(unique))
+	for _, k := range unique {
+		unlock, err := c.lockKey(ctx, k)
+		if err != nil {
+			for i := len(unlocks) - 1; i >= 0; i-- {
+				unlocks[i]()
+			}
+			return nil, err
+		}
+		unlocks = append(unlocks, unlock)
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			for i := len(unlocks) - 1; i >= 0; i-- {
+				unlocks[i]()
+			}
+		})
+	}, nil
+}
+
+func (c *scratchVolumeCoordinator) stateLocked(key string) *scratchVolumeState {
+	if c.volumes == nil {
+		c.volumes = make(map[string]*scratchVolumeState)
+	}
+	st, ok := c.volumes[key]
+	if !ok {
+		st = &scratchVolumeState{}
+		c.volumes[key] = st
+	}
+	return st
+}
+
+func (c *scratchVolumeCoordinator) generation(key string) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.volumes == nil {
+		return 0
+	}
+	if st, ok := c.volumes[key]; ok {
+		return st.gen
+	}
+	return 0
+}
+
+func (c *scratchVolumeCoordinator) bumpGen(key string) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := c.stateLocked(key)
+	st.gen++
+	return st.gen
+}
+
+func (c *scratchVolumeCoordinator) setRecursiveTouched(key string, touched bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := c.stateLocked(key)
+	st.recursiveTouched = touched
+}
+
+func (c *scratchVolumeCoordinator) isRecursiveTouched(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.volumes == nil {
+		return false
+	}
+	if st, ok := c.volumes[key]; ok {
+		return st.recursiveTouched
+	}
+	return false
+}
+
+func scratchRecursiveMarkerPath(stateRoot, fullVolName string) string {
+	if stateRoot == "" || !filepath.IsAbs(stateRoot) {
+		return ""
+	}
+	return filepath.Join(stateRoot, ".octogee-scratch-state", fullVolName)
+}
+
+func stateRootDirExists(stateRoot string) bool {
+	if stateRoot == "" || !filepath.IsAbs(stateRoot) {
+		return false
+	}
+	info, err := os.Stat(stateRoot)
+	return err == nil && info.IsDir()
+}
+
+func writeScratchRecursiveMarker(stateRoot, fullVolName string) error {
+	if !stateRootDirExists(stateRoot) {
+		return nil
+	}
+	marker := scratchRecursiveMarkerPath(stateRoot, fullVolName)
+	if err := os.MkdirAll(filepath.Dir(marker), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(marker, []byte("recursive\n"), 0o600)
+}
+
+func removeScratchRecursiveMarker(stateRoot, fullVolName string) {
+	if !stateRootDirExists(stateRoot) {
+		return
+	}
+	_ = os.Remove(scratchRecursiveMarkerPath(stateRoot, fullVolName))
+}
+
+func hasScratchRecursiveMarker(stateRoot, fullVolName string) bool {
+	if !stateRootDirExists(stateRoot) {
+		return false
+	}
+	_, err := os.Lstat(scratchRecursiveMarkerPath(stateRoot, fullVolName))
+	return err == nil
+}
+
+func liveMountpointNeedsReconcile(mountpoint string) bool {
+	info, err := os.Lstat(mountpoint)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	return int(st.Uid) != 1000 || int(st.Gid) != 1000 || (uint32(st.Mode)&0o7777) != 0o0755
+}
+
+func liveMountpointMatches(mountpoint string, hasOwner bool, perm ScratchOwnerPerm) bool {
+	info, err := os.Lstat(mountpoint)
+	if err != nil {
+		// Mountpoint not visible on this host (e.g. unit tests or remote Docker daemon).
+		return true
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return true
+	}
+	uid, gid := 1000, 1000
+	mode := os.FileMode(0o755)
+	if hasOwner {
+		uid, gid = perm.UID, perm.GID
+		mode = perm.Mode
+		if mode.Perm() == 0 {
+			mode |= 0o755
+		}
+	}
+	wantMode := sharedDirRootMode(mode)
+	curMode := uint32(st.Mode) & 0o7777
+	if runtime.GOOS != "linux" {
+		wantMode &^= syscall.S_ISGID
+		curMode &^= syscall.S_ISGID
+	}
+	return int(st.Uid) == uid && int(st.Gid) == gid && curMode == wantMode
 }
 
 func (c *ScratchPermissionCache) waiterCount(vmID string) int {
@@ -330,12 +573,16 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 			}
 		}
 	}
-	useMigrateBinary := hasDeclaredOwner || strings.TrimSpace(input.MigrationBinaryHostPath) != ""
-	var migrateHostBin string
-	if useMigrateBinary {
-		var err error
-		migrateHostBin, err = resolveScratchMigrateHostBinary(input.MigrationBinaryHostPath)
+	names := make([]string, len(input.Names))
+	for i, name := range input.Names {
+		full, err := ScratchVolumeName(input.VMID, name)
 		if err != nil {
+			return err
+		}
+		names[i] = full
+	}
+	if strings.TrimSpace(input.MigrationBinaryHostPath) != "" {
+		if _, err := resolveScratchMigrateHostBinary(input.MigrationBinaryHostPath); err != nil {
 			return err
 		}
 	}
@@ -346,44 +593,84 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 		}
 		defer unlock()
 	}
+	unlockGlobal, err := globalScratchCoord.lockKeys(ctx, names)
+	if err != nil {
+		return err
+	}
+	defer unlockGlobal()
+
 	root, err := scratchRoot(ctx, input.Engine, input.StateRoot)
 	if err != nil {
 		return err
 	}
-	names := make([]string, len(input.Names))
-	for i, name := range input.Names {
-		full, err := ScratchVolumeName(input.VMID, name)
-		if err != nil {
-			return err
-		}
-		names[i] = full
-	}
+	mountpoints := make([]string, len(names))
+	volNeedsReconcile := make([]bool, len(names))
 	verified := make(map[string]string, len(names))
 	anyCreated := false
-	for i, name := range names {
-		cacheKey := input.VMID + ":" + name
-		mountpoint, created, err := prepareVolume(ctx, input.Engine, name, input.VMID, root, input.BeforeCreate)
-		if created {
-			anyCreated = true
-			input.ReadyCache.Delete(map[string]string{cacheKey: ""})
-		}
-		if err != nil {
-			return err
-		}
-		cacheVal := mountpoint
+	anyNeedReconcile := false
+	liveMismatch := false
+	buildCacheVal := func(i int, mp string, gen uint64) string {
 		if perm, ok := input.VolumeOwners[input.Names[i]]; ok {
 			mode := perm.Mode
 			if mode.Perm() == 0 {
 				mode |= 0o755
 			}
-			cacheVal = fmt.Sprintf("%s#%d:%d:%04o", mountpoint, perm.UID, perm.GID, scratchPosixMode(mode))
+			return fmt.Sprintf("%s#%d:%d:%04o@g%d", mp, perm.UID, perm.GID, scratchPosixMode(mode), gen)
 		}
-		verified[cacheKey] = cacheVal
+		return fmt.Sprintf("%s@g%d", mp, gen)
 	}
-	if !anyCreated && input.ReadyCache.HasAll(verified) {
+	for i, name := range names {
+		cacheKey := input.VMID + ":" + name
+		expectedMount := fmt.Sprintf("%s/volumes/%s/_data", root, name)
+		mountpoint, created, err := prepareVolume(ctx, input.Engine, name, input.VMID, root, input.BeforeCreate)
+		if created {
+			anyCreated = true
+			input.ReadyCache.Delete(map[string]string{cacheKey: ""})
+			globalScratchCoord.bumpGen(expectedMount)
+			globalScratchCoord.setRecursiveTouched(expectedMount, false)
+			removeScratchRecursiveMarker(input.StateRoot, name)
+		}
+		if err != nil {
+			return err
+		}
+		mountpoints[i] = mountpoint
+		perm, hasOwner := input.VolumeOwners[input.Names[i]]
+		if !hasOwner && !created {
+			if globalScratchCoord.isRecursiveTouched(mountpoint) ||
+				hasScratchRecursiveMarker(input.StateRoot, name) ||
+				liveMountpointNeedsReconcile(mountpoint) {
+				volNeedsReconcile[i] = true
+				anyNeedReconcile = true
+			}
+		}
+		if !created && !volNeedsReconcile[i] && !liveMountpointMatches(mountpoint, hasOwner, perm) {
+			liveMismatch = true
+		}
+		verified[cacheKey] = buildCacheVal(i, mountpoint, globalScratchCoord.generation(mountpoint))
+	}
+	if !anyCreated && !anyNeedReconcile && !liveMismatch && input.ReadyCache.HasAll(verified) {
 		return nil
 	}
+
+	useMigrateBinary := hasDeclaredOwner || anyNeedReconcile || strings.TrimSpace(input.MigrationBinaryHostPath) != ""
+	var migrateHostBin string
+	if useMigrateBinary {
+		migrateHostBin, err = resolveScratchMigrateHostBinary(input.MigrationBinaryHostPath)
+		if err != nil {
+			return err
+		}
+	}
+
 	input.ReadyCache.Delete(verified)
+	for i, name := range names {
+		globalScratchCoord.bumpGen(mountpoints[i])
+		if _, hasOwner := input.VolumeOwners[input.Names[i]]; hasOwner {
+			globalScratchCoord.setRecursiveTouched(mountpoints[i], true)
+			if err := writeScratchRecursiveMarker(input.StateRoot, name); err != nil {
+				return err
+			}
+		}
+	}
 	if input.BeforeMigrate != nil {
 		if err := input.BeforeMigrate(ctx); err != nil {
 			return err
@@ -431,7 +718,7 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 			}
 			target := fmt.Sprintf("/scratch-%d", i)
 			spec := fmt.Sprintf("%s:%d:%d:%04o", target, uid, gid, scratchPosixMode(mode))
-			if !hasOwner {
+			if !hasOwner && !volNeedsReconcile[i] {
 				spec += ":root"
 			}
 			entrypoint = append(entrypoint, spec)
@@ -477,7 +764,15 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 		opErr = errors.New("Docker scratch permissions did not converge")
 		return opErr
 	}
-	input.ReadyCache.Record(verified)
+	postVerified := make(map[string]string, len(names))
+	for i, name := range names {
+		if _, hasOwner := input.VolumeOwners[input.Names[i]]; !hasOwner && volNeedsReconcile[i] {
+			globalScratchCoord.setRecursiveTouched(mountpoints[i], false)
+			removeScratchRecursiveMarker(input.StateRoot, name)
+		}
+		postVerified[input.VMID+":"+name] = buildCacheVal(i, mountpoints[i], globalScratchCoord.generation(mountpoints[i]))
+	}
+	input.ReadyCache.Record(postVerified)
 	return opErr
 }
 
@@ -592,7 +887,9 @@ func RunScratchMigrationCLI(args []string) error {
 type scratchMigrateHooks struct {
 	afterLstat       func(relPath string)
 	afterOpen        func(relPath string)
+	beforeMutate     func(relPath string)
 	afterVerifyEntry func(relPath string)
+	afterRecheckDir  func(relDir string)
 	fchmod           func(fd int, mode uint32) error
 	fchown           func(fd, uid, gid int) error
 	ownerOf          func(st *syscall.Stat_t) (uid, gid int)
@@ -661,6 +958,9 @@ type migratedEntryIdentity struct {
 	dev       uint64
 	ino       uint64
 	fileType  uint32
+	mode      uint32
+	uid       uint32
+	gid       uint32
 	ctimeSec  int64
 	ctimeNsec int64
 	hasCtime  bool
@@ -672,6 +972,9 @@ func statIdentity(st *syscall.Stat_t) migratedEntryIdentity {
 		dev:      uint64(st.Dev),
 		ino:      uint64(st.Ino),
 		fileType: uint32(st.Mode) & syscall.S_IFMT,
+		mode:     uint32(st.Mode) & 0o7777,
+		uid:      st.Uid,
+		gid:      st.Gid,
 	}
 	id.ctimeSec, id.ctimeNsec, id.hasCtime = statTimePair(st, statCtimeField)
 	return id
@@ -1050,7 +1353,7 @@ func migrateScratchDirWithHook(rootPath string, uid, gid int, rootMode os.FileMo
 	})
 }
 
-func migrateScratchDirWithHooks(rootPath string, uid, gid int, rootMode os.FileMode, hooks scratchMigrateHooks) error {
+func migrateScratchDirWithHooks(rootPath string, uid, gid int, rootMode os.FileMode, hooks scratchMigrateHooks) (retErr error) {
 	if err := validateScratchMigrationRootPath(rootPath); err != nil {
 		return err
 	}
@@ -1091,7 +1394,27 @@ func migrateScratchDirWithHooks(rootPath string, uid, gid int, rootMode os.FileM
 	if uint64(rootSt.Dev) != uint64(preSt.Dev) || uint64(rootSt.Ino) != uint64(preSt.Ino) {
 		return fmt.Errorf("scratch migration root %q changed during open", rootPath)
 	}
+	if err := syscall.Flock(int(rootFile.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("lock scratch migration root %q: %w", rootPath, err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(rootFile.Fd()), syscall.LOCK_UN)
+	}()
+
 	rootDev := uint64(rootSt.Dev)
+	origRootMode := uint32(rootSt.Mode) & 0o7777
+	lockedDownRoot := false
+	if !hooks.rootOnly && os.Geteuid() == 0 && origRootMode != 0o0700 {
+		if err := syscall.Fchmod(int(rootFile.Fd()), 0o0700); err != nil {
+			return err
+		}
+		lockedDownRoot = true
+		defer func() {
+			if retErr != nil && lockedDownRoot {
+				_ = syscall.Fchmod(int(rootFile.Fd()), origRootMode)
+			}
+		}()
+	}
 
 	if !hooks.rootOnly {
 		root, err := os.OpenRoot(rootPath)
@@ -1110,7 +1433,7 @@ func migrateScratchDirWithHooks(rootPath string, uid, gid int, rootMode os.FileM
 				return err
 			}
 			migrated := make(map[string]migratedEntryIdentity)
-			if err := migrateScratchChildren(root, root, "", rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks); err != nil {
+			if err := migrateScratchChildren(root, root, "", rootDev, uint64(rootSt.Ino), rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks); err != nil {
 				return err
 			}
 			if _, err := dirRootIdentity(root, rootDev, uint64(rootSt.Ino)); err != nil {
@@ -1137,6 +1460,7 @@ func migrateScratchDirWithHooks(rootPath string, uid, gid int, rootMode os.FileM
 	if err := fchmodEntry(int(rootFile.Fd()), true, sharedDirRootMode(rootMode), rootPath, hooks); err != nil {
 		return err
 	}
+	lockedDownRoot = false
 	return verifyRootPathIdentity(rootPath, rootDev, uint64(rootSt.Ino))
 }
 
@@ -1261,6 +1585,78 @@ func verifyScratchTree(
 	return recheckVerifiedDirs(root, rootDev, uid, gid, rootMode, migrated, visitedDirs, hooks)
 }
 
+func recheckOneVerifiedDir(
+	root *os.Root,
+	rec verifiedDirRecord,
+	rootDev uint64,
+	uid, gid int,
+	rootMode os.FileMode,
+	migrated map[string]migratedEntryIdentity,
+	hooks scratchMigrateHooks,
+) (bool, error) {
+	pRoot, pFile, pSt, owned, err := openNoFollowSubdir(root, rec.relDir)
+	if err != nil {
+		if isDirChangeErr(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	defer func() {
+		_ = pFile.Close()
+		if owned {
+			_ = pRoot.Close()
+		}
+	}()
+	if dirSnapshot(&pSt) != rec.snap {
+		return true, nil
+	}
+	curNames, err := pFile.Readdirnames(-1)
+	if err != nil {
+		return false, err
+	}
+	if len(curNames) != len(rec.names) {
+		return true, nil
+	}
+	sort.Strings(curNames)
+	for i := range curNames {
+		if curNames[i] != rec.names[i] {
+			return true, nil
+		}
+	}
+	for _, name := range curNames {
+		relPath := name
+		if rec.relDir != "" {
+			relPath = rec.relDir + "/" + name
+		}
+		info, err := pRoot.Lstat(name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return true, nil
+			}
+			return false, err
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return true, nil
+		}
+		prev, seen := migrated[relPath]
+		if !seen || statIdentity(st) != prev {
+			return true, nil
+		}
+		if (!info.IsDir() && !info.Mode().IsRegular()) || uint64(st.Dev) != rootDev {
+			continue
+		}
+		curUID, curGID := entryOwner(st, hooks)
+		if curUID != uid || curGID != gid {
+			return true, nil
+		}
+		if !entryModeCompliant(rootMode, info.IsDir(), uint32(st.Mode)&0o7777, hooks.verifySetgid) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func recheckVerifiedDirs(
 	root *os.Root,
 	rootDev uint64,
@@ -1271,69 +1667,19 @@ func recheckVerifiedDirs(
 	hooks scratchMigrateHooks,
 ) (bool, error) {
 	for _, rec := range visitedDirs {
-		dirty, err := func() (bool, error) {
-			pRoot, pFile, pSt, owned, err := openNoFollowSubdir(root, rec.relDir)
-			if err != nil {
-				if isDirChangeErr(err) {
-					return true, nil
-				}
-				return false, err
-			}
-			defer func() {
-				_ = pFile.Close()
-				if owned {
-					_ = pRoot.Close()
-				}
-			}()
-			if dirSnapshot(&pSt) != rec.snap {
-				return true, nil
-			}
-			curNames, err := pFile.Readdirnames(-1)
-			if err != nil {
-				return false, err
-			}
-			if len(curNames) != len(rec.names) {
-				return true, nil
-			}
-			sort.Strings(curNames)
-			for i := range curNames {
-				if curNames[i] != rec.names[i] {
-					return true, nil
-				}
-			}
-			for _, name := range curNames {
-				relPath := name
-				if rec.relDir != "" {
-					relPath = rec.relDir + "/" + name
-				}
-				info, err := pRoot.Lstat(name)
-				if err != nil {
-					if errors.Is(err, os.ErrNotExist) {
-						return true, nil
-					}
-					return false, err
-				}
-				st, ok := info.Sys().(*syscall.Stat_t)
-				if !ok {
-					return true, nil
-				}
-				prev, seen := migrated[relPath]
-				if !seen || statIdentity(st) != prev {
-					return true, nil
-				}
-				if (!info.IsDir() && !info.Mode().IsRegular()) || uint64(st.Dev) != rootDev {
-					continue
-				}
-				curUID, curGID := entryOwner(st, hooks)
-				if curUID != uid || curGID != gid {
-					return true, nil
-				}
-				if !entryModeCompliant(rootMode, info.IsDir(), uint32(st.Mode)&0o7777, hooks.verifySetgid) {
-					return true, nil
-				}
-			}
-			return false, nil
-		}()
+		dirty, err := recheckOneVerifiedDir(root, rec, rootDev, uid, gid, rootMode, migrated, hooks)
+		if err != nil || dirty {
+			return dirty, err
+		}
+		if hooks.afterRecheckDir != nil {
+			hooks.afterRecheckDir(rec.relDir)
+		}
+	}
+	// Second stabilization scan catches in-place metadata mutations (such as chmod/chown,
+	// which update a file's ctime/mode without modifying its parent directory's mtime/ctime)
+	// in an earlier directory while a later sibling directory was being rechecked.
+	for _, rec := range visitedDirs {
+		dirty, err := recheckOneVerifiedDir(root, rec, rootDev, uid, gid, rootMode, migrated, hooks)
 		if err != nil || dirty {
 			return dirty, err
 		}
@@ -1507,10 +1853,66 @@ func readRootDirNames(dirRoot *os.Root) ([]string, error) {
 	return names, nil
 }
 
+func verifyParentInTree(treeRoot *os.Root, relDir string, parentDev, parentIno uint64) (bool, error) {
+	pRoot, pFile, pSt, owned, err := openNoFollowSubdir(treeRoot, relDir)
+	if err != nil {
+		if isDirChangeErr(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	_ = pFile.Close()
+	if owned {
+		_ = pRoot.Close()
+	}
+	return uint64(pSt.Dev) == parentDev && uint64(pSt.Ino) == parentIno, nil
+}
+
+func verifyEntryInTree(
+	treeRoot *os.Root,
+	relDir, baseName string,
+	parentDev, parentIno uint64,
+	fileDev, fileIno uint64,
+	isDir bool,
+) (parentInTree bool, entryMatches bool, err error) {
+	pRoot, pFile, pSt, owned, err := openNoFollowSubdir(treeRoot, relDir)
+	if err != nil {
+		if isDirChangeErr(err) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	defer func() {
+		_ = pFile.Close()
+		if owned {
+			_ = pRoot.Close()
+		}
+	}()
+	if uint64(pSt.Dev) != parentDev || uint64(pSt.Ino) != parentIno {
+		return false, false, nil
+	}
+	info, err := pRoot.Lstat(baseName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, false, nil
+		}
+		return true, false, err
+	}
+	if info.IsDir() != isDir || (!isDir && !info.Mode().IsRegular()) {
+		return true, false, nil
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || uint64(st.Dev) != fileDev || uint64(st.Ino) != fileIno {
+		return true, false, nil
+	}
+	return true, true, nil
+}
+
 func migrateScratchChildren(
 	treeRoot *os.Root,
 	dirRoot *os.Root,
 	relDir string,
+	parentDev, parentIno uint64,
 	rootDev uint64,
 	uid, gid int,
 	rootMode os.FileMode,
@@ -1560,7 +1962,7 @@ func migrateScratchChildren(
 			if relDir != "" {
 				relPath = relDir + "/" + name
 			}
-			id, changed, err := migrateScratchEntry(treeRoot, dirRoot, name, relPath, rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks)
+			id, changed, err := migrateScratchEntry(treeRoot, dirRoot, relDir, parentDev, parentIno, name, relPath, rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks)
 			if err != nil {
 				return err
 			}
@@ -1579,6 +1981,8 @@ func migrateScratchChildren(
 func migrateScratchEntry(
 	treeRoot *os.Root,
 	dirRoot *os.Root,
+	relDir string,
+	parentDev, parentIno uint64,
 	name, relPath string,
 	rootDev uint64,
 	uid, gid int,
@@ -1695,11 +2099,32 @@ func migrateScratchEntry(
 		needChmod = want != cur
 	}
 
+	if needChown || needChmod {
+		if hooks.beforeMutate != nil {
+			hooks.beforeMutate(relPath)
+		}
+		parentInTree, entryMatches, err := verifyEntryInTree(treeRoot, relDir, name, parentDev, parentIno, uint64(st.Dev), uint64(st.Ino), isDir)
+		if err != nil {
+			_ = f.Close()
+			return migratedEntryIdentity{}, false, err
+		}
+		if !parentInTree {
+			_ = f.Close()
+			return migratedEntryIdentity{}, false, fmt.Errorf("scratch parent directory %q moved outside migration root before mutating %q", relDir, relPath)
+		}
+		if !entryMatches {
+			_ = f.Close()
+			return migratedEntryIdentity{}, true, nil
+		}
+	}
+
+	mutated := false
 	if needChown {
 		if err := fchownEntry(int(f.Fd()), uid, gid, hooks); err != nil {
 			_ = f.Close()
 			return migratedEntryIdentity{}, false, err
 		}
+		mutated = true
 		if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
 			_ = f.Close()
 			return migratedEntryIdentity{}, false, err
@@ -1719,9 +2144,21 @@ func migrateScratchEntry(
 			_ = f.Close()
 			return migratedEntryIdentity{}, false, err
 		}
+		mutated = true
 		if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
 			_ = f.Close()
 			return migratedEntryIdentity{}, false, err
+		}
+	}
+	if mutated {
+		parentInTree, err := verifyParentInTree(treeRoot, relDir, parentDev, parentIno)
+		if err != nil {
+			_ = f.Close()
+			return migratedEntryIdentity{}, false, err
+		}
+		if !parentInTree {
+			_ = f.Close()
+			return migratedEntryIdentity{}, false, fmt.Errorf("scratch parent directory %q moved outside migration root during mutation of %q", relDir, relPath)
 		}
 	}
 
@@ -1756,7 +2193,7 @@ func migrateScratchEntry(
 	if _, err := dirRootIdentity(childRoot, uint64(st.Dev), uint64(st.Ino)); err != nil {
 		return migratedEntryIdentity{}, true, nil
 	}
-	if err := migrateScratchChildren(treeRoot, childRoot, relPath, rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks); err != nil {
+	if err := migrateScratchChildren(treeRoot, childRoot, relPath, uint64(st.Dev), uint64(st.Ino), rootDev, uid, gid, rootMode, inTreeLinks, migrated, hooks); err != nil {
 		return migratedEntryIdentity{}, false, err
 	}
 	dirID, err := dirRootIdentity(childRoot, uint64(st.Dev), uint64(st.Ino))
