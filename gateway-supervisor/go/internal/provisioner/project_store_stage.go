@@ -44,7 +44,7 @@ func (l *LifecycleService) initializeProjectStore(ctx context.Context, dir, id s
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "agents", "add", id, "--non-interactive", "--agent-dir", dir, "--workspace", filepath.Join(private, "workspace"), "--json")
+	cmd := exec.CommandContext(ctx, bin, "agents", "add", id, "--non-interactive", "--agent-dir", childStagePath(dir), "--workspace", filepath.Join(private, "workspace"), "--json")
 	cmd.Dir = private
 	// Keep the directory locked if the supervisor exits before the CLI.
 	cmd.ExtraFiles = []*os.File{lock}
@@ -76,6 +76,20 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	if err := os.MkdirAll(parent, 0700); err != nil {
 		return err
 	}
+	// Serialize publication across generations, including rollback. Neither
+	// the directory nor the candidate may be reopened through a new parent.
+	base, err := os.OpenFile(parent, os.O_RDONLY|syscall.O_NOFOLLOW|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer base.Close()
+	if err := unix.Flock(int(base.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return err
+	}
+	parentInfo, err := base.Stat()
+	if err != nil {
+		return err
+	}
 	stage := filepath.Join(parent, fmt.Sprintf(".octogee-birth-%x", sha256.Sum256([]byte(generation))))
 	path := filepath.Join(stage, filepath.Base(store))
 	if err := os.Mkdir(stage, 0700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -96,8 +110,15 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	if err != nil || info.Mode().Perm() != 0700 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
 		return errRefuseStage
 	}
-	liveDir, err := os.Lstat(stage)
-	if err != nil || !os.SameFile(info, liveDir) || !untouchedProjectStore(store) {
+	currentDirs := func() bool {
+		p, err := os.Lstat(parent)
+		if err != nil || !os.SameFile(parentInfo, p) {
+			return false
+		}
+		d, err := os.Lstat(stage)
+		return err == nil && os.SameFile(info, d)
+	}
+	if !currentDirs() || !untouchedProjectStore(store) {
 		return errRefuseStage
 	}
 	// Only an empty, exclusively locked directory is safe to reinitialize.
@@ -114,7 +135,11 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	if fresh {
 		// Remove an empty directory on an early failure. Never recursively
 		// erase an interrupted store or copy it over a concurrent writer.
-		defer unix.Rmdir(stage)
+		defer func() {
+			if currentDirs() {
+				_ = unix.Rmdir(stage)
+			}
+		}()
 		if err := unix.Fsetxattr(int(lock.Fd()), birthAttr, []byte{1}, 0); err != nil {
 			if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
 				if l.Log != nil {
@@ -140,16 +165,25 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	if err := runtimerestore.AssertUserStorePath(parent, path); err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if !currentDirs() {
+		return errRefuseStage
+	}
+	name := filepath.Base(store)
+	fd, err := unix.Openat(int(lock.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if !fresh && errors.Is(err, os.ErrNotExist) {
 		return errUnsealedProject
 	}
 	if err != nil {
 		return err
 	}
+	file := os.NewFile(uintptr(fd), path)
 	defer file.Close()
 	st, err := file.Stat()
 	if err != nil || !st.Mode().IsRegular() {
+		return errRefuseStage
+	}
+	check := projectStoreCheck{file: file, path: path}
+	if err := unix.Fstat(fd, &check.stat); err != nil || check.stat.Nlink != 1 {
 		return errRefuseStage
 	}
 	var tag []byte
@@ -198,16 +232,27 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	if !runtimerestore.IsAgentAnchorValid(a) {
 		return errRefuseStage
 	}
+	if !currentDirs() || !check.unchanged() {
+		return errRefuseStage
+	}
 	bound := birthTag(st, generation, a.Schema+"/"+a.StoreID)
 	if fresh {
 		if err := unix.Fsetxattr(int(file.Fd()), birthAttr, bound, unix.XATTR_CREATE); err != nil {
 			return err
 		}
-		if err := file.Sync(); err != nil {
+		if err := unix.Fstat(fd, &check.stat); err != nil {
 			return err
 		}
 	} else if !hmac.Equal(tag, bound) {
 		return errUnsealedProject
+	}
+	// A receipt can survive a failed sync. Retry the durability barrier
+	// for every recovered candidate before considering publication.
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	if err := errors.Join(lock.Sync(), base.Sync()); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -223,14 +268,32 @@ func (l *LifecycleService) stageProjectBirth(ctx context.Context, store, id, gen
 	if err := current(); err != nil {
 		return err
 	}
-	live, err := os.Lstat(path)
-	if err != nil || !os.SameFile(st, live) || !untouchedProjectStore(store) {
+	if !currentDirs() || !check.unchanged() || !untouchedProjectStore(store) {
 		return errRefuseStage
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := publishNewStore(path, store); err != nil {
+	if err := publishNewStore(int(lock.Fd()), int(base.Fd()), name); err != nil {
+		return err
+	}
+	// Close the gap between the broker read and rename. Return only our
+	// own, unchanged file to the locked stage, never overwrite a contender.
+	check.path = store
+	if err := unix.Fstat(fd, &check.stat); err != nil {
+		return err
+	}
+	if err := current(); err != nil {
+		if !currentDirs() || !check.unchanged() {
+			return errors.Join(err, errRefuseStage)
+		}
+		rollback := publishNewStore(int(base.Fd()), int(lock.Fd()), name)
+		return errors.Join(err, rollback, lock.Sync(), base.Sync())
+	}
+	if !currentDirs() || !check.unchanged() {
+		return errRefuseStage
+	}
+	if err := errors.Join(lock.Sync(), base.Sync()); err != nil {
 		return err
 	}
 	if !fresh {

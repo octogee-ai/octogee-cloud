@@ -238,19 +238,49 @@ func (l *LifecycleService) projectRoster(ctx context.Context, snap *BrokerUserSn
 	if err != nil {
 		return nil, err
 	}
-	// Perform all slow ownership queries before the last local pass. Keep
-	// descriptors open so a replaced inode cannot be recycled underneath us.
+	// Recheck authority after the last slow ownership query, even for
+	// legacy stores that did not require a local birth receipt.
+	if l.Isolated && !prepare && l.Broker != nil {
+		latest, err := l.Broker.Base.ReadAgentAnchors(ctx, projectMountRead(snap))
+		if err != nil {
+			return nil, err
+		}
+		if latest.Anchors == nil || latest.Migration != nil || checkProjectGenerations(snap, latest) != nil {
+			return nil, errRefuseStage
+		}
+		for _, id := range projectMountRead(snap).ConfiguredAgentIDs {
+			match := func(a fleetbroker.AgentAnchor) bool { return a.AgentID == id }
+			i, j := slices.IndexFunc(anchors, match), slices.IndexFunc(latest.Anchors, match)
+			if (i < 0) != (j < 0) || (i >= 0 && anchors[i] != latest.Anchors[j]) {
+				return nil, errRefuseStage
+			}
+		}
+	}
+	// Pin every descriptor until all local readers have finished.
 	for _, check := range final {
 		if err := check.verify(); err != nil {
 			return nil, err
 		}
 	}
-	return &out, nil
+	for _, check := range final {
+		if !check.unchanged() {
+			return nil, errRefuseStage
+		}
+	}
+	return &out, ctx.Err()
 }
 
 type projectStoreCheck struct {
+	path   string
+	stat   unix.Stat_t
 	file   *os.File
 	verify func() error
+}
+
+func (c projectStoreCheck) unchanged() bool {
+	var live unix.Stat_t
+	return unix.Lstat(c.path, &live) == nil && c.stat.Dev == live.Dev && c.stat.Ino == live.Ino &&
+		c.stat.Ctim == live.Ctim && c.stat.Mtim == live.Mtim && c.stat.Size == live.Size
 }
 
 func (l *LifecycleService) projectFileMatches(ctx context.Context, id, path, generation string, recorded *fleetbroker.AgentAnchor, prepare bool, final *[]projectStoreCheck) (bool, error) {
@@ -317,6 +347,10 @@ func (l *LifecycleService) projectFileMatches(ctx context.Context, id, path, gen
 		}
 		return a, ctx.Err()
 	}
+	check := projectStoreCheck{file: f, path: path}
+	if err := unix.Fstat(int(f.Fd()), &check.stat); err != nil {
+		return invalid(err)
+	}
 	a, err := read()
 	if err != nil {
 		return invalid(err)
@@ -346,7 +380,8 @@ func (l *LifecycleService) projectFileMatches(ctx context.Context, id, path, gen
 				return invalid(err)
 			}
 		} else {
-			*final = append(*final, projectStoreCheck{file: f, verify: verify})
+			check.verify = verify
+			*final = append(*final, check)
 			retained = true
 		}
 	}

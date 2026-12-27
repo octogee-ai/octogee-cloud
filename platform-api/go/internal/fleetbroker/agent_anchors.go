@@ -411,7 +411,10 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 			// before shutdown. A recorded deletion wins even if a delayed
 			// report names a different, previously unregistered store.
 			if project == nil {
-				if !shared && !removed[row.AgentID] && !retired[row.StoreID] {
+				if !shared && !removed[row.AgentID] {
+					if retired[row.StoreID] {
+						return nil, errAnchorConflict
+					}
 					accepted = append(accepted, row)
 				}
 				continue
@@ -434,9 +437,9 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 			}
 			refused := retired[row.StoreID]
 			if !refused && !known && project.StoreGeneration != "" {
-				// Older supervisors cannot prove a new binding. Withhold only
-				// that project so the workspace coach remains available.
-				if births[row.StoreID] == nil {
+				// A Shared report can omit a project. Isolated checkpoints
+				// are cached on success and must read back in full.
+				if shared && births[row.StoreID] == nil {
 					continue
 				}
 				refused = births[row.StoreID] != project.StoreGeneration
@@ -445,10 +448,7 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 				}
 			}
 			if refused {
-				if shared {
-					return nil, errAnchorConflict
-				}
-				continue
+				return nil, errAnchorConflict
 			}
 		}
 		accepted = append(accepted, row)

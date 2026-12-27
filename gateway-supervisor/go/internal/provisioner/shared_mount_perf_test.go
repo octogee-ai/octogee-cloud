@@ -220,12 +220,24 @@ func TestRegisterSharedAgentsAvoidsRedundantAnchorReadsAndVerifications(t *testi
 		t.Fatalf("expected 6 ordinary local reads, one staged read, three mount identity checks and one pre-registration identity check, got %d", got)
 	}
 
-	if err := unix.Setxattr(runtimerestore.AgentStorePath(root, createdID), birthAttr, []byte(strings.Repeat("x", 33)), 0); err != nil {
+	createdPath := runtimerestore.AgentStorePath(root, createdID)
+	var valid [32]byte
+	if n, err := unix.Getxattr(createdPath, birthAttr, valid[:]); err != nil || n != len(valid) {
+		t.Fatal("missing fresh receipt", err)
+	}
+	if err := unix.Setxattr(createdPath, birthAttr, []byte(strings.Repeat("x", 33)), 0); err != nil {
 		t.Fatal(err)
 	}
 	malformed, err := l.projectMountSnapshot(t.Context(), snap, true)
 	if err != nil || !malformed.ProjectAgents[0].Active() || malformed.ProjectAgents[1].Active() {
 		t.Fatal("oversized receipt affected other projects")
+	}
+	if err := unix.Setxattr(createdPath, birthAttr, valid[:], 0); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := l.projectMountSnapshot(t.Context(), snap, true)
+	if err != nil || !restored.ProjectAgents[1].Active() {
+		t.Fatal("valid receipt did not restore admission", err)
 	}
 	generations[createdID] = "replacement"
 	snap.ProjectAgents[1].StoreGeneration = "replacement"

@@ -1907,11 +1907,6 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	}
 
 	stage = "config"
-	if l.Isolated && heldCurrent == nil {
-		if _, err := l.projectMountSnapshot(ctx, snap, false); err != nil {
-			return err
-		}
-	}
 	projectsModelRuntime := projectsUserModelRuntime(l.Isolated, snap)
 	githubAgents := map[string]string{}
 	for _, pa := range snap.ProjectAgents {
@@ -1929,6 +1924,13 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		BuildPatch: func(current any) (any, error) {
 			if heldCurrent != nil {
 				if err := heldCurrent(); err != nil {
+					return nil, err
+				}
+			}
+			// The per-user mount guard spans activation. Revalidate after
+			// config reads and on every retry before supplying credentials.
+			if l.Isolated && heldCurrent == nil {
+				if _, err := l.projectMountSnapshot(ctx, snap, false); err != nil {
 					return nil, err
 				}
 			}

@@ -428,7 +428,7 @@ func TestProjectAnchorCustodyAcrossRosterRefresh(t *testing.T) {
 			f.projects["alice"] = []platformstate.WorkspaceProject{{ProjectSlug: "app1", OwnerUID: "u1", Agent: recoveryObject{}}}
 			if class == "isolated" {
 				f.retired = map[string]bool{app["storeId"].(string): true}
-				report(204, coach, app)
+				report(409, coach, app)
 				read(coach)
 			}
 			report(204, coach)
@@ -436,11 +436,7 @@ func TestProjectAnchorCustodyAcrossRosterRefresh(t *testing.T) {
 			replacement["agentId"] = app["agentId"]
 			f.projects["alice"][0].StoreGeneration = "current"
 			proofs[replacement["storeId"].(string)] = "previous"
-			if class == "isolated" {
-				report(204, coach, replacement)
-			} else {
-				report(409, coach, replacement)
-			}
+			report(409, coach, replacement)
 			read(coach)
 			proofs[replacement["storeId"].(string)] = "current"
 			report(204, coach, replacement)
@@ -565,20 +561,21 @@ func TestProjectBirthLogOnlyAfterCommit(t *testing.T) {
 				}
 				postFleet(t, deps, bound, "/agent-anchors/report", string(raw), status)
 			}
-			report(204) // Legacy report commits only the workspace coach.
+			if class == "isolated" {
+				report(409)
+			} else {
+				report(204) // A partial Shared report can commit the coach alone.
+			}
+			before := len(f.rows)
 			id := app["storeId"].(string)
 			request["projectStoreBirths"] = recoveryObject{id: p.StoreGeneration}
 			// A retired UUID stays retired even when its schema and proof change.
 			f.retired = map[string]bool{id: true}
-			if class == "shared" {
-				report(409)
-			} else {
-				report(204)
-			}
+			report(409)
 			f.retired = nil
 			store.rollback = true
 			report(503)
-			if logs.Len() != 0 || len(f.rows) != 1 {
+			if logs.Len() != 0 || len(f.rows) != before {
 				t.Fatal("published an uncommitted or unproven replacement")
 			}
 			store.rollback = false
@@ -612,5 +609,25 @@ func TestMissingProjectProofCannotBypassAssignmentConflict(t *testing.T) {
 			anchorCall(t, f, bound, recoveryObject{"uid": "u1", "assignmentEpoch": 2, "assignmentState": f.assignments["gw1"][0].State,
 				"configuredAgentIds": []string{id}, "anchors": []any{app}}, 409)
 		})
+	}
+}
+
+func TestIsolatedCheckpointRequiresProjectProof(t *testing.T) {
+	f, b := isolatedAnchorFixture()
+	p := &f.projects["alice"][0]
+	p.OwnerUID, p.Agent, p.StoreGeneration = "u1", recoveryObject{"status": "ready"}, "current"
+	coach, app := testAnchor("1", "coach"), testAnchor("2", "app")
+	app["agentId"] = "octogee-alice-proj-app1-coach"
+	ids := []any{coach["agentId"], app["agentId"]}
+	req := recoveryObject{"uid": "u1", "assignmentEpoch": 2, "assignmentState": "serving", "configuredAgentIds": ids, "anchors": []any{coach, app}}
+	anchorCall(t, f, b, req, 409)
+	if len(f.rows) != 0 {
+		t.Fatal("incomplete checkpoint had side effects")
+	}
+	req["projectStoreBirths"] = recoveryObject{app["storeId"].(string): p.StoreGeneration}
+	anchorCall(t, f, b, req, 204)
+	got := anchorCall(t, f, b, recoveryObject{"uid": "u1", "configuredAgentIds": ids}, 200)
+	if !sameRecoveryValue(got["anchors"], []any{coach, app}) {
+		t.Fatal("checkpoint retry incomplete", got)
 	}
 }
