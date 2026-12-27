@@ -295,6 +295,7 @@ func (r *FleetRegistryRepo) writeHeartbeat(ctx context.Context, gatewayID string
 		 UPDATE $schema.fleet_registry
 		 SET heartbeat = $schema.jsonb_merge_deep(heartbeat, $1::jsonb
 		   || jsonb_build_object('lastHeartbeatAt', stamp.ms)
+		   || CASE WHEN $1::jsonb ? 'emptyPrelaunchRoster' THEN jsonb_build_object('prelaunchObservedAt', stamp.ms) ELSE '{}'::jsonb END
 		   || CASE WHEN $1::jsonb ? 'coachReadyForBoot' THEN jsonb_build_object('coachObservedAt', stamp.ms) ELSE '{}'::jsonb END)
 		 FROM stamp WHERE gateway_id = $2::text`
 	if after != nil {
@@ -425,6 +426,13 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 		if revoke {
 			generation = live.Revision
 			h["coachReadyForBoot"] = float64(0)
+		}
+		// Before assignment every older gated writer sets coachGeneration
+		// to "". Pair it with this report to distinguish those writes even
+		// when they land in the same millisecond as an empty observation.
+		if live.WakeAssignment == "" && h["emptyPrelaunchRoster"] == true {
+			generation = live.Revision
+			h["prelaunchGeneration"] = generation
 		}
 		h["coachGeneration"] = generation
 		written = &WakeHeartbeatWrite{Before: live.Heartbeat}

@@ -1121,6 +1121,9 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			// An assigned guest reporting no mount can race a confirmation
 			// even if it was empty at poll start. Fence that observation in
 			// the database. Idle unassigned guests retain normal deduplication.
+			if report["emptyPrelaunchRoster"] == true && !currentEmptyPrelaunch(rt.Heartbeat) {
+				fresh = false // An older writer invalidated the receipt. Refresh it even inside the dedup window.
+			}
 			unmounted := gated && rt.HasWakeOwner() && rec.HasAssignment && len(rec.MountedCustomers) == 0
 			if !unmounted && (!gated || fresh) && sameHeartbeat(rt.Heartbeat, report, nowFn().UnixMilli()) {
 				return nil

@@ -581,6 +581,7 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 		} else {
 			original := d.now
 			defer func() { d.now = original }()
+			writes++ // Repeat preemption before admission.
 			testPartialSpot(t, d, *root, machine, checks, payload["openclawSourceSha"])
 		}
 		writes++
@@ -779,6 +780,10 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 			t.Fatal("no held heartbeat recorded")
 		}
 	}
+	recovery := map[string]any{"instanceId": m.state.ID, "bundleVersion": "original", "ready": true, "observedAt": time.Now().UnixMilli(), "currentPointId": "boot-" + strings.Repeat("a", 32), "retainedPoints": 1, "freeBytes": int64(4 << 30)}
+	if id == "gw-spotimage" {
+		patch(map[string]any{"vmBootRecovery": recovery})
+	}
 	if id != "gw-spotpulse" {
 		image(time.Now().UnixMilli())
 	}
@@ -787,6 +792,23 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 	}
 	m.state.Status = "TERMINATED"
 	check(observe()) // persist preemption
+	if id == "gw-spotpulse" {
+		// An older controller writes the filtered empty list even for an
+		// occupied target. Its deep merge leaves new-only properties in place.
+		d.now = func() time.Time { return time.Now().Add(250 * time.Millisecond) }
+		h := read().Heartbeat
+		h["lastHeartbeatAt"] = number(h["lastHeartbeatAt"]) + 1
+		h["coachObservedAt"] = h["lastHeartbeatAt"]
+		h["coachGeneration"] = ""
+		patch(map[string]any{"heartbeat": h})
+		deny("filtered heartbeat from an older poller")
+		poll()
+		h = read().Heartbeat
+		h["coachGeneration"] = ""
+		patch(map[string]any{"heartbeat": h})
+		deny("older writer in the same millisecond")
+		poll()
+	}
 	if id == "gw-spotboth" {
 		for field, value := range map[string]any{
 			"customers":         []string{"unexpected"},
@@ -843,13 +865,42 @@ func testPartialSpot(t *testing.T, d *deploymentReconciler, root platformstate.G
 	}
 	now := started.Add(time.Second)
 	d.now = func() time.Time { return now }
+	expectedWrites := 2
 	wait := func(reason string) {
 		t.Helper()
-		if e := observe(); e == nil || m.writes != 2 {
+		if e := observe(); e == nil || m.writes != expectedWrites {
 			t.Fatalf("admitted or restarted with %s", reason)
 		}
 	}
 	wait("pre-restart observations")
+	if id == "gw-spotboth" {
+		image(now.UnixMilli()) // Only one sample refreshed.
+	}
+	m.state.Status = "TERMINATED"
+	check(observe())
+	if id == "gw-spotimage" {
+		recovery["ready"] = false
+		patch(map[string]any{"vmBootRecovery": recovery})
+		wait("invalid recovery sample")
+		recovery["ready"] = true
+		recovery["bundleVersion"] = "different"
+		patch(map[string]any{"vmBootRecovery": recovery})
+		wait("changed stale recovery sample")
+		recovery["bundleVersion"] = "original"
+		patch(map[string]any{"vmBootRecovery": recovery})
+	}
+	vm.startTime = now.Add(time.Second).UTC().Format(time.RFC3339Nano)
+	check(observe())
+	if m.writes != 3 || m.state.Status != "RUNNING" {
+		t.Fatal("a second preemption stranded the guest")
+	}
+	now = now.Add(2 * time.Second)
+	if id == "gw-spotimage" {
+		recovery["observedAt"] = now.UnixMilli()
+		patch(map[string]any{"vmBootRecovery": recovery})
+	}
+	expectedWrites = 3
+	wait("reports preceding second restart")
 	if id == "gw-spotimage" {
 		patch(map[string]any{"heartbeat": map[string]any{"status": "ready", "startedAt": now.UnixMilli(), "lastHeartbeatAt": now.UnixMilli()}, "openclawHealthyBuild": build})
 		wait("old images and a fresh heartbeat")
