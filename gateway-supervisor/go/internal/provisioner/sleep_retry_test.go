@@ -1321,25 +1321,38 @@ func TestSleepLifecycleResumeRetries(t *testing.T) {
 		_ = sleepIntentPath(t, rpc.dir)
 	})
 	t.Run("snapshot-restore-transfers-owner-before-restart", func(t *testing.T) {
+		for _, keepEnv := range []bool{false, true} {
+			rpc, call := newSleepRetryHandler(t)
+			call(PrepareSleepPath, 42, false, http.StatusOK)
+			uidFile := filepath.Join(t.TempDir(), "pod-uid")
+			if err := os.WriteFile(uidFile, []byte("isolated-pod-2\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			rpc.podUIDFile = uidFile
+			rpc.resumeErr = context.DeadlineExceeded
+			call(PostWakePath, 42, false, http.StatusServiceUnavailable)
+			// Provisioner restarts either with the new POD_UID env or still
+			// inheriting the frozen boot POD_UID while the UID file holds B.
+			if !keepEnv {
+				rpc.podUID = "isolated-pod-2"
+			}
+			rpc.restart()
+			rpc.resumeErr = nil
+			rpc.callOrder = nil
+			call(PostWakePath, 42, false, http.StatusOK)
+			if len(rpc.callOrder) == 0 || rpc.callOrder[0] != "gateway.suspend.resume" || rpc.activeLease != "" {
+				t.Fatalf("transferred checkpoint did not survive restart (keepEnv=%v): calls=%v active=%q", keepEnv, rpc.callOrder, rpc.activeLease)
+			}
+			_ = sleepIntentPath(t, rpc.dir)
+		}
+	})
+	t.Run("failed-prepare-drain-keeps-unready-wake-epoch", func(t *testing.T) {
 		rpc, call := newSleepRetryHandler(t)
-		call(PrepareSleepPath, 1, false, http.StatusOK)
-		uidFile := filepath.Join(t.TempDir(), "pod-uid")
-		if err := os.WriteFile(uidFile, []byte("isolated-pod-2\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		rpc.podUIDFile = uidFile
-		rpc.resumeErr = context.DeadlineExceeded
-		call(PostWakePath, 2, false, http.StatusServiceUnavailable)
-		// Provisioner restarts with the new pod's environment after transfer.
-		rpc.podUID = "isolated-pod-2"
-		rpc.restart()
-		rpc.resumeErr = nil
-		rpc.callOrder = nil
-		call(PostWakePath, 2, false, http.StatusOK)
-		if len(rpc.callOrder) == 0 || rpc.callOrder[0] != "gateway.suspend.resume" || rpc.activeLease != "" {
-			t.Fatalf("transferred checkpoint did not survive restart: calls=%v active=%q", rpc.callOrder, rpc.activeLease)
-		}
-		_ = sleepIntentPath(t, rpc.dir)
+		rpc.failEdgeWake = true
+		call(PostWakePath, 10, false, http.StatusServiceUnavailable)
+		call(PrepareSleepPath, 11, false, http.StatusServiceUnavailable)
+		rpc.failEdgeWake = false
+		call(PostWakePath, 10, false, http.StatusOK)
 	})
 	t.Run("reclaim-retired-markers", func(t *testing.T) {
 		pod1, call1 := newSleepRetryHandler(t)

@@ -397,16 +397,6 @@ func (a *sleepAdmission) enter(w http.ResponseWriter, opts ServerOptions, lookup
 		writeJSON(w, conflict, map[string]any{"ready": false, "error": "sleep epoch does not match"})
 		return false
 	}
-	// Fence older requests before superseding their intent, including when
-	// this attempt subsequently encounters a busy gateway.
-	if preparing && (epoch > a.epoch || a.dirty) {
-		a.epoch = epoch
-		if err := a.saveCheckpoint(); err != nil {
-			a.mu.Unlock()
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "sleep epoch checkpoint unavailable"})
-			return false
-		}
-	}
 	return true
 }
 
@@ -880,10 +870,10 @@ func mountSleepLifecycleRoutes(
 	// Drain older wake requests in order, retaining a completed predecessor
 	// while its successor remains outstanding so a takeover of the older window
 	// preserves its replay and cron results. Both routes hold admission.mu.
-	runWakes := func(w http.ResponseWriter, ctx context.Context, rpc GatewayRPCClient, keep int) bool {
+	runWakes := func(w http.ResponseWriter, ctx context.Context, rpc GatewayRPCClient, keep int, drainAll bool) bool {
 		for i := 0; len(admission.wakes) > keep && i < len(admission.wakes); {
 			wake := &admission.wakes[i]
-			if wake.Epoch == admission.epoch {
+			if !drainAll && wake.Epoch == admission.epoch {
 				if !runWake(w, ctx, rpc, wake) {
 					return false
 				}
@@ -905,7 +895,7 @@ func mountSleepLifecycleRoutes(
 					return false
 				}
 			}
-			if keep > 0 || !admission.hasWake(admission.epoch) {
+			if drainAll || keep > 0 {
 				admission.wakes[i] = wakeCheckpoint{}
 				admission.wakes = append(admission.wakes[:i], admission.wakes[i+1:]...)
 				continue
@@ -953,8 +943,17 @@ func mountSleepLifecycleRoutes(
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "sleep force policy changed"})
 			return
 		}
-		if !runWakes(w, r.Context(), rpc, 0) {
+		if !runWakes(w, r.Context(), rpc, 0, true) {
 			return
+		}
+		// Advance and fence the prepare epoch only after outstanding wakes
+		// finish so a failed drain does not reject retries of an unready wake.
+		if req.Epoch > admission.epoch || admission.dirty {
+			admission.epoch = req.Epoch
+			if err := admission.saveCheckpoint(); err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "sleep epoch checkpoint unavailable"})
+				return
+			}
 		}
 
 		// Restore an abandoned preparation before probing activity or
@@ -1148,7 +1147,7 @@ func mountSleepLifecycleRoutes(
 			// Keep at most one active window and one waiting successor. A third
 			// distinct request must make progress before advancing the epoch, so
 			// an outage cannot accumulate cursor maps or fence a blocked retry.
-			if len(admission.wakes) >= 2 && !runWakes(w, r.Context(), rpc, 1) {
+			if len(admission.wakes) >= 2 && !runWakes(w, r.Context(), rpc, 1, false) {
 				return
 			}
 			admission.wakes = append(admission.wakes, newWakeCheckpoint(req))
@@ -1163,7 +1162,7 @@ func mountSleepLifecycleRoutes(
 				return
 			}
 		}
-		if !runWakes(w, r.Context(), rpc, 0) {
+		if !runWakes(w, r.Context(), rpc, 0, false) {
 			return
 		}
 		writeJSON(w, http.StatusOK, admission.wakes[0].Result)

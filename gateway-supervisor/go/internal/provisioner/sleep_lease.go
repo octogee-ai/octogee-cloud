@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 )
 
 // The provisioner and OpenClaw have independent runners. Record the native
@@ -60,11 +61,12 @@ func (a *sleepAdmission) initLease(opts ServerOptions, lookup func(string) strin
 	if strings.TrimSpace(opts.OpenClawDir) == "" || strings.TrimSpace(opts.GatewayID) == "" {
 		return
 	}
-	// The boot environment identifies a single pod lifetime. Downward API file
-	// updates during snapshot restore do not change this environment.
+	// Prefer the Downward API pod UID when present so a restored snapshot's
+	// restarted provisioner loads its transferred checkpoint even if POD_UID
+	// still carries the original boot environment value.
 	a.openClawDir = opts.OpenClawDir
 	a.gatewayID = opts.GatewayID
-	a.podUID = strings.TrimSpace(lookup("POD_UID"))
+	a.podUID = strings.TrimSpace(identity.CurrentPodUID(lookup))
 	// A shared filesystem without a boot identity cannot prove ownership.
 	if a.podUID == "" {
 		return
