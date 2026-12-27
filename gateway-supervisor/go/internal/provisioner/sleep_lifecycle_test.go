@@ -670,7 +670,7 @@ func TestSleepLifecycleFailureModesFailClosed(t *testing.T) {
 		dbResumeRes:      DatabaseResumeResult{Resumed: true},
 		cronReconcileRes: CronReconcileResult{Reconciled: true},
 	}
-	const internalKey = "internal-key-fail-test"
+	internalKey := t.Name()
 	ocHealthy := false
 	handler := NewHTTPHandler(ServerOptions{
 		GatewayID:          "gw-fail-1",
