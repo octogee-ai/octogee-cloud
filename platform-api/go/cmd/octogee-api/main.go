@@ -980,7 +980,13 @@ func (a *mmProxyStoreAdapter) recordWake(ctx context.Context, gatewayID string, 
 	if err != nil {
 		return 0, err
 	}
-	return at, a.store.SleepState.RequestMattermostWake(ctx, gatewayID, at)
+	err = a.store.SleepState.RequestMattermostWake(ctx, gatewayID, at)
+	// Only a pinned webhook receipt can supply a durable timestamp
+	// for an immediate wake when the schedule update fails.
+	if err != nil && key == nil {
+		return 0, err
+	}
+	return at, err
 }
 
 func (a *mmProxyStoreAdapter) PreserveMattermostReceipt(ctx context.Context, gatewayID string, observedAt time.Time, key [32]byte) error {

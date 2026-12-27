@@ -27,3 +27,21 @@ func TestMattermostWakeClockDelay(t *testing.T) {
 		}
 	}
 }
+
+func TestMattermostWakeFailedScheduleNeedsDurableReceipt(t *testing.T) {
+	store := newTransferStore(t)
+	adapter := &mmProxyStoreAdapter{store: store}
+	ctx := t.Context()
+	// Leave clock sampling and receipt storage available, but fail the
+	// schedule update in this test's private schema.
+	if _, err := store.Pool().Exec(ctx, "ALTER TABLE "+store.Schema()+".gateway_sleep_state RENAME TO unavailable_sleep_state"); err != nil {
+		t.Fatal(err)
+	}
+	observed := time.Now()
+	if at, err := adapter.RecordMattermostWake(ctx, transferGateway, observed); err == nil || at != 0 {
+		t.Fatalf("unrecorded proxy wake: at=%d err=%v", at, err)
+	}
+	if at, err := adapter.RecordMattermostWebhook(ctx, transferGateway, observed, [32]byte{1}); err == nil || at <= 0 {
+		t.Fatalf("pinned webhook wake: at=%d err=%v", at, err)
+	}
+}
