@@ -1863,10 +1863,16 @@ func TestSleepRecoveryAfterUncertainPreparation(t *testing.T) {
 	for _, tc := range []struct {
 		name                    string
 		prepareLost, resumeLost bool
+		change                  string
 	}{
-		{"lost prepare response", true, false},
-		{"freeze failed", false, false},
-		{"unconfirmed resume leaves fenced prep for recovery", false, true},
+		{name: "lost prepare response", prepareLost: true},
+		{name: "freeze failed"},
+		{name: "unconfirmed resume leaves fenced prep for recovery", resumeLost: true},
+		{name: "shutdown during freeze", change: "stop"},
+		{name: "replacement leader", change: "owner"},
+		{name: "newer epoch", change: "epoch"},
+		{name: "expired lease", change: "expired"},
+		{name: "cancelled", change: "cancel"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			owner, release := "owner", 1
@@ -1894,11 +1900,31 @@ func TestSleepRecoveryAfterUncertainPreparation(t *testing.T) {
 					return sleepdriver.PostWakeResponse{Ready: true, Epoch: 4}, nil
 				},
 			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			drv := &fakeSleepDriver{freezeFn: func(context.Context, sleepdriver.GatewaySleepTarget) (sleepdriver.SnapshotRef, error) {
+				switch tc.change {
+				case "stop":
+					store.precondition.Root.DesiredStatus = "stopped"
+				case "owner":
+					*store.sleepState.TransitionOwner = "replacement"
+				case "epoch":
+					store.sleepState.SleepEpoch++
+				case "expired":
+					*store.sleepState.TransitionDeadlineAt = 3000
+				case "cancel":
+					cancel()
+				}
 				return sleepdriver.SnapshotRef{}, errors.New("checkpoint failed")
 			}}
 			orch := NewSleepWakeOrchestrator(SleepWakeOrchestratorDeps{Store: store, Driver: drv, Supervisor: sup, Now: func() time.Time { return time.UnixMilli(3000) }})
-			_, _, err := orch.TriggerSleep(t.Context(), "iso", "admin", false)
+			_, _, err := orch.TriggerSleep(ctx, "iso", "admin", false)
+			if tc.change != "" {
+				if err == nil || sup.postWakeCalls.Load() != 0 || store.sleepState.SleepState != platformstate.SleepStateSleepingPrep {
+					t.Fatalf("superseded preparation: err=%v resumes=%d state=%s", err, sup.postWakeCalls.Load(), store.sleepState.SleepState)
+				}
+				return
+			}
 			if err == nil || sup.postWakeCalls.Load() != 1 || (store.sleepState.SleepState == platformstate.SleepStateAwake) == tc.resumeLost {
 				t.Fatalf("failed preparation: err=%v resumes=%d state=%s", err, sup.postWakeCalls.Load(), store.sleepState.SleepState)
 			}

@@ -1243,6 +1243,7 @@ func (r *SleepStateRepo) RequestMattermostWake(ctx context.Context, gatewayID st
 		`UPDATE $schema.gateway_sleep_state
 		 SET next_scheduled_wake_at = $2::bigint
 		 WHERE gateway_id = $1::text AND sleep_state <> 'awake'
+		   AND (replay_from_ms IS NULL OR replay_from_ms <= $2::bigint)
 		   AND (next_scheduled_wake_at IS NULL OR next_scheduled_wake_at > $2::bigint)`,
 		gatewayID, nowMs)
 	return err

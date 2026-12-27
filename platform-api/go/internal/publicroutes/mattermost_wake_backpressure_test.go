@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,7 +47,8 @@ func TestMattermostWakeBackpressure(t *testing.T) {
 			proxy := NewMattermostRestProxyHandler(MattermostProxyDeps{Store: store, SleepWakeStore: store, MMInternalURL: "http://mattermost", HTTPClient: client})
 			server := httptest.NewServer(proxy)
 			defer server.Close()
-			defer close(store.release)
+			release := sync.OnceFunc(func() { close(store.release) })
+			defer release()
 			complete := make(chan bool, n)
 			for range n {
 				go func() {
@@ -89,6 +91,14 @@ func TestMattermostWakeBackpressure(t *testing.T) {
 					}
 				case <-deadline:
 					t.Fatal("client did not reach EOF while wake persistence was blocked")
+				}
+			}
+			release()
+			if n > 1 {
+				select {
+				case <-store.started:
+				case <-deadline:
+					t.Fatal("queued wake never reached persistence after capacity returned")
 				}
 			}
 		})

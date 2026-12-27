@@ -566,15 +566,32 @@ func TestPostgresSleepStateLifecycleAndErasureSafety(t *testing.T) {
 	for _, update := range []string{
 		"sleep_state='awake', last_state_change_at=7200",
 		"sleep_state='sleeping_prep', sleep_epoch=sleep_epoch+1, last_state_change_at=7300",
-		"sleep_state='sleeping', last_state_change_at=7400",
 	} {
 		if _, err := store.Pool().Exec(ctx, Qualify("UPDATE $schema.gateway_sleep_state SET "+update+" WHERE gateway_id='gw-sleep-1'", store.Schema())); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// A delayed writer from the previous cycle must not wake this one.
+	if err := store.SleepState.RequestMattermostWake(ctx, "gw-sleep-1", 7050); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err := store.SleepState.Get(ctx, "gw-sleep-1"); err != nil || cur == nil || cur.NextScheduledWakeAt != nil {
+		t.Errorf("prior cycle scheduled a stale wake: %+v err=%v", cur, err)
+	}
+	if err := store.SleepState.RequestMattermostWake(ctx, "gw-sleep-1", 7350); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Pool().Exec(ctx, Qualify(`UPDATE $schema.gateway_sleep_state
+		SET sleep_state='sleeping', last_state_change_at=7400, next_scheduled_wake_at=NULL
+		WHERE gateway_id='gw-sleep-1'`, store.Schema())); err != nil {
+		t.Fatal(err)
+	}
 	legacy, err := store.SleepState.Get(ctx, "gw-sleep-1")
 	if err != nil || legacy == nil || legacy.ReplayFrom() != 7300 {
 		t.Fatalf("prior cycle leaked into legacy replay: %+v, err=%v", legacy, err)
+	}
+	if legacy.NextScheduledWakeAt == nil || *legacy.NextScheduledWakeAt != 7350 {
+		t.Errorf("legacy commit lost pending Mattermost wake: %+v", legacy)
 	}
 	if _, err := store.Pool().Exec(ctx, Qualify("DELETE FROM $schema.gateways WHERE gateway_id = $1", store.Schema()), "gw-sleep-1"); SQLState(err) != sqlStateForeignKeyViolation {
 		t.Fatalf("expected FK ON DELETE RESTRICT violation (23503), got %v", err)

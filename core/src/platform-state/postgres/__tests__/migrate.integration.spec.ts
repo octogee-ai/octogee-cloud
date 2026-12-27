@@ -271,9 +271,17 @@ describe.skipIf(!dsn)("migratePlatformState", () => {
       ["waking", 50, 30],
     ] as const) {
       await pool.query(
-        `UPDATE ${table}.gateway_sleep_state SET sleep_state = $1, last_state_change_at = $2 WHERE gateway_id = 'iso'`,
+        `UPDATE ${table}.gateway_sleep_state SET sleep_state = $1, last_state_change_at = $2,
+           next_scheduled_wake_at = CASE WHEN $1 = 'sleeping' THEN 90 ELSE next_scheduled_wake_at END
+         WHERE gateway_id = 'iso'`,
         [state, at],
       );
+      if (state === "sleeping_prep") {
+        await pool.query(`UPDATE ${table}.gateway_sleep_state SET next_scheduled_wake_at = 35 WHERE gateway_id = 'iso'`);
+      } else if (state === "sleeping") {
+        const row = await pool.query(`SELECT next_scheduled_wake_at FROM ${table}.gateway_sleep_state WHERE gateway_id = 'iso'`);
+        expect(Number(row.rows[0].next_scheduled_wake_at)).toBe(35);
+      }
       const value = await boundary();
       expect(value === null ? null : Number(value)).toBe(expected);
     }

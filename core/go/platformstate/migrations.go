@@ -1965,6 +1965,10 @@ BEGIN
     NEW.replay_from_ms := NULL;
   ELSIF OLD.sleep_state = 'awake' AND NEW.sleep_state = 'sleeping_prep' THEN
     NEW.replay_from_ms := NEW.last_state_change_at;
+    NEW.next_scheduled_wake_at := NULL;
+  ELSIF OLD.sleep_state = 'sleeping_prep' AND NEW.sleep_state = 'sleeping' THEN
+    -- Legacy snapshot commits overwrite the wake recorded during preparation.
+    NEW.next_scheduled_wake_at := LEAST(OLD.next_scheduled_wake_at, NEW.next_scheduled_wake_at);
   END IF;
   RETURN NEW;
 END

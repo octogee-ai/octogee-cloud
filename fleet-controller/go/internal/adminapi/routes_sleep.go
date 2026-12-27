@@ -1092,7 +1092,13 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 
 	var lastSeenPosts map[string]string
 	recoverPrep := func(reason string) {
-		if err := sleepdriver.ResumeAfterFailedSleep(ctx, o.supervisor, target, nowMs, o.now().UnixMilli(), lastSeenPosts); err != nil {
+		live, err := o.store.CheckSleepPreconditions(ctx, gatewayID)
+		if err != nil || live == nil {
+			o.log(fmt.Sprintf("[sleep-admin] cannot revalidate preparation gateway=%s: %v", gatewayID, err))
+			return
+		}
+		lease := sleepdriver.PreparationLease{Root: &live.Root, State: live.SleepState, Owner: o.ownerIdentity, GatewayOwner: ptrStringValue(pre.Root.OwnerUID)}
+		if err := sleepdriver.ResumeAfterFailedSleep(ctx, o.supervisor, target, lease, nowMs, o.now().UnixMilli(), lastSeenPosts); err != nil {
 			o.log(fmt.Sprintf("[sleep-admin] resume after failed sleep gateway=%s: %v", gatewayID, err))
 			return
 		}

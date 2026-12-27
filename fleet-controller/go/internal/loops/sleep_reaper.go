@@ -514,7 +514,18 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 
 	var lastSeenPosts map[string]string
 	recoverPrep := func(reason string) {
-		if err := sleepdriver.ResumeAfterFailedSleep(ctx, r.supervisor, target, nowMs, r.now().UnixMilli(), lastSeenPosts); err != nil {
+		root, err := r.store.GetGatewayRoot(ctx, gwID)
+		if err != nil {
+			r.warn("recheck gateway before resume", gwID, err)
+			return
+		}
+		live, err := r.store.GetSleepState(ctx, gwID)
+		if err != nil {
+			r.warn("recheck preparation before resume", gwID, err)
+			return
+		}
+		lease := sleepdriver.PreparationLease{Root: root, State: live, Owner: r.ownerIdentity, GatewayOwner: ownerUID}
+		if err := sleepdriver.ResumeAfterFailedSleep(ctx, r.supervisor, target, lease, nowMs, r.now().UnixMilli(), lastSeenPosts); err != nil {
 			r.warn("resume after failed sleep", gwID, err)
 			return
 		}
