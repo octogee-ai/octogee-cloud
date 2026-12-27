@@ -282,6 +282,37 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		}
 	}
 
+	t.Run("resume Shared while the unclaimed guest wakes after final drain", func(t *testing.T) {
+		db := setup(t)
+		a := newIsolatedActivation(t, db, 80, "gce-vm")
+		m := wire(a)
+		src, err := m.d.movePod(ctx, a.from)
+		check(err)
+		a.stopAt = "final-sync-state"
+		if err := a.moveFrom("fleet", src, isolatedPod("dst", "10.0.0.2")).Run(ctx, a.load()); !errors.Is(err, errStopMove) {
+			t.Fatal("did not reach final drain", err)
+		}
+		rt, err := db.FleetRegistry.Get(ctx, a.to)
+		check(err)
+		home := rt.VMHome
+		if home == nil {
+			home = map[string]any{}
+		}
+		home["idleSleep"] = map[string]any{"epoch": 10}
+		check(db.FleetRegistry.Patch(ctx, a.to, map[string]any{"vmHome": home}, nil))
+		for range 2 {
+			err := m.d.sharedMove(ctx, a.load())
+			if !errors.Is(err, migration.ErrWakePending) {
+				t.Fatal("expected cleanup to wait for the target", err)
+			}
+			owner, serving := a.served()
+			if !serving || owner != a.from || a.sends["resume@10.0.0.1"] != 1 || a.sends["restore@10.0.0.1"] != 1 ||
+				a.sends["finish-rsync-import-final"] != 0 || !migration.RollingBack(a.load()) {
+				t.Fatal("Shared is unavailable while waiting for cleanup", owner, a.sends)
+			}
+		}
+	})
+
 	t.Run("a quiesced activation whose target pod was evicted and cannot be scheduled is stuck, then a cancel rolls it back without the target", func(t *testing.T) {
 		db := setup(t)
 		m := wire(activation(t, db, "flush-source"), evicted("gw-ack-1")...)

@@ -145,7 +145,7 @@ func (a *isolatedActivation) serve(req *http.Request) (*http.Response, error) {
 		rsp["imported"] = false
 	case "quiesce":
 		rsp["drained"], rsp["runningCount"] = true, 0
-		if a.replying {
+		if a.replying && body["stopMattermost"] != false {
 			rsp["drained"], rsp["runningCount"] = false, 1
 		}
 	case "schedules":
@@ -499,7 +499,8 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 		a.check(db.SleepState.CommitAwake(ctx, a.to, wake, "http://10.0.0.2", 60))
 		a.replying = true
 		a.check(sm.Run(ctx, a.load()))
-		if owner, ok := a.served(); !ok || owner != a.from || a.load().NextAttemptAt == nil || a.sends["snapshot"] != 0 {
+		if owner, ok := a.served(); !ok || owner != a.from || a.load().NextAttemptAt == nil || a.sends["snapshot"] != 0 ||
+			a.sends["quiesce"] != 2 || a.sends["resume@10.0.0.1"] != 1 {
 			t.Fatal("the live reply lost its source", owner, a.sends)
 		}
 		a.replying = false

@@ -533,6 +533,12 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	var dst surge.SurgePod
 	building := initial.Request.BuilderLease != ""
 	if building {
+		if err := migration.RecoverDrainedBuilder(ctx, w, initial, src, func(ctx context.Context, _ migration.MoveState) error {
+			_, err := d.freshPods(ctx, from, []surge.SurgePod{src})
+			return err
+		}); err != nil {
+			return err
+		}
 		if err := d.ensureSourceAwakeForMigration(ctx, initial.Target); err != nil {
 			return err
 		}
