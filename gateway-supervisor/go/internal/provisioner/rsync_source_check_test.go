@@ -2,7 +2,6 @@ package provisioner
 
 import (
 	"context"
-	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,7 +14,6 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 )
 
@@ -32,48 +30,11 @@ func writeSource(t *testing.T, root string, files map[string]string) {
 	}
 }
 
-var liveSourceFiles = map[string]string{
+var sourceFiles = map[string]string{
 	"customer-keys/alice/key":                          "fixture",
 	"customers/alice/data":                             "fixture",
 	"git-metadata/alice/workspace.git/HEAD":            "ref: refs/heads/main\n",
 	"agents/octogee-alice-coach/openclaw-agent.sqlite": "fixture",
-}
-
-func TestOnlyThePreCopyAdmitsAFileThatDisappearsDuringTheCheck(t *testing.T) {
-	for _, tc := range []struct{ mode, listed, removed, code string }{
-		{"pre", "git-metadata/alice/workspace.git", "git-metadata/alice/workspace.git/HEAD", ""},
-		{"pre", "git-metadata/alice", "git-metadata/alice/workspace.git", ""},
-		{"pre", "git-metadata/alice", "git-metadata/alice", "source-inventory-missing"},
-		{"pre", "customers/alice", "customers", "source-inventory-missing"},
-		{"keys", "customer-keys/alice", "customer-keys/alice/key", "source-inventory-missing"},
-		{"final", "git-metadata/alice/workspace.git", "git-metadata/alice/workspace.git/HEAD", "source-inventory-missing"},
-	} {
-		t.Run(tc.mode+" "+tc.removed, func(t *testing.T) {
-			f := newSignedTransfer(t, nil)
-			writeSource(t, f.src, liveSourceFiles)
-			claim, err := f.from.transferClaim(t.Context(), transferScope{"mig", "alice", "pre"}, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			list := sourcetransferstage.ReadSourceDir
-			t.Cleanup(func() { sourcetransferstage.ReadSourceDir = list })
-			removed := false
-			sourcetransferstage.ReadSourceDir = func(dir string) ([]os.DirEntry, error) {
-				entries, err := list(dir)
-				if dir == filepath.Join(f.src, tc.listed) {
-					removed = true
-					if err := os.RemoveAll(filepath.Join(f.src, tc.removed)); err != nil {
-						t.Error(err)
-					}
-				}
-				return entries, err
-			}
-			_, err = f.from.transferPaths(transferScope{"mig", "alice", tc.mode}, claim)
-			if !removed || tc.code == "" && err != nil || tc.code != "" && (err == nil || inventoryRefusal(err) != tc.code) {
-				t.Fatalf("removed %v: %v", removed, err)
-			}
-		})
-	}
 }
 
 func TestSourceRefusalNamesTheFailedCheck(t *testing.T) {
@@ -125,7 +86,7 @@ func TestSourceRefusalNamesTheFailedCheck(t *testing.T) {
 				}
 				return tc.status, tc.body, nil
 			})
-			writeSource(t, f.src, liveSourceFiles)
+			writeSource(t, f.src, sourceFiles)
 			if tc.spoil != nil {
 				tc.spoil(t, f.src)
 			}
@@ -177,7 +138,7 @@ func TestSourceCheckOutlastsAPlatformRestart(t *testing.T) {
 			t.Run(name+" "+mode, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					f := newSignedTransfer(t, platformOutage(8*time.Second, failure))
-					writeSource(t, f.src, liveSourceFiles)
+					writeSource(t, f.src, sourceFiles)
 					request := transferRequest{transferScope: transferScope{"mig", "alice", mode}}
 					if sources, err := f.from.exportSources(t.Context(), request); err != nil || len(sources) == 0 {
 						t.Fatalf("a short outage cancelled the copy: %d sources, %v", len(sources), err)
@@ -197,7 +158,7 @@ func TestSourceCheckGivesUpOnALongOutage(t *testing.T) {
 			t.Run(name+" "+mode, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					f := newSignedTransfer(t, platformOutage(time.Hour, failure))
-					writeSource(t, f.src, liveSourceFiles)
+					writeSource(t, f.src, sourceFiles)
 					var logged []string
 					f.from.Log = func(line string) { logged = append(logged, line) }
 					start := time.Now()
@@ -226,7 +187,7 @@ func TestSourceCheckStillRefusesAChangeDuringAnOutage(t *testing.T) {
 			}
 			return status, body, err
 		})
-		writeSource(t, f.src, liveSourceFiles)
+		writeSource(t, f.src, sourceFiles)
 		var logged []string
 		f.from.Log = func(line string) { logged = append(logged, line) }
 		if _, err := f.from.exportSources(t.Context(), transferRequest{transferScope: transferScope{"mig", "alice", "pre"}}); err == nil {
@@ -293,70 +254,4 @@ func TestIsolatedTargetOutlastsAPlatformRestart(t *testing.T) {
 			t.Fatalf("source %q, %v", claim.preSource, err)
 		}
 	})
-}
-
-// Remove a file that rsync has listed but not sent: the copy of the large file
-// before it has already begun.
-func removeDuringCopy(t *testing.T, src, stage, rel string) <-chan error {
-	t.Helper()
-	large := make([]byte, 48<<20)
-	_, _ = rand.NewChaCha8([32]byte{}).Read(large)
-	writeSource(t, src, map[string]string{
-		filepath.Join(rel, "a-large"): string(large), filepath.Join(rel, "m-removed"): "fixture", filepath.Join(rel, "z-kept"): "fixture",
-	})
-	removed := make(chan error, 1)
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	t.Cleanup(cancel)
-	go func() {
-		for ctx.Err() == nil {
-			if entries, _ := os.ReadDir(filepath.Join(stage, rel)); len(entries) > 0 {
-				removed <- os.Remove(filepath.Join(src, rel, "m-removed"))
-				return
-			}
-			time.Sleep(time.Millisecond)
-		}
-		removed <- ctx.Err()
-	}()
-	return removed
-}
-
-func TestOnlyThePreCopyFinishesWhenAFileDisappearsDuringTheCopy(t *testing.T) {
-	requireLinuxRsync(t)
-	for _, tc := range []struct {
-		mode, rel    string
-		push, finish int
-		arrived      map[string]bool
-	}{
-		{"pre", "customers/alice", 200, 200, map[string]bool{"a-large": true, "m-removed": false, "z-kept": true}},
-		{"keys", "customer-keys/alice", 500, 409, map[string]bool{"a-large": false, "m-removed": false, "z-kept": false}},
-	} {
-		t.Run(tc.mode, func(t *testing.T) {
-			f := newSignedTransfer(t, nil)
-			writeSource(t, f.src, liveSourceFiles)
-			request := func(op string) map[string]any {
-				return map[string]any{"migrationId": "mig", "slug": "alice", "mode": tc.mode, "rpcPhase": op}
-			}
-			prepare := request("prepare-rsync-import")
-			prepare["transferUser"], prepare["transferKey"], prepare["sourcePodIp"] = "test", "fixture", "127.0.0.1"
-			prepare["transferAttemptId"], prepare["transferAttempt"] = "first", 1
-			ready := f.call(f.to, "prepare-rsync-import", prepare, 200)
-			removed := removeDuringCopy(t, f.src, f.to.getReceiving("alice").stage, tc.rel)
-
-			push := request("push-rsync-state")
-			push["transferUser"], push["transferKey"] = "test", "fixture"
-			push["targetHost"], push["targetPort"], push["targetCertificatePem"] = ready["host"], ready["port"], ready["certificatePem"]
-			f.call(f.from, "push-rsync-state", push, tc.push)
-			if err := <-removed; err != nil {
-				t.Fatal(err)
-			}
-			finish := request("finish-rsync-import")
-			finish["transferAttemptId"] = "first"
-			f.call(f.to, "finish-rsync-import", finish, tc.finish)
-			for name, want := range tc.arrived {
-				if _, err := os.Stat(filepath.Join(f.dst, tc.rel, name)); (err == nil) != want {
-					t.Errorf("%s on the target: %v", name, err)
-				}
-			}
-		})
-	}
 }

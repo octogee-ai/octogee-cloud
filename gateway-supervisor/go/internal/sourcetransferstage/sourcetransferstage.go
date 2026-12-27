@@ -491,22 +491,7 @@ type TreeRefusal struct{ Code, reason string }
 
 func (r TreeRefusal) Error() string { return r.reason }
 
-// ReadSourceDir lists a directory for the source checks. Tests replace it to
-// change a source between listing a directory and reading its entries.
-var ReadSourceDir = os.ReadDir
-
 func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, error) {
-	return admitSourceTree(root, slug, sources, false)
-}
-
-// AdmitLiveSourceTree accepts that a working owner removes entries below a
-// source during the check, but not the source itself. Only a copy that a later
-// strict one completes may use it.
-func AdmitLiveSourceTree(root, slug string, sources []TransferSource) (int64, int, error) {
-	return admitSourceTree(root, slug, sources, true)
-}
-
-func admitSourceTree(root, slug string, sources []TransferSource, live bool) (int64, int, error) {
 	canonical, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return 0, 0, err
@@ -539,13 +524,12 @@ func admitSourceTree(root, slug string, sources []TransferSource, live bool) (in
 			return TreeRefusal{"type", "unsupported source file type"}
 		}
 		if info.IsDir() {
-			children, err := ReadSourceDir(file)
+			children, err := os.ReadDir(file)
 			if err != nil {
 				return err
 			}
 			for _, child := range children {
-				err := walk(filepath.Join(file, child.Name()))
-				if err != nil && !(live && errors.Is(err, os.ErrNotExist)) {
+				if err := walk(filepath.Join(file, child.Name())); err != nil {
 					return err
 				}
 			}
@@ -577,33 +561,22 @@ func admitSourceTree(root, slug string, sources []TransferSource, live bool) (in
 		if filepath.Clean(src.Cwd) != canonical || !owned || badSegment {
 			return 0, 0, TreeRefusal{"path", "foreign source path"}
 		}
-		if err := requireSourceDir(canonical, parts); err != nil {
-			return 0, 0, err
+		cur := canonical
+		for _, p := range parts {
+			cur = filepath.Join(cur, p)
+			info, err := os.Lstat(cur)
+			if err != nil {
+				return 0, 0, err
+			}
+			if !info.IsDir() {
+				return 0, 0, TreeRefusal{"path", "source ancestor is not a directory"}
+			}
 		}
 		if err := walk(filepath.Join(canonical, src.Path)); err != nil {
 			return 0, 0, err
 		}
-		if live {
-			if err := requireSourceDir(canonical, parts); err != nil {
-				return 0, 0, err
-			}
-		}
 	}
 	return bytesCount, filesCount, nil
-}
-
-func requireSourceDir(root string, parts []string) error {
-	for _, part := range parts {
-		root = filepath.Join(root, part)
-		info, err := os.Lstat(root)
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() {
-			return TreeRefusal{"path", "source ancestor is not a directory"}
-		}
-	}
-	return nil
 }
 
 func validateSourceConfigFiles(root, configPath string) error {

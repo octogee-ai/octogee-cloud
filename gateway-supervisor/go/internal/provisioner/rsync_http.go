@@ -435,7 +435,7 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 	}
 	m.clearReceivingIf(p.slug, s)
 	defer s.close()
-	if s.listener.err != nil && !(p.mode == "pre" && filesVanished(s.listener.err)) {
+	if s.listener.err != nil {
 		writeJSON(w, 409, map[string]string{"error": "transfer did not complete"})
 		return
 	}
@@ -670,11 +670,7 @@ func (m *MigrationHTTPState) transferPaths(p transferScope, claim transferClaim)
 		}
 		sources = append(sources, sourcetransferstage.TransferSource{Cwd: m.OpenClawDir, Path: path})
 	}
-	admit := sourcetransferstage.AdmitSourceTree
-	if p.mode == "pre" {
-		admit = sourcetransferstage.AdmitLiveSourceTree
-	}
-	if _, _, err := admit(m.OpenClawDir, p.slug, sources); err != nil {
+	if _, _, err := sourcetransferstage.AdmitSourceTree(m.OpenClawDir, p.slug, sources); err != nil {
 		return nil, err
 	}
 
