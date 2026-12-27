@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"maps"
 	"sync"
 	"time"
 
@@ -102,4 +103,8 @@ func (s *skippedHeartbeats) log(logger *servicelogger.Logger, id, reason string,
 		entry = skippedHeartbeat{loggedAt: now}
 	}
 	s.recent[key] = entry
+	// A gateway that still skips heartbeats logs again after one interval.
+	maps.DeleteFunc(s.recent, func(_ [2]string, old skippedHeartbeat) bool {
+		return now.Sub(old.loggedAt) >= 2*skippedHeartbeatLogInterval
+	})
 }

@@ -2,12 +2,14 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -20,7 +22,7 @@ type wakeConfigGuest struct {
 	mounted   bool
 	confirmed int64
 	reports   int
-	answer    func() // Runs while the poll waits for this guest.
+	answer    func(context.Context) // Runs while the poll waits for this guest.
 }
 
 // wakeConfigFixture runs the real poll against guests that save a config
@@ -57,11 +59,16 @@ func newWakeConfigFixture(t *testing.T, ids ...string) *wakeConfigFixture {
 		id := path.Base(r.URL.Path)
 		guest := f.guests[id]
 		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		// Read to the end, or a client that gives up does not cancel the request.
+		raw, err := io.ReadAll(r.Body)
+		if err == nil {
+			err = json.Unmarshal(raw, &body)
+		}
+		if err != nil {
 			t.Error(err)
 		}
 		if guest.answer != nil {
-			guest.answer()
+			guest.answer(r.Context())
 		}
 		if r.Context().Err() != nil {
 			return
@@ -151,7 +158,8 @@ func (f *wakeConfigFixture) wantConfig(id string) {
 func TestPostgresHeartbeatSurvivesConfigReports(t *testing.T) {
 	const id = "gw-config"
 	f := newWakeConfigFixture(t, id)
-	f.guests[id].answer = func() { f.report(id) }
+	f.guests[id].answer = func(context.Context) { f.report(id) }
+	f.check(f.db.FleetRegistry.Patch(t.Context(), id, map[string]any{"heartbeat": map[string]any{}}, nil))
 	last := int64(0)
 	poll := func(round string) *platformstate.FleetRegistryRecord {
 		t.Helper()
@@ -189,22 +197,31 @@ func TestPostgresHeartbeatSurvivesConfigReports(t *testing.T) {
 func TestPostgresHeartbeatSurvivesSilentGateway(t *testing.T) {
 	healthy := []string{"gw-first", "gw-second"}
 	f := newWakeConfigFixture(t, append([]string{"gw-silent"}, healthy...)...)
-	var answered sync.WaitGroup
+	answered, reported := make(chan struct{}, len(healthy)), make(chan struct{})
 	for _, id := range healthy {
 		f.assign(id)
-		answered.Add(1)
-		f.guests[id].answer = answered.Done
+		f.guests[id].answer = func(context.Context) { answered <- struct{}{} }
 	}
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	f.guests["gw-silent"].answer = func() {
-		answered.Wait()
+	f.guests["gw-silent"].answer = func(ctx context.Context) {
+		for range healthy {
+			select {
+			case <-answered:
+			case <-ctx.Done():
+				return
+			}
+		}
 		for _, id := range healthy {
 			f.report(id)
 		}
-		<-release // Longer than the poll waits.
+		close(reported)
+		<-ctx.Done() // The poll gives up first.
 	}
 	f.check(f.poller.PollOnce(t.Context()))
+	select {
+	case <-reported:
+	case <-time.After(10 * time.Second):
+		t.Fatal("config reports were not saved during the silent request")
+	}
 	for _, id := range healthy {
 		rec := f.live(id)
 		mounted, _ := rec.Heartbeat["mountedCustomers"].([]any)
@@ -243,7 +260,7 @@ func TestPostgresSkippedHeartbeatIsLoggedOnce(t *testing.T) {
 	const id = "gw-skipped"
 	f := newWakeConfigFixture(t, id)
 	f.assign(id)
-	f.guests[id].answer = func() { // A competing Fleet process records first.
+	f.guests[id].answer = func(context.Context) { // A competing Fleet process records first.
 		if err := f.db.FleetRegistry.RecordHeartbeat(t.Context(), id, map[string]any{"version": "other"}); err != nil {
 			t.Error(err)
 		}
@@ -270,5 +287,34 @@ func TestPostgresSkippedHeartbeatIsLoggedOnce(t *testing.T) {
 	poll(2)
 	if got := f.skipped()[1]["skipped"]; got != float64(4) {
 		t.Errorf("repeated entry counts %v skipped heartbeats, want 4", got)
+	}
+	for i, change := range []struct {
+		reason string
+		fields map[string]any
+	}{
+		{"VM changed", map[string]any{"vm": map[string]any{"instanceName": id, "internalIp": "127.0.0.1", "status": "RUNNING", "startedAt": f.boot + 1}}},
+		{"gateway is not a VM", map[string]any{"runtime": "cluster"}},
+	} {
+		f.guests[id].answer = func(context.Context) {
+			if err := f.db.FleetRegistry.Patch(t.Context(), id, change.fields, nil); err != nil {
+				t.Error(err)
+			}
+		}
+		poll(3 + i)
+		if got := f.skipped()[2+i]["reason"]; got != change.reason {
+			t.Errorf("skip was logged as %v, want %q", got, change.reason)
+		}
+	}
+}
+
+func TestSkippedHeartbeatsForgetDeletedGateways(t *testing.T) {
+	var skipped skippedHeartbeats
+	logger := servicelogger.New("test", servicelogger.WithWriter(&bytes.Buffer{}))
+	now := time.Now()
+	for i := range 1000 {
+		skipped.log(logger, fmt.Sprintf("gw-%d", i), "VM changed", now.Add(time.Duration(i)*time.Minute))
+	}
+	if got := len(skipped.recent); got > 10 {
+		t.Errorf("%d entries remain after gateway churn", got)
 	}
 }

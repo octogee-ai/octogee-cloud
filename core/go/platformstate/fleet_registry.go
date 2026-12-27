@@ -356,7 +356,7 @@ func sameWakeObservation(a, b map[string]any) bool {
 	a, b = maps.Clone(a), maps.Clone(b)
 	delete(a, "configStatus")
 	delete(b, "configStatus")
-	return reflect.DeepEqual(a, b)
+	return maps.EqualFunc(a, b, func(x, y any) bool { return reflect.DeepEqual(x, y) })
 }
 
 // RecordWakeHeartbeat reads the assignment in a fresh statement after the
@@ -387,11 +387,11 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 			return err
 		}
 		live, err := r.Get(ctx, id)
-		if err != nil || live == nil || live.Runtime == nil || *live.Runtime != "gce-vm" {
+		if err != nil || live == nil {
 			return err
 		}
-		if live.WakeAssignment != observed.WakeAssignment {
-			written.Skipped = "assignment changed"
+		if live.Runtime == nil || *live.Runtime != "gce-vm" {
+			written.Skipped = "gateway is not a VM"
 			return nil
 		}
 		for _, key := range []string{"instanceId", "startedAt", "status"} {
@@ -399,6 +399,10 @@ func (s *Store) RecordWakeHeartbeat(ctx context.Context, observed FleetRegistryR
 				written.Skipped = "VM changed"
 				return nil
 			}
+		}
+		if live.WakeAssignment != observed.WakeAssignment {
+			written.Skipped = "assignment changed"
+			return nil
 		}
 		// Only a probe started in this generation can make it ready. Compare
 		// against the locked marker, including when both polls began empty.
