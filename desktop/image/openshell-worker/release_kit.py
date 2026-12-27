@@ -114,12 +114,14 @@ def launcher_change(manifest, *, reverse=False):
     after = f'QUALIFIED_SHA256 = "{manifest["entrySHA256"]}"'
     if reverse:
         before, after = after, before
-    old = f"\n{before}\n".encode()
-    assignments = [line for line in launcher.splitlines() if line.startswith(b"QUALIFIED_SHA256")]
-    worker.require(launcher.count(old) == 1 and len(assignments) == 1)
-    changed = launcher.replace(old, f"\n{after}\n".encode())
+    lines = launcher.splitlines(keepends=True)
+    index, = (i for i, line in enumerate(lines) if line.startswith(b"QUALIFIED_SHA256"))
+    ending = lines[index].removeprefix(before.encode())
+    worker.require(ending in (b"\n", b"\r\n"))
+    lines[index] = after.encode() + ending
+    changed = b"".join(lines)
     recipe = manifest["recipe"] | {"worker.py": hashlib.sha256(changed).hexdigest()}
-    return manifest | {"recipe": recipe}, f"-{before}\n+{after}\n"
+    return manifest | {"recipe": recipe}, f"-{before}{ending.decode()}+{after}{ending.decode()}"
 
 
 def propose_pin(manifest, revision, toolchain, reviewer, signature):
@@ -155,11 +157,13 @@ def verify_staged(root, expected, revision, toolchain, reviewer, signature):
     for folder, names in stage_image.FILES.items():
         for name in names:
             path = root / folder / name
-            info = path.lstat()
-            worker.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o644)
-            with path.open("rb") as stream:
-                stage_image.require_worker_access(stream.fileno(), read=True)
-                worker.require(hashlib.file_digest(stream, "sha256").hexdigest() == manifest["recipe"][name])
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with stage_image.descriptor(path, flags, dir_fd=None) as fd:
+                info = os.fstat(fd)
+                worker.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o644)
+                stage_image.require_worker_access(fd, read=True)
+                with os.fdopen(fd, "rb", closefd=False) as stream:
+                    worker.require(hashlib.file_digest(stream, "sha256").hexdigest() == manifest["recipe"][name])
     for unit in stage_image.MASKS:
         worker.require(os.readlink(root / stage_image.UNITS / unit) == "/dev/null")
     worker.require(os.readlink(root / stage_image.WANTS / "openshell-worker.service") == "../openshell-worker.service")

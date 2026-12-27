@@ -144,7 +144,7 @@ class Release(unittest.TestCase):
         self.enterContext(mock.patch.object(kit, "HERE", recipe))
         # Use a synthetic launcher. The staged code must never be executed.
         launcher = recipe / "worker.py"
-        launcher.write_bytes(b'raise RuntimeError()\nQUALIFIED_SHA256 = None\n')
+        launcher.write_bytes(b'raise RuntimeError()\r\nQUALIFIED_SHA256 = None\r\n')
         candidate = kit.compare(self.out, other)
         source, toolchain = "1" * 40, "2" * 64
         signer = Ed25519PrivateKey.generate()
@@ -178,12 +178,19 @@ class Release(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             verify(final_digest())
-        pinned = f'raise RuntimeError()\nQUALIFIED_SHA256 = "{candidate["entrySHA256"]}"\n'.encode()
+        proposal = kit.propose_pin(candidate, source, toolchain, reviewer, signature)
+        pinned = f'raise RuntimeError()\r\nQUALIFIED_SHA256 = "{candidate["entrySHA256"]}"\r\n'.encode()
+        self.assertEqual(proposal["change"].count("\r\n"), 2)
         deployed = install / "worker.py"
         for path in (launcher, deployed):
             path.write_bytes(pinned)
         digest = final_digest()
+        self.assertEqual(proposal["proposedManifestSHA256"], digest)
         verify(digest)
+        deployed.chmod(0o600)
+        with self.assertRaises(ValueError):
+            verify(digest)
+        deployed.chmod(0o644)
         with self.assertRaises(ValueError):
             verify("0" * 64)
         # A second recipe change, even with a matching final digest, is

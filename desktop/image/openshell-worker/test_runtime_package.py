@@ -13,6 +13,7 @@ import unittest.mock
 import zipfile
 
 import package_runtime
+import package_transfer
 import runtime_entry
 
 
@@ -257,6 +258,28 @@ if fd is not None:
 
 
 class BuildTransfer(unittest.TestCase):
+    def test_bundle_includes_only_the_locked_platform_wheel(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            recipe, inputs = base / "recipe", base / "inputs"
+            (recipe / "qualification").mkdir(parents=True)
+            (recipe / "qualification/proto.sha256").write_text("")
+            inputs.mkdir()
+            (inputs / "gateway.tgz").write_bytes(b"gateway")
+            (inputs / "grpcio-1.86.1-arm.whl").write_bytes(b"other")
+            wheel = inputs / "grpcio-1.86.1-x86.whl"
+            wheel.write_bytes(b"expected")
+            digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+            (recipe / "runtime-requirements.txt").write_text(f"grpcio==1.86.1 --hash=sha256:{digest}\n")
+            archive = base / "bundle.tar"
+            with unittest.mock.patch.object(package_transfer, "GATEWAY", hashlib.sha256(b"gateway").hexdigest()):
+                package_transfer.pack(recipe, inputs, archive)
+                with tarfile.open(archive) as bundle:
+                    self.assertEqual([n for n in bundle.getnames() if n.endswith(".whl")], ["inputs/" + wheel.name])
+                wheel.unlink()
+                with self.assertRaises(ValueError):
+                    package_transfer.pack(recipe, inputs, base / "missing.tar")
+
     def test_extractor_rejects_links_duplicates_and_non_runtime_members(self):
         with tempfile.TemporaryDirectory() as temp:
             for kind, name in ((tarfile.SYMTYPE, "runtime/link"), (tarfile.REGTYPE, "runtime/file"),

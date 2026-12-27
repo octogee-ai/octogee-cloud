@@ -2,36 +2,45 @@
 import hashlib
 import os
 from pathlib import Path
+import stat
 import sys
 import tarfile
 
 
+GATEWAY = "7bc66d05fce1f374f5d1b3a03b85ffb3feeb89a90c3caec60fed597b7577b6b5"
+
+
+def add_locked(stream, candidates, digest):
+    for path in candidates:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as source:
+            meta = os.fstat(source.fileno())
+            if not stat.S_ISREG(meta.st_mode):
+                raise ValueError("expected regular input")
+            if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+                continue
+            source.seek(0)
+            info = tarfile.TarInfo("inputs/" + path.name)
+            info.size = meta.st_size
+            stream.addfile(info, source)
+            return
+    raise ValueError("missing or mismatched input")
+
+
 def pack(recipe, inputs, archive):
     # Do not send unrelated files from the reviewer's input directory.
-    expected = {"gateway.tgz": "7bc66d05fce1f374f5d1b3a03b85ffb3feeb89a90c3caec60fed597b7577b6b5"}
-    for line in (recipe / "qualification/proto.sha256").read_text().splitlines():
-        digest, name = line.split()
-        expected[name] = digest
-    for line in (recipe / "runtime-requirements.txt").read_text().splitlines():
-        if not line or line.startswith("#"):
-            continue
-        spec, digest = line.split(" --hash=sha256:")
-        name, version = spec.replace("-", "_").split("==")
-        wheel, = inputs.glob(f"{name}-{version}-*.whl")
-        expected[wheel.name] = digest
     with tarfile.open(archive, "x") as stream:
         stream.add(recipe, arcname="recipe")
-        for name, expected_hash in expected.items():
-            path = inputs / name
-            if not path.is_file() or path.is_symlink():
-                raise ValueError("expected regular input")
-            with path.open("rb") as source:
-                if hashlib.file_digest(source, "sha256").hexdigest() != expected_hash:
-                    raise ValueError("input mismatch")
-                source.seek(0)
-                info = tarfile.TarInfo("inputs/" + name)
-                info.size = os.fstat(source.fileno()).st_size
-                stream.addfile(info, source)
+        add_locked(stream, [inputs / "gateway.tgz"], GATEWAY)
+        for line in (recipe / "qualification/proto.sha256").read_text().splitlines():
+            digest, name = line.split()
+            add_locked(stream, [inputs / name], digest)
+        for line in (recipe / "runtime-requirements.txt").read_text().splitlines():
+            if not line or line.startswith("#"):
+                continue
+            spec, digest = line.split(" --hash=sha256:")
+            name, version = spec.replace("-", "_").split("==")
+            add_locked(stream, sorted(inputs.glob(f"{name}-{version}-*.whl")), digest)
 
 
 def extract(dest):
