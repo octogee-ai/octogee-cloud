@@ -134,7 +134,18 @@ func (m *MigrationHTTPState) surgeAuthority(ctx context.Context, scope transferS
 			return d, staleSource
 		}
 	}
-	a.retainUnmounted(&roster)
+	if d.retained != nil {
+		// A parked home has no exporting source. Missing agents in an
+		// ordinary snapshot cannot prove an unmount. Require an explicit
+		// archive before omitting any store from retained activation.
+		for _, anchor := range roster.Anchors {
+			if a.archived[anchor.AgentID] {
+				roster.ArchivedAgentIDs = append(roster.ArchivedAgentIDs, anchor.AgentID)
+			}
+		}
+	} else {
+		a.retainUnmounted(&roster)
+	}
 	c.roster = roster
 	if _, err := publishDirs(scope, *c); err != nil {
 		return d, err
