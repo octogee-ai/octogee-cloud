@@ -163,6 +163,7 @@ type dashboardScan struct {
 	posts         map[string]dashboardPost
 	listed        map[string]bool
 	start         string
+	receiptAnchor string
 	oldest        int64
 	unscannedFrom int64
 	more          bool
@@ -237,58 +238,88 @@ func (a *dashboardAccess) seek(ctx context.Context, client *http.Client, base *u
 }
 
 // Collect answer receipts that seek skipped so a thread-skipping scan still
-// joins or withholds early answer parts below the native boundary.
-func (a *dashboardAccess) collectReceipts(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest, posts map[string]dashboardPost, since int64, remaining int, deadline time.Time) (int, error) {
-	before, offset, used := "", 0, 0
-	listed := map[string]bool{}
-	var receipts []string
+// joins or withholds early answer parts below the native boundary. Pause and
+// resume through receiptAnchor when skipped posts exceed one request's budget.
+func (a *dashboardAccess) collectReceipts(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest, posts map[string]dashboardPost, startAnchor string, since int64, remaining int, deadline time.Time) (int, string, bool, error) {
+	before, offset, used := startAnchor, 0, 0
+	listed := map[string]int64{}
+	oldest := int64(math.MaxInt64)
 	for {
 		q := url.Values{"per_page": {strconv.Itoa(dashboardPageSize)}, "page": {strconv.Itoa(offset)}, "skipFetchThreads": {"true"}}
 		if before != "" {
 			q.Set("before", before)
 		}
 		page, n, err := a.page(ctx, client, base, r.route.channel, q, remaining-used)
+		if errors.Is(err, errDashboardBudget) && len(listed) > 0 {
+			break
+		}
 		if err != nil {
-			return 0, err
+			return 0, "", false, err
 		}
 		used += n
 		known := len(listed)
 		pageIDs := map[string]bool{}
 		pagePosts := make(map[string]dashboardPost, len(page.Order))
-		oldest := int64(math.MaxInt64)
+		pageOldest := int64(math.MaxInt64)
+		var pageReceipts []string
 		for _, id := range page.Order {
 			if page.Posts[id] == nil || pageIDs[id] {
-				return 0, errDashboardPosts
+				return 0, "", false, errDashboardPosts
 			}
 			post, err := decodeDashboardPost(page.Posts[id], id, r.route.channel)
 			if err != nil {
-				return 0, err
+				return 0, "", false, err
 			}
-			pageIDs[id], listed[id], pagePosts[id] = true, true, post
-			oldest = min(oldest, post.Created)
+			pageIDs[id], pagePosts[id] = true, post
+			pageOldest = min(pageOldest, post.Created)
 			if _, ok := r.validCommit(post, a.agentMMID); ok {
 				if prev, exists := posts[id]; !exists || post.Updated > prev.Updated {
 					posts[id] = post
 				}
-				receipts = append(receipts, id)
+				pageReceipts = append(pageReceipts, id)
 			}
 		}
-		if len(page.Order) < dashboardPageSize || oldest < since {
-			break
+		if len(pageReceipts) > 0 {
+			more, err := a.receiptPosts(ctx, client, base, r, posts, pageReceipts, remaining-used)
+			if errors.Is(err, errDashboardBudget) && len(listed) > 0 {
+				break
+			}
+			if err != nil {
+				return 0, "", false, err
+			}
+			used += more
 		}
-		if len(listed) == known || len(listed) >= dashboardPostLimit || time.Now().After(deadline) {
-			return 0, errDashboardPosts
+		for id, post := range pagePosts {
+			listed[id] = post.Created
+		}
+		oldest = min(oldest, pageOldest)
+		if len(page.Order) < dashboardPageSize || oldest < since {
+			return used, "", true, nil
+		}
+		if len(listed) == known {
+			return 0, "", false, errDashboardPosts
+		}
+		if len(listed) >= dashboardPostLimit || time.Now().After(deadline) {
+			break
 		}
 		offset++
 		for _, id := range slices.Backward(page.Order) {
-			if pagePosts[id].Created > oldest {
+			if pagePosts[id].Created > pageOldest {
 				before, offset = id, 0
 				break
 			}
 		}
 	}
-	more, err := a.receiptPosts(ctx, client, base, r, posts, receipts, remaining-used)
-	return used + more, err
+	nextAnchor, created := startAnchor, int64(math.MaxInt64)
+	for id, at := range listed {
+		if at > oldest && at < created {
+			nextAnchor, created = id, at
+		}
+	}
+	if nextAnchor == "" || nextAnchor == startAnchor {
+		return 0, "", false, errDashboardPosts
+	}
+	return used, nextAnchor, false, nil
 }
 
 // Mattermost returns every live post in a listed post's thread, so an absent
@@ -304,6 +335,9 @@ func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, 
 			return nil, err
 		}
 	}
+	if r.receiptAnchor != "" {
+		return a.scan(ctx, client, base, r, start, unscannedFrom, true)
+	}
 	scan, err := a.scan(ctx, client, base, r, start, unscannedFrom, false)
 	if errors.Is(err, errDashboardBudget) {
 		return a.scan(ctx, client, base, r, start, unscannedFrom, true)
@@ -314,24 +348,32 @@ func (a *dashboardAccess) readEarlier(ctx context.Context, client *http.Client, 
 func (a *dashboardAccess) scan(ctx context.Context, client *http.Client, base *url.URL, r *dashboardHistoryRequest, start string, unscannedFrom int64, skipThreads bool) (*dashboardScan, error) {
 	scan := &dashboardScan{posts: map[string]dashboardPost{}, listed: map[string]bool{}, start: start, unscannedFrom: unscannedFrom}
 	deadline := time.Now().Add(dashboardScanTime)
+	finishedReceipts := false
 	advanced := func() bool {
-		return len(scan.listed) > 0 && (scan.oldest+1 < r.before.timestamp || len(r.project(scan.posts, a.agentMMID, scan.oldest)) > 0)
+		return len(scan.listed) > 0 && (scan.oldest+1 < r.before.timestamp || len(r.project(scan.posts, a.agentMMID, scan.oldest)) > 0) || finishedReceipts
 	}
 	before, offset := scan.start, 0
 	remaining := dashboardByteLimit
-	if skipThreads && unscannedFrom > 0 {
-		used, err := a.collectReceipts(ctx, client, base, r, scan.posts, unscannedFrom, remaining, deadline)
-		if err != nil {
-			return nil, err
-		}
-		remaining -= used
-		scan.unscannedFrom = 0
-	}
 	used, err := a.receiptPosts(ctx, client, base, r, scan.posts, r.receipts, remaining)
 	if err != nil {
 		return nil, err
 	}
 	remaining -= used
+	if skipThreads && unscannedFrom > 0 {
+		n, nextAnchor, done, err := a.collectReceipts(ctx, client, base, r, scan.posts, r.receiptAnchor, unscannedFrom, remaining, deadline)
+		if err != nil {
+			return nil, err
+		}
+		remaining -= n
+		if !done {
+			scan.receiptAnchor = nextAnchor
+			scan.more = true
+			scan.messages = []dashboardMessage{}
+			return scan, nil
+		}
+		scan.unscannedFrom = 0
+		finishedReceipts = true
+	}
 	nextProjection := dashboardPageSize
 	for {
 		q := url.Values{"per_page": {strconv.Itoa(dashboardPageSize)}, "page": {strconv.Itoa(offset)}}
@@ -413,7 +455,11 @@ func (a *dashboardAccess) scan(ctx context.Context, client *http.Client, base *u
 		}
 	}
 	scan.more = true
-	scan.messages = r.project(scan.posts, a.agentMMID, scan.oldest)
+	if len(scan.listed) > 0 {
+		scan.messages = r.project(scan.posts, a.agentMMID, scan.oldest)
+	} else {
+		scan.messages = []dashboardMessage{}
+	}
 	if !advanced() {
 		return nil, errDashboardPosts
 	}

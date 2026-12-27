@@ -17,11 +17,11 @@ const dashboardCursorPrefix = "mattermost-history:v2:"
 const dashboardNativeRefreshLimit = 100
 
 type dashboardCursor struct {
-	key, sessionID, anchor string
-	before                 historyPosition
-	unscannedFrom          int64
-	receipts               []string
-	expires                time.Time
+	key, sessionID, anchor, receiptAnchor string
+	before                                historyPosition
+	unscannedFrom                         int64
+	receipts                              []string
+	expires                               time.Time
 }
 
 type nativeTranscript struct {
@@ -29,6 +29,7 @@ type nativeTranscript struct {
 	turns     map[string]bool
 	oldest    int64
 	newest    int64
+	observed  bool
 	used      time.Time
 }
 
@@ -39,7 +40,7 @@ type dashboardHistory struct {
 	native  map[string]*nativeTranscript
 }
 
-func (h *dashboardHistory) observe(r *dashboardHistoryRequest, sessionID string, messages []any) (int64, bool) {
+func (h *dashboardHistory) observe(r *dashboardHistoryRequest, sessionID string, messages []any, truncated bool) (int64, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	seen := h.native[r.key]
@@ -60,14 +61,18 @@ func (h *dashboardHistory) observe(r *dashboardHistoryRequest, sessionID string,
 		h.native[r.key] = seen
 	}
 	seen.used = time.Now()
-	oldest := seen.add(messages)
+	oldest, newest := seen.add(messages)
+	if !seen.observed || !truncated || (seen.newest >= 0 && oldest < seen.newest) {
+		seen.newest = max(seen.newest, newest)
+	}
+	seen.observed = true
 	if !r.first {
 		oldest = seen.oldest
 	}
 	return oldest, oldest != math.MaxInt64
 }
 
-func (n *nativeTranscript) add(messages []any) int64 {
+func (n *nativeTranscript) add(messages []any) (int64, int64) {
 	oldest, newest := int64(math.MaxInt64), int64(-1)
 	for _, raw := range messages {
 		msg, _ := raw.(map[string]any)
@@ -81,8 +86,7 @@ func (n *nativeTranscript) add(messages []any) int64 {
 		}
 	}
 	n.oldest = min(n.oldest, oldest)
-	n.newest = max(n.newest, newest)
-	return oldest
+	return oldest, newest
 }
 
 func (h *dashboardHistory) current(key, sessionID string) bool {
@@ -111,7 +115,8 @@ func (h *dashboardHistory) recordedTurns(key, sessionID string, recent []any, tr
 			return nil, false
 		}
 	}
-	seen.add(recent)
+	_, newest := seen.add(recent)
+	seen.newest = max(seen.newest, newest)
 	return maps.Clone(seen.turns), true
 }
 
@@ -236,8 +241,9 @@ func (h *dashboardHistory) attach(req *dashboardHistoryRequest, payload map[stri
 	if len(sessionID) > 1024 {
 		return
 	}
-	oldest, known := h.observe(req, sessionID, messages)
-	if payload["hasMore"] == true || payload["olderCursor"] != nil && payload["olderCursor"] != "" {
+	hasMore := payload["hasMore"] == true || payload["olderCursor"] != nil && payload["olderCursor"] != ""
+	oldest, known := h.observe(req, sessionID, messages, hasMore)
+	if hasMore {
 		return
 	}
 	if !known {
@@ -314,12 +320,15 @@ func (h *dashboardHistory) restore(ctx context.Context, b *HTTPBroker, s Session
 		payload["sessionId"] = r.sessionID
 	}
 	if payload["hasMore"] == true {
-		next := dashboardCursor{key: r.key, sessionID: r.sessionID, before: historyPosition{timestamp: scan.oldest + 1}}
+		next := dashboardCursor{key: r.key, sessionID: r.sessionID, before: r.before}
 		if from > 0 {
 			next.before = messages[from].position()
+		} else if len(scan.listed) > 0 {
+			next.before = historyPosition{timestamp: scan.oldest + 1}
 		}
 		next.anchor = scan.newerThan(next.before.timestamp)
 		next.unscannedFrom = scan.unscannedFrom
+		next.receiptAnchor = scan.receiptAnchor
 		next.receipts = scan.openReceipts(r, access.agentMMID, next.before.timestamp)
 		payload["olderCursor"] = h.remember(next)
 	}
