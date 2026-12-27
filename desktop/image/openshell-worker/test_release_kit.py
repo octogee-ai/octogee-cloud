@@ -8,10 +8,12 @@ import sys
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import release_kit as kit
+import stage_image
 
 
 class Release(unittest.TestCase):
@@ -105,6 +107,82 @@ class Release(unittest.TestCase):
         (other / "openshell-gateway").write_bytes(b"different runtime")
         seal(other)
         invoke(*verify, accept=False)
+
+    def test_staged_release_requires_both_reviews_and_exact_installed_outputs(self):
+        other, seal = self.package_pair()
+        recipe = self.base / "recipe"
+        shutil.copytree(kit.HERE, recipe)
+        self.enterContext(mock.patch.object(kit, "HERE", recipe))
+        # Use a synthetic launcher. The staged code must never be executed.
+        launcher = recipe / "worker.py"
+        launcher.write_bytes(b'raise RuntimeError()\nQUALIFIED_SHA256 = None\n')
+        candidate = kit.compare(self.out, other)
+        source, toolchain = "1" * 40, "2" * 64
+        signer = Ed25519PrivateKey.generate()
+        reviewer = signer.public_key().public_bytes_raw().hex()
+        signature = self.base / "approval.sig"
+        signature.write_bytes(signer.sign(kit.review_request(candidate, source, toolchain)))
+
+        root = self.base / "image"
+        units = root / stage_image.UNITS
+        install = root / stage_image.WORKER
+        wants = root / stage_image.WANTS
+        wants.mkdir(parents=True)
+        install.mkdir(parents=True)
+        for path in (root, *root.rglob("*")):
+            path.chmod(0o755)
+        for name in stage_image.MASKS:
+            (units / name).symlink_to("/dev/null")
+        (wants / "openshell-worker.service").symlink_to("../openshell-worker.service")
+        for folder, names in stage_image.FILES.items():
+            for name in names:
+                shutil.copyfile(recipe / name, root / folder / name)
+                (root / folder / name).chmod(0o644)
+        runtime = install / "runtime"
+        shutil.copytree(other, runtime)
+
+        def verify(pin):
+            return kit.verify_staged(root, pin, source, toolchain, reviewer, signature)
+
+        def final_digest():
+            return hashlib.sha256(kit.encode(kit.material(self.out))).hexdigest()
+
+        with self.assertRaises(ValueError):
+            verify(final_digest())
+        pinned = f'raise RuntimeError()\nQUALIFIED_SHA256 = "{candidate["entrySHA256"]}"\n'.encode()
+        deployed = install / "worker.py"
+        for path in (launcher, deployed):
+            path.write_bytes(pinned)
+        digest = final_digest()
+        verify(digest)
+        with self.assertRaises(ValueError):
+            verify("0" * 64)
+        # A second recipe change, even with a matching final digest, is
+        # outside the approval of the original candidate.
+        for path in (launcher, deployed):
+            path.write_bytes(pinned + b"# unrelated change\n")
+        with self.assertRaises(InvalidSignature):
+            verify(final_digest())
+        for path in (launcher, deployed):
+            path.write_bytes(pinned)
+        for path in (deployed, install / "rollback.py", units / "openshell-worker.service"):
+            before = path.read_bytes()
+            path.write_bytes(b"altered")
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                verify(digest)
+            path.write_bytes(before)
+        mask = units / "ssh.service"
+        mask.unlink()
+        mask.symlink_to("../elsewhere")
+        with self.assertRaises(ValueError):
+            verify(digest)
+        mask.unlink()
+        mask.symlink_to("/dev/null")
+        verify(digest)
+        (runtime / "openshell-gateway").write_bytes(b"other")
+        seal(runtime)
+        with self.assertRaises(ValueError):
+            verify(digest)
 
     def test_signature_replaced_by_symlink_at_open(self):
         other, _ = self.package_pair()

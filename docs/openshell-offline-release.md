@@ -38,6 +38,15 @@ sha256sum candidate-review.json
 
 On the December 26 candidate the request SHA-256 was `e5ab226ec3b3054f9a8d497691a9cf01dc5c8108e9c6357713b22723799a4ed7`. Compare the exact bytes, including the final newline. The independent reviewer must authenticate the source and toolchain, reproduce the package on a separately trusted host, compare the request and inspect the stage policy. If approving the proposed TEST workspace entry, the reviewer supplies a detached Ed25519 signature over the entire canonical request through the release process. Keep signing keys outside the workspace.
 
+The [reproduction workflow](../.github/workflows/openshell-package.yml) checks out that historical revision, runs two Linux amd64 builds with read-only inputs and networking disabled, exercises staging with simulated mounts, and compares the canonical request byte for byte. Its job summary records the input and result digests. This evidence cannot substitute for an independent signature or boot acceptance.
+
+To repeat the proof on a separate trusted Linux amd64 host, use a checkout containing the source commit. Install Docker, curl, Git, sha256sum and a Python 3.13 environment with pip and cryptography. Run unprivileged from the repository root. The first form downloads pinned inputs before assembly. The second requires the exact packaging image in the local Docker cache and a dedicated directory containing the locked wheels, gateway archive and protobuf files.
+
+```sh
+bash desktop/image/openshell-worker/reproduce.sh .
+bash desktop/image/openshell-worker/reproduce.sh . "$INPUTS"
+```
+
 Obtain the authorized reviewer's current 32-byte Ed25519 public key as 64 lowercase hex characters from a separate trusted channel. Never accept a key from the package, signature sender or build job. Supply the independently checked revision, packaging image digest and raw 64-byte signature file. The verifier rebuilds the signed statement from the local runtime and recipe without executing the runtime.
 
 ```sh
@@ -46,6 +55,25 @@ python3 -IB release_kit.py verify-review "$FIRST" "$SOURCE_REVISION" \
 ```
 
 Stop on any mismatch, revoked key, missing approval or ambiguous source. A matching signature only records review of this package. It cannot qualify a base image, modify the launcher or grant access. A separate reviewed change must pin the entry digest in `worker.py`. Regenerate and review the resulting changed manifest before staging. Never use a CI fixture digest as an approved release pin. Verify boot, recovery and withdrawal separately under the [worker image procedure](openshell-worker-image.md).
+
+## Verify the staged worker files after the pin review
+
+The signed request binds the original **unpinned** launcher. The post-review manifest changes when the launcher is pinned. Keep both records. The current request is unsigned and the current launcher will fail this check.
+
+1. After independent package approval, review a separate change replacing only the `QUALIFIED_SHA256 = None` line in `worker.py` with `QUALIFIED_SHA256 = "<approved entrySHA256>"`. Use the exact lowercase hex digest and double quotes. Require a new package review for any other recipe change.
+2. From the trusted pinned checkout use `compare` on two clean assemblies again. Have the reviewer authenticate the final manifest digest independently. Supply that digest as `PINNED_MANIFEST_SHA256`. Keep the original signed request's source revision, toolchain digest, trusted public key and detached signature for the command below.
+3. Follow the [worker staging procedure](openshell-worker-image.md#prepare-a-non-serving-image) from that pinned checkout. Install the reviewed runtime tree preserving file modes. Unmount, then mount the dedicated offline filesystem read-only at its root in a private mount namespace with no nested mounts or concurrent writers. Never use the mounted volume as the verifier checkout or source of trust.
+4. Run as root on the isolated Linux build host from the trusted pinned recipe directory.
+
+```sh
+python3 -IB release_kit.py verify-stage /mnt/worker-candidate \
+  "$PINNED_MANIFEST_SHA256" "$SOURCE_REVISION" "$PACKAGING_IMAGE_SHA256" \
+  "$TRUSTED_REVIEWER_KEY_HEX" "$SIGNATURE_FILE"
+```
+
+The check compares the staged runtime and pinned recipe with the independently supplied final digest. It reconstructs the original launcher by undoing only the entry pin in memory and verifies the independent signature on the resulting request. It also compares installed launcher, rollback module, units, service link and masks to the recipe. Nothing on the mounted volume is executed or updated. Quarantine any mismatch.
+
+This is a check of the staged worker files only. Independently authenticate the base image, inspect effective systemd policy including overrides, and verify Secure Boot, identity, network isolation, recovery and withdrawal before release. No image label, route, publication or activation is authorized by this command.
 
 ## Prepare one generation in isolation
 

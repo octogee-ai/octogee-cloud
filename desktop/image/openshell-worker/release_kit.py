@@ -26,6 +26,7 @@ if __name__ == "__main__":
 
 import package_runtime
 import runtime_entry
+import stage_image
 import worker
 
 
@@ -84,6 +85,10 @@ def review_request(manifest, revision, toolchain):
 
 
 def verify_review(runtime, revision, toolchain, reviewer, signature):
+    verify_signature(material(runtime), revision, toolchain, reviewer, signature)
+
+
+def verify_signature(manifest, revision, toolchain, reviewer, signature):
     # Trust comes only from the separately provisioned reviewer key.
     # Reconstruct the exact signed bytes instead of parsing a supplied claim.
     worker.require(re.fullmatch("[0-9a-f]{64}", reviewer))
@@ -96,7 +101,44 @@ def verify_review(runtime, revision, toolchain, reviewer, signature):
     finally:
         os.close(fd)
     worker.require(len(raw) == 64)
-    key.verify(raw, review_request(material(runtime), revision, toolchain))
+    key.verify(raw, review_request(manifest, revision, toolchain))
+
+
+def verify_staged(root, expected, revision, toolchain, reviewer, signature):
+    """Compare the offline worker files to the approved pinned recipe and original review."""
+    install = root / stage_image.WORKER
+    runtime = install / "runtime"
+    manifest = material(runtime)
+    worker.require(hashlib.sha256(encode(manifest)).hexdigest() == expected)
+
+    # The original signature covers the unpinned recipe. Reconstruct only
+    # that line, keeping every other byte of the final recipe in scope.
+    launcher = (HERE / "worker.py").read_bytes()
+    pin = f'\nQUALIFIED_SHA256 = "{manifest["entrySHA256"]}"\n'.encode()
+    worker.require(launcher.count(pin) == 1)
+    original = launcher.replace(pin, b"\nQUALIFIED_SHA256 = None\n")
+    recipe = manifest["recipe"] | {"worker.py": hashlib.sha256(original).hexdigest()}
+    verify_signature(manifest | {"recipe": recipe}, revision, toolchain, reviewer, signature)
+
+    # Never import modules or run binaries from the image. The caller
+    # requires a quiescent, read-only mount without nested mounts.
+    dirs = [root, root / "usr", root / "usr/lib", install, root / "etc",
+            root / "etc/systemd", root / stage_image.UNITS, root / stage_image.WANTS]
+    for path in dirs:
+        with stage_image.descriptor(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=None) as fd:
+            stage_image.require_worker_access(fd)
+    worker.require(set(os.listdir(install)) == {*stage_image.FILES[stage_image.WORKER], "runtime"})
+    for folder, names in stage_image.FILES.items():
+        for name in names:
+            path = root / folder / name
+            info = path.lstat()
+            worker.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o644)
+            with path.open("rb") as stream:
+                stage_image.require_worker_access(stream.fileno(), read=True)
+                worker.require(hashlib.file_digest(stream, "sha256").hexdigest() == manifest["recipe"][name])
+    for unit in stage_image.MASKS:
+        worker.require(os.readlink(root / stage_image.UNITS / unit) == "/dev/null")
+    worker.require(os.readlink(root / stage_image.WANTS / "openshell-worker.service") == "../openshell-worker.service")
 
 
 def validate_inputs(spec):
@@ -232,11 +274,14 @@ def private_opener(path, flags):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for op in ("compare", "verify", "request-review", "verify-review", "prepare", "check"):
+    for op in ("compare", "verify", "request-review", "verify-review", "verify-stage", "prepare", "check"):
         command = commands.add_parser(op)
         if op in ("compare", "request-review"):
             command.add_argument("first", type=Path)
             command.add_argument("second", type=Path)
+        elif op == "verify-stage":
+            command.add_argument("root", type=Path)
+            command.add_argument("manifest_sha256")
         elif op in ("verify", "verify-review"):
             command.add_argument("runtime", type=Path)
             if op == "verify":
@@ -246,10 +291,10 @@ def main():
             command.add_argument("directory", type=Path)
             if op == "check":
                 command.add_argument("admin_sha256")
-        if op in ("request-review", "verify-review"):
+        if op in ("request-review", "verify-review", "verify-stage"):
             command.add_argument("source_revision")
             command.add_argument("packaging_image_sha256")
-        if op == "verify-review":
+        if op in ("verify-review", "verify-stage"):
             command.add_argument("reviewer_public_key_hex")
             command.add_argument("signature", type=Path)
     args = parser.parse_args()
@@ -264,6 +309,15 @@ def main():
         verify_review(args.runtime.absolute(), args.source_revision, args.packaging_image_sha256,
                       args.reviewer_public_key_hex, args.signature)
         print("Reviewer signature matches this workspace entry candidate. Activation still requires a separate launcher pin.")
+        return
+    if args.command == "verify-stage":
+        worker.require(sys.platform == "linux" and os.getuid() == os.geteuid() == 0)
+        mount = stage_image.image_mount(args.root)
+        worker.require(os.statvfs(args.root).f_flag & os.ST_RDONLY)
+        verify_staged(args.root, args.manifest_sha256, args.source_revision, args.packaging_image_sha256,
+                      args.reviewer_public_key_hex, args.signature)
+        worker.require(stage_image.image_mount(args.root) == mount)
+        print("Worker files match the signed package and pinned manifest. Boot and host policy remain unverified.")
         return
     if args.command == "verify":
         verify_release(args.runtime.absolute(), args.manifest_sha256)
