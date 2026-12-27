@@ -60,7 +60,7 @@ var openRouterCatalogEntries = []ModelCatalogEntry{
 	{Provider: "openrouter", ID: "deepseek/deepseek-v4.1-flash-1017", ContextTokens: 1048576, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 393216, HasReasoning: true, Reasoning: true},
 	{Provider: "openrouter", ID: "deepseek/deepseek-v4.1-flash-1017:tee", ContextTokens: 1048576, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 943718, HasReasoning: true, Reasoning: true},
 	{Provider: "openrouter", ID: "deepseek/deepseek-v4.1-flash-1214", ContextTokens: 1048576, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 393216, HasReasoning: true, Reasoning: true},
-	{Provider: "openrouter", ID: "deepseek/deepseek-v4.1-flash-1214:tee", ContextTokens: 1048576, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 393216, HasReasoning: true, Reasoning: true},
+	{Provider: "openrouter", ID: "deepseek/deepseek-v4.1-flash-1214:tee", ContextTokens: 1048576, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 65536, HasReasoning: true, Reasoning: true},
 	{Provider: "openrouter", ID: "elorian/glimpse", ContextTokens: 262144, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 256000, HasReasoning: true, Reasoning: true},
 	{Provider: "openrouter", ID: "fireworks/ember-1", ContextTokens: 1048576, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 943718, HasReasoning: true, Reasoning: true},
 	{Provider: "openrouter", ID: "google/gemini-2.5-flash-lite", ContextTokens: 1048576, Input: []string{"text", "image"}, HasMaxOutputTokens: true, MaxOutputTokens: 65535, HasReasoning: true, Reasoning: true},
