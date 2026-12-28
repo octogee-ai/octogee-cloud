@@ -11,7 +11,6 @@
     "scripts/__tests__/ci-check-packages.spec.ts": 1,
     "scripts/__tests__/eks-install.spec.ts": 1,
     "tests/specs/entrypoint-gateway-token.spec.ts": 4,
-    "tests/specs/isolated-base-inputs.spec.ts": 1,
     "tests/specs/openclaw-template-default-model.spec.ts": 2
   }
 }

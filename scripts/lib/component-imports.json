@@ -9,7 +9,6 @@
     "gateway/apply-gateway-class-policy.mjs -> shared",
     "tests/specs/openclaw-user-template.spec.ts -> core",
     "tests/specs/openclaw-workshop-native.spec.ts -> core",
-    "tests/specs/stamp-claude-first-run.spec.ts -> gateway",
     "tests/test-setup/user-entitlements.ts -> shared"
   ]
 }
