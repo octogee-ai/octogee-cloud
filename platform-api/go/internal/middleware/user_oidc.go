@@ -516,10 +516,12 @@ type UserVerifierOptions struct {
 	Issuer   string
 	Audience string
 	JWKSURI  string
-	// Deprecated: unused; Mattermost PATs are no longer accepted for user authentication.
+	// ChatBaseURL is the chat host that vouches for a session or personal access
+	// token. It is consulted only when no OIDC issuer is configured.
 	ChatBaseURL       string
 	Store             *platformstate.Store
 	LookupUser        func(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
+	LookupChatUser    func(ctx context.Context, chatUserID string) (*platformstate.PlatformUserRecord, error)
 	HTTPClient        *http.Client
 	Clock             func() time.Time
 	RevocationChecker RevocationChecker
@@ -530,8 +532,10 @@ type UserVerifierOptions struct {
 
 type userVerifier struct {
 	issuer, audience, jwks string
+	chat                   string
 	db                     *platformstate.Store
 	lookupUser             func(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
+	lookupChatUser         func(ctx context.Context, chatUserID string) (*platformstate.PlatformUserRecord, error)
 	client                 *http.Client
 	now                    func() time.Time
 	mu                     sync.Mutex
@@ -721,28 +725,50 @@ func (v *userVerifier) verify(ctx context.Context, token string) (AuthUser, erro
 	if token == "" || len(token) > 32768 {
 		return AuthUser{}, errUserCredential
 	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 || v.jwks == "" {
-		return AuthUser{}, errUserCredential
-	}
-	user, err := v.verifyOIDC(ctx, parts)
-	if err != nil {
-		return AuthUser{}, err
-	}
+	var user AuthUser
 	var record *platformstate.PlatformUserRecord
+	var err error
 	switch {
-	case v.lookupUser != nil:
-		record, err = v.lookupUser(ctx, user.UID)
-	case v.db != nil:
-		record, err = v.db.Users.Get(ctx, user.UID)
+	case v.jwks != "":
+		parts := strings.Split(token, ".")
+		if len(parts) != 3 {
+			return AuthUser{}, errUserCredential
+		}
+		if user, err = v.verifyOIDC(ctx, parts); err != nil {
+			return AuthUser{}, err
+		}
+		switch {
+		case v.lookupUser != nil:
+			record, err = v.lookupUser(ctx, user.UID)
+		case v.db != nil:
+			record, err = v.db.Users.Get(ctx, user.UID)
+		default:
+			return AuthUser{}, ErrIdentityService
+		}
+	case v.chat != "":
+		var chatUserID string
+		if chatUserID, err = v.chatAccount(ctx, token); err != nil {
+			return AuthUser{}, err
+		}
+		switch {
+		case v.lookupChatUser != nil:
+			record, err = v.lookupChatUser(ctx, chatUserID)
+		case v.db != nil:
+			record, err = v.db.Users.FindByMattermostUserID(ctx, chatUserID)
+		default:
+			return AuthUser{}, ErrIdentityService
+		}
 	default:
-		return AuthUser{}, ErrIdentityService
+		return AuthUser{}, errUserCredential
 	}
 	if err != nil {
 		return AuthUser{}, ErrIdentityService
 	}
 	if record == nil || record.AccountLifecycle != nil && record.AccountLifecycle.Status != "" && record.AccountLifecycle.Status != "active" {
-		if v.onAccountRevoked != nil {
+		if record != nil {
+			user.UID = record.UID
+		}
+		if v.onAccountRevoked != nil && user.UID != "" {
 			v.onAccountRevoked(ctx, user.UID)
 		}
 		return AuthUser{}, errUserCredential
@@ -753,6 +779,27 @@ func (v *userVerifier) verify(ctx context.Context, token string) (AuthUser, erro
 	}
 	user.IsAdmin = record.Role != nil && *record.Role == "admin"
 	return user, nil
+}
+
+func (v *userVerifier) chatAccount(ctx context.Context, token string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.chat+"/api/v4/users/me", nil)
+	if err != nil {
+		return "", ErrIdentityService
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := v.client.Do(req)
+	if err != nil {
+		return "", ErrIdentityService
+	}
+	defer resp.Body.Close()
+	var me struct {
+		ID      string
+		Deleted int64 `json:"delete_at"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&me) != nil || me.ID == "" || me.Deleted != 0 {
+		return "", errUserCredential
+	}
+	return me.ID, nil
 }
 
 func newUserVerifier(opts UserVerifierOptions) (*userVerifier, error) {
@@ -766,6 +813,7 @@ func newUserVerifier(opts UserVerifierOptions) (*userVerifier, error) {
 		jwks:              strings.TrimSpace(opts.JWKSURI),
 		db:                opts.Store,
 		lookupUser:        opts.LookupUser,
+		lookupChatUser:    opts.LookupChatUser,
 		client:            client,
 		now:               opts.Clock,
 		revocationChecker: opts.RevocationChecker,
@@ -775,6 +823,8 @@ func newUserVerifier(opts UserVerifierOptions) (*userVerifier, error) {
 		if _, err := validateHTTPSURL(v.jwks, "USER_OIDC_JWKS_URI"); err != nil || v.issuer == "" || v.audience == "" {
 			return nil, errors.New("incomplete user OIDC configuration")
 		}
+	} else {
+		v.chat = strings.TrimRight(strings.TrimSpace(opts.ChatBaseURL), "/")
 	}
 	return v, nil
 }
@@ -893,6 +943,7 @@ func newUserVerifierFromEnv(db *platformstate.Store, opts ...UserVerifierOption)
 	verifierOpts.Issuer = issuer
 	verifierOpts.Audience = os.Getenv("USER_OIDC_AUDIENCE")
 	verifierOpts.JWKSURI = os.Getenv("USER_OIDC_JWKS_URI")
+	verifierOpts.ChatBaseURL = os.Getenv("MM_INTERNAL_URL")
 	verifierOpts.RevocationChecker = checker
 	return newUserVerifier(verifierOpts)
 }
