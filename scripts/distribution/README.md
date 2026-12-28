@@ -58,8 +58,7 @@ writes the legacy Helm values to stdout only after validating the selected relea
 ## Integration tests
 
 With the scripts workspace dependencies installed, Vitest consumers can
-import repository dependency checks from `testing/repository.ts` and fake
-secret provisioning fixtures from `testing/secrets.ts`. Use `testing/loopback.ts`
+import repository dependency checks from `testing/repository.ts`. Use `testing/loopback.ts`
 only as a test setup file. It binds wildcard test listeners to loopback.
 These helpers are source-only. They never belong in deployed services.
 
