@@ -264,3 +264,21 @@ func TestRemoveUnusedImagesExceptRemovesNothingWhenAWantedImageCannotBeInspected
 		}
 	}
 }
+
+func TestRemoveUnusedImagesExceptDoesNotFollowAMovedTag(t *testing.T) {
+	unused := "sha256:" + strings.Repeat("a", 64)
+	eng := &scriptedDocker{responses: []DockerResponse{
+		{Status: 200, Body: []map[string]any{{"Id": unused, "RepoTags": []string{"registry.example/image:latest"}}}},
+		{Status: 200, Body: []map[string]any{}},
+		{Status: 200, Body: []any{}},
+	}}
+	removed, err := RemoveUnusedImagesExcept(context.Background(), eng, nil)
+	if err != nil || removed != 1 {
+		t.Fatalf("removed=%d err=%v", removed, err)
+	}
+	for _, call := range eng.calls {
+		if call.method == http.MethodDelete && call.path != "/images/"+encodeURIComponent(unused) {
+			t.Fatalf("deleted %s, which may name another image by now", call.path)
+		}
+	}
+}

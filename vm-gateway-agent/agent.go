@@ -2394,10 +2394,9 @@ func makeBootDiskHeadroom(ctx context.Context, deps *VmAgentDeps, wanted []strin
 	if removeErr != nil {
 		deps.Log(fmt.Sprintf("[vm-agent] image reclaim before pulling failed: %s", removeErr.Error()))
 	}
-	if removed == 0 {
-		return 0, err
+	if removed > 0 {
+		deps.Log(fmt.Sprintf("[vm-agent] removed %d unused image(s) to make room before pulling", removed))
 	}
-	deps.Log(fmt.Sprintf("[vm-agent] removed %d unused image(s) to make room before pulling", removed))
 	return assertBootDiskHeadroom(deps)
 }
 

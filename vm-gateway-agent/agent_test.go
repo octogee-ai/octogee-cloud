@@ -6266,6 +6266,7 @@ type fakeImageDisk struct {
 	present   map[string]bool
 	pulls     map[string]int
 	initExit  int
+	loseReply bool
 }
 
 func fakeImageID(ref string) string { return ref[strings.IndexByte(ref, '@')+1:] }
@@ -6372,6 +6373,9 @@ func (d *fakeImageDisk) request(_ context.Context, method, reqPath string, _ any
 			image = refs[0]
 		}
 		delete(d.present, image)
+		if d.loseReply {
+			return nil, true, io.ErrUnexpectedEOF
+		}
 		return &DockerResponse{Status: 200, Body: []any{}}, true, nil
 	}
 	return nil, false, nil
@@ -6482,6 +6486,16 @@ func TestImagesOfFailedUpdatesDoNotBlockTheNextUpdate(t *testing.T) {
 		}
 		if disk.pulls[b.Init.Image] != 1 || disk.pulls[b.Containers[0].Image] != 1 || !slices.Contains(disk.images(), b.Init.Image) {
 			t.Fatalf("bundle images were not kept: %v", disk.images())
+		}
+	})
+
+	t.Run("a delete that freed the disk counts even when its reply is lost", func(t *testing.T) {
+		h, disk, served := newComputer(28)
+		*served = release(disk, "v1")
+		disk.present[disk.add("registry.example/leftover", 40)] = true
+		disk.loseReply = true
+		if err := converge(h); err != nil {
+			t.Fatal(err)
 		}
 	})
 

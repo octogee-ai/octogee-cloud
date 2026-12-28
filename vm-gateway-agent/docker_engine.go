@@ -584,12 +584,7 @@ func RemoveUnusedImagesExcept(ctx context.Context, engine DockerEngine, wanted [
 		if keep[image.ID] {
 			continue
 		}
-		// Without force, Docker refuses to delete an image by ID while several repositories name it.
-		refs := slices.Concat(image.RepoTags, image.RepoDigests)
-		if len(refs) == 0 {
-			refs = []string{image.ID}
-		}
-		if err := removeImageReferences(ctx, engine, refs); err != nil {
+		if err := removeImage(ctx, engine, image.ID, slices.Concat(image.RepoTags, image.RepoDigests)); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -598,17 +593,27 @@ func RemoveUnusedImagesExcept(ctx context.Context, engine DockerEngine, wanted [
 	return removed, errors.Join(errs...)
 }
 
-func removeImageReferences(ctx context.Context, engine DockerEngine, refs []string) error {
-	for _, ref := range refs {
-		resp, err := engine.Request(ctx, http.MethodDelete, "/images/"+encodeURIComponent(ref), nil, nil)
-		if err != nil {
-			return err
-		}
-		if err := assertDockerOK(resp, "remove image "+ref, http.StatusNotFound); err != nil {
+func removeImage(ctx context.Context, engine DockerEngine, id string, names []string) error {
+	err := deleteImage(ctx, engine, id)
+	var conflict *DockerEngineError
+	if !errors.As(err, &conflict) || conflict.Status != http.StatusConflict || len(names) < 2 {
+		return err
+	}
+	// Without force, Docker refuses to delete an image by ID while several repositories name it.
+	for _, name := range names {
+		if err := deleteImage(ctx, engine, name); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func deleteImage(ctx context.Context, engine DockerEngine, ref string) error {
+	resp, err := engine.Request(ctx, http.MethodDelete, "/images/"+encodeURIComponent(ref), nil, nil)
+	if err != nil {
+		return err
+	}
+	return assertDockerOK(resp, "remove image "+ref, http.StatusNotFound)
 }
 
 func localImageID(ctx context.Context, engine DockerEngine, imageRef string) (string, error) {
