@@ -105,6 +105,19 @@ func recoveryBlocked(r *platformstate.FleetRegistryRecord, heldAt int64) bool {
 		integer(r.VM, "startedAt") <= 0 || integer(r.VM, "startedAt") > heldAt || integer(sample, "retainedPoints") != 1
 }
 
+// StoppedBeforeService checks only the stopped guest's observations. The
+// retirement controller must independently verify custody and recovery.
+func StoppedBeforeService(r *platformstate.FleetRegistryRecord) bool {
+	if r == nil || r.VM["status"] != "TERMINATED" || r.VM["stopReason"] != "operator" ||
+		r.VMInstance["replicas"] == nil || integer(r.VMInstance, "replicas") != 0 ||
+		r.VMBootRecovery == nil || unavailableCandidateSampleBlocked(r) ||
+		integer(r.VMBootRecovery, "retainedPoints") != 1 {
+		return false
+	}
+	start, beat := integer(r.VM, "startedAt"), integer(r.Heartbeat, "lastHeartbeatAt")
+	return beat > 0 && beat < start && integer(r.VMBootRecovery, "observedAt") <= integer(r.VM, "updatedAt")
+}
+
 func unavailableCandidateSampleBlocked(r *platformstate.FleetRegistryRecord) bool {
 	if baseBootRecoveryBlocked(r) {
 		return true
