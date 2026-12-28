@@ -227,6 +227,7 @@ export const USER_CODE_DENIED_TOOLS = [
   "sessions_create",
   "sessions_search",
   "session_project",
+  "octogee_openshell_egress_request",
 ] as const;
 
 const SHARED_COACH_CORE_TOOLS = [
@@ -449,6 +450,7 @@ export const PROJECT_AGENT_DENIED_TOOLS = [
   "sessions_create",
   "sessions_search",
   "session_project",
+  "octogee_openshell_egress_request",
 ] as const;
 
 function userToolInvariants(): PlatformInvariant[] {
