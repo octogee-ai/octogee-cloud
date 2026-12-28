@@ -3,6 +3,7 @@ package charts
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -55,14 +56,27 @@ func TestGatewayPodPrivileges(t *testing.T) {
 	charttest.Equal(t, "runtime class turned off", charttest.At(charttest.PodSpec(deployment(t, gateway(set{"runtimeClassName": ""}), gatewayName)), "runtimeClassName"), "")
 }
 
-// The init container is the only root process: it hands the home over, then drops root before it copies anything.
-func TestGatewayHomeSetupDropsRootBeforeCopying(t *testing.T) {
+func TestGatewayHomeSetupUsesRuntimeOwner(t *testing.T) {
 	t.Parallel()
 	for _, variant := range gatewayVariants {
 		init := charttest.Container(t, deployment(t, gateway(variant.values), gatewayName), "fix-perms")
 		script := charttest.Text(init, "command.2")
+		if output, err := exec.CommandContext(t.Context(), "sh", "-n", "-c", script).CombinedOutput(); err != nil {
+			t.Errorf("%s: invalid setup script: %v %s", variant.name, err, output)
+		}
+		steps := []string{"set -eu"}
+		if variant.values["runtimeKind"] == "gce-vm" {
+			// The VM agent prepares the mounts and runs init as the gateway user.
+			for _, privileged := range []string{"chown ", "chmod ", "setpriv "} {
+				if strings.Contains(script, privileged) {
+					t.Errorf("%s: unprivileged VM init runs %q", variant.name, privileged)
+				}
+			}
+		} else {
+			steps = append(steps, "chown 1000:1000 /home/node\n", "chmod 0755 /home/node\n", "exec setpriv --reuid=1000 --regid=1000")
+		}
 		last := -1
-		for _, step := range []string{"set -eu", "chown 1000:1000 /home/node\n", "chmod 0755 /home/node\n", "exec setpriv --reuid=1000 --regid=1000", "cp -rn /etc/skel/. /home/node/", "install -m 0500"} {
+		for _, step := range append(steps, "cp -rn /etc/skel/. /home/node/", "mkdir -p /home/node/.npm-cache", "install -m 0500") {
 			at := strings.Index(script, step)
 			if at <= last {
 				t.Errorf("%s: %q is missing or out of order in:\n%s", variant.name, step, script)
