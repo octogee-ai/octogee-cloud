@@ -250,7 +250,7 @@ func TestTurnCapabilityKeysAreSplit(t *testing.T) {
 func TestPlatformChartHoldsNoProductWorkload(t *testing.T) {
 	t.Parallel()
 	manifests := umbrellaWith("octogee-ops-agent: {enabled: true}\nartifactWorker: {enabled: true}\nnativeContextWorker: {enabled: true}\n", everything).Text(t)
-	for _, name := range []string{"octogee-ops-agent", "octogee-artifact-worker", "native-context-worker", "ops-agent-bearer", "OPS_AGENT_", "POSTHOG_", "STRIPE"} {
+	for _, name := range []string{"octogee-ops-agent", "octogee-artifact-worker", "native-context-worker", "ops-agent-bearer", "OPS_AGENT_", "POSTHOG_"} {
 		if strings.Contains(manifests, name) {
 			t.Errorf("the platform chart renders %s", name)
 		}

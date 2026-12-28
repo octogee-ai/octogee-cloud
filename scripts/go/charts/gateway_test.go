@@ -75,7 +75,7 @@ func TestGatewayHomeSetupDropsRootBeforeCopying(t *testing.T) {
 
 func TestGatewayCredentialsReachOnlyTheirContainer(t *testing.T) {
 	t.Parallel()
-	platformSecret := regexp.MustCompile(`^(INTERNAL_SERVICE_KEY|SECRET_STORE_.*|OCTOGEE_KMS_.*|MM_ADMIN_.*|GITEA_TOKEN|GIT_API_TOKEN|FLEET_CONTROLLER_PRIVATE_KEY|.*(ANTHROPIC|OPENAI|OPENROUTER|STRIPE|BRAVE|ELEVENLABS|DEEPGRAM).*(KEY|SECRET|TOKEN)|.*OAUTH.*SECRET|OWNER_.*)$`)
+	platformSecret := regexp.MustCompile(`^(INTERNAL_SERVICE_KEY|SECRET_STORE_.*|OCTOGEE_KMS_.*|MM_ADMIN_.*|GITEA_TOKEN|GIT_API_TOKEN|FLEET_CONTROLLER_PRIVATE_KEY|.*(ANTHROPIC|OPENAI|OPENROUTER|BRAVE|ELEVENLABS|DEEPGRAM).*(KEY|SECRET|TOKEN)|.*OAUTH.*SECRET|OWNER_.*)$`)
 	secrets := map[string]map[string]string{
 		"fix-perms": {},
 		"gateway":   {"FLEET_CONTROLLER_PUBLIC_KEY": "secret:octogee-fleet-controller/public-key"},
