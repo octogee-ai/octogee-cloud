@@ -121,7 +121,7 @@
     },
     {
       "name": "release-artifacts",
-      "installs": "shared core core-testing scripts",
+      "installs": "shared scripts",
       "helm": true,
       "run": "node scripts/ci/release-packages.mjs pack --tag=v0.0.0 --out=\"$RUNNER_TEMP/packages\"\nnode scripts/ci/release-packages.mjs verify --out=\"$RUNNER_TEMP/packages\"\nnode scripts/ci/release-packages.mjs publish --dry-run --out=\"$RUNNER_TEMP/packages\"\nnode scripts/ci/release-charts.mjs placeholder-manifest > \"$RUNNER_TEMP/image-manifest.json\"\nnode scripts/ci/release-charts.mjs package --tag=v0.0.0 --manifest=\"$RUNNER_TEMP/image-manifest.json\" --out=\"$RUNNER_TEMP/charts\"\nnode scripts/ci/release-charts.mjs verify --tag=v0.0.0 --manifest=\"$RUNNER_TEMP/image-manifest.json\" --out=\"$RUNNER_TEMP/charts\"\n"
     },

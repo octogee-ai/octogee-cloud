@@ -1,9 +1,9 @@
 # @octogee/core-testing
 
 Test [Octogee Cloud](https://github.com/octogee-ai/octogee-cloud) integrations
-with an in-memory platform state store. Install this package as a development dependency. Use matching versions of
-[`@octogee/core`](https://www.npmjs.com/package/@octogee/core) and
-[`@octogee/shared`](https://www.npmjs.com/package/@octogee/shared).
+with an in-memory platform state store. The npm package ends at version 0.6.2.
+Inside this checkout it uses the workspace copies of `@octogee/core` and
+`@octogee/shared`.
 
 ## Choose a fixture
 

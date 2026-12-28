@@ -13,7 +13,7 @@ platform API and the fleet controller.
 | Change a chat connector or the GitHub review flow | [Developer guide](development.md#follow-an-edit-from-chat-to-github) | Checkout, Node.js 24 and Git for the local tests |
 | Build a project page that lists a teammate’s chat and Git links | [Project home API](team-project.md#use-the-same-api-from-your-own-client) | Full Enterprise installation and a user bearer token |
 | Validate names, read shared types or compute channel IDs | [`@octogee/shared`](../shared/README.md) | npm package |
-| Use server-side adapters or test helpers | [`@octogee/core`](../core/README.md) and [`@octogee/core-testing`](../core-testing/README.md) | Matching npm versions and each adapter's dependencies |
+| Use server-side adapters | [`core/`](../core/README.md) | Custom build from a pinned checkout |
 | Automate gateway placement from another process | [Admin API](admin-api-automation.md) | A running controller and operator identity |
 | Configure sign-in or storage | [Helm values](requirements.md#plug-in-points) | Release chart and images |
 | Implement a Git or chat host or add service routes | [Service entry points](architecture.md#how-a-product-builds-on-top) | Custom build from a pinned checkout |
@@ -64,7 +64,7 @@ JS
 
 The channel name is `lin-proj-garden-general`. The parsed object identifies
 a project channel belonging to `lin`. The service still checks membership.
-For the same project, [derive the Git repository path](../core/README.md).
+Read the repository link of the same project from the [Project home API](team-project.md#use-the-same-api-from-your-own-client).
 
 ## Render a sign-in configuration
 
