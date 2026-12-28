@@ -784,14 +784,6 @@ func (r *GatewaysRepo) ListAssignmentsForUID(ctx context.Context, uid string) ([
 	return decodeAssignmentRows(rows), nil
 }
 
-func (r *GatewaysRepo) ListAssignmentsForSlug(ctx context.Context, slug string) ([]GatewayAssignment, error) {
-	rows, err := SelectRecords(ctx, r.session, "gateways.assignments.listForSlug", "SELECT * FROM $schema.gateway_assignments WHERE slug = $1::text ORDER BY gateway_id, uid", slug)
-	if err != nil {
-		return nil, err
-	}
-	return decodeAssignmentRows(rows), nil
-}
-
 func (r *GatewaysRepo) ListAllAssignments(ctx context.Context) ([]GatewayAssignment, error) {
 	rows, err := SelectRecords(ctx, r.session, "gateways.assignments.listAll", "SELECT * FROM $schema.gateway_assignments ORDER BY gateway_id, uid")
 	if err != nil {

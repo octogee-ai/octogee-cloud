@@ -226,18 +226,6 @@ func (r *JobsRepo) GetDeletion(ctx context.Context, deletionID string) (*UserDel
 	return &j, nil
 }
 
-func (r *JobsRepo) ListDeletionsForUID(ctx context.Context, uid string) ([]UserDeletionJob, error) {
-	rows, err := SelectRecords(ctx, r.session, "jobs.deletions.listForUid", "SELECT * FROM $schema.user_deletion_jobs WHERE uid = $1::text ORDER BY deletion_id", uid)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]UserDeletionJob, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, decodeDeletionJobRow(row))
-	}
-	return out, nil
-}
-
 func (r *JobsRepo) CreateDeletion(ctx context.Context, job map[string]any) error {
 	return InsertRecord(ctx, r.session, "jobs.deletions.create", deletionJobsTable, job, false)
 }

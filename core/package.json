@@ -13,10 +13,6 @@
       "types": "./dist/platform-state/index.d.ts",
       "default": "./dist/platform-state/index.js"
     },
-    "./platform-state/activity-write-receipts": {
-      "types": "./dist/platform-state/activity-write-receipts.d.ts",
-      "default": "./dist/platform-state/activity-write-receipts.js"
-    },
     "./platform-state/documents/config": {
       "types": "./dist/platform-state/documents/config.d.ts",
       "default": "./dist/platform-state/documents/config.js"
@@ -550,10 +546,6 @@
       "types": "./dist/http/logging.d.ts",
       "default": "./dist/http/logging.js"
     },
-    "./identity/platform-state-store": {
-      "types": "./dist/identity/platform-state-store.d.ts",
-      "default": "./dist/identity/platform-state-store.js"
-    },
     "./connectors/kms": {
       "types": "./dist/connectors/kms.d.ts",
       "default": "./dist/connectors/kms.js"
@@ -915,9 +907,6 @@
       "http/logging": [
         "dist/http/logging.d.ts"
       ],
-      "identity/platform-state-store": [
-        "dist/identity/platform-state-store.d.ts"
-      ],
       "connectors/kms": [
         "dist/connectors/kms.d.ts"
       ],
@@ -926,9 +915,6 @@
       ],
       "workspace/workspace-manifest-conflict": [
         "dist/workspace/workspace-manifest-conflict.d.ts"
-      ],
-      "platform-state/activity-write-receipts": [
-        "dist/platform-state/activity-write-receipts.d.ts"
       ],
       "http-candidates/chat-proxy/openclaw/device-identity": [
         "dist/http-candidates/chat-proxy/openclaw/device-identity.d.ts"
