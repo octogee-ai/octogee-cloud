@@ -2006,21 +2006,20 @@ func removeSubscriptionProfiles(ctx context.Context, storeReader byosubsyncback.
 }
 
 // A stored Claude profile is the only proof that this gateway wrote the native login.
-// Remove the login first, so that a retry still has that proof.
+// Callers keep those profiles while this fails, so that a retry still has that proof.
 func removeOwnedClaudeLogin(ctx context.Context, storeReader byosubsyncback.NodeStoreReader, login string, agentDirs []string) error {
 	if _, err := os.Lstat(login); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
+	var unreadable []error
 	for _, dir := range agentDirs {
 		_, profiles, err := readSubscriptionProfiles(ctx, storeReader, dir)
-		if err != nil {
-			return err
-		}
 		if _, owned := profiles[byosubsyncback.ClaudeCLIDefaultProfileID]; owned {
 			return removeIfPresent(login)
 		}
+		unreadable = append(unreadable, err)
 	}
-	return nil
+	return errors.Join(unreadable...)
 }
 
 func removeStaleCodexAuthJSON(openclawDir, agentID string) error {
@@ -2074,6 +2073,7 @@ func reconcileOpenClawProfiles(
 	}
 	sort.Strings(disconnected)
 
+	var failures []error
 	targetAgentID := in.AgentID
 	if shared {
 		targetAgentID = "main"
@@ -2118,7 +2118,9 @@ func reconcileOpenClawProfiles(
 		case "openai", "google":
 			if item.Provider == "openai" {
 				if err := removeStaleCodexAuthJSON(openclawDir, targetAgentID); err != nil {
-					return nil, err
+					failures = append(failures, err)
+					delete(activeSet, item.Provider)
+					continue
 				}
 			}
 			existingRaw, err := storeReader.ReadAuthProfileStore(ctx, agentDir)
@@ -2171,7 +2173,6 @@ func reconcileOpenClawProfiles(
 	}
 
 	// Finish every removal before reporting a failure, so that a retry has less left to remove.
-	var failures []error
 	agentDir := func(agentID string) string { return filepath.Join(openclawDir, "agents", agentID, "agent") }
 	var agentDirs []string
 	if shared {

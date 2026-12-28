@@ -426,6 +426,11 @@ func TestDisconnectedSubscriptionLeavesEveryStore(t *testing.T) {
 			disconnected: []string{"anthropic"}, want: map[string][]string{"main": {claude}}, wantErr: true},
 		{name: "agent keeps its own copy of a shared login", agents: []string{"main", coach}, saved: map[string]obj{"main": {}, coach: {openai: login}}, setup: refuse(coach),
 			credentials: connected, disconnected: []string{"anthropic"}, want: map[string][]string{"main": {openai}, coach: {openai}}, nativeStays: true, wantErr: true},
+		{name: "stuck Codex file blocks only the Codex login", agents: []string{"main", coach}, saved: map[string]obj{"main": {claude: login}, coach: {openai: login, claude: login}}, setup: func(s subscriptionStores) {
+			if err := os.MkdirAll(filepath.Join(s.dir("main"), "codex-home", "auth.json", "held"), 0o700); err != nil {
+				s.t.Fatal(err)
+			}
+		}, credentials: connected, disconnected: []string{"anthropic"}, want: map[string][]string{coach: {openai}}, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -495,5 +500,37 @@ func TestDisconnectRetriesUntilTheNativeClaudeLoginIsGone(t *testing.T) {
 	}
 	if _, err := os.Stat(native); err != nil {
 		t.Fatalf("removed a login this gateway did not write: %v", err)
+	}
+}
+
+func TestDisconnectSurvivesAnUnreadableStore(t *testing.T) {
+	const broken, healthy = "octogee-alice-coach", "octogee-alice-proj-web-coach"
+	const claude, google = byosubsyncback.ClaudeCLIDefaultProfileID, byosubsyncback.GooglePlanDefaultProfileID
+	login := map[string]any{"type": "oauth", "access": "live", "refresh": "live"}
+	for name, tc := range map[string]struct {
+		saved       map[string]any
+		nativeStays bool
+	}{
+		"another store proves the login is ours": {saved: map[string]any{claude: login, google: login}},
+		"nobody knows whose login it is":         {saved: map[string]any{google: login}, nativeStays: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			stores := newSubscriptionStores(t, broken, healthy)
+			stores.save(healthy, tc.saved)
+			native := stores.nativeLogin()
+			if err := os.WriteFile(filepath.Join(stores.dir(broken), "openclaw-agent.sqlite"), []byte(strings.Repeat("not a database ", 64)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := stores.reconcile(subscriptionInput{AgentID: broken, AgentIDs: []string{broken, healthy}, Disconnected: []string{"anthropic", "google"}}); err == nil {
+				t.Fatalf("reported %v with an unreadable store", out)
+			}
+			if left := stores.profiles(healthy); len(left) != 0 {
+				t.Errorf("the healthy store still holds %v", slices.Sorted(maps.Keys(left)))
+			}
+			if _, err := os.Stat(native); (err == nil) != tc.nativeStays {
+				t.Errorf("native Claude login: %v", err)
+			}
+		})
 	}
 }
