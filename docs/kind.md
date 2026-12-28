@@ -237,7 +237,8 @@ generated. The fleet controller trusts the matching public key
 that lasts ten minutes. The script writes a configuration for the command line
 to `$STATE/fleet-config.json`. It runs `core/go/cmd/operator-token` with Go from
 this checkout by its full path, so keep the checkout where it is while you use
-the cluster.
+the cluster. If an older install still names `operator-token.mjs`, run
+`scripts/ops/kind-install.sh status` to update the file.
 
 A new terminal has neither `STATE` nor `OCTOGEE_FLEET_CONFIG`, so set both in
 every terminal you open for the cluster. `status` prints both lines with your

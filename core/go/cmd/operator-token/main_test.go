@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
@@ -15,7 +17,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
 )
 
-func TestPrintsATokenTheAdminAPIAccepts(t *testing.T) {
+func operatorKey(t *testing.T, path string) ed25519.PublicKey {
+	t.Helper()
 	public, private, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -24,10 +27,18 @@ func TestPrintsATokenTheAdminAPIAccepts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := filepath.Join(t.TempDir(), "operator.pem")
-	if err := os.WriteFile(key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return public
+}
+
+func TestPrintsATokenTheAdminAPIAccepts(t *testing.T) {
+	key := filepath.Join(t.TempDir(), "operator.pem")
+	public := operatorKey(t, key)
 	current, err := user.Current()
 	if err != nil {
 		t.Fatal(err)
@@ -60,6 +71,62 @@ func TestPrintsATokenTheAdminAPIAccepts(t *testing.T) {
 			}
 			if _, err := verify(test.audience, time.Now().Add(12*time.Minute)); err == nil {
 				t.Error("the token outlives ten minutes")
+			}
+		})
+	}
+}
+
+func TestInstallerStatusMovesAnOldInstallToThisCommand(t *testing.T) {
+	bin := t.TempDir()
+	for tool, script := range map[string]string{"kubectl": "#!/bin/sh\n", "aws": "#!/bin/sh\necho 123456789012\n"} {
+		if err := os.WriteFile(filepath.Join(bin, tool), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("GCP_PROJECT", "example-project")
+	t.Setenv("AWS_REGION", "east")
+	for platform, name := range map[string]string{"kind": "octogee", "gke": "example-project", "eks": "123456789012-east"} {
+		t.Run(platform, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("OCTOGEE_"+strings.ToUpper(platform)+"_STATE", root)
+			state := filepath.Join(root, name)
+			public := operatorKey(t, filepath.Join(state, "secrets/operator.pem"))
+			config := filepath.Join(state, "fleet-config.json")
+			status := func(before string) []byte {
+				if err := os.WriteFile(config, []byte(before), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := exec.Command("../../../../scripts/ops/"+platform+"-install.sh", "status").CombinedOutput(); err != nil {
+					t.Fatalf("%v\n%s", err, out)
+				}
+				after, err := os.ReadFile(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return after
+			}
+			var fleet struct {
+				Environments map[string]struct{ TokenCommand []string }
+			}
+			if err := json.Unmarshal(status(`{"environments":{"x":{"tokenCommand":["node","/old/scripts/ops/operator-token.mjs"]}}}`), &fleet); err != nil {
+				t.Fatal(err)
+			}
+			command := fleet.Environments[platform].TokenCommand
+			if len(command) == 0 {
+				t.Fatal("no token command")
+			}
+			token, err := exec.Command(command[0], command[1:]...).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			options := k8sauth.VerifyOperatorTokenOptions{Audience: platform, HasAudience: true}
+			if _, err := k8sauth.VerifyOperatorToken(strings.TrimSpace(string(token)), public, time.Now(), options); err != nil {
+				t.Error(err)
+			}
+			custom := `{"environments":{"mine":{}}}`
+			if after := status(custom); string(after) != custom {
+				t.Errorf("status rewrote a configuration it did not need to: %s", after)
 			}
 		})
 	}

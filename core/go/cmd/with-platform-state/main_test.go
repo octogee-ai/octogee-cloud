@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -24,7 +26,7 @@ case "$1 $2" in
   "run "*) for arg; do case "$arg" in --overrides=*) printf '%s' "${arg#--overrides=}" > "$CLUSTER/pod" ;; esac; done ;;
   "wait --for=create") touch "$CLUSTER/created" ;;
   "wait --for=condition=Ready") [ -f "$CLUSTER/created" ] && [ ! -f "$CLUSTER/unready" ] ;;
-  "port-forward "*) [ ! -f "$CLUSTER/unreachable" ] || exit 1; echo "Forwarding from 127.0.0.1:43210 -> 15432"; exec sleep 60 ;;
+  "port-forward "*) [ ! -f "$CLUSTER/unreachable" ] || exit 1; echo $$ > "$CLUSTER/forward"; echo "Forwarding from 127.0.0.1:43210 -> 15432"; exec sleep 60 ;;
   "delete pod") [ ! -f "$CLUSTER/undeletable" ] ;;
   *) exit 9 ;;
 esac
@@ -161,6 +163,105 @@ func TestRemovesTheRelayWhenInterrupted(t *testing.T) {
 	}
 }
 
+func (c cluster) await(name string) {
+	c.t.Helper()
+	for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(c.dir, name)); err == nil {
+			return
+		}
+	}
+	c.t.Fatalf("no %s", name)
+}
+
+func TestAnInterruptedCommandCanStillReachTheDatabase(t *testing.T) {
+	c := deployed(t, "go", credentials())
+	ctx, interrupt := context.WithCancel(t.Context())
+	go func() {
+		defer interrupt()
+		c.await("started")
+	}()
+	command := `trap 'sleep 0.3; kill -0 "$(cat "$CLUSTER/forward")" && touch "$CLUSTER/finished"; exit 4' INT
+touch "$CLUSTER/started"; while :; do sleep 0.05; done`
+	if code, err := run(ctx, []string{"--env=test", "--", "sh", "-c", command}); err != nil || code != 4 {
+		t.Fatalf("exit %d, error %v", code, err)
+	}
+	if _, err := os.Stat(filepath.Join(c.dir, "finished")); err != nil {
+		t.Error("the tunnel closed before the command finished")
+	}
+	if !c.closed() {
+		t.Error("the relay pod was left behind")
+	}
+}
+
+func TestTheLauncherPassesOnATerminationSignal(t *testing.T) {
+	c := deployed(t, "go", credentials())
+	t.Setenv("TMPDIR", t.TempDir())
+	launcher := exec.Command("../../../../scripts/ops/with-platform-state.sh", "--env=test", "--", "sh", "-c",
+		`trap 'exit 5' INT; touch "$CLUSTER/started"; while :; do sleep 0.05; done`)
+	if err := launcher.Start(); err != nil {
+		t.Fatal(err)
+	}
+	c.await("started")
+	if err := launcher.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	_ = launcher.Wait()
+	if code := launcher.ProcessState.ExitCode(); code != 5 {
+		t.Errorf("exit %d, want the command's own status", code)
+	}
+	if !c.closed() {
+		t.Error("the relay pod outlived the launcher")
+	}
+	if left, _ := filepath.Glob(filepath.Join(os.Getenv("TMPDIR"), "*", "with-platform-state")); len(left) > 0 {
+		t.Errorf("the launcher left %q", left)
+	}
+}
+
+func TestTheLauncherSettlesTheRegistryPath(t *testing.T) {
+	source, err := os.ReadFile("../../../../scripts/ops/with-platform-state.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkout, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops, bin := filepath.Join(checkout, "cloud/scripts/ops"), filepath.Join(checkout, "bin")
+	for path, content := range map[string]string{
+		filepath.Join(ops, "with-platform-state.sh"): string(source),
+		filepath.Join(bin, "go"):                     "#!/bin/sh\nprintf '#!/bin/sh\\necho \"$OCTOGEE_DEPLOYMENT_TARGETS\"\\n' > \"$5\" && chmod 700 \"$5\"\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	for given, want := range map[string]string{
+		"":                      filepath.Join(checkout, "product/shared/deployment-targets.json"),
+		"targets.json":          filepath.Join(checkout, "cloud/scripts/targets.json"),
+		"/registry/active.json": "/registry/active.json",
+	} {
+		t.Setenv("OCTOGEE_DEPLOYMENT_TARGETS", given)
+		launcher := exec.Command("ops/with-platform-state.sh", "--env=test")
+		launcher.Dir = filepath.Join(checkout, "cloud/scripts")
+		if out, err := launcher.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != want {
+			t.Errorf("OCTOGEE_DEPLOYMENT_TARGETS=%q resolved to %q (%v), want %q", given, out, err, want)
+		}
+	}
+}
+
+func TestRefusesATargetWithNoCluster(t *testing.T) {
+	c := deployed(t, "go", credentials())
+	c.write("targets", strings.Replace(registry, `"clusterName":"gateways",`, "", 1))
+	code, err := run(t.Context(), []string{"--env=test", "--", "true"})
+	if err == nil || code != 1 || !strings.Contains(err.Error(), "no Kubernetes cluster") || c.read("calls") != "" {
+		t.Errorf("exit %d, error %v, calls:\n%s", code, err, c.read("calls"))
+	}
+}
+
 func TestRefusesBeforeStartingARelay(t *testing.T) {
 	for name, test := range map[string]struct {
 		runtime string
@@ -175,6 +276,7 @@ func TestRefusesBeforeStartingARelay(t *testing.T) {
 		"controller with no relay": {"legacy", credentials(), nil, 1, "no database relay"},
 		"unknown environment":      {"go", credentials(), []string{"--env=staging", "--", "true"}, 2, "--env must be test or prod"},
 		"no environment":           {"go", credentials(), []string{"--", "true"}, 2, "--env must be test or prod"},
+		"two environments":         {"go", credentials(), []string{"--env=test", "--env=prod", "--", "true"}, 2, "only once"},
 		"no command":               {"go", credentials(), []string{"--env=test", "--"}, 2, "a command to run is required"},
 		"unknown option":           {"go", credentials(), []string{"--env=test", "--force", "--", "true"}, 2, "Unknown arg: --force"},
 	} {

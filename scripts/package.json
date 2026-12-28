@@ -6,7 +6,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "with-platform-state": "ops/with-platform-state.sh",
+    "with-platform-state": "sh ops/with-platform-state.sh",
     "rotate-secret-store-key": "go -C ../core/go run ./cmd/rotate-secret-store-key",
     "test": "go -C go test -race ./... && npx vitest run __tests__",
     "retire-legacy-alertmanager": "go -C ../core/go run ./cmd/retire-legacy-alertmanager",

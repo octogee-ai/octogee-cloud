@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -29,6 +30,9 @@ func parse(args []string) (environment string, command []string, err error) {
 		value, found := strings.CutPrefix(option, "--env=")
 		if !found {
 			return "", nil, fmt.Errorf("Unknown arg: %s\n%s", option, usage)
+		}
+		if environment != "" {
+			return "", nil, fmt.Errorf("--env can be given only once\n%s", usage)
 		}
 		environment = value
 	}
@@ -72,7 +76,17 @@ func run(ctx context.Context, args []string) (int, error) {
 	return code, nil
 }
 
+// The shell launcher hands over a temporary build, which a running process can already unlink.
+func removeTemporaryBuild() {
+	if build := os.Getenv("WITH_PLATFORM_STATE_BUILD"); build != "" {
+		_ = os.Remove(build)
+		_ = os.Remove(filepath.Dir(build))
+		_ = os.Unsetenv("WITH_PLATFORM_STATE_BUILD")
+	}
+}
+
 func main() {
+	removeTemporaryBuild()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code, err := run(ctx, os.Args[1:])
 	stop()

@@ -577,6 +577,7 @@ fleet_config() {
 }
 
 status() {
+  ! grep -qsF operator-token.mjs "$STATE/fleet-config.json" || fleet_config
   k get pods
   cat <<EOF
 

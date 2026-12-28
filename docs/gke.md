@@ -173,7 +173,9 @@ export OCTOGEE_FLEET_CONFIG="$STATE/fleet-config.json"
 ```
 
 The command line signs in with the operator key the script generated. It runs
-`core/go/cmd/operator-token` from this checkout with Go. Keep the Admin API forwarded
+`core/go/cmd/operator-token` from this checkout with Go. If an older install still
+names `operator-token.mjs`, run `scripts/ops/gke-install.sh status` to update its
+configuration. Keep the Admin API forwarded
 in a second terminal. The fleet controller serves it, and its Service is named
 `glm-controller`, a [name from before the rename](legacy-names.md#storage-and-images):
 

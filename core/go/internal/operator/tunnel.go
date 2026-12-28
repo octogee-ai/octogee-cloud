@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -134,6 +135,9 @@ func relayPod(image string) ([]byte, error) {
 
 // WithDatabase runs work with settings that reach the deployed database through a relay pod, and removes the pod afterwards.
 func (target Deployment) WithDatabase(ctx context.Context, work func(context.Context, []string) error) (err error) {
+	if target.KubeContext == "" || target.Namespace == "" {
+		return errors.New("the deployment target names no Kubernetes cluster and namespace")
+	}
 	settings, err := target.inspect(ctx)
 	if err != nil {
 		return err
@@ -186,10 +190,12 @@ func (target Deployment) WithDatabase(ctx context.Context, work func(context.Con
 	})
 }
 
+// The forward runs until stop, so interrupted work can still finish with the database.
 func (target Deployment) forward(ctx context.Context, pod string) (stop func(), port string, err error) {
-	ctx, cancel := context.WithCancel(ctx)
-	command := exec.CommandContext(ctx, "kubectl", "--context", target.KubeContext, "--namespace", target.Namespace,
+	running, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	command := exec.CommandContext(running, "kubectl", "--context", target.KubeContext, "--namespace", target.Namespace,
 		"port-forward", "--address="+net.IPv4(127, 0, 0, 1).String(), "pod/"+pod, fmt.Sprintf(":%d", relayPort))
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	out, err := command.StdoutPipe()
 	if err != nil {
 		cancel()
@@ -225,6 +231,8 @@ func (target Deployment) forward(ctx context.Context, pod string) (stop func(), 
 		return stop, port, nil
 	case <-ended:
 		err = errors.New("the platform database port-forward exited")
+	case <-ctx.Done():
+		err = ctx.Err()
 	case <-timer.C:
 		err = errors.New("the platform database port-forward did not start")
 	}
