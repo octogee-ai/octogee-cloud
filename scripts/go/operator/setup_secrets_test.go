@@ -69,7 +69,7 @@ func newInstallation(t *testing.T, targetID, namespace string, env map[string]st
 	})
 	return &installation{
 		root: checkout(t, map[string]string{file: envFile(env), "deployment-targets.json": string(targets)}), envFile: file, target: selected, manager: manager, openAI: "200",
-		cluster: &cluster{context: selected.context(), selected: "another-cluster", namespace: namespace, secrets: map[string]map[string]string{}},
+		cluster: &cluster{context: selected.context(), selected: "another-cluster", namespace: namespace, secrets: map[string]map[string]string{}, drifts: true},
 	}
 }
 

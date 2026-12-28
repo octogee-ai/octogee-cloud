@@ -275,7 +275,7 @@ func TestMonitoringSetup(t *testing.T) {
 		m.manager.secrets[m.secret("GRAFANA_IAP_CLIENT_ID")] = []secretVersion{{"ENABLED", "client"}}
 		m.manager.secrets[m.secret("GRAFANA_IAP_CLIENT_SECRET")] = []secretVersion{{"ENABLED", "client value"}}
 		result := m.run(t, "setup-monitoring-iap.sh", "--bootstrap-secret").Succeeded(t)
-		result.Ordered(t, "create secret generic grafana-admin", "compute addresses describe grafana-ip", "helm upgrade", "patch operatorconfig", "helm status")
+		result.Ordered(t, "create secret generic grafana-admin", "compute addresses describe grafana-ip", "helm upgrade", "patch operatorconfig", "helm status", "projects get-iam-policy")
 		upgrade := result.Matching("helm upgrade")
 		if len(upgrade) != 1 {
 			t.Fatalf("%d upgrades", len(upgrade))
