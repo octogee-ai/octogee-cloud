@@ -75,6 +75,17 @@ func (p allocationPort) allocate(query string, change placementRow) (int, map[st
 	return w.Code, out
 }
 
+func moveTo(gateway string, epoch int) func(allocationPort) {
+	return func(p allocationPort) {
+		ctx := p.t.Context()
+		p.check(p.db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.move"}, func(tx *platformstate.Store) error {
+			return errors.Join(tx.Gateways.DeleteAssignment(ctx, "shared-one", "u2", nil),
+				tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: gateway, UID: "u2", Slug: "bob", Source: "onboarding", State: "serving", Epoch: epoch, CreatedAt: 1, UpdatedAt: 1}),
+				tx.Users.Patch(ctx, "u2", placementRow{"gateway": placementRow{"gatewayId": gateway, "gatewayAssignedAt": 1000}}, nil))
+		}))
+	}
+}
+
 func TestPostgresAllocationFollowsTheUsersCurrentPlacement(t *testing.T) {
 	for name, tc := range map[string]struct {
 		change func(allocationPort)
@@ -82,13 +93,8 @@ func TestPostgresAllocationFollowsTheUsersCurrentPlacement(t *testing.T) {
 		epoch  int64
 		tier   string
 	}{
-		"moved to another shared gateway": {func(p allocationPort) {
-			p.check(p.db.Transaction(p.t.Context(), platformstate.TransactionOptions{Label: "fixture.move"}, func(tx *platformstate.Store) error {
-				return errors.Join(tx.Gateways.DeleteAssignment(p.t.Context(), "shared-one", "u2", nil),
-					tx.Gateways.CreateAssignment(p.t.Context(), platformstate.GatewayAssignment{GatewayID: "shared-two", UID: "u2", Slug: "bob", Source: "onboarding", State: "serving", Epoch: 5, CreatedAt: 1, UpdatedAt: 1}),
-					tx.Users.Patch(p.t.Context(), "u2", placementRow{"gateway": placementRow{"gatewayId": "shared-two", "gatewayAssignedAt": 1000}}, nil))
-			}))
-		}, "shared-two", 5, "s"},
+		"moved to another shared gateway":      {moveTo("shared-two", 5), "shared-two", 5, "s"},
+		"moved without a new assignment epoch": {moveTo("shared-two", 4), "shared-two", 4, "s"},
 		"assigned again to the same gateway": {func(p allocationPort) {
 			p.check(p.db.Gateways.PatchAssignment(p.t.Context(), "shared-one", "u2", placementRow{"epoch": 6}, nil))
 		}, "shared-one", 6, "s"},
@@ -146,21 +152,22 @@ func TestPostgresAllocationHappensOnceForTheRequestedLease(t *testing.T) {
 		return func(p allocationPort) { p.check(p.db.Gateways.PatchRoot(p.t.Context(), "shared-one", fields, nil)) }
 	}
 	for name, tc := range map[string]struct {
+		reason  string
 		request placementRow
 		change  func(allocationPort)
 	}{
-		"an older generation":  {request: placementRow{"generation": 1}},
-		"another lease":        {request: placementRow{"leaseId": "lease-zero"}},
-		"a paused source":      {change: root(placementRow{"desiredStatus": "paused"})},
-		"a source mid-release": {change: root(placementRow{"liveRelease": platformstate.Clear})},
-		"a restarting source":  {change: root(placementRow{"runtimeRestartFence": placementRow{"attemptId": "restart-1"}})},
-		"a source losing the user": {change: func(p allocationPort) {
+		"an older generation":  {reason: "isolated gateway demand changed", request: placementRow{"generation": 1}},
+		"another lease":        {reason: "isolated gateway demand changed", request: placementRow{"leaseId": "lease-zero"}},
+		"a paused source":      {reason: "shared source is not settled", change: root(placementRow{"desiredStatus": "paused"})},
+		"a source mid-release": {reason: "shared source is not settled", change: root(placementRow{"liveRelease": platformstate.Clear})},
+		"a restarting source":  {reason: "shared source is not settled", change: root(placementRow{"runtimeRestartFence": placementRow{"attemptId": "restart-1"}})},
+		"a source losing the user": {reason: "shared source is not settled", change: func(p allocationPort) {
 			p.check(p.db.Gateways.PatchAssignment(p.t.Context(), "shared-one", "u2", placementRow{"state": "quiescing"}, nil))
 		}},
-		"a plan without an isolated gateway": {change: func(p allocationPort) {
-			p.check(p.db.Config.PatchOrchestrator(p.t.Context(), placementRow{"sizingProfiles": placementRow{"starter": placementRow{"isolation": "shared"}}}, ""))
+		"a plan without an isolated gateway": {reason: "current user tier does not authorize an isolated allocation", change: func(p allocationPort) {
+			p.check(p.db.Config.PatchOrchestrator(p.t.Context(), placementRow{"sizingProfiles": placementRow{"starter": placementRow{"isolation": "shared", "sizingTier": "s"}}}, ""))
 		}},
-		"a suspended account": {change: func(p allocationPort) {
+		"a suspended account": {reason: "isolated gateway demand changed", change: func(p allocationPort) {
 			p.check(p.db.Users.Patch(p.t.Context(), "u2", placementRow{"accountLifecycle": placementRow{"status": "suspended", "updatedAt": 1}}, nil))
 		}},
 	} {
@@ -169,7 +176,7 @@ func TestPostgresAllocationHappensOnceForTheRequestedLease(t *testing.T) {
 			if tc.change != nil {
 				tc.change(p)
 			}
-			if status, body := p.allocate("", tc.request); status != 409 || p.stored()["status"] != "requested" || len(p.isolatedGateways()) != 0 {
+			if status, body := p.allocate("", tc.request); status != 409 || body["error"] != tc.reason || p.stored()["status"] != "requested" || len(p.isolatedGateways()) != 0 {
 				t.Fatalf("%d %v, lease %v", status, body, p.stored())
 			}
 		})
