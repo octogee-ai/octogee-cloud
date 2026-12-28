@@ -205,6 +205,28 @@ func TestRefusesAnImageThatCarriesFilesFromElsewhere(t *testing.T) {
 	}
 }
 
+func TestNamesTheStepThatFailedAndRemovesTheContainer(t *testing.T) {
+	digests := nodetest.File(t, "digests.json", nodetest.JSON(t, map[string]any{"platform": "linux/amd64", "images": map[string]string{"octogee-api": digest("1")}}))
+	for _, tc := range []struct{ name, export, tar, reason string }{
+		{"export fails after the listing", "exec >&-; sleep 0.2; exit 1", "cat >/dev/null; exit 2", "docker export"},
+		{"listing quits during the export", "head -c 4000000 /dev/zero", "exit 2", "listing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			removed := filepath.Join(bin, "removed")
+			nodetest.Write(t, filepath.Join(bin, "docker"), "#!/bin/sh\ncase $1 in\ncreate) echo container ;;\nexport) "+tc.export+" ;;\nrm) echo $2 >"+removed+" ;;\nesac\n", 0o700)
+			nodetest.Write(t, filepath.Join(bin, "tar"), "#!/bin/sh\n"+tc.tar+"\n", 0o700)
+			nodetest.Tool(t, cloudTool, scripttest.Script{
+				Args: []string{"tripwire", "--registry=" + registry, "--digests=" + digests},
+				Env:  map[string]string{"PATH": bin + ":" + os.Getenv("PATH")},
+			}).Refused(t, tc.reason+" "+registry)
+			if nodetest.Read(t, removed) != "container\n" {
+				t.Error("the container was left behind")
+			}
+		})
+	}
+}
+
 func TestListsAnImageWithoutFollowingItsLinks(t *testing.T) {
 	directory := t.TempDir()
 	root := filepath.Join(directory, "image")
