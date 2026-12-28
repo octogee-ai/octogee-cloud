@@ -325,6 +325,7 @@ func TestSecretSetupRefusals(t *testing.T) {
 		"forbidden cluster write":       {arrange: func(i *installation, _ map[string]string) { i.cluster.fail = "apply" }, reason: "Forbidden", unwanted: "gitea-ssh-key"},
 		"West without login clients":    {target: "test-west", args: []string{"--env=test", "--deployment-target=test-west"}, reason: "FIREBASE_AUTH_GOOGLE_CLIENT_ID is required for test-west", unwanted: "connect-state-secret"},
 		"target of another environment": {args: []string{"--env=prod", "--deployment-target=test-central"}, reason: "does not belong to environment", unwanted: "gitea-ssh-key"},
+		"unattended production":         {target: "prod-central", args: []string{"--env=prod", "--yes"}, reason: "--yes cannot be used with prod", unwanted: "gitea-ssh-key"},
 		"unknown phase":                 {args: []string{"--env=test", "--phase=preflight"}, reason: "--phase must be bootstrap or launch", unwanted: "gitea-ssh-key"},
 	} {
 		t.Run(name, func(t *testing.T) {

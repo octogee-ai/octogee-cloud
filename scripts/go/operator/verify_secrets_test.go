@@ -98,7 +98,7 @@ func TestSecretVerificationBeforeADeploy(t *testing.T) {
 		"custom namespace without a database":  {args: "--env=custom --namespace=feat-review", arrange: drop("platform-state-postgres")},
 		"shared secret as a signing key":       {args: "--env=test", arrange: set("agent-control-router", "secret", strings.Repeat("f", 64)), reasons: []string{"agent-control-router — INVALID Ed25519 keypair", "1 issue(s) found"}},
 		"private key in the public field": {args: "--env=test", arrange: func(_ *testing.T, i *installation) {
-			i.cluster.secrets["byot-sync-internal"]["public-key"] = i.cluster.secrets["byot-sync-internal"]["secret"]
+			i.cluster.secrets["byot-sync-internal"]["public-key"] += i.cluster.secrets["byot-sync-internal"]["secret"]
 		}, reasons: []string{"byot-sync-internal — INVALID Ed25519 keypair", "1 issue(s) found"}},
 		"mismatched signing keys": {args: "--env=test", arrange: func(t *testing.T, i *installation) {
 			i.cluster.secrets["byot-sync-internal"]["public-key"] = ed25519Secret(t)["public-key"]

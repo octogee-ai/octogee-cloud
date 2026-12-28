@@ -42,14 +42,20 @@ var registry = sync.OnceValues(func() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	west := strings.NewReplacer("us-central1", "us-west1", `"firebaseProjectId": "octogee-test"`, `"firebaseProjectId": "octogee-west-data"`,
-		"example-test-hosting", "west-test-hosting", "workspace-api-ip", "west-edge-ip", "mattermost-ip-test", "west-mattermost-ip", "gitea-ip-test", "west-gitea-ip", "preview-ip-test", "west-preview-ip")
-	var document map[string]any
-	var shifted struct{ Targets map[string]any }
-	if err := errors.Join(json.Unmarshal(raw, &document), json.Unmarshal([]byte(west.Replace(string(raw))), &shifted)); err != nil {
+	var document, copied struct {
+		SchemaVersion int                       `json:"schemaVersion"`
+		ActiveTargets map[string]string         `json:"activeTargets"`
+		Targets       map[string]map[string]any `json:"targets"`
+	}
+	if err := errors.Join(json.Unmarshal(raw, &document), json.Unmarshal(raw, &copied)); err != nil {
 		return nil, err
 	}
-	document["targets"].(map[string]any)["test-west"] = shifted.Targets["test-central"]
+	west := copied.Targets["test-central"]
+	west["region"] = "us-west1"
+	west["firebaseProjectId"] = "west-data"
+	west["customerHostingProjectId"] = "west-hosting"
+	west["ingress"] = map[string]string{"edgeStaticIpName": "west-edge", "mattermostStaticIpName": "west-mattermost", "giteaStaticIpName": "west-gitea", "previewStaticIpName": "west-preview"}
+	document.Targets["test-west"] = west
 	return json.Marshal(document)
 })
 
