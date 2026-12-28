@@ -5,8 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 suite() (
   cd go
-  go test -race -tags kind_native_provisioner -timeout 120s . ./internal/provisioner
-  go test -race -run '^TestResolveDispatch$' -timeout 60s .
+  go test -race -count=1 -tags kind_native_provisioner -timeout 120s . ./internal/provisioner
+  go test -race -count=1 -run '^TestResolveDispatch$' -timeout 60s .
 )
 case "${1:-}" in
   --suite)

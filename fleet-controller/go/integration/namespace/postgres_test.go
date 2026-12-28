@@ -30,6 +30,7 @@ set -eu
 name=$(basename "$0")
 echo "$name $*" >> "$HOME/trace"
 case "$name $*" in
+ "gcloud secrets versions access "*" --project=demo") echo "NOT_FOUND: no database password" >&2; exit 1 ;;
  "gcloud secrets versions access "*)
   [[ "$#" == 6 && "$6" == --project=demo-fixture ]] || exit 11
   case "$*" in
@@ -72,7 +73,7 @@ func run(t *testing.T, namespace, missing string) (int, string, string) {
 		check(os.MkdirAll(filepath.Dir(path), 0700))
 		check(os.WriteFile(path, []byte(body), 0700))
 	}
-	for _, name := range []string{"scripts/provision-namespace.sh", "scripts/lib/agent-store-postgres-secret.sh"} {
+	for _, name := range []string{"scripts/provision-namespace.sh", "scripts/lib/agent-store-postgres-secret.sh", "scripts/lib/stored-credentials.sh"} {
 		src, err := os.ReadFile(filepath.Join("../../../..", name))
 		check(err)
 		write(name, string(src))

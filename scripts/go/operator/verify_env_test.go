@@ -325,8 +325,8 @@ func (e *environment) kubectl(t *testing.T, gitea string) func(call) reply {
 			return reply{}
 		case line == "config current-context":
 			return scripttest.Out(selected + "\n")
-		case cmp.Or(c.Flag("--context"), selected) != e.target.context():
-			t.Errorf("reached cluster %q: %s", cmp.Or(c.Flag("--context"), selected), c)
+		case c.Flag("--context") != e.target.context():
+			t.Errorf("reached cluster %q: %s", c.Flag("--context"), c)
 		case strings.HasPrefix(line, "get "):
 			return e.get(t, c)
 		case strings.HasPrefix(line, "port-forward "):
@@ -439,7 +439,12 @@ func (e *environment) verify(t *testing.T, args ...string) scripttest.Result {
 		Tools: tools{"go": goBuild(t), "kubectl": e.kubectl(t, server.URL), "curl": e.curl(t),
 			"sleep": func(call) reply { return reply{} },
 			"git":   func(call) reply { return scripttest.Out(e.head + "\n") },
-			"helm":  func(call) reply { return scripttest.Out(`[{"name":"octogee-gitea","chart":"gitea-1"}]`) },
+			"helm": func(c call) reply {
+				if c.Flag("--kube-context") != e.target.context() {
+					t.Errorf("reached another cluster: %s", c)
+				}
+				return scripttest.Out(`[{"name":"octogee-gitea","chart":"gitea-1"}]`)
+			},
 			"gcloud": func(c call) reply {
 				switch line := strings.Join(operands(c, "--region", "--project"), " "); {
 				case strings.HasPrefix(line, "container clusters get-credentials "):

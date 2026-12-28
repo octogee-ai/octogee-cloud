@@ -180,6 +180,41 @@ func TestDestroyingANamespaceBuildsNothing(t *testing.T) {
 	}
 }
 
+func TestDestroyingANamespaceWithoutDatabasePasswordsKeepsTheDatabases(t *testing.T) {
+	t.Parallel()
+	p := newProvisioning(t)
+	p.tools["gcloud"] = newSecretManager(nil).gcloud(t)
+	result := p.run(t, "", "--destroy", scratch, "--deployment-target=test-west").Succeeded(t)
+	result.Ordered(t, "secrets versions access latest", "delete namespace "+scratch)
+	result.Never(t, "psql")
+	if !strings.Contains(result.Output(), "skipping DB drop") {
+		t.Errorf("did not report the databases it kept:\n%s", result.Output())
+	}
+}
+
+func TestNamespaceIsNotRebuiltOnDatabasesThatWereNotDropped(t *testing.T) {
+	t.Parallel()
+	p, inUse := newProvisioning(t), true
+	p.tools["psql"] = func(c call) reply {
+		if inUse && c.Has("DROP DATABASE") && c.Flag("-U") == "mattermost" {
+			return scripttest.Fail("being accessed by other users")
+		}
+		return reply{}
+	}
+	result := p.run(t, "", scratch, "--sha="+releaseSHA, "--deployment-target=test-west", "--yes").Refused(t, "being accessed by other users", "DB drop failed: mattermost_feat_alice")
+	result.Ordered(t, "DROP DATABASE IF EXISTS mattermost_feat_alice", "DROP DATABASE IF EXISTS gitea_feat_alice")
+	for _, built := range []string{"terraform ", "helm upgrade", "setup-", "CREATE DATABASE", "create namespace"} {
+		result.Never(t, built)
+	}
+	if p.exists {
+		t.Fatal("the namespace outlived the first run")
+	}
+	inUse = false
+	again := p.run(t, "", scratch, "--sha="+releaseSHA, "--deployment-target=test-west", "--yes").Succeeded(t)
+	again.Never(t, "delete namespace")
+	again.Ordered(t, "DROP DATABASE IF EXISTS mattermost_feat_alice", "DROP DATABASE IF EXISTS gitea_feat_alice", "terraform apply", "create namespace "+scratch, "helm upgrade --install octogee", "rollout restart")
+}
+
 func TestNamespaceProvisioningRefusals(t *testing.T) {
 	t.Parallel()
 	const sha = " --sha=" + releaseSHA
@@ -187,22 +222,24 @@ func TestNamespaceProvisioningRefusals(t *testing.T) {
 		args, stdin, fail, reason string
 		noTerraform, declined     bool
 	}{
-		"no release":                    {args: scratch + " --yes", reason: "requires --sha="},
-		"short release":                 {args: scratch + " --yes --sha=0123456", reason: "requires --sha="},
-		"invalid name":                  {args: "Feat_Alice --yes" + sha, reason: "Invalid namespace name"},
-		"name too long":                 {args: strings.Repeat("a", 64) + " --yes" + sha, reason: "too long"},
-		"cluster namespace":             {args: "kube-system --yes" + sha, reason: "Reserved K8s namespace"},
-		"managed cluster namespace":     {args: "gke-system --destroy --yes", reason: "Reserved K8s namespace"},
-		"unattended production":         {args: "octogee --destroy --yes", reason: "--yes is forbidden"},
-		"unattended second region":      {args: "octogee-west --destroy --yes", reason: "--yes is forbidden"},
-		"production without the phrase": {args: "octogee --destroy", stdin: "yes\n", reason: "Cancelled"},
-		"production target":             {args: scratch + " --yes --deployment-target=prod-central" + sha, reason: "does not belong to environment 'test'"},
-		"unknown flag":                  {args: scratch + " --force" + sha, reason: "Unknown flag: --force"},
-		"two names":                     {args: scratch + " feat-bob" + sha, reason: "Extra arg: feat-bob"},
-		"unpublished release":           {args: scratch + " --yes" + sha, fail: "release-values", reason: "injected failure"},
-		"no agent database credentials": {args: scratch + " --yes" + sha, fail: "gcloud secrets versions access", reason: "Prepare non-empty agent-store-postgres-" + scratch},
-		"no Terraform root":             {args: scratch + " --yes" + sha, noTerraform: true, reason: "nothing has been deleted"},
-		"declined":                      {args: scratch + sha, declined: true},
+		"no release":                     {args: scratch + " --yes", reason: "requires --sha="},
+		"short release":                  {args: scratch + " --yes --sha=0123456", reason: "requires --sha="},
+		"invalid name":                   {args: "Feat_Alice --yes" + sha, reason: "Invalid namespace name"},
+		"name too long":                  {args: strings.Repeat("a", 64) + " --yes" + sha, reason: "too long"},
+		"cluster namespace":              {args: "kube-system --yes" + sha, reason: "Reserved K8s namespace"},
+		"managed cluster namespace":      {args: "gke-system --destroy --yes", reason: "Reserved K8s namespace"},
+		"unattended production":          {args: "octogee --destroy --yes", reason: "--yes is forbidden"},
+		"unattended second region":       {args: "octogee-west --destroy --yes", reason: "--yes is forbidden"},
+		"production without the phrase":  {args: "octogee --destroy", stdin: "yes\n", reason: "Cancelled"},
+		"production target":              {args: scratch + " --yes --deployment-target=prod-central" + sha, reason: "does not belong to environment 'test'"},
+		"unknown flag":                   {args: scratch + " --force" + sha, reason: "Unknown flag: --force"},
+		"two names":                      {args: scratch + " feat-bob" + sha, reason: "Extra arg: feat-bob"},
+		"unpublished release":            {args: scratch + " --yes" + sha, fail: "release-values", reason: "injected failure"},
+		"no agent database credentials":  {args: scratch + " --yes" + sha, fail: "gcloud secrets versions access", reason: "Prepare non-empty agent-store-postgres-" + scratch},
+		"unreadable Mattermost password": {args: scratch + " --destroy", fail: "gcloud secrets versions access latest --secret=MM_DB_PASSWORD", reason: "The Mattermost DB password is unreadable; nothing has been deleted"},
+		"unreadable Gitea password":      {args: scratch + " --yes" + sha, fail: "gcloud secrets versions access latest --secret=gitea-db-password", reason: "The Gitea DB password is unreadable; nothing has been deleted"},
+		"no Terraform root":              {args: scratch + " --yes" + sha, noTerraform: true, reason: "nothing has been deleted"},
+		"declined":                       {args: scratch + sha, declined: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
