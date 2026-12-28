@@ -148,9 +148,9 @@ verify_target_snapshots() {
   done
 }
 
-while IFS= read -r target_json; do
+while IFS= read -r target_json <&3; do
   verify_target_snapshots "${target_json}"
-done < <(jq -c '.[]' <<<"${ACTIVE_TARGETS_JSON}")
+done 3< <(jq -c '.[]' <<<"${ACTIVE_TARGETS_JSON}")
 
 active_regions="$(jq -r '[.[].region] | unique | join("|")' <<<"${ACTIVE_TARGETS_JSON}")"
 active_clusters="$(jq -r '[.[].clusterName] | unique | join("|")' <<<"${ACTIVE_TARGETS_JSON}")"

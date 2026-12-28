@@ -29,7 +29,8 @@ type (
 type deploymentTarget struct {
 	Environment, FirebaseProjectID, HostingProjectID, ClusterProjectID, Region, ClusterName, Namespace, SiteOrigin, AppOrigin string
 	CloudSQL                                                                                                                  struct {
-		ProjectID, Instance, MattermostPasswordSecret, GiteaPasswordSecret, PlatformStateInstance, AgentStoreDatabase string
+		ProjectID, Instance, Region, MattermostPasswordSecret, GiteaPasswordSecret, ConnectionNameSecret, PlatformStateInstance, AgentStoreDatabase string
+		PointInTimeRecoveryEnabled                                                                                                                  bool
 	}
 }
 
@@ -55,6 +56,7 @@ var registry = sync.OnceValues(func() ([]byte, error) {
 	west["region"] = "us-west1"
 	west["firebaseProjectId"] = "west-data"
 	west["customerHostingProjectId"] = "west-hosting"
+	west["cloudSql"].(map[string]any)["pointInTimeRecoveryEnabled"] = true
 	west["ingress"] = map[string]string{"edgeStaticIpName": "west-edge", "mattermostStaticIpName": "west-mattermost", "giteaStaticIpName": "west-gitea", "previewStaticIpName": "west-preview"}
 	document.Targets["test-west"] = west
 	return json.Marshal(document)
@@ -125,7 +127,7 @@ func checkout(t testing.TB, files map[string]string) string {
 			t.Fatal(err)
 		}
 		entries, err := os.ReadDir(scripttest.Path(directory))
-		if err != nil {
+		if err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
 		for _, entry := range entries {
@@ -279,20 +281,32 @@ func (m *secretManager) gcloud(t testing.TB) func(call) reply {
 			return scripttest.Out(m.latest(name))
 		case strings.HasPrefix(line, "secrets versions add "):
 			m.secrets[key(words[3])] = append(m.secrets[key(words[3])], secretVersion{"ENABLED", payload()})
-			return reply{}
+			return scripttest.Out(fmt.Sprintf("projects/1/secrets/%s/versions/%d\n", words[3], len(m.secrets[key(words[3])])))
+		case line == "secrets versions describe latest":
+			versions := m.secrets[key(c.Flag("--secret"))]
+			if len(versions) == 0 {
+				return absent
+			}
+			return scripttest.Out(versions[len(versions)-1].state + "\n")
+		case strings.HasPrefix(line, "secrets get-iam-policy "):
+			_, member, _ := strings.Cut(c.Flag("--filter"), "bindings.members=")
+			if !slices.Contains(m.bindings[key(words[2])], member+" roles/secretmanager.secretAccessor") {
+				return reply{}
+			}
+			return scripttest.Out(member + "\n")
 		case strings.HasPrefix(line, "secrets versions list "):
 			var listing strings.Builder
 			for i, version := range m.secrets[key(words[3])] {
 				fmt.Fprintf(&listing, "projects/1/secrets/%s/versions/%d\t%s\n", words[3], i+1, version.state)
 			}
 			return scripttest.Out(listing.String())
-		case strings.HasPrefix(line, "secrets versions destroy "):
+		case strings.HasPrefix(line, "secrets versions destroy "), strings.HasPrefix(line, "secrets versions disable "):
 			number, err := strconv.Atoi(words[3])
 			if err != nil {
 				t.Error(err)
 				return absent
 			}
-			m.secrets[key(c.Flag("--secret"))][number-1].state = "DESTROYED"
+			m.secrets[key(c.Flag("--secret"))][number-1].state = map[string]string{"destroy": "DESTROYED", "disable": "DISABLED"}[words[2]]
 			return reply{}
 		}
 		t.Errorf("unexpected gcloud call: %s", c)

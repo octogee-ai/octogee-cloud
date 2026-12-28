@@ -641,11 +641,14 @@ fi
 # ── 5b. GKE Ingresses ─────────────────────────────────────────────────────────
 set_section infra
 header "5b. Ingresses"
-INGRESSES=$(kubectl --context "$K8S_CONTEXT" get ingress -n "$NAMESPACE" -o json 2>/dev/null)
-if [[ -z "$INGRESSES" || "$INGRESSES" == "null" ]]; then
+if ! INGRESSES=$(kubectl --context "$K8S_CONTEXT" get ingress -n "$NAMESPACE" -o json); then
+  fail "Could not read the ingresses in $NAMESPACE"
+elif ! ING_NAMES=$(python3 -c "import json,sys; [print(i['metadata']['name']) for i in json.load(sys.stdin)['items']]" <<< "$INGRESSES"); then
+  fail "Could not read the ingresses in $NAMESPACE"
+elif [[ -z "$ING_NAMES" ]]; then
   warn "No ingresses found"
 else
-  for ING_NAME in $(echo "$INGRESSES" | python3 -c "import json,sys; d=json.load(sys.stdin); [print(i['metadata']['name']) for i in d.get('items',[])]" 2>/dev/null); do
+  for ING_NAME in $ING_NAMES; do
     ING_IP=$(echo "$INGRESSES" | python3 -c "import json,sys; d=json.load(sys.stdin); [print(i.get('status',{}).get('loadBalancer',{}).get('ingress',[{}])[0].get('ip','')) for i in d.get('items',[]) if i['metadata']['name']=='$ING_NAME']" 2>/dev/null)
     ING_HOST=$(echo "$INGRESSES" | python3 -c "import json,sys; d=json.load(sys.stdin); [print(i['spec']['rules'][0]['host']) for i in d.get('items',[]) if i['metadata']['name']=='$ING_NAME']" 2>/dev/null)
     ING_STATICIP=$(echo "$INGRESSES" | python3 -c "import json,sys; d=json.load(sys.stdin); [print(i['metadata'].get('annotations',{}).get('kubernetes.io/ingress.global-static-ip-name','')) for i in d.get('items',[]) if i['metadata']['name']=='$ING_NAME']" 2>/dev/null)
@@ -672,11 +675,14 @@ fi
 # ── 5c. Managed Certificates ─────────────────────────────────────────────────
 set_section infra
 header "5c. Managed Certificates"
-CERTS=$(kubectl --context "$K8S_CONTEXT" get managedcertificate -n "$NAMESPACE" -o json 2>/dev/null)
-if [[ -z "$CERTS" || "$CERTS" == "null" ]]; then
+if ! CERTS=$(kubectl --context "$K8S_CONTEXT" get managedcertificate -n "$NAMESPACE" -o json); then
+  fail "Could not read the managed certificates in $NAMESPACE"
+elif ! CERT_NAMES=$(python3 -c "import json,sys; [print(i['metadata']['name']) for i in json.load(sys.stdin)['items']]" <<< "$CERTS"); then
+  fail "Could not read the managed certificates in $NAMESPACE"
+elif [[ -z "$CERT_NAMES" ]]; then
   warn "No managed certificates found"
 else
-  for CERT_NAME in $(echo "$CERTS" | python3 -c "import json,sys; d=json.load(sys.stdin); [print(i['metadata']['name']) for i in d.get('items',[])]" 2>/dev/null); do
+  for CERT_NAME in $CERT_NAMES; do
     CERT_STATUS=$(echo "$CERTS" | python3 -c "import json,sys; d=json.load(sys.stdin); [print(i.get('status',{}).get('certificateStatus','Unknown')) for i in d.get('items',[]) if i['metadata']['name']=='$CERT_NAME']" 2>/dev/null)
     CERT_DOMAIN=$(echo "$CERTS" | python3 -c "import json,sys; d=json.load(sys.stdin); [print(i['spec']['domains'][0]) for i in d.get('items',[]) if i['metadata']['name']=='$CERT_NAME']" 2>/dev/null)
     # Classify: does this cert belong in this env? Convention is test certs
@@ -802,7 +808,7 @@ for INGRESS_NAME in octogee-edge-ingress gateway-edge-ingress mattermost-ingress
         -o jsonpath='{.spec.template.spec.containers[0].readinessProbe.httpGet.path}' 2>/dev/null || echo "/health")
       ;;
   esac
-  while IFS= read -r HOST; do
+  while IFS= read -r HOST <&3; do
     [[ -z "$HOST" ]] && continue
     HOST_EXPECT_IAP_REDIRECT="$EXPECT_IAP_REDIRECT"
     if is_iap_protected_admin_host "$HOST"; then
@@ -832,7 +838,7 @@ for INGRESS_NAME in octogee-edge-ingress gateway-edge-ingress mattermost-ingress
     else
       warn "$URL → HTTP $HTTP_CODE"
     fi
-  done <<< "$HOSTS"
+  done 3<<< "$HOSTS"
 done
 
 # ── 5d.b Mattermost credential mint ───────────────────────────────────────────
@@ -908,12 +914,14 @@ header "8. chat (gateway-edge sidecar + octogee-api)"
 #     package keeps its own digest (a tag mismatch = a partial/stuck roll).
 # No running gateways is a WARN, not a failure — the fleet can legitimately
 # be scaled to zero (e.g. an idle TEST env).
-GW_PODS=$(kubectl get pods -l gateway-class -n "$NAMESPACE" -o json 2>/dev/null)
-GW_POD_NAMES=$(echo "$GW_PODS" | python3 -c "import json,sys; d=json.load(sys.stdin); [print(p['metadata']['name']) for p in d.get('items',[]) if not p['metadata'].get('deletionTimestamp')]" 2>/dev/null)
-if [[ -z "$GW_POD_NAMES" ]]; then
+if ! GW_PODS=$(kubectl get pods -l gateway-class -n "$NAMESPACE" -o json); then
+  fail "Could not read the gateway pods in $NAMESPACE"
+elif ! GW_POD_NAMES=$(python3 -c "import json,sys; [print(p['metadata']['name']) for p in json.load(sys.stdin)['items'] if not p['metadata'].get('deletionTimestamp')]" <<< "$GW_PODS"); then
+  fail "Could not read the gateway pods in $NAMESPACE"
+elif [[ -z "$GW_POD_NAMES" ]]; then
   warn "no running gateway pods in $NAMESPACE — gateway-edge/WS surfaces not serving (OK if the fleet is scaled to zero)"
 else
-  while IFS= read -r POD; do
+  while IFS= read -r POD <&3; do
     [[ -z "$POD" ]] && continue
     CONTAINERS=$(kubectl get pod "$POD" -n "$NAMESPACE" -o jsonpath='{range .spec.containers[*]}{.name}{" "}{end}' 2>/dev/null)
     GE_IMG=$(kubectl get pod "$POD" -n "$NAMESPACE" -o jsonpath='{.spec.containers[?(@.name=="gateway-edge")].image}' 2>/dev/null)
@@ -933,7 +941,7 @@ else
     else
       warn "$POD: $BUNDLE_RESULT"
     fi
-  done <<< "$GW_POD_NAMES"
+  done 3<<< "$GW_POD_NAMES"
 fi
 OA_READY=$(kubectl get deployment octogee-api -n "$NAMESPACE" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
 if [[ "${OA_READY:-0}" -ge 1 ]]; then

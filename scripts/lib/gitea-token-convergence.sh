@@ -30,7 +30,7 @@ for pod in json.load(sys.stdin).get("items", []):
     return 1
   fi
 
-  while IFS= read -r pod; do
+  while IFS= read -r pod <&3; do
     [[ -n "$pod" ]] || continue
     if ! kubectl exec -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" "$pod" -c "$deployment" -- \
       env TOKEN_ENV="$token_env" API_URL_ENV="$api_url_env" API_PATH="$api_path" \
@@ -57,7 +57,7 @@ if (!issueResponse.ok) throw new Error(`Gitea issue access returned HTTP ${issue
       fail "Gitea token consumer validation failed: $deployment/$pod"
       return 1
     fi
-  done <<< "$pods"
+  done 3<<< "$pods"
 }
 
 validate_gitea_token_consumers() {
