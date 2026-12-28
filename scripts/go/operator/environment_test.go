@@ -1,0 +1,336 @@
+package operator
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
+)
+
+type (
+	call  = scripttest.Call
+	reply = scripttest.Reply
+	tools = map[string]func(call) reply
+)
+
+const targetRegistry = "core/src/fixtures/deployment-targets.json"
+
+type deploymentTarget struct {
+	Environment, FirebaseProjectID, ClusterProjectID, Region, ClusterName, Namespace string
+	CloudSQL                                                                         struct {
+		ProjectID, Instance, MattermostPasswordSecret, GiteaPasswordSecret, PlatformStateInstance, AgentStoreDatabase string
+	}
+}
+
+func (d deploymentTarget) context() string {
+	return "gke_" + d.ClusterProjectID + "_" + d.Region + "_" + d.ClusterName
+}
+
+func target(t testing.TB, id string) deploymentTarget {
+	t.Helper()
+	raw, err := os.ReadFile(scripttest.Path(targetRegistry))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var registry struct{ Targets map[string]deploymentTarget }
+	if err := json.Unmarshal(raw, &registry); err != nil {
+		t.Fatal(err)
+	}
+	found, ok := registry.Targets[id]
+	if !ok {
+		t.Fatalf("no deployment target %s", id)
+	}
+	return found
+}
+
+var buildTargetCommand = sync.OnceValues(func() ([]byte, error) {
+	directory, err := os.MkdirTemp("", "deployment-target")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(directory) }()
+	binary := filepath.Join(directory, "deployment-target")
+	command := exec.Command("go", "-C", scripttest.Path("core/go"), "build", "-buildvcs=false", "-o", binary, "./cmd/deployment-target")
+	if out, err := command.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("%w\n%s", err, out)
+	}
+	return os.ReadFile(binary)
+})
+
+// goBuild answers the scripts' own build of the target command with one binary built for the whole package.
+func goBuild(t testing.TB) func(call) reply {
+	return func(c call) reply {
+		if !c.Has("build", "./cmd/deployment-target") {
+			return scripttest.Fail("unexpected go " + c.String())
+		}
+		binary, err := buildTargetCommand()
+		if err == nil {
+			err = os.WriteFile(c.Flag("-o"), binary, 0o700)
+		}
+		if err != nil {
+			t.Error(err)
+			return scripttest.Fail(err.Error())
+		}
+		return reply{}
+	}
+}
+
+// checkout links the repository into a new directory, so that a script may write its env files there.
+func checkout(t testing.TB, files map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	link := func(directory string, skip ...string) {
+		entries, err := os.ReadDir(scripttest.Path(directory))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, directory), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if slices.Contains(skip, name) || name == ".git" || strings.HasPrefix(name, ".env") {
+				continue
+			}
+			if err := os.Symlink(scripttest.Path(directory, name), filepath.Join(root, directory, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	link(".", "scripts")
+	link("scripts")
+	for name, content := range files {
+		write(t, filepath.Join(root, name), content)
+	}
+	return root
+}
+
+func write(t testing.TB, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func read(t testing.TB, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func operands(c call, valued ...string) []string {
+	var words []string
+	for i := 0; i < len(c.Args); i++ {
+		switch {
+		case slices.Contains(valued, c.Args[i]):
+			i++
+		case !strings.HasPrefix(c.Args[i], "-"):
+			words = append(words, c.Args[i])
+		}
+	}
+	return words
+}
+
+type secretVersion struct{ state, payload string }
+
+// secretManager keeps versions in memory. A key is project/name.
+type secretManager struct {
+	secrets  map[string][]secretVersion
+	bindings map[string][]string
+	fail     string
+}
+
+func newSecretManager(values map[string]string) *secretManager {
+	manager := &secretManager{secrets: map[string][]secretVersion{}, bindings: map[string][]string{}}
+	for name, value := range values {
+		manager.secrets[name] = []secretVersion{{"ENABLED", value}}
+	}
+	return manager
+}
+
+func (m *secretManager) latest(name string) string {
+	versions := m.secrets[name]
+	if len(versions) == 0 || versions[len(versions)-1].state != "ENABLED" {
+		return ""
+	}
+	return versions[len(versions)-1].payload
+}
+
+func (m *secretManager) names(project string) []string {
+	var names []string
+	for key := range m.secrets {
+		if name, found := strings.CutPrefix(key, project+"/"); found {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+func (m *secretManager) gcloud(t testing.TB) func(call) reply {
+	return func(c call) reply {
+		words := operands(c, "--project", "--region")
+		line := strings.Join(words, " ")
+		if m.fail != "" && strings.HasPrefix(line, m.fail) {
+			return scripttest.Fail("PERMISSION_DENIED")
+		}
+		key := func(name string) string { return c.Flag("--project") + "/" + name }
+		payload := func() string { return read(t, c.Flag("--data-file")) }
+		absent := scripttest.Fail("NOT_FOUND")
+		switch {
+		case strings.HasPrefix(line, "container clusters get-credentials "):
+			return reply{}
+		case strings.HasPrefix(line, "sql instances describe "):
+			return scripttest.Out("10.89.0.11\n")
+		case line == "secrets list":
+			return scripttest.Out(strings.Join(m.names(c.Flag("--project")), "\n") + "\n")
+		case strings.HasPrefix(line, "secrets describe "):
+			if _, found := m.secrets[key(words[2])]; !found {
+				return absent
+			}
+			return reply{}
+		case strings.HasPrefix(line, "secrets create "):
+			m.secrets[key(words[2])] = []secretVersion{{"ENABLED", payload()}}
+			return reply{}
+		case strings.HasPrefix(line, "secrets add-iam-policy-binding "):
+			m.bindings[key(words[2])] = append(m.bindings[key(words[2])], c.Flag("--member")+" "+c.Flag("--role"))
+			return reply{}
+		case line == "secrets versions access latest":
+			name := key(c.Flag("--secret"))
+			if m.latest(name) == "" {
+				return absent
+			}
+			return scripttest.Out(m.latest(name))
+		case strings.HasPrefix(line, "secrets versions add "):
+			m.secrets[key(words[3])] = append(m.secrets[key(words[3])], secretVersion{"ENABLED", payload()})
+			return reply{}
+		case strings.HasPrefix(line, "secrets versions list "):
+			var listing strings.Builder
+			for i, version := range m.secrets[key(words[3])] {
+				fmt.Fprintf(&listing, "projects/1/secrets/%s/versions/%d\t%s\n", words[3], i+1, version.state)
+			}
+			return scripttest.Out(listing.String())
+		case strings.HasPrefix(line, "secrets versions destroy "):
+			number, err := strconv.Atoi(words[3])
+			if err != nil {
+				t.Error(err)
+				return absent
+			}
+			m.secrets[key(c.Flag("--secret"))][number-1].state = "DESTROYED"
+			return reply{}
+		}
+		t.Errorf("unexpected gcloud call: %s", c)
+		return scripttest.Fail("unexpected")
+	}
+}
+
+// cluster keeps the Secrets of one namespace.
+type cluster struct {
+	context, namespace string
+	secrets            map[string]map[string]string
+	privateFiles       []string
+	fail               string
+}
+
+var secretKey = regexp.MustCompile(`^jsonpath=\{\.data\.(.+)\}$`)
+
+func (k *cluster) kubectl(t testing.TB) func(call) reply {
+	return func(c call) reply {
+		words := operands(c, "--context", "--namespace", "-n", "-o", "-f")
+		line := strings.Join(words, " ")
+		if context := c.Flag("--context"); context != "" && context != k.context {
+			t.Errorf("reached cluster %q: %s", context, c)
+		}
+		if namespace := c.Flag("-n"); namespace != "" && namespace != k.namespace {
+			t.Errorf("reached namespace %q: %s", namespace, c)
+		}
+		if k.fail != "" && strings.HasPrefix(line, k.fail) {
+			return scripttest.Fail("Forbidden")
+		}
+		switch {
+		case line == "config current-context":
+			return scripttest.Out(k.context + "\n")
+		case strings.HasPrefix(line, "config use-context "), line == "cluster-info", strings.HasPrefix(line, "get namespace "):
+			return reply{}
+		case strings.HasPrefix(line, "get secret "):
+			return k.get(c, words[2])
+		case strings.HasPrefix(line, "create secret generic "):
+			return k.manifest(t, c, words[3])
+		case line == "apply":
+			var secret struct {
+				Name string
+				Data map[string]string
+			}
+			if err := json.Unmarshal([]byte(c.Stdin), &secret); err != nil {
+				return scripttest.Fail("no objects passed to apply")
+			}
+			k.secrets[secret.Name] = secret.Data
+			return reply{}
+		}
+		t.Errorf("unexpected kubectl call: %s", c)
+		return scripttest.Fail("unexpected")
+	}
+}
+
+func (k *cluster) get(c call, name string) reply {
+	secret, found := k.secrets[name]
+	if !found {
+		if c.Has("--ignore-not-found") {
+			return reply{}
+		}
+		return scripttest.Fail("NotFound")
+	}
+	if match := secretKey.FindStringSubmatch(c.Flag("-o")); match != nil {
+		return scripttest.Out(base64.StdEncoding.EncodeToString([]byte(secret[match[1]])))
+	}
+	return scripttest.Out("secret/" + name + "\n")
+}
+
+func (k *cluster) manifest(t testing.TB, c call, name string) reply {
+	data := map[string]string{}
+	for _, arg := range c.Args {
+		if literal, found := strings.CutPrefix(arg, "--from-literal="); found {
+			key, value, _ := strings.Cut(literal, "=")
+			data[key] = value
+		}
+		if file, found := strings.CutPrefix(arg, "--from-file="); found {
+			key, path, _ := strings.Cut(file, "=")
+			data[key] = read(t, path)
+			info, err := os.Stat(path)
+			if err != nil || info.Mode().Perm()&0o077 != 0 {
+				t.Errorf("%s/%s came from a file other users can read: %v %v", name, key, info, err)
+			}
+			k.privateFiles = append(k.privateFiles, path)
+		}
+	}
+	raw, err := json.Marshal(map[string]any{"name": name, "data": data})
+	if err != nil {
+		t.Error(err)
+	}
+	return scripttest.Out(string(raw))
+}
+
+func (k *cluster) snapshot() map[string]map[string]string {
+	copied := map[string]map[string]string{}
+	for name, data := range k.secrets {
+		copied[name] = maps.Clone(data)
+	}
+	return copied
+}
