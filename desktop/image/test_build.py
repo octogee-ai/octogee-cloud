@@ -252,8 +252,8 @@ class CandidateBuildTests(unittest.TestCase):
             'etc/pam.d/sudo',
             'etc/pam.d/polkit-1',
             'etc/polkit-1/rules.d/49-octogee-builder.rules',
-            'etc/systemd/system/octo-stepup-verify.socket',
-            'etc/systemd/system/octo-stepup-verify.service',
+            'etc/systemd/system/octo-stepup-grant.socket',
+            'etc/systemd/system/octo-stepup-grant.service',
             'usr/local/bin/octo-pam-stepup',
         }
         mock_gcloud = '''#!/usr/bin/env python3
@@ -346,7 +346,7 @@ elif args[:3] == ['auth', 'print-access-token']:
             self.assertIn('chmod 0755 /usr/local/bin/octo-pam-stepup', seal)
             self.assertIn('systemctl daemon-reload', seal)
             self.assertLess(seal.index('systemctl daemon-reload'), seal.index('systemctl enable '))
-            self.assertIn('octo-stepup-verify.socket', seal)
+            self.assertIn('octo-stepup-grant.socket', seal)
 
 
 if __name__ == '__main__':

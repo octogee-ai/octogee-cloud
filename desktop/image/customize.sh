@@ -341,7 +341,7 @@ ExecStartPre=/usr/local/bin/octo-metadata-ssh-keys
 DROPIN
   systemctl enable octo-metadata-ssh-keys.timer sshd.service NetworkManager.service NetworkManager-wait-online.service docker.service
 else
-  systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-metadata-ssh-keys.timer octo-gateway-agent.service octo-stepup-verify.socket sshd.service NetworkManager.service NetworkManager-wait-online.service docker.service
+  systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-metadata-ssh-keys.timer octo-gateway-agent.service octo-stepup-grant.socket sshd.service NetworkManager.service NetworkManager-wait-online.service docker.service
 fi
 systemctl disable --now greetd.service
 systemctl mask greetd.service

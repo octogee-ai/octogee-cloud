@@ -288,8 +288,8 @@ run_preload_from_base() {
     etc/pam.d/sudo \
     etc/pam.d/polkit-1 \
     etc/polkit-1/rules.d/49-octogee-builder.rules \
-    etc/systemd/system/octo-stepup-verify.socket \
-    etc/systemd/system/octo-stepup-verify.service \
+    etc/systemd/system/octo-stepup-grant.socket \
+    etc/systemd/system/octo-stepup-grant.service \
     usr/local/bin/octo-pam-stepup \
     | pssh 'sudo -n sh -c "install -d -m 0755 /usr/share/octogee-image-stage/stepup && tar -C /usr/share/octogee-image-stage/stepup -xf - --no-same-owner"'
 
@@ -306,8 +306,8 @@ for stepup_file in \
   etc/pam.d/sudo \
   etc/pam.d/polkit-1 \
   etc/polkit-1/rules.d/49-octogee-builder.rules \
-  etc/systemd/system/octo-stepup-verify.socket \
-  etc/systemd/system/octo-stepup-verify.service \
+  etc/systemd/system/octo-stepup-grant.socket \
+  etc/systemd/system/octo-stepup-grant.service \
   usr/local/bin/octo-pam-stepup; do
   if [ -f "/usr/share/octogee-image-stage/stepup/$stepup_file" ]; then
     install -d "/$(dirname "$stepup_file")"
@@ -323,8 +323,8 @@ for pam_file in \
   /etc/pam.d/sudo \
   /etc/pam.d/polkit-1 \
   /etc/polkit-1/rules.d/49-octogee-builder.rules \
-  /etc/systemd/system/octo-stepup-verify.socket \
-  /etc/systemd/system/octo-stepup-verify.service; do
+  /etc/systemd/system/octo-stepup-grant.socket \
+  /etc/systemd/system/octo-stepup-grant.service; do
   if [ -f "$pam_file" ]; then
     chown root:root "$pam_file"
     chmod 0644 "$pam_file"
@@ -336,7 +336,7 @@ if [ -f /usr/local/bin/octo-pam-stepup ]; then
 fi
 rm -rf /usr/share/octogee-image-stage
 systemctl daemon-reload
-systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-gateway-agent.service octo-stepup-verify.socket
+systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-gateway-agent.service octo-stepup-grant.socket
 openshell_version=""
 if [ -x /usr/local/bin/openshell ] || [ -x /usr/local/bin/openshell-gateway ]; then
   systemctl enable octo-openshell-gateway.service
