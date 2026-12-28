@@ -113,9 +113,17 @@ clear_acceptance_sudo() {
 ensure_image() {
   local image="$1"
   if ! docker image inspect "$image" >/dev/null 2>&1; then
-    local available
-    available="$(df -Pk /var/lib/docker | awk 'NR == 2 { print $4 }')" || return 1
-    if [[ ! "$available" =~ ^[0-9]+$ ]] || (( available < 16 * 1024 * 1024 )); then
+    local available needed=$((16 * 1024 * 1024))
+    available="$(docker_free_kib)" || return 1
+    if [[ "$available" =~ ^[0-9]+$ ]] && (( available < needed )) && [ "${reclaimed_for:-}" != "$image" ]; then
+      if docker image prune -af >/dev/null; then
+        reclaimed_for="$image"
+        rm -f "$STATE_ROOT/gateway-image-cache"
+        echo "octo-gateway-agent: removed unused images to make room for $image"
+      fi
+      available="$(docker_free_kib)" || return 1
+    fi
+    if [[ ! "$available" =~ ^[0-9]+$ ]] || (( available < needed )); then
       echo "octo-gateway-agent: boot disk needs at least 16 GiB free before pulling a gateway image" >&2
       return 1
     fi
@@ -135,6 +143,7 @@ ensure_image() {
     printf '%s\n' "$image" > "$STATE_ROOT/gateway-image-cache"
   fi
 }
+docker_free_kib() { df -Pk /var/lib/docker | awk 'NR == 2 { print $4 }'; }
 
 waiting=0
 while :; do
