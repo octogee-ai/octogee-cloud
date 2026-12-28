@@ -24,11 +24,13 @@ type Repository struct {
 var Checks = map[string]func(Repository) ([]string, error){
 	"component imports":    componentImports,
 	"dependency manifests": manifests,
+	"dependency updates":   dependencyUpdates,
 	"build context":        buildContext,
 	"images":               images,
 	"service boundary":     serviceBoundary,
 	"source conventions":   sourceConventions,
 	"documentation":        documentation,
+	"workspace templates":  workspaceTemplates,
 	"ignored advisories":   ignoredAdvisories,
 }
 
