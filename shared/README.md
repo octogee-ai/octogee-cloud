@@ -33,8 +33,7 @@ Check project membership before showing a user the channel.
 ## Choose an import
 
 The package includes platform records, API types, the model catalog and
-feature flags. For database and host adapters, use
-[`@octogee/core`](https://www.npmjs.com/package/@octogee/core) at the same version.
+feature flags. It runs no database or host adapters.
 
 | Directory | What it holds |
 | --- | --- |
