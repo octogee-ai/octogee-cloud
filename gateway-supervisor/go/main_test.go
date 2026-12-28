@@ -1,8 +1,12 @@
 package main
 
 import (
+	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/gatewayboot"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/provisioner"
 )
 
@@ -91,5 +95,18 @@ func TestResolveDispatch(t *testing.T) {
 	_, _, code, hasFn = resolveDispatch([]string{"octogee-supervisor", "unknown-cmd"})
 	if hasFn || code != 2 {
 		t.Fatalf("unknown cmd: got code=%d hasFn=%v, want code=2", code, hasFn)
+	}
+}
+
+func TestSupervisorRunsEveryBootStep(t *testing.T) {
+	steps := reflect.ValueOf(gatewayboot.BootEntrypoints)
+	for i := range steps.NumField() {
+		name := strings.TrimSuffix(filepath.Base(steps.Field(i).String()), ".ts")
+		if name == "provisioner" && !provisioner.NativeRunner {
+			continue
+		}
+		if _, _, code, _ := resolveDispatch([]string{"octogee-supervisor", "--supports", name}); code != 0 {
+			t.Errorf("boot runs %s, which the supervisor does not have", name)
+		}
 	}
 }
