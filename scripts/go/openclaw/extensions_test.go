@@ -1,6 +1,7 @@
 package openclaw
 
 import (
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -216,4 +217,56 @@ func TestPublishesAPluginFromItsCommittedSource(t *testing.T) {
 	}
 	refused, _ := release("0.0.0-not-declared")
 	refused.Refused(t, "is not the release version 0.0.0-not-declared").Never(t, "clawhub")
+}
+
+func TestRefusesAnExtensionThatIsNotOneLoadableBundle(t *testing.T) {
+	const working = `import { definePluginEntry } from "openclaw/plugin-sdk/core"; export default definePluginEntry({ id: "probe" });`
+	native := t.TempDir()
+	nodetest.Write(t, filepath.Join(native, "package.json"), `{"name":"openclaw","type":"module","exports":{"./plugin-sdk/core":"./core.js"}}`, 0o600)
+	nodetest.Write(t, filepath.Join(native, "core.js"), "export const definePluginEntry = entry => entry;", 0o600)
+	verify := func(files map[string]string) scripttest.Result {
+		root := t.TempDir()
+		for file, content := range files {
+			nodetest.Write(t, filepath.Join(root, "octogee-probe-tools", file), content, 0o600)
+		}
+		return nodetest.Tool(t, "gateway/verify-extension-bundles.mjs", scripttest.Script{Args: []string{root, native}})
+	}
+	bundle := func(changes map[string]string) map[string]string {
+		files := map[string]string{"openclaw.plugin.json": "{}", "package.json": `{"type":"module"}`, "index.js": working}
+		maps.Copy(files, changes)
+		return files
+	}
+	verify(bundle(nil)).Succeeded(t)
+	for name, test := range map[string]struct {
+		changes map[string]string
+		reason  string
+	}{
+		"installed packages":      {map[string]string{"node_modules/typebox/index.js": ""}, "node_modules is still present"},
+		"npm lockfile":            {map[string]string{"package-lock.json": "{}"}, "package-lock.json is still present"},
+		"pnpm lockfile":           {map[string]string{"pnpm-lock.yaml": ""}, "pnpm-lock.yaml is still present"},
+		"declared dependency":     {map[string]string{"package.json": `{"type":"module","dependencies":{"typebox":"^1"}}`}, "package.json still declares dependencies (typebox)"},
+		"loaded package":          {map[string]string{"index.js": `const load = require("left-pad"); export default {};`}, "imports outside the bundle: left-pad"},
+		"entry that throws":       {map[string]string{"index.js": `throw new Error("boom");`}, "failed to load: Error: boom"},
+		"entry without a plugin":  {map[string]string{"index.js": "export const other = 1;"}, "bundle entry has no default plugin export"},
+		"function OpenClaw lacks": {map[string]string{"index.js": `import { absent } from "openclaw/plugin-sdk/core"; export default { absent };`}, "absent"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			verify(bundle(test.changes)).Refused(t, "FAILED octogee-probe-tools: ", test.reason)
+		})
+	}
+	withoutEntry := bundle(nil)
+	delete(withoutEntry, "index.js")
+	verify(withoutEntry).Refused(t, "index.js is missing")
+}
+
+func TestBuildsNoExtensionFromUnlockedDependencies(t *testing.T) {
+	root := t.TempDir()
+	for file, content := range map[string]string{
+		"openclaw.plugin.json": "{}", "package.json": `{"type":"module","dependencies":{"left-pad":"^1"}}`, "index.ts": `import pad from "left-pad"; export default { pad };`,
+	} {
+		nodetest.Write(t, filepath.Join(root, "octogee-probe-tools", file), content, 0o600)
+	}
+	installs := map[string]func(scripttest.Call) scripttest.Reply{"npm": func(scripttest.Call) scripttest.Reply { return scripttest.Reply{} }}
+	nodetest.Tool(t, "gateway/build-extensions.mjs", scripttest.Script{Args: []string{root, scripttest.Path(esbuild)}, Tools: installs}).
+		Refused(t, "octogee-probe-tools declares dependencies (left-pad)").Never(t, "npm")
 }

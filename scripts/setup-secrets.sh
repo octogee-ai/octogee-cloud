@@ -144,8 +144,8 @@ ksecret() {
   # Atomic idempotent apply — no delete + create window, no pod-mount failure
   # if a volume-mounting pod gets scheduled mid-update.
   local name="$1"; shift
-  kubectl create secret generic "$name" -n "$K8S_NAMESPACE" \
-    --dry-run=client -o yaml "$@" | kubectl apply -f - >/dev/null
+  kubectl create secret generic "$name" -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" \
+    --dry-run=client -o yaml "$@" | kubectl apply --context "$K8S_CONTEXT" -f - >/dev/null
   ok "Secret: $name"
 }
 
@@ -271,7 +271,7 @@ info "This script owns secret materialization into Kubernetes. It does not fully
 
 # Ensure namespace
 if [[ "$ENV" == "custom" ]]; then
-  kubectl get namespace "$K8S_NAMESPACE" >/dev/null 2>&1 || kubectl create namespace "$K8S_NAMESPACE"
+  kubectl get namespace "$K8S_NAMESPACE" --context "$K8S_CONTEXT" >/dev/null 2>&1 || kubectl create namespace "$K8S_NAMESPACE" --context "$K8S_CONTEXT"
 else
   "$SCRIPT_DIR/ensure-namespace-security.sh" --deployment-target="$TARGET_ID" --mode=enforce
 fi

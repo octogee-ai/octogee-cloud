@@ -42,7 +42,6 @@ type mattermostInstall struct {
 
 func newMattermostInstall(t *testing.T, targetID, namespace string) *mattermostInstall {
 	m := &mattermostInstall{installation: newInstallation(t, targetID, namespace, map[string]string{"OTHER": "kept"}), deployed: "deployment.apps/mattermost"}
-	m.cluster.drifts = true
 	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { m.serve(t, w, r) }))
 	t.Cleanup(m.server.Close)
 	return m

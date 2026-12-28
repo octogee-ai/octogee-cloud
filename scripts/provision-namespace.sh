@@ -290,24 +290,24 @@ destroy_namespace() {
 
   # 1b. Force-delete pods/deploys/pvcs in the namespace (cascades on namespace delete,
   #     but explicit delete is faster and avoids finalizer hangs)
-  if kubectl get namespace "$NAMESPACE" >/dev/null 2>&1; then
+  if kubectl get namespace "$NAMESPACE" --context "$K8S_CONTEXT" >/dev/null 2>&1; then
     info "Force-deleting deployments, statefulsets, jobs, pods, PVCs..."
-    kubectl delete deploy,sts,job --all -n "$NAMESPACE" --force --grace-period=0 2>/dev/null || true
-    kubectl delete pod --all -n "$NAMESPACE" --force --grace-period=0 2>/dev/null || true
-    for pvc in $(kubectl get pvc -n "$NAMESPACE" -o name 2>/dev/null); do
-      kubectl patch "$pvc" -n "$NAMESPACE" -p '{"metadata":{"finalizers":null}}' 2>/dev/null || true
-      kubectl delete "$pvc" -n "$NAMESPACE" --force --grace-period=0 2>/dev/null || true
+    kubectl delete deploy,sts,job --all -n "$NAMESPACE" --context "$K8S_CONTEXT" --force --grace-period=0 2>/dev/null || true
+    kubectl delete pod --all -n "$NAMESPACE" --context "$K8S_CONTEXT" --force --grace-period=0 2>/dev/null || true
+    for pvc in $(kubectl get pvc -n "$NAMESPACE" --context "$K8S_CONTEXT" -o name 2>/dev/null); do
+      kubectl patch "$pvc" -n "$NAMESPACE" --context "$K8S_CONTEXT" -p '{"metadata":{"finalizers":null}}' 2>/dev/null || true
+      kubectl delete "$pvc" -n "$NAMESPACE" --context "$K8S_CONTEXT" --force --grace-period=0 2>/dev/null || true
     done
 
     info "Deleting namespace $NAMESPACE..."
-    kubectl delete namespace "$NAMESPACE" --force --grace-period=0 --wait=false 2>/dev/null || true
+    kubectl delete namespace "$NAMESPACE" --context "$K8S_CONTEXT" --force --grace-period=0 --wait=false 2>/dev/null || true
     # Clear spec.finalizers via raw API (actual blocker for stuck namespaces)
-    kubectl get namespace "$NAMESPACE" -o json 2>/dev/null | \
+    kubectl get namespace "$NAMESPACE" --context "$K8S_CONTEXT" -o json 2>/dev/null | \
       jq '.spec.finalizers = []' 2>/dev/null | \
-      kubectl replace --raw "/api/v1/namespaces/$NAMESPACE/finalize" -f - 2>/dev/null || true
+      kubectl replace --context "$K8S_CONTEXT" --raw "/api/v1/namespaces/$NAMESPACE/finalize" -f - 2>/dev/null || true
     # Wait briefly for it to disappear
     for i in $(seq 1 15); do
-      kubectl get namespace "$NAMESPACE" >/dev/null 2>&1 || break
+      kubectl get namespace "$NAMESPACE" --context "$K8S_CONTEXT" >/dev/null 2>&1 || break
       sleep 1
     done
     ok "Namespace deleted"
@@ -405,7 +405,7 @@ fi
 
 # ── 2b. Create K8s namespace ───────────────────────────────────────────────
 step "Phase 2b: Creating K8s namespace"
-kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl create namespace "$NAMESPACE" --context "$K8S_CONTEXT" --dry-run=client -o yaml | kubectl apply --context "$K8S_CONTEXT" -f - >/dev/null
 ok "Namespace $NAMESPACE ready"
 
 # ── 2c. Render helm values from template ───────────────────────────────────

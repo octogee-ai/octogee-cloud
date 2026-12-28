@@ -4,6 +4,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -52,5 +54,31 @@ func TestKindLeavesIsolatedGatewayEgressOpen(t *testing.T) {
 	network := charttest.NewNetwork(namespace, umbrella().Objects(t), pod)
 	if network.Isolates("Egress", network.Pod(t, gatewayName)) {
 		t.Error("a policy governs gateway egress on kind")
+	}
+}
+
+func TestChartDefaultsNameNoRegion(t *testing.T) {
+	t.Parallel()
+	region := regexp.MustCompile(`\b(us|europe|asia)-(central|east|west|north|south)[a-z]*\d\b.*`)
+	for name, render := range map[string]charttest.Render{"platform": umbrella(), "platform with every option": umbrella(vms, provisioning, npmCache), "gateway": gateway()} {
+		if found := region.FindString(render.Text(t)); found != "" {
+			t.Errorf("%s: a chart default names %s", name, found)
+		}
+	}
+}
+
+// Without a multiplier an installation would sell prepaid usage below its cost.
+func TestCustomInstallationsPriceTheirUsage(t *testing.T) {
+	t.Parallel()
+	custom := umbrellaWith(read(t, "charts/octogee/values.custom.yaml.tpl")).Objects(t)
+	for workload, names := range map[string][]string{
+		"octogee-api": {"PLATFORM_CREDIT_MARKUP_MULTIPLIER", "PLATFORM_WEB_MARKUP_MULTIPLIER"}, "llm-broker": {"PLATFORM_CREDIT_MARKUP_MULTIPLIER"},
+	} {
+		env := charttest.Env(mainContainer(t, custom.Get(t, "Deployment", workload)))
+		for _, name := range names {
+			if value, err := strconv.ParseFloat(env[name], 64); err != nil || value < 1 {
+				t.Errorf("%s: %s is %q", workload, name, env[name])
+			}
+		}
 	}
 }

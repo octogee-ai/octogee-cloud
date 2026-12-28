@@ -39,16 +39,30 @@ func TestRepository(t *testing.T) {
 
 const image = "@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa"
 
+func follow(ecosystem string, directories ...string) string {
+	return "  - package-ecosystem: " + ecosystem + "\n    directories: [" + strings.Join(directories, ", ") + "]\n"
+}
+
 func checkout(t *testing.T, changes map[string]string) string {
 	t.Helper()
 	files := map[string]string{
-		"package.json":        `{"packageManager":"pnpm@12.23.0"}`,
-		"pnpm-workspace.yaml": "packages:\n  - core\n\nminimumReleaseAge: 10080\n\nallowBuilds:\n  esbuild: true\n",
-		"pnpm-lock.yaml":      "",
-		"osv-scanner.toml":    "",
-		".dockerignore":       "# contexts\n.git\n**/dist\n!core/src/\n**/.env\n**/.env.*\n**/secrets\ngha-creds-*.json\n",
-		"AGENTS.md":           "See [the guide](docs/guide.md#start) and [the site](https://example.com).",
-		"docs/guide.md":       "[Back](../AGENTS.md) ![missing](picture.png)\n```\n[sample](nowhere.md)\n```\n",
+		"package.json":                    `{"packageManager":"pnpm@12.23.0"}`,
+		"pnpm-workspace.yaml":             "packages:\n  - core\n  - shar*\n\nminimumReleaseAge: 10080\n\nallowBuilds:\n  esbuild: true\n",
+		"pnpm-lock.yaml":                  "",
+		"osv-scanner.toml":                "",
+		"renderer/Cargo.toml":             "[package]",
+		"tests/fixtures/app/package.json": `{"dependencies":{"left-pad":"1.0.0"}}`,
+		"seeds/package.json":              `{"dependencies":{"vite":"^8.0.0"}}`,
+		"deploy/Dockerfile":               "FROM golang:1.27.5-alpine" + image + " AS build\nFROM build\nFROM scratch\n",
+
+		".github/dependabot.yml": "updates:\n" + follow("npm", "/", "/seeds") + follow("github-actions", "/", "/.github/actions/*") + follow("cargo", "/renderer") +
+			follow("docker", "/deploy", "/"+strings.Join(services, ", /")),
+		".github/workflows/ci.yml":         "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v6\n",
+		".github/actions/setup/action.yml": "runs:\n  steps:\n    - name: Go\n      uses: actions/setup-go@v6\n",
+		".github/actions/local/action.yml": "runs:\n  steps:\n    - uses: ./.github/actions/setup\n",
+		".dockerignore":                    "# contexts\n.git\n**/dist\n!core/src/\n**/.env\n**/.env.*\n**/secrets\ngha-creds-*.json\n",
+		"AGENTS.md":                        "See [the guide](docs/guide.md#start) and [the site](https://example.com).",
+		"docs/guide.md":                    "[Back](../AGENTS.md) ![missing](picture.png)\n```\n[sample](nowhere.md)\n```\n",
 
 		"templates/tiers/default/AGENTS.md":           "## Builder Notes",
 		"templates/claws/project/workspace/AGENTS.md": "## Project Notes",
@@ -157,12 +171,21 @@ func TestEachRule(t *testing.T) {
 		"broken link":              {"docs/guide.md", "[gone](gone.md#top)", "documentation: docs/guide.md links to gone.md"},
 		"broken titled link":       {"docs/guide.md", `[gone](gone.md "Title")`, "documentation: docs/guide.md links to gone.md"},
 		"long repository guide":    {"AGENTS.md", long[:1025], "documentation: AGENTS.md has 1025 bytes"},
-		"long default template":    {"templates/tiers/default/AGENTS.md", long, "documentation: templates/tiers/default/AGENTS.md has 4501"},
-		"long project template":    {"templates/claws/project/workspace/AGENTS.md", long[:2201], "documentation: templates/claws/project/workspace/AGENTS.md has 2201"},
-		"long coach template":      {"templates/claws/coach/workspace/AGENTS.md", long[:1501], "documentation: templates/claws/coach/workspace/AGENTS.md has 1501"},
-		"repeated tool guide":      {"templates/tiers/default/AGENTS.md", "## Tools\n", "documentation: templates/tiers/default/AGENTS.md repeats"},
-		"unfilled placeholder":     {"templates/claws/coach/workspace/AGENTS.md", "Hi {{name}}", "documentation: templates/claws/coach/workspace/AGENTS.md repeats"},
-		"second instruction file":  {"templates/tiers/default/TOOLS.md", "", "documentation: templates/tiers/default/TOOLS.md:"},
+		"long default template":    {"templates/tiers/default/AGENTS.md", long, "workspace templates: templates/tiers/default/AGENTS.md has 4501"},
+		"long project template":    {"templates/claws/project/workspace/AGENTS.md", long[:2201], "workspace templates: templates/claws/project/workspace/AGENTS.md has 2201"},
+		"long coach template":      {"templates/claws/coach/workspace/AGENTS.md", long[:1501], "workspace templates: templates/claws/coach/workspace/AGENTS.md has 1501"},
+		"repeated tool guide":      {"templates/tiers/default/AGENTS.md", "## Tools\n", "workspace templates: templates/tiers/default/AGENTS.md repeats"},
+		"unfilled placeholder":     {"templates/claws/coach/workspace/AGENTS.md", "Hi {{name}}", "workspace templates: templates/claws/coach/workspace/AGENTS.md repeats"},
+		"second instruction file":  {"templates/tiers/default/TOOLS.md", "", "workspace templates: templates/tiers/default/TOOLS.md:"},
+		"package on its own":       {"tools/package.json", `{"devDependencies":{"tar":"^8"}}`, "dependency updates: tools/package.json has versions that nothing updates; add /tools in npm"},
+		"image on its own":         {"tools/Dockerfile", "FROM golang:1" + image, "dependency updates: tools/Dockerfile has versions that nothing updates; add /tools in docker"},
+		"image as an argument":     {"tools/Dockerfile", "ARG BASE\nARG GO=golang:1\nFROM $BASE\nFROM ${GO} AS build\n", "dependency updates: tools/Dockerfile has versions that nothing updates; add /tools in docker"},
+		"image from a caller":      {"deploy/Dockerfile", "ARG BASE\nFROM ${BASE} AS base\nFROM base\n", "dependency updates: .github/dependabot.yml follows docker in /deploy, which has none"},
+		"action on its own":        {"tools/action.yml", "steps:\n  - uses: 'a/b/c@v1'", "dependency updates: tools/action.yml has versions that nothing updates; add /tools in github-actions"},
+		"crate on its own":         {"tools/Cargo.toml", "", "dependency updates: tools/Cargo.toml has versions that nothing updates; add /tools in cargo"},
+		"updates for nothing":      {".github/dependabot.yml", "updates:\n" + follow("cargo", "/renderer", "/gone"), "dependency updates: .github/dependabot.yml follows cargo in /gone, which has none"},
+		"updates of local actions": {".github/actions/setup/action.yml", "steps:\n  - uses: ./a", "dependency updates: .github/dependabot.yml follows github-actions in /.github/actions/*"},
+		"package without versions": {"seeds/package.json", `{"dependencies":{"a":"file:./a"}}`, "dependency updates: .github/dependabot.yml follows npm in /seeds"},
 		"advisory without a limit": {"osv-scanner.toml", "[[IgnoredVulns]]\nid = \"GHSA-1\"\nreason = \"#1\"\n", "ignored advisories: osv-scanner.toml: GHSA-1 has no ignoreUntil"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -187,6 +210,13 @@ func TestEachRule(t *testing.T) {
 				t.Errorf("want %q, got:\n%s", test.want, strings.Join(found, "\n"))
 			}
 		})
+	}
+}
+
+func TestTheWeeklyRefreshFollowsImages(t *testing.T) {
+	image := map[string]string{"tools/Dockerfile": "FROM golang:1.27.5-alpine" + image, "scripts/ci/weekly-image-refresh.mjs": ""}
+	if found := problems(t, checkout(t, image)); len(found) > 0 {
+		t.Errorf("an image that the refresh follows is refused: %v", found)
 	}
 }
 
