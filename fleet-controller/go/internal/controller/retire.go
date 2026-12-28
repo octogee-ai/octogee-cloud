@@ -122,6 +122,42 @@ func closingOwnerPoweredOff(owner *platformstate.PlatformUserRecord, rt *platfor
 	return closingAccount(owner) && poweredOff(rt.VM["status"])
 }
 
+// savedBeforeStart reports a whole home checkpoint of this computer from before
+// its last start, and no workload since that start.
+func savedBeforeStart(rt *platformstate.FleetRegistryRecord) bool {
+	start, beat := number(rt.VM["startedAt"]), number(rt.Heartbeat["lastHeartbeatAt"])
+	last := nestedMap(rt.VMHome, "lastCheckpoint")
+	saved := number(last["completedAt"])
+	return beat > 0 && beat < start && saved > 0 && saved < start && last["instanceId"] == rt.VM["instanceId"] && last["coverage"] == "builder-home-v2"
+}
+
+// servingShared returns the owner's only assignment if a shared gateway serves them.
+func servingShared(ctx context.Context, tx *platformstate.Store, owner *platformstate.PlatformUserRecord) (*platformstate.GatewayAssignment, error) {
+	if owner.Gateway == nil || !strings.HasPrefix(owner.Gateway.GatewayID, "shared-") {
+		return nil, nil
+	}
+	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, owner.UID)
+	if err != nil || len(rows) != 1 || rows[0].GatewayID != owner.Gateway.GatewayID || rows[0].State != "serving" || rows[0].Slug != value(owner.Slug) {
+		return nil, err
+	}
+	return &rows[0], nil
+}
+
+// A background update that failed to start the computer was rolled back. The
+// computer is off again and its owner never left Shared.
+func updateRolledBack(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord) (bool, error) {
+	mounts, _ := rt.Heartbeat["mountedCustomers"].([]any)
+	if owner == nil || len(mounts) != 0 || !onlyParkOwner(rt, value(root.BuilderSlug)) || !savedBeforeStart(rt) {
+		return false, nil
+	}
+	shared, err := servingShared(ctx, tx, owner)
+	if err != nil || shared == nil {
+		return false, err
+	}
+	update, err := adminapi.RolledBackBeforeRetirement(ctx, tx, root, rt, owner)
+	return update != nil, err
+}
+
 // A failed start after a completed return can report an unavailable bundle
 // without ever starting the workload. Require evidence from both leases.
 func failedStartAfterReturn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord) (bool, error) {
@@ -129,22 +165,18 @@ func failedStartAfterReturn(ctx context.Context, tx *platformstate.Store, root *
 	if !vmhealth.StoppedBeforeService(rt) || a == nil || prior == nil || l["status"] != "failed" ||
 		l["leaseId"] != a.LeaseID || number(l["generation"]) != int64(a.Generation) ||
 		l["targetGatewayId"] != root.GatewayID || l["activationOperationId"] != nil || l["pendingDemand"] != nil ||
-		l["returnOperationId"] != nil || l["activeAt"] != nil || number(l["failedAt"]) < number(rt.VM["updatedAt"]) ||
-		owner.Gateway == nil || !strings.HasPrefix(owner.Gateway.GatewayID, "shared-") || l["sourceGatewayId"] != owner.Gateway.GatewayID {
+		l["returnOperationId"] != nil || l["activeAt"] != nil || number(l["failedAt"]) < number(rt.VM["updatedAt"]) {
 		return false, nil
 	}
 	start, requested := number(rt.VM["startedAt"]), number(l["requestedAt"])
-	last := nestedMap(rt.VMHome, "lastCheckpoint")
 	if prior["sourceGatewayId"] != root.GatewayID || prior["instanceId"] != rt.VM["instanceId"] ||
 		prior["instanceName"] != rt.VM["instanceName"] || prior["zone"] != rt.VM["zone"] ||
 		number(prior["completedAt"]) >= requested || requested > start ||
-		last["instanceId"] != rt.VM["instanceId"] || last["coverage"] != "builder-home-v2" ||
-		number(last["completedAt"]) < number(prior["completedAt"]) || number(last["completedAt"]) >= start {
+		!savedBeforeStart(rt) || number(nestedMap(rt.VMHome, "lastCheckpoint")["completedAt"]) < number(prior["completedAt"]) {
 		return false, nil
 	}
-	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, owner.UID)
-	if err != nil || len(rows) != 1 || rows[0].GatewayID != owner.Gateway.GatewayID || rows[0].State != "serving" ||
-		int64(rows[0].Epoch) != number(l["sourceAssignmentEpoch"]) || rows[0].Slug != value(owner.Slug) {
+	shared, err := servingShared(ctx, tx, owner)
+	if err != nil || shared == nil || l["sourceGatewayId"] != shared.GatewayID || int64(shared.Epoch) != number(l["sourceAssignmentEpoch"]) {
 		return false, err
 	}
 	activated, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, "activated")
@@ -344,6 +376,11 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 			healthy := !vmhealth.BootRecoveryBlocked(rt) || closingOwnerPoweredOff(owner, rt) || !vmhealth.SuspendedCheckpointBlocked(rt) && onlyParkOwner(rt, value(root.BuilderSlug))
 			if !healthy {
 				if healthy, err = recoveredBeforeServing(ctx, tx, root, rt, owner, textField(op.Input, "reason")); err != nil {
+					return err
+				}
+			}
+			if !healthy {
+				if healthy, err = updateRolledBack(ctx, tx, root, rt, owner); err != nil {
 					return err
 				}
 			}
