@@ -86,7 +86,6 @@ func TestPostgresStoreHandoffRefusesPlantedObjects(t *testing.T) {
 		"definer function":        "CREATE FUNCTION steal() RETURNS int SECURITY DEFINER LANGUAGE sql AS 'SELECT 1'",
 		"invoker function":        "CREATE FUNCTION steal() RETURNS int LANGUAGE sql AS 'SELECT 1'",
 		"procedure":               "CREATE PROCEDURE steal() LANGUAGE sql AS 'SELECT 1'",
-		"function grant":          "CREATE FUNCTION steal() RETURNS int LANGUAGE sql AS 'SELECT 1'; GRANT EXECUTE ON FUNCTION steal() TO $LOGIN",
 		"public schema grant":     "GRANT USAGE ON SCHEMA $SCHEMA TO PUBLIC",
 		"login schema grant":      "GRANT USAGE ON SCHEMA $SCHEMA TO $LOGIN",
 		"public table grant":      "GRANT SELECT ON schema_meta TO PUBLIC",
@@ -137,6 +136,7 @@ func TestPostgresStoreHandoffAdmitsPinnedNativeSchemas(t *testing.T) {
 	wantRefusals(t, attempt, map[string]string{
 		"changed native function":    "CREATE OR REPLACE FUNCTION openclaw_session_entry_snapshots_trigger()" + body,
 		"changed native search path": "ALTER FUNCTION openclaw_session_entry_snapshots_trigger() SET search_path=public",
+		"native function grant":      "GRANT EXECUTE ON FUNCTION openclaw_session_entry_snapshots_trigger() TO $LOGIN",
 		"moved native trigger":       "CREATE TRIGGER session_entry_snapshots_after_insert AFTER INSERT ON schema_meta FOR EACH ROW EXECUTE FUNCTION openclaw_session_entry_snapshots_trigger()",
 		"changed native view":        "CREATE OR REPLACE VIEW openclaw_search_case_map AS SELECT '{}'::jsonb AS substitutions, agent_id COLLATE \"default\" AS pattern FROM schema_meta",
 		"native view options":        "ALTER VIEW openclaw_search_case_map SET (security_barrier=true)",
@@ -243,8 +243,16 @@ func TestPostgresStoreHandoffQueuesBehindOtherWork(t *testing.T) {
 		moved <- pgx.BeginFunc(f.ctx, f.pool, func(tx pgx.Tx) error { return move.Transfer(f.ctx, tx, f.catalog, claim) })
 	}
 	queued := func() {
+		t.Helper()
 		for waiting := false; !waiting; time.Sleep(5 * time.Millisecond) {
-			f.check(f.pool.QueryRow(f.ctx, "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))").Scan(&waiting))
+			select {
+			case err := <-moved:
+				t.Fatalf("the handoff ended without waiting for the user: %v", err)
+			default:
+			}
+			f.check(f.pool.QueryRow(f.ctx, `SELECT EXISTS(SELECT FROM pg_locks, hashtextextended($1, 0) AS key WHERE locktype='advisory' AND NOT granted
+				AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+				AND classid::bigint=(key>>32)&4294967295 AND objid::bigint=key&4294967295)`, userKey).Scan(&waiting))
 		}
 	}
 	go transfer(func() error { return lost })
