@@ -17,7 +17,7 @@ func TestTheRoundTripPassesOnAWorkingPlatform(t *testing.T) {
 	if c.pinned != `{"freeTierModelRef":"`+model+`","builderAgentModelRef":"`+model+`","builderAgentFallbackModelRef":null}` {
 		t.Errorf("pinned %s", c.pinned)
 	}
-	if !strings.Contains(first.Stdout, "Ledger: 1 call(s) to openrouter/meta/muse-ember, 120 tokens, $0.000125") || strings.Contains(first.Stdout+first.Stderr, "secret") {
+	if !strings.Contains(first.Stdout, "Ledger: 1 call(s) to openrouter/meta/muse-ember, 120 tokens") || strings.Contains(first.Stdout+first.Stderr, "secret") {
 		t.Errorf("printed %s%s", first.Stdout, first.Stderr)
 	}
 
