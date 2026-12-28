@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Qualify the routine catalog from the native DDL, then roll retained state from the oldest pin to the new build.
+# Roll retained state from the oldest pin to the new build.
 set -euo pipefail
 : "${SOURCE_SHA:?SOURCE_SHA is required}"
 : "${PREVIOUS_SHA:?PREVIOUS_SHA is required}"
@@ -21,7 +21,6 @@ node "$(npm root -g)/pnpm/install.js"
 pnpm install --frozen-lockfile --filter @octogee/shared... --filter @octogee/core... --filter @octogee/platform-tests...
 pnpm --filter @octogee/shared build
 pnpm --filter @octogee/core build
-OCTOGEE_TEST_POSTGRES_DSN="$DSN" node core/qualify-agent-store-routines.mjs --ddl=native-ddl.json --source-sha="$SOURCE_SHA" --write
 
 PREV_STATUS=0
 NEW_STATUS=0

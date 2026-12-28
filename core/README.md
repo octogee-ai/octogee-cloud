@@ -139,8 +139,10 @@ from `@octogee/core-testing` and the specs share one copy of core. Specs named
 starts a throwaway PostgreSQL 16 server and runs them; it expects PostgreSQL 16
 and pgvector under `/usr/lib/postgresql/16`, as on the CI runner.
 
-`qualify-agent-store-routines.mjs` checks the agent store routines against an
-OpenClaw checkout and a disposable database.
+`src/agent-store-routines.json` and `src/builder-state-routines.json` list the
+routines, triggers and expressions the Fleet controller accepts in a store.
+`go run ./cmd/qualify-store-catalog` in `fleet-controller/go` checks them against
+a clean OpenClaw checkout and a disposable database; `-write` replaces them.
 
 ## Changing core
 

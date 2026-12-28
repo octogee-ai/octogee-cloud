@@ -20,7 +20,9 @@ function isValidNativeCheckout(checkout) {
     && existsSync(join(checkout, "node_modules/.modules.yaml"));
 }
 
-function prepareNativeCheckout(directory, sourceSha, run, env) {
+function prepareNativeCheckout(directory, run, env) {
+  const { sourceSha } = JSON.parse(readFileSync(join(root, "gateway/openclaw-tarball/current.json"), "utf8"));
+  if (!/^[a-f0-9]{40}$/.test(sourceSha)) throw new Error("Invalid pinned Native source SHA");
   const nativeCacheDir = process.env.OCTOGEE_CI_NATIVE_CACHE_DIR?.trim() || "";
   const cachedCheckout = nativeCacheDir ? join(nativeCacheDir, sourceSha) : "";
   if (cachedCheckout && isValidNativeCheckout(cachedCheckout)) {
@@ -52,6 +54,14 @@ function prepareNativeCheckout(directory, sourceSha, run, env) {
     if (staging) rmSync(staging, { recursive: true, force: true });
     throw error;
   }
+}
+
+function emitNativeDdl(directory, checkout, run, env) {
+  const file = join(directory, "native-ddl.json");
+  writeFileSync(file, run("go", ["run", "./cmd/qualify-store-catalog", "emit-ddl", checkout], {
+    cwd: join(root, "fleet-controller/go"), env, stdio: ["ignore", "pipe", "inherit"], maxBuffer: 8 * 1024 * 1024,
+  }));
+  return file;
 }
 
 function runStatePinRollCheck({ bin, connection, directory, socket, checkout, env, run }) {
@@ -108,10 +118,8 @@ function parseMode(only) {
   throw new Error(`Unsupported core-postgres mode: ${only}`);
 }
 
-function runTsPostgresSuites({ failures, qualifier, nativeDdlPath, sourceSha, checkout, suites, directory, bin, connection, socket, env, run }) {
-  run(process.execPath, [qualifier, `--ddl=${nativeDdlPath}`, `--source-sha=${sourceSha}`, "--write"], { env });
+function runTsPostgresSuites({ failures, checkout, suites, directory, bin, connection, socket, env, run }) {
   recordStepFailure(failures, "Pinned scheduler messages", () => checkPinnedSchedulerMessages(root, checkout));
-  recordStepFailure(failures, "Qualified Native catalog drift", () => run("git", ["diff", "--exit-code", "--", "core/src/agent-store-routines.json", "core/src/builder-state-routines.json"]));
   recordStepFailure(failures, "PostgreSQL integration failed", () =>
     run("npm", ["test", "--", ...suites, "--maxWorkers=3"], { cwd: join(root, "core"), env }));
   recordStepFailure(failures, "PostgreSQL state pin-roll failed", () => runStatePinRollCheck({ bin, connection, directory, socket, checkout, env, run }));
@@ -124,7 +132,7 @@ function runGoPostgresSuites({ failures, env, run, runGoFleet = true, runGoOther
   if (runGoFleet) {
     // Go applies this limit to the entire package. The controller race suite simulates
     // hours of restart and recovery ticks against PostgreSQL, so independent tests run in parallel.
-    recordStepFailure(failures, "Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "600s", "-count=1", "-run", "^TestPostgres", "./internal/controller", "./internal/adminapi", "./internal/migration"], { cwd: join(root, "fleet-controller/go"), env: { ...env, OCTOGEE_TEST_RESET_HOST: new URL(env.OCTOGEE_TEST_POSTGRES_DSN).searchParams.get("host") } }));
+    recordStepFailure(failures, "Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "600s", "-count=1", "-run", "^TestPostgres", "./internal/controller", "./internal/adminapi", "./internal/migration", "./cmd/qualify-store-catalog"], { cwd: join(root, "fleet-controller/go"), env: { ...env, OCTOGEE_TEST_RESET_HOST: new URL(env.OCTOGEE_TEST_POSTGRES_DSN).searchParams.get("host") } }));
   }
   if (runGoOther) {
     recordStepFailure(failures, "Go platform API PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "-run", "^TestPostgres", "./internal/...", "./cmd/octogee-api"], { cwd: join(root, "platform-api/go"), env }));
@@ -184,17 +192,10 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
       AND (SELECT extversion FROM pg_extension WHERE extname = 'vector') = '0.8.7'
       FROM pg_roles WHERE rolname = current_user`], { env, encoding: "utf8", stdio: "pipe" });
     if (preflight.trim() !== "t") throw new Error("Core PostgreSQL CI requires a non-superuser CREATEROLE database owner and pgvector 0.8.7");
-    const { sourceSha } = JSON.parse(readFileSync(join(root, "gateway/openclaw-tarball/current.json"), "utf8"));
-    if (!/^[a-f0-9]{40}$/.test(sourceSha)) throw new Error("Invalid pinned Native source SHA");
-    const checkout = prepareNativeCheckout(directory, sourceSha, run, env);
-    const qualifier = join(root, "core/qualify-agent-store-routines.mjs");
-    const nativeDdlPath = join(directory, "native-ddl.json");
-    writeFileSync(nativeDdlPath, run(process.execPath, [qualifier, "--emit-ddl", checkout], {
-      env, stdio: ["ignore", "pipe", "inherit"], maxBuffer: 8 * 1024 * 1024,
-    }));
-    env.OCTOGEE_TEST_NATIVE_AGENT_DDL = nativeDdlPath;
+    const checkout = only === "go-other" ? "" : prepareNativeCheckout(directory, run, env);
+    if (runGoFleet) env.OCTOGEE_TEST_NATIVE_AGENT_DDL = emitNativeDdl(directory, checkout, run, env);
     const failures = [];
-    if (runTs) runTsPostgresSuites({ failures, qualifier, nativeDdlPath, sourceSha, checkout, suites, directory, bin, connection, socket, env, run });
+    if (runTs) runTsPostgresSuites({ failures, checkout, suites, directory, bin, connection, socket, env, run });
     if (runGoFleet || runGoOther) runGoPostgresSuites({ failures, env, run, runGoFleet, runGoOther });
     if (failures.length) throw new Error(failures.join("\n"));
   } finally {
