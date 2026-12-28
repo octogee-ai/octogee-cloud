@@ -169,7 +169,10 @@ func TestPacksAnOpenClawThatInstallsWithoutARegistry(t *testing.T) {
 	}
 
 	prefix := t.TempDir()
-	installed := npm(scripttest.Call{Args: []string{"install", "--global", "--prefix", prefix, "--no-audit", "--no-fund", tarball}, Dir: prefix, Env: []string{"PATH=" + os.Getenv("PATH"), "HOME=" + prefix}})
+	if err := os.Mkdir(filepath.Join(prefix, "lib"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	installed := npm(scripttest.Call{Args: []string{"install", "--global", "--prefix", prefix, "--strict-allow-scripts", "--allow-scripts=file:" + tarball, "--no-audit", "--no-fund", tarball}, Dir: prefix, Env: []string{"PATH=" + os.Getenv("PATH"), "HOME=" + prefix}})
 	if installed.Exit != 0 {
 		t.Fatalf("install: %s", installed.Stderr)
 	}
