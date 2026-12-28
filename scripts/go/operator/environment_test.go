@@ -208,6 +208,7 @@ type secretManager struct {
 	bindings map[string][]string
 	address  string
 	fail     string
+	sealed   string // a secret that exists but may not be read
 }
 
 func newSecretManager(values map[string]string) *secretManager {
@@ -224,6 +225,14 @@ func (m *secretManager) latest(name string) string {
 		return ""
 	}
 	return versions[len(versions)-1].payload
+}
+
+func (m *secretManager) values() map[string]string {
+	values := map[string]string{}
+	for name := range m.secrets {
+		values[name] = m.latest(name)
+	}
+	return values
 }
 
 func (m *secretManager) names(project string) []string {
@@ -275,6 +284,9 @@ func (m *secretManager) gcloud(t testing.TB) func(call) reply {
 			return reply{}
 		case line == "secrets versions access latest":
 			name := key(c.Flag("--secret"))
+			if c.Flag("--secret") == m.sealed {
+				return scripttest.Fail("PERMISSION_DENIED")
+			}
 			if m.latest(name) == "" {
 				return absent
 			}
@@ -322,6 +334,8 @@ type cluster struct {
 	secrets            map[string]map[string]string
 	restarted          []string
 	fail               string
+	drifts             bool   // another session selects its own cluster as soon as this one has checked the selection
+	sealed             string // "cluster" and the name of a secret that may not be read
 }
 
 var secretKey = regexp.MustCompile(`^jsonpath=\{\.data\.(.+)\}$`)
@@ -337,7 +351,11 @@ func (k *cluster) kubectl(t testing.TB) func(call) reply {
 			return reply{}
 		}
 		if line == "config current-context" {
-			return scripttest.Out(k.selected + "\n")
+			selected := k.selected
+			if k.drifts {
+				k.selected = "another-cluster"
+			}
+			return scripttest.Out(selected + "\n")
 		}
 		if context := cmp.Or(c.Flag("--context"), k.selected); context != k.context {
 			t.Errorf("reached cluster %q: %s", context, c)
@@ -357,6 +375,9 @@ func (k *cluster) kubectl(t testing.TB) func(call) reply {
 			return reply{}
 		case strings.HasPrefix(line, "get secret "):
 			k.within(t, c, namespace)
+			if k.sealed == "cluster "+words[2] {
+				return scripttest.Fail("Forbidden")
+			}
 			return k.get(c, words[2])
 		case strings.HasPrefix(line, "create secret generic "):
 			return k.manifest(t, c, words[3], namespace)

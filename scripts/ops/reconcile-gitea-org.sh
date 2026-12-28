@@ -24,6 +24,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"          # …/scripts/ops
 SCRIPTS_DIR="$(dirname "$SCRIPT_DIR")"               # …/scripts
 # shellcheck source=scripts/lib/deployment-target.sh
 source "$SCRIPTS_DIR/lib/deployment-target.sh"
+source "$SCRIPTS_DIR/lib/stored-credentials.sh"
+source "$SCRIPTS_DIR/lib/port-forward.sh"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 BLUE='\033[0;34m'; CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
@@ -93,43 +95,39 @@ CURRENT_CTX=$(kubectl config current-context)
 ok "kubectl context: $CURRENT_CTX  (ns: $K8S_NAMESPACE)"
 
 # ── 2. Gitea ready ────────────────────────────────────────────────────────
-kubectl get deployment -n "$K8S_NAMESPACE" -l "app.kubernetes.io/name=gitea" >/dev/null 2>&1 \
+kubectl get deployment -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" -l "app.kubernetes.io/name=gitea" >/dev/null 2>&1 \
   || fail "Gitea not deployed in $K8S_NAMESPACE (Helm owns infra; deploy first)."
 kubectl wait --for=condition=available deployment -l "app.kubernetes.io/name=gitea" \
-  -n "$K8S_NAMESPACE" --timeout=120s >/dev/null 2>&1 || fail "Gitea not ready after 120s"
+  -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" --timeout=120s >/dev/null 2>&1 || fail "Gitea not ready after 120s"
 ok "Gitea deployment ready"
 
-# ── 3. Port-forward Gitea → localhost:13000 ───────────────────────────────
-info "Port-forwarding Gitea (localhost:13000)..."
-pkill -f "port-forward svc/$GITEA_SVC" 2>/dev/null || true
-sleep 1
-kubectl port-forward "svc/$GITEA_SVC" -n "$K8S_NAMESPACE" 13000:3000 >/tmp/gitea-pf.log 2>&1 &
-PF_PID=$!
-trap 'kill $PF_PID 2>/dev/null || true' EXIT
+# ── 3. Port-forward Gitea ──────────────────────────────────────────────────
+info "Port-forwarding Gitea..."
+trap stop_port_forward EXIT
+start_port_forward "$GITEA_SVC" 3000 || fail "Could not forward a local port to Gitea"
 GITEA_READY=false
 for attempt in $(seq 1 20); do
   STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-    "http://localhost:13000/api/v1/settings/api" 2>/dev/null || echo "000")
+    "$PORT_FORWARD_URL/api/v1/settings/api" 2>/dev/null || echo "000")
   [[ "$STATUS" == "200" || "$STATUS" == "403" ]] && { GITEA_READY=true; break; }
   sleep 3
   info "  Waiting for Gitea HTTP (attempt $attempt/20, status=$STATUS)..."
 done
-$GITEA_READY || fail "Gitea HTTP not responding after 60s (see /tmp/gitea-pf.log)"
+$GITEA_READY || fail "Gitea HTTP not responding after 60s"
 ok "Gitea HTTP ready (status=$STATUS)"
 
 # ── 4. GITEA_ADMIN_TOKEN ← existing gitea-token secret (not minted here) ──
-GITEA_ADMIN_TOKEN=$(kubectl get secret gitea-token -n "$K8S_NAMESPACE" \
-  -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+GITEA_ADMIN_TOKEN="$(kubernetes_stored_value gitea-token token)"
 [[ -n "$GITEA_ADMIN_TOKEN" ]] \
   || fail "gitea-token/token absent in $K8S_NAMESPACE — run ./scripts/setup-gitea.sh --env=$ENV first."
 WHO=$(curl -s -H "Authorization: token $GITEA_ADMIN_TOKEN" \
-  "http://localhost:13000/api/v1/user" 2>/dev/null \
+  "$PORT_FORWARD_URL/api/v1/user" 2>/dev/null \
   | python3 -c "import sys,json; print(json.load(sys.stdin).get('login',''))" 2>/dev/null || echo "")
 [[ "$WHO" == "octogee-admin" ]] \
   || fail "gitea-token invalid (login='$WHO') — rotate via ./scripts/setup-gitea.sh --env=$ENV."
 ok "Gitea admin token valid (octogee-admin)"
 
-export GITEA_API_URL="http://localhost:13000/api/v1"
+export GITEA_API_URL="$PORT_FORWARD_URL/api/v1"
 export GITEA_ADMIN_TOKEN
 export K8S_NAMESPACE
 export DEPLOYMENT_TARGET_ID="$TARGET_ID"

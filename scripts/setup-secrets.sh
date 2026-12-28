@@ -35,6 +35,7 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 # shellcheck source=scripts/lib/shell-env.sh
 source "$SCRIPT_DIR/lib/shell-env.sh"
 source "$SCRIPT_DIR/lib/secret-manager-versions.sh"
+source "$SCRIPT_DIR/lib/stored-credentials.sh"
 # shellcheck source=scripts/lib/deployment-target.sh
 source "$SCRIPT_DIR/lib/deployment-target.sh"
 # shellcheck source=scripts/lib/github-oauth-redirect.sh
@@ -138,6 +139,7 @@ warn() { echo -e "  ${YELLOW}⚠️  $1${NC}"; }
 fail() { echo -e "  ${RED}❌ $1${NC}"; exit 1; }
 info() { echo -e "  ${BLUE}ℹ️  $1${NC}"; }
 
+# Secret hooks (scripts/*/secrets.sh) call info, warn, fail, ksecret, ksecret_key, sm_get, sync_secret_manager_value, read_authoritative_secret_manager_value, resolve_environment_secret_value and the functions of lib/shell-env.sh, and completeness_row in their completeness steps.
 ksecret() {
   # Atomic idempotent apply — no delete + create window, no pod-mount failure
   # if a volume-mounting pod gets scheduled mid-update.
@@ -147,17 +149,12 @@ ksecret() {
   ok "Secret: $name"
 }
 
-ksecret_exists() {
-  kubectl get secret "$1" -n "$K8S_NAMESPACE" >/dev/null 2>&1
-}
-
 ksecret_key() {
-  # Read a key from an existing K8s secret. Empty string if missing.
-  kubectl get secret "$1" -n "$K8S_NAMESPACE" -o jsonpath="{.data.$2}" 2>/dev/null | base64 -d 2>/dev/null || echo ""
+  kubernetes_stored_value "$@"
 }
 
 sm_get() {
-  gcloud secrets versions access latest --secret="$1" --project="${2:-$SM_PROJECT}" 2>/dev/null || echo ""
+  secret_manager_stored_value "$1" "${2:-$SM_PROJECT}"
 }
 
 sync_secret_manager_value() {
@@ -218,13 +215,15 @@ resolve_environment_secret_value() {
   local secret_manager_project="${6:-$FIREBASE_PROJECT}"
   local env_value secret_manager_value kubernetes_value
   env_value="$("$normalizer" "$initial")"
-  kubernetes_value="$("$normalizer" "$(ksecret_key "$k8s_secret" "$k8s_key")")"
+  kubernetes_value="$(kubernetes_stored_value "$k8s_secret" "$k8s_key")" || return 1
+  kubernetes_value="$("$normalizer" "$kubernetes_value")"
   if [[ "$ENV" == "custom" ]]; then
     if [[ -n "$kubernetes_value" ]]; then
       printf '%s' "$kubernetes_value"
       return 0
     fi
-    secret_manager_value="$("$normalizer" "$(sm_get "$sm_name" "$secret_manager_project")")"
+    secret_manager_value="$(sm_get "$sm_name" "$secret_manager_project")" || return 1
+    secret_manager_value="$("$normalizer" "$secret_manager_value")"
     select_environment_secret_value \
       "$ENV" "$secret_manager_value" "$env_value" "$kubernetes_value"
     return 0
@@ -281,7 +280,8 @@ echo ""
 
 # ── 0. Gitea SSH key (gateway volume mount — blocks Init if missing) ──────
 info "gitea-ssh-key"
-if kubectl get secret gitea-ssh-key -n "$K8S_NAMESPACE" >/dev/null 2>&1; then
+GITEA_SSH_KEY="$(kubernetes_stored_value gitea-ssh-key id_ed25519)"
+if [[ -n "$GITEA_SSH_KEY" ]]; then
   ok "gitea-ssh-key already exists"
 else
   info "  Generating SSH keypair for Gitea..."
@@ -315,22 +315,22 @@ ksecret mattermost-cloud-sql --from-literal=password="$MM_DB_PASSWORD"
 info "mattermost-gateway"
 set +u
 if [[ "$SECRET_SETUP_PHASE" == "launch" ]]; then
-  MM_ADMIN_USER="$(ksecret_key mattermost-gateway admin_user)"
-  MM_ADMIN_PASS="$(ksecret_key mattermost-gateway admin_pass)"
-  MM_ADMIN_PAT="$(ksecret_key mattermost-gateway admin_token)"
-  MM_ADMIN_PAT_ID="$(ksecret_key mattermost-gateway admin_token_id)"
-  MM_ADMIN_PAT_FINGERPRINT="$(ksecret_key mattermost-gateway admin_token_fingerprint)"
-  MM_TEAM_ID="$(ksecret_key mattermost-gateway team_id)"
-  MM_ADMIN_USER_ID="$(ksecret_key mattermost-gateway admin_user_id)"
+  MM_ADMIN_USER="$(kubernetes_stored_value mattermost-gateway admin_user)"
+  MM_ADMIN_PASS="$(kubernetes_stored_value mattermost-gateway admin_pass)"
+  MM_ADMIN_PAT="$(kubernetes_stored_value mattermost-gateway admin_token)"
+  MM_ADMIN_PAT_ID="$(kubernetes_stored_value mattermost-gateway admin_token_id)"
+  MM_ADMIN_PAT_FINGERPRINT="$(kubernetes_stored_value mattermost-gateway admin_token_fingerprint)"
+  MM_TEAM_ID="$(kubernetes_stored_value mattermost-gateway team_id)"
+  MM_ADMIN_USER_ID="$(kubernetes_stored_value mattermost-gateway admin_user_id)"
 else
-  MM_ADMIN_USER="${MM_ADMIN_USER:-$(ksecret_key mattermost-gateway admin_user)}"
+  MM_ADMIN_USER="${MM_ADMIN_USER:-$(kubernetes_stored_value mattermost-gateway admin_user)}"
   MM_ADMIN_USER="${MM_ADMIN_USER:-octogee-admin}"
-  MM_ADMIN_PASS="${MM_ADMIN_PASS:-$(ksecret_key mattermost-gateway admin_pass)}"
-  MM_ADMIN_PAT="$(ksecret_key mattermost-gateway admin_token)"
-  MM_ADMIN_PAT_ID="$(ksecret_key mattermost-gateway admin_token_id)"
-  MM_ADMIN_PAT_FINGERPRINT="$(ksecret_key mattermost-gateway admin_token_fingerprint)"
-  MM_TEAM_ID="${MM_TEAM_ID:-$(ksecret_key mattermost-gateway team_id)}"
-  MM_ADMIN_USER_ID="${MM_ADMIN_USER_ID:-$(ksecret_key mattermost-gateway admin_user_id)}"
+  MM_ADMIN_PASS="${MM_ADMIN_PASS:-$(kubernetes_stored_value mattermost-gateway admin_pass)}"
+  MM_ADMIN_PAT="$(kubernetes_stored_value mattermost-gateway admin_token)"
+  MM_ADMIN_PAT_ID="$(kubernetes_stored_value mattermost-gateway admin_token_id)"
+  MM_ADMIN_PAT_FINGERPRINT="$(kubernetes_stored_value mattermost-gateway admin_token_fingerprint)"
+  MM_TEAM_ID="${MM_TEAM_ID:-$(kubernetes_stored_value mattermost-gateway team_id)}"
+  MM_ADMIN_USER_ID="${MM_ADMIN_USER_ID:-$(kubernetes_stored_value mattermost-gateway admin_user_id)}"
 fi
 set -u
 if [[ "$SECRET_SETUP_PHASE" == "bootstrap" ]]; then
@@ -354,7 +354,7 @@ fi
 info "agent-control-router"
 AGENT_CONTROL_ROUTER_SM_KEY="agent-control-router-ed25519-${INTERNAL_SECRET_SUFFIX}"
 [[ "$ENV" == "custom" ]] && AGENT_CONTROL_ROUTER_SM_KEY="agent-control-router-ed25519-custom-${CUSTOM_NS}"
-AGENT_CONTROL_ROUTER_SECRET=$(sm_get "$AGENT_CONTROL_ROUTER_SM_KEY" "$SM_PROJECT" 2>/dev/null || echo "")
+AGENT_CONTROL_ROUTER_SECRET=$(sm_get "$AGENT_CONTROL_ROUTER_SM_KEY" "$SM_PROJECT")
 if [[ -z "$AGENT_CONTROL_ROUTER_SECRET" ]]; then
   AGENT_CONTROL_ROUTER_SECRET=$(openssl genpkey -algorithm ED25519)
   info "  Generated new agent-control-router secret — saving to Secret Manager..."
@@ -371,7 +371,7 @@ ksecret agent-control-router --from-literal=secret="$AGENT_CONTROL_ROUTER_SECRET
 info "byot-sync-internal"
 BYOT_SYNC_INTERNAL_SM_KEY="byot-sync-internal-ed25519-${INTERNAL_SECRET_SUFFIX}"
 [[ "$ENV" == "custom" ]] && BYOT_SYNC_INTERNAL_SM_KEY="byot-sync-internal-ed25519-custom-${CUSTOM_NS}"
-BYOT_SYNC_INTERNAL_SECRET=$(sm_get "$BYOT_SYNC_INTERNAL_SM_KEY" "$SM_PROJECT" 2>/dev/null || echo "")
+BYOT_SYNC_INTERNAL_SECRET=$(sm_get "$BYOT_SYNC_INTERNAL_SM_KEY" "$SM_PROJECT")
 if [[ -z "$BYOT_SYNC_INTERNAL_SECRET" ]]; then
   BYOT_SYNC_INTERNAL_SECRET=$(openssl genpkey -algorithm ED25519)
   info "  Generated new BYOT sync signing secret — saving to Secret Manager..."
@@ -387,7 +387,7 @@ ksecret byot-sync-internal --from-literal=secret="$BYOT_SYNC_INTERNAL_SECRET" --
 # ── 3. Gitea admin ────────────────────────────────────────────────────────
 info "gitea-admin"
 GITEA_ADMIN_PASSWORD_SM_KEY="gitea-admin-password-${INTERNAL_SECRET_SUFFIX}"
-GITEA_ADMIN_PASS=$(sm_get "$GITEA_ADMIN_PASSWORD_SM_KEY" "$SM_PROJECT" 2>/dev/null || echo "")
+GITEA_ADMIN_PASS=$(sm_get "$GITEA_ADMIN_PASSWORD_SM_KEY" "$SM_PROJECT")
 if [[ -z "$GITEA_ADMIN_PASS" ]]; then
   GITEA_ADMIN_PASS=$(openssl rand -base64 24 | tr -dc 'a-zA-Z0-9' | head -c 32)
   info "  Generated new Gitea admin password — saving to Secret Manager..."
@@ -406,8 +406,8 @@ info "gitea-credentials"
 GITEA_DB_PASS=$(sm_get "$TARGET_CLOUD_SQL_GITEA_PASSWORD_SECRET" "$SM_PROJECT")
 [[ -n "$GITEA_DB_PASS" ]] || fail "$TARGET_CLOUD_SQL_GITEA_PASSWORD_SECRET not in Secret Manager"
 
-EXISTING_SECRET_KEY=$(ksecret_key gitea-credentials secret-key)
-EXISTING_INTERNAL_TOKEN=$(ksecret_key gitea-credentials internal-token)
+EXISTING_SECRET_KEY=$(kubernetes_stored_value gitea-credentials secret-key)
+EXISTING_INTERNAL_TOKEN=$(kubernetes_stored_value gitea-credentials internal-token)
 
 if [[ -n "$EXISTING_SECRET_KEY" && -n "$EXISTING_INTERNAL_TOKEN" ]]; then
   info "  Reusing existing Gitea SECRET_KEY + INTERNAL_TOKEN (do not rotate — encrypts persisted data)"
@@ -428,7 +428,7 @@ ksecret gitea-credentials \
 # ── 5. Gitea API token (may not exist yet — created by setup-gitea.sh) ────
 info "gitea-token"
 GITEA_API_TOKEN_SM_KEY="gitea-api-token-${INTERNAL_SECRET_SUFFIX}"
-GIT_API_TOKEN=$(sm_get "$GITEA_API_TOKEN_SM_KEY" "$SM_PROJECT" 2>/dev/null || echo "")
+GIT_API_TOKEN=$(sm_get "$GITEA_API_TOKEN_SM_KEY" "$SM_PROJECT")
 if [[ -n "$GIT_API_TOKEN" ]]; then
   ksecret gitea-token --from-literal=token="$GIT_API_TOKEN"
 else
@@ -514,7 +514,7 @@ set +u
 TAVILY_API_KEY="${TAVILY_API_KEY:-}"
 TAVILY_COST_PER_CREDIT_USD="${TAVILY_COST_PER_CREDIT_USD:-0.008}"
 set -u
-[[ -z "$TAVILY_API_KEY" ]] && TAVILY_API_KEY=$(sm_get TAVILY_API_KEY octogee 2>/dev/null || echo "")
+[[ -z "$TAVILY_API_KEY" ]] && TAVILY_API_KEY=$(sm_get TAVILY_API_KEY octogee)
 if [[ -n "$TAVILY_API_KEY" ]]; then
   ksecret octogee-tavily \
     --from-literal=api_key="$TAVILY_API_KEY" \
@@ -547,9 +547,9 @@ voice_key_from_env() {
 voice_key_from_env MISTRAL_API_KEY "$MISTRAL_API_KEY"
 voice_key_from_env VOICE_STT_API_KEY "$VOICE_STT_API_KEY"
 voice_key_from_env VOICE_TTS_API_KEY "$VOICE_TTS_API_KEY"
-[[ -z "$MISTRAL_API_KEY" ]] && MISTRAL_API_KEY=$(sm_get MISTRAL_API_KEY "$FIREBASE_PROJECT" 2>/dev/null || echo "")
-[[ -z "$VOICE_STT_API_KEY" ]] && VOICE_STT_API_KEY=$(sm_get VOICE_STT_API_KEY "$FIREBASE_PROJECT" 2>/dev/null || echo "")
-[[ -z "$VOICE_TTS_API_KEY" ]] && VOICE_TTS_API_KEY=$(sm_get VOICE_TTS_API_KEY "$FIREBASE_PROJECT" 2>/dev/null || echo "")
+[[ -z "$MISTRAL_API_KEY" ]] && MISTRAL_API_KEY=$(sm_get MISTRAL_API_KEY "$FIREBASE_PROJECT")
+[[ -z "$VOICE_STT_API_KEY" ]] && VOICE_STT_API_KEY=$(sm_get VOICE_STT_API_KEY "$FIREBASE_PROJECT")
+[[ -z "$VOICE_TTS_API_KEY" ]] && VOICE_TTS_API_KEY=$(sm_get VOICE_TTS_API_KEY "$FIREBASE_PROJECT")
 # Without a Mistral key the platform OpenRouter key serves both halves (batch
 # Voxtral transcription + Kokoro/Voxtral speech through OpenRouter — the
 # zero-signup recipe in docs/operations/VOICE-TALK.md); the VOICE_* engine env
@@ -666,7 +666,7 @@ esac
 info "connect-state-secret"
 CONNECT_STATE_SM_KEY="connect-state-secret-${INTERNAL_SECRET_SUFFIX}"
 [[ "$ENV" == "custom" ]] && CONNECT_STATE_SM_KEY="connect-state-secret-custom-${CUSTOM_NS}"
-CONNECT_STATE_SECRET=$(sm_get "$CONNECT_STATE_SM_KEY" "$SM_PROJECT" 2>/dev/null || echo "")
+CONNECT_STATE_SECRET=$(sm_get "$CONNECT_STATE_SM_KEY" "$SM_PROJECT")
 if [[ -z "$CONNECT_STATE_SECRET" ]]; then
   CONNECT_STATE_SECRET=$(openssl rand -hex 32)
   info "  Generated new connect-state secret — saving to Secret Manager..."
@@ -680,9 +680,9 @@ ksecret connect-state-secret --from-literal=secret="$CONNECT_STATE_SECRET"
 # authorizes the fleet controller to mint and revoke opaque LLM broker tokens via
 # /internal/model-keys, and is never mounted into gateway pods.
 info "gateway-model-key-issuer"
-GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN=$(sm_get "GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN" "$FIREBASE_PROJECT" 2>/dev/null || echo "")
+GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN=$(sm_get "GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN" "$FIREBASE_PROJECT")
 if [[ -z "$GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN" ]]; then
-  EXISTING_MODEL_ISSUER=$(ksecret_key gateway-model-key-issuer bearer_token)
+  EXISTING_MODEL_ISSUER=$(kubernetes_stored_value gateway-model-key-issuer bearer_token)
   if [[ -n "$EXISTING_MODEL_ISSUER" ]]; then
     info "  Reusing existing GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN from K8s, back-filling Secret Manager"
     GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN="$EXISTING_MODEL_ISSUER"
@@ -706,9 +706,9 @@ ksecret gateway-model-key-issuer --from-literal=bearer_token="$GATEWAY_MODEL_KEY
 # the K8s secret; Functions read the Secret Manager copy via defineSecret — both
 # must carry the SAME value. Precedence: Secret Manager > existing K8s > generated.
 info "social-notification-bearer"
-SOCIAL_NOTIFICATION_BEARER=$(sm_get "SOCIAL_NOTIFICATION_BEARER_TOKEN" "$FIREBASE_PROJECT" 2>/dev/null || echo "")
+SOCIAL_NOTIFICATION_BEARER=$(sm_get "SOCIAL_NOTIFICATION_BEARER_TOKEN" "$FIREBASE_PROJECT")
 if [[ -z "$SOCIAL_NOTIFICATION_BEARER" ]]; then
-  EXISTING_SNB=$(ksecret_key social-notification-bearer bearer-token)
+  EXISTING_SNB=$(kubernetes_stored_value social-notification-bearer bearer-token)
   if [[ -n "$EXISTING_SNB" ]]; then
     info "  Reusing existing social bearer from K8s, back-filling Secret Manager"
     SOCIAL_NOTIFICATION_BEARER="$EXISTING_SNB"
@@ -746,10 +746,8 @@ persist_sm_file() {
 FLEET_PRIVATE_TMP=$(mktemp "$KEY_DIR/fleet.XXXXXX")
 FLEET_PUBLIC_TMP=$(mktemp "$KEY_DIR/fleet.XXXXXX")
 FLEET_DERIVED_PUBLIC_TMP=$(mktemp "$KEY_DIR/fleet.XXXXXX")
-gcloud secrets versions access latest --secret=FLEET_CONTROLLER_PRIVATE_KEY \
-  --project="$FIREBASE_PROJECT" > "$FLEET_PRIVATE_TMP" 2>/dev/null || true
-gcloud secrets versions access latest --secret=FLEET_CONTROLLER_PUBLIC_KEY \
-  --project="$FIREBASE_PROJECT" > "$FLEET_PUBLIC_TMP" 2>/dev/null || true
+sm_get FLEET_CONTROLLER_PRIVATE_KEY "$FIREBASE_PROJECT" > "$FLEET_PRIVATE_TMP"
+sm_get FLEET_CONTROLLER_PUBLIC_KEY "$FIREBASE_PROJECT" > "$FLEET_PUBLIC_TMP"
 
 if [[ ! -s "$FLEET_PRIVATE_TMP" ]]; then
   info "  First install — generating FLEET_CONTROLLER_PRIVATE_KEY, saving to Secret Manager ($FIREBASE_PROJECT)"
@@ -858,7 +856,7 @@ info "invite-secret"
 set +u
 INVITE_SECRET="${INVITE_SECRET:-}"
 set -u
-[[ -z "$INVITE_SECRET" ]] && INVITE_SECRET=$(sm_get INVITE_SECRET "$FIREBASE_PROJECT" 2>/dev/null || echo "")
+[[ -z "$INVITE_SECRET" ]] && INVITE_SECRET=$(sm_get INVITE_SECRET "$FIREBASE_PROJECT")
 [[ -z "$INVITE_SECRET" ]] && warn "INVITE_SECRET not found — invite links will fail until configured"
 ksecret invite-secret --from-literal=secret="${INVITE_SECRET:-placeholder}"
 

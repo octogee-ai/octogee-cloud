@@ -67,6 +67,9 @@ func renderedRequests(t *testing.T, values ...string) podRequests {
 }
 
 func TestGatewayCostCoversEveryContainerThePodRequests(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
 	for _, class := range []string{"shared", "isolated"} {
 		for _, tier := range []string{"s", "m", "l"} {
 			for _, home := range []int{0, 4, 6} {
