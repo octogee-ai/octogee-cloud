@@ -119,7 +119,13 @@ func TestTheResolverBuildsInARelativeTemporaryDirectory(t *testing.T) {
 	if err := os.Mkdir(scratch, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	run.Path, run.Env["TMPDIR"], run.Env["GOTMPDIR"] = scripttest.Path(resolver), "scratch", t.TempDir()
+	run.Path = scripttest.Path(resolver)
+	run.Tools = map[string]func(scripttest.Call) scripttest.Reply{"mktemp": func(scripttest.Call) scripttest.Reply {
+		if err := os.Mkdir(filepath.Join(scratch, "build"), 0o700); err != nil {
+			return scripttest.Fail(err.Error())
+		}
+		return scripttest.Out("scratch/build\n")
+	}}
 	if got := run.Run(t).Succeeded(t).Stdout; got != want {
 		t.Errorf("printed %q", got)
 	}
