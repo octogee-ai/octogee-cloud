@@ -52,7 +52,7 @@ exec sleep 120
 
 type user struct {
 	id, name, assigned, mounted string
-	settled                     bool // whether Fleet reported it as pending once
+	inspected                   int // how often since its last move; at first it is pending
 }
 
 type gateway struct {
@@ -111,8 +111,9 @@ type cluster struct {
 // faults are the ways in which a platform can be broken.
 type faults struct {
 	ends           map[string]operation // how the operation with this ID ends
-	neverReady     int                  // the start that never marks its identities ready
+	neverReady     int                  // the start after which the identities are never ready
 	homeLost       bool
+	homeKept       bool // after retirement
 	unreadable     bool // marker files
 	noStore        string
 	keepsArchived  bool
@@ -220,9 +221,11 @@ func (c *cluster) start(g *gateway) {
 	if g.files == nil || c.homeLost {
 		g.files = map[string]string{}
 	}
-	g.files[bootFile] = fmt.Sprintf("%s start %d", g.id, g.starts)
 	if c.neverReady != g.starts {
+		g.files[bootFile] = fmt.Sprintf("%s start %d", g.id, g.starts)
 		g.files[readyFile] = g.files[bootFile]
+	} else if g.starts == 1 {
+		g.files[bootFile] = "started"
 	}
 	if g.agents == nil || !c.keepsArchived {
 		g.agents = c.roster(owner)
@@ -298,12 +301,15 @@ func (c *cluster) fleet(request call) reply {
 		return respond(nil)
 	case "user assign":
 		user := c.user(subject)
+		if c.gateway(request.Flag("--to")).heartbeats < 2 {
+			c.Errorf("assigned %s before the release of %s was live", subject, request.Flag("--to"))
+		}
 		user.assigned, user.mounted = request.Flag("--to"), request.Flag("--to")
 		return respond(nil)
 	case "user inspect":
 		user, status := c.user(subject), "complete"
-		if !user.settled {
-			user.settled, status = true, "pending"
+		if user.inspected++; user.inspected == 1 {
+			status = "pending"
 		}
 		return c.answer(object{"user": object{"id": user.id, "name": user.name, "provisioningStatus": status, "mountedGatewayId": user.mounted}})
 	case "user issue-passwords":
@@ -343,7 +349,7 @@ func (c *cluster) fleet(request call) reply {
 		return scripttest.Fail("gateway " + subject + " still has mounted users")
 	case command == "gateway retire":
 		// A failed retirement can still have removed the pod and the home.
-		g.up, g.bound = false, false
+		g.up, g.bound = false, c.homeKept
 		return respond(object{"operationId": c.begin(nil)})
 	default:
 		c.Errorf("unexpected: %s", request)
@@ -355,7 +361,7 @@ func (c *cluster) migrate(request call, u *user, respond func(object) reply) rep
 	if target := request.Flag("--to"); target != "" {
 		source := c.gateway(u.mounted)
 		return respond(object{"operationId": c.begin(func() {
-			u.mounted, u.settled = target, false
+			u.mounted, u.inspected = target, 0
 			source.heartbeats = -2 // its next heartbeat still lists the user
 		})})
 	}
@@ -370,7 +376,7 @@ func (c *cluster) migrate(request call, u *user, respond func(object) reply) rep
 	g := &gateway{id: fmt.Sprintf("b-%s-%d", u.name, len(c.gateways)), isolated: true, users: []string{u.name}, log: c.gatewayLog, prev: c.previousLog, err: c.gatewayError}
 	c.gateways = append(c.gateways, g)
 	c.start(g)
-	return respond(object{"gatewayId": g.id, "operationId": c.begin(func() { u.mounted, u.settled = g.id, false })})
+	return respond(object{"gatewayId": g.id, "operationId": c.begin(func() { u.mounted, u.inspected = g.id, 0 })})
 }
 
 func (c *cluster) listing() []object {
@@ -420,6 +426,9 @@ func (c *cluster) kubectl(request call) reply {
 	case request.Has("exec", "gitea admin user must-change-password --unset"), request.Has("rollout status"):
 		return reply{}
 	case request.Has("exec", "/bin/sh -ec"):
+		if named("exec ").probes%2 != 0 {
+			return reply{} // its container is not ready
+		}
 		return scripttest.Out(c.supervisor + "\n")
 	case request.Has("exec"):
 		return c.file(request, named("deployment/octogee-gateway-"))

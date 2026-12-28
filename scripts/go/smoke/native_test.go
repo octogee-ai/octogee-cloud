@@ -64,6 +64,9 @@ func TestTheNativeCheckProvesTheBuiltProvisionerServesBothGatewayKinds(t *testin
 	c.native("verify", c.state, "isolated").Refused(t, "Incomplete native gateway coverage")
 	c.smoke(isolatedSmoke).Succeeded(t)
 	c.native("verify", c.state, "isolated").Succeeded(t)
+	receipts := filepath.Join(c.state, "native-mounts.jsonl")
+	nodetest.Write(t, receipts, strings.ReplaceAll(nodetest.Read(t, receipts), `"kind":"shared"`, `"kind":"other"`), 0o600)
+	c.native("verify", c.state, "isolated").Refused(t, "Incomplete native gateway coverage")
 
 	unreplaced := overlaid(t)
 	unreplaced.samePod = true

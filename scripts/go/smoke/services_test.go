@@ -25,6 +25,7 @@ type services struct {
 	replies func(prompt object) []object                     // instead of the agent's reply
 	before  func(session string) []object                    // Activity from before the prompt
 	during  func(session, prompt, message string) []object   // Activity instead of one run that answers the prompt
+	outage  bool                                             // chat cannot answer who may read the project channel
 	hangUp  bool                                             // the Activity socket closes at the prompt
 	ticket  func(object)                                     // changes an Activity ticket
 	open    func(resource string, revoked bool) bool         // access that is not refused
@@ -238,6 +239,9 @@ func (c *cluster) thread(selected func(object) bool) object {
 }
 
 func (c *cluster) read(name, channel string, selected func(object) bool) (int, any) {
+	if c.outage && strings.HasPrefix(channel, "general-") {
+		return 500, nil
+	}
 	if !c.reads(name, channel) {
 		return 403, nil
 	}
@@ -259,6 +263,9 @@ func (c *cluster) post(r request) (int, any) {
 	provider, name, _ := strings.Cut(strings.TrimPrefix(c.pinned, `{"freeTierModelRef":"platform-`), "/")
 	name, _, _ = strings.Cut(name, `"`)
 	user := c.user(r.user)
+	if user.inspected < 2 {
+		c.Errorf("%s asked before %s mounted them", r.user, user.mounted)
+	}
 	c.did("%s asked on %s", r.user, user.mounted)
 	call := object{"owner": user.id, "gatewayId": user.mounted, "createdAt": now + 1000, "provider": provider, "model": name, "upstreamStatus": 200, "totalTokens": 120, "costUsd": 0.000125}
 	if c.model != nil {
