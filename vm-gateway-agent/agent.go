@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2371,18 +2372,36 @@ func prunePrelaunchAnchorsOnGatewayMove(afs AgentFs, openclawDir string) error {
 	return nil
 }
 
+var errBootDiskHeadroom = errors.New("boot disk needs at least 16 GiB free before pulling an image")
+
 func assertBootDiskHeadroom(deps *VmAgentDeps) (int64, error) {
 	boot, err := deps.Fs.DiskUsage("/")
 	if err != nil {
 		return 0, err
 	}
 	if boot.FreeBytes < MinBootDiskFreeBytes {
-		return 0, errors.New("boot disk needs at least 16 GiB free before pulling an image")
+		return 0, errBootDiskHeadroom
 	}
 	return boot.FreeBytes, nil
 }
 
-func ensureImages(ctx context.Context, deps *VmAgentDeps, images []string) error {
+func makeBootDiskHeadroom(ctx context.Context, deps *VmAgentDeps, wanted []string) (int64, error) {
+	freeBytes, err := assertBootDiskHeadroom(deps)
+	if !errors.Is(err, errBootDiskHeadroom) {
+		return freeBytes, err
+	}
+	removed, removeErr := RemoveUnusedImagesExcept(ctx, deps.Engine, wanted)
+	if removeErr != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] image reclaim before pulling failed: %s", removeErr.Error()))
+	}
+	if removed == 0 {
+		return 0, err
+	}
+	deps.Log(fmt.Sprintf("[vm-agent] removed %d unused image(s) to make room before pulling", removed))
+	return assertBootDiskHeadroom(deps)
+}
+
+func ensureImages(ctx context.Context, deps *VmAgentDeps, images, wanted []string) error {
 	var missing []string
 	for _, img := range images {
 		has, err := HasImmutableImage(ctx, deps.Engine, img)
@@ -2396,7 +2415,7 @@ func ensureImages(ctx context.Context, deps *VmAgentDeps, images []string) error
 	if len(missing) == 0 {
 		return nil
 	}
-	freeBytes, err := assertBootDiskHeadroom(deps)
+	freeBytes, err := makeBootDiskHeadroom(ctx, deps, wanted)
 	if err != nil {
 		return err
 	}
@@ -2435,7 +2454,7 @@ func ensureImages(ctx context.Context, deps *VmAgentDeps, images []string) error
 	}
 	for i, img := range missing {
 		if i > 0 {
-			if _, err := assertBootDiskHeadroom(deps); err != nil {
+			if _, err := makeBootDiskHeadroom(ctx, deps, wanted); err != nil {
 				return err
 			}
 		}
@@ -2528,7 +2547,8 @@ func runPlanInit(ctx context.Context, deps *VmAgentDeps, initSpec *DockerContain
 }
 
 func applyBundle(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, plan BundlePlan, preflight, prepareVolumes func() error) error {
-	if err := ensureImages(ctx, deps, ImagesToPull(bundle)); err != nil {
+	images := ImagesToPull(bundle)
+	if err := ensureImages(ctx, deps, images, images); err != nil {
 		return err
 	}
 	if preflight != nil {
@@ -2649,7 +2669,7 @@ func applyServices(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 			}
 		}
 	}
-	if err := ensureImages(ctx, deps, imgs); err != nil {
+	if err := ensureImages(ctx, deps, imgs, ImagesToPull(bundle)); err != nil {
 		return err
 	}
 	if preflight != nil {
@@ -3156,7 +3176,7 @@ func refreshTokensIfDue(
 
 func convergeUnboundStandby(ctx context.Context, deps *VmAgentDeps, state VmAgentState) (VmAgentState, error) {
 	if len(deps.PrefetchImages) > 0 {
-		if err := ensureImages(ctx, deps, deps.PrefetchImages); err != nil {
+		if err := ensureImages(ctx, deps, deps.PrefetchImages, deps.PrefetchImages); err != nil {
 			return state, err
 		}
 	}
@@ -3752,7 +3772,7 @@ func prefetchStandbyImages(ctx context.Context, deps *VmAgentDeps, images []stri
 	if len(images) == 0 {
 		return false
 	}
-	if err := ensureImages(ctx, deps, images); err != nil {
+	if err := ensureImages(ctx, deps, images, slices.Concat(deps.PrefetchImages, images)); err != nil {
 		deps.Log(fmt.Sprintf("[vm-agent] warm standby image prefetch failed: %s", err.Error()))
 		return false
 	}

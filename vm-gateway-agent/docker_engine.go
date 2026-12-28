@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -244,10 +246,10 @@ func assertDockerOK(resp *DockerResponse, what string, allowed ...int) error {
 
 var immutableImageRefRe = regexp.MustCompile(`^(.*)@(sha256:[a-f0-9]{64})$`)
 
-func HasImmutableImage(ctx context.Context, engine DockerEngine, imageRef string) (bool, error) {
+func immutableImageReference(imageRef string) (string, bool) {
 	match := immutableImageRefRe.FindStringSubmatch(imageRef)
 	if match == nil {
-		return false, nil
+		return "", false
 	}
 	namePart := match[1]
 	digest := match[2]
@@ -257,7 +259,14 @@ func HasImmutableImage(ctx context.Context, engine DockerEngine, imageRef string
 	if tag > slash {
 		repository = namePart[:tag]
 	}
-	reference := repository + "@" + digest
+	return repository + "@" + digest, true
+}
+
+func HasImmutableImage(ctx context.Context, engine DockerEngine, imageRef string) (bool, error) {
+	reference, ok := immutableImageReference(imageRef)
+	if !ok {
+		return false, nil
+	}
 	resp, err := engine.Request(ctx, http.MethodGet, "/images/"+encodeURIComponent(reference)+"/json", nil, nil)
 	if err != nil {
 		return false, err
@@ -334,9 +343,10 @@ type ContainerHostConfigView struct {
 }
 
 type ContainerSummary struct {
-	ID     string            `json:"Id"`
-	Names  []string          `json:"Names"`
-	Labels map[string]string `json:"Labels"`
+	ID      string            `json:"Id"`
+	ImageID string            `json:"ImageID"`
+	Names   []string          `json:"Names"`
+	Labels  map[string]string `json:"Labels"`
 }
 
 type ContainerInspection struct {
@@ -535,4 +545,94 @@ func PruneUnusedImages(ctx context.Context, engine DockerEngine) (ImagePruneResu
 		ImagesDeleted:  deleted,
 		SpaceReclaimed: body.SpaceReclaimed,
 	}, nil
+}
+
+func RemoveUnusedImagesExcept(ctx context.Context, engine DockerEngine, wanted []string) (int, error) {
+	resp, err := engine.Request(ctx, http.MethodGet, "/images/json", nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	if err := assertDockerOK(resp, "list images"); err != nil {
+		return 0, err
+	}
+	images, err := decodeDockerBody[[]struct {
+		ID          string   `json:"Id"`
+		RepoTags    []string `json:"RepoTags"`
+		RepoDigests []string `json:"RepoDigests"`
+	}](resp)
+	if err != nil {
+		return 0, err
+	}
+	keep := make(map[string]bool)
+	for _, imageRef := range wanted {
+		id, err := localImageID(ctx, engine, imageRef)
+		if err != nil {
+			return 0, err
+		}
+		keep[id] = true
+	}
+	containers, err := ListContainers(ctx, engine, true)
+	if err != nil {
+		return 0, err
+	}
+	for _, container := range containers {
+		keep[container.ImageID] = true
+	}
+	removed := 0
+	var errs []error
+	for _, image := range images {
+		if keep[image.ID] {
+			continue
+		}
+		// Without force, Docker refuses to delete an image by ID while several repositories name it.
+		refs := slices.Concat(image.RepoTags, image.RepoDigests)
+		if len(refs) == 0 {
+			refs = []string{image.ID}
+		}
+		if err := removeImageReferences(ctx, engine, refs); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		removed++
+	}
+	return removed, errors.Join(errs...)
+}
+
+func removeImageReferences(ctx context.Context, engine DockerEngine, refs []string) error {
+	for _, ref := range refs {
+		resp, err := engine.Request(ctx, http.MethodDelete, "/images/"+encodeURIComponent(ref), nil, nil)
+		if err != nil {
+			return err
+		}
+		if err := assertDockerOK(resp, "remove image "+ref, http.StatusNotFound); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func localImageID(ctx context.Context, engine DockerEngine, imageRef string) (string, error) {
+	if reference, ok := immutableImageReference(imageRef); ok {
+		imageRef = reference
+	}
+	resp, err := engine.Request(ctx, http.MethodGet, "/images/"+encodeURIComponent(imageRef)+"/json", nil, nil)
+	if err != nil {
+		return "", err
+	}
+	if resp.Status == http.StatusNotFound {
+		return "", nil
+	}
+	if err := assertDockerOK(resp, "inspect "+imageRef); err != nil {
+		return "", err
+	}
+	body, err := decodeDockerBody[struct {
+		ID string `json:"Id"`
+	}](resp)
+	if err != nil {
+		return "", err
+	}
+	if body.ID == "" {
+		return "", fmt.Errorf("inspect %s: no image ID", imageRef)
+	}
+	return body.ID, nil
 }
