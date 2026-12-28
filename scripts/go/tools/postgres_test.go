@@ -125,7 +125,7 @@ func writeCheckout(t *testing.T, root, scheduler string) {
 func TestRunsEveryDatabaseSuiteOnAPrivateServer(t *testing.T) {
 	run := checkDatabase(t, func(*database) {})
 	run.Succeeded(t)
-	run.Ordered(t, "git init", "corepack pnpm", "emit-ddl", "npm test --", "octogee_ci_pin_roll", "go test -race")
+	run.Ordered(t, "git init", "corepack pnpm", "emit-ddl", "npm test --", "go test -race", "octogee_ci_pin_roll", "^TestNativeState")
 	var specs, ran []string
 	err := filepath.WalkDir(scripttest.Path("core/src"), func(path string, _ fs.DirEntry, err error) error {
 		if strings.HasSuffix(path, ".integration.spec.ts") {
@@ -162,6 +162,12 @@ func TestRunsEveryDatabaseSuiteOnAPrivateServer(t *testing.T) {
 			t.Errorf("the suites of %s did not run", module)
 		}
 	}
+	for _, call := range run.Matching("go test", "^TestNativeState") {
+		dsn, err := url.Parse(call.Getenv("OCTOGEE_TEST_POSTGRES_DSN"))
+		if err != nil || dsn.User.Username() != "octogee_ci_gateway" || dsn.Path != "/octogee_ci_pin_roll" || call.Getenv("OCTOGEE_TEST_OPENCLAW_CHECKOUT") != filepath.Join(run.directory, "native") || !call.Has("-count=1") {
+			t.Errorf("%s uses the database %s and the OpenClaw source %q", call, dsn, call.Getenv("OCTOGEE_TEST_OPENCLAW_CHECKOUT"))
+		}
+	}
 	fleet := run.Matching("go test", "./internal/controller", "./cmd/qualify-store-catalog")
 	if len(fleet) != 1 || fleet[0].Getenv("OCTOGEE_TEST_RESET_HOST") != filepath.Join(run.directory, "socket") || len(run.Matching("createdb", "octogee_ci_reset")) != 1 {
 		t.Errorf("the reset script has no database of its own: %v", fleet)
@@ -185,6 +191,9 @@ func TestSplitsTheDatabaseSuitesAcrossJobs(t *testing.T) {
 		}
 		slices.Sort(got)
 		slices.Sort(want)
+		if rolls := len(run.Matching("go test", "^TestNativeState")); (rolls == 1) != slices.Contains(want, "fleet-controller/go") {
+			t.Errorf("--only=%s ran the state roll %d times", only, rolls)
+		}
 		if !slices.Equal(got, want) {
 			t.Errorf("--only=%s ran the suites of %q, want %q", only, got, want)
 		}
@@ -203,7 +212,7 @@ func TestReportsEveryDatabaseFailureAndStillStopsTheServer(t *testing.T) {
 		"no native schemas": {func(d *database) { d.fails = "emit-ddl" }, "emit-ddl", false},
 		"suite failure":     {func(d *database) { d.fails = "./internal/adminapi" }, "Go fleet PostgreSQL integration failed", true},
 		"scheduler wording": {func(d *database) { d.scheduler = "`Cron migration is ${row.status}`" }, "no longer produces", true},
-		"pin roll failure":  {func(d *database) { d.fails = "openclaw-state-pin-roll.spec.ts" }, "PostgreSQL state pin-roll failed", true},
+		"pin roll failure":  {func(d *database) { d.fails = "^TestNativeState" }, "PostgreSQL state pin-roll failed", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			run := checkDatabase(t, test.change)
@@ -216,7 +225,7 @@ func TestReportsEveryDatabaseFailureAndStillStopsTheServer(t *testing.T) {
 				t.Errorf("ran %v TypeScript and Go suites, want %v", got, want)
 			}
 			if test.suites {
-				run.Ordered(t, "openclaw-state-pin-roll", "DROP DATABASE IF EXISTS octogee_ci_pin_roll", "DROP ROLE IF EXISTS octogee_ci_gateway")
+				run.Ordered(t, "^TestNativeState", "DROP DATABASE IF EXISTS octogee_ci_pin_roll", "DROP ROLE IF EXISTS octogee_ci_gateway")
 			}
 		})
 	}

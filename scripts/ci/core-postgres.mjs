@@ -64,9 +64,7 @@ function emitNativeDdl(directory, checkout, run, env) {
   return file;
 }
 
-function runStatePinRollCheck({ bin, connection, directory, socket, checkout, env, run }) {
-  const testsVitest = join(root, "tests/node_modules/vitest/vitest.mjs");
-  const coreVitest = join(root, "core/node_modules/vitest/vitest.mjs");
+function runStatePinRollCheck({ bin, connection, socket, checkout, env, run }) {
   let createdRole = false;
   let createdDb = false;
   try {
@@ -77,17 +75,10 @@ function runStatePinRollCheck({ bin, connection, directory, socket, checkout, en
     createdRole = true;
     const gatewayDsn = new URL("postgresql://octogee_ci_gateway@localhost/octogee_ci_pin_roll");
     gatewayDsn.searchParams.set("host", socket);
-    const pinRollEnv = {
-      ...env,
-      OCTOGEE_TEST_POSTGRES_DSN: gatewayDsn.href,
-      OCTOGEE_TEST_OPENCLAW_CHECKOUT: checkout,
-    };
-    const pinRollConfig = join(directory, "pin-roll.vitest.mjs");
-    writeFileSync(pinRollConfig, 'export default { test: { environment: "node", include: ["tests/specs/openclaw-state-pin-roll.spec.ts"] } };\n');
-    const pinRollCommand = existsSync(testsVitest)
-      ? { cwd: join(root, "tests"), args: [testsVitest, "run", "--root", join(root, "tests"), "specs/openclaw-state-pin-roll.spec.ts"] }
-      : { cwd: join(root, "core"), args: [coreVitest, "run", "--config", pinRollConfig, "--root", root, "tests/specs/openclaw-state-pin-roll.spec.ts"] };
-    run(process.execPath, pinRollCommand.args, { cwd: pinRollCommand.cwd, env: pinRollEnv });
+    run("go", ["test", "-timeout", "300s", "-count=1", "-run", "^TestNativeState", "./internal/runtimerestore"], {
+      cwd: join(root, "gateway-supervisor/go"),
+      env: { ...env, OCTOGEE_TEST_POSTGRES_DSN: gatewayDsn.href, OCTOGEE_TEST_OPENCLAW_CHECKOUT: checkout },
+    });
   } finally {
     try {
       if (createdDb) {
@@ -118,14 +109,13 @@ function parseMode(only) {
   throw new Error(`Unsupported core-postgres mode: ${only}`);
 }
 
-function runTsPostgresSuites({ failures, checkout, suites, directory, bin, connection, socket, env, run }) {
+function runTsPostgresSuites({ failures, checkout, suites, env, run }) {
   recordStepFailure(failures, "Pinned scheduler messages", () => checkPinnedSchedulerMessages(root, checkout));
   recordStepFailure(failures, "PostgreSQL integration failed", () =>
     run("npm", ["test", "--", ...suites, "--maxWorkers=3"], { cwd: join(root, "core"), env }));
-  recordStepFailure(failures, "PostgreSQL state pin-roll failed", () => runStatePinRollCheck({ bin, connection, directory, socket, checkout, env, run }));
 }
 
-function runGoPostgresSuites({ failures, env, run, runGoFleet = true, runGoOther = true }) {
+function runGoPostgresSuites({ failures, bin, connection, socket, checkout, env, run, runGoFleet = true, runGoOther = true }) {
   if (runGoOther) {
     recordStepFailure(failures, "Go core PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "./..."], { cwd: join(root, "core/go"), env }));
   }
@@ -133,6 +123,7 @@ function runGoPostgresSuites({ failures, env, run, runGoFleet = true, runGoOther
     // Go applies this limit to the entire package. The controller race suite simulates
     // hours of restart and recovery ticks against PostgreSQL, so independent tests run in parallel.
     recordStepFailure(failures, "Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "600s", "-count=1", "-run", "^TestPostgres", "./internal/controller", "./internal/adminapi", "./internal/migration", "./cmd/qualify-store-catalog"], { cwd: join(root, "fleet-controller/go"), env: { ...env, OCTOGEE_TEST_RESET_HOST: new URL(env.OCTOGEE_TEST_POSTGRES_DSN).searchParams.get("host") } }));
+    recordStepFailure(failures, "PostgreSQL state pin-roll failed", () => runStatePinRollCheck({ bin, connection, socket, checkout, env, run }));
   }
   if (runGoOther) {
     recordStepFailure(failures, "Go platform API PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "-run", "^TestPostgres", "./internal/...", "./cmd/octogee-api"], { cwd: join(root, "platform-api/go"), env }));
@@ -195,8 +186,8 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
     const checkout = only === "go-other" ? "" : prepareNativeCheckout(directory, run, env);
     if (runGoFleet) env.OCTOGEE_TEST_NATIVE_AGENT_DDL = emitNativeDdl(directory, checkout, run, env);
     const failures = [];
-    if (runTs) runTsPostgresSuites({ failures, checkout, suites, directory, bin, connection, socket, env, run });
-    if (runGoFleet || runGoOther) runGoPostgresSuites({ failures, env, run, runGoFleet, runGoOther });
+    if (runTs) runTsPostgresSuites({ failures, checkout, suites, env, run });
+    if (runGoFleet || runGoOther) runGoPostgresSuites({ failures, bin, connection, socket, checkout, env, run, runGoFleet, runGoOther });
     if (failures.length) throw new Error(failures.join("\n"));
   } finally {
     stopPrivateCluster({ started, data, directory, server });

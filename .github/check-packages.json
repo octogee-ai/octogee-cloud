@@ -113,12 +113,6 @@
       "run": "cd platform-api/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -count=1 -timeout 120s ./...\n"
     },
     {
-      "name": "tests",
-      "installs": "core scripts shared tests",
-      "helm": true,
-      "run": "cd tests\npnpm run typecheck\npnpm test\n"
-    },
-    {
       "name": "release-artifacts",
       "installs": "shared core core-testing scripts",
       "helm": true,
