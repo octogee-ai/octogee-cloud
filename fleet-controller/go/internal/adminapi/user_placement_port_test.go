@@ -392,3 +392,81 @@ func TestPostgresOperatorParkWaitsForAMoveInFlight(t *testing.T) {
 		})
 	}
 }
+
+func TestPostgresFirstPlacementRefusesASignupOrGatewayThatIsNotFree(t *testing.T) {
+	const uid, target = "uid-new", "shared-target"
+	path := "/users/" + uid + "/first-placement"
+	place := func(p *userPlacementPort, limit string) (int, map[string]any) {
+		return p.call("POST", path, `{"gatewayId":"`+target+`","slug":"newcomer","expectedTargetUsersAtMost":`+limit+`}`)
+	}
+	seat := func(p *userPlacementPort, gateway string, names ...string) {
+		for _, name := range names {
+			p.user("uid-"+name, name, gateway, nil)
+		}
+	}
+	lease := func(status string) placementRow {
+		return placementRow{"leaseId": "lease-1", "generation": 1, "status": status, "cause": "run-start", "builderSlug": "newcomer", "entitlementTier": "default", "sizingTier": "s", "requestedAt": 1}
+	}
+	for _, tc := range []struct {
+		name, limit, reason string
+		change              func(*userPlacementPort)
+	}{
+		{"held by an operator", "0", "initial-placement-blocked", func(p *userPlacementPort) {
+			p.check(p.db.Users.Patch(t.Context(), uid, placementRow{"openclaw": placementRow{"managedBy": "operator"}}, nil))
+		}},
+		{"active lease", "0", "initial-placement-blocked", func(p *userPlacementPort) { p.lease(uid, lease("active")) }},
+		{"migration fence", "0", "initial-placement-blocked", func(p *userPlacementPort) {
+			p.check(p.db.Users.SetFence(t.Context(), uid, "migration", placementRow{"operationId": "move-1"}, "absent"))
+		}},
+		{"operation in flight", "0", "initial-placement-blocked", func(p *userPlacementPort) {
+			p.operation("move-1", placementRow{"kind": "migrate-user", "status": "pending", "createdAt": 1, "inputUid": uid, "input": placementRow{"uid": uid}})
+		}},
+		{"own isolated gateway", "0", "initial-placement-blocked", func(p *userPlacementPort) { p.isolated("builder-new", uid, "newcomer", nil) }},
+		{"assigned to another gateway", "0", "assigned-elsewhere", func(p *userPlacementPort) { p.assignment("shared-other", uid, "newcomer", "serving", 0) }},
+		{"load grew after selection", "0", "gateway-load-changed", func(p *userPlacementPort) { seat(p, target, "bob") }},
+		{"user moving in", "0", "gateway-load-changed", func(p *userPlacementPort) {
+			seat(p, "shared-other", "bob")
+			p.operation("move-in", placementRow{"kind": "migrate-user", "status": "pending", "createdAt": 1, "inputUid": "uid-bob", "input": placementRow{"uid": "uid-bob", "toGatewayId": target}})
+		}},
+		{"full whatever load the caller allows", "100", "gateway-at-capacity", func(p *userPlacementPort) {
+			p.check(p.db.Config.PatchOrchestrator(t.Context(), placementRow{"sharedGatewayAutoscaling": placementRow{"enabled": true, "buildersPerGateway": 2}}, ""))
+			seat(p, target, "bob", "cora")
+		}},
+		{"target being drained", "0", "gateway-not-ready", func(p *userPlacementPort) {
+			p.check(p.db.Gateways.PatchRoot(t.Context(), target, placementRow{"desiredStatus": "draining"}, nil))
+		}},
+		{"old Kubernetes reading", "0", "gateway-not-ready", func(p *userPlacementPort) {
+			p.check(p.db.FleetRegistry.Patch(t.Context(), target, placementRow{"kubernetes": placementRow{"status": "ready", "observedAt": p.now - 200_000, "totalPods": 1, "readyPods": 1}}, nil))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newUserPlacementPort(t)
+			p.placeable(target)
+			p.root("shared-other", nil)
+			p.user(uid, "newcomer", "", nil)
+			tc.change(p)
+			before, err := p.db.Users.Get(t.Context(), uid)
+			p.check(err)
+			status, body := place(p, tc.limit)
+			if status != 409 || body["code"] != "precondition-failed" || body["reasonCode"] != tc.reason {
+				t.Errorf("%d %v", status, body)
+			}
+			after, err := p.db.Users.Get(t.Context(), uid)
+			p.check(err)
+			seat, err := p.db.Gateways.GetAssignment(t.Context(), target, uid)
+			p.check(err)
+			if seat != nil || !reflect.DeepEqual(before, after) {
+				t.Errorf("a refused signup was placed: %+v", seat)
+			}
+		})
+	}
+	t.Run("free signup", func(t *testing.T) {
+		p := newUserPlacementPort(t)
+		p.placeable(target)
+		p.user(uid, "newcomer", "", nil)
+		p.lease(uid, lease("parked"))
+		if status, body := place(p, "0"); status != 202 || body["outcome"] != "assigned" {
+			t.Errorf("%d %v", status, body)
+		}
+	})
+}

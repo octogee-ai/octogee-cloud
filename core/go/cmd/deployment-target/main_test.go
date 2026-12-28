@@ -62,7 +62,9 @@ func refused(t *testing.T, registry, want string, args ...string) {
 func TestATargetIsSelectedByExactlyOneKnownName(t *testing.T) {
 	for want, args := range map[string][]string{
 		"Exactly one of --environment or --target is required": {},
-		"Exactly one of": {"--environment=prod", "--target=prod-central"},
+		"Exactly one of":                             {"--environment=prod", "--target=prod-central"},
+		"--environment is given twice":               {"--environment=test", "--environment=prod"},
+		"--target is given twice":                    {"--target=test-central", "--target=prod-central"},
 		"Unknown deployment environment: build-week": {"--environment=build-week"},
 		"Unknown deployment target: prod-west":       {"--target=prod-west"},
 		"Unknown argument: --west":                   {"--environment=prod", "--west"},

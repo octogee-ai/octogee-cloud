@@ -11,6 +11,7 @@ done
 root=$(cd -P "$(dirname "$script")/../.." && pwd)
 export OCTOGEE_DEPLOYMENT_TARGETS="${OCTOGEE_DEPLOYMENT_TARGETS:-$root/core/src/deployment-targets.json}"
 binary_dir=$(mktemp -d)
+binary_dir=$(cd "$binary_dir" && pwd)
 trap 'rm -f "$binary_dir/deployment-target"; rmdir "$binary_dir"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
