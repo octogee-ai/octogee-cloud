@@ -133,6 +133,10 @@ func (vm *bootedVM) shutdown() {
 func (vm *bootedVM) ran(want string) {
 	vm.Helper()
 	programs := map[string]string{"docker": "docker", "user": "user", "migrate": "octo-home-migrate", "agent": "octo-gateway-agent", "desktop": "octo-desktop-session", "ssh": "sshd"}
+	// systemctl returns once a service that stays has a process, which can be before its program recorded the run.
+	for unit, service := range map[string]string{"octo-gateway-agent": "agent", "octo-desktop": "desktop", "sshd": "ssh"} {
+		vm.wait("! systemctl is-active -q " + unit + " || test -e /ran/" + programs[service])
+	}
 	var got []string
 	for _, service := range []string{"docker", "agent", "user", "migrate", "desktop", "ssh"} {
 		if _, err := vm.shell("test -e /ran/" + programs[service]); err == nil {
