@@ -1143,7 +1143,7 @@ if $FULL && ! $GATEWAY_RUNTIME_CLEANUP_DONE; then
 fi
 if $FORCE && [[ "$ENV" == "test" ]]; then
   # Fast path for test --yes: force-delete gateway/app resources. --full
-  # has already requested deletion of the durable PVCs in step 1a.
+  # has already requested deletion of the durable PVCs.
   info "Fast teardown (test + --yes)..."
   if ! $GATEWAY_RUNTIME_CLEANUP_DONE; then
     uninstall_per_instance_gateways 1m --no-hooks
@@ -1153,7 +1153,7 @@ if $FORCE && [[ "$ENV" == "test" ]]; then
   kubectl delete deploy,statefulset,job --all -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" --force --grace-period=0 2>/dev/null || true
   kubectl delete pod --all -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" --force --grace-period=0 2>/dev/null || true
   if $FULL; then
-    ok "Fast teardown complete (PVCs deleted via step 1a; finalizers complete now that holders are gone)"
+    ok "Fast teardown complete (PVC deletion was requested; finalizers complete now that holders are gone)"
   else
     ok "Fast teardown complete (PVCs preserved)"
   fi
