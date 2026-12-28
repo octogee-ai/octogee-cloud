@@ -147,7 +147,7 @@ func (m *mattermostInstall) setup(t *testing.T, args ...string) scripttest.Resul
 		return manager(c)
 	}
 	script.Tools["kubectl"] = func(c call) reply {
-		words := operands(c, "--address", "--context", "--namespace", "-n", "-o", "-f", "-c")
+		words := c.Operands("--address", "--context", "--namespace", "-n", "-o", "-f", "-c")
 		line := strings.Join(words, " ")
 		if slices.Contains([]string{"get", "exec", "port-forward"}, words[0]) && words[1] != "secret" && words[1] != "namespace" {
 			if c.Flag("--context") != m.cluster.context || c.Flag("-n") != m.cluster.namespace {

@@ -187,19 +187,6 @@ func leavesNoKeyFiles(t testing.TB, result scripttest.Result) {
 	}
 }
 
-func operands(c call, valued ...string) []string {
-	var words []string
-	for i := 0; i < len(c.Args); i++ {
-		switch {
-		case slices.Contains(valued, c.Args[i]):
-			i++
-		case !strings.HasPrefix(c.Args[i], "-"):
-			words = append(words, c.Args[i])
-		}
-	}
-	return words
-}
-
 type secretVersion struct{ state, payload string }
 
 // secretManager keeps versions in memory. A key is project/name.
@@ -259,7 +246,7 @@ func printed(t testing.TB, value any) reply {
 
 func (m *secretManager) gcloud(t testing.TB) func(call) reply {
 	return func(c call) reply {
-		words := operands(c, "--project", "--region")
+		words := c.Operands("--project", "--region")
 		line := strings.Join(words, " ")
 		if m.fail != "" && strings.HasPrefix(line, m.fail) {
 			return scripttest.Fail("PERMISSION_DENIED")
@@ -371,7 +358,7 @@ var secretKey = regexp.MustCompile(`^jsonpath=\{\.data\.(.+)\}$`)
 
 func (k *cluster) kubectl(t testing.TB) func(call) reply {
 	return func(c call) reply {
-		words := operands(c, "--context", "--namespace", "-n", "-o", "-f")
+		words := c.Operands("--context", "--namespace", "-n", "-o", "-f")
 		line := strings.Join(words, " ")
 		if name, found := strings.CutPrefix(line, "config use-context "); found {
 			if !k.pinned {

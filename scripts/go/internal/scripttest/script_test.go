@@ -3,6 +3,7 @@ package scripttest
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -14,6 +15,7 @@ head -c 300000 /dev/zero | tr '\0' x | remote put --name first
 for n in 1 2 3; do remote next; done
 remote refuse --name=second || echo "refused with $?"
 env | grep -c SECRET || true
+remote store -n here key --value=<(printf secret)
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -38,5 +40,8 @@ env | grep -c SECRET || true
 	if result.Calls[0].Flag("--name") != "first" || result.Calls[4].Flag("--name") != "second" {
 		t.Errorf("flags were not parsed: %v", result.Calls)
 	}
-	result.Ordered(t, "put", "next", "refuse")
+	result.Ordered(t, "put", "next", "refuse", "store")
+	if last := result.Calls[5]; !slices.Equal(last.Operands("-n"), []string{"store", "key"}) || last.Files[last.Flag("--value")] != "secret" {
+		t.Errorf("operands %v and files %v", last.Operands("-n"), last.Files)
+	}
 }

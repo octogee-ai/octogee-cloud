@@ -96,7 +96,7 @@ func (g *giteaInstall) runWith(t *testing.T, script scripttest.Script) scripttes
 	delete(script.Tools, "curl")
 	secrets := g.cluster.kubectl(t)
 	script.Tools["kubectl"] = func(c call) reply {
-		words := operands(c, "--address", "--context", "--namespace", "-n", "-o", "-f", "-l", "-c")
+		words := c.Operands("--address", "--context", "--namespace", "-n", "-o", "-f", "-l", "-c")
 		line := strings.Join(words, " ")
 		if slices.Contains([]string{"get", "wait", "exec", "port-forward"}, words[0]) && words[1] != "secret" {
 			if c.Flag("--context") != g.cluster.context || c.Flag("-n") != g.cluster.namespace {

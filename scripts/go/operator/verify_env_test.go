@@ -267,7 +267,7 @@ func jsonpath(o object, expression string) string {
 var plural = regexp.MustCompile(`(?:(s)es|s)$`)
 
 func (e *environment) get(t *testing.T, c call) reply {
-	words := operands(c, "--context", "-n", "-l", "-o")
+	words := c.Operands("--context", "-n", "-l", "-o")
 	kind := map[string]string{"deploy": "deployment", "ingress": "ingress", "pvc": "persistentvolumeclaim"}[words[1]]
 	kind = cmp.Or(kind, plural.ReplaceAllString(words[1], "$1"))
 	if kind != "node" && kind != "computeclass" && c.Flag("-n") != e.target.Namespace {
@@ -318,7 +318,7 @@ func selects(selector string, o object) bool {
 func (e *environment) kubectl(t *testing.T, gitea string) func(call) reply {
 	selected := "another-cluster"
 	return func(c call) reply {
-		line := strings.Join(operands(c, "--context", "-n"), " ")
+		line := strings.Join(c.Operands("--context", "-n"), " ")
 		switch {
 		case strings.HasPrefix(line, "config use-context "):
 			selected = c.Args[2]
@@ -334,7 +334,7 @@ func (e *environment) kubectl(t *testing.T, gitea string) func(call) reply {
 		case strings.HasPrefix(line, "logs "):
 			return scripttest.Out("listening\n")
 		case strings.HasPrefix(line, "exec deployment/"):
-			name := strings.TrimPrefix(operands(c, "--context", "-n")[1], "deployment/")
+			name := strings.TrimPrefix(c.Operands("--context", "-n")[1], "deployment/")
 			if e.broker[name] == "ok" {
 				return reply{}
 			}
@@ -441,7 +441,7 @@ func (e *environment) verify(t *testing.T, args ...string) scripttest.Result {
 			"git":   func(call) reply { return scripttest.Out(e.head + "\n") },
 			"helm":  func(call) reply { return scripttest.Out(`[{"name":"octogee-gitea","chart":"gitea-1"}]`) },
 			"gcloud": func(c call) reply {
-				switch line := strings.Join(operands(c, "--region", "--project"), " "); {
+				switch line := strings.Join(c.Operands("--region", "--project"), " "); {
 				case strings.HasPrefix(line, "container clusters get-credentials "):
 					return reply{}
 				case strings.HasPrefix(line, "sql "):

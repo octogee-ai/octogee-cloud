@@ -4,6 +4,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/lib/cloud-lookup.sh
+source "$ROOT/scripts/lib/cloud-lookup.sh"
 NAME="octogee"
 NAMESPACE="octogee"
 SHA=""
@@ -537,20 +539,22 @@ down() {
   delete_present "$SQL_INSTANCE" sql instances
   local bucket id
   for bucket in "$ASSETS_BUCKET" "$WORKSPACES_BUCKET"; do
-    if g storage buckets describe "gs://$bucket" >/dev/null 2>&1; then
+    if resource_exists g storage buckets describe "gs://$bucket"; then
       g storage rm -r "gs://$bucket"
     fi
   done
-  if blob_account_exists; then
+  if resource_exists g iam service-accounts describe "$BLOB_EMAIL"; then
     for id in $(g storage hmac list --service-account="$BLOB_EMAIL" --format='value(accessId)'); do
       g storage hmac update "$id" --deactivate >/dev/null
       g storage hmac delete "$id" >/dev/null
     done
     g iam service-accounts delete "$BLOB_EMAIL" >/dev/null
   fi
-  local peering
-  peering="$(g services vpc-peerings list --network="$NAME" --format='value(peering)' 2>/dev/null || true)"
-  [[ -z "$peering" ]] || delete_sql_peering "$peering"
+  if resource_exists g compute networks describe "$NAME"; then
+    local peering
+    peering="$(g services vpc-peerings list --network="$NAME" --format='value(peering)')"
+    [[ -z "$peering" ]] || delete_sql_peering "$peering"
+  fi
   delete_present "$NAME-sql" compute addresses --global
   delete_present "$NAME" compute routers --region "$GCP_REGION"
   delete_present "$NAME" compute networks
@@ -569,17 +573,17 @@ delete_sql_peering() {
   fi
   echo "  Cloud SQL still holds the service networking connection; removing the network's own peering"
   own="$(g compute networks describe "$NAME" --format='value(peerings[].name)' | tr ';' '\n')"
-  while IFS= read -r peering; do
+  while IFS= read -r peering <&3; do
     if [[ -n "$peering" ]] && grep -qxF -- "$peering" <<<"$own"; then
       g compute networks peerings delete "$peering" --network="$NAME"
     fi
-  done <<<"$listed"
+  done 3<<<"$listed"
 }
 
 delete_present() {
   local resource="$1" group="$2" kind="$3"
   shift 3
-  if g "$group" "$kind" describe "$resource" "$@" >/dev/null 2>&1; then
+  if resource_exists g "$group" "$kind" describe "$resource" "$@"; then
     g "$group" "$kind" delete "$resource" "$@"
   fi
 }

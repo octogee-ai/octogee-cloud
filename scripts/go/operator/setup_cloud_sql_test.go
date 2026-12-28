@@ -51,7 +51,7 @@ func (s *sqlInstance) store(user, payload string) {
 func (s *sqlInstance) gcloud(t *testing.T) func(call) reply {
 	secrets := s.secretManager.gcloud(t)
 	return func(c call) reply {
-		words := operands(c)
+		words := c.Operands()
 		line := strings.Join(words, " ")
 		switch {
 		case s.fail != "" && strings.HasPrefix(line, s.fail):

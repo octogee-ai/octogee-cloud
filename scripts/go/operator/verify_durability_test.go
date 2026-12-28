@@ -89,7 +89,7 @@ func (d *durable) tools(t *testing.T, cluster deploymentTarget) tools {
 	}
 	return tools{
 		"kubectl": func(c call) reply {
-			words := operands(c, "-o", "--context", "--namespace")
+			words := c.Operands("-o", "--context", "--namespace")
 			if c.Flag("--context") != cluster.context() {
 				t.Errorf("reached another cluster: %s", c)
 			}
@@ -101,7 +101,7 @@ func (d *durable) tools(t *testing.T, cluster deploymentTarget) tools {
 			return reported(volume, found)
 		},
 		"gcloud": func(c call) reply {
-			switch words := operands(c); strings.Join(words[:3], " ") {
+			switch words := c.Operands(); strings.Join(words[:3], " ") {
 			case "compute resource-policies describe":
 				return reported(d.schedule, d.schedule["name"] == words[3])
 			case "compute disks describe":

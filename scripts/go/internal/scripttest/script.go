@@ -29,6 +29,7 @@ type Call struct {
 	Stdin string
 	Env   []string
 	Dir   string
+	Files map[string]string // what the script substituted for a file, by path
 }
 
 func (c Call) String() string { return c.Tool + " " + strings.Join(c.Args, " ") }
@@ -55,6 +56,20 @@ func (c Call) Flag(name string) string {
 		}
 	}
 	return ""
+}
+
+// Operands returns the arguments that are neither flags nor the values of the given flags.
+func (c Call) Operands(valued ...string) []string {
+	var words []string
+	for i := 0; i < len(c.Args); i++ {
+		switch {
+		case slices.Contains(valued, c.Args[i]):
+			i++
+		case !strings.HasPrefix(c.Args[i], "-"):
+			words = append(words, c.Args[i])
+		}
+	}
+	return words
 }
 
 func (c Call) Getenv(name string) string {
@@ -299,7 +314,16 @@ func relay(command, address string) int {
 	}
 	defer connection.Close()
 	directory, _ := os.Getwd()
-	call := Call{Tool: filepath.Base(os.Args[0]), Args: os.Args[1:], Stdin: string(stdin), Env: os.Environ(), Dir: directory}
+	call := Call{Tool: filepath.Base(os.Args[0]), Args: os.Args[1:], Stdin: string(stdin), Env: os.Environ(), Dir: directory, Files: map[string]string{}}
+	for _, arg := range call.Args {
+		if at := strings.Index(arg, "/dev/fd/"); at >= 0 {
+			content, err := os.ReadFile(arg[at:])
+			if err != nil {
+				return 125
+			}
+			call.Files[arg[at:]] = string(content)
+		}
+	}
 	var reply Reply
 	if json.NewEncoder(connection).Encode(call) != nil || json.NewDecoder(connection).Decode(&reply) != nil {
 		return 125

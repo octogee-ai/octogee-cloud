@@ -4,6 +4,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/lib/cloud-lookup.sh
+source "$ROOT/scripts/lib/cloud-lookup.sh"
 NAME="octogee"
 NAMESPACE="octogee"
 SHA=""
@@ -773,11 +775,11 @@ down() {
       echo "eks-install: namespace $NAMESPACE did not finish deleting; the database and cluster go next" >&2
     fi
   fi
-  if a rds describe-db-instances --db-instance-identifier "$DB_INSTANCE" >/dev/null 2>&1; then
+  if resource_exists a rds describe-db-instances --db-instance-identifier "$DB_INSTANCE"; then
     a rds delete-db-instance --db-instance-identifier "$DB_INSTANCE" --skip-final-snapshot --delete-automated-backups >/dev/null
     a rds wait db-instance-deleted --db-instance-identifier "$DB_INSTANCE"
   fi
-  if a rds describe-db-subnet-groups --db-subnet-group-name "$NAME" >/dev/null 2>&1; then
+  if resource_exists a rds describe-db-subnet-groups --db-subnet-group-name "$NAME"; then
     a rds delete-db-subnet-group --db-subnet-group-name "$NAME"
   fi
   local group bucket id
@@ -785,22 +787,22 @@ down() {
   if [[ -n "$group" && "$group" != None ]]; then
     a ec2 delete-security-group --group-id "$group"
   fi
-  if a eks describe-cluster --name "$NAME" >/dev/null 2>&1; then
+  if resource_exists a eks describe-cluster --name "$NAME"; then
     eksctl delete cluster --name "$NAME" --region "$AWS_REGION" --wait
   fi
-  if launch_template_id >/dev/null; then
+  if resource_exists a ec2 describe-launch-templates --launch-template-names "$LAUNCH_TEMPLATE"; then
     a ec2 delete-launch-template --launch-template-name "$LAUNCH_TEMPLATE" >/dev/null
   fi
   for bucket in "$ASSETS_BUCKET" "$WORKSPACES_BUCKET"; do
-    if a s3api head-bucket --bucket "$bucket" >/dev/null 2>&1; then
+    if resource_exists a s3api head-bucket --bucket "$bucket"; then
       a s3 rb "s3://$bucket" --force
     fi
   done
-  if a iam get-user --user-name "$BLOB_USER" >/dev/null 2>&1; then
+  if resource_exists a iam get-user --user-name "$BLOB_USER"; then
     for id in $(a iam list-access-keys --user-name "$BLOB_USER" --query 'AccessKeyMetadata[].AccessKeyId' --output text); do
       a iam delete-access-key --user-name "$BLOB_USER" --access-key-id "$id"
     done
-    if a iam get-user-policy --user-name "$BLOB_USER" --policy-name blob-store >/dev/null 2>&1; then
+    if resource_exists a iam get-user-policy --user-name "$BLOB_USER" --policy-name blob-store; then
       a iam delete-user-policy --user-name "$BLOB_USER" --policy-name blob-store
     fi
     a iam delete-user --user-name "$BLOB_USER"
