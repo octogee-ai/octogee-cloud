@@ -127,7 +127,7 @@ fi
 # No user exists yet to authorize sudo, so a fresh VM must refuse it until this
 # run opts the VM in through instance metadata. A restart drops the grant until
 # the registration agent applies it again.
-sudo_state() { vssh 'if sudo -n true 2>/dev/null; then echo open; else echo refused; fi'; }
+sudo_state() { vssh 'if sudo -n true >/dev/null 2>&1; then echo open; else echo refused; fi'; }
 wait_acceptance_sudo() {
   for _ in $(seq 1 100); do
     [[ "$(sudo_state 2>/dev/null)" != open ]] || return 0
