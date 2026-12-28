@@ -7,10 +7,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const SCRIPTS_DIR = path.resolve(HERE, "..");
-const REPO_ROOT = path.resolve(SCRIPTS_DIR, "..");
-const DEFAULT_TSX_CLI = path.join(SCRIPTS_DIR, "node_modules/tsx/dist/cli.mjs");
-const DEFAULT_QUALIFICATION_CLI = path.join(REPO_ROOT, "tests/openshell-qualification/cli.ts");
+const REPO_ROOT = path.resolve(HERE, "../..");
 
 const GATEWAY_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 const DIGEST_IMAGE_RE = /^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$/;
@@ -347,11 +344,7 @@ export function evaluateQualificationReceipt(receiptRawBytes, options) {
   return summary;
 }
 
-export function runQualify(options, deps = {}) {
-  const spawn = deps.spawnSync ?? spawnSync;
-  const tsxCli = deps.tsxCliPath ?? DEFAULT_TSX_CLI;
-  const qualificationCli = deps.qualificationCliPath ?? DEFAULT_QUALIFICATION_CLI;
-
+export function runQualify(options) {
   if (options.receiptFile) {
     const rawBytes = readFileSync(options.receiptFile);
     const summary = evaluateQualificationReceipt(rawBytes, {
@@ -367,8 +360,6 @@ export function runQualify(options, deps = {}) {
 
   try {
     const cliArgs = [
-      tsxCli,
-      qualificationCli,
       "--mode=live",
       "--target",
       options.target,
@@ -376,8 +367,8 @@ export function runQualify(options, deps = {}) {
       cliReceiptPath,
       ...options.passThroughArgs,
     ];
-    const result = spawn(process.execPath, cliArgs, {
-      cwd: deps.cwd ?? REPO_ROOT,
+    const result = spawnSync(path.join(HERE, "qualify-openshell.sh"), cliArgs, {
+      cwd: REPO_ROOT,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -561,22 +552,21 @@ function usageText() {
     "  qualify-openshell-canary.mjs qualify \\",
     "    --gateway-id <id> --sandbox-image <ref@sha256:...> \\",
     "    [--target builder|shared-barn] [--desktop-image octogee-computer-<24hex>] \\",
-    "    [--observed-target-file <path> --receipt-out <path> | --receipt-file <path>] [-- <cli.ts flags...>]",
+    "    [--observed-target-file <path> --receipt-out <path> | --receipt-file <path>] [-- <qualify-openshell flags...>]",
     "",
     "  qualify-openshell-canary.mjs verify-withdrawal \\",
     "    [--gateway-id <id>] (--observation-file <path|-> | --config-file <path> (--active-containers <n> | --slice-containers-file <path>))",
   ].join("\n");
 }
 
-export function main(argv = process.argv.slice(2), deps = {}) {
-  const writeStdout = deps.writeStdout ?? ((text) => process.stdout.write(text));
+export function main(argv = process.argv.slice(2)) {
   const parsed = parseCliArgs(argv);
   if (parsed.command === "help") {
-    writeStdout(`${usageText()}\n`);
+    process.stdout.write(`${usageText()}\n`);
     return 0;
   }
-  const result = parsed.command === "qualify" ? runQualify(parsed, deps) : runVerifyWithdrawal(parsed);
-  writeStdout(`${JSON.stringify(result.summary, null, 2)}\n`);
+  const result = parsed.command === "qualify" ? runQualify(parsed) : runVerifyWithdrawal(parsed);
+  process.stdout.write(`${JSON.stringify(result.summary, null, 2)}\n`);
   return result.exitCode;
 }
 

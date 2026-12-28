@@ -234,7 +234,8 @@ Keep Shared exec and process denied.
 - **Canary qualification & withdrawal CLI:**
   [`scripts/ops/qualify-openshell-canary.mjs`](../scripts/ops/qualify-openshell-canary.mjs)
   checks every gate, its check results and all four layer verdicts before
-  emitting Builder promotion settings. For an unbound live report, pass
+  emitting Builder promotion settings. It builds the live suite from
+  [`scripts/go`](../scripts/go), so it needs Go as well as Node. For an unbound live report, pass
   `--observed-target-file` with a JSON object containing `gatewayId`,
   `sandboxImage` and (for Builder) `qualifiedDesktopImage` from the actual
   placement. Record the running digest and boot disk source independently
