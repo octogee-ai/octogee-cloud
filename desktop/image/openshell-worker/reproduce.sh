@@ -19,7 +19,8 @@ inputs=$work/inputs
 mkdir "$recipe" "$inputs"
 
 # Read the committed tree, not the mutable checkout or a later launcher pin.
-git -C "$1" archive --format=tar "$revision:desktop/image/openshell-worker" | tar -xf - -C "$recipe"
+git -C "$1" archive --format=tar "$revision:desktop/image/openshell-worker" > "$work/recipe.tar"
+tar -xf "$work/recipe.tar" -C "$recipe"
 if (( $# == 2 )); then
   inputs=$(cd "$2" && pwd -P)
 else
