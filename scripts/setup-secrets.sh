@@ -139,6 +139,7 @@ warn() { echo -e "  ${YELLOW}⚠️  $1${NC}"; }
 fail() { echo -e "  ${RED}❌ $1${NC}"; exit 1; }
 info() { echo -e "  ${BLUE}ℹ️  $1${NC}"; }
 
+# Secret hooks (scripts/*/secrets.sh) call info, warn, fail, ksecret, ksecret_key, sm_get, sync_secret_manager_value, read_authoritative_secret_manager_value, resolve_environment_secret_value and the functions of lib/shell-env.sh, and completeness_row in their completeness steps.
 ksecret() {
   # Atomic idempotent apply — no delete + create window, no pod-mount failure
   # if a volume-mounting pod gets scheduled mid-update.
@@ -146,6 +147,10 @@ ksecret() {
   kubectl create secret generic "$name" -n "$K8S_NAMESPACE" \
     --dry-run=client -o yaml "$@" | kubectl apply -f - >/dev/null
   ok "Secret: $name"
+}
+
+ksecret_key() {
+  kubernetes_stored_value "$@"
 }
 
 sm_get() {
