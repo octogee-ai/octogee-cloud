@@ -46,14 +46,14 @@ func newInstallation(t *testing.T, targetID, namespace string, env map[string]st
 	database, data := selected.CloudSQL.ProjectID, selected.FirebaseProjectID
 	prefix := "agent-store-postgres-"
 	file := ".env.test"
+	if strings.HasSuffix(targetID, "-west") {
+		file = ".env." + targetID
+	}
 	if namespace == "" {
 		namespace = selected.Namespace
 	} else {
 		prefix += namespace + "-"
 		file = ".env." + namespace
-	}
-	if strings.HasSuffix(targetID, "-west") {
-		file = ".env." + targetID
 	}
 	targets, err := registry()
 	if err != nil {

@@ -334,6 +334,7 @@ type cluster struct {
 	secrets            map[string]map[string]string
 	restarted          []string
 	fail               string
+	drifts             bool   // another session selects its own cluster as soon as this one has checked the selection
 	sealed             string // "cluster" and the name of a secret that may not be read
 }
 
@@ -350,7 +351,11 @@ func (k *cluster) kubectl(t testing.TB) func(call) reply {
 			return reply{}
 		}
 		if line == "config current-context" {
-			return scripttest.Out(k.selected + "\n")
+			selected := k.selected
+			if k.drifts {
+				k.selected = "another-cluster"
+			}
+			return scripttest.Out(selected + "\n")
 		}
 		if context := cmp.Or(c.Flag("--context"), k.selected); context != k.context {
 			t.Errorf("reached cluster %q: %s", context, c)

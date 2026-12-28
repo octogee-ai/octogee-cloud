@@ -32,6 +32,8 @@ source "$SCRIPT_DIR/lib/deployment-target.sh"
 source "$SCRIPT_DIR/lib/ready-assigned-gateway-probe.sh"
 # shellcheck source=scripts/lib/gitea-token-convergence.sh
 source "$SCRIPT_DIR/lib/gitea-token-convergence.sh"
+source "$SCRIPT_DIR/lib/port-forward.sh"
+trap stop_port_forward EXIT
 # shellcheck source=scripts/lib/shared-pool-deployments.sh
 source "$SCRIPT_DIR/lib/shared-pool-deployments.sh"
 # shellcheck source=scripts/lib/iap-endpoint-health.sh
@@ -316,22 +318,13 @@ if [[ "${MM_READY:-0}" -ge 1 ]]; then
       echo -e "  ${YELLOW}FIX:${NC} ./scripts/setup-mattermost.sh --env=$ENV$TARGET_ARG"
     fi
   else
-    MM_PORT_FORWARD_LOG=$(mktemp)
-    kubectl port-forward --address 127.0.0.1 -n "$NAMESPACE" --context "$K8S_CONTEXT" \
-      svc/mattermost 0:8065 > "$MM_PORT_FORWARD_LOG" 2>&1 &
-    MM_PORT_FORWARD_PID=$!
-    MM_LOCAL_PORT=""
-    for _ in $(seq 1 10); do
-      MM_LOCAL_PORT=$(sed -nE 's/.*127\.0\.0\.1:([0-9]+).*/\1/p' "$MM_PORT_FORWARD_LOG" | head -1)
-      [[ -n "$MM_LOCAL_PORT" ]] && break
-      sleep 1
-    done
-    if [[ -z "$MM_LOCAL_PORT" ]]; then
+    K8S_NAMESPACE="$NAMESPACE"
+    if ! start_port_forward mattermost 8065; then
       fail "Mattermost authenticated admin contract could not establish a port-forward"
     else
-      MM_ME_RESPONSE=$(curl -s --max-time 10 "http://127.0.0.1:$MM_LOCAL_PORT/api/v4/users/me" \
+      MM_ME_RESPONSE=$(curl -s --max-time 10 "$PORT_FORWARD_URL/api/v4/users/me" \
         -H "Authorization: Bearer $MM_ADMIN_TOKEN" 2>/dev/null || true)
-      MM_PAT_RESPONSE=$(curl -s --max-time 10 "http://127.0.0.1:$MM_LOCAL_PORT/api/v4/users/tokens/$MM_ADMIN_TOKEN_ID" \
+      MM_PAT_RESPONSE=$(curl -s --max-time 10 "$PORT_FORWARD_URL/api/v4/users/tokens/$MM_ADMIN_TOKEN_ID" \
         -H "Authorization: Bearer $MM_ADMIN_TOKEN" 2>/dev/null || true)
       if python3 -c '
 import json, sys
@@ -360,11 +353,7 @@ raise SystemExit(not (
         fi
       fi
     fi
-    if kill -0 "$MM_PORT_FORWARD_PID" 2>/dev/null; then
-      kill "$MM_PORT_FORWARD_PID" 2>/dev/null || true
-      wait "$MM_PORT_FORWARD_PID" 2>/dev/null || true
-    fi
-    rm -f "$MM_PORT_FORWARD_LOG"
+    stop_port_forward
   fi
 else
   fail "Mattermost not ready (readyReplicas=${MM_READY:-0})"
