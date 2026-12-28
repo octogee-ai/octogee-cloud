@@ -257,14 +257,10 @@ func TestRepositoryReconcileCommand(t *testing.T) {
 			if tc.token != "" {
 				g.cluster.secrets["gitea-token"] = map[string]string{"token": tc.token}
 			}
-			command := filepath.Join(g.root, "scripts/ops/with-platform-state.sh")
-			if err := os.Remove(command); err != nil {
-				t.Fatal(err)
-			}
-			write(t, command, "#!/bin/sh\necho \"ran $GITEA_API_URL $GITEA_ADMIN_TOKEN $K8S_NAMESPACE $*\"\ncase \"$*\" in *broken*) exit 3 ;; esac\n")
-			if err := os.Chmod(command, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			g.root = checkout(t, map[string]string{
+				"deployment-targets.json":            read(t, filepath.Join(g.root, "deployment-targets.json")),
+				"scripts/ops/with-platform-state.sh": "#!/bin/sh\necho \"ran $GITEA_API_URL $GITEA_ADMIN_TOKEN $K8S_NAMESPACE $*\"\ncase \"$*\" in *broken*) exit 3 ;; esac\n",
+			})
 			script := g.script(t, "ops/reconcile-gitea-org.sh", strings.Fields(tc.args)...)
 			script.Stdin = tc.stdin
 			result := g.runWith(t, script)
