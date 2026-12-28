@@ -276,9 +276,6 @@ importers:
       '@octogee/core-testing':
         specifier: workspace:*
         version: link:../core-testing
-      firebase-admin:
-        specifier: ^14.6.0
-        version: 14.6.0(@firebase/app-compat@0.5.23)(@firebase/app@0.16.7)
       typescript:
         specifier: ^7.0.2
         version: 7.0.2

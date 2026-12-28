@@ -1018,9 +1018,8 @@ user's assignment `quiescing` there and cannot finish. It covers two shapes:
   `pending` and retries without end; when it ran out of attempts it is
   `failed` without a rollback. Each shared gateway slot now uses its own
   `octogee_shared_<hash>` database role (preserving the legacy shared pool role
-  only while draining pre-Wave-1 logins), and `user-migration-v2` Shared-to-Shared
-  moves use anchor-only fast quiesce and restore source schema ownership on
-  rollback; for a legacy move stopped at `final-sync-state`, schema ownership had
+  only while draining pre-Wave-1 logins), and moves between shared gateways
+  restore source schema ownership on rollback; for a legacy move stopped at `final-sync-state`, schema ownership had
   not yet been handed to another owner, so the source can serve the stores again.
 
 This route works whoever owns placement, and only on a fleet controller: a
