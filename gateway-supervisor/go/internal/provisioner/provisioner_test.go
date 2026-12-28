@@ -516,6 +516,11 @@ func TestDashboardObserveAndSnapshotFingerprint(t *testing.T) {
 	if fp2 := SnapshotConfigFingerprint(&snap2); fp1 == fp2 {
 		t.Fatalf("expected fingerprint to change when FreeTierModelRef changes")
 	}
+	snap3 := *snap1
+	snap3.ResolvedPolicy = map[string]any{"modelAccess": "house_only"}
+	if SnapshotConfigFingerprint(&snap3) == fp1 {
+		t.Fatal("a changed plan policy left the fingerprint unchanged")
+	}
 	desired, err := DesiredUsers([]*BrokerUserSnapshot{snap1}, []fleetbroker.AssignmentRosterEntry{{UID: "u1", State: "serving", Epoch: 1}}, nil)
 	if err != nil || desired["alice"].Lane != "create" || !desired["alice"].EnsureAllowed {
 		t.Fatalf("unexpected desired users result: %+v err=%v", desired, err)
