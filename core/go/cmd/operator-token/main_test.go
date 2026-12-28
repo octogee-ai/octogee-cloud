@@ -78,7 +78,7 @@ func TestPrintsATokenTheAdminAPIAccepts(t *testing.T) {
 
 func TestInstallerStatusMovesAnOldInstallToThisCommand(t *testing.T) {
 	bin := t.TempDir()
-	for tool, script := range map[string]string{"kubectl": "#!/bin/sh\n", "aws": "#!/bin/sh\necho 123456789012\n"} {
+	for tool, script := range map[string]string{"kubectl": "#!/bin/sh\n", "aws": "#!/bin/sh\necho 123456789012\n", "git": "#!/bin/sh\necho 0123456789abcdef0123456789abcdef01234567\n"} {
 		if err := os.WriteFile(filepath.Join(bin, tool), []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
