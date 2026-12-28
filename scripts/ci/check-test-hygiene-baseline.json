@@ -7,7 +7,6 @@
   ],
   "ruleB": {
     "gateway-supervisor/go/internal/sysconfig/tool_lists_test.go": 1,
-    "scripts/__tests__/ci-check-packages.spec.ts": 1,
-    "scripts/__tests__/eks-install.spec.ts": 1
+    "scripts/__tests__/ci-check-packages.spec.ts": 1
   }
 }
