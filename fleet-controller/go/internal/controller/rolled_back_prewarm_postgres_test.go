@@ -71,7 +71,9 @@ func (f *heldGuestFixture) timeOut(release int, report func()) platformstate.Ope
 	return op
 }
 
-func (f *heldGuestFixture) finish(id string, release int) platformstate.OperationRecord {
+// verify runs an update until its guest has proven the release and is told to
+// suspend. It returns the provider call that powered the guest on.
+func (f *heldGuestFixture) verify(id string, release int) string {
 	f.t.Helper()
 	f.guest.events = nil
 	powerOn, _ := f.power()
@@ -90,7 +92,29 @@ func (f *heldGuestFixture) finish(id string, release int) platformstate.Operatio
 	// Simulate the restarted octo-gateway-agent checking in after PublishGuestImage.
 	f.now += 10
 	f.report(release)
-	for range 4 {
+	f.now += 10
+	f.tick(id)
+	if got := f.op(id).Output["prewarmState"]; got != "parking" {
+		f.t.Fatalf("verified update is %v", got)
+	}
+	return powerOn
+}
+
+// wait ticks an update that may be waiting on its guest.
+func (f *heldGuestFixture) wait(id string) {
+	f.t.Helper()
+	if at := f.op(id).NextAttemptAt; at != nil && *at > f.now {
+		f.now = *at
+	}
+	if err := f.d.operationTick(f.t.Context()); err != nil && !isDependencyWait(err) {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *heldGuestFixture) finish(id string, release int) platformstate.OperationRecord {
+	f.t.Helper()
+	powerOn := f.verify(id, release)
+	for range 3 {
 		f.now += 10
 		f.tick(id)
 	}
@@ -220,6 +244,80 @@ func TestPostgresPrewarmRollsBackWhenInitKeepsFailing(t *testing.T) {
 	}
 	f.now += 15 * 60_000
 	f.finish(f.enqueue(3), 3)
+}
+
+func TestPostgresPrewarmRollsBackWhenTheSuspendedGuestStaysUnverified(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name                           string
+		cold, notServing, observedLate bool
+	}{
+		{"a suspended computer whose gateway stopped", false, false, false},
+		{"a suspended computer whose gateway stopped serving", false, true, false},
+		{"a stopped computer whose power changes are recorded as they happen", true, false, false},
+		{"a stopped computer whose power changes are recorded after the rollback", true, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			f := newHeldGuest(t)
+			previous, parked, power := 1, "TERMINATED", []string{"suspend", "resume", "stop"}
+			if c.cold {
+				f.stop()
+			} else {
+				f.finish(f.enqueue(2), 2)
+				previous, parked, power = 2, "SUSPENDED", []string{"suspend"}
+			}
+			target := previous + 1
+			id := f.enqueue(target)
+			f.verify(id, target)
+			// The gateway stops, or stops serving, just before the guest is
+			// suspended. A suspended guest sends no further report, so this one
+			// cannot prove the release.
+			f.now += 10
+			sample := f.sample(f.now)
+			if c.notServing {
+				sample["bundleVersion"] = "20261228"
+			}
+			f.check(f.db.FleetRegistry.Patch(t.Context(), f.id, map[string]any{"vmBootRecovery": sample, "vmImages": f.images(target, f.now, c.notServing)}, nil))
+			// The gateway reconciler records the provider's power state.
+			observe := func() {
+				root, err := f.db.Gateways.GetRoot(t.Context(), f.id)
+				f.check(err)
+				f.check(f.d.recordVM(t.Context(), *root, &f.guest.state, "observe"))
+			}
+			settle := func() platformstate.OperationRecord {
+				for range 5 {
+					f.now += 10_000
+					f.wait(id)
+					if !c.observedLate {
+						observe()
+					}
+				}
+				return f.op(id)
+			}
+			f.guest.events = nil
+			op := settle()
+			if !slices.Equal(f.guest.events, []string{"suspend"}) || op.Status != "running" || op.Output["prewarmState"] != "parking" {
+				t.Fatalf("unproven guest did not keep its update waiting: %v %+v", f.guest.events, op)
+			}
+			f.now = number(op.Output["guestVerifiedAt"]) + guestResumeReportBound.Milliseconds()
+			op = settle()
+			observe()
+			root, err := f.db.Gateways.GetRoot(t.Context(), f.id)
+			f.check(err)
+			if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || !slices.Equal(f.guest.events, power) ||
+				f.guest.state.Status != parked || f.runtime().VM["status"] != parked ||
+				value(op.Error) != "suspended guest did not prove its release within 20m0s" ||
+				*root.LiveRelease != previous || root.DesiredRelease != previous || f.runtime().Release != previous {
+				t.Fatalf("update that cannot finish was not rolled back to the previous release: %s %v %+v", value(op.Error), f.guest.events, op)
+			}
+			f.cold = c.cold
+			f.now += 15 * 60_000
+			f.finish(f.enqueue(3), 3)
+			f.demand()
+			f.expectWake()
+		})
+	}
 }
 
 func TestPostgresTimedOutColdPrewarmIsRetried(t *testing.T) {
