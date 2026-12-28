@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -224,6 +225,30 @@ func TestNamesTheStepThatFailedAndRemovesTheContainer(t *testing.T) {
 				t.Error("the container was left behind")
 			}
 		})
+	}
+}
+
+func TestAFailedImageStopsTheRestAndLeavesNoContainer(t *testing.T) {
+	images := map[string]string{}
+	for i, name := range []string{"a-missing", "b", "c", "d", "e-waiting"} {
+		images[name] = digest(strconv.Itoa(i + 1))
+	}
+	digests := nodetest.File(t, "digests.json", nodetest.JSON(t, map[string]any{"platform": "linux/amd64", "images": images}))
+	result := cloud(t, func(call scripttest.Call) scripttest.Reply {
+		switch {
+		case call.Has("create") && strings.Contains(call.String(), "/a-missing@"):
+			return scripttest.Fail("no such image")
+		case call.Has("create"):
+			time.Sleep(200 * time.Millisecond)
+			return scripttest.Out("container\n")
+		case call.Has("export"):
+			return scripttest.Out(archive(t, []string{"usr/bin/node"}))
+		}
+		return scripttest.Reply{}
+	}, "tripwire", "--registry="+registry, "--digests="+digests).Refused(t, "docker create "+registry+"/a-missing")
+	result.Never(t, "e-waiting")
+	if removed := len(result.Matching("rm container")); removed != 3 {
+		t.Errorf("removed %d of 3 containers", removed)
 	}
 }
 
