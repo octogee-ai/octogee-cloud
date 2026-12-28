@@ -4212,7 +4212,7 @@ func TestBackgroundTokenRefreshPreservesPendingStartingContainerOwnership(t *tes
 	})
 
 	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-	plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
+	plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true, EdgeUser: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4603,7 +4603,7 @@ func TestApplyBundleAndServicesPartialFailureAndQuiescedTokenReconcile(t *testin
 		b.Containers[1].Mounts = edgeMounts
 
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
+		plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true, EdgeUser: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4858,7 +4858,7 @@ func (d *fakeImageDisk) request(_ context.Context, method, reqPath string, _ any
 	image := strings.TrimPrefix(parsed.Path, "/images/")
 	missing := &DockerResponse{Status: 404, Body: map[string]any{"message": "No such image"}}
 	switch {
-	case strings.HasSuffix(parsed.Path, "/wait") && d.initExit != 0:
+	case strings.HasSuffix(parsed.Path, "/wait") && d.initExit != 0 && !strings.Contains(parsed.Path, "/"+EdgeViewContainer+"/"):
 		return &DockerResponse{Status: 200, Body: map[string]any{"StatusCode": d.initExit}}, true, nil
 	case strings.HasSuffix(parsed.Path, "/logs"):
 		return &DockerResponse{Status: 200, Body: ""}, true, nil
