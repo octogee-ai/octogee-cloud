@@ -256,7 +256,7 @@ func (c TrustedCatalog) transferSchema(ctx context.Context, tx pgx.Tx, schema, f
 		}
 	}
 	if len(views) > 0 {
-		if err := c.verifyExpressions(ctx, tx, viewsSQL, schema, views); err != nil {
+		if err := c.verifyViews(ctx, tx, schema, views); err != nil {
 			return err
 		}
 	}
@@ -346,7 +346,7 @@ func (c TrustedCatalog) transferSchema(ctx context.Context, tx pgx.Tx, schema, f
 		changes = append(changes, "REVOKE ALL ON FUNCTION "+r.signature+" FROM PUBLIC", "ALTER FUNCTION "+r.signature+" OWNER TO "+owner)
 	}
 	if len(views) > 0 {
-		if err := c.verifyExpressions(ctx, tx, viewsSQL, schema, views); err != nil {
+		if err := c.verifyViews(ctx, tx, schema, views); err != nil {
 			return err
 		}
 	}

@@ -45,10 +45,7 @@ func newErasureFixture(t *testing.T) *erasureFixture {
 	if path := os.Getenv("OCTOGEE_TEST_NATIVE_AGENT_DDL"); path != "" {
 		raw, err := os.ReadFile(path)
 		f.check(err)
-		var ddl struct {
-			Metadata string
-			Agents   []string
-		}
+		var ddl NativeDDL
 		f.check(json.Unmarshal(raw, &ddl))
 		for _, agent := range ddl.Agents {
 			f.agents = append(f.agents, ddl.Metadata+";"+agent)
