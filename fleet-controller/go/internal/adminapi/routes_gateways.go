@@ -245,11 +245,9 @@ func handleCreateGateway(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, "valid gatewayId is required")
 			return
 		}
-		for _, field := range []string{"ownerUid", "builderSlug", "userSlug", "profile"} {
-			if _, ok := body[field]; ok {
-				writeClientError(w, http.StatusBadRequest, errInvalidRequest, field+" is not accepted: a shared gateway has no owner and takes its image from imageProfile")
-				return
-			}
+		if err := onlyFields(body, "gatewayId", "sourceSha", "gatewayClass", "imageProfile"); err != nil {
+			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
+			return
 		}
 		gwClass, _ := body["gatewayClass"].(string)
 		if gwClass == "" {
@@ -437,6 +435,10 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 				"error":     "return this builder to a shared gateway before pausing its ephemeral home",
 				"gatewayId": id,
 			})
+			return
+		}
+		if err := onlyFields(body, "desiredStatus", "desiredRelease"); err != nil {
+			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
 			return
 		}
 		patch := map[string]any{}
@@ -829,8 +831,7 @@ func refuseAutomaticDeploy(ctx context.Context, tx *platformstate.Store, id, own
 	if err := refuseWhilePreparingRebuild(ctx, tx, owner, "", now); err != nil {
 		return err
 	}
-	next := asString(target["openclawSourceSha"])
-	if root.LiveRelease == nil || next == "" {
+	if root.LiveRelease == nil {
 		return nil
 	}
 	live, err := tx.Gateways.GetRelease(ctx, id, *root.LiveRelease)
@@ -840,7 +841,8 @@ func refuseAutomaticDeploy(ctx context.Context, tx *platformstate.Store, id, own
 	if live == nil || live.PayloadHash != helm.CanonicalFingerprint(live.Payload) {
 		return rebuildConflict("The Builder's live release cannot be verified")
 	}
-	if current := asString(live.Payload["openclawSourceSha"]); current != "" && current != next {
+	current, next := asString(live.Payload["openclawSourceSha"]), asString(target["openclawSourceSha"])
+	if current != "" && next != "" && current != next {
 		return rebuildConflict("Changing the OpenClaw build on an existing Builder requires durable rebuild")
 	}
 	return nil
