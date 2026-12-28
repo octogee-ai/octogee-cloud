@@ -184,6 +184,8 @@ func (k *cluster) kubectl(t testing.TB) func(call) reply {
 			}
 			decode(t, c.Flag("--overrides"), &pod)
 			return k.sql(t, call{Args: pod.Spec.Containers[0].Command, Stdin: c.Stdin})
+		case verb == "exec statefulset/postgres":
+			return k.sql(t, call{Args: c.Args[slices.Index(c.Args, "--")+1:], Stdin: c.Stdin})
 		case verb == "exec deploy/mattermost":
 			return k.mattermost(strings.TrimPrefix(inside, "/mattermost/bin/mmctl --local --json "))
 		case verb == "exec deploy/octogee-gitea":

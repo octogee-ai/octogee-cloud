@@ -26,6 +26,7 @@ type installation struct {
 	*provider
 	*cluster
 	script, state string
+	up            []string // the arguments of up
 	env           map[string]string
 	tools         tools
 }
@@ -33,7 +34,7 @@ type installation struct {
 func newInstallation(t *testing.T, script, context string, env map[string]string, account, disk, handle string, usedBy map[string][]string) *installation {
 	root := t.TempDir()
 	state := filepath.Join(root, account)
-	i := &installation{script: script, state: state, env: env, cluster: newCluster(filepath.Join(state, "kubeconfig"), context), provider: &provider{held: map[string]string{}, usedBy: usedBy}}
+	i := &installation{script: script, state: state, up: []string{"--sha=" + published}, env: env, cluster: newCluster(filepath.Join(state, "kubeconfig"), context), provider: &provider{held: map[string]string{}, usedBy: usedBy}}
 	i.claim = func() {
 		i.held[disk] = ""
 		i.volumes[handle] = func() { delete(i.held, disk) }
@@ -67,7 +68,7 @@ func (i *installation) run(t *testing.T, command string) scripttest.Result {
 	t.Helper()
 	args := []string{command}
 	if command == "up" {
-		args = append(args, "--sha="+published)
+		args = append(args, i.up...)
 	}
 	return scripttest.Script{Path: "scripts/ops/" + i.script + "-install.sh", Args: args, Env: i.env, Tools: i.tools}.Run(t)
 }
@@ -78,8 +79,13 @@ func onBoth(t *testing.T, test func(*testing.T, *installation)) {
 	t.Run("gke", func(t *testing.T) { t.Parallel(); i, _ := newGKE(t); test(t, i) })
 }
 
+func onEach(t *testing.T, test func(*testing.T, *installation)) {
+	onBoth(t, test)
+	t.Run("kind", func(t *testing.T) { t.Parallel(); i, _ := newKind(t); test(t, i) })
+}
+
 func TestInstallationIsRepeatableAndRemovable(t *testing.T) {
-	onBoth(t, func(t *testing.T, i *installation) {
+	onEach(t, func(t *testing.T, i *installation) {
 		result := i.run(t, "up").Succeeded(t)
 		for _, c := range result.Calls {
 			if strings.Contains(c.String(), modelKey) {
@@ -89,21 +95,11 @@ func TestInstallationIsRepeatableAndRemovable(t *testing.T) {
 		if strings.Contains(result.Output(), modelKey) || i.secrets["octogee-openrouter"]["api_key"] != modelKey || i.secrets["octogee-openai"] != nil || i.secrets["octogee-anthropic"] != nil {
 			t.Error("wants only the exported model key, stored and not printed")
 		}
-		if store := i.secrets["blob-store-s3"]; !strings.HasSuffix(store["access-key-id"], "STUBACCESS") || strings.TrimSpace(store["access-key-id"]) != store["access-key-id"] || store["secret-access-key"] != "stub/secret+key" {
-			t.Errorf("stored the object store key as %q", store)
-		}
 		if i.secrets["mattermost-gateway"]["admin_token"] != "chat token" || i.secrets["gitea-token"]["token"] != i.gitToken {
 			t.Errorf("stored tokens %v and %v", i.secrets["mattermost-gateway"], i.secrets["gitea-token"])
 		}
 		private(t, i.state)
 
-		repository := "ghcr.io/octogee-ai/octogee-cloud/"
-		if got, want := i.value("octogee-api", "image"), (object{"repository": repository + "octogee-api", "tag": published[:7], "digest": amd64}); !reflect.DeepEqual(got, want) {
-			t.Errorf("runs %v, want %v", got, want)
-		}
-		if got := i.value("glm-controller", "platformRelease", "builderImageTag"); got != published[:7]+"@"+amd64 {
-			t.Errorf("builds gateways from %v", got)
-		}
 		if project, _ := i.value("glm-controller", "gatewayValues", "gatewayEdge", "env", "GCP_PROJECT_ID").(string); project == "" {
 			t.Error("gateway-edge does not start without GCP_PROJECT_ID")
 		}
@@ -130,6 +126,22 @@ func TestInstallationIsRepeatableAndRemovable(t *testing.T) {
 			t.Error("did not wait for the persistent volumes")
 		}
 		i.run(t, "down").Succeeded(t)
+	})
+}
+
+func TestManagedInstallationUsesThePublishedImagesAndObjectStore(t *testing.T) {
+	onBoth(t, func(t *testing.T, i *installation) {
+		i.run(t, "up").Succeeded(t)
+		if store := i.secrets["blob-store-s3"]; !strings.HasSuffix(store["access-key-id"], "STUBACCESS") || strings.TrimSpace(store["access-key-id"]) != store["access-key-id"] || store["secret-access-key"] != "stub/secret+key" {
+			t.Errorf("stored the object store key as %q", store)
+		}
+		repository := "ghcr.io/octogee-ai/octogee-cloud/"
+		if got, want := i.value("octogee-api", "image"), (object{"repository": repository + "octogee-api", "tag": published[:7], "digest": amd64}); !reflect.DeepEqual(got, want) {
+			t.Errorf("runs %v, want %v", got, want)
+		}
+		if got := i.value("glm-controller", "platformRelease", "builderImageTag"); got != published[:7]+"@"+amd64 {
+			t.Errorf("builds gateways from %v", got)
+		}
 	})
 }
 
@@ -161,7 +173,7 @@ func TestAgentModelsFollowTheStoredKey(t *testing.T) {
 	for _, entry := range catalog {
 		owners[entry.Ref] = entry.Provider
 	}
-	onBoth(t, func(t *testing.T, i *installation) {
+	onEach(t, func(t *testing.T, i *installation) {
 		for _, tc := range []struct{ stored, want string }{{"openrouter openai anthropic", "openrouter"}, {"openai anthropic", "anthropic"}, {"openai", "openai"}} {
 			delete(i.env, "OPENROUTER_API_KEY")
 			for _, name := range []string{"openrouter", "openai", "anthropic"} {
