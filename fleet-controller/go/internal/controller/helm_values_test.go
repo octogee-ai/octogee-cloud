@@ -138,6 +138,29 @@ func TestRenderRequiresActiveTestRegistry(t *testing.T) {
 	}
 }
 
+func TestRenderRejectsConflictingRegistries(t *testing.T) {
+	previous := http.DefaultTransport
+	defer func() { http.DefaultTransport = previous }()
+	http.DefaultTransport = registryTransport(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("contacted %s with a conflicting registry", r.URL)
+		return nil, errors.New("unexpected registry request")
+	})
+	file := filepath.Join(t.TempDir(), "targets.json")
+	for _, conflict := range []string{
+		`"ArtifactRegistry":{"repository":"retired"}`,
+		`"artifactRegistry":{"projectId":"test","location":"us-central1","repository":"retired"}`,
+	} {
+		doc := `{"activeTargets":{"test":"current"},"targets":{"current":{"environment":"test","lifecycle":"active","artifactRegistry":{"projectId":"test","location":"us-central1","repository":"images"},` + conflict + `}}}`
+		if err := os.WriteFile(file, []byte(doc), 0600); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := RenderReleaseHelmValues(t.Context(), file, strings.Repeat("a", 40), compute.StaticTokenProvider{Token: "fixture"})
+		if err == nil || len(raw) != 0 || !strings.Contains(err.Error(), "duplicate object member name") {
+			t.Errorf("%s: %q %v", conflict, raw, err)
+		}
+	}
+}
+
 func TestHelmRegistryUnavailable(t *testing.T) {
 	unavailable := errors.New("registry unavailable")
 	a := registryAuthority{registryConfig{"test", "us-central1", "images"}, compute.StaticTokenProvider{Token: "fixture"}, &http.Client{Transport: registryTransport(func(*http.Request) (*http.Response, error) { return nil, unavailable })}}
@@ -170,14 +193,15 @@ func TestHelmWrapperResolvesCallerPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(`#!/bin/sh
-test "$GOOGLE_APPLICATION_CREDENTIALS" = "$PWD/test fixture.json" && test "$OCTOGEE_DEPLOYMENT_TARGETS" = "$PWD/targets.json"
+test "$GOOGLE_APPLICATION_CREDENTIALS" = "$PWD/test fixture.json" && test "$OCTOGEE_DEPLOYMENT_TARGETS" = "$PWD/targets.json" && echo "rendered $*"
 `), 0700); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), "/bin/bash", script, strings.Repeat("a", 40))
 	cmd.Dir = dir
 	cmd.Env = []string{"HOME=" + dir, "PATH=" + dir + ":/usr/bin:/bin", "GOOGLE_APPLICATION_CREDENTIALS=test fixture.json", "OCTOGEE_DEPLOYMENT_TARGETS=targets.json"}
-	if output, err := cmd.CombinedOutput(); err != nil {
+	output, err := cmd.CombinedOutput()
+	if err != nil || !strings.HasPrefix(string(output), "rendered ") || !strings.HasSuffix(strings.TrimSpace(string(output)), strings.Repeat("a", 40)) {
 		t.Fatalf("relative caller paths: %v %s", err, output)
 	}
 }

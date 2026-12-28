@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -30,8 +31,9 @@ func RenderReleaseHelmValues(ctx context.Context, file, sha string, tokens compu
 			ArtifactRegistry       registryConfig
 		}
 	}
-	if err = json.Unmarshal(raw, &doc); err != nil {
-		return nil, err
+	// Two spellings of one field must fail rather than let the last one choose the registry.
+	if err = jsonv2.Unmarshal(raw, &doc, jsonv2.MatchCaseInsensitiveNames(true)); err != nil {
+		return nil, fmt.Errorf("deployment targets: %w", err)
 	}
 	id := doc.ActiveTargets["test"]
 	target := doc.Targets[id]
