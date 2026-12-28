@@ -37,7 +37,7 @@ feature flags. It runs no database or host adapters.
 
 | Directory | What it holds |
 | --- | --- |
-| `types/` | One module per subject, for example `types/fleet-controller.ts`, `types/gateway-releases.ts`, `types/sizing.ts`, `types/model-catalog.ts` and `types/feature-flags.ts`. `types/index.ts` is the package root. |
+| `types/` | One module per subject, for example `types/fleet-controller.ts`, `types/glm.ts`, `types/sizing.ts`, `types/model-catalog.ts` and `types/feature-flags.ts`. `types/index.ts` is the package root. |
 | `server/` | Service helpers such as `service-logger` and `user-claim` |
 
 The `exports` map in `package.json` lists every public module, imported as
@@ -53,6 +53,42 @@ catalogs (`core/go/modelcatalog/catalog.json`,
 `llm-broker/go/internal/broker/openrouter_catalog.go`). `gateway/openclaw-tarball/publish.mjs`
 runs it automatically during every daily Gateway refresh. After you edit `direct.go`, run
 `pnpm run refresh:models --sync-only`.
+
+## Upgrading to 0.7.0
+
+Version 0.7.0 publishes `@octogee/shared` only and removes exports that nothing
+in Octogee Cloud or its plugins reads. Search your imports for the paths below.
+Stay on 0.6.2 until you have replaced them.
+
+### `@octogee/core` and `@octogee/core-testing`
+
+Both packages end at 0.6.2. The Go services own what they did.
+
+| You used | Use instead |
+| --- | --- |
+| Gateway allocation, user moves, releases and fleet operations | The [Admin API](https://github.com/octogee-ai/octogee-cloud/blob/main/docs/admin-api-automation.md), with the types in `types/fleet-api-v1` |
+| Platform state, secrets, chat and Git hosts, deployment targets | The packages in [`core/go`](https://github.com/octogee-ai/octogee-cloud/blob/main/core/README.md), from a source checkout |
+| `resolve-deployment-target`, `render-deployment-target-helm-values` | [`scripts/distribution/deployment-target.sh`](https://github.com/octogee-ai/octogee-cloud/blob/main/scripts/distribution/README.md) |
+| `internal-fetch` | `@octogee/shared/server/internal-fetch` |
+| Other modules and the test helpers | No replacement. Copy the code you need from 0.6.2 |
+
+### `@octogee/shared`
+
+| Removed path | Use instead |
+| --- | --- |
+| `types/agent-store-cells`, `types/fleet-broker`, `types/gateway-mutable-config`, `types/gateway-releases`, `types/shared-gateway-pool` | The package root, `@octogee/shared`, for the names it exports |
+| `types/builder-identity`, `types/user-identity` | `server/user-claim` to read a gateway's user claim |
+| `server/platform-api-v1` | The user API over HTTP. The [project home guide](https://github.com/octogee-ai/octogee-cloud/blob/main/docs/team-project.md#use-the-same-api-from-your-own-client) shows the calls |
+| `server/model-catalog-sync` | `pnpm run refresh:models` in a source checkout |
+| `types/isolated-gateway-id`, `types/isolated-operation-ids`, `types/orchestrator-placement`, `types/placement-receipts` | The gateway and operation IDs that the Admin API returns |
+| `server/agent-control-signatures`, `server/desk-identity`, `server/repeat-squelch`, `server/surge-openclaw-process`, `server/vm-routes` | No replacement. These were internal to the services |
+| `types/agent`, `types/channel`, `types/member`, `types/workspace` | No replacement. Declare the fields you read |
+| `types/channel-session-models`, `types/dashboard-asset-request`, `types/dev-origins`, `types/free-storage`, `types/gateway-access`, `types/path-validation`, `types/project-retention`, `types/text-validation`, `types/workspace-storage-quota` | No replacement |
+
+The package root no longer exports the names that came from `types/agent`,
+`types/channel`, `types/isolated-gateway-id`, `types/member`,
+`types/orchestrator-placement`, `types/placement-receipts`,
+`types/project-retention` and `types/workspace`.
 
 ## Develop in the Cloud checkout
 

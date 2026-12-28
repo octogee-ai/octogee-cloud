@@ -8,8 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Mirror the history projection in core/src/agent-transcripts.ts. The source
-// stays frozen and retains ownership. Never share queues, tools or credentials.
+// The source stays frozen and retains ownership. Never share queues, tools or credentials.
 var transcriptRelations = []string{
 	"schema_meta", "openclaw_schema_meta", "conversations", "session_nodes", "session_entry_snapshots", "session_participants",
 	"session_members", "session_windows", "session_conversations", "transcript_events",

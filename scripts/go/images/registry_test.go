@@ -149,16 +149,16 @@ func archive(t *testing.T, paths []string) string {
 
 func TestRefusesAnImageThatCarriesFilesFromElsewhere(t *testing.T) {
 	root := t.TempDir()
-	for _, path := range []string{"core/src/config.ts", "shared/types/user.ts", "platform-api/project-home/index.html", "gateway/extensions/platform/octogee-chat-tools"} {
+	for _, path := range []string{"shared/types/user.ts", "platform-api/project-home/index.html", "gateway/extensions/platform/octogee-chat-tools"} {
 		nodetest.Write(t, filepath.Join(root, path), "", 0o600)
 	}
 	digests := nodetest.File(t, "digests.json", nodetest.JSON(t, map[string]any{"platform": "linux/amd64", "images": map[string]string{"octogee-api": digest("1")}}))
 	allowed := []string{
-		"app/core/dist/config.js", "octogee/shared/dist/types/user.d.ts", "octogee/extensions/octogee-chat-tools/index.js", "workspace/platform-api/project-home/index.html",
+		"octogee/shared/dist/types/user.d.ts", "octogee/extensions/octogee-chat-tools/index.js", "workspace/platform-api/project-home/index.html",
 		"app/node_modules/express/index.js", "usr/local/lib/product/x.js", "opt/openclaw-aot/runtime/dist/product/x.js", "usr/local/bin/octogee-gateway-edge",
 	}
 	refused := []string{
-		"app/core/dist/removed.js", "app/llm-broker/src/main.ts", "app/node_modules/@octogee/product-core/index.js", "octogee/extensions/octogee-board-tools/index.js",
+		"app/shared/dist/types/removed.js", "app/llm-broker/src/main.ts", "app/node_modules/@octogee/product-core/index.js", "octogee/extensions/octogee-board-tools/index.js",
 		"octogee/scripts/product/lib/plans.ts", "workspace/platform-api/project-home/extra.css",
 	}
 	for _, listing := range []string{"export", "buildkit"} {

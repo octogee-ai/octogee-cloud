@@ -225,7 +225,6 @@ export function readDigestDirectory(directory) {
 const sourceRules = [
   [/(?:^|\/)platform-api\/(project-home\/.+)$/, path => [`platform-api/${path}`]],
   [/(?:^|\/)provisioning-service\/dist\/(src\/.+?)(?:\.d\.ts|\.js\.map|\.js)$/, path => [`provisioning-service/${path}.ts`]],
-  [/(?:^|\/)core\/dist\/(.+?)(?:\.d\.ts|\.js\.map|\.js)$/, path => [`core/src/${path}.ts`]],
   [/(?:^|\/)shared\/dist\/(.+?)(?:\.d\.ts|\.js\.map|\.js)$/, path => [`shared/${path}.ts`]],
   [/^octogee\/extensions\/([^/]+)\//, extension => [`gateway/extensions/platform/${extension}`]],
 ];

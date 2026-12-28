@@ -388,14 +388,6 @@ export {
 
 export { OPENCLAW_PROTOCOL_VERSION } from './openclaw-wire.js';
 
-export { isolatedGatewayIdForSlug, isolatedGatewayId } from './isolated-gateway-id.js';
-
-export {
-  PLACEMENT_RECEIPTS_SUBCOLLECTION,
-  placementReceiptDocId,
-} from './placement-receipts.js';
-export type { PlacementReceipt, PlacementReceiptKind } from './placement-receipts.js';
-
 export type {
   DeviceIdentity,
   DeviceAuthPayloadV3Params,

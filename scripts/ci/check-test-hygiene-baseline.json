@@ -1,11 +1,4 @@
 {
-  "ruleA": [
-    "core/src/connectors/kms.ts::_setKmsClientForTesting",
-    "core/src/deployment-environment.ts::resetDeploymentTargetsForTests",
-    "core/src/user-lifecycle.ts::_inFlightUidsHasForTests",
-    "core/src/user-lifecycle.ts::_resetInFlightUidsForTests"
-  ],
-  "ruleB": {
-    "gateway-supervisor/go/internal/sysconfig/tool_lists_test.go": 1
-  }
+  "ruleA": [],
+  "ruleB": {}
 }

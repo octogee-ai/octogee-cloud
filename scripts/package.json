@@ -21,7 +21,6 @@
   },
   "nativeModules": [],
   "dependencies": {
-    "@octogee/core": "workspace:*",
     "@octogee/shared": "workspace:*",
     "tsx": "^4.23.16",
     "yaml": "^2.9.1"

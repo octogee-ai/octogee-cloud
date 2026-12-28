@@ -1,18 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { checkPinnedSchedulerMessages } from "./pinned-scheduler-messages.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-function postgresSuites() {
-  const specs = globSync("src/**/*.integration.spec.ts", { cwd: join(root, "core") })
-    .map(file => file.replaceAll("\\", "/"))
-    .sort();
-  if (!specs.length) throw new Error("Missing core PostgreSQL integration suites");
-  return specs;
-}
 
 function isValidNativeCheckout(checkout) {
   return existsSync(join(checkout, "package.json"))
@@ -101,25 +94,18 @@ function recordStepFailure(failures, label, fn) {
 }
 
 function parseMode(only) {
-  if (only === "all") return { runTs: true, runGoFleet: true, runGoOther: true };
-  if (only === "ts") return { runTs: true, runGoFleet: false, runGoOther: false };
-  if (only === "go") return { runTs: false, runGoFleet: true, runGoOther: true };
-  if (only === "go-fleet") return { runTs: false, runGoFleet: true, runGoOther: false };
-  if (only === "go-other") return { runTs: false, runGoFleet: false, runGoOther: true };
+  if (only === "all" || only === "go") return { runGoFleet: true, runGoOther: true };
+  if (only === "go-fleet") return { runGoFleet: true, runGoOther: false };
+  if (only === "go-other") return { runGoFleet: false, runGoOther: true };
   throw new Error(`Unsupported core-postgres mode: ${only}`);
 }
 
-function runTsPostgresSuites({ failures, checkout, suites, env, run }) {
-  recordStepFailure(failures, "Pinned scheduler messages", () => checkPinnedSchedulerMessages(root, checkout));
-  recordStepFailure(failures, "PostgreSQL integration failed", () =>
-    run("npm", ["test", "--", ...suites, "--maxWorkers=3"], { cwd: join(root, "core"), env }));
-}
-
-function runGoPostgresSuites({ failures, bin, connection, socket, checkout, env, run, runGoFleet = true, runGoOther = true }) {
+function runGoPostgresSuites({ failures, bin, connection, socket, checkout, env, run, runGoFleet, runGoOther }) {
   if (runGoOther) {
     recordStepFailure(failures, "Go core PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "./..."], { cwd: join(root, "core/go"), env }));
   }
   if (runGoFleet) {
+    recordStepFailure(failures, "Pinned scheduler messages", () => checkPinnedSchedulerMessages(root, checkout));
     // Go applies this limit to the entire package. The controller race suite simulates
     // hours of restart and recovery ticks against PostgreSQL, so independent tests run in parallel.
     recordStepFailure(failures, "Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "600s", "-count=1", "-run", "^TestPostgres", "./internal/controller", "./internal/adminapi", "./internal/migration", "./cmd/qualify-store-catalog"], { cwd: join(root, "fleet-controller/go"), env: { ...env, OCTOGEE_TEST_RESET_HOST: new URL(env.OCTOGEE_TEST_POSTGRES_DSN).searchParams.get("host") } }));
@@ -144,7 +130,7 @@ function stopPrivateCluster({ started, data, directory, server }) {
 }
 
 export function runCorePostgresChecks({ only = "all" } = {}) {
-  const { runTs, runGoFleet, runGoOther } = parseMode(only);
+  const { runGoFleet, runGoOther } = parseMode(only);
   const bin = "/usr/lib/postgresql/16/bin";
   const run = (command, args, options = {}) => execFileSync(command, args, { cwd: root, stdio: "inherit", ...options });
   const server = (command, args) => process.getuid?.() === 0
@@ -152,7 +138,6 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
     : run(join(bin, command), args);
   const version = run(join(bin, "postgres"), ["--version"], { encoding: "utf8", stdio: "pipe" });
   if (!/^postgres \(PostgreSQL\) 16\./.test(version)) throw new Error("Core CI requires PostgreSQL 16");
-  const suites = runTs ? postgresSuites() : [];
   const directory = mkdtempSync(join(tmpdir(), "oc-pg-"));
   const data = join(directory, "data");
   const socket = join(directory, "socket");
@@ -183,11 +168,10 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
       AND (SELECT extversion FROM pg_extension WHERE extname = 'vector') = '0.8.7'
       FROM pg_roles WHERE rolname = current_user`], { env, encoding: "utf8", stdio: "pipe" });
     if (preflight.trim() !== "t") throw new Error("Core PostgreSQL CI requires a non-superuser CREATEROLE database owner and pgvector 0.8.7");
-    const checkout = only === "go-other" ? "" : prepareNativeCheckout(directory, run, env);
+    const checkout = runGoFleet ? prepareNativeCheckout(directory, run, env) : "";
     if (runGoFleet) env.OCTOGEE_TEST_NATIVE_AGENT_DDL = emitNativeDdl(directory, checkout, run, env);
     const failures = [];
-    if (runTs) runTsPostgresSuites({ failures, checkout, suites, env, run });
-    if (runGoFleet || runGoOther) runGoPostgresSuites({ failures, bin, connection, socket, checkout, env, run, runGoFleet, runGoOther });
+    runGoPostgresSuites({ failures, bin, connection, socket, checkout, env, run, runGoFleet, runGoOther });
     if (failures.length) throw new Error(failures.join("\n"));
   } finally {
     stopPrivateCluster({ started, data, directory, server });

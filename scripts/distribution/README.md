@@ -26,8 +26,7 @@ scripts/distribution/deployment-target.sh --helm --target=test-central
 
 The default resolver output is one `key=value` per line. Use the candidate
 guard in build or release automation. The Helm renderer requires a hosted
-target. `deployment-target.mjs` takes the same arguments and needs a built
-`@octogee/core`; it goes away once products call `deployment-target.sh`.
+target.
 
 In Bash, source `scripts/distribution/deployment.sh`. Use `octogee_load_deployment_target`
 to populate the target variables, or `octogee_deployment_target_field` to
@@ -60,10 +59,9 @@ writes the legacy Helm values to stdout only after validating the selected relea
 
 ## Integration tests
 
-With the scripts workspace dependencies installed, Vitest consumers can
-import repository dependency checks from `testing/repository.ts`. Use `testing/loopback.ts`
-only as a test setup file. It binds wildcard test listeners to loopback.
-These helpers are source-only. They never belong in deployed services.
+Vitest consumers can use `testing/loopback.ts` as a test setup file. It binds
+wildcard test listeners to loopback. It is source-only and never belongs in a
+deployed service.
 
 ## Shared checkout inputs
 

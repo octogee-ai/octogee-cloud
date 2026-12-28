@@ -1,7 +1,5 @@
 {
   "libraries": [
-    "core",
-    "core-testing",
     "shared"
   ],
   "exceptions": [

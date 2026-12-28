@@ -2,7 +2,6 @@ package repocheck
 
 import (
 	"fmt"
-	"maps"
 	"path"
 	"regexp"
 	"slices"
@@ -14,7 +13,6 @@ type manifest struct {
 	Name                                                                  string
 	PackageManager                                                        string
 	Workspaces                                                            any
-	Exports                                                               any
 	Dependencies, DevDependencies, OptionalDependencies, PeerDependencies map[string]string
 	PeerDependenciesMeta                                                  map[string]struct{ Optional bool }
 }
@@ -97,15 +95,8 @@ func manifests(r Repository) ([]string, error) {
 				if section == "devDependencies" {
 					continue
 				}
-				if strings.HasPrefix(name, "firebase-") && slices.Contains(testPackages, name) && !optional || file == "core/package.json" && slices.Contains(testPackages, name) {
+				if strings.HasPrefix(name, "firebase-") && slices.Contains(testPackages, name) && !optional {
 					report("%s installs a test-only package for consumers", entry)
-				}
-			}
-		}
-		if exports, ok := m.Exports.(map[string]any); ok && file == "core/package.json" {
-			for subpath := range maps.Keys(exports) {
-				if strings.HasPrefix(subpath, "./testing/") {
-					report("%s exports %s; test helpers belong in core-testing", file, subpath)
 				}
 			}
 		}

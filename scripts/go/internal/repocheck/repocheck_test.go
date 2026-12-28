@@ -75,7 +75,7 @@ func checkout(t *testing.T, changes map[string]string) string {
 		"core/package.json":                  `{"name":"@octogee/core","exports":{"./config":{}},"dependencies":{"express":"^5.0.0"},"devDependencies":{"vitest":"^5.0.0","firebase-admin":"^14.0.0"}}`,
 		"core/src/config.ts":                 `import express from "express";`,
 		"core/src/config.spec.ts":            `import { it } from "vitest"; import "firebase-admin/firestore";`,
-		"core-testing/src/store.ts":          `import "firebase-admin/firestore";`,
+		"tests/store.ts":                     `import "firebase-admin/firestore";`,
 		"shared/package.json":                `{"name":"@octogee/shared","peerDependencies":{"firebase-admin":"^14.0.0"},"peerDependenciesMeta":{"firebase-admin":{"optional":true}}}`,
 		"shared/types/plan.ts":               `import { b } from "./b.js"; import { join } from "node:path";`,
 	}
@@ -127,7 +127,6 @@ func TestEachRule(t *testing.T) {
 		"file outside the repository": {"scripts/tool.ts", `import "../../product/a.js";`, "component imports: scripts/tool.ts -> (outside the repository):"},
 		"finished exception":          {"scripts/old.mjs", ``, "component imports: scripts/old.mjs -> shared: this exception no longer occurs"},
 		"Firebase in platform code":   {"scripts/tool.ts", `const a = await import("firebase-admin/auth");`, "component imports: scripts/tool.ts loads the test-only package firebase-admin"},
-		"test framework in core":      {"core/src/config.ts", `import { vi } from "vitest";`, "component imports: core/src/config.ts loads the test-only package vitest"},
 		"package in shared types":     {"shared/types/plan.ts", `import { z } from "zod";`, "component imports: shared/types/plan.ts imports zod;"},
 
 		"unpinned pnpm":            {"package.json", `{"packageManager":"pnpm@12"}`, "dependency manifests: package.json must pin"},
@@ -141,8 +140,6 @@ func TestEachRule(t *testing.T) {
 		"second test runner":       {"scripts/package.json", `{"name":"@octogee/scripts","devDependencies":{"@jest/globals":"1"}}`, "dependency manifests: scripts/package.json devDependencies.@jest/globals adds"},
 		"installed Firebase":       {"scripts/package.json", `{"name":"@octogee/scripts","optionalDependencies":{"firebase-functions":"7"}}`, "dependency manifests: scripts/package.json optionalDependencies.firebase-functions installs"},
 		"required Firebase peer":   {"shared/package.json", `{"name":"@octogee/shared","peerDependencies":{"firebase-admin":"14"}}`, "dependency manifests: shared/package.json peerDependencies.firebase-admin installs"},
-		"test package in core":     {"core/package.json", `{"name":"@octogee/core","dependencies":{"supertest":"7"}}`, "dependency manifests: core/package.json dependencies.supertest installs"},
-		"test export from core":    {"core/package.json", `{"name":"@octogee/core","exports":{"./testing/store":{}}}`, "dependency manifests: core/package.json exports ./testing/store"},
 		"second lockfile":          {"core/package-lock.json", "{}", "dependency manifests: core/package-lock.json:"},
 		"committed build output":   {"core/dist/index.js", "", "dependency manifests: core/dist/index.js:"},
 		"service as a package":     {"llm-broker/package.json", `{"name":"@octogee/llm-broker","peerDependencies":{"@octogee/platform-api":"*"}}`, "service boundary: llm-broker/package.json depends on platform-api"},
