@@ -38,7 +38,7 @@ RUN test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y \
       tini \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 998 edge \
-    && useradd -u 998 -g 998 -m -s /usr/sbin/nologin edge \
+    && useradd -u 999 -g 998 -m -s /usr/sbin/nologin edge \
     && groupadd -g 1000 node \
     && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin node
 COPY deploy/cloud-sql/octogee-pg-server-ca.pem /etc/ssl/certs/octogee-postgres-ca.pem

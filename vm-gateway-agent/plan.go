@@ -21,7 +21,6 @@ const (
 	ContainerRoleLabel                       = "ai.octogee.role"
 	UserSlugLabel                            = "ai.octogee.builder-slug"
 	HomeRestoreLabel                         = "ai.octogee.home-restore"
-	EdgeUID                                  = 998
 	EdgeGID                                  = 998
 	GatewayUID                               = 999
 	GatewayGID                               = 999
@@ -29,7 +28,6 @@ const (
 	DesktopGID                               = 1000
 	SharedVolumeGID                          = 1999
 	SharedThreeWayVolumeGID                  = 1998
-	EdgeRuntimeUID                           = "998:998"
 	GatewayRuntimeUID                        = "999:999"
 	DesktopRuntimeUID                        = "1000:1000"
 	RuntimeUID                               = DesktopRuntimeUID
@@ -37,7 +35,6 @@ const (
 	TokenFile                                = "token"
 	CAFile                                   = "ca.crt"
 	HostDesktopControlSecretDir              = "/run/octogee-desktop-control"
-	HostEdgeDesktopControlSecretDir          = "/run/octogee-desktop-control-edge"
 	GatewayEdgeDesktopControlSecretDir       = "/var/run/secrets/octogee-desktop-control"
 	GatewayMirroredDesktopAuthDir            = "/run/octogee/gateway-openclaw-vnc"
 	olderPlatformSlugEnv                     = "GATEWAY_BUILDER_SLUG"
@@ -459,7 +456,7 @@ func containerBinds(
 		binds = append(binds, HostDesktopControlSecretDir+":"+HostDesktopControlSecretDir+":ro")
 	}
 	if edgeService {
-		binds = append(binds, HostEdgeDesktopControlSecretDir+":"+GatewayEdgeDesktopControlSecretDir+":ro")
+		binds = append(binds, edgeDesktopControlSecretDir(ctx.StateRoot)+":"+GatewayEdgeDesktopControlSecretDir+":ro")
 	}
 	if desktopService {
 		binds = append(binds, GatewayDesktopRuntimeDir+":"+GatewayDesktopRuntimeDir, "/tmp/.X11-unix:/tmp/.X11-unix:ro")
@@ -493,6 +490,19 @@ func containerLabels(bundle *GatewayVmRuntimeBundle, container *GatewayVmRuntime
 		labels[OpenShellPolicyLabel] = fp
 	}
 	return labels, nil
+}
+
+// The gateway and the edge exchange owner-only files in one home, so both run
+// as this user. Separate mounts keep each container's credentials private.
+func gatewayRuntimeUID(bundle *GatewayVmRuntimeBundle) int {
+	if bundle != nil && bundle.Desktop != nil && *bundle.Desktop == "x11" {
+		return DesktopUID
+	}
+	return GatewayUID
+}
+
+func edgeDesktopControlSecretDir(stateRoot string) string {
+	return stateRoot + "/tokens/desktop-control-edge"
 }
 
 func bundleSharesNonX11Documents(bundle *GatewayVmRuntimeBundle) bool {
@@ -561,7 +571,7 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 	user := GatewayRuntimeUID
 	switch {
 	case edgeService:
-		user = EdgeRuntimeUID
+		user = fmt.Sprintf("%d:%d", gatewayRuntimeUID(bundle), EdgeGID)
 	case desktopService, x11Gateway, initX11:
 		user = DesktopRuntimeUID
 	case gatewayService, role == "init":

@@ -375,7 +375,7 @@ func volumeOwnerIDs(bundle *GatewayVmRuntimeBundle, volumeName string) (uid, gid
 	}
 	switch {
 	case usedByEdge && !usedByGateway && !usedByDesktop:
-		return EdgeUID, EdgeGID, 0o700, 0o600
+		return gwUID, EdgeGID, 0o700, 0o600
 	case usedByDesktop && !usedByGateway && !usedByEdge:
 		return DesktopUID, DesktopGID, 0o700, 0o600
 	case usedByGateway && !usedByEdge && !usedByDesktop:
@@ -793,17 +793,11 @@ func (d *VmAgentDeps) effectivePendingTokenContainersLocked(extra map[string]boo
 }
 
 func expectedContainerUID(bundle *GatewayVmRuntimeBundle, containerName string) int {
-	x11 := bundle != nil && bundle.Desktop != nil && *bundle.Desktop == "x11"
 	switch containerName {
-	case "gateway-edge":
-		return EdgeUID
 	case GatewayDesktopNodeContainer, "desktop":
 		return DesktopUID
 	default:
-		if x11 {
-			return DesktopUID
-		}
-		return GatewayUID
+		return gatewayRuntimeUID(bundle)
 	}
 }
 
@@ -856,7 +850,7 @@ func tokenVolumeOwnerIDsWithPending(ctx context.Context, deps *VmAgentDeps, bund
 			}
 			continue
 		}
-		if runUID != expectedUID {
+		if runUID != expectedUID || (c.Name == "gateway-edge" && runGID != EdgeGID) {
 			anyMismatch = true
 			mismatchUID = runUID
 			mismatchGID = runGID
@@ -880,7 +874,7 @@ func tokenVolumeOwnerIDsWithPending(ctx context.Context, deps *VmAgentDeps, bund
 		return uid, gid, dirMode, fileMode, nil
 	}
 	// Single-owner private volumes preserve the still-running container's actual
-	// UID/GID in either migration direction (1000->999/998 or 999->1000) until
+	// UID/GID in either migration direction (1000->999 or 999->1000) until
 	// it is stopped for replacement. If a distinct co-mounter is also running at
 	// target UID (e.g. non-X11 gateway 999 transitioning to X11 alongside desktop
 	// 1000), temporarily grant group access to the co-mounter's GID.
@@ -951,8 +945,40 @@ func reconcileAndHoldTokenOwnership(ctx context.Context, deps *VmAgentDeps, bund
 	}, nil
 }
 
+// The host owns the control secret as the desktop user, so the edge reads a
+// copy. A missing source leaves the edge without desktop control.
+func mirrorEdgeControlSecretLocked(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) error {
+	if !slices.ContainsFunc(bundle.Containers, func(c GatewayVmRuntimeContainer) bool { return c.Name == "gateway-edge" }) {
+		return nil
+	}
+	source := deps.ControlSecretFile
+	if source == "" {
+		source = DesktopControlSecretFile
+	}
+	secret, err := deps.Fs.ReadFile(source)
+	if err != nil {
+		return err
+	}
+	dir := edgeDesktopControlSecretDir(deps.StateRoot)
+	if secret == nil || strings.TrimSpace(*secret) == "" {
+		return deps.Fs.Remove(dir + "/secret")
+	}
+	uid, gid := gatewayRuntimeUID(bundle), EdgeGID
+	runUID, runGID, running, err := inspectRunningContainerUser(ctx, deps.Engine, ContainerName("gateway-edge"))
+	if err != nil {
+		return err
+	}
+	if running {
+		uid, gid = runUID, runGID
+	}
+	return writePrivateToken(deps, dir, "secret", *secret, uid, gid, 0o700, 0o600)
+}
+
 func reconcileTokenOwnershipLocked(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, extraStarting map[string]bool) error {
 	deps.setActiveTokenBundleLocked(bundle)
+	if err := mirrorEdgeControlSecretLocked(ctx, deps, bundle); err != nil {
+		return err
+	}
 	starting := deps.effectivePendingTokenContainersLocked(extraStarting)
 	for _, volume := range bundle.Volumes {
 		if volume.Kind != "identityToken" && volume.Kind != "kubernetesApi" {
@@ -1083,6 +1109,9 @@ func writeTokens(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntim
 		}
 		if err := deps.Fs.Chmod(tokensRoot, 0o711); err != nil {
 			return false, errors.Join(append(fetchErrs, err)...)
+		}
+		if err := mirrorEdgeControlSecretLocked(ctx, deps, bundle); err != nil {
+			writeErrs = append(writeErrs, err)
 		}
 		pending := deps.effectivePendingTokenContainersLocked(nil)
 		for _, item := range fetched {

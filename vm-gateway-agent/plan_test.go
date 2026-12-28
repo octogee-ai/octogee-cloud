@@ -68,7 +68,7 @@ func TestPlanBundle(t *testing.T) {
 			t.Fatalf("bad spec labels: %v", gw.Config.Labels)
 		}
 		edge := plan.Services[1]
-		if edge.Name != "octogee-gateway-edge" || edge.Config.User != "998:998" {
+		if edge.Name != "octogee-gateway-edge" || edge.Config.User != "999:998" {
 			t.Fatalf("unexpected gateway-edge: %+v", edge)
 		}
 		hasK8s := false
@@ -81,7 +81,7 @@ func TestPlanBundle(t *testing.T) {
 			t.Fatalf("unexpected edge: %+v", edge)
 		}
 		edgeBinds := strings.Join(*edge.Config.HostConfig.Binds, ",")
-		if !strings.Contains(edgeBinds, "/run/octogee-desktop-control-edge:/var/run/secrets/octogee-desktop-control:ro") {
+		if !strings.Contains(edgeBinds, "/srv/octogee/tokens/desktop-control-edge:/var/run/secrets/octogee-desktop-control:ro") {
 			t.Fatalf("edge missing desktop control secret bind: %s", edgeBinds)
 		}
 	})
@@ -158,8 +158,8 @@ func TestPlanBundle(t *testing.T) {
 			return p
 		}
 		x11 := withShm(strPtr("x11"))
-		if x11.Services[0].Config.User != "1000:1000" || x11.Init.Config.User != "1000:1000" || x11.Services[1].Config.User != "998:998" {
-			t.Fatalf("expected x11 gateway/init 1000:1000 and edge 998:998, got gw=%s init=%s edge=%s", x11.Services[0].Config.User, x11.Init.Config.User, x11.Services[1].Config.User)
+		if x11.Services[0].Config.User != "1000:1000" || x11.Init.Config.User != "1000:1000" || x11.Services[1].Config.User != "1000:998" {
+			t.Fatalf("expected x11 gateway/init 1000:1000 and edge 1000:998, got gw=%s init=%s edge=%s", x11.Services[0].Config.User, x11.Init.Config.User, x11.Services[1].Config.User)
 		}
 		gw := x11.Services[0].Config.HostConfig
 		if gw.ShmSize == nil || *gw.ShmSize != 256*1024*1024 {
