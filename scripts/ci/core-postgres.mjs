@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -85,11 +85,57 @@ function runStatePinRollCheck({ bin, connection, socket, checkout, env, run }) {
   }
 }
 
-function recordStepFailure(failures, label, fn) {
+// log_lock_waits names a holder only by process ID, and by the time a step fails the holder is gone.
+const lockHolders = String.raw`DO $$
+DECLARE wait text;
+BEGIN
+  FOR wait IN
+    SELECT format('lock wait: process %s has waited %s s for process %s (%s, %s, transaction open for %s s), whose last query is: %s',
+      waiter.pid, round(extract(epoch FROM clock_timestamp() - waiting.since)), blocker.pid, holder.datname, holder.state,
+      round(extract(epoch FROM clock_timestamp() - holder.xact_start)), holder.query)
+    FROM pg_stat_activity waiter
+    JOIN (SELECT pid, min(waitstart) AS since FROM pg_locks WHERE NOT granted GROUP BY pid) waiting USING (pid)
+    CROSS JOIN LATERAL unnest(pg_blocking_pids(waiter.pid)) AS blocker(pid)
+    LEFT JOIN pg_stat_activity holder ON holder.pid = blocker.pid
+  LOOP
+    RAISE LOG '%', wait;
+  END LOOP;
+END $$
+\watch 5
+`;
+
+function watchLockHolders({ bin, connection, directory }) {
+  const file = join(directory, "lock-holders.sql");
+  writeFileSync(file, lockHolders);
+  const watch = spawn(join(bin, "psql"), [...connection, "-d", "postgres", "-X", "-f", file], {
+    stdio: "ignore", env: { ...process.env, PGOPTIONS: "-c log_error_verbosity=terse -c log_min_error_statement=panic" },
+  });
+  watch.on("error", error => console.error(`Lock holders were not recorded: ${error.message}`));
+  watch.unref();
+  return watch;
+}
+
+const lockEvent = /(?:LOG|ERROR): {2}(?:process \d+ .*(?:Lock on|deadlock)|lock wait:|deadlock detected|canceling statement due to lock timeout)/;
+
+function lockLines(log) {
+  let related = false;
+  return log.replace(/\n\t[ \t]*/g, " ").split("\n").filter(line => {
+    if (!/\] (?:DETAIL|HINT|CONTEXT|STATEMENT): /.test(line)) related = lockEvent.test(line);
+    return related;
+  }).slice(-200).map(line => line
+    .replace(/\b(password\b\s*=?\s*)[^]*/i, "$1[redacted]")
+    .replace(/postgres(?:ql)?:\/\/\S+|SCRAM-SHA-256\S+/gi, "[redacted]")
+    .slice(0, 600));
+}
+
+function recordStepFailure({ failures, log }, label, fn) {
+  const { length } = readFileSync(log);
   try {
     fn();
   } catch (error) {
     failures.push(`${label}: ${error.message}`);
+    const lines = lockLines(readFileSync(log).subarray(length).subarray(-4 * 1024 * 1024).toString("utf8"));
+    if (lines.length) console.error([`${label}. PostgreSQL lock waits:`, ...lines].join("\n"));
   }
 }
 
@@ -100,21 +146,22 @@ function parseMode(only) {
   throw new Error(`Unsupported core-postgres mode: ${only}`);
 }
 
-function runGoPostgresSuites({ failures, bin, connection, socket, checkout, env, run, runGoFleet, runGoOther }) {
+function runGoPostgresSuites({ failures, log, bin, connection, socket, checkout, env, run, runGoFleet, runGoOther }) {
+  const step = (label, fn) => recordStepFailure({ failures, log }, label, fn);
   if (runGoOther) {
-    recordStepFailure(failures, "Go core PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "./..."], { cwd: join(root, "core/go"), env }));
+    step("Go core PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "./..."], { cwd: join(root, "core/go"), env }));
   }
   if (runGoFleet) {
-    recordStepFailure(failures, "Pinned scheduler messages", () => checkPinnedSchedulerMessages(root, checkout));
+    step("Pinned scheduler messages", () => checkPinnedSchedulerMessages(root, checkout));
     // Go applies this limit to the entire package. The controller race suite simulates
     // hours of restart and recovery ticks against PostgreSQL, so independent tests run in parallel.
-    recordStepFailure(failures, "Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "600s", "-count=1", "-run", "^TestPostgres", "./internal/controller", "./internal/adminapi", "./internal/migration", "./cmd/qualify-store-catalog"], { cwd: join(root, "fleet-controller/go"), env: { ...env, OCTOGEE_TEST_RESET_HOST: new URL(env.OCTOGEE_TEST_POSTGRES_DSN).searchParams.get("host") } }));
-    recordStepFailure(failures, "PostgreSQL state pin-roll failed", () => runStatePinRollCheck({ bin, connection, socket, checkout, env, run }));
+    step("Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "600s", "-count=1", "-run", "^TestPostgres", "./internal/controller", "./internal/adminapi", "./internal/migration", "./cmd/qualify-store-catalog"], { cwd: join(root, "fleet-controller/go"), env: { ...env, OCTOGEE_TEST_RESET_HOST: new URL(env.OCTOGEE_TEST_POSTGRES_DSN).searchParams.get("host") } }));
+    step("PostgreSQL state pin-roll failed", () => runStatePinRollCheck({ bin, connection, socket, checkout, env, run }));
   }
   if (runGoOther) {
-    recordStepFailure(failures, "Go platform API PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "-run", "^TestPostgres", "./internal/...", "./cmd/octogee-api"], { cwd: join(root, "platform-api/go"), env }));
-    recordStepFailure(failures, "Go gateway supervisor PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "-run", "^TestPostgres", "./internal/..."], { cwd: join(root, "gateway-supervisor/go"), env }));
-    recordStepFailure(failures, "Go broker ledger integration failed", () => run("go", ["test", "-race", "-timeout", "60s", "-count=1", "-run", "^TestPostgresUsageLedgerContracts$", "./internal/pgstore"], { cwd: join(root, "llm-broker/go"), env }));
+    step("Go platform API PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "-run", "^TestPostgres", "./internal/...", "./cmd/octogee-api"], { cwd: join(root, "platform-api/go"), env }));
+    step("Go gateway supervisor PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "-run", "^TestPostgres", "./internal/..."], { cwd: join(root, "gateway-supervisor/go"), env }));
+    step("Go broker ledger integration failed", () => run("go", ["test", "-race", "-timeout", "60s", "-count=1", "-run", "^TestPostgresUsageLedgerContracts$", "./internal/pgstore"], { cwd: join(root, "llm-broker/go"), env }));
   }
 }
 
@@ -141,13 +188,15 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "oc-pg-"));
   const data = join(directory, "data");
   const socket = join(directory, "socket");
+  const log = join(directory, "server.log");
   let started = false;
+  let watch;
   try {
     mkdirSync(socket, { mode: 0o700 });
     if (process.getuid?.() === 0) run("chown", ["-R", "postgres:postgres", directory]);
     server("initdb", ["-D", data, "--username=postgres", "--auth-local=trust", "--auth-host=reject", "--encoding=UTF8", "--no-locale"]);
-    appendFileSync(join(data, "postgresql.conf"), `\nlisten_addresses = ''\nunix_socket_directories = '${socket.replaceAll("'", "''")}'\nunix_socket_permissions = 0700\nfsync = off\nmax_locks_per_transaction = 64\n`);
-    server("pg_ctl", ["-D", data, "-l", join(directory, "server.log"), "-w", "-t", "30", "start"]);
+    appendFileSync(join(data, "postgresql.conf"), `\nlisten_addresses = ''\nunix_socket_directories = '${socket.replaceAll("'", "''")}'\nunix_socket_permissions = 0700\nfsync = off\nmax_locks_per_transaction = 64\nlog_lock_waits = on\n`);
+    server("pg_ctl", ["-D", data, "-l", log, "-w", "-t", "30", "start"]);
     started = true;
     const connection = ["-h", socket, "-U", "postgres", "-v", "ON_ERROR_STOP=1"];
     run(join(bin, "psql"), [...connection, "-d", "postgres", "-c", "CREATE ROLE octogee_ci_admin LOGIN NOSUPERUSER NOCREATEDB CREATEROLE NOREPLICATION NOBYPASSRLS"]);
@@ -171,9 +220,11 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
     const checkout = runGoFleet ? prepareNativeCheckout(directory, run, env) : "";
     if (runGoFleet) env.OCTOGEE_TEST_NATIVE_AGENT_DDL = emitNativeDdl(directory, checkout, run, env);
     const failures = [];
-    runGoPostgresSuites({ failures, bin, connection, socket, checkout, env, run, runGoFleet, runGoOther });
+    watch = watchLockHolders({ bin, connection, directory });
+    runGoPostgresSuites({ failures, log, bin, connection, socket, checkout, env, run, runGoFleet, runGoOther });
     if (failures.length) throw new Error(failures.join("\n"));
   } finally {
+    watch?.kill();
     stopPrivateCluster({ started, data, directory, server });
   }
 }
