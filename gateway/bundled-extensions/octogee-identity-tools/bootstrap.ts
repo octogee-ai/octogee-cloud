@@ -34,32 +34,6 @@ function atomicWrite(file: string, value: string): void {
   fs.renameSync(temp, file);
 }
 
-export function beginWorkspaceIdentityBoot(env: NodeJS.ProcessEnv = process.env): void {
-  if (!enabled(env)) return;
-  const state = files(env);
-  atomicWrite(state.boot, randomUUID());
-  fs.rmSync(state.ready, { force: true });
-}
-
-export function workspaceIdentityReady(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (!enabled(env)) return true;
-  const state = files(env);
-  return fs.existsSync(state.boot) && fs.existsSync(state.ready)
-    && fs.readFileSync(state.boot, "utf8") === fs.readFileSync(state.ready, "utf8");
-}
-
-export function workspaceOwnerIdentityReady(env: NodeJS.ProcessEnv, ownerUid: string): boolean {
-  if (!enabled(env)) return true;
-  const owner = files(env).owner;
-  return fs.existsSync(owner) && fs.readFileSync(owner, "utf8") === ownerUid;
-}
-
-export function assertWorkspaceIdentityReady(env: NodeJS.ProcessEnv = process.env): void {
-  if (!workspaceIdentityReady(env)) {
-    throw new Error("OpenClaw workspace identities are not initialized for this boot");
-  }
-}
-
 async function readSignedInProfile(ws: WebSocket, uid: string): Promise<NativeProfile> {
   const self = await sendWsRequest({ ws, id: randomUUID(), method: "users.self", timeoutMs: 5000, params: {} }) as { profile?: Partial<NativeProfile> } | undefined;
   const profile = self?.profile;

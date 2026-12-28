@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { trustedBrokerBaseUrl } from "./trusted-broker-url.js";
+import { trustedBrokerBaseUrl } from "../trusted-broker-url.js";
 
 describe("trustedBrokerBaseUrl", () => {
   it("accepts only CONTROL_PLANE_NAMESPACE when set and rejects K8S_NAMESPACE", () => {

@@ -116,7 +116,7 @@ func drive(t *testing.T, g *gateway, args ...string) scripttest.Result {
 	if err := os.MkdirAll(dir+"/node_modules/@octogee", 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for link, target := range map[string]string{"ws": "core/node_modules/ws", "@octogee/shared": "shared"} {
+	for link, target := range map[string]string{"ws": "gateway/bundled-extensions/octogee-identity-tools/node_modules/ws", "@octogee/shared": "shared"} {
 		if err := os.Symlink(scripttest.Path(target), filepath.Join(dir, "node_modules", link)); err != nil {
 			t.Fatal(err)
 		}
