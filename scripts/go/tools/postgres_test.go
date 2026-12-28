@@ -227,10 +227,10 @@ func TestReportsEveryDatabaseFailureAndStillStopsTheServer(t *testing.T) {
 
 func TestShowsLockWaitsOnlyForTheFailedSuite(t *testing.T) {
 	const at = "2026-01-02 03:04:05.678 UTC "
-	log := at + "[7] LOG:  process 7 still waiting for ShareLock on transaction 9 after 1000.1 ms\n" +
+	log := at + "[6] STATEMENT:  SELECT unrelated\n\t\n" + at + "[7] LOG:  process 7 still waiting for ShareLock on transaction 9 after 1000.1 ms\n" +
 		at + "[7] DETAIL:  Process holding the lock: 8. Wait queue: 7.\n" +
 		at + "[7] STATEMENT:  UPDATE stores\n\t   SET directory='SUITE'\n" +
-		at + "[9] LOG:  lock wait: process 7 has waited 5 s for process 8 (example, idle in transaction), whose last query is: ALTER ROLE a PASSWORD 'it''s-secret'\n" +
+		at + "[9] LOG:  lock wait: process 7 has waited 5 s for process 8 (example, idle in transaction), whose last query is: ALTER ROLE a PASSWORD 'it''s-\r\n\tsecret'\n" +
 		at + "[7] ERROR:  canceling statement due to lock timeout\n" +
 		at + "[7] STATEMENT:  SELECT dblink('postgresql://a:secret@example/b')\n" +
 		at + "[6] ERROR:  relation \"unrelated\" does not exist\n" + at + "[6] STATEMENT:  SELECT unrelated\n"

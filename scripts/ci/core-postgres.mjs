@@ -119,11 +119,11 @@ const lockEvent = /(?:LOG|ERROR): {2}(?:process \d+ .*(?:Lock on|deadlock)|lock 
 
 function lockLines(log) {
   let related = false;
-  return log.replace(/\n\t\s*/g, " ").split("\n").filter(line => {
+  return log.replace(/\n\t[ \t]*/g, " ").split("\n").filter(line => {
     if (!/\] (?:DETAIL|HINT|CONTEXT|STATEMENT): /.test(line)) related = lockEvent.test(line);
     return related;
   }).slice(-200).map(line => line
-    .replace(/\b(password\b\s*=?\s*).*/i, "$1[redacted]")
+    .replace(/\b(password\b\s*=?\s*)[^]*/i, "$1[redacted]")
     .replace(/postgres(?:ql)?:\/\/\S+|SCRAM-SHA-256\S+/gi, "[redacted]")
     .slice(0, 600));
 }
@@ -134,7 +134,7 @@ function recordStepFailure({ failures, log }, label, fn) {
     fn();
   } catch (error) {
     failures.push(`${label}: ${error.message}`);
-    const lines = lockLines(readFileSync(log).subarray(length).toString("utf8"));
+    const lines = lockLines(readFileSync(log).subarray(length).subarray(-4 * 1024 * 1024).toString("utf8"));
     if (lines.length) console.error([`${label}. PostgreSQL lock waits:`, ...lines].join("\n"));
   }
 }
