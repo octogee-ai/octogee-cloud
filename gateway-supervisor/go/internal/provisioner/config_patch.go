@@ -80,7 +80,6 @@ type ApplyConfigPatchArgs struct {
 	BuildReplacePaths    func(current any) []string
 	LogPrefix            string
 	SkipIfAlreadyApplied bool
-	BeforeRetry          func(context.Context) (bool, error)
 }
 
 type ApplyConfigPatchOptions struct {
@@ -239,15 +238,22 @@ func ApplyConfigPatch(ctx context.Context, args ApplyConfigPatchArgs, opts Apply
 			return AppliedConfigPatchReceipt{}, err
 		}
 
-		if args.SkipIfAlreadyApplied && mergePatchValueAlreadyApplied(current, patchNorm) {
-			return settleConfigNoop(ctx, opts.RPC, opts.Cache, hash, attempt)
+		noop := args.SkipIfAlreadyApplied && mergePatchValueAlreadyApplied(current, patchNorm)
+		if !noop {
+			var replacePaths []string
+			if args.BuildReplacePaths != nil {
+				replacePaths = args.BuildReplacePaths(current)
+			}
+			var patched ConfigPatchResult
+			patched, err = opts.RPC.ConfigPatch(ctx, patchNorm, hash, replacePaths)
+			noop = patched.Noop
 		}
-
-		var replacePaths []string
-		if args.BuildReplacePaths != nil {
-			replacePaths = args.BuildReplacePaths(current)
+		if err == nil && noop {
+			var receipt AppliedConfigPatchReceipt
+			if receipt, err = settleConfigNoop(ctx, opts.RPC, opts.Cache, hash, attempt); err == nil {
+				return receipt, nil
+			}
 		}
-		patchRes, err := opts.RPC.ConfigPatch(ctx, patchNorm, hash, replacePaths)
 		if err != nil {
 			var wire *OpenclawWireError
 			if errors.As(err, &wire) && wire.Code == "rpc-error" && persistedSupersededRe.MatchString(wire.Message) {
@@ -290,21 +296,9 @@ func ApplyConfigPatch(ctx context.Context, args ApplyConfigPatchArgs, opts Apply
 			if err := sleepCtx(ctx, delayDur); err != nil {
 				return AppliedConfigPatchReceipt{}, err
 			}
-			if args.BeforeRetry != nil {
-				cont, brErr := args.BeforeRetry(ctx)
-				if brErr != nil {
-					return AppliedConfigPatchReceipt{}, brErr
-				}
-				if !cont {
-					return AppliedConfigPatchReceipt{}, err
-				}
-			}
 			continue
 		}
 
-		if patchRes.Noop {
-			return settleConfigNoop(ctx, opts.RPC, opts.Cache, hash, attempt)
-		}
 		opts.Cache.Invalidate()
 		logFn(fmt.Sprintf("%sconfig.patch OK attempt=%d", args.LogPrefix, attempt))
 		return AppliedConfigPatchReceipt{Mode: "rpc", Attempts: attempt}, nil

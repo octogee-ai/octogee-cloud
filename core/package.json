@@ -53,10 +53,6 @@
       "types": "./dist/project-agent-workspaces.d.ts",
       "default": "./dist/project-agent-workspaces.js"
     },
-    "./admin-dry-run": {
-      "types": "./dist/admin-dry-run.d.ts",
-      "default": "./dist/admin-dry-run.js"
-    },
     "./isolated-prelaunch": {
       "types": "./dist/isolated-prelaunch.d.ts",
       "default": "./dist/isolated-prelaunch.js"
@@ -73,22 +69,6 @@
       "types": "./dist/git-metadata.d.ts",
       "default": "./dist/git-metadata.js"
     },
-    "./admin-user-directory-router": {
-      "types": "./dist/admin-user-directory-router.d.ts",
-      "default": "./dist/admin-user-directory-router.js"
-    },
-    "./admin-fleet-router": {
-      "types": "./dist/admin-fleet-router.d.ts",
-      "default": "./dist/admin-fleet-router.js"
-    },
-    "./admin-placement-router": {
-      "types": "./dist/admin-placement-router.d.ts",
-      "default": "./dist/admin-placement-router.js"
-    },
-    "./admin-placement-shared-router": {
-      "types": "./dist/admin-placement-shared-router.d.ts",
-      "default": "./dist/admin-placement-shared-router.js"
-    },
     "./parked-gateway-prewarm": {
       "types": "./dist/parked-gateway-prewarm.d.ts",
       "default": "./dist/parked-gateway-prewarm.js"
@@ -96,10 +76,6 @@
     "./isolated-gateway-lifecycle": {
       "types": "./dist/isolated-gateway-lifecycle/index.d.ts",
       "default": "./dist/isolated-gateway-lifecycle/index.js"
-    },
-    "./admin-placement-isolated-router": {
-      "types": "./dist/admin-placement-isolated-router.d.ts",
-      "default": "./dist/admin-placement-isolated-router.js"
     },
     "./placement-automation-handoff": {
       "types": "./dist/placement-automation-handoff.d.ts",
@@ -113,18 +89,6 @@
       "types": "./dist/placement-migrations.d.ts",
       "default": "./dist/placement-migrations.js"
     },
-    "./admin-shared-pool-router": {
-      "types": "./dist/admin-shared-pool-router.d.ts",
-      "default": "./dist/admin-shared-pool-router.js"
-    },
-    "./admin-user-router": {
-      "types": "./dist/admin-user-router.d.ts",
-      "default": "./dist/admin-user-router.js"
-    },
-    "./workspace-reservation": {
-      "types": "./dist/workspace-reservation.d.ts",
-      "default": "./dist/workspace-reservation.js"
-    },
     "./normal-fleet-mutation": {
       "types": "./dist/normal-fleet-mutation.d.ts",
       "default": "./dist/normal-fleet-mutation.js"
@@ -132,14 +96,6 @@
     "./operation-audit": {
       "types": "./dist/operation-audit.d.ts",
       "default": "./dist/operation-audit.js"
-    },
-    "./operation-stall-park": {
-      "types": "./dist/operation-stall-park.d.ts",
-      "default": "./dist/operation-stall-park.js"
-    },
-    "./admin-shape": {
-      "types": "./dist/admin-shape.d.ts",
-      "default": "./dist/admin-shape.js"
     },
     "./agent-model-token-materializer": {
       "types": "./dist/agent-model-token-materializer.d.ts",
@@ -164,10 +120,6 @@
     "./user-account": {
       "types": "./dist/user-account.d.ts",
       "default": "./dist/user-account.js"
-    },
-    "./platform-state-user-accounts": {
-      "types": "./dist/platform-state-user-accounts.d.ts",
-      "default": "./dist/platform-state-user-accounts.js"
     },
     "./sizing-key": {
       "types": "./dist/sizing-key.d.ts",
@@ -212,10 +164,6 @@
     "./user-lifecycle": {
       "types": "./dist/user-lifecycle.d.ts",
       "default": "./dist/user-lifecycle.js"
-    },
-    "./user-deletion-plan": {
-      "types": "./dist/user-deletion-plan.d.ts",
-      "default": "./dist/user-deletion-plan.js"
     },
     "./user-snapshot-mapping": {
       "types": "./dist/user-snapshot-mapping.d.ts",
@@ -269,17 +217,9 @@
       "types": "./dist/fleet-state.d.ts",
       "default": "./dist/fleet-state.js"
     },
-    "./durable-user-rebuild": {
-      "types": "./dist/durable-user-rebuild.d.ts",
-      "default": "./dist/durable-user-rebuild.js"
-    },
     "./placement-refusal": {
       "types": "./dist/placement-refusal.d.ts",
       "default": "./dist/placement-refusal.js"
-    },
-    "./stranded-source-restore": {
-      "types": "./dist/stranded-source-restore.d.ts",
-      "default": "./dist/stranded-source-restore.js"
     },
     "./fleet-state-sections": {
       "types": "./dist/fleet-state-sections.d.ts",
@@ -292,10 +232,6 @@
     "./gateway-device-identity": {
       "types": "./dist/gateway-device-identity.d.ts",
       "default": "./dist/gateway-device-identity.js"
-    },
-    "./operator-placement": {
-      "types": "./dist/operator-placement.d.ts",
-      "default": "./dist/operator-placement.js"
     },
     "./gateway-retirement-claim": {
       "types": "./dist/gateway-retirement-claim.d.ts",
@@ -360,10 +296,6 @@
     "./workspace-slugs": {
       "types": "./dist/workspace-slugs.d.ts",
       "default": "./dist/workspace-slugs.js"
-    },
-    "./provisionSteps": {
-      "types": "./dist/provisionSteps.d.ts",
-      "default": "./dist/provisionSteps.js"
     },
     "./provisioner-platform-state": {
       "types": "./dist/provisioner-platform-state.d.ts",
@@ -433,11 +365,6 @@
       "types": "./dist/shared-gateway-pool-read.d.ts",
       "default": "./dist/shared-gateway-pool-read.js"
     },
-    "./timestamps": {
-      "types": "./dist/timestamps.d.ts",
-      "import": "./dist/timestamps.js",
-      "default": "./dist/timestamps.js"
-    },
     "./openclaw-workspace-bootstrap": {
       "types": "./dist/openclaw-workspace-bootstrap.d.ts",
       "default": "./dist/openclaw-workspace-bootstrap.js"
@@ -457,10 +384,6 @@
     "./shared-source-recovery": {
       "types": "./dist/shared-source-recovery.d.ts",
       "default": "./dist/shared-source-recovery.js"
-    },
-    "./agent-store-inventory": {
-      "types": "./dist/agent-store-inventory.d.ts",
-      "default": "./dist/agent-store-inventory.js"
     },
     "./auth-profile-store": {
       "types": "./dist/auth-profile-store.d.ts",
@@ -489,14 +412,6 @@
     "./provisioning-service-client": {
       "types": "./dist/provisioning-service-client.d.ts",
       "default": "./dist/provisioning-service-client.js"
-    },
-    "./provisioning-sync": {
-      "types": "./dist/provisioning-sync.d.ts",
-      "default": "./dist/provisioning-sync.js"
-    },
-    "./provisioning-mirror": {
-      "types": "./dist/provisioning-mirror.d.ts",
-      "default": "./dist/provisioning-mirror.js"
     },
     "./user-identity-provider": {
       "types": "./dist/user-identity-provider.d.ts",
@@ -542,10 +457,6 @@
       "types": "./dist/model-broker/limits.d.ts",
       "default": "./dist/model-broker/limits.js"
     },
-    "./model-broker/owner-spend-standing": {
-      "types": "./dist/model-broker/owner-spend-standing.d.ts",
-      "default": "./dist/model-broker/owner-spend-standing.js"
-    },
     "./model-broker/rails": {
       "types": "./dist/model-broker/rails.d.ts",
       "default": "./dist/model-broker/rails.js"
@@ -565,37 +476,15 @@
     "./model-broker/web-research-error": {
       "types": "./dist/model-broker/web-research-error.d.ts",
       "default": "./dist/model-broker/web-research-error.js"
-    },
-    "./broker-user-snapshot": {
-      "types": "./dist/broker-user-snapshot.d.ts",
-      "default": "./dist/broker-user-snapshot.js"
     }
   },
   "typesVersions": {
     "*": {
-      "admin-user-directory-router": [
-        "dist/admin-user-directory-router.d.ts"
-      ],
-      "admin-fleet-router": [
-        "dist/admin-fleet-router.d.ts"
-      ],
-      "admin-user-router": [
-        "dist/admin-user-router.d.ts"
-      ],
-      "workspace-reservation": [
-        "dist/workspace-reservation.d.ts"
-      ],
       "normal-fleet-mutation": [
         "dist/normal-fleet-mutation.d.ts"
       ],
       "operation-audit": [
         "dist/operation-audit.d.ts"
-      ],
-      "operation-stall-park": [
-        "dist/operation-stall-park.d.ts"
-      ],
-      "admin-shape": [
-        "dist/admin-shape.d.ts"
       ],
       "agent-model-token-materializer": [
         "dist/agent-model-token-materializer.d.ts"
@@ -678,9 +567,6 @@
       "fleet-signature": [
         "dist/fleet-signature.d.ts"
       ],
-      "durable-user-rebuild": [
-        "dist/durable-user-rebuild.d.ts"
-      ],
       "fleet-state": [
         "dist/fleet-state.d.ts"
       ],
@@ -695,9 +581,6 @@
       ],
       "gateway-principal-access": [
         "dist/gateway-principal-access.d.ts"
-      ],
-      "operator-placement": [
-        "dist/operator-placement.d.ts"
       ],
       "gateway-retirement-claim": [
         "dist/gateway-retirement-claim.d.ts"
@@ -740,9 +623,6 @@
       ],
       "workspace-slugs": [
         "dist/workspace-slugs.d.ts"
-      ],
-      "provisionSteps": [
-        "dist/provisionSteps.d.ts"
       ],
       "provisioner-platform-state": [
         "dist/provisioner-platform-state.d.ts"
@@ -792,9 +672,6 @@
       "shared-gateway-pool-read": [
         "dist/shared-gateway-pool-read.d.ts"
       ],
-      "timestamps": [
-        "dist/timestamps.d.ts"
-      ],
       "openclaw-workspace-bootstrap": [
         "dist/openclaw-workspace-bootstrap.d.ts"
       ],
@@ -806,9 +683,6 @@
       ],
       "gateway-restart-probe": [
         "dist/gateway-restart-probe.d.ts"
-      ],
-      "agent-store-inventory": [
-        "dist/agent-store-inventory.d.ts"
       ],
       "auth-profile-store": [
         "dist/auth-profile-store.d.ts"
@@ -827,9 +701,6 @@
       ],
       "provisioning-service-client": [
         "dist/provisioning-service-client.d.ts"
-      ],
-      "provisioning-sync": [
-        "dist/provisioning-sync.d.ts"
       ],
       "user-identity-provider": [
         "dist/user-identity-provider.d.ts"
@@ -878,9 +749,6 @@
       ],
       "model-broker/web-research-error": [
         "dist/model-broker/web-research-error.d.ts"
-      ],
-      "broker-user-snapshot": [
-        "dist/broker-user-snapshot.d.ts"
       ]
     }
   },
@@ -904,11 +772,7 @@
   "devDependencies": {
     "@google-cloud/kms": "^6.5.0",
     "@octogee/core-testing": "workspace:*",
-    "@types/supertest": "^7.2.1",
-    "express-rate-limit": "^8.7.6",
     "firebase-admin": "^14.6.0",
-    "supertest": "^7.3.2",
-    "typebox": "^1.4.9",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   },
