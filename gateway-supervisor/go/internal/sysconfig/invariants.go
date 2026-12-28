@@ -69,6 +69,7 @@ var (
 		"browser", "computer", "gateway", "plugins", "secrets",
 		"apply_patch", "code_execution", "sessions", "sessions_create",
 		"sessions_search", "session_project",
+		"octogee_openshell_egress_request",
 	}
 	sharedCoachCoreTools = []string{
 		"decision_evaluate", "ls", "read", "write", "edit",
@@ -236,6 +237,7 @@ func projectAgentDeniedTools() []string {
 		"browser", "computer", "gateway", "plugins", "secrets",
 		"apply_patch", "code_execution", "sessions", "sessions_create",
 		"sessions_search", "session_project",
+		"octogee_openshell_egress_request",
 	}
 	out := make([]string, 0, len(prod)+len(tail))
 	out = append(out, prod...)
