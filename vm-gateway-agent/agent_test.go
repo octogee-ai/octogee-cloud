@@ -1832,14 +1832,14 @@ func TestWriteTokensSplitsUIDsAndEnsureSudoPrivilegeMode(t *testing.T) {
 		return 0, 0, false
 	}
 
-	// k8s-api-token is mounted only by gateway-edge (UID 998:998).
+	// k8s-api-token is mounted only by gateway-edge (999:998).
 	k8sDir := h.d.StateRoot + "/tokens/k8s-api-token"
 	k8sFile := k8sDir + "/token"
-	if uid, gid, ok := lastChown(k8sFile); !ok || uid != EdgeUID || gid != EdgeGID || h.afs.chmods[k8sFile] != 0o600 {
-		t.Fatalf("k8s-api-token file owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0600", uid, gid, ok, h.afs.chmods[k8sFile], EdgeUID, EdgeGID)
+	if uid, gid, ok := lastChown(k8sFile); !ok || uid != GatewayUID || gid != EdgeGID || h.afs.chmods[k8sFile] != 0o600 {
+		t.Fatalf("k8s-api-token file owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0600", uid, gid, ok, h.afs.chmods[k8sFile], GatewayUID, EdgeGID)
 	}
-	if uid, gid, ok := lastChown(k8sDir); !ok || uid != EdgeUID || gid != EdgeGID || h.afs.chmods[k8sDir] != 0o700 {
-		t.Fatalf("k8s-api-token dir owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0700", uid, gid, ok, h.afs.chmods[k8sDir], EdgeUID, EdgeGID)
+	if uid, gid, ok := lastChown(k8sDir); !ok || uid != GatewayUID || gid != EdgeGID || h.afs.chmods[k8sDir] != 0o700 {
+		t.Fatalf("k8s-api-token dir owner/mode = (%d:%d ok=%v mode=%o), want %d:%d 0700", uid, gid, ok, h.afs.chmods[k8sDir], GatewayUID, EdgeGID)
 	}
 	// gateway-broker-sa-token is mounted only by gateway (UID 999:999).
 	gwDir := h.d.StateRoot + "/tokens/gateway-broker-sa-token"
@@ -2130,18 +2130,24 @@ func TestVolumeOwnerIDsAllConsumerCombinations(t *testing.T) {
 				}
 			}
 
+			// Both services keep owner-only files in their shared home.
+			gUID, gGID, gGroups := parsePlannedIdentity(t, plan.Services[0])
+			eUID, eGID, eGroups := parsePlannedIdentity(t, plan.Services[1])
+			if !posixAllows(eUID, eGID, eGroups, gUID, EdgeGID, 0o600, 0o6) || !posixAllows(gUID, gGID, gGroups, eUID, EdgeGID, 0o600, 0o6) {
+				t.Fatalf("desktop=%s gateway (%d:%d) and edge (%d:%d) cannot use each other's 0600 files", desktop, gUID, gGID, eUID, eGID)
+			}
+
 			// Even when all three containers join SharedThreeWayVolumeGID (1998) for a 3-way volume on non-X11:
 			// - desktop-node must remain excluded from a separate {gateway, edge}-only volume.
-			// - gateway-edge must have zero POSIX r/w/x permissions on Documents (999:1999 02770).
+			// - gateway-edge must not receive the desktop's Documents.
 			if desktop != "x11" {
 				geUID, geGID, geDirMode, geFileMode := volumeOwnerIDs(b, "gw-edge-only")
 				dUID, dGID, dGroups := parsePlannedIdentity(t, plan.Services[2])
 				if posixAnyBits(dUID, dGID, dGroups, geUID, geGID, geDirMode, 0o7) || posixAnyBits(dUID, dGID, dGroups, geUID, geGID, geFileMode, 0o7) {
 					t.Fatalf("mask=%03b desktop-node (%d:%d groups=%v) leaked access to gw-edge-only (%d:%d)", mask, dUID, dGID, dGroups, geUID, geGID)
 				}
-				eUID, eGID, eGroups := parsePlannedIdentity(t, plan.Services[1])
-				if posixAnyBits(eUID, eGID, eGroups, GatewayUID, SharedVolumeGID, 0o770, 0o7) || posixAnyBits(eUID, eGID, eGroups, GatewayUID, SharedVolumeGID, 0o660, 0o7) {
-					t.Fatalf("mask=%03b gateway-edge (%d:%d groups=%v) leaked access to Documents (%d:%d)", mask, eUID, eGID, eGroups, GatewayUID, SharedVolumeGID)
+				if binds := strings.Join(*plan.Services[1].Config.HostConfig.Binds, ","); strings.Contains(binds, "Documents") {
+					t.Fatalf("mask=%03b gateway-edge received Documents: %s", mask, binds)
 				}
 			}
 		}
@@ -2738,7 +2744,7 @@ func TestEnsureVolumesMigratesEmptyDirAndSharedDocuments(t *testing.T) {
 			return mode&0o6 == 0o6
 		}
 		gwUID, gwGID, gwGroups := parseIDs(plan.Services[0])
-		edgeUID, edgeGID, edgeGroups := parseIDs(plan.Services[1])
+		_, _, edgeGroups := parseIDs(plan.Services[1])
 		deskUID, deskGID, deskGroups := parseIDs(plan.Services[2])
 		if !slices.Contains(gwGroups, SharedVolumeGID) || !slices.Contains(deskGroups, SharedVolumeGID) {
 			t.Fatalf("expected both gateway (%v) and desktop (%v) to hold shared GID %d", gwGroups, deskGroups, SharedVolumeGID)
@@ -2752,15 +2758,12 @@ func TestEnsureVolumesMigratesEmptyDirAndSharedDocuments(t *testing.T) {
 		if !posixRW(gwUID, gwGID, gwGroups, deskUID, docGID, 0o660) {
 			t.Fatalf("gateway (%d:%d %v) denied rw on desktop-created 0660 file (%d:%d)", gwUID, gwGID, gwGroups, deskUID, docGID)
 		}
-		if posixRW(edgeUID, edgeGID, edgeGroups, deskUID, docGID, 0o660) {
-			t.Fatalf("gateway-edge (%d:%d %v) unexpectedly granted rw on Documents file (%d:%d)", edgeUID, edgeGID, edgeGroups, deskUID, docGID)
-		}
 		// 2) Gateway (999:999, groups=[1999]) creates 0660 file -> owned 999:1999 0660.
 		if !posixRW(deskUID, deskGID, deskGroups, gwUID, docGID, 0o660) {
 			t.Fatalf("desktop (%d:%d %v) denied rw on gateway-created 0660 file (%d:%d)", deskUID, deskGID, deskGroups, gwUID, docGID)
 		}
-		if posixRW(edgeUID, edgeGID, edgeGroups, gwUID, docGID, 0o660) {
-			t.Fatalf("gateway-edge (%d:%d %v) unexpectedly granted rw on Documents file (%d:%d)", edgeUID, edgeGID, edgeGroups, gwUID, docGID)
+		if binds := strings.Join(*plan.Services[1].Config.HostConfig.Binds, ","); strings.Contains(binds, "Documents") {
+			t.Fatalf("gateway-edge received Documents: %s", binds)
 		}
 
 		// Verify real osAgentFs shared Documents migration sets POSIX setgid and bidirectional write bits.
@@ -2928,7 +2931,7 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 					return h.afs.ReadFile(p)
 				},
 				chownFn: func(p string, uid, gid int) error {
-					if strings.HasPrefix(p, h.d.StateRoot+"/tokens/") && (uid == GatewayUID || uid == EdgeUID) {
+					if strings.HasPrefix(p, h.d.StateRoot+"/tokens/") && uid == GatewayUID {
 						mu.Lock()
 						events = append(events, "token-stepup:"+p)
 						mu.Unlock()
@@ -3013,8 +3016,8 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 			}
 			for _, p := range []string{edgeTokDir, edgeTokFile, edgeCAFile} {
 				uid, gid, ok := lastChownOf(h.afs, p)
-				if !ok || uid != EdgeUID || gid != EdgeGID {
-					t.Fatalf("after replacement, %s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, EdgeUID, EdgeGID)
+				if !ok || uid != GatewayUID || gid != EdgeGID {
+					t.Fatalf("after replacement, %s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, GatewayUID, EdgeGID)
 				}
 			}
 			mu.Lock()
@@ -3715,9 +3718,9 @@ func TestSharedTokenVolumePreservesGIDAndDistinguishesDesktopFromLegacy(t *testi
 			}
 		}{
 			{
-				name:      "gateway+edge with legacy gateway 1000 and upgraded edge 998",
+				name:      "gateway+edge with legacy gateway 1000 and upgraded edge 999:998",
 				consumers: []string{"gateway", "gateway-edge"},
-				running:   map[string]string{"octogee-gateway": "1000:1000", "octogee-gateway-edge": "998:998"},
+				running:   map[string]string{"octogee-gateway": "1000:1000", "octogee-gateway-edge": "999:998"},
 				wantUID:   DesktopUID,
 				wantGID:   EdgeGID,
 				actors: []struct {
@@ -3727,7 +3730,7 @@ func TestSharedTokenVolumePreservesGIDAndDistinguishesDesktopFromLegacy(t *testi
 					groups []int
 				}{
 					{"legacy-gw", 1000, 1000, nil},
-					{"upgraded-edge", 998, 998, nil},
+					{"upgraded-edge", 999, 998, nil},
 				},
 			},
 			{
@@ -3777,7 +3780,7 @@ func TestSharedTokenVolumePreservesGIDAndDistinguishesDesktopFromLegacy(t *testi
 				}{
 					{"upgraded-gw", 999, 999, []int{SharedThreeWayVolumeGID, SharedVolumeGID}},
 					{"legacy-edge", 1000, 1000, nil},
-					{"upgraded-edge", 998, 998, []int{SharedThreeWayVolumeGID}},
+					{"upgraded-edge", 999, 998, []int{SharedThreeWayVolumeGID}},
 					{"desktop", 1000, 1000, []int{SharedThreeWayVolumeGID, SharedVolumeGID}},
 				},
 			},
@@ -3895,7 +3898,7 @@ func TestWriteTokensSupersededBundleAndPartialRefreshResilience(t *testing.T) {
 	}
 
 	t.Run("aborts stale WriteTokens without clobbering newer bundle transitioned concurrently", func(t *testing.T) {
-		// b1 uses X11 ownership (gateway=1000:1000) and CA-V1; b2 uses non-X11 (gateway=999:999, edge=998:998) and CA-V2.
+		// b1 uses X11 ownership (gateway=1000:1000) and CA-V1; b2 uses non-X11 (gateway=999:999, edge=999:998) and CA-V2.
 		b1 := homeBundleFixture()
 		b1.Version = "v1"
 		b1.Desktop = strPtr("x11")
@@ -3973,8 +3976,8 @@ func TestWriteTokensSupersededBundleAndPartialRefreshResilience(t *testing.T) {
 			}
 		}
 		for _, p := range []string{edgeTokDir, edgeTokFile, edgeCAFile} {
-			if uid, gid, ok := lastChownOf(h.afs, p); !ok || uid != EdgeUID || gid != EdgeGID {
-				t.Fatalf("%s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, EdgeUID, EdgeGID)
+			if uid, gid, ok := lastChownOf(h.afs, p); !ok || uid != GatewayUID || gid != EdgeGID {
+				t.Fatalf("%s owner = (%d:%d ok=%v), want %d:%d", p, uid, gid, ok, GatewayUID, EdgeGID)
 			}
 		}
 	})
@@ -4023,8 +4026,8 @@ func TestWriteTokensSupersededBundleAndPartialRefreshResilience(t *testing.T) {
 			if got := h.afs.files[edgeCAFile].content; got != "CA-PEM" {
 				t.Fatalf("attempt %d: existing CA cert mutated to %q", attempt, got)
 			}
-			if uid, gid, ok := lastChownOf(h.afs, edgeTokFile); !ok || uid != EdgeUID || gid != EdgeGID || h.afs.chmods[edgeTokFile] != 0o600 {
-				t.Fatalf("attempt %d: existing access token owner/mode = (%d:%d ok=%v mode=%04o), want %d:%d 0600", attempt, uid, gid, ok, h.afs.chmods[edgeTokFile], EdgeUID, EdgeGID)
+			if uid, gid, ok := lastChownOf(h.afs, edgeTokFile); !ok || uid != GatewayUID || gid != EdgeGID || h.afs.chmods[edgeTokFile] != 0o600 {
+				t.Fatalf("attempt %d: existing access token owner/mode = (%d:%d ok=%v mode=%04o), want %d:%d 0600", attempt, uid, gid, ok, h.afs.chmods[edgeTokFile], GatewayUID, EdgeGID)
 			}
 		}
 	})
@@ -4437,8 +4440,8 @@ func TestConvergeOncePreservesGateway999TokensDuringFailedX11Transition(t *testi
 	h.docker.containers["octogee-gateway-edge"] = &fakeContainerEntry{
 		Running: true,
 		Config: map[string]any{
-			"Image":      "old-edge:998",
-			"User":       "998:998",
+			"Image":      "old-edge:999",
+			"User":       "999:998",
 			"Labels":     map[string]string{BundleVersionLabel: "v0", ContainerSpecLabel: "non-x11-edge", InitSpecLabel: "non-x11-init"},
 			"HostConfig": map[string]any{},
 		},
@@ -4933,6 +4936,55 @@ func TestConvergeOnceRemovesMirroredVNCPasswordOnDisableOrX11Switch(t *testing.T
 			t.Fatal("expected stale mirrored VNC password to be removed when switching to X11")
 		}
 	})
+}
+
+func TestConvergeGivesTheEdgeTheDesktopControlSecret(t *testing.T) {
+	for desktop, user := range map[string]int{"omarchy": GatewayUID, "x11": DesktopUID} {
+		t.Run(desktop, func(t *testing.T) {
+			b := homeBundleFixture()
+			b.Desktop = strPtr(desktop)
+			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+			h.afs.files[DesktopControlSecretFile] = fakeAgentFile{content: "first-boot-secret\n", mode: 0o400}
+			refresher := CreateTokenRefresher(h.d)
+			if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, refresher); err != nil {
+				t.Fatal(err)
+			}
+
+			var dir string
+			binds, _ := h.docker.containers["octogee-gateway-edge"].Config["HostConfig"].(map[string]any)["Binds"].([]any)
+			for _, bind := range binds {
+				if host, ok := strings.CutSuffix(bind.(string), ":"+GatewayEdgeDesktopControlSecretDir+":ro"); ok {
+					dir = host
+				}
+			}
+			if dir == "" {
+				t.Fatalf("edge has no control secret mount: %v", binds)
+			}
+			owner := func(path string) int {
+				uid := -1
+				for _, call := range h.afs.chownCalls {
+					if call.path == path {
+						uid = call.uid
+					}
+				}
+				return uid
+			}
+			check := func(want string) {
+				t.Helper()
+				file := dir + "/secret"
+				if h.afs.files[file].content != want || owner(file) != user || owner(dir) != user || h.afs.chmods[file] != 0o600 || h.afs.chmods[dir] != 0o700 {
+					t.Fatalf("edge secret = %q owner %d (dir %d) mode %o (dir %o)", h.afs.files[file].content, owner(file), owner(dir), h.afs.chmods[file], h.afs.chmods[dir])
+				}
+			}
+			check("first-boot-secret\n")
+
+			h.afs.files[DesktopControlSecretFile] = fakeAgentFile{content: "second-boot-secret\n", mode: 0o400}
+			if _, err := refresher.Refresh(t.Context(), b); err != nil {
+				t.Fatal(err)
+			}
+			check("second-boot-secret\n")
+		})
+	}
 }
 
 func TestTokenVolumeOwnerIDsWithBothEdgeAndNonEdgeMismatchOrderIndependent(t *testing.T) {
@@ -5605,7 +5657,7 @@ func TestTokenVolumeOwnerIDsX11ThreeWayMigrationPreservesAllConsumers(t *testing
 	}
 	h.docker.containers["octogee-gateway-edge"] = &fakeContainerEntry{
 		Running: true,
-		Config:  map[string]any{"User": "998:998"},
+		Config:  map[string]any{"User": "1000:998"},
 	}
 	h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
 		if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
@@ -5628,7 +5680,7 @@ func TestTokenVolumeOwnerIDsX11ThreeWayMigrationPreservesAllConsumers(t *testing
 		return nil, false, nil
 	}
 
-	// Transition: gateway still runs at 999 while desktop (1000) and edge (998) are at target X11 UIDs.
+	// Transition: gateway still runs at 999 while desktop (1000) and edge (1000:998) are at target X11 UIDs.
 	uid, gid, dirMode, fileMode, err := tokenVolumeOwnerIDs(t.Context(), h.d, b, "shared-tok")
 	if err != nil {
 		t.Fatalf("tokenVolumeOwnerIDs(transition): %v", err)
@@ -5652,7 +5704,7 @@ func TestTokenVolumeOwnerIDsX11ThreeWayMigrationPreservesAllConsumers(t *testing
 	}{
 		{name: "gateway-999", uid: GatewayUID, gid: GatewayGID},
 		{name: "desktop-1000", uid: DesktopUID, gid: DesktopGID, groups: []int{SharedThreeWayVolumeGID}},
-		{name: "edge-998", uid: EdgeUID, gid: EdgeGID, groups: []int{SharedThreeWayVolumeGID}},
+		{name: "edge-1000", uid: DesktopUID, gid: EdgeGID, groups: []int{SharedThreeWayVolumeGID}},
 	} {
 		if !posixCanRead(actor.uid, actor.gid, actor.groups) {
 			t.Fatalf("transition denied %s on %d:%d %04o/%04o", actor.name, uid, gid, dirMode, fileMode)
