@@ -11,7 +11,7 @@ const always = ["scripts", "tests", "release-artifacts"];
 describe("package checks selected before runner allocation", () => {
   it("executes only a named repository command, never a command supplied through the matrix", () => {
     expect(packageCommand("llm-broker")).toBe(
-      "cd llm-broker/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 60s ./...\n",
+      "cd llm-broker/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -count=1 -timeout 60s ./...\n",
     );
     expect(packageCommand("gateway-edge")).toBe(
       "cd gateway-edge/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -count=1 -timeout 120s ./...\n",

@@ -7,8 +7,8 @@
   "type": "module",
   "scripts": {
     "build": "cd go && CGO_ENABLED=0 go build ./...",
-    "go:check": "cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -timeout 120s ./...",
-    "test": "cd go && go test -race -timeout 120s ./...",
+    "go:check": "cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -count=1 -timeout 120s ./...",
+    "test": "cd go && go test -race -count=1 -timeout 120s ./...",
     "typecheck": "cd go && test -z \"$(gofmt -l .)\" && go vet ./..."
   },
   "nativeModules": []
