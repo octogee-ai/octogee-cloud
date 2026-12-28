@@ -141,6 +141,8 @@ type publication struct {
 	scripttest.Result
 	commit, pin string
 	files       map[string]string
+	// again publishes the same build to the same storage, with this description of the mirror release.
+	again func(existing string) publication
 }
 
 func publish(t *testing.T, change func(*build, *cloud)) publication {
@@ -189,7 +191,7 @@ func publish(t *testing.T, change func(*build, *cloud)) publication {
 			stage(nodetest.File(t, files[kind], content))
 		}
 	}
-	result := nodetest.Tool(t, filepath.Join(root, tooling, "publish.mjs"), scripttest.Script{
+	script := scripttest.Script{
 		Args: append(args, remote.args...),
 		Env:  map[string]string{"MIRROR": releases, "NODE_OPTIONS": nodetest.Preload(t, fetches)},
 		Tools: map[string]func(scripttest.Call) scripttest.Reply{
@@ -227,12 +229,21 @@ func publish(t *testing.T, change func(*build, *cloud)) publication {
 				return scripttest.Reply{}
 			},
 		},
-	})
-	pin := nodetest.Read(t, filepath.Join(root, pinFile))
-	if pin == before {
-		pin = ""
 	}
-	return publication{result, commit, pin, files}
+	var run func() publication
+	run = func() publication {
+		nodetest.Write(t, filepath.Join(root, pinFile), before, 0o600)
+		result := nodetest.Tool(t, filepath.Join(root, tooling, "publish.mjs"), script)
+		pin := nodetest.Read(t, filepath.Join(root, pinFile))
+		if pin == before {
+			pin = ""
+		}
+		return publication{result, commit, pin, files, func(existing string) publication {
+			remote.existing = existing
+			return run()
+		}}
+	}
+	return run()
 }
 
 func TestPublishesABuildOnceAndPinsWhatTheMirrorServes(t *testing.T) {
@@ -254,9 +265,11 @@ func TestPublishesABuildOnceAndPinsWhatTheMirrorServes(t *testing.T) {
 	if !regexp.MustCompile(`"arguments": "--json --openclaw-checkout=/\S+ --today=\d{4}-\d\d-\d\d"`).MatchString(published.Stdout) {
 		t.Errorf("the model catalog was not refreshed from this checkout: %s", published.Stdout)
 	}
+	uploaded := func(from publication, name string) []scripttest.Call {
+		return slices.DeleteFunc(from.Matching("storage cp"), func(call scripttest.Call) bool { return !strings.HasSuffix(call.String(), " "+bucket+name) })
+	}
 	for _, name := range published.files {
-		uploads := published.Matching("storage cp", bucket+name)
-		uploads = slices.DeleteFunc(uploads, func(call scripttest.Call) bool { return !strings.HasSuffix(call.String(), bucket+name) })
+		uploads := uploaded(published, name)
 		if len(uploads) != 1 || !uploads[0].Has("--if-generation-match=0") {
 			t.Errorf("%s was not written once: %v", name, uploads)
 		}
@@ -268,12 +281,14 @@ func TestPublishesABuildOnceAndPinsWhatTheMirrorServes(t *testing.T) {
 		t.Errorf("the mirror release was created %d times", len(created))
 	}
 
-	again := publish(t, func(source *build, remote *cloud) {
-		aot(source, remote)
-		remote.existing = `{"targetCommitish":"COMMIT","isPrerelease":true}`
-	})
-	if again.Succeeded(t).Never(t, "release create"); again.pin == "" {
-		t.Error("an existing mirror release was not pinned")
+	again := published.again(`{"targetCommitish":"COMMIT","isPrerelease":true}`)
+	if again.Succeeded(t).Never(t, "release create"); again.pin != published.pin {
+		t.Errorf("the second run pinned %s, the first %s", again.pin, published.pin)
+	}
+	for _, name := range again.files {
+		if uploads := uploaded(again, name); len(uploads) != 0 {
+			t.Errorf("%s was written again: %v", name, uploads)
+		}
 	}
 }
 

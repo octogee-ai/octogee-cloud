@@ -279,6 +279,13 @@ func (s subscriptionStores) profiles(agent string) map[string]any {
 	return asMap(store["profiles"])
 }
 
+func (s subscriptionStores) corrupt(agent string) {
+	s.t.Helper()
+	if err := os.WriteFile(filepath.Join(s.dir(agent), "openclaw-agent.sqlite"), []byte(strings.Repeat("not a database ", 64)), 0o600); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
 func (s subscriptionStores) nativeLogin() string {
 	s.t.Helper()
 	login := filepath.Join(s.home, ".claude", ".credentials.json")
@@ -507,21 +514,26 @@ func TestDisconnectSurvivesAnUnreadableStore(t *testing.T) {
 	const broken, healthy = "octogee-alice-coach", "octogee-alice-proj-web-coach"
 	const claude, google = byosubsyncback.ClaudeCLIDefaultProfileID, byosubsyncback.GooglePlanDefaultProfileID
 	login := map[string]any{"type": "oauth", "access": "live", "refresh": "live"}
+	corrupt := func(s subscriptionStores) { s.corrupt(broken) }
+	truncated := func(s subscriptionStores) {
+		s.sql(broken, "INSERT INTO auth_profile_store VALUES ('primary', ?, 1)", `{"version":1,"profiles":{`)
+	}
 	for name, tc := range map[string]struct {
+		damage      func(subscriptionStores)
 		saved       map[string]any
 		nativeStays bool
 	}{
-		"another store proves the login is ours": {saved: map[string]any{claude: login, google: login}},
-		"nobody knows whose login it is":         {saved: map[string]any{google: login}, nativeStays: true},
+		"corrupt file, another store proves the login is ours":       {damage: corrupt, saved: map[string]any{claude: login, google: login}},
+		"corrupt file, nobody knows whose login it is":               {damage: corrupt, saved: map[string]any{google: login}, nativeStays: true},
+		"malformed profiles, another store proves the login is ours": {damage: truncated, saved: map[string]any{claude: login, google: login}},
+		"malformed profiles, nobody knows whose login it is":         {damage: truncated, saved: map[string]any{google: login}, nativeStays: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			stores := newSubscriptionStores(t, broken, healthy)
 			stores.save(healthy, tc.saved)
 			native := stores.nativeLogin()
-			if err := os.WriteFile(filepath.Join(stores.dir(broken), "openclaw-agent.sqlite"), []byte(strings.Repeat("not a database ", 64)), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			tc.damage(stores)
 			if out, err := stores.reconcile(subscriptionInput{AgentID: broken, AgentIDs: []string{broken, healthy}, Disconnected: []string{"anthropic", "google"}}); err == nil {
 				t.Fatalf("reported %v with an unreadable store", out)
 			}
@@ -531,6 +543,94 @@ func TestDisconnectSurvivesAnUnreadableStore(t *testing.T) {
 			if _, err := os.Stat(native); (err == nil) != tc.nativeStays {
 				t.Errorf("native Claude login: %v", err)
 			}
+		})
+	}
+}
+
+func TestClaudeLoginIsNeverWrittenWithoutItsStoredProfile(t *testing.T) {
+	const coach = "octogee-alice-coach"
+	credential := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":%d}}`, time.Now().Add(time.Hour).UnixMilli())
+	connect := subscriptionInput{AgentID: coach, AgentIDs: []string{coach}, Credentials: []fleetbroker.SubscriptionCredential{{Provider: "anthropic", Credential: credential}}}
+
+	stores := newSubscriptionStores(t, coach)
+	native := filepath.Join(stores.home, ".claude", ".credentials.json")
+	if out, err := stores.reconcile(connect); err != nil || out["ready"] != true {
+		t.Fatalf("connect: %v, %v", out, err)
+	}
+	if _, stored := stores.profiles(coach)[byosubsyncback.ClaudeCLIDefaultProfileID]; !stored {
+		t.Fatal("the connected login has no stored profile")
+	}
+	if written, err := os.ReadFile(native); err != nil || !strings.Contains(string(written), `"refreshToken": "r"`) {
+		t.Fatalf("native Claude login: %v", err)
+	}
+
+	if err := os.Remove(native); err != nil {
+		t.Fatal(err)
+	}
+	stores.corrupt(coach)
+	if out, err := stores.reconcile(connect); err == nil {
+		t.Fatalf("reported %v without a stored profile", out)
+	}
+	if _, err := os.Stat(native); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("wrote a login that no later disconnect can recognize: %v", err)
+	}
+}
+
+func TestFailedClaudeConnectionLeavesTheOwnersLogin(t *testing.T) {
+	const coach = "octogee-alice-coach"
+	const claude, google = byosubsyncback.ClaudeCLIDefaultProfileID, byosubsyncback.GooglePlanDefaultProfileID
+	credential := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"new-access","refreshToken":"new-refresh","expiresAt":%d}}`, time.Now().Add(time.Hour).UnixMilli())
+	block := func(s subscriptionStores, path string) {
+		if err := errors.Join(os.RemoveAll(path), os.MkdirAll(filepath.Join(path, "held"), 0o700)); err != nil {
+			s.t.Fatal(err)
+		}
+	}
+	saved := map[string]any{google: map[string]any{"type": "oauth", "access": "live", "refresh": "live"}}
+	for name, tc := range map[string]struct {
+		saved   map[string]any
+		prevent func(stores subscriptionStores, native string)
+	}{
+		"login cannot be written": {saved: saved, prevent: func(s subscriptionStores, native string) { block(s, native+".tmp") }},
+		"profile cannot be stored": {saved: saved, prevent: func(s subscriptionStores, _ string) {
+			s.sql(coach, "CREATE TRIGGER refuse BEFORE INSERT ON auth_profile_store BEGIN SELECT RAISE(ABORT, 'refused'); END")
+		}},
+		"login cannot be replaced":                       {saved: saved, prevent: block},
+		"login cannot be replaced, no profile before it": {prevent: block},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			stores := newSubscriptionStores(t, coach)
+			if tc.saved != nil {
+				stores.save(coach, tc.saved)
+			}
+			native := stores.nativeLogin()
+			tc.prevent(stores, native)
+			before, err := os.Stat(native)
+			if err != nil {
+				t.Fatal(err)
+			}
+			intact := func(when string) {
+				t.Helper()
+				after, err := os.Stat(native)
+				if err != nil || !os.SameFile(before, after) {
+					t.Fatalf("%s: the owner's login changed: %v", when, err)
+				}
+				if got := stores.profiles(coach); len(got) != len(tc.saved) || got[claude] != nil {
+					t.Fatalf("%s: stored profiles %v", when, slices.Sorted(maps.Keys(got)))
+				}
+			}
+
+			if out, err := stores.reconcile(subscriptionInput{AgentID: coach, AgentIDs: []string{coach}, Credentials: []fleetbroker.SubscriptionCredential{{Provider: "anthropic", Credential: credential}}}); err == nil {
+				t.Fatalf("reported %v", out)
+			}
+			intact("failed connection")
+			if left, err := os.Stat(native + ".tmp"); err == nil && !left.IsDir() {
+				t.Fatal("left the new login in its temporary file")
+			}
+			if out, err := stores.reconcile(subscriptionInput{AgentID: coach, AgentIDs: []string{coach}, Disconnected: []string{"anthropic"}}); err != nil {
+				t.Fatalf("disconnect: %v, %v", out, err)
+			}
+			intact("disconnect")
 		})
 	}
 }
