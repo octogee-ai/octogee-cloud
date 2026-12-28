@@ -21,6 +21,11 @@ const (
 	postWakePath     = "/internal/lifecycle/post-wake"
 )
 
+type vmSleepClient interface {
+	sleepdriver.SupervisorLifecycleClient
+	SupportsIdleSleep(context.Context, string, string) bool
+}
+
 // SupervisorSleepClient implements sleepdriver.SupervisorLifecycleClient over
 // gateway-supervisor's internal fleet-signed HTTP listener (port 3003).
 type SupervisorSleepClient struct {
@@ -53,6 +58,29 @@ func (c *SupervisorSleepClient) baseURL(gatewayID, origin string) string {
 		ns = defaultNamespace
 	}
 	return "http://" + net.JoinHostPort("octogee-gateway-"+gatewayID+"."+ns+".svc.cluster.local", port)
+}
+
+// Reuse the supervisor's existing health capability response. Missing
+// support or a transient network failure simply defers an optional sleep.
+func (c *SupervisorSleepClient) SupportsIdleSleep(ctx context.Context, id, origin string) bool {
+	if c.PrivateKey == "" {
+		return false
+	}
+	client := http.Client{Transport: c.Transport, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL(id, origin)+"/health", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	var info struct {
+		Status    string `json:"status"`
+		Supported bool   `json:"idleSleepSupported"`
+	}
+	return resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&info) == nil && info.Status == "ready" && info.Supported
 }
 
 func (c *SupervisorSleepClient) signedLifecyclePost(ctx context.Context, gatewayID, origin, routePath, opID string, body any) (int, []byte, error) {

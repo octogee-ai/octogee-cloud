@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -857,5 +858,500 @@ func TestSubscriptionRoutesRequireBoundGateway(t *testing.T) {
 				t.Errorf("%s %s got %d %s", path, tc.bound, rec.Code, rec.Body)
 			}
 		}
+	}
+}
+
+func TestRejectsNonJWTMattermostPATBypass(t *testing.T) {
+	jwksSrv, _, sign := signingFixture(t)
+	now := time.Now()
+
+	var mmCalls atomic.Int32
+	mmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mmCalls.Add(1)
+		if r.URL.Path == "/api/v4/users/me" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"mm-user-1","delete_at":0}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer mmSrv.Close()
+
+	verifier, err := NewUserVerifier(UserVerifierOptions{
+		Issuer:      "https://issuer.example.test",
+		Audience:    "audience",
+		JWKSURI:     jwksSrv.URL,
+		ChatBaseURL: mmSrv.URL,
+		HTTPClient:  jwksSrv.Client(),
+		Clock:       func() time.Time { return now },
+		LookupUser:  activeUserLookup("fixture"),
+	})
+	if err != nil {
+		t.Fatalf("NewUserVerifier failed: %v", err)
+	}
+
+	protected := RequireAuthenticatedUser(verifier, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Non-JWT Mattermost PAT must be rejected 401 without ever calling Mattermost /api/v4/users/me.
+	req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+	req.Header.Set("Authorization", "Bearer mm-pat-secret-token")
+	rec := httptest.NewRecorder()
+	protected.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for non-JWT Mattermost PAT, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if mmCalls.Load() != 0 {
+		t.Fatalf("expected 0 calls to Mattermost /api/v4/users/me, got %d", mmCalls.Load())
+	}
+
+	// Valid OIDC JWT continues to pass.
+	jwtTok := strings.Join(sign(map[string]any{
+		"iss":       "https://issuer.example.test",
+		"aud":       "audience",
+		"sub":       "fixture",
+		"exp":       now.Unix() + 900,
+		"auth_time": now.Unix(),
+	}), ".")
+	req2 := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+	req2.Header.Set("Authorization", "Bearer "+jwtTok)
+	rec2 := httptest.NewRecorder()
+	protected.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid OIDC JWT, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestGoogleIdentityToolkitProjectScopedEndpointAndHeader(t *testing.T) {
+	wantURL := "https://identitytoolkit.googleapis.com/v1/projects/my-firebase-project/accounts:lookup"
+
+	runCheck := func(t *testing.T, opts ...UserVerifierOption) (string, string, bool) {
+		t.Helper()
+		v, err := newUserVerifierFromEnv(nil, opts...)
+		if err != nil {
+			t.Fatalf("newUserVerifierFromEnv failed: %v", err)
+		}
+		cached, ok := v.revocationChecker.(*CachedRevocationChecker)
+		if !ok {
+			t.Fatalf("expected CachedRevocationChecker, got %T", v.revocationChecker)
+		}
+		gitInner, ok := cached.inner.(*GoogleIdentityToolkitRevocationChecker)
+		if !ok {
+			t.Fatalf("expected GoogleIdentityToolkitRevocationChecker, got %T", cached.inner)
+		}
+		if gitInner.endpoint != wantURL {
+			t.Fatalf("endpoint = %q, want %q", gitInner.endpoint, wantURL)
+		}
+
+		var (
+			gotURL            string
+			gotUserProject    string
+			hasUserProjectHdr bool
+		)
+		gitInner.tokenSource = func(context.Context) (string, error) { return "gcp-tok", nil }
+		gitInner.client = &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				gotURL = r.URL.String()
+				gotUserProject = r.Header.Get("X-Goog-User-Project")
+				_, hasUserProjectHdr = r.Header["X-Goog-User-Project"]
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"users": []map[string]any{{"localId": "u-1", "disabled": false}},
+				})
+				return rec.Result(), nil
+			}),
+		}
+
+		if _, err := gitInner.Check(t.Context(), "raw-jwt", "u-1"); err != nil {
+			t.Fatalf("Check failed: %v", err)
+		}
+		return gotURL, gotUserProject, hasUserProjectHdr
+	}
+
+	t.Setenv("USER_IDENTITY_VERIFY_URL", "")
+	t.Setenv("USER_OIDC_ISSUER", "https://securetoken.google.com/my-firebase-project")
+	t.Setenv("USER_OIDC_AUDIENCE", "my-firebase-project")
+	t.Setenv("USER_OIDC_JWKS_URI", "https://jwks.example.test/keys")
+	t.Setenv("USER_OIDC_CHECK_REVOKED", "")
+	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "")
+	t.Setenv("USER_OIDC_REVOCATION_URL", "")
+	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "")
+	t.Setenv("FIREBASE_QUOTA_PROJECT", "")
+
+	t.Run("omits X-Goog-User-Project by default when quota project is unset", func(t *testing.T) {
+		gotURL, gotUserProject, hasHdr := runCheck(t)
+		if gotURL != wantURL {
+			t.Fatalf("request URL = %q, want %q", gotURL, wantURL)
+		}
+		if hasHdr || gotUserProject != "" {
+			t.Fatalf("expected X-Goog-User-Project omitted by default, got present=%v value=%q", hasHdr, gotUserProject)
+		}
+	})
+
+	t.Run("sends X-Goog-User-Project when FIREBASE_QUOTA_PROJECT is set", func(t *testing.T) {
+		t.Setenv("FIREBASE_QUOTA_PROJECT", "my-quota-project")
+		gotURL, gotUserProject, hasHdr := runCheck(t)
+		if gotURL != wantURL {
+			t.Fatalf("request URL = %q, want %q", gotURL, wantURL)
+		}
+		if !hasHdr || gotUserProject != "my-quota-project" {
+			t.Fatalf("X-Goog-User-Project present=%v value=%q, want %q", hasHdr, gotUserProject, "my-quota-project")
+		}
+	})
+
+	t.Run("sends X-Goog-User-Project when WithQuotaProject option is configured", func(t *testing.T) {
+		t.Setenv("FIREBASE_QUOTA_PROJECT", "")
+		gotURL, gotUserProject, hasHdr := runCheck(t, WithQuotaProject("opt-quota-project"))
+		if gotURL != wantURL {
+			t.Fatalf("request URL = %q, want %q", gotURL, wantURL)
+		}
+		if !hasHdr || gotUserProject != "opt-quota-project" {
+			t.Fatalf("X-Goog-User-Project present=%v value=%q, want %q", hasHdr, gotUserProject, "opt-quota-project")
+		}
+	})
+
+	t.Run("explicit empty WithQuotaProject suppresses FIREBASE_QUOTA_PROJECT env", func(t *testing.T) {
+		t.Setenv("FIREBASE_QUOTA_PROJECT", "env-quota-project")
+		gotURL, gotUserProject, hasHdr := runCheck(t, WithQuotaProject(""))
+		if gotURL != wantURL {
+			t.Fatalf("request URL = %q, want %q", gotURL, wantURL)
+		}
+		if hasHdr || gotUserProject != "" {
+			t.Fatalf("expected explicit WithQuotaProject(\"\") to suppress env quota project, got present=%v value=%q", hasHdr, gotUserProject)
+		}
+	})
+}
+
+func TestUserVerifierFromEnvInvokesOnAccountRevoked(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.RawURLEncoding.EncodeToString
+	jwksBody, err := json.Marshal(map[string]any{
+		"keys": []jwk{{Kid: "k1", Kty: "RSA", Alg: "RS256", Use: "sig", N: enc(key.N.Bytes()), E: "AQAB"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign := func(claims map[string]any) string {
+		t.Helper()
+		header := enc([]byte(`{"alg":"RS256","kid":"k1"}`))
+		body, _ := json.Marshal(claims)
+		payload := enc(body)
+		digest := sha256.Sum256([]byte(header + "." + payload))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return header + "." + payload + "." + enc(sig)
+	}
+
+	now := time.Unix(1_700_000_500, 0)
+	const (
+		jwksURL       = "https://jwks.example.test/keys"
+		revocationURL = "https://identity.example.test/v1/revocation"
+	)
+
+	t.Setenv("USER_IDENTITY_VERIFY_URL", "")
+	t.Setenv("USER_OIDC_ISSUER", "https://issuer.example.test")
+	t.Setenv("USER_OIDC_AUDIENCE", "aud-1")
+	t.Setenv("USER_OIDC_JWKS_URI", jwksURL)
+	t.Setenv("USER_OIDC_CHECK_REVOKED", "")
+	t.Setenv("USER_OIDC_REVOCATION_PROVIDER", "http")
+	t.Setenv("USER_OIDC_REVOCATION_URL", revocationURL)
+	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "")
+
+	revocationBySub := map[string]RevocationStatus{
+		"u-active":    {Disabled: false},
+		"u-disabled":  {Disabled: true},
+		"u-revoked":   {Disabled: false, ValidSince: now.Unix() - 10},
+		"u-suspended": {Disabled: false},
+	}
+
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			switch r.URL.String() {
+			case jwksURL:
+				rec.Header().Set("Content-Type", "application/json")
+				rec.Header().Set("Cache-Control", "public, max-age=60")
+				_, _ = rec.Write(jwksBody)
+				return rec.Result(), nil
+			case revocationURL:
+				var req struct {
+					Subject string `json:"subject"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				st := revocationBySub[req.Subject]
+				rec.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(rec).Encode(st)
+				return rec.Result(), nil
+			default:
+				rec.WriteHeader(http.StatusNotFound)
+				return rec.Result(), nil
+			}
+		}),
+	}
+
+	var evictedMu sync.Mutex
+	var evicted []string
+	verifier, err := UserVerifierFromEnv(
+		nil,
+		WithOnAccountRevoked(func(_ context.Context, uid string) {
+			evictedMu.Lock()
+			evicted = append(evicted, uid)
+			evictedMu.Unlock()
+		}),
+		func(o *UserVerifierOptions) {
+			o.HTTPClient = httpClient
+			o.Clock = func() time.Time { return now }
+			o.LookupUser = func(_ context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
+				if uid == "u-suspended" {
+					return &platformstate.PlatformUserRecord{
+						UID:              uid,
+						AccountLifecycle: &platformstate.AccountLifecycle{Status: "suspended"},
+					}, nil
+				}
+				return &platformstate.PlatformUserRecord{UID: uid}, nil
+			}
+		},
+	)
+	if err != nil {
+		t.Fatalf("UserVerifierFromEnv failed: %v", err)
+	}
+
+	// Active user succeeds without triggering revocation callback.
+	activeTok := sign(map[string]any{
+		"iss":            "https://issuer.example.test",
+		"aud":            "aud-1",
+		"sub":            "u-active",
+		"email_verified": true,
+		"iat":            now.Unix() - 5,
+		"exp":            now.Unix() + 600,
+	})
+	if user, err := verifier(t.Context(), activeTok); err != nil || user.UID != "u-active" {
+		t.Fatalf("expected active user to pass, got user=%+v err=%v", user, err)
+	}
+
+	// Disabled user triggers OnAccountRevoked.
+	disabledTok := sign(map[string]any{
+		"iss":            "https://issuer.example.test",
+		"aud":            "aud-1",
+		"sub":            "u-disabled",
+		"email_verified": true,
+		"iat":            now.Unix() - 5,
+		"exp":            now.Unix() + 600,
+	})
+	if _, err := verifier(t.Context(), disabledTok); err == nil {
+		t.Fatal("expected disabled user token to fail")
+	}
+
+	// Token issued before validSince triggers OnAccountRevoked.
+	revokedTok := sign(map[string]any{
+		"iss":            "https://issuer.example.test",
+		"aud":            "aud-1",
+		"sub":            "u-revoked",
+		"email_verified": true,
+		"iat":            now.Unix() - 60,
+		"exp":            now.Unix() + 600,
+	})
+	if _, err := verifier(t.Context(), revokedTok); err == nil {
+		t.Fatal("expected revoked token to fail")
+	}
+
+	// Suspended user in store triggers OnAccountRevoked.
+	suspendedTok := sign(map[string]any{
+		"iss":            "https://issuer.example.test",
+		"aud":            "aud-1",
+		"sub":            "u-suspended",
+		"email_verified": true,
+		"iat":            now.Unix() - 5,
+		"exp":            now.Unix() + 600,
+	})
+	if _, err := verifier(t.Context(), suspendedTok); err == nil {
+		t.Fatal("expected suspended user token to fail")
+	}
+
+	evictedMu.Lock()
+	defer evictedMu.Unlock()
+	want := []string{"u-disabled", "u-revoked", "u-suspended"}
+	if len(evicted) != len(want) {
+		t.Fatalf("evicted=%v, want %v", evicted, want)
+	}
+	for i := range want {
+		if evicted[i] != want[i] {
+			t.Fatalf("evicted[%d]=%q, want %q (all=%v)", i, evicted[i], want[i], evicted)
+		}
+	}
+}
+
+func chatSessionFixture(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	accounts := map[string]string{
+		"Bearer session-lin":      `{"id":"chat-lin","delete_at":0}`,
+		"Bearer session-closed":   `{"id":"chat-closed","delete_at":0}`,
+		"Bearer session-stranger": `{"id":"chat-stranger","delete_at":0}`,
+		"Bearer session-deleted":  `{"id":"chat-lin","delete_at":1700000000000}`,
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if outage, failing := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer chat-answers-"); failing {
+			if status, err := strconv.Atoi(outage); err == nil {
+				w.WriteHeader(status)
+			}
+			_, _ = w.Write([]byte("<html>bad gateway</html>"))
+			return
+		}
+		account, known := accounts[r.Header.Get("Authorization")]
+		if r.URL.Path != "/api/v4/users/me" || !known {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(account))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &calls
+}
+
+func chatUserLookup(_ context.Context, chatUserID string) (*platformstate.PlatformUserRecord, error) {
+	slug, role := "ws-lin", "admin"
+	switch chatUserID {
+	case "chat-lin":
+		return &platformstate.PlatformUserRecord{UID: "lin", Slug: &slug, Role: &role}, nil
+	case "chat-closed":
+		return &platformstate.PlatformUserRecord{UID: "closed", AccountLifecycle: &platformstate.AccountLifecycle{Status: "deactivated"}}, nil
+	}
+	return nil, nil
+}
+
+func bearerStatus(verifier TokenVerifier, token string) int {
+	protected := RequireAuthenticatedUser(verifier, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	protected.ServeHTTP(rec, req)
+	return rec.Code
+}
+
+func TestChatSessionIdentifiesTheUserWhenNoOIDCIssuerIsConfigured(t *testing.T) {
+	chat, calls := chatSessionFixture(t)
+	var revoked []string
+	verifier, err := NewUserVerifier(UserVerifierOptions{
+		ChatBaseURL:      chat.URL + "/",
+		LookupChatUser:   chatUserLookup,
+		OnAccountRevoked: func(_ context.Context, uid string) { revoked = append(revoked, uid) },
+	})
+	if err != nil {
+		t.Fatalf("NewUserVerifier failed: %v", err)
+	}
+
+	user, err := verifier(context.Background(), "session-lin")
+	if err != nil {
+		t.Fatalf("chat session was refused: %v", err)
+	}
+	if want := (AuthUser{UID: "lin", WorkspaceSlug: "ws-lin", IsAdmin: true}); user != want {
+		t.Fatalf("chat session identified %+v, want %+v", user, want)
+	}
+
+	for _, token := range []string{"session-closed", "session-stranger", "session-deleted", "not-a-session", "three.part.token"} {
+		if got := bearerStatus(verifier, token); got != http.StatusUnauthorized {
+			t.Errorf("%s: got HTTP %d, want 401", token, got)
+		}
+	}
+	if len(revoked) != 1 || revoked[0] != "closed" {
+		t.Fatalf("account revocation was reported for %v, want only the closed platform account", revoked)
+	}
+
+	asked := calls.Load()
+	for _, token := range []string{"session-lin\r\nX-Other: 1", "session lin", "session-lin\x00"} {
+		if _, err := verifier(context.Background(), token); !errors.Is(err, errUserCredential) {
+			t.Errorf("%q: got %v, want a refused credential", token, err)
+		}
+	}
+	if calls.Load() != asked {
+		t.Error("the chat host was asked about a token that cannot be a bearer credential")
+	}
+
+	for _, token := range []string{"chat-answers-429", "chat-answers-500", "chat-answers-503", "chat-answers-an-error-page"} {
+		if got := bearerStatus(verifier, token); got != http.StatusServiceUnavailable {
+			t.Errorf("%s: got HTTP %d, want 503 so the caller can retry", token, got)
+		}
+	}
+
+	chat.Close()
+	if got := bearerStatus(verifier, "session-lin"); got != http.StatusServiceUnavailable {
+		t.Fatalf("an unreachable chat host answered HTTP %d, want 503", got)
+	}
+}
+
+func TestUserVerifierFromEnvUsesTheChatHostOnlyWithoutAnOIDCIssuer(t *testing.T) {
+	chat, calls := chatSessionFixture(t)
+	withChatLookup := func(o *UserVerifierOptions) { o.LookupChatUser = chatUserLookup }
+	for _, name := range []string{"USER_IDENTITY_VERIFY_URL", "USER_OIDC_ISSUER", "USER_OIDC_AUDIENCE", "USER_OIDC_JWKS_URI"} {
+		t.Setenv(name, "")
+	}
+	t.Setenv("USER_OIDC_CHECK_REVOKED", "false")
+	t.Setenv("MM_INTERNAL_URL", chat.URL)
+
+	verifier, err := UserVerifierFromEnv(nil, withChatLookup)
+	if err != nil {
+		t.Fatalf("UserVerifierFromEnv failed: %v", err)
+	}
+	if user, err := verifier(context.Background(), "session-lin"); err != nil || user.UID != "lin" {
+		t.Fatalf("without an OIDC issuer the chat session gave %+v, %v", user, err)
+	}
+
+	t.Setenv("USER_OIDC_ISSUER", "https://issuer.example.test")
+	t.Setenv("USER_OIDC_AUDIENCE", "audience")
+	t.Setenv("USER_OIDC_JWKS_URI", "https://issuer.example.test/keys")
+	verifier, err = UserVerifierFromEnv(nil, withChatLookup)
+	if err != nil {
+		t.Fatalf("UserVerifierFromEnv with an OIDC issuer failed: %v", err)
+	}
+	before := calls.Load()
+	if got := bearerStatus(verifier, "session-lin"); got != http.StatusUnauthorized {
+		t.Fatalf("with an OIDC issuer the chat session answered HTTP %d, want 401", got)
+	}
+	if calls.Load() != before {
+		t.Fatal("with an OIDC issuer the chat host was still asked about the token")
+	}
+}
+
+func TestChatSessionIsNeverVouchedForByARedirectTarget(t *testing.T) {
+	var targetCalls atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chat-lin","delete_at":0}`))
+	}))
+	defer target.Close()
+	chat := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer chat.Close()
+
+	verifier, err := NewUserVerifier(UserVerifierOptions{
+		ChatBaseURL:    chat.URL,
+		LookupChatUser: chatUserLookup,
+		HTTPClient:     &http.Client{},
+	})
+	if err != nil {
+		t.Fatalf("NewUserVerifier failed: %v", err)
+	}
+	if user, err := verifier(context.Background(), "anything"); err == nil {
+		t.Fatalf("a redirect target signed the caller in as %+v", user)
+	}
+	if got := bearerStatus(verifier, "anything"); got != http.StatusServiceUnavailable {
+		t.Fatalf("a redirecting chat host answered HTTP %d, want 503", got)
+	}
+	if targetCalls.Load() != 0 {
+		t.Fatalf("the redirect target was asked %d times, want 0", targetCalls.Load())
 	}
 }

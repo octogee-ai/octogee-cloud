@@ -34,4 +34,4 @@ jobs:
       - uses: ceckert/cuttlecouncil/actions/coverage@1016499f80fb3845d3fd4c0e5b176a35747e24b4
         with:
           smoke-file: core/go/internal/jstext/jstext.go
-          vitest-workspaces: core shared scripts provisioning-service tests
+          vitest-workspaces: core shared scripts tests

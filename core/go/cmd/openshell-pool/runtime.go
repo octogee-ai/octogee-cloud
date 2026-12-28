@@ -5,39 +5,23 @@ import (
 	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
-	"regexp"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	pool "github.com/octogee-ai/octogee-cloud/core/go/openshellpool"
+	usage "github.com/octogee-ai/octogee-cloud/core/go/openshellusage"
 )
 
 var errRuntime = errors.New("trusted TEST runtime unavailable")
 
 // There is deliberately no job transport or operation selector. A new audit
 // requires a new operator-approved immutable pod configuration and session.
-type trustedRuntime struct {
-	WorkerID   string      `json:"workerId,case:strict"`
-	BootID     string      `json:"bootId,case:strict"`
-	Assignment *assignment `json:"assignment,omitempty,case:strict"`
-}
-
-type assignment struct {
-	TenantID    string `json:"tenantId,case:strict"`
-	BuilderID   string `json:"builderId,case:strict"`
-	PlacementID string `json:"placementId,case:strict"`
-	WorkspaceID string `json:"workspaceId,case:strict"`
-	Epoch       uint64 `json:"epoch,case:strict"`
-	WorkloadID  string `json:"workloadId,case:strict"`
-	SessionID   string `json:"sessionId,case:strict"`
-}
+type trustedRuntime usage.TrustedRuntime
 
 func (c config) validRuntime() bool {
 	r := c.TrustedRuntime
 	if !c.ObserveAllocations || c.Listen != podListen || c.Environment != "test" || len(c.Routes) != 1 ||
-		!pool.ValidWorkerID(c.Routes[r.WorkerID].Realm) ||
-		!regexp.MustCompile(`^[a-z]([a-z0-9-]{0,18}[a-z0-9])?$`).MatchString(r.WorkerID) ||
-		!regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(r.BootID) {
+		!pool.ValidWorkerID(c.Routes[r.WorkerID].Realm) || !usage.TrustedRuntime(*r).Valid() {
 		return false
 	}
 	q := r.Assignment
@@ -51,33 +35,45 @@ func (c config) validRuntime() bool {
 			reporter = true
 		}
 	}
-	if workers != 1 || q == nil {
-		return workers == 1
-	}
-	visible := regexp.MustCompile(`^[!-~]{1,256}$`)
-	return reporter && q.Epoch > 0 && q.Epoch < 1<<53 && pool.ValidWorkerID(q.TenantID) && pool.ValidWorkerID(q.BuilderID) &&
-		regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`).MatchString(q.PlacementID) &&
-		visible.MatchString(q.WorkspaceID) && visible.MatchString(q.WorkloadID) && visible.MatchString(q.SessionID)
+	return workers == 1 && (q == nil || reporter)
 }
 
 type meterProbe func(context.Context) bool
 
-// Reserve a session before calling Submit. Do not put the operation inside
+// Reserve a session before dispatch. Do not put the operation inside
 // the transaction: losing a commit reply must never repeat work on restart.
 // Keep even ambiguous claims across boot and credential rotations.
-func (r trustedRuntime) auditOnce(ctx context.Context, db *pgxpool.Pool, ready meterProbe, audit func(context.Context) error) error {
+func (r trustedRuntime) auditOnce(ctx context.Context, db *pgxpool.Pool, ready meterProbe, audit func(context.Context) (usage.AuditReceipt, error)) error {
 	// A session is unique across placements. The full binding below rejects
 	// changes to its placement or any other part of the original assignment.
 	key := sha256.Sum256([]byte(r.Assignment.SessionID))
-	body, err := json.Marshal(r)
+	binding, err := usage.TrustedRuntime(r).Binding()
 	if err != nil {
 		return errRuntime
 	}
-	binding := sha256.Sum256(body)
+	matches := func(receipt usage.AuditReceipt) bool {
+		return receipt.Valid() && receipt.WorkerID == r.WorkerID && receipt.BootID == r.BootID &&
+			receipt.TrustedAssignment == *r.Assignment
+	}
 	claim, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if _, err := db.Exec(claim, `CREATE TABLE IF NOT EXISTS openshell_test.runtime_claims(
-  id bytea PRIMARY KEY, binding bytea NOT NULL, completed boolean NOT NULL DEFAULT false)`); err != nil {
+	// ALTER TABLE takes an exclusive lock even with IF NOT EXISTS.
+	// Consult the catalog first so an ordinary restart can coexist with
+	// read-only reports. Keep the initial upgrade in one transaction.
+	if _, err := db.Exec(claim, `DO $upgrade$
+ BEGIN
+   IF to_regclass('openshell_test.runtime_claims') IS NULL THEN
+     CREATE TABLE openshell_test.runtime_claims(
+       id bytea PRIMARY KEY, binding bytea NOT NULL, completed boolean NOT NULL DEFAULT false, result jsonb);
+   ELSIF NOT EXISTS (SELECT FROM pg_catalog.pg_attribute
+     WHERE attrelid=to_regclass('openshell_test.runtime_claims') AND attname='result' AND NOT attisdropped) THEN
+     ALTER TABLE openshell_test.runtime_claims ADD COLUMN result jsonb;
+   END IF;
+   IF to_regclass('openshell_test.runtime_claims_owner') IS NULL THEN
+     CREATE INDEX runtime_claims_owner ON openshell_test.runtime_claims
+       ((result->>'tenantId'), (result->>'builderId')) WHERE completed AND result IS NOT NULL;
+   END IF;
+ END $upgrade$`); err != nil {
 		return errRuntime
 	}
 	if ready == nil || !ready(claim) {
@@ -89,8 +85,13 @@ func (r trustedRuntime) auditOnce(ctx context.Context, db *pgxpool.Pool, ready m
 		return errRuntime
 	}
 	if tag.RowsAffected() == 0 {
-		var complete bool
-		if db.QueryRow(claim, `SELECT completed FROM openshell_test.runtime_claims WHERE id=$1 AND binding=$2`, key[:], binding[:]).Scan(&complete) != nil || !complete {
+		// Legacy completions are still consumed but have no timing evidence.
+		// Never fabricate a result or dispatch a claimed session again.
+		var raw []byte
+		var receipt usage.AuditReceipt
+		if db.QueryRow(claim, `SELECT result FROM openshell_test.runtime_claims
+ WHERE id=$1 AND binding=$2 AND completed AND result IS NOT NULL`, key[:], binding[:]).Scan(&raw) != nil ||
+			json.Unmarshal(raw, &receipt, json.RejectUnknownMembers(true)) != nil || !matches(receipt) {
 			return errRuntime
 		}
 		return nil
@@ -101,15 +102,24 @@ func (r trustedRuntime) auditOnce(ctx context.Context, db *pgxpool.Pool, ready m
 	}
 	job, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
-	if !ready(job) || audit(job) != nil {
+	if !ready(job) {
 		return errRuntime
 	}
-	// Submit already checked the lease and returned a confirmed result.
+	receipt, err := audit(job)
+	if err != nil || !matches(receipt) {
+		return errRuntime
+	}
+	result, err := json.Marshal(receipt)
+	if err != nil {
+		return errRuntime
+	}
+	// AuditPlacement already checked the lease and returned a confirmed result.
 	// Allow a short write during graceful drain, but retain the independent
 	// ownership context and the DB connection generation fence.
 	finish, done := context.WithTimeout(ownership(ctx), 5*time.Second)
 	defer done()
-	tag, err = db.Exec(finish, `UPDATE openshell_test.runtime_claims SET completed=true WHERE id=$1 AND binding=$2 AND NOT completed`, key[:], binding[:])
+	tag, err = db.Exec(finish, `UPDATE openshell_test.runtime_claims SET completed=true, result=$3
+ WHERE id=$1 AND binding=$2 AND NOT completed AND result IS NULL`, key[:], binding[:], result)
 	if err != nil || tag.RowsAffected() != 1 {
 		return errRuntime
 	}

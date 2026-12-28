@@ -51,6 +51,7 @@ var (
 // Waker triggers non-blocking asynchronous wakes for sleeping gateways.
 type Waker interface {
 	WakeAsync(gatewayID, reason string)
+	WakeAsyncForEvent(gatewayID, reason string, occurredAtMs int64)
 }
 
 type ClientOptions struct {
@@ -135,13 +136,18 @@ func isValidReason(reason string) bool {
 }
 
 type wakeRequestBody struct {
-	Reason string `json:"reason"`
-	Async  bool   `json:"async"`
+	OccurredAtMs int64  `json:"occurredAtMs,omitempty"`
+	Reason       string `json:"reason"`
+	Async        bool   `json:"async"`
 }
 
 // Wake sends a single non-blocking async wake request to fleet-controller.
 // When SLEEP_WAKE_CONTROLLER_URL is unset, Wake is a no-op.
 func (c *Client) Wake(ctx context.Context, gatewayID, reason string) error {
+	return c.wake(ctx, gatewayID, reason, 0)
+}
+
+func (c *Client) wake(ctx context.Context, gatewayID, reason string, occurredAtMs int64) error {
 	if !c.Enabled() {
 		return nil
 	}
@@ -162,8 +168,9 @@ func (c *Client) Wake(ctx context.Context, gatewayID, reason string) error {
 	}
 
 	payload, err := json.Marshal(wakeRequestBody{
-		Reason: reason,
-		Async:  true,
+		OccurredAtMs: occurredAtMs,
+		Reason:       reason,
+		Async:        true,
 	})
 	if err != nil {
 		return err
@@ -192,6 +199,11 @@ func (c *Client) Wake(ctx context.Context, gatewayID, reason string) error {
 
 // WakeAsync dispatches a speculative async wake without blocking the caller.
 func (c *Client) WakeAsync(gatewayID, reason string) {
+	c.WakeAsyncForEvent(gatewayID, reason, 0)
+}
+
+// WakeAsyncForEvent binds speculative dispatch to the original durable event.
+func (c *Client) WakeAsyncForEvent(gatewayID, reason string, occurredAtMs int64) {
 	if !c.Enabled() {
 		return
 	}
@@ -214,7 +226,7 @@ func (c *Client) WakeAsync(gatewayID, reason string) {
 		defer func() { <-c.sem }()
 		ctx, cancel := context.WithTimeout(context.Background(), c.requestTimeout)
 		defer cancel()
-		if err := c.Wake(ctx, gatewayID, reason); err != nil && c.logger != nil {
+		if err := c.wake(ctx, gatewayID, reason, occurredAtMs); err != nil && c.logger != nil {
 			c.logger.Warn("[sleepwake] async wake failed", servicelogger.Fields{
 				"gatewayId": gatewayID,
 				"reason":    reason,

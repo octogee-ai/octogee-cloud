@@ -148,6 +148,27 @@ describe.skipIf(!dsn)("migratePlatformState", () => {
     expect(rows).toEqual(PLATFORM_STATE_MIGRATIONS.map(({ version, name }) => ({ version, name })));
   });
 
+  it("keeps retired project stores scoped to their account across an older migration target", async () => {
+    const { pool, schema } = isolated();
+    const { role, runtime } = await runtimeRole(pool, schema);
+    const db = pg.escapeIdentifier(schema);
+    await migratePlatformState(pool, { schema, through: 41, runtimeRole: role });
+    await runtime.query(`INSERT INTO ${db}.users (uid) VALUES ('u1'), ('u10')`);
+    const upgraded = await migratePlatformState(pool, { schema, through: 42, runtimeRole: role });
+    expect(upgraded.applied).toEqual([42]);
+    await runtime.query(`INSERT INTO ${db}.retired_project_stores (uid, store_id)
+      SELECT uid, '11111111-aaaa-bbbb-cccc-dddddddddddd' FROM ${db}.users`);
+    await runtime.query(`INSERT INTO ${db}.project_store_births (uid, agent_id)
+      SELECT uid, 'octogee-alice-proj-app-coach' FROM ${db}.users`);
+    const older = await migratePlatformState(pool, { schema, through: 41, runtimeRole: role });
+    expect(older).toEqual({ applied: [], version: 42 });
+    await runtime.query(`DELETE FROM ${db}.users WHERE uid = 'u1'`);
+    const { rows } = await runtime.query(`SELECT uid FROM ${db}.retired_project_stores`);
+    expect(rows).toEqual([{ uid: "u10" }]);
+    const births = await runtime.query(`SELECT uid FROM ${db}.project_store_births`);
+    expect(births.rows).toEqual([{ uid: "u10" }]);
+  });
+
   it("admits parked computer upgrades after upgrading the operations journal", async () => {
     const { pool, schema } = isolated();
     await migratePlatformState(pool, { schema, through: 21 });
@@ -244,6 +265,88 @@ describe.skipIf(!dsn)("migratePlatformState", () => {
     );
 
     expect(rows.map((row) => row.table_name)).toEqual(["user_secrets", "workspace_members"]);
+  });
+
+  it("supports the Go wake receipt upsert before and after gateway resolution", async () => {
+    const { pool, schema } = isolated();
+    const table = pg.escapeIdentifier(schema);
+    await migratePlatformState(pool, { schema });
+    const { rows } = await pool.query(
+      `SELECT is_nullable FROM information_schema.columns
+       WHERE table_schema = $1 AND table_name = 'gateway_wake_receipts' AND column_name = 'gateway_id'`,
+      [schema],
+    );
+    expect.soft(rows).toEqual([{ is_nullable: "YES" }]);
+    const indexes = await pool.query(
+      `SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = 'gateway_wake_receipts'
+       AND indexdef LIKE '%(gateway_id)'`,
+      [schema],
+    );
+    expect.soft(indexes.rows).toContainEqual({ indexname: "gateway_wake_receipts_gateway" });
+    const reserve = async (gateway: string | null, at: number) => (await pool.query(
+      `INSERT INTO ${table}.gateway_wake_receipts AS saved (gateway_id, event_key, occurred_at_ms, expires_at)
+       VALUES ($1, $2, $3, 600000)
+       ON CONFLICT (event_key) DO UPDATE SET
+         gateway_id = COALESCE(saved.gateway_id, EXCLUDED.gateway_id),
+         occurred_at_ms = LEAST(saved.occurred_at_ms, EXCLUDED.occurred_at_ms)
+       RETURNING gateway_id, occurred_at_ms::int AS at`,
+      [gateway, Buffer.alloc(32, 1), at],
+    )).rows[0];
+    expect(await reserve(null, 100)).toEqual({ gateway_id: null, at: 100 });
+    await pool.query(`
+      INSERT INTO ${table}.gateways
+        (gateway_id, created_at, created_by, updated_at, updated_by, latest_release, desired_release,
+         desired_status, config_schema_version, gateway_class, image_profile)
+        VALUES ('iso', 1, 'fixture', 1, 'fixture', 0, 0, 'running', 1, 'isolated', 'isolated')
+    `);
+    expect(await reserve("iso", 200)).toEqual({ gateway_id: "iso", at: 100 });
+    expect(await reserve(null, 50)).toEqual({ gateway_id: "iso", at: 50 });
+    await pool.query(`DELETE FROM ${table}.gateways WHERE gateway_id = 'iso'`);
+    expect((await pool.query(`SELECT event_key FROM ${table}.gateway_wake_receipts`)).rows).toEqual([]);
+  });
+
+  it("keeps replay boundaries scoped to a single legacy sleep cycle", async () => {
+    const { pool, schema } = isolated();
+    const table = pg.escapeIdentifier(schema);
+    await migratePlatformState(pool, { schema, through: 42 });
+    await pool.query(`
+      INSERT INTO ${table}.gateways
+        (gateway_id, created_at, created_by, updated_at, updated_by, latest_release, desired_release,
+         desired_status, config_schema_version, gateway_class, image_profile)
+        VALUES ('iso', 1, 'fixture', 1, 'fixture', 0, 0, 'running', 1, 'isolated', 'isolated');
+      INSERT INTO ${table}.gateway_sleep_state (gateway_id, sleep_state, last_activity_at, last_state_change_at)
+        VALUES ('iso', 'sleeping', 1, 10);
+    `);
+    await migratePlatformState(pool, { schema });
+    const boundary = async () => (await pool.query(
+      `SELECT replay_from_ms FROM ${table}.gateway_sleep_state WHERE gateway_id = 'iso'`,
+    )).rows[0].replay_from_ms;
+    expect(Number(await boundary())).toBe(1);
+    let prepared: number | null = null;
+    // Controllers from before migration 43 update state without writing replay_from_ms.
+    for (const [state, at] of [
+      ["awake", 20],
+      ["sleeping_prep", 30],
+      ["sleeping", 40],
+      ["waking", 50],
+    ] as const) {
+      await pool.query(
+        `UPDATE ${table}.gateway_sleep_state SET sleep_state = $1, last_state_change_at = $2,
+           next_scheduled_wake_at = CASE WHEN $1 = 'sleeping' THEN 90 ELSE next_scheduled_wake_at END
+         WHERE gateway_id = 'iso'`,
+        [state, at],
+      );
+      if (state === "sleeping_prep") {
+        prepared = Number(await boundary());
+        expect(prepared).toBeGreaterThan(at);
+        await pool.query(`UPDATE ${table}.gateway_sleep_state SET next_scheduled_wake_at = 35 WHERE gateway_id = 'iso'`);
+      } else if (state === "sleeping") {
+        const row = await pool.query(`SELECT next_scheduled_wake_at FROM ${table}.gateway_sleep_state WHERE gateway_id = 'iso'`);
+        expect(Number(row.rows[0].next_scheduled_wake_at)).toBe(35);
+      }
+      const value = await boundary();
+      expect(value === null ? null : Number(value)).toBe(prepared);
+    }
   });
 
   it("rewrites the removed xs size to s on gateways and sizing profiles, and adds the gateway's sizing profile", async () => {

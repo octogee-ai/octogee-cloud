@@ -504,7 +504,11 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 						return err
 					}
 					if root.LiveRelease != nil && newDesired != *root.LiveRelease {
-						if err := refuseReleaseForStoppedComputer(ctx, tx, root, newDesired); err != nil {
+						effectiveRoot := *root
+						if status, ok := patch["desiredStatus"].(string); ok {
+							effectiveRoot.DesiredStatus = status
+						}
+						if err := refuseReleaseForStoppedComputer(ctx, tx, &effectiveRoot, newDesired); err != nil {
 							return err
 						}
 					}

@@ -89,7 +89,7 @@ func (d PlatformStateAPIDeps) schedule(ctx context.Context, b map[string]any, re
 	if register {
 		flag, input = "registered", "invalid_schedule_registration_input"
 	}
-	if !validGatewayID(gw) || agent == "" || !isSafeUID(uid) || account == "" || route != "user" && route != "channel" || !mmID.MatchString(routeID) || !optionalField(b, "jobId", jobIDRe) || job == "" && (register || requester == "") || !optionalField(b, "requesterSenderId", mmID) {
+	if !validGatewayID(gw) || agent == "" || !isSafeUID(uid) || account == "" || route != "user" && route != "channel" || !mmID.MatchString(routeID) || !jobIDRe.MatchString(job) || !optionalField(b, "requesterSenderId", mmID) {
 		return 400, map[string]any{"error": input}, nil
 	}
 	deny := func(reason string) (int, map[string]any, error) { return 200, denied(flag, reason), nil }
@@ -141,21 +141,19 @@ func (d PlatformStateAPIDeps) schedule(ctx context.Context, b map[string]any, re
 	if requester != "" && requester != mm {
 		return deny("requester_not_owner")
 	}
-	if job != "" {
-		ticket, err := d.Store.GetGatewayTicket(ctx, id)
-		if err != nil {
-			return 0, nil, err
-		}
-		if ticket == nil || ticket.ExpiresAt <= now {
-			return deny("schedule_not_registered")
-		}
-		if ticket.GatewayID != gw || ticket.UID != uid {
+	ticket, err := d.Store.GetGatewayTicket(ctx, id)
+	if err != nil {
+		return 0, nil, err
+	}
+	if ticket == nil || ticket.ExpiresAt <= now {
+		return deny("schedule_not_registered")
+	}
+	if ticket.GatewayID != gw || ticket.UID != uid {
+		return deny("schedule_ledger_mismatch")
+	}
+	for key, value := range grant {
+		if ticket.Grant[key] != value {
 			return deny("schedule_ledger_mismatch")
-		}
-		for key, value := range grant {
-			if ticket.Grant[key] != value {
-				return deny("schedule_ledger_mismatch")
-			}
 		}
 	}
 	out["slug"], out["ownerMattermostUserId"], out["coachChannelId"] = slug, mm, channel

@@ -16,7 +16,16 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/sleepdriver"
 )
 
+func (s *fakeReaperStore) DatabaseTime(context.Context) (int64, error) {
+	if s.dbNow != nil {
+		return s.dbNow(), nil
+	}
+	return 1798220005000, nil
+}
+
 type fakeReaperStore struct {
+	dbNow                  func() int64
+	dueQueryTime           int64
 	mu                     sync.Mutex
 	candidates             []SleepCandidate
 	roots                  map[string]*platformstate.GatewayRoot
@@ -26,6 +35,7 @@ type fakeReaperStore struct {
 	expired                []platformstate.GatewaySleepState
 	dueWakes               []platformstate.GatewaySleepState
 	authoritativeNextWake  *int64
+	onScheduleRead         func()
 	listCandidatesCalls    int
 	beginPrepCalls         int
 	commitSleepingCalls    int
@@ -79,6 +89,22 @@ func (s *fakeReaperStore) GetGatewayRoot(_ context.Context, gatewayID string) (*
 	return &platformstate.GatewayRoot{GatewayID: gatewayID, DesiredStatus: "running"}, nil
 }
 
+func (s *fakeReaperStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error {
+	state, err := s.GetSleepState(ctx, gatewayID)
+	if err != nil {
+		return err
+	}
+	root, err := s.GetGatewayRoot(ctx, gatewayID)
+	if err != nil {
+		return err
+	}
+	through, _ := s.DatabaseTime(ctx)
+	if err := resume(root, state, through); err != nil {
+		return err
+	}
+	return s.AbortSleepPrep(ctx, gatewayID, epoch, time.Now().UnixMilli(), reason)
+}
+
 func (s *fakeReaperStore) GetSleepState(_ context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
 	s.mu.Lock()
 	fn := s.getSleepStateFn
@@ -100,6 +126,9 @@ func (s *fakeReaperStore) GetSleepState(_ context.Context, gatewayID string) (*p
 func (s *fakeReaperStore) ResolveNextScheduledWakeAt(_ context.Context, _, _ string, _ int64) (*int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.onScheduleRead != nil {
+		s.onScheduleRead()
+	}
 	if s.authoritativeNextWake == nil {
 		return nil, nil
 	}
@@ -379,9 +408,10 @@ func (s *fakeReaperStore) ListExpiredTransitions(_ context.Context, _ int64, _ i
 	return append([]platformstate.GatewaySleepState(nil), s.expired...), nil
 }
 
-func (s *fakeReaperStore) ListDueScheduledWakes(_ context.Context, _ int64, _ int) ([]platformstate.GatewaySleepState, error) {
+func (s *fakeReaperStore) ListDueScheduledWakes(_ context.Context, at int64, _ int) ([]platformstate.GatewaySleepState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dueQueryTime = at
 	return append([]platformstate.GatewaySleepState(nil), s.dueWakes...), nil
 }
 
@@ -502,6 +532,16 @@ func TestIdleSleepNoopDriverDoesNothing(t *testing.T) {
 	}
 }
 
+func TestIdleSleepDeadlinePassesDuringScheduleLookup(t *testing.T) {
+	now := int64(2_000_000)
+	due := now + 500
+	store := &fakeReaperStore{candidates: []SleepCandidate{makeIdleCandidate("iso", "builder", now-1_000_000)}, authoritativeNextWake: &due, dbNow: func() int64 { return now }, onScheduleRead: func() { now = due + 1 }}
+	r := NewSleepReaper(SleepReaperDeps{Store: store, Driver: &mockDriver{name: "gke-pod-snapshot"}, Now: func() time.Time { return time.UnixMilli(now) }})
+	if result, err := r.RunIdleSleepTick(t.Context()); err != nil || result.Deferred != 1 || store.beginPrepCalls != 0 {
+		t.Fatalf("lease granted despite overdue work: %+v %v", result, err)
+	}
+}
+
 func TestIdleSleepUsesAuthoritativePGScheduleNotUntrustedContainerTimestamp(t *testing.T) {
 	const now = int64(2_000_000)
 	untrustedContainerWake := now + 500 // Malicious UID 1000 trying to cause a wake storm!
@@ -526,12 +566,23 @@ func TestIdleSleepUsesAuthoritativePGScheduleNotUntrustedContainerTimestamp(t *t
 		},
 	}
 	reaper := NewSleepReaper(SleepReaperDeps{
-		Store:      store,
-		Driver:     drv,
+		Store: store,
+		Driver: &pausingFreezeDriver{mockDriver: drv, onFreeze: func(ctx context.Context, target sleepTgt) (sleepdriver.SnapshotRef, error) {
+			// An owner adds an automation during the freeze.
+			store.authoritativeNextWake = &authoritativePGWake
+			return drv.Freeze(ctx, target)
+		}},
 		Supervisor: sup,
 		Now:        func() time.Time { return time.UnixMilli(now) },
 	})
 
+	due := now
+	store.authoritativeNextWake = &due
+	deferred, err := reaper.RunIdleSleepTick(t.Context())
+	if err != nil || deferred.Deferred != 1 || drv.freezeCalls != 0 {
+		t.Fatalf("froze a gateway with work due now: %+v, %v", deferred, err)
+	}
+	store.authoritativeNextWake = nil
 	res, err := reaper.RunIdleSleepTick(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -687,6 +738,9 @@ func TestDueScheduledWakesBoundedConcurrencyAndJitter(t *testing.T) {
 	res, err := reaper.RunDueScheduledWakesTick(context.Background())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if dbNow, _ := store.DatabaseTime(t.Context()); store.dueQueryTime != dbNow {
+		t.Fatalf("poll used %d, want the database clock %d", store.dueQueryTime, dbNow)
 	}
 	if res.Due != 8 || res.Succeeded != 8 || res.Failed != 0 {
 		t.Fatalf("scheduled wake result = %+v, want Due=8 Succeeded=8", res)
@@ -1738,10 +1792,15 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 		wk.getStatus = http.StatusInternalServerError
 		s, row := liveRow("gw-sleptat", stWaking, 10, wmBoot, "")
 		row.LastStateChangeAt, s.expired[0].LastStateChangeAt = orig, orig
+		replayStart := orig - 10000
+		row.ReplayFromMs, s.expired[0].ReplayFromMs = &replayStart, &replayStart
 		var mu sync.Mutex
 		var seen []int64
 		sup := &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req pwReq) (pwResp, error) {
 			mu.Lock()
+			if req.WokeAtMs != 1798220005000 {
+				t.Errorf("recovery used controller clock: %+v", req)
+			}
 			seen = append(seen, req.SleptAtMs)
 			mu.Unlock()
 			return pwResp{Ready: true, Epoch: req.Epoch}, nil
@@ -1760,7 +1819,7 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 		mu.Lock()
 		got := append([]int64(nil), seen...)
 		mu.Unlock()
-		if err != nil || res3.ReapedWake != 1 || s.commitAwakeCalls != 1 || len(got) != 1 || got[0] != orig {
+		if err != nil || res3.ReapedWake != 1 || s.commitAwakeCalls != 1 || len(got) != 1 || got[0] != replayStart {
 			t.Fatalf("t3=(%+v,%v) seen=%v", res3, err, got)
 		}
 	})
@@ -2291,4 +2350,56 @@ func TestExpiredWakingReaperKubeReconciliation(t *testing.T) {
 			t.Fatalf("(%+v,%v) p=%d a=%d row=%+v", res, err, p, s.abortWakeCalls, row)
 		}
 	})
+}
+
+func TestIdleSleepFailedFreezeRespectsCurrentLease(t *testing.T) {
+	for _, tc := range []struct {
+		owner, status string
+		want          int
+	}{
+		{"leader", "lost-prepare", 1}, {"leader", "running", 1}, {"successor", "running", 0}, {"leader", "stopped", 0}, {"leader", "stop-during-read", 0},
+	} {
+		t.Run(tc.owner+"-"+tc.status, func(t *testing.T) {
+			const now = int64(1798220000000)
+			cand := makeIdleCandidate("iso", "builder", now-20*60_000)
+			cand.SleepState.LastSeenPosts = map[string]string{"dm": "prior"}
+			root := cand.Root
+			root.DesiredStatus = tc.status
+			if tc.status == "lost-prepare" {
+				root.DesiredStatus = "running"
+			}
+			deadline := now + 5000
+			store := &fakeReaperStore{candidates: []SleepCandidate{cand}, roots: map[string]*platformstate.GatewayRoot{"iso": &root},
+				liveStates: map[string]*platformstate.GatewaySleepState{"iso": {GatewayID: "iso", SleepState: platformstate.SleepStateSleepingPrep, SleepEpoch: 11, TransitionOwner: &tc.owner, TransitionDeadlineAt: &deadline}}}
+			boundary := now - 150
+			store.liveStates["iso"].ReplayFromMs = &boundary
+			if tc.status == "stop-during-read" {
+				root.DesiredStatus = "running"
+				store.getSleepStateFn = func(id string) (*platformstate.GatewaySleepState, error) {
+					stopped := root
+					stopped.DesiredStatus = "paused"
+					store.roots[id] = &stopped
+					return store.liveStates[id], nil
+				}
+			}
+			sup := &mockSupervisor{postWakeFn: func(_ context.Context, _ string, req sleepdriver.PostWakeRequest) (sleepdriver.PostWakeResponse, error) {
+				if tc.status == "lost-prepare" && req.LastSeenPostByChannel["dm"] != "prior" {
+					t.Errorf("missing prior cursor: %v", req.LastSeenPostByChannel)
+				}
+				if req.SleptAtMs != boundary || req.WokeAtMs != 1798220005000 {
+					t.Errorf("resume from %d, want %d", req.SleptAtMs, boundary)
+				}
+				return sleepdriver.PostWakeResponse{Ready: true, Epoch: req.Epoch}, nil
+			}}
+			if tc.status == "lost-prepare" {
+				sup.prepareFn = func(sleepdriver.PrepareSleepRequest) (sleepdriver.PrepareSleepResponse, error) {
+					return sleepdriver.PrepareSleepResponse{}, context.DeadlineExceeded
+				}
+			}
+			reaper := NewSleepReaper(SleepReaperDeps{Store: store, Driver: &mockDriver{name: "gke-pod-snapshot", freezeErr: errors.New("freeze failed")}, Supervisor: sup, OwnerIdentity: "leader", Now: func() time.Time { return time.UnixMilli(now) }})
+			if res, err := reaper.RunIdleSleepTick(t.Context()); err != nil || res.Failed != 1 || sup.postWakeCalls != tc.want || store.abortPrepCalls != tc.want {
+				t.Fatalf("tick=%+v err=%v resumes=%d aborts=%d", res, err, sup.postWakeCalls, store.abortPrepCalls)
+			}
+		})
+	}
 }

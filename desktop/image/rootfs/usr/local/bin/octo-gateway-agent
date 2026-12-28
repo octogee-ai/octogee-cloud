@@ -48,17 +48,23 @@ wait_for_metadata_change() {
 
 for _ in $(seq 1 60); do meta instance/id >/dev/null 2>&1 && break; sleep 2; done
 
-# The agent (root) may read the metadata server; the host-networked gateway
-# runtime (uid 1000) may not: the VM's identity reaches the runtime only as the
-# token files the agent writes, the same posture the pod has. Bridged containers
-# (including OpenShell sandboxes) are fenced in DOCKER-USER by octo-gateway-firewall.
-iptables -w -C OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT 2>/dev/null \
-  || iptables -w -I OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT
+# The agent (root) may read the metadata server; the host-networked gateway-edge (998),
+# gateway (999), and desktop/octo (1000) runtimes may not: the VM's identity reaches
+# the runtime only as the token files the agent writes, the same posture the pod has.
+# Bridged containers (including OpenShell sandboxes) are fenced in DOCKER-USER by octo-gateway-firewall.
+for uid in 998 999 1000; do
+  iptables -w -C OUTPUT -d 169.254.169.254 -m owner --uid-owner "$uid" -j REJECT 2>/dev/null \
+    || iptables -w -I OUTPUT -d 169.254.169.254 -m owner --uid-owner "$uid" -j REJECT
+done
 
 CLUSTER_POD_CIDR="$(attr cluster-pod-cidr)"
 OCTO_CLUSTER_POD_CIDR="$CLUSTER_POD_CIDR" "$GATEWAY_FIREWALL_BIN"
 
-/usr/local/bin/octo-desktop-control-secret
+OCTO_RUNTIME_UID=1000 /usr/local/bin/octo-desktop-control-secret
+if [ "$(id -u)" -eq 0 ] && [ -f /run/octogee-desktop-control/secret ]; then
+  install -d -m 0700 -o 998 -g 998 /run/octogee-desktop-control-edge
+  install -m 0400 -o 998 -g 998 /run/octogee-desktop-control/secret /run/octogee-desktop-control-edge/secret
+fi
 
 ensure_state_dirs() {
   install -d -m 0755 "$STATE_ROOT" "$STATE_ROOT/volumes"
@@ -67,6 +73,40 @@ ensure_state_dirs() {
   find "$STATE_ROOT/tokens" -type f -exec chmod 0600 {} + 2>/dev/null || true
 }
 ensure_state_dirs
+
+RUN_OCTOGEE_DIR="${OCTO_RUN_DIR:-$STATE_ROOT/run-octogee}"
+[ "$(id -u)" -ne 0 ] || RUN_OCTOGEE_DIR="/run/octogee"
+ensure_run_dir() {
+  if [ "$(id -u)" -eq 0 ]; then
+    install -d -m 0755 -o root -g root "$RUN_OCTOGEE_DIR"
+  else
+    install -d -m 0755 "$RUN_OCTOGEE_DIR"
+  fi
+}
+
+# A VM in warm standby has no user to authorize sudo and no registration agent
+# to set the sudo mode. Image acceptance opts in through instance metadata,
+# which uid 1000 cannot reach. Only a grant made here is ever removed here.
+sync_acceptance_sudo() {
+  local mode="$RUN_OCTOGEE_DIR/allow-passwordless-sudo" grant="$RUN_OCTOGEE_DIR/acceptance-sudo" value
+  value="$(answered_attr acceptance-passwordless-sudo)" || return 0
+  if [ "$value" != true ]; then
+    clear_acceptance_sudo
+  elif [ ! -e "$grant" ] || [ "$(cat "$mode" 2>/dev/null)" != true ]; then
+    ensure_run_dir
+    : > "$grant"
+    printf 'true\n' > "$mode.next"
+    chmod 0644 "$mode.next"
+    mv -f "$mode.next" "$mode"
+    echo "octo-gateway-agent: acceptance-passwordless-sudo metadata granted passwordless sudo in warm standby"
+  fi
+}
+clear_acceptance_sudo() {
+  local mode="$RUN_OCTOGEE_DIR/allow-passwordless-sudo" grant="$RUN_OCTOGEE_DIR/acceptance-sudo"
+  [ -e "$grant" ] || return 0
+  rm -f "$mode" "$grant"
+  echo "octo-gateway-agent: removed the acceptance passwordless sudo grant"
+}
 
 # Metadata is re-read on every poll: the assignment arrives through
 # instances.setMetadata on a running pool member, never through a reboot.
@@ -119,8 +159,10 @@ while :; do
     echo "octo-gateway-agent: waiting in warm standby for gateway binding (gateway-id, gateway-image, octogee-api-url)"
     waiting=1
   fi
+  sync_acceptance_sudo
   wait_for_metadata_change "$ATTR_ETAG"
 done
+clear_acceptance_sudo
 echo "octo-gateway-agent: assigned to gateway $GATEWAY_ID"
 
 registry_credentials=""
@@ -135,6 +177,7 @@ if [ -x "$HOME_DISK_BIN" ] && { [ -e "$HOME_DEVICE" ] || [ "$waiting" -eq 1 ]; }
   "$HOME_DISK_BIN"
 fi
 ensure_state_dirs
+ensure_run_dir
 
 # A VM without OpenShell must still boot. Never let Docker create missing
 # credential paths, or give the agent the gateway's signing and server keys.
@@ -149,10 +192,11 @@ fi
 docker rm -f octo-gateway-agent >/dev/null 2>&1 || true
 docker run --rm --name octo-gateway-agent \
   --network host --user 0:0 \
-  "${openshell_mounts[@]}" \
+  ${openshell_mounts[@]+"${openshell_mounts[@]}"} \
   --entrypoint /bin/sh \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$STATE_ROOT:$STATE_ROOT" \
+  -v "$RUN_OCTOGEE_DIR:/run/octogee" \
   -v /run/octogee-desktop:/run/octogee-desktop \
   -v /run/octogee-desktop-control:/run/octogee-desktop-control:ro \
   -e GATEWAY_ID="$GATEWAY_ID" \

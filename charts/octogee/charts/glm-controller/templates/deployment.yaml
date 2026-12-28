@@ -272,6 +272,10 @@ spec:
               value: {{ .Values.computerParking.stateContract | quote }}
             - name: GATEWAY_COMPUTE_PROJECT_ID
               value: {{ required "global.computer.projectId is required" $computer.projectId | quote }}
+            {{- with .Values.idleSleepVMGateways }}
+            - name: SLEEP_VM_GATEWAYS
+              value: {{ join "," . | quote }}
+            {{- end }}
             - name: GATEWAY_VM_SPEC_JSON
               value: {{ required "global.computer.vmSpec is required" $computer.vmSpec | toJson | quote }}
             {{- with .Values.freshBuilderImage }}

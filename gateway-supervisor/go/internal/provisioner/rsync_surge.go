@@ -126,7 +126,7 @@ func (m *MigrationHTTPState) surgeAuthority(ctx context.Context, scope transferS
 		return d, staleSource
 	}
 	roster.Anchors = slices.DeleteFunc(roster.Anchors, func(a fleetbroker.AgentAnchor) bool { return a.AgentID == SafeDefaultAgentID })
-	if len(roster.Anchors) == 0 || len(roster.ArchivedAgentIDs) != 0 {
+	if len(roster.Anchors) == 0 || (len(roster.ArchivedAgentIDs)+len(roster.InactiveProjectAgentIDs)) != 0 {
 		return d, staleSource
 	}
 	for _, anchor := range roster.Anchors {
@@ -134,7 +134,18 @@ func (m *MigrationHTTPState) surgeAuthority(ctx context.Context, scope transferS
 			return d, staleSource
 		}
 	}
-	a.retainArchived(&roster)
+	if d.retained != nil {
+		// A parked home has no exporting source. Missing agents in an
+		// ordinary snapshot cannot prove an unmount. Require an explicit
+		// archive before omitting any store from retained activation.
+		for _, anchor := range roster.Anchors {
+			if a.archived[anchor.AgentID] {
+				roster.ArchivedAgentIDs = append(roster.ArchivedAgentIDs, anchor.AgentID)
+			}
+		}
+	} else {
+		a.retainUnmounted(&roster)
+	}
 	c.roster = roster
 	if _, err := publishDirs(scope, *c); err != nil {
 		return d, err
@@ -237,7 +248,7 @@ func (d *configuredSurge) configMatches(config map[string]any) error {
 		// A retained config may predate the archive. Permit this entry
 		// only when both its own store and the broker archive agree. The
 		// full attach after restart removes it from the running roster.
-		if d.retained != nil && d.claim.archived(id) {
+		if d.retained != nil && d.claim.unmounted(id) {
 			if !slices.Contains(plan.AgentDirs, "agents/"+id+"/agent") {
 				return errRefuseStage
 			}

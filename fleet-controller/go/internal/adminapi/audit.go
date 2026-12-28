@@ -173,6 +173,69 @@ func RunAuditedMutation[T any](
 
 	return recordMutation(ctx, auditor, input, actorUID, headerKey, action)
 }
+func auditFingerprint(input MutationInput) (string, error) {
+	var mutation bytes.Buffer
+	encoder := json.NewEncoder(&mutation)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(nonNilMap(input.Mutation)); err != nil {
+		return "", err
+	}
+	mutSum := sha256.Sum256(bytes.TrimSuffix(mutation.Bytes(), []byte("\n")))
+	return hex.EncodeToString(mutSum[:]), nil
+}
+
+func createAuditClaim(ctx context.Context, tx *platformstate.Store, input MutationInput, actorUID, scopedKey string, claim AuditClaim, nowMs int64) error {
+	auditID, claimID := claim.AuditID, claim.ClaimID
+	mutDigest, err := auditFingerprint(input)
+	if err != nil {
+		return err
+	}
+	existing, getErr := tx.Journal.GetAudit(ctx, auditID)
+	if getErr != nil {
+		return getErr
+	}
+	if existing != nil {
+		existingStatus, _ := existing["status"].(string)
+		existingHash, _ := existing["mutation_fingerprint"].(string)
+		if existingHash != "" && existingHash != mutDigest {
+			return &IdempotencyError{
+				AuditID: auditID,
+				Status:  existingStatus,
+				Message: fmt.Sprintf("operation audit %s conflicts with its deterministic idempotency key", auditID),
+			}
+		}
+		return &IdempotencyError{
+			AuditID: auditID,
+			Status:  existingStatus,
+			Message: fmt.Sprintf("operation audit %s is already %s", auditID, existingStatus),
+		}
+	}
+
+	doc := map[string]any{
+		"id":             auditID,
+		"recordType":     "audit",
+		"lifecycleStage": "action-started", "aliasPlan": []any{},
+		"schemaVersion":       1,
+		"actor":               actorUID,
+		"forced":              input.Forced,
+		"what":                input.What,
+		"why":                 input.Why,
+		"target":              nonNilMap(input.Target),
+		"preActionStatus":     nonNilMap(input.PreActionStatus),
+		"mutation":            nonNilMap(input.Mutation),
+		"mutationFingerprint": mutDigest,
+		"status":              "in-progress",
+		"actionClaimId":       claimID,
+		"actionRecoveryCount": 0,
+		"actionStartedAt":     nowMs,
+		"createdAt":           nowMs,
+	}
+	if scopedKey != "" {
+		doc["idempotencyKey"] = scopedKey
+	}
+	return tx.Journal.CreateAudit(ctx, doc)
+}
+
 func recordMutation[T any](ctx context.Context, auditor *MutationAuditor, input MutationInput, actorUID, headerKey string, action func(context.Context, AuditClaim) (T, MutationClassification, error)) (bool, T, error) {
 	var out T
 	var err error
@@ -203,60 +266,8 @@ func recordMutation[T any](ctx context.Context, auditor *MutationAuditor, input 
 		return false, res, err
 	}
 
-	var mutation bytes.Buffer
-	encoder := json.NewEncoder(&mutation)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(nonNilMap(input.Mutation)); err != nil {
-		return false, out, err
-	}
-	mutSum := sha256.Sum256(bytes.TrimSuffix(mutation.Bytes(), []byte("\n")))
-	mutDigest := hex.EncodeToString(mutSum[:])
-
 	err = auditor.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.audit.claim"}, func(tx *platformstate.Store) error {
-		existing, getErr := tx.Journal.GetAudit(ctx, auditID)
-		if getErr != nil {
-			return getErr
-		}
-		if existing != nil {
-			existingStatus, _ := existing["status"].(string)
-			existingHash, _ := existing["mutation_fingerprint"].(string)
-			if existingHash != "" && existingHash != mutDigest {
-				return &IdempotencyError{
-					AuditID: auditID,
-					Status:  existingStatus,
-					Message: fmt.Sprintf("operation audit %s conflicts with its deterministic idempotency key", auditID),
-				}
-			}
-			return &IdempotencyError{
-				AuditID: auditID,
-				Status:  existingStatus,
-				Message: fmt.Sprintf("operation audit %s is already %s", auditID, existingStatus),
-			}
-		}
-
-		doc := map[string]any{
-			"id":             auditID,
-			"recordType":     "audit",
-			"lifecycleStage": "action-started", "aliasPlan": []any{},
-			"schemaVersion":       1,
-			"actor":               actorUID,
-			"forced":              input.Forced,
-			"what":                input.What,
-			"why":                 input.Why,
-			"target":              nonNilMap(input.Target),
-			"preActionStatus":     nonNilMap(input.PreActionStatus),
-			"mutation":            nonNilMap(input.Mutation),
-			"mutationFingerprint": mutDigest,
-			"status":              "in-progress",
-			"actionClaimId":       claimID,
-			"actionRecoveryCount": 0,
-			"actionStartedAt":     nowMs,
-			"createdAt":           nowMs,
-		}
-		if scopedKey != "" {
-			doc["idempotencyKey"] = scopedKey
-		}
-		return tx.Journal.CreateAudit(ctx, doc)
+		return createAuditClaim(ctx, tx, input, actorUID, scopedKey, claim, nowMs)
 	})
 	if err != nil {
 		return false, out, err

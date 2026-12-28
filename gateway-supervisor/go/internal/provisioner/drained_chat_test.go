@@ -271,7 +271,29 @@ func TestDrainedUsersChatStaysOffAcrossRestarts(t *testing.T) {
 	})
 }
 
+// This process accepted a turn between the last idle poll and stopping
+// Mattermost. The new run only appears once ingress has closed.
+type replyDuringStop struct{ *controlRPC }
+
+func (r replyDuringStop) ActiveSessions(ctx context.Context, agent string) ([]GatewaySessionSummary, error) {
+	if agent == "octogee-chris-coach" && !slices.Contains(r.chat.on(), "chris-coach") {
+		return []GatewaySessionSummary{{Key: "agent:" + agent + ":mattermost:direct:coach", AgentID: agent, HasActiveRun: true}}, nil
+	}
+	return r.controlRPC.ActiveSessions(ctx, agent)
+}
+
 func TestDrainedUsersChatComesBack(t *testing.T) {
+	t.Run("a reply admitted as chat stops delays transfer and the source can resume", func(t *testing.T) {
+		s := newChatSource(t)
+		s.state.RPC = replyDuringStop{s.rpc}
+		status, body := s.signed("quiesce", map[string]any{"migrationId": "mig-a", "slug": "chris", "timeoutMs": 20})
+		if status != http.StatusOK || body["drained"] != false || body["runningCount"] != float64(1) {
+			t.Fatalf("source acknowledged a handoff with a live reply: %d %v", status, body)
+		}
+		s.wantOn("dana-coach")
+		s.request("resume", "mig-a", "chris", http.StatusOK)
+		s.wantOn(chatAccounts...)
+	})
 	t.Run("a pre-drain and a gateway without drained users cost no status request", func(t *testing.T) {
 		s := newChatSource(t)
 		if status, body := s.signed("quiesce", map[string]any{"migrationId": "mig-a", "slug": "chris", "timeoutMs": 5000, "stopMattermost": false}); status != http.StatusOK {

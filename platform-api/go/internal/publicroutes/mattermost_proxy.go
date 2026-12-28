@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -112,13 +113,25 @@ type cachedMMCreds struct {
 	expiresAt time.Time
 }
 
+type mmTokenInvalidationOrderEntry struct {
+	tokenHash [sha256.Size]byte
+	gen       uint64
+}
+
 type MMCredsCache struct {
-	mu          sync.Mutex
-	entries     map[string]cachedMMCreds
-	byTokenHash map[[sha256.Size]byte]string
-	order       []mmCredsOrderEntry
-	seq         uint64
-	now         func() time.Time
+	mu                     sync.Mutex
+	entries                map[string]cachedMMCreds
+	byTokenHash            map[[sha256.Size]byte]string
+	order                  []mmCredsOrderEntry
+	seq                    uint64
+	invalidationSeq        uint64
+	invalidatedAt          map[string]uint64
+	invalidationOrder      []mmCredsOrderEntry
+	invalidationFloor      uint64
+	tokenInvalidatedAt     map[[sha256.Size]byte]uint64
+	tokenInvalidationOrder []mmTokenInvalidationOrderEntry
+	tokenInvalidationFloor uint64
+	now                    func() time.Time
 }
 
 func NewMMCredsCache(now func() time.Time) *MMCredsCache {
@@ -126,9 +139,11 @@ func NewMMCredsCache(now func() time.Time) *MMCredsCache {
 		now = time.Now
 	}
 	return &MMCredsCache{
-		entries:     make(map[string]cachedMMCreds),
-		byTokenHash: make(map[[sha256.Size]byte]string),
-		now:         now,
+		entries:            make(map[string]cachedMMCreds),
+		byTokenHash:        make(map[[sha256.Size]byte]string),
+		invalidatedAt:      make(map[string]uint64),
+		tokenInvalidatedAt: make(map[[sha256.Size]byte]uint64),
+		now:                now,
 	}
 }
 
@@ -143,6 +158,48 @@ func (c *MMCredsCache) deleteLocked(uid string) {
 			delete(c.byTokenHash, e.tokenHash)
 		}
 	}
+}
+
+func (c *MMCredsCache) invalidatedAfterLocked(uid string, snapshotSeq uint64) bool {
+	if gen, ok := c.invalidatedAt[uid]; ok {
+		return gen > snapshotSeq
+	}
+	return c.invalidationFloor > snapshotSeq
+}
+
+func (c *MMCredsCache) tokenInvalidatedAfterLocked(digest [sha256.Size]byte, snapshotSeq uint64) bool {
+	if gen, ok := c.tokenInvalidatedAt[digest]; ok {
+		return gen > snapshotSeq
+	}
+	return c.tokenInvalidationFloor > snapshotSeq
+}
+
+func (c *MMCredsCache) InvalidationSeq() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.invalidationSeq
+}
+
+func (c *MMCredsCache) IsInvalidatedSince(uid string, snapshotSeq uint64) bool {
+	if c == nil || uid == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.invalidatedAfterLocked(uid, snapshotSeq)
+}
+
+func (c *MMCredsCache) IsTokenInvalidatedSince(token string, snapshotSeq uint64) bool {
+	if c == nil || token == "" {
+		return false
+	}
+	digest := sha256.Sum256([]byte(token))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tokenInvalidatedAfterLocked(digest, snapshotSeq)
 }
 
 func (c *MMCredsCache) Get(uid string) (string, string, bool) {
@@ -188,16 +245,7 @@ func (c *MMCredsCache) LookupByToken(token string) (string, string, bool) {
 	return uid, e.userID, true
 }
 
-func (c *MMCredsCache) Set(uid, token, userID string) {
-	if c == nil || uid == "" {
-		return
-	}
-	var digest [sha256.Size]byte
-	if token != "" {
-		digest = sha256.Sum256([]byte(token))
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *MMCredsCache) setLocked(uid, token string, digest [sha256.Size]byte, userID string) {
 	if c.entries == nil {
 		c.entries = make(map[string]cachedMMCreds)
 	}
@@ -251,6 +299,170 @@ func (c *MMCredsCache) Set(uid, token, userID string) {
 	}
 }
 
+func (c *MMCredsCache) Set(uid, token, userID string) {
+	if c == nil || uid == "" {
+		return
+	}
+	var digest [sha256.Size]byte
+	if token != "" {
+		digest = sha256.Sum256([]byte(token))
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.setLocked(uid, token, digest, userID)
+}
+
+func (c *MMCredsCache) SetIfUnchanged(uid, token, userID string, snapshotSeq uint64) bool {
+	return c.SetIfUnchangedSince(uid, token, userID, snapshotSeq, snapshotSeq)
+}
+
+func (c *MMCredsCache) SetIfUnchangedSince(uid, token, userID string, uidSnapshotSeq, tokenSnapshotSeq uint64) bool {
+	if c == nil || uid == "" {
+		return true
+	}
+	var digest [sha256.Size]byte
+	if token != "" {
+		digest = sha256.Sum256([]byte(token))
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.invalidatedAfterLocked(uid, uidSnapshotSeq) {
+		return false
+	}
+	if token != "" && c.tokenInvalidatedAfterLocked(digest, tokenSnapshotSeq) {
+		return false
+	}
+	c.setLocked(uid, token, digest, userID)
+	return true
+}
+
+func (c *MMCredsCache) recordInvalidationLocked(uid string) {
+	c.invalidationSeq++
+	gen := c.invalidationSeq
+	if c.invalidatedAt == nil {
+		c.invalidatedAt = make(map[string]uint64)
+	}
+	c.invalidatedAt[uid] = gen
+	c.invalidationOrder = append(c.invalidationOrder, mmCredsOrderEntry{uid: uid, gen: gen})
+	for len(c.invalidatedAt) > mmCredsCacheMax && len(c.invalidationOrder) > 0 {
+		oldest := c.invalidationOrder[0]
+		c.invalidationOrder[0] = mmCredsOrderEntry{}
+		c.invalidationOrder = c.invalidationOrder[1:]
+		if cur, ok := c.invalidatedAt[oldest.uid]; !ok || cur != oldest.gen {
+			continue
+		}
+		delete(c.invalidatedAt, oldest.uid)
+		if oldest.gen > c.invalidationFloor {
+			c.invalidationFloor = oldest.gen
+		}
+	}
+	if len(c.invalidationOrder) > mmCredsCacheMax*2 {
+		compacted := make([]mmCredsOrderEntry, 0, len(c.invalidatedAt))
+		for _, item := range c.invalidationOrder {
+			if cur, ok := c.invalidatedAt[item.uid]; ok && cur == item.gen {
+				compacted = append(compacted, item)
+			}
+		}
+		c.invalidationOrder = compacted
+	}
+}
+
+func (c *MMCredsCache) recordTokenInvalidationLocked(digest [sha256.Size]byte) uint64 {
+	c.invalidationSeq++
+	gen := c.invalidationSeq
+	if c.tokenInvalidatedAt == nil {
+		c.tokenInvalidatedAt = make(map[[sha256.Size]byte]uint64)
+	}
+	c.tokenInvalidatedAt[digest] = gen
+	c.tokenInvalidationOrder = append(c.tokenInvalidationOrder, mmTokenInvalidationOrderEntry{tokenHash: digest, gen: gen})
+	for len(c.tokenInvalidatedAt) > mmCredsCacheMax && len(c.tokenInvalidationOrder) > 0 {
+		oldest := c.tokenInvalidationOrder[0]
+		c.tokenInvalidationOrder[0] = mmTokenInvalidationOrderEntry{}
+		c.tokenInvalidationOrder = c.tokenInvalidationOrder[1:]
+		if cur, ok := c.tokenInvalidatedAt[oldest.tokenHash]; !ok || cur != oldest.gen {
+			continue
+		}
+		delete(c.tokenInvalidatedAt, oldest.tokenHash)
+		if oldest.gen > c.tokenInvalidationFloor {
+			c.tokenInvalidationFloor = oldest.gen
+		}
+	}
+	if len(c.tokenInvalidationOrder) > mmCredsCacheMax*2 {
+		compacted := make([]mmTokenInvalidationOrderEntry, 0, len(c.tokenInvalidatedAt))
+		for _, item := range c.tokenInvalidationOrder {
+			if cur, ok := c.tokenInvalidatedAt[item.tokenHash]; ok && cur == item.gen {
+				compacted = append(compacted, item)
+			}
+		}
+		c.tokenInvalidationOrder = compacted
+	}
+	return gen
+}
+
+func (c *MMCredsCache) InvalidateToken(token string) {
+	if c == nil || token == "" {
+		return
+	}
+	digest := sha256.Sum256([]byte(token))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if uid, ok := c.byTokenHash[digest]; ok {
+		if e, exists := c.entries[uid]; exists && subtle.ConstantTimeCompare([]byte(e.token), []byte(token)) == 1 {
+			c.deleteLocked(uid)
+		} else {
+			delete(c.byTokenHash, digest)
+		}
+	}
+	c.recordTokenInvalidationLocked(digest)
+}
+
+func (c *MMCredsCache) EvictStaleToken(uid, token string, snapshotSeq uint64) (uint64, bool) {
+	if c == nil || uid == "" {
+		return snapshotSeq, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[uid]
+	if !ok || subtle.ConstantTimeCompare([]byte(e.token), []byte(token)) != 1 {
+		return snapshotSeq, false
+	}
+	tokenHash := e.tokenHash
+	hasToken := e.token != ""
+	alreadyRevoked := hasToken && c.tokenInvalidatedAfterLocked(tokenHash, snapshotSeq)
+	c.deleteLocked(uid)
+	if !hasToken {
+		return snapshotSeq, true
+	}
+	gen := c.recordTokenInvalidationLocked(tokenHash)
+	if alreadyRevoked {
+		return snapshotSeq, true
+	}
+	return gen, true
+}
+
+func (c *MMCredsCache) DeleteIfToken(uid, token string) bool {
+	if c == nil || uid == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[uid]
+	if !ok {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(e.token), []byte(token)) != 1 {
+		return false
+	}
+	tokenHash := e.tokenHash
+	hasToken := e.token != ""
+	c.deleteLocked(uid)
+	c.recordInvalidationLocked(uid)
+	if hasToken {
+		c.recordTokenInvalidationLocked(tokenHash)
+	}
+	return true
+}
+
 func (c *MMCredsCache) Invalidate(uid string) {
 	if c == nil || uid == "" {
 		return
@@ -258,6 +470,11 @@ func (c *MMCredsCache) Invalidate(uid string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.deleteLocked(uid)
+	c.recordInvalidationLocked(uid)
+}
+
+func (c *MMCredsCache) Delete(uid string) {
+	c.Invalidate(uid)
 }
 
 func IsAllowedMMRestRequest(method, rawURL string) bool {
@@ -282,6 +499,8 @@ func IsAllowedMMRestRequest(method, rawURL string) bool {
 }
 
 type MattermostSleepWakeStore interface {
+	RecordMattermostWebhook(context.Context, string, time.Time, [32]byte) (int64, error)
+	RecordMattermostWake(context.Context, string, time.Time) (int64, error)
 	FindWorkspaceChannelByMattermostID(ctx context.Context, mmChannelID string) (*platformstate.WorkspaceChannel, error)
 	FindUserByMattermostUserID(ctx context.Context, mmUserID string) (*platformstate.PlatformUserRecord, error)
 	GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error)
@@ -290,18 +509,19 @@ type MattermostSleepWakeStore interface {
 }
 
 type MattermostProxyDeps struct {
-	ActivityScope  func(context.Context, string, string, string) (map[string]any, error)
-	Store          MattermostProxyStore
-	SleepWakeStore MattermostSleepWakeStore
-	SleepWaker     sleepwake.Waker
-	VerifyToken    middleware.TokenVerifier
-	MMInternalURL  string
-	APIPublicURL   string
-	HTTPClient     *http.Client
-	CredsCache     *MMCredsCache
-	MintLimiter    *middleware.RateLimiter
-	Logger         *servicelogger.Logger
-	OnPostCreated  func(status int, body []byte)
+	WakeObservations *MattermostWakeObservations
+	ActivityScope    func(context.Context, string, string, string) (map[string]any, error)
+	Store            MattermostProxyStore
+	SleepWakeStore   MattermostSleepWakeStore
+	SleepWaker       sleepwake.Waker
+	VerifyToken      middleware.TokenVerifier
+	MMInternalURL    string
+	APIPublicURL     string
+	HTTPClient       *http.Client
+	CredsCache       *MMCredsCache
+	MintLimiter      *middleware.RateLimiter
+	Logger           *servicelogger.Logger
+	OnPostCreated    func(status int, body []byte)
 }
 
 func NewMattermostMintHandler(deps MattermostProxyDeps) http.Handler {
@@ -410,11 +630,15 @@ func extractMattermostTokenFromRequest(r *http.Request) string {
 	return ""
 }
 
-func extractMattermostWakeHints(body []byte) (channelID, mmUserID string) {
+func extractMattermostWakeHints(body []byte, path string) (channelID, mmUserID string, event *mattermostWakeWebhookPayload) {
 	if len(body) == 0 {
-		return "", ""
+		return "", "", nil
 	}
 	var payload struct {
+		ID        string `json:"id"`
+		PostID    string `json:"post_id"`
+		Created   int64  `json:"create_at"`
+		Edited    int64  `json:"edit_at"`
 		ChannelID string `json:"channel_id"`
 		UserID    string `json:"user_id"`
 		Update    *struct {
@@ -423,7 +647,7 @@ func extractMattermostWakeHints(body []byte) (channelID, mmUserID string) {
 		} `json:"update"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return "", ""
+		return "", "", nil
 	}
 	channelID = strings.TrimSpace(payload.ChannelID)
 	mmUserID = strings.TrimSpace(payload.UserID)
@@ -435,7 +659,21 @@ func extractMattermostWakeHints(body []byte) (channelID, mmUserID string) {
 			mmUserID = strings.TrimSpace(payload.Update.UserID)
 		}
 	}
-	return channelID, mmUserID
+	// Mattermost may deliver the webhook while this HTTP response is
+	// still buffered. Correlate both paths using the original event.
+	postID, kind, at := payload.ID, "posted", payload.Created
+	switch {
+	case path == "/api/v4/reactions":
+		postID, kind = payload.PostID, "reaction_added"
+	case mmPostPatchPathRe.MatchString(path):
+		kind, at = "post_edited", payload.Edited
+	case path != "/api/v4/posts":
+		return channelID, mmUserID, nil
+	}
+	if channelID != "" && postID != "" && at > 0 {
+		event = &mattermostWakeWebhookPayload{ChannelID: channelID, PostID: postID, Event: kind, OccurredAtMs: at}
+	}
+	return channelID, mmUserID, event
 }
 
 func resolveMattermostGatewayForWake(
@@ -443,47 +681,75 @@ func resolveMattermostGatewayForWake(
 	store MattermostSleepWakeStore,
 	credsCache *MMCredsCache,
 	channelID, mmUserID, mmToken string,
-) string {
+) (string, error) {
 	if store == nil {
-		return ""
+		return "", errors.New("Mattermost wake store unavailable")
 	}
+	// A lookup error is retryable. Only a completed lookup without a
+	// mapping permits falling back to the authenticated posting user.
 	if channelID != "" {
-		if ch, err := store.FindWorkspaceChannelByMattermostID(ctx, channelID); err == nil && ch != nil && ch.Scope.WorkspaceSlug != "" {
-			if ws, err := store.GetWorkspace(ctx, ch.Scope.WorkspaceSlug); err == nil && ws != nil && ws.OwnerUID != "" {
-				if owner, err := store.GetUser(ctx, ws.OwnerUID); err == nil && owner != nil && owner.Gateway != nil && owner.Gateway.GatewayID != "" {
-					return owner.Gateway.GatewayID
+		ch, err := store.FindWorkspaceChannelByMattermostID(ctx, channelID)
+		if err != nil {
+			return "", err
+		}
+		if ch != nil && ch.Scope.WorkspaceSlug != "" {
+			ws, err := store.GetWorkspace(ctx, ch.Scope.WorkspaceSlug)
+			if err != nil {
+				return "", err
+			}
+			if ws != nil && ws.OwnerUID != "" {
+				owner, err := store.GetUser(ctx, ws.OwnerUID)
+				if err != nil {
+					return "", err
+				}
+				if owner != nil && owner.Gateway != nil && owner.Gateway.GatewayID != "" {
+					return owner.Gateway.GatewayID, nil
 				}
 			}
 		}
 	}
 	if mmUserID != "" {
-		if user, err := store.FindUserByMattermostUserID(ctx, mmUserID); err == nil && user != nil && user.Gateway != nil && user.Gateway.GatewayID != "" {
-			return user.Gateway.GatewayID
+		user, err := store.FindUserByMattermostUserID(ctx, mmUserID)
+		if err != nil {
+			return "", err
+		}
+		if user != nil && user.Gateway != nil && user.Gateway.GatewayID != "" {
+			return user.Gateway.GatewayID, nil
 		}
 	}
 	if mmToken != "" && credsCache != nil {
 		if uid, _, ok := credsCache.LookupByToken(mmToken); ok && uid != "" {
-			if user, err := store.GetUser(ctx, uid); err == nil && user != nil && user.Gateway != nil && user.Gateway.GatewayID != "" {
-				return user.Gateway.GatewayID
+			user, err := store.GetUser(ctx, uid)
+			if err != nil {
+				return "", err
+			}
+			if user != nil && user.Gateway != nil {
+				return user.Gateway.GatewayID, nil
 			}
 		}
 	}
-	return ""
+	return "", nil
 }
 
+// The direct wake is an optimization. Apply the same cycle check as the
+// durable write so an old webhook or queued proxy hint cannot bypass it.
 func wakeGatewayIfSleeping(
 	ctx context.Context,
 	waker sleepwake.Waker,
 	getSleepState func(context.Context, string) (*platformstate.GatewaySleepState, error),
 	gatewayID, reason string,
+	occurredAtMs int64,
 	logger *servicelogger.Logger,
-) {
+) bool {
 	if waker == nil || gatewayID == "" || reason == "" {
-		return
+		return false
 	}
 	if getSleepState != nil {
 		state, err := getSleepState(ctx, gatewayID)
 		if err != nil {
+			if occurredAtMs > 0 {
+				return false
+			}
 			if logger != nil {
 				logger.Warn("[sleepwake] sleep state lookup failed; firing best-effort async wake", servicelogger.Fields{
 					"gatewayId": gatewayID,
@@ -491,11 +757,17 @@ func wakeGatewayIfSleeping(
 					"error":     err.Error(),
 				})
 			}
-		} else if state == nil || state.SleepState == platformstate.SleepStateAwake {
-			return
+		} else if state == nil || state.SleepState == platformstate.SleepStateAwake ||
+			(occurredAtMs > 0 && state.ReplayFromMs != nil && occurredAtMs < *state.ReplayFromMs) {
+			return false
 		}
 	}
-	waker.WakeAsync(gatewayID, reason)
+	if occurredAtMs > 0 {
+		waker.WakeAsyncForEvent(gatewayID, reason, occurredAtMs)
+	} else {
+		waker.WakeAsync(gatewayID, reason)
+	}
+	return true
 }
 
 func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
@@ -516,7 +788,11 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 	if sleepStore == nil && deps.Store != nil {
 		sleepStore, _ = deps.Store.(MattermostSleepWakeStore)
 	}
-	wakeSem := make(chan struct{}, 64)
+	// The signed webhook is independently retryable. Limit speculative proxy
+	// work, including time spent waiting for a connection to platform state.
+	wakeSlots := make(chan struct{}, 64)
+	wakeQueue := make(chan struct{}, 256)
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqPath := r.URL.Path
 		if strings.HasPrefix(reqPath, "/api/mm/") {
@@ -565,7 +841,7 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 		}
 		wantsPostObserver := deps.OnPostCreated != nil && r.Method == http.MethodPost && reqPath == "/api/v4/posts"
 		wakeReason := mattermostSpeculativeWakeReason(r.Method, reqPath)
-		wantsWake := deps.SleepWaker != nil && sleepStore != nil && wakeReason != ""
+		wantsWake := sleepStore != nil && wakeReason != ""
 		capture := wantsPostObserver || wantsWake
 		if capture {
 			upReq.Header.Del("Accept-Encoding")
@@ -581,6 +857,8 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 			return
 		}
 		defer upResp.Body.Close()
+		// Capture acceptance before streaming the response or waiting for a writer.
+		observedAt := time.Now()
 
 		for k, vals := range upResp.Header {
 			// The API owns CORS for proxied requests. Mattermost may also
@@ -623,30 +901,68 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 			deps.OnPostCreated(upResp.StatusCode, captured)
 		}
 		if wantsWake && upResp.StatusCode >= http.StatusOK && upResp.StatusCode < http.StatusMultipleChoices {
-			var bodyCopy []byte
-			if !overflow && len(captured) > 0 {
-				bodyCopy = append([]byte(nil), captured...)
+			if overflow {
+				captured = nil
 			}
+			channelID, mmUserID, event := extractMattermostWakeHints(captured, reqPath)
+			// Use the server timestamp for identity only. Even a value
+			// inside the HTTP round trip can be behind the replay boundary
+			// because the clocks differ. Receipt of headers bounds acceptance
+			// from above. An earlier durable webhook receipt always wins.
 			select {
-			case wakeSem <- struct{}{}:
-				go func() {
-					defer func() { <-wakeSem }()
-					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer cancel()
-					channelID, mmUserID := extractMattermostWakeHints(bodyCopy)
-					gwID := resolveMattermostGatewayForWake(ctx, sleepStore, deps.CredsCache, channelID, mmUserID, mmToken)
-					if gwID == "" {
-						return
-					}
-					wakeGatewayIfSleeping(ctx, deps.SleepWaker, sleepStore.GetGatewaySleepState, gwID, wakeReason, deps.Logger)
-				}()
+			case wakeQueue <- struct{}{}:
 			default:
 				if deps.Logger != nil {
-					deps.Logger.Warn("[mm-proxy] speculative wake concurrency limit reached", servicelogger.Fields{
-						"path": reqPath,
-					})
+					deps.Logger.Warn("[mm-proxy] speculative wake backlog full", servicelogger.Fields{"path": reqPath})
 				}
+				return
 			}
+			var finish finishWakeObservation
+			if event != nil && deps.WakeObservations != nil {
+				observedAt, finish = deps.WakeObservations.reserve(event.fingerprint(), observedAt, observedAt)
+			}
+			go func() {
+				defer func() { <-wakeQueue }()
+				wakeSlots <- struct{}{}
+				defer func() { <-wakeSlots }()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				gwID, lookupErr := resolveMattermostGatewayForWake(ctx, sleepStore, deps.CredsCache, channelID, mmUserID, mmToken)
+				if gwID == "" {
+					if finish != nil {
+						finish(time.Time{}, lookupErr != nil)
+					}
+					if lookupErr != nil && deps.Logger != nil {
+						deps.Logger.Warn("[mm-proxy] wake gateway lookup failed")
+					}
+					return
+				}
+				var occurredAtMs int64
+				var err error
+				if event != nil {
+					key := event.fingerprint()
+					observedAt = deps.WakeObservations.earliest(key, observedAt)
+					occurredAtMs, err = sleepStore.RecordMattermostWebhook(ctx, gwID, observedAt, key)
+					if finish != nil {
+						var saved time.Time
+						if err == nil || occurredAtMs > 0 {
+							saved = observedAt
+						}
+						finish(saved, err != nil)
+					}
+				} else {
+					occurredAtMs, err = sleepStore.RecordMattermostWake(ctx, gwID, observedAt)
+				}
+				if err != nil {
+					if deps.Logger != nil {
+						deps.Logger.Warn("[mm-proxy] wake persistence failed", servicelogger.Fields{"gatewayId": gwID, "error": err.Error()})
+					}
+					if occurredAtMs <= 0 {
+						return
+					}
+				}
+				wakeGatewayIfSleeping(ctx, deps.SleepWaker, sleepStore.GetGatewaySleepState, gwID, wakeReason, occurredAtMs, deps.Logger)
+			}()
 		}
 	})
 }

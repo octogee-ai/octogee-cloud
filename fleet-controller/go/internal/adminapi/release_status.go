@@ -279,7 +279,7 @@ func validReleaseOverrides(r *platformstate.GatewayRoot) bool {
 	}
 	for k, v := range r.BuilderAccess {
 		switch k {
-		case "controlUiEnabled":
+		case "controlUiEnabled", "allowPasswordlessSudo":
 			if _, ok := v.(bool); !ok {
 				return false
 			}

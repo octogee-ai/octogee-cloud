@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
@@ -342,14 +343,43 @@ func (h *HTTPRevocationChecker) Check(ctx context.Context, rawToken, subject str
 // GoogleIdentityToolkitRevocationChecker is an opt-in adapter for the Google
 // Identity Toolkit v1 accounts:lookup API.
 type GoogleIdentityToolkitRevocationChecker struct {
-	endpoint    string
-	client      *http.Client
-	tokenSource BearerTokenSource
+	projectID    string
+	quotaProject string
+	endpoint     string
+	client       *http.Client
+	tokenSource  BearerTokenSource
+}
+
+func googleIdentityToolkitProjectURL(projectID string) string {
+	return "https://identitytoolkit.googleapis.com/v1/projects/" + url.PathEscape(strings.TrimSpace(projectID)) + "/accounts:lookup"
+}
+
+func resolveGoogleIdentityProjectID(issuer string) string {
+	if strings.HasPrefix(issuer, googleSecureTokenIssuerPrefix) {
+		if projectID := strings.Trim(strings.TrimPrefix(issuer, googleSecureTokenIssuerPrefix), "/"); projectID != "" {
+			return projectID
+		}
+	}
+	for _, key := range []string{"USER_OIDC_PROJECT_ID", "FIREBASE_PROJECT_ID", "GOOGLE_CLOUD_PROJECT", "GCP_PROJECT_ID"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func NewGoogleIdentityToolkitRevocationChecker(endpoint string, client *http.Client, tokenSource BearerTokenSource) (*GoogleIdentityToolkitRevocationChecker, error) {
+	return NewGoogleIdentityToolkitRevocationCheckerWithProject("", endpoint, client, tokenSource)
+}
+
+func NewGoogleIdentityToolkitRevocationCheckerWithProject(projectID, endpoint string, client *http.Client, tokenSource BearerTokenSource) (*GoogleIdentityToolkitRevocationChecker, error) {
+	projectID = strings.TrimSpace(projectID)
 	if strings.TrimSpace(endpoint) == "" {
-		endpoint = defaultGoogleIdentityToolkitRevocationURL
+		if projectID != "" {
+			endpoint = googleIdentityToolkitProjectURL(projectID)
+		} else {
+			endpoint = defaultGoogleIdentityToolkitRevocationURL
+		}
 	}
 	validated, err := validateHTTPSURL(endpoint, "Google Identity Toolkit revocation URL")
 	if err != nil {
@@ -359,10 +389,18 @@ func NewGoogleIdentityToolkitRevocationChecker(endpoint string, client *http.Cli
 		client = defaultIdentityHTTPClient()
 	}
 	return &GoogleIdentityToolkitRevocationChecker{
+		projectID:   projectID,
 		endpoint:    validated,
 		client:      client,
 		tokenSource: tokenSource,
 	}, nil
+}
+
+func (g *GoogleIdentityToolkitRevocationChecker) SetQuotaProject(quotaProject string) {
+	if g == nil {
+		return
+	}
+	g.quotaProject = strings.TrimSpace(quotaProject)
 }
 
 func (g *GoogleIdentityToolkitRevocationChecker) Check(ctx context.Context, rawToken, subject string) (RevocationStatus, error) {
@@ -372,6 +410,9 @@ func (g *GoogleIdentityToolkitRevocationChecker) Check(ctx context.Context, rawT
 		return RevocationStatus{}, ErrIdentityService
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if g.quotaProject != "" {
+		req.Header.Set("X-Goog-User-Project", g.quotaProject)
+	}
 	if g.tokenSource != nil {
 		tok, tErr := g.tokenSource(ctx)
 		if tErr != nil {
@@ -473,27 +514,36 @@ func (g *gceMetadataTokenSource) Token(ctx context.Context) (string, error) {
 
 // UserVerifierOptions configures NewUserVerifier.
 type UserVerifierOptions struct {
-	Issuer            string
-	Audience          string
-	JWKSURI           string
+	Issuer   string
+	Audience string
+	JWKSURI  string
+	// ChatBaseURL is the chat host that vouches for a session or personal access
+	// token. It is consulted only when no OIDC issuer is configured.
 	ChatBaseURL       string
 	Store             *platformstate.Store
 	LookupUser        func(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
+	LookupChatUser    func(ctx context.Context, chatUserID string) (*platformstate.PlatformUserRecord, error)
 	HTTPClient        *http.Client
 	Clock             func() time.Time
 	RevocationChecker RevocationChecker
+	QuotaProject      string
+	quotaProjectSet   bool
+	OnAccountRevoked  func(ctx context.Context, uid string)
 }
 
 type userVerifier struct {
-	issuer, audience, jwks, mm string
-	db                         *platformstate.Store
-	lookupUser                 func(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
-	client                     *http.Client
-	now                        func() time.Time
-	mu                         sync.Mutex
-	keys                       []identityKey
-	fetched, expires           time.Time
-	revocationChecker          RevocationChecker
+	issuer, audience, jwks string
+	chat                   string
+	db                     *platformstate.Store
+	lookupUser             func(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
+	lookupChatUser         func(ctx context.Context, chatUserID string) (*platformstate.PlatformUserRecord, error)
+	client                 *http.Client
+	now                    func() time.Time
+	mu                     sync.Mutex
+	keys                   []identityKey
+	fetched, expires       time.Time
+	revocationChecker      RevocationChecker
+	onAccountRevoked       func(ctx context.Context, uid string)
 }
 
 func (v *userVerifier) clock() time.Time {
@@ -652,10 +702,16 @@ func (v *userVerifier) verifyOIDC(ctx context.Context, parts []string) (AuthUser
 			return AuthUser{}, rErr
 		}
 		if status.Disabled {
+			if v.onAccountRevoked != nil {
+				v.onAccountRevoked(ctx, c.Sub)
+			}
 			return AuthUser{}, errUserCredential
 		}
 		if status.ValidSince > 0 {
 			if (c.Iat > 0 && c.Iat < status.ValidSince) || (c.AuthTime != nil && *c.AuthTime < status.ValidSince) {
+				if v.onAccountRevoked != nil {
+					v.onAccountRevoked(ctx, c.Sub)
+				}
 				return AuthUser{}, errUserCredential
 			}
 		}
@@ -673,10 +729,13 @@ func (v *userVerifier) verify(ctx context.Context, token string) (AuthUser, erro
 	var user AuthUser
 	var record *platformstate.PlatformUserRecord
 	var err error
-	parts := strings.Split(token, ".")
-	if len(parts) == 3 && v.jwks != "" {
-		user, err = v.verifyOIDC(ctx, parts)
-		if err != nil {
+	switch {
+	case v.jwks != "":
+		parts := strings.Split(token, ".")
+		if len(parts) != 3 {
+			return AuthUser{}, errUserCredential
+		}
+		if user, err = v.verifyOIDC(ctx, parts); err != nil {
 			return AuthUser{}, err
 		}
 		switch {
@@ -687,35 +746,32 @@ func (v *userVerifier) verify(ctx context.Context, token string) (AuthUser, erro
 		default:
 			return AuthUser{}, ErrIdentityService
 		}
-	} else if v.mm != "" {
-		req, e := http.NewRequestWithContext(ctx, http.MethodGet, v.mm+"/api/v4/users/me", nil)
-		if e != nil {
-			return user, ErrIdentityService
+	case v.chat != "":
+		var chatUserID string
+		if chatUserID, err = v.chatAccount(ctx, token); err != nil {
+			return AuthUser{}, err
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		resp, e := v.client.Do(req)
-		if e != nil {
-			return user, ErrIdentityService
-		}
-		defer resp.Body.Close()
-		var me struct {
-			ID      string
-			Deleted int64 `json:"delete_at"`
-		}
-		if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&me) != nil || me.ID == "" || me.Deleted != 0 {
-			return user, errUserCredential
-		}
-		if v.db == nil {
+		switch {
+		case v.lookupChatUser != nil:
+			record, err = v.lookupChatUser(ctx, chatUserID)
+		case v.db != nil:
+			record, err = v.db.Users.FindByMattermostUserID(ctx, chatUserID)
+		default:
 			return AuthUser{}, ErrIdentityService
 		}
-		record, err = v.db.Users.FindByMattermostUserID(ctx, me.ID)
-	} else {
-		return user, errUserCredential
+	default:
+		return AuthUser{}, errUserCredential
 	}
 	if err != nil {
 		return AuthUser{}, ErrIdentityService
 	}
 	if record == nil || record.AccountLifecycle != nil && record.AccountLifecycle.Status != "" && record.AccountLifecycle.Status != "active" {
+		if record != nil {
+			user.UID = record.UID
+		}
+		if v.onAccountRevoked != nil && user.UID != "" {
+			v.onAccountRevoked(ctx, user.UID)
+		}
 		return AuthUser{}, errUserCredential
 	}
 	user.UID = record.UID
@@ -724,6 +780,44 @@ func (v *userVerifier) verify(ctx context.Context, token string) (AuthUser, erro
 	}
 	user.IsAdmin = record.Role != nil && *record.Role == "admin"
 	return user, nil
+}
+
+func (v *userVerifier) chatAccount(ctx context.Context, token string) (string, error) {
+	if strings.ContainsFunc(token, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return "", errUserCredential
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.chat+"/api/v4/users/me", nil)
+	if err != nil {
+		return "", ErrIdentityService
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	// Only the configured chat host may vouch for a session, whatever redirect
+	// policy the supplied client has.
+	client := *v.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", ErrIdentityService
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return "", errUserCredential
+	default:
+		return "", ErrIdentityService
+	}
+	var me struct {
+		ID      string
+		Deleted int64 `json:"delete_at"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&me) != nil {
+		return "", ErrIdentityService
+	}
+	if me.ID == "" || me.Deleted != 0 {
+		return "", errUserCredential
+	}
+	return me.ID, nil
 }
 
 func newUserVerifier(opts UserVerifierOptions) (*userVerifier, error) {
@@ -735,17 +829,20 @@ func newUserVerifier(opts UserVerifierOptions) (*userVerifier, error) {
 		issuer:            strings.TrimSpace(opts.Issuer),
 		audience:          strings.TrimSpace(opts.Audience),
 		jwks:              strings.TrimSpace(opts.JWKSURI),
-		mm:                strings.TrimRight(strings.TrimSpace(opts.ChatBaseURL), "/"),
 		db:                opts.Store,
 		lookupUser:        opts.LookupUser,
+		lookupChatUser:    opts.LookupChatUser,
 		client:            client,
 		now:               opts.Clock,
 		revocationChecker: opts.RevocationChecker,
+		onAccountRevoked:  opts.OnAccountRevoked,
 	}
 	if v.issuer != "" || v.audience != "" || v.jwks != "" {
 		if _, err := validateHTTPSURL(v.jwks, "USER_OIDC_JWKS_URI"); err != nil || v.issuer == "" || v.audience == "" {
 			return nil, errors.New("incomplete user OIDC configuration")
 		}
+	} else {
+		v.chat = strings.TrimRight(strings.TrimSpace(opts.ChatBaseURL), "/")
 	}
 	return v, nil
 }
@@ -759,8 +856,42 @@ func NewUserVerifier(opts UserVerifierOptions) (TokenVerifier, error) {
 	return v.verify, nil
 }
 
-func newUserVerifierFromEnv(db *platformstate.Store) (*userVerifier, error) {
-	client := defaultIdentityHTTPClient()
+// UserVerifierOption configures optional behavior on UserVerifierFromEnv.
+type UserVerifierOption func(*UserVerifierOptions)
+
+// WithOnAccountRevoked registers a callback invoked during in-process OIDC and
+// platform-store user verification when a presented token belongs to a disabled,
+// revoked, or inactive user account.
+func WithOnAccountRevoked(fn func(ctx context.Context, uid string)) UserVerifierOption {
+	return func(o *UserVerifierOptions) {
+		o.OnAccountRevoked = fn
+	}
+}
+
+// WithQuotaProject configures an explicit X-Goog-User-Project quota project header
+// for Google Identity Toolkit revocation lookups. When empty, the header is omitted
+// even if FIREBASE_QUOTA_PROJECT is set in the environment.
+func WithQuotaProject(project string) UserVerifierOption {
+	return func(o *UserVerifierOptions) {
+		o.QuotaProject = strings.TrimSpace(project)
+		o.quotaProjectSet = true
+	}
+}
+
+func newUserVerifierFromEnv(db *platformstate.Store, opts ...UserVerifierOption) (*userVerifier, error) {
+	verifierOpts := UserVerifierOptions{
+		Store:      db,
+		HTTPClient: defaultIdentityHTTPClient(),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&verifierOpts)
+		}
+	}
+	if verifierOpts.HTTPClient == nil {
+		verifierOpts.HTTPClient = defaultIdentityHTTPClient()
+	}
+	client := verifierOpts.HTTPClient
 	issuer := strings.TrimSpace(os.Getenv("USER_OIDC_ISSUER"))
 	var checker RevocationChecker
 	if strings.TrimSpace(os.Getenv("USER_OIDC_CHECK_REVOKED")) != "false" {
@@ -787,14 +918,23 @@ func newUserVerifierFromEnv(db *platformstate.Store) (*userVerifier, error) {
 			if strings.TrimSpace(os.Getenv("FIREBASE_AUTH_EMULATOR_HOST")) != "" && explicitURL == "" {
 				return nil, errors.New("FIREBASE_AUTH_EMULATOR_HOST is not supported for Google Identity Toolkit revocation checks (set USER_OIDC_CHECK_REVOKED=false or an explicit HTTPS USER_OIDC_REVOCATION_URL)")
 			}
+			projectID := resolveGoogleIdentityProjectID(issuer)
 			var tokenSrc BearerTokenSource
-			if explicitURL == "" || explicitURL == defaultGoogleIdentityToolkitRevocationURL {
+			if explicitURL == "" || explicitURL == defaultGoogleIdentityToolkitRevocationURL || (projectID != "" && explicitURL == googleIdentityToolkitProjectURL(projectID)) {
 				tokenSrc = (&gceMetadataTokenSource{client: client}).Token
 			}
-			rawChecker, err = NewGoogleIdentityToolkitRevocationChecker(explicitURL, client, tokenSrc)
-			if err != nil {
+			gitChecker, gitErr := NewGoogleIdentityToolkitRevocationCheckerWithProject(projectID, explicitURL, client, tokenSrc)
+			if gitErr != nil {
 				return nil, errors.New("invalid USER_OIDC_REVOCATION_URL")
 			}
+			quotaProject := strings.TrimSpace(verifierOpts.QuotaProject)
+			if !verifierOpts.quotaProjectSet && quotaProject == "" {
+				quotaProject = strings.TrimSpace(os.Getenv("FIREBASE_QUOTA_PROJECT"))
+			}
+			if quotaProject != "" {
+				gitChecker.SetQuotaProject(quotaProject)
+			}
+			rawChecker = gitChecker
 		default:
 			return nil, errors.New("unsupported USER_OIDC_REVOCATION_PROVIDER")
 		}
@@ -818,22 +958,19 @@ func newUserVerifierFromEnv(db *platformstate.Store) (*userVerifier, error) {
 		}
 	}
 
-	return newUserVerifier(UserVerifierOptions{
-		Issuer:            issuer,
-		Audience:          os.Getenv("USER_OIDC_AUDIENCE"),
-		JWKSURI:           os.Getenv("USER_OIDC_JWKS_URI"),
-		ChatBaseURL:       os.Getenv("MM_INTERNAL_URL"),
-		Store:             db,
-		HTTPClient:        client,
-		RevocationChecker: checker,
-	})
+	verifierOpts.Issuer = issuer
+	verifierOpts.Audience = os.Getenv("USER_OIDC_AUDIENCE")
+	verifierOpts.JWKSURI = os.Getenv("USER_OIDC_JWKS_URI")
+	verifierOpts.ChatBaseURL = os.Getenv("MM_INTERNAL_URL")
+	verifierOpts.RevocationChecker = checker
+	return newUserVerifier(verifierOpts)
 }
 
-func UserVerifierFromEnv(db *platformstate.Store) (TokenVerifier, error) {
+func UserVerifierFromEnv(db *platformstate.Store, opts ...UserVerifierOption) (TokenVerifier, error) {
 	if remote := DefaultTokenVerifierFromEnv(nil); remote != nil {
 		return remote, nil
 	}
-	v, err := newUserVerifierFromEnv(db)
+	v, err := newUserVerifierFromEnv(db, opts...)
 	if err != nil {
 		return nil, err
 	}
