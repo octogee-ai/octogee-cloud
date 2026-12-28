@@ -3,6 +3,7 @@ package main
 import (
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -56,6 +57,7 @@ func TestPlanBundle(t *testing.T) {
 			"/srv/octogee/volumes/secret-resolver/secret-resolver.mjs:/octogee/scripts/secret-resolver.mjs:ro",
 			"/srv/octogee/tokens/gateway-broker-sa-token:/var/run/secrets/octogee-gateway-broker:ro",
 			"/home/octo/Documents:/home/octo/Documents",
+			"/run/octogee/gateway-openclaw-vnc:/run/octogee-desktop-vnc:ro",
 		}
 		if !reflect.DeepEqual(*gw.Config.HostConfig.Binds, wantBinds) {
 			t.Fatalf("binds = %v, want %v", *gw.Config.HostConfig.Binds, wantBinds)
@@ -81,7 +83,7 @@ func TestPlanBundle(t *testing.T) {
 			t.Fatalf("unexpected edge: %+v", edge)
 		}
 		edgeBinds := strings.Join(*edge.Config.HostConfig.Binds, ",")
-		if !strings.Contains(edgeBinds, "/srv/octogee/tokens/desktop-control-edge:/var/run/secrets/octogee-desktop-control:ro") {
+		if !strings.Contains(edgeBinds, "/srv/octogee/edge-desktop-control:/var/run/secrets/octogee-desktop-control:ro") {
 			t.Fatalf("edge missing desktop control secret bind: %s", edgeBinds)
 		}
 	})
@@ -252,12 +254,18 @@ func TestPlanBundle(t *testing.T) {
 				t.Fatalf("%s GroupAdd = %v, want %v", svc.Name, svc.Config.HostConfig.GroupAdd, wantGroups[svc.Name])
 			}
 		}
-		if p.Services[0].Config.HostConfig.PidMode != "" || len(p.Services[0].Config.HostConfig.Mounts) != 1 {
-			t.Fatalf("unexpected gateway mounts/pidMode: %+v", p.Services[0].Config.HostConfig)
+		if p.Services[0].Config.HostConfig.PidMode != "" {
+			t.Fatalf("unexpected gateway pidMode: %+v", p.Services[0].Config.HostConfig)
+		}
+		mountsAuth := func(spec DockerContainerSpec) bool {
+			return slices.ContainsFunc(*spec.Config.HostConfig.Binds, func(bind string) bool { return strings.Contains(bind, ":"+GatewayHostDesktopAuthDir+":") })
+		}
+		if !mountsAuth(p.Services[0]) {
+			t.Fatalf("gateway has no desktop auth: %v", *p.Services[0].Config.HostConfig.Binds)
 		}
 		noAuth, err := PlanBundle(bundleFixture(), PlanContext{StateRoot: ctx.StateRoot, InstanceID: ctx.InstanceID, DesktopAuth: false})
-		if err != nil || len(noAuth.Services[0].Config.HostConfig.Mounts) != 0 {
-			t.Fatalf("expected no mounts when desktopAuth=false")
+		if err != nil || mountsAuth(noAuth.Services[0]) {
+			t.Fatalf("expected no desktop auth mount when desktopAuth=false")
 		}
 		if SpecVersion(noAuth.Services[0]) == SpecVersion(p.Services[0]) {
 			t.Fatal("spec should differ when desktopAuth changes")
