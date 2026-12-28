@@ -214,6 +214,7 @@ func TestSecretSetupFillsAnEnvironmentOnceAndThenLeavesItAlone(t *testing.T) {
 	secrets["gitea-token"] = map[string]string{"token": "gitea-value"}
 	before, versions := install.cluster.snapshot(), len(install.manager.secrets)
 	launch := install.run(t, "setup-secrets.sh", "--env=test", "--deployment-target=test-west", "--phase=launch", "--yes").Succeeded(t)
+	upgradesOnlyWithTargetValues(t, bootstrap.Stdout+launch.Stdout, "test-west", target(t, "test-west").context(), 1)
 	if !strings.Contains(launch.Stdout, "All launch secrets materialized") {
 		t.Errorf("no launch summary:\n%s", launch.Stdout)
 	}

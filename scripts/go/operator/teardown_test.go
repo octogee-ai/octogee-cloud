@@ -370,6 +370,7 @@ func TestFullTeardownResetsEverythingInOrder(t *testing.T) {
 		}
 		next += at
 	}
+	upgradesOnlyWithTargetValues(t, result.Stdout, "test-central", l.target.context(), 2)
 }
 
 func TestOrdinaryTeardownKeepsData(t *testing.T) {

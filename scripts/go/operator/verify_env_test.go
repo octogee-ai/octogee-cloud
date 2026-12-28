@@ -85,7 +85,7 @@ func newEnvironment(t *testing.T, id string) *environment {
 	e := &environment{id: id, target: target(t, id), objects: map[string]object{}, unreadable: map[string]bool{}, instance: newSQLInstance(t, id), head: "abcdef1234567890", floor: "2", services: 12, issues: http.StatusOK,
 		account: object{"id": "u1", "username": "root", "roles": "system_user system_admin"},
 		token:   object{"id": "t1", "user_id": "u1", "description": "octogee platform admin PAT", "is_active": true},
-		broker:  map[string]string{"octogee-gateway-builder-a": "ok"}}
+		broker:  map[string]string{"octogee-gateway-shared-2": "ok"}}
 	set(e.instance.settings, e.target.CloudSQL.PointInTimeRecoveryEnabled, "settings", "backupConfiguration", "pointInTimeRecoveryEnabled")
 	add := func(kind string, o object) { e.objects[kind+"/"+o["metadata"].(object)["name"].(string)] = o }
 
@@ -487,8 +487,11 @@ func TestVerifyEnvironmentReportsEveryFault(t *testing.T) {
 		"git down": {"stopped", func(t *testing.T, e *environment) {
 			set(e.objects["deployment/octogee-gitea"], 0, "status", "readyReplicas")
 		}, "Gitea not ready"},
-		"git broker broken":    {"broken", func(t *testing.T, e *environment) { e.broker["octogee-gateway-builder-a"] = "HTTP 403" }, "Gitea admin broker contract failed"},
-		"no tenant anywhere":   {"unreadable", func(t *testing.T, e *environment) { clear(e.broker) }, "Gitea admin broker contract failed"},
+		"git broker broken": {"broken", func(t *testing.T, e *environment) { e.broker["octogee-gateway-shared-2"] = "HTTP 403" }, "Gitea admin broker contract failed"},
+		"no tenant anywhere": {"unreadable", func(t *testing.T, e *environment) {
+			e.broker = map[string]string{"octogee-gateway-shared-10": "ok"}
+			set(e.objects["deployment/octogee-gateway-shared-10"], 0, "status", "readyReplicas")
+		}, "Gitea admin broker contract failed"},
 		"token without issues": {"broken", func(t *testing.T, e *environment) { e.issues = http.StatusForbidden }, "Gitea token consumer validation failed"},
 		"second consumer broken": {"replaced", func(t *testing.T, e *environment) {
 			set(e.objects["pod/glm-controller-2"], []any{}, "status", "conditions")
@@ -556,6 +559,15 @@ func TestVerifyEnvironmentReportsEveryFault(t *testing.T) {
 		"floor unknown":          {"suspicious", func(t *testing.T, e *environment) { e.floor = "" }, "SHARED_POOL_MIN_REPLICAS is not set"},
 		"functions not deployed": {"suspicious", func(t *testing.T, e *environment) { e.services = 3 }, "Only 3 Cloud Run services found"},
 	}, "Warnings (", "do not promote blindly", true)
+}
+
+func TestVerifyEnvironmentPrintsRepairsForItsTarget(t *testing.T) {
+	t.Parallel()
+	e := newEnvironment(t, "test-west")
+	set(e.objects["deployment/cloud-sql-proxy"], 0, "status", "readyReplicas")
+	e.secrets[e.target.CloudSQL.MattermostPasswordSecret] = "new"
+	result := e.verify(t, "--fix").Refused(t, "./scripts/setup-mattermost.sh --env=test --deployment-target=test-west")
+	upgradesOnlyWithTargetValues(t, result.Stdout, "test-west", e.target.context(), 1)
 }
 
 func TestVerifyEnvironmentAcceptsAHealthyOne(t *testing.T) {
