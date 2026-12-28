@@ -14,8 +14,6 @@
     "tests/specs/agent-conversation-wire.spec.ts -> shared",
     "tests/specs/byot-sync-apply.spec.ts -> core",
     "tests/specs/dependency-update-coverage.spec.ts -> scripts",
-    "tests/specs/gateway-class-policy.spec.ts -> core",
-    "tests/specs/gateway-class-policy.spec.ts -> shared",
     "tests/specs/helm-octogee-gateway-sizing.spec.ts -> shared",
     "tests/specs/openclaw-user-template.spec.ts -> core",
     "tests/specs/openclaw-wire-core.spec.ts -> shared",

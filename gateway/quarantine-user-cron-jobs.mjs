@@ -21,6 +21,7 @@ const SAFE_MODELS = new Set([
 ]);
 const SAFE_SCHEDULED_TOOLS = new Set([
   ...OCTOGEE_WORKFLOW_TOOLS,
+  "decision_evaluate",
   "ls",
   "read",
   "write",
@@ -33,6 +34,8 @@ const SAFE_SCHEDULED_TOOLS = new Set([
   "x_search",
   "memory_search",
   "memory_get",
+  "personal_instructions",
+  "presence",
   "sessions_list",
   "sessions_history",
   "sessions_send",
@@ -42,6 +45,7 @@ const SAFE_SCHEDULED_TOOLS = new Set([
   "suggest_task",
   "dismiss_task",
   "screen",
+  "theme",
   "dashboard",
   "portal",
   "github_identity_status",
@@ -51,6 +55,8 @@ const SAFE_SCHEDULED_TOOLS = new Set([
   "update_goal",
   "progress_card",
   "ask_user",
+  "skills_search",
+  "skills_read",
   "view_image",
   "image_generate",
   "music_generate",

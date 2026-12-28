@@ -83,9 +83,9 @@ pnpm --filter ./gateway/extensions/platform/octogee-chat-tools test
 node gateway/verify-all-plugin-contracts.mjs 2>/dev/null || pnpm --filter @octogee/scripts test -- openclaw-plugin-types
 ```
 
-The specs for `entrypoint.sh`, `apply-gateway-class-policy.mjs` (including the
-26-tool shared-gateway deny policy and `commands.restart: false`), and the other
-scripts here are in [`scripts/__tests__/`](../scripts/__tests__/). The image build runs
+The Go tests in [`scripts/go/gateway`](../scripts/go/gateway/) run
+`apply-gateway-class-policy.mjs` and `quarantine-user-cron-jobs.mjs` in a
+temporary home (`cd scripts/go && go test ./gateway`). The image build runs
 `verify-extension-bundles.mjs` and `verify-config-templates.mjs` against what
 it built.
 
