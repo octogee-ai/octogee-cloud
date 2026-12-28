@@ -432,8 +432,12 @@ func TestServerAllowsLocalOriginsOnlyWhenTurnedOnAndExact(t *testing.T) {
 		req.Header.Set("Access-Control-Request-Method", "GET")
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
-		if got := rec.Header().Get("Access-Control-Allow-Origin") == tc.origin; got != tc.allowed {
-			t.Errorf("setting %q, origin %s: allowed %t", tc.setting, tc.origin, got)
+		want := ""
+		if tc.allowed {
+			want = tc.origin
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != want {
+			t.Errorf("setting %q, origin %s: allows %q", tc.setting, tc.origin, got)
 		}
 	}
 }

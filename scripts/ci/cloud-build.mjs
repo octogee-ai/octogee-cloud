@@ -273,8 +273,11 @@ export async function imagePaths(image) {
     const exported = tool("docker", ["export", container], ["ignore", "pipe", "inherit"]);
     const tar = tool("tar", ["-t"], ["pipe", "pipe", "inherit"]);
     exported.stdout.pipe(tar.stdin);
+    tar.stdin.on("error", () => {}).on("close", () => exported.stdout.resume());
     const listing = collect(tar.stdout);
-    await Promise.all([exited(exported, `docker export ${image}`), exited(tar, `listing ${image}`)]);
+    const ends = await Promise.allSettled([exited(exported, `docker export ${image}`), exited(tar, `listing ${image}`)]);
+    const failed = ends.find(end => end.status === "rejected");
+    if (failed) throw failed.reason;
     const paths = listing().split("\n").filter(Boolean);
     if (!paths.length) throw new Error(`${image} lists no files`);
     return paths;
