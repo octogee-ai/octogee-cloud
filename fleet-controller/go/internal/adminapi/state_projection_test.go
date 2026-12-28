@@ -78,7 +78,8 @@ INSERT INTO $schema.channel_identities(channel_provider,channel_installation,ext
 	}
 	exec(`UPDATE $schema.workspaces SET owner_active=false WHERE slug='acme';DELETE FROM $schema.workspace_members WHERE workspace_slug='other';UPDATE $schema.users SET provisioning_started_at=2000 WHERE uid='u1';`)
 	var owner, removed, updated bool
-	for until := time.Now().Add(6 * time.Second); time.Now().Before(until); time.Sleep(25 * time.Millisecond) {
+	// Other tests share this server, and the feed waits for their open transactions.
+	for until := time.Now().Add(time.Minute); time.Now().Before(until); time.Sleep(25 * time.Millisecond) {
 		page = read(*page.NextCursor)
 		for _, item := range page.Items {
 			m, _ := item.Value.(map[string]any)
