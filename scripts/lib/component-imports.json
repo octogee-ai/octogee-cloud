@@ -7,7 +7,6 @@
   "exceptions": [
     "desktop/acceptance/openclaw-browser.mts -> shared",
     "gateway/apply-gateway-class-policy.mjs -> shared",
-    "tests/specs/helm-octogee-gateway-sizing.spec.ts -> shared",
     "tests/specs/openclaw-user-template.spec.ts -> core",
     "tests/specs/openclaw-workshop-native.spec.ts -> core",
     "tests/specs/stamp-claude-first-run.spec.ts -> gateway",

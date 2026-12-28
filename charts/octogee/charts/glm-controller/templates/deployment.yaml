@@ -44,7 +44,7 @@ metadata:
   labels:
     app: glm-controller
 spec:
-  replicas: {{ .Values.replicaCount | default 2 }}
+  replicas: {{ include "glm-controller.replicas" . }}
   strategy:
     type: RollingUpdate
     rollingUpdate:
