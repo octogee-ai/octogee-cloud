@@ -399,8 +399,10 @@ the database without a final snapshot, along with its automated backups, its
 subnet group and security group, then the cluster with its VPC and NAT
 gateway, the launch template, both buckets with everything in them, the blob
 store user and its keys, and the state directory. The data goes with them. It
-skips what is already gone, and it stops at the first deletion AWS refuses,
-keeping the state directory; fix the cause and run it again.
+stops at the first deletion AWS refuses or lookup that fails. The state
+directory goes last, after `down` has looked up every resource again and found
+none. A stopped `down` lists what is left and keeps the state directory. Fix
+the cause and run it again; it skips what is already gone.
 
 If the account exists only for the platform, closing the account removes
 everything at once.

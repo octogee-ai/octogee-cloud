@@ -30,27 +30,33 @@ type installation struct {
 	tools         tools
 }
 
-func newInstallation(t *testing.T, script, context string, env map[string]string, account string, usedBy map[string][]string) *installation {
+func newInstallation(t *testing.T, script, context string, env map[string]string, account, disk, handle string, usedBy map[string][]string) *installation {
 	root := t.TempDir()
 	state := filepath.Join(root, account)
 	i := &installation{script: script, state: state, env: env, cluster: newCluster(filepath.Join(state, "kubeconfig"), context), provider: &provider{held: map[string]string{}, usedBy: usedBy}}
+	i.claim = func() {
+		i.held[disk] = ""
+		i.volumes[handle] = func() { delete(i.held, disk) }
+	}
 	i.env["OPENROUTER_API_KEY"] = modelKey
 	i.env["OCTOGEE_"+strings.ToUpper(script)+"_STATE"] = root
 	i.tools = tools{"kubectl": i.kubectl(t), "helm": i.helm(t), "sleep": func(call) reply { return reply{} }, "docker": func(call) reply { return scripttest.Out(index) }}
 	return i
 }
 
-func newEKS(t *testing.T) *installation {
-	i := newInstallation(t, "eks", "eks_"+awsRegion+"_octogee", map[string]string{"AWS_REGION": awsRegion}, awsAccount+"-"+awsRegion, map[string][]string{
+func newEKS(t *testing.T) (*installation, *amazon) {
+	i := newInstallation(t, "eks", "eks_"+awsRegion+"_octogee", map[string]string{"AWS_REGION": awsRegion}, awsAccount+"-"+awsRegion, "volume/vol-1", "vol-1", map[string][]string{
+		"volume":          {"cluster"},
 		"db-subnet-group": {"db-instance"}, "security-group": {"db-instance"}, "cluster": {"db-instance", "db-subnet-group", "security-group"},
 		"launch-template": {"nodegroup"}, "user": {"access-key", "user-policy"}})
 	account := &amazon{provider: i.provider, cluster: i.cluster, quota: "32.0"}
 	i.tools["aws"], i.tools["eksctl"] = account.aws(t), account.eksctl(t)
-	return i
+	return i, account
 }
 
 func newGKE(t *testing.T) (*installation, *google) {
-	i := newInstallation(t, "gke", "gke_"+gcpProject+"_us-central1-a_octogee", map[string]string{"GCP_PROJECT": gcpProject}, gcpProject, map[string][]string{
+	i := newInstallation(t, "gke", "gke_"+gcpProject+"_us-central1-a_octogee", map[string]string{"GCP_PROJECT": gcpProject}, gcpProject, "compute disks/disk-1", "projects/"+gcpProject+"/zones/us-central1-a/disks/disk-1", map[string][]string{
+		"compute disks":    {"container clusters"},
 		"compute networks": {"container clusters", "sql instances", "compute networks peerings", "compute addresses", "compute routers"}, "iam service-accounts": {"storage hmac"}})
 	account := &google{provider: i.provider, cluster: i.cluster}
 	i.tools["gcloud"], i.tools["gke-gcloud-auth-plugin"] = account.gcloud(t), func(call) reply { return reply{} }
@@ -68,7 +74,7 @@ func (i *installation) run(t *testing.T, command string) scripttest.Result {
 
 func onBoth(t *testing.T, test func(*testing.T, *installation)) {
 	t.Parallel()
-	t.Run("eks", func(t *testing.T) { t.Parallel(); test(t, newEKS(t)) })
+	t.Run("eks", func(t *testing.T) { t.Parallel(); i, _ := newEKS(t); test(t, i) })
 	t.Run("gke", func(t *testing.T) { t.Parallel(); i, _ := newGKE(t); test(t, i) })
 }
 
@@ -220,42 +226,87 @@ func TestInstallationStopsBeforeItCreatesAnything(t *testing.T) {
 }
 
 // The local state holds the only copy of the database password.
-func TestRemovalKeepsTheLocalStateUntilEverythingIsGone(t *testing.T) {
-	for name, tc := range map[string]struct{ eks, gke, reason string }{
-		"database lookup fails": {"rds describe-db-instances", "sql instances describe", "request timed out"},
-		"cluster lookup fails":  {"eks describe-cluster", "container clusters describe", "request timed out"},
-		"account lookup fails":  {"iam get-user", "iam service-accounts describe", "request timed out"},
-		"bucket lookup fails":   {"s3api head-bucket", "storage buckets describe", "request timed out"},
-		"every lookup fails":    {"describe", "describe", "credentials have expired"},
-		"deletion refused":      {"rds delete-db-instance", "sql instances delete", "deletion refused"},
+func TestStoppedRemovalSaysWhatIsLeftAndCanContinue(t *testing.T) {
+	for name, tc := range map[string]struct{ eks, gke, reason, left string }{
+		"database lookup fails":  {"rds describe-db-instances", "sql instances list", "request timed out", "database: could not be checked"},
+		"cluster lookup fails":   {"eks list-clusters", "container clusters list", "request timed out", "cluster: could not be checked"},
+		"bucket lookup fails":    {"s3api list-buckets", "storage buckets list", "request timed out", "assets-bucket: could not be checked"},
+		"every lookup fails":     {"--region", "--project", "credentials have expired", "database: could not be checked"},
+		"database not deleted":   {"rds delete-db-instance", "sql instances delete", "deletion refused", "database: octogee"},
+		"cluster not deleted":    {"delete cluster", "container clusters delete", "deletion refused", "cluster: octogee"},
+		"disk not deleted":       {"ec2 delete-volume", "compute disks delete", "deletion refused", "disk-1"},
+		"last step not finished": {"iam delete-user --", "compute networks delete", "deletion refused", ": octogee"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			onBoth(t, func(t *testing.T, i *installation) {
 				i.run(t, "up").Succeeded(t)
-				i.fail, i.reason = tc.gke, tc.reason
+				left := tc.left
+				i.stuck, i.fail, i.reason = true, tc.gke, tc.reason
 				if i.script == "eks" {
-					i.fail = tc.eks
+					i.fail, left = tc.eks, strings.Replace(left, "disk-1", "vol-1: vol-1", 1)
 				}
-				i.run(t, "down").Refused(t, tc.reason)
-				if len(i.held) == 0 {
-					t.Error("nothing is left to delete")
-				}
-				if password, err := os.ReadFile(filepath.Join(i.state, "secrets", "postgres-password")); err != nil || len(password) == 0 {
-					t.Errorf("lost the database password: %v", err)
-				}
-				i.fail = ""
-				i.run(t, "down").Succeeded(t)
-				if len(i.held) != 0 {
-					t.Errorf("left %v", i.held)
-				}
+				i.run(t, "down").Refused(t, tc.reason, left, "run down again: that is safe")
+				finishes(t, i)
 			})
 		})
 	}
 }
 
+func finishes(t *testing.T, i *installation) {
+	t.Helper()
+	if len(i.held) == 0 {
+		t.Error("nothing is left to delete")
+	}
+	if password, err := os.ReadFile(filepath.Join(i.state, "secrets", "postgres-password")); err != nil || len(password) == 0 {
+		t.Errorf("lost the database password: %v", err)
+	}
+	i.fail, i.idle = "", ""
+	i.run(t, "down").Succeeded(t)
+	if _, err := os.Stat(i.state); len(i.held) != 0 || !os.IsNotExist(err) {
+		t.Errorf("left %v and the state (%v)", i.held, err)
+	}
+}
+
+func TestRemovalIsConfirmedBeforeTheLocalStateGoes(t *testing.T) {
+	onBoth(t, func(t *testing.T, i *installation) {
+		i.run(t, "up").Succeeded(t)
+		i.idle = "db-instance"
+		if i.script == "gke" {
+			i.idle = "storage buckets"
+		}
+		i.run(t, "down").Refused(t, "Left:", ": ", "run down again: that is safe")
+		finishes(t, i)
+	})
+}
+
+func TestRemovalContinuesAfterAPartOfTheCluster(t *testing.T) {
+	t.Parallel()
+	t.Run("eks network stays", func(t *testing.T) {
+		t.Parallel()
+		i, account := newEKS(t)
+		i.run(t, "up").Succeeded(t)
+		account.stackStuck = true
+		result := i.run(t, "down").Refused(t, "the VPC has dependencies", "cluster-network: eksctl-octogee-cluster")
+		if strings.Contains(result.Stderr, "  cluster: ") {
+			t.Error("lists the cluster that is gone")
+		}
+		account.stackStuck = false
+		finishes(t, i)
+	})
+	t.Run("gke zone does not answer", func(t *testing.T) {
+		t.Parallel()
+		i, account := newGKE(t)
+		i.run(t, "up").Succeeded(t)
+		account.silent = true
+		i.run(t, "down").Refused(t, "did not respond", "cluster: could not be checked")
+		account.silent = false
+		finishes(t, i)
+	})
+}
+
 func TestEKSNodesSandboxGateways(t *testing.T) {
 	t.Parallel()
-	i := newEKS(t)
+	i, _ := newEKS(t)
 	i.run(t, "up").Succeeded(t)
 	var config struct {
 		Addons            []struct{ Name, ConfigurationValues string }
@@ -333,7 +384,7 @@ func TestEKSNodesSandboxGateways(t *testing.T) {
 
 func TestEKSDataIsPrivate(t *testing.T) {
 	t.Parallel()
-	i := newEKS(t)
+	i, _ := newEKS(t)
 	i.run(t, "up").Succeeded(t)
 	database := call{Args: strings.Fields(i.held["db-instance/octogee"])}
 	if !database.Has("--no-publicly-accessible", "--storage-encrypted", "--backup-retention-period 7", "--vpc-security-group-ids sg-database", "--engine postgres --engine-version 16") {
@@ -402,7 +453,7 @@ func TestEKSNodeGroupsOnAnExistingCluster(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			i := newEKS(t)
+			i, _ := newEKS(t)
 			i.run(t, "up").Succeeded(t)
 			if tier := i.value("glm-controller", "gatewayValues", "classDefaults", "shared"); tier != "m" {
 				t.Errorf("shared gateways start at tier %v", tier)
@@ -432,7 +483,7 @@ func TestEKSStopsWithoutASandboxBeforeItCreatesTheDatabase(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			i := newEKS(t)
+			i, _ := newEKS(t)
 			i.kernel = tc.kernel
 			i.run(t, "up").Refused(t, tc.reason)
 			if databases := i.names("db-instance"); len(databases) != 0 {

@@ -1,9 +1,11 @@
 package installer
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -17,6 +19,7 @@ type provider struct {
 	usedBy map[string][]string
 	fail   string // calls containing this fail
 	reason string
+	idle   string // deletions containing this report success and do nothing
 }
 
 func (p *provider) names(kind string) []string {
@@ -39,6 +42,9 @@ func (p *provider) create(kind, name, value string) reply {
 }
 
 func (p *provider) remove(kind, name string) reply {
+	if p.idle == kind {
+		return reply{}
+	}
 	for _, user := range p.usedBy[kind] {
 		if names := p.names(user); len(names) != 0 {
 			return scripttest.Fail(fmt.Sprintf("%s %s is in use by %s %v", kind, name, user, names))
@@ -48,6 +54,20 @@ func (p *provider) remove(kind, name string) reply {
 		return scripttest.Fail(kind + " " + name + " does not exist")
 	}
 	delete(p.held, kind+"/"+name)
+	return reply{}
+}
+
+var wanted = regexp.MustCompile(`(?:=='|^name=|^email=|,Values=)([^']+)`)
+
+// find answers a list that is filtered by name.
+func (p *provider) find(kind, filter string) reply {
+	name := wanted.FindStringSubmatch(filter)[1]
+	if kind == "storage buckets" {
+		name = "gs://" + name
+	}
+	if _, exists := p.held[kind+"/"+name]; exists {
+		return scripttest.Out(name + "\n")
+	}
 	return reply{}
 }
 
@@ -61,7 +81,8 @@ const (
 type amazon struct {
 	*provider
 	*cluster
-	quota string
+	quota      string
+	stackStuck bool
 }
 
 var awsKinds = map[string]struct{ flag, missing string }{
@@ -75,7 +96,12 @@ var awsKinds = map[string]struct{ flag, missing string }{
 	"user-policy":     {"--policy-name", "NoSuchEntity"},
 	"access-key":      {"--access-key-id", "NoSuchEntity"},
 	"security-group":  {"--group-id", "InvalidGroup.NotFound"},
+	"volume":          {"--volume-id", "InvalidVolume.NotFound"},
 }
+
+var awsLists = map[string]string{"describe-db-instances": "db-instance", "describe-db-subnet-groups": "db-subnet-group", "list-clusters": "cluster",
+	"describe-stacks": "stack", "describe-launch-templates": "launch-template", "list-buckets": "bucket", "list-users": "user",
+	"list-user-policies": "user-policy", "describe-volumes": "volume"}
 
 func (a *amazon) aws(t testing.TB) func(call) reply {
 	return func(c call) reply {
@@ -88,6 +114,9 @@ func (a *amazon) aws(t testing.TB) func(call) reply {
 			return scripttest.Fail(a.reason)
 		}
 		query := c.Flag("--query")
+		if kind := awsLists[operation]; kind != "" && !strings.Contains(query, "[0]") && wanted.MatchString(cmp.Or(c.Flag("--filters"), query)) {
+			return a.find(kind, cmp.Or(c.Flag("--filters"), query))
+		}
 		switch operation {
 		case "get-caller-identity":
 			return scripttest.Out(awsAccount + "\n")
@@ -204,7 +233,15 @@ func (a *amazon) eksctl(t testing.TB) func(call) reply {
 			for _, group := range a.names("nodegroup") {
 				delete(a.held, "nodegroup/"+group)
 			}
-			return a.remove("cluster", c.Flag("--name"))
+			if _, exists := a.held["cluster/"+c.Flag("--name")]; exists {
+				if removed := a.remove("cluster", c.Flag("--name")); removed.Exit != 0 {
+					return removed
+				}
+			}
+			if a.stackStuck {
+				return scripttest.Fail("the VPC has dependencies and cannot be deleted")
+			}
+			return a.remove("stack", "eksctl-"+c.Flag("--name")+"-cluster")
 		}
 		if c.Has("scale nodegroup") {
 			instance, _, _ := strings.Cut(a.held["nodegroup/"+c.Flag("--name")], " ")
@@ -223,6 +260,7 @@ func (a *amazon) eksctl(t testing.TB) func(call) reply {
 			if created := a.create("cluster", config.Metadata.Name, ""); created.Exit != 0 {
 				return created
 			}
+			a.held["stack/eksctl-"+config.Metadata.Name+"-cluster"] = ""
 		}
 		for _, group := range config.ManagedNodeGroups {
 			if _, exists := a.held["nodegroup/"+group.Name]; !exists {
@@ -241,6 +279,7 @@ type google struct {
 	unready     int    // grants refused because the new account is not visible yet
 	connection  string // why the service networking connection cannot be deleted
 	dnsDisabled bool
+	silent      bool // lists come back empty with a warning
 }
 
 func (g *google) gcloud(t testing.TB) func(call) reply {
@@ -253,6 +292,12 @@ func (g *google) gcloud(t testing.TB) func(call) reply {
 		}
 		words := c.Operands("--project", "--zone", "--region", "--network", "--subnetwork", "--router", "--cluster", "--machine-type", "--num-nodes",
 			"--min-nodes", "--max-nodes", "--workload-pool", "--release-channel", "--sandbox", "--image-type")
+		if filter := c.Flag("--filter"); filter != "" {
+			if g.silent {
+				return reply{Stderr: "WARNING: The following zones did not respond: us-central1-a. List results may be incomplete.\n"}
+			}
+			return g.find(strings.Join(words[:len(words)-1], " "), filter)
+		}
 		at := slices.IndexFunc(words, func(word string) bool {
 			return slices.Contains([]string{"describe", "create", "delete", "update", "list", "connect", "enable", "get-credentials", "set-password", "add-iam-policy-binding", "rm"}, word)
 		})

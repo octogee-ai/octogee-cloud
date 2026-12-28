@@ -334,14 +334,17 @@ return to succeed, then retire the isolated gateway with
 scripts/ops/gke-install.sh down
 ```
 
-This deletes the namespace, the cluster, the database, both buckets, the blob
-store service account and its keys, the network and its NAT, and the state
-directory. The data goes with them. Cloud SQL can keep the network's service
-networking connection in use long after the database is deleted. When Service
-Networking reports that, `down` removes the network's own side of the peering
-and goes on to delete the address range, the router and the network; any other
-error stops it at once with the gcloud error. A stopped `down` keeps the state
-directory; run it again, and it skips what is already gone.
+This deletes the namespace, the cluster, the disks of its volumes, the
+database, both buckets, the blob store service account and its keys, the
+network and its NAT, and the state directory. The data goes with them. Cloud
+SQL can keep the network's service networking connection in use long after the
+database is deleted. When Service Networking reports that, `down` removes the
+network's own side of the peering and goes on to delete the address range, the
+router and the network; any other error stops it at once with the gcloud error.
+The state directory goes last, after `down` has looked up every resource again
+and found none. A stopped `down` lists what is left and keeps the state
+directory. Run it again; it skips what is already gone.
+
 If the project exists only for the
 platform, deleting the project removes everything at once:
 

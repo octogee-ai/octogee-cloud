@@ -4,8 +4,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-# shellcheck source=scripts/lib/cloud-lookup.sh
-source "$ROOT/scripts/lib/cloud-lookup.sh"
+# shellcheck source=scripts/lib/removal.sh
+source "$ROOT/scripts/lib/removal.sh"
 NAME="octogee"
 NAMESPACE="octogee"
 SHA=""
@@ -763,51 +763,76 @@ wait_for_released_volumes() {
     [[ -n "$(kc get pv -o name)" ]] || return 0
     sleep 10
   done
-  echo "eks-install: some persistent volumes were not released; check EC2 for leftover EBS volumes" >&2
+  echo "eks-install: some persistent volumes were not released; their EBS volumes are deleted after the cluster" >&2
+}
+
+find_resource() {
+  case "$1" in
+    database) a rds describe-db-instances --query "DBInstances[?DBInstanceIdentifier=='$DB_INSTANCE'].DBInstanceIdentifier" --output text ;;
+    database-subnets) a rds describe-db-subnet-groups --query "DBSubnetGroups[?DBSubnetGroupName=='$NAME'].DBSubnetGroupName" --output text ;;
+    database-firewall) database_security_group ;;
+    cluster) a eks list-clusters --query "clusters[?@=='$NAME']" --output text ;;
+    cluster-network) a cloudformation describe-stacks --query "Stacks[?StackName=='eksctl-$NAME-cluster'].StackName" --output text ;;
+    launch-template) a ec2 describe-launch-templates --query "LaunchTemplates[?LaunchTemplateName=='$LAUNCH_TEMPLATE'].LaunchTemplateName" --output text ;;
+    assets-bucket) a s3api list-buckets --query "Buckets[?Name=='$ASSETS_BUCKET'].Name" --output text ;;
+    workspaces-bucket) a s3api list-buckets --query "Buckets[?Name=='$WORKSPACES_BUCKET'].Name" --output text ;;
+    blob-user) a iam list-users --query "Users[?UserName=='$BLOB_USER'].UserName" --output text ;;
+    blob-policy) a iam list-user-policies --user-name "$BLOB_USER" --query "PolicyNames[?@=='blob-store']" --output text ;;
+    namespace) k get namespace "$NAMESPACE" --ignore-not-found -o name ;;
+    vol-*) a ec2 describe-volumes --filters "Name=volume-id,Values=$1" --query 'Volumes[].VolumeId' --output text ;;
+    *) die "unknown resource $1" ;;
+  esac
 }
 
 down() {
   log "Deleting the platform in account $ACCOUNT, $AWS_REGION"
-  if [[ -s "$KUBECONFIG_FILE" ]] && k get namespace "$NAMESPACE" >/dev/null 2>&1; then
+  REMOVABLE=(database database-subnets database-firewall cluster cluster-network launch-template assets-bucket workspaces-bucket blob-user)
+  trap report_stopped_removal EXIT
+  local bucket id
+  if [[ -s "$KUBECONFIG_FILE" ]] && resource_exists cluster && resource_exists namespace; then
+    kc get pv -o jsonpath='{range .items[*]}{.spec.csi.volumeHandle}{"\n"}{end}' >> "$STATE/disks"
     if k delete namespace "$NAMESPACE" --wait=true --timeout=10m; then
       wait_for_released_volumes
     else
       echo "eks-install: namespace $NAMESPACE did not finish deleting; the database and cluster go next" >&2
     fi
   fi
-  if resource_exists a rds describe-db-instances --db-instance-identifier "$DB_INSTANCE"; then
+  if resource_exists database; then
     a rds delete-db-instance --db-instance-identifier "$DB_INSTANCE" --skip-final-snapshot --delete-automated-backups >/dev/null
     a rds wait db-instance-deleted --db-instance-identifier "$DB_INSTANCE"
   fi
-  if resource_exists a rds describe-db-subnet-groups --db-subnet-group-name "$NAME"; then
+  if resource_exists database-subnets; then
     a rds delete-db-subnet-group --db-subnet-group-name "$NAME"
   fi
-  local group bucket id
-  group="$(database_security_group)"
-  if [[ -n "$group" && "$group" != None ]]; then
-    a ec2 delete-security-group --group-id "$group"
+  if resource_exists database-firewall; then
+    a ec2 delete-security-group --group-id "$(database_security_group)"
   fi
-  if resource_exists a eks describe-cluster --name "$NAME"; then
+  if resource_exists cluster || resource_exists cluster-network; then
     eksctl delete cluster --name "$NAME" --region "$AWS_REGION" --wait
   fi
-  if resource_exists a ec2 describe-launch-templates --launch-template-names "$LAUNCH_TEMPLATE"; then
-    a ec2 delete-launch-template --launch-template-name "$LAUNCH_TEMPLATE" >/dev/null
-  fi
-  for bucket in "$ASSETS_BUCKET" "$WORKSPACES_BUCKET"; do
-    if resource_exists a s3api head-bucket --bucket "$bucket"; then
-      a s3 rb "s3://$bucket" --force
+  for id in $(recorded_disks); do
+    if resource_exists "$id"; then
+      a ec2 delete-volume --volume-id "$id"
     fi
   done
-  if resource_exists a iam get-user --user-name "$BLOB_USER"; then
+  if resource_exists launch-template; then
+    a ec2 delete-launch-template --launch-template-name "$LAUNCH_TEMPLATE" >/dev/null
+  fi
+  for bucket in assets workspaces; do
+    if resource_exists "$bucket-bucket"; then
+      a s3 rb "s3://$NAME-$ACCOUNT-$AWS_REGION-$bucket" --force
+    fi
+  done
+  if resource_exists blob-user; then
     for id in $(a iam list-access-keys --user-name "$BLOB_USER" --query 'AccessKeyMetadata[].AccessKeyId' --output text); do
       a iam delete-access-key --user-name "$BLOB_USER" --access-key-id "$id"
     done
-    if resource_exists a iam get-user-policy --user-name "$BLOB_USER" --policy-name blob-store; then
+    if resource_exists blob-policy; then
       a iam delete-user-policy --user-name "$BLOB_USER" --policy-name blob-store
     fi
     a iam delete-user --user-name "$BLOB_USER"
   fi
-  rm -rf "$STATE"
+  remove_local_state
 }
 
 case "$COMMAND" in
