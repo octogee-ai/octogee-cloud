@@ -221,9 +221,9 @@ fi
 # ── 2. Cloud SQL Proxy ────────────────────────────────────────────────────────
 set_section infra
 header "2. Cloud SQL Proxy"
-PROXY_READY=$(kubectl get deployment cloud-sql-proxy -n "$NAMESPACE" \
+PROXY_READY=$(kubectl get deployment cloud-sql-proxy -n "$NAMESPACE" --context "$K8S_CONTEXT" \
   -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
-PROXY_IMAGE=$(kubectl get deployment cloud-sql-proxy -n "$NAMESPACE" \
+PROXY_IMAGE=$(kubectl get deployment cloud-sql-proxy -n "$NAMESPACE" --context "$K8S_CONTEXT" \
   -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || echo "unknown")
 
 if [[ "${PROXY_READY:-0}" -ge 1 ]]; then
@@ -250,14 +250,14 @@ fi
 # ── 3. Mattermost ─────────────────────────────────────────────────────────────
 set_section infra
 header "3. Mattermost"
-MM_READY=$(kubectl get deployment mattermost -n "$NAMESPACE" \
+MM_READY=$(kubectl get deployment mattermost -n "$NAMESPACE" --context "$K8S_CONTEXT" \
   -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
-MM_IMAGE=$(kubectl get deployment mattermost -n "$NAMESPACE" \
+MM_IMAGE=$(kubectl get deployment mattermost -n "$NAMESPACE" --context "$K8S_CONTEXT" \
   -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || echo "unknown")
 # Datasource lives in the MM_SQLSETTINGS_DATASOURCE env var (post v3 helm
 # fix — we dropped the shell wrapper since MM 11.x is distroless). Look it
 # up by env name instead of args[0].
-MM_DATASOURCE=$(kubectl get deployment mattermost -n "$NAMESPACE" \
+MM_DATASOURCE=$(kubectl get deployment mattermost -n "$NAMESPACE" --context "$K8S_CONTEXT" \
   -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="MM_SQLSETTINGS_DATASOURCE")].value}' 2>/dev/null \
   | grep -o 'cloud-sql-proxy:[0-9]*/[a-z_]*' | head -1 || echo "unknown")
 
@@ -272,14 +272,14 @@ if [[ "${MM_READY:-0}" -ge 1 ]]; then
   fi
 
   set_section secrets
-  MM_ADMIN_USER=$(kubectl get secret mattermost-gateway -n "$NAMESPACE" -o jsonpath='{.data.admin_user}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
-  MM_ADMIN_PASS=$(kubectl get secret mattermost-gateway -n "$NAMESPACE" -o jsonpath='{.data.admin_pass}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
-  MM_ADMIN_TOKEN=$(kubectl get secret mattermost-gateway -n "$NAMESPACE" -o jsonpath='{.data.admin_token}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
-  MM_ADMIN_TOKEN_ID=$(kubectl get secret mattermost-gateway -n "$NAMESPACE" -o jsonpath='{.data.admin_token_id}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
-  MM_ADMIN_TOKEN_FINGERPRINT=$(kubectl get secret mattermost-gateway -n "$NAMESPACE" -o jsonpath='{.data.admin_token_fingerprint}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
-  MM_ADMIN_USER_ID=$(kubectl get secret mattermost-gateway -n "$NAMESPACE" -o jsonpath='{.data.admin_user_id}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
-  MM_TEAM_ID=$(kubectl get secret mattermost-gateway -n "$NAMESPACE" -o jsonpath='{.data.team_id}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
-  GITEA_TOKEN=$(kubectl get secret gitea-token -n "$NAMESPACE" -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+  MM_ADMIN_USER=$(kubectl get secret mattermost-gateway -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.data.admin_user}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+  MM_ADMIN_PASS=$(kubectl get secret mattermost-gateway -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.data.admin_pass}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+  MM_ADMIN_TOKEN=$(kubectl get secret mattermost-gateway -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.data.admin_token}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+  MM_ADMIN_TOKEN_ID=$(kubectl get secret mattermost-gateway -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.data.admin_token_id}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+  MM_ADMIN_TOKEN_FINGERPRINT=$(kubectl get secret mattermost-gateway -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.data.admin_token_fingerprint}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+  MM_ADMIN_USER_ID=$(kubectl get secret mattermost-gateway -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.data.admin_user_id}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+  MM_TEAM_ID=$(kubectl get secret mattermost-gateway -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.data.team_id}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+  GITEA_TOKEN=$(kubectl get secret gitea-token -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
 
   status "mattermost-gateway admin_user present" "mattermost-gateway admin_user missing" "$MM_ADMIN_USER"
   status "mattermost-gateway admin_pass present" "mattermost-gateway admin_pass missing" "$MM_ADMIN_PASS"
@@ -366,17 +366,17 @@ fi
 set_section infra
 header "4. Gitea"
 # Gitea deployment name varies: "gitea" (standalone) or "octogee-gitea" (Helm umbrella)
-GITEA_DEPLOY=$(kubectl get deployment -n "$NAMESPACE" -o name 2>/dev/null | grep gitea | head -1 | sed 's|deployment.apps/||' || echo "")
-GITEA_READY=$(kubectl get deployment "$GITEA_DEPLOY" -n "$NAMESPACE" \
+GITEA_DEPLOY=$(kubectl get deployment -n "$NAMESPACE" --context "$K8S_CONTEXT" -o name 2>/dev/null | grep gitea | head -1 | sed 's|deployment.apps/||' || echo "")
+GITEA_READY=$(kubectl get deployment "$GITEA_DEPLOY" -n "$NAMESPACE" --context "$K8S_CONTEXT" \
   -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
-GITEA_IMAGE=$(kubectl get deployment "$GITEA_DEPLOY" -n "$NAMESPACE" \
+GITEA_IMAGE=$(kubectl get deployment "$GITEA_DEPLOY" -n "$NAMESPACE" --context "$K8S_CONTEXT" \
   -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || echo "unknown")
-GITEA_CHART=$(helm list -n "$NAMESPACE" -o json 2>/dev/null \
+GITEA_CHART=$(helm list -n "$NAMESPACE" --kube-context "$K8S_CONTEXT" -o json 2>/dev/null \
   | python3 -c "import json,sys; charts=[r for r in json.load(sys.stdin) if 'gitea' in r['name']]; print(charts[0]['chart'] if charts else 'not installed')" 2>/dev/null || echo "unknown")
 
 if [[ "${GITEA_READY:-0}" -ge 1 ]]; then
   pass "Running (image: $GITEA_IMAGE, chart: $GITEA_CHART)"
-  GITEA_TOKEN_B64=$(kubectl get secret gitea-token -n "$NAMESPACE" \
+  GITEA_TOKEN_B64=$(kubectl get secret gitea-token -n "$NAMESPACE" --context "$K8S_CONTEXT" \
     -o jsonpath='{.data.token}' 2>/dev/null || echo "")
   if [[ -n "$GITEA_TOKEN_B64" ]]; then
     pass "API token secret present"
@@ -439,16 +439,16 @@ if [[ -z "$GW_DEPLOYMENT" ]]; then
   else
     fail "No Ready shared gateway deployment found."
     if $FIX; then
-      echo -e "  ${YELLOW}FIX:${NC} kubectl logs deployment/glm-controller -n $NAMESPACE --tail=50    # check fleet controller reconciler"
+      echo -e "  ${YELLOW}FIX:${NC} kubectl logs deployment/glm-controller -n $NAMESPACE --context $K8S_CONTEXT --tail=50    # check fleet controller reconciler"
     fi
   fi
 else
   info "Gateway deployment: $GW_DEPLOYMENT (shared slot $GW_INSTANCE_ID)"
-  GW_DESIRED=$(kubectl get deployment "$GW_DEPLOYMENT" -n "$NAMESPACE" \
+  GW_DESIRED=$(kubectl get deployment "$GW_DEPLOYMENT" -n "$NAMESPACE" --context "$K8S_CONTEXT" \
     -o jsonpath='{.spec.replicas}' 2>/dev/null || echo "0")
-  GW_READY=$(kubectl get deployment "$GW_DEPLOYMENT" -n "$NAMESPACE" \
+  GW_READY=$(kubectl get deployment "$GW_DEPLOYMENT" -n "$NAMESPACE" --context "$K8S_CONTEXT" \
     -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
-  GW_IMAGE=$(kubectl get deployment "$GW_DEPLOYMENT" -n "$NAMESPACE" \
+  GW_IMAGE=$(kubectl get deployment "$GW_DEPLOYMENT" -n "$NAMESPACE" --context "$K8S_CONTEXT" \
     -o jsonpath='{.spec.template.spec.containers[?(@.name=="gateway")].image}' 2>/dev/null || echo "unknown")
 
   # Extract git SHA from image tag if present. Image tags are pinned to
@@ -476,7 +476,7 @@ else
       warn "Build: $GW_SHA (HEAD is $LATEST_SHA — image may be stale)"
     fi
     # Check for crash loop
-    GW_RESTARTS=$(kubectl get pods -n "$NAMESPACE" \
+    GW_RESTARTS=$(kubectl get pods -n "$NAMESPACE" --context "$K8S_CONTEXT" \
       -l "gateway-class,gateway-instance=$GW_INSTANCE_ID" \
       -o json 2>/dev/null | python3 -c '
 import json, sys
@@ -487,13 +487,13 @@ print(next((status.get("restartCount", 0) for status in statuses if status.get("
     if [[ "${GW_RESTARTS:-0}" -gt 5 ]]; then
       warn "Gateway has restarted ${GW_RESTARTS} times — possible crash loop"
       if $FIX; then
-        echo -e "  ${YELLOW}FIX:${NC} kubectl logs deployment/$GW_DEPLOYMENT -n $NAMESPACE -c gateway --tail=50"
+        echo -e "  ${YELLOW}FIX:${NC} kubectl logs deployment/$GW_DEPLOYMENT -n $NAMESPACE --context $K8S_CONTEXT -c gateway --tail=50"
       fi
     else
       pass "Restarts: ${GW_RESTARTS:-0}"
     fi
     # Check openclaw config valid
-    CONFIG_ERROR=$(kubectl logs "deployment/$GW_DEPLOYMENT" -n "$NAMESPACE" -c gateway \
+    CONFIG_ERROR=$(kubectl logs "deployment/$GW_DEPLOYMENT" -n "$NAMESPACE" --context "$K8S_CONTEXT" -c gateway \
       --tail=30 2>/dev/null | grep -i "config invalid\|additionalProperties\|openclaw.json" | \
       grep -v "onnxruntime\|pthread\|affinity" | head -1 || echo "")
     if [[ -n "$CONFIG_ERROR" ]]; then
@@ -503,7 +503,7 @@ print(next((status.get("restartCount", 0) for status in statuses if status.get("
     fi
   else
     fail "Gateway not ready (readyReplicas=${GW_READY:-0}, desired=${GW_DESIRED:-0})"
-    GW_POD_STATUS=$(kubectl get pods -n "$NAMESPACE" \
+    GW_POD_STATUS=$(kubectl get pods -n "$NAMESPACE" --context "$K8S_CONTEXT" \
       -l "gateway-class,gateway-instance=$GW_INSTANCE_ID" \
       -o json 2>/dev/null | python3 -c '
 import json, sys
@@ -512,7 +512,7 @@ print(items[0].get("status", {}).get("phase", "unknown") if items else "unknown"
 ' 2>/dev/null || echo "unknown")
     info "Pod status: $GW_POD_STATUS"
     if $FIX; then
-      echo -e "  ${YELLOW}FIX:${NC} kubectl logs deployment/$GW_DEPLOYMENT -n $NAMESPACE -c gateway --tail=50"
+      echo -e "  ${YELLOW}FIX:${NC} kubectl logs deployment/$GW_DEPLOYMENT -n $NAMESPACE --context $K8S_CONTEXT -c gateway --tail=50"
     fi
   fi
 fi
@@ -597,7 +597,7 @@ header "5e. Gateway Storage Mode"
 if [[ -z "$GW_DEPLOYMENT" ]]; then
   info "Skipping storage-mode check — no gateway deployment yet"
 else
-  GW_VOLUME_JSON=$(kubectl get deployment "$GW_DEPLOYMENT" -n "$NAMESPACE" \
+  GW_VOLUME_JSON=$(kubectl get deployment "$GW_DEPLOYMENT" -n "$NAMESPACE" --context "$K8S_CONTEXT" \
     -o jsonpath='{.spec.template.spec.volumes[?(@.name=="data")]}' 2>/dev/null || echo "")
 
   if [[ -z "$GW_VOLUME_JSON" ]]; then
@@ -613,14 +613,14 @@ else
 fi
 
 # Check for orphan gateway PVCs left behind by a prior pvc-mode install.
-ORPHAN_PVCS=$(kubectl get pvc -n "$NAMESPACE" \
+ORPHAN_PVCS=$(kubectl get pvc -n "$NAMESPACE" --context "$K8S_CONTEXT" \
   -l app.kubernetes.io/name=octogee-gateway -o name 2>/dev/null || echo "")
 if [[ -n "$ORPHAN_PVCS" ]]; then
   while IFS= read -r p; do
     [[ -z "$p" ]] && continue
     fail "Orphan gateway PVC: $p (gateway runs on emptyDir; this PVC is unmounted dead weight)"
     if $FIX; then
-      echo -e "  ${YELLOW}FIX:${NC} kubectl delete $p -n $NAMESPACE"
+      echo -e "  ${YELLOW}FIX:${NC} kubectl delete $p -n $NAMESPACE --context $K8S_CONTEXT"
     fi
   done <<< "$ORPHAN_PVCS"
 else
@@ -685,7 +685,7 @@ else
     if $IS_STRANGER; then
       warn "$CERT_NAME ($CERT_DOMAIN): cross-env cert in this namespace (stale leftover, status=$CERT_STATUS)"
       if $FIX; then
-        echo -e "  ${YELLOW}FIX:${NC} kubectl delete managedcertificate $CERT_NAME -n $NAMESPACE"
+        echo -e "  ${YELLOW}FIX:${NC} kubectl delete managedcertificate $CERT_NAME -n $NAMESPACE --context $K8S_CONTEXT"
       fi
       continue
     fi
@@ -696,7 +696,7 @@ else
     else
       fail "$CERT_NAME ($CERT_DOMAIN): $CERT_STATUS"
       if $FIX; then
-        echo -e "  ${YELLOW}FIX:${NC} Delete and recreate: kubectl delete managedcertificate $CERT_NAME -n $NAMESPACE"
+        echo -e "  ${YELLOW}FIX:${NC} Delete and recreate: kubectl delete managedcertificate $CERT_NAME -n $NAMESPACE --context $K8S_CONTEXT"
         print_platform_helm_repair
       fi
     fi
@@ -721,8 +721,8 @@ if [[ "$ENV" == "custom" ]]; then
 else
 
   tmp_k8s_priv=$(mktemp) && tmp_k8s_pub=$(mktemp) && tmp_sm_priv=$(mktemp) && tmp_sm_pub=$(mktemp) && tmp_derived_pub=$(mktemp)
-  kubectl get secret octogee-fleet-controller -n "$NAMESPACE" -o go-template='{{index .data "private-key"}}' 2>/dev/null | base64 -d > "$tmp_k8s_priv" 2>/dev/null || true
-  kubectl get secret octogee-fleet-controller -n "$NAMESPACE" -o go-template='{{index .data "public-key"}}' 2>/dev/null | base64 -d > "$tmp_k8s_pub" 2>/dev/null || true
+  kubectl get secret octogee-fleet-controller -n "$NAMESPACE" --context "$K8S_CONTEXT" -o go-template='{{index .data "private-key"}}' 2>/dev/null | base64 -d > "$tmp_k8s_priv" 2>/dev/null || true
+  kubectl get secret octogee-fleet-controller -n "$NAMESPACE" --context "$K8S_CONTEXT" -o go-template='{{index .data "public-key"}}' 2>/dev/null | base64 -d > "$tmp_k8s_pub" 2>/dev/null || true
   gcloud secrets versions access latest --secret=FLEET_CONTROLLER_PRIVATE_KEY --project="$FIREBASE_PROJECT" > "$tmp_sm_priv" 2>/dev/null || true
   gcloud secrets versions access latest --secret=FLEET_CONTROLLER_PUBLIC_KEY --project="$FIREBASE_PROJECT" > "$tmp_sm_pub" 2>/dev/null || true
   K8S_PRIV_LEN=$(wc -c < "$tmp_k8s_priv" | tr -d ' ')
@@ -774,10 +774,10 @@ fi
 set_section bootstrap
 header "5d. Endpoint Health"
 for INGRESS_NAME in octogee-edge-ingress gateway-edge-ingress mattermost-ingress; do
-  if ! kubectl get ingress "$INGRESS_NAME" -n "$NAMESPACE" >/dev/null 2>&1; then
+  if ! kubectl get ingress "$INGRESS_NAME" -n "$NAMESPACE" --context "$K8S_CONTEXT" >/dev/null 2>&1; then
     continue
   fi
-  HOSTS=$(kubectl get ingress "$INGRESS_NAME" -n "$NAMESPACE" -o jsonpath='{range .spec.rules[*]}{.host}{"\n"}{end}' 2>/dev/null || echo "")
+  HOSTS=$(kubectl get ingress "$INGRESS_NAME" -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{range .spec.rules[*]}{.host}{"\n"}{end}' 2>/dev/null || echo "")
   if [[ -z "$HOSTS" ]]; then
     warn "$INGRESS_NAME — no host found"
     continue
@@ -793,7 +793,7 @@ for INGRESS_NAME in octogee-edge-ingress gateway-edge-ingress mattermost-ingress
       ;;
     *)
       DEPLOY_NAME="${INGRESS_NAME%-ingress}"
-      HEALTH_PATH=$(kubectl get deployment "$DEPLOY_NAME" -n "$NAMESPACE" \
+      HEALTH_PATH=$(kubectl get deployment "$DEPLOY_NAME" -n "$NAMESPACE" --context "$K8S_CONTEXT" \
         -o jsonpath='{.spec.template.spec.containers[0].readinessProbe.httpGet.path}' 2>/dev/null || echo "/health")
       ;;
   esac
@@ -836,9 +836,9 @@ done
 # browser. Unauthenticated POST must return 401 — proves the route is wired
 # through the Ingress allowlist to octogee-api. A 404 means the
 # /api/auth/* rule is missing or octogee-api isn't deployed.
-API_HOST=$(kubectl get ingress octogee-edge-ingress -n "$NAMESPACE" -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || echo "")
+API_HOST=$(kubectl get ingress octogee-edge-ingress -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || echo "")
 if [[ -z "$API_HOST" ]]; then
-  API_HOST=$(kubectl get ingress gateway-edge-ingress -n "$NAMESPACE" -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || echo "")
+  API_HOST=$(kubectl get ingress gateway-edge-ingress -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || echo "")
 fi
 if [[ -n "$API_HOST" ]]; then
   MINT_URL="https://${API_HOST}/api/auth/mattermost"
@@ -848,7 +848,7 @@ if [[ -n "$API_HOST" ]]; then
   elif [[ "$MINT_CODE" == "404" ]]; then
     fail "$MINT_URL → 404 — Ingress /api/auth/* rule missing or octogee-api not deployed"
     if $FIX; then
-      echo -e "  ${YELLOW}FIX:${NC} kubectl rollout restart deployment/octogee-api -n $NAMESPACE"
+      echo -e "  ${YELLOW}FIX:${NC} kubectl rollout restart deployment/octogee-api -n $NAMESPACE --context $K8S_CONTEXT"
     fi
   elif [[ "$MINT_CODE" == "000" ]]; then
     warn "$MINT_URL → unreachable (TLS or DNS issue)"
@@ -903,7 +903,7 @@ header "8. chat (gateway-edge sidecar + octogee-api)"
 #     package keeps its own digest (a tag mismatch = a partial/stuck roll).
 # No running gateways is a WARN, not a failure — the fleet can legitimately
 # be scaled to zero (e.g. an idle TEST env).
-if ! GW_PODS=$(kubectl get pods -l gateway-class -n "$NAMESPACE" -o json); then
+if ! GW_PODS=$(kubectl get pods -l gateway-class -n "$NAMESPACE" --context "$K8S_CONTEXT" -o json); then
   fail "Could not read the gateway pods in $NAMESPACE"
 elif ! GW_POD_NAMES=$(python3 -c "import json,sys; [print(p['metadata']['name']) for p in json.load(sys.stdin)['items'] if not p['metadata'].get('deletionTimestamp')]" <<< "$GW_PODS"); then
   fail "Could not read the gateway pods in $NAMESPACE"
@@ -912,9 +912,9 @@ elif [[ -z "$GW_POD_NAMES" ]]; then
 else
   while IFS= read -r POD <&3; do
     [[ -z "$POD" ]] && continue
-    CONTAINERS=$(kubectl get pod "$POD" -n "$NAMESPACE" -o jsonpath='{range .spec.containers[*]}{.name}{" "}{end}' 2>/dev/null)
-    GE_IMG=$(kubectl get pod "$POD" -n "$NAMESPACE" -o jsonpath='{.spec.containers[?(@.name=="gateway-edge")].image}' 2>/dev/null)
-    GW_IMG=$(kubectl get pod "$POD" -n "$NAMESPACE" -o jsonpath='{.spec.containers[?(@.name=="gateway")].image}' 2>/dev/null)
+    CONTAINERS=$(kubectl get pod "$POD" -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{range .spec.containers[*]}{.name}{" "}{end}' 2>/dev/null)
+    GE_IMG=$(kubectl get pod "$POD" -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.spec.containers[?(@.name=="gateway-edge")].image}' 2>/dev/null)
+    GW_IMG=$(kubectl get pod "$POD" -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.spec.containers[?(@.name=="gateway")].image}' 2>/dev/null)
     if [[ -z "$GE_IMG" ]]; then
       fail "$POD: no gateway-edge container — stale pre-fold pod, needs a fleet controller roll"
     else
@@ -932,13 +932,13 @@ else
     fi
   done 3<<< "$GW_POD_NAMES"
 fi
-OA_READY=$(kubectl get deployment octogee-api -n "$NAMESPACE" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+OA_READY=$(kubectl get deployment octogee-api -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
 if [[ "${OA_READY:-0}" -ge 1 ]]; then
   pass "octogee-api ready (serves MM REST + credential mint)"
 else
   fail "octogee-api not ready (readyReplicas=${OA_READY:-0}) — MM REST + mint unavailable"
   if $FIX; then
-    echo -e "  ${YELLOW}FIX:${NC} kubectl logs -n $NAMESPACE deployment/octogee-api --since=30m | tail -100"
+    echo -e "  ${YELLOW}FIX:${NC} kubectl logs -n $NAMESPACE --context $K8S_CONTEXT deployment/octogee-api --since=30m | tail -100"
   fi
 fi
 
@@ -955,7 +955,7 @@ if [[ -z "$GW_DEPLOYMENT" ]]; then
   info "Skipping gateway-edge env check — no gateway deployment"
   GE_MM_INTERNAL_URL=""
 else
-  GE_MM_INTERNAL_URL=$(kubectl get deployment "$GW_DEPLOYMENT" -n "$NAMESPACE" -o jsonpath='{.spec.template.spec.containers[?(@.name=="gateway-edge")].env[?(@.name=="MM_INTERNAL_URL")].value}' 2>/dev/null || echo "")
+  GE_MM_INTERNAL_URL=$(kubectl get deployment "$GW_DEPLOYMENT" -n "$NAMESPACE" --context "$K8S_CONTEXT" -o jsonpath='{.spec.template.spec.containers[?(@.name=="gateway-edge")].env[?(@.name=="MM_INTERNAL_URL")].value}' 2>/dev/null || echo "")
 fi
 if [[ -n "$GE_MM_INTERNAL_URL" ]]; then
   pass "gateway-edge MM_INTERNAL_URL=$GE_MM_INTERNAL_URL (WS bridge data path)"
