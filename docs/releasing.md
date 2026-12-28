@@ -43,6 +43,10 @@ repository, imports every export and type-checks against them, runs `npm
 publish --dry-run`, then packages each chart and lints and renders it from the
 packaged archive.
 
+To publish another chart, push its first version by hand before the release tag.
+The registry denies access to a chart that does not exist yet, and the release
+stops when it cannot tell that apart from a chart it may not read.
+
 ## Install a release by version
 
 ```bash
