@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -308,5 +309,44 @@ db.close();`
 	after, err := reader.ReadAuthProfileStore(context.Background(), agentDir)
 	if err != nil || after != nil {
 		t.Fatalf("expected nil after delete, got %v %v", after, err)
+	}
+}
+
+func TestSharedLoginsComeFromTheStateDatabaseThatOwnsThem(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is required to open OpenClaw's SQLite stores")
+	}
+	for name, tc := range map[string]struct {
+		owner, saved, want string
+	}{
+		"state database owns them":     {owner: `{"location":"state-db"}`, saved: `{"in":"state"}`, want: `{"in":"state"}`},
+		"main agent still owns them":   {owner: `{"location":"legacy-main"}`, saved: `{"in":"state"}`, want: `{"in":"agent"}`},
+		"malformed text stays visible": {owner: `{"location":"state-db"}`, saved: `{"in":`, want: `{"in":`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			agentDir, stateDir := filepath.Join(root, "agents", "main", "agent"), filepath.Join(root, "state")
+			if err := errors.Join(os.MkdirAll(agentDir, 0o700), os.MkdirAll(stateDir, 0o700)); err != nil {
+				t.Fatal(err)
+			}
+			script := `import { DatabaseSync } from "node:sqlite";
+const [agent, state, owner, saved] = process.argv.slice(1);
+const agentDb = new DatabaseSync(agent);
+agentDb.exec("CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, store_json TEXT, updated_at INTEGER)");
+agentDb.prepare("INSERT INTO auth_profile_store VALUES ('primary', ?, 1)").run('{"in":"agent"}');
+const stateDb = new DatabaseSync(state);
+stateDb.exec("CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)");
+const insert = stateDb.prepare("INSERT INTO config_machine_state VALUES (?, ?, 1)");
+insert.run("auth.sharedStore", owner);
+insert.run("authProfiles.store", saved);`
+			if out, err := exec.CommandContext(t.Context(), "node", "--input-type=module", "-e", script, filepath.Join(agentDir, "openclaw-agent.sqlite"), filepath.Join(stateDir, "openclaw.sqlite"), tc.owner, tc.saved).CombinedOutput(); err != nil {
+				t.Fatalf("create stores: %v %s", err, out)
+			}
+			got, err := NodeStoreReader{}.ReadAuthProfileStore(t.Context(), agentDir)
+			if err != nil || got == nil || *got != tc.want {
+				t.Fatalf("read %v, %v; want %s", got, err, tc.want)
+			}
+		})
 	}
 }
