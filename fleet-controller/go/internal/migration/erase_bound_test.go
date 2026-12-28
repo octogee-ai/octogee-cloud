@@ -245,7 +245,7 @@ func TestPostgresEraseBoundSchemasRefusesUnexpectedOwnedObjectsAndDropsCleanBuil
 	}
 	custody := ErasureCustody{
 		UID:           "u-pg-erased",
-		Slug:          "alice",
+		Slug:          "alice-" + suffix,
 		Owner:         owner,
 		AssertCurrent: func() error { return nil },
 		AssertStopped: func([]ErasureTarget) ([]string, error) { return nil, nil },
