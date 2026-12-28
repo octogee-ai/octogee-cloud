@@ -65,7 +65,7 @@ func TestSecretVersionPruning(t *testing.T) {
 				before[name] = slices.Clone(versions)
 			}
 			result := scripttest.Script{Path: "scripts/ops/prune-secret-manager-versions.sh", Args: append([]string{"--project=" + tc.project}, strings.Fields(tc.args)...),
-				Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": scripttest.Path("core/src/fixtures/deployment-targets.json")},
+				Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": scripttest.Path("scripts/go/testdata/deployment-targets.json")},
 				Tools: tools{"go": goBuild(t), "gcloud": manager.gcloud(t), "git": func(c call) reply {
 					switch {
 					case c.Has("status --porcelain"):

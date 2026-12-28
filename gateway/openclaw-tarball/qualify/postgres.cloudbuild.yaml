@@ -47,4 +47,4 @@ steps:
 artifacts:
   objects:
     location: '${_ARTIFACTS}'
-    paths: ['core/src/agent-store-routines.json', 'core/src/builder-state-routines.json']
+    paths: ['fleet-controller/go/catalogs/agent-store-routines.json', 'fleet-controller/go/catalogs/builder-state-routines.json']

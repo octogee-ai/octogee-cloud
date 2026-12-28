@@ -41,7 +41,7 @@ func (d deploymentTarget) context() string {
 
 // registry is the shared fixture plus test-west, whose data project is not its cluster project.
 var registry = sync.OnceValues(func() ([]byte, error) {
-	raw, err := os.ReadFile(scripttest.Path("core/src/fixtures/deployment-targets.json"))
+	raw, err := os.ReadFile(scripttest.Path("scripts/go/testdata/deployment-targets.json"))
 	if err != nil {
 		return nil, err
 	}

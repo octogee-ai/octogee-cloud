@@ -266,7 +266,9 @@ func serve(t testing.TB, bin string, tools map[string]func(Call) Reply) func() [
 			go func() {
 				defer connection.Close()
 				var call Call
-				if json.NewDecoder(connection).Decode(&call) != nil {
+				// Read to the end: Linux drops the answer when a connection closes with unread input.
+				sent, err := io.ReadAll(connection)
+				if err != nil || json.Unmarshal(sent, &call) != nil {
 					return
 				}
 				mu.Lock()
@@ -335,7 +337,7 @@ func relay(command, address string) int {
 		}
 	}
 	var reply Reply
-	if json.NewEncoder(connection).Encode(call) != nil || json.NewDecoder(connection).Decode(&reply) != nil {
+	if json.NewEncoder(connection).Encode(call) != nil || connection.(*net.TCPConn).CloseWrite() != nil || json.NewDecoder(connection).Decode(&reply) != nil {
 		return 125
 	}
 	_, _ = io.WriteString(os.Stdout, reply.Stdout)

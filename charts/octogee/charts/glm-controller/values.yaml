@@ -63,7 +63,7 @@ kmsKeyName: ""
 gatewayChart: /charts/octogee-gateway
 
 # A deployment target registry for an installation outside the bundled
-# targets, in the shape of core/src/deployment-targets.json. Empty uses the
+# targets, in the shape of core/go/deploymenttarget/deployment-targets.json. Empty uses the
 # bundled registry.
 deploymentTargets: {}
 deploymentTargetsPath: ""

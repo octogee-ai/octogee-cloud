@@ -960,7 +960,7 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 				if tc.sourceReplaced {
 					m.cluster.pods[m.from] = []map[string]any{clusterPod(m.from, "src-2", "10.0.0.3", "Running", absentTargetImage("octogee-gateway"), true, false)}
 				}
-				m.d.revertStoreHandoff, m.d.routinesDir = nil, "../../../../core/src"
+				m.d.revertStoreHandoff, m.d.routinesDir = nil, "../../catalogs"
 				m.d.env["OPENCLAW_AGENT_STORE_ADMIN_DSN"], m.d.env["OPENCLAW_AGENT_STORE_DSN"] = dsn, dsn
 				admin, err := pgx.Connect(ctx, dsn)
 				check(err)

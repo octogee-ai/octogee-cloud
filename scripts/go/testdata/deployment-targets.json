@@ -66,13 +66,13 @@
       "environment": "test",
       "lifecycle": "active",
       "secretNameSuffix": "test",
-      "clusterProjectId": "octogee-test",
-      "firebaseProjectId": "octogee-test",
-      "hostingProjectId": "octogee-test",
+      "clusterProjectId": "example-test",
+      "firebaseProjectId": "example-test",
+      "hostingProjectId": "example-test",
       "customerHostingProjectId": "example-test-hosting",
       "region": "us-central1",
       "clusterName": "octogee-gateway",
-      "namespace": "octogee-test",
+      "namespace": "example-test",
       "projectRunnerApiServerEgressCidrs": [
         "10.128.0.87/32",
         "34.118.224.1/32"
@@ -83,7 +83,7 @@
         "repository": "octogee"
       },
       "cloudSql": {
-        "projectId": "octogee-test",
+        "projectId": "example-test",
         "region": "us-central1",
         "instance": "octogee-pg",
         "mattermostPasswordSecret": "MM_DB_PASSWORD",
@@ -94,13 +94,13 @@
         "agentStoreDatabase": "octogee_agents_test"
       },
       "kms": {
-        "projectId": "octogee-test",
+        "projectId": "example-test",
         "location": "us-central1",
         "keyRing": "octogee-creds",
         "key": "integrations-at-rest"
       },
       "storage": {
-        "projectId": "octogee-test",
+        "projectId": "example-test",
         "location": "us-central1"
       },
       "ingress": {
