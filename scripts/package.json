@@ -29,6 +29,6 @@
     "@types/node": "^26.6.12",
     "esbuild": "^0.28.1",
     "supertest": "^7.3.2",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
