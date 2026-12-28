@@ -2,14 +2,18 @@ package operator
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
 )
@@ -84,7 +88,11 @@ func (g *giteaInstall) serve(t *testing.T, w http.ResponseWriter, r *http.Reques
 
 func (g *giteaInstall) setup(t *testing.T, args ...string) scripttest.Result {
 	t.Helper()
-	script := g.script(t, "setup-gitea.sh", args...)
+	return g.runWith(t, g.script(t, "setup-gitea.sh", args...))
+}
+
+func (g *giteaInstall) runWith(t *testing.T, script scripttest.Script) scripttest.Result {
+	t.Helper()
 	delete(script.Tools, "curl")
 	secrets := g.cluster.kubectl(t)
 	script.Tools["kubectl"] = func(c call) reply {
@@ -221,5 +229,100 @@ func TestGiteaSetupFailures(t *testing.T) {
 				t.Errorf("the namespace holds %q, want %q", g.cluster.secrets["gitea-token"]["token"], want)
 			}
 		})
+	}
+}
+
+func TestRepositoryReconcileCommand(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		args, reason string
+		stdin        string
+		token        string
+		ran          []string
+	}{
+		"dry run by default":     {args: "--env=test --slug=alice,bob", token: "good", ran: []string{"--slug=alice", "--slug=bob"}},
+		"applies when asked":     {args: "--env=test --slug=alice --apply", token: "good", ran: []string{"--slug=alice --apply"}},
+		"stops at a failure":     {args: "--env=test --slug=broken,bob --apply", token: "good", ran: []string{"--slug=broken --apply"}, reason: "Gitea Reconcile"},
+		"production unconfirmed": {args: "--env=prod --slug=alice --apply", stdin: "yes\n", token: "good", reason: "Aborted (no confirmation)"},
+		"production confirmed":   {args: "--env=prod --slug=alice --apply", stdin: "reconcile prod\n", token: "good", ran: []string{"--slug=alice --apply"}},
+		"rejected token":         {args: "--env=test --slug=alice", token: "old", reason: "gitea-token invalid"},
+		"no token":               {args: "--env=test --slug=alice", reason: "gitea-token/token absent"},
+		"no workspace":           {args: "--env=test", token: "good", reason: "Usage:"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			targetID := map[bool]string{true: "prod-central", false: "test-central"}[strings.HasPrefix(tc.args, "--env=prod")]
+			g := newGiteaInstall(t, targetID, "")
+			g.tokens["good"] = giteaAdmin
+			if tc.token != "" {
+				g.cluster.secrets["gitea-token"] = map[string]string{"token": tc.token}
+			}
+			command := filepath.Join(g.root, "scripts/ops/with-platform-state.sh")
+			if err := os.Remove(command); err != nil {
+				t.Fatal(err)
+			}
+			write(t, command, "#!/bin/sh\necho \"ran $GITEA_API_URL $GITEA_ADMIN_TOKEN $K8S_NAMESPACE $*\"\ncase \"$*\" in *broken*) exit 3 ;; esac\n")
+			if err := os.Chmod(command, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			script := g.script(t, "ops/reconcile-gitea-org.sh", strings.Fields(tc.args)...)
+			script.Stdin = tc.stdin
+			result := g.runWith(t, script)
+			if tc.reason == "" {
+				result.Succeeded(t)
+			} else {
+				result.Refused(t, tc.reason)
+			}
+			env := strings.Fields(tc.args)[0]
+			var want []string
+			for _, arguments := range tc.ran {
+				want = append(want, fmt.Sprintf("ran %s/api/v1 good %s %s -- go -C ../core/go run ./cmd/reconcile-gitea-org %s %s", g.server.URL, g.target.Namespace, env, env, arguments))
+			}
+			var ran []string
+			for line := range strings.Lines(result.Stdout) {
+				if strings.HasPrefix(line, "ran ") {
+					ran = append(ran, strings.TrimSpace(line))
+				}
+			}
+			if !slices.Equal(ran, want) {
+				t.Errorf("ran\n%q, want\n%q", ran, want)
+			}
+		})
+	}
+}
+
+func TestPortForward(t *testing.T) {
+	t.Parallel()
+	forward := func(t *testing.T, kubectl, body string) (scripttest.Result, string) {
+		bin := t.TempDir()
+		write(t, filepath.Join(bin, "kubectl"), "#!/bin/sh\necho $$ > "+filepath.Join(bin, "pid")+"\n"+kubectl+"\n")
+		if err := os.Chmod(filepath.Join(bin, "kubectl"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(bin, "caller.sh")
+		write(t, path, "set -euo pipefail\nK8S_NAMESPACE=apps K8S_CONTEXT=main\nsource '"+scripttest.Path("scripts/lib/port-forward.sh")+"'\ntrap stop_port_forward EXIT\n"+body+"\n")
+		result := scripttest.Script{Path: path, Env: map[string]string{"PATH": bin + ":" + os.Getenv("PATH")}}.Run(t)
+		return result, strings.TrimSpace(read(t, filepath.Join(bin, "pid")))
+	}
+	const serve = "echo 'Forwarding from 127.0.0.1:40123 -> 3000'\nexec /bin/sleep 60"
+	const start = "start_port_forward gitea 3000\necho \"at $PORT_FORWARD_URL\""
+	for name, body := range map[string]string{"finished": start, "failed": start + "\nexit 1"} {
+		result, pid := forward(t, serve, body)
+		if !strings.Contains(result.Stdout, "at http://127.0.0.1:40123\n") {
+			t.Errorf("%s: no address in %s", name, result.Output())
+		}
+		process, err := strconv.Atoi(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Kill(process, 0); !errors.Is(err, syscall.ESRCH) {
+			t.Errorf("a caller that %s left its forward running: %v", name, err)
+		}
+	}
+	started := time.Now()
+	result, _ := forward(t, "echo 'error: services \"gitea\" not found' >&2; exit 1", start)
+	result.Refused(t, `services "gitea" not found`)
+	if time.Since(started) > 10*time.Second {
+		t.Error("waited for a forward that had ended")
 	}
 }
