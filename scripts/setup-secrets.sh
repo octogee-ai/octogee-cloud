@@ -1055,7 +1055,7 @@ fi
 echo "  Next (Phase 1 → Helm):"
 echo "    PLATFORM_SOURCE_SHA=<full 40-character source SHA from the tested Central release manifest>"
 echo "    RELEASE_VALUES_FILE=\$(mktemp)"
-echo "    ./scripts/node_modules/.bin/tsx scripts/ops/render-release-helm-values.ts \"\$PLATFORM_SOURCE_SHA\" > \"\$RELEASE_VALUES_FILE\" || exit 1"
+echo "    ./scripts/distribution/render-release-helm-values.sh \"\$PLATFORM_SOURCE_SHA\" > \"\$RELEASE_VALUES_FILE\" || exit 1"
     echo "    GITEA_DB_PASS=\$(gcloud secrets versions access latest --secret=$TARGET_CLOUD_SQL_GITEA_PASSWORD_SECRET --project=$SM_PROJECT)"
 echo "    UMBRELLA_CHART_DIR=\$(mktemp -d)"
 echo "    UMBRELLA_CHART=\$(./scripts/package-umbrella-chart.sh --output-dir \"\$UMBRELLA_CHART_DIR\")"

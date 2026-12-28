@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -177,7 +178,13 @@ func (a *registryAuthority) readReleaseTag(ctx context.Context, token, repo, sha
 	return a.read(ctx, tagURL, token, "")
 }
 
-func (a *registryAuthority) ResolveBySourceSHA(ctx context.Context, sha string) (*adminapi.ResolvedGatewayRelease, error) {
+type registryManifest struct {
+	digest                                                                         string
+	SourceSHA, OpenclawVersion, OpenclawSourceSHA, OpenclawUpstreamRef, Repository string
+	Surfaces                                                                       map[string]map[string]string
+}
+
+func (a *registryAuthority) resolveManifest(ctx context.Context, sha string, allowLegacy bool) (*registryManifest, error) {
 	if !hashPattern.MatchString(sha) {
 		return nil, errors.New("invalid source SHA")
 	}
@@ -188,7 +195,7 @@ func (a *registryAuthority) ResolveBySourceSHA(ctx context.Context, sha string) 
 	cfg := a.cfg
 	repo := cfg.Repository
 	tag, err := a.readReleaseTag(ctx, token, repo, sha)
-	if err != nil && repo == splitGatewayRuntimeRepository && isRegistryNotFound(err) {
+	if allowLegacy && err != nil && repo == splitGatewayRuntimeRepository && isRegistryNotFound(err) {
 		repo = legacyGatewayRepository
 		tag, err = a.readReleaseTag(ctx, token, repo, sha)
 	}
@@ -223,10 +230,21 @@ func (a *registryAuthority) ResolveBySourceSHA(ctx context.Context, sha string) 
 	if err != nil {
 		return nil, err
 	}
-	var m struct {
-		SourceSHA, OpenclawVersion, OpenclawSourceSHA, OpenclawUpstreamRef, Repository string
-		Surfaces                                                                       map[string]map[string]string
+	// The release producer and readers agree on exact identity keys.
+	// JSON v2 rejects duplicate names, including duplicates inside surfaces.
+	// Allow unrelated metadata, but never aliases of the fields we consume.
+	var fields map[string]json.RawMessage
+	if err := jsonv2.Unmarshal(raw, &fields); err != nil {
+		return nil, err
 	}
+	for key := range fields {
+		for _, name := range []string{"sourceSha", "repository", "openclawVersion", "openclawSourceSha", "openclawUpstreamRef", "surfaces"} {
+			if key != name && strings.EqualFold(key, name) {
+				return nil, fmt.Errorf("invalid release field spelling for %s", name)
+			}
+		}
+	}
+	var m registryManifest
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, err
 	}
@@ -240,12 +258,22 @@ func (a *registryAuthority) ResolveBySourceSHA(ctx context.Context, sha string) 
 			}
 		}
 	}
-	imageTag := func(name string) string {
-		return sha[:7] + "-oc" + m.OpenclawVersion + "@" + m.Surfaces["gateway"][name]
-	}
-	payload, err := artifact(m.Repository+"/octogee-gateway", imageTag("octogee-gateway"), imageTag("octogee-gateway-builder"), m.Repository+"/gateway-edge", imageTag("gateway-edge"), m.OpenclawSourceSHA)
+	m.digest = digest
+	return &m, nil
+}
+
+func (m *registryManifest) imageTag(name string) string {
+	return m.SourceSHA[:7] + "-oc" + m.OpenclawVersion + "@" + m.Surfaces["gateway"][name]
+}
+
+func (a *registryAuthority) ResolveBySourceSHA(ctx context.Context, sha string) (*adminapi.ResolvedGatewayRelease, error) {
+	m, err := a.resolveManifest(ctx, sha, true)
 	if err != nil {
 		return nil, err
 	}
-	return &adminapi.ResolvedGatewayRelease{SourceSHA: sha, ManifestDigest: digest, PayloadHash: helm.CanonicalFingerprint(payload), Payload: payload, Artifact: payload, OpenClawVersion: m.OpenclawVersion, OpenClawSourceSHA: m.OpenclawSourceSHA, OpenClawUpstreamRef: m.OpenclawUpstreamRef}, nil
+	payload, err := artifact(m.Repository+"/octogee-gateway", m.imageTag("octogee-gateway"), m.imageTag("octogee-gateway-builder"), m.Repository+"/gateway-edge", m.imageTag("gateway-edge"), m.OpenclawSourceSHA)
+	if err != nil {
+		return nil, err
+	}
+	return &adminapi.ResolvedGatewayRelease{SourceSHA: sha, ManifestDigest: m.digest, PayloadHash: helm.CanonicalFingerprint(payload), Payload: payload, Artifact: payload, OpenClawVersion: m.OpenclawVersion, OpenClawSourceSHA: m.OpenclawSourceSHA, OpenClawUpstreamRef: m.OpenclawUpstreamRef}, nil
 }

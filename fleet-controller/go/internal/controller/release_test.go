@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -32,28 +34,43 @@ type releaseFixture struct {
 	openclawSHA    string
 }
 
-func makeReleaseFixture(t *testing.T, sha, repoURL, openclawSHA string, gwChar, builderChar, edgeChar string) releaseFixture {
+func makeReleaseFixture(t *testing.T, sha, repoURL, openclawSHA string, gwChar, builderChar, edgeChar string, images ...string) releaseFixture {
+	t.Helper()
+	return makeVersionedRelease(t, sha, repoURL, openclawSHA, "2026.12.13", "", gwChar, builderChar, edgeChar, images...)
+}
+
+func makeVersionedRelease(t *testing.T, sha, repoURL, openclawSHA, version, ref, gwChar, builderChar, edgeChar string, images ...string) releaseFixture {
 	t.Helper()
 	gwDigest := "sha256:" + strings.Repeat(gwChar, 64)
 	builderDigest := "sha256:" + strings.Repeat(builderChar, 64)
 	edgeDigest := "sha256:" + strings.Repeat(edgeChar, 64)
+	platform := map[string]string{}
+	for _, name := range images {
+		platform[name] = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(name)))
+	}
 	payload, err := json.Marshal(map[string]any{
-		"sourceSha":         sha,
-		"repository":        repoURL,
-		"openclawVersion":   "2026.12.13",
-		"openclawSourceSha": openclawSHA,
+		"sourceSha":           sha,
+		"repository":          repoURL,
+		"openclawVersion":     version,
+		"openclawUpstreamRef": ref,
+		"openclawSourceSha":   openclawSHA,
 		"surfaces": map[string]any{
 			"gateway": map[string]string{
 				"octogee-gateway":         gwDigest,
 				"gateway-edge":            edgeDigest,
 				"octogee-gateway-builder": builderDigest,
 			},
-			"platform": map[string]string{},
+			"platform": platform,
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	return packagedRelease(t, payload, gwDigest, builderDigest, edgeDigest, openclawSHA)
+}
+
+func packagedRelease(t *testing.T, payload []byte, gwDigest, builderDigest, edgeDigest, openclawSHA string) releaseFixture {
+	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)

@@ -48,8 +48,11 @@ collection filters stages a copy of that chart with its own files and names
 the copy. Helm removes from the release any object the named chart does not render.
 
 For an existing installation that predates separate product release manifests,
-run `tsx scripts/distribution/render-release-helm-values.ts <40-character-source-sha>`
-with registry read access. This produces the legacy Helm values on stdout.
+run `scripts/distribution/render-release-helm-values.sh <40-character-source-sha>`
+with Go 1.27.5 and Application Default Credentials that can read the registry.
+Set `OCTOGEE_DEPLOYMENT_TARGETS` to the deployment targets JSON when running
+outside a Product checkout. The command resolves the active TEST registry and
+writes the legacy Helm values to stdout only after validating the selected release.
 
 ## Integration tests
 
