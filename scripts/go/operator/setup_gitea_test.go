@@ -34,7 +34,6 @@ type giteaInstall struct {
 
 func newGiteaInstall(t *testing.T, targetID, namespace string) *giteaInstall {
 	g := &giteaInstall{installation: newInstallation(t, targetID, namespace, map[string]string{"OTHER": "kept"}), tokens: map[string]string{}, issues: true, orgStatus: http.StatusCreated}
-	g.cluster.drifts = true
 	suffix := map[bool]string{true: "test", false: "custom"}[namespace == ""]
 	g.manager.secrets[g.target.CloudSQL.ProjectID+"/gitea-admin-password-"+suffix] = []secretVersion{{"ENABLED", "admin pass"}}
 	g.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { g.serve(t, w, r) }))
