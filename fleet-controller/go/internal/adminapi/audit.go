@@ -91,6 +91,16 @@ func DryRunAdmitMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func refuseDryRun(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if IsDryRunRequest(r) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "this route does not answer dry runs"})
+			return
+		}
+		next(w, r)
+	}
+}
+
 func BuildDryRunPlan(input MutationInput) DryRunPlan {
 	var kindPtr *string
 	if kind, ok := input.Mutation["kind"].(string); ok && kind != "" {
