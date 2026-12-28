@@ -309,7 +309,7 @@ func TestRemovalDeletesOnlyDisksOfItsOwnDriver(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _ = recorded.WriteString("share::files\n")
+		_, _ = recorded.WriteString("share::old\n")
 		_ = recorded.Close()
 
 		i.fail = ""
