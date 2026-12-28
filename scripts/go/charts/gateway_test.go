@@ -2,12 +2,14 @@ package charts
 
 import (
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/charttest"
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
 )
 
 const gatewayName = "octogee-gateway-gw-a"
@@ -69,6 +71,10 @@ func TestGatewayHomeSetupDropsRootBeforeCopying(t *testing.T) {
 		}
 		if strings.Contains(script, "|| true") {
 			t.Errorf("%s: the home setup hides a failure:\n%s", variant.name, script)
+		}
+		prepares := strings.Contains(script, "/octogee/gateway/bundled-entrypoint-runner.sh /octogee/scripts/entrypoints/prepare-project-storage.ts\n")
+		if vm := variant.values["runtimeKind"] == "gce-vm"; prepares != vm {
+			t.Errorf("%s: prepares project storage: %v, want %v", variant.name, prepares, vm)
 		}
 	}
 }
@@ -227,10 +233,6 @@ func TestGatewayRollsWithoutLosingWork(t *testing.T) {
 	for _, variant := range gatewayVariants {
 		spec := charttest.PodSpec(deployment(t, gateway(variant.values), gatewayName))
 		main := charttest.Named(t, charttest.List(spec, "containers"), "gateway")
-		flush := charttest.Text(main, "lifecycle.preStop.exec.command.2")
-		if !strings.Contains(flush, "timeout 10s ") || !strings.Contains(flush, "prestop-flush.ts") || !strings.HasSuffix(strings.TrimSpace(flush), `exit "$status"`) {
-			t.Errorf("%s: the flush before stop is unbounded or hides its failure:\n%s", variant.name, flush)
-		}
 		charttest.Equal(t, variant.name+" readiness", charttest.At(main, "readinessProbe.httpGet"), "{path: /surge-ready, port: 3003}")
 		if grace, _ := charttest.At(spec, "terminationGracePeriodSeconds").(int); grace < 30 {
 			t.Errorf("%s: %d seconds to stop", variant.name, grace)
@@ -245,6 +247,56 @@ func TestGatewayRollsWithoutLosingWork(t *testing.T) {
 	charttest.Equal(t, "isolated liveness", charttest.At(isolatedMain, "livenessProbe.httpGet"), "{path: /health, port: 3003}")
 	sharedMain := charttest.Container(t, deployment(t, gateway(), gatewayName), "gateway")
 	charttest.Equal(t, "shared liveness", charttest.At(sharedMain, "livenessProbe.tcpSocket"), "{port: 18789}")
+}
+
+func TestGatewayFlushesBeforeItStops(t *testing.T) {
+	t.Parallel()
+	const flush = "timeout 10s /octogee/gateway/bundled-entrypoint-runner.sh /octogee/scripts/entrypoints/prestop-flush.ts"
+	variants := append(slices.Clone(gatewayVariants), struct {
+		name   string
+		values set
+	}{"ephemeral home", merge(isolatedPod, set{"ephemeralHomeGiB": "4"})})
+	for _, variant := range variants {
+		main := charttest.Container(t, deployment(t, gateway(variant.values), gatewayName), "gateway")
+		for _, status := range []int{0, 3} {
+			dir := t.TempDir()
+			hook := strings.NewReplacer("/proc/1/fd/1", dir+"/out", "/proc/1/fd/2", dir+"/err", "/home/node/.openclaw/", dir+"/").
+				Replace(charttest.Text(main, "lifecycle.preStop.exec.command.2"))
+			if err := os.WriteFile(dir+"/hook.sh", []byte(hook), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			result := scripttest.Script{Path: dir + "/hook.sh", Tools: map[string]func(scripttest.Call) scripttest.Reply{
+				"timeout": func(scripttest.Call) scripttest.Reply {
+					return scripttest.Reply{Stdout: "flushing\n", Stderr: "detail\n", Exit: status}
+				},
+			}}.Run(t)
+			if result.Exit != status || len(result.Calls) != 1 || result.Calls[0].String() != flush {
+				t.Errorf("%s: exit %d after %v, want exit %d after %s", variant.name, result.Exit, result.Calls, status, flush)
+			}
+			out, _ := os.ReadFile(dir + "/out")
+			failure := "detail\n"
+			if status != 0 {
+				failure += "🔴 [prestop-flush] failed exitCode=3\n"
+			}
+			if logged, _ := os.ReadFile(dir + "/err"); string(out) != "flushing\n" || string(logged) != failure {
+				t.Errorf("%s: the pod log has %q and %q, want %q", variant.name, out, logged, failure)
+			}
+			_, err := os.Stat(dir + "/prestop-finished")
+			if finished := err == nil; finished != (variant.name == "ephemeral home") {
+				t.Errorf("%s: exit %d tells the edge the flush finished: %v", variant.name, status, finished)
+			}
+		}
+	}
+}
+
+func TestGatewayContainersShareTheControlIdentity(t *testing.T) {
+	t.Parallel()
+	for identity, values := range map[string]set{"per-user": isolatedPod, "shared-operator": nil} {
+		workload := deployment(t, gateway(values), gatewayName)
+		for _, name := range []string{"gateway", "gateway-edge"} {
+			charttest.WantEnv(t, name, charttest.Container(t, workload, name), map[string]string{"OPENCLAW_CONTROL_IDENTITY": identity})
+		}
+	}
 }
 
 func TestGatewaySpreadsAcrossNodesAndZones(t *testing.T) {

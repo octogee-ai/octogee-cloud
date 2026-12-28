@@ -3,10 +3,12 @@ package images
 import (
 	"archive/tar"
 	"bytes"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/nodetest"
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
@@ -215,5 +217,30 @@ func TestListsAnImageWithoutFollowingItsLinks(t *testing.T) {
 	got := nodetest.Decode[[]string](t, nodetest.Tool(t, "scripts/ci/image-paths.mjs", scripttest.Script{Args: []string{root}}).Succeeded(t).Stdout)
 	if want := []string{".hidden\nfile", "alias", "app/cycle", "app/main.js", "dangling", "outside"}; !slices.Equal(got, want) {
 		t.Errorf("listed %q, want %q", got, want)
+	}
+}
+
+func TestCleanupDeletesOnlyOldUntaggedImages(t *testing.T) {
+	text, err := os.ReadFile(scripttest.Path("scripts/ops/ar-cleanup-policy.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deletes := 0
+	for _, policy := range nodetest.Decode[[]struct {
+		Name      string
+		Action    struct{ Type string }
+		Condition struct{ TagState, OlderThan string }
+	}](t, string(text)) {
+		if policy.Action.Type != "Delete" {
+			continue
+		}
+		deletes++
+		age, err := time.ParseDuration(policy.Condition.OlderThan)
+		if policy.Condition.TagState != "untagged" || err != nil || age < 14*24*time.Hour {
+			t.Errorf("%s deletes %s images older than %q", policy.Name, policy.Condition.TagState, policy.Condition.OlderThan)
+		}
+	}
+	if deletes == 0 {
+		t.Error("nothing is ever deleted")
 	}
 }
