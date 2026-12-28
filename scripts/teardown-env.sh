@@ -271,7 +271,8 @@ inspect_pvc() {
   PVC_INSPECTION="$output"
 }
 
-if $FULL; then
+request_pvc_deletion() {
+  local pvc
   echo ""
   info "Deleting PVCs (Helm-recreated on rebuild)..."
   for pvc in gitea-shared-storage mattermost-data; do
@@ -285,7 +286,7 @@ if $FULL; then
       info "PVC $pvc not present — already gone"
     fi
   done
-fi
+}
 
 database_exists() {
   local instance="$1" dbname="$2" stderr_file rc
@@ -367,7 +368,7 @@ quiesce_private_sql_writers() {
         statefulset/*) ;;
         *) die "SQL writer workload has an unsupported resource reference: $resource" ;;
       esac
-      kubectl scale "$resource" -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" --replicas=0 \
+      kubectl scale "$resource" -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" --replicas=0 </dev/null \
         || die "could not quiesce SQL writer $resource before private Cloud SQL reset"
     done <<<"$resources"
     pods=$(kubectl get pods -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" -l "$selector" -o name) \
@@ -625,7 +626,7 @@ quiesce_platform_state_writers() {
     || die "could not inspect platform state writers before the platform database reset"
   while IFS= read -r resource; do
     [[ -n "$resource" ]] || continue
-    kubectl scale "deployment/${resource#*/}" -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" --replicas=0 \
+    kubectl scale "deployment/${resource#*/}" -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" --replicas=0 </dev/null \
       || die "could not quiesce platform state writer $resource"
   done <<<"$resources"
   resources=$(kubectl get cronjob -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" \
@@ -634,7 +635,7 @@ quiesce_platform_state_writers() {
   while IFS= read -r resource; do
     [[ -n "$resource" ]] || continue
     kubectl patch "cronjob/${resource#*/}" -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" \
-      --type=merge -p '{"spec":{"suspend":true}}' >/dev/null \
+      --type=merge -p '{"spec":{"suspend":true}}' </dev/null >/dev/null \
       || die "could not suspend platform state schedule $resource"
   done <<<"$resources"
   kubectl delete job -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" \
@@ -882,7 +883,7 @@ delete_dynamic_gateway_resources() {
   while IFS= read -r name; do
     [[ -z "$name" ]] && continue
     kubectl delete "$resource_type" "$name" -n "$K8S_NAMESPACE" \
-      --context "$K8S_CONTEXT" --wait=true >/dev/null \
+      --context "$K8S_CONTEXT" --wait=true </dev/null >/dev/null \
       || die "could not delete $description $name"
     ok "Deleted $description $name"
   done <<<"$names"
@@ -986,7 +987,7 @@ uninstall_per_instance_gateways() {
       info "Uninstalling per-instance gateway release: $rel"
       # shellcheck disable=SC2086
       if helm uninstall "$rel" -n "$K8S_NAMESPACE" --kube-context "$K8S_CONTEXT" \
-          $hook_flag --wait --timeout="$timeout_flag" 2>&1; then
+          $hook_flag --wait --timeout="$timeout_flag" </dev/null 2>&1; then
         ok "Uninstalled $rel"
       elif $FULL; then
         die "could not uninstall per-instance gateway release $rel"
@@ -1020,131 +1021,7 @@ prepare_gateway_runtime_for_database_reset() {
   GATEWAY_RUNTIME_CLEANUP_DONE=true
 }
 
-if $FULL; then
-  instance_ip_types="$(gcloud sql instances describe "$TARGET_CLOUD_SQL_INSTANCE" \
-    --project="$TARGET_CLOUD_SQL_PROJECT" --format='value(ipAddresses.type)')" \
-    || die "Cloud SQL instance inspection failed; refusing to classify a transport/config failure as a credential failure"
-  prepare_gateway_runtime_for_database_reset
-  if [[ "$instance_ip_types" != *"PRIMARY"* ]]; then
-    if private_sql_writers_absent; then
-      $RESUME || die "Mattermost and Gitea are not running in $K8S_NAMESPACE, so the private Cloud SQL reset cannot run. A full teardown resets the platform state, agent store, Mattermost and Gitea databases before it removes Mattermost and Gitea; if an earlier run got that far, rerun with --resume to finish the remaining wipes."
-      info "Resuming: an earlier full teardown reset the Cloud SQL databases before removing Mattermost and Gitea"
-    else
-      $RESUME && die "--resume finishes a teardown whose Mattermost and Gitea are already gone, but they are still running in $K8S_NAMESPACE; rerun without --resume"
-      reset_platform_databases "$instance_ip_types"
-      info "Cloud SQL has no public IP; resetting application-owned databases through exact-target in-cluster credentials..."
-      reset_private_cloud_sql_databases
-    fi
-    PRIVATE_SQL_OWNER_RESET_DONE=true
-    ok "Private Cloud SQL owner reset completed before Helm uninstall"
-  elif platform_state_writers_absent; then
-    $RESUME || die "octogee-api is not installed in $K8S_NAMESPACE, so the platform state and agent store reset cannot run. A full teardown resets both databases before it removes the platform; if an earlier run got that far, rerun with --resume to finish the remaining wipes."
-    info "Resuming: an earlier full teardown reset the platform state and agent store databases"
-  else
-    reset_platform_databases "$instance_ip_types"
-  fi
-fi
-
-# ── 1. Helm uninstall + resource cleanup ─────────────────────────────────
-echo ""
-if $FULL && ! $GATEWAY_RUNTIME_CLEANUP_DONE; then
-  info "Quiescing glm-controller before per-instance Helm removal..."
-  quiesce_gateway_controller
-fi
-if $FORCE && [[ "$ENV" == "test" ]]; then
-  # Fast path for test --yes: force-delete gateway/app resources. --full
-  # has already requested deletion of the durable PVCs in step 1a.
-  info "Fast teardown (test + --yes)..."
-  if ! $GATEWAY_RUNTIME_CLEANUP_DONE; then
-    uninstall_per_instance_gateways 1m --no-hooks
-  fi
-  helm uninstall octogee -n "$K8S_NAMESPACE" \
-    --kube-context "$K8S_CONTEXT" --no-hooks --timeout=1m 2>/dev/null || true
-  kubectl delete deploy,statefulset,job --all -n "$K8S_NAMESPACE" --force --grace-period=0 2>/dev/null || true
-  kubectl delete pod --all -n "$K8S_NAMESPACE" --force --grace-period=0 2>/dev/null || true
-  if $FULL; then
-    ok "Fast teardown complete (PVCs deleted via step 1a; finalizers complete now that holders are gone)"
-  else
-    ok "Fast teardown complete (PVCs preserved)"
-  fi
-  FAST_DONE=true
-else
-  if ! $GATEWAY_RUNTIME_CLEANUP_DONE; then
-    uninstall_per_instance_gateways 2m
-  fi
-  info "Uninstalling Helm release 'octogee'..."
-  if helm status octogee -n "$K8S_NAMESPACE" \
-      --kube-context "$K8S_CONTEXT" >/dev/null 2>&1; then
-    helm uninstall octogee -n "$K8S_NAMESPACE" \
-      --kube-context "$K8S_CONTEXT" \
-      --wait --timeout=3m 2>&1
-    ok "Helm release uninstalled"
-  else
-    warn "No Helm release found — skipping"
-  fi
-
-  # Wait for pods to terminate (PVCs can't delete while pods are running)
-  info "Waiting for pods to terminate..."
-  kubectl wait --for=delete pod --all -n "$K8S_NAMESPACE" \
-    --timeout=90s 2>/dev/null || true
-  ok "Pods terminated"
-
-  echo ""
-  if $FULL; then
-    info "Durable PVC deletion requested; finalizers complete after Helm holders drain"
-  else
-    info "Preserving all PVCs"
-  fi
-fi
-
-if $FULL; then
-  echo ""
-  if ! $GATEWAY_RUNTIME_CLEANUP_DONE; then
-    info "Deleting dynamic gateway runtime identities retained outside Helm..."
-    cleanup_dynamic_gateway_runtime_identities
-  fi
-  verify_durable_pvcs_absent
-fi
-
-if [[ "${FAST_DONE:-}" != "true" ]]; then
-  echo ""
-  if $FULL; then
-    info "Preserving platform/static K8s secrets"
-  else
-    info "Preserving all K8s secrets"
-  fi
-
-  # ── 4. Namespace preserved ──────────────────────────────────────────────
-  info "Preserving namespace: $K8S_NAMESPACE"
-fi
-
-# ── 5. Full: Cloud SQL DBs ────────────────────────────────────────────────
-# 2026-05-14 incident: --full ran "successfully" on PROD + TEST but every DB
-# still had data afterward. Two silent-failure paths existed: (a) gcloud
-# read errors got swallowed by `|| echo ""`, then both passwords looked
-# empty, then the script took the "fresh env, skipping DB drop" path with
-# only a `warn`; (b) the `sleep 4` after launching cloud-sql-proxy didn't
-# actually verify the proxy was up and pointed at the right instance.
-#
-# Hardening below:
-#   * `sm_read` distinguishes "secret legitimately absent" (NOT_FOUND) from
-#     "gcloud failed for some other reason" — only the former is allowed.
-#   * The silent "fresh env" skip is gone. If --full is requested and either
-#     password is missing, the script dies with explicit guidance.
-#   * Private-only instances use the retained app credentials from the exact
-#     target namespace to drop app-owned databases, then verify each API
-#     recreation before any later environment cleanup.
-#   * Public-IP instances verify the proxy listener and process, authenticate
-#     both users, inventory the databases, and stop on every SQL error.
-if $FULL; then
-  echo ""
-  info "Resetting Cloud SQL databases ($MM_DB_NAME, $GITEA_DB_NAME)..."
-
-  if $PRIVATE_SQL_OWNER_RESET_DONE; then
-    info "Private Cloud SQL databases were reset through exact-target owner credentials before Helm uninstall"
-  else
-
-  # ── 5a. Secret reads — fail loud on anything that isn't a clean NOT_FOUND.
+prepare_public_ip_reset() {
   sm_read() {
     local secret_name="$1"
     local stderr_file
@@ -1209,30 +1086,153 @@ if $FULL; then
     exit 1
   fi
 
+  PROXY_BIN=$(command -v cloud-sql-proxy 2>/dev/null || \
+    ls /opt/homebrew/bin/cloud-sql-proxy 2>/dev/null || \
+    ls /opt/homebrew/share/google-cloud-sdk/bin/cloud-sql-proxy 2>/dev/null || \
+    echo "")
+  if [[ -z "$PROXY_BIN" ]] && command -v brew >/dev/null 2>&1; then
+    info "cloud-sql-proxy not found — installing via Homebrew..."
+    brew install cloud-sql-proxy >/dev/null 2>&1 && PROXY_BIN=$(command -v cloud-sql-proxy 2>/dev/null || echo "")
+    [[ -n "$PROXY_BIN" ]] && ok "cloud-sql-proxy installed: $PROXY_BIN"
+  fi
+  [[ -n "$PROXY_BIN" ]] || die "cloud-sql-proxy not found and --full requested. Install it (brew install cloud-sql-proxy) or run DB drops manually and rerun without --full."
+}
+
+if $FULL; then
   instance_ip_types="$(gcloud sql instances describe "$TARGET_CLOUD_SQL_INSTANCE" \
     --project="$TARGET_CLOUD_SQL_PROJECT" --format='value(ipAddresses.type)')" \
     || die "Cloud SQL instance inspection failed; refusing to classify a transport/config failure as a credential failure"
-
+  DATABASES_ALREADY_RESET=false
   if [[ "$instance_ip_types" != *"PRIMARY"* ]]; then
-    info "Cloud SQL has no public IP; resetting databases through the Cloud SQL Admin API..."
-    reset_database_through_api "$TARGET_CLOUD_SQL_INSTANCE" "$MM_DB_NAME"
-    info "Deleting Gitea token material invalidated by the database reset..."
-    remove_gitea_database_credentials
-    reset_database_through_api "$TARGET_CLOUD_SQL_INSTANCE" "$GITEA_DB_NAME"
-    echo ""
-    echo -e "  ${BOLD}Cloud SQL reset complete:${NC}"
-    echo -e "    ${GREEN}✅ Cloud SQL API confirmed both recreated databases are empty${NC}"
-  else
-    PROXY_BIN=$(command -v cloud-sql-proxy 2>/dev/null || \
-      ls /opt/homebrew/bin/cloud-sql-proxy 2>/dev/null || \
-      ls /opt/homebrew/share/google-cloud-sdk/bin/cloud-sql-proxy 2>/dev/null || \
-      echo "")
-    if [[ -z "$PROXY_BIN" ]] && command -v brew >/dev/null 2>&1; then
-      info "cloud-sql-proxy not found — installing via Homebrew..."
-      brew install cloud-sql-proxy >/dev/null 2>&1 && PROXY_BIN=$(command -v cloud-sql-proxy 2>/dev/null || echo "")
-      [[ -n "$PROXY_BIN" ]] && ok "cloud-sql-proxy installed: $PROXY_BIN"
+    if private_sql_writers_absent; then
+      $RESUME || die "Mattermost and Gitea are not running in $K8S_NAMESPACE, so the private Cloud SQL reset cannot run. A full teardown resets the platform state, agent store, Mattermost and Gitea databases before it removes Mattermost and Gitea; if an earlier run got that far, rerun with --resume to finish the remaining wipes."
+      DATABASES_ALREADY_RESET=true
+    elif $RESUME; then
+      die "--resume finishes a teardown whose Mattermost and Gitea are already gone, but they are still running in $K8S_NAMESPACE; rerun without --resume"
     fi
-    [[ -n "$PROXY_BIN" ]] || die "cloud-sql-proxy not found and --full requested. Install it (brew install cloud-sql-proxy) or run DB drops manually and rerun without --full."
+  else
+    prepare_public_ip_reset
+    if platform_state_writers_absent; then
+      $RESUME || die "octogee-api is not installed in $K8S_NAMESPACE, so the platform state and agent store reset cannot run. A full teardown resets both databases before it removes the platform; if an earlier run got that far, rerun with --resume to finish the remaining wipes."
+      DATABASES_ALREADY_RESET=true
+    fi
+  fi
+
+  request_pvc_deletion
+  prepare_gateway_runtime_for_database_reset
+  if $DATABASES_ALREADY_RESET; then
+    info "Resuming: an earlier full teardown already reset the databases that need the running platform"
+  else
+    reset_platform_databases "$instance_ip_types"
+  fi
+  if [[ "$instance_ip_types" != *"PRIMARY"* ]]; then
+    if ! $DATABASES_ALREADY_RESET; then
+      info "Cloud SQL has no public IP; resetting application-owned databases through exact-target in-cluster credentials..."
+      reset_private_cloud_sql_databases
+    fi
+    PRIVATE_SQL_OWNER_RESET_DONE=true
+    ok "Private Cloud SQL owner reset completed before Helm uninstall"
+  fi
+fi
+
+# ── 1. Helm uninstall + resource cleanup ─────────────────────────────────
+echo ""
+if $FULL && ! $GATEWAY_RUNTIME_CLEANUP_DONE; then
+  info "Quiescing glm-controller before per-instance Helm removal..."
+  quiesce_gateway_controller
+fi
+if $FORCE && [[ "$ENV" == "test" ]]; then
+  # Fast path for test --yes: force-delete gateway/app resources. --full
+  # has already requested deletion of the durable PVCs in step 1a.
+  info "Fast teardown (test + --yes)..."
+  if ! $GATEWAY_RUNTIME_CLEANUP_DONE; then
+    uninstall_per_instance_gateways 1m --no-hooks
+  fi
+  helm uninstall octogee -n "$K8S_NAMESPACE" \
+    --kube-context "$K8S_CONTEXT" --no-hooks --timeout=1m 2>/dev/null || true
+  kubectl delete deploy,statefulset,job --all -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" --force --grace-period=0 2>/dev/null || true
+  kubectl delete pod --all -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" --force --grace-period=0 2>/dev/null || true
+  if $FULL; then
+    ok "Fast teardown complete (PVCs deleted via step 1a; finalizers complete now that holders are gone)"
+  else
+    ok "Fast teardown complete (PVCs preserved)"
+  fi
+  FAST_DONE=true
+else
+  if ! $GATEWAY_RUNTIME_CLEANUP_DONE; then
+    uninstall_per_instance_gateways 2m
+  fi
+  info "Uninstalling Helm release 'octogee'..."
+  if helm status octogee -n "$K8S_NAMESPACE" \
+      --kube-context "$K8S_CONTEXT" >/dev/null 2>&1; then
+    helm uninstall octogee -n "$K8S_NAMESPACE" \
+      --kube-context "$K8S_CONTEXT" \
+      --wait --timeout=3m 2>&1
+    ok "Helm release uninstalled"
+  else
+    warn "No Helm release found — skipping"
+  fi
+
+  # Wait for pods to terminate (PVCs can't delete while pods are running)
+  info "Waiting for pods to terminate..."
+  kubectl wait --for=delete pod --all -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" \
+    --timeout=90s 2>/dev/null || true
+  ok "Pods terminated"
+
+  echo ""
+  if $FULL; then
+    info "Durable PVC deletion requested; finalizers complete after Helm holders drain"
+  else
+    info "Preserving all PVCs"
+  fi
+fi
+
+if $FULL; then
+  echo ""
+  if ! $GATEWAY_RUNTIME_CLEANUP_DONE; then
+    info "Deleting dynamic gateway runtime identities retained outside Helm..."
+    cleanup_dynamic_gateway_runtime_identities
+  fi
+  verify_durable_pvcs_absent
+fi
+
+if [[ "${FAST_DONE:-}" != "true" ]]; then
+  echo ""
+  if $FULL; then
+    info "Preserving platform/static K8s secrets"
+  else
+    info "Preserving all K8s secrets"
+  fi
+
+  # ── 4. Namespace preserved ──────────────────────────────────────────────
+  info "Preserving namespace: $K8S_NAMESPACE"
+fi
+
+# ── 5. Full: Cloud SQL DBs ────────────────────────────────────────────────
+# 2026-05-14 incident: --full ran "successfully" on PROD + TEST but every DB
+# still had data afterward. Two silent-failure paths existed: (a) gcloud
+# read errors got swallowed by `|| echo ""`, then both passwords looked
+# empty, then the script took the "fresh env, skipping DB drop" path with
+# only a `warn`; (b) the `sleep 4` after launching cloud-sql-proxy didn't
+# actually verify the proxy was up and pointed at the right instance.
+#
+# Hardening below:
+#   * `sm_read` distinguishes "secret legitimately absent" (NOT_FOUND) from
+#     "gcloud failed for some other reason" — only the former is allowed.
+#   * The silent "fresh env" skip is gone. If --full is requested and either
+#     password is missing, the script dies with explicit guidance.
+#   * Private-only instances use the retained app credentials from the exact
+#     target namespace to drop app-owned databases, then verify each API
+#     recreation before any later environment cleanup.
+#   * Public-IP instances verify the proxy listener and process, authenticate
+#     both users, inventory the databases, and stop on every SQL error.
+if $FULL; then
+  echo ""
+  info "Resetting Cloud SQL databases ($MM_DB_NAME, $GITEA_DB_NAME)..."
+
+  if $PRIVATE_SQL_OWNER_RESET_DONE; then
+    info "Private Cloud SQL databases were reset through exact-target owner credentials before Helm uninstall"
+  else
 
     if lsof -nP -iTCP:5433 -sTCP:LISTEN >/dev/null 2>&1; then
       holders=$(lsof -nP -iTCP:5433 -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {print $1"("$2")"}' | sort -u | tr '\n' ' ')
@@ -1352,7 +1352,6 @@ if $FULL; then
     echo -e "    ${GREEN}✅ $MM_DB_NAME — dropped + recreated empty${NC}"
     echo -e "    ${GREEN}✅ $GITEA_DB_NAME — dropped + recreated empty${NC}"
   fi
-  fi
 fi
 
 # ── 6. Secret Manager: preserve infra secrets, wipe per-user byok-* ──
@@ -1380,7 +1379,7 @@ if $FULL; then
     if confirm "Delete $byok_count byok-* secret(s) in Secret Manager (user BYOK keys)?"; then
       while read -r sm; do
         [[ -z "$sm" ]] && continue
-        gcloud secrets delete "$sm" --project="$FIREBASE_PROJECT" --quiet >/dev/null \
+        gcloud secrets delete "$sm" --project="$FIREBASE_PROJECT" --quiet </dev/null >/dev/null \
           || die "could not delete BYOK secret $sm in $FIREBASE_PROJECT"
         ok "Deleted byok secret: $sm"
       done <<< "$BYOK_SECRETS"
@@ -1427,7 +1426,7 @@ if $FULL; then
       while IFS=, read -r fn generation; do
         [[ -z "$fn" ]] && continue
         gcloud functions delete "$fn" --region="$REGION" \
-          --project="$FIREBASE_PROJECT" --quiet \
+          --project="$FIREBASE_PROJECT" --quiet </dev/null \
           || die "could not delete $generation Cloud Function $fn in $FIREBASE_PROJECT"
       done <<< "$FN_LIST"
       ok "Cloud Functions deleted (chat proxy preserved)"

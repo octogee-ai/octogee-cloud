@@ -17,7 +17,10 @@ import (
 	"testing"
 )
 
-const addressFile = ".scripttest-address"
+const (
+	addressFile = ".scripttest-address"
+	answersFile = ".scripttest-answers"
+)
 
 // Call is one invocation of a fake command.
 type Call struct {
@@ -196,10 +199,19 @@ func (s Script) Run(t testing.TB) Result {
 	for name, value := range environment {
 		command.Env = append(command.Env, name+"="+value)
 	}
-	command.Stdin = strings.NewReader(s.Stdin)
+	answers := filepath.Join(bin, answersFile)
+	if err := os.WriteFile(answers, []byte(s.Stdin), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdin, err := os.Open(answers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	command.Stdin = stdin
 	var stdout, stderr bytes.Buffer
 	command.Stdout, command.Stderr = &stdout, &stderr
-	err := command.Run()
+	err = command.Run()
 	var exit *exec.ExitError
 	if err != nil && !errors.As(err, &exit) {
 		t.Fatal(err)
@@ -255,7 +267,7 @@ func serve(t testing.TB, bin string, tools map[string]func(Call) Reply) func() [
 }
 
 // A fake command is a link to the test binary. It drains stdin, as a real remote command does, then asks the test for its reply.
-// A fake go leaves stdin alone, because scripts build a helper before they ask the operator a question.
+// It leaves the script's own stdin alone, because that holds the operator's answers to later questions.
 func init() {
 	if strings.HasSuffix(os.Args[0], ".test") {
 		return
@@ -268,13 +280,14 @@ func init() {
 	if err != nil {
 		os.Exit(126)
 	}
-	os.Exit(relay(string(address)))
+	os.Exit(relay(command, string(address)))
 }
 
-func relay(address string) int {
-	tool := filepath.Base(os.Args[0])
+func relay(command, address string) int {
 	var stdin []byte
-	if tool != "go" {
+	own, ownErr := os.Stat(filepath.Join(filepath.Dir(command), answersFile))
+	inherited, inheritedErr := os.Stdin.Stat()
+	if ownErr != nil || inheritedErr != nil || !os.SameFile(own, inherited) {
 		var err error
 		if stdin, err = io.ReadAll(os.Stdin); err != nil {
 			return 125
@@ -286,7 +299,7 @@ func relay(address string) int {
 	}
 	defer connection.Close()
 	directory, _ := os.Getwd()
-	call := Call{Tool: tool, Args: os.Args[1:], Stdin: string(stdin), Env: os.Environ(), Dir: directory}
+	call := Call{Tool: filepath.Base(os.Args[0]), Args: os.Args[1:], Stdin: string(stdin), Env: os.Environ(), Dir: directory}
 	var reply Reply
 	if json.NewEncoder(connection).Encode(call) != nil || json.NewDecoder(connection).Decode(&reply) != nil {
 		return 125

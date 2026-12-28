@@ -36,7 +36,10 @@ var pathField = regexp.MustCompile(`(?:\\.|[^.\\])+`)
 
 // labelAt reads a label with kubectl's rule: a backslash escapes one character, and a bare dot starts a new field.
 func labelAt(labels map[string]string, expression string) string {
-	fields := pathField.FindAllString(strings.TrimSuffix(strings.TrimPrefix(expression, "jsonpath={.metadata.labels."), "}"), -1)
+	for _, field := range []string{"labels", "annotations"} {
+		expression = strings.TrimPrefix(expression, "jsonpath={.metadata."+field+".")
+	}
+	fields := pathField.FindAllString(strings.TrimSuffix(expression, "}"), -1)
 	if len(fields) != 1 {
 		return ""
 	}

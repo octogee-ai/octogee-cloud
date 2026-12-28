@@ -125,7 +125,7 @@ func checkout(t testing.TB, files map[string]string) string {
 			t.Fatal(err)
 		}
 		entries, err := os.ReadDir(scripttest.Path(directory))
-		if err != nil {
+		if err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
 		for _, entry := range entries {
