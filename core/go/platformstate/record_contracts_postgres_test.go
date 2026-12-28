@@ -865,10 +865,32 @@ func TestPostgresExpirySweep(t *testing.T) {
 		}
 	}
 
+	// Other packages use the same database. Their transactions can hold back
+	// the snapshot horizon even though they never touch this schema.
+	waitForHorizon := func() {
+		t.Helper()
+		wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		query := Qualify("SELECT max(txid) < pg_snapshot_xmin(pg_current_snapshot()) FROM $schema.change_log", db.schema)
+		for {
+			var ready bool
+			must(t, db.pool.QueryRow(wait, query).Scan(&ready))
+			if ready {
+				return
+			}
+			select {
+			case <-wait.Done():
+				t.Fatal("PostgreSQL snapshot horizon did not advance past the change log entries")
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+
 	exec("DELETE FROM $schema.change_log")
 	entry := "INSERT INTO $schema.change_log (aggregate, record_key, filter_keys, committed_at) VALUES ('users', $1, '{}', $2)"
 	exec(entry, "old", int64(1))
 	exec(entry, "recent", now-ChangeLogRetentionMs)
+	waitForHorizon()
 	open, err := db.pool.Begin(ctx)
 	must(t, err)
 	defer func() { _ = open.Rollback(context.Background()) }()
@@ -885,6 +907,7 @@ func TestPostgresExpirySweep(t *testing.T) {
 	}
 	watermark := left("SELECT purged_through::text FROM $schema.change_log_retention")
 	must(t, open.Rollback(ctx))
+	waitForHorizon()
 
 	sweep(10, ExpirySweepResult{AccessGrants: 4, ModelBrokerUsageEvents: 1, SubscriptionFlows: 1, ConnectFlows: 1})
 	sweep(10, ExpirySweepResult{})
