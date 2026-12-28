@@ -9,22 +9,24 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
 type gatewayReleasePort struct {
 	*placementFixture
 	beforeAudit func()
+	build       fixedBuild
 }
 
 func newGatewayReleasePort(t *testing.T) *gatewayReleasePort {
 	t.Helper()
-	return &gatewayReleasePort{placementFixture: &placementFixture{t: t, db: postgresAdminFixture(t), now: 9_000_000}}
+	return &gatewayReleasePort{placementFixture: &placementFixture{t: t, db: postgresAdminFixture(t), now: 9_000_000}, build: fixedBuild{"imageRepository": "reg/octogee-gateway", "imageTag": "next"}}
 }
 
 func (p *gatewayReleasePort) call(method, path, body string) (int, map[string]any) {
 	p.t.Helper()
 	server := NewServer(ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) },
-		ReleaseAuthority: fixedBuild{"imageRepository": "reg/octogee-gateway", "imageTag": "next"},
+		ReleaseAuthority: p.build,
 		Auditor: &MutationAuditor{Store: p.db, Now: func() time.Time {
 			if fn := p.beforeAudit; fn != nil {
 				p.beforeAudit = nil
@@ -268,6 +270,86 @@ func TestPostgresGatewayReleaseWaitsForARunningComputer(t *testing.T) {
 				if status != 409 || body["reasonCode"] != "computer-park-unsettled" || after.DesiredStatus != "running" || after.DesiredRelease != 1 {
 					t.Fatalf("combined pause+release PATCH on running computer: %d %v, status=%s desired=%d", status, body, after.DesiredStatus, after.DesiredRelease)
 				}
+			}
+		})
+	}
+}
+
+func TestPostgresDeployAcceptsOnlyABuildAndItsOwner(t *testing.T) {
+	const id = "shared-canary"
+	sha := strings.Repeat("a", 40)
+	p := newGatewayReleasePort(t)
+	p.root(id, nil)
+	p.release(id, 1, "abc1234")
+	for _, body := range []string{
+		`{}`, `{"sourceSha":"deadbeef"}`, `{"sourceSha":"` + strings.ToUpper(sha) + `"}`,
+		`{"sourceSha":"` + sha + `","version":"v1.2.3"}`,
+		`{"sourceSha":"` + sha + `","environmentBuilderOwnerUid":""}`,
+		`{"sourceSha":"` + sha + `","environmentBuilderOwnerUid":"a/b"}`,
+		`{"sourceSha":"` + sha + `","environmentBuilderOwnerUid":7}`,
+	} {
+		if status, out := p.call("POST", "/gateways/"+id+"/deploy", body); status != 400 {
+			t.Errorf("%s: %d %v", body, status, out)
+		}
+	}
+	if root := p.gateway(id); root.LatestRelease != 1 || p.rollouts(id) != 0 {
+		t.Errorf("a refused deploy changed release %d", root.LatestRelease)
+	}
+}
+
+func TestPostgresAutomaticDeployYieldsToADurableRebuild(t *testing.T) {
+	const id, uid = "builder-gamma", "u-gamma"
+	deploy := func(p *gatewayReleasePort, owner string) (int, map[string]any) {
+		return p.call("POST", "/gateways/"+id+"/deploy", `{"sourceSha":"`+strings.Repeat("a", 40)+`","environmentBuilderOwnerUid":"`+owner+`"}`)
+	}
+	rebuild := func(p *gatewayReleasePort, origin, status string) {
+		p.operation("rebuild-1", placementRow{"kind": "migrate-user", "status": status, "origin": origin, "createdAt": 1, "inputUid": uid,
+			"input": placementRow{"uid": uid, "source": rebuildSource, "durableRebuild": true}})
+	}
+	for _, test := range []struct {
+		name, owner string
+		change      func(*gatewayReleasePort)
+		status      int
+	}{
+		{"its owner", uid, func(*gatewayReleasePort) {}, 202},
+		{"another owner", "u-delta", func(*gatewayReleasePort) {}, 409},
+		{"operator rebuild finished", uid, func(p *gatewayReleasePort) { rebuild(p, "operator", "succeeded") }, 409},
+		{"rebuild running", uid, func(p *gatewayReleasePort) { rebuild(p, "automatic", "running") }, 409},
+		{"earlier automatic rebuild", uid, func(p *gatewayReleasePort) { rebuild(p, "automatic", "succeeded") }, 202},
+		{"destination in preparation", uid, func(p *gatewayReleasePort) {
+			p.isolated("builder-next", uid, "gamma", placementRow{"createdAt": p.now - 1000})
+			p.runtime("builder-next", p.ready(), nil)
+			p.check(p.db.FleetRegistry.Patch(t.Context(), "builder-next", placementRow{"vmHome": placementRow{"durableRebuildCandidate": placementRow{"phase": "preparing", "uid": uid}}}, nil))
+		}, 409},
+		{"another OpenClaw build", uid, func(p *gatewayReleasePort) { p.build["openclawSourceSha"] = strings.Repeat("e", 40) }, 409},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := newGatewayReleasePort(t)
+			p.build["openclawSourceSha"] = strings.Repeat("d", 40)
+			p.user(uid, "gamma", "", nil)
+			p.isolated(id, uid, "gamma", nil)
+			p.runtime(id, p.ready(), nil)
+			live := placementRow{"imageRepository": "reg/octogee-gateway", "imageTag": "live", "openclawSourceSha": strings.Repeat("d", 40)}
+			p.check(p.db.Gateways.CreateInitialRelease(t.Context(), platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: live, PayloadHash: helm.CanonicalFingerprint(live)}))
+			p.beforeAudit = func() { test.change(p) }
+			if test.name == "another OpenClaw build" {
+				p.beforeAudit = nil
+				test.change(p)
+			}
+			status, out := deploy(p, test.owner)
+			if status != test.status {
+				t.Fatalf("deploy: %d %v", status, out)
+			}
+			if status != 202 {
+				if p.gateway(id).LatestRelease != 1 || p.rollouts(id) != 0 {
+					t.Error("a refused deploy added a release")
+				}
+				return
+			}
+			op, err := p.db.Journal.GetOperation(t.Context(), asString(out["operationId"]))
+			p.check(err)
+			if ptrStringValue(op.InputUID) != uid || op.Input["environmentRollout"] != true || ptrStringValue(op.Origin) != "automatic" {
+				t.Errorf("a rebuild cannot see this rollout: %+v", op)
 			}
 		})
 	}
