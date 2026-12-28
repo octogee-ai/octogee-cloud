@@ -7,6 +7,7 @@ const repoRoot = path.resolve(import.meta.dirname, "../../..");
 const EXTENSION_FILES = ["secrets.sh", "env.sh"];
 
 export const GO_BINARY = path.join(execFileSync("go", ["env", "GOROOT"], { encoding: "utf8" }).trim(), "bin/go");
+export const GO_CACHE = execFileSync("go", ["env", "GOCACHE"], { encoding: "utf8" }).trim();
 
 export type ScriptExtensions = Record<string, Record<string, string>>;
 

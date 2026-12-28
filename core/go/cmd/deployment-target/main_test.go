@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-const hostedRegistry = "../../../src/fixtures/deployment-targets.json"
+const hostedRegistry = "testdata/deployment-targets.json"
 
 type object = map[string]any
 
@@ -93,14 +93,14 @@ func TestAHostedTargetPrintsTheValuesReleaseAutomationReads(t *testing.T) {
 	lines := strings.Split(printed(t, hostedRegistry, "--environment=prod"), "\n")
 	for _, want := range []string{
 		"target_id=prod-central",
-		"kube_context=gke_octogee_us-central1_octogee-gateway",
-		"artifact_registry_repository=us-central1-docker.pkg.dev/octogee/octogee",
-		"cloud_sql_connection_name=octogee:us-central1:octogee-pg",
-		"cloud_sql_mattermost_password_secret_name=MM_DB_PASSWORD",
+		"kube_context=gke_example-production_east_example-cluster",
+		"artifact_registry_repository=east-docker.pkg.dev/example-production/images",
+		"cloud_sql_connection_name=example-production:east:example-pg",
+		"cloud_sql_mattermost_password_secret_name=CHAT_DB_PASSWORD",
 		"cloud_sql_point_in_time_recovery_enabled=false",
-		"cloud_sql_agent_store_database_name=octogee_agents_prod",
+		"cloud_sql_agent_store_database_name=example_agents_prod",
 		"customer_hosting_project_id=example-prod-hosting",
-		"kms_key_name=projects/octogee/locations/us-central1/keyRings/octogee-creds/cryptoKeys/integrations-at-rest",
+		"kms_key_name=projects/example-production/locations/east/keyRings/example-creds/cryptoKeys/integrations",
 		"network_policy_enforce_default_deny=false",
 		"network_policy_control_plane_cidr=",
 	} {
@@ -112,10 +112,10 @@ func TestAHostedTargetPrintsTheValuesReleaseAutomationReads(t *testing.T) {
 	if err := json.Unmarshal([]byte(printed(t, hostedRegistry, "--environment=prod", "--format=json")), &fields); err != nil {
 		t.Fatal(err)
 	}
-	if len(fields) != len(lines)-1 || fields["kube_context"] != "gke_octogee_us-central1_octogee-gateway" {
+	if len(fields) != len(lines)-1 || fields["kube_context"] != "gke_example-production_east_example-cluster" {
 		t.Errorf("JSON and line output differ: %v", fields)
 	}
-	refused(t, edited(t, func(_, prod, _ object) { prod["namespace"] = "octogee\nregion=elsewhere" }),
+	refused(t, edited(t, func(_, prod, _ object) { prod["namespace"] = "example\nregion=elsewhere" }),
 		"namespace contains a newline", "--environment=prod")
 }
 
@@ -139,12 +139,12 @@ func TestAnInstallWithoutHostedSettingsPrintsOnlyWhatItHas(t *testing.T) {
 func TestHelmValuesFollowTheTarget(t *testing.T) {
 	out := printed(t, hostedRegistry, "--helm", "--target=test-central")
 	for _, want := range []string{
-		"global:\n  deploymentTargetId: \"test-central\"\n  deploymentProjectId: \"octogee-test\"\n",
-		"projectRunner:\n  apiServerEgressCidrs: [\"10.128.0.87/32\",\"34.118.224.1/32\"]\ncloud-sql-proxy:\n",
-		"mattermost:\n  ingress:\n    staticIpName: \"mattermost-ip-test\"\n",
-		"    MM_URL: \"http://mattermost.octogee-test.svc.cluster.local:8065\"\n",
-		"  gcpServiceAccount: \"octogee-glm-controller@octogee-test.iam.gserviceaccount.com\"\n",
-		"  workloadIdentityProject: \"octogee-test\"\n",
+		"global:\n  deploymentTargetId: \"test-central\"\n  deploymentProjectId: \"example\"\n",
+		"projectRunner:\n  apiServerEgressCidrs: [\"10.0.0.87/32\",\"10.200.0.1/32\"]\ncloud-sql-proxy:\n",
+		"mattermost:\n  ingress:\n    staticIpName: \"chat-ip-test\"\n",
+		"    MM_URL: \"http://mattermost.example.svc.cluster.local:8065\"\n",
+		"  gcpServiceAccount: \"octogee-glm-controller@example.iam.gserviceaccount.com\"\n",
+		"  workloadIdentityProject: \"example\"\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in\n%s", want, out)
@@ -171,24 +171,24 @@ func TestARegistryThatCouldMixUpInstallsIsRefused(t *testing.T) {
 		"Active deployment target prod-central belongs to prod": func(document, _, _ object) {
 			document["activeTargets"].(object)["test"] = "prod-central"
 		},
-		"Active deployment target test-central must be active": func(_, _, test object) { test["lifecycle"] = "frozen" },
-		"prod and test share Firebase project octogee":         func(_, _, test object) { test["firebaseProjectId"] = "octogee" },
-		"prod and test share cluster namespace octogee/octogee": func(_, _, test object) {
-			test["clusterProjectId"], test["namespace"] = "octogee", "octogee"
+		"Active deployment target test-central must be active":    func(_, _, test object) { test["lifecycle"] = "frozen" },
+		"prod and test share Firebase project example-production": func(_, _, test object) { test["firebaseProjectId"] = "example-production" },
+		"prod and test share cluster namespace example-production/example-production": func(_, _, test object) {
+			test["clusterProjectId"], test["namespace"] = "example-production", "example-production"
 		},
 		"promotionSourceTargetId does not exist: gone": func(_, prod, _ object) { prod["promotionSourceTargetId"] = "gone" },
 		"promotionSourceTargetId must belong to test":  func(_, prod, _ object) { prod["promotionSourceTargetId"] = "prod-central" },
 		"promotionSourceTargetId is only valid for prod": func(_, _, test object) {
 			test["promotionSourceTargetId"] = "prod-central"
 		},
-		"test-central ingress identity workspace-api-ip is already used by prod-central.edgeStaticIpName": func(_, _, test object) {
-			test["clusterProjectId"] = "octogee"
+		"test-central ingress identity edge-ip is already used by prod-central.edgeStaticIpName": func(_, _, test object) {
+			test["clusterProjectId"] = "example-production"
 		},
 		"either four distinct identities or one shared edge identity": func(_, prod, _ object) {
 			ingress(prod)["giteaStaticIpName"] = ingress(prod)["edgeStaticIpName"]
 		},
 		"customerHostingProjectId is invalid":                      func(_, _, test object) { test["customerHostingProjectId"] = "No Project" },
-		"customerHostingProjectId must be isolated":                func(_, _, test object) { test["customerHostingProjectId"] = "octogee" },
+		"customerHostingProjectId must be isolated":                func(_, _, test object) { test["customerHostingProjectId"] = "example-production" },
 		"customerHostingProjectId is already used by prod-central": func(_, _, test object) { test["customerHostingProjectId"] = "example-prod-hosting" },
 		"cloudSql.pointInTimeRecoveryEnabled must be a boolean": func(_, _, test object) {
 			test["cloudSql"].(object)["pointInTimeRecoveryEnabled"] = "yes"
