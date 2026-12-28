@@ -82,8 +82,9 @@ export function postgresBundle({ root, published, sourceSha, previousObject, pre
     ...[MANIFEST, "pnpm-workspace.yaml", "pnpm-lock.yaml"].map(name => ({ from: join(ROOT, name), to: name })),
     { from: join(ROOT, "vendor/picomatch"), to: "vendor/picomatch" },
     ...[MANIFEST, "tsconfig.json", "types", "server"].map(name => ({ from: join(ROOT, "shared", name), to: `shared/${name}` })),
-    ...[MANIFEST, "tsconfig.json", "qualify-agent-store-routines.mjs", "src"].map(name => ({ from: join(ROOT, "core", name), to: `core/${name}` })),
+    ...[MANIFEST, "tsconfig.json", "src", "go"].map(name => ({ from: join(ROOT, "core", name), to: `core/${name}` })),
     ...[MANIFEST, "vitest.config.ts", "test-setup", "specs/openclaw-state-pin-roll.spec.ts", "specs/builder-memory-native.spec.ts"].map(name => ({ from: join(ROOT, "tests", name), to: `tests/${name}` })),
+    { from: join(ROOT, "fleet-controller/go"), to: "fleet-controller/go" },
     { from: join(ROOT, "gateway/openclaw-tarball/current.json"), to: "gateway/openclaw-tarball/current.json" },
     { from: join(ROOT, "gateway/openclaw.isolated.template.json"), to: "gateway/openclaw.isolated.template.json" },
     ...qualifyFiles(["postgres.cloudbuild.yaml", "start-postgres.sh", "qualify-postgres.sh", "fetch-published-tarballs.sh"]),
@@ -150,7 +151,7 @@ export function writeNativeDdl(checkout, sourceSha, directory, run) {
   const head = run("git", ["-C", checkout, "rev-parse", "HEAD"]).trim();
   const dirty = run("git", ["-C", checkout, "status", "--porcelain"]).trim();
   if (head !== sourceSha || dirty) throw new Error(`The OpenClaw checkout must be clean at --source-sha ${sourceSha}; it is ${head}${dirty ? " with uncommitted changes" : ""}`);
-  const ddl = run(process.execPath, [join(ROOT, "core/qualify-agent-store-routines.mjs"), "--emit-ddl", checkout]);
+  const ddl = run("go", ["-C", join(ROOT, "fleet-controller/go"), "run", "./cmd/qualify-store-catalog", "emit-ddl", checkout]);
   const file = join(directory, "native-ddl.json");
   writeFileSync(file, ddl);
   return file;

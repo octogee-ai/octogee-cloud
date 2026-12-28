@@ -125,7 +125,7 @@ func writeCheckout(t *testing.T, root, scheduler string) {
 func TestRunsEveryDatabaseSuiteOnAPrivateServer(t *testing.T) {
 	run := checkDatabase(t, func(*database) {})
 	run.Succeeded(t)
-	run.Ordered(t, "git init", "corepack pnpm", "--emit-ddl", "--write", "git diff --exit-code", "npm test --", "octogee_ci_pin_roll")
+	run.Ordered(t, "git init", "corepack pnpm", "emit-ddl", "npm test --", "octogee_ci_pin_roll", "go test -race")
 	var specs, ran []string
 	err := filepath.WalkDir(scripttest.Path("core/src"), func(path string, _ fs.DirEntry, err error) error {
 		if strings.HasSuffix(path, ".integration.spec.ts") {
@@ -162,7 +162,7 @@ func TestRunsEveryDatabaseSuiteOnAPrivateServer(t *testing.T) {
 			t.Errorf("the suites of %s did not run", module)
 		}
 	}
-	fleet := run.Matching("go test", "./internal/controller")
+	fleet := run.Matching("go test", "./internal/controller", "./cmd/qualify-store-catalog")
 	if len(fleet) != 1 || fleet[0].Getenv("OCTOGEE_TEST_RESET_HOST") != filepath.Join(run.directory, "socket") || len(run.Matching("createdb", "octogee_ci_reset")) != 1 {
 		t.Errorf("the reset script has no database of its own: %v", fleet)
 	}
@@ -200,7 +200,7 @@ func TestReportsEveryDatabaseFailureAndStillStopsTheServer(t *testing.T) {
 	}{
 		"superuser":         {func(d *database) { d.role = "f" }, "non-superuser", false},
 		"unprepared source": {func(d *database) { d.fails = "corepack" }, "corepack", false},
-		"catalog drift":     {func(d *database) { d.fails = "git diff" }, "Qualified Native catalog drift", true},
+		"no native schemas": {func(d *database) { d.fails = "emit-ddl" }, "emit-ddl", false},
 		"suite failure":     {func(d *database) { d.fails = "./internal/adminapi" }, "Go fleet PostgreSQL integration failed", true},
 		"scheduler wording": {func(d *database) { d.scheduler = "`Cron migration is ${row.status}`" }, "no longer produces", true},
 		"pin roll failure":  {func(d *database) { d.fails = "openclaw-state-pin-roll.spec.ts" }, "PostgreSQL state pin-roll failed", true},
@@ -234,7 +234,7 @@ func TestStartsTheServerAsPostgresWhenRunByRoot(t *testing.T) {
 func TestKeepsOnlyACompletePinnedCheckoutInTheCache(t *testing.T) {
 	pin := nodetest.Decode[struct{ SourceSha string }](t, nodetest.Read(t, scripttest.Path("gateway/openclaw-tarball/current.json")))
 	cache := t.TempDir()
-	cached := func(d *database) { d.cache, d.args = cache, []string{"--only=go-other"} }
+	cached := func(d *database) { d.cache, d.args = cache, []string{"--only=go-fleet"} }
 	entries := func() []string {
 		found, err := os.ReadDir(cache)
 		if err != nil {
@@ -259,7 +259,7 @@ func TestKeepsOnlyACompletePinnedCheckoutInTheCache(t *testing.T) {
 	}
 	reused := checkDatabase(t, cached)
 	reused.Succeeded(t).Never(t, "corepack")
-	if len(reused.Matching("--emit-ddl "+filepath.Join(cache, pin.SourceSha))) != 1 {
+	if len(reused.Matching("emit-ddl "+filepath.Join(cache, pin.SourceSha))) != 1 {
 		t.Error("the cached checkout was not used")
 	}
 }

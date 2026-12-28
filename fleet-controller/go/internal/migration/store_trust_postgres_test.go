@@ -109,6 +109,7 @@ func TestPostgresStoreHandoffRefusesPlantedObjects(t *testing.T) {
 		"external partition":      "CREATE TABLE planted (id int) PARTITION BY RANGE (id); CREATE TABLE $AUX.part PARTITION OF planted DEFAULT",
 		"external child":          "CREATE TABLE $AUX.child () INHERITS (schema_meta)",
 		"changed projection":      "DROP TABLE IF EXISTS memory_index_chunks_vec CASCADE; CREATE TABLE memory_index_chunks_vec (embedding public.vector(1536), embedding_bits bit(1536) GENERATED ALWAYS AS (CASE WHEN public.vector_norm(embedding) > 1 THEN public.binary_quantize(embedding)::bit(1536) ELSE NULL END) STORED)",
+		"oversized projection":    "DROP TABLE IF EXISTS memory_index_chunks_vec CASCADE; CREATE TABLE memory_index_chunks_vec (embedding public.vector(16000), embedding_bits bit(16001) GENERATED ALWAYS AS (CASE WHEN public.vector_norm(embedding) > 0 THEN public.binary_quantize(embedding)::bit(16001) ELSE NULL END) STORED)",
 		"changed index predicate": "DROP TABLE IF EXISTS cache_entries CASCADE; CREATE TABLE cache_entries (scope text, key text, expires_at bigint); CREATE INDEX idx_agent_cache_expiry ON cache_entries (scope, expires_at, key) WHERE expires_at IS NULL",
 	})
 	for name, setup := range map[string]string{
