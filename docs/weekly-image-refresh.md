@@ -56,7 +56,8 @@ Read the diff, then run what covers it:
 
 ```bash
 node --test scripts/ci/weekly-image-refresh.test.mjs
-pnpm --filter @octogee/scripts exec vitest run __tests__/gateway-base-image.spec.ts __tests__/octogee-node-base-dockerfiles.spec.ts __tests__/ci-image-build.spec.ts
+go -C scripts/go test -count=1 -run BuilderToolchain ./gateway
+pnpm --filter @octogee/scripts exec vitest run __tests__/octogee-node-base-dockerfiles.spec.ts __tests__/ci-image-build.spec.ts
 (cd gateway-supervisor/go && go test ./internal/toolchainhydrator/)
 ```
 

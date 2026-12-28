@@ -17,7 +17,6 @@
     "tests/specs/entrypoint-gateway-token.spec.ts": 4,
     "tests/specs/gateway-entrypoint-scripts.spec.ts": 1,
     "tests/specs/gateway-entrypoint.spec.ts": 10,
-    "tests/specs/isolated-base-inputs.spec.ts": 1,
     "tests/specs/openclaw-template-default-model.spec.ts": 2
   }
 }

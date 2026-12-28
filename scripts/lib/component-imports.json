@@ -19,7 +19,6 @@
     "tests/specs/openclaw-wire-core.spec.ts -> shared",
     "tests/specs/openclaw-workshop-native.spec.ts -> core",
     "tests/specs/osv-scanner-ignore-policy.spec.ts -> scripts",
-    "tests/specs/stamp-claude-first-run.spec.ts -> gateway",
     "tests/specs/usage-log-line.spec.ts -> core",
     "tests/test-setup/user-entitlements.ts -> shared"
   ]
