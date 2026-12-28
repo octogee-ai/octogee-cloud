@@ -1974,8 +1974,11 @@ func profileExpiredInStore(store map[string]any, profileID string, nowMs int64) 
 
 func readSubscriptionProfiles(ctx context.Context, storeReader byosubsyncback.NodeStoreReader, agentDir string) (store, profiles map[string]any, err error) {
 	raw, err := storeReader.ReadAuthProfileStore(ctx, agentDir)
-	if err != nil || raw == nil || json.Unmarshal([]byte(*raw), &store) != nil {
+	if err != nil || raw == nil {
 		return nil, nil, err
+	}
+	if err := json.Unmarshal([]byte(*raw), &store); err != nil {
+		return nil, nil, fmt.Errorf("auth profile store: %w", err)
 	}
 	return store, asMap(store["profiles"]), nil
 }
@@ -2082,10 +2085,18 @@ func reconcileOpenClawProfiles(
 		agentDir := filepath.Join(openclawDir, "agents", targetAgentID, "agent")
 		switch item.Provider {
 		case "anthropic":
+			nextStore, err := buildClaudeCliAuthProfilesStore(item.Credential, nowMs)
+			if err != nil {
+				return nil, errors.New("profile restoration failed")
+			}
+			existingRaw, err := storeReader.ReadAuthProfileStore(ctx, agentDir)
+			if err != nil {
+				return nil, err
+			}
+			if err := storeReader.WriteAuthProfileStore(ctx, agentDir, mergeAuthProfileStore(existingRaw, nextStore)); err != nil {
+				return nil, err
+			}
 			if trimmed := strings.TrimSpace(item.Credential); strings.HasPrefix(trimmed, "{") {
-				if _, err := parseClaudeCliSsoCredential(trimmed); err != nil {
-					return nil, errors.New("profile restoration failed")
-				}
 				var parsed any
 				_ = json.Unmarshal([]byte(trimmed), &parsed)
 				pretty, _ := json.MarshalIndent(parsed, "", "  ")
@@ -2103,17 +2114,6 @@ func reconcileOpenClawProfiles(
 					return nil, err
 				}
 				_ = os.Chmod(nativePath, 0o600)
-			}
-			nextStore, err := buildClaudeCliAuthProfilesStore(item.Credential, nowMs)
-			if err != nil {
-				return nil, errors.New("profile restoration failed")
-			}
-			existingRaw, err := storeReader.ReadAuthProfileStore(ctx, agentDir)
-			if err != nil {
-				return nil, err
-			}
-			if err := storeReader.WriteAuthProfileStore(ctx, agentDir, mergeAuthProfileStore(existingRaw, nextStore)); err != nil {
-				return nil, err
 			}
 		case "openai", "google":
 			if item.Provider == "openai" {
