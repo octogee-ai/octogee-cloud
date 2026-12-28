@@ -243,6 +243,9 @@ Keep Shared exec and process denied.
   This is operator-supplied evidence and needs independent review. Existing
   receipt files must already contain the matching identities. Supply the
   tenant and supplemental observations required by the live suite as well.
+  Set `pt1.tenantBSandboxIp` in the `--probe-file` unless Tenant B's sandbox
+  name resolves inside Tenant A's sandbox. A name that does not resolve proves
+  nothing about the network, so the run fails.
 
   ```bash
   node scripts/ops/qualify-openshell-canary.mjs qualify \

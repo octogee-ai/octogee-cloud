@@ -206,6 +206,24 @@ func TestCanaryBindsALiveRunToTheObservedDeployment(t *testing.T) {
 	}
 }
 
+func TestAStoppedSuiteLeavesNoBinaryBehind(t *testing.T) {
+	t.Parallel()
+	for signal, exit := range map[string]int{"INT": 130, "TERM": 143} {
+		var binary string
+		run := scripttest.Script{Path: scripttest.Path("scripts/ops/qualify-openshell.sh"), Tools: map[string]func(scripttest.Call) scripttest.Reply{"go": func(call scripttest.Call) scripttest.Reply {
+			binary = call.Flag("-o")
+			if err := os.WriteFile(binary, []byte("#!/bin/sh\nkill -"+signal+" $PPID\n"), 0o700); err != nil {
+				return scripttest.Fail(err.Error())
+			}
+			return scripttest.Reply{}
+		}}}
+		result := run.Run(t)
+		if _, err := os.Stat(filepath.Dir(binary)); result.Exit != exit || !os.IsNotExist(err) {
+			t.Errorf("SIG%s: exit %d, and the build directory gave %v", signal, result.Exit, err)
+		}
+	}
+}
+
 func TestCanaryRefusesUnsafeArguments(t *testing.T) {
 	t.Parallel()
 	with := func(args ...string) []string { return append(append([]string{"qualify"}, identity...), args...) }

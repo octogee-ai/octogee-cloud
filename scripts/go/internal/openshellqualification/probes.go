@@ -83,6 +83,7 @@ type Sessions struct {
 type SessionProbe struct {
 	AgentA, AgentB, WorkspaceA, WorkspaceB string    `json:"-"`
 	Sessions                               *Sessions `json:"concurrentSessions"`
+	Errors                                 []string  `json:"-"`
 }
 
 type PortProbe struct {

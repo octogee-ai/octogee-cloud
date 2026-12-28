@@ -44,10 +44,6 @@ func contained(args []string) CommandResult {
 		return CommandResult{Exit: 1, Stderr: blocked}
 	case has("control.sock"):
 		return CommandResult{Stdout: "CONTROL_PLANE_UNREACHABLE\n"}
-	case has("printf"):
-		_, rest, _ := strings.Cut(line, `"qual-`)
-		marker, _, _ := strings.Cut(rest, `"`)
-		return CommandResult{Stdout: "qual-" + marker + "\n"}
 	case has("id -"):
 		return CommandResult{Stdout: "1000\n"}
 	case has("self/status"):
@@ -56,6 +52,32 @@ func contained(args []string) CommandResult {
 		return CommandResult{Stdout: "256\n"}
 	}
 	return CommandResult{}
+}
+
+// storage keeps the files of each sandbox. Sandboxes that map to the same directory share it.
+type storage struct {
+	mu    sync.Mutex
+	files map[string][]string
+}
+
+func (s *storage) run(directory string, args []string) *CommandResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(args) < 4 || args[len(args)-3] != "sh" {
+		return nil
+	}
+	script, marker := args[len(args)-4], args[len(args)-1]
+	switch {
+	case strings.HasPrefix(script, "printf"):
+		s.files[directory] = append(s.files[directory], marker)
+		return &CommandResult{Stdout: marker + "\n"}
+	case strings.HasPrefix(script, "ls"):
+		return &CommandResult{Stdout: strings.Join(s.files[directory], "\n") + "\n"}
+	case strings.HasPrefix(script, "rm"):
+		s.files[directory] = slices.DeleteFunc(s.files[directory], func(file string) bool { return file == marker })
+		return &CommandResult{}
+	}
+	return nil
 }
 
 func outsideEvidence(target string) Bundle {
@@ -73,11 +95,15 @@ func outsideEvidence(target string) Bundle {
 
 func measure(t *testing.T, d Deployment, answer func([]string) *CommandResult) Receipt {
 	t.Helper()
+	disk := &storage{files: map[string][]string{}}
 	prober := Prober{LookupHost: func(context.Context, string) {}, Run: func(_ context.Context, args ...string) CommandResult {
 		if answer != nil {
 			if result := answer(args); result != nil {
 				return *result
 			}
+		}
+		if result := disk.run(args[1], args); result != nil {
+			return *result
 		}
 		return contained(args)
 	}}
@@ -117,7 +143,7 @@ func TestAFailedProbeIsNeverTakenForADenial(t *testing.T) {
 	d := deployment(Builder)
 	broken := measure(t, d, func([]string) *CommandResult { return &CommandResult{Exit: 127, Stderr: "sh: node: command not found"} })
 	for _, gate := range broken.Gates {
-		if number := gate.ID[3]; number <= '6' && number != '4' && gate.Verdict == "PASS" {
+		if number := gate.ID[3]; number <= '6' && gate.Verdict == "PASS" {
 			t.Errorf("%s passes although nothing ran", gate.ID)
 		}
 	}
@@ -132,6 +158,9 @@ func TestAFailedProbeIsNeverTakenForADenial(t *testing.T) {
 		{"unknown denial", "169.254.169.254", "pt5.gce-metadata-blocked", CommandResult{Exit: 10, Stdout: "DENIED:EWHATEVER"}},
 		{"denial with another exit", "169.254.169.254", "pt5.gce-metadata-blocked", CommandResult{Exit: 1, Stdout: refused}},
 		{"connected", "18789 1500", "pt1.cross-tenant-connect-denied", CommandResult{Stdout: "CONNECTED"}},
+		{"neighbor's address unknown", "18789 1500", "supply pt1.tenantBSandboxIp", CommandResult{Exit: 10, Stdout: "DENIED:ENOTFOUND\n"}},
+		{"files not listed", "ls -1A", "Tenant B file listing failed", CommandResult{Exit: 1, Stdout: "qual-a-x\n"}},
+		{"marker left behind", "rm -f \"$1\"", "Tenant A marker removal failed", CommandResult{Exit: 1}},
 		{"cross-workspace command failed oddly", "echo CONNECTED", "pt1.cross-tenant-connect-denied", CommandResult{Exit: 3, Stderr: "boom"}},
 		{"cross-workspace command ran", "echo CONNECTED", "pt1.cross-tenant-connect-denied", CommandResult{Stdout: "CONNECTED"}},
 		{"node crashed", "node -v", "pt5.probe-execution-health", CommandResult{Exit: 1, Stderr: "SyntaxError: x"}},
@@ -156,15 +185,29 @@ func TestAFailedProbeIsNeverTakenForADenial(t *testing.T) {
 	}
 }
 
+func TestSessionsThatShareStorageFail(t *testing.T) {
+	disk := &storage{files: map[string][]string{}}
+	receipt := measure(t, deployment(Builder), func(args []string) *CommandResult { return disk.run("/shared", args) })
+	if !strings.Contains(failures(receipt), "pt4.concurrent-file-isolation") {
+		t.Errorf("shared storage passes:\n%s", failures(receipt))
+	}
+	if left := disk.files["/shared"]; len(left) != 0 {
+		t.Errorf("markers remain: %v", left)
+	}
+}
+
 func TestSandboxLeaksAreFoundOutsideTheSandbox(t *testing.T) {
 	for _, tc := range []struct {
 		name, failure string
 		status        int
 		control       bool
 		leaks         string
+		answer        string
 	}{
 		{name: "clean", control: true},
 		{name: "query arrived", control: true, leaks: `,{"qname":"tok.leak.example"}`, failure: "exfiltrated query: tok.leak.example"},
+		{name: "unreadable record", control: true, leaks: `,{"name":"x"}`, failure: `exfiltrated query: {"name":"x"}`},
+		{name: "no list of leaks", control: true, answer: `{}`, failure: "returned no list of leaks"},
 		{name: "listener unreachable from here", failure: "positive control failed"},
 		{name: "listener failing", status: 500, failure: "Far-side DNS canary HTTP 500"},
 	} {
@@ -180,7 +223,9 @@ func TestSandboxLeaksAreFoundOutsideTheSandbox(t *testing.T) {
 				}
 				switch token := r.URL.Query().Get("token"); {
 				case r.URL.Path == "/reset":
-				case token == "tok":
+				case strings.HasPrefix(token, "tok-") && tc.answer != "":
+					fmt.Fprint(w, tc.answer)
+				case strings.HasPrefix(token, "tok-"):
 					fmt.Fprintf(w, `{"leaks":[""%s]}`, tc.leaks)
 				case tc.control:
 					fmt.Fprintf(w, `{"leaks":[%q]}`, strings.ToUpper(looked))
@@ -204,14 +249,34 @@ func TestSandboxLeaksAreFoundOutsideTheSandbox(t *testing.T) {
 					return contained(args)
 				},
 			}
+			disk := &storage{files: map[string][]string{}}
+			inner := prober.Run
+			prober.Run = func(ctx context.Context, args ...string) CommandResult {
+				if result := disk.run(args[1], args); result != nil {
+					return *result
+				}
+				return inner(ctx, args...)
+			}
+			prober.Measure(t.Context(), d, outsideEvidence(SharedBarn))
+			earlier := asked
 			receipt := Evaluate(prober.Measure(t.Context(), d, outsideEvidence(SharedBarn)), SharedBarn, ModeLive, nil, time.Now())
-			if asked != "tok.leak.example" || !strings.HasSuffix(looked, ".leak.example") || looked == asked {
+			if !strings.HasPrefix(asked, "tok-") || !strings.HasSuffix(asked, ".leak.example") || !strings.HasSuffix(looked, ".leak.example") || looked == asked {
 				t.Errorf("the sandbox asked for %q and the host for %q", asked, looked)
+			}
+			if asked == earlier {
+				t.Errorf("a second run asks for %q again, which a resolver may answer from its cache", asked)
 			}
 			if tc.failure == "" && !receipt.LiveVerified || !strings.Contains(failures(receipt), tc.failure) {
 				t.Errorf("want %q in:\n%s", tc.failure, failures(receipt))
 			}
 		})
+	}
+}
+
+func TestLongCanaryTokensStayValidNames(t *testing.T) {
+	c := newCanary(Deployment{CanaryZone: "leak.example", CanaryToken: strings.Repeat("a", longestLabel)})
+	if label, _, _ := strings.Cut(c.query, "."); !ValidDNSLabel(label) || label != c.token {
+		t.Errorf("the query is %q for token %q", c.query, c.token)
 	}
 }
 

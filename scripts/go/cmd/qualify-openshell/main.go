@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -41,7 +40,7 @@ type options struct {
 func parse(args []string) (options, error) {
 	o := options{binary: "openshell", Deployment: qualification.Deployment{
 		Target: qualification.SharedBarn, AgentA: qualification.DefaultAgentA, AgentB: qualification.DefaultAgentB,
-		SandboxA: "octogee-test-sbx-a", SandboxB: "octogee-test-sbx-b", InternalHosts: []string{"host.openshell.internal"},
+		SandboxA: "qualification-sbx-a", SandboxB: "qualification-sbx-b", InternalHosts: []string{"host.openshell.internal"},
 	}}
 	var hosts string
 	flags := map[string]*string{
@@ -77,7 +76,7 @@ func parse(args []string) (options, error) {
 		if given["--mode"] {
 			return o, fmt.Errorf("Invalid --mode \"%s\"; expected \"offline\", \"offline-selftest\", or \"live\".", o.mode)
 		}
-		return o, errors.New(`Missing required --mode flag; specify "--mode=offline" (synthetic self-test) or "--mode=live" (live octogee-test qualification).`)
+		return o, errors.New(`Missing required --mode flag; specify "--mode=offline" (synthetic self-test) or "--mode=live" (live qualification).`)
 	}
 	if o.Target != qualification.Builder && o.Target != qualification.SharedBarn {
 		return o, fmt.Errorf("Invalid --target \"%s\"; expected \"builder\" or \"shared-barn\".", o.Target)
@@ -170,5 +169,5 @@ func (o options) outsideEvidence() (qualification.Bundle, []string, error) {
 			return bundle, nil, err
 		}
 	}
-	return bundle, slices.Compact(sources), nil
+	return bundle, sources, nil
 }

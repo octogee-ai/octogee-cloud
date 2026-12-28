@@ -92,13 +92,14 @@ func TestOperatorEvidenceCannotReplaceMeasurements(t *testing.T) {
 		"--mode=live", "--target=builder",
 		"--policy-file", file("policy.yaml", "landlock:\n  compatibility: hard_requirement\n"),
 		"--config-file", file("openclaw.json", `{"plugins":{"entries":{"openshell":{"config":{"autoProviders":false,"mode":"mirror"}}}},"tools":{"elevated":{"enabled":false}},"commands":{"config":false,"plugins":0,"mcp":null,"bash":false}}`),
-		"--probe-file", file("probe.json", `{"pt7":{"eraseUserVerified":true},"pt5":{"egressDefaultDenyEnforced":true}}`),
+		"--probe-file", file("probe.json", `{"pt7":{"eraseUserVerified":true},"pt5":{"egressDefaultDenyEnforced":true},"pt9":{"forbiddenAdminToolsDenied":[{"denied":true},{"denied":true},{"denied":true}]}}`),
 	}, &stdout, refusing)
 	if err != nil || passed {
 		t.Fatal(passed, err)
 	}
 	for _, want := range []string{
-		`"pt5.egressDefaultDenyEnforced",` + "\n    " + `"pt7.eraseUserVerified"`,
+		`"pt5.egressDefaultDenyEnforced",` + "\n    " + `"pt7.eraseUserVerified",` + "\n    " + `"pt9.forbiddenAdminToolsDenied"`,
+		"unprobed required forbidden tools [gateway, plugins, secrets]",
 		"Privileged command(s) enabled or omitted: commands.plugins, commands.mcp, commands.restart.",
 	} {
 		if !strings.Contains(stdout.String(), want) {

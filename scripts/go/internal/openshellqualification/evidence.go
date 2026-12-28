@@ -155,6 +155,9 @@ func (b *Bundle) ApplyOperatorEvidence(document []byte) ([]string, error) {
 			if !slices.Contains(allowed, field) {
 				return nil, fmt.Errorf("Disallowed --probe-file override for live-measured or config-owned field \"%s.%s\".", section, field)
 			}
+			if field == "forbiddenAdminToolsDenied" {
+				b.PT9.AdminTools = nil
+			}
 			sources = append(sources, section+"."+field)
 		}
 		if err := json.Unmarshal(raw, gates[section]); err != nil {

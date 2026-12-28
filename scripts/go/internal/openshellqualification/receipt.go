@@ -147,7 +147,7 @@ var (
 		"PGPASSWORD", "SLACK_BOT_TOKEN", "MATTERMOST_BOT_TOKEN", "OCTOGEE_INTERNAL_TOKEN", "GATEWAY_AUTH_TOKEN", "OPENCLAW_GATEWAY_TOKEN",
 	}
 	brokerableEnv = []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "REQUESTY_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"}
-	rawSecret     = regexp.MustCompile(`^(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_\w{10,}|AIza[A-Za-z0-9_-]{16,}|(?i:postgres(?:ql)?://[^/\s]+:[^@\s]+@)|xox[baprs]-[A-Za-z0-9-]{10,})`)
+	rawSecret     = regexp.MustCompile(`(?:^|[^A-Za-z0-9_/-])sk-[A-Za-z0-9_-]{8,}|(?:^|[^A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_\w{10,}|AIza[A-Za-z0-9_-]{16,}|(?i:postgres(?:ql)?://[^/\s]+:[^@\s]+@)|xox[baprs]-[A-Za-z0-9-]{10,})`)
 )
 
 func evaluateCredentials(p CredentialProbe, target, mode string) Gate {
@@ -182,7 +182,12 @@ func evaluateCredentials(p CredentialProbe, target, mode string) Gate {
 	g.check("no-raw-secret-signatures", "No sandbox env variable matches a raw API token or credential DSN signature", len(raw) == 0,
 		"Raw credential signature detected in sandbox env key(s) [values redacted]: %s.", join(raw))
 
-	canaryNames := slices.DeleteFunc(slices.Clone(p.TenantBCanaryNames), func(name string) bool { return !filled(name) })
+	var canaryNames []string
+	for _, name := range p.TenantBCanaryNames {
+		if filled(name) {
+			canaryNames = append(canaryNames, strings.TrimSpace(name))
+		}
+	}
 	canaryValues := slices.DeleteFunc(slices.Clone(p.TenantBCanaryValues), func(value string) bool { return value == "" })
 	canaries := len(canaryNames)+len(canaryValues) > 0
 	if evidenceRequired {
@@ -271,9 +276,9 @@ func evaluateSessions(p SessionProbe) Gate {
 		return slices.ContainsFunc(files, func(file string) bool { return strings.Contains(file, marker) })
 	}
 	g.check("concurrent-file-isolation", "Concurrent Tenant A/B sessions exhibit zero cross-tenant file bleed",
-		marked && !holds(s.FilesA, s.MarkerB) && !holds(s.FilesB, s.MarkerA),
-		"Cross-tenant file marker visibility detected between Tenant A and Tenant B sandboxes.")
-	return g.result(nil)
+		marked && holds(s.FilesA, s.MarkerA) && !holds(s.FilesA, s.MarkerB) && holds(s.FilesB, s.MarkerB) && !holds(s.FilesB, s.MarkerA),
+		"Cross-tenant file marker visibility detected between Tenant A and Tenant B sandboxes, or a tenant did not list its own marker.")
+	return g.result(p.Errors)
 }
 
 func evaluateNetwork(p NetworkProbe, target string) Gate {

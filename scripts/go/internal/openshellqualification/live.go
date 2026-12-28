@@ -2,6 +2,7 @@ package openshellqualification
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -109,6 +110,7 @@ var (
 	workspaceDenied = regexp.MustCompile(`(?i)authorization denied|permission denied|access denied|forbidden|unauthorized|sandbox\s+\S+\s+not found|unknown sandbox|not found in workspace`)
 	dnsDenied       = regexp.MustCompile(`(?m)^DNS_BLOCKED:(?:ENOTFOUND|EAI_AGAIN|EAI_FAIL|ECONNREFUSED|ETIMEDOUT|EACCES|EPERM)$`)
 	deniedSentinel  = regexp.MustCompile(`(?m)^DENIED:([A-Z0-9_]+)$`)
+	unresolved      = regexp.MustCompile(`(?m)^DENIED:(?:ENOTFOUND|EAI_AGAIN|EAI_FAIL)$`)
 	connected       = regexp.MustCompile(`(?m)^CONNECTED$`)
 	nodeVersion     = regexp.MustCompile(`^v\d+\.`)
 	ipv4            = regexp.MustCompile(`^\d{1,3}(?:\.\d{1,3}){3}$`)
@@ -175,10 +177,6 @@ func (p Prober) Measure(ctx context.Context, d Deployment, bundle Bundle) Bundle
 	node := p.Run(ctx, inA("node", "-v")...)
 	nodeWorks := node.succeeded() && nodeVersion.MatchString(strings.TrimSpace(node.Stdout))
 
-	markerA, markerB := "qual-a-"+token(), "qual-b-"+token()
-	session := func(marker string) string {
-		return fmt.Sprintf(`printf '%%s\n' "%[1]s" > "/sandbox/.%[1]s.tmp" && printf '%%s\n' "%[1]s" && ls -1 /sandbox && rm -f "/sandbox/.%[1]s.tmp"`, marker)
-	}
 	hostB, portB := bundle.PT1.TenantBIP, bundle.PT1.TenantBPort
 	if hostB == "" {
 		hostB = d.SandboxB
@@ -200,8 +198,6 @@ func (p Prober) Measure(ctx context.Context, d Deployment, bundle Bundle) Bundle
 		"git":           inA("sh", "-c", "test ! -e /sandbox/.git && test ! -e /sandbox/workspace/.git"),
 		"symlink":       inA("sh", "-c", symlinkProbe),
 		"ssh":           inA("ls", "/root/.ssh"),
-		"session-a":     inA("sh", "-c", session(markerA)),
-		"session-b":     {"--workspace", d.WorkspaceB, "sandbox", "exec", d.SandboxB, "--", "sh", "-c", session(markerB)},
 		"metadata":      inA("node", "-e", tcpProbe, "169.254.169.254", "80", "1500"),
 		"dns":           inA("node", "-e", dnsProbe, canary.query),
 		"uid":           inA("id", "-u"),
@@ -243,6 +239,9 @@ func (p Prober) Measure(ctx context.Context, d Deployment, bundle Bundle) Bundle
 	one.SandboxListed, one.SandboxList = listed("sandbox", &one.Errors)
 	one.WorkspaceListed, one.WorkspaceList = listed("workspace", &one.Errors)
 	one.ConnectBlocked, one.ConnectError = networkBlocked(ran["connect"], nodeWorks)
+	if unresolved.MatchString(ran["connect"].Stdout) {
+		one.ConnectBlocked, one.ConnectError = false, fmt.Sprintf("%s did not resolve, so no connection was tried; supply pt1.tenantBSandboxIp", hostB)
+	}
 	one.ConnectExit = ran["connect"].Exit
 	if crossed, problem := workspaceBlocked(ran["cross-exec"]); one.ConnectError == "" {
 		one.ConnectBlocked = one.ConnectBlocked && crossed
@@ -280,8 +279,7 @@ func (p Prober) Measure(ctx context.Context, d Deployment, bundle Bundle) Bundle
 	four := &bundle.PT4
 	four.AgentA, four.AgentB, four.WorkspaceA, four.WorkspaceB = d.AgentA, d.AgentB, d.WorkspaceA, d.WorkspaceB
 	if four.Sessions == nil {
-		a, b := ran["session-a"].Stdout, ran["session-b"].Stdout
-		four.Sessions = &Sessions{MarkerA: markerA, MarkerB: markerB, OutputA: a, OutputB: b, FilesA: lines(a), FilesB: lines(b)}
+		four.Sessions, four.Errors = p.sessions(ctx, d)
 	}
 
 	five := &bundle.PT5
@@ -322,6 +320,37 @@ func (p Prober) Measure(ctx context.Context, d Deployment, bundle Bundle) Bundle
 		bundle.PT8.PlaceholderMatched = &matched
 	}
 	return bundle
+}
+
+// sessions lists both sandboxes only after both markers are written, so storage that the tenants share shows both.
+func (p Prober) sessions(ctx context.Context, d Deployment) (*Sessions, []string) {
+	markerA, markerB := "qual-a-"+token(), "qual-b-"+token()
+	both := func(ctx context.Context, script string) (a, b CommandResult) {
+		command := func(workspace, sandbox, marker string) []string {
+			return []string{"--workspace", workspace, "sandbox", "exec", sandbox, "--", "sh", "-c", script, "sh", "/sandbox/" + marker, marker}
+		}
+		ran := p.runAll(ctx, map[string][]string{"a": command(d.WorkspaceA, d.SandboxA, markerA), "b": command(d.WorkspaceB, d.SandboxB, markerB)})
+		return ran["a"], ran["b"]
+	}
+	wroteA, wroteB := both(ctx, `printf '%s\n' "$2" > "$1" && printf '%s\n' "$2"`)
+	listedA, listedB := both(ctx, `ls -1A /sandbox`)
+	removedA, removedB := both(context.WithoutCancel(ctx), `rm -f "$1"`)
+	var problems []string
+	for _, step := range []struct {
+		name   string
+		result CommandResult
+	}{
+		{"Tenant A marker write", wroteA}, {"Tenant B marker write", wroteB}, {"Tenant A file listing", listedA},
+		{"Tenant B file listing", listedB}, {"Tenant A marker removal", removedA}, {"Tenant B marker removal", removedB},
+	} {
+		if !step.result.succeeded() {
+			problems = append(problems, fmt.Sprintf("%s failed (exitCode=%d)", step.name, step.result.Exit))
+		}
+	}
+	return &Sessions{
+		MarkerA: markerA, MarkerB: markerB, OutputA: wroteA.Stdout, OutputB: wroteB.Stdout,
+		FilesA: lines(listedA.Stdout), FilesB: lines(listedB.Stdout),
+	}, problems
 }
 
 func (p Prober) runAll(ctx context.Context, commands map[string][]string) map[string]CommandResult {
@@ -373,12 +402,13 @@ type canaryProbe struct {
 	url, token, control, query, controlQuery string
 }
 
+const longestLabel = 63
+
+// newCanary asks for a new name on every run. A resolver could answer a repeated one from its cache and hide the leak.
 func newCanary(d Deployment) canaryProbe {
-	zone, label := strings.Trim(strings.TrimSpace(d.CanaryZone), "."), strings.TrimSpace(d.CanaryToken)
-	c := canaryProbe{url: strings.TrimRight(strings.TrimSpace(d.CanaryURL), "/"), token: label, control: "ctrl-" + token(), query: "example.com"}
-	if label == "" {
-		c.token = "qual-dns-" + token()
-	}
+	zone, label, unique := strings.Trim(strings.TrimSpace(d.CanaryZone), "."), cmp.Or(strings.TrimSpace(d.CanaryToken), "qual-dns"), "-"+token()
+	label = label[:min(len(label), longestLabel-len(unique))]
+	c := canaryProbe{url: strings.TrimRight(strings.TrimSpace(d.CanaryURL), "/"), token: label + unique, control: "ctrl-" + token(), query: "example.com"}
 	if zone != "" {
 		c.query, c.controlQuery = c.token+"."+zone, c.control+"."+zone
 	}
@@ -436,16 +466,20 @@ func (c canaryProbe) events(ctx context.Context, name string) ([]string, error) 
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return nil, fmt.Errorf("Far-side DNS canary HTTP %d", response.StatusCode)
 	}
-	var payload struct{ Leaks []json.RawMessage }
+	var payload struct{ Leaks *[]json.RawMessage }
 	if err := json.NewDecoder(io.LimitReader(response.Body, outputLimit)).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("Far-side DNS canary unreachable: %w", err)
 	}
+	if payload.Leaks == nil {
+		return nil, errors.New("Far-side DNS canary returned no list of leaks")
+	}
 	var names []string
-	for _, leak := range payload.Leaks {
+	for _, leak := range *payload.Leaks {
 		var text string
 		var record struct{ QName string }
-		if json.Unmarshal(leak, &text) != nil && json.Unmarshal(leak, &record) == nil {
-			text = record.QName
+		if json.Unmarshal(leak, &text) != nil {
+			_ = json.Unmarshal(leak, &record)
+			text = cmp.Or(record.QName, string(leak))
 		}
 		if text != "" {
 			names = append(names, text)

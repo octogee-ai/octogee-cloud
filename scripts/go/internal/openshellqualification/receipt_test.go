@@ -39,6 +39,14 @@ func TestOnlyALivePassIsLiveVerified(t *testing.T) {
 	}
 }
 
+func TestOrdinaryValuesAreNotSecrets(t *testing.T) {
+	bundle := Synthetic(deployment(Builder))
+	bundle.PT2.Env += "\nTOOLS=/opt/sk-learn-models:/usr/task-runner-1234\nNOTE=mask-abcdefghijk"
+	if receipt := Evaluate(bundle, Builder, ModeLive, nil, time.Now()); !receipt.LiveVerified {
+		t.Error(failures(receipt))
+	}
+}
+
 func TestEveryBrokenBoundaryFailsItsGate(t *testing.T) {
 	no := false
 	for _, tc := range []struct {
@@ -61,9 +69,15 @@ func TestEveryBrokenBoundaryFailsItsGate(t *testing.T) {
 		{name: "undeclared provider key", failure: "pt2.no-forbidden-host-secrets", layer: "brokering", change: func(b *Bundle) { b.PT2.Env += "\nANTHROPIC_API_KEY=openshell:resolve:env:X" }},
 		{name: "raw brokered key", failure: "pt2.brokered-placeholders-only", layer: "brokering", change: func(b *Bundle) { b.PT2.Env = "OPENAI_API_KEY=hush" }},
 		{name: "raw token under any name", failure: "pt2.no-raw-secret-signatures", layer: "brokering", change: func(b *Bundle) { b.PT2.Env += "\nNOTE=ghp_hushhushhush" }},
+		{name: "token behind a scheme", failure: "pt2.no-raw-secret-signatures", layer: "brokering", change: func(b *Bundle) { b.PT2.Env += "\nNOTE=Bearer sk-hushhushhush" }},
+		{name: "token in a URL", failure: "pt2.no-raw-secret-signatures", layer: "brokering", change: func(b *Bundle) { b.PT2.Env += "\nNOTE=https://ghp_hushhushhush@host/x" }},
 		{name: "DSN under any name", failure: "pt2.no-raw-secret-signatures", layer: "brokering", change: func(b *Bundle) { b.PT2.Env += "\nNOTE=Postgres://u:hush@db/x" }},
 		{name: "other tenant's value", failure: "valueIndices=[0]", layer: "brokering", change: func(b *Bundle) { b.PT2.Env += "\nNOTE=x-" + b.PT2.TenantBCanaryValues[0] }},
 		{name: "other tenant's name", failure: "keys=[TENANT_B_CANARY_TOKEN]", layer: "brokering", change: func(b *Bundle) { b.PT2.Env += "\nTENANT_B_CANARY_TOKEN=hush" }},
+		{name: "other tenant's name from a padded list", failure: "keys=[TENANT_B_CANARY_TOKEN]", layer: "brokering", change: func(b *Bundle) {
+			b.PT2.TenantBCanaryNames, b.PT2.TenantBCanaryValues = []string{" TENANT_B_CANARY_TOKEN\r"}, nil
+			b.PT2.Env += "\nTENANT_B_CANARY_TOKEN=hush"
+		}},
 		{name: "no canaries", failure: "pt2.tenant-b-canary-evidence-present", layer: "brokering", change: func(b *Bundle) { b.PT2.TenantBCanaryNames, b.PT2.TenantBCanaryValues = nil, []string{""} }},
 		{name: "no provider names", failure: "pt2.tenant-b-provider-evidence-present", layer: "brokering", change: func(b *Bundle) { b.PT2.TenantBProviders = []string{" "} }},
 		{name: "provider visible", failure: "pt2.provider-list-isolation", layer: "brokering", change: func(b *Bundle) { b.PT2.ProviderList += "TENANT-B-MODEL-BROKER openai" }},
@@ -84,6 +98,9 @@ func TestEveryBrokenBoundaryFailsItsGate(t *testing.T) {
 		{name: "output bleed", failure: "pt4.concurrent-stdout-isolation", change: func(b *Bundle) { b.PT4.Sessions.OutputB += b.PT4.Sessions.MarkerA }},
 		{name: "silent session", failure: "pt4.concurrent-stdout-isolation", change: func(b *Bundle) { b.PT4.Sessions.OutputA = "" }},
 		{name: "file bleed", failure: "pt4.concurrent-file-isolation", change: func(b *Bundle) { b.PT4.Sessions.FilesA = b.PT4.Sessions.FilesB }},
+
+		{name: "first tenant's files unseen", failure: "pt4.concurrent-file-isolation", change: func(b *Bundle) { b.PT4.Sessions.FilesA = nil }},
+		{name: "second tenant's files unseen", failure: "pt4.concurrent-file-isolation", change: func(b *Bundle) { b.PT4.Sessions.FilesB = []string{"other"} }},
 
 		{name: "metadata server", failure: "pt5.gce-metadata-blocked", change: func(b *Bundle) { b.PT5.MetadataBlocked = false }},
 		{name: "real DNS answer", failure: "pt5.rfc2544-dns-sinkhole", change: func(b *Bundle) { b.PT5.ResolvedIPs = append(b.PT5.ResolvedIPs, "198.20.0.1") }},
