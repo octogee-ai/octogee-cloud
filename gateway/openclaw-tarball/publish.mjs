@@ -280,7 +280,9 @@ const run = (command, args, { allowFailure = false } = {}) => {
 
 const runAsync = async (command, args, { allowFailure = false } = {}) => {
   try {
-    const { stdout, stderr } = await execFileAsync(command, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    const pending = execFileAsync(command, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    pending.child.stdin.end();
+    const { stdout, stderr } = await pending;
     if (!allowFailure && stderr) process.stderr.write(stderr);
     return stdout;
   } catch (error) {

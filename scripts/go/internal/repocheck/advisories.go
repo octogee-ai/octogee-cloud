@@ -1,0 +1,49 @@
+package repocheck
+
+import (
+	"regexp"
+	"strings"
+	"time"
+)
+
+const ignoreWindow = 60 * 24 * time.Hour
+
+var (
+	advisory   = regexp.MustCompile(`(?m)^\s*id\s*=\s*"[^"]+"\s*$`)
+	expiry     = regexp.MustCompile(`(?m)^\s*ignoreUntil\s*=\s*(\d{4}-\d{2}-\d{2})\s*$`)
+	issueCited = regexp.MustCompile(`(?m)^\s*reason\s*=\s*"[^"\n]*#\d+[^"\n]*"\s*$`)
+)
+
+func ignoredAdvisories(r Repository) ([]string, error) {
+	source, err := r.read("osv-scanner.toml")
+	if err != nil {
+		return nil, err
+	}
+	return IgnoredAdvisories(source, time.Now()), nil
+}
+
+// IgnoredAdvisories returns the scanner exceptions that name no advisory or issue, or that do not expire within 60 days.
+func IgnoredAdvisories(config string, now time.Time) []string {
+	var problems []string
+	for _, entry := range strings.Split(config, "[[IgnoredVulns]]")[1:] {
+		entry, _, _ = strings.Cut(entry, "[[")
+		name := strings.TrimSpace(advisory.FindString(entry))
+		if name == "" {
+			name = "an ignored advisory"
+			problems = append(problems, "osv-scanner.toml: "+name+" has no id")
+		}
+		if !issueCited.MatchString(entry) {
+			problems = append(problems, "osv-scanner.toml: "+name+" has no reason that cites an issue, such as #1234")
+		}
+		var until time.Time
+		if date := expiry.FindStringSubmatch(entry); date != nil {
+			until, _ = time.Parse(time.DateOnly, date[1])
+		}
+		if until.IsZero() {
+			problems = append(problems, "osv-scanner.toml: "+name+" has no valid ignoreUntil date")
+		} else if until.After(now.Add(ignoreWindow)) {
+			problems = append(problems, "osv-scanner.toml: "+name+" is ignored for more than 60 days")
+		}
+	}
+	return problems
+}

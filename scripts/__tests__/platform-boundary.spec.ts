@@ -33,7 +33,7 @@ const fixtureManifest: PlatformBoundaryManifest = {
 
 describe("platform boundary", () => {
   it("resolves relative, package and alias imports to repository sources, declared or not", () => {
-    const from = resolve(repoRoot, "platform/scripts/lib/firebase-reach.ts");
+    const from = resolve(repoRoot, "platform/scripts/lib/factory-deny-list.ts");
     expect(resolveImport("./platform-boundary.js", from, repoRoot)).toBe(resolve(repoRoot, "platform/scripts/lib/platform-boundary.ts"));
     expect(resolveImport("@octogee/core/deployment-environment", from, repoRoot))
       .toBe(resolve(repoRoot, "platform/core/src/deployment-environment.ts"));

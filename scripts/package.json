@@ -14,7 +14,7 @@
     "verify-silent-post": "sh ops/verify-silent-post.sh",
     "verify:mattermost-capability": "go -C go run ./cmd/verify-mattermost-capability",
     "audit-duplication": "node ops/audit-duplication.mjs",
-    "gate": "tsx ci/factory-deny-list-scan.ts ..",
+    "gate": "go -C go run ./cmd/deny-list ../..",
     "typecheck": "tsc --noEmit && (cd go && test -z \"$(gofmt -l .)\" && go vet ./...)"
   },
   "nativeModules": [],
