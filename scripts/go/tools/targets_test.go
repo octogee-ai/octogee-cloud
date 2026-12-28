@@ -110,3 +110,20 @@ func TestTheResolverRunsThroughLinks(t *testing.T) {
 		}
 	}
 }
+
+func TestTheResolverBuildsInARelativeTemporaryDirectory(t *testing.T) {
+	run := scripttest.Script{Path: resolver, Args: []string{"--target=test-central"}, Env: targetTools(t)}
+	want := run.Run(t).Succeeded(t).Stdout
+	run.Dir = t.TempDir()
+	scratch := filepath.Join(run.Dir, "scratch")
+	if err := os.Mkdir(scratch, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run.Path, run.Env["TMPDIR"], run.Env["GOTMPDIR"] = scripttest.Path(resolver), "scratch", t.TempDir()
+	if got := run.Run(t).Succeeded(t).Stdout; got != want {
+		t.Errorf("printed %q", got)
+	}
+	if left, err := os.ReadDir(scratch); err != nil || len(left) > 0 {
+		t.Errorf("left %v, error %v", left, err)
+	}
+}

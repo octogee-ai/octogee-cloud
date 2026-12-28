@@ -11,7 +11,6 @@
     "scripts/__tests__/ci-check-packages.spec.ts": 1,
     "scripts/__tests__/eks-install.spec.ts": 1,
     "scripts/__tests__/workspace-identity-boot.spec.ts": 3,
-    "tests/specs/agent-conversation-wire.spec.ts": 2,
     "tests/specs/entrypoint-gateway-token.spec.ts": 4,
     "tests/specs/gateway-entrypoint-scripts.spec.ts": 1,
     "tests/specs/gateway-entrypoint.spec.ts": 10,
