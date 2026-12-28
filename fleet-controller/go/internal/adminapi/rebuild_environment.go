@@ -43,6 +43,26 @@ func previousEnvironmentRebuild(ctx context.Context, tx *platformstate.Store, q 
 	}
 	return nil, nil
 }
+func refuseWhilePreparingRebuild(ctx context.Context, tx *platformstate.Store, uid, source string, now int64) error {
+	roots, err := tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{OwnerUID: uid})
+	if err != nil {
+		return err
+	}
+	for _, root := range roots {
+		if root.GatewayID == source || root.DesiredStatus == "retired" || root.CreatedAt <= now-1800000 {
+			continue
+		}
+		rt, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
+		if err != nil {
+			return err
+		}
+		if rt != nil && rebuildMap(rt.VMHome["durableRebuildCandidate"])["phase"] == "preparing" {
+			return rebuildConflict("Another prepared destination exists")
+		}
+	}
+	return nil
+}
+
 func environmentCandidate(ctx context.Context, deps *ServerDeps, q rebuildPreparation, dry bool) (map[string]any, error) {
 	var out map[string]any
 	err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "environment.builder.rebuild", ReadOnly: dry}, func(tx *platformstate.Store) error {
@@ -64,21 +84,8 @@ func environmentCandidate(ctx context.Context, deps *ServerDeps, q rebuildPrepar
 		status := rebuildDisposition(o.release.Payload, q.release.Artifact)
 		if status != "different" {
 			if status == "use-live-deploy" {
-				roots, err := tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{OwnerUID: q.uid})
-				if err != nil {
+				if err := refuseWhilePreparingRebuild(ctx, tx, q.uid, q.source, now); err != nil {
 					return err
-				}
-				for _, root := range roots {
-					if root.GatewayID == q.source || root.DesiredStatus == "retired" || root.CreatedAt <= now-1800000 {
-						continue
-					}
-					rt, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
-					if err != nil {
-						return err
-					}
-					if rt != nil && rebuildMap(rt.VMHome["durableRebuildCandidate"])["phase"] == "preparing" {
-						return rebuildConflict("Another prepared destination exists")
-					}
 				}
 			}
 			out = map[string]any{"status": status}
