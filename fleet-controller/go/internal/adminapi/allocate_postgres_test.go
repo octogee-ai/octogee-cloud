@@ -3,6 +3,7 @@ package adminapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http/httptest"
 	"strings"
@@ -82,9 +83,11 @@ func TestPostgresAllocationFollowsTheUsersCurrentPlacement(t *testing.T) {
 		tier   string
 	}{
 		"moved to another shared gateway": {func(p allocationPort) {
-			p.check(p.db.Gateways.DeleteAssignment(p.t.Context(), "shared-one", "u2", nil))
-			p.assignment("shared-two", "u2", "bob", "serving", 5)
-			p.mirror("u2", "shared-two")
+			p.check(p.db.Transaction(p.t.Context(), platformstate.TransactionOptions{Label: "fixture.move"}, func(tx *platformstate.Store) error {
+				return errors.Join(tx.Gateways.DeleteAssignment(p.t.Context(), "shared-one", "u2", nil),
+					tx.Gateways.CreateAssignment(p.t.Context(), platformstate.GatewayAssignment{GatewayID: "shared-two", UID: "u2", Slug: "bob", Source: "onboarding", State: "serving", Epoch: 5, CreatedAt: 1, UpdatedAt: 1}),
+					tx.Users.Patch(p.t.Context(), "u2", placementRow{"gateway": placementRow{"gatewayId": "shared-two", "gatewayAssignedAt": 1000}}, nil))
+			}))
 		}, "shared-two", 5, "s"},
 		"assigned again to the same gateway": {func(p allocationPort) {
 			p.check(p.db.Gateways.PatchAssignment(p.t.Context(), "shared-one", "u2", placementRow{"epoch": 6}, nil))
@@ -149,7 +152,7 @@ func TestPostgresAllocationHappensOnceForTheRequestedLease(t *testing.T) {
 		"an older generation":  {request: placementRow{"generation": 1}},
 		"another lease":        {request: placementRow{"leaseId": "lease-zero"}},
 		"a paused source":      {change: root(placementRow{"desiredStatus": "paused"})},
-		"a source mid-release": {change: root(placementRow{"latestRelease": 2, "desiredRelease": 2})},
+		"a source mid-release": {change: root(placementRow{"liveRelease": platformstate.Clear})},
 		"a restarting source":  {change: root(placementRow{"runtimeRestartFence": placementRow{"attemptId": "restart-1"}})},
 		"a source losing the user": {change: func(p allocationPort) {
 			p.check(p.db.Gateways.PatchAssignment(p.t.Context(), "shared-one", "u2", placementRow{"state": "quiescing"}, nil))
