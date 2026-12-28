@@ -25,7 +25,7 @@ func library(t *testing.T, files, body string, fakes tools, args ...string) scri
 
 func TestReplacedSecretVersionsAreDestroyed(t *testing.T) {
 	t.Parallel()
-	const key = "data/API_KEY"
+	const key, older, newer = "data/API_KEY", "older secret payload", "newer secret payload"
 	live := func(payloads ...string) []secretVersion {
 		var versions []secretVersion
 		for _, payload := range payloads {
@@ -34,7 +34,7 @@ func TestReplacedSecretVersionsAreDestroyed(t *testing.T) {
 		return versions
 	}
 	gone := func(count int, newest string) []secretVersion {
-		return append(slices.Repeat([]secretVersion{{"DESTROYED", "old"}}, count), secretVersion{"ENABLED", newest})
+		return append(slices.Repeat([]secretVersion{{"DESTROYED", older}}, count), secretVersion{"ENABLED", newest})
 	}
 	for name, tc := range map[string]struct {
 		before, after []secretVersion
@@ -42,25 +42,32 @@ func TestReplacedSecretVersionsAreDestroyed(t *testing.T) {
 		reasons       []string
 		refused       bool
 	}{
-		"absent secret":                {value: "new", after: live("new")},
-		"unchanged value":              {before: live("old", "new"), value: "new", after: live("old", "new")},
-		"trailing newline added":       {before: live("old"), value: "old\n", after: gone(1, "old\n")},
-		"a disabled version":           {before: []secretVersion{{"ENABLED", "old"}, {"DISABLED", "old"}}, value: "new", after: gone(2, "new")},
-		"more than ten versions":       {before: live(slices.Repeat([]string{"old"}, 11)...), value: "new", after: gone(11, "new")},
-		"nothing accessible":           {before: []secretVersion{{"DESTROYED", "old"}}, value: "new", after: gone(1, "new")},
-		"one version cannot be pruned": {before: live("old", "old"), value: "new", fail: "secrets versions destroy 1", after: append(live("old"), gone(1, "new")...), reasons: []string{"Failed to destroy superseded Secret Manager version data/API_KEY/1", "Superseded Secret Manager versions remain for data/API_KEY"}},
-		"versions cannot be listed":    {before: live("old"), value: "new", fail: "secrets versions list", after: live("old", "new"), reasons: []string{"Could not list Secret Manager versions for data/API_KEY"}},
-		"value cannot be added":        {before: live("old"), value: "new", fail: "secrets versions add", after: live("old"), reasons: []string{"Could not add Secret Manager version for data/API_KEY"}, refused: true},
-		"secret cannot be created":     {value: "new", fail: "secrets create", reasons: []string{"Could not create Secret Manager secret data/API_KEY"}, refused: true},
+		"absent secret":                {value: newer, after: live(newer)},
+		"unchanged value":              {before: live(older, newer), value: newer, after: live(older, newer)},
+		"trailing newline added":       {before: live(older), value: older + "\n", after: gone(1, older+"\n")},
+		"a disabled version":           {before: []secretVersion{{"ENABLED", older}, {"DISABLED", older}}, value: newer, after: gone(2, newer)},
+		"more than ten versions":       {before: live(slices.Repeat([]string{older}, 11)...), value: newer, after: gone(11, newer)},
+		"nothing accessible":           {before: []secretVersion{{"DESTROYED", older}}, value: newer, after: gone(1, newer)},
+		"one version cannot be pruned": {before: live(older, older), value: newer, fail: "secrets versions destroy 1", after: append(live(older), gone(1, newer)...), reasons: []string{"Failed to destroy superseded Secret Manager version data/API_KEY/1", "Superseded Secret Manager versions remain for data/API_KEY"}},
+		"versions cannot be listed":    {before: live(older), value: newer, fail: "secrets versions list", after: live(older, newer), reasons: []string{"Could not list Secret Manager versions for data/API_KEY"}},
+		"value cannot be added":        {before: live(older), value: newer, fail: "secrets versions add", after: live(older), reasons: []string{"Could not add Secret Manager version for data/API_KEY"}, refused: true},
+		"secret cannot be created":     {value: newer, fail: "secrets create", reasons: []string{"Could not create Secret Manager secret data/API_KEY"}, refused: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			marker := "payload of " + name
+			own := func(value string) string { return strings.Replace(value, "secret payload", marker, 1) }
+			for _, version := range [][]secretVersion{tc.before, tc.after} {
+				for i := range version {
+					version[i].payload = own(version[i].payload)
+				}
+			}
 			manager := newSecretManager(nil)
 			manager.fail = tc.fail
 			if tc.before != nil {
 				manager.secrets[key] = tc.before
 			}
-			result := library(t, "secret-manager-versions", `secret_manager_persist_value API_KEY "$1" data`, tools{"gcloud": manager.gcloud(t)}, tc.value)
+			result := library(t, "secret-manager-versions", `secret_manager_persist_value API_KEY "$1" data`, tools{"gcloud": manager.gcloud(t)}, own(tc.value))
 			if refused := result.Exit != 0; refused != tc.refused {
 				t.Errorf("exit %d\n%s", result.Exit, result.Output())
 			}
@@ -73,7 +80,7 @@ func TestReplacedSecretVersionsAreDestroyed(t *testing.T) {
 				t.Errorf("versions %v, want %v", got, tc.after)
 			}
 			for _, c := range result.Calls {
-				if slices.ContainsFunc(c.Args, func(arg string) bool { return strings.Contains(arg, "new") }) {
+				if slices.ContainsFunc(c.Args, func(arg string) bool { return strings.Contains(arg, marker) }) {
 					t.Errorf("the value is visible in the process list: %s", c)
 				}
 			}
@@ -265,7 +272,7 @@ func TestPlatformDatabaseSecretIsWrittenOnceFromPrivateFiles(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			manager := newSecretManager(map[string]string{project + "/platform-state-postgres-migration-password": "migration-value", project + "/platform-state-postgres-runtime-password": "runtime-value"})
+			manager := newSecretManager(map[string]string{project + "/platform-state-postgres-migration-password": "migration secret payload", project + "/platform-state-postgres-runtime-password": "runtime secret payload"})
 			namespace := &cluster{context: "context", namespace: "space", secrets: map[string]map[string]string{}}
 			tc.arrange(manager, namespace)
 			run := func() scripttest.Result {
@@ -273,8 +280,8 @@ func TestPlatformDatabaseSecretIsWrittenOnceFromPrivateFiles(t *testing.T) {
 			}
 			result := run()
 			leavesNoKeyFiles(t, result)
-			result.Never(t, "-value")
-			if strings.Contains(result.Output(), "-value") {
+			result.Never(t, "secret payload")
+			if strings.Contains(result.Output(), "secret payload") {
 				t.Errorf("printed a password:\n%s", result.Output())
 			}
 			if tc.reason != "" {
@@ -285,9 +292,9 @@ func TestPlatformDatabaseSecretIsWrittenOnceFromPrivateFiles(t *testing.T) {
 				return
 			}
 			result.Succeeded(t)
-			manager.secrets[project+"/platform-state-postgres-runtime-password"] = []secretVersion{{"ENABLED", "later-value"}}
+			manager.secrets[project+"/platform-state-postgres-runtime-password"] = []secretVersion{{"ENABLED", "later secret payload"}}
 			run().Succeeded(t)
-			if got := namespace.secrets["platform-state-postgres"]["runtime-password"]; got != "runtime-value" {
+			if got := namespace.secrets["platform-state-postgres"]["runtime-password"]; got != "runtime secret payload" {
 				t.Errorf("a second run changed the password to %q", got)
 			}
 		})

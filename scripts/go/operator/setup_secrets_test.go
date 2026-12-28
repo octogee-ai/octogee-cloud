@@ -69,7 +69,7 @@ func newInstallation(t *testing.T, targetID, namespace string, env map[string]st
 	})
 	return &installation{
 		root: checkout(t, map[string]string{file: envFile(env), "deployment-targets.json": string(targets)}), envFile: file, target: selected, manager: manager, openAI: "200",
-		cluster: &cluster{context: selected.context(), namespace: namespace, secrets: map[string]map[string]string{}},
+		cluster: &cluster{context: selected.context(), selected: "another-cluster", namespace: namespace, secrets: map[string]map[string]string{}},
 	}
 }
 
@@ -322,11 +322,12 @@ func TestSecretSetupRefusals(t *testing.T) {
 		"unpersisted controller key": {arrange: func(i *installation, _ map[string]string) {
 			i.manager.fail = "secrets create FLEET_CONTROLLER_PRIVATE_KEY"
 		}, reason: "Could not persist Secret Manager secret: FLEET_CONTROLLER_PRIVATE_KEY", unwanted: "octogee-fleet-controller"},
-		"forbidden cluster write":       {arrange: func(i *installation, _ map[string]string) { i.cluster.fail = "apply" }, reason: "Forbidden", unwanted: "gitea-ssh-key"},
-		"West without login clients":    {target: "test-west", args: []string{"--env=test", "--deployment-target=test-west"}, reason: "FIREBASE_AUTH_GOOGLE_CLIENT_ID is required for test-west", unwanted: "connect-state-secret"},
-		"target of another environment": {args: []string{"--env=prod", "--deployment-target=test-central"}, reason: "does not belong to environment", unwanted: "gitea-ssh-key"},
-		"unattended production":         {target: "prod-central", args: []string{"--env=prod", "--yes"}, reason: "--yes cannot be used with prod", unwanted: "gitea-ssh-key"},
-		"unknown phase":                 {args: []string{"--env=test", "--phase=preflight"}, reason: "--phase must be bootstrap or launch", unwanted: "gitea-ssh-key"},
+		"another cluster stays selected": {arrange: func(i *installation, _ map[string]string) { i.cluster.pinned = true }, reason: "Wrong kubectl context", unwanted: "gitea-ssh-key"},
+		"forbidden cluster write":        {arrange: func(i *installation, _ map[string]string) { i.cluster.fail = "apply" }, reason: "Forbidden", unwanted: "gitea-ssh-key"},
+		"West without login clients":     {target: "test-west", args: []string{"--env=test", "--deployment-target=test-west"}, reason: "FIREBASE_AUTH_GOOGLE_CLIENT_ID is required for test-west", unwanted: "connect-state-secret"},
+		"target of another environment":  {args: []string{"--env=prod", "--deployment-target=test-central"}, reason: "does not belong to environment", unwanted: "gitea-ssh-key"},
+		"unattended production":          {target: "prod-central", args: []string{"--env=prod", "--yes"}, reason: "--yes cannot be used with prod", unwanted: "gitea-ssh-key"},
+		"unknown phase":                  {args: []string{"--env=test", "--phase=preflight"}, reason: "--phase must be bootstrap or launch", unwanted: "gitea-ssh-key"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
