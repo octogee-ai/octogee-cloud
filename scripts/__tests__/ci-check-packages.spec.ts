@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { checkPackages, packageCommand } from "../ci/check-packages.mjs";
 
 const names = (paths: string[], full = false) => checkPackages(paths, full).include.map((job: { name: string }) => job.name);
-const always = ["scripts", "tests", "release-artifacts"];
+const always = ["scripts", "release-artifacts"];
 
 describe("package checks selected before runner allocation", () => {
   it("executes only a named repository command, never a command supplied through the matrix", () => {
@@ -21,7 +21,7 @@ describe("package checks selected before runner allocation", () => {
 
   it("keeps repository, cross-component and release checks with the changed service's whole suite", () => {
     expect(names(["platform-api/src/routes/fleet-broker/index.ts"])).toEqual([
-      "scripts", "platform-api", "tests", "release-artifacts",
+      "scripts", "platform-api", "release-artifacts",
     ]);
   });
 
@@ -40,7 +40,7 @@ describe("package checks selected before runner allocation", () => {
 
   it("includes build consumers and combines changed components", () => {
     expect(names(["llm-broker/go/main.go", "fleet-controller/go/main.go"])).toEqual([
-      "scripts", "go-postgres", "go-postgres-fleet", "llm-broker", "fleet-controller", "platform-api", "tests", "release-artifacts",
+      "scripts", "go-postgres", "go-postgres-fleet", "llm-broker", "fleet-controller", "platform-api", "release-artifacts",
     ]);
   });
 
@@ -50,9 +50,9 @@ describe("package checks selected before runner allocation", () => {
   });
 
   it("scopes desktop, charts, terraform, and vm-bridge changes without running core or unrelated services", () => {
-    expect(names(["desktop/image/build.sh"])).toEqual(["scripts", "gateway-supervisor", "vm-gateway-agent", "fleet-controller", "tests", "release-artifacts"]);
-    expect(names(["vm-gateway-agent/agent.go"])).toEqual(["scripts", "vm-gateway-agent", "tests", "release-artifacts"]);
-    expect(names(["charts/octogee/values.yaml"])).toEqual(["scripts", "gateway-edge", "fleet-controller", "tests", "release-artifacts"]);
+    expect(names(["desktop/image/build.sh"])).toEqual(["scripts", "gateway-supervisor", "vm-gateway-agent", "fleet-controller", "release-artifacts"]);
+    expect(names(["vm-gateway-agent/agent.go"])).toEqual(["scripts", "vm-gateway-agent", "release-artifacts"]);
+    expect(names(["charts/octogee/values.yaml"])).toEqual(["scripts", "gateway-edge", "fleet-controller", "release-artifacts"]);
     expect(names(["terraform/modules/gke/main.tf"])).toEqual(always);
     expect(names(["vm-bridge/Dockerfile"])).toEqual(always);
   });
@@ -72,7 +72,7 @@ describe("package checks selected before runner allocation", () => {
 
   it("includes both owners when git reports a cross-component rename as deletion and addition", () => {
     expect(names(["gateway-edge/go/old.go", "platform-api/src/new.ts"])).toEqual([
-      "scripts", "gateway-edge", "platform-api", "tests", "release-artifacts",
+      "scripts", "gateway-edge", "platform-api", "release-artifacts",
     ]);
   });
 

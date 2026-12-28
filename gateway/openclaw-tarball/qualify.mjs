@@ -14,8 +14,8 @@ export const REGISTRY = "us-central1-docker.pkg.dev/octogee/octogee";
 export const BUILD_SERVICE_ACCOUNT = `projects/${PROJECT}/serviceAccounts/octogee-ci-build@${PROJECT}.iam.gserviceaccount.com`;
 export const CONSOLE = `https://console.cloud.google.com/cloud-build/builds;region=${REGION}`;
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
-const MANIFEST = "package.json";
 const QUALIFY = "gateway/openclaw-tarball/qualify";
+const NATIVE_TESTS = "gateway-supervisor/go/internal/runtimerestore";
 const STAGED = { root: "gateway/openclaw-tarball/openclaw-fork.tgz", mattermost: "gateway/openclaw-tarball/openclaw-mattermost-fork.tgz" };
 const TERMINAL = new Set(["SUCCESS", "FAILURE", "INTERNAL_ERROR", "TIMEOUT", "CANCELLED", "EXPIRED"]);
 
@@ -70,7 +70,7 @@ export function installerBundle({ root, mattermost, published, sourceSha, versio
   };
 }
 
-export function postgresBundle({ root, published, sourceSha, previousObject, previousSha, nativeDdl }) {
+export function postgresBundle({ root, published, sourceSha, previousObject, previousSha, nativeDdl, nativeTests }) {
   requireSha(sourceSha, "--source-sha");
   requireSha(previousSha, "--previous-sha");
   if (!/^openclaw-fork-[a-f0-9]{8}\.tgz#\d+$/.test(previousObject ?? "")) throw new Error("--previous-object must be <object name>#<generation>");
@@ -79,12 +79,8 @@ export function postgresBundle({ root, published, sourceSha, previousObject, pre
     _ARTIFACTS: `${SOURCE_STAGING}/${sourceSha.slice(0, 12)}/postgres-artifacts`,
   };
   const copies = [
-    ...[MANIFEST, "pnpm-workspace.yaml", "pnpm-lock.yaml"].map(name => ({ from: join(ROOT, name), to: name })),
-    { from: join(ROOT, "vendor/picomatch"), to: "vendor/picomatch" },
-    ...[MANIFEST, "tsconfig.json", "types", "server"].map(name => ({ from: join(ROOT, "shared", name), to: `shared/${name}` })),
-    ...[MANIFEST, "tsconfig.json", "src", "go"].map(name => ({ from: join(ROOT, "core", name), to: `core/${name}` })),
-    ...[MANIFEST, "vitest.config.ts", "test-setup", "specs/openclaw-state-pin-roll.spec.ts", "specs/builder-memory-native.spec.ts"].map(name => ({ from: join(ROOT, "tests", name), to: `tests/${name}` })),
-    { from: join(ROOT, "fleet-controller/go"), to: "fleet-controller/go" },
+    ...["core/go", "core/src/agent-store-routines.json", "core/src/builder-state-routines.json", "fleet-controller/go"].map(name => ({ from: join(ROOT, name), to: name })),
+    { from: nativeTests, to: `${NATIVE_TESTS}/native.test` },
     { from: join(ROOT, "gateway/openclaw-tarball/current.json"), to: "gateway/openclaw-tarball/current.json" },
     { from: join(ROOT, "gateway/openclaw.isolated.template.json"), to: "gateway/openclaw.isolated.template.json" },
     ...qualifyFiles(["postgres.cloudbuild.yaml", "start-postgres.sh", "qualify-postgres.sh", "fetch-published-tarballs.sh"]),
@@ -154,6 +150,12 @@ export function writeNativeDdl(checkout, sourceSha, directory, run) {
   const ddl = run("go", ["-C", join(ROOT, "fleet-controller/go"), "run", "./cmd/qualify-store-catalog", "emit-ddl", checkout]);
   const file = join(directory, "native-ddl.json");
   writeFileSync(file, ddl);
+  return file;
+}
+
+export function buildNativeTests(directory, run) {
+  const file = join(directory, "native.test");
+  run("env", ["GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0", "go", "-C", join(ROOT, NATIVE_TESTS), "test", "-c", "-o", file, "."]);
   return file;
 }
 
@@ -249,7 +251,8 @@ const COMMANDS = {
     const scratch = mkdtempSync(join(tmpdir(), "openclaw-native-ddl-"));
     try {
       const nativeDdl = writeNativeDdl(resolve(opts.checkout ?? ""), opts["source-sha"], scratch, run);
-      return submit(postgresBundle({ root, published, sourceSha: opts["source-sha"], previousObject: opts["previous-object"], previousSha: opts["previous-sha"], nativeDdl }), opts);
+      const nativeTests = buildNativeTests(scratch, run);
+      return submit(postgresBundle({ root, published, sourceSha: opts["source-sha"], previousObject: opts["previous-object"], previousSha: opts["previous-sha"], nativeDdl, nativeTests }), opts);
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }

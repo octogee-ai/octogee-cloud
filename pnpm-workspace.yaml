@@ -13,7 +13,6 @@ packages:
   - npm-cache-proxy
   - vm-gateway-agent
   - scripts
-  - tests
   - gateway/extensions/platform/*
 
 supportedArchitectures:

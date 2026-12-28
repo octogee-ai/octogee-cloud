@@ -172,7 +172,7 @@ docker build -f fleet-controller/Dockerfile .
 ```
 
 Go tests sit beside their packages under `go/internal/`. The chart is tested by
-the Helm specs under `tests/specs/`.
+`scripts/go/charts/`.
 
 ## Where to start reading
 
