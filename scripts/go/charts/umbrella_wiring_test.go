@@ -27,13 +27,16 @@ func TestOptionalSettingsAppearOnlyWhenSet(t *testing.T) {
   productEventsWebhookUrl: http://product-api:3002/internal/events
   internalUpstreamRoutes: '[{"prefix":"/internal/x"}]'
   featureFlags: {enabled: [release-a, release-b]}
+  env: {PLATFORM_CREDIT_MARKUP_MULTIPLIER: "1.25", PLATFORM_WEB_MARKUP_MULTIPLIER: "1.5"}
 `, map[string]string{
-			"OCTOGEE_PLACEHOLDER_EMAIL_DOMAIN": "users.example",
-			"PRODUCT_API_SERVICE_ACCOUNT":      "custom-product-api",
-			"INTERNAL_PROXY_SIGNING_KEY":       "secret:proxy-key/custom",
-			"PRODUCT_EVENTS_WEBHOOK_URL":       "http://product-api:3002/internal/events",
-			"INTERNAL_UPSTREAM_ROUTES":         `[{"prefix":"/internal/x"}]`,
-			"ENABLED_FEATURE_FLAGS":            "release-a,release-b",
+			"PLATFORM_CREDIT_MARKUP_MULTIPLIER": "1.25",
+			"PLATFORM_WEB_MARKUP_MULTIPLIER":    "1.5",
+			"OCTOGEE_PLACEHOLDER_EMAIL_DOMAIN":  "users.example",
+			"PRODUCT_API_SERVICE_ACCOUNT":       "custom-product-api",
+			"INTERNAL_PROXY_SIGNING_KEY":        "secret:proxy-key/custom",
+			"PRODUCT_EVENTS_WEBHOOK_URL":        "http://product-api:3002/internal/events",
+			"INTERNAL_UPSTREAM_ROUTES":          `[{"prefix":"/internal/x"}]`,
+			"ENABLED_FEATURE_FLAGS":             "release-a,release-b",
 		}},
 		{"broker settings", "llm-broker", `global: {requireOwnerGrants: true}
 llmBroker:

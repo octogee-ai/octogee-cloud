@@ -94,3 +94,16 @@ func TestCredentialsUseTheDNSEndpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestGatewayShellOpensOnTheChosenCluster(t *testing.T) {
+	t.Parallel()
+	selected := target(t, "test-central")
+	scripttest.Script{Path: scripttest.Path("scripts/shell-gateway.sh"), Args: []string{"--env=test"},
+		Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": scripttest.Path("core/src/fixtures/deployment-targets.json")},
+		Tools: tools{"go": goBuild(t), "gcloud": func(call) reply { return reply{} }, "kubectl": func(c call) reply {
+			if c.Args[0] != "config" && (c.Args[0] != "exec" || c.Flag("--context") != selected.context() || c.Flag("-n") != selected.Namespace) {
+				t.Errorf("unexpected call: %s", c)
+			}
+			return reply{}
+		}}}.Run(t).Succeeded(t).Ordered(t, "exec -it deployment/octogee-gateway")
+}

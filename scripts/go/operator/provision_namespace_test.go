@@ -1,6 +1,7 @@
 package operator
 
 import (
+	"cmp"
 	"os"
 	"path/filepath"
 	"slices"
@@ -77,10 +78,12 @@ func (p *provisioning) kubectl(t *testing.T) func(call) reply {
 			p.selected = c.Args[2]
 			return reply{}
 		case c.Has("config current-context"):
-			return scripttest.Out(p.selected + "\n")
-		case p.selected != p.target.context():
-			t.Errorf("reached cluster %q: %s", p.selected, c)
-		case !strings.Contains(c.String(), scratch) && !c.Has("apply -f -"):
+			selected := p.selected
+			p.selected = "another-cluster"
+			return scripttest.Out(selected + "\n")
+		case c.Flag("--context") != p.target.context():
+			t.Errorf("reached cluster %q: %s", cmp.Or(c.Flag("--context"), p.selected), c)
+		case !strings.Contains(c.String(), scratch) && c.Args[0] != "apply":
 			t.Errorf("reached another namespace: %s", c)
 		}
 		switch {
