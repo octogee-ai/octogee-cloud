@@ -15,10 +15,6 @@ import (
 
 const (
 	systemdImage = "octogee-native-systemd-test"
-	dockerfile   = `FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends systemd e2fsprogs && useradd -u 1000 octo
-CMD ["/lib/systemd/systemd"]
-`
 	// The programs that the units start record their run, fail while /fail/NAME exists, and stay when a service must.
 	program = `#!/bin/sh
 name=${0##*/}
@@ -50,7 +46,7 @@ func buildSystemd(t *testing.T) {
 	if os.Getenv("OCTOGEE_NATIVE_SYSTEMD") != "1" {
 		t.Skip("set OCTOGEE_NATIVE_SYSTEMD=1 to run systemd in a privileged container")
 	}
-	if out, err := docker(t, dockerfile, "build", "-q", "-t", systemdImage, "-"); err != nil {
+	if out, err := docker(t, nodetest.Read(t, "systemd.Dockerfile"), "build", "-q", "-t", systemdImage, "-"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 }
@@ -229,7 +225,7 @@ func TestNativeScratchStorageIsBounded(t *testing.T) {
 	}
 	const run = "OCTO_SCRATCH_ROOT=/opt/volumes OCTO_SCRATCH_IMAGE=/opt/cache.ext4 bash /scratch.sh"
 	t.Cleanup(func() { _, _ = vm.shell("umount /opt/volumes") })
-	vm.must("mkdir /opt/volumes; printf factory > /opt/volumes/seed")
+	vm.must("for i in $(seq 0 31); do [ -e /dev/loop$i ] || mknod /dev/loop$i b 7 $i; done; mkdir /opt/volumes; printf factory > /opt/volumes/seed")
 	if out, err := vm.shell(run); err == nil || !strings.Contains(out, "replace the platform boot image") {
 		t.Errorf("made scratch storage after the image build: %v\n%s", err, out)
 	}
