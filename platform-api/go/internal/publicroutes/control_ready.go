@@ -8,9 +8,9 @@ import (
 	"time"
 )
 
-// Match core/src/openclaw-control-runtime-ready.ts. Existing sessions on a
-// stable release need serving placement. New launches and rolls also need
-// recent proof of runtime health and the dashboard bridge protocol.
+// Existing sessions on a stable release need serving placement. New launches
+// and rolls also need recent proof of runtime health and the dashboard bridge
+// protocol.
 func ControlServing(ctx context.Context, store UserGatewaysStore, root *platformstate.GatewayRoot, now time.Time, requireFresh bool) (bool, error) {
 	if root == nil || root.DesiredStatus != "running" || root.LiveRelease == nil {
 		return false, nil

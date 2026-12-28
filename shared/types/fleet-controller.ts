@@ -91,8 +91,7 @@ export const MIGRATION_VERIFY_DEFAULT_AGENT_ATTACH_IN_PROGRESS = "coach-attach-i
 
 // Window the import-handler's migrating-in pin guards a freshly-imported user from the
 // reconcile evict direction. Must outlast import→cutover so a slow import never false-evicts;
-// also bounds how long a failed-migration orphan lingers before lazy eviction. See
-// local-default-agent-wired.ts (the pin) and fleet-provisioner getEvictObservedSlugs (the skip).
+// also bounds how long a failed-migration orphan lingers before lazy eviction.
 export const MIGRATING_IN_PIN_TTL_MS =
   MIGRATION_IMPORT_FINISH_TIMEOUT_MS +
   IMPORT_ACTIVATION_PATCH_DEADLINE_MS +

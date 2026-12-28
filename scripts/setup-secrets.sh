@@ -896,8 +896,8 @@ for gw_id in "${GATEWAY_IDS[@]}"; do
     # accessSecretVersion on a version-less secret throws NOT_FOUND, which
     # would blackhole chat-proxy if it happened to boot first.
     #
-    # The literal MUST match GATEWAY_TOKEN_PLACEHOLDER in
-    # chat-proxy/src/openclaw/gateway-token-constants.ts — the fetcher
+    # The literal MUST match GatewayTokenPlaceholder in
+    # gateway-edge/go/internal/openclawrpc/rpc.go — the fetcher
     # detects this exact string and rejects it with `empty-token` so the
     # bootstrap window surfaces as a clean 503 instead of a doomed
     # auth-failed dance.

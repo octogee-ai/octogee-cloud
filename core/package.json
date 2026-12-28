@@ -329,10 +329,6 @@
       "types": "./dist/internal-fetch.d.ts",
       "default": "./dist/internal-fetch.js"
     },
-    "./local-default-agent-wired": {
-      "types": "./dist/local-default-agent-wired.d.ts",
-      "default": "./dist/local-default-agent-wired.js"
-    },
     "./migration-activation-manifest": {
       "types": "./dist/migration-activation-manifest.d.ts",
       "default": "./dist/migration-activation-manifest.js"
@@ -345,10 +341,6 @@
       "types": "./dist/openclaw-control-tickets.d.ts",
       "default": "./dist/openclaw-control-tickets.js"
     },
-    "./openclaw-control-runtime-ready": {
-      "types": "./dist/openclaw-control-runtime-ready.d.ts",
-      "default": "./dist/openclaw-control-runtime-ready.js"
-    },
     "./platform-embedding-refs": {
       "types": "./dist/platform-embedding-refs.d.ts",
       "default": "./dist/platform-embedding-refs.js"
@@ -356,10 +348,6 @@
     "./model-broker-usage-ledger": {
       "types": "./dist/model-broker-usage-ledger.d.ts",
       "default": "./dist/model-broker-usage-ledger.js"
-    },
-    "./secret-store": {
-      "types": "./dist/secret-store.d.ts",
-      "default": "./dist/secret-store.js"
     },
     "./secret-manager": {
       "types": "./dist/secret-manager.d.ts",
@@ -466,10 +454,6 @@
       "types": "./dist/trusted-broker-url.d.ts",
       "default": "./dist/trusted-broker-url.js"
     },
-    "./voice-conversation": {
-      "types": "./dist/voice-conversation.d.ts",
-      "default": "./dist/voice-conversation.js"
-    },
     "./gateway-restart-probe": {
       "types": "./dist/gateway-restart-probe.d.ts",
       "default": "./dist/gateway-restart-probe.js"
@@ -498,17 +482,9 @@
       "types": "./dist/agent-postgres.d.ts",
       "default": "./dist/agent-postgres.js"
     },
-    "./channel-host": {
-      "types": "./dist/channel-host/index.d.ts",
-      "default": "./dist/channel-host/index.js"
-    },
     "./release-status": {
       "types": "./dist/release-status.d.ts",
       "default": "./dist/release-status.js"
-    },
-    "./fleet-logs": {
-      "types": "./dist/fleet-logs.d.ts",
-      "default": "./dist/fleet-logs.js"
     },
     "./gateway-root-deletion": {
       "types": "./dist/gateway-root-deletion.d.ts",
@@ -525,10 +501,6 @@
     "./provisioning-mirror": {
       "types": "./dist/provisioning-mirror.d.ts",
       "default": "./dist/provisioning-mirror.js"
-    },
-    "./identity-provider": {
-      "types": "./dist/identity-provider.d.ts",
-      "default": "./dist/identity-provider.js"
     },
     "./user-identity-provider": {
       "types": "./dist/user-identity-provider.d.ts",
@@ -565,18 +537,6 @@
     "./workspace/workspace-manifest-conflict": {
       "types": "./dist/workspace/workspace-manifest-conflict.d.ts",
       "default": "./dist/workspace/workspace-manifest-conflict.js"
-    },
-    "./http-candidates/chat-proxy/openclaw/device-identity": {
-      "types": "./dist/http-candidates/chat-proxy/openclaw/device-identity.d.ts",
-      "default": "./dist/http-candidates/chat-proxy/openclaw/device-identity.js"
-    },
-    "./http-candidates/chat-proxy/openclaw/gateway-token-constants": {
-      "types": "./dist/http-candidates/chat-proxy/openclaw/gateway-token-constants.d.ts",
-      "default": "./dist/http-candidates/chat-proxy/openclaw/gateway-token-constants.js"
-    },
-    "./http-candidates/chat-proxy/openclaw/gateway-token": {
-      "types": "./dist/http-candidates/chat-proxy/openclaw/gateway-token.d.ts",
-      "default": "./dist/http-candidates/chat-proxy/openclaw/gateway-token.js"
     },
     "./model-broker/budget": {
       "types": "./dist/model-broker/budget.d.ts",
@@ -762,9 +722,6 @@
       "internal-fetch": [
         "dist/internal-fetch.d.ts"
       ],
-      "local-default-agent-wired": [
-        "dist/local-default-agent-wired.d.ts"
-      ],
       "migration-activation-manifest": [
         "dist/migration-activation-manifest.d.ts"
       ],
@@ -774,17 +731,11 @@
       "openclaw-control-tickets": [
         "dist/openclaw-control-tickets.d.ts"
       ],
-      "openclaw-control-runtime-ready": [
-        "dist/openclaw-control-runtime-ready.d.ts"
-      ],
       "platform-embedding-refs": [
         "dist/platform-embedding-refs.d.ts"
       ],
       "model-broker-usage-ledger": [
         "dist/model-broker-usage-ledger.d.ts"
-      ],
-      "secret-store": [
-        "dist/secret-store.d.ts"
       ],
       "secret-manager": [
         "dist/secret-manager.d.ts"
@@ -861,9 +812,6 @@
       "trusted-broker-url": [
         "dist/trusted-broker-url.d.ts"
       ],
-      "voice-conversation": [
-        "dist/voice-conversation.d.ts"
-      ],
       "gateway-restart-probe": [
         "dist/gateway-restart-probe.d.ts"
       ],
@@ -882,23 +830,14 @@
       "agent-postgres": [
         "dist/agent-postgres.d.ts"
       ],
-      "channel-host": [
-        "dist/channel-host/index.d.ts"
-      ],
       "release-status": [
         "dist/release-status.d.ts"
-      ],
-      "fleet-logs": [
-        "dist/fleet-logs.d.ts"
       ],
       "provisioning-service-client": [
         "dist/provisioning-service-client.d.ts"
       ],
       "provisioning-sync": [
         "dist/provisioning-sync.d.ts"
-      ],
-      "identity-provider": [
-        "dist/identity-provider.d.ts"
       ],
       "user-identity-provider": [
         "dist/user-identity-provider.d.ts"
@@ -929,15 +868,6 @@
       ],
       "platform-state/activity-write-receipts": [
         "dist/platform-state/activity-write-receipts.d.ts"
-      ],
-      "http-candidates/chat-proxy/openclaw/device-identity": [
-        "dist/http-candidates/chat-proxy/openclaw/device-identity.d.ts"
-      ],
-      "http-candidates/chat-proxy/openclaw/gateway-token-constants": [
-        "dist/http-candidates/chat-proxy/openclaw/gateway-token-constants.d.ts"
-      ],
-      "http-candidates/chat-proxy/openclaw/gateway-token": [
-        "dist/http-candidates/chat-proxy/openclaw/gateway-token.d.ts"
       ],
       "model-broker/budget": [
         "dist/model-broker/budget.d.ts"
