@@ -3,6 +3,7 @@ package operator
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -24,8 +25,6 @@ type (
 	tools = map[string]func(call) reply
 )
 
-const targetRegistry = "core/src/fixtures/deployment-targets.json"
-
 type deploymentTarget struct {
 	Environment, FirebaseProjectID, ClusterProjectID, Region, ClusterName, Namespace string
 	CloudSQL                                                                         struct {
@@ -37,17 +36,34 @@ func (d deploymentTarget) context() string {
 	return "gke_" + d.ClusterProjectID + "_" + d.Region + "_" + d.ClusterName
 }
 
+// registry is the shared fixture plus test-west, whose data project is not its cluster project.
+var registry = sync.OnceValues(func() ([]byte, error) {
+	raw, err := os.ReadFile(scripttest.Path("core/src/fixtures/deployment-targets.json"))
+	if err != nil {
+		return nil, err
+	}
+	west := strings.NewReplacer("us-central1", "us-west1", `"firebaseProjectId": "octogee-test"`, `"firebaseProjectId": "octogee-west-data"`,
+		"example-test-hosting", "west-test-hosting", "workspace-api-ip", "west-edge-ip", "mattermost-ip-test", "west-mattermost-ip", "gitea-ip-test", "west-gitea-ip", "preview-ip-test", "west-preview-ip")
+	var document map[string]any
+	var shifted struct{ Targets map[string]any }
+	if err := errors.Join(json.Unmarshal(raw, &document), json.Unmarshal([]byte(west.Replace(string(raw))), &shifted)); err != nil {
+		return nil, err
+	}
+	document["targets"].(map[string]any)["test-west"] = shifted.Targets["test-central"]
+	return json.Marshal(document)
+})
+
 func target(t testing.TB, id string) deploymentTarget {
 	t.Helper()
-	raw, err := os.ReadFile(scripttest.Path(targetRegistry))
+	raw, err := registry()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var registry struct{ Targets map[string]deploymentTarget }
-	if err := json.Unmarshal(raw, &registry); err != nil {
+	var document struct{ Targets map[string]deploymentTarget }
+	if err := json.Unmarshal(raw, &document); err != nil {
 		t.Fatal(err)
 	}
-	found, ok := registry.Targets[id]
+	found, ok := document.Targets[id]
 	if !ok {
 		t.Fatalf("no deployment target %s", id)
 	}
@@ -135,6 +151,22 @@ func read(t testing.TB, path string) string {
 	return string(raw)
 }
 
+var keyFile = regexp.MustCompile(`^--(?:data-file=|from-file=[^=]+=)(.+)$`)
+
+// leavesNoKeyFiles requires every file that carried a secret to a command to be gone.
+func leavesNoKeyFiles(t testing.TB, result scripttest.Result) {
+	t.Helper()
+	for _, c := range result.Calls {
+		for _, arg := range c.Args {
+			if match := keyFile.FindStringSubmatch(arg); match != nil {
+				if _, err := os.Stat(match[1]); !os.IsNotExist(err) {
+					t.Errorf("%s left %s behind: %v", c, match[1], err)
+				}
+			}
+		}
+	}
+}
+
 func operands(c call, valued ...string) []string {
 	var words []string
 	for i := 0; i < len(c.Args); i++ {
@@ -154,11 +186,12 @@ type secretVersion struct{ state, payload string }
 type secretManager struct {
 	secrets  map[string][]secretVersion
 	bindings map[string][]string
+	address  string
 	fail     string
 }
 
 func newSecretManager(values map[string]string) *secretManager {
-	manager := &secretManager{secrets: map[string][]secretVersion{}, bindings: map[string][]string{}}
+	manager := &secretManager{secrets: map[string][]secretVersion{}, bindings: map[string][]string{}, address: "10.89.0.11"}
 	for name, value := range values {
 		manager.secrets[name] = []secretVersion{{"ENABLED", value}}
 	}
@@ -198,7 +231,7 @@ func (m *secretManager) gcloud(t testing.TB) func(call) reply {
 		case strings.HasPrefix(line, "container clusters get-credentials "):
 			return reply{}
 		case strings.HasPrefix(line, "sql instances describe "):
-			return scripttest.Out("10.89.0.11\n")
+			return scripttest.Out(m.address + "\n")
 		case line == "secrets list":
 			return scripttest.Out(strings.Join(m.names(c.Flag("--project")), "\n") + "\n")
 		case strings.HasPrefix(line, "secrets describe "):
@@ -245,7 +278,6 @@ func (m *secretManager) gcloud(t testing.TB) func(call) reply {
 type cluster struct {
 	context, namespace string
 	secrets            map[string]map[string]string
-	privateFiles       []string
 	fail               string
 }
 
@@ -314,10 +346,9 @@ func (k *cluster) manifest(t testing.TB, c call, name string) reply {
 			key, path, _ := strings.Cut(file, "=")
 			data[key] = read(t, path)
 			info, err := os.Stat(path)
-			if err != nil || info.Mode().Perm()&0o077 != 0 {
+			if err != nil || info.Mode().Perm()&0o077 != 0 && !strings.HasSuffix(path, ".pub") {
 				t.Errorf("%s/%s came from a file other users can read: %v %v", name, key, info, err)
 			}
-			k.privateFiles = append(k.privateFiles, path)
 		}
 	}
 	raw, err := json.Marshal(map[string]any{"name": name, "data": data})

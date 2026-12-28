@@ -258,6 +258,9 @@ echo -e "${BOLD}  Pre-Helm Secrets — ${ENV_LABEL}${NC}"
 echo -e "${CYAN}═══════════════════════════════════════════════════════════${NC}"
 echo ""
 
+KEY_DIR="$(mktemp -d)"
+trap 'rm -rf -- "$KEY_DIR"' EXIT
+
 # ── kubectl context ───────────────────────────────────────────────────────
 info "Setting kubectl context: $K8S_CONTEXT"
 gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$TARGET_REGION" --project "$CLUSTER_PROJECT"
@@ -282,15 +285,13 @@ if kubectl get secret gitea-ssh-key -n "$K8S_NAMESPACE" >/dev/null 2>&1; then
   ok "gitea-ssh-key already exists"
 else
   info "  Generating SSH keypair for Gitea..."
-  TMPKEY=$(mktemp)
-  rm -f "$TMPKEY" "${TMPKEY}.pub"
+  TMPKEY="$KEY_DIR/gitea"
   ssh-keygen -t ed25519 -f "$TMPKEY" -N "" -C "octogee-gateway" -q
   ksecret gitea-ssh-key \
     --from-file=id_ed25519="$TMPKEY" \
     --from-file=id_ed25519.pub="${TMPKEY}.pub"
   info "  Register this public key in Gitea after setup-gitea.sh:"
   info "  $(cat "${TMPKEY}.pub")"
-  rm -f "$TMPKEY" "${TMPKEY}.pub"
 fi
 echo ""
 
@@ -742,9 +743,9 @@ persist_sm_file() {
   ok "  Persisted SM secret: $name"
 }
 
-FLEET_PRIVATE_TMP=$(mktemp)
-FLEET_PUBLIC_TMP=$(mktemp)
-FLEET_DERIVED_PUBLIC_TMP=$(mktemp)
+FLEET_PRIVATE_TMP=$(mktemp "$KEY_DIR/fleet.XXXXXX")
+FLEET_PUBLIC_TMP=$(mktemp "$KEY_DIR/fleet.XXXXXX")
+FLEET_DERIVED_PUBLIC_TMP=$(mktemp "$KEY_DIR/fleet.XXXXXX")
 gcloud secrets versions access latest --secret=FLEET_CONTROLLER_PRIVATE_KEY \
   --project="$FIREBASE_PROJECT" > "$FLEET_PRIVATE_TMP" 2>/dev/null || true
 gcloud secrets versions access latest --secret=FLEET_CONTROLLER_PUBLIC_KEY \
@@ -757,7 +758,6 @@ if [[ ! -s "$FLEET_PRIVATE_TMP" ]]; then
 fi
 
 if ! openssl pkey -in "$FLEET_PRIVATE_TMP" -noout >/dev/null 2>&1; then
-  rm -f "$FLEET_PRIVATE_TMP" "$FLEET_PUBLIC_TMP" "$FLEET_DERIVED_PUBLIC_TMP"
   fail "FLEET_CONTROLLER_PRIVATE_KEY is not a valid private key"
 fi
 
@@ -773,7 +773,6 @@ fi
 ksecret octogee-fleet-controller \
   --from-file=private-key="$FLEET_PRIVATE_TMP" \
   --from-file=public-key="$FLEET_PUBLIC_TMP"
-rm -f "$FLEET_PRIVATE_TMP" "$FLEET_PUBLIC_TMP" "$FLEET_DERIVED_PUBLIC_TMP"
 
 # ── 9c. Gateway auth token secret shell + IAM ────────────────────────────
 # Legacy compatibility shell for the old Secret Manager OpenClaw-token path.

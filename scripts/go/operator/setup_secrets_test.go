@@ -4,9 +4,11 @@ import (
 	"crypto/ed25519"
 	"crypto/x509"
 	"encoding/pem"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -31,6 +33,7 @@ var mattermostBootstrap = map[string]string{
 // installation is one environment that setup-secrets.sh can be run against more than once.
 type installation struct {
 	root    string
+	envFile string
 	target  deploymentTarget
 	manager *secretManager
 	cluster *cluster
@@ -52,6 +55,10 @@ func newInstallation(t *testing.T, targetID, namespace string, env map[string]st
 	if strings.HasSuffix(targetID, "-west") {
 		file = ".env." + targetID
 	}
+	targets, err := registry()
+	if err != nil {
+		t.Fatal(err)
+	}
 	manager := newSecretManager(map[string]string{
 		database + "/" + selected.CloudSQL.MattermostPasswordSecret: "mattermost-database",
 		database + "/" + selected.CloudSQL.GiteaPasswordSecret:      "gitea-database",
@@ -61,7 +68,7 @@ func newInstallation(t *testing.T, targetID, namespace string, env map[string]st
 		data + "/platform-state-postgres-runtime-password":          "runtime-value",
 	})
 	return &installation{
-		root: checkout(t, map[string]string{file: envFile(env)}), target: selected, manager: manager, openAI: "200",
+		root: checkout(t, map[string]string{file: envFile(env), "deployment-targets.json": string(targets)}), envFile: file, target: selected, manager: manager, openAI: "200",
 		cluster: &cluster{context: selected.context(), namespace: namespace, secrets: map[string]map[string]string{}},
 	}
 }
@@ -74,14 +81,19 @@ func envFile(values map[string]string) string {
 	return lines.String()
 }
 
+var color = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
 func (i *installation) run(t *testing.T, script string, args ...string) scripttest.Result {
 	t.Helper()
-	return scripttest.Script{
+	result := scripttest.Script{
 		Path: filepath.Join(i.root, "scripts", script), Args: args, Dir: i.root,
-		Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": scripttest.Path(targetRegistry)},
+		Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": filepath.Join(i.root, "deployment-targets.json")},
 		Tools: tools{"go": goBuild(t), "gcloud": i.manager.gcloud(t), "kubectl": i.cluster.kubectl(t),
 			"curl": func(call) reply { return scripttest.Out(i.openAI) }},
 	}.Run(t)
+	leavesNoKeyFiles(t, result)
+	result.Stdout = color.ReplaceAllString(result.Stdout, "")
+	return result
 }
 
 func (i *installation) bootstrapServices() {
@@ -114,11 +126,16 @@ func ed25519Pair(t *testing.T, name string, secret map[string]string, private, p
 
 func TestSecretSetupFillsAnEnvironmentOnceAndThenLeavesItAlone(t *testing.T) {
 	t.Parallel()
-	install := newInstallation(t, "test-central", "", providerKeys)
-	bootstrap := install.run(t, "setup-secrets.sh", "--env=test", "--phase=bootstrap", "--yes").Succeeded(t)
+	env := maps.Clone(providerKeys)
+	for _, name := range []string{"FIREBASE_AUTH_GOOGLE_CLIENT_ID", "FIREBASE_AUTH_GOOGLE_CLIENT_SECRET", "FIREBASE_AUTH_GITHUB_CLIENT_ID", "FIREBASE_AUTH_GITHUB_CLIENT_SECRET"} {
+		env[name] = "login " + name
+	}
+	install := newInstallation(t, "test-west", "", env)
+	bootstrap := install.run(t, "setup-secrets.sh", "--env=test", "--deployment-target=test-west", "--phase=bootstrap", "--yes").Succeeded(t)
 	if !strings.Contains(bootstrap.Stdout, "Bootstrap secrets created") {
 		t.Errorf("no bootstrap summary:\n%s", bootstrap.Stdout)
 	}
+	install.run(t, "verify-secrets.sh", "--env=test", "--deployment-target=test-west", "--phase=bootstrap").Succeeded(t)
 	secrets, data, central := install.cluster.secrets, install.target.FirebaseProjectID, install.target.CloudSQL.ProjectID
 
 	for name, want := range map[string]map[string]string{
@@ -155,11 +172,6 @@ func TestSecretSetupFillsAnEnvironmentOnceAndThenLeavesItAlone(t *testing.T) {
 		}
 	}
 	ed25519Pair(t, "octogee-fleet-controller", secrets["octogee-fleet-controller"], "private-key", "public-key")
-	for _, path := range install.cluster.privateFiles {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Errorf("left %s behind: %v", path, err)
-		}
-	}
 
 	gateways := []string{"gateway-auth-token-shared-a", "gateway-auth-token-shared-b", "gateway-auth-token-shared-c", "gateway-auth-token-shared-d"}
 	member := "serviceAccount:octogee-gateway@" + data + ".iam.gserviceaccount.com roles/secretmanager."
@@ -172,14 +184,15 @@ func TestSecretSetupFillsAnEnvironmentOnceAndThenLeavesItAlone(t *testing.T) {
 		t.Errorf("granted access to other secrets: %v", install.manager.bindings)
 	}
 	wantNames := append(gateways, "agent-store-postgres-admin-dsn", "agent-store-postgres-client-dsn", "platform-state-postgres-migration-password",
-		"platform-state-postgres-runtime-password", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET",
+		"platform-state-postgres-runtime-password", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY",
+		"FIREBASE_AUTH_GOOGLE_CLIENT_ID", "FIREBASE_AUTH_GOOGLE_CLIENT_SECRET", "FIREBASE_AUTH_GITHUB_CLIENT_ID", "FIREBASE_AUTH_GITHUB_CLIENT_SECRET",
 		"GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_PICKER_CLIENT_ID", "GOOGLE_PICKER_API_KEY", "GOOGLE_PICKER_APP_ID",
 		"GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN", "SOCIAL_NOTIFICATION_BEARER_TOKEN", "FLEET_CONTROLLER_PRIVATE_KEY", "FLEET_CONTROLLER_PUBLIC_KEY", "DISCORD_OPS_WEBHOOK_URL")
 	slices.Sort(wantNames)
 	if got := install.manager.names(data); !slices.Equal(got, wantNames) {
 		t.Errorf("Secret Manager holds\n%v, want\n%v", got, wantNames)
 	}
-	for _, name := range []string{".env.test", ".env.local"} {
+	for _, name := range []string{".env.test-west", ".env.local"} {
 		info, err := os.Stat(filepath.Join(install.root, name))
 		if err != nil || info.Mode().Perm() != 0o600 {
 			t.Errorf("%s: %v %v", name, info, err)
@@ -189,17 +202,18 @@ func TestSecretSetupFillsAnEnvironmentOnceAndThenLeavesItAlone(t *testing.T) {
 		}
 	}
 
-	incomplete := install.run(t, "setup-secrets.sh", "--env=test", "--phase=launch", "--yes").Refused(t, "mattermost-gateway / admin_pat", "MISSING", "Secret setup incomplete")
+	incomplete := install.run(t, "setup-secrets.sh", "--env=test", "--deployment-target=test-west", "--phase=launch", "--yes").Refused(t, "mattermost-gateway / admin_pat", "MISSING", "Secret setup incomplete")
 	if strings.Contains(incomplete.Output(), "All launch secrets materialized") {
 		t.Error("announced a complete launch with inputs missing")
 	}
 	install.bootstrapServices()
 	secrets["gitea-token"] = map[string]string{"token": "gitea-value"}
 	before, versions := install.cluster.snapshot(), len(install.manager.secrets)
-	launch := install.run(t, "setup-secrets.sh", "--env=test", "--phase=launch", "--yes").Succeeded(t)
+	launch := install.run(t, "setup-secrets.sh", "--env=test", "--deployment-target=test-west", "--phase=launch", "--yes").Succeeded(t)
 	if !strings.Contains(launch.Stdout, "All launch secrets materialized") {
 		t.Errorf("no launch summary:\n%s", launch.Stdout)
 	}
+	install.run(t, "verify-secrets.sh", "--env=test", "--deployment-target=test-west").Succeeded(t)
 	if after := install.cluster.snapshot(); !reflect.DeepEqual(after, before) {
 		t.Errorf("a rerun changed\n%v to\n%v", before, after)
 	}
@@ -264,6 +278,9 @@ func TestProviderKeysComeFromTheirSourceOfTruth(t *testing.T) {
 				if got := install.cluster.secrets[field.secret][field.key]; got != want {
 					t.Errorf("%s/%s = %q, want %q", field.secret, field.key, got, want)
 				}
+				if name == "GITHUB_CLIENT_ID" && !tc.inManager {
+					continue // The script reads this pair but never stores it.
+				}
 				kept := "managed " + name
 				if !tc.inManager {
 					kept = providerKeys[name]
@@ -301,24 +318,25 @@ func TestSecretSetupRefusals(t *testing.T) {
 		"no database password": {arrange: func(i *installation, _ map[string]string) {
 			delete(i.manager.secrets, i.target.CloudSQL.ProjectID+"/"+i.target.CloudSQL.MattermostPasswordSecret)
 		}, reason: "not in Secret Manager", unwanted: "mattermost-cloud-sql"},
-		"unpersisted signing key":       {arrange: func(i *installation, _ map[string]string) { i.manager.fail = "secrets create agent-control-router" }, reason: "Could not persist agent-control-router", unwanted: "agent-control-router"},
+		"unpersisted signing key": {arrange: func(i *installation, _ map[string]string) { i.manager.fail = "secrets create agent-control-router" }, reason: "Could not persist agent-control-router", unwanted: "agent-control-router"},
+		"unpersisted controller key": {arrange: func(i *installation, _ map[string]string) {
+			i.manager.fail = "secrets create FLEET_CONTROLLER_PRIVATE_KEY"
+		}, reason: "Could not persist Secret Manager secret: FLEET_CONTROLLER_PRIVATE_KEY", unwanted: "octogee-fleet-controller"},
+		"forbidden cluster write":       {arrange: func(i *installation, _ map[string]string) { i.cluster.fail = "apply" }, reason: "Forbidden", unwanted: "gitea-ssh-key"},
 		"West without login clients":    {target: "test-west", args: []string{"--env=test", "--deployment-target=test-west"}, reason: "FIREBASE_AUTH_GOOGLE_CLIENT_ID is required for test-west", unwanted: "connect-state-secret"},
 		"target of another environment": {args: []string{"--env=prod", "--deployment-target=test-central"}, reason: "does not belong to environment", unwanted: "gitea-ssh-key"},
 		"unknown phase":                 {args: []string{"--env=test", "--phase=preflight"}, reason: "--phase must be bootstrap or launch", unwanted: "gitea-ssh-key"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			env := map[string]string{}
-			for key, value := range providerKeys {
-				env[key] = value
-			}
+			env := maps.Clone(providerKeys)
 			if tc.target == "" {
 				tc.target = "test-central"
 			}
 			install := newInstallation(t, tc.target, "", env)
 			if tc.arrange != nil {
 				tc.arrange(install, env)
-				write(t, filepath.Join(install.root, ".env.test"), envFile(env))
+				write(t, filepath.Join(install.root, install.envFile), envFile(env))
 			}
 			if tc.args == nil {
 				tc.args = []string{"--env=test", "--phase=bootstrap", "--yes"}

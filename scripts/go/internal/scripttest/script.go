@@ -166,6 +166,7 @@ func Path(elements ...string) string {
 }
 
 // Run executes the script with an environment that holds only PATH, HOME, TMPDIR and the given variables.
+// GORACE removes the second that every fake command would otherwise wait at exit under the race detector.
 func (s Script) Run(t testing.TB) Result {
 	t.Helper()
 	bin := t.TempDir()
@@ -183,7 +184,7 @@ func (s Script) Run(t testing.TB) Result {
 	if command.Dir == "" {
 		command.Dir = Path()
 	}
-	environment := map[string]string{"PATH": bin + ":" + os.Getenv("PATH"), "HOME": home, "TMPDIR": home, "LC_ALL": "C"}
+	environment := map[string]string{"PATH": bin + ":" + os.Getenv("PATH"), "HOME": home, "TMPDIR": home, "LC_ALL": "C", "GORACE": "atexit_sleep_ms=0"}
 	for name, value := range s.Env {
 		if name == "PATH" {
 			value = bin + ":" + value

@@ -32,7 +32,7 @@ secret_manager_destroy_superseded_versions() {
     if (( version >= newest )); then
       continue
     fi
-    if ! gcloud secrets versions destroy "$version" --secret="$name" --project="$project" --quiet >/dev/null; then
+    if ! gcloud secrets versions destroy "$version" --secret="$name" --project="$project" --quiet >/dev/null </dev/null; then
       printf 'Failed to destroy superseded Secret Manager version %s/%s/%s\n' "$project" "$name" "$version" >&2
       failures=$((failures + 1))
     fi
