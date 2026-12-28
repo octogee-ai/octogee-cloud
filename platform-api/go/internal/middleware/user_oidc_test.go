@@ -1323,3 +1323,35 @@ func TestUserVerifierFromEnvUsesTheChatHostOnlyWithoutAnOIDCIssuer(t *testing.T)
 		t.Fatal("with an OIDC issuer the chat host was still asked about the token")
 	}
 }
+
+func TestChatSessionIsNeverVouchedForByARedirectTarget(t *testing.T) {
+	var targetCalls atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chat-lin","delete_at":0}`))
+	}))
+	defer target.Close()
+	chat := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer chat.Close()
+
+	verifier, err := NewUserVerifier(UserVerifierOptions{
+		ChatBaseURL:    chat.URL,
+		LookupChatUser: chatUserLookup,
+		HTTPClient:     &http.Client{},
+	})
+	if err != nil {
+		t.Fatalf("NewUserVerifier failed: %v", err)
+	}
+	if user, err := verifier(context.Background(), "anything"); err == nil {
+		t.Fatalf("a redirect target signed the caller in as %+v", user)
+	}
+	if got := bearerStatus(verifier, "anything"); got != http.StatusServiceUnavailable {
+		t.Fatalf("a redirecting chat host answered HTTP %d, want 503", got)
+	}
+	if targetCalls.Load() != 0 {
+		t.Fatalf("the redirect target was asked %d times, want 0", targetCalls.Load())
+	}
+}

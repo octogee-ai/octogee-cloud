@@ -791,7 +791,11 @@ func (v *userVerifier) chatAccount(ctx context.Context, token string) (string, e
 		return "", ErrIdentityService
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := v.client.Do(req)
+	// Only the configured chat host may vouch for a session, whatever redirect
+	// policy the supplied client has.
+	client := *v.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", ErrIdentityService
 	}
