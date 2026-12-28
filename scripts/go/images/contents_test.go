@@ -41,7 +41,7 @@ func TestScansEveryPublishedImageByDigest(t *testing.T) {
 		reports, summary := filepath.Join(directory, "reports"), filepath.Join(directory, "summary")
 		manifest := nodetest.File(t, "manifest.json", nodetest.JSON(t, map[string]any{"registry": registry, "sha": o.commit, "images": images}))
 		result := scripttest.Script{
-			Path: "scripts/ci/scan-cloud-images.sh", Args: []string{manifest, commit, o.platform, reports}, Env: map[string]string{"GITHUB_STEP_SUMMARY": summary},
+			Path: "scripts/ci/scan-cloud-images.sh", Args: []string{manifest, commit, o.platform, reports}, Env: map[string]string{"GITHUB_STEP_SUMMARY": summary, "GORACE": "atexit_sleep_ms=0"},
 			Tools: map[string]func(scripttest.Call) scripttest.Reply{"trivy": func(call scripttest.Call) scripttest.Reply {
 				if o.fail != "" && strings.Contains(call.String(), o.fail) {
 					return scripttest.Fail("trivy stopped")

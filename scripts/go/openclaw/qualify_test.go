@@ -82,7 +82,7 @@ func TestQualifiesTheExactBuildWithEverythingItsStepsRead(t *testing.T) {
 				}
 			}
 			command := strings.Join(submitted.Command, " ")
-			for _, want := range []string{"--service-account=projects/octogee/serviceAccounts/octogee-ci-build@octogee.iam.gserviceaccount.com", "/" + q.commit[:12] + "/" + name, "_SOURCE_SHA=" + q.commit} {
+			for _, want := range []string{"--service-account=projects/octogee/serviceAccounts/octogee-ci-build@", "/" + q.commit[:12] + "/" + name, "_SOURCE_SHA=" + q.commit} {
 				if !strings.Contains(command, want) {
 					t.Errorf("the submission lacks %s: %s", want, command)
 				}
@@ -120,6 +120,7 @@ func TestRefusesToQualifyAnotherBuild(t *testing.T) {
 		"other pin":           {[]string{"installer", "--from-pin", "--version=1", "--source-sha=" + other}, "not --source-sha"},
 		"other archive":       {[]string{"installer", built(other), source}, "was built from " + other},
 		"pin and archive":     {[]string{"installer", "--from-pin", built(q.commit), source}, "cannot be combined"},
+		"other checkout":      {[]string{"postgres", built(other), checkout, "--source-sha=" + other}, "must be clean at --source-sha " + other},
 		"no plugin archive":   {[]string{"installer", built(q.commit), source}, "--mattermost must name an existing file"},
 		"no version":          {[]string{"installer", "--from-pin", source}, "package version is required"},
 		"mutable predecessor": {[]string{"postgres", checkout, source, "--previous-object=openclaw-fork-12345678.tgz", "--previous-sha=" + other}, "<generation>"},

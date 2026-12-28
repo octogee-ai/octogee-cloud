@@ -127,6 +127,7 @@ func TestEachRule(t *testing.T) {
 		"stale context entry":      {".dockerignore", "**/.env\n**/.env.*\n**/secrets\ngha-creds-*.json\nremoved/**\n", "build context: .dockerignore names removed"},
 		"image without a digest":   {"deploy/Dockerfile", "FROM node:26-slim AS base\nFROM base\n", "images: deploy/Dockerfile builds from node:26-slim without"},
 		"service run as root":      {"llm-broker/Dockerfile", "FROM scratch AS a\nUSER 1000\nFROM scratch\n", "images: llm-broker/Dockerfile does not end as a non-root user"},
+		"service named root":       {"llm-broker/Dockerfile", "FROM scratch\nUSER root\n", "images: llm-broker/Dockerfile does not end as a non-root user"},
 		"Node in a Go service":     {"llm-broker/Dockerfile", "FROM node:26" + image + "\nUSER 1000\n", "images: llm-broker/Dockerfile puts Node"},
 		"second npm patch":         {"deploy/build.sh", "patch -p1 < npm-12.2.1.patch", "images: deploy/build.sh patches npm"},
 		"emulator spec":            {"core/src/a.emulator.spec.ts", "", "source conventions: core/src/a.emulator.spec.ts:"},

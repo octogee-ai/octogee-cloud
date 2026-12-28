@@ -85,6 +85,10 @@ func checkDatabase(t *testing.T, change func(*database)) databaseRun {
 			if call.Has("-At") {
 				return scripttest.Out(setup.role + "\n")
 			}
+		case "git":
+			if call.Args[0] == "init" {
+				_ = os.MkdirAll(call.Args[len(call.Args)-1], 0o700)
+			}
 		case "corepack":
 			writeCheckout(t, call.Dir, setup.scheduler)
 		}
