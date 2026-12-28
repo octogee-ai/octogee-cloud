@@ -334,16 +334,30 @@ return to succeed, then retire the isolated gateway with
 scripts/ops/gke-install.sh down
 ```
 
-This deletes the namespace, the cluster, the disks of its volumes, the
-database, both buckets, the blob store service account and its keys, the
-network and its NAT, and the state directory. The data goes with them. Cloud
-SQL can keep the network's service networking connection in use long after the
-database is deleted. When Service Networking reports that, `down` removes the
-network's own side of the peering and goes on to delete the address range, the
-router and the network; any other error stops it at once with the gcloud error.
-The state directory goes last, after `down` has looked up every resource again
-and found none. A stopped `down` lists what is left and keeps the state
-directory. Run it again; it skips what is already gone.
+This deletes the namespace, the cluster, the disks that it made for its
+volumes, the database, both buckets, the blob store service account and its
+keys, the network and its NAT, and the state directory. The data goes with
+them. Cloud SQL can keep the network's service networking connection in use
+long after the database is deleted. When Service Networking reports that,
+`down` removes the network's own side of the peering and goes on to delete the
+address range, the router and the network; any other error stops it at once
+with the gcloud error. The state directory goes last, after `down` has looked
+up every resource again and found none. A stopped `down` lists what is left and
+keeps the state directory. Run it again; it skips what is already gone. A
+volume with reclaim policy `Retain`, a disk that you bound to a volume yourself
+and a volume of another storage driver are kept: `down` does not delete them,
+and lists them at the end, because they can still cost money. A volume that you
+bound with policy `Delete` can go with its claim, as Kubernetes does with any
+such volume.
+
+If the cluster no longer answers, `down` stops, because it cannot list the
+volumes. Delete the cluster yourself:
+
+```bash
+gcloud container clusters delete octogee --project "$GCP_PROJECT" --zone "${GCP_ZONE:-${GCP_REGION:-us-central1}-a}"
+```
+
+Then run `down` again, and check for leftover disks.
 
 If the project exists only for the
 platform, deleting the project removes everything at once:

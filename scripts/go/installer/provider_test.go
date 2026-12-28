@@ -296,7 +296,13 @@ func (g *google) gcloud(t testing.TB) func(call) reply {
 			if g.silent {
 				return reply{Stderr: "WARNING: The following zones did not respond: us-central1-a. List results may be incomplete.\n"}
 			}
-			return g.find(strings.Join(words[:len(words)-1], " "), filter)
+			if kind := strings.Join(words[:len(words)-1], " "); kind != "compute disks" {
+				return g.find(kind, filter)
+			}
+			if name := strings.TrimPrefix(filter, "name="); g.held["compute disks/"+name] == cmp.Or(c.Flag("--zones"), c.Flag("--regions")) {
+				return scripttest.Out(name + "\n")
+			}
+			return reply{}
 		}
 		at := slices.IndexFunc(words, func(word string) bool {
 			return slices.Contains([]string{"describe", "create", "delete", "update", "list", "connect", "enable", "get-credentials", "set-password", "add-iam-policy-binding", "rm"}, word)
@@ -309,6 +315,10 @@ func (g *google) gcloud(t testing.TB) func(call) reply {
 		value, found := g.held[kind+"/"+name]
 		format := c.Flag("--format")
 		switch kind + " " + verb {
+		case "compute disks delete":
+			if location := cmp.Or(c.Flag("--zone"), c.Flag("--region")); location != value {
+				return scripttest.Fail(name + " was not found in " + location)
+			}
 		case "services enable", "sql users set-password":
 			return reply{}
 		case "storage hmac create":

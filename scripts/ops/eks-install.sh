@@ -760,7 +760,7 @@ EOF
 wait_for_released_volumes() {
   local attempt
   for ((attempt = 0; attempt < 30; attempt++)); do
-    [[ -n "$(kc get pv -o name)" ]] || return 0
+    [[ -n "$(list_volumes own)" ]] || return 0
     sleep 10
   done
   echo "eks-install: some persistent volumes were not released; their EBS volumes are deleted after the cluster" >&2
@@ -787,10 +787,12 @@ find_resource() {
 down() {
   log "Deleting the platform in account $ACCOUNT, $AWS_REGION"
   REMOVABLE=(database database-subnets database-firewall cluster cluster-network launch-template assets-bucket workspaces-bucket blob-user)
+  DISK_DRIVER=ebs.csi.aws.com
+  DISK_PATTERN='^vol-[0-9a-z]+$'
   trap report_stopped_removal EXIT
   local bucket id
-  if [[ -s "$KUBECONFIG_FILE" ]] && resource_exists cluster && resource_exists namespace; then
-    kc get pv -o jsonpath='{range .items[*]}{.spec.csi.volumeHandle}{"\n"}{end}' >> "$STATE/disks"
+  if [[ -s "$KUBECONFIG_FILE" ]] && resource_exists cluster && namespace_exists; then
+    record_volumes
     if k delete namespace "$NAMESPACE" --wait=true --timeout=10m; then
       wait_for_released_volumes
     else

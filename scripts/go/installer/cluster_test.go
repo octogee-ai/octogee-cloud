@@ -9,7 +9,6 @@ import (
 	"maps"
 	"os"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 
@@ -36,15 +35,22 @@ type cluster struct {
 	models              map[string]string
 	modelOwner          string
 	kernel              string            // what dmesg prints in a sandboxed pod, empty when none starts
-	volumes             map[string]func() // what deletes the disk of a persistent volume, by handle
+	volumes             map[string]volume // by handle
 	heldVolumes         int               // polls that still find the persistent volumes of a deleted namespace
-	stuck               bool              // the namespace does not finish deleting
-	claim               func()            // provisions the disks of the release
+	unreachable         bool
+	stuck               bool   // the namespace does not finish deleting
+	claim               func() // provisions the disks of the release
+}
+
+// volume is a persistent volume. Its disk goes with its claim when the policy is Delete and the driver made it.
+type volume struct {
+	policy, driver, maker string
+	release               func()
 }
 
 func newCluster(kubeconfig, context string) *cluster {
 	return &cluster{kubeconfig: kubeconfig, context: context, kernel: "Starting gVisor...", secrets: map[string]map[string]string{},
-		objects: map[string]object{}, databases: map[string]bool{}, chat: map[string]bool{}, volumes: map[string]func(){}}
+		objects: map[string]object{}, databases: map[string]bool{}, chat: map[string]bool{}, volumes: map[string]volume{}}
 }
 
 func content(t testing.TB, c call, path string) string {
@@ -134,6 +140,8 @@ func (k *cluster) kubectl(t testing.TB) func(call) reply {
 		words := call{Args: strings.Fields(outer)}.Operands("-n", "-o", "-l", "-c", "-f", "--field-selector")
 		words = append(words, "", "")
 		switch verb, name := words[0]+" "+words[1], words[2]; {
+		case k.unreachable:
+			return scripttest.Fail("Unable to connect to the server: i/o timeout")
 		case verb == "create namespace":
 			return scripttest.Out(encoded(t, object{"kind": "Namespace", "metadata": object{"name": name}}))
 		case verb == "create secret":
@@ -158,16 +166,22 @@ func (k *cluster) kubectl(t testing.TB) func(call) reply {
 			return scripttest.Out("10.100.0.1")
 		case verb == "get events":
 			return scripttest.Out("no runtime for \"runsc\" is configured\n")
-		case verb == "get pv" && strings.Contains(c.Flag("-o"), "volumeHandle"):
-			return scripttest.Out(strings.Join(slices.Sorted(maps.Keys(k.volumes)), "\n") + "\n")
-		case verb == "get pv" && len(k.objects) == 0 && k.heldVolumes == 0:
-			for handle, release := range k.volumes {
-				release()
-				delete(k.volumes, handle)
-			}
 		case verb == "get pv":
-			k.heldVolumes--
-			return scripttest.Out("persistentvolume/pvc-1\n")
+			if len(k.objects) == 0 && k.heldVolumes == 0 {
+				maps.DeleteFunc(k.volumes, func(_ string, v volume) bool {
+					if v.policy == "Delete" && v.maker != "" {
+						v.release()
+						return true
+					}
+					return false
+				})
+			}
+			k.heldVolumes = max(0, k.heldVolumes-1)
+			var listed string
+			for handle, v := range k.volumes {
+				listed += "pv-" + strings.ToLower(v.policy) + "|" + v.policy + "|" + v.driver + "|" + v.maker + "|" + handle + "\n"
+			}
+			return scripttest.Out(listed)
 		case verb == "delete namespace" && k.stuck:
 			return scripttest.Fail("timed out waiting for the condition")
 		case verb == "delete namespace":
