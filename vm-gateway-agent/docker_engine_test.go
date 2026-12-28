@@ -248,3 +248,19 @@ func TestHasImmutableImage(t *testing.T) {
 		t.Fatalf("expected mismatch error, got %v", err)
 	}
 }
+
+func TestRemoveUnusedImagesExceptRemovesNothingWhenAWantedImageCannotBeInspected(t *testing.T) {
+	eng := &scriptedDocker{responses: []DockerResponse{
+		{Status: 500, Body: map[string]any{"message": "unavailable"}},
+		{Status: 200, Body: []map[string]any{{"Id": "sha256:" + strings.Repeat("a", 64)}}},
+		{Status: 200, Body: []any{}},
+	}}
+	if _, err := RemoveUnusedImagesExcept(context.Background(), eng, []string{"registry.example/image:latest"}); err == nil || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("expected the inspect error, got %v", err)
+	}
+	for _, call := range eng.calls {
+		if call.method == http.MethodDelete {
+			t.Fatalf("removed %s without knowing the wanted images", call.path)
+		}
+	}
+}

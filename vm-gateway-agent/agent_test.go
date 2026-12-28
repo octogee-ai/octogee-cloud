@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -6250,6 +6252,243 @@ func TestApplyBundleAndServicesPartialFailureAndQuiescedTokenReconcile(t *testin
 		startIdx := slices.Index(gotEvents, "start:octogee-gateway")
 		if recDir < 0 || recFile < 0 || startIdx < 0 || !(recDir < startIdx && recFile < startIdx) {
 			t.Fatalf("expected token ownership reconciliation before restarting quiesced octogee-gateway, got %v", gotEvents)
+		}
+	})
+}
+
+const agentTestGiB = int64(1) << 30
+
+type fakeImageDisk struct {
+	mu        sync.Mutex
+	docker    *fakeDocker
+	otherData int64
+	sizes     map[string]int64
+	present   map[string]bool
+	pulls     map[string]int
+	initExit  int
+}
+
+func (d *fakeImageDisk) add(repository string, gib int64) string {
+	ref := repository + "@sha256:" + fmt.Sprintf("%064x", len(d.sizes)+1)
+	d.sizes[ref] = gib * agentTestGiB
+	return ref
+}
+
+func (d *fakeImageDisk) freeBytes() int64 {
+	free := 80*agentTestGiB - d.otherData
+	for ref := range d.present {
+		free -= d.sizes[ref]
+	}
+	return free
+}
+
+func (d *fakeImageDisk) usage(string) (GatewayVmDiskSample, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return GatewayVmDiskSample{SizeBytes: 80 * agentTestGiB, FreeBytes: d.freeBytes()}, nil
+}
+
+func (d *fakeImageDisk) usedByContainer(ref string) bool {
+	d.docker.mu.Lock()
+	defer d.docker.mu.Unlock()
+	for _, c := range d.docker.containers {
+		if c.Config["Image"] == ref {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *fakeImageDisk) images() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Sorted(maps.Keys(d.present))
+}
+
+func (d *fakeImageDisk) request(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	parsed, err := url.Parse(reqPath)
+	if err != nil {
+		return nil, true, err
+	}
+	imageID := func(ref string) string { return ref[strings.IndexByte(ref, '@')+1:] }
+	switch {
+	case strings.HasSuffix(parsed.Path, "/wait") && d.initExit != 0:
+		return &DockerResponse{Status: 200, Body: map[string]any{"StatusCode": d.initExit}}, true, nil
+	case strings.HasSuffix(parsed.Path, "/logs"):
+		return &DockerResponse{Status: 200, Body: ""}, true, nil
+	case method == http.MethodPost && parsed.Path == "/images/create":
+		ref := parsed.Query().Get("fromImage") + "@" + parsed.Query().Get("tag")
+		if d.sizes[ref] == 0 {
+			return nil, true, fmt.Errorf("unknown image %s", ref)
+		}
+		d.pulls[ref]++
+		d.present[ref] = true
+		if d.freeBytes() < 0 {
+			return nil, true, errors.New("no space left on device")
+		}
+		return &DockerResponse{Status: 200, Body: `{"status":"ok"}`}, true, nil
+	case method == http.MethodPost && parsed.Path == "/images/prune":
+		for ref := range d.present {
+			if !d.usedByContainer(ref) {
+				delete(d.present, ref)
+			}
+		}
+		return &DockerResponse{Status: 200, Body: map[string]any{}}, true, nil
+	case method == http.MethodGet && parsed.Path == "/images/json":
+		list := []map[string]any{}
+		for ref := range d.present {
+			list = append(list, map[string]any{"Id": imageID(ref)})
+		}
+		return &DockerResponse{Status: 200, Body: list}, true, nil
+	case method == http.MethodGet && strings.HasPrefix(parsed.Path, "/images/"):
+		ref := strings.TrimSuffix(strings.TrimPrefix(parsed.Path, "/images/"), "/json")
+		if !d.present[ref] {
+			return &DockerResponse{Status: 404, Body: map[string]any{"message": "No such image"}}, true, nil
+		}
+		return &DockerResponse{Status: 200, Body: map[string]any{"Id": imageID(ref), "RepoDigests": []string{ref}}}, true, nil
+	case method == http.MethodDelete && strings.HasPrefix(parsed.Path, "/images/"):
+		for ref := range d.present {
+			if imageID(ref) != strings.TrimPrefix(parsed.Path, "/images/") {
+				continue
+			}
+			if d.usedByContainer(ref) {
+				return &DockerResponse{Status: 409, Body: map[string]any{"message": "image is being used by a container"}}, true, nil
+			}
+			delete(d.present, ref)
+			return &DockerResponse{Status: 200, Body: []any{}}, true, nil
+		}
+		return &DockerResponse{Status: 404, Body: map[string]any{"message": "No such image"}}, true, nil
+	}
+	return nil, false, nil
+}
+
+func TestImagesOfFailedUpdatesDoNotBlockTheNextUpdate(t *testing.T) {
+	newComputer := func(otherGiB int64) (*agentTestHarness, *fakeImageDisk, **GatewayVmRuntimeBundle) {
+		served := new(*GatewayVmRuntimeBundle)
+		disk := &fakeImageDisk{
+			otherData: otherGiB * agentTestGiB,
+			sizes:     map[string]int64{},
+			present:   map[string]bool{},
+			pulls:     map[string]int{},
+		}
+		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(*served, nil) }, newAtomicClock(1_000), nil, nil, disk.usage, "")
+		disk.docker = h.docker
+		h.docker.override = disk.request
+		return h, disk, served
+	}
+	release := func(disk *fakeImageDisk, version string) *GatewayVmRuntimeBundle {
+		b := bundleFixture()
+		b.Version = version
+		b.Init.Image = disk.add("registry.example/init", 1)
+		b.Containers[0].Image = disk.add("registry.example/gateway", 12)
+		b.Containers[1].Image = disk.add("registry.example/edge", 4)
+		return b
+	}
+	sorted := func(refs ...string) []string { return slices.Sorted(slices.Values(refs)) }
+	converge := func(h *agentTestHarness) error {
+		_, err := ConvergeOnce(context.Background(), h.d, InitialAgentState(), nil, nil)
+		return err
+	}
+
+	t.Run("a working version starts after failed versions filled the disk", func(t *testing.T) {
+		h, disk, served := newComputer(28)
+		disk.initExit = 1
+		for _, version := range []string{"v1", "v2"} {
+			*served = release(disk, version)
+			if err := converge(h); err == nil || !strings.Contains(err.Error(), "init") {
+				t.Fatalf("%s: expected its init to fail, got %v", version, err)
+			}
+		}
+		disk.initExit = 0
+		fixed := release(disk, "v3")
+		*served = fixed
+		if err := converge(h); err != nil {
+			t.Fatalf("v3 did not start: %v", err)
+		}
+		for _, name := range []string{"octogee-gateway", "octogee-gateway-edge"} {
+			if c := h.docker.containers[name]; c == nil || !c.Running {
+				t.Fatalf("%s is not running", name)
+			}
+		}
+		for _, ref := range ImagesToPull(fixed) {
+			if disk.pulls[ref] != 1 {
+				t.Fatalf("%s pulled %d times", ref, disk.pulls[ref])
+			}
+		}
+	})
+
+	t.Run("a disk filled by other data reports the shortfall without pulling again", func(t *testing.T) {
+		h, disk, served := newComputer(28)
+		working := release(disk, "v1")
+		*served = working
+		if err := converge(h); err != nil {
+			t.Fatal(err)
+		}
+		disk.present[disk.add("registry.example/leftover", 2)] = true
+		disk.otherData += 16 * agentTestGiB
+		next := release(disk, "v2")
+		*served = next
+		for range 3 {
+			if err := converge(h); err == nil || !strings.Contains(err.Error(), "boot disk needs at least 16 GiB free") {
+				t.Fatalf("expected the headroom error, got %v", err)
+			}
+		}
+		cached := []string{next.Init.Image, next.Containers[0].Image}
+		for _, ref := range cached {
+			if disk.pulls[ref] != 1 {
+				t.Fatalf("%s pulled %d times", ref, disk.pulls[ref])
+			}
+		}
+		want := sorted(append(cached, working.Containers[0].Image, working.Containers[1].Image)...)
+		if got := disk.images(); !slices.Equal(got, want) {
+			t.Fatalf("images on disk = %v, want %v", got, want)
+		}
+		if c := h.docker.containers["octogee-gateway"]; c == nil || !c.Running || c.Config["Image"] != working.Containers[0].Image {
+			t.Fatal("the working gateway was stopped")
+		}
+	})
+
+	t.Run("replacing one service keeps every image of the bundle", func(t *testing.T) {
+		h, disk, served := newComputer(28)
+		b := release(disk, "v1")
+		*served = b
+		if err := converge(h); err != nil {
+			t.Fatal(err)
+		}
+		disk.present[disk.add("registry.example/leftover", 25)] = true
+		b.Containers[1].Image = disk.add("registry.example/edge", 4)
+		if err := converge(h); err != nil {
+			t.Fatal(err)
+		}
+		if disk.pulls[b.Init.Image] != 1 || disk.pulls[b.Containers[0].Image] != 1 || !slices.Contains(disk.images(), b.Init.Image) {
+			t.Fatalf("bundle images were not kept: %v", disk.images())
+		}
+	})
+
+	t.Run("standby keeps its prefetched images", func(t *testing.T) {
+		h, disk, _ := newComputer(28)
+		h.d.GatewayID, h.d.APIUrl = "", ""
+		prefetched := disk.add("registry.example/gateway", 12)
+		offered := disk.add("registry.example/gateway", 12)
+		disk.present[disk.add("registry.example/leftover", 26)] = true
+		h.d.PrefetchImages = []string{prefetched}
+		polls := 0
+		h.d.WaitForBinding = func(context.Context) (*WarmStandbyBinding, error) {
+			polls++
+			return &WarmStandbyBinding{GatewayImage: offered}, nil
+		}
+		RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
+			Interval: time.Second,
+			Sleep:    func(context.Context, time.Duration) {},
+			Stop:     func() bool { return polls == 3 },
+		})
+		if got, want := disk.images(), sorted(prefetched, offered); !slices.Equal(got, want) {
+			t.Fatalf("images on disk = %v, want %v", got, want)
+		}
+		if disk.pulls[prefetched] != 1 || disk.pulls[offered] != 1 {
+			t.Fatalf("images were pulled again: %v", disk.pulls)
 		}
 	})
 }
