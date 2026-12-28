@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
@@ -18,34 +17,6 @@ type PostgresAgentStoreTarget struct {
 	Schema    string `json:"schema"`
 	GatewayID string `json:"gatewayId,omitempty"`
 	ShardID   string `json:"shardId,omitempty"`
-}
-
-func BuildPostgresAgentStoreTargets(records []platformstate.AgentStoreRecord, shardID string) ([]PostgresAgentStoreTarget, error) {
-	out := make([]PostgresAgentStoreTarget, 0, len(records))
-	for _, rec := range records {
-		key, err := platformstate.AgentStoreKeyOf(rec)
-		if err != nil {
-			return nil, err
-		}
-		gwID := ""
-		if rec.GatewayID != nil {
-			gwID = *rec.GatewayID
-		}
-		out = append(out, PostgresAgentStoreTarget{
-			Key:       key,
-			Kind:      rec.Kind,
-			StoreID:   rec.StoreID,
-			AgentID:   rec.AgentID,
-			Family:    rec.Family,
-			Schema:    rec.Schema,
-			GatewayID: gwID,
-			ShardID:   shardID,
-		})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Key < out[j].Key
-	})
-	return out, nil
 }
 
 func RebindAgentStoreGateway(

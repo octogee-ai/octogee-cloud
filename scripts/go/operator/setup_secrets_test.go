@@ -83,14 +83,18 @@ func envFile(values map[string]string) string {
 
 var color = regexp.MustCompile("\x1b\\[[0-9;]*m")
 
-func (i *installation) run(t *testing.T, script string, args ...string) scripttest.Result {
-	t.Helper()
-	result := scripttest.Script{
+func (i *installation) script(t *testing.T, script string, args ...string) scripttest.Script {
+	return scripttest.Script{
 		Path: filepath.Join(i.root, "scripts", script), Args: args, Dir: i.root,
 		Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": filepath.Join(i.root, "deployment-targets.json")},
 		Tools: tools{"go": goBuild(t), "gcloud": i.manager.gcloud(t), "kubectl": i.cluster.kubectl(t),
 			"curl": func(call) reply { return scripttest.Out(i.openAI) }},
-	}.Run(t)
+	}
+}
+
+func (i *installation) run(t *testing.T, script string, args ...string) scripttest.Result {
+	t.Helper()
+	result := i.script(t, script, args...).Run(t)
 	leavesNoKeyFiles(t, result)
 	result.Stdout = color.ReplaceAllString(result.Stdout, "")
 	return result
