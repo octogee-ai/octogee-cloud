@@ -50,7 +50,7 @@ describe("package checks selected before runner allocation", () => {
   });
 
   it("scopes desktop, charts, terraform, and vm-bridge changes without running core or unrelated services", () => {
-    expect(names(["desktop/image/build.sh"])).toEqual(["scripts", "gateway-supervisor", "vm-gateway-agent", "fleet-controller", "release-artifacts"]);
+    expect(names(["desktop/image/build.sh"])).toEqual(["scripts", "gateway-supervisor", "vm-gateway-agent", "vm-systemd", "fleet-controller", "release-artifacts"]);
     expect(names(["vm-gateway-agent/agent.go"])).toEqual(["scripts", "vm-gateway-agent", "release-artifacts"]);
     expect(names(["charts/octogee/values.yaml"])).toEqual(["scripts", "gateway-edge", "fleet-controller", "release-artifacts"]);
     expect(names(["terraform/modules/gke/main.tf"])).toEqual(always);

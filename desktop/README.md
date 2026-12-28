@@ -114,7 +114,8 @@ go -C scripts/go test -run 'DesktopNode|Hobby' ./gateway
 
 After a change to a systemd unit or to `octo-scratch-storage`, also run the
 tests that boot the image's units with systemd in a privileged Docker
-container. They are skipped otherwise, also in CI:
+container. They are skipped unless the variable is set. In CI, the
+`vm-systemd` check runs them:
 
 ```bash
 OCTOGEE_NATIVE_SYSTEMD=1 go -C scripts/go test -run Native ./vm
