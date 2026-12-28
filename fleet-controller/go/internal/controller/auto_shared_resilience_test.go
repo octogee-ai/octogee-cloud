@@ -91,6 +91,11 @@ func newAutoSharedFixture(t *testing.T, phase string) *autoSharedFixture {
 
 func newAutoSharedWorkspace(t *testing.T, phase, slug string) *autoSharedFixture {
 	t.Helper()
+	return newAutoSharedPlacement(t, phase, slug, "shared-old", 3)
+}
+
+func newAutoSharedPlacement(t *testing.T, phase, slug, from string, epoch int) *autoSharedFixture {
+	t.Helper()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
@@ -122,9 +127,9 @@ func newAutoSharedWorkspace(t *testing.T, phase, slug string) *autoSharedFixture
 		now:       time.UnixMilli(1_700_000_000_000),
 		uid:       "u-resilience",
 		slug:      slug,
-		from:      "shared-old",
+		from:      from,
 		to:        "shared-new",
-		epoch:     3,
+		epoch:     epoch,
 		agent:     "octogee-" + slug + "-coach",
 	}
 	var releases [2]map[string]any
