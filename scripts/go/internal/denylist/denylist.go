@@ -229,6 +229,14 @@ func Check(file string, content []byte) []Hit {
 	return hits
 }
 
+// Git publishes the target of a symbolic link, not the file behind it.
+func published(path string) ([]byte, error) {
+	if target, err := os.Readlink(path); err == nil {
+		return []byte(target), nil
+	}
+	return os.ReadFile(path)
+}
+
 // Scan checks every readable file below root except Git data and installed packages.
 func Scan(root string) (files int, hits []Hit, err error) {
 	root, err = filepath.EvalSymlinks(root)
@@ -243,7 +251,7 @@ func Scan(root string) (files int, hits []Hit, err error) {
 		if entry.IsDir() && (entry.Name() == ".git" || entry.Name() == "node_modules") {
 			return filepath.SkipDir
 		}
-		if entry.Type().IsRegular() {
+		if entry.Type().IsRegular() || entry.Type()&fs.ModeSymlink != 0 {
 			paths = append(paths, path)
 		}
 		return nil
@@ -257,7 +265,7 @@ func Scan(root string) (files int, hits []Hit, err error) {
 	for range runtime.GOMAXPROCS(0) {
 		workers.Go(func() {
 			for i := range next {
-				content, err := os.ReadFile(paths[i])
+				content, err := published(paths[i])
 				if err != nil {
 					failures[i] = err
 					continue
