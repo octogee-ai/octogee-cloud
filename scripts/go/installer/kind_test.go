@@ -29,7 +29,7 @@ type machine struct {
 }
 
 func newKind(t *testing.T) (*installation, *machine) {
-	i := newInstallation(t, "kind", "kind-octogee", map[string]string{}, "octogee", "", "", nil)
+	i := newInstallation(t, "kind", "kind-octogee", map[string]string{}, "octogee", "", "", "", "", nil)
 	i.claim = func() {}
 	i.up = []string{"--pull", "--sha=" + published}
 	m := &machine{provider: i.provider, machine: "x86_64", mirrors: map[string]string{}}

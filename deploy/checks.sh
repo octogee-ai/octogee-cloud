@@ -47,7 +47,7 @@ object_store_round_trip() {
 }
 
 bot_exists() {
-  mmctl_local user search "${BOT_NAME}" | grep -qw "${BOT_NAME}"
+  mmctl_local user search "${BOT_NAME}" | grep -w "${BOT_NAME}" >/dev/null
 }
 
 gateway_ready() {
@@ -56,7 +56,7 @@ gateway_ready() {
 }
 
 gateway_connected_to_chat() {
-  k logs deploy/gateway -c gateway | grep -q "\[mattermost\] connected as"
+  k logs deploy/gateway -c gateway | grep "\[mattermost\] connected as" >/dev/null
 }
 
 run_checks() {

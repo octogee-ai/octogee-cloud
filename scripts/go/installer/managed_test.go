@@ -19,6 +19,8 @@ const (
 	amd64     = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 	index     = `{"manifests":[{"digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","platform":{"os":"linux","architecture":"arm64"}},{"digest":"` + amd64 + `","platform":{"os":"linux","architecture":"amd64"}}]}`
 	modelKey  = "example model key"
+	ebsDriver = "ebs.csi.aws.com"
+	pdDriver  = "pd.csi.storage.gke.io"
 )
 
 // installation is one installer with the account and cluster that it works on.
@@ -31,22 +33,24 @@ type installation struct {
 	tools         tools
 }
 
-func newInstallation(t *testing.T, script, context string, env map[string]string, account, disk, handle string, usedBy map[string][]string) *installation {
+func newInstallation(t *testing.T, script, context string, env map[string]string, account, disk, location, handle, driver string, usedBy map[string][]string) *installation {
 	root := t.TempDir()
 	state := filepath.Join(root, account)
 	i := &installation{script: script, state: state, up: []string{"--sha=" + published}, env: env, cluster: newCluster(filepath.Join(state, "kubeconfig"), context), provider: &provider{held: map[string]string{}, usedBy: usedBy}}
-	i.claim = func() {
-		i.held[disk] = ""
-		i.volumes[handle] = func() { delete(i.held, disk) }
-	}
+	i.claim = func() { i.mount(disk, location, handle, volume{policy: "Delete", driver: driver, maker: driver}) }
 	i.env["OPENROUTER_API_KEY"] = modelKey
 	i.env["OCTOGEE_"+strings.ToUpper(script)+"_STATE"] = root
 	i.tools = tools{"kubectl": i.kubectl(t), "helm": i.helm(t), "sleep": func(call) reply { return reply{} }, "docker": func(call) reply { return scripttest.Out(index) }}
 	return i
 }
 
+func (i *installation) mount(disk, location, handle string, v volume) {
+	v.release = func() { delete(i.held, disk) }
+	i.held[disk], i.volumes[handle] = location, v
+}
+
 func newEKS(t *testing.T) (*installation, *amazon) {
-	i := newInstallation(t, "eks", "eks_"+awsRegion+"_octogee", map[string]string{"AWS_REGION": awsRegion}, awsAccount+"-"+awsRegion, "volume/vol-1", "vol-1", map[string][]string{
+	i := newInstallation(t, "eks", "eks_"+awsRegion+"_octogee", map[string]string{"AWS_REGION": awsRegion}, awsAccount+"-"+awsRegion, "volume/vol-1", "", "vol-1", ebsDriver, map[string][]string{
 		"volume":          {"cluster"},
 		"db-subnet-group": {"db-instance"}, "security-group": {"db-instance"}, "cluster": {"db-instance", "db-subnet-group", "security-group"},
 		"launch-template": {"nodegroup"}, "user": {"access-key", "user-policy"}})
@@ -56,7 +60,7 @@ func newEKS(t *testing.T) (*installation, *amazon) {
 }
 
 func newGKE(t *testing.T) (*installation, *google) {
-	i := newInstallation(t, "gke", "gke_"+gcpProject+"_us-central1-a_octogee", map[string]string{"GCP_PROJECT": gcpProject}, gcpProject, "compute disks/disk-1", "projects/"+gcpProject+"/zones/us-central1-a/disks/disk-1", map[string][]string{
+	i := newInstallation(t, "gke", "gke_"+gcpProject+"_us-central1-a_octogee", map[string]string{"GCP_PROJECT": gcpProject}, gcpProject, "compute disks/disk-1", "us-central1-a", "projects/"+gcpProject+"/zones/us-central1-a/disks/disk-1", pdDriver, map[string][]string{
 		"compute disks":    {"container clusters"},
 		"compute networks": {"container clusters", "sql instances", "compute networks peerings", "compute addresses", "compute routers"}, "iam service-accounts": {"storage hmac"}})
 	account := &google{provider: i.provider, cluster: i.cluster}
@@ -287,6 +291,61 @@ func TestRemovalIsConfirmedBeforeTheLocalStateGoes(t *testing.T) {
 			i.idle = "storage buckets"
 		}
 		i.run(t, "down").Refused(t, "Left:", ": ", "run down again: that is safe")
+		finishes(t, i)
+	})
+}
+
+func TestRemovalDeletesOnlyDisksOfItsOwnDriver(t *testing.T) {
+	onBoth(t, func(t *testing.T, i *installation) {
+		i.run(t, "up").Succeeded(t)
+		kind, prefix, zone, driver := "volume/", "", "", ebsDriver
+		if i.script == "gke" {
+			kind, prefix, zone, driver = "compute disks/", "projects/"+gcpProject+"/zones/us-central1-f/disks/", "us-central1-f", pdDriver
+			i.mount(kind+"vol-zonal", zone, prefix+"vol-zonal", volume{policy: "Delete", driver: driver, maker: driver})
+			i.mount(kind+"vol-regional", "us-central1", "projects/"+gcpProject+"/regions/us-central1/disks/vol-regional", volume{policy: "Delete", driver: driver, maker: driver})
+		}
+		i.mount(kind+"vol-retained", zone, prefix+"vol-retained", volume{policy: "Retain", driver: driver, maker: driver})
+		i.mount(kind+"vol-existing", zone, prefix+"vol-existing", volume{policy: "Delete", driver: driver})
+		i.mount("files/share", "", "share::files", volume{policy: "Delete", driver: "files.example", maker: "files.example"})
+		i.mount(kind+"vol-changed", zone, prefix+"vol-changed", volume{policy: "Delete", driver: driver, maker: driver})
+
+		i.stuck, i.fail, i.reason = true, "delete cluster", "deletion refused"
+		if i.script == "gke" {
+			i.fail = "container clusters delete"
+		}
+		i.run(t, "down").Refused(t, "deletion refused", "vol-changed")
+		changed := i.volumes[prefix+"vol-changed"]
+		changed.policy = "Retain"
+		i.volumes[prefix+"vol-changed"] = changed
+		recorded, err := os.OpenFile(filepath.Join(i.state, "disks"), os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = recorded.WriteString("share::old\n")
+		_ = recorded.Close()
+
+		i.fail = ""
+		result := i.run(t, "down").Succeeded(t)
+		want := []string{"files/share", kind + "vol-changed", kind + "vol-existing", kind + "vol-retained"}
+		if left := slices.Sorted(maps.Keys(i.held)); !slices.Equal(left, slices.Sorted(slices.Values(want))) {
+			t.Errorf("left %v, want %v", left, want)
+		}
+		for _, handle := range []string{"share::files", prefix + "vol-changed", prefix + "vol-existing", prefix + "vol-retained"} {
+			if !strings.Contains(result.Stdout, "  "+handle+"\n") {
+				t.Errorf("does not name %s, which it kept", handle)
+			}
+		}
+	})
+}
+
+func TestRemovalWhenTheClusterDoesNotAnswer(t *testing.T) {
+	onBoth(t, func(t *testing.T, i *installation) {
+		i.run(t, "up").Succeeded(t)
+		i.unreachable = true
+		i.run(t, "down").Refused(t, "Unable to connect to the server", "delete the cluster")
+		for _, key := range []string{"cluster/octogee", "nodegroup/system", "nodegroup/gateways", "container clusters/octogee", "container node-pools/gateways", "volume/vol-1", "compute disks/disk-1"} {
+			delete(i.held, key)
+		}
 		finishes(t, i)
 	})
 }

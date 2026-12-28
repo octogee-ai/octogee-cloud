@@ -529,6 +529,13 @@ Then: octogee-fleet --env=gke gateway ls
 EOF
 }
 
+# Print the --zone or --region flag for a disk handle, or --zones and --regions with the suffix s.
+disk_location() {
+  local scope location
+  IFS=/ read -r _ _ scope location _ <<<"$1"
+  printf -- '--%s%s=%s' "${scope%s}" "${2:-}" "$location"
+}
+
 find_resource() {
   case "$1" in
     cluster) g container clusters list --zone "$GCP_ZONE" --filter="name=$NAME" --format='value(name)' ;;
@@ -540,7 +547,7 @@ find_resource() {
     router) g compute routers list --regions="$GCP_REGION" --filter="name=$NAME" --format='value(name)' ;;
     network) g compute networks list --filter="name=$NAME" --format='value(name)' ;;
     namespace) k get namespace "$NAMESPACE" --ignore-not-found -o name ;;
-    projects/*) g compute disks list --zones="$GCP_ZONE" --filter="name=${1##*/}" --format='value(name)' ;;
+    projects/*) g compute disks list "$(disk_location "$1" s)" --filter="name=${1##*/}" --format='value(name)' ;;
     *) die "unknown resource $1" ;;
   esac
 }
@@ -548,10 +555,12 @@ find_resource() {
 down() {
   log "Deleting the platform in $GCP_PROJECT"
   REMOVABLE=(cluster database assets-bucket workspaces-bucket blob-account database-addresses router network)
+  DISK_DRIVER=pd.csi.storage.gke.io
+  DISK_PATTERN="^projects/$GCP_PROJECT/(zones|regions)/[a-z0-9-]+/disks/[a-z0-9-]+\$"
   trap report_stopped_removal EXIT
   local bucket id peering
-  if [[ -s "$KUBECONFIG_FILE" ]] && resource_exists cluster && resource_exists namespace; then
-    k get pv -o jsonpath='{range .items[*]}{.spec.csi.volumeHandle}{"\n"}{end}' >> "$STATE/disks"
+  if [[ -s "$KUBECONFIG_FILE" ]] && resource_exists cluster && namespace_exists; then
+    record_volumes
     k delete namespace "$NAMESPACE" --wait=true --timeout=10m \
       || echo "gke-install: namespace $NAMESPACE did not finish deleting; the cluster goes next" >&2
   fi
@@ -560,7 +569,7 @@ down() {
   fi
   for id in $(recorded_disks); do
     if resource_exists "$id"; then
-      g compute disks delete "${id##*/}" --zone "$GCP_ZONE"
+      g compute disks delete "${id##*/}" "$(disk_location "$id")"
     fi
   done
   if resource_exists database; then
