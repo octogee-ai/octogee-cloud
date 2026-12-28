@@ -245,7 +245,7 @@ RUN chmod 755 /usr/local/bin/octogee-supervisor /octogee/scripts/node_modules/.b
     && chown node:node /octogee/scripts/secret-resolver.mjs \
     && chown root:root /octogee/scripts \
     && chmod 755 /octogee/scripts /octogee/scripts/node_modules/.bin \
-    && chmod 500 /octogee/scripts/secret-resolver.mjs
+    && chmod 0555 /octogee/scripts/secret-resolver.mjs
 RUN node /octogee/scripts/ops/verify-native-modules.mjs
 RUN /usr/local/bin/octogee-supervisor write-image-agent-schema-descriptor
 
