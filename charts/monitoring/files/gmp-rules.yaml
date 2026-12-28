@@ -147,16 +147,16 @@ spec:
         - alert: GlmControllerDown
           expr: |
             (
-              sum by (namespace) (kube_deployment_status_replicas_available{job="gmp-kube-state-metrics",namespace="octogee",deployment="glm-controller"})
+              sum by (namespace) (kube_deployment_status_replicas_available{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__",deployment="glm-controller"})
               or on(namespace)
-              (0 * kube_namespace_created{job="gmp-kube-state-metrics",namespace="octogee"})
+              (0 * kube_namespace_created{job="gmp-kube-state-metrics",namespace=~"__ENVIRONMENT_NAMESPACES__"})
             ) < 1
           for: 1m
           labels:
             severity: critical
           annotations:
-            summary: "PROD fleet controller has no available backend pods"
-            description: "The fleet controller has had no available backend pods in PROD for 1 minute. Fleet Admin requests may fail. Check node readiness, the glm-controller pod, and PostgreSQL connection errors."
+            summary: "Fleet controller in {{ $labels.namespace }} has no available pods"
+            description: "The fleet controller has had no available pods in {{ $labels.namespace }} for 1 minute. Fleet Admin requests may fail. Check node readiness, the glm-controller pod, and PostgreSQL connection errors."
         - alert: FleetOperationStalled
           expr: max by (namespace, operation_id, kind) (glm_operation_stalled{namespace=~"__ENVIRONMENT_NAMESPACES__",state="parked"}) > 0
           for: 5m

@@ -104,9 +104,6 @@ func TestAlertsReachAnOperatorAndWatchEveryEnvironment(t *testing.T) {
 			t.Errorf("%s does not say what is wrong", name)
 		}
 		for _, selected := range namespaces.FindAllStringSubmatch(charttest.Text(rule, "expr"), -1) {
-			if name == "GlmControllerDown" && selected[2] == "octogee" {
-				continue
-			}
 			if selected[1] != "=~" || selected[2] != "prod-ns|test-ns" {
 				t.Errorf("%s watches namespace%s%q", name, selected[1], selected[2])
 			}
