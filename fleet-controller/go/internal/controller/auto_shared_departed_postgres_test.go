@@ -1027,3 +1027,50 @@ func TestPostgresSharedRebuildStartsOnClaim(t *testing.T) {
 		})
 	}
 }
+
+func TestPostgresSharedMoveOfNewTenantSavesFirstConfig(t *testing.T) {
+	for _, scenario := range []string{"no computer requested", "computer requested"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			f := newAutoSharedPlacement(t, "pending", "resil", "shared-0123456789ab", 0)
+			if err := f.db.Users.Patch(ctx, f.uid, map[string]any{"provisioning": map[string]any{"gitCreatedAt": 3}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "computer requested" {
+				request := map[string]any{"leaseId": "lease-1", "generation": 2, "status": "requested", "cause": "manual", "requestedAt": 4, "sourceGatewayId": f.from, "sourceAssignmentEpoch": f.epoch}
+				if err := f.db.Users.SetActivationLease(ctx, f.uid, request, platformstate.ActivationLeaseFence{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p := &sharedPairFake{source: []string{f.agent}, jobs: []any{}, scratch: []any{}}
+			p.attachPending(t, f)
+			var saved []string
+			f.d.initializeSharedConfig = func(_ context.Context, uid, slug string, startedAt, gitCreatedAt int64) (string, error) {
+				saved = append(saved, fmt.Sprintf("%s/%s/%d/%d", uid, slug, startedAt, gitCreatedAt))
+				return f.rev, nil
+			}
+			next := f.d.surge.Transport
+			f.d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
+				if strings.HasPrefix(req.URL.Path, "/flush/") && len(saved) == 0 {
+					w := httptest.NewRecorder()
+					err := json.NewEncoder(w).Encode(map[string]any{"migrationId": f.migID, "slug": f.slug, "ok": false})
+					return w.Result(), err
+				}
+				return next.RoundTrip(req)
+			})
+			if err := f.d.operationTick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			op, user := f.mustOp(t), f.mustUser(t)
+			if op.Status != "succeeded" || user.Gateway.GatewayID != f.to {
+				t.Fatalf("new tenant stayed on %s: move %s, output %v", user.Gateway.GatewayID, op.Status, op.Output)
+			}
+			if want := []string{f.uid + "/" + f.slug + "/2/3"}; !slices.Equal(saved, want) {
+				t.Fatalf("first config saves = %v, want %v", saved, want)
+			}
+			if scenario == "computer requested" && user.ActivationLease["status"] != "requested" {
+				t.Fatalf("the move dropped the computer request: %v", user.ActivationLease)
+			}
+		})
+	}
+}
