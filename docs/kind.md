@@ -39,7 +39,7 @@ Gitea. The OpenClaw Control UI is available on isolated gateways.
 - Node.js 24
 - openssl, ssh-keygen and git
 - the GitHub CLI, `gh`, to select a smoke-tested main commit or look up the latest tag
-- Go, to install the `octogee-fleet` command line
+- Go, to install the `octogee-fleet` command line and sign its tokens
 - a model provider key, so agents can reply. The script will not install
   without one. OpenRouter is recommended; [Model provider keys](#model-provider-keys)
   says where to get each one
@@ -233,9 +233,9 @@ to your `PATH` if your shell cannot find `octogee-fleet`.
 
 On kind the command line signs in with the operator key that the script
 generated. The fleet controller trusts the matching public key
-(`FLEET_OPERATOR_PUBLIC_KEY`), and `scripts/ops/operator-token.mjs` signs a token
+(`FLEET_OPERATOR_PUBLIC_KEY`), and `core/go/cmd/operator-token` signs a token
 that lasts ten minutes. The script writes a configuration for the command line
-to `$STATE/fleet-config.json`. It runs `scripts/ops/operator-token.mjs` from
+to `$STATE/fleet-config.json`. It runs `core/go/cmd/operator-token` with Go from
 this checkout by its full path, so keep the checkout where it is while you use
 the cluster.
 

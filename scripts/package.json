@@ -6,9 +6,10 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "with-platform-state": "node ops/with-platform-state.mjs",
+    "with-platform-state": "ops/with-platform-state.sh",
     "rotate-secret-store-key": "go -C ../core/go run ./cmd/rotate-secret-store-key",
     "test": "go -C go test -race ./... && npx vitest run __tests__",
+    "retire-legacy-alertmanager": "go -C ../core/go run ./cmd/retire-legacy-alertmanager",
     "sweep-orphaned-vms": "go -C ../core/go run ./cmd/sweep-orphaned-vms",
     "audit-coverage": "go -C go run ./cmd/audit-coverage",
     "verify-silent-post": "sh ops/verify-silent-post.sh",

@@ -45,7 +45,7 @@ not set it up yet.
   with Helm 4.3), Docker (only `docker buildx imagetools`, to read image
   digests), Node.js 24, openssl, ssh-keygen and git. The smoke-tested main
   path also uses GitHub CLI (`gh`).
-- Go, to install `octogee-fleet`.
+- Go, to install `octogee-fleet` and sign its tokens.
 - A model provider key. OpenRouter is recommended;
   [Model provider keys](kind.md#model-provider-keys) says where to get each one
   and which models it gives agents.
@@ -172,8 +172,8 @@ export STATE=~/.local/state/octogee-gke/$GCP_PROJECT
 export OCTOGEE_FLEET_CONFIG="$STATE/fleet-config.json"
 ```
 
-The command line signs in with the operator key the script generated, through
-`scripts/ops/operator-token.mjs` in this checkout. Keep the Admin API forwarded
+The command line signs in with the operator key the script generated. It runs
+`core/go/cmd/operator-token` from this checkout with Go. Keep the Admin API forwarded
 in a second terminal. The fleet controller serves it, and its Service is named
 `glm-controller`, a [name from before the rename](legacy-names.md#storage-and-images):
 
