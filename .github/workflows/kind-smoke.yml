@@ -216,6 +216,7 @@ jobs:
               fi
             done
             kubectl --kubeconfig="$kubeconfig" -n octogee-local logs deployment/glm-controller --tail=300 || true
+            kubectl --kubeconfig="$kubeconfig" -n octogee-local logs deployment/octogee-gitea -c gitea --tail=300 || true
           fi
           df -h /
 
