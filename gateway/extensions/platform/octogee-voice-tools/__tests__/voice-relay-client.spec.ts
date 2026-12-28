@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocketServer } from "ws";
 import { createVoiceRelayClient } from "../voice-relay-client.js";
 
 function streamOf(chunks: Buffer[]): Response {
@@ -37,4 +40,51 @@ describe("voice relay client — tts", () => {
     };
     await expect(drain()).rejects.toMatchObject({ name: "VoiceRelayError", status: 429, message: expect.stringContaining("too_many_tts_requests") });
   });
+
+  it("cancels the relay's response when playback stops early", async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({ pull: (controller) => controller.enqueue(new Uint8Array(480)), cancel });
+    const client = createVoiceRelayClient({ baseUrl: "https://relay.local", gatewayId: "gw-mom", tokenPath: "/nonexistent/token", fetchImpl: async () => new Response(body) });
+    for await (const frame of client.tts({ text: "hello" })) {
+      expect(frame.length).toBe(480);
+      break;
+    }
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+});
+
+describe("voice relay client — stt", () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("closes the connection after the final transcript when the relay leaves it open", async () => {
+    const relay = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    try {
+      await once(relay, "listening");
+      const closed = new Promise<void>((resolve) => {
+        relay.on("connection", (socket) => {
+          socket.on("close", () => resolve());
+          socket.send(JSON.stringify({ type: "final", text: "good morning" }));
+        });
+      });
+      const onFinal = vi.fn();
+      const onError = vi.fn();
+      const { port } = relay.address() as AddressInfo;
+      createVoiceRelayClient({ baseUrl: `http://127.0.0.1:${port}`, gatewayId: "gw-mom", tokenPath: "/nonexistent/token" }).openStt({ onFinal, onError });
+      await closed;
+      expect(onFinal).toHaveBeenCalledExactlyOnceWith("good morning");
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      for (const socket of relay.clients) socket.terminate();
+      relay.close();
+    }
+  }, 2_000);
+
+  it("reports a connection that cannot be created and stops waiting for it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const error = await new Promise<Error>((resolve) => {
+      createVoiceRelayClient({ baseUrl: "http://not a host", gatewayId: "gw-mom", tokenPath: "/nonexistent/token" }).openStt({ onError: resolve });
+    });
+    expect(error.message).toContain("Invalid URL");
+    expect(vi.getTimerCount()).toBe(0);
+  }, 2_000);
 });
