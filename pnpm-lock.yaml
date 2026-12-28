@@ -306,6 +306,25 @@ importers:
 
   gateway-supervisor: {}
 
+  gateway/bundled-extensions/octogee-identity-tools:
+    dependencies:
+      ws:
+        specifier: ^8.23.2
+        version: 8.23.2
+    devDependencies:
+      '@octogee/shared':
+        specifier: workspace:*
+        version: link:../../../shared
+      '@types/node':
+        specifier: ^26.6.12
+        version: 26.6.12
+      '@types/ws':
+        specifier: ^8.18.2
+        version: 8.18.2
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.6.12)(@vitest/coverage-v8@5.1.2)(vite@8.4.1(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))
+
   gateway/extensions/platform/octogee-access-tools:
     dependencies:
       typebox:
@@ -364,7 +383,20 @@ importers:
         version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.6.12)(@vitest/coverage-v8@5.1.2)(vite@8.4.1(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))
 
   gateway/extensions/platform/octogee-voice-tools:
+    dependencies:
+      ws:
+        specifier: ^8.23.2
+        version: 8.23.2
     devDependencies:
+      '@octogee/shared':
+        specifier: workspace:*
+        version: link:../../../../shared
+      '@types/node':
+        specifier: ^26.6.12
+        version: 26.6.12
+      '@types/ws':
+        specifier: ^8.18.2
+        version: 8.18.2
       vitest:
         specifier: ^5.1.2
         version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.6.12)(@vitest/coverage-v8@5.1.2)(vite@8.4.1(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))

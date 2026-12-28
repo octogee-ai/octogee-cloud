@@ -3,5 +3,22 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "openclaw": { "extensions": ["./index.js"] }
+  "license": "MIT",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "ws": "^8.23.2"
+  },
+  "devDependencies": {
+    "@octogee/shared": "workspace:*",
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
+    "vitest": "^5.1.2"
+  },
+  "openclaw": {
+    "extensions": [
+      "./index.js"
+    ]
+  }
 }

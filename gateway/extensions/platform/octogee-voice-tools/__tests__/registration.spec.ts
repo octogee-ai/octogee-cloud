@@ -7,7 +7,7 @@ vi.mock('openclaw/plugin-sdk/plugin-entry', () => ({ definePluginEntry: (entry: 
 vi.mock('openclaw/plugin-sdk/realtime-voice', () => ({
   REALTIME_VOICE_AUDIO_FORMAT_PCM16_24KHZ: { encoding: 'pcm16', sampleRateHz: 24000, channels: 1 },
 }));
-vi.mock('@octogee/core/voice-relay-client', () => ({ createVoiceRelayClient: providers.relay }));
+vi.mock('../voice-relay-client.js', () => ({ createVoiceRelayClient: providers.relay }));
 vi.mock('../bridge.js', () => ({ createOctogeeVoiceBridge: providers.speech }));
 vi.mock('../openai-bridge.js', () => ({ createBrokeredOpenAiBridge: providers.openai }));
 import plugin from '../index.js';

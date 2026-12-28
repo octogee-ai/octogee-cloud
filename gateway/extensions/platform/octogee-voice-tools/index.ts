@@ -1,7 +1,7 @@
 import { definePluginEntry, type OpenClawPluginApi } from 'openclaw/plugin-sdk/plugin-entry';
 import { REALTIME_VOICE_AUDIO_FORMAT_PCM16_24KHZ } from 'openclaw/plugin-sdk/realtime-voice';
-import { trustedBrokerBaseUrl } from '@octogee/core/trusted-broker-url';
-import { createVoiceRelayClient } from '@octogee/core/voice-relay-client';
+import { trustedBrokerBaseUrl } from './trusted-broker-url.js';
+import { createVoiceRelayClient } from './voice-relay-client.js';
 import { createOctogeeVoiceBridge } from './bridge.js';
 import { createBrokeredOpenAiBridge } from './openai-bridge.js';
 
