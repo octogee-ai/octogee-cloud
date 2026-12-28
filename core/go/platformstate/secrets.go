@@ -2,7 +2,6 @@ package platformstate
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -556,10 +555,6 @@ func (r *AccessRepo) RevokeModelBrokerToken(ctx context.Context, tokenHash strin
 	}, nil)
 }
 
-func (r *AccessRepo) DeleteModelBrokerToken(ctx context.Context, tokenHash string) error {
-	return DeleteRecord(ctx, r.session, "access.modelBrokerTokens.delete", RecordTarget{Table: modelBrokerTokensTable, Key: []any{tokenHash}}, nil)
-}
-
 func (r *AccessRepo) GetModelBrokerGatewayToken(ctx context.Context, pointerKey string) (*ModelBrokerGatewayToken, error) {
 	row, err := SelectByKey(ctx, r.session, "access.modelBrokerGatewayTokens.get", RecordTarget{Table: modelBrokerGatewayTokensTable, Key: []any{pointerKey}})
 	if err != nil || row == nil {
@@ -715,12 +710,4 @@ func (r *AccessRepo) RecordAccessDenial(ctx context.Context, at int64, gatewayID
 		return "", err
 	}
 	return id, nil
-}
-
-func randomHexToken(nBytes int) (string, error) {
-	b := make([]byte, nBytes)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
 }

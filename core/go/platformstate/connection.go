@@ -272,6 +272,8 @@ func (s DatabaseSettings) PoolConfig(applicationName string) (*pgxpool.Config, e
 		cfg.ConnConfig.Database = s.Database
 		cfg.ConnConfig.User = s.User
 		cfg.ConnConfig.Password = s.Password
+		// pgx derives these from its default host, without TLS.
+		cfg.ConnConfig.Fallbacks = nil
 	}
 
 	if strings.HasPrefix(s.Host, "/") {

@@ -12,12 +12,16 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -220,15 +224,38 @@ func TestInMemoryUsageLedgerContracts(t *testing.T) {
 	checkUsageLedger(t, NewInMemoryUsageLedger())
 }
 
+// This module does not depend on core/go, so read its migrations from source.
+func platformSchema(t *testing.T) string {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), "../../../../core/go/platformstate/migrations.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ddl strings.Builder
+	ast.Inspect(file, func(node ast.Node) bool {
+		field, ok := node.(*ast.KeyValueExpr)
+		if !ok {
+			return true
+		}
+		if name, ok := field.Key.(*ast.Ident); ok && name.Name == "SQL" {
+			sql, err := strconv.Unquote(field.Value.(*ast.BasicLit).Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ddl.WriteString(sql + ";\n")
+		}
+		return true
+	})
+	if ddl.Len() == 0 {
+		t.Fatal("found no platform migrations")
+	}
+	return ddl.String()
+}
+
 func TestPostgresUsageLedgerContracts(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("requires disposable PostgreSQL")
-	}
-	ddl, err := exec.CommandContext(t.Context(), "node", "--input-type=module", "-e", `import {PLATFORM_STATE_MIGRATIONS as migrations} from "../../../../core/src/platform-state/postgres/migrations.ts";
- for (const migration of migrations) console.log(migration.sql);`).CombinedOutput()
-	if err != nil {
-		t.Fatalf("platform migrations: %v: %s", err, ddl)
 	}
 	ctx := t.Context()
 	conn, err := pgx.Connect(ctx, dsn)
@@ -242,7 +269,7 @@ func TestPostgresUsageLedgerContracts(t *testing.T) {
 	}
 	defer tx.Rollback(ctx)
 	const schema = "broker_ledger_contract"
-	if _, err := tx.Exec(ctx, "CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema+"; "+string(ddl)); err != nil {
+	if _, err := tx.Exec(ctx, "CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema+"; "+platformSchema(t)); err != nil {
 		t.Fatal(err)
 	}
 	checkUsageLedger(t, NewPostgresUsageLedger(tx, schema))
