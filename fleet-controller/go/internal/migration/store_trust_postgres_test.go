@@ -55,9 +55,9 @@ func handoffAttempt(f *erasureFixture, move StoreHandoff) func(string) error {
 		tx, err := f.pool.Begin(f.ctx)
 		f.check(err)
 		defer tx.Rollback(f.ctx)
-		_, err = tx.Exec(f.ctx, "GRANT CREATE ON DATABASE "+schemaIdentifier(move.Database)+" TO "+source+"; SET LOCAL ROLE "+source+"; SET LOCAL search_path="+schema)
+		_, err = tx.Exec(f.ctx, "CREATE SCHEMA "+aux+" AUTHORIZATION "+source+"; SET LOCAL ROLE "+source+"; SET LOCAL search_path="+schema)
 		f.check(err)
-		if _, err = tx.Exec(f.ctx, strings.NewReplacer("$AUX", aux, "$LOGIN", move.Source.Login, "$PEER", peer, "$SCHEMA", schema).Replace(setup)); err != nil {
+		if _, err = tx.Exec(f.ctx, strings.NewReplacer("$AUX", aux, "$LOGIN", move.Source.Login, "$OWNER", source, "$PEER", peer, "$SCHEMA", schema).Replace(setup)); err != nil {
 			f.Fatalf("setup %q: %v", setup, err)
 		}
 		_, err = tx.Exec(f.ctx, "RESET ROLE")
@@ -80,7 +80,7 @@ func wantRefusals(t *testing.T, attempt func(string) error, refused map[string]s
 func TestPostgresStoreHandoffRefusesPlantedObjects(t *testing.T) {
 	f, move, access := trustFixture(t, false)
 	attempt := handoffAttempt(f, move)
-	const leak = "CREATE SCHEMA $AUX; CREATE FUNCTION $AUX.leak(v text) RETURNS text IMMUTABLE LANGUAGE sql AS 'SELECT v'; "
+	const leak = "CREATE FUNCTION $AUX.leak(v text) RETURNS text IMMUTABLE LANGUAGE sql AS 'SELECT v'; "
 	const trigger = "() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER planted AFTER UPDATE ON schema_meta FOR EACH ROW EXECUTE FUNCTION "
 	wantRefusals(t, attempt, map[string]string{
 		"definer function":        "CREATE FUNCTION steal() RETURNS int SECURITY DEFINER LANGUAGE sql AS 'SELECT 1'",
@@ -105,10 +105,10 @@ func TestPostgresStoreHandoffRefusesPlantedObjects(t *testing.T) {
 		"external check":          leak + "ALTER TABLE schema_meta ADD CHECK ($AUX.leak(role) IS NOT NULL)",
 		"external index":          leak + "CREATE INDEX planted ON schema_meta ($AUX.leak(role))",
 		"built-in default":        "ALTER TABLE schema_meta ADD planted boolean DEFAULT (pg_notify('leak','x') IS NULL)",
-		"domain column":           "CREATE SCHEMA $AUX; CREATE DOMAIN $AUX.planted AS text; ALTER TABLE schema_meta ADD planted $AUX.planted",
+		"domain column":           "CREATE DOMAIN $AUX.planted AS text; ALTER TABLE schema_meta ADD planted $AUX.planted",
 		"metadata type":           "ALTER TABLE openclaw_schema_meta ALTER store_id TYPE varchar",
-		"external partition":      "CREATE SCHEMA $AUX; CREATE TABLE planted (id int) PARTITION BY RANGE (id); CREATE TABLE $AUX.part PARTITION OF planted DEFAULT",
-		"external child":          "CREATE SCHEMA $AUX; CREATE TABLE $AUX.child () INHERITS (schema_meta)",
+		"external partition":      "CREATE TABLE planted (id int) PARTITION BY RANGE (id); CREATE TABLE $AUX.part PARTITION OF planted DEFAULT",
+		"external child":          "CREATE TABLE $AUX.child () INHERITS (schema_meta)",
 		"changed projection":      "DROP TABLE IF EXISTS memory_index_chunks_vec CASCADE; CREATE TABLE memory_index_chunks_vec (embedding public.vector(1536), embedding_bits bit(1536) GENERATED ALWAYS AS (CASE WHEN public.vector_norm(embedding) > 1 THEN public.binary_quantize(embedding)::bit(1536) ELSE NULL END) STORED)",
 		"changed index predicate": "DROP TABLE IF EXISTS cache_entries CASCADE; CREATE TABLE cache_entries (scope text, key text, expires_at bigint); CREATE INDEX idx_agent_cache_expiry ON cache_entries (scope, expires_at, key) WHERE expires_at IS NULL",
 	})
@@ -143,7 +143,7 @@ func TestPostgresStoreHandoffAdmitsPinnedNativeSchemas(t *testing.T) {
 		"native view grant":          "GRANT SELECT ON openclaw_search_case_map TO PUBLIC",
 	})
 	for i, ddl := range f.agents {
-		setup := "DROP SCHEMA $SCHEMA CASCADE; CREATE SCHEMA $SCHEMA; " + strings.ReplaceAll(ddl, "__SCHEMA__", move.Anchors[0].Schema) +
+		setup := "DROP SCHEMA $SCHEMA CASCADE; RESET ROLE; CREATE SCHEMA $SCHEMA AUTHORIZATION $OWNER; SET LOCAL ROLE $OWNER; " + strings.ReplaceAll(ddl, "__SCHEMA__", move.Anchors[0].Schema) +
 			"; INSERT INTO schema_meta(meta_key,role,agent_id,schema_version,created_at,updated_at) VALUES ('primary','agent','octogee-alice-coach',1,1,1); INSERT INTO openclaw_schema_meta(store,version,store_id) VALUES ('agent',1,'11111111-2222-3333-4444-555555555555')"
 		if err := attempt(setup); err != nil {
 			t.Errorf("pinned native schema %d: %v", i, err)
