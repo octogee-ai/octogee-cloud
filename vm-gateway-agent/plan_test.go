@@ -57,7 +57,7 @@ func TestPlanBundle(t *testing.T) {
 			"/srv/octogee/volumes/secret-resolver/secret-resolver.mjs:/octogee/scripts/secret-resolver.mjs:ro",
 			"/srv/octogee/tokens/gateway-broker-sa-token:/var/run/secrets/octogee-gateway-broker:ro",
 			"/home/octo/Documents:/home/octo/Documents",
-			"/run/octogee/gateway-openclaw-vnc:/run/octogee-desktop-vnc:ro",
+			"/srv/octogee/gateway-openclaw-vnc:/run/octogee-desktop-vnc:ro",
 		}
 		if !reflect.DeepEqual(*gw.Config.HostConfig.Binds, wantBinds) {
 			t.Fatalf("binds = %v, want %v", *gw.Config.HostConfig.Binds, wantBinds)

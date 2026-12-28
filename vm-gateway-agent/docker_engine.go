@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -429,6 +430,28 @@ func ContainerPathExists(ctx context.Context, engine DockerEngine, name, path st
 		return false, err
 	}
 	return true, nil
+}
+
+// readContainerFile returns a file of a container and Docker's status. Anything
+// other than a regular file within the limit counts as not found.
+func readContainerFile(ctx context.Context, engine DockerEngine, name, path string, limit int64) ([]byte, int, error) {
+	resp, err := engine.Request(ctx, http.MethodGet, "/containers/"+encodeURIComponent(name)+"/archive?path="+encodeURIComponent(path), nil, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	if resp.Status != http.StatusOK {
+		return nil, resp.Status, nil
+	}
+	archive := tar.NewReader(bytes.NewReader(resp.Raw))
+	header, err := archive.Next()
+	if err != nil {
+		return nil, 0, fmt.Errorf("read %s from %s: %w", path, name, err)
+	}
+	if header.Typeflag != tar.TypeReg || header.Size > limit {
+		return nil, http.StatusNotFound, nil
+	}
+	raw, err := io.ReadAll(archive)
+	return raw, resp.Status, err
 }
 
 func RemoveContainerWithOptions(ctx context.Context, engine DockerEngine, nameOrID string, removeVolumes bool) error {

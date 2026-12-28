@@ -36,7 +36,6 @@ const (
 	CAFile                                   = "ca.crt"
 	HostDesktopControlSecretDir              = "/run/octogee-desktop-control"
 	GatewayEdgeDesktopControlSecretDir       = "/var/run/secrets/octogee-desktop-control"
-	GatewayMirroredDesktopAuthDir            = "/run/octogee/gateway-openclaw-vnc"
 	olderPlatformSlugEnv                     = "GATEWAY_BUILDER_SLUG"
 	olderPlatformOwnerEnv                    = "GATEWAY_OWNER_UID"
 	x11ShmBytes                        int64 = 256 * 1024 * 1024
@@ -438,7 +437,7 @@ func containerBinds(
 		} else {
 			binds = append(binds, "/home/octo/Documents:/home/octo/Documents")
 			if ctx.DesktopAuth {
-				binds = append(binds, GatewayMirroredDesktopAuthDir+":"+GatewayHostDesktopAuthDir+":ro")
+				binds = append(binds, gatewayDesktopAuthDir(ctx.StateRoot)+":"+GatewayHostDesktopAuthDir+":ro")
 			}
 		}
 		if bundle.OpenShell != nil {
@@ -502,6 +501,11 @@ func gatewayRuntimeUID(bundle *GatewayVmRuntimeBundle) int {
 		return DesktopUID
 	}
 	return GatewayUID
+}
+
+// Every VM image shares the state folder with the agent, but not /run/octogee.
+func gatewayDesktopAuthDir(stateRoot string) string {
+	return stateRoot + "/gateway-openclaw-vnc"
 }
 
 func edgeDesktopControlSecretDir(stateRoot string) string {

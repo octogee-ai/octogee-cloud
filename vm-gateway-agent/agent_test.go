@@ -1889,19 +1889,19 @@ func TestWriteTokensSplitsUIDsAndEnsureSudoPrivilegeMode(t *testing.T) {
 	}
 
 	// SyncDesktopVNCAuth mirrors host 1000:1000 VNC password into 999:999 0400 gateway auth dir and tracks rotations.
-	h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-	h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-	h.afs.files["/run/octogee-desktop/octogee-openclaw-vnc/password"] = fakeAgentFile{content: "AbCd1234\n", mode: 0o600}
-	if err := SyncDesktopVNCAuth(h.d); err != nil {
+	h.docker.desktopPassword = func() (*string, error) { return h.d.Fs.ReadFile(desktopPasswordFixture) }
+	h.d.DesktopVNCAuthTargetDir = gatewayDesktopAuthDir("/srv/octogee")
+	h.afs.files[desktopPasswordFixture] = fakeAgentFile{content: "AbCd1234\n", mode: 0o600}
+	if err := SyncDesktopVNCAuth(t.Context(), h.d); err != nil {
 		t.Fatalf("SyncDesktopVNCAuth initial: %v", err)
 	}
-	mirroredPath := GatewayMirroredDesktopAuthDir + "/password"
+	mirroredPath := gatewayDesktopAuthDir("/srv/octogee") + "/password"
 	vncUID, vncGID, hasVNCChown := lastChown(mirroredPath)
 	if got, exists := h.afs.files[mirroredPath]; !exists || got.content != "AbCd1234\n" || !hasVNCChown || vncUID != GatewayUID || vncGID != GatewayGID || h.afs.chmods[mirroredPath] != 0o400 {
 		t.Fatalf("mirrored VNC password = (exists=%v uid=%d gid=%d mode=%o content=%q)", exists, vncUID, vncGID, h.afs.chmods[mirroredPath], got.content)
 	}
-	h.afs.files["/run/octogee-desktop/octogee-openclaw-vnc/password"] = fakeAgentFile{content: "Rotated99\n", mode: 0o600}
-	if err := SyncDesktopVNCAuth(h.d); err != nil {
+	h.afs.files[desktopPasswordFixture] = fakeAgentFile{content: "Rotated99\n", mode: 0o600}
+	if err := SyncDesktopVNCAuth(t.Context(), h.d); err != nil {
 		t.Fatalf("SyncDesktopVNCAuth rotated: %v", err)
 	}
 	if got := h.afs.files[mirroredPath]; got.content != "Rotated99\n" {
@@ -1920,7 +1920,7 @@ func TestWriteTokensSplitsUIDsAndEnsureSudoPrivilegeMode(t *testing.T) {
 			writes++
 		}
 	}
-	if err := SyncDesktopVNCAuth(h.d); err != nil {
+	if err := SyncDesktopVNCAuth(t.Context(), h.d); err != nil {
 		t.Fatalf("SyncDesktopVNCAuth repair: %v", err)
 	}
 	h.afs.writeHook = nil
@@ -2154,6 +2154,9 @@ func TestVolumeOwnerIDsAllConsumerCombinations(t *testing.T) {
 	}
 }
 
+// desktopPasswordFixture holds what the fake desktop service answers with.
+const desktopPasswordFixture = "/fixture/desktop-password"
+
 // bindsReach reports whether a bind mounts the path, a parent of it or something inside it.
 func bindsReach(binds []string, path string) bool {
 	return slices.ContainsFunc(binds, func(bind string) bool {
@@ -2316,11 +2319,10 @@ func TestSyncDesktopVNCAuthSerializesConcurrentUpdates(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newAgentHarness(nil, nil, nil, nil, nil, "")
-			srcDir := "/run/octogee-desktop/octogee-openclaw-vnc"
-			srcFile := srcDir + "/password"
-			targetFile := GatewayMirroredDesktopAuthDir + "/password"
-			h.d.DesktopVNCAuthSourceDir = srcDir
-			h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
+			srcFile := desktopPasswordFixture
+			targetFile := gatewayDesktopAuthDir("/srv/octogee") + "/password"
+			h.docker.desktopPassword = func() (*string, error) { return h.d.Fs.ReadFile(desktopPasswordFixture) }
+			h.d.DesktopVNCAuthTargetDir = gatewayDesktopAuthDir("/srv/octogee")
 			h.afs.files[srcFile] = fakeAgentFile{content: "old-pass\n", mode: 0o600}
 
 			firstReadDone := make(chan struct{})
@@ -2356,7 +2358,7 @@ func TestSyncDesktopVNCAuthSerializesConcurrentUpdates(t *testing.T) {
 			}
 
 			err1 := make(chan error, 1)
-			go func() { err1 <- SyncDesktopVNCAuth(h.d) }()
+			go func() { err1 <- SyncDesktopVNCAuth(t.Context(), h.d) }()
 			<-firstReadDone
 
 			// Mutate source while the first sync is mid-flight, then launch a second sync.
@@ -2365,7 +2367,7 @@ func TestSyncDesktopVNCAuthSerializesConcurrentUpdates(t *testing.T) {
 			err2 := make(chan error, 1)
 			go func() {
 				close(secondStarted)
-				err2 <- SyncDesktopVNCAuth(h.d)
+				err2 <- SyncDesktopVNCAuth(t.Context(), h.d)
 			}()
 			<-secondStarted
 
@@ -2408,8 +2410,8 @@ func TestConvergeOnceAppliesVolumeOwnershipAfterStoppingOldContainers(t *testing
 	t.Run("preserves live volume ownership on pre-stop failure and orders stop before chown before start", func(t *testing.T) {
 		b := homeBundleFixture()
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-		h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
+		h.docker.desktopPassword = func() (*string, error) { return h.d.Fs.ReadFile(desktopPasswordFixture) }
+		h.d.DesktopVNCAuthTargetDir = gatewayDesktopAuthDir("/srv/octogee")
 		h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
 			Running: true,
 			Config:  map[string]any{"Image": "old-uid-1000-image", "HostConfig": map[string]any{}},
@@ -2421,7 +2423,7 @@ func TestConvergeOnceAppliesVolumeOwnershipAfterStoppingOldContainers(t *testing
 		h.d.Fs = &hookedAgentFs{
 			AgentFs: h.afs,
 			readFileFn: func(p string) (*string, error) {
-				if failVNC && strings.HasPrefix(p, h.d.DesktopVNCAuthSourceDir) {
+				if failVNC && strings.HasPrefix(p, desktopPasswordFixture) {
 					return nil, errors.New("simulated VNC auth read failure")
 				}
 				return h.afs.ReadFile(p)
@@ -2886,9 +2888,9 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 			b := homeBundleFixture()
 			clock := newAtomicClock(1_000)
 			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, clock, nil, nil, nil, "")
-			h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-			h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-			h.afs.files[h.d.DesktopVNCAuthSourceDir+"/password"] = fakeAgentFile{content: "vnc-pass\n", mode: 0o600}
+			h.docker.desktopPassword = func() (*string, error) { return h.d.Fs.ReadFile(desktopPasswordFixture) }
+			h.d.DesktopVNCAuthTargetDir = gatewayDesktopAuthDir("/srv/octogee")
+			h.afs.files[desktopPasswordFixture] = fakeAgentFile{content: "vnc-pass\n", mode: 0o600}
 
 			// Previous-version gateway and gateway-edge are still running under UID 1000:1000.
 			h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
@@ -2933,7 +2935,7 @@ func TestConvergeOnceDefersPrivateTokenUIDSwitchUntilOldContainersStop(t *testin
 			h.d.Fs = &hookedAgentFs{
 				AgentFs: h.afs,
 				readFileFn: func(p string) (*string, error) {
-					if failActive && tc.failStage == "vnc" && strings.HasPrefix(p, h.d.DesktopVNCAuthSourceDir) {
+					if failActive && tc.failStage == "vnc" && strings.HasPrefix(p, desktopPasswordFixture) {
 						return nil, errors.New("simulated VNC sync failure")
 					}
 					return h.afs.ReadFile(p)
@@ -3609,13 +3611,13 @@ func TestConvergeOnceSkipsMandatoryVNCAuthSyncOnX11(t *testing.T) {
 		b := homeBundleFixture()
 		b.Desktop = strPtr("x11")
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-		h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
+		h.docker.desktopPassword = func() (*string, error) { return h.d.Fs.ReadFile(desktopPasswordFixture) }
+		h.d.DesktopVNCAuthTargetDir = gatewayDesktopAuthDir("/srv/octogee")
 		vncTouched := false
 		h.d.Fs = &hookedAgentFs{
 			AgentFs: h.afs,
 			readFileFn: func(p string) (*string, error) {
-				if strings.HasPrefix(p, h.d.DesktopVNCAuthSourceDir) || strings.HasPrefix(p, h.d.DesktopVNCAuthTargetDir) {
+				if strings.HasPrefix(p, desktopPasswordFixture) || strings.HasPrefix(p, h.d.DesktopVNCAuthTargetDir) {
 					vncTouched = true
 					return nil, errors.New("VNC mirror unavailable on X11")
 				}
@@ -3645,12 +3647,12 @@ func TestConvergeOnceSkipsMandatoryVNCAuthSyncOnX11(t *testing.T) {
 		b := homeBundleFixture()
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
 		h.docker.hostBin["octo-desktop-openclaw-vnc"] = false
-		h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-		h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
+		h.docker.desktopPassword = func() (*string, error) { return h.d.Fs.ReadFile(desktopPasswordFixture) }
+		h.d.DesktopVNCAuthTargetDir = gatewayDesktopAuthDir("/srv/octogee")
 		h.d.Fs = &hookedAgentFs{
 			AgentFs: h.afs,
 			readFileFn: func(p string) (*string, error) {
-				if strings.HasPrefix(p, h.d.DesktopVNCAuthSourceDir) {
+				if strings.HasPrefix(p, desktopPasswordFixture) {
 					return nil, errors.New("VNC mirror unavailable without host reflector")
 				}
 				return h.afs.ReadFile(p)
@@ -4253,15 +4255,15 @@ func (s statFileInfo) Sys() any { return s.st }
 
 func TestWatchTokenFreshnessGatesVNCSyncOnDesktopAuthAndBundle(t *testing.T) {
 	h := newAgentHarness(nil, newAtomicClock(1_000), nil, nil, nil, "")
-	h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-	h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-	h.afs.files[h.d.DesktopVNCAuthSourceDir+"/password"] = fakeAgentFile{content: "pw\n", mode: 0o600}
+	h.docker.desktopPassword = func() (*string, error) { return h.d.Fs.ReadFile(desktopPasswordFixture) }
+	h.d.DesktopVNCAuthTargetDir = gatewayDesktopAuthDir("/srv/octogee")
+	h.afs.files[desktopPasswordFixture] = fakeAgentFile{content: "pw\n", mode: 0o600}
 
 	var vncReads atomic.Int32
 	h.d.Fs = &hookedAgentFs{
 		AgentFs: h.afs,
 		readFileFn: func(p string) (*string, error) {
-			if strings.HasPrefix(p, h.d.DesktopVNCAuthSourceDir) {
+			if strings.HasPrefix(p, desktopPasswordFixture) {
 				vncReads.Add(1)
 			}
 			return h.afs.ReadFile(p)
@@ -4884,10 +4886,10 @@ func TestConvergeOnceRemovesMirroredVNCPasswordOnDisableOrX11Switch(t *testing.T
 	t.Run("removes stale mirrored VNC password when hostDesktopAuth transitions enabled to disabled", func(t *testing.T) {
 		b := homeBundleFixture()
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-		h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-		h.afs.files[h.d.DesktopVNCAuthSourceDir+"/password"] = fakeAgentFile{content: "secret-vnc\n", mode: 0o600}
-		mirroredPath := GatewayMirroredDesktopAuthDir + "/password"
+		h.docker.desktopPassword = func() (*string, error) { return h.d.Fs.ReadFile(desktopPasswordFixture) }
+		h.d.DesktopVNCAuthTargetDir = gatewayDesktopAuthDir("/srv/octogee")
+		h.afs.files[desktopPasswordFixture] = fakeAgentFile{content: "secret-vnc\n", mode: 0o600}
+		mirroredPath := gatewayDesktopAuthDir("/srv/octogee") + "/password"
 
 		// Tick 1: desktop auth enabled -> mirrored password is created.
 		state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
@@ -4912,10 +4914,10 @@ func TestConvergeOnceRemovesMirroredVNCPasswordOnDisableOrX11Switch(t *testing.T
 	t.Run("removes stale mirrored VNC password when switching from non-X11 to X11", func(t *testing.T) {
 		b := homeBundleFixture()
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-		h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-		h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-		h.afs.files[h.d.DesktopVNCAuthSourceDir+"/password"] = fakeAgentFile{content: "secret-vnc\n", mode: 0o600}
-		mirroredPath := GatewayMirroredDesktopAuthDir + "/password"
+		h.docker.desktopPassword = func() (*string, error) { return h.d.Fs.ReadFile(desktopPasswordFixture) }
+		h.d.DesktopVNCAuthTargetDir = gatewayDesktopAuthDir("/srv/octogee")
+		h.afs.files[desktopPasswordFixture] = fakeAgentFile{content: "secret-vnc\n", mode: 0o600}
+		mirroredPath := gatewayDesktopAuthDir("/srv/octogee") + "/password"
 
 		state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil)
 		if err != nil {
@@ -4931,7 +4933,7 @@ func TestConvergeOnceRemovesMirroredVNCPasswordOnDisableOrX11Switch(t *testing.T
 		h.d.Fs = &hookedAgentFs{
 			AgentFs: h.afs,
 			readFileFn: func(p string) (*string, error) {
-				if strings.HasPrefix(p, h.d.DesktopVNCAuthSourceDir) {
+				if strings.HasPrefix(p, desktopPasswordFixture) {
 					return nil, errors.New("source dir unavailable on X11")
 				}
 				return h.afs.ReadFile(p)
@@ -5054,6 +5056,48 @@ func TestTheGatewayOwnsItsUserClaim(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTheGatewayGetsTheDesktopsPassword(t *testing.T) {
+	b := homeBundleFixture()
+	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+	h.d.DesktopVNCAuthTargetDir = gatewayDesktopAuthDir(h.d.StateRoot)
+	password := "from-the-desktop\n"
+	h.docker.desktopPassword = func() (*string, error) { return &password, nil }
+	if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var dir string
+	binds, _ := h.docker.containers["octogee-gateway"].Config["HostConfig"].(map[string]any)["Binds"].([]any)
+	for _, bind := range binds {
+		if host, ok := strings.CutSuffix(bind.(string), ":"+GatewayHostDesktopAuthDir+":ro"); ok {
+			dir = host
+		}
+	}
+	if !strings.HasPrefix(dir, h.d.StateRoot+"/") {
+		t.Fatalf("the gateway reads the password from %q, which an older VM image does not share with the agent", dir)
+	}
+	if got := h.afs.files[dir+"/password"].content; got != password {
+		t.Fatalf("gateway password = %q, want the desktop's", got)
+	}
+
+	status := http.StatusInternalServerError
+	h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+		if method == http.MethodGet && strings.Contains(reqPath, "/archive?") {
+			return &DockerResponse{Status: status, Body: map[string]any{"message": "desktop session is starting"}}, true, nil
+		}
+		return nil, false, nil
+	}
+	if err := SyncDesktopVNCAuth(t.Context(), h.d); err != nil || h.afs.files[dir+"/password"].content != password {
+		t.Fatalf("an unreadable desktop must not take the password away: %v", err)
+	}
+	status = http.StatusNotFound
+	if err := SyncDesktopVNCAuth(t.Context(), h.d); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := h.afs.files[dir+"/password"]; exists {
+		t.Fatal("the gateway keeps a password the desktop no longer has")
 	}
 }
 
@@ -5482,10 +5526,10 @@ func TestWatchTokenFreshnessDoesNotRecreateRemovedVNCPasswordAfterDisableOrX11(t
 		t.Run(tc.name, func(t *testing.T) {
 			b := homeBundleFixture()
 			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
-			h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-			h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-			h.afs.files[h.d.DesktopVNCAuthSourceDir+"/password"] = fakeAgentFile{content: "secret-vnc\n", mode: 0o600}
-			mirroredPath := GatewayMirroredDesktopAuthDir + "/password"
+			h.docker.desktopPassword = func() (*string, error) { return h.d.Fs.ReadFile(desktopPasswordFixture) }
+			h.d.DesktopVNCAuthTargetDir = gatewayDesktopAuthDir("/srv/octogee")
+			h.afs.files[desktopPasswordFixture] = fakeAgentFile{content: "secret-vnc\n", mode: 0o600}
+			mirroredPath := gatewayDesktopAuthDir("/srv/octogee") + "/password"
 
 			refresher := CreateTokenRefresher(h.d)
 			state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, refresher)
@@ -5524,7 +5568,7 @@ func TestWatchTokenFreshnessDoesNotRecreateRemovedVNCPasswordAfterDisableOrX11(t
 			}
 
 			// Resumed watcher tick with stale snapshot/generation must NOT recreate targetDir/password.
-			if err := syncDesktopVNCAuthIfCurrent(h.d, staleGen); err != nil {
+			if err := syncDesktopVNCAuthIfCurrent(t.Context(), h.d, staleGen); err != nil {
 				t.Fatalf("syncDesktopVNCAuthIfCurrent(staleGen): %v", err)
 			}
 			if _, exists := h.afs.files[mirroredPath]; exists {
@@ -5544,10 +5588,10 @@ func TestWatchTokenFreshnessDoesNotRecreateRemovedVNCPasswordAfterDisableOrX11(t
 			}
 			return runtimeReplyBody(b, nil)
 		}, newAtomicClock(1_000), nil, nil, nil, "")
-		h.d.DesktopVNCAuthSourceDir = "/run/octogee-desktop/octogee-openclaw-vnc"
-		h.d.DesktopVNCAuthTargetDir = GatewayMirroredDesktopAuthDir
-		h.afs.files[h.d.DesktopVNCAuthSourceDir+"/password"] = fakeAgentFile{content: "secret-vnc\n", mode: 0o600}
-		mirroredPath := GatewayMirroredDesktopAuthDir + "/password"
+		h.docker.desktopPassword = func() (*string, error) { return h.d.Fs.ReadFile(desktopPasswordFixture) }
+		h.d.DesktopVNCAuthTargetDir = gatewayDesktopAuthDir("/srv/octogee")
+		h.afs.files[desktopPasswordFixture] = fakeAgentFile{content: "secret-vnc\n", mode: 0o600}
+		mirroredPath := gatewayDesktopAuthDir("/srv/octogee") + "/password"
 
 		refresher := CreateTokenRefresher(h.d)
 		state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, refresher)
@@ -5555,7 +5599,7 @@ func TestWatchTokenFreshnessDoesNotRecreateRemovedVNCPasswordAfterDisableOrX11(t
 			t.Fatalf("tick 1 (enabled): %v", err)
 		}
 
-		srcFile := h.d.DesktopVNCAuthSourceDir + "/password"
+		srcFile := desktopPasswordFixture
 		watcherInSync := make(chan struct{})
 		releaseWatcher := make(chan struct{})
 		var watcherPauseOnce sync.Once

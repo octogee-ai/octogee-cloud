@@ -105,7 +105,6 @@ type VmAgentDeps struct {
 	PreemptionFlushTimeout     time.Duration
 	SudoModeFile               string
 	BuilderIdentityFile        string
-	DesktopVNCAuthSourceDir    string
 	DesktopVNCAuthTargetDir    string
 	OnPreempted                func(ctx context.Context)
 
@@ -396,15 +395,15 @@ func volumeOwnerIDs(bundle *GatewayVmRuntimeBundle, volumeName string) (uid, gid
 	}
 }
 
-func SyncDesktopVNCAuth(deps *VmAgentDeps) error {
-	return syncDesktopVNCAuth(deps, false, 0)
+func SyncDesktopVNCAuth(ctx context.Context, deps *VmAgentDeps) error {
+	return syncDesktopVNCAuth(ctx, deps, false, 0)
 }
 
-func syncDesktopVNCAuthIfCurrent(deps *VmAgentDeps, expectedGen uint64) error {
-	return syncDesktopVNCAuth(deps, true, expectedGen)
+func syncDesktopVNCAuthIfCurrent(ctx context.Context, deps *VmAgentDeps, expectedGen uint64) error {
+	return syncDesktopVNCAuth(ctx, deps, true, expectedGen)
 }
 
-func syncDesktopVNCAuth(deps *VmAgentDeps, checkGen bool, expectedGen uint64) error {
+func syncDesktopVNCAuth(ctx context.Context, deps *VmAgentDeps, checkGen bool, expectedGen uint64) error {
 	if deps == nil || deps.Fs == nil || strings.TrimSpace(deps.DesktopVNCAuthTargetDir) == "" {
 		return nil
 	}
@@ -423,21 +422,17 @@ func syncDesktopVNCAuth(deps *VmAgentDeps, checkGen bool, expectedGen uint64) er
 	if err := deps.Fs.Chmod(targetDir, 0o700); err != nil {
 		return err
 	}
-	sourceDir := strings.TrimRight(strings.TrimSpace(deps.DesktopVNCAuthSourceDir), "/")
-	if sourceDir == "" {
-		sourceDir = GatewayDesktopRuntimeDir + "/octogee-openclaw-vnc"
-	}
-	srcRaw, err := deps.Fs.ReadFile(sourceDir + "/password")
-	if err != nil {
+	password, known, err := readDesktopVNCPassword(ctx, deps.Engine)
+	if err != nil || !known {
 		return err
 	}
 	targetFile := targetDir + "/password"
-	if srcRaw == nil || strings.TrimSpace(*srcRaw) == "" {
+	if strings.TrimSpace(password) == "" {
 		return deps.Fs.Remove(targetFile)
 	}
 	curRaw, err := deps.Fs.ReadFile(targetFile)
-	if err != nil || curRaw == nil || *curRaw != *srcRaw {
-		if err := deps.Fs.WriteFile(targetFile, *srcRaw, 0o400); err != nil {
+	if err != nil || curRaw == nil || *curRaw != password {
+		if err := deps.Fs.WriteFile(targetFile, password, 0o400); err != nil {
 			return err
 		}
 	}
@@ -445,6 +440,19 @@ func syncDesktopVNCAuth(deps *VmAgentDeps, checkGen bool, expectedGen uint64) er
 		return err
 	}
 	return deps.Fs.Chmod(targetFile, 0o400)
+}
+
+// readDesktopVNCPassword asks Docker for the file, because no VM image shares
+// the desktop user's runtime folder with the agent. The desktop service has it.
+// known is false when Docker cannot tell whether the desktop has a password.
+func readDesktopVNCPassword(ctx context.Context, engine DockerEngine) (password string, known bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	raw, status, err := readContainerFile(ctx, engine, ContainerName(GatewayDesktopNodeContainer), GatewayDesktopRuntimeDir+"/octogee-openclaw-vnc/password", 4096)
+	if err != nil || status != http.StatusOK && status != http.StatusNotFound {
+		return "", false, err
+	}
+	return string(raw), true, nil
 }
 
 func RemoveDesktopVNCAuth(deps *VmAgentDeps) error {
@@ -3497,7 +3505,7 @@ func ConvergeOnce(
 	if deps.DesktopVNCAuthTargetDir != "" {
 		if bundleUsesMirroredDesktopVNCAuth(bundle, desktopAuth) {
 			deps.setDesktopVNCAuthDesired(true)
-			if err := SyncDesktopVNCAuth(deps); err != nil {
+			if err := SyncDesktopVNCAuth(ctx, deps); err != nil {
 				return state, err
 			}
 		} else {
@@ -3772,7 +3780,7 @@ func watchTokenFreshness(
 		if deps.DesktopVNCAuthTargetDir != "" {
 			latest, desktopAuth, gen := refresher.desktopAuthStateWithGen()
 			if latest != nil && bundleUsesMirroredDesktopVNCAuth(latest, desktopAuth) {
-				if err := syncDesktopVNCAuthIfCurrent(deps, gen); err != nil {
+				if err := syncDesktopVNCAuthIfCurrent(ctx, deps, gen); err != nil {
 					deps.Log(fmt.Sprintf("[vm-agent] desktop VNC auth mirror failed: %s", err.Error()))
 				}
 			}
@@ -3859,7 +3867,6 @@ func pollWarmStandbyBinding(ctx context.Context, deps *VmAgentDeps) *VmAgentDeps
 		PreemptionFlushTimeout:     deps.PreemptionFlushTimeout,
 		SudoModeFile:               deps.SudoModeFile,
 		BuilderIdentityFile:        deps.BuilderIdentityFile,
-		DesktopVNCAuthSourceDir:    deps.DesktopVNCAuthSourceDir,
 		DesktopVNCAuthTargetDir:    deps.DesktopVNCAuthTargetDir,
 		OnPreempted:                deps.OnPreempted,
 	}

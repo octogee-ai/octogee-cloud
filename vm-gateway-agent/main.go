@@ -159,8 +159,7 @@ func main() {
 		LogError:                runtimeLogger.Error,
 		SudoModeFile:            defaultSudoModeFile,
 		BuilderIdentityFile:     defaultBuilderIdentityFile,
-		DesktopVNCAuthSourceDir: GatewayDesktopRuntimeDir + "/octogee-openclaw-vnc",
-		DesktopVNCAuthTargetDir: GatewayMirroredDesktopAuthDir,
+		DesktopVNCAuthTargetDir: gatewayDesktopAuthDir(stateRoot),
 	}
 
 	RunVmGatewayAgent(ctx, deps, RunAgentOptions{

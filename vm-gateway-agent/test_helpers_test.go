@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -233,8 +235,10 @@ type fakeDocker struct {
 	pruneCode  int
 	pruneBody  any
 	hostBin    map[string]bool
-	agentImage *string
-	override   func(ctx context.Context, method, path string, body any, headers map[string]string) (*DockerResponse, bool, error)
+	// desktopPassword answers a read of the desktop service's VNC password file.
+	desktopPassword func() (*string, error)
+	agentImage      *string
+	override        func(ctx context.Context, method, path string, body any, headers map[string]string) (*DockerResponse, bool, error)
 }
 
 func newFakeDocker() *fakeDocker {
@@ -249,12 +253,40 @@ func newFakeDocker() *fakeDocker {
 	}
 }
 
+func (f *fakeDocker) desktopPasswordArchive() (*DockerResponse, error) {
+	var password *string
+	if f.desktopPassword != nil {
+		var err error
+		if password, err = f.desktopPassword(); err != nil {
+			return nil, err
+		}
+	}
+	if password == nil {
+		return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such file"}}, nil
+	}
+	var archive bytes.Buffer
+	w := tar.NewWriter(&archive)
+	if err := w.WriteHeader(&tar.Header{Name: "password", Typeflag: tar.TypeReg, Mode: 0o600, Uid: 1000, Gid: 1000, Size: int64(len(*password))}); err != nil {
+		return nil, err
+	}
+	if _, err := w.Write([]byte(*password)); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return &DockerResponse{Status: 200, Raw: archive.Bytes()}, nil
+}
+
 func (f *fakeDocker) Request(ctx context.Context, method, reqPath string, body any, headers map[string]string) (*DockerResponse, error) {
 	if f.override != nil {
 		resp, handled, err := f.override(ctx, method, reqPath, body, headers)
 		if handled || err != nil {
 			return resp, err
 		}
+	}
+	if method == http.MethodGet && reqPath == "/containers/octogee-desktop-node/archive?path="+encodeURIComponent("/run/user/1000/octogee-openclaw-vnc/password") {
+		return f.desktopPasswordArchive()
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
