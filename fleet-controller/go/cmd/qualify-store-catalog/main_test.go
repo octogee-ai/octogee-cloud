@@ -109,6 +109,9 @@ func TestPostgresCatalogsMatchThePinnedBuild(t *testing.T) {
 }
 
 func TestEmitsTheSchemasOfTheCleanPinnedCheckoutOnly(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("requires node")
+	}
 	root, checkout := t.TempDir(), t.TempDir()
 	git := func(args ...string) string {
 		t.Helper()
