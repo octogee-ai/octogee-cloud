@@ -194,9 +194,9 @@ func TestDestroyingANamespaceWithoutDatabasePasswordsKeepsTheDatabases(t *testin
 
 func TestNamespaceIsNotRebuiltOnDatabasesThatWereNotDropped(t *testing.T) {
 	t.Parallel()
-	p := newProvisioning(t)
+	p, inUse := newProvisioning(t), true
 	p.tools["psql"] = func(c call) reply {
-		if c.Has("DROP DATABASE") && c.Flag("-U") == "mattermost" {
+		if inUse && c.Has("DROP DATABASE") && c.Flag("-U") == "mattermost" {
 			return scripttest.Fail("being accessed by other users")
 		}
 		return reply{}
@@ -206,6 +206,13 @@ func TestNamespaceIsNotRebuiltOnDatabasesThatWereNotDropped(t *testing.T) {
 	for _, built := range []string{"terraform ", "helm upgrade", "setup-", "CREATE DATABASE", "create namespace"} {
 		result.Never(t, built)
 	}
+	if p.exists {
+		t.Fatal("the namespace outlived the first run")
+	}
+	inUse = false
+	again := p.run(t, "", scratch, "--sha="+releaseSHA, "--deployment-target=test-west", "--yes").Succeeded(t)
+	again.Never(t, "delete namespace")
+	again.Ordered(t, "DROP DATABASE IF EXISTS mattermost_feat_alice", "DROP DATABASE IF EXISTS gitea_feat_alice", "terraform apply", "create namespace "+scratch, "helm upgrade --install octogee", "rollout restart")
 }
 
 func TestNamespaceProvisioningRefusals(t *testing.T) {
