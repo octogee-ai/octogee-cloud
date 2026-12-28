@@ -54,6 +54,7 @@ func TestTheUpgradeSmokeNamesTheBrokenStepAndBothBuilds(t *testing.T) {
 		}, []string{`step "ada returns to shared-a and replies"`, "migration op-2 to shared-a ended failed: token=[redacted]", "Diagnostics for b-ada-1"}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			c := newCluster(t)
 			c.speed = 60
 			c.upgrade("seed").Succeeded(t)

@@ -48,6 +48,7 @@ func TestATeammateHasProjectAccessOnlyWhileInvited(t *testing.T) {
 		"another review":       {alter("review", "lin", true, func(post object) { post["message"] = "other" }), "The owner and teammate could not both read the same review after the owner moved"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			c := newCluster(t)
 			c.env["OCTOGEE_KIND_ISOLATED_TEAMMATE"] = "ada"
 			broken.faults(c)

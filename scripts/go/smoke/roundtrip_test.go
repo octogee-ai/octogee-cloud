@@ -61,6 +61,7 @@ func TestOnlyTheAgentsAnswerToThisPromptCounts(t *testing.T) {
 		"Activity hangs up":  {func(c *cluster) { c.hangUp = true }, "Activity socket disconnected"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			c := newCluster(t)
 			c.speed = 20
 			broken.faults(c)
@@ -133,6 +134,7 @@ func TestActivityMustShowTheRunOfThisPrompt(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			c := newCluster(t)
 			c.speed, c.before, c.during = 10, activity.before, activity.during
 			result := c.smoke("kind-agent-round-trip")

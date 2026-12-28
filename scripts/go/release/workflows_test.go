@@ -97,6 +97,22 @@ func TestEverySmokeAndGuideInstallsOneFleetCommit(t *testing.T) {
 	}
 }
 
+func TestTheNativeProvisionerCheckCannotQualifyARelease(t *testing.T) {
+	native := workflow(t, "kind-native.yml")
+	if triggers, _ := charttest.At(native, "on").(map[string]any); len(triggers) != 1 || triggers["workflow_dispatch"] == nil {
+		t.Errorf("the native check starts on %v, want only by hand", triggers)
+	}
+	charttest.Equal(t, "permissions", charttest.At(native, "permissions"), "{actions: read, contents: read}")
+	if condition := charttest.Text(native, "jobs.native.if"); !strings.HasSuffix(condition, "&& github.ref == 'refs/heads/main'") {
+		t.Errorf("the native check runs when %s", condition)
+	}
+	for file, foreign := range map[string]string{"release.yml": "kind-native", "kind-smoke.yml": "OCTOGEE_KIND_NATIVE_BINARY_DIR"} {
+		if text, err := os.ReadFile(scripttest.Path(".github/workflows", file)); err != nil || strings.Contains(string(text), foreign) {
+			t.Errorf("%s uses %s (%v)", file, foreign, err)
+		}
+	}
+}
+
 func TestANewPushNeverStopsARunningPublish(t *testing.T) {
 	build := workflow(t, "build-main.yml")
 	groups := map[string]bool{}

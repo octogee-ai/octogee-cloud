@@ -337,6 +337,11 @@ func (c *cluster) activity(w http.ResponseWriter, r *http.Request) {
 	c.send(socket, []object{event("activity.ready", object{"sessionKey": session})})
 	c.mu.Unlock()
 	_, _, _ = socket.Read(r.Context())
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sockets[session] == socket {
+		delete(c.sockets, session)
+	}
 }
 
 func (c *cluster) home(r request) (int, any) {

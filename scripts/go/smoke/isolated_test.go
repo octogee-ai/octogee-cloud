@@ -62,7 +62,7 @@ func TestTheIsolatedSmokeStopsAtTheFirstBrokenStep(t *testing.T) {
 			c.gatewayLog = "Workspace identity initialization failed: first\nWorkspace identity initialization failed: last"
 		}, []string{"to mark its workspace identities ready for this boot", "Last identity failure in the gateway log: Workspace identity initialization failed: last", "b-lin-1 is blocked: no room for the pod"}, "user migrate lin --to-isolated=pod-s"},
 		"identities from before the park": {func(c *cluster) { c.neverReady = 2 }, []string{"b-lin-1 to mark its workspace identities ready for this boot"}, "gateway resume b-lin-1"},
-		"markers that cannot be read":     {func(c *cluster) { c.unreadable = true }, []string{"its identity markers could not be read 3 times in a row", "token=[redacted]"}, "user migrate lin --to-isolated=pod-s"},
+		"markers that cannot be read":     {func(c *cluster) { c.speed, c.unreadable = 1, true }, []string{"its identity markers could not be read 3 times in a row", "token=[redacted]"}, "user migrate lin --to-isolated=pod-s"},
 		"a model call through another gateway": {func(c *cluster) { c.model = func(call object) { call["gatewayId"] = shared } },
 			[]string{"no successful call to any model for isolated gateway b-lin-1"}, "lin asked on b-lin-1"},
 		"a lost home":             {func(c *cluster) { c.homeLost = true }, []string{"b-lin-1 lost its home across park and resume"}, "gateway resume b-lin-1"},
@@ -76,6 +76,7 @@ func TestTheIsolatedSmokeStopsAtTheFirstBrokenStep(t *testing.T) {
 		"a failed second move":                {failed("op-4", "import", "no capacity"), []string{"migration op-4 to b-lin-2 ended failed at step import: no capacity", "Diagnostics for b-lin-2"}, "user migrate lin --to-isolated=pod-s"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			c := newCluster(t)
 			c.speed = 60
 			broken.faults(c)
