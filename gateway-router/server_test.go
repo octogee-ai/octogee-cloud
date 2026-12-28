@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -406,5 +407,33 @@ func TestServerRoutesMixedFleetAcrossGatewayAndControlPlaneNamespaces(t *testing
 	_, fbErr := fallbackDialer(t.Context(), "tcp", "gateway-edge-legacy-b.control-plane-gateways.svc.cluster.local:3001")
 	if !errors.Is(fbErr, context.DeadlineExceeded) {
 		t.Fatalf("fallback error=%v, want context.DeadlineExceeded", fbErr)
+	}
+}
+
+func TestServerAllowsLocalOriginsOnlyWhenTurnedOnAndExact(t *testing.T) {
+	for _, tc := range []struct {
+		setting, origin string
+		allowed         bool
+	}{
+		{"true", "http://localhost:5173", true},
+		{"", "http://localhost:4322", false},
+		{"1", "http://localhost:4322", false},
+		{"TRUE", "http://localhost:4322", false},
+		{"true", "https://localhost:4322", false},
+		{"true", "http://127.0.0.1:4322", false},
+		{"true", "http://localhost.example.com:80", false},
+		{"true", "http://localhost:4322.example.com", false},
+	} {
+		router := NewServer(ServerOptions{Getenv: func(k string) string {
+			return map[string]string{"K8S_NAMESPACE": "octogee", "OCTOGEE_ALLOW_LOCAL_ORIGINS": tc.setting}[k]
+		}})
+		req := httptest.NewRequest(http.MethodOptions, "/g/shared-retired/chat-model", nil)
+		req.Header.Set("Origin", tc.origin)
+		req.Header.Set("Access-Control-Request-Method", "GET")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Access-Control-Allow-Origin") == tc.origin; got != tc.allowed {
+			t.Errorf("setting %q, origin %s: allowed %t", tc.setting, tc.origin, got)
+		}
 	}
 }

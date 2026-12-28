@@ -39,7 +39,7 @@ feature flags. For database and host adapters, use
 | Directory | What it holds |
 | --- | --- |
 | `types/` | One module per subject, for example `types/fleet-controller.ts`, `types/gateway-releases.ts`, `types/sizing.ts`, `types/model-catalog.ts` and `types/feature-flags.ts`. `types/index.ts` is the package root. |
-| `server/` | Service helpers including `service-logger`, `repeat-squelch`, `user-claim` and the private product API protocol |
+| `server/` | Service helpers such as `service-logger` and `user-claim` |
 
 The `exports` map in `package.json` lists every public module, imported as
 `@octogee/shared/types/<module>` or `@octogee/shared/server/<module>`.
@@ -66,19 +66,13 @@ imports it by package name. The `scripts/` and `tests/` packages also map an
 `@shared/*` alias to this directory's source in their TypeScript and Vitest
 configuration.
 
-### Versioned contracts in the source checkout
+### Versioned contract in the source checkout
 
-The two imports below require a [Cloud checkout](https://github.com/octogee-ai/octogee-cloud/tree/main/shared)
-that exports them. Run `pnpm run build:libs` there before importing them.
-The published `@octogee/shared@0.4.3` package does not export either path.
-
-Import fleet snapshot types from `@octogee/shared/types/fleet-api-v1`.
-For private product service calls, use `platformRequest("getUser", { uid })`
-from `@octogee/shared/server/platform-api-v1` to choose the target, method
-and encoded path. Send the request with the service’s own credentials and
-check successful JSON with `isPlatformResponse("getUser", value)` before
-reading it. Access still requires the authorized service identity. The
-`v1` suffix versions the contract independently of the package release.
+Import fleet snapshot types from `@octogee/shared/types/fleet-api-v1`. This
+requires a [Cloud checkout](https://github.com/octogee-ai/octogee-cloud/tree/main/shared)
+that exports it. Run `pnpm run build:libs` there before importing it.
+The published `@octogee/shared@0.4.3` package does not export this path.
+The `v1` suffix versions the contract independently of the package release.
 Allow extra response fields within v1. Introduce a new module version for
 incompatible changes and keep v1 available during consumer migration.
 

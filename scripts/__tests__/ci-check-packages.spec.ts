@@ -11,10 +11,10 @@ const always = ["scripts", "tests", "release-artifacts"];
 describe("package checks selected before runner allocation", () => {
   it("executes only a named repository command, never a command supplied through the matrix", () => {
     expect(packageCommand("llm-broker")).toBe(
-      "cd llm-broker/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 60s ./...\n",
+      "cd llm-broker/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -count=1 -timeout 60s ./...\n",
     );
     expect(packageCommand("gateway-edge")).toBe(
-      "cd gateway-edge/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 120s ./...\n",
+      "cd gateway-edge/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -count=1 -timeout 120s ./...\n",
     );
     expect(() => packageCommand("llm-broker; touch /tmp/injected")).toThrow("Unknown package check");
   });
@@ -52,7 +52,7 @@ describe("package checks selected before runner allocation", () => {
   it("scopes desktop, charts, terraform, and vm-bridge changes without running core or unrelated services", () => {
     expect(names(["desktop/image/build.sh"])).toEqual(["scripts", "gateway-supervisor", "vm-gateway-agent", "fleet-controller", "tests", "release-artifacts"]);
     expect(names(["vm-gateway-agent/agent.go"])).toEqual(["scripts", "vm-gateway-agent", "tests", "release-artifacts"]);
-    expect(names(["charts/octogee/values.yaml"])).toEqual(["scripts", "gateway-edge", "tests", "release-artifacts"]);
+    expect(names(["charts/octogee/values.yaml"])).toEqual(["scripts", "gateway-edge", "fleet-controller", "tests", "release-artifacts"]);
     expect(names(["terraform/modules/gke/main.tf"])).toEqual(always);
     expect(names(["vm-bridge/Dockerfile"])).toEqual(always);
   });

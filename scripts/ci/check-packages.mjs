@@ -6,7 +6,7 @@ const matrix = JSON.parse(readFileSync(new URL("../../.github/check-packages.jso
 const services = new Set(["gateway-supervisor", "gateway-edge", "llm-broker", "platform-api", "fleet-controller", "provisioning-service", "npm-cache-proxy", "gateway-router", "mattermost-callback-router", "vm-gateway-agent"]);
 const scopedExtras = new Map([
   ["desktop", ["gateway-supervisor", "vm-gateway-agent", "fleet-controller"]],
-  ["charts", ["gateway-edge"]],
+  ["charts", ["gateway-edge", "fleet-controller"]],
   ["terraform", []],
   ["vm-bridge", []],
 ]);

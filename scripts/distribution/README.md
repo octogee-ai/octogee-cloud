@@ -13,7 +13,8 @@ use Node built-ins. `control-plane.mjs` reads a Terraform variable with
 
 ## Deployment
 
-These commands need Go 1.27. Set `OCTOGEE_DEPLOYMENT_TARGETS`
+These commands need Go 1.27 and a temporary directory that can run programs,
+so set `TMPDIR` to another directory if `/tmp` is mounted `noexec`. Set `OCTOGEE_DEPLOYMENT_TARGETS`
 to the absolute path of your installation registry. From this checkout, try
 the following with an environment or target defined in the registry.
 

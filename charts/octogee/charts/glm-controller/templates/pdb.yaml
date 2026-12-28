@@ -1,8 +1,4 @@
-{{- $replicas := 2 -}}
-{{- if and (hasKey .Values "replicaCount") (ne .Values.replicaCount nil) (ne (.Values.replicaCount | toString) "") -}}
-{{- $replicas = int .Values.replicaCount -}}
-{{- end -}}
-{{- if gt $replicas 1 }}
+{{- if gt (int (include "glm-controller.replicas" .)) 1 }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

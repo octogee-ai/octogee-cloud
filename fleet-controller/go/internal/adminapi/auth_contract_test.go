@@ -138,13 +138,25 @@ func TestBuilderOwnerProductReview(t *testing.T) {
 	}
 }
 
-func TestAdminCORSDeniesLocalhostByDefault(t *testing.T) {
-	h := CORSMiddleware([]string{"https://app.example.com"}, false, http.NotFoundHandler())
-	req := httptest.NewRequest(http.MethodOptions, "/api/admin/gateways", nil)
-	req.Header.Set("Origin", "http://localhost:4322")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
-		t.Fatalf("localhost origin admitted without explicit local development: %q", got)
+func TestAdminCORSAllowsLocalOriginsOnlyWhenTurnedOnAndExact(t *testing.T) {
+	for _, tc := range []struct {
+		local   bool
+		origin  string
+		allowed bool
+	}{
+		{true, "http://localhost:4322", true},
+		{false, "http://localhost:4322", false},
+		{true, "https://localhost:4322", false},
+		{true, "http://127.0.0.1:4322", false},
+		{true, "http://localhost.example.com:80", false},
+	} {
+		h := CORSMiddleware([]string{"https://app.example.com"}, tc.local, http.NotFoundHandler())
+		req := httptest.NewRequest(http.MethodOptions, "/api/admin/gateways", nil)
+		req.Header.Set("Origin", tc.origin)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Access-Control-Allow-Origin") == tc.origin; got != tc.allowed {
+			t.Errorf("local origins %t, origin %s: allowed %t", tc.local, tc.origin, got)
+		}
 	}
 }

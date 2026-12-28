@@ -197,10 +197,19 @@ func TestPostgresEraseBoundSchemasRefusesUnexpectedOwnedObjectsAndDropsCleanBuil
 	unexpectedTableSchema := "unexpected_tbl_" + suffix
 	unexpectedOwnedSchema := "unexpected_own_" + suffix
 
+	changeDatabaseRights := func(ctx context.Context, change string) error {
+		return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			if err := LockSharedCatalog(ctx, tx); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, change)
+			return err
+		})
+	}
 	cleanup := func() {
 		_, _ = pool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schemaIdentifier(unexpectedTableSchema)+" CASCADE")
 		_, _ = pool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schemaIdentifier(unexpectedOwnedSchema)+" CASCADE")
-		_, _ = pool.Exec(context.Background(), "REVOKE ALL ON DATABASE "+schemaIdentifier(dbName)+" FROM "+schemaIdentifier(owner))
+		_ = changeDatabaseRights(context.Background(), "REVOKE ALL ON DATABASE "+schemaIdentifier(dbName)+" FROM "+schemaIdentifier(owner))
 		_, _ = pool.Exec(context.Background(), "DROP ROLE IF EXISTS "+schemaIdentifier(owner))
 	}
 	cleanup()
@@ -214,7 +223,7 @@ func TestPostgresEraseBoundSchemasRefusesUnexpectedOwnedObjectsAndDropsCleanBuil
 	if _, err := pool.Exec(ctx, "GRANT "+schemaIdentifier(owner)+" TO CURRENT_USER WITH INHERIT TRUE, SET TRUE"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, "GRANT CONNECT, CREATE ON DATABASE "+schemaIdentifier(dbName)+" TO "+schemaIdentifier(owner)); err != nil {
+	if err := changeDatabaseRights(ctx, "GRANT CONNECT, CREATE ON DATABASE "+schemaIdentifier(dbName)+" TO "+schemaIdentifier(owner)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, "CREATE SCHEMA "+schemaIdentifier(unexpectedTableSchema)); err != nil {

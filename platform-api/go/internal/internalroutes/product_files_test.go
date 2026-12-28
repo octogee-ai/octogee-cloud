@@ -86,7 +86,7 @@ func TestProjectFiles(t *testing.T) {
 	check("PUT", "files", `{"path":"README.md","content":"hi","message":"init"}`, 409, "external_repo_not_supported")
 }
 
-func TestProjectFilePathLimitCountsCharactersAsTypeScript(t *testing.T) {
+func TestUnsafeProjectFilePathsNeverReachTheGitHost(t *testing.T) {
 	_, d := projectFixture(t, func(r *http.Request) (*http.Response, error) {
 		t.Errorf("unexpected project request %v", r.URL)
 		return projectResponse(404, ""), nil
@@ -97,6 +97,13 @@ func TestProjectFilePathLimitCountsCharactersAsTypeScript(t *testing.T) {
 	}{
 		{"300 accented characters", strings.Repeat("é", 300), "Path contains invalid characters"},
 		{"501 ASCII characters", strings.Repeat("a", 501), "Path too long (max 500 chars)"},
+		{"absolute", "/etc/passwd", "Absolute paths not allowed"},
+		{"parent directory", "docs/../secrets", "Path traversal (..) not allowed"},
+		{"null byte", "docs/\x00secret", "Null bytes not allowed"},
+		{"empty segment", "docs//readme.md", "Double slashes not allowed"},
+		{"backslash", `docs\readme.md`, "Backslashes not allowed"},
+		{"angle brackets", "docs/<script>.md", "Path contains invalid characters"},
+		{"spaces", "   ", "Path is empty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := productCall(h, "GET", "/workspaces/team/projects/app/files?path="+url.QueryEscape(tc.path), "")
