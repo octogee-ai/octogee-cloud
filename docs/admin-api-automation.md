@@ -518,6 +518,7 @@ client treats an absent or unknown `reasonCode` as an unclassified refusal.
 | `isolated-fence` | A lease or isolated gateway fence changed. | isolated verbs |
 | `source-not-stranded` | The user has no quiescing assignment left by a failed move of that user out of that gateway. | `restore-serving` |
 | `migration-in-flight` | The move that closed the source is pending or running again, or another operation for the user or for the source gateway is pending or running. | `restore-serving`, `schedule-restore` |
+| `restore-in-progress` | A restore for the user has not settled, even if its operation ended, so the user's gateway cannot be cleared. Let the restore finish. If a schedule restore retry left the fence, confirm its result and call `schedule-restore/release`. | `unassign`, `PATCH /users/<uid>/placement` when parking |
 | `rollback-not-proven` | The failed move committed its cutover, holds forward state, its recorded steps do not show the target unmount tried and only the source ingress left to resume, the target unmount it left unconfirmed has no current target heartbeat to prove it, or an earlier attempt did not finish its rollback. | `restore-serving` |
 | `account-not-active` | The user's account is suspended, scheduled for deletion or being erased, so the user is not served. | `restore-serving`, `schedule-restore` |
 | `source-gateway-retired` | The source gateway has no root or its desired status is `retired`; its ingress cannot be resumed. | `restore-serving`, `schedule-restore` |
