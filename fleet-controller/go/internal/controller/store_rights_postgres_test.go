@@ -384,6 +384,89 @@ func TestPostgresRetirementEndsEverySession(t *testing.T) {
 			t.Fatalf("after retirement: login enabled %v, connected %v, owner member %v", enabled, connected, member(t, f))
 		}
 	}
+	starting := func(t *testing.T, f fixture, lost bool) {
+		// PostgreSQL locks the database after it accepts a login and before
+		// it lists the session. A rename waits on this fixture's own
+		// connection, so it holds that lock and can never succeed.
+		super := config.Copy()
+		super.User, super.Password, super.Database = "postgres", os.Getenv("POSTGRES_PASSWORD"), "postgres"
+		gate, err := pgx.ConnectConfig(f.ctx, super)
+		check(t, err)
+		defer gate.Close(context.Background())
+		await := func(granted bool) error {
+			for held := false; !held; time.Sleep(10 * time.Millisecond) {
+				if err := f.db.QueryRow(f.ctx, `SELECT EXISTS(SELECT FROM pg_locks l JOIN pg_database d ON d.oid=l.objid
+ WHERE d.datname=current_database() AND l.classid='pg_database'::regclass AND l.granted=$1
+ AND l.mode=CASE WHEN $1 THEN 'AccessExclusiveLock' ELSE 'RowExclusiveLock' END)`, granted).Scan(&held); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		connected, renamed := make(chan error, 1), make(chan error, 1)
+		var late, listed *pgx.Conn
+		calls := 0
+		var released atomic.Bool
+		enabled := make(chan error, 1)
+		err = f.slot.retire(f.ctx, func() (err error) {
+			if calls++; calls != 2 {
+				if lost && released.Load() {
+					return stale
+				}
+				return nil
+			}
+			if listed, err = f.connect(); err != nil {
+				return err
+			}
+			go func() {
+				_, err := gate.Exec(f.ctx, "ALTER DATABASE "+pgx.Identifier{config.Database}.Sanitize()+" RENAME TO unreachable")
+				renamed <- err
+			}()
+			if err := await(true); err != nil {
+				return err
+			}
+			go func() {
+				var err error
+				late, err = f.connect()
+				connected <- err
+			}()
+			if err := await(false); err != nil {
+				return err
+			}
+			go func() {
+				time.Sleep(500 * time.Millisecond)
+				// A pending startup must not protect a session already listed.
+				for listed.Ping(f.ctx) == nil {
+					time.Sleep(20 * time.Millisecond)
+				}
+				_, err := f.db.Exec(f.ctx, "SET lock_timeout='300ms'; ALTER ROLE "+pgx.Identifier{f.slot.login()}.Sanitize()+" LOGIN")
+				enabled <- err
+				released.Store(true)
+				_ = gate.PgConn().CancelRequest(f.ctx)
+			}()
+			return nil
+		})
+		if <-enabled == nil {
+			t.Error("the login was enabled again during retirement")
+		}
+		if err := <-renamed; err == nil {
+			t.Fatal("expected the rename to be canceled")
+		}
+		lateErr := <-connected
+		if lost {
+			if !errors.Is(err, stale) {
+				t.Fatalf("retired without the claim: %v", err)
+			}
+			check(t, lateErr)
+			check(t, late.Ping(f.ctx))
+			return
+		}
+		check(t, err)
+		if lateErr == nil && late.Ping(f.ctx) == nil {
+			t.Fatal("a connection accepted before retirement outlived it")
+		}
+		retired(t, f)
+	}
 	for name, run := range map[string]func(*testing.T, fixture){
 		"while a session holds its own role row": func(t *testing.T, f fixture) {
 			held, err := f.connect()
@@ -466,68 +549,8 @@ func TestPostgresRetirementEndsEverySession(t *testing.T) {
 			check(t, err)
 			check(t, replacement.Ping(f.ctx))
 		},
-		"while a connection is still starting": func(t *testing.T, f fixture) {
-			// PostgreSQL locks the database after it accepts a login and before
-			// it lists the session. A rename waits on this fixture's own
-			// connection, so it holds that lock and can never succeed.
-			super := config.Copy()
-			super.User, super.Password, super.Database = "postgres", os.Getenv("POSTGRES_PASSWORD"), "postgres"
-			gate, err := pgx.ConnectConfig(f.ctx, super)
-			check(t, err)
-			defer gate.Close(context.Background())
-			await := func(granted bool) error {
-				for held := false; !held; time.Sleep(10 * time.Millisecond) {
-					if err := f.db.QueryRow(f.ctx, `SELECT EXISTS(SELECT FROM pg_locks l JOIN pg_database d ON d.oid=l.objid
- WHERE d.datname=current_database() AND l.classid='pg_database'::regclass AND l.granted=$1
- AND l.mode=CASE WHEN $1 THEN 'AccessExclusiveLock' ELSE 'RowExclusiveLock' END)`, granted).Scan(&held); err != nil {
-						return err
-					}
-				}
-				return nil
-			}
-			connected, renamed := make(chan error, 1), make(chan error, 1)
-			var late, listed *pgx.Conn
-			calls := 0
-			check(t, f.slot.retire(f.ctx, func() (err error) {
-				if calls++; calls != 2 {
-					return nil
-				}
-				if listed, err = f.connect(); err != nil {
-					return err
-				}
-				go func() {
-					_, err := gate.Exec(f.ctx, "ALTER DATABASE "+pgx.Identifier{config.Database}.Sanitize()+" RENAME TO unreachable")
-					renamed <- err
-				}()
-				if err := await(true); err != nil {
-					return err
-				}
-				go func() {
-					var err error
-					late, err = f.connect()
-					connected <- err
-				}()
-				if err := await(false); err != nil {
-					return err
-				}
-				go func() {
-					time.Sleep(500 * time.Millisecond)
-					// A pending startup must not protect a session already listed.
-					for listed.Ping(f.ctx) == nil {
-						time.Sleep(20 * time.Millisecond)
-					}
-					_ = gate.PgConn().CancelRequest(f.ctx)
-				}()
-				return nil
-			}))
-			if err := <-renamed; err == nil {
-				t.Fatal("expected the rename to be canceled")
-			}
-			if err := <-connected; err == nil && late.Ping(f.ctx) == nil {
-				t.Fatal("a connection accepted before retirement outlived it")
-			}
-			retired(t, f)
-		},
+		"while a connection is still starting":              func(t *testing.T, f fixture) { starting(t, f, false) },
+		"unless the claim is lost before a late connection": func(t *testing.T, f fixture) { starting(t, f, true) },
 		"unless a dropped login leaves a session connected": func(t *testing.T, f fixture) {
 			survivor, err := f.connect()
 			check(t, err)
@@ -560,6 +583,11 @@ func TestPostgresRetirementEndsEverySession(t *testing.T) {
 			if !enabled {
 				t.Fatal("disabled a replacement login")
 			}
+			if err := f.slot.retire(f.ctx, current); err == nil {
+				t.Fatal("a retry retired the replacement beside a connected gateway")
+			}
+			check(t, survivor.Close(f.ctx))
+			check(t, f.slot.retire(f.ctx, current))
 		},
 		"when the login is dropped before the final drain": func(t *testing.T, f fixture) {
 			calls := 0
