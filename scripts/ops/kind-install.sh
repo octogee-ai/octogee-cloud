@@ -569,14 +569,15 @@ up() {
 
 fleet_config() {
   node -e '
-    const [config, origin, script, key] = process.argv.slice(1);
+    const [config, origin, commands, key] = process.argv.slice(1);
     require("node:fs").writeFileSync(config, JSON.stringify({
-      environments: { kind: { adminApiOrigin: origin, tokenCommand: ["node", script, key, "--audience", "kind"] } },
+      environments: { kind: { adminApiOrigin: origin, tokenCommand: ["go", "-C", commands, "run", "./cmd/operator-token", key, "--audience", "kind"] } },
     }, null, 2) + "\n");
-  ' "$STATE/fleet-config.json" "http://127.0.0.1:$ADMIN_PORT" "$ROOT/scripts/ops/operator-token.mjs" "$STATE/secrets/operator.pem"
+  ' "$STATE/fleet-config.json" "http://127.0.0.1:$ADMIN_PORT" "$ROOT/core/go" "$STATE/secrets/operator.pem"
 }
 
 status() {
+  ! grep -qsF operator-token.mjs "$STATE/fleet-config.json" || fleet_config
   k get pods
   cat <<EOF
 
