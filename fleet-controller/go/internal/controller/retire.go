@@ -122,14 +122,56 @@ func closingOwnerPoweredOff(owner *platformstate.PlatformUserRecord, rt *platfor
 	return closingAccount(owner) && poweredOff(rt.VM["status"])
 }
 
-// recoveredBeforeServing reports a computer that the recovery stopped because it
-// went silent after a start and before its owner moved to it. A computer that is
-// off cannot send a newer health sample. retirementVM asks the provider whether
-// it is really off and still has its disks.
-func recoveredBeforeServing(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord) (bool, error) {
-	mounts, _ := rt.Heartbeat["mountedCustomers"].([]any)
-	if owner == nil || !poweredOff(rt.VM["status"]) || vmhealth.EarlierBootSampleBlocked(rt) || len(mounts) != 0 || !onlyParkOwner(rt, value(root.BuilderSlug)) {
+// A failed start after a completed return can report an unavailable bundle
+// without ever starting the workload. Require evidence from both leases.
+func failedStartAfterReturn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord) (bool, error) {
+	a, l, prior := root.Allocation, owner.ActivationLease, owner.Fences.PendingNativeSchedulerRetirement
+	if !vmhealth.StoppedBeforeService(rt) || a == nil || prior == nil || l["status"] != "failed" ||
+		l["leaseId"] != a.LeaseID || number(l["generation"]) != int64(a.Generation) ||
+		l["targetGatewayId"] != root.GatewayID || l["activationOperationId"] != nil || l["pendingDemand"] != nil ||
+		l["returnOperationId"] != nil || l["activeAt"] != nil || number(l["failedAt"]) < number(rt.VM["updatedAt"]) ||
+		owner.Gateway == nil || !strings.HasPrefix(owner.Gateway.GatewayID, "shared-") || l["sourceGatewayId"] != owner.Gateway.GatewayID {
 		return false, nil
+	}
+	start, requested := number(rt.VM["startedAt"]), number(l["requestedAt"])
+	last := nestedMap(rt.VMHome, "lastCheckpoint")
+	if prior["sourceGatewayId"] != root.GatewayID || prior["instanceId"] != rt.VM["instanceId"] ||
+		prior["instanceName"] != rt.VM["instanceName"] || prior["zone"] != rt.VM["zone"] ||
+		number(prior["completedAt"]) >= requested || requested > start ||
+		last["instanceId"] != rt.VM["instanceId"] || last["coverage"] != "builder-home-v2" ||
+		number(last["completedAt"]) < number(prior["completedAt"]) || number(last["completedAt"]) >= start {
+		return false, nil
+	}
+	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, owner.UID)
+	if err != nil || len(rows) != 1 || rows[0].GatewayID != owner.Gateway.GatewayID || rows[0].State != "serving" ||
+		int64(rows[0].Epoch) != number(l["sourceAssignmentEpoch"]) || rows[0].Slug != value(owner.Slug) {
+		return false, err
+	}
+	activated, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, "activated")
+	if err != nil || activated != nil {
+		return false, err
+	}
+	receipt, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, "activation-failed")
+	if err != nil || receipt["gatewayId"] != root.GatewayID || number(receipt["at"]) != number(l["failedAt"]) {
+		return false, err
+	}
+	return adminapi.ConfirmedSchedulerRetirement(ctx, tx, *owner)
+}
+
+// A stopped computer cannot send another sample. retirementVM separately
+// verifies that it is really off and still has its disks.
+func recoveredBeforeServing(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, reason string) (bool, error) {
+	mounts, _ := rt.Heartbeat["mountedCustomers"].([]any)
+	if owner == nil || !poweredOff(rt.VM["status"]) || len(mounts) != 0 || !onlyParkOwner(rt, value(root.BuilderSlug)) {
+		return false, nil
+	}
+	if vmhealth.EarlierBootSampleBlocked(rt) {
+		if reason != "provisioning-target-paused" {
+			return false, nil
+		}
+		if ok, err := failedStartAfterReturn(ctx, tx, root, rt, owner); err != nil || !ok {
+			return false, err
+		}
 	}
 	recovered, err := adminapi.RecoveredWithoutWorkload(ctx, tx, root)
 	if err != nil || !recovered {
@@ -301,7 +343,7 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 		} else {
 			healthy := !vmhealth.BootRecoveryBlocked(rt) || closingOwnerPoweredOff(owner, rt) || !vmhealth.SuspendedCheckpointBlocked(rt) && onlyParkOwner(rt, value(root.BuilderSlug))
 			if !healthy {
-				if healthy, err = recoveredBeforeServing(ctx, tx, root, rt, owner); err != nil {
+				if healthy, err = recoveredBeforeServing(ctx, tx, root, rt, owner, textField(op.Input, "reason")); err != nil {
 					return err
 				}
 			}
