@@ -1241,7 +1241,7 @@ func bearerStatus(verifier TokenVerifier, token string) int {
 }
 
 func TestChatSessionIdentifiesTheUserWhenNoOIDCIssuerIsConfigured(t *testing.T) {
-	chat, _ := chatSessionFixture(t)
+	chat, calls := chatSessionFixture(t)
 	var revoked []string
 	verifier, err := NewUserVerifier(UserVerifierOptions{
 		ChatBaseURL:      chat.URL + "/",
@@ -1267,6 +1267,16 @@ func TestChatSessionIdentifiesTheUserWhenNoOIDCIssuerIsConfigured(t *testing.T) 
 	}
 	if len(revoked) != 1 || revoked[0] != "closed" {
 		t.Fatalf("account revocation was reported for %v, want only the closed platform account", revoked)
+	}
+
+	asked := calls.Load()
+	for _, token := range []string{"session-lin\r\nX-Other: 1", "session lin", "session-lin\x00"} {
+		if _, err := verifier(context.Background(), token); !errors.Is(err, errUserCredential) {
+			t.Errorf("%q: got %v, want a refused credential", token, err)
+		}
+	}
+	if calls.Load() != asked {
+		t.Error("the chat host was asked about a token that cannot be a bearer credential")
 	}
 
 	for _, token := range []string{"chat-answers-429", "chat-answers-500", "chat-answers-503", "chat-answers-an-error-page"} {

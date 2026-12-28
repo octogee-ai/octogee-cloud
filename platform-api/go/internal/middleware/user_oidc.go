@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
@@ -782,6 +783,9 @@ func (v *userVerifier) verify(ctx context.Context, token string) (AuthUser, erro
 }
 
 func (v *userVerifier) chatAccount(ctx context.Context, token string) (string, error) {
+	if strings.ContainsFunc(token, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return "", errUserCredential
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.chat+"/api/v4/users/me", nil)
 	if err != nil {
 		return "", ErrIdentityService
