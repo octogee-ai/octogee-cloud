@@ -2,15 +2,20 @@ package sleepdriver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
@@ -21,14 +26,30 @@ const (
 
 // GKEPodSnapshotConfig configures GKEPodSnapshotDriver.
 type GKEPodSnapshotConfig struct {
-	Client            KubeRESTClient
-	StorageConfigName string
-	EdgePort          int
-	HealthPath        string
-	HTTPClient        *http.Client
-	PollInterval      time.Duration
-	Now               func() time.Time
+	Client             KubeRESTClient
+	StorageConfigName  string
+	StorageBucket      string
+	SnapshotGCSDeleter func(ctx context.Context, bucket, prefix string) error
+	EdgePort           int
+	HealthPath         string
+	HTTPClient         *http.Client
+	PollInterval       time.Duration
+	Now                func() time.Time
 }
+
+const maxDeleteTrackEntries = 4096
+
+type trackedSnapshotDelete struct {
+	snapshotUID string
+	triggerUID  string
+}
+
+type snapDeleteLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var errSnapshotSuperseded = errors.New("pod snapshot superseded by replacement")
 
 // GKEPodSnapshotDriver implements SandboxSleepDriver using GKE Pod Snapshots
 // (podsnapshot.gke.io/v1: PodSnapshotManualTrigger + PodSnapshot) and
@@ -36,12 +57,22 @@ type GKEPodSnapshotConfig struct {
 type GKEPodSnapshotDriver struct {
 	client            KubeRESTClient
 	storageConfigName string
+	storageBucket     string
+	customGCSDeleter  func(ctx context.Context, bucket, prefix string) error
+	defaultGCSDeleter *defaultGCSObjectDeleter
 	edgePort          int
 	healthPath        string
 	httpClient        *http.Client
 	pollInterval      time.Duration
 	now               func() time.Time
 	claimSeq          atomic.Uint64
+
+	deleteTrackMu    sync.Mutex
+	deleteTracks     map[string]trackedSnapshotDelete
+	deleteTrackOrder []string
+
+	snapLockMu sync.Mutex
+	snapLocks  map[string]*snapDeleteLock
 }
 
 func NewGKEPodSnapshotDriver(cfg GKEPodSnapshotConfig) (*GKEPodSnapshotDriver, error) {
@@ -64,14 +95,24 @@ func NewGKEPodSnapshotDriver(cfg GKEPodSnapshotConfig) (*GKEPodSnapshotDriver, e
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	storageBucket := strings.TrimSpace(cfg.StorageBucket)
+	var defaultDeleter *defaultGCSObjectDeleter
+	if cfg.SnapshotGCSDeleter == nil {
+		defaultDeleter = newDefaultGCSObjectDeleter(cfg.HTTPClient)
+	}
 	return &GKEPodSnapshotDriver{
 		client:            cfg.Client,
 		storageConfigName: strings.TrimSpace(cfg.StorageConfigName),
+		storageBucket:     storageBucket,
+		customGCSDeleter:  cfg.SnapshotGCSDeleter,
+		defaultGCSDeleter: defaultDeleter,
 		edgePort:          edgePort,
 		healthPath:        healthPath,
 		httpClient:        cfg.HTTPClient,
 		pollInterval:      pollInterval,
 		now:               nowFn,
+		deleteTracks:      make(map[string]trackedSnapshotDelete),
+		snapLocks:         make(map[string]*snapDeleteLock),
 	}, nil
 }
 
@@ -99,10 +140,137 @@ func podSnapshotPath(namespace, name string) string {
 	return podSnapshotCollectionPath(namespace) + "/" + url.PathEscape(name)
 }
 
+func podSnapshotStorageConfigPath(namespace, name string) string {
+	return "/apis/" + podSnapshotAPIGroupVersion + "/namespaces/" + url.PathEscape(defaultNamespace(namespace)) + "/podsnapshotstorageconfigs/" + url.PathEscape(name)
+}
+
+func objectMetaUID(obj map[string]any) string {
+	meta, _ := obj["metadata"].(map[string]any)
+	uid, _ := meta["uid"].(string)
+	return strings.TrimSpace(uid)
+}
+
+func deleteOptionsWithUID(uid string) map[string]any {
+	return map[string]any{
+		"apiVersion": "v1",
+		"kind":       "DeleteOptions",
+		"preconditions": map[string]any{
+			"uid": uid,
+		},
+	}
+}
+
+func deleteTrackKey(namespace, gatewayID string, sleepEpoch int64, snapID string) string {
+	return defaultNamespace(namespace) + "/" + strings.TrimSpace(gatewayID) + "/" + strconv.FormatInt(sleepEpoch, 10) + "/" + strings.TrimSpace(snapID)
+}
+
+func (d *GKEPodSnapshotDriver) lockSnapshotDelete(key string) func() {
+	if key == "" {
+		return func() {}
+	}
+	d.snapLockMu.Lock()
+	if d.snapLocks == nil {
+		d.snapLocks = make(map[string]*snapDeleteLock)
+	}
+	lk, ok := d.snapLocks[key]
+	if !ok {
+		lk = &snapDeleteLock{}
+		d.snapLocks[key] = lk
+	}
+	lk.refs++
+	d.snapLockMu.Unlock()
+
+	lk.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			lk.mu.Unlock()
+			d.snapLockMu.Lock()
+			lk.refs--
+			if lk.refs == 0 && d.snapLocks[key] == lk {
+				delete(d.snapLocks, key)
+			}
+			d.snapLockMu.Unlock()
+		})
+	}
+}
+
+func (d *GKEPodSnapshotDriver) getTrackedDelete(key string) trackedSnapshotDelete {
+	d.deleteTrackMu.Lock()
+	defer d.deleteTrackMu.Unlock()
+	if d.deleteTracks == nil {
+		return trackedSnapshotDelete{}
+	}
+	return d.deleteTracks[key]
+}
+
+func (d *GKEPodSnapshotDriver) rememberDeleteIdentity(key, snapshotUID, triggerUID string) {
+	snapshotUID = strings.TrimSpace(snapshotUID)
+	triggerUID = strings.TrimSpace(triggerUID)
+	if key == "" || (snapshotUID == "" && triggerUID == "") {
+		return
+	}
+	d.deleteTrackMu.Lock()
+	defer d.deleteTrackMu.Unlock()
+	if d.deleteTracks == nil {
+		d.deleteTracks = make(map[string]trackedSnapshotDelete)
+	}
+	cur, exists := d.deleteTracks[key]
+	if !exists {
+		for len(d.deleteTracks) >= maxDeleteTrackEntries && len(d.deleteTrackOrder) > 0 {
+			oldest := d.deleteTrackOrder[0]
+			d.deleteTrackOrder = d.deleteTrackOrder[1:]
+			delete(d.deleteTracks, oldest)
+		}
+		d.deleteTrackOrder = append(d.deleteTrackOrder, key)
+	}
+	if snapshotUID != "" {
+		if cur.snapshotUID != "" && cur.snapshotUID != snapshotUID {
+			// New snapshot UID supersedes any cached trigger UID from an earlier snapshot.
+			cur.snapshotUID = snapshotUID
+			cur.triggerUID = triggerUID
+		} else {
+			cur.snapshotUID = snapshotUID
+			if triggerUID != "" {
+				cur.triggerUID = triggerUID
+			}
+		}
+	} else if triggerUID != "" && cur.triggerUID == "" {
+		cur.triggerUID = triggerUID
+	}
+	d.deleteTracks[key] = cur
+}
+
+func (d *GKEPodSnapshotDriver) forgetDeleteIdentity(key string) {
+	if key == "" {
+		return
+	}
+	d.deleteTrackMu.Lock()
+	defer d.deleteTrackMu.Unlock()
+	if _, exists := d.deleteTracks[key]; !exists {
+		return
+	}
+	delete(d.deleteTracks, key)
+	for i, k := range d.deleteTrackOrder {
+		if k == key {
+			d.deleteTrackOrder = append(d.deleteTrackOrder[:i], d.deleteTrackOrder[i+1:]...)
+			break
+		}
+	}
+}
+
 const (
-	annotationSourcePodUID = "octogee.ai/source-pod-uid"
-	annotationScaleClaim   = "octogee.ai/scale-claim"
+	annotationSourcePodUID        = "octogee.ai/source-pod-uid"
+	annotationScaleClaim          = "octogee.ai/scale-claim"
+	annotationDeletingSnapshotUID = "octogee.ai/deleting-snapshot-uid"
 )
+
+func triggerDeletingSnapshotUID(trigger map[string]any) string {
+	meta, _ := trigger["metadata"].(map[string]any)
+	annotations, _ := meta["annotations"].(map[string]any)
+	val, _ := annotations[annotationDeletingSnapshotUID].(string)
+	return strings.TrimSpace(val)
+}
 
 func triggerHasGatewayEpochLabels(trigger map[string]any, gatewayID string, sleepEpoch int64) bool {
 	meta, _ := trigger["metadata"].(map[string]any)
@@ -192,6 +360,9 @@ func (d *GKEPodSnapshotDriver) claimTriggerForScale(ctx context.Context, ns, gat
 	if delTS := triggerDeletionTimestamp(cur); delTS != "" {
 		return "", "", false, fmt.Errorf("PodSnapshotManualTrigger %s/%s is terminating (deletionTimestamp=%s)", ns, triggerName, delTS)
 	}
+	if delSnap := triggerDeletingSnapshotUID(cur); delSnap != "" {
+		return "", "", false, fmt.Errorf("PodSnapshotManualTrigger %s/%s is marked for snapshot deletion (%s=%s)", ns, triggerName, annotationDeletingSnapshotUID, delSnap)
+	}
 	if valErr := validateTriggerForLivePod(cur, gatewayID, sleepEpoch, pod); valErr != nil {
 		return "", "", false, fmt.Errorf("PodSnapshotManualTrigger %s/%s does not match live pod %s (%s): %w", ns, triggerName, pod.Name, pod.UID, valErr)
 	}
@@ -253,6 +424,9 @@ func validateTriggerForLivePod(trigger map[string]any, gatewayID string, sleepEp
 	if delTS := triggerDeletionTimestamp(trigger); delTS != "" {
 		return fmt.Errorf("trigger is terminating (deletionTimestamp=%s)", delTS)
 	}
+	if delSnap := triggerDeletingSnapshotUID(trigger); delSnap != "" {
+		return fmt.Errorf("trigger is marked for snapshot deletion (%s=%s)", annotationDeletingSnapshotUID, delSnap)
+	}
 	if !triggerHasGatewayEpochLabels(trigger, gatewayID, sleepEpoch) {
 		return fmt.Errorf("trigger labels do not match gateway %q epoch %d", gatewayID, sleepEpoch)
 	}
@@ -290,6 +464,9 @@ func validateTriggerForStoppedTarget(trigger map[string]any, gatewayID string, s
 	if delTS := triggerDeletionTimestamp(trigger); delTS != "" {
 		return fmt.Errorf("trigger is terminating (deletionTimestamp=%s)", delTS)
 	}
+	if delSnap := triggerDeletingSnapshotUID(trigger); delSnap != "" {
+		return fmt.Errorf("trigger is marked for snapshot deletion (%s=%s)", annotationDeletingSnapshotUID, delSnap)
+	}
 	if !triggerHasGatewayEpochLabels(trigger, gatewayID, sleepEpoch) {
 		return fmt.Errorf("trigger labels do not match gateway %q epoch %d", gatewayID, sleepEpoch)
 	}
@@ -319,7 +496,7 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 	wantPodUID := strings.TrimSpace(target.PodUID)
 
 	var podName, nodeHint string
-	var snapName, snapNode string
+	var snapName, snapUID, snapNode string
 	var sizeBytes int64
 	var sourcePod GatewayPodInfo
 	var activeTriggerUID string
@@ -335,11 +512,74 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 		var existingTrigger map[string]any
 		found, getErr := d.client.Get(ctx, podSnapshotTriggerPath(ns, triggerName), &existingTrigger)
 		if getErr == nil && found && triggerHasGatewayEpochLabels(existingTrigger, target.GatewayID, target.SleepEpoch) {
-			if existingSnap, failErr := parseTriggerSnapshotStatus(existingTrigger); failErr == nil && existingSnap != "" {
+			if delTS := triggerDeletionTimestamp(existingTrigger); delTS != "" {
+				return SnapshotRef{}, fmt.Errorf("existing snapshot trigger %s/%s is terminating (deletionTimestamp=%s)", ns, triggerName, delTS)
+			}
+			cleanupMarkedSnapshot := func(markedSnapName, delUID string) error {
+				if err := d.DeleteSnapshot(ctx, target, SnapshotRef{
+					Driver: GKEPodSnapshotDriverName,
+					ID:     markedSnapName,
+					UID:    delUID,
+				}); err != nil {
+					return fmt.Errorf("finish deleting marked snapshot trigger %s/%s before freeze: %w", ns, triggerName, err)
+				}
+				// Re-check that the marked trigger (and snapshot, if named) are
+				// no longer marked for deletion before falling through into
+				// Create/AlreadyExists.
+				var afterDel map[string]any
+				stillFound, recheckErr := d.client.Get(ctx, podSnapshotTriggerPath(ns, triggerName), &afterDel)
+				if recheckErr != nil {
+					return fmt.Errorf("re-check marked snapshot trigger %s/%s after delete: %w", ns, triggerName, recheckErr)
+				}
+				if stillFound {
+					if remainingDelUID := triggerDeletingSnapshotUID(afterDel); remainingDelUID != "" {
+						return fmt.Errorf("existing snapshot trigger %s/%s remains marked for deletion (%s=%s) after cleanup; refusing to reuse", ns, triggerName, annotationDeletingSnapshotUID, remainingDelUID)
+					}
+					if remainingDelTS := triggerDeletionTimestamp(afterDel); remainingDelTS != "" {
+						return fmt.Errorf("existing snapshot trigger %s/%s is terminating (deletionTimestamp=%s) after cleanup", ns, triggerName, remainingDelTS)
+					}
+				}
+				if markedSnapName != "" {
+					var afterSnap map[string]any
+					snapStillFound, snapRecheckErr := d.client.Get(ctx, podSnapshotPath(ns, markedSnapName), &afterSnap)
+					if snapRecheckErr != nil {
+						return fmt.Errorf("re-check marked PodSnapshot %s/%s after delete: %w", ns, markedSnapName, snapRecheckErr)
+					}
+					if snapStillFound {
+						if remainingSnapDelUID := triggerDeletingSnapshotUID(afterSnap); remainingSnapDelUID != "" {
+							return fmt.Errorf("existing PodSnapshot %s/%s remains marked for deletion (%s=%s) after cleanup; refusing to reuse", ns, markedSnapName, annotationDeletingSnapshotUID, remainingSnapDelUID)
+						}
+						if remainingSnapDelTS := triggerDeletionTimestamp(afterSnap); remainingSnapDelTS != "" {
+							return fmt.Errorf("existing PodSnapshot %s/%s is terminating (deletionTimestamp=%s) after cleanup", ns, markedSnapName, remainingSnapDelTS)
+						}
+					}
+				}
+				return nil
+			}
+			if delSnapUID := triggerDeletingSnapshotUID(existingTrigger); delSnapUID != "" {
+				// A previous DeleteSnapshot already started deleting this trigger/snapshot
+				// (possibly removing its GCS objects before CR deletion completed). Never
+				// reuse it; finish deleting the marked snapshot/trigger so Freeze creates a
+				// fresh snapshot below.
+				existingSnap, _ := parseTriggerSnapshotStatus(existingTrigger)
+				if err := cleanupMarkedSnapshot(existingSnap, delSnapUID); err != nil {
+					return SnapshotRef{}, err
+				}
+			} else if existingSnap, failErr := parseTriggerSnapshotStatus(existingTrigger); failErr == nil && existingSnap != "" {
 				var snap map[string]any
 				snapFound, snapErr := d.client.Get(ctx, podSnapshotPath(ns, existingSnap), &snap)
 				if snapErr == nil && snapFound {
-					if ready, readyErr := isPodSnapshotReady(snap); readyErr == nil && ready {
+					if snapDelTS := triggerDeletionTimestamp(snap); snapDelTS != "" {
+						return SnapshotRef{}, fmt.Errorf("existing PodSnapshot %s/%s is terminating (deletionTimestamp=%s)", ns, existingSnap, snapDelTS)
+					}
+					if snapDelUID := triggerDeletingSnapshotUID(snap); snapDelUID != "" {
+						// DeleteSnapshot stamped the PodSnapshot before being interrupted
+						// prior to stamping its trigger; finish the interrupted deletion
+						// and re-check so Freeze can create a fresh snapshot cleanly.
+						if err := cleanupMarkedSnapshot(existingSnap, snapDelUID); err != nil {
+							return SnapshotRef{}, err
+						}
+					} else if ready, readyErr := isPodSnapshotReady(snap); readyErr == nil && ready {
 						workload, inspErr := InspectGatewayWorkload(ctx, d.client, ns, target.GatewayID, d.edgePort)
 						if inspErr != nil {
 							return SnapshotRef{}, fmt.Errorf("inspect workload before reusing snapshot trigger %s/%s: %w", ns, triggerName, inspErr)
@@ -349,6 +589,7 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 								return SnapshotRef{}, fmt.Errorf("existing snapshot trigger %s/%s does not match target pod identity: %w", ns, triggerName, valErr)
 							}
 							snapName = existingSnap
+							snapUID = objectMetaUID(snap)
 							snapNode, sizeBytes = extractPodSnapshotMeta(snap)
 							nodeHint = snapNode
 							alreadyStopped = true
@@ -372,6 +613,7 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 							sourcePod = livePod
 							activeTriggerUID = triggerUID(existingTrigger)
 							snapName = existingSnap
+							snapUID = objectMetaUID(snap)
 							snapNode, sizeBytes = extractPodSnapshotMeta(snap)
 							nodeHint = livePod.NodeName
 							if snapNode != "" {
@@ -449,7 +691,7 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 			initialTriggerCreated = triggerCreationTimestamp(createdTrigger)
 		}
 
-		snapName, snapNode, sizeBytes, activeTriggerUID, err = d.waitForPodSnapshotReady(ctx, ns, target.GatewayID, target.SleepEpoch, pod, triggerName, initialTriggerUID, initialTriggerCreated)
+		snapName, snapUID, snapNode, sizeBytes, activeTriggerUID, err = d.waitForPodSnapshotReady(ctx, ns, target.GatewayID, target.SleepEpoch, pod, triggerName, initialTriggerUID, initialTriggerCreated)
 		if err != nil {
 			return SnapshotRef{}, err
 		}
@@ -461,6 +703,7 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 	ref := SnapshotRef{
 		Driver:      GKEPodSnapshotDriverName,
 		ID:          snapName,
+		UID:         snapUID,
 		PayloadHash: target.PayloadHash,
 		Release:     target.Release,
 		NodeHint:    nodeHint,
@@ -519,7 +762,9 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 		return SnapshotRef{}, claimErr
 	}
 
-	if err := scaleGatewayDeploymentWithPrecondition(ctx, d.client, ns, target.GatewayID, 0, preScale.DeploymentUID, preScale.DeploymentResourceVersion, nil); err != nil {
+	if err := scaleGatewayDeploymentWithPrecondition(ctx, d.client, ns, target.GatewayID, 0, preScale.DeploymentUID, preScale.DeploymentResourceVersion, map[string]any{
+		GKEPodSnapshotAnnotation: nil,
+	}); err != nil {
 		// Never delete the Ready PodSnapshot (Restore only requires PodSnapshot,
 		// so an overlapping attempt that already adopted snapName never loses data).
 		// On a definite non-commit (400/403/422 or 409 Conflict):
@@ -575,7 +820,7 @@ func (d *GKEPodSnapshotDriver) Freeze(ctx context.Context, target GatewaySleepTa
 	return ref, nil
 }
 
-func (d *GKEPodSnapshotDriver) waitForPodSnapshotReady(ctx context.Context, namespace, gatewayID string, sleepEpoch int64, pod GatewayPodInfo, triggerName, initialTriggerUID, initialTriggerCreated string) (string, string, int64, string, error) {
+func (d *GKEPodSnapshotDriver) waitForPodSnapshotReady(ctx context.Context, namespace, gatewayID string, sleepEpoch int64, pod GatewayPodInfo, triggerName, initialTriggerUID, initialTriggerCreated string) (string, string, string, int64, string, error) {
 	observedTriggerUID := strings.TrimSpace(initialTriggerUID)
 	observedTriggerCreated := strings.TrimSpace(initialTriggerCreated)
 
@@ -613,18 +858,18 @@ func (d *GKEPodSnapshotDriver) waitForPodSnapshotReady(ctx context.Context, name
 			var trigger map[string]any
 			found, err := d.client.Get(ctx, podSnapshotTriggerPath(namespace, triggerName), &trigger)
 			if err != nil {
-				return "", "", 0, "", fmt.Errorf("poll PodSnapshotManualTrigger %s/%s: %w", namespace, triggerName, err)
+				return "", "", "", 0, "", fmt.Errorf("poll PodSnapshotManualTrigger %s/%s: %w", namespace, triggerName, err)
 			}
 			if found {
 				if valErr := validateTriggerForLivePod(trigger, gatewayID, sleepEpoch, pod); valErr != nil {
-					return "", "", 0, "", fmt.Errorf("PodSnapshotManualTrigger %s/%s does not match live pod %s (%s): %w", namespace, triggerName, pod.Name, pod.UID, valErr)
+					return "", "", "", 0, "", fmt.Errorf("PodSnapshotManualTrigger %s/%s does not match live pod %s (%s): %w", namespace, triggerName, pod.Name, pod.UID, valErr)
 				}
 				curUID := triggerUID(trigger)
 				if curUID == "" {
-					return "", "", 0, "", fmt.Errorf("PodSnapshotManualTrigger %s/%s missing metadata.uid", namespace, triggerName)
+					return "", "", "", 0, "", fmt.Errorf("PodSnapshotManualTrigger %s/%s missing metadata.uid", namespace, triggerName)
 				}
 				if observedTriggerUID != "" && curUID != observedTriggerUID {
-					return "", "", 0, "", fmt.Errorf("PodSnapshotManualTrigger %s/%s UID changed from %q to %q", namespace, triggerName, observedTriggerUID, curUID)
+					return "", "", "", 0, "", fmt.Errorf("PodSnapshotManualTrigger %s/%s UID changed from %q to %q", namespace, triggerName, observedTriggerUID, curUID)
 				}
 				if observedTriggerUID == "" {
 					observedTriggerUID = curUID
@@ -634,7 +879,7 @@ func (d *GKEPodSnapshotDriver) waitForPodSnapshotReady(ctx context.Context, name
 				}
 				name, failErr := parseTriggerSnapshotStatus(trigger)
 				if failErr != nil {
-					return "", "", 0, "", failErr
+					return "", "", "", 0, "", failErr
 				}
 				if name != "" {
 					snapName = name
@@ -646,41 +891,41 @@ func (d *GKEPodSnapshotDriver) waitForPodSnapshotReady(ctx context.Context, name
 			var snap map[string]any
 			found, err := d.client.Get(ctx, podSnapshotPath(namespace, snapName), &snap)
 			if err != nil {
-				return "", "", 0, "", fmt.Errorf("poll PodSnapshot %s/%s: %w", namespace, snapName, err)
+				return "", "", "", 0, "", fmt.Errorf("poll PodSnapshot %s/%s: %w", namespace, snapName, err)
 			}
 			if found {
 				ready, failErr := isPodSnapshotReady(snap)
 				if failErr != nil {
-					return "", "", 0, "", failErr
+					return "", "", "", 0, "", failErr
 				}
 				if ready {
 					if err := verifyTrigger(snapName); err != nil {
-						return "", "", 0, "", err
+						return "", "", "", 0, "", err
 					}
 					nodeHint, sizeBytes := extractPodSnapshotMeta(snap)
-					return snapName, nodeHint, sizeBytes, observedTriggerUID, nil
+					return snapName, objectMetaUID(snap), nodeHint, sizeBytes, observedTriggerUID, nil
 				}
 			}
 		} else {
-			name, nodeHint, sizeBytes, ready, failErr := d.findReadyPodSnapshotByList(ctx, namespace, gatewayID, pod.Name, triggerName, observedTriggerUID, observedTriggerCreated)
+			name, snapUID, nodeHint, sizeBytes, ready, failErr := d.findReadyPodSnapshotByList(ctx, namespace, gatewayID, pod.Name, triggerName, observedTriggerUID, observedTriggerCreated)
 			if failErr != nil {
-				return "", "", 0, "", failErr
+				return "", "", "", 0, "", failErr
 			}
 			if ready {
 				if err := verifyTrigger(name); err != nil {
-					return "", "", 0, "", err
+					return "", "", "", 0, "", err
 				}
-				return name, nodeHint, sizeBytes, observedTriggerUID, nil
+				return name, snapUID, nodeHint, sizeBytes, observedTriggerUID, nil
 			}
 		}
 
 		if err := sleepContext(ctx, d.pollInterval); err != nil {
-			return "", "", 0, "", fmt.Errorf("timed out waiting for PodSnapshot ready (trigger=%s snapshot=%q): %w", triggerName, snapName, err)
+			return "", "", "", 0, "", fmt.Errorf("timed out waiting for PodSnapshot ready (trigger=%s snapshot=%q): %w", triggerName, snapName, err)
 		}
 	}
 }
 
-func (d *GKEPodSnapshotDriver) findReadyPodSnapshotByList(ctx context.Context, namespace, gatewayID, podName, triggerName, trigUID, trigCreated string) (string, string, int64, bool, error) {
+func (d *GKEPodSnapshotDriver) findReadyPodSnapshotByList(ctx context.Context, namespace, gatewayID, podName, triggerName, trigUID, trigCreated string) (string, string, string, int64, bool, error) {
 	var list struct {
 		Items []map[string]any `json:"items"`
 	}
@@ -689,9 +934,9 @@ func (d *GKEPodSnapshotDriver) findReadyPodSnapshotByList(ctx context.Context, n
 	}, &list)
 	if err != nil {
 		if kube.IsNotFoundError(err) {
-			return "", "", 0, false, nil
+			return "", "", "", 0, false, nil
 		}
-		return "", "", 0, false, fmt.Errorf("list PodSnapshots for gateway %s: %w", gatewayID, err)
+		return "", "", "", 0, false, fmt.Errorf("list PodSnapshots for gateway %s: %w", gatewayID, err)
 	}
 	for _, item := range list.Items {
 		if !podSnapshotMatchesTarget(item, podName, triggerName, trigUID, trigCreated) {
@@ -699,18 +944,18 @@ func (d *GKEPodSnapshotDriver) findReadyPodSnapshotByList(ctx context.Context, n
 		}
 		ready, failErr := isPodSnapshotReady(item)
 		if failErr != nil {
-			return "", "", 0, false, failErr
+			return "", "", "", 0, false, failErr
 		}
 		if ready {
 			meta, _ := item["metadata"].(map[string]any)
 			name, _ := meta["name"].(string)
 			if name != "" {
 				nodeHint, sizeBytes := extractPodSnapshotMeta(item)
-				return name, nodeHint, sizeBytes, true, nil
+				return name, objectMetaUID(item), nodeHint, sizeBytes, true, nil
 			}
 		}
 	}
-	return "", "", 0, false, nil
+	return "", "", "", 0, false, nil
 }
 
 func podSnapshotMatchesTarget(obj map[string]any, podName, triggerName, trigUID, trigCreated string) bool {
@@ -809,6 +1054,12 @@ func parseTriggerSnapshotStatus(trigger map[string]any) (string, error) {
 }
 
 func isPodSnapshotReady(snap map[string]any) (bool, error) {
+	if delTS := triggerDeletionTimestamp(snap); delTS != "" {
+		return false, fmt.Errorf("PodSnapshot is terminating (deletionTimestamp=%s)", delTS)
+	}
+	if delSnap := triggerDeletingSnapshotUID(snap); delSnap != "" {
+		return false, fmt.Errorf("PodSnapshot is marked for deletion (%s=%s)", annotationDeletingSnapshotUID, delSnap)
+	}
 	status, _ := snap["status"].(map[string]any)
 	if status == nil {
 		return false, nil
@@ -914,26 +1165,997 @@ func (d *GKEPodSnapshotDriver) Restore(ctx context.Context, target GatewaySleepT
 	}, nil
 }
 
-func (d *GKEPodSnapshotDriver) DeleteSnapshot(ctx context.Context, target GatewaySleepTarget, ref SnapshotRef) error {
-	ns := defaultNamespace(target.Namespace)
+func deploymentTemplateAnnotation(obj kube.K8sObject, key string) (string, bool) {
+	tmpl, ok := obj.Spec["template"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	meta, ok := tmpl["metadata"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	ann, ok := meta["annotations"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	raw, exists := ann[key]
+	if !exists || raw == nil {
+		return "", false
+	}
+	val, ok := raw.(string)
+	if !ok {
+		return "", false
+	}
+	return strings.TrimSpace(val), true
+}
 
-	if snapID := strings.TrimSpace(ref.ID); snapID != "" {
-		if _, err := d.client.Delete(ctx, podSnapshotPath(ns, snapID), nil); err != nil {
-			return fmt.Errorf("delete PodSnapshot %s/%s: %w", ns, snapID, err)
+const maxClearRestoreAnnotationAttempts = 4
+
+func (d *GKEPodSnapshotDriver) StopWorkloadForRestoreAnnotation(ctx context.Context, target GatewaySleepTarget, expectedSnapshotID string) (bool, error) {
+	if strings.TrimSpace(target.GatewayID) == "" {
+		return false, nil
+	}
+	expected := strings.TrimSpace(expectedSnapshotID)
+	if expected == "" {
+		return false, nil
+	}
+	ns := defaultNamespace(target.Namespace)
+	for attempt := 0; attempt < maxClearRestoreAnnotationAttempts; attempt++ {
+		var dep kube.K8sObject
+		found, err := d.client.Get(ctx, deploymentPath(ns, target.GatewayID), &dep)
+		if err != nil {
+			return false, fmt.Errorf("read deployment %s/%s before stopping for stale restore annotation: %w", ns, gatewayDeploymentName(target.GatewayID), err)
+		}
+		if !found {
+			return false, nil
+		}
+		curAnn, hasAnn := deploymentTemplateAnnotation(dep, GKEPodSnapshotAnnotation)
+		if !hasAnn || curAnn != expected {
+			return false, nil
+		}
+		depUID := strings.TrimSpace(dep.Metadata.UID)
+		depRV := strings.TrimSpace(dep.Metadata.ResourceVersion)
+		if depUID == "" || depRV == "" {
+			return false, fmt.Errorf("deployment %s/%s missing metadata.uid or metadata.resourceVersion precondition before conditional stop", ns, gatewayDeploymentName(target.GatewayID))
+		}
+		if deploymentSpecReplicas(dep) != 0 {
+			if err := scaleGatewayDeploymentWithPrecondition(ctx, d.client, ns, target.GatewayID, 0, depUID, depRV, nil); err != nil {
+				if kube.IsNotFoundError(err) {
+					return false, nil
+				}
+				if kube.IsConflictError(err) {
+					continue
+				}
+				return false, fmt.Errorf("scale deployment %s/%s to 0: %w", ns, gatewayDeploymentName(target.GatewayID), err)
+			}
+		}
+		if err := waitForZeroRunningPods(ctx, d.client, ns, target.GatewayID, d.pollInterval); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, fmt.Errorf("scale deployment %s/%s to 0 after %d conflicts", ns, gatewayDeploymentName(target.GatewayID), maxClearRestoreAnnotationAttempts)
+}
+
+func (d *GKEPodSnapshotDriver) ClearRestoreAnnotation(ctx context.Context, target GatewaySleepTarget, expectedSnapshotID string) (bool, error) {
+	if strings.TrimSpace(target.GatewayID) == "" {
+		return true, nil
+	}
+	ns := defaultNamespace(target.Namespace)
+	expected := strings.TrimSpace(expectedSnapshotID)
+
+	var lastConflictErr error
+	for attempt := 0; attempt < maxClearRestoreAnnotationAttempts; attempt++ {
+		var dep kube.K8sObject
+		found, err := d.client.Get(ctx, deploymentPath(ns, target.GatewayID), &dep)
+		if err != nil {
+			return false, fmt.Errorf("read deployment %s/%s before clearing restore annotation: %w", ns, gatewayDeploymentName(target.GatewayID), err)
+		}
+		if !found {
+			return true, nil
+		}
+		curAnn, hasAnn := deploymentTemplateAnnotation(dep, GKEPodSnapshotAnnotation)
+		if !hasAnn || curAnn == "" {
+			return true, nil
+		}
+		if expected != "" && curAnn != expected {
+			return true, nil
+		}
+		// Never mutate the pod template of a running Deployment: changing template
+		// annotations while replicas > 0 triggers a second rollout that replaces
+		// the freshly restored pod with a cold pod. Report cleared=false so callers
+		// retain pending cleanup until the Deployment scales back to zero.
+		if deploymentSpecReplicas(dep) != 0 {
+			return false, nil
+		}
+
+		depUID := strings.TrimSpace(dep.Metadata.UID)
+		depRV := strings.TrimSpace(dep.Metadata.ResourceVersion)
+
+		workload, err := InspectGatewayWorkload(ctx, d.client, ns, target.GatewayID, d.edgePort)
+		if err != nil {
+			return false, fmt.Errorf("inspect workload %s/%s before clearing restore annotation: %w", ns, gatewayDeploymentName(target.GatewayID), err)
+		}
+		if !workload.DeploymentExists {
+			return true, nil
+		}
+		if !workload.IsFullyStopped() {
+			return false, nil
+		}
+		if (depUID != "" && workload.DeploymentUID != depUID) || (depRV != "" && workload.DeploymentResourceVersion != depRV) {
+			lastConflictErr = fmt.Errorf("deployment %s/%s changed concurrently during restore annotation clear", ns, gatewayDeploymentName(target.GatewayID))
+			continue
+		}
+
+		patch := map[string]any{
+			"spec": map[string]any{
+				"template": map[string]any{
+					"metadata": map[string]any{
+						"annotations": map[string]any{
+							GKEPodSnapshotAnnotation: nil,
+						},
+					},
+				},
+			},
+		}
+		meta := map[string]any{}
+		if depUID != "" {
+			meta["uid"] = depUID
+		}
+		if depRV != "" {
+			meta["resourceVersion"] = depRV
+		}
+		if len(meta) > 0 {
+			patch["metadata"] = meta
+		}
+		if err := d.client.PatchJSONMerge(ctx, deploymentPath(ns, target.GatewayID), patch, nil); err != nil {
+			if kube.IsNotFoundError(err) {
+				return true, nil
+			}
+			if kube.IsConflictError(err) {
+				lastConflictErr = err
+				continue
+			}
+			return false, fmt.Errorf("clear pod snapshot annotation on %s/%s: %w", ns, gatewayDeploymentName(target.GatewayID), err)
+		}
+		return true, nil
+	}
+	return false, fmt.Errorf("clear pod snapshot annotation on %s/%s after %d attempts: %w", ns, gatewayDeploymentName(target.GatewayID), maxClearRestoreAnnotationAttempts, lastConflictErr)
+}
+
+var (
+	podSnapshotStatusURIFields = []string{
+		"snapshotPath",
+		"storageLocation",
+		"gcsUri",
+		"gcsPath",
+		"location",
+	}
+	podSnapshotSpecURIFields = []string{
+		"storageLocation",
+		"snapshotPath",
+		"gcsUri",
+		"gcsPath",
+		"location",
+	}
+)
+
+func normalizeGCSPrefix(raw string) (string, bool) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return "", false
+	}
+	if strings.HasPrefix(raw, "/") || strings.ContainsAny(raw, "\r\n") {
+		return "", false
+	}
+	p := strings.TrimSuffix(raw, "/")
+	if p == "" || strings.HasSuffix(p, "/") {
+		return "", false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", false
+		}
+	}
+	return p, true
+}
+
+func parseGSURI(raw string) (bucket, prefix string, ok bool) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return "", "", false
+	}
+	rest, hasPrefix := strings.CutPrefix(raw, "gs://")
+	if !hasPrefix {
+		return "", "", false
+	}
+	b, p, hasSlash := strings.Cut(rest, "/")
+	if !hasSlash || b == "" || strings.ContainsAny(b, " \t\r\n") {
+		return "", "", false
+	}
+	clean, valid := normalizeGCSPrefix(p)
+	if !valid {
+		return "", "", false
+	}
+	return b, clean, true
+}
+
+func gcsPrefixMatchesSnapshotName(prefix, snapID string) bool {
+	snapID = strings.TrimSpace(snapID)
+	if snapID == "" || strings.Contains(snapID, "/") || snapID == "." || snapID == ".." {
+		return false
+	}
+	clean, ok := normalizeGCSPrefix(prefix)
+	if !ok {
+		return false
+	}
+	matched := false
+	for _, seg := range strings.Split(clean, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		if seg == snapID {
+			matched = true
+		}
+	}
+	return matched
+}
+
+func gcsObjectMatchesSnapshotPrefix(objectName, prefix string) bool {
+	clean, ok := normalizeGCSPrefix(prefix)
+	if !ok {
+		return false
+	}
+	return objectName == clean || strings.HasPrefix(objectName, clean+"/")
+}
+
+func extractStorageConfigGCS(storageCfg map[string]any) (bucket, path string) {
+	spec, _ := storageCfg["spec"].(map[string]any)
+	ssc, _ := spec["snapshotStorageConfig"].(map[string]any)
+	gcs, _ := ssc["gcs"].(map[string]any)
+	if gcs == nil {
+		gcs, _ = spec["gcs"].(map[string]any)
+	}
+	if gcs == nil {
+		return "", ""
+	}
+	bucket, _ = gcs["bucket"].(string)
+	path, _ = gcs["path"].(string)
+	return strings.TrimSpace(bucket), path
+}
+
+func (d *GKEPodSnapshotDriver) resolvePodSnapshotGCSLocation(ctx context.Context, ns string, snap map[string]any, snapID string) (string, string, error) {
+	snapID = strings.TrimSpace(snapID)
+	defaultBucket := strings.TrimSpace(d.storageBucket)
+	var relPath, relField string
+
+	if snap != nil {
+		if status, ok := snap["status"].(map[string]any); ok {
+			for _, field := range podSnapshotStatusURIFields {
+				raw, ok := status[field].(string)
+				if !ok || raw == "" {
+					continue
+				}
+				if strings.HasPrefix(strings.TrimSpace(raw), "gs://") {
+					b, p, valid := parseGSURI(raw)
+					if !valid {
+						return "", "", fmt.Errorf("PodSnapshot %q has invalid GCS URI in status.%s: %q", snapID, field, raw)
+					}
+					if !gcsPrefixMatchesSnapshotName(p, snapID) {
+						return "", "", fmt.Errorf("PodSnapshot %q status.%s location gs://%s/%s does not match expected snapshot name", snapID, field, b, p)
+					}
+					return b, p, nil
+				}
+				if relPath == "" {
+					relPath = raw
+					relField = "status." + field
+				}
+			}
+			rawBucket, _ := status["gcsBucket"].(string)
+			rawPrefix, _ := status["gcsPrefix"].(string)
+			b := strings.TrimSpace(rawBucket)
+			if b != "" || rawPrefix != "" {
+				if b != "" && strings.ContainsAny(b, "/ \t\r\n") {
+					return "", "", fmt.Errorf("PodSnapshot %q has invalid status.gcsBucket: %q", snapID, b)
+				}
+				if rawPrefix == "" {
+					return "", "", fmt.Errorf("PodSnapshot %q sets status.gcsBucket %q without status.gcsPrefix", snapID, b)
+				}
+				p, valid := normalizeGCSPrefix(rawPrefix)
+				if !valid {
+					return "", "", fmt.Errorf("PodSnapshot %q has invalid status.gcsPrefix: %q", snapID, rawPrefix)
+				}
+				if !gcsPrefixMatchesSnapshotName(p, snapID) {
+					return "", "", fmt.Errorf("PodSnapshot %q status.gcsPrefix %q does not match expected snapshot name", snapID, p)
+				}
+				if b == "" {
+					if defaultBucket == "" {
+						return "", "", fmt.Errorf("PodSnapshot %q sets status.gcsPrefix %q without status.gcsBucket and no default storage bucket is configured", snapID, p)
+					}
+					b = defaultBucket
+				}
+				return b, p, nil
+			}
+		}
+		if spec, ok := snap["spec"].(map[string]any); ok {
+			for _, field := range podSnapshotSpecURIFields {
+				raw, ok := spec[field].(string)
+				if !ok || raw == "" {
+					continue
+				}
+				if strings.HasPrefix(strings.TrimSpace(raw), "gs://") {
+					b, p, valid := parseGSURI(raw)
+					if !valid {
+						return "", "", fmt.Errorf("PodSnapshot %q has invalid GCS URI in spec.%s: %q", snapID, field, raw)
+					}
+					if !gcsPrefixMatchesSnapshotName(p, snapID) {
+						return "", "", fmt.Errorf("PodSnapshot %q spec.%s location gs://%s/%s does not match expected snapshot name", snapID, field, b, p)
+					}
+					return b, p, nil
+				}
+				if relPath == "" {
+					relPath = raw
+					relField = "spec." + field
+				}
+			}
 		}
 	}
 
+	// Never guess a root-level <snapID>/ prefix in defaultBucket. Only resolve
+	// an implicit or relative location when a PodSnapshotStorageConfig supplies
+	// an explicit, verified bucket and non-empty path prefix.
+	storageConfigName := ""
+	if snap != nil {
+		if spec, ok := snap["spec"].(map[string]any); ok {
+			if name, _ := spec["storageConfigName"].(string); strings.TrimSpace(name) != "" {
+				storageConfigName = strings.TrimSpace(name)
+			}
+		}
+	}
+	if storageConfigName == "" {
+		storageConfigName = strings.TrimSpace(d.storageConfigName)
+	}
+	if storageConfigName == "" {
+		if relPath == "" && defaultBucket == "" {
+			return "", "", nil
+		}
+		return "", "", fmt.Errorf("PodSnapshot %s/%s has no verified GCS storage location", ns, snapID)
+	}
+
+	var storageCfg map[string]any
+	found, err := d.client.Get(ctx, podSnapshotStorageConfigPath(ns, storageConfigName), &storageCfg)
+	if err != nil {
+		return "", "", fmt.Errorf("read PodSnapshotStorageConfig %s/%s for PodSnapshot %s: %w", ns, storageConfigName, snapID, err)
+	}
+	if !found {
+		return "", "", fmt.Errorf("PodSnapshot %s/%s has no verified GCS storage location (PodSnapshotStorageConfig %s/%s not found)", ns, snapID, ns, storageConfigName)
+	}
+	cfgBucket, rawCfgPath := extractStorageConfigGCS(storageCfg)
+	if cfgBucket == "" || strings.ContainsAny(cfgBucket, "/ \t\r\n") {
+		return "", "", fmt.Errorf("PodSnapshotStorageConfig %s/%s has invalid or missing gcs.bucket %q", ns, storageConfigName, cfgBucket)
+	}
+	cfgPath, validCfgPath := normalizeGCSPrefix(rawCfgPath)
+	if !validCfgPath {
+		return "", "", fmt.Errorf("PodSnapshotStorageConfig %s/%s has no verified explicit gcs.path prefix (%q); refusing to guess bucket-root prefix for %s", ns, storageConfigName, rawCfgPath, snapID)
+	}
+	if relPath != "" {
+		cleanRel, validRel := normalizeGCSPrefix(relPath)
+		if !validRel {
+			return "", "", fmt.Errorf("PodSnapshot %q has invalid relative path in %s: %q", snapID, relField, relPath)
+		}
+		if cleanRel == cfgPath {
+			return "", "", fmt.Errorf("PodSnapshot %q %s relative path %q equals shared storage config path %q", snapID, relField, cleanRel, cfgPath)
+		}
+		var fullPath, descendant string
+		if suffix, hasCfgPrefix := strings.CutPrefix(cleanRel, cfgPath+"/"); hasCfgPrefix {
+			fullPath = cleanRel
+			descendant = suffix
+		} else {
+			fullPath = cfgPath + "/" + cleanRel
+			descendant = cleanRel
+		}
+		if !gcsPrefixMatchesSnapshotName(descendant, snapID) {
+			return "", "", fmt.Errorf("PodSnapshot %q %s relative path %q does not contain expected snapshot name strictly below storage path %q", snapID, relField, cleanRel, cfgPath)
+		}
+		return cfgBucket, fullPath, nil
+	}
+	if !gcsPrefixMatchesSnapshotName(snapID, snapID) {
+		return "", "", fmt.Errorf("refusing GCS snapshot delete for invalid snapshot ID %q", snapID)
+	}
+	return cfgBucket, cfgPath + "/" + snapID, nil
+}
+
+type defaultGCSObjectDeleter struct {
+	client       *http.Client
+	tokens       compute.TokenProvider
+	tokenLoadErr error
+}
+
+func newDefaultGCSObjectDeleter(baseClient *http.Client) *defaultGCSObjectDeleter {
+	client := baseClient
+	if client == nil {
+		client = &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	var tokens compute.TokenProvider = &compute.MetadataTokenProvider{Transport: client.Transport}
+	var tokenLoadErr error
+	if file := strings.TrimSpace(os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")); file != "" {
+		service, err := compute.LoadServiceAccountTokenProviderFromFile(file, client.Transport)
+		if err != nil {
+			tokenLoadErr = fmt.Errorf("load GOOGLE_APPLICATION_CREDENTIALS: %w", err)
+		} else {
+			service.Scopes = []string{"https://www.googleapis.com/auth/devstorage.read_write"}
+			tokens = service
+		}
+	}
+	return &defaultGCSObjectDeleter{
+		client:       client,
+		tokens:       tokens,
+		tokenLoadErr: tokenLoadErr,
+	}
+}
+
+func (g *defaultGCSObjectDeleter) deleteVerified(ctx context.Context, bucket, prefix string, verifyStillTarget func(ctx context.Context) (bool, error)) error {
+	bucket = strings.TrimSpace(bucket)
+	if bucket == "" || prefix == "" {
+		return nil
+	}
+	cleanPrefix, ok := normalizeGCSPrefix(prefix)
+	if !ok {
+		return fmt.Errorf("invalid GCS snapshot prefix %q", prefix)
+	}
+	if g.tokenLoadErr != nil {
+		return fmt.Errorf("gcs snapshot cleanup auth: %w", g.tokenLoadErr)
+	}
+	tok, err := g.tokens.AccessToken(ctx)
+	if err != nil {
+		return fmt.Errorf("gcs snapshot cleanup auth: %w", err)
+	}
+	base := "https://storage.googleapis.com/storage/v1/b/" + url.PathEscape(bucket) + "/o"
+	query := url.Values{"prefix": {cleanPrefix}, "versions": {"true"}, "fields": {"items(name,generation),nextPageToken"}}
+	type gcsItem struct {
+		Name       string `json:"name"`
+		Generation string `json:"generation"`
+	}
+	var targets []gcsItem
+	seenPages := map[string]bool{}
+	for {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, base+"?"+query.Encode(), nil)
+		if reqErr != nil {
+			return reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, doErr := g.client.Do(req)
+		if doErr != nil {
+			return doErr
+		}
+		var page struct {
+			Items         []gcsItem `json:"items"`
+			NextPageToken string    `json:"nextPageToken"`
+		}
+		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&page)
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return nil
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 || decodeErr != nil {
+			return fmt.Errorf("list snapshot GCS objects %s/%s failed: status=%d err=%v", bucket, cleanPrefix, resp.StatusCode, decodeErr)
+		}
+		for _, item := range page.Items {
+			if gcsObjectMatchesSnapshotPrefix(item.Name, cleanPrefix) && item.Generation != "" {
+				targets = append(targets, item)
+			}
+		}
+		if page.NextPageToken == "" {
+			break
+		}
+		if seenPages[page.NextPageToken] {
+			return errors.New("gcs snapshot pagination cycle")
+		}
+		seenPages[page.NextPageToken] = true
+		query.Set("pageToken", page.NextPageToken)
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	// Re-verify the PodSnapshot CR UID AFTER listing candidate generations and
+	// BEFORE issuing any GCS DELETE so a same-name replacement PodSnapshot that
+	// appeared between initial read and GCS listing never has its objects deleted.
+	if verifyStillTarget != nil {
+		stillTarget, vErr := verifyStillTarget(ctx)
+		if vErr != nil {
+			return vErr
+		}
+		if !stillTarget {
+			return errSnapshotSuperseded
+		}
+	}
+	for _, item := range targets {
+		// Pass generation=<gen> without ifGenerationMatch: in GCS,
+		// ifGenerationMatch compares against the currently live generation
+		// (or 0 for archived-only objects) and returns 412 Precondition Failed
+		// when deleting noncurrent/archived generations.
+		q := url.Values{"generation": {item.Generation}}
+		delReq, reqErr := http.NewRequestWithContext(ctx, http.MethodDelete, base+"/"+url.PathEscape(item.Name)+"?"+q.Encode(), nil)
+		if reqErr != nil {
+			return reqErr
+		}
+		delReq.Header.Set("Authorization", "Bearer "+tok)
+		delResp, delErr := g.client.Do(delReq)
+		if delErr != nil {
+			return delErr
+		}
+		_ = delResp.Body.Close()
+		if delResp.StatusCode == http.StatusNotFound {
+			continue
+		}
+		if delResp.StatusCode < 200 || delResp.StatusCode >= 300 {
+			return fmt.Errorf("delete snapshot GCS object %s/%s failed: status=%d", bucket, item.Name, delResp.StatusCode)
+		}
+	}
+	return nil
+}
+
+func extractOwnerTriggerRef(snap map[string]any) (name, uid string) {
+	meta, _ := snap["metadata"].(map[string]any)
+	refs, _ := meta["ownerReferences"].([]any)
+	for _, r := range refs {
+		refMap, _ := r.(map[string]any)
+		kind, _ := refMap["kind"].(string)
+		if kind == "PodSnapshotManualTrigger" {
+			refName, _ := refMap["name"].(string)
+			refUID, _ := refMap["uid"].(string)
+			refName = strings.TrimSpace(refName)
+			refUID = strings.TrimSpace(refUID)
+			if refName != "" || refUID != "" {
+				return refName, refUID
+			}
+		}
+	}
+	return "", ""
+}
+
+func (d *GKEPodSnapshotDriver) stampPodSnapshotDeletingUID(ctx context.Context, ns, snapID, snapUID string, initialSnap map[string]any) (superseded bool, err error) {
+	snapID = strings.TrimSpace(snapID)
+	snapUID = strings.TrimSpace(snapUID)
+	if snapID == "" || snapUID == "" {
+		return false, nil
+	}
+	cur := initialSnap
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 || cur == nil {
+			var fresh map[string]any
+			found, getErr := d.client.Get(ctx, podSnapshotPath(ns, snapID), &fresh)
+			if getErr != nil {
+				return false, fmt.Errorf("read PodSnapshot %s/%s before stamping delete: %w", ns, snapID, getErr)
+			}
+			if !found {
+				return false, nil
+			}
+			cur = fresh
+		}
+		curUID := objectMetaUID(cur)
+		if curUID != snapUID {
+			return true, nil
+		}
+		if triggerDeletingSnapshotUID(cur) == snapUID {
+			return false, nil
+		}
+		rv := triggerResourceVersion(cur)
+		if rv == "" {
+			return false, nil
+		}
+		patch := map[string]any{
+			"metadata": map[string]any{
+				"uid":             curUID,
+				"resourceVersion": rv,
+				"annotations": map[string]any{
+					annotationDeletingSnapshotUID: snapUID,
+				},
+			},
+		}
+		if patchErr := d.client.PatchJSONMerge(ctx, podSnapshotPath(ns, snapID), patch, nil); patchErr != nil {
+			if kube.IsNotFoundError(patchErr) {
+				return false, nil
+			}
+			if kube.IsConflictError(patchErr) {
+				continue
+			}
+			return false, fmt.Errorf("stamp deleting snapshot UID on PodSnapshot %s/%s: %w", ns, snapID, patchErr)
+		}
+		return false, nil
+	}
+	return false, fmt.Errorf("stamp deleting snapshot UID on PodSnapshot %s/%s: repeated conflicts", ns, snapID)
+}
+
+func (d *GKEPodSnapshotDriver) clearTriggerDeletingSnapshotUID(ctx context.Context, ns, triggerName, expectedTrigUID, stampedSnapUID string) error {
+	triggerName = strings.TrimSpace(triggerName)
+	expectedTrigUID = strings.TrimSpace(expectedTrigUID)
+	stampedSnapUID = strings.TrimSpace(stampedSnapUID)
+	if triggerName == "" || stampedSnapUID == "" {
+		return nil
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		var trigger map[string]any
+		found, err := d.client.Get(ctx, podSnapshotTriggerPath(ns, triggerName), &trigger)
+		if err != nil {
+			return fmt.Errorf("read PodSnapshotManualTrigger %s/%s before clearing stale delete stamp: %w", ns, triggerName, err)
+		}
+		if !found {
+			return nil
+		}
+		trigUID := objectMetaUID(trigger)
+		if expectedTrigUID != "" && trigUID != expectedTrigUID {
+			return nil
+		}
+		if triggerDeletingSnapshotUID(trigger) != stampedSnapUID {
+			return nil
+		}
+		rv := triggerResourceVersion(trigger)
+		if trigUID == "" || rv == "" {
+			return nil
+		}
+		patch := map[string]any{
+			"metadata": map[string]any{
+				"uid":             trigUID,
+				"resourceVersion": rv,
+				"annotations": map[string]any{
+					annotationDeletingSnapshotUID: nil,
+				},
+			},
+		}
+		if err := d.client.PatchJSONMerge(ctx, podSnapshotTriggerPath(ns, triggerName), patch, nil); err != nil {
+			if kube.IsNotFoundError(err) {
+				return nil
+			}
+			if kube.IsConflictError(err) {
+				continue
+			}
+			return fmt.Errorf("clear stale deleting snapshot UID on PodSnapshotManualTrigger %s/%s: %w", ns, triggerName, err)
+		}
+		return nil
+	}
+	return fmt.Errorf("clear stale deleting snapshot UID on PodSnapshotManualTrigger %s/%s: repeated conflicts", ns, triggerName)
+}
+
+func (d *GKEPodSnapshotDriver) stampTriggerDeletingSnapshotUID(ctx context.Context, ns, triggerName, expectedTrigUID, snapID, snapUID string) (resolvedTrigUID string, adopted bool, superseded bool, err error) {
+	triggerName = strings.TrimSpace(triggerName)
+	snapID = strings.TrimSpace(snapID)
+	snapUID = strings.TrimSpace(snapUID)
+	origExpectedTrigUID := strings.TrimSpace(expectedTrigUID)
+	if triggerName == "" || snapUID == "" {
+		return origExpectedTrigUID, false, false, nil
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		var trigger map[string]any
+		found, err := d.client.Get(ctx, podSnapshotTriggerPath(ns, triggerName), &trigger)
+		if err != nil {
+			return origExpectedTrigUID, false, false, fmt.Errorf("read PodSnapshotManualTrigger %s/%s before stamping delete: %w", ns, triggerName, err)
+		}
+		if !found {
+			return origExpectedTrigUID, false, false, nil
+		}
+		trigUID := objectMetaUID(trigger)
+		candidateTrigUID := origExpectedTrigUID
+		candidateAdopted := false
+		if candidateTrigUID != "" {
+			if trigUID != candidateTrigUID {
+				return origExpectedTrigUID, false, false, nil
+			}
+		} else {
+			// Without an ownerReference or cached trigger UID, confirm the live
+			// trigger actually belongs to our observed snapshot and re-verify
+			// that the PodSnapshot UID has not already been replaced before
+			// adopting or stamping the trigger.
+			stamped := triggerDeletingSnapshotUID(trigger)
+			createdSnapName, _ := parseTriggerSnapshotStatus(trigger)
+			matchesObserved := (stamped != "" && stamped == snapUID) ||
+				(stamped == "" && snapID != "" && createdSnapName == snapID)
+			if !matchesObserved {
+				return "", false, false, nil
+			}
+			if snapID != "" {
+				var freshSnap map[string]any
+				snapFound, snapErr := d.client.Get(ctx, podSnapshotPath(ns, snapID), &freshSnap)
+				if snapErr != nil {
+					return "", false, false, fmt.Errorf("re-verify PodSnapshot %s/%s before stamping trigger: %w", ns, snapID, snapErr)
+				}
+				if snapFound && objectMetaUID(freshSnap) != snapUID {
+					return "", false, true, nil
+				}
+			}
+			if trigUID != "" {
+				candidateTrigUID = trigUID
+				candidateAdopted = true
+			}
+		}
+		if triggerDeletingSnapshotUID(trigger) == snapUID {
+			return candidateTrigUID, candidateAdopted, false, nil
+		}
+		rv := triggerResourceVersion(trigger)
+		if trigUID == "" || rv == "" {
+			return candidateTrigUID, candidateAdopted, false, nil
+		}
+		patch := map[string]any{
+			"metadata": map[string]any{
+				"uid":             trigUID,
+				"resourceVersion": rv,
+				"annotations": map[string]any{
+					annotationDeletingSnapshotUID: snapUID,
+				},
+			},
+		}
+		if err := d.client.PatchJSONMerge(ctx, podSnapshotTriggerPath(ns, triggerName), patch, nil); err != nil {
+			if kube.IsNotFoundError(err) {
+				return candidateTrigUID, candidateAdopted, false, nil
+			}
+			if kube.IsConflictError(err) {
+				continue
+			}
+			return origExpectedTrigUID, false, false, fmt.Errorf("stamp deleting snapshot UID on PodSnapshotManualTrigger %s/%s: %w", ns, triggerName, err)
+		}
+		return candidateTrigUID, candidateAdopted, false, nil
+	}
+	return origExpectedTrigUID, false, false, fmt.Errorf("stamp deleting snapshot UID on PodSnapshotManualTrigger %s/%s: repeated conflicts", ns, triggerName)
+}
+
+func (d *GKEPodSnapshotDriver) deleteCRWithOptionalUID(ctx context.Context, path, uid string) (superseded bool, err error) {
+	uid = strings.TrimSpace(uid)
+	if uid != "" {
+		_, err := d.client.DeleteWithOptions(ctx, path, nil, deleteOptionsWithUID(uid))
+		if kube.IsNotFoundError(err) {
+			return false, nil
+		}
+		if kube.IsConflictError(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	_, err = d.client.Delete(ctx, path, nil)
+	if kube.IsNotFoundError(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+func (d *GKEPodSnapshotDriver) DeleteSnapshot(ctx context.Context, target GatewaySleepTarget, ref SnapshotRef) error {
+	ns := defaultNamespace(target.Namespace)
+	snapID := strings.TrimSpace(ref.ID)
+	trackKey := deleteTrackKey(ns, target.GatewayID, target.SleepEpoch, snapID)
+	unlock := d.lockSnapshotDelete(trackKey)
+	defer unlock()
+
+	tracked := d.getTrackedDelete(trackKey)
+	refUID := strings.TrimSpace(ref.UID)
+	expectedSnapUID := refUID
+	expectedTrigUID := ""
+	if refUID != "" {
+		if tracked.snapshotUID == refUID {
+			expectedTrigUID = tracked.triggerUID
+		}
+	} else {
+		expectedSnapUID = tracked.snapshotUID
+		expectedTrigUID = tracked.triggerUID
+	}
+
+	snapFound := false
+	snapSuperseded := false
+	trigNameToClean := ""
 	if target.GatewayID != "" && target.SleepEpoch > 0 {
+		trigNameToClean = manualTriggerName(target.GatewayID, target.SleepEpoch)
+	}
+
+	if snapID != "" {
+		var snap map[string]any
+		found, err := d.client.Get(ctx, podSnapshotPath(ns, snapID), &snap)
+		if err != nil {
+			return fmt.Errorf("get PodSnapshot %s/%s before delete: %w", ns, snapID, err)
+		}
+		snapFound = found
+		if found {
+			observedUID := objectMetaUID(snap)
+			if expectedSnapUID != "" && observedUID != expectedSnapUID {
+				// The original PodSnapshot has already been deleted and replaced
+				// by a new PodSnapshot CR under the same name. Preserve the
+				// replacement CR and its backing GCS objects.
+				snapSuperseded = true
+			} else {
+				if expectedSnapUID == "" && observedUID != "" {
+					expectedSnapUID = observedUID
+				}
+				ownerTrigName, ownerTrigUID := extractOwnerTriggerRef(snap)
+				if ownerTrigUID != "" {
+					expectedTrigUID = ownerTrigUID
+				}
+				if observedUID != "" || expectedTrigUID != "" {
+					d.rememberDeleteIdentity(trackKey, observedUID, expectedTrigUID)
+				}
+				if observedUID != "" {
+					snapStampSuperseded, snapStampErr := d.stampPodSnapshotDeletingUID(ctx, ns, snapID, observedUID, snap)
+					if snapStampErr != nil {
+						return snapStampErr
+					}
+					if snapStampSuperseded {
+						snapSuperseded = true
+					}
+				}
+				if trigNameToClean == "" && ownerTrigName != "" {
+					trigNameToClean = ownerTrigName
+				}
+				if !snapSuperseded && observedUID != "" && trigNameToClean != "" {
+					stampedTrigUID, _, trigSuperseded, stampErr := d.stampTriggerDeletingSnapshotUID(ctx, ns, trigNameToClean, expectedTrigUID, snapID, observedUID)
+					if stampErr != nil {
+						return stampErr
+					}
+					if trigSuperseded {
+						snapSuperseded = true
+					} else if stampedTrigUID != "" {
+						expectedTrigUID = stampedTrigUID
+						d.rememberDeleteIdentity(trackKey, observedUID, expectedTrigUID)
+					}
+				}
+
+				verifyStillTarget := func(vctx context.Context) (bool, error) {
+					if observedUID == "" {
+						return true, nil
+					}
+					var fresh map[string]any
+					freshFound, freshErr := d.client.Get(vctx, podSnapshotPath(ns, snapID), &fresh)
+					if freshErr != nil {
+						return false, fmt.Errorf("re-verify PodSnapshot %s/%s before GCS delete: %w", ns, snapID, freshErr)
+					}
+					if !freshFound {
+						// Original PodSnapshot disappeared (404 NotFound) without any
+						// replacement CR under the same name; proceed with deleting
+						// the already-captured manifest for observedUID so U1's GCS
+						// objects are not leaked.
+						return true, nil
+					}
+					if objectMetaUID(fresh) != observedUID {
+						return false, nil
+					}
+					return true, nil
+				}
+
+				if !snapSuperseded && (d.customGCSDeleter != nil || d.defaultGCSDeleter != nil) {
+					bucket, prefix, err := d.resolvePodSnapshotGCSLocation(ctx, ns, snap, snapID)
+					if err != nil {
+						return fmt.Errorf("resolve backing GCS snapshot for %s/%s: %w", ns, snapID, err)
+					}
+					if bucket != "" && prefix != "" {
+						if d.customGCSDeleter != nil {
+							stillTarget, vErr := verifyStillTarget(ctx)
+							if vErr != nil {
+								return vErr
+							}
+							if !stillTarget {
+								snapSuperseded = true
+							} else if err := d.customGCSDeleter(ctx, bucket, prefix); err != nil {
+								return fmt.Errorf("delete backing GCS snapshot %s/%s: %w", bucket, prefix, err)
+							}
+						} else if err := d.defaultGCSDeleter.deleteVerified(ctx, bucket, prefix, verifyStillTarget); err != nil {
+							if errors.Is(err, errSnapshotSuperseded) {
+								snapSuperseded = true
+							} else {
+								return fmt.Errorf("delete backing GCS snapshot %s/%s: %w", bucket, prefix, err)
+							}
+						}
+					}
+				}
+				if !snapSuperseded {
+					crSuperseded, err := d.deleteCRWithOptionalUID(ctx, podSnapshotPath(ns, snapID), observedUID)
+					if err != nil {
+						return fmt.Errorf("delete PodSnapshot %s/%s: %w", ns, snapID, err)
+					}
+					if crSuperseded {
+						snapSuperseded = true
+					}
+				}
+			}
+		}
+	}
+
+	if snapSuperseded {
+		staleSnapUID := expectedSnapUID
+		d.deleteTrackMu.Lock()
+		if cur, ok := d.deleteTracks[trackKey]; ok && (staleSnapUID == "" || cur.snapshotUID == staleSnapUID) {
+			cur.triggerUID = ""
+			d.deleteTracks[trackKey] = cur
+		}
+		d.deleteTrackMu.Unlock()
+		if staleSnapUID != "" {
+			if trigNameToClean != "" {
+				if clearErr := d.clearTriggerDeletingSnapshotUID(ctx, ns, trigNameToClean, "", staleSnapUID); clearErr != nil {
+					return clearErr
+				}
+			} else if target.GatewayID != "" {
+				var list struct {
+					Items []map[string]any `json:"items"`
+				}
+				if listErr := d.client.List(ctx, podSnapshotTriggerCollectionPath(ns), map[string]string{
+					"labelSelector": "gateway-id=" + target.GatewayID,
+				}, &list); listErr != nil && !kube.IsNotFoundError(listErr) {
+					return fmt.Errorf("list PodSnapshotManualTriggers for %s to clear stale delete stamp: %w", target.GatewayID, listErr)
+				}
+				for _, item := range list.Items {
+					if triggerDeletingSnapshotUID(item) != staleSnapUID {
+						continue
+					}
+					meta, _ := item["metadata"].(map[string]any)
+					name, _ := meta["name"].(string)
+					if name == "" {
+						continue
+					}
+					if clearErr := d.clearTriggerDeletingSnapshotUID(ctx, ns, name, objectMetaUID(item), staleSnapUID); clearErr != nil {
+						return clearErr
+					}
+				}
+			}
+		}
+		return nil
+	}
+
+	canDeleteTrigger := func(trigger map[string]any) bool {
+		if snapSuperseded {
+			return false
+		}
+		trigUID := objectMetaUID(trigger)
+		if expectedTrigUID != "" {
+			return trigUID == expectedTrigUID
+		}
+		stampedSnapUID := triggerDeletingSnapshotUID(trigger)
+		createdSnapName, _ := parseTriggerSnapshotStatus(trigger)
+		if stampedSnapUID != "" {
+			if expectedSnapUID != "" {
+				return stampedSnapUID == expectedSnapUID
+			}
+			return snapID != "" && createdSnapName == snapID
+		}
+		if snapID != "" && !snapFound {
+			return createdSnapName != "" && createdSnapName == snapID
+		}
+		if snapID != "" && createdSnapName != "" && createdSnapName != snapID {
+			return false
+		}
+		return true
+	}
+
+	if target.GatewayID != "" && target.SleepEpoch > 0 {
+		if snapSuperseded {
+			return nil
+		}
 		triggerName := manualTriggerName(target.GatewayID, target.SleepEpoch)
-		if _, err := d.client.Delete(ctx, podSnapshotTriggerPath(ns, triggerName), nil); err != nil {
+		var trigger map[string]any
+		found, err := d.client.Get(ctx, podSnapshotTriggerPath(ns, triggerName), &trigger)
+		if err != nil {
+			return fmt.Errorf("get PodSnapshotManualTrigger %s/%s before delete: %w", ns, triggerName, err)
+		}
+		if !found {
+			d.forgetDeleteIdentity(trackKey)
+			return nil
+		}
+		if !canDeleteTrigger(trigger) {
+			return nil
+		}
+		trigUID := objectMetaUID(trigger)
+		if trigUID != "" {
+			d.rememberDeleteIdentity(trackKey, "", trigUID)
+		}
+		if _, err := d.deleteCRWithOptionalUID(ctx, podSnapshotTriggerPath(ns, triggerName), trigUID); err != nil {
 			return fmt.Errorf("delete PodSnapshotManualTrigger %s/%s: %w", ns, triggerName, err)
 		}
+		d.forgetDeleteIdentity(trackKey)
 		return nil
 	}
 
 	// Best-effort cleanup of any associated PodSnapshotManualTrigger CR when
 	// SleepEpoch wasn't supplied by the caller.
-	if target.GatewayID != "" && strings.TrimSpace(ref.ID) != "" {
+	if target.GatewayID != "" && snapID != "" {
+		if snapSuperseded {
+			return nil
+		}
 		var list struct {
 			Items []map[string]any `json:"items"`
 		}
@@ -942,6 +2164,7 @@ func (d *GKEPodSnapshotDriver) DeleteSnapshot(ctx context.Context, target Gatewa
 		}, &list)
 		if err != nil {
 			if kube.IsNotFoundError(err) {
+				d.forgetDeleteIdentity(trackKey)
 				return nil
 			}
 			return fmt.Errorf("list PodSnapshotManualTriggers for %s: %w", target.GatewayID, err)
@@ -953,12 +2176,25 @@ func (d *GKEPodSnapshotDriver) DeleteSnapshot(ctx context.Context, target Gatewa
 				continue
 			}
 			createdName, _ := parseTriggerSnapshotStatus(item)
-			if createdName == strings.TrimSpace(ref.ID) || name == strings.TrimSpace(ref.ID) {
-				if _, delErr := d.client.Delete(ctx, podSnapshotTriggerPath(ns, name), nil); delErr != nil {
-					return fmt.Errorf("delete PodSnapshotManualTrigger %s/%s: %w", ns, name, delErr)
-				}
+			stampedUID := triggerDeletingSnapshotUID(item)
+			matchedByStamp := expectedSnapUID != "" && stampedUID != "" && stampedUID == expectedSnapUID
+			if createdName != snapID && name != snapID && !matchedByStamp {
+				continue
+			}
+			if !canDeleteTrigger(item) {
+				continue
+			}
+			trigUID := objectMetaUID(item)
+			if trigUID != "" {
+				d.rememberDeleteIdentity(trackKey, "", trigUID)
+			}
+			if _, delErr := d.deleteCRWithOptionalUID(ctx, podSnapshotTriggerPath(ns, name), trigUID); delErr != nil {
+				return fmt.Errorf("delete PodSnapshotManualTrigger %s/%s: %w", ns, name, delErr)
 			}
 		}
+	}
+	if !snapSuperseded {
+		d.forgetDeleteIdentity(trackKey)
 	}
 	return nil
 }
