@@ -39,6 +39,7 @@ describe.skipIf(!dsn)("retired Gateway PostgreSQL login", () => {
     const verify = createAgentStoreCredentialRetirementVerifier(dsn!);
     await admin.connect();
     try {
+      await expect(verify(gatewayId, async () => { throw new Error("absent login proof changed"); })).rejects.toThrow("absent login proof changed");
       expect(await verify(gatewayId, async () => {})).toBe(true);
       await admin.query(`CREATE ROLE ${login} LOGIN`);
       expect(await verify(gatewayId, async () => {})).toBe(false);
