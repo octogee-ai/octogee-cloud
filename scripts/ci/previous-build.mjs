@@ -8,11 +8,14 @@ export const RUNS_SEARCHED = 30;
 export const KIND_SMOKE_RUNS_SEARCHED = 200;
 const ATTEMPTS = 5;
 
+class NoUsableBuild extends Error {}
+
 export function manifestName(sha) {
   return `image-manifest-${sha}`;
 }
 
 export function previousBuild(candidate, runs, { isAncestor, hasManifest, hasPassedKindSmoke }) {
+  if (!FULL_SHA.test(candidate ?? "")) throw new Error(`The candidate is a full 40-character SHA, not ${candidate}`);
   const skippedWithoutPassingKindSmoke = [];
   for (const run of runs) {
     if (run.headSha === candidate || !isAncestor(run.headSha, candidate)) continue;
@@ -26,12 +29,12 @@ export function previousBuild(candidate, runs, { isAncestor, hasManifest, hasPas
     return { sha: run.headSha, runId: run.databaseId };
   }
   if (skippedWithoutPassingKindSmoke.length > 0) {
-    throw new Error(
+    throw new NoUsableBuild(
       `None of the last ${runs.length} successful Build main push runs published a commit before ${candidate} with a passing Kind smoke run ` +
       `(skipped ${skippedWithoutPassingKindSmoke.join(", ")}). Wait for Kind smoke to pass on a previous main commit or run Kind smoke with workflow_dispatch.`,
     );
   }
-  throw new Error(`None of the last ${runs.length} successful Build main push runs published a commit before ${candidate}`);
+  throw new NoUsableBuild(`None of the last ${runs.length} successful Build main push runs published a commit before ${candidate}`);
 }
 
 function gh(args) {
@@ -65,7 +68,7 @@ async function search(repository, candidate, pause) {
       const github = githubDependencies(repository);
       return previousBuild(candidate, github.runs(), github);
     } catch (error) {
-      if (attempt === ATTEMPTS) throw error;
+      if (!(error instanceof NoUsableBuild) || attempt === ATTEMPTS) throw error;
       process.stderr.write(`${error.message}\nGitHub can answer with an outdated list of runs. Asking again in ${pause} seconds.\n`);
       await setTimeout(pause * 1000);
     }
@@ -75,7 +78,6 @@ async function search(repository, candidate, pause) {
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const { candidate, pause = "60", repository } = Object.fromEntries(process.argv.slice(2).map(arg => arg.replace(/^--/, "").split("=")));
   try {
-    if (!FULL_SHA.test(candidate ?? "")) throw new Error(`The candidate is a full 40-character SHA, not ${candidate}`);
     const { sha, runId } = await search(repository, candidate, Number(pause));
     process.stdout.write(`sha=${sha}\nrun-id=${runId}\n`);
   } catch (error) {
