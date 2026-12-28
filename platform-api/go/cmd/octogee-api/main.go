@@ -692,7 +692,7 @@ func main() {
 	routesMux.Handle("/internal/fleet/", stripMount("/internal/fleet", fleetbroker.NewHandler(fleetbroker.FleetDeps{
 		WebLedger:           ledger,
 		WorkspaceAccess:     brokers.WorkspaceAccess{Runtime: runtimeDeps},
-		AgentChat:           brokers.AgentChat{Runtime: runtimeDeps, Host: chatHost, RenderAvatar: publicroutes.RenderAvatarPNG, Limiter: middleware.NewRateLimiter(240, time.Minute, nil, logger)},
+		AgentChat:           brokers.AgentChat{Runtime: runtimeDeps, Host: chatHost, Product: productModelAccess, RenderAvatar: publicroutes.RenderAvatarPNG, Limiter: middleware.NewRateLimiter(240, time.Minute, nil, logger)},
 		OnUserProvisioned:   events.provisioned,
 		OnProjectReady:      platformDeps.DeliverProjectAgent,
 		ReadRuntimePolicies: readRuntimePolicies,
