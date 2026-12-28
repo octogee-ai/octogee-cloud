@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -129,12 +129,12 @@ function lockLines(log) {
 }
 
 function recordStepFailure({ failures, log }, label, fn) {
-  const { size } = statSync(log);
+  const { length } = readFileSync(log);
   try {
     fn();
   } catch (error) {
     failures.push(`${label}: ${error.message}`);
-    const lines = lockLines(readFileSync(log).subarray(size).toString("utf8"));
+    const lines = lockLines(readFileSync(log).subarray(length).toString("utf8"));
     if (lines.length) console.error([`${label}. PostgreSQL lock waits:`, ...lines].join("\n"));
   }
 }
