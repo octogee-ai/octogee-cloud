@@ -104,6 +104,10 @@ func TestPostgresPlacementStaysInsideTheUsersStoreCell(t *testing.T) {
 	if status != 409 || !strings.Contains(asString(body["error"]), "store cell changed") || len(p.operations("near", "migrate-user")) != 0 {
 		t.Fatalf("move to another cell: %d %v", status, body)
 	}
+	status, body = p.call("POST", "/users/far/assign", `{"gatewayId":"shared-from"}`)
+	if status != 409 || body["reason"] != "agent-store-cell-mismatch" {
+		t.Fatalf("assignment outside the user's cell: %d %v", status, body)
+	}
 	deps := &ServerDeps{Store: p.db}
 	plan, err := deps.planIsolated(t.Context(), p.db, "near", "starter", nil, false)
 	if err != nil || ptrStringValue(plan.shard) != "agent_store_01" {
