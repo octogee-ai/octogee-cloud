@@ -1,6 +1,7 @@
 package projects
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
 )
@@ -24,6 +26,8 @@ type teamHost struct {
 	roles, teamChannels string
 	teamDelete          string
 	teamDeletes         int
+	writes              []string
+	during              func(request string)
 }
 
 type teamMembershipFixture struct {
@@ -31,6 +35,7 @@ type teamMembershipFixture struct {
 	schema string
 	host   *teamHost
 	mux    *http.ServeMux
+	log    *bytes.Buffer
 }
 
 func newTeamMembershipFixture(t *testing.T) *teamMembershipFixture {
@@ -70,9 +75,19 @@ func newTeamMembershipFixture(t *testing.T) *teamMembershipFixture {
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(data)), Header: http.Header{}}
 	}
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		request := r.Method + " " + r.URL.Path
+		h.mu.Lock()
+		during := h.during
+		h.mu.Unlock()
+		if during != nil {
+			during(request)
+		}
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		switch r.Method + " " + r.URL.Path {
+		if r.Method != "GET" {
+			h.writes = append(h.writes, request)
+		}
+		switch request {
 		case "GET /api/v4/users/mm-bob":
 			return response(200, `{"id":"mm-bob","delete_at":0}`), nil
 		case "GET /api/v4/channels/room":
@@ -131,10 +146,10 @@ func newTeamMembershipFixture(t *testing.T) *teamMembershipFixture {
 	gitHost, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: "https://git.test/api/v1", HTTPClient: client, Token: func() string { return "fixture" }})
 	must(err)
 	store := &PlatformStateProjectsStore{Store: db, GitHost: gitHost, ChatHost: hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", AdminToken: "fixture", HTTPClient: client})}
-	mux := http.NewServeMux()
+	mux, log := http.NewServeMux(), &bytes.Buffer{}
 	verify := testVerifier(map[string]middleware.AuthUser{"owner": {UID: "owner"}, "guest": {UID: "guest"}})
-	publicroutes.MountClusterRoutes(mux, publicroutes.ClusterMountConfig{ProjectsHandler: NewProjectsHandler(ProjectsDeps{Store: store, VerifyToken: verify})})
-	return &teamMembershipFixture{db: db, schema: schema, host: h, mux: mux}
+	publicroutes.MountClusterRoutes(mux, publicroutes.ClusterMountConfig{ProjectsHandler: NewProjectsHandler(ProjectsDeps{Store: store, VerifyToken: verify, Logger: servicelogger.New("test", servicelogger.WithWriter(log))})})
+	return &teamMembershipFixture{db: db, schema: schema, host: h, mux: mux, log: log}
 }
 
 func (f *teamMembershipFixture) call(t *testing.T, user, method, path string) int {
@@ -144,12 +159,16 @@ func (f *teamMembershipFixture) call(t *testing.T, user, method, path string) in
 
 func (f *teamMembershipFixture) callWith(t *testing.T, user, method, path, body string) int {
 	t.Helper()
+	return f.send(user, method, path, body).Code
+}
+
+func (f *teamMembershipFixture) send(user, method, path, body string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, "/api/projects/alice/demo/"+path, strings.NewReader(body))
 	r.Header.Set("Authorization", "Bearer "+user)
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	f.mux.ServeHTTP(w, r)
-	return w.Code
+	return w
 }
 
 func (f *teamMembershipFixture) rows(t *testing.T, table string) int {
