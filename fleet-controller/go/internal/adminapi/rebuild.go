@@ -330,7 +330,17 @@ func (q rebuildPreparation) prepare(ctx context.Context, tx *platformstate.Store
 			return nil, err
 		}
 		if !ParkedCandidate(existing, u, q.uid) || existing.Allocation.LeaseID != lease || existing.Allocation.Generation != gen || existing.DesiredStatus != "running" || existing.DesiredRelease != 1 || existing.CreatedAt <= now-1800000 || rel == nil || rel.PayloadHash != q.release.PayloadHash || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) || rt == nil {
-			return nil, rebuildConflict("The recorded destination is expired or no longer matches this preparation")
+			reason := ""
+			if claimID := asString(existing.RetirementClaim["operationId"]); claimID != "" {
+				retired, err := tx.Journal.GetOperation(ctx, claimID)
+				if err != nil {
+					return nil, err
+				}
+				if retired != nil && ptrStringValue(retired.CreatedBy) == ExpiredRebuildPreparationActor && asString(retired.Input["reason"]) != "" {
+					reason = ": " + asString(retired.Input["reason"])
+				}
+			}
+			return nil, rebuildConflict("The recorded destination is expired or no longer matches this preparation" + reason)
 		}
 		prior, _ := rt.VMHome["durableRebuildCandidate"].(map[string]any)
 		if helm.CanonicalFingerprint(fields(prior, "phase", "uid", "sourceGatewayId", "sourceAssignmentEpoch", "targetRelease")) != helm.CanonicalFingerprint(marker) {

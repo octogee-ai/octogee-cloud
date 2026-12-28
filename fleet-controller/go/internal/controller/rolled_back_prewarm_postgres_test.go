@@ -177,6 +177,51 @@ func TestPostgresTimedOutPrewarmIsRetried(t *testing.T) {
 	}
 }
 
+func TestPostgresPrewarmRollsBackWhenInitKeepsFailing(t *testing.T) {
+	t.Parallel()
+	f := newHeldGuest(t)
+	id := f.enqueue(2)
+	f.guest.events = nil
+	for range 3 {
+		f.now += 10
+		f.tick(id)
+	}
+	bundle, _, err := f.db.Gateways.GetVMRuntime(t.Context(), f.id)
+	f.check(err)
+	report := func(renderedAt int64, failures int) {
+		t.Helper()
+		f.now += 30_000
+		f.check(f.db.FleetRegistry.Patch(t.Context(), f.id, map[string]any{
+			"vmBootRecovery": f.sample(f.now),
+			"vmImages": map[string]any{"instanceId": "123", "observedAt": f.now, "containers": []any{}, "initFailure": map[string]any{
+				"bundleVersion": bundle["version"], "renderedAt": renderedAt, "failures": failures, "error": "init container fix-perms exited 1: Permission denied",
+			}},
+		}, nil))
+		f.tick(id)
+	}
+	rendered := number(bundle["renderedAt"])
+	report(rendered-1, 9)
+	report(rendered, 4)
+	if got := f.op(id).Output["prewarmState"]; got != "booting" {
+		t.Fatalf("a guest that may still start is %v", got)
+	}
+	report(rendered, 5)
+	if got := f.op(id).Output["prewarmState"]; got != "rolling-back" {
+		t.Fatalf("a guest that cannot start is %v", got)
+	}
+	for range 3 {
+		f.now += 60_000
+		f.tick(id)
+	}
+	op := f.op(id)
+	if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || f.guest.state.Status != "SUSPENDED" ||
+		value(op.Error) != "resumed guest cannot start: init failed 5 times in a row: init container fix-perms exited 1: Permission denied" {
+		t.Fatalf("failed update was not rolled back with its cause: %s %+v", value(op.Error), op)
+	}
+	f.now += 15 * 60_000
+	f.finish(f.enqueue(3), 3)
+}
+
 func TestPostgresTimedOutColdPrewarmIsRetried(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {

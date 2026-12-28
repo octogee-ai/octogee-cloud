@@ -60,6 +60,11 @@ func untouchedEnvironmentPrewarm(op platformstate.OperationRecord) bool {
 
 var errGuestReportOverdue = fmt.Errorf("retained guest or operation authority changed: resumed guest published no boot recovery within %s", guestResumeReportBound)
 
+type guestInitError struct{ failure string }
+
+func (e guestInitError) Error() string        { return "resumed guest cannot start: " + e.failure }
+func (e guestInitError) Is(target error) bool { return target == errGuestReportOverdue }
+
 func rolledBackPrewarmRetry(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, s parkedGuest, now int64) (map[string]any, error) {
 	boot := helm.CanonicalFingerprint(s.runtime.VMBootRecovery)
 	if op.Status == "running" {
@@ -306,6 +311,11 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	}
 	overdue := (resumedByOperation(op, rt, now) && !awaitingResumedGuestReport(op, rt, now)) ||
 		guestAgentPublishOverdue(op, rt, payload, now)
+	initFailure := ""
+	if op.Status == "running" && op.StartedAt != nil && op.Output["prewarmState"] == "booting" && number(rt.VM["startedAt"]) >= *op.StartedAt {
+		initFailure = vmhealth.RepeatedInitFailure(rt, s.bundle, now)
+	}
+	overdue = overdue || initFailure != ""
 	verifiedHeld := op.Status == "running" && op.StartedAt != nil && op.Output["prewarmState"] == "parking" &&
 		number(op.Output["guestVerifiedAt"]) >= *op.StartedAt && vmhealth.UnavailableBootSample(rt, now)
 	if vmhealth.BootRecoveryBlocked(rt) && !(cold && rt.VM["status"] == "TERMINATED") && !rollingBack && !overdue && !awaitingResumedGuestReport(op, rt, now) && !verifiedHeld {
@@ -398,6 +408,9 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		default:
 			return s, refuse(fmt.Sprintf("prewarm state is %v", o["prewarmState"]))
 		}
+	}
+	if initFailure != "" {
+		return s, guestInitError{initFailure}
 	}
 	if overdue {
 		return s, errGuestReportOverdue
@@ -729,6 +742,7 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 	})
 }
 func (d *deploymentReconciler) rollBackGuest(ctx context.Context, op platformstate.OperationRecord) error {
+	var reason string
 	overdue := func(apply func(*platformstate.Store, parkedGuest) error) (parkedGuest, error) {
 		var s parkedGuest
 		err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "isolated-gateway.prewarm-rollback", ReadOnly: apply == nil}, func(tx *platformstate.Store) error {
@@ -739,7 +753,7 @@ func (d *deploymentReconciler) rollBackGuest(ctx context.Context, op platformsta
 				}
 				return err
 			}
-			s = live
+			s, reason = live, err.Error()
 			if apply == nil {
 				return nil
 			}
@@ -795,7 +809,7 @@ func (d *deploymentReconciler) rollBackGuest(ctx context.Context, op platformsta
 			return err
 		}
 		out := maps.Clone(op.Output)
-		out["prewarmState"], out["rollbackBundleHash"], out["rollbackReason"] = "rolling-back", helm.CanonicalFingerprint(bundle), errGuestReportOverdue.Error()
+		out["prewarmState"], out["rollbackBundleHash"], out["rollbackReason"] = "rolling-back", helm.CanonicalFingerprint(bundle), reason
 		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"lastProgressAt": now, "output": out}, opFence(op))
 	})
 	return err

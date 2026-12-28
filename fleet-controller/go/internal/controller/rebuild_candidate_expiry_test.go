@@ -513,6 +513,39 @@ func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
 		t.Fatal("retired candidate despite active migration fence targeting it")
 	}
 	check(db.Users.SetFence(ctx, uid, "migration", platformstate.Clear, map[string]any{"operationId": "mig-targets-cand-8", "state": "moving"}))
+
+	// 9. A candidate whose init step keeps failing retires before the TTL and records why.
+	root9, rt9, vm9, _ := seedCandidate("expcand-m-initfail9", "5369097349434514290", "octogee-computer-test-rebuild-exp9", "530293816876931954", "running", nowMs-300_000, 66, "preparing")
+	d.vm = vm9
+	check(db.Gateways.PutVMRuntime(ctx, root9.GatewayID, map[string]any{"gatewayId": root9.GatewayID, "version": "v1", "renderedAt": nowMs - 290_000}))
+	reportInit := func(failures int) {
+		rt9.VM["startedAt"] = nowMs - 280_000
+		check(db.FleetRegistry.Patch(ctx, root9.GatewayID, map[string]any{"vm": rt9.VM, "vmImages": map[string]any{
+			"instanceId": "5369097349434514290", "observedAt": nowMs, "containers": []any{},
+			"initFailure": map[string]any{"bundleVersion": "v1", "renderedAt": nowMs - 290_000, "failures": failures, "error": "exited 1: Permission denied"},
+		}}, nil))
+		rt9, err = db.FleetRegistry.Get(ctx, root9.GatewayID)
+		check(err)
+	}
+	reportInit(4)
+	retired, err = d.maybeRetireRebuildCandidate(ctx, *root9, rt9)
+	check(err)
+	if retired {
+		t.Fatal("retired a candidate that may still start")
+	}
+	reportInit(5)
+	check(d.observeVM(ctx, *root9, rt9))
+	op9, err := db.Journal.GetOperation(ctx, expiredRebuildPreparationOperationID(root9.GatewayID))
+	check(err)
+	if op9 == nil || op9.Input["reason"] != "init failed 5 times in a row: exited 1: Permission denied" {
+		t.Fatalf("expected retirement with the init failure, got %+v", op9)
+	}
+	check(d.advanceOperation(ctx, *op9))
+	op9, err = db.Journal.GetOperation(ctx, op9.ID)
+	check(err)
+	if op9.Status != "succeeded" || len(vm9.deletedVMs) != 1 {
+		t.Fatalf("failed candidate cleanup incomplete: status=%s err=%s vms=%v", op9.Status, value(op9.Error), vm9.deletedVMs)
+	}
 }
 
 func TestCompletedDurableRebuildRollbackAndOwnerHomeGuards(t *testing.T) {
