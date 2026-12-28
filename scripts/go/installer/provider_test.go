@@ -61,6 +61,9 @@ var wanted = regexp.MustCompile(`(?:=='|^name=|^email=|,Values=)([^']+)`)
 
 // find answers a list that is filtered by name.
 func (p *provider) find(kind, filter string) reply {
+	if prefix, found := strings.CutPrefix(filter, "name:"); found {
+		return scripttest.Out(strings.Join(slices.DeleteFunc(p.names(kind), func(name string) bool { return !strings.HasPrefix(name, prefix) }), "\n") + "\n")
+	}
 	name := wanted.FindStringSubmatch(filter)[1]
 	if kind == "storage buckets" {
 		name = "gs://" + name
@@ -146,7 +149,7 @@ func (a *amazon) aws(t testing.TB) func(call) reply {
 		case "list-nodegroups":
 			return scripttest.Out(strings.Join(a.names("nodegroup"), "\t") + "\n")
 		case "update-kubeconfig":
-			if c.Flag("--alias") != a.context {
+			if cmp.Or(c.Flag("--alias"), "arn:aws:eks:"+awsRegion+":"+awsAccount+":cluster/"+c.Flag("--name")) != a.context {
 				t.Errorf("named the context otherwise: %s", c)
 			}
 			if err := os.WriteFile(c.Flag("--kubeconfig"), []byte("kind: Config\n"), 0o600); err != nil {
@@ -255,7 +258,11 @@ func (a *amazon) eksctl(t testing.TB) func(call) reply {
 				MinSize, MaxSize   int
 			}
 		}
-		decode(t, content(t, c, c.Flag("-f")), &config)
+		if c.Flag("-f") == "-" {
+			decode(t, c.Stdin, &config)
+		} else {
+			decode(t, content(t, c, c.Flag("-f")), &config)
+		}
 		if c.Has("create cluster") {
 			if created := a.create("cluster", config.Metadata.Name, ""); created.Exit != 0 {
 				return created

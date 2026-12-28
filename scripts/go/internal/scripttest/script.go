@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const (
@@ -84,6 +85,7 @@ func (c Call) Getenv(name string) string {
 type Reply struct {
 	Stdout, Stderr string
 	Exit           int
+	After          <-chan struct{} `json:"-"` // the command ends only after this closes, while others run
 }
 
 func Out(text string) Reply { return Reply{Stdout: text} }
@@ -268,9 +270,17 @@ func serve(t testing.TB, bin string, tools map[string]func(Call) Reply) func() [
 					return
 				}
 				mu.Lock()
-				defer mu.Unlock()
 				calls = append(calls, call)
-				_ = json.NewEncoder(connection).Encode(tools[call.Tool](call))
+				reply := tools[call.Tool](call)
+				mu.Unlock()
+				if reply.After != nil {
+					select {
+					case <-reply.After:
+					case <-time.After(20 * time.Second):
+						reply = Fail(call.Tool + " waited too long")
+					}
+				}
+				_ = json.NewEncoder(connection).Encode(reply)
 			}()
 		}
 	}()

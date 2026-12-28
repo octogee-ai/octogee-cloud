@@ -2,11 +2,13 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { overlayGateways, proveNativeMount, requireNativeMounts, PROBE } from "../ops/kind-native-provisioner.mjs";
 import { waitForUserMount } from "../ops/kind-agent-round-trip.mjs";
-import { REPO_ROOT } from "./deploy/stub-host";
+
+const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 
 const sha = "a".repeat(40);
 const digest = (n: string) => `sha256:${n.repeat(64)}`;

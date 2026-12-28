@@ -231,11 +231,11 @@ install_chat() {
   create_route mattermost "${CHAT_HOST}" mattermost:8065
   local admin_password
   admin_password="$(secret_value platform-credentials password)"
-  if ! mmctl_local user search "${ADMIN_USER}" 2>/dev/null | grep -qw "${ADMIN_USER}"; then
+  if ! mmctl_local user search "${ADMIN_USER}" 2>/dev/null | grep -w "${ADMIN_USER}" >/dev/null; then
     mmctl_local user create --email "${ADMIN_EMAIL}" --username "${ADMIN_USER}" \
       --password "${admin_password}" --system-admin >/dev/null
   fi
-  if ! mmctl_local team search "${TEAM_NAME}" 2>/dev/null | grep -qw "${TEAM_NAME}"; then
+  if ! mmctl_local team search "${TEAM_NAME}" 2>/dev/null | grep -w "${TEAM_NAME}" >/dev/null; then
     mmctl_local team create --name "${TEAM_NAME}" --display-name "Platform" >/dev/null
   fi
   open_chat_forward

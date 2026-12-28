@@ -65,16 +65,22 @@ cluster_field() {
 }
 
 ensure_database_security_group() {
-  local vpc_id
+  local vpc_id cluster_group rule
   vpc_id="$(cluster_field vpcId)"
+  cluster_group="$(cluster_field clusterSecurityGroupId)"
   DB_SECURITY_GROUP="$(a ec2 describe-security-groups \
     --filters "Name=vpc-id,Values=${vpc_id}" "Name=group-name,Values=${CLUSTER_NAME}-database" \
     --query 'SecurityGroups[0].GroupId' --output text)"
   if [ "${DB_SECURITY_GROUP}" = "None" ] || [ -z "${DB_SECURITY_GROUP}" ]; then
     DB_SECURITY_GROUP="$(a ec2 create-security-group --group-name "${CLUSTER_NAME}-database" \
       --description "PostgreSQL from the cluster" --vpc-id "${vpc_id}" --query GroupId --output text)"
+  fi
+  rule="$(a ec2 describe-security-group-rules --filters "Name=group-id,Values=${DB_SECURITY_GROUP}" \
+    --query "SecurityGroupRules[?!IsEgress && FromPort==\`5432\` && ToPort==\`5432\` && ReferencedGroupInfo.GroupId=='${cluster_group}'] | [0].SecurityGroupRuleId" \
+    --output text)"
+  if [ -z "${rule}" ] || [ "${rule}" = "None" ]; then
     a ec2 authorize-security-group-ingress --group-id "${DB_SECURITY_GROUP}" --protocol tcp --port 5432 \
-      --source-group "$(cluster_field clusterSecurityGroupId)" >/dev/null
+      --source-group "${cluster_group}" >/dev/null
   fi
 }
 
@@ -90,9 +96,9 @@ ensure_database_subnets() {
 }
 
 ensure_database() {
+  ensure_database_security_group
   if ! a rds describe-db-instances --db-instance-identifier "${DB_INSTANCE}" >/dev/null 2>&1; then
     step "RDS for PostgreSQL 16 (about 20 minutes)"
-    ensure_database_security_group
     ensure_database_subnets
     a rds create-db-instance --db-instance-identifier "${DB_INSTANCE}" --engine postgres \
       --engine-version 16 --db-instance-class "${DB_CLASS}" --allocated-storage 50 --storage-type gp3 \
