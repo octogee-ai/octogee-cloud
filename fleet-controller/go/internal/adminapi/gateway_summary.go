@@ -134,8 +134,7 @@ func summaryHandoffs(entry map[string]any, id string, assignments []platformstat
 	entry["assignedCount"], entry["assignedUsers"], entry["handoffProgress"] = len(slugs), slugs, progress
 }
 
-// Retain the extra Go CLI fields while projecting the same Fleet panel view as
-// core/src/admin-fleet-router.ts. A durable root already names the bare gateway.
+// A durable root already names the bare gateway.
 func enrichGatewaySummary(entry map[string]any, root platformstate.GatewayRoot, rt platformstate.FleetRegistryRecord, users []platformstate.PlatformUserRecord, assignments []platformstate.GatewayAssignment, now int64, sleep ...*platformstate.GatewaySleepState) {
 	var ss *platformstate.GatewaySleepState
 	if len(sleep) > 0 {

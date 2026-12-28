@@ -26,8 +26,14 @@ func run(args []string, registryPath string, out io.Writer) error {
 		_, value, _ := strings.Cut(arg, "=")
 		switch {
 		case strings.HasPrefix(arg, "--environment="):
+			if environment != nil {
+				return errors.New("--environment is given twice")
+			}
 			environment = &value
 		case strings.HasPrefix(arg, "--target="):
+			if id != nil {
+				return errors.New("--target is given twice")
+			}
 			id = &value
 		case strings.HasPrefix(arg, "--format=") && !helm:
 			if value != "github" && value != "json" {

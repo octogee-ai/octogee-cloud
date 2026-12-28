@@ -32,6 +32,12 @@ func submatches(t *testing.T, text, pattern string) []string {
 	return found
 }
 
+// npm refuses a platform that any entry excludes, and requires a match when the list names platforms.
+func installsOnLinux(platforms []string) bool {
+	named := slices.ContainsFunc(platforms, func(name string) bool { return !strings.HasPrefix(name, "!") })
+	return !slices.Contains(platforms, "!linux") && (!named || slices.Contains(platforms, "linux"))
+}
+
 func TestBuilderToolchainPinsAgree(t *testing.T) {
 	t.Parallel()
 	type pinned struct {
@@ -57,7 +63,12 @@ func TestBuilderToolchainPinsAgree(t *testing.T) {
 
 	delivered := map[string]string{}
 	for _, group := range groups.Groups {
-		maps.Copy(delivered, group.NpmPackages)
+		for name, version := range group.NpmPackages {
+			if other, repeated := delivered[name]; repeated && other != version {
+				t.Errorf("groups.json delivers %s as %s and as %s", name, other, version)
+			}
+			delivered[name] = version
+		}
 	}
 	if !maps.Equal(delivered, manifest.Dependencies) {
 		t.Errorf("groups.json delivers %v, package.json installs %v", delivered, manifest.Dependencies)
@@ -65,9 +76,7 @@ func TestBuilderToolchainPinsAgree(t *testing.T) {
 
 	var needed []string
 	for path, entry := range lock.Packages {
-		excluded := slices.ContainsFunc(entry.OS, func(name string) bool { return strings.HasPrefix(name, "!") })
-		linux := len(entry.OS) == 0 || slices.Contains(entry.OS, "linux") || excluded && !slices.Contains(entry.OS, "!linux")
-		if entry.HasInstallScript && linux {
+		if entry.HasInstallScript && installsOnLinux(entry.OS) {
 			needed = append(needed, path[strings.LastIndex(path, "node_modules/")+len("node_modules/"):]+"@"+entry.Version)
 		}
 	}
@@ -90,6 +99,18 @@ func TestBuilderToolchainPinsAgree(t *testing.T) {
 	for argument, name := range map[string]string{"CLAUDE_CODE_VERSION": "@anthropic-ai/claude-code", "CODEX_VERSION": "@openai/codex"} {
 		if got := submatches(t, base, `ARG `+argument+`=(\S+)`); !slices.Equal(got, []string{manifest.Dependencies[name]}) {
 			t.Errorf("the base image installs %s %v, the toolchain %s", name, got, manifest.Dependencies[name])
+		}
+	}
+}
+
+func TestInstallsOnLinuxFollowsNpm(t *testing.T) {
+	t.Parallel()
+	for platforms, want := range map[string]bool{
+		"": true, "linux": true, "darwin linux": true, "!win32": true,
+		"darwin": false, "!linux": false, "darwin !win32": false, "linux !linux": false,
+	} {
+		if got := installsOnLinux(strings.Fields(platforms)); got != want {
+			t.Errorf("os [%s] installs on Linux: %v, want %v", platforms, got, want)
 		}
 	}
 }

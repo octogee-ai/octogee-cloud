@@ -136,7 +136,7 @@ func TestRuntimeImageGate(t *testing.T) {
 	}
 
 	root := builder.put(t)
-	leak := builder.with(tree{"gh": "#!/bin/sh\necho 41 >> " + root + "/buses\n"}).put(t)
+	leak := builder.with(tree{"gh": "#!/bin/sh\necho 41 >> '" + root + "/buses'\n"}).put(t)
 	env := map[string]string{
 		"OPENCLAW_RUNTIME_DEPS_ROOT": leak + "/deps", "NPM_GLOBAL_ROOT": leak + "/global", "OPENCLAW_AOT_ROOT": leak + "/aot",
 		"OCTOGEE_TOOL_BIN_DIR": leak + "/bin", "OCTOGEE_CHROMIUM_BIN": leak + "/chromium", "OCTOGEE_GH_BIN": leak + "/gh",
@@ -287,22 +287,27 @@ func TestComputerSkillsMatchTheInstalledDriver(t *testing.T) {
 		}
 	}
 
+	refused := func(files tree, skills, reason string) {
+		t.Helper()
+		destination := t.TempDir()
+		node(t, "install-cua-skills.mjs", files.put(t), skills, destination).Refused(t, reason)
+		if entries := must(os.ReadDir(destination))(t); len(entries) != 0 {
+			t.Errorf("an install refused with %q wrote %v", reason, entries)
+		}
+	}
 	other := `{"version": "0.0.1"}`
 	for _, changes := range []tree{
 		{"node_modules/" + native + "/package.json": other}, {"node_modules/@trycua/cua-driver/package.json": other},
 		{"dist/extensions/cua-computer/package.json": `{"dependencies": {"@trycua/cua-driver": "0.0.1"}}`},
 	} {
-		destination := t.TempDir()
-		node(t, "install-cua-skills.mjs", npm.with(changes).put(t), source, destination).Refused(t, "CUA skills target driver "+version)
-		if entries, _ := os.ReadDir(destination); len(entries) != 0 {
-			t.Errorf("a refused install wrote %v", entries)
-		}
+		refused(npm.with(changes), source, "CUA skills target driver "+version)
 	}
 	const provenance, skill = "/provenance.json", "/cua-driver/SKILL.md"
 	for _, tc := range []struct{ file, from, to, reason string }{
 		{"/cua-driver/EXTRA.md", "", "extra", "but provenance lists"},
 		{"/unlisted/SKILL.md", "", "extra", "do not match provenance"},
 		{provenance, `"driverSourceCommit": "8`, `"driverSourceCommit": "9`, "must pin the official driver release source"},
+		{provenance, `"commit": "94e97055daca90bfe4248f7a419648ed71f97c49"`, `"commit": "main"`, "cua-omarchy is not pinned to an exact commit"},
 		{skill, "---\n", "", "has no frontmatter"},
 		{skill, "name: cua-driver\n", "name: other\n", "SKILL.md is named other"},
 		{skill, "version: " + version, "version: 0.0.1", "version 0.0.1 does not match driver"},
@@ -322,7 +327,7 @@ func TestComputerSkillsMatchTheInstalledDriver(t *testing.T) {
 		if err := os.WriteFile(copied+tc.file, []byte(changed), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		node(t, "install-cua-skills.mjs", npm.put(t), copied, t.TempDir()).Refused(t, tc.reason)
+		refused(npm, copied, tc.reason)
 	}
 }
 
@@ -340,14 +345,20 @@ func TestShippedConfigurationsAreValidatedByOpenClaw(t *testing.T) {
 	t.Parallel()
 	check := func(cli string) scripttest.Result {
 		root := tree{"extensions/": "", "npm/": "", "openclaw": "#!/usr/bin/env node\n" + cli}.put(t)
-		return node(t, "verify-config-templates.mjs", scripttest.Path("gateway"), root+"/extensions", root+"/npm", root+"/openclaw")
+		return scripttest.Script{
+			Path: "gateway/verify-config-templates.mjs", Args: []string{scripttest.Path("gateway"), root + "/extensions", root + "/npm", root + "/openclaw"},
+			Env: map[string]string{"OPENCLAW_AGENT_STORE_DSN": "postgresql://127.0.0.1:5432/tenant", "OPENCLAW_STATE_DIR": root, "ROOT": root},
+		}.Run(t)
 	}
 	const valid = `const fs = require("node:fs"), env = process.env;
 const config = fs.readFileSync(env.OPENCLAW_CONFIG_PATH, "utf8");
 const template = env.GATEWAY_CLASS === "shared" ? "openclaw.template.json" : "openclaw.isolated.template.json";
 const shipped = fs.readFileSync(env.SHIPPED + "/" + template, "utf8");
 const offline = env.OPENCLAW_OFFLINE === "1" && process.argv.slice(2).join(" ") === "config validate --json";
-console.log(JSON.stringify({ valid: offline && config === shipped }));`
+const buildOnly = env.OPENCLAW_AGENT_STORE_DSN === "postgresql://config-validation@127.0.0.1:5432/config_validation";
+const plugins = ["extensions", "npm"].every(name => fs.realpathSync(env.OPENCLAW_STATE_DIR + "/" + name) === fs.realpathSync(env.ROOT + "/" + name));
+const temporary = env.OPENCLAW_STATE_DIR !== env.ROOT;
+console.log(JSON.stringify({ valid: offline && buildOnly && plugins && temporary && config === shipped }));`
 	result := check(strings.Replace(valid, "env.SHIPPED", encode(t, scripttest.Path("gateway")), 1)).Succeeded(t)
 	for _, name := range []string{"openclaw.template.json", "openclaw.isolated.template.json"} {
 		if !strings.Contains(result.Stdout, "PASS "+name) {

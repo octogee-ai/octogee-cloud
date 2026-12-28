@@ -56,9 +56,7 @@ The chart needs no image values: it runs the release's images by digest. The
 [GKE](gke.md) and [kind](kind.md) installers still run from a checkout, so for
 them check out the tag. `@octogee/core` takes `@octogee/shared` as a peer at
 the same version. `@octogee/core-testing` holds the test helpers and takes
-`@octogee/core` and `@octogee/shared` at the same version; its route
-harnesses also need its optional peers `supertest`, `vitest` and
-`firebase-admin`.
+`@octogee/core` and `@octogee/shared` at the same version.
 
 ## One-time setup
 

@@ -336,6 +336,10 @@ func TestPostgresAutomaticDeployYieldsToADurableRebuild(t *testing.T) {
 		{"live release missing", uid, func(p *gatewayReleasePort) {
 			sql(p, "DELETE FROM $schema.gateway_releases WHERE gateway_id=$1")
 		}, 409},
+		{"live release altered and no OpenClaw build", uid, func(p *gatewayReleasePort) {
+			delete(p.build, "openclawSourceSha")
+			sql(p, "UPDATE $schema.gateway_releases SET payload_hash=repeat('f',64) WHERE gateway_id=$1")
+		}, 409},
 		{"another OpenClaw build", uid, func(p *gatewayReleasePort) { p.build["openclawSourceSha"] = strings.Repeat("e", 40) }, 409},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -347,7 +351,7 @@ func TestPostgresAutomaticDeployYieldsToADurableRebuild(t *testing.T) {
 			live := placementRow{"imageRepository": "reg/octogee-gateway", "imageTag": "live", "openclawSourceSha": strings.Repeat("d", 40)}
 			p.check(p.db.Gateways.CreateInitialRelease(t.Context(), platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: live, PayloadHash: helm.CanonicalFingerprint(live)}))
 			p.beforeAudit = func() { test.change(p) }
-			if test.name == "another OpenClaw build" {
+			if strings.HasSuffix(test.name, "OpenClaw build") {
 				p.beforeAudit = nil
 				test.change(p)
 			}
