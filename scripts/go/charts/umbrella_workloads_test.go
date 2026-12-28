@@ -250,6 +250,25 @@ func TestMattermostMatchesTheStockInstall(t *testing.T) {
 	}
 }
 
+func TestStockGatewayIsLockedDown(t *testing.T) {
+	t.Parallel()
+	objects := charttest.Parse(t, read(t, "deploy/manifests/gateway.yaml"))
+	config := charttest.YAML(t, charttest.Text(objects.Get(t, "ConfigMap", "gateway-config"), "data[openclaw.json]"))
+	charttest.Equal(t, "direct messages", charttest.At(config, "channels.mattermost.dmPolicy"), "pairing")
+	charttest.Equal(t, "senders without pairing", charttest.At(config, "channels.mattermost.allowFrom"), "")
+	gateway := objects.Get(t, "Deployment", "gateway")
+	pod := charttest.PodSpec(gateway)
+	charttest.Equal(t, "service account token", pod["automountServiceAccountToken"], "false")
+	charttest.Equal(t, "pod user", charttest.At(pod, "securityContext.runAsNonRoot"), "true")
+	containers := charttest.Containers(gateway)
+	if len(containers) != 2 {
+		t.Errorf("%d containers, want the plugin installer and the gateway", len(containers))
+	}
+	for _, container := range containers {
+		charttest.Equal(t, "container privileges", container["securityContext"], "{allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}")
+	}
+}
+
 func TestGoMemoryLimitFollowsTheContainerLimit(t *testing.T) {
 	t.Parallel()
 	check := func(objects charttest.Objects, kind, name, container string) {
