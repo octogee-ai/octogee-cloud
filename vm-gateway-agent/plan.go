@@ -531,7 +531,11 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 		v := x11ShmBytes
 		shmSize = &v
 	}
+	// The computer tool lists only windows whose process it can see.
 	pidMode := ""
+	if desktopService {
+		pidMode = "host"
+	}
 	hostAliasesKeys := make([]string, 0, len(bundle.HostAliases))
 	for host := range bundle.HostAliases {
 		hostAliasesKeys = append(hostAliasesKeys, host)

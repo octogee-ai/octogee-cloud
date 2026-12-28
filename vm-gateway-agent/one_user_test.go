@@ -49,8 +49,12 @@ func TestEverythingOnABuilderRunsAsThePersonsUser(t *testing.T) {
 				if spec.Config.User != "1000:1000" {
 					t.Errorf("%s runs as %s; an older VM image blocks the metadata server only for 1000", spec.Name, spec.Config.User)
 				}
-				if spec.Config.HostConfig.PidMode != "" {
-					t.Errorf("%s sees the computer's processes", spec.Name)
+				wantPid := ""
+				if spec.Name == ContainerName(GatewayDesktopNodeContainer) {
+					wantPid = "host"
+				}
+				if spec.Config.HostConfig.PidMode != wantPid {
+					t.Errorf("%s has pid mode %q, want %q: only the computer tool sees the desktop's processes", spec.Name, spec.Config.HostConfig.PidMode, wantPid)
 				}
 				sources := slices.Clone(*spec.Config.HostConfig.Binds)
 				for _, mount := range spec.Config.HostConfig.Mounts {

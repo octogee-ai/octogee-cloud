@@ -194,8 +194,8 @@ func TestPlanBundle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p.Services[2].Name != "octogee-desktop-node" || p.Services[2].Config.User != "1000:1000" || p.Services[2].Config.HostConfig.PidMode != "" {
-			t.Fatalf("unexpected desktop-node (must run as 1000:1000 without host PidMode): %+v", p.Services[2])
+		if p.Services[2].Name != "octogee-desktop-node" || p.Services[2].Config.User != "1000:1000" || p.Services[2].Config.HostConfig.PidMode != "host" {
+			t.Fatalf("unexpected desktop-node (must run as 1000:1000 and see the desktop's processes): %+v", p.Services[2])
 		}
 		if p.Services[0].Config.HostConfig.PidMode != "" {
 			t.Fatalf("unexpected gateway pidMode: %+v", p.Services[0].Config.HostConfig)
