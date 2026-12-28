@@ -340,24 +340,49 @@ func (e *environment) kubectl(t *testing.T, gitea string) func(call) reply {
 			}
 			return scripttest.Fail(cmp.Or(e.broker[name], name+" has no assigned tenant for the Gitea broker probe"))
 		case strings.HasPrefix(line, "exec "):
-			return e.consumer(t, c, gitea)
+			return platformConsumer(t, c, e.target.Namespace, "gitea token", gitea)
 		}
 		t.Errorf("unexpected kubectl call: %s", c)
 		return scripttest.Fail("unexpected")
 	}
 }
 
-// consumer runs the probe that the script sends into a pod, with the variables of that pod. It names no Gitea address
-// for octogee-api, as in the chart, so the probe has to find the service of its own namespace.
-func (e *environment) consumer(t *testing.T, c call, gitea string) reply {
-	service := "http://octogee-gitea-http." + e.target.Namespace + ".svc.cluster.local:3000"
-	pod := map[string][]string{"octogee-api": {"GITEA_TOKEN=gitea token", "GITEA_URL=", "K8S_NAMESPACE=" + e.target.Namespace}, "glm-controller": {"GIT_API_TOKEN=gitea token", "GIT_API_URL=" + service + "/api/v1"}}
-	at := slices.Index(c.Args, "node")
-	command := exec.Command("node", c.Args[at+1:]...)
-	command.Args[len(command.Args)-1] = fmt.Sprintf("const real = fetch; globalThis.fetch = (url, init) => real(String(url).replace(%q, %q), init);", service, gitea) + c.Args[len(c.Args)-1]
-	command.Env = append([]string{"PATH=" + c.Getenv("PATH")}, pod[c.Flag("-c")]...)
-	command.Env = append(command.Env, c.Args[slices.Index(c.Args, "env")+1:at]...)
-	if out, err := command.CombinedOutput(); err != nil {
+// platformConsumer runs the probe that a script sends into a pod, with the variables of that pod. It names no Gitea
+// address for octogee-api, as in the chart, so the probe has to find the service of its own namespace. The image of
+// glm-controller holds its own binary and nothing else.
+func platformConsumer(t *testing.T, c call, namespace, token, gitea string) reply {
+	command := c.Args[slices.Index(c.Args, "--")+1:]
+	if c.Flag("-c") == "glm-controller" {
+		if !slices.Equal(command, []string{"/usr/local/bin/octogee-fleet-controller", "verify-gitea"}) {
+			return scripttest.Fail(fmt.Sprintf("exec: %q: executable file not found in $PATH", command[0]))
+		}
+		for _, path := range []string{"/api/v1/user", "/api/v1/repos/issues/search?limit=1"} {
+			request, err := http.NewRequest(http.MethodGet, gitea+path, nil)
+			if err != nil {
+				t.Error(err)
+				return scripttest.Fail("")
+			}
+			request.Header.Set("Authorization", "token "+token)
+			response, err := http.DefaultClient.Do(request)
+			if err != nil {
+				return scripttest.Fail(err.Error())
+			}
+			_ = response.Body.Close()
+			if response.StatusCode != http.StatusOK {
+				return scripttest.Fail(response.Status)
+			}
+		}
+		return reply{}
+	}
+	at := slices.Index(command, "node")
+	probe := exec.Command("node", command[at+1:]...)
+	service := "http://octogee-gitea-http." + namespace + ".svc.cluster.local:3000"
+	probe.Args[len(probe.Args)-1] = fmt.Sprintf("const real = fetch; globalThis.fetch = (url, init) => real(String(url).replace(%q, %q), init);", service, gitea) + command[len(command)-1]
+	probe.Env = []string{"PATH=" + c.Getenv("PATH"), "GITEA_TOKEN=" + token, "GITEA_URL=", "K8S_NAMESPACE=" + namespace}
+	if at > 0 {
+		probe.Env = append(probe.Env, command[1:at]...)
+	}
+	if out, err := probe.CombinedOutput(); err != nil {
 		return scripttest.Fail(string(out))
 	}
 	return reply{}

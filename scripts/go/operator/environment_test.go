@@ -226,6 +226,14 @@ func (m *secretManager) latest(name string) string {
 	return versions[len(versions)-1].payload
 }
 
+func (m *secretManager) values() map[string]string {
+	values := map[string]string{}
+	for name := range m.secrets {
+		values[name] = m.latest(name)
+	}
+	return values
+}
+
 func (m *secretManager) names(project string) []string {
 	var names []string
 	for key := range m.secrets {

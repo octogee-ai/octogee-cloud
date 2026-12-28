@@ -178,7 +178,7 @@ the Helm specs under `tests/specs/`.
 
 | File | What it holds |
 | --- | --- |
-| `go/main.go` | Binary entrypoint and subcommand dispatch (`controller`, `migrate-platform-state`, `sweep-expired`, `edge-default-backend`) |
+| `go/main.go` | Binary entrypoint and subcommand dispatch (`controller`, `migrate-platform-state`, `sweep-expired`, `edge-default-backend`, `verify-gitea`) |
 | `go/internal/controller/controller.go` | `Start`, runtime wiring, reconciliation, operation worker and background loops |
 | `go/internal/leader/leader.go`, `go/internal/kube/` | Kubernetes `Lease` leader election (`glm-controller-leader`) and in-process Go REST/Watch/SSA client |
 | `go/internal/adminapi/server.go`, `go/internal/adminapi/auth.go` | HTTP server (`/healthz`, `/metrics`, `/api/admin/*`), operator authentication (`FLEET_OPERATOR_TOKEN_AUDIENCE`) and rate limits |

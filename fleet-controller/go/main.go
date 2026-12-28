@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/controller"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
@@ -23,6 +25,7 @@ const (
 	cmdMigrate
 	cmdQualifyLegacy
 	cmdDesktopPostgres
+	cmdVerifyGitea
 )
 
 func resolveCommand(args []string) commandMode {
@@ -37,6 +40,8 @@ func resolveCommand(args []string) commandMode {
 		return cmdDesktopPostgres
 	case "qualify-legacy-shared-recovery":
 		return cmdQualifyLegacy
+	case "verify-gitea":
+		return cmdVerifyGitea
 	case "edge-default-backend":
 		return cmdEdgeDefaultBackend
 	case "sweep-expired":
@@ -66,6 +71,8 @@ func run(ctx context.Context, args []string) int {
 		}
 		fmt.Println("legacy shared recovery qualification passed")
 		return 0
+	case cmdVerifyGitea:
+		return verifyGitea(ctx, os.Getenv, os.Stderr)
 	case cmdEdgeDefaultBackend:
 		addr := os.Getenv("DEFAULT_BACKEND_ADDR")
 		if addr == "" {
@@ -104,6 +111,23 @@ func run(ctx context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, "unsupported controller invocation")
 		return 2
 	}
+}
+
+func verifyGitea(ctx context.Context, env func(string) string, errors io.Writer) int {
+	token := env("GIT_API_TOKEN")
+	if token == "" {
+		fmt.Fprintln(errors, "[verify-gitea] GIT_API_TOKEN is not set")
+		return 1
+	}
+	gitea, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: env("GIT_API_URL"), Token: func() string { return token }})
+	if err == nil {
+		err = gitea.VerifyPlatformAccess(ctx)
+	}
+	if err != nil {
+		fmt.Fprintf(errors, "[verify-gitea] %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func main() {
