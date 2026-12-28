@@ -24,7 +24,6 @@ function files(env: NodeJS.ProcessEnv) {
     boot: path.join(env.OPENCLAW_DIR, "workspace-identity-boot"),
     ready: path.join(env.OPENCLAW_DIR, "workspace-identity-ready"),
     journal: path.join(env.OPENCLAW_DIR, "workspace-identity-bootstrap.json"),
-    owner: path.join(env.OPENCLAW_DIR, "workspace-identity-owner"),
   };
 }
 
@@ -94,5 +93,4 @@ export async function bootstrapWorkspaceIdentities(args: {
   }
   if (fs.readFileSync(state.boot, "utf8") !== boot) throw new Error("Workspace identity boot changed during initialization");
   atomicWrite(state.ready, boot);
-  atomicWrite(state.owner, ownerUid);
 }
