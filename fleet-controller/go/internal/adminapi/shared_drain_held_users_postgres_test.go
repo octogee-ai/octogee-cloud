@@ -231,9 +231,6 @@ func TestPostgresSharedDrainRefusalScope(t *testing.T) {
 			f.operation("other", placementRow{"kind": "prewarm-gateway", "status": "running", "inputUid": uid, "createdAt": 1})
 		}},
 		{"replacement is not ready", "gateway-not-ready", func(f sharedDrainFixture) { f.targetStatus("pending") }},
-		{"source stopped draining", "assignment-changed", func(f sharedDrainFixture) {
-			f.check(f.db.Gateways.PatchRoot(f.t.Context(), drainSource, placementRow{"desiredStatus": "running"}, nil))
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSharedDrainFixture(t)
@@ -291,5 +288,46 @@ func TestPostgresHeldUserCodesBelongToTheirRequest(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPostgresASupersededDrainTellsTheClientToStopThatDrain(t *testing.T) {
+	setReplacements := func(f sharedDrainFixture, rows []map[string]any) {
+		state, err := f.db.ControllerState.GetSharedPoolScaler(f.t.Context())
+		f.check(err)
+		next := *state
+		next.ActionSequence++
+		next.Replacements = rows
+		f.check(f.db.ControllerState.PutSharedPoolScaler(f.t.Context(), next, false, nil))
+	}
+	for name, change := range map[string]func(sharedDrainFixture){
+		"the source serves again": func(f sharedDrainFixture) {
+			f.check(f.db.Gateways.PatchRoot(f.t.Context(), drainSource, placementRow{"desiredStatus": "running"}, nil))
+		},
+		"the source is restarting": func(f sharedDrainFixture) {
+			f.check(f.db.Gateways.PatchRoot(f.t.Context(), drainSource, placementRow{"runtimeRestartFence": placementRow{"operationId": "restart-1"}}, nil))
+		},
+		"the target stopped": func(f sharedDrainFixture) {
+			f.check(f.db.Gateways.PatchRoot(f.t.Context(), drainTarget, placementRow{"desiredStatus": "draining"}, nil))
+		},
+		"the pairing ended": func(f sharedDrainFixture) { setReplacements(f, nil) },
+		"the source has another replacement": func(f sharedDrainFixture) {
+			setReplacements(f, []map[string]any{{"sourceGatewayId": drainSource, "targetGatewayId": "shared-other"}})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSharedDrainFixture(t)
+			f.settled("uid-lin", "lin")
+			change(f)
+			status, reply := f.enqueue("uid-lin")
+			if status != 409 || reply["code"] != "precondition-failed" || reply["reasonCode"] != "shared-drain-superseded" {
+				t.Fatalf("%d %v", status, reply)
+			}
+			op, err := f.db.Journal.GetOperation(t.Context(), f.move("uid-lin").ID)
+			f.check(err)
+			if op != nil {
+				t.Fatalf("queued %+v", op)
+			}
+		})
 	}
 }

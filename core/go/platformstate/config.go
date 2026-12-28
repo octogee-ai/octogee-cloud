@@ -5,11 +5,7 @@ import (
 	"maps"
 )
 
-const (
-	orchestratorID     = "orchestrator"
-	writerQuiescenceID = "platformMigrationWriterQuiescence"
-	mattermostAdminID  = "mattermostAdmin"
-)
+const orchestratorID = "orchestrator"
 
 type SharedGatewayAutoscalingConfig struct {
 	Enabled            bool `json:"enabled"`
@@ -34,13 +30,6 @@ type PlatformConfigEntry struct {
 	UpdatedAt *int64         `json:"updatedAt"`
 	UpdatedBy *string        `json:"updatedBy"`
 	Revision  string         `json:"revision"`
-}
-
-type MattermostAdminIdentity struct {
-	UserID    string  `json:"userId"`
-	ProxyURL  *string `json:"proxyUrl"`
-	UpdatedAt int64   `json:"updatedAt"`
-	Revision  string  `json:"revision"`
 }
 
 var orchestratorTable = TableSpec{
@@ -71,28 +60,6 @@ var platformConfigTable = TableSpec{
 		col("value", ColJSONB),
 		col("updatedAt", ColBigint, withNullAsNull()),
 		col("updatedBy", ColText, withNullAsNull()),
-	},
-}
-
-var writerQuiescenceTable = TableSpec{
-	Table:      "writer_quiescence",
-	Aggregate:  "writer-quiescence",
-	KeyColumns: []string{"id"},
-	Columns: []ColumnSpec{
-		col("id", ColText),
-		col("record", ColJSONB),
-	},
-}
-
-var mattermostAdminTable = TableSpec{
-	Table:      "channel_host_admin",
-	Aggregate:  "mattermost-admin",
-	KeyColumns: []string{"id"},
-	Columns: []ColumnSpec{
-		col("id", ColText),
-		col("userId", ColText),
-		col("proxyUrl", ColText, withNullAsNull()),
-		col("updatedAt", ColBigint),
 	},
 }
 
@@ -208,61 +175,6 @@ func (r *ConfigRepo) PutPlatformConfig(ctx context.Context, key string, value ma
 		"key":       key,
 		"value":     value,
 		"updatedBy": updatedBy,
-		"updatedAt": updatedAt,
-	}, true)
-}
-
-func (r *ConfigRepo) DeletePlatformConfig(ctx context.Context, key string) error {
-	return DeleteRecord(ctx, r.session, "config.platform.delete", RecordTarget{Table: platformConfigTable, Key: []any{key}}, nil)
-}
-
-func (r *ConfigRepo) GetWriterQuiescence(ctx context.Context) (map[string]any, string, error) {
-	row, err := SelectByKey(ctx, r.session, "config.writerQuiescence.get", RecordTarget{Table: writerQuiescenceTable, Key: []any{writerQuiescenceID}})
-	if err != nil || row == nil {
-		return nil, "", err
-	}
-	rec, _ := row["record"].(map[string]any)
-	return rec, revisionOfRow(row), nil
-}
-
-func (r *ConfigRepo) PutWriterQuiescence(ctx context.Context, record map[string]any) error {
-	cleaned := make(map[string]any, len(record))
-	maps.Copy(cleaned, record)
-	delete(cleaned, "revision")
-	return InsertRecord(ctx, r.session, "config.writerQuiescence.put", writerQuiescenceTable, map[string]any{
-		"id":     writerQuiescenceID,
-		"record": cleaned,
-	}, true)
-}
-
-func (r *ConfigRepo) DeleteWriterQuiescence(ctx context.Context) error {
-	return DeleteRecord(ctx, r.session, "config.writerQuiescence.delete", RecordTarget{Table: writerQuiescenceTable, Key: []any{writerQuiescenceID}}, nil)
-}
-
-func (r *ConfigRepo) GetMattermostAdmin(ctx context.Context) (*MattermostAdminIdentity, error) {
-	row, err := SelectByKey(ctx, r.session, "config.mattermostAdmin.get", RecordTarget{Table: mattermostAdminTable, Key: []any{mattermostAdminID}})
-	if err != nil || row == nil {
-		return nil, err
-	}
-	userID, _ := rowString(row, "user_id")
-	var proxyURL *string
-	if v, ok := rowString(row, "proxy_url"); ok {
-		proxyURL = &v
-	}
-	updatedAt, _ := rowInt64(row, "updated_at")
-	return &MattermostAdminIdentity{
-		UserID:    userID,
-		ProxyURL:  proxyURL,
-		UpdatedAt: updatedAt,
-		Revision:  revisionOfRow(row),
-	}, nil
-}
-
-func (r *ConfigRepo) PutMattermostAdmin(ctx context.Context, userID string, proxyURL *string, updatedAt any) error {
-	return InsertRecord(ctx, r.session, "config.mattermostAdmin.put", mattermostAdminTable, map[string]any{
-		"id":        mattermostAdminID,
-		"userId":    userID,
-		"proxyUrl":  proxyURL,
 		"updatedAt": updatedAt,
 	}, true)
 }

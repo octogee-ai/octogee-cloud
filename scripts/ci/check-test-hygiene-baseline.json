@@ -2,9 +2,6 @@
   "ruleA": [
     "core/src/connectors/kms.ts::_setKmsClientForTesting",
     "core/src/deployment-environment.ts::resetDeploymentTargetsForTests",
-    "core/src/http-candidates/chat-proxy/openclaw/device-identity.ts::__resetOpenClawDeviceIdentityForTest",
-    "core/src/http-candidates/chat-proxy/openclaw/gateway-token.ts::__resetGatewayTokenCacheForTest",
-    "core/src/local-default-agent-wired.ts::_resetMigratingInProcessPinsForTests",
     "core/src/user-lifecycle.ts::_inFlightUidsHasForTests",
     "core/src/user-lifecycle.ts::_resetInFlightUidsForTests"
   ],

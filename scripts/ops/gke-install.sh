@@ -472,11 +472,11 @@ restart_platform() {
 
 fleet_config() {
   node -e '
-    const [config, origin, script, key] = process.argv.slice(1);
+    const [config, origin, commands, key] = process.argv.slice(1);
     require("node:fs").writeFileSync(config, JSON.stringify({
-      environments: { gke: { adminApiOrigin: origin, tokenCommand: ["node", script, key, "--audience", "gke"] } },
+      environments: { gke: { adminApiOrigin: origin, tokenCommand: ["go", "-C", commands, "run", "./cmd/operator-token", key, "--audience", "gke"] } },
     }, null, 2) + "\n");
-  ' "$STATE/fleet-config.json" "http://127.0.0.1:$ADMIN_PORT" "$ROOT/scripts/ops/operator-token.mjs" "$STATE/secrets/operator.pem"
+  ' "$STATE/fleet-config.json" "http://127.0.0.1:$ADMIN_PORT" "$ROOT/core/go" "$STATE/secrets/operator.pem"
 }
 
 up() {
@@ -512,6 +512,7 @@ up() {
 }
 
 status() {
+  ! grep -qsF operator-token.mjs "$STATE/fleet-config.json" || fleet_config
   k get pods -o wide
   cat <<EOF
 

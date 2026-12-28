@@ -11,7 +11,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
-type Deployment struct{ ID, Environment, Project string }
+type Deployment struct{ ID, Environment, Project, KubeContext, Namespace string }
 
 func SelectDeployment(env string) (Deployment, error) {
 	file := os.Getenv("OCTOGEE_DEPLOYMENT_TARGETS")
@@ -25,7 +25,9 @@ func SelectDeployment(env string) (Deployment, error) {
 	var doc struct {
 		SchemaVersion int
 		ActiveTargets map[string]string
-		Targets       map[string]struct{ Environment, Lifecycle, ClusterProjectID, Namespace, FirebaseProjectID string }
+		Targets       map[string]struct {
+			Environment, Lifecycle, ClusterProjectID, Namespace, FirebaseProjectID, KubeContext, Region, ClusterName string
+		}
 	}
 	if err = json.Unmarshal(raw, &doc); err != nil {
 		return Deployment{}, err
@@ -47,7 +49,11 @@ func SelectDeployment(env string) (Deployment, error) {
 	if pinned := os.Getenv("DEPLOYMENT_TARGET_ID"); pinned != "" && pinned != id {
 		return Deployment{}, errors.New("deployment target differs from selected environment")
 	}
-	return Deployment{id, env, t.ClusterProjectID}, nil
+	kubeContext := t.KubeContext
+	if kubeContext == "" && t.Region != "" && t.ClusterName != "" {
+		kubeContext = "gke_" + t.ClusterProjectID + "_" + t.Region + "_" + t.ClusterName
+	}
+	return Deployment{ID: id, Environment: env, Project: t.ClusterProjectID, KubeContext: kubeContext, Namespace: t.Namespace}, nil
 }
 
 func (target Deployment) Open(ctx context.Context) (*platformstate.Store, error) {

@@ -25,7 +25,8 @@ func TestEndpointScope(t *testing.T) {
 		}
 	}
 }
-func TestPostgresUserProjection(t *testing.T) {
+func projectionStore(t *testing.T) *platformstate.Store {
+	t.Helper()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("requires disposable PostgreSQL")
@@ -41,14 +42,29 @@ func TestPostgresUserProjection(t *testing.T) {
 	check(err)
 	pool, err := platformstate.NewPool(ctx, settings, "projection-fixture")
 	check(err)
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	schema := fmt.Sprintf("projection_test_%d", time.Now().UnixNano())
 	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
 	check(err)
-	defer func() { _, e := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(e) }()
+	t.Cleanup(func() {
+		if _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Error(err)
+		}
+	})
 	enc, err := secretstore.NewRootKeyEncryptor("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
 	check(err)
-	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema, Encryptor: enc})
+	return platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema, Encryptor: enc})
+}
+
+func TestPostgresUserProjection(t *testing.T) {
+	db := projectionStore(t)
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	account := platformstate.UserAccountRecord{UID: "u1", Name: "alice", Email: "alice@example.test", CreatedAt: 1000}
 	check(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", CreatedAt: int64(1000), ProvisioningStartedAt: int64(1000)}))
 	check(db.UserAccounts.Create(ctx, account))

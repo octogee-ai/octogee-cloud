@@ -62,9 +62,9 @@ see [`@octogee/core-testing`](https://www.npmjs.com/package/@octogee/core-testin
 | Area | Modules | What it is |
 | --- | --- | --- |
 | Platform state | `platform-state/`, `platform-state/postgres/` | `PlatformStateStore`: users, gateways, assignments, operations, the operations journal, schedule and VM approval ledgers, platform configuration, and the single `PostgresWatch` `LISTEN/NOTIFY` multiplexer in PostgreSQL (with schema migrations, including sticky `agentStoreShardId` migration 36) |
-| Secrets | `secret-store`, `postgres-secret-store`, `secret-manager`, `encryptor`, `cloud-kms-encryptor` | The `SecretStore` the platform writes secrets to: AAD-encrypted rows in PostgreSQL (including encrypted `user_secrets` and Mattermost `personal_token` bound to `${table}:${uid}:${secretId}`) under a root key / Cloud KMS, or Google Secret Manager |
+| Secrets | `postgres-secret-store`, `secret-manager`, `encryptor`, `cloud-kms-encryptor` | The `SecretStore` the platform writes secrets to: AAD-encrypted rows in PostgreSQL (including encrypted `user_secrets` and Mattermost `personal_token` bound to `${table}:${uid}:${secretId}`) under a root key / Cloud KMS, or Google Secret Manager |
 | Chat and git hosts | `channel-host/`, `mattermost/`, `git-host/` | The `ChannelHost` and `GitHost` interfaces, with their Mattermost and Gitea adapters (provisioning itself is owned by `provisioning-service/`) |
-| Identity | `identity-provider`, `operator-token`, `user-identity-provider` | Operator sign-in with Google ID tokens or audience-bound (`FLEET_OPERATOR_TOKEN_AUDIENCE`) operator-key tokens, and the interface a product implements for user sign-in |
+| Identity | `operator-token`, `user-identity-provider` | Signing of audience-bound (`FLEET_OPERATOR_TOKEN_AUDIENCE`) operator-key tokens, and the interface a product implements for user sign-in. The Go fleet controller owns operator sign-in |
 | Admin API | `admin-fleet-router`, `admin-user-router`, `admin-user-directory-router`, `admin-sizing-profile-router`, `admin-shared-pool-router`, `admin-vm-router`, `admin-logs-router` | The Express routers behind the fleet controller's rate-limited `/api/admin` |
 | Agent stores | `agent-store-cells`, `agent-store-*`, `agent-postgres` | Horizontal PostgreSQL agent-store cells (`agent_store_01..N`, ~1,750-user least-loaded allocator), per-slot `octogee_shared_<hash>` roles (preserving `legacyPoolRole` only for draining pre-Wave-1 logins), Go fleet controller login limits of 80 connections per Shared login and 40 per isolated login, sharded credential locks, `CREATE ON DATABASE` revocation on retirement/erasure, inventory, recovery and reset |
 | Fleet operations | `user-migration-v2`, `fleet-migration*`, `fleet-state`, `fleet-signature`, `gateway-rpc`, `gateway-*`, `scheduler-custody` | Single migration engine (`user-migration-v2`, including `<2s` anchor-only Shared-to-Shared fast quiesce), v1 method/path/timestamp-bound HMAC calls (`signFleetHttpRequest` / `verifyFleetHttpRequest` with controller-side 401 legacy retry), gateway releases and restarts |
@@ -93,8 +93,8 @@ Core reads its configuration from the calling service's environment.
 | `SECRET_STORE_BACKEND` | `postgres`, the default, or `secret-manager` |
 | `SECRET_STORE_ROOT_KEY`, `SECRET_STORE_PREVIOUS_ROOT_KEY` | The root key the PostgreSQL secret store encrypts under, and the one a rotation moves from |
 
-`src/platform-state/postgres/connection.ts` and `src/secret-store.ts` read
-them. The platform chart sets them for each service from the
+`src/platform-state/postgres/connection.ts` reads the database variables, and
+the Go package `core/go/secretstore` reads the secret store variables. The platform chart sets them for each service from the
 `platform-state-postgres` Secret and the root key Secret; see
 `charts/octogee/charts/glm-controller/templates/_platform-state.tpl`.
 

@@ -1,5 +1,3 @@
-import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -11,7 +9,6 @@ import {
   platformFiles,
   platformReferenceReport,
   productReferencesOf,
-  reachableSources,
   resolveImport,
   type PlatformBoundaryManifest,
 } from "../lib/platform-boundary.js";
@@ -41,11 +38,9 @@ describe("platform boundary", () => {
       .toBe(resolve(repoRoot, "platform/shared/types/feature-flags.ts"));
     expect(resolveImport("../../core/src/deployment-environment.js", from, repoRoot))
       .toBe(resolve(repoRoot, "platform/core/src/deployment-environment.ts"));
-    expect(resolveImport("@octogee/product-core/customer-hosting", from, repoRoot))
-      .toBe(resolve(repoRoot, "product/core/src/customer-hosting.ts"));
     expect(resolveImport("@octogee/product-shared/types/billing", from, repoRoot))
       .toBe(resolve(repoRoot, "product/shared/types/billing.ts"));
-    expect(resolveImport("@octogee/product-core/not-exported", from, repoRoot)).toBeNull();
+    expect(resolveImport("@octogee/product-shared/types/not-exported", from, repoRoot)).toBeNull();
     expect(resolveImport("@octogee/product-shared/types/billing", resolve(repoRoot, "platform/core/src/index.ts"), repoRoot))
       .toBe(resolve(repoRoot, "product/shared/types/billing.ts"));
     expect(resolveImport("express", from, repoRoot)).toBeNull();
@@ -70,19 +65,6 @@ describe("platform boundary", () => {
       expect(manifest.platformEntrypoints).not.toContain(root);
       expect(report.reached).not.toContain(root);
     }
-  });
-
-  it("keeps the Firestore test store on the product side and out of non-test files", () => {
-    expect(isProductModule("product/core/src/testing/firestore-store/store.ts", manifest.productModules)).toBe(true);
-    expect(isProductModule("product/core/dist/testing/firestore-store/store.js", manifest.productModules)).toBe(true);
-    expect(platformFiles(manifest, repoRoot).filter((file) => file.includes("testing/firestore-store"))).toEqual([]);
-    expect([...reachableSources(manifest.platformEntrypoints, repoRoot)].filter((file) => file.includes("testing/firestore-store"))).toEqual([]);
-    const isTestFile = (file: string) =>
-      /\.spec\.ts$/.test(file) || file.includes("/test-setup/") || file.startsWith("product/core/src/testing/firestore-store/");
-    const importers = execFileSync("git", ["grep", "--recurse-submodules", "-l", "testing/firestore-store", "--", "*.ts", ":!*/dist/*"], { cwd: repoRoot, encoding: "utf8" })
-      .split("\n")
-      .filter((file) => file !== "" && /["']([^"']*testing\/firestore-store[^"']*)["']/.test(readFileSync(resolve(repoRoot, file), "utf8")));
-    expect(importers.filter((file) => !isTestFile(file))).toEqual([]);
   });
 
   it("finds product paths a platform file names by repository path, platform path or parent-relative path", () => {

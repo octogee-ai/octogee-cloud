@@ -2,7 +2,6 @@ package platformstate
 
 import (
 	"context"
-	"maps"
 )
 
 const (
@@ -175,19 +174,6 @@ func (r *ControllerStateRepo) PutSharedPoolScaler(ctx context.Context, state Sha
 		}
 	}
 	return UpdateRecord(ctx, r.session, "controllerState.sharedPoolScaler.put", RecordTarget{Table: scalerTable, Key: []any{sharedPoolScalerID}}, fields, checks)
-}
-
-func (r *ControllerStateRepo) PatchSharedPoolScaler(ctx context.Context, patch map[string]any, fence *SharedPoolScalerFence) error {
-	fields := make(map[string]any, len(patch))
-	maps.Copy(fields, patch)
-	var checks []FenceCheck
-	if fence != nil {
-		checks = append(checks, RevisionFence(fence.Revision)...)
-		if fence.ActionSequence != nil {
-			checks = append(checks, EqualsFence("actionSequence", scalerColActionSeq, *fence.ActionSequence)...)
-		}
-	}
-	return UpdateRecord(ctx, r.session, "controllerState.sharedPoolScaler.patch", RecordTarget{Table: scalerTable, Key: []any{sharedPoolScalerID}}, fields, checks)
 }
 
 func (r *ControllerStateRepo) GetPlatformRelease(ctx context.Context) (*PlatformReleaseRecord, error) {

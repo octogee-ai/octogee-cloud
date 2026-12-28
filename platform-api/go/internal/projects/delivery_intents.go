@@ -37,11 +37,17 @@ type DeliveryIntentsStore interface {
 }
 
 type PostgresDeliveryIntentsStore struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	intents  string
+	handoffs string
 }
 
-func NewPostgresDeliveryIntentsStore(pool *pgxpool.Pool) *PostgresDeliveryIntentsStore {
-	return &PostgresDeliveryIntentsStore{pool: pool}
+func NewPostgresDeliveryIntentsStore(pool *pgxpool.Pool, schema string) *PostgresDeliveryIntentsStore {
+	return &PostgresDeliveryIntentsStore{
+		pool:     pool,
+		intents:  pgx.Identifier{schema, "project_agent_delivery_intents"}.Sanitize(),
+		handoffs: pgx.Identifier{schema, "project_agent_handoffs"}.Sanitize(),
+	}
 }
 
 func (s *PostgresDeliveryIntentsStore) OpenIntent(ctx context.Context, workspaceSlug, projectSlug, kind string, startedAt int64) (*DeliveryIntent, error) {
@@ -50,9 +56,9 @@ func (s *PostgresDeliveryIntentsStore) OpenIntent(ctx context.Context, workspace
 	}
 	var out DeliveryIntent
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO platform.project_agent_delivery_intents (workspace_slug, project_slug, kind, started_at, post_attempted)
+		INSERT INTO `+s.intents+` AS intent (workspace_slug, project_slug, kind, started_at, post_attempted)
 		VALUES ($1, $2, $3, $4, false)
-		ON CONFLICT (workspace_slug, project_slug, kind) DO UPDATE SET started_at = platform.project_agent_delivery_intents.started_at
+		ON CONFLICT (workspace_slug, project_slug, kind) DO UPDATE SET started_at = intent.started_at
 		RETURNING workspace_slug, project_slug, kind, started_at, post_attempted, recovery_before
 	`, workspaceSlug, projectSlug, kind, startedAt).Scan(
 		&out.WorkspaceSlug, &out.ProjectSlug, &out.Kind, &out.StartedAt, &out.PostAttempted, &out.RecoveryBefore,
@@ -68,7 +74,7 @@ func (s *PostgresDeliveryIntentsStore) MarkPostAttempted(ctx context.Context, wo
 		return errors.New("delivery intents pool unavailable")
 	}
 	_, err := s.pool.Exec(ctx, `
-		UPDATE platform.project_agent_delivery_intents SET post_attempted = true,recovery_before = NULL
+		UPDATE `+s.intents+` SET post_attempted = true,recovery_before = NULL
 		WHERE workspace_slug = $1 AND project_slug = $2 AND kind = $3
 	`, workspaceSlug, projectSlug, kind)
 	return err
@@ -81,7 +87,7 @@ func (s *PostgresDeliveryIntentsStore) ReadIntent(ctx context.Context, workspace
 	var out DeliveryIntent
 	err := s.pool.QueryRow(ctx, `
 		SELECT workspace_slug, project_slug, kind, started_at, post_attempted, recovery_before
-		FROM platform.project_agent_delivery_intents
+		FROM `+s.intents+`
 		WHERE workspace_slug = $1 AND project_slug = $2 AND kind = $3
 	`, workspaceSlug, projectSlug, kind).Scan(
 		&out.WorkspaceSlug, &out.ProjectSlug, &out.Kind, &out.StartedAt, &out.PostAttempted, &out.RecoveryBefore,
@@ -104,10 +110,11 @@ func (s *PostgresDeliveryIntentsStore) WriteHandoff(ctx context.Context, h Proje
 		return err
 	}
 	_, err = s.pool.Exec(ctx, `
-		INSERT INTO platform.project_agent_handoffs (workspace_slug, project_slug, generation, message, identity)
+		INSERT INTO `+s.handoffs+` AS handoff (workspace_slug, project_slug, generation, message, identity)
 		VALUES ($1, $2, $3, $4, $5::jsonb)
 		ON CONFLICT (workspace_slug, project_slug) DO UPDATE
 		SET generation = EXCLUDED.generation, message = EXCLUDED.message, identity = EXCLUDED.identity
+		WHERE handoff.generation <= EXCLUDED.generation
 	`, h.WorkspaceSlug, h.ProjectSlug, h.Generation, h.Message, string(raw))
 	return err
 }
@@ -120,7 +127,7 @@ func (s *PostgresDeliveryIntentsStore) ReadHandoff(ctx context.Context, workspac
 	var raw []byte
 	err := s.pool.QueryRow(ctx, `
 		SELECT workspace_slug, project_slug, generation, message, identity
-		FROM platform.project_agent_handoffs
+		FROM `+s.handoffs+`
 		WHERE workspace_slug = $1 AND project_slug = $2
 	`, workspaceSlug, projectSlug).Scan(
 		&out.WorkspaceSlug, &out.ProjectSlug, &out.Generation, &out.Message, &raw,
@@ -202,7 +209,7 @@ func (m *MemoryDeliveryIntentsStore) ReadHandoff(_ context.Context, ws, proj str
 }
 
 func (s *PostgresDeliveryIntentsStore) SetRecoveryCursor(ctx context.Context, target DeliveryIntent, before string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE platform.project_agent_delivery_intents SET recovery_before=$5 WHERE workspace_slug=$1 AND project_slug=$2 AND kind=$3 AND started_at=$4`, target.WorkspaceSlug, target.ProjectSlug, target.Kind, target.StartedAt, before)
+	_, err := s.pool.Exec(ctx, `UPDATE `+s.intents+` SET recovery_before=$5 WHERE workspace_slug=$1 AND project_slug=$2 AND kind=$3 AND started_at=$4`, target.WorkspaceSlug, target.ProjectSlug, target.Kind, target.StartedAt, before)
 	return err
 }
 func (m *MemoryDeliveryIntentsStore) SetRecoveryCursor(_ context.Context, target DeliveryIntent, before string) error {

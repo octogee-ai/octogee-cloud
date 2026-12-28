@@ -127,6 +127,18 @@ func exerciseActivityLedger(t *testing.T, db *platformstate.Store) {
 	}
 	update := map[string]any{"eventKey": key, "leaseToken": "wrong", "now": 1001}
 	check("commit", update, 409, "receipt_leased")
+	input["now"] = 31000
+	recovered := call("gw1", "claim", claim)
+	var again struct {
+		Recovered bool
+		Receipt   struct{ LeaseToken string }
+	}
+	if recovered.Code != 200 || json.Unmarshal(recovered.Body.Bytes(), &again) != nil || !again.Recovered || again.Receipt.LeaseToken == lease {
+		t.Fatalf("claim after the lease expired: %d %s", recovered.Code, recovered.Body)
+	}
+	update["leaseToken"] = lease
+	check("commit", update, 409, "receipt_leased")
+	lease = again.Receipt.LeaseToken
 	update["leaseToken"] = lease
 	update["attachment"] = map[string]any{"state": "uploaded", "fileId": "file", "filename": "a.txt", "uploadId": "upload", "sha256": key, "byteLength": 4}
 	check("attachment", update, 204, "")
