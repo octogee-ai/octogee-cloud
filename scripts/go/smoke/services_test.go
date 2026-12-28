@@ -30,6 +30,9 @@ type services struct {
 	ticket  func(object)                                     // changes an Activity ticket
 	open    func(resource string, revoked bool) bool         // access that is not refused
 	alter   func(resource, reader string, moved bool, v any) // changes what the reader gets
+	write   func(attempt int) (refused int, pushed bool)     // refuses a file write, perhaps because of another push
+	writes  int
+	pushes  int
 }
 
 type request struct {
@@ -123,7 +126,20 @@ func (c *cluster) serve() {
 				}
 				return 200, c.altered("repository", r.user, object{"private": true, "default_branch": "main", "permissions": object{"pull": true, "push": true, "admin": r.user == r.PathValue("owner")}})
 			},
+			"GET /api/v1/repos/{owner}/{project}/branches/main": func(r request) (int, any) {
+				return 200, object{"commit": object{"id": fmt.Sprintf("%040d", c.pushes)}}
+			},
 			"POST /api/v1/repos/{owner}/{project}/contents/{file}": func(r request) (int, any) {
+				c.writes++
+				if c.write != nil {
+					refused, pushed := c.write(c.writes)
+					if pushed {
+						c.pushes++
+					}
+					if refused != 0 {
+						return refused, object{"message": fmt.Sprintf("write %d is rejected", c.writes)}
+					}
+				}
 				c.project(r.PathValue("project")).file = r.text("content")
 				return 201, object{"commit": object{"sha": commit}}
 			},

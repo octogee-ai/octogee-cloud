@@ -57,3 +57,32 @@ func TestATeammateHasProjectAccessOnlyWhileInvited(t *testing.T) {
 		})
 	}
 }
+
+func TestTheOwnersWriteSurvivesOnlyAConcurrentPush(t *testing.T) {
+	for name, tc := range map[string]struct {
+		write  func(attempt int) (int, bool)
+		writes int
+		want   string // the refusal that ends the smoke
+	}{
+		"pushes during two writes": {func(attempt int) (int, bool) { return []int{403, 500, 0}[attempt-1], attempt < 3 }, 3, ""},
+		"a refusal without a push": {func(int) (int, bool) { return 403, false }, 1, "returned HTTP 403: {\"message\":\"write 1 is rejected\"}"},
+		"an outage without a push": {func(int) (int, bool) { return 500, false }, 1, "returned HTTP 500: {\"message\":\"write 1 is rejected\"}"},
+		"another kind of refusal":  {func(int) (int, bool) { return 422, true }, 1, "returned HTTP 422: {\"message\":\"write 1 is rejected\"}"},
+		"a push during each write": {func(int) (int, bool) { return 403, true }, 3, "returned HTTP 403: {\"message\":\"write 3 is rejected\"}"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := newCluster(t)
+			c.env["OCTOGEE_KIND_ISOLATED_TEAMMATE"] = "ada"
+			c.write = tc.write
+			if result := c.smoke(isolatedSmoke); tc.want == "" {
+				result.Succeeded(t)
+			} else {
+				result.Refused(t, tc.want)
+			}
+			if c.writes != tc.writes {
+				t.Errorf("wrote %d times, want %d", c.writes, tc.writes)
+			}
+		})
+	}
+}
