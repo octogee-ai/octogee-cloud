@@ -36,7 +36,7 @@ func newSQLInstance(t *testing.T, id string) *sqlInstance {
 	for _, name := range []string{at.CloudSQL.MattermostPasswordSecret, at.CloudSQL.GiteaPasswordSecret, at.CloudSQL.ConnectionNameSecret} {
 		s.secrets[at.CloudSQL.ProjectID+"/"+name] = nil
 	}
-	s.bindings[at.CloudSQL.ProjectID+"/"+at.CloudSQL.GiteaPasswordSecret] = []string{"serviceAccount:octogee-release-" + at.Environment + "@control-plane.iam.gserviceaccount.com roles/secretmanager.secretAccessor"}
+	s.bindings[at.CloudSQL.ProjectID+"/"+at.CloudSQL.GiteaPasswordSecret] = []string{"serviceAccount:octogee-release-" + at.Environment + "@example.iam.gserviceaccount.com roles/secretmanager.secretAccessor"}
 	return s
 }
 
@@ -101,7 +101,7 @@ func (s *sqlInstance) setup(t *testing.T, args ...string) scripttest.Result {
 	targets := filepath.Join(t.TempDir(), "targets.json")
 	write(t, targets, string(raw))
 	controlPlane := filepath.Join(t.TempDir(), "variables.tf")
-	write(t, controlPlane, "variable \"project_id\" {\n  default = \"control-plane\"\n}\n")
+	write(t, controlPlane, "variable \"project_id\" {\n  default = \"example\"\n}\n")
 	return scripttest.Script{Path: "scripts/setup-cloud-sql.sh", Args: append([]string{"--target=" + s.id}, args...),
 		Env:   map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": targets, "OCTOGEE_CONTROL_PLANE_VARIABLES": controlPlane},
 		Tools: tools{"go": goBuild(t), "gcloud": s.gcloud(t), "sleep": func(call) reply { return reply{} }}}.Run(t)

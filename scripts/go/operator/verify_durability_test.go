@@ -32,13 +32,13 @@ func newDurable() *durable {
 	}
 	d := &durable{
 		registry: object{"activeTargets": object{"prod": "prod-central", "test": "test-central"},
-			"targets": object{"prod-central": at("active", "live"), "test-central": at("active", "trial"), "old": at("frozen", "retired")}},
+			"targets": object{"prod-central": at("active", "first"), "test-central": at("active", "second"), "old": at("frozen", "retired")}},
 		schedule: object{"name": "octogee-central-pvc-daily", "region": computeAPI, "snapshotSchedulePolicy": object{
 			"schedule": object{"dailySchedule": object{"daysInCycle": 1, "startTime": "08:00"}}, "snapshotProperties": object{"storageLocations": []string{"us-central1"}},
 			"retentionPolicy": object{"maxRetentionDays": 14, "onSourceDiskDelete": "APPLY_RETENTION_POLICY"}}},
 		claims: map[string]map[string]any{}, volumes: map[string]map[string]any{}, disks: map[string][]string{},
 	}
-	for _, namespace := range []string{"live", "trial"} {
+	for _, namespace := range []string{"first", "second"} {
 		for _, claim := range []string{"gitea-shared-storage", "mattermost-data"} {
 			id := namespace + "-" + claim
 			d.claims[namespace+"/"+claim] = object{"metadata": object{"namespace": namespace, "name": claim}, "spec": object{"volumeName": "pv-" + id}, "status": object{"phase": "Bound"}}
@@ -74,6 +74,7 @@ func (d *durable) verify(t *testing.T, fromEnvironment bool) scripttest.Result {
 		}
 		return scripttest.Out(string(raw))
 	}
+	cluster := deploymentTarget{ClusterProjectID: "platform", Region: "us-central1", ClusterName: "main"}
 	targets := filepath.Join(t.TempDir(), "targets.json")
 	raw, err := json.Marshal(d.registry)
 	if err != nil {
@@ -83,7 +84,7 @@ func (d *durable) verify(t *testing.T, fromEnvironment bool) scripttest.Result {
 	run := scripttest.Script{Path: "scripts/ops/verify-active-target-durability.sh", Args: []string{"--targets-file=" + targets}, Tools: tools{
 		"kubectl": func(c call) reply {
 			words := operands(c, "-o")
-			if c.Flag("--context") != "gke_platform_us-central1_main" {
+			if c.Flag("--context") != cluster.context() {
 				t.Errorf("reached another cluster: %s", c)
 			}
 			if words[1] == "pvc" {
@@ -113,7 +114,7 @@ func (d *durable) verify(t *testing.T, fromEnvironment bool) scripttest.Result {
 
 func TestActiveTargetsAreBackedUpAndPaged(t *testing.T) {
 	t.Parallel()
-	const claim, alerts = "live/gitea-shared-storage", "workload alert scope does not cover active targets"
+	const claim, alerts = "first/gitea-shared-storage", "workload alert scope does not cover active targets"
 	for name, tc := range map[string]struct {
 		arrange         func(*durable)
 		fromEnvironment bool
@@ -131,9 +132,9 @@ func TestActiveTargetsAreBackedUpAndPaged(t *testing.T) {
 		}, reason: "snapshot schedule is unsafe"},
 		"unbound claim": {arrange: func(d *durable) { d.claims[claim]["status"] = object{"phase": "Pending"} }, reason: "is not bound: " + claim},
 		"another claim's": {arrange: func(d *durable) {
-			d.volumes["pv-live-mattermost-data"]["spec"].(object)["claimRef"] = object{"namespace": "trial", "name": "mattermost-data"}
+			d.volumes["pv-first-mattermost-data"]["spec"].(object)["claimRef"] = object{"namespace": "second", "name": "mattermost-data"}
 		}, reason: "not the exact durable GCE PD claim"},
-		"no snapshots": {arrange: func(d *durable) { d.disks["disk-trial-mattermost-data"] = nil }, reason: "disk-trial-mattermost-data lacks required snapshot schedule"},
+		"no snapshots": {arrange: func(d *durable) { d.disks["disk-second-mattermost-data"] = nil }, reason: "disk-second-mattermost-data lacks required snapshot schedule"},
 		"region not paged": {arrange: func(d *durable) {
 			d.query(func(q string) string { return strings.Replace(q, "us-central1", "us-west1", 1) })
 		}, reason: alerts},
