@@ -1,2 +1,0 @@
-image: registry.k8s.io/example/controller:v1.2.3
-uses: actions/checkout@0123456789abcdef0123456789abcdef01234567

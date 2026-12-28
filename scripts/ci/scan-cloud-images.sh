@@ -54,7 +54,7 @@ summarize() {
 }
 
 failed=0
-while IFS=$'\t' read -r name reference; do
+while IFS=$'\t' read -r -u 3 name reference; do
   report="$reports/$name.trivy.json"
   if ! scan --output "$report" "$reference" ||
     ! trivy convert --format cyclonedx --output "$reports/$name.cdx.json" "$report"; then
@@ -73,5 +73,5 @@ while IFS=$'\t' read -r name reference; do
       failed=1
     fi
   fi
-done <<< "$targets"
+done 3<<< "$targets"
 exit "$failed"

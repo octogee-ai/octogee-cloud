@@ -278,8 +278,9 @@ During a rolling replacement both Shared pods connect as the same PostgreSQL log
 
 Credential refresh and assigned Shared replacement upgrade the old managed limits of 16 and 40. The controller checks the slot owner and adjusts the limit before handoff even when the gateway reuses its existing Secret. A zero-connection hold or a custom limit below 40 blocks handoff before the controller pauses builders. Other tighter custom limits stay in place and can still constrain busy replacements.
 
-The platform needs no Firebase project. `scripts/__tests__/firebase-reach.spec.ts`
-fails if a platform entrypoint loads the Firebase SDK.
+The platform needs no Firebase project. The repository check in
+`scripts/go/internal/repocheck` fails if a platform source file loads the
+Firebase SDK.
 
 ## Who authenticates how
 
