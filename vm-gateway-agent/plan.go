@@ -28,6 +28,7 @@ const (
 	CAFile                                   = "ca.crt"
 	HostDesktopControlSecretDir              = "/run/octogee-desktop-control"
 	GatewayEdgeDesktopControlSecretDir       = "/var/run/secrets/octogee-desktop-control"
+	HostSudoGrantSocketDir                   = "/run/octogee-stepup"
 	olderPlatformSlugEnv                     = "GATEWAY_BUILDER_SLUG"
 	olderPlatformOwnerEnv                    = "GATEWAY_OWNER_UID"
 	x11ShmBytes                        int64 = 256 * 1024 * 1024
@@ -446,7 +447,10 @@ func containerBinds(
 		binds = append(binds, HostDesktopControlSecretDir+":"+HostDesktopControlSecretDir+":ro")
 	}
 	if edgeService {
-		binds = append(binds, HostDesktopControlSecretDir+":"+GatewayEdgeDesktopControlSecretDir+":ro")
+		binds = append(binds,
+			HostDesktopControlSecretDir+":"+GatewayEdgeDesktopControlSecretDir+":ro",
+			HostSudoGrantSocketDir+":"+HostSudoGrantSocketDir+":ro",
+		)
 	}
 	if desktopService {
 		binds = append(binds, GatewayDesktopRuntimeDir+":"+GatewayDesktopRuntimeDir, "/tmp/.X11-unix:/tmp/.X11-unix:ro")

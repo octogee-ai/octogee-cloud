@@ -81,9 +81,15 @@ func TestPlanBundle(t *testing.T) {
 		if !hasK8s || edge.Config.HostConfig.RestartPolicy.Name != "on-failure" {
 			t.Fatalf("unexpected edge: %+v", edge)
 		}
-		edgeBinds := strings.Join(*edge.Config.HostConfig.Binds, ",")
-		if !strings.Contains(edgeBinds, "/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro") {
-			t.Fatalf("edge missing desktop control secret bind: %s", edgeBinds)
+		for _, svc := range plan.Services {
+			for _, bind := range []string{
+				"/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro",
+				"/run/octogee-stepup:/run/octogee-stepup:ro",
+			} {
+				if got, want := slices.Contains(*svc.Config.HostConfig.Binds, bind), svc.Name == edge.Name; got != want {
+					t.Fatalf("%s has bind %s = %v, want %v", svc.Name, bind, got, want)
+				}
+			}
 		}
 	})
 

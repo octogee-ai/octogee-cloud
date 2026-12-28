@@ -438,6 +438,14 @@ func New(cfg Config) (*Server, error) {
 		})
 	}
 
+	sudoHTTP := vmroutes.NewVMSudoRouter(vmroutes.SudoRouterOptions{
+		SocketPath:    vmroutes.SudoGrantSocketPath,
+		Getenv:        getenv,
+		ResolveAccess: adminResolver,
+		AuthMW:        authenticated(auth.UserRequestLimit{Method: http.MethodGet, Path: "/sudo", Limit: 180}, auth.UserRequestLimit{Method: http.MethodPost, Path: "/sudo/authorize", Limit: 60}),
+		Log:           func(msg string, meta map[string]any) { logger.Warn(msg, meta) },
+	}).Handler(gatewayIDFromContext)
+
 	egHTTP := cfg.VMEgressHandler
 	if egHTTP == nil {
 		egHTTP = egRouter.Handler(gatewayIDFromContext)
@@ -1024,6 +1032,9 @@ func New(cfg Config) (*Server, error) {
 					return
 				case strings.HasPrefix(sub, "/passkeys"):
 					pkHTTP.ServeHTTP(w, r2)
+					return
+				case strings.HasPrefix(sub, "/sudo"):
+					sudoHTTP.ServeHTTP(w, r2)
 					return
 				case strings.HasPrefix(sub, "/sessions"):
 					sessHTTP.ServeHTTP(w, r2)
