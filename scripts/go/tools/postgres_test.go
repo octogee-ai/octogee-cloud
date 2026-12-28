@@ -19,6 +19,10 @@ const run = childProcess.execFileSync;
 childProcess.execFileSync = (command, args, options) => run(command === process.execPath ? "node" : basename(command), args, {
   ...options, env: { ...(options.env ?? process.env), PATH: process.env.PATH, COMMAND: command },
 });
+childProcess.spawn = (...started) => {
+  childProcess.execFileSync(...started);
+  return { on() {}, unref() {}, kill() {} };
+};
 syncBuiltinESMExports();
 process.getuid = () => Number(process.env.USER_ID);`
 
@@ -26,7 +30,7 @@ type database struct {
 	args                   []string
 	user                   string
 	role, scheduler, cache string
-	fails                  string
+	fails, log             string
 }
 
 type databaseRun struct {
@@ -57,9 +61,17 @@ func checkDatabase(t *testing.T, change func(*database)) databaseRun {
 	config := func(call scripttest.Call) string {
 		return filepath.Join(call.Args[slices.Index(call.Args, "-D")+1], "postgresql.conf")
 	}
+	logged := func(text string) {
+		path := filepath.Join(run.directory, "server.log")
+		before, _ := os.ReadFile(path)
+		nodetest.Write(t, path, string(before)+text, 0o600)
+	}
 	var handle func(scripttest.Call) scripttest.Reply
 	handle = func(call scripttest.Call) scripttest.Reply {
 		line := call.String()
+		if strings.Contains(line, "go test") {
+			logged(strings.ReplaceAll(setup.log, "SUITE", call.Dir))
+		}
 		if setup.fails != "" && strings.Contains(line, setup.fails) {
 			return scripttest.Fail("stopped")
 		}
@@ -78,6 +90,7 @@ func checkDatabase(t *testing.T, change func(*database)) databaseRun {
 			run.directory = filepath.Dir(filepath.Dir(config(call)))
 		case "pg_ctl":
 			if !call.Has("stop") {
+				logged("")
 				run.configs = append(run.configs, nodetest.Read(t, config(call)))
 			}
 		case "psql":
@@ -156,7 +169,7 @@ func TestRunsEveryDatabaseSuiteOnAPrivateServer(t *testing.T) {
 	if roles := run.Matching("CREATE ROLE octogee_ci_admin"); len(roles) != 1 || !strings.Contains(roles[0].String(), "NOSUPERUSER NOCREATEDB CREATEROLE") {
 		t.Errorf("the suites run as %v", roles)
 	}
-	if len(run.configs) != 1 || !strings.Contains(run.configs[0], "max_locks_per_transaction = 64\n") || !strings.Contains(run.configs[0], "listen_addresses = ''") {
+	if len(run.configs) != 1 || !strings.Contains(run.configs[0], "max_locks_per_transaction = 64\n") || !strings.Contains(run.configs[0], "log_lock_waits = on\n") || !strings.Contains(run.configs[0], "listen_addresses = ''") {
 		t.Errorf("the server was configured with %q", run.configs)
 	}
 }
@@ -209,6 +222,36 @@ func TestReportsEveryDatabaseFailureAndStillStopsTheServer(t *testing.T) {
 				run.Ordered(t, "^TestNativeState", "DROP DATABASE IF EXISTS octogee_ci_pin_roll", "DROP ROLE IF EXISTS octogee_ci_gateway")
 			}
 		})
+	}
+}
+
+func TestShowsLockWaitsOnlyForTheFailedSuite(t *testing.T) {
+	const at = "2026-01-02 03:04:05.678 UTC "
+	log := at + "[7] LOG:  process 7 still waiting for ShareLock on transaction 9 after 1000.1 ms\n" +
+		at + "[7] DETAIL:  Process holding the lock: 8. Wait queue: 7.\n" +
+		at + "[7] STATEMENT:  UPDATE stores\n\t   SET directory='SUITE'\n" +
+		at + "[9] LOG:  lock wait: process 7 has waited 5 s for process 8 (example, idle in transaction), whose last query is: ALTER ROLE a PASSWORD 'it''s-secret'\n" +
+		at + "[7] ERROR:  canceling statement due to lock timeout\n" +
+		at + "[7] STATEMENT:  SELECT dblink('postgresql://a:secret@example/b')\n" +
+		at + "[6] ERROR:  relation \"unrelated\" does not exist\n" + at + "[6] STATEMENT:  SELECT unrelated\n"
+	locks := func(d *database) { d.args, d.log = []string{"--only=go-other"}, log }
+	passed := checkDatabase(t, locks)
+	if output := passed.Succeeded(t).Output(); output != "" {
+		t.Errorf("a passing run printed %s", output)
+	}
+	failed := checkDatabase(t, func(d *database) { locks(d); d.fails = "./cmd/octogee-api" })
+	failed.Refused(t, "Go platform API PostgreSQL integration failed. PostgreSQL lock waits:",
+		"process 7 still waiting for ShareLock", "Process holding the lock: 8", "UPDATE stores SET directory='"+scripttest.Path("platform-api/go")+"'",
+		"has waited 5 s for process 8 (example, idle in transaction), whose last query is: ALTER ROLE a PASSWORD [redacted]", "canceling statement due to lock timeout", "SELECT dblink('[redacted]")
+	if output := failed.Output(); strings.Contains(output, "secret") || strings.Contains(output, "unrelated") || strings.Contains(output, scripttest.Path("core/go")) {
+		t.Errorf("the failed run printed %s", output)
+	}
+	long := checkDatabase(t, func(d *database) {
+		locks(d)
+		d.fails, d.log = "./cmd/octogee-api", strings.Repeat(log, 100)
+	})
+	if lines := strings.Count(long.Stderr, at); lines != 200 {
+		t.Errorf("printed %d lines", lines)
 	}
 }
 
