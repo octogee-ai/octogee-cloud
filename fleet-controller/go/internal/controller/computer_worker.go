@@ -65,7 +65,7 @@ func (c *computerChange) guard(ctx context.Context, write computerWrite) error {
 		if e != nil {
 			return e
 		}
-		if root == nil && !c.force || root != nil && (root.GatewayClass != "isolated" || value(root.OwnerUID) != c.uid || root.DesiredStatus != "paused" && root.DesiredStatus != "retired" || root.RuntimeRestartFence != nil || root.RetirementClaim != nil) {
+		if root == nil && !c.force || root != nil && (root.GatewayClass != "isolated" || value(root.OwnerUID) != c.uid || root.DesiredStatus != "paused" && root.DesiredStatus != "retired" || root.RuntimeRestartFence != nil || root.RetirementClaim != nil && !c.force) {
 			return errComputerChanged
 		}
 		rt, e := tx.FleetRegistry.Get(ctx, c.id)
@@ -81,6 +81,11 @@ func (c *computerChange) guard(ctx context.Context, write computerWrite) error {
 		}
 		if !adminapi.ValidRebuildDisk(u.Home.HomeDisk) || u.Home.HomeDisk["projectId"] != c.d.env["GATEWAY_COMPUTE_PROJECT_ID"] {
 			return errComputerChanged
+		}
+		if root != nil && root.RetirementClaim != nil {
+			if e := adminapi.DetachedComputer(ctx, tx, u); e != nil {
+				return e
+			}
 		}
 		record := u.Home.Computer
 		spec, recovery := nestedMap(record, "vmSpec"), nestedMap(record, "bootRecovery")

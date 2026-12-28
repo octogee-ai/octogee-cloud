@@ -12,6 +12,34 @@ import (
 // or stopped computer. The next update may boot that guest again, whichever
 // release the timed-out one left installed. It never permits a customer wake.
 func RolledBackPrewarm(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, now int64) (*platformstate.OperationRecord, error) {
+	return rolledBackPrewarm(ctx, tx, root, rt, owner, now, "")
+}
+
+// RolledBackBeforeRetirement returns the timed-out update that last touched a
+// computer before its gateway was claimed for retirement. The claim replaces
+// the gateway's status and last writer, so it judges the gateway without it.
+func RolledBackBeforeRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord) (*platformstate.OperationRecord, error) {
+	claim := root.RetirementClaim
+	id := asString(claim["operationId"])
+	ops, err := tx.Journal.ListOperationsByGateway(ctx, root.GatewayID, 0)
+	if err != nil {
+		return nil, err
+	}
+	var last *platformstate.OperationRecord
+	for i, op := range ops {
+		if op.ID != id && op.StartedAt != nil && (last == nil || *op.StartedAt > *last.StartedAt) {
+			last = &ops[i]
+		}
+	}
+	if last == nil || last.CompletedAt == nil || rollbackNumber(rt.VM["startedAt"]) > *last.CompletedAt {
+		return nil, nil
+	}
+	parked := *root
+	parked.DesiredStatus, parked.UpdatedBy, parked.RetirementClaim = asString(claim["previousDesiredStatus"]), last.ID, nil
+	return rolledBackPrewarm(ctx, tx, &parked, rt, owner, rollbackNumber(claim["claimedAt"]), id)
+}
+
+func rolledBackPrewarm(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, now int64, retirement string) (*platformstate.OperationRecord, error) {
 	if rt == nil || !ParkedCandidate(root, owner, owner.UID) || !CurrentBuilderHome(root, rt, owner) ||
 		owner.OpenClaw.ManagedBy == "operator" || strings.HasPrefix(root.Allocation.LeaseID, "operator-") ||
 		root.DesiredStatus != "paused" || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || rt.Release != root.DesiredRelease ||
@@ -65,7 +93,7 @@ func RolledBackPrewarm(ctx context.Context, tx *platformstate.Store, root *platf
 		return nil, err
 	}
 	for _, other := range ops {
-		if other.ID != op.ID && other.StartedAt != nil && (other.CompletedAt == nil || *other.CompletedAt > *op.StartedAt) {
+		if other.ID != op.ID && other.ID != retirement && other.StartedAt != nil && (other.CompletedAt == nil || *other.CompletedAt > *op.StartedAt) {
 			return nil, nil
 		}
 	}
