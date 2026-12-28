@@ -103,7 +103,7 @@ func step(c call) string { return changing.ReplaceAllString(c.String(), "") }
 func (l *live) run(t *testing.T, stdin string, args ...string) scripttest.Result {
 	t.Helper()
 	return scripttest.Script{Path: filepath.Join(l.root, "scripts/teardown-env.sh"), Args: append([]string{"--env=test"}, args...), Stdin: stdin, Dir: l.root,
-		Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": scripttest.Path("core/src/fixtures/deployment-targets.json"), "PATH": cmp.Or(l.path, os.Getenv("PATH"))}, Tools: l.tools}.Run(t)
+		Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": scripttest.Path("scripts/go/testdata/deployment-targets.json"), "PATH": cmp.Or(l.path, os.Getenv("PATH"))}, Tools: l.tools}.Run(t)
 }
 
 func (l *live) kubectl(t *testing.T) func(call) reply {

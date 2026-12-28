@@ -678,7 +678,7 @@ run_agent_store_reset_job() {
     || die "target KSA octogee-api has no Workload Identity credential for the agent store reset"
 
   kubectl create configmap "$name" -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" \
-    --from-file=agent-store-reset.sql="$REPO_DIR/core/src/agent-store-reset.sql" >/dev/null \
+    --from-file=agent-store-reset.sql="$REPO_DIR/scripts/ops/agent-store-reset.sql" >/dev/null \
     || die "could not stage the agent store reset for $database"
 
   if ! cat <<YAML | kubectl apply -f - --context "$K8S_CONTEXT" >/dev/null; then

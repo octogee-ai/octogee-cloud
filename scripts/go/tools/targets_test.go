@@ -14,7 +14,7 @@ import (
 const (
 	loader   = "scripts/lib/deployment-target.sh"
 	resolver = "scripts/distribution/deployment-target.sh"
-	registry = "core/src/fixtures/deployment-targets.json"
+	registry = "scripts/go/testdata/deployment-targets.json"
 )
 
 func targetTools(t *testing.T) map[string]string {

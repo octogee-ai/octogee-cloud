@@ -462,7 +462,7 @@ function configuredDeploymentTargets(env: NodeJS.ProcessEnv): DeploymentTargetsD
   const configured = env[DEPLOYMENT_TARGETS_ENV]?.trim();
   if (configured) return loadDeploymentTargetsDocument(configured);
   return (globalThis as InstalledTargetsHost)[INSTALLED_TARGETS_SLOT]
-    ?? loadDeploymentTargetsDocument(fileURLToPath(new URL("./deployment-targets.json", import.meta.url)));
+    ?? loadDeploymentTargetsDocument(fileURLToPath(new URL("../go/deploymenttarget/deployment-targets.json", import.meta.url)));
 }
 
 export function loadDeploymentTargetsDocument(path: string): DeploymentTargetsDocument {

@@ -5,7 +5,7 @@ useDefault = true
 description = "SHA-256 fingerprints of pinned PostgreSQL catalog expressions"
 targetRules = ["generic-api-key"]
 condition = "AND"
-paths = ['''(^|/)core/(src|dist)/agent-store-routines\.json$''']
+paths = ['''(^|/)(core/(src|dist)|fleet-controller/go/catalogs)/agent-store-routines\.json$''']
 regexTarget = "line"
 regexes = ['''^\s*"(constraint|default|index):[a-z0-9_]+:[a-z0-9_]+": "[a-f0-9]{64}",?$''']
 

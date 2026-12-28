@@ -121,7 +121,7 @@ build-info for core, Codex, Parallel and Mattermost alike.
 - The gateway base image build (`gateway/Dockerfile.base`) installs the staged
   archives and fails unless the bundled Codex and Parallel plugins install from
   the staged OpenClaw package and carry its version.
-- The `go-postgres-fleet` check qualifies `core/src/agent-store-routines.json` and `core/src/builder-state-routines.json` against
+- The `go-postgres-fleet` check qualifies `fleet-controller/go/catalogs/agent-store-routines.json` and `builder-state-routines.json` against
   `sourceSha` (`scripts/ci/core-postgres.mjs`) and fails on drift.
 - Kind smoke installs the resulting images and runs the shared and isolated
   gateway smokes.
@@ -335,7 +335,7 @@ directly from `gs://octogee-openclaw-fork` and verifies the SHA-256 hashes from
   missing nested npm fails the build), then builds the real Linux
   `openclaw-full-plugin-installer` target of `gateway/Dockerfile.base`.
 - **postgres** starts PostgreSQL 16 with pgvector 0.8.7 and the restricted
-  `gateway_user` role, qualifies `core/src/agent-store-routines.json` and `core/src/builder-state-routines.json` from the
+  `gateway_user` role, qualifies `fleet-controller/go/catalogs/agent-store-routines.json` and `builder-state-routines.json` from the
   native DDL that `qualify-store-catalog emit-ddl` in `fleet-controller/go` extracts
   from the checkout, which must be clean at `--source-sha`, and then runs the
   state pin roll. The oldest retained
@@ -344,7 +344,7 @@ directly from `gs://octogee-openclaw-fork` and verifies the SHA-256 hashes from
   `e9c9cd30`, `openclaw-fork-ff0f8c62.tgz#1794261747834210`). The build uploads
   both qualified catalogs as artifacts under
   `gs://octogee-ci-source/openclaw-refresh/<sha12>/postgres-artifacts/`.
-  Commit both catalogs even when only `sourceSha` changes. Rebuild `core/` and the Fleet controller.
+  Commit both catalogs even when only `sourceSha` changes. Rebuild the Fleet controller.
   The state catalog covers first-use tables and applies only to the Builder global store.
 
 The pin roll installs the old and new builds in their own npm prefixes and runs

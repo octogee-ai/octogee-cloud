@@ -20,7 +20,7 @@ type qualification struct {
 func qualifying(t *testing.T) qualification {
 	t.Helper()
 	root := t.TempDir()
-	copyTree(t, root, ".dockerignore", "package.json", "core/go", "core/src", "gateway", "fleet-controller/go")
+	copyTree(t, root, ".dockerignore", "package.json", "core/go", "gateway", "fleet-controller/go")
 	checkout, commit := repository(t, map[string]string{"package.json": `{"version":"` + version + `"}`})
 	nodetest.Write(t, filepath.Join(root, pinFile), nodetest.JSON(t, object{
 		"sourceSha": commit, "openclawObject": "openclaw-fork-aaaaaaaa.tgz", "openclawSha256": hash("a"), "mattermostObject": "openclaw-mattermost-bbbbbbbb.tgz", "mattermostSha256": hash("b"),
@@ -72,7 +72,7 @@ func TestQualifiesTheExactBuildWithEverythingItsStepsRead(t *testing.T) {
 		files         []string
 	}{
 		"installer": {installer, map[string]string{"_OPENCLAW_SHA256": hash("a"), "_MATTERMOST_SHA256": hash("b"), "_VERSION": version}, []string{".dockerignore", "gateway/Dockerfile.base"}},
-		"postgres":  {postgres, pinned, []string{"native-ddl.json", "core/go/go.mod", "core/src/builder-state-routines.json", "core/src/agent-store-routines.json", tooling + "/current.json", "fleet-controller/go/cmd/qualify-store-catalog/main.go", "gateway/openclaw.isolated.template.json"}},
+		"postgres":  {postgres, pinned, []string{"native-ddl.json", "core/go/go.mod", "fleet-controller/go/catalogs/builder-state-routines.json", "fleet-controller/go/catalogs/agent-store-routines.json", tooling + "/current.json", "fleet-controller/go/cmd/qualify-store-catalog/main.go", "gateway/openclaw.isolated.template.json"}},
 		"images":    {[]string{"images"}, map[string]string{"_CLOUD_SHA": cloudCommit}, []string{"gateway/Dockerfile", "scripts/../package.json"}},
 	} {
 		t.Run(name, func(t *testing.T) {
