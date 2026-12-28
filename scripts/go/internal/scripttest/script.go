@@ -255,6 +255,7 @@ func serve(t testing.TB, bin string, tools map[string]func(Call) Reply) func() [
 }
 
 // A fake command is a link to the test binary. It drains stdin, as a real remote command does, then asks the test for its reply.
+// A fake go leaves stdin alone, because scripts build a helper before they ask the operator a question.
 func init() {
 	if strings.HasSuffix(os.Args[0], ".test") {
 		return
@@ -271,9 +272,13 @@ func init() {
 }
 
 func relay(address string) int {
-	stdin, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		return 125
+	tool := filepath.Base(os.Args[0])
+	var stdin []byte
+	if tool != "go" {
+		var err error
+		if stdin, err = io.ReadAll(os.Stdin); err != nil {
+			return 125
+		}
 	}
 	connection, err := net.Dial("tcp", address)
 	if err != nil {
@@ -281,7 +286,7 @@ func relay(address string) int {
 	}
 	defer connection.Close()
 	directory, _ := os.Getwd()
-	call := Call{Tool: filepath.Base(os.Args[0]), Args: os.Args[1:], Stdin: string(stdin), Env: os.Environ(), Dir: directory}
+	call := Call{Tool: tool, Args: os.Args[1:], Stdin: string(stdin), Env: os.Environ(), Dir: directory}
 	var reply Reply
 	if json.NewEncoder(connection).Encode(call) != nil || json.NewDecoder(connection).Decode(&reply) != nil {
 		return 125

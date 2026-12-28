@@ -47,6 +47,9 @@ verify the chart directory named by `OCTOGEE_MONITORING_CHART`, which defaults t
 this checkout's `charts/monitoring`. A product that adds rules, dashboards or
 collection filters stages a copy of that chart with its own files and names
 the copy. Helm removes from the release any object the named chart does not render.
+`provision-namespace` creates databases with the Terraform root named by
+`OCTOGEE_NAMESPACE_TERRAFORM`, which this checkout does not include. It stops before
+it deletes anything if the root is missing, unless `--skip-terraform` is given.
 
 For an existing installation that predates separate product release manifests,
 run `scripts/distribution/render-release-helm-values.sh <40-character-source-sha>`

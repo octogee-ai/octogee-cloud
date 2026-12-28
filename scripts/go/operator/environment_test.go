@@ -27,8 +27,8 @@ type (
 )
 
 type deploymentTarget struct {
-	Environment, FirebaseProjectID, ClusterProjectID, Region, ClusterName, Namespace string
-	CloudSQL                                                                         struct {
+	Environment, FirebaseProjectID, HostingProjectID, ClusterProjectID, Region, ClusterName, Namespace, SiteOrigin, AppOrigin string
+	CloudSQL                                                                                                                  struct {
 		ProjectID, Instance, MattermostPasswordSecret, GiteaPasswordSecret, PlatformStateInstance, AgentStoreDatabase string
 	}
 }
@@ -336,6 +336,7 @@ func (k *cluster) kubectl(t testing.TB) func(call) reply {
 		case line == "cluster-info", strings.HasPrefix(line, "get namespace "):
 			return reply{}
 		case strings.HasPrefix(line, "rollout restart "):
+			k.within(t, c, namespace)
 			k.restarted = append(k.restarted, words[2])
 			return reply{}
 		case strings.HasPrefix(line, "rollout status "), strings.HasPrefix(line, "logs"):

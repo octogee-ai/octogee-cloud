@@ -51,6 +51,7 @@ set -euo pipefail
 #   ./scripts/provision-namespace.sh feat-alice --sha=<built-full-sha> --yes
 #   ./scripts/provision-namespace.sh --destroy feat-alice
 #   ./scripts/provision-namespace.sh feat-alice --sha=<built-full-sha> --skip-terraform
+#   OCTOGEE_NAMESPACE_TERRAFORM=<terraform root> ./scripts/provision-namespace.sh feat-alice --sha=<built-full-sha>
 #   ./scripts/provision-namespace.sh feat-alice --sha=<built-full-sha> --deployment-target=test-west
 #
 # SAFETY GATES:
@@ -183,7 +184,7 @@ GITEA_DB_PASSWORD_SECRET="$TARGET_CLOUD_SQL_GITEA_PASSWORD_SECRET"
 CLUSTER_NAME="$TARGET_CLUSTER_NAME"
 K8S_CONTEXT="$TARGET_KUBE_CONTEXT"
 FIREBASE_PROJECT="$TARGET_FIREBASE_PROJECT"
-TF_DIR="$REPO_DIR/terraform/environments/custom"
+TF_DIR="${OCTOGEE_NAMESPACE_TERRAFORM:-$REPO_DIR/terraform/environments/custom}"
 VALUES_TPL="$REPO_DIR/charts/octogee/values.custom.yaml.tpl"
 VALUES_OUT="$REPO_DIR/charts/octogee/values.$NAMESPACE.yaml"
 MM_DB_NAME="mattermost_${DB_SLUG}"
@@ -197,6 +198,8 @@ step() { echo ""; echo -e "${CYAN}▶ $1${NC}"; }
 
 RELEASE_VALUES=""
 if ! $DESTROY_ONLY; then
+  $SKIP_TERRAFORM || [[ -d "$TF_DIR" ]] \
+    || fail "No Terraform root at $TF_DIR (set OCTOGEE_NAMESPACE_TERRAFORM to its directory or pass --skip-terraform); nothing has been deleted"
   RELEASE_VALUES="$("$SCRIPT_DIR/distribution/render-release-helm-values.sh" "$SOURCE_SHA")"
 fi
 
@@ -426,6 +429,7 @@ ok "Rendered: $VALUES_OUT"
 # ── 2d. Pre-create env file so setup-secrets can load it ───────────────────
 ENV_FILE="$REPO_DIR/.env.$NAMESPACE"
 touch "$ENV_FILE"
+chmod 600 "$ENV_FILE"
 # Seed with values pulled from .env.test (shared app secrets)
 if [[ -f "$REPO_DIR/.env.test" ]]; then
   # Copy anything that isn't MM_* or GIT_* — those are bootstrap-specific
