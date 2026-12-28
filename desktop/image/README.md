@@ -209,7 +209,7 @@ the VM gateway agent writes both from the gateway's bootstrap payload (name,
 agent name and look), rendering the shared character drawing, and
 keeps the stored `note`. Until the agent has written them the control API
 serves the shipped default drawing (`desk/character.svg`, pinned to the shared
-drawing by `scripts/__tests__/desktop-desk-page.spec.ts`) and the default note.
+drawing by `scripts/go/desktop`) and the default note.
 The agent changes the note with `octo-desk note "<text>"` and the style with
 `octo-desktop-style familiar|omarchy` from its gateway container; both reach
 `POST /desk/note` and `POST /style` through gateway-edge's internal VM
