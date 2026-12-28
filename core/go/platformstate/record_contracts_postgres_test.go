@@ -687,6 +687,27 @@ func testTransactionOutcomes(t *testing.T, db *Store) {
 			t.Errorf("got %v", err)
 		}
 	})
+	t.Run("a connection lost at commit is not run again", func(t *testing.T) {
+		for _, statement := range []string{
+			`CREATE FUNCTION $schema.lose_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost' USING ERRCODE = '08007'; END $$`,
+			`CREATE CONSTRAINT TRIGGER lose_commit AFTER UPDATE ON $schema.users DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION $schema.lose_commit()`,
+		} {
+			_, err := db.pool.Exec(ctx, Qualify(statement, db.schema))
+			must(t, err)
+		}
+		defer func() {
+			_, err := db.pool.Exec(ctx, Qualify("DROP FUNCTION $schema.lose_commit() CASCADE", db.schema))
+			must(t, err)
+		}()
+		attempts := 0
+		err := db.Transaction(ctx, TransactionOptions{Label: "lost commit"}, func(tx *Store) error {
+			attempts++
+			return tx.Users.Patch(ctx, "tx-a", map[string]any{"displayName": "unknown"}, nil)
+		})
+		if attempts != 1 || SQLState(err) != "08007" || !IsConnectionLoss(err) {
+			t.Errorf("%d attempts ended with %v", attempts, err)
+		}
+	})
 }
 
 func TestPostgresWatchResynchronizes(t *testing.T) {
