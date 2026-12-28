@@ -10,7 +10,7 @@ const scopedExtras = new Map([
   ["terraform", []],
   ["vm-bridge", []],
 ]);
-const repositoryChecks = new Set(["scripts", "tests", "release-artifacts"]);
+const repositoryChecks = new Set(["scripts", "release-artifacts"]);
 const documentation = /^(?:docs\/.*\.md|(?:README|AGENTS|CONTRIBUTING|SHIP|SECURITY|CODE_OF_CONDUCT)\.md)$/;
 
 export function checkPackages(paths, full = false) {

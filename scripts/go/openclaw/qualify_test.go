@@ -20,7 +20,7 @@ type qualification struct {
 func qualifying(t *testing.T) qualification {
 	t.Helper()
 	root := t.TempDir()
-	copyTree(t, root, ".dockerignore", "package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml", "vendor/picomatch", "shared", "core", "tests", "gateway", "fleet-controller/go")
+	copyTree(t, root, ".dockerignore", "package.json", "core/go", "core/src", "gateway", "fleet-controller/go")
 	checkout, commit := repository(t, map[string]string{"package.json": `{"version":"` + version + `"}`})
 	nodetest.Write(t, filepath.Join(root, pinFile), nodetest.JSON(t, object{
 		"sourceSha": commit, "openclawObject": "openclaw-fork-aaaaaaaa.tgz", "openclawSha256": hash("a"), "mattermostObject": "openclaw-mattermost-bbbbbbbb.tgz", "mattermostSha256": hash("b"),
@@ -32,6 +32,10 @@ func (q qualification) run(t *testing.T, args ...string) scripttest.Result {
 	t.Helper()
 	return nodetest.Tool(t, filepath.Join(q.root, tooling, "qualify.mjs"), scripttest.Script{Args: args, Tools: map[string]func(scripttest.Call) scripttest.Reply{
 		"go": func(call scripttest.Call) scripttest.Reply {
+			if output := call.Flag("-o"); output != "" {
+				nodetest.Write(t, output, strings.Join([]string{call.Getenv("GOOS"), call.Getenv("GOARCH"), call.Getenv("CGO_ENABLED"), call.Flag("-C")}, " "), 0o700)
+				return scripttest.Reply{}
+			}
 			if !call.Has("run ./cmd/qualify-store-catalog emit-ddl " + q.checkout) {
 				return scripttest.Fail("unexpected go command")
 			}
@@ -68,7 +72,7 @@ func TestQualifiesTheExactBuildWithEverythingItsStepsRead(t *testing.T) {
 		files         []string
 	}{
 		"installer": {installer, map[string]string{"_OPENCLAW_SHA256": hash("a"), "_MATTERMOST_SHA256": hash("b"), "_VERSION": version}, []string{".dockerignore", "gateway/Dockerfile.base"}},
-		"postgres":  {postgres, pinned, []string{"native-ddl.json", "core/go/go.mod", "core/src/builder-state-routines.json", "fleet-controller/go/cmd/qualify-store-catalog/main.go", "pnpm-lock.yaml", "gateway/openclaw.isolated.template.json"}},
+		"postgres":  {postgres, pinned, []string{"native-ddl.json", "core/go/go.mod", "core/src/builder-state-routines.json", "core/src/agent-store-routines.json", tooling + "/current.json", "fleet-controller/go/cmd/qualify-store-catalog/main.go", "gateway/openclaw.isolated.template.json"}},
 		"images":    {[]string{"images"}, map[string]string{"_CLOUD_SHA": cloudCommit}, []string{"gateway/Dockerfile", "scripts/../package.json"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -95,6 +99,10 @@ func TestQualifiesTheExactBuildWithEverythingItsStepsRead(t *testing.T) {
 			if name == "postgres" {
 				if ddl := nodetest.Read(t, filepath.Join(submitted.Directory, "native-ddl.json")); ddl != nativeSchemas {
 					t.Errorf("the bundle carries the DDL %s", ddl)
+				}
+				const tests = "gateway-supervisor/go/internal/runtimerestore"
+				if built := nodetest.Read(t, filepath.Join(submitted.Directory, tests, "native.test")); !strings.HasPrefix(built, "linux amd64 0 ") || !strings.HasSuffix(built, filepath.Join(filepath.Base(q.root), tests)) {
+					t.Errorf("the bundle carries tests built as %q", built)
 				}
 			}
 		})

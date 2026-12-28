@@ -348,20 +348,22 @@ directly from `gs://octogee-openclaw-fork` and verifies the SHA-256 hashes from
   The state catalog covers first-use tables and applies only to the Builder global store.
 
 The pin roll installs the old and new builds in their own npm prefixes and runs
-`tests/specs/openclaw-state-pin-roll.spec.ts` against the disposable database,
-reached the way gateways connect: a non-superuser role holding only `CONNECT,
-CREATE`, like the roles `fleet-controller/go/internal/controller/store.go` provisions. The
-spec creates state with the older pin, then writes an isolated agent entry with
-the new build twice. It checks that the setup rows survive, that
-`workspace_setup_state.bootstrap_deferred` is a nullable `bigint` with no
-default, and that the seal changes when the column was missing or the schema
-version advanced and stays stable on the second write. Its `pin_roll_*` schemas
-are dropped afterwards. Full two-tarball pin rolls still run on Cloud Build
-(`qualify.mjs postgres`). PR CI (`scripts/ci/core-postgres.mjs`) automatically
-provisions a restricted `CONNECT, CREATE` role (`octogee_ci_gateway`) and runs
-`tests/specs/openclaw-state-pin-roll.spec.ts` in checkout mode against the
-already-prepared pinned OpenClaw checkout to verify pre-`bootstrap_deferred`
-state-store admission and second-write seal stability on PostgreSQL 16.
+the `TestNative` tests of `gateway-supervisor/go/internal/runtimerestore`, which
+`qualify.mjs` compiles for Linux with the local Go toolchain. They reach the
+disposable database the way gateways do: a non-superuser role holding only
+`CONNECT, CREATE`, like the roles `fleet-controller/go/internal/controller/store.go` provisions.
+`TestNativeStateRollsForwardFromTheOldestBuild` creates state with the older pin,
+then writes an agent entry with the new build twice. It checks that the setup rows
+survive, that `workspace_setup_state.bootstrap_deferred` is a nullable `bigint`
+with no default, and that the seal changes when the column was missing or the
+schema version advanced and stays stable on the second write.
+`TestNativeMemoryStaysWithItsAgentThroughRebuilds` rebuilds three agents' stores
+twice and checks that each agent recalls only its own notes and sessions. Both
+drop their `native_*` schemas afterwards.
+
+PR CI has no installed builds. Its `go-postgres-fleet` job (`scripts/ci/core-postgres.mjs`)
+runs `TestNativeStateOpensAnOlderStore` with a restricted role against the pinned
+OpenClaw checkout: it seeds a store from before `bootstrap_deferred` and opens it twice.
 
 `pack-fork-tarball.sh` also runs `gateway/openclaw-tarball/emit-plugin-types.mjs`
 to emit and compiler-verify the self-contained `@octogee/openclaw-plugin-types`
@@ -2234,11 +2236,6 @@ The image gate rejects the ignored-policy warning even when Native reports
 The class policy and config writer tests in `scripts/go/gateway` and
 `gateway-supervisor/go/internal/sysconfig` hold that marker and policy for both
 classes, and the image gate validates each template with the installed CLI.
-The installed-runtime comparison and active-chat abort replay use
-`gateway-supervisor/ops/prove-agent-detach.ts` and `gateway-supervisor/ops/prove-activation-abort.ts`.
-These tools exercise detach and abort behavior against a disposable PostgreSQL
-store and Mattermost installation. Use their output to compare runtimes and
-verify preserved agent identity, history, and source write refusal.
 
 ### Upstream contributions
 

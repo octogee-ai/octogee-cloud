@@ -199,6 +199,6 @@ export default [
   },
   { files: ["platform-api/project-home/*.js"], languageOptions: { globals: globals.browser } },
   { files: ["scripts/ops/**/*.{ts,mjs,js}", "gateway-supervisor/ops/**/*.{ts,mjs,js}"], ...operatorTooling },
-  { files: [...testFilePatterns, "tests/**/*.ts"], ...testFiles },
+  { files: testFilePatterns, ...testFiles },
   configFiles
 ];
