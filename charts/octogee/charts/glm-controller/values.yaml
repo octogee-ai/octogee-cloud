@@ -174,8 +174,7 @@ resources:
     memory: "1Gi"
 
 # The fleet controller HTTP — admin / fleet API surface served from the control
-# plane. Mounts the same admin-fleet-router factory gateway-edge uses,
-# so the admin Gateways tab keeps responding when no gateway pods are
+# plane, so the admin Gateways tab keeps responding when no gateway pods are
 # booted. The public API host's Ingress (in gateway-edge chart)
 # routes specific fleet paths to this Service.
 http:
