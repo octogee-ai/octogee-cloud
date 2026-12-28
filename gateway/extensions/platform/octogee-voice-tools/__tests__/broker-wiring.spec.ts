@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
 import type { RealtimeVoiceBridge, RealtimeVoiceBridgeCreateRequest, RealtimeVoiceProviderPlugin } from 'openclaw/plugin-sdk/realtime-voice';
-import type { internalFetch } from '@octogee/core/internal-fetch';
+import type { internalFetch } from '@octogee/shared/server/internal-fetch';
 import { latestTalkback, resetVoiceSdk } from './voice-sdk.js';
 
 const broker = vi.hoisted(() => ({
@@ -9,7 +9,7 @@ const broker = vi.hoisted(() => ({
   webSocket: vi.fn(function () { throw new Error('Unexpected STT WebSocket in HTTP TTS broker wiring'); }),
 }));
 vi.mock('openclaw/plugin-sdk/plugin-entry', () => ({ definePluginEntry: (entry: unknown) => entry }));
-vi.mock('@octogee/core/internal-fetch', () => ({ internalFetch: broker.fetch }));
+vi.mock('@octogee/shared/server/internal-fetch', () => ({ internalFetch: broker.fetch }));
 vi.mock('ws', () => ({ WebSocket: broker.webSocket }));
 vi.mock('openclaw/plugin-sdk/realtime-voice', async () => {
   const { realtimeVoice } = await import('./voice-sdk.js');

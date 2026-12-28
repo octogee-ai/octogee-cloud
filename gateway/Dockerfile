@@ -15,7 +15,6 @@ WORKDIR /octogee
 COPY --chown=node:node package.json pnpm-workspace.yaml pnpm-lock.yaml /octogee/
 COPY --chown=node:node vendor/picomatch/ /octogee/vendor/picomatch/
 COPY --chown=node:node shared/package.json /octogee/shared/
-COPY --chown=node:node core/package.json /octogee/core/
 COPY --chown=node:node scripts/package.json /octogee/scripts/
 COPY --chown=node:node gateway/extensions/platform/octogee-access-tools/package.json /octogee/gateway/extensions/platform/octogee-access-tools/
 COPY --chown=node:node gateway/extensions/platform/octogee-activity-tools/package.json /octogee/gateway/extensions/platform/octogee-activity-tools/
@@ -25,12 +24,13 @@ COPY --chown=node:node gateway/extensions/platform/octogee-status-tools/package.
 COPY --chown=node:node gateway/extensions/platform/octogee-voice-tools/package.json /octogee/gateway/extensions/platform/octogee-voice-tools/
 COPY --chown=node:node gateway/extensions/platform/octogee-web-tools/package.json /octogee/gateway/extensions/platform/octogee-web-tools/
 COPY --chown=node:node gateway/extensions/platform/octogee-workspace-tools/package.json /octogee/gateway/extensions/platform/octogee-workspace-tools/
+COPY --chown=node:node gateway/bundled-extensions/octogee-identity-tools/package.json /octogee/gateway/bundled-extensions/octogee-identity-tools/
 
 RUN pnpm install --frozen-lockfile \
     --filter @octogee/shared... \
-    --filter @octogee/core... \
     --filter @octogee/scripts... \
-    --filter "./gateway/extensions/platform/*"
+    --filter "./gateway/extensions/platform/*" \
+    --filter "./gateway/bundled-extensions/*"
 
 FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-production-dependencies
 
@@ -42,16 +42,14 @@ WORKDIR /octogee
 COPY --chown=node:node package.json pnpm-workspace.yaml pnpm-lock.yaml /octogee/
 COPY --chown=node:node vendor/picomatch/ /octogee/vendor/picomatch/
 COPY --chown=node:node shared/package.json /octogee/shared/
-COPY --chown=node:node core/package.json /octogee/core/
 
-RUN pnpm install --frozen-lockfile --prod \
+RUN --mount=type=bind,from=gateway-dependencies,source=/octogee,target=/tmp/dependencies,readonly \
+    pnpm install --frozen-lockfile --prod \
     --filter @octogee/shared... \
-    --filter @octogee/core... \
     && pnpm store prune \
     && mkdir -p /octogee/scripts/node_modules/@octogee \
-    && ln -s /octogee/core /octogee/scripts/node_modules/@octogee/core \
     && ln -s /octogee/shared /octogee/scripts/node_modules/@octogee/shared \
-    && ln -s /octogee/core/node_modules/ws /octogee/scripts/node_modules/ws
+    && cp -RL /tmp/dependencies/gateway/bundled-extensions/octogee-identity-tools/node_modules/ws /octogee/scripts/node_modules/ws
 
 FROM scratch AS product
 COPY gateway/extensions/platform/ /gateway/extensions/
@@ -88,10 +86,7 @@ COPY --from=gateway-dependencies /octogee /octogee
 COPY --chown=node:node shared/tsconfig.json /octogee/shared/
 COPY --chown=node:node shared/types/ /octogee/shared/types/
 COPY --chown=node:node shared/server/ /octogee/shared/server/
-COPY --chown=node:node core/tsconfig.json /octogee/core/
-COPY --chown=node:node core/src/ /octogee/core/src/
-RUN pnpm --filter @octogee/shared build \
-    && pnpm --filter @octogee/core build
+RUN pnpm --filter @octogee/shared build
 
 WORKDIR /octogee/scripts
 
@@ -157,13 +152,13 @@ COPY --chown=node:node gateway/build-extensions.mjs \
       gateway/extension-manifest.mjs \
       gateway/verify-extension-bundles.mjs \
       /octogee/gateway/
-RUN OCTOGEE_EXTENSION_NODE_PATH=/octogee/gateway/extensions/platform/octogee-access-tools/node_modules \
+RUN OCTOGEE_EXTENSION_NODE_PATH=/octogee/gateway/extensions/platform/octogee-access-tools/node_modules:/octogee/gateway/extensions/platform/octogee-voice-tools/node_modules \
     node /octogee/gateway/build-extensions.mjs \
       /octogee/extensions \
       /octogee/scripts/node_modules/.bin/esbuild
 
 COPY gateway/bundled-extensions/octogee-identity-tools/ /octogee/bundled-extensions/octogee-identity-tools/
-RUN OCTOGEE_EXTENSION_NODE_PATH=/octogee/core/node_modules \
+RUN OCTOGEE_EXTENSION_NODE_PATH=/octogee/gateway/bundled-extensions/octogee-identity-tools/node_modules \
     node /octogee/gateway/build-extensions.mjs \
       /octogee/bundled-extensions \
       /octogee/scripts/node_modules/.bin/esbuild
@@ -184,16 +179,13 @@ FROM gateway-build AS gateway-payload
 
 RUN rm -rf /octogee/node_modules \
     /octogee/scripts/node_modules \
-    /octogee/core/node_modules \
-    /octogee/core/src \
-    /octogee/core/tsconfig.json \
-    /octogee/core/.tsbuildinfo \
     /octogee/shared/node_modules \
     /octogee/shared/types \
     /octogee/shared/server \
     /octogee/shared/tsconfig.json \
     /octogee/shared/.tsbuildinfo \
     /octogee/gateway/extensions \
+    /octogee/gateway/bundled-extensions \
     && printf '{"name":"@octogee/scripts-runtime","private":true,"type":"module","nativeModules":[]}\n' \
       > /octogee/scripts/package.json \
     && chown node:node /octogee/scripts/package.json
@@ -217,9 +209,7 @@ USER root
 
 COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/node_modules /octogee/node_modules
 COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/scripts/node_modules /octogee/scripts/node_modules
-COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/core/node_modules /octogee/core/node_modules
 COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/shared/node_modules /octogee/shared/node_modules
-COPY --from=gateway-payload --chown=node:node /octogee/core /octogee/core
 COPY --from=gateway-payload --chown=node:node /octogee/scripts /octogee/scripts
 COPY --from=gateway-payload --chown=node:node /octogee/shared /octogee/shared
 COPY --from=gateway-payload --chown=node:node /octogee/extensions /octogee/extensions
@@ -361,9 +351,7 @@ RUN chmod 755 /usr/local/bin/octogee-hobby-desktop /usr/local/bin/octogee-hobby-
 # ── Runtime image gate ──────────────────────────────────────────────────────
 RUN /usr/local/bin/verify-runtime-image "$IMAGE_PROFILE" \
     && test -x /octogee/scripts/node_modules/.bin/tsx \
-    && test -x /octogee/scripts/entrypoints/vm-gateway-agent.ts \
-    && cd /octogee/scripts \
-    && node --input-type=module -e 'import { beginWorkspaceIdentityBoot } from "@octogee/core/openclaw-workspace-bootstrap"; beginWorkspaceIdentityBoot({ GATEWAY_CLASS: "shared" });'
+    && test -x /octogee/scripts/entrypoints/vm-gateway-agent.ts
 
 COPY gateway/.bashrc /etc/skel/.bashrc
 COPY gateway/.bashrc /home/node/.bashrc

@@ -24,7 +24,6 @@ function files(env: NodeJS.ProcessEnv) {
     boot: path.join(env.OPENCLAW_DIR, "workspace-identity-boot"),
     ready: path.join(env.OPENCLAW_DIR, "workspace-identity-ready"),
     journal: path.join(env.OPENCLAW_DIR, "workspace-identity-bootstrap.json"),
-    owner: path.join(env.OPENCLAW_DIR, "workspace-identity-owner"),
   };
 }
 
@@ -32,32 +31,6 @@ function atomicWrite(file: string, value: string): void {
   const temp = `${file}.${randomUUID()}.tmp`;
   fs.writeFileSync(temp, value, { mode: 0o600 });
   fs.renameSync(temp, file);
-}
-
-export function beginWorkspaceIdentityBoot(env: NodeJS.ProcessEnv = process.env): void {
-  if (!enabled(env)) return;
-  const state = files(env);
-  atomicWrite(state.boot, randomUUID());
-  fs.rmSync(state.ready, { force: true });
-}
-
-export function workspaceIdentityReady(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (!enabled(env)) return true;
-  const state = files(env);
-  return fs.existsSync(state.boot) && fs.existsSync(state.ready)
-    && fs.readFileSync(state.boot, "utf8") === fs.readFileSync(state.ready, "utf8");
-}
-
-export function workspaceOwnerIdentityReady(env: NodeJS.ProcessEnv, ownerUid: string): boolean {
-  if (!enabled(env)) return true;
-  const owner = files(env).owner;
-  return fs.existsSync(owner) && fs.readFileSync(owner, "utf8") === ownerUid;
-}
-
-export function assertWorkspaceIdentityReady(env: NodeJS.ProcessEnv = process.env): void {
-  if (!workspaceIdentityReady(env)) {
-    throw new Error("OpenClaw workspace identities are not initialized for this boot");
-  }
 }
 
 async function readSignedInProfile(ws: WebSocket, uid: string): Promise<NativeProfile> {
@@ -120,5 +93,4 @@ export async function bootstrapWorkspaceIdentities(args: {
   }
   if (fs.readFileSync(state.boot, "utf8") !== boot) throw new Error("Workspace identity boot changed during initialization");
   atomicWrite(state.ready, boot);
-  atomicWrite(state.owner, ownerUid);
 }

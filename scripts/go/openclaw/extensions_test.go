@@ -117,7 +117,7 @@ func TestEveryExtensionPassesTheStrictTypeCheck(t *testing.T) {
 }
 
 func TestEveryExtensionShipsAsOneBundleOpenClawCanLoad(t *testing.T) {
-	staged, installed := t.TempDir(), []string{scripttest.Path("core/node_modules")}
+	staged, installed := t.TempDir(), []string(nil)
 	for _, extension := range extensions(t) {
 		root := t.TempDir()
 		copyTree(t, root, extension)

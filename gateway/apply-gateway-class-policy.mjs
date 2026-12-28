@@ -3,8 +3,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { createRequire } from "node:module";
+import { isDeepStrictEqual } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { OCTOGEE_WORKFLOW_TOOLS } from "./workflow-tools.mjs";
 export { OCTOGEE_WORKFLOW_TOOLS } from "./workflow-tools.mjs";
@@ -25,10 +24,28 @@ import {
   openClawProxyOrigin,
 } from "../shared/dist/types/openclaw-proxy-identity.js";
 import { readUserClaim } from "../shared/dist/server/user-claim.js";
-const scriptsRequire = createRequire(new URL("../scripts/package.json", import.meta.url));
-const { userModelProviderDeclarationsMatch, platformBrokerProviderDeclarations } = await import(
-  pathToFileURL(scriptsRequire.resolve("@octogee/core/system-config-invariants")).href,
-);
+
+const BROKER_PROVIDER_DECLARATIONS = [
+  ["platform-openrouter", "OPENROUTER_BASE_URL"],
+  ["platform-openai", "PLATFORM_OPENAI_BASE_URL"],
+  ["platform-vertex", "PLATFORM_VERTEX_BASE_URL"],
+  ["platform-meta", "PLATFORM_META_BASE_URL"],
+];
+
+function platformBrokerProviderDeclarations(env) {
+  return Object.fromEntries(BROKER_PROVIDER_DECLARATIONS.flatMap(([id, key]) => {
+    const baseUrl = env[key]?.trim();
+    return baseUrl ? [[id, { baseUrl, models: [] }]] : [];
+  }));
+}
+
+function userModelProviderDeclarationsMatch(current, expected) {
+  const required = { ...expected };
+  for (const [id] of BROKER_PROVIDER_DECLARATIONS) {
+    if (!Object.hasOwn(current, id)) delete required[id];
+  }
+  return isDeepStrictEqual(current, required);
+}
 
 export const USER_CODE_DENIED_TOOLS = [
   "exec",
@@ -399,7 +416,7 @@ function userDiskModelProviders(env) {
       models: modelCatalogForProvider(provider.catalog).map((entry) => ({
         id: entry.id.replace(/^vertex\//u, ""),
         name: entry.id.replace(/^vertex\//u, ""),
-        ...(provider.id === "platform-vertex" && entry.api === "openai-completions"
+        ...(provider.catalog === "vertex" && entry.api === "openai-completions"
           ? { api: entry.api, baseUrl: openAiBaseUrl }
           : {}),
         ...(entry.contextTokens !== undefined

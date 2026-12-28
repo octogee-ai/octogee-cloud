@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
-import type { SttStream, VoiceRelayClient } from '@octogee/core/voice-relay-client';
+import type { SttStream, VoiceRelayClient } from './voice-relay-client.js';
 import {
   createRealtimeVoiceAgentTalkbackQueue,
   createSpeechThresholdGate,
