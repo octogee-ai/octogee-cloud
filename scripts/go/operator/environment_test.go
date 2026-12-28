@@ -187,19 +187,6 @@ func leavesNoKeyFiles(t testing.TB, result scripttest.Result) {
 	}
 }
 
-func operands(c call, valued ...string) []string {
-	var words []string
-	for i := 0; i < len(c.Args); i++ {
-		switch {
-		case slices.Contains(valued, c.Args[i]):
-			i++
-		case !strings.HasPrefix(c.Args[i], "-"):
-			words = append(words, c.Args[i])
-		}
-	}
-	return words
-}
-
 type secretVersion struct{ state, payload string }
 
 // secretManager keeps versions in memory. A key is project/name.
@@ -209,6 +196,9 @@ type secretManager struct {
 	address  string
 	fail     string
 	sealed   string // a secret that exists but may not be read
+	labels   map[string]map[string]string
+	stuck    bool // accepts the destruction of a version without destroying it
+	receipts []string
 }
 
 func newSecretManager(values map[string]string) *secretManager {
@@ -246,9 +236,17 @@ func (m *secretManager) names(project string) []string {
 	return names
 }
 
+func printed(t testing.TB, value any) reply {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Error(err)
+	}
+	return scripttest.Out(string(raw))
+}
+
 func (m *secretManager) gcloud(t testing.TB) func(call) reply {
 	return func(c call) reply {
-		words := operands(c, "--project", "--region")
+		words := c.Operands("--project", "--region")
 		line := strings.Join(words, " ")
 		if m.fail != "" && strings.HasPrefix(line, m.fail) {
 			return scripttest.Fail("PERMISSION_DENIED")
@@ -266,6 +264,12 @@ func (m *secretManager) gcloud(t testing.TB) func(call) reply {
 			return reply{}
 		case strings.HasPrefix(line, "sql instances describe "):
 			return scripttest.Out(m.address + "\n")
+		case line == "secrets list" && c.Flag("--format") == "json":
+			secrets := []any{}
+			for _, name := range m.names(c.Flag("--project")) {
+				secrets = append(secrets, map[string]any{"name": "projects/1/secrets/" + name, "labels": m.labels[name]})
+			}
+			return printed(t, secrets)
 		case line == "secrets list":
 			return scripttest.Out(strings.Join(m.names(c.Flag("--project")), "\n") + "\n")
 		case strings.HasPrefix(line, "secrets describe "):
@@ -306,6 +310,15 @@ func (m *secretManager) gcloud(t testing.TB) func(call) reply {
 				return reply{}
 			}
 			return scripttest.Out(member + "\n")
+		case strings.HasPrefix(line, "secrets versions list ") && c.Flag("--format") == "json":
+			versions := []any{}
+			for i, version := range m.secrets[key(words[3])] {
+				versions = append(versions, map[string]any{"name": fmt.Sprintf("projects/1/secrets/%s/versions/%d", words[3], i+1), "state": version.state})
+			}
+			return printed(t, versions)
+		case strings.HasPrefix(line, "storage cp "):
+			m.receipts = append(m.receipts, read(t, words[2]))
+			return reply{}
 		case strings.HasPrefix(line, "secrets versions list "):
 			var listing strings.Builder
 			for i, version := range m.secrets[key(words[3])] {
@@ -317,6 +330,9 @@ func (m *secretManager) gcloud(t testing.TB) func(call) reply {
 			if err != nil {
 				t.Error(err)
 				return absent
+			}
+			if m.stuck {
+				return reply{}
 			}
 			m.secrets[key(c.Flag("--secret"))][number-1].state = map[string]string{"destroy": "DESTROYED", "disable": "DISABLED"}[words[2]]
 			return reply{}
@@ -342,7 +358,7 @@ var secretKey = regexp.MustCompile(`^jsonpath=\{\.data\.(.+)\}$`)
 
 func (k *cluster) kubectl(t testing.TB) func(call) reply {
 	return func(c call) reply {
-		words := operands(c, "--context", "--namespace", "-n", "-o", "-f")
+		words := c.Operands("--context", "--namespace", "-n", "-o", "-f")
 		line := strings.Join(words, " ")
 		if name, found := strings.CutPrefix(line, "config use-context "); found {
 			if !k.pinned {

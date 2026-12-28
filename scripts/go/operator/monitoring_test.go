@@ -125,7 +125,7 @@ func (m *monitoring) namespaces(separator string) string {
 func (m *monitoring) kubectl(t *testing.T) func(call) reply {
 	secrets := m.cluster.kubectl(t)
 	return func(c call) reply {
-		words := operands(c, "--context", "--namespace", "-n", "-o", "-f", "--patch")
+		words := c.Operands("--context", "--namespace", "-n", "-o", "-f", "--patch")
 		line, output := strings.Join(words, " "), c.Flag("-o")
 		if words[0] != "config" && c.Flag("--context") != m.cluster.context {
 			t.Errorf("reached another cluster: %s", c)

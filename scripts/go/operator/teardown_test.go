@@ -117,7 +117,7 @@ func (l *live) kubectl(t *testing.T) func(call) reply {
 		return scripttest.Out(out.String())
 	}
 	return func(c call) reply {
-		words := operands(c, "--context", "-n", "-l", "-o", "-f", "-p", "-c", "--timeout")
+		words := c.Operands("--context", "-n", "-l", "-o", "-f", "-p", "-c", "--timeout")
 		line, selector := strings.Join(words, " "), c.Flag("-l")
 		switch {
 		case strings.HasPrefix(line, "config use-context "):
@@ -235,7 +235,7 @@ func (l *live) firebase(t *testing.T) func(call) reply {
 func (l *live) gcloud(t *testing.T) func(call) reply {
 	sql := l.target.CloudSQL
 	return func(c call) reply {
-		words := operands(c)
+		words := c.Operands()
 		line := strings.Join(words, " ")
 		if want := map[bool]string{true: sql.ProjectID, false: l.target.FirebaseProjectID}[words[0] == "sql"]; words[0] != "container" && c.Flag("--project") != want {
 			t.Errorf("reached project %q, want %q: %s", c.Flag("--project"), want, c)

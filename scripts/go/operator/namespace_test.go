@@ -91,7 +91,7 @@ func TestNamespaceSecurityLabels(t *testing.T) {
 				if labels == nil && !c.Has("create") {
 					return scripttest.Fail("NotFound")
 				}
-				switch words := operands(c, "--context", "-o"); words[0] {
+				switch words := c.Operands("--context", "-o"); words[0] {
 				case "get":
 					return scripttest.Out(labelAt(labels, c.Flag("-o")))
 				case "create":

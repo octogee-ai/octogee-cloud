@@ -1,6 +1,7 @@
 package operator
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -20,33 +21,46 @@ type durable struct {
 	volumes  map[string]map[string]any
 	disks    map[string][]string
 	alerts   []map[string]any
+	stuck    bool // accepts an attachment without making it
+	receipts []string
 }
 
 type object = map[string]any
 
-const computeAPI = "https://www.googleapis.com/compute/v1/projects/platform/regions/us-central1"
+var shared = deploymentTarget{ClusterProjectID: "platform", Region: "us-central1", ClusterName: "main"}
 
-func newDurable() *durable {
-	at := func(lifecycle, namespace string) object {
-		return object{"lifecycle": lifecycle, "clusterProjectId": "platform", "region": "us-central1", "clusterName": "main", "namespace": namespace}
-	}
+func (d deploymentTarget) policy(name string) string {
+	return "https://www.googleapis.com/compute/v1/projects/" + d.ClusterProjectID + "/regions/" + d.Region + "/resourcePolicies/" + name
+}
+
+// snapshots is a set of claims in one cluster whose disks have the daily schedule.
+func snapshots(cluster deploymentTarget, policy string, namespaces ...string) *durable {
+	region, _, _ := strings.Cut(cluster.policy(policy), "/resourcePolicies/")
 	d := &durable{
-		registry: object{"activeTargets": object{"prod": "prod-central", "test": "test-central"},
-			"targets": object{"prod-central": at("active", "first"), "test-central": at("active", "second"), "old": at("frozen", "retired")}},
-		schedule: object{"name": "octogee-central-pvc-daily", "region": computeAPI, "snapshotSchedulePolicy": object{
-			"schedule": object{"dailySchedule": object{"daysInCycle": 1, "startTime": "08:00"}}, "snapshotProperties": object{"storageLocations": []string{"us-central1"}},
+		schedule: object{"name": policy, "region": region, "snapshotSchedulePolicy": object{
+			"schedule": object{"dailySchedule": object{"daysInCycle": 1, "startTime": "08:00"}}, "snapshotProperties": object{"storageLocations": []string{cluster.Region}},
 			"retentionPolicy": object{"maxRetentionDays": 14, "onSourceDiskDelete": "APPLY_RETENTION_POLICY"}}},
 		claims: map[string]map[string]any{}, volumes: map[string]map[string]any{}, disks: map[string][]string{},
 	}
-	for _, namespace := range []string{"first", "second"} {
+	for _, namespace := range namespaces {
 		for _, claim := range []string{"gitea-shared-storage", "mattermost-data"} {
 			id := namespace + "-" + claim
 			d.claims[namespace+"/"+claim] = object{"metadata": object{"namespace": namespace, "name": claim}, "spec": object{"volumeName": "pv-" + id}, "status": object{"phase": "Bound"}}
-			d.volumes["pv-"+id] = object{"spec": object{"claimRef": object{"namespace": namespace, "name": claim},
-				"csi": object{"driver": "pd.csi.storage.gke.io", "volumeHandle": "projects/platform/zones/us-central1-a/disks/disk-" + id}}}
-			d.disks["disk-"+id] = []string{computeAPI + "/resourcePolicies/octogee-central-pvc-daily"}
+			d.volumes["pv-"+id] = object{"metadata": object{"name": "pv-" + id}, "spec": object{"claimRef": object{"namespace": namespace, "name": claim},
+				"csi": object{"driver": "pd.csi.storage.gke.io", "volumeHandle": "projects/" + cluster.ClusterProjectID + "/zones/" + cluster.Region + "-a/disks/disk-" + id}}}
+			d.disks["disk-"+id] = []string{cluster.policy(policy)}
 		}
 	}
+	return d
+}
+
+func newDurable() *durable {
+	at := func(lifecycle, namespace string) object {
+		return object{"lifecycle": lifecycle, "clusterProjectId": shared.ClusterProjectID, "region": shared.Region, "clusterName": shared.ClusterName, "namespace": namespace}
+	}
+	d := snapshots(shared, "octogee-central-pvc-daily", "first", "second")
+	d.registry = object{"activeTargets": object{"prod": "prod-central", "test": "test-central"},
+		"targets": object{"prod-central": at("active", "first"), "test-central": at("active", "second"), "old": at("frozen", "retired")}}
 	for _, severity := range []string{"critical", "warning"} {
 		d.alerts = append(d.alerts, object{"displayName": "Octogee workload " + severity, "enabled": true, "severity": strings.ToUpper(severity), "notificationChannels": []string{"email"},
 			"conditions": []any{object{"conditionPrometheusQueryLanguage": object{"duration": "0s", "evaluationInterval": "30s",
@@ -62,8 +76,7 @@ func (d *durable) query(change func(string) string) {
 	}
 }
 
-func (d *durable) verify(t *testing.T, fromEnvironment bool) scripttest.Result {
-	t.Helper()
+func (d *durable) tools(t *testing.T, cluster deploymentTarget) tools {
 	reported := func(value any, found bool) reply {
 		if !found {
 			return scripttest.Fail("NotFound")
@@ -74,16 +87,9 @@ func (d *durable) verify(t *testing.T, fromEnvironment bool) scripttest.Result {
 		}
 		return scripttest.Out(string(raw))
 	}
-	cluster := deploymentTarget{ClusterProjectID: "platform", Region: "us-central1", ClusterName: "main"}
-	targets := filepath.Join(t.TempDir(), "targets.json")
-	raw, err := json.Marshal(d.registry)
-	if err != nil {
-		t.Fatal(err)
-	}
-	write(t, targets, string(raw))
-	run := scripttest.Script{Path: "scripts/ops/verify-active-target-durability.sh", Args: []string{"--targets-file=" + targets}, Tools: tools{
+	return tools{
 		"kubectl": func(c call) reply {
-			words := operands(c, "-o")
+			words := c.Operands("-o", "--context", "--namespace")
 			if c.Flag("--context") != cluster.context() {
 				t.Errorf("reached another cluster: %s", c)
 			}
@@ -95,17 +101,36 @@ func (d *durable) verify(t *testing.T, fromEnvironment bool) scripttest.Result {
 			return reported(volume, found)
 		},
 		"gcloud": func(c call) reply {
-			switch words := operands(c); strings.Join(words[:3], " ") {
+			switch words := c.Operands(); strings.Join(words[:3], " ") {
 			case "compute resource-policies describe":
 				return reported(d.schedule, d.schedule["name"] == words[3])
 			case "compute disks describe":
 				policies, found := d.disks[words[3]]
-				return reported(object{"resourcePolicies": policies}, found && c.Flag("--zone") == "us-central1-a")
+				return reported(object{"resourcePolicies": policies}, found && c.Flag("--zone") == cluster.Region+"-a" && c.Flag("--project") == cluster.ClusterProjectID)
+			case "compute disks add-resource-policies":
+				if !d.stuck {
+					d.disks[words[3]] = append(d.disks[words[3]], cluster.policy(c.Flag("--resource-policies")))
+				}
+				return reply{}
+			case "storage cp " + words[2]:
+				d.receipts = append(d.receipts, read(t, words[2]))
+				return reply{}
 			default:
 				return reported(d.alerts, true)
 			}
 		},
-	}}
+	}
+}
+
+func (d *durable) verify(t *testing.T, fromEnvironment bool) scripttest.Result {
+	t.Helper()
+	targets := filepath.Join(t.TempDir(), "targets.json")
+	raw, err := json.Marshal(d.registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, targets, string(raw))
+	run := scripttest.Script{Path: "scripts/ops/verify-active-target-durability.sh", Args: []string{"--targets-file=" + targets}, Tools: d.tools(t, shared)}
 	if fromEnvironment {
 		run.Args, run.Env = nil, map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": targets}
 	}
@@ -162,6 +187,102 @@ func TestActiveTargetsAreBackedUpAndPaged(t *testing.T) {
 			}
 			if result.Succeeded(t); len(result.Matching("disks describe")) != len(d.disks) {
 				t.Errorf("checked %d disks of %d", len(result.Matching("disks describe")), len(d.disks))
+			}
+		})
+	}
+}
+
+func TestDurableDisksGetTheDailySnapshotSchedule(t *testing.T) {
+	t.Parallel()
+	central := target(t, "test-central")
+	first, second := "disk-"+central.Namespace+"-gitea-shared-storage", "disk-"+central.Namespace+"-mattermost-data"
+	targets, err := registry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	detach := func(d *durable) { d.disks[first], d.disks[second] = nil, nil }
+	volume := func(d *durable) object {
+		return d.volumes["pv-"+central.Namespace+"-gitea-shared-storage"]["spec"].(object)
+	}
+	for name, tc := range map[string]struct {
+		target, policy, args string
+		arrange              func(*durable)
+		attached             bool
+		reason               string
+	}{
+		"already attached":         {},
+		"nothing to apply":         {args: "--apply"},
+		"attached to both":         {args: "--apply", arrange: detach, attached: true},
+		"attached to one":          {args: "--apply", arrange: func(d *durable) { d.disks[second] = nil }, attached: true},
+		"second region":            {target: "test-west", policy: "octogee-west-pvc-daily", args: "--apply", arrange: detach, attached: true},
+		"not attached":             {arrange: detach, reason: "has no durable PVC snapshot schedule"},
+		"attachment has no effect": {args: "--apply", arrange: func(d *durable) { detach(d); d.stuck = true }, reason: "did not converge"},
+		"no schedule":              {args: "--apply", arrange: func(d *durable) { detach(d); d.schedule = object{} }, reason: "schedule is unavailable"},
+		"kept after deletion": {args: "--apply", arrange: func(d *durable) {
+			detach(d)
+			d.schedule["snapshotSchedulePolicy"].(object)["retentionPolicy"].(object)["onSourceDiskDelete"] = "KEEP_AUTO_SNAPSHOTS"
+		}, reason: "identity or configuration is invalid"},
+		"kept for longer": {args: "--apply", arrange: func(d *durable) {
+			detach(d)
+			d.schedule["snapshotSchedulePolicy"].(object)["retentionPolicy"].(object)["maxRetentionDays"] = 999
+		}, reason: "identity or configuration is invalid"},
+		"another schedule": {args: "--apply", arrange: func(d *durable) { detach(d); d.disks[first] = []string{"other"} }, reason: "unexpected resource policy: other"},
+		"unbound claim": {args: "--apply", arrange: func(d *durable) {
+			detach(d)
+			d.claims[central.Namespace+"/gitea-shared-storage"]["status"] = object{"phase": "Pending"}
+		}, reason: "is not exactly bound"},
+		"another claim's": {args: "--apply", arrange: func(d *durable) {
+			detach(d)
+			volume(d)["claimRef"] = object{"namespace": "other", "name": "gitea-shared-storage"}
+		}, reason: "claimRef does not match"},
+		"another project's": {args: "--apply", arrange: func(d *durable) {
+			detach(d)
+			volume(d)["csi"].(object)["volumeHandle"] = "projects/other/zones/us-central1-a/disks/" + first
+		}, reason: "belongs to unexpected project other"},
+		"another region's": {args: "--apply", arrange: func(d *durable) {
+			detach(d)
+			volume(d)["csi"].(object)["volumeHandle"] = "projects/" + central.ClusterProjectID + "/zones/us-west1-a/disks/" + first
+		}, reason: "is outside us-central1"},
+		"unknown target": {target: "elsewhere", args: "--apply", arrange: detach, reason: "Unknown deployment target: elsewhere"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			selected := cmp.Or(tc.target, "test-central")
+			cluster := central
+			if selected == "test-west" {
+				cluster = target(t, selected)
+			}
+			d := snapshots(cluster, cmp.Or(tc.policy, "octogee-central-pvc-daily"), central.Namespace)
+			if tc.arrange != nil {
+				tc.arrange(d)
+			}
+			file := filepath.Join(t.TempDir(), "targets.json")
+			write(t, file, string(targets))
+			commands := d.tools(t, cluster)
+			commands["go"] = goBuild(t)
+			result := scripttest.Script{Path: "scripts/ops/reconcile-pvc-snapshot-schedules.sh", Args: append([]string{"--target=" + selected}, strings.Fields(tc.args)...),
+				Env: map[string]string{"OCTOGEE_DEPLOYMENT_TARGETS": file, "SOURCE_SHA": releaseSHA}, Tools: commands}.Run(t)
+			if tc.reason != "" {
+				result.Refused(t, tc.reason)
+				if !d.stuck {
+					result.Never(t, "add-resource-policies")
+				}
+				if len(d.receipts) != 0 {
+					t.Errorf("recorded a failed run: %s", d.receipts)
+				}
+				return
+			}
+			result.Succeeded(t)
+			for _, disk := range []string{first, second} {
+				if want := []string{cluster.policy(d.schedule["name"].(string))}; !slices.Equal(d.disks[disk], want) {
+					t.Errorf("%s has %v, want %v", disk, d.disks[disk], want)
+				}
+			}
+			if attached := len(result.Matching("add-resource-policies")) != 0; attached != tc.attached {
+				t.Errorf("attached a schedule: %v", attached)
+			}
+			if applied := tc.args != ""; applied != (len(d.receipts) == 1) || applied && d.receipts[0] != result.Stdout {
+				t.Errorf("recorded %q, printed %s", d.receipts, result.Stdout)
 			}
 		})
 	}
