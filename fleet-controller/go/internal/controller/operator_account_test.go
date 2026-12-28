@@ -157,6 +157,13 @@ func TestPostgresOperatorAdmission(t *testing.T) {
 		if u, err := db.Users.FindBySlug(ctx, "linn"); err != nil || u != nil {
 			t.Fatal("duplicate email leaked admission", err)
 		}
+		journal, err := json.Marshal(req("GET", "/operations?limit=100", "", 200))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text := strings.ToLower(string(journal)); !strings.Contains(text, `"add-user"`) || strings.Contains(text, "lin@example.com") {
+			t.Fatalf("the journal must record the addition without the email address: %s", journal)
+		}
 	})
 
 	t.Run("configured cells", func(t *testing.T) {

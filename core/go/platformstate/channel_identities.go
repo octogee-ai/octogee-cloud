@@ -3,8 +3,6 @@ package platformstate
 import (
 	"context"
 	"fmt"
-
-	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -105,71 +103,3 @@ func ClearManagedChannelIdentity(ctx context.Context, session Session, operation
 	)
 	return err
 }
-
-type ChannelIdentitiesRepo struct {
-	session Session
-}
-
-func (r *ChannelIdentitiesRepo) Find(ctx context.Context, provider, installation, externalUserID string) (*ChannelIdentity, error) {
-	rows, err := SelectRecords(
-		ctx, r.session, "channelIdentities.find",
-		`SELECT * FROM $schema.channel_identities
-		 WHERE channel_provider = $1::text AND channel_installation = $2::text AND external_user_id = $3::text`,
-		provider, installation, externalUserID,
-	)
-	if err != nil || len(rows) == 0 {
-		return nil, err
-	}
-	return decodeChannelIdentity(rows[0]), nil
-}
-
-func (r *ChannelIdentitiesRepo) ListForOwner(ctx context.Context, ownerID string) ([]ChannelIdentity, error) {
-	rows, err := SelectRecords(
-		ctx, r.session, "channelIdentities.listForOwner",
-		`SELECT * FROM $schema.channel_identities WHERE owner_id = $1::text
-		 ORDER BY channel_provider, channel_installation, external_user_id`,
-		ownerID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]ChannelIdentity, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, *decodeChannelIdentity(row))
-	}
-	return out, nil
-}
-
-func (r *ChannelIdentitiesRepo) Link(ctx context.Context, identity ChannelIdentity) error {
-	key := RecordKey{Aggregate: "channel-identity", Key: fmt.Sprintf("%s/%s/%s", identity.Provider, identity.Installation, identity.ExternalUserID)}
-	return LinkChannelIdentity(ctx, r.session, "channelIdentities.link", key, identity, "channel-identity", "externalUserId")
-}
-
-func (r *ChannelIdentitiesRepo) Unlink(ctx context.Context, provider, installation, externalUserID string) error {
-	key := RecordKey{Aggregate: "channel-identity", Key: fmt.Sprintf("%s/%s/%s", provider, installation, externalUserID)}
-	_, err := r.session.Exec(
-		ctx, "channelIdentities.unlink", key,
-		`DELETE FROM $schema.channel_identities
-		 WHERE channel_provider = $1::text AND channel_installation = $2::text AND external_user_id = $3::text`,
-		provider, installation, externalUserID,
-	)
-	return err
-}
-
-func decodeChannelIdentity(row map[string]any) *ChannelIdentity {
-	p, _ := rowString(row, "channel_provider")
-	inst, _ := rowString(row, "channel_installation")
-	ext, _ := rowString(row, "external_user_id")
-	okind, _ := rowString(row, "owner_kind")
-	oid, _ := rowString(row, "owner_id")
-	return &ChannelIdentity{
-		Provider:       p,
-		Installation:   inst,
-		ExternalUserID: ext,
-		OwnerKind:      okind,
-		OwnerID:        oid,
-		Revision:       revisionOfRow(row),
-	}
-}
-
-var _ = pgx.ErrNoRows

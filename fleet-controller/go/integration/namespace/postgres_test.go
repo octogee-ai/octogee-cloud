@@ -83,7 +83,7 @@ func run(t *testing.T, namespace, missing string) (int, string, string) {
 		write("bin/"+name, tool)
 	}
 	// macOS mktemp ignores TMPDIR, which would hide a retained DSN from this test.
-	write("bin/mktemp", "#!/bin/sh\n[ \"$*\" = -d ] && exec /usr/bin/mktemp -d \"$TMPDIR/dsn.XXXXXX\"\n")
+	write("bin/mktemp", "#!/bin/sh\n[ \"$*\" = -d ] && exec /usr/bin/mktemp -d \"$TMPDIR/dsn.XXXXXX\"\nexec /usr/bin/mktemp \"$@\"\n")
 	if namespace != "" {
 		// Only namespace preflight derives a CIDR. Keep the standalone
 		// materialization test independent of the Node installation.

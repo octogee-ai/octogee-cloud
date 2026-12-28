@@ -58,7 +58,7 @@ func TestGatewaySummaryProjection(t *testing.T) {
 	}
 }
 
-// Values from admin-fleet-router.spec.ts. Totals round after adding unrounded storage.
+// Totals round after adding unrounded storage.
 func TestGatewaySummaryPricing(t *testing.T) {
 	for _, tc := range []struct {
 		name, model, machine, zone, status, basis, mode, bootType string

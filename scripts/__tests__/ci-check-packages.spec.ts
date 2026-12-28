@@ -14,7 +14,7 @@ describe("package checks selected before runner allocation", () => {
       "cd llm-broker/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -count=1 -timeout 60s ./...\n",
     );
     expect(packageCommand("gateway-edge")).toBe(
-      "cd gateway-edge/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 120s ./...\n",
+      "cd gateway-edge/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -count=1 -timeout 120s ./...\n",
     );
     expect(() => packageCommand("llm-broker; touch /tmp/injected")).toThrow("Unknown package check");
   });

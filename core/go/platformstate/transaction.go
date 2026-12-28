@@ -422,7 +422,3 @@ func WithReadSnapshot(
 	}
 	return tx.Commit(ctx)
 }
-
-func formatSchemaQualified(schemaIdent, format string, args ...any) string {
-	return Qualify(fmt.Sprintf(format, args...), schemaIdent)
-}

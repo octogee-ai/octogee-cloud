@@ -799,24 +799,6 @@ func UpdateRecord(ctx context.Context, session Session, operation string, target
 	return applyAssignments(ctx, session, operation, target, assignments, params, fences)
 }
 
-func MergeJSONColumn(ctx context.Context, session Session, operation string, target RecordTarget, spec ColumnSpec, additions map[string]any, fences []FenceCheck) error {
-	var now *int64
-	if containsServerNow(additions) {
-		n, err := ServerNowMillis(ctx, session)
-		if err != nil {
-			return err
-		}
-		now = &n
-	}
-	params := &SQLParams{}
-	encoded, err := encodeColumn(spec, additions, params, now)
-	if err != nil {
-		return err
-	}
-	assignment := fmt.Sprintf("%s = %s || %s", spec.Column, spec.Column, encoded)
-	return applyAssignments(ctx, session, operation, target, []string{assignment}, params, fences)
-}
-
 func applyAssignments(ctx context.Context, session Session, operation string, target RecordTarget, assignments []string, params *SQLParams, fences []FenceCheck) error {
 	record := recordKeyOf(target)
 	pred, err := keyPredicate(target, params)

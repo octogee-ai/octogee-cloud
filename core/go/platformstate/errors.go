@@ -132,27 +132,6 @@ func (e *BackendFailureError) Unwrap() error {
 	return e.Cause
 }
 
-func IsPlatformStateError(err error) bool {
-	var (
-		fence       *FenceMismatchError
-		missing     *MissingRecordError
-		exists      *AlreadyExistsError
-		dup         *DuplicateRecordError
-		unsupported *UnsupportedOperationError
-		contention  *ContentionExhaustedError
-		malformed   *MalformedRecordError
-		backend     *BackendFailureError
-	)
-	return errors.As(err, &fence) ||
-		errors.As(err, &missing) ||
-		errors.As(err, &exists) ||
-		errors.As(err, &dup) ||
-		errors.As(err, &unsupported) ||
-		errors.As(err, &contention) ||
-		errors.As(err, &malformed) ||
-		errors.As(err, &backend)
-}
-
 const (
 	sqlStateSerializationFailure = "40001"
 	sqlStateDeadlockDetected     = "40P01"

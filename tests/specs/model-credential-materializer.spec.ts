@@ -125,9 +125,6 @@ describe("model credential materializer consumers", () => {
 
   test.each([
     "tests/specs/byok-provider-registry-parity.spec.ts",
-    "core/src/model-credential-materializer.spec.ts",
-    "core/src/byosub-restore.spec.ts",
-    "core/src/codex-auth-health.spec.ts",
     "tests/specs/model-credential-materializer-shape.spec.ts",
   ])("%s tests through the model credential materializer facade", (relativePath) => {
     const src = readSrc(relativePath);

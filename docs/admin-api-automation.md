@@ -493,17 +493,17 @@ placement. `yieldedAt` is the stored time of an earlier handover, or `null`.
 Every `precondition-failed` from a placement verb carries `reasonCode`, one
 of the values below; a new cause gets a new value. `error` stays the
 human-readable message, and the isolated verbs keep it in `reason` too. A
-client treats an absent `reasonCode` as an unclassified refusal. The values
-are a contract: `core/src/placement-refusal.spec.ts` pins them and checks
-this table against them.
+client treats an absent or unknown `reasonCode` as an unclassified refusal.
 
 | `reasonCode` | Cause | Verbs |
 |---|---|---|
 | `migration-terminal` | The migration operation ended and cannot be re-armed. The user stays on the source until an operator retries or moves them; other users can still move. | `placement-migrations` |
 | `user-held` | The user's own state blocks a continuous placement or drain move, such as an operator hold, a suspended account or an unconfirmed scheduler retirement. Other users can still move. | `placement-migrations` |
-| `shared-drain-superseded` | The shared drain no longer authorizes the migration. | `placement-migrations` |
-| `migration-authority` | Another placement authority check failed, such as another pending migration of the user or a slug mismatch. | `placement-migrations` |
-| `target-capacity` | The target has more users assigned or arriving than `expectedTargetUsersAtMost`. | `recover`, `placement-migrations` |
+| `shared-drain-superseded` | The shared drain no longer authorizes the migration: its source stopped draining or is restarting, its target stopped running, or their pairing changed. The client stops that drain and goes on with its pass. | `placement-migrations` |
+| `gateway-load-changed` | The target has more users assigned or arriving than `expectedTargetUsersAtMost`. | `recover`, `placement-migrations` |
+| `gateway-at-capacity` | The target reached the assignment limit of its shared pool. | `recover`, `placement-migrations` |
+| `gateway-not-ready` | The target is not ready to take a user. | `recover`, `placement-migrations` |
+| `account-not-interactive`, `user-not-admitted`, `user-provisioning-not-started`, `restore-in-progress`, `source-transfer-in-progress`, `runtime-reset-pending`, `migration-in-progress` | The user cannot be placed now; the value names the reason. A drain move answers `user-held` instead. | `placement-migrations` |
 | `shared-pool-unconfigured` | The shared gateway pool is not configured. | shared verbs |
 | `target-not-shared` | The target is not in the shared gateway pool. | `recover`, `runtime-reset` |
 | `source-not-proven-unavailable` | The source is ready, has a fresh heartbeat, still has pods, is in an active roll, or changed too recently. | `recover` |
@@ -511,19 +511,14 @@ this table against them.
 | `roll-not-eligible` | The roll recovery is not eligible. | `roll-recovery` |
 | `drain-move-not-supersedable` | The drain move cannot be superseded. | `supersede` |
 | `fleet-state-changed` | A fleet state fence changed, such as a source epoch, a target heartbeat or a previous recovery. | `recover`, `runtime-reset`, `restore-serving`, `schedule-restore` |
-| `fence-mismatch` | A stored record changed under the verb's fence. | all |
 | `source-recovery-pending` | The activation operation is still recovering its source. | `retire-owned`, `activation-lease/fail`, `recover-unreachable`, `isolated-gateway/allocate` |
-| `user-missing` | The user does not exist. | isolated verbs, `restore-serving`, `schedule-restore` |
 | `user-slug-missing` | The user has no slug. | `isolated-gateway/allocate` |
-| `lease-missing` | The user has no activation lease. | `activation-lease/complete` |
 | `gateway-not-owned` | The gateway is not owned by the user. | `retire-owned`, `recover-unreachable` |
 | `retirement-blocked` | A retirement fence failed; `error` says which. | `retire-owned` |
 | `isolated-fence` | A lease or isolated gateway fence changed. | isolated verbs |
-| `retirement-conflict` | A retirement claim or an in-flight migration blocks the change. | isolated verbs |
-| `sizing-key-changed` | The user's sizing key changed during the call. | isolated verbs |
-| `initial-release-conflict` | The gateway's initial release conflicts. | `isolated-gateway/allocate` |
 | `source-not-stranded` | The user has no quiescing assignment left by a failed move of that user out of that gateway. | `restore-serving` |
 | `migration-in-flight` | The move that closed the source is pending or running again, or another operation for the user or for the source gateway is pending or running. | `restore-serving`, `schedule-restore` |
+| `restore-in-progress` | A restore for the user has not settled, even if its operation ended, so the user's gateway cannot be cleared. Let the restore finish. If a schedule restore retry left the fence, confirm its result and call `schedule-restore/release`. | `unassign`, `PATCH /users/<uid>/placement` when parking |
 | `rollback-not-proven` | The failed move committed its cutover, holds forward state, its recorded steps do not show the target unmount tried and only the source ingress left to resume, the target unmount it left unconfirmed has no current target heartbeat to prove it, or an earlier attempt did not finish its rollback. | `restore-serving` |
 | `account-not-active` | The user's account is suspended, scheduled for deletion or being erased, so the user is not served. | `restore-serving`, `schedule-restore` |
 | `source-gateway-retired` | The source gateway has no root or its desired status is `retired`; its ingress cannot be resumed. | `restore-serving`, `schedule-restore` |

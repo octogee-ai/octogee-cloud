@@ -1,26 +1,38 @@
-import { execFileSync, spawnSync } from "node:child_process";
-import { resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, realpathSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { hostedDeploymentTargetSettings } from "@octogee/core/deployment-environment";
-import { renderDeploymentTargetHelmValues } from "@octogee/core/render-deployment-target-helm-values";
-import { runDeploymentTargetResolver } from "@octogee/core/resolve-deployment-target";
 
 const distribution = resolve(import.meta.dirname, "../distribution");
-const cli = resolve(distribution, "deployment-target.mjs");
-const run = (...args: string[]) => execFileSync(process.execPath, [cli, ...args], { encoding: "utf8" });
+const native = resolve(distribution, "deployment-target.sh");
+const run = (command: string[], args: string[]) => {
+  const { status, stdout, stderr } = spawnSync(command[0], [...command.slice(1), ...args], { encoding: "utf8" });
+  return { status, stdout, stderr };
+};
 
 describe("deployment tools for source consumers", () => {
-  it("checks the build without requiring target selection", () => {
-    expect(run("--check")).toBe("");
+  it.each([
+    { args: ["--check"], status: 0 },
+    { args: ["--environment=test", "--reject-candidate-target"], status: 0 },
+    { args: ["--target=prod-central", "--format=json"], status: 0 },
+    { args: ["--helm", "--target=test-central"], status: 0 },
+    { args: ["--check", "--target=test-central"], status: 1 },
+    { args: ["--environment=dev"], status: 1 },
+  ])("answers $args the same from the Go command and the Node entry point products still call", ({ args, status }) => {
+    const answer = run([native], args);
+    expect(answer.status, answer.stderr).toBe(status);
+    expect(run([process.execPath, resolve(distribution, "deployment-target.mjs")], args)).toEqual(answer);
   });
 
-  it("preserves target selection, release checks and Helm values", () => {
-    const args = ["--environment=test", "--reject-candidate-target"];
-    expect(run(...args)).toEqual(runDeploymentTargetResolver(args));
-    expect(run("--helm", "--target=test-central")).toEqual(
-      renderDeploymentTargetHelmValues(hostedDeploymentTargetSettings("test-central")),
-    );
-    expect(spawnSync(process.execPath, [cli, "--check", "--target=test-central"]).status).toBe(1);
+  it.each(["absolute", "relative"])("runs through a chain of links with an %s target", (kind) => {
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), "octogee-target-link-")));
+    symlinkSync(kind === "absolute" ? native : relative(directory, native), join(directory, "first"));
+    symlinkSync("first", join(directory, "deployment-target"));
+    symlinkSync(distribution, join(directory, "distribution"));
+    const args = ["--target=test-central"];
+    expect(run([join(directory, "deployment-target")], args)).toEqual(run([native], args));
+    expect(run([join(directory, "distribution/deployment-target.sh")], args)).toEqual(run([native], args));
   });
 
   it("supports strict Bash callers and rejects unrecognized commands", () => {

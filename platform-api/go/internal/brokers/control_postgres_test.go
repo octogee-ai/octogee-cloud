@@ -122,23 +122,37 @@ func TestPostgresControl(t *testing.T) {
 		}
 	}
 	const mint = "/api/builder/gateways/gw1/openclaw-ticket"
-	m := call(mint, "")
-	if m.Code != 201 {
-		t.Fatalf("mint %d %s", m.Code, m.Body)
+	mintTicket := func() string {
+		t.Helper()
+		m := call(mint, "")
+		if m.Code != 201 {
+			t.Fatalf("mint %d %s", m.Code, m.Body)
+		}
+		var grant struct {
+			LaunchURL string `json:"launchUrl"`
+		}
+		must(json.Unmarshal(m.Body.Bytes(), &grant))
+		ticket, ok := strings.CutPrefix(grant.LaunchURL, "https://api.example.test/g/gw1/openclaw/launch/")
+		if !ok || len(ticket) != 43 {
+			t.Fatal("invalid launch URL")
+		}
+		return ticket
 	}
-	var grant struct {
-		LaunchURL string `json:"launchUrl"`
-	}
-	must(json.Unmarshal(m.Body.Bytes(), &grant))
-	ticket, ok := strings.CutPrefix(grant.LaunchURL, "https://api.example.test/g/gw1/openclaw/launch/")
-	if !ok || len(ticket) != 43 {
-		t.Fatal("invalid launch URL")
+	ticket := mintTicket()
+	if stored, err := db.Access.GetControlTicket(ctx, ticket); err != nil || stored != nil {
+		t.Fatalf("the ticket itself is stored: %v, %v", stored, err)
 	}
 	const base = `{"gatewayId":"gw1","revisionId":"gw1","sessionId":"12345678-1234-4234-8234-123456789abc"`
 	exchange := base + `,"ticket":"` + ticket + `"}`
 	check(prefix+"/redeem", strings.Replace(exchange, `"revisionId":"gw1"`, `"revisionId":"other"`, 1), 403, "forbidden")
 	check(prefix+"/redeem", base+`,"ticket":"a","extra":true}`, 400, "invalid-request")
 	check(prefix+"/redeem", base+`,"ticket":"`+strings.Repeat("x", 16<<10)+`"}`, 413, "request-too-large")
+	minted := now
+	now = minted.Add(publicroutes.OpenClawControlTicketTTL - time.Millisecond)
+	check(prefix+"/redeem", exchange, 409, "gateway-not-ready")
+	now = minted.Add(publicroutes.OpenClawControlTicketTTL)
+	check(prefix+"/redeem", exchange, 404, "ticket-invalid")
+	now = minted
 	results := make(chan *httptest.ResponseRecorder, 2)
 	for range 2 {
 		go func() { results <- call(prefix+"/redeem", exchange) }()

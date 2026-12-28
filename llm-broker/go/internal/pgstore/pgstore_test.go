@@ -12,12 +12,16 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -220,15 +224,38 @@ func TestInMemoryUsageLedgerContracts(t *testing.T) {
 	checkUsageLedger(t, NewInMemoryUsageLedger())
 }
 
+// This module does not depend on core/go, so read its migrations from source.
+func platformSchema(t *testing.T) string {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), "../../../../core/go/platformstate/migrations.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ddl strings.Builder
+	ast.Inspect(file, func(node ast.Node) bool {
+		field, ok := node.(*ast.KeyValueExpr)
+		if !ok {
+			return true
+		}
+		if name, ok := field.Key.(*ast.Ident); ok && name.Name == "SQL" {
+			sql, err := strconv.Unquote(field.Value.(*ast.BasicLit).Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ddl.WriteString(sql + ";\n")
+		}
+		return true
+	})
+	if ddl.Len() == 0 {
+		t.Fatal("found no platform migrations")
+	}
+	return ddl.String()
+}
+
 func TestPostgresUsageLedgerContracts(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("requires disposable PostgreSQL")
-	}
-	ddl, err := exec.CommandContext(t.Context(), "node", "--input-type=module", "-e", `import {PLATFORM_STATE_MIGRATIONS as migrations} from "../../../../core/src/platform-state/postgres/migrations.ts";
- for (const migration of migrations) console.log(migration.sql);`).CombinedOutput()
-	if err != nil {
-		t.Fatalf("platform migrations: %v: %s", err, ddl)
 	}
 	ctx := t.Context()
 	conn, err := pgx.Connect(ctx, dsn)
@@ -242,7 +269,7 @@ func TestPostgresUsageLedgerContracts(t *testing.T) {
 	}
 	defer tx.Rollback(ctx)
 	const schema = "broker_ledger_contract"
-	if _, err := tx.Exec(ctx, "CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema+"; "+string(ddl)); err != nil {
+	if _, err := tx.Exec(ctx, "CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema+"; "+platformSchema(t)); err != nil {
 		t.Fatal(err)
 	}
 	checkUsageLedger(t, NewPostgresUsageLedger(tx, schema))
@@ -396,6 +423,65 @@ func checkUsageLedger(t *testing.T, ledger UsageLedger) {
 	if len(page2.Events) != 1 || page2.Events[0].EventID != "ev-2" {
 		t.Fatalf("unexpected page2: %+v", page2)
 	}
+	checkUsageLedgerSpendScope(t, ledger, now)
+}
+
+func checkUsageLedgerSpendScope(t *testing.T, ledger UsageLedger, now int64) {
+	t.Helper()
+	ctx := t.Context()
+	window := model.UsageWindowStartMs(now)
+	later := window + 5*3_600_000
+	record := func(event, owner string, at, start int64, countsTowardSpend bool) {
+		t.Helper()
+		entry := model.ModelBrokerUsageLedgerEntry{EventID: event, OwnerKey: owner, CreatedAt: at, ExpiresAt: at + 1000, TotalTokens: 10, CostUsd: 1, ChargeUsd: 1, Event: map[string]any{}}
+		if countsTowardSpend {
+			entry.SpendPeriods = []model.SpendPeriodEntry{{Period: model.PeriodWindow, StartMs: start}}
+		}
+		if ok, err := ledger.Record(ctx, entry); err != nil || !ok {
+			t.Fatalf("%s: applied=%t err=%v", event, ok, err)
+		}
+	}
+	spent := func(owner string, start, want int64) {
+		t.Helper()
+		got, err := ledger.ReadSpend(ctx, owner, model.PeriodWindow, start)
+		if err != nil || got.RequestCount != want || got.ChargeUsd != float64(want) {
+			t.Fatalf("%s at %d: %+v, want %d calls, err=%v", owner, start, got, want, err)
+		}
+	}
+	record("scope-1", "neighbor-a", now, window, true)
+	record("scope-2", "neighbor-b", now, window, true)
+	record("scope-3", "neighbor-a", now, window, false)
+	spent("neighbor-a", window, 1)
+	spent("neighbor-b", window, 1)
+	record("scope-4", "neighbor-a", later, later, true)
+	record("scope-5", "neighbor-a", now, window, true)
+	spent("neighbor-a", later, 1)
+
+	before, err := ledger.ReadFundedBudgetLedger(ctx, "starter")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := "owner-1"
+	foreign := model.ModelBrokerUsageLedgerEntry{EventID: "scope-6", OwnerKey: "neighbor-b", CreatedAt: now, ExpiresAt: now + 1000, TotalTokens: 10, CostUsd: 1, ChargeUsd: 1, Event: map[string]any{},
+		SpendPeriods:      []model.SpendPeriodEntry{{Period: model.PeriodWindow, StartMs: window}},
+		BalanceDebitOwner: &owner,
+		FundedBudget:      &model.ModelBrokerUsageLedgerFundedBudgetCharge{LedgerKey: "starter", OwnerUID: "neighbor-b", Binding: map[string]any{"grantId": "g-1"}, ExpiresAtMs: now + 1000},
+	}
+	balance, err := ledger.ReadBalance(ctx, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := ledger.Record(ctx, foreign); ok || !errors.Is(err, ErrFundedLedgerMismatch) {
+		t.Fatalf("another owner charged a funded budget: applied=%t err=%v", ok, err)
+	}
+	after, err := ledger.ReadFundedBudgetLedger(ctx, "starter")
+	if err != nil || after.ChargeUsd != before.ChargeUsd || after.RequestCount != before.RequestCount {
+		t.Fatalf("refused charge changed the budget: %+v err=%v", after, err)
+	}
+	if got, err := ledger.ReadBalance(ctx, owner); err != nil || got != balance {
+		t.Fatalf("refused charge debited the balance: %v err=%v", got, err)
+	}
+	spent("neighbor-b", window, 1)
 }
 
 func newPipeHTTPClient(handler http.Handler) (*http.Client, func()) {
