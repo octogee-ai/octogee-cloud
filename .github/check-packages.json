@@ -23,6 +23,13 @@
       "goOnly": true
     },
     {
+      "name": "vm-systemd",
+      "installs": "vm-systemd",
+      "go": true,
+      "goOnly": true,
+      "run": "cd scripts/go\nlog=\"$(mktemp)\"\nOCTOGEE_NATIVE_SYSTEMD=1 go test -count=1 -timeout 600s -v -run '^TestNative' ./vm | tee \"$log\"\npassed=\"$(grep -c '^--- PASS: TestNative' \"$log\")\"\ndefined=\"$(cat vm/*_test.go | grep -c '^func TestNative')\"\ntest \"$passed\" -eq \"$defined\"\n"
+    },
+    {
       "name": "core",
       "installs": "core",
       "run": "cd core\npnpm run typecheck\npnpm test\n"
