@@ -66,3 +66,31 @@ func TestScriptsStopWhenTheClusterCannotBeSelected(t *testing.T) {
 		}
 	}
 }
+
+// The public control plane endpoint is closed, so credentials without the DNS endpoint reach nothing.
+func TestCredentialsUseTheDNSEndpoint(t *testing.T) {
+	t.Parallel()
+	const caller = "--impersonate-service-account=caller@example.iam.gserviceaccount.com"
+	const wrapped = "gcloud() { command gcloud " + caller + ` "$@"; }` + "\n"
+	load := "source '" + scripttest.Path("scripts/lib/deployment-target.sh") + "'\n"
+	for name, tc := range map[string]struct{ before, command, prefix, added string }{
+		"plain":                   {command: "container clusters get-credentials main --region us-central1", added: " --dns-endpoint"},
+		"already chosen":          {command: "container clusters get-credentials main --dns-endpoint"},
+		"private address chosen":  {command: "container clusters get-credentials main --internal-ip"},
+		"global flags first":      {command: "--project data --quiet --verbosity=error container clusters get-credentials main", added: " --dns-endpoint"},
+		"flags between the words": {command: "container --project data clusters --quiet get-credentials main", added: " --dns-endpoint"},
+		"token file":              {command: "--access-token-file /token container clusters get-credentials main", added: " --dns-endpoint"},
+		"another cluster command": {command: "--project data container clusters list"},
+		"another command":         {command: "secrets describe get-credentials"},
+		"caller's own function":   {before: wrapped, command: "container clusters get-credentials main", prefix: caller + " ", added: " --dns-endpoint"},
+		"loaded twice":            {before: wrapped + load, command: "container clusters get-credentials main", prefix: caller + " ", added: " --dns-endpoint"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			result := library(t, "", tc.before+load+"gcloud "+tc.command, tools{"gcloud": func(call) reply { return reply{} }}).Succeeded(t)
+			if want := "gcloud " + tc.prefix + tc.command + tc.added; len(result.Calls) != 1 || result.Calls[0].String() != want {
+				t.Errorf("ran %v, want %s", result.Calls, want)
+			}
+		})
+	}
+}

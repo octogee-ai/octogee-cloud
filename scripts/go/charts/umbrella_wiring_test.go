@@ -409,3 +409,14 @@ func contains(labels, selector map[string]any) bool {
 	}
 	return true
 }
+
+// A default would let a browser on one environment's site call another environment.
+func TestBrowserOriginsHaveNoDefault(t *testing.T) {
+	t.Parallel()
+	platform := umbrella()
+	platform.Values = nil
+	platform.Refused(t, "global.publicAppOrigins is required")
+	fleet := gateway()
+	delete(fleet.Set, "gatewayEdge.publicAppOrigins[0]")
+	fleet.Refused(t, "gatewayEdge.publicAppOrigins is required")
+}
