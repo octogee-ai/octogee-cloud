@@ -62,6 +62,9 @@ func TestEverythingOnABuilderRunsAsThePersonsUser(t *testing.T) {
 					}
 				}
 			}
+			if mode := h.afs.chmods[h.d.StateRoot+"/tokens"]; mode != 0o700 {
+				t.Errorf("the tokens folder has mode %v; the desktop's user could read the computer's cloud token", mode)
+			}
 			home := h.d.StateRoot + "/volumes/data/.openclaw"
 			for _, path := range []string{h.d.StateRoot + "/desktop-home/Documents", home, home + "/" + UserClaimFile} {
 				if owner := lastOwner(h.afs, path); owner != "1000:1000" {
@@ -117,7 +120,11 @@ func TestABuilderReturnsFromSeparateUsers(t *testing.T) {
 		h.docker.containers[name] = &fakeContainerEntry{Running: true, Config: map[string]any{"Image": "separate-users", "User": user, "HostConfig": map[string]any{}}}
 	}
 	var order []string
+	pullFails := true
 	h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+		if pullFails && method == http.MethodPost && strings.HasPrefix(reqPath, "/images/create") {
+			return nil, true, errors.New("pull failed")
+		}
 		if method == http.MethodDelete && strings.HasPrefix(reqPath, "/containers/octogee-gateway?") {
 			order = append(order, "stop")
 		}
@@ -146,6 +153,15 @@ func TestABuilderReturnsFromSeparateUsers(t *testing.T) {
 			return h.afs.Chown(path, uid, gid)
 		},
 	}
+	if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil); err == nil {
+		t.Fatal("the update went through without its image")
+	}
+	for _, path := range copies {
+		if _, kept := h.afs.files[path]; !kept {
+			t.Errorf("the running containers lost %s", path)
+		}
+	}
+	pullFails = false
 	if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil); err != nil {
 		t.Fatal(err)
 	}

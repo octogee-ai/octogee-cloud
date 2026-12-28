@@ -873,7 +873,7 @@ func writeTokens(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntim
 		if err := deps.Fs.Chown(tokensRoot, 0, 0); err != nil {
 			return false, errors.Join(append(fetchErrs, err)...)
 		}
-		if err := deps.Fs.Chmod(tokensRoot, 0o711); err != nil {
+		if err := deps.Fs.Chmod(tokensRoot, 0o700); err != nil {
 			return false, errors.Join(append(fetchErrs, err)...)
 		}
 		pending := deps.effectivePendingTokenContainersLocked(nil)
@@ -3134,7 +3134,7 @@ func canApplyDuringOpenShellOutage(plan BundlePlan, running []*ContainerInspecti
 }
 
 // removeSplitUserCopies deletes the secrets that the versions with separate users
-// copied for their gateway and edge.
+// copied for their gateway and edge. Those containers read them until replaced.
 func removeSplitUserCopies(deps *VmAgentDeps) error {
 	return errors.Join(
 		deps.Fs.Remove(deps.StateRoot+"/tokens/desktop-control-edge/secret"),
@@ -3231,9 +3231,6 @@ func ConvergeOnce(
 		return state, err
 	}
 	next.HostDesktopAuth = &desktopAuth
-	if err := removeSplitUserCopies(deps); err != nil {
-		return state, err
-	}
 	plan, err := PlanBundle(bundle, PlanContext{
 		StateRoot:   deps.StateRoot,
 		InstanceID:  identity.InstanceID,
@@ -3260,6 +3257,9 @@ func ConvergeOnce(
 		if err := ensureVolumes(ctx, deps, bundle, identity.InstanceID, &plan, false); err != nil {
 			return state, err
 		}
+	}
+	if err := removeSplitUserCopies(deps); err != nil {
+		return state, err
 	}
 	if bundle.AllowPasswordlessSudo && (deps.SudoModeFile != "" || deps.BuilderIdentityFile != "") {
 		if err := ensureSudoPrivilegeModeIfCurrent(deps, bundle, true, sudoDecisionGen); err != nil {
