@@ -551,10 +551,6 @@ func (r *JournalRepo) CreateOperation(ctx context.Context, operation map[string]
 	return InsertRecord(ctx, r.session, "journal.operations.create", operationsTable, prepareOperationFields(operation), false)
 }
 
-func (r *JournalRepo) PutOperation(ctx context.Context, operation map[string]any) error {
-	return InsertRecord(ctx, r.session, "journal.operations.put", operationsTable, prepareOperationFields(operation), true)
-}
-
 func (r *JournalRepo) PatchOperation(ctx context.Context, operationID string, patch map[string]any, fence *OperationFence) error {
 	table := operationsTable
 	if isClearValue(patch["createdBy"]) {
@@ -628,10 +624,6 @@ func (r *JournalRepo) PatchAudit(ctx context.Context, auditID string, patch map[
 		}
 	}
 	return UpdateRecord(ctx, r.session, "journal.audits.patch", RecordTarget{Table: operationAuditsTable, Key: []any{auditID}}, patch, checks)
-}
-
-func (r *JournalRepo) DeleteAudit(ctx context.Context, auditID string) error {
-	return DeleteRecord(ctx, r.session, "journal.audits.delete", RecordTarget{Table: operationAuditsTable, Key: []any{auditID}}, nil)
 }
 
 func (r *JournalRepo) GetRecoveryReceipt(ctx context.Context, receiptID string) (map[string]any, error) {

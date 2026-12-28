@@ -143,7 +143,7 @@ for slug in "${SLUGS[@]}"; do
   echo -e "${CYAN}── reconcile: $slug ($ENV) ──────────────────────────────${NC}"
   # The tool prints the ordered plan, refuses --apply if problems[], applies
   # in fixed order (PostgreSQL last), then self-verifies (re-plan == empty).
-  node ops/with-platform-state.mjs --env="$ENV" -- go -C ../core/go run ./cmd/reconcile-gitea-org --env="$ENV" --slug="$slug" $TOOL_ARGS
+  ops/with-platform-state.sh --env="$ENV" -- go -C ../core/go run ./cmd/reconcile-gitea-org --env="$ENV" --slug="$slug" $TOOL_ARGS
 done
 
 echo ""

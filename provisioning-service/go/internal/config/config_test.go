@@ -167,6 +167,7 @@ func testCAPEM(t *testing.T) string {
 }
 
 func TestDatabaseSettingsAndPgxConfig(t *testing.T) {
+	t.Setenv("PGHOST", "localhost")
 	caPEM := testCAPEM(t)
 	env := map[string]string{
 		"PROVISIONING_DB_HOST":                "10.1.2.3",
@@ -187,6 +188,9 @@ func TestDatabaseSettingsAndPgxConfig(t *testing.T) {
 	}
 	if poolCfg.ConnConfig.TLSConfig == nil || poolCfg.ConnConfig.TLSConfig.ServerName != "db.internal" || poolCfg.ConnConfig.TLSConfig.RootCAs == nil {
 		t.Fatalf("unexpected TLS config: %+v", poolCfg.ConnConfig.TLSConfig)
+	}
+	if len(poolCfg.ConnConfig.Fallbacks) != 0 {
+		t.Fatalf("falls back to %+v without the verified identity", poolCfg.ConnConfig.Fallbacks[0])
 	}
 
 	unixEnv := map[string]string{

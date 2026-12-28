@@ -35,7 +35,6 @@ type Store struct {
 	Config            *ConfigRepo
 	Secrets           *SecretsRepo
 	Access            *AccessRepo
-	ChannelIdentities *ChannelIdentitiesRepo
 	Jobs              *JobsRepo
 }
 
@@ -73,7 +72,6 @@ func newStoreWithSession(pool *pgxpool.Pool, schema, schemaIdent string, retry R
 		Config:            &ConfigRepo{session: session},
 		Secrets:           &SecretsRepo{session: session, encryptor: encryptor},
 		Access:            &AccessRepo{session: session},
-		ChannelIdentities: &ChannelIdentitiesRepo{session: session},
 		Jobs:              &JobsRepo{session: session},
 	}
 }

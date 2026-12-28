@@ -122,6 +122,7 @@ fi
 if [[ "$*" == *"compute ssh "* ]]; then
   if [[ "$*" == *"/root/.docker/config.json"* ]]; then cat > "${dir}/docker-config"; exit 0; fi
   if [[ "$*" == *"/etc/octogee-registry-credentials"* ]]; then cat > "${dir}/providers"; exit 0; fi
+  if [[ "$*" == *"octogee-image-stage/stepup"* ]]; then tar -tf - > "${dir}/stepup-files"; cat > /dev/null; exit 0; fi
   if [[ "$*" == *"cat ~/image-build/omarchy-version"* ]]; then echo "4.6.0-1"; exit 0; fi
   if [[ "$*" == *"omarchy version"* ]]; then echo "4.6.0-1"; exit 0; fi
   if [[ "$*" == *"tail -n +"* ]]; then echo "PIPELINE_DONE"; exit 0; fi
@@ -176,13 +177,16 @@ exit 0
     gcloudCalls: readFileSync(gcloudLog, 'utf8').trim().split('\n').filter(Boolean),
     dockerConfig: written('docker-config'),
     providers: written('providers'),
+    stepupFiles: written('stepup-files').split('\n').filter(Boolean),
   };
 }
 
 describe('desktop image two-stage base cache', () => {
   it('reuses a READY cached base image via gcloud compute ssh and skips nested virtualization', () => {
-    const { fp, result, gcloudCalls } = runBuild({ baseStatus: 'ready' });
+    const { fp, result, gcloudCalls, stepupFiles } = runBuild({ baseStatus: 'ready' });
     expect(result.status, result.stderr).toBe(0);
+    expect(stepupFiles).toContain('usr/local/bin/octo-pam-stepup');
+    expect(stepupFiles).toContain('etc/sudoers.d/octo-desktop');
     expect(gcloudCalls.some(line => line.includes('--enable-nested-virtualization'))).toBe(false);
     expect(gcloudCalls.some(line => line.includes('compute instances create octogee-image-ci-1-1') && line.includes(`--image octogee-computer-base-${fp.slice(0, 24)}`))).toBe(true);
     expect(gcloudCalls.some(line => line.includes('compute ssh octo@octogee-image-ci-1-1') && line.includes(`docker pull --quiet ${gatewayImage}`) && line.includes(`docker pull --quiet ${edgeImage}`))).toBe(true);

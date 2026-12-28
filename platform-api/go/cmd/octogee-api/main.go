@@ -520,7 +520,7 @@ func main() {
 	projectsDeps := projects.ProjectsDeps{
 		Store:             projectsAdapter,
 		SaveWorkspaceBlob: internalroutes.NewWorkspaceBlobWriter(blobs),
-		DeliveryIntents:   projects.NewPostgresDeliveryIntentsStore(pool),
+		DeliveryIntents:   projects.NewPostgresDeliveryIntentsStore(pool, "platform"),
 		FeaturePolicy:     featurePolicy,
 		VerifyToken:       userVerifier,
 		CreateLimiter:     middleware.NewRateLimiter(30, time.Minute, nil, logger),

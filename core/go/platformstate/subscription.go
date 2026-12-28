@@ -8,9 +8,9 @@ import (
 
 var ErrSubscriptionBusy = errors.New("another subscription change is in progress")
 
-// WithSubscriptionOwner serializes credential mutations with the Node service
-// during rolling upgrades. The lock spans remote secret writes and must never
-// cause the caller's external effects to be retried as a DB transaction.
+// WithSubscriptionOwner serializes one user's credential mutations. The lock
+// spans remote secret writes and must never cause the caller's external effects
+// to be retried as a DB transaction.
 func (s *Store) WithSubscriptionOwner(ctx context.Context, uid string, wait bool, work func() error) error {
 	deadline := time.Now().Add(5 * time.Second)
 	for {

@@ -121,12 +121,6 @@ describe("required core PostgreSQL CI", () => {
       .filter(file => file.endsWith(".integration.spec.ts"))
       .map(file => "src/" + file.replaceAll("\\", "/"))
       .sort();
-    expect(specs.length).toBeGreaterThanOrEqual(46);
-    expect(specs).toEqual(expect.arrayContaining([
-      "src/agent-store-handoff.integration.spec.ts",
-      "src/held-return-database-barrier.integration.spec.ts",
-      "src/platform-state/postgres/__tests__/migrate.integration.spec.ts",
-    ]));
     const runs = calls.filter(call => call.command === "npm" && call.args[0] === "test");
     expect(runs.map(run => run.args.at(-1))).toEqual(["--maxWorkers=1", "--maxWorkers=3"]);
     expect(runs[0].args).toContain("src/held-return-database-barrier.integration.spec.ts");
@@ -137,8 +131,10 @@ describe("required core PostgreSQL CI", () => {
     expect(dsn.username).toBe("octogee_ci_admin");
     const fleet = calls.filter(call => call.command === "go" && call.args.includes("./internal/controller"));
     expect(fleet).toHaveLength(1);
+    expect(fleet[0]!.env!.OCTOGEE_TEST_RESET_HOST).toBe(join(directory, "socket"));
+    expect(calls.some(call => call.command === "createdb" && call.args.includes("octogee_ci_reset"))).toBe(true);
     expect(fleet[0]!.args).toEqual([
-      "test", "-race", "-timeout", "300s", "-count=1", "-run", "^TestPostgres",
+      "test", "-race", "-timeout", "600s", "-count=1", "-run", "^TestPostgres",
       "./internal/controller", "./internal/adminapi", "./internal/migration",
     ]);
     const platform = calls.filter(call => call.command === "go" && call.cwd?.endsWith("platform-api/go"));
@@ -273,7 +269,7 @@ describe("required core PostgreSQL CI", () => {
     expect(startedConfiguration).toMatch(/^max_locks_per_transaction = 10$/m);
     expect(restartedConfiguration).toMatch(/^max_locks_per_transaction = 64$/m);
     expect(restartIndex).toBeGreaterThan(integrationIndex);
-    const schemaIndex = calls.findIndex(call => call.args.includes("src/platform-state/postgres/__tests__/migrate.integration.spec.ts"));
+    const schemaIndex = calls.findIndex(call => call.command === "npm" && call.args.includes("--maxWorkers=3"));
     expect(schemaIndex).toBeGreaterThan(restartIndex);
     expect(pinRollDbIndex).toBeGreaterThan(schemaIndex);
     expect(pinRollRunIndex).toBeGreaterThan(pinRollDbIndex);

@@ -312,7 +312,7 @@ For an external OIDC issuer, set `octogee-api.oidc.issuer`, `.audience`, and
 checks signed ID tokens and uses the subject (`sub`) as the platform UID, so
 provision the account under that UID. With an issuer configured the API accepts
 only its ID tokens and refuses Mattermost sessions and personal access tokens.
-An application using OIDC supplies its own browser sign-in flow. Operator sign-in for Fleet uses a [separate identity interface](../core/src/identity-provider.ts).
+An application using OIDC supplies its own browser sign-in flow. Operator sign-in for Fleet uses a [separate identity interface](../fleet-controller/go/internal/adminapi/auth.go).
 
 ## Replaceable parts
 
@@ -321,12 +321,12 @@ replace. In code they are these interfaces:
 
 | Part | Interface |
 | --- | --- |
-| Git host | `GitHost` in `core/src/git-host/types.ts` |
-| Chat host | `ChannelHost` in `core/src/channel-host/types.ts` |
-| Operator identity | `IdentityProvider` in `core/src/identity-provider.ts` |
+| Git host | `GitHost` in `provisioning-service/go/internal/hosts/hosts.go` |
+| Chat host | `ChatHost` in `provisioning-service/go/internal/hosts/hosts.go` |
+| Operator identity | `IdentityProvider` in `fleet-controller/go/internal/adminapi/auth.go` |
 | User identity | `UserIdentityProvider` in `core/src/user-identity-provider.ts` |
-| Secret store | `SecretStore` in `core/src/secret-store-types.ts` |
-| Encryption | `Encryptor` in `core/src/encryptor.ts` |
+| Secret store | `SecretStore` in `core/go/secretstore/postgres_store.go` |
+| Encryption | `Encryptor` in `core/go/secretstore/encryptor.go` |
 
 ## How a product builds on top
 

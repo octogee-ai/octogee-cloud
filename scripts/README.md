@@ -23,7 +23,7 @@ tests under `desktop/image/`.
 | --- | --- | --- |
 | [`distribution/`](distribution/README.md) | Product integration | Supported tools for image metadata, deployment targets and integration tests in a pinned Cloud checkout |
 | `lib/` | Operator and CI | The code behind the tools, for example the image build plans, the component import boundary and the workspace dependency check |
-| `ops/` | Operator | The installers `kind-install.sh`, `gke-install.sh` and `eks-install.sh` with their values; `operator-token.mjs`; `with-platform-state.mjs` |
+| `ops/` | Operator | The installers `kind-install.sh`, `gke-install.sh` and `eks-install.sh` with their values; `with-platform-state.sh` |
 | `go/cmd/` | Operator | `audit-coverage` ranks TypeScript modules by recent changes and direct test imports |
 | `*.sh` at the top level | Operator | Setting up, verifying and tearing down an install's namespace, secrets, Mattermost, Gitea, Cloud SQL and monitoring, and shells into a gateway |
 | `ci/` | CI | `cloud-build.mjs` and `image-build.mjs` (what each image builds from), `release-packages.mjs` and `release-charts.mjs`, `factory-deny-list-scan.ts`, `core-postgres.mjs` |
@@ -31,12 +31,12 @@ tests under `desktop/image/`.
 
 ## Retiring the legacy Discord placeholder
 
-After building the libraries, use the hosted deployment registry in
-`OCTOGEE_DEPLOYMENT_TARGETS` and the existing active PROD kube context.
+Set `OCTOGEE_DEPLOYMENT_TARGETS` to the absolute path of the hosted
+deployment registry and use the existing active PROD kube context.
 Run the read-only check from the repository root.
 
 ```bash
-node scripts/ops/retire-legacy-alertmanager.mjs
+go -C core/go run ./cmd/retire-legacy-alertmanager
 ```
 
 The check requires the original managed Alertmanager selector, recent
@@ -46,7 +46,7 @@ It checks configuration only. Confirm delivery through Cloud Monitoring
 and confirm the legacy config has no other required routes before applying.
 
 ```bash
-node scripts/ops/retire-legacy-alertmanager.mjs --apply
+go -C core/go run ./cmd/retire-legacy-alertmanager --apply
 ```
 
 This separate, one-time action checks the resource version and selector,
