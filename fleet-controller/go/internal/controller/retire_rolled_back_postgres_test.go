@@ -1,7 +1,9 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
@@ -17,9 +20,11 @@ import (
 func failedUpdate(t *testing.T, stopped bool, report func(*heldGuestFixture)) (*heldGuestFixture, platformstate.OperationRecord) {
 	t.Helper()
 	f := newHeldGuest(t)
+	maps.Copy(f.guest.disks.Home, map[string]any{"name": "home", "projectId": "project", "zone": "zone", "diskType": "pd-balanced"})
+	f.check(f.db.Users.Patch(t.Context(), f.uid, map[string]any{"home": map[string]any{"homeDisk": f.guest.disks.Home}}, nil))
 	home := f.runtime().VMHome
 	home["lastCheckpoint"] = map[string]any{"instanceId": "123", "completedAt": 165, "coverage": "builder-home-v2"}
-	f.check(f.db.FleetRegistry.Patch(t.Context(), f.id, map[string]any{"vmHome": home,
+	f.check(f.db.FleetRegistry.Patch(t.Context(), f.id, map[string]any{"vmHome": home, "vmSpec": map[string]any{"imageFamily": "family"},
 		"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": 170, "mountedCustomers": []string{}, "migratingIn": []string{}}}, nil))
 	if stopped {
 		f.stop()
@@ -38,9 +43,46 @@ func failedUpdate(t *testing.T, stopped bool, report func(*heldGuestFixture)) (*
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	maps.Copy(f.d.env, cleanupTestEnv(srv.URL))
 	maps.Copy(f.d.env, map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"})
-	f.guest.state.Labels = map[string]string{"octogee-owner-uid": f.uid}
+	f.guest.state.Labels = map[string]string{"octogee-owner-uid": f.uid, "octogee-environment": "test", "purpose": "octogee-computer"}
 	f.now += 60_000
 	return f, op
+}
+
+// replacedGuest is a powered off computer whose boot disk can be replaced.
+type replacedGuest struct {
+	coldVM
+	gone bool
+}
+
+func (v *replacedGuest) image() *compute.BootImageConfig {
+	return &compute.BootImageConfig{ID: "78", Image: "next", Status: "READY", HomeAdmission: true}
+}
+
+func (v *replacedGuest) ReadFamilyImage(context.Context, string, string) (*compute.BootImageConfig, error) {
+	return v.image(), nil
+}
+
+func (v *replacedGuest) ReadImage(context.Context, string, string) (*compute.BootImageConfig, error) {
+	return v.image(), nil
+}
+
+func (v *replacedGuest) Get(ctx context.Context, zone, name string) (*compute.VmDescription, error) {
+	if v.gone {
+		return nil, nil
+	}
+	return v.coldVM.Get(ctx, zone, name)
+}
+
+func (v *replacedGuest) Delete(context.Context, string, string) error {
+	v.gone = true
+	return nil
+}
+
+func (v *replacedGuest) VerifyDetachedOwnerHome(_ context.Context, home map[string]any, _ string) error {
+	if !v.gone || home["id"] != v.disks.Home["id"] {
+		return errors.New("home is not detached")
+	}
+	return nil
 }
 
 func bootFailed(f *heldGuestFixture) {
@@ -66,17 +108,41 @@ func (f *heldGuestFixture) forceReplace() (int, string) {
 	return f.post("users/"+f.uid+"/vm/replace", `{"force":true,"acceptBootDataLoss":true}`)
 }
 
-func (f *heldGuestFixture) expectParkedHome(status string) {
+// replace runs an accepted forced replacement to its end.
+func (f *heldGuestFixture) replace() (platformstate.OperationRecord, *replacedGuest) {
+	f.t.Helper()
+	code, body := f.forceReplace()
+	var out map[string]any
+	if err := json.Unmarshal([]byte(body), &out); err != nil || code != http.StatusAccepted {
+		f.t.Fatalf("forced replacement: %d %s", code, body)
+	}
+	f.guest.disks.BootImageName = "previous"
+	f.guest.state.Disks = []compute.AttachedGuestDisk{{Source: "projects/project/zones/zone/disks/boot", Boot: true, AutoDelete: true}, {Source: textField(f.guest.disks.Home, "source"), DeviceName: "octogee-home"}}
+	vm := &replacedGuest{coldVM: coldVM{f.guest}}
+	f.d.vm = vm
+	id := textField(out, "operationId")
+	for range 5 {
+		if op := f.op(id); op.Status == "pending" || op.Status == "running" {
+			f.check(f.d.advanceOperation(f.t.Context(), op))
+		}
+	}
+	return f.op(id), vm
+}
+
+func (f *heldGuestFixture) expectReplaceable(parked string) {
 	f.t.Helper()
 	owner, err := f.db.Users.Get(f.t.Context(), f.uid)
 	f.check(err)
 	computer := owner.Home.Computer
 	if f.runtime() != nil || computer["instanceId"] != "123" || computer["gatewayId"] != f.id || number(computer["parkedAt"]) == 0 ||
-		owner.Home.HomeDisk["id"] != "33" || owner.Gateway.GatewayID != f.source || f.guest.state.Status != status || len(f.guest.events) != 0 {
+		owner.Home.HomeDisk["id"] != "33" || owner.Gateway.GatewayID != f.source || f.guest.state.Status != parked || len(f.guest.events) != 0 {
 		f.t.Fatalf("the owner lost the computer: %v %v %v", computer, owner.Home.HomeDisk, f.guest.events)
 	}
-	if code, body := f.forceReplace(); code != http.StatusAccepted {
-		f.t.Fatalf("forced replacement: %d %s", code, body)
+	op, vm := f.replace()
+	owner, err = f.db.Users.Get(f.t.Context(), f.uid)
+	f.check(err)
+	if op.Status != "succeeded" || !vm.gone || owner.Home.Computer != nil || owner.Home.HomeDisk["id"] != "33" || owner.Fences.ComputerRecovery != nil {
+		f.t.Fatalf("forced replacement %s: %s %v", op.Status, value(op.Error), owner.Home)
 	}
 }
 
@@ -100,8 +166,18 @@ func TestPostgresFailedUpdateLeavesARetirableComputer(t *testing.T) {
 				t.Fatalf("retirement %s: %s", op.Status, value(op.Error))
 			}
 			_, parked := f.power()
-			f.expectParkedHome(parked)
+			f.expectReplaceable(parked)
 		})
+	}
+}
+
+func TestPostgresForcedReplacementWaitsForTheRetirement(t *testing.T) {
+	t.Parallel()
+	f, _ := failedUpdate(t, false, bootFailed)
+	retired := f.retire("")
+	f.check(f.db.Journal.PatchOperation(t.Context(), retired.ID, map[string]any{"status": "failed"}, nil))
+	if op, vm := f.replace(); op.Status != "failed" || vm.gone || len(f.guest.events) != 0 {
+		t.Fatalf("replaced during an unfinished retirement: %s %v", op.Status, f.guest.events)
 	}
 }
 
@@ -202,5 +278,5 @@ func TestPostgresFailedUpdateRetirementIsRefusedUntilProven(t *testing.T) {
 	if op.ID != first || op.Status != "succeeded" || op.Input["retainData"] != true {
 		t.Fatalf("second retirement %s: %s %v", op.Status, value(op.Error), op.Input)
 	}
-	f.expectParkedHome("SUSPENDED")
+	f.expectReplaceable("SUSPENDED")
 }
