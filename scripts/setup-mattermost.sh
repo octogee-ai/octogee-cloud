@@ -365,7 +365,7 @@ if ! kubectl get deployment mattermost -n "$K8S_NAMESPACE" >/dev/null 2>&1; then
   echo "  helm upgrade --install octogee \"\$UMBRELLA_CHART\" \\"
   echo "    --server-side=true --force-conflicts \\"
   echo "    -f charts/octogee/values.${ENV}.yaml \\"
-  echo "    -f <(node core/dist/render-deployment-target-helm-values.js --target=$TARGET_ID) \\"
+  echo "    -f <(./scripts/distribution/deployment-target.sh --helm --target=$TARGET_ID) \\"
   echo "    -f \"\$RELEASE_VALUES_FILE\" \\"
   echo "    -n $K8S_NAMESPACE --create-namespace \\"
   echo "    --set \"gitea.gitea.config.database.PASSWD=\$GITEA_DB_PASS\" \\"

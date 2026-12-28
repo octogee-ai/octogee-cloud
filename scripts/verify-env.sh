@@ -189,7 +189,7 @@ done <<< "$SHARED_GW_LIST"
 # ── Header ────────────────────────────────────────────────────────────────────
 print_platform_helm_repair() {
   echo "  Select PLATFORM_SOURCE_SHA from the tested Central release manifest."
-  echo -e "  ${YELLOW}FIX:${NC} RELEASE_VALUES_FILE=\$(mktemp); ./scripts/distribution/render-release-helm-values.sh \"\$PLATFORM_SOURCE_SHA\" > \"\$RELEASE_VALUES_FILE\" && UMBRELLA_CHART_DIR=\$(mktemp -d) && UMBRELLA_CHART=\$(./scripts/package-umbrella-chart.sh --output-dir \"\$UMBRELLA_CHART_DIR\") && helm upgrade --install octogee \"\$UMBRELLA_CHART\" --server-side=true --force-conflicts -f ${HELM_VALUES_FILE} -f <(node core/dist/render-deployment-target-helm-values.js --target=$TARGET_ID) -f \"\$RELEASE_VALUES_FILE\" -n ${NAMESPACE} --kube-context ${K8S_CONTEXT}"
+  echo -e "  ${YELLOW}FIX:${NC} RELEASE_VALUES_FILE=\$(mktemp); ./scripts/distribution/render-release-helm-values.sh \"\$PLATFORM_SOURCE_SHA\" > \"\$RELEASE_VALUES_FILE\" && UMBRELLA_CHART_DIR=\$(mktemp -d) && UMBRELLA_CHART=\$(./scripts/package-umbrella-chart.sh --output-dir \"\$UMBRELLA_CHART_DIR\") && helm upgrade --install octogee \"\$UMBRELLA_CHART\" --server-side=true --force-conflicts -f ${HELM_VALUES_FILE} -f <(./scripts/distribution/deployment-target.sh --helm --target=$TARGET_ID) -f \"\$RELEASE_VALUES_FILE\" -n ${NAMESPACE} --kube-context ${K8S_CONTEXT}"
 }
 
 echo ""

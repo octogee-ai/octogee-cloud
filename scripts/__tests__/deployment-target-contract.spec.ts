@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { GO_BINARY } from "./fixtures/scripts-tree.js";
 import { parse } from "yaml";
 
 const repoRoot = resolve(import.meta.dirname, "../..");
@@ -177,6 +178,7 @@ describe("deployment target consumers", () => {
     const binDir = mkdtempSync(`${tmpdir()}/octogee-no-gcloud-`);
     try {
       symlinkSync(process.execPath, `${binDir}/node`);
+      symlinkSync(GO_BINARY, `${binDir}/go`);
       for (const tool of [
         "bash",
         "basename",
@@ -190,6 +192,7 @@ describe("deployment target consumers", () => {
         "mktemp",
         "printf",
         "rm",
+        "rmdir",
         "sed",
         "sh",
         "tr",

@@ -1062,7 +1062,7 @@ echo "    UMBRELLA_CHART=\$(./scripts/package-umbrella-chart.sh --output-dir \"\
 echo "    helm upgrade --install octogee \"\$UMBRELLA_CHART\" \\"
 echo "      --server-side=true --force-conflicts \\"
 echo "      -f charts/octogee/$VALUES_FILE \\"
-echo "      -f <(node core/dist/render-deployment-target-helm-values.js --target=$TARGET_ID) \\"
+echo "      -f <(./scripts/distribution/deployment-target.sh --helm --target=$TARGET_ID) \\"
 echo "      -f \"\$RELEASE_VALUES_FILE\" \\"
 echo "      -n $K8S_NAMESPACE \\"
 echo "      --set \"gitea.gitea.config.database.PASSWD=\$GITEA_DB_PASS\" \\"
