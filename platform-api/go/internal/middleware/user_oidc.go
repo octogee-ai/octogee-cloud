@@ -792,11 +792,21 @@ func (v *userVerifier) chatAccount(ctx context.Context, token string) (string, e
 		return "", ErrIdentityService
 	}
 	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return "", errUserCredential
+	default:
+		return "", ErrIdentityService
+	}
 	var me struct {
 		ID      string
 		Deleted int64 `json:"delete_at"`
 	}
-	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&me) != nil || me.ID == "" || me.Deleted != 0 {
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&me) != nil {
+		return "", ErrIdentityService
+	}
+	if me.ID == "" || me.Deleted != 0 {
 		return "", errUserCredential
 	}
 	return me.ID, nil

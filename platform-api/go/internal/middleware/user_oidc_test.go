@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1198,6 +1199,13 @@ func chatSessionFixture(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		if outage, failing := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer chat-answers-"); failing {
+			if status, err := strconv.Atoi(outage); err == nil {
+				w.WriteHeader(status)
+			}
+			_, _ = w.Write([]byte("<html>bad gateway</html>"))
+			return
+		}
 		account, known := accounts[r.Header.Get("Authorization")]
 		if r.URL.Path != "/api/v4/users/me" || !known {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -1259,6 +1267,12 @@ func TestChatSessionIdentifiesTheUserWhenNoOIDCIssuerIsConfigured(t *testing.T) 
 	}
 	if len(revoked) != 1 || revoked[0] != "closed" {
 		t.Fatalf("account revocation was reported for %v, want only the closed platform account", revoked)
+	}
+
+	for _, token := range []string{"chat-answers-429", "chat-answers-500", "chat-answers-503", "chat-answers-an-error-page"} {
+		if got := bearerStatus(verifier, token); got != http.StatusServiceUnavailable {
+			t.Errorf("%s: got HTTP %d, want 503 so the caller can retry", token, got)
+		}
 	}
 
 	chat.Close()
