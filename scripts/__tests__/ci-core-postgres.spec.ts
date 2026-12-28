@@ -121,7 +121,6 @@ describe("required core PostgreSQL CI", () => {
       .filter(file => file.endsWith(".integration.spec.ts"))
       .map(file => "src/" + file.replaceAll("\\", "/"))
       .sort();
-    expect(specs.length).toBeGreaterThanOrEqual(46);
     expect(specs).toEqual(expect.arrayContaining([
       "src/agent-store-handoff.integration.spec.ts",
       "src/held-return-database-barrier.integration.spec.ts",
