@@ -337,6 +337,10 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
 			return
 		}
+		if _, ok := body["sourceTransfer"]; ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sourceTransfer is not supported; no move was queued"})
+			return
+		}
 		toGw, _ := body["to"].(string)
 		if toGw == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing target gateway", "required": []string{"to"}})
