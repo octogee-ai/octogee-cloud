@@ -34,8 +34,10 @@ jobs:
         run: |
           node --test scripts/ci/check-test-hygiene.test.mjs scripts/ci/clawsweeper-vertex-review.test.mjs scripts/ci/osv-scan-coverage.test.mjs scripts/ci/weekly-image-refresh.test.mjs
           node scripts/ci/check-test-hygiene.mjs
-      - name: Exercise backend language guard
-        run: node --test scripts/ci/check-backend-typescript.test.mjs
+      - name: Check that backend code is not TypeScript
+        run: |
+          node --test scripts/ci/check-backend-typescript.test.mjs
+          node scripts/ci/check-backend-typescript.mjs
       - name: Select package checks
         id: packages
         env:
@@ -43,7 +45,6 @@ jobs:
         run: |
           if [[ -n "$BASE_SHA" && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
-            node scripts/ci/check-backend-typescript.mjs "$BASE_SHA"
           fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             git diff --name-only --no-renames -z "$BASE_SHA" HEAD > "$RUNNER_TEMP/changed-paths"
