@@ -33,12 +33,11 @@ values and images together. For a build from `main`, follow the
 [tested image selection](kind.md#use-published-images) and
 [Fleet installation](kind.md#operate-the-fleet) for that checkout.
 
-Two [source contracts](../shared/README.md#versioned-contracts-in-the-source-checkout)
-are absent from the published 0.4.3 package. Imports of
-`@octogee/shared/types/fleet-api-v1` and
-`@octogee/shared/server/platform-api-v1` require a checkout that exports
-them and a local library build. The latter describes private service calls.
-Use documented user and Admin API routes for external clients.
+One [source contract](../shared/README.md#versioned-contract-in-the-source-checkout)
+is absent from the published 0.4.3 package. Imports of
+`@octogee/shared/types/fleet-api-v1` require a checkout that exports it and
+a local library build. Use documented user and Admin API routes for external
+clients.
 
 ## Use a library from a clean directory
 
