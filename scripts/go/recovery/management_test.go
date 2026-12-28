@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,7 +41,17 @@ type gateway struct {
 	refuse, hangUp   string
 	ready            int
 	restart          object
-	received         map[string]object
+
+	mu       sync.Mutex
+	received map[string]object
+	hungUp   time.Time
+}
+
+func (g *gateway) request(method string) (params object, asked bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	params, asked = g.received[method]
+	return params, asked
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +77,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if wsjson.Read(r.Context(), conn, &request) != nil || request.Type != "req" {
 			return
 		}
+		g.mu.Lock()
 		g.received[request.Method] = request.Params
+		if request.Method == g.hangUp {
+			g.hungUp = time.Now()
+		}
+		g.mu.Unlock()
 		if request.Method == g.hangUp {
 			return
 		}
@@ -151,13 +167,14 @@ func TestManagementDriverProvesHealthOverAnAuthenticatedConnection(t *testing.T)
 	if result := drive(t, g).Succeeded(t); result.Stdout != healthy {
 		t.Errorf("printed %s", result.Stdout)
 	}
-	connect, _ := json.Marshal(g.received["connect"])
+	params, _ := g.request("connect")
+	connect, _ := json.Marshal(params)
 	for _, want := range []string{`"nonce":"` + nonce + `"`, `"token":"gateway-token"`, `"role":"operator"`, `"scopes":["operator.admin"]`} {
 		if !strings.Contains(string(connect), want) {
 			t.Errorf("connect lacks %s: %s", want, connect)
 		}
 	}
-	if _, asked := g.received["gateway.restart.request"]; asked {
+	if _, asked := g.request("gateway.restart.request"); asked {
 		t.Error("a health check asked for a restart")
 	}
 }
@@ -169,13 +186,13 @@ func TestManagementDriverRestartsOnlyTheBootItObserved(t *testing.T) {
 	if result := drive(t, g, "restart", "boot-1", later).Succeeded(t); result.Stdout != `{"version":1,"attemptId":"attempt-1","beforeBootId":"boot-1","requested":true}` {
 		t.Errorf("printed %s", result.Stdout)
 	}
-	if request := g.received["gateway.restart.request"]; request["reason"] != "octogee.runtime-restart" || request["skipDeferral"] != true {
+	if request, _ := g.request("gateway.restart.request"); request["reason"] != "octogee.runtime-restart" || request["skipDeferral"] != true {
 		t.Errorf("asked for %v", request)
 	}
 	for name, args := range map[string][]string{"another boot": {"restart", "boot-2", later}, "after the deadline": {"restart", "boot-1", earlier}, "another command": {"stop", "boot-1", later}} {
 		g := running()
 		drive(t, g, args...).Refused(t, "management health unconfirmed")
-		if _, asked := g.received["gateway.restart.request"]; asked {
+		if _, asked := g.request("gateway.restart.request"); asked {
 			t.Errorf("%s: restarted", name)
 		}
 	}
@@ -200,11 +217,12 @@ func TestManagementDriverRefusesAnUnprovenGateway(t *testing.T) {
 			t.Parallel()
 			g := running()
 			broken(g)
-			started := time.Now()
 			if result := drive(t, g).Refused(t, "management health unconfirmed"); result.Stdout != "" {
 				t.Errorf("printed %s", result.Stdout)
 			}
-			if g.hangUp != "" && time.Since(started) > 8*time.Second {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			if g.hangUp != "" && (g.hungUp.IsZero() || time.Since(g.hungUp) > 5*time.Second) {
 				t.Error("the driver did not notice that the gateway hung up")
 			}
 		})
