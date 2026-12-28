@@ -16,6 +16,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 // recoveredFixture is an owner on Shared whose retained computer resumed for an
@@ -426,6 +427,13 @@ func TestPostgresRecoveredFailedBootAfterReturn(t *testing.T) {
 			f.check(err)
 			if owner.Fences.PendingNativeSchedulerRetirement == nil || owner.Home.HomeDisk["id"] != disk["id"] || owner.Gateway.GatewayID != f.shared || f.vm.state.Status != "TERMINATED" {
 				t.Fatal("lost scheduler, home, VM or Shared placement")
+			}
+			assignment, err := f.db.Gateways.GetAssignment(ctx, f.shared, f.uid)
+			f.check(err)
+			drainable, err := migration.ConfirmedSupersededActivation(ctx, f.db, *owner, *assignment, f.now)
+			f.check(err)
+			if drainable != (tc.want == "succeeded") {
+				t.Fatalf("Shared drain allowed=%v after retirement %s", drainable, op.Status)
 			}
 			if tc.want == "succeeded" {
 				if f.guest() != nil || owner.Home.Computer["instanceId"] != f.vm.state.ID {
