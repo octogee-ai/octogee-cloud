@@ -628,15 +628,20 @@ func (s gatewayStore) terminateSessions(ctx context.Context, tx pgx.Tx, oid uint
 	return temp.Rollback(ctx)
 }
 
+func sessionsActive(ctx context.Context, tx pgx.Tx, oid uint32) (active bool, err error) {
+	if _, err := tx.Exec(ctx, "SELECT pg_stat_clear_snapshot()"); err != nil {
+		return false, err
+	}
+	err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1"+gatewaySessions+")", oid).Scan(&active)
+	return active, err
+}
+
 // drainSessions runs only once NOLOGIN is committed, so nothing can reconnect.
 func (s gatewayStore) drainSessions(ctx context.Context, tx pgx.Tx, oid uint32) error {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if _, err := tx.Exec(ctx, "SELECT pg_stat_clear_snapshot()"); err != nil {
-			return err
-		}
-		var active bool
-		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1"+gatewaySessions+")", oid).Scan(&active); err != nil || !active {
+		active, err := sessionsActive(ctx, tx, oid)
+		if err != nil || !active {
 			return err
 		}
 		if time.Now().After(deadline) {
@@ -659,6 +664,11 @@ func (s gatewayStore) retire(ctx context.Context, check func() error) error {
 		return errors.New("store retirement connection failed")
 	}
 	defer conn.Close(ctx)
+	// Issuance waits on this lock too. Holding it across both transactions keeps
+	// a queued issuer from enabling the login while an old session is connected.
+	if _, err := conn.Exec(ctx, "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+s.id); err != nil {
+		return err
+	}
 	var oid uint32
 	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
 		if err := s.revoke(ctx, tx, check); err != nil {
@@ -687,6 +697,15 @@ func (s gatewayStore) finishRetirement(ctx context.Context, conn *pgx.Conn, oid 
 		var enabled bool
 		err := tx.QueryRow(ctx, "SELECT oid, rolcanlogin FROM pg_roles WHERE rolname=$1", s.login()).Scan(&current, &enabled)
 		if errors.Is(err, pgx.ErrNoRows) {
+			// Dropping a role leaves its sessions connected, and only a member
+			// of that role could have ended them.
+			active, err := sessionsActive(ctx, tx, oid)
+			if err != nil {
+				return err
+			}
+			if active {
+				return errors.New("gateway sessions outlived their dropped login")
+			}
 			return check()
 		}
 		if err != nil {

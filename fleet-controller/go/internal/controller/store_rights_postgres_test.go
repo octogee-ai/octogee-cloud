@@ -395,14 +395,14 @@ func TestPostgresRetirementEndsEverySession(t *testing.T) {
 		},
 		"while a pool reconnects continuously": func(t *testing.T, f fixture) {
 			ctx, stop := context.WithCancel(f.ctx)
-			first, finished := make(chan struct{}), make(chan struct{})
+			first, finished := make(chan error, 1), make(chan struct{})
 			defer func() { stop(); <-finished }()
 			go func() {
 				defer close(finished)
 				for n := 0; ctx.Err() == nil; n++ {
 					conn, err := f.connect()
 					if n == 0 {
-						close(first)
+						first <- err
 					}
 					if err != nil {
 						return
@@ -410,7 +410,7 @@ func TestPostgresRetirementEndsEverySession(t *testing.T) {
 					_, _ = conn.Exec(ctx, "SELECT pg_sleep(60)")
 				}
 			}()
-			<-first
+			check(t, <-first)
 			check(t, f.slot.retire(f.ctx, current))
 			retired(t, f)
 		},
@@ -432,6 +432,63 @@ func TestPostgresRetirementEndsEverySession(t *testing.T) {
 			check(t, survivor.Ping(f.ctx))
 			check(t, f.slot.retire(f.ctx, current))
 			retired(t, f)
+		},
+		"before a queued issuer enables the login again": func(t *testing.T, f fixture) {
+			issuer, err := pgx.ConnectConfig(f.ctx, config)
+			check(t, err)
+			defer issuer.Close(context.Background())
+			issued := make(chan error, 1)
+			var survivor *pgx.Conn
+			calls := 0
+			check(t, f.slot.retire(f.ctx, func() (err error) {
+				if calls++; calls != 2 {
+					return nil
+				}
+				if survivor, err = f.connect(); err != nil {
+					return err
+				}
+				go func() {
+					issued <- pgx.BeginFunc(f.ctx, issuer, func(tx pgx.Tx) error { return f.slot.issue(f.ctx, tx, password, current) })
+				}()
+				for waiting := false; !waiting && err == nil; time.Sleep(10 * time.Millisecond) {
+					err = f.db.QueryRow(f.ctx, "SELECT cardinality(pg_blocking_pids($1::int)) > 0", issuer.PgConn().PID()).Scan(&waiting)
+				}
+				return err
+			}))
+			check(t, <-issued)
+			if survivor.Ping(f.ctx) == nil {
+				t.Fatal("an old session kept access beside the replacement login")
+			}
+			replacement, err := f.connect()
+			check(t, err)
+			check(t, replacement.Ping(f.ctx))
+		},
+		"unless a dropped login leaves a session connected": func(t *testing.T, f fixture) {
+			id := oid(t, f)
+			var survivor *pgx.Conn
+			calls := 0
+			check(t, pgx.BeginFunc(f.ctx, f.db, func(tx pgx.Tx) error {
+				return f.slot.revoke(f.ctx, tx, func() (err error) {
+					if calls++; calls == 2 {
+						survivor, err = f.connect()
+					}
+					return err
+				})
+			}))
+			check(t, dropStoreRoles(f.ctx, f.db, f.slot.login()))
+			if err := f.slot.finishRetirement(f.ctx, f.db, id, current); err == nil {
+				t.Fatal("reported a connected gateway as retired")
+			}
+			check(t, survivor.Close(f.ctx))
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+				err := f.slot.finishRetirement(f.ctx, f.db, id, current)
+				if err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal(err)
+				}
+			}
 		},
 		"unless the login was reissued": func(t *testing.T, f fixture) {
 			id := oid(t, f)
