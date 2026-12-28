@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1971,21 +1972,21 @@ func profileExpiredInStore(store map[string]any, profileID string, nowMs int64) 
 	return ok && exp > 0 && int64(exp) <= nowMs
 }
 
-func removeSubscriptionProfiles(ctx context.Context, storeReader byosubsyncback.NodeStoreReader, agentDir string, providers []string) (bool, error) {
-	if len(providers) == 0 {
-		return false, nil
-	}
+func readSubscriptionProfiles(ctx context.Context, storeReader byosubsyncback.NodeStoreReader, agentDir string) (store, profiles map[string]any, err error) {
 	raw, err := storeReader.ReadAuthProfileStore(ctx, agentDir)
-	if err != nil || raw == nil {
-		return false, err
+	if err != nil || raw == nil || json.Unmarshal([]byte(*raw), &store) != nil {
+		return nil, nil, err
 	}
-	var store map[string]any
-	if err := json.Unmarshal([]byte(*raw), &store); err != nil || store == nil {
-		return false, nil
+	return store, asMap(store["profiles"]), nil
+}
+
+func removeSubscriptionProfiles(ctx context.Context, storeReader byosubsyncback.NodeStoreReader, agentDir string, providers []string) error {
+	if len(providers) == 0 {
+		return nil
 	}
-	profiles := asMap(store["profiles"])
-	if profiles == nil {
-		return false, nil
+	store, profiles, err := readSubscriptionProfiles(ctx, storeReader, agentDir)
+	if err != nil {
+		return err
 	}
 	removed := false
 	for _, p := range providers {
@@ -1996,13 +1997,30 @@ func removeSubscriptionProfiles(ctx context.Context, storeReader byosubsyncback.
 		}
 	}
 	if !removed {
-		return false, nil
+		return nil
 	}
 	if len(profiles) == 0 {
-		return true, storeReader.DeleteAuthProfileStore(ctx, agentDir)
+		return storeReader.DeleteAuthProfileStore(ctx, agentDir)
 	}
-	store["profiles"] = profiles
-	return true, storeReader.WriteAuthProfileStore(ctx, agentDir, store)
+	return storeReader.WriteAuthProfileStore(ctx, agentDir, store)
+}
+
+// A stored Claude profile is the only proof that this gateway wrote the native login.
+// Remove the login first, so that a retry still has that proof.
+func removeOwnedClaudeLogin(ctx context.Context, storeReader byosubsyncback.NodeStoreReader, login string, agentDirs []string) error {
+	if _, err := os.Lstat(login); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	for _, dir := range agentDirs {
+		_, profiles, err := readSubscriptionProfiles(ctx, storeReader, dir)
+		if err != nil {
+			return err
+		}
+		if _, owned := profiles[byosubsyncback.ClaudeCLIDefaultProfileID]; owned {
+			return removeIfPresent(login)
+		}
+	}
+	return nil
 }
 
 func removeStaleCodexAuthJSON(openclawDir, agentID string) error {
@@ -2153,15 +2171,23 @@ func reconcileOpenClawProfiles(
 	}
 
 	// Finish every removal before reporting a failure, so that a retry has less left to remove.
-	removed := false
 	var failures []error
-	remove := func(agentID string, providers []string) bool {
-		ok, err := removeSubscriptionProfiles(ctx, storeReader, filepath.Join(openclawDir, "agents", agentID, "agent"), providers)
-		failures = append(failures, err)
-		return ok && err == nil
-	}
+	agentDir := func(agentID string) string { return filepath.Join(openclawDir, "agents", agentID, "agent") }
+	var agentDirs []string
 	if shared {
-		removed = remove("main", disconnected)
+		agentDirs = append(agentDirs, agentDir("main"))
+	}
+	for _, agentID := range in.AgentIDs {
+		agentDirs = append(agentDirs, agentDir(agentID))
+	}
+	if disconnectedSet["anthropic"] {
+		if err := removeOwnedClaudeLogin(ctx, storeReader, filepath.Join(homeDir, ".claude", ".credentials.json"), agentDirs); err != nil {
+			failures = append(failures, err)
+			disconnected = slices.DeleteFunc(disconnected, func(provider string) bool { return provider == "anthropic" })
+		}
+	}
+	for _, dir := range agentDirs {
+		failures = append(failures, removeSubscriptionProfiles(ctx, storeReader, dir, disconnected))
 	}
 	providers := make([]string, 0, len(activeSet))
 	for p := range activeSet {
@@ -2169,16 +2195,12 @@ func reconcileOpenClawProfiles(
 	}
 	sort.Strings(providers)
 	for _, agentID := range in.AgentIDs {
-		removed = remove(agentID, disconnected) || removed
 		if shared {
-			remove(agentID, providers)
+			failures = append(failures, removeSubscriptionProfiles(ctx, storeReader, agentDir(agentID), providers))
 		}
 		if shared || disconnectedSet["openai"] {
 			failures = append(failures, removeStaleCodexAuthJSON(openclawDir, agentID))
 		}
-	}
-	if removed && disconnectedSet["anthropic"] {
-		failures = append(failures, removeIfPresent(filepath.Join(homeDir, ".claude", ".credentials.json")))
 	}
 	if err := errors.Join(failures...); err != nil {
 		return nil, err

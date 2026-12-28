@@ -279,6 +279,15 @@ func (s subscriptionStores) profiles(agent string) map[string]any {
 	return asMap(store["profiles"])
 }
 
+func (s subscriptionStores) nativeLogin() string {
+	s.t.Helper()
+	login := filepath.Join(s.home, ".claude", ".credentials.json")
+	if err := errors.Join(os.MkdirAll(filepath.Dir(login), 0o700), os.WriteFile(login, []byte("{}"), 0o600)); err != nil {
+		s.t.Fatal(err)
+	}
+	return login
+}
+
 func (s subscriptionStores) reconcile(in subscriptionInput) (map[string]any, error) {
 	rpc := &savedConfigRPC{}
 	rpc.save("a")
@@ -417,11 +426,6 @@ func TestDisconnectedSubscriptionLeavesEveryStore(t *testing.T) {
 			disconnected: []string{"anthropic"}, want: map[string][]string{"main": {claude}}, wantErr: true},
 		{name: "agent keeps its own copy of a shared login", agents: []string{"main", coach}, saved: map[string]obj{"main": {}, coach: {openai: login}}, setup: refuse(coach),
 			credentials: connected, disconnected: []string{"anthropic"}, want: map[string][]string{"main": {openai}, coach: {openai}}, nativeStays: true, wantErr: true},
-		{name: "native login cannot be removed", agents: []string{coach}, saved: map[string]obj{coach: {claude: login}}, setup: func(s subscriptionStores) {
-			if err := os.MkdirAll(filepath.Join(s.home, ".claude", ".credentials.json", "held"), 0o700); err != nil {
-				t.Error(err)
-			}
-		}, disconnected: []string{"anthropic"}, want: map[string][]string{}, nativeStays: true, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -429,14 +433,9 @@ func TestDisconnectedSubscriptionLeavesEveryStore(t *testing.T) {
 			for agent, profiles := range tc.saved {
 				stores.save(agent, profiles)
 			}
-			native := filepath.Join(stores.home, ".claude", ".credentials.json")
+			native := stores.nativeLogin()
 			if tc.setup != nil {
 				tc.setup(stores)
-			}
-			if _, err := os.Stat(native); err != nil {
-				if err := errors.Join(os.MkdirAll(filepath.Dir(native), 0o700), os.WriteFile(native, []byte("{}"), 0o600)); err != nil {
-					t.Fatal(err)
-				}
 			}
 			agents := slices.DeleteFunc(slices.Clone(tc.agents), func(id string) bool { return id == "main" })
 			out, err := stores.reconcile(subscriptionInput{AgentID: coach, AgentIDs: agents, Credentials: tc.credentials, Disconnected: tc.disconnected})
@@ -452,5 +451,49 @@ func TestDisconnectedSubscriptionLeavesEveryStore(t *testing.T) {
 				t.Errorf("native Claude login: %v", err)
 			}
 		})
+	}
+}
+
+func TestDisconnectRetriesUntilTheNativeClaudeLoginIsGone(t *testing.T) {
+	const coach, project = "octogee-alice-coach", "octogee-alice-proj-web-coach"
+	const claude, google = byosubsyncback.ClaudeCLIDefaultProfileID, byosubsyncback.GooglePlanDefaultProfileID
+	stores := newSubscriptionStores(t, coach, project)
+	login := map[string]any{"type": "oauth", "access": "live", "refresh": "live"}
+	stores.save(coach, map[string]any{claude: login, google: login})
+	stores.save(project, map[string]any{claude: login})
+	native := stores.nativeLogin()
+	disconnect := func() (map[string]any, error) {
+		return stores.reconcile(subscriptionInput{AgentID: coach, AgentIDs: []string{coach, project}, Disconnected: []string{"anthropic", "google"}})
+	}
+
+	if err := errors.Join(os.Remove(native), os.MkdirAll(filepath.Join(native, "held"), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := disconnect(); err == nil {
+		t.Fatalf("reported %v while the login stays", out)
+	}
+	if _, kept := stores.profiles(coach)[google]; kept {
+		t.Fatal("the held Claude login blocked another provider's removal")
+	}
+
+	if err := os.Remove(filepath.Join(native, "held")); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := disconnect(); err != nil || out["ready"] != true {
+		t.Fatalf("retry: %v, %v", out, err)
+	}
+	if _, err := os.Stat(native); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the retry left the login: %v", err)
+	}
+	if len(stores.profiles(coach)) != 0 || len(stores.profiles(project)) != 0 {
+		t.Fatal("the retry left a stored profile")
+	}
+
+	native = stores.nativeLogin()
+	if out, err := disconnect(); err != nil || out["ready"] != true {
+		t.Fatalf("after the owner signed in: %v, %v", out, err)
+	}
+	if _, err := os.Stat(native); err != nil {
+		t.Fatalf("removed a login this gateway did not write: %v", err)
 	}
 }
