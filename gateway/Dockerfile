@@ -356,9 +356,7 @@ RUN /usr/local/bin/verify-runtime-image "$IMAGE_PROFILE" \
 COPY gateway/.bashrc /etc/skel/.bashrc
 COPY gateway/.bashrc /home/node/.bashrc
 RUN chown node:node /home/node/.bashrc \
-    && install -d -o node -g node /home/node/.cache \
-    && if ! getent group 999 >/dev/null; then groupadd -g 999 gateway; fi \
-    && if ! getent passwd 999 >/dev/null; then useradd -u 999 -g 999 -d /home/node -s /bin/bash -M gateway; fi
+    && install -d -o node -g node /home/node/.cache
 
 # Restore working directory + non-root user
 WORKDIR /home/node
