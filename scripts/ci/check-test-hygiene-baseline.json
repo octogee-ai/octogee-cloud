@@ -1,9 +1,5 @@
 {
   "ruleA": [
-    "core/src/connectors/kms.ts::_setKmsClientForTesting",
-    "core/src/deployment-environment.ts::resetDeploymentTargetsForTests",
-    "core/src/user-lifecycle.ts::_inFlightUidsHasForTests",
-    "core/src/user-lifecycle.ts::_resetInFlightUidsForTests",
     "scripts/lib/firebase-reach.ts::coreTestOnlyDependencies"
   ],
   "ruleB": {
