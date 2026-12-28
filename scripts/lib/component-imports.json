@@ -12,7 +12,6 @@
     "scripts/__tests__/openclaw-refresh-qualify.spec.ts -> gateway",
     "scripts/__tests__/openclaw-release.spec.ts -> gateway",
     "tests/specs/dependency-update-coverage.spec.ts -> scripts",
-    "tests/specs/helm-octogee-gateway-sizing.spec.ts -> shared",
     "tests/specs/openclaw-user-template.spec.ts -> core",
     "tests/specs/openclaw-workshop-native.spec.ts -> core",
     "tests/specs/osv-scanner-ignore-policy.spec.ts -> scripts",
