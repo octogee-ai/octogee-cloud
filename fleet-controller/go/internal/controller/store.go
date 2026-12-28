@@ -527,37 +527,43 @@ func (d *deploymentReconciler) prepareGateway(ctx context.Context, root platform
 	return check()
 }
 
-// disableLogin ends the gateway's sessions and stops new ones. Its login keeps
-// its owner membership until revoke has seen every session end.
-func (s gatewayStore) disableLogin(ctx context.Context, tx pgx.Tx, check func() error) (oid uint32, err error) {
+// lockRetirement fences the gateway's login and returns its role id, or zero
+// when the login is absent.
+func (s gatewayStore) lockRetirement(ctx context.Context, tx pgx.Tx, check func() error) (oid uint32, enabled bool, err error) {
 	if s.id == "" || s.scope == "" || check == nil {
-		return 0, errors.New("gateway store retirement scope missing")
+		return 0, false, errors.New("gateway store retirement scope missing")
 	}
 	exec := func(sql string, args ...any) error { _, err := tx.Exec(ctx, sql, args...); return err }
 	if err := exec("SET LOCAL search_path = pg_catalog"); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if err := exec("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+s.id); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if s.uid != "" {
 		// Serialize removal of the per-gateway grant with issuance and
 		// handoff for the same user, in gateway then user lock order.
 		if s.owner != "builder:"+s.uid {
-			return 0, errors.New("retirement owner changed")
+			return 0, false, errors.New("retirement owner changed")
 		}
 		if err := exec("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:user:"+s.uid); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 	}
 	if err := check(); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	var enabled bool
 	err = tx.QueryRow(ctx, "SELECT oid, rolcanlogin FROM pg_roles WHERE rolname=$1", s.login()).Scan(&oid, &enabled)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, nil
+		return 0, false, nil
 	}
+	return oid, enabled, err
+}
+
+// disableLogin ends the gateway's sessions and stops new ones. Its login keeps
+// its owner membership until removeAccess has seen every session end.
+func (s gatewayStore) disableLogin(ctx context.Context, tx pgx.Tx, check func() error) (uint32, error) {
+	oid, enabled, err := s.lockRetirement(ctx, tx, check)
 	if err != nil || !enabled {
 		return oid, err
 	}
@@ -566,7 +572,8 @@ func (s gatewayStore) disableLogin(ctx context.Context, tx pgx.Tx, check func() 
 	if err := s.terminateSessions(ctx, tx, oid); err != nil {
 		return 0, err
 	}
-	return oid, exec("ALTER ROLE " + pgx.Identifier{s.login()}.Sanitize() + " NOLOGIN")
+	_, err = tx.Exec(ctx, "ALTER ROLE "+pgx.Identifier{s.login()}.Sanitize()+" NOLOGIN")
+	return oid, err
 }
 
 func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error) error {
@@ -574,11 +581,15 @@ func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error)
 	if err != nil {
 		return err
 	}
-	if err := s.drainSessions(ctx, tx, oid); err != nil {
+	return s.removeAccess(ctx, tx, oid, oid != 0, check)
+}
+
+func (s gatewayStore) removeAccess(ctx context.Context, tx pgx.Tx, oid uint32, exists bool, check func() error) error {
+	if err := s.drainSessions(ctx, tx, oid, exists); err != nil {
 		return err
 	}
 	exec := func(sql string) error { _, err := tx.Exec(ctx, sql); return err }
-	if oid != 0 && s.uid != "" {
+	if exists && s.uid != "" {
 		login := pgx.Identifier{s.login()}.Sanitize()
 		// The owner survives the home. Only this retired gateway's login
 		// must leave it before the next home can prove sole membership.
@@ -640,42 +651,47 @@ func (s gatewayStore) terminateSessions(ctx context.Context, tx pgx.Tx, oid uint
 	return temp.Rollback(ctx)
 }
 
-// drainSessions waits for the sessions of a disabled login to end. Without a
-// role id the login is already gone. Dropping a role leaves its sessions
-// connected, and only a member of that role could have ended them.
-func (s gatewayStore) drainSessions(ctx context.Context, tx pgx.Tx, oid uint32) error {
+// drainSessions waits for the sessions of a disabled login to end. Dropping a
+// role leaves its sessions connected, and only a member of it could end them.
+// Without a role id, any session of a dropped role may be this gateway's.
+func (s gatewayStore) drainSessions(ctx context.Context, tx pgx.Tx, oid uint32, exists bool) error {
+	refresh := func() error { _, err := tx.Exec(ctx, "SELECT pg_stat_clear_snapshot()"); return err }
+	if err := refresh(); err != nil {
+		return err
+	}
 	// A backend checks its login before it reports its user, and holds its
 	// startup transaction until then. Wait for the ones that may have passed.
-	const starting = ` FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid
- WHERE l.locktype='virtualxid' AND l.granted AND l.virtualtransaction=l.virtualxid
- AND (a.pid IS NULL OR a.usesysid IS NULL AND a.backend_type='client backend')`
-	const orphaned = ` FROM pg_stat_activity a WHERE a.datname=current_database() AND a.usesysid IS NOT NULL
- AND NOT EXISTS (SELECT FROM pg_roles r WHERE r.oid=a.usesysid)`
 	var startups []string
-	if err := tx.QueryRow(ctx, "SELECT coalesce(array_agg(l.virtualxid),'{}')"+starting).Scan(&startups); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT coalesce(array_agg(l.virtualxid),'{}')
+ FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid
+ WHERE l.locktype='virtualxid' AND l.granted AND l.virtualtransaction=l.virtualxid
+ AND (a.pid IS NULL OR a.usesysid IS NULL AND a.backend_type='client backend')`).Scan(&startups); err != nil {
 		return err
 	}
 	for deadline := time.Now().Add(5 * time.Second); ; {
-		if _, err := tx.Exec(ctx, "SELECT pg_stat_clear_snapshot()"); err != nil {
-			return err
-		}
 		var pending, active bool
-		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT"+starting+" AND l.virtualxid=ANY($1::text[]))", startups).Scan(&pending); err != nil {
+		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='virtualxid' AND virtualxid=ANY($1::text[]))", startups).Scan(&pending); err != nil {
 			return err
 		}
-		if !pending {
-			startups = nil
-			if err := tx.QueryRow(ctx, "SELECT CASE WHEN $1::oid=0 THEN EXISTS(SELECT"+orphaned+") ELSE EXISTS(SELECT"+gatewaySessions+") END", oid).Scan(&active); err != nil {
-				return err
-			}
-			if !active {
-				return nil
-			}
+		// Read sessions after startups. A finished startup is listed by now.
+		if err := refresh(); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT CASE WHEN $1::oid<>0 THEN EXISTS(SELECT`+gatewaySessions+`) ELSE EXISTS(
+ SELECT FROM pg_stat_activity a WHERE a.datname=current_database() AND a.usesysid IS NOT NULL
+ AND NOT EXISTS (SELECT FROM pg_roles r WHERE r.oid=a.usesysid)) END`, oid).Scan(&active); err != nil {
+			return err
+		}
+		if !pending && !active {
+			return nil
 		}
 		if time.Now().After(deadline) {
+			if active && !exists {
+				return errors.New("a dropped login left sessions connected")
+			}
 			return errors.New("gateway sessions still active")
 		}
-		if active && oid != 0 {
+		if active && exists {
 			if err := s.terminateSessions(ctx, tx, oid); err != nil {
 				return err
 			}
@@ -700,13 +716,23 @@ func (s gatewayStore) retire(ctx context.Context, check func() error) error {
 		return err
 	}
 	// Sessions can reconnect until the disabled login commits.
-	if err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-		if _, err := s.disableLogin(ctx, tx, check); err != nil {
+	var oid uint32
+	if err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) (err error) {
+		if oid, err = s.disableLogin(ctx, tx, check); err != nil {
 			return err
 		}
 		return check()
 	}); err != nil {
 		return err
 	}
-	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return s.revoke(ctx, tx, check) })
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		current, enabled, err := s.lockRetirement(ctx, tx, check)
+		if err != nil {
+			return err
+		}
+		if enabled || current != 0 && current != oid {
+			return errors.New("gateway login was replaced during retirement")
+		}
+		return s.removeAccess(ctx, tx, oid, current != 0, check)
+	})
 }

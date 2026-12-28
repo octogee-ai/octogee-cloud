@@ -486,11 +486,14 @@ func TestPostgresRetirementEndsEverySession(t *testing.T) {
 				return nil
 			}
 			connected, renamed := make(chan error, 1), make(chan error, 1)
-			var late *pgx.Conn
+			var late, listed *pgx.Conn
 			calls := 0
-			check(t, f.slot.retire(f.ctx, func() error {
+			check(t, f.slot.retire(f.ctx, func() (err error) {
 				if calls++; calls != 2 {
 					return nil
+				}
+				if listed, err = f.connect(); err != nil {
+					return err
 				}
 				go func() {
 					_, err := gate.Exec(f.ctx, "ALTER DATABASE "+pgx.Identifier{config.Database}.Sanitize()+" RENAME TO unreachable")
@@ -507,7 +510,14 @@ func TestPostgresRetirementEndsEverySession(t *testing.T) {
 				if err := await(false); err != nil {
 					return err
 				}
-				time.AfterFunc(500*time.Millisecond, func() { _ = gate.PgConn().CancelRequest(f.ctx) })
+				go func() {
+					time.Sleep(500 * time.Millisecond)
+					// A pending startup must not protect a session already listed.
+					for listed.Ping(f.ctx) == nil {
+						time.Sleep(20 * time.Millisecond)
+					}
+					_ = gate.PgConn().CancelRequest(f.ctx)
+				}()
 				return nil
 			}))
 			if err := <-renamed; err == nil {
@@ -527,6 +537,29 @@ func TestPostgresRetirementEndsEverySession(t *testing.T) {
 			}
 			check(t, survivor.Close(f.ctx))
 			check(t, f.slot.retire(f.ctx, current))
+		},
+		"unless the login is recreated beside an old session": func(t *testing.T, f fixture) {
+			var survivor *pgx.Conn
+			calls := 0
+			if err := f.slot.retire(f.ctx, func() (err error) {
+				switch calls++; calls {
+				case 2:
+					survivor, err = f.connect()
+				case 3:
+					if err = dropStoreRoles(f.ctx, f.db, f.slot.login()); err == nil {
+						_, err = f.db.Exec(f.ctx, "CREATE ROLE "+pgx.Identifier{f.slot.login()}.Sanitize()+" LOGIN")
+					}
+				}
+				return err
+			}); err == nil {
+				t.Fatal("retired a replacement login in place of a connected gateway")
+			}
+			check(t, survivor.Ping(f.ctx))
+			var enabled bool
+			check(t, f.db.QueryRow(f.ctx, "SELECT rolcanlogin FROM pg_roles WHERE rolname=$1", f.slot.login()).Scan(&enabled))
+			if !enabled {
+				t.Fatal("disabled a replacement login")
+			}
 		},
 		"when the login is dropped before the final drain": func(t *testing.T, f fixture) {
 			calls := 0
