@@ -43,6 +43,7 @@
       "go": true,
       "goOnly": true,
       "postgres": true,
+      "helm": true,
       "run": "node scripts/ci/core-postgres.mjs --only=go-fleet\n"
     },
     {
