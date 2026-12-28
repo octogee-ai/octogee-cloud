@@ -281,9 +281,9 @@ func TestMonitoringSetup(t *testing.T) {
 			t.Fatalf("%d upgrades", len(upgrade))
 		}
 		for _, want := range []string{
-			"grafana " + filepath.Join(m.root, "product") + " ", "--kube-context " + m.cluster.context, "--rollback-on-failure", "--wait",
+			filepath.Join(m.root, "product"), m.cluster.context, "--rollback-on-failure", "--wait",
 			"monitoredNamespaces={" + m.target.Namespace + "}", "environmentNamespaces={" + m.namespaces(",") + "}",
-			"gmp.projectId=" + m.target.ClusterProjectID, "=monitoring-grafana@example.iam.gserviceaccount.com",
+			"gmp.projectId=" + m.target.ClusterProjectID, `grafana.serviceAccount.annotations.iam\.gke\.io/gcp-service-account=monitoring-grafana@example.iam.gserviceaccount.com`,
 			"iap.enabled=true", "iap.domain=" + grafanaDomain, "iap.ingress.sslPolicy=octogee-edge-tls",
 		} {
 			if !upgrade[0].Has(want) {
@@ -467,7 +467,7 @@ func TestMonitoringSecrets(t *testing.T) {
 func TestMonitoringNeedsTheRealGcloud(t *testing.T) {
 	t.Parallel()
 	bin := t.TempDir()
-	for _, tool := range []string{"bash", "node", "openssl", "go", "dirname", "cat", "mktemp", "rm", "sed", "tr", "env", "uname", "grep", "head", "date", "id", "sh", "basename"} {
+	for _, tool := range []string{"bash", "node", "openssl", "go", "dirname", "cat", "mktemp", "rm", "sed", "tr", "env", "uname", "grep", "head", "date", "id", "sh", "basename", "rmdir", "mkdir", "mv", "cp", "awk", "sleep", "readlink", "stat", "cksum", "shasum", "cut", "sort", "find", "wc", "chmod", "ln", "tail", "git"} {
 		path, err := exec.LookPath(tool)
 		if err != nil {
 			t.Fatal(err)
