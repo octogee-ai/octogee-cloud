@@ -68,6 +68,8 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 # shellcheck source=scripts/lib/deployment-target.sh
 source "$SCRIPT_DIR/lib/deployment-target.sh"
 source "$SCRIPT_DIR/lib/agent-store-postgres-secret.sh"
+# shellcheck source=scripts/lib/stored-credentials.sh
+source "$SCRIPT_DIR/lib/stored-credentials.sh"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -266,6 +268,11 @@ if ! $DESTROY_ONLY; then
   AGENT_STORE_POSTGRES_CIDR="$(require_agent_store_postgres_secrets "$FIREBASE_PROJECT" "agent-store-postgres-$NAMESPACE")"
 fi
 
+MM_DB_PASS="$(secret_manager_stored_value "$MM_DB_PASSWORD_SECRET" "$CLOUDSQL_PROJECT")" \
+  || fail "The Mattermost DB password is unreadable; nothing has been deleted"
+GITEA_DB_PASS="$(secret_manager_stored_value "$GITEA_DB_PASSWORD_SECRET" "$CLOUDSQL_PROJECT")" \
+  || fail "The Gitea DB password is unreadable; nothing has been deleted"
+
 # ── Confirm if not --yes ───────────────────────────────────────────────────
 if ! $YES && ! $DESTROY_ONLY; then
   echo ""
@@ -321,10 +328,9 @@ destroy_namespace() {
 }
 
 drop_cloud_sql_dbs() {
-  MM_DB_PASS=$(gcloud secrets versions access latest --secret="$MM_DB_PASSWORD_SECRET" --project="$CLOUDSQL_PROJECT" 2>/dev/null || echo "")
-  GITEA_DB_PASS=$(gcloud secrets versions access latest --secret="$GITEA_DB_PASSWORD_SECRET" --project="$CLOUDSQL_PROJECT" 2>/dev/null || echo "")
+  local kept=false
   [[ -z "$MM_DB_PASS" || -z "$GITEA_DB_PASS" ]] && {
-    warn "Could not read DB passwords from Secret Manager — skipping DB drop"
+    warn "No DB passwords in Secret Manager — skipping DB drop"
     return
   }
 
@@ -339,15 +345,16 @@ drop_cloud_sql_dbs() {
   PGPASSWORD=$MM_DB_PASS psql -h 127.0.0.1 -p 5434 -U mattermost -d postgres \
     -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='$MM_DB_NAME';" >/dev/null 2>&1 || true
   PGPASSWORD=$MM_DB_PASS psql -h 127.0.0.1 -p 5434 -U mattermost -d postgres \
-    -c "DROP DATABASE IF EXISTS $MM_DB_NAME;" >/dev/null 2>&1 && ok "Dropped DB: $MM_DB_NAME" || warn "DB drop failed: $MM_DB_NAME"
+    -c "DROP DATABASE IF EXISTS $MM_DB_NAME;" >/dev/null && ok "Dropped DB: $MM_DB_NAME" || { warn "DB drop failed: $MM_DB_NAME"; kept=true; }
 
   PGPASSWORD=$GITEA_DB_PASS psql -h 127.0.0.1 -p 5434 -U gitea -d postgres \
     -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='$GITEA_DB_NAME';" >/dev/null 2>&1 || true
   PGPASSWORD=$GITEA_DB_PASS psql -h 127.0.0.1 -p 5434 -U gitea -d postgres \
-    -c "DROP DATABASE IF EXISTS $GITEA_DB_NAME;" >/dev/null 2>&1 && ok "Dropped DB: $GITEA_DB_NAME" || warn "DB drop failed: $GITEA_DB_NAME"
+    -c "DROP DATABASE IF EXISTS $GITEA_DB_NAME;" >/dev/null && ok "Dropped DB: $GITEA_DB_NAME" || { warn "DB drop failed: $GITEA_DB_NAME"; kept=true; }
 
   kill "$PROXY_PID" 2>/dev/null || true
   trap - EXIT
+  ! $kept || fail "The databases above still exist; fix the cause and run this command again"
 }
 
 # ── Destroy ────────────────────────────────────────────────────────────────
