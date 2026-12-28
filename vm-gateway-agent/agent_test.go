@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -470,6 +471,47 @@ func TestAgentRuntimeReplacementHoldNormal(t *testing.T) {
 			}
 			if hRefuse.docker.containers["octogee-gateway"].Config["Image"] != "old" {
 				t.Fatal("expected old container preserved on refusal")
+			}
+
+			// A gateway whose supervisor never started, or left a dead socket
+			// behind, has no process to hold. It is replaced once it has stayed
+			// that way; a supervisor that answers with a refusal never is.
+			sockDir, err := os.MkdirTemp("", "hold")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+			dead := filepath.Join(sockDir, "dead.sock")
+			ln, err := net.Listen("unix", dead)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ln.(*net.UnixListener).SetUnlinkOnClose(false)
+			_ = ln.Close()
+			for _, sock := range []string{filepath.Join(sockDir, "absent.sock"), dead} {
+				hDeaf, _, _, applyDeaf := setup()
+				clock := hDeaf.clock
+				hDeaf.d.HoldOpenClaw = func(ctx context.Context, dir string) error { return HoldNormalOpenClaw(ctx, dir, sock) }
+				image := func() any { return hDeaf.docker.containers["octogee-gateway"].Config["Image"] }
+				for _, wait := range []int64{0, 59_000} {
+					clock.Add(wait)
+					if err := applyDeaf(); err == nil || image() != "old" {
+						t.Fatalf("%s: gateway replaced %dms after its first unanswered hold: %v", sock, clock.Now(), err)
+					}
+				}
+				hDeaf.d.HoldOpenClaw = func(context.Context, string) error { return errors.New("migration owns Native process") }
+				if err := applyDeaf(); err == nil || image() != "old" {
+					t.Fatalf("%s: a refused hold replaced the gateway: %v", sock, err)
+				}
+				hDeaf.d.HoldOpenClaw = func(ctx context.Context, dir string) error { return HoldNormalOpenClaw(ctx, dir, sock) }
+				clock.Add(60_000)
+				if err := applyDeaf(); err == nil || image() != "old" {
+					t.Fatalf("%s: unanswered time was not counted afresh after an answer: %v", sock, err)
+				}
+				clock.Add(60_000)
+				if err := applyDeaf(); err != nil || image() == "old" || !hDeaf.logs.contains("replacing it without a hold") {
+					t.Fatalf("%s: gateway not replaced after a minute of unanswered holds: %v", sock, err)
+				}
 			}
 
 			hStop, bStop, pStop, applyStop := setup()
