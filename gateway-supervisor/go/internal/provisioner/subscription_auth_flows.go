@@ -1,6 +1,7 @@
 package provisioner
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -2008,6 +2009,38 @@ func removeSubscriptionProfiles(ctx context.Context, storeReader byosubsyncback.
 	return storeReader.WriteAuthProfileStore(ctx, agentDir, store)
 }
 
+// The stored profile claims the native login, so it is stored only once the new
+// login is on disk, and taken back when that login does not land.
+func replaceClaudeLogin(login, credential string, storeProfile, restoreProfiles func() error) error {
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, []byte(credential), "", "  "); err != nil {
+		return err
+	}
+	pretty.WriteByte('\n')
+	dir, tmp := filepath.Dir(login), login+".tmp"
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	_ = os.Chmod(dir, 0o700)
+	if err := removeIfPresent(tmp); err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	if err := os.WriteFile(tmp, pretty.Bytes(), 0o600); err != nil {
+		return err
+	}
+	if err := storeProfile(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, login); err != nil {
+		if restoreErr := restoreProfiles(); restoreErr != nil {
+			return errors.Join(err, fmt.Errorf("the stored Claude profile still claims a login that was not written: %w", restoreErr))
+		}
+		return err
+	}
+	return nil
+}
+
 // A stored Claude profile is the only proof that this gateway wrote the native login.
 // Callers keep those profiles while this fails, so that a retry still has that proof.
 func removeOwnedClaudeLogin(ctx context.Context, storeReader byosubsyncback.NodeStoreReader, login string, agentDirs []string) error {
@@ -2093,27 +2126,24 @@ func reconcileOpenClawProfiles(
 			if err != nil {
 				return nil, err
 			}
-			if err := storeReader.WriteAuthProfileStore(ctx, agentDir, mergeAuthProfileStore(existingRaw, nextStore)); err != nil {
-				return nil, err
+			storeProfile := func() error {
+				return storeReader.WriteAuthProfileStore(ctx, agentDir, mergeAuthProfileStore(existingRaw, nextStore))
 			}
-			if trimmed := strings.TrimSpace(item.Credential); strings.HasPrefix(trimmed, "{") {
-				var parsed any
-				_ = json.Unmarshal([]byte(trimmed), &parsed)
-				pretty, _ := json.MarshalIndent(parsed, "", "  ")
-				nativePath := filepath.Join(homeDir, ".claude", ".credentials.json")
-				if err := os.MkdirAll(filepath.Dir(nativePath), 0o700); err != nil {
+			trimmed := strings.TrimSpace(item.Credential)
+			if !strings.HasPrefix(trimmed, "{") {
+				if err := storeProfile(); err != nil {
 					return nil, err
 				}
-				_ = os.Chmod(filepath.Dir(nativePath), 0o700)
-				tmp := nativePath + ".tmp"
-				if err := os.WriteFile(tmp, append(pretty, '\n'), 0o600); err != nil {
-					return nil, err
+				continue
+			}
+			restoreProfiles := func() error {
+				if existingRaw == nil || !json.Valid([]byte(*existingRaw)) {
+					return storeReader.DeleteAuthProfileStore(ctx, agentDir)
 				}
-				if err := os.Rename(tmp, nativePath); err != nil {
-					_ = os.Remove(tmp)
-					return nil, err
-				}
-				_ = os.Chmod(nativePath, 0o600)
+				return storeReader.WriteAuthProfileStore(ctx, agentDir, json.RawMessage(*existingRaw))
+			}
+			if err := replaceClaudeLogin(filepath.Join(homeDir, ".claude", ".credentials.json"), trimmed, storeProfile, restoreProfiles); err != nil {
+				return nil, err
 			}
 		case "openai", "google":
 			if item.Provider == "openai" {
