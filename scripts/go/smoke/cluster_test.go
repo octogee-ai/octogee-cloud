@@ -124,7 +124,10 @@ type faults struct {
 	supervisor     string // checksum of the running native provisioner
 	garbled        string // the Fleet command whose output is not JSON
 
-	gatewayLog, previousLog, gatewayError string
+	publishedImages bool // gateways do not run the overlaid images
+
+	gatewayLog, previousLog, gatewayError string // of isolated gateways
+	sharedLog                             string
 	noDiagnostics                         bool
 	pods, events, policies                []object
 }
@@ -423,7 +426,10 @@ func (c *cluster) kubectl(request call) reply {
 	case request.Has("logs", "--previous"):
 		return scripttest.Out(named("deployment/octogee-gateway-").prev)
 	case request.Has("logs"):
-		return scripttest.Out(named("deployment/octogee-gateway-").log)
+		if g := named("deployment/octogee-gateway-"); g.isolated {
+			return scripttest.Out(g.log)
+		}
+		return scripttest.Out(c.sharedLog)
 	case request.Has("get deployment glm-controller"):
 		return scripttest.Out(c.build)
 	case request.Has("get pvc"):
@@ -462,6 +468,9 @@ func (c *cluster) pod(request call, g *gateway) reply {
 		image, digest, start := "octogee-gateway", "4", g.starts
 		if g.isolated {
 			image, digest = "octogee-gateway-builder", "5"
+		}
+		if c.publishedImages {
+			digest = "1"
 		}
 		if c.samePod {
 			start = 1
