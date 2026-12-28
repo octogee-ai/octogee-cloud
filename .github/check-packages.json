@@ -67,7 +67,7 @@
       "installs": "gateway-edge",
       "go": true,
       "goOnly": true,
-      "run": "cd gateway-edge/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 120s ./...\n"
+      "run": "cd gateway-edge/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -count=1 -timeout 120s ./...\n"
     },
     {
       "name": "gateway-router",

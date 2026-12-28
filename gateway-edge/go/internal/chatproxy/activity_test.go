@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -255,6 +256,31 @@ func TestActivityWorkflow(t *testing.T) {
 	defer f.Unlock()
 	if len(f.posts) != 6 || len(f.receipts) != 5 || proxy.activityRuns.get("run") != nil {
 		t.Fatalf("unexpected post or receipt count %d %d", len(f.posts), len(f.receipts))
+	}
+}
+
+func TestActivityAcceptsEverySharedEnvelopeFixture(t *testing.T) {
+	raw, err := os.ReadFile("../../../../tests/fixtures/agent-conversation/agent-activity-envelopes.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct{ Envelopes []fields }
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[any]bool{}
+	for _, envelope := range fixture.Envelopes {
+		if err := validateActivity(envelope); err != nil {
+			t.Errorf("%v %v: %v", envelope["type"], object(envelope, "ref")["itemId"], err)
+		}
+		seen[envelope["type"]] = true
+		seen[object(envelope, "item")["kind"]] = true
+		seen[envelope["outcome"]] = true
+	}
+	for _, want := range strings.Fields("turn.started item.completed turn.finalized commentary tool plan patch checkpoint compaction fallback approval error completed failed stopped") {
+		if !seen[want] {
+			t.Errorf("no fixture covers %s", want)
+		}
 	}
 }
 
