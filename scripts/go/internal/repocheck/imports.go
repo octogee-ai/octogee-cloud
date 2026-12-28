@@ -11,7 +11,7 @@ const importRules = "scripts/lib/component-imports.json"
 
 var (
 	code         = regexp.MustCompile(`\.(?:ts|tsx|mts|cts|js|mjs|cjs)$`)
-	testCode     = regexp.MustCompile(`(?:^|/)(?:__tests__|fixtures|test-setup)/|^(?:tests|core-testing)/|\.(?:spec|test)\.[cm]?[jt]sx?$`)
+	testCode     = regexp.MustCompile(`(?:^|/)(?:__tests__|fixtures|test-setup)/|^tests/|\.(?:spec|test)\.[cm]?[jt]sx?$`)
 	specifier    = regexp.MustCompile(`\b(?:from\s*|import\s*\(?\s*|require\(\s*|vi\.(?:(?:do)?[mM]ock|importActual(?:<[^>]*>)?)\(\s*)["']([^"'\s]+)["']`)
 	testPackages = []string{"@types/supertest", "firebase-admin", "firebase-functions", "supertest", "vitest"}
 	libraryOnly  = []string{"provisioning-service", "npm-cache-proxy", "gateway-router", "mattermost-callback-router", "vm-gateway-agent"}
@@ -67,7 +67,7 @@ func componentImports(r Repository) ([]string, error) {
 			} else if target := owners[name]; target != "" && target != own && !slices.Contains(rules.Libraries, target) {
 				crossed = append(crossed, file+" -> "+target+" (package)")
 			}
-			if slices.Contains(testPackages, name) && !testCode.MatchString(file) && (strings.HasPrefix(file, "core/src/") || strings.HasPrefix(name, "firebase-")) {
+			if strings.HasPrefix(name, "firebase-") && slices.Contains(testPackages, name) && !testCode.MatchString(file) {
 				problems = append(problems, fmt.Sprintf("%s loads the test-only package %s", file, name))
 			}
 			if strings.HasPrefix(file, "shared/types/") && !testCode.MatchString(file) &&

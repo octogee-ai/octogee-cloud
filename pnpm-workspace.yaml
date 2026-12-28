@@ -1,7 +1,5 @@
 packages:
   - shared
-  - core
-  - core-testing
   - platform-api
   - llm-broker
   - fleet-controller

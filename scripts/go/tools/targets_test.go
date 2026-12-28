@@ -70,21 +70,6 @@ func TestStopsWhenADeploymentTargetCannotBeLoaded(t *testing.T) {
 	}
 }
 
-func TestTheNodeResolverAnswersLikeTheGoCommand(t *testing.T) {
-	for _, args := range []string{"--check", "--environment=test --reject-candidate-target", "--target=prod-central --format=json", "--helm --target=test-central", "--check --target=test-central", "--environment=dev"} {
-		run := scripttest.Script{Args: strings.Fields(args), Env: targetTools(t)}
-		node := nodetest.Tool(t, "scripts/distribution/deployment-target.mjs", run)
-		run.Path = resolver
-		native := run.Run(t)
-		if refused := args == "--environment=dev" || strings.HasPrefix(args, "--check "); refused != (native.Exit != 0) {
-			t.Errorf("%s: exit %d", args, native.Exit)
-		}
-		if node.Exit != native.Exit || node.Stdout != native.Stdout || node.Stderr != native.Stderr {
-			t.Errorf("%s: Node exits %d with\n%s\nGo exits %d with\n%s", args, node.Exit, node.Output(), native.Exit, native.Output())
-		}
-	}
-}
-
 func TestTheResolverRunsThroughLinks(t *testing.T) {
 	want := scripttest.Script{Path: resolver, Args: []string{"--target=test-central"}, Env: targetTools(t)}.Run(t).Succeeded(t).Stdout
 	directory, err := filepath.EvalSymlinks(t.TempDir())

@@ -67,7 +67,7 @@ func TestAPullRequestRunsTheChecksOfEverythingItCanBreak(t *testing.T) {
 		}
 	}
 	for _, paths := range [][]string{
-		{}, {"new-component/main.go"}, {"templates/shared/AGENTS.md"}, {"core/go/store.go"}, {"shared/types/user.ts"}, {"core-testing/src/index.ts"}, {"scripts/setup-secrets.sh"},
+		{}, {"new-component/main.go"}, {"templates/shared/AGENTS.md"}, {"core/go/store.go"}, {"shared/types/user.ts"}, {"scripts/setup-secrets.sh"},
 		{".github/workflows/checks.yml"}, {"gateway/Dockerfile"}, {"platform-api/package.json"}, {"docs/kind.md", "pnpm-lock.yaml"}, {"pnpm-workspace.yaml"},
 	} {
 		if selected := checked(t, paths...); !reflect.DeepEqual(selected, all) {

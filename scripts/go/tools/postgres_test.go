@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -95,7 +94,7 @@ func checkDatabase(t *testing.T, change func(*database)) databaseRun {
 		return scripttest.Reply{}
 	}
 	tools := map[string]func(scripttest.Call) scripttest.Reply{}
-	for _, tool := range []string{"runuser", "chown", "postgres", "initdb", "pg_ctl", "createdb", "psql", "git", "corepack", "npm", "go", "node"} {
+	for _, tool := range []string{"runuser", "chown", "postgres", "initdb", "pg_ctl", "createdb", "psql", "git", "corepack", "go", "node"} {
 		tools[tool] = handle
 	}
 	run.Result = nodetest.Tool(t, "scripts/ci/core-postgres.mjs", scripttest.Script{Args: setup.args, Tools: tools, Env: map[string]string{
@@ -125,35 +124,17 @@ func writeCheckout(t *testing.T, root, scheduler string) {
 func TestRunsEveryDatabaseSuiteOnAPrivateServer(t *testing.T) {
 	run := checkDatabase(t, func(*database) {})
 	run.Succeeded(t)
-	run.Ordered(t, "git init", "corepack pnpm", "emit-ddl", "npm test --", "go test -race", "octogee_ci_pin_roll", "^TestNativeState")
-	var specs, ran []string
-	err := filepath.WalkDir(scripttest.Path("core/src"), func(path string, _ fs.DirEntry, err error) error {
-		if strings.HasSuffix(path, ".integration.spec.ts") {
-			specs = append(specs, strings.TrimPrefix(path, scripttest.Path("core")+"/"))
-		}
-		return err
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, call := range run.Matching("npm test --") {
-		ran = append(ran, call.Args[2:len(call.Args)-1]...)
-	}
-	slices.Sort(specs)
-	slices.Sort(ran)
-	if !slices.Equal(specs, ran) {
-		t.Errorf("ran %q, want %q", ran, specs)
-	}
+	run.Ordered(t, "git init", "corepack pnpm", "emit-ddl", "go test -race", "octogee_ci_pin_roll", "^TestNativeState")
 	modules := map[string]bool{}
-	for _, call := range append(run.Matching("go test -race"), run.Matching("npm test --")...) {
-		if module, found := strings.CutPrefix(call.Dir, scripttest.Path()+"/"); found && call.Tool == "go" {
+	for _, call := range run.Matching("go test -race") {
+		if module, found := strings.CutPrefix(call.Dir, scripttest.Path()+"/"); found {
 			modules[module] = true
 		}
 		dsn, err := url.Parse(call.Getenv("OCTOGEE_TEST_POSTGRES_DSN"))
 		if err != nil || dsn.User.Username() != "octogee_ci_admin" || dsn.Query().Get("host") != filepath.Join(run.directory, "socket") {
 			t.Errorf("%s uses the database %s", call, dsn)
 		}
-		if call.Tool == "go" && !call.Has("-count=1") {
+		if !call.Has("-count=1") {
 			t.Errorf("%s may report a cached result", call)
 		}
 	}
@@ -182,11 +163,11 @@ func TestRunsEveryDatabaseSuiteOnAPrivateServer(t *testing.T) {
 
 func TestSplitsTheDatabaseSuitesAcrossJobs(t *testing.T) {
 	others := []string{"core/go", "gateway-supervisor/go", "llm-broker/go", "platform-api/go"}
-	for only, want := range map[string][]string{"ts": {"core"}, "go": append([]string{"fleet-controller/go"}, others...), "go-fleet": {"fleet-controller/go"}, "go-other": others} {
+	for only, want := range map[string][]string{"go": append([]string{"fleet-controller/go"}, others...), "go-fleet": {"fleet-controller/go"}, "go-other": others} {
 		run := checkDatabase(t, func(d *database) { d.args = []string{"--only=" + only} })
 		run.Succeeded(t)
 		var got []string
-		for _, call := range append(run.Matching("npm test --"), run.Matching("go test -race")...) {
+		for _, call := range run.Matching("go test -race") {
 			got = append(got, strings.TrimPrefix(call.Dir, scripttest.Path()+"/"))
 		}
 		slices.Sort(got)
@@ -217,12 +198,12 @@ func TestReportsEveryDatabaseFailureAndStillStopsTheServer(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			run := checkDatabase(t, test.change)
 			run.Refused(t, test.reason)
-			want := [2]int{}
+			want := 0
 			if test.suites {
-				want = [2]int{1, 5}
+				want = 5
 			}
-			if got := [2]int{len(run.Matching("npm test --")), len(run.Matching("go test -race"))}; got != want {
-				t.Errorf("ran %v TypeScript and Go suites, want %v", got, want)
+			if got := len(run.Matching("go test -race")); got != want {
+				t.Errorf("ran %d suites, want %d", got, want)
 			}
 			if test.suites {
 				run.Ordered(t, "^TestNativeState", "DROP DATABASE IF EXISTS octogee_ci_pin_roll", "DROP ROLE IF EXISTS octogee_ci_gateway")
