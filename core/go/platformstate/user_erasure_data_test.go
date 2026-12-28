@@ -486,6 +486,7 @@ func TestPlatformErasureCoversAllMigratedTablesAndRestrictGrants(t *testing.T) {
 		"gateways":                     true, // checked empty WHERE owner_uid = @uid in EraseUserPlatformData
 		"gateway_releases":             true, // ON DELETE CASCADE from gateways
 		"gateway_turn_capability_keys": true, // ON DELETE CASCADE from gateways
+		"gateway_wake_receipts":        true, // ON DELETE CASCADE from gateways
 		"gateway_sleep_state":          true, // retired with gateways (ON DELETE RESTRICT after snapshot cleanup)
 		"gateway_vm_runtime":           true, // retired with gateways
 		"fleet_registry":               true, // retired with gateways
@@ -754,6 +755,8 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 		INSERT INTO $schema.model_broker_balance_adjustments(idempotency_key,owner_uid,delta_usd,created_at) SELECT 'adj-'||uid,uid,5.0,1 FROM $schema.users;
 		INSERT INTO $schema.model_broker_funded_budgets(ledger_key,owner_uid,binding,updated_at,expires_at) SELECT 'fb-'||uid,uid,'{}',1,2 FROM $schema.users;
 		INSERT INTO $schema.user_agent_identities(uid) SELECT uid FROM $schema.users;
+		INSERT INTO $schema.retired_project_stores(uid,store_id) SELECT uid,'11111111-aaaa-bbbb-cccc-dddddddddddd' FROM $schema.users;
+		INSERT INTO $schema.project_store_births(uid,agent_id) SELECT uid,'octogee-'||slug||'-proj-app-coach' FROM $schema.users;
 		INSERT INTO $schema.user_secrets(uid,secret_id,detail) SELECT uid,'connector','{}' FROM $schema.users;
 		INSERT INTO $schema.user_secrets(uid,secret_id,channel_host_user_id,detail) VALUES ('u1','mattermost-orphan','mm-u1-secret-only','{}');
 		INSERT INTO $schema.chat_artifact_jobs(artifact_id,owner_uid,workspace_slug,workspace_owner_uid,status,attempt,job,created_at,updated_at)
@@ -827,7 +830,7 @@ func TestPostgresEraseUserPlatformData(t *testing.T) {
 	count("model_broker_rate_windows", "owner_key IN ('u10','u10:model')", 2)
 	count("model_broker_rate_windows", "true", 2)
 	for _, table := range []string{
-		"users", "user_secrets", "user_agent_identities", "gateway_assignments",
+		"users", "user_secrets", "user_agent_identities", "gateway_assignments", "retired_project_stores", "project_store_births",
 		"workspace_members", "workspace_project_members", "gateway_tickets",
 		"gateway_ticket_mint_log", "control_tickets", "control_sessions", "gateway_access_audit",
 	} {

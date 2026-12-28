@@ -184,15 +184,19 @@ func (d *deploymentReconciler) parkUnassignedPausedVM(ctx context.Context, root 
 func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) error {
 	id, uid := root.GatewayID, value(root.OwnerUID)
 	invalid := errors.New("assigned VM parking authority changed")
-	if vm.Status != "RUNNING" && vm.Status != "SUSPENDED" {
-		return invalid
-	}
 	home := rt.VMHome
 	requested := number(home["parkRequestedAt"])
+	intent := nestedMap(home, "idleSleep")
+	// A terminated guest cannot finish a checkpoint. Cancel only the
+	// pending idle hold, retaining the receipt for fenced restart/replay.
+	stopped := root.DesiredStatus == "running" && intent != nil && requested > 0 && (vm.Status == "TERMINATED" || vm.Status == "STOPPED")
+	if vm.Status != "RUNNING" && vm.Status != "SUSPENDED" && !stopped {
+		return invalid
+	}
 	if home["returnOperationId"] != nil || home["checkpointRequestedAt"] != home["parkRequestedAt"] || rt.VMStopOnPark != nil || vmhealth.ParkCheckpointBlocked(rt) || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) {
 		return invalid
 	}
-	cancel := root.DesiredStatus == "running"
+	cancel := root.DesiredStatus == "running" && (intent == nil || stopped || intent["wakeRequestedAt"] != nil && vm.Status == "RUNNING")
 	request := requested <= 0 && !cancel
 	var proof compute.GuestDisks
 	check := func(commit bool) error {
@@ -220,8 +224,25 @@ func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platform
 			if current == nil || current.Revision != root.Revision || live == nil || live.Release != root.DesiredRelease || live.VM["instanceId"] != vm.ID || live.VM["zone"] != vm.Zone || live.VM["instanceName"] != vm.Name || live.VMInstance["ownerUid"] != uid || live.VMInstance["builderSlug"] != value(root.BuilderSlug) || number(live.VMInstance["replicas"]) != 1 || live.VMHome["returnOperationId"] != nil || live.VMHome["checkpointRequestedAt"] != home["checkpointRequestedAt"] || live.VMHome["parkRequestedAt"] != home["parkRequestedAt"] || vmhealth.ParkCheckpointBlocked(live) || live.VMStopOnPark != nil || checkVMStorage(root, user) != nil {
 				return invalid
 			}
-			if !leaseCurrent(root, user) || assigned == nil || assigned.Slug != value(root.BuilderSlug) || assigned.State != "serving" || len(ops) != 0 {
+			// A migration may already be waiting on this wake. Pending
+			// operations veto power changes, but must not block releasing
+			// an idle hold or recording an already suspended guest.
+			releasingIdleHold := intent != nil && root.DesiredStatus == "running" && (cancel || vm.Status == "SUSPENDED")
+			if !leaseCurrent(root, user) || assigned == nil || assigned.Slug != value(root.BuilderSlug) || assigned.State != "serving" || len(ops) != 0 && !releasingIdleHold {
 				return invalid
+			}
+			if intent != nil {
+				actual := nestedMap(live.VMHome, "idleSleep")
+				if !sameIdleVM(root, live, assigned) || number(actual["epoch"]) != number(intent["epoch"]) {
+					return invalid
+				}
+				// Posts can request a wake without changing the epoch.
+				// Recheck before invoking GCE. If suspension already happened,
+				// still record it so the next pass can resume the guest.
+				if !cancel && root.DesiredStatus == "running" && vm.Status == "RUNNING" && (actual["wakeRequestedAt"] != nil ||
+					user.ActivationLease["returnRequestedAt"] != nil || d.idleVMLeaseActive(user, number(actual["epoch"]))) {
+					return invalid
+				}
 			}
 			if !cancel && !request && (user.Home.HomeDisk["id"] != proof.Home["id"] || user.Home.HomeDisk["source"] != proof.Home["source"]) {
 				return invalid

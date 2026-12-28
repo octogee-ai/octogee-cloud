@@ -1,7 +1,7 @@
 # Sleep & Wake Wire Contract (Wave 1 Frozen)
 
 **Status:** Frozen for Wave 1 parallel implementation (`WS-1A` through `WS-1F`) and Wave 2 drivers (`WS-2A` through `WS-2D`)  
-**Schema Source of Truth:** Migration #39 (`gateway-sleep-state`) in [`core/go/platformstate/migrations.go`](../core/go/platformstate/migrations.go) and [`core/go/platformstate/sleep_state.go`](../core/go/platformstate/sleep_state.go)
+**Schema Source of Truth:** Migrations #43 (replay boundary) and #39 (`gateway-sleep-state`) in [`core/go/platformstate/migrations.go`](../core/go/platformstate/migrations.go) and [`core/go/platformstate/sleep_state.go`](../core/go/platformstate/sleep_state.go)
 
 This document pins the exact HTTP paths, authentication boundaries, SSE wire format, JSON payloads, Go driver interfaces, and OpenClaw RPCs shared across `fleet-controller`, `gateway-router`, `mattermost-callback-router`, `platform-api`, `llm-broker`, `gateway-supervisor`, `gateway-edge`, and OpenClaw.
 
@@ -31,6 +31,35 @@ awake ──(BeginSleepPrep, epoch++)──► sleeping_prep ──(CommitSleepi
 6. **Leader transition recovery:** `ListExpiredTransitions` reaps `sleeping_prep` and `waking` rows whose `transition_deadline_at <= nowMs` on leader startup and periodic tick.
 
 ---
+
+### Mattermost delivery during sleep
+
+Before disconnecting, the controller records the start of preparation in
+`replay_from_ms`. Restore and recovery use that same lower bound through retries,
+release changes and leadership changes. Legacy snapshots replay conservatively from gateway
+creation because the previous controller clock could have been fast. A successful wake or aborted preparation clears it.
+
+Successful Mattermost mutations and signed webhook events advance the due wake
+deadline for a sleeping, preparing or waking gateway. The earliest request wins
+even if the snapshot finishes later. A controller restart can rediscover it
+through the scheduled wake loop. A failed proxy-side wake write cannot roll back
+a committed Mattermost post. The webhook returns 503 on persistence failure.
+The proxy uses up to 64 concurrent writers with 256 outstanding hints. Hints
+above that limit are dropped and logged. Configure the signed webhook for
+independent retryable delivery of the wake event. On every retry, the sender
+must refresh the signed delivery timestamp and signature while preserving
+the event and its original `occurredAtMs`. If both database writes fail,
+another replica cannot distinguish a reused signature from a slow sender.
+
+A live owner automation ticket without a next run time prevents idle sleep.
+A controller unable to read the schedule ledger defers sleep as well.
+
+On lost preparation acknowledgement or failed freeze, the controller asks the
+supervisor to resume before advertising the gateway as awake. Failed compensation
+leaves the transition for leader recovery. The sampled wake time caps cron
+catch-up only. Mattermost reconnects and authenticates before fetching
+history from the replay start with no upper cutoff. This includes posts
+accepted between the cron timestamp and socket readiness.
 
 ## 2. `fleet-controller` Sleep Control API (`/internal/sleep/*`)
 
@@ -110,6 +139,7 @@ Idempotent, single-flighted wake request on the leader `fleet-controller`.
 ```
 
 - `reason` (required): `"http" | "ws" | "mattermost_post" | "mattermost_callback" | "schedule" | "migration" | "admin"`
+- Async Mattermost wakes can carry `occurredAtMs`. The API uses signed event age and a sampled PostgreSQL clock. A second sample narrows the uncertainty of a slow query. If the event could be inside the replay window, prefer waking. PostgreSQL pins the signed event fingerprint and earliest observed time before channel lookup. Successful resolution attaches the gateway for deletion on retirement. A lookup failure returns 503. A confirmed unknown channel returns 202 without a wake. A proxy response with matching post metadata uses the mutation time for the same fingerprint. When the proxy arrives first, the response header time is the safe upper bound. If preparation overlaps that request, an extra wake is preferable to losing the post. When the schedule write fails after recording a receipt, the API still attempts a cycle-checked immediate wake and returns 503. If recording the receipt failed, the API retries just the receipt with an independent one-second deadline. A bounded cache keeps up to 1,024 pending or failed timestamps on that replica. When storage is unavailable and a retry cannot use that cache, a reused signature can cause an extra wake. The API collects expired fingerprints on later deliveries after the ten-minute signature window. The controller ignores events before the active replay window. A gateway already sleeping during upgrade replays from creation or an earlier recorded transition, so the first recovery may include older events. During rolling upgrades the durable deadline still works if a previous controller rejects the new field.
 - `timeoutMs` (optional): positive integer, default `15000`, server ceiling `30000`.
 - `async` (optional): boolean, default `false`. When `true` (used by `octogee-api` post-2xx speculative wake), starts the wake asynchronously and returns `202 Accepted` without blocking for readiness.
 
@@ -212,10 +242,11 @@ Invoked by `fleet-controller` after `BeginSleepPrep` succeeds and before `Sandbo
 
 - `nextScheduledWakeAt`: epoch milliseconds or `null`. **Security rule:** `fleet-controller` treats in-container `nextScheduledWakeAt` as advisory only and derives the authoritative `next_scheduled_wake_at` from the PostgreSQL schedule ledger (preventing untrusted UID 1000 code from scheduling wake storms).
 - Required steps before returning `200 OK`:
-  1. Query `gateway-edge` `GET /internal/activity-summary` and OpenClaw `sessions.list` + `terminal.list` + active exec processes; fail with `409 Conflict` if busy (unless `force: true`).
+  1. Require an isolated gateway with a Builder identity. Check Edge activity, OpenClaw sessions, terminals and provisioning. A forced request can skip the Edge check. Active turns, terminals and provisioning still return `409 Conflict`.
   2. Call OpenClaw `channels.mattermost.suspend` (abort with `409 Conflict` reason `external_channel_active` if active Slack/Discord/Telegram/WhatsApp sockets exist and `!force`).
-  3. Call OpenClaw `database.suspend` (`checkpointWal: true`, draining all 4 `pg.Client` sync workers and releasing the PostgreSQL advisory lock).
-  4. Flush in-memory short-lived credentials/tokens (Gitea HTTP token, platform-api capability token, cached K8s SA tokens) so they are not frozen into snapshot RAM.
+  3. Recheck active turns after closing Mattermost. Call OpenClaw `database.suspend` (`checkpointWal: true`, draining all 4 `pg.Client` sync workers and releasing the PostgreSQL advisory lock).
+  4. Call `gateway.suspend.prepare` with `drain: false` and `terminalPolicy: "preserve"`. Verify `gateway.suspend.status` reports a ready, unexpired lease. Only suspension control methods remain available at this point. Unwind a refusal in reverse order.
+  5. Flush in-memory short-lived credentials/tokens (Gitea HTTP token, platform-api capability token, cached K8s SA tokens) so they are not frozen into snapshot RAM.
 
 **Busy Response (`409 Conflict`):**
 ```json
@@ -267,7 +298,7 @@ Required steps before returning `200 OK`:
 1. Re-read Pod UID from the mounted Kubernetes Downward API file (not frozen `os.Getenv("POD_UID")`) and re-bind `ProcessGate` / readiness probes.
 2. Reload all 5 projected ServiceAccount tokens from disk before making any control-plane or broker calls.
 3. Notify `gateway-edge` to flush all monotonic-clock / authorization / ticket caches (all security TTLs MUST use wall-clock Unix timestamps, never `time.Since` across freeze) and synchronously rewrite `dashboard_bridge.capability.json` (eliminating the 5s ticker stall).
-4. Call OpenClaw `database.resume`, `channels.mattermost.resume` (with `sinceMs: sleptAtMs`, `lastSeenPostByChannel`, `immediateReconnect: true`), and `cron.reconcileAfterSleep`.
+4. Release any retained native suspension through `gateway.suspend.resume` before calling `database.resume` and `channels.mattermost.resume` (with `sinceMs: sleptAtMs`, `lastSeenPostByChannel`, `immediateReconnect: true`). Require a nonempty channel scan and live Coach confirmation since sleep before `cron.reconcileAfterSleep`. A cold boot has no native suspension lease.
 5. Verify `:3001` (`gateway-edge`) and `:18789` (OpenClaw `/healthz`) are ready.
 
 ---
@@ -444,3 +475,42 @@ Invoked by `gateway-supervisor` over the local OpenClaw control RPC interface.
     "nextScheduledWakeAt": 1798220400000
   }
   ```
+
+## Isolated GCE Builder idle sleep
+
+To enable a canary, first deploy the Mattermost wake recorder and the
+gateway supervisor with OpenClaw suspension and post-wake recovery.
+Configure `glm-controller.idleSleepVMGateways` with explicit gateway IDs
+(for example, `["builder-demo"]`). This sets `SLEEP_VM_GATEWAYS` on the
+fleet controller. The default list is empty. Removing a gateway wakes an
+auto-parked guest on reconciliation. An explicit operator pause stays in
+force.
+
+The guest must own a serving isolated Builder assignment and its active
+lease. The reconciler starts measuring inactivity on enrollment, with a
+15-minute default controlled by `SLEEP_IDLE_MS`. A busy supervisor or
+imminent or unknown scheduled work prevents suspension. Shared gateways,
+empty prewarms, and guests retained after a return do not participate.
+
+The existing VM checkpoint and suspend path owns GCE power changes.
+`fleet_registry.vm_home.idleSleep` records the owner, assignment, instance,
+lease, replay boundary, and pending wake across controller restarts. Its
+read-only fleet view uses the `gce-suspend` driver. The VM does not use a
+pod snapshot or require the pod reaper. Successful Mattermost writes and
+the inbound webhook record wake demand without waiting for GCE. A lease
+return also requests wake and retries after the same owner has resumed.
+After resume, the supervisor must confirm Mattermost recovery, database
+access, and cron reconciliation before the VM can be routed again.
+The controller sends a zero `wokeAtMs` so the supervisor records the first
+accepted wake time. Retries use the same epoch, start time, and cursors.
+This covers jobs due between a controller interruption and first delivery.
+
+Before enrollment and before claiming an idle cycle, the controller reads
+the VM supervisor's existing `GET /health` response. It requires a ready
+guest advertising `idleSleepSupported: true`. A missing flag defers sleep.
+If a previously enrolled guest cannot recover, a new desired release may
+begin rolling out after 90 seconds of failed wake attempts. The route stays
+closed until recovery succeeds. Removing a lease retires its sleep receipt.
+A new lease for the same owner on the same VM must still complete post-wake
+recovery before routing. A different owner must present a fresh Coach
+observation for the new assignment.

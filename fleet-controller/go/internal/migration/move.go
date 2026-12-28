@@ -92,6 +92,14 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
 	if !reflect.DeepEqual(s.first, m.first) || !reflect.DeepEqual(s.warm, m.warm) || !reflect.DeepEqual(s.retirement, m.retirement) || !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || !SameGateway(s.Source, m.MoveState.Source) || !SameGateway(s.Target, m.MoveState.Target) || !reflect.DeepEqual(s.Transfer, m.Transfer) {
 		return errors.New("migration state changed")
 	}
+	// Check before starting the copy and on both sides of the pre-drain
+	// while Shared is still serving. A failed restore must not silence it.
+	beforeDrain := m.phase == "" || m.phase == drainStep && s.User.Fences.Migration["phase"] == "waiting"
+	if beforeDrain && s.Assignment.State == "serving" && s.Operation.CutoverCommittedAt == nil {
+		if _, err := checkReplayBoundary(ctx, tx, m.Request); err != nil {
+			return err
+		}
+	}
 	if m.Request.Diskless && !m.lostDisklessTarget() {
 		root, pod := m.disklessPod()
 		if root.EphemeralWriter["podUid"] != pod.UID || root.EphemeralWriter["podName"] != pod.Name || pod.Terminating || pod.CrashLooping || !pod.GatewayContainerRunning {
@@ -189,6 +197,17 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			return err
 		}
 		in, op, a := m.Request, m.Operation, m.Assignment
+		// A competing worker may already have started writing the destination.
+		// Once a final import exists only its normal recovery path can proceed.
+		if m.phase == finalStep && next == revertStep && in.BuilderLease != "" {
+			task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
+			if err != nil {
+				return err
+			}
+			if task != nil {
+				return ErrWakePending
+			}
+		}
 		now := m.Worker.Now().UnixMilli()
 		fields := map[string]any{"lastProgressAt": now}
 		if waitsToPause(op) {
@@ -351,7 +370,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			fields["output"] = output
 		}
 		schedulesPending := m.phase == revertStep && m.sourceReplaced() && m.Transfer != nil && len(m.Transfer.Records) > 0
-		if m.phase == restoreStep || next == "" && m.phase == revertStep && m.Transfer != nil && !schedulesPending {
+		if m.phase == restoreStep || next == "" && m.phase == revertStep && m.Transfer != nil && m.Transfer.RestoredTo == "" && !schedulesPending {
 			at := in.To
 			if m.phase == revertStep {
 				at = in.From
@@ -442,6 +461,16 @@ func (m *moveSession) transfer(ctx context.Context, mode string) error {
 	return w.Run(ctx, in, m.SharedMove.Source, m.SharedMove.Target, mode)
 }
 func (m *moveSession) do(ctx context.Context) error {
+	if m.Request.BuilderLease != "" {
+		switch m.phase {
+		case drainStep, stopStep, removeStep, resumeStep, revertStep:
+			return withBuilderSource(ctx, m.Worker, m.Request, m.runStep)
+		}
+	}
+	return m.runStep(ctx)
+}
+
+func (m *moveSession) runStep(ctx context.Context) error {
 	in, client := m.Request, m.Worker.Client
 	src := surge.MoveEndpoint{Pod: m.SharedMove.Source, GatewayID: in.From, MigrationID: in.MigrationID, Slug: in.Slug}
 	dst := surge.MoveEndpoint{Pod: m.SharedMove.Target, GatewayID: in.To, MigrationID: in.MigrationID, Slug: in.Slug}
@@ -583,6 +612,22 @@ func (m *moveSession) do(ctx context.Context) error {
 		next = finalStep
 	case finalStep:
 		if m.Operation.CutoverCommittedAt == nil {
+			// A restart after draining Shared can find the destination asleep.
+			// Restore the source before starting a final import in that case.
+			if in.BuilderLease != "" && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil {
+				if _, err = checkReplayBoundary(ctx, m.Worker.DB, in); errors.Is(err, ErrWakePending) {
+					task, readErr := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
+					if readErr != nil {
+						return readErr
+					}
+					if task != nil {
+						return ErrWakePending
+					}
+					return m.advance(ctx, revertStep, nil)
+				} else if err != nil {
+					return err
+				}
+			}
 			if err = m.transfer(ctx, "final"); err != nil {
 				return err
 			}

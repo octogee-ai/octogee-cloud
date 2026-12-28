@@ -38,10 +38,11 @@ type SleepCandidate struct {
 // used by SleepReaper so it works directly with *platformstate.Store and can be
 // exercised deterministically in unit tests.
 type SleepReaperStore interface {
+	sleepdriver.ScheduleStore
 	ListIdleSleepCandidates(ctx context.Context, nowMs, idleSleepMs int64) ([]SleepCandidate, error)
 	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
+	ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error
 	GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
-	ResolveNextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error)
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
@@ -161,26 +162,7 @@ func (s *PlatformSleepReaperStore) ResolveNextScheduledWakeAt(ctx context.Contex
 	if s == nil || s.Store == nil || s.Store.Pool() == nil {
 		return nil, nil
 	}
-	schema := s.Store.Schema()
-	if schema == "" {
-		schema = platformstate.DefaultSchema
-	}
-	query := fmt.Sprintf(`
-		SELECT MIN((access_grant->>'nextRunAtMs')::bigint)
-		FROM %q.gateway_tickets
-		WHERE gateway_id = $1::text
-		  AND ($2::text = '' OR uid = $2::text)
-		  AND expires_at > $3::bigint
-		  AND access_grant->>'purpose' = 'owner-automation-schedule'
-		  AND (access_grant->>'nextRunAtMs') ~ '^[0-9]+$'
-		  AND (access_grant->>'nextRunAtMs')::bigint > 0`, schema)
-
-	var nextWake *int64
-	err := s.Store.Pool().QueryRow(ctx, query, gatewayID, ownerUID, nowMs).Scan(&nextWake)
-	if err != nil {
-		return nil, err
-	}
-	return nextWake, nil
+	return s.Store.SleepState.NextScheduledWakeAt(ctx, gatewayID, ownerUID, nowMs)
 }
 
 func (s *PlatformSleepReaperStore) GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error) {
@@ -188,6 +170,14 @@ func (s *PlatformSleepReaperStore) GetGatewayRoot(ctx context.Context, gatewayID
 		return nil, nil
 	}
 	return s.Store.Gateways.GetRoot(ctx, gatewayID)
+}
+
+func (s *PlatformSleepReaperStore) DatabaseTime(ctx context.Context) (int64, error) {
+	return s.Store.SleepState.DatabaseTime(ctx)
+}
+
+func (s *PlatformSleepReaperStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error {
+	return s.Store.ResumePreparation(ctx, gatewayID, epoch, reason, resume)
 }
 
 func (s *PlatformSleepReaperStore) GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
@@ -457,7 +447,7 @@ func (r *SleepReaper) RunIdleSleepTick(ctx context.Context) (IdleSleepResult, er
 				continue
 			}
 		}
-		outcome := r.sleepOne(ctx, cand, nowMs)
+		outcome := r.sleepOne(ctx, cand, r.now().UnixMilli())
 		if unlock != nil {
 			unlock()
 		}
@@ -477,6 +467,19 @@ func (r *SleepReaper) RunIdleSleepTick(ctx context.Context) (IdleSleepResult, er
 
 func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs int64) string {
 	gwID := cand.Root.GatewayID
+	ownerUID := ""
+	if cand.Root.OwnerUID != nil {
+		ownerUID = *cand.Root.OwnerUID
+	}
+	due, err := sleepdriver.ScheduleDue(ctx, r.store, gwID, ownerUID)
+	if err != nil {
+		r.warn("read schedule before sleep", gwID, err)
+		return "failed"
+	}
+	nowMs = r.now().UnixMilli()
+	if due {
+		return "deferred"
+	}
 	epoch, err := r.store.BeginSleepPrep(ctx, gwID, r.ownerIdentity, nowMs, nowMs+r.prepLeaseMs)
 	if err != nil {
 		var fence *platformstate.FenceMismatchError
@@ -519,7 +522,17 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 		LastSeenPosts:  cand.SleepState.LastSeenPosts,
 	}
 
-	var lastSeenPosts map[string]string
+	lastSeenPosts := target.LastSeenPosts
+	recoverPrep := func(reason string) {
+		err := r.store.ResumePreparation(ctx, gwID, epoch, reason, func(root *platformstate.GatewayRoot, live *platformstate.GatewaySleepState, through int64) error {
+			lease := sleepdriver.PreparationLease{Root: root, ReplayThroughMs: through, State: live, Owner: r.ownerIdentity, GatewayOwner: ownerUID}
+			return sleepdriver.ResumeAfterFailedSleep(ctx, r.supervisor, target, lease, r.now().UnixMilli(), lastSeenPosts)
+		})
+		if err != nil {
+			r.warn("resume after failed sleep", gwID, err)
+			return
+		}
+	}
 	if r.supervisor != nil {
 		prepResp, err := r.supervisor.PrepareSleep(ctx, target, sleepdriver.PrepareSleepRequest{
 			Epoch:       epoch,
@@ -534,12 +547,12 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 				abortPrep(busyErr.Error())
 				return "deferred"
 			}
-			abortPrep(fmt.Sprintf("prepare-sleep failed: %s", err.Error()))
+			recoverPrep(fmt.Sprintf("prepare-sleep failed: %s", err.Error()))
 			r.warn("prepare-sleep failed", gwID, err)
 			return "failed"
 		}
 		if !prepResp.Ready {
-			abortPrep("prepare-sleep reported ready=false")
+			recoverPrep("prepare-sleep reported ready=false")
 			return "failed"
 		}
 		lastSeenPosts = prepResp.LastSeenPostByChannel
@@ -550,24 +563,21 @@ func (r *SleepReaper) sleepOne(ctx context.Context, cand SleepCandidate, nowMs i
 
 	snapRef, err := r.driver.Freeze(ctx, target)
 	if err != nil {
-		abortPrep(fmt.Sprintf("freeze failed: %s", err.Error()))
+		recoverPrep(fmt.Sprintf("freeze failed: %s", err.Error()))
 		if !errors.Is(err, sleepdriver.ErrSleepUnsupported) {
 			r.warn("freeze failed", gwID, err)
 		}
 		return "failed"
 	}
 
-	ownerUID := ""
-	if cand.Root.OwnerUID != nil {
-		ownerUID = *cand.Root.OwnerUID
-	}
 	commitNow := r.now().UnixMilli()
-	nextWakeAt, err := r.store.ResolveNextScheduledWakeAt(ctx, gwID, ownerUID, commitNow)
+	// Tickets can change during prepare or freeze. The deployment is already
+	// stopped, so preserve the snapshot and wake immediately on lookup failure.
+	nextWakeAt, err := sleepdriver.ReadSchedule(ctx, r.store, gwID, ownerUID)
 	if err != nil {
-		r.warn("resolve schedule ledger next wake failed; defaulting to nil", gwID, err)
-		nextWakeAt = nil
+		r.warn("schedule lookup after freeze failed, requesting immediate wake", gwID, err)
+		nextWakeAt = new(int64(1)) // Due immediately even if the controller clock runs ahead.
 	}
-
 	snapHash := snapRef.PayloadHash
 	if snapHash == "" {
 		snapHash = payloadHash
@@ -714,12 +724,11 @@ func (r *SleepReaper) completeReadyPodWake(
 			WakeMode:      wakeMode,
 			LastSeenPosts: lastSeenPosts,
 		}
-		postResp, postErr := r.supervisor.PostWake(postCtx, podOrigin, postTarget, sleepdriver.PostWakeRequest{
+		postResp, postErr := sleepdriver.PostWake(postCtx, r.store, r.supervisor, podOrigin, postTarget, sleepdriver.PostWakeRequest{
 			Epoch:                 epoch,
 			GatewayID:             gwID,
 			WakeMode:              wakeMode,
 			SleptAtMs:             sleptAtMs,
-			WokeAtMs:              r.now().UnixMilli(),
 			LastSeenPostByChannel: lastSeenPosts,
 		})
 		cancelPost()
@@ -809,7 +818,7 @@ func (r *SleepReaper) resumeRecoveryRestore(
 		r.warn("reaper could not verify restored pod identity after resumed recovery restore; leaving row in waking", row.GatewayID, podIDErr)
 		return false, nil
 	}
-	outcome, wakeErr := r.completeReadyPodWake(parentCtx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.LastStateChangeAt, row.LastSeenPosts, wakeRes.PodName, podUID, podOrigin, budget)
+	outcome, wakeErr := r.completeReadyPodWake(parentCtx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.ReplayFrom(), row.LastSeenPosts, wakeRes.PodName, podUID, podOrigin, budget)
 	switch outcome {
 	case readyPodWakeCommitted:
 		res.ReapedWake++
@@ -1065,12 +1074,11 @@ func (r *SleepReaper) reconcileStaleFreezeReplicas(gwID string, target sleepdriv
 		postTarget := restoreTarget
 		postTarget.PodName = wakeRes.PodName
 		postTarget.PodUID = podUID
-		if postResp, postErr := r.supervisor.PostWake(reconcileCtx, podOrigin, postTarget, sleepdriver.PostWakeRequest{
+		if postResp, postErr := sleepdriver.PostWake(reconcileCtx, r.store, r.supervisor, podOrigin, postTarget, sleepdriver.PostWakeRequest{
 			Epoch:                 recoveryEpoch,
 			GatewayID:             gwID,
 			WakeMode:              recoveryWakeMode,
-			SleptAtMs:             cur.LastStateChangeAt,
-			WokeAtMs:              r.now().UnixMilli(),
+			SleptAtMs:             cur.ReplayFrom(),
 			LastSeenPostByChannel: lastSeen,
 		}); postErr != nil || !postResp.Ready {
 			if postErr == nil {
@@ -1481,12 +1489,11 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 			postTarget := restoreTarget
 			postTarget.PodName = wakeRes.PodName
 			postTarget.PodUID = podUID
-			postResp, postErr := r.supervisor.PostWake(rowCtx, podOrigin, postTarget, sleepdriver.PostWakeRequest{
+			postResp, postErr := sleepdriver.PostWake(rowCtx, r.store, r.supervisor, podOrigin, postTarget, sleepdriver.PostWakeRequest{
 				Epoch:                 wakeEpoch,
 				GatewayID:             row.GatewayID,
 				WakeMode:              platformstate.WakeModeColdBoot,
-				SleptAtMs:             row.LastStateChangeAt,
-				WokeAtMs:              r.now().UnixMilli(),
+				SleptAtMs:             row.ReplayFrom(),
 				LastSeenPostByChannel: row.LastSeenPosts,
 			})
 			if postErr != nil || !postResp.Ready {
@@ -1631,7 +1638,7 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 						if claimErr != nil {
 							return claimErr
 						}
-						outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.LastStateChangeAt, row.LastSeenPosts, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
+						outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.ReplayFrom(), row.LastSeenPosts, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
 						if outcome == readyPodWakeCommitted {
 							res.ReapedWake++
 							reaped = true
@@ -1675,7 +1682,7 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 				}
 				if nowRunning {
 					if !status.AmbiguousRollout && status.DeploymentExists && status.Replicas > 0 && status.ReadyPod != nil {
-						outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.LastStateChangeAt, row.LastSeenPosts, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
+						outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.ReplayFrom(), row.LastSeenPosts, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
 						if outcome == readyPodWakeCommitted {
 							res.ReapedWake++
 							reaped = true
@@ -1779,7 +1786,7 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 					if claimErr != nil {
 						return claimErr
 					}
-					outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.LastStateChangeAt, row.LastSeenPosts, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
+					outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.ReplayFrom(), row.LastSeenPosts, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
 					switch outcome {
 					case readyPodWakeCommitted:
 						res.ReapedWake++
@@ -1907,7 +1914,7 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 
 			postFailed := false
 			if desiredRunning && status.DeploymentExists && status.Replicas > 0 && status.ReadyPod != nil {
-				outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.LastStateChangeAt, row.LastSeenPosts, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
+				outcome, wakeErr := r.completeReadyPodWake(ctx, rowCtx, row.GatewayID, claimedEpoch, wakeMode, row.ReplayFrom(), row.LastSeenPosts, status.ReadyPod.Name, status.ReadyPod.UID, status.ReadyPod.Origin, budget)
 				switch outcome {
 				case readyPodWakeCommitted:
 					res.ReapedWake++
@@ -2065,12 +2072,11 @@ func (r *SleepReaper) reapExpiredRow(ctx context.Context, row platformstate.Gate
 			postTarget := restoreTarget
 			postTarget.PodName = wakeRes.PodName
 			postTarget.PodUID = wakeRes.PodUID
-			postResp, postErr := r.supervisor.PostWake(rowCtx, wakeRes.Origin, postTarget, sleepdriver.PostWakeRequest{
+			postResp, postErr := sleepdriver.PostWake(rowCtx, r.store, r.supervisor, wakeRes.Origin, postTarget, sleepdriver.PostWakeRequest{
 				Epoch:                 claimedEpoch,
 				GatewayID:             row.GatewayID,
 				WakeMode:              wakeMode,
-				SleptAtMs:             row.LastStateChangeAt,
-				WokeAtMs:              r.now().UnixMilli(),
+				SleptAtMs:             row.ReplayFrom(),
 				LastSeenPostByChannel: row.LastSeenPosts,
 			})
 			if postErr != nil || !postResp.Ready {
@@ -2129,7 +2135,10 @@ func (r *SleepReaper) RunDueScheduledWakesTick(ctx context.Context) (ScheduledWa
 	if r.wakeGateway == nil {
 		return ScheduledWakeResult{}, nil
 	}
-	nowMs := r.now().UnixMilli()
+	nowMs, err := r.store.DatabaseTime(ctx)
+	if err != nil {
+		return ScheduledWakeResult{}, err
+	}
 	due, err := r.store.ListDueScheduledWakes(ctx, nowMs, r.queryLimit)
 	if err != nil {
 		return ScheduledWakeResult{}, err

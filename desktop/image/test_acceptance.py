@@ -12,6 +12,7 @@ name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 case = os.environ['ACCEPTANCE_CASE']
 connection = pathlib.Path(os.environ['ACCEPTANCE_MARKER'] + '.connection')
+sudo = pathlib.Path(os.environ['ACCEPTANCE_MARKER'] + '.sudo')
 if name == 'gcloud':
     if 'stop' in args and case == 'ssh-new-connection-timeout':
         assert not connection.exists(), 'SSH master must close before stopping the VM'
@@ -25,6 +26,11 @@ if name == 'gcloud':
         if case == 'create-failed':
             print('ERROR: (gcloud.compute.instances.create) permission denied', file=sys.stderr)
             sys.exit(1)
+    if 'add-metadata' in args:
+        assert args[args.index('--metadata') + 1] == 'acceptance-passwordless-sudo=true'
+        assert args[args.index('--zone') + 1] == os.environ['ACCEPTANCE_EXPECTED_ZONE']
+        if case != 'sudo-attribute-ignored': sudo.write_text('granted')
+    if 'stop' in args and case == 'sudo-grant-late-after-reboot': sudo.write_text('pending')
     if 'describe' in args: assert '--zone' in args and args[args.index('--zone') + 1] == os.environ['ACCEPTANCE_EXPECTED_ZONE']
     if 'describe' in args: print('192.0.2.1')
 elif name == 'scp':
@@ -52,7 +58,14 @@ elif name == 'ssh':
     if case == 'ssh-preload-timeout' and '/etc/octogee-gateway-image' in command:
         print('ssh: connect to host port 22: Connection timed out', file=sys.stderr)
         sys.exit(255)
-    if command == 'bash -s':
+    granted = case == 'sudo-open-on-fresh-vm' or (sudo.exists() and sudo.read_text() == 'granted')
+    if 'sudo -n true' in command:
+        print('open' if granted else 'refused')
+        if sudo.exists(): sudo.write_text('granted')
+    elif 'sudo ' in command and not granted:
+        print('sudo: a password is required', file=sys.stderr)
+        sys.exit(1)
+    elif command == 'bash -s':
         if case == 'no-accessibility':
             print('Chromium never registered on the accessibility bus', file=sys.stderr)
             sys.exit(1)
@@ -147,7 +160,7 @@ class ImageAcceptanceTests(unittest.TestCase):
     def run_acceptance(self, case, ci=False, expected_zone='us-central1-a', smoke=False, image_registry=REGISTRY):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ('gcloud', 'scp', 'ssh'):
+            for name in ('gcloud', 'scp', 'ssh', 'sleep'):
                 path = root / name
                 path.write_text(MOCK)
                 path.chmod(0o755)
@@ -169,6 +182,22 @@ class ImageAcceptanceTests(unittest.TestCase):
             with self.subTest(smoke=smoke):
                 result = self.run_acceptance('ssh-new-connection-timeout', smoke=smoke)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_fresh_vm_must_refuse_sudo_before_acceptance_opts_in(self):
+        result = self.run_acceptance('sudo-open-on-fresh-vm', smoke=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('a fresh VM did not refuse sudo', result.stderr)
+
+    def test_root_checks_wait_for_the_metadata_grant_again_after_restart(self):
+        result = self.run_acceptance('sudo-grant-late-after-reboot')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Home survives stop/start | yes', result.stdout)
+
+    def test_ignored_metadata_grant_fails_acceptance_before_any_root_check(self):
+        result = self.run_acceptance('sudo-attribute-ignored', smoke=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('acceptance-passwordless-sudo metadata did not grant sudo', result.stderr)
+        self.assertNotIn('a password is required', result.stderr)
 
     def test_ssh_failure_is_not_reported_as_missing_image(self):
         result = self.run_acceptance('ssh-preload-timeout', smoke=True)

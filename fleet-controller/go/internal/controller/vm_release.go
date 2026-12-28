@@ -84,6 +84,36 @@ func (d *deploymentReconciler) renderVMRelease(ctx context.Context, root platfor
 	if err != nil {
 		return nil, err
 	}
+	if d.k8s != nil {
+		registerFn := d.registerTurnKey
+		inspectFn := d.inspectTurnState
+		if d.store != nil {
+			if registerFn == nil {
+				registerFn = func(ctx context.Context, gatewayID, expectedRev, pubPEM, kid string) error {
+					return registerTurnCapabilityKey(ctx, d.store, d.now, gatewayID, expectedRev, pubPEM, kid)
+				}
+			}
+			if inspectFn == nil {
+				inspectFn = func(ctx context.Context, gatewayID string) (helm.TurnCapabilityGatewayState, error) {
+					return inspectTurnCapabilityGatewayState(ctx, d.store, gatewayID)
+				}
+			}
+		}
+		effectiveSecretName, _, err := helm.EnsureAndRegisterTurnCapabilitySecret(ctx, helm.TurnCapabilityEnsureParams{
+			Namespace:             opts.Namespace,
+			GatewayID:             root.GatewayID,
+			GatewayRootRevision:   root.Revision,
+			SecretName:            opts.TurnCapabilitySecretName,
+			AuthEnsurer:           &kube.AuthSecretEnsurer{Client: d.k8s},
+			RegisterTurnPublicKey: registerFn,
+			InspectGatewayState:   inspectFn,
+			Logger:                d.logger,
+		})
+		if err != nil {
+			return nil, err
+		}
+		opts.TurnCapabilitySecretName = effectiveSecretName
+	}
 	args, err := helm.BuildTemplateArgs(opts, helm.ReleaseNameForGateway(root.GatewayID), "")
 	if err != nil {
 		return nil, err

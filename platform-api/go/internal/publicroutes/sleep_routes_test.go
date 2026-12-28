@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -269,6 +270,66 @@ func signMattermostWakeTest(secret, ts string, body []byte) string {
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
+type unavailableSleepLookup struct{ *sleepWakeProxyFakeStore }
+
+func (*unavailableSleepLookup) GetGatewaySleepState(context.Context, string) (*platformstate.GatewaySleepState, error) {
+	return nil, context.DeadlineExceeded
+}
+
+type failingWakeLookup struct {
+	*sleepWakeProxyFakeStore
+	fail string
+}
+
+func (s *failingWakeLookup) FindWorkspaceChannelByMattermostID(ctx context.Context, id string) (*platformstate.WorkspaceChannel, error) {
+	if s.fail == "channel" {
+		return nil, context.DeadlineExceeded
+	}
+	return s.sleepWakeProxyFakeStore.FindWorkspaceChannelByMattermostID(ctx, id)
+}
+func (s *failingWakeLookup) GetWorkspace(ctx context.Context, id string) (*platformstate.WorkspaceRecord, error) {
+	if s.fail == "workspace" {
+		return nil, context.DeadlineExceeded
+	}
+	return s.sleepWakeProxyFakeStore.GetWorkspace(ctx, id)
+}
+func (s *failingWakeLookup) GetUser(ctx context.Context, id string) (*platformstate.PlatformUserRecord, error) {
+	if s.fail == "user" {
+		return nil, context.DeadlineExceeded
+	}
+	return s.sleepWakeProxyFakeStore.GetUser(ctx, id)
+}
+
+type blockedChannelStore struct {
+	*sleepWakeProxyFakeStore
+	first            atomic.Bool
+	entered, release chan struct{}
+}
+
+func (s *blockedChannelStore) FindWorkspaceChannelByMattermostID(ctx context.Context, id string) (*platformstate.WorkspaceChannel, error) {
+	if s.first.CompareAndSwap(false, true) {
+		close(s.entered)
+		<-s.release
+	}
+	return s.sleepWakeProxyFakeStore.FindWorkspaceChannelByMattermostID(ctx, id)
+}
+
+type overlappingWebhookStore struct {
+	*sleepWakeProxyFakeStore
+	observations chan time.Time
+	release      chan struct{}
+}
+
+func (*overlappingWebhookStore) PreserveMattermostReceipt(context.Context, string, time.Time, [32]byte) error {
+	return context.DeadlineExceeded
+}
+
+func (s *overlappingWebhookStore) RecordMattermostWebhook(_ context.Context, _ string, at time.Time, _ [32]byte) (int64, error) {
+	s.observations <- at
+	<-s.release
+	return 0, context.DeadlineExceeded
+}
+
 func TestSleepMattermostWebhookReceiver(t *testing.T) {
 	const (
 		secret   = "octogee-wake-hmac-test-secret-0123456789"
@@ -350,6 +411,33 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 
 	tsNow := strconv.FormatInt(now.UnixMilli(), 10)
 
+	t.Run("overlapping signed retry keeps the first observation", func(t *testing.T) {
+		blocked := &overlappingWebhookStore{store, make(chan time.Time, 2), make(chan struct{})}
+		original := h
+		received := now
+		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, Secret: secret, Now: func() time.Time { return received }})
+		body := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)
+		sig := signMattermostWakeTest(secret, tsNow, body)
+		done := make(chan int, 2)
+		send := func() { done <- sendSigned(body, tsNow, sig).Code }
+		go send()
+		first := <-blocked.observations
+		received = now.Add(time.Second)
+		go send()
+		second := <-blocked.observations
+		close(blocked.release)
+		for range 2 {
+			if code := <-done; code != http.StatusServiceUnavailable {
+				t.Errorf("status %d", code)
+			}
+		}
+		h = original
+		if !first.Equal(now) || !second.Equal(first) {
+			t.Errorf("observations %v and %v", first, second)
+		}
+	})
+
+	store.durableOffset = 17
 	// 2. Valid metadata-only events wake sleeping / sleeping_prep / waking gateways.
 	for _, ev := range []string{"posted", "post_edited", "reaction_added"} {
 		body, _ := json.Marshal(map[string]any{
@@ -364,13 +452,29 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 		}
 		select {
 		case got := <-waker.ch:
-			if got.GatewayID != gwID || got.Reason != sleepwake.ReasonMattermostPost {
+			if got.GatewayID != gwID || got.Reason != sleepwake.ReasonMattermostPost || got.OccurredAtMs != now.UnixMilli()+store.durableOffset {
 				t.Fatalf("event %q wake=%+v, want {%s %s}", ev, got, gwID, sleepwake.ReasonMattermostPost)
 			}
 		case <-time.After(time.Second):
 			t.Fatalf("event %q did not trigger WakeAsync", ev)
 		}
 	}
+
+	if len(store.recorded) != 3 || store.recorded[0] != gwID {
+		t.Errorf("durable wake requests for webhook events = %v", store.recorded)
+	}
+	beforeFailure := waker.count()
+	store.recordErr = context.DeadlineExceeded
+	retryBody := []byte(`{"channelId":"` + chID + `","postId":"` + postID + `","event":"posted","occurredAtMs":1798216999456}`)
+	if rec := sendSigned(retryBody, tsNow, signMattermostWakeTest(secret, tsNow, retryBody)); rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("webhook acknowledged failed wake write, status = %d", rec.Code)
+	}
+	store.recordErr = nil
+	t.Run("pinned wake on schedule failure", func(t *testing.T) {
+		if waker.count() != beforeFailure+1 {
+			t.Errorf("missed immediate fallback on a durable receipt")
+		}
+	})
 
 	// 3. Awake gateway returns 202 without waking.
 	wakesBefore := waker.count()
@@ -384,6 +488,226 @@ func TestSleepMattermostWebhookReceiver(t *testing.T) {
 		t.Fatalf("expected 0 wakes for awake gateway, got %d", waker.count()-wakesBefore)
 	}
 
+	t.Run("failed delivery retried during a later preparation", func(t *testing.T) {
+		store.receiptErr = context.DeadlineExceeded
+		defer func() { store.receiptErr = nil }()
+		initial := now
+		defer func() { now = initial }()
+		failed := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post1234567890123456789013"))
+		sig := signMattermostWakeTest(secret, tsNow, failed)
+		store.recordErr = context.DeadlineExceeded
+		if rec := sendSigned(failed, tsNow, sig); rec.Code != http.StatusServiceUnavailable {
+			t.Fatal(rec.Code)
+		}
+		store.recordErr, store.receiptErr = nil, nil
+		now = now.Add(2 * time.Second)
+		cutoff := initial.Add(time.Second).UnixMilli()
+		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
+		if rec := sendSigned(failed, tsNow, sig); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
+			t.Errorf("retry moved past preparation: %d %d", rec.Code, waker.count())
+		}
+	})
+	t.Run("failed delivery retried through another replica", func(t *testing.T) {
+		initial := now
+		defer func() { now = initial }()
+		failed := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post1234567890123456789014"))
+		sig := signMattermostWakeTest(secret, tsNow, failed)
+		store.recordErr = context.DeadlineExceeded
+		if rec := sendSigned(failed, tsNow, sig); rec.Code != http.StatusServiceUnavailable {
+			t.Fatal(rec.Code)
+		}
+		store.recordErr = nil
+		original := h
+		defer func() { h = original }()
+		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: store, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
+		now = now.Add(2 * time.Second)
+		cutoff := initial.Add(time.Second).UnixMilli()
+		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
+		if rec := sendSigned(failed, tsNow, sig); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
+			t.Errorf("retry moved past preparation: %d %d", rec.Code, waker.count())
+		}
+	})
+	t.Run("retry retains earlier cutoff after partial receipt failure", func(t *testing.T) {
+		old := h
+		defer func() { h = old; store.receiptErr = nil }()
+		blocked := &blockedChannelStore{sleepWakeProxyFakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
+		obs := &MattermostWakeObservations{}
+		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, WakeObservations: obs, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
+		event := mattermostWakeWebhookPayload{ChannelID: chID, PostID: "post1234567890123456789058", Event: "posted", OccurredAtMs: now.UnixMilli()}
+		body, _ := json.Marshal(event)
+		sig := signMattermostWakeTest(secret, tsNow, body)
+		cutoff := now.Add(-time.Second).UnixMilli()
+		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
+		before := waker.count()
+		done := make(chan int, 1)
+		go func() { done <- sendSigned(body, tsNow, sig).Code }()
+		select {
+		case <-blocked.entered:
+		case code := <-done:
+			t.Fatalf("lookup skipped: %d", code)
+		}
+		// Only the later webhook time made it to storage before the outage.
+		earlier := now.Add(-2 * time.Second)
+		store.receiptErr = context.DeadlineExceeded
+		// A concurrent delivery of the same post reports a two-second age.
+		laterSignature := strconv.FormatInt(now.Add(2*time.Second).UnixMilli(), 10)
+		second := sendSigned(body, laterSignature, signMattermostWakeTest(secret, laterSignature, body))
+		close(blocked.release)
+		if code := <-done; code != http.StatusServiceUnavailable || second.Code != http.StatusServiceUnavailable {
+			t.Fatalf("outage responses = %d, %d", code, second.Code)
+		}
+		store.receiptErr = nil
+		rec := sendSigned(body, tsNow, sig)
+		if rec.Code != http.StatusAccepted || waker.count() != before || store.lastAttempt != earlier.UnixMilli()+store.durableOffset {
+			t.Errorf("retry crossed sleep boundary: status=%d wakes=%d observed=%d want=%d", rec.Code, waker.count()-before, store.lastAttempt, earlier.UnixMilli()+store.durableOffset)
+		}
+	})
+	t.Run("earlier REST observation during webhook lookup", func(t *testing.T) {
+		old := h
+		defer func() { h = old }()
+		blocked := &blockedChannelStore{sleepWakeProxyFakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
+		obs := &MattermostWakeObservations{}
+		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, WakeObservations: obs, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
+		event := mattermostWakeWebhookPayload{ChannelID: chID, PostID: "post1234567890123456789040", Event: "posted", OccurredAtMs: now.UnixMilli()}
+		body, _ := json.Marshal(event)
+		cutoff := now.Add(-time.Second).UnixMilli()
+		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
+		before := waker.count()
+		done := make(chan int, 1)
+		go func() { done <- sendSigned(body, tsNow, signMattermostWakeTest(secret, tsNow, body)).Code }()
+		select {
+		case <-blocked.entered:
+		case code := <-done:
+			t.Fatalf("lookup skipped: %d", code)
+		}
+		earlier := now.Add(-2 * time.Second)
+		_, finish := obs.reserve(event.fingerprint(), earlier, earlier)
+		close(blocked.release)
+		code := <-done
+		finish(time.Time{}, false)
+		if code != 202 || waker.count() != before || store.lastAttempt != earlier.UnixMilli()+store.durableOffset {
+			t.Errorf("status=%d wakes=%d scheduled with %d", code, waker.count()-before, store.lastAttempt)
+		}
+	})
+	for i, stage := range []string{"channel", "workspace", "user"} {
+		t.Run("retry after lookup error "+stage, func(t *testing.T) {
+			old, initial := h, now
+			defer func() { h, now = old, initial }()
+			lookup := &failingWakeLookup{store, stage}
+			obs := &MattermostWakeObservations{}
+			if stage == "channel" {
+				for j := range 1024 {
+					_, finish := obs.reserve(sha256.Sum256([]byte(strconv.Itoa(j))), now, now)
+					finish(time.Time{}, true)
+				}
+			}
+			h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{WakeObservations: obs, Store: lookup, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
+			body := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post123456789012345678903"+strconv.Itoa(i)))
+			sig := signMattermostWakeTest(secret, tsNow, body)
+			first := sendSigned(body, tsNow, sig)
+			if first.Code != http.StatusServiceUnavailable || first.Header().Get("Retry-After") == "" {
+				t.Fatalf("acknowledged failed %s lookup: %d", stage, first.Code)
+			}
+			lookup.fail = ""
+			now = initial.Add(2 * time.Second)
+			cutoff := initial.Add(time.Second).UnixMilli()
+			store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
+			if rec := sendSigned(body, tsNow, sig); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
+				t.Errorf("retry crossed into later sleep: status=%d wakes=%d", rec.Code, waker.count()-wakesBefore)
+			}
+		})
+	}
+	t.Run("retry overtakes channel lookup after unknown channels", func(t *testing.T) {
+		blocked := &blockedChannelStore{sleepWakeProxyFakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
+		before := waker.count()
+		old, initial := h, now
+		defer func() { h, now = old, initial }()
+		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: blocked, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
+		blocked.first.Store(true)
+		for i := 0; i < 1024; i++ {
+			unknown := bytes.ReplaceAll(bodyAwake, []byte(chID), []byte("unknownchannel123456789012"))
+			unknown = bytes.ReplaceAll(unknown, []byte(postID), []byte("post123456789012345678"+strconv.Itoa(1000+i)))
+			if rec := sendSigned(unknown, tsNow, signMattermostWakeTest(secret, tsNow, unknown)); rec.Code != http.StatusAccepted {
+				t.Fatal(rec.Code)
+			}
+		}
+		blocked.first.Store(false)
+		body := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post1234567890123456789015"))
+		sig := signMattermostWakeTest(secret, tsNow, body)
+		cutoff := initial.Add(time.Second).UnixMilli()
+		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
+		done := make(chan int, 1)
+		go func() { done <- sendSigned(body, tsNow, sig).Code }()
+		<-blocked.entered
+		now = now.Add(2 * time.Second)
+		retry := sendSigned(body, tsNow, sig)
+		close(blocked.release)
+		if code := <-done; code != 202 || retry.Code != 202 || waker.count() != before {
+			t.Errorf("lookup race: %d %d wakes=%d", code, retry.Code, waker.count()-before)
+		}
+	})
+	t.Run("freshly signed failover after both writes fail", func(t *testing.T) {
+		before := waker.count()
+		old, initial := h, now
+		defer func() { h, now = old, initial }()
+		body := bytes.ReplaceAll(bodyAwake, []byte(postID), []byte("post1234567890123456789016"))
+		store.recordErr, store.receiptErr = context.DeadlineExceeded, context.DeadlineExceeded
+		first := sendSigned(body, tsNow, signMattermostWakeTest(secret, tsNow, body))
+		store.recordErr, store.receiptErr = nil, nil
+		now = now.Add(2 * time.Second)
+		cutoff := initial.Add(time.Second).UnixMilli()
+		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
+		h = NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: store, SleepWaker: waker, Secret: secret, Now: func() time.Time { return now }})
+		retryAt := strconv.FormatInt(now.UnixMilli(), 10)
+		retry := sendSigned(body, retryAt, signMattermostWakeTest(secret, retryAt, body))
+		if first.Code != 503 || retry.Code != 202 || waker.count() != before {
+			t.Errorf("failover: %d %d wakes=%d", first.Code, retry.Code, waker.count()-before)
+		}
+	})
+	wakesBefore = waker.count()
+	t.Run("same signed delivery after new preparation", func(t *testing.T) {
+		initial := now
+		defer func() { now = initial }()
+		now = now.Add(2 * time.Second)
+		cutoff := initial.Add(time.Second).UnixMilli()
+		store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleepingPrep, ReplayFromMs: &cutoff})
+		store.scheduledAt = 0
+		if rec := sendSigned(bodyAwake, tsNow, signMattermostWakeTest(secret, tsNow, bodyAwake)); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
+			t.Errorf("repeat delivery crossed into new preparation: %d %d", rec.Code, waker.count())
+		}
+		if store.lastAttempt != initial.UnixMilli()+store.durableOffset || store.scheduledAt != 0 {
+			t.Errorf("attempt=%d scheduled=%d", store.lastAttempt, store.scheduledAt)
+		}
+	})
+	wakesBefore = waker.count()
+	// A retry still belongs to the previous cycle even with a fresh signature.
+	boundary := now.UnixMilli() - 100
+	store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleeping, ReplayFromMs: &boundary})
+	if rec := sendSigned(retryBody, tsNow, signMattermostWakeTest(secret, tsNow, retryBody)); rec.Code != http.StatusAccepted || waker.count() != wakesBefore {
+		t.Fatal("retried webhook woke a later sleep cycle", rec.Code, waker.count())
+	}
+
+	t.Run("lookup failure cannot bypass the durable boundary", func(t *testing.T) {
+		unavailable := newRecordingWaker()
+		handler := NewSleepMattermostWebhookHandler(SleepMattermostWebhookDeps{Store: &unavailableSleepLookup{store}, SleepWaker: unavailable, Secret: secret, Now: func() time.Time { return now }})
+		req := httptest.NewRequest(http.MethodPost, "/internal/sleep/mattermost-webhook", bytes.NewReader(retryBody))
+		req.Header.Set(SleepWakeTimestampHeader, tsNow)
+		req.Header.Set(SleepWakeSignatureHeader, signMattermostWakeTest(secret, tsNow, retryBody))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted || unavailable.count() != 0 {
+			t.Fatalf("unverified dispatch: code=%d count=%d", rec.Code, unavailable.count())
+		}
+	})
+	t.Run("slow producer sends a current event", func(t *testing.T) {
+		at := strconv.FormatInt(now.UnixMilli()-1000, 10)
+		before := waker.count()
+		currentBody := bytes.ReplaceAll(retryBody, []byte("posted"), []byte("post_edited"))
+		if rec := sendSigned(currentBody, at, signMattermostWakeTest(secret, at, currentBody)); rec.Code != http.StatusAccepted || waker.count() != before+1 {
+			t.Errorf("current event lost to producer clock skew: code=%d count=%d", rec.Code, waker.count())
+		}
+	})
+	wakesBefore = waker.count()
 	// 4. Unknown channel returns 202 without waking.
 	store.setSleepState(gwID, &platformstate.GatewaySleepState{GatewayID: gwID, SleepState: platformstate.SleepStateSleeping})
 	bodyUnknownCh := []byte(`{"channelId":"unknownchannel123456789012","postId":"` + postID + `","event":"posted","occurredAtMs":1798217000456}`)

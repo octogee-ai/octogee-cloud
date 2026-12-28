@@ -707,6 +707,31 @@ func TestPostgresBuilderCutover(t *testing.T) {
 			}
 		})
 	}
+	t.Run("handoff expires the previous assignment replay cursor", func(t *testing.T) {
+		c := f.build(t, "activate", "lease", "", nil)
+		sleep := f.db.SleepState
+		_, err := sleep.EnsureAwake(f.ctx, c.iso, "gke-pod-snapshot", "", 1)
+		f.check(err)
+		epoch, err := sleep.BeginSleepPrep(f.ctx, c.iso, "fleet", 10, 100)
+		f.check(err)
+		f.check(sleep.CommitSleeping(f.ctx, c.iso, epoch, "snap", "hash", 1, nil, map[string]string{"dm": "previous-post"}, 20))
+		wake, err := sleep.BeginWake(f.ctx, c.iso, "fleet", 30, 100)
+		f.check(err)
+		c.refuse(t, "isolated gateway wake")
+		f.check(sleep.CommitAwake(f.ctx, c.iso, wake, "http://10.0.0.2", 40))
+		c.committed(t)
+		row, err := sleep.Get(f.ctx, c.iso)
+		f.check(err)
+		if len(row.LastSeenPosts) != 0 || row.LastActivityAt < c.now || row.SleepEpoch != wake {
+			t.Fatalf("new owner inherited an obsolete replay boundary: %+v", row)
+		}
+	})
+	t.Run("pending VM replay cannot move to Shared", func(t *testing.T) {
+		c := f.build(t, "vm-return", "lease", "", func(c *builderCutoverCase, s *builderCutoverSpec) {
+			s.Registry["vmHome"] = map[string]any{"idleSleep": map[string]any{"epoch": 100, "assignmentEpoch": 4}}
+		})
+		c.refuse(t, "isolated gateway wake")
+	})
 	t.Run("baseline", func(t *testing.T) {
 		for _, b := range []struct {
 			name, path, flow string

@@ -234,6 +234,35 @@ func completedTask(task *platformstate.MigrationTransferTask, in HandoffRequest)
 		task.CompletedAt != nil && task.StartedAt >= in.ClaimStartedAt &&
 		*task.CompletedAt >= task.StartedAt && task.Error == nil
 }
+
+var ErrWakePending = errors.New("waiting for isolated gateway wake to finish")
+
+// The target can be reachable before its restored Mattermost accounts finish
+// replay. Never let that checkpoint cross a change of serving assignment.
+func checkReplayBoundary(ctx context.Context, tx *platformstate.Store, in HandoffRequest) (*platformstate.GatewaySleepState, error) {
+	var id string
+	switch {
+	case in.BuilderLease != "":
+		id = in.To
+	case in.ReturnLease != "":
+		id = in.From
+	default:
+		return nil, nil
+	}
+	rt, err := tx.FleetRegistry.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if rt != nil && rt.VMHome["idleSleep"] != nil {
+		return nil, ErrWakePending
+	}
+	row, err := tx.SleepState.Get(ctx, id)
+	if err == nil && row != nil && row.SleepState != platformstate.SleepStateAwake {
+		return nil, ErrWakePending
+	}
+	return row, err
+}
+
 func CommitSharedCutover(ctx context.Context, db *platformstate.Store, in HandoffRequest, now int64) error {
 	return commitSharedCutover(ctx, db, in, now, "")
 }
@@ -270,6 +299,10 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 		if err != nil {
 			return err
 		}
+		sleep, err := checkReplayBoundary(ctx, tx, in)
+		if err != nil {
+			return err
+		}
 		if in.ReturnLease != "" {
 			if err := checkTargetCapacity(ctx, tx, in, op); err != nil {
 				return err
@@ -291,6 +324,11 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 			mirror["gatewayProfile"] = "isolated"
 			mirror["controlUiEnabled"] = state.Target.BuilderAccess["controlUiEnabled"] == true
 			if err := checkTargetCapacity(ctx, tx, in, op); err != nil {
+				return err
+			}
+		}
+		if sleep != nil {
+			if err := tx.SleepState.ResetAssignmentCursor(ctx, sleep.GatewayID, sleep.SleepEpoch, now); err != nil {
 				return err
 			}
 		}

@@ -162,8 +162,8 @@ func (d *sharedDelivery) verifyAnchors(ctx context.Context, root string, report 
 	if as == nil {
 		return errRefuseStage
 	}
-	ids = slices.DeleteFunc(ids, d.claim.archived)
-	anchors = slices.DeleteFunc(anchors, func(a fleetbroker.AgentAnchor) bool { return d.claim.archived(a.AgentID) })
+	ids = slices.DeleteFunc(ids, d.claim.unmounted)
+	anchors = slices.DeleteFunc(anchors, func(a fleetbroker.AgentAnchor) bool { return d.claim.unmounted(a.AgentID) })
 	if err := d.m.Lifecycle.Broker.Base.ReportAgentAnchors(ctx, fleetbroker.ReportAgentAnchorsInput{
 		UID: d.claim.custody.UID, Slug: d.scope.slug, Migration: d.claim.roster.Migration, AssignmentState: as.State, AssignmentEpoch: &as.Epoch, Anchors: anchors, ConfiguredAgentIDs: ids,
 	}); err != nil {

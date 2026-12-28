@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
@@ -286,8 +287,91 @@ func NewSleepEdgeTicketVerifyHandler(deps SleepEdgeTicketVerifyDeps) http.Handle
 	})
 }
 
+// MattermostWakeObservations coordinates concurrent REST and webhook
+// deliveries on one API replica. PostgreSQL remains the durable authority.
+type MattermostWakeObservations struct {
+	mu      sync.Mutex
+	pending map[[32]byte]*wakeObservation
+}
+
+type wakeObservation struct {
+	at, expires     time.Time
+	active          int
+	failed, durable bool
+}
+
+// Finish reports the local cutoff submitted to storage, or zero if no
+// receipt was saved. Database timestamps can be on a different clock.
+type finishWakeObservation func(saved time.Time, failed bool)
+
+func (c *MattermostWakeObservations) reserve(key [32]byte, at, received time.Time) (time.Time, finishWakeObservation) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending == nil {
+		c.pending = make(map[[32]byte]*wakeObservation)
+	}
+	entry := c.pending[key]
+	if entry != nil && entry.active == 0 && received.After(entry.expires) {
+		delete(c.pending, key)
+		entry = nil
+	}
+	if entry == nil {
+		if len(c.pending) >= 1024 {
+			for k, v := range c.pending {
+				if v.active == 0 && received.After(v.expires) {
+					delete(c.pending, k)
+				}
+			}
+		}
+		if len(c.pending) >= 1024 {
+			return at, func(time.Time, bool) {}
+		}
+		entry = &wakeObservation{at: at}
+		c.pending[key] = entry
+	}
+	if at.Before(entry.at) {
+		entry.at = at
+		entry.durable = false
+	}
+	entry.active++
+	entry.expires = received.Add(2 * mattermostWebhookReplaySkew)
+	return entry.at, func(saved time.Time, failed bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		entry.active--
+		// A later pin cannot cover an earlier observation that arrived
+		// while this caller was looking up the gateway or saving its hint.
+		if !saved.IsZero() && !saved.After(entry.at) {
+			entry.durable = true
+		}
+		entry.failed = entry.failed || failed
+		// Unknown channels have no persistence obligation. They must not
+		// displace overlapping requests or retain a slot on completion.
+		if entry.active == 0 && (entry.durable || !entry.failed) {
+			delete(c.pending, key)
+		}
+	}
+}
+
+// Another delivery may have observed the same mutation earlier but
+// finished reading the response body while this caller was in lookup.
+func (c *MattermostWakeObservations) earliest(key [32]byte, at time.Time) time.Time {
+	if c != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if entry := c.pending[key]; entry != nil && entry.at.Before(at) {
+			return entry.at
+		}
+	}
+	return at
+}
+
 type SleepMattermostWebhookDeps struct {
-	Store      MattermostSleepWakeStore
+	WakeObservations *MattermostWakeObservations
+	Store            interface {
+		MattermostSleepWakeStore
+		PreserveMattermostReceipt(context.Context, string, time.Time, [32]byte) error
+	}
 	SleepWaker sleepwake.Waker
 	Secret     string
 	Logger     *servicelogger.Logger
@@ -342,6 +426,11 @@ func VerifyMattermostWakeWebhook(rawBody []byte, timestamp, signature, secret st
 	return hmac.Equal(providedMAC, expectedMAC)
 }
 
+func (event mattermostWakeWebhookPayload) fingerprint() [32]byte {
+	canonical, _ := json.Marshal(event)
+	return sha256.Sum256(canonical)
+}
+
 // NewSleepMattermostWebhookHandler serves POST /internal/sleep/mattermost-webhook.
 // Fails closed with 503 when OCTOGEE_SLEEP_WAKE_WEBHOOK_SECRET is unset.
 func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Handler {
@@ -351,6 +440,10 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 		nowFn = time.Now
 	}
 
+	observations := deps.WakeObservations
+	if observations == nil {
+		observations = &MattermostWakeObservations{}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
@@ -373,12 +466,13 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 			return
 		}
 
+		received := nowFn()
 		if !VerifyMattermostWakeWebhook(
 			rawBody,
 			r.Header.Get(SleepWakeTimestampHeader),
 			r.Header.Get(SleepWakeSignatureHeader),
 			secret,
-			nowFn(),
+			received,
 		) {
 			if deps.Logger != nil {
 				deps.Logger.Warn("[sleep-mm-webhook] rejected webhook with invalid signature or timestamp")
@@ -403,8 +497,33 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 			return
 		}
 
-		gwID := resolveMattermostGatewayForWake(r.Context(), deps.Store, nil, payload.ChannelID, "", "")
+		// Producers must sign each delivery attempt at send time, preserving
+		// occurredAtMs. After a complete storage outage, a second replica
+		// cannot distinguish an unchanged signature from a slow producer.
+		// Both timestamps are signed by the producer. Translate only the age
+		// of the event so clock skew cannot make a fresh post look stale.
+		signedAt, _ := strconv.ParseInt(strings.TrimSpace(r.Header.Get(SleepWakeTimestampHeader)), 10, 64)
+		age := max(time.Duration(0), time.UnixMilli(signedAt).Sub(time.UnixMilli(payload.OccurredAtMs)))
+		// Retries can be re-signed or re-encoded. Fingerprint the validated
+		// fields so an old delivery cannot move forward into the next cycle.
+		key := payload.fingerprint()
+		observed, finish := observations.reserve(key, received.Add(-age), received)
+		// Publish the cutoff before a slow channel lookup lets another
+		// replica handle a retry or a delayed REST response. Only the hash
+		// and timing are stored until the gateway is known.
+		var saved time.Time
+		if deps.Store != nil && deps.Store.PreserveMattermostReceipt(r.Context(), "", observed, key) == nil {
+			saved = observed
+		}
+		gwID, lookupErr := resolveMattermostGatewayForWake(r.Context(), deps.Store, nil, payload.ChannelID, "", "")
+		if lookupErr != nil {
+			finish(saved, true)
+			w.Header().Set("Retry-After", "1")
+			server.WriteError(w, http.StatusServiceUnavailable, "wake_lookup_failed")
+			return
+		}
 		if gwID == "" {
+			finish(saved, false)
 			server.WriteJSON(w, http.StatusAccepted, map[string]any{
 				"accepted": true,
 				"woke":     false,
@@ -412,22 +531,26 @@ func NewSleepMattermostWebhookHandler(deps SleepMattermostWebhookDeps) http.Hand
 			return
 		}
 
-		woke := false
-		if deps.SleepWaker != nil {
-			state, serr := deps.Store.GetGatewaySleepState(r.Context(), gwID)
-			if serr != nil {
-				if deps.Logger != nil {
-					deps.Logger.Warn("[sleep-mm-webhook] sleep state lookup failed; firing best-effort async wake", servicelogger.Fields{
-						"gatewayId": gwID,
-						"error":     serr.Error(),
-					})
-				}
-				deps.SleepWaker.WakeAsync(gwID, sleepwake.ReasonMattermostPost)
-				woke = true
-			} else if state != nil && state.SleepState != platformstate.SleepStateAwake {
-				deps.SleepWaker.WakeAsync(gwID, sleepwake.ReasonMattermostPost)
-				woke = true
-			}
+		observed = observations.earliest(key, observed)
+		occurredAtMs, err := deps.Store.RecordMattermostWebhook(r.Context(), gwID, observed, key)
+		durable := err == nil || occurredAtMs > 0
+		if !durable {
+			// A cancelled request or transient pool failure can precede the
+			// fingerprint insert. Make one bounded receipt-only attempt before
+			// returning 503 so even a retry on another replica has the cutoff.
+			save, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Second)
+			durable = deps.Store.PreserveMattermostReceipt(save, gwID, observed, key) == nil
+			cancel()
+		}
+		if durable {
+			saved = observed
+		}
+		finish(saved, !durable)
+		woke := occurredAtMs > 0 && wakeGatewayIfSleeping(r.Context(), deps.SleepWaker, deps.Store.GetGatewaySleepState, gwID, sleepwake.ReasonMattermostPost, occurredAtMs, deps.Logger)
+		if err != nil {
+			w.Header().Set("Retry-After", "1")
+			server.WriteError(w, http.StatusServiceUnavailable, "wake_persistence_failed")
+			return
 		}
 
 		server.WriteJSON(w, http.StatusAccepted, map[string]any{

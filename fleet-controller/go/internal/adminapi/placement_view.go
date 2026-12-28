@@ -23,7 +23,7 @@ func waitingForVMHeartbeat(rt *platformstate.FleetRegistryRecord) bool {
 	}
 	started, ok := parseJSONNumberInt64(rt.VM["startedAt"])
 	at, reported := parseJSONNumberInt64(rt.Heartbeat["lastHeartbeatAt"])
-	if rt.ParkUnsettled() || rt.VM["status"] != "RUNNING" || !ok || started <= 0 || !reported || at < started {
+	if rt.ParkUnsettled() || rt.IdleCoachPending() || rt.VM["status"] != "RUNNING" || !ok || started <= 0 || !reported || at < started {
 		return true
 	}
 	// A responsive supervisor can precede the owner's Mattermost subscription.
@@ -33,6 +33,60 @@ func waitingForVMHeartbeat(rt *platformstate.FleetRegistryRecord) bool {
 		return !rt.WakeOwnerMatches() || !valid || boot != started
 	}
 	return false
+}
+
+// VM parking is owned by the VM reconciler. Project its durable intent into
+// the same read-only sleep view as pods so placement can request a return
+// without treating a suspended VM as a failed or a ready guest.
+func gatewaySleepView(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, pod *platformstate.GatewaySleepState) *platformstate.GatewaySleepState {
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" {
+		return pod
+	}
+	intent, _ := rt.VMHome["idleSleep"].(map[string]any)
+	epoch, ok := parseJSONNumberInt64(intent["epoch"])
+	if root.DesiredStatus != "running" || root.GatewayClass != "isolated" {
+		return nil
+	}
+	if rt.VMHome["idleSleep"] != nil {
+		a := root.Allocation
+		generation, _ := parseJSONNumberInt64(intent["generation"])
+		if !ok || epoch <= 0 || !rt.HasWakeOwner() || !rt.IdleAssignmentCurrent || root.OwnerUID == nil || root.BuilderSlug == nil ||
+			intent["uid"] != *root.OwnerUID || intent["slug"] != *root.BuilderSlug || a == nil || a.Kind != "disposable-builder" ||
+			a.ClaimedByUID != *root.OwnerUID || a.LeaseID == "" || intent["leaseId"] != a.LeaseID || generation <= 0 || generation != int64(a.Generation) ||
+			asString(intent["instanceId"]) == "" || intent["instanceId"] != rt.VM["instanceId"] {
+			return nil
+		}
+	}
+	last, _ := parseJSONNumberInt64(rt.VMHome["idleActivityAt"])
+	ss := &platformstate.GatewaySleepState{
+		GatewayID: root.GatewayID, SleepState: platformstate.SleepStateSleepingPrep,
+		SleepDriver: platformstate.SleepDriverGCESuspend, SleepEpoch: epoch, WakeMode: platformstate.WakeModeSnapshot,
+		LastActivityAt: last, LastStateChangeAt: epoch,
+	}
+	if !ok || epoch <= 0 {
+		if last <= 0 {
+			return nil
+		}
+		ss.SleepState = platformstate.SleepStateAwake
+		ss.LastStateChangeAt = last
+		return ss
+	}
+	if since, ok := parseJSONNumberInt64(intent["eventFromMs"]); ok && since > 0 {
+		ss.LastStateChangeAt = since
+	}
+	if next, ok := parseJSONNumberInt64(intent["nextWakeAt"]); ok && next > 0 {
+		ss.NextScheduledWakeAt = &next
+	}
+	switch {
+	case intent["wakeRequestedAt"] != nil || (intent["prepared"] == true && rt.VMHome["parkRequestedAt"] == nil && rt.VM["status"] == "RUNNING"):
+		ss.SleepState = platformstate.SleepStateWaking
+		if at, valid := parseJSONNumberInt64(intent["wakeRequestedAt"]); valid && at > ss.LastStateChangeAt {
+			ss.LastStateChangeAt = at
+		}
+	case rt.VM["status"] == "SUSPENDED":
+		ss.SleepState = platformstate.SleepStateSleeping
+	}
+	return ss
 }
 
 func sleepSummaryView(s *platformstate.GatewaySleepState) map[string]any {
@@ -486,7 +540,8 @@ func (s *placementSnapshot) view() (map[string]any, error) {
 	gateways := map[string]*placementGateway{}
 	mountedBySlug := map[string]string{}
 	for _, root := range s.roots {
-		g := &placementGateway{root: root, runtime: runtimes[root.GatewayID], sleep: s.sleepStates[root.GatewayID]}
+		g := &placementGateway{root: root, runtime: runtimes[root.GatewayID]}
+		g.sleep = gatewaySleepView(root, g.runtime, s.sleepStates[root.GatewayID])
 		if g.runtime != nil && len(g.runtime.Heartbeat) > 0 {
 			g.heartbeat = g.runtime.Heartbeat
 		}

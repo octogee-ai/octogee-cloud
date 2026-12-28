@@ -56,7 +56,7 @@ func TestReconcileUsesVerifiedImageAndGuardsInFlightCutover(t *testing.T) {
 		t.Fatalf("new gateway: %v", err)
 	}
 	o := runner.writes[0]
-	if o.GatewayID != "shared-a" || o.ImageTag != tag || o.GatewayEdgeImageTag != tag || o.Namespace != "ns" || o.DeploymentIntentFingerprint == "" {
+	if o.GatewayID != "shared-a" || o.GatewayRootRevision != "1" || o.ImageTag != tag || o.GatewayEdgeImageTag != tag || o.Namespace != "ns" || o.DeploymentIntentFingerprint == "" {
 		t.Fatalf("incomplete upsert %+v", o)
 	}
 	root.RuntimeRestartFence = map[string]any{"operationId": "custodian"}

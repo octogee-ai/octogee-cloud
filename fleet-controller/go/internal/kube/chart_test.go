@@ -2,6 +2,7 @@ package kube
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 )
 
 func TestGatewayChartReferences(t *testing.T) {
@@ -35,6 +38,12 @@ func TestSharedGatewaySecretsEnsurerProjectsOnlySafeKeysAndSyncsRotation(t *test
 	writeCount := map[string]int{}
 	deleteCount := map[string]int{}
 	failPutOnce := map[string]bool{}
+	var (
+		listDeployments []map[string]any
+		listReplicaSets []map[string]any
+		listPods        []map[string]any
+		failListPath    string
+	)
 	rvSeq := 1
 	nextRV := func() string {
 		rvSeq++
@@ -50,6 +59,25 @@ func TestSharedGatewaySecretsEnsurerProjectsOnlySafeKeysAndSyncsRotation(t *test
 		rec.Header().Set("Content-Type", "application/json")
 		switch r.Method {
 		case http.MethodGet:
+			if failListPath != "" && r.URL.Path == failListPath {
+				rec.WriteHeader(http.StatusInternalServerError)
+				_, _ = rec.Write([]byte(`{"message":"list failed"}`))
+				return rec.Result(), nil
+			}
+			switch r.URL.Path {
+			case "/apis/apps/v1/namespaces/control-plane-gateways/deployments":
+				rec.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(rec).Encode(map[string]any{"items": listDeployments})
+				return rec.Result(), nil
+			case "/apis/apps/v1/namespaces/control-plane-gateways/replicasets":
+				rec.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(rec).Encode(map[string]any{"items": listReplicaSets})
+				return rec.Result(), nil
+			case "/api/v1/namespaces/control-plane-gateways/pods":
+				rec.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(rec).Encode(map[string]any{"items": listPods})
+				return rec.Result(), nil
+			}
 			for name, data := range sourceSecrets {
 				if r.URL.Path == "/api/v1/namespaces/control-plane/secrets/"+name {
 					rec.WriteHeader(http.StatusOK)
@@ -157,7 +185,6 @@ func TestSharedGatewaySecretsEnsurerProjectsOnlySafeKeysAndSyncsRotation(t *test
 		"octogee-fleet-controller": "public-key",
 		"agent-control-router":     "public-key",
 		"byot-sync-internal":       "public-key",
-		"gateway-turn-capability":  "private-key",
 	} {
 		path := "/api/v1/namespaces/control-plane-gateways/secrets/" + name
 		doc, ok := projected[path]
@@ -168,9 +195,164 @@ func TestSharedGatewaySecretsEnsurerProjectsOnlySafeKeysAndSyncsRotation(t *test
 		if len(data) != 1 || data[wantKey] == "" {
 			t.Fatalf("%s: expected only key %q, got %v", name, wantKey, data)
 		}
-		if name != "gateway-turn-capability" && (data["private-key"] != nil || data["secret"] != nil) {
+		if data["private-key"] != nil || data["secret"] != nil {
 			t.Fatalf("%s leaked control-plane private key into gateway namespace: %v", name, data)
 		}
+	}
+	if _, leaked := projected["/api/v1/namespaces/control-plane-gateways/secrets/gateway-turn-capability"]; leaked {
+		t.Fatal("global gateway-turn-capability private key must not be copied across gateway namespaces")
+	}
+
+	// EnsureSharedGatewaySecrets runs BEFORE rollout and must NOT delete a pre-existing
+	// legacy global gateway-turn-capability secret while workloads may still mount it.
+	legacyPath := "/api/v1/namespaces/control-plane-gateways/secrets/gateway-turn-capability"
+	seedLegacy := func(manager, uid, rv string) {
+		meta := map[string]any{
+			"name":      "gateway-turn-capability",
+			"namespace": "control-plane-gateways",
+			"labels": map[string]any{
+				"app.kubernetes.io/managed-by": manager,
+				"app.kubernetes.io/part-of":    "octogee-gateway",
+			},
+		}
+		if uid != "" {
+			meta["uid"] = uid
+		}
+		if rv != "" {
+			meta["resourceVersion"] = rv
+		}
+		projected[legacyPath] = map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata":   meta,
+			"data":       map[string]any{"private-key": enc("legacy-global-priv")},
+		}
+	}
+	depRef := func(name, secretName string) map[string]any {
+		return map[string]any{
+			"metadata": map[string]any{"name": name},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"spec": map[string]any{
+						"containers": []any{map[string]any{
+							"name": "gateway-edge",
+							"env": []any{map[string]any{
+								"name": "TURN_CAPABILITY_SIGNING_KEY",
+								"valueFrom": map[string]any{
+									"secretKeyRef": map[string]any{"name": secretName, "key": "private-key"},
+								},
+							}},
+						}},
+					},
+				},
+			},
+		}
+	}
+
+	seedLegacy("glm-controller", "legacy-uid-pre", nextRV())
+	if err := ensurer.EnsureSharedGatewaySecrets(context.Background(), "control-plane", "control-plane-gateways"); err != nil {
+		t.Fatalf("pre-rollout EnsureSharedGatewaySecrets: %v", err)
+	}
+	if _, stillPresent := projected[legacyPath]; !stillPresent {
+		t.Fatal("EnsureSharedGatewaySecrets must not delete legacy gateway-turn-capability before rollout completes")
+	}
+
+	// Post-rollout cleanup must keep the legacy secret while ANY Deployment, active RS, or live Pod still references it.
+	listDeployments = []map[string]any{
+		depRef("octogee-gateway-gw-1", "gateway-turn-capability-gw-1"),
+		depRef("octogee-gateway-gw-2", "gateway-turn-capability"),
+	}
+	if err := ensurer.CleanupLegacyGlobalTurnCapabilitySecretIfUnused(context.Background(), "control-plane", "control-plane-gateways"); err != nil {
+		t.Fatalf("cleanup with un-upgraded deployment: %v", err)
+	}
+	if _, stillPresent := projected[legacyPath]; !stillPresent {
+		t.Fatal("legacy gateway-turn-capability must remain while a second Deployment still references it")
+	}
+
+	// Workload list errors must fail closed and preserve the legacy secret.
+	listDeployments = []map[string]any{depRef("octogee-gateway-gw-1", "gateway-turn-capability-gw-1")}
+	failListPath = "/api/v1/namespaces/control-plane-gateways/pods"
+	if err := ensurer.CleanupLegacyGlobalTurnCapabilitySecretIfUnused(context.Background(), "control-plane", "control-plane-gateways"); err == nil {
+		t.Fatal("expected list error to fail closed")
+	}
+	if _, stillPresent := projected[legacyPath]; !stillPresent {
+		t.Fatal("legacy gateway-turn-capability must remain when workload listing fails")
+	}
+	failListPath = ""
+
+	// Missing uid or resourceVersion must skip deletion without issuing an un-preconditioned DELETE.
+	clear(deleteCount)
+	seedLegacy("glm-controller", "", nextRV())
+	if err := ensurer.CleanupLegacyGlobalTurnCapabilitySecretIfUnused(context.Background(), "control-plane", "control-plane-gateways"); err != nil {
+		t.Fatalf("cleanup missing uid: %v", err)
+	}
+	seedLegacy("glm-controller", "legacy-uid-no-rv", "")
+	if err := ensurer.CleanupLegacyGlobalTurnCapabilitySecretIfUnused(context.Background(), "control-plane", "control-plane-gateways"); err != nil {
+		t.Fatalf("cleanup missing rv: %v", err)
+	}
+	if deleteCount[legacyPath] != 0 {
+		t.Fatalf("expected zero DELETE calls when uid or resourceVersion is missing, got %d", deleteCount[legacyPath])
+	}
+
+	// Once all Deployments/active RS/live Pods use per-gateway secrets (even with an inactive replicas=0 historical RS),
+	// post-rollout cleanup removes legacy controller-managed copies with UID+RV preconditions.
+	listReplicaSets = []map[string]any{
+		{
+			"metadata": map[string]any{"name": "octogee-gateway-gw-1-old-rs"},
+			"spec": map[string]any{
+				"replicas": 0,
+				"template": depRef("old", "gateway-turn-capability")["spec"].(map[string]any)["template"],
+			},
+			"status": map[string]any{"replicas": 0},
+		},
+	}
+	listPods = nil
+	for _, manager := range []string{"glm-controller", "octogee-fleet-controller"} {
+		seedLegacy(manager, "legacy-uid-"+manager, nextRV())
+		if err := ensurer.CleanupLegacyGlobalTurnCapabilitySecretIfUnused(context.Background(), "control-plane", "control-plane-gateways"); err != nil {
+			t.Fatalf("post-rollout cleanup (%s): %v", manager, err)
+		}
+		if _, stillPresent := projected[legacyPath]; stillPresent {
+			t.Fatalf("expected unused legacy %s-managed gateway-turn-capability copy to be deleted", manager)
+		}
+	}
+
+	// A per-gateway-owned or operator-managed gateway-turn-capability secret must NOT be deleted.
+	for _, tc := range []struct {
+		name   string
+		labels map[string]any
+	}{
+		{
+			name: "per-gateway owned",
+			labels: map[string]any{
+				"app.kubernetes.io/managed-by": "glm-controller",
+				"octogee.io/gateway-id":        "gw-1",
+			},
+		},
+		{
+			name:   "operator-managed without controller managed-by",
+			labels: map[string]any{"app.kubernetes.io/managed-by": "Helm"},
+		},
+	} {
+		projected[legacyPath] = map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata": map[string]any{
+				"name":            "gateway-turn-capability",
+				"namespace":       "control-plane-gateways",
+				"uid":             "keep-uid-" + tc.name,
+				"resourceVersion": nextRV(),
+				"labels":          tc.labels,
+			},
+			"data": map[string]any{"private-key": enc("owned-priv")},
+		}
+		if err := ensurer.CleanupLegacyGlobalTurnCapabilitySecretIfUnused(context.Background(), "control-plane", "control-plane-gateways"); err != nil {
+			t.Fatalf("preserve (%s): %v", tc.name, err)
+		}
+		if _, stillPresent := projected[legacyPath]; !stillPresent {
+			t.Fatalf("%s gateway-turn-capability secret must not be deleted", tc.name)
+		}
+		delete(projected, legacyPath)
 	}
 
 	// Second call with unchanged source secrets performs zero writes.
@@ -212,41 +394,6 @@ func TestSharedGatewaySecretsEnsurerProjectsOnlySafeKeysAndSyncsRotation(t *test
 		t.Fatalf("extra key was not stripped: %v", routerData)
 	}
 
-	// Removing an optional source secret deletes the glm-controller-managed projected secret.
-	turnPath := "/api/v1/namespaces/control-plane-gateways/secrets/gateway-turn-capability"
-	delete(sourceSecrets, "gateway-turn-capability")
-	if err := ensurer.EnsureSharedGatewaySecrets(context.Background(), "control-plane", "control-plane-gateways"); err != nil {
-		t.Fatalf("delete optional secret EnsureSharedGatewaySecrets: %v", err)
-	}
-	if deleteCount[turnPath] != 1 {
-		t.Fatalf("expected managed optional secret to be deleted once, got %v", deleteCount)
-	}
-	if _, stillPresent := projected[turnPath]; stillPresent {
-		t.Fatalf("expected %s to be deleted", turnPath)
-	}
-
-	// An unmanaged destination secret is NOT deleted when the optional source secret is absent.
-	projected[turnPath] = map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Secret",
-		"metadata": map[string]any{
-			"name":            "gateway-turn-capability",
-			"namespace":       "control-plane-gateways",
-			"resourceVersion": nextRV(),
-			"labels":          map[string]any{"app.kubernetes.io/managed-by": "external-operator"},
-		},
-		"data": map[string]any{"private-key": enc("external-turn-key")},
-	}
-	if err := ensurer.EnsureSharedGatewaySecrets(context.Background(), "control-plane", "control-plane-gateways"); err != nil {
-		t.Fatalf("unmanaged optional secret EnsureSharedGatewaySecrets: %v", err)
-	}
-	if deleteCount[turnPath] != 1 {
-		t.Fatalf("unmanaged optional secret must not be deleted, got deleteCount=%v", deleteCount)
-	}
-	if _, stillPresent := projected[turnPath]; !stillPresent {
-		t.Fatal("unmanaged optional secret was unexpectedly removed")
-	}
-
 	// Concurrent 409 Conflict on PUT retries with a fresh resourceVersion and succeeds.
 	clear(writeCount)
 	failPutOnce[rotatedPath] = true
@@ -271,5 +418,103 @@ func TestSharedGatewaySecretsEnsurerProjectsOnlySafeKeysAndSyncsRotation(t *test
 	byotPath := "/api/v1/namespaces/control-plane-gateways/secrets/byot-sync-internal"
 	if got := projected[byotPath]["data"].(map[string]any)["public-key"]; got != enc("byot-pub-v2") {
 		t.Fatalf("missing earlier secret blocked rotating unaffected byot-sync-internal: got %v", got)
+	}
+}
+
+func TestAuthSecretEnsurerEnsureGatewayTurnCapabilitySecret(t *testing.T) {
+	secrets := map[string]map[string]any{}
+	rt := stubRoundTripper(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			if doc, ok := secrets[r.URL.Path]; ok {
+				rec.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(rec).Encode(doc)
+				return rec.Result(), nil
+			}
+			rec.WriteHeader(http.StatusNotFound)
+			return rec.Result(), nil
+		case http.MethodPost:
+			var body map[string]any
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &body)
+			meta, _ := body["metadata"].(map[string]any)
+			name, _ := meta["name"].(string)
+			path := r.URL.Path + "/" + name
+			if _, exists := secrets[path]; exists {
+				rec.WriteHeader(http.StatusConflict)
+				return rec.Result(), nil
+			}
+			secrets[path] = body
+			rec.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(rec).Encode(body)
+			return rec.Result(), nil
+		default:
+			rec.WriteHeader(http.StatusMethodNotAllowed)
+			return rec.Result(), nil
+		}
+	})
+	tr, err := NewRoundTripperTransport("https://kubernetes.default.svc", "tok", rt, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ensurer := &AuthSecretEnsurer{Client: NewClient("control-plane", tr)}
+
+	pub1, kid1, err := ensurer.EnsureGatewayTurnCapabilitySecret(context.Background(), "gw-ns", "gw-1")
+	if err != nil || pub1 == "" || kid1 == "" {
+		t.Fatalf("gw-1 EnsureGatewayTurnCapabilitySecret failed: pub=%q kid=%q err=%v", pub1, kid1, err)
+	}
+	// Idempotent second call returns exact same public key & kid.
+	pub1Again, kid1Again, err := ensurer.EnsureGatewayTurnCapabilitySecret(context.Background(), "gw-ns", "gw-1")
+	if err != nil || pub1Again != pub1 || kid1Again != kid1 {
+		t.Fatalf("gw-1 idempotency failed: (%q,%q) vs (%q,%q) err=%v", pub1Again, kid1Again, pub1, kid1, err)
+	}
+
+	// Second gateway receives a distinct Ed25519 keypair.
+	pub2, kid2, err := ensurer.EnsureGatewayTurnCapabilitySecret(context.Background(), "gw-ns", "gw-2")
+	if err != nil || pub2 == "" || kid2 == "" {
+		t.Fatalf("gw-2 EnsureGatewayTurnCapabilitySecret failed: err=%v", err)
+	}
+	if pub2 == pub1 || kid2 == kid1 {
+		t.Fatalf("expected distinct Ed25519 keypair per gateway, got same kid %q", kid1)
+	}
+
+	// Verify private-key in gw-1 secret signs tokens accepted by pub1 and rejected by pub2.
+	doc := secrets["/api/v1/namespaces/gw-ns/secrets/"+DefaultGatewayTurnCapabilitySecretName("gw-1")]
+	data := doc["data"].(map[string]any)
+	privRaw, _ := base64.StdEncoding.DecodeString(data["private-key"].(string))
+	priv, err := turncap.ParsePrivateKeyPEM(string(privRaw))
+	if err != nil {
+		t.Fatalf("ParsePrivateKeyPEM: %v", err)
+	}
+	pubKey1, err := turncap.ParsePublicKeyPEM(pub1)
+	if err != nil {
+		t.Fatalf("ParsePublicKeyPEM: %v", err)
+	}
+	if !pubKey1.Equal(priv.Public().(ed25519.PublicKey)) {
+		t.Fatal("private key does not match returned public key")
+	}
+
+	// Custom secretName provisions/reads that exact secret without touching the default per-gateway secret.
+	customPub, customKID, err := ensurer.EnsureGatewayTurnCapabilitySecretNamed(context.Background(), "gw-ns", "gw-3", "  custom-turn-cap-secret  ")
+	if err != nil || customPub == "" || customKID == "" {
+		t.Fatalf("custom EnsureGatewayTurnCapabilitySecretNamed failed: pub=%q kid=%q err=%v", customPub, customKID, err)
+	}
+	if _, ok := secrets["/api/v1/namespaces/gw-ns/secrets/custom-turn-cap-secret"]; !ok {
+		t.Fatal("expected custom-turn-cap-secret to be created")
+	}
+	if _, ok := secrets["/api/v1/namespaces/gw-ns/secrets/"+DefaultGatewayTurnCapabilitySecretName("gw-3")]; ok {
+		t.Fatal("must not create default per-gateway secret when custom secretName is specified")
+	}
+	// Calling again returns the same custom keypair.
+	customPubAgain, customKIDAgain, err := ensurer.EnsureGatewayTurnCapabilitySecretNamed(context.Background(), "gw-ns", "gw-3", "custom-turn-cap-secret")
+	if err != nil || customPubAgain != customPub || customKIDAgain != customKID {
+		t.Fatalf("custom idempotency failed: (%q,%q) vs (%q,%q) err=%v", customPubAgain, customKIDAgain, customPub, customKID, err)
+	}
+	// Empty/whitespace secretName falls back to default per-gateway secret name.
+	fallbackPub, fallbackKID, err := ensurer.EnsureGatewayTurnCapabilitySecretNamed(context.Background(), "gw-ns", "gw-1", "   ")
+	if err != nil || fallbackPub != pub1 || fallbackKID != kid1 {
+		t.Fatalf("whitespace fallback failed: (%q,%q) vs (%q,%q) err=%v", fallbackPub, fallbackKID, pub1, kid1, err)
 	}
 }

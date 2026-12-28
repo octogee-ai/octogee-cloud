@@ -3,6 +3,8 @@ package internalroutes
 import (
 	"encoding/json"
 	"errors"
+	"maps"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -10,6 +12,71 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
+
+const (
+	maxSafeBuilderSudoGeneration = int64(9007199254740991)
+	maxBuilderSudoPatchAttempts  = 4
+)
+
+func parseBuilderSudoGeneration(raw any) (int64, bool) {
+	switch v := raw.(type) {
+	case json.Number:
+		s := strings.TrimSpace(v.String())
+		if s == "" || strings.ContainsAny(s, ".eE") {
+			return 0, false
+		}
+		n, err := v.Int64()
+		if err != nil || n < 1 || n > maxSafeBuilderSudoGeneration {
+			return 0, false
+		}
+		return n, true
+	case int64:
+		if v < 1 || v > maxSafeBuilderSudoGeneration {
+			return 0, false
+		}
+		return v, true
+	case int:
+		n := int64(v)
+		if n < 1 || n > maxSafeBuilderSudoGeneration {
+			return 0, false
+		}
+		return n, true
+	case int32:
+		n := int64(v)
+		if n < 1 || n > maxSafeBuilderSudoGeneration {
+			return 0, false
+		}
+		return n, true
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < 1 || v > float64(maxSafeBuilderSudoGeneration) {
+			return 0, false
+		}
+		return int64(v), true
+	default:
+		return 0, false
+	}
+}
+
+func readBuilderSudoGeneration(access map[string]any) int64 {
+	if access == nil {
+		return 0
+	}
+	raw, exists := access["verifiedAt"]
+	if !exists || raw == nil {
+		return 0
+	}
+	if gen, ok := parseBuilderSudoGeneration(raw); ok {
+		return gen
+	}
+	if n, ok := raw.(json.Number); ok {
+		if f, err := n.Float64(); err == nil {
+			if gen, ok := parseBuilderSudoGeneration(f); ok {
+				return gen
+			}
+		}
+	}
+	return 0
+}
 
 func NewPlatformStateAPIHandler(deps PlatformStateAPIDeps) http.Handler {
 	mux := newPlatformRoutes(deps)
@@ -171,7 +238,7 @@ func registerPlatformGatewayAndConfigRoutes(mux *http.ServeMux, deps PlatformSta
 		if vals := r.URL.Query()["uid"]; len(vals) == 1 {
 			uid = strings.TrimSpace(vals[0])
 		}
-		root, err := deps.Store.GetGatewayRoot(ctx, gatewayID)
+		root, err := loadGatewayRootWithTurnKey(ctx, gatewayID, deps.Store.GetGatewayRoot, deps.Store.GetGatewayTurnCapabilityKey)
 		if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
 			return
@@ -209,6 +276,128 @@ func registerPlatformGatewayAndConfigRoutes(mux *http.ServeMux, deps PlatformSta
 			out.Assignment = &assignment
 		}
 		server.WriteJSON(w, http.StatusOK, out)
+	})
+
+	mux.HandleFunc("PATCH /gateways/{gatewayId}/builder-sudo", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		gatewayID := strings.TrimSpace(r.PathValue("gatewayId"))
+		if !validGatewayID(gatewayID) {
+			server.WriteError(w, http.StatusBadRequest, "invalid_gateway_id")
+			return
+		}
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		ownerUID := strings.TrimSpace(bodyString(body, "ownerUid"))
+		allow, hasAllow := body["allowPasswordlessSudo"].(bool)
+		if !isSafeUID(ownerUID) || !hasAllow {
+			server.WriteError(w, http.StatusBadRequest, "invalid_builder_sudo_input")
+			return
+		}
+		var reqGen int64
+		if rawGen, hasGen := body["generation"]; hasGen {
+			gen, ok := parseBuilderSudoGeneration(rawGen)
+			if !ok {
+				server.WriteError(w, http.StatusBadRequest, "invalid_builder_sudo_input")
+				return
+			}
+			reqGen = gen
+		} else if allow {
+			server.WriteError(w, http.StatusBadRequest, "builder_sudo_generation_required")
+			return
+		}
+
+		for attempt := 0; attempt < maxBuilderSudoPatchAttempts; attempt++ {
+			root, err := deps.Store.GetGatewayRoot(ctx, gatewayID)
+			if err != nil {
+				server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+				return
+			}
+			if root == nil {
+				server.WriteError(w, http.StatusNotFound, "not_found")
+				return
+			}
+			if root.OwnerUID == nil || *root.OwnerUID != ownerUID {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			if strings.TrimSpace(root.Revision) == "" {
+				server.WriteError(w, http.StatusConflict, "revision_required")
+				return
+			}
+
+			curGen := readBuilderSudoGeneration(root.BuilderAccess)
+			var curAllow bool
+			var hasCurAllow bool
+			if root.BuilderAccess != nil {
+				curAllow, hasCurAllow = root.BuilderAccess["allowPasswordlessSudo"].(bool)
+			}
+
+			nextAccess := maps.Clone(root.BuilderAccess)
+			if nextAccess == nil {
+				nextAccess = map[string]any{}
+			}
+			var writtenGen int64
+			if reqGen > 0 {
+				if reqGen < curGen {
+					server.WriteError(w, http.StatusConflict, "stale_builder_sudo_generation")
+					return
+				}
+				if reqGen == curGen {
+					if hasCurAllow && curAllow == allow {
+						server.WriteJSON(w, http.StatusOK, map[string]any{
+							"ok":                    true,
+							"allowPasswordlessSudo": allow,
+							"generation":            curGen,
+						})
+						return
+					}
+					server.WriteError(w, http.StatusConflict, "stale_builder_sudo_generation")
+					return
+				}
+				writtenGen = reqGen
+			} else {
+				if curGen > 0 {
+					server.WriteError(w, http.StatusConflict, "stale_builder_sudo_generation")
+					return
+				}
+				writtenGen = min(max(int64(1), deps.millis()), maxSafeBuilderSudoGeneration)
+			}
+			nextAccess["allowPasswordlessSudo"] = allow
+			nextAccess["verifiedAt"] = writtenGen
+			nextAccess["verifiedBy"] = ownerUID
+
+			fence := &platformstate.GatewayRootFence{Revision: root.Revision}
+			err = deps.Store.PatchGatewayRoot(ctx, gatewayID, map[string]any{
+				"builderAccess": nextAccess,
+				"updatedAt":     deps.millis(),
+				"updatedBy":     ownerUID,
+			}, fence)
+			if err == nil {
+				server.WriteJSON(w, http.StatusOK, map[string]any{
+					"ok":                    true,
+					"allowPasswordlessSudo": allow,
+					"generation":            writtenGen,
+				})
+				return
+			}
+			var conflict *platformstate.FenceMismatchError
+			var missing *platformstate.MissingRecordError
+			switch {
+			case errors.As(err, &conflict):
+				if attempt+1 < maxBuilderSudoPatchAttempts {
+					continue
+				}
+				server.WriteError(w, http.StatusConflict, "conflict")
+			case errors.As(err, &missing):
+				server.WriteError(w, http.StatusNotFound, "not_found")
+			default:
+				server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			}
+			return
+		}
 	})
 
 	mux.HandleFunc("POST /control-sessions", func(w http.ResponseWriter, r *http.Request) {

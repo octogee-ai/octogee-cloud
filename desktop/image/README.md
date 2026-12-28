@@ -117,6 +117,14 @@ Active expiring keys also receive OpenSSH's `expiry-time` option, so expiration
 continues to apply during a metadata outage. Failed or malformed metadata
 leaves the current file intact and logs a failure for retry.
 
+An SSH key alone does not give root. A VM in warm standby has no user to
+authorize `sudo`, so it refuses `octo` until an operator sets the instance
+attribute `acceptance-passwordless-sudo=true`, which is how `test.sh` runs its
+root checks. `octo-gateway-agent.service` applies the attribute only while the
+VM has no gateway binding, removes the grant when the attribute is removed or
+a binding arrives, and never changes a sudo mode that the registration agent
+set for a bound gateway. uid 1000 cannot reach the metadata server.
+
 ## Test
 
 ```bash
@@ -252,11 +260,12 @@ and Chromium actually showing the Desk.
 | `docker.service` | hosts the gateway and gateway-edge containers the agent manages |
 
 Power: `HandlePowerKey=poweroff`, so a GCE stop completes on the ACPI signal
-instead of waiting for the timeout. `octo` has passwordless sudo and a polkit rule
-(`/etc/polkit-1/rules.d/49-octogee-builder.rules`) that answers every polkit
-request for `octo` without a password, so Omarchy's own update, power and
-disk actions never raise a password prompt: this is the user's own
-VM and the isolated class is full power.
+instead of waiting for the timeout. `sudo` and the polkit rule
+(`/etc/polkit-1/rules.d/49-octogee-builder.rules`) both ask
+`octo-pam-stepup`, which allows `octo` after a fresh step-up authorization by
+the VM's user, or without one when that user's gateway settings allow
+passwordless sudo. Neither ever raises a password prompt: this is the user's
+own VM and the isolated class is full power.
 greetd is masked because this image's desktop service owns the display. The
 runtime-directory dependency prevents logind from mounting over live Wayland
 sockets when the first SSH session opens.
@@ -408,7 +417,9 @@ boot disk and cold-start the VM to apply the new capacity; a suspended VM does
 not run `octo-grow-root` until a cold boot.
 
 `test.sh --smoke` is the shorter check: boot health and the identities of the
-preloaded images, without the UI or the stop and start.
+preloaded images, without the UI or the stop and start. Both forms first
+require the fresh VM to refuse `sudo`, then opt it in with
+`acceptance-passwordless-sudo=true` and wait for the grant.
 
 ## Automation
 

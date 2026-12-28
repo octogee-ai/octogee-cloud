@@ -53,6 +53,8 @@ type PlatformStateAPIStore interface {
 	GetConnectFlow(ctx context.Context, flowID string) (map[string]any, error)
 	PatchConnectFlow(ctx context.Context, flowID string, patch map[string]any) error
 	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
+	GetGatewayTurnCapabilityKey(ctx context.Context, gatewayID string) (*platformstate.GatewayTurnCapabilityKey, error)
+	PatchGatewayRoot(ctx context.Context, gatewayID string, patch map[string]any, fence *platformstate.GatewayRootFence) error
 	PutControlSession(ctx context.Context, cs platformstate.ControlSession) error
 	DeleteControlSession(ctx context.Context, sessionHash string) error
 	DeleteControlSessionsByAttachment(ctx context.Context, attachmentID string) (int, error)
@@ -261,8 +263,50 @@ func (a *FullPlatformStateAdapter) GetConnectFlow(ctx context.Context, id string
 func (a *FullPlatformStateAdapter) PatchConnectFlow(ctx context.Context, id string, patch map[string]any) error {
 	return a.Store.Users.PatchConnectFlow(ctx, id, patch)
 }
+func loadGatewayRootWithTurnKey(
+	ctx context.Context,
+	gatewayID string,
+	getRoot func(context.Context, string) (*platformstate.GatewayRoot, error),
+	getKey func(context.Context, string) (*platformstate.GatewayTurnCapabilityKey, error),
+) (*platformstate.GatewayRoot, error) {
+	root, err := getRoot(ctx, gatewayID)
+	if err != nil || root == nil {
+		return root, err
+	}
+	key, kerr := getKey(ctx, gatewayID)
+	if kerr != nil {
+		var missing *platformstate.MissingRecordError
+		if !errors.As(kerr, &missing) {
+			return nil, kerr
+		}
+		key = nil
+	}
+	cloned := *root
+	cloned.TurnCapabilityPublicKey = nil
+	cloned.TurnCapabilityKeyID = nil
+	if key != nil {
+		if key.PublicKeyPEM != "" {
+			pem := key.PublicKeyPEM
+			cloned.TurnCapabilityPublicKey = &pem
+		}
+		if key.KID != "" {
+			kid := key.KID
+			cloned.TurnCapabilityKeyID = &kid
+		}
+	}
+	return &cloned, nil
+}
+
 func (a *FullPlatformStateAdapter) GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error) {
 	return a.Store.Gateways.GetRoot(ctx, gatewayID)
+}
+
+func (a *FullPlatformStateAdapter) GetGatewayTurnCapabilityKey(ctx context.Context, gatewayID string) (*platformstate.GatewayTurnCapabilityKey, error) {
+	return a.Store.Gateways.GetTurnCapabilityKey(ctx, gatewayID)
+}
+
+func (a *FullPlatformStateAdapter) PatchGatewayRoot(ctx context.Context, gatewayID string, patch map[string]any, fence *platformstate.GatewayRootFence) error {
+	return a.Store.Gateways.PatchRoot(ctx, gatewayID, patch, fence)
 }
 
 func (a *FullPlatformStateAdapter) PutControlSession(ctx context.Context, cs platformstate.ControlSession) error {

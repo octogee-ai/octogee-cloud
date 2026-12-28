@@ -24,6 +24,7 @@ type controlRPC struct {
 	schedulerErr error
 	undrained    bool
 	activeErr    error
+	onPoll       func()
 	activePolls  map[string]int
 	events       []string
 	scheduler    []map[string]any
@@ -53,6 +54,9 @@ func (r *controlRPC) ConfigGet(context.Context) (ConfigGetResult, error) {
 }
 
 func (r *controlRPC) ActiveSessions(_ context.Context, agentID string) ([]GatewaySessionSummary, error) {
+	if r.onPoll != nil {
+		r.onPoll()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.activeErr != nil {
@@ -314,6 +318,29 @@ func TestQuiesceWaitsForALiveReplyBeforeStoppingChannels(t *testing.T) {
 		}
 		return h
 	}
+
+	t.Run("resume cannot overtake the last idle poll", func(t *testing.T) {
+		h := setup(t)
+		h.withSharedLifecycle(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"username":"chris","token":"fixture","authorizationHeader":"Bearer fixture","remoteBaseUrl":"https://git.example.test","expiresAt":4102444800000}`))
+		})
+		env := map[string]any{"migrationId": "mig-1", "slug": "chris", "timeoutMs": 5000}
+		resumeStatus := 0
+		h.rpc.onPoll = sync.OnceFunc(func() {
+			resumeStatus, _ = h.signed("resume", env)
+			if !h.state.tryLockSlug("other") {
+				t.Error("unrelated user blocked")
+			} else {
+				h.state.unlockSlug("other")
+			}
+		})
+		if status, _ := h.signed("quiesce", env); status != 200 || resumeStatus != 409 || stops(h) != 2 {
+			t.Fatal(status, resumeStatus, h.rpc.recorded())
+		}
+		if status, body := h.signed("resume", env); status != 200 {
+			t.Fatal("resume after quiesce", status, body)
+		}
+	})
 
 	t.Run("a reply that outlasts the window leaves the channels running", func(t *testing.T) {
 		h := setup(t)

@@ -124,6 +124,24 @@ if [[ "$KEEP" == 1 ]]; then
   log "kept VM key: ./octogee-computer-test-key (ssh -i ./octogee-computer-test-key octo@$IP)"
 fi
 
+# No user exists yet to authorize sudo, so a fresh VM must refuse it until this
+# run opts the VM in through instance metadata. A restart drops the grant until
+# the registration agent applies it again.
+sudo_state() { vssh 'if sudo -n true 2>/dev/null; then echo open; else echo refused; fi'; }
+wait_acceptance_sudo() {
+  for _ in $(seq 1 100); do
+    [[ "$(sudo_state 2>/dev/null)" != open ]] || return 0
+    sleep 3
+  done
+  echo "acceptance-passwordless-sudo metadata did not grant sudo within 300 s" >&2
+  vssh 'journalctl -u octo-gateway-agent --no-pager | tail -20' >&2 || true
+  return 1
+}
+fresh_sudo="$(sudo_state)"
+[[ "$fresh_sudo" == refused ]] || { echo "a fresh VM did not refuse sudo before acceptance opted in: $fresh_sudo" >&2; exit 1; }
+gcloud compute instances add-metadata "$NAME" --zone "$ZONE" --project "$PROJECT" --metadata acceptance-passwordless-sudo=true >/dev/null
+wait_acceptance_sudo
+
 check_gateway_image() {
   local image
   image="$(vssh 'set -e; image="$(cat /etc/octogee-gateway-image)"; sudo docker image inspect "$image" >/dev/null; printf "%s\n" "$image"')" || { echo "could not verify gateway image preload" >&2; return 1; }
@@ -221,6 +239,7 @@ if [[ "$STOP_START" == 1 ]]; then
   IP="$(gcloud compute instances describe "$NAME" --zone "$ZONE" --project "$PROJECT" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')"
   wait_ssh 300
   t_back=$(date +%s)
+  wait_acceptance_sudo
   check_gateway_image
   check_edge_image
   wait_desktop

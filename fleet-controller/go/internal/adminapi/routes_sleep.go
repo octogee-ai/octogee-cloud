@@ -390,9 +390,10 @@ func handleSleepEvents(deps *ServerDeps) http.HandlerFunc {
 
 // WakeRequest matches POST /internal/sleep/{gatewayId}/wake in docs/sleep-wake-contract.md §2.3.
 type WakeRequest struct {
-	Reason    string `json:"reason"`
-	TimeoutMs *int   `json:"timeoutMs,omitempty"`
-	Async     bool   `json:"async,omitempty"`
+	OccurredAtMs int64  `json:"occurredAtMs,omitempty"`
+	Reason       string `json:"reason"`
+	TimeoutMs    *int   `json:"timeoutMs,omitempty"`
+	Async        bool   `json:"async,omitempty"`
 }
 
 // WakeResponse matches the 200 OK / 202 Accepted response payloads in §2.3.
@@ -452,15 +453,17 @@ type WakePreconditionState struct {
 // SleepWakeStore abstracts PostgreSQL operations needed by SleepWakeOrchestrator
 // and POST /internal/sleep/activity.
 type SleepWakeStore interface {
+	sleepdriver.ScheduleStore
+	RequestMattermostWake(ctx context.Context, gatewayID string, nowMs int64) error
 	CheckWakePreconditions(ctx context.Context, gatewayID, reason string) (*WakePreconditionState, error)
 	CheckSleepPreconditions(ctx context.Context, gatewayID string) (*WakePreconditionState, error)
+	ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error
 	GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error)
 	EnsureAwake(ctx context.Context, gatewayID, driver, origin string, nowMs int64) (*platformstate.GatewaySleepState, error)
 	BeginSleepPrep(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
 	CommitSleeping(ctx context.Context, gatewayID string, expectedEpoch int64, snapRef, payloadHash string, release int64, nextWakeAt *int64, lastSeenPosts map[string]string, nowMs int64) error
 	AbortSleepPrep(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, reason string) error
-	ResolveNextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error)
-	BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error)
+	BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs, expectedEpoch int64) (int64, error)
 	AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error
 	CommitAwake(ctx context.Context, gatewayID string, expectedEpoch int64, origin string, nowMs int64) error
 	RebindEphemeralWriter(ctx context.Context, gatewayID, podName, podUID string) error
@@ -470,6 +473,17 @@ type SleepWakeStore interface {
 // PlatformSleepWakeStore implements SleepWakeStore against *platformstate.Store.
 type PlatformSleepWakeStore struct {
 	Store *platformstate.Store
+}
+
+func (s *PlatformSleepWakeStore) RequestMattermostWake(ctx context.Context, gatewayID string, nowMs int64) error {
+	if nowMs == 0 {
+		at, err := s.Store.SleepState.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		nowMs = at
+	}
+	return s.Store.SleepState.RequestMattermostWake(ctx, gatewayID, nowMs)
 }
 
 func (s *PlatformSleepWakeStore) CheckWakePreconditions(ctx context.Context, gatewayID, reason string) (*WakePreconditionState, error) {
@@ -669,6 +683,14 @@ func (s *PlatformSleepWakeStore) CheckSleepPreconditions(ctx context.Context, ga
 	return result, err
 }
 
+func (s *PlatformSleepWakeStore) DatabaseTime(ctx context.Context) (int64, error) {
+	return s.Store.SleepState.DatabaseTime(ctx)
+}
+
+func (s *PlatformSleepWakeStore) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*platformstate.GatewayRoot, *platformstate.GatewaySleepState, int64) error) error {
+	return s.Store.ResumePreparation(ctx, gatewayID, epoch, reason, resume)
+}
+
 func (s *PlatformSleepWakeStore) GetSleepState(ctx context.Context, gatewayID string) (*platformstate.GatewaySleepState, error) {
 	if s == nil || s.Store == nil || s.Store.SleepState == nil {
 		return nil, nil
@@ -696,30 +718,11 @@ func (s *PlatformSleepWakeStore) ResolveNextScheduledWakeAt(ctx context.Context,
 	if s == nil || s.Store == nil || s.Store.Pool() == nil {
 		return nil, nil
 	}
-	schema := s.Store.Schema()
-	if schema == "" {
-		schema = platformstate.DefaultSchema
-	}
-	query := fmt.Sprintf(`
-		SELECT MIN((access_grant->>'nextRunAtMs')::bigint)
-		FROM %q.gateway_tickets
-		WHERE gateway_id = $1::text
-		  AND ($2::text = '' OR uid = $2::text)
-		  AND expires_at > $3::bigint
-		  AND access_grant->>'purpose' = 'owner-automation-schedule'
-		  AND (access_grant->>'nextRunAtMs') ~ '^[0-9]+$'
-		  AND (access_grant->>'nextRunAtMs')::bigint > 0`, schema)
-
-	var nextWake *int64
-	err := s.Store.Pool().QueryRow(ctx, query, gatewayID, ownerUID, nowMs).Scan(&nextWake)
-	if err != nil {
-		return nil, err
-	}
-	return nextWake, nil
+	return s.Store.SleepState.NextScheduledWakeAt(ctx, gatewayID, ownerUID, nowMs)
 }
 
-func (s *PlatformSleepWakeStore) BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {
-	return s.Store.SleepState.BeginWake(ctx, gatewayID, owner, nowMs, deadlineMs)
+func (s *PlatformSleepWakeStore) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs, expectedEpoch int64) (int64, error) {
+	return s.Store.SleepState.BeginWakeForEvent(ctx, gatewayID, owner, nowMs, deadlineMs, occurredAtMs, expectedEpoch)
 }
 
 func (s *PlatformSleepWakeStore) AbortWake(ctx context.Context, gatewayID string, expectedEpoch, nowMs int64, wakeMode, reason string) error {
@@ -809,8 +812,10 @@ type SleepWakeOrchestrator struct {
 	prepLeaseMs       int64
 	fallbackOrigin    func(string) string
 
-	mu       sync.Mutex
-	inFlight map[string]*inFlightWake
+	mu                     sync.Mutex
+	inFlight               map[string]*inFlightWake
+	pendingAnnotationClear map[string][]string
+	clearedAnnotation      map[string]map[string]bool
 }
 
 func NewSleepWakeOrchestrator(deps SleepWakeOrchestratorDeps) *SleepWakeOrchestrator {
@@ -861,22 +866,147 @@ func NewSleepWakeOrchestrator(deps SleepWakeOrchestratorDeps) *SleepWakeOrchestr
 		}
 	}
 	return &SleepWakeOrchestrator{
-		store:             deps.Store,
-		driver:            deps.Driver,
-		supervisor:        deps.Supervisor,
-		tryLockGateway:    deps.TryLockGateway,
-		namespace:         ns,
-		ownerIdentity:     owner,
-		now:               nowFn,
-		log:               logFn,
-		thrashLimiter:     NewRateLimiter(thrashLimit, thrashWindow, nowFn),
-		maxWaiters:        maxWaiters,
-		executionTimeout:  execTimeout,
-		transitionLeaseMs: leaseMs,
-		prepLeaseMs:       prepLeaseMs,
-		fallbackOrigin:    fallbackOrigin,
-		inFlight:          map[string]*inFlightWake{},
+		store:                  deps.Store,
+		driver:                 deps.Driver,
+		supervisor:             deps.Supervisor,
+		tryLockGateway:         deps.TryLockGateway,
+		namespace:              ns,
+		ownerIdentity:          owner,
+		now:                    nowFn,
+		log:                    logFn,
+		thrashLimiter:          NewRateLimiter(thrashLimit, thrashWindow, nowFn),
+		maxWaiters:             maxWaiters,
+		executionTimeout:       execTimeout,
+		transitionLeaseMs:      leaseMs,
+		prepLeaseMs:            prepLeaseMs,
+		fallbackOrigin:         fallbackOrigin,
+		inFlight:               map[string]*inFlightWake{},
+		pendingAnnotationClear: map[string][]string{},
+		clearedAnnotation:      map[string]map[string]bool{},
 	}
+}
+
+func (o *SleepWakeOrchestrator) recordPendingAnnotationClear(gatewayID, snapshotID string) {
+	if gatewayID == "" || snapshotID == "" {
+		return
+	}
+	o.mu.Lock()
+	if o.pendingAnnotationClear == nil {
+		o.pendingAnnotationClear = map[string][]string{}
+	}
+	if !slices.Contains(o.pendingAnnotationClear[gatewayID], snapshotID) {
+		o.pendingAnnotationClear[gatewayID] = append(o.pendingAnnotationClear[gatewayID], snapshotID)
+	}
+	if cleared := o.clearedAnnotation[gatewayID]; cleared != nil {
+		delete(cleared, snapshotID)
+		if len(cleared) == 0 {
+			delete(o.clearedAnnotation, gatewayID)
+		}
+	}
+	o.mu.Unlock()
+}
+
+func (o *SleepWakeOrchestrator) getPendingAnnotationClears(gatewayID string) []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.pendingAnnotationClear == nil {
+		return nil
+	}
+	cur := o.pendingAnnotationClear[gatewayID]
+	if len(cur) == 0 {
+		return nil
+	}
+	out := make([]string, len(cur))
+	copy(out, cur)
+	return out
+}
+
+func (o *SleepWakeOrchestrator) markAnnotationCleared(gatewayID, snapshotID string) {
+	if gatewayID == "" || snapshotID == "" {
+		return
+	}
+	o.mu.Lock()
+	if cur := o.pendingAnnotationClear[gatewayID]; len(cur) > 0 {
+		filtered := cur[:0]
+		for _, id := range cur {
+			if id != snapshotID {
+				filtered = append(filtered, id)
+			}
+		}
+		if len(filtered) == 0 {
+			delete(o.pendingAnnotationClear, gatewayID)
+		} else {
+			o.pendingAnnotationClear[gatewayID] = filtered
+		}
+	}
+	if o.clearedAnnotation == nil {
+		o.clearedAnnotation = map[string]map[string]bool{}
+	}
+	if o.clearedAnnotation[gatewayID] == nil {
+		o.clearedAnnotation[gatewayID] = map[string]bool{}
+	}
+	o.clearedAnnotation[gatewayID][snapshotID] = true
+	o.mu.Unlock()
+}
+
+func (o *SleepWakeOrchestrator) forgetClearedAnnotation(gatewayID, snapshotID string) {
+	if gatewayID == "" {
+		return
+	}
+	o.mu.Lock()
+	if o.clearedAnnotation != nil {
+		if snapshotID == "" {
+			delete(o.clearedAnnotation, gatewayID)
+		} else if cleared := o.clearedAnnotation[gatewayID]; cleared != nil {
+			delete(cleared, snapshotID)
+			if len(cleared) == 0 {
+				delete(o.clearedAnnotation, gatewayID)
+			}
+		}
+	}
+	o.mu.Unlock()
+}
+
+func (o *SleepWakeOrchestrator) pendingAnnotationsForWake(gatewayID, wakeMode, snapID, storedSnapRef string) []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var out []string
+	if cur := o.pendingAnnotationClear[gatewayID]; len(cur) > 0 {
+		out = append(out, cur...)
+	}
+	// After controller restart or leader failover (or when an older pending ID
+	// already sits in pendingAnnotationClear alongside a newer durable aborted
+	// snapshot_ref), AbortWake leaves storedSnapRef durably in GatewaySleepState
+	// while transitioning wake_mode to cold_boot / cold_upgrade. Include
+	// storedSnapRef unless already confirmed cleared in this process.
+	includeStored := storedSnapRef != "" &&
+		(wakeMode == platformstate.WakeModeColdBoot ||
+			wakeMode == platformstate.WakeModeColdUpgrade ||
+			(snapID != "" && storedSnapRef != snapID))
+	if includeStored && !o.clearedAnnotation[gatewayID][storedSnapRef] && !slices.Contains(out, storedSnapRef) {
+		out = append(out, storedSnapRef)
+	}
+	return out
+}
+
+func (o *SleepWakeOrchestrator) clearRestoreAnnotationWithStopFallback(
+	ctx context.Context,
+	cleaner sleepdriver.RestoreAnnotationCleaner,
+	target sleepdriver.GatewaySleepTarget,
+	snapshotID string,
+) (bool, error) {
+	cleared, err := cleaner.ClearRestoreAnnotation(ctx, target, snapshotID)
+	if err != nil || cleared {
+		return cleared, err
+	}
+	stopper, ok := o.driver.(sleepdriver.RestoreAnnotationStopper)
+	if !ok {
+		return false, nil
+	}
+	if _, stopErr := stopper.StopWorkloadForRestoreAnnotation(ctx, target, snapshotID); stopErr != nil {
+		return false, fmt.Errorf("stop active workload before clearing stale restore annotation: %w", stopErr)
+	}
+	return cleaner.ClearRestoreAnnotation(ctx, target, snapshotID)
 }
 
 func (o *SleepWakeOrchestrator) DriverName() string {
@@ -1044,6 +1174,14 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		}
 	}
 
+	due, err := sleepdriver.ScheduleDue(ctx, o.store, gatewayID, ptrStringValue(pre.Root.OwnerUID))
+	if err != nil {
+		return SleepResponse{}, http.StatusServiceUnavailable, err
+	}
+	nowMs = o.now().UnixMilli()
+	if due {
+		return SleepResponse{}, http.StatusConflict, &SleepHTTPError{Status: http.StatusConflict, Code: "busy", Message: "owner automation due or missing next run time"}
+	}
 	epoch, err := o.store.BeginSleepPrep(ctx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.prepLeaseMs)
 	if err != nil {
 		var fence *platformstate.FenceMismatchError
@@ -1097,7 +1235,22 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		LastSeenPosts:  prevLastSeen,
 	}
 
-	var lastSeenPosts map[string]string
+	lastSeenPosts := target.LastSeenPosts
+	recoverPrep := func(reason string) {
+		live, err := o.store.CheckSleepPreconditions(ctx, gatewayID)
+		if err != nil || live == nil {
+			o.log(fmt.Sprintf("[sleep-admin] cannot revalidate preparation gateway=%s: %v", gatewayID, err))
+			return
+		}
+		err = o.store.ResumePreparation(ctx, gatewayID, epoch, reason, func(root *platformstate.GatewayRoot, state *platformstate.GatewaySleepState, through int64) error {
+			lease := sleepdriver.PreparationLease{Root: root, ReplayThroughMs: through, State: state, Owner: o.ownerIdentity, GatewayOwner: ptrStringValue(pre.Root.OwnerUID)}
+			return sleepdriver.ResumeAfterFailedSleep(ctx, o.supervisor, target, lease, o.now().UnixMilli(), lastSeenPosts)
+		})
+		if err != nil {
+			o.log(fmt.Sprintf("[sleep-admin] resume after failed sleep gateway=%s: %v", gatewayID, err))
+			return
+		}
+	}
 	if o.supervisor != nil {
 		prepResp, err := o.supervisor.PrepareSleep(ctx, target, sleepdriver.PrepareSleepRequest{
 			Epoch:       epoch,
@@ -1121,7 +1274,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 					Detail:  busyErr.Detail,
 				}
 			}
-			abortPrep(fmt.Sprintf("prepare-sleep failed: %s", err.Error()))
+			recoverPrep(fmt.Sprintf("prepare-sleep failed: %s", err.Error()))
 			return SleepResponse{}, http.StatusBadGateway, &SleepHTTPError{
 				Status:  http.StatusBadGateway,
 				Code:    "prepare_sleep_failed",
@@ -1129,7 +1282,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 			}
 		}
 		if !prepResp.Ready {
-			abortPrep("prepare-sleep reported ready=false")
+			recoverPrep("prepare-sleep reported ready=false")
 			return SleepResponse{}, http.StatusBadGateway, &SleepHTTPError{
 				Status:  http.StatusBadGateway,
 				Code:    "prepare_sleep_failed",
@@ -1143,7 +1296,7 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 
 	snapRef, err := o.driver.Freeze(ctx, target)
 	if err != nil {
-		abortPrep(fmt.Sprintf("freeze failed: %s", err.Error()))
+		recoverPrep(fmt.Sprintf("freeze failed: %s", err.Error()))
 		if errors.Is(err, sleepdriver.ErrSleepUnsupported) {
 			return SleepResponse{}, http.StatusConflict, &SleepHTTPError{
 				Status:  http.StatusConflict,
@@ -1158,14 +1311,14 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		}
 	}
 
-	ownerUID := ptrStringValue(pre.Root.OwnerUID)
 	commitNow := o.now().UnixMilli()
-	nextWakeAt, err := o.store.ResolveNextScheduledWakeAt(ctx, gatewayID, ownerUID, commitNow)
+	// Tickets can change during prepare or freeze. The deployment is already
+	// stopped, so preserve the snapshot and wake immediately on lookup failure.
+	nextWakeAt, err := sleepdriver.ReadSchedule(ctx, o.store, gatewayID, ptrStringValue(pre.Root.OwnerUID))
 	if err != nil {
-		o.log(fmt.Sprintf("[sleep-admin] resolve schedule ledger next wake failed gateway=%s: %s", gatewayID, err.Error()))
-		nextWakeAt = nil
+		o.log(fmt.Sprintf("[sleep-admin] schedule lookup after freeze failed, requesting immediate wake gateway=%s: %s", gatewayID, err))
+		nextWakeAt = new(int64(1)) // Due immediately even if the controller clock runs ahead.
 	}
-
 	snapHash := snapRef.PayloadHash
 	if snapHash == "" {
 		snapHash = payloadHash
@@ -1198,6 +1351,8 @@ func (o *SleepWakeOrchestrator) TriggerSleep(ctx context.Context, gatewayID, _ s
 		return SleepResponse{}, http.StatusInternalServerError, err
 	}
 
+	// Evict prior cleared-annotation markers for this gateway across sleep cycles.
+	o.forgetClearedAnnotation(gatewayID, "")
 	wakeMode := platformstate.WakeModeSnapshot
 	if snapRef.ID == "" {
 		wakeMode = platformstate.WakeModeColdBoot
@@ -1239,6 +1394,34 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 		timeoutMs = min(*req.TimeoutMs, MaxWakeTimeoutMs)
 	}
 
+	// If a stale event lost admission, its joiners still need independent
+	// wake decisions. Keep their original wait budget across re-admission.
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	until, _ := ctx.Deadline()
+	// Initial admission belongs to the whole flight, even if its first
+	// caller disconnects. A re-admitted joiner has only its remaining budget.
+	admission := context.Background()
+	for {
+		resp, status, err := o.admitWake(ctx, admission, gatewayID, req, timeoutMs)
+		if !errors.Is(err, errRetryWakeAdmission) {
+			return resp, status, err
+		}
+		admission = ctx
+		timeoutMs = int(time.Until(until).Milliseconds())
+		if timeoutMs <= 0 || ctx.Err() != nil {
+			return WakeResponse{}, http.StatusGatewayTimeout, &WakeHTTPError{Status: http.StatusGatewayTimeout, Code: "wake_timeout", Message: "timed out waiting for wake admission"}
+		}
+	}
+}
+
+var errRetryWakeAdmission = errors.New("wake event belongs to an earlier sleep cycle")
+
+func staleWakeEvent(ss *platformstate.GatewaySleepState, at int64) bool {
+	return at > 0 && ss.ReplayFromMs != nil && at < *ss.ReplayFromMs
+}
+
+func (o *SleepWakeOrchestrator) admitWake(ctx, admission context.Context, gatewayID string, req WakeRequest, timeoutMs int) (WakeResponse, int, error) {
 	// Fast path: join an already-in-flight single-flight wake for this gateway.
 	o.mu.Lock()
 	if existing, ok := o.inFlight[gatewayID]; ok {
@@ -1295,7 +1478,21 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 		}, http.StatusOK, nil
 	}
 
+	if staleWakeEvent(ss, req.OccurredAtMs) {
+		return WakeResponse{GatewayID: gatewayID, SleepState: ss.SleepState, SleepEpoch: ss.SleepEpoch}, http.StatusAccepted, nil
+	}
 	if ss.SleepState == platformstate.SleepStateSleepingPrep {
+		if req.Async && (req.Reason == "mattermost_post" || req.Reason == "mattermost_callback") {
+			at := req.OccurredAtMs
+			if at == 0 && ss.ReplayFromMs != nil {
+				// Bind untimed legacy requests to the observed preparation.
+				at = *ss.ReplayFromMs
+			}
+			if err := o.store.RequestMattermostWake(ctx, gatewayID, at); err != nil {
+				return WakeResponse{}, http.StatusServiceUnavailable, err
+			}
+			return WakeResponse{GatewayID: gatewayID, SleepState: ss.SleepState, SleepEpoch: ss.SleepEpoch}, http.StatusAccepted, nil
+		}
 		return WakeResponse{}, http.StatusConflict, &WakeHTTPError{
 			Status:  http.StatusConflict,
 			Code:    "gateway_not_wakeable",
@@ -1370,12 +1567,28 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 	o.mu.Unlock()
 
 	nowMs := o.now().UnixMilli()
-	beginCtx, beginCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	epoch, err := o.store.BeginWake(beginCtx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.transitionLeaseMs)
+	beginCtx, beginCancel := context.WithTimeout(admission, 10*time.Second)
+	epoch, err := o.store.BeginWakeForEvent(beginCtx, gatewayID, o.ownerIdentity, nowMs, nowMs+o.transitionLeaseMs, req.OccurredAtMs, ss.SleepEpoch)
 	if err != nil {
 		var fence *platformstate.FenceMismatchError
 		if errors.As(err, &fence) {
-			if cur, gErr := o.store.GetSleepState(beginCtx, gatewayID); gErr == nil && cur != nil && cur.SleepState == platformstate.SleepStateAwake {
+			cur, gErr := o.store.GetSleepState(beginCtx, gatewayID)
+			if gErr == nil && cur != nil && (cur.SleepEpoch != ss.SleepEpoch || staleWakeEvent(cur, req.OccurredAtMs)) {
+				beginCancel()
+				o.mu.Lock()
+				delete(o.inFlight, gatewayID)
+				o.thrashLimiter.Refund(gatewayID)
+				o.mu.Unlock()
+				flight.err = errRetryWakeAdmission
+				close(flight.done)
+				close(flight.ready)
+				if !staleWakeEvent(cur, req.OccurredAtMs) {
+					// Re-read eligibility and snapshot together within the original budget.
+					return WakeResponse{}, 0, errRetryWakeAdmission
+				}
+				return WakeResponse{GatewayID: gatewayID, SleepState: cur.SleepState, SleepEpoch: cur.SleepEpoch}, http.StatusAccepted, nil
+			}
+			if gErr == nil && cur != nil && cur.SleepState == platformstate.SleepStateAwake {
 				origin := ""
 				if cur.ActiveEndpointOrigin != nil {
 					origin = *cur.ActiveEndpointOrigin
@@ -1423,6 +1636,13 @@ func (o *SleepWakeOrchestrator) Wake(ctx context.Context, gatewayID string, req 
 		delete(o.inFlight, gatewayID)
 		o.mu.Unlock()
 		o.thrashLimiter.Refund(gatewayID)
+		if admission.Err() != nil {
+			// Independent callers can retry within their own deadline.
+			flight.err = errRetryWakeAdmission
+			close(flight.done)
+			close(flight.ready)
+			return WakeResponse{}, http.StatusGatewayTimeout, &WakeHTTPError{Status: http.StatusGatewayTimeout, Code: "wake_timeout", Message: "timed out waiting for wake admission"}
+		}
 		flight.err = err
 		close(flight.done)
 		close(flight.ready)
@@ -1464,6 +1684,9 @@ func (o *SleepWakeOrchestrator) awaitAsyncFlightReady(ctx context.Context, gatew
 	}
 	select {
 	case <-flight.done:
+		if flight.err == errRetryWakeAdmission {
+			return WakeResponse{}, 0, flight.err
+		}
 		if flight.err != nil {
 			var wErr *WakeHTTPError
 			if errors.As(flight.err, &wErr) {
@@ -1502,10 +1725,11 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 		wakeMode = platformstate.WakeModeSnapshot
 	}
 
-	var snapID, snapHash string
+	var snapID, storedSnapRef, snapHash string
 	var snapRelease int64
 	if ss.SnapshotRef != nil {
-		snapID = *ss.SnapshotRef
+		storedSnapRef = strings.TrimSpace(*ss.SnapshotRef)
+		snapID = storedSnapRef
 	}
 	if ss.SnapshotPayloadHash != nil {
 		snapHash = *ss.SnapshotPayloadHash
@@ -1553,22 +1777,85 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 		Release:     snapRelease,
 	}
 
-	abortWake := func(abortErr error) {
+	abortWake := func(abortErr error, restoreAttempted bool) {
 		abortMode := platformstate.WakeModeColdBoot
 		if wakeMode == platformstate.WakeModeColdUpgrade {
 			abortMode = platformstate.WakeModeColdUpgrade
+		} else if !restoreAttempted && wakeMode == platformstate.WakeModeSnapshot {
+			abortMode = platformstate.WakeModeSnapshot
 		}
 		abortCtx, abortCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer abortCancel()
-		if aErr := o.store.AbortWake(abortCtx, gatewayID, epoch, o.now().UnixMilli(), abortMode, abortErr.Error()); aErr != nil {
+		candidates := o.getPendingAnnotationClears(gatewayID)
+		if restoreAttempted && snapID != "" && !slices.Contains(candidates, snapID) {
+			candidates = append(candidates, snapID)
+		}
+		if len(candidates) == 0 && (abortMode == platformstate.WakeModeColdBoot || abortMode == platformstate.WakeModeColdUpgrade) && storedSnapRef != "" {
+			candidates = append(candidates, storedSnapRef)
+		}
+		if len(candidates) > 0 {
+			if !restoreAttempted {
+				for _, id := range candidates {
+					o.recordPendingAnnotationClear(gatewayID, id)
+				}
+			} else if cleaner, ok := o.driver.(sleepdriver.RestoreAnnotationCleaner); ok {
+				// Clean up stale restore annotations (scaling down the aborted
+				// Deployment only while it still carries that exact annotation)
+				// BEFORE AbortWake releases the wake epoch row, so another
+				// orchestrator cannot start a new wake concurrently with cleanup.
+				for _, id := range candidates {
+					cleared, clearErr := o.clearRestoreAnnotationWithStopFallback(abortCtx, cleaner, target, id)
+					if clearErr != nil {
+						o.recordPendingAnnotationClear(gatewayID, id)
+						o.log(fmt.Sprintf("[sleep-wake] ClearRestoreAnnotation on abort failed gateway=%s epoch=%d snapshot=%s: %s", gatewayID, epoch, id, clearErr.Error()))
+					} else if !cleared {
+						o.recordPendingAnnotationClear(gatewayID, id)
+						o.log(fmt.Sprintf("[sleep-wake] ClearRestoreAnnotation on abort deferred gateway=%s epoch=%d snapshot=%s", gatewayID, epoch, id))
+					} else {
+						o.markAnnotationCleared(gatewayID, id)
+					}
+				}
+			} else {
+				for _, id := range candidates {
+					o.recordPendingAnnotationClear(gatewayID, id)
+				}
+			}
+		}
+		dbAbortCtx, dbAbortCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer dbAbortCancel()
+		if aErr := o.store.AbortWake(dbAbortCtx, gatewayID, epoch, o.now().UnixMilli(), abortMode, abortErr.Error()); aErr != nil {
 			o.log(fmt.Sprintf("[sleep-wake] AbortWake failed gateway=%s epoch=%d: %s", gatewayID, epoch, aErr.Error()))
 		}
 		flight.err = abortErr
 	}
 
+	if pendingSnapIDs := o.pendingAnnotationsForWake(gatewayID, wakeMode, snapID, storedSnapRef); len(pendingSnapIDs) > 0 {
+		if cleaner, ok := o.driver.(sleepdriver.RestoreAnnotationCleaner); ok {
+			for _, pendingSnapID := range pendingSnapIDs {
+				cleared, clearErr := o.clearRestoreAnnotationWithStopFallback(wakeCtx, cleaner, target, pendingSnapID)
+				if clearErr != nil {
+					o.recordPendingAnnotationClear(gatewayID, pendingSnapID)
+					o.log(fmt.Sprintf("[sleep-wake] ClearRestoreAnnotation retry before wake failed gateway=%s epoch=%d snapshot=%s: %s", gatewayID, epoch, pendingSnapID, clearErr.Error()))
+					abortWake(fmt.Errorf("clear stale restore annotation failed: %w", clearErr), false)
+					return
+				}
+				if !cleared {
+					o.recordPendingAnnotationClear(gatewayID, pendingSnapID)
+					o.log(fmt.Sprintf("[sleep-wake] ClearRestoreAnnotation retry before wake deferred gateway=%s epoch=%d snapshot=%s", gatewayID, epoch, pendingSnapID))
+					abortWake(fmt.Errorf("clear stale restore annotation deferred for %s: deployment still active", pendingSnapID), false)
+					return
+				}
+				o.markAnnotationCleared(gatewayID, pendingSnapID)
+			}
+		}
+	}
+	if snapID != "" {
+		o.forgetClearedAnnotation(gatewayID, snapID)
+	}
+
 	wakeRes, err := o.driver.Restore(wakeCtx, target, ref)
 	if err != nil {
-		abortWake(fmt.Errorf("restore failed: %w", err))
+		abortWake(fmt.Errorf("restore failed: %w", err), true)
 		return
 	}
 	origin := strings.TrimSpace(wakeRes.Origin)
@@ -1587,20 +1874,19 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 			Epoch:                 epoch,
 			GatewayID:             gatewayID,
 			WakeMode:              wakeMode,
-			SleptAtMs:             ss.LastStateChangeAt,
-			WokeAtMs:              o.now().UnixMilli(),
+			SleptAtMs:             ss.ReplayFrom(),
 			LastSeenPostByChannel: lastSeen,
 		}
 		postTarget := target
 		postTarget.PodName = restoredPodName
 		postTarget.PodUID = restoredPodUID
-		postResp, err := o.supervisor.PostWake(wakeCtx, origin, postTarget, postReq)
+		postResp, err := sleepdriver.PostWake(wakeCtx, o.store, o.supervisor, origin, postTarget, postReq)
 		if err != nil {
-			abortWake(fmt.Errorf("post-wake failed: %w", err))
+			abortWake(fmt.Errorf("post-wake failed: %w", err), true)
 			return
 		}
 		if !postResp.Ready {
-			abortWake(errors.New("post-wake reported ready=false"))
+			abortWake(errors.New("post-wake reported ready=false"), true)
 			return
 		}
 		if postResp.PodUID != "" {
@@ -1610,16 +1896,60 @@ func (o *SleepWakeOrchestrator) executeWake(gatewayID string, pre *WakePrecondit
 
 	if pre.Root.EphemeralWriter != nil && restoredPodUID != "" {
 		if err := o.store.RebindEphemeralWriter(wakeCtx, gatewayID, restoredPodName, restoredPodUID); err != nil {
-			abortWake(fmt.Errorf("rebind ephemeralWriter failed: %w", err))
+			abortWake(fmt.Errorf("rebind ephemeralWriter failed: %w", err), true)
 			return
 		}
 	}
 
 	completedAtMs := o.now().UnixMilli()
 	if err := o.store.CommitAwake(wakeCtx, gatewayID, epoch, origin, completedAtMs); err != nil {
-		abortWake(fmt.Errorf("commit awake failed: %w", err))
-		return
+		// CommitAwake may have committed in Postgres before wakeCtx expired or
+		// the connection dropped. Re-read durable sleep state with a fresh
+		// context BEFORE touching the running Deployment, because a healthy
+		// snapshot wake intentionally leaves its restore annotation on the
+		// running Deployment.
+		verifyCtx, verifyCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		curState, stateErr := o.store.GetSleepState(verifyCtx, gatewayID)
+		verifyCancel()
+		if stateErr != nil {
+			// Cannot confirm whether CommitAwake committed or this epoch is
+			// still owned. Do NOT scale down a potentially awake workload;
+			// attempt only a fenced AbortWake (rejected if already awake or
+			// superseded) and surface the error.
+			abortMode := platformstate.WakeModeColdBoot
+			if wakeMode == platformstate.WakeModeColdUpgrade {
+				abortMode = platformstate.WakeModeColdUpgrade
+			}
+			dbAbortCtx, dbAbortCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if aErr := o.store.AbortWake(dbAbortCtx, gatewayID, epoch, o.now().UnixMilli(), abortMode, fmt.Sprintf("commit awake failed: %s", err.Error())); aErr != nil {
+				o.log(fmt.Sprintf("[sleep-wake] AbortWake after uncertain CommitAwake failed gateway=%s epoch=%d: %s", gatewayID, epoch, aErr.Error()))
+			}
+			dbAbortCancel()
+			if snapID != "" {
+				o.recordPendingAnnotationClear(gatewayID, snapID)
+			}
+			flight.err = fmt.Errorf("commit awake failed: %w", err)
+			return
+		}
+		if curState != nil && curState.SleepState == platformstate.SleepStateAwake && curState.SleepEpoch == epoch {
+			// CommitAwake actually persisted before the client-side error;
+			// complete the wake normally without touching the healthy pod.
+			if curState.ActiveEndpointOrigin != nil && strings.TrimSpace(*curState.ActiveEndpointOrigin) != "" {
+				origin = strings.TrimSpace(*curState.ActiveEndpointOrigin)
+			}
+		} else if curState == nil || curState.SleepState != platformstate.SleepStateWaking || curState.SleepEpoch != epoch {
+			// Epoch is no longer owned (already superseded or transitioned);
+			// skip workload cleanup and AbortWake.
+			flight.err = fmt.Errorf("commit awake failed: %w", err)
+			return
+		} else {
+			// Confirmed row is still waking at our exact epoch: safe to run
+			// pre-AbortWake cleanup + fenced AbortWake.
+			abortWake(fmt.Errorf("commit awake failed: %w", err), true)
+			return
+		}
 	}
+	o.forgetClearedAnnotation(gatewayID, "")
 
 	latencyMs := wakeRes.WakeLatencyMs
 	if latencyMs <= 0 {
@@ -1661,6 +1991,9 @@ func (o *SleepWakeOrchestrator) awaitFlight(ctx context.Context, gatewayID strin
 
 	select {
 	case <-flight.done:
+		if flight.err == errRetryWakeAdmission {
+			return WakeResponse{}, 0, flight.err
+		}
 		if flight.err != nil {
 			var wErr *WakeHTTPError
 			if errors.As(flight.err, &wErr) {
@@ -1771,6 +2104,10 @@ func handleSleepWake(deps *ServerDeps) http.HandlerFunc {
 				"error": fmt.Sprintf("invalid wake reason %q", req.Reason),
 				"code":  "invalid_reason",
 			})
+			return
+		}
+		if req.OccurredAtMs < 0 || (req.OccurredAtMs != 0 && (!req.Async || (req.Reason != "mattermost_post" && req.Reason != "mattermost_callback"))) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid wake event timestamp", "code": "invalid_request"})
 			return
 		}
 		if req.TimeoutMs != nil && *req.TimeoutMs <= 0 {

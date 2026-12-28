@@ -74,6 +74,40 @@ ensure_state_dirs() {
 }
 ensure_state_dirs
 
+RUN_OCTOGEE_DIR="${OCTO_RUN_DIR:-$STATE_ROOT/run-octogee}"
+[ "$(id -u)" -ne 0 ] || RUN_OCTOGEE_DIR="/run/octogee"
+ensure_run_dir() {
+  if [ "$(id -u)" -eq 0 ]; then
+    install -d -m 0755 -o root -g root "$RUN_OCTOGEE_DIR"
+  else
+    install -d -m 0755 "$RUN_OCTOGEE_DIR"
+  fi
+}
+
+# A VM in warm standby has no user to authorize sudo and no registration agent
+# to set the sudo mode. Image acceptance opts in through instance metadata,
+# which uid 1000 cannot reach. Only a grant made here is ever removed here.
+sync_acceptance_sudo() {
+  local mode="$RUN_OCTOGEE_DIR/allow-passwordless-sudo" grant="$RUN_OCTOGEE_DIR/acceptance-sudo" value
+  value="$(answered_attr acceptance-passwordless-sudo)" || return 0
+  if [ "$value" != true ]; then
+    clear_acceptance_sudo
+  elif [ ! -e "$grant" ] || [ "$(cat "$mode" 2>/dev/null)" != true ]; then
+    ensure_run_dir
+    : > "$grant"
+    printf 'true\n' > "$mode.next"
+    chmod 0644 "$mode.next"
+    mv -f "$mode.next" "$mode"
+    echo "octo-gateway-agent: acceptance-passwordless-sudo metadata granted passwordless sudo in warm standby"
+  fi
+}
+clear_acceptance_sudo() {
+  local mode="$RUN_OCTOGEE_DIR/allow-passwordless-sudo" grant="$RUN_OCTOGEE_DIR/acceptance-sudo"
+  [ -e "$grant" ] || return 0
+  rm -f "$mode" "$grant"
+  echo "octo-gateway-agent: removed the acceptance passwordless sudo grant"
+}
+
 # Metadata is re-read on every poll: the assignment arrives through
 # instances.setMetadata on a running pool member, never through a reboot.
 ensure_image() {
@@ -125,8 +159,10 @@ while :; do
     echo "octo-gateway-agent: waiting in warm standby for gateway binding (gateway-id, gateway-image, octogee-api-url)"
     waiting=1
   fi
+  sync_acceptance_sudo
   wait_for_metadata_change "$ATTR_ETAG"
 done
+clear_acceptance_sudo
 echo "octo-gateway-agent: assigned to gateway $GATEWAY_ID"
 
 registry_credentials=""
@@ -141,13 +177,7 @@ if [ -x "$HOME_DISK_BIN" ] && { [ -e "$HOME_DEVICE" ] || [ "$waiting" -eq 1 ]; }
   "$HOME_DISK_BIN"
 fi
 ensure_state_dirs
-if [ "$(id -u)" -eq 0 ]; then
-  RUN_OCTOGEE_DIR="/run/octogee"
-  install -d -m 0755 -o root -g root "$RUN_OCTOGEE_DIR"
-else
-  RUN_OCTOGEE_DIR="${OCTO_RUN_DIR:-$STATE_ROOT/run-octogee}"
-  install -d -m 0755 "$RUN_OCTOGEE_DIR"
-fi
+ensure_run_dir
 
 # A VM without OpenShell must still boot. Never let Docker create missing
 # credential paths, or give the agent the gateway's signing and server keys.

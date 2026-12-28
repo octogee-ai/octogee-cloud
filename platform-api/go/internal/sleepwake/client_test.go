@@ -76,7 +76,7 @@ func TestClientWakeSendsProjectedSATokenAndAsyncBody(t *testing.T) {
 		t.Fatal("expected client enabled")
 	}
 
-	c.WakeAsync("gw-starter-1", ReasonMattermostPost)
+	c.WakeAsyncForEvent("gw-starter-1", ReasonMattermostPost, 4500)
 
 	select {
 	case req := <-gotCh:
@@ -94,6 +94,9 @@ func TestClientWakeSendsProjectedSATokenAndAsyncBody(t *testing.T) {
 		}
 		if req.Body["reason"] != ReasonMattermostPost {
 			t.Fatalf("reason = %v, want %q", req.Body["reason"], ReasonMattermostPost)
+		}
+		if req.Body["occurredAtMs"] != float64(4500) {
+			t.Errorf("lost original event timestamp: %v", req.Body)
 		}
 		if req.Body["async"] != true {
 			t.Fatalf("async = %v, want true", req.Body["async"])

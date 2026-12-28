@@ -113,6 +113,7 @@ type GatewayVmRuntimeBundle struct {
 	HomeRestoreCheckpoint *GatewayVmHomeCheckpoint    `json:"homeRestoreCheckpoint,omitempty"`
 	OpenShell             *GatewayVmOpenShellConfig   `json:"openshell,omitempty"`
 	OpenShellWithdrawal   bool                        `json:"openShellWithdrawal,omitempty"`
+	AllowPasswordlessSudo bool                        `json:"allowPasswordlessSudo,omitempty"`
 }
 
 type HomeCheckpointSignal struct {

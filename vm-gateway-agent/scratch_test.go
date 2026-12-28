@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -3780,14 +3781,21 @@ func TestPrepareScratchVolumesRevertFromDeclaredOwnerReconcilesDescendants(t *te
 
 	// Verify descendants were recursively reconciled (group-write stripped: 0660 -> 0640, 0770 -> 0750)
 	// and root directory is 0755.
-	if info, err := os.Lstat(volDir); err != nil || info.Mode().Perm() != 0o755 {
-		t.Fatalf("volDir perm = %04o (err=%v), want 0755", info.Mode().Perm(), err)
-	}
-	if info, err := os.Lstat(nestedDir); err != nil || info.Mode().Perm() != 0o750 {
-		t.Fatalf("nestedDir perm after revert = %04o (err=%v), want 0750", info.Mode().Perm(), err)
-	}
-	if info, err := os.Lstat(nestedFile); err != nil || info.Mode().Perm() != 0o640 {
-		t.Fatalf("nestedFile perm after revert = %04o (err=%v), want 0640", info.Mode().Perm(), err)
+	for _, tc := range []struct {
+		path string
+		want os.FileMode
+	}{
+		{volDir, 0o755},
+		{nestedDir, 0o750},
+		{nestedFile, 0o640},
+	} {
+		info, err := os.Lstat(tc.path)
+		if err != nil {
+			t.Fatalf("lstat %s: %v", tc.path, err)
+		}
+		if info.Mode().Perm() != tc.want {
+			t.Fatalf("%s perm after revert = %04o, want %04o", tc.path, info.Mode().Perm(), tc.want)
+		}
 	}
 
 	// Once reconciled back to default, repeating default hits freshCache.
@@ -3947,4 +3955,295 @@ func TestMigrateScratchDirDetectsChmodDuringRecheckVerifiedDirs(t *testing.T) {
 			t.Fatalf("expected %d recheck passes before failing closed, got %d", maxScratchMigrationPasses, chmodCount)
 		}
 	})
+}
+
+func TestPrepareScratchVolumesUndeclaredRootMismatchStaysRootOnly(t *testing.T) {
+	// Verify classification of untouched (0:0 / 1000:1000) vs prior declared-owner roots.
+	for _, tc := range []struct {
+		name string
+		uid  int
+		gid  int
+		mode uint32
+		want bool
+	}{
+		{name: "fresh-docker-0:0-0755", uid: 0, gid: 0, mode: 0o755, want: false},
+		{name: "fresh-docker-0:0-0775", uid: 0, gid: 0, mode: 0o775, want: false},
+		{name: "default-1000:1000-0755", uid: 1000, gid: 1000, mode: 0o755, want: false},
+		{name: "default-1000:1000-0775", uid: 1000, gid: 1000, mode: 0o775, want: false},
+		{name: "legacy-gateway-999:999", uid: 999, gid: 999, mode: 0o700, want: true},
+		{name: "legacy-gw-edge-999:998", uid: 999, gid: 998, mode: 0o770, want: true},
+		{name: "legacy-shared-999:1999", uid: 999, gid: 1999, mode: 0o770, want: true},
+		{name: "legacy-shared-1000:1999", uid: 1000, gid: 1999, mode: 0o770, want: true},
+	} {
+		if got := scratchRootOwnerNeedsReconcile(tc.uid, tc.gid, tc.mode); got != tc.want {
+			t.Fatalf("%s: scratchRootOwnerNeedsReconcile(%d,%d,%04o) = %v, want %v", tc.name, tc.uid, tc.gid, tc.mode, got, tc.want)
+		}
+	}
+	if runtime.GOOS == "linux" && !scratchRootOwnerNeedsReconcile(1000, 1000, 0o2770) {
+		t.Fatal("expected Linux setgid 02770 root on 1000:1000 to require recursive reconciliation")
+	}
+	// Real OS root "/" (owned by 0:0) does not trigger recursive reconciliation yet mismatches 1000:1000.
+	if liveMountpointNeedsReconcile("/") {
+		t.Fatal("expected untouched 0:0 directory '/' to stay root-only")
+	}
+	if liveMountpointMatches("/", false, ScratchOwnerPerm{}) {
+		t.Fatal("expected 0:0 directory '/' to mismatch undeclared 1000:1000 target")
+	}
+
+	// Verify :root CLI spec repairs root mode while leaving nested descendants untouched.
+	mp := t.TempDir()
+	nested := filepath.Join(mp, "nested.txt")
+	if err := os.Chmod(mp, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nested, []byte("keep"), 0o664); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nested, 0o664); err != nil {
+		t.Fatal(err)
+	}
+	localSpec := fmt.Sprintf("%s:%d:%d:0755:root", mp, os.Getuid(), os.Getgid())
+	if err := RunScratchMigrationCLI([]string{localSpec}); err != nil {
+		t.Fatalf("RunScratchMigrationCLI(:root): %v", err)
+	}
+	if info, err := os.Lstat(mp); err != nil || info.Mode().Perm() != 0o755 {
+		t.Fatalf("mp perm = %v (err=%v), want 0755", info, err)
+	}
+	if info, err := os.Lstat(nested); err != nil || info.Mode().Perm() != 0o664 {
+		t.Fatalf("nested perm = %v (err=%v), want untouched 0664", info, err)
+	}
+
+	// Verify PrepareScratchVolumes uses root-only helper (:root and legacy sh) on untouched undeclared volumes.
+	dockerRoot := "/var/lib/docker"
+	vmID := "vm-undeclared-root-mismatch"
+	fullName, _ := ScratchVolumeName(vmID, "builder-cache")
+	volMP := fmt.Sprintf("%s/volumes/%s/_data", dockerRoot, fullName)
+	useRealMP := (os.Getuid() == 0 && os.Getgid() == 0) || (os.Getuid() == 1000 && os.Getgid() == 1000)
+	if useRealMP {
+		dockerRoot = t.TempDir()
+		volMP = filepath.Join(dockerRoot, "volumes", fullName, "_data")
+		if err := os.MkdirAll(volMP, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(volMP, 0o775); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := newFakeDocker()
+	d.volumes[fullName] = map[string]any{
+		"Name": fullName, "Driver": "local", "Mountpoint": volMP, "Options": map[string]any{},
+		"Labels": map[string]any{"ai.octogee.computer-id": vmID, "ai.octogee.storage": "ephemeral"},
+	}
+	var entrypoints [][]string
+	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
+		if reqPath == "/info" {
+			return &DockerResponse{Status: 200, Body: map[string]any{"DockerRootDir": dockerRoot}}, true, nil
+		}
+		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
+			entrypoints = append(entrypoints, append([]string(nil), body.(map[string]any)["Entrypoint"].([]string)...))
+		}
+		return nil, false, nil
+	}
+	cache := &ScratchPermissionCache{}
+	if useRealMP {
+		cache.Record(map[string]string{vmID + ":" + fullName: fmt.Sprintf("%s@g%d", volMP, globalScratchCoord.generation(volMP))})
+	}
+	if err := PrepareScratchVolumes(context.Background(), PrepareScratchInput{
+		Engine: d, Image: "sha256:agent", VMID: vmID, StateRoot: t.TempDir(),
+		Names: []string{"builder-cache"}, MigrationBinaryHostPath: "/opt/octogee/bin/octogee-vm-gateway-agent", ReadyCache: cache,
+	}); err != nil {
+		t.Fatalf("PrepareScratchVolumes: %v", err)
+	}
+	wantEp := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:1000:1000:0755:root"}
+	if len(entrypoints) != 1 || !reflect.DeepEqual(entrypoints[0], wantEp) {
+		t.Fatalf("entrypoints = %v, want root-only %v", entrypoints, wantEp)
+	}
+	if err := PrepareScratchVolumes(context.Background(), PrepareScratchInput{
+		Engine: d, Image: "legacy:old", VMID: vmID, StateRoot: t.TempDir(), Names: []string{"builder-cache"}, ReadyCache: &ScratchPermissionCache{},
+	}); err != nil {
+		t.Fatalf("legacy root-only repair: %v", err)
+	}
+	if len(entrypoints) != 2 || entrypoints[1][0] != "sh" {
+		t.Fatalf("expected legacy sh root-only helper on untouched undeclared volume, got %v", entrypoints)
+	}
+}
+
+func TestPrepareScratchVolumesLegacyMigratedWithoutMarkerReconcilesRecursively(t *testing.T) {
+	dockerRoot := t.TempDir()
+	stateRoot := t.TempDir()
+	vmID := "vm-legacy-no-marker"
+	fullName, _ := ScratchVolumeName(vmID, "builder-cache")
+	mp := filepath.Join(dockerRoot, "volumes", fullName, "_data")
+	nestedDir := filepath.Join(mp, "sub")
+	nestedFile := filepath.Join(nestedDir, "artifact.bin")
+	if err := os.MkdirAll(nestedDir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nestedDir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nestedFile, []byte("legacy-data"), 0o660); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nestedFile, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	// Ensure live root reflects a prior declared-owner migration on any host UID:
+	// as root, chown to 999:998; as 1000:1000 on Linux, set S_ISGID (02770); on other non-root UIDs (e.g. 501:20, 1001:127)
+	// the live UID:GID is already non-default (neither 0:0 nor 1000:1000).
+	if os.Geteuid() == 0 {
+		if err := os.Chown(mp, 999, 998); err != nil {
+			t.Fatal(err)
+		}
+	} else if os.Getuid() == 1000 && os.Getgid() == 1000 {
+		if err := os.Chmod(mp, os.ModeSetgid|0o770); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	d := newFakeDocker()
+	d.volumes[fullName] = map[string]any{
+		"Name": fullName, "Driver": "local", "Mountpoint": mp, "Options": map[string]any{},
+		"Labels": map[string]any{"ai.octogee.computer-id": vmID, "ai.octogee.storage": "ephemeral"},
+	}
+
+	var entrypoints [][]string
+	markerExistedBeforeMutate := false
+	interruptFirstRun := true
+	uid, gid := os.Getuid(), os.Getgid()
+	d.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
+		if reqPath == "/info" {
+			return &DockerResponse{Status: 200, Body: map[string]any{"DockerRootDir": dockerRoot}}, true, nil
+		}
+		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasPrefix(reqPath, "/containers/create") {
+			entrypoints = append(entrypoints, append([]string(nil), body.(map[string]any)["Entrypoint"].([]string)...))
+		}
+		if method == http.MethodPost && strings.Contains(reqPath, "octogee-scratch-permissions-") && strings.HasSuffix(reqPath, "/wait") {
+			if interruptFirstRun {
+				interruptFirstRun = false
+				markerExistedBeforeMutate = hasScratchRecursiveMarker(stateRoot, fullName)
+				// Simulate an interrupted reconciliation that cleared root setgid / updated root before failing.
+				if os.Geteuid() == 0 {
+					_ = os.Chown(mp, 1000, 1000)
+				}
+				_ = os.Chmod(mp, 0o755)
+				return &DockerResponse{Status: 200, Body: map[string]any{"StatusCode": 1}}, true, nil
+			}
+			lastEp := entrypoints[len(entrypoints)-1]
+			localSpec := strings.ReplaceAll(lastEp[2], "/scratch-0", mp)
+			localSpec = strings.ReplaceAll(localSpec, "1000:1000", fmt.Sprintf("%d:%d", uid, gid))
+			code := 0
+			if err := RunScratchMigrationCLI([]string{localSpec}); err != nil {
+				code = 1
+			}
+			return &DockerResponse{Status: 200, Body: map[string]any{"StatusCode": code}}, true, nil
+		}
+		return nil, false, nil
+	}
+
+	// Ensure no persistent recursive marker and no in-memory state exist (simulating legacy pre-marker volume across restart).
+	if hasScratchRecursiveMarker(stateRoot, fullName) {
+		t.Fatal("precondition failed: expected no persistent recursive marker")
+	}
+	globalScratchCoord.mu.Lock()
+	delete(globalScratchCoord.volumes, mp)
+	globalScratchCoord.mu.Unlock()
+
+	// Step 1: Undeclared PrepareScratchVolumes sees live non-default root without a marker,
+	// persists the migration intent marker BEFORE running the helper, and fails mid-run.
+	err := PrepareScratchVolumes(context.Background(), PrepareScratchInput{
+		Engine: d, Image: "sha256:agent", VMID: vmID, StateRoot: stateRoot,
+		Names: []string{"builder-cache"}, ReadyCache: &ScratchPermissionCache{},
+	})
+	if err == nil {
+		t.Fatal("expected first interrupted reconciliation run to fail")
+	}
+	if !markerExistedBeforeMutate {
+		t.Fatal("expected migration intent marker to be persisted BEFORE helper mutated descendants")
+	}
+	wantRecursive := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:1000:1000:0755"}
+	if len(entrypoints) != 1 || !reflect.DeepEqual(entrypoints[0], wantRecursive) {
+		t.Fatalf("first entrypoint = %v, want recursive %v", entrypoints, wantRecursive)
+	}
+
+	// Step 2: Simulate agent restart (wipe in-memory coordinator & cache);
+	// persisted intent marker must still drive recursive reconciliation of descendants.
+	globalScratchCoord.mu.Lock()
+	delete(globalScratchCoord.volumes, mp)
+	globalScratchCoord.mu.Unlock()
+
+	if err := PrepareScratchVolumes(context.Background(), PrepareScratchInput{
+		Engine: d, Image: "sha256:agent", VMID: vmID, StateRoot: stateRoot,
+		Names: []string{"builder-cache"}, ReadyCache: &ScratchPermissionCache{},
+	}); err != nil {
+		t.Fatalf("second reconciliation PrepareScratchVolumes: %v", err)
+	}
+	if len(entrypoints) != 2 || !reflect.DeepEqual(entrypoints[1], wantRecursive) {
+		t.Fatalf("second entrypoint = %v, want recursive %v", entrypoints, wantRecursive)
+	}
+	if hasScratchRecursiveMarker(stateRoot, fullName) {
+		t.Fatal("expected recursive marker to be removed after successful reconciliation back to default")
+	}
+	for _, tc := range []struct {
+		path string
+		want os.FileMode
+	}{
+		{mp, 0o755},
+		{nestedDir, 0o750},
+		{nestedFile, 0o640},
+	} {
+		info, err := os.Lstat(tc.path)
+		if err != nil {
+			t.Fatalf("lstat %s: %v", tc.path, err)
+		}
+		if info.Mode().Perm() != tc.want {
+			t.Fatalf("%s perm after recursive revert = %04o, want %04o", tc.path, info.Mode().Perm(), tc.want)
+		}
+	}
+}
+
+func TestMigrateScratchDirRollbackRestoresOwnerBeforeMode(t *testing.T) {
+	for _, initialMode := range []os.FileMode{0o755, 0o700} {
+		for _, failOwnerRestore := range []bool{false, true} {
+			t.Run(fmt.Sprintf("initial=%04o/failOwnerRestore=%v", initialMode, failOwnerRestore), func(t *testing.T) {
+				dir := t.TempDir()
+				if err := os.Chmod(dir, initialMode); err != nil {
+					t.Fatal(err)
+				}
+				curUID, curGID := 1000, 1000
+				var chownSeq [][2]int
+				err := migrateScratchDirWithHooks(dir, 999, 998, 0o770, scratchMigrateHooks{
+					ownerOf: func(*syscall.Stat_t) (int, int) { return curUID, curGID },
+					fchown: func(_ int, uid, gid int) error {
+						chownSeq = append(chownSeq, [2]int{uid, gid})
+						if uid == 1000 && gid == 1000 && failOwnerRestore {
+							return syscall.EPERM
+						}
+						curUID, curGID = uid, gid
+						return nil
+					},
+					fchmod: func(int, uint32) error { return syscall.EIO },
+				})
+				if !errors.Is(err, syscall.EIO) {
+					t.Fatalf("expected EIO, got %v", err)
+				}
+				if !reflect.DeepEqual(chownSeq, [][2]int{{999, 998}, {1000, 1000}}) {
+					t.Fatalf("chown sequence = %v, want [[999 998] [1000 1000]]", chownSeq)
+				}
+				info, err := os.Lstat(dir)
+				if err != nil {
+					t.Fatalf("lstat dir: %v", err)
+				}
+				wantPerm := initialMode
+				if failOwnerRestore {
+					wantPerm = 0o700
+				} else if curUID != 1000 || curGID != 1000 {
+					t.Fatalf("owner = %d:%d, want restored 1000:1000", curUID, curGID)
+				}
+				if info.Mode().Perm() != wantPerm {
+					t.Fatalf("dir perm = %04o, want %04o", info.Mode().Perm(), wantPerm)
+				}
+			})
+		}
+	}
 }
