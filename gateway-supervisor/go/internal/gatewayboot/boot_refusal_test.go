@@ -10,7 +10,8 @@ import (
 	"time"
 )
 
-func bootWith(t *testing.T, class string, env map[string]string, run func(step string, attempt int) SpawnRunResult) (int, *testHarness) {
+// bootWith boots with fake children and returns the exit code and, in order, every step, pause and started child.
+func bootWith(t *testing.T, class string, env map[string]string, run func(step string, attempt int) SpawnRunResult) (int, []string) {
 	t.Helper()
 	given := map[string]string{
 		"GATEWAY_CLASS": class, "GATEWAY_ID": "gw-1", "OPENCLAW_GATEWAY_TOKEN": "tok", "GATEWAY_EPHEMERAL_HOME": "true",
@@ -26,10 +27,19 @@ func bootWith(t *testing.T, class string, env map[string]string, run func(step s
 		h.fs.files["/octogee/gateway/"+script] = ""
 	}
 	h.fs.files["/home/node/.openclaw/openclaw.json"] = "{}"
+	var trace []string
+	record := func(event string) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		trace = append(trace, event)
+	}
 	attempts := map[string]int{}
 	h.spawn.runFn = func(_ string, args []string, _ SpawnRunOptions) (SpawnRunResult, error) {
 		step := strings.Join(args, " ")
 		attempts[step]++
+		if args[0] != "-C" {
+			record(step)
+		}
 		result := run(step, attempts[step])
 		if args[0] == BootEntrypoints.UserIdentity && result.Status == 0 {
 			result.Stdout = "alice\n"
@@ -37,6 +47,7 @@ func bootWith(t *testing.T, class string, env map[string]string, run func(step s
 		return result, nil
 	}
 	h.spawn.spawnBgFn = func(_ string, args []string, _ map[string]string) BackgroundChildHandle {
+		record("start " + args[0])
 		child := newFakeBgChild(700)
 		child.exit(0)
 		if args[0] == BootEntrypoints.SurgeOpenclawSupervisor {
@@ -47,24 +58,38 @@ func bootWith(t *testing.T, class string, env map[string]string, run func(step s
 	h.deps.RetryDelay = 7 * time.Millisecond
 	h.deps.Sleep = func(_ context.Context, delay time.Duration) {
 		if delay == h.deps.RetryDelay {
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			h.sleepCnt++
+			record("pause")
 		}
 	}
 	code, err := RunGatewayBoot(h.deps)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return code, h
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return code, slices.Clone(trace)
+}
+
+const (
+	policy     = "/octogee/gateway/apply-gateway-class-policy.mjs"
+	quarantine = "/octogee/gateway/quarantine-user-cron-jobs.mjs"
+	defers     = " --defer-builder-store-migration"
+)
+
+var bootOrder = map[string][]string{
+	"shared": {
+		BootEntrypoints.ClaimEphemeralWriter, BootEntrypoints.RecoverLocks, policy, BootEntrypoints.PreBootConfig, policy, quarantine,
+		BootEntrypoints.PrepareOpenclawSqliteJournals, BootEntrypoints.OpenclawBootSentinel + " before-start", "start gateway",
+	},
+	"isolated": {
+		BootEntrypoints.UserIdentity, BootEntrypoints.CleanUserProjectPlaceholders, BootEntrypoints.ClaimEphemeralWriter, BootEntrypoints.RecoverLocks,
+		BootEntrypoints.SystemConfigRestore, BootEntrypoints.ConfiguredUserBootstrap, BootEntrypoints.IsolatedRuntimeStateRestore + defers,
+		BootEntrypoints.AgentAnchorRestore, policy, BootEntrypoints.PreBootConfig + defers, policy, BootEntrypoints.EnsureConfiguredAgentRuntimeDirs,
+		BootEntrypoints.UserClaim + " mark-overlay-applied",
+	},
 }
 
 func TestBootStopsAtARefusingStepBeforeOpenClawStarts(t *testing.T) {
-	const (
-		policy     = "/octogee/gateway/apply-gateway-class-policy.mjs"
-		quarantine = "/octogee/gateway/quarantine-user-cron-jobs.mjs"
-		defers     = " --defer-builder-store-migration"
-	)
 	vm := map[string]string{"GATEWAY_RUNTIME_KIND": "gce-vm"}
 	for _, tc := range []struct {
 		class, step string
@@ -89,7 +114,7 @@ func TestBootStopsAtARefusingStepBeforeOpenClawStarts(t *testing.T) {
 		{"isolated", BootEntrypoints.UserClaim + " mark-overlay-applied", 1, nil, 51, 51},
 	} {
 		t.Run(tc.class+" "+tc.step+" "+strconv.Itoa(tc.want), func(t *testing.T) {
-			code, h := bootWith(t, tc.class, tc.env, func(step string, attempt int) SpawnRunResult {
+			code, trace := bootWith(t, tc.class, tc.env, func(step string, attempt int) SpawnRunResult {
 				if step == tc.step && attempt == tc.on {
 					return SpawnRunResult{Status: tc.exit}
 				}
@@ -98,41 +123,51 @@ func TestBootStopsAtARefusingStepBeforeOpenClawStarts(t *testing.T) {
 			if code != tc.want {
 				t.Errorf("boot exited %d, want %d", code, tc.want)
 			}
-			if last := h.spawn.runCalls[len(h.spawn.runCalls)-1]; strings.Join(last.args, " ") != tc.step {
-				t.Errorf("boot went on to %v", last.args)
+			var want []string
+			for seen := 0; seen < tc.on; {
+				step := bootOrder[tc.class][len(want)]
+				want = append(want, step)
+				if step == tc.step {
+					seen++
+				}
 			}
-			if started := h.spawn.bgSnapshot(); len(started) != 0 {
-				t.Errorf("boot started %v", started)
+			if !slices.Equal(trace, want) {
+				t.Errorf("boot ran %q, want %q", trace, want)
 			}
 		})
 	}
 }
 
 func TestBootWaitsForTheDataPlane(t *testing.T) {
-	steps := []string{
+	waits := []string{
 		BootEntrypoints.UserIdentity, BootEntrypoints.SystemConfigRestore, BootEntrypoints.ConfiguredUserBootstrap,
-		BootEntrypoints.IsolatedRuntimeStateRestore + " --defer-builder-store-migration", BootEntrypoints.AgentAnchorRestore,
+		BootEntrypoints.IsolatedRuntimeStateRestore + defers, BootEntrypoints.AgentAnchorRestore,
 	}
-	_, h := bootWith(t, "isolated", nil, func(step string, attempt int) SpawnRunResult {
-		if slices.Contains(steps, step) && attempt < 3 {
+	_, trace := bootWith(t, "isolated", nil, func(step string, attempt int) SpawnRunResult {
+		if slices.Contains(waits, step) && attempt < 3 {
 			return SpawnRunResult{Status: 1}
 		}
 		return SpawnRunResult{}
 	})
-	var ran []string
-	for _, call := range h.spawn.runCalls {
-		if step := strings.Join(call.args, " "); slices.Contains(steps, step) {
-			ran = append(ran, step)
-		}
-	}
 	var want []string
-	for _, step := range steps {
-		want = append(want, step, step, step)
+	for _, step := range bootOrder["isolated"] {
+		if slices.Contains(waits, step) {
+			want = append(want, step, "pause", step, "pause")
+		}
+		want = append(want, step)
 	}
-	if !slices.Equal(ran, want) || h.sleepCnt != 2*len(steps) {
-		t.Errorf("boot ran %v with %d pauses, want %v with a pause before each retry", ran, h.sleepCnt, want)
+	started := slices.IndexFunc(trace, func(event string) bool { return strings.HasPrefix(event, "start ") })
+	if started < 0 || !slices.Equal(trace[:started], want) {
+		t.Errorf("before the first child, boot ran %q, want %q", trace, want)
 	}
-	if !slices.ContainsFunc(h.spawn.bgSnapshot(), func(call bgCall) bool { return call.args[0] == BootEntrypoints.SurgeOpenclawSupervisor }) {
+	if !slices.Contains(trace, "start "+BootEntrypoints.SurgeOpenclawSupervisor) {
 		t.Error("boot did not start OpenClaw")
+	}
+}
+
+func TestSharedBootStartsOpenClawAfterEveryStep(t *testing.T) {
+	code, trace := bootWith(t, "shared", nil, func(string, int) SpawnRunResult { return SpawnRunResult{} })
+	if code != 0 || !slices.Equal(trace, bootOrder["shared"]) {
+		t.Errorf("boot exited %d after %q", code, trace)
 	}
 }

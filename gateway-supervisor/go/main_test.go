@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -107,6 +108,44 @@ func TestSupervisorRunsEveryBootStep(t *testing.T) {
 		}
 		if _, _, code, _ := resolveDispatch([]string{"octogee-supervisor", "--supports", name}); code != 0 {
 			t.Errorf("boot runs %s, which the supervisor does not have", name)
+		}
+	}
+}
+
+// Boot skips a policy script that the image lacks, so a dropped install line would start a gateway without its policy.
+func TestImageInstallsEveryBootFile(t *testing.T) {
+	content, err := os.ReadFile("../../gateway/Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	installed := map[string]bool{}
+	for _, instruction := range strings.Split(strings.ReplaceAll(string(content), "\\\n", " "), "\n") {
+		fields := strings.Fields(instruction)
+		if len(fields) > 2 && fields[0] == "COPY" {
+			installed[fields[len(fields)-1]] = true
+		}
+		if _, loop, found := strings.Cut(instruction, "for cmd in "); found && fields[0] == "RUN" {
+			names, _, _ := strings.Cut(loop, ";")
+			for _, name := range strings.Fields(names) {
+				installed[gatewayboot.DefaultScriptsEntrypointsDir+"/"+name+".ts"] = true
+			}
+		}
+	}
+	needed := []string{}
+	for _, paths := range []any{gatewayboot.BootEntrypoints, gatewayboot.NewDefaultBootPaths(nil)} {
+		for i := range reflect.ValueOf(paths).NumField() {
+			path := reflect.ValueOf(paths).Field(i).String()
+			if strings.HasPrefix(path, "/octogee/gateway/") || strings.HasPrefix(path, gatewayboot.DefaultScriptsEntrypointsDir+"/") {
+				needed = append(needed, path)
+			}
+		}
+	}
+	if len(needed) < 20 {
+		t.Fatalf("found only %d boot files", len(needed))
+	}
+	for _, path := range needed {
+		if !installed[path] {
+			t.Errorf("gateway/Dockerfile does not install %s", path)
 		}
 	}
 }
