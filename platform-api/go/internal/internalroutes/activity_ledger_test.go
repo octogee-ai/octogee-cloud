@@ -6,14 +6,17 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/turncap"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/brokers"
@@ -171,6 +174,9 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 	must(db.Gateways.PatchRoot(ctx, "gw1", obj{"liveRelease": 1, "builderAccess": obj{"controlIdentity": "per-user", "controlUiEnabled": true}}, nil))
 	must(db.FleetRegistry.Patch(ctx, "gw1", obj{"heartbeat": obj{"internalUrl": "ws://gateway:18789"}}, nil))
 	var posts atomic.Int32
+	bound, err := db.Workspaces.GetAgentIdentity(ctx, "u1")
+	must(err)
+	bot, shown := bound["mattermostUserId"].(string), ""
 	mm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer fixture" {
 			w.WriteHeader(403)
@@ -183,6 +189,14 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 		case "users/ids":
 			json.NewEncoder(w).Encode([]obj{{"id": agent, "username": "alice-coach"}})
 			return
+		case "bots/" + bot:
+			var b obj
+			if r.Method != "PUT" || json.NewDecoder(r.Body).Decode(&b) != nil {
+				w.WriteHeader(400)
+				return
+			}
+			shown, _ = b["display_name"].(string)
+			v = obj{}
 		case "teams/" + strings.Repeat("x", 26) + "/posts/search", "channels/" + ch + "/posts", "users/" + agent + "/channels/" + ch + "/posts/unread":
 			v = obj{"order": []string{post, thread}, "posts": obj{post: obj{"id": post, "channel_id": ch, "user_id": agent, "message": "canonical", "create_at": 1000}, thread: obj{"id": thread, "channel_id": thread, "user_id": agent, "message": "unresolved", "create_at": 2000}}}
 		case "channels/" + ch:
@@ -278,7 +292,27 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 	})
 	must(err)
 	oldHandler := h
-	h = fleetbroker.NewHandler(fleetbroker.FleetDeps{Store: &fleetbroker.PlatformStateFleetStore{Store: db}, AgentChat: brokers.AgentChat{Runtime: deps}})
+	profile, saves := obj{}, http.StatusOK
+	product := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b struct {
+			UID, Action string
+			Identity    obj
+		}
+		if json.NewDecoder(r.Body).Decode(&b) != nil || r.URL.Path != "/model-access/agent-identity" || b.UID != "u1" || b.Action != "sync" {
+			t.Errorf("unexpected product call %s %+v", r.URL.Path, b)
+		}
+		if saves == http.StatusOK {
+			maps.Copy(profile, b.Identity)
+		}
+		w.WriteHeader(saves)
+		json.NewEncoder(w).Encode(obj{"ok": true})
+	}))
+	defer product.Close()
+	projected := filepath.Join(t.TempDir(), "projected")
+	must(os.WriteFile(projected, []byte("fixture"), 0600))
+	agentChat := brokers.AgentChat{Runtime: deps, Host: hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: mm.URL, AdminToken: "fixture"}),
+		Product: &brokers.HTTPProductModelAccess{Endpoint: product.URL + "/model-access", TokenPath: projected, Client: product.Client()}}
+	h = fleetbroker.NewHandler(fleetbroker.FleetDeps{Store: &fleetbroker.PlatformStateFleetStore{Store: db}, AgentChat: agentChat})
 	chat := obj{"workspaceSlug": "alice", "agentId": agentID, "siteUrl": "https://chat.example", "query": "canonical", "currentChannelId": ch}
 	// Missing turn token MUST fail closed with 403.
 	call("/agent/chat-search", chat, 403, "forbidden")
@@ -293,7 +327,21 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 	callWithToken("/agent/chat-history", chat, ownerTurnTok, 403, "channel-forbidden")
 	chat["workspaceSlug"] = "bob"
 	callWithToken("/agent/chat-search", chat, ownerTurnTok, 403, "forbidden")
-	callWithToken("/agent/set-coach-identity", obj{"workspaceSlug": "alice", "agentId": agentID, "vibe": "warm"}, ownerTurnTok, 200, `"updated":["persona"]`)
+	identity := func(change obj, code int, want string) {
+		t.Helper()
+		maps.Copy(change, obj{"workspaceSlug": "alice", "agentId": agentID})
+		callWithToken("/agent/set-coach-identity", change, ownerTurnTok, code, want)
+	}
+	identity(obj{"vibe": "warm"}, 200, `"updated":["persona"]`)
+	identity(obj{"name": " Nova ", "emoji": "✨"}, 200, `"updated":["name","emoji"]`)
+	if want := (obj{"name": "Nova", "persona": "warm", "emoji": "✨"}); !maps.Equal(profile, want) || shown != "Nova" {
+		t.Errorf("the product keeps %v and chat shows %q", profile, shown)
+	}
+	saves = http.StatusServiceUnavailable
+	identity(obj{"name": "Rex"}, 503, "identity_unavailable")
+	if shown != "Nova" {
+		t.Errorf("chat shows %q, which the product did not save", shown)
+	}
 	callWithToken("/agent/set-coach-identity", obj{"workspaceSlug": "alice", "agentId": agentID, "emoji": ""}, ownerTurnTok, 400, "invalid_emoji")
 	h = oldHandler
 	key := "agent:" + agentID + ":mattermost:group:" + ch
