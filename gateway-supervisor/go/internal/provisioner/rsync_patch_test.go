@@ -95,6 +95,45 @@ func TestSharedActivationRoster(t *testing.T) {
 		t.Fatal("accepted unsupported stable memory conversion")
 	}
 }
+func TestIsolatedActivationTakesOverFromShared(t *testing.T) {
+	const id = "octogee-alice-coach"
+	fenced := sysconfig.ReconcileSharedGatewayAgentEntry(id, map[string]any{"workspace": "/root/customers/alice"})
+	fenced["id"] = id
+	chosen := map[string]any{"id": "octogee-alice-proj-app1-coach", "tools": map[string]any{"deny": []any{"web_fetch"}}}
+	p := &sourcetransferstage.SharedProjection{Slug: "alice", Agents: []map[string]any{fenced, chosen}, Accounts: map[string]any{"alice-coach": map[string]any{"botToken": map[string]any{"source": "file"}}}}
+	current := map[string]any{
+		"commands": map[string]any{"ownerAllowFrom": []any{"mattermost:chosen"}},
+		"channels": map[string]any{"mattermost": map[string]any{"accounts": map[string]any{"alice-proj-deleted": map[string]any{}}}},
+	}
+	change, err := activationPatch(current, p, "", &builderAdmission{owner: strings.Repeat("a", 26)}, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := map[string]any{}
+	for _, agent := range fullAgentListFromCurrent(change.Patch) {
+		tools[agent["id"].(string)] = agent["tools"]
+	}
+	if coach, listed := tools[id]; !listed || coach != nil {
+		t.Fatalf("want the coach listed without the shared tool fence, got %v", tools)
+	}
+	if !reflect.DeepEqual(tools["octogee-alice-proj-app1-coach"], map[string]any{"deny": []any{"web_fetch"}}) {
+		t.Fatalf("want the chosen policy kept, got %v", tools)
+	}
+	if commands, written := change.Patch["commands"]; written {
+		t.Fatalf("replaced the owner commands with %v", commands)
+	}
+	if account, written := mattermostAccounts(change.Patch)["alice-proj-deleted"]; !written || account != nil {
+		t.Fatal("kept the account of a deleted project")
+	}
+	if asMap(change.Patch["agents"])["ownership"] != "explicit" {
+		t.Fatal("left the roster without an explicit owner")
+	}
+	p.Agents, p.Accounts = []map[string]any{{"id": "octogee-bob-coach"}}, nil
+	if _, err := sharedPatchForTarget(current, p, "", nil); !errors.Is(err, errRefuseStage) {
+		t.Fatalf("activated another user's agent: %v", err)
+	}
+}
+
 func TestRosterKeyConversion(t *testing.T) {
 	const id = "octogee-alice-coach"
 	current := map[string]any{"agents": map[string]any{"entries": map[string]any{id: map[string]any{"tools": map[string]any{"allow": []any{"old"}}}}}}

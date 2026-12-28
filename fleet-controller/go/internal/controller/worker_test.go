@@ -181,4 +181,10 @@ func TestReleaseConcurrency(t *testing.T) {
 	if len(got) != 1 || got[0].ID != "z" {
 		t.Fatal(got)
 	}
+	cutover := int64(1)
+	leaving := platformstate.OperationRecord{ID: "leaving", Kind: "migrate-user", Status: "running", CutoverCommittedAt: &cutover, Input: map[string]any{"fromGatewayId": "source", "toGatewayId": "target"}}
+	got = selectOperations([]platformstate.OperationRecord{leaving, roll("source", &vm), roll("target", &cluster), roll("z", &cluster)}, 0)
+	if len(got) != 1 || got[0].ID != "z" {
+		t.Fatalf("a move past its cutover released a gateway before it finished: %+v", got)
+	}
 }

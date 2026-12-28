@@ -257,7 +257,13 @@ func TestPostgresGatewayRetirementRefusesWhileTheGatewayMayStillServe(t *testing
 	stale := h.ready()
 	stale["lastHeartbeatAt"] = h.now - 200_000
 	h.runtime("shared-stale", stale, nil)
-	for _, id := range []string{"shared-assigned", "shared-mounted", "shared-dark", "shared-stale"} {
+	for _, id := range []string{"shared-source", "shared-target"} {
+		h.root(id, nil)
+		h.runtime(id, h.ready(), nil)
+	}
+	h.check(h.db.Journal.CreateOperation(t.Context(), placementRow{"id": "move-1", "kind": "migrate-user", "status": "running", "createdBy": "fixture", "createdAt": 1, "cutoverCommittedAt": 2, "inputUid": "uid-dave",
+		"input": placementRow{"uid": "uid-dave", "fromGatewayId": "shared-source", "toGatewayId": "shared-target"}, "steps": []any{}}))
+	for _, id := range []string{"shared-assigned", "shared-mounted", "shared-dark", "shared-stale", "shared-source", "shared-target"} {
 		t.Run(id, func(t *testing.T) {
 			if status, body := h.call("DELETE", "/gateways/"+id, ""); status != 409 {
 				t.Fatalf("%d %v", status, body)
