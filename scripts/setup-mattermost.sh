@@ -397,7 +397,7 @@ info "Waiting for Mattermost HTTP..."
 MM_READY=false
 for attempt in $(seq 1 24); do
   PING=$(curl -s -o /dev/null -w "%{http_code}" \
-    $PORT_FORWARD_URL/api/v4/system/ping 2>/dev/null || echo "000")
+    "$PORT_FORWARD_URL/api/v4/system/ping" 2>/dev/null || echo "000")
   [[ "$PING" == "200" ]] && { MM_READY=true; break; }
   sleep 5
   info "  Waiting (attempt $attempt/24, status=$PING)..."
