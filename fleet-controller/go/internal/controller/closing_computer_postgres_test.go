@@ -144,7 +144,7 @@ func newClosingFixtureAt(t *testing.T, at time.Time) *closingFixture {
 	env := cleanupTestEnv(srv.URL)
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	maps.Copy(env, map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"})
-	f.d = deploymentReconciler{routinesDir: "../../../../core/src", store: db, vm: f.vm, now: func() time.Time { return time.UnixMilli(f.now) }, namespace: "fixture", releaseEnvironment: "test", runner: f.runner, k8s: kube.NewClient("fixture", f.runner), env: env}
+	f.d = deploymentReconciler{routinesDir: "../../catalogs", store: db, vm: f.vm, now: func() time.Time { return time.UnixMilli(f.now) }, namespace: "fixture", releaseEnvironment: "test", runner: f.runner, k8s: kube.NewClient("fixture", f.runner), env: env}
 
 	f.check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: f.uid, CreatedAt: 1}))
 	f.check(db.Users.Admit(ctx, f.uid, platformstate.AdmitUserInput{Slug: f.slug, Persona: closingRow{"name": "Echo"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
