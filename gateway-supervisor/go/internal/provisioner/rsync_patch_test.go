@@ -125,7 +125,7 @@ func TestIsolatedActivationTakesOverFromShared(t *testing.T) {
 	if asMap(change.Patch["agents"])["ownership"] != "explicit" {
 		t.Fatal("left the roster without an explicit owner")
 	}
-	p.Agents = []map[string]any{{"id": "octogee-bob-coach"}}
+	p.Agents, p.Accounts = []map[string]any{{"id": "octogee-bob-coach"}}, nil
 	if _, err := sharedPatchForTarget(current, p, "", nil); !errors.Is(err, errRefuseStage) {
 		t.Fatalf("activated another user's agent: %v", err)
 	}
