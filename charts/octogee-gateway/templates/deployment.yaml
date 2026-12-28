@@ -121,7 +121,7 @@ spec:
       {{- if $isolatedPod }}
       nodeSelector:
         {{- toYaml $isolatedPodNodeSelector | nindent 8 }}
-      {{- else if $computeClass }}
+      {{- else if and (ne $gatewayClass "shared") $computeClass }}
       nodeSelector:
         cloud.google.com/compute-class: {{ $computeClass | quote }}
       {{- else if .Values.nodeSelector }}

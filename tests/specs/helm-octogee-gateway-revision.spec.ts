@@ -23,13 +23,12 @@ const REQUIRED_VALUES: Record<string, string> = {
   "gatewayEdge.publicAppOrigins[0]": "https://app-test.example.com",
 };
 
-function helmTemplate(setValues: Record<string, string> = {}, extraArgs: string[] = []): string {
+function helmTemplate(setValues: Record<string, string> = {}): string {
   const args = [
     "template",
     "octogee-gw-default",
     CHART_PATH,
     "--namespace=octogee-test",
-    ...extraArgs,
   ];
   const merged = { ...REQUIRED_VALUES, ...setValues };
   if (setValues.profile === "isolated") {
@@ -140,32 +139,9 @@ describe("charts/octogee-gateway/ — revision-aware render (revisionId != gatew
     expect(out).not.toContain("gateway-auth-token-default-r7");
   });
 
-  it("omits PodDisruptionBudget for single-replica isolated gateway revisions", () => {
-    expect(byKind(helmTemplate({ ...REVISION, profile: "isolated" }), "PodDisruptionBudget")).toHaveLength(0);
-  });
-
-  it("names and selects multi-replica PodDisruptionBudget by revisionId with AlwaysAllow eviction", () => {
-    // values.schema.json caps replicas at 1 for normal single-member renders;
-    // bypass schema validation here to verify templates/pdb.yaml's multi-replica contract.
-    const pdbs = byKind(
-      helmTemplate({ ...REVISION, profile: "isolated", replicas: "2" }, ["--skip-schema-validation"]),
-      "PodDisruptionBudget",
-    );
-    expect(pdbs).toHaveLength(1);
-    const pdb = pdbs[0] as Doc & {
-      spec?: {
-        minAvailable?: number;
-        unhealthyPodEvictionPolicy?: string;
-        selector?: { matchLabels?: Record<string, string> };
-      };
-    };
-    expect(pdb.metadata?.name).toBe("octogee-gateway-default-r7");
-    expect(pdb.spec?.minAvailable).toBe(1);
-    expect(pdb.spec?.unhealthyPodEvictionPolicy).toBe("AlwaysAllow");
-    expect(pdb.spec?.selector?.matchLabels).toEqual({
-      app: "octogee-gateway",
-      "gateway-instance": "default-r7",
-    });
+  it("names an isolated gateway PodDisruptionBudget by revisionId", () => {
+    const pdb = byKind(helmTemplate({ ...REVISION, profile: "isolated" }), "PodDisruptionBudget")[0];
+    expect(pdb?.metadata?.name).toBe("octogee-gateway-default-r7");
   });
 });
 

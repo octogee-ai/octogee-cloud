@@ -1,8 +1,4 @@
-{{- $replicas := 1 -}}
-{{- if not (kindIs "invalid" .Values.replicas) -}}
-{{- $replicas = int .Values.replicas -}}
-{{- end -}}
-{{- if and .Values.pdb.enabled (gt $replicas 1) }}
+{{- if .Values.pdb.enabled }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
