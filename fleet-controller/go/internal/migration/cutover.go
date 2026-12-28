@@ -332,7 +332,11 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 				return err
 			}
 		}
-		if err := tx.Users.Patch(ctx, in.UID, map[string]any{"gateway": mirror}, &platformstate.UserFence{Revision: user.Revision, HasGatewayID: true, GatewayID: &in.From}); err != nil {
+		patch := map[string]any{"gateway": mirror}
+		if in.BuilderLease != "" && diskless(state.Target) {
+			maps.Copy(patch, carriedCheckpoints(user, prior, next, state.Target.EphemeralWriter["podUid"]))
+		}
+		if err := tx.Users.Patch(ctx, in.UID, patch, &platformstate.UserFence{Revision: user.Revision, HasGatewayID: true, GatewayID: &in.From}); err != nil {
 			return err
 		}
 		if err := tx.Users.SetFence(ctx, in.UID, "migration", platformstate.Clear, user.Fences.Migration); err != nil {
@@ -358,6 +362,25 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 		}
 		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"cutoverCommittedAt": now, "lastProgressAt": now}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
 	})
+}
+
+// carriedCheckpoints keeps the source's last checkpoints usable for recovery
+// until the target reports its own. A gateway without a disk has no other copy.
+func carriedCheckpoints(u platformstate.PlatformUserRecord, prior, next platformstate.GatewayAssignment, pod any) map[string]any {
+	out := map[string]any{}
+	for field, last := range map[string]map[string]any{"workspaceCheckpoint": u.WorkspaceCheckpoint, "scheduleCheckpoint": u.ScheduleCheckpoint} {
+		epoch, ok := jsonNonNegativeInt64(last["assignmentEpoch"])
+		if !ok || epoch != int64(prior.Epoch) || last["gatewayId"] != prior.GatewayID {
+			continue
+		}
+		carried := maps.Clone(last)
+		carried["gatewayId"], carried["assignmentEpoch"] = next.GatewayID, next.Epoch
+		if field == "scheduleCheckpoint" {
+			carried["podUid"] = pod
+		}
+		out[field] = carried
+	}
+	return out
 }
 
 func jsonNonNegativeInt64(v any) (int64, bool) {
