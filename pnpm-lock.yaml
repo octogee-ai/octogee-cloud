@@ -411,15 +411,6 @@ importers:
       '@octogee/shared':
         specifier: workspace:*
         version: link:../shared
-      '@streamparser/json':
-        specifier: 0.0.26
-        version: 0.0.26
-      google-auth-library:
-        specifier: ^11.4.1
-        version: 11.4.1
-      picocolors:
-        specifier: 1.1.1
-        version: 1.1.1
       tsx:
         specifier: ^4.23.16
         version: 4.23.16
@@ -1355,9 +1346,6 @@ packages:
 
   '@sonarsource/analyzer-commons-configurations@2.31.0-5284':
     resolution: {integrity: sha512-ruk3blMs9BE9RNSp9LPpWZAIjxJmq4Cp00E3cELIHz7Kym3WxdWGRlKOMYLRQ5tJg/de7jN5AtEElY3bGIfTcw==}
-
-  '@streamparser/json@0.0.26':
-    resolution: {integrity: sha512-46597LNFI+MFdUnzX2QJWwmdTRdq0XVD+vVNJTtGVzIrnCuhG9pFo1OAzbNBqci8UJgk/X5KJZ6LcV+y7PTuDQ==}
 
   '@types/body-parser@2.2.0':
     resolution: {integrity: sha512-2xqOfKcCjEVvPzOqRa3Db4+CzY45+urO0ib+EvtV5G8z2SRhjVsEI8C6fXZjd0gLEszk27Z3UTpSgTI5Nh5QTg==}
@@ -3944,8 +3932,6 @@ snapshots:
   '@rolldown/pluginutils@1.1.1': {}
 
   '@sonarsource/analyzer-commons-configurations@2.31.0-5284': {}
-
-  '@streamparser/json@0.0.26': {}
 
   '@types/body-parser@2.2.0':
     dependencies:
