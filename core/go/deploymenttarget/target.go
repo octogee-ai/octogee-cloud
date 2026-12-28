@@ -47,7 +47,6 @@ type Target struct {
 }
 
 type Registry struct {
-	SchemaVersion int
 	ActiveTargets map[string]string
 	Targets       map[string]*Target
 }
@@ -64,22 +63,33 @@ func Load(path string) (*Registry, error) {
 	if err := validate(document); err != nil {
 		return nil, err
 	}
-	var registry Registry
-	if err := json.Unmarshal(raw, &registry); err != nil {
-		return nil, fmt.Errorf("deployment targets manifest at %s: %w", path, err)
+	manifest := document.(object)
+	registry := &Registry{ActiveTargets: map[string]string{}, Targets: map[string]*Target{}}
+	for environment, id := range manifest["activeTargets"].(object) {
+		registry.ActiveTargets[environment] = id.(string)
 	}
-	for id, target := range registry.Targets {
+	for id, entry := range manifest["targets"].(object) {
+		target := &Target{}
+		canonical, err := json.Marshal(knownFields(entry.(object)))
+		if err == nil {
+			err = json.Unmarshal(canonical, target)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("deployment target %s: %w", id, err)
+		}
 		target.ID = id
 		if target.Hosted() {
 			target.KubeContext = "gke_" + target.ClusterProjectID + "_" + target.Region + "_" + target.ClusterName
 		}
+		registry.Targets[id] = target
 	}
-	return &registry, nil
+	return registry, nil
 }
 
 func (r *Registry) Active(environment string) (*Target, error) {
-	target := r.Targets[r.ActiveTargets[environment]]
-	if target == nil {
+	id, active := r.ActiveTargets[environment]
+	target := r.Targets[id]
+	if !active || target == nil {
 		return nil, fmt.Errorf("Unknown deployment environment: %s", environment)
 	}
 	return target, nil

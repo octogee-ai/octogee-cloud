@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -117,6 +118,53 @@ func TestAHostedTargetPrintsTheValuesReleaseAutomationReads(t *testing.T) {
 	}
 	refused(t, edited(t, func(_, prod, _ object) { prod["namespace"] = "example\nregion=elsewhere" }),
 		"namespace contains a newline", "--environment=prod")
+}
+
+func TestOnlyExactFieldNamesAreRead(t *testing.T) {
+	want := printed(t, hostedRegistry, "--environment=prod")
+	// JSON writes keys in order, so each misspelled key comes after the real one.
+	for name, edit := range map[string]func(document, prod, test object){
+		"active targets":  func(document, _, _ object) { document["activetargets"] = object{"prod": "test-central"} },
+		"a target field":  func(_, prod, _ object) { prod["clusterprojectid"] = "example" },
+		"a section":       func(_, prod, _ object) { prod["cloudsql"] = object{"projectId": "example"} },
+		"a section field": func(_, prod, _ object) { prod["kms"].(object)["keyring"] = "other" },
+		"an unchecked network boundary": func(_, prod, _ object) {
+			prod["networkboundary"] = object{"controlPlaneCidr": "0.0.0.0/0"}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := printed(t, edited(t, edit), "--environment=prod"); got != want {
+				t.Errorf("another spelling changed the output:\n%s", got)
+			}
+		})
+	}
+}
+
+func TestATargetNeedsAName(t *testing.T) {
+	registry := edited(t, func(document, _, test object) {
+		unnamed := maps.Clone(test)
+		unnamed["lifecycle"], unnamed["clusterProjectId"], unnamed["customerHostingProjectId"] = "frozen", "example-unnamed", "example-other-hosting"
+		document["targets"].(object)[""] = unnamed
+	})
+	refused(t, registry, "has a target without a name", "--environment=nowhere")
+}
+
+func TestSchemaVersionOneIsReadInAnyNumericSpelling(t *testing.T) {
+	raw, err := os.ReadFile(hostedRegistry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := printed(t, hostedRegistry, "--environment=prod")
+	for _, version := range []string{"1.0", "1e0"} {
+		path := filepath.Join(t.TempDir(), "targets.json")
+		text := strings.Replace(string(raw), `"schemaVersion": 1`, `"schemaVersion": `+version, 1)
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := printed(t, path, "--environment=prod"); got != want {
+			t.Errorf("%s: got %s", version, got)
+		}
+	}
 }
 
 func TestAnInstallWithoutHostedSettingsPrintsOnlyWhatItHas(t *testing.T) {

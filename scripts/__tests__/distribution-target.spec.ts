@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
+import { mkdtempSync, realpathSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
 const distribution = resolve(import.meta.dirname, "../distribution");
@@ -21,6 +23,16 @@ describe("deployment tools for source consumers", () => {
     const answer = run([native], args);
     expect(answer.status, answer.stderr).toBe(status);
     expect(run([process.execPath, resolve(distribution, "deployment-target.mjs")], args)).toEqual(answer);
+  });
+
+  it.each(["absolute", "relative"])("runs through a chain of links with an %s target", (kind) => {
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), "octogee-target-link-")));
+    symlinkSync(kind === "absolute" ? native : relative(directory, native), join(directory, "first"));
+    symlinkSync("first", join(directory, "deployment-target"));
+    symlinkSync(distribution, join(directory, "distribution"));
+    const args = ["--target=test-central"];
+    expect(run([join(directory, "deployment-target")], args)).toEqual(run([native], args));
+    expect(run([join(directory, "distribution/deployment-target.sh")], args)).toEqual(run([native], args));
   });
 
   it("supports strict Bash callers and rejects unrecognized commands", () => {

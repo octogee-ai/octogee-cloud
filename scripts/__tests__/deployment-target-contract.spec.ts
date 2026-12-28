@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -427,5 +427,41 @@ describe("deployment target consumers", () => {
       expect(source(moduleFile), moduleFile).not.toContain("us-central1");
     }
     expect(source("terraform/modules/secrets/main.tf")).toContain("location = var.region");
+  });
+
+  it("prints upgrade commands that stop before Helm when the target values cannot be rendered", () => {
+    const recipes = ["setup-mattermost", "setup-secrets", "teardown-env", "verify-env"].flatMap((name) => {
+      const lines = source(`scripts/${name}.sh`).split("\n");
+      return lines.flatMap((line, helm) => {
+        if (!line.includes("echo") || !/helm upgrade .*octogee .*UMBRELLA_CHART/u.test(line)) return [];
+        const start = lines.findLastIndex((text, index) => index <= helm && text.includes("UMBRELLA_CHART_DIR="));
+        const end = lines.findIndex((text, index) => index >= helm && text.includes("--kube-context"));
+        return [{ name, echoes: lines.slice(start, end + 1).join("\n") }];
+      });
+    });
+    expect(recipes.map(({ name }) => name)).toEqual(["setup-mattermost", "setup-secrets", "teardown-env", "teardown-env", "verify-env"]);
+
+    for (const { name, echoes } of recipes) {
+      const printed = spawnSync("bash", ["-c", echoes], {
+        encoding: "utf8",
+        env: { ...process.env, ENV: "test", TARGET_ID: "test-central", VALUES_FILE: "values.yaml", HELM_VALUES_FILE: "values.yaml", K8S_NAMESPACE: "octogee", NAMESPACE: "octogee", K8S_CONTEXT: "fixture", YELLOW: "", NC: "" },
+      });
+      const recipe = printed.stdout.replace(/^\s*FIX: /u, "");
+      for (const rendered of [false, true]) {
+        const directory = mkdtempSync(resolve(tmpdir(), "octogee-upgrade-recipe-"));
+        const executable = (file: string, body: string) => {
+          mkdirSync(resolve(directory, file, ".."), { recursive: true });
+          writeFileSync(resolve(directory, file), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+        };
+        executable("scripts/distribution/deployment-target.sh", rendered ? "echo 'rendered: values'" : "exit 126");
+        executable("scripts/distribution/render-release-helm-values.sh", "true");
+        executable("scripts/package-umbrella-chart.sh", "echo chart.tgz");
+        executable("bin/helm", 'while [ $# -gt 0 ]; do [ "$1" != -f ] || cat "$2" 2>/dev/null; shift; done; echo upgraded');
+        const run = spawnSync("bash", ["-c", recipe], { cwd: directory, encoding: "utf8", env: { ...process.env, PATH: `${directory}/bin:${process.env.PATH}` } });
+        expect(run.stdout, `${name}: ${run.stderr}`).toBe(rendered ? "rendered: values\nupgraded\n" : "");
+        expect(run.status === 0, name).toBe(rendered);
+        rmSync(directory, { recursive: true });
+      }
+    }
   });
 });

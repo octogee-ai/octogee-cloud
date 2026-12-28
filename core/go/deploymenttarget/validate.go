@@ -26,7 +26,8 @@ var (
 		{"storage", []string{"projectId", "location"}},
 		{"ingress", ingressFields},
 	}
-	projectID = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
+	boundaryFields = []string{"controlPlaneCidr", "privateServicesCidr"}
+	projectID      = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
 )
 
 func record(value any, label string) (object, error) {
@@ -43,6 +44,30 @@ func requireStrings(value object, label string, fields ...string) error {
 		}
 	}
 	return nil
+}
+
+// Struct decoding matches names without regard to case, so only exact names may reach it.
+func knownFields(target object) object {
+	only := func(value object, names ...string) object {
+		out := object{}
+		for _, name := range names {
+			if v, set := value[name]; set {
+				out[name] = v
+			}
+		}
+		return out
+	}
+	fields := only(target, slices.Concat(platformFields, hostedFields, []string{"environment", "lifecycle", "kubeContext", "promotionSourceTargetId", "projectRunnerApiServerEgressCidrs"})...)
+	section := func(name string, names ...string) {
+		if value, ok := target[name].(object); ok {
+			fields[name] = only(value, names...)
+		}
+	}
+	for _, s := range hostedSections {
+		section(s.name, append(slices.Clone(s.fields), "pointInTimeRecoveryEnabled")...)
+	}
+	section("networkBoundary", boundaryFields...)
+	return fields
 }
 
 func validate(document any) error {
@@ -63,6 +88,9 @@ func validate(document any) error {
 	}
 	targets, hosted := map[string]object{}, map[string]object{}
 	for _, id := range slices.Sorted(maps.Keys(entries)) {
+		if id == "" {
+			return errors.New("deployment targets manifest.targets has a target without a name")
+		}
 		target, err := record(entries[id], "deployment target "+id)
 		if err != nil {
 			return err
@@ -150,7 +178,7 @@ func validateHosted(label string, target object) error {
 		if err != nil {
 			return err
 		}
-		return requireStrings(value, label+".networkBoundary", "controlPlaneCidr", "privateServicesCidr")
+		return requireStrings(value, label+".networkBoundary", boundaryFields...)
 	}
 	return nil
 }
