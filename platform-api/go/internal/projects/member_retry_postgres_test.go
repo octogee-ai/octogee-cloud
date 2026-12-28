@@ -154,6 +154,9 @@ func TestPostgresAddDoesNotRestoreATeammateRemovedMeanwhile(t *testing.T) {
 		f.waitForLocks(t, 2)
 	})
 	added := f.send("owner", "POST", "members", `{"slug":"bob"}`)
+	if !slices.Contains(f.host.writes, grantRepository) {
+		t.Fatalf("add returned %d %s before the repository write", added.Code, added.Body)
+	}
 	if got := <-removed; got.Code != 200 {
 		t.Fatalf("remove returned %d %s", got.Code, got.Body)
 	}
