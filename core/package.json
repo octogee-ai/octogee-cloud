@@ -165,10 +165,6 @@
       "types": "./dist/user-account.d.ts",
       "default": "./dist/user-account.js"
     },
-    "./platform-state-user-accounts": {
-      "types": "./dist/platform-state-user-accounts.d.ts",
-      "default": "./dist/platform-state-user-accounts.js"
-    },
     "./sizing-key": {
       "types": "./dist/sizing-key.d.ts",
       "default": "./dist/sizing-key.js"
@@ -458,10 +454,6 @@
       "types": "./dist/shared-source-recovery.d.ts",
       "default": "./dist/shared-source-recovery.js"
     },
-    "./agent-store-inventory": {
-      "types": "./dist/agent-store-inventory.d.ts",
-      "default": "./dist/agent-store-inventory.js"
-    },
     "./auth-profile-store": {
       "types": "./dist/auth-profile-store.d.ts",
       "default": "./dist/auth-profile-store.js"
@@ -565,10 +557,6 @@
     "./model-broker/web-research-error": {
       "types": "./dist/model-broker/web-research-error.d.ts",
       "default": "./dist/model-broker/web-research-error.js"
-    },
-    "./broker-user-snapshot": {
-      "types": "./dist/broker-user-snapshot.d.ts",
-      "default": "./dist/broker-user-snapshot.js"
     }
   },
   "typesVersions": {
@@ -807,9 +795,6 @@
       "gateway-restart-probe": [
         "dist/gateway-restart-probe.d.ts"
       ],
-      "agent-store-inventory": [
-        "dist/agent-store-inventory.d.ts"
-      ],
       "auth-profile-store": [
         "dist/auth-profile-store.d.ts"
       ],
@@ -878,9 +863,6 @@
       ],
       "model-broker/web-research-error": [
         "dist/model-broker/web-research-error.d.ts"
-      ],
-      "broker-user-snapshot": [
-        "dist/broker-user-snapshot.d.ts"
       ]
     }
   },

@@ -180,7 +180,7 @@ func TestBundlesADependencyWithoutRunningItsInstallScript(t *testing.T) {
 func TestPublishesAPluginFromItsCommittedSource(t *testing.T) {
 	const plugin = "octogee-broker-tools"
 	path := "gateway/extensions/platform/" + plugin
-	declared := nodetest.Decode[struct{ Name, Version string }](t, git(t, scripttest.Path(), "show", "HEAD:"+path+"/package.json"))
+	declared := nodetest.Decode[struct{ Name, Version string }](t, nodetest.Git(t, scripttest.Path(), "show", "HEAD:"+path+"/package.json"))
 	owner, _, _ := strings.Cut(strings.TrimPrefix(declared.Name, "@"), "/")
 	release := func(version string, args ...string) (scripttest.Result, string) {
 		tarball := filepath.Join(t.TempDir(), "release.tgz")
@@ -199,7 +199,7 @@ func TestPublishesAPluginFromItsCommittedSource(t *testing.T) {
 			args = append(args, mode)
 		}
 		result, tarball := release(declared.Version, args...)
-		published := result.Succeeded(t).Matching("clawhub --no-input package publish", "--owner "+owner, "--source-commit "+git(t, scripttest.Path(), "rev-parse", "HEAD"),
+		published := result.Succeeded(t).Matching("clawhub --no-input package publish", "--owner "+owner, "--source-commit "+nodetest.Git(t, scripttest.Path(), "rev-parse", "HEAD"),
 			"--source-path "+path, "--source-ref refs/tags/"+plugin+"-v"+declared.Version, mode)
 		if len(published) != 1 || published[0].Has("--dry-run", "--wait") {
 			t.Errorf("published with %v", result.Calls)

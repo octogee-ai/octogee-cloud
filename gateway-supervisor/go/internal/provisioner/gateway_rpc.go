@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1988,17 +1989,23 @@ func (w *wsGatewayRPCClient) AgentsDelete(ctx context.Context, agentID string, d
 	return nil
 }
 
+// A detached agent keeps its store: the receipt must report nothing removed.
+func confirmsDetach(receipt map[string]any, agentID string) bool {
+	purgeFailed, reported := receipt["purgeFailed"]
+	failed, listsFailed := receipt["failed"].([]any)
+	removed, listsRemoved := receipt["removed"].([]any)
+	return receipt["ok"] == true && receipt["agentId"] == agentID &&
+		(!reported || purgeFailed == false) &&
+		listsFailed && len(failed) == 0 && listsRemoved && len(removed) == 0
+}
+
 func (w *wsGatewayRPCClient) AgentsDetach(ctx context.Context, agentID string) error {
 	payload, err := w.call(ctx, "agents.detach", map[string]any{"agentId": agentID}, 0)
 	if err != nil {
 		return err
 	}
-	m, ok := payload.(map[string]any)
-	if !ok || m == nil || m["ok"] != true || m["agentId"] != agentID {
-		return &OpenclawWireError{Code: "invalid-response", Message: "agents.detach did not confirm cleanup"}
-	}
-	if failed, ok := m["failed"].([]any); ok && len(failed) > 0 {
-		return &OpenclawWireError{Code: "invalid-response", Message: "agents.detach reported failed removals"}
+	if receipt, _ := payload.(map[string]any); !confirmsDetach(receipt, agentID) {
+		return &OpenclawWireError{Code: "invalid-response", Message: "agents.detach did not confirm completed store-preserving cleanup"}
 	}
 	return nil
 }
@@ -2017,9 +2024,8 @@ func (w *wsGatewayRPCClient) AgentsDetachMany(ctx context.Context, agentIDs []st
 		return &OpenclawWireError{Code: "invalid-response", Message: "agents.detachMany did not confirm every agent"}
 	}
 	for i, item := range results {
-		rm, ok := item.(map[string]any)
-		if !ok || rm["ok"] != true || rm["agentId"] != agentIDs[i] {
-			return &OpenclawWireError{Code: "invalid-response", Message: "agents.detachMany result mismatch"}
+		if receipt, _ := item.(map[string]any); !confirmsDetach(receipt, agentIDs[i]) {
+			return &OpenclawWireError{Code: "invalid-response", Message: "agents.detachMany did not confirm completed store-preserving cleanup for every agent"}
 		}
 	}
 	return nil
@@ -2038,13 +2044,19 @@ func (w *wsGatewayRPCClient) AgentsRestoreMany(ctx context.Context, agents []Gat
 	if !ok || len(rawList) != len(agents) {
 		return nil, &OpenclawWireError{Code: "invalid-response", Message: "agents.restoreMany receipt length mismatch"}
 	}
+	pending := slices.Clone(agents)
 	out := make([]map[string]any, 0, len(rawList))
 	for _, entry := range rawList {
-		em, ok := entry.(map[string]any)
-		if !ok {
-			return nil, &OpenclawWireError{Code: "invalid-response", Message: "agents.restoreMany returned malformed item"}
+		receipt, _ := entry.(map[string]any)
+		i := slices.IndexFunc(pending, func(agent GatewayRetainedAgentSpec) bool {
+			return receipt["agentId"] == agent.AgentID && receipt["name"] == agent.Name && receipt["workspace"] == agent.Workspace &&
+				receipt["storeId"] == agent.StoreID && receipt["schema"] == agent.Schema
+		})
+		if i < 0 {
+			return nil, &OpenclawWireError{Code: "invalid-response", Message: "agents.restoreMany did not acknowledge the exact retained roster"}
 		}
-		out = append(out, em)
+		pending = slices.Delete(pending, i, i+1)
+		out = append(out, receipt)
 	}
 	return out, nil
 }

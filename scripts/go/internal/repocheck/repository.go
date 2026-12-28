@@ -71,7 +71,7 @@ func (r Repository) exists(file string) bool {
 
 func (r Repository) read(file string) (string, error) {
 	data, err := os.ReadFile(filepath.Join(r.root, file))
-	return string(data), err
+	return strings.ReplaceAll(string(data), "\r\n", "\n"), err
 }
 
 func (r Repository) decode(file string, target any) error {
@@ -107,7 +107,7 @@ const outside = "(outside the repository)"
 
 func reached(from, target string) string {
 	resolved := path.Join(path.Dir(from), target)
-	if resolved == ".." || strings.HasPrefix(resolved, "../") {
+	if path.IsAbs(target) || resolved == ".." || strings.HasPrefix(resolved, "../") {
 		return outside
 	}
 	first, _, _ := strings.Cut(resolved, "/")

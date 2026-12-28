@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -89,26 +88,16 @@ func copyTree(t *testing.T, root string, paths ...string) {
 	}
 }
 
-func git(t *testing.T, directory string, args ...string) string {
-	t.Helper()
-	command := exec.Command("git", append([]string{"-C", directory, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}, args...)...)
-	out, err := command.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %q: %v\n%s", args, err, out)
-	}
-	return strings.TrimSpace(string(out))
-}
-
 func repository(t *testing.T, files map[string]string) (string, string) {
 	t.Helper()
 	root := t.TempDir()
 	for path, content := range files {
 		nodetest.Write(t, filepath.Join(root, path), content, 0o600)
 	}
-	git(t, root, "init", "-q")
-	git(t, root, "add", "-A")
-	git(t, root, "commit", "-qm", "source")
-	return root, git(t, root, "rev-parse", "HEAD")
+	nodetest.Git(t, root, "init", "-q")
+	nodetest.Git(t, root, "add", "-A")
+	nodetest.Git(t, root, "commit", "-qm", "source")
+	return root, nodetest.Git(t, root, "rev-parse", "HEAD")
 }
 
 func carryPatches(t *testing.T) map[string]string {

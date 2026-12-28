@@ -125,7 +125,7 @@ func writeCheckout(t *testing.T, root, scheduler string) {
 func TestRunsEveryDatabaseSuiteOnAPrivateServer(t *testing.T) {
 	run := checkDatabase(t, func(*database) {})
 	run.Succeeded(t)
-	run.Ordered(t, "git init", "corepack pnpm", "--emit-ddl", "--write", "git diff --exit-code", "--maxWorkers=1", "restart", "--maxWorkers=3", "octogee_ci_pin_roll")
+	run.Ordered(t, "git init", "corepack pnpm", "--emit-ddl", "--write", "git diff --exit-code", "npm test --", "octogee_ci_pin_roll")
 	var specs, ran []string
 	err := filepath.WalkDir(scripttest.Path("core/src"), func(path string, _ fs.DirEntry, err error) error {
 		if strings.HasSuffix(path, ".integration.spec.ts") {
@@ -169,17 +169,24 @@ func TestRunsEveryDatabaseSuiteOnAPrivateServer(t *testing.T) {
 	if roles := run.Matching("CREATE ROLE octogee_ci_admin"); len(roles) != 1 || !strings.Contains(roles[0].String(), "NOSUPERUSER NOCREATEDB CREATEROLE") {
 		t.Errorf("the suites run as %v", roles)
 	}
-	if len(run.configs) != 2 || !strings.Contains(run.configs[0], "max_locks_per_transaction = 10\n") || !strings.HasSuffix(run.configs[1], "max_locks_per_transaction = 64\n") || !strings.Contains(run.configs[0], "listen_addresses = ''") {
+	if len(run.configs) != 1 || !strings.Contains(run.configs[0], "max_locks_per_transaction = 64\n") || !strings.Contains(run.configs[0], "listen_addresses = ''") {
 		t.Errorf("the server was configured with %q", run.configs)
 	}
 }
 
 func TestSplitsTheDatabaseSuitesAcrossJobs(t *testing.T) {
-	for only, want := range map[string][2]int{"ts": {2, 0}, "go": {0, 5}, "go-fleet": {0, 1}, "go-other": {0, 4}} {
+	others := []string{"core/go", "gateway-supervisor/go", "llm-broker/go", "platform-api/go"}
+	for only, want := range map[string][]string{"ts": {"core"}, "go": append([]string{"fleet-controller/go"}, others...), "go-fleet": {"fleet-controller/go"}, "go-other": others} {
 		run := checkDatabase(t, func(d *database) { d.args = []string{"--only=" + only} })
 		run.Succeeded(t)
-		if got := [2]int{len(run.Matching("npm test --")), len(run.Matching("go test -race"))}; got != want {
-			t.Errorf("--only=%s ran %v TypeScript and Go suites, want %v", only, got, want)
+		var got []string
+		for _, call := range append(run.Matching("npm test --"), run.Matching("go test -race")...) {
+			got = append(got, strings.TrimPrefix(call.Dir, scripttest.Path()+"/"))
+		}
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Errorf("--only=%s ran the suites of %q, want %q", only, got, want)
 		}
 	}
 	nodetest.Tool(t, "scripts/ci/core-postgres.mjs", scripttest.Script{Args: []string{"--only=none"}}).Refused(t, "Unsupported core-postgres mode: none")
@@ -201,8 +208,12 @@ func TestReportsEveryDatabaseFailureAndStillStopsTheServer(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			run := checkDatabase(t, test.change)
 			run.Refused(t, test.reason)
-			if ran := len(run.Matching("npm test --")) == 2 && len(run.Matching("go test -race")) == 5; ran != test.suites {
-				t.Errorf("the suites ran: %t", ran)
+			want := [2]int{}
+			if test.suites {
+				want = [2]int{1, 5}
+			}
+			if got := [2]int{len(run.Matching("npm test --")), len(run.Matching("go test -race"))}; got != want {
+				t.Errorf("ran %v TypeScript and Go suites, want %v", got, want)
 			}
 			if test.suites {
 				run.Ordered(t, "openclaw-state-pin-roll", "DROP DATABASE IF EXISTS octogee_ci_pin_roll", "DROP ROLE IF EXISTS octogee_ci_gateway")
@@ -214,7 +225,7 @@ func TestReportsEveryDatabaseFailureAndStillStopsTheServer(t *testing.T) {
 func TestStartsTheServerAsPostgresWhenRunByRoot(t *testing.T) {
 	run := checkDatabase(t, func(d *database) { d.user = "0" })
 	run.Succeeded(t)
-	if servers := run.Matching("runuser -u postgres -- /usr/lib/postgresql/16/bin/"); len(servers) != 4 {
+	if servers := run.Matching("runuser -u postgres -- /usr/lib/postgresql/16/bin/"); len(servers) != 3 {
 		t.Errorf("the server commands ran as %v", servers)
 	}
 	run.Ordered(t, "chown -R postgres:postgres", "runuser -u postgres")
@@ -239,7 +250,10 @@ func TestKeepsOnlyACompletePinnedCheckoutInTheCache(t *testing.T) {
 	if left := entries(); len(left) > 0 {
 		t.Errorf("a failed preparation left %q", left)
 	}
-	checkDatabase(t, cached).Succeeded(t)
+	nodetest.Write(t, filepath.Join(cache, pin.SourceSha, "package.json"), "{}", 0o600)
+	if prepared := checkDatabase(t, cached).Succeeded(t); len(prepared.Matching("corepack")) != 1 {
+		t.Error("an incomplete checkout was used")
+	}
 	if got := entries(); !slices.Equal(got, []string{pin.SourceSha}) {
 		t.Errorf("the cache holds %q", got)
 	}

@@ -61,7 +61,7 @@ octogee_load_deployment_target() {
   local helper_dir repo_root output key value
   helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   repo_root="$(cd "$helper_dir/../.." && pwd)"
-  if ! output="$(node "$repo_root/core/dist/resolve-deployment-target.js" "$1")"; then
+  if ! output="$("$repo_root/scripts/distribution/deployment-target.sh" "$1")"; then
     return 1
   fi
   if [ -z "$output" ]; then
@@ -142,7 +142,7 @@ octogee_deployment_target_field() {
   local helper_dir repo_root output value
   helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   repo_root="$(cd "$helper_dir/../.." && pwd)"
-  if ! output="$(node "$repo_root/core/dist/resolve-deployment-target.js" "$1")"; then
+  if ! output="$("$repo_root/scripts/distribution/deployment-target.sh" "$1")"; then
     return 1
   fi
   value="$(printf '%s\n' "$output" | sed -n "s/^$2=//p")"

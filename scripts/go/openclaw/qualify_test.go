@@ -56,11 +56,11 @@ func TestQualifiesTheExactBuildWithEverythingItsStepsRead(t *testing.T) {
 	q := qualifying(t)
 	postgres := []string{"postgres", "--checkout=" + q.checkout, "--source-sha=" + q.commit, "--previous-object=openclaw-fork-12345678.tgz#42", "--previous-sha=" + strings.Repeat("c", 40)}
 	installer := []string{"installer", "--from-pin", "--version=" + version, "--source-sha=" + q.commit}
-	git(t, q.root, "init", "-q")
+	nodetest.Git(t, q.root, "init", "-q")
 	nodetest.Write(t, filepath.Join(q.root, ".gitignore"), "node_modules\n", 0o600)
-	git(t, q.root, "add", "-A")
-	git(t, q.root, "commit", "-qm", "cloud")
-	cloudCommit := git(t, q.root, "rev-parse", "HEAD")
+	nodetest.Git(t, q.root, "add", "-A")
+	nodetest.Git(t, q.root, "commit", "-qm", "cloud")
+	cloudCommit := nodetest.Git(t, q.root, "rev-parse", "HEAD")
 	pinned := map[string]string{"_NEW_OBJECT": "openclaw-fork-aaaaaaaa.tgz", "_NEW_SHA256": hash("a"), "_PREVIOUS_OBJECT": "openclaw-fork-12345678.tgz#42"}
 	for name, test := range map[string]struct {
 		args          []string

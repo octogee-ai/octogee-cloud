@@ -2,6 +2,7 @@ package release
 
 import (
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -38,7 +39,7 @@ func packRelease(t *testing.T, tag string, core object, module string) (scriptte
 		}
 		nodetest.Write(t, filepath.Join(root, name, "package.json"), nodetest.JSON(t, content), 0o600)
 		nodetest.Write(t, filepath.Join(root, name, "module.js"), source, 0o600)
-		nodetest.Write(t, filepath.Join(root, name, "node_modules/.bin/tsc"), "#!/bin/sh\nmkdir -p \"$4\"\ncp module.js \"$4/index.js\"\ntouch \"$4/index.d.ts\"\n[ ! -f stray.js ] || cp stray.js \"$4/index.spec.js\"\n", 0o700)
+		nodetest.Write(t, filepath.Join(root, name, "node_modules/.bin/tsc"), "#!/bin/sh\nmkdir -p \"$4\"\ncp module.js \"$4/index.js\"\ntouch \"$4/index.d.ts\" \"$4/other.js\"\n[ ! -f stray.js ] || cp stray.js \"$4/index.spec.js\"\n", 0o700)
 	}
 	if core["stray"] == true {
 		nodetest.Write(t, filepath.Join(root, "core/stray.js"), "", 0o600)
@@ -111,22 +112,27 @@ func TestPublishesOnlyWhatAnEarlierRunDidNot(t *testing.T) {
 		"charts":  {chartsTool, "helm", charts, "denied: requested access to the resource is denied", "503 unavailable", "show", "push", "oci://ghcr.io/octogee-ai/octogee-cloud/charts", nil},
 	} {
 		t.Run(registry, func(t *testing.T) {
-			publish := func(lookup, refused string) scripttest.Result {
+			held := map[string]bool{"first": true}
+			publish := func(lookup, interrupted string) scripttest.Result {
 				return nodetest.Tool(t, test.tool, scripttest.Script{
 					Args: append([]string{"publish", "--out=" + test.out}, test.args...),
 					Tools: map[string]func(scripttest.Call) scripttest.Reply{test.command: func(call scripttest.Call) scripttest.Reply {
+						artifact := regexp.MustCompile("first|second|third").FindString(call.String())
 						switch {
-						case call.Args[0] == test.look && strings.Contains(call.String(), "first"):
+						case call.Args[0] == test.look && held[artifact]:
 							return scripttest.Out(`"0.4.0"`)
 						case call.Args[0] == test.look:
 							return scripttest.Fail(lookup)
-						case refused != "" && strings.Contains(call.String(), refused):
-							return scripttest.Fail("refused")
+						}
+						held[artifact] = held[artifact] || !call.Has("--dry-run")
+						if artifact == interrupted {
+							return scripttest.Fail("interrupted")
 						}
 						return scripttest.Reply{}
 					}},
 				})
 			}
+			publish(test.broken, "").Refused(t, test.broken).Never(t, test.push)
 			result := publish(test.missing, "").Succeeded(t)
 			result.Never(t, test.push+" first.tgz")
 			result.Ordered(t, test.push+" second.tgz", test.push+" third.tgz")
@@ -135,8 +141,12 @@ func TestPublishesOnlyWhatAnEarlierRunDidNot(t *testing.T) {
 					t.Errorf("published with %s", call)
 				}
 			}
-			publish(test.missing, "second.tgz").Refused(t).Never(t, test.push+" third.tgz")
-			publish(test.broken, "").Refused(t, test.broken).Never(t, test.push)
+			held = map[string]bool{"first": true}
+			publish(test.missing, "second").Refused(t).Never(t, test.push+" third.tgz")
+			retry := publish(test.missing, "").Succeeded(t)
+			if again := len(retry.Matching(test.push+" second.tgz")) > 0; again != (registry == "dry run") || len(retry.Matching(test.push+" third.tgz")) != 1 {
+				t.Errorf("the retry ran %v", retry.Calls)
+			}
 		})
 	}
 }

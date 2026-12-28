@@ -233,7 +233,16 @@ func TestScan(t *testing.T) {
 	if got, want := Refusal(hits), "publish refused by the deny list (1 hits):\n  docs/chart.svg:2 price: \"$5\""; got != want {
 		t.Errorf("refusal %q, want %q", got, want)
 	}
-	if _, _, err := Scan(filepath.Join(root, "missing")); err == nil {
-		t.Error("a missing tree passed")
+	link := filepath.Join(t.TempDir(), "tree")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	if files, linked, err := Scan(link); err != nil || files != 3 || !slices.Equal(linked, hits) {
+		t.Errorf("through a link: %d files, hits %v, error %v", files, linked, err)
+	}
+	for _, empty := range []string{filepath.Join(root, "missing"), t.TempDir()} {
+		if _, _, err := Scan(empty); err == nil {
+			t.Errorf("%s passed", empty)
+		}
 	}
 }

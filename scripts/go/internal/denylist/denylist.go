@@ -231,6 +231,10 @@ func Check(file string, content []byte) []Hit {
 
 // Scan checks every readable file below root except Git data and installed packages.
 func Scan(root string) (files int, hits []Hit, err error) {
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return 0, nil, err
+	}
 	var paths []string
 	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -246,6 +250,9 @@ func Scan(root string) (files int, hits []Hit, err error) {
 	})
 	if err != nil {
 		return 0, nil, err
+	}
+	if len(paths) == 0 {
+		return 0, nil, fmt.Errorf("%s holds no files to check", root)
 	}
 	found, failures, binary := make([][]Hit, len(paths)), make([]error, len(paths)), make([]bool, len(paths))
 	next := make(chan int)

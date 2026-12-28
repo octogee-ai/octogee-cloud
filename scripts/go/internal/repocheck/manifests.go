@@ -3,6 +3,7 @@ package repocheck
 import (
 	"fmt"
 	"maps"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -34,6 +35,7 @@ var (
 	buildOutput     = regexp.MustCompile(`(?:^|/)dist/`)
 	pinnedManager   = regexp.MustCompile(`^pnpm@\d+\.\d+\.\d+$`)
 	releaseAge      = regexp.MustCompile(`(?m)^minimumReleaseAge: (\d+)$`)
+	allowedBuilds   = regexp.MustCompile(`(?m)^allowBuilds:$`)
 	localDependency = regexp.MustCompile(`^(?:file|link|portal):(.+)$`)
 	locks           = []string{"pnpm-lock.yaml", "gateway/isolated-toolchain/package-lock.json", "scripts/ci/clawhub-cli/package-lock.json"}
 	otherRunners    = []string{"jest", "ts-jest", "mocha"}
@@ -59,7 +61,7 @@ func manifests(r Repository) ([]string, error) {
 	} else if minutes, _ := strconv.Atoi(age[1]); minutes < minimumReleaseMinutes {
 		report("pnpm-workspace.yaml installs releases younger than seven days")
 	}
-	if !strings.Contains(workspace, "\nallowBuilds:\n") {
+	if !allowedBuilds.MatchString(workspace) {
 		report("pnpm-workspace.yaml does not name the packages that may run install scripts")
 	}
 
@@ -155,7 +157,7 @@ func serviceBoundary(r Repository) ([]string, error) {
 			return nil, err
 		}
 		for _, source := range copied(dockerfile) {
-			if target, _, _ := strings.Cut(strings.TrimPrefix(source, "./"), "/"); foreign(target) {
+			if target, _, _ := strings.Cut(path.Clean("/" + source)[1:], "/"); foreign(target) {
 				problems = append(problems, fmt.Sprintf("%s/Dockerfile copies %s", service, source))
 			}
 		}

@@ -34,30 +34,27 @@ describe("ensure-namespace-security", () => {
     const temp = mkdtempSync(join(tmpdir(), "octogee-namespace-security-"));
     const bin = join(temp, "bin");
     const log = join(temp, "kubectl.log");
-    const node = join(bin, "node");
+    const targets = join(temp, "targets.json");
     const kubectl = join(bin, "kubectl");
     mkdirSync(bin);
-    writeFileSync(node, `#!/usr/bin/env bash
-printf '%s\n' \
-  'target_id=test-west' \
-  'namespace=octogee-test-west' \
-  'kube_context=gke_octogee_us-west1_octogee-gateway' \
-  'network_policy_enforce_default_deny=true'
-`);
+    const registry = JSON.parse(readFileSync(process.env.OCTOGEE_DEPLOYMENT_TARGETS!, "utf8"));
+    const target = registry.targets["test-central"];
+    target.networkBoundary = { controlPlaneCidr: "172.20.16.16/28", privateServicesCidr: "172.24.0.0/16" };
+    writeFileSync(targets, JSON.stringify(registry));
+    const context = `gke_${target.clusterProjectId}_${target.region}_${target.clusterName}`;
     writeFileSync(kubectl, `#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$KUBECTL_LOG"
-if [[ "$1" != "--context" || "$2" != "gke_octogee_us-west1_octogee-gateway" ]]; then
+if [[ "$1" != "--context" || "$2" != "${context}" ]]; then
   exit 64
 fi
 if [[ "$3" == "get" && "$4" == "namespace" ]]; then
   exit 1
 fi
 `);
-    chmodSync(node, 0o755);
     chmodSync(kubectl, 0o755);
 
     const result = spawnSync("bash", [resolve(__dirname, "../ensure-namespace-security.sh"),
-      "--deployment-target=test-west",
+      "--deployment-target=test-central",
       "--mode=enforce",
     ], {
       encoding: "utf8",
@@ -65,6 +62,7 @@ fi
         ...process.env,
         PATH: `${bin}:${process.env.PATH ?? ""}`,
         KUBECTL_LOG: log,
+        OCTOGEE_DEPLOYMENT_TARGETS: targets,
       },
     });
 
@@ -72,6 +70,6 @@ fi
     const calls = readFileSync(log, "utf8").trim().split("\n");
     expect(calls).toHaveLength(3);
     expect(calls.every((call) =>
-      call.startsWith("--context gke_octogee_us-west1_octogee-gateway "))).toBe(true);
+      call.startsWith(`--context ${context} `))).toBe(true);
   });
 });

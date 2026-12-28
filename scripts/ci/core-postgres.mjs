@@ -10,10 +10,8 @@ function postgresSuites() {
   const specs = globSync("src/**/*.integration.spec.ts", { cwd: join(root, "core") })
     .map(file => file.replaceAll("\\", "/"))
     .sort();
-  const { serial, schemas } = Object.groupBy(specs, file =>
-    /^src\/(agent-store-|held-return-)/.test(file) || file.endsWith("/watch.integration.spec.ts") ? "serial" : "schemas");
-  if (!serial?.length || !schemas?.length) throw new Error("Missing core PostgreSQL integration suites");
-  return { serial, schemas };
+  if (!specs.length) throw new Error("Missing core PostgreSQL integration suites");
+  return specs;
 }
 
 function isValidNativeCheckout(checkout) {
@@ -110,16 +108,12 @@ function parseMode(only) {
   throw new Error(`Unsupported core-postgres mode: ${only}`);
 }
 
-function runTsPostgresSuites({ failures, qualifier, nativeDdlPath, sourceSha, checkout, suites, data, directory, server, bin, connection, socket, env, run }) {
+function runTsPostgresSuites({ failures, qualifier, nativeDdlPath, sourceSha, checkout, suites, directory, bin, connection, socket, env, run }) {
   run(process.execPath, [qualifier, `--ddl=${nativeDdlPath}`, `--source-sha=${sourceSha}`, "--write"], { env });
   recordStepFailure(failures, "Pinned scheduler messages", () => checkPinnedSchedulerMessages(root, checkout));
   recordStepFailure(failures, "Qualified Native catalog drift", () => run("git", ["diff", "--exit-code", "--", "core/src/agent-store-routines.json", "core/src/builder-state-routines.json"]));
-  const integrate = (specs, workers) => recordStepFailure(failures, "PostgreSQL integration failed", () =>
-    run("npm", ["test", "--", ...specs, `--maxWorkers=${workers}`], { cwd: join(root, "core"), env }));
-  integrate(suites.serial, 1);
-  appendFileSync(join(data, "postgresql.conf"), "\nmax_locks_per_transaction = 64\n");
-  server("pg_ctl", ["-D", data, "-l", join(directory, "server.log"), "-m", "fast", "-w", "-t", "30", "restart"]);
-  integrate(suites.schemas, 3);
+  recordStepFailure(failures, "PostgreSQL integration failed", () =>
+    run("npm", ["test", "--", ...suites, "--maxWorkers=3"], { cwd: join(root, "core"), env }));
   recordStepFailure(failures, "PostgreSQL state pin-roll failed", () => runStatePinRollCheck({ bin, connection, directory, socket, checkout, env, run }));
 }
 
@@ -159,7 +153,7 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
     : run(join(bin, command), args);
   const version = run(join(bin, "postgres"), ["--version"], { encoding: "utf8", stdio: "pipe" });
   if (!/^postgres \(PostgreSQL\) 16\./.test(version)) throw new Error("Core CI requires PostgreSQL 16");
-  const suites = runTs ? postgresSuites() : { serial: [], schemas: [] };
+  const suites = runTs ? postgresSuites() : [];
   const directory = mkdtempSync(join(tmpdir(), "oc-pg-"));
   const data = join(directory, "data");
   const socket = join(directory, "socket");
@@ -168,7 +162,7 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
     mkdirSync(socket, { mode: 0o700 });
     if (process.getuid?.() === 0) run("chown", ["-R", "postgres:postgres", directory]);
     server("initdb", ["-D", data, "--username=postgres", "--auth-local=trust", "--auth-host=reject", "--encoding=UTF8", "--no-locale"]);
-    appendFileSync(join(data, "postgresql.conf"), `\nlisten_addresses = ''\nunix_socket_directories = '${socket.replaceAll("'", "''")}'\nunix_socket_permissions = 0700\nfsync = off\nmax_locks_per_transaction = ${runTs ? 10 : 64}\n`);
+    appendFileSync(join(data, "postgresql.conf"), `\nlisten_addresses = ''\nunix_socket_directories = '${socket.replaceAll("'", "''")}'\nunix_socket_permissions = 0700\nfsync = off\nmax_locks_per_transaction = 64\n`);
     server("pg_ctl", ["-D", data, "-l", join(directory, "server.log"), "-w", "-t", "30", "start"]);
     started = true;
     const connection = ["-h", socket, "-U", "postgres", "-v", "ON_ERROR_STOP=1"];
@@ -200,7 +194,7 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
     }));
     env.OCTOGEE_TEST_NATIVE_AGENT_DDL = nativeDdlPath;
     const failures = [];
-    if (runTs) runTsPostgresSuites({ failures, qualifier, nativeDdlPath, sourceSha, checkout, suites, data, directory, server, bin, connection, socket, env, run });
+    if (runTs) runTsPostgresSuites({ failures, qualifier, nativeDdlPath, sourceSha, checkout, suites, directory, bin, connection, socket, env, run });
     if (runGoFleet || runGoOther) runGoPostgresSuites({ failures, env, run, runGoFleet, runGoOther });
     if (failures.length) throw new Error(failures.join("\n"));
   } finally {

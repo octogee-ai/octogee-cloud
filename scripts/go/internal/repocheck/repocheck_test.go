@@ -3,12 +3,13 @@ package repocheck
 import (
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/nodetest"
 )
 
 func problems(t *testing.T, root string) []string {
@@ -45,7 +46,7 @@ func checkout(t *testing.T, changes map[string]string) string {
 		"pnpm-workspace.yaml": "packages:\n  - core\n\nminimumReleaseAge: 10080\n\nallowBuilds:\n  esbuild: true\n",
 		"pnpm-lock.yaml":      "",
 		"osv-scanner.toml":    "",
-		".dockerignore":       "# contexts\n.git\n**/.env\n**/.env.*\n**/secrets\ngha-creds-*.json\n**/dist\n!core/src/\n",
+		".dockerignore":       "# contexts\n.git\n**/dist\n!core/src/\n**/.env\n**/.env.*\n**/secrets\ngha-creds-*.json\n",
 		"AGENTS.md":           "See [the guide](docs/guide.md#start) and [the site](https://example.com).",
 		"docs/guide.md":       "[Back](../AGENTS.md) ![missing](picture.png)\n```\n[sample](nowhere.md)\n```\n",
 
@@ -89,6 +90,16 @@ func TestEachRule(t *testing.T) {
 	if found := problems(t, root); len(found) > 0 {
 		t.Fatalf("a valid checkout is refused:\n%s", strings.Join(found, "\n"))
 	}
+	for _, file := range []string{"pnpm-workspace.yaml", "llm-broker/Dockerfile", ".dockerignore"} {
+		content, err := os.ReadFile(filepath.Join(root, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		windows := checkout(t, map[string]string{file: strings.ReplaceAll(string(content), "\n", "\r\n")})
+		if found := problems(t, windows); len(found) > 0 {
+			t.Errorf("%s with CRLF line ends is refused: %q", file, found)
+		}
+	}
 	long := strings.Repeat("x", 4501)
 	for name, test := range map[string]struct {
 		file, content string
@@ -112,6 +123,7 @@ func TestEachRule(t *testing.T) {
 		"any install script":       {"pnpm-workspace.yaml", "minimumReleaseAge: 10080\n", "dependency manifests: pnpm-workspace.yaml does not name"},
 		"published internal":       {"scripts/package.json", `{"name":"@octogee/scripts","dependencies":{"@octogee/core":"^1.0.0"}}`, "dependency manifests: scripts/package.json dependencies.@octogee/core must be workspace:*"},
 		"outside package":          {"scripts/package.json", `{"name":"@octogee/scripts","dependencies":{"a":"file:../../product/a"}}`, "dependency manifests: scripts/package.json dependencies.a comes from outside"},
+		"absolute package":         {"scripts/package.json", `{"name":"@octogee/scripts","dependencies":{"a":"file:/opt/a"}}`, "dependency manifests: scripts/package.json dependencies.a comes from outside"},
 		"second test runner":       {"scripts/package.json", `{"name":"@octogee/scripts","devDependencies":{"@jest/globals":"1"}}`, "dependency manifests: scripts/package.json devDependencies.@jest/globals adds"},
 		"installed Firebase":       {"scripts/package.json", `{"name":"@octogee/scripts","optionalDependencies":{"firebase-functions":"7"}}`, "dependency manifests: scripts/package.json optionalDependencies.firebase-functions installs"},
 		"required Firebase peer":   {"shared/package.json", `{"name":"@octogee/shared","peerDependencies":{"firebase-admin":"14"}}`, "dependency manifests: shared/package.json peerDependencies.firebase-admin installs"},
@@ -121,13 +133,19 @@ func TestEachRule(t *testing.T) {
 		"committed build output":   {"core/dist/index.js", "", "dependency manifests: core/dist/index.js:"},
 		"service as a package":     {"llm-broker/package.json", `{"name":"@octogee/llm-broker","peerDependencies":{"@octogee/platform-api":"*"}}`, "service boundary: llm-broker/package.json depends on platform-api"},
 		"service in an image":      {"llm-broker/Dockerfile", "FROM scratch\nADD --chown=node core/a ./fleet-controller/go.mod ./\nUSER 1000\n", "service boundary: llm-broker/Dockerfile copies ./fleet-controller/go.mod"},
+		"service in a JSON copy":   {"llm-broker/Dockerfile", "FROM scratch\nCOPY --chown=1 [\"fleet-controller/go.mod\", \"./\"]\nUSER 1000\n", "service boundary: llm-broker/Dockerfile copies fleet-controller/go.mod"},
+		"service by another path":  {"llm-broker/Dockerfile", "FROM scratch\nCOPY core/../fleet-controller/go.mod ./\nUSER 1000\n", "service boundary: llm-broker/Dockerfile copies core/../fleet-controller/go.mod"},
 		"service as a Go module":   {"llm-broker/go/go.mod", "replace example.com/api => ../../platform-api/go\n", "service boundary: llm-broker/go/go.mod replaces a module with platform-api"},
 		"credential in a context":  {".dockerignore", "**/.env\n**/.env.*\ngha-creds-*.json\n", "build context: .dockerignore lets **/secrets"},
 		"credential let back in":   {".dockerignore", "**/.env\n!**/.env\n**/.env.*\n**/secrets\ngha-creds-*.json\n", "build context: .dockerignore lets **/.env into"},
+		"directory let back in":    {".dockerignore", "**/.env\n**/.env.*\n**/secrets\ngha-creds-*.json\n!core/src/\n", "build context: .dockerignore lets **/.env into"},
 		"stale context entry":      {".dockerignore", "**/.env\n**/.env.*\n**/secrets\ngha-creds-*.json\nremoved/**\n", "build context: .dockerignore names removed"},
 		"image without a digest":   {"deploy/Dockerfile", "FROM node:26-slim AS base\nFROM base\n", "images: deploy/Dockerfile builds from node:26-slim without"},
 		"service run as root":      {"llm-broker/Dockerfile", "FROM scratch AS a\nUSER 1000\nFROM scratch\n", "images: llm-broker/Dockerfile does not end as a non-root user"},
 		"service named root":       {"llm-broker/Dockerfile", "FROM scratch\nUSER root\n", "images: llm-broker/Dockerfile does not end as a non-root user"},
+		"root with a group":        {"llm-broker/Dockerfile", "FROM scratch\nUSER 1000\nuser\t root:1000\n", "images: llm-broker/Dockerfile does not end as a non-root user"},
+		"root by number":           {"llm-broker/Dockerfile", "FROM scratch\nUSER 1000\nUSER 0:1000\n", "images: llm-broker/Dockerfile does not end as a non-root user"},
+		"Node for one platform":    {"llm-broker/Dockerfile", "FROM --platform=linux/amd64 node:26" + image + "\nUSER 1000\n", "images: llm-broker/Dockerfile puts Node"},
 		"Node in a Go service":     {"llm-broker/Dockerfile", "FROM node:26" + image + "\nUSER 1000\n", "images: llm-broker/Dockerfile puts Node"},
 		"second npm patch":         {"deploy/build.sh", "patch -p1 < npm-12.2.1.patch", "images: deploy/build.sh patches npm"},
 		"emulator spec":            {"core/src/a.emulator.spec.ts", "", "source conventions: core/src/a.emulator.spec.ts:"},
@@ -182,9 +200,7 @@ func TestServicesWithoutExceptions(t *testing.T) {
 func TestReadsOnlyTrackedFilesOfACheckout(t *testing.T) {
 	root := checkout(t, map[string]string{"core/dist/index.js": "", ".gitignore": "dist\n"})
 	for _, args := range [][]string{{"init", "--quiet"}, {"add", "."}} {
-		if out, err := exec.Command("git", append([]string{"-C", root}, args...)...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %s", args, out)
-		}
+		nodetest.Git(t, root, args...)
 	}
 	if found := problems(t, root); len(found) > 0 {
 		t.Errorf("ignored build output is reported: %v", found)
@@ -203,6 +219,10 @@ func TestIgnoredAdvisories(t *testing.T) {
 		"longer than 60 days":   {valid + entry(`id = "GHSA-2"`, "2026-09-23", "tracking #1"), "more than 60 days"},
 		"impossible date":       {entry(`id = "GHSA-1"`, "2026-13-40", "tracking #1"), "no valid ignoreUntil"},
 		"no advisory":           {entry("", "2026-08-24", "tracking #1"), "has no id"},
+		"blank advisory":        {entry(`id = "  "`, "2026-08-24", "tracking #1"), "has no id"},
+		"spaced table":          {"[[ IgnoredVulns ]]\nid = \"GHSA-1\"\nreason = \"#1\"\n", "no valid ignoreUntil"},
+		"inline table":          {`IgnoredVulns = [{ id = "GHSA-1" }]`, "its own [[IgnoredVulns]] table"},
+		"commented out":         {"# [[IgnoredVulns]]\n", ""},
 		"no issue":              {entry(`id = "GHSA-1"`, "2026-08-24", "later"), "cites an issue"},
 		"id from another entry": {"[[IgnoredVulns]]\nignoreUntil = 2026-08-24\nreason = \"#1\"\n" + valid, "has no id"},
 	} {

@@ -13,20 +13,20 @@ use Node built-ins. `control-plane.mjs` reads a Terraform variable with
 
 ## Deployment
 
-Build `@octogee/core` and its dependencies first. Set `OCTOGEE_DEPLOYMENT_TARGETS`
+These commands need Go 1.27. Set `OCTOGEE_DEPLOYMENT_TARGETS`
 to the absolute path of your installation registry. From this checkout, try
 the following with an environment or target defined in the registry.
 
 ```bash
-node scripts/distribution/deployment-target.mjs --check
-node scripts/distribution/deployment-target.mjs --environment=test --reject-candidate-target --format=json
-node scripts/distribution/deployment-target.mjs --helm --target=test-central
+scripts/distribution/deployment-target.sh --check
+scripts/distribution/deployment-target.sh --environment=test --reject-candidate-target --format=json
+scripts/distribution/deployment-target.sh --helm --target=test-central
 ```
 
 The default resolver output is one `key=value` per line. Use the candidate
 guard in build or release automation. The Helm renderer requires a hosted
-target. For programmatic use, import `@octogee/core/resolve-deployment-target`
-or `@octogee/core/render-deployment-target-helm-values`.
+target. `deployment-target.mjs` takes the same arguments and needs a built
+`@octogee/core`; it goes away once products call `deployment-target.sh`.
 
 In Bash, source `scripts/distribution/deployment.sh`. Use `octogee_load_deployment_target`
 to populate the target variables, or `octogee_deployment_target_field` to

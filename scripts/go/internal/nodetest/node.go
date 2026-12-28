@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
@@ -43,6 +45,18 @@ func Tool(t testing.TB, path string, run scripttest.Script) scripttest.Result {
 func Preload(t testing.TB, source string) string {
 	t.Helper()
 	return "--import=" + File(t, "preload.mjs", source)
+}
+
+// Git runs git in directory, whatever repository or index the caller's environment selects.
+func Git(t testing.TB, directory string, args ...string) string {
+	t.Helper()
+	command := exec.Command("git", append([]string{"-C", directory, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}, args...)...)
+	command.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool { return strings.HasPrefix(entry, "GIT_") })
+	out, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %q: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // File writes content to a new temporary directory and returns its path.

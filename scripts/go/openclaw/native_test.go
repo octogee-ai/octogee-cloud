@@ -14,7 +14,7 @@ func TestAppliesCarryPatchesInOrderAndOnlyOnce(t *testing.T) {
 	patch := func(file, to string) string {
 		root, _ := repository(t, source)
 		nodetest.Write(t, filepath.Join(root, file), to, 0o600)
-		return git(t, root, "diff") + "\n"
+		return nodetest.Git(t, root, "diff") + "\n"
 	}
 	patches, record := t.TempDir(), filepath.Join(t.TempDir(), "record.json")
 	first, second := patch("b.txt", "B\n"), patch("a.txt", "A\n")

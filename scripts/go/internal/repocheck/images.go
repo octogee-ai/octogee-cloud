@@ -1,6 +1,7 @@
 package repocheck
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
@@ -11,11 +12,13 @@ var (
 	dockerfiles  = regexp.MustCompile(`(?:^|/)Dockerfile(?:\.[^/]+)?$|\.Dockerfile$`)
 	continuation = regexp.MustCompile(`\\\n`)
 	fromLine     = regexp.MustCompile(`(?i)^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?$`)
+	userLine     = regexp.MustCompile(`(?i)^USER\s+([^\s:]+)`)
+	rootUser     = regexp.MustCompile(`^(?:root|0+)?$`)
 	copyLine     = regexp.MustCompile(`(?i)^(?:COPY|ADD)\s+(.*)$`)
 	digest       = regexp.MustCompile(`@sha256:[a-f0-9]{64}$`)
 	npmPatch     = regexp.MustCompile(`(?:patch|git apply)\b[^\n]*npm-(?:[\d.]+|\$\{?NPM_PACKAGE_VERSION\}?)\.patch`)
 	buildCode    = regexp.MustCompile(`(?:^|/)Dockerfile(?:\.[^/]+)?$|\.(?:sh|mjs|js|ts|ya?ml)$`)
-	nodeRuntime  = regexp.MustCompile(`(?im)^FROM node:|\b(?:pnpm|npm) (?:ci|install)\b|node_modules|NODE_BASE_IMAGE`)
+	nodeRuntime  = regexp.MustCompile(`(?im)^FROM\s+(?:--\S+\s+)*node:|\b(?:pnpm|npm) (?:ci|install)\b|node_modules|NODE_BASE_IMAGE`)
 	rolling      = []string{"archlinux:base", "archlinux:base-devel"}
 	npmPatchers  = []string{"docker/octogee-node-base/Dockerfile", "gateway/openclaw-tarball/pack-fork-tarball.sh"}
 )
@@ -38,6 +41,12 @@ func copied(dockerfile string) []string {
 			continue
 		}
 		words := slices.DeleteFunc(strings.Fields(match[1]), func(word string) bool { return strings.HasPrefix(word, "--") })
+		if rest := strings.Join(words, " "); strings.HasPrefix(rest, "[") {
+			words = nil
+			if json.Unmarshal([]byte(rest), &words) != nil {
+				continue
+			}
+		}
 		if len(words) > 1 {
 			sources = append(sources, words[:len(words)-1]...)
 		}
@@ -57,8 +66,8 @@ func images(r Repository) ([]string, error) {
 		}
 		stages, user := []string{"scratch"}, ""
 		for _, line := range instructions(source) {
-			if name, found := strings.CutPrefix(line, "USER "); found {
-				user = name
+			if named := userLine.FindStringSubmatch(line); named != nil {
+				user = named[1]
 			}
 			stage := fromLine.FindStringSubmatch(line)
 			if stage == nil {
@@ -74,7 +83,7 @@ func images(r Repository) ([]string, error) {
 		if !slices.Contains(services, service) || file != service+"/Dockerfile" {
 			continue
 		}
-		if user == "" || user == "root" || strings.HasPrefix(user, "0") {
+		if rootUser.MatchString(user) {
 			problems = append(problems, file+" does not end as a non-root user")
 		}
 		if service != "platform-api" && nodeRuntime.MatchString(source) {
@@ -109,8 +118,14 @@ func buildContext(r Repository) ([]string, error) {
 			entries = append(entries, line)
 		}
 	}
+	included := 0
+	for i, entry := range entries {
+		if strings.HasPrefix(entry, "!") {
+			included = i
+		}
+	}
 	for _, credential := range credentials {
-		if !slices.Contains(entries, credential) || slices.Contains(entries, "!"+credential) {
+		if !slices.Contains(entries[included:], credential) {
 			problems = append(problems, ".dockerignore lets "+credential+" into image builds")
 		}
 	}

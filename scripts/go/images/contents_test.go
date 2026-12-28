@@ -76,6 +76,9 @@ func TestScansEveryPublishedImageByDigest(t *testing.T) {
 			if scans := result.Matching("image --image-src remote"); len(scans) != len(test.images)+1 {
 				t.Errorf("%d scans for %d images", len(scans), len(test.images))
 			}
+			if len(result.Matching("--vex scripts/ci/vex/gateway-debian-backports.openvex.json --show-suppressed", "/octogee-gateway@"+test.digest)) != 1 {
+				t.Error("the Gateway was not scanned with its own exceptions")
+			}
 			if !strings.Contains(summary, "octogee-gateway@"+test.digest+"` with VEX | 0 | 0 | 0 | 1 | 0 |") {
 				t.Errorf("the adjusted Gateway findings are missing:\n%s", summary)
 			}
