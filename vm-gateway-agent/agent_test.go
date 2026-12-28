@@ -6513,7 +6513,7 @@ func (d *fakeImageDisk) request(_ context.Context, method, reqPath string, _ any
 	image := strings.TrimPrefix(parsed.Path, "/images/")
 	missing := &DockerResponse{Status: 404, Body: map[string]any{"message": "No such image"}}
 	switch {
-	case strings.HasSuffix(parsed.Path, "/wait") && d.initExit != 0:
+	case strings.HasSuffix(parsed.Path, "/wait") && !strings.Contains(parsed.Path, metadataBlockContainer) && d.initExit != 0:
 		return &DockerResponse{Status: 200, Body: map[string]any{"StatusCode": d.initExit}}, true, nil
 	case strings.HasSuffix(parsed.Path, "/logs"):
 		return &DockerResponse{Status: 200, Body: ""}, true, nil

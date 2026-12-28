@@ -118,6 +118,7 @@ type VmAgentDeps struct {
 	tokenCache             BrokerTokenCache
 	scratchCache           ScratchPermissionCache
 	hostDirCache           hostDirPermissionCache
+	metadataBlocked        bool
 	tokenWriteMu           sync.Mutex
 	activeTokenBundle      *GatewayVmRuntimeBundle
 	tokenBundleEpoch       uint64
@@ -3456,6 +3457,9 @@ func ConvergeOnce(
 	}
 	next, err := refreshTokensIfDue(ctx, deps, bundle, state, deps.Now(), tokenRefresher)
 	if err != nil {
+		return state, err
+	}
+	if err := EnsureMetadataBlock(ctx, deps); err != nil {
 		return state, err
 	}
 	running := make([]*ContainerInspection, len(bundle.Containers))
