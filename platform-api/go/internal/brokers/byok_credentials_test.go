@@ -54,6 +54,27 @@ func TestExpiredClaudeSsoCredentialDetection(t *testing.T) {
 	}
 }
 
+func TestGatewayReadsItsOwnersKeyForEveryKeyProvider(t *testing.T) {
+	base, ctx := usageTestFixture("isolated", "User1")
+	secrets := &credTestSecrets{values: map[string]string{"byok-alice-google": "wrong", "byok-eve-openai": "wrong"}}
+	providers := []string{"openai", "anthropic", "openrouter", "grok", "minimax", "openai-compatible"}
+	for _, provider := range providers {
+		secrets.values["byok-alice-"+provider] = provider + "-key"
+	}
+	h := NewByokBrokerHandler(ByokBrokerDeps{Store: base, Secrets: secrets})
+	for _, provider := range providers {
+		status, _, body := postJSONMap(t, h, ctx, "/api-key", `{"id":"byok-alice-`+provider+`"}`)
+		if status != http.StatusOK || body["value"] != provider+"-key" {
+			t.Errorf("%s: status=%d body=%v", provider, status, body)
+		}
+	}
+	for id, want := range map[string]int{"byok-alice-google": http.StatusBadRequest, "byok-eve-openai": http.StatusForbidden} {
+		if status, _, body := postJSONMap(t, h, ctx, "/api-key", `{"id":"`+id+`"}`); status != want {
+			t.Errorf("%s: status=%d body=%v, want %d", id, status, body, want)
+		}
+	}
+}
+
 func TestByosubCredOmitsExpiredClaudeSso(t *testing.T) {
 	base, ctx := usageTestFixture("isolated", "User1")
 	base.roots["gw1"] = &platformstate.GatewayRoot{

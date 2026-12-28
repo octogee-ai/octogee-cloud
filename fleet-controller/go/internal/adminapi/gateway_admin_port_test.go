@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
 type gatewayPortHarness struct {
@@ -17,6 +19,16 @@ type gatewayPortHarness struct {
 	provisioned  []string
 	provisionErr error
 	account      string
+	builds       ReleaseAuthority
+}
+
+type onlyBuild ResolvedGatewayRelease
+
+func (b *onlyBuild) ResolveBySourceSHA(_ context.Context, sha string) (*ResolvedGatewayRelease, error) {
+	if sha != b.SourceSHA {
+		return nil, errors.New("no build for " + sha)
+	}
+	return (*ResolvedGatewayRelease)(b), nil
 }
 
 func newGatewayPortHarness(t *testing.T) *gatewayPortHarness {
@@ -28,6 +40,7 @@ func (h *gatewayPortHarness) call(method, path, body string) (int, map[string]an
 	h.t.Helper()
 	server := NewServer(ServerDeps{Store: h.db, Now: func() time.Time { return time.UnixMilli(h.now) },
 		GatewayServiceAccount: h.account,
+		ReleaseAuthority:      h.builds,
 		PlatformArtifact:      map[string]any{"imageRepository": "registry.example/gateway", "imageTag": "platform-build"},
 		ProvisionGatewayAuthSecret: func(_ context.Context, id, account string) error {
 			h.provisioned = append(h.provisioned, id+"|"+account)
@@ -260,5 +273,72 @@ func TestPostgresGatewayRetirementRefusesWhileTheGatewayMayStillServe(t *testing
 				}
 			}
 		})
+	}
+}
+
+func TestPostgresGatewayWritesRefuseFieldsTheyDoNotTake(t *testing.T) {
+	h := newGatewayPortHarness(t)
+	h.root("shared-canary", nil)
+	h.release("shared-canary", 1, "abc1234")
+	for _, field := range []string{
+		`"imageRepository":"registry.example/other"`, `"imageTag":"latest"`, `"byosub":{"openai":{"secretName":"key"}}`,
+		`"persistence":{"enabled":true}`, `"ownerUid":"uid-new"`, `"sizingTier":"m"`,
+	} {
+		if status, body := h.call("POST", "/gateways", `{"gatewayId":"shared-new",`+field+`}`); status != 400 || h.gateway("shared-new") != nil {
+			t.Errorf("create with %s: %d %v", field, status, body)
+		}
+		status, body := h.call("PATCH", "/gateways/shared-canary", `{"desiredStatus":"paused",`+field+`}`)
+		if root := h.gateway("shared-canary"); status != 400 || root.DesiredStatus != "running" || root.UpdatedBy != "fixture" {
+			t.Errorf("patch with %s: %d %v, status %s", field, status, body, root.DesiredStatus)
+		}
+	}
+	if status, body := h.call("POST", "/gateways", `{"gatewayId":"shared-canary"}`); status != 409 {
+		t.Errorf("a taken gateway id: %d %v", status, body)
+	}
+	if len(h.provisioned) != 0 {
+		t.Errorf("refused creation provisioned %v", h.provisioned)
+	}
+}
+
+func TestPostgresANamedBuildIsLookedUpAndInstalled(t *testing.T) {
+	h := newGatewayPortHarness(t)
+	sha, other := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	if status, body := h.call("GET", "/gateway-releases/"+sha, ""); status != 503 {
+		t.Errorf("lookup without a registry: %d %v", status, body)
+	}
+	image := map[string]any{"imageRepository": "registry.example/gateway", "imageTag": "named-build"}
+	h.builds = &onlyBuild{SourceSHA: sha, ManifestDigest: "sha256:" + strings.Repeat("0", 64), OpenClawVersion: "2026.12.13", Payload: image, Artifact: image, PayloadHash: helm.CanonicalFingerprint(image)}
+	if status, body := h.call("GET", "/gateway-releases/"+sha, ""); status != 200 || body["sourceSha"] != sha || body["openclawVersion"] != "2026.12.13" || body["payloadHash"] != helm.CanonicalFingerprint(image) || !reflect.DeepEqual(body["payload"], image) {
+		t.Errorf("lookup: %d %v", status, body)
+	}
+	if status, body := h.call("GET", "/gateway-releases/"+other, ""); status != 404 {
+		t.Errorf("unknown build: %d %v", status, body)
+	}
+
+	automatic := func(source string) string {
+		return `{"gatewayId":"shared-cccccccccccc","reason":"minimum-replicas","sourceSha":"` + source + `","automationState":{"expectedSequence":null,"replacements":[]}}`
+	}
+	for body, path := range map[string]string{
+		automatic("short"): "/shared-gateways", automatic(other): "/shared-gateways", `{"gatewayId":"shared-named","sourceSha":"` + other + `"}`: "/gateways",
+	} {
+		if status, out := h.call("POST", path, body); status < 400 {
+			t.Errorf("%s: %d %v", body, status, out)
+		}
+	}
+	for id, request := range map[string][2]string{
+		"shared-cccccccccccc": {"/shared-gateways", automatic(sha)},
+		"shared-named":        {"/gateways", `{"gatewayId":"shared-named","sourceSha":"` + sha + `"}`},
+	} {
+		if h.gateway(id) != nil {
+			t.Fatalf("a refused build created %s", id)
+		}
+		if status, out := h.call("POST", request[0], request[1]); status != 202 {
+			t.Fatalf("%s: %d %v", id, status, out)
+		}
+		release, err := h.db.Gateways.GetRelease(t.Context(), id, 1)
+		h.check(err)
+		if release == nil || !reflect.DeepEqual(release.Payload, image) || release.PayloadHash != helm.CanonicalFingerprint(image) {
+			t.Errorf("%s installs %+v", id, release)
+		}
 	}
 }

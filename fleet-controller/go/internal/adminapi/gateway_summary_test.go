@@ -58,6 +58,19 @@ func TestGatewaySummaryProjection(t *testing.T) {
 	}
 }
 
+func TestGatewaySummaryBeforeTheFirstHeartbeat(t *testing.T) {
+	entry := map[string]any{}
+	root := platformstate.GatewayRoot{GatewayID: "shared-new", GatewayClass: "shared", DesiredStatus: "running", CreatedBy: "operator"}
+	rt := platformstate.FleetRegistryRecord{Helm: map[string]any{"imageTag": "0bf497e-oc2026.7.2", "replicas": 1}}
+	enrichGatewaySummary(entry, root, rt, nil, nil, 1770000000000)
+	for key, want := range map[string]any{"status": "booting", "imageTag": "0bf497e-oc2026.7.2", "version": "0bf497e-oc2026.7.2", "openclawVersion": "2026.7.2",
+		"lastHeartbeatAt": nil, "heartbeatAgeMs": nil, "startedAt": nil, "uptimeMs": nil, "lastError": nil, "mountedCount": 0} {
+		if got, set := entry[key]; !set || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s got %#v want %#v", key, got, want)
+		}
+	}
+}
+
 // Totals round after adding unrounded storage.
 func TestGatewaySummaryPricing(t *testing.T) {
 	for _, tc := range []struct {

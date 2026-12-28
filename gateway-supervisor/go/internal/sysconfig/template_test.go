@@ -6,7 +6,6 @@ import (
 	"os"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -57,9 +56,15 @@ func TestShippedTemplatesStartEmptyWithTheChatDefaults(t *testing.T) {
 	if err := json.Unmarshal(raw, &catalog); err != nil {
 		t.Fatal(err)
 	}
-	efforts := map[string]string{}
+	const glm = "platform-openrouter/z-ai/glm-5.2"
+	var effort string
 	for _, entry := range catalog {
-		efforts[entry.Ref] = entry.DefaultReasoningEffort
+		if entry.Ref == glm {
+			effort = entry.DefaultReasoningEffort
+		}
+	}
+	if effort == "" {
+		t.Fatalf("the catalog has no default reasoning effort for %s", glm)
 	}
 	for class, template := range shippedTemplates(t) {
 		for path, want := range map[string]any{
@@ -67,28 +72,20 @@ func TestShippedTemplatesStartEmptyWithTheChatDefaults(t *testing.T) {
 			"channels.mattermost.defaultAccount": absentSentinel, "channels.mattermost.replyToMode": absentSentinel,
 			"agents.defaults.model": absentSentinel, "agents.defaults.subagents.model": absentSentinel,
 			"agents.defaults.typingMode": "instant", "agents.defaults.verboseDefault": "off",
-			"channels.mattermost.streaming.preview.toolProgress": true, "channels.mattermost.streaming.progress.toolProgress": true,
+			"channels.mattermost.streaming": map[string]any{"preview": map[string]any{"toolProgress": true}, "progress": map[string]any{"toolProgress": true}},
+			"meta.migrations": map[string]any{
+				"modelPolicyAllowlist": true, "skillLibraryToolSplit": true, "skillWorkshopPlugin": true, "utilityModelSeparation": true, "webhookListeners": true,
+			},
+			"agents.defaults.models": map[string]any{
+				"platform-openrouter/deepseek/deepseek-v4-pro": map[string]any{"alias": "deepseek"},
+				glm:                           map[string]any{"alias": "glm", "params": map[string]any{"thinking": effort}},
+				"anthropic/claude-sonnet-4-6": map[string]any{"alias": "sonnet", "params": map[string]any{"cacheRetention": "short"}},
+				"anthropic/claude-haiku-4-5":  map[string]any{"alias": "haiku", "params": map[string]any{"cacheRetention": "short"}},
+			},
 		} {
 			if got := readPath(template, path); !reflect.DeepEqual(got, want) {
 				t.Errorf("%s template has %s = %v, want %v", class, path, got, want)
 			}
-		}
-		aliases := map[string]string{}
-		for ref, entry := range readPath(template, "agents.defaults.models").(map[string]any) {
-			aliases[entry.(map[string]any)["alias"].(string)] = ref
-			if !strings.HasPrefix(ref, "platform-") {
-				continue
-			}
-			effort, listed := efforts[ref]
-			if !listed {
-				t.Errorf("%s template offers %s, which the catalog does not have", class, ref)
-			}
-			if params, _ := entry.(map[string]any)["params"].(map[string]any); params["thinking"] != nil && params["thinking"] != effort {
-				t.Errorf("%s template sets %s to %v thinking, the catalog to %q", class, ref, params["thinking"], effort)
-			}
-		}
-		if got := slices.Sorted(maps.Keys(aliases)); !slices.Equal(got, []string{"deepseek", "glm", "haiku", "sonnet"}) {
-			t.Errorf("%s template has model aliases %v", class, got)
 		}
 	}
 }
@@ -96,22 +93,26 @@ func TestShippedTemplatesStartEmptyWithTheChatDefaults(t *testing.T) {
 func TestIsolatedTemplateKeepsTheSharedWiringWithoutTheHostFences(t *testing.T) {
 	templates := shippedTemplates(t)
 	shared, isolated := templates["shared"], templates["isolated"]
-	for _, path := range []string{"tools.elevated", "tools.fs", "tools.deny", "tools.exec", "tools.subagents", "commands.bash", "commands.config", "commands.mcp", "commands.plugins", "commands.debug", "cron", "skills"} {
+	for _, path := range []string{"commands.bash", "commands.config", "commands.mcp", "commands.plugins", "commands.debug", "cron", "skills"} {
 		if got := readPath(isolated, path); got != any(absentSentinel) {
 			t.Errorf("isolated template keeps the Shared fence %s = %v", path, got)
 		}
 	}
-	for path, want := range map[string]any{"gateway.terminal.enabled": true, "tools.sessions.visibility": "agent", "browser.enabled": false, "plugins.entries.browser.enabled": false} {
-		if got := readPath(isolated, path); got != want {
+	for path, want := range map[string]any{
+		"tools": map[string]any{
+			"profile": readPath(shared, "tools.profile"), "web": readPath(shared, "tools.web"), "sessions": map[string]any{"visibility": "agent"},
+			"alsoAllow": slices.Concat([]any{"memory_search", "memory_get"}, readPath(shared, "tools.alsoAllow").([]any), []any{"browser"}),
+		},
+		"plugins.allow":                  slices.Concat(readPath(shared, "plugins.allow").([]any), []any{"codex", "browser"}),
+		"plugins.entries.browser":        map[string]any{"enabled": false},
+		"plugins.entries.skill-workshop": map[string]any{"enabled": true},
+		"gateway.terminal":               map[string]any{"enabled": true},
+		"browser": map[string]any{
+			"enabled": false, "defaultProfile": "openclaw", "headless": true, "noSandbox": true, "evaluateEnabled": true, "executablePath": "/usr/bin/chromium",
+		},
+	} {
+		if got := readPath(isolated, path); !reflect.DeepEqual(got, want) {
 			t.Errorf("isolated template has %s = %v, want %v", path, got, want)
-		}
-	}
-	for _, list := range []string{"plugins.allow", "tools.alsoAllow"} {
-		allowed := readPath(isolated, list).([]any)
-		for _, name := range readPath(shared, list).([]any) {
-			if !slices.Contains(allowed, name) {
-				t.Errorf("isolated template lacks %v in %s", name, list)
-			}
 		}
 	}
 	for _, template := range templates {

@@ -10,7 +10,7 @@
   "scripts": {
     "build": "cd go && CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o ../dist/llm-broker .",
     "start": "./dist/llm-broker",
-    "test": "cd go && go test -race -timeout 60s ./...",
+    "test": "cd go && go test -race -count=1 -timeout 60s ./...",
     "typecheck": "cd go && test -z \"$(gofmt -l .)\" && go vet ./..."
   }
 }
