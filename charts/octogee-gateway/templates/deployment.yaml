@@ -190,21 +190,22 @@ spec:
             - -c
             - |
               set -eu
+              {{- /* The VM agent prepares volume ownership and starts init as the runtime user. */}}
+              {{- if not $vmIsolated }}
               chown 1000:1000 /home/node
               chmod 0755 /home/node
-              {{- if $x11Desktop }}
-              chown 1000:1000 /run/user/1000
-              chmod 0700 /run/user/1000
-              {{- end }}
               exec setpriv --reuid=1000 --regid=1000 --keep-groups sh -c '
                 set -eu
+              {{- end }}
                 cp -rn /etc/skel/. /home/node/
                 mkdir -p /home/node/.npm-cache
                 {{- if $vmIsolated }}
                 /octogee/gateway/bundled-entrypoint-runner.sh /octogee/scripts/entrypoints/prepare-project-storage.ts
                 {{- end }}
                 install -m 0500 /octogee/scripts/secret-resolver.mjs /octogee-secret-resolver/secret-resolver.mjs
+              {{- if not $vmIsolated }}
               '
+              {{- end }}
           env:
             {{- if $vmIsolated }}
             - name: GATEWAY_ID
