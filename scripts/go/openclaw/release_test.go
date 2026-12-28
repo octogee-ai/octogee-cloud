@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -149,7 +150,7 @@ func publish(t *testing.T, change func(*build, *cloud)) publication {
 	before := nodetest.Read(t, filepath.Join(root, pinFile))
 	checkout, commit := repository(t, map[string]string{".gitignore": "dist\n", "package.json": "{}"})
 	source := build{pluginCommit: commit, pluginVersion: version, manifest: object{"mode": "aot", "openclaw": object{"commit": commit, "version": version}, "carryPatches": carryPatches(t)}}
-	remote := cloud{catalog: `console.log(JSON.stringify({ changed: [] }));`, stored: map[string]string{}}
+	remote := cloud{catalog: `echo "{\"arguments\":\"$*\"}"`, stored: map[string]string{}}
 	change(&source, &remote)
 	info := func(sha string) string { return nodetest.JSON(t, object{"commit": sha}) }
 	built := commit
@@ -160,8 +161,7 @@ func publish(t *testing.T, change func(*build, *cloud)) publication {
 	if source.dirty {
 		nodetest.Write(t, filepath.Join(checkout, "package.json"), `{"changed":true}`, 0o600)
 	}
-	nodetest.Write(t, filepath.Join(root, "shared/dist/server/model-catalog-sync.js"), "", 0o600)
-	nodetest.Write(t, filepath.Join(root, "shared/refresh-model-catalog.mjs"), remote.catalog, 0o600)
+	nodetest.Write(t, filepath.Join(root, "scripts/ops/refresh-models.sh"), "#!/bin/sh\n"+remote.catalog, 0o700)
 
 	packed := func(sha, version string) string {
 		return archive(t, member{name: "package/dist/build-info.json", content: info(sha)}, member{name: "package/package.json", content: nodetest.JSON(t, object{"version": version})})
@@ -251,6 +251,9 @@ func TestPublishesABuildOnceAndPinsWhatTheMirrorServes(t *testing.T) {
 	if nodetest.JSON(t, pin["aotCarryPatches"]) != nodetest.JSON(t, carryPatches(t)) {
 		t.Error("the pin does not record the carry patches")
 	}
+	if !regexp.MustCompile(`"arguments": "--json --openclaw-checkout=/\S+ --today=\d{4}-\d\d-\d\d"`).MatchString(published.Stdout) {
+		t.Errorf("the model catalog was not refreshed from this checkout: %s", published.Stdout)
+	}
 	for _, name := range published.files {
 		uploads := published.Matching("storage cp", bucket+name)
 		uploads = slices.DeleteFunc(uploads, func(call scripttest.Call) bool { return !strings.HasSuffix(call.String(), bucket+name) })
@@ -275,13 +278,13 @@ func TestPublishesABuildOnceAndPinsWhatTheMirrorServes(t *testing.T) {
 }
 
 func TestReportsAModelCatalogFailureAfterPinning(t *testing.T) {
-	failed := publish(t, func(_ *build, remote *cloud) { remote.catalog = `console.error("offline"); process.exit(1);` })
+	failed := publish(t, func(_ *build, remote *cloud) { remote.catalog = "echo offline >&2; exit 1" })
 	failed.Refused(t, "model catalog refresh failed")
 	if failed.pin == "" || !strings.Contains(failed.Stdout, failed.files["root"]) {
 		t.Error("the release evidence was lost")
 	}
 	publish(t, func(_ *build, remote *cloud) {
-		remote.catalog = `process.exit(1);`
+		remote.catalog = "exit 1"
 		remote.args = []string{"--skip-model-catalog"}
 	}).Succeeded(t)
 }

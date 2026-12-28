@@ -1,6 +1,8 @@
 package configureduserbootstrap
 
 import (
+	"encoding/json"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -34,8 +36,13 @@ func TestAnIncompleteDeskIdentityIsRefused(t *testing.T) {
 	}
 }
 
-func TestAMissingOrStaleDeskDrawingIsRepaired(t *testing.T) {
+func TestADeskDrawingIsRepairedWithoutLosingTheUsersNote(t *testing.T) {
+	const note = "Keep the blue lamp"
 	home := t.TempDir()
+	identity := filepath.Join(home, DeskConfigDir, "desk.json")
+	if err := errors.Join(os.MkdirAll(filepath.Dir(identity), 0o755), os.WriteFile(identity, []byte(`{"note":"`+note+`"}`), 0o644)); err != nil {
+		t.Fatal(err)
+	}
 	drawing := filepath.Join(home, DeskConfigDir, "desk.svg")
 	desk := fleetbroker.ConfiguredUserDesk{BuilderName: "Bob", AgentName: "Scout", Look: fleetbroker.AgentLook{Style: "kit", Color: "#0ea5e9"}}
 	want, err := CharacterSVG(desk.Look)
@@ -54,6 +61,11 @@ func TestAMissingOrStaleDeskDrawingIsRepaired(t *testing.T) {
 		got, readErr := os.ReadFile(drawing)
 		if err != nil || readErr != nil || !written || string(got) != want {
 			t.Fatalf("written %t, %v, %v, drawing %.40s", written, err, readErr, got)
+		}
+		var stored map[string]any
+		raw, err := os.ReadFile(identity)
+		if err != nil || json.Unmarshal(raw, &stored) != nil || stored["note"] != note || stored["agentName"] != "Scout" {
+			t.Fatalf("the repair left %s, %v", raw, err)
 		}
 	}
 	if entries, err := os.ReadDir(filepath.Dir(drawing)); err != nil || len(entries) != 2 {
