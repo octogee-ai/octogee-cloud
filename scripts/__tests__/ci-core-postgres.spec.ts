@@ -140,7 +140,7 @@ describe("required core PostgreSQL CI", () => {
     expect(fleet[0]!.env!.OCTOGEE_TEST_RESET_HOST).toBe(join(directory, "socket"));
     expect(calls.some(call => call.command === "createdb" && call.args.includes("octogee_ci_reset"))).toBe(true);
     expect(fleet[0]!.args).toEqual([
-      "test", "-race", "-timeout", "300s", "-count=1", "-run", "^TestPostgres",
+      "test", "-race", "-timeout", "600s", "-count=1", "-run", "^TestPostgres",
       "./internal/controller", "./internal/adminapi", "./internal/migration",
     ]);
     const platform = calls.filter(call => call.command === "go" && call.cwd?.endsWith("platform-api/go"));

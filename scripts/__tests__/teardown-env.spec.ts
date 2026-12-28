@@ -1285,7 +1285,7 @@ describe("full teardown for private-only Cloud SQL", { timeout: 180_000 }, () =>
       "RELEASE_VALUES_FILE=$(mktemp)",
     );
     expect(result.stdout).toContain(
-      "scripts/ops/render-release-helm-values.ts \"$PLATFORM_SOURCE_SHA\"",
+      "scripts/distribution/render-release-helm-values.sh \"$PLATFORM_SOURCE_SHA\"",
     );
     expect(result.stdout).toContain(
       '> "$RELEASE_VALUES_FILE" || exit 1',
