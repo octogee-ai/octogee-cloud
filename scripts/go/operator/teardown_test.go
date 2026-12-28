@@ -412,8 +412,15 @@ func TestFullTeardownRefusesBeforeItRemovesAnything(t *testing.T) {
 		"applications already gone":     {args: "--full --yes", arrange: func(l *live) { clear(l.workloads) }, reason: "rerun with --resume"},
 		"public address, no password":   {args: "--full --yes", arrange: func(l *live) { l.public(t); delete(l.passwords, "gitea-db-password") }, reason: "gitea-db-password: absent"},
 		"public address, unreadable":    {args: "--full --yes", arrange: func(l *live) { l.public(t); l.fail = "gcloud secrets versions access" }, reason: "read failed (gcloud auth or network)"},
-		"public address, already gone":  {args: "--full --yes", arrange: func(l *live) { l.public(t); clear(l.workloads) }, reason: "octogee-api is not installed"},
-		"resume of a running platform":  {args: "--full --yes --resume", reason: "rerun without --resume"},
+		"public address, port in use": {args: "--full --yes", arrange: func(l *live) {
+			l.public(t)
+			l.tools["lsof"] = func(call) reply { return scripttest.Out("COMMAND PID\nold-proxy 42\n") }
+		}, reason: "already in use by: old-proxy(42)"},
+		"public address, no route":     {args: "--full --yes", arrange: func(l *live) { l.public(t); l.tools["nc"] = func(call) reply { return scripttest.Fail("") } }, reason: "cloud-sql-proxy didn't come up"},
+		"public address, old password": {args: "--full --yes", arrange: func(l *live) { l.public(t); l.passwords[l.target.CloudSQL.GiteaPasswordSecret] = "old" }, reason: "Authentication failed for 'gitea' user"},
+		"public address, unreachable":  {args: "--full --yes", arrange: func(l *live) { l.public(t); l.reports["psql"] = "connection to server failed" }, reason: "a transport/config failure, not a credential mismatch"},
+		"public address, already gone": {args: "--full --yes", arrange: func(l *live) { l.public(t); clear(l.workloads) }, reason: "octogee-api is not installed"},
+		"resume of a running platform": {args: "--full --yes --resume", reason: "rerun without --resume"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -591,10 +598,8 @@ func TestTeardownOfAPublicDatabaseInstance(t *testing.T) {
 		args    string
 		reason  string
 	}{
-		"reset":             {},
-		"resumed":           {args: "--resume", arrange: func(l *live) { clear(l.workloads) }},
-		"outdated password": {arrange: func(l *live) { l.passwords[l.target.CloudSQL.GiteaPasswordSecret] = "old" }, reason: "Authentication failed for 'gitea' user"},
-		"unreachable":       {arrange: func(l *live) { l.reports["psql"] = "connection to server failed" }, reason: "a transport/config failure, not a credential mismatch"},
+		"reset":   {},
+		"resumed": {args: "--resume", arrange: func(l *live) { clear(l.workloads) }},
 		"tables survive drop": {arrange: func(l *live) {
 			l.ignored = "psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5433 -U mattermost -d postgres -c CREATE"
 		}, reason: "mattermost_test not empty"},
