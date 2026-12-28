@@ -370,19 +370,19 @@ func TestPostgresRetirementEndsEverySession(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	member := func(t *testing.T, f fixture) (member bool) {
+		t.Helper()
+		check(t, f.db.QueryRow(f.ctx, "SELECT pg_has_role($1::name, $2::name, 'MEMBER')", f.slot.login(), f.slot.binding().Owner).Scan(&member))
+		return member
+	}
 	retired := func(t *testing.T, f fixture) {
 		t.Helper()
 		var enabled, connected bool
 		check(t, f.db.QueryRow(f.ctx, `SELECT rolcanlogin, EXISTS (SELECT FROM pg_stat_activity WHERE usesysid=r.oid)
  FROM pg_roles r WHERE rolname=$1`, f.slot.login()).Scan(&enabled, &connected))
-		if enabled || connected {
-			t.Fatalf("after retirement: login enabled %v, connected %v", enabled, connected)
+		if enabled || connected || member(t, f) {
+			t.Fatalf("after retirement: login enabled %v, connected %v, owner member %v", enabled, connected, member(t, f))
 		}
-	}
-	oid := func(t *testing.T, f fixture) (oid uint32) {
-		t.Helper()
-		check(t, f.db.QueryRow(f.ctx, "SELECT oid FROM pg_roles WHERE rolname=$1", f.slot.login()).Scan(&oid))
-		return oid
 	}
 	for name, run := range map[string]func(*testing.T, fixture){
 		"while a session holds its own role row": func(t *testing.T, f fixture) {
@@ -430,6 +430,9 @@ func TestPostgresRetirementEndsEverySession(t *testing.T) {
 				t.Fatalf("lost authority: %v", err)
 			}
 			check(t, survivor.Ping(f.ctx))
+			if !member(t, f) {
+				t.Fatal("the next home could claim the store beside a connected gateway")
+			}
 			check(t, f.slot.retire(f.ctx, current))
 			retired(t, f)
 		},
@@ -463,59 +466,92 @@ func TestPostgresRetirementEndsEverySession(t *testing.T) {
 			check(t, err)
 			check(t, replacement.Ping(f.ctx))
 		},
-		"unless a dropped login leaves a session connected": func(t *testing.T, f fixture) {
-			id := oid(t, f)
-			var survivor *pgx.Conn
-			calls := 0
-			check(t, pgx.BeginFunc(f.ctx, f.db, func(tx pgx.Tx) error {
-				return f.slot.revoke(f.ctx, tx, func() (err error) {
-					if calls++; calls == 2 {
-						survivor, err = f.connect()
+		"while a connection is still starting": func(t *testing.T, f fixture) {
+			// PostgreSQL locks the database after it accepts a login and before
+			// it lists the session. A rename waits on this fixture's own
+			// connection, so it holds that lock and can never succeed.
+			super := config.Copy()
+			super.User, super.Password, super.Database = "postgres", os.Getenv("POSTGRES_PASSWORD"), "postgres"
+			gate, err := pgx.ConnectConfig(f.ctx, super)
+			check(t, err)
+			defer gate.Close(context.Background())
+			await := func(granted bool) error {
+				for held := false; !held; time.Sleep(10 * time.Millisecond) {
+					if err := f.db.QueryRow(f.ctx, `SELECT EXISTS(SELECT FROM pg_locks l JOIN pg_database d ON d.oid=l.objid
+ WHERE d.datname=current_database() AND l.classid='pg_database'::regclass AND l.granted=$1
+ AND l.mode=CASE WHEN $1 THEN 'AccessExclusiveLock' ELSE 'RowExclusiveLock' END)`, granted).Scan(&held); err != nil {
+						return err
 					}
+				}
+				return nil
+			}
+			connected, renamed := make(chan error, 1), make(chan error, 1)
+			var late *pgx.Conn
+			calls := 0
+			check(t, f.slot.retire(f.ctx, func() error {
+				if calls++; calls != 2 {
+					return nil
+				}
+				go func() {
+					_, err := gate.Exec(f.ctx, "ALTER DATABASE "+pgx.Identifier{config.Database}.Sanitize()+" RENAME TO unreachable")
+					renamed <- err
+				}()
+				if err := await(true); err != nil {
 					return err
-				})
+				}
+				go func() {
+					var err error
+					late, err = f.connect()
+					connected <- err
+				}()
+				if err := await(false); err != nil {
+					return err
+				}
+				time.AfterFunc(500*time.Millisecond, func() { _ = gate.PgConn().CancelRequest(f.ctx) })
+				return nil
 			}))
+			if err := <-renamed; err == nil {
+				t.Fatal("expected the rename to be canceled")
+			}
+			if err := <-connected; err == nil && late.Ping(f.ctx) == nil {
+				t.Fatal("a connection accepted before retirement outlived it")
+			}
+			retired(t, f)
+		},
+		"unless a dropped login leaves a session connected": func(t *testing.T, f fixture) {
+			survivor, err := f.connect()
+			check(t, err)
 			check(t, dropStoreRoles(f.ctx, f.db, f.slot.login()))
-			if err := f.slot.finishRetirement(f.ctx, f.db, id, current); err == nil {
+			if err := f.slot.retire(f.ctx, current); err == nil {
 				t.Fatal("reported a connected gateway as retired")
 			}
 			check(t, survivor.Close(f.ctx))
-			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-				err := f.slot.finishRetirement(f.ctx, f.db, id, current)
-				if err == nil {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal(err)
-				}
-			}
-		},
-		"unless the login was reissued": func(t *testing.T, f fixture) {
-			id := oid(t, f)
-			fresh, err := f.connect()
-			check(t, err)
-			if err := f.slot.finishRetirement(f.ctx, f.db, id, current); err == nil {
-				t.Fatal("drained a reissued login")
-			}
-			check(t, fresh.Ping(f.ctx))
+			check(t, f.slot.retire(f.ctx, current))
 		},
 		"when the login is dropped before the final drain": func(t *testing.T, f fixture) {
-			id := oid(t, f)
-			check(t, pgx.BeginFunc(f.ctx, f.db, func(tx pgx.Tx) error { return f.slot.revoke(f.ctx, tx, current) }))
-			check(t, dropStoreRoles(f.ctx, f.db, f.slot.login()))
-			if err := f.slot.finishRetirement(f.ctx, f.db, id, func() error { return stale }); !errors.Is(err, stale) {
+			calls := 0
+			err := f.slot.retire(f.ctx, func() error {
+				switch calls++; calls {
+				case 3:
+					return dropStoreRoles(f.ctx, f.db, f.slot.login())
+				case 4:
+					return stale
+				}
+				return nil
+			})
+			if !errors.Is(err, stale) {
 				t.Fatalf("a dropped login skipped the claim: %v", err)
 			}
-			check(t, f.slot.finishRetirement(f.ctx, f.db, id, current))
 			check(t, f.slot.retire(f.ctx, current))
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			t.Cleanup(cancel)
 			db, err := pgx.ConnectConfig(ctx, config)
 			check(t, err)
-			f := fixture{ctx: ctx, db: db, slot: gatewayStore{id: "drain-" + fixtureSuffix(), scope: config.Database, owner: "shared", admin: dsn}}
+			uid := "drain-" + fixtureSuffix()
+			f := fixture{ctx: ctx, db: db, slot: gatewayStore{id: uid, uid: uid, scope: config.Database, owner: "builder:" + uid, admin: dsn}}
 			t.Cleanup(func() {
 				cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
 				defer stop()
