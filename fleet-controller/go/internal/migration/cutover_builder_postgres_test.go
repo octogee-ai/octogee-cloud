@@ -2,6 +2,7 @@ package migration
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -417,6 +418,21 @@ func (c *builderCutoverCase) allocation(change map[string]any) {
 	c.patchRoot(c.iso, map[string]any{"allocation": a})
 }
 
+func (c *builderCutoverCase) diskless() {
+	f := c.f
+	c.allocation(map[string]any{"ephemeralHomeGiB": 4})
+	c.patchRoot(c.iso, map[string]any{"ephemeralWriter": map[string]any{"podUid": c.pod, "podName": "octogee-gateway-" + c.iso}})
+	f.check(f.db.FleetRegistry.Create(f.ctx, map[string]any{"gatewayId": c.iso, "release": 1, "lifecycle": "serving", "createdAt": 100, "runtime": "cluster", "helm": map[string]any{}, "heartbeat": map[string]any{}, "lastError": map[string]any{}}))
+	root, err := f.db.Gateways.GetRoot(f.ctx, c.iso)
+	f.check(err)
+	output := maps.Clone(c.spec.Output)
+	output["disklessWriter"] = disklessPin(*root)
+	f.check(f.db.Journal.PatchOperation(f.ctx, c.in.OperationID, map[string]any{"output": output}, nil))
+	op, err := f.db.Journal.GetOperation(f.ctx, c.in.OperationID)
+	f.check(err)
+	c.in.Diskless, c.opRevision = true, op.Revision
+}
+
 func (c *builderCutoverCase) lease(change map[string]any) {
 	l := maps.Clone(c.spec.Lease)
 	for k, v := range change {
@@ -749,6 +765,52 @@ func TestPostgresBuilderCutover(t *testing.T) {
 			t.Run(b.name, func(t *testing.T) {
 				c := f.build(t, b.path, b.flow, "", b.edit)
 				c.committed(t)
+			})
+		}
+	})
+	t.Run("a gateway without a disk starts from the source checkpoints", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			disk    bool
+			epoch   int
+			foreign string
+			carried []string
+		}{
+			"both current":                   {epoch: 3, carried: []string{"workspace", "schedule"}},
+			"earlier assignment":             {epoch: 2},
+			"workspace from another gateway": {epoch: 3, foreign: "workspace", carried: []string{"schedule"}},
+			"schedule from another gateway":  {epoch: 3, foreign: "schedule", carried: []string{"workspace"}},
+			"target gateway that has a disk": {disk: true, epoch: 3},
+		} {
+			t.Run(name, func(t *testing.T) {
+				c := f.build(t, "activate", "lease", "", nil)
+				if !tc.disk {
+					c.diskless()
+				}
+				saved := map[string]map[string]any{
+					"workspace": {"commits": map[string]any{"workspace": strings.Repeat("b", 40)}},
+					"schedule":  {"podUid": "shared-pod", "snapshot": map[string]any{"operationId": "saved"}},
+				}
+				for kind, cp := range saved {
+					cp["gatewayId"], cp["assignmentEpoch"], cp["observedAt"] = c.shared, tc.epoch, 4500
+					if kind == tc.foreign {
+						cp["gatewayId"] = "shared-elsewhere"
+					}
+				}
+				f.check(f.db.Users.Patch(f.ctx, c.uid, map[string]any{"workspaceCheckpoint": saved["workspace"], "scheduleCheckpoint": saved["schedule"]}, nil))
+				c.committed(t)
+				for _, kind := range tc.carried {
+					saved[kind]["gatewayId"], saved[kind]["assignmentEpoch"] = c.iso, 4
+					if kind == "schedule" {
+						saved[kind]["podUid"] = c.pod
+					}
+				}
+				u, err := f.db.Users.Get(f.ctx, c.uid)
+				f.check(err)
+				got, _ := json.Marshal([]any{u.WorkspaceCheckpoint, u.ScheduleCheckpoint})
+				want, _ := json.Marshal([]any{saved["workspace"], saved["schedule"]})
+				if string(got) != string(want) {
+					t.Fatalf("checkpoints %s, want %s", got, want)
+				}
 			})
 		}
 	})
