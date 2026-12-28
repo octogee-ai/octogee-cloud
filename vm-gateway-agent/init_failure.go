@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"unicode"
 )
@@ -13,6 +14,8 @@ const (
 	initOutputLines = 5
 	initOutputMax   = 500
 )
+
+var digitsRe = regexp.MustCompile(`[0-9]+`)
 
 type initExitError struct {
 	name   string
@@ -41,6 +44,7 @@ func initOutput(ctx context.Context, engine DockerEngine, spec DockerContainerSp
 	if strings.TrimSpace(text) == "" {
 		text = stdout
 	}
+	text = StripVTControlCharacters(text)
 	if spec.Config.Env != nil {
 		for _, entry := range *spec.Config.Env {
 			name, value, _ := strings.Cut(entry, "=")
@@ -49,7 +53,7 @@ func initOutput(ctx context.Context, engine DockerEngine, spec DockerContainerSp
 			}
 		}
 	}
-	text = RedactSecrets(RedactSecrets(StripVTControlCharacters(text), true), false)
+	text = RedactSecrets(RedactSecrets(text, true), false)
 	var lines []string
 	for line := range strings.Lines(text) {
 		line = strings.TrimSpace(strings.Map(func(r rune) rune {
@@ -66,7 +70,8 @@ func initOutput(ctx context.Context, engine DockerEngine, spec DockerContainerSp
 }
 
 // recordInitResult counts how often the init container of this rendered bundle
-// has failed in a row with the same error. Any other result starts over.
+// has failed in a row with the same error, apart from numbers such as times
+// and process IDs. Any other result starts over.
 func (d *VmAgentDeps) recordInitResult(bundle *GatewayVmRuntimeBundle, err error) {
 	var exit *initExitError
 	if !errors.As(err, &exit) {
@@ -74,7 +79,7 @@ func (d *VmAgentDeps) recordInitResult(bundle *GatewayVmRuntimeBundle, err error
 		return
 	}
 	failure := &GatewayVmInitFailure{BundleVersion: bundle.Version, RenderedAt: bundle.RenderedAt, Failures: 1, Error: exit.Error()}
-	if last := d.initFailure.Load(); last != nil && last.BundleVersion == failure.BundleVersion && last.RenderedAt == failure.RenderedAt && last.Error == failure.Error {
+	if last := d.initFailure.Load(); last != nil && last.BundleVersion == failure.BundleVersion && last.RenderedAt == failure.RenderedAt && digitsRe.ReplaceAllString(last.Error, "") == digitsRe.ReplaceAllString(failure.Error, "") {
 		failure.Failures = last.Failures + 1
 	}
 	d.initFailure.Store(failure)

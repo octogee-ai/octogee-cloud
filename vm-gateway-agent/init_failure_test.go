@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -14,14 +15,16 @@ func TestRepeatedInitFailureIsReportedWithItsLastLines(t *testing.T) {
 	b.Init.Env["OPENCLAW_AGENT_STORE_DSN"] = "postgres://gw:hunter2@db/store"
 	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
 	exitCode := 1
+	attempt := 0
 	output := dockerMultiplexFrame(1, "preparing storage\n")
-	output = append(output, dockerMultiplexFrame(2, "token gwtoken\nstore postgres://gw:hunter2@db/store\n\x1b[31minstall: cannot open '/octogee/scripts/secret-resolver.mjs' for reading: Permission denied\x1b[0m\n")...)
+	output = append(output, dockerMultiplexFrame(2, "token gwto\x1b[1mken\n(node:PID) store postgres://gw:hunter2@db/store\n\x1b[31minstall: cannot open '/octogee/scripts/secret-resolver.mjs' for reading: Permission denied\x1b[0m\n")...)
 	h.docker.override = func(_ context.Context, _, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
 		switch {
 		case strings.HasSuffix(reqPath, "fix-perms/wait"):
 			return &DockerResponse{Status: 200, Raw: fmt.Appendf(nil, `{"StatusCode":%d}`, exitCode)}, true, nil
 		case strings.Contains(reqPath, "fix-perms/logs?"):
-			return &DockerResponse{Status: 200, Raw: output}, true, nil
+			attempt++
+			return &DockerResponse{Status: 200, Raw: bytes.ReplaceAll(output, []byte("PID"), fmt.Appendf(nil, "%03d", attempt))}, true, nil
 		}
 		return nil, false, nil
 	}
