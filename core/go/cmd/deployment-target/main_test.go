@@ -183,7 +183,7 @@ func TestAnInstallWithoutHostedSettingsPrintsOnlyWhatItHas(t *testing.T) {
 		t.Errorf("got %s", out)
 	}
 	refused(t, registry, "Deployment target kind has no hosted deployment settings", "--helm", "--environment=local")
-	printed(t, "../../../src/deployment-targets.json", "--environment=kind")
+	printed(t, "../../deploymenttarget/deployment-targets.json", "--environment=kind")
 }
 
 func TestHelmValuesFollowTheTarget(t *testing.T) {

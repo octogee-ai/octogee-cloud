@@ -58,7 +58,7 @@ func TestPostgresCatalogsMatchThePinnedBuild(t *testing.T) {
 	}
 
 	root := t.TempDir()
-	for _, path := range []string{pinFile, "core/src/agent-store-routines.json", "core/src/builder-state-routines.json"} {
+	for _, path := range []string{pinFile, "fleet-controller/go/catalogs/agent-store-routines.json", "fleet-controller/go/catalogs/builder-state-routines.json"} {
 		write(t, filepath.Join(root, path), read(t, filepath.Join(repository, path)))
 	}
 	build := func(agent, state string) string {
@@ -103,7 +103,7 @@ func TestPostgresCatalogsMatchThePinnedBuild(t *testing.T) {
 	if _, err := qualifies(t, "-root="+root, changed, "-source-sha="+next); err != nil {
 		t.Errorf("the replaced catalogs: %v", err)
 	}
-	if catalog, err := migration.LoadCatalog(filepath.Join(root, "core/src/agent-store-routines.json")); err != nil || catalog.SourceSHA != next {
+	if catalog, err := migration.LoadCatalog(filepath.Join(root, "fleet-controller/go/catalogs/agent-store-routines.json")); err != nil || catalog.SourceSHA != next {
 		t.Errorf("the controller loads %s: %v", catalog.SourceSHA, err)
 	}
 }

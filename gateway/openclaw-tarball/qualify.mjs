@@ -79,7 +79,7 @@ export function postgresBundle({ root, published, sourceSha, previousObject, pre
     _ARTIFACTS: `${SOURCE_STAGING}/${sourceSha.slice(0, 12)}/postgres-artifacts`,
   };
   const copies = [
-    ...["core/go", "core/src/agent-store-routines.json", "core/src/builder-state-routines.json", "fleet-controller/go"].map(name => ({ from: join(ROOT, name), to: name })),
+    ...["core/go", "fleet-controller/go"].map(name => ({ from: join(ROOT, name), to: name })),
     { from: nativeTests, to: `${NATIVE_TESTS}/native.test` },
     { from: join(ROOT, "gateway/openclaw-tarball/current.json"), to: "gateway/openclaw-tarball/current.json" },
     { from: join(ROOT, "gateway/openclaw.isolated.template.json"), to: "gateway/openclaw.isolated.template.json" },

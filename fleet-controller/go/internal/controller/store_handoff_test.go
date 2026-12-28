@@ -24,7 +24,7 @@ func TestPostgresStoreHandoff(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	catalog, err := migration.LoadCatalog("../../../../core/src/agent-store-routines.json")
+	catalog, err := migration.LoadCatalog("../../catalogs/agent-store-routines.json")
 	check(err)
 	ctx := t.Context()
 	db, err := pgx.Connect(ctx, dsn)

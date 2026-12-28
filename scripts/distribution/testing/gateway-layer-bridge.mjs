@@ -1,11 +1,10 @@
 // Mounted alongside the target image's supervisor. Exercise its implementation, not the checkout.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { SIGNATURE_HEADER } from '@octogee/shared/types/fleet-controller';
-import { gatewayScopedJobId, signFleetRequest } from '@octogee/core/fleet-signature';
 
 const [nativeSourceSha] = process.argv.slice(2);
 assert.match(nativeSourceSha, /^[a-f0-9]{40}$/);
@@ -38,8 +37,8 @@ const child = spawn('/usr/local/bin/octogee-supervisor', ['provisioner'], {
 async function probe(scope, signed = true) {
   const raw = JSON.stringify({ gatewayId, uid, slug, migrationId, ...scope });
   const headers = { 'content-type': 'application/json' };
-  if (signed) headers[SIGNATURE_HEADER] = signFleetRequest(key.privateKey,
-    gatewayScopedJobId('durable-rebuild-preflight/' + migrationId, gatewayId), raw);
+  if (signed) headers[SIGNATURE_HEADER] = sign(null,
+    Buffer.from(`durable-rebuild-preflight/${migrationId}@${gatewayId}\n${raw}`), key.privateKey).toString('base64url');
   const response = await fetch(`http://127.0.0.1:${port}/durable-rebuild-preflight/${gatewayId}`, {
     method: 'POST', headers, body: raw, signal: AbortSignal.timeout(10_000),
   });

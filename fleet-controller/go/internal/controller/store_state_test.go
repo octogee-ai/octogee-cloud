@@ -24,7 +24,7 @@ func TestPostgresBuilderStateErasure(t *testing.T) {
 		}
 	}
 	ctx := t.Context()
-	catalog, err := migration.LoadCatalog("../../../../core/src/agent-store-routines.json")
+	catalog, err := migration.LoadCatalog("../../catalogs/agent-store-routines.json")
 	check(err)
 	db, err := pgx.Connect(ctx, dsn)
 	if err != nil {
@@ -75,7 +75,7 @@ func TestPostgresBuilderStateErasure(t *testing.T) {
 	check(gateway.revoke(ctx, tx, current))
 	var bound []migration.ErasureTarget
 	custody := migration.ErasureCustody{
-		BuilderStateCatalogPath: "../../../../core/src/builder-state-routines.json",
+		BuilderStateCatalogPath: "../../catalogs/builder-state-routines.json",
 		UID:                     uid, Slug: "alice", Owner: owner, AssertCurrent: current,
 		AssertStopped: func(targets []migration.ErasureTarget) ([]string, error) {
 			if len(targets) != 1 || targets[0].Schema != schema || targets[0].Owner != owner {
@@ -114,7 +114,7 @@ func TestPostgresBuilderStateErasure(t *testing.T) {
 		case "wrong-pin":
 			agent.SourceSHA = "1234567890123456789012345678901234567890"
 		case "wrong-family":
-			claim.BuilderStateCatalogPath = "../../../../core/src/agent-store-routines.json"
+			claim.BuilderStateCatalogPath = "../../catalogs/agent-store-routines.json"
 		case "unexpected-default":
 			sql("ALTER TABLE " + schema + ".acp_replay_events ALTER COLUMN estimated_bytes SET DEFAULT 999")
 		case "retirement-lost":

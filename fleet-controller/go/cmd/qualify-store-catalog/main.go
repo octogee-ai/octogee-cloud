@@ -143,7 +143,7 @@ func qualify(ctx context.Context, root, pin string, raw []byte, write bool, stdo
 		name      string
 		qualified migration.TrustedCatalog
 	}{{"agent-store-routines.json", agent}, {"builder-state-routines.json", state}} {
-		path := filepath.Join(root, "core/src", catalog.name)
+		path := filepath.Join(root, "fleet-controller/go/catalogs", catalog.name)
 		content, err := os.ReadFile(path)
 		if err != nil {
 			return err
