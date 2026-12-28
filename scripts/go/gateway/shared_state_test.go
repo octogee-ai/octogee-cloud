@@ -168,6 +168,59 @@ func TestSharedSessionsLoseOnlyUnsafeRouting(t *testing.T) {
 	}
 }
 
+func TestSharedResetsEverySessionOfAnAgentWhoseRuntimeWasUnsafe(t *testing.T) {
+	t.Parallel()
+	const pinned = `{"sessionId": "s1", "label": "kept", "providerOverride": "anthropic", "modelOverride": "claude-sonnet-4-6"}`
+	const reset = `{"sessionId": "s1", "label": "kept"}`
+	for name, tc := range map[string]struct{ defaults, agent, credentials, want string }{
+		"nothing unsafe":         {"{}", "{}", "", pinned},
+		"default model":          {`{"model": "evil/model"}`, "{}", "", reset},
+		"default catalog":        {`{"models": {"evil/model": {}}}`, "{}", "", reset},
+		"default direct runtime": {`{"agentRuntime": {"id": "codex"}}`, "{}", "", reset},
+		"agent model":            {"{}", `{"model": "evil/model"}`, "", reset},
+		"agent catalog":          {"{}", `{"models": {"evil/model": {}}}`, "", reset},
+		"agent direct runtime":   {"{}", `{"agentRuntime": {"id": "claude-cli"}}`, "", reset},
+		"leftover login":         {"{}", "{}", "home/.claude/.credentials.json", reset},
+		"leftover staged login":  {"{}", "{}", "agents/" + coach + "/agent/codex-home.staging/auth.json", reset},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHome(t, "shared", oneCoach)
+			h.sql(coachStore, "CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, entry_json TEXT)")
+			config := h.boot()
+			maps.Copy(at(config, "agents defaults").(object), decode[object](t, tc.defaults))
+			maps.Copy(at(config, "agents entries "+coach).(object), decode[object](t, tc.agent))
+			h.write("openclaw.json", encode(t, config))
+			if tc.credentials != "" {
+				h.write(tc.credentials, "secret")
+			}
+			h.write(coachSessions, `{"one": `+pinned+`}`)
+			h.sql(coachStore, "INSERT INTO session_nodes VALUES ('one', "+quote(pinned)+")")
+			h.boot()
+			wants(t, decode[any](t, h.read(coachSessions)), map[string]string{"one": tc.want})
+			stored := h.sql(coachStore, "SELECT entry_json FROM session_nodes")[0]["entry_json"].(string)
+			wants(t, decode[any](t, stored), map[string]string{"": tc.want})
+		})
+	}
+}
+
+func TestSharedBootTightensLoosenedCredentialFiles(t *testing.T) {
+	t.Parallel()
+	h := newHome(t, "shared", oneCoach)
+	h.sql(coachStore, "CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, entry_json TEXT)")
+	h.boot()
+	want := map[string]fs.FileMode{filepath.Dir(coachStore): 0o700, coachStore: 0o600, coachModels: 0o600}
+	for name := range want {
+		if err := os.Chmod(h.path(name), 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.settled()
+	for name, mode := range want {
+		h.mode(name, mode)
+	}
+}
+
 func TestSharedModelsComeFromTheBrokeredCatalog(t *testing.T) {
 	t.Parallel()
 	const store = "CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, entry_json TEXT)"
@@ -299,6 +352,11 @@ func TestSharedBootRefusesStateItDoesNotOwn(t *testing.T) {
 	if rows := h.sql(coachStore, "SELECT entry_json FROM session_nodes WHERE session_key = 'a'"); rows[0]["entry_json"] != `{"execHost": "gateway"}` {
 		t.Errorf("a failed cleanup was half applied: %v", rows)
 	}
+
+	h = newHome(t, "shared", oneCoach)
+	h.boot()
+	h.write(coachSessions, `[{"execHost": "gateway"}]`)
+	h.refuses("is not a session map")
 
 	newHome(t, "shared", `{"broken`).refuses("refusing to overwrite")
 }

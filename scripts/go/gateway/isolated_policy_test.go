@@ -116,6 +116,11 @@ func TestIsolatedSecretsStayWithinTheTenant(t *testing.T) {
 			"passEnv": ["FLEET_BROKER_URL", "OCTOGEE_API_URL", "OCTOGEE_API_SA_TOKEN_PATH", "INTERNAL_SERVICE_KEY", "OPENCLAW_AGENTS_DIR", "OPENCLAW_DIR", "GATEWAY_ID", "HOME"]}`,
 	})
 	h.settled()
+
+	wants(t, newHome(t, "isolated", `{}`).boot(), map[string]string{
+		"secrets providers gcp-secret-manager command": `"/octogee/scripts/secret-resolver.mjs"`,
+		"secrets providers octogee-mattermost source":  `"file"`,
+	})
 }
 
 func TestOnlyTheClaimedOwnerAdministersAnIsolatedGateway(t *testing.T) {

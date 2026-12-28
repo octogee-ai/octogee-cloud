@@ -268,19 +268,32 @@ func TestActivityAcceptsEverySharedEnvelopeFixture(t *testing.T) {
 	if err := json.Unmarshal(raw, &fixture); err != nil {
 		t.Fatal(err)
 	}
-	seen := map[any]bool{}
+	seen, approvals := map[any]bool{}, 0
 	for _, envelope := range fixture.Envelopes {
 		if err := validateActivity(envelope); err != nil {
 			t.Errorf("%v %v: %v", envelope["type"], object(envelope, "ref")["itemId"], err)
 		}
 		seen[envelope["type"]] = true
-		seen[object(envelope, "item")["kind"]] = true
+		item := object(envelope, "item")
+		seen[item["kind"]] = true
+		if item != nil {
+			seen[fmt.Sprintf("item:%v", item["status"])] = true
+		}
+		if item["kind"] == "approval" {
+			approvals++
+			if item["status"] != "waiting" || object(envelope, "ref")["semanticVersion"] != 1. {
+				t.Errorf("approval %v does not start waiting at version 1", object(envelope, "ref")["itemId"])
+			}
+		}
 		seen[envelope["outcome"]] = true
 	}
-	for _, want := range strings.Fields("turn.started item.completed turn.finalized commentary tool plan patch checkpoint compaction fallback approval error completed failed stopped") {
+	for _, want := range strings.Fields("turn.started item.completed turn.finalized commentary tool plan patch checkpoint compaction fallback approval error completed failed stopped item:completed item:failed item:waiting") {
 		if !seen[want] {
 			t.Errorf("no fixture covers %s", want)
 		}
+	}
+	if approvals != 3 {
+		t.Errorf("the fixtures cover %d approvals, want one for each of the three decisions", approvals)
 	}
 }
 
