@@ -91,6 +91,7 @@ func TestPostgresOperatorMigrationQueuesOneMoveToAReadyGateway(t *testing.T) {
 	}{
 		{"non-string target", `{"to":42}`, 400},
 		{"no target", `{}`, 400},
+		{"retained-pod transfer", `{"to":"shared-to","sourceTransfer":"retained-pod"}`, 400},
 		{"unregistered target", `{"to":"shared-bogus"}`, 404},
 		{"target not ready", `{"to":"shared-booting"}`, 409},
 		{"target is the current gateway", `{"to":"shared-from"}`, 409},
