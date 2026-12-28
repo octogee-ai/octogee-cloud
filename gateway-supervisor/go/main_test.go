@@ -122,7 +122,8 @@ func TestImageInstallsEveryBootFile(t *testing.T) {
 	for _, instruction := range strings.Split(strings.ReplaceAll(string(content), "\\\n", " "), "\n") {
 		fields := strings.Fields(instruction)
 		if len(fields) > 2 && fields[0] == "COPY" {
-			installed[fields[len(fields)-1]] = true
+			source, destination := fields[len(fields)-2], fields[len(fields)-1]
+			installed[destination] = "/octogee/"+source == destination
 		}
 		if _, loop, found := strings.Cut(instruction, "for cmd in "); found && fields[0] == "RUN" {
 			names, _, _ := strings.Cut(loop, ";")
