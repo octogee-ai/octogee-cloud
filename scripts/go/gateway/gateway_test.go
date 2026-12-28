@@ -77,16 +77,12 @@ func (h home) run(script string, env ...string) scripttest.Result {
 
 func (h home) runAt(script string, env ...string) scripttest.Result {
 	h.t.Helper()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		h.t.Fatal(err)
-	}
 	given := map[string]string{"OPENCLAW_DIR": h.dir, "HOME": h.path("home")}
 	for _, setting := range slices.Concat(h.env, env) {
 		name, value, _ := strings.Cut(setting, "=")
 		given[name] = value
 	}
-	return scripttest.Script{Path: node, Args: []string{script}, Env: given}.Run(h.t)
+	return scripttest.Script{Path: script, Env: given}.Run(h.t)
 }
 
 // boot applies the class policy and returns the configuration OpenClaw would start with.
