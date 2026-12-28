@@ -1922,7 +1922,7 @@ func ensureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 	for _, c := range bundle.Containers {
 		if c.Name == "gateway" {
 			documents := deps.StateRoot + "/desktop-home/Documents"
-			docUID, docGID, docMode := GatewayUID, SharedVolumeGID, os.FileMode(0o770)
+			docUID, docGID, docMode := DesktopUID, SharedVolumeGID, os.FileMode(0o770)
 			if x11 {
 				docUID, docGID, docMode = DesktopUID, DesktopGID, 0o700
 			}
@@ -1931,6 +1931,10 @@ func ensureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 			}); err != nil {
 				failedDocuments = true
 				errs = append(errs, err)
+			} else if !x11 && isOSAgentFs(deps.Fs) {
+				if err := shareNewEntries(documents, GatewayUID, DesktopUID); err != nil {
+					deps.Log(fmt.Sprintf("[vm-agent] new files in Documents may stay closed to the desktop or the gateway: %s", err.Error()))
+				}
 			}
 			break
 		}

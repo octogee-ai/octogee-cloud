@@ -2656,7 +2656,7 @@ func TestEnsureVolumesMigratesEmptyDirAndSharedDocuments(t *testing.T) {
 		}
 	})
 
-	t.Run("shared Documents on non-X11 sets 999:1999 setgid 02770 and enables bidirectional 0660 access", func(t *testing.T) {
+	t.Run("shared Documents on non-X11 sets 1000:1999 setgid 02770 and enables bidirectional 0660 access", func(t *testing.T) {
 		h := newAgentHarness(nil, nil, nil, nil, nil, "")
 		docsDir := h.d.StateRoot + "/desktop-home/Documents"
 		subDir := docsDir + "/notes"
@@ -2696,8 +2696,8 @@ func TestEnsureVolumesMigratesEmptyDirAndSharedDocuments(t *testing.T) {
 		}
 		for _, target := range []string{docsDir, subDir, f600, f644, f400} {
 			uid, gid, ok := lastChownOf(h.afs, target)
-			if !ok || uid != GatewayUID || gid != SharedVolumeGID {
-				t.Fatalf("%s owner = (%d:%d ok=%v), want %d:%d", target, uid, gid, ok, GatewayUID, SharedVolumeGID)
+			if !ok || uid != DesktopUID || gid != SharedVolumeGID {
+				t.Fatalf("%s owner = (%d:%d ok=%v), want the desktop user %d:%d", target, uid, gid, ok, DesktopUID, SharedVolumeGID)
 			}
 		}
 		if _, _, ok := lastChownOf(h.afs, linkPath); ok {
@@ -2716,7 +2716,7 @@ func TestEnsureVolumesMigratesEmptyDirAndSharedDocuments(t *testing.T) {
 		}
 
 		// Verify planned container GroupAdd and POSIX bidirectional 0660 creation/access
-		// between desktop (1000) and gateway (999) in the setgid 02770 999:1999 Documents dir.
+		// between desktop (1000) and gateway (999) in the setgid 02770 1000:1999 Documents dir.
 		plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
 		if err != nil {
 			t.Fatalf("PlanBundle: %v", err)
@@ -2752,7 +2752,7 @@ func TestEnsureVolumesMigratesEmptyDirAndSharedDocuments(t *testing.T) {
 		if slices.Contains(edgeGroups, SharedVolumeGID) {
 			t.Fatalf("expected gateway-edge (%v) not to hold shared GID %d", edgeGroups, SharedVolumeGID)
 		}
-		// Under POSIX setgid (02770) on a directory owned by 999:1999, new files inherit GID 1999.
+		// Under POSIX setgid (02770) on a directory owned by 1000:1999, new files inherit GID 1999.
 		_, docGID, _ := lastChownOf(h.afs, docsDir)
 		// 1) Desktop (1000:1000, groups=[1999]) creates 0660 file -> owned 1000:1999 0660.
 		if !posixRW(gwUID, gwGID, gwGroups, deskUID, docGID, 0o660) {
@@ -5135,7 +5135,7 @@ func TestConvergeOnceColdCacheWithSymlinkInVolumeDoesNotRemoveContainers(t *test
 			vUID, vGID, vMode, _ := volumeOwnerIDs(b, vol.Name)
 			specs = append(specs, dirSpec{prefix: vDir, uid: vUID, gid: vGID, dirMode: vMode})
 		}
-		specs = append(specs, dirSpec{prefix: docsDir, uid: GatewayUID, gid: SharedVolumeGID, dirMode: 0o770})
+		specs = append(specs, dirSpec{prefix: docsDir, uid: DesktopUID, gid: SharedVolumeGID, dirMode: 0o770})
 
 		h.d.Fs = &hookedAgentFs{
 			AgentFs: h.afs,
@@ -5892,7 +5892,7 @@ func TestHostDirComplianceSharedGroupAllowsCoMounterUIDAcrossRestart(t *testing.
 				}
 				switch p {
 				case docsDir:
-					return statFileInfo{FileInfo: info, st: &syscall.Stat_t{Uid: GatewayUID, Gid: SharedVolumeGID, Mode: 0o2770}}, nil
+					return statFileInfo{FileInfo: info, st: &syscall.Stat_t{Uid: DesktopUID, Gid: SharedVolumeGID, Mode: 0o2770}}, nil
 				case coSub:
 					return statFileInfo{FileInfo: info, st: &syscall.Stat_t{Uid: DesktopUID, Gid: SharedVolumeGID, Mode: 0o2770}}, nil
 				case coFile:
