@@ -14,6 +14,7 @@ import (
 func TestSecretVersionPruning(t *testing.T) {
 	t.Parallel()
 	const confirm = "--apply --confirm=octogee/secret-versions/"
+	project := target(t, "test-central").FirebaseProjectID
 	states := func(states ...string) []secretVersion {
 		var versions []secretVersion
 		for _, state := range states {
@@ -25,22 +26,22 @@ func TestSecretVersionPruning(t *testing.T) {
 		project, args, status, head, reason string
 		arrange                             func(*secretManager, string)
 	}{
-		"dry run":               {project: "octogee-test"},
-		"applied":               {project: "octogee-test", args: confirm + "octogee-test"},
+		"dry run":               {project: project},
+		"applied":               {project: project, args: confirm + project},
 		"production dry run":    {project: "octogee"},
 		"data project":          {project: "octogee-data-prod", args: confirm + "octogee-data-prod"},
-		"no confirmation":       {project: "octogee-test", args: "--apply", reason: "requires --confirm=octogee/secret-versions/octogee-test"},
-		"confirmed for another": {project: "octogee-test", args: confirm + "octogee", reason: "requires --confirm=octogee/secret-versions/octogee-test"},
+		"no confirmation":       {project: project, args: "--apply", reason: "requires --confirm=octogee/secret-versions/" + project},
+		"confirmed for another": {project: project, args: confirm + "octogee", reason: "requires --confirm=octogee/secret-versions/" + project},
 		"unknown project":       {project: "other", args: confirm + "other", reason: "Project must be "},
-		"changed checkout":      {project: "octogee-test", args: confirm + "octogee-test", status: " M file\n", reason: "working tree must be clean"},
-		"unmerged checkout":     {project: "octogee-test", args: confirm + "octogee-test", head: strings.Repeat("b", 40), reason: "requires the exact merged origin/main commit"},
-		"newest one disabled": {project: "octogee-test", args: confirm + "octogee-test", reason: "octogee-test/zeta newest version is not enabled: 2",
+		"changed checkout":      {project: project, args: confirm + project, status: " M file\n", reason: "working tree must be clean"},
+		"unmerged checkout":     {project: project, args: confirm + project, head: strings.Repeat("b", 40), reason: "requires the exact merged origin/main commit"},
+		"newest one disabled": {project: project, args: confirm + project, reason: project + "/zeta newest version is not enabled: 2",
 			arrange: func(m *secretManager, project string) { m.secrets[project+"/zeta"] = states("ENABLED", "DISABLED") }},
-		"destruction refused": {project: "octogee-test", args: confirm + "octogee-test", reason: "Failed to destroy superseded version octogee-test/alpha/",
+		"destruction refused": {project: project, args: confirm + project, reason: "Failed to destroy superseded version " + project + "/alpha/",
 			arrange: func(m *secretManager, _ string) { m.fail = "secrets versions destroy" }},
-		"destruction without effect": {project: "octogee-test", args: confirm + "octogee-test", reason: "did not verify for octogee-test/alpha",
+		"destruction without effect": {project: project, args: confirm + project, reason: "did not verify for " + project + "/alpha",
 			arrange: func(m *secretManager, _ string) { m.stuck = true }},
-		"versions unreadable": {project: "octogee-test", args: confirm + "octogee-test", reason: "Failed to list versions for octogee-test/alpha",
+		"versions unreadable": {project: project, args: confirm + project, reason: "Failed to list versions for " + project + "/alpha",
 			arrange: func(m *secretManager, _ string) { m.fail = "secrets versions list" }},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -194,13 +194,16 @@ func TestActiveTargetsAreBackedUpAndPaged(t *testing.T) {
 
 func TestDurableDisksGetTheDailySnapshotSchedule(t *testing.T) {
 	t.Parallel()
-	const first, second = "disk-octogee-test-gitea-shared-storage", "disk-octogee-test-mattermost-data"
+	central := target(t, "test-central")
+	first, second := "disk-"+central.Namespace+"-gitea-shared-storage", "disk-"+central.Namespace+"-mattermost-data"
 	targets, err := registry()
 	if err != nil {
 		t.Fatal(err)
 	}
 	detach := func(d *durable) { d.disks[first], d.disks[second] = nil, nil }
-	volume := func(d *durable) object { return d.volumes["pv-octogee-test-gitea-shared-storage"]["spec"].(object) }
+	volume := func(d *durable) object {
+		return d.volumes["pv-"+central.Namespace+"-gitea-shared-storage"]["spec"].(object)
+	}
 	for name, tc := range map[string]struct {
 		target, policy, args string
 		arrange              func(*durable)
@@ -226,7 +229,7 @@ func TestDurableDisksGetTheDailySnapshotSchedule(t *testing.T) {
 		"another schedule": {args: "--apply", arrange: func(d *durable) { detach(d); d.disks[first] = []string{"other"} }, reason: "unexpected resource policy: other"},
 		"unbound claim": {args: "--apply", arrange: func(d *durable) {
 			detach(d)
-			d.claims["octogee-test/gitea-shared-storage"]["status"] = object{"phase": "Pending"}
+			d.claims[central.Namespace+"/gitea-shared-storage"]["status"] = object{"phase": "Pending"}
 		}, reason: "is not exactly bound"},
 		"another claim's": {args: "--apply", arrange: func(d *durable) {
 			detach(d)
@@ -238,18 +241,18 @@ func TestDurableDisksGetTheDailySnapshotSchedule(t *testing.T) {
 		}, reason: "belongs to unexpected project other"},
 		"another region's": {args: "--apply", arrange: func(d *durable) {
 			detach(d)
-			volume(d)["csi"].(object)["volumeHandle"] = "projects/octogee-test/zones/us-west1-a/disks/" + first
+			volume(d)["csi"].(object)["volumeHandle"] = "projects/" + central.ClusterProjectID + "/zones/us-west1-a/disks/" + first
 		}, reason: "is outside us-central1"},
 		"unknown target": {target: "elsewhere", args: "--apply", arrange: detach, reason: "Unknown deployment target: elsewhere"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			selected := cmp.Or(tc.target, "test-central")
-			cluster := target(t, "test-central")
+			cluster := central
 			if selected == "test-west" {
 				cluster = target(t, selected)
 			}
-			d := snapshots(cluster, cmp.Or(tc.policy, "octogee-central-pvc-daily"), "octogee-test")
+			d := snapshots(cluster, cmp.Or(tc.policy, "octogee-central-pvc-daily"), central.Namespace)
 			if tc.arrange != nil {
 				tc.arrange(d)
 			}
