@@ -140,7 +140,8 @@ echo -e "${CYAN}═════════════════════�
 echo ""
 
 # ── kubectl context ────────────────────────────────────────────────────────
-gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" 2>/dev/null || true
+gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" >/dev/null \
+  || fail "Could not refresh kubectl credentials for $CLUSTER_NAME in $CLUSTER_PROJECT"
 kubectl config use-context "$K8S_CONTEXT" >/dev/null
 [[ "$(kubectl config current-context)" == "$K8S_CONTEXT" ]] || fail "Wrong kubectl context"
 ok "kubectl context: $K8S_CONTEXT"

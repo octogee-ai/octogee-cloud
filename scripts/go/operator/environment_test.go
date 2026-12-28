@@ -108,32 +108,43 @@ func goBuild(t testing.TB) func(call) reply {
 	}
 }
 
-// checkout links the repository into a new directory, so that a script may write its env files there.
+// checkout links the repository into a new directory. The root, scripts and every parent of a given file
+// are real directories, so that a script may write there and a file may replace the one in the repository.
 func checkout(t testing.TB, files map[string]string) string {
 	t.Helper()
 	root := t.TempDir()
-	link := func(directory string, skip ...string) {
+	real := map[string]bool{".": true, "scripts": true}
+	for name := range files {
+		for parent := filepath.Dir(name); parent != "."; parent = filepath.Dir(parent) {
+			real[parent] = true
+		}
+	}
+	for directory := range real {
+		if err := os.MkdirAll(filepath.Join(root, directory), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		entries, err := os.ReadDir(scripttest.Path(directory))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.MkdirAll(filepath.Join(root, directory), 0o755); err != nil {
-			t.Fatal(err)
-		}
 		for _, entry := range entries {
-			name := entry.Name()
-			if slices.Contains(skip, name) || name == ".git" || strings.HasPrefix(name, ".env") {
+			name := filepath.Join(directory, entry.Name())
+			if _, replaced := files[name]; replaced || real[name] || entry.Name() == ".git" || strings.HasPrefix(entry.Name(), ".env") {
 				continue
 			}
-			if err := os.Symlink(scripttest.Path(directory, name), filepath.Join(root, directory, name)); err != nil {
+			if err := os.Symlink(scripttest.Path(name), filepath.Join(root, name)); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	link(".", "scripts")
-	link("scripts")
 	for name, content := range files {
-		write(t, filepath.Join(root, name), content)
+		path := filepath.Join(root, name)
+		write(t, path, content)
+		if strings.HasSuffix(name, ".sh") {
+			if err := os.Chmod(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	return root
 }
@@ -231,7 +242,12 @@ func (m *secretManager) gcloud(t testing.TB) func(call) reply {
 			return scripttest.Fail("PERMISSION_DENIED")
 		}
 		key := func(name string) string { return c.Flag("--project") + "/" + name }
-		payload := func() string { return read(t, c.Flag("--data-file")) }
+		payload := func() string {
+			if c.Flag("--data-file") == "-" {
+				return c.Stdin
+			}
+			return read(t, c.Flag("--data-file"))
+		}
 		absent := scripttest.Fail("NOT_FOUND")
 		switch {
 		case strings.HasPrefix(line, "container clusters get-credentials "):
@@ -284,6 +300,7 @@ func (m *secretManager) gcloud(t testing.TB) func(call) reply {
 type cluster struct {
 	context, namespace string
 	secrets            map[string]map[string]string
+	restarted          []string
 	fail               string
 }
 
@@ -306,6 +323,11 @@ func (k *cluster) kubectl(t testing.TB) func(call) reply {
 		case line == "config current-context":
 			return scripttest.Out(k.context + "\n")
 		case strings.HasPrefix(line, "config use-context "), line == "cluster-info", strings.HasPrefix(line, "get namespace "):
+			return reply{}
+		case strings.HasPrefix(line, "rollout restart "):
+			k.restarted = append(k.restarted, words[2])
+			return reply{}
+		case strings.HasPrefix(line, "rollout status "), strings.HasPrefix(line, "logs"):
 			return reply{}
 		case strings.HasPrefix(line, "get secret "):
 			return k.get(c, words[2])
