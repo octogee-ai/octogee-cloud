@@ -413,7 +413,7 @@ mattermost_bootstrap() {
   if ! mmctl user search "$user" >/dev/null 2>&1; then
     mmctl user create --username "$user" --password "$password" --email admin@users.invalid --system-admin --email-verified >/dev/null
   fi
-  mmctl team search octogee 2>/dev/null | grep -q '"name": "octogee"' \
+  mmctl team search octogee 2>/dev/null | grep '"name": "octogee"' >/dev/null \
     || mmctl team create --name octogee --display-name Octogee --private >/dev/null
   mmctl team users add octogee "$user" >/dev/null
   local current
