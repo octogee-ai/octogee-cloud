@@ -92,9 +92,20 @@ func TestUpgradesFromTheNewestEarlierBuildThatPassed(t *testing.T) {
 		candidate     string
 		smokes        map[string]string
 		expired, down bool
+		outdated      string
 	}
+	asked := map[string]int{}
 	find := func(s state) scripttest.Result {
+		clear(asked)
 		return github(t, "scripts/ci/previous-build.mjs", func(call scripttest.Call) scripttest.Reply {
+			for _, workflow := range []string{"build-main.yml", "kind-smoke.yml"} {
+				if !call.Has("--workflow=" + workflow) {
+					continue
+				}
+				if asked[workflow]++; workflow == s.outdated && asked[workflow] == 1 {
+					return scripttest.Out(nodetest.JSON(t, []map[string]any{{"databaseId": 1, "headSha": strings.Repeat("e", 40)}}))
+				}
+			}
 			switch {
 			case s.down:
 				return scripttest.Fail("HTTP 502")
@@ -118,20 +129,23 @@ func TestUpgradesFromTheNewestEarlierBuildThatPassed(t *testing.T) {
 				return scripttest.Out("7\n")
 			}
 			return scripttest.Reply{}
-		}, "--candidate="+s.candidate)
+		}, "--candidate="+s.candidate, "--pause=0")
 	}
 	for name, test := range map[string]struct {
 		state   state
 		want    string
 		refusal []string
+		asked   int
 	}{
-		"newest ancestor": {state{candidate: commit, smokes: map[string]string{title(older): "success", title(oldest): "success", title(newest): "success"}}, "sha=" + older + "\nrun-id=102\n", nil},
-		"newest failed":   {state{candidate: commit, smokes: map[string]string{title(older): "failure", title(oldest): "success"}}, "sha=" + oldest + "\nrun-id=103\n", nil},
-		"diagnostic only": {state{candidate: commit, smokes: map[string]string{title(older) + " (Luna diagnostic)": "success", title(oldest): "success"}}, "sha=" + oldest + "\nrun-id=103\n", nil},
-		"none passed":     {state{candidate: commit, smokes: map[string]string{title(older): "failure"}}, "", []string{"passing Kind smoke", older, oldest}},
-		"manifest gone":   {state{candidate: commit, smokes: map[string]string{title(older): "success", title(oldest): "success"}, expired: true}, "", []string{"run 102", "image-manifest-" + older, "expired or is missing"}},
-		"GitHub down":     {state{candidate: commit, down: true}, "", []string{"HTTP 502"}},
-		"short candidate": {state{candidate: "abc1234"}, "", []string{"full 40-character SHA"}},
+		"newest ancestor": {state{candidate: commit, smokes: map[string]string{title(older): "success", title(oldest): "success", title(newest): "success"}}, "sha=" + older + "\nrun-id=102\n", nil, 1},
+		"newest failed":   {state{candidate: commit, smokes: map[string]string{title(older): "failure", title(oldest): "success"}}, "sha=" + oldest + "\nrun-id=103\n", nil, 1},
+		"diagnostic only": {state{candidate: commit, smokes: map[string]string{title(older) + " (Luna diagnostic)": "success", title(oldest): "success"}}, "sha=" + oldest + "\nrun-id=103\n", nil, 1},
+		"outdated builds": {state{candidate: commit, smokes: map[string]string{title(older): "success"}, outdated: "build-main.yml"}, "sha=" + older + "\nrun-id=102\n", nil, 2},
+		"outdated smokes": {state{candidate: commit, smokes: map[string]string{title(older): "success"}, outdated: "kind-smoke.yml"}, "sha=" + older + "\nrun-id=102\n", nil, 2},
+		"none passed":     {state{candidate: commit, smokes: map[string]string{title(older): "failure"}}, "", []string{"passing Kind smoke", older, oldest}, 5},
+		"manifest gone":   {state{candidate: commit, smokes: map[string]string{title(older): "success", title(oldest): "success"}, expired: true}, "", []string{"run 102", "image-manifest-" + older, "expired or is missing"}, 1},
+		"GitHub down":     {state{candidate: commit, down: true}, "", []string{"HTTP 502"}, 1},
+		"short candidate": {state{candidate: "abc1234"}, "", []string{"full 40-character SHA"}, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			result := find(test.state)
@@ -139,6 +153,9 @@ func TestUpgradesFromTheNewestEarlierBuildThatPassed(t *testing.T) {
 				result.Refused(t, test.refusal...)
 			} else if result.Succeeded(t); result.Stdout != test.want {
 				t.Errorf("printed %q, want %q", result.Stdout, test.want)
+			}
+			if asked["build-main.yml"] != test.asked {
+				t.Errorf("searched %d times, want %d", asked["build-main.yml"], test.asked)
 			}
 		})
 	}

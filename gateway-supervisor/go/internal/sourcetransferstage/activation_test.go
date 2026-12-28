@@ -135,11 +135,18 @@ func TestActivationManifestRetention(t *testing.T) {
 
 func TestManifestWithOnlyPeerBindingsGainsTheAccountRoute(t *testing.T) {
 	const id, account = "octogee-alice-coach", "alice-coach"
-	route := map[string]any{"agentId": id, "match": map[string]any{"channel": "mattermost", "accountId": account}}
-	peer := map[string]any{"agentId": id, "match": map[string]any{"channel": "mattermost", "accountId": account, "peer": map[string]any{"kind": "channel", "id": "room"}}}
-	for name, bindings := range map[string][]any{"peer only": {peer}, "already routed": {route, peer}} {
+	binding := func(peer map[string]any) map[string]any {
+		match := map[string]any{"channel": "mattermost", "accountId": account}
+		if peer != nil {
+			match["peer"] = peer
+		}
+		return map[string]any{"agentId": id, "match": match}
+	}
+	route := func() map[string]any { return binding(nil) }
+	room := func() map[string]any { return binding(map[string]any{"kind": "channel", "id": "room"}) }
+	for name, bindings := range map[string][]any{"peer only": {room()}, "already routed": {route(), room()}} {
 		got, err := validateManifestAgent(map[string]any{"id": id}, map[string]any{"botToken": "fixture"}, bindings, "alice", id, account)
-		if err != nil || !reflect.DeepEqual(got["bindings"], []any{route, peer}) {
+		if err != nil || !reflect.DeepEqual(got["bindings"], []any{route(), room()}) {
 			t.Fatalf("%s: bindings %v, %v", name, got["bindings"], err)
 		}
 	}

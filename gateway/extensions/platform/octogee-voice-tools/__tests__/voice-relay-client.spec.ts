@@ -60,17 +60,16 @@ describe("voice relay client — stt", () => {
     const relay = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     try {
       await once(relay, "listening");
-      const closed = new Promise<void>((resolve) => {
-        relay.on("connection", (socket) => {
-          socket.on("close", () => resolve());
-          socket.send(JSON.stringify({ type: "final", text: "good morning" }));
-        });
+      const closed = vi.fn();
+      relay.on("connection", (socket) => {
+        socket.on("close", closed);
+        socket.send(JSON.stringify({ type: "final", text: "good morning" }));
       });
       const onFinal = vi.fn();
       const onError = vi.fn();
       const { port } = relay.address() as AddressInfo;
       createVoiceRelayClient({ baseUrl: `http://127.0.0.1:${port}`, gatewayId: "gw-mom", tokenPath: "/nonexistent/token" }).openStt({ onFinal, onError });
-      await closed;
+      await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce(), { timeout: 1_000 });
       expect(onFinal).toHaveBeenCalledExactlyOnceWith("good morning");
       expect(onError).not.toHaveBeenCalled();
     } finally {
