@@ -59,7 +59,7 @@ describe("package checks selected before runner allocation", () => {
 
   it.each([
     [], ["new-component/index.ts"], ["core/src/platform-state.ts"], ["shared/types/user.ts"],
-    ["core-testing/src/index.ts"], ["scripts/src/main.ts"],
+    ["core-testing/src/index.ts"], ["scripts/lib/platform-boundary.ts"],
     [".github/workflows/checks.yml"], ["gateway/openclaw-tarball/current.json"],
     ["platform-api/package.json"], ["pnpm-lock.yaml"], ["pnpm-workspace.yaml"],
   ])("runs every package when selection is uncertain: %j", (...paths: string[]) => {

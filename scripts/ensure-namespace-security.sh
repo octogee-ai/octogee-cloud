@@ -59,7 +59,7 @@ if [[ "$MODE" == "enforce" ]]; then
     pod-security.kubernetes.io/enforce-version=latest
   )
 else
-  current_enforce="$("${kubectl_target[@]}" get namespace "$TARGET_NAMESPACE" -o jsonpath='{.metadata.labels.pod-security\\.kubernetes\\.io/enforce}')"
+  current_enforce="$("${kubectl_target[@]}" get namespace "$TARGET_NAMESPACE" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')"
   if [[ -n "$current_enforce" ]]; then
     "${kubectl_target[@]}" label namespace "$TARGET_NAMESPACE" \
       pod-security.kubernetes.io/enforce- \

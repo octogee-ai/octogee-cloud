@@ -12,6 +12,16 @@ const ignoreWindow = 60 * 24 * time.Hour
 
 var issue = regexp.MustCompile(`#\d+`)
 
+// plainDate holds a TOML date without a time, and stays empty for any other value.
+type plainDate string
+
+func (d *plainDate) UnmarshalTOML(value any) error {
+	if date, ok := value.(time.Time); ok && date.Location().String() == "date-local" {
+		*d = plainDate(date.Format(time.DateOnly))
+	}
+	return nil
+}
+
 func ignoredAdvisories(r Repository) ([]string, error) {
 	source, err := r.read("osv-scanner.toml")
 	if err != nil {
@@ -25,7 +35,7 @@ func IgnoredAdvisories(source string, now time.Time) []string {
 	var config struct {
 		IgnoredVulns []struct {
 			ID          string    `toml:"id"`
-			IgnoreUntil time.Time `toml:"ignoreUntil"`
+			IgnoreUntil plainDate `toml:"ignoreUntil"`
 			Reason      string    `toml:"reason"`
 		}
 	}
@@ -42,9 +52,9 @@ func IgnoredAdvisories(source string, now time.Time) []string {
 		if !issue.MatchString(entry.Reason) {
 			problems = append(problems, "osv-scanner.toml: "+name+" has no reason that cites an issue, such as #1234")
 		}
-		if entry.IgnoreUntil.IsZero() {
-			problems = append(problems, "osv-scanner.toml: "+name+" has no ignoreUntil date")
-		} else if entry.IgnoreUntil.Format(time.DateOnly) > now.Add(ignoreWindow).Format(time.DateOnly) {
+		if entry.IgnoreUntil == "" {
+			problems = append(problems, "osv-scanner.toml: "+name+" has no ignoreUntil date, such as 2026-01-31")
+		} else if string(entry.IgnoreUntil) > now.Add(ignoreWindow).Format(time.DateOnly) {
 			problems = append(problems, "osv-scanner.toml: "+name+" is ignored for more than 60 days")
 		}
 	}

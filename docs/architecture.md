@@ -345,9 +345,6 @@ Each platform service compiles to a Go binary from its `go/` module:
 | LLM broker | `buildAppDeps` in `llm-broker/go/main.go` | A rail registry (`ModelBrokerRail` in `llm-broker/go/internal/broker/rails.go`): how each call is gated, metered and charged |
 | Edge | `gateway-edge/go/cmd/gateway-edge/main.go` (`server.New` in `gateway-edge/go/internal/server/`) | Nothing; the edge serves only its own gateway's routes |
 
-`scripts/src/main.ts` exposes an extension hook (`OCTOGEE_SCRIPTS_EXTENSION_MODULE`)
-that loads a product's CLI commands, deployment targets and entitlement resolvers
-at runtime (`registerScriptsExtension`).
 Most service images build static Go binaries onto
 `gcr.io/distroless/static-debian12:nonroot` (`gateway-edge` uses
 `debian:bookworm-slim`); `platform-api` uses

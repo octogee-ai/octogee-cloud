@@ -32,6 +32,10 @@ func step(job any, use string) charttest.Object {
 func TestKindSmokeTestsTheImagesOfTheCommitItIsNamedAfter(t *testing.T) {
 	smoke := workflow(t, "kind-smoke.yml")
 	charttest.Equal(t, "trigger", charttest.At(smoke, "on.workflow_run"), "{workflows: [Build main], types: [completed], branches: [main]}")
+	condition := strings.Join(strings.Fields(charttest.Text(smoke, "jobs.build.if")), " ")
+	if want := "github.repository == 'octogee-ai/octogee-cloud' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))"; condition != want {
+		t.Errorf("the smokes start when %s\nwant %s", condition, want)
+	}
 	charttest.Equal(t, "manual commit", charttest.At(smoke, "on.workflow_dispatch.inputs.sha.required"), "true")
 	charttest.Equal(t, "manual diagnostic", charttest.At(smoke, "on.workflow_dispatch.inputs.luna_diagnostic.default"), "false")
 	if got, want := charttest.Text(smoke, "run-name"), title("${{ github.event.workflow_run.head_sha || inputs.sha }}")+"${{ inputs.luna_diagnostic && ' (Luna diagnostic)' || '' }}"; got != want {
