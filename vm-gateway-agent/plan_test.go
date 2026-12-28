@@ -45,11 +45,11 @@ func TestPlanBundle(t *testing.T) {
 		if plan.Init == nil || plan.Init.Name != "octogee-fix-perms" {
 			t.Fatalf("unexpected init: %+v", plan.Init)
 		}
-		if plan.Init.Config.User != "999:999" || plan.Init.Config.HostConfig.RestartPolicy.Name != "no" {
+		if plan.Init.Config.User != "1000:1000" || plan.Init.Config.HostConfig.RestartPolicy.Name != "no" {
 			t.Fatalf("unexpected init config: %+v", plan.Init.Config)
 		}
 		gw := plan.Services[0]
-		if gw.Name != "octogee-gateway" || gw.Config.User != "999:999" || gw.Config.Entrypoint != nil {
+		if gw.Name != "octogee-gateway" || gw.Config.User != "1000:1000" || gw.Config.Entrypoint != nil {
 			t.Fatalf("unexpected gateway: %+v", gw)
 		}
 		wantBinds := []string{
@@ -57,7 +57,6 @@ func TestPlanBundle(t *testing.T) {
 			"/srv/octogee/volumes/secret-resolver/secret-resolver.mjs:/octogee/scripts/secret-resolver.mjs:ro",
 			"/srv/octogee/tokens/gateway-broker-sa-token:/var/run/secrets/octogee-gateway-broker:ro",
 			"/home/octo/Documents:/home/octo/Documents",
-			"/run/octogee/gateway-openclaw-vnc:/run/octogee-desktop-vnc:ro",
 		}
 		if !reflect.DeepEqual(*gw.Config.HostConfig.Binds, wantBinds) {
 			t.Fatalf("binds = %v, want %v", *gw.Config.HostConfig.Binds, wantBinds)
@@ -70,7 +69,7 @@ func TestPlanBundle(t *testing.T) {
 			t.Fatalf("bad spec labels: %v", gw.Config.Labels)
 		}
 		edge := plan.Services[1]
-		if edge.Name != "octogee-gateway-edge" || edge.Config.User != "999:998" {
+		if edge.Name != "octogee-gateway-edge" || edge.Config.User != "1000:1000" {
 			t.Fatalf("unexpected gateway-edge: %+v", edge)
 		}
 		hasK8s := false
@@ -83,7 +82,7 @@ func TestPlanBundle(t *testing.T) {
 			t.Fatalf("unexpected edge: %+v", edge)
 		}
 		edgeBinds := strings.Join(*edge.Config.HostConfig.Binds, ",")
-		if !strings.Contains(edgeBinds, "/srv/octogee/edge-desktop-control:/var/run/secrets/octogee-desktop-control:ro") {
+		if !strings.Contains(edgeBinds, "/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro") {
 			t.Fatalf("edge missing desktop control secret bind: %s", edgeBinds)
 		}
 	})
@@ -160,8 +159,8 @@ func TestPlanBundle(t *testing.T) {
 			return p
 		}
 		x11 := withShm(strPtr("x11"))
-		if x11.Services[0].Config.User != "1000:1000" || x11.Init.Config.User != "1000:1000" || x11.Services[1].Config.User != "1000:998" {
-			t.Fatalf("expected x11 gateway/init 1000:1000 and edge 1000:998, got gw=%s init=%s edge=%s", x11.Services[0].Config.User, x11.Init.Config.User, x11.Services[1].Config.User)
+		if x11.Services[0].Config.User != "1000:1000" || x11.Init.Config.User != "1000:1000" || x11.Services[1].Config.User != "1000:1000" {
+			t.Fatalf("expected x11 gateway, init and edge to run as 1000:1000, got gw=%s init=%s edge=%s", x11.Services[0].Config.User, x11.Init.Config.User, x11.Services[1].Config.User)
 		}
 		gw := x11.Services[0].Config.HostConfig
 		if gw.ShmSize == nil || *gw.ShmSize != 256*1024*1024 {
@@ -195,73 +194,17 @@ func TestPlanBundle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p.Services[2].Name != "octogee-desktop-node" || p.Services[2].Config.User != "1000:1000" || p.Services[2].Config.HostConfig.PidMode != "" {
-			t.Fatalf("unexpected desktop-node (must run as 1000:1000 without host PidMode): %+v", p.Services[2])
-		}
-		// Non-X11 gateway and desktop-node both join SharedVolumeGID (1999) for shared Documents; gateway-edge does not.
-		if !reflect.DeepEqual(p.Services[0].Config.HostConfig.GroupAdd, []string{"1999"}) {
-			t.Fatalf("gateway GroupAdd = %v, want [1999]", p.Services[0].Config.HostConfig.GroupAdd)
-		}
-		if !reflect.DeepEqual(p.Services[2].Config.HostConfig.GroupAdd, []string{"1999"}) {
-			t.Fatalf("desktop-node GroupAdd = %v, want [1999]", p.Services[2].Config.HostConfig.GroupAdd)
-		}
-		if len(p.Services[1].Config.HostConfig.GroupAdd) != 0 {
-			t.Fatalf("expected gateway-edge GroupAdd empty without 3-way shared volume, got %v", p.Services[1].Config.HostConfig.GroupAdd)
-		}
-		// X11 bundles keep Documents single-owner 1000:1000 and omit SharedVolumeGID from GroupAdd.
-		bX11 := bundleFixture()
-		bX11.Desktop = strPtr("x11")
-		bX11.Containers = append(bX11.Containers, GatewayVmRuntimeContainer{
-			Name:    GatewayDesktopNodeContainer,
-			Image:   bX11.Containers[0].Image,
-			Env:     map[string]string{},
-			Command: &cmd,
-		})
-		pX11, err := PlanBundle(bX11, ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, svc := range pX11.Services {
-			if len(svc.Config.HostConfig.GroupAdd) != 0 {
-				t.Fatalf("x11 %s GroupAdd = %v, want empty", svc.Name, svc.Config.HostConfig.GroupAdd)
-			}
-		}
-		// Sharing a volume across all three distinct non-X11 identities attaches
-		// SharedThreeWayVolumeGID (1998) to all three participants, while keeping
-		// SharedVolumeGID (1999, Documents) exclusively on gateway and desktop-node.
-		bShared := bundleFixture()
-		bShared.Volumes = append(bShared.Volumes, GatewayVmRuntimeVolume{Name: "tri-shared", Kind: "emptyDir"})
-		bShared.Containers[0].Mounts = append(bShared.Containers[0].Mounts, GatewayVmRuntimeMount{Volume: "tri-shared", MountPath: "/tri"})
-		bShared.Containers[1].Mounts = append(bShared.Containers[1].Mounts, GatewayVmRuntimeMount{Volume: "tri-shared", MountPath: "/tri"})
-		bShared.Containers = append(bShared.Containers, GatewayVmRuntimeContainer{
-			Name:    GatewayDesktopNodeContainer,
-			Image:   bShared.Containers[0].Image,
-			Env:     map[string]string{},
-			Command: &cmd,
-			Mounts:  []GatewayVmRuntimeMount{{Volume: "tri-shared", MountPath: "/tri"}},
-		})
-		pShared, err := PlanBundle(bShared, ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantGroups := map[string][]string{
-			"octogee-gateway":      {"1998", "1999"},
-			"octogee-gateway-edge": {"1998"},
-			"octogee-desktop-node": {"1998", "1999"},
-		}
-		for _, svc := range pShared.Services {
-			if !reflect.DeepEqual(svc.Config.HostConfig.GroupAdd, wantGroups[svc.Name]) {
-				t.Fatalf("%s GroupAdd = %v, want %v", svc.Name, svc.Config.HostConfig.GroupAdd, wantGroups[svc.Name])
-			}
+		if p.Services[2].Name != "octogee-desktop-node" || p.Services[2].Config.User != "1000:1000" || p.Services[2].Config.HostConfig.PidMode != "host" {
+			t.Fatalf("unexpected desktop-node (must run as 1000:1000 and see the desktop's processes): %+v", p.Services[2])
 		}
 		if p.Services[0].Config.HostConfig.PidMode != "" {
 			t.Fatalf("unexpected gateway pidMode: %+v", p.Services[0].Config.HostConfig)
 		}
 		mountsAuth := func(spec DockerContainerSpec) bool {
-			return slices.ContainsFunc(*spec.Config.HostConfig.Binds, func(bind string) bool { return strings.Contains(bind, ":"+GatewayHostDesktopAuthDir+":") })
+			return slices.ContainsFunc(spec.Config.HostConfig.Mounts, func(m DockerMount) bool { return m.Target == GatewayHostDesktopAuthDir && m.ReadOnly })
 		}
 		if !mountsAuth(p.Services[0]) {
-			t.Fatalf("gateway has no desktop auth: %v", *p.Services[0].Config.HostConfig.Binds)
+			t.Fatalf("gateway has no desktop auth: %+v", p.Services[0].Config.HostConfig.Mounts)
 		}
 		noAuth, err := PlanBundle(bundleFixture(), PlanContext{StateRoot: ctx.StateRoot, InstanceID: ctx.InstanceID, DesktopAuth: false})
 		if err != nil || mountsAuth(noAuth.Services[0]) {

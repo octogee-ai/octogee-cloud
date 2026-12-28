@@ -7,7 +7,7 @@ network=${2:-cloudbuild}
 here=$(cd "$(dirname "$0")" && pwd)
 
 verify_vm() (
-  local desktop=$1 uid=$2
+  local desktop=$1 uid=1000
   local volume projects keeper
   local sandbox=(--user "$uid:$uid" --cap-drop ALL --security-opt no-new-privileges)
   local tmpfs=(--opt type=tmpfs --opt device=tmpfs --opt "o=uid=$uid,gid=$uid,mode=0700")
@@ -38,5 +38,5 @@ verify_vm() (
     --mount "$mount,volume-subpath=resolver/secret-resolver.mjs,target=/octogee/scripts/secret-resolver.mjs,readonly" \
     "$image" /tmp/prelaunch.mjs
 )
-verify_vm omarchy 999
-verify_vm x11 1000
+verify_vm omarchy
+verify_vm x11
