@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
@@ -64,5 +65,18 @@ func TestCommittedModelCatalogsMatchTheSharedCatalog(t *testing.T) {
 		if string(got) != string(want) {
 			t.Errorf("%s does not match the shared model catalog; run node shared/refresh-model-catalog.mjs --sync-only", name)
 		}
+	}
+}
+
+// The platform API and the secret resolver each test that they accept exactly these providers.
+func TestKeyProvidersOfferedAreTheOnesTheBrokersAccept(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const list = `import(process.argv[1]).then(m => console.log([...m.MODEL_CREDENTIAL_STATIC_PROVIDER_IDS].sort().join(" ")))`
+	offered := scripttest.Script{Path: node, Args: []string{"-e", list, scripttest.Path("shared/dist/types/model-credentials.js")}}.Run(t).Succeeded(t)
+	if want := "anthropic grok minimax openai openai-compatible openrouter"; strings.TrimSpace(offered.Stdout) != want {
+		t.Errorf("the shared catalog offers %s, the brokers accept %s", offered.Stdout, want)
 	}
 }

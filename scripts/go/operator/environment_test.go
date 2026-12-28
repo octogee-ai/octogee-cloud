@@ -1,6 +1,7 @@
 package operator
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -262,6 +263,9 @@ func (m *secretManager) gcloud(t testing.TB) func(call) reply {
 			}
 			return reply{}
 		case strings.HasPrefix(line, "secrets create "):
+			if _, found := m.secrets[key(words[2])]; found {
+				return scripttest.Fail("ALREADY_EXISTS")
+			}
 			m.secrets[key(words[2])] = []secretVersion{{"ENABLED", payload()}}
 			return reply{}
 		case strings.HasPrefix(line, "secrets add-iam-policy-binding "):
@@ -296,9 +300,11 @@ func (m *secretManager) gcloud(t testing.TB) func(call) reply {
 	}
 }
 
-// cluster keeps the Secrets of one namespace.
+// cluster keeps the Secrets of one namespace. Commands reach the context that was selected last, unless they name one.
 type cluster struct {
 	context, namespace string
+	selected           string
+	pinned             bool
 	secrets            map[string]map[string]string
 	restarted          []string
 	fail               string
@@ -310,19 +316,24 @@ func (k *cluster) kubectl(t testing.TB) func(call) reply {
 	return func(c call) reply {
 		words := operands(c, "--context", "--namespace", "-n", "-o", "-f")
 		line := strings.Join(words, " ")
-		if context := c.Flag("--context"); context != "" && context != k.context {
-			t.Errorf("reached cluster %q: %s", context, c)
+		if name, found := strings.CutPrefix(line, "config use-context "); found {
+			if !k.pinned {
+				k.selected = name
+			}
+			return reply{}
 		}
-		if namespace := c.Flag("-n"); namespace != "" && namespace != k.namespace {
-			t.Errorf("reached namespace %q: %s", namespace, c)
+		if line == "config current-context" {
+			return scripttest.Out(k.selected + "\n")
+		}
+		if context := cmp.Or(c.Flag("--context"), k.selected); context != k.context {
+			t.Errorf("reached cluster %q: %s", context, c)
 		}
 		if k.fail != "" && strings.HasPrefix(line, k.fail) {
 			return scripttest.Fail("Forbidden")
 		}
+		namespace := cmp.Or(c.Flag("-n"), c.Flag("--namespace"))
 		switch {
-		case line == "config current-context":
-			return scripttest.Out(k.context + "\n")
-		case strings.HasPrefix(line, "config use-context "), line == "cluster-info", strings.HasPrefix(line, "get namespace "):
+		case line == "cluster-info", strings.HasPrefix(line, "get namespace "):
 			return reply{}
 		case strings.HasPrefix(line, "rollout restart "):
 			k.restarted = append(k.restarted, words[2])
@@ -330,22 +341,33 @@ func (k *cluster) kubectl(t testing.TB) func(call) reply {
 		case strings.HasPrefix(line, "rollout status "), strings.HasPrefix(line, "logs"):
 			return reply{}
 		case strings.HasPrefix(line, "get secret "):
+			k.within(t, c, namespace)
 			return k.get(c, words[2])
 		case strings.HasPrefix(line, "create secret generic "):
-			return k.manifest(t, c, words[3])
+			return k.manifest(t, c, words[3], namespace)
 		case line == "apply":
 			var secret struct {
-				Name string
-				Data map[string]string
+				Name, Namespace string
+				Data            map[string]string
 			}
 			if err := json.Unmarshal([]byte(c.Stdin), &secret); err != nil {
 				return scripttest.Fail("no objects passed to apply")
 			}
+			if namespace != "" && secret.Namespace != "" && namespace != secret.Namespace {
+				return scripttest.Fail("the namespace from the provided object does not match the namespace " + namespace)
+			}
+			k.within(t, c, cmp.Or(secret.Namespace, namespace))
 			k.secrets[secret.Name] = secret.Data
 			return reply{}
 		}
 		t.Errorf("unexpected kubectl call: %s", c)
 		return scripttest.Fail("unexpected")
+	}
+}
+
+func (k *cluster) within(t testing.TB, c call, namespace string) {
+	if namespace = cmp.Or(namespace, "default"); namespace != k.namespace {
+		t.Errorf("reached namespace %q: %s", namespace, c)
 	}
 }
 
@@ -363,7 +385,7 @@ func (k *cluster) get(c call, name string) reply {
 	return scripttest.Out("secret/" + name + "\n")
 }
 
-func (k *cluster) manifest(t testing.TB, c call, name string) reply {
+func (k *cluster) manifest(t testing.TB, c call, name, namespace string) reply {
 	data := map[string]string{}
 	for _, arg := range c.Args {
 		if literal, found := strings.CutPrefix(arg, "--from-literal="); found {
@@ -379,7 +401,7 @@ func (k *cluster) manifest(t testing.TB, c call, name string) reply {
 			}
 		}
 	}
-	raw, err := json.Marshal(map[string]any{"name": name, "data": data})
+	raw, err := json.Marshal(map[string]any{"name": name, "namespace": namespace, "data": data})
 	if err != nil {
 		t.Error(err)
 	}

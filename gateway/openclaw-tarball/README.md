@@ -2230,11 +2230,9 @@ mode off; Builder choices survive. The retired `skills.workshop` key remains abs
 The image gate rejects the ignored-policy warning even when Native reports
 `valid: true`.
 
-The native regression `tests/specs/openclaw-workshop-native.spec.ts` checks the
-pinned CLI version, validates both classes through their actual writers, reproduces
-the unmarked write refusal and verifies Workshop survives Doctor plus reconciliation.
-It uses `OCTOGEE_TEST_OPENCLAW_BIN`, `OCTOGEE_TEST_OPENCLAW_NPM`,
-`OCTOGEE_TEST_OPENCLAW_EXTENSIONS` and a disposable `OCTOGEE_TEST_POSTGRES_DSN`.
+The class policy and config writer tests in `scripts/go/gateway` and
+`gateway-supervisor/go/internal/sysconfig` hold that marker and policy for both
+classes, and the image gate validates each template with the installed CLI.
 The installed-runtime comparison and active-chat abort replay use
 `gateway-supervisor/ops/prove-agent-detach.ts` and `gateway-supervisor/ops/prove-activation-abort.ts`.
 These tools exercise detach and abort behavior against a disposable PostgreSQL
