@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -234,7 +233,5 @@ func TestSharedSecretsResolveOnlyThroughThePlatform(t *testing.T) {
 			"octogee-mattermost": {"source": "file", "path": "` + h.path("secrets/mattermost-accounts.json") + `", "mode": "json"}}}`,
 	})
 	h.settled()
-	if info, err := os.Stat(h.path("openclaw.json")); err != nil || info.Mode().Perm() != 0o600 {
-		t.Errorf("configuration mode is %v (%v)", info.Mode(), err)
-	}
+	h.mode("openclaw.json", 0o600)
 }
