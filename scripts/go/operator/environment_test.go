@@ -208,6 +208,7 @@ type secretManager struct {
 	bindings map[string][]string
 	address  string
 	fail     string
+	sealed   string // a secret that exists but may not be read
 }
 
 func newSecretManager(values map[string]string) *secretManager {
@@ -283,6 +284,9 @@ func (m *secretManager) gcloud(t testing.TB) func(call) reply {
 			return reply{}
 		case line == "secrets versions access latest":
 			name := key(c.Flag("--secret"))
+			if c.Flag("--secret") == m.sealed {
+				return scripttest.Fail("PERMISSION_DENIED")
+			}
 			if m.latest(name) == "" {
 				return absent
 			}
@@ -330,6 +334,7 @@ type cluster struct {
 	secrets            map[string]map[string]string
 	restarted          []string
 	fail               string
+	sealed             string // "cluster" and the name of a secret that may not be read
 }
 
 var secretKey = regexp.MustCompile(`^jsonpath=\{\.data\.(.+)\}$`)
@@ -365,6 +370,9 @@ func (k *cluster) kubectl(t testing.TB) func(call) reply {
 			return reply{}
 		case strings.HasPrefix(line, "get secret "):
 			k.within(t, c, namespace)
+			if k.sealed == "cluster "+words[2] {
+				return scripttest.Fail("Forbidden")
+			}
 			return k.get(c, words[2])
 		case strings.HasPrefix(line, "create secret generic "):
 			return k.manifest(t, c, words[3], namespace)

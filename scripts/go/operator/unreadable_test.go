@@ -6,36 +6,37 @@ import (
 	"testing"
 )
 
-func TestSecretSetupKeepsCredentialsItCannotRead(t *testing.T) {
+// A credential that cannot be read is not an absent one: replacing it would lock the environment out of its own data.
+func TestSecretSetupStopsAtACredentialItCannotRead(t *testing.T) {
 	t.Parallel()
-	for name, fail := range map[string]func(*installation){
-		"Secret Manager": func(i *installation) { i.manager.fail = "secrets versions access" },
-		"cluster":        func(i *installation) { i.cluster.fail = "get secret" },
+	env := maps.Clone(providerKeys)
+	for _, name := range []string{"FIREBASE_AUTH_GOOGLE_CLIENT_ID", "FIREBASE_AUTH_GOOGLE_CLIENT_SECRET", "FIREBASE_AUTH_GITHUB_CLIENT_ID", "FIREBASE_AUTH_GITHUB_CLIENT_SECRET"} {
+		env[name] = "login " + name
+	}
+	for _, sealed := range []string{
+		"agent-control-router-ed25519-test", "byot-sync-internal-ed25519-test", "gitea-admin-password-test", "gitea-api-token-test",
+		"connect-state-secret-test", "GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN", "SOCIAL_NOTIFICATION_BEARER_TOKEN",
+		"FLEET_CONTROLLER_PRIVATE_KEY", "FLEET_CONTROLLER_PUBLIC_KEY", "INVITE_SECRET",
+		"cluster gitea-ssh-key", "cluster mattermost-gateway", "cluster gitea-credentials", "cluster octogee-anthropic",
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(sealed, func(t *testing.T) {
 			t.Parallel()
-			env := maps.Clone(providerKeys)
-			for _, name := range []string{"FIREBASE_AUTH_GOOGLE_CLIENT_ID", "FIREBASE_AUTH_GOOGLE_CLIENT_SECRET", "FIREBASE_AUTH_GITHUB_CLIENT_ID", "FIREBASE_AUTH_GITHUB_CLIENT_SECRET"} {
-				env[name] = "login " + name
-			}
 			install := newInstallation(t, "test-west", "", env)
-			install.run(t, "setup-secrets.sh", "--env=test", "--deployment-target=test-west", "--phase=bootstrap", "--yes").Succeeded(t)
-			install.bootstrapServices()
-			install.run(t, "setup-secrets.sh", "--env=test", "--deployment-target=test-west", "--phase=launch", "--yes").Succeeded(t)
-			stored, applied := install.manager.values(), install.cluster.snapshot()
-			fail(install)
-			install.run(t, "setup-secrets.sh", "--env=test", "--deployment-target=test-west", "--phase=launch", "--yes").Refused(t)
-			if after := install.manager.values(); !reflect.DeepEqual(after, stored) {
-				for key := range after {
-					if after[key] != stored[key] {
-						t.Errorf("replaced %s", key)
-					}
-				}
+			install.manager.secrets[install.target.FirebaseProjectID+"/INVITE_SECRET"] = []secretVersion{{"ENABLED", "invite-value"}}
+			phase := func(name string) []string {
+				return []string{"--env=test", "--deployment-target=test-west", "--phase=" + name, "--yes"}
 			}
-			for name, data := range install.cluster.snapshot() {
-				if !reflect.DeepEqual(data, applied[name]) {
-					t.Errorf("replaced the cluster's %s", name)
-				}
+			install.run(t, "setup-secrets.sh", phase("bootstrap")...).Succeeded(t)
+			install.bootstrapServices()
+			install.run(t, "setup-secrets.sh", phase("launch")...).Succeeded(t)
+			stored, applied := maps.Clone(install.manager.secrets), install.cluster.snapshot()
+			install.manager.sealed, install.cluster.sealed = sealed, sealed
+			install.run(t, "setup-secrets.sh", phase("bootstrap")...).Refused(t, "Could not read")
+			if !reflect.DeepEqual(install.manager.secrets, stored) {
+				t.Error("changed Secret Manager")
+			}
+			if !reflect.DeepEqual(install.cluster.secrets, applied) {
+				t.Error("changed the namespace's secrets")
 			}
 		})
 	}
