@@ -13,9 +13,8 @@ Gateway boot steps and the provisioner live in
 starts containers and manages the home disk on an isolated gateway VM lives
 in [`vm-gateway-agent/`](../vm-gateway-agent/).
 
-`__tests__/` holds the specs for both, and for shell scripts and Python
-tests elsewhere in the repository, such as `gateway/entrypoint.sh` and the
-tests under `desktop/image/`.
+`go/` holds the tests for both, and for shell scripts elsewhere in the
+repository, such as `gateway/entrypoint.sh`.
 
 ## What is here
 
@@ -29,7 +28,6 @@ tests under `desktop/image/`.
 | `go/installer/`, `go/images/`, `go/desktop/`, `go/vm/`, `go/release/`, `go/smoke/`, `go/openclaw/`, `go/openshell/`, `go/tools/` | Specs | Go tests that run the CI tools, installers and shell scripts against fake commands |
 | `*.sh` at the top level | Operator | Setting up, verifying and tearing down an install's namespace, secrets, Mattermost, Gitea, Cloud SQL and monitoring, and shells into a gateway |
 | `ci/` | CI | `cloud-build.mjs` and `image-build.mjs` (what each image builds from), `release-packages.mjs` and `release-charts.mjs`, `core-postgres.mjs` |
-| `__tests__/` | Specs | Vitest specs |
 
 ## Retiring the legacy Discord placeholder
 
@@ -71,8 +69,7 @@ pnpm --filter @octogee/scripts test
 pnpm --filter @octogee/scripts run gate
 ```
 
-`pnpm --filter @octogee/scripts test` runs every spec under `__tests__/`. Some specs need `helm`, and the
-ones that run Python tests need `python3`. `pnpm --filter @octogee/scripts run gate` is the deny-list
+`pnpm --filter @octogee/scripts test` runs the Go tests under `go/`. They need Node, `helm` and `python3`. `pnpm --filter @octogee/scripts run gate` is the deny-list
 gate: it scans the whole repository and refuses private identifiers and
 commercial terms. `pnpm --filter @octogee/scripts run audit-coverage` lists source files no spec reaches,
 following the import graph.

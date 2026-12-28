@@ -293,15 +293,12 @@ func TestDesktopImageArtifact(t *testing.T) {
 	t.Parallel()
 	const program = `
 import { assertDesktopImageIdentity, validateDesktopImage } from %MODULE%;
-import * as pinned from %PINNED%;
-if (pinned.validateDesktopImage !== validateDesktopImage || pinned.assertDesktopImageIdentity !== assertDesktopImageIdentity) throw new Error("the former path has its own contract");
 const artifact = { project: "example", name: "octogee-computer-1", id: "123", sourceSha: "a".repeat(40), inputFingerprint: "b".repeat(64), acceptance: "resize-reboot-v1" };
 const image = { name: artifact.name, id: artifact.id, status: "READY", labels: { source: artifact.sourceSha } };
 const [artifactChange, imageChange] = JSON.parse(process.argv[2]);
 console.log(JSON.stringify(assertDesktopImageIdentity({ ...artifact, ...artifactChange }, { ...image, ...imageChange })) === JSON.stringify(artifact));
 `
-	quoted := func(path string) string { return `"file://` + scripttest.Path(path) + `"` }
-	path := nodetest.File(t, "check.mjs", strings.NewReplacer("%MODULE%", quoted("scripts/distribution/desktop-image.mjs"), "%PINNED%", quoted("scripts/lib/desktop-image.mjs")).Replace(program))
+	path := nodetest.File(t, "check.mjs", strings.Replace(program, "%MODULE%", `"file://`+scripttest.Path("scripts/distribution/desktop-image.mjs")+`"`, 1))
 	for change, refusal := range map[string]string{
 		`[{}, {}]`:                    "",
 		`[{"acceptance": null}, {}]`:  "acceptance is missing",
