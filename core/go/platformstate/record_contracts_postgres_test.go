@@ -21,6 +21,7 @@ func TestPostgresRecordContracts(t *testing.T) {
 	defer cleanup()
 	for name, check := range map[string]func(*testing.T, *Store){
 		"admission":          testAdmission,
+		"store cells":        testStoreCellNeverChanges,
 		"user fences":        testUserFences,
 		"chat accounts":      testChatAccounts,
 		"gateway lookups":    testGatewayLookups,
@@ -120,6 +121,33 @@ func testAdmission(t *testing.T, db *Store) {
 		t.Errorf("refused admission changed %+v", user)
 	}
 	wantDuplicate(t, admit("admit-thief", "new", nil), "admit-thief")
+}
+
+func testStoreCellNeverChanges(t *testing.T, db *Store) {
+	ctx := t.Context()
+	cell := func(id any) map[string]any { return map[string]any{"agentStoreShardId": id} }
+	seedUser(t, db, "celled")
+	seedGateway(t, db, "celled-gw", nil)
+	for record, patch := range map[string]func(map[string]any) error{
+		"user":    func(fields map[string]any) error { return db.Users.Patch(ctx, "celled", fields, nil) },
+		"gateway": func(fields map[string]any) error { return db.Gateways.PatchRoot(ctx, "celled-gw", fields, nil) },
+	} {
+		t.Run(record, func(t *testing.T) {
+			if err := patch(cell("cell-two")); err == nil {
+				t.Fatal("stored an invalid cell")
+			}
+			must(t, patch(cell("agent_store_02")))
+			must(t, patch(cell("agent_store_02")))
+			wantFence(t, patch(cell("agent_store_03")), "present")
+			if err := patch(cell(nil)); err == nil {
+				t.Fatal("cleared the cell")
+			}
+		})
+	}
+	root, err := db.Gateways.GetRoot(ctx, "celled-gw")
+	if user := readUser(t, db, "celled"); err != nil || *user.AgentStoreShardID != "agent_store_02" || *root.AgentStoreShardID != "agent_store_02" {
+		t.Fatalf("refused patch moved a store cell: %v", err)
+	}
 }
 
 func testUserFences(t *testing.T, db *Store) {
