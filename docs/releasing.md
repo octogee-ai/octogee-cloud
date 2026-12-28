@@ -15,18 +15,18 @@ A release `vX.Y.Z` publishes everything at one version:
 | --- | --- | --- |
 | Images | `ghcr.io/octogee-ai/octogee-cloud/<image>` | tag `vX.Y.Z`, beside the commit SHA tags |
 | Charts | `oci://ghcr.io/octogee-ai/octogee-cloud/charts/<chart>` | chart version `X.Y.Z`, app version `vX.Y.Z` |
-| npm packages | `@octogee/<package>` on npmjs.com, with provenance | `X.Y.Z` |
+| npm package | `@octogee/shared` on npmjs.com, with provenance | `X.Y.Z` |
 
 The charts are `octogee` (the platform), `octogee-gateway` (one gateway, which
-the fleet controller installs) and `octogee-monitoring`. The packages are
-`@octogee/shared`, `@octogee/core` and `@octogee/core-testing`.
+the fleet controller installs) and `octogee-monitoring`. `@octogee/core` and
+`@octogee/core-testing` are no longer published. Version 0.6.2 is the last of each.
 
 The version comes from the tag when the workflow runs; nothing in the
 repository records it. The workflow builds each package's `dist/` fresh from
-TypeScript source (`dist/` is not committed in git) and rewrites its `package.json` for npm:
-the release version, every `@octogee/*` dependency pinned to that same
-version, and no `private`, scripts, development dependencies or `file:`
-dependencies. The `octogee` chart is stamped with the release's images: each
+TypeScript source (`dist/` is not committed in git) and rewrites its
+`package.json` for npm: the release version, and no `private`, scripts or
+development dependencies.
+The `octogee` chart is stamped with the release's images: each
 platform service at `vX.Y.Z` and its index digest from Build main's image
 manifest, and the gateway images the fleet controller rolls out at the
 commit's short SHA and digest, the tag form gateway images take. The
@@ -52,15 +52,12 @@ stops when it cannot tell that apart from a chart it may not read.
 ```bash
 helm upgrade --install octogee oci://ghcr.io/octogee-ai/octogee-cloud/charts/octogee \
   --version X.Y.Z -f your-values.yaml
-npm install @octogee/core@X.Y.Z @octogee/shared@X.Y.Z
-npm install --save-dev @octogee/core-testing@X.Y.Z
+npm install @octogee/shared@X.Y.Z
 ```
 
 The chart needs no image values: it runs the release's images by digest. The
 [GKE](gke.md) and [kind](kind.md) installers still run from a checkout, so for
-them check out the tag. `@octogee/core` takes `@octogee/shared` as a peer at
-the same version. `@octogee/core-testing` holds the test helpers and takes
-`@octogee/core` and `@octogee/shared` at the same version.
+them check out the tag.
 
 ## One-time setup
 

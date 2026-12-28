@@ -18,42 +18,36 @@ const (
 	notices      = "THIRD_PARTY_NOTICES.md"
 )
 
-func manifest(name string) object {
+func manifest() object {
 	return object{
-		"name": "@octogee/" + name, "version": "0.0.0", "private": true, "license": "MIT", "type": "module", "files": []string{"dist"},
+		"name": "@octogee/shared", "version": "0.0.0", "private": true, "license": "MIT", "type": "module", "files": []string{"dist"},
 		"scripts": object{"build": "tsc"}, "devDependencies": object{"typescript": "1"},
 		"exports": object{".": object{"types": "./dist/index.d.ts", "default": "./dist/index.js"}},
 	}
 }
 
-func packRelease(t *testing.T, tag string, core object, module string) (scripttest.Result, string) {
+func packRelease(t *testing.T, tag string, manifest object, module string) (scripttest.Result, string) {
 	t.Helper()
 	root, out := t.TempDir(), t.TempDir()
 	nodetest.Write(t, filepath.Join(root, packagesTool), nodetest.Read(t, scripttest.Path(packagesTool)), 0o600)
 	nodetest.Write(t, filepath.Join(root, "LICENSE"), "license", 0o600)
 	nodetest.Write(t, filepath.Join(root, notices), "notices", 0o600)
-	for name, content := range map[string]object{"shared": manifest("shared"), "core": core, "core-testing": manifest("core-testing")} {
-		source := "export const value = 1;"
-		if name == "core" {
-			source = module
-		}
-		nodetest.Write(t, filepath.Join(root, name, "package.json"), nodetest.JSON(t, content), 0o600)
-		nodetest.Write(t, filepath.Join(root, name, "module.js"), source, 0o600)
-		nodetest.Write(t, filepath.Join(root, name, "node_modules/.bin/tsc"), "#!/bin/sh\nmkdir -p \"$4\"\ncp module.js \"$4/index.js\"\ntouch \"$4/index.d.ts\" \"$4/other.js\"\n[ ! -f stray.js ] || cp stray.js \"$4/index.spec.js\"\n", 0o700)
-	}
-	if core["stray"] == true {
-		nodetest.Write(t, filepath.Join(root, "core/stray.js"), "", 0o600)
+	nodetest.Write(t, filepath.Join(root, "shared/package.json"), nodetest.JSON(t, manifest), 0o600)
+	nodetest.Write(t, filepath.Join(root, "shared/module.js"), module, 0o600)
+	nodetest.Write(t, filepath.Join(root, "shared/node_modules/.bin/tsc"), "#!/bin/sh\nmkdir -p \"$4\"\ncp module.js \"$4/index.js\"\ntouch \"$4/index.d.ts\" \"$4/other.js\"\n[ ! -f stray.js ] || cp stray.js \"$4/index.spec.js\"\n", 0o700)
+	if manifest["stray"] == true {
+		nodetest.Write(t, filepath.Join(root, "shared/stray.js"), "", 0o600)
 	}
 	return nodetest.Tool(t, filepath.Join(root, packagesTool), scripttest.Script{Args: []string{"pack", "--tag=" + tag, "--out=" + out}}), out
 }
 
-func TestPacksPackagesThatInstallOutsideThisRepository(t *testing.T) {
-	core := manifest("core")
-	core["dependencies"] = object{"@octogee/shared": "workspace:*", "yaml": "^2.0.0"}
-	result, out := packRelease(t, "v0.4.0", core, `import "node:fs"; import "yaml/util"; import "@octogee/shared"; import "./other.js";`)
+func TestPacksAPackageThatInstallsOutsideThisRepository(t *testing.T) {
+	shared := manifest()
+	shared["dependencies"] = object{"yaml": "^2.0.0"}
+	result, out := packRelease(t, "v0.4.0", shared, `import "node:fs"; import "yaml/util"; import "@octogee/shared"; import "./other.js";`)
 	result.Succeeded(t)
-	published := nodetest.Decode[object](t, nodetest.Read(t, filepath.Join(out, "stage/core/package.json")))
-	if published["version"] != "0.4.0" || nodetest.JSON(t, published["dependencies"]) != `{"@octogee/shared":"0.4.0","yaml":"^2.0.0"}` {
+	published := nodetest.Decode[object](t, nodetest.Read(t, filepath.Join(out, "stage/shared/package.json")))
+	if published["version"] != "0.4.0" || nodetest.JSON(t, published["dependencies"]) != `{"yaml":"^2.0.0"}` {
 		t.Errorf("published version %v with %v", published["version"], published["dependencies"])
 	}
 	for _, field := range []string{"private", "scripts", "devDependencies"} {
@@ -61,23 +55,22 @@ func TestPacksPackagesThatInstallOutsideThisRepository(t *testing.T) {
 			t.Errorf("the published manifest keeps %s", field)
 		}
 	}
-	if packages := nodetest.Decode[[]object](t, nodetest.Read(t, filepath.Join(out, "packages.json"))); len(packages) != 3 {
+	if packages := nodetest.Decode[[]object](t, nodetest.Read(t, filepath.Join(out, "packages.json"))); len(packages) != 1 || packages[0]["name"] != "@octogee/shared" {
 		t.Errorf("packed %v", packages)
 	}
 	changed := func(change func(object)) object {
-		core := manifest("core")
-		change(core)
-		return core
+		shared := manifest()
+		change(shared)
+		return shared
 	}
 	for name, test := range map[string]struct {
 		tag, module string
-		core        object
+		manifest    object
 		reason      string
 	}{
-		"candidate tag":       {"v0.2.0-rc.1", "", manifest("core"), "release tag looks like"},
-		"local dependency":    {"v0.4.0", "", changed(func(m object) { m["dependencies"] = object{"other": "file:../other"} }), "only resolves inside this repository"},
-		"unpublished sibling": {"v0.4.0", "", changed(func(m object) { m["dependencies"] = object{"@octogee/scripts": "workspace:*"} }), "not in the published set"},
-		"untyped export":      {"v0.4.0", "", changed(func(m object) { m["exports"] = object{".": object{"default": "./dist/index.js"}} }), "both types and default"},
+		"candidate tag":    {"v0.2.0-rc.1", "", manifest(), "release tag looks like"},
+		"local dependency": {"v0.4.0", "", changed(func(m object) { m["dependencies"] = object{"@octogee/scripts": "workspace:*"} }), "only resolves inside this repository"},
+		"untyped export":   {"v0.4.0", "", changed(func(m object) { m["exports"] = object{".": object{"default": "./dist/index.js"}} }), "both types and default"},
 		"source export": {"v0.4.0", "", changed(func(m object) {
 			m["exports"] = object{".": object{"types": "./src/index.ts", "default": "./dist/index.js"}}
 		}), "points outside dist"},
@@ -87,10 +80,10 @@ func TestPacksPackagesThatInstallOutsideThisRepository(t *testing.T) {
 		"no license":        {"v0.4.0", "", changed(func(m object) { delete(m, "license") }), "names no license"},
 		"source files":      {"v0.4.0", "", changed(func(m object) { m["files"] = []string{"dist", "src"} }), "exactly its dist directory"},
 		"packed test":       {"v0.4.0", "", changed(func(m object) { m["stray"] = true }), "unexpected dist/index.spec.js"},
-		"undeclared import": {"v0.4.0", `import x from "yaml";`, manifest("core"), "dist/index.js imports yaml"},
+		"undeclared import": {"v0.4.0", `import x from "yaml";`, manifest(), "dist/index.js imports yaml"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			result, _ := packRelease(t, test.tag, test.core, test.module)
+			result, _ := packRelease(t, test.tag, test.manifest, test.module)
 			result.Refused(t, test.reason)
 		})
 	}

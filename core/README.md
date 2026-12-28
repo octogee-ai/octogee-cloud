@@ -2,8 +2,8 @@
 
 Use this server-side library to work with [Octogee Cloud](https://github.com/octogee-ai/octogee-cloud)
 platform state, chat and Git hosts, or gateway operations. Import the modules
-your service needs. Install [`@octogee/shared`](https://www.npmjs.com/package/@octogee/shared)
-at the same version.
+your service needs. The npm package ends at version 0.6.2: later releases
+publish [`@octogee/shared`](https://www.npmjs.com/package/@octogee/shared) only.
 
 ## Upgrading agent-store operators
 
@@ -36,7 +36,7 @@ npm. It uses a sample user record and makes no Git requests.
 
 ```bash
 npm init -y
-npm install --save-exact @octogee/core@0.4.3 @octogee/shared@0.4.3
+npm install --save-exact @octogee/core@0.6.2 @octogee/shared@0.6.2
 node --input-type=module <<'JS'
 import { primaryWorkspaceSlug } from '@octogee/core/workspace-slugs';
 import { workspaceGiteaOrg, projectRepoName, giteaUsername } from '@octogee/core/gitea-naming';
