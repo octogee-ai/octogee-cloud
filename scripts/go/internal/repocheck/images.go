@@ -9,26 +9,33 @@ import (
 )
 
 var (
-	dockerfiles  = regexp.MustCompile(`(?:^|/)Dockerfile(?:\.[^/]+)?$|\.Dockerfile$`)
-	continuation = regexp.MustCompile(`\\\n`)
-	fromLine     = regexp.MustCompile(`(?i)^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?$`)
-	userLine     = regexp.MustCompile(`(?i)^USER\s+([^\s:]+)`)
-	rootUser     = regexp.MustCompile(`^(?:root|0+)?$`)
-	copyLine     = regexp.MustCompile(`(?i)^(?:COPY|ADD)\s+(.*)$`)
-	digest       = regexp.MustCompile(`@sha256:[a-f0-9]{64}$`)
-	npmPatch     = regexp.MustCompile(`(?:patch|git apply)\b[^\n]*npm-(?:[\d.]+|\$\{?NPM_PACKAGE_VERSION\}?)\.patch`)
-	buildCode    = regexp.MustCompile(`(?:^|/)Dockerfile(?:\.[^/]+)?$|\.(?:sh|mjs|js|ts|ya?ml)$`)
-	nodeRuntime  = regexp.MustCompile(`(?im)^FROM\s+(?:--\S+\s+)*node:|\b(?:pnpm|npm) (?:ci|install)\b|node_modules|NODE_BASE_IMAGE`)
-	rolling      = []string{"archlinux:base", "archlinux:base-devel"}
-	npmPatchers  = []string{"docker/octogee-node-base/Dockerfile", "gateway/openclaw-tarball/pack-fork-tarball.sh"}
+	dockerfiles = regexp.MustCompile(`(?:^|/)Dockerfile(?:\.[^/]+)?$|\.Dockerfile$`)
+	fromLine    = regexp.MustCompile(`(?i)^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?$`)
+	userLine    = regexp.MustCompile(`(?i)^USER\s+([^\s:]+)`)
+	rootUser    = regexp.MustCompile(`^(?:root|0+)?$`)
+	copyLine    = regexp.MustCompile(`(?i)^(?:COPY|ADD)\s+(.*)$`)
+	digest      = regexp.MustCompile(`@sha256:[a-f0-9]{64}$`)
+	npmPatch    = regexp.MustCompile(`(?:patch|git apply)\b[^\n]*npm-(?:[\d.]+|\$\{?NPM_PACKAGE_VERSION\}?)\.patch`)
+	buildCode   = regexp.MustCompile(`(?:^|/)Dockerfile(?:\.[^/]+)?$|\.(?:sh|mjs|js|ts|ya?ml)$`)
+	nodeRuntime = regexp.MustCompile(`(?im)^FROM\s+(?:--\S+\s+)*node:|\b(?:pnpm|npm) (?:ci|install)\b|node_modules|NODE_BASE_IMAGE`)
+	rolling     = []string{"archlinux:base", "archlinux:base-devel"}
+	npmPatchers = []string{"docker/octogee-node-base/Dockerfile", "gateway/openclaw-tarball/pack-fork-tarball.sh"}
 )
 
 func instructions(dockerfile string) []string {
 	var lines []string
-	for line := range strings.SplitSeq(continuation.ReplaceAllString(dockerfile, " "), "\n") {
-		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
-			lines = append(lines, line)
+	continued := false
+	for line := range strings.SplitSeq(dockerfile, "\n") {
+		if line = strings.TrimSpace(line); line == "" || strings.HasPrefix(line, "#") {
+			continue
 		}
+		text, more := strings.CutSuffix(line, `\`)
+		if continued {
+			lines[len(lines)-1] += " " + strings.TrimSpace(text)
+		} else {
+			lines = append(lines, strings.TrimSpace(text))
+		}
+		continued = more
 	}
 	return lines
 }

@@ -141,6 +141,12 @@ func serviceBoundary(r Repository) ([]string, error) {
 	}
 	for _, service := range services {
 		foreign := func(target string) bool { return target != service && slices.Contains(services, target) }
+		broad := func(pattern string) bool {
+			return pattern == "" || slices.ContainsFunc(services, func(name string) bool {
+				matched, err := path.Match(pattern, name)
+				return name != service && (matched || err != nil)
+			})
+		}
 		var m manifest
 		if err := r.decode(service+"/package.json", &m); err != nil {
 			return nil, err
@@ -157,7 +163,7 @@ func serviceBoundary(r Repository) ([]string, error) {
 			return nil, err
 		}
 		for _, source := range copied(dockerfile) {
-			if target, _, _ := strings.Cut(path.Clean("/" + source)[1:], "/"); foreign(target) {
+			if target, _, _ := strings.Cut(path.Clean("/" + source)[1:], "/"); broad(target) {
 				problems = append(problems, fmt.Sprintf("%s/Dockerfile copies %s", service, source))
 			}
 		}

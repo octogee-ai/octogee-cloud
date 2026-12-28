@@ -45,6 +45,7 @@ func TestReleasesOnlyACommitWhoseSmokesPassed(t *testing.T) {
 		"newer run failed":       {commit, []string{title(commit), title(commit)}, []jobs{{shared: "failure", isolated: "success"}, passed}, "2", nil},
 		"other smokes unsettled": {commit, []string{title(commit)}, []jobs{{shared: "success", isolated: "success", "Upgrade smoke (amd64)": "failure"}}, "1", nil},
 		"one smoke failed":       {commit, []string{title(commit)}, []jobs{{shared: "failure", isolated: "success"}}, "", []string{"kind-smoke.yml", commit, shared + ": failure", isolated + ": success"}},
+		"other smoke failed":     {commit, []string{title(commit)}, []jobs{{shared: "success", isolated: "failure"}}, "", []string{shared + ": success", isolated + ": failure"}},
 		"one smoke unfinished":   {commit, []string{title(commit)}, []jobs{{shared: "success"}}, "", []string{isolated + ": not finished"}},
 		"other commit":           {commit, []string{title(older)}, []jobs{passed}, "", []string{commit, "it has not run there"}},
 		"diagnostic run":         {commit, []string{title(commit) + " (Luna diagnostic)"}, []jobs{passed}, "", []string{"it has not run there"}},
@@ -74,7 +75,7 @@ func TestReleasesOnlyACommitWhoseSmokesPassed(t *testing.T) {
 		})
 	}
 	workflow := nodetest.Read(t, scripttest.Path(".github/workflows/kind-smoke.yml"))
-	if !regexp.MustCompile(`(?m)^run-name: Kind smoke at \$\{\{[^}]*\}\}\$\{\{ inputs\.luna_diagnostic && ' \(Luna diagnostic\)' \|\| '' \}\}$`).MatchString(workflow) {
+	if !regexp.MustCompile(`(?m)^run-name: Kind smoke at \$\{\{ github\.event\.workflow_run\.head_sha \|\| inputs\.sha \}\}\$\{\{ inputs\.luna_diagnostic && ' \(Luna diagnostic\)' \|\| '' \}\}$`).MatchString(workflow) {
 		t.Error("the Kind smoke workflow does not name its runs as the release looks them up")
 	}
 	for _, name := range []string{shared, isolated} {

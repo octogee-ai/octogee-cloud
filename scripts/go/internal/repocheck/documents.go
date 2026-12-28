@@ -12,7 +12,7 @@ var (
 	emulatorSpec = regexp.MustCompile(`\.emulator\.spec\.ts$`)
 	published    = regexp.MustCompile(`^(?:AGENTS|README|CONTRIBUTING)\.md$|^docs/.*\.md$`)
 	fence        = regexp.MustCompile("(?s)```.*?```")
-	link         = regexp.MustCompile(`(!?)\[[^\]]+\]\(([^)#\s]+)(?:#[^)\s]*)?\)`)
+	link         = regexp.MustCompile(`(!?)\[[^\]]+\]\(([^)#\s]+)(?:#[^)\s]*)?(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)`)
 	external     = regexp.MustCompile(`^(?:https?|mailto|file):`)
 	toolsHeading = regexp.MustCompile(`(?m)^## Tools\s*$`)
 

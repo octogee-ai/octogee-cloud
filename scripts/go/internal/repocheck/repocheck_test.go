@@ -134,6 +134,10 @@ func TestEachRule(t *testing.T) {
 		"service as a package":     {"llm-broker/package.json", `{"name":"@octogee/llm-broker","peerDependencies":{"@octogee/platform-api":"*"}}`, "service boundary: llm-broker/package.json depends on platform-api"},
 		"service in an image":      {"llm-broker/Dockerfile", "FROM scratch\nADD --chown=node core/a ./fleet-controller/go.mod ./\nUSER 1000\n", "service boundary: llm-broker/Dockerfile copies ./fleet-controller/go.mod"},
 		"service in a JSON copy":   {"llm-broker/Dockerfile", "FROM scratch\nCOPY --chown=1 [\"fleet-controller/go.mod\", \"./\"]\nUSER 1000\n", "service boundary: llm-broker/Dockerfile copies fleet-controller/go.mod"},
+		"whole repository":         {"llm-broker/Dockerfile", "FROM scratch\nCOPY . .\nUSER 1000\n", "service boundary: llm-broker/Dockerfile copies ."},
+		"services by pattern":      {"llm-broker/Dockerfile", "FROM scratch\nCOPY */go.mod ./\nUSER 1000\n", "service boundary: llm-broker/Dockerfile copies */go.mod"},
+		"user below a comment":     {"llm-broker/Dockerfile", "FROM scratch\nUSER 1000\n# next \\\nUSER root\n", "images: llm-broker/Dockerfile does not end as a non-root user"},
+		"comment in a command":     {"llm-broker/Dockerfile", "FROM scratch\nCOPY core/a \\\n  # and\n  fleet-controller/go.mod ./\nUSER 1000\n", "service boundary: llm-broker/Dockerfile copies fleet-controller/go.mod"},
 		"service by another path":  {"llm-broker/Dockerfile", "FROM scratch\nCOPY core/../fleet-controller/go.mod ./\nUSER 1000\n", "service boundary: llm-broker/Dockerfile copies core/../fleet-controller/go.mod"},
 		"service as a Go module":   {"llm-broker/go/go.mod", "replace example.com/api => ../../platform-api/go\n", "service boundary: llm-broker/go/go.mod replaces a module with platform-api"},
 		"credential in a context":  {".dockerignore", "**/.env\n**/.env.*\ngha-creds-*.json\n", "build context: .dockerignore lets **/secrets"},
@@ -151,6 +155,7 @@ func TestEachRule(t *testing.T) {
 		"emulator spec":            {"core/src/a.emulator.spec.ts", "", "source conventions: core/src/a.emulator.spec.ts:"},
 		"narrative comment":        {"core/src/config.ts", "\n// WHY: the old way broke", "source conventions: core/src/config.ts:2 narrates"},
 		"broken link":              {"docs/guide.md", "[gone](gone.md#top)", "documentation: docs/guide.md links to gone.md"},
+		"broken titled link":       {"docs/guide.md", `[gone](gone.md "Title")`, "documentation: docs/guide.md links to gone.md"},
 		"long repository guide":    {"AGENTS.md", long[:1025], "documentation: AGENTS.md has 1025 bytes"},
 		"long default template":    {"templates/tiers/default/AGENTS.md", long, "documentation: templates/tiers/default/AGENTS.md has 4501"},
 		"long project template":    {"templates/claws/project/workspace/AGENTS.md", long[:2201], "documentation: templates/claws/project/workspace/AGENTS.md has 2201"},
@@ -224,6 +229,8 @@ func TestIgnoredAdvisories(t *testing.T) {
 		"inline table":          {`IgnoredVulns = [{ id = "GHSA-1" }]`, "its own [[IgnoredVulns]] table"},
 		"commented out":         {"# [[IgnoredVulns]]\n", ""},
 		"no issue":              {entry(`id = "GHSA-1"`, "2026-08-24", "later"), "cites an issue"},
+		"commented fields":      {"[[IgnoredVulns]]\nid = \"GHSA-1\" # a\nignoreUntil = 2026-08-24 # b\nreason = \"#1\" # c\n", ""},
+		"date of another table": {"[[IgnoredVulns]]\nid = \"GHSA-1\"\nreason = \"#1\"\n[other]\nignoreUntil = 2026-08-24\n", "no valid ignoreUntil"},
 		"id from another entry": {"[[IgnoredVulns]]\nignoreUntil = 2026-08-24\nreason = \"#1\"\n" + valid, "has no id"},
 	} {
 		found := IgnoredAdvisories(test.config, now)

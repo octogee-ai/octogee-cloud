@@ -11,9 +11,10 @@ const ignoreWindow = 60 * 24 * time.Hour
 var (
 	table      = regexp.MustCompile(`(?m)^\s*\[\[\s*IgnoredVulns\s*\]\]`)
 	named      = regexp.MustCompile(`(?m)^[^#\n]*IgnoredVulns`)
-	advisory   = regexp.MustCompile(`(?m)^\s*id\s*=\s*"[^"\s]+"\s*$`)
-	expiry     = regexp.MustCompile(`(?m)^\s*ignoreUntil\s*=\s*(\d{4}-\d{2}-\d{2})\s*$`)
-	issueCited = regexp.MustCompile(`(?m)^\s*reason\s*=\s*"[^"\n]*#\d+[^"\n]*"\s*$`)
+	advisory   = regexp.MustCompile(`(?m)^\s*id\s*=\s*"[^"\s]+"\s*(?:#.*)?$`)
+	expiry     = regexp.MustCompile(`(?m)^\s*ignoreUntil\s*=\s*(\d{4}-\d{2}-\d{2})\s*(?:#.*)?$`)
+	issueCited = regexp.MustCompile(`(?m)^\s*reason\s*=\s*"[^"\n]*#\d+[^"\n]*"\s*(?:#.*)?$`)
+	nextTable  = regexp.MustCompile(`(?m)^\s*\[`)
 )
 
 func ignoredAdvisories(r Repository) ([]string, error) {
@@ -32,7 +33,7 @@ func IgnoredAdvisories(config string, now time.Time) []string {
 		problems = append(problems, "osv-scanner.toml: write each ignored advisory as its own [[IgnoredVulns]] table")
 	}
 	for _, entry := range entries {
-		entry, _, _ = strings.Cut(entry, "[[")
+		entry = nextTable.Split(entry, 2)[0]
 		name := strings.TrimSpace(advisory.FindString(entry))
 		if name == "" {
 			name = "an ignored advisory"

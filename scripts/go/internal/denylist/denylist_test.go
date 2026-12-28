@@ -24,6 +24,8 @@ it costs $5 per seat
 cancel before it ends and you pay $0).
 about ~$6–24/mo on a VPS
 a $150k salary and $2.5B ARR
+a $20bn market
+raised $5million
 an annual price of $1,000
 const label = "$49";
 usage: 12 tokens ($0.1235)
@@ -240,7 +242,11 @@ func TestScan(t *testing.T) {
 	if files, linked, err := Scan(link); err != nil || files != 3 || !slices.Equal(linked, hits) {
 		t.Errorf("through a link: %d files, hits %v, error %v", files, linked, err)
 	}
-	for _, empty := range []string{filepath.Join(root, "missing"), t.TempDir()} {
+	images := t.TempDir()
+	if err := os.WriteFile(filepath.Join(images, "a.png"), []byte("\x89PNG\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, empty := range []string{filepath.Join(root, "missing"), t.TempDir(), images} {
 		if _, _, err := Scan(empty); err == nil {
 			t.Errorf("%s passed", empty)
 		}

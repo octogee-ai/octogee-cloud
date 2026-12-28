@@ -51,7 +51,7 @@ var (
 		{"markup", true, "markup", regexp.MustCompile(`(?i)\bmarkups?\b`), nil},
 		{"margin", true, "margin", regexp.MustCompile(`(?i)\bmargins?\b`), businessMargin},
 		{"trial", true, "trial", regexp.MustCompile(`(?i)\btrials?\b`), nil},
-		{"price", true, "$", regexp.MustCompile(`\$\d+(?:[.,]\d+)*[kKmMbB]?`), price},
+		{"price", true, "$", regexp.MustCompile(`(?i)\$\d+(?:[.,]\d+)*(?:thousand|million|billion|bn|mm|mn|[kmb])?`), price},
 		{"price", true, "usd eur gbp", regexp.MustCompile(`(?i)\b\d[\d,]*(?:\.\d+)? ?(?:usd|eur|gbp)\b`), nil},
 		{"price", true, "/mo", regexp.MustCompile(`(?i)(?:\d[kmb]?|\$|\}) ?/mo(?:nth)?\b`), nil},
 		{"price", true, "usd eur gbp", regexp.MustCompile(`(?i)\b(?:usd|eur|gbp) ?\d`), nil},
@@ -251,9 +251,6 @@ func Scan(root string) (files int, hits []Hit, err error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	if len(paths) == 0 {
-		return 0, nil, fmt.Errorf("%s holds no files to check", root)
-	}
 	found, failures, binary := make([][]Hit, len(paths)), make([]error, len(paths)), make([]bool, len(paths))
 	next := make(chan int)
 	var workers sync.WaitGroup
@@ -284,6 +281,9 @@ func Scan(root string) (files int, hits []Hit, err error) {
 			files++
 		}
 		hits = append(hits, found[i]...)
+	}
+	if files == 0 {
+		return 0, nil, fmt.Errorf("%s holds no text files to check", root)
 	}
 	return files, hits, nil
 }

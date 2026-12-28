@@ -96,14 +96,19 @@ func TestScansEveryPublishedImageByDigest(t *testing.T) {
 			result.Refused(t, test.reason).Never(t, "trivy")
 		})
 	}
-	for name, test := range map[string]struct{ fail, kept string }{
-		"one scan fails":      {"octogee-api@", "octogee-gateway.cdx.json"},
-		"adjusted scan fails": {"--vex", "octogee-gateway.trivy.json"},
+	for name, test := range map[string]struct {
+		fail string
+		kept []string
+	}{
+		"one scan fails":      {"octogee-api@", []string{"octogee-gateway.cdx.json"}},
+		"adjusted scan fails": {"--vex", []string{"octogee-gateway.trivy.json", "octogee-gateway.cdx.json"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			result, _, reports := scan(t, options{commit: commit, platform: "linux/arm64", fail: test.fail})
 			result.Refused(t, "could not finish")
-			nodetest.Read(t, filepath.Join(reports, test.kept))
+			for _, report := range test.kept {
+				nodetest.Read(t, filepath.Join(reports, report))
+			}
 			if len(result.Matching("mattermost-callback-router@")) == 0 {
 				t.Error("the remaining images were not scanned")
 			}

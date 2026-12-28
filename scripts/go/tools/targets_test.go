@@ -29,8 +29,10 @@ func targetTools(t *testing.T) map[string]string {
 
 func sourced(t *testing.T, library, commands string, tools map[string]func(scripttest.Call) scripttest.Reply) scripttest.Result {
 	t.Helper()
-	script := nodetest.File(t, "caller.sh", "set -euo pipefail\nsource '"+scripttest.Path(library)+"'\n"+commands)
-	return scripttest.Script{Path: script, Env: targetTools(t), Tools: tools}.Run(t)
+	script := nodetest.File(t, "caller.sh", "set -euo pipefail\nsource \"$LIBRARY\"\n"+commands)
+	env := targetTools(t)
+	env["LIBRARY"] = scripttest.Path(library)
+	return scripttest.Script{Path: script, Env: env, Tools: tools}.Run(t)
 }
 
 func TestLoadsADeploymentTargetIntoTheShell(t *testing.T) {
