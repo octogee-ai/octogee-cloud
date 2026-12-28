@@ -50,29 +50,9 @@
       "types": "./dist/types/gateway-control.d.ts",
       "default": "./dist/types/gateway-control.js"
     },
-    "./types/isolated-operation-ids": {
-      "types": "./dist/types/isolated-operation-ids.d.ts",
-      "default": "./dist/types/isolated-operation-ids.js"
-    },
     "./types/sizing-profile": {
       "types": "./dist/types/sizing-profile.d.ts",
       "default": "./dist/types/sizing-profile.js"
-    },
-    "./types/isolated-gateway-id": {
-      "types": "./dist/types/isolated-gateway-id.d.ts",
-      "default": "./dist/types/isolated-gateway-id.js"
-    },
-    "./types/builder-identity": {
-      "types": "./dist/types/user-identity.d.ts",
-      "default": "./dist/types/user-identity.js"
-    },
-    "./types/user-identity": {
-      "types": "./dist/types/user-identity.d.ts",
-      "default": "./dist/types/user-identity.js"
-    },
-    "./types/placement-receipts": {
-      "types": "./dist/types/placement-receipts.d.ts",
-      "default": "./dist/types/placement-receipts.js"
     },
     "./types/connectors": {
       "types": "./dist/types/connectors.d.ts",
@@ -98,10 +78,6 @@
       "types": "./dist/types/display-names.d.ts",
       "default": "./dist/types/display-names.js"
     },
-    "./types/fleet-broker": {
-      "types": "./dist/types/fleet-broker.d.ts",
-      "default": "./dist/types/fleet-broker.js"
-    },
     "./types/fleet-controller": {
       "types": "./dist/types/fleet-controller.d.ts",
       "default": "./dist/types/fleet-controller.js"
@@ -110,21 +86,9 @@
       "types": "./dist/types/feature-flags.d.ts",
       "default": "./dist/types/feature-flags.js"
     },
-    "./types/gateway-releases": {
-      "types": "./dist/types/gateway-releases.d.ts",
-      "default": "./dist/types/gateway-releases.js"
-    },
     "./types/gateway-pod-replacements": {
       "types": "./dist/types/gateway-pod-replacements.d.ts",
       "default": "./dist/types/gateway-pod-replacements.js"
-    },
-    "./types/gateway-mutable-config": {
-      "types": "./dist/types/gateway-mutable-config.d.ts",
-      "default": "./dist/types/gateway-mutable-config.js"
-    },
-    "./types/gateway-access": {
-      "types": "./dist/types/gateway-access.d.ts",
-      "default": "./dist/types/gateway-access.js"
     },
     "./types/glm": {
       "types": "./dist/types/glm.d.ts",
@@ -157,10 +121,6 @@
     "./types/model-catalog": {
       "types": "./dist/types/model-catalog.d.ts",
       "default": "./dist/types/model-catalog.js"
-    },
-    "./types/shared-gateway-pool": {
-      "types": "./dist/types/shared-gateway-pool.d.ts",
-      "default": "./dist/types/shared-gateway-pool.js"
     },
     "./types/model-credentials": {
       "types": "./dist/types/model-credentials.d.ts",
@@ -241,18 +201,6 @@
     "./types/native-mobile": {
       "types": "./dist/types/native-mobile.d.ts",
       "default": "./dist/types/native-mobile.js"
-    },
-    "./types/workspace-storage-quota": {
-      "types": "./dist/types/workspace-storage-quota.d.ts",
-      "default": "./dist/types/workspace-storage-quota.js"
-    },
-    "./types/dashboard-asset-request": {
-      "types": "./dist/types/dashboard-asset-request.d.ts",
-      "default": "./dist/types/dashboard-asset-request.js"
-    },
-    "./types/agent-store-cells": {
-      "types": "./dist/types/agent-store-cells.d.ts",
-      "default": "./dist/types/agent-store-cells.js"
     }
   },
   "typesVersions": {
@@ -278,23 +226,8 @@
       "types/gateway-control": [
         "dist/types/gateway-control.d.ts"
       ],
-      "types/isolated-operation-ids": [
-        "dist/types/isolated-operation-ids.d.ts"
-      ],
       "types/sizing-profile": [
         "dist/types/sizing-profile.d.ts"
-      ],
-      "types/isolated-gateway-id": [
-        "dist/types/isolated-gateway-id.d.ts"
-      ],
-      "types/builder-identity": [
-        "dist/types/user-identity.d.ts"
-      ],
-      "types/user-identity": [
-        "dist/types/user-identity.d.ts"
-      ],
-      "types/placement-receipts": [
-        "dist/types/placement-receipts.d.ts"
       ],
       "types/connectors": [
         "dist/types/connectors.d.ts"
@@ -311,23 +244,11 @@
       "types/display-names": [
         "dist/types/display-names.d.ts"
       ],
-      "types/fleet-broker": [
-        "dist/types/fleet-broker.d.ts"
-      ],
       "types/fleet-controller": [
         "dist/types/fleet-controller.d.ts"
       ],
       "types/feature-flags": [
         "dist/types/feature-flags.d.ts"
-      ],
-      "types/gateway-releases": [
-        "dist/types/gateway-releases.d.ts"
-      ],
-      "types/gateway-mutable-config": [
-        "dist/types/gateway-mutable-config.d.ts"
-      ],
-      "types/gateway-access": [
-        "dist/types/gateway-access.d.ts"
       ],
       "types/glm": [
         "dist/types/glm.d.ts"
@@ -352,9 +273,6 @@
       ],
       "types/model-catalog": [
         "dist/types/model-catalog.d.ts"
-      ],
-      "types/shared-gateway-pool": [
-        "dist/types/shared-gateway-pool.d.ts"
       ],
       "types/model-credentials": [
         "dist/types/model-credentials.d.ts"
@@ -406,9 +324,6 @@
       ],
       "server/internal-fetch": [
         "dist/server/internal-fetch.d.ts"
-      ],
-      "types/agent-store-cells": [
-        "dist/types/agent-store-cells.d.ts"
       ]
     }
   },
