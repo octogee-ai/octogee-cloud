@@ -314,6 +314,7 @@ type BrokerMetrics struct {
 	Registry               *Registry
 	RequestsTotal          *CounterVec
 	RequestDurationSeconds *HistogramVec
+	UpstreamTTFBSeconds    *HistogramVec
 	InflightRequests       *GaugeVec
 	UpstreamErrorsTotal    *CounterVec
 	BudgetRejectionsTotal  *CounterVec
@@ -334,6 +335,12 @@ func NewBrokerMetrics() *BrokerMetrics {
 			"Duration of llm-broker HTTP requests in seconds",
 			[]float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60},
 			"route", "status_class",
+		),
+		UpstreamTTFBSeconds: reg.NewHistogram(
+			"llm_broker_upstream_ttfb_seconds",
+			"Time to receive upstream provider response headers in seconds",
+			[]float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120},
+			"provider", "status_class",
 		),
 		InflightRequests: reg.NewGauge(
 			"llm_broker_inflight_requests",

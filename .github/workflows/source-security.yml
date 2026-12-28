@@ -2,19 +2,6 @@ name: Source security
 
 on:
   pull_request:
-    paths:
-      - '.github/**'
-      - '**/Dockerfile*'
-      - '**/*.Dockerfile'
-      - '**/*.tf'
-      - '**/*.tfvars'
-      - 'charts/**'
-      - 'scripts/ops/kind/**'
-      - 'scripts/ci/install-security-tool.sh'
-      - 'scripts/ci/osv-scan-coverage.mjs'
-      - 'pnpm-lock.yaml'
-      - 'pnpm-workspace.yaml'
-      - '**/package-lock.json'
   schedule:
     - cron: '11 8 * * 1'
   workflow_dispatch:
@@ -49,10 +36,11 @@ jobs:
           if [[ "$status" == 0 || "$status" == 1 ]]; then
             xargs -0 node scripts/ci/osv-scan-coverage.mjs "$RUNNER_TEMP/osv.json" < "$RUNNER_TEMP/lockfiles" >> "$GITHUB_STEP_SUMMARY"
           fi
-          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$status" == 1 ]] &&
-            jq -e 'any(.results[]?.packages[]?; (.vulnerabilities // [] | length) > 0)' "$RUNNER_TEMP/osv.json" > /dev/null; then
-            echo "::notice::OSV found known vulnerabilities. See the lockfile report."
-            exit 0
+          if [[ "$status" == 1 && -f "$RUNNER_TEMP/osv.json" ]]; then
+            {
+              printf '### OSV lockfile vulnerabilities\n\n'
+              jq -r '.results[]? | .source.path as $path | .packages[]? | select((.vulnerabilities // [] | length) > 0) | "- \($path): \(.package.name)@\(.package.version) (\([.vulnerabilities[].id] | join(", ")))"' "$RUNNER_TEMP/osv.json"
+            } >> "$GITHUB_STEP_SUMMARY" || true
           fi
           exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -106,19 +94,29 @@ jobs:
           set -euo pipefail
           bash scripts/ci/install-security-tool.sh trivy "$RUNNER_TEMP/bin"
           trivy="$RUNNER_TEMP/bin/trivy"
-          "$trivy" config --misconfig-scanners dockerfile,terraform --exit-code 0 --format json \
-            --output "$RUNNER_TEMP/source-config.json" .
-          "$trivy" config --misconfig-scanners kubernetes --exit-code 0 --format json \
-            --output "$RUNNER_TEMP/helm-config.json" "$RUNNER_TEMP/rendered-helm"
+          source_status=0
+          "$trivy" config --misconfig-scanners dockerfile,terraform --severity CRITICAL,HIGH --exit-code 1 --format json \
+            --output "$RUNNER_TEMP/source-config.json" . || source_status=$?
+          helm_status=0
+          "$trivy" config --misconfig-scanners kubernetes --severity CRITICAL,HIGH --exit-code 1 --format json \
+            --output "$RUNNER_TEMP/helm-config.json" "$RUNNER_TEMP/rendered-helm" || helm_status=$?
           {
-            printf '### Trivy configuration findings (report-only)\n\n'
+            printf '### Trivy configuration findings (CRITICAL, HIGH)\n\n'
             for file in source-config helm-config; do
               printf '**%s**\n\n' "$file"
-              jq -r '[.Results[]?.Misconfigurations[]?.Severity] | group_by(.)[] | "- \(.[0]): \(length)"' "$RUNNER_TEMP/$file.json"
+              if [[ -f "$RUNNER_TEMP/$file.json" ]]; then
+                jq -r '[.Results[]?.Misconfigurations[]?.Severity] | group_by(.)[] | "- \(.[0]): \(length)"' "$RUNNER_TEMP/$file.json"
+              else
+                printf '%s\n' "- report missing"
+              fi
               printf '\n'
             done
           } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$source_status" -ne 0 || "$helm_status" -ne 0 ]]; then
+            exit 1
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
         with:
           name: trivy-configuration
           path: |
@@ -147,3 +145,88 @@ jobs:
           name: zizmor
           path: ${{ runner.temp }}/zizmor.sarif
           if-no-files-found: error
+
+  govulncheck-modules:
+    name: Discover Go modules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      dirs: ${{ steps.discover.outputs.dirs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: discover
+        run: |
+          set -euo pipefail
+          dirs="$(git ls-files -z -- 'go.mod' '**/go.mod' ':(exclude,glob)**/fixtures/**' ':(exclude,glob)**/dist/**' \
+            | jq -Rsc 'split("\u0000") | map(select(length > 0) | if contains("/") then sub("/[^/]+$"; "") else "." end) | unique')"
+          if [[ "$dirs" == "[]" ]]; then
+            echo "::error::No Go modules found"
+            exit 1
+          fi
+          printf 'dirs=%s\n' "$dirs" >> "$GITHUB_OUTPUT"
+
+  govulncheck:
+    name: govulncheck (${{ matrix.dir }})
+    needs: govulncheck-modules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.govulncheck-modules.outputs.dirs) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: ${{ matrix.dir }}/go.mod
+          cache: true
+          cache-dependency-path: '**/go.sum'
+      - name: Check reachable Go vulnerabilities
+        uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f
+        with:
+          work-dir: ${{ matrix.dir }}
+          go-version-input: ''
+          go-version-file: ${{ matrix.dir }}/go.mod
+          repo-checkout: false
+          cache: false
+
+  secrets:
+    name: Gitleaks secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan for secrets with gitleaks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          curl -fsSL --retry 4 --retry-all-errors \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" \
+            -o "$scratch/gitleaks.tar.gz"
+          printf '%s  %s\n' \
+            "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb" \
+            "$scratch/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$scratch/gitleaks.tar.gz" -C "$scratch" gitleaks
+          install -m 0755 "$scratch/gitleaks" "$RUNNER_TEMP/bin/gitleaks"
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            [[ "$BASE_SHA" =~ ^[a-f0-9]{40}$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]] \
+              || { echo "::error::Missing or invalid pull request SHAs for gitleaks range scan"; exit 1; }
+            "$RUNNER_TEMP/bin/gitleaks" detect --config=.gitleaks.toml --source=. \
+              --log-opts="${BASE_SHA}..${HEAD_SHA}" --redact --verbose --exit-code=1
+          else
+            "$RUNNER_TEMP/bin/gitleaks" detect --config=.gitleaks.toml --source=. \
+              --redact --verbose --exit-code=1
+          fi

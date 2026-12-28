@@ -32,8 +32,9 @@ resource "google_secret_manager_secret" "mm_db_password" {
 }
 
 resource "google_secret_manager_secret_version" "mm_db_password" {
-  secret      = google_secret_manager_secret.mm_db_password.id
-  secret_data = var.mm_db_password
+  secret                 = google_secret_manager_secret.mm_db_password.id
+  secret_data_wo         = var.mm_db_password
+  secret_data_wo_version = var.db_password_wo_version
 }
 
 # ── Gitea DB password ───────────────────────────────────────────────────────
@@ -58,8 +59,9 @@ resource "google_secret_manager_secret" "gitea_db_password" {
 }
 
 resource "google_secret_manager_secret_version" "gitea_db_password" {
-  secret      = google_secret_manager_secret.gitea_db_password.id
-  secret_data = var.gitea_db_password
+  secret                 = google_secret_manager_secret.gitea_db_password.id
+  secret_data_wo         = var.gitea_db_password
+  secret_data_wo_version = var.db_password_wo_version
 }
 
 # ── Cloud SQL connection name ───────────────────────────────────────────────

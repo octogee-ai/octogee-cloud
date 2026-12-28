@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
 )
@@ -170,6 +171,20 @@ type InFlightSpendReservation struct {
 	BalanceKey            string
 	mu                    sync.Mutex
 	released              bool
+	leaseStore            SpendLeaseStore
+	leaseID               string
+	onReleaseError        func(error)
+}
+
+func (r *InFlightSpendReservation) attachLease(store SpendLeaseStore, leaseID string, onErr func(error)) {
+	if r == nil || store == nil || leaseID == "" {
+		return
+	}
+	r.mu.Lock()
+	r.leaseStore = store
+	r.leaseID = leaseID
+	r.onReleaseError = onErr
+	r.mu.Unlock()
 }
 
 func (r *InFlightSpendReservation) Release() {
@@ -177,21 +192,36 @@ func (r *InFlightSpendReservation) Release() {
 		return
 	}
 	r.mu.Lock()
-	if r.released || r.AmountUsd <= 0 {
+	if r.released {
 		r.mu.Unlock()
 		return
 	}
 	r.released = true
+	amt := r.AmountUsd
+	leaseStore := r.leaseStore
+	leaseID := r.leaseID
+	onReleaseError := r.onReleaseError
 	r.mu.Unlock()
 
-	r.tracker.mu.Lock()
-	defer r.tracker.mu.Unlock()
-	if r.BalanceKey != "" {
-		r.tracker.decrementLocked(r.tracker.balanceHolds, r.BalanceKey, r.AmountUsd)
-	} else if r.FundedBudgetLedgerKey != "" {
-		r.tracker.decrementLocked(r.tracker.fundedHolds, r.FundedBudgetLedgerKey, r.AmountUsd)
-	} else {
-		r.tracker.decrementLocked(r.tracker.ownerHolds, r.OwnerKey, r.AmountUsd)
+	if amt > 0 && r.tracker != nil {
+		r.tracker.mu.Lock()
+		if r.BalanceKey != "" {
+			r.tracker.decrementLocked(r.tracker.balanceHolds, r.BalanceKey, amt)
+		} else if r.FundedBudgetLedgerKey != "" {
+			r.tracker.decrementLocked(r.tracker.fundedHolds, r.FundedBudgetLedgerKey, amt)
+		} else {
+			r.tracker.decrementLocked(r.tracker.ownerHolds, r.OwnerKey, amt)
+		}
+		r.tracker.mu.Unlock()
+	}
+
+	if leaseStore != nil && leaseID != "" {
+		relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := leaseStore.Release(relCtx, leaseID)
+		cancel()
+		if err != nil && onReleaseError != nil {
+			onReleaseError(err)
+		}
 	}
 }
 

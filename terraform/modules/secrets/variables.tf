@@ -18,12 +18,20 @@ variable "mm_db_password" {
   description = "Mattermost database password"
   type        = string
   sensitive   = true
+  ephemeral   = true
 }
 
 variable "gitea_db_password" {
   description = "Gitea database password"
   type        = string
   sensitive   = true
+  ephemeral   = true
+}
+
+variable "db_password_wo_version" {
+  description = "Write-only secret version for Mattermost and Gitea database passwords; increment to rotate"
+  type        = number
+  default     = 1
 }
 
 variable "cloudsql_connection_name" {

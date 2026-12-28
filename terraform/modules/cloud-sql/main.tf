@@ -34,14 +34,30 @@ resource "google_sql_database" "gitea" {
 }
 
 # ── Passwords ───────────────────────────────────────────────────────────────
-resource "random_password" "mattermost" {
+ephemeral "random_password" "mattermost" {
   length  = 32
   special = false
 }
 
-resource "random_password" "gitea" {
+ephemeral "random_password" "gitea" {
   length  = 32
   special = false
+}
+
+removed {
+  from = random_password.mattermost
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = random_password.gitea
+
+  lifecycle {
+    destroy = false
+  }
 }
 
 # ── Users ───────────────────────────────────────────────────────────────────
@@ -50,19 +66,21 @@ resource "random_password" "gitea" {
 # Test env connects with the same credentials via cross-project IAM.
 
 resource "google_sql_user" "mattermost" {
-  count    = var.create_users ? 1 : 0
-  name     = "mattermost"
-  instance = data.google_sql_database_instance.main.name
-  password = random_password.mattermost.result
-  project  = var.project_id
+  count               = var.create_users ? 1 : 0
+  name                = "mattermost"
+  instance            = data.google_sql_database_instance.main.name
+  password_wo         = ephemeral.random_password.mattermost.result
+  password_wo_version = var.password_wo_version
+  project             = var.project_id
 }
 
 resource "google_sql_user" "gitea" {
-  count    = var.create_users ? 1 : 0
-  name     = "gitea"
-  instance = data.google_sql_database_instance.main.name
-  password = random_password.gitea.result
-  project  = var.project_id
+  count               = var.create_users ? 1 : 0
+  name                = "gitea"
+  instance            = data.google_sql_database_instance.main.name
+  password_wo         = ephemeral.random_password.gitea.result
+  password_wo_version = var.password_wo_version
+  project             = var.project_id
 }
 
 resource "google_sql_database" "agent_store" {

@@ -20,14 +20,16 @@ output "gitea_db_name" {
 
 output "mattermost_password" {
   description = "Mattermost SQL user password"
-  value       = random_password.mattermost.result
+  value       = ephemeral.random_password.mattermost.result
   sensitive   = true
+  ephemeral   = true
 }
 
 output "gitea_password" {
   description = "Gitea SQL user password"
-  value       = random_password.gitea.result
+  value       = ephemeral.random_password.gitea.result
   sensitive   = true
+  ephemeral   = true
 }
 
 output "agent_store_db_name" {

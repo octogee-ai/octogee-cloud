@@ -172,18 +172,25 @@ func TestBrokerAdmissionAccounting(t *testing.T) {
 	big := strings.Repeat("x", 4096)
 	const local = "127.0.0.1:1000"
 	const other = "127.0.0.2:1000"
+	// Empty tokens fall back to clientIPKey and never hit the token store.
 	send(local, "", big, 401, 0)
+	send(local, "", big, 401, 0)
+	send(local, "", big, 429, 0)
+	// Tokenized requests are isolated per token hash on the same RemoteAddr.
 	send(local, "fixture-1", messageFixture, 401, 1)
-	send(local, "fixture-2", big, 429, 1)
+	send(local, "fixture-1", messageFixture, 401, 2)
+	send(local, "fixture-1", big, 429, 2)
+	send(local, testToken, messageFixture, 200, 3)
+	// Exhausting an invalid token does not block a cached valid token or another token on the same IP.
+	send(local, "ogk_gw1_bad1", messageFixture, 401, 4)
+	send(local, "ogk_gw1_bad1", messageFixture, 401, 5)
+	send(local, "ogk_gw1_bad1", messageFixture, 429, 5)
+	send(local, testToken, messageFixture, 200, 5)
+	// Advancing past refill restores the exhausted token's bucket.
 	now += 4000
-	send(local, testToken, messageFixture, 200, 2)
-	send(local, "ogk_gw1_bad1", messageFixture, 401, 3)
-	send(local, "ogk_gw1_bad2", messageFixture, 401, 4)
-	send(local, "ogk_gw1_bad3", messageFixture, 429, 4)
-	send(local, testToken, messageFixture, 200, 4)
-	send(other, "ogk_gw1_bad4", messageFixture, 401, 5)
-	send(other, "ogk_gw1_bad5", messageFixture, 401, 6)
-	send(local, testToken, messageFixture, 200, 6)
+	send(local, "ogk_gw1_bad1", messageFixture, 401, 6)
+	send(other, "ogk_gw1_bad2", messageFixture, 401, 7)
+	send(local, testToken, messageFixture, 200, 7)
 }
 
 func TestAllowanceModelSelection(t *testing.T) {

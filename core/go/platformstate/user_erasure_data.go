@@ -57,6 +57,8 @@ var platformErasureRecords = []struct{ table, where string }{
 	{"model_broker_balances", "owner_uid = @uid"},
 	{"model_broker_funded_budgets", "owner_uid = @uid"},
 	{"model_broker_owner_grants", "owner_uid = @uid"},
+	{"model_broker_metering_holds", "owner_id = @uid"},
+	{"model_broker_spend_leases", "lease_key = 'balance:' || @uid OR lease_key = 'funded:' || @uid OR lease_key = 'spend:' || @uid"},
 	{"gateway_tickets", "uid = @uid"},
 	{"gateway_ticket_mint_log", "uid = @uid"},
 	{"control_tickets", "uid = @uid"},

@@ -34,3 +34,9 @@ variable "agent_store_db_name" {
   description = "Database for the environment's shared PostgreSQL agent stores"
   type        = string
 }
+
+variable "password_wo_version" {
+  description = "Write-only password version for mattermost and gitea SQL users; increment to rotate"
+  type        = number
+  default     = 1
+}
