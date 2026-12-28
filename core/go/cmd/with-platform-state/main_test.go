@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -135,6 +137,27 @@ func TestRemovesTheRelayWhenTheCommandCannotRun(t *testing.T) {
 				t.Errorf("the relay pod was not removed:\n%s", c.read("calls"))
 			}
 		})
+	}
+}
+
+func TestRemovesTheRelayWhenInterrupted(t *testing.T) {
+	c := deployed(t, "go", credentials())
+	ctx, interrupt := context.WithCancel(t.Context())
+	defer interrupt()
+	started := filepath.Join(c.dir, "started")
+	go func() {
+		for ctx.Err() == nil {
+			if _, err := os.Stat(started); err == nil {
+				interrupt()
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	if code, _ := run(ctx, []string{"--env=test", "--", "sh", "-c", `touch "$CLUSTER/started"; exec sleep 60`}); code == 0 {
+		t.Error("an interrupted command reported success")
+	}
+	if !strings.Contains(c.read("calls"), " run ") || !c.closed() {
+		t.Errorf("the relay pod was not removed:\n%s", c.read("calls"))
 	}
 }
 
