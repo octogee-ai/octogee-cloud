@@ -323,14 +323,22 @@ async function dockerAsync(args) {
 
 async function mapConcurrent(items, limit, worker) {
   const results = new Array(items.length);
+  const errors = [];
   let next = 0;
   const runWorker = async () => {
     while (next < items.length) {
       const index = next++;
-      results[index] = await worker(items[index], index);
+      try {
+        results[index] = await worker(items[index], index);
+      } catch (error) {
+        errors[index] = error;
+        next = items.length;
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runWorker));
+  const failed = errors.find(Boolean);
+  if (failed) throw failed;
   return results;
 }
 
