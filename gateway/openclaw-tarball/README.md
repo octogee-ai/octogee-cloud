@@ -282,13 +282,14 @@ overlay commit, or keeps an existing release only when it is a prerelease
 targeting that commit,
 downloads every mirror asset through the same URLs `fetch-release.mjs` uses and
 checks the hashes, writes `current.json`, refreshes the OpenRouter model catalog
-and its Go mirrors (`shared/types/openrouter-model-catalog.generated.ts`,
+and its copies (`shared/types/openrouter-model-catalog.generated.ts`,
+`shared/types/model-catalog-direct.ts`,
 `core/go/modelcatalog/catalog.json`,
 `gateway-supervisor/go/internal/prebootconfig/openrouter_catalog_data.go`, and
 `llm-broker/go/internal/broker/openrouter_catalog.go`) via
-`shared/refresh-model-catalog.mjs`, checks the OpenClaw checkout's bundled
+`scripts/ops/refresh-models.sh`, which needs Go, checks the OpenClaw checkout's bundled
 `anthropic`/`openai`/`google` manifests for newly added direct models not yet in
-`shared/types/model-catalog-direct.ts`, and prints the object, generation, hash
+`scripts/go/cmd/refresh-model-catalog/direct.go`, and prints the object, generation, hash
 table and `modelCatalog` summary for the PR and this README. Review any
 `untrackedDirectModels` reported by `publish.mjs` before opening the cloud PR
 (and run `pnpm run build:libs` so compiled `@octogee/shared` consumers pick up

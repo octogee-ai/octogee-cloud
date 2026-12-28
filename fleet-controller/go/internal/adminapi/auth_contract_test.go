@@ -155,8 +155,12 @@ func TestAdminCORSAllowsLocalOriginsOnlyWhenTurnedOnAndExact(t *testing.T) {
 		req.Header.Set("Origin", tc.origin)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		if got := rec.Header().Get("Access-Control-Allow-Origin") == tc.origin; got != tc.allowed {
-			t.Errorf("local origins %t, origin %s: allowed %t", tc.local, tc.origin, got)
+		want := ""
+		if tc.allowed {
+			want = tc.origin
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != want {
+			t.Errorf("local origins %t, origin %s: allows %q", tc.local, tc.origin, got)
 		}
 	}
 }

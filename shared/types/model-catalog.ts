@@ -1,20 +1,7 @@
-import {
-  buildModelCatalog,
-  DIRECT_MODEL_CATALOG,
-  META_MODEL_ENTRY,
-  projectOpenRouterCatalogEntries,
-  VERTEX_MODEL_CATALOG,
-} from "./model-catalog-direct.js";
+import { DIRECT_MODEL_CATALOG, META_MODEL_ENTRY, VERTEX_MODEL_CATALOG } from "./model-catalog-direct.js";
 import { OPENROUTER_MODEL_CATALOG } from "./openrouter-model-catalog.generated.js";
 
-export {
-  buildModelCatalog,
-  DIRECT_MODEL_CATALOG,
-  META_MODEL_ENTRY,
-  projectOpenRouterCatalogEntries,
-  VERTEX_MODEL_CATALOG,
-  OPENROUTER_MODEL_CATALOG,
-};
+export { DIRECT_MODEL_CATALOG, META_MODEL_ENTRY, VERTEX_MODEL_CATALOG, OPENROUTER_MODEL_CATALOG };
 
 export const MODEL_CATALOG_PROVIDERS = ["anthropic", "openrouter", "openai", "vertex", "meta"] as const;
 export type ModelCatalogProvider = (typeof MODEL_CATALOG_PROVIDERS)[number];
@@ -50,6 +37,26 @@ export interface ModelCatalogEntry {
   pricingOverrides?: readonly (Partial<ModelTokenPricing> & { aboveInputTokens: number })[];
   reasoningEfforts: readonly ModelReasoningEffort[];
   defaultReasoningEffort?: ModelReasoningEffort;
+}
+
+export function projectOpenRouterCatalogEntries(
+  openRouterEntries: readonly ModelCatalogEntry[],
+): readonly ModelCatalogEntry[] {
+  return openRouterEntries
+    .filter((entry) => entry.id !== "google/gemini-3.1-flash-lite-preview")
+    .map((entry): ModelCatalogEntry => entry.id === "z-ai/glm-5.2"
+      ? { ...entry, reasoningEfforts: ["high", "xhigh"], defaultReasoningEffort: "xhigh" }
+      : entry);
+}
+
+export function buildModelCatalog(
+  openRouterEntries: readonly ModelCatalogEntry[],
+): readonly ModelCatalogEntry[] {
+  return [
+    ...DIRECT_MODEL_CATALOG,
+    META_MODEL_ENTRY,
+    ...projectOpenRouterCatalogEntries(openRouterEntries),
+  ];
 }
 
 export const MODEL_CATALOG: readonly ModelCatalogEntry[] = buildModelCatalog(OPENROUTER_MODEL_CATALOG);

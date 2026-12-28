@@ -238,10 +238,6 @@
       "types": "./dist/server/internal-fetch.d.ts",
       "default": "./dist/server/internal-fetch.js"
     },
-    "./server/model-catalog-sync": {
-      "types": "./dist/server/model-catalog-sync.d.ts",
-      "default": "./dist/server/model-catalog-sync.js"
-    },
     "./types/native-mobile": {
       "types": "./dist/types/native-mobile.d.ts",
       "default": "./dist/types/native-mobile.js"
@@ -410,9 +406,6 @@
       ],
       "server/internal-fetch": [
         "dist/server/internal-fetch.d.ts"
-      ],
-      "server/model-catalog-sync": [
-        "dist/server/model-catalog-sync.d.ts"
       ],
       "types/agent-store-cells": [
         "dist/types/agent-store-cells.d.ts"

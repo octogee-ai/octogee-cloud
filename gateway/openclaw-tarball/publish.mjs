@@ -11,23 +11,12 @@ import { differingCarryPatches } from "./aot/apply-carry-patches.mjs";
 import { releaseAssets } from "./fetch-release.mjs";
 
 const execFileAsync = promisify(execFile);
-const sharedDir = fileURLToPath(new URL("../../shared", import.meta.url));
-const sharedTscBin = fileURLToPath(new URL("../../shared/node_modules/.bin/tsc", import.meta.url));
-const refreshCatalogScript = fileURLToPath(new URL("../../shared/refresh-model-catalog.mjs", import.meta.url));
-const compiledSyncModule = fileURLToPath(new URL("../../shared/dist/server/model-catalog-sync.js", import.meta.url));
+const refreshModels = fileURLToPath(new URL("../../scripts/ops/refresh-models.sh", import.meta.url));
 
 function defaultRefreshCatalog({ openclawCheckout, today }) {
-  if (!existsSync(compiledSyncModule)) {
-    rmSync(join(sharedDir, ".tsbuildinfo"), { force: true });
-    execFileSync(sharedTscBin, ["-p", join(sharedDir, "tsconfig.json")], {
-      cwd: sharedDir,
-      encoding: "utf8",
-      stdio: ["ignore", "inherit", "inherit"],
-    });
-  }
   const stdout = execFileSync(
-    process.execPath,
-    [refreshCatalogScript, "--json", `--openclaw-checkout=${openclawCheckout}`, `--today=${today}`],
+    refreshModels,
+    ["--json", `--openclaw-checkout=${openclawCheckout}`, `--today=${today}`],
     { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"] },
   );
   return JSON.parse(stdout);
