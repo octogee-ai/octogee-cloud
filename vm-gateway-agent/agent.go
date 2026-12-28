@@ -78,6 +78,7 @@ type restoreBackoffState struct {
 type VmAgentDeps struct {
 	CheckOpenShell             func(context.Context) error
 	openShellSample            atomic.Pointer[GatewayVmOpenShellSample]
+	initFailure                atomic.Pointer[GatewayVmInitFailure]
 	GatewayID                  string
 	APIUrl                     string
 	StateRoot                  string
@@ -234,6 +235,7 @@ func imageReport(ctx context.Context, deps *VmAgentDeps) *GatewayVmImageSample {
 		return nil
 	}
 	sample.OpenShell = deps.openShellSample.Load()
+	sample.InitFailure = deps.initFailure.Load()
 	return &sample
 }
 
@@ -2516,7 +2518,11 @@ func runPlanInit(ctx context.Context, deps *VmAgentDeps, initSpec *DockerContain
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("init container %s exited %d", initSpec.Name, code)
+		output, err := initOutput(ctx, deps.Engine, *initSpec)
+		if err != nil {
+			deps.Log(fmt.Sprintf("[vm-agent] init output unavailable: %s", err.Error()))
+		}
+		return &initExitError{name: initSpec.Name, code: code, output: output}
 	}
 	return RemoveContainer(ctx, deps.Engine, initSpec.Name)
 }
@@ -3462,7 +3468,9 @@ func ConvergeOnce(
 		return next, fetched.openShellErr
 	}
 	if decision.Kind != "steady" {
-		if err := applyDecision(ctx, deps, bundle, plan, decision, running, identity.InstanceID); err != nil {
+		err := applyDecision(ctx, deps, bundle, plan, decision, running, identity.InstanceID)
+		deps.recordInitResult(bundle, err)
+		if err != nil {
 			return state, err
 		}
 	} else {

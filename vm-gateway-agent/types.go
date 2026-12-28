@@ -148,10 +148,19 @@ type GatewayVmOpenShellSample struct {
 	Ready         bool   `json:"ready"`
 }
 
+// Failures counts consecutive init exits with this same error.
+type GatewayVmInitFailure struct {
+	BundleVersion string `json:"bundleVersion"`
+	RenderedAt    int64  `json:"renderedAt"`
+	Failures      int    `json:"failures"`
+	Error         string `json:"error"`
+}
+
 type GatewayVmImageSample struct {
-	OpenShell  *GatewayVmOpenShellSample `json:"openShell,omitempty"`
-	Agent      *GatewayVmContainerImage  `json:"agent,omitempty"`
-	Containers []GatewayVmContainerImage `json:"containers"`
+	OpenShell   *GatewayVmOpenShellSample `json:"openShell,omitempty"`
+	InitFailure *GatewayVmInitFailure     `json:"initFailure,omitempty"`
+	Agent       *GatewayVmContainerImage  `json:"agent,omitempty"`
+	Containers  []GatewayVmContainerImage `json:"containers"`
 }
 
 type GatewayVmBootRecoverySample struct {

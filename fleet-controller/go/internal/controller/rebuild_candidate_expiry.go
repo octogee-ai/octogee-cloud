@@ -9,6 +9,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 const rebuildPreparationTTL = 30 * time.Minute
@@ -174,7 +175,18 @@ func (d *deploymentReconciler) maybeRetireRebuildCandidate(ctx context.Context, 
 		return false, nil
 	}
 	now := d.now().UnixMilli()
-	expired := root.CreatedAt > 0 && now-root.CreatedAt >= rebuildPreparationTTL.Milliseconds()
+	initFailure := func(store *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) (string, error) {
+		if root.DesiredStatus != "running" || root.LiveRelease != nil {
+			return "", nil
+		}
+		bundle, _, err := store.Gateways.GetVMRuntime(ctx, root.GatewayID)
+		return vmhealth.RepeatedInitFailure(rt, bundle, now), err
+	}
+	failure, err := initFailure(d.store, &root, rt)
+	if err != nil {
+		return false, err
+	}
+	expired := failure != "" || root.CreatedAt > 0 && now-root.CreatedAt >= rebuildPreparationTTL.Milliseconds()
 	if !expired && (root.DesiredStatus != "running" || root.LiveRelease != nil) {
 		return false, nil
 	}
@@ -193,7 +205,7 @@ func (d *deploymentReconciler) maybeRetireRebuildCandidate(ctx context.Context, 
 		}
 	}
 	claimed := false
-	err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "durable-rebuild.expire-candidate"}, func(tx *platformstate.Store) error {
+	err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "durable-rebuild.expire-candidate"}, func(tx *platformstate.Store) error {
 		claimed = false
 		current, err := tx.Gateways.GetRoot(ctx, root.GatewayID)
 		if err != nil {
@@ -217,9 +229,15 @@ func (d *deploymentReconciler) maybeRetireRebuildCandidate(ctx context.Context, 
 		if err != nil {
 			return err
 		}
-		stale, err := rebuildCandidateExpiredOrSuperseded(ctx, tx, current, owner, cand, now)
-		if err != nil || !stale {
+		failure, err := initFailure(tx, current, live)
+		if err != nil {
 			return err
+		}
+		if failure == "" {
+			stale, err := rebuildCandidateExpiredOrSuperseded(ctx, tx, current, owner, cand, now)
+			if err != nil || !stale {
+				return err
+			}
 		}
 		retirable, err := retirableRebuildCandidate(ctx, tx, current, live, owner, cand, uid)
 		if err != nil || !retirable {
@@ -233,10 +251,11 @@ func (d *deploymentReconciler) maybeRetireRebuildCandidate(ctx context.Context, 
 		if prior != nil {
 			return nil
 		}
-		if err := adminapi.ClaimRetirement(ctx, tx, current, opID, adminapi.ExpiredRebuildPreparationActor, now, map[string]any{
-			"uid":                              uid,
-			"expiredDurableRebuildPreparation": true,
-		}); err != nil {
+		input := map[string]any{"uid": uid, "expiredDurableRebuildPreparation": true}
+		if failure != "" {
+			input["reason"] = failure
+		}
+		if err := adminapi.ClaimRetirement(ctx, tx, current, opID, adminapi.ExpiredRebuildPreparationActor, now, input); err != nil {
 			return err
 		}
 		claimed = true
