@@ -144,6 +144,10 @@ func TestUnsafeScheduledJobsAreQuarantinedBeforeStartup(t *testing.T) {
 	for _, class := range []string{"shared", "isolated", "operator"} {
 		h := newHome(t, class, cronConfig)
 		kept, reasons := h.seedJobs()
+		documents := map[any]any{}
+		for _, row := range h.sql("state/openclaw.sqlite", "SELECT job_id, job_json FROM cron_jobs") {
+			documents[row["job_id"]] = row["job_json"]
+		}
 		h.run("quarantine-user-cron-jobs.mjs").Succeeded(t)
 		for _, table := range []string{"cron_jobs", "cron_job_scratch"} {
 			var left []string
@@ -157,7 +161,7 @@ func TestUnsafeScheduledJobsAreQuarantinedBeforeStartup(t *testing.T) {
 		recorded := map[string]string{}
 		for _, job := range decode[object](t, h.read(quarantineFile))["jobs"].([]any) {
 			recorded[at(job, "jobId").(string)] = at(job, "reason").(string)
-			if at(job, "jobJson") == "" {
+			if at(job, "jobJson") != documents[at(job, "jobId")] {
 				t.Errorf("%s cannot be restored", at(job, "jobId"))
 			}
 		}
@@ -169,9 +173,7 @@ func TestUnsafeScheduledJobsAreQuarantinedBeforeStartup(t *testing.T) {
 		if len(recorded) != len(reasons) {
 			t.Errorf("recorded %d jobs, want %d", len(recorded), len(reasons))
 		}
-		if info, err := os.Stat(h.path(quarantineFile)); err != nil || info.Mode().Perm() != 0o600 {
-			t.Errorf("the quarantine file has mode %v (%v)", info.Mode(), err)
-		}
+		h.mode(quarantineFile, 0o600)
 		before := h.read(quarantineFile)
 		if again := h.run("quarantine-user-cron-jobs.mjs").Succeeded(t); again.Stdout != "" || h.read(quarantineFile) != before {
 			t.Errorf("a second run changed something: %s", again.Stdout)
@@ -246,15 +248,20 @@ func TestSchedulesMayUseTheToolsTheirAgentHas(t *testing.T) {
 	h := newHome(t, "shared", encode(t, template(t, "openclaw.template.json")))
 	config := decode[object](t, h.read("openclaw.json"))
 	config["agents"].(object)["list"] = decode[[]any](t, `[{"id": "`+coach+`"}, {"id": "`+project+`"}]`)
-	config["channels"].(object)["mattermost"].(object)["accounts"] = decode[object](t, `{"alice-coach": {}}`)
+	config["channels"].(object)["mattermost"].(object)["accounts"] = decode[object](t, `{"alice-coach": {}, "alice-proj-app": {}}`)
 	h.write("openclaw.json", encode(t, config))
 	agents := h.boot()["agents"].(object)["list"].([]any)
 	statements := []string{"CREATE TABLE cron_jobs (store_key TEXT, job_id TEXT, owner_agent_id TEXT, agent_id TEXT, payload_kind TEXT, job_json TEXT, updated_at INTEGER)"}
 	for _, agent := range agents {
+		id, account := at(agent, "id").(string), "alice-coach"
+		if id != coach {
+			account = strings.TrimSuffix(strings.TrimPrefix(id, "octogee-"), "-coach")
+		}
+		owned := strings.NewReplacer(coach, id, "alice-coach", account)
 		for _, tool := range texts(at(agent, "tools allow")) {
 			job := safeJob(t, tool)
 			maps.Copy(job, decode[object](t, "{"+toTools(`["`+tool+`"]`)+"}"))
-			statements = append(statements, "INSERT INTO cron_jobs VALUES ("+quote(at(agent, "id").(string))+", "+quote(tool)+", "+quote(coach)+", "+quote(coach)+", 'agentTurn', "+quote(encode(t, job))+", 1)")
+			statements = append(statements, "INSERT INTO cron_jobs VALUES ("+quote(id)+", "+quote(tool)+", "+quote(id)+", "+quote(id)+", 'agentTurn', "+quote(owned.Replace(encode(t, job)))+", 1)")
 		}
 	}
 	h.sql("state/openclaw.sqlite", statements...)

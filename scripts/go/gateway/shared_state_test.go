@@ -101,9 +101,7 @@ func TestSharedBootErasesSubscriptionCredentials(t *testing.T) {
 				t.Error("the conversation changed")
 			}
 			for name, mode := range map[string]fs.FileMode{"": 0o700, "models.json": 0o600, "openclaw-agent.sqlite": 0o600} {
-				if info, err := os.Stat(h.path(directory + name)); err != nil || info.Mode().Perm() != mode {
-					t.Errorf("%s%s has mode %v (%v)", directory, name, info.Mode(), err)
-				}
+				h.mode(directory+name, mode)
 			}
 		}
 		h.settled()
