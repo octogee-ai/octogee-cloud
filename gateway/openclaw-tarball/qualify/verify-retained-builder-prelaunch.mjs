@@ -29,7 +29,7 @@ const gatewayToken = "retained-prelaunch-fixture-token";
 if (process.argv[2] === "init") {
   await mkdir(homeState, { recursive: true });
   await writeClaim(join(homeState, "builder-claim.json"));
-  const manifest = execFileSync("helm", [
+  const manifest = execFileSync("/usr/local/bin/helm", [
     "template", "fixture", "/chart", "--show-only", "templates/deployment.yaml",
     "--set", `gatewayId=${slug},imageTag=fixture,image.repository=fixture,gatewayEdge.image.repository=edge`,
     "--set", `gatewayClass=isolated,imageProfile=isolated,profile=isolated,runtimeKind=gce-vm,computerDesktop=${process.env.DESKTOP}`,
@@ -38,7 +38,7 @@ if (process.argv[2] === "init") {
     "--set", "gatewayEdge.publicAppOrigins[0]=https://app.example.com,gatewayEdge.env.APP_URL=https://app.example.com",
     "--set", "gatewayEdge.env.GCP_PROJECT_ID=fixture,gatewayEdge.env.OCTOGEE_KMS_KEY_NAME=projects/example/locations/us/keyRings/r/cryptoKeys/k",
   ]);
-  const [cmd, ...args] = JSON.parse(execFileSync("yq", [
+  const [cmd, ...args] = JSON.parse(execFileSync("/usr/local/bin/yq", [
     "-e", "-o=json", '.spec.template.spec.initContainers[] | select(.name == "fix-perms") | .command',
   ], { input: manifest }));
   execFileSync(cmd, args, {
