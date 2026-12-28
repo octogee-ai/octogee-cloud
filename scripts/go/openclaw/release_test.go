@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/nodetest"
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
@@ -134,6 +135,7 @@ type cloud struct {
 	stored   map[string]string
 	existing string
 	broken   string
+	slow     string
 	catalog  string
 }
 
@@ -198,6 +200,9 @@ func publish(t *testing.T, change func(*build, *cloud)) publication {
 			"gcloud": func(call scripttest.Call) scripttest.Reply {
 				last := call.Args[len(call.Args)-1]
 				if call.Has("describe") {
+					if remote.slow != "" && strings.Contains(call.String(), files[remote.slow]) {
+						time.Sleep(300 * time.Millisecond)
+					}
 					if _, err := os.Stat(filepath.Join(objects, strings.TrimPrefix(call.Args[3], bucket))); err != nil {
 						return scripttest.Fail("not found")
 					}
@@ -336,6 +341,17 @@ func TestPinsNothingItCouldNotProve(t *testing.T) {
 				result.Never(t, "storage cp")
 			}
 		})
+	}
+}
+
+func TestARefusedPublicationEndsTheOthersBeforeItReports(t *testing.T) {
+	refused := publish(t, func(_ *build, remote *cloud) {
+		remote.stored["root"] = "another build"
+		remote.slow = "aot"
+	})
+	refused.Refused(t, "never overwrite it")
+	if checked := refused.Matching("storage cp", bucket+refused.files["aot"]+"#17"); len(checked) != 1 {
+		t.Error("the command reported failure while another object was still being published")
 	}
 }
 

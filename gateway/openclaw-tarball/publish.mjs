@@ -191,6 +191,13 @@ async function publishObjectAsync({ kind, file }, runAsync, scratch) {
   return { kind, name, generation, sha256: hash, outcome };
 }
 
+async function publishTogether(specs, runAsync, scratch) {
+  const ends = await Promise.allSettled(specs.map(spec => publishObjectAsync(spec, runAsync, scratch)));
+  const failed = ends.find(end => end.status === "rejected");
+  if (failed) throw failed.reason;
+  return ends.map((end, index) => ({ ...end.value, file: specs[index].file }));
+}
+
 function resolveRuntimeAndAot(options) {
   const runtimeMode = options["runtime-mode"] ?? options.runtimeMode;
   if (runtimeMode !== undefined && !RUNTIME_MODES.includes(runtimeMode)) {
@@ -245,7 +252,7 @@ export async function publishBuild(options, {
       ...(aot ? [{ kind: "aot", file: aot }] : []),
     ];
     const objects = runAsync
-      ? await Promise.all(specs.map(spec => publishObjectAsync(spec, runAsync, scratch).then(object => ({ ...object, file: spec.file }))))
+      ? await publishTogether(specs, runAsync, scratch)
       : specs.map(spec => ({ ...publishObject(spec, run, scratch), file: spec.file }));
     const date = new Date().toISOString().slice(0, 10);
     const mirror = await mirrorRelease({ repository, tag, sourceSha, objects, date }, run, scratch, download);
