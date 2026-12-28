@@ -89,6 +89,7 @@ export function createVoiceRelayClient(options: VoiceRelayClientOptions): VoiceR
       const fail = (error: Error) => {
         if (finished) return;
         finished = true;
+        clearTimeout(connectTimer);
         events.onError?.(error);
         try {
           socket?.close();
@@ -124,24 +125,23 @@ export function createVoiceRelayClient(options: VoiceRelayClientOptions): VoiceR
           else if (message.type === "partial" && typeof message.text === "string") events.onPartial?.(message.text);
           else if (message.type === "final") {
             finished = true;
+            ws.close();
             events.onFinal?.(typeof message.text === "string" ? message.text : "");
           } else if (message.type === "error") {
             fail(new VoiceRelayError(message.message ?? "voice relay STT error"));
           }
         });
         ws.on("unexpected-response", (_req, res) => {
-          clearTimeout(connectTimer);
           fail(new VoiceRelayError(`voice relay STT refused: HTTP ${res.statusCode ?? "?"}`, res.statusCode));
         });
         ws.on("error", (err) => {
-          clearTimeout(connectTimer);
           fail(err instanceof Error ? err : new VoiceRelayError(String(err)));
         });
         ws.on("close", () => {
           clearTimeout(connectTimer);
           if (!finished) fail(new VoiceRelayError("voice relay STT closed before a final transcript"));
         });
-      })();
+      })().catch((err) => fail(err instanceof Error ? err : new VoiceRelayError(String(err))));
 
       return {
         sendAudio(pcm) {
@@ -213,6 +213,7 @@ export function createVoiceRelayClient(options: VoiceRelayClientOptions): VoiceR
           if (whole > 0) yield bytes.subarray(0, whole);
         }
       } finally {
+        void reader.cancel().catch(() => {});
         reader.releaseLock();
       }
     },
