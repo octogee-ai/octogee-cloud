@@ -24,8 +24,8 @@ tests under `desktop/image/`.
 | [`distribution/`](distribution/README.md) | Product integration | Supported tools for image metadata, deployment targets and integration tests in a pinned Cloud checkout |
 | `lib/` | Operator and CI | The code behind the tools, for example the deployment target loaders and the monitoring rule filters |
 | `ops/` | Operator | The installers `kind-install.sh`, `gke-install.sh` and `eks-install.sh` with their values; `with-platform-state.sh` |
-| `go/cmd/` | Operator and CI | `audit-coverage` ranks TypeScript modules by recent changes and direct test imports; `deny-list` is the deny-list gate; `qualify-openshell` runs the OpenShell isolation suite; `refresh-model-catalog` updates the model catalogs |
-| `go/internal/repocheck/` | CI | Checks of the whole repository: component imports, workspace manifests, Dockerfiles, documents and the vulnerability ignore list |
+| `go/cmd/` | Operator and CI | `audit-coverage` ranks TypeScript modules by recent changes and direct test imports; `check-repository ROOT CHECK...` runs the named `repocheck` rules on any checkout, so a product repository can use them; `deny-list` is the deny-list gate; `qualify-openshell` runs the OpenShell isolation suite; `refresh-model-catalog` updates the model catalogs |
+| `go/internal/repocheck/` | CI | Checks of the whole repository: component imports, workspace manifests, Dockerfiles, documents, the dependencies that Dependabot follows and the vulnerability ignore list |
 | `go/images/`, `go/release/`, `go/openclaw/`, `go/openshell/`, `go/tools/` | Specs | Go tests that run the CI tools, installers and shell scripts against fake commands |
 | `*.sh` at the top level | Operator | Setting up, verifying and tearing down an install's namespace, secrets, Mattermost, Gitea, Cloud SQL and monitoring, and shells into a gateway |
 | `ci/` | CI | `cloud-build.mjs` and `image-build.mjs` (what each image builds from), `release-packages.mjs` and `release-charts.mjs`, `core-postgres.mjs` |

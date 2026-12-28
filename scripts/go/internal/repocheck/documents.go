@@ -17,8 +17,8 @@ var (
 	toolsHeading = regexp.MustCompile(`(?m)^## Tools\s*$`)
 
 	// Every agent turn pays for these files.
-	contextBudgets = map[string]int{
-		"AGENTS.md":                                   1024,
+	guideBudget     = 1024
+	templateBudgets = map[string]int{
 		"templates/tiers/default/AGENTS.md":           4500,
 		"templates/claws/project/workspace/AGENTS.md": 2200,
 		"templates/claws/coach/workspace/AGENTS.md":   1500,
@@ -60,15 +60,29 @@ func documentation(r Repository) ([]string, error) {
 			}
 		}
 	}
-	for file, budget := range contextBudgets {
+	guide, err := r.read("AGENTS.md")
+	if err != nil {
+		return nil, err
+	}
+	return append(problems, overBudget("AGENTS.md", guide, guideBudget)...), nil
+}
+
+func overBudget(file, source string, budget int) []string {
+	if len(source) <= budget {
+		return nil
+	}
+	return []string{fmt.Sprintf("%s has %d bytes; its budget is %d", file, len(source), budget)}
+}
+
+func workspaceTemplates(r Repository) ([]string, error) {
+	var problems []string
+	for file, budget := range templateBudgets {
 		source, err := r.read(file)
 		if err != nil {
 			return nil, err
 		}
-		if len(source) > budget {
-			problems = append(problems, fmt.Sprintf("%s has %d bytes; its budget is %d", file, len(source), budget))
-		}
-		if file != "AGENTS.md" && (strings.Contains(source, "TOOLS.md") || toolsHeading.MatchString(source) || strings.Contains(source, "{{")) {
+		problems = append(problems, overBudget(file, source, budget)...)
+		if strings.Contains(source, "TOOLS.md") || toolsHeading.MatchString(source) || strings.Contains(source, "{{") {
 			problems = append(problems, file+" repeats tool instructions or has an unfilled placeholder")
 		}
 	}
