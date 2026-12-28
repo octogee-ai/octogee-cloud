@@ -11,7 +11,6 @@ const TOOLCHAIN = "gateway/isolated-toolchain";
 const GROUPS = `${TOOLCHAIN}/groups.json`;
 const TOOLCHAIN_PACKAGE = `${TOOLCHAIN}/package.json`;
 const BASE = "gateway/Dockerfile.base";
-const SPEC = "scripts/__tests__/gateway-base-image.spec.ts";
 const HYDRATOR = "gateway-supervisor/go/internal/toolchainhydrator/hydrator.go";
 const HYDRATOR_TEST = "gateway-supervisor/go/internal/toolchainhydrator/hydrator_test.go";
 const FLEET = "fleet-controller/Dockerfile";
@@ -143,18 +142,14 @@ const toolchainNpm = (name, extra = []) => ({
   resolver: "npm",
   toolchain: true,
   sites: [
-    { files: [TOOLCHAIN_PACKAGE, GROUPS, SPEC], pattern: `"${escapeRegExp(name)}": "(${V})"` },
+    { files: [TOOLCHAIN_PACKAGE, GROUPS], pattern: `"${escapeRegExp(name)}": "(${V})"` },
     ...extra,
   ],
 });
 const installScript = name => [
-  { files: [TOOLCHAIN_PACKAGE, SPEC, HYDRATOR, HYDRATOR_TEST], pattern: `"${escapeRegExp(name)}@(${V})"` },
+  { files: [TOOLCHAIN_PACKAGE, HYDRATOR, HYDRATOR_TEST], pattern: `"${escapeRegExp(name)}@(${V})"` },
   { files: [HYDRATOR_TEST], optional: true },
 ];
-const lockVersion = name => ({
-  files: [SPEC],
-  pattern: `node_modules/${escapeRegExp(name)}"\\]\\)\\.toMatchObject\\(\\{\\s+version: "(${V})"`,
-});
 const standalone = (name, repo, extra = {}) => ({
   name,
   resolver: "github",
@@ -186,14 +181,10 @@ export const PINS = [
   },
   toolchainNpm("@anthropic-ai/claude-code", [
     { files: [BASE], pattern: `ARG CLAUDE_CODE_VERSION=(${V})` },
-    lockVersion("@anthropic-ai/claude-code"),
     ...installScript("@anthropic-ai/claude-code"),
   ]),
-  toolchainNpm("@openai/codex", [
-    { files: [BASE], pattern: `ARG CODEX_VERSION=(${V})` },
-    lockVersion("@openai/codex"),
-  ]),
-  toolchainNpm("@sparticuz/chromium", [lockVersion("@sparticuz/chromium")]),
+  toolchainNpm("@openai/codex", [{ files: [BASE], pattern: `ARG CODEX_VERSION=(${V})` }]),
+  toolchainNpm("@sparticuz/chromium"),
   toolchainNpm("firebase-tools"),
   toolchainNpm("npm-check-updates"),
   toolchainNpm("pnpm", installScript("pnpm")),
@@ -280,7 +271,7 @@ export const PINS = [
     name: "gitleaks",
     resolver: "github",
     repo: "gitleaks/gitleaks",
-    manual: "gateway-edge/Dockerfile and the base image spec",
+    manual: "gateway-edge/Dockerfile",
     sites: [{ files: ["gateway-edge/Dockerfile"], pattern: `ARG GITLEAKS_VERSION=(${V})` }],
   },
   {

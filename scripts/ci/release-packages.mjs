@@ -124,7 +124,7 @@ function packOne({ root, directory, version, publishedNames, out }) {
   cpSync(join(root, NOTICES), join(stage, NOTICES));
   cpSync(join(root, "LICENSE"), join(stage, "LICENSE"));
   if (existsSync(join(source, "README.md"))) cpSync(join(source, "README.md"), join(stage, "README.md"));
-  const [packed] = JSON.parse(run(NPM, ["pack", stage, "--pack-destination", out, "--ignore-scripts", "--json"], { cwd: out }));
+  const [packed] = Object.values(JSON.parse(run(NPM, ["pack", stage, "--pack-destination", out, "--ignore-scripts", "--json"], { cwd: out })));
   const problems = unexpectedPackedFiles(manifest, packed.files.map(file => file.path));
   if (problems.length) throw new Error(`${manifest.name} would publish wrongly:\n  ${problems.join("\n  ")}`);
   return { name: manifest.name, version, directory, tarball: join(out, packed.filename) };

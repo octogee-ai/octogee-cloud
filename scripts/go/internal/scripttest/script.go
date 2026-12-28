@@ -177,8 +177,10 @@ func (s Script) Run(t testing.TB) Result {
 		path = Path(path)
 	}
 	command := exec.CommandContext(t.Context(), path, s.Args...)
-	if strings.HasSuffix(path, ".sh") {
-		command = exec.CommandContext(t.Context(), "bash", append([]string{path}, s.Args...)...)
+	for suffix, interpreter := range map[string]string{".sh": "bash", ".mjs": "node"} {
+		if strings.HasSuffix(path, suffix) {
+			command = exec.CommandContext(t.Context(), interpreter, append([]string{path}, s.Args...)...)
+		}
 	}
 	command.Dir = s.Dir
 	if command.Dir == "" {
