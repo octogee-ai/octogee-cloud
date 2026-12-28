@@ -17,7 +17,6 @@ platform API and the fleet controller.
 | Automate gateway placement from another process | [Admin API](admin-api-automation.md) | A running controller and operator identity |
 | Configure sign-in or storage | [Helm values](requirements.md#plug-in-points) | Release chart and images |
 | Implement a Git or chat host or add service routes | [Service entry points](architecture.md#how-a-product-builds-on-top) | Custom build from a pinned checkout |
-| Register operator commands | [Scripts extension](../scripts/src/main.ts) | Cloud checkout and a module supplied through `OCTOGEE_SCRIPTS_EXTENSION_MODULE` |
 
 ## Match the versions
 
