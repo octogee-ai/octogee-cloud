@@ -1,13 +1,13 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, realpathSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
 const distribution = resolve(import.meta.dirname, "../distribution");
 const native = resolve(distribution, "deployment-target.sh");
-const run = (command: string[], args: string[]) => {
-  const { status, stdout, stderr } = spawnSync(command[0], [...command.slice(1), ...args], { encoding: "utf8" });
+const run = (command: string[], args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) => {
+  const { status, stdout, stderr } = spawnSync(command[0], [...command.slice(1), ...args], { encoding: "utf8", ...options });
   return { status, stdout, stderr };
 };
 
@@ -33,6 +33,15 @@ describe("deployment tools for source consumers", () => {
     const args = ["--target=test-central"];
     expect(run([join(directory, "deployment-target")], args)).toEqual(run([native], args));
     expect(run([join(directory, "distribution/deployment-target.sh")], args)).toEqual(run([native], args));
+  });
+
+  it("builds in a relative temporary directory and leaves nothing behind", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "octogee-target-relative-"));
+    mkdirSync(join(cwd, "scratch"));
+    const args = ["--target=test-central"];
+    const env = { ...process.env, TMPDIR: "scratch", GOTMPDIR: tmpdir() };
+    expect(run([native], args, { cwd, env })).toEqual(run([native], args));
+    expect(readdirSync(join(cwd, "scratch"))).toEqual([]);
   });
 
   it("supports strict Bash callers and rejects unrecognized commands", () => {
