@@ -10,14 +10,15 @@ at the same version.
 This release removes the `@octogee/core/agent-store-credentials` subpath.
 That includes its revocation, ownership transfer and custody helpers.
 Check downstream imports before upgrading. Gateway login issuance and
-retirement run in the Go fleet controller. The remaining TypeScript
-credential fixture is for database tests only and is excluded from the build.
+retirement run in the Go fleet controller.
+
+It also removes the `agent-store-inventory`, `broker-user-snapshot` and
+`platform-state-user-accounts` subpaths. The Go services own those reads.
 
 ## Migrating PostgreSQL key rotation
 
-This is a breaking change for consumers of `createPostgresSecretStore`.
-The returned store no longer exposes `rotate()`. Migrate callers before
-upgrading to the next major version. The Go operator command owns key
+`createPostgresSecretStore` is no longer part of this library. The Go
+services read and write those secrets. The Go operator command owns key
 rotation and returns a JSON report with the `rotated` count.
 
 For an approved rotation, use the selected deployment's `PLATFORM_DB_*`
@@ -62,13 +63,13 @@ see [`@octogee/core-testing`](https://www.npmjs.com/package/@octogee/core-testin
 | Area | Modules | What it is |
 | --- | --- | --- |
 | Platform state | `platform-state/`, `platform-state/postgres/` | `PlatformStateStore`: users, gateways, assignments, operations, the operations journal, schedule and VM approval ledgers, platform configuration, and the single `PostgresWatch` `LISTEN/NOTIFY` multiplexer in PostgreSQL (with schema migrations, including sticky `agentStoreShardId` migration 36) |
-| Secrets | `postgres-secret-store`, `secret-manager`, `encryptor`, `cloud-kms-encryptor` | The `SecretStore` the platform writes secrets to: AAD-encrypted rows in PostgreSQL (including encrypted `user_secrets` and Mattermost `personal_token` bound to `${table}:${uid}:${secretId}`) under a root key / Cloud KMS, or Google Secret Manager |
+| Secrets | `secret-manager`, `encryptor`, `cloud-kms-encryptor` | Encryption under a root key or Cloud KMS, and the Google Secret Manager `SecretStore` |
 | Chat and git hosts | `channel-host/`, `mattermost/`, `git-host/` | The `ChannelHost` and `GitHost` interfaces, with their Mattermost and Gitea adapters (provisioning itself is owned by `provisioning-service/`) |
 | Identity | `operator-token`, `user-identity-provider` | Signing of audience-bound (`FLEET_OPERATOR_TOKEN_AUDIENCE`) operator-key tokens, and the interface a product implements for user sign-in. The Go fleet controller owns operator sign-in |
 | Admin API | `admin-fleet-router`, `admin-user-router`, `admin-user-directory-router`, `admin-sizing-profile-router`, `admin-shared-pool-router`, `admin-vm-router`, `admin-logs-router` | The Express routers behind the fleet controller's rate-limited `/api/admin` |
 | Agent stores | `agent-store-cells`, `agent-store-*`, `agent-postgres` | Horizontal PostgreSQL agent-store cells (`agent_store_01..N`, ~1,750-user least-loaded allocator), per-slot `octogee_shared_<hash>` roles (preserving `legacyPoolRole` only for draining pre-Wave-1 logins), Go fleet controller login limits of 80 connections per Shared login and 40 per isolated login, sharded credential locks, `CREATE ON DATABASE` revocation on retirement/erasure, inventory, recovery and reset |
 | Fleet operations | `user-migration-v2`, `fleet-migration*`, `fleet-state`, `fleet-signature`, `gateway-rpc`, `gateway-*`, `scheduler-custody` | Single migration engine (`user-migration-v2`, including `<2s` anchor-only Shared-to-Shared fast quiesce), v1 method/path/timestamp-bound HMAC calls (`signFleetHttpRequest` / `verifyFleetHttpRequest` with controller-side 401 legacy retry), gateway releases and restarts |
-| Deployment targets | `deployment-targets.json`, `resolve-deployment-target`, `render-deployment-target-helm-values` | The registry of installs the platform can target, and the Helm values each renders |
+| Deployment targets | `deployment-targets.json`, the Go package `core/go/deploymenttarget` | The registry of installs the platform can target, and the Helm values each renders |
 
 ## What it talks to
 

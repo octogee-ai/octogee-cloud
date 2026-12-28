@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -82,5 +83,39 @@ func TestPostgresStarterRefusesManualMoveIntoDisklessHome(t *testing.T) {
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != 409 || !strings.Contains(rec.Body.String(), "diskless home requires") {
 		t.Fatal(rec.Code, rec.Body.String())
+	}
+}
+
+func TestPostgresPlacementStaysInsideTheUsersStoreCell(t *testing.T) {
+	p := newUserPlacementPort(t)
+	inCell := func(cell string) placementRow { return placementRow{"agentStoreShardId": cell} }
+	p.root("shared-from", inCell("agent_store_01"))
+	p.root("shared-far", inCell("agent_store_02"))
+	p.runtime("shared-from", p.ready(), nil)
+	p.runtime("shared-far", p.ready(), nil)
+	payload := placementRow{"profileImages": placementRow{"isolated": placementRow{"tag": "fixture"}}}
+	p.check(p.db.Gateways.CreateInitialRelease(t.Context(), platformstate.GatewayRelease{GatewayID: "shared-from", Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
+	profile := placementRow{"sizingTier": "s", "isolation": "isolated", "computer": placementRow{"runtime": "cluster", "homeStorage": "emptyDir", "homeSizeGiB": 4}}
+	p.check(p.db.Config.PatchOrchestrator(t.Context(), placementRow{"sizingProfiles": placementRow{"starter": profile}}, ""))
+	p.user("near", "near", "shared-from", placementRow{"agentStoreShardId": "agent_store_01", "openclaw": placementRow{"status": "complete"}})
+	p.user("far", "far", "shared-from", placementRow{"agentStoreShardId": "agent_store_02", "openclaw": placementRow{"status": "complete"}})
+
+	status, body := p.call("POST", "/users/near/migrate", `{"to":"shared-far"}`)
+	if status != 409 || !strings.Contains(asString(body["error"]), "store cell changed") || len(p.operations("near", "migrate-user")) != 0 {
+		t.Fatalf("move to another cell: %d %v", status, body)
+	}
+	status, body = p.call("POST", "/users/far/assign", `{"gatewayId":"shared-from"}`)
+	if status != 409 || body["reason"] != "agent-store-cell-mismatch" {
+		t.Fatalf("assignment outside the user's cell: %d %v", status, body)
+	}
+	deps := &ServerDeps{Store: p.db}
+	plan, err := deps.planIsolated(t.Context(), p.db, "near", "starter", nil, false)
+	if err != nil || ptrStringValue(plan.shard) != "agent_store_01" {
+		t.Fatalf("isolated gateway planned in %q: %v", ptrStringValue(plan.shard), err)
+	}
+	_, err = deps.planIsolated(t.Context(), p.db, "far", "starter", nil, false)
+	var refused *HTTPRefusalError
+	if !errors.As(err, &refused) || refused.Status != 409 || refused.Body["code"] != "cross-cell-agent-store-mismatch" {
+		t.Fatalf("isolated gateway outside the user's cell: %v", err)
 	}
 }

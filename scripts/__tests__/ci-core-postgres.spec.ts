@@ -13,7 +13,6 @@ let integrationFails = false;
 let roleValid = true;
 let preparationFails = false;
 let startedConfiguration = "";
-let restartedConfiguration = "";
 let pinRollFails = false;
 const calls: { command: string; args: string[]; cwd?: string; env?: NodeJS.ProcessEnv }[] = [];
 let abortedSource = "`Cron migration already ${row.status}`";
@@ -33,7 +32,6 @@ beforeEach(() => {
   roleValid = true;
   preparationFails = false;
   startedConfiguration = "";
-  restartedConfiguration = "";
   abortedSource = "`Cron migration already ${row.status}`";
   exec.mockReset().mockImplementation((command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv }) => {
     calls.push({ command: basename(command), args, cwd: options.cwd, env: options.env });
@@ -46,7 +44,6 @@ beforeEach(() => {
       writeFileSync(join(data, "postgresql.conf"), "");
     }
     if (basename(command) === "pg_ctl" && args.includes("start")) startedConfiguration = readFileSync(join(args[args.indexOf("-D") + 1], "postgresql.conf"), "utf8");
-    if (basename(command) === "pg_ctl" && args.includes("restart")) restartedConfiguration = readFileSync(join(args[args.indexOf("-D") + 1], "postgresql.conf"), "utf8");
     if (basename(command) === "psql" && args.includes("-At")) return roleValid ? "t\n" : "f\n";
     if (basename(command) === "git" && args.includes("diff") && drift) throw new Error("catalog drift");
     if (command === "corepack" && preparationFails) throw new Error("frozen dependency preparation failed");
@@ -81,13 +78,12 @@ describe("required core PostgreSQL CI", () => {
     runCorePostgresChecks();
 
     const launches = exec.mock.calls.filter(([command]) => command.endsWith("runuser"));
-    expect(launches).toHaveLength(4);
+    expect(launches).toHaveLength(3);
     for (const [command, args] of launches) {
       expect(command).toBe("/usr/sbin/runuser");
       expect(args.slice(0, 3)).toEqual(["-u", "postgres", "--"]);
     }
-    expect(launches.map(([, args]) => basename(args[3]))).toEqual(["initdb", "pg_ctl", "pg_ctl", "pg_ctl"]);
-    expect(launches[2]![1]).toContain("restart");
+    expect(launches.map(([, args]) => basename(args[3]))).toEqual(["initdb", "pg_ctl", "pg_ctl"]);
     expect(launches.at(-1)![1]).toContain("stop");
     expect(calls.some(call => call.command === "npm" && call.args[0] === "test")).toBe(true);
     expect(existsSync(directory)).toBe(false);
@@ -122,11 +118,8 @@ describe("required core PostgreSQL CI", () => {
       .map(file => "src/" + file.replaceAll("\\", "/"))
       .sort();
     const runs = calls.filter(call => call.command === "npm" && call.args[0] === "test");
-    expect(runs.map(run => run.args.at(-1))).toEqual(["--maxWorkers=1", "--maxWorkers=3"]);
-    expect(runs[0].args).toContain("src/held-return-database-barrier.integration.spec.ts");
-    expect(runs[0].args).toContain("src/agent-store-postgres.integration.spec.ts");
+    expect(runs.map(run => run.args.at(-1))).toEqual(["--maxWorkers=3"]);
     expect(runs.flatMap(run => run.args.slice(2, -1)).sort()).toEqual(specs);
-    expect(runs[1].env).toEqual(runs[0].env);
     const dsn = new URL(calls[integration].env!.OCTOGEE_TEST_POSTGRES_DSN!);
     expect(dsn.username).toBe("octogee_ci_admin");
     const fleet = calls.filter(call => call.command === "go" && call.args.includes("./internal/controller"));
@@ -147,7 +140,7 @@ describe("required core PostgreSQL CI", () => {
     expect(supervisor[0]!.args).toEqual(expect.arrayContaining(["-run", "^TestPostgres", "./internal/..."]));
     expect(supervisor[0]!.env!.OCTOGEE_TEST_POSTGRES_DSN).toBe(dsn.href);
     expect(dsn.searchParams.get("host")).toBe(join(directory, "socket"));
-    expect(startedConfiguration).toMatch(/^max_locks_per_transaction = 10$/m);
+    expect(startedConfiguration).toMatch(/^max_locks_per_transaction = 64$/m);
     expect(calls[integration].env!.PATH!.split(":")[0]).toBe("/usr/lib/postgresql/16/bin");
     expect(calls.find(call => call.command === "psql" && call.args.some(arg => arg.includes("CREATE ROLE")))?.args.join(" ")).toContain("NOSUPERUSER NOCREATEDB CREATEROLE");
     expect(calls.at(-1)?.args).toContain("stop");
@@ -240,7 +233,7 @@ describe("required core PostgreSQL CI", () => {
     }
   });
 
-  it("isolates state pin-roll onto octogee_ci_pin_roll with raised lock capacity and cleans up even on failure", () => {
+  it("isolates state pin-roll onto octogee_ci_pin_roll and cleans up even on failure", () => {
     runCorePostgresChecks();
 
     const octogeeCiGrants = calls.filter(
@@ -252,7 +245,6 @@ describe("required core PostgreSQL CI", () => {
     expect(octogeeCiGrants).toEqual([]);
 
     const integrationIndex = calls.findIndex((call) => call.command === "npm" && call.args[0] === "test");
-    const restartIndex = calls.findIndex((call) => call.command === "pg_ctl" && call.args.includes("restart"));
     const pinRollDbIndex = calls.findIndex(
       (call) => call.command === "createdb" && call.args.includes("octogee_ci_pin_roll"),
     );
@@ -266,12 +258,8 @@ describe("required core PostgreSQL CI", () => {
       (call) => call.command === "psql" && call.args.some((arg) => arg.includes("DROP ROLE IF EXISTS octogee_ci_gateway")),
     );
 
-    expect(startedConfiguration).toMatch(/^max_locks_per_transaction = 10$/m);
-    expect(restartedConfiguration).toMatch(/^max_locks_per_transaction = 64$/m);
-    expect(restartIndex).toBeGreaterThan(integrationIndex);
-    const schemaIndex = calls.findIndex(call => call.command === "npm" && call.args.includes("--maxWorkers=3"));
-    expect(schemaIndex).toBeGreaterThan(restartIndex);
-    expect(pinRollDbIndex).toBeGreaterThan(schemaIndex);
+    expect(startedConfiguration).toMatch(/^max_locks_per_transaction = 64$/m);
+    expect(pinRollDbIndex).toBeGreaterThan(integrationIndex);
     expect(pinRollRunIndex).toBeGreaterThan(pinRollDbIndex);
     expect(dropDbIndex).toBeGreaterThan(pinRollRunIndex);
     expect(dropRoleIndex).toBeGreaterThan(dropDbIndex);

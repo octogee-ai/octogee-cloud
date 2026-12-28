@@ -65,12 +65,14 @@ func TestBuilderToolchainPinsAgree(t *testing.T) {
 
 	var needed []string
 	for path, entry := range lock.Packages {
-		linux := len(entry.OS) == 0 || slices.Contains(entry.OS, "linux")
+		excluded := slices.ContainsFunc(entry.OS, func(name string) bool { return strings.HasPrefix(name, "!") })
+		linux := len(entry.OS) == 0 || slices.Contains(entry.OS, "linux") || excluded && !slices.Contains(entry.OS, "!linux")
 		if entry.HasInstallScript && linux {
 			needed = append(needed, path[strings.LastIndex(path, "node_modules/")+len("node_modules/"):]+"@"+entry.Version)
 		}
 	}
 	slices.Sort(needed)
+	needed = slices.Compact(needed)
 	var allowed []string
 	for name, allow := range manifest.AllowScripts {
 		if allow {

@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1971,21 +1972,21 @@ func profileExpiredInStore(store map[string]any, profileID string, nowMs int64) 
 	return ok && exp > 0 && int64(exp) <= nowMs
 }
 
-func removeSubscriptionProfiles(ctx context.Context, storeReader byosubsyncback.NodeStoreReader, agentDir string, providers []string) (bool, error) {
-	if len(providers) == 0 {
-		return false, nil
-	}
+func readSubscriptionProfiles(ctx context.Context, storeReader byosubsyncback.NodeStoreReader, agentDir string) (store, profiles map[string]any, err error) {
 	raw, err := storeReader.ReadAuthProfileStore(ctx, agentDir)
-	if err != nil || raw == nil {
-		return false, err
+	if err != nil || raw == nil || json.Unmarshal([]byte(*raw), &store) != nil {
+		return nil, nil, err
 	}
-	var store map[string]any
-	if err := json.Unmarshal([]byte(*raw), &store); err != nil || store == nil {
-		return false, nil
+	return store, asMap(store["profiles"]), nil
+}
+
+func removeSubscriptionProfiles(ctx context.Context, storeReader byosubsyncback.NodeStoreReader, agentDir string, providers []string) error {
+	if len(providers) == 0 {
+		return nil
 	}
-	profiles := asMap(store["profiles"])
-	if profiles == nil {
-		return false, nil
+	store, profiles, err := readSubscriptionProfiles(ctx, storeReader, agentDir)
+	if err != nil {
+		return err
 	}
 	removed := false
 	for _, p := range providers {
@@ -1996,20 +1997,41 @@ func removeSubscriptionProfiles(ctx context.Context, storeReader byosubsyncback.
 		}
 	}
 	if !removed {
-		return false, nil
+		return nil
 	}
 	if len(profiles) == 0 {
-		return true, storeReader.DeleteAuthProfileStore(ctx, agentDir)
+		return storeReader.DeleteAuthProfileStore(ctx, agentDir)
 	}
-	store["profiles"] = profiles
-	return true, storeReader.WriteAuthProfileStore(ctx, agentDir, store)
+	return storeReader.WriteAuthProfileStore(ctx, agentDir, store)
 }
 
-func removeStaleCodexAuthJSON(openclawDir, agentID string) {
-	authJSON := filepath.Join(openclawDir, "agents", agentID, "agent", "codex-home", "auth.json")
-	for _, candidate := range []string{authJSON, authJSON + ".tmp", authJSON + ".promote.tmp"} {
-		_ = os.Remove(candidate)
+// A stored Claude profile is the only proof that this gateway wrote the native login.
+// Callers keep those profiles while this fails, so that a retry still has that proof.
+func removeOwnedClaudeLogin(ctx context.Context, storeReader byosubsyncback.NodeStoreReader, login string, agentDirs []string) error {
+	if _, err := os.Lstat(login); errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
+	var unreadable []error
+	for _, dir := range agentDirs {
+		_, profiles, err := readSubscriptionProfiles(ctx, storeReader, dir)
+		if _, owned := profiles[byosubsyncback.ClaudeCLIDefaultProfileID]; owned {
+			return removeIfPresent(login)
+		}
+		unreadable = append(unreadable, err)
+	}
+	return errors.Join(unreadable...)
+}
+
+func removeStaleCodexAuthJSON(openclawDir, agentID string) error {
+	authJSON := filepath.Join(openclawDir, "agents", agentID, "agent", "codex-home", "auth.json")
+	return errors.Join(removeIfPresent(authJSON), removeIfPresent(authJSON+".tmp"), removeIfPresent(authJSON+".promote.tmp"))
+}
+
+func removeIfPresent(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func reconcileOpenClawProfiles(
@@ -2051,6 +2073,7 @@ func reconcileOpenClawProfiles(
 	}
 	sort.Strings(disconnected)
 
+	var failures []error
 	targetAgentID := in.AgentID
 	if shared {
 		targetAgentID = "main"
@@ -2094,7 +2117,11 @@ func reconcileOpenClawProfiles(
 			}
 		case "openai", "google":
 			if item.Provider == "openai" {
-				removeStaleCodexAuthJSON(openclawDir, targetAgentID)
+				if err := removeStaleCodexAuthJSON(openclawDir, targetAgentID); err != nil {
+					failures = append(failures, err)
+					delete(activeSet, item.Provider)
+					continue
+				}
 			}
 			existingRaw, err := storeReader.ReadAuthProfileStore(ctx, agentDir)
 			if err != nil {
@@ -2145,12 +2172,23 @@ func reconcileOpenClawProfiles(
 		}
 	}
 
-	removed := false
+	// Finish every removal before reporting a failure, so that a retry has less left to remove.
+	agentDir := func(agentID string) string { return filepath.Join(openclawDir, "agents", agentID, "agent") }
+	var agentDirs []string
 	if shared {
-		mainDir := filepath.Join(openclawDir, "agents", "main", "agent")
-		if r, err := removeSubscriptionProfiles(ctx, storeReader, mainDir, disconnected); err == nil && r {
-			removed = true
+		agentDirs = append(agentDirs, agentDir("main"))
+	}
+	for _, agentID := range in.AgentIDs {
+		agentDirs = append(agentDirs, agentDir(agentID))
+	}
+	if disconnectedSet["anthropic"] {
+		if err := removeOwnedClaudeLogin(ctx, storeReader, filepath.Join(homeDir, ".claude", ".credentials.json"), agentDirs); err != nil {
+			failures = append(failures, err)
+			disconnected = slices.DeleteFunc(disconnected, func(provider string) bool { return provider == "anthropic" })
 		}
+	}
+	for _, dir := range agentDirs {
+		failures = append(failures, removeSubscriptionProfiles(ctx, storeReader, dir, disconnected))
 	}
 	providers := make([]string, 0, len(activeSet))
 	for p := range activeSet {
@@ -2158,19 +2196,15 @@ func reconcileOpenClawProfiles(
 	}
 	sort.Strings(providers)
 	for _, agentID := range in.AgentIDs {
-		dir := filepath.Join(openclawDir, "agents", agentID, "agent")
-		if r, err := removeSubscriptionProfiles(ctx, storeReader, dir, disconnected); err == nil && r {
-			removed = true
-		}
-		if shared && len(providers) > 0 {
-			_, _ = removeSubscriptionProfiles(ctx, storeReader, dir, providers)
+		if shared {
+			failures = append(failures, removeSubscriptionProfiles(ctx, storeReader, agentDir(agentID), providers))
 		}
 		if shared || disconnectedSet["openai"] {
-			removeStaleCodexAuthJSON(openclawDir, agentID)
+			failures = append(failures, removeStaleCodexAuthJSON(openclawDir, agentID))
 		}
 	}
-	if removed && disconnectedSet["anthropic"] {
-		_ = os.Remove(filepath.Join(homeDir, ".claude", ".credentials.json"))
+	if err := errors.Join(failures...); err != nil {
+		return nil, err
 	}
 	if len(providers) == 0 {
 		out, _ := json.Marshal(map[string]any{

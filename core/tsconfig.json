@@ -22,7 +22,6 @@
     "node_modules",
     "dist",
     "src/**/*.spec.ts",
-    "src/agent-store-credentials.ts",
     "src/**/fixtures/**"
   ],
   "references": [

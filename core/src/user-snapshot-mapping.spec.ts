@@ -20,9 +20,6 @@ import {
   readAgentModelSelections,
   snapshotConfigFingerprint,
 } from "./user-snapshot-mapping.js";
-import { projectRestoreFromRecord, snapshotBaseFields } from "./broker-user-snapshot.js";
-import type { WorkspaceProject } from "./platform-state/workspaces.js";
-import type { PlatformUserRecord } from "./platform-state/users.js";
 import { MalformedRecordError } from "./platform-state/errors.js";
 import type { Revision } from "./platform-state/store.js";
 import type { ModelCredentialRecord } from "./platform-state/users.js";
@@ -412,7 +409,7 @@ describe("wire-resolved entitlements on snapshots and fingerprints", () => {
     };
   }
 
-  it("stamps resolvedPolicy and contextFilePolicy in snapshotBaseFields and mapUserDocToSnapshot", () => {
+  it("stamps resolvedPolicy and contextFilePolicy in mapUserDocToSnapshot", () => {
     const previous = userEntitlements();
     installUserEntitlements({
       ...staticUserEntitlements,
@@ -424,24 +421,6 @@ describe("wire-resolved entitlements on snapshots and fingerprints", () => {
       const mapped = mapUserDocToSnapshot("u1", { username: "alice", tier: "starter" }, []);
       expect(mapped.resolvedPolicy).toEqual(HOUSE_ONLY_POLICY);
       expect(mapped.contextFilePolicy).toEqual(CUSTOM_CONTEXT_POLICY);
-
-      const userRecord = {
-        uid: "u1",
-        slug: "alice",
-        role: "member",
-        gateway: { gatewayId: "gw-1", gatewayClass: "shared", assignmentEpoch: 1 },
-        openclaw: { status: "complete", greeting: null },
-        agents: { agentIds: [] },
-        provisioning: { gitRepoUrl: "" },
-        mattermostUserId: null,
-        persona: null,
-        fences: {},
-        accountLifecycle: null,
-      } as unknown as PlatformUserRecord;
-
-      const base = snapshotBaseFields(userRecord, { username: "alice", tier: "starter" }, "alice");
-      expect(base.resolvedPolicy).toEqual(HOUSE_ONLY_POLICY);
-      expect(base.contextFilePolicy).toEqual(CUSTOM_CONTEXT_POLICY);
     } finally {
       installUserEntitlements(previous);
     }
@@ -461,32 +440,5 @@ describe("wire-resolved entitlements on snapshots and fingerprints", () => {
     } finally {
       installUserEntitlements(previous);
     }
-  });
-});
-
-describe("projectRestoreFromRecord", () => {
-  const project: WorkspaceProject = {
-    workspaceSlug: "alice", projectSlug: "camp", ownerUid: "u-alice", ownerActive: true,
-    giteaRepoName: "camp", giteaRepoId: 42, provisioningState: "active", provisioningError: null,
-    pendingVisibility: null, visibility: "private", checkoutEnabled: null, status: "building",
-    archived: false, archivedAt: null, commercialLifecycleStatus: "active", repoSource: null, agent: null, updatedAt: 1,
-  };
-
-  it("binds a project checkout to the project's repository ID", () => {
-    expect(projectRestoreFromRecord(project, undefined)).toMatchObject({ giteaRepoName: "camp", giteaRepoId: 42 });
-  });
-
-  it("leaves a checkpoint checkout unbound because it lives in a different repository", () => {
-    const workingCopyId = "0123456789abcdef0123456789abcdef";
-    const restore = projectRestoreFromRecord({
-      ...project,
-      repoSource: {
-        provider: "github", owner: "octo", repo: "app",
-        workingCopy: { id: workingCopyId, repositoryId: 7, baseBranch: "main", baseCommit: "a".repeat(40), ready: true },
-      },
-    }, undefined);
-
-    expect(restore.giteaRepoName).toBe(`github_checkpoint_${workingCopyId}`);
-    expect(restore).not.toHaveProperty("giteaRepoId");
   });
 });
