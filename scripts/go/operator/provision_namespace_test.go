@@ -236,8 +236,8 @@ func TestNamespaceProvisioningRefusals(t *testing.T) {
 		"two names":                      {args: scratch + " feat-bob" + sha, reason: "Extra arg: feat-bob"},
 		"unpublished release":            {args: scratch + " --yes" + sha, fail: "release-values", reason: "injected failure"},
 		"no agent database credentials":  {args: scratch + " --yes" + sha, fail: "gcloud secrets versions access", reason: "Prepare non-empty agent-store-postgres-" + scratch},
-		"unreadable Mattermost password": {args: scratch + " --destroy", fail: "gcloud secrets versions access latest --secret=MM_DB_PASSWORD", reason: "Could not read Secret Manager secret octogee-test/MM_DB_PASSWORD"},
-		"unreadable Gitea password":      {args: scratch + " --yes" + sha, fail: "gcloud secrets versions access latest --secret=gitea-db-password", reason: "Could not read Secret Manager secret octogee-test/gitea-db-password"},
+		"unreadable Mattermost password": {args: scratch + " --destroy", fail: "gcloud secrets versions access latest --secret=MM_DB_PASSWORD", reason: "The Mattermost DB password is unreadable; nothing has been deleted"},
+		"unreadable Gitea password":      {args: scratch + " --yes" + sha, fail: "gcloud secrets versions access latest --secret=gitea-db-password", reason: "The Gitea DB password is unreadable; nothing has been deleted"},
 		"no Terraform root":              {args: scratch + " --yes" + sha, noTerraform: true, reason: "nothing has been deleted"},
 		"declined":                       {args: scratch + sha, declined: true},
 	} {
