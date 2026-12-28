@@ -70,16 +70,17 @@ func initOutput(ctx context.Context, engine DockerEngine, spec DockerContainerSp
 }
 
 // recordInitResult counts how often the init container of this rendered bundle
-// has failed in a row with the same error, apart from numbers such as times
-// and process IDs. Any other result starts over.
+// has failed in a row with the same exit code and output, apart from numbers in
+// the output such as times and process IDs. Any other result starts over.
 func (d *VmAgentDeps) recordInitResult(bundle *GatewayVmRuntimeBundle, err error) {
 	var exit *initExitError
 	if !errors.As(err, &exit) {
 		d.initFailure.Store(nil)
 		return
 	}
-	failure := &GatewayVmInitFailure{BundleVersion: bundle.Version, RenderedAt: bundle.RenderedAt, Failures: 1, Error: exit.Error()}
-	if last := d.initFailure.Load(); last != nil && last.BundleVersion == failure.BundleVersion && last.RenderedAt == failure.RenderedAt && digitsRe.ReplaceAllString(last.Error, "") == digitsRe.ReplaceAllString(failure.Error, "") {
+	failure := &GatewayVmInitFailure{BundleVersion: bundle.Version, RenderedAt: bundle.RenderedAt, Failures: 1, Error: exit.Error(),
+		cause: fmt.Sprintf("%s %d %s", exit.name, exit.code, digitsRe.ReplaceAllString(exit.output, ""))}
+	if last := d.initFailure.Load(); last != nil && last.BundleVersion == failure.BundleVersion && last.RenderedAt == failure.RenderedAt && last.cause == failure.cause {
 		failure.Failures = last.Failures + 1
 	}
 	d.initFailure.Store(failure)

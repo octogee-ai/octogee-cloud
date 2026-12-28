@@ -154,6 +154,7 @@ type GatewayVmInitFailure struct {
 	RenderedAt    int64  `json:"renderedAt"`
 	Failures      int    `json:"failures"`
 	Error         string `json:"error"`
+	cause         string
 }
 
 type GatewayVmImageSample struct {

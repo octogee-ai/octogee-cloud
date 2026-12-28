@@ -80,6 +80,16 @@ func TestRepeatedInitFailureIsReportedWithItsLastLines(t *testing.T) {
 		t.Fatalf("a different error kept the old count: %+v", got)
 	}
 
+	output = nil
+	for _, exitCode = range []int{1, 137, 1, 137} {
+		if converge() == nil {
+			t.Fatal("init failure ignored")
+		}
+	}
+	if got = reported(); got == nil || got.Failures != 1 {
+		t.Fatalf("a different exit code kept the old count: %+v", got)
+	}
+
 	exitCode = 0
 	for range 2 {
 		if err := converge(); err != nil {
