@@ -28,7 +28,7 @@ qualify_image() {
     --entrypoint bash "$image" /tmp/verify-runtime.sh
 
   if [[ "$class" == isolated ]]; then
-    bash gateway/openclaw-tarball/qualify/verify-vm-start.sh "$image"
+    DSN="$DSN" bash gateway/openclaw-tarball/qualify/verify-vm-start.sh "$image"
   fi
 
   local container
