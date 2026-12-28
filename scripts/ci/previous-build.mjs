@@ -1,17 +1,18 @@
 import { spawnSync } from "node:child_process";
+import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { kindSmokeRunTitle } from "./release-runs.mjs";
 
 const FULL_SHA = /^[a-f0-9]{40}$/;
 export const RUNS_SEARCHED = 30;
 export const KIND_SMOKE_RUNS_SEARCHED = 200;
+const ATTEMPTS = 5;
 
 export function manifestName(sha) {
   return `image-manifest-${sha}`;
 }
 
 export function previousBuild(candidate, runs, { isAncestor, hasManifest, hasPassedKindSmoke }) {
-  if (!FULL_SHA.test(candidate ?? "")) throw new Error(`The candidate is a full 40-character SHA, not ${candidate}`);
   const skippedWithoutPassingKindSmoke = [];
   for (const run of runs) {
     if (run.headSha === candidate || !isAncestor(run.headSha, candidate)) continue;
@@ -58,11 +59,24 @@ function githubDependencies(repository) {
   };
 }
 
+async function search(repository, candidate, pause) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const github = githubDependencies(repository);
+      return previousBuild(candidate, github.runs(), github);
+    } catch (error) {
+      if (attempt === ATTEMPTS) throw error;
+      process.stderr.write(`${error.message}\nGitHub can answer with an outdated list of runs. Asking again in ${pause} seconds.\n`);
+      await setTimeout(pause * 1000);
+    }
+  }
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
-  const flags = Object.fromEntries(process.argv.slice(2).map(arg => arg.replace(/^--/, "").split("=")));
+  const { candidate, pause = "60", repository } = Object.fromEntries(process.argv.slice(2).map(arg => arg.replace(/^--/, "").split("=")));
   try {
-    const github = githubDependencies(flags.repository);
-    const { sha, runId } = previousBuild(flags.candidate, github.runs(), github);
+    if (!FULL_SHA.test(candidate ?? "")) throw new Error(`The candidate is a full 40-character SHA, not ${candidate}`);
+    const { sha, runId } = await search(repository, candidate, Number(pause));
     process.stdout.write(`sha=${sha}\nrun-id=${runId}\n`);
   } catch (error) {
     process.stderr.write(`::error::${error.message}\n`);

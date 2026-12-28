@@ -92,9 +92,16 @@ func TestUpgradesFromTheNewestEarlierBuildThatPassed(t *testing.T) {
 		candidate     string
 		smokes        map[string]string
 		expired, down bool
+		outdated      string
 	}
 	find := func(s state) scripttest.Result {
+		asked := map[string]int{}
 		return github(t, "scripts/ci/previous-build.mjs", func(call scripttest.Call) scripttest.Reply {
+			if s.outdated != "" && call.Has("--workflow="+s.outdated) {
+				if asked[s.outdated]++; asked[s.outdated] == 1 {
+					return scripttest.Out(nodetest.JSON(t, []map[string]any{{"databaseId": 1, "headSha": strings.Repeat("e", 40)}}))
+				}
+			}
 			switch {
 			case s.down:
 				return scripttest.Fail("HTTP 502")
@@ -118,7 +125,7 @@ func TestUpgradesFromTheNewestEarlierBuildThatPassed(t *testing.T) {
 				return scripttest.Out("7\n")
 			}
 			return scripttest.Reply{}
-		}, "--candidate="+s.candidate)
+		}, "--candidate="+s.candidate, "--pause=0")
 	}
 	for name, test := range map[string]struct {
 		state   state
@@ -128,6 +135,8 @@ func TestUpgradesFromTheNewestEarlierBuildThatPassed(t *testing.T) {
 		"newest ancestor": {state{candidate: commit, smokes: map[string]string{title(older): "success", title(oldest): "success", title(newest): "success"}}, "sha=" + older + "\nrun-id=102\n", nil},
 		"newest failed":   {state{candidate: commit, smokes: map[string]string{title(older): "failure", title(oldest): "success"}}, "sha=" + oldest + "\nrun-id=103\n", nil},
 		"diagnostic only": {state{candidate: commit, smokes: map[string]string{title(older) + " (Luna diagnostic)": "success", title(oldest): "success"}}, "sha=" + oldest + "\nrun-id=103\n", nil},
+		"outdated builds": {state{candidate: commit, smokes: map[string]string{title(older): "success"}, outdated: "build-main.yml"}, "sha=" + older + "\nrun-id=102\n", nil},
+		"outdated smokes": {state{candidate: commit, smokes: map[string]string{title(older): "success"}, outdated: "kind-smoke.yml"}, "sha=" + older + "\nrun-id=102\n", nil},
 		"none passed":     {state{candidate: commit, smokes: map[string]string{title(older): "failure"}}, "", []string{"passing Kind smoke", older, oldest}},
 		"manifest gone":   {state{candidate: commit, smokes: map[string]string{title(older): "success", title(oldest): "success"}, expired: true}, "", []string{"run 102", "image-manifest-" + older, "expired or is missing"}},
 		"GitHub down":     {state{candidate: commit, down: true}, "", []string{"HTTP 502"}},
