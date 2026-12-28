@@ -416,7 +416,7 @@ function userDiskModelProviders(env) {
       models: modelCatalogForProvider(provider.catalog).map((entry) => ({
         id: entry.id.replace(/^vertex\//u, ""),
         name: entry.id.replace(/^vertex\//u, ""),
-        ...(provider.id === "platform-vertex" && entry.api === "openai-completions"
+        ...(provider.catalog === "vertex" && entry.api === "openai-completions"
           ? { api: entry.api, baseUrl: openAiBaseUrl }
           : {}),
         ...(entry.contextTokens !== undefined
