@@ -57,12 +57,6 @@ Set `OCTOGEE_DEPLOYMENT_TARGETS` to the deployment targets JSON when running
 outside a Product checkout. The command resolves the active TEST registry and
 writes the legacy Helm values to stdout only after validating the selected release.
 
-## Integration tests
-
-Vitest consumers can use `testing/loopback.ts` as a test setup file. It binds
-wildcard test listeners to loopback. It is source-only and never belongs in a
-deployed service.
-
 ## Shared checkout inputs
 
 The repository root exports its ESLint configuration from
