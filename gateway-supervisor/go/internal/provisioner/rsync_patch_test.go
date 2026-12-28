@@ -113,8 +113,11 @@ func TestIsolatedActivationTakesOverFromShared(t *testing.T) {
 	for _, agent := range fullAgentListFromCurrent(change.Patch) {
 		tools[agent["id"].(string)] = agent["tools"]
 	}
-	if tools[id] != nil || !reflect.DeepEqual(tools["octogee-alice-proj-app1-coach"], chosen["tools"]) {
-		t.Fatalf("want the shared tool fence lifted and the chosen policy kept, got %v", tools)
+	if coach, listed := tools[id]; !listed || coach != nil {
+		t.Fatalf("want the coach listed without the shared tool fence, got %v", tools)
+	}
+	if !reflect.DeepEqual(tools["octogee-alice-proj-app1-coach"], map[string]any{"deny": []any{"web_fetch"}}) {
+		t.Fatalf("want the chosen policy kept, got %v", tools)
 	}
 	if commands, written := change.Patch["commands"]; written {
 		t.Fatalf("replaced the owner commands with %v", commands)
