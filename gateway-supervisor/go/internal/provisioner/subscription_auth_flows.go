@@ -2005,11 +2005,16 @@ func removeSubscriptionProfiles(ctx context.Context, storeReader byosubsyncback.
 	return true, storeReader.WriteAuthProfileStore(ctx, agentDir, store)
 }
 
-func removeStaleCodexAuthJSON(openclawDir, agentID string) {
+func removeStaleCodexAuthJSON(openclawDir, agentID string) error {
 	authJSON := filepath.Join(openclawDir, "agents", agentID, "agent", "codex-home", "auth.json")
-	for _, candidate := range []string{authJSON, authJSON + ".tmp", authJSON + ".promote.tmp"} {
-		_ = os.Remove(candidate)
+	return errors.Join(removeIfPresent(authJSON), removeIfPresent(authJSON+".tmp"), removeIfPresent(authJSON+".promote.tmp"))
+}
+
+func removeIfPresent(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
+	return nil
 }
 
 func reconcileOpenClawProfiles(
@@ -2094,7 +2099,9 @@ func reconcileOpenClawProfiles(
 			}
 		case "openai", "google":
 			if item.Provider == "openai" {
-				removeStaleCodexAuthJSON(openclawDir, targetAgentID)
+				if err := removeStaleCodexAuthJSON(openclawDir, targetAgentID); err != nil {
+					return nil, err
+				}
 			}
 			existingRaw, err := storeReader.ReadAuthProfileStore(ctx, agentDir)
 			if err != nil {
@@ -2145,12 +2152,16 @@ func reconcileOpenClawProfiles(
 		}
 	}
 
+	// Finish every removal before reporting a failure, so that a retry has less left to remove.
 	removed := false
+	var failures []error
+	remove := func(agentID string, providers []string) bool {
+		ok, err := removeSubscriptionProfiles(ctx, storeReader, filepath.Join(openclawDir, "agents", agentID, "agent"), providers)
+		failures = append(failures, err)
+		return ok && err == nil
+	}
 	if shared {
-		mainDir := filepath.Join(openclawDir, "agents", "main", "agent")
-		if r, err := removeSubscriptionProfiles(ctx, storeReader, mainDir, disconnected); err == nil && r {
-			removed = true
-		}
+		removed = remove("main", disconnected)
 	}
 	providers := make([]string, 0, len(activeSet))
 	for p := range activeSet {
@@ -2158,19 +2169,19 @@ func reconcileOpenClawProfiles(
 	}
 	sort.Strings(providers)
 	for _, agentID := range in.AgentIDs {
-		dir := filepath.Join(openclawDir, "agents", agentID, "agent")
-		if r, err := removeSubscriptionProfiles(ctx, storeReader, dir, disconnected); err == nil && r {
-			removed = true
-		}
-		if shared && len(providers) > 0 {
-			_, _ = removeSubscriptionProfiles(ctx, storeReader, dir, providers)
+		removed = remove(agentID, disconnected) || removed
+		if shared {
+			remove(agentID, providers)
 		}
 		if shared || disconnectedSet["openai"] {
-			removeStaleCodexAuthJSON(openclawDir, agentID)
+			failures = append(failures, removeStaleCodexAuthJSON(openclawDir, agentID))
 		}
 	}
 	if removed && disconnectedSet["anthropic"] {
-		_ = os.Remove(filepath.Join(homeDir, ".claude", ".credentials.json"))
+		failures = append(failures, removeIfPresent(filepath.Join(homeDir, ".claude", ".credentials.json")))
+	}
+	if err := errors.Join(failures...); err != nil {
+		return nil, err
 	}
 	if len(providers) == 0 {
 		out, _ := json.Marshal(map[string]any{
