@@ -45,7 +45,16 @@ describe("deployment target shell loader", () => {
 
   it("fails immediately when the resolver exits successfully without output", () => {
     const result = bash(`
-      node() { return 0; }
+      stub="$(mktemp -d)"
+      trap 'rm -rf "$stub"' EXIT
+      cat > "$stub/go" <<'GO'
+#!/bin/sh
+while [ "$1" != -o ]; do shift; done
+echo '#!/bin/sh' > "$2"
+chmod +x "$2"
+GO
+      chmod +x "$stub/go"
+      PATH="$stub:$PATH"
       source "$1"
       octogee_load_deployment_target --target=prod-central
     `);

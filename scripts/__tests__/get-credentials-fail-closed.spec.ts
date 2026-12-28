@@ -3,17 +3,18 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { GO_BINARY } from "./fixtures/scripts-tree.js";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 
 function resolveTestTarget(): { clusterName: string; clusterProject: string; kubeContext: string } {
   const result = spawnSync(
-    process.execPath,
-    [path.join(repoRoot, "core/dist/resolve-deployment-target.js"), "--environment=test"],
+    path.join(repoRoot, "scripts/distribution/deployment-target.sh"),
+    ["--environment=test"],
     { encoding: "utf8" },
   );
   if (result.status !== 0) {
-    throw new Error(`resolve-deployment-target failed: ${result.stderr}`);
+    throw new Error(`deployment-target.sh failed: ${result.stderr}`);
   }
   const fields = Object.fromEntries(
     result.stdout
@@ -62,6 +63,7 @@ function runWithCachedContext(
   try {
     mkdirSync(bin, { recursive: true });
     symlinkSync(process.execPath, path.join(bin, "node"));
+    symlinkSync(GO_BINARY, path.join(bin, "go"));
     writeFileSync(
       kubeconfig,
       [

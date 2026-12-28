@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -791,6 +792,60 @@ func refuseReleaseForStoppedComputer(ctx context.Context, tx *platformstate.Stor
 	return sharedRefusal("computer-not-running", "the gateway's computer is not running and cannot install a release; wake it and deploy once it runs, use prewarm-guest-release while it is parked, or set desiredRelease back to the installed release if the wake is stuck")
 }
 
+var deployOwnerPattern = regexp.MustCompile(`^[^/\s]{1,128}$`)
+
+func parseDeploy(body map[string]any) (sourceSHA, owner string, err error) {
+	sourceSHA, fields := asString(body["sourceSha"]), 1
+	if !sourceSHAPattern.MatchString(sourceSHA) {
+		return "", "", errors.New("sourceSha must be a 40-char commit SHA")
+	}
+	if value, set := body["environmentBuilderOwnerUid"]; set {
+		if owner = asString(value); !deployOwnerPattern.MatchString(owner) {
+			return "", "", errors.New("environmentBuilderOwnerUid must name one owner")
+		}
+		fields++
+	}
+	if len(body) != fields {
+		return "", "", errors.New("deploy accepts only sourceSha and environmentBuilderOwnerUid")
+	}
+	return sourceSHA, owner, nil
+}
+
+func refuseAutomaticDeploy(ctx context.Context, tx *platformstate.Store, id, owner string, target map[string]any, now int64) error {
+	root, err := tx.Gateways.GetRoot(ctx, id)
+	if err != nil {
+		return err
+	}
+	if root.GatewayClass != "isolated" || ptrStringValue(root.OwnerUID) != owner {
+		return rebuildConflict("Builder rollout owner has changed")
+	}
+	durable, err := HasDurableSelection(ctx, tx, owner)
+	if err != nil {
+		return err
+	}
+	if durable {
+		return rebuildConflict("Builder has an accepted durable release selection")
+	}
+	if err := refuseWhilePreparingRebuild(ctx, tx, owner, "", now); err != nil {
+		return err
+	}
+	next := asString(target["openclawSourceSha"])
+	if root.LiveRelease == nil || next == "" {
+		return nil
+	}
+	live, err := tx.Gateways.GetRelease(ctx, id, *root.LiveRelease)
+	if err != nil {
+		return err
+	}
+	if live == nil || live.PayloadHash != helm.CanonicalFingerprint(live.Payload) {
+		return rebuildConflict("The Builder's live release cannot be verified")
+	}
+	if current := asString(live.Payload["openclawSourceSha"]); current != "" && current != next {
+		return rebuildConflict("Changing the OpenClaw build on an existing Builder requires durable rebuild")
+	}
+	return nil
+}
+
 func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -800,9 +855,9 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
 			return
 		}
-		sourceSHA, _ := body["sourceSha"].(string)
-		if !sourceSHAPattern.MatchString(sourceSHA) {
-			writeClientError(w, http.StatusBadRequest, errInvalidRequest, "sourceSha must be a 40-char commit SHA")
+		sourceSHA, owner, err := parseDeploy(body)
+		if err != nil {
+			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
 			return
 		}
 		root, err := deps.Store.Gateways.GetRoot(ctx, id)
@@ -831,23 +886,39 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 		if actor, ok := ActorFromRequest(r); ok && actor.UID != "" {
 			actorUID = actor.UID
 		}
+		origin := "operator"
+		mutation := map[string]any{"kind": "deploy-gateway-build", "gatewayId": id, "sourceSha": sourceSHA, "manifestDigest": resolved.ManifestDigest}
+		rollout := map[string]any{"gatewayId": id, "sourceSha": sourceSHA}
+		operation := map[string]any{"kind": "rollout", "status": "pending", "createdBy": actorUID, "gatewayId": id, "input": rollout, "steps": []any{}}
+		if owner != "" {
+			origin = "automatic"
+			mutation["environmentBuilderOwnerUid"] = owner
+			rollout["uid"], rollout["environmentRollout"] = owner, true
+			operation["inputUid"] = owner
+		}
+		operation["origin"] = origin
 		input := MutationInput{
 			Req:             r,
 			What:            "deploy build to gateway",
 			Why:             adminFleetRequestReason,
 			Target:          map[string]any{"gatewayId": id},
 			PreActionStatus: map[string]any{"desiredStatus": root.DesiredStatus, "desiredRelease": root.DesiredRelease, "latestRelease": root.LatestRelease},
-			Mutation:        map[string]any{"kind": "deploy-gateway-build", "gatewayId": id, "sourceSha": sourceSHA, "manifestDigest": resolved.ManifestDigest},
+			Mutation:        mutation,
 		}
 		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
 			atMs := deps.Now().UnixMilli()
 			srcRel := root.LatestRelease
-			note := "operator deployment of " + sourceSHA
+			note := origin + " deployment of " + sourceSHA
 			var rel int
 			var opID string
 			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.deploy"}, func(tx *platformstate.Store) error {
 				if err := checkGatewayReleaseAppend(ctx, tx, id, 0); err != nil {
 					return err
+				}
+				if owner != "" {
+					if err := refuseAutomaticDeploy(ctx, tx, id, owner, resolved.Payload, atMs); err != nil {
+						return err
+					}
 				}
 				sleepState, err := readSleepStateForReleaseChange(ctx, tx, id)
 				if err != nil {
@@ -872,19 +943,8 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 				if err := invalidateSnapshotOnReleaseChange(ctx, tx, id, sleepState, newRel, atMs); err != nil {
 					return err
 				}
-				enq, err := tx.Journal.EnqueueOperation(ctx, map[string]any{
-					"kind":      "rollout",
-					"status":    "pending",
-					"createdBy": actorUID,
-					"createdAt": atMs,
-					"gatewayId": id,
-					"input": map[string]any{
-						"gatewayId":     id,
-						"targetRelease": newRel,
-						"sourceSha":     sourceSHA,
-					},
-					"steps": []any{},
-				})
+				operation["createdAt"], rollout["targetRelease"] = atMs, newRel
+				enq, err := tx.Journal.EnqueueOperation(ctx, operation)
 				if err != nil {
 					return err
 				}

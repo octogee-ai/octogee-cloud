@@ -4,7 +4,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import { TEST_TARGET } from "./fixtures/deployment.js";
-import { scriptsTreeWith } from "./fixtures/scripts-tree.js";
+import { GO_CACHE, scriptsTreeWith } from "./fixtures/scripts-tree.js";
 
 const repoRoot = path.resolve(__dirname, "../..");
 const teardown = path.join(repoRoot, "scripts/teardown-env.sh");
@@ -466,6 +466,7 @@ fi
     env: {
       ...process.env,
       HOME: temp,
+      GOCACHE: GO_CACHE,
       SA_KEY_PATH: laptopServiceAccountKey,
       PATH: `${temp}:${process.env.PATH ?? "/usr/bin:/bin"}`,
       FAKE_CALL_LOG: log,
