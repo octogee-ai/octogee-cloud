@@ -24,6 +24,7 @@ type erasureFixture struct {
 	shared  string
 	catalog TrustedCatalog
 	native  string
+	agents  []string
 }
 
 func (f *erasureFixture) check(err error) {
@@ -49,7 +50,10 @@ func newErasureFixture(t *testing.T) *erasureFixture {
 			Agents   []string
 		}
 		f.check(json.Unmarshal(raw, &ddl))
-		f.native = ddl.Metadata + ";" + ddl.Agents[0]
+		for _, agent := range ddl.Agents {
+			f.agents = append(f.agents, ddl.Metadata+";"+agent)
+		}
+		f.native = f.agents[0]
 	}
 	f.shared = f.role("shared", "gateway")
 	return f

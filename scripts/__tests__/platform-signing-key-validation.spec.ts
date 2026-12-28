@@ -22,6 +22,7 @@ function platformScriptsWithoutExtensions(dir: string): string {
   mkdirSync(path.join(root, "scripts"), { recursive: true });
   symlinkSync(path.join(repoRoot, "core"), path.join(root, "core"));
   symlinkSync(path.join(repoRoot, "scripts/lib"), path.join(root, "scripts/lib"));
+  symlinkSync(path.join(repoRoot, "scripts/distribution"), path.join(root, "scripts/distribution"));
   symlinkSync(path.join(repoRoot, "scripts/verify-secrets.sh"), path.join(root, "scripts/verify-secrets.sh"));
   return root;
 }

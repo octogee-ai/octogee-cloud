@@ -151,13 +151,3 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, opts MigrateOptions) (Migr
 		Version: maxVersion,
 	}, nil
 }
-
-func SchemaVersion(ctx context.Context, pool *pgxpool.Pool, schema string) (int, error) {
-	if schema == "" {
-		schema = DefaultSchema
-	}
-	ident := pgx.Identifier{schema}.Sanitize()
-	var version int
-	err := pool.QueryRow(ctx, fmt.Sprintf("SELECT COALESCE(MAX(version), 0) FROM %s.platform_state_migrations", ident)).Scan(&version)
-	return version, err
-}

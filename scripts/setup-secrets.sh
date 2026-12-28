@@ -896,8 +896,8 @@ for gw_id in "${GATEWAY_IDS[@]}"; do
     # accessSecretVersion on a version-less secret throws NOT_FOUND, which
     # would blackhole chat-proxy if it happened to boot first.
     #
-    # The literal MUST match GATEWAY_TOKEN_PLACEHOLDER in
-    # chat-proxy/src/openclaw/gateway-token-constants.ts — the fetcher
+    # The literal MUST match GatewayTokenPlaceholder in
+    # gateway-edge/go/internal/openclawrpc/rpc.go — the fetcher
     # detects this exact string and rejects it with `empty-token` so the
     # bootstrap window surfaces as a clean 503 instead of a doomed
     # auth-failed dance.
@@ -1059,10 +1059,12 @@ echo "    ./scripts/distribution/render-release-helm-values.sh \"\$PLATFORM_SOUR
     echo "    GITEA_DB_PASS=\$(gcloud secrets versions access latest --secret=$TARGET_CLOUD_SQL_GITEA_PASSWORD_SECRET --project=$SM_PROJECT)"
 echo "    UMBRELLA_CHART_DIR=\$(mktemp -d)"
 echo "    UMBRELLA_CHART=\$(./scripts/package-umbrella-chart.sh --output-dir \"\$UMBRELLA_CHART_DIR\")"
+echo "    TARGET_VALUES_FILE=\$(mktemp)"
+echo "    ./scripts/distribution/deployment-target.sh --helm --target=$TARGET_ID > \"\$TARGET_VALUES_FILE\" || exit 1"
 echo "    helm upgrade --install octogee \"\$UMBRELLA_CHART\" \\"
 echo "      --server-side=true --force-conflicts \\"
 echo "      -f charts/octogee/$VALUES_FILE \\"
-echo "      -f <(node core/dist/render-deployment-target-helm-values.js --target=$TARGET_ID) \\"
+echo "      -f \"\$TARGET_VALUES_FILE\" \\"
 echo "      -f \"\$RELEASE_VALUES_FILE\" \\"
 echo "      -n $K8S_NAMESPACE \\"
 echo "      --set \"gitea.gitea.config.database.PASSWD=\$GITEA_DB_PASS\" \\"

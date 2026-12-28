@@ -11,7 +11,6 @@
     "scripts/__tests__/openclaw-refresh-qualify.spec.ts -> core",
     "scripts/__tests__/openclaw-refresh-qualify.spec.ts -> gateway",
     "scripts/__tests__/openclaw-release.spec.ts -> gateway",
-    "scripts/ops/operator-token.mjs -> core",
     "tests/specs/agent-conversation-wire.spec.ts -> shared",
     "tests/specs/byot-sync-apply.spec.ts -> core",
     "tests/specs/dependency-update-coverage.spec.ts -> scripts",
