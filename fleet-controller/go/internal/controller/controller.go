@@ -1212,7 +1212,14 @@ func vmDiskSample(rt platformstate.FleetRegistryRecord) (adminapi.VMDiskUsageSam
 		size != float64(int64(size)) || free != float64(int64(free)) || observed != float64(int64(observed)) {
 		return sample, false
 	}
-	return adminapi.VMDiskUsageSample{GatewayID: rt.GatewayID, SizeBytes: int64(size), FreeBytes: int64(free), ObservedAt: int64(observed)}, true
+	sample = adminapi.VMDiskUsageSample{GatewayID: rt.GatewayID, SizeBytes: int64(size), FreeBytes: int64(free), ObservedAt: int64(observed)}
+	// Agents on older images report the home disk alone.
+	bootSize, _ := rt.VMDisk["bootSizeBytes"].(float64)
+	bootFree, _ := rt.VMDisk["bootFreeBytes"].(float64)
+	if bootSize > 0 && bootSize <= 1<<53-1 && bootFree >= 0 && bootFree <= bootSize && bootSize == float64(int64(bootSize)) && bootFree == float64(int64(bootFree)) {
+		sample.BootSizeBytes, sample.BootFreeBytes = int64(bootSize), int64(bootFree)
+	}
+	return sample, true
 }
 
 func runConvergenceHealthTick(ctx context.Context, store *platformstate.Store, metrics *adminapi.MetricsRegistry, cache *kube.FleetInformerCache) error {

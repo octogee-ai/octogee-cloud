@@ -212,6 +212,11 @@ func diskReport(deps *VmAgentDeps) *GatewayVmDiskSample {
 		deps.Log(fmt.Sprintf("[vm-agent] disk usage unavailable for %s: %s", deps.StateRoot, err.Error()))
 		return nil
 	}
+	if boot, err := deps.Fs.DiskUsage("/"); err != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] disk usage unavailable for /: %s", err.Error()))
+	} else {
+		usage.BootSizeBytes, usage.BootFreeBytes = boot.SizeBytes, boot.FreeBytes
+	}
 	return &usage
 }
 

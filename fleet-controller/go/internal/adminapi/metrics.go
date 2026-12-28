@@ -29,11 +29,15 @@ type GatewayHealthSample struct {
 	AvailableReplicas   int
 }
 
+// VMDiskUsageSample is the home disk of a gateway VM. BootSizeBytes is zero
+// when the VM's agent does not report its boot disk.
 type VMDiskUsageSample struct {
-	GatewayID  string
-	SizeBytes  int64
-	FreeBytes  int64
-	ObservedAt int64
+	GatewayID     string
+	SizeBytes     int64
+	FreeBytes     int64
+	BootSizeBytes int64
+	BootFreeBytes int64
+	ObservedAt    int64
 }
 
 type DisruptionObservationSample struct {
@@ -351,10 +355,12 @@ func (m *MetricsRegistry) RecordVMDiskUsage(samples []VMDiskUsageSample) {
 			free = 0
 		}
 		copied[i] = VMDiskUsageSample{
-			GatewayID:  s.GatewayID,
-			SizeBytes:  sz,
-			FreeBytes:  free,
-			ObservedAt: s.ObservedAt,
+			GatewayID:     s.GatewayID,
+			SizeBytes:     sz,
+			FreeBytes:     free,
+			BootSizeBytes: s.BootSizeBytes,
+			BootFreeBytes: s.BootFreeBytes,
+			ObservedAt:    s.ObservedAt,
 		}
 	}
 	m.mu.Lock()
@@ -549,13 +555,13 @@ func (m *MetricsRegistry) Render() string {
 		fmt.Fprintf(&b, "glm_gateway_desired_running_unavailable{gateway_id=\"%s\"} %d\n", escapePromLabel(s.GatewayID), unavail)
 	}
 
-	b.WriteString("# HELP glm_gateway_vm_disk_size_bytes Boot disk filesystem size reported by each running gateway VM.\n")
+	b.WriteString("# HELP glm_gateway_vm_disk_size_bytes Home disk filesystem size reported by each running gateway VM.\n")
 	b.WriteString("# TYPE glm_gateway_vm_disk_size_bytes gauge\n")
 	for _, s := range vmDiskUsage {
 		fmt.Fprintf(&b, "glm_gateway_vm_disk_size_bytes{gateway_id=\"%s\"} %d\n", escapePromLabel(s.GatewayID), s.SizeBytes)
 	}
 
-	b.WriteString("# HELP glm_gateway_vm_disk_free_bytes Boot disk filesystem bytes still free on each running gateway VM.\n")
+	b.WriteString("# HELP glm_gateway_vm_disk_free_bytes Home disk filesystem bytes still free on each running gateway VM.\n")
 	b.WriteString("# TYPE glm_gateway_vm_disk_free_bytes gauge\n")
 	for _, s := range vmDiskUsage {
 		fmt.Fprintf(&b, "glm_gateway_vm_disk_free_bytes{gateway_id=\"%s\"} %d\n", escapePromLabel(s.GatewayID), s.FreeBytes)
@@ -565,6 +571,22 @@ func (m *MetricsRegistry) Render() string {
 	b.WriteString("# TYPE glm_gateway_vm_disk_observed_timestamp_seconds gauge\n")
 	for _, s := range vmDiskUsage {
 		fmt.Fprintf(&b, "glm_gateway_vm_disk_observed_timestamp_seconds{gateway_id=\"%s\"} %.3f\n", escapePromLabel(s.GatewayID), float64(s.ObservedAt)/1000.0)
+	}
+
+	b.WriteString("# HELP glm_gateway_vm_boot_disk_size_bytes Boot disk filesystem size reported by each running gateway VM.\n")
+	b.WriteString("# TYPE glm_gateway_vm_boot_disk_size_bytes gauge\n")
+	for _, s := range vmDiskUsage {
+		if s.BootSizeBytes > 0 {
+			fmt.Fprintf(&b, "glm_gateway_vm_boot_disk_size_bytes{gateway_id=\"%s\"} %d\n", escapePromLabel(s.GatewayID), s.BootSizeBytes)
+		}
+	}
+
+	b.WriteString("# HELP glm_gateway_vm_boot_disk_free_bytes Boot disk filesystem bytes still free on each running gateway VM. Images are pulled to this disk.\n")
+	b.WriteString("# TYPE glm_gateway_vm_boot_disk_free_bytes gauge\n")
+	for _, s := range vmDiskUsage {
+		if s.BootSizeBytes > 0 {
+			fmt.Fprintf(&b, "glm_gateway_vm_boot_disk_free_bytes{gateway_id=\"%s\"} %d\n", escapePromLabel(s.GatewayID), s.BootFreeBytes)
+		}
 	}
 
 	b.WriteString("# HELP glm_config_roll_total Durable config roll fencing outcomes.\n")

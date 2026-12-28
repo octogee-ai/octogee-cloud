@@ -807,6 +807,31 @@ func TestAgentConvergenceBehaviors(t *testing.T) {
 		if !hDiskErr.logs.contains("disk usage unavailable for /srv/octogee: ENOENT: statfs") {
 			t.Fatal("expected disk usage unavailable log")
 		}
+
+		// Images are pulled to the boot disk and the home is kept on the state
+		// disk. A full boot disk must be visible while the home has room.
+		boot := GatewayVmDiskSample{SizeBytes: 42_949_672_960, FreeBytes: 3_221_225_472}
+		for _, tc := range []struct {
+			name string
+			root func() (GatewayVmDiskSample, error)
+			want string
+		}{
+			{"both disks", func() (GatewayVmDiskSample, error) { return boot, nil }, `"disk":{"sizeBytes":85899345920,"freeBytes":32212254720,"bootSizeBytes":42949672960,"bootFreeBytes":3221225472}`},
+			{"unreadable boot disk", func() (GatewayVmDiskSample, error) { return boot, errors.New("EIO: statfs") }, `"disk":{"sizeBytes":85899345920,"freeBytes":32212254720}`},
+		} {
+			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, newAtomicClock(1_000), nil, nil, func(p string) (GatewayVmDiskSample, error) {
+				if p == "/" {
+					return tc.root()
+				}
+				return agentTestDisk, nil
+			}, "")
+			if _, err := FetchRuntimeBundle(context.Background(), h.d, false); err != nil {
+				t.Fatal(err)
+			}
+			if body := h.callsBySuffix("/internal/fleet/vm-runtime")[0].Body; !strings.Contains(body, tc.want) {
+				t.Fatalf("%s: disk report %s", tc.name, body)
+			}
+		}
 	})
 
 	t.Run("headroom checks, preloaded images, per-registry credentials, and secret-ref 404", func(t *testing.T) {

@@ -29,7 +29,7 @@ func testFleetTelemetry(t *testing.T, db *platformstate.Store) {
 	row := initialRegistry(id, 1)
 	row["runtime"] = "gce-vm"
 	row["vm"] = map[string]any{"instanceId": "1", "status": "RUNNING"}
-	disk := map[string]any{"instanceId": "1", "sizeBytes": 100, "freeBytes": 0, "observedAt": 1123}
+	disk := map[string]any{"instanceId": "1", "sizeBytes": 100, "freeBytes": 0, "bootSizeBytes": 40, "bootFreeBytes": 3, "observedAt": 1123}
 	row["vmDisk"] = disk
 	check(db.FleetRegistry.Create(ctx, row))
 	tick := func() string {
@@ -47,6 +47,13 @@ func testFleetTelemetry(t *testing.T, db *platformstate.Store) {
 	must(out, `glm_gateway_vm_disk_size_bytes{gateway_id="disk-metrics"} 100`)
 	must(out, `glm_gateway_vm_disk_free_bytes{gateway_id="disk-metrics"} 0`)
 	must(out, `glm_gateway_vm_disk_observed_timestamp_seconds{gateway_id="disk-metrics"} 1.123`)
+	must(out, `glm_gateway_vm_boot_disk_size_bytes{gateway_id="disk-metrics"} 40`)
+	must(out, `glm_gateway_vm_boot_disk_free_bytes{gateway_id="disk-metrics"} 3`)
+	// An agent from an older image reports the home disk alone.
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmDisk": map[string]any{"instanceId": "1", "sizeBytes": 100, "freeBytes": 0, "observedAt": 1123}}, nil))
+	if out = tick(); !strings.Contains(out, `glm_gateway_vm_disk_free_bytes{gateway_id="disk-metrics"} 0`) || strings.Contains(out, `glm_gateway_vm_boot_disk_free_bytes{gateway_id="disk-metrics"}`) {
+		t.Fatal("home disk report without boot space was dropped or invented boot space")
+	}
 	for _, patch := range []map[string]any{
 		{"vm": map[string]any{"instanceId": "2", "status": "RUNNING"}},
 		{"vm": map[string]any{"instanceId": "1", "status": "STOPPED"}},

@@ -177,11 +177,25 @@ func vmReports(body map[string]any, rt *platformstate.FleetRegistryRecord, insta
 		if !valid || size <= 0 || !ok || free < 0 || free > size {
 			return nil, "invalid_disk_sample"
 		}
+		sample := map[string]any{"sizeBytes": size, "freeBytes": free, "instanceId": instance, "observedAt": now}
+		// The boot disk is where images are pulled. Older agents do not report it.
+		bootSize, bootFree := int64(0), int64(0)
+		if disk["bootSizeBytes"] != nil || disk["bootFreeBytes"] != nil {
+			bootSize, valid = integer(disk["bootSizeBytes"])
+			bootFree, ok = integer(disk["bootFreeBytes"])
+			if !valid || bootSize <= 0 || !ok || bootFree < 0 || bootFree > bootSize {
+				return nil, "invalid_disk_sample"
+			}
+			sample["bootSizeBytes"], sample["bootFreeBytes"] = bootSize, bootFree
+		}
 		last, _ := integer(rt.VMDisk["observedAt"])
 		oldFree, _ := integer(rt.VMDisk["freeBytes"])
 		oldSize, _ := integer(rt.VMDisk["sizeBytes"])
-		if rt.VMDisk["instanceId"] != instance || oldSize <= 0 || now-last >= 600000 || oldFree*100/oldSize != free*100/size {
-			patch["vmDisk"] = map[string]any{"sizeBytes": size, "freeBytes": free, "instanceId": instance, "observedAt": now}
+		oldBootFree, _ := integer(rt.VMDisk["bootFreeBytes"])
+		oldBootSize, _ := integer(rt.VMDisk["bootSizeBytes"])
+		if rt.VMDisk["instanceId"] != instance || oldSize <= 0 || now-last >= 600000 || oldFree*100/oldSize != free*100/size ||
+			oldBootSize != bootSize || oldBootFree>>30 != bootFree>>30 {
+			patch["vmDisk"] = sample
 		}
 	}
 	return patch, ""
