@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/nodetest"
 	qualification "github.com/octogee-ai/octogee-cloud/scripts/go/internal/openshellqualification"
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
 )
@@ -176,9 +177,7 @@ func TestCanaryBindsALiveRunToTheObservedDeployment(t *testing.T) {
 					write = "echo no sandbox >&2"
 				}
 				script := fmt.Sprintf("#!/bin/sh\necho \"$*\" > '%s/args'\n%s\nexit %d\n", directory, write, tc.status)
-				if err := os.WriteFile(call.Flag("-o"), []byte(script), 0o700); err != nil {
-					return scripttest.Fail(err.Error())
-				}
+				nodetest.Write(t, call.Flag("-o"), script, 0o700)
 				return scripttest.Reply{}
 			}}
 			result := run.Run(t)
@@ -212,9 +211,7 @@ func TestAStoppedSuiteLeavesNoBinaryBehind(t *testing.T) {
 		var binary string
 		run := scripttest.Script{Path: scripttest.Path("scripts/ops/qualify-openshell.sh"), Tools: map[string]func(scripttest.Call) scripttest.Reply{"go": func(call scripttest.Call) scripttest.Reply {
 			binary = call.Flag("-o")
-			if err := os.WriteFile(binary, []byte("#!/bin/sh\nkill -"+signal+" $PPID\n"), 0o700); err != nil {
-				return scripttest.Fail(err.Error())
-			}
+			nodetest.Write(t, binary, "#!/bin/sh\nkill -"+signal+" $PPID\n", 0o700)
 			return scripttest.Reply{}
 		}}}
 		result := run.Run(t)

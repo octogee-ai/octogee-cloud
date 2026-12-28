@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/nodetest"
 	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/scripttest"
 )
 
@@ -100,13 +101,11 @@ func goBuild(t testing.TB) func(call) reply {
 			return scripttest.Fail("unexpected go " + c.String())
 		}
 		binary, err := buildTargetCommand()
-		if err == nil {
-			err = os.WriteFile(c.Flag("-o"), binary, 0o700)
-		}
 		if err != nil {
 			t.Error(err)
 			return scripttest.Fail(err.Error())
 		}
+		nodetest.Write(t, c.Flag("-o"), string(binary), 0o700)
 		return reply{}
 	}
 }
