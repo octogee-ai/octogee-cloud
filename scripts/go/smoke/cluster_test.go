@@ -29,12 +29,12 @@ const (
 	bootFile  = "/home/node/.openclaw/workspace-identity-boot"
 	readyFile = "/home/node/.openclaw/workspace-identity-ready"
 
-	// Long sleeps end at once and move the clock instead. The cluster reads how far from $CLOCK.
+	// The smokes' own long sleeps end at once and move the clock instead. The cluster reads how far from $CLOCK.
 	clock = `import { writeFileSync } from "node:fs";
 const later = globalThis.setTimeout, now = Date.now;
 let skipped = 0;
 Date.now = () => now() + skipped;
-globalThis.setTimeout = (done, ms, ...rest) => ms < 1000 || ms > 10_000 ? later(done, ms, ...rest) : later(() => {
+globalThis.setTimeout = (done, ms, ...rest) => ms < 1000 || ms > 10_000 || !new Error().stack.split("\n")[2].includes("/scripts/ops/") ? later(done, ms, ...rest) : later(() => {
   skipped += ms * Number(process.env.SPEED);
   writeFileSync(process.env.CLOCK, String(skipped));
   done(...rest);
