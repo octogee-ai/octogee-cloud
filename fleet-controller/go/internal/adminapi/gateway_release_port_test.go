@@ -299,8 +299,16 @@ func TestPostgresDeployAcceptsOnlyABuildAndItsOwner(t *testing.T) {
 
 func TestPostgresAutomaticDeployYieldsToADurableRebuild(t *testing.T) {
 	const id, uid = "builder-gamma", "u-gamma"
+	build := `{"sourceSha":"` + strings.Repeat("a", 40) + `"`
 	deploy := func(p *gatewayReleasePort, owner string) (int, map[string]any) {
-		return p.call("POST", "/gateways/"+id+"/deploy", `{"sourceSha":"`+strings.Repeat("a", 40)+`","environmentBuilderOwnerUid":"`+owner+`"}`)
+		return p.call("POST", "/gateways/"+id+"/deploy", build+`,"environmentBuilderOwnerUid":"`+owner+`"}`)
+	}
+	prepare := func(p *gatewayReleasePort, gateway string) {
+		p.check(p.db.FleetRegistry.Patch(t.Context(), gateway, placementRow{"vmHome": placementRow{"durableRebuildCandidate": placementRow{"phase": "preparing", "uid": uid}}}, nil))
+	}
+	sql := func(p *gatewayReleasePort, query string) {
+		_, err := p.db.Pool().Exec(t.Context(), platformstate.Qualify(query, p.db.Schema()), id)
+		p.check(err)
 	}
 	rebuild := func(p *gatewayReleasePort, origin, status string) {
 		p.operation("rebuild-1", placementRow{"kind": "migrate-user", "status": status, "origin": origin, "createdAt": 1, "inputUid": uid,
@@ -319,7 +327,14 @@ func TestPostgresAutomaticDeployYieldsToADurableRebuild(t *testing.T) {
 		{"destination in preparation", uid, func(p *gatewayReleasePort) {
 			p.isolated("builder-next", uid, "gamma", placementRow{"createdAt": p.now - 1000})
 			p.runtime("builder-next", p.ready(), nil)
-			p.check(p.db.FleetRegistry.Patch(t.Context(), "builder-next", placementRow{"vmHome": placementRow{"durableRebuildCandidate": placementRow{"phase": "preparing", "uid": uid}}}, nil))
+			prepare(p, "builder-next")
+		}, 409},
+		{"itself the destination in preparation", uid, func(p *gatewayReleasePort) { prepare(p, id) }, 409},
+		{"live release altered", uid, func(p *gatewayReleasePort) {
+			sql(p, "UPDATE $schema.gateway_releases SET payload_hash=repeat('f',64) WHERE gateway_id=$1")
+		}, 409},
+		{"live release missing", uid, func(p *gatewayReleasePort) {
+			sql(p, "DELETE FROM $schema.gateway_releases WHERE gateway_id=$1")
 		}, 409},
 		{"another OpenClaw build", uid, func(p *gatewayReleasePort) { p.build["openclawSourceSha"] = strings.Repeat("e", 40) }, 409},
 	} {
@@ -327,7 +342,7 @@ func TestPostgresAutomaticDeployYieldsToADurableRebuild(t *testing.T) {
 			p := newGatewayReleasePort(t)
 			p.build["openclawSourceSha"] = strings.Repeat("d", 40)
 			p.user(uid, "gamma", "", nil)
-			p.isolated(id, uid, "gamma", nil)
+			p.isolated(id, uid, "gamma", placementRow{"createdAt": p.now - 1000})
 			p.runtime(id, p.ready(), nil)
 			live := placementRow{"imageRepository": "reg/octogee-gateway", "imageTag": "live", "openclawSourceSha": strings.Repeat("d", 40)}
 			p.check(p.db.Gateways.CreateInitialRelease(t.Context(), platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: live, PayloadHash: helm.CanonicalFingerprint(live)}))
@@ -343,6 +358,9 @@ func TestPostgresAutomaticDeployYieldsToADurableRebuild(t *testing.T) {
 			if status != 202 {
 				if p.gateway(id).LatestRelease != 1 || p.rollouts(id) != 0 {
 					t.Error("a refused deploy added a release")
+				}
+				if status, out := p.call("POST", "/gateways/"+id+"/deploy", build+"}"); status != 202 {
+					t.Errorf("an operator deploy was refused: %d %v", status, out)
 				}
 				return
 			}

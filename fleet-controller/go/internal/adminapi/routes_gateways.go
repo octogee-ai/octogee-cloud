@@ -826,7 +826,7 @@ func refuseAutomaticDeploy(ctx context.Context, tx *platformstate.Store, id, own
 	if durable {
 		return rebuildConflict("Builder has an accepted durable release selection")
 	}
-	if err := refuseWhilePreparingRebuild(ctx, tx, owner, id, now); err != nil {
+	if err := refuseWhilePreparingRebuild(ctx, tx, owner, "", now); err != nil {
 		return err
 	}
 	next := asString(target["openclawSourceSha"])
@@ -837,10 +837,11 @@ func refuseAutomaticDeploy(ctx context.Context, tx *platformstate.Store, id, own
 	if err != nil {
 		return err
 	}
-	if live != nil && live.PayloadHash == helm.CanonicalFingerprint(live.Payload) {
-		if current := asString(live.Payload["openclawSourceSha"]); current != "" && current != next {
-			return rebuildConflict("Changing the OpenClaw build on an existing Builder requires durable rebuild")
-		}
+	if live == nil || live.PayloadHash != helm.CanonicalFingerprint(live.Payload) {
+		return rebuildConflict("The Builder's live release cannot be verified")
+	}
+	if current := asString(live.Payload["openclawSourceSha"]); current != "" && current != next {
+		return rebuildConflict("Changing the OpenClaw build on an existing Builder requires durable rebuild")
 	}
 	return nil
 }
