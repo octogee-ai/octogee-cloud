@@ -65,6 +65,14 @@ func TestSecretResolverAdmitsOnlyThisGatewaysUsersAndAgents(t *testing.T) {
 			wantStderr: "could not enumerate AGENTS_DIR",
 		},
 		{
+			name: "a user may bring a key for each key provider and no other",
+			admitted: []string{
+				"byok-alice-openai", "byok-alice-anthropic", "byok-alice-openrouter", "byok-alice-grok",
+				"byok-alice-minimax", "byok-alice-openai-compatible",
+			},
+			refused: map[string]string{"byok-alice-google": "does not match"},
+		},
+		{
 			name:     "a mixed batch admits known users and refuses the rest",
 			admitted: []string{"byok-alice-anthropic/latest", "byok-bob-openai", "agent-model-token-octogee-alice-proj-garden-coach"},
 			refused: map[string]string{
