@@ -770,35 +770,44 @@ func TestPostgresBuilderCutover(t *testing.T) {
 	})
 	t.Run("a gateway without a disk starts from the source checkpoints", func(t *testing.T) {
 		for name, tc := range map[string]struct {
-			diskless bool
-			epoch    int
-			carried  bool
+			disk    bool
+			epoch   int
+			foreign string
+			carried []string
 		}{
-			"current checkpoints": {true, 3, true},
-			"earlier assignment":  {true, 2, false},
-			"gateway with a disk": {false, 3, false},
+			"both current":                   {epoch: 3, carried: []string{"workspace", "schedule"}},
+			"earlier assignment":             {epoch: 2},
+			"workspace from another gateway": {epoch: 3, foreign: "workspace", carried: []string{"schedule"}},
+			"schedule from another gateway":  {epoch: 3, foreign: "schedule", carried: []string{"workspace"}},
+			"target gateway that has a disk": {disk: true, epoch: 3},
 		} {
 			t.Run(name, func(t *testing.T) {
 				c := f.build(t, "activate", "lease", "", nil)
-				if tc.diskless {
+				if !tc.disk {
 					c.diskless()
 				}
-				saved := map[string]any{"gatewayId": c.shared, "assignmentEpoch": tc.epoch, "observedAt": 4500}
-				workspace, schedule := maps.Clone(saved), maps.Clone(saved)
-				workspace["commits"] = map[string]any{"workspace": strings.Repeat("b", 40)}
-				schedule["podUid"], schedule["snapshot"] = "shared-pod", map[string]any{"operationId": "saved"}
-				f.check(f.db.Users.Patch(f.ctx, c.uid, map[string]any{"workspaceCheckpoint": workspace, "scheduleCheckpoint": schedule}, nil))
-				c.committed(t)
-				if tc.carried {
-					for _, cp := range []map[string]any{workspace, schedule} {
-						cp["gatewayId"], cp["assignmentEpoch"] = c.iso, 4
+				saved := map[string]map[string]any{
+					"workspace": {"commits": map[string]any{"workspace": strings.Repeat("b", 40)}},
+					"schedule":  {"podUid": "shared-pod", "snapshot": map[string]any{"operationId": "saved"}},
+				}
+				for kind, cp := range saved {
+					cp["gatewayId"], cp["assignmentEpoch"], cp["observedAt"] = c.shared, tc.epoch, 4500
+					if kind == tc.foreign {
+						cp["gatewayId"] = "shared-elsewhere"
 					}
-					schedule["podUid"] = c.pod
+				}
+				f.check(f.db.Users.Patch(f.ctx, c.uid, map[string]any{"workspaceCheckpoint": saved["workspace"], "scheduleCheckpoint": saved["schedule"]}, nil))
+				c.committed(t)
+				for _, kind := range tc.carried {
+					saved[kind]["gatewayId"], saved[kind]["assignmentEpoch"] = c.iso, 4
+					if kind == "schedule" {
+						saved[kind]["podUid"] = c.pod
+					}
 				}
 				u, err := f.db.Users.Get(f.ctx, c.uid)
 				f.check(err)
 				got, _ := json.Marshal([]any{u.WorkspaceCheckpoint, u.ScheduleCheckpoint})
-				want, _ := json.Marshal([]any{workspace, schedule})
+				want, _ := json.Marshal([]any{saved["workspace"], saved["schedule"]})
 				if string(got) != string(want) {
 					t.Fatalf("checkpoints %s, want %s", got, want)
 				}
