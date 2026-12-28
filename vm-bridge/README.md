@@ -66,5 +66,4 @@ docker build -f vm-bridge/Dockerfile .
 ```
 
 There is no code to test here.
-[`tests/specs/helm-vm-bridge-image.spec.ts`](../tests/specs/helm-vm-bridge-image.spec.ts)
-renders the template.
+[`scripts/go/charts`](../scripts/go/charts) renders the template.

@@ -48,14 +48,10 @@ or verify delivery on a live gateway.
 
 ## Choose a fixture
 
-| Module | What it gives a spec | Optional peers it needs |
-| --- | --- | --- |
-| `journal-store` | an in-memory `PlatformStateStore` with journaled rows | none |
-| `cron-custody` | gateways that hold and transfer scheduled jobs | none |
-| `admin-dry-run-app` | an Admin API app for dry-run requests | `supertest`, `vitest`, `firebase-admin` (types) |
-| `admin-fleet-route-app` | an Admin API app over in-memory fleet documents | `vitest`, `firebase-admin` (types) |
-| `admin-fleet-releases-app` | an Admin API app for gateway release routes | `vitest`, `firebase-admin` |
-| `firestore-user-accounts` | a `UserAccountReader` over a Firestore-shaped client | `firebase-admin` (types) |
+| Module | What it gives a spec |
+| --- | --- |
+| `journal-store` | an in-memory `PlatformStateStore` with journaled rows |
+| `cron-custody` | gateways that hold and transfer scheduled jobs |
 
 ## Develop in the Cloud checkout
 

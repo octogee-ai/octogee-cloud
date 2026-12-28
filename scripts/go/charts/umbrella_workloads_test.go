@@ -1,0 +1,287 @@
+package charts
+
+import (
+	"math"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/scripts/go/internal/charttest"
+)
+
+var everything = merge(vms, provisioning, npmCache, cloudSQL, edgeIngress, set{
+	"global.ingressClassName":                 "gce",
+	"global.platformState.expirySweepEnabled": "true",
+	"builderBalloon.replicas":                 "1",
+})
+
+func ownWorkload(name string) bool { return !strings.Contains(name, "gitea") && name != "mattermost" }
+
+func TestPlatformWorkloadsRunRestricted(t *testing.T) {
+	t.Parallel()
+	seen := 0
+	for _, workload := range umbrella(everything).Objects(t) {
+		spec := charttest.PodSpec(workload)
+		if spec == nil || !ownWorkload(workload.Name()) {
+			continue
+		}
+		seen++
+		if charttest.At(spec, "hostNetwork") == true || charttest.At(spec, "hostPID") == true {
+			t.Errorf("%s shares a host namespace", workload.Name())
+		}
+		for _, container := range charttest.Containers(workload) {
+			label := workload.Kind() + "/" + workload.Name() + "/" + charttest.Text(container, "name")
+			if got := charttest.At(container, "securityContext.allowPrivilegeEscalation"); got != false {
+				t.Errorf("%s allowPrivilegeEscalation = %v", label, got)
+			}
+			charttest.Equal(t, label+" dropped capabilities", charttest.At(container, "securityContext.capabilities.drop"), "[ALL]")
+			nonRoot := charttest.At(container, "securityContext.runAsNonRoot")
+			if nonRoot == nil {
+				nonRoot = charttest.At(spec, "securityContext.runAsNonRoot")
+			}
+			if nonRoot != true {
+				t.Errorf("%s may run as root", label)
+			}
+			for _, entry := range charttest.List(container, "env") {
+				if charttest.Text(entry, "name") == "" || charttest.At(entry, "value") != nil && charttest.At(entry, "valueFrom") != nil {
+					t.Errorf("%s has an env entry Kubernetes rejects: %v", label, entry)
+				}
+			}
+		}
+	}
+	if seen < 12 {
+		t.Fatalf("checked %d workloads, want every platform workload", seen)
+	}
+}
+
+func TestServersHaveReadOnlyRootsAndScratch(t *testing.T) {
+	t.Parallel()
+	objects := umbrella(everything).Objects(t)
+	for _, name := range []string{"octogee-api", "llm-broker", "glm-controller", "gateway-router"} {
+		workload := objects.Get(t, "Deployment", name)
+		container := mainContainer(t, workload)
+		if charttest.At(container, "securityContext.readOnlyRootFilesystem") != true {
+			t.Errorf("%s has a writable root filesystem", name)
+		}
+		charttest.Includes(t, name+" mounts", charttest.At(container, "volumeMounts"), "{name: tmp, mountPath: /tmp}")
+		charttest.Includes(t, name+" volumes", charttest.At(charttest.PodSpec(workload), "volumes"), "{name: tmp, emptyDir: {}}")
+	}
+}
+
+func TestReplicasDrainAndDisruptionBudgets(t *testing.T) {
+	t.Parallel()
+	workloads := []struct {
+		name, replicas, autoscaling string
+		values                      set
+		minGraceSeconds             int
+	}{
+		{"octogee-api", "octogee-api.replicas", "octogee-api.autoscaling", nil, 45},
+		{"gateway-router", "gateway-edge.router.replicas", "gateway-edge.router.autoscaling", nil, 45},
+		{"llm-broker", "llmBroker.replicas", "llmBroker.autoscaling", nil, 60},
+		{"octogee-vm-bridge", "vmBridge.replicas", "vmBridge.autoscaling", vms, 45},
+		{"glm-controller", "glm-controller.replicaCount", "", nil, 30},
+		{"mattermost-callback-router", "mattermostCallbackRouter.replicas", "", nil, 0},
+		{"provisioning-service", "provisioningService.replicas", "", provisioning, 0},
+		{"cloud-sql-proxy", "cloud-sql-proxy.replicas", "", cloudSQL, 0},
+	}
+	for _, workload := range workloads {
+		t.Run(workload.name, func(t *testing.T) {
+			t.Parallel()
+			for _, replicas := range []int{0, 1, 2, 3} {
+				objects := umbrella(workload.values, set{workload.replicas: strconv.Itoa(replicas)}).Objects(t)
+				running := objects.Get(t, "Deployment", workload.name)
+				if got := charttest.At(running, "spec.replicas"); got != replicas {
+					t.Errorf("replicas = %v, want %d", got, replicas)
+				}
+				budget := objects.Find("PodDisruptionBudget", workload.name)
+				if replicas < 2 {
+					if budget != nil {
+						t.Errorf("%d replicas have a disruption budget that would block every drain", replicas)
+					}
+					continue
+				}
+				if got := charttest.At(budget, "spec.minAvailable"); got != 1 {
+					t.Errorf("%d replicas: minAvailable = %v, want 1", replicas, got)
+				}
+				charttest.Includes(t, "budget selector", []any{charttest.At(budget, "spec.selector")}, "matchLabels: "+flow(charttest.At(running, "spec.selector.matchLabels")))
+			}
+			spec := charttest.PodSpec(umbrella(workload.values).Objects(t).Get(t, "Deployment", workload.name))
+			if grace, _ := charttest.At(spec, "terminationGracePeriodSeconds").(int); grace < workload.minGraceSeconds {
+				t.Errorf("terminationGracePeriodSeconds = %d, want at least %d", grace, workload.minGraceSeconds)
+			}
+			if workload.minGraceSeconds > 0 {
+				charttest.Equal(t, "zone spread", charttest.At(spec, "topologySpreadConstraints"),
+					"[{maxSkew: 1, topologyKey: topology.kubernetes.io/zone, whenUnsatisfiable: ScheduleAnyway, labelSelector: {matchLabels: {app: "+workload.name+"}}}]")
+			}
+			if workload.autoscaling == "" {
+				return
+			}
+			if umbrella(workload.values).Objects(t).Find("HorizontalPodAutoscaler", workload.name) != nil {
+				t.Error("autoscaling is on by default")
+			}
+			scaled := umbrella(workload.values, set{workload.autoscaling + ".enabled": "true", workload.autoscaling + ".minReplicas": "2", workload.autoscaling + ".maxReplicas": "6"}).Objects(t)
+			scaler := scaled.Get(t, "HorizontalPodAutoscaler", workload.name)
+			charttest.Equal(t, "scale target", charttest.At(scaler, "spec.scaleTargetRef"), "{apiVersion: apps/v1, kind: Deployment, name: "+workload.name+"}")
+			if charttest.At(scaler, "spec.minReplicas") != 2 || charttest.At(scaler, "spec.maxReplicas") != 6 {
+				t.Errorf("autoscaler bounds = %v", charttest.At(scaler, "spec"))
+			}
+			if got := charttest.At(scaled.Get(t, "Deployment", workload.name), "spec.replicas"); got != nil {
+				t.Errorf("replicas = %v would undo the autoscaler on every upgrade", got)
+			}
+			if scaled.Find("PodDisruptionBudget", workload.name) == nil {
+				t.Error("autoscaled workload has no disruption budget")
+			}
+		})
+	}
+	bridge := umbrella(vms).Objects(t).Get(t, "Deployment", "octogee-vm-bridge")
+	charttest.Equal(t, "VM bridge strategy", charttest.At(bridge, "spec.strategy"), "{type: RollingUpdate, rollingUpdate: {maxSurge: 1, maxUnavailable: 0}}")
+	if charttest.At(mainContainer(t, bridge), "lifecycle.preStop") == nil {
+		t.Error("the VM bridge stops without draining tunnels")
+	}
+}
+
+func flow(value any) string {
+	var fields []string
+	for key, item := range value.(map[string]any) {
+		fields = append(fields, strconv.Quote(key)+": "+strconv.Quote(item.(string)))
+	}
+	return "{" + strings.Join(fields, ", ") + "}"
+}
+
+func TestCloudSQLProxyAvailability(t *testing.T) {
+	t.Parallel()
+	umbrella(cloudSQL, set{"cloud-sql-proxy.minAvailable": "2"}).Refused(t, "minAvailable (2) must be less than cloud-sql-proxy.replicas (2)")
+	relaxed := umbrella(cloudSQL, set{"cloud-sql-proxy.minAvailable": "0"}).Objects(t).Get(t, "PodDisruptionBudget", "cloud-sql-proxy")
+	charttest.Equal(t, "budget", charttest.At(relaxed, "spec.minAvailable"), "0")
+	charttest.Equal(t, "eviction policy", charttest.At(relaxed, "spec.unhealthyPodEvictionPolicy"), "AlwaysAllow")
+
+	flags := func(container charttest.Object) string {
+		return " " + strings.Join(strings.Fields(strings.Trim(charttest.Text(container, "args"), "[]")), " ") + " "
+	}
+	nulls := `
+octogee-api: {cloudSqlProxySidecar: {enabled: true, connectionName: "example:us-central1:platform-db", usePrivateIp: null, autoIamAuthn: null}}
+cloud-sql-proxy: {enabled: true, connectionName: "example:us-central1:shared-db", usePrivateIp: null, autoIamAuthn: null}`
+	objects := umbrellaWith(nulls).Objects(t)
+	shared := flags(mainContainer(t, objects.Get(t, "Deployment", "cloud-sql-proxy")))
+	if !strings.Contains(shared, " --private-ip ") || strings.Contains(shared, "--auto-iam-authn") {
+		t.Errorf("shared proxy defaults = %s", shared)
+	}
+	for _, workload := range []string{"octogee-api", "glm-controller"} {
+		if sidecar := charttest.List(charttest.PodSpec(umbrella().Objects(t).Get(t, "Deployment", workload)), "initContainers"); len(sidecar) != 0 {
+			t.Errorf("%s has a proxy sidecar by default", workload)
+		}
+		running := umbrella(set{workload + ".cloudSqlProxySidecar.enabled": "true", workload + ".cloudSqlProxySidecar.connectionName": "example:us-central1:platform-db"}).Objects(t).Get(t, "Deployment", workload)
+		sidecar := charttest.Container(t, running, "cloud-sql-proxy")
+		charttest.Equal(t, "native sidecar", charttest.At(sidecar, "restartPolicy"), "Always")
+		for _, flag := range []string{"--address=127.0.0.1", "--private-ip", "--auto-iam-authn", "--max-sigterm-delay=25s", "example:us-central1:platform-db"} {
+			if !strings.Contains(flags(sidecar), " "+flag+" ") {
+				t.Errorf("%s sidecar lacks %s: %s", workload, flag, flags(sidecar))
+			}
+		}
+		for probe, path := range map[string]string{"startupProbe": "/startup", "readinessProbe": "/readiness", "livenessProbe": "/liveness"} {
+			charttest.Equal(t, probe, charttest.At(sidecar, probe+".httpGet"), "{path: "+path+", port: sql-health}")
+		}
+	}
+}
+
+func TestImagesArePinned(t *testing.T) {
+	t.Parallel()
+	pinned := regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
+	numeric := set{"octogee-api.image.tag": "5796059", "glm-controller.image.tag": "5796059", "llmBroker.image.tag": "5796059"}
+	objects := umbrella(everything, numeric).Objects(t)
+	for _, workload := range objects {
+		if charttest.PodSpec(workload) == nil || strings.Contains(workload.Name(), "gitea") || strings.Contains(workload.Name(), "balloon") {
+			continue
+		}
+		for _, container := range charttest.Containers(workload) {
+			if image := charttest.Text(container, "image"); !pinned.MatchString(image) || strings.Contains(image, "%!") {
+				t.Errorf("%s runs %s, which is not pinned by digest", workload.Name(), image)
+			}
+		}
+	}
+	for name, want := range map[string]string{
+		"octogee-api":                "registry.example/octogee-api:5796059@",
+		"glm-controller":             "registry.example/glm-controller:5796059@",
+		"gateway-router":             "registry.example/router:aaaaaaa@",
+		"mattermost-callback-router": "registry.example/mattermostCallbackRouter:aaaaaaa@",
+		"provisioning-service":       "registry.example/provisioningService:aaaaaaa@",
+		"octogee-npm-cache-proxy":    "registry.example/npmCacheProxy:aaaaaaa@",
+		"octogee-vm-bridge":          "ghcr.io/octogee-ai/octogee-cloud/vm-bridge:aaaaaaa@",
+	} {
+		container := mainContainer(t, objects.Get(t, "Deployment", name))
+		if image := charttest.Text(container, "image"); image != want+digest {
+			t.Errorf("%s image = %s", name, image)
+		}
+	}
+	for _, release := range []struct {
+		image  string
+		fields []string
+		values set
+	}{
+		{"octogee-api", []string{"tag", "digest"}, nil},
+		{"llmBroker", []string{"tag", "digest"}, nil},
+		{"glm-controller", []string{"tag", "digest"}, nil},
+		{"mattermost", []string{"tag", "digest"}, nil},
+		{"mattermostCallbackRouter", []string{"repository", "tag", "digest"}, nil},
+		{"gateway-edge.router", []string{"repository", "tag", "digest"}, nil},
+		{"npmCacheProxy", []string{"repository", "tag", "digest"}, npmCache},
+		{"global.computer.bridge", []string{"tag", "digest"}, vms},
+	} {
+		for _, field := range release.fields {
+			key := release.image + ".image." + field
+			umbrella(release.values, set{key: ""}).Refused(t, key+" is required")
+		}
+	}
+}
+
+func TestMattermostMatchesTheStockInstall(t *testing.T) {
+	t.Parallel()
+	chart := charttest.Text(mainContainer(t, deployment(t, umbrella(), "mattermost")), "image")
+	manifest := charttest.Parse(t, read(t, "deploy/manifests/mattermost.yaml")).Get(t, "Deployment", "mattermost")
+	stock := charttest.Text(charttest.Container(t, manifest, "mattermost"), "image")
+	repository, digest, _ := strings.Cut(stock, "@")
+	if !strings.HasPrefix(chart, repository+":") || !strings.HasSuffix(chart, "@"+digest) {
+		t.Errorf("chart runs %s, the stock install runs %s", chart, stock)
+	}
+	custom := charttest.Text(mainContainer(t, deployment(t, umbrella(image("mattermost")), "mattermost")), "image")
+	if !strings.HasPrefix(custom, "registry.example/mattermost:aaaaaaa@") {
+		t.Errorf("an installation's own image became %s", custom)
+	}
+}
+
+func TestGoMemoryLimitFollowsTheContainerLimit(t *testing.T) {
+	t.Parallel()
+	check := func(objects charttest.Objects, kind, name, container string) {
+		t.Helper()
+		found := charttest.Container(t, objects.Get(t, kind, name), container)
+		limit := regexp.MustCompile(`^(\d+)(Mi|Gi)$`).FindStringSubmatch(charttest.Text(found, "resources.limits.memory"))
+		if limit == nil {
+			t.Errorf("%s has no memory limit", name)
+			return
+		}
+		mib, _ := strconv.Atoi(limit[1])
+		if limit[2] == "Gi" {
+			mib *= 1024
+		}
+		charttest.WantEnv(t, name, found, map[string]string{"GOMEMLIMIT": strconv.Itoa(int(math.Floor(float64(mib)*.9))) + "MiB"})
+	}
+	platform := umbrella(everything, set{"octogee-api.resources.limits.memory": "2Gi", "llmBroker.resources.limits.memory": "300Mi"}).Objects(t)
+	for _, workload := range [][3]string{
+		{"Deployment", "octogee-api", "octogee-api"}, {"Deployment", "glm-controller", "glm-controller"},
+		{"Deployment", "llm-broker", "llm-broker"}, {"Deployment", "provisioning-service", "provisioning-service"},
+		{"Deployment", "gateway-router", "gateway-router"}, {"Deployment", "mattermost-callback-router", "router"},
+		{"Deployment", "octogee-npm-cache-proxy", "npm-cache-proxy"}, {"Deployment", "octogee-edge-default-backend", "default-backend"},
+		{"CronJob", "platform-state-expiry", "platform-state-expiry"}, {"Job", "platform-state-migrate", "platform-state-migrate"},
+	} {
+		check(platform, workload[0], workload[1], workload[2])
+	}
+	for _, variant := range gatewayVariants {
+		objects := gateway(variant.values).Objects(t)
+		check(objects, "Deployment", "octogee-gateway-gw-a", "gateway-edge")
+		charttest.WantEnv(t, variant.name, charttest.Container(t, objects.Get(t, "Deployment", "octogee-gateway-gw-a"), "gateway"), map[string]string{"GOMEMLIMIT": "-"})
+	}
+	unlimited := deployment(t, umbrella(set{"octogee-api.resources.limits": "null"}), "octogee-api")
+	charttest.WantEnv(t, "no limit", mainContainer(t, unlimited), map[string]string{"GOMEMLIMIT": "-"})
+	umbrella(set{"octogee-api.resources.limits.memory": "512M"}).Refused(t, `GOMEMLIMIT needs a memory limit in Mi or Gi, got "512M"`)
+}
