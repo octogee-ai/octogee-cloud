@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -342,9 +343,10 @@ type ContainerHostConfigView struct {
 }
 
 type ContainerSummary struct {
-	ID     string            `json:"Id"`
-	Names  []string          `json:"Names"`
-	Labels map[string]string `json:"Labels"`
+	ID      string            `json:"Id"`
+	ImageID string            `json:"ImageID"`
+	Names   []string          `json:"Names"`
+	Labels  map[string]string `json:"Labels"`
 }
 
 type ContainerInspection struct {
@@ -546,14 +548,6 @@ func PruneUnusedImages(ctx context.Context, engine DockerEngine) (ImagePruneResu
 }
 
 func RemoveUnusedImagesExcept(ctx context.Context, engine DockerEngine, wanted []string) (int, error) {
-	keep := make(map[string]bool, len(wanted))
-	for _, imageRef := range wanted {
-		id, err := localImageID(ctx, engine, imageRef)
-		if err != nil {
-			return 0, err
-		}
-		keep[id] = true
-	}
 	resp, err := engine.Request(ctx, http.MethodGet, "/images/json", nil, nil)
 	if err != nil {
 		return 0, err
@@ -562,10 +556,27 @@ func RemoveUnusedImagesExcept(ctx context.Context, engine DockerEngine, wanted [
 		return 0, err
 	}
 	images, err := decodeDockerBody[[]struct {
-		ID string `json:"Id"`
+		ID          string   `json:"Id"`
+		RepoTags    []string `json:"RepoTags"`
+		RepoDigests []string `json:"RepoDigests"`
 	}](resp)
 	if err != nil {
 		return 0, err
+	}
+	keep := make(map[string]bool)
+	for _, imageRef := range wanted {
+		id, err := localImageID(ctx, engine, imageRef)
+		if err != nil {
+			return 0, err
+		}
+		keep[id] = true
+	}
+	containers, err := ListContainers(ctx, engine, true)
+	if err != nil {
+		return 0, err
+	}
+	for _, container := range containers {
+		keep[container.ImageID] = true
 	}
 	removed := 0
 	var errs []error
@@ -573,22 +584,31 @@ func RemoveUnusedImagesExcept(ctx context.Context, engine DockerEngine, wanted [
 		if keep[image.ID] {
 			continue
 		}
-		resp, err := engine.Request(ctx, http.MethodDelete, "/images/"+encodeURIComponent(image.ID), nil, nil)
-		if err != nil {
-			errs = append(errs, err)
-			continue
+		// Without force, Docker refuses to delete an image by ID while several repositories name it.
+		refs := slices.Concat(image.RepoTags, image.RepoDigests)
+		if len(refs) == 0 {
+			refs = []string{image.ID}
 		}
-		// Without force, Docker answers 409 for an image that a running or stopped container uses.
-		if resp.Status == http.StatusConflict || resp.Status == http.StatusNotFound {
-			continue
-		}
-		if err := assertDockerOK(resp, "remove image "+image.ID); err != nil {
+		if err := removeImageReferences(ctx, engine, refs); err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		removed++
 	}
 	return removed, errors.Join(errs...)
+}
+
+func removeImageReferences(ctx context.Context, engine DockerEngine, refs []string) error {
+	for _, ref := range refs {
+		resp, err := engine.Request(ctx, http.MethodDelete, "/images/"+encodeURIComponent(ref), nil, nil)
+		if err != nil {
+			return err
+		}
+		if err := assertDockerOK(resp, "remove image "+ref, http.StatusNotFound); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func localImageID(ctx context.Context, engine DockerEngine, imageRef string) (string, error) {

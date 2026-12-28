@@ -6268,16 +6268,26 @@ type fakeImageDisk struct {
 	initExit  int
 }
 
+func fakeImageID(ref string) string { return ref[strings.IndexByte(ref, '@')+1:] }
+
 func (d *fakeImageDisk) add(repository string, gib int64) string {
-	ref := repository + "@sha256:" + fmt.Sprintf("%064x", len(d.sizes)+1)
-	d.sizes[ref] = gib * agentTestGiB
-	return ref
+	id := "sha256:" + fmt.Sprintf("%064x", len(d.sizes)+1)
+	d.sizes[id] = gib * agentTestGiB
+	return repository + "@" + id
+}
+
+func (d *fakeImageDisk) refsByID() map[string][]string {
+	refs := map[string][]string{}
+	for ref := range d.present {
+		refs[fakeImageID(ref)] = append(refs[fakeImageID(ref)], ref)
+	}
+	return refs
 }
 
 func (d *fakeImageDisk) freeBytes() int64 {
 	free := 80*agentTestGiB - d.otherData
-	for ref := range d.present {
-		free -= d.sizes[ref]
+	for id := range d.refsByID() {
+		free -= d.sizes[id]
 	}
 	return free
 }
@@ -6288,11 +6298,11 @@ func (d *fakeImageDisk) usage(string) (GatewayVmDiskSample, error) {
 	return GatewayVmDiskSample{SizeBytes: 80 * agentTestGiB, FreeBytes: d.freeBytes()}, nil
 }
 
-func (d *fakeImageDisk) usedByContainer(ref string) bool {
+func (d *fakeImageDisk) usedByContainer(id string) bool {
 	d.docker.mu.Lock()
 	defer d.docker.mu.Unlock()
 	for _, c := range d.docker.containers {
-		if c.Config["Image"] == ref {
+		if fakeImageID(c.Config["Image"].(string)) == id {
 			return true
 		}
 	}
@@ -6312,15 +6322,16 @@ func (d *fakeImageDisk) request(_ context.Context, method, reqPath string, _ any
 	if err != nil {
 		return nil, true, err
 	}
-	imageID := func(ref string) string { return ref[strings.IndexByte(ref, '@')+1:] }
+	image := strings.TrimPrefix(parsed.Path, "/images/")
+	missing := &DockerResponse{Status: 404, Body: map[string]any{"message": "No such image"}}
 	switch {
 	case strings.HasSuffix(parsed.Path, "/wait") && d.initExit != 0:
 		return &DockerResponse{Status: 200, Body: map[string]any{"StatusCode": d.initExit}}, true, nil
 	case strings.HasSuffix(parsed.Path, "/logs"):
 		return &DockerResponse{Status: 200, Body: ""}, true, nil
-	case method == http.MethodPost && parsed.Path == "/images/create":
+	case method == http.MethodPost && image == "create":
 		ref := parsed.Query().Get("fromImage") + "@" + parsed.Query().Get("tag")
-		if d.sizes[ref] == 0 {
+		if d.sizes[fakeImageID(ref)] == 0 {
 			return nil, true, fmt.Errorf("unknown image %s", ref)
 		}
 		d.pulls[ref]++
@@ -6329,37 +6340,39 @@ func (d *fakeImageDisk) request(_ context.Context, method, reqPath string, _ any
 			return nil, true, errors.New("no space left on device")
 		}
 		return &DockerResponse{Status: 200, Body: `{"status":"ok"}`}, true, nil
-	case method == http.MethodPost && parsed.Path == "/images/prune":
+	case method == http.MethodPost && image == "prune":
 		for ref := range d.present {
-			if !d.usedByContainer(ref) {
+			if !d.usedByContainer(fakeImageID(ref)) {
 				delete(d.present, ref)
 			}
 		}
 		return &DockerResponse{Status: 200, Body: map[string]any{}}, true, nil
-	case method == http.MethodGet && parsed.Path == "/images/json":
+	case method == http.MethodGet && image == "json":
 		list := []map[string]any{}
-		for ref := range d.present {
-			list = append(list, map[string]any{"Id": imageID(ref)})
+		for id, refs := range d.refsByID() {
+			list = append(list, map[string]any{"Id": id, "RepoDigests": refs})
 		}
 		return &DockerResponse{Status: 200, Body: list}, true, nil
 	case method == http.MethodGet && strings.HasPrefix(parsed.Path, "/images/"):
-		ref := strings.TrimSuffix(strings.TrimPrefix(parsed.Path, "/images/"), "/json")
+		ref := strings.TrimSuffix(image, "/json")
 		if !d.present[ref] {
-			return &DockerResponse{Status: 404, Body: map[string]any{"message": "No such image"}}, true, nil
+			return missing, true, nil
 		}
-		return &DockerResponse{Status: 200, Body: map[string]any{"Id": imageID(ref), "RepoDigests": []string{ref}}}, true, nil
+		return &DockerResponse{Status: 200, Body: map[string]any{"Id": fakeImageID(ref), "RepoDigests": []string{ref}}}, true, nil
 	case method == http.MethodDelete && strings.HasPrefix(parsed.Path, "/images/"):
-		for ref := range d.present {
-			if imageID(ref) != strings.TrimPrefix(parsed.Path, "/images/") {
-				continue
-			}
-			if d.usedByContainer(ref) {
-				return &DockerResponse{Status: 409, Body: map[string]any{"message": "image is being used by a container"}}, true, nil
-			}
-			delete(d.present, ref)
-			return &DockerResponse{Status: 200, Body: []any{}}, true, nil
+		refs := d.refsByID()[fakeImageID(image)]
+		byID := strings.HasPrefix(image, "sha256:")
+		if len(refs) == 0 || !byID && !d.present[image] {
+			return missing, true, nil
 		}
-		return &DockerResponse{Status: 404, Body: map[string]any{"message": "No such image"}}, true, nil
+		if byID && len(refs) > 1 || len(refs) == 1 && d.usedByContainer(fakeImageID(image)) {
+			return &DockerResponse{Status: 409, Body: map[string]any{"message": "conflict: unable to delete"}}, true, nil
+		}
+		if byID {
+			image = refs[0]
+		}
+		delete(d.present, image)
+		return &DockerResponse{Status: 200, Body: []any{}}, true, nil
 	}
 	return nil, false, nil
 }
@@ -6401,6 +6414,8 @@ func TestImagesOfFailedUpdatesDoNotBlockTheNextUpdate(t *testing.T) {
 				t.Fatalf("%s: expected its init to fail, got %v", version, err)
 			}
 		}
+		mirrored := "mirror.example/gateway@" + fakeImageID((*served).Containers[0].Image)
+		disk.present[mirrored] = true
 		disk.initExit = 0
 		fixed := release(disk, "v3")
 		*served = fixed
@@ -6411,6 +6426,9 @@ func TestImagesOfFailedUpdatesDoNotBlockTheNextUpdate(t *testing.T) {
 			if c := h.docker.containers[name]; c == nil || !c.Running {
 				t.Fatalf("%s is not running", name)
 			}
+		}
+		if slices.Contains(disk.images(), mirrored) {
+			t.Fatal("the failed gateway image stayed under its second name")
 		}
 		for _, ref := range ImagesToPull(fixed) {
 			if disk.pulls[ref] != 1 {
