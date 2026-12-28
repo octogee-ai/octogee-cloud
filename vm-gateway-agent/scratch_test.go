@@ -369,20 +369,17 @@ func TestPrepareScratchVolumesMigratesContentsOnOwnerChange(t *testing.T) {
 		t.Fatalf("CapAdd = %v, want %v", caps, wantCaps)
 	}
 	entry999 := cfg999["Entrypoint"].([]string)
-	want999 := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:999:999:0700"}
+	want999 := []string{scratchMigrateImageBinary, "--migrate-scratch", "/scratch-0:999:999:0700"}
 	if !reflect.DeepEqual(entry999, want999) {
 		t.Fatalf("Entrypoint = %v, want %v", entry999, want999)
 	}
+	// The agent runs in a container, so no path it can see exists on the Docker
+	// host. The helper shares the agent's image and must take the binary from it.
 	binds999, _ := hc999["Binds"].([]string)
-	foundMigrateBind := false
 	for _, b := range binds999 {
-		if strings.HasSuffix(b, ":"+scratchMigrateContainerPath+":ro") {
-			foundMigrateBind = true
-			break
+		if strings.HasPrefix(b, "/") {
+			t.Fatalf("helper bind-mounts the host path %q; Binds = %v", b, binds999)
 		}
-	}
-	if !foundMigrateBind {
-		t.Fatalf("expected read-only migration binary bind mount in Binds = %v", binds999)
 	}
 
 	// Reusing the volume as shared (999:998, 0770) must invalidate cache and repair group bits on nested entries.
@@ -391,7 +388,7 @@ func TestPrepareScratchVolumesMigratesContentsOnOwnerChange(t *testing.T) {
 		t.Fatalf("expected owner change 999:999->999:998 to re-run helper, got %d", len(helperConfigs))
 	}
 	entryShared := helperConfigs[2]["Entrypoint"].([]string)
-	wantShared := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:999:998:0770"}
+	wantShared := []string{scratchMigrateImageBinary, "--migrate-scratch", "/scratch-0:999:998:0770"}
 	if !reflect.DeepEqual(entryShared, wantShared) {
 		t.Fatalf("Entrypoint = %v, want %v", entryShared, wantShared)
 	}
@@ -1231,7 +1228,7 @@ func TestPrepareScratchVolumesUndeclaredDefaultIsRootOnly(t *testing.T) {
 	}
 	entry := helperConfigs[0]["Entrypoint"].([]string)
 	wantEntry := []string{
-		scratchMigrateContainerPath,
+		scratchMigrateImageBinary,
 		"--migrate-scratch",
 		"/scratch-0:1000:1000:0755:root",
 		"/scratch-1:999:998:0770",
@@ -1259,7 +1256,7 @@ func TestPrepareScratchVolumesUndeclaredDefaultIsRootOnly(t *testing.T) {
 	if len(helperConfigs) != 2 {
 		t.Fatalf("expected declaring VolumeOwners to re-run helper, got %d runs", len(helperConfigs))
 	}
-	wantExplicit := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:1000:1000:0755"}
+	wantExplicit := []string{scratchMigrateImageBinary, "--migrate-scratch", "/scratch-0:1000:1000:0755"}
 	if got := helperConfigs[1]["Entrypoint"].([]string); !reflect.DeepEqual(got, wantExplicit) {
 		t.Fatalf("explicit Entrypoint = %v, want %v", got, wantExplicit)
 	}
@@ -1568,11 +1565,11 @@ func TestScratchMigrationPreservesModeSetgid(t *testing.T) {
 	if len(helperConfigs) != 2 {
 		t.Fatalf("expected 2 helper runs (0750 -> 2750, then cache hit), got %d", len(helperConfigs))
 	}
-	wantFirst := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:999:998:0750"}
+	wantFirst := []string{scratchMigrateImageBinary, "--migrate-scratch", "/scratch-0:999:998:0750"}
 	if got := helperConfigs[0]["Entrypoint"].([]string); !reflect.DeepEqual(got, wantFirst) {
 		t.Fatalf("first Entrypoint = %v, want %v", got, wantFirst)
 	}
-	wantSetgid := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:999:998:2750"}
+	wantSetgid := []string{scratchMigrateImageBinary, "--migrate-scratch", "/scratch-0:999:998:2750"}
 	if got := helperConfigs[1]["Entrypoint"].([]string); !reflect.DeepEqual(got, wantSetgid) {
 		t.Fatalf("setgid Entrypoint = %v, want %v", got, wantSetgid)
 	}
@@ -3155,7 +3152,7 @@ func TestScratchMigrationPreservesModeSticky(t *testing.T) {
 	if len(helperConfigs) != 2 {
 		t.Fatalf("expected 2 helper runs (0777 -> 1777, then cache hit), got %d", len(helperConfigs))
 	}
-	wantSticky := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:1000:1000:1777"}
+	wantSticky := []string{scratchMigrateImageBinary, "--migrate-scratch", "/scratch-0:1000:1000:1777"}
 	if got := helperConfigs[1]["Entrypoint"].([]string); !reflect.DeepEqual(got, wantSticky) {
 		t.Fatalf("sticky Entrypoint = %v, want %v", got, wantSticky)
 	}
@@ -3721,7 +3718,7 @@ func TestPrepareScratchVolumesRevertFromDeclaredOwnerReconcilesDescendants(t *te
 				return &DockerResponse{Status: 200, Body: map[string]any{"StatusCode": 1}}, true, nil
 			}
 			lastEp := helperConfigs[len(helperConfigs)-1]["Entrypoint"].([]string)
-			if len(lastEp) < 3 || lastEp[0] != scratchMigrateContainerPath || lastEp[1] != "--migrate-scratch" {
+			if len(lastEp) < 3 || lastEp[0] != scratchMigrateImageBinary || lastEp[1] != "--migrate-scratch" {
 				return &DockerResponse{Status: 200, Body: map[string]any{"StatusCode": 1}}, true, nil
 			}
 			localSpec := strings.ReplaceAll(lastEp[2], "/scratch-0", volDir)
@@ -3774,7 +3771,7 @@ func TestPrepareScratchVolumesRevertFromDeclaredOwnerReconcilesDescendants(t *te
 		t.Fatalf("expected 2 helper runs, got %d", len(helperConfigs))
 	}
 	revertEp := helperConfigs[1]["Entrypoint"].([]string)
-	wantRevertEp := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:1000:1000:0755"}
+	wantRevertEp := []string{scratchMigrateImageBinary, "--migrate-scratch", "/scratch-0:1000:1000:0755"}
 	if !reflect.DeepEqual(revertEp, wantRevertEp) {
 		t.Fatalf("revert Entrypoint = %v, want recursive %v (no :root)", revertEp, wantRevertEp)
 	}
@@ -4161,7 +4158,7 @@ func TestPrepareScratchVolumesLegacyMigratedWithoutMarkerReconcilesRecursively(t
 	if !markerExistedBeforeMutate {
 		t.Fatal("expected migration intent marker to be persisted BEFORE helper mutated descendants")
 	}
-	wantRecursive := []string{scratchMigrateContainerPath, "--migrate-scratch", "/scratch-0:1000:1000:0755"}
+	wantRecursive := []string{scratchMigrateImageBinary, "--migrate-scratch", "/scratch-0:1000:1000:0755"}
 	if len(entrypoints) != 1 || !reflect.DeepEqual(entrypoints[0], wantRecursive) {
 		t.Fatalf("first entrypoint = %v, want recursive %v", entrypoints, wantRecursive)
 	}

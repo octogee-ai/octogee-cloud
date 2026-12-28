@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	scratchMigrateContainerPath     = "/.octogee-migrate-scratch"
-	defaultScratchMigrateHostBinary = "/usr/local/bin/octogee-vm-gateway-agent"
-	maxScratchMigrationPasses       = 3
+	scratchMigrateContainerPath = "/.octogee-migrate-scratch"
+	// The helper runs from the agent's own image, which installs the agent here.
+	scratchMigrateImageBinary = "/usr/local/bin/octogee-vm-gateway-agent"
+	maxScratchMigrationPasses = 3
 	// Linux UIDs and GIDs are unsigned 32-bit integers, and 0xffffffff (-1) is
 	// reserved by chown(2)/fchown(2) to mean "leave unchanged".
 	maxScratchID uint64 = math.MaxUint32 - 1
@@ -549,26 +550,18 @@ type PrepareScratchInput struct {
 	ReadyCache              *ScratchPermissionCache
 }
 
+// resolveScratchMigrateHostBinary returns the Docker host path to bind-mount as
+// the helper's migration binary, or "" when the helper uses its image's own.
+// The agent runs in a container, so only a configured path can name a host file.
 func resolveScratchMigrateHostBinary(configured string) (string, error) {
-	if p := strings.TrimSpace(configured); p != "" {
-		if !filepath.IsAbs(p) || strings.Contains(p, ":") {
-			return "", fmt.Errorf("invalid scratch migration binary path %q: must be an absolute path without ':'", p)
-		}
-		return filepath.Clean(p), nil
+	p := strings.TrimSpace(configured)
+	if p == "" {
+		return "", nil
 	}
-	if runtime.GOOS == "linux" {
-		if exe, err := os.Executable(); err == nil && exe != "" {
-			if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil && resolved != "" {
-				exe = resolved
-			}
-			if !strings.Contains(exe, ":") {
-				if info, serr := os.Stat(exe); serr == nil && info.Mode().IsRegular() {
-					return filepath.Clean(exe), nil
-				}
-			}
-		}
+	if !filepath.IsAbs(p) || strings.Contains(p, ":") {
+		return "", fmt.Errorf("invalid scratch migration binary path %q: must be an absolute path without ':'", p)
 	}
-	return defaultScratchMigrateHostBinary, nil
+	return filepath.Clean(p), nil
 }
 
 func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error {
@@ -717,7 +710,11 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 		capAdd = []string{"CHOWN", "FOWNER"}
 	} else {
 		entrypoint = make([]string, 0, len(names)+2)
-		entrypoint = append(entrypoint, scratchMigrateContainerPath, "--migrate-scratch")
+		migrateBinary := scratchMigrateImageBinary
+		if migrateHostBin != "" {
+			migrateBinary = scratchMigrateContainerPath
+		}
+		entrypoint = append(entrypoint, migrateBinary, "--migrate-scratch")
 		binds = make([]string, 0, len(names)+1)
 		for i, name := range names {
 			uid, gid := 1000, 1000
@@ -738,7 +735,9 @@ func PrepareScratchVolumes(ctx context.Context, input PrepareScratchInput) error
 			entrypoint = append(entrypoint, spec)
 			binds = append(binds, fmt.Sprintf("%s:%s", name, target))
 		}
-		binds = append(binds, fmt.Sprintf("%s:%s:ro", migrateHostBin, scratchMigrateContainerPath))
+		if migrateHostBin != "" {
+			binds = append(binds, fmt.Sprintf("%s:%s:ro", migrateHostBin, scratchMigrateContainerPath))
+		}
 		capAdd = []string{"CHOWN", "FOWNER", "DAC_READ_SEARCH", "FSETID"}
 	}
 	config := map[string]any{
