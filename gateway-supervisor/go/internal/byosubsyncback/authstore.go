@@ -48,6 +48,10 @@ function parseJsonCell(raw) {
   }
 }
 
+function cellText(raw) {
+  return typeof raw === 'string' && raw.length > 0 ? raw : null;
+}
+
 function openHardenedDatabase(dbPath, readOnly = false) {
   const db = readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
   db.exec('PRAGMA busy_timeout = ' + BUSY_TIMEOUT_MS + ';');
@@ -98,7 +102,7 @@ function readSharedCell(dbPath, stateKey) {
   }
   try {
     const row = db.prepare('SELECT value_json AS v FROM config_machine_state WHERE state_key = ?').get(stateKey);
-    return parseJsonCell(row?.v);
+    return cellText(row?.v);
   } catch {
     return null;
   } finally {
@@ -117,7 +121,7 @@ function readJsonRow(agentDir, table, column, keyColumn) {
   }
   try {
     const row = db.prepare('SELECT ' + column + ' AS v FROM ' + table + ' WHERE ' + keyColumn + ' = ?').get(PRIMARY_ROW_KEY);
-    return parseJsonCell(row?.v);
+    return cellText(row?.v);
   } catch {
     return null;
   } finally {
@@ -164,11 +168,11 @@ if (op === 'sharedUsable') {
 } else if (op === 'readStore' || op === 'readAgentStore') {
   const shared = op === 'readStore' ? sharedStateDbPath(arg) : null;
   const val = shared ? readSharedCell(shared, SHARED_STORE_STATE_KEY) : readJsonRow(arg, 'auth_profile_store', 'store_json', 'store_key');
-  process.stdout.write(JSON.stringify({ data: val === null ? null : JSON.stringify(val) }));
+  process.stdout.write(JSON.stringify({ data: val }));
 } else if (op === 'readState' || op === 'readAgentState') {
   const shared = op === 'readState' ? sharedStateDbPath(arg) : null;
   const val = shared ? readSharedCell(shared, SHARED_STATE_STATE_KEY) : readJsonRow(arg, 'auth_profile_state', 'state_json', 'state_key');
-  process.stdout.write(JSON.stringify({ data: val === null ? null : JSON.stringify(val) }));
+  process.stdout.write(JSON.stringify({ data: val }));
 } else if (op === 'writeStore' || op === 'writeAgentStore') {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);

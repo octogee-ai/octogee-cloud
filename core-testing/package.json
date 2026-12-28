@@ -1,7 +1,7 @@
 {
   "name": "@octogee/core-testing",
   "version": "1.0.0",
-  "description": "Test helpers for code built on @octogee/core: an in-memory platform state store, scheduler custody fakes and Admin API route harnesses.",
+  "description": "Test helpers for code built on @octogee/core: an in-memory platform state store.",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -12,19 +12,12 @@
     "./journal-store": {
       "types": "./dist/journal-store.d.ts",
       "default": "./dist/journal-store.js"
-    },
-    "./cron-custody": {
-      "types": "./dist/cron-custody.d.ts",
-      "default": "./dist/cron-custody.js"
     }
   },
   "typesVersions": {
     "*": {
       "journal-store": [
         "dist/journal-store.d.ts"
-      ],
-      "cron-custody": [
-        "dist/cron-custody.d.ts"
       ]
     }
   },

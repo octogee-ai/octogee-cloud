@@ -164,8 +164,8 @@ const helmShow = args => spawnSync(HELM, args, { encoding: "utf8" });
 export function chartVersionExists(name, version, show = helmShow) {
   const result = show(["show", "chart", `oci://${CHART_REGISTRY}/${name}`, "--version", version]);
   if (result.status === 0) return true;
-  if (/not found|manifest unknown|denied: requested access to the resource is denied/i.test(result.stderr ?? "")) return false;
-  throw new Error(`helm show chart ${name} ${version} failed:\n${result.stderr}`);
+  if (/not found|manifest unknown/i.test(result.stderr ?? "")) return false;
+  throw new Error(`helm show chart ${name} ${version} failed. The registry also denies access to a chart that was never published: push the first version of a new chart by hand.\n${result.stderr}`);
 }
 
 export function publishCharts({ out, exists = chartVersionExists, helm = args => run(HELM, args, { stdio: "inherit" }) }) {

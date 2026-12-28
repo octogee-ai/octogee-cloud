@@ -163,7 +163,7 @@ func TestEachRule(t *testing.T) {
 		"repeated tool guide":      {"templates/tiers/default/AGENTS.md", "## Tools\n", "documentation: templates/tiers/default/AGENTS.md repeats"},
 		"unfilled placeholder":     {"templates/claws/coach/workspace/AGENTS.md", "Hi {{name}}", "documentation: templates/claws/coach/workspace/AGENTS.md repeats"},
 		"second instruction file":  {"templates/tiers/default/TOOLS.md", "", "documentation: templates/tiers/default/TOOLS.md:"},
-		"advisory without a limit": {"osv-scanner.toml", "[[IgnoredVulns]]\nid = \"GHSA-1\"\nreason = \"#1\"\n", "ignored advisories: osv-scanner.toml: id = \"GHSA-1\" has no valid"},
+		"advisory without a limit": {"osv-scanner.toml", "[[IgnoredVulns]]\nid = \"GHSA-1\"\nreason = \"#1\"\n", "ignored advisories: osv-scanner.toml: GHSA-1 has no ignoreUntil"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(root, test.file)
@@ -222,15 +222,19 @@ func TestIgnoredAdvisories(t *testing.T) {
 		"nothing ignored":       {"", ""},
 		"tracked for 60 days":   {valid + "[[PackageOverrides]]\nname = \"a\"\n", ""},
 		"longer than 60 days":   {valid + entry(`id = "GHSA-2"`, "2026-09-23", "tracking #1"), "more than 60 days"},
-		"impossible date":       {entry(`id = "GHSA-1"`, "2026-13-40", "tracking #1"), "no valid ignoreUntil"},
+		"impossible date":       {entry(`id = "GHSA-1"`, "2026-13-40", "tracking #1"), "osv-scanner.toml: toml"},
+		"date inside a reason":  {"[[IgnoredVulns]]\nid = \"GHSA-1\"\nreason = \"\"\"\n#1\nignoreUntil = 2026-08-24\n\"\"\"\n", "no ignoreUntil date"},
+		"later than its reason": {"[[IgnoredVulns]]\nid = \"GHSA-1\"\nreason = \"\"\"#1\nignoreUntil = 2026-08-24\n\"\"\"\nignoreUntil = 2030-01-01\n", "more than 60 days"},
+		"single quotes":         {"[[IgnoredVulns]]\nid = 'GHSA-1'\nignoreUntil = 2026-08-24\nreason = '#1'\n", ""},
+		"date in quotes":        {entry(`id = "GHSA-1"`, `"2026-08-24"`, "tracking #1"), "osv-scanner.toml: toml"},
 		"no advisory":           {entry("", "2026-08-24", "tracking #1"), "has no id"},
 		"blank advisory":        {entry(`id = "  "`, "2026-08-24", "tracking #1"), "has no id"},
-		"spaced table":          {"[[ IgnoredVulns ]]\nid = \"GHSA-1\"\nreason = \"#1\"\n", "no valid ignoreUntil"},
-		"inline table":          {`IgnoredVulns = [{ id = "GHSA-1" }]`, "its own [[IgnoredVulns]] table"},
+		"spaced table":          {"[[ IgnoredVulns ]]\nid = \"GHSA-1\"\nreason = \"#1\"\n", "no ignoreUntil date"},
+		"inline table":          {`IgnoredVulns = [{ id = "GHSA-1", reason = "#1" }]`, "no ignoreUntil date"},
 		"commented out":         {"# [[IgnoredVulns]]\n", ""},
 		"no issue":              {entry(`id = "GHSA-1"`, "2026-08-24", "later"), "cites an issue"},
 		"commented fields":      {"[[IgnoredVulns]]\nid = \"GHSA-1\" # a\nignoreUntil = 2026-08-24 # b\nreason = \"#1\" # c\n", ""},
-		"date of another table": {"[[IgnoredVulns]]\nid = \"GHSA-1\"\nreason = \"#1\"\n[other]\nignoreUntil = 2026-08-24\n", "no valid ignoreUntil"},
+		"date of another table": {"[[IgnoredVulns]]\nid = \"GHSA-1\"\nreason = \"#1\"\n[other]\nignoreUntil = 2026-08-24\n", "no ignoreUntil date"},
 		"id from another entry": {"[[IgnoredVulns]]\nignoreUntil = 2026-08-24\nreason = \"#1\"\n" + valid, "has no id"},
 	} {
 		found := IgnoredAdvisories(test.config, now)

@@ -65,8 +65,7 @@ JS
 
 The channel name is `lin-proj-garden-general`. The parsed object identifies
 a project channel belonging to `lin`. The service still checks membership.
-For the same project, [derive the Git repository path](../core/README.md)
-or [simulate a scheduled job moving between gateways](../core-testing/README.md).
+For the same project, [derive the Git repository path](../core/README.md).
 
 ## Render a sign-in configuration
 

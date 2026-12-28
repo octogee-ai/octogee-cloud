@@ -228,18 +228,21 @@ func TestScan(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.Symlink("../octogee-test/config", filepath.Join(root, "docs/config")); err != nil {
+		t.Fatal(err)
+	}
 	files, hits, err := Scan(root)
-	if err != nil || files != 3 || !slices.Equal(hits, []Hit{{"docs/chart.svg", 2, "price", "$5"}}) {
+	if err != nil || files != 4 || !slices.Equal(hits, []Hit{{"docs/chart.svg", 2, "price", "$5"}, {"docs/config", 1, "TEST environment identity", "octogee-test"}}) {
 		t.Fatalf("%d files, hits %v, error %v", files, hits, err)
 	}
-	if got, want := Refusal(hits), "publish refused by the deny list (1 hits):\n  docs/chart.svg:2 price: \"$5\""; got != want {
+	if got, want := Refusal(hits), "publish refused by the deny list (2 hits):\n  docs/chart.svg:2 price: \"$5\"\n  docs/config:1 TEST environment identity: \"octogee-test\""; got != want {
 		t.Errorf("refusal %q, want %q", got, want)
 	}
 	link := filepath.Join(t.TempDir(), "tree")
 	if err := os.Symlink(root, link); err != nil {
 		t.Fatal(err)
 	}
-	if files, linked, err := Scan(link); err != nil || files != 3 || !slices.Equal(linked, hits) {
+	if files, linked, err := Scan(link); err != nil || files != 4 || !slices.Equal(linked, hits) {
 		t.Errorf("through a link: %d files, hits %v, error %v", files, linked, err)
 	}
 	images := t.TempDir()

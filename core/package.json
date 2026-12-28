@@ -57,10 +57,6 @@
       "types": "./dist/isolated-prelaunch.d.ts",
       "default": "./dist/isolated-prelaunch.js"
     },
-    "./operator-isolated-gateway": {
-      "types": "./dist/operator-isolated-gateway.d.ts",
-      "default": "./dist/operator-isolated-gateway.js"
-    },
     "./gateway-runtime-restart": {
       "types": "./dist/gateway-runtime-restart.d.ts",
       "default": "./dist/gateway-runtime-restart.js"
@@ -73,21 +69,9 @@
       "types": "./dist/parked-gateway-prewarm.d.ts",
       "default": "./dist/parked-gateway-prewarm.js"
     },
-    "./isolated-gateway-lifecycle": {
-      "types": "./dist/isolated-gateway-lifecycle/index.d.ts",
-      "default": "./dist/isolated-gateway-lifecycle/index.js"
-    },
-    "./placement-automation-handoff": {
-      "types": "./dist/placement-automation-handoff.d.ts",
-      "default": "./dist/placement-automation-handoff.js"
-    },
     "./placement-automation-owner": {
       "types": "./dist/placement-automation-owner.d.ts",
       "default": "./dist/placement-automation-owner.js"
-    },
-    "./placement-migrations": {
-      "types": "./dist/placement-migrations.d.ts",
-      "default": "./dist/placement-migrations.js"
     },
     "./normal-fleet-mutation": {
       "types": "./dist/normal-fleet-mutation.d.ts",
@@ -189,22 +173,6 @@
       "types": "./dist/resolve-deployment-target.d.ts",
       "default": "./dist/resolve-deployment-target.js"
     },
-    "./user-migration-v2": {
-      "types": "./dist/user-migration-v2.d.ts",
-      "default": "./dist/user-migration-v2.js"
-    },
-    "./fleet-migration": {
-      "types": "./dist/fleet-migration.d.ts",
-      "default": "./dist/fleet-migration.js"
-    },
-    "./fleet-migration-client": {
-      "types": "./dist/fleet-migration-client.d.ts",
-      "default": "./dist/fleet-migration-client.js"
-    },
-    "./scheduler-custody": {
-      "types": "./dist/scheduler-custody.d.ts",
-      "default": "./dist/scheduler-custody.js"
-    },
     "./fleet-operation-lock": {
       "types": "./dist/fleet-operation-lock.d.ts",
       "default": "./dist/fleet-operation-lock.js"
@@ -213,21 +181,9 @@
       "types": "./dist/fleet-signature.d.ts",
       "default": "./dist/fleet-signature.js"
     },
-    "./fleet-state": {
-      "types": "./dist/fleet-state.d.ts",
-      "default": "./dist/fleet-state.js"
-    },
     "./placement-refusal": {
       "types": "./dist/placement-refusal.d.ts",
       "default": "./dist/placement-refusal.js"
-    },
-    "./fleet-state-sections": {
-      "types": "./dist/fleet-state-sections.d.ts",
-      "default": "./dist/fleet-state-sections.js"
-    },
-    "./shared-gateway-roll-recovery": {
-      "types": "./dist/shared-gateway-roll-recovery.d.ts",
-      "default": "./dist/shared-gateway-roll-recovery.js"
     },
     "./gateway-device-identity": {
       "types": "./dist/gateway-device-identity.d.ts",
@@ -297,10 +253,6 @@
       "types": "./dist/workspace-slugs.d.ts",
       "default": "./dist/workspace-slugs.js"
     },
-    "./provisioner-platform-state": {
-      "types": "./dist/provisioner-platform-state.d.ts",
-      "default": "./dist/provisioner-platform-state.js"
-    },
     "./crew": {
       "types": "./dist/crew.d.ts",
       "default": "./dist/crew.js"
@@ -357,10 +309,6 @@
       "types": "./dist/workspace-manifest.d.ts",
       "default": "./dist/workspace-manifest.js"
     },
-    "./gateway-release-append": {
-      "types": "./dist/gateway-release-append.d.ts",
-      "default": "./dist/gateway-release-append.js"
-    },
     "./shared-gateway-pool-read": {
       "types": "./dist/shared-gateway-pool-read.d.ts",
       "default": "./dist/shared-gateway-pool-read.js"
@@ -380,10 +328,6 @@
     "./gateway-restart-probe": {
       "types": "./dist/gateway-restart-probe.d.ts",
       "default": "./dist/gateway-restart-probe.js"
-    },
-    "./shared-source-recovery": {
-      "types": "./dist/shared-source-recovery.d.ts",
-      "default": "./dist/shared-source-recovery.js"
     },
     "./auth-profile-store": {
       "types": "./dist/auth-profile-store.d.ts",
@@ -549,29 +493,11 @@
       "resolve-deployment-target": [
         "dist/resolve-deployment-target.d.ts"
       ],
-      "user-migration-v2": [
-        "dist/user-migration-v2.d.ts"
-      ],
-      "fleet-migration": [
-        "dist/fleet-migration.d.ts"
-      ],
-      "fleet-migration-client": [
-        "dist/fleet-migration-client.d.ts"
-      ],
-      "scheduler-custody": [
-        "dist/scheduler-custody.d.ts"
-      ],
       "fleet-operation-lock": [
         "dist/fleet-operation-lock.d.ts"
       ],
       "fleet-signature": [
         "dist/fleet-signature.d.ts"
-      ],
-      "fleet-state": [
-        "dist/fleet-state.d.ts"
-      ],
-      "shared-gateway-roll-recovery": [
-        "dist/shared-gateway-roll-recovery.d.ts"
       ],
       "gateway-device-identity": [
         "dist/gateway-device-identity.d.ts"
@@ -624,9 +550,6 @@
       "workspace-slugs": [
         "dist/workspace-slugs.d.ts"
       ],
-      "provisioner-platform-state": [
-        "dist/provisioner-platform-state.d.ts"
-      ],
       "crew": [
         "dist/crew.d.ts"
       ],
@@ -665,9 +588,6 @@
       ],
       "workspace-manifest": [
         "dist/workspace-manifest.d.ts"
-      ],
-      "gateway-release-append": [
-        "dist/gateway-release-append.d.ts"
       ],
       "shared-gateway-pool-read": [
         "dist/shared-gateway-pool-read.d.ts"
@@ -772,7 +692,6 @@
   "devDependencies": {
     "@google-cloud/kms": "^6.5.0",
     "@octogee/core-testing": "workspace:*",
-    "firebase-admin": "^14.6.0",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   },
