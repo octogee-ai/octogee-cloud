@@ -6,7 +6,6 @@
     "core/src/user-lifecycle.ts::_resetInFlightUidsForTests"
   ],
   "ruleB": {
-    "gateway-supervisor/go/internal/sysconfig/tool_lists_test.go": 1,
-    "scripts/__tests__/ci-check-packages.spec.ts": 1
+    "gateway-supervisor/go/internal/sysconfig/tool_lists_test.go": 1
   }
 }
