@@ -8,21 +8,10 @@ const LINUX_HOST_SPECS = [
 ];
 
 const PRODUCT_CHECKOUT_SPECS = [
-  "__tests__/image-fingerprint-reuse.spec.ts",
   "__tests__/platform-boundary.spec.ts",
 ];
 
-const STANDALONE_PLATFORM_SPECS = [
-  "__tests__/firebase-reach.spec.ts",
-];
-
-const GIT_CHECKOUT_SPECS = [
-  "__tests__/component-imports.spec.ts",
-  "__tests__/publish-plugin.spec.ts",
-];
-
 const insideProductCheckout = existsSync(path.resolve(__dirname, "../../product"));
-const insideGitCheckout = existsSync(path.resolve(__dirname, "../.git"));
 
 export default defineConfig({
   resolve: {
@@ -36,8 +25,7 @@ export default defineConfig({
       ...configDefaults.exclude,
       "**/*.emulator.spec.ts",
       ...(process.platform === "linux" ? [] : LINUX_HOST_SPECS),
-      ...(insideProductCheckout ? STANDALONE_PLATFORM_SPECS : PRODUCT_CHECKOUT_SPECS),
-      ...(insideGitCheckout ? [] : GIT_CHECKOUT_SPECS),
+      ...(insideProductCheckout ? [] : PRODUCT_CHECKOUT_SPECS),
     ],
     setupFiles: ["./test-setup/deployment-targets.ts", "./test-setup/user-entitlements.ts", "./test-setup/loopback-listen.ts"],
     // Operator-tooling specs spawn real subprocesses (kubectl shims, tsx

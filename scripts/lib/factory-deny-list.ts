@@ -1,4 +1,8 @@
-export const DENY_LIST_MODULE = "scripts/lib/factory-deny-list.ts";
+export const DENY_LIST_MODULES: readonly string[] = [
+  "scripts/lib/factory-deny-list.ts",
+  "scripts/go/internal/denylist/denylist.go",
+  "scripts/go/internal/denylist/denylist_test.go",
+];
 
 export interface DenyRule {
   name: string;
@@ -175,7 +179,7 @@ function rulesFor(file: string): readonly DenyRule[] {
 export function denyListHits(files: ReadonlyMap<string, string>): DenyHit[] {
   const hits: DenyHit[] = [];
   for (const [file, content] of files) {
-    if (file === DENY_LIST_MODULE || isTestFile(file)) continue;
+    if (DENY_LIST_MODULES.includes(file) || isTestFile(file)) continue;
     const rules = rulesFor(file);
     content.split("\n").forEach((text, index) => {
       const reported = new Set<string>();

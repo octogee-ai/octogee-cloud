@@ -117,7 +117,7 @@ build-info for core, Codex, Parallel and Mattermost alike.
 - Build main's "Stage the pinned OpenClaw build" step runs `fetch-release.mjs`,
   which refuses a pin without full hashes or whose object names do not match
   them, and refuses a downloaded archive whose SHA-256 differs from the pin.
-  `scripts/__tests__/openclaw-release.spec.ts` covers those refusals.
+  `scripts/go/openclaw/release_test.go` covers those refusals.
 - The gateway base image build (`gateway/Dockerfile.base`) installs the staged
   archives and fails unless the bundled Codex and Parallel plugins install from
   the staged OpenClaw package and carry its version.
@@ -366,7 +366,7 @@ state-store admission and second-write seal stability on PostgreSQL 16.
 to emit and compiler-verify the self-contained `@octogee/openclaw-plugin-types`
 declaration package (`gateway/openclaw-plugin-types/`), publishing `exports` and
 `typesVersions` for `openclaw/plugin-sdk` and every `openclaw/plugin-sdk/*`
-subpath consumed by Octogee gateway extensions. `scripts/__tests__/openclaw-plugin-types.spec.ts`
+subpath consumed by Octogee gateway extensions. `scripts/go/openclaw/extensions_test.go`
 verifies manifest digests, subpath coverage, and strict `tsc --noEmit` consumer
 compilation against the emitted declarations.
 
