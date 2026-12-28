@@ -2146,12 +2146,20 @@ func TestVolumeOwnerIDsAllConsumerCombinations(t *testing.T) {
 				if posixAnyBits(dUID, dGID, dGroups, geUID, geGID, geDirMode, 0o7) || posixAnyBits(dUID, dGID, dGroups, geUID, geGID, geFileMode, 0o7) {
 					t.Fatalf("mask=%03b desktop-node (%d:%d groups=%v) leaked access to gw-edge-only (%d:%d)", mask, dUID, dGID, dGroups, geUID, geGID)
 				}
-				if binds := strings.Join(*plan.Services[1].Config.HostConfig.Binds, ","); strings.Contains(binds, "Documents") {
+				if binds := *plan.Services[1].Config.HostConfig.Binds; bindsReach(binds, "/srv/octogee/desktop-home/Documents") {
 					t.Fatalf("mask=%03b gateway-edge received Documents: %s", mask, binds)
 				}
 			}
 		}
 	}
+}
+
+// bindsReach reports whether a bind mounts the path, a parent of it or something inside it.
+func bindsReach(binds []string, path string) bool {
+	return slices.ContainsFunc(binds, func(bind string) bool {
+		host, _, _ := strings.Cut(bind, ":")
+		return host == path || strings.HasPrefix(path, host+"/") || strings.HasPrefix(host, path+"/")
+	})
 }
 
 type hookedAgentFs struct {
@@ -2762,7 +2770,7 @@ func TestEnsureVolumesMigratesEmptyDirAndSharedDocuments(t *testing.T) {
 		if !posixRW(deskUID, deskGID, deskGroups, gwUID, docGID, 0o660) {
 			t.Fatalf("desktop (%d:%d %v) denied rw on gateway-created 0660 file (%d:%d)", deskUID, deskGID, deskGroups, gwUID, docGID)
 		}
-		if binds := strings.Join(*plan.Services[1].Config.HostConfig.Binds, ","); strings.Contains(binds, "Documents") {
+		if binds := *plan.Services[1].Config.HostConfig.Binds; bindsReach(binds, "/srv/octogee/desktop-home/Documents") {
 			t.Fatalf("gateway-edge received Documents: %s", binds)
 		}
 
@@ -4987,6 +4995,128 @@ func TestConvergeGivesTheEdgeTheDesktopControlSecret(t *testing.T) {
 	}
 }
 
+// Docker refuses a bind in Mounts whose source the host lacks. VM images from
+// before the user split do not share /run/octogee with the agent.
+func TestConvergeStartsServicesOnAnOlderVMImage(t *testing.T) {
+	b := homeBundleFixture()
+	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+	h.docker.override = func(_ context.Context, method, reqPath string, body any, _ map[string]string) (*DockerResponse, bool, error) {
+		if method != http.MethodPost || !strings.HasPrefix(reqPath, "/containers/create") {
+			return nil, false, nil
+		}
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, true, err
+		}
+		var config struct {
+			HostConfig struct {
+				Mounts []struct{ Type, Source string }
+			}
+		}
+		if err := json.Unmarshal(raw, &config); err != nil {
+			return nil, true, err
+		}
+		for _, mount := range config.HostConfig.Mounts {
+			if mount.Type == "bind" && strings.HasPrefix(mount.Source, "/run/octogee/") {
+				return &DockerResponse{Status: 400, Body: map[string]any{"message": "bind source path does not exist: " + mount.Source}}, true, nil
+			}
+		}
+		return nil, false, nil
+	}
+	if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, CreateTokenRefresher(h.d)); err != nil {
+		t.Fatal(err)
+	}
+	if c := h.docker.containers["octogee-gateway"]; c == nil || !c.Running {
+		t.Fatalf("gateway did not start: %+v", c)
+	}
+}
+
+func TestTheGatewayOwnsItsUserClaim(t *testing.T) {
+	for _, desktop := range []string{"omarchy", "x11"} {
+		t.Run(desktop, func(t *testing.T) {
+			b := homeBundleFixture()
+			b.Desktop = strPtr(desktop)
+			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+			if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, CreateTokenRefresher(h.d)); err != nil {
+				t.Fatal(err)
+			}
+			user, _ := h.docker.containers["octogee-gateway"].Config["User"].(string)
+			home := h.d.StateRoot + "/volumes/data/.openclaw"
+			for _, path := range []string{home, home + "/" + UserClaimFile} {
+				var owner string
+				for _, call := range h.afs.chownCalls {
+					if call.path == path {
+						owner = fmt.Sprintf("%d:%d", call.uid, call.gid)
+					}
+				}
+				if owner != user {
+					t.Fatalf("%s belongs to %q, the gateway runs as %s", path, owner, user)
+				}
+			}
+		})
+	}
+}
+
+func TestConvergeRemovesTheControlSecretWithTheEdge(t *testing.T) {
+	b := homeBundleFixture()
+	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+	h.afs.files[DesktopControlSecretFile] = fakeAgentFile{content: "host-secret\n", mode: 0o400}
+	copies := func() (paths []string) {
+		for path, file := range h.afs.files {
+			if path != DesktopControlSecretFile && file.content == "host-secret\n" {
+				paths = append(paths, path)
+			}
+		}
+		return paths
+	}
+	refresher := CreateTokenRefresher(h.d)
+	state, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, refresher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(copies()) != 1 {
+		t.Fatalf("copies for the edge = %v, want one", copies())
+	}
+
+	b = homeBundleFixture()
+	b.Version = "without-edge"
+	b.Containers = slices.DeleteFunc(b.Containers, func(c GatewayVmRuntimeContainer) bool { return c.Name == "gateway-edge" })
+	for range 2 {
+		if state, err = ConvergeOnce(t.Context(), h.d, state, nil, refresher); err != nil {
+			t.Fatal(err)
+		}
+		if len(copies()) != 0 {
+			t.Fatalf("copies without an edge = %v", copies())
+		}
+	}
+}
+
+func TestNoBundleVolumeReachesTheEdgeControlSecret(t *testing.T) {
+	b := homeBundleFixture()
+	plan, err := PlanBundle(b, PlanContext{StateRoot: "/srv/octogee", InstanceID: "4242"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secretDir string
+	for _, bind := range *plan.Services[1].Config.HostConfig.Binds {
+		if host, ok := strings.CutSuffix(bind, ":"+GatewayEdgeDesktopControlSecretDir+":ro"); ok {
+			secretDir = host
+		}
+	}
+	name := secretDir[strings.LastIndex(secretDir, "/")+1:]
+	for _, kind := range []string{"identityToken", "kubernetesApi", "emptyDir"} {
+		for _, volume := range []string{name, "desktop-control-edge"} {
+			host, err := VolumeHostPath("/srv/octogee", GatewayVmRuntimeVolume{Name: volume, Kind: kind})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bindsReach([]string{host}, secretDir) {
+				t.Fatalf("%s volume %q at %s reaches the control secret at %s", kind, volume, host, secretDir)
+			}
+		}
+	}
+}
+
 func TestTokenVolumeOwnerIDsWithBothEdgeAndNonEdgeMismatchOrderIndependent(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -5646,79 +5776,84 @@ func TestTokenVolumeOwnerIDsX11ThreeWayMigrationPreservesAllConsumers(t *testing
 		}
 	}
 
-	h := newAgentHarness(nil, newAtomicClock(1_000), nil, nil, nil, "")
-	h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
-		Running: true,
-		Config:  map[string]any{"User": "999:999"},
-	}
-	h.docker.containers[ContainerName(GatewayDesktopNodeContainer)] = &fakeContainerEntry{
-		Running: true,
-		Config:  map[string]any{"User": "1000:1000"},
-	}
-	h.docker.containers["octogee-gateway-edge"] = &fakeContainerEntry{
-		Running: true,
-		Config:  map[string]any{"User": "1000:998"},
-	}
-	h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
-		if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
-			name := strings.TrimPrefix(strings.TrimSuffix(reqPath, "/json"), "/containers/")
-			h.docker.mu.Lock()
-			c, ok := h.docker.containers[name]
-			h.docker.mu.Unlock()
-			if !ok {
-				return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
+	for _, edgeUID := range []int{998, DesktopUID} {
+		t.Run(fmt.Sprintf("edge runs as %d", edgeUID), func(t *testing.T) {
+			h := newAgentHarness(nil, newAtomicClock(1_000), nil, nil, nil, "")
+			h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
+				Running: true,
+				Config:  map[string]any{"User": "999:999"},
 			}
-			return &DockerResponse{
-				Status: 200,
-				Body: map[string]any{
-					"Id":     name,
-					"State":  map[string]any{"Running": c.Running},
-					"Config": map[string]any{"User": c.Config["User"]},
-				},
-			}, true, nil
-		}
-		return nil, false, nil
-	}
+			h.docker.containers[ContainerName(GatewayDesktopNodeContainer)] = &fakeContainerEntry{
+				Running: true,
+				Config:  map[string]any{"User": "1000:1000"},
+			}
+			h.docker.containers["octogee-gateway-edge"] = &fakeContainerEntry{
+				Running: true,
+				Config:  map[string]any{"User": fmt.Sprintf("%d:%d", edgeUID, EdgeGID)},
+			}
+			h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+				if method == http.MethodGet && strings.HasPrefix(reqPath, "/containers/") && strings.HasSuffix(reqPath, "/json") && reqPath != "/containers/octo-gateway-agent/json" {
+					name := strings.TrimPrefix(strings.TrimSuffix(reqPath, "/json"), "/containers/")
+					h.docker.mu.Lock()
+					c, ok := h.docker.containers[name]
+					h.docker.mu.Unlock()
+					if !ok {
+						return &DockerResponse{Status: 404, Body: map[string]any{"message": "no such container"}}, true, nil
+					}
+					return &DockerResponse{
+						Status: 200,
+						Body: map[string]any{
+							"Id":     name,
+							"State":  map[string]any{"Running": c.Running},
+							"Config": map[string]any{"User": c.Config["User"]},
+						},
+					}, true, nil
+				}
+				return nil, false, nil
+			}
 
-	// Transition: gateway still runs at 999 while desktop (1000) and edge (1000:998) are at target X11 UIDs.
-	uid, gid, dirMode, fileMode, err := tokenVolumeOwnerIDs(t.Context(), h.d, b, "shared-tok")
-	if err != nil {
-		t.Fatalf("tokenVolumeOwnerIDs(transition): %v", err)
-	}
-	if uid != GatewayUID || gid != SharedThreeWayVolumeGID || dirMode != 0o770 || fileMode != 0o640 {
-		t.Fatalf("transition owner/mode = (%d:%d %04o/%04o), want (%d:%d 0770/0640)", uid, gid, dirMode, fileMode, GatewayUID, SharedThreeWayVolumeGID)
-	}
-	if dirMode&0o007 != 0 || fileMode&0o007 != 0 {
-		t.Fatalf("world permission bits set on shared token: dir=%04o file=%04o", dirMode, fileMode)
-	}
-	posixCanRead := func(aUID, aGID int, groups []int) bool {
-		canDir := (aUID == uid && dirMode&0o500 == 0o500) || ((aGID == gid || slices.Contains(groups, gid)) && dirMode&0o050 == 0o050)
-		canFile := (aUID == uid && fileMode&0o400 == 0o400) || ((aGID == gid || slices.Contains(groups, gid)) && fileMode&0o040 == 0o040)
-		return canDir && canFile
-	}
-	for _, actor := range []struct {
-		name   string
-		uid    int
-		gid    int
-		groups []int
-	}{
-		{name: "gateway-999", uid: GatewayUID, gid: GatewayGID},
-		{name: "desktop-1000", uid: DesktopUID, gid: DesktopGID, groups: []int{SharedThreeWayVolumeGID}},
-		{name: "edge-1000", uid: DesktopUID, gid: EdgeGID, groups: []int{SharedThreeWayVolumeGID}},
-	} {
-		if !posixCanRead(actor.uid, actor.gid, actor.groups) {
-			t.Fatalf("transition denied %s on %d:%d %04o/%04o", actor.name, uid, gid, dirMode, fileMode)
-		}
-	}
+			// Transition: gateway still runs at 999 while the desktop is at its target and the edge runs as its old or new user.
+			uid, gid, dirMode, fileMode, err := tokenVolumeOwnerIDs(t.Context(), h.d, b, "shared-tok")
+			if err != nil {
+				t.Fatalf("tokenVolumeOwnerIDs(transition): %v", err)
+			}
+			if uid != GatewayUID || gid != SharedThreeWayVolumeGID || dirMode != 0o770 || fileMode != 0o640 {
+				t.Fatalf("transition owner/mode = (%d:%d %04o/%04o), want (%d:%d 0770/0640)", uid, gid, dirMode, fileMode, GatewayUID, SharedThreeWayVolumeGID)
+			}
+			if dirMode&0o007 != 0 || fileMode&0o007 != 0 {
+				t.Fatalf("world permission bits set on shared token: dir=%04o file=%04o", dirMode, fileMode)
+			}
+			posixCanRead := func(aUID, aGID int, groups []int) bool {
+				canDir := (aUID == uid && dirMode&0o500 == 0o500) || ((aGID == gid || slices.Contains(groups, gid)) && dirMode&0o050 == 0o050)
+				canFile := (aUID == uid && fileMode&0o400 == 0o400) || ((aGID == gid || slices.Contains(groups, gid)) && fileMode&0o040 == 0o040)
+				return canDir && canFile
+			}
+			for _, actor := range []struct {
+				name   string
+				uid    int
+				gid    int
+				groups []int
+			}{
+				{name: "gateway-999", uid: GatewayUID, gid: GatewayGID},
+				{name: "desktop-1000", uid: DesktopUID, gid: DesktopGID, groups: []int{SharedThreeWayVolumeGID}},
+				{name: "edge", uid: edgeUID, gid: EdgeGID, groups: []int{SharedThreeWayVolumeGID}},
+			} {
+				if !posixCanRead(actor.uid, actor.gid, actor.groups) {
+					t.Fatalf("transition denied %s on %d:%d %04o/%04o", actor.name, uid, gid, dirMode, fileMode)
+				}
+			}
 
-	// Converged: gateway restarts at X11 DesktopUID (1000).
-	h.docker.containers["octogee-gateway"].Config["User"] = "1000:1000"
-	uid, gid, dirMode, fileMode, err = tokenVolumeOwnerIDs(t.Context(), h.d, b, "shared-tok")
-	if err != nil {
-		t.Fatalf("tokenVolumeOwnerIDs(converged): %v", err)
-	}
-	if uid != DesktopUID || gid != SharedThreeWayVolumeGID || dirMode != 0o770 || fileMode != 0o640 {
-		t.Fatalf("converged owner/mode = (%d:%d %04o/%04o), want (%d:%d 0770/0640)", uid, gid, dirMode, fileMode, DesktopUID, SharedThreeWayVolumeGID)
+			// Converged: gateway and edge restart at X11 DesktopUID (1000).
+			h.docker.containers["octogee-gateway"].Config["User"] = "1000:1000"
+			h.docker.containers["octogee-gateway-edge"].Config["User"] = "1000:998"
+			uid, gid, dirMode, fileMode, err = tokenVolumeOwnerIDs(t.Context(), h.d, b, "shared-tok")
+			if err != nil {
+				t.Fatalf("tokenVolumeOwnerIDs(converged): %v", err)
+			}
+			if uid != DesktopUID || gid != SharedThreeWayVolumeGID || dirMode != 0o770 || fileMode != 0o640 {
+				t.Fatalf("converged owner/mode = (%d:%d %04o/%04o), want (%d:%d 0770/0640)", uid, gid, dirMode, fileMode, DesktopUID, SharedThreeWayVolumeGID)
+			}
+		})
 	}
 }
 

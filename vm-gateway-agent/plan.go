@@ -437,6 +437,9 @@ func containerBinds(
 			binds = append(binds, ctx.StateRoot+"/desktop-home:/home/octo")
 		} else {
 			binds = append(binds, "/home/octo/Documents:/home/octo/Documents")
+			if ctx.DesktopAuth {
+				binds = append(binds, GatewayMirroredDesktopAuthDir+":"+GatewayHostDesktopAuthDir+":ro")
+			}
 		}
 		if bundle.OpenShell != nil {
 			openshellDir, err := OpenShellHostStateDir(ctx.StateRoot)
@@ -502,7 +505,7 @@ func gatewayRuntimeUID(bundle *GatewayVmRuntimeBundle) int {
 }
 
 func edgeDesktopControlSecretDir(stateRoot string) string {
-	return stateRoot + "/tokens/desktop-control-edge"
+	return stateRoot + "/edge-desktop-control"
 }
 
 func bundleSharesNonX11Documents(bundle *GatewayVmRuntimeBundle) bool {
@@ -530,14 +533,6 @@ func PlanContainer(bundle *GatewayVmRuntimeBundle, container GatewayVmRuntimeCon
 	mounts, err := volumeSubpathMounts(bundle, &bound, ctx)
 	if err != nil {
 		return DockerContainerSpec{}, err
-	}
-	if gatewayService && ctx.DesktopAuth && !x11Gateway {
-		mounts = append(mounts, DockerMount{
-			Type:     "bind",
-			Source:   GatewayMirroredDesktopAuthDir,
-			Target:   GatewayHostDesktopAuthDir,
-			ReadOnly: true,
-		})
 	}
 	envSlice, err := EnvFor(bundle, &container, ctx)
 	if err != nil {

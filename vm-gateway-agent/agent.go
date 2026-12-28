@@ -888,6 +888,9 @@ func tokenVolumeOwnerIDsWithPending(ctx context.Context, deps *VmAgentDeps, bund
 	// shared GID so non-mismatched co-mounting containers retain group
 	// read/traverse while the mismatched running container gets owner access.
 	if gid == SharedVolumeGID || gid == SharedThreeWayVolumeGID {
+		if nonEdgeMismatch {
+			return nonEdgeMismatchUID, gid, dirMode, fileMode, nil
+		}
 		return mismatchUID, gid, dirMode, fileMode, nil
 	}
 	// For 2-way volumes sharing via EdgeGID (998):
@@ -948,8 +951,9 @@ func reconcileAndHoldTokenOwnership(ctx context.Context, deps *VmAgentDeps, bund
 // The host owns the control secret as the desktop user, so the edge reads a
 // copy. A missing source leaves the edge without desktop control.
 func mirrorEdgeControlSecretLocked(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) error {
+	dir := edgeDesktopControlSecretDir(deps.StateRoot)
 	if !slices.ContainsFunc(bundle.Containers, func(c GatewayVmRuntimeContainer) bool { return c.Name == "gateway-edge" }) {
-		return nil
+		return deps.Fs.Remove(dir + "/secret")
 	}
 	source := deps.ControlSecretFile
 	if source == "" {
@@ -959,7 +963,6 @@ func mirrorEdgeControlSecretLocked(ctx context.Context, deps *VmAgentDeps, bundl
 	if err != nil {
 		return err
 	}
-	dir := edgeDesktopControlSecretDir(deps.StateRoot)
 	if secret == nil || strings.TrimSpace(*secret) == "" {
 		return deps.Fs.Remove(dir + "/secret")
 	}
@@ -2272,7 +2275,11 @@ func WriteBundleUserClaim(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) err
 	if err := deps.Fs.Mkdir(dir); err != nil {
 		return err
 	}
-	if err := deps.Fs.Chown(dir, AgentUID, AgentGID); err != nil {
+	uid, gid := GatewayUID, GatewayGID
+	if gatewayRuntimeUID(bundle) == DesktopUID {
+		uid, gid = DesktopUID, DesktopGID
+	}
+	if err := deps.Fs.Chown(dir, uid, gid); err != nil {
 		return err
 	}
 	raw, err := json.Marshal(claim)
@@ -2282,7 +2289,7 @@ func WriteBundleUserClaim(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) err
 	if err := deps.Fs.WriteFile(file, string(raw)+"\n", 0o600); err != nil {
 		return err
 	}
-	return deps.Fs.Chown(file, AgentUID, AgentGID)
+	return deps.Fs.Chown(file, uid, gid)
 }
 
 var prelaunchArchiveDirRe = regexp.MustCompile(`^held-([a-zA-Z0-9]{6}|[0-9]{1,10})$`)
