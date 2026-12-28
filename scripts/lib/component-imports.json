@@ -15,7 +15,6 @@
     "tests/specs/byot-sync-apply.spec.ts -> core",
     "tests/specs/dependency-update-coverage.spec.ts -> scripts",
     "tests/specs/helm-octogee-gateway-sizing.spec.ts -> shared",
-    "tests/specs/openclaw-user-template.spec.ts -> core",
     "tests/specs/openclaw-wire-core.spec.ts -> shared",
     "tests/specs/openclaw-workshop-native.spec.ts -> core",
     "tests/specs/osv-scanner-ignore-policy.spec.ts -> scripts",
