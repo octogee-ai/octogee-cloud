@@ -109,7 +109,7 @@ func TestPublishesOnlyWhatAnEarlierRunDidNot(t *testing.T) {
 	}{
 		"npm":     {packagesTool, "npm", packages, "npm error code E404", "npm error code E500", "view", "publish", "--access public --provenance", nil},
 		"dry run": {packagesTool, "npm", packages, "npm error code E404", "npm error code E500", "view", "publish", "--dry-run --tag dry-run", []string{"--dry-run"}},
-		"charts":  {chartsTool, "helm", charts, "denied: requested access to the resource is denied", "503 unavailable", "show", "push", "oci://ghcr.io/octogee-ai/octogee-cloud/charts", nil},
+		"charts":  {chartsTool, "helm", charts, "ghcr.io/octogee-ai/octogee-cloud/charts/second:0.4.0: not found", "denied: requested access to the resource is denied", "show", "push", "oci://ghcr.io/octogee-ai/octogee-cloud/charts", nil},
 	} {
 		t.Run(registry, func(t *testing.T) {
 			held := map[string]bool{"first": true}

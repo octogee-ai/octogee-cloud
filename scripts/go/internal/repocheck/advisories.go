@@ -4,18 +4,13 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/BurntSushi/toml"
 )
 
 const ignoreWindow = 60 * 24 * time.Hour
 
-var (
-	table      = regexp.MustCompile(`(?m)^\s*\[\[\s*IgnoredVulns\s*\]\]`)
-	named      = regexp.MustCompile(`(?m)^[^#\n]*IgnoredVulns`)
-	advisory   = regexp.MustCompile(`(?m)^\s*id\s*=\s*"[^"\s]+"\s*(?:#.*)?$`)
-	expiry     = regexp.MustCompile(`(?m)^\s*ignoreUntil\s*=\s*(\d{4}-\d{2}-\d{2})\s*(?:#.*)?$`)
-	issueCited = regexp.MustCompile(`(?m)^\s*reason\s*=\s*"[^"\n]*#\d+[^"\n]*"\s*(?:#.*)?$`)
-	nextTable  = regexp.MustCompile(`(?m)^\s*\[`)
-)
+var issue = regexp.MustCompile(`#\d+`)
 
 func ignoredAdvisories(r Repository) ([]string, error) {
 	source, err := r.read("osv-scanner.toml")
@@ -26,29 +21,30 @@ func ignoredAdvisories(r Repository) ([]string, error) {
 }
 
 // IgnoredAdvisories returns the scanner exceptions that name no advisory or issue, or that do not expire within 60 days.
-func IgnoredAdvisories(config string, now time.Time) []string {
-	var problems []string
-	entries := table.Split(config, -1)[1:]
-	if len(named.FindAllString(config, -1)) != len(entries) {
-		problems = append(problems, "osv-scanner.toml: write each ignored advisory as its own [[IgnoredVulns]] table")
+func IgnoredAdvisories(source string, now time.Time) []string {
+	var config struct {
+		IgnoredVulns []struct {
+			ID          string    `toml:"id"`
+			IgnoreUntil time.Time `toml:"ignoreUntil"`
+			Reason      string    `toml:"reason"`
+		}
 	}
-	for _, entry := range entries {
-		entry = nextTable.Split(entry, 2)[0]
-		name := strings.TrimSpace(advisory.FindString(entry))
+	if _, err := toml.Decode(source, &config); err != nil {
+		return []string{"osv-scanner.toml: " + err.Error()}
+	}
+	var problems []string
+	for _, entry := range config.IgnoredVulns {
+		name := strings.TrimSpace(entry.ID)
 		if name == "" {
 			name = "an ignored advisory"
 			problems = append(problems, "osv-scanner.toml: "+name+" has no id")
 		}
-		if !issueCited.MatchString(entry) {
+		if !issue.MatchString(entry.Reason) {
 			problems = append(problems, "osv-scanner.toml: "+name+" has no reason that cites an issue, such as #1234")
 		}
-		var until time.Time
-		if date := expiry.FindStringSubmatch(entry); date != nil {
-			until, _ = time.Parse(time.DateOnly, date[1])
-		}
-		if until.IsZero() {
-			problems = append(problems, "osv-scanner.toml: "+name+" has no valid ignoreUntil date")
-		} else if until.After(now.Add(ignoreWindow)) {
+		if entry.IgnoreUntil.IsZero() {
+			problems = append(problems, "osv-scanner.toml: "+name+" has no ignoreUntil date")
+		} else if entry.IgnoreUntil.Format(time.DateOnly) > now.Add(ignoreWindow).Format(time.DateOnly) {
 			problems = append(problems, "osv-scanner.toml: "+name+" is ignored for more than 60 days")
 		}
 	}
