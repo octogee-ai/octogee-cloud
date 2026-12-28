@@ -310,9 +310,9 @@ same user-facing API as any other client.
 For an external OIDC issuer, set `octogee-api.oidc.issuer`, `.audience`, and
 `.jwksUri` in the Helm values. The [OIDC verifier](../platform-api/go/internal/middleware/user_oidc.go)
 checks signed ID tokens and uses the subject (`sub`) as the platform UID, so
-provision the account under that UID. Opaque Mattermost tokens still use the
-Mattermost adapter. An application using OIDC supplies its own browser sign-in
-flow. Operator sign-in for Fleet uses a [separate identity interface](../core/src/identity-provider.ts).
+provision the account under that UID. With an issuer configured the API accepts
+only its ID tokens and refuses Mattermost sessions and personal access tokens.
+An application using OIDC supplies its own browser sign-in flow. Operator sign-in for Fleet uses a [separate identity interface](../core/src/identity-provider.ts).
 
 ## Replaceable parts
 

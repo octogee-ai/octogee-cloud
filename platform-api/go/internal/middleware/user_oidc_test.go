@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1184,5 +1185,173 @@ func TestUserVerifierFromEnvInvokesOnAccountRevoked(t *testing.T) {
 		if evicted[i] != want[i] {
 			t.Fatalf("evicted[%d]=%q, want %q (all=%v)", i, evicted[i], want[i], evicted)
 		}
+	}
+}
+
+func chatSessionFixture(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	accounts := map[string]string{
+		"Bearer session-lin":      `{"id":"chat-lin","delete_at":0}`,
+		"Bearer session-closed":   `{"id":"chat-closed","delete_at":0}`,
+		"Bearer session-stranger": `{"id":"chat-stranger","delete_at":0}`,
+		"Bearer session-deleted":  `{"id":"chat-lin","delete_at":1700000000000}`,
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if outage, failing := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer chat-answers-"); failing {
+			if status, err := strconv.Atoi(outage); err == nil {
+				w.WriteHeader(status)
+			}
+			_, _ = w.Write([]byte("<html>bad gateway</html>"))
+			return
+		}
+		account, known := accounts[r.Header.Get("Authorization")]
+		if r.URL.Path != "/api/v4/users/me" || !known {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(account))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &calls
+}
+
+func chatUserLookup(_ context.Context, chatUserID string) (*platformstate.PlatformUserRecord, error) {
+	slug, role := "ws-lin", "admin"
+	switch chatUserID {
+	case "chat-lin":
+		return &platformstate.PlatformUserRecord{UID: "lin", Slug: &slug, Role: &role}, nil
+	case "chat-closed":
+		return &platformstate.PlatformUserRecord{UID: "closed", AccountLifecycle: &platformstate.AccountLifecycle{Status: "deactivated"}}, nil
+	}
+	return nil, nil
+}
+
+func bearerStatus(verifier TokenVerifier, token string) int {
+	protected := RequireAuthenticatedUser(verifier, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	protected.ServeHTTP(rec, req)
+	return rec.Code
+}
+
+func TestChatSessionIdentifiesTheUserWhenNoOIDCIssuerIsConfigured(t *testing.T) {
+	chat, calls := chatSessionFixture(t)
+	var revoked []string
+	verifier, err := NewUserVerifier(UserVerifierOptions{
+		ChatBaseURL:      chat.URL + "/",
+		LookupChatUser:   chatUserLookup,
+		OnAccountRevoked: func(_ context.Context, uid string) { revoked = append(revoked, uid) },
+	})
+	if err != nil {
+		t.Fatalf("NewUserVerifier failed: %v", err)
+	}
+
+	user, err := verifier(context.Background(), "session-lin")
+	if err != nil {
+		t.Fatalf("chat session was refused: %v", err)
+	}
+	if want := (AuthUser{UID: "lin", WorkspaceSlug: "ws-lin", IsAdmin: true}); user != want {
+		t.Fatalf("chat session identified %+v, want %+v", user, want)
+	}
+
+	for _, token := range []string{"session-closed", "session-stranger", "session-deleted", "not-a-session", "three.part.token"} {
+		if got := bearerStatus(verifier, token); got != http.StatusUnauthorized {
+			t.Errorf("%s: got HTTP %d, want 401", token, got)
+		}
+	}
+	if len(revoked) != 1 || revoked[0] != "closed" {
+		t.Fatalf("account revocation was reported for %v, want only the closed platform account", revoked)
+	}
+
+	asked := calls.Load()
+	for _, token := range []string{"session-lin\r\nX-Other: 1", "session lin", "session-lin\x00"} {
+		if _, err := verifier(context.Background(), token); !errors.Is(err, errUserCredential) {
+			t.Errorf("%q: got %v, want a refused credential", token, err)
+		}
+	}
+	if calls.Load() != asked {
+		t.Error("the chat host was asked about a token that cannot be a bearer credential")
+	}
+
+	for _, token := range []string{"chat-answers-429", "chat-answers-500", "chat-answers-503", "chat-answers-an-error-page"} {
+		if got := bearerStatus(verifier, token); got != http.StatusServiceUnavailable {
+			t.Errorf("%s: got HTTP %d, want 503 so the caller can retry", token, got)
+		}
+	}
+
+	chat.Close()
+	if got := bearerStatus(verifier, "session-lin"); got != http.StatusServiceUnavailable {
+		t.Fatalf("an unreachable chat host answered HTTP %d, want 503", got)
+	}
+}
+
+func TestUserVerifierFromEnvUsesTheChatHostOnlyWithoutAnOIDCIssuer(t *testing.T) {
+	chat, calls := chatSessionFixture(t)
+	withChatLookup := func(o *UserVerifierOptions) { o.LookupChatUser = chatUserLookup }
+	for _, name := range []string{"USER_IDENTITY_VERIFY_URL", "USER_OIDC_ISSUER", "USER_OIDC_AUDIENCE", "USER_OIDC_JWKS_URI"} {
+		t.Setenv(name, "")
+	}
+	t.Setenv("USER_OIDC_CHECK_REVOKED", "false")
+	t.Setenv("MM_INTERNAL_URL", chat.URL)
+
+	verifier, err := UserVerifierFromEnv(nil, withChatLookup)
+	if err != nil {
+		t.Fatalf("UserVerifierFromEnv failed: %v", err)
+	}
+	if user, err := verifier(context.Background(), "session-lin"); err != nil || user.UID != "lin" {
+		t.Fatalf("without an OIDC issuer the chat session gave %+v, %v", user, err)
+	}
+
+	t.Setenv("USER_OIDC_ISSUER", "https://issuer.example.test")
+	t.Setenv("USER_OIDC_AUDIENCE", "audience")
+	t.Setenv("USER_OIDC_JWKS_URI", "https://issuer.example.test/keys")
+	verifier, err = UserVerifierFromEnv(nil, withChatLookup)
+	if err != nil {
+		t.Fatalf("UserVerifierFromEnv with an OIDC issuer failed: %v", err)
+	}
+	before := calls.Load()
+	if got := bearerStatus(verifier, "session-lin"); got != http.StatusUnauthorized {
+		t.Fatalf("with an OIDC issuer the chat session answered HTTP %d, want 401", got)
+	}
+	if calls.Load() != before {
+		t.Fatal("with an OIDC issuer the chat host was still asked about the token")
+	}
+}
+
+func TestChatSessionIsNeverVouchedForByARedirectTarget(t *testing.T) {
+	var targetCalls atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chat-lin","delete_at":0}`))
+	}))
+	defer target.Close()
+	chat := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer chat.Close()
+
+	verifier, err := NewUserVerifier(UserVerifierOptions{
+		ChatBaseURL:    chat.URL,
+		LookupChatUser: chatUserLookup,
+		HTTPClient:     &http.Client{},
+	})
+	if err != nil {
+		t.Fatalf("NewUserVerifier failed: %v", err)
+	}
+	if user, err := verifier(context.Background(), "anything"); err == nil {
+		t.Fatalf("a redirect target signed the caller in as %+v", user)
+	}
+	if got := bearerStatus(verifier, "anything"); got != http.StatusServiceUnavailable {
+		t.Fatalf("a redirecting chat host answered HTTP %d, want 503", got)
+	}
+	if targetCalls.Load() != 0 {
+		t.Fatalf("the redirect target was asked %d times, want 0", targetCalls.Load())
 	}
 }
