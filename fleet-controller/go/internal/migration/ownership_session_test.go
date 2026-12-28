@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func TestRetiredLoginWithOpenSession(t *testing.T) {
+func TestPostgresRetiredLoginWithOpenSession(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("PostgreSQL fixture unavailable")

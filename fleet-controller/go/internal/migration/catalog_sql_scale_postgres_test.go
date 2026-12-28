@@ -93,7 +93,7 @@ func openScaleTestDB(t *testing.T) (*pgxpool.Pool, string) {
 	return pool, dbName
 }
 
-func TestReadOnlyRebuildGranteesBehaviorAndScale(t *testing.T) {
+func TestPostgresReadOnlyRebuildGranteesBehaviorAndScale(t *testing.T) {
 	ctx := context.Background()
 	pool, _ := openScaleTestDB(t)
 
@@ -167,6 +167,10 @@ func TestReadOnlyRebuildGranteesBehaviorAndScale(t *testing.T) {
 		t.Fatalf("batch role creation failed: %v", err)
 	}
 
+	// PostgreSQL 16 gives role creators ADMIN but not SET or INHERIT.
+	if _, err := pool.Exec(ctx, "GRANT "+schemaIdentifier(owner)+" TO CURRENT_USER WITH SET TRUE, INHERIT TRUE"); err != nil {
+		t.Fatal(err)
+	}
 	// Create schema with 25 tables (10 columns each), 5 views, and 2 sequences.
 	if _, err := pool.Exec(ctx, "CREATE SCHEMA "+schemaIdentifier(schema)+" AUTHORIZATION "+schemaIdentifier(owner)); err != nil {
 		t.Fatal(err)
