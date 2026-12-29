@@ -1378,12 +1378,6 @@ disks with the observed machine before relying on that receipt. Add `?targetSour
 to resolve the immutable target in the same response. The snapshot includes
 the customer's current Shared gateway without other customers' assignments.
 
-`POST /users/:uid/activation-lease/return` takes `{"leaseId":"…","generation":7}`.
-The journal records the operator. A matching active, serving Builder owned by
-the customer receives a normal return request (202, or 200 if already requested).
-A stale lease or mismatched allocation returns 409. Wait for placement to move
-to Shared and the Builder to park before counting a successful return.
-
 An assigned Builder can return to a replacement Shared gateway when both
 gateways verify the same full OpenClaw source revision. Each gateway must
 still match its own immutable release. Cloud checks the revision again
