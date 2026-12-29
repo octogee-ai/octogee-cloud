@@ -173,3 +173,43 @@ func TestPostgresDetachedComputerHomeCheckpoint(t *testing.T) {
 		}
 	})
 }
+
+func TestPostgresDetachedComputerOutlivesTheRetirementJournal(t *testing.T) {
+	p := newVMAdmissionPort(t)
+	ctx := t.Context()
+	p.root("shared-a", nil)
+	for name, tc := range map[string]struct {
+		journal    string
+		registered bool
+		accepted   bool
+	}{
+		"journaled":  {journal: "succeeded", accepted: true},
+		"expired":    {accepted: true},
+		"unfinished": {registered: true},
+		"failed":     {journal: "failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			slug := "gone-" + name
+			uid, gateway := p.parkedOwner(slug, "stale", nil)
+			p.isolated(gateway, uid, slug, placementRow{"desiredStatus": "retired", "retirementVersion": 1,
+				"retirementClaim": placementRow{"operationId": "retire-" + slug, "version": 1, "phase": "claimed", "claimedAt": 5}})
+			if tc.journal != "" {
+				p.check(p.db.Journal.CreateOperation(ctx, placementRow{"id": "retire-" + slug, "kind": "retire-gateway", "status": tc.journal, "createdBy": "fixture", "createdAt": 5, "completedAt": 6,
+					"steps": []any{}, "gatewayId": gateway, "input": placementRow{"gatewayId": gateway, "retirementClaimVersion": 1}}))
+			}
+			if tc.registered {
+				p.computerRuntime(gateway, nil, "gce-vm")
+			}
+			if err := DetachedComputer(ctx, p.db, p.owner(uid)); (err == nil) != tc.accepted {
+				t.Fatalf("set-aside computer: %v", err)
+			}
+			want := 409
+			if tc.accepted {
+				want = 202
+			}
+			if status, out := p.call("/users/"+uid+"/vm/replace", vmPortForce); status != want || (p.owner(uid).Fences.ComputerRecovery != nil) != tc.accepted {
+				t.Fatalf("forced replacement: %d %v, fence %v", status, out, p.owner(uid).Fences.ComputerRecovery)
+			}
+		})
+	}
+}

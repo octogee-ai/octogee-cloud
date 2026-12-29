@@ -179,6 +179,7 @@ func TestPostgresFailedUpdateLeavesARetirableComputer(t *testing.T) {
 func TestPostgresOwnerStartsAfterAFailedUpdateIsRebuilt(t *testing.T) {
 	t.Parallel()
 	f, _ := failedUpdate(t, false, bootFailed)
+	f.expiredRebuild("gw-alice-older", true)
 	f.demand()
 	if code, body := f.wake("home/prepare"); code != http.StatusConflict {
 		t.Fatalf("started on a computer whose update failed: %d %s", code, body)
@@ -232,6 +233,9 @@ func TestPostgresWaitingOwnerWithASetAsideComputerIsRebuilt(t *testing.T) {
 			}
 			f.expiredRebuild("gw-alice-older", finished)
 			f.demand()
+			if code, body := f.wake("isolated-gateway/allocate"); code != http.StatusConflict {
+				t.Fatalf("started on a computer whose update failed: %d %s", code, body)
+			}
 			op, vm := f.replace()
 			owner, err := f.db.Users.Get(t.Context(), f.uid)
 			f.check(err)
@@ -363,8 +367,29 @@ func TestPostgresForcedReplacementWaitsForTheRetirement(t *testing.T) {
 	t.Parallel()
 	f, _ := failedUpdate(t, false, bootFailed)
 	retired := f.retire("")
-	f.check(f.db.Journal.PatchOperation(t.Context(), retired.ID, map[string]any{"status": "failed"}, nil))
-	if op, vm := f.replace(); op.Status != "failed" || vm.gone || len(f.guest.events) != 0 {
+	mark := func(status string) {
+		t.Helper()
+		f.check(f.db.Journal.PatchOperation(t.Context(), retired.ID, map[string]any{"status": status}, nil))
+	}
+	mark("failed")
+	code, body := f.forceReplace()
+	owner, err := f.db.Users.Get(t.Context(), f.uid)
+	f.check(err)
+	if code != http.StatusConflict || owner.Fences.ComputerRecovery != nil {
+		t.Fatalf("accepted during an unfinished retirement: %d %s %v", code, body, owner.Fences.ComputerRecovery)
+	}
+	mark("succeeded")
+	code, body = f.forceReplace()
+	var out map[string]any
+	if err := json.Unmarshal([]byte(body), &out); err != nil || code != http.StatusAccepted {
+		t.Fatalf("forced replacement: %d %s", code, body)
+	}
+	mark("failed")
+	vm := &replacedGuest{coldVM: coldVM{f.guest}}
+	f.d.vm = vm
+	id := textField(out, "operationId")
+	f.check(f.d.advanceOperation(t.Context(), f.op(id)))
+	if op := f.op(id); op.Status != "failed" || vm.gone || len(f.guest.events) != 0 {
 		t.Fatalf("replaced during an unfinished retirement: %s %v", op.Status, f.guest.events)
 	}
 }

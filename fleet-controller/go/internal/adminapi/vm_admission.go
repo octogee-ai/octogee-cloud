@@ -236,6 +236,13 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 				}
 				parked = rt != nil && rt.VM["instanceId"] == instance
 			}
+			// The controller checks this before every step. Refuse here, so a
+			// request that can never finish does not fence the owner.
+			if q.force && old == nil && !parked && root != nil && root.RetirementClaim != nil {
+				if e := DetachedComputer(ctx, tx, u); e != nil {
+					return "", computerConflict(e.Error())
+				}
+			}
 			// A failed update can leave the gateway running with nobody on it.
 			if parked && root != nil && root.DesiredStatus == "running" {
 				running = root

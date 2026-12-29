@@ -48,12 +48,18 @@ func DetachedComputer(ctx context.Context, tx *platformstate.Store, u *platforms
 	}
 	if old != nil && old.RetirementClaim != nil {
 		claim := old.RetirementClaim
+		version := rollbackNumber(claim["version"])
+		if old.RetirementVersion == nil || int64(*old.RetirementVersion) != version || version < 1 || claim["phase"] != "claimed" || rollbackNumber(claim["claimedAt"]) < 1 {
+			return refusal
+		}
 		op, err := tx.Journal.GetOperation(ctx, asString(claim["operationId"]))
 		if err != nil {
 			return err
 		}
-		version := rollbackNumber(claim["version"])
-		if old.RetirementVersion == nil || int64(*old.RetirementVersion) != version || version < 1 || claim["phase"] != "claimed" || rollbackNumber(claim["claimedAt"]) < 1 || op == nil || op.Kind != "retire-gateway" || op.Input["gatewayId"] != id || rollbackNumber(op.Input["retirementClaimVersion"]) != version || op.Status != "succeeded" || op.CompletedAt == nil {
+		// The journal expires this entry while the owner still has the computer.
+		// Completion deletes the registration, so its absence below proves the
+		// same thing for as long as the owner stays away.
+		if op != nil && (op.Kind != "retire-gateway" || op.Input["gatewayId"] != id || rollbackNumber(op.Input["retirementClaimVersion"]) != version || op.Status != "succeeded" || op.CompletedAt == nil) {
 			return refusal
 		}
 	}
