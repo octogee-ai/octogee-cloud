@@ -104,7 +104,8 @@ func (l *LifecycleService) resumeHeldAgent(ctx context.Context, raw ConfigGetRes
 	mm := asMap(asMap(cfg["channels"])["mattermost"])
 	accounts := asMap(mm["accounts"])
 	for key := range heldAccounts {
-		if asMap(accounts[key])["enabled"] != false {
+		// Agent registration can persist before the roster adds its accounts.
+		if account, present := accounts[key]; present && asMap(account)["enabled"] != false {
 			return errFreshStore
 		}
 	}

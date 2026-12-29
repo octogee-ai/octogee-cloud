@@ -39,7 +39,8 @@ func (r *interruptedMoveRPC) ConfigApply(_ context.Context, cfg any, hash string
 	return ConfigPatchResult{OK: true}, nil
 }
 
-func TestSharedMoveResumesAfterAgentSavedBeforeReload(t *testing.T) {
+func interruptedSharedMove(t *testing.T) (*authoredMove, *interruptedMoveRPC) {
+	t.Helper()
 	m := newAuthoredMove(t)
 	if err := m.restore(t); err != nil {
 		t.Fatal(err)
@@ -52,6 +53,24 @@ func TestSharedMoveResumesAfterAgentSavedBeforeReload(t *testing.T) {
 	}
 	rpc.failOn = ""
 	rpc.stale = true
+	return m, rpc
+}
+
+func TestSharedMoveResumesWithOnlyTheAgentSaved(t *testing.T) {
+	m, rpc := interruptedSharedMove(t)
+	synctest.Test(t, func(t *testing.T) {
+		if err := m.register(t); err != nil {
+			t.Fatalf("retry before account publication: %v", err)
+		}
+	})
+	if rpc.applies != 1 {
+		t.Fatalf("saved revisions applied = %d, want 1", rpc.applies)
+	}
+	m.wantAuthored(t)
+}
+
+func TestSharedMoveResumesAfterAgentSavedBeforeReload(t *testing.T) {
+	m, rpc := interruptedSharedMove(t)
 	account := map[string]any{"enabled": false}
 	accounts := map[string]any{
 		"alice-coach":      account,
