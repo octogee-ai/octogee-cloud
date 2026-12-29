@@ -19,6 +19,10 @@ func ReplacedComputer(ctx context.Context, tx *platformstate.Store, id string, o
 	if opID == "" || id == "" || source["gatewayId"] != id || pin["homeId"] == nil || pin["homeId"] != disk["id"] {
 		return false, nil
 	}
+	if rollbackNumber(pin["bootDeletedAt"]) > 0 {
+		return true, nil
+	}
+	// Receipts of earlier versions carry no completion time.
 	op, err := tx.Journal.GetOperation(ctx, opID)
 	if err != nil {
 		return false, err

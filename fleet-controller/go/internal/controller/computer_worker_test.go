@@ -453,6 +453,9 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 		t.Fatal("started without the backup of a computer that was never replaced", e)
 	}
 	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeCheckpoint": stale}}, nil))
+	// The journal drops a finished replacement after its retention window.
+	// The owner may return, or be given a computer, long after that.
+	check(db.Journal.DeleteOperation(ctx, rebuild))
 	check(d.firstBoot(ctx, next, fresh))
 	booted, e := db.FleetRegistry.Get(ctx, next.GatewayID)
 	check(e)
@@ -481,6 +484,9 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 	if refused, e := db.Journal.GetOperation(ctx, "retire-refused"); e != nil || value(refused.Error) != "retirement authority changed: guest" {
 		t.Fatal("retirement was not refused for the computer's boot state", e, value(refused.Error))
 	}
+	// The record of the first deleted computer is still there. A second
+	// replacement must not lose the proof that it is out of date.
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeCheckpoint": stale}}, nil))
 	again := request(parked, force, 202)
 	for _, want := range []string{"running", "running", "running", "succeeded"} {
 		step(again, want)
@@ -489,6 +495,9 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 	check(e)
 	if done.Output["retireOperationId"] != "retire-refused" || v.deletes != 5 || owner().Home.HomeDisk["id"] != "717" {
 		t.Fatal("rebuild did not resume the refused retirement")
+	}
+	if owner().Home.HomeCheckpoint != nil {
+		t.Fatal("a second rebuild kept the backup record of the first deleted computer")
 	}
 	transport = &retiringGateway{gateway: second, attempts: 1}
 	d.runner, d.k8s, d.env = transport, kube.NewClient("fixture", transport), maps.Clone(env)
