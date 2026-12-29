@@ -185,16 +185,17 @@ func (m *MigrationHTTPState) unlockOperation(slug string, podWide bool) {
 }
 
 type configLockWaiter struct {
-	write bool
-	ch    chan struct{}
+	eligibility bool
+	write       bool
+	ch          chan struct{}
 }
 
 type configRWLock struct {
-	mu               sync.Mutex
-	readers          int
-	writerActive     bool
-	waiters          []configLockWaiter
-	eligibilityReads []chan struct{}
+	hasEligibility bool
+	mu             sync.Mutex
+	readers        int
+	writerActive   bool
+	waiters        []configLockWaiter
 }
 
 func (l *configRWLock) rlock(ctx context.Context, eligibility bool) error {
@@ -207,15 +208,10 @@ func (l *configRWLock) rlock(ctx context.Context, eligibility bool) error {
 		l.mu.Unlock()
 		return nil
 	}
-	w := configLockWaiter{write: false, ch: make(chan struct{})}
-	// Shared eligibility only inspects local state. Let these short reads
-	// share the next gap between writes, never overlap a writer. Once that
-	// group starts, later arrivals wait for the next writer's turn.
-	if eligibility {
-		l.eligibilityReads = append(l.eligibilityReads, w.ch)
-	} else {
-		l.waiters = append(l.waiters, w)
-	}
+	w := configLockWaiter{eligibility: eligibility, ch: make(chan struct{})}
+	// Preserve arrival order if the writer ahead of us cancels.
+	l.hasEligibility = l.hasEligibility || eligibility
+	l.waiters = append(l.waiters, w)
 	l.mu.Unlock()
 
 	select {
@@ -291,23 +287,24 @@ func (l *configRWLock) unlock() {
 
 func (l *configRWLock) unlockLocked() {
 	l.writerActive = false
-	l.wakeEligibilityLocked()
+	// Only a writer handing off the lock admits the short local eligibility
+	// checks as a group. New arrivals cannot join them ahead of a waiting
+	// writer. Other readers and writers keep their relative order.
+	if l.hasEligibility {
+		l.hasEligibility = false
+		l.waiters = slices.DeleteFunc(l.waiters, func(w configLockWaiter) bool {
+			if !w.eligibility {
+				return false
+			}
+			l.readers++
+			close(w.ch)
+			return true
+		})
+	}
 	l.wakeLocked()
 }
 
-func (l *configRWLock) wakeEligibilityLocked() {
-	for _, ch := range l.eligibilityReads {
-		l.readers++
-		close(ch)
-	}
-	l.eligibilityReads = nil
-}
-
 func (l *configRWLock) removeWaiterLocked(ch chan struct{}) bool {
-	if i := slices.Index(l.eligibilityReads, ch); i >= 0 {
-		l.eligibilityReads = slices.Delete(l.eligibilityReads, i, i+1)
-		return true
-	}
 	for i, w := range l.waiters {
 		if w.ch == ch {
 			l.waiters = append(l.waiters[:i], l.waiters[i+1:]...)
@@ -318,10 +315,10 @@ func (l *configRWLock) removeWaiterLocked(ch chan struct{}) bool {
 }
 
 func (l *configRWLock) wakeLocked() {
-	if l.writerActive {
+	if l.writerActive || len(l.waiters) == 0 {
 		return
 	}
-	if len(l.waiters) > 0 && l.waiters[0].write {
+	if l.waiters[0].write {
 		if l.readers > 0 {
 			return
 		}
@@ -336,11 +333,6 @@ func (l *configRWLock) wakeLocked() {
 		l.waiters = l.waiters[1:]
 		l.readers++
 		close(w.ch)
-	}
-	// Canceling the last queued writer must also release readers that
-	// arrived during an earlier read group.
-	if len(l.waiters) == 0 {
-		l.wakeEligibilityLocked()
 	}
 }
 

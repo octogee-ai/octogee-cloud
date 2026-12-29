@@ -222,6 +222,11 @@ func TestEligibilityAfterCanceledWriter(t *testing.T) {
 		if len(reader) != 0 {
 			t.Error("eligibility bypassed queued writer")
 		}
+		// A new writer behind the eligibility read must not take the
+		// canceled writer's place ahead of it.
+		later := make(chan error, 1)
+		go func() { later <- lock.lock(t.Context()) }()
+		synctest.Wait()
 		cancel()
 		if err := <-writer; err != context.Canceled {
 			t.Fatal(err)
@@ -231,12 +236,20 @@ func TestEligibilityAfterCanceledWriter(t *testing.T) {
 			t.Error("reader stranded after writer cancellation")
 		}
 		lock.runlock()
+		synctest.Wait()
+		if len(later) != 0 {
+			t.Error("later writer overtook the queued eligibility read")
+			lock.unlock()
+			<-reader
+			lock.runlock()
+			return
+		}
 		if err := <-reader; err != nil {
 			t.Fatal(err)
 		}
 		lock.runlock()
-		if !lock.tryLock() {
-			t.Fatal("writer stayed blocked")
+		if err := <-later; err != nil {
+			t.Fatal(err)
 		}
 		lock.unlock()
 	})
