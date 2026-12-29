@@ -30,7 +30,7 @@ func assertReleaseHold(t *testing.T, err error) {
 func TestPostgresLiveReturnAdmission(t *testing.T) {
 	ctx := t.Context()
 	db := postgresAdminFixture(t)
-	for i, scenario := range []string{"idle", "direct", "admin", "legacy-admin", "advance-first", "prepared", "prepared-explicit", "unrequested", "wrong-actor", "wrong-epoch", "wrong-operation", "missing-activation", "wrong-generation", "wrong-target", "target-unready", "release-mismatch", "release-missing", "pod-on-older-build", "pod-on-other-openclaw"} {
+	for i, scenario := range []string{"idle", "direct", "admin", "legacy-admin", "advance-first", "prepared", "prepared-explicit", "unrequested", "wrong-actor", "wrong-epoch", "wrong-operation", "missing-activation", "wrong-generation", "wrong-target", "target-unready", "release-mismatch", "release-missing", "pod-on-older-build", "pod-on-other-openclaw", "pod-on-unverified-build"} {
 		t.Run(scenario, func(t *testing.T) {
 			suffix := strconv.Itoa(i)
 			uid, slug, from, to := "u-ret-"+suffix, "bob"+suffix, "builder-bob"+suffix, "shared-blue"+suffix
@@ -59,12 +59,16 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 			case "release-missing":
 			case "release-mismatch":
 				f.check(f.db.Gateways.CreateInitialRelease(ctx, guestRelease(from, "c")))
-			case "pod-on-older-build", "pod-on-other-openclaw":
+			case "pod-on-older-build", "pod-on-other-openclaw", "pod-on-unverified-build":
 				older := guestRelease(from, "c")
-				older.Payload["gatewayEdgeImage"] = map[string]any{"imageRepository": "registry.example/edge", "imageTag": "build@sha256:" + strings.Repeat("f", 64)}
-				if scenario == "pod-on-other-openclaw" {
+				edge := "build@sha256:" + strings.Repeat("f", 64)
+				switch scenario {
+				case "pod-on-other-openclaw":
 					older.Payload["openclawSourceSha"] = strings.Repeat("d", 40)
+				case "pod-on-unverified-build":
+					edge = "build"
 				}
+				older.Payload["gatewayEdgeImage"] = map[string]any{"imageRepository": "registry.example/edge", "imageTag": edge}
 				f.check(f.db.Gateways.CreateInitialRelease(ctx, older))
 			default:
 				f.check(f.db.Gateways.CreateInitialRelease(ctx, guestRelease(from, "b")))
@@ -181,7 +185,7 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 					t.Fatal("unsafe return accepted")
 				}
 				assertUnchanged()
-				if scenario == "pod-on-other-openclaw" {
+				if scenario == "pod-on-other-openclaw" || scenario == "pod-on-unverified-build" {
 					assertReleaseHold(t, err)
 				}
 				if scenario == "release-mismatch" {

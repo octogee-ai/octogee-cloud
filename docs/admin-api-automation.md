@@ -666,7 +666,8 @@ target and the user's current source assignment epoch. Any other id answers
   `returning` lease stops the source from taking the release it needs. Send the
   return again after the releases match. A pod Builder with an ephemeral home
   never takes another release, so its return needs only the same OpenClaw
-  source and is held while the two sources differ.
+  source. While the two sources differ the return is held, and resending it
+  does not clear the hold.
 
 When the operation exists, the verb does one of three things:
 
