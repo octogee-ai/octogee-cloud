@@ -25,7 +25,13 @@ func (d *deploymentReconciler) verifyHome(ctx context.Context, u platformstate.P
 	if home == nil && len(machines) == 0 && u.Home.HomeStorage == nil && u.Home.Computer == nil && u.Home.HomeCheckpoint == nil {
 		return nil
 	}
-	if home == nil || !guestID.MatchString(textField(home, "id")) || textField(home, "source") == "" || number(home["sizeGb"]) < 1 || number(home["sizeGb"]) > capacity {
+	if home == nil || !guestID.MatchString(textField(home, "id")) || textField(home, "source") == "" || number(home["sizeGb"]) < 1 {
+		return unavailable
+	}
+	if number(home["sizeGb"]) > capacity {
+		if u.Home.Computer != nil {
+			return adminapi.ErrRetainedComputerPlanMismatch
+		}
 		return unavailable
 	}
 	if stored := u.Home.HomeStorage; stored != nil {
@@ -97,7 +103,13 @@ func (d *deploymentReconciler) verifyHome(ctx context.Context, u platformstate.P
 				return err
 			}
 			spec, err := vmSpec(d.env["GATEWAY_VM_SPEC_JSON"], nil, computer)
-			if err != nil || id != c["gatewayId"] || !recordedComputer(vm, &u, d.releaseEnvironment) || !compatibleDetached(vm, spec, home) {
+			if err != nil || id != c["gatewayId"] || !recordedComputer(vm, &u, d.releaseEnvironment) {
+				return unavailable
+			}
+			if !detachedFitsPlan(vm, spec, home) {
+				return adminapi.ErrRetainedComputerPlanMismatch
+			}
+			if !compatibleDetached(vm, spec, home) {
 				return unavailable
 			}
 		} else {
