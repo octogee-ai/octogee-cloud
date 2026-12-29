@@ -254,8 +254,13 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 		return nil, err
 	}
 	if u.Home.Computer != nil {
-		if computer["runtime"] != "gce-vm" || !reflect.DeepEqual(computer, verifiedComputer) || DetachedComputer(ctx, tx, u) != nil {
+		if computer["runtime"] != "gce-vm" || !reflect.DeepEqual(computer, verifiedComputer) {
 			return conflict("parked computer unavailable")
+		}
+		if err := DetachedComputer(ctx, tx, u); errors.Is(err, errNotDetached) {
+			return conflict("parked computer unavailable")
+		} else if err != nil {
+			return nil, err
 		}
 		// Keep the old lease until the controller verifies the actual restored device.
 		rearmed = nil

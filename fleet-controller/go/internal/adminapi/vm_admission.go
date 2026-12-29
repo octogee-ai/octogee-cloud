@@ -239,8 +239,10 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 			// The controller checks this before every step. Refuse here, so a
 			// request that can never finish does not fence the owner.
 			if q.force && old == nil && !parked && root != nil && root.RetirementClaim != nil {
-				if e := DetachedComputer(ctx, tx, u); e != nil {
+				if e := DetachedComputer(ctx, tx, u); errors.Is(e, errNotDetached) {
 					return "", computerConflict(e.Error())
+				} else if e != nil {
+					return "", e
 				}
 			}
 			// A failed update can leave the gateway running with nobody on it.

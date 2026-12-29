@@ -8,10 +8,12 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
+var errNotDetached = errors.New("parked computer is missing custody or still bound")
+
 // DetachedComputer verifies that retirement released the old gateway. Never
 // infer ownership merely from a Compute label or a missing fleet registry.
 func DetachedComputer(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord) error {
-	refusal := errors.New("parked computer is missing custody or still bound")
+	refusal := errNotDetached
 	c := u.Home.Computer
 	id, instance := asString(c["gatewayId"]), asString(c["instanceId"])
 	checkpoint, _ := c["checkpoint"].(map[string]any)
@@ -57,8 +59,9 @@ func DetachedComputer(ctx context.Context, tx *platformstate.Store, u *platforms
 			return err
 		}
 		// The journal expires this entry while the owner still has the computer.
-		// Completion deletes the registration, so its absence below proves the
-		// same thing for as long as the owner stays away.
+		// Completion records home.computer and deletes the registration in one
+		// transaction. That record, checked above, and the missing registration,
+		// checked below, stand in for the entry.
 		if op != nil && (op.Kind != "retire-gateway" || op.Input["gatewayId"] != id || rollbackNumber(op.Input["retirementClaimVersion"]) != version || op.Status != "succeeded" || op.CompletedAt == nil) {
 			return refusal
 		}

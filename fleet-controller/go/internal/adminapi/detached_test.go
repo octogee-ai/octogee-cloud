@@ -213,3 +213,23 @@ func TestPostgresDetachedComputerOutlivesTheRetirementJournal(t *testing.T) {
 		})
 	}
 }
+
+func TestPostgresForcedReplacementReportsAStoreFailure(t *testing.T) {
+	p := newVMAdmissionPort(t)
+	ctx := t.Context()
+	p.root("shared-a", nil)
+	uid, gateway := p.parkedOwner("unread", "stale", nil)
+	p.isolated(gateway, uid, "unread", placementRow{"desiredStatus": "retired", "retirementVersion": 1,
+		"retirementClaim": placementRow{"operationId": "retire-unread", "version": 1, "phase": "claimed", "claimedAt": 5}})
+	p.computerRuntime("gw-unreadable", placementRow{"instanceName": "octo-unread", "zone": "us-central1-a", "instanceId": "i-unread", "status": "SUSPENDED"}, "gce-vm")
+	for _, query := range []string{
+		`ALTER TABLE $schema.fleet_registry ALTER COLUMN heartbeat DROP NOT NULL`,
+		`UPDATE $schema.fleet_registry SET heartbeat = NULL WHERE gateway_id = 'gw-unreadable'`,
+	} {
+		_, err := p.db.Pool().Exec(ctx, platformstate.Qualify(query, p.db.Schema()))
+		p.check(err)
+	}
+	if status, out := p.call("/users/"+uid+"/vm/replace", vmPortForce); status < 500 || p.owner(uid).Fences.ComputerRecovery != nil {
+		t.Fatalf("forced replacement: %d %v", status, out)
+	}
+}
