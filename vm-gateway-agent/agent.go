@@ -31,6 +31,7 @@ const (
 	ImagePruneDeferMs             = int64(5 * 60 * 1000)
 	ImagePruneImmediateFreeBytes  = int64(20) * 1024 * 1024 * 1024
 	MinBootDiskFreeBytes          = int64(16) * 1024 * 1024 * 1024
+	UnansweredHoldBoundMs         = int64(60_000)
 	ParallelPullExtraImageBytes   = int64(8) * 1024 * 1024 * 1024
 	AgentUID                      = DesktopUID
 	AgentGID                      = DesktopGID
@@ -106,6 +107,8 @@ type VmAgentDeps struct {
 	SudoModeFile               string
 	BuilderIdentityFile        string
 	OnPreempted                func(ctx context.Context)
+
+	unansweredHoldSince atomic.Int64
 
 	bootRecoveryMu      sync.Mutex
 	lastBootRecoveryLog string
@@ -2317,6 +2320,7 @@ func holdGatewayForReplacement(ctx context.Context, deps *VmAgentDeps, bundle *G
 		return err
 	}
 	if gateway == nil || gateway.State == nil || !gateway.State.Running {
+		deps.unansweredHoldSince.Store(0)
 		return nil
 	}
 	if gateway.State.Paused {
@@ -2338,8 +2342,21 @@ func holdGatewayForReplacement(ctx context.Context, deps *VmAgentDeps, bundle *G
 	}
 	startedAt := deps.Now()
 	if err := deps.HoldOpenClaw(ctx, hostPath+"/.openclaw"); err != nil {
-		return err
+		// The supervisor opens its socket before it starts OpenClaw. While
+		// nothing accepts a connection there is no process to hold.
+		if !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, fs.ErrNotExist) {
+			deps.unansweredHoldSince.Store(0)
+			return err
+		}
+		deps.unansweredHoldSince.CompareAndSwap(0, startedAt+1)
+		if startedAt+1-deps.unansweredHoldSince.Load() < UnansweredHoldBoundMs {
+			return err
+		}
+		deps.unansweredHoldSince.Store(0)
+		deps.Log(fmt.Sprintf("[vm-agent] gateway supervisor accepted no hold request for %ds; replacing it without a hold", UnansweredHoldBoundMs/1000))
+		return nil
 	}
+	deps.unansweredHoldSince.Store(0)
 	deps.Log(fmt.Sprintf("[vm-agent] Native supervisor stopped gateway for replacement in %dms", deps.Now()-startedAt))
 	return nil
 }
