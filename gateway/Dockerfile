@@ -61,11 +61,12 @@ ARG TARGETOS=linux
 ARG TARGETARCH
 WORKDIR /src
 COPY gateway-supervisor/go/go.mod gateway-supervisor/go/go.sum /src/
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY gateway-supervisor/go/ /src/
 # Match the native Kind check. Use false for a bundled provisioner rebuild.
 ARG KIND_NATIVE_PROVISIONER=true
-RUN case "$KIND_NATIVE_PROVISIONER" in \
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    case "$KIND_NATIVE_PROVISIONER" in \
       false) tags='' ;; \
       true) tags=kind_native_provisioner ;; \
       *) echo "Expected true or false for KIND_NATIVE_PROVISIONER" >&2; exit 2 ;; \
@@ -198,7 +199,8 @@ ARG TARGETARCH=amd64
 WORKDIR /src/vm-gateway-agent
 COPY vm-gateway-agent/go.mod ./
 COPY vm-gateway-agent/*.go ./
-RUN mkdir -p /out \
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /out \
     && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/octogee-vm-gateway-agent .
 
 FROM ${RUNTIME_BASE_IMAGE} AS gateway-runtime
