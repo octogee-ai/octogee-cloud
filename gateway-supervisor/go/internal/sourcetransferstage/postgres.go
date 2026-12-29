@@ -71,21 +71,36 @@ func (h PostgresHandoff) roster() (map[string]fleetbroker.AgentAnchor, error) {
 }
 
 func (h PostgresHandoff) verify(ctx context.Context, root, file string, expected fleetbroker.AgentAnchor) error {
-	if err := runtimerestore.AssertUserStorePath(root, file); err != nil {
-		return err
-	}
-	info, err := os.Lstat(file)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxBytesLimit {
-		return errHandoff
-	}
-	a, err := h.Ops.ReadPostgresAgentAnchor(ctx, file)
+	a, err := h.readAnchor(ctx, root, file)
 	if err != nil {
 		return err
 	}
-	if a == nil || a.StoreID != expected.StoreID || a.Schema != expected.Schema {
+	if !sameAnchor(a, expected) {
 		return errHandoff
 	}
 	return nil
+}
+
+func (h PostgresHandoff) readAnchor(ctx context.Context, root, file string) (*runtimerestore.PostgresAnchor, error) {
+	if err := runtimerestore.AssertUserStorePath(root, file); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(file)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxBytesLimit {
+		return nil, errHandoff
+	}
+	a, err := h.Ops.ReadPostgresAgentAnchor(ctx, file)
+	if err != nil {
+		return nil, err
+	}
+	if a == nil {
+		return nil, errHandoff
+	}
+	return a, nil
+}
+
+func sameAnchor(a *runtimerestore.PostgresAnchor, expected fleetbroker.AgentAnchor) bool {
+	return a.StoreID == expected.StoreID && a.Schema == expected.Schema
 }
 
 func handoffFile(root, file string, limit int64) (*os.File, os.FileInfo, error) {
@@ -365,15 +380,26 @@ func (h PostgresHandoff) VerifyRetainedAgentReason(ctx context.Context, root, la
 }
 
 func (h PostgresHandoff) verifyStandaloneAnchor(ctx context.Context, root, file string, expected fleetbroker.AgentAnchor) error {
-	if err := runtimerestore.AssertUserStorePath(root, file); err != nil {
+	a, err := h.readStandaloneAnchor(ctx, root, file)
+	if err != nil {
 		return err
+	}
+	if !sameAnchor(a, expected) {
+		return errHandoff
+	}
+	return nil
+}
+
+func (h PostgresHandoff) readStandaloneAnchor(ctx context.Context, root, file string) (*runtimerestore.PostgresAnchor, error) {
+	if err := runtimerestore.AssertUserStorePath(root, file); err != nil {
+		return nil, err
 	}
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 		if _, err := os.Lstat(file + suffix); !errors.Is(err, os.ErrNotExist) {
-			return errHandoff
+			return nil, errHandoff
 		}
 	}
-	return h.verify(ctx, root, file, expected)
+	return h.readAnchor(ctx, root, file)
 }
 
 func isDetachedDoctorBackupPath(agent, path string, entry fs.DirEntry) (inBackupDir bool, isBackupFile bool) {
@@ -537,7 +563,8 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 var prelaunchArchive = regexp.MustCompile(`^held-([a-zA-Z0-9]{6}|[0-9]{1,10})$`)
 
 // preservePrelaunchAgentAnchors moves closed identities into mkdtemp directories.
-// Require at least one matching backup and reject conflicting same-agent evidence.
+// Require one matching backup. Homes that detached before superseded backups were
+// pruned also hold older identities of the same agent, which prove nothing.
 // Never choose by age or restore anything from the archive.
 func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expected fleetbroker.AgentAnchor) (string, error) {
 	base := filepath.Join(root, ".octogee-prelaunch-anchors")
@@ -551,7 +578,7 @@ func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expe
 		}
 		return "held-dir", err
 	}
-	found := false
+	matched, superseded := false, false
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return "held-dir", err
@@ -565,13 +592,21 @@ func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expe
 		} else if err != nil {
 			return "held-dir", err
 		}
-		if err := h.verifyStandaloneAnchor(ctx, root, file, expected); err != nil {
-			return "held-mismatch", err
+		anchor, err := h.readStandaloneAnchor(ctx, root, file)
+		if err != nil {
+			return "held-invalid", err
 		}
-		found = true
+		if sameAnchor(anchor, expected) {
+			matched = true
+		} else {
+			superseded = true
+		}
 	}
-	if !found {
-		return "held-missing", errHandoff
+	switch {
+	case matched:
+		return "", nil
+	case superseded:
+		return "held-mismatch", errHandoff
 	}
-	return "", nil
+	return "held-missing", errHandoff
 }
