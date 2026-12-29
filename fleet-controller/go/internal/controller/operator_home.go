@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"reflect"
 	"strings"
 
@@ -21,7 +23,10 @@ func (d *deploymentReconciler) prepareOperatorHome(ctx context.Context, root pla
 	if err != nil {
 		return err
 	}
-	if u == nil || u.Home.Computer == nil || u.Home.HomeMigration != nil {
+	if u != nil && u.Home.Computer == nil {
+		return d.prepareKeptHome(ctx, root, rt, u)
+	}
+	if u == nil || u.Home.HomeMigration != nil {
 		return nil
 	}
 	if u.Fences.PendingNativeSchedulerRetirement == nil || checkVMStorage(root, u) != nil || rt.VMInstance != nil || rt.VMStopOnPark != nil || rt.Lifecycle != "provisioning" || rt.Release != 0 || rt.VMSpec == nil || value(rt.Runtime) != "gce-vm" || value(root.SizingProfile) == "" {
@@ -98,6 +103,61 @@ func (d *deploymentReconciler) prepareOperatorHome(ctx context.Context, root pla
 		}
 		prepared := map[string]any{"operatorMoveId": move, "sourceGatewayId": u.Gateway.GatewayID, "sourceAssignmentEpoch": epoch, "leaseId": a.LeaseID, "generation": a.Generation, "sizingKey": value(root.SizingProfile), "bootDiskId": disks.BootDiskID}
 		receipt := map[string]any{"phase": "complete", "preparedFor": prepared}
+		return tx.Users.Patch(ctx, u.UID, map[string]any{"home": map[string]any{"homeMigration": receipt}}, &platformstate.UserFence{Revision: u.Revision})
+	})
+}
+
+// A rebuilt computer leaves the owner only the home disk. Bind that disk to
+// the single pending move, so first boot attaches it to a new computer.
+func (d *deploymentReconciler) prepareKeptHome(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, u *platformstate.PlatformUserRecord) error {
+	a, h := root.Allocation, u.Home
+	old := textField(nestedMap(nestedMap(h.HomeDisk, "bootImage"), "sourceComputer"), "gatewayId")
+	if old == "" || old == root.GatewayID || nestedMap(h.HomeMigration, "preparedFor")["leaseId"] == a.LeaseID {
+		return nil
+	}
+	replaced, err := adminapi.ReplacedComputer(ctx, d.store, old, u)
+	if err != nil || !replaced {
+		return err
+	}
+	verifier, ok := d.vm.(retainedHomeVerifier)
+	if !ok || h.HomeMigration != nil && h.HomeMigration["phase"] != "complete" || u.Fences.PendingNativeSchedulerRetirement != nil || checkVMStorage(root, u) != nil || rt.VMInstance != nil || rt.VMStopOnPark != nil || rt.Lifecycle != "provisioning" || rt.Release != 0 || rt.VMSpec == nil || value(rt.Runtime) != "gce-vm" || value(root.SizingProfile) == "" {
+		return errComputerChanged
+	}
+	if _, _, err = operatorRebindMove(ctx, d.store, root, u); err != nil {
+		return err
+	}
+	if err = verifier.VerifyDetachedOwnerHome(ctx, h.HomeDisk, u.UID); err != nil {
+		return err
+	}
+	if err = d.beforeWrite(ctx, root); err != nil {
+		return err
+	}
+	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "operator-home.prepare-kept"}, func(tx *platformstate.Store) error {
+		current, err := tx.Gateways.GetRoot(ctx, root.GatewayID)
+		if err != nil {
+			return err
+		}
+		reg, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
+		if err != nil {
+			return err
+		}
+		owner, err := tx.Users.Get(ctx, u.UID)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.Revision != root.Revision || owner == nil || owner.Revision != u.Revision || reg == nil || reg.Revision != rt.Revision {
+			return errComputerChanged
+		}
+		if _, _, err = operatorRebindMove(ctx, tx, *current, owner); err != nil {
+			return err
+		}
+		if replaced, err := adminapi.ReplacedComputer(ctx, tx, old, owner); err != nil || !replaced {
+			return errors.Join(err, errComputerChanged)
+		}
+		receipt := map[string]any{}
+		maps.Copy(receipt, h.HomeMigration)
+		receipt["phase"] = "complete"
+		receipt["preparedFor"] = map[string]any{"leaseId": a.LeaseID, "generation": a.Generation, "sizingKey": value(root.SizingProfile)}
 		return tx.Users.Patch(ctx, u.UID, map[string]any{"home": map[string]any{"homeMigration": receipt}}, &platformstate.UserFence{Revision: u.Revision})
 	})
 }

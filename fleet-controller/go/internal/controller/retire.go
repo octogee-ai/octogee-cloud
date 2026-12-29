@@ -395,6 +395,11 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 				}
 				absent = recoveredNoVM
 			}
+			if !absent && rt.VM == nil && rt.VMInstance == nil {
+				if absent, err = adminapi.ReplacedComputer(ctx, tx, id, owner); err != nil {
+					return err
+				}
+			}
 			withoutComputer = absent
 			if rt.VM == nil && !absent {
 				if owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id || rt.VMInstance != nil {

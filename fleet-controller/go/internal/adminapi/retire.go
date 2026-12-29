@@ -13,6 +13,10 @@ type retirementRefusal string
 func (e retirementRefusal) Error() string { return string(e) }
 
 func RetirementUnoccupied(ctx context.Context, tx *platformstate.Store, id, opID string) error {
+	return retirementUnoccupied(ctx, tx, id, opID, "")
+}
+
+func retirementUnoccupied(ctx context.Context, tx *platformstate.Store, id, opID, releasing string) error {
 	if !isValidGatewayID(id) {
 		return retirementRefusal("invalid gateway ID")
 	}
@@ -28,7 +32,7 @@ func RetirementUnoccupied(ctx context.Context, tx *platformstate.Store, id, opID
 		return err
 	}
 	for _, op := range active {
-		if op.ID != opID && (op.Input["fromGatewayId"] == id || op.Input["toGatewayId"] == id || op.Input["gatewayId"] == id || ptrStringValue(op.GatewayID) == id) {
+		if op.ID != opID && op.ID != releasing && (op.Input["fromGatewayId"] == id || op.Input["toGatewayId"] == id || op.Input["gatewayId"] == id || ptrStringValue(op.GatewayID) == id) {
 			return retirementRefusal("gateway operation in flight")
 		}
 	}
@@ -151,14 +155,24 @@ func RecoveredWithoutComputer(ctx context.Context, tx *platformstate.Store, root
 }
 
 func ClaimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any) error {
-	return claimRetirement(ctx, tx, root, opID, actor, at, options, false)
+	return claimRetirement(ctx, tx, root, opID, actor, at, options, false, "")
 }
-func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any, dry bool) error {
+
+// ClaimRebuiltRetirement claims a stopped gateway whose computer the running
+// replacement releases later in this same transaction. The caller has verified
+// that computer and must make no read after this call.
+func ClaimRebuiltRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, replacement string) error {
+	if root == nil || replacement == "" || root.DesiredStatus != "paused" || root.GatewayClass != "isolated" || ptrStringValue(root.OwnerUID) == "" {
+		return retirementRefusal("gateway unavailable for retirement")
+	}
+	return claimRetirement(ctx, tx, root, opID, actor, at, map[string]any{"reason": "computer-rebuilt", "rebuildOperationId": replacement}, false, replacement)
+}
+func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any, dry bool, releasing string) error {
 	if root == nil || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || (root.DesiredStatus != "paused" && root.DesiredStatus != "running" && root.DesiredStatus != "draining") {
 		return retirementRefusal("gateway unavailable for retirement")
 	}
 	id := root.GatewayID
-	if err := RetirementUnoccupied(ctx, tx, id, opID); err != nil {
+	if err := retirementUnoccupied(ctx, tx, id, opID, releasing); err != nil {
 		return err
 	}
 	rt, err := tx.FleetRegistry.Get(ctx, id)
@@ -178,7 +192,7 @@ func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 			return err
 		}
 	}
-	if !expiredRebuildCandidate && rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" && (root.DesiredStatus != "paused" || rt.VM["status"] != "SUSPENDED" && rt.VM["status"] != "TERMINATED" && rt.VM["status"] != "STOPPED") {
+	if !expiredRebuildCandidate && releasing == "" && rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" && (root.DesiredStatus != "paused" || rt.VM["status"] != "SUSPENDED" && rt.VM["status"] != "TERMINATED" && rt.VM["status"] != "STOPPED") {
 		if root.DesiredStatus != "paused" || root.GatewayClass != "isolated" || rt.VM != nil || rt.VMInstance != nil || ptrStringValue(root.OwnerUID) == "" {
 			return retirementRefusal("park the isolated computer before retiring it")
 		}
