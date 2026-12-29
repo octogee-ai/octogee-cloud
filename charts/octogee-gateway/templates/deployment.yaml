@@ -48,6 +48,14 @@
 {{- $isolatedControlUiEnabled := and $isolatedClass (.Values.builderAccess.controlUiEnabled | default false) -}}
 {{- $controlIdentity := ternary (.Values.builderAccess.controlIdentity | default "shared-operator") "shared-operator" $isolatedClass -}}
 {{- $sharedOpenShellEnabled := include "octogee-gateway.openshellSharedEnabled" . -}}
+{{- $turnCapabilityEnforce := false -}}
+{{- if and (hasKey .Values.env "turnCapabilityEnforce") (not (kindIs "invalid" .Values.env.turnCapabilityEnforce)) -}}
+{{- if kindIs "bool" .Values.env.turnCapabilityEnforce -}}
+{{- $turnCapabilityEnforce = .Values.env.turnCapabilityEnforce -}}
+{{- else -}}
+{{- $turnCapabilityEnforce = ne (lower (trim (toString .Values.env.turnCapabilityEnforce))) "false" -}}
+{{- end -}}
+{{- end -}}
 {{- if $sharedOpenShellEnabled -}}
 {{- include "octogee-gateway.validateOpenShellShared" . -}}
 {{- end -}}
@@ -453,6 +461,8 @@ spec:
               value: {{ join "," (required "gatewayEdge.publicAppOrigins is required" .Values.gatewayEdge.publicAppOrigins) | quote }}
             - name: OPENCLAW_LOG_LEVEL
               value: {{ .Values.env.openclawLogLevel | default "info" | quote }}
+            - name: TURN_CAPABILITY_ENFORCE
+              value: {{ $turnCapabilityEnforce | toString | quote }}
             - name: FLEET_CONTROLLER_PORT
               value: {{ .Values.env.fleetControllerPort | default "3003" | quote }}
             {{- if $isolatedClass }}
@@ -819,6 +829,8 @@ spec:
                 secretKeyRef:
                   name: byot-sync-internal
                   key: public-key
+            - name: TURN_CAPABILITY_ENFORCE
+              value: {{ $turnCapabilityEnforce | toString | quote }}
             {{- with (.Values.turnCapability).secretName }}
             # Ed25519 signing key for per-turn capability tokens. Mounted ONLY in
             # gateway-edge — strictly absent from the prompt-injection-reachable

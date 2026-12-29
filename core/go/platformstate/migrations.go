@@ -2022,4 +2022,23 @@ CREATE TRIGGER gateway_replay_cycle
   FOR EACH ROW EXECUTE FUNCTION track_gateway_replay_cycle();
 `,
 	},
+	{
+		Version: 44,
+		Name:    "model-broker-spend-leases",
+		SQL: `
+CREATE TABLE IF NOT EXISTS model_broker_spend_leases (
+  lease_id      text PRIMARY KEY CHECK (lease_id <> ''),
+  lease_key     text NOT NULL CHECK (lease_key <> ''),
+  amount_usd    double precision NOT NULL CHECK (amount_usd > 0),
+  expires_at_ms bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS model_broker_spend_leases_key_exp_idx
+  ON model_broker_spend_leases (lease_key, expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS model_broker_metering_holds (
+  owner_id      text PRIMARY KEY CHECK (owner_id <> ''),
+  expires_at_ms bigint NOT NULL
+);
+`,
+	},
 }

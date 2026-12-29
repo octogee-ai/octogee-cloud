@@ -31,7 +31,8 @@ func (d OpenClawRuntimeDeps) VerifyAgentOwner(ctx context.Context, r *http.Reque
 	if !ok || slug != val(u.Slug) || !d.ownerWorkspace(ctx, u, "octogee-"+slug+"-coach") {
 		return false
 	}
-	if !d.TurnVerifier.AllowLegacyFallback(r, nil) {
+	inspection := r.Method == http.MethodPost && r.URL.Path == "/broker-inspect"
+	if HasTurnToken(r, nil) || (!inspection && d.TurnVerifier.Enforce()) {
 		claims, err := d.TurnVerifier.VerifyRequest(r, nil, gw)
 		if err != nil {
 			return false
@@ -43,7 +44,7 @@ func (d OpenClawRuntimeDeps) VerifyAgentOwner(ctx context.Context, r *http.Reque
 	if pid == "" {
 		return true
 	}
-	if !strings.HasSuffix(r.URL.Path, "/broker-inspect") {
+	if !inspection {
 		return false
 	}
 	p, err := d.Store.GetWorkspaceProject(ctx, slug, pid)

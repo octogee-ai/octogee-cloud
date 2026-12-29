@@ -23,7 +23,7 @@ func TestBrokerDrainFlipsHealthzAndExposesMetrics(t *testing.T) {
 	}
 
 	// 1. Healthy before drain.
-	for _, p := range []string{"/healthz", "/health"} {
+	for _, p := range []string{"/healthz", "/health", "/readyz"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
 		if rec.Code != http.StatusOK {
@@ -64,7 +64,7 @@ func TestBrokerDrainFlipsHealthzAndExposesMetrics(t *testing.T) {
 
 	// 3. BeginDrain flips /healthz and /health to 503 draining.
 	h.BeginDrain()
-	for _, p := range []string{"/healthz", "/health"} {
+	for _, p := range []string{"/healthz", "/health", "/readyz"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
 		if rec.Code != http.StatusServiceUnavailable {

@@ -423,3 +423,31 @@ func TestBrowserOriginsHaveNoDefault(t *testing.T) {
 	delete(fleet.Set, "gatewayEdge.publicAppOrigins[0]")
 	fleet.Refused(t, "gatewayEdge.publicAppOrigins is required")
 }
+
+func TestTurnCapabilityEnforcementOptIn(t *testing.T) {
+	t.Parallel()
+	for _, want := range []string{"false", "true"} {
+		api, gw := set{}, set{"turnCapability.secretName": "signing-gw-a"}
+		if want == "true" {
+			api["octogee-api.turnCapability.enforce"] = want
+			gw["env.turnCapabilityEnforce"] = want
+		}
+		env := set{"TURN_CAPABILITY_ENFORCE": want}
+		charttest.WantEnv(t, "API", mainContainer(t, deployment(t, umbrella(api), "octogee-api")), env)
+		pod := deployment(t, gateway(gw), gatewayName)
+		charttest.WantEnv(t, "gateway", charttest.Container(t, pod, "gateway"), env)
+		charttest.WantEnv(t, "edge", charttest.Container(t, pod, "gateway-edge"), merge(env, set{
+			"TURN_CAPABILITY_SIGNING_KEY": "secret:signing-gw-a/private-key",
+		}))
+	}
+}
+
+func TestBrokerReadinessProbe(t *testing.T) {
+	t.Parallel()
+	broker := mainContainer(t, deployment(t, umbrella(), "llm-broker"))
+	for probe, path := range map[string]string{"readinessProbe": "/readyz", "livenessProbe": "/healthz", "startupProbe": "/healthz"} {
+		if got := charttest.Text(broker, probe+".httpGet.path"); got != path {
+			t.Errorf("%s = %s, want %s", probe, got, path)
+		}
+	}
+}

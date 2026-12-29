@@ -291,6 +291,9 @@ type google struct {
 
 func (g *google) gcloud(t testing.TB) func(call) reply {
 	return func(c call) reply {
+		if len(c.Args) >= 2 && c.Args[0] == "auth" && c.Args[1] == "print-access-token" {
+			return scripttest.Out("fake-access-token\n")
+		}
 		if c.Flag("--project") != gcpProject {
 			t.Errorf("used another project: %s", c)
 		}
@@ -298,7 +301,8 @@ func (g *google) gcloud(t testing.TB) func(call) reply {
 			return scripttest.Fail(g.reason)
 		}
 		words := c.Operands("--project", "--zone", "--region", "--network", "--subnetwork", "--router", "--cluster", "--machine-type", "--num-nodes",
-			"--min-nodes", "--max-nodes", "--workload-pool", "--release-channel", "--sandbox", "--image-type")
+			"--min-nodes", "--max-nodes", "--workload-pool", "--release-channel", "--sandbox", "--image-type",
+			"--display-name", "--service-account", "--security-posture", "--workload-vulnerability-scanning", "--log-filter", "--range", "--database-flags", "--condition", "--member", "--role")
 		if filter := c.Flag("--filter"); filter != "" {
 			if g.silent {
 				return reply{Stderr: "WARNING: The following zones did not respond: us-central1-a. List results may be incomplete.\n"}
@@ -312,7 +316,7 @@ func (g *google) gcloud(t testing.TB) func(call) reply {
 			return reply{}
 		}
 		at := slices.IndexFunc(words, func(word string) bool {
-			return slices.Contains([]string{"describe", "create", "delete", "update", "list", "connect", "enable", "get-credentials", "set-password", "add-iam-policy-binding", "rm"}, word)
+			return slices.Contains([]string{"describe", "create", "delete", "update", "list", "connect", "enable", "get-credentials", "set-password", "add-iam-policy-binding", "rm", "print-access-token"}, word)
 		})
 		if at < 0 {
 			t.Errorf("unexpected call: %s", c)
@@ -326,8 +330,10 @@ func (g *google) gcloud(t testing.TB) func(call) reply {
 			if location := cmp.Or(c.Flag("--zone"), c.Flag("--region")); location != value {
 				return scripttest.Fail(name + " was not found in " + location)
 			}
-		case "services enable", "sql users set-password":
+		case "services enable", "sql users set-password", "projects add-iam-policy-binding", "iam service-accounts add-iam-policy-binding":
 			return reply{}
+		case "auth print-access-token":
+			return scripttest.Out("fake-access-token\n")
 		case "storage hmac create":
 			return reply{Stdout: "GOOG1STUBACCESS\tstub/secret+key\n", Exit: g.create(kind, "GOOG1STUBACCESS", "ACTIVE").Exit}
 		case "storage hmac update":
@@ -396,6 +402,8 @@ func (g *google) gcloud(t testing.TB) func(call) reply {
 			return scripttest.Out(strings.Join(g.names("compute networks peerings"), ";") + "\n")
 		case strings.Contains(format, "ipAddress"):
 			return scripttest.Out("10.20.0.3\n")
+		case strings.Contains(format, "email"):
+			return scripttest.Out(name + "\n")
 		}
 		return reply{}
 	}

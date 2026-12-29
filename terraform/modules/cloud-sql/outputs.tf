@@ -20,14 +20,28 @@ output "gitea_db_name" {
 
 output "mattermost_password" {
   description = "Mattermost SQL user password"
-  value       = random_password.mattermost.result
+  value       = var.use_write_only_passwords ? null : random_password.mattermost.result
   sensitive   = true
+}
+
+output "mattermost_password_wo" {
+  description = "Mattermost write-only SQL user password"
+  value       = var.use_write_only_passwords ? ephemeral.random_password.mattermost[0].result : null
+  sensitive   = true
+  ephemeral   = true
 }
 
 output "gitea_password" {
   description = "Gitea SQL user password"
-  value       = random_password.gitea.result
+  value       = var.use_write_only_passwords ? null : random_password.gitea.result
   sensitive   = true
+}
+
+output "gitea_password_wo" {
+  description = "Gitea write-only SQL user password"
+  value       = var.use_write_only_passwords ? ephemeral.random_password.gitea[0].result : null
+  sensitive   = true
+  ephemeral   = true
 }
 
 output "agent_store_db_name" {
