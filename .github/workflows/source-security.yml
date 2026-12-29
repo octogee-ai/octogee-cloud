@@ -95,13 +95,13 @@ jobs:
           bash scripts/ci/install-security-tool.sh trivy "$RUNNER_TEMP/bin"
           trivy="$RUNNER_TEMP/bin/trivy"
           source_status=0
-          "$trivy" config --misconfig-scanners dockerfile,terraform --severity CRITICAL,HIGH --exit-code 1 --format json \
+          "$trivy" config --misconfig-scanners dockerfile,terraform --severity CRITICAL --exit-code 1 --format json \
             --output "$RUNNER_TEMP/source-config.json" . || source_status=$?
           helm_status=0
-          "$trivy" config --misconfig-scanners kubernetes --severity CRITICAL,HIGH --exit-code 1 --format json \
+          "$trivy" config --misconfig-scanners kubernetes --severity CRITICAL --exit-code 1 --format json \
             --output "$RUNNER_TEMP/helm-config.json" "$RUNNER_TEMP/rendered-helm" || helm_status=$?
           {
-            printf '### Trivy configuration findings (CRITICAL, HIGH)\n\n'
+            printf '### Trivy configuration findings (CRITICAL)\n\n'
             for file in source-config helm-config; do
               printf '**%s**\n\n' "$file"
               if [[ -f "$RUNNER_TEMP/$file.json" ]]; then

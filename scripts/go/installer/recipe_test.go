@@ -49,6 +49,8 @@ func (r *recipe) curl(t testing.TB) func(call) reply {
 		address, body := c.Args[len(c.Args)-1], c.Flag("-d")
 		session := strings.Contains(c.String(), "Authorization: Bearer session")
 		switch {
+		case strings.Contains(address, "sqladmin.googleapis.com/v1"):
+			return scripttest.Out(`{"name":"op-1","status":"DONE"}`)
 		case strings.HasSuffix(address, "/system/ping"), strings.HasSuffix(address, "/api/healthz"):
 			return scripttest.Out(`{"status":"OK"}`)
 		case strings.HasSuffix(address, "/users/login") && strings.Contains(body, r.secrets["platform-credentials"]["password"]):
@@ -82,9 +84,13 @@ func TestRecipesAreRepeatable(t *testing.T) {
 			if settings["db-host"] != want.databaseHost || settings["db-sslmode"] != want.tls || settings["chat-url"] != want.chat {
 				t.Errorf("settings %v", settings)
 			}
-			store := r.secrets["object-store"]
-			if store["endpoint-url"] != want.objectStore || store["access-key"] == "" || store["secret-key"] == "" || strings.ContainsAny(store["access-key"]+store["secret-key"], "\t\n") || name != "local" && store["secret-key"] != "stub/secret+key" {
-				t.Errorf("object store %v", store)
+			if name != "gcp" {
+				store := r.secrets["object-store"]
+				if store["endpoint-url"] != want.objectStore || store["access-key"] == "" || store["secret-key"] == "" || strings.ContainsAny(store["access-key"]+store["secret-key"], "\t\n") || name != "local" && store["secret-key"] != "stub/secret+key" {
+					t.Errorf("object store %v", store)
+				}
+			} else if _, hasHmac := r.secrets["object-store"]; hasHmac {
+				t.Errorf("gcp default should use Workload Identity instead of static HMAC object-store secret")
 			}
 			for _, bundled := range []string{"StatefulSet/postgres", "Deployment/seaweedfs"} {
 				if _, installed := r.objects[bundled]; installed != (name == "local") {

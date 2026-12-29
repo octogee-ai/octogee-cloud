@@ -54,12 +54,15 @@ func TestControllerPermissions(t *testing.T) {
 		}
 	}
 	role := umbrella().Objects(t).Get(t, "Role", "glm-controller")
-	for _, need := range [][2]string{
-		{"", "configmaps"}, {"batch", "cronjobs"}, {"apps", "statefulsets"},
+	if !permits(role, "", "configmaps", "create", "patch", "delete") {
+		t.Error("the controller cannot manage configmaps in a Helm release")
+	}
+	for _, forbidden := range [][2]string{
+		{"batch", "cronjobs"}, {"apps", "statefulsets"},
 		{"rbac.authorization.k8s.io", "roles"}, {"rbac.authorization.k8s.io", "rolebindings"},
 	} {
-		if !permits(role, need[0], need[1], "create", "patch", "delete") {
-			t.Errorf("the controller cannot manage %s in a Helm release", need[1])
+		if permits(role, forbidden[0], forbidden[1], "create") || permits(role, forbidden[0], forbidden[1], "patch") || permits(role, forbidden[0], forbidden[1], "delete") {
+			t.Errorf("the controller must not hold escalation permissions on %s", forbidden[1])
 		}
 	}
 	for resource, verb := range map[string]string{"pods/log": "get", "pods": "delete"} {
