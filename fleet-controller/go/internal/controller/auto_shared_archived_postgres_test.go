@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"testing"
@@ -100,62 +101,96 @@ func (p *sharedPairFake) parkAfterRestore(t *testing.T, f *autoSharedFixture) {
 	p.loseRestoreReply, p.loseReadRevoke = false, false
 }
 
-func TestPostgresSharedRetargetOfATenantWithAnArchivedProject(t *testing.T) {
+func TestPostgresParkedSharedMoveOfATenantWithAnArchivedProjectLeavesItsTarget(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	f := newAutoSharedFixture(t, "quiescing")
-	kept := f.addProject(t, "kept")
-	archived := f.addArchivedProject(t, "paused")
-	served, held := []string{f.agent, kept}, []string{f.agent, kept, archived}
-	recorded := func() []platformstate.AgentStoreRecord {
-		t.Helper()
-		rows, err := f.db.AgentStores.List(ctx, f.uid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range rows {
-			rows[i].Revision = ""
-		}
-		return rows
-	}
-	original := recorded()
-	p := &sharedPairFake{source: slices.Clone(held), jobs: []any{}, scratch: []any{}}
-	p.attach(t, f)
-	p.parkAfterRestore(t, f)
+	for name, tc := range map[string]struct{ resume, targetLetGo, noSpare bool }{
+		"retargeted by the operator":                    {},
+		"resumed after the target let go of the import": {resume: true, targetLetGo: true},
+		"resumed while the target holds the import":     {resume: true},
+		"resumed with no other gateway to take it":      {resume: true, targetLetGo: true, noSpare: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newAutoSharedFixture(t, "quiescing")
+			kept := f.addProject(t, "kept")
+			archived := f.addArchivedProject(t, "paused")
+			served, held := []string{f.agent, kept}, []string{f.agent, kept, archived}
+			recorded := func() []platformstate.AgentStoreRecord {
+				t.Helper()
+				rows, err := f.db.AgentStores.List(ctx, f.uid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := range rows {
+					rows[i].Revision = ""
+				}
+				return rows
+			}
+			original := recorded()
+			p := &sharedPairFake{source: slices.Clone(held), jobs: []any{}, scratch: []any{}}
+			p.attach(t, f)
+			p.parkAfterRestore(t, f)
+			bound := recorded()
 
-	const spare = "shared-spare"
-	pod := addSpareSharedGateway(t, f.db, f.to, spare, f.pods[1], f.now)
-	recordSharedHeartbeat(t, f.db, f.to, "neighbor", f.now)
-	var dropped, revoked []string
-	srv := adminapi.NewServer(adminapi.ServerDeps{Store: f.db, Now: f.d.now, InternalServiceKey: "fixture", CleanupRetargetStores: func(_ context.Context, q adminapi.RetargetStores, current func() error) (map[string]any, error) {
-		for _, row := range q.Bound {
-			dropped = append(dropped, row.AgentID)
-		}
-		for _, row := range q.Source {
-			revoked = append(revoked, row.AgentID)
-			p.readable = slices.DeleteFunc(p.readable, func(schema string) bool { return schema == row.Schema })
-		}
-		return map[string]any{"droppedSchemas": dropped, "revokedSourceSchemas": revoked}, current()
-	}})
-	t.Cleanup(func() { srv.Shutdown(context.Background()) })
-	if rec := postSharedRetarget(srv, f.opID, spare, ""); rec.Code != http.StatusAccepted {
-		t.Fatalf("retarget returned %d %s", rec.Code, rec.Body)
-	}
-	if !slices.Equal(dropped, served) || !slices.Equal(revoked, held) {
-		t.Fatalf("cleanup dropped the target stores of %v and closed the source stores of %v", dropped, revoked)
-	}
-	if got := recorded(); !reflect.DeepEqual(got, original) {
-		t.Fatalf("recorded stores after the retarget: %+v; want %+v", got, original)
-	}
+			const spare = "shared-spare"
+			first := f.to
+			pod := f.pods[1]
+			if !tc.noSpare {
+				pod = addSpareSharedGateway(t, f.db, first, spare, pod, f.now)
+			}
+			recordSharedHeartbeat(t, f.db, first, "neighbor", f.now)
+			if tc.targetLetGo {
+				p.evicted = first
+			}
+			var dropped, revoked []string
+			srv := adminapi.NewServer(adminapi.ServerDeps{Store: f.db, Now: f.d.now, InternalServiceKey: "fixture", SharedTargetHolds: f.d.sharedTargetHolds, CleanupRetargetStores: func(_ context.Context, q adminapi.RetargetStores, current func() error) (map[string]any, error) {
+				for _, row := range q.Bound {
+					dropped = append(dropped, row.AgentID)
+				}
+				for _, row := range q.Source {
+					revoked = append(revoked, row.AgentID)
+					p.readable = slices.DeleteFunc(p.readable, func(schema string) bool { return schema == row.Schema })
+				}
+				return map[string]any{"droppedSchemas": dropped, "revokedSourceSchemas": revoked}, current()
+			}})
+			t.Cleanup(func() { srv.Shutdown(context.Background()) })
+			act := func() *httptest.ResponseRecorder { return postSharedRetarget(srv, f.opID, spare, "") }
+			if tc.resume {
+				act = func() *httptest.ResponseRecorder {
+					return postOperatorAction(srv, f.opID, "resume-parked", "resume-"+f.opID, `{"reason":"target answers again"}`)
+				}
+			}
+			if rec := act(); rec.Code != http.StatusAccepted {
+				t.Fatalf("operator action returned %d %s", rec.Code, rec.Body)
+			}
+			want, cleaned, stores := spare, [][]string{served, held}, original
+			if tc.resume && (tc.noSpare || !tc.targetLetGo) {
+				want, cleaned, stores = first, [][]string{nil, nil}, bound
+			} else {
+				f.to, f.pods[1], f.endpoints[spare], p.target = spare, pod, pod, nil
+			}
+			if !slices.Equal(dropped, cleaned[0]) || !slices.Equal(revoked, cleaned[1]) {
+				t.Fatalf("cleanup dropped the target stores of %v and closed the source stores of %v", dropped, revoked)
+			}
+			if got := recorded(); !reflect.DeepEqual(got, stores) {
+				t.Fatalf("recorded stores after the operator action: %+v; want %+v", got, stores)
+			}
+			if tc.noSpare {
+				if op := f.mustOp(t); op.Input["toGatewayId"] != first || op.StallPark["resumedAt"] == nil {
+					t.Fatalf("move to %v resumed at %v; want a plain resume toward %s", op.Input["toGatewayId"], op.StallPark["resumedAt"], first)
+				}
+				return
+			}
 
-	f.to, f.pods[1], f.endpoints[spare], p.target = spare, pod, pod, nil
-	for _, step := range []string{"resume", "move"} {
-		if err := f.d.runOperation(ctx, f.mustOp(t)); err != nil {
-			t.Fatalf("retargeted move stopped at %s in phase %v: %v", step, f.mustOp(t).Output["phase"], err)
-		}
-	}
-	if op := f.mustOp(t); op.Status != "succeeded" || f.mustUser(t).Gateway.GatewayID != spare || !slices.Equal(p.target, served) || len(p.readable) != 0 {
-		t.Fatalf("status=%s gateway=%s target=%v readable=%v", op.Status, f.mustUser(t).Gateway.GatewayID, p.target, p.readable)
+			for _, step := range []string{"resume", "move"} {
+				if err := f.d.runOperation(ctx, f.mustOp(t)); err != nil {
+					t.Fatalf("move stopped at %s in phase %v: %v", step, f.mustOp(t).Output["phase"], err)
+				}
+			}
+			if op := f.mustOp(t); op.Status != "succeeded" || f.mustUser(t).Gateway.GatewayID != want || !slices.Equal(p.target, served) || len(p.readable) != 0 {
+				t.Fatalf("status=%s gateway=%s target=%v readable=%v", op.Status, f.mustUser(t).Gateway.GatewayID, p.target, p.readable)
+			}
+		})
 	}
 }
 

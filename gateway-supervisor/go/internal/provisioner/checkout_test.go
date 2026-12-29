@@ -58,18 +58,22 @@ func checkoutFixture(t *testing.T) (*httptest.Server, func(string, ...string) st
 
 func checkoutService(t *testing.T, srv *httptest.Server) *LifecycleService {
 	t.Helper()
-	lookup := func(k string) string {
-		if k == "GITEA_URL" {
-			return srv.URL
-		}
-		return ""
-	}
 	dir, canonicalErr := filepath.EvalSymlinks(t.TempDir())
 	if canonicalErr != nil {
 		t.Fatal(canonicalErr)
 	}
+	return checkoutServiceAt(srv.URL, dir)
+}
+
+func checkoutServiceAt(remote, dir string) *LifecycleService {
+	lookup := func(k string) string {
+		if k == "GITEA_URL" {
+			return remote
+		}
+		return ""
+	}
 	l := &LifecycleService{OpenClawDir: dir, CustomersDir: filepath.Join(dir, "customers"), LookupEnv: lookup, Gitea: giteabroker.NewClient(giteabroker.ClientOptions{LookupEnv: lookup})}
-	l.Gitea.SeedHTTPToken("alice", &giteabroker.HTTPToken{AuthorizationHeader: "Basic fixture", RemoteBaseURL: srv.URL, ExpiresAt: float64(time.Now().Add(time.Hour).UnixMilli())})
+	l.Gitea.SeedHTTPToken("alice", &giteabroker.HTTPToken{AuthorizationHeader: "Basic fixture", RemoteBaseURL: remote, ExpiresAt: float64(time.Now().Add(time.Hour).UnixMilli())})
 	return l
 }
 

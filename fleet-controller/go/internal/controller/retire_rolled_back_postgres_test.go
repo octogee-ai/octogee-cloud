@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -71,6 +72,13 @@ func (v *replacedGuest) Get(ctx context.Context, zone, name string) (*compute.Vm
 		return nil, nil
 	}
 	return v.coldVM.Get(ctx, zone, name)
+}
+
+func (v *replacedGuest) List(ctx context.Context, zone string, labels map[string]string) ([]compute.VmDescription, error) {
+	if v.gone {
+		return nil, nil
+	}
+	return v.coldVM.List(ctx, zone, labels)
 }
 
 func (v *replacedGuest) Delete(context.Context, string, string) error {
@@ -159,9 +167,6 @@ func TestPostgresFailedUpdateLeavesARetirableComputer(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f, _ := failedUpdate(t, tc.stopped, tc.report)
-			if code, body := f.forceReplace(); code != http.StatusNotFound {
-				t.Fatalf("replaced a computer still bound to its gateway: %d %s", code, body)
-			}
 			if op := f.retire("?retainData=true"); op.Status != "succeeded" {
 				t.Fatalf("retirement %s: %s", op.Status, value(op.Error))
 			}
@@ -171,12 +176,220 @@ func TestPostgresFailedUpdateLeavesARetirableComputer(t *testing.T) {
 	}
 }
 
+func TestPostgresOwnerStartsAfterAFailedUpdateIsRebuilt(t *testing.T) {
+	t.Parallel()
+	f, _ := failedUpdate(t, false, bootFailed)
+	f.expiredRebuild("gw-alice-older", true)
+	f.demand()
+	if code, body := f.wake("home/prepare"); code != http.StatusConflict {
+		t.Fatalf("started on a computer whose update failed: %d %s", code, body)
+	}
+	op, vm := f.replace()
+	owner, err := f.db.Users.Get(t.Context(), f.uid)
+	f.check(err)
+	retire := textField(op.Output, "retireOperationId")
+	if op.Status != "succeeded" || !vm.gone || retire == "" || owner.Home.HomeDisk["id"] != "33" || owner.ActivationLease["status"] != "requested" {
+		t.Fatalf("rebuild while the owner waits %s: %s %v", op.Status, value(op.Error), owner.Home)
+	}
+	f.check(f.d.advanceOperation(t.Context(), f.op(retire)))
+	if retired := f.op(retire); retired.Status != "succeeded" || f.runtime() != nil {
+		t.Fatalf("retirement %s: %s", retired.Status, value(retired.Error))
+	}
+	f.expectWake()
+}
+
+// expiredRebuild leaves the records of an unused background rebuild that
+// expired before the controller removed registrations at the end.
+func (f *heldGuestFixture) expiredRebuild(id string, finished bool) {
+	f.t.Helper()
+	type rec = map[string]any
+	const created, claimed = 5, 10
+	f.check(f.db.Gateways.CreateRoot(f.t.Context(), rec{
+		"gatewayId": id, "gatewayClass": "isolated", "ownerUid": f.uid, "builderSlug": f.slug, "desiredStatus": "retired", "desiredRelease": 1, "latestRelease": 1, "liveRelease": 1,
+		"imageProfile": "isolated", "configSchemaVersion": 1, "createdAt": created, "updatedAt": claimed, "createdBy": "fixture", "updatedBy": "fixture", "retirementVersion": 1,
+		"retirementClaim": rec{"operationId": "expired-rebuild-preparation-" + id, "version": 1, "phase": "claimed", "claimedAt": claimed},
+	}))
+	fields := rec{
+		"gatewayId": id, "runtime": "gce-vm", "release": 1, "lifecycle": "failed", "createdAt": created, "heartbeat": rec{"status": "booting"}, "helm": rec{}, "lastError": rec{},
+		"vm": rec{"instanceId": "456", "instanceName": "candidate", "zone": "zone", "status": "TERMINATED"},
+		"vmHome": rec{"durableRebuildCandidate": rec{"uid": f.uid, "phase": "preparing", "instanceId": "456", "home": rec{
+			"id": "457", "name": "candidate-home", "projectId": "project", "zone": "zone", "source": "projects/project/zones/zone/disks/candidate-home", "sizeGb": 40, "diskType": "pd-balanced",
+		}}},
+	}
+	if finished {
+		fields["retiredAt"] = claimed + 1
+	}
+	f.check(f.db.FleetRegistry.Create(f.t.Context(), fields))
+}
+
+func TestPostgresWaitingOwnerWithASetAsideComputerIsRebuilt(t *testing.T) {
+	t.Parallel()
+	for name, finished := range map[string]bool{"after an expired rebuild": true, "while another gateway is retiring": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f, _ := failedUpdate(t, false, bootFailed)
+			if op := f.retire("?retainData=true"); op.Status != "succeeded" {
+				t.Fatalf("retirement %s: %s", op.Status, value(op.Error))
+			}
+			f.expiredRebuild("gw-alice-older", finished)
+			f.demand()
+			if code, body := f.wake("isolated-gateway/allocate"); code != http.StatusConflict {
+				t.Fatalf("started on a computer whose update failed: %d %s", code, body)
+			}
+			op, vm := f.replace()
+			owner, err := f.db.Users.Get(t.Context(), f.uid)
+			f.check(err)
+			if op.Status != "succeeded" || !vm.gone || owner.Home.Computer != nil || owner.Home.HomeDisk["id"] != "33" || owner.Fences.ComputerRecovery != nil || owner.ActivationLease["status"] != "requested" {
+				t.Fatalf("rebuild while the owner waits %s: %s %v", op.Status, value(op.Error), owner.Home)
+			}
+			if finished {
+				f.expectWake()
+				return
+			}
+			if code, body := f.wake("home/prepare"); code != 200 {
+				t.Fatalf("home/prepare: %d %s", code, body)
+			}
+			if code, body := f.wake("isolated-gateway/allocate"); code != http.StatusConflict || !strings.Contains(body, "isolated-gateway-retiring") {
+				t.Fatalf("started beside an unfinished retirement: %d %s", code, body)
+			}
+		})
+	}
+}
+
+func TestPostgresRefusedRebuildLeavesTheOwnerUntouched(t *testing.T) {
+	t.Parallel()
+	f, _ := failedUpdate(t, false, bootFailed)
+	ctx := t.Context()
+	type rec = map[string]any
+	user := func(patch rec) func() {
+		return func() { t.Helper(); f.check(f.db.Users.Patch(ctx, f.uid, patch, nil)) }
+	}
+	disk := maps.Clone(f.guest.disks.Home)
+	unnamed := maps.Clone(disk)
+	delete(unnamed, "name")
+	for _, tc := range []struct {
+		name            string
+		change, restore func()
+	}{
+		{"home restored from an archive", user(rec{"home": rec{"homeArchive": rec{"phase": "restored"}}}), user(rec{"home": rec{"homeArchive": platformstate.Clear}})},
+		{"move left unfinished",
+			func() {
+				f.check(f.db.Users.SetFence(ctx, f.uid, "migration", rec{"operationId": "gone", "state": "moving"}, "absent"))
+			},
+			func() {
+				f.check(f.db.Users.SetFence(ctx, f.uid, "migration", platformstate.Clear, rec{"operationId": "gone", "state": "moving"}))
+			}},
+		{"incomplete home disk record", user(rec{"home": rec{"homeDisk": unnamed}}), user(rec{"home": rec{"homeDisk": disk}})},
+	} {
+		tc.change()
+		if code, body := f.forceReplace(); code != http.StatusConflict {
+			t.Fatalf("%s: accepted a rebuild that cannot finish: %d %s", tc.name, code, body)
+		}
+		owner, err := f.db.Users.Get(ctx, f.uid)
+		f.check(err)
+		if owner.Fences.ComputerRecovery != nil {
+			t.Fatalf("%s: refused rebuild holds the owner: %v", tc.name, owner.Fences.ComputerRecovery)
+		}
+		tc.restore()
+	}
+	if op, vm := f.replace(); op.Status != "succeeded" || !vm.gone {
+		t.Fatalf("rebuild %s: %s", op.Status, value(op.Error))
+	}
+}
+
+func TestPostgresPromotedComputerIsRebuilt(t *testing.T) {
+	t.Parallel()
+	f, _ := failedUpdate(t, false, bootFailed)
+	record := f.runtime().VM
+	name := rebuiltComputerName("test", f.uid, "gw-earlier")
+	record["instanceName"] = name
+	f.check(f.db.FleetRegistry.Patch(t.Context(), f.id, map[string]any{"vm": record}, nil))
+	f.guest.state.Name, f.guest.state.Labels["purpose"] = name, "octogee-rebuild-candidate"
+	if op, vm := f.replace(); op.Status != "succeeded" || !vm.gone {
+		t.Fatalf("rebuild of a promoted computer %s: %s", op.Status, value(op.Error))
+	}
+}
+
+func TestPostgresRebuildWaitsForAStartingComputer(t *testing.T) {
+	t.Parallel()
+	for _, status := range []string{"PROVISIONING", "STAGING"} {
+		t.Run(status, func(t *testing.T) {
+			t.Parallel()
+			f, _ := failedUpdate(t, false, bootFailed)
+			code, body := f.forceReplace()
+			var out map[string]any
+			if err := json.Unmarshal([]byte(body), &out); err != nil || code != http.StatusAccepted {
+				t.Fatalf("forced replacement: %d %s", code, body)
+			}
+			id := textField(out, "operationId")
+			f.guest.state.Status = status
+			f.d.vm = &replacedGuest{coldVM: coldVM{f.guest}}
+			f.check(f.d.advanceOperation(t.Context(), f.op(id)))
+			if op := f.op(id); op.Status != "running" || len(f.guest.events) != 0 {
+				t.Fatalf("rebuild of a starting computer %s: %s %v", op.Status, value(op.Error), f.guest.events)
+			}
+			f.guest.state.Status = "RUNNING"
+			f.check(f.d.advanceOperation(t.Context(), f.op(id)))
+			if op := f.op(id); op.Status != "running" || f.guest.state.Status != "TERMINATED" {
+				t.Fatalf("started computer was not powered off: %s %s", op.Status, f.guest.state.Status)
+			}
+		})
+	}
+}
+
+func TestPostgresRebuildFinishesAnExpiredRetirement(t *testing.T) {
+	t.Parallel()
+	f, _ := failedUpdate(t, false, bootFailed)
+	parked := f.guest.state.Status
+	f.guest.state.Status = "RUNNING"
+	refused := f.retire("")
+	f.guest.state.Status = parked
+	if refused.Status != "failed" {
+		t.Fatalf("retirement of a running computer: %s", refused.Status)
+	}
+	f.check(f.db.Journal.DeleteOperation(t.Context(), refused.ID))
+	op, vm := f.replace()
+	if op.Status != "succeeded" || !vm.gone {
+		t.Fatalf("rebuild %s: %s", op.Status, value(op.Error))
+	}
+	retire, err := f.db.Journal.GetOperation(t.Context(), textField(op.Output, "retireOperationId"))
+	f.check(err)
+	if retire == nil {
+		t.Fatal("the gateway stays claimed by a retirement that no longer exists")
+	}
+	f.check(f.d.advanceOperation(t.Context(), *retire))
+	if done := f.op(retire.ID); done.Status != "succeeded" || f.runtime() != nil {
+		t.Fatalf("retirement %s: %s", done.Status, value(done.Error))
+	}
+}
+
 func TestPostgresForcedReplacementWaitsForTheRetirement(t *testing.T) {
 	t.Parallel()
 	f, _ := failedUpdate(t, false, bootFailed)
 	retired := f.retire("")
-	f.check(f.db.Journal.PatchOperation(t.Context(), retired.ID, map[string]any{"status": "failed"}, nil))
-	if op, vm := f.replace(); op.Status != "failed" || vm.gone || len(f.guest.events) != 0 {
+	mark := func(status string) {
+		t.Helper()
+		f.check(f.db.Journal.PatchOperation(t.Context(), retired.ID, map[string]any{"status": status}, nil))
+	}
+	mark("failed")
+	code, body := f.forceReplace()
+	owner, err := f.db.Users.Get(t.Context(), f.uid)
+	f.check(err)
+	if code != http.StatusConflict || owner.Fences.ComputerRecovery != nil {
+		t.Fatalf("accepted during an unfinished retirement: %d %s %v", code, body, owner.Fences.ComputerRecovery)
+	}
+	mark("succeeded")
+	code, body = f.forceReplace()
+	var out map[string]any
+	if err := json.Unmarshal([]byte(body), &out); err != nil || code != http.StatusAccepted {
+		t.Fatalf("forced replacement: %d %s", code, body)
+	}
+	mark("failed")
+	vm := &replacedGuest{coldVM: coldVM{f.guest}}
+	f.d.vm = vm
+	id := textField(out, "operationId")
+	f.check(f.d.advanceOperation(t.Context(), f.op(id)))
+	if op := f.op(id); op.Status != "failed" || vm.gone || len(f.guest.events) != 0 {
 		t.Fatalf("replaced during an unfinished retirement: %s %v", op.Status, f.guest.events)
 	}
 }

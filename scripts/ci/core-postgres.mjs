@@ -140,22 +140,35 @@ function recordStepFailure({ failures, log }, label, fn) {
 }
 
 function parseMode(only) {
-  if (only === "all" || only === "go") return { runGoFleet: true, runGoOther: true };
-  if (only === "go-fleet") return { runGoFleet: true, runGoOther: false };
-  if (only === "go-other") return { runGoFleet: false, runGoOther: true };
+  if (only === "all" || only === "go") return { runGoFleetController: true, runGoFleetOther: true, runGoOther: true };
+  if (only === "go-fleet") return { runGoFleetController: true, runGoFleetOther: true, runGoOther: false };
+  if (only === "go-fleet-controller") return { runGoFleetController: true, runGoFleetOther: false, runGoOther: false };
+  if (only === "go-fleet-other") return { runGoFleetController: false, runGoFleetOther: true, runGoOther: false };
+  if (only === "go-other") return { runGoFleetController: false, runGoFleetOther: false, runGoOther: true };
   throw new Error(`Unsupported core-postgres mode: ${only}`);
 }
 
-function runGoPostgresSuites({ failures, log, bin, connection, socket, checkout, env, run, runGoFleet, runGoOther }) {
+function runGoPostgresSuites({ failures, log, bin, connection, socket, checkout, env, run, runGoFleetController, runGoFleetOther, runGoOther }) {
   const step = (label, fn) => recordStepFailure({ failures, log }, label, fn);
   if (runGoOther) {
     step("Go core PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "./..."], { cwd: join(root, "core/go"), env }));
   }
-  if (runGoFleet) {
+  if (runGoFleetOther) {
     step("Pinned scheduler messages", () => checkPinnedSchedulerMessages(root, checkout));
+  }
+  if (runGoFleetController || runGoFleetOther) {
     // Go applies this limit to the entire package. The controller race suite simulates
     // hours of restart and recovery ticks against PostgreSQL, so independent tests run in parallel.
-    step("Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "600s", "-count=1", "-run", "^TestPostgres", "./internal/controller", "./internal/adminapi", "./internal/migration", "./cmd/qualify-store-catalog"], { cwd: join(root, "fleet-controller/go"), env: { ...env, OCTOGEE_TEST_RESET_HOST: new URL(env.OCTOGEE_TEST_POSTGRES_DSN).searchParams.get("host") } }));
+    const packages = [
+      ...(runGoFleetController ? ["./internal/controller"] : []),
+      ...(runGoFleetOther ? ["./internal/adminapi", "./internal/migration", "./cmd/qualify-store-catalog"] : []),
+    ];
+    const fleetEnv = runGoFleetController
+      ? { ...env, OCTOGEE_TEST_RESET_HOST: new URL(env.OCTOGEE_TEST_POSTGRES_DSN).searchParams.get("host") }
+      : env;
+    step("Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "600s", "-count=1", "-run", "^TestPostgres", ...packages], { cwd: join(root, "fleet-controller/go"), env: fleetEnv }));
+  }
+  if (runGoFleetOther) {
     step("PostgreSQL state pin-roll failed", () => runStatePinRollCheck({ bin, connection, socket, checkout, env, run }));
   }
   if (runGoOther) {
@@ -177,7 +190,8 @@ function stopPrivateCluster({ started, data, directory, server }) {
 }
 
 export function runCorePostgresChecks({ only = "all" } = {}) {
-  const { runGoFleet, runGoOther } = parseMode(only);
+  const { runGoFleetController, runGoFleetOther, runGoOther } = parseMode(only);
+  const needsNative = runGoFleetController || runGoFleetOther;
   const bin = "/usr/lib/postgresql/16/bin";
   const run = (command, args, options = {}) => execFileSync(command, args, { cwd: root, stdio: "inherit", ...options });
   const server = (command, args) => process.getuid?.() === 0
@@ -202,7 +216,7 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
     run(join(bin, "psql"), [...connection, "-d", "postgres", "-c", "CREATE ROLE octogee_ci_admin LOGIN NOSUPERUSER NOCREATEDB CREATEROLE NOREPLICATION NOBYPASSRLS"]);
     run(join(bin, "createdb"), ["-h", socket, "-U", "postgres", "-O", "octogee_ci_admin", "octogee_ci"]);
     run(join(bin, "psql"), [...connection, "-d", "octogee_ci", "-c", "CREATE EXTENSION vector; CREATE EXTENSION unaccent; CREATE EXTENSION pg_trgm"]);
-    if (runGoFleet) {
+    if (runGoFleetController) {
       // The reset script evicts clients and removes schemas. Keep it off the shared test database.
       run(join(bin, "createdb"), ["-h", socket, "-U", "postgres", "-O", "octogee_ci_admin", "octogee_ci_reset"]);
       run(join(bin, "psql"), [...connection, "-d", "octogee_ci_reset", "-c", "CREATE EXTENSION vector; CREATE EXTENSION unaccent; CREATE EXTENSION pg_trgm"]);
@@ -217,11 +231,11 @@ export function runCorePostgresChecks({ only = "all" } = {}) {
       AND (SELECT extversion FROM pg_extension WHERE extname = 'vector') = '0.8.7'
       FROM pg_roles WHERE rolname = current_user`], { env, encoding: "utf8", stdio: "pipe" });
     if (preflight.trim() !== "t") throw new Error("Core PostgreSQL CI requires a non-superuser CREATEROLE database owner and pgvector 0.8.7");
-    const checkout = runGoFleet ? prepareNativeCheckout(directory, run, env) : "";
-    if (runGoFleet) env.OCTOGEE_TEST_NATIVE_AGENT_DDL = emitNativeDdl(directory, checkout, run, env);
+    const checkout = needsNative ? prepareNativeCheckout(directory, run, env) : "";
+    if (needsNative) env.OCTOGEE_TEST_NATIVE_AGENT_DDL = emitNativeDdl(directory, checkout, run, env);
     const failures = [];
     watch = watchLockHolders({ bin, connection, directory });
-    runGoPostgresSuites({ failures, log, bin, connection, socket, checkout, env, run, runGoFleet, runGoOther });
+    runGoPostgresSuites({ failures, log, bin, connection, socket, checkout, env, run, runGoFleetController, runGoFleetOther, runGoOther });
     if (failures.length) throw new Error(failures.join("\n"));
   } finally {
     watch?.kill();

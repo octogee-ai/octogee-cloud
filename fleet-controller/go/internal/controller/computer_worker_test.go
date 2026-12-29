@@ -7,19 +7,22 @@ import (
 
 	"maps"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
 type archivedGuest struct {
 	*firstVMFixture
 	snapshot                   map[string]any
 	deletes, erasures, backups int
-	gone, wrong                bool
+	stops                      int
+	gone, wrong, rebuilt       bool
 }
 
 func (v *archivedGuest) Get(ctx context.Context, zone, name string) (*compute.VmDescription, error) {
@@ -45,6 +48,11 @@ func (v *archivedGuest) VerifyOwnedSnapshot(_ context.Context, uid string, s map
 	if v.wrong || uid != "u-retained" || s["id"] != v.snapshot["id"] || s["sourceDisk"] != v.snapshot["sourceDisk"] {
 		return errComputerChanged
 	}
+	return nil
+}
+func (v *archivedGuest) Stop(context.Context, string, string) error {
+	v.stops++
+	v.state.Status = "TERMINATED"
 	return nil
 }
 func (v *archivedGuest) Delete(_ context.Context, zone, name string) error {
@@ -83,10 +91,17 @@ func (v *archivedGuest) RestoreOwnedSnapshot(ctx context.Context, uid string, s 
 	return v.home, nil
 }
 func (v *archivedGuest) PlaceAcrossZones(ctx context.Context, z []string, o compute.VmCreateOpts, b bool) (*compute.VmDescription, error) {
+	gateway := o.Metadata["gateway-id"]
+	if v.rebuilt {
+		// The provider fixture names one gateway per owner. A rebuilt owner gets another.
+		o.Metadata = maps.Clone(o.Metadata)
+		o.Metadata["gateway-id"] = "gw-retained"
+	}
 	vm, e := v.firstVMFixture.PlaceAcrossZones(ctx, z, o, b)
 	if e != nil {
 		return nil, e
 	}
+	vm.Metadata["gateway-id"] = gateway
 	vm.ID = "731"
 	vm.Disks = []compute.AttachedGuestDisk{{Source: "projects/project/zones/zone/disks/boot", Boot: true, AutoDelete: true}, {Source: textField(v.home, "source"), DeviceName: "octogee-home"}}
 	v.gone = false
@@ -119,6 +134,7 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 		return adminapi.VerifiedIdentity{OwnerID: "fixture-operator", Operator: true, OperatorOnly: true}, nil
 	}}})
 	defer srv.Shutdown(ctx)
+	var reply map[string]any
 	request := func(route, body string, want int) string {
 		t.Helper()
 		r := httptest.NewRequest("POST", "/api/admin/"+route, strings.NewReader(body))
@@ -129,9 +145,9 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 		if w.Code != want {
 			t.Fatalf("%s failed: %d %s", route, w.Code, w.Body.String())
 		}
-		var data map[string]any
-		check(json.Unmarshal(w.Body.Bytes(), &data))
-		return textField(data, "operationId")
+		reply = nil
+		check(json.Unmarshal(w.Body.Bytes(), &reply))
+		return textField(reply, "operationId")
 	}
 	owner := func() *platformstate.PlatformUserRecord { u, e := db.Users.Get(ctx, uid); check(e); return u }
 	step := func(opID, status string) {
@@ -267,6 +283,7 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 	}))
 	check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
 	m.state.Status = "TERMINATED"
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeCheckpoint": map[string]any{"name": "20261226T222800Z.tar.gz", "instanceId": "731"}}}, nil))
 	replace := request(bound, "{}", 202)
 	request(bound, "{}", 409)
 	step(replace, "running")
@@ -275,9 +292,10 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 	}
 	step(replace, "running")
 	step(replace, "succeeded")
-	if v.deletes != 2 || v.erasures != 1 || owner().Home.HomeDisk["id"] != "717" {
-		t.Fatal("replacement did not retain protected disk")
+	if v.deletes != 2 || v.erasures != 1 || owner().Home.HomeDisk["id"] != "717" || owner().Home.HomeCheckpoint != nil {
+		t.Fatal("replacement did not keep the protected disk alone")
 	}
+	checkpoint := map[string]any{"name": "20261228T013342Z.tar.gz", "generation": "1798421624257763", "size": 2048, "sha256": strings.Repeat("a", 64), "instanceId": "735", "completedAt": 490, "coverage": "builder-home-v2", "writerProtocol": 2}
 	// A stale owner-parked VM may be replaced only after explicit acceptance
 	// and under the same Shared placement. A failed retry must reuse its claim.
 	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.return"}, func(tx *platformstate.Store) error {
@@ -288,7 +306,7 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 			return e
 		}
 		parked := map[string]any{"gatewayId": id, "instanceId": "735", "instanceName": m.state.Name, "zone": m.state.Zone, "vmSpec": rt.VMSpec, "parkedAt": 600, "checkpoint": map[string]any{"outcome": "stale", "requestedAt": 500, "completedAt": nil}}
-		return tx.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 600}, "home": map[string]any{"computer": parked}}, nil)
+		return tx.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 600}, "home": map[string]any{"computer": parked, "homeCheckpoint": checkpoint}}, nil)
 	}))
 	check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease2", "generation": 2, "status": "parked", "targetGatewayId": id}, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
 	const parked = "users/u-retained/vm/replace"
@@ -304,17 +322,186 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 	}
 	v.gone = false
 	step(recoveryID, "failed")
-	if v.deletes != 2 || owner().Fences.ComputerRecovery == nil {
+	if v.deletes != 2 || owner().Fences.ComputerRecovery == nil || owner().Home.HomeCheckpoint["generation"] != checkpoint["generation"] {
 		t.Fatal("unexpected VM replacement or fence release")
 	}
 	m.state.ID = "735"
-	if request(parked, force, 202) != recoveryID {
-		t.Fatal("force recovery retry changed claim")
+	foreign := maps.Clone(checkpoint)
+	foreign["instanceId"] = "736"
+	setCheckpoint := func(cp map[string]any) {
+		check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeCheckpoint": cp}}, nil))
 	}
+	retry := func() {
+		t.Helper()
+		if request(parked, force, 202) != recoveryID {
+			t.Fatal("force recovery retry changed claim")
+		}
+	}
+	rejectForeign := func(deletes int) {
+		t.Helper()
+		step(recoveryID, "failed")
+		u := owner()
+		if v.deletes != deletes || u.Home.HomeCheckpoint["instanceId"] != "736" || u.Home.Computer["instanceId"] != "735" || u.Fences.ComputerRecovery["operationId"] != recoveryID {
+			t.Fatal("replacement consumed a different guest's checkpoint or lost the original claim")
+		}
+		setCheckpoint(checkpoint)
+		retry()
+	}
+	setCheckpoint(foreign)
+	retry()
+	rejectForeign(2)
 	step(recoveryID, "running")
 	step(recoveryID, "running")
+	if !v.gone || v.deletes != 3 || owner().Home.HomeCheckpoint["instanceId"] != "735" {
+		t.Fatal("expected the original checkpoint to survive VM deletion")
+	}
+	// Publication must recheck custody even after the old VM is gone.
+	setCheckpoint(foreign)
+	rejectForeign(3)
 	step(recoveryID, "succeeded")
 	if v.deletes != 3 || v.erasures != 1 || owner().Home.Computer != nil || owner().Fences.ComputerRecovery != nil {
 		t.Fatal("force recovery convergence failed")
 	}
+
+	replaced, e := db.Journal.GetOperation(ctx, recoveryID)
+	check(e)
+	if owner().Home.HomeCheckpoint != nil || nestedMap(replaced.Output, "homeCheckpoint")["generation"] != checkpoint["generation"] {
+		t.Fatal("replacement did not retire the predecessor checkpoint into the journal")
+	}
+	// The next computer parks while still bound to its gateway, its owner is on
+	// Shared and a background update never finishes. One request rebuilds it
+	// from the home disk, whatever left it there.
+	v.gone = false
+	m.state.ID, m.state.Status = "741", "RUNNING"
+	check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": map[string]any{"instanceName": m.state.Name, "zone": "zone", "instanceId": "741", "status": "RUNNING"}, "vmInstance": map[string]any{"ownerUid": uid, "builderSlug": "retained", "replicas": 1}}, nil))
+	request(parked+"?dryRun=true", force, 200)
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeCheckpoint": map[string]any{"name": "20261227T222800Z.tar.gz", "generation": "9007199254740995", "size": 2048, "sha256": strings.Repeat("a", 64), "instanceId": "741", "completedAt": 690, "writerProtocol": 2}}}, nil))
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "stuck-update", "kind": "prewarm-gateway", "status": "running", "createdBy": "fixture", "createdAt": 700, "startedAt": 701, "steps": []any{}, "gatewayId": id, "inputUid": uid, "input": map[string]any{"uid": uid, "gatewayId": id, "mode": "guest-release", "generation": 2}, "output": map[string]any{"prewarmState": "booting"}}))
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "move-in-flight", "kind": "migrate-user", "status": "pending", "createdBy": "fixture", "createdAt": 702, "steps": []any{}, "inputUid": uid, "input": map[string]any{"uid": uid, "fromGatewayId": from, "toGatewayId": id}}))
+	request(parked, force, 409)
+	check(db.Journal.PatchOperation(ctx, "move-in-flight", map[string]any{"status": "failed", "completedAt": 703, "error": "cancelled"}, nil))
+	request(parked, "{}", 404)
+	const give = "users/u-retained/isolated-gateway"
+	check(db.Config.PatchOrchestrator(ctx, map[string]any{"sizingProfiles": map[string]any{"kept": map[string]any{"isolation": "isolated", "sizingTier": "s", "computer": map[string]any{"runtime": "gce-vm", "homeSizeGiB": 30, "machineType": "e2-standard-4", "provisioningModel": "STANDARD", "bootDisk": map[string]any{"type": "pd-balanced", "sizeGb": 40}}}}}, ""))
+	if request(give, `{"sizingProfile":"kept"}`, 409); reply["code"] != "user-has-isolated-gateway" || !strings.Contains(textField(reply, "error"), "POST /api/admin/users/u-retained/vm/replace") {
+		t.Fatalf("refused give does not name the rebuild: %v", reply)
+	}
+	rebuild := request(parked, force, 202)
+	stuck, e := db.Journal.GetOperation(ctx, "stuck-update")
+	check(e)
+	old, e := db.Gateways.GetRoot(ctx, id)
+	check(e)
+	if stuck.Status != "failed" || stuck.Output["prewarmState"] != "superseded" || old.DesiredStatus != "paused" || owner().Fences.ComputerRecovery["instanceId"] != "741" {
+		t.Fatal("rebuild left the stuck update or its gateway running, or took no claim")
+	}
+	step(rebuild, "running")
+	if v.stops != 1 || v.deletes != 3 {
+		t.Fatal("parked computer was not powered off first")
+	}
+	step(rebuild, "running")
+	step(rebuild, "running")
+	step(rebuild, "succeeded")
+	done, e := db.Journal.GetOperation(ctx, rebuild)
+	check(e)
+	retire := textField(done.Output, "retireOperationId")
+	old, e = db.Gateways.GetRoot(ctx, id)
+	check(e)
+	unbound, e := db.FleetRegistry.Get(ctx, id)
+	check(e)
+	if kept := owner(); v.deletes != 4 || v.erasures != 1 || kept.Home.HomeDisk["id"] != "717" || kept.Home.Computer != nil || kept.Home.HomeCheckpoint != nil || textField(nestedMap(done.Output, "homeCheckpoint"), "instanceId") != "741" || kept.Fences.ComputerRecovery != nil || unbound.VM != nil || retire == "" || old.DesiredStatus != "retired" || old.RetirementClaim["operationId"] != retire {
+		t.Fatal("rebuild did not keep the home disk, release the computer and retire its gateway")
+	}
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	transport := &retiringGateway{gateway: id, attempts: 1}
+	chart, env := d.k8s, d.env
+	d.runner, d.k8s, d.env = transport, kube.NewClient("fixture", transport), maps.Clone(env)
+	maps.Copy(d.env, map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"})
+	step(retire, "succeeded")
+	d.runner, d.k8s, d.env = nil, chart, env
+	if unbound, e = db.FleetRegistry.Get(ctx, id); e != nil || unbound != nil {
+		t.Fatal("retired gateway kept its registration", e)
+	}
+	// The same give that was refused while the parked computer existed now
+	// starts a new gateway, and its first boot attaches the kept home disk.
+	live, e := db.Gateways.GetRelease(ctx, id, 1)
+	check(e)
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: from, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: live.Payload, PayloadHash: live.PayloadHash}))
+	// An earlier version of the replacement left the backup record of the
+	// deleted computer behind. It must not hold the next start.
+	stale := nestedMap(done.Output, "homeCheckpoint")
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeCheckpoint": stale}}, nil))
+	request(give, `{"sizingProfile":"kept"}`, 202)
+	owned, e := db.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{OwnerUID: uid, GatewayClass: "isolated"})
+	check(e)
+	var next platformstate.GatewayRoot
+	for _, r := range owned {
+		if r.DesiredStatus == "running" {
+			next = r
+		}
+	}
+	fields := initialRegistry(next.GatewayID, 1)
+	fields["runtime"], fields["vmSpec"] = "gce-vm", rt.VMSpec
+	check(db.FleetRegistry.Create(ctx, fields))
+	fresh, e := db.FleetRegistry.Get(ctx, next.GatewayID)
+	check(e)
+	v.rebuilt = true
+	other := maps.Clone(stale)
+	other["instanceId"] = "999"
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeCheckpoint": other}}, nil))
+	if e := d.firstBoot(ctx, next, fresh); e == nil || !v.gone {
+		t.Fatal("started without the backup of a computer that was never replaced", e)
+	}
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeCheckpoint": stale}}, nil))
+	// The journal drops a finished replacement after its retention window.
+	// The owner may return, or be given a computer, long after that.
+	check(db.Journal.DeleteOperation(ctx, rebuild))
+	check(d.firstBoot(ctx, next, fresh))
+	booted, e := db.FleetRegistry.Get(ctx, next.GatewayID)
+	check(e)
+	if booted.VM["instanceId"] != "731" || v.gone || m.state.Metadata["gateway-id"] != next.GatewayID || owner().Home.HomeDisk["id"] != "717" || owner().Home.HomeCheckpoint != nil {
+		t.Fatal("new gateway did not boot on the kept home disk alone")
+	}
+	// That give fails too, the computer parks with an unusable boot disk and
+	// its retirement is refused. The same rebuild request ends that as well.
+	open, e := db.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+	check(e)
+	for _, op := range open {
+		check(db.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "completedAt": 800, "error": "boot disk full"}, nil))
+	}
+	second := next.GatewayID
+	m.state.Status, m.state.Disks = "SUSPENDED", []compute.AttachedGuestDisk{{Source: "projects/project/zones/zone/disks/boot", Boot: true, AutoDelete: true}, {Source: textField(m.home, "source"), DeviceName: "octogee-home"}}
+	check(db.Gateways.PatchRoot(ctx, second, map[string]any{"desiredStatus": "paused"}, nil))
+	check(db.FleetRegistry.Patch(ctx, second, map[string]any{"vm": map[string]any{"instanceName": m.state.Name, "zone": "zone", "instanceId": "731", "status": "SUSPENDED"}, "vmBootRecovery": map[string]any{"instanceId": "731", "ready": false}}, nil))
+	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.retire"}, func(tx *platformstate.Store) error {
+		root, e := tx.Gateways.GetRoot(ctx, second)
+		if e != nil {
+			return e
+		}
+		return adminapi.ClaimRetirement(ctx, tx, root, "retire-refused", "operator", d.now().UnixMilli(), map[string]any{})
+	}))
+	step("retire-refused", "failed")
+	if refused, e := db.Journal.GetOperation(ctx, "retire-refused"); e != nil || value(refused.Error) != "retirement authority changed: guest" {
+		t.Fatal("retirement was not refused for the computer's boot state", e, value(refused.Error))
+	}
+	// The record of the first deleted computer is still there. A second
+	// replacement must not lose the proof that it is out of date.
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeCheckpoint": stale}}, nil))
+	again := request(parked, force, 202)
+	for _, want := range []string{"running", "running", "running", "succeeded"} {
+		step(again, want)
+	}
+	done, e = db.Journal.GetOperation(ctx, again)
+	check(e)
+	if done.Output["retireOperationId"] != "retire-refused" || v.deletes != 5 || owner().Home.HomeDisk["id"] != "717" {
+		t.Fatal("rebuild did not resume the refused retirement")
+	}
+	if owner().Home.HomeCheckpoint != nil {
+		t.Fatal("a second rebuild kept the backup record of the first deleted computer")
+	}
+	transport = &retiringGateway{gateway: second, attempts: 1}
+	d.runner, d.k8s, d.env = transport, kube.NewClient("fixture", transport), maps.Clone(env)
+	maps.Copy(d.env, map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"})
+	step("retire-refused", "succeeded")
+	d.runner, d.k8s, d.env = nil, chart, env
 }

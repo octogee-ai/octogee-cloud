@@ -267,8 +267,14 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 			if u.Fences.PendingNativeSchedulerRetirement != nil {
 				return nil, ownedRefusal("scheduler-retirement-pending", "the retained computer must start once more before a plan without a home disk can be used")
 			}
-		case !reflect.DeepEqual(computer, verifiedComputer) || DetachedComputer(ctx, tx, u) != nil:
+		case !reflect.DeepEqual(computer, verifiedComputer):
 			return conflict("parked computer unavailable")
+		default:
+			if err := DetachedComputer(ctx, tx, u); errors.Is(err, errNotDetached) {
+				return conflict("parked computer unavailable")
+			} else if err != nil {
+				return nil, err
+			}
 		}
 		// Keep the old lease until the controller verifies the actual restored device.
 		rearmed = nil

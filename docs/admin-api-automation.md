@@ -1382,21 +1382,18 @@ identifies one attempt, as for `restore-serving`.
 
 ### Retained Builder diagnostics
 
-Authenticated operators can read `GET /users/:uid/retained-release` for one
-customer's placement, lease, snapshot custody, owned Builder assignments,
-VM identity and installed image observations. The `installed` field uses the
-same live guest checks as the fleet assessment. The optional `prewarm` receipt
-reports the most recent environment guest update only if it succeeded and
-parked the current lease's VM. Compare its generation, release, instance and
-disks with the observed machine before relying on that receipt. Add `?targetSourceSha=<full SHA>`
-to resolve the immutable target in the same response. The snapshot includes
-the customer's current Shared gateway without other customers' assignments.
+Authenticated operators can read `GET /users/:uid/retained-release` to see the
+Builder a customer has parked while a Shared gateway serves them. It returns:
 
-`POST /users/:uid/activation-lease/return` takes `{"leaseId":"…","generation":7}`.
-The journal records the operator. A matching active, serving Builder owned by
-the customer receives a normal return request (202, or 200 if already requested).
-A stale lease or mismatched allocation returns 409. Wait for placement to move
-to Shared and the Builder to park before counting a successful return.
+- `user`: the customer's `uid`, current `gateway.gatewayId` and
+  `activationLease` (`targetGatewayId`, `leaseId`, `generation`, `status`).
+- `gateways`: each isolated gateway the customer owns that is not retired, with
+  its `gatewayId`, `gatewayClass`, `desiredStatus`, `ownerUid`, `liveRelease`,
+  `assignmentCount` and `allocation` (`leaseId`, `generation`, `claimedByUid`).
+- `runtimes`: the `gatewayId` and `vm` (`instanceName`, `status`) of each of
+  those gateways.
+
+An unknown user returns 404.
 
 An assigned Builder can return to a replacement Shared gateway when both
 gateways verify the same full OpenClaw source revision. Each gateway must

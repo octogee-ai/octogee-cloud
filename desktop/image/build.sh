@@ -137,7 +137,7 @@ cleanup() {
   if [[ "$KEEP_BUILDER" == 1 ]]; then
     log "keeping builder $target"
   else
-    gcloud compute instances delete "$target" --zone "$ZONE" --project "$PROJECT" --quiet >/dev/null 2>&1 || true
+    gcloud compute instances delete "$target" --zone "$ZONE" --project "$PROJECT" --quiet --async >/dev/null 2>&1 || true
     log "builder deleted: $target"
   fi
 }
@@ -248,7 +248,7 @@ run_preload_from_base() {
   printf 'octo:%s\n' "$(cat "$SSH_KEY.pub")" > "$payload/preload-ssh-keys"
   log "preloading ${IMAGE_NAME} directly from cached base image ${base_image}"
   create_instance_in_first_available_zone "$BUILDER" --project "$PROJECT" \
-    --machine-type n2-standard-4 \
+    --machine-type n2-standard-8 \
     --image "$base_image" --image-project "$PROJECT" \
     --boot-disk-size "${IMAGE_DISK_GB}GB" --boot-disk-type pd-ssd \
     --scopes storage-rw,logging-write \
@@ -257,7 +257,12 @@ run_preload_from_base() {
     --metadata-from-file "ssh-keys=$payload/preload-ssh-keys" \
     ${service_account_args[@]+"${service_account_args[@]}"} ${ci_lifetime_args[@]+"${ci_lifetime_args[@]}"}
 
-  pssh() { gcloud compute ssh "octo@$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet --ssh-key-file "$SSH_KEY" --command "$1" 2>/dev/null; }
+  local pssh_ctl="$payload/pssh.sock"
+  pssh() {
+    gcloud compute ssh "octo@$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet --ssh-key-file "$SSH_KEY" \
+      --ssh-flag="-o ControlMaster=auto" --ssh-flag="-o ControlPath=$pssh_ctl" --ssh-flag="-o ControlPersist=60" \
+      --command "$1" 2>/dev/null
+  }
 
   local deadline=$(( $(date +%s) + 300 ))
   while (( $(date +%s) < deadline )); do
@@ -362,6 +367,9 @@ rm -rf /var/log/journal/* /home/octo/.cache/hyprland /home/octo/.local/state/oct
 sync
 SEAL
 
+  if [[ -S "$pssh_ctl" ]]; then
+    ssh -S "$pssh_ctl" -O exit "octo@$BUILDER" >/dev/null 2>&1 || true
+  fi
   log "stopping preload VM to release boot disk ${BUILDER}"
   gcloud compute instances stop "$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet
   local family_args=()

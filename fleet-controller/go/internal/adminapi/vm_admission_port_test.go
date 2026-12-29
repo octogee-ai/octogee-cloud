@@ -58,7 +58,8 @@ func (p *vmAdmissionPort) parkedOwner(name string, checkpoint string, computer p
 	uid, gateway = "uid-"+name, "gw-"+name
 	parked := placementRow{"gatewayId": gateway, "instanceName": "octo-" + name, "zone": "us-central1-a", "instanceId": "i-" + name, "status": "SUSPENDED", "parkedAt": 100, "checkpoint": placementRow{"outcome": checkpoint, "requestedAt": 90, "completedAt": 95}}
 	maps.Copy(parked, computer)
-	p.user(uid, name, "shared-a", placementRow{"home": placementRow{"computer": parked}})
+	disk := placementRow{"projectId": "project", "zone": "us-central1-a", "name": "home-" + name, "source": "projects/project/zones/us-central1-a/disks/home-" + name, "id": "33", "sizeGb": 50, "diskType": "pd-balanced"}
+	p.user(uid, name, "shared-a", placementRow{"home": placementRow{"computer": parked, "homeDisk": disk}})
 	return uid, gateway
 }
 
@@ -201,7 +202,12 @@ func TestPostgresParkedVMReplacementNeedsAFreshCheckpointOrAnAcknowledgedForce(t
 	}
 	for _, status := range []string{"requested", "provisioning", "activating", "active", "returning"} {
 		refused["lease-"+status] = func(uid, _ string) {
-			p.check(p.db.Users.SetActivationLease(ctx, uid, placementRow{"leaseId": "lease-1", "generation": 1, "status": status}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+			lease := placementRow{"leaseId": "lease-1", "generation": 1, "status": status}
+			if status == "requested" {
+				// Only a start that has no gateway yet may wait for the rebuild.
+				lease["targetGatewayId"] = "gw-target"
+			}
+			p.check(p.db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 		}
 	}
 	for name, seed := range refused {

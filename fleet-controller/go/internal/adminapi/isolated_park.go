@@ -17,7 +17,8 @@ var (
 	homeArchiveHash  = regexp.MustCompile(`^[a-f0-9]{64}$`)
 )
 
-func validHomeCheckpoint(c map[string]any, instance string) bool {
+// ValidHomeCheckpoint verifies the checkpoint receipt belongs to the specified guest.
+func ValidHomeCheckpoint(c map[string]any, instance string) bool {
 	size, protocol := rollbackNumber(c["size"]), rollbackNumber(c["writerProtocol"])
 	return positiveIdentity.MatchString(instance) && c["instanceId"] == instance &&
 		positiveIdentity.MatchString(asString(c["generation"])) && homeArchiveName.MatchString(asString(c["name"])) &&
@@ -36,7 +37,7 @@ func validParkedHome(home platformstate.UserHomeState, vm map[string]any) bool {
 		d["source"] != "projects/"+project+"/zones/"+zone+"/disks/"+name {
 		return false
 	}
-	return validHomeCheckpoint(home.HomeCheckpoint, asString(vm["instanceId"]))
+	return ValidHomeCheckpoint(home.HomeCheckpoint, asString(vm["instanceId"]))
 }
 
 func (q isolatedRepair) noCompetingWork(ctx context.Context, tx *platformstate.Store) (bool, error) {

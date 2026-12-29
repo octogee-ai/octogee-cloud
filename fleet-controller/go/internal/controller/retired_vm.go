@@ -239,6 +239,60 @@ func (d *deploymentReconciler) eraseRetiredVM(ctx context.Context, op platformst
 	return true, nil
 }
 
+// homeWithoutComputer returns the home disk of an owner whose computer is gone,
+// as when a new gateway never got one. It is nil when the owner has neither.
+// Nothing else may still use the disk; replaced computers have their own disks.
+func (d *deploymentReconciler) homeWithoutComputer(ctx context.Context, owner *platformstate.PlatformUserRecord, proofs map[string]map[string]any) (map[string]any, error) {
+	h := owner.Home
+	if h.Computer != nil || h.HomeArchive != nil {
+		return nil, deletionChanged("computer")
+	}
+	if h.HomeDisk == nil {
+		return nil, nil
+	}
+	if textField(h.HomeDisk, "id") == "" || textField(h.HomeDisk, "source") == "" || unsafeErasureMigration(h.HomeMigration) || len(h.HomeErasure) > 0 {
+		return nil, deletionChanged("home disk")
+	}
+	if d.vm == nil || d.releaseEnvironment == "" {
+		return nil, deletionChanged("computer provider")
+	}
+	found, err := d.vm.List(ctx, "", map[string]string{"octogee-owner-uid": strings.ToLower(owner.UID), "octogee-environment": d.releaseEnvironment})
+	if err != nil {
+		return nil, err
+	}
+	for _, vm := range found {
+		if proofs[vm.Metadata["gateway-id"]]["runtime"] != replacedVM {
+			return nil, deletionChanged("unknown computer")
+		}
+	}
+	return h.HomeDisk, nil
+}
+
+func (d *deploymentReconciler) eraseHomeWithoutComputer(ctx context.Context, op platformstate.OperationRecord) error {
+	read := func() (map[string]any, error) {
+		claim, err := readDeletionClaim(ctx, d.store, op, d.now().UnixMilli())
+		if err != nil || claim.owner.Home.Computer != nil || claim.owner.Home.HomeArchive != nil {
+			return nil, err
+		}
+		return d.homeWithoutComputer(ctx, claim.owner, nil)
+	}
+	home, err := read()
+	if err != nil || home == nil {
+		return err
+	}
+	provider, ok := d.vm.(retiredHomeEraser)
+	if !ok {
+		return deletionChanged("computer provider")
+	}
+	return provider.EraseDetachedOwnerHome(ctx, home, textField(op.Input, "uid"), func() error {
+		current, err := read()
+		if err == nil && !reflect.DeepEqual(home, current) {
+			err = deletionChanged("home disk")
+		}
+		return err
+	})
+}
+
 func unsafeErasureMigration(m map[string]any) bool {
 	return m != nil && (m["phase"] != "complete" || m["id"] != nil || m["source"] != nil || m["target"] != nil || m["copy"] != nil)
 }

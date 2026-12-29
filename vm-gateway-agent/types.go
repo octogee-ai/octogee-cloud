@@ -127,9 +127,13 @@ type GatewayVmRuntimeResponse struct {
 	HomeCheckpoint HomeCheckpointSignal   `json:"homeCheckpoint"`
 }
 
+// GatewayVmDiskSample is the state disk, which holds the home. The boot
+// fields are the root filesystem, where images are pulled.
 type GatewayVmDiskSample struct {
-	SizeBytes int64 `json:"sizeBytes"`
-	FreeBytes int64 `json:"freeBytes"`
+	SizeBytes     int64 `json:"sizeBytes"`
+	FreeBytes     int64 `json:"freeBytes"`
+	BootSizeBytes int64 `json:"bootSizeBytes,omitempty"`
+	BootFreeBytes int64 `json:"bootFreeBytes,omitempty"`
 }
 
 type GatewayVmContainerImage struct {

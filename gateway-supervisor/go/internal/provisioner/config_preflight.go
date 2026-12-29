@@ -338,7 +338,7 @@ func (p configPreflight) run(ctx context.Context) (map[string]any, error) {
 	if p.kind == "sharedSource" {
 		return p.attestSharedSource()
 	}
-	if err := p.m.rlockConfig(ctx); err != nil {
+	if err := p.m.rlockConfig(ctx, p.kind == "sharedEligibility"); err != nil {
 		return nil, err
 	}
 	defer p.m.runlockConfig()

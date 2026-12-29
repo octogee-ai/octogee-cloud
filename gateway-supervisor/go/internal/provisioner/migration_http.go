@@ -185,18 +185,20 @@ func (m *MigrationHTTPState) unlockOperation(slug string, podWide bool) {
 }
 
 type configLockWaiter struct {
-	write bool
-	ch    chan struct{}
+	eligibility bool
+	write       bool
+	ch          chan struct{}
 }
 
 type configRWLock struct {
-	mu           sync.Mutex
-	readers      int
-	writerActive bool
-	waiters      []configLockWaiter
+	hasEligibility bool
+	mu             sync.Mutex
+	readers        int
+	writerActive   bool
+	waiters        []configLockWaiter
 }
 
-func (l *configRWLock) rlock(ctx context.Context) error {
+func (l *configRWLock) rlock(ctx context.Context, eligibility bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -206,7 +208,9 @@ func (l *configRWLock) rlock(ctx context.Context) error {
 		l.mu.Unlock()
 		return nil
 	}
-	w := configLockWaiter{write: false, ch: make(chan struct{})}
+	w := configLockWaiter{eligibility: eligibility, ch: make(chan struct{})}
+	// Preserve arrival order if the writer ahead of us cancels.
+	l.hasEligibility = l.hasEligibility || eligibility
 	l.waiters = append(l.waiters, w)
 	l.mu.Unlock()
 
@@ -283,6 +287,20 @@ func (l *configRWLock) unlock() {
 
 func (l *configRWLock) unlockLocked() {
 	l.writerActive = false
+	// Only a writer handing off the lock admits the short local eligibility
+	// checks as a group. New arrivals cannot join them ahead of a waiting
+	// writer. Other readers and writers keep their relative order.
+	if l.hasEligibility {
+		l.hasEligibility = false
+		l.waiters = slices.DeleteFunc(l.waiters, func(w configLockWaiter) bool {
+			if !w.eligibility {
+				return false
+			}
+			l.readers++
+			close(w.ch)
+			return true
+		})
+	}
 	l.wakeLocked()
 }
 
@@ -318,11 +336,11 @@ func (l *configRWLock) wakeLocked() {
 	}
 }
 
-func (m *MigrationHTTPState) rlockConfig(ctx context.Context) error {
+func (m *MigrationHTTPState) rlockConfig(ctx context.Context, eligibility bool) error {
 	if m.Lifecycle == nil {
 		return errRefuseStage
 	}
-	return m.Lifecycle.configLock.rlock(ctx)
+	return m.Lifecycle.configLock.rlock(ctx, eligibility)
 }
 
 func (m *MigrationHTTPState) runlockConfig() {
