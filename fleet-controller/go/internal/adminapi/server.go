@@ -384,7 +384,6 @@ func loopsForWritePath(path string) []string {
 		strings.HasSuffix(path, "/desired-status"),
 		strings.HasSuffix(path, "/roll-recovery"),
 		strings.HasSuffix(path, "/recover-unreachable"),
-		strings.HasSuffix(path, "/activation-lease/return"),
 		strings.HasSuffix(path, "/activation-lease/fail-and-park"),
 		strings.HasSuffix(path, "/vm/replace"),
 		strings.HasSuffix(path, "/vm/archive"),
