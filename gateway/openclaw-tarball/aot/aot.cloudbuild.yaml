@@ -50,7 +50,7 @@ steps:
     bash gateway/openclaw-tarball/aot/build-aot-archive.sh /tmp/openclaw-checkout "$$PWD/aot-out" "$${carry_patches}"
 artifacts:
   objects:
-    location: '${_ARTIFACTS}'
+    location: '${_ARTIFACTS}/$BUILD_ID'
     paths:
     - 'aot-out/openclaw-aot-linux-x64.tar.gz'
     - 'aot-out/openclaw-aot-*.tgz'

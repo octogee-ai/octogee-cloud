@@ -112,13 +112,15 @@ export function imagesBundle({ cloudSha, sourceSha }) {
 
 export function aotBundle({ sourceSha, openclawRepo = "ceckert/openclaw", applyCarry = true }) {
   requireSha(sourceSha, "--source-sha");
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(openclawRepo ?? "")) {
+  if (typeof openclawRepo !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(openclawRepo)) {
     throw new Error("--openclaw-repo must be owner/repo");
   }
   const apply = typeof applyCarry === "boolean" ? String(applyCarry) : applyCarry;
   if (apply !== "true" && apply !== "false") {
     throw new Error("--apply-carry must be true or false");
   }
+  const repoSlug = openclawRepo.replace("/", "--");
+  const variant = apply === "true" ? "carry" : "raw";
   return {
     label: "aot",
     config: "gateway/openclaw-tarball/aot/aot.cloudbuild.yaml",
@@ -126,7 +128,7 @@ export function aotBundle({ sourceSha, openclawRepo = "ceckert/openclaw", applyC
       _OPENCLAW_REPO: openclawRepo,
       _SOURCE_SHA: sourceSha,
       _APPLY_CARRY: apply,
-      _ARTIFACTS: `${SOURCE_STAGING}/${sourceSha.slice(0, 12)}/aot-artifacts`,
+      _ARTIFACTS: `${SOURCE_STAGING}/${sourceSha.slice(0, 12)}/aot-artifacts/${repoSlug}/${variant}`,
     },
     copies: [{ from: join(ROOT, "gateway/openclaw-tarball/aot"), to: "gateway/openclaw-tarball/aot" }],
   };
@@ -285,7 +287,7 @@ const COMMANDS = {
   },
   aot: opts => submit(aotBundle({
     sourceSha: opts["source-sha"],
-    ...(typeof opts["openclaw-repo"] === "string" ? { openclawRepo: opts["openclaw-repo"] } : {}),
+    ...(opts["openclaw-repo"] !== undefined ? { openclawRepo: opts["openclaw-repo"] } : {}),
     ...(opts["apply-carry"] !== undefined ? { applyCarry: opts["apply-carry"] } : {}),
   }), opts),
   wait: (opts, ids) => waitForBuilds(ids, run),
