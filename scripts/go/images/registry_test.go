@@ -92,20 +92,30 @@ func TestPublishesOneIndexPerImageAndNamesItsDigest(t *testing.T) {
 }
 
 func TestPublishesMergedLaneDigestsForOnePlatform(t *testing.T) {
-	gateway := map[string]string{
-		"gateway-edge":            digest("1"),
-		"octogee-gateway":         digest("1"),
-		"octogee-gateway-builder": digest("1"),
-	}
-	services := map[string]string{}
-	for _, name := range everyImage() {
-		if _, inGateway := gateway[name]; !inGateway {
-			services[name] = digest("1")
+	workflow := nodetest.Read(t, scripttest.Path(".github/workflows/build-main.yml"))
+	var lanes [][]string
+	for _, line := range strings.Split(workflow, "\n") {
+		if list, ok := strings.CutPrefix(strings.TrimSpace(line), "images: "); ok {
+			lanes = append(lanes, strings.Split(strings.TrimSpace(list), ","))
 		}
 	}
+	if len(lanes) != 2 {
+		t.Fatalf("build-main.yml defines %d image lanes, want 2", len(lanes))
+	}
+	var partitioned []string
 	directory := t.TempDir()
-	nodetest.Write(t, filepath.Join(directory, "amd64-gateway.json"), nodetest.JSON(t, map[string]any{"platform": "linux/amd64", "images": gateway}), 0o600)
-	nodetest.Write(t, filepath.Join(directory, "amd64-services.json"), nodetest.JSON(t, map[string]any{"platform": "linux/amd64", "images": services}), 0o600)
+	for i, names := range lanes {
+		partitioned = append(partitioned, names...)
+		laneDigests := map[string]string{}
+		for _, name := range names {
+			laneDigests[name] = digest("1")
+		}
+		nodetest.Write(t, filepath.Join(directory, "amd64-lane-"+strconv.Itoa(i)+".json"), nodetest.JSON(t, map[string]any{"platform": "linux/amd64", "images": laneDigests}), 0o600)
+	}
+	wantImages := slices.Sorted(slices.Values(everyImage()))
+	if got := slices.Sorted(slices.Values(partitioned)); !slices.Equal(got, wantImages) {
+		t.Fatalf("build-main.yml lanes cover %q, want exact partition %q", got, wantImages)
+	}
 	publish := func() scripttest.Result {
 		return cloud(t, func(call scripttest.Call) scripttest.Reply {
 			if call.Has("inspect") {

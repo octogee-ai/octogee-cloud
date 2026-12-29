@@ -17,6 +17,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-main-${{ github.event_name == 'push' && 'automatic' || github.run_id }}
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io/octogee-ai/octogee-cloud
 
@@ -24,8 +28,6 @@ jobs:
   images:
     name: Images (${{ matrix.lane }})
     if: github.repository == 'octogee-ai/octogee-cloud' && !inputs.rescan-latest
-    concurrency:
-      group: build-main-images-${{ matrix.lane }}-${{ github.event_name == 'push' && 'automatic' || github.run_id }}
     strategy:
       fail-fast: true
       matrix:
@@ -96,8 +98,6 @@ jobs:
   publish:
     name: Publish
     needs: images
-    concurrency:
-      group: build-main-publish-${{ github.event_name == 'push' && 'automatic' || github.run_id }}
     outputs:
       sha: ${{ steps.published.outputs.sha }}
     runs-on: ubuntu-24.04
