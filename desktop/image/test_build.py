@@ -219,7 +219,7 @@ class CandidateBuildTests(unittest.TestCase):
             self.assertIn('home-admission=retained-v1', image[image.index('--labels') + 1].split(','))
             self.assertIn('home-restore=gated-v1', image[image.index('--labels') + 1].split(','))
             self.assertNotIn('--source-uri', image)
-            delete = calls.index(['compute', 'instances', 'delete', 'builder-x', '--zone', 'us-central1-b', '--project', 'fixture', '--quiet'])
+            delete = calls.index(['compute', 'instances', 'delete', 'builder-x', '--zone', 'us-central1-b', '--project', 'fixture', '--quiet', '--async'])
             self.assertGreater(delete, registration)
 
     def test_dead_pipeline_prints_the_lines_it_wrote_before_dying(self):

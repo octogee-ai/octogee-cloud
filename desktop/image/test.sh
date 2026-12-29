@@ -78,7 +78,7 @@ log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ) [test]" "$*"; }
 cleanup() {
   close_ssh
   if [[ "$KEEP" == 1 ]]; then log "keeping $NAME"; else
-    gcloud compute instances delete "$NAME" --zone "$ZONE" --project "$PROJECT" --quiet >/dev/null 2>&1 || true
+    gcloud compute instances delete "$NAME" --zone "$ZONE" --project "$PROJECT" --quiet --async >/dev/null 2>&1 || true
     log "deleted $NAME"
   fi
   rm -rf "$work"
