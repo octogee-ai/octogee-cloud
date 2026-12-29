@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -492,4 +493,52 @@ func TestPostgresFailedUpdateRetirementIsRefusedUntilProven(t *testing.T) {
 		t.Fatalf("second retirement %s: %s %v", op.Status, value(op.Error), op.Input)
 	}
 	f.expectReplaceable("SUSPENDED")
+}
+
+func TestPostgresForcedReplacementAfterAFailedStartElsewhere(t *testing.T) {
+	t.Parallel()
+	type rec = map[string]any
+	for name, tc := range map[string]struct {
+		instance string
+		carried  bool
+		want     string
+	}{
+		"replaces the returned computer": {instance: "100", want: "succeeded"},
+		"carries the return record":      {instance: "200", carried: true, want: "succeeded"},
+		"proves neither":                 {instance: "200", want: "failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f, _ := failedUpdate(t, true, bootFailed)
+			ctx := t.Context()
+			if op := f.retire("?retainData=true"); op.Status != "succeeded" {
+				t.Fatalf("retirement %s: %s", op.Status, value(op.Error))
+			}
+			owner, err := f.db.Users.Get(ctx, f.uid)
+			f.check(err)
+			returned := maps.Clone(owner.Fences.PendingNativeSchedulerRetirement)
+			returned["instanceId"] = "100"
+			f.check(f.db.Users.SetFence(ctx, f.uid, "pendingNativeSchedulerRetirement", returned, owner.Fences.PendingNativeSchedulerRetirement))
+			image := rec{"id": f.guest.disks.BootImageID, "name": "previous", "project": "project", "homeId": f.guest.disks.Home["id"], "homeAdmission": true, "operationId": "earlier-replacement",
+				"sourceComputer": rec{"gatewayId": "gw-failed-start", "instanceId": tc.instance, "name": owner.Home.Computer["instanceName"], "zone": "zone"}}
+			if tc.carried {
+				image["nativeSchedulerRetirement"] = returned
+			}
+			f.guest.disks.Home["bootImage"] = image
+			f.check(f.db.Users.Patch(ctx, f.uid, rec{"home": rec{"homeDisk": f.guest.disks.Home}}, nil))
+
+			op, vm := f.replace()
+			if op.Status != tc.want || vm.gone != (tc.want == "succeeded") {
+				t.Fatalf("replacement %s, computer deleted %v: %s", op.Status, vm.gone, value(op.Error))
+			}
+			if !vm.gone {
+				return
+			}
+			owner, err = f.db.Users.Get(ctx, f.uid)
+			f.check(err)
+			if pin := nestedMap(owner.Home.HomeDisk, "bootImage"); !reflect.DeepEqual(pin["nativeSchedulerRetirement"], any(owner.Fences.PendingNativeSchedulerRetirement)) {
+				t.Fatalf("the new boot image lost the return record: %v", pin)
+			}
+		})
+	}
 }

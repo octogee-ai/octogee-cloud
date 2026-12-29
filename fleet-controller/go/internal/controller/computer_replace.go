@@ -48,7 +48,7 @@ func (c *computerChange) replaceBoot(ctx context.Context, vm *compute.VmDescript
 				}
 				if r["instanceId"] != c.instance {
 					previous := nestedMap(old, "sourceComputer")
-					if old["id"] != disk.BootImageID || old["name"] != disk.BootImageName || old["homeId"] != c.home["id"] || old["homeAdmission"] != true || previous["gatewayId"] != c.id || previous["name"] != c.name || previous["zone"] != c.zone || previous["instanceId"] != r["instanceId"] && !reflect.DeepEqual(old["nativeSchedulerRetirement"], r) {
+					if old["id"] != disk.BootImageID || old["name"] != disk.BootImageName || old["homeId"] != c.home["id"] || old["homeAdmission"] != true || textField(previous, "gatewayId") == "" || previous["name"] != c.name || previous["zone"] != c.zone || previous["instanceId"] != r["instanceId"] && !reflect.DeepEqual(old["nativeSchedulerRetirement"], r) {
 						return errors.New("scheduler retirement predecessor is unconfirmed")
 					}
 					pin["nativeSchedulerRetirement"] = r
