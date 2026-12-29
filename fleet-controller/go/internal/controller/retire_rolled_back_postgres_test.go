@@ -250,6 +250,33 @@ func TestPostgresPromotedComputerIsRebuilt(t *testing.T) {
 	}
 }
 
+func TestPostgresRebuildWaitsForAStartingComputer(t *testing.T) {
+	t.Parallel()
+	for _, status := range []string{"PROVISIONING", "STAGING"} {
+		t.Run(status, func(t *testing.T) {
+			t.Parallel()
+			f, _ := failedUpdate(t, false, bootFailed)
+			code, body := f.forceReplace()
+			var out map[string]any
+			if err := json.Unmarshal([]byte(body), &out); err != nil || code != http.StatusAccepted {
+				t.Fatalf("forced replacement: %d %s", code, body)
+			}
+			id := textField(out, "operationId")
+			f.guest.state.Status = status
+			f.d.vm = &replacedGuest{coldVM: coldVM{f.guest}}
+			f.check(f.d.advanceOperation(t.Context(), f.op(id)))
+			if op := f.op(id); op.Status != "running" || len(f.guest.events) != 0 {
+				t.Fatalf("rebuild of a starting computer %s: %s %v", op.Status, value(op.Error), f.guest.events)
+			}
+			f.guest.state.Status = "RUNNING"
+			f.check(f.d.advanceOperation(t.Context(), f.op(id)))
+			if op := f.op(id); op.Status != "running" || f.guest.state.Status != "TERMINATED" {
+				t.Fatalf("started computer was not powered off: %s %s", op.Status, f.guest.state.Status)
+			}
+		})
+	}
+}
+
 func TestPostgresRebuildFinishesAnExpiredRetirement(t *testing.T) {
 	t.Parallel()
 	f, _ := failedUpdate(t, false, bootFailed)

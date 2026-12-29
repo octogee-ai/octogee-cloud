@@ -195,7 +195,7 @@ func (c *computerChange) observe(ctx context.Context) (*compute.VmDescription, c
 		return nil, empty, errComputerChanged
 	}
 	// An update that never finished can leave a parked computer powered on.
-	if !slices.Contains([]string{"STOPPED", "TERMINATED", "SUSPENDED", "STOPPING"}, vm.Status) && !(c.parked && (vm.Status == "RUNNING" || vm.Status == "SUSPENDING")) {
+	if !slices.Contains([]string{"STOPPED", "TERMINATED", "SUSPENDED", "STOPPING"}, vm.Status) && !(c.parked && slices.Contains([]string{"RUNNING", "SUSPENDING", "PROVISIONING", "STAGING"}, vm.Status)) {
 		return nil, empty, errComputerChanged
 	}
 	if !c.archive && !c.force {
@@ -228,7 +228,7 @@ func (c *computerChange) advance(ctx context.Context) (map[string]any, error) {
 	}
 	check := func() error { return c.guard(ctx, nil) }
 	if vm != nil {
-		if vm.Status == "STOPPING" || vm.Status == "SUSPENDING" {
+		if slices.Contains([]string{"STOPPING", "SUSPENDING", "PROVISIONING", "STAGING"}, vm.Status) {
 			return nil, nil
 		}
 		if vm.Status == "SUSPENDED" || vm.Status == "RUNNING" {
