@@ -4,6 +4,7 @@ import (
 	"maps"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -46,14 +47,17 @@ func (r *recipe) execute(t *testing.T, path string, args ...string) scripttest.R
 // curl reaches the chat server through a port-forward, and chat and git through their public routes.
 func (r *recipe) curl(t testing.TB) func(call) reply {
 	return func(c call) reply {
-		address, body := c.Args[len(c.Args)-1], c.Flag("-d")
-		session := strings.Contains(c.String(), "Authorization: Bearer session")
+		address, admin := c.Args[len(c.Args)-1], r.secrets["platform-credentials"]["password"]
+		session := strings.Contains(c.Files[c.Flag("-K")], "Authorization: Bearer session")
 		switch {
 		case strings.Contains(address, "sqladmin.googleapis.com/v1"):
 			return scripttest.Out(`{"name":"op-1","status":"DONE"}`)
 		case strings.HasSuffix(address, "/system/ping"), strings.HasSuffix(address, "/api/healthz"):
 			return scripttest.Out(`{"status":"OK"}`)
-		case strings.HasSuffix(address, "/users/login") && strings.Contains(body, r.secrets["platform-credentials"]["password"]):
+		case strings.HasSuffix(address, "/api/v4/users") && !r.chat["user"] && strings.Contains(c.Stdin, admin):
+			r.chat["user"] = true
+			return scripttest.Out(`{"id":"user-id"}`)
+		case strings.HasSuffix(address, "/users/login") && r.chat["user"] && strings.Contains(c.Stdin, admin):
 			return scripttest.Out("HTTP/1.1 200 OK\r\nToken: session\r\n\r\n{}")
 		case strings.HasSuffix(address, "/users/username/agent") && session && r.chat["bot"]:
 			return scripttest.Out(`{"id":"bot-id"}`)
@@ -69,6 +73,24 @@ func (r *recipe) curl(t testing.TB) func(call) reply {
 	}
 }
 
+// keepsSecretsOffCommandLines checks what other programs on this machine and the cluster's audit log can read.
+func (r *recipe) keepsSecretsOffCommandLines(t *testing.T, result scripttest.Result) {
+	t.Helper()
+	public := []string{"username", "endpoint-url", "bucket", "region", "AGENT_MODEL", "AGENT_THINKING"}
+	for name, data := range r.secrets {
+		for key, value := range data {
+			if slices.Contains(public, key) {
+				continue
+			}
+			for _, c := range result.Calls {
+				if strings.Contains(c.String(), value) {
+					t.Errorf("put %s/%s on a command line of %s", name, key, c.Tool)
+				}
+			}
+		}
+	}
+}
+
 func TestRecipesAreRepeatable(t *testing.T) {
 	t.Parallel()
 	for name, want := range map[string]struct{ databaseHost, tls, objectStore, chat string }{
@@ -80,6 +102,7 @@ func TestRecipesAreRepeatable(t *testing.T) {
 			t.Parallel()
 			r := newRecipe(t, name)
 			result := r.execute(t, r.path).Succeeded(t)
+			r.keepsSecretsOffCommandLines(t, result)
 			settings := r.objects["ConfigMap/platform-settings"]["data"].(object)
 			if settings["db-host"] != want.databaseHost || settings["db-sslmode"] != want.tls || settings["chat-url"] != want.chat {
 				t.Errorf("settings %v", settings)

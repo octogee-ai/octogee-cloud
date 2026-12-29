@@ -11,7 +11,7 @@ data:
       password="${2}"
       found="$(psql -d postgres -Atc "select 1 from pg_roles where rolname = '${name}'")"
       [ "${found}" = "1" ] || psql -v ON_ERROR_STOP=1 -d postgres -c "create role ${name} login"
-      psql -v ON_ERROR_STOP=1 -d postgres -c "alter role ${name} password '${password}'"
+      echo "alter role ${name} password '${password}'" | psql -v ON_ERROR_STOP=1 -d postgres
       psql -v ON_ERROR_STOP=1 -d postgres -c "grant ${name} to current_user"
       found="$(psql -d postgres -Atc "select 1 from pg_database where datname = '${name}'")"
       [ "${found}" = "1" ] || psql -v ON_ERROR_STOP=1 -d postgres -c "create database ${name} owner ${name}"
