@@ -834,6 +834,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			QuarantineOrphanedAgentsRPC:    deployments.quarantineOrphanedAgentsRPC,
 			StrandedSourceRPC:              deployments.strandedSourceRPC,
 			CleanupRetargetStores:          deployments.cleanupRetargetStores,
+			SharedTargetHolds:              deployments.sharedTargetHolds,
 			Store:                          store,
 			UsageLedger:                    usage,
 			Identity:                       identity,

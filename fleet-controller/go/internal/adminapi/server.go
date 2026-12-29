@@ -27,6 +27,7 @@ type ServerDeps struct {
 	QuarantineOrphanedAgentsRPC    func(context.Context, QuarantineOrphanedAgentsRequest) (map[string]any, error)
 	StrandedSourceRPC              StrandedRPC
 	CleanupRetargetStores          func(context.Context, RetargetStores, func() error) (map[string]any, error)
+	SharedTargetHolds              func(ctx context.Context, gatewayID, podUID, slug string) (bool, error)
 	RebuildPreflight               func(context.Context, string, string, map[string]any) (map[string]any, error)
 	Store                          *platformstate.Store
 	UsageLedger                    *usageledger.PostgresUsageLedger
