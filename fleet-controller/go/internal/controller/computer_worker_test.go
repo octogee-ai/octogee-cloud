@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -461,6 +462,19 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 	check(e)
 	if booted.VM["instanceId"] != "731" || v.gone || m.state.Metadata["gateway-id"] != next.GatewayID || owner().Home.HomeDisk["id"] != "717" || owner().Home.HomeCheckpoint != nil {
 		t.Fatal("new gateway did not boot on the kept home disk alone")
+	}
+	// Without this receipt the new computer refuses the files of the move.
+	moving, e := db.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"pending", "running"})
+	check(e)
+	assigned, e := db.Gateways.GetAssignment(ctx, from, uid)
+	check(e)
+	if len(moving) != 1 || assigned == nil {
+		t.Fatal("the give did not leave one pending move from Shared")
+	}
+	receipt := nestedMap(booted.VMInstance, "firstOperatorHome")
+	if want := (map[string]any{"operationId": moving[0].ID, "leaseId": next.Allocation.LeaseID, "sourceGatewayId": from, "sourceEpoch": float64(assigned.Epoch),
+		"instanceId": "731", "bootDiskId": "88", "bootImageId": "101", "homeDiskId": "717", "homeDiskSource": m.home["source"]}); !reflect.DeepEqual(receipt, want) {
+		t.Fatalf("the move cannot prove the computer it goes to: %v", receipt)
 	}
 	// That give fails too, the computer parks with an unusable boot disk and
 	// its retirement is refused. The same rebuild request ends that as well.
