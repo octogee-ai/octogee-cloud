@@ -651,6 +651,10 @@ func (d *deploymentReconciler) runOperation(ctx context.Context, op platformstat
 }
 
 func (d *deploymentReconciler) operationTick(ctx context.Context) error {
+	return d.dispatchOperations(ctx, d.runOperation)
+}
+
+func (d *deploymentReconciler) dispatchOperations(ctx context.Context, run func(context.Context, platformstate.OperationRecord) error) error {
 	ops, err := d.store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 	if err != nil {
 		return err
@@ -660,16 +664,86 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 		return err
 	}
 	batch := d.claimInFlight(selected)
+	// Bound a tick to its original backlog. Never repeat an operation or
+	// let a steady stream of arrivals starve other journal work.
+	waiting := make(map[string]string)
+	for _, op := range ops {
+		if op.Status == "pending" && refillableDrain(op) {
+			waiting[op.ID] = op.Revision
+		}
+	}
+	for _, op := range selected {
+		delete(waiting, op.ID)
+	}
 	defer func() {
 		for _, op := range batch {
 			d.releaseInFlight(op.ID)
 		}
 	}()
+	var mu sync.Mutex
+	next := func(done platformstate.OperationRecord) (*platformstate.OperationRecord, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(waiting) == 0 || len(batch) > maxConcurrentOperations || ctx.Err() != nil {
+			return nil, nil
+		}
+		// A nil run error can also mean busy or deferred. Only a committed
+		// success can transfer its slot, and only to the same ordered pair.
+		current, err := d.store.Journal.GetOperation(ctx, done.ID)
+		if err != nil || current == nil || current.Status != "succeeded" {
+			return nil, err
+		}
+		fresh, err := d.store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+		if err != nil {
+			return nil, err
+		}
+		// A peer may have returned with a user still paused, even after
+		// cutover. Let the journal retry it before extending this pass.
+		for _, peer := range fresh {
+			if peer.Kind == "migrate-user" && peer.Status == "running" && !isParked(peer) && !d.isOperationInFlight(peer.ID) {
+				return nil, nil
+			}
+		}
+		eligible, err := d.runnableOperations(ctx, fresh)
+		if err != nil {
+			return nil, err
+		}
+		for _, candidate := range eligible {
+			rev, ok := waiting[candidate.ID]
+			if !ok || rev != candidate.Revision ||
+				textField(candidate.Input, "fromGatewayId") != textField(done.Input, "fromGatewayId") ||
+				textField(candidate.Input, "toGatewayId") != textField(done.Input, "toGatewayId") {
+				continue
+			}
+			delete(waiting, candidate.ID)
+			if len(d.claimInFlight([]platformstate.OperationRecord{candidate})) == 1 {
+				return &candidate, nil
+			}
+		}
+		return nil, nil
+	}
 	return executeOperations(ctx, batch, maxConcurrentOperations, func(ctx context.Context, op platformstate.OperationRecord) error {
-		defer d.releaseInFlight(op.ID)
-		return d.runOperation(ctx, op)
+		for {
+			err := run(ctx, op)
+			d.releaseInFlight(op.ID)
+			if err != nil || !refillableDrain(op) {
+				return err
+			}
+			replacement, err := next(op)
+			if err != nil || replacement == nil {
+				return err
+			}
+			op = *replacement
+		}
 	})
 }
+
+func refillableDrain(op platformstate.OperationRecord) bool {
+	return isSharedPairMove(op) && value(op.Origin) == "automatic" &&
+		value(op.CreatedBy) == "glm-controller-placement-policy" &&
+		op.Input["source"] == "continuous-placement-policy" && op.Input["durableRecovery"] == nil
+}
+
 func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platformstate.OperationRecord) error {
 	if op.Kind == "suspend-user" || op.Kind == "erase-user" {
 		return d.userErasure(ctx, op)

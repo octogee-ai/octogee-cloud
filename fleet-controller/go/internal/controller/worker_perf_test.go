@@ -431,3 +431,137 @@ func TestStallParkedMigrateUserSelection(t *testing.T) {
 		}
 	})
 }
+
+// Let one move finish while three are still restoring. The next user should
+// start before any of those three finish, but only after a fresh selection.
+func TestPostgresSharedWorkerReplenishment(t *testing.T) {
+	db, cleanup := openWakeTestStore(t)
+	defer cleanup()
+	d := &deploymentReconciler{store: db, now: time.Now}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for i := 1; i <= 8; i++ {
+		enqueueTestDrain(t, db, i)
+	}
+	started := make(chan string, 10)
+	release := make(chan struct{})
+	slow := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- d.dispatchOperations(ctx, func(ctx context.Context, op platformstate.OperationRecord) error {
+			if !d.isOperationInFlight(op.ID) {
+				return fmt.Errorf("%s missing in-flight reservation", op.ID)
+			}
+			started <- op.ID
+			wait := slow
+			if op.ID == "move1" || op.ID == "move6" {
+				wait = release
+			}
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return db.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "succeeded", "completedAt": time.Now().UnixMilli()}, opFence(op))
+		})
+	}()
+	defer func() {
+		if t.Failed() {
+			cancel()
+		}
+		if err := <-done; err != nil && !t.Failed() {
+			t.Error(err)
+		}
+		if len(started) != 0 {
+			t.Error("dispatched extra work outside the original queue")
+		}
+		for i := 1; i <= 9; i++ {
+			if d.isOperationInFlight(fmt.Sprintf("move%d", i)) {
+				t.Errorf("leaked reservation for move%d", i)
+			}
+		}
+	}()
+	receive := func() string {
+		t.Helper()
+		select {
+		case id := <-started:
+			return id
+		case <-time.After(2 * time.Second):
+			t.Fatal("worker left a slot idle behind slow peers")
+			return ""
+		}
+	}
+	first := []string{receive(), receive(), receive(), receive()}
+	slices.Sort(first)
+	if !slices.Equal(first, []string{"move1", "move2", "move3", "move4"}) {
+		t.Fatal(first)
+	}
+	if err := db.Journal.PatchOperation(ctx, "move5", map[string]any{"nextAttemptAt": time.Now().Add(time.Hour).UnixMilli()}, nil); err != nil {
+		t.Fatal(err)
+	}
+	enqueueTestDrain(t, db, 9) // New arrivals belong to the next journal pass.
+	close(release)
+	for _, want := range []string{"move6", "move7"} {
+		if id := receive(); id != want {
+			t.Fatalf("started %s, want %s", id, want)
+		}
+	}
+	close(slow)
+	if id := receive(); id != "move8" {
+		t.Fatalf("last = %s", id)
+	}
+}
+
+func enqueueTestDrain(t *testing.T, db *platformstate.Store, i int) {
+	t.Helper()
+	uid := fmt.Sprintf("move%d", i)
+	if err := db.Journal.CreateOperation(t.Context(), map[string]any{
+		"id": uid, "inputUid": uid, "kind": "migrate-user", "status": "pending",
+		"origin": "automatic", "createdBy": "glm-controller-placement-policy",
+		"createdAt": i, "gatewayId": "shared-b",
+		"input": map[string]any{"uid": uid, "userSlug": uid, "fromGatewayId": "shared-a", "toGatewayId": "shared-b", "source": "continuous-placement-policy"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A worker can yield after committing cutover. Starting more moves in that
+// pass would keep the paused user waiting for the entire replenished queue.
+func TestPostgresSharedDrainYieldsToRecovery(t *testing.T) {
+	db, cleanup := openWakeTestStore(t)
+	defer cleanup()
+	d := &deploymentReconciler{store: db, now: time.Now}
+	ctx := t.Context()
+	for i := 1; i <= 5; i++ {
+		enqueueTestDrain(t, db, i)
+	}
+	busy := errors.New("target activation busy")
+	err := d.dispatchOperations(ctx, func(ctx context.Context, op platformstate.OperationRecord) error {
+		if op.ID == "move1" {
+			op.Input["durableRebuild"] = true
+			op.Input["plannedSharedRestore"] = map[string]any{"targetPodUid": "target"}
+			if err := db.Journal.PatchOperation(ctx, op.ID, map[string]any{
+				"status": "running", "startedAt": 100, "cutoverCommittedAt": 150, "input": op.Input,
+				"output": map[string]any{"sharedRebuildVersion": "1", "phase": "acknowledged"},
+			}, opFence(op)); err != nil {
+				return err
+			}
+			return busy
+		}
+		if op.ID == "move5" {
+			t.Error("started another move before the interrupted activation could retry")
+			return nil
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for d.isOperationInFlight("move1") {
+			if time.Now().After(deadline) {
+				return errors.New("busy worker never returned")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		return db.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "succeeded", "completedAt": 250}, opFence(op))
+	})
+	if !errors.Is(err, busy) {
+		t.Fatalf("lost activation error: %v", err)
+	}
+}
