@@ -23,35 +23,34 @@ func TestPostgresSpendLeaseStoreContracts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close(ctx)
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	const schema = "broker_spend_lease_contract"
-	if _, err := tx.Exec(ctx, "CREATE SCHEMA "+schema+"; "+SpendLeaseSchemaSQL(schema)); err != nil {
+	const schema = "pg_temp"
+	if _, err := conn.Exec(ctx, SpendLeaseSchemaSQL(schema)); err != nil {
 		t.Fatal(err)
 	}
 	var nowMs atomic.Int64
 	nowMs.Store(1_700_000_000_000)
-	store := NewPostgresSpendLeaseStore(tx, schema, nowMs.Load)
+	store := NewPostgresSpendLeaseStore(conn, schema, nowMs.Load)
+	if err := store.Ready(ctx); err != nil {
+		t.Fatal(err)
+	}
 
-	lease1, ok, err := store.Reserve(ctx, "spend:u1", 0.02, 0.03, 5*time.Second)
+	limit := func(UsageLedger) (float64, error) { return 0.03, nil }
+	lease1, ok, err := store.Reserve(ctx, "spend:u1", 0.02, limit, 5*time.Second)
 	if err != nil || !ok || lease1 == "" {
 		t.Fatalf("Reserve 1 = (%q, %v, %v)", lease1, ok, err)
 	}
-	if _, ok2, err2 := store.Reserve(ctx, "spend:u1", 0.02, 0.03, 5*time.Second); err2 != nil || ok2 {
+	if _, ok2, err2 := store.Reserve(ctx, "spend:u1", 0.02, limit, 5*time.Second); err2 != nil || ok2 {
 		t.Fatalf("Reserve 2 exceeded cap: ok=%v err=%v", ok2, err2)
 	}
 	if err := store.Release(ctx, lease1); err != nil {
 		t.Fatal(err)
 	}
-	lease2, ok3, err3 := store.Reserve(ctx, "spend:u1", 0.03, 0.03, 5*time.Second)
+	lease2, ok3, err3 := store.Reserve(ctx, "spend:u1", 0.03, limit, 5*time.Second)
 	if err3 != nil || !ok3 || lease2 == "" {
 		t.Fatalf("Reserve after release = (%q, %v, %v)", lease2, ok3, err3)
 	}
 	nowMs.Add(6_000)
-	lease3, ok4, err4 := store.Reserve(ctx, "spend:u1", 0.03, 0.03, 5*time.Second)
+	lease3, ok4, err4 := store.Reserve(ctx, "spend:u1", 0.03, limit, 5*time.Second)
 	if err4 != nil || !ok4 || lease3 == "" {
 		t.Fatalf("Reserve after expiry = (%q, %v, %v)", lease3, ok4, err4)
 	}
@@ -119,7 +118,9 @@ type stubSpendLeaseDB struct {
 	queriedArgs []any
 }
 
-func (db *stubSpendLeaseDB) Begin(context.Context) (pgx.Tx, error) { return db.tx, nil }
+func (db *stubSpendLeaseDB) BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error) {
+	return db.tx, nil
+}
 func (db *stubSpendLeaseDB) Query(context.Context, string, ...any) (pgx.Rows, error) {
 	panic("unused")
 }
@@ -146,7 +147,8 @@ func TestPostgresSpendLeaseStoreAdvisoryLockAndRollback(t *testing.T) {
 	txOK := &stubSpendLeaseTx{activeSum: 0.01}
 	db := &stubSpendLeaseDB{tx: txOK}
 	store := NewPostgresSpendLeaseStore(db, "platform", nowMs.Load)
-	leaseID, ok, err := store.Reserve(ctx, "spend:u1", 0.02, 0.03, 10*time.Second)
+	limit := func(UsageLedger) (float64, error) { return 0.03, nil }
+	leaseID, ok, err := store.Reserve(ctx, "spend:u1", 0.02, limit, 10*time.Second)
 	if err != nil || !ok || leaseID == "" {
 		t.Fatalf("Reserve ok = (%q, %v, %v)", leaseID, ok, err)
 	}
@@ -164,7 +166,7 @@ func TestPostgresSpendLeaseStoreAdvisoryLockAndRollback(t *testing.T) {
 	// 2. Reserve denied: rolls back without inserting.
 	txDeny := &stubSpendLeaseTx{activeSum: 0.02}
 	db.tx = txDeny
-	if _, ok, err := store.Reserve(ctx, "spend:u1", 0.02, 0.03, 10*time.Second); err != nil || ok {
+	if _, ok, err := store.Reserve(ctx, "spend:u1", 0.02, limit, 10*time.Second); err != nil || ok {
 		t.Fatalf("expected Reserve denial, got ok=%v err=%v", ok, err)
 	}
 	if txDeny.committed || txDeny.inserted || !txDeny.rolled {

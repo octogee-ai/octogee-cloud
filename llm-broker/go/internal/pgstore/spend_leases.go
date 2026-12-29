@@ -15,11 +15,10 @@ import (
 const spendLeaseEpsilon = 1e-12
 
 // SpendLeaseDB combines single-statement query execution with transaction
-// support for advisory-locked spend lease reservations. *pgxpool.Pool,
-// *pgx.Conn, and pgx.Tx all satisfy this interface.
+// support for advisory-locked spend lease reservations.
 type SpendLeaseDB interface {
 	DBQuerier
-	Begin(ctx context.Context) (pgx.Tx, error)
+	BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
 }
 
 // SpendLeaseSchemaSQL returns the PostgreSQL DDL required by
@@ -51,6 +50,7 @@ CREATE TABLE IF NOT EXISTS %s.model_broker_metering_holds (
 // holds with PostgreSQL rows serialized per key via pg_advisory_xact_lock.
 type PostgresSpendLeaseStore struct {
 	db     SpendLeaseDB
+	schema string
 	leases string
 	holds  string
 	now    func() int64
@@ -66,6 +66,7 @@ func NewPostgresSpendLeaseStore(db SpendLeaseDB, schema string, now func() int64
 	id := pgx.Identifier{schema}.Sanitize()
 	return &PostgresSpendLeaseStore{
 		db:     db,
+		schema: schema,
 		leases: id + ".model_broker_spend_leases",
 		holds:  id + ".model_broker_metering_holds",
 		now:    now,
@@ -88,15 +89,19 @@ func newPGSpendLeaseID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-func (s *PostgresSpendLeaseStore) Reserve(ctx context.Context, key string, amountUsd float64, limitUsd float64, ttl time.Duration) (string, bool, error) {
+func (s *PostgresSpendLeaseStore) Ready(ctx context.Context) error {
+	_, err := s.db.Exec(ctx, fmt.Sprintf("SELECT 1 FROM %s, %s LIMIT 0", s.leases, s.holds))
+	return err
+}
+
+type SpendLimit func(UsageLedger) (float64, error)
+
+func (s *PostgresSpendLeaseStore) Reserve(ctx context.Context, key string, amountUsd float64, limit SpendLimit, ttl time.Duration) (string, bool, error) {
 	if key == "" {
 		return "", false, errors.New("spend lease key must not be empty")
 	}
 	if math.IsNaN(amountUsd) || math.IsInf(amountUsd, 0) || amountUsd < 0 {
 		return "", false, errors.New("spend lease amount must be a finite non-negative number")
-	}
-	if math.IsNaN(limitUsd) || math.IsInf(limitUsd, 0) || limitUsd < 0 {
-		return "", false, errors.New("spend lease limit must be a finite non-negative number")
 	}
 	if ttl <= 0 {
 		return "", false, errors.New("spend lease ttl must be positive")
@@ -104,18 +109,13 @@ func (s *PostgresSpendLeaseStore) Reserve(ctx context.Context, key string, amoun
 	if amountUsd == 0 {
 		return "", true, nil
 	}
-	if limitUsd <= 0 {
-		return "", false, nil
-	}
 
 	leaseID, err := newPGSpendLeaseID()
 	if err != nil {
 		return "", false, err
 	}
-	nowMs := s.now()
-	expiresAtMs := nowMs + pgLeaseTTLMillis(ttl)
 
-	tx, err := s.db.Begin(ctx)
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return "", false, err
 	}
@@ -124,6 +124,7 @@ func (s *PostgresSpendLeaseStore) Reserve(ctx context.Context, key string, amoun
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", key); err != nil {
 		return "", false, err
 	}
+	nowMs := s.now()
 	if _, err := tx.Exec(ctx, fmt.Sprintf("DELETE FROM %s WHERE lease_key = $1 AND expires_at_ms <= $2", s.leases), key, nowMs); err != nil {
 		return "", false, err
 	}
@@ -131,9 +132,17 @@ func (s *PostgresSpendLeaseStore) Reserve(ctx context.Context, key string, amoun
 	if err := tx.QueryRow(ctx, fmt.Sprintf("SELECT COALESCE(SUM(amount_usd), 0) FROM %s WHERE lease_key = $1 AND expires_at_ms > $2", s.leases), key, nowMs).Scan(&active); err != nil {
 		return "", false, err
 	}
-	if active+amountUsd > limitUsd+spendLeaseEpsilon {
+	limitUsd, err := limit(NewPostgresUsageLedger(tx, s.schema))
+	if err != nil {
+		return "", false, err
+	}
+	if math.IsNaN(limitUsd) || math.IsInf(limitUsd, 0) || limitUsd < 0 {
+		return "", false, errors.New("spend lease limit must be a finite non-negative number")
+	}
+	if limitUsd <= 0 || active+amountUsd > limitUsd+spendLeaseEpsilon {
 		return "", false, nil
 	}
+	expiresAtMs := s.now() + pgLeaseTTLMillis(ttl)
 	if _, err := tx.Exec(ctx, fmt.Sprintf("INSERT INTO %s (lease_id, lease_key, amount_usd, expires_at_ms) VALUES ($1, $2, $3, $4)", s.leases), leaseID, key, amountUsd, expiresAtMs); err != nil {
 		return "", false, err
 	}

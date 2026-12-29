@@ -318,6 +318,30 @@ func TestVerifyAgentOwnerEnforcesTrustedOwnerTaintAllowlistAndNonEmptyAgentID(t 
 	})
 	gwCtx := middleware.WithBoundTenant(t.Context(), middleware.BoundTenant{Kind: "gateway", GatewayID: "gw-1", OwnerUID: "u-owner"})
 
+	t.Run("only owner inspection works outside a turn", func(t *testing.T) {
+		const inspect = `{"agentId":"octogee-alice-coach","requesterUid":"u-owner"}`
+		check := func(path, body string, want int) {
+			t.Helper()
+			code, _, result := postJSONMap(t, byokH, gwCtx, path, body)
+			if code != want {
+				t.Fatalf("%s: got %d, want %d: %v", path, code, want, result)
+			}
+		}
+		check("/agent-usage-status", `{"agentId":"octogee-alice-coach"}`, http.StatusForbidden)
+		check("/broker-inspect", `{"agentId":"octogee-alice-coach","requesterUid":"u-other"}`, http.StatusForbidden)
+		req := httptest.NewRequest(http.MethodPost, "/broker-inspect", strings.NewReader(inspect)).WithContext(gwCtx)
+		req.Header.Set(turncap.HeaderName, "invalid")
+		rec := httptest.NewRecorder()
+		byokH.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("inspection with invalid turn token: got %d", rec.Code)
+		}
+		check("/broker-inspect", inspect, http.StatusOK)
+		active = false
+		defer func() { active = true }()
+		check("/broker-inspect", inspect, http.StatusForbidden)
+	})
+
 	mint := func(c turncap.Claims) string {
 		t.Helper()
 		tok, _, err := signer.Mint(c)

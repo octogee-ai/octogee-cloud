@@ -8,6 +8,8 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/pgstore"
 )
 
 const (
@@ -20,7 +22,8 @@ const (
 // across llm-broker replicas. Passing ttl <= 0 to SetMeteringHold clears any
 // active hold for ownerID.
 type SpendLeaseStore interface {
-	Reserve(ctx context.Context, key string, amountUsd float64, limitUsd float64, ttl time.Duration) (leaseID string, reserved bool, err error)
+	Ready(context.Context) error
+	Reserve(ctx context.Context, key string, amountUsd float64, limit pgstore.SpendLimit, ttl time.Duration) (leaseID string, reserved bool, err error)
 	Release(ctx context.Context, leaseID string) error
 	SetMeteringHold(ctx context.Context, ownerID string, ttl time.Duration) error
 	HasMeteringHold(ctx context.Context, ownerID string) (bool, error)
@@ -68,15 +71,14 @@ func newSpendLeaseID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-func validateLeaseReservation(key string, amountUsd float64, limitUsd float64, ttl time.Duration) error {
+func (s *InMemorySpendLeaseStore) Ready(context.Context) error { return nil }
+
+func validateLeaseReservation(key string, amountUsd float64, ttl time.Duration) error {
 	if key == "" {
 		return errors.New("spend lease key must not be empty")
 	}
 	if math.IsNaN(amountUsd) || math.IsInf(amountUsd, 0) || amountUsd < 0 {
 		return errors.New("spend lease amount must be a finite non-negative number")
-	}
-	if math.IsNaN(limitUsd) || math.IsInf(limitUsd, 0) || limitUsd < 0 {
-		return errors.New("spend lease limit must be a finite non-negative number")
 	}
 	if ttl <= 0 {
 		return errors.New("spend lease ttl must be positive")
@@ -84,19 +86,26 @@ func validateLeaseReservation(key string, amountUsd float64, limitUsd float64, t
 	return nil
 }
 
-func (s *InMemorySpendLeaseStore) Reserve(_ context.Context, key string, amountUsd float64, limitUsd float64, ttl time.Duration) (string, bool, error) {
-	if err := validateLeaseReservation(key, amountUsd, limitUsd, ttl); err != nil {
+func (s *InMemorySpendLeaseStore) Reserve(_ context.Context, key string, amountUsd float64, limit pgstore.SpendLimit, ttl time.Duration) (string, bool, error) {
+	if err := validateLeaseReservation(key, amountUsd, ttl); err != nil {
 		return "", false, err
 	}
 	if amountUsd == 0 {
 		return "", true, nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	limitUsd, err := limit(nil)
+	if err != nil {
+		return "", false, err
+	}
+	if math.IsNaN(limitUsd) || math.IsInf(limitUsd, 0) || limitUsd < 0 {
+		return "", false, errors.New("spend lease limit must be a finite non-negative number")
+	}
 	if limitUsd <= 0 {
 		return "", false, nil
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	nowMs := s.now()
 	var active float64

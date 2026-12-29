@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/http"
 	"os"
 	"reflect"
 	"slices"
@@ -41,6 +42,8 @@ func (d *deploymentReconciler) runtimeSecretNamespaces(targetNS string) []string
 	return namespaces
 }
 
+var errControlPlaneSecretForbidden = &readableFact{"control-plane runtime Secret read forbidden"}
+
 func (d *deploymentReconciler) runtimeSecrets(targetNS string) func(context.Context, string, string) (string, error) {
 	cache := make(map[string]map[string]any)
 	namespaces := d.runtimeSecretNamespaces(targetNS)
@@ -51,6 +54,10 @@ func (d *deploymentReconciler) runtimeSecrets(targetNS string) func(context.Cont
 			for _, ns := range namespaces {
 				item, exists, err := d.k8s.GetResource(ctx, "v1", "Secret", ns, name)
 				if err != nil {
+					var apiErr *kube.APIError
+					if ns == d.namespace && ns != targetNS && errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
+						return "", fmt.Errorf("%w: %w", errControlPlaneSecretForbidden, err)
+					}
 					return "", err
 				}
 				if exists {

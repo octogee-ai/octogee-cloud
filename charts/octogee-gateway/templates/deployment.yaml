@@ -48,7 +48,7 @@
 {{- $isolatedControlUiEnabled := and $isolatedClass (.Values.builderAccess.controlUiEnabled | default false) -}}
 {{- $controlIdentity := ternary (.Values.builderAccess.controlIdentity | default "shared-operator") "shared-operator" $isolatedClass -}}
 {{- $sharedOpenShellEnabled := include "octogee-gateway.openshellSharedEnabled" . -}}
-{{- $turnCapabilityEnforce := true -}}
+{{- $turnCapabilityEnforce := false -}}
 {{- if and (hasKey .Values.env "turnCapabilityEnforce") (not (kindIs "invalid" .Values.env.turnCapabilityEnforce)) -}}
 {{- if kindIs "bool" .Values.env.turnCapabilityEnforce -}}
 {{- $turnCapabilityEnforce = .Values.env.turnCapabilityEnforce -}}

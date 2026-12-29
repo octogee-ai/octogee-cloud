@@ -379,13 +379,6 @@ func clientIPKey(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-func preAuthRateLimitKey(r *http.Request, tok string) string {
-	if tok != "" {
-		return "tok:" + pgstore.HashBrokerToken(tok)
-	}
-	return "ip:" + clientIPKey(r)
-}
-
 func extractBrokerAuthToken(r *http.Request) string {
 	if xKey := strings.TrimSpace(r.Header.Get("x-api-key")); xKey != "" {
 		return xKey
@@ -524,7 +517,15 @@ func (h *BrokerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		metrics.Handler(h.metrics.Registry).ServeHTTP(w, r)
 		return
 	}
-	if (pathname == "/healthz" || pathname == "/health") && r.Method == http.MethodGet {
+	if (pathname == "/healthz" || pathname == "/health" || pathname == "/readyz") && r.Method == http.MethodGet {
+		if pathname == "/readyz" && !h.draining.Load() {
+			ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+			defer cancel()
+			if err := h.spendLeaseStore.Ready(ctx); err != nil {
+				h.writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "status": "spend store unavailable"})
+				return
+			}
+		}
 		h.handleHealthz(w)
 		return
 	}
@@ -894,16 +895,15 @@ func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tok := extractBrokerAuthToken(r)
-	preAuthKey := preAuthRateLimitKey(r, tok)
+	preAuthKey := "ip:" + ipKey
 	if r.Method == http.MethodPost {
 		nowMs := h.now()
-		knownValid := tok != "" && h.deps.Store.HasValidCachedToken(tok, nowMs)
-		if !knownValid {
-			if retry, limited := h.invalidAuthBucket.RetryAfterSeconds(preAuthKey, nowMs); limited {
-				w.Header().Set("Retry-After", strconv.Itoa(retry))
-				h.writeJSONError(w, http.StatusTooManyRequests, "too many invalid broker authentication attempts")
-				return
-			}
+		if tok != "" && h.deps.Store.HasValidCachedToken(tok, nowMs) {
+			preAuthKey = "tok:" + pgstore.HashBrokerToken(tok)
+		} else if retry, limited := h.invalidAuthBucket.RetryAfterSeconds(preAuthKey, nowMs); limited {
+			w.Header().Set("Retry-After", strconv.Itoa(retry))
+			h.writeJSONError(w, http.StatusTooManyRequests, "too many invalid broker authentication attempts")
+			return
 		}
 		if ok, retry := h.ipRequestBucket.Take(preAuthKey, nowMs); !ok {
 			w.Header().Set("Retry-After", strconv.Itoa(retry))
@@ -1262,15 +1262,21 @@ func (h *BrokerHandler) acquireSpendLease(
 	if err != nil {
 		return "", gate, true
 	}
-	ttl := h.spendLeaseTTL()
+	reserve := func(key string, amount float64, remaining func(UsageStore) (float64, error)) (string, bool, error) {
+		return h.spendLeaseStore.Reserve(ctx, key, amount, func(ledger pgstore.UsageLedger) (float64, error) {
+			if ledger == nil {
+				return remaining(h.deps.UsageStore)
+			}
+			return remaining(NewLedgerUsageStore(ledger, h.now))
+		}, h.spendLeaseTTL())
+	}
 	switch {
 	case meter.Charge.BalanceDebit != nil:
-		bal, err := h.deps.UsageStore.ReadBalance(ctx, *meter.Charge.BalanceDebit)
-		if err != nil {
-			h.reportRequestError(ctx, err)
-			return "", balanceGateUnavailable().Decision, false
-		}
-		leaseID, ok, err := h.spendLeaseStore.Reserve(ctx, "balance:"+balanceHoldKey(*meter.Charge.BalanceDebit), effProjectedUsd*meter.Charge.PriceMultiplier, math.Max(0, bal), ttl)
+		ref := *meter.Charge.BalanceDebit
+		leaseID, ok, err := reserve("balance:"+balanceHoldKey(ref), effProjectedUsd*meter.Charge.PriceMultiplier, func(usage UsageStore) (float64, error) {
+			bal, err := usage.ReadBalance(ctx, ref)
+			return math.Max(0, bal), err
+		})
 		if err != nil {
 			h.reportRequestError(ctx, err)
 			return "", balanceGateUnavailable().Decision, false
@@ -1280,31 +1286,35 @@ func (h *BrokerHandler) acquireSpendLease(
 		}
 		return leaseID, gate, true
 	case gate.BudgetFunded && grant.FundedBudget != nil:
-		ledger, err := h.deps.UsageStore.ReadFundedBudgetLedger(ctx, *grant.FundedBudget)
-		if err != nil || ledger == nil {
+		var nowMs int64
+		var nextIncrease *int64
+		var charge float64
+		leaseID, ok, err := reserve("funded:"+grant.FundedBudget.LedgerKey, effProjectedUsd, func(usage UsageStore) (float64, error) {
+			ledger, err := usage.ReadFundedBudgetLedger(ctx, *grant.FundedBudget)
 			if err != nil {
-				h.reportRequestError(ctx, err)
+				return 0, err
 			}
-			return "", GateDecision{Allowed: false, Status: 503, Error: "funded budget gate unavailable"}, false
-		}
-		nowMs := h.now()
-		capUsd, nextIncrease := ResolveFundedBudgetCap(*grant.FundedBudget, nowMs)
-		limitUsd := math.Max(0, capUsd-ledger.ChargeUsd)
-		leaseID, ok, err := h.spendLeaseStore.Reserve(ctx, "funded:"+grant.FundedBudget.LedgerKey, effProjectedUsd, limitUsd, ttl)
+			if ledger == nil {
+				return 0, pgstore.ErrFundedLedgerMismatch
+			}
+			nowMs = h.now()
+			capUsd, next := ResolveFundedBudgetCap(*grant.FundedBudget, nowMs)
+			nextIncrease, charge = next, ledger.ChargeUsd
+			return math.Max(0, capUsd-charge), nil
+		})
 		if err != nil {
 			h.reportRequestError(ctx, err)
-			return "", GateDecision{Allowed: false, Status: 503, Error: "model broker spend gate unavailable"}, false
+			return "", GateDecision{Allowed: false, Status: 503, Error: "funded budget gate unavailable"}, false
 		}
 		if !ok {
 			interruption := model.InterruptionExhausted
 			errMsg := "funded budget exhausted — add prepaid balance to continue"
 			retryAfter := 0
-			if nextIncrease != nil && ledger.ChargeUsd < grant.FundedBudget.HardCapUsd {
+			if nextIncrease != nil && charge < grant.FundedBudget.HardCapUsd {
 				interruption = model.InterruptionAwaitingIncrease
 				errMsg = "funded budget cap reached — unlocks again soon, or add prepaid balance to continue"
 				retryAfter = int(math.Max(1, math.Ceil(float64(*nextIncrease-nowMs)/1000.0)))
 			}
-			charge := ledger.ChargeUsd
 			return "", GateDecision{
 				Allowed:            false,
 				Status:             402,
@@ -1316,27 +1326,27 @@ func (h *BrokerHandler) acquireSpendLease(
 		}
 		return leaseID, gate, true
 	case !gate.BudgetFunded && meter.CountsTowardSpendWindow && (grant.Limits.SpendWindowUsd != nil || grant.Limits.SpendWeekUsd != nil):
-		nowMs := h.now()
-		rem := math.Inf(1)
+		var nowMs int64
 		weekRem := math.Inf(1)
-		if grant.Limits.SpendWindowUsd != nil {
-			snap, err := h.deps.UsageStore.ReadWindowUsage(ctx, record.GatewayID, record.OwnerUID, nowMs)
-			if err != nil {
-				h.reportRequestError(ctx, err)
-				return "", GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}, false
+		leaseID, ok, err := reserve("spend:"+ownerKey, effProjectedUsd, func(usage UsageStore) (float64, error) {
+			nowMs = h.now()
+			rem := math.Inf(1)
+			if grant.Limits.SpendWindowUsd != nil {
+				snap, err := usage.ReadWindowUsage(ctx, record.GatewayID, record.OwnerUID, nowMs)
+				if err != nil {
+					return 0, err
+				}
+				rem = math.Max(0, *grant.Limits.SpendWindowUsd-snap.ChargeUsd)
 			}
-			rem = math.Min(rem, math.Max(0, *grant.Limits.SpendWindowUsd-snap.ChargeUsd))
-		}
-		if grant.Limits.SpendWeekUsd != nil {
-			snap, err := h.deps.UsageStore.ReadWeekUsage(ctx, record.GatewayID, record.OwnerUID, nowMs)
-			if err != nil {
-				h.reportRequestError(ctx, err)
-				return "", GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}, false
+			if grant.Limits.SpendWeekUsd != nil {
+				snap, err := usage.ReadWeekUsage(ctx, record.GatewayID, record.OwnerUID, nowMs)
+				if err != nil {
+					return 0, err
+				}
+				weekRem = math.Max(0, *grant.Limits.SpendWeekUsd-snap.ChargeUsd)
 			}
-			weekRem = math.Max(0, *grant.Limits.SpendWeekUsd-snap.ChargeUsd)
-			rem = math.Min(rem, weekRem)
-		}
-		leaseID, ok, err := h.spendLeaseStore.Reserve(ctx, "spend:"+ownerKey, effProjectedUsd, rem, ttl)
+			return math.Min(rem, weekRem), nil
+		})
 		if err != nil {
 			h.reportRequestError(ctx, err)
 			return "", GateDecision{Allowed: false, Status: 503, Error: "model broker spend gate unavailable"}, false

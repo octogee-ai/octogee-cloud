@@ -14,10 +14,24 @@ variable "automatic_replication" {
   default     = false
 }
 
+variable "use_write_only_passwords" {
+  description = "Rotate database passwords using the write-only path. Enable in both modules together and keep their version counters synchronized."
+  type        = bool
+  default     = false
+}
+
 variable "mm_db_password" {
   description = "Mattermost database password"
   type        = string
   sensitive   = true
+  default     = null
+}
+
+variable "mm_db_password_wo" {
+  description = "Mattermost write-only database password"
+  type        = string
+  sensitive   = true
+  default     = null
   ephemeral   = true
 }
 
@@ -25,6 +39,14 @@ variable "gitea_db_password" {
   description = "Gitea database password"
   type        = string
   sensitive   = true
+  default     = null
+}
+
+variable "gitea_db_password_wo" {
+  description = "Gitea write-only database password"
+  type        = string
+  sensitive   = true
+  default     = null
   ephemeral   = true
 }
 

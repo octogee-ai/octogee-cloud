@@ -1,14 +1,3 @@
-{{- $gatewayNamespace := .Values.gatewayNamespace | default ((.Values.global).gatewayNamespace | default "") -}}
-{{- if not $gatewayNamespace -}}
-{{- $globalIso := (((.Values.global | default dict).gatewayFleet | default dict).isolatedNamespace | default dict) -}}
-{{- $localIso := ((.Values.gatewayFleet | default dict).isolatedNamespace | default dict) -}}
-{{- if $globalIso.enabled -}}
-{{- $gatewayNamespace = $globalIso.name | default (printf "%s-gateways" .Release.Namespace) -}}
-{{- else if $localIso.enabled -}}
-{{- $gatewayNamespace = $localIso.name | default (printf "%s-gateways" .Release.Namespace) -}}
-{{- end -}}
-{{- end -}}
-{{- $isolatedGateways := and (ne $gatewayNamespace "") (ne $gatewayNamespace .Release.Namespace) -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -17,13 +6,6 @@ metadata:
   labels:
     app: glm-controller
 rules:
-  # The umbrella chart is deployed by CI rather than by glm-controller, so
-  # control-plane RBAC excludes roles, rolebindings, cronjobs, jobs,
-  # statefulsets, controllerrevisions, pods/attach, and pods/ephemeralcontainers.
-  # When gateways run in an isolated namespace (<release>-gateways), gateway
-  # secrets CRUD and pods/exec live strictly on Role/glm-controller-gateways in
-  # that namespace; the control-plane Role retains only read-only secret get
-  # (for SharedGatewaySecretsEnsurer and VM runtime dependency reads).
   # deployments/scale is a distinct RBAC subresource required by kubectl scale.
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
@@ -36,14 +18,7 @@ rules:
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["get"]
-  {{- if not $isolatedGateways }}
-  # Same-namespace legacy mode only: per-gateway and Helm release secrets live
-  # in .Release.Namespace when isolatedNamespace is disabled.
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["list", "watch", "create", "update", "patch", "delete"]
-  {{- end }}
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
   - apiGroups: ["policy"]
     resources: ["poddisruptionbudgets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
@@ -90,14 +65,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
-  {{- if not $isolatedGateways }}
-  # Same-namespace legacy mode only: restart-gateway, runtime comparison, and
-  # recovery probes exec into co-located gateway pods. In isolated-namespace
-  # deployments pods/exec lives strictly on Role/glm-controller-gateways.
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["create"]
-  {{- end }}
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1

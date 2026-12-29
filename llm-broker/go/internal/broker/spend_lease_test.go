@@ -1,6 +1,8 @@
 package broker
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/pgstore"
 )
@@ -95,6 +99,107 @@ func newSharedReplicaFixture(t *testing.T) (
 		AccountLifecycle: &model.AccountLifecycle{Status: "active"},
 	}
 	return state, tokens, ledger, leaseStore, &nowMs
+}
+
+type admissionDB struct {
+	pgx.Tx
+	missing       string
+	locked        bool
+	freshSnapshot bool
+	balance       float64
+}
+
+type admissionRow func(...any) error
+
+func (row admissionRow) Scan(dest ...any) error { return row(dest...) }
+
+func (db *admissionDB) BeginTx(_ context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
+	db.locked = false
+	db.freshSnapshot = opts.IsoLevel == pgx.ReadCommitted
+	return db, nil
+}
+
+func (db *admissionDB) Commit(context.Context) error   { return nil }
+func (db *admissionDB) Rollback(context.Context) error { return nil }
+
+func (db *admissionDB) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+	if strings.Contains(sql, "pg_advisory_xact_lock") {
+		db.locked = true
+	}
+	if db.missing != "" && strings.Contains(sql, db.missing) {
+		return pgconn.CommandTag{}, errors.New("missing relation")
+	}
+	return pgconn.CommandTag{}, nil
+}
+
+func (db *admissionDB) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	return admissionRow(func(dest ...any) error {
+		switch v := dest[0].(type) {
+		case *bool:
+			*v = false
+		case *float64:
+			if strings.Contains(sql, "model_broker_balances") {
+				*v = 0.03
+				if db.locked && db.freshSnapshot {
+					*v = db.balance
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func TestPrepaidChargeCompletedWhileWaitingForLease(t *testing.T) {
+	state, tokens, ledger, _, now := newSharedReplicaFixture(t)
+	if _, err := ledger.AdjustBalance(t.Context(), model.AdjustBalanceInput{
+		IdempotencyKey: "topup", OwnerUID: "u1", DeltaUsd: 0.03, NowMs: now.Load(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.PutOwnerGrant(t.Context(), "u1", model.OwnerModelBrokerGrant{Rail: PrepaidBalanceRailID}, now.Load()); err != nil {
+		t.Fatal(err)
+	}
+	db := &admissionDB{}
+	store := pgstore.NewPostgresSpendLeaseStore(db, "platform", now.Load)
+	var calls atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"after-topup","model":"claude-haiku-4-5","usage":{"input_tokens":12,"output_tokens":8}}`)
+	})
+	h, cleanup := newReplicaHandler(t, state, tokens, ledger, store, nil, upstream, now.Load, nil)
+	defer cleanup()
+	rec := brokerCall(h, "/v1/messages", testToken, messageFixture)
+	if rec.Code != http.StatusPaymentRequired || calls.Load() != 0 {
+		t.Fatalf("spent balance returned %d with %d upstream calls", rec.Code, calls.Load())
+	}
+	db.balance = 0.03
+	rec = brokerCall(h, "/v1/messages", testToken, messageFixture)
+	if rec.Code != http.StatusOK || calls.Load() != 1 {
+		t.Fatalf("replenished balance returned %d with %d upstream calls: %s", rec.Code, calls.Load(), rec.Body)
+	}
+}
+
+func TestBrokerReadinessRequiresLeaseTables(t *testing.T) {
+	state, tokens, ledger, _, now := newSharedReplicaFixture(t)
+	db := &admissionDB{}
+	store := pgstore.NewPostgresSpendLeaseStore(db, "platform", now.Load)
+	h, cleanup := newReplicaHandler(t, state, tokens, ledger, store, nil, http.NotFoundHandler(), now.Load, nil)
+	defer cleanup()
+	for _, missing := range []string{"model_broker_spend_leases", "model_broker_metering_holds", ""} {
+		db.missing = missing
+		ready := http.StatusServiceUnavailable
+		if missing == "" {
+			ready = http.StatusOK
+		}
+		for path, want := range map[string]int{"/readyz": ready, "/healthz": http.StatusOK} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+			if rec.Code != want {
+				t.Errorf("missing %q: GET %s = %d, want %d", missing, path, rec.Code, want)
+			}
+		}
+	}
 }
 
 func TestSharedSpendLeaseStoreEnforcesCombinedCapAcrossReplicas(t *testing.T) {
@@ -400,15 +505,16 @@ func TestInMemorySpendLeaseStoreTTLExpiryAndValidation(t *testing.T) {
 	store := NewInMemorySpendLeaseStore(nowMs.Load)
 	ctx := t.Context()
 
-	lease1, ok, err := store.Reserve(ctx, "k1", 0.02, 0.03, 5*time.Second)
+	limit := func(pgstore.UsageLedger) (float64, error) { return 0.03, nil }
+	lease1, ok, err := store.Reserve(ctx, "k1", 0.02, limit, 5*time.Second)
 	if err != nil || !ok || lease1 == "" {
 		t.Fatalf("Reserve 1 = (%q, %v, %v)", lease1, ok, err)
 	}
-	if _, ok2, err2 := store.Reserve(ctx, "k1", 0.02, 0.03, 5*time.Second); err2 != nil || ok2 {
+	if _, ok2, err2 := store.Reserve(ctx, "k1", 0.02, limit, 5*time.Second); err2 != nil || ok2 {
 		t.Fatalf("Reserve 2 should fail cap, got ok=%v err=%v", ok2, err2)
 	}
 	// Exact IEEE-754 boundary: 0.02 + 0.01 == 0.03.
-	lease2, okExact, errExact := store.Reserve(ctx, "k1", 0.01, 0.03, 5*time.Second)
+	lease2, okExact, errExact := store.Reserve(ctx, "k1", 0.01, limit, 5*time.Second)
 	if errExact != nil || !okExact || lease2 == "" {
 		t.Fatalf("Reserve exact boundary = (%q, %v, %v)", lease2, okExact, errExact)
 	}
@@ -421,11 +527,11 @@ func TestInMemorySpendLeaseStoreTTLExpiryAndValidation(t *testing.T) {
 	}
 	// Advance clock past lease2 TTL so it expires automatically.
 	nowMs.Store(15_000)
-	lease3, ok3, err3 := store.Reserve(ctx, "k1", 0.03, 0.03, 5*time.Second)
+	lease3, ok3, err3 := store.Reserve(ctx, "k1", 0.03, limit, 5*time.Second)
 	if err3 != nil || !ok3 || lease3 == "" {
 		t.Fatalf("Reserve after TTL expiry = (%q, %v, %v)", lease3, ok3, err3)
 	}
-	if _, okZero, errZero := store.Reserve(ctx, "k1", 0.01, 0, 5*time.Second); errZero != nil || okZero {
+	if _, okZero, errZero := store.Reserve(ctx, "k1", 0.01, func(pgstore.UsageLedger) (float64, error) { return 0, nil }, 5*time.Second); errZero != nil || okZero {
 		t.Fatalf("Reserve with zero limit should fail, got ok=%v err=%v", okZero, errZero)
 	}
 
@@ -454,7 +560,7 @@ func TestInMemorySpendLeaseStoreTTLExpiryAndValidation(t *testing.T) {
 	if held, err := store.HasMeteringHold(ctx, "u1"); err != nil || held {
 		t.Fatalf("expected cleared hold, held=%v err=%v", held, err)
 	}
-	if _, _, err := store.Reserve(ctx, "", 1, 1, time.Second); err == nil {
+	if _, _, err := store.Reserve(ctx, "", 1, limit, time.Second); err == nil {
 		t.Fatal("expected error for empty lease key")
 	}
 }

@@ -34,30 +34,26 @@ resource "google_sql_database" "gitea" {
 }
 
 # ── Passwords ───────────────────────────────────────────────────────────────
+resource "random_password" "mattermost" {
+  length  = 32
+  special = false
+}
+
+resource "random_password" "gitea" {
+  length  = 32
+  special = false
+}
+
 ephemeral "random_password" "mattermost" {
+  count   = var.use_write_only_passwords ? 1 : 0
   length  = 32
   special = false
 }
 
 ephemeral "random_password" "gitea" {
+  count   = var.use_write_only_passwords ? 1 : 0
   length  = 32
   special = false
-}
-
-removed {
-  from = random_password.mattermost
-
-  lifecycle {
-    destroy = false
-  }
-}
-
-removed {
-  from = random_password.gitea
-
-  lifecycle {
-    destroy = false
-  }
 }
 
 # ── Users ───────────────────────────────────────────────────────────────────
@@ -69,8 +65,9 @@ resource "google_sql_user" "mattermost" {
   count               = var.create_users ? 1 : 0
   name                = "mattermost"
   instance            = data.google_sql_database_instance.main.name
-  password_wo         = ephemeral.random_password.mattermost.result
-  password_wo_version = var.password_wo_version
+  password            = var.use_write_only_passwords ? null : random_password.mattermost.result
+  password_wo         = var.use_write_only_passwords ? ephemeral.random_password.mattermost[0].result : null
+  password_wo_version = var.use_write_only_passwords ? var.password_wo_version : null
   project             = var.project_id
 }
 
@@ -78,8 +75,9 @@ resource "google_sql_user" "gitea" {
   count               = var.create_users ? 1 : 0
   name                = "gitea"
   instance            = data.google_sql_database_instance.main.name
-  password_wo         = ephemeral.random_password.gitea.result
-  password_wo_version = var.password_wo_version
+  password            = var.use_write_only_passwords ? null : random_password.gitea.result
+  password_wo         = var.use_write_only_passwords ? ephemeral.random_password.gitea[0].result : null
+  password_wo_version = var.use_write_only_passwords ? var.password_wo_version : null
   project             = var.project_id
 }
 

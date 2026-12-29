@@ -93,7 +93,7 @@ enabledFeatureFlags: ""
 turnCapability:
   secretName: "gateway-turn-capability"
   optional: true
-  enforce: true
+  enforce: false
 
 env:
   GITEA_URL: ""  # auto-computed from K8S_NAMESPACE

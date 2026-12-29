@@ -27,12 +27,30 @@ func permits(role charttest.Object, group, resource string, verbs ...string) boo
 
 func TestControllerPermissions(t *testing.T) {
 	t.Parallel()
-	for _, render := range []struct{ values, role string }{{"", "glm-controller"}, {"separate", namespace + "-gateways/glm-controller-gateways"}} {
-		objects := umbrella().Objects(t)
-		if render.values != "" {
-			objects = umbrella(gatewayNamespace, defaultDeny).Objects(t)
+	control := umbrella().Objects(t).Get(t, "Role", "glm-controller")
+	separate := umbrella(gatewayNamespace, defaultDeny).Objects(t)
+	roles := []charttest.Object{control}
+	for _, name := range []string{namespace + "/glm-controller", namespace + "-gateways/glm-controller-gateways"} {
+		role := separate.Get(t, "Role", name)
+		binding := separate.Get(t, "RoleBinding", name)
+		charttest.Equal(t, name+" role", charttest.At(binding, "roleRef"), "{apiGroup: rbac.authorization.k8s.io, kind: Role, name: "+role.Name()+"}")
+		charttest.Equal(t, name+" subjects", charttest.At(binding, "subjects"), "[{kind: ServiceAccount, name: glm-controller, namespace: "+namespace+"}]")
+		roles = append(roles, role)
+	}
+	for _, role := range roles {
+		if role.Name() == "glm-controller" {
+			if permits(role, "", "secrets", "watch") {
+				t.Error("controller can watch control-plane Secrets")
+			}
+			for _, rule := range charttest.List(role, "rules") {
+				resources, _ := charttest.At(rule, "resources").([]any)
+				for _, resource := range []string{"roles", "rolebindings", "pods/ephemeralcontainers", "pods/attach", "statefulsets", "controllerrevisions", "cronjobs", "jobs", "*"} {
+					if slices.Contains(resources, any(resource)) {
+						t.Errorf("unexpected control-plane permission for %s", resource)
+					}
+				}
+			}
 		}
-		role := objects.Get(t, "Role", render.role)
 		for _, need := range []struct {
 			group, resource string
 			verbs           []string
@@ -42,35 +60,26 @@ func TestControllerPermissions(t *testing.T) {
 			{"", "pods", []string{"get", "list", "watch"}},
 			{"", "pods/exec", []string{"create"}},
 			{"", "services", []string{"create", "patch", "delete"}},
-			{"", "secrets", []string{"get", "create", "patch", "delete"}},
+			{"", "secrets", []string{"get", "list", "create", "update", "patch", "delete"}},
 			{"", "serviceaccounts", []string{"create", "patch", "delete"}},
 			{"", "persistentvolumeclaims", []string{"create", "patch", "delete"}},
 			{"policy", "poddisruptionbudgets", []string{"create", "patch", "delete"}},
 			{"networking.k8s.io", "networkpolicies", []string{"create", "patch", "delete"}},
 		} {
 			if !permits(role, need.group, need.resource, need.verbs...) {
-				t.Errorf("%s cannot %v %s", render.role, need.verbs, need.resource)
+				t.Errorf("%s cannot %v %s", role.Name(), need.verbs, need.resource)
 			}
 		}
 	}
-	role := umbrella().Objects(t).Get(t, "Role", "glm-controller")
-	if !permits(role, "", "configmaps", "create", "patch", "delete") {
+	if !permits(control, "", "configmaps", "create", "patch", "delete") {
 		t.Error("the controller cannot manage configmaps in a Helm release")
 	}
-	for _, forbidden := range [][2]string{
-		{"batch", "cronjobs"}, {"apps", "statefulsets"},
-		{"rbac.authorization.k8s.io", "roles"}, {"rbac.authorization.k8s.io", "rolebindings"},
-	} {
-		if permits(role, forbidden[0], forbidden[1], "create") || permits(role, forbidden[0], forbidden[1], "patch") || permits(role, forbidden[0], forbidden[1], "delete") {
-			t.Errorf("the controller must not hold escalation permissions on %s", forbidden[1])
-		}
-	}
 	for resource, verb := range map[string]string{"pods/log": "get", "pods": "delete"} {
-		if !permits(role, "", resource, verb) {
+		if !permits(control, "", resource, verb) {
 			t.Errorf("the controller cannot %s %s for Helm test hooks", verb, resource)
 		}
 	}
-	if !permits(role, "coordination.k8s.io", "leases", "get", "create", "update", "patch") {
+	if !permits(control, "coordination.k8s.io", "leases", "get", "create", "update", "patch") {
 		t.Error("the controller cannot hold its leader lease")
 	}
 }

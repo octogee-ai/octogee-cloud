@@ -174,9 +174,8 @@ func TestGatewayNamesFollowTheRevisionAndIdentityTheGateway(t *testing.T) {
 	render := gateway(set{"revisionId": "gw-a-r2", "nameOverride": "x"})
 	objects := render.Objects(t)
 	workload := objects.Get(t, "Deployment", "octogee-gateway-gw-a-r2")
-	objects.Get(t, "NetworkPolicy", "octogee-gateway-ingress-gw-a-r2")
-	if objects.Find("PodDisruptionBudget", "octogee-gateway-gw-a-r2") != nil {
-		t.Error("single-replica gateway must not emit a blocking PodDisruptionBudget")
+	for kind, name := range map[string]string{"PodDisruptionBudget": "octogee-gateway-gw-a-r2", "NetworkPolicy": "octogee-gateway-ingress-gw-a-r2"} {
+		objects.Get(t, kind, name)
 	}
 	selector := "{app: octogee-gateway, gateway-instance: gw-a-r2}"
 	charttest.Equal(t, "deployment selector", charttest.At(workload, "spec.selector.matchLabels"), selector)
@@ -233,12 +232,9 @@ func TestGatewayAPIServerAccessIsForIsolatedGateways(t *testing.T) {
 
 func TestGatewayRollsWithoutLosingWork(t *testing.T) {
 	t.Parallel()
-	if gateway().Objects(t).Find("PodDisruptionBudget", gatewayName) != nil {
-		t.Error("single-replica gateway default must not emit a blocking PodDisruptionBudget")
-	}
-	if gateway(set{"pdb.enabled": "true"}).Objects(t).Find("PodDisruptionBudget", gatewayName) != nil {
-		t.Error("single-replica gateway must not emit a PodDisruptionBudget with minAvailable >= replicas")
-	}
+	budget := gateway().Objects(t).Get(t, "PodDisruptionBudget", gatewayName)
+	charttest.Equal(t, "budget", charttest.At(budget, "spec"),
+		"{minAvailable: 1, unhealthyPodEvictionPolicy: AlwaysAllow, selector: {matchLabels: {app: octogee-gateway, gateway-instance: gw-a}}}")
 	if gateway(set{"pdb.enabled": "false"}).Objects(t).Find("PodDisruptionBudget", gatewayName) != nil {
 		t.Error("pdb.enabled=false keeps the budget")
 	}
