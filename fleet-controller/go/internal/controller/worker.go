@@ -680,10 +680,13 @@ func (d *deploymentReconciler) dispatchOperations(ctx context.Context, run func(
 			d.releaseInFlight(op.ID)
 		}
 	}()
-	var mu sync.Mutex
+	// Serialize selectors, but never make a returning peer wait for a
+	// database read. A completion invalidates any outstanding selection.
+	var selectMu, admissionMu sync.Mutex
+	var completed uint64
 	next := func(done platformstate.OperationRecord) (*platformstate.OperationRecord, error) {
-		mu.Lock()
-		defer mu.Unlock()
+		selectMu.Lock()
+		defer selectMu.Unlock()
 		if len(waiting) == 0 || len(batch) > maxConcurrentOperations || ctx.Err() != nil {
 			return nil, nil
 		}
@@ -693,39 +696,58 @@ func (d *deploymentReconciler) dispatchOperations(ctx context.Context, run func(
 		if err != nil || current == nil || current.Status != "succeeded" {
 			return nil, err
 		}
-		fresh, err := d.store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
-		if err != nil {
-			return nil, err
-		}
-		// A peer may have returned with a user still paused, even after
-		// cutover. Let the journal retry it before extending this pass.
-		for _, peer := range fresh {
-			if peer.Kind == "migrate-user" && peer.Status == "running" && !isParked(peer) && !d.isOperationInFlight(peer.ID) {
-				return nil, nil
+		for ctx.Err() == nil {
+			admissionMu.Lock()
+			version := completed
+			admissionMu.Unlock()
+			fresh, err := d.store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+			if err != nil {
+				return nil, err
 			}
-		}
-		eligible, err := d.runnableOperations(ctx, fresh)
-		if err != nil {
-			return nil, err
-		}
-		for _, candidate := range eligible {
-			rev, ok := waiting[candidate.ID]
-			if !ok || rev != candidate.Revision ||
-				textField(candidate.Input, "fromGatewayId") != textField(done.Input, "fromGatewayId") ||
-				textField(candidate.Input, "toGatewayId") != textField(done.Input, "toGatewayId") {
+			// A peer may have returned with a user still paused, even after
+			// cutover. Let the journal retry it before extending this pass.
+			for _, peer := range fresh {
+				if peer.Kind == "migrate-user" && peer.Status == "running" && !isParked(peer) && !d.isOperationInFlight(peer.ID) {
+					return nil, nil
+				}
+			}
+			eligible, err := d.runnableOperations(ctx, fresh)
+			if err != nil {
+				return nil, err
+			}
+			admissionMu.Lock()
+			if version != completed {
+				admissionMu.Unlock()
 				continue
 			}
-			delete(waiting, candidate.ID)
-			if len(d.claimInFlight([]platformstate.OperationRecord{candidate})) == 1 {
-				return &candidate, nil
+			defer admissionMu.Unlock()
+			for _, candidate := range eligible {
+				// Leave higher-priority work to the next full journal pass.
+				if !refillableDrain(candidate) && !d.isOperationInFlight(candidate.ID) {
+					return nil, nil
+				}
+				rev, ok := waiting[candidate.ID]
+				if !ok || rev != candidate.Revision ||
+					textField(candidate.Input, "fromGatewayId") != textField(done.Input, "fromGatewayId") ||
+					textField(candidate.Input, "toGatewayId") != textField(done.Input, "toGatewayId") {
+					continue
+				}
+				delete(waiting, candidate.ID)
+				if len(d.claimInFlight([]platformstate.OperationRecord{candidate})) == 1 {
+					return &candidate, nil
+				}
 			}
+			return nil, nil
 		}
-		return nil, nil
+		return nil, ctx.Err()
 	}
 	return executeOperations(ctx, batch, maxConcurrentOperations, func(ctx context.Context, op platformstate.OperationRecord) error {
 		for {
 			err := run(ctx, op)
+			admissionMu.Lock()
+			completed++
 			d.releaseInFlight(op.ID)
+			admissionMu.Unlock()
 			if err != nil || !refillableDrain(op) {
 				return err
 			}
