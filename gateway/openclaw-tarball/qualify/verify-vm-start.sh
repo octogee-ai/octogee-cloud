@@ -23,19 +23,23 @@ verify_vm() (
     -v "$projects:/work/materialized" --entrypoint sleep "$image" infinity)
   docker exec "$keeper" mkdir /fixture/home /fixture/cache /fixture/resolver
 
-  local mount="type=volume,source=$volume,volume-nocopy"
+  # Cloud Build's Docker CLI lacks volume-subpath. The keeper keeps the
+  # tmpfs mounted, so the daemon can bind its directories and resolver file.
+  local fixture
+  fixture=$(docker volume inspect --format '{{.Mountpoint}}' "$volume")
+  [[ "$fixture" == /* && "$fixture" != / ]] || exit 1
   local opts=(--rm "${sandbox[@]}" --entrypoint node -e HOME=/home/node -e DESKTOP="$desktop"
     -e OPENCLAW_AGENT_STORE_DSN="$DSN"
     -v "$here/verify-retained-builder-prelaunch.mjs:/tmp/prelaunch.mjs:ro"
-    --mount "$mount,volume-subpath=home,target=/home/node"
-    --mount "$mount,volume-subpath=cache,target=/work/cache"
+    --mount "type=bind,source=$fixture/home,target=/home/node"
+    --mount "type=bind,source=$fixture/cache,target=/work/cache"
     -v "$projects:/work/materialized")
   echo "VM init and startup ($desktop, $uid:$uid)"
   docker run "${opts[@]}" --network none \
-    --mount "$mount,volume-subpath=resolver,target=/octogee-secret-resolver" \
+    --mount "type=bind,source=$fixture/resolver,target=/octogee-secret-resolver" \
     -v "$here/../../../charts/octogee-gateway:/chart:ro" "$image" /tmp/prelaunch.mjs init
   docker run "${opts[@]}" --network "$network" \
-    --mount "$mount,volume-subpath=resolver/secret-resolver.mjs,target=/octogee/scripts/secret-resolver.mjs,readonly" \
+    --mount "type=bind,source=$fixture/resolver/secret-resolver.mjs,target=/octogee/scripts/secret-resolver.mjs,readonly" \
     "$image" /tmp/prelaunch.mjs
 )
 verify_vm omarchy
