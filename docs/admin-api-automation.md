@@ -661,9 +661,12 @@ target and the user's current source assignment epoch. Any other id answers
 - for a drain, the source is still draining and its replacement pairing is
   unchanged;
 - for a return, both gateways' desired releases use the same guest images and
-  OpenClaw source. Otherwise the verb answers `precondition-failed` with
-  "migration endpoints not settled" and leaves the lease unchanged, because a
-  `returning` lease stops the source from taking the release it needs. Send the
+  OpenClaw source (except ephemeral-home builders, which cannot upgrade in
+  place and require only that each desired release carries verified guest
+  images and a valid OpenClaw source SHA, which may differ between the two
+  gateways). Otherwise the verb answers `precondition-failed` with "migration
+  endpoints not settled" and leaves the lease unchanged, because a `returning`
+  lease stops a persistent source from taking the release it needs. Send the
   return again after the releases match.
 
 When the operation exists, the verb does one of three things:

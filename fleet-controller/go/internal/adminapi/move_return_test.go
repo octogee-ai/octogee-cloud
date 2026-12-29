@@ -533,3 +533,151 @@ func TestPostgresVMSleepProjection(t *testing.T) {
 		t.Fatal("previous assignment projected on replacement")
 	}
 }
+
+func TestReturnReleasesCompatible(t *testing.T) {
+	payload := func(shaChar, imgChar, edgeChar string) map[string]any {
+		return map[string]any{
+			"openclawSourceSha": strings.Repeat(shaChar, 40),
+			"profileImages":     map[string]any{"isolated": map[string]any{"imageRepository": "registry.example/builder", "imageTag": "build@sha256:" + strings.Repeat(imgChar, 64)}},
+			"gatewayEdgeImage":  map[string]any{"imageRepository": "registry.example/edge", "imageTag": "build@sha256:" + strings.Repeat(edgeChar, 64)},
+		}
+	}
+	shared := platformstate.GatewayRoot{GatewayID: "shared-1", GatewayClass: "shared"}
+	persistent := platformstate.GatewayRoot{
+		GatewayID:    "builder-vm",
+		GatewayClass: "isolated",
+		Allocation:   &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", LeaseID: "lease", Generation: 1, ClaimedByUID: "u1"},
+	}
+	ephemGiB := 4
+	ephemeral := platformstate.GatewayRoot{
+		GatewayID:    "builder-pod",
+		GatewayClass: "isolated",
+		Allocation:   &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", LeaseID: "lease", Generation: 1, ClaimedByUID: "u1", EphemeralHomeGiB: &ephemGiB},
+	}
+	zeroGiB := 0
+	zeroEphem := platformstate.GatewayRoot{
+		GatewayID:    "builder-zero",
+		GatewayClass: "isolated",
+		Allocation:   &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", LeaseID: "lease", Generation: 1, ClaimedByUID: "u1", EphemeralHomeGiB: &zeroGiB},
+	}
+
+	oldRel := payload("a", "1", "e")
+	newerSHASameImages := payload("b", "1", "e")
+	newerImageSameOC := payload("a", "2", "f")
+	newerBuild := payload("b", "2", "f")
+	malformed := map[string]any{"openclawSourceSha": "not-a-sha"}
+
+	for _, tc := range []struct {
+		name       string
+		src, dst   platformstate.GatewayRoot
+		fromP, toP map[string]any
+		want       bool
+	}{
+		{"persistent matching", persistent, shared, oldRel, oldRel, true},
+		{"persistent image mismatch", persistent, shared, oldRel, newerImageSameOC, false},
+		{"persistent openclaw sha mismatch", persistent, shared, oldRel, newerSHASameImages, false},
+		{"ephemeral matching", ephemeral, shared, oldRel, oldRel, true},
+		{"ephemeral rolled-ahead image same openclaw", ephemeral, shared, oldRel, newerImageSameOC, true},
+		{"ephemeral rolled-ahead openclaw build", ephemeral, shared, oldRel, newerBuild, true},
+		{"ephemeral malformed source", ephemeral, shared, malformed, newerBuild, false},
+		{"ephemeral malformed target", ephemeral, shared, oldRel, malformed, false},
+		{"ephemeral zero gib rejected on mismatch", zeroEphem, shared, oldRel, newerBuild, false},
+		{"activation into ephemeral rejected on mismatch", shared, ephemeral, oldRel, newerBuild, false},
+		{"shared to shared rejected on mismatch", shared, shared, oldRel, newerBuild, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ReturnReleasesCompatible(tc.src, tc.dst, tc.fromP, tc.toP); got != tc.want {
+				t.Fatalf("ReturnReleasesCompatible(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+	if !hasEphemeralHome(&ephemeral) || hasEphemeralHome(&persistent) || hasEphemeralHome(&zeroEphem) || hasEphemeralHome(nil) {
+		t.Fatal("hasEphemeralHome disagreed with positive EphemeralHomeGiB contract")
+	}
+}
+
+func TestPostgresEphemeralHomeCrossBuildReturnAdmission(t *testing.T) {
+	ctx := t.Context()
+	db := postgresAdminFixture(t)
+	releaseFor := func(gwID, shaChar, imgChar, edgeChar string) platformstate.GatewayRelease {
+		return platformstate.GatewayRelease{
+			GatewayID:   gwID,
+			Release:     1,
+			CreatedAt:   1,
+			CreatedBy:   "fixture",
+			PayloadHash: "hash-" + shaChar + "-" + imgChar,
+			Payload: map[string]any{
+				"openclawSourceSha": strings.Repeat(shaChar, 40),
+				"profileImages":     map[string]any{"isolated": map[string]any{"imageRepository": "registry.example/builder", "imageTag": "build@sha256:" + strings.Repeat(imgChar, 64)}},
+				"gatewayEdgeImage":  map[string]any{"imageRepository": "registry.example/edge", "imageTag": "build@sha256:" + strings.Repeat(edgeChar, 64)},
+			},
+		}
+	}
+
+	for i, tc := range []struct {
+		name      string
+		targetRel *platformstate.GatewayRelease
+		wantOK    bool
+	}{
+		{"rolled-ahead image same openclaw", func() *platformstate.GatewayRelease { r := releaseFor("shared-ephem0", "a", "2", "f"); return &r }(), true},
+		{"rolled-ahead openclaw build", func() *platformstate.GatewayRelease { r := releaseFor("shared-ephem1", "b", "2", "f"); return &r }(), true},
+		{"missing target release", nil, false},
+		{"malformed target release", &platformstate.GatewayRelease{GatewayID: "shared-ephem3", Release: 1, CreatedAt: 1, CreatedBy: "fixture", PayloadHash: "bad", Payload: map[string]any{"openclawSourceSha": "bad"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			suffix := strconv.Itoa(i)
+			uid, slug, from, to := "u-eph-ret-"+suffix, "eph"+suffix, "builder-eph"+suffix, "shared-ephem"+suffix
+			m := PlacementMove{UID: uid, Slug: slug, From: from, To: to, ID: "builder-return-" + from + "-g3", Source: leaseSource}
+			f := placementFixture{t: t, db: db, now: 50_000}
+			f.root(to, nil)
+			f.runtime(to, f.ready(), nil)
+			f.check(f.db.FleetRegistry.Patch(ctx, to, placementRow{"kubernetes": placementRow{"status": "ready", "readyPods": 1, "totalPods": 1, "observedAt": 49_000}}, nil))
+			f.user(uid, slug, "", placementRow{"openclaw": placementRow{"status": "complete"}})
+			f.isolated(from, uid, slug, placementRow{
+				"allocation":      placementRow{"leaseId": "lease", "generation": 3, "claimedByUid": uid, "ephemeralHomeGiB": 4},
+				"ephemeralWriter": placementRow{"podName": "octogee-gateway-" + from + "-pod", "podUid": "pod-uid-" + suffix},
+			})
+			f.check(f.db.FleetRegistry.Create(ctx, placementRow{
+				"gatewayId": from, "runtime": "cluster", "lifecycle": "serving", "createdAt": 1, "release": 1,
+				"helm": placementRow{}, "lastError": placementRow{}, "heartbeat": f.ready(slug),
+			}))
+			f.check(f.db.Gateways.CreateInitialRelease(ctx, releaseFor(from, "a", "1", "e")))
+			if tc.targetRel != nil {
+				f.check(f.db.Gateways.CreateInitialRelease(ctx, *tc.targetRel))
+			}
+			f.check(f.db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{
+				GatewayID: from, UID: uid, Slug: slug, Source: "migrate-user", State: "serving", Epoch: 5, CreatedAt: 1000, UpdatedAt: 1000,
+			}))
+			f.mirror(uid, from)
+			f.lease(uid, placementRow{
+				"leaseId": "lease", "generation": 3, "status": "active", "builderSlug": slug,
+				"sourceGatewayId": "shared-old", "sourceAssignmentEpoch": 4, "targetGatewayId": from,
+				"activationOperationId": "builder-activate-" + from + "-g3", "activeAt": 1200, "returnRequestedAt": 1500,
+			})
+
+			_, err := m.Enqueue(ctx, f.db, f.now, true)
+			if tc.wantOK != (err == nil) {
+				t.Fatalf("dry-run: err=%v wantOK=%v", err, tc.wantOK)
+			}
+			out, err := m.Enqueue(ctx, f.db, f.now, false)
+			if !tc.wantOK {
+				assertReleaseHold(t, err)
+				op, gErr := f.db.Journal.GetOperation(ctx, m.ID)
+				f.check(gErr)
+				if op != nil {
+					t.Fatalf("refused return still created op: %+v", op)
+				}
+				return
+			}
+			f.check(err)
+			if out["outcome"] != "created" {
+				t.Fatalf("expected created outcome, got %v", out)
+			}
+			u, uErr := f.db.Users.Get(ctx, uid)
+			f.check(uErr)
+			if u.ActivationLease["status"] != "returning" || u.ActivationLease["returnOperationId"] != m.ID {
+				t.Fatalf("lease not bound on cross-build ephemeral return: %+v", u.ActivationLease)
+			}
+		})
+	}
+}

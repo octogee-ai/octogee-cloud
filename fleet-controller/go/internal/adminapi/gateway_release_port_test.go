@@ -3,6 +3,7 @@ package adminapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -374,5 +375,60 @@ func TestPostgresAutomaticDeployYieldsToADurableRebuild(t *testing.T) {
 				t.Errorf("a rebuild cannot see this rollout: %+v", op)
 			}
 		})
+	}
+}
+
+func TestPostgresGatewayDeployRefusesEphemeralHome(t *testing.T) {
+	p := newGatewayReleasePort(t)
+	ctx := t.Context()
+	const uid, slug = "uid-ephem", "ephem"
+	const ephemeralID, persistentID = "builder-ephem-s-1", "builder-persist-m-1"
+	p.user(uid, slug, "", nil)
+	p.isolated(ephemeralID, uid, slug, placementRow{
+		"allocation": placementRow{"leaseId": "lease-ephem", "generation": 1, "claimedByUid": uid, "ephemeralHomeGiB": 4},
+	})
+	p.release(ephemeralID, 1, "abc1234")
+	p.isolated(persistentID, uid, slug, nil)
+	p.release(persistentID, 1, "abc1234")
+
+	sha := strings.Repeat("b", 40)
+	for _, tc := range []struct {
+		name, method, path, body string
+	}{
+		{"operator deploy", "POST", "/gateways/" + ephemeralID + "/deploy", `{"sourceSha":"` + sha + `"}`},
+		{"automatic deploy", "POST", "/gateways/" + ephemeralID + "/deploy", `{"sourceSha":"` + sha + `","environmentBuilderOwnerUid":"` + uid + `"}`},
+		{"rollback", "POST", "/gateways/" + ephemeralID + "/releases/1/rollback", `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := p.call(tc.method, tc.path, tc.body)
+			if status != 409 || !strings.Contains(asString(body["error"]), "return this builder to a shared gateway") {
+				t.Fatalf("%s on ephemeral home: status=%d body=%v", tc.name, status, body)
+			}
+			if root := p.gateway(ephemeralID); root.LatestRelease != 1 || root.DesiredRelease != 1 || p.rollouts(ephemeralID) != 0 {
+				t.Fatalf("%s mutated ephemeral home release: latest=%d desired=%d rollouts=%d", tc.name, root.LatestRelease, root.DesiredRelease, p.rollouts(ephemeralID))
+			}
+		})
+	}
+
+	// Persistent-home gateway deploy still succeeds.
+	status, body := p.call("POST", "/gateways/"+persistentID+"/deploy", `{"sourceSha":"`+sha+`"}`)
+	if status != 202 || body["release"] != float64(2) || p.rollouts(persistentID) != 1 {
+		t.Fatalf("persistent home deploy: status=%d body=%v rollouts=%d", status, body, p.rollouts(persistentID))
+	}
+
+	// Transactional append guard rejects ephemeral-home gateways with the
+	// specific refusal code, and accepts persistent-home gateways as a control.
+	err := p.db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.ephemeral-append-guard"}, func(tx *platformstate.Store) error {
+		return checkGatewayReleaseAppend(ctx, tx, ephemeralID, 0)
+	})
+	var refusal *HTTPRefusalError
+	if !errors.As(err, &refusal) || refusal.Status != 409 || refusal.Body["reasonCode"] != "ephemeral-home-in-place-deploy" || !strings.Contains(asString(refusal.Body["error"]), "return this builder to a shared gateway") {
+		t.Fatalf("checkGatewayReleaseAppend on ephemeral home: got %v, want 409 ephemeral-home-in-place-deploy", err)
+	}
+	err = p.db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.persistent-append-control"}, func(tx *platformstate.Store) error {
+		return checkGatewayReleaseAppend(ctx, tx, persistentID, 0)
+	})
+	if err != nil {
+		t.Fatalf("checkGatewayReleaseAppend on persistent home control failed: %v", err)
 	}
 }
