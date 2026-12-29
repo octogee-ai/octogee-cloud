@@ -116,14 +116,18 @@ Two Google previews left the list. The TypeScript and Go copies matched
 on regeneration. The same 13 deferred direct models are unchanged from
 the previous pin. No new IDs or direct pricing changes were added.
 
-Both Cloud Builds passed on the first attempt.
+Installer and PostgreSQL passed on the first attempt.
 
 - [Installer da662ee5-0aad-439c-ae8e-3189f226c43a](https://console.cloud.google.com/cloud-build/builds;region=us-central1/da662ee5-0aad-439c-ae8e-3189f226c43a?project=octogee) passed 25 staged and 25 installed npm controls and built the full plugin installer.
 - [PostgreSQL 16 6cb11936-b15c-4c55-aa5b-b1907d66561e](https://console.cloud.google.com/cloud-build/builds;region=us-central1/6cb11936-b15c-4c55-aa5b-b1907d66561e?project=octogee) passed the state roll from `openclaw-fork-ff0f8c62.tgz#1794261747834210` (`e9c9cd30ff6d`) and the memory isolation check. Only `sourceSha` changed semantically in the agent catalog (generation `1798521435239687`) and Builder state catalog (generation `1798521435309852`). Agent keys also reordered.
 
 The libraries and Fleet controller rebuilt. Release, image planning and
-catalog tests passed. The PR records the Shared and Builder image proof
-against its final commit.
+catalog tests passed. [Image run ce264fa0-1759-4a42-81da-35e705cf97bb](https://console.cloud.google.com/cloud-build/builds;region=us-central1/ce264fa0-1759-4a42-81da-35e705cf97bb?project=octogee)
+built both images but failed before VM init. The Cloud Build Docker CLI
+rejected `volume-subpath`. The harness now bind-mounts the same paths
+from the live fixture volume. Both desktop fixtures passed locally as UID
+1000 with a distinct project filesystem and read-only resolver. The PR
+records the image rerun against its final commit.
 
 ## Maintaining the pin
 
