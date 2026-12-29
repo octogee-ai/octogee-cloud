@@ -147,7 +147,11 @@ func TestSharedEligibilityBetweenRestores(t *testing.T) {
 		if !reading || len(writer) != 0 {
 			t.Error("expected eligibility between the two writers")
 		}
-		// A later reader must not prolong this cohort while a writer waits.
+		third := make(chan error, 1)
+		go func() { third <- m.lockConfig(ctx) }()
+		synctest.Wait()
+		// A later reader must allow the second writer to run, then
+		// join the next group of reads before the third writer.
 		late := p
 		late.installed = func(string) (string, error) { return sha, nil }
 		lateDone := check(ctx, late)
@@ -192,13 +196,49 @@ func TestSharedEligibilityBetweenRestores(t *testing.T) {
 					t.Errorf("expected rejection after roster change, got %v", err)
 				}
 			default:
-				t.Error("cancellation stranded another eligibility reader")
+				t.Error("eligibility missed its turn before the third writer")
 			}
 		}
-		if !m.Lifecycle.configLock.tryLock() {
-			t.Fatal("writer stayed blocked")
+		if err := <-third; err != nil {
+			t.Fatal(err)
 		}
 		m.unlockConfig()
+	})
+}
+
+func TestEligibilityAfterCanceledWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var lock configRWLock
+		if err := lock.rlock(t.Context(), false); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		writer := make(chan error, 1)
+		go func() { writer <- lock.lock(ctx) }()
+		synctest.Wait()
+		reader := make(chan error, 1)
+		go func() { reader <- lock.rlock(t.Context(), true) }()
+		synctest.Wait()
+		if len(reader) != 0 {
+			t.Error("eligibility bypassed queued writer")
+		}
+		cancel()
+		if err := <-writer; err != context.Canceled {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if len(reader) == 0 {
+			t.Error("reader stranded after writer cancellation")
+		}
+		lock.runlock()
+		if err := <-reader; err != nil {
+			t.Fatal(err)
+		}
+		lock.runlock()
+		if !lock.tryLock() {
+			t.Fatal("writer stayed blocked")
+		}
+		lock.unlock()
 	})
 }
 

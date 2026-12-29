@@ -210,8 +210,8 @@ func (l *configRWLock) rlock(ctx context.Context, eligibility bool) error {
 	w := configLockWaiter{write: false, ch: make(chan struct{})}
 	// Shared eligibility only inspects local state. Let these short reads
 	// share the next gap between writes, never overlap a writer. Once that
-	// group starts, later arrivals queue behind pending writes as usual.
-	if eligibility && l.writerActive {
+	// group starts, later arrivals wait for the next writer's turn.
+	if eligibility {
 		l.eligibilityReads = append(l.eligibilityReads, w.ch)
 	} else {
 		l.waiters = append(l.waiters, w)
@@ -291,12 +291,16 @@ func (l *configRWLock) unlock() {
 
 func (l *configRWLock) unlockLocked() {
 	l.writerActive = false
+	l.wakeEligibilityLocked()
+	l.wakeLocked()
+}
+
+func (l *configRWLock) wakeEligibilityLocked() {
 	for _, ch := range l.eligibilityReads {
 		l.readers++
 		close(ch)
 	}
 	l.eligibilityReads = nil
-	l.wakeLocked()
 }
 
 func (l *configRWLock) removeWaiterLocked(ch chan struct{}) bool {
@@ -314,10 +318,10 @@ func (l *configRWLock) removeWaiterLocked(ch chan struct{}) bool {
 }
 
 func (l *configRWLock) wakeLocked() {
-	if l.writerActive || len(l.waiters) == 0 {
+	if l.writerActive {
 		return
 	}
-	if l.waiters[0].write {
+	if len(l.waiters) > 0 && l.waiters[0].write {
 		if l.readers > 0 {
 			return
 		}
@@ -332,6 +336,11 @@ func (l *configRWLock) wakeLocked() {
 		l.waiters = l.waiters[1:]
 		l.readers++
 		close(w.ch)
+	}
+	// Canceling the last queued writer must also release readers that
+	// arrived during an earlier read group.
+	if len(l.waiters) == 0 {
+		l.wakeEligibilityLocked()
 	}
 }
 
