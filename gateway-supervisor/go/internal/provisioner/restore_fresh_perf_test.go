@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
@@ -26,10 +27,10 @@ import (
 func TestConfigRWLockConcurrencyAndCancellation(t *testing.T) {
 	var lock configRWLock
 
-	if err := lock.rlock(t.Context()); err != nil {
+	if err := lock.rlock(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
-	if err := lock.rlock(t.Context()); err != nil {
+	if err := lock.rlock(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -43,7 +44,7 @@ func TestConfigRWLockConcurrencyAndCancellation(t *testing.T) {
 
 	queuedReaderDone := make(chan error, 1)
 	go func() {
-		queuedReaderDone <- lock.rlock(t.Context())
+		queuedReaderDone <- lock.rlock(t.Context(), false)
 	}()
 
 	select {
@@ -79,6 +80,100 @@ func TestConfigRWLockConcurrencyAndCancellation(t *testing.T) {
 		t.Fatalf("writer could not acquire idle lock: %v", err)
 	}
 	lock.unlock()
+}
+
+// A cheap, read-only eligibility check should wait for the active restore
+// and see its result. It must not queue behind every unrelated restore.
+func TestSharedEligibilityBetweenRestores(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "openclaw.json")
+	sha := strings.Repeat("a", 40)
+	m := &MigrationHTTPState{
+		GatewayID: "shared-dst", OpenClawDir: dir,
+		Lifecycle: &LifecycleService{}, Runtime: NewRuntimeTracker(),
+		LookupEnv: func(k string) string {
+			if k == "POD_UID" {
+				return "pod"
+			}
+			return ""
+		},
+	}
+	p, err := m.configPreflight(&SignedMigrationEnvelope{Slug: "bob", MigrationID: "mig-bob", Parsed: map[string]any{
+		"gatewayId": m.GatewayID, "uid": "uid-bob", "targetOpenClawSourceSha": sha,
+		"sharedEligibility": map[string]any{"targetPodUid": "pod"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		reading := false
+		finish := make(chan struct{})
+		p.installed = func(string) (string, error) {
+			reading = true
+			<-finish
+			return sha, nil
+		}
+		ctx := t.Context()
+		if err := m.lockConfig(ctx); err != nil {
+			t.Fatal(err)
+		}
+		writer := make(chan error, 1)
+		go func() { writer <- m.lockConfig(ctx) }()
+		synctest.Wait()
+		check := func(ctx context.Context, request configPreflight) <-chan error {
+			out := make(chan error, 1)
+			go func() { _, err := request.run(ctx); out <- err }()
+			synctest.Wait()
+			return out
+		}
+		first := check(ctx, p)
+		if reading || len(first) != 0 {
+			t.Error("eligibility overlapped an active write")
+		}
+		if err := os.WriteFile(path, []byte(`{"agents":{"entries":{"octogee-alice-coach":{}}}}`), 0600); err != nil {
+			t.Error(err)
+		}
+		m.unlockConfig()
+		synctest.Wait()
+		if !reading || len(writer) != 0 {
+			t.Error("expected eligibility between the two writers")
+		}
+		// A later reader must not prolong this cohort while a writer waits.
+		late := p
+		late.installed = func(string) (string, error) { return sha, nil }
+		lateDone := check(ctx, late)
+		if len(lateDone) != 0 {
+			t.Error("late reader overtook waiting writer")
+		}
+		close(finish)
+		synctest.Wait()
+		if err := <-writer; err != nil {
+			t.Fatal(err)
+		}
+		canceled, cancel := context.WithCancel(ctx)
+		second := check(canceled, late)
+		cancel()
+		synctest.Wait()
+		if err := <-second; err != context.Canceled {
+			t.Errorf("cancellation returned %v", err)
+		}
+		// The second writer has now mounted Bob. A later eligibility
+		// check must see the newly occupied roster.
+		if err := os.WriteFile(path, []byte(`{"agents":{"entries":{"octogee-bob-coach":{}}}}`), 0600); err != nil {
+			t.Error(err)
+		}
+		m.unlockConfig()
+		if err := <-first; err != nil {
+			t.Errorf("valid eligibility failed: %v", err)
+		}
+		if err := <-lateDone; !errors.Is(err, errPreflight) {
+			t.Errorf("expected rejection after roster change, got %v", err)
+		}
+		if !m.Lifecycle.configLock.tryLock() {
+			t.Fatal("writer stayed blocked")
+		}
+		m.unlockConfig()
+	})
 }
 
 func TestSharedConfigPreflightsRunConcurrently(t *testing.T) {

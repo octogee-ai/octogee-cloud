@@ -196,7 +196,7 @@ type configRWLock struct {
 	waiters      []configLockWaiter
 }
 
-func (l *configRWLock) rlock(ctx context.Context) error {
+func (l *configRWLock) rlock(ctx context.Context, eligibility bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -207,7 +207,14 @@ func (l *configRWLock) rlock(ctx context.Context) error {
 		return nil
 	}
 	w := configLockWaiter{write: false, ch: make(chan struct{})}
-	l.waiters = append(l.waiters, w)
+	// Shared eligibility only inspects local state. Let these short reads
+	// share the next gap between writes, never overlap a writer. Once that
+	// group starts, later arrivals queue behind pending writes as usual.
+	if eligibility && l.writerActive {
+		l.waiters = slices.Insert(l.waiters, 0, w)
+	} else {
+		l.waiters = append(l.waiters, w)
+	}
 	l.mu.Unlock()
 
 	select {
@@ -318,11 +325,11 @@ func (l *configRWLock) wakeLocked() {
 	}
 }
 
-func (m *MigrationHTTPState) rlockConfig(ctx context.Context) error {
+func (m *MigrationHTTPState) rlockConfig(ctx context.Context, eligibility bool) error {
 	if m.Lifecycle == nil {
 		return errRefuseStage
 	}
-	return m.Lifecycle.configLock.rlock(ctx)
+	return m.Lifecycle.configLock.rlock(ctx, eligibility)
 }
 
 func (m *MigrationHTTPState) runlockConfig() {
