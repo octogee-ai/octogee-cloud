@@ -352,7 +352,9 @@ func TestChatUploadAndProjectProvisionAcceptBodiesAboveTheJSONDefault(t *testing
 		{http.MethodPost, "/internal/platform/workspaces/acme/projects/p1/agent/handoff", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
 		{http.MethodPost, "/internal/platform/mattermost/users/a/b/avatar", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
 		{http.MethodPut, "/internal/platform/users/a/b/agent-identity", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/internal/platform/workspaces/a/b/projects/provision", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
 		{http.MethodPost, "/internal/platform/workspaces/a/b/projects/p1/agent/sync", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPut, "/internal/platform/workspaces/a/b/projects/p1/files", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
 	} {
 		if got := send(tc.method, tc.path, tc.size); got != tc.want {
 			t.Fatalf("%s %s with %d bytes: status %d, want %d", tc.method, tc.path, tc.size, got, tc.want)
