@@ -165,6 +165,47 @@ func (t *issueTarget) board(ctx context.Context) (map[string]any, error) {
 	return map[string]any{"issues": issues, "labels": labels}, nil
 }
 
+// One request reads one provider page. GitHub mixes pull requests into
+// issues, so an empty Board page can still have a continuation.
+func (t *issueTarget) boardSummaries(ctx context.Context, page int) (map[string]any, error) {
+	const size = 25
+	query := url.Values{"state": {"all"}, "page": {strconv.Itoa(page)}}
+	if t.github {
+		query.Set("per_page", strconv.Itoa(size))
+	} else {
+		query.Set("limit", strconv.Itoa(size))
+		query.Set("type", "issues")
+	}
+	raw, err := t.call(ctx, "GET", "/issues?"+query.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	rows, ok := raw.([]any)
+	if !ok || len(rows) > size {
+		return nil, errIssueProvider
+	}
+	issues := make([]map[string]any, 0, len(rows))
+	for _, item := range rows {
+		row := agentObject(item)
+		if row["pull_request"] != nil {
+			continue
+		}
+		if agentNumber(row["number"]) < 1 {
+			return nil, errIssueProvider
+		}
+		issue := normalizeIssue(row)
+		issues = append(issues, map[string]any{
+			"number": issue["number"], "state": issue["state"], "title": issue["title"],
+			"labels": issue["labels"], "updatedAt": issue["updatedAt"],
+		})
+	}
+	result := map[string]any{"issues": issues, "page": page}
+	if len(rows) == size {
+		result["nextPage"] = page + 1
+	}
+	return result, nil
+}
+
 type issueInput struct {
 	title, body *string
 	labels      []string
@@ -429,6 +470,15 @@ func projectIssue(w http.ResponseWriter, r *http.Request, d PlatformStateAPIDeps
 		path += "/" + strconv.Itoa(n)
 	}
 	actor := r.URL.Query().Get("actorUid")
+	var summaryPage int
+	if values, ok := r.URL.Query()["summaryPage"]; ok && path == "/issues" && r.Method == "GET" {
+		n, err := strconv.ParseUint(values[0], 10, 31)
+		if len(values) != 1 || err != nil || n == 0 {
+			server.WriteError(w, 400, "invalid_issue_page")
+			return
+		}
+		summaryPage = int(n)
+	}
 	var in issueInput
 	var comment string
 	if r.Method != "GET" {
@@ -466,7 +516,13 @@ func projectIssue(w http.ResponseWriter, r *http.Request, d PlatformStateAPIDeps
 	if target == nil {
 		return
 	}
-	result, err := target.execute(r.Context(), r.Method, path, in, comment)
+	var result map[string]any
+	var err error
+	if summaryPage > 0 {
+		result, err = target.boardSummaries(r.Context(), summaryPage)
+	} else {
+		result, err = target.execute(r.Context(), r.Method, path, in, comment)
+	}
 	if errors.Is(err, errIssueMissing) {
 		server.WriteError(w, 404, "not_found")
 		return

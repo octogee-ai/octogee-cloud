@@ -40,6 +40,23 @@ func TestProjectIssues(t *testing.T) {
 				case "GET /labels":
 					return projectResponse(200, labels), nil
 				case "GET /issues":
+					if page := r.URL.Query().Get("page"); page != "" {
+						sizeKey := "limit"
+						if github {
+							sizeKey = "per_page"
+						}
+						if q := r.URL.Query(); q.Get(sizeKey) != "25" || q.Get("state") != "all" || (!github && q.Get("type") != "issues") {
+							t.Errorf("unexpected summary page %s", r.URL)
+						}
+						switch page {
+						case "17":
+							return projectResponse(200, "["+strings.Repeat(pull+",", 24)+pull+"]"), nil
+						case "18":
+							return projectResponse(200, `[{"number":500,"title":"older","body":"long details","state":"closed"}]`), nil
+						default:
+							t.Errorf("unexpected page %s", page)
+						}
+					}
 					return projectResponse(200, "["+issue+","+pull+"]"), nil
 				case "GET /issues/1", "POST /issues", "PATCH /issues/1":
 					return projectResponse(200, issue), nil
@@ -77,6 +94,14 @@ func TestProjectIssues(t *testing.T) {
 				}
 			}
 			check("GET", "", "", 200, `"assignees":[]`)
+			check("GET", "?summaryPage=17", "", 200, `"nextPage":18`)
+			r := productCall(h, "GET", "/workspaces/team/projects/app/issues?summaryPage=18", "")
+			if r.Code != 200 || !strings.Contains(r.Body.String(), `"number":500`) || !strings.Contains(r.Body.String(), `"page":18`) || strings.Contains(r.Body.String(), "long details") || strings.Contains(r.Body.String(), "nextPage") {
+				t.Fatalf("last summary page: %d %s", r.Code, r.Body)
+			}
+			for _, page := range []string{"", "0", "-2", "a", "1&summaryPage=2", "99999999999999999"} {
+				check("GET", "?summaryPage="+page, "", 400, "invalid_issue_page")
+			}
 			check("GET", "/1", "", 200, `"author":"bob"`)
 			check("POST", "/1/comments", `{"body":" hi "}`, 201, `"id":3`)
 			if sent != `{"body":"hi"}` {
