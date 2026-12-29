@@ -481,4 +481,52 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("building live-build mismatch never short-circuits on matching desired releases", func(t *testing.T) {
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		sharedPayload := releasePayload("a", "1", "3", "5", "8cb2452-oc2026.12.25")
+		const from, to = "shared-xmatch", "builder-xmatch"
+		check(db.Gateways.CreateRoot(ctx, map[string]any{
+			"gatewayId": from, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
+			"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running",
+			"configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard",
+		}))
+		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
+			GatewayID: from, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
+			Payload: sharedPayload, PayloadHash: helm.CanonicalFingerprint(sharedPayload),
+		}))
+		check(db.Gateways.CreateRoot(ctx, map[string]any{
+			"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
+			"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running",
+			"configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated",
+			"ownerUid": "u-xmatch", "builderSlug": "xmatch", "sizingTier": "s", "sizingProfile": "small",
+			"allocation": map[string]any{"leaseId": "lease-xmatch", "generation": 1, "claimedByUid": "u-xmatch"},
+		}))
+		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
+			GatewayID: to, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
+			Payload: sharedPayload, PayloadHash: helm.CanonicalFingerprint(sharedPayload),
+		}))
+		d := &deploymentReconciler{store: db, now: func() time.Time { return now }}
+		liveRel := 1
+		state := migration.MoveState{
+			Request: migration.HandoffRequest{From: from, To: to, BuilderLease: "lease-xmatch"},
+			Source:  platformstate.GatewayRoot{GatewayID: from, GatewayClass: "shared", DesiredRelease: 1, LiveRelease: &liveRel},
+			Target:  platformstate.GatewayRoot{GatewayID: to, GatewayClass: "isolated", DesiredRelease: 1, LiveRelease: &liveRel},
+		}
+		ok, err := d.builderReleasesCompatible(ctx, state, true, false, true)
+		check(err)
+		if ok {
+			t.Fatal("expected requireCrossBuildProof=true to refuse matching desired releases without upgraded parked builder proof")
+		}
+		ok, err = d.builderReleasesCompatible(ctx, state, true, false, false)
+		check(err)
+		if !ok {
+			t.Fatal("expected requireCrossBuildProof=false to accept matching desired releases")
+		}
+	})
 }
