@@ -752,10 +752,25 @@ func (d *deploymentReconciler) recordClusterObservation(ctx context.Context, rt 
 		}
 		diag = *snapshot
 	} else {
-		diag = kube.BuildGatewayPodDiagnostics(pods, nil, nil, d.now().UnixMilli())
-		diag.ReplicaSets = nil
+		diag = d.podDiagnosticsOutsideCache(ctx, targetNS, rt.GatewayID, pods)
 	}
 	return d.recordPodPlacements(ctx, rt, status, ready, diag)
+}
+
+func (d *deploymentReconciler) podDiagnosticsOutsideCache(ctx context.Context, ns, id string, pods []kube.K8sObject) kube.GatewayPodDiagnostics {
+	var replicaSets []kube.K8sObject
+	listed := false
+	if d.k8s != nil {
+		list, err := d.k8s.ListResources(ctx, "apps/v1", "ReplicaSet", ns, "app=octogee-gateway,gateway-id="+id)
+		if err == nil && list != nil && list.Metadata.Continue == "" {
+			replicaSets, listed = list.Items, true
+		}
+	}
+	diag := kube.BuildGatewayPodDiagnostics(pods, replicaSets, nil, d.now().UnixMilli())
+	if !listed {
+		diag.ReplicaSets = nil
+	}
+	return diag
 }
 
 func (d *deploymentReconciler) recordPodPlacements(ctx context.Context, rt *platformstate.FleetRegistryRecord, status string, ready int, diag kube.GatewayPodDiagnostics) error {
