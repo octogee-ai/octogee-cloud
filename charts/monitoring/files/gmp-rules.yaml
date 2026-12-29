@@ -123,7 +123,7 @@ spec:
             severity: warning
           annotations:
             summary: "Gateway VM {{ $labels.gateway_id }} has {{ $value | humanizePercentage }} of its disk free"
-            description: "The vm-agent on gateway {{ $labels.gateway_id }} reports under 15% free on its boot disk. The home checkpoint stages a gzip archive of up to 4 GiB on that disk, so a full disk fails every checkpoint and hangs a return at checkpoint-native-vm. Grow the disk with `gcloud compute disks resize` and reboot the VM (octo-grow-root extends the partition and filesystem at boot), or clean up over SSH."
+            description: "The vm-agent on gateway {{ $labels.gateway_id }} reports under 15% free on its home disk. The home checkpoint stages a gzip archive of up to 4 GiB on that disk, so a full disk fails every checkpoint and hangs a return at checkpoint-native-vm. Grow the disk with `gcloud compute disks resize` and reboot the VM (octo-home-disk extends the filesystem at boot), or clean up over SSH."
         - alert: BuilderComputerDiskCritical
           expr: |
             (
@@ -135,7 +135,15 @@ spec:
             severity: critical
           annotations:
             summary: "Gateway VM {{ $labels.gateway_id }} is out of disk ({{ $value | humanizePercentage }} free)"
-            description: "Under 5% free on gateway {{ $labels.gateway_id }}'s boot disk. Home checkpoints are failing or about to; a Builder return will hang. Resize the disk and reboot the VM now."
+            description: "Under 5% free on gateway {{ $labels.gateway_id }}'s home disk. Home checkpoints are failing or about to; a Builder return will hang. Resize the disk and reboot the VM now."
+        - alert: BuilderComputerBootDiskLow
+          expr: glm_gateway_vm_boot_disk_free_bytes{namespace=~"__ENVIRONMENT_NAMESPACES__"} < 16 * 1024 * 1024 * 1024
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Gateway VM {{ $labels.gateway_id }} has {{ $value | humanize1024 }}B free on its boot disk"
+            description: "The vm-agent on gateway {{ $labels.gateway_id }} refuses to pull an image with under 16 GiB free on the boot disk, so the next update of this VM fails and is rolled back. Grow the boot disk with `gcloud compute disks resize` and cold-start the VM (octo-grow-root extends the partition and filesystem at boot), or replace the VM, which builds a new boot disk and keeps the home disk."
         - alert: BuilderComputerDiskReportStale
           expr: (time() - glm_gateway_vm_disk_observed_timestamp_seconds{namespace=~"__ENVIRONMENT_NAMESPACES__"}) > 900
           for: 5m
