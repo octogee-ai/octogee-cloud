@@ -36,6 +36,8 @@ type sharedPairFake struct {
 	readable                         []string
 	loseRestoreReply, loseReadRevoke bool
 	strayAgent                       string
+	// evicted names the gateway that let go of the import after binding its stores.
+	evicted string
 }
 
 func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
@@ -132,6 +134,10 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 			}
 			out = map[string]any{"gatewayId": f.from, "podUid": f.pods[0].UID, "startedAt": 1, "customers": customers, "migratingIn": append([]string{}, p.incoming...), "status": "ready"}
 		case "resume-restore":
+			if path[2] == p.evicted {
+				status, out = http.StatusConflict, map[string]any{"error": "fresh target restore not confirmed"}
+				break
+			}
 			p.restore(t, f, nestedMap(b, "snapshot"), check)
 			if p.loseRestoreReply {
 				return nil, errors.New("connection reset")

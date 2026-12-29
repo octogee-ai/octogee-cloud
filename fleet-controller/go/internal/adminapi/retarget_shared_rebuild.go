@@ -2,8 +2,10 @@ package adminapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"reflect"
 	"slices"
@@ -41,6 +43,49 @@ func sharedEmpty(rt *platformstate.FleetRegistryRecord, slug string) bool {
 		}
 	}
 	return true
+}
+
+// droppedBy reports whether the target bound this restore's stores and then
+// let go of the import. Its import pin expired, so it evicted the tenant and
+// refuses every repeat of the restore.
+func (s *sharedRetarget) droppedBy(rt *platformstate.FleetRegistryRecord) bool {
+	bound := rollbackNumber(rebuildMap(s.op.RestoreAttempt["freshRuntimeStoreReceipt"])["boundAt"])
+	return bound > 0 && rt != nil && rt.Heartbeat["migratingIn"] != nil && rollbackNumber(rt.Heartbeat["lastHeartbeatAt"]) > bound && sharedEmpty(rt, s.slug)
+}
+
+// replacementSharedTarget names a Shared gateway that can take over a parked
+// rebuild whose target dropped the restore. It is empty when the move can
+// only resume where it is.
+func replacementSharedTarget(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord, now int64) (string, error) {
+	s := &sharedRetarget{op: op}
+	if s.validate() != nil {
+		return "", nil
+	}
+	rt, err := tx.FleetRegistry.Get(ctx, s.old)
+	if err != nil || !s.droppedBy(rt) {
+		return "", err
+	}
+	roots, err := tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{GatewayClass: "shared"})
+	if err != nil {
+		return "", err
+	}
+	for _, root := range roots {
+		if root.GatewayID == s.from || root.GatewayID == s.old {
+			continue
+		}
+		_, err := readSharedRetarget(ctx, tx, op.ID, root.GatewayID, now)
+		if err == nil {
+			err = placementRequest{id: root.GatewayID, expected: math.MaxInt64}.checkLoad(ctx, tx, &root, now)
+		}
+		if err == nil {
+			return root.GatewayID, nil
+		}
+		var refusal *HTTPRefusalError
+		if !errors.As(err, &refusal) {
+			return "", err
+		}
+	}
+	return "", nil
 }
 
 func (s *sharedRetarget) validate() error {
@@ -267,48 +312,52 @@ func handleRetargetSharedRebuild(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, 503, "unavailable", "Store unavailable")
 			return
 		}
-		ctx, id := r.Context(), r.PathValue("id")
-		var s *sharedRetarget
-		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "preview-shared-rebuild-retarget", ReadOnly: true}, func(tx *platformstate.Store) error {
-			var e error
-			s, e = readSharedRetarget(ctx, tx, id, to, deps.Now().UnixMilli())
-			return e
-		})
-		if err != nil {
-			if !RespondAuditOrRefusalError(w, err) {
-				writeClientError(w, 500, errInternalError, "Shared rebuild preview unavailable")
-			}
-			return
-		}
-		plan := s.plan
-		target := map[string]any{"operationId": id, "uid": s.uid, "fromGatewayId": s.from, "oldTargetGatewayId": s.old, "toGatewayId": to}
-		if s.cleanup != nil {
-			target["uncommittedFreshStoreCleanup"] = s.cleanupPlan
-		}
-		mutation := maps.Clone(plan)
-		mutation["kind"] = "retarget-shared-rebuild"
-		input := MutationInput{Req: r, What: "retarget a parked automatic Shared rebuild", Why: reason, Target: target, PreActionStatus: map[string]any{"parkedAt": plan["parkedAt"], "toGatewayId": s.old, "targetRelease": plan["oldTargetRelease"]}, Mutation: mutation, IdempotencyScope: fmt.Sprintf("retarget-shared-rebuild:%s:%d:%s", id, rollbackNumber(plan["parkedAt"]), to)}
-		respondMutationOutcome(w, r, deps.Auditor, input, 202, nil, func(claim AuditClaim) (map[string]any, MutationClassification, error) {
-			cleaned, err := s.clean(ctx, deps)
-			if err != nil {
-				return nil, MutationClassification{}, err
-			}
-			var out map[string]any
-			err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin-retarget-shared-rebuild"}, func(tx *platformstate.Store) error {
-				now := deps.Now().UnixMilli()
-				current, err := readSharedRetarget(ctx, tx, id, to, now)
-				if err != nil {
-					return err
-				}
-				if err = s.verifyScope(current); err != nil {
-					return err
-				}
-				out, err = current.apply(ctx, tx, actor.UID, reason, claim.AuditID, now, cleaned)
-				return err
-			})
-			return out, MutationClassification{}, err
-		})
+		retargetSharedRebuild(w, r, deps, actor.UID, r.PathValue("id"), to, reason)
 	}
+}
+
+func retargetSharedRebuild(w http.ResponseWriter, r *http.Request, deps *ServerDeps, actor, id, to, reason string) {
+	ctx := r.Context()
+	var s *sharedRetarget
+	err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "preview-shared-rebuild-retarget", ReadOnly: true}, func(tx *platformstate.Store) error {
+		var e error
+		s, e = readSharedRetarget(ctx, tx, id, to, deps.Now().UnixMilli())
+		return e
+	})
+	if err != nil {
+		if !RespondAuditOrRefusalError(w, err) {
+			writeClientError(w, 500, errInternalError, "Shared rebuild preview unavailable")
+		}
+		return
+	}
+	plan := s.plan
+	target := map[string]any{"operationId": id, "uid": s.uid, "fromGatewayId": s.from, "oldTargetGatewayId": s.old, "toGatewayId": to}
+	if s.cleanup != nil {
+		target["uncommittedFreshStoreCleanup"] = s.cleanupPlan
+	}
+	mutation := maps.Clone(plan)
+	mutation["kind"] = "retarget-shared-rebuild"
+	input := MutationInput{Req: r, What: "retarget a parked automatic Shared rebuild", Why: reason, Target: target, PreActionStatus: map[string]any{"parkedAt": plan["parkedAt"], "toGatewayId": s.old, "targetRelease": plan["oldTargetRelease"]}, Mutation: mutation, IdempotencyScope: fmt.Sprintf("retarget-shared-rebuild:%s:%d:%s", id, rollbackNumber(plan["parkedAt"]), to)}
+	respondMutationOutcome(w, r, deps.Auditor, input, 202, nil, func(claim AuditClaim) (map[string]any, MutationClassification, error) {
+		cleaned, err := s.clean(ctx, deps)
+		if err != nil {
+			return nil, MutationClassification{}, err
+		}
+		var out map[string]any
+		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin-retarget-shared-rebuild"}, func(tx *platformstate.Store) error {
+			now := deps.Now().UnixMilli()
+			current, err := readSharedRetarget(ctx, tx, id, to, now)
+			if err != nil {
+				return err
+			}
+			if err = s.verifyScope(current); err != nil {
+				return err
+			}
+			out, err = current.apply(ctx, tx, actor, reason, claim.AuditID, now, cleaned)
+			return err
+		})
+		return out, MutationClassification{}, err
+	})
 }
 
 func SharedRebuildRoster(u *platformstate.PlatformUserRecord, rows []platformstate.AgentStoreRecord) ([]string, error) {
