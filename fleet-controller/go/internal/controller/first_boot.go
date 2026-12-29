@@ -600,16 +600,25 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 			instance := deploymentInstance(opts, root)
 			patch := map[string]any{"vmInstance": instance, "vm": state}
 			// Only this transaction can attest that the operator move
-			// provisioned a new disk, before persisting it as the owner's home.
-			if root.LiveRelease == nil && root.Allocation != nil && root.Allocation.Generation == 1 &&
-				strings.HasPrefix(root.Allocation.LeaseID, "operator-") && owner.Home.HomeDisk == nil &&
-				owner.Home.Computer == nil && owner.Home.HomeMigration == nil && owner.Home.HomeArchive == nil &&
-				owner.Home.HomeCheckpoint == nil && owner.Fences.PendingNativeSchedulerRetirement == nil && status.VMHome == nil {
-				move, epoch, err := operatorRebindMove(ctx, tx, root, owner)
-				if err != nil {
-					return err
+			// provisioned this computer, on a new disk or on the disk that a
+			// replacement kept, before persisting it as the owner's home.
+			if h := owner.Home; root.LiveRelease == nil && root.Allocation != nil && root.Allocation.Generation == 1 &&
+				strings.HasPrefix(root.Allocation.LeaseID, "operator-") && h.Computer == nil && h.HomeArchive == nil &&
+				owner.Fences.PendingNativeSchedulerRetirement == nil && status.VMHome == nil {
+				attested := h.HomeDisk == nil && h.HomeMigration == nil && h.HomeCheckpoint == nil
+				if !attested {
+					replaced := textField(nestedMap(nestedMap(h.HomeDisk, "bootImage"), "sourceComputer"), "gatewayId")
+					if attested, err = adminapi.ReplacedComputer(ctx, tx, replaced, owner); err != nil {
+						return err
+					}
 				}
-				instance["firstOperatorHome"] = firstOperatorReceipt(root, move, owner.Gateway.GatewayID, epoch, vm.ID, disks)
+				if attested {
+					move, epoch, err := operatorRebindMove(ctx, tx, root, owner)
+					if err != nil {
+						return err
+					}
+					instance["firstOperatorHome"] = firstOperatorReceipt(root, move, owner.Gateway.GatewayID, epoch, vm.ID, disks)
+				}
 			}
 			if candidate := nestedMap(status.VMHome, "durableRebuildCandidate"); candidate != nil {
 				original, err := tx.Users.Get(ctx, owner.UID)

@@ -4,6 +4,7 @@ import (
 	"maps"
 	"testing"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
@@ -11,8 +12,15 @@ import (
 func TestPostgresFirstOperatorVM(t *testing.T) {
 	f := builderCutoverDB(t)
 	type row = map[string]any
-	for _, stage := range []string{"queued", "preparing", "quiesced"} {
-		t.Run(stage, func(t *testing.T) {
+	for _, tc := range []struct {
+		stage string
+		kept  bool
+	}{{"queued", false}, {"preparing", false}, {"quiesced", false}, {"queued", true}, {"preparing", true}, {"quiesced", true}} {
+		stage, name := tc.stage, tc.stage
+		if tc.kept {
+			name += " on a kept home"
+		}
+		t.Run(name, func(t *testing.T) {
 			var proof, instance row
 			c := f.build(t, "activate", "operator-isolated", "", func(c *builderCutoverCase, s *builderCutoverSpec) {
 				c.pod = compute.GatewayVMPodName(c.iso, c.instance)
@@ -25,7 +33,16 @@ func TestPostgresFirstOperatorVM(t *testing.T) {
 			})
 			c.sql("UPDATE $schema.operations SET created_at=100 WHERE id=$1", c.in.OperationID)
 			home := row{"id": "1003", "source": "home"}
-			f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": row{"homeDisk": home}}, nil))
+			stored := row{"homeDisk": home}
+			if tc.kept {
+				// A replacement deleted the previous computer. First boot put a
+				// new one on the same disk, for this lease only.
+				kept := maps.Clone(home)
+				kept["bootImage"] = row{"id": "1001", "name": "image", "homeId": "1003", "bootDeletedAt": 90, "sourceComputer": row{"gatewayId": "earlier", "instanceId": "1077"}}
+				stored["homeDisk"] = kept
+				stored["homeMigration"] = row{"phase": "complete", "preparedFor": row{"leaseId": c.in.BuilderLease, "generation": 1, "sizingKey": "small"}}
+			}
+			f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": stored}, nil))
 			c.stageTo(stage)
 			s := c.readAccepts(t)
 			got := s.operatorRebind()
@@ -64,8 +81,19 @@ func TestPostgresFirstOperatorVM(t *testing.T) {
 			c.readRefuses(t, "first operator guest proof changed")
 			cp["instanceId"] = c.instance
 			f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": row{"homeCheckpoint": cp}}, nil))
-			f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": row{"homeMigration": row{"phase": "complete"}}}, nil))
-			c.readRefuses(t, "first operator guest proof changed")
+			for _, bad := range []row{
+				{"homeMigration": row{"phase": "complete", "preparedFor": row{"leaseId": "operator-other"}}},
+				{"homeMigration": row{"phase": "copying"}},
+				{"homeDisk": row{"bootImage": row{"id": "1098"}}},
+				{"homeDisk": row{"bootImage": row{"id": "1001", "homeId": "1098"}}},
+				{"homeDisk": row{"bootImage": row{"homeId": "1003", "sourceComputer": row{"instanceId": c.instance}}}},
+			} {
+				f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": bad}, nil))
+				c.readRefuses(t, "first operator guest proof changed")
+				f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": row{"homeDisk": platformstate.Clear, "homeMigration": platformstate.Clear}}, nil))
+				f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": stored}, nil))
+				c.readAccepts(t)
+			}
 		})
 	}
 }
