@@ -66,8 +66,14 @@ func (q allocationRequest) apply(ctx context.Context, deps *ServerDeps, dry bool
 				return nil, err
 			}
 			verifiedComputer, _ = profile["computer"].(map[string]any)
-			if verifiedComputer["runtime"] != "gce-vm" || deps.VerifyHome == nil || deps.VerifyHome(ctx, *u, verifiedComputer) != nil {
-				return nil, leaseConflict("parked computer unavailable")
+			// A plan without a home disk leaves the retained computer unused.
+			if verifiedComputer["runtime"] == "gce-vm" {
+				if deps.VerifyHome == nil {
+					return nil, leaseConflict("parked computer unavailable")
+				}
+				if err := deps.VerifyHome(ctx, *u, verifiedComputer); err != nil {
+					return nil, homeRefusal(err, "parked computer unavailable")
+				}
 			}
 		}
 		var result map[string]any
@@ -254,7 +260,14 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 		return nil, err
 	}
 	if u.Home.Computer != nil {
-		if computer["runtime"] != "gce-vm" || !reflect.DeepEqual(computer, verifiedComputer) || DetachedComputer(ctx, tx, u) != nil {
+		switch {
+		case computer["runtime"] != "gce-vm":
+			// A powered-off computer still owes its scheduler retirement, which
+			// only its own next start can settle.
+			if u.Fences.PendingNativeSchedulerRetirement != nil {
+				return nil, ownedRefusal("scheduler-retirement-pending", "the retained computer must start once more before a plan without a home disk can be used")
+			}
+		case !reflect.DeepEqual(computer, verifiedComputer) || DetachedComputer(ctx, tx, u) != nil:
 			return conflict("parked computer unavailable")
 		}
 		// Keep the old lease until the controller verifies the actual restored device.
