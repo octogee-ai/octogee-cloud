@@ -43,7 +43,7 @@ func (c *computerChange) replaceBoot(ctx context.Context, vm *compute.VmDescript
 				if e != nil {
 					return e
 				}
-				if !valid || r["instanceName"] != c.name || r["zone"] != c.zone || r["sourceGatewayId"] != c.id && u.ActivationLease["targetGatewayId"] != c.id {
+				if !valid || r["instanceName"] != c.name || r["zone"] != c.zone {
 					return errComputerChanged
 				}
 				if r["instanceId"] != c.instance {

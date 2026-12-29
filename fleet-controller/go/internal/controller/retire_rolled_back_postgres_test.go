@@ -501,8 +501,10 @@ func TestPostgresForcedReplacementAfterAFailedStartElsewhere(t *testing.T) {
 	for name, tc := range map[string]struct {
 		instance string
 		carried  bool
+		waiting  bool
 		want     string
 	}{
+		"for an owner waiting to start":  {instance: "100", waiting: true, want: "succeeded"},
 		"replaces the returned computer": {instance: "100", want: "succeeded"},
 		"carries the return record":      {instance: "200", carried: true, want: "succeeded"},
 		"proves neither":                 {instance: "200", want: "failed"},
@@ -517,7 +519,15 @@ func TestPostgresForcedReplacementAfterAFailedStartElsewhere(t *testing.T) {
 			owner, err := f.db.Users.Get(ctx, f.uid)
 			f.check(err)
 			returned := maps.Clone(owner.Fences.PendingNativeSchedulerRetirement)
-			returned["instanceId"] = "100"
+			returned["instanceId"], returned["sourceGatewayId"] = "100", "gw-returned"
+			back := f.op(textField(returned, "returnOperationId"))
+			back.Input["fromGatewayId"], back.SchedulerHandoff["fromGatewayId"] = "gw-returned", "gw-returned"
+			f.check(f.db.Journal.PatchOperation(ctx, back.ID, rec{"input": back.Input, "schedulerHandoff": back.SchedulerHandoff}, nil))
+			lease := rec{"leaseId": "failed-start", "generation": 4, "targetGatewayId": f.id, "status": "failed", "failedAt": 200}
+			if tc.waiting {
+				lease = rec{"leaseId": "next-start", "generation": 5, "status": "requested", "sourceGatewayId": f.source, "sourceAssignmentEpoch": 2}
+			}
+			f.check(f.db.Users.SetActivationLease(ctx, f.uid, lease, platformstate.ActivationLeaseFence{}))
 			f.check(f.db.Users.SetFence(ctx, f.uid, "pendingNativeSchedulerRetirement", returned, owner.Fences.PendingNativeSchedulerRetirement))
 			image := rec{"id": f.guest.disks.BootImageID, "name": "previous", "project": "project", "homeId": f.guest.disks.Home["id"], "homeAdmission": true, "operationId": "earlier-replacement",
 				"sourceComputer": rec{"gatewayId": "gw-failed-start", "instanceId": tc.instance, "name": owner.Home.Computer["instanceName"], "zone": "zone"}}
