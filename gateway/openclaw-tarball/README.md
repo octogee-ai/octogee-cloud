@@ -125,9 +125,9 @@ The libraries and Fleet controller rebuilt. Release, image planning and
 catalog tests passed. [Image run ce264fa0-1759-4a42-81da-35e705cf97bb](https://console.cloud.google.com/cloud-build/builds;region=us-central1/ce264fa0-1759-4a42-81da-35e705cf97bb?project=octogee)
 built both images but failed before VM init. The Cloud Build Docker CLI
 rejected `volume-subpath`. The harness now bind-mounts the same paths
-from the live fixture volume. Both desktop fixtures passed locally as UID
-1000 with a distinct project filesystem and read-only resolver. The PR
-records the image rerun against its final commit.
+from the live fixture volume. [Image run 5cac88a6-38a7-4622-8044-f8131981aba0](https://console.cloud.google.com/cloud-build/builds;region=us-central1/5cac88a6-38a7-4622-8044-f8131981aba0?project=octogee)
+passed both runtime and health checks and both desktop fixtures as UID
+1000 on `b42a7cc5cf42`. The PR records the final rerun after review.
 
 ## Maintaining the pin
 
@@ -726,6 +726,17 @@ dependencies installed. The runner selects cluster mode for the common
 transport tests. The VM cases select GCE mode explicitly. Direct Vitest
 runs that inherit `GATEWAY_RUNTIME_KIND=gce-vm` also enable the extra ping
 in the common tests and invalidate their single-send expectation.
+
+### Worker clock regression
+
+From a trusted OpenClaw checkout with 0006 applied, run
+`bun --no-install "$CLOUD/gateway/openclaw-tarball/aot/test-worker-clock.mjs"`
+with both Linux x64 binaries. Set `CLOUD` to the Cloud checkout root.
+The stock-only libc tests skip the verified fork. This separate probe
+exercises the shared clock on both runtimes without changing the upstream
+patch. On December 28 both OpenClaw’s pinned fork `d55c6cad7` and the
+release Bun `1.5.0+9749a871a` kept all 64 alternating worker samples
+inside their owner intervals across a five-second wall-clock rollback.
 
 ### December 26 Bun worker clock and transcript recovery
 
