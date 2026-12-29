@@ -40,8 +40,7 @@ func firstOperatorHome(rt *platformstate.FleetRegistryRecord, op platformstate.O
 		op.ID != in.OperationID || p["operationId"] != op.ID || op.CreatedAt != target.CreatedAt || op.CreatedBy == nil || *op.CreatedBy != target.CreatedBy ||
 		op.GatewayID == nil || *op.GatewayID != in.To || op.InputUID == nil || *op.InputUID != in.UID ||
 		op.Input["awaitGuestRelease"] != nil || p["sourceGatewayId"] != in.From || in.Epoch < 0 || p["sourceEpoch"] != float64(in.Epoch) ||
-		u.Fences.PendingNativeSchedulerRetirement != nil || h.Computer != nil || h.HomeArchive != nil || len(h.HomeErasure) != 0 ||
-		!matchesOperatorHome(h, target, p) {
+		u.Fences.PendingNativeSchedulerRetirement != nil || h.Computer != nil || h.HomeArchive != nil || len(h.HomeErasure) != 0 {
 		return nil, deny
 	}
 	g := &operatorGuest{instance: retirementText(p, "instanceId"), name: retirementText(rt.VM, "instanceName"), zone: retirementText(rt.VM, "zone"),
@@ -53,6 +52,7 @@ func firstOperatorHome(rt *platformstate.FleetRegistryRecord, op platformstate.O
 		rt.VMHome["restoreCheckpoint"] != nil || rt.VMHome["returnOperationId"] != nil ||
 		g.name == "" || g.zone == "" || g.source == "" || !instanceNumber.MatchString(g.instance) || !instanceNumber.MatchString(g.boot) ||
 		!instanceNumber.MatchString(g.image) || !instanceNumber.MatchString(g.disk) || h.HomeDisk["id"] != g.disk || h.HomeDisk["source"] != g.source ||
+		!g.matchesOperatorHome(h, target, p) ||
 		op.Status == "running" && (in.ClaimStartedAt < op.CreatedAt || op.Output["targetPodUid"] != compute.GatewayVMPodName(in.To, g.instance)) {
 		return nil, deny
 	}
@@ -67,7 +67,7 @@ func firstOperatorHome(rt *platformstate.FleetRegistryRecord, op platformstate.O
 
 // Before replacement support, only a brand new home received a receipt.
 // A retained home must never fall back to that path if its records disappear.
-func matchesOperatorHome(h platformstate.UserHomeState, target platformstate.GatewayRoot, receipt map[string]any) bool {
+func (g operatorGuest) matchesOperatorHome(h platformstate.UserHomeState, target platformstate.GatewayRoot, receipt map[string]any) bool {
 	replaced, kept := receipt["replacedInstanceId"]
 	if !kept {
 		return h.HomeMigration == nil && h.HomeDisk["bootImage"] == nil
@@ -77,8 +77,8 @@ func matchesOperatorHome(h platformstate.UserHomeState, target platformstate.Gat
 	return h.HomeMigration["phase"] == "complete" && prepared["leaseId"] == target.Allocation.LeaseID &&
 		retirementTime(prepared, "generation") == int64(target.Allocation.Generation) &&
 		target.SizingProfile != nil && prepared["sizingKey"] == *target.SizingProfile &&
-		image["id"] == receipt["bootImageId"] && image["homeId"] == h.HomeDisk["id"] &&
-		instanceNumber.MatchString(previous) && previous == replaced && previous != receipt["instanceId"]
+		image["id"] == g.image && image["homeId"] == g.disk &&
+		instanceNumber.MatchString(previous) && previous == replaced && previous != g.instance
 }
 
 func readOperatorGuest(ctx context.Context, tx *platformstate.Store, move platformstate.OperationRecord, in HandoffRequest, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord) (*operatorGuest, error) {
