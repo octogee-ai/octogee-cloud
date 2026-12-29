@@ -176,20 +176,55 @@ func TestRunsEveryDatabaseSuiteOnAPrivateServer(t *testing.T) {
 
 func TestSplitsTheDatabaseSuitesAcrossJobs(t *testing.T) {
 	others := []string{"core/go", "gateway-supervisor/go", "llm-broker/go", "platform-api/go"}
-	for only, want := range map[string][]string{"go": append([]string{"fleet-controller/go"}, others...), "go-fleet": {"fleet-controller/go"}, "go-other": others} {
+	for only, want := range map[string]struct {
+		suites    []string
+		fleetPkgs []string
+		pinRoll   bool
+		resetDB   bool
+	}{
+		"go":                  {append([]string{"fleet-controller/go"}, others...), []string{"./internal/controller", "./internal/adminapi", "./internal/migration", "./cmd/qualify-store-catalog"}, true, true},
+		"go-fleet":            {[]string{"fleet-controller/go"}, []string{"./internal/controller", "./internal/adminapi", "./internal/migration", "./cmd/qualify-store-catalog"}, true, true},
+		"go-fleet-controller": {[]string{"fleet-controller/go"}, []string{"./internal/controller"}, false, true},
+		"go-fleet-other":      {[]string{"fleet-controller/go"}, []string{"./internal/adminapi", "./internal/migration", "./cmd/qualify-store-catalog"}, true, false},
+		"go-other":            {others, nil, false, false},
+	} {
 		run := checkDatabase(t, func(d *database) { d.args = []string{"--only=" + only} })
 		run.Succeeded(t)
 		var got []string
-		for _, call := range run.Matching("go test -race") {
-			got = append(got, strings.TrimPrefix(call.Dir, scripttest.Path()+"/"))
+		calls := run.Matching("go test -race")
+		fleetIdx := -1
+		for i, call := range calls {
+			suite := strings.TrimPrefix(call.Dir, scripttest.Path()+"/")
+			got = append(got, suite)
+			if suite == "fleet-controller/go" {
+				fleetIdx = i
+			}
 		}
 		slices.Sort(got)
-		slices.Sort(want)
-		if rolls := len(run.Matching("go test", "^TestNativeState")); (rolls == 1) != slices.Contains(want, "fleet-controller/go") {
-			t.Errorf("--only=%s ran the state roll %d times", only, rolls)
+		wantSuites := slices.Clone(want.suites)
+		slices.Sort(wantSuites)
+		if rolls := len(run.Matching("go test", "^TestNativeState")); (rolls == 1) != want.pinRoll {
+			t.Errorf("--only=%s ran the state roll %d times, want pinRoll=%v", only, rolls, want.pinRoll)
 		}
-		if !slices.Equal(got, want) {
-			t.Errorf("--only=%s ran the suites of %q, want %q", only, got, want)
+		if resets := len(run.Matching("createdb", "octogee_ci_reset")); (resets == 1) != want.resetDB {
+			t.Errorf("--only=%s created octogee_ci_reset %d times, want resetDB=%v", only, resets, want.resetDB)
+		}
+		if !slices.Equal(got, wantSuites) {
+			t.Errorf("--only=%s ran the suites of %q, want %q", only, got, wantSuites)
+		}
+		if want.fleetPkgs != nil {
+			if fleetIdx < 0 {
+				t.Fatalf("--only=%s did not invoke fleet-controller/go", only)
+			}
+			fleetCall := calls[fleetIdx]
+			for _, pkg := range []string{"./internal/controller", "./internal/adminapi", "./internal/migration", "./cmd/qualify-store-catalog"} {
+				if fleetCall.Has(pkg) != slices.Contains(want.fleetPkgs, pkg) {
+					t.Errorf("--only=%s fleet call %s has %s=%v, want %v", only, fleetCall, pkg, fleetCall.Has(pkg), slices.Contains(want.fleetPkgs, pkg))
+				}
+			}
+			if (fleetCall.Getenv("OCTOGEE_TEST_RESET_HOST") != "") != want.resetDB {
+				t.Errorf("--only=%s set OCTOGEE_TEST_RESET_HOST=%q, want resetDB=%v", only, fleetCall.Getenv("OCTOGEE_TEST_RESET_HOST"), want.resetDB)
+			}
 		}
 	}
 	nodetest.Tool(t, "scripts/ci/core-postgres.mjs", scripttest.Script{Args: []string{"--only=none"}}).Refused(t, "Unsupported core-postgres mode: none")
