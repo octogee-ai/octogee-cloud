@@ -605,10 +605,10 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 			if h := owner.Home; root.LiveRelease == nil && root.Allocation != nil && root.Allocation.Generation == 1 &&
 				strings.HasPrefix(root.Allocation.LeaseID, "operator-") && h.Computer == nil && h.HomeArchive == nil &&
 				owner.Fences.PendingNativeSchedulerRetirement == nil && status.VMHome == nil {
+				previous := nestedMap(nestedMap(h.HomeDisk, "bootImage"), "sourceComputer")
 				attested := h.HomeDisk == nil && h.HomeMigration == nil && h.HomeCheckpoint == nil
 				if !attested {
-					replaced := textField(nestedMap(nestedMap(h.HomeDisk, "bootImage"), "sourceComputer"), "gatewayId")
-					if attested, err = adminapi.ReplacedComputer(ctx, tx, replaced, owner); err != nil {
+					if attested, err = adminapi.ReplacedComputer(ctx, tx, textField(previous, "gatewayId"), owner); err != nil {
 						return err
 					}
 				}
@@ -617,7 +617,11 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 					if err != nil {
 						return err
 					}
-					instance["firstOperatorHome"] = firstOperatorReceipt(root, move, owner.Gateway.GatewayID, epoch, vm.ID, disks)
+					receipt := firstOperatorReceipt(root, move, owner.Gateway.GatewayID, epoch, vm.ID, disks)
+					if h.HomeDisk != nil {
+						receipt["replacedInstanceId"] = textField(previous, "instanceId")
+					}
+					instance["firstOperatorHome"] = receipt
 				}
 			}
 			if candidate := nestedMap(status.VMHome, "durableRebuildCandidate"); candidate != nil {
