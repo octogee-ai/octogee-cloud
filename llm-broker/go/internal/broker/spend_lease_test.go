@@ -175,7 +175,7 @@ func TestSharedSpendLeaseStoreEnforcesCombinedCapAcrossReplicas(t *testing.T) {
 			t.Fatalf("replica 1 status = %d (%s), want 200", rec1.Code, rec1.Body.String())
 		}
 
-		// After replica 1 releases its lease and records minimal actual usage (~$0.0006), replica 2 admits.
+		// After replica 1 releases its lease and records minimal actual usage, replica 2 admits.
 		rec3 := brokerCall(h2, "/v1/messages", testToken, body)
 		if rec3.Code != http.StatusOK {
 			t.Fatalf("replica 2 after replica 1 release status = %d (%s), want 200", rec3.Code, rec3.Body.String())
@@ -285,7 +285,7 @@ func TestSharedSpendLeaseStoreEnforcesCombinedCapAcrossReplicas(t *testing.T) {
 	t.Run("spend window with house fallback degrades on replica 2 when replica 1 holds lease", func(t *testing.T) {
 		state, tokens, ledger, leaseStore, nowMs := newSharedReplicaFixture(t)
 		now := nowMs.Load()
-		// claude-sonnet-4-6 with max_tokens=4096 reserves ~$0.0615: one fits in $0.08, two exceed it.
+		// claude-sonnet-4-6 with max_tokens=4096: one request fits in the 0.08 window, two exceed it.
 		if _, err := ledger.PutOwnerGrant(t.Context(), "u1", model.OwnerModelBrokerGrant{
 			Rail:   SpendWindowRailID,
 			Limits: model.ModelBrokerTokenLimits{SpendWindowUsd: float64Ptr(0.08)},
