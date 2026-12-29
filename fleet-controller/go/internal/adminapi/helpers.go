@@ -273,3 +273,16 @@ func mapPlatformErrorStatus(err error) (int, bool) {
 	}
 	return 0, false
 }
+
+func fields(src map[string]any, keys ...string) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := map[string]any{}
+	for _, k := range keys {
+		if v, ok := src[k]; ok {
+			dst[k] = v
+		}
+	}
+	return dst
+}
