@@ -2,6 +2,7 @@ package helm
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +21,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
@@ -79,6 +81,7 @@ type UpsertInstanceOpts struct {
 	Namespace                       string
 	ControlPlaneNamespace           string
 	GatewayID                       string
+	GatewayRootRevision             string
 	RevisionID                      string
 	UserIdentity                    *RuntimeUserIdentity
 	ImageRepository                 string
@@ -107,6 +110,7 @@ type UpsertInstanceOpts struct {
 	WaitForReady                    *bool
 	EphemeralHomeGiB                *int
 	DeferVMPause                    bool
+	TurnCapabilitySecretName        string
 	OpenShell                       *OpenShellConfig
 	SharedOpenShell                 map[string]any
 }
@@ -130,23 +134,317 @@ type SubprocessResult struct {
 
 type HelmSubprocess func(ctx context.Context, args []string, timeoutMs int) (SubprocessResult, error)
 
-type RunnerDeps struct {
-	RunHelm                HelmSubprocess
-	RunKubectl             kube.CommandRunner
-	K8sClient              *kube.Client
-	K8sCache               *kube.FleetInformerCache
+// TurnCapabilityGatewayState captures fresh gateway ownership and key state
+// observed in the control-plane store after a FenceMismatchError so a stale
+// upsert never deletes a Secret that an overlapping upsert adopted.
+type TurnCapabilityGatewayState struct {
+	GatewayExists   bool
+	GatewayRetiring bool
+	RegisteredKeyID string
+}
+
+// TurnCapabilityEnsureParams configures shared turn capability Secret ensuring,
+// revision-fenced public key registration, and adoption-safe conditional cleanup
+// across both Kubernetes Helm upserts and GCE VM release renders.
+type TurnCapabilityEnsureParams struct {
+	Namespace              string
+	GatewayID              string
+	GatewayRootRevision    string
+	SecretName             string
 	AuthEnsurer            *kube.AuthSecretEnsurer
-	SAEnsurer              *kube.ServiceAccountEnsurer
-	SharedSecretsEnsurer   *kube.SharedGatewaySecretsEnsurer
+	RegisterTurnPublicKey  func(ctx context.Context, gatewayID, expectedGatewayRevision, pubPEM, kid string) error
+	InspectGatewayState    func(ctx context.Context, gatewayID string) (TurnCapabilityGatewayState, error)
 	Logger                 *servicelogger.Logger
-	UpgradeTimeout         string
-	UninstallTimeout       string
-	ApplyViaServerSide     bool
-	FieldManager           string
-	Now                    func() time.Time
-	Wait                   func(ctx context.Context, d time.Duration) error
-	WorkloadDrainTimeoutMs int
-	WorkloadDrainPollMs    int
+	NewlyCreatedAuthSecret *kube.AuthSecretResult
+	AuthSecretName         string
+}
+
+const maxTurnCapRegisterAttempts = 4
+
+// EnsureAndRegisterTurnCapabilitySecret idempotently ensures the per-gateway
+// turn capability Secret and registers its public key under a gateway root
+// revision fence.
+//
+// Invariants enforced:
+//   - After RegisterTurnPublicKey succeeds, the signing Secret is re-read to
+//     verify its UID, resourceVersion, keyID, and public key did not rotate or
+//     get replaced mid-flight; if it changed, the loop retries up to
+//     maxTurnCapRegisterAttempts times and fails closed if it does not converge.
+//   - Newly created Secrets carry octogee.ai/provisioning-unregistered="true".
+//     Adopting an uncommitted Secret stamps an adoption marker before
+//     registration (bumping resourceVersion so any stale attempt's
+//     preconditioned delete receives 409 Conflict), and successful registration
+//     clears the uncommitted annotations via a (UID, resourceVersion)-guarded
+//     patch.
+//   - On definitive rejection (MissingRecordError or FenceMismatchError), fresh
+//     control-plane gateway state is ALWAYS re-inspected before cleanup:
+//   - Transient store errors NEVER delete Secrets.
+//   - Active (existing, non-retiring) gateways NEVER have Secrets deleted.
+//   - Only when the gateway is confirmed missing or retiring AND (for
+//     turncap) has not adopted this keyID are newly created or
+//     provisioning-unregistered Secrets deleted with (UID, resourceVersion)
+//     preconditions.
+func EnsureAndRegisterTurnCapabilitySecret(ctx context.Context, params TurnCapabilityEnsureParams) (string, kube.TurnCapabilitySecretResult, error) {
+	if params.AuthEnsurer == nil {
+		return "", kube.TurnCapabilitySecretResult{}, errors.New("auth secret ensurer is nil")
+	}
+	effectiveSecretName := strings.TrimSpace(params.SecretName)
+	if effectiveSecretName == "" && params.GatewayID != "" {
+		effectiveSecretName = kube.DefaultGatewayTurnCapabilitySecretName(params.GatewayID)
+	}
+	authSecretName := strings.TrimSpace(params.AuthSecretName)
+	if authSecretName == "" && params.GatewayID != "" {
+		authSecretName = kube.DefaultGatewayAuthSecretName(params.GatewayID)
+	}
+	var authRes *kube.AuthSecretResult
+	if params.NewlyCreatedAuthSecret != nil {
+		cp := *params.NewlyCreatedAuthSecret
+		authRes = &cp
+	}
+
+	var lastConvergeErr error
+	var res kube.TurnCapabilitySecretResult
+	var regErr error
+	for attempt := 0; attempt < maxTurnCapRegisterAttempts; attempt++ {
+		var err error
+		res, err = params.AuthEnsurer.EnsureGatewayTurnCapabilitySecretWithResult(ctx, params.Namespace, params.GatewayID, effectiveSecretName)
+		if err != nil {
+			return effectiveSecretName, kube.TurnCapabilitySecretResult{}, err
+		}
+		if params.RegisterTurnPublicKey == nil || res.PublicKeyPEM == "" {
+			return effectiveSecretName, res, nil
+		}
+
+		adoptionMarker := strings.TrimSpace(params.GatewayRootRevision)
+		if adoptionMarker == "" {
+			adoptionMarker = "adopt"
+		}
+		var nonceBytes [8]byte
+		_, _ = rand.Read(nonceBytes[:])
+		adoptionMarker = fmt.Sprintf("%s#%d#%s", adoptionMarker, attempt+1, hex.EncodeToString(nonceBytes[:]))
+
+		// Bump resourceVersion on any pre-existing uncommitted Secret before
+		// registering so an earlier stale attempt holding the prior
+		// resourceVersion gets 409 Conflict on its conditional DELETE.
+		if res.ProvisioningUnregistered && !res.Created && res.UID != "" && res.ResourceVersion != "" {
+			newRV, stampErr := params.AuthEnsurer.StampSecretProvisioningAdoption(ctx, params.Namespace, effectiveSecretName, res.UID, res.ResourceVersion, adoptionMarker)
+			if stampErr != nil {
+				if kube.IsConflictError(stampErr) || kube.IsNotFoundError(stampErr) {
+					lastConvergeErr = stampErr
+					continue
+				}
+				return effectiveSecretName, res, fmt.Errorf("stamp turn capability secret adoption %s/%s: %w", params.Namespace, effectiveSecretName, stampErr)
+			}
+			res.ResourceVersion = newRV
+		}
+		if authRes != nil && authRes.ProvisioningUnregistered && !authRes.Created && authRes.UID != "" && authRes.ResourceVersion != "" && authSecretName != "" {
+			newAuthRV, stampErr := params.AuthEnsurer.StampSecretProvisioningAdoption(ctx, params.Namespace, authSecretName, authRes.UID, authRes.ResourceVersion, adoptionMarker)
+			if stampErr != nil {
+				if kube.IsConflictError(stampErr) || kube.IsNotFoundError(stampErr) {
+					refreshed, refErr := params.AuthEnsurer.EnsureGatewayAuthSecretWithResult(ctx, params.Namespace, params.GatewayID, authSecretName, "")
+					if refErr != nil {
+						return effectiveSecretName, res, refErr
+					}
+					authRes = &refreshed
+					lastConvergeErr = stampErr
+					continue
+				}
+				return effectiveSecretName, res, fmt.Errorf("stamp auth token secret adoption %s/%s: %w", params.Namespace, authSecretName, stampErr)
+			}
+			authRes.ResourceVersion = newAuthRV
+		}
+
+		regErr = params.RegisterTurnPublicKey(ctx, params.GatewayID, params.GatewayRootRevision, res.PublicKeyPEM, res.KeyID)
+		if regErr != nil {
+			break
+		}
+
+		// Revalidate the signing Secret after registration succeeded to guarantee
+		// an in-place key rotation or Secret replacement did not occur between
+		// Ensure and Register.
+		cur, found, readErr := params.AuthEnsurer.ReadGatewayTurnCapabilitySecret(ctx, params.Namespace, params.GatewayID, effectiveSecretName)
+		if readErr != nil {
+			return effectiveSecretName, res, fmt.Errorf("revalidate turn capability secret %s/%s after registration: %w", params.Namespace, effectiveSecretName, readErr)
+		}
+		if !found {
+			lastConvergeErr = fmt.Errorf("turn capability secret %s/%s disappeared during registration", params.Namespace, effectiveSecretName)
+			continue
+		}
+		if cur.UID != res.UID || cur.KeyID != res.KeyID || cur.PublicKeyPEM != res.PublicKeyPEM {
+			lastConvergeErr = fmt.Errorf("turn capability secret %s/%s changed during registration (keyId %s -> %s)", params.Namespace, effectiveSecretName, res.KeyID, cur.KeyID)
+			continue
+		}
+		if cur.ResourceVersion != res.ResourceVersion {
+			if cur.ProvisioningUnregistered || !res.ProvisioningUnregistered {
+				lastConvergeErr = fmt.Errorf("turn capability secret %s/%s resourceVersion changed during registration (%s -> %s)", params.Namespace, effectiveSecretName, res.ResourceVersion, cur.ResourceVersion)
+				continue
+			}
+			// An overlapping valid upsert for the exact same (UID, KeyID, PublicKeyPEM)
+			// already cleared the uncommitted annotation.
+			res = cur
+		}
+		if cur.ProvisioningUnregistered && cur.UID != "" && cur.ResourceVersion != "" {
+			clearedRV, clearErr := params.AuthEnsurer.ClearSecretProvisioningUnregistered(ctx, params.Namespace, effectiveSecretName, cur.UID, cur.ResourceVersion)
+			if clearErr != nil {
+				if kube.IsConflictError(clearErr) || kube.IsNotFoundError(clearErr) {
+					lastConvergeErr = clearErr
+					continue
+				}
+				return effectiveSecretName, res, fmt.Errorf("clear provisioning annotation on turn capability secret %s/%s: %w", params.Namespace, effectiveSecretName, clearErr)
+			}
+			res.ResourceVersion = clearedRV
+			res.ProvisioningUnregistered = false
+		}
+		if authRes != nil && authRes.ProvisioningUnregistered && authRes.UID != "" && authRes.ResourceVersion != "" && authSecretName != "" {
+			if err := clearAuthSecretProvisioningUnregistered(ctx, params.AuthEnsurer, params.Namespace, authSecretName, authRes); err != nil {
+				return effectiveSecretName, res, err
+			}
+		}
+		return effectiveSecretName, res, nil
+	}
+
+	if regErr == nil {
+		return effectiveSecretName, kube.TurnCapabilitySecretResult{}, fmt.Errorf("turn capability secret %s/%s failed to converge after %d registration attempts: %w", params.Namespace, effectiveSecretName, maxTurnCapRegisterAttempts, lastConvergeErr)
+	}
+
+	var missingErr *platformstate.MissingRecordError
+	var fenceErr *platformstate.FenceMismatchError
+	isMissing := errors.As(regErr, &missingErr)
+	isFence := errors.As(regErr, &fenceErr)
+	if !isMissing && !isFence {
+		// Transient store timeout / transport error: PutTurnCapabilityKey may
+		// have committed, so never delete newly created Secrets.
+		return effectiveSecretName, res, regErr
+	}
+
+	turnEligible := (res.Created || res.ProvisioningUnregistered) && res.UID != "" && res.ResourceVersion != ""
+	authEligible := authRes != nil && (authRes.Created || authRes.ProvisioningUnregistered) && authRes.UID != "" && authRes.ResourceVersion != "" && authSecretName != ""
+	if !turnEligible && !authEligible {
+		return effectiveSecretName, res, regErr
+	}
+
+	if params.InspectGatewayState == nil {
+		// Cannot confirm the gateway is still missing/retiring and has not been
+		// recreated or adopted; fail safe and preserve Secrets.
+		return effectiveSecretName, res, regErr
+	}
+
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	state, inspectErr := params.InspectGatewayState(cleanCtx, params.GatewayID)
+	if inspectErr != nil {
+		if params.Logger != nil {
+			params.Logger.Warn("failed to inspect gateway state after turn capability registration rejection; preserving secrets", servicelogger.Fields{
+				"gatewayId":  params.GatewayID,
+				"namespace":  params.Namespace,
+				"secretName": effectiveSecretName,
+				"error":      inspectErr.Error(),
+			})
+		}
+		return effectiveSecretName, res, regErr
+	}
+
+	// Never delete newly created or uncommitted Secrets while the gateway exists
+	// and is active (including a replacement gateway recreated after a 404 or a
+	// concurrent active upsert at a newer revision that has not registered yet).
+	gatewayGoneOrRetiring := !state.GatewayExists || state.GatewayRetiring
+	if !gatewayGoneOrRetiring {
+		return effectiveSecretName, res, regErr
+	}
+
+	cleanTurn := turnEligible && strings.TrimSpace(state.RegisteredKeyID) != res.KeyID
+	cleanAuth := authEligible
+
+	var cleanErrs []error
+	if cleanTurn {
+		if cleanErr := params.AuthEnsurer.DeleteTurnCapabilitySecretPreconditioned(cleanCtx, params.Namespace, effectiveSecretName, res.UID, res.ResourceVersion); cleanErr != nil {
+			if params.Logger != nil {
+				params.Logger.Warn("failed to clean up orphaned turn capability secret after key registration failure", servicelogger.Fields{
+					"gatewayId":       params.GatewayID,
+					"namespace":       params.Namespace,
+					"secretName":      effectiveSecretName,
+					"secretUid":       res.UID,
+					"resourceVersion": res.ResourceVersion,
+					"error":           cleanErr.Error(),
+				})
+			}
+			cleanErrs = append(cleanErrs, fmt.Errorf("cleanup orphaned turn capability secret %s/%s: %w", params.Namespace, effectiveSecretName, cleanErr))
+		}
+	}
+	if cleanAuth {
+		if cleanErr := params.AuthEnsurer.DeleteSecretPreconditioned(cleanCtx, params.Namespace, authSecretName, authRes.UID, authRes.ResourceVersion); cleanErr != nil {
+			if params.Logger != nil {
+				params.Logger.Warn("failed to clean up orphaned auth token secret after key registration failure", servicelogger.Fields{
+					"gatewayId":       params.GatewayID,
+					"namespace":       params.Namespace,
+					"secretName":      authSecretName,
+					"secretUid":       authRes.UID,
+					"resourceVersion": authRes.ResourceVersion,
+					"error":           cleanErr.Error(),
+				})
+			}
+			cleanErrs = append(cleanErrs, fmt.Errorf("cleanup orphaned auth token secret %s/%s: %w", params.Namespace, authSecretName, cleanErr))
+		}
+	}
+	if len(cleanErrs) > 0 {
+		return effectiveSecretName, res, errors.Join(append([]error{regErr}, cleanErrs...)...)
+	}
+	return effectiveSecretName, res, regErr
+}
+
+func clearAuthSecretProvisioningUnregistered(ctx context.Context, ensurer *kube.AuthSecretEnsurer, namespace, secretName string, authRes *kube.AuthSecretResult) error {
+	var lastConflictErr error
+	for attempt := 0; attempt < maxTurnCapRegisterAttempts; attempt++ {
+		clearedRV, err := ensurer.ClearSecretProvisioningUnregistered(ctx, namespace, secretName, authRes.UID, authRes.ResourceVersion)
+		if err == nil {
+			authRes.ResourceVersion = clearedRV
+			authRes.ProvisioningUnregistered = false
+			return nil
+		}
+		if kube.IsConflictError(err) {
+			lastConflictErr = err
+			cur, found, readErr := ensurer.ReadGatewayAuthSecretResult(ctx, namespace, secretName, "")
+			if readErr != nil {
+				return fmt.Errorf("re-read auth token secret %s/%s after conflict: %w", namespace, secretName, readErr)
+			}
+			if !found {
+				return fmt.Errorf("auth token secret %s/%s disappeared during registration", namespace, secretName)
+			}
+			if cur.UID != authRes.UID {
+				return fmt.Errorf("auth token secret %s/%s UID changed during registration (%s -> %s)", namespace, secretName, authRes.UID, cur.UID)
+			}
+			if !cur.ProvisioningUnregistered {
+				*authRes = cur
+				return nil
+			}
+			*authRes = cur
+			continue
+		}
+		return fmt.Errorf("clear provisioning annotation on auth token secret %s/%s: %w", namespace, secretName, err)
+	}
+	return fmt.Errorf("clear provisioning annotation on auth token secret %s/%s after %d attempts: %w", namespace, secretName, maxTurnCapRegisterAttempts, lastConflictErr)
+}
+
+type RunnerDeps struct {
+	RunHelm                    HelmSubprocess
+	RunKubectl                 kube.CommandRunner
+	K8sClient                  *kube.Client
+	K8sCache                   *kube.FleetInformerCache
+	AuthEnsurer                *kube.AuthSecretEnsurer
+	SAEnsurer                  *kube.ServiceAccountEnsurer
+	SharedSecretsEnsurer       *kube.SharedGatewaySecretsEnsurer
+	RegisterTurnPublicKey      func(ctx context.Context, gatewayID, expectedGatewayRevision, pubPEM, kid string) error
+	InspectTurnCapabilityState func(ctx context.Context, gatewayID string) (TurnCapabilityGatewayState, error)
+	Logger                     *servicelogger.Logger
+	UpgradeTimeout             string
+	UninstallTimeout           string
+	ApplyViaServerSide         bool
+	FieldManager               string
+	Now                        func() time.Time
+	Wait                       func(ctx context.Context, d time.Duration) error
+	WorkloadDrainTimeoutMs     int
+	WorkloadDrainPollMs        int
 }
 
 func ReleaseNameForGateway(gatewayID string) string {
@@ -273,6 +571,10 @@ func BuildChartArgs(opts UpsertInstanceOpts, release, upgradeTimeout, sharedRunt
 	if opts.RevisionID != "" {
 		args = append(args, "--set-string", "revisionId="+opts.RevisionID)
 	}
+	turnCapSecret := strings.TrimSpace(opts.TurnCapabilitySecretName)
+	if turnCapSecret == "" && opts.GatewayID != "" {
+		turnCapSecret = kube.DefaultGatewayTurnCapabilitySecretName(opts.GatewayID)
+	}
 	stringOpts := []struct {
 		val string
 		key string
@@ -284,6 +586,7 @@ func BuildChartArgs(opts UpsertInstanceOpts, release, upgradeTimeout, sharedRunt
 		{opts.ImageProfile, "imageProfile"},
 		{opts.SizingTier, "sizingTier"},
 		{opts.ServiceAccountName, "serviceAccountName"},
+		{turnCapSecret, "turnCapability.secretName"},
 		{opts.DeploymentTargetID, "gatewayEdge.env.DEPLOYMENT_TARGET_ID"},
 		{opts.DeploymentProjectID, "env.gcloudProject"},
 		{opts.DeploymentProjectID, "env.firebaseProjectId"},
@@ -747,9 +1050,27 @@ func (r *SubprocessRunner) UpsertInstance(ctx context.Context, opts UpsertInstan
 		return err
 	}
 	if r.deps.AuthEnsurer != nil {
-		if _, err := r.deps.AuthEnsurer.EnsureGatewayAuthSecret(ctx, opts.Namespace, opts.GatewayID, "", ""); err != nil {
+		authSecretName := kube.DefaultGatewayAuthSecretName(opts.GatewayID)
+		authRes, err := r.deps.AuthEnsurer.EnsureGatewayAuthSecretWithResult(ctx, opts.Namespace, opts.GatewayID, authSecretName, "")
+		if err != nil {
 			return err
 		}
+		effectiveSecretName, _, err := EnsureAndRegisterTurnCapabilitySecret(ctx, TurnCapabilityEnsureParams{
+			Namespace:              opts.Namespace,
+			GatewayID:              opts.GatewayID,
+			GatewayRootRevision:    opts.GatewayRootRevision,
+			SecretName:             opts.TurnCapabilitySecretName,
+			AuthEnsurer:            r.deps.AuthEnsurer,
+			RegisterTurnPublicKey:  r.deps.RegisterTurnPublicKey,
+			InspectGatewayState:    r.deps.InspectTurnCapabilityState,
+			Logger:                 r.deps.Logger,
+			NewlyCreatedAuthSecret: &authRes,
+			AuthSecretName:         authSecretName,
+		})
+		if err != nil {
+			return err
+		}
+		opts.TurnCapabilitySecretName = effectiveSecretName
 	}
 	if r.deps.SharedSecretsEnsurer != nil && opts.ControlPlaneNamespace != "" && opts.ControlPlaneNamespace != opts.Namespace {
 		if err := r.deps.SharedSecretsEnsurer.EnsureSharedGatewaySecrets(ctx, opts.ControlPlaneNamespace, opts.Namespace); err != nil {
@@ -803,6 +1124,18 @@ func (r *SubprocessRunner) UpsertInstance(ctx context.Context, opts UpsertInstan
 	callOpts.ValuesFile = valuesPath
 	defer func() { _ = ensureSA() }()
 
+	cleanupLegacyGlobalTurnSecret := func() {
+		if r.deps.SharedSecretsEnsurer != nil && opts.ControlPlaneNamespace != "" && opts.ControlPlaneNamespace != opts.Namespace {
+			if cleanErr := r.deps.SharedSecretsEnsurer.CleanupLegacyGlobalTurnCapabilitySecretIfUnused(ctx, opts.ControlPlaneNamespace, opts.Namespace); cleanErr != nil && r.deps.Logger != nil {
+				r.deps.Logger.Warn("failed to clean up unused legacy global turn capability secret after rollout", servicelogger.Fields{
+					"gatewayId": opts.GatewayID,
+					"namespace": opts.Namespace,
+					"error":     cleanErr.Error(),
+				})
+			}
+		}
+	}
+
 	if r.deps.ApplyViaServerSide && r.deps.K8sClient != nil {
 		tplArgs, err := BuildTemplateArgs(callOpts, release, sharedIntent)
 		if err != nil {
@@ -816,7 +1149,11 @@ func (r *SubprocessRunner) UpsertInstance(ctx context.Context, opts UpsertInstan
 			return fmt.Errorf("helm template %s failed (code=%d): %s", release, tplRes.Code, strings.TrimSpace(tplRes.Stderr))
 		}
 		_, err = r.deps.K8sClient.ApplyManifestsServerSide(ctx, tplRes.Stdout, r.deps.FieldManager)
-		return err
+		if err != nil {
+			return err
+		}
+		cleanupLegacyGlobalTurnSecret()
+		return nil
 	}
 
 	upArgs, err := BuildUpgradeArgs(callOpts, release, r.upgradeTimeout, sharedIntent)
@@ -839,6 +1176,7 @@ func (r *SubprocessRunner) UpsertInstance(ctx context.Context, opts UpsertInstan
 	if res.Code != 0 {
 		return fmt.Errorf("helm upgrade --install %s failed (code=%d): %s", release, res.Code, strings.TrimSpace(res.Stderr))
 	}
+	cleanupLegacyGlobalTurnSecret()
 	return nil
 }
 

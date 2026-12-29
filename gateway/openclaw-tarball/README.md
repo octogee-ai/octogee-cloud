@@ -2,107 +2,90 @@
 
 Octogee uses a released OpenClaw tag or an explicitly selected main snapshot,
 plus the smallest overlay justified by demonstrated product gaps. `current.json` selects
-two write-once package archives. Build main downloads them from the pinned
-release and produces an immutable, digest-addressed image family. Building
+the write-once OpenClaw, Mattermost and Linux AOT archives. Build main
+downloads them from the pinned release and produces an immutable,
+digest-addressed image family. Building
 never deploys TEST or PROD.
 
 ## Latest Gateway refresh
 
-### December 26 refresh
+### December 27 refresh
 
-[OpenClaw 2026.12.21](https://github.com/openclaw/openclaw/commit/065285818e37e25bc5020397aaf0a37901402ce0)
-is 345 commits past `7fc51d68d26b`. [Tip CI](https://github.com/openclaw/openclaw/actions/runs/52050093936)
-was cancelled before any jobs ran. The most recent [full green run](https://github.com/openclaw/openclaw/actions/runs/52044546556)
-on `0afc1c84c2a4` passed 154 jobs and skipped 16.
+[OpenClaw 2026.12.21](https://github.com/openclaw/openclaw/commit/d6ec52f5cc1a3822c77420b2e01e2de826880898)
+advanced 195 commits from `065285818e37`. [Tip CI](https://github.com/openclaw/openclaw/actions/runs/52130499146)
+ran only `security-fast` and skipped 46 jobs. The latest [full green run](https://github.com/openclaw/openclaw/actions/runs/52081355462)
+on `52ae63dcde1b` passed 154 jobs and skipped 16.
 
-The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261226-pm)
-ends at [`854e13b5e20c`](https://github.com/ceckert/openclaw/commit/854e13b5e20c21fd3cfd8e5719012cd7385c9895).
-Range-diff paired all
-27 commits from `7fc51d68d26b..a4b9f1e087c` (22 unchanged, five adapted).
-This includes the sleep/wake RPCs from [#1782](https://github.com/octogee-ai/octogee-cloud/pull/1782).
-The two additional commits regenerate baselines and fix config recovery,
-bringing the total to 29. A rotating backup can reveal truncation, but only a
-known-good baseline can clear an inherited warning. The regression failed
-on `1c500301e143` and all 65 promotion cases passed after the correction.
-[Archive run 52053393870](https://github.com/octogee-ai/octogee-cloud/actions/runs/52053393870)
-was cancelled when that config test failed.
-Native `health.ping` coexists with the five fork-only RPCs. The config
-baseline retains 18 Mattermost paths and 12 OpenShell paths above native.
-The worker inventory covers 863 files and 3,069 calls. The overlay uses
-native glob and minimatch resolution from #233473 and retains CUA 0.38.0.
+The [fork branch](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261227-final)
+ends at [`8b43a65cd9d1`](https://github.com/ceckert/openclaw/commit/8b43a65cd9d1b2d3ceddcea07841363b6750af5a).
+Range-diff paired all 29 commits from `065285818e37..854e13b5e20c` (26 unchanged,
+three adapted). All eleven additions from [fork #16](https://github.com/ceckert/openclaw/pull/16)
+at `e862a6a0bb12` carried unchanged. The fork requires authenticated Mattermost
+recovery and refuses incomplete channel history. Config recovery keeps the
+truncation warning without suggesting a rotated, truncated backup. Native `usage.account` and
+PostgreSQL keepalive handling coexist with the five lifecycle methods.
+The regenerated worker inventory covers 864 files and 3,074 calls. The config
+baseline still adds 18 Mattermost paths and 12 OpenShell paths to native.
 
-Both trees matched all 11 catalogs on Node 24.22.2 (SQLite 3.53.4) and
-26.12.1 (3.54.0). The first overlay failed declaration emit after #233044
-changed the read transaction closer. Native built cleanly. Two stream tests
-reproduced stale schema admission after a successful read. The owned reader
-now passes success to the native transaction closer, which releases the scope
-on both outcomes. PostgreSQL connection and physical facts tests passed
-62 cases with one skip. The corrected overlay built from clean HEAD with
-pnpm 12.15.0. Build-info matched the full SHA and 17 isolated reload tests
-passed at the default timeout. The three sleep/wake suites passed 7/7.
+Native and overlay matched all 11 SQLite catalogs on Node 24.24.0 and
+26.15.1 (SQLite 3.54.1). No source file targeted by AOT patches 0003–0010
+changed upstream. All eight applied cleanly with the pinned digests.
 
-Native launcher tests passed 9/9 (#228198) and standalone support passed
-16 with one skip. The pruned-workspace case passed (#228203).
-Retired AOT 0001 and 0002. Patches 0003–0009 still cover scanner imports,
-child launch, discovery retry, worker clocks, planner admission, invalidation
-diagnostics and projection recovery. Updated 0010 in place to clear pending
-ping state on suspend as well as abort. Both controls failed without 0010.
-The patched transport and status suites passed 23/23, including loopback.
+The reviewed heads in the [December 26 table](#december-26-refresh) are
+unchanged. Of 13 open OpenClaw contributions, ten passed ClawSweeper.
+#230553 and #226727 remain blocked and #230560 still needs behavior evidence.
+Bun #51326 remains open at `7aa482b92c7e`. Neither closed contribution
+(#226726 and #230685) has landed in the frozen base.
 
-Production typechecks, channel/schema/docs checks, 140 recovery and migration
-tests, 184 focused cases and the Go Browser/Tool routes passed. Root and
-Mattermost packers, three SDK contracts, broker runtime, channel smoke,
-tarball integrity and 25 staged npm checks passed. SDK declaration bytes
-are unchanged. Only the version, SHA and package digest changed.
+On the final fork, in-memory access changes use the same session ownership
+and `createdVia` checks as adding or removing members. The database worker
+and its caller now share the creation-target diagnostic. `cron.get` uses
+the same caller-specific view as `cron.list`.
 
-Native lint passed. Overlay lint failed on three lines unchanged from
-`a4b9f1e087c` in the previous pin. No aggregate `pnpm check` pass is claimed.
+Native lint passed across serial retries. The default 900-second limit
+expired on core and extensions during the parallel run, and again on core
+when run serially. A dedicated core retry with a 1,800-second limit passed.
+Core reported 286 warnings, extensions 25, and neither reported errors.
 
-- `src/gateway/server-methods/database.ts:56` redundant boolean conversion.
-- `src/gateway/server-plugins.session-facts.test.ts:486` unbound method.
-- `extensions/mattermost/src/mattermost/monitor-sleep.test.ts:404` implicit object conversion.
+The clean build with pnpm 12.15.0 matched the full SHA. At the default
+timeout the isolated reload suite passed 17/17. The sleep/wake suites
+passed 14/14. Collaboration, state and identity checks passed 39 cases,
+cron and desktop checks 62, focused regressions 214, and config recovery
+and migration checks 153. Production typechecks, channel, schema, docs,
+session identity, worker inventory and Go Browser/Tool checks passed.
 
-The ClawSweeper reports for the 13 open OpenClaw contributions reference
-their reviewed heads. Upstream still needs a maintainer decision on #230553,
-performance acceptance on #226727 and production-caller evidence and a
-cold-load decision on #230560. Their fork implementations remain unchanged
-in this refresh. Fork-only #226726 remains closed, as does AOT 0004 (#230685).
-The Bun contribution is tracked separately.
+Patched Mattermost transport and socket tests passed 23/23. The root
+and Mattermost packers, three SDK contracts, broker runtime, channel smoke,
+tarball integrity and all 25 staged npm controls passed. SDK declarations
+were unchanged. Only source and package metadata changed.
 
-| Contribution | Reviewed or fork head | Contribution | Reviewed or fork head |
-| --- | --- | --- | --- |
-| [#211130](https://github.com/openclaw/openclaw/pull/211130#issuecomment-7364195383) | `bb11421b8596` | [#230553](https://github.com/openclaw/openclaw/pull/230553#issuecomment-7960563772) | `dd51b9dc1958` |
-| [#230576](https://github.com/openclaw/openclaw/pull/230576#issuecomment-7960834829) | `b1a2c99926e5` | [#230523](https://github.com/openclaw/openclaw/pull/230523#issuecomment-7958995573) | `c8013136dfc5` |
-| [#230591](https://github.com/openclaw/openclaw/pull/230591#issuecomment-7961491994) | `02e06cfddf11` | [#219359](https://github.com/openclaw/openclaw/pull/219359#issuecomment-7653557866) | `7568b471e0e9` |
-| [#211128](https://github.com/openclaw/openclaw/pull/211128#issuecomment-7364200765) | `31a89117840f` | [#211122](https://github.com/openclaw/openclaw/pull/211122#issuecomment-7364277739) | `c92577b9bebb` |
-| [#226727](https://github.com/openclaw/openclaw/pull/226727#issuecomment-7831957991) | `8ccbed313264` | [#230560](https://github.com/openclaw/openclaw/pull/230560#issuecomment-7960636492) | `ef20f01c9b0e` |
-| [#230582](https://github.com/openclaw/openclaw/pull/230582#issuecomment-7961257437) | `f38ee170aadf` | [#186893](https://github.com/openclaw/openclaw/pull/186893#issuecomment-6475025464) | `a715813f2886` |
-| [#228206](https://github.com/openclaw/openclaw/pull/228206#issuecomment-7871682946) | `337b2b4c52c8` | [#226726](https://github.com/openclaw/openclaw/pull/226726#issuecomment-7832448745) | `5b1d27e328a5` |
-| [#230685](https://github.com/openclaw/openclaw/pull/230685#issuecomment-7966049275) | `22f745afc7c2` | [Bun #51326](https://github.com/oven-sh/bun/pull/51326) | `7aa482b92c7e` |
+The [Linux x64 archive](https://github.com/octogee-ai/octogee-cloud/actions/runs/52148108650)
+passed with Bun `1.5.0+9749a871a`, 88 embedded plugins, 8,013 runtime files
+and eight pinned carry patches. The earlier builds
+[52131896574](https://github.com/octogee-ai/octogee-cloud/actions/runs/52131896574),
+[52132885337](https://github.com/octogee-ai/octogee-cloud/actions/runs/52132885337)
+and [52138521483](https://github.com/octogee-ai/octogee-cloud/actions/runs/52138521483)
+passed before additional fork fixes. Only the final build was selected.
 
-[Linux x64 AOT build 52063454195](https://github.com/octogee-ai/octogee-cloud/actions/runs/52063454195)
-passed with Bun `1.5.0+9749a871a` and eight patches. The earlier
-[build 52054351138](https://github.com/octogee-ai/octogee-cloud/actions/runs/52054351138)
-also passed. Regenerating 0010 with its prior 11-character Git index format
-preserved all three patched files byte for byte and changed the patch digest,
-requiring a new archive. The initial [mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-854e13b5e20c-20261226)
-remains intact. The final [prerelease assets](https://github.com/ceckert/openclaw/releases/tag/gateway-854e13b5e20c-20261226-aot)
-and generation-specific Cloud Storage readbacks matched the local hashes.
+The [fork prerelease](https://github.com/ceckert/openclaw/releases/tag/gateway-8b43a65cd9d1-20261227)
+targets the full overlay SHA. All three release assets and generation-specific
+Cloud Storage readbacks matched the packed SHA-256 digests.
 
 | Object | Generation | SHA-256 |
 | --- | --- | --- |
-| `openclaw-fork-4aeba5d4.tgz` | `1798347689682339` | `4aeba5d4dd08c32feb84766c01e61f5823aaff8835b76997fa23e36be0fde05a` |
-| `openclaw-mattermost-7856ac75.tgz` | `1798347372607620` | `7856ac752f54c84fb69d800c8dcacab8ac93c74bff11ceb03d11a7eb3a63a3ce` |
-| `openclaw-aot-6e51972e.tgz` | `1798352799814669` | `6e51972e53e1345125eb69cc447220521c2ea61a8603c8ef36a7bdc3c255adbd` |
+| `openclaw-fork-0572bf53.tgz` | `1798397144033206` | `0572bf53228c8aa42dec50ca35b31e15fcd9836250859fdf50ca3063e6a0a33c` |
+| `openclaw-mattermost-038c2fcb.tgz` | `1798396772431545` | `038c2fcb02f48d3dc44b0ce24299d1fb1862dda230b66ab22534afb4d99a9e60` |
+| `openclaw-aot-30a0c599.tgz` | `1798397109382164` | `30a0c5991b14016e603762f4a9ffc9529c3b53f289134538249588751f8f8c43` |
 
-The December 27 UTC OpenRouter snapshot contains 306 models. The TypeScript
-catalog and all three Go mirrors are synchronized. The core mirror already
-matched #1782. The same 13 direct models listed on December 25 remain
-deferred. No new direct candidates were found.
+The December 27 UTC OpenRouter snapshot contains 307 tool-capable models,
+including `meta/muse-glimmer-1.5:tee`. TypeScript and all three Go mirrors
+were regenerated. Supervisor and broker catalog tests passed. There are
+no new direct model candidates. The same 13 previously deferred models
+still need platform support and pricing verification.
 
-- [Installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/a0b41184-430b-440a-b0df-5921e5b26386?project=octogee) passed on the first attempt, including 25 staged and 25 installed npm controls.
-- [PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/101be9a3-e106-4bc1-8cc1-862bccd0b319?project=octogee) passed on the first attempt from `openclaw-fork-ff0f8c62.tgz#1794261747834210` (`e9c9cd30ff6d`). Five tests passed and one was skipped. Only `sourceSha` changed in the agent catalog (generation `1798348929795121`) and Builder state catalog (generation `1798348929856797`).
-- [Initial image qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/37031c46-9b3b-4a54-b9e5-7fa9cfa35c73?project=octogee) passed on `52564b52b079`. [Rebuilt AOT image qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/80521cec-9119-4f2b-86fd-4d1611381c79?project=octogee) passed on `d515c85603aa`. The Cloud PR records the final head after reorganizing these notes.
+- [Installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/e37fe421-4d1f-4660-af7f-7fce2c0758ac?project=octogee) passed on its first attempt, including 25 staged and 25 installed npm controls.
+- [PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/6dd8ae14-b5fe-44c5-842e-48d7ed860d73?project=octogee) passed on its first attempt from `openclaw-fork-ff0f8c62.tgz#1794261747834210` (`e9c9cd30ff6d`). Five tests passed and the checkout-only case was skipped. Only `sourceSha` changed in the agent catalog (generation `1798398039735858`) and Builder state catalog (generation `1798398039814304`).
+- Cloud library builds and all 49 release, qualification and plugin metadata tests passed. The Cloud PR records the image builds against its final commit, plus the overlay lint results. The aggregate `pnpm check` was not run.
 
 ## Maintaining the pin
 
@@ -134,11 +117,11 @@ build-info for core, Codex, Parallel and Mattermost alike.
 - Build main's "Stage the pinned OpenClaw build" step runs `fetch-release.mjs`,
   which refuses a pin without full hashes or whose object names do not match
   them, and refuses a downloaded archive whose SHA-256 differs from the pin.
-  `scripts/__tests__/openclaw-release.spec.ts` covers those refusals.
+  `scripts/go/openclaw/release_test.go` covers those refusals.
 - The gateway base image build (`gateway/Dockerfile.base`) installs the staged
   archives and fails unless the bundled Codex and Parallel plugins install from
   the staged OpenClaw package and carry its version.
-- The `core` check qualifies `core/src/agent-store-routines.json` and `core/src/builder-state-routines.json` against
+- The `go-postgres-fleet` check qualifies `fleet-controller/go/catalogs/agent-store-routines.json` and `builder-state-routines.json` against
   `sourceSha` (`scripts/ci/core-postgres.mjs`) and fails on drift.
 - Kind smoke installs the resulting images and runs the shared and isolated
   gateway smokes.
@@ -299,13 +282,14 @@ overlay commit, or keeps an existing release only when it is a prerelease
 targeting that commit,
 downloads every mirror asset through the same URLs `fetch-release.mjs` uses and
 checks the hashes, writes `current.json`, refreshes the OpenRouter model catalog
-and its Go mirrors (`shared/types/openrouter-model-catalog.generated.ts`,
+and its copies (`shared/types/openrouter-model-catalog.generated.ts`,
+`shared/types/model-catalog-direct.ts`,
 `core/go/modelcatalog/catalog.json`,
 `gateway-supervisor/go/internal/prebootconfig/openrouter_catalog_data.go`, and
 `llm-broker/go/internal/broker/openrouter_catalog.go`) via
-`shared/refresh-model-catalog.mjs`, checks the OpenClaw checkout's bundled
+`scripts/ops/refresh-models.sh`, which needs Go, checks the OpenClaw checkout's bundled
 `anthropic`/`openai`/`google` manifests for newly added direct models not yet in
-`shared/types/model-catalog-direct.ts`, and prints the object, generation, hash
+`scripts/go/cmd/refresh-model-catalog/direct.go`, and prints the object, generation, hash
 table and `modelCatalog` summary for the PR and this README. Review any
 `untrackedDirectModels` reported by `publish.mjs` before opening the cloud PR
 (and run `pnpm run build:libs` so compiled `@octogee/shared` consumers pick up
@@ -351,8 +335,8 @@ directly from `gs://octogee-openclaw-fork` and verifies the SHA-256 hashes from
   missing nested npm fails the build), then builds the real Linux
   `openclaw-full-plugin-installer` target of `gateway/Dockerfile.base`.
 - **postgres** starts PostgreSQL 16 with pgvector 0.8.7 and the restricted
-  `gateway_user` role, qualifies `core/src/agent-store-routines.json` and `core/src/builder-state-routines.json` from the
-  native DDL that `core/qualify-agent-store-routines.mjs --emit-ddl` extracts
+  `gateway_user` role, qualifies `fleet-controller/go/catalogs/agent-store-routines.json` and `builder-state-routines.json` from the
+  native DDL that `qualify-store-catalog emit-ddl` in `fleet-controller/go` extracts
   from the checkout, which must be clean at `--source-sha`, and then runs the
   state pin roll. The oldest retained
   pin is the root object of the oldest pin that created any state store still
@@ -360,30 +344,32 @@ directly from `gs://octogee-openclaw-fork` and verifies the SHA-256 hashes from
   `e9c9cd30`, `openclaw-fork-ff0f8c62.tgz#1794261747834210`). The build uploads
   both qualified catalogs as artifacts under
   `gs://octogee-ci-source/openclaw-refresh/<sha12>/postgres-artifacts/`.
-  Commit both catalogs even when only `sourceSha` changes. Rebuild `core/` and the Fleet controller.
+  Commit both catalogs even when only `sourceSha` changes. Rebuild the Fleet controller.
   The state catalog covers first-use tables and applies only to the Builder global store.
 
 The pin roll installs the old and new builds in their own npm prefixes and runs
-`tests/specs/openclaw-state-pin-roll.spec.ts` against the disposable database,
-reached the way gateways connect: a non-superuser role holding only `CONNECT,
-CREATE`, like the roles `core/src/agent-store-credentials.ts` provisions. The
-spec creates state with the older pin, then writes an isolated agent entry with
-the new build twice. It checks that the setup rows survive, that
-`workspace_setup_state.bootstrap_deferred` is a nullable `bigint` with no
-default, and that the seal changes when the column was missing or the schema
-version advanced and stays stable on the second write. Its `pin_roll_*` schemas
-are dropped afterwards. Full two-tarball pin rolls still run on Cloud Build
-(`qualify.mjs postgres`). PR CI (`scripts/ci/core-postgres.mjs`) automatically
-provisions a restricted `CONNECT, CREATE` role (`octogee_ci_gateway`) and runs
-`tests/specs/openclaw-state-pin-roll.spec.ts` in checkout mode against the
-already-prepared pinned OpenClaw checkout to verify pre-`bootstrap_deferred`
-state-store admission and second-write seal stability on PostgreSQL 16.
+the `TestNative` tests of `gateway-supervisor/go/internal/runtimerestore`, which
+`qualify.mjs` compiles for Linux with the local Go toolchain. They reach the
+disposable database the way gateways do: a non-superuser role holding only
+`CONNECT, CREATE`, like the roles `fleet-controller/go/internal/controller/store.go` provisions.
+`TestNativeStateRollsForwardFromTheOldestBuild` creates state with the older pin,
+then writes an agent entry with the new build twice. It checks that the setup rows
+survive, that `workspace_setup_state.bootstrap_deferred` is a nullable `bigint`
+with no default, and that the seal changes when the column was missing or the
+schema version advanced and stays stable on the second write.
+`TestNativeMemoryStaysWithItsAgentThroughRebuilds` rebuilds three agents' stores
+twice and checks that each agent recalls only its own notes and sessions. Both
+drop their `native_*` schemas afterwards.
+
+PR CI has no installed builds. Its `go-postgres-fleet` job (`scripts/ci/core-postgres.mjs`)
+runs `TestNativeStateOpensAnOlderStore` with a restricted role against the pinned
+OpenClaw checkout: it seeds a store from before `bootstrap_deferred` and opens it twice.
 
 `pack-fork-tarball.sh` also runs `gateway/openclaw-tarball/emit-plugin-types.mjs`
 to emit and compiler-verify the self-contained `@octogee/openclaw-plugin-types`
 declaration package (`gateway/openclaw-plugin-types/`), publishing `exports` and
 `typesVersions` for `openclaw/plugin-sdk` and every `openclaw/plugin-sdk/*`
-subpath consumed by Octogee gateway extensions. `scripts/__tests__/openclaw-plugin-types.spec.ts`
+subpath consumed by Octogee gateway extensions. `scripts/go/openclaw/extensions_test.go`
 verifies manifest digests, subpath coverage, and strict `tsc --noEmit` consumer
 compilation against the emitted declarations.
 
@@ -450,6 +436,102 @@ through a separate product PR. Operators can select the published release SHA
 once the workflow qualifies it.
 
 ## Current Gateway overlay
+
+### December 26 refresh
+
+[OpenClaw 2026.12.21](https://github.com/openclaw/openclaw/commit/065285818e37e25bc5020397aaf0a37901402ce0)
+is 345 commits past `7fc51d68d26b`. [Tip CI](https://github.com/openclaw/openclaw/actions/runs/52050093936)
+was cancelled before any jobs ran. The most recent [full green run](https://github.com/openclaw/openclaw/actions/runs/52044546556)
+on `0afc1c84c2a4` passed 154 jobs and skipped 16.
+
+The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261226-pm)
+ends at [`854e13b5e20c`](https://github.com/ceckert/openclaw/commit/854e13b5e20c21fd3cfd8e5719012cd7385c9895).
+Range-diff paired all
+27 commits from `7fc51d68d26b..a4b9f1e087c` (22 unchanged, five adapted).
+This includes the sleep/wake RPCs from [#1782](https://github.com/octogee-ai/octogee-cloud/pull/1782).
+The two additional commits regenerate baselines and fix config recovery,
+bringing the total to 29. A rotating backup can reveal truncation, but only a
+known-good baseline can clear an inherited warning. The regression failed
+on `1c500301e143` and all 65 promotion cases passed after the correction.
+[Archive run 52053393870](https://github.com/octogee-ai/octogee-cloud/actions/runs/52053393870)
+was cancelled when that config test failed.
+Native `health.ping` coexists with the five fork-only RPCs. The config
+baseline retains 18 Mattermost paths and 12 OpenShell paths above native.
+The worker inventory covers 863 files and 3,069 calls. The overlay uses
+native glob and minimatch resolution from #233473 and retains CUA 0.38.0.
+
+Both trees matched all 11 catalogs on Node 24.22.2 (SQLite 3.53.4) and
+26.12.1 (3.54.0). The first overlay failed declaration emit after #233044
+changed the read transaction closer. Native built cleanly. Two stream tests
+reproduced stale schema admission after a successful read. The owned reader
+now passes success to the native transaction closer, which releases the scope
+on both outcomes. PostgreSQL connection and physical facts tests passed
+62 cases with one skip. The corrected overlay built from clean HEAD with
+pnpm 12.15.0. Build-info matched the full SHA and 17 isolated reload tests
+passed at the default timeout. The three sleep/wake suites passed 7/7.
+
+Native launcher tests passed 9/9 (#228198) and standalone support passed
+16 with one skip. The pruned-workspace case passed (#228203).
+Retired AOT 0001 and 0002. Patches 0003–0009 still cover scanner imports,
+child launch, discovery retry, worker clocks, planner admission, invalidation
+diagnostics and projection recovery. Updated 0010 in place to clear pending
+ping state on suspend as well as abort. Both controls failed without 0010.
+The patched transport and status suites passed 23/23, including loopback.
+
+Production typechecks, channel/schema/docs checks, 140 recovery and migration
+tests, 184 focused cases and the Go Browser/Tool routes passed. Root and
+Mattermost packers, three SDK contracts, broker runtime, channel smoke,
+tarball integrity and 25 staged npm checks passed. SDK declaration bytes
+are unchanged. Only the version, SHA and package digest changed.
+
+Native lint passed. Overlay lint failed on three lines unchanged from
+`a4b9f1e087c` in the previous pin. No aggregate `pnpm check` pass is claimed.
+
+- `src/gateway/server-methods/database.ts:56` redundant boolean conversion.
+- `src/gateway/server-plugins.session-facts.test.ts:486` unbound method.
+- `extensions/mattermost/src/mattermost/monitor-sleep.test.ts:404` implicit object conversion.
+
+The ClawSweeper reports for the 13 open OpenClaw contributions reference
+their reviewed heads. Upstream still needs a maintainer decision on #230553,
+performance acceptance on #226727 and production-caller evidence and a
+cold-load decision on #230560. Their fork implementations remain unchanged
+in this refresh. Fork-only #226726 remains closed, as does AOT 0004 (#230685).
+The Bun contribution is tracked separately.
+
+| Contribution | Reviewed or fork head | Contribution | Reviewed or fork head |
+| --- | --- | --- | --- |
+| [#211130](https://github.com/openclaw/openclaw/pull/211130#issuecomment-7364195383) | `bb11421b8596` | [#230553](https://github.com/openclaw/openclaw/pull/230553#issuecomment-7960563772) | `dd51b9dc1958` |
+| [#230576](https://github.com/openclaw/openclaw/pull/230576#issuecomment-7960834829) | `b1a2c99926e5` | [#230523](https://github.com/openclaw/openclaw/pull/230523#issuecomment-7958995573) | `c8013136dfc5` |
+| [#230591](https://github.com/openclaw/openclaw/pull/230591#issuecomment-7961491994) | `02e06cfddf11` | [#219359](https://github.com/openclaw/openclaw/pull/219359#issuecomment-7653557866) | `7568b471e0e9` |
+| [#211128](https://github.com/openclaw/openclaw/pull/211128#issuecomment-7364200765) | `31a89117840f` | [#211122](https://github.com/openclaw/openclaw/pull/211122#issuecomment-7364277739) | `c92577b9bebb` |
+| [#226727](https://github.com/openclaw/openclaw/pull/226727#issuecomment-7831957991) | `8ccbed313264` | [#230560](https://github.com/openclaw/openclaw/pull/230560#issuecomment-7960636492) | `ef20f01c9b0e` |
+| [#230582](https://github.com/openclaw/openclaw/pull/230582#issuecomment-7961257437) | `f38ee170aadf` | [#186893](https://github.com/openclaw/openclaw/pull/186893#issuecomment-6475025464) | `a715813f2886` |
+| [#228206](https://github.com/openclaw/openclaw/pull/228206#issuecomment-7871682946) | `337b2b4c52c8` | [#226726](https://github.com/openclaw/openclaw/pull/226726#issuecomment-7832448745) | `5b1d27e328a5` |
+| [#230685](https://github.com/openclaw/openclaw/pull/230685#issuecomment-7966049275) | `22f745afc7c2` | [Bun #51326](https://github.com/oven-sh/bun/pull/51326) | `7aa482b92c7e` |
+
+[Linux x64 AOT build 52063454195](https://github.com/octogee-ai/octogee-cloud/actions/runs/52063454195)
+passed with Bun `1.5.0+9749a871a` and eight patches. The earlier
+[build 52054351138](https://github.com/octogee-ai/octogee-cloud/actions/runs/52054351138)
+also passed. Regenerating 0010 with its prior 11-character Git index format
+preserved all three patched files byte for byte and changed the patch digest,
+requiring a new archive. The initial [mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-854e13b5e20c-20261226)
+remains intact. The final [prerelease assets](https://github.com/ceckert/openclaw/releases/tag/gateway-854e13b5e20c-20261226-aot)
+and generation-specific Cloud Storage readbacks matched the local hashes.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-4aeba5d4.tgz` | `1798347689682339` | `4aeba5d4dd08c32feb84766c01e61f5823aaff8835b76997fa23e36be0fde05a` |
+| `openclaw-mattermost-7856ac75.tgz` | `1798347372607620` | `7856ac752f54c84fb69d800c8dcacab8ac93c74bff11ceb03d11a7eb3a63a3ce` |
+| `openclaw-aot-6e51972e.tgz` | `1798352799814669` | `6e51972e53e1345125eb69cc447220521c2ea61a8603c8ef36a7bdc3c255adbd` |
+
+The December 27 UTC OpenRouter snapshot contains 306 models. The TypeScript
+catalog and all three Go mirrors are synchronized. The core mirror already
+matched #1782. The same 13 direct models listed on December 25 remain
+deferred. No new direct candidates were found.
+
+- [Installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/a0b41184-430b-440a-b0df-5921e5b26386?project=octogee) passed on the first attempt, including 25 staged and 25 installed npm controls.
+- [PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/101be9a3-e106-4bc1-8cc1-862bccd0b319?project=octogee) passed on the first attempt from `openclaw-fork-ff0f8c62.tgz#1794261747834210` (`e9c9cd30ff6d`). Five tests passed and one was skipped. Only `sourceSha` changed in the agent catalog (generation `1798348929795121`) and Builder state catalog (generation `1798348929856797`).
+- [Initial image qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/37031c46-9b3b-4a54-b9e5-7fa9cfa35c73?project=octogee) passed on `52564b52b079`. [Rebuilt AOT image qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/80521cec-9119-4f2b-86fd-4d1611381c79?project=octogee) passed on `d515c85603aa`. The Cloud PR records the final head after reorganizing these notes.
 
 ### December 26 sleep/wake lifecycle RPCs overlay
 
@@ -2052,7 +2134,7 @@ behavior is present in the selected base and the affected consumer controls pass
 | Voice relay and computer authority | Approved public broker transport retains native session/media ownership; desktop control release, observation/token lifetime and node execution remain bounded. | Native public contracts preserve transport validation, cancellation, fresh observation and late-dispatch refusal. |
 | Final-reply notification | Activity tools require terminal final-content classification, not agent-completion inference. Only the public observer flag is retained; delivery custody is native. | Native supplies equivalent classification or the observer is removed. |
 | Dashboard participant labels | Current same-session history supplies a human label missing from native observation projection. This optional presentation is used by the embedded full native Dashboard, with no access/identity mutation; the current browser/computer/workbench islands do not own its header. | Native projects equivalent labels or the embedded native chat consumer is removed. |
-| Suspend and wake isolated Builder gateways | `ceckert:feat/gateway-sleep-lifecycle` (fork-only; staged on `ceckert:gateway-refresh-20261226`, not upstreamed yet) adds five operator-scoped lifecycle RPCs (`channels.mattermost.suspend`, `channels.mattermost.resume`, `database.suspend`, `database.resume`, `cron.reconcileAfterSleep`) so `gateway-supervisor` can cleanly park and resume Mattermost WebSockets (with catch-up replay), Postgres pools/bridges, and cron timers across Pod Snapshots / suspend cycles. Verified by `extensions/mattermost/src/mattermost/monitor-sleep.test.ts`, `src/gateway/server-methods/sleep-lifecycle.test.ts`, and `src/infra/gateway-postgres-owner.sleep.test.ts`. | Upstream OpenClaw provides equivalent channel/database/cron quiesce and resume RPCs and passes the sleep-lifecycle regression suites. |
+| Suspend and wake isolated Builder gateways | [Fork #16](https://github.com/ceckert/openclaw/pull/16) on `ceckert:gateway-refresh-20261227-final` retains five operator-scoped methods (`channels.mattermost.suspend`, `channels.mattermost.resume`, `database.suspend`, `database.resume`, `cron.reconcileAfterSleep`). They pause Mattermost, release PostgreSQL resources and reconcile cron after wake. Mattermost recovery requires socket authentication and complete channel history. The regression suites are `extensions/mattermost/src/mattermost/monitor-sleep.test.ts`, `src/gateway/server-methods/sleep-lifecycle.test.ts` and `src/infra/gateway-postgres-owner.sleep.test.ts`. | Retire when native OpenClaw offers equivalent channel, database and cron lifecycle methods and passes the three regression suites. |
 | Dependency and npm packaging | The exact npm 12.2.1 pin and disposable npm distribution patch need installed-byte verification; version equality does not qualify nested dependencies. Native already owns the fast-uri pin, with no fork-only version change. | Native installed closures contain the fixes and the dependency gate passes. |
 | Generated schemas, inventories and test support | Describe retained APIs and canonical native owners, not independent features. | Regeneration after the owning feature's removal eliminates them. |
 
@@ -2151,16 +2233,9 @@ mode off; Builder choices survive. The retired `skills.workshop` key remains abs
 The image gate rejects the ignored-policy warning even when Native reports
 `valid: true`.
 
-The native regression `tests/specs/openclaw-workshop-native.spec.ts` checks the
-pinned CLI version, validates both classes through their actual writers, reproduces
-the unmarked write refusal and verifies Workshop survives Doctor plus reconciliation.
-It uses `OCTOGEE_TEST_OPENCLAW_BIN`, `OCTOGEE_TEST_OPENCLAW_NPM`,
-`OCTOGEE_TEST_OPENCLAW_EXTENSIONS` and a disposable `OCTOGEE_TEST_POSTGRES_DSN`.
-The installed-runtime comparison and active-chat abort replay use
-`gateway-supervisor/ops/prove-agent-detach.ts` and `gateway-supervisor/ops/prove-activation-abort.ts`.
-These tools exercise detach and abort behavior against a disposable PostgreSQL
-store and Mattermost installation. Use their output to compare runtimes and
-verify preserved agent identity, history, and source write refusal.
+The class policy and config writer tests in `scripts/go/gateway` and
+`gateway-supervisor/go/internal/sysconfig` hold that marker and policy for both
+classes, and the image gate validates each template with the installed CLI.
 
 ### Upstream contributions
 

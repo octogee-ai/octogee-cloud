@@ -12,6 +12,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -157,6 +158,13 @@ func changeProjectMember(w http.ResponseWriter, r *http.Request, deps ProjectsDe
 			server.WriteError(w, 409, err.Error())
 		}
 	default:
+		if deps.Logger != nil {
+			fields := servicelogger.Fields{"action": action, "workspaceSlug": wid, "projectSlug": pid, "error": err.Error()}
+			if cause := errors.Unwrap(err); cause != nil {
+				fields["cause"] = cause.Error()
+			}
+			deps.Logger.ErrorContext(ctx, "project access change failed", fields)
+		}
 		server.WriteError(w, 500, map[string]string{"add": "Could not finish adding the teammate. Retry with the same slug or contact your operator to revoke partial access.", "remove": "Failed to remove guest", "join": "Failed to join project", "leave": "Failed to leave project"}[action])
 	}
 }
@@ -338,7 +346,7 @@ func (c membershipChange) add(ctx context.Context) (bool, error) {
 		return id == "", err
 	}
 	var member bool
-	err = c.s.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.membership.apply", MaxAttempts: 1}, func(tx *platformstate.Store) error {
+	err = c.s.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.membership.apply"}, func(tx *platformstate.Store) error {
 		p, err := c.project(ctx, tx)
 		if err != nil {
 			return err

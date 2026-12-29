@@ -225,7 +225,6 @@ export function readDigestDirectory(directory) {
 const sourceRules = [
   [/(?:^|\/)platform-api\/(project-home\/.+)$/, path => [`platform-api/${path}`]],
   [/(?:^|\/)provisioning-service\/dist\/(src\/.+?)(?:\.d\.ts|\.js\.map|\.js)$/, path => [`provisioning-service/${path}.ts`]],
-  [/(?:^|\/)core\/dist\/(.+?)(?:\.d\.ts|\.js\.map|\.js)$/, path => [`core/src/${path}.ts`]],
   [/(?:^|\/)shared\/dist\/(.+?)(?:\.d\.ts|\.js\.map|\.js)$/, path => [`shared/${path}.ts`]],
   [/^octogee\/extensions\/([^/]+)\//, extension => [`gateway/extensions/platform/${extension}`]],
 ];
@@ -273,8 +272,11 @@ export async function imagePaths(image) {
     const exported = tool("docker", ["export", container], ["ignore", "pipe", "inherit"]);
     const tar = tool("tar", ["-t"], ["pipe", "pipe", "inherit"]);
     exported.stdout.pipe(tar.stdin);
+    tar.stdin.on("error", () => {}).on("close", () => exported.stdout.resume());
     const listing = collect(tar.stdout);
-    await Promise.all([exited(exported, `docker export ${image}`), exited(tar, `listing ${image}`)]);
+    const ends = await Promise.allSettled([exited(exported, `docker export ${image}`), exited(tar, `listing ${image}`)]);
+    const failed = ends.find(end => end.status === "rejected");
+    if (failed) throw failed.reason;
     const paths = listing().split("\n").filter(Boolean);
     if (!paths.length) throw new Error(`${image} lists no files`);
     return paths;
@@ -320,14 +322,22 @@ async function dockerAsync(args) {
 
 async function mapConcurrent(items, limit, worker) {
   const results = new Array(items.length);
+  const errors = [];
   let next = 0;
   const runWorker = async () => {
     while (next < items.length) {
       const index = next++;
-      results[index] = await worker(items[index], index);
+      try {
+        results[index] = await worker(items[index], index);
+      } catch (error) {
+        errors[index] = error;
+        next = items.length;
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runWorker));
+  const failed = errors.find(Boolean);
+  if (failed) throw failed;
   return results;
 }
 

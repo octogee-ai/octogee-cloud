@@ -3,11 +3,13 @@ package internalroutes
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -84,7 +86,7 @@ func (a *FullPlatformStateAdapter) PrepareRemoval(ctx context.Context, p *platfo
 	}); err != nil {
 		return err
 	}
-	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.prepareRemoval", MaxAttempts: 1}, func(tx *platformstate.Store) error {
+	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.prepareRemoval"}, func(tx *platformstate.Store) error {
 		current, err := tx.Workspaces.GetProject(ctx, p.WorkspaceSlug, p.ProjectSlug)
 		if err != nil {
 			return err
@@ -98,7 +100,7 @@ func (a *FullPlatformStateAdapter) PrepareRemoval(ctx context.Context, p *platfo
 
 func (a *FullPlatformStateAdapter) RevokeProjectMember(ctx context.Context, p *platformstate.WorkspaceProject, uid string, revoke func(platformstate.ProjectGrant) error) (bool, error) {
 	var tracked bool
-	err := a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.membership.revoke", MaxAttempts: 1}, func(tx *platformstate.Store) error {
+	err := a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.membership.revoke"}, func(tx *platformstate.Store) error {
 		var err error
 		tracked, err = tx.Workspaces.RevokeProjectGrant(ctx, p, uid, revoke)
 		return err
@@ -144,7 +146,7 @@ func (a *FullPlatformStateAdapter) FinalizeRemoval(ctx context.Context, p *platf
 		if err := tx.Users.RemoveAgents(ctx, p.OwnerUID, []string{id}); err != nil {
 			return err
 		}
-		if err := tx.AgentStores.Delete(ctx, p.OwnerUID, id); err != nil {
+		if err := tx.AgentStores.RetireProject(ctx, p.OwnerUID, id); err != nil {
 			return err
 		}
 		if err := tx.Secrets.Delete(ctx, p.OwnerUID, platformstate.ProjectAgentSecretPrefix+p.ProjectSlug); err != nil {
@@ -250,6 +252,14 @@ func (d PlatformStateAPIDeps) revokeProjectGrant(ctx context.Context, p *platfor
 	return nil
 }
 
+func logAccessRemoval(ctx context.Context, action, workspace, project string, err error) {
+	fields := []any{"action", action, "workspaceSlug", workspace, "projectSlug", project, "error", servicelogger.RedactSecrets(err.Error(), false)}
+	if cause := errors.Unwrap(err); cause != nil {
+		fields = append(fields, "cause", servicelogger.RedactSecrets(cause.Error(), false))
+	}
+	slog.ErrorContext(ctx, "project access removal failed", fields...)
+}
+
 func removeProductProjectMember(w http.ResponseWriter, r *http.Request, d PlatformStateAPIDeps) {
 	ctx := r.Context()
 	slug, pid, uid := r.PathValue("slug"), r.PathValue("pid"), r.PathValue("uid")
@@ -271,6 +281,7 @@ func removeProductProjectMember(w http.ResponseWriter, r *http.Request, d Platfo
 			return d.revokeProjectGrant(ctx, p, g)
 		})
 		if err != nil {
+			logAccessRemoval(ctx, "remove", slug, pid, err)
 			server.WriteError(w, 502, "project_member_revoke_failed")
 			return
 		}
@@ -280,6 +291,7 @@ func removeProductProjectMember(w http.ResponseWriter, r *http.Request, d Platfo
 		}
 	}
 	if err := d.Store.DeleteProjectMember(ctx, slug, pid, uid); err != nil {
+		logAccessRemoval(ctx, "remove", slug, pid, err)
 		server.WriteError(w, 503, "project_member_delete_failed")
 		return
 	}
@@ -313,6 +325,7 @@ func removeProductProject(w http.ResponseWriter, r *http.Request, d PlatformStat
 	if err := store.PrepareRemoval(ctx, p, func(g platformstate.ProjectGrant) error { return d.revokeProjectGrant(ctx, p, g) }); writeOwnerRefusal(w, err) {
 		return
 	} else if err != nil {
+		logAccessRemoval(ctx, "delete", p.WorkspaceSlug, p.ProjectSlug, err)
 		server.WriteError(w, 409, "project_access_changed")
 		return
 	}

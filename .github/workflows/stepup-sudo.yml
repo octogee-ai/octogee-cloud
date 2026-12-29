@@ -1,0 +1,40 @@
+name: Step-up sudo
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/stepup-sudo.yml'
+      - 'desktop/image/rootfs/usr/local/bin/octo-pam-stepup'
+      - 'desktop/image/rootfs/etc/pam.d/**'
+      - 'desktop/image/rootfs/etc/sudoers.d/**'
+      - 'desktop/image/test_stepup_sudo.sh'
+      - 'platform-api/go/internal/publicroutes/stepup*'
+      - 'platform-api/go/internal/middleware/**'
+      - 'platform-api/go/go.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stepup-sudo-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  real-sudo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: platform-api/go/go.sum
+      - name: Run the VM image's sudo against the step-up endpoint
+        working-directory: platform-api/go
+        env:
+          STEPUP_SUDO_IMAGE: archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
+        run: |
+          docker pull "$STEPUP_SUDO_IMAGE"
+          go test -count=1 -run '^TestLiveStepUpGrantAuthorizesSudo$' ./internal/publicroutes

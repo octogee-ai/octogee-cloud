@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// Keep the octogee-fleet protocol in sync with core/src/fleet-logs.ts.
+// The octogee-fleet command line parses these values.
 var (
 	logName      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]*$`)
 	logMigration = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9:_-]*$`)

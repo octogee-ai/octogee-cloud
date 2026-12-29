@@ -34,13 +34,19 @@ jobs:
         run: |
           node --test scripts/ci/check-test-hygiene.test.mjs scripts/ci/clawsweeper-vertex-review.test.mjs scripts/ci/osv-scan-coverage.test.mjs scripts/ci/weekly-image-refresh.test.mjs
           node scripts/ci/check-test-hygiene.mjs
+      - name: Check that backend code is not TypeScript
+        run: |
+          node --test scripts/ci/check-backend-typescript.test.mjs
+          node scripts/ci/check-backend-typescript.mjs
       - name: Select package checks
         id: packages
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          if [[ -n "$BASE_SHA" && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             git diff --name-only --no-renames -z "$BASE_SHA" HEAD > "$RUNNER_TEMP/changed-paths"
             matrix="$(node scripts/ci/check-packages.mjs "$RUNNER_TEMP/changed-paths")"
           else
@@ -145,8 +151,8 @@ jobs:
             'Signed-By: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc' | sudo tee /etc/apt/sources.list.d/pgdg.sources
           sudo apt-get -o Acquire::Retries=3 update
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends postgresql-16 'postgresql-16-pgvector=0.8.7-*'
-      - name: Cache pinned OpenClaw checkout for core qualification
-        if: matrix.name == 'core-postgres' || matrix.name == 'go-postgres' || matrix.name == 'go-postgres-fleet'
+      - name: Cache pinned OpenClaw checkout
+        if: matrix.name == 'go-postgres-fleet'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/openclaw-native-cache
@@ -169,7 +175,7 @@ jobs:
           GORACE: atexit_sleep_ms=0
           PACKAGE_CHECK: ${{ matrix.name }}
           pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
-          OCTOGEE_CI_NATIVE_CACHE_DIR: ${{ (matrix.name == 'core-postgres' || matrix.name == 'go-postgres' || matrix.name == 'go-postgres-fleet') && format('{0}/openclaw-native-cache', runner.temp) || '' }}
+          OCTOGEE_CI_NATIVE_CACHE_DIR: ${{ matrix.name == 'go-postgres-fleet' && format('{0}/openclaw-native-cache', runner.temp) || '' }}
         run: node scripts/ci/check-packages.mjs --run "$PACKAGE_CHECK"
 
   checks:

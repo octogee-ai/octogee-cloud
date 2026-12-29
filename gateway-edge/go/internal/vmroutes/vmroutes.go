@@ -237,6 +237,34 @@ func controllingAccess(access NativeAdminAccessOutcome) bool {
 	return access.Kind == "allowed" && access.CanControl
 }
 
+type vmControlAuthorization struct {
+	available     bool
+	getenv        func(string) string
+	resolveAccess AdminAccessResolver
+	log           func(msg string, meta map[string]any)
+	failureLog    string
+	failureCode   string
+}
+
+func (va vmControlAuthorization) authorize(w http.ResponseWriter, r *http.Request, gatewayID string) (string, bool) {
+	if gatewayID == "" || gatewayID != va.getenv("GATEWAY_ID") || !va.available {
+		writeJSONStatus(w, 404, map[string]string{"error": "computer_unavailable"})
+		return "", false
+	}
+	authHdr := r.Header.Get("Authorization")
+	access, err := va.resolveAccess(r.Context(), gatewayID, authHdr)
+	if err != nil {
+		va.log(va.failureLog, map[string]any{"error": err.Error()})
+		writeJSONStatus(w, 503, map[string]string{"error": va.failureCode})
+		return "", false
+	}
+	if !controllingAccess(access) {
+		writeJSONStatus(w, accessDeniedStatus(access.Kind), map[string]string{"error": "forbidden"})
+		return "", false
+	}
+	return authHdr, true
+}
+
 type wsSession struct {
 	uid         string
 	gatewayID   string
@@ -356,22 +384,14 @@ func NewVMEgressRouter(opts EgressRouterOptions) *VMEgressRouter {
 }
 
 func (vr *VMEgressRouter) authorize(w http.ResponseWriter, r *http.Request, gatewayID string) (string, bool) {
-	if gatewayID == "" || gatewayID != vr.opts.Getenv("GATEWAY_ID") || vr.opts.Service.Status().Listener == egress.ListenerOff {
-		writeJSONStatus(w, 404, map[string]string{"error": "computer_unavailable"})
-		return "", false
-	}
-	authHdr := r.Header.Get("Authorization")
-	access, err := vr.opts.ResolveAccess(r.Context(), gatewayID, authHdr)
-	if err != nil {
-		vr.opts.Log("VM egress status failed", map[string]any{"error": err.Error()})
-		writeJSONStatus(w, 503, map[string]string{"error": "egress_unavailable"})
-		return "", false
-	}
-	if !controllingAccess(access) {
-		writeJSONStatus(w, accessDeniedStatus(access.Kind), map[string]string{"error": "forbidden"})
-		return "", false
-	}
-	return authHdr, true
+	return vmControlAuthorization{
+		available:     vr.opts.Service.Status().Listener != egress.ListenerOff,
+		getenv:        vr.opts.Getenv,
+		resolveAccess: vr.opts.ResolveAccess,
+		log:           vr.opts.Log,
+		failureLog:    "VM egress status failed",
+		failureCode:   "egress_unavailable",
+	}.authorize(w, r, gatewayID)
 }
 
 func (vr *VMEgressRouter) Handler(gatewayIDFn func(*http.Request) string) http.Handler {
@@ -547,22 +567,14 @@ func NewVMPasskeysRouter(opts PasskeysRouterOptions) *VMPasskeysRouter {
 }
 
 func (pr *VMPasskeysRouter) authorize(w http.ResponseWriter, r *http.Request, gatewayID string) (string, bool) {
-	if gatewayID == "" || gatewayID != pr.opts.Getenv("GATEWAY_ID") || !pr.opts.Available() {
-		writeJSONStatus(w, 404, map[string]string{"error": "computer_unavailable"})
-		return "", false
-	}
-	authHdr := r.Header.Get("Authorization")
-	access, err := pr.opts.ResolveAccess(r.Context(), gatewayID, authHdr)
-	if err != nil {
-		pr.opts.Log("VM passkey ticket failed", map[string]any{"error": err.Error()})
-		writeJSONStatus(w, 503, map[string]string{"error": "passkeys_unavailable"})
-		return "", false
-	}
-	if !controllingAccess(access) {
-		writeJSONStatus(w, accessDeniedStatus(access.Kind), map[string]string{"error": "forbidden"})
-		return "", false
-	}
-	return authHdr, true
+	return vmControlAuthorization{
+		available:     pr.opts.Available(),
+		getenv:        pr.opts.Getenv,
+		resolveAccess: pr.opts.ResolveAccess,
+		log:           pr.opts.Log,
+		failureLog:    "VM passkey ticket failed",
+		failureCode:   "passkeys_unavailable",
+	}.authorize(w, r, gatewayID)
 }
 
 func (pr *VMPasskeysRouter) Handler(gatewayIDFn func(*http.Request) string) http.Handler {

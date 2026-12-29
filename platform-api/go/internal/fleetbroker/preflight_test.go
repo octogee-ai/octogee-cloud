@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,9 +18,10 @@ import (
 
 type recoveryFixture struct {
 	*mockFleetStore
-	release   map[string]*platformstate.GatewayRelease
-	transfer  recoveryObject
-	operation *platformstate.OperationRecord
+	release     map[string]*platformstate.GatewayRelease
+	transfer    recoveryObject
+	scheduleErr error
+	operation   *platformstate.OperationRecord
 }
 
 func (f *recoveryFixture) Transaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
@@ -34,7 +34,7 @@ func (f *recoveryFixture) recoveryRelease(_ context.Context, id string, _ int) (
 	return f.release[id], nil
 }
 func (f *recoveryFixture) recoverySchedule(context.Context, string, string) (recoveryObject, error) {
-	return f.transfer, nil
+	return f.transfer, f.scheduleErr
 }
 func (f *recoveryFixture) GetOperation(_ context.Context, id string) (*platformstate.OperationRecord, error) {
 	if f.operation != nil && id == f.operation.ID {
@@ -111,9 +111,17 @@ func TestIsolatedConfigPreflight(t *testing.T) {
 	}
 }
 
+func operatorRebuildFixture(op *platformstate.OperationRecord, phase string) {
+	origin, actor, uid, to := "operator", "admin", "u1", "gw2"
+	op.Origin, op.CreatedBy, op.InputUID, op.GatewayID = &origin, &actor, &uid, &to
+	op.Output = recoveryObject{"sharedRebuildVersion": "1", "phase": phase}
+	delete(op.Input, "source")
+}
+
 func TestSharedConfigPreflights(t *testing.T) {
-	for _, diskless := range []bool{false, true} {
-		t.Run(fmt.Sprint(diskless), func(t *testing.T) {
+	for _, scenario := range []string{"automatic", "operator", "diskless"} {
+		t.Run(scenario, func(t *testing.T) {
+			diskless := scenario == "diskless"
 			f, b, req := preflightFixture(t)
 			cluster, automatic := "cluster", "automatic"
 			started := int64(900000)
@@ -176,8 +184,45 @@ func TestSharedConfigPreflights(t *testing.T) {
 				f.transfer = recoveryObject{"migrationId": "mig-test", "slug": "alice", "sourceGatewayId": "gw1", "targetGatewayId": "gw2", "nativeExport": recoveryObject{}, "snapshotAt": 950000}
 			}
 			s := preflightScope{kind: kind, bound: b, source: "gw1", uid: "u1", slug: "alice", migration: "mig-" + op.ID, commit: commit, pin: pin, started: started, now: 1000000}
+			if scenario == "operator" {
+				operatorRebuildFixture(op, "saved")
+			}
 			if ok, err := s.authorized(t.Context(), f); err != nil || !ok {
 				t.Fatalf("preflight rejected %v", err)
+			}
+			if scenario == "operator" {
+				for _, key := range []string{"source", "builderLease", "returnLease", "durableRecovery", "sharedRebuildRetryOf", "sharedRebuildRetryAuditId"} {
+					input[key] = "unexpected"
+					if ok, _ := s.authorized(t.Context(), f); ok {
+						t.Fatalf("accepted operator with %s", key)
+					}
+					delete(input, key)
+				}
+				for name, field := range map[string]*string{"InputUID": op.InputUID, "GatewayID": op.GatewayID} {
+					prev := *field
+					*field = "other"
+					if ok, _ := s.authorized(t.Context(), f); ok {
+						t.Fatalf("accepted mismatched %s", name)
+					}
+					*field = prev
+				}
+				for _, field := range []**string{&op.CreatedBy, &op.GatewayID, &op.InputUID} {
+					prev := *field
+					*field = nil
+					if ok, _ := s.authorized(t.Context(), f); ok {
+						t.Fatal("accepted incomplete operator identity")
+					}
+					*field = prev
+				}
+			} else if diskless {
+				op.Origin = new(string)
+				*op.Origin = "operator"
+				f.scheduleErr = context.DeadlineExceeded
+				if ok, err := s.authorized(t.Context(), f); err != nil || ok {
+					t.Fatalf("operator diskless preflight allowed=%v err=%v", ok, err)
+				}
+				f.scheduleErr = nil
+				op.Origin = &automatic
 			}
 			rt.Kubernetes["observedAt"] = 1
 			if ok, _ := s.authorized(t.Context(), f); ok {

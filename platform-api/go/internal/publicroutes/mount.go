@@ -14,6 +14,7 @@ type ClusterMountConfig struct {
 	MMRestProxyHandler         http.Handler
 	MattermostMintHandler      http.Handler
 	MattermostTokenHandler     http.Handler
+	StepUpAuthHandler          http.Handler
 	OpenClawTicketHandler      http.Handler
 	AdminHandler               http.Handler
 	UserGatewaysHandler        http.Handler
@@ -54,6 +55,7 @@ func MountClusterRoutes(mux *http.ServeMux, cfg ClusterMountConfig) {
 		mux.Handle("/api/mm/", cfg.MMRestProxyHandler)
 	}
 	mountPrefixed(mux, "/api/auth/mattermost", cfg.MattermostMintHandler)
+	mountPrefixed(mux, "/api/auth/step-up", cfg.StepUpAuthHandler)
 	mountPrefixed(mux, "/api/mattermost", cfg.MattermostTokenHandler)
 	mountPrefixed(mux, "/api/openclaw", cfg.OpenClawTicketHandler)
 	mountPrefixed(mux, "/api/admin", cfg.AdminHandler)

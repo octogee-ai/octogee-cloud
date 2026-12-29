@@ -1,8 +1,6 @@
 node_modules/
 dist/
 /shared/dist
-/core/dist
-/core-testing/dist
 *.tsbuildinfo
 target/
 .env

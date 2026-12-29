@@ -80,6 +80,8 @@ psql -h "$PGHOST" -p "$PGPORT" -X -d openshell_pool_test -f terraform/openshell-
   cd core/go
   export OCTOGEE_METER_TEST_POSTGRES_DSN="postgresql://openshell_pool_app@/openshell_pool_test?host=$PGHOST&sslmode=disable"
   go test -race -count=1 ./openshellproducer ./cmd/openshell-meter
+  OCTOGEE_TEST_POSTGRES_DSN="$OCTOGEE_METER_TEST_POSTGRES_DSN" \
+    go test -race -count=1 -run '^TestAuditClaimSurvivesControllerHandoff$' ./cmd/openshell-pool
 )
 cp "$fixture" "$work/pool/config/pool.json"
 mkdir -p "$work/pool/serving-roots"
@@ -165,6 +167,7 @@ if ! rejected_start "$container_id" 'worker admin pin mismatch'; then
 fi
 swap_routes
 docker start "$container_id"
+ready=false
 for _ in {1..30}; do
   if docker exec "$container_id" /usr/local/bin/openshell-pool ready; then
     # A second controller started inside the running container cannot
@@ -180,6 +183,103 @@ for _ in {1..30}; do
       docker logs "$container_id" >&2
       exit 1
     fi
+    ready=true
+    break
+  fi
+  sleep 1
+done
+if ! "$ready"; then
+  docker logs "$container_id"
+  exit 1
+fi
+docker stop -t 35 "$container_id"
+[[ "$(wait_container "$container_id")" == 0 ]]
+docker rm "$container_id"
+container_id=
+
+# Smoke-test the real sidecar handshake in delivery-only mode. This CI
+# harness shares a PID namespace to avoid privileged volume preparation.
+# Only synthetic identities and empty tmpfs journals exist in this pod.
+# Never install the meter in the controller release image.
+create_owned create --label "fixture-owner=$owner" --pull=never --network none meter:fixture
+meter_id=$(<"$work/created")
+[[ "$meter_id" =~ ^[a-f0-9]{64}$ ]]
+docker cp "$meter_id:/usr/local/bin/openshell-meter" "$work/meter"
+docker rm "$meter_id"
+chmod 0555 "$work/meter"
+mkdir -p "$work/identity"
+cp "$work/serving.crt" "$work/identity/ca.crt"
+issue_pair "$work/identity" clients worker-west clientAuth
+client_pin=$(openssl x509 -in "$work/identity/tls.crt" -outform DER | sha256sum)
+server_pin=$(openssl x509 -in "$work/pool/server/tls.crt" -outform DER | sha256sum)
+admin_pin=$(jq -er .adminPins.west "$work/pool/config/pool.json")
+boot=$(</proc/sys/kernel/random/boot_id)
+jq -e --arg boot "$boot" --arg admin "$admin_pin" --arg client "${client_pin%% *}" '
+  .["pool.json"] | fromjson | select(.trustedRuntime.workerId=="west" and (.trustedRuntime|has("assignment")|not))
+  | .trustedRuntime.bootId=$boot | .adminPins.west=$admin
+  | (.clients[]|select(.role=="worker").sha256)=$client
+' "$fixture.delivery" > "$work/pool/config/pool.json"
+jq -e --arg boot "$boot" --arg server "${server_pin%% *}" '
+  .["meter.json"] | fromjson | select(.observer.sidecar and .observer.readiness and .workerId=="west")
+  | .bootId=$boot | .serverSHA256=$server | .journalDir="/state/meter"
+' "$fixture.delivery" > "$work/identity/meter.json"
+# Stage a simulated interruption after a durable meter append but before
+# delivery. The batch process has no CA, so only the sidecar can deliver.
+jq 'del(.observer) | .caFile="/etc/identity/missing"' "$work/identity/meter.json" > "$work/identity/offline.json"
+psql -X -v ON_ERROR_STOP=1 -d openshell_pool_test <<'SQL'
+INSERT INTO openshell_test.placements(id,body,retry_after) VALUES ('fixture-only',
+  '{"placementId":"fixture-only","tenantId":"owner","builderId":"builder","workerId":"west",
+    "epoch":1,"workspaceId":"workspace","phase":"fenced","realm":"test-west",
+    "reservedAt":"2025-01-01T00:00:00Z","confirmedAt":"2025-01-01T00:00:01Z",
+    "fencedAt":"2025-01-01T00:00:05Z","expiresAt":"2025-01-01T00:01:00Z"}', 'infinity');
+SQL
+jq -n --arg boot "$boot" '[range(1;3) as $i |
+  {version:1,environment:"test",tenantId:"owner",builderId:"builder",workerId:"west",bootId:$boot,
+   placementId:"fixture-only",epoch:1,workloadId:"audit",attemptId:"one",sequence:$i,
+   kind:(if $i==1 then "workload_start" else "workload_stop" end),
+   unixMs:(1735689600000+1000*$i),monotonicMs:(1000*$i)}]' > "$work/expected.json"
+chmod -R a+rX "$work/identity" "$work/pool/config"
+
+create_owned create --label "fixture-owner=$owner" --pull=never --network "$network_id" --ip "$ip" \
+  --user 59244:65532 --cap-drop=ALL --read-only --security-opt=no-new-privileges -e POD_IP="$ip" \
+  -e POD_NODE=worker-node -e EXPECTED_NODE=worker-node \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 \
+  --tmpfs /state/journal:rw,noexec,nosuid,nodev,size=4m,uid=59244,mode=0700 \
+  --tmpfs /state/evidence:rw,noexec,nosuid,nodev,size=4m,uid=59244,mode=0700 \
+  --tmpfs /state/meter:rw,noexec,nosuid,nodev,size=4m,uid=65532,mode=0700 \
+  --tmpfs /run/observer:rw,noexec,nosuid,nodev,size=1m,uid=59244,gid=65532,mode=0750 \
+  --tmpfs /run/meter-ready:ro,noexec,nosuid,nodev,size=1m,mode=0755 \
+  --mount "type=bind,src=$work/socket,dst=$socket,readonly" \
+  --mount "type=bind,src=$work/pool,dst=/etc/pool,readonly" \
+  --mount "type=bind,src=$work/routes,dst=/var/run/openshell,readonly" \
+  --mount "type=bind,src=$work/meter,dst=/meter,readonly" \
+  --mount "type=bind,src=$work/identity,dst=/etc/identity,readonly" \
+  "$image" /etc/pool/config/pool.json
+created_container=$(<"$work/created")
+[[ "$created_container" =~ ^[a-f0-9]{64}$ ]]
+container_id=$created_container
+docker start "$container_id"
+if docker exec -i --user 65532:65532 "$container_id" /meter /etc/identity/offline.json \
+    < "$work/expected.json" > "$work/offline.log" 2>&1; then
+  echo "unexpected delivery without a CA" >&2
+  exit 1
+fi
+grep -Fq 'cannot read TEST meter CA' "$work/offline.log"
+docker exec -d --user 65532:65532 "$container_id" /meter /etc/identity/meter.json
+delivered() {
+  local result
+  result=$(psql -XAt -v ON_ERROR_STOP=1 -d openshell_pool_test -v events="$(cat "$work/expected.json")" <<'SQL'
+SELECT jsonb_agg(body ORDER BY seq) = :'events'::jsonb AND bool_and(NOT excluded)
+FROM openshell_test.usage_events WHERE worker='west';
+SQL
+  ) || return 1
+  [[ "$result" == t ]]
+}
+for _ in {1..30}; do
+  if docker exec "$container_id" /usr/local/bin/openshell-pool ready &&
+     docker exec --user 65532:65532 "$container_id" /meter ready && delivered; then
+    docker stop -t 35 "$container_id"
+    [[ "$(wait_container "$container_id")" == 0 ]]
     exit 0
   fi
   sleep 1

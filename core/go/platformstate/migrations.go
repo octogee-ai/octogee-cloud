@@ -1933,4 +1933,93 @@ CREATE TRIGGER users_openshell_cleanup BEFORE DELETE ON users
   EXECUTE FUNCTION require_openshell_cleanup();
 `,
 	},
+	{
+		Version: 41,
+		Name:    "gateway-turn-capability-keys",
+		SQL: `
+CREATE TABLE gateway_turn_capability_keys (
+  gateway_id     text PRIMARY KEY REFERENCES gateways (gateway_id) ON DELETE CASCADE,
+  kid            text NOT NULL CHECK (kid <> ''),
+  public_key_pem text NOT NULL CHECK (public_key_pem <> ''),
+  updated_at     bigint NOT NULL,
+  revision       bigint NOT NULL DEFAULT nextval('record_revision_seq')
+);
+CREATE TRIGGER gateway_turn_capability_keys_revision BEFORE UPDATE ON gateway_turn_capability_keys
+  FOR EACH ROW EXECUTE FUNCTION bump_revision();
+`,
+	},
+	{
+		Version: 42,
+		Name:    "retired-project-stores",
+		SQL: `
+CREATE TABLE retired_project_stores (
+  uid      text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
+  store_id text NOT NULL,
+  PRIMARY KEY (uid, store_id)
+);
+CREATE TABLE project_store_births (
+  uid        text NOT NULL REFERENCES users (uid) ON DELETE CASCADE,
+  agent_id   text NOT NULL,
+  generation text NOT NULL DEFAULT gen_random_uuid()::text,
+  PRIMARY KEY (uid, agent_id)
+);
+`,
+	},
+	{
+		Version: 43,
+		Name:    "gateway-replay-boundary",
+		SQL: `
+-- Only event fingerprints and timing. Keep the earliest observed time across
+-- API replicas for the full signed delivery window, including clock skew.
+-- A signed event can arrive before gateway resolution completes. Link
+-- the fingerprint to the gateway for cascading deletion once resolved.
+CREATE TABLE gateway_wake_receipts (
+  gateway_id text REFERENCES gateways(gateway_id) ON DELETE CASCADE,
+  event_key bytea NOT NULL,
+  occurred_at_ms bigint NOT NULL,
+  expires_at bigint NOT NULL,
+  PRIMARY KEY (event_key)
+);
+CREATE INDEX gateway_wake_receipts_gateway ON gateway_wake_receipts(gateway_id);
+CREATE INDEX gateway_wake_receipts_expiry ON gateway_wake_receipts(expires_at);
+
+ALTER TABLE gateway_sleep_state ADD COLUMN replay_from_ms bigint;
+-- A legacy controller could be fast at both wake and snapshot commit.
+-- Prefer replaying older posts to dropping posts during preparation.
+UPDATE gateway_sleep_state AS s
+  SET replay_from_ms = GREATEST(1, LEAST(g.created_at, s.last_woke_at,
+    s.last_state_change_at, floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint))
+  FROM gateways AS g WHERE s.gateway_id = g.gateway_id AND s.sleep_state <> 'awake';
+
+-- Older controllers do not write replay_from_ms during a rolling upgrade.
+-- Preserve it across retries, but never across an awake interval.
+CREATE FUNCTION track_gateway_replay_cycle() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+BEGIN
+  -- ResumePreparation holds this transaction lock during the supervisor
+  -- call. Do not wait here while holding the row it needs to finish.
+  IF OLD.sleep_state = 'sleeping_prep' AND
+     (NEW.sleep_state, NEW.sleep_epoch, NEW.transition_owner) IS DISTINCT FROM
+     (OLD.sleep_state, OLD.sleep_epoch, OLD.transition_owner) AND
+     NOT pg_try_advisory_xact_lock(hashtextextended(TG_RELID::text || ':' || OLD.gateway_id, 0)) THEN
+    RAISE EXCEPTION 'sleep preparation in progress' USING ERRCODE = '55P03';
+  END IF;
+  IF NEW.sleep_state = 'awake' THEN
+    NEW.replay_from_ms := NULL;
+  ELSIF OLD.sleep_state = 'awake' AND NEW.sleep_state = 'sleeping_prep' THEN
+    -- Use the same clock as the API's durable wake writer in both directions.
+    NEW.replay_from_ms := floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint;
+    NEW.next_scheduled_wake_at := NULL;
+  ELSIF OLD.sleep_state = 'sleeping_prep' AND NEW.sleep_state = 'sleeping' THEN
+    -- Legacy snapshot commits overwrite the wake recorded during preparation.
+    NEW.next_scheduled_wake_at := LEAST(OLD.next_scheduled_wake_at, NEW.next_scheduled_wake_at);
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER gateway_replay_cycle
+  BEFORE UPDATE OF sleep_state, sleep_epoch, transition_owner ON gateway_sleep_state
+  FOR EACH ROW EXECUTE FUNCTION track_gateway_replay_cycle();
+`,
+	},
 }

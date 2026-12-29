@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
@@ -28,6 +30,7 @@ type GatewaySleepTarget struct {
 type SnapshotRef struct {
 	Driver      string // "gke-pod-snapshot" | "k8s-checkpoint" | "kata-clh" | "noop"
 	ID          string // PodSnapshot name, OCI checkpoint ref, or GCS/NVMe URI
+	UID         string // Optional Kubernetes PodSnapshot metadata.uid for safe deletion retries
 	PayloadHash string
 	Release     int64
 	NodeHint    string
@@ -51,6 +54,35 @@ type SandboxSleepDriver interface {
 	Restore(ctx context.Context, target GatewaySleepTarget, ref SnapshotRef) (WakeResult, error)
 	// DeleteSnapshot removes persisted snapshot artifacts. Must be idempotent when already deleted.
 	DeleteSnapshot(ctx context.Context, target GatewaySleepTarget, ref SnapshotRef) error
+}
+
+// RestoreAnnotationCleaner is optionally implemented by sleep drivers that set
+// a Deployment pod-template restore annotation. Implementations MUST only clear
+// the annotation while the Deployment is scaled to zero (spec.replicas == 0 and
+// zero active pods), and when expectedSnapshotID is non-empty, only when the
+// current annotation matches expectedSnapshotID so delayed calls cannot trigger
+// a rollout on a running pod or erase a newer wake cycle's annotation.
+//
+// ClearRestoreAnnotation returns cleared=true when the expected stale annotation
+// is confirmed absent (removed, already absent, overwritten by a different
+// snapshot ID, or Deployment absent), and cleared=false, err=nil when clearing
+// was deferred because the Deployment still has active replicas or pods.
+type RestoreAnnotationCleaner interface {
+	ClearRestoreAnnotation(ctx context.Context, target GatewaySleepTarget, expectedSnapshotID string) (cleared bool, err error)
+}
+
+// RestoreAnnotationStopper is optionally implemented by sleep drivers that can
+// scale an aborted wake's Deployment back down to zero replicas ONLY when the
+// Deployment pod template still carries expectedSnapshotID (guarded by
+// Deployment UID and resourceVersion preconditions), so a delayed or stale
+// abort cannot scale down a workload owned by a newer wake.
+//
+// StopWorkloadForRestoreAnnotation returns stopped=true when the expected stale
+// restore annotation was observed and the Deployment was scaled to zero with
+// zero active pods, and stopped=false, err=nil when the Deployment is absent or
+// its restore annotation is already cleared or belongs to a different snapshot.
+type RestoreAnnotationStopper interface {
+	StopWorkloadForRestoreAnnotation(ctx context.Context, target GatewaySleepTarget, expectedSnapshotID string) (stopped bool, err error)
 }
 
 // PrepareSleepRequest matches POST /internal/lifecycle/prepare-sleep in docs/sleep-wake-contract.md §3.1.
@@ -131,6 +163,7 @@ type EnvConfig struct {
 	DriverName            string
 	IdleMs                int64
 	SnapshotStorageConfig string
+	SnapshotGCSBucket     string
 	CheckpointEndpoint    string
 }
 
@@ -150,6 +183,7 @@ func ConfigFromLookup(lookup func(string) string) EnvConfig {
 		DriverName:            strings.TrimSpace(lookup("SLEEP_DRIVER")),
 		IdleMs:                idleMs,
 		SnapshotStorageConfig: strings.TrimSpace(lookup("SLEEP_SNAPSHOT_STORAGE_CONFIG")),
+		SnapshotGCSBucket:     strings.TrimSpace(lookup("POD_SNAPSHOT_GCS_BUCKET")),
 		CheckpointEndpoint:    strings.TrimSpace(lookup("SLEEP_CHECKPOINT_ENDPOINT")),
 	}
 }
@@ -165,6 +199,9 @@ func (base EnvConfig) Merge(override EnvConfig) EnvConfig {
 	}
 	if v := strings.TrimSpace(override.SnapshotStorageConfig); v != "" {
 		out.SnapshotStorageConfig = v
+	}
+	if v := strings.TrimSpace(override.SnapshotGCSBucket); v != "" {
+		out.SnapshotGCSBucket = v
 	}
 	if v := strings.TrimSpace(override.CheckpointEndpoint); v != "" {
 		out.CheckpointEndpoint = v
@@ -182,6 +219,7 @@ func NewFromConfig(cfg EnvConfig, client KubeRESTClient, transport kube.HTTPTran
 		return NewGKEPodSnapshotDriver(GKEPodSnapshotConfig{
 			Client:            client,
 			StorageConfigName: cfg.SnapshotStorageConfig,
+			StorageBucket:     cfg.SnapshotGCSBucket,
 		})
 	case K8sCheckpointDriverName:
 		return NewK8sCheckpointDriver(K8sCheckpointConfig{
@@ -192,4 +230,74 @@ func NewFromConfig(cfg EnvConfig, client KubeRESTClient, transport kube.HTTPTran
 	default:
 		return nil, fmt.Errorf("unsupported SLEEP_DRIVER %q (expected %q, %q, or %q)", cfg.DriverName, NoopDriverName, GKEPodSnapshotDriverName, K8sCheckpointDriverName)
 	}
+}
+
+// ReplayClock keeps both ends of the replay window on the same clock,
+// independent of controller wall time and transition lease calculations.
+type ReplayClock interface {
+	DatabaseTime(context.Context) (int64, error)
+}
+
+func PostWake(ctx context.Context, clock ReplayClock, supervisor SupervisorLifecycleClient, origin string, target GatewaySleepTarget, req PostWakeRequest) (PostWakeResponse, error) {
+	at, err := clock.DatabaseTime(ctx)
+	if err != nil {
+		return PostWakeResponse{}, fmt.Errorf("sample replay clock: %w", err)
+	}
+	req.WokeAtMs = max(req.SleptAtMs, at)
+	return supervisor.PostWake(ctx, origin, target, req)
+}
+
+// PreparationLease is read again after a failed freeze. A former owner
+// must not resume the pod even when its subsequent abort would be fenced.
+type PreparationLease struct {
+	Root                *platformstate.GatewayRoot
+	State               *platformstate.GatewaySleepState
+	Owner, GatewayOwner string
+	ReplayThroughMs     int64
+}
+
+func (l PreparationLease) remaining(target GatewaySleepTarget, now int64) time.Duration {
+	r, s := l.Root, l.State
+	if r == nil || r.GatewayID != target.GatewayID || r.GatewayClass != "isolated" || r.DesiredStatus != "running" ||
+		r.RetirementClaim != nil || r.RuntimeRestartFence != nil || r.OwnerUID == nil || *r.OwnerUID != l.GatewayOwner ||
+		r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease || int64(r.DesiredRelease) != target.Release ||
+		s == nil || s.GatewayID != target.GatewayID || s.SleepState != platformstate.SleepStateSleepingPrep ||
+		s.SleepEpoch != target.SleepEpoch || s.TransitionOwner == nil || *s.TransitionOwner != l.Owner ||
+		s.TransitionDeadlineAt == nil || *s.TransitionDeadlineAt <= now {
+		return 0
+	}
+	uid, _ := r.EphemeralWriter["podUid"].(string)
+	if uid != target.PodUID {
+		return 0
+	}
+	return time.Duration(*s.TransitionDeadlineAt-now) * time.Millisecond
+}
+
+// ResumeAfterFailedSleep compensates even if a prepare acknowledgement was
+// lost. If the pod is unreachable or paused, leave the durable transition
+// fenced for the expired-transition reaper instead of advertising readiness.
+func ResumeAfterFailedSleep(ctx context.Context, supervisor SupervisorLifecycleClient, target GatewaySleepTarget, lease PreparationLease, now int64, posts map[string]string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	remaining := lease.remaining(target, now)
+	if remaining <= 0 {
+		return errors.New("sleep preparation no longer owned or gateway no longer running")
+	}
+	if supervisor == nil {
+		return nil
+	}
+	recovery, cancel := context.WithTimeout(ctx, min(remaining, 30*time.Second))
+	defer cancel()
+	result, err := supervisor.PostWake(recovery, target.PreviousOrigin, target, PostWakeRequest{
+		Epoch: target.SleepEpoch, GatewayID: target.GatewayID, WakeMode: target.WakeMode,
+		SleptAtMs: lease.State.ReplayFrom(), WokeAtMs: max(lease.State.ReplayFrom(), lease.ReplayThroughMs), LastSeenPostByChannel: posts,
+	})
+	if err != nil {
+		return err
+	}
+	if !result.Ready || result.Epoch != target.SleepEpoch {
+		return errors.New("supervisor did not confirm recovery of this sleep attempt")
+	}
+	return recovery.Err()
 }

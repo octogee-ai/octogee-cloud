@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -266,30 +267,112 @@ func TestGatewayRPCClientReconnectsTransparentlyAfterDisconnect(t *testing.T) {
 	}
 }
 
-func TestActiveSessionsAsksTheGatewayForLiveWorkOnly(t *testing.T) {
+func answeringGateway(t *testing.T, answer func(method string, params map[string]any) any) GatewayRPCClient {
+	t.Helper()
 	id, err := LoadOrCreateDeviceIdentity(filepath.Join(t.TempDir(), "device.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var payload any
-	var requested map[string]any
 	rpc := NewGatewayRPCClient(GatewayRPCOptions{
 		URL:      "ws://pipe.local:18789",
-		Token:    "tok-active",
+		Token:    "tok-answer",
 		Identity: &id,
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
 			c, s := net.Pipe()
 			go serveConcurrentMockGatewayWS(s, func(method string, params map[string]any) (bool, any, string, bool) {
-				if method != "sessions.list" {
-					return false, nil, "unexpected " + method, false
-				}
-				requested = params
-				return true, payload, "", false
+				payload := answer(method, params)
+				return payload != nil, payload, "unexpected " + method, false
 			})
 			return c, nil
 		},
 	})
-	defer func() { _ = rpc.Close() }()
+	t.Cleanup(func() { _ = rpc.Close() })
+	return rpc
+}
+
+func TestAgentMovesAcceptOnlyCompleteStorePreservingReceipts(t *testing.T) {
+	type obj = map[string]any
+	const coach, project = "octogee-alice-coach", "octogee-alice-proj-web-coach"
+	specs := []GatewayRetainedAgentSpec{
+		{AgentID: coach, Name: "Coach", Workspace: "/customers/alice", StoreID: "store-a", Schema: "alice_coach"},
+		{AgentID: project, Name: "Web", Workspace: "/customers/alice/projects/web", StoreID: "store-b", Schema: "alice_web"},
+	}
+	detached := func(id string, changes obj) obj {
+		receipt := obj{"ok": true, "agentId": id, "removedBindings": 1, "removed": []any{}, "failed": []any{}}
+		maps.Copy(receipt, changes)
+		return receipt
+	}
+	restored := func(spec GatewayRetainedAgentSpec, changes obj) obj {
+		receipt := obj{"agentId": spec.AgentID, "name": spec.Name, "workspace": spec.Workspace, "storeId": spec.StoreID, "schema": spec.Schema, "agentDir": "/agents/" + spec.AgentID}
+		maps.Copy(receipt, changes)
+		return receipt
+	}
+	var payload any
+	var asked obj
+	rpc := answeringGateway(t, func(method string, params obj) any {
+		asked = obj{method: params}
+		return payload
+	})
+	one := func() error { return rpc.AgentsDetach(t.Context(), coach) }
+	many := func() error { return rpc.AgentsDetachMany(t.Context(), []string{coach, project}) }
+	restore := func() error { _, err := rpc.AgentsRestoreMany(t.Context(), specs); return err }
+	batch := func(results ...any) obj { return obj{"ok": true, "results": results} }
+	roster := func(agents ...any) obj { return obj{"ok": true, "reloadApplied": true, "agents": agents} }
+	failure := []any{obj{"path": "/state/agent.sqlite", "reason": "held"}}
+	for _, tc := range []struct {
+		name    string
+		call    func() error
+		payload any
+		ok      bool
+	}{
+		{"detached", one, detached(coach, nil), true},
+		{"detached with an explicit clean purge", one, detached(coach, obj{"purgeFailed": false}), true},
+		{"session store purge failed", one, detached(coach, obj{"purgeFailed": true}), false},
+		{"unreadable purge result", one, detached(coach, obj{"purgeFailed": "false"}), false},
+		{"cleanup failed", one, detached(coach, obj{"failed": failure}), false},
+		{"unreadable cleanup result", one, detached(coach, obj{"failed": "none"}), false},
+		{"store removed", one, detached(coach, obj{"removed": failure}), false},
+		{"another agent", one, detached(project, nil), false},
+		{"no cleanup report", one, obj{"ok": true, "agentId": coach}, false},
+
+		{"batch detached", many, batch(detached(coach, nil), detached(project, nil)), true},
+		{"batch purge failed", many, batch(detached(coach, nil), detached(project, obj{"purgeFailed": true})), false},
+		{"batch cleanup failed", many, batch(detached(coach, nil), detached(project, obj{"failed": failure})), false},
+		{"batch store removed", many, batch(detached(coach, nil), detached(project, obj{"removed": failure})), false},
+		{"batch agent refused", many, batch(detached(coach, nil), detached(project, obj{"ok": false})), false},
+		{"batch agent repeated", many, batch(detached(coach, nil), detached(coach, nil)), false},
+		{"batch agent missing", many, batch(detached(coach, nil)), false},
+
+		{"restored in any order", restore, roster(restored(specs[1], nil), restored(specs[0], nil)), true},
+		{"restored on another store", restore, roster(restored(specs[0], nil), restored(specs[1], obj{"storeId": "store-c"})), false},
+		{"restored on another schema", restore, roster(restored(specs[0], nil), restored(specs[1], obj{"schema": "bob_web"})), false},
+		{"restored in another workspace", restore, roster(restored(specs[0], obj{"workspace": "/customers/bob"}), restored(specs[1], nil)), false},
+		{"restored one agent twice", restore, roster(restored(specs[0], nil), restored(specs[0], nil)), false},
+		{"restored but not applied", restore, obj{"ok": true, "agents": []any{restored(specs[0], nil), restored(specs[1], nil)}}, false},
+	} {
+		payload = tc.payload
+		err := tc.call()
+		var wire *OpenclawWireError
+		if tc.ok && err != nil || !tc.ok && (!errors.As(err, &wire) || wire.Code != "invalid-response") {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+	payload = detached(coach, nil)
+	if err := one(); err != nil || !reflect.DeepEqual(asked, obj{"agents.detach": obj{"agentId": coach}}) {
+		t.Fatalf("detach asked for %v: %v", asked, err)
+	}
+}
+
+func TestActiveSessionsAsksTheGatewayForLiveWorkOnly(t *testing.T) {
+	var payload any
+	var requested map[string]any
+	rpc := answeringGateway(t, func(method string, params map[string]any) any {
+		if method != "sessions.list" {
+			return nil
+		}
+		requested = params
+		return payload
+	})
 
 	payload = map[string]any{"sessions": []any{map[string]any{"key": "agent:a:main", "agentId": "a", "hasActiveRun": true}}}
 	active, err := rpc.ActiveSessions(context.Background(), "a")

@@ -91,6 +91,7 @@ func TestPostgresOperatorMigrationQueuesOneMoveToAReadyGateway(t *testing.T) {
 	}{
 		{"non-string target", `{"to":42}`, 400},
 		{"no target", `{}`, 400},
+		{"retained-pod transfer", `{"to":"shared-to","sourceTransfer":"retained-pod"}`, 400},
 		{"unregistered target", `{"to":"shared-bogus"}`, 404},
 		{"target not ready", `{"to":"shared-booting"}`, 409},
 		{"target is the current gateway", `{"to":"shared-from"}`, 409},
@@ -132,24 +133,40 @@ func TestPostgresUnassignClearsOnlyASettledAssignment(t *testing.T) {
 	p.user("uid-fern", "fern", "shared-home", nil)
 	p.user("uid-gail", "gail", "", nil)
 	p.operation("op-mig-fern", placementRow{"kind": "migrate-user", "status": "running", "createdAt": 1, "inputUid": "uid-fern", "input": placementRow{"uid": "uid-fern", "toGatewayId": "shared-next"}})
+	fenced := []string{"uid-fern"}
+	for _, status := range []string{"failed", "succeeded"} {
+		uid := "uid-" + status
+		p.user(uid, status, "shared-home", nil)
+		p.operation("op-"+status, placementRow{"kind": "migrate-user", "status": status, "createdAt": 1, "inputUid": uid, "input": placementRow{"uid": uid}})
+		p.check(p.db.Users.SetFence(ctx, uid, "restoreFence", placementRow{"operationId": "op-" + status, "phase": "dispatched"}, "absent"))
+		fenced = append(fenced, uid)
+	}
 	for _, tc := range []struct {
-		uid  string
-		want int
-		op   any
-	}{{"uid-ghost", 404, nil}, {"uid-gail", 409, nil}, {"uid-fern", 409, "op-mig-fern"}} {
+		uid        string
+		want       int
+		op, reason any
+	}{
+		{"uid-ghost", 404, nil, nil},
+		{"uid-gail", 409, nil, nil},
+		{"uid-fern", 409, "op-mig-fern", nil},
+		{"uid-failed", 409, nil, "restore-in-progress"},
+		{"uid-succeeded", 409, nil, "restore-in-progress"},
+	} {
 		t.Run(tc.uid, func(t *testing.T) {
 			status, body := p.call("POST", "/users/"+tc.uid+"/unassign", `{}`)
-			if status != tc.want || body["operationId"] != tc.op {
+			if status != tc.want || body["operationId"] != tc.op || body["reasonCode"] != tc.reason {
 				t.Fatalf("%d %v", status, body)
 			}
 		})
 	}
-	fern, err := p.db.Users.Get(ctx, "uid-fern")
-	p.check(err)
-	kept, err := p.db.Gateways.GetAssignment(ctx, "shared-home", "uid-fern")
-	p.check(err)
-	if fern.Gateway == nil || fern.Gateway.GatewayID != "shared-home" || kept == nil {
-		t.Fatal("unassign during a migration changed the placement")
+	for _, uid := range fenced {
+		user, err := p.db.Users.Get(ctx, uid)
+		p.check(err)
+		kept, err := p.db.Gateways.GetAssignment(ctx, "shared-home", uid)
+		p.check(err)
+		if user.Gateway == nil || user.Gateway.GatewayID != "shared-home" || kept == nil {
+			t.Errorf("refused unassign changed the placement of %s", uid)
+		}
 	}
 	status, body := p.call("POST", "/users/uid-erin/unassign", `{}`)
 	if status != 200 || body["uid"] != "uid-erin" || body["unassignedFrom"] != "shared-home" {
@@ -324,19 +341,25 @@ func TestPostgresOperatorParkWaitsForAMoveInFlight(t *testing.T) {
 			p.lease("uid-kai", placementRow{"leaseId": "lease-kai", "generation": 1, "status": status, "targetGatewayId": "isolated-kai", "sourceGatewayId": "shared-home"})
 		}
 	}
+	restoring := func(p *userPlacementPort) {
+		p.check(p.db.Users.SetFence(p.t.Context(), "uid-kai", "restoreFence", placementRow{"operationId": "op-move", "phase": "dispatched"}, "absent"))
+	}
+	const moving, restore = "migration-in-flight", "restore-in-progress"
 	for _, tc := range []struct {
 		name, gateway string
 		setup         []func(*userPlacementPort)
-		refused       bool
+		refusal       string
 	}{
-		{"a pending move", "shared-home", []func(*userPlacementPort){move("op-move", "pending", "shared-home", "shared-next")}, true},
-		{"a running move", "shared-home", []func(*userPlacementPort){move("op-move", "running", "shared-home", "shared-next")}, true},
-		{"an isolated activation", "shared-home", []func(*userPlacementPort){lease("activating"), move("builder-activate-isolated-kai-g1", "running", "shared-home", "isolated-kai")}, true},
-		{"an isolated return", "isolated-kai", []func(*userPlacementPort){lease("returning"), move("builder-return-isolated-kai-g1", "pending", "isolated-kai", "shared-home")}, true},
-		{"no move on a shared gateway", "shared-home", nil, false},
-		{"no move on the owner's isolated gateway", "isolated-kai", []func(*userPlacementPort){lease("active")}, false},
-		{"a finished move", "shared-home", []func(*userPlacementPort){move("op-move", "succeeded", "shared-next", "shared-home")}, false},
-		{"a failed move", "shared-home", []func(*userPlacementPort){move("op-move", "failed", "shared-home", "shared-next")}, false},
+		{"a pending move", "shared-home", []func(*userPlacementPort){move("op-move", "pending", "shared-home", "shared-next")}, moving},
+		{"a running move", "shared-home", []func(*userPlacementPort){move("op-move", "running", "shared-home", "shared-next")}, moving},
+		{"an isolated activation", "shared-home", []func(*userPlacementPort){lease("activating"), move("builder-activate-isolated-kai-g1", "running", "shared-home", "isolated-kai")}, moving},
+		{"an isolated return", "isolated-kai", []func(*userPlacementPort){lease("returning"), move("builder-return-isolated-kai-g1", "pending", "isolated-kai", "shared-home")}, moving},
+		{"no move on a shared gateway", "shared-home", nil, ""},
+		{"no move on the owner's isolated gateway", "isolated-kai", []func(*userPlacementPort){lease("active")}, ""},
+		{"a finished move", "shared-home", []func(*userPlacementPort){move("op-move", "succeeded", "shared-next", "shared-home")}, ""},
+		{"a failed move", "shared-home", []func(*userPlacementPort){move("op-move", "failed", "shared-home", "shared-next")}, ""},
+		{"a failed move whose restore is unsettled", "shared-home", []func(*userPlacementPort){move("op-move", "failed", "shared-home", "shared-next"), restoring}, restore},
+		{"a finished move whose restore is unsettled", "shared-home", []func(*userPlacementPort){move("op-move", "succeeded", "shared-next", "shared-home"), restoring}, restore},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newUserPlacementPort(t)
@@ -355,8 +378,8 @@ func TestPostgresOperatorParkWaitsForAMoveInFlight(t *testing.T) {
 			p.check(err)
 			kept, err := p.db.Gateways.GetAssignment(ctx, tc.gateway, "uid-kai")
 			p.check(err)
-			if tc.refused {
-				if status != 409 || body["code"] != "precondition-failed" || body["reasonCode"] != "migration-in-flight" {
+			if tc.refusal != "" {
+				if status != 409 || body["code"] != "precondition-failed" || body["reasonCode"] != tc.refusal {
 					t.Fatalf("%d %v", status, body)
 				}
 				if after.Revision != before.Revision || kept == nil || kept.State != "serving" || !reflect.DeepEqual(after.ActivationLease, before.ActivationLease) {
@@ -369,4 +392,82 @@ func TestPostgresOperatorParkWaitsForAMoveInFlight(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPostgresFirstPlacementRefusesASignupOrGatewayThatIsNotFree(t *testing.T) {
+	const uid, target = "uid-new", "shared-target"
+	path := "/users/" + uid + "/first-placement"
+	place := func(p *userPlacementPort, limit string) (int, map[string]any) {
+		return p.call("POST", path, `{"gatewayId":"`+target+`","slug":"newcomer","expectedTargetUsersAtMost":`+limit+`}`)
+	}
+	seat := func(p *userPlacementPort, gateway string, names ...string) {
+		for _, name := range names {
+			p.user("uid-"+name, name, gateway, nil)
+		}
+	}
+	lease := func(status string) placementRow {
+		return placementRow{"leaseId": "lease-1", "generation": 1, "status": status, "cause": "run-start", "builderSlug": "newcomer", "entitlementTier": "default", "sizingTier": "s", "requestedAt": 1}
+	}
+	for _, tc := range []struct {
+		name, limit, reason string
+		change              func(*userPlacementPort)
+	}{
+		{"held by an operator", "0", "initial-placement-blocked", func(p *userPlacementPort) {
+			p.check(p.db.Users.Patch(t.Context(), uid, placementRow{"openclaw": placementRow{"managedBy": "operator"}}, nil))
+		}},
+		{"active lease", "0", "initial-placement-blocked", func(p *userPlacementPort) { p.lease(uid, lease("active")) }},
+		{"migration fence", "0", "initial-placement-blocked", func(p *userPlacementPort) {
+			p.check(p.db.Users.SetFence(t.Context(), uid, "migration", placementRow{"operationId": "move-1"}, "absent"))
+		}},
+		{"operation in flight", "0", "initial-placement-blocked", func(p *userPlacementPort) {
+			p.operation("move-1", placementRow{"kind": "migrate-user", "status": "pending", "createdAt": 1, "inputUid": uid, "input": placementRow{"uid": uid}})
+		}},
+		{"own isolated gateway", "0", "initial-placement-blocked", func(p *userPlacementPort) { p.isolated("builder-new", uid, "newcomer", nil) }},
+		{"assigned to another gateway", "0", "assigned-elsewhere", func(p *userPlacementPort) { p.assignment("shared-other", uid, "newcomer", "serving", 0) }},
+		{"load grew after selection", "0", "gateway-load-changed", func(p *userPlacementPort) { seat(p, target, "bob") }},
+		{"user moving in", "0", "gateway-load-changed", func(p *userPlacementPort) {
+			seat(p, "shared-other", "bob")
+			p.operation("move-in", placementRow{"kind": "migrate-user", "status": "pending", "createdAt": 1, "inputUid": "uid-bob", "input": placementRow{"uid": "uid-bob", "toGatewayId": target}})
+		}},
+		{"full whatever load the caller allows", "100", "gateway-at-capacity", func(p *userPlacementPort) {
+			p.check(p.db.Config.PatchOrchestrator(t.Context(), placementRow{"sharedGatewayAutoscaling": placementRow{"enabled": true, "buildersPerGateway": 2}}, ""))
+			seat(p, target, "bob", "cora")
+		}},
+		{"target being drained", "0", "gateway-not-ready", func(p *userPlacementPort) {
+			p.check(p.db.Gateways.PatchRoot(t.Context(), target, placementRow{"desiredStatus": "draining"}, nil))
+		}},
+		{"old Kubernetes reading", "0", "gateway-not-ready", func(p *userPlacementPort) {
+			p.check(p.db.FleetRegistry.Patch(t.Context(), target, placementRow{"kubernetes": placementRow{"status": "ready", "observedAt": p.now - 200_000, "totalPods": 1, "readyPods": 1}}, nil))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newUserPlacementPort(t)
+			p.placeable(target)
+			p.root("shared-other", nil)
+			p.user(uid, "newcomer", "", nil)
+			tc.change(p)
+			before, err := p.db.Users.Get(t.Context(), uid)
+			p.check(err)
+			status, body := place(p, tc.limit)
+			if status != 409 || body["code"] != "precondition-failed" || body["reasonCode"] != tc.reason {
+				t.Errorf("%d %v", status, body)
+			}
+			after, err := p.db.Users.Get(t.Context(), uid)
+			p.check(err)
+			seat, err := p.db.Gateways.GetAssignment(t.Context(), target, uid)
+			p.check(err)
+			if seat != nil || !reflect.DeepEqual(before, after) {
+				t.Errorf("a refused signup was placed: %+v", seat)
+			}
+		})
+	}
+	t.Run("free signup", func(t *testing.T) {
+		p := newUserPlacementPort(t)
+		p.placeable(target)
+		p.user(uid, "newcomer", "", nil)
+		p.lease(uid, lease("parked"))
+		if status, body := place(p, "0"); status != 202 || body["outcome"] != "assigned" {
+			t.Errorf("%d %v", status, body)
+		}
+	})
 }

@@ -50,7 +50,7 @@ func (r *rebuildRun) initialConfig(ctx context.Context) ([2]int64, error) {
 	var proof [2]int64
 	err := r.tx(ctx, func(tx *platformstate.Store) error {
 		u := r.u
-		if !u.Admitted || u.CreatedAt == nil || u.Provisioning.StartedAt == nil || u.Provisioning.GitCreatedAt == nil || *u.CreatedAt <= 0 || *u.CreatedAt > *u.Provisioning.StartedAt || *u.Provisioning.StartedAt > *u.Provisioning.GitCreatedAt || u.ActivationLease["targetGatewayId"] != nil || u.ActivationLease["status"] != nil && u.ActivationLease["status"] != "parked" || u.Fences.PendingNativeSchedulerRetirement != nil || !initialConfigSharedSlot.MatchString(r.from) {
+		if !u.Admitted || u.CreatedAt == nil || u.Provisioning.StartedAt == nil || u.Provisioning.GitCreatedAt == nil || *u.CreatedAt <= 0 || *u.CreatedAt > *u.Provisioning.StartedAt || *u.Provisioning.StartedAt > *u.Provisioning.GitCreatedAt || u.ActivationLease["targetGatewayId"] != nil || !migration.SharedLeaseAllowsSharedMove(u.ActivationLease, r.from, r.epoch) || u.Fences.PendingNativeSchedulerRetirement != nil || !initialConfigSharedSlot.MatchString(r.from) {
 			return nil
 		}
 		h := u.Home

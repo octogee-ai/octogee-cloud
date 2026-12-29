@@ -409,6 +409,18 @@ func TestCollectionPair(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := RunOwner(ctx, cfg, evidence, f, func(live context.Context, o *Owner) error {
+			// After replay starts, the same connection must acknowledge a fresh
+			// keepalive before the owner can dispatch additional work.
+			for !IntakeReady(ready) {
+				select {
+				case <-live.Done():
+					return live.Err()
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			if !ProbeMeter(live, ready) {
+				return errors.New("meter did not confirm the current owner")
+			}
 			for _, a := range f.log[2:] {
 				if err := confirm(o, a); err != nil {
 					return err
@@ -470,5 +482,51 @@ func TestCollectionPair(t *testing.T) {
 		}
 	default:
 		t.Fatal("unexpected UID")
+	}
+}
+
+// Let the reader, not the watcher, initiate shutdown. A failed checkpoint
+// wakes the tail immediately and may win the race to cancel the dispatcher.
+func TestLiveLifecycleWatcherCause(t *testing.T) {
+	for _, shutdown := range []error{nil, context.Canceled, errors.New("controller ownership lost")} {
+		f, cfg, start, _ := ownerEdges(t)
+		cfg.JournalDir = privateDir(t)
+		cfg.Socket = filepath.Join(privateDir(t), "socket")
+		cfg.MeterUID = 65532
+		if os.Geteuid() == 65532 {
+			cfg.MeterUID = 59244
+		}
+		evidence := privateDir(t)
+		limit, end := context.WithTimeout(t.Context(), 5*time.Second)
+		ctx, stop := context.WithCancelCause(limit)
+		want := shutdown
+		if want == nil {
+			want = errStorage
+		}
+		var observed error
+		err := RunOwner(ctx, cfg, evidence, f, func(live context.Context, o *Owner) error {
+			if shutdown != nil {
+				stop(shutdown)
+			} else {
+				event, err := o.Witness(start)
+				if err != nil {
+					return err
+				}
+				if err := os.Mkdir(filepath.Join(evidence, ledgerScratch), 0700); err != nil {
+					return err
+				}
+				if err := o.Confirm(live, event); !errors.Is(err, errStorage) {
+					return errors.New("checkpoint failure not observed")
+				}
+			}
+			<-live.Done()
+			observed = context.Cause(live)
+			return observed
+		})
+		stop(nil)
+		end()
+		if !errors.Is(err, want) || !errors.Is(observed, want) {
+			t.Fatalf("shutdown=%v: watcher saw %v, owner returned %v, want %v", shutdown, observed, err, want)
+		}
 	}
 }

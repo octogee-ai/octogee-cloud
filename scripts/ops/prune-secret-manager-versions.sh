@@ -78,7 +78,7 @@ if ! gcloud secrets list --project="${PROJECT_ID}" --format=json >"${SECRETS_FIL
   exit 1
 fi
 
-while IFS= read -r secret_json; do
+while IFS= read -r secret_json <&3; do
   secret_name="$(jq -r '.name | split("/") | last' <<<"${secret_json}")"
   case "${secret_name}" in
     byok-*|byosub-*|gateway-model-key-*)
@@ -138,13 +138,13 @@ while IFS= read -r secret_json; do
     ' >"${entry_file}"
   jq --slurpfile entry "${entry_file}" '. + [$entry[0]]' "${CANDIDATES_FILE}" >"${next_file}"
   mv "${next_file}" "${CANDIDATES_FILE}"
-done < <(jq -c 'sort_by(.name)[]' "${SECRETS_FILE}")
+done 3< <(jq -c 'sort_by(.name)[]' "${SECRETS_FILE}")
 
 MODE="dry-run"
 DESTROYED_VERSIONS=0
 if [[ "${APPLY}" == "true" ]]; then
   MODE="apply"
-  while IFS=$'\t' read -r secret_name version; do
+  while IFS=$'\t' read -r secret_name version <&3; do
     if ! gcloud secrets versions destroy "${version}" \
       --secret="${secret_name}" \
       --project="${PROJECT_ID}" \
@@ -154,9 +154,9 @@ if [[ "${APPLY}" == "true" ]]; then
       exit 1
     fi
     DESTROYED_VERSIONS=$((DESTROYED_VERSIONS + 1))
-  done < <(jq -r '.[] | .secret as $secret | .versions[] | [$secret, .version] | @tsv' "${CANDIDATES_FILE}")
+  done 3< <(jq -r '.[] | .secret as $secret | .versions[] | [$secret, .version] | @tsv' "${CANDIDATES_FILE}")
 
-  while IFS=$'\t' read -r secret_name kept_version; do
+  while IFS=$'\t' read -r secret_name kept_version <&3; do
     verify_file="${TEMP_DIR}/${secret_name}-verify.json"
     if ! gcloud secrets versions list "${secret_name}" --project="${PROJECT_ID}" --format=json >"${verify_file}"; then
       echo "Failed to verify pruned versions for ${PROJECT_ID}/${secret_name}" >&2
@@ -177,7 +177,7 @@ if [[ "${APPLY}" == "true" ]]; then
       echo "Secret version destruction did not verify for ${PROJECT_ID}/${secret_name}" >&2
       exit 1
     fi
-  done < <(jq -r '.[] | [.secret, .keptVersion] | @tsv' "${CANDIDATES_FILE}")
+  done 3< <(jq -r '.[] | [.secret, .keptVersion] | @tsv' "${CANDIDATES_FILE}")
 fi
 
 GENERATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"

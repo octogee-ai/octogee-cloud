@@ -1,7 +1,5 @@
 packages:
   - shared
-  - core
-  - core-testing
   - platform-api
   - llm-broker
   - fleet-controller
@@ -13,8 +11,8 @@ packages:
   - npm-cache-proxy
   - vm-gateway-agent
   - scripts
-  - tests
   - gateway/extensions/platform/*
+  - gateway/bundled-extensions/*
 
 supportedArchitectures:
   os:

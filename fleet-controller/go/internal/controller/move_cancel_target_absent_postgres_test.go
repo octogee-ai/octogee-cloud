@@ -282,6 +282,297 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		}
 	}
 
+	drainedBuilder := func(t *testing.T, phase string) *absentTargetMove {
+		t.Helper()
+		db := setup(t)
+		a := newIsolatedActivation(t, db, 80, "gce-vm")
+		m := wire(a)
+		src, err := m.d.movePod(ctx, a.from)
+		check(err)
+		a.stopAt = phase
+		a.replying = phase == "resume-busy-source"
+		if err := a.moveFrom("fleet", src, isolatedPod("dst", "10.0.0.2")).Run(ctx, a.load()); !errors.Is(err, errStopMove) {
+			t.Fatal("did not reach final drain", err)
+		}
+		rt, err := db.FleetRegistry.Get(ctx, a.to)
+		check(err)
+		home := rt.VMHome
+		if home == nil {
+			home = map[string]any{}
+		}
+		home["idleSleep"] = map[string]any{"epoch": 10}
+		check(db.FleetRegistry.Patch(ctx, a.to, map[string]any{"vmHome": home}, nil))
+		return m
+	}
+
+	t.Run("paused target cannot inherit a stale wake", func(t *testing.T) {
+		m := drainedBuilder(t, "final-sync-state")
+		paused, discovered := false, false
+		m.cluster.onList = func(id string) { discovered = true }
+		m.cluster.onGet = func(name string) {
+			if name == "fleet" && !paused {
+				check(m.db.Gateways.PatchRoot(ctx, m.to, map[string]any{"desiredStatus": "paused"}, nil))
+				paused = true
+			}
+		}
+		err := m.d.sharedMove(ctx, m.load())
+		rt, getErr := m.db.FleetRegistry.Get(ctx, m.to)
+		check(getErr)
+		if err == nil || !paused || nestedMap(rt.VMHome, "idleSleep")["wakeRequestedAt"] != nil {
+			t.Fatal("stale move requested wake after pause", err, paused, rt.VMHome)
+		}
+		if discovered {
+			t.Fatal("continued source discovery after placement changed")
+		}
+	})
+
+	for _, tc := range []struct{ phase, action string }{{"quiesce-source", "quiesce"}, {"remove-schedules", "schedules"}} {
+		t.Run("recovery waits for "+tc.phase, func(t *testing.T) {
+			m := drainedBuilder(t, tc.phase)
+			rt, err := m.db.FleetRegistry.Get(ctx, m.to)
+			check(err)
+			delete(rt.VMHome, "idleSleep")
+			check(m.db.FleetRegistry.Patch(ctx, m.to, map[string]any{"vmHome": rt.VMHome}, nil))
+			src, err := m.d.movePod(ctx, m.from)
+			check(err)
+			first := m.moveFrom("fleet", src, isolatedPod("dst", "10.0.0.2"))
+			observed := false
+			// The first worker has sent the request, but the supervisor has
+			// not yet stopped chat or removed the schedules.
+			first.Worker.Client = &surge.SurgeRuntimeClient{PrivateKey: m.client.PrivateKey, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+				if !observed && strings.HasPrefix(req.URL.Path, "/"+tc.action+"/") {
+					observed = true
+					rt.VMHome["idleSleep"] = map[string]any{"epoch": 10}
+					check(m.db.FleetRegistry.Patch(ctx, m.to, map[string]any{"vmHome": rt.VMHome}, nil))
+					err := m.d.sharedMove(ctx, m.load())
+					if !errors.Is(err, migration.ErrWakePending) || !isDependencyWait(err) || m.sends["resume"] != 0 || m.sends["restore"] != 0 {
+						t.Errorf("recovery overtook %s: %v %v", tc.phase, err, m.sends)
+					}
+					if tc.action == "quiesce" {
+						m.stopAt = "remove-schedules"
+					} else {
+						m.stopAt = "flush-source"
+					}
+				}
+				return m.serve(req)
+			})}
+			_ = first.Run(ctx, m.load())
+			if !observed {
+				t.Fatal("source mutation never reached supervisor")
+			}
+			if err := m.d.sharedMove(ctx, m.load()); !errors.Is(err, migration.ErrWakePending) {
+				t.Fatal(err)
+			}
+			if owner, serving := m.served(); !serving || owner != m.from || m.sends["resume"] != 1 || m.sends["restore"] != 1 {
+				t.Fatal("did not restore Shared after the outstanding mutation", owner, m.sends)
+			}
+		})
+	}
+
+	t.Run("schedule restore holds the transfer until commit", func(t *testing.T) {
+		m := drainedBuilder(t, "final-sync-state")
+		checked := false
+		m.cluster.onList = func(id string) {
+			if id != m.from || m.sends["restore"] != 1 || checked {
+				return
+			}
+			checked = true
+			// A second worker cannot complete the restore and allow the
+			// user to delete jobs while the first restore is still in flight.
+			var uid string
+			err := m.db.Pool().QueryRow(ctx, "SELECT uid FROM "+m.db.Schema()+".schedule_transfers WHERE uid=$1 AND migration_id=$2 FOR UPDATE NOWAIT", m.uid, "mig-"+m.id).Scan(&uid)
+			if platformstate.SQLState(err) != "55P03" {
+				t.Errorf("concurrent worker can complete the restore before commit: %q %v", uid, err)
+			}
+		}
+		if err := m.d.sharedMove(ctx, m.load()); !errors.Is(err, migration.ErrWakePending) || !checked {
+			t.Fatal("missed restore", err, m.sends)
+		}
+		if err := m.d.sharedMove(ctx, m.load()); !errors.Is(err, migration.ErrWakePending) || m.sends["restore"] != 1 {
+			t.Fatal("stale worker reapplied restored schedules", err, m.sends)
+		}
+	})
+
+	t.Run("resume Shared after a busy final drain while the guest sleeps", func(t *testing.T) {
+		m := drainedBuilder(t, "resume-busy-source")
+		for range 2 {
+			if err := m.d.sharedMove(ctx, m.load()); !errors.Is(err, migration.ErrWakePending) {
+				t.Fatal(err)
+			}
+			if owner, serving := m.served(); !serving || owner != m.from || m.sends["resume"] != 1 || m.sends["restore"] != 0 || migration.RollingBack(m.load()) {
+				t.Fatal("busy reply should keep its pending move", owner, m.sends)
+			}
+		}
+	})
+
+	for _, change := range []string{"paused", "reassigned"} {
+		t.Run("no pod wake after target "+change+" during discovery", func(t *testing.T) {
+			db := setup(t)
+			m := wire(activation(t, db, "pre-sync-state"))
+			_, err := db.SleepState.EnsureAwake(ctx, m.to, "gke-pod-snapshot", "", 1)
+			check(err)
+			epoch, err := db.SleepState.BeginSleepPrep(ctx, m.to, "fleet", 10, 100)
+			check(err)
+			check(db.SleepState.CommitSleeping(ctx, m.to, epoch, "snap", "hash", 1, nil, nil, 20))
+			changed := false
+			m.cluster.onList = func(id string) {
+				if changed || id != m.from {
+					return
+				}
+				patch := map[string]any{"desiredStatus": "paused"}
+				if change == "reassigned" {
+					patch = map[string]any{"ownerUid": "other-user", "builderSlug": "other-builder", "allocation": map[string]any{"leaseId": "another-lease", "generation": 2, "claimedByUid": "other-user"}}
+				}
+				check(db.Gateways.PatchRoot(ctx, m.to, patch, nil))
+				changed = true
+			}
+			wakes := 0
+			m.d.wakeGateway = func(context.Context, string, string) error { wakes++; return errors.New("unexpected stale wake") }
+			if err := m.d.sharedMove(ctx, m.load()); err == nil || !changed || wakes != 0 {
+				t.Fatalf("changed=%v stale wake calls=%d err=%v", changed, wakes, err)
+			}
+		})
+	}
+
+	for _, source := range []string{"missing", "replaced", "unchanged"} {
+		t.Run("pod wake despite Shared source "+source, func(t *testing.T) {
+			db := setup(t)
+			a := newIsolatedActivation(t, db, 1, "cluster")
+			check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: a.to, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact)}))
+			m := wire(a)
+			src, err := m.d.movePod(ctx, a.from)
+			check(err)
+			a.stopAt = "final-sync-state"
+			if err := a.moveFrom("fleet", src, isolatedPod("dst", "10.0.0.2")).Run(ctx, a.load()); !errors.Is(err, errStopMove) {
+				t.Fatal("drain", err)
+			}
+			switch source {
+			case "missing":
+				delete(m.cluster.pods, m.from)
+			case "replaced":
+				m.cluster.pods[m.from] = []map[string]any{clusterPod(m.from, "replacement", "10.0.0.7", "Running", absentTargetImage("octogee-gateway"), true, false)}
+			}
+			_, err = db.SleepState.EnsureAwake(ctx, m.to, "gke-pod-snapshot", "", 1)
+			check(err)
+			epoch, err := db.SleepState.BeginSleepPrep(ctx, m.to, "fleet", 10, 100)
+			check(err)
+			check(db.SleepState.CommitSleeping(ctx, m.to, epoch, "snap", "hash", 1, nil, nil, 20))
+			wakes := 0
+			m.d.wakeGateway = func(_ context.Context, id, reason string) error {
+				wakes++
+				if id != m.to || reason != "migration" {
+					t.Fatalf("wrong wake: %q %q", id, reason)
+				}
+				if source == "unchanged" {
+					if gw, ok := m.served(); !ok || gw != m.from {
+						t.Fatal("waited on wake before restoring Shared")
+					}
+				}
+				return errors.New("waiting for pod")
+			}
+			err = m.d.sharedMove(ctx, m.load())
+			if err == nil || wakes != 1 {
+				t.Fatalf("target wake requests=%d, err=%v", wakes, err)
+			}
+			if source != "unchanged" && (m.sends["resume"] != 0 || m.sends["restore"] != 0) {
+				t.Fatal("unverified source restored", m.sends)
+			}
+		})
+	}
+
+	t.Run("resume Shared requests wake despite a replaced source", func(t *testing.T) {
+		m := drainedBuilder(t, "final-sync-state")
+		m.cluster.pods[m.from] = []map[string]any{clusterPod(m.from, "replacement", "10.0.0.7", "Running", absentTargetImage("octogee-gateway"), true, false)}
+		if err := m.d.sharedMove(ctx, m.load()); err == nil || m.sends["resume"] != 0 || m.sends["restore"] != 0 {
+			t.Fatal("unexpected recovery on replaced source", err, m.sends)
+		}
+		rt, err := m.db.FleetRegistry.Get(ctx, m.to)
+		check(err)
+		if nestedMap(rt.VMHome, "idleSleep")["wakeRequestedAt"] == nil {
+			t.Fatal("replaced source prevented wake demand")
+		}
+	})
+
+	t.Run("resume Shared after controller restart between schedule restore and commit", func(t *testing.T) {
+		m := drainedBuilder(t, "final-sync-state")
+		// Interrupt the final source verification after the restore response.
+		m.cluster.onList = func(id string) {
+			if id == m.from && m.sends["restore"] == 1 {
+				m.cluster.pods[id] = nil
+			}
+		}
+		if err := m.d.sharedMove(ctx, m.load()); err == nil || errors.Is(err, migration.ErrWakePending) || m.sends["restore"] != 1 {
+			t.Fatal("did not interrupt before commit", err, m.sends)
+		}
+		restarted := wire(m.isolatedActivation)
+		for range 2 {
+			if err := restarted.d.sharedMove(ctx, restarted.load()); !errors.Is(err, migration.ErrWakePending) {
+				t.Fatal(err)
+			}
+		}
+		if gw, ok := restarted.served(); !ok || gw != m.from || m.sends["restore@10.0.0.1"] != 2 || m.sends["finish-rsync-import-final"] != 0 {
+			t.Fatal("restart did not reconcile the uncertain restore once", gw, m.sends)
+		}
+	})
+
+	for _, phase := range []string{"quiesce-source", "remove-schedules", "flush-source", "final-sync-state"} {
+		t.Run("resume Shared while the unclaimed guest wakes at "+phase, func(t *testing.T) {
+			m := drainedBuilder(t, phase)
+			wantRestore := 1
+			if phase == "quiesce-source" {
+				wantRestore = 0
+			}
+			for range 2 {
+				err := m.d.sharedMove(ctx, m.load())
+				if !errors.Is(err, migration.ErrWakePending) {
+					t.Fatal("expected cleanup to wait for the target", err)
+				}
+				owner, serving := m.served()
+				if !serving || owner != m.from || m.sends["resume@10.0.0.1"] != 1 || m.sends["restore@10.0.0.1"] != wantRestore || m.sends["finish-rsync-import-final"] != 0 || !migration.RollingBack(m.load()) {
+					t.Fatal("Shared is unavailable while waiting for cleanup", owner, m.sends)
+				}
+			}
+			rt, err := m.db.FleetRegistry.Get(ctx, m.to)
+			check(err)
+			delete(rt.VMHome, "idleSleep")
+			check(m.db.FleetRegistry.Patch(ctx, m.to, map[string]any{"vmHome": rt.VMHome}, nil))
+			src, err := m.d.movePod(ctx, m.from)
+			check(err)
+			sm := m.moveFrom("fleet", src, isolatedPod("dst", "10.0.0.2"))
+			check(sm.Run(ctx, m.load()))
+			if owner, serving := m.served(); !serving || owner != m.from || m.sends["resume"] != 1 || m.sends["restore"] != wantRestore || m.sends["unmount-"+m.to+"@10.0.0.2"] != 1 || m.load().Status != "failed" {
+				t.Fatal("rollback did not finish cleanup with Shared still serving", owner, m.sends, m.load().Status)
+			}
+		})
+	}
+
+	t.Run("cancel a sleeping target without a schedulable pod", func(t *testing.T) {
+		db := setup(t)
+		m := wire(activation(t, db, "flush-source"), evicted("gw-ack-1")...)
+		m.loop(t, 6*time.Hour, false, func(op platformstate.OperationRecord) bool {
+			return op.StallPark != nil && op.StallPark["resumedAt"] == nil
+		})
+		m.cancelWith(t, m.observe, http.StatusAccepted)
+		_, err := db.SleepState.EnsureAwake(ctx, m.to, "gke-pod-snapshot", "", 1)
+		check(err)
+		epoch, err := db.SleepState.BeginSleepPrep(ctx, m.to, "fleet", 10, 100)
+		check(err)
+		check(db.SleepState.CommitSleeping(ctx, m.to, epoch, "snap", "hash", 1, nil, nil, 20))
+		wakes := 0
+		m.d.wakeGateway = func(context.Context, string, string) error {
+			wakes++
+			return errors.New("unschedulable")
+		}
+		m.loop(t, time.Hour, true, nil)
+		if wakes != 0 {
+			t.Errorf("tried to wake an absent target %d times", wakes)
+		}
+		m.assertRolledBack(t, cancelledRolledBack)
+		if m.sends["resume@10.0.0.1"] != 1 || m.sends["restore@10.0.0.1"] != 1 {
+			t.Fatal("failed to restore Shared", m.sends)
+		}
+	})
+
 	t.Run("a quiesced activation whose target pod was evicted and cannot be scheduled is stuck, then a cancel rolls it back without the target", func(t *testing.T) {
 		db := setup(t)
 		m := wire(activation(t, db, "flush-source"), evicted("gw-ack-1")...)
@@ -669,7 +960,7 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 				if tc.sourceReplaced {
 					m.cluster.pods[m.from] = []map[string]any{clusterPod(m.from, "src-2", "10.0.0.3", "Running", absentTargetImage("octogee-gateway"), true, false)}
 				}
-				m.d.revertStoreHandoff, m.d.routinesDir = nil, "../../../../core/src"
+				m.d.revertStoreHandoff, m.d.routinesDir = nil, "../../catalogs"
 				m.d.env["OPENCLAW_AGENT_STORE_ADMIN_DSN"], m.d.env["OPENCLAW_AGENT_STORE_DSN"] = dsn, dsn
 				admin, err := pgx.Connect(ctx, dsn)
 				check(err)

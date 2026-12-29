@@ -153,7 +153,7 @@ Build and test the Go binary directly from `fleet-controller/go/` or via the wor
 ```bash
 cd fleet-controller/go
 go vet ./...
-go test -race -timeout 120s ./...
+go test -race -count=1 -timeout 120s ./...
 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o ../dist/octogee-fleet-controller .
 ```
 
@@ -172,13 +172,13 @@ docker build -f fleet-controller/Dockerfile .
 ```
 
 Go tests sit beside their packages under `go/internal/`. The chart is tested by
-the Helm specs under `tests/specs/`.
+`scripts/go/charts/`.
 
 ## Where to start reading
 
 | File | What it holds |
 | --- | --- |
-| `go/main.go` | Binary entrypoint and subcommand dispatch (`controller`, `migrate-platform-state`, `sweep-expired`, `edge-default-backend`) |
+| `go/main.go` | Binary entrypoint and subcommand dispatch (`controller`, `migrate-platform-state`, `sweep-expired`, `edge-default-backend`, `verify-gitea`) |
 | `go/internal/controller/controller.go` | `Start`, runtime wiring, reconciliation, operation worker and background loops |
 | `go/internal/leader/leader.go`, `go/internal/kube/` | Kubernetes `Lease` leader election (`glm-controller-leader`) and in-process Go REST/Watch/SSA client |
 | `go/internal/adminapi/server.go`, `go/internal/adminapi/auth.go` | HTTP server (`/healthz`, `/metrics`, `/api/admin/*`), operator authentication (`FLEET_OPERATOR_TOKEN_AUDIENCE`) and rate limits |

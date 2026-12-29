@@ -2,8 +2,11 @@ package fleetbroker
 
 import (
 	"regexp"
+	"strings"
+	"unicode"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 )
 
 var (
@@ -60,6 +63,17 @@ func vmImageSample(raw any) ([]any, map[string]any, bool) {
 		agent = entry
 	}
 	return out, agent, true
+}
+
+func vmInitFailure(sample map[string]any) (map[string]any, bool) {
+	version, _ := sample["bundleVersion"].(string)
+	text, _ := sample["error"].(string)
+	rendered, hasRendered := integer(sample["renderedAt"])
+	failures, hasFailures := integer(sample["failures"])
+	if version == "" || len(version) > 128 || text == "" || len(text) > 2048 || strings.ContainsFunc(text, unicode.IsControl) || !hasRendered || !hasFailures || failures < 1 {
+		return nil, false
+	}
+	return map[string]any{"bundleVersion": version, "renderedAt": rendered, "failures": failures, "error": servicelogger.RedactSecrets(text, false)}, true
 }
 
 const (
@@ -119,8 +133,18 @@ func vmReports(body map[string]any, rt *platformstate.FleetRegistryRecord, insta
 				images["openShell"] = map[string]any{"available": available, "enabled": enabled, "ready": ready, "bundleVersion": version}
 			}
 		}
+		if value, exists := asObject(raw)["initFailure"]; exists {
+			failure, valid := vmInitFailure(asObject(value))
+			if !valid {
+				return nil, "invalid_init_failure"
+			}
+			rendered, _ := integer(bundle["renderedAt"])
+			if failure["bundleVersion"] == bundle["version"] && failure["renderedAt"] == rendered {
+				images["initFailure"] = failure
+			}
+		}
 		previous, hasPrevious := integer(rt.VMImages["observedAt"])
-		if rt.VMImages["instanceId"] != instance || (previous <= now && (!hasPrevious || candidatePreparing(rt) || rt.Lifecycle != "serving" || !vmImagesUnchanged(rt.VMImages, instance, containers) || !sameRecoveryValue(rt.VMImages["agent"], images["agent"]) || !sameRecoveryValue(rt.VMImages["openShell"], images["openShell"]) || now-previous >= vmImagesRefreshIntervalMs)) {
+		if rt.VMImages["instanceId"] != instance || (previous <= now && (!hasPrevious || candidatePreparing(rt) || rt.Lifecycle != "serving" || !vmImagesUnchanged(rt.VMImages, instance, containers) || !sameRecoveryValue(rt.VMImages["agent"], images["agent"]) || !sameRecoveryValue(rt.VMImages["openShell"], images["openShell"]) || !sameRecoveryValue(rt.VMImages["initFailure"], images["initFailure"]) || now-previous >= vmImagesRefreshIntervalMs)) {
 			patch["vmImages"] = images
 		}
 	}

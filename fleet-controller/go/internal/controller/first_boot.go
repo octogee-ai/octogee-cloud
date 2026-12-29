@@ -817,6 +817,13 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		if err != nil {
 			return err
 		}
+		bundle, _, err := tx.Gateways.GetVMRuntime(ctx, id)
+		if err != nil {
+			return err
+		}
+		if failure := vmhealth.RepeatedInitFailure(rt, bundle, d.now().UnixMilli()); failure != "" {
+			return errors.New("first boot guest cannot start: " + failure)
+		}
 		initialBoot := root.LiveRelease == nil && root.DesiredRelease == 1 && rt != nil && (rt.Release == 0 || rt.VMHome["durableRebuildCandidate"] != nil) && rt.Lifecycle == "provisioning"
 		archivedUpgrade := root.LiveRelease != nil && *root.LiveRelease < root.DesiredRelease && root.DesiredRelease == root.LatestRelease && rt != nil && rt.Release == *root.LiveRelease && rt.Lifecycle == "serving" && rt.VMHome["durableRebuildCandidate"] == nil
 		if current == nil || current.Revision != root.Revision || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || (!initialBoot && !archivedUpgrade) || rt == nil || rt.VM["instanceId"] != vm.ID || rt.VM["internalIp"] != vm.InternalIP || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || rt.VMStopOnPark != nil || firstBootRecoveryBlocked(rt) {
@@ -853,10 +860,6 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 			if u.Home.HomeDisk["id"] != disks.Home["id"] || u.Home.HomeDisk["source"] != disks.Home["source"] || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() {
 				return errors.New("first boot storage changed")
 			}
-		}
-		bundle, _, err := tx.Gateways.GetVMRuntime(ctx, id)
-		if err != nil {
-			return err
 		}
 		rel, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)
 		if err != nil {

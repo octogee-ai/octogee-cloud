@@ -296,6 +296,7 @@ func projectFleetUser(u platformstate.PlatformUserRecord, placement bool) map[st
 }
 
 type gatewayView struct {
+	Sleep map[string]any `json:"sleep,omitempty"`
 	platformstate.GatewayRoot
 	Kubernetes map[string]any `json:"kubernetes"`
 	Observed   *int64         `json:"kubernetesObservedAt"`
@@ -314,6 +315,7 @@ func (s *fleetSnapshot) gatewayViews() []gatewayView {
 	for _, root := range s.roots {
 		k := map[string]any{"status": "unknown", "totalPods": nil, "readyPods": nil, "ageMs": nil}
 		v := gatewayView{GatewayRoot: root, Kubernetes: k, Prewarm: warm[root.GatewayID]}
+		v.Sleep = sleepSummaryView(gatewaySleepView(root, s.runtimes[root.GatewayID], s.sleepStates[root.GatewayID]))
 		if rt := s.runtimes[root.GatewayID]; rt != nil {
 			if at, ok := parseJSONNumberInt64(rt.Kubernetes["observedAt"]); ok && at > 0 && at <= s.now {
 				v.Observed = &at

@@ -204,9 +204,8 @@ profileDefaults:
 # fits Autopilot's general-purpose envelope (30 vCPU / 110 GiB / 10 GiB
 # ephemeral per pod, 1:1–1:6.5 vCPU:GiB). Autopilot rewrites an
 # ephemeral-storage limit that differs from its request, so request == limit
-# here. Mirrored in shared/types/sizing.ts (TS SSOT for cost-estimator +
-# admin API); tests/specs/helm-octogee-gateway-sizing.spec.ts asserts the two
-# stay in lockstep. Edit both sides together.
+# here. Mirrored in shared/types/sizing.ts for the cost estimator. Edit both
+# sides together.
 tiers:
   s:
     resources:
@@ -313,8 +312,7 @@ gatewayEdge:
     # Credential-at-rest KMS key (terraform/modules/kms output
     # `kms_creds_key_name`). Set per environment via values.{prod,
     # test}.yaml — gateway-edge fails loud at first integrations write
-    # if missing (no silent plaintext fallback). See
-    # core/src/connectors/kms.ts.
+    # if missing (no silent plaintext fallback).
     OCTOGEE_KMS_KEY_NAME: ""
   # Platform secrets (GITEA_TOKEN, MM_ADMIN_TOKEN, INTERNAL_SERVICE_KEY,
   # OAuth, Discord, email and billing keys, INVITE_SECRET, …) are intentionally NOT mounted on

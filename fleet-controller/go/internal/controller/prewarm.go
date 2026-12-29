@@ -34,6 +34,8 @@ type parkedGuest struct {
 	rebuildRetry map[string]any
 	cold         bool
 	frozen       bool
+	// proven is set for an update in "parking" whose guest still shows the release.
+	proven bool
 }
 
 var guestID = regexp.MustCompile("^[1-9][0-9]{0,19}$")
@@ -59,6 +61,12 @@ func untouchedEnvironmentPrewarm(op platformstate.OperationRecord) bool {
 }
 
 var errGuestReportOverdue = fmt.Errorf("retained guest or operation authority changed: resumed guest published no boot recovery within %s", guestResumeReportBound)
+
+// guestOverdue names why a started update is rolled back instead of waiting.
+type guestOverdue string
+
+func (e guestOverdue) Error() string        { return string(e) }
+func (e guestOverdue) Is(target error) bool { return target == errGuestReportOverdue }
 
 func rolledBackPrewarmRetry(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, s parkedGuest, now int64) (map[string]any, error) {
 	boot := helm.CanonicalFingerprint(s.runtime.VMBootRecovery)
@@ -296,7 +304,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 				return s, e
 			}
 			if !valid || helm.CanonicalFingerprint(r) != op.Output["stoppedReturn"] ||
-				rt.VM["status"] == "TERMINATED" && (rt.VM["stopReason"] != "idle" || number(rt.VMInstance["replicas"]) != 0 ||
+				rt.VM["status"] == "TERMINATED" && !rollingBack && (rt.VM["stopReason"] != "idle" || number(rt.VMInstance["replicas"]) != 0 ||
 					helm.CanonicalFingerprint(rt.VMBootRecovery) != op.Output["priorBootSample"] ||
 					helm.CanonicalFingerprint(rt.VMImages) != op.Output["priorImages"]) {
 				return s, refuse("stopped return evidence changed")
@@ -306,9 +314,17 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	}
 	overdue := (resumedByOperation(op, rt, now) && !awaitingResumedGuestReport(op, rt, now)) ||
 		guestAgentPublishOverdue(op, rt, payload, now)
+	initFailure := ""
+	if op.Status == "running" && op.StartedAt != nil && op.Output["prewarmState"] == "booting" && number(rt.VM["startedAt"]) >= *op.StartedAt {
+		initFailure = vmhealth.RepeatedInitFailure(rt, s.bundle, now)
+	}
+	overdue = overdue || initFailure != ""
 	verifiedHeld := op.Status == "running" && op.StartedAt != nil && op.Output["prewarmState"] == "parking" &&
 		number(op.Output["guestVerifiedAt"]) >= *op.StartedAt && vmhealth.UnavailableBootSample(rt, now)
-	if vmhealth.BootRecoveryBlocked(rt) && !(cold && rt.VM["status"] == "TERMINATED") && !rollingBack && !overdue && !awaitingResumedGuestReport(op, rt, now) && !verifiedHeld {
+	parking := op.Status == "running" && op.Output["prewarmState"] == "parking"
+	s.proven = parking && (!vmhealth.BootRecoveryBlocked(rt) || verifiedHeld) && adminapi.GuestInstalled(*root, rt, payload, now) &&
+		number(rt.VMImages["observedAt"]) >= number(op.Output["guestVerifiedAt"])
+	if vmhealth.BootRecoveryBlocked(rt) && !(cold && rt.VM["status"] == "TERMINATED") && !rollingBack && !overdue && !awaitingResumedGuestReport(op, rt, now) && !verifiedHeld && !parking {
 		if op.Status != "pending" && op.Output["prewarmState"] != "booting" {
 			return s, refuse("boot recovery is blocked")
 		}
@@ -398,6 +414,14 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		default:
 			return s, refuse(fmt.Sprintf("prewarm state is %v", o["prewarmState"]))
 		}
+	}
+	if initFailure != "" {
+		return s, guestOverdue("resumed guest cannot start: " + initFailure)
+	}
+	// A suspended guest sends no report. One that was suspended before it
+	// proved the release would hold this update, and its computer, for good.
+	if parking && !s.proven && rt.VM["status"] == "SUSPENDED" && now-number(op.Output["guestVerifiedAt"]) >= guestResumeReportBound.Milliseconds() {
+		return s, guestOverdue(fmt.Sprintf("suspended guest did not prove its release within %s", guestResumeReportBound))
 	}
 	if overdue {
 		return s, errGuestReportOverdue
@@ -729,6 +753,7 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 	})
 }
 func (d *deploymentReconciler) rollBackGuest(ctx context.Context, op platformstate.OperationRecord) error {
+	var reason string
 	overdue := func(apply func(*platformstate.Store, parkedGuest) error) (parkedGuest, error) {
 		var s parkedGuest
 		err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "isolated-gateway.prewarm-rollback", ReadOnly: apply == nil}, func(tx *platformstate.Store) error {
@@ -739,7 +764,7 @@ func (d *deploymentReconciler) rollBackGuest(ctx context.Context, op platformsta
 				}
 				return err
 			}
-			s = live
+			s, reason = live, err.Error()
 			if apply == nil {
 				return nil
 			}
@@ -761,7 +786,7 @@ func (d *deploymentReconciler) rollBackGuest(ctx context.Context, op platformsta
 	if before == nil || before.PayloadHash != helm.CanonicalFingerprint(before.Payload) {
 		return errors.New("missing parked release")
 	}
-	root.DesiredRelease, root.DesiredStatus = previous, "paused"
+	root.DesiredRelease, root.LiveRelease, root.DesiredStatus = previous, &previous, "paused"
 	opts, _, err := d.vmReleaseOptions(ctx, root, &s.runtime, before)
 	if err != nil {
 		return err
@@ -782,7 +807,8 @@ func (d *deploymentReconciler) rollBackGuest(ctx context.Context, op platformsta
 		if live.root.Revision != s.root.Revision || live.runtime.Revision != s.runtime.Revision || live.revision != s.revision {
 			return errors.New("guest identity changed during rollback")
 		}
-		if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": previous, "desiredStatus": "paused", "updatedBy": op.ID, "updatedAt": now}, &platformstate.GatewayRootFence{Revision: live.root.Revision}); err != nil {
+		// An update that was already verified made its release live. Take that back too.
+		if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": previous, "liveRelease": previous, "desiredStatus": "paused", "updatedBy": op.ID, "updatedAt": now}, &platformstate.GatewayRootFence{Revision: live.root.Revision}); err != nil {
 			return err
 		}
 		if err := tx.Gateways.PutVMRuntime(ctx, id, bundle); err != nil {
@@ -791,11 +817,11 @@ func (d *deploymentReconciler) rollBackGuest(ctx context.Context, op platformsta
 		instance := maps.Clone(live.runtime.VMInstance)
 		maps.Copy(instance, deploymentInstance(opts, root))
 		instance["replicas"] = 0
-		if err := tx.FleetRegistry.Patch(ctx, id, map[string]any{"vmInstance": instance}, &platformstate.FleetRegistryFence{Revision: live.runtime.Revision}); err != nil {
+		if err := tx.FleetRegistry.Patch(ctx, id, map[string]any{"release": previous, "vmInstance": instance}, &platformstate.FleetRegistryFence{Revision: live.runtime.Revision}); err != nil {
 			return err
 		}
 		out := maps.Clone(op.Output)
-		out["prewarmState"], out["rollbackBundleHash"], out["rollbackReason"] = "rolling-back", helm.CanonicalFingerprint(bundle), errGuestReportOverdue.Error()
+		out["prewarmState"], out["rollbackBundleHash"], out["rollbackReason"] = "rolling-back", helm.CanonicalFingerprint(bundle), reason
 		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"lastProgressAt": now, "output": out}, opFence(op))
 	})
 	return err
@@ -940,6 +966,14 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 		return d.vm.Suspend(ctx, vm.Zone, vm.Name)
 	}
 	if s.cold && op.Output["prewarmState"] == "rolling-back" {
+		// A stopped computer goes back to stopped. One that was suspended
+		// after its update was verified has to be resumed first.
+		if vm.Status == "SUSPENDED" {
+			if err := check(ctx); err != nil {
+				return err
+			}
+			return d.vm.Resume(ctx, vm.Zone, vm.Name)
+		}
 		if vm.Status != "TERMINATED" {
 			return errWaitingForColdPrewarmStop
 		}
@@ -957,6 +991,14 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 			if live.cold {
 				state := maps.Clone(live.runtime.VM)
 				state["status"], state["stopReason"], state["updatedAt"] = "TERMINATED", "idle", now
+				// The registry may not have seen the boot this rollback ended.
+				if vm.LastStartTimestamp != "" {
+					started, err := time.Parse(time.RFC3339Nano, vm.LastStartTimestamp)
+					if err != nil {
+						return err
+					}
+					state["startedAt"] = float64(started.UnixMilli())
+				}
 				out["rollbackBootAt"] = state["startedAt"]
 				if err := tx.FleetRegistry.Patch(ctx, id, map[string]any{"vm": state}, &platformstate.FleetRegistryFence{Revision: live.runtime.Revision, HasVMInstID: true, VMInstanceID: &vm.ID}); err != nil {
 					return err
@@ -967,7 +1009,7 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 	}
 	return d.guestAuthority(ctx, op, &s, func(tx *platformstate.Store, live parkedGuest) error {
 		now := d.now().UnixMilli()
-		if !adminapi.GuestInstalled(live.root, &live.runtime, nestedMap(op.Input, "payload"), now) || number(live.runtime.VMImages["observedAt"]) < number(op.Output["guestVerifiedAt"]) {
+		if !live.proven {
 			return errSuspendedGuestReleaseUnverified
 		}
 		out := maps.Clone(op.Output)

@@ -181,9 +181,28 @@ func (q leaseCommand) apply(ctx context.Context, deps *ServerDeps, dry bool) (ma
 	return nil, leaseConflict(errSizingChanged.Error())
 }
 
+// Request a wake without advancing user activity. The caller must commit
+// this transaction before returning the retryable hold to placement.
+func requestReturnWake(ctx context.Context, tx *platformstate.Store, rt *platformstate.FleetRegistryRecord, now int64, dry bool) error {
+	intent, ok := rt.VMHome["idleSleep"].(map[string]any)
+	if !ok {
+		return leaseConflict("invalid VM sleep receipt")
+	}
+	if dry || intent["returnRequestedAt"] != nil {
+		return nil
+	}
+	if intent["wakeRequestedAt"] == nil {
+		intent["wakeRequestedAt"] = now
+	}
+	intent["returnRequestedAt"] = now
+	return tx.FleetRegistry.Patch(ctx, rt.GatewayID, map[string]any{"vmHome": rt.VMHome}, &platformstate.FleetRegistryFence{Revision: rt.Revision})
+}
+
 func (q leaseCommand) transition(ctx context.Context, deps *ServerDeps, dry bool, revision string, key *string) (map[string]any, error) {
 	var response map[string]any
+	var awaitingWake bool
 	err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "disposable-gateway.lease-" + q.to, ReadOnly: dry}, func(tx *platformstate.Store) error {
+		awaitingWake = false
 		u, err := tx.Users.Get(ctx, q.uid)
 		if err != nil {
 			return err
@@ -251,6 +270,14 @@ func (q leaseCommand) transition(ctx context.Context, deps *ServerDeps, dry bool
 			if err := cmd.prepareReturn(ctx, tx, lease, now); err != nil {
 				return err
 			}
+			rt, e := tx.FleetRegistry.Get(ctx, cmd.target)
+			if e != nil {
+				return e
+			}
+			if rt != nil && rt.VMHome["idleSleep"] != nil {
+				awaitingWake = true
+				return requestReturnWake(ctx, tx, rt, now, dry)
+			}
 			next["returningAt"], next["returnOperationId"] = now, cmd.operation
 		case "active":
 			next["activeAt"] = now
@@ -302,6 +329,9 @@ func (q leaseCommand) transition(ctx context.Context, deps *ServerDeps, dry bool
 		}
 		return tx.Users.SetActivationLease(ctx, q.uid, next, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &q.id, HasGeneration: true, Generation: &q.generation, Statuses: []string{from}})
 	})
+	if err == nil && awaitingWake {
+		return nil, leaseConflict("isolated gateway must wake before changing the return lease")
+	}
 	return response, err
 }
 func (q leaseCommand) homeActivation(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, now int64) (map[string]any, map[string]any, error) {

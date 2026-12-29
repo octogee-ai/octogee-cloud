@@ -98,6 +98,13 @@ func requireEnv(name string) string {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--migrate-scratch" {
+		if err := RunScratchMigrationCLI(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "migrate-scratch: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	runtimeLogger := CreateServiceLogger("vm-gateway-agent")
 	stateRoot := strings.TrimSpace(os.Getenv("VM_STATE_ROOT"))
 	if stateRoot == "" {
@@ -147,9 +154,11 @@ func main() {
 			Fs:      CreateHomeFs(stateRoot),
 			Desktop: CreateDesktopControl(),
 		},
-		Now:      func() int64 { return time.Now().UnixMilli() },
-		Log:      runtimeLogger.Info,
-		LogError: runtimeLogger.Error,
+		Now:                 func() int64 { return time.Now().UnixMilli() },
+		Log:                 runtimeLogger.Info,
+		LogError:            runtimeLogger.Error,
+		SudoModeFile:        defaultSudoModeFile,
+		BuilderIdentityFile: defaultBuilderIdentityFile,
 	}
 
 	RunVmGatewayAgent(ctx, deps, RunAgentOptions{

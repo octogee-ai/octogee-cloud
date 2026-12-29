@@ -11,23 +11,12 @@ import { differingCarryPatches } from "./aot/apply-carry-patches.mjs";
 import { releaseAssets } from "./fetch-release.mjs";
 
 const execFileAsync = promisify(execFile);
-const sharedDir = fileURLToPath(new URL("../../shared", import.meta.url));
-const sharedTscBin = fileURLToPath(new URL("../../shared/node_modules/.bin/tsc", import.meta.url));
-const refreshCatalogScript = fileURLToPath(new URL("../../shared/refresh-model-catalog.mjs", import.meta.url));
-const compiledSyncModule = fileURLToPath(new URL("../../shared/dist/server/model-catalog-sync.js", import.meta.url));
+const refreshModels = fileURLToPath(new URL("../../scripts/ops/refresh-models.sh", import.meta.url));
 
 function defaultRefreshCatalog({ openclawCheckout, today }) {
-  if (!existsSync(compiledSyncModule)) {
-    rmSync(join(sharedDir, ".tsbuildinfo"), { force: true });
-    execFileSync(sharedTscBin, ["-p", join(sharedDir, "tsconfig.json")], {
-      cwd: sharedDir,
-      encoding: "utf8",
-      stdio: ["ignore", "inherit", "inherit"],
-    });
-  }
   const stdout = execFileSync(
-    process.execPath,
-    [refreshCatalogScript, "--json", `--openclaw-checkout=${openclawCheckout}`, `--today=${today}`],
+    refreshModels,
+    ["--json", `--openclaw-checkout=${openclawCheckout}`, `--today=${today}`],
     { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"] },
   );
   return JSON.parse(stdout);
@@ -202,6 +191,13 @@ async function publishObjectAsync({ kind, file }, runAsync, scratch) {
   return { kind, name, generation, sha256: hash, outcome };
 }
 
+async function publishTogether(specs, runAsync, scratch) {
+  const ends = await Promise.allSettled(specs.map(spec => publishObjectAsync(spec, runAsync, scratch)));
+  const failed = ends.find(end => end.status === "rejected");
+  if (failed) throw failed.reason;
+  return ends.map((end, index) => ({ ...end.value, file: specs[index].file }));
+}
+
 function resolveRuntimeAndAot(options) {
   const runtimeMode = options["runtime-mode"] ?? options.runtimeMode;
   if (runtimeMode !== undefined && !RUNTIME_MODES.includes(runtimeMode)) {
@@ -256,7 +252,7 @@ export async function publishBuild(options, {
       ...(aot ? [{ kind: "aot", file: aot }] : []),
     ];
     const objects = runAsync
-      ? await Promise.all(specs.map(spec => publishObjectAsync(spec, runAsync, scratch).then(object => ({ ...object, file: spec.file }))))
+      ? await publishTogether(specs, runAsync, scratch)
       : specs.map(spec => ({ ...publishObject(spec, run, scratch), file: spec.file }));
     const date = new Date().toISOString().slice(0, 10);
     const mirror = await mirrorRelease({ repository, tag, sourceSha, objects, date }, run, scratch, download);
@@ -280,7 +276,9 @@ const run = (command, args, { allowFailure = false } = {}) => {
 
 const runAsync = async (command, args, { allowFailure = false } = {}) => {
   try {
-    const { stdout, stderr } = await execFileAsync(command, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    const pending = execFileAsync(command, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    pending.child.stdin?.end();
+    const { stdout, stderr } = await pending;
     if (!allowFailure && stderr) process.stderr.write(stderr);
     return stdout;
   } catch (error) {

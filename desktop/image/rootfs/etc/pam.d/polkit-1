@@ -1,0 +1,7 @@
+#%PAM-1.0
+auth       [success=2 default=ignore] pam_succeed_if.so quiet user != octo
+auth       sufficient   pam_exec.so quiet /usr/local/bin/octo-pam-stepup --is-passwordless
+auth       [success=done default=die] pam_exec.so quiet stdout /usr/local/bin/octo-pam-stepup
+auth       include      system-auth
+account    include      system-auth
+session    include      system-auth

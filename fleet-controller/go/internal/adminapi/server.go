@@ -151,11 +151,11 @@ func NewServer(deps ServerDeps) *Server {
 	if deps.ReviewBuilderOwnerOpenShell != nil {
 		osOwnerMux := http.NewServeMux()
 		osOwnerMux.HandleFunc("GET /status", handleOwnerOpenShellStatus(&deps))
-		osOwnerMux.HandleFunc("PUT /config", handleOwnerOpenShellConfigPut(&deps))
-		osOwnerMux.HandleFunc("POST /rules", handleOwnerOpenShellRulesPost(&deps))
+		osOwnerMux.HandleFunc("PUT /config", refuseDryRun(handleOwnerOpenShellConfigPut(&deps)))
+		osOwnerMux.HandleFunc("POST /rules", refuseDryRun(handleOwnerOpenShellRulesPost(&deps)))
 
 		osServiceMux := http.NewServeMux()
-		osServiceMux.HandleFunc("POST /agent-auto-apply", handleAgentOpenShellAutoApply(&deps))
+		osServiceMux.HandleFunc("POST /agent-auto-apply", refuseDryRun(handleAgentOpenShellAutoApply(&deps)))
 
 		osIPLim := NewRateLimiter(300, time.Minute, deps.Now)
 		osUIDLim := NewRateLimiter(60, time.Minute, deps.Now)
@@ -186,10 +186,10 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /state-changes", handleStateChanges(deps.StateFeed))
 	adminMux.HandleFunc("GET /users/{uid}/deletions/{deletionId}", handleGetUserDeletion(deps.Store))
 	adminMux.HandleFunc("GET /users/{uid}/account", handleGetUserAccount(deps.Store, deps.AccountMeta))
-	adminMux.HandleFunc("PUT /users/{uid}/account", handlePutUserAccount(&deps))
+	adminMux.HandleFunc("PUT /users/{uid}/account", refuseDryRun(handlePutUserAccount(&deps)))
 	adminMux.HandleFunc("GET /users/{uid}/desired-placement", handleGetDesiredPlacement(deps.Store, deps.Now))
-	adminMux.HandleFunc("PUT /users/{uid}/desired-placement", handlePutDesiredPlacement(deps.Store, deps.Now))
-	adminMux.HandleFunc("POST /users/{uid}/revert-to-shared", handleRevertToShared(deps.Store, deps.Now))
+	adminMux.HandleFunc("PUT /users/{uid}/desired-placement", refuseDryRun(handlePutDesiredPlacement(deps.Store, deps.Now)))
+	adminMux.HandleFunc("POST /users/{uid}/revert-to-shared", refuseDryRun(handleRevertToShared(deps.Store, deps.Now)))
 
 	adminMux.HandleFunc("GET /sizing-profiles", handleListSizingProfiles(deps.Store))
 	adminMux.HandleFunc("GET /sizing-profiles/{name}", handleGetSizingProfile(deps.Store))
@@ -238,6 +238,11 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /gateway-releases/{sourceSha}", handleGetGatewayReleaseBySHA(&deps))
 
 	adminMux.HandleFunc("GET /fleet/state", handleGetFleetState(&deps))
+	adminMux.HandleFunc("GET /fleet-settings", handleFleetImport(&deps))
+	adminMux.HandleFunc("PATCH /fleet-settings", handleFleetImport(&deps))
+	adminMux.HandleFunc("PATCH /placement/autoscaling", handleFleetSettings(&deps, true))
+	adminMux.HandleFunc("GET /platform-runtime-config", handleFleetSettings(&deps, false))
+	adminMux.HandleFunc("PATCH /platform-runtime-config", handleFleetSettings(&deps, false))
 	adminMux.HandleFunc("GET /placement", handleGetPlacement(&deps))
 	adminMux.HandleFunc("GET /user-distribution", handleGetUserDistribution(&deps))
 

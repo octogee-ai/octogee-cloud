@@ -477,6 +477,13 @@ func (m *MigrationHTTPState) HandleSchedulesTransfer(w http.ResponseWriter, r *h
 		writeJSON(w, 503, scheduleRow{"error": "schedule transfer unavailable"})
 		return
 	}
+	// Resume uses this same per-user lock. A disconnected controller may
+	// release its database claim before this handler actually returns.
+	if !m.tryLockSlug(env.Slug) {
+		busyImport(w)
+		return
+	}
+	defer m.unlockSlug(env.Slug)
 	scope, err := m.schedulerScope(r.Context(), env.Slug)
 	s := scheduleTransfer{ctx: r.Context(), rpc: m.RPC, scope: scope}
 	if err == nil {

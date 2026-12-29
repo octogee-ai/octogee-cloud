@@ -3,6 +3,7 @@ package platformstate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -100,6 +101,7 @@ type GatewaySleepState struct {
 	WakeMode             string            `json:"wakeMode"`
 	LastActivityAt       int64             `json:"lastActivityAt"`
 	LastStateChangeAt    int64             `json:"lastStateChangeAt"`
+	ReplayFromMs         *int64            `json:"replayFromMs,omitempty"`
 	LastWokeAt           *int64            `json:"lastWokeAt,omitempty"`
 	NextScheduledWakeAt  *int64            `json:"nextScheduledWakeAt,omitempty"`
 	LastSeenPosts        map[string]string `json:"lastSeenPosts"`
@@ -109,6 +111,15 @@ type GatewaySleepState struct {
 	TransitionDeadlineAt *int64            `json:"transitionDeadlineAt,omitempty"`
 	LastSleepError       *string           `json:"lastSleepError,omitempty"`
 	Revision             string            `json:"revision"`
+}
+
+// ReplayFrom is fixed at the start of a sleep cycle. Wake retries, leader
+// changes and snapshot invalidation all move LastStateChangeAt forward.
+func (s GatewaySleepState) ReplayFrom() int64 {
+	if s.ReplayFromMs != nil {
+		return *s.ReplayFromMs
+	}
+	return s.LastStateChangeAt // Snapshot created before migration 43.
 }
 
 func isValidWakeMode(mode string) bool {
@@ -202,6 +213,9 @@ func DecodeGatewaySleepStateRow(row map[string]any) (*GatewaySleepState, error) 
 	if v, ok := rowInt64(row, "snapshot_release"); ok {
 		rec.SnapshotRelease = &v
 	}
+	if v, ok := rowInt64(row, "replay_from_ms"); ok {
+		rec.ReplayFromMs = &v
+	}
 	if v, ok := rowInt64(row, "last_woke_at"); ok {
 		rec.LastWokeAt = &v
 	}
@@ -247,6 +261,64 @@ type SleepStateRepo struct {
 
 func sleepStateKey(gatewayID string) RecordKey {
 	return RecordKey{Aggregate: "sleep-state", Key: gatewayID}
+}
+
+// ResumePreparation serializes a failed-freeze resume with stop, retirement
+// and pod replacement. A supervisor call cannot be retried by the transaction.
+// Leave the sleep row writable for incoming posts during the bounded RPC.
+func (s *Store) ResumePreparation(ctx context.Context, gatewayID string, epoch int64, reason string, resume func(*GatewayRoot, *GatewaySleepState, int64) error) error {
+	return s.Transaction(ctx, TransactionOptions{Label: "sleep.resume-preparation", readCommitted: true, MaxAttempts: 1, IdleInTxSessionTimeout: "40s"}, func(tx *Store) error {
+		// A webhook insert takes KEY SHARE on the gateway. Only serialize
+		// changes to the root itself. The final epoch CAS fences the sleep row.
+		rows, err := SelectRecords(ctx, tx.Gateways.session, "sleepState.lockIntent", "SELECT * FROM $schema.gateways WHERE gateway_id=$1 FOR NO KEY UPDATE", gatewayID)
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return &MissingRecordError{Record: sleepStateKey(gatewayID)}
+		}
+		root := decodeGatewayRootRow(rows[0])
+		// Match the transition trigger, including on old controllers. Acquire
+		// before reading so a prior takeover is visible under READ COMMITTED.
+		var acquired bool
+		if err := tx.SleepState.session.QueryRow(ctx, "sleepState.lockPreparation",
+			`SELECT pg_try_advisory_xact_lock(hashtextextended('$schema.gateway_sleep_state'::regclass::oid::text || ':' || $1::text, 0))`, gatewayID).Scan(&acquired); err != nil {
+			return err
+		}
+		if !acquired {
+			return fmt.Errorf("sleep preparation is changing")
+		}
+		state, err := tx.SleepState.Get(ctx, gatewayID)
+		if err != nil {
+			return err
+		}
+		if state == nil || state.SleepEpoch != epoch || state.SleepState != SleepStateSleepingPrep {
+			return fmt.Errorf("preparation changed before resume")
+		}
+		through, err := tx.SleepState.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		// through caps cron catch-up only. Mattermost reconnects first,
+		// then scans from ReplayFrom with no upper cutoff. A successful
+		// resume covers posts made during this call, including ones that
+		// wrote a deadline after the cron sample.
+		if err := resume(root, state, through); err != nil {
+			return err
+		}
+		at, err := tx.SleepState.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		return tx.SleepState.AbortSleepPrep(ctx, gatewayID, epoch, at, reason)
+	})
+}
+
+// DatabaseTime samples the same clock as replay boundaries and wake receipts.
+func (r *SleepStateRepo) DatabaseTime(ctx context.Context) (int64, error) {
+	var now int64
+	err := r.session.QueryRow(ctx, "sleepState.databaseTime", `SELECT floor(extract(epoch FROM statement_timestamp())*1000)::bigint`).Scan(&now)
+	return now, err
 }
 
 func (r *SleepStateRepo) Get(ctx context.Context, gatewayID string) (*GatewaySleepState, error) {
@@ -347,6 +419,7 @@ func (r *SleepStateRepo) BeginSleepPrep(ctx context.Context, gatewayID, owner st
 			ctx,
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_state = 'sleeping_prep',
+			     next_scheduled_wake_at = NULL,
 			     sleep_epoch = sleep_epoch + 1,
 			     last_state_change_at = $3::bigint,
 			     transition_owner = $2::text,
@@ -417,7 +490,7 @@ func (r *SleepStateRepo) CommitSleeping(
 			     snapshot_release = CASE WHEN $5::bigint < 0 THEN NULL ELSE $5::bigint END,
 			     wake_mode = CASE WHEN NULLIF($3::text, '') IS NULL THEN 'cold_boot' ELSE 'snapshot' END,
 			     last_state_change_at = $6::bigint,
-			     next_scheduled_wake_at = $7::bigint,
+			     next_scheduled_wake_at = LEAST(next_scheduled_wake_at, $7::bigint),
 			     last_seen_posts_json = $8::jsonb,
 			     active_endpoint_origin = NULL,
 			     transition_owner = NULL,
@@ -457,6 +530,8 @@ func (r *SleepStateRepo) AbortSleepPrep(ctx context.Context, gatewayID string, e
 			ctx, "sleepState.abortSleepPrep", key,
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_state = 'awake',
+			     replay_from_ms = NULL,
+			     next_scheduled_wake_at = NULL,
 			     last_state_change_at = $3::bigint,
 			     transition_owner = NULL,
 			     transition_started_at = NULL,
@@ -876,6 +951,16 @@ func (r *SleepStateRepo) BindCleanupOwner(ctx context.Context, gatewayID string,
 // BeginWake atomically transitions sleeping -> waking, increments sleep_epoch,
 // records the transition owner and deadline, and returns the new fencing epoch.
 func (r *SleepStateRepo) BeginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs int64) (int64, error) {
+	return r.beginWake(ctx, gatewayID, owner, nowMs, deadlineMs, 0, nil)
+}
+
+// BeginWakeForEvent binds the authorized snapshot and replay window to the
+// observed epoch. Untimed requests skip only the event cutoff.
+func (r *SleepStateRepo) BeginWakeForEvent(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs, expectedEpoch int64) (int64, error) {
+	return r.beginWake(ctx, gatewayID, owner, nowMs, deadlineMs, occurredAtMs, &expectedEpoch)
+}
+
+func (r *SleepStateRepo) beginWake(ctx context.Context, gatewayID, owner string, nowMs, deadlineMs, occurredAtMs int64, expectedEpoch *int64) (int64, error) {
 	key := sleepStateKey(gatewayID)
 	if strings.TrimSpace(gatewayID) == "" {
 		return 0, &MalformedRecordError{Record: key, Detail: "gatewayId is required"}
@@ -904,8 +989,10 @@ func (r *SleepStateRepo) BeginWake(ctx context.Context, gatewayID, owner string,
 			     last_sleep_error = NULL
 			 WHERE gateway_id = $1::text
 			   AND sleep_state = 'sleeping'
+			   AND ($6::bigint IS NULL OR sleep_epoch = $6::bigint)
+			   AND ($5::bigint = 0 OR replay_from_ms IS NULL OR replay_from_ms <= $5::bigint)
 			 RETURNING sleep_epoch`,
-			gatewayID, owner, nowMs, deadlineMs,
+			gatewayID, owner, nowMs, deadlineMs, occurredAtMs, expectedEpoch,
 		)
 		if err != nil {
 			return TranslateWriteError(err, key)
@@ -922,7 +1009,7 @@ func (r *SleepStateRepo) BeginWake(ctx context.Context, gatewayID, owner string,
 			newEpoch = epoch
 			return nil
 		}
-		return failSleepStateFence(ctx, fenced, key, SleepStateSleeping, nil)
+		return failSleepStateFence(ctx, fenced, key, SleepStateSleeping, expectedEpoch)
 	})
 	return newEpoch, err
 }
@@ -988,6 +1075,7 @@ func (r *SleepStateRepo) CommitAwake(ctx context.Context, gatewayID string, expe
 			ctx, "sleepState.commitAwake", key,
 			`UPDATE $schema.gateway_sleep_state
 			 SET sleep_state = 'awake',
+			     replay_from_ms = NULL,
 			     snapshot_ref = NULL,
 			     snapshot_payload_hash = NULL,
 			     snapshot_release = NULL,
@@ -1014,6 +1102,28 @@ func (r *SleepStateRepo) CommitAwake(ctx context.Context, gatewayID string, expe
 			return nil
 		}
 		return failSleepStateFence(ctx, fenced, key, SleepStateWaking, &expectedEpoch)
+	})
+}
+
+// ResetAssignmentCursor expires the prior owner's Mattermost positions during
+// a placement change. Preserve the driver's sleep epoch and endpoint. A wake
+// still replaying the old owner's history must finish before this can commit.
+func (r *SleepStateRepo) ResetAssignmentCursor(ctx context.Context, gatewayID string, epoch, assignedAt int64) error {
+	key := sleepStateKey(gatewayID)
+	if strings.TrimSpace(gatewayID) == "" || epoch < 0 || assignedAt <= 0 {
+		return &MalformedRecordError{Record: key, Detail: "invalid assignment replay boundary"}
+	}
+	return r.session.Atomically(ctx, "sleepState.resetAssignmentCursor", func(fenced Session) error {
+		tag, err := fenced.Exec(ctx, "sleepState.resetAssignmentCursor", key,
+			`UPDATE $schema.gateway_sleep_state
+			 SET last_seen_posts_json = '{}'::jsonb,
+			     last_activity_at = GREATEST(last_activity_at, $3::bigint)
+			 WHERE gateway_id = $1::text AND sleep_state = 'awake' AND sleep_epoch = $2::bigint
+			 RETURNING revision`, gatewayID, epoch, assignedAt)
+		if err == nil && tag.RowsAffected() == 0 {
+			return failSleepStateFence(ctx, fenced, key, SleepStateAwake, &epoch)
+		}
+		return err
 	})
 }
 
@@ -1210,4 +1320,69 @@ func failSleepStateFence(ctx context.Context, fenced Session, key RecordKey, exp
 		}
 	}
 	return &FenceMismatchError{Record: key, Fence: "sleepState", Expected: expectedState, Actual: curState}
+}
+
+// RequestMattermostWake coalesces wake signals into the durable due-wake
+// schedule, including posts that race with freeze or a failed restore.
+// CommitSleeping retains the earlier deadline. Only an awake gateway
+// consumes it. An untracked or already awake gateway needs no wake.
+func (r *SleepStateRepo) RequestMattermostWake(ctx context.Context, gatewayID string, nowMs int64) error {
+	return errors.Join(r.requestPodWake(ctx, gatewayID, nowMs), (&FleetRegistryRepo{session: r.session}).RequestIdleVMWake(ctx, gatewayID, nowMs))
+}
+
+func (r *SleepStateRepo) requestPodWake(ctx context.Context, gatewayID string, nowMs int64) error {
+	key := sleepStateKey(gatewayID)
+	if strings.TrimSpace(gatewayID) == "" || nowMs <= 0 {
+		return &MalformedRecordError{Record: key, Detail: "gatewayId and wake timestamp required"}
+	}
+	_, err := r.session.Exec(ctx, "sleepState.requestMattermostWake", key,
+		`UPDATE $schema.gateway_sleep_state
+		 SET next_scheduled_wake_at = LEAST(next_scheduled_wake_at, $2::bigint, floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint)
+		 WHERE gateway_id = $1::text AND sleep_state <> 'awake'
+		   AND (replay_from_ms IS NULL OR replay_from_ms <= $2::bigint)
+		   AND (next_scheduled_wake_at IS NULL OR next_scheduled_wake_at > LEAST($2::bigint, floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint))`,
+		gatewayID, nowMs)
+	return err
+}
+
+// NextScheduledWakeAt treats a live schedule without a known next run as
+// due now. Owner automation tickets can exist without a nextRunAtMs field.
+func (r *SleepStateRepo) NextScheduledWakeAt(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (*int64, error) {
+	var next *int64
+	err := r.session.QueryRow(ctx, "sleepState.nextScheduledWakeAt", `
+		SELECT MIN(CASE WHEN scheduled.ms ~ '^[1-9][0-9]{0,17}$'
+		             OR (scheduled.ms ~ '^[1-9][0-9]{18}$' AND scheduled.ms COLLATE "C" <= '9223372036854775807')
+		             THEN scheduled.ms::bigint ELSE $3::bigint END)
+		  FROM $schema.gateway_tickets
+		  CROSS JOIN LATERAL (SELECT ltrim(access_grant->>'nextRunAtMs', '0') AS ms) scheduled
+		 WHERE gateway_id=$1::text AND ($2::text='' OR uid=$2::text)
+		   AND expires_at > $3::bigint
+		   AND access_grant->>'purpose'='owner-automation-schedule'`, gatewayID, ownerUID, nowMs).Scan(&next)
+	return next, err
+}
+
+// RememberWebhookTime pins the earliest observation across deliveries, even if
+// wake persistence fails and a different API replica handles the next attempt.
+// An empty gatewayID reserves a signed event before resolving its channel.
+// Collect a bounded batch of expired fingerprints with each new delivery.
+func (r *SleepStateRepo) RememberWebhookTime(ctx context.Context, gatewayID string, key [32]byte, observed int64) (int64, error) {
+	var at int64
+	err := r.session.QueryRow(ctx, "sleepState.rememberWebhookTime", `
+ WITH expired AS (
+   DELETE FROM $schema.gateway_wake_receipts WHERE ctid IN (
+     SELECT ctid FROM $schema.gateway_wake_receipts
+     WHERE expires_at < floor(extract(epoch FROM statement_timestamp())*1000)::bigint
+       AND event_key <> $2::bytea
+     ORDER BY expires_at LIMIT 16 FOR UPDATE SKIP LOCKED
+   )
+ )
+ INSERT INTO $schema.gateway_wake_receipts AS saved (gateway_id,event_key,occurred_at_ms,expires_at)
+ VALUES (NULLIF($1::text,''),$2,LEAST($3::bigint,floor(extract(epoch FROM statement_timestamp())*1000)::bigint),
+   floor(extract(epoch FROM statement_timestamp())*1000)::bigint+600000)
+ ON CONFLICT (event_key) DO UPDATE SET
+   gateway_id = COALESCE(saved.gateway_id, EXCLUDED.gateway_id),
+   occurred_at_ms = LEAST(saved.occurred_at_ms, EXCLUDED.occurred_at_ms),
+   expires_at = GREATEST(saved.expires_at, EXCLUDED.expires_at)
+ RETURNING occurred_at_ms`, gatewayID, key[:], observed).Scan(&at)
+	return at, err
 }

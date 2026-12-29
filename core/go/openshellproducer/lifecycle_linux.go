@@ -113,7 +113,34 @@ func (c LifecycleConfig) boundEvent(a Confirmation, p pool.Placement, seq int64)
 	return row, usage.Validate(row)
 }
 
-func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner LifecycleOwner) error {
+type meterProbeKey struct{}
+type probeReply chan error
+
+// ProbeMeter requires a fresh receipt through this owner's authenticated
+// stream. Use the live callback context or a bounded child. A directory lock
+// alone may outlive the previous owner. Neither proves collector delivery.
+func ProbeMeter(ctx context.Context, dir string) bool {
+	probes, _ := ctx.Value(meterProbeKey{}).(chan probeReply)
+	if probes == nil || ctx.Err() != nil || !IntakeReady(dir) {
+		return false
+	}
+	wait, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	reply := make(probeReply, 1)
+	select {
+	case <-wait.Done():
+		return false
+	case probes <- reply:
+	}
+	select {
+	case <-wait.Done():
+		return false
+	case err := <-reply:
+		return err == nil && IntakeReady(dir) && wait.Err() == nil
+	}
+}
+
+func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner LifecycleOwner) (result error) {
 	// No delivery goroutine exists yet. Verify the last receipt and every
 	// pending record before publishing the socket, including after a crash
 	// between append and the meter's receipt. Never skip a disputed offset.
@@ -151,6 +178,7 @@ func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner Life
 		return err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
+	probes := make(chan probeReply)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -160,7 +188,7 @@ func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner Life
 				cancel(err)
 				return
 			}
-			err = s.Deliver(ctx, conn, c.MeterUID)
+			err = s.deliver(ctx, conn, c.MeterUID, probes)
 			conn.Close()
 			// Only a lost connection or failed peer is disposable. Corrupt
 			// source storage must also wake a blocked read on the owner log.
@@ -175,13 +203,16 @@ func (s *Source) runLifecycle(ctx context.Context, c LifecycleConfig, owner Life
 		stopped := make(chan struct{})
 		go func() {
 			defer close(stopped)
-			err := live.watch(ctx, live)
+			err := live.watch(context.WithValue(ctx, meterProbeKey{}, probes), live)
 			if err == nil {
 				err = errInvalid
 			}
 			cancel(err)
 		}()
-		defer func() { cancel(nil); <-stopped }()
+		// A tail read can observe a storage fault before the writer
+		// unwinds. Preserve it for the watcher. An earlier cancellation
+		// from the parent or delivery loop remains authoritative.
+		defer func() { cancel(result); <-stopped }()
 	}
 	for seq := next; ; seq++ {
 		row, err := c.observation(ctx, owner, seq)

@@ -236,14 +236,8 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 			return err
 		}
 	}
-	var limit int
-	if err := tx.QueryRow(ctx, "SELECT rolconnlimit FROM pg_roles WHERE rolname=$1", login).Scan(&limit); err != nil {
+	if _, err := s.capLogin(ctx, tx); err != nil {
 		return err
-	}
-	if limit < 0 || limit == 16 || limit > 40 {
-		if err := exec("ALTER ROLE " + ident(login) + " CONNECTION LIMIT 40"); err != nil {
-			return err
-		}
 	}
 	var password string
 	if err := tx.QueryRow(ctx, "SELECT quote_literal($1::text)", token).Scan(&password); err != nil {
@@ -253,6 +247,139 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 		return errors.New("failed to configure gateway login")
 	}
 	return check()
+}
+
+// A Shared replacement has two pods using one login. Upgrade only managed
+// defaults (16 and 40), leaving holds and tighter operator limits intact.
+const connectionsPerGatewayPod = 40
+
+func (s gatewayStore) capLogin(ctx context.Context, tx pgx.Tx) (int, error) {
+	budget := connectionsPerGatewayPod
+	if s.owner == "shared" {
+		budget *= 2
+	}
+	login := pgx.Identifier{s.login()}.Sanitize()
+	read := func() (int, error) {
+		var limit int
+		err := tx.QueryRow(ctx, "SELECT rolconnlimit FROM pg_roles WHERE rolname=$1", s.login()).Scan(&limit)
+		return limit, err
+	}
+	needsChange := func(limit int) bool {
+		return limit < 0 || limit > budget || limit == 16 || (s.owner == "shared" && limit == connectionsPerGatewayPod)
+	}
+	limit, err := read()
+	if err != nil || !needsChange(limit) {
+		return limit, err
+	}
+	// The gateway advisory lock doesn't cover an operator's direct ALTER
+	// ROLE. An optionless ALTER takes the catalog tuple lock without
+	// changing any attribute. Recheck after acquiring it so a newer hold
+	// or custom limit wins. Keep the steady-state path read-only.
+	if err := s.lockLogin(ctx, tx); err != nil {
+		return 0, err
+	}
+	limit, err = read()
+	if err != nil || !needsChange(limit) {
+		return limit, err
+	}
+	_, err = tx.Exec(ctx, fmt.Sprintf("ALTER ROLE %s CONNECTION LIMIT %d", login, budget))
+	return budget, err
+}
+
+func (s gatewayStore) lockLogin(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, "ALTER ROLE "+pgx.Identifier{s.login()}.Sanitize())
+	return err
+}
+
+// PostgreSQL 16 serializes GRANT and REVOKE on the granted role, not
+// the login tuple. Membership cycles are forbidden, so revoking a role
+// from itself takes that lock without adding or removing any grant.
+// Use only inside the rollback-only guard. Revalidate the locked owner
+// after waiting, including SET rights and any additional memberships.
+func (s gatewayStore) lockMembership(ctx context.Context, tx pgx.Tx) (string, error) {
+	var owner string
+	if err := tx.QueryRow(ctx, `
+        SELECT DISTINCT o.rolname FROM pg_roles l
+        JOIN pg_auth_members m ON m.member=l.oid JOIN pg_roles o ON o.oid=m.roleid
+        WHERE l.rolname=$1 AND o.rolname IN ($2,$3)`,
+		s.login(), storeRole("shared", s.scope+":"+s.id), storeRole("shared", s.scope)).Scan(&owner); err != nil {
+		return "", err
+	}
+	role := pgx.Identifier{owner}.Sanitize()
+	// Suppress the expected warning about the nonexistent self-grant.
+	if _, err := tx.Exec(ctx, "SET LOCAL client_min_messages = error; REVOKE "+role+" FROM "+role); err != nil {
+		return "", err
+	}
+	return owner, nil
+}
+
+// A rollout can reuse a published Secret. Commit any budget increase before
+// standby startup, then lock and revalidate the login through the separate
+// assignment reservation. Never depend on a pending budget change to serve
+// builders whose assignments have already been paused.
+func (d *deploymentReconciler) withSharedLogin(ctx context.Context, root platformstate.GatewayRoot, reserve func(context.Context) error) error {
+	s, err := resolveStore(root, nil, d.env)
+	if err != nil {
+		return err
+	}
+	if s.owner != "shared" {
+		return errors.New("expected shared gateway")
+	}
+	mode := commitChanges
+	if reserve != nil {
+		mode = reservationGuard
+	}
+	return s.withAdmin(ctx, mode, func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SET LOCAL search_path = pg_catalog"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+s.id); err != nil {
+			return err
+		}
+		if err := d.checkWrite(ctx, root); err != nil {
+			return err
+		}
+		var lockedOwner string
+		if reserve == nil {
+			if _, err := s.capLogin(ctx, tx); err != nil {
+				return err
+			}
+		} else {
+			if err := s.lockLogin(ctx, tx); err != nil {
+				return err
+			}
+			owner, err := s.lockMembership(ctx, tx)
+			if err != nil {
+				return err
+			}
+			lockedOwner = owner
+		}
+		// Verify after any lock wait. A concurrent NOLOGIN, lost SET grant
+		// or hold invalidates admission, even on a retry at the new default.
+		var valid bool
+		if err := tx.QueryRow(ctx, `
+            SELECT current_database()=$1 AND count(DISTINCT o.oid)=1 AND bool_and(
+                l.rolcanlogin AND NOT l.rolsuper AND NOT l.rolcreaterole
+                AND l.rolconnlimit > $5 AND l.rolconnlimit <= $6
+                AND NOT o.rolcanlogin AND o.rolname IN ($3,$4)
+                AND ($7::text='' OR o.rolname=$7) AND pg_has_role(l.oid,o.oid,'SET'))
+            FROM pg_roles l JOIN pg_auth_members m ON m.member=l.oid
+            JOIN pg_roles o ON o.oid=m.roleid WHERE l.rolname=$2`,
+			s.scope, s.login(), storeRole("shared", s.scope+":"+s.id), storeRole("shared", s.scope),
+			connectionsPerGatewayPod, 2*connectionsPerGatewayPod, lockedOwner).Scan(&valid); err != nil {
+			return err
+		}
+		if !valid {
+			return errors.New("shared gateway login unavailable, restricted or missing its owner")
+		}
+		if err := d.checkWrite(ctx, root); err != nil {
+			return err
+		}
+		if reserve != nil {
+			return reserve(ctx)
+		}
+		return nil
+	})
 }
 
 // Node's uselibpqcompat flag selects semantics pgx already implements.
@@ -297,6 +424,17 @@ func connectAgentStore(ctx context.Context, raw string) (*pgx.Conn, error) {
 }
 
 func (s gatewayStore) provision(ctx context.Context, token string, check func() error) error {
+	return s.withAdmin(ctx, commitChanges, func(ctx context.Context, tx pgx.Tx) error { return s.issue(ctx, tx, token, check) })
+}
+
+type storeAdminMode int
+
+const (
+	commitChanges storeAdminMode = iota
+	reservationGuard
+)
+
+func (s gatewayStore) withAdmin(ctx context.Context, mode storeAdminMode, run func(context.Context, pgx.Tx) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	conn, err := connectAgentStore(ctx, s.admin)
@@ -304,7 +442,21 @@ func (s gatewayStore) provision(ctx context.Context, token string, check func() 
 		return errors.New("store administration connection failed")
 	}
 	defer conn.Close(ctx)
-	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return s.issue(ctx, tx, token, check) })
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := run(ctx, tx); err != nil {
+		return err
+	}
+	// The platform transaction has already reserved the roster. This
+	// separate connection held only locks. Its cleanup must never turn
+	// a successful reservation into a failed handoff.
+	if mode == reservationGuard {
+		return nil
+	}
+	return tx.Commit(ctx)
 }
 
 func (d *deploymentReconciler) prepareGateway(ctx context.Context, root platformstate.GatewayRoot) error {
@@ -375,106 +527,90 @@ func (d *deploymentReconciler) prepareGateway(ctx context.Context, root platform
 	return check()
 }
 
-func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error) error {
+// lockRetirement fences the gateway's login and returns its role id, or zero
+// when the login is absent.
+func (s gatewayStore) lockRetirement(ctx context.Context, tx pgx.Tx, check func() error) (oid uint32, err error) {
 	if s.id == "" || s.scope == "" || check == nil {
-		return errors.New("gateway store retirement scope missing")
+		return 0, errors.New("gateway store retirement scope missing")
 	}
 	exec := func(sql string, args ...any) error { _, err := tx.Exec(ctx, sql, args...); return err }
 	if err := exec("SET LOCAL search_path = pg_catalog"); err != nil {
-		return err
+		return 0, err
 	}
 	if err := exec("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+s.id); err != nil {
-		return err
+		return 0, err
 	}
 	if s.uid != "" {
 		// Serialize removal of the per-gateway grant with issuance and
 		// handoff for the same user, in gateway then user lock order.
 		if s.owner != "builder:"+s.uid {
-			return errors.New("retirement owner changed")
+			return 0, errors.New("retirement owner changed")
 		}
 		if err := exec("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:user:"+s.uid); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if err := check(); err != nil {
+		return 0, err
+	}
+	err = tx.QueryRow(ctx, "SELECT oid FROM pg_roles WHERE rolname=$1", s.login()).Scan(&oid)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return oid, err
+}
+
+// disableLogin ends the gateway's sessions and keeps its login disabled until
+// tx ends. The login keeps its owner membership until removeAccess has seen
+// every session end.
+func (s gatewayStore) disableLogin(ctx context.Context, tx pgx.Tx, oid uint32) error {
+	// A session can hold its own role row through an open password change.
+	// End it first, or disabling the login waits on that transaction.
+	if err := s.terminateSessions(ctx, tx, oid); err != nil {
 		return err
 	}
-	login := pgx.Identifier{s.login()}.Sanitize()
-	var oid uint32
-	err := tx.QueryRow(ctx, "SELECT oid FROM pg_roles WHERE rolname=$1", s.login()).Scan(&oid)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	_, err := tx.Exec(ctx, "ALTER ROLE "+pgx.Identifier{s.login()}.Sanitize()+" NOLOGIN")
+	return err
+}
+
+func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error) error {
+	oid, err := s.lockRetirement(ctx, tx, check)
+	if err != nil {
 		return err
 	}
-	if err == nil {
-		const from = " FROM pg_stat_activity WHERE usesysid=$1 AND pid<>pg_backend_pid()"
-		sessions := func() (bool, error) {
-			if err := exec("SELECT pg_stat_clear_snapshot()"); err != nil {
-				return false, err
-			}
-			var active bool
-			err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1"+from+")", oid).Scan(&active)
-			return active, err
-		}
-		active, err := sessions()
-		if err != nil {
+	if oid != 0 {
+		if err := s.disableLogin(ctx, tx, oid); err != nil {
 			return err
 		}
-		if active {
-			if err := exec("GRANT " + login + " TO CURRENT_USER WITH SET TRUE"); err != nil {
-				return err
-			}
-			if err := exec("SET LOCAL ROLE " + login); err != nil {
-				return err
-			}
-			if err := exec("SELECT pg_terminate_backend(pid)"+from, oid); err != nil {
-				return err
-			}
-			if err := exec("RESET ROLE"); err != nil {
-				return err
-			}
-			if err := exec("REVOKE " + login + " FROM CURRENT_USER"); err != nil {
-				return err
-			}
-		}
-		if err := exec("ALTER ROLE " + login + " NOLOGIN"); err != nil {
+	}
+	return s.removeAccess(ctx, tx, oid, oid != 0, check)
+}
+
+func (s gatewayStore) removeAccess(ctx context.Context, tx pgx.Tx, oid uint32, exists bool, check func() error) error {
+	if err := s.drainSessions(ctx, tx, oid, exists, check); err != nil {
+		return err
+	}
+	exec := func(sql string) error { _, err := tx.Exec(ctx, sql); return err }
+	if exists && s.uid != "" {
+		login := pgx.Identifier{s.login()}.Sanitize()
+		// The owner survives the home. Only this retired gateway's login
+		// must leave it before the next home can prove sole membership.
+		owner := s.binding().Owner
+		var granted bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.roleid
+			WHERE m.member=$1 AND r.rolname=$2)`, oid, owner).Scan(&granted); err != nil {
 			return err
 		}
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			active, err := sessions()
-			if err != nil {
+		if granted {
+			if err := exec("REVOKE " + pgx.Identifier{owner}.Sanitize() + " FROM " + login); err != nil {
 				return err
 			}
-			if !active {
-				break
-			}
-			if time.Now().After(deadline) {
-				return errors.New("gateway sessions still active")
-			}
-			if err := exec("SELECT pg_sleep(0.1)"); err != nil {
-				return err
-			}
-		}
-		if s.uid != "" {
-			// The owner survives the home. Only this retired gateway's login
-			// must leave it before the next home can prove sole membership.
-			owner := s.binding().Owner
-			var granted bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (
-				SELECT FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.roleid
-				WHERE m.member=$1 AND r.rolname=$2)`, oid, owner).Scan(&granted); err != nil {
+			if err := tx.QueryRow(ctx, "SELECT pg_has_role($1::oid, $2::name, 'MEMBER')", oid, owner).Scan(&granted); err != nil {
 				return err
 			}
 			if granted {
-				if err := exec("REVOKE " + pgx.Identifier{owner}.Sanitize() + " FROM " + login); err != nil {
-					return err
-				}
-				if err := tx.QueryRow(ctx, "SELECT pg_has_role($1::oid, $2::name, 'MEMBER')", oid, owner).Scan(&granted); err != nil {
-					return err
-				}
-				if granted {
-					return errors.New("retired gateway still has builder membership")
-				}
+				return errors.New("retired gateway still has builder membership")
 			}
 		}
 	}
@@ -496,6 +632,82 @@ func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error)
 	return check()
 }
 
+const gatewaySessions = " FROM pg_stat_activity WHERE usesysid=$1 AND pid<>pg_backend_pid()"
+
+func (s gatewayStore) terminateSessions(ctx context.Context, tx pgx.Tx, oid uint32) error {
+	// Undo the temporary grant exactly, including any preexisting options.
+	// Termination itself is independent of the savepoint.
+	temp, err := tx.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	login := pgx.Identifier{s.login()}.Sanitize()
+	for _, sql := range []string{"GRANT " + login + " TO CURRENT_USER WITH SET TRUE", "SET LOCAL ROLE " + login} {
+		if _, err := temp.Exec(ctx, sql); err != nil {
+			return err
+		}
+	}
+	if _, err := temp.Exec(ctx, "SELECT pg_terminate_backend(pid)"+gatewaySessions, oid); err != nil {
+		return err
+	}
+	return temp.Rollback(ctx)
+}
+
+// drainSessions waits for the sessions of a disabled login to end. Dropping a
+// role leaves its sessions connected, and only a member of it could end them.
+// Nothing tells whose they were, so they block every retirement in this
+// database, also when a login was created again under the same name.
+func (s gatewayStore) drainSessions(ctx context.Context, tx pgx.Tx, oid uint32, exists bool, check func() error) error {
+	refresh := func() error { _, err := tx.Exec(ctx, "SELECT pg_stat_clear_snapshot()"); return err }
+	if err := refresh(); err != nil {
+		return err
+	}
+	// A backend checks its login before it reports its user, and holds its
+	// startup transaction until then. Wait for the ones that may have passed.
+	var startups []string
+	if err := tx.QueryRow(ctx, `SELECT coalesce(array_agg(l.virtualxid),'{}')
+ FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid=l.pid
+ WHERE l.locktype='virtualxid' AND l.granted AND l.virtualtransaction=l.virtualxid
+ AND (a.pid IS NULL OR a.usesysid IS NULL AND a.backend_type='client backend')`).Scan(&startups); err != nil {
+		return err
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		var pending, active, dropped bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='virtualxid' AND virtualxid=ANY($1::text[]))", startups).Scan(&pending); err != nil {
+			return err
+		}
+		// Read sessions after startups. A finished startup is listed by now.
+		if err := refresh(); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT`+gatewaySessions+`), EXISTS(
+ SELECT FROM pg_stat_activity a WHERE a.datname=current_database() AND a.usesysid<>0
+ AND NOT EXISTS (SELECT FROM pg_roles r WHERE r.oid=a.usesysid))`, oid).Scan(&active, &dropped); err != nil {
+			return err
+		}
+		if !pending && !active && !dropped {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			if dropped {
+				return errors.New("a dropped login left sessions connected")
+			}
+			return errors.New("gateway sessions still active")
+		}
+		if active && exists {
+			if err := check(); err != nil {
+				return err
+			}
+			if err := s.terminateSessions(ctx, tx, oid); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, "SELECT pg_sleep(0.1)"); err != nil {
+			return err
+		}
+	}
+}
+
 func (s gatewayStore) retire(ctx context.Context, check func() error) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -504,5 +716,39 @@ func (s gatewayStore) retire(ctx context.Context, check func() error) error {
 		return errors.New("store retirement connection failed")
 	}
 	defer conn.Close(ctx)
-	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return s.revoke(ctx, tx, check) })
+	// Issuance waits on this lock too. Holding it across both transactions keeps
+	// a queued issuer from enabling the login while an old session is connected.
+	if _, err := conn.Exec(ctx, "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+s.id); err != nil {
+		return err
+	}
+	// Sessions can reconnect until the disabled login commits.
+	var oid uint32
+	if err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) (err error) {
+		if oid, err = s.lockRetirement(ctx, tx, check); err != nil {
+			return err
+		}
+		if oid != 0 {
+			if err := s.disableLogin(ctx, tx, oid); err != nil {
+				return err
+			}
+		}
+		return check()
+	}); err != nil {
+		return err
+	}
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		current, err := s.lockRetirement(ctx, tx, check)
+		if err != nil {
+			return err
+		}
+		if current != 0 {
+			if current != oid {
+				return errors.New("gateway login was replaced during retirement")
+			}
+			if err := s.disableLogin(ctx, tx, oid); err != nil {
+				return err
+			}
+		}
+		return s.removeAccess(ctx, tx, oid, current != 0, check)
+	})
 }

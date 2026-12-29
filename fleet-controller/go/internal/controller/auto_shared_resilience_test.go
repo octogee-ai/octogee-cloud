@@ -27,7 +27,10 @@ type resiliencePodsTransport struct {
 	endpoints map[string]surge.SurgePod
 }
 
-func (p *resiliencePodsTransport) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+func (p *resiliencePodsTransport) Request(ctx context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	if req.Path == "/api/v1/namespaces/ns/pods/fleet" {
+		return (&controllerPodObservation{status: 200, uid: "live"}).Request(ctx, req)
+	}
 	_, id, _ := strings.Cut(req.Query["labelSelector"], "gateway-id=")
 	ep, ok := p.endpoints[id]
 	if !ok {
@@ -88,6 +91,11 @@ func newAutoSharedFixture(t *testing.T, phase string) *autoSharedFixture {
 
 func newAutoSharedWorkspace(t *testing.T, phase, slug string) *autoSharedFixture {
 	t.Helper()
+	return newAutoSharedPlacement(t, phase, slug, "shared-old", 3)
+}
+
+func newAutoSharedPlacement(t *testing.T, phase, slug, from string, epoch int) *autoSharedFixture {
+	t.Helper()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
@@ -119,9 +127,9 @@ func newAutoSharedWorkspace(t *testing.T, phase, slug string) *autoSharedFixture
 		now:       time.UnixMilli(1_700_000_000_000),
 		uid:       "u-resilience",
 		slug:      slug,
-		from:      "shared-old",
+		from:      from,
 		to:        "shared-new",
-		epoch:     3,
+		epoch:     epoch,
 		agent:     "octogee-" + slug + "-coach",
 	}
 	var releases [2]map[string]any
@@ -188,14 +196,17 @@ func newAutoSharedWorkspace(t *testing.T, phase, slug string) *autoSharedFixture
 	row := platformstate.GatewayAssignment{GatewayID: f.from, UID: f.uid, Slug: f.slug, Epoch: f.epoch, State: "quiescing", Source: "onboarding", CreatedAt: 1, UpdatedAt: f.now.UnixMilli()}
 	f.opID = adminapi.SharedDrainMove(row, f.to, 0).ID
 	f.migID = "mig-" + f.opID
-	row.UpdatedByOperationID = &f.opID
+	if phase == "pending" {
+		row.State = "serving"
+	} else {
+		row.UpdatedByOperationID = &f.opID
+	}
 	check(db.Gateways.CreateAssignment(ctx, row))
 	check(db.Users.Patch(ctx, f.uid, map[string]any{
 		"gateway":             map[string]any{"gatewayId": f.from, "gatewayAssignedAt": 1},
 		"openclaw":            map[string]any{"status": "complete"},
 		"workspaceCheckpoint": map[string]any{"gatewayId": f.from, "assignmentEpoch": f.epoch, "commits": map[string]any{"workspace": f.rev}, "observedAt": f.now.UnixMilli()},
 	}, nil))
-	check(db.Users.SetFence(ctx, f.uid, "migration", map[string]any{"operationId": f.opID, "state": "preparing", "startedAt": f.now.UnixMilli()}, "absent"))
 	check(db.AgentStores.Put(ctx, f.uid, platformstate.AgentStoreRecord{
 		Kind:            "agent",
 		AgentID:         f.agent,
@@ -206,6 +217,20 @@ func newAutoSharedWorkspace(t *testing.T, phase, slug string) *autoSharedFixture
 		RecordedAt:      1,
 	}))
 
+	f.d = &deploymentReconciler{
+		store: db,
+		k8s:   kube.NewClient("fixture", &resiliencePodsTransport{endpoints: f.endpoints}),
+		surge: &surge.SurgeRuntimeClient{PrivateKey: testFleetKey(t)},
+		now:   func() time.Time { return f.now },
+	}
+	if phase == "pending" {
+		move := adminapi.SharedDrainMove(row, f.to, 0)
+		move.Pair = ""
+		_, err := move.Enqueue(ctx, db, f.now.UnixMilli(), false)
+		check(err)
+		return f
+	}
+	check(db.Users.SetFence(ctx, f.uid, "migration", map[string]any{"operationId": f.opID, "state": "preparing", "startedAt": f.now.UnixMilli()}, "absent"))
 	claimAt := f.now.UnixMilli()
 	input := map[string]any{
 		"source":               "continuous-placement-policy",
@@ -309,12 +334,6 @@ func newAutoSharedWorkspace(t *testing.T, phase, slug string) *autoSharedFixture
 	}
 	check(db.Journal.CreateOperation(ctx, opDoc))
 
-	f.d = &deploymentReconciler{
-		store: db,
-		k8s:   kube.NewClient("fixture", &resiliencePodsTransport{endpoints: f.endpoints}),
-		surge: &surge.SurgeRuntimeClient{PrivateKey: testFleetKey(t)},
-		now:   func() time.Time { return f.now },
-	}
 	return f
 }
 

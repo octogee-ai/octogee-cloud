@@ -3,6 +3,7 @@ package main
 import (
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -48,7 +49,7 @@ func TestPlanBundle(t *testing.T) {
 			t.Fatalf("unexpected init config: %+v", plan.Init.Config)
 		}
 		gw := plan.Services[0]
-		if gw.Name != "octogee-gateway" || gw.Config.Entrypoint != nil {
+		if gw.Name != "octogee-gateway" || gw.Config.User != "1000:1000" || gw.Config.Entrypoint != nil {
 			t.Fatalf("unexpected gateway: %+v", gw)
 		}
 		wantBinds := []string{
@@ -68,6 +69,9 @@ func TestPlanBundle(t *testing.T) {
 			t.Fatalf("bad spec labels: %v", gw.Config.Labels)
 		}
 		edge := plan.Services[1]
+		if edge.Name != "octogee-gateway-edge" || edge.Config.User != "1000:1000" {
+			t.Fatalf("unexpected gateway-edge: %+v", edge)
+		}
 		hasK8s := false
 		for _, e := range *edge.Config.Env {
 			if e == "KUBERNETES_SERVICE_HOST=10.128.0.2" {
@@ -77,9 +81,15 @@ func TestPlanBundle(t *testing.T) {
 		if !hasK8s || edge.Config.HostConfig.RestartPolicy.Name != "on-failure" {
 			t.Fatalf("unexpected edge: %+v", edge)
 		}
-		edgeBinds := strings.Join(*edge.Config.HostConfig.Binds, ",")
-		if !strings.Contains(edgeBinds, "/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro") {
-			t.Fatalf("edge missing desktop control secret bind: %s", edgeBinds)
+		for _, svc := range plan.Services {
+			for _, bind := range []string{
+				"/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro",
+				"/run/octogee-stepup:/run/octogee-stepup:ro",
+			} {
+				if got, want := slices.Contains(*svc.Config.HostConfig.Binds, bind), svc.Name == edge.Name; got != want {
+					t.Fatalf("%s has bind %s = %v, want %v", svc.Name, bind, got, want)
+				}
+			}
 		}
 	})
 
@@ -155,6 +165,9 @@ func TestPlanBundle(t *testing.T) {
 			return p
 		}
 		x11 := withShm(strPtr("x11"))
+		if x11.Services[0].Config.User != "1000:1000" || x11.Init.Config.User != "1000:1000" || x11.Services[1].Config.User != "1000:1000" {
+			t.Fatalf("expected x11 gateway, init and edge to run as 1000:1000, got gw=%s init=%s edge=%s", x11.Services[0].Config.User, x11.Init.Config.User, x11.Services[1].Config.User)
+		}
 		gw := x11.Services[0].Config.HostConfig
 		if gw.ShmSize == nil || *gw.ShmSize != 256*1024*1024 {
 			t.Fatalf("expected 256MiB ShmSize, got %v", gw.ShmSize)
@@ -187,15 +200,21 @@ func TestPlanBundle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p.Services[2].Name != "octogee-desktop-node" || p.Services[2].Config.HostConfig.PidMode != "host" {
-			t.Fatalf("unexpected desktop-node: %+v", p.Services[2])
+		if p.Services[2].Name != "octogee-desktop-node" || p.Services[2].Config.User != "1000:1000" || p.Services[2].Config.HostConfig.PidMode != "host" {
+			t.Fatalf("unexpected desktop-node (must run as 1000:1000 and see the desktop's processes): %+v", p.Services[2])
 		}
-		if p.Services[0].Config.HostConfig.PidMode != "" || len(p.Services[0].Config.HostConfig.Mounts) != 1 {
-			t.Fatalf("unexpected gateway mounts/pidMode: %+v", p.Services[0].Config.HostConfig)
+		if p.Services[0].Config.HostConfig.PidMode != "" {
+			t.Fatalf("unexpected gateway pidMode: %+v", p.Services[0].Config.HostConfig)
+		}
+		mountsAuth := func(spec DockerContainerSpec) bool {
+			return slices.ContainsFunc(spec.Config.HostConfig.Mounts, func(m DockerMount) bool { return m.Target == GatewayHostDesktopAuthDir && m.ReadOnly })
+		}
+		if !mountsAuth(p.Services[0]) {
+			t.Fatalf("gateway has no desktop auth: %+v", p.Services[0].Config.HostConfig.Mounts)
 		}
 		noAuth, err := PlanBundle(bundleFixture(), PlanContext{StateRoot: ctx.StateRoot, InstanceID: ctx.InstanceID, DesktopAuth: false})
-		if err != nil || len(noAuth.Services[0].Config.HostConfig.Mounts) != 0 {
-			t.Fatalf("expected no mounts when desktopAuth=false")
+		if err != nil || mountsAuth(noAuth.Services[0]) {
+			t.Fatalf("expected no desktop auth mount when desktopAuth=false")
 		}
 		if SpecVersion(noAuth.Services[0]) == SpecVersion(p.Services[0]) {
 			t.Fatal("spec should differ when desktopAuth changes")

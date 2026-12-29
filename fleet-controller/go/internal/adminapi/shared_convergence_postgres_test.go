@@ -11,6 +11,15 @@ import (
 )
 
 func TestPostgresSharedDrainWithRequestedLease(t *testing.T) {
+	testRequestedLeaseDrain(t, false)
+}
+
+func TestPostgresSharedDrainWithStalledPrewarmAfterRollback(t *testing.T) {
+	testRequestedLeaseDrain(t, true)
+}
+
+func testRequestedLeaseDrain(t *testing.T, staleRetry bool) {
+	t.Helper()
 	ctx := t.Context()
 	f := placementFixture{t: t, db: postgresAdminFixture(t), now: 50000}
 	const uid, slug, from, to = "req-owner", "mara", "shared-old", "shared-new"
@@ -53,38 +62,20 @@ func TestPostgresSharedDrainWithRequestedLease(t *testing.T) {
 
 	// Targetless requested lease on draining source is admitted.
 	f.check(f.db.Users.SetActivationLease(ctx, uid, placementRow{"status": "requested", "leaseId": "wake-lease", "generation": 2, "sourceGatewayId": from, "sourceAssignmentEpoch": epoch, "targetGatewayId": nil, "entitlementTier": "builder-m", "sizingTier": "m"}, platformstate.ActivationLeaseFence{}))
+	var verify func()
+	if staleRetry {
+		verify = prepareStalledPrewarm(t, f, a, &move)
+	}
 	for _, dry := range []bool{true, false} {
 		if _, err := move.Enqueue(ctx, f.db, f.now, dry); err != nil {
 			t.Fatalf("drain enqueue (dry=%v) failed: %v", dry, err)
 		}
 	}
 
-	op, err := f.db.Journal.GetOperation(ctx, move.ID)
-	f.check(err)
-	state, err := migration.ReadMove(ctx, f.db, *op)
-	f.check(err)
-	in := state.Request
-	in.ClaimStartedAt = f.now + 1
-	f.check(f.db.Journal.PatchOperation(ctx, op.ID, placementRow{"status": "running", "startedAt": in.ClaimStartedAt, "schedulerHandoff": placementRow{"migrationId": in.MigrationID, "scheduleTransfer": true}, "output": placementRow{"sharedMoveVersion": "1"}}, nil))
-	f.check(f.db.Users.SetFence(ctx, uid, "migration", placementRow{"operationId": op.ID, "state": "moving"}, "absent"))
-	f.check(f.db.Gateways.PatchAssignment(ctx, from, uid, placementRow{"state": "quiescing", "updatedByOperationId": op.ID}, &platformstate.GatewayAssignmentFence{Epoch: &epoch}))
-	f.check(f.db.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: uid, MigrationID: in.MigrationID, Slug: slug, SourceGatewayID: from, TargetGatewayID: to, SnapshotAt: f.now + 2, Records: []any{}, Skipped: []any{}}))
-	for _, mode := range []string{"keys", "pre", "final"} {
-		taskID := platformstate.MigrationTransferTaskID(in.MigrationID, mode)
-		owner := "controller-test"
-		expires := f.now + 60000
-		task := platformstate.MigrationTransferTask{
-			ID: taskID, Kind: "gateway-rsync-transfer", Mode: mode, MigrationID: in.MigrationID,
-			Slug: slug, SourceGatewayID: from, TargetGatewayID: to, Status: "running",
-			Attempt: 1, AttemptID: "a1", LeaseOwner: &owner,
-			LeasePod:       &platformstate.MigrationTransferLeasePod{Name: "controller", UID: "controller-uid"},
-			LeaseExpiresAt: &expires, CreatedAt: f.now + 1, UpdatedAt: f.now + 1, StartedAt: f.now + 1,
-		}
-		f.check(f.db.MigrationTasks.Claim(ctx, task, "", true))
-		f.check(f.db.MigrationTasks.Finish(ctx, taskID, platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "a1", LeaseOwner: owner}, f.now+2, nil))
+	if staleRetry {
+		verify()
 	}
-
-	f.check(migration.CommitSharedCutover(ctx, f.db, in, f.now+3))
+	f.cutOver(move, a)
 
 	after, err := f.db.Users.Get(ctx, uid)
 	f.check(err)
@@ -94,6 +85,37 @@ func TestPostgresSharedDrainWithRequestedLease(t *testing.T) {
 	if after.ActivationLease["status"] != "requested" || after.ActivationLease["sourceGatewayId"] != to || after.ActivationLease["sourceAssignmentEpoch"] != float64(epoch+1) || after.ActivationLease["targetGatewayId"] != nil || after.ActivationLease["leaseId"] != "wake-lease" {
 		t.Fatalf("expected requested lease rebound to (%s, %d), got %#v", to, epoch+1, after.ActivationLease)
 	}
+}
+
+// cutOver runs an admitted drain through its committed change of assignment.
+func (f *placementFixture) cutOver(move PlacementMove, a platformstate.GatewayAssignment) {
+	f.t.Helper()
+	ctx := f.t.Context()
+	op, err := f.db.Journal.GetOperation(ctx, move.ID)
+	f.check(err)
+	state, err := migration.ReadMove(ctx, f.db, *op)
+	f.check(err)
+	in := state.Request
+	in.ClaimStartedAt = f.now + 1
+	f.check(f.db.Journal.PatchOperation(ctx, op.ID, placementRow{"status": "running", "startedAt": in.ClaimStartedAt, "schedulerHandoff": placementRow{"migrationId": in.MigrationID, "scheduleTransfer": true}, "output": placementRow{"sharedMoveVersion": "1"}}, nil))
+	f.check(f.db.Users.SetFence(ctx, a.UID, "migration", placementRow{"operationId": op.ID, "state": "moving"}, "absent"))
+	f.check(f.db.Gateways.PatchAssignment(ctx, a.GatewayID, a.UID, placementRow{"state": "quiescing", "updatedByOperationId": op.ID}, &platformstate.GatewayAssignmentFence{Epoch: &a.Epoch}))
+	f.check(f.db.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: a.UID, MigrationID: in.MigrationID, Slug: a.Slug, SourceGatewayID: a.GatewayID, TargetGatewayID: move.To, SnapshotAt: f.now + 2, Records: []any{}, Skipped: []any{}}))
+	for _, mode := range []string{"keys", "pre", "final"} {
+		taskID := platformstate.MigrationTransferTaskID(in.MigrationID, mode)
+		owner := "controller-test"
+		expires := f.now + 60000
+		task := platformstate.MigrationTransferTask{
+			ID: taskID, Kind: "gateway-rsync-transfer", Mode: mode, MigrationID: in.MigrationID,
+			Slug: a.Slug, SourceGatewayID: a.GatewayID, TargetGatewayID: move.To, Status: "running",
+			Attempt: 1, AttemptID: "a1", LeaseOwner: &owner,
+			LeasePod:       &platformstate.MigrationTransferLeasePod{Name: "controller", UID: "controller-uid"},
+			LeaseExpiresAt: &expires, CreatedAt: f.now + 1, UpdatedAt: f.now + 1, StartedAt: f.now + 1,
+		}
+		f.check(f.db.MigrationTasks.Claim(ctx, task, "", true))
+		f.check(f.db.MigrationTasks.Finish(ctx, taskID, platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "a1", LeaseOwner: owner}, f.now+2, nil))
+	}
+	f.check(migration.CommitSharedCutover(ctx, f.db, in, f.now+3))
 }
 
 func TestPostgresPreCutoverRolledBackActivation(t *testing.T) {

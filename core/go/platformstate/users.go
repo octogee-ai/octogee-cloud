@@ -486,14 +486,6 @@ func (r *UsersRepo) ListSlugsByGateway(ctx context.Context, gatewayIDs []string)
 	return out, nil
 }
 
-func (r *UsersRepo) ListAdmitted(ctx context.Context) ([]PlatformUserRecord, error) {
-	rows, err := SelectRecords(ctx, r.session, "builders.records.listAdmitted", selectUsersSQL+" WHERE b.admitted ORDER BY b.uid")
-	if err != nil {
-		return nil, err
-	}
-	return decodeUserRows(rows)
-}
-
 func (r *UsersRepo) ListAll(ctx context.Context) ([]PlatformUserRecord, error) {
 	rows, err := SelectRecords(ctx, r.session, "builders.records.listAll", selectUsersSQL+" WHERE TRUE ORDER BY b.uid")
 	if err != nil {

@@ -113,6 +113,7 @@ type GatewayVmRuntimeBundle struct {
 	HomeRestoreCheckpoint *GatewayVmHomeCheckpoint    `json:"homeRestoreCheckpoint,omitempty"`
 	OpenShell             *GatewayVmOpenShellConfig   `json:"openshell,omitempty"`
 	OpenShellWithdrawal   bool                        `json:"openShellWithdrawal,omitempty"`
+	AllowPasswordlessSudo bool                        `json:"allowPasswordlessSudo,omitempty"`
 }
 
 type HomeCheckpointSignal struct {
@@ -147,10 +148,20 @@ type GatewayVmOpenShellSample struct {
 	Ready         bool   `json:"ready"`
 }
 
+// Failures counts consecutive init exits with this same error.
+type GatewayVmInitFailure struct {
+	BundleVersion string `json:"bundleVersion"`
+	RenderedAt    int64  `json:"renderedAt"`
+	Failures      int    `json:"failures"`
+	Error         string `json:"error"`
+	cause         string
+}
+
 type GatewayVmImageSample struct {
-	OpenShell  *GatewayVmOpenShellSample `json:"openShell,omitempty"`
-	Agent      *GatewayVmContainerImage  `json:"agent,omitempty"`
-	Containers []GatewayVmContainerImage `json:"containers"`
+	OpenShell   *GatewayVmOpenShellSample `json:"openShell,omitempty"`
+	InitFailure *GatewayVmInitFailure     `json:"initFailure,omitempty"`
+	Agent       *GatewayVmContainerImage  `json:"agent,omitempty"`
+	Containers  []GatewayVmContainerImage `json:"containers"`
 }
 
 type GatewayVmBootRecoverySample struct {

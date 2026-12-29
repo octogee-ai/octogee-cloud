@@ -3,17 +3,22 @@ package usageledger
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
-func TestPostgresUsageLedgerEndToEnd(t *testing.T) {
+func postgresLedger(t *testing.T, schema string) *PostgresUsageLedger {
+	t.Helper()
 	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
 	}
-	ctx := context.Background()
+	ctx := t.Context()
 	settings, err := platformstate.SettingsFromOS()
 	if err != nil {
 		t.Fatalf("SettingsFromOS: %v", err)
@@ -22,20 +27,24 @@ func TestPostgresUsageLedgerEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPool: %v", err)
 	}
-	defer pool.Close()
-
-	const schema = "usage_ledger_go_test"
+	t.Cleanup(pool.Close)
 	if _, err := pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
 		t.Fatalf("drop schema: %v", err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		_, _ = pool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
-	}()
+	})
 
 	ledger := NewPostgresUsageLedger(pool, schema)
 	if err := ledger.EnsureSchema(ctx); err != nil {
 		t.Fatalf("EnsureSchema: %v", err)
 	}
+	return ledger
+}
+
+func TestPostgresUsageLedgerEndToEnd(t *testing.T) {
+	ledger := postgresLedger(t, "usage_ledger_go_test")
+	ctx := t.Context()
 
 	nowMs := int64(1_800_000_000_000)
 	winStart := UsageWindowStartMs(nowMs)
@@ -156,5 +165,61 @@ func TestPostgresUsageLedgerEndToEnd(t *testing.T) {
 	summary, err := ledger.ReadOwnerUsageSummary(ctx, "u-1", nowMs)
 	if err != nil || summary.BalanceUsd != 25.0 || summary.Window.TotalTokens != 1500 || summary.Lifetime.RequestCount != 1 || len(summary.ActiveFundedBudgets) != 1 {
 		t.Fatalf("ReadOwnerUsageSummary: %+v err=%v", summary, err)
+	}
+}
+
+func TestPostgresConcurrentChargesAreEachCountedOnce(t *testing.T) {
+	ledger := postgresLedger(t, "usage_ledger_concurrency_test")
+	ctx := t.Context()
+	const nowMs, calls = int64(1_800_000_000_000), 24
+	owner := "u-1"
+	budget := UpsertFundedBudgetInput{LedgerKey: "grant-1", OwnerUID: owner, Binding: map[string]any{"program": "starter"}, ExpiresAtMs: nowMs + 86_400_000, NowMs: nowMs}
+	if _, err := ledger.UpsertFundedBudgetLedger(ctx, budget); err != nil {
+		t.Fatal(err)
+	}
+	var applied atomic.Int32
+	counts := make([]int, calls)
+	var group sync.WaitGroup
+	for i := range calls * 2 {
+		group.Go(func() {
+			event := i % calls
+			ok, err := ledger.Record(ctx, UsageLedgerEntry{
+				EventID: fmt.Sprint("call-", event), OwnerKey: owner, CreatedAt: nowMs, ExpiresAt: nowMs + 1000, TotalTokens: 10, CostUsd: 0.25, ChargeUsd: 0.5, Event: map[string]any{},
+				SpendPeriods:         []SpendPeriodEntry{{Period: SpendPeriodWindow, StartMs: UsageWindowStartMs(nowMs)}},
+				BalanceDebitOwnerUID: &owner,
+				FundedBudget:         &FundedBudgetCharge{LedgerKey: budget.LedgerKey, OwnerUID: owner, Binding: budget.Binding, ExpiresAtMs: budget.ExpiresAtMs},
+			})
+			if err != nil {
+				t.Error(err)
+			}
+			if ok {
+				applied.Add(1)
+			}
+			if i < calls {
+				if counts[i], err = ledger.ReserveRequest(ctx, owner, RateWindowStartMs(nowMs)); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	group.Wait()
+	slices.Sort(counts)
+	if applied.Load() != calls || counts[0] != 1 || counts[calls-1] != calls || len(slices.Compact(counts)) != calls {
+		t.Fatalf("applied %d of %d calls, reservations %v", applied.Load(), calls, counts)
+	}
+	spend, err := ledger.ReadSpend(ctx, owner, SpendPeriodWindow, UsageWindowStartMs(nowMs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	funded, err := ledger.ReadFundedBudgetLedger(ctx, budget.LedgerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	balance, err := ledger.ReadBalance(ctx, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spend.RequestCount != calls || spend.ChargeUsd != calls*0.5 || funded.RequestCount != calls || funded.ChargeUsd != calls*0.5 || balance != -calls*0.5 {
+		t.Fatalf("spend %+v, funded %+v, balance %v", spend, funded, balance)
 	}
 }

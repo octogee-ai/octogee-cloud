@@ -3,6 +3,7 @@
     {
       "name": "scripts",
       "installs": "scripts",
+      "go": true,
       "gateway-npm": true,
       "helm": true,
       "run": "cd scripts\npnpm run typecheck\npnpm test\npnpm run gate\n"
@@ -12,25 +13,21 @@
       "installs": "gateway-supervisor",
       "go": true,
       "goOnly": true,
-      "run": "cd gateway-supervisor/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 120s ./...\ncd ..\nops/prove-native-rsync.sh --suite\n"
+      "run": "cd gateway-supervisor/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -count=1 -timeout 120s ./...\ncd ..\nops/prove-native-rsync.sh --suite\n"
     },
     {
       "name": "vm-gateway-agent",
       "installs": "vm-gateway-agent",
       "go": true,
-      "run": "cd vm-gateway-agent\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\nCGO_ENABLED=0 go build -trimpath -ldflags=\"-s -w\" -o dist/octogee-vm-gateway-agent .\ngo test -race -timeout 60s ./...\n",
+      "run": "cd vm-gateway-agent\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\nCGO_ENABLED=0 go build -trimpath -ldflags=\"-s -w\" -o dist/octogee-vm-gateway-agent .\ngo test -race -count=1 -timeout 60s ./...\n",
       "goOnly": true
     },
     {
-      "name": "core",
-      "installs": "core",
-      "run": "cd core\npnpm run typecheck\npnpm test\n"
-    },
-    {
-      "name": "core-postgres",
-      "installs": "core",
-      "postgres": true,
-      "run": "node scripts/ci/core-postgres.mjs --only=ts\n"
+      "name": "vm-systemd",
+      "installs": "vm-systemd",
+      "go": true,
+      "goOnly": true,
+      "run": "cd scripts/go\nlog=\"$(mktemp)\"\nOCTOGEE_NATIVE_SYSTEMD=1 go test -count=1 -timeout 600s -v -run '^TestNative' ./vm | tee \"$log\"\npassed=\"$(grep -c '^--- PASS: TestNative' \"$log\")\"\ndefined=\"$(cat vm/*_test.go | grep -c '^func TestNative')\"\ntest \"$passed\" -eq \"$defined\"\n"
     },
     {
       "name": "go-postgres",
@@ -46,26 +43,23 @@
       "go": true,
       "goOnly": true,
       "postgres": true,
+      "helm": true,
       "run": "node scripts/ci/core-postgres.mjs --only=go-fleet\n"
-    },
-    {
-      "name": "core-testing",
-      "installs": "core-testing",
-      "run": "cd core-testing\npnpm run typecheck\npnpm test\n"
     },
     {
       "name": "provisioning-service",
       "installs": "provisioning-service",
+      "goOnly": true,
       "go": true,
       "postgres": true,
-      "run": "cd provisioning-service\npnpm run typecheck\nnode ../scripts/ci/provisioning-service-postgres.mjs\n"
+      "run": "cd provisioning-service\nnpm run typecheck\nnode ../scripts/ci/provisioning-service-postgres.mjs\n"
     },
     {
       "name": "gateway-edge",
       "installs": "gateway-edge",
       "go": true,
       "goOnly": true,
-      "run": "cd gateway-edge/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 120s ./...\n"
+      "run": "cd gateway-edge/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -count=1 -timeout 120s ./...\n"
     },
     {
       "name": "gateway-router",
@@ -85,14 +79,14 @@
       "name": "llm-broker",
       "installs": "llm-broker",
       "go": true,
-      "run": "cd llm-broker/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 60s ./...\n",
+      "run": "cd llm-broker/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -count=1 -timeout 60s ./...\n",
       "goOnly": true
     },
     {
       "name": "fleet-controller",
       "installs": "fleet-controller",
       "go": true,
-      "run": "cd fleet-controller/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 120s ./...\n",
+      "run": "cd fleet-controller/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -count=1 -timeout 120s ./...\n",
       "goOnly": true,
       "helm": true
     },
@@ -108,24 +102,18 @@
       "installs": "platform-api",
       "go": true,
       "goOnly": true,
-      "run": "cd platform-api/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 120s ./...\n"
-    },
-    {
-      "name": "tests",
-      "installs": "core scripts shared tests",
-      "helm": true,
-      "run": "cd tests\npnpm run typecheck\npnpm test\n"
+      "run": "cd platform-api/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -count=1 -timeout 120s ./...\n"
     },
     {
       "name": "release-artifacts",
-      "installs": "shared core core-testing scripts",
+      "installs": "shared scripts",
       "helm": true,
       "run": "node scripts/ci/release-packages.mjs pack --tag=v0.0.0 --out=\"$RUNNER_TEMP/packages\"\nnode scripts/ci/release-packages.mjs verify --out=\"$RUNNER_TEMP/packages\"\nnode scripts/ci/release-packages.mjs publish --dry-run --out=\"$RUNNER_TEMP/packages\"\nnode scripts/ci/release-charts.mjs placeholder-manifest > \"$RUNNER_TEMP/image-manifest.json\"\nnode scripts/ci/release-charts.mjs package --tag=v0.0.0 --manifest=\"$RUNNER_TEMP/image-manifest.json\" --out=\"$RUNNER_TEMP/charts\"\nnode scripts/ci/release-charts.mjs verify --tag=v0.0.0 --manifest=\"$RUNNER_TEMP/image-manifest.json\" --out=\"$RUNNER_TEMP/charts\"\n"
     },
     {
       "name": "libraries",
-      "installs": "shared scripts gateway/extensions/platform/octogee-access-tools gateway/extensions/platform/octogee-activity-tools gateway/extensions/platform/octogee-broker-tools gateway/extensions/platform/octogee-chat-tools gateway/extensions/platform/octogee-status-tools gateway/extensions/platform/octogee-voice-tools gateway/extensions/platform/octogee-web-tools gateway/extensions/platform/octogee-workspace-tools",
-      "run": "(cd shared && pnpm run typecheck && pnpm test)\n(cd gateway/extensions/platform/octogee-access-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-activity-tools && pnpm run typecheck && pnpm test)\n(cd gateway/extensions/platform/octogee-broker-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-chat-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-status-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-voice-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-web-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-workspace-tools && pnpm test)\n"
+      "installs": "shared scripts gateway/extensions/platform/octogee-access-tools gateway/extensions/platform/octogee-activity-tools gateway/extensions/platform/octogee-broker-tools gateway/extensions/platform/octogee-chat-tools gateway/extensions/platform/octogee-status-tools gateway/extensions/platform/octogee-voice-tools gateway/extensions/platform/octogee-web-tools gateway/extensions/platform/octogee-workspace-tools gateway/bundled-extensions/octogee-identity-tools",
+      "run": "(cd shared && pnpm run typecheck && pnpm test)\n(cd gateway/extensions/platform/octogee-access-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-activity-tools && pnpm run typecheck && pnpm test)\n(cd gateway/extensions/platform/octogee-broker-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-chat-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-status-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-voice-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-web-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-workspace-tools && pnpm test)\n(cd gateway/bundled-extensions/octogee-identity-tools && pnpm test)\n"
     }
   ]
 }

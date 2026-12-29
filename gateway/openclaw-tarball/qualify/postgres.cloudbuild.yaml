@@ -32,7 +32,13 @@ steps:
       "$${PREVIOUS_OBJECT}" previous-openclaw.tgz "" \
       "$${NEW_OBJECT}" new-openclaw.tgz "$${NEW_SHA256}"
   waitFor: ['-']
-- id: qualify-routines-and-pin-roll
+- id: qualify-store-catalogs
+  name: golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
+  entrypoint: go
+  env: ['OCTOGEE_TEST_POSTGRES_DSN=postgresql://gateway_user:gateway_pass@pg-qual:5432/octogee_qual']
+  args: ['-C', 'fleet-controller/go', 'run', './cmd/qualify-store-catalog', '-write', '-ddl=/workspace/native-ddl.json', '-source-sha=${_SOURCE_SHA}']
+  waitFor: ['postgres-16-pgvector']
+- id: pin-roll
   name: node:24.24.0-bookworm
   entrypoint: bash
   env: ['SOURCE_SHA=${_SOURCE_SHA}', 'PREVIOUS_SHA=${_PREVIOUS_SHA}', 'DSN=postgresql://gateway_user:gateway_pass@pg-qual:5432/octogee_qual']
@@ -41,4 +47,4 @@ steps:
 artifacts:
   objects:
     location: '${_ARTIFACTS}'
-    paths: ['core/src/agent-store-routines.json', 'core/src/builder-state-routines.json']
+    paths: ['fleet-controller/go/catalogs/agent-store-routines.json', 'fleet-controller/go/catalogs/builder-state-routines.json']

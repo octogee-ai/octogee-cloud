@@ -122,14 +122,88 @@ func closingOwnerPoweredOff(owner *platformstate.PlatformUserRecord, rt *platfor
 	return closingAccount(owner) && poweredOff(rt.VM["status"])
 }
 
-// recoveredBeforeServing reports a computer that the recovery stopped because it
-// went silent after a start and before its owner moved to it. A computer that is
-// off cannot send a newer health sample. retirementVM asks the provider whether
-// it is really off and still has its disks.
-func recoveredBeforeServing(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord) (bool, error) {
+// savedBeforeStart reports a whole home checkpoint of this computer from before
+// its last start, and no workload since that start.
+func savedBeforeStart(rt *platformstate.FleetRegistryRecord) bool {
+	start, beat := number(rt.VM["startedAt"]), number(rt.Heartbeat["lastHeartbeatAt"])
+	last := nestedMap(rt.VMHome, "lastCheckpoint")
+	saved := number(last["completedAt"])
+	return beat > 0 && beat < start && saved > 0 && saved < start && last["instanceId"] == rt.VM["instanceId"] && last["coverage"] == "builder-home-v2"
+}
+
+// servingShared returns the owner's only assignment if a shared gateway serves them.
+func servingShared(ctx context.Context, tx *platformstate.Store, owner *platformstate.PlatformUserRecord) (*platformstate.GatewayAssignment, error) {
+	if owner.Gateway == nil || !strings.HasPrefix(owner.Gateway.GatewayID, "shared-") {
+		return nil, nil
+	}
+	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, owner.UID)
+	if err != nil || len(rows) != 1 || rows[0].GatewayID != owner.Gateway.GatewayID || rows[0].State != "serving" || rows[0].Slug != value(owner.Slug) {
+		return nil, err
+	}
+	return &rows[0], nil
+}
+
+// A background update that failed to start the computer was rolled back. The
+// computer is off again and its owner never left Shared.
+func updateRolledBack(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord) (bool, error) {
 	mounts, _ := rt.Heartbeat["mountedCustomers"].([]any)
-	if owner == nil || !poweredOff(rt.VM["status"]) || vmhealth.EarlierBootSampleBlocked(rt) || len(mounts) != 0 || !onlyParkOwner(rt, value(root.BuilderSlug)) {
+	if owner == nil || len(mounts) != 0 || !onlyParkOwner(rt, value(root.BuilderSlug)) || !savedBeforeStart(rt) {
 		return false, nil
+	}
+	shared, err := servingShared(ctx, tx, owner)
+	if err != nil || shared == nil {
+		return false, err
+	}
+	update, err := adminapi.RolledBackBeforeRetirement(ctx, tx, root, rt, owner)
+	return update != nil, err
+}
+
+// A failed start after a completed return can report an unavailable bundle
+// without ever starting the workload. Require evidence from both leases.
+func failedStartAfterReturn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord) (bool, error) {
+	a, l, prior := root.Allocation, owner.ActivationLease, owner.Fences.PendingNativeSchedulerRetirement
+	if !vmhealth.StoppedBeforeService(rt) || a == nil || prior == nil || l["status"] != "failed" ||
+		l["leaseId"] != a.LeaseID || number(l["generation"]) != int64(a.Generation) ||
+		l["targetGatewayId"] != root.GatewayID || l["activationOperationId"] != nil || l["pendingDemand"] != nil ||
+		l["returnOperationId"] != nil || l["activeAt"] != nil || number(l["failedAt"]) < number(rt.VM["updatedAt"]) {
+		return false, nil
+	}
+	start, requested := number(rt.VM["startedAt"]), number(l["requestedAt"])
+	if prior["sourceGatewayId"] != root.GatewayID || prior["instanceId"] != rt.VM["instanceId"] ||
+		prior["instanceName"] != rt.VM["instanceName"] || prior["zone"] != rt.VM["zone"] ||
+		number(prior["completedAt"]) >= requested || requested > start ||
+		!savedBeforeStart(rt) || number(nestedMap(rt.VMHome, "lastCheckpoint")["completedAt"]) < number(prior["completedAt"]) {
+		return false, nil
+	}
+	shared, err := servingShared(ctx, tx, owner)
+	if err != nil || shared == nil || l["sourceGatewayId"] != shared.GatewayID || int64(shared.Epoch) != number(l["sourceAssignmentEpoch"]) {
+		return false, err
+	}
+	activated, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, "activated")
+	if err != nil || activated != nil {
+		return false, err
+	}
+	receipt, err := tx.Users.GetPlacementReceipt(ctx, owner.UID, a.LeaseID, a.Generation, "activation-failed")
+	if err != nil || receipt["gatewayId"] != root.GatewayID || number(receipt["at"]) != number(l["failedAt"]) {
+		return false, err
+	}
+	return adminapi.ConfirmedSchedulerRetirement(ctx, tx, *owner)
+}
+
+// A stopped computer cannot send another sample. retirementVM separately
+// verifies that it is really off and still has its disks.
+func recoveredBeforeServing(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, reason string) (bool, error) {
+	mounts, _ := rt.Heartbeat["mountedCustomers"].([]any)
+	if owner == nil || !poweredOff(rt.VM["status"]) || len(mounts) != 0 || !onlyParkOwner(rt, value(root.BuilderSlug)) {
+		return false, nil
+	}
+	if vmhealth.EarlierBootSampleBlocked(rt) {
+		if reason != "provisioning-target-paused" {
+			return false, nil
+		}
+		if ok, err := failedStartAfterReturn(ctx, tx, root, rt, owner); err != nil || !ok {
+			return false, err
+		}
 	}
 	recovered, err := adminapi.RecoveredWithoutWorkload(ctx, tx, root)
 	if err != nil || !recovered {
@@ -301,7 +375,12 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 		} else {
 			healthy := !vmhealth.BootRecoveryBlocked(rt) || closingOwnerPoweredOff(owner, rt) || !vmhealth.SuspendedCheckpointBlocked(rt) && onlyParkOwner(rt, value(root.BuilderSlug))
 			if !healthy {
-				if healthy, err = recoveredBeforeServing(ctx, tx, root, rt, owner); err != nil {
+				if healthy, err = recoveredBeforeServing(ctx, tx, root, rt, owner, textField(op.Input, "reason")); err != nil {
+					return err
+				}
+			}
+			if !healthy {
+				if healthy, err = updateRolledBack(ctx, tx, root, rt, owner); err != nil {
 					return err
 				}
 			}
@@ -561,7 +640,13 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	if err := scoped.retire(ctx, check); err != nil {
 		return finish(fmt.Errorf("gateway store retirement failed: %w", err))
 	}
-	resources := [][2]string{{"Secret", kube.DefaultGatewayAuthSecretName(id)}}
+	resources := [][2]string{
+		{"Secret", kube.DefaultGatewayAuthSecretName(id)},
+		{"OwnedSecret", kube.DefaultGatewayTurnCapabilitySecretName(id)},
+	}
+	if customTurnSecret := d.effectiveCustomTurnCapabilitySecretName(op, id); customTurnSecret != "" {
+		resources = append(resources, [2]string{"OwnedSecret", customTurnSecret})
+	}
 	if external != nil {
 		stage = "source-cleanup"
 		if err := check(); err != nil {
@@ -677,6 +762,7 @@ func (d *deploymentReconciler) deleteRetiredResources(ctx context.Context, id st
 	var errs []error
 	homeDeleteFailed := false
 	for _, ns := range d.gatewayNamespaces() {
+		handledSecrets := make(map[string]struct{}, len(resources))
 		for _, resource := range resources {
 			if check != nil {
 				if err := check(); err != nil {
@@ -695,8 +781,48 @@ func (d *deploymentReconciler) deleteRetiredResources(ctx context.Context, id st
 				}
 				continue
 			}
+			if resource[0] == "OwnedSecret" {
+				handledSecrets[resource[1]] = struct{}{}
+				if err := d.k8s.DeleteOwnedGatewaySecret(ctx, ns, resource[1], id); err != nil {
+					errs = append(errs, err)
+				}
+				continue
+			}
+			if resource[0] == "Secret" {
+				handledSecrets[resource[1]] = struct{}{}
+			}
 			if err := d.k8s.DeleteObservedResource(ctx, resource[0], ns, resource[1]); err != nil {
 				errs = append(errs, err)
+			}
+		}
+		// Discover any gateway-owned custom turn capability signing Secrets by
+		// label selector so retirement still removes them when operation input
+		// and environment variables do not specify the custom Secret name.
+		if id != "" {
+			listed, listErr := d.k8s.ListResources(ctx, "v1", "Secret", ns, kube.GatewayTurnCapabilitySecretLabelSelector(id))
+			if listErr != nil {
+				if !kube.IsNotFoundError(listErr) {
+					errs = append(errs, listErr)
+				}
+			} else if listed != nil {
+				for _, item := range listed.Items {
+					name := strings.TrimSpace(item.Metadata.Name)
+					if name == "" {
+						continue
+					}
+					if _, already := handledSecrets[name]; already {
+						continue
+					}
+					if check != nil {
+						if err := check(); err != nil {
+							return &retirementCustodyError{err: err}
+						}
+					}
+					handledSecrets[name] = struct{}{}
+					if err := d.k8s.DeleteOwnedGatewaySecret(ctx, ns, name, id); err != nil {
+						errs = append(errs, err)
+					}
+				}
 			}
 		}
 	}
@@ -704,6 +830,22 @@ func (d *deploymentReconciler) deleteRetiredResources(ctx context.Context, id st
 		*stage = "home-delete"
 	}
 	return errors.Join(errs...)
+}
+
+func (d *deploymentReconciler) effectiveCustomTurnCapabilitySecretName(op platformstate.OperationRecord, gatewayID string) string {
+	candidates := []string{
+		textField(op.Input, "turnCapabilitySecretName"),
+		d.env["TURN_CAPABILITY_SECRET_NAME"],
+		d.env["GATEWAY_TURN_CAPABILITY_SECRET_NAME"],
+	}
+	defaultName := kube.DefaultGatewayTurnCapabilitySecretName(gatewayID)
+	for _, raw := range candidates {
+		name := strings.TrimSpace(raw)
+		if name != "" && name != defaultName {
+			return name
+		}
+	}
+	return ""
 }
 
 func retirementPodStatusSeverity(status kube.GatewayPodDiagnosticsStatus) int {

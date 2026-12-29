@@ -1,9 +1,15 @@
+import http.server
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
+import re
+import shutil
+import socket
+import subprocess
 import threading
+import time
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -15,6 +21,7 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 control = importlib.util.module_from_spec(spec)
 loader.exec_module(control)
 
+IMAGE_DIR = Path(__file__).parent
 DESK_DIR = Path(__file__).parents[1] / 'rootfs/usr/share/omarchy/octo-desktop/desk'
 DEFAULT_NOTE = 'This is my computer. Watch me work here, or take the controls whenever you like.'
 TEST_CONTROL_SECRET = 'sidecar-secret-0123456789abcdef0123456789abcdef'
@@ -639,6 +646,493 @@ class RoutingTest(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(bad.returncode, 0)
+
+
+class StepUpPlatform:
+    def __init__(self, test):
+        self.status, self.body, self.headers = 200, b'', {}
+        self.requests = []
+        platform = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                platform.requests.append((self.path, self.headers.get('Authorization'), body))
+                self.send_response(platform.status)
+                for name, value in platform.headers.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(platform.body)
+
+            do_GET = do_POST
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        self.url = f'http://127.0.0.1:{server.server_address[1]}'
+        threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True).start()
+        test.addCleanup(server.server_close)
+        test.addCleanup(server.shutdown)
+
+    def answer(self, status, body, headers=None):
+        self.status, self.headers = status, headers or {}
+        self.body = body if isinstance(body, bytes) else json.dumps(body).encode()
+
+    def confirm(self, auth_time, uid='uid-owner'):
+        self.answer(200, {'authorized': True, 'uid': uid, 'authTime': auth_time})
+
+
+class TestPamStepUp(unittest.TestCase):
+    NOW = 1_700_000_500
+    OWNER = {'ownerUid': 'uid-owner', 'gatewayId': 'gw-1'}
+    TOKEN = f'eyJhbGciOiJSUzI1NiJ9.{"e" * 900}.{"s" * 342}'
+    PROGRAM = '/usr/local/bin/octo-pam-stepup'
+
+    def setUp(self):
+        loader = importlib.machinery.SourceFileLoader('pam_stepup', str(IMAGE_DIR / 'rootfs/usr/local/bin/octo-pam-stepup'))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        self.mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.mod)
+        stack = _stack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.object(os, 'geteuid', return_value=self.mod.OCTO_UID))
+        environ = {k: v for k, v in os.environ.items() if not k.startswith('PAM_')}
+        stack.enter_context(patch.dict(os.environ, environ, clear=True))
+        self.mode_file = self.root / 'allow-passwordless-sudo'
+        self.grant_file = self.root / 'sudo-grant.json'
+        self.identity_file = self.root / 'builder-identity.json'
+        self.now = self.NOW
+        self.put(self.mode_file, 'false\n')
+        self.put_identity()
+
+    def put(self, path, content):
+        raw = content if isinstance(content, (bytes, str)) else json.dumps(content)
+        path.write_bytes(raw.encode() if isinstance(raw, str) else raw)
+        path.chmod(0o644)
+
+    def put_identity(self, api_url='https://api.example.com', **changes):
+        self.put(self.identity_file, {'octogeeApiUrl': api_url, **self.OWNER, **changes})
+
+    def put_grant(self, **changes):
+        self.put(self.grant_file, {**self.OWNER, 'expiresAt': self.NOW + 600, **changes})
+
+    def paths(self):
+        return {
+            'mode_file': str(self.mode_file), 'identity_file': str(self.identity_file),
+            'grant_file': str(self.grant_file), 'now_fn': lambda: self.now,
+        }
+
+    def platform(self):
+        platform = StepUpPlatform(self)
+        self.put_identity(platform.url)
+        return platform
+
+    def authorize(self, token=TOKEN):
+        paths = self.paths()
+        del paths['mode_file']
+        return self.mod.grant_from_token(token, allow_insecure_http=True, **paths)
+
+    def allowed(self):
+        return self.mod.evaluate_stepup(**self.paths())
+
+    def grant_end(self):
+        return self.mod.read_grant(self.OWNER, str(self.grant_file), lambda: self.now)
+
+    def run_program(self, *args, grant_socket='', **environ):
+        out = io.StringIO()
+        with patch.dict(os.environ, environ):
+            return self.mod.main(list(args), stdout=out, grant_socket=grant_socket, **self.paths()), out.getvalue()
+
+    def serve(self, **options):
+        address = str(self.root / 'grant.sock')
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(address)
+        listener.listen()
+        worker = threading.Thread(target=self.mod.serve_grant_socket, kwargs={
+            'sock': listener, 'allow_insecure_http': True, **options, **self.paths(),
+        }, daemon=True)
+        worker.start()
+        return address, worker
+
+    def exchange(self, client, request):
+        with client:
+            client.settimeout(5)
+            try:
+                client.sendall(request)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            with client.makefile() as answers:
+                return json.loads(answers.readline())
+
+    def ask(self, request):
+        server, client = socket.socketpair()
+        worker = threading.Thread(target=self.mod.handle_grant_connection, args=(server,), kwargs={
+            'allow_insecure_http': True, **self.paths(),
+        }, daemon=True)
+        worker.start()
+        try:
+            return self.exchange(client, request)
+        finally:
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+
+    def pam_authenticate(self, service, user, system_auth):
+        rules = re.findall(
+            r'^auth\s+(\[[^\]]*\]|\S+)\s+(\S+)[ \t]*(.*)$',
+            (IMAGE_DIR / 'rootfs/etc/pam.d' / service).read_text(), re.MULTILINE,
+        )
+        runs = []
+        position = 0
+        while position < len(rules):
+            control, module, options = rules[position]
+            position += 1
+            if control == 'include':
+                self.assertEqual(module, 'system-auth')
+                return system_auth, runs
+            if module == 'pam_succeed_if.so':
+                self.assertEqual(options, 'quiet user != octo')
+                passed = user != 'octo'
+            elif module == 'pam_exec.so':
+                command = options[options.index('/'):].split()
+                self.assertEqual(command[0], self.PROGRAM)
+                runs.append(command)
+                passed = self.run_program(*command[1:], PAM_USER=user, PAM_SERVICE=service, PAM_TYPE='auth')[0] == 0
+            else:
+                self.fail(f'{service} uses {module}')
+            actions = {'success': 'done', 'default': 'ignore'}
+            if control != 'sufficient':
+                actions = dict(item.split('=') for item in control.strip('[]').split())
+            action = actions['success' if passed else 'default']
+            if action == 'done':
+                return passed, runs
+            if action == 'die':
+                return False, runs
+            if action != 'ignore':
+                position += int(action)
+        return False, runs
+
+    def test_sudo_is_allowed_only_while_passwordless_or_granted(self):
+        self.assertFalse(self.allowed())
+        self.put(self.mode_file, 'true\n')
+        self.assertTrue(self.allowed())
+        self.mode_file.unlink()
+        self.assertFalse(self.allowed())
+        self.put_grant()
+        self.assertTrue(self.allowed())
+        self.now = self.NOW + 600
+        self.assertFalse(self.allowed())
+
+    def test_grants_that_do_not_cover_this_vm_now_are_refused(self):
+        self.put_grant(expiresAt=self.NOW + 930)
+        self.assertEqual(self.grant_end(), self.NOW + 930)
+        for name, changes in {
+            'expired': {'expiresAt': self.NOW},
+            'too far ahead': {'expiresAt': self.NOW + 931},
+            'fractional end': {'expiresAt': self.NOW + 600.5},
+            'boolean end': {'expiresAt': True},
+            'text end': {'expiresAt': str(self.NOW + 600)},
+            'another user': {'ownerUid': 'uid-other'},
+            'another gateway': {'gatewayId': 'gw-2'},
+        }.items():
+            with self.subTest(name):
+                self.put_grant(**changes)
+                self.assertEqual(self.grant_end(), 0)
+                self.assertFalse(self.allowed())
+        for content in ('', '{"ownerUid": "uid-ow', '[]', b'\xff\xfe'):
+            with self.subTest(content=content):
+                self.put(self.grant_file, content)
+                self.assertFalse(self.allowed())
+        self.put_grant(ownerUid='', gatewayId='')
+        self.put_identity(ownerUid='', gatewayId='')
+        self.assertFalse(self.allowed())
+
+    def test_files_that_others_could_have_written_never_allow_sudo(self):
+        def link(path):
+            target = path.rename(path.with_suffix('.target'))
+            path.symlink_to(target)
+
+        def fifo(path):
+            path.unlink()
+            os.mkfifo(path, 0o644)
+
+        def not_root(path):
+            if os.getuid() == 0:
+                os.chown(path, self.mod.OCTO_UID, self.mod.OCTO_UID)
+            os.geteuid.return_value = 0
+
+        checks = {
+            self.mode_file: lambda: self.mod.is_passwordless_enabled(str(self.mode_file)),
+            self.grant_file: lambda: self.grant_end() > 0,
+        }
+        for path, trusted in checks.items():
+            for name, spoil in {
+                'symlink': link, 'fifo': fifo, 'not root': not_root,
+                'group-writable': lambda p: p.chmod(0o664), 'world-writable': lambda p: p.chmod(0o646),
+            }.items():
+                with self.subTest(file=path.name, fault=name):
+                    path.unlink(missing_ok=True)
+                    self.put(self.mode_file, 'true\n')
+                    self.put_grant()
+                    self.assertTrue(trusted())
+                    spoil(path)
+                    self.assertFalse(trusted())
+                    os.geteuid.return_value = self.mod.OCTO_UID
+
+    def test_root_sends_tokens_only_over_https_or_to_a_private_address(self):
+        os.geteuid.return_value = 0
+        for url in (
+            'https://api.example.com', 'http://10.128.0.8:3001', 'http://172.16.0.5:3001',
+            'http://192.168.1.20', 'http://[fd12:3456::8]:3001',
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(self.mod.validate_api_url(url + '/'), url)
+        for url in (
+            'http://api.example.com', 'http://203.0.113.8:3001', 'http://172.32.0.1:3001',
+            'http://127.0.0.1:3001', 'http://[::1]:3001', 'http://169.254.169.254', 'http://[fe80::1]:3001',
+            'http://localhost:3001', 'http://metadata.google.internal', 'http://10.128.0.8.example.com',
+            'https://user:pass@api.example.com', 'http://user:pass@10.128.0.8:3001',
+            'https://api.example.com/bad path', 'ftp://10.128.0.8', 'api.example.com', '', None,
+            'https://[bad', 'http://10.128.0.8:99999',
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(self.mod.validate_api_url(url, allow_insecure_http=True), '')
+
+    def test_a_fresh_sign_in_grants_sudo_until_15_minutes_after_it(self):
+        platform = self.platform()
+        platform.confirm(self.NOW - 120)
+        end = self.NOW - 120 + 900
+        previous_umask = os.umask(0o077)
+        try:
+            self.assertEqual(self.authorize(), (end, ''))
+        finally:
+            os.umask(previous_umask)
+        (path, authorization, body), = platform.requests
+        self.assertEqual((path, authorization), ('/api/auth/step-up', f'Bearer {self.TOKEN}'))
+        self.assertEqual(json.loads(body), {'gatewayId': 'gw-1'})
+        self.assertEqual(self.grant_file.stat().st_mode & 0o777, 0o600)
+        for path in self.root.iterdir():
+            self.assertNotIn(self.TOKEN, path.read_text())
+        self.now = end - 1
+        self.assertTrue(self.allowed())
+        self.now = end
+        self.assertFalse(self.allowed())
+
+    def test_another_authorization_extends_a_live_grant_but_never_shortens_it(self):
+        platform = self.platform()
+        for sign_in, end in ((60, 840), (240, 840), (10, 890)):
+            with self.subTest(seconds_since_sign_in=sign_in):
+                platform.confirm(self.NOW - sign_in)
+                self.assertEqual(self.authorize(), (self.NOW + end, ''))
+                self.assertEqual(self.grant_end(), self.NOW + end)
+
+    def test_refused_authorizations_give_a_reason_and_no_grant(self):
+        platform = self.platform()
+        confirmed = {'authorized': True, 'uid': 'uid-owner', 'authTime': self.NOW - 30}
+        for name, status, body, reason in (
+            ('sign-in 5 minutes old', 200, {**confirmed, 'authTime': self.NOW - 300}, 'sign_in_not_recent'),
+            ('sign-in in the future', 200, {**confirmed, 'authTime': self.NOW + 31}, 'sign_in_not_recent'),
+            ('sign-in time beyond any clock', 200, {**confirmed, 'authTime': 10 ** 400}, 'sign_in_not_recent'),
+            ('platform wants a new sign-in', 403, {'error': 'step_up_required'}, 'sign_in_not_recent'),
+            ('token the platform no longer accepts', 401, {'error': 'unauthorized'}, 'sign_in_not_recent'),
+            ('another user', 200, {**confirmed, 'uid': 'uid-other'}, 'not_authorized'),
+            ('not authorized', 200, {**confirmed, 'authorized': False}, 'not_authorized'),
+            ('gateway of another user', 403, {'error': 'gateway_ownership_mismatch'}, 'not_authorized'),
+            ('unreadable refusal', 403, b'<html>Forbidden</html>', 'not_authorized'),
+            ('no sign-in time', 200, {**confirmed, 'authTime': None}, 'not_authorized'),
+            ('NaN sign-in time', 200, {**confirmed, 'authTime': float('nan')}, 'not_authorized'),
+            ('infinite sign-in time', 200, {**confirmed, 'authTime': float('inf')}, 'not_authorized'),
+            ('negative infinite sign-in time', 200, {**confirmed, 'authTime': float('-inf')}, 'not_authorized'),
+            ('server error', 503, {'error': 'store_unavailable'}, 'unavailable'),
+            ('truncated answer', 200, b'{"authorized": tr', 'unavailable'),
+        ):
+            with self.subTest(name):
+                platform.answer(status, body)
+                self.assertEqual(self.authorize(), (0, reason))
+                self.assertFalse(self.grant_file.exists())
+        platform.confirm(self.NOW - 30)
+        platform.requests.clear()
+        for name, token in (('empty', ''), ('two words', 'one two'), ('oversized', 'e' * 32769)):
+            with self.subTest(token=name):
+                self.assertEqual(self.authorize(token), (0, 'invalid_token'))
+        self.put_identity(platform.url, ownerUid='')
+        self.assertEqual(self.authorize(), (0, 'unavailable'))
+        self.assertEqual(platform.requests, [])
+        with socket.socket() as unused:
+            unused.bind(('127.0.0.1', 0))
+            self.put_identity(f'http://127.0.0.1:{unused.getsockname()[1]}')
+            self.assertEqual(self.authorize(), (0, 'unavailable'))
+        self.assertFalse(self.grant_file.exists())
+
+    def test_the_token_never_follows_a_redirect(self):
+        target = StepUpPlatform(self)
+        target.confirm(self.NOW - 30)
+        platform = self.platform()
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status):
+                platform.answer(status, b'', {'Location': f'{target.url}/api/auth/step-up'})
+                self.assertEqual(self.authorize(), (0, 'unavailable'))
+        self.assertEqual(len(platform.requests), 5)
+        self.assertEqual(target.requests, [])
+
+    def test_grant_connection_authorizes_and_reports_status(self):
+        platform = self.platform()
+        platform.confirm(self.NOW - 30)
+        end = self.NOW + 870
+        self.assertEqual(self.ask(b'STATUS\n'), {'passwordless': False, 'grantedUntil': 0})
+        self.assertEqual(self.ask(f'AUTHORIZE {self.TOKEN}\n'.encode()), {'grantedUntil': end})
+        self.assertEqual(self.ask(b'STATUS\n'), {'passwordless': False, 'grantedUntil': end})
+        self.put(self.mode_file, 'true\n')
+        self.assertEqual(self.ask(b'STATUS\n'), {'passwordless': True, 'grantedUntil': end})
+        platform.answer(403, {'error': 'step_up_required'})
+        self.assertEqual(self.ask(f'AUTHORIZE {self.TOKEN}\n'.encode()), {'error': 'sign_in_not_recent'})
+
+    def test_grant_connection_refuses_bad_requests(self):
+        platform = self.platform()
+        platform.confirm(self.NOW - 30)
+        for request in (b'\n', b'status\n', b'GET / HTTP/1.1\r\n', b'\xff\xfe\n', b'A' * 1_000_000):
+            with self.subTest(request=request[:16]):
+                self.assertEqual(self.ask(request), {'error': 'invalid_request'})
+        self.assertEqual(self.ask(b'AUTHORIZE ' + b'e' * 1_000_000), {'error': 'invalid_token'})
+        self.put_identity('https://[bad')
+        self.assertEqual(self.ask(b'STATUS\n'), {'passwordless': False, 'grantedUntil': 0})
+        self.assertEqual(platform.requests, [])
+        self.assertFalse(self.grant_file.exists())
+
+    def test_grant_service_answers_others_while_one_caller_stalls(self):
+        platform = self.platform()
+        platform.confirm(self.NOW - 30)
+        address, _ = self.serve()
+
+        def connect():
+            client = socket.socket(socket.AF_UNIX)
+            self.addCleanup(client.close)
+            client.connect(address)
+            return client
+
+        stalled = connect()
+        stalled.sendall(b'AUTHORIZE half-a-requ')
+        started = time.monotonic()
+        self.assertEqual(self.exchange(connect(), f'AUTHORIZE {self.TOKEN}\n'.encode()), {'grantedUntil': self.NOW + 870})
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_grant_service_keeps_serving_after_a_broken_platform_answer(self):
+        platform = self.platform()
+        address, worker = self.serve(max_requests=2)
+
+        def authorize():
+            client = socket.socket(socket.AF_UNIX)
+            client.connect(address)
+            return self.exchange(client, f'AUTHORIZE {self.TOKEN}\n'.encode())
+
+        platform.answer(200, b'{"authorized": tr', {'Content-Length': '500'})
+        self.assertEqual(authorize(), {'error': 'unavailable'})
+        platform.confirm(self.NOW - 30)
+        self.assertEqual(authorize(), {'grantedUntil': self.NOW + 870})
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+
+    def test_program_exit_codes_and_refusal_message(self):
+        status, output = self.run_program()
+        self.assertEqual(status, 1)
+        self.assertIn('Authorize sudo in the app that manages this VM', output)
+        self.assertEqual(self.run_program('--is-passwordless'), (1, ''))
+        self.put_grant()
+        self.assertEqual(self.run_program(), (0, ''))
+        self.assertEqual(self.run_program('--is-passwordless'), (1, ''))
+        self.put(self.mode_file, 'true\n')
+        self.assertEqual(self.run_program('--is-passwordless'), (0, ''))
+        self.assertEqual(self.run_program('--unknown'), (1, ''))
+
+    def test_polkit_check_asks_the_root_service_because_it_cannot_read_the_grant(self):
+        service, _ = self.serve()
+
+        def polkit_check(socket_path=service):
+            return self.run_program('--polkit-check', grant_socket=socket_path)
+
+        self.assertEqual(polkit_check(), (1, ''))
+        self.put_grant()
+        self.assertEqual(polkit_check(), (0, ''))
+        self.assertEqual(polkit_check(str(self.root / 'no-service.sock')), (1, ''))
+        self.now = self.NOW + 600
+        self.assertEqual(polkit_check(), (1, ''))
+        self.put(self.mode_file, 'true\n')
+        self.assertEqual(polkit_check(str(self.root / 'no-service.sock')), (0, ''))
+
+    def test_program_refuses_pam_users_other_than_octo(self):
+        self.put(self.mode_file, 'true\n')
+        self.put_grant()
+        for args in ((), ('--is-passwordless',)):
+            for user, expected in (('octo', 0), ('nobody', 1), ('', 1)):
+                with self.subTest(args=args, user=user):
+                    status, _ = self.run_program(*args, PAM_USER=user, PAM_SERVICE='sudo', PAM_TYPE='auth')
+                    self.assertEqual(status, expected)
+
+    def test_pam_stacks_decide_for_octo_alone_and_leave_other_users_to_system_auth(self):
+        for service in ('sudo', 'polkit-1'):
+            for user, passwordless, granted, system_auth, expected in (
+                ('octo', False, False, True, False),
+                ('octo', True, False, False, True),
+                ('octo', False, True, False, True),
+                ('wheel-admin', False, False, True, True),
+                ('wheel-admin', True, True, False, False),
+            ):
+                with self.subTest(service=service, user=user, passwordless=passwordless, granted=granted):
+                    self.put(self.mode_file, 'true\n' if passwordless else 'false\n')
+                    self.put_grant(expiresAt=self.NOW + 600 if granted else self.NOW - 1)
+                    allowed, runs = self.pam_authenticate(service, user, system_auth)
+                    self.assertEqual(allowed, expected)
+                    self.assertEqual(bool(runs), user == 'octo')
+
+    def test_polkit_rule_allows_octo_after_the_check_and_otherwise_defers(self):
+        harness = '''
+const src = require("fs").readFileSync(process.argv[1], "utf8");
+const cases = [["octo", false], ["octo", true], ["wheel-admin", false]];
+process.stdout.write(JSON.stringify(cases.map(([user, refused]) => {
+  let rule, spawned = null;
+  const polkit = {
+    Result: {YES: "yes", NOT_HANDLED: "not_handled"},
+    addRule: (fn) => { rule = fn; },
+    spawn: (argv) => { spawned = argv; if (refused) throw new Error("exit 1"); },
+  };
+  new Function("polkit", src)(polkit);
+  return [rule({id: "org.example.action"}, {user}) ?? "not_handled", spawned];
+})));
+'''
+        rules = IMAGE_DIR / 'rootfs/etc/polkit-1/rules.d/49-octogee-builder.rules'
+        proc = subprocess.run(['node', '-e', harness, str(rules)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        check = [self.PROGRAM, '--polkit-check']
+        self.assertEqual(json.loads(proc.stdout), [['yes', check], ['not_handled', check], ['not_handled', None]])
+
+    def test_sudoers_asks_on_every_command_without_a_password_prompt(self):
+        sudoers = IMAGE_DIR / 'rootfs/etc/sudoers.d/octo-desktop'
+        content = sudoers.read_text()
+        defaults = re.search(r'^Defaults:octo\s+(.*)$', content, re.MULTILINE).group(1)
+        self.assertLessEqual({'noninteractive_auth', 'timestamp_timeout=0'}, set(re.split(r',\s*', defaults)))
+        self.assertNotIn('NOPASSWD', content)
+        if shutil.which('visudo'):
+            check = subprocess.run(['visudo', '-cf', str(sudoers)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_base_image_keeps_plain_sudo_and_sealing_restores_stepup(self):
+        customize = (IMAGE_DIR / 'customize.sh').read_text()
+        base, full = re.search(
+            r'^if \[\[ "\$\{BASE_ONLY:-0\}" == 1 \]\]; then\n(.*?)^else\n(.*?)^fi\n', customize, re.MULTILINE | re.DOTALL,
+        ).groups()
+        seal = re.search(r"<<'SEAL'\n(.*?)^SEAL\n", (IMAGE_DIR / 'build.sh').read_text(), re.MULTILINE | re.DOTALL).group(1)
+        self.assertIn('octo ALL=(ALL) NOPASSWD: ALL', base)
+        self.assertNotIn('octo-stepup-grant.socket', base)
+        for config in ('etc/sudoers.d/octo-desktop', 'etc/pam.d/sudo', 'etc/pam.d/polkit-1', 'etc/polkit-1/rules.d/49-octogee-builder.rules'):
+            self.assertIn(config, base)
+            self.assertIn(config, seal)
+        for script in (full, seal):
+            self.assertRegex(script, r'(?m)^\s*systemctl enable .*\bocto-stepup-grant\.socket\b')
+        self.assertIn('visudo -cf /etc/sudoers.d/octo-desktop', seal)
+        self.assertLess(seal.index('/usr/share/octogee-image-stage/stepup/$stepup_file'), seal.index('rm -rf /usr/share/octogee-image-stage'))
+
 
 def _stack():
     from contextlib import ExitStack

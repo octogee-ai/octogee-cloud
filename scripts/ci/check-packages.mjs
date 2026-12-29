@@ -5,12 +5,12 @@ import { pathToFileURL } from "node:url";
 const matrix = JSON.parse(readFileSync(new URL("../../.github/check-packages.json", import.meta.url), "utf8"));
 const services = new Set(["gateway-supervisor", "gateway-edge", "llm-broker", "platform-api", "fleet-controller", "provisioning-service", "npm-cache-proxy", "gateway-router", "mattermost-callback-router", "vm-gateway-agent"]);
 const scopedExtras = new Map([
-  ["desktop", ["gateway-supervisor", "vm-gateway-agent", "fleet-controller"]],
-  ["charts", ["gateway-edge"]],
+  ["desktop", ["gateway-supervisor", "vm-gateway-agent", "vm-systemd", "fleet-controller"]],
+  ["charts", ["gateway-edge", "fleet-controller"]],
   ["terraform", []],
   ["vm-bridge", []],
 ]);
-const repositoryChecks = new Set(["scripts", "tests", "release-artifacts"]);
+const repositoryChecks = new Set(["scripts", "release-artifacts"]);
 const documentation = /^(?:docs\/.*\.md|(?:README|AGENTS|CONTRIBUTING|SHIP|SECURITY|CODE_OF_CONDUCT)\.md)$/;
 
 export function checkPackages(paths, full = false) {

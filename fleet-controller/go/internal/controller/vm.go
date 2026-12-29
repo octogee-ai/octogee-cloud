@@ -217,6 +217,20 @@ func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platfor
 		instance := maps.Clone(rt.VMInstance)
 		instance["replicas"] = 1
 		patch["vmInstance"] = instance
+		if intent := nestedMap(rt.VMHome, "idleSleep"); intent != nil {
+			now := d.now().UnixMilli()
+			delete(intent, "wakeAttemptAt")
+			if intent["wakeDispatch"] != nil {
+				// A second suspension invalidates the old cron upper bound and
+				// the supervisor's per-epoch wake cache. Keep the replay floor.
+				intent["wakeEpoch"] = max(number(intent["epoch"]), number(intent["wakeEpoch"]), now) + 1
+				delete(intent, "wakeDispatch")
+				intent["wakeRequestedAt"] = now
+			} else if intent["wakeRequestedAt"] == nil {
+				intent["wakeRequestedAt"] = now
+			}
+			patch["vmHome"] = rt.VMHome
+		}
 	}
 	if len(patch) == 1 && reflect.DeepEqual(state, rt.VM) {
 		return nil
@@ -235,6 +249,28 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 	}
 	vm, err := operateVM(ctx, d.vm, root, *rt, "observe", nil)
 	if err != nil {
+		return err
+	}
+	// Finish recovery against the pinned live release before staging a
+	// rollout. Only this observation uses the old release. The persistent
+	// desired release remains unchanged.
+	desired := root.DesiredRelease
+	rollout := rt.VMHome["idleSleep"] != nil && root.LiveRelease != nil && rt.Release == *root.LiveRelease && rt.Release != root.DesiredRelease
+	if rollout {
+		root.DesiredRelease = rt.Release
+	}
+	if handled, err := d.reconcileIdleVM(ctx, root, rt, vm, rollout); handled || err != nil {
+		// A broken supervisor must not prevent deploying its own repair.
+		// Keep the guest unrouted, try recovery on every pass, then allow the
+		// usual fenced rollout after a full unsuccessful wake interval.
+		if rollout && errors.Is(err, errIdleVMWakeUnavailable) && ctx.Err() == nil && eligibleVM(root, rt, vm) {
+			intent := nestedMap(rt.VMHome, "idleSleep")
+			began := number(intent["wakeAttemptAt"])
+			if began > 0 && d.now().UnixMilli()-began >= idleVMTransitionMs {
+				root.DesiredRelease = desired
+				return d.convergeVMRelease(ctx, root, vm)
+			}
+		}
 		return err
 	}
 	if candidate := nestedMap(rt.VMHome, "durableRebuildCandidate"); candidate["phase"] == "preparing" {
@@ -305,7 +341,7 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 			return err
 		}
 	}
-	if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && (rt.VM["status"] == "SUSPENDED" || rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle") {
+	if rt.VMHome["idleSleep"] == nil && root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && (rt.VM["status"] == "SUSPENDED" || rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle") {
 		owner, err := d.store.Users.Get(ctx, value(root.OwnerUID))
 		if err != nil {
 			return err
@@ -316,7 +352,7 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		}
 	}
 	action := "observe"
-	idle := rt.VM["stopReason"] == "idle" && number(rt.VMInstance["replicas"]) == 0 && (vm.Status == "SUSPENDED" || vm.Status == "TERMINATED")
+	idle := rt.VM["stopReason"] == "idle" && number(rt.VMInstance["replicas"]) == 0 && (vm.Status == "SUSPENDED" || vm.Status == "TERMINATED" || vm.Status == "RUNNING" && rt.VMHome["idleSleep"] != nil)
 	stoppedVM := vm
 	restart := activeVMStopped(root, rt, stoppedVM)
 	if root.DesiredStatus == "running" && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && (idle || restart) {
@@ -373,7 +409,7 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 				if err != nil {
 					return err
 				}
-				if assigned == nil || assigned.State != "serving" || assigned.Slug != value(root.BuilderSlug) {
+				if assigned == nil || assigned.State != "serving" || assigned.Slug != value(root.BuilderSlug) || live.VMHome["idleSleep"] != nil && !sameIdleVM(root, live, assigned) {
 					return errors.New("VM assignment changed")
 				}
 				return d.checkPinnedVM(ctx, tx, root, bridge)
@@ -413,6 +449,9 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 	}
 	if err := d.recordVM(ctx, root, vm, action); err != nil {
 		return err
+	}
+	if rollout {
+		return nil
 	}
 	if root.LiveRelease == nil && rt.Lifecycle == "provisioning" && rt.Release == 0 {
 		if vm.Status != "RUNNING" {

@@ -10,7 +10,7 @@
   ],
   "scripts": {
     "build": "CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o dist/octogee-vm-gateway-agent .",
-    "test": "go test -race -timeout 60s ./...",
+    "test": "go test -race -count=1 -timeout 60s ./...",
     "typecheck": "test -z \"$(gofmt -l .)\" && go vet ./..."
   },
   "engines": {

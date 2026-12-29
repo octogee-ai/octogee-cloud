@@ -27,6 +27,9 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/lib/deployment-target.sh"
 # shellcheck source=scripts/lib/mattermost-admin-pat.sh
 source "$SCRIPT_DIR/lib/mattermost-admin-pat.sh"
+source "$SCRIPT_DIR/lib/shell-env.sh"
+source "$SCRIPT_DIR/lib/stored-credentials.sh"
+source "$SCRIPT_DIR/lib/port-forward.sh"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -145,21 +148,7 @@ confirm() {
 }
 
 save_env() {
-  local key="$1" val="$2"
-  if grep -q "^${key}=" "$ENV_FILE" 2>/dev/null; then
-    local tmpfile; tmpfile=$(mktemp)
-    grep -v "^${key}=" "$ENV_FILE" > "$tmpfile"
-    echo "${key}=${val}" >> "$tmpfile"
-    mv "$tmpfile" "$ENV_FILE"
-  else
-    echo "${key}=${val}" >> "$ENV_FILE"
-  fi
-}
-
-# Read a key from a K8s secret (empty string if secret or key is missing).
-ksecret_key() {
-  kubectl get secret "$1" -n "$K8S_NAMESPACE" \
-    -o jsonpath="{.data.$2}" 2>/dev/null | base64 -d 2>/dev/null || echo ""
+  save_env_file_value "$ENV_FILE" "$1" "$2"
 }
 
 mm_field() {
@@ -224,11 +213,11 @@ set_admin_pat_from_response() {
 
 ensure_mm_team() {
   local response team_id membership membership_user_id
-  response=$(curl -s "http://localhost:8065/api/v4/teams/name/octogee" \
+  response=$(curl -s "$PORT_FORWARD_URL/api/v4/teams/name/octogee" \
     -H "Authorization: Bearer $MM_ADMIN_TOKEN" 2>/dev/null || true)
   team_id=$(mm_field "$response" id || true)
   if [[ -z "$team_id" ]]; then
-    response=$(curl -s -X POST "http://localhost:8065/api/v4/teams" \
+    response=$(curl -s -X POST "$PORT_FORWARD_URL/api/v4/teams" \
       -H "Authorization: Bearer $MM_ADMIN_TOKEN" \
       -H "Content-Type: application/json" \
       -d '{"name":"octogee","display_name":"Octogee","type":"I"}' 2>/dev/null)
@@ -241,27 +230,20 @@ ensure_mm_team() {
 
   MM_TEAM_ID="$team_id"
   save_env "MM_TEAM_ID" "$MM_TEAM_ID"
-  curl -s -X POST "http://localhost:8065/api/v4/teams/$MM_TEAM_ID/members" \
+  curl -s -X POST "$PORT_FORWARD_URL/api/v4/teams/$MM_TEAM_ID/members" \
     -H "Authorization: Bearer $MM_ADMIN_TOKEN" \
     -H "Content-Type: application/json" \
     -d "{\"team_id\":\"$MM_TEAM_ID\",\"user_id\":\"$MM_ADMIN_USER_ID\"}" >/dev/null 2>&1 || true
-  membership=$(curl -s "http://localhost:8065/api/v4/teams/$MM_TEAM_ID/members/$MM_ADMIN_USER_ID" \
+  membership=$(curl -s "$PORT_FORWARD_URL/api/v4/teams/$MM_TEAM_ID/members/$MM_ADMIN_USER_ID" \
     -H "Authorization: Bearer $MM_ADMIN_TOKEN" 2>/dev/null || true)
   membership_user_id=$(mm_field "$membership" user_id || true)
   [[ "$membership_user_id" == "$MM_ADMIN_USER_ID" ]] || fail "Admin team membership verification failed"
 }
 
-load_env() {
-  [[ -f "$ENV_FILE" ]] || return 0
-  set +u
-  while IFS='=' read -r key val; do
-    [[ -z "$key" || "$key" == \#* ]] && continue
-    export "$key=$val"
-  done < "$ENV_FILE"
-  set -u
-}
 
-load_env
+set +u
+load_env_file "$ENV_FILE"
+set -u
 
 if [[ "$ENV" == "prod" ]] && $YES; then
   fail "--yes cannot be used with prod."
@@ -275,7 +257,7 @@ echo ""
 
 # ── 0. kubectl context ────────────────────────────────────────────────────
 info "Setting kubectl context: $K8S_CONTEXT"
-gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$TARGET_REGION" --project "$CLUSTER_PROJECT"
+gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$TARGET_REGION" --project "$CLUSTER_PROJECT" --dns-endpoint
 kubectl config use-context "$K8S_CONTEXT"
 CURRENT_CTX=$(kubectl config current-context)
 [[ "$CURRENT_CTX" == "$K8S_CONTEXT" ]] || fail "kubectl context is '$CURRENT_CTX', expected '$K8S_CONTEXT'."
@@ -285,7 +267,8 @@ info "This script owns Mattermost bootstrap/app state: admin user, admin PAT, te
 
 # Ensure namespace exists
 if [[ "$ENV" == "custom" ]]; then
-  kubectl get namespace "$K8S_NAMESPACE" >/dev/null 2>&1 || kubectl create namespace "$K8S_NAMESPACE"
+  kubectl --context "$K8S_CONTEXT" get namespace "$K8S_NAMESPACE" >/dev/null 2>&1 \
+    || kubectl --context "$K8S_CONTEXT" create namespace "$K8S_NAMESPACE"
 else
   "$SCRIPT_DIR/ensure-namespace-security.sh" --deployment-target="$TARGET_ID" --mode=enforce
 fi
@@ -298,7 +281,7 @@ MM_URL="${MM_URL:-$MM_URL_DEFAULT}"
 save_env "MM_URL" "$MM_URL"
 info "MM URL: $MM_URL"
 
-MM_ADMIN_USER="${MM_ADMIN_USER:-$(ksecret_key mattermost-gateway admin_user)}"
+MM_ADMIN_USER="${MM_ADMIN_USER:-$(kubernetes_stored_value mattermost-gateway admin_user)}"
 [[ -z "$MM_ADMIN_USER" ]] && MM_ADMIN_USER="octogee-admin"
 save_env "MM_ADMIN_USER" "$MM_ADMIN_USER"
 info "Admin user: $MM_ADMIN_USER"
@@ -307,7 +290,7 @@ if $ROTATE_PLATFORM_CREDENTIALS; then
   MM_ADMIN_PASS="$(openssl rand -base64 48 | tr -d '\n')"
   info "Generated new WEST platform admin password"
 else
-  MM_ADMIN_PASS="${MM_ADMIN_PASS:-$(ksecret_key mattermost-gateway admin_pass)}"
+  MM_ADMIN_PASS="${MM_ADMIN_PASS:-$(kubernetes_stored_value mattermost-gateway admin_pass)}"
 fi
 if [[ -z "$MM_ADMIN_PASS" ]]; then
   MM_ADMIN_PASS="Octogee$(openssl rand -hex 4)!"
@@ -316,9 +299,7 @@ fi
 save_env "MM_ADMIN_PASS" "$MM_ADMIN_PASS"
 
 # DB password always comes from Secret Manager (octogee project owns Cloud SQL)
-SM_PASS=$(gcloud secrets versions access latest \
-  --secret="$TARGET_CLOUD_SQL_MATTERMOST_PASSWORD_SECRET" \
-  --project="$TARGET_CLOUD_SQL_PROJECT" 2>/dev/null || echo "")
+SM_PASS="$(secret_manager_stored_value "$TARGET_CLOUD_SQL_MATTERMOST_PASSWORD_SECRET" "$TARGET_CLOUD_SQL_PROJECT")"
 if [[ -n "$SM_PASS" ]]; then
   MM_DB_PASSWORD="$SM_PASS"
   info "MM_DB_PASSWORD from Secret Manager ($TARGET_CLOUD_SQL_PROJECT project)"
@@ -345,27 +326,31 @@ fi
 
 # ── 3. Create K8s secrets ─────────────────────────────────────────────────
 info "Creating K8s secrets..."
-kubectl create secret generic mattermost-cloud-sql -n "$K8S_NAMESPACE" \
+kubectl create secret generic mattermost-cloud-sql -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" \
   --from-literal=password="$MM_DB_PASSWORD" \
-  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  --dry-run=client -o yaml | kubectl apply --context "$K8S_CONTEXT" -f - >/dev/null
 ok "mattermost-cloud-sql secret materialized from Secret Manager"
 
 # ── 4. Wait for Mattermost (Helm must already be deployed or running) ─────
 info "Checking if Mattermost is deployed..."
-if ! kubectl get deployment mattermost -n "$K8S_NAMESPACE" >/dev/null 2>&1; then
+MM_DEPLOYMENT="$(kubectl get deployment mattermost -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" --ignore-not-found -o name)" \
+  || fail "Could not read the Mattermost deployment"
+if [[ -z "$MM_DEPLOYMENT" ]]; then
   info "Mattermost not deployed yet — Helm owns infra state, this script owns bootstrap state."
   echo ""
   echo "  Next step: deploy Helm first, then re-run this script"
   echo ""
   echo "  PLATFORM_SOURCE_SHA='<full 40-character source SHA from the tested Central release manifest>'"
   echo "  RELEASE_VALUES_FILE=\$(mktemp)"
-  echo "  ./scripts/node_modules/.bin/tsx scripts/ops/render-release-helm-values.ts \"\$PLATFORM_SOURCE_SHA\" > \"\$RELEASE_VALUES_FILE\" || exit 1"
+  echo "  ./scripts/distribution/render-release-helm-values.sh \"\$PLATFORM_SOURCE_SHA\" > \"\$RELEASE_VALUES_FILE\" || exit 1"
   echo "  UMBRELLA_CHART_DIR=\$(mktemp -d)"
   echo "  UMBRELLA_CHART=\$(./scripts/package-umbrella-chart.sh --output-dir \"\$UMBRELLA_CHART_DIR\")"
+  echo "  TARGET_VALUES_FILE=\$(mktemp)"
+  echo "  ./scripts/distribution/deployment-target.sh --helm --target=$TARGET_ID > \"\$TARGET_VALUES_FILE\" || exit 1"
   echo "  helm upgrade --install octogee \"\$UMBRELLA_CHART\" \\"
   echo "    --server-side=true --force-conflicts \\"
   echo "    -f charts/octogee/values.${ENV}.yaml \\"
-  echo "    -f <(node core/dist/render-deployment-target-helm-values.js --target=$TARGET_ID) \\"
+  echo "    -f \"\$TARGET_VALUES_FILE\" \\"
   echo "    -f \"\$RELEASE_VALUES_FILE\" \\"
   echo "    -n $K8S_NAMESPACE --create-namespace \\"
   echo "    --set \"gitea.gitea.config.database.PASSWD=\$GITEA_DB_PASS\" \\"
@@ -402,47 +387,17 @@ if $ROTATE_PLATFORM_CREDENTIALS; then
 fi
 
 # ── 4b. Port-forward to MM (distroless image — no in-pod curl) ────────────
-# MM 11.x ships a distroless image without curl/sh, so we can't `kubectl exec
-# -- curl`. Forward MM's service port to localhost:8065 and have the script
-# hit the API from the operator's machine. Trap ensures cleanup on any exit.
-PF_PID=""
-mm_cleanup() {
-  if [[ -n "$PF_PID" ]] && kill -0 "$PF_PID" 2>/dev/null; then
-    kill "$PF_PID" 2>/dev/null || true
-    wait "$PF_PID" 2>/dev/null || true
-  fi
-}
-trap mm_cleanup EXIT
-
-# Tear down any stale local port-forward that would race with ours.
-# (Operator may have left one running from a prior debug session.)
-if lsof -ti :8065 >/dev/null 2>&1; then
-  warn "Killing stale process holding localhost:8065"
-  lsof -ti :8065 | xargs kill -9 2>/dev/null || true
-  sleep 1
-fi
-
-info "Starting kubectl port-forward → localhost:8065..."
-kubectl port-forward -n "$K8S_NAMESPACE" svc/mattermost 8065:8065 >/dev/null 2>&1 &
-PF_PID=$!
-
-# Wait for port-forward to be ready (separate from MM HTTP readiness).
-PF_READY=false
-for _ in $(seq 1 10); do
-  if curl -s -o /dev/null -w "%{http_code}" http://localhost:8065 2>/dev/null | grep -qE "^[0-9]"; then
-    PF_READY=true
-    break
-  fi
-  sleep 1
-done
-$PF_READY || fail "kubectl port-forward did not establish on localhost:8065"
+# MM 11.x ships a distroless image without curl or a shell, so the API is reached from here.
+trap stop_port_forward EXIT
+info "Starting kubectl port-forward..."
+start_port_forward mattermost 8065 || fail "Could not forward a local port to Mattermost"
 
 # ── 5. Wait for HTTP ──────────────────────────────────────────────────────
 info "Waiting for Mattermost HTTP..."
 MM_READY=false
 for attempt in $(seq 1 24); do
   PING=$(curl -s -o /dev/null -w "%{http_code}" \
-    http://localhost:8065/api/v4/system/ping 2>/dev/null || echo "000")
+    "$PORT_FORWARD_URL/api/v4/system/ping" 2>/dev/null || echo "000")
   [[ "$PING" == "200" ]] && { MM_READY=true; break; }
   sleep 5
   info "  Waiting (attempt $attempt/24, status=$PING)..."
@@ -453,32 +408,32 @@ ok "Mattermost HTTP ready"
 # ── 6. Bootstrap or refresh credentials ──────────────────────────────────
 ADMIN_CHECK=$(\
   curl -s -o /dev/null -w "%{http_code}" \
-  -X POST "http://localhost:8065/api/v4/users/login" \
+  -X POST "$PORT_FORWARD_URL/api/v4/users/login" \
   -H "Content-Type: application/json" \
   -d "{\"login_id\":\"$MM_ADMIN_USER\",\"password\":\"$MM_ADMIN_PASS\"}" 2>/dev/null || echo "000")
 
 if [[ "$ADMIN_CHECK" == "200" ]]; then
   info "Admin already exists — refreshing token only"
   LOGIN_RAW=$(\
-    curl -s -i -X POST "http://localhost:8065/api/v4/users/login" \
+    curl -s -i -X POST "$PORT_FORWARD_URL/api/v4/users/login" \
     -H "Content-Type: application/json" \
     -d "{\"login_id\":\"$MM_ADMIN_USER\",\"password\":\"$MM_ADMIN_PASS\"}" 2>/dev/null)
   MM_ADMIN_TOKEN=$(echo "$LOGIN_RAW" | grep -i "^token:" | awk '{print $2}' | tr -d '\r')
   [[ -n "$MM_ADMIN_TOKEN" ]] && save_env "MM_ADMIN_TOKEN" "$MM_ADMIN_TOKEN" && ok "Admin session token refreshed"
 
   # Get real admin user ID from /me (stored IDs can drift after DB rebuilds)
-  ME_RESP=$(curl -s "http://localhost:8065/api/v4/users/me" \
+  ME_RESP=$(curl -s "$PORT_FORWARD_URL/api/v4/users/me" \
     -H "Authorization: Bearer $MM_ADMIN_TOKEN" 2>/dev/null)
   MM_ADMIN_USER_ID=$(mm_field "$ME_RESP" id) && [[ -n "$MM_ADMIN_USER_ID" ]] \
     && save_env "MM_ADMIN_USER_ID" "$MM_ADMIN_USER_ID" \
     && ok "Admin user ID: $MM_ADMIN_USER_ID"
 
   # ── Admin PAT: test cached value first, only rotate if it's broken ──────
-  CACHED_ADMIN_PAT=$(ksecret_key mattermost-gateway admin_token)
-  CACHED_ADMIN_PAT_ID=$(ksecret_key mattermost-gateway admin_token_id)
-  CACHED_ADMIN_PAT_FINGERPRINT=$(ksecret_key mattermost-gateway admin_token_fingerprint)
+  CACHED_ADMIN_PAT=$(kubernetes_stored_value mattermost-gateway admin_token)
+  CACHED_ADMIN_PAT_ID=$(kubernetes_stored_value mattermost-gateway admin_token_id)
+  CACHED_ADMIN_PAT_FINGERPRINT=$(kubernetes_stored_value mattermost-gateway admin_token_fingerprint)
   $ROTATE_PLATFORM_CREDENTIALS && CACHED_ADMIN_PAT=""
-  if mm_admin_pat_is_valid "$CACHED_ADMIN_PAT" "$MM_ADMIN_USER" "$MM_ADMIN_USER_ID" "$CACHED_ADMIN_PAT_ID" "$CACHED_ADMIN_PAT_FINGERPRINT" "http://localhost:8065"; then
+  if mm_admin_pat_is_valid "$CACHED_ADMIN_PAT" "$MM_ADMIN_USER" "$MM_ADMIN_USER_ID" "$CACHED_ADMIN_PAT_ID" "$CACHED_ADMIN_PAT_FINGERPRINT" "$PORT_FORWARD_URL"; then
     ok "Cached admin PAT still valid — skipping rotation"
     MM_ADMIN_PAT="$CACHED_ADMIN_PAT"
     MM_ADMIN_PAT_ID="$CACHED_ADMIN_PAT_ID"
@@ -489,13 +444,13 @@ if [[ "$ADMIN_CHECK" == "200" ]]; then
   else
     info "Cached platform admin PAT missing, invalid, or unproven — rotating"
     EXISTING_PATS=$(\
-      curl -s "http://localhost:8065/api/v4/users/$MM_ADMIN_USER_ID/tokens" \
+      curl -s "$PORT_FORWARD_URL/api/v4/users/$MM_ADMIN_USER_ID/tokens" \
       -H "Authorization: Bearer $MM_ADMIN_TOKEN" 2>/dev/null)
     OLD_PAT_IDS=$(mm_gateway_pat_ids "$EXISTING_PATS" || true)
     REVOKED=0
     for pat_id in $OLD_PAT_IDS; do
       \
-        curl -s -X POST "http://localhost:8065/api/v4/users/tokens/revoke" \
+        curl -s -X POST "$PORT_FORWARD_URL/api/v4/users/tokens/revoke" \
         -H "Authorization: Bearer $MM_ADMIN_TOKEN" \
         -H "Content-Type: application/json" \
         -d "{\"token_id\":\"$pat_id\"}" >/dev/null 2>&1
@@ -504,7 +459,7 @@ if [[ "$ADMIN_CHECK" == "200" ]]; then
     [[ $REVOKED -gt 0 ]] && ok "Revoked $REVOKED stale admin PAT(s)"
 
     PAT_RESP=$(\
-      curl -s -X POST "http://localhost:8065/api/v4/users/$MM_ADMIN_USER_ID/tokens" \
+      curl -s -X POST "$PORT_FORWARD_URL/api/v4/users/$MM_ADMIN_USER_ID/tokens" \
       -H "Authorization: Bearer $MM_ADMIN_TOKEN" \
       -H "Content-Type: application/json" \
       -d "{\"description\":\"$MM_ADMIN_PLATFORM_PAT_DESCRIPTION\"}" 2>/dev/null)
@@ -538,7 +493,7 @@ else
 
   # Login
   LOGIN_RAW=$(\
-    curl -s -i -X POST "http://localhost:8065/api/v4/users/login" \
+    curl -s -i -X POST "$PORT_FORWARD_URL/api/v4/users/login" \
     -H "Content-Type: application/json" \
     -d "{\"login_id\":\"$MM_ADMIN_USER\",\"password\":\"$MM_ADMIN_PASS\"}" 2>/dev/null)
   MM_ADMIN_TOKEN=$(echo "$LOGIN_RAW" | grep -i "^token:" | awk '{print $2}' | tr -d '\r')
@@ -546,7 +501,7 @@ else
   save_env "MM_ADMIN_TOKEN" "$MM_ADMIN_TOKEN"
   ok "Admin login OK"
 
-  ME_RESP=$(curl -s "http://localhost:8065/api/v4/users/me" \
+  ME_RESP=$(curl -s "$PORT_FORWARD_URL/api/v4/users/me" \
     -H "Authorization: Bearer $MM_ADMIN_TOKEN" 2>/dev/null)
   MM_ADMIN_USER_ID=$(mm_field "$ME_RESP" id) && [[ -n "$MM_ADMIN_USER_ID" ]] \
     || fail "Failed to fetch admin user ID: $ME_RESP"
@@ -557,7 +512,7 @@ else
 
   # Enable bots + personal access tokens
   \
-    curl -s -X PUT "http://localhost:8065/api/v4/config/patch" \
+    curl -s -X PUT "$PORT_FORWARD_URL/api/v4/config/patch" \
     -H "Authorization: Bearer $MM_ADMIN_TOKEN" \
     -H "Content-Type: application/json" \
     -d '{"ServiceSettings":{"EnableBotAccountCreation":true,"EnableUserAccessTokens":true}}' >/dev/null 2>&1
@@ -566,7 +521,7 @@ else
   # Admin personal access token (PAT) for the platform API and controller
   info "Creating platform admin personal access token (PAT)..."
   PAT_RESP=$(\
-    curl -s -X POST "http://localhost:8065/api/v4/users/$MM_ADMIN_USER_ID/tokens" \
+    curl -s -X POST "$PORT_FORWARD_URL/api/v4/users/$MM_ADMIN_USER_ID/tokens" \
     -H "Authorization: Bearer $MM_ADMIN_TOKEN" \
     -H "Content-Type: application/json" \
     -d "{\"description\":\"$MM_ADMIN_PLATFORM_PAT_DESCRIPTION\"}" 2>/dev/null)
@@ -597,7 +552,7 @@ done
 # the secret doesn't exist (which would crash pods on restart).
 info "Writing mattermost-gateway K8s secret..."
 kubectl create secret generic mattermost-gateway \
-  -n "$K8S_NAMESPACE" \
+  -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" \
   --from-literal=admin_user="${MM_ADMIN_USER:-}" \
   --from-literal=admin_pass="${MM_ADMIN_PASS:-}" \
   --from-literal=admin_token="${MM_ADMIN_PAT:-}" \
@@ -605,14 +560,14 @@ kubectl create secret generic mattermost-gateway \
   --from-literal=admin_token_fingerprint="${MM_ADMIN_PAT_FINGERPRINT:-}" \
   --from-literal=admin_user_id="${MM_ADMIN_USER_ID:-}" \
   --from-literal=team_id="${MM_TEAM_ID:-}" \
-  --dry-run=client -o yaml | kubectl apply -f -
+  --dry-run=client -o yaml | kubectl apply --context "$K8S_CONTEXT" -f -
 ok "mattermost-gateway K8s secret written (atomic apply)"
 
 # ── 9. Post-write verification ──────────────────────────────────────────
 info "Verifying written secret..."
 VERIFY_ERRORS=0
 for key in admin_user admin_pass admin_token admin_token_id admin_token_fingerprint admin_user_id team_id; do
-  VAL=$(kubectl get secret mattermost-gateway -n "$K8S_NAMESPACE" \
+  VAL=$(kubectl get secret mattermost-gateway -n "$K8S_NAMESPACE" --context "$K8S_CONTEXT" \
     -o jsonpath="{.data.$key}" 2>/dev/null | base64 -d 2>/dev/null || echo "")
   if [[ -z "$VAL" ]]; then
     echo -e "  ${RED}✗${NC} $key — EMPTY"
@@ -623,7 +578,7 @@ for key in admin_user admin_pass admin_token admin_token_id admin_token_fingerpr
 done
 
 [[ "$VERIFY_ERRORS" -eq 0 ]] || fail "$VERIFY_ERRORS Mattermost gateway secret key(s) empty after write"
-mm_admin_pat_is_valid "$MM_ADMIN_PAT" "$MM_ADMIN_USER" "$MM_ADMIN_USER_ID" "$MM_ADMIN_PAT_ID" "$MM_ADMIN_PAT_FINGERPRINT" "http://localhost:8065" \
+mm_admin_pat_is_valid "$MM_ADMIN_PAT" "$MM_ADMIN_USER" "$MM_ADMIN_USER_ID" "$MM_ADMIN_PAT_ID" "$MM_ADMIN_PAT_FINGERPRINT" "$PORT_FORWARD_URL" \
   || fail "mattermost-gateway admin_token is not the tracked active platform PAT"
 ok "Mattermost gateway secret contains the tracked active platform PAT"
 set -u

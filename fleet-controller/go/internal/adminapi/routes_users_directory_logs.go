@@ -337,6 +337,10 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
 			return
 		}
+		if _, ok := body["sourceTransfer"]; ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sourceTransfer is not supported; no move was queued"})
+			return
+		}
 		toGw, _ := body["to"].(string)
 		if toGw == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing target gateway", "required": []string{"to"}})
@@ -565,6 +569,9 @@ func handleUnassignUser(deps *ServerDeps) http.HandlerFunc {
 						"operationId": inFlight[0].ID, "uid": uid,
 					}}
 				}
+				if err := unsettledRestoreRefusal(u); err != nil {
+					return err
+				}
 				curGw := u.Gateway.GatewayID
 				assign, _ := tx.Gateways.GetAssignment(ctx, curGw, uid)
 				if assign != nil && assign.State != "serving" {
@@ -649,6 +656,9 @@ func handlePatchUserPlacement(deps *ServerDeps) http.HandlerFunc {
 				if len(moving) > 0 {
 					return sharedRefusal("migration-in-flight", "migration "+moving[0].ID+" is "+moving[0].Status+" for this user")
 				}
+				if err := unsettledRestoreRefusal(u); err != nil {
+					return err
+				}
 				if err := tx.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil); err != nil {
 					return err
 				}
@@ -663,6 +673,13 @@ func handlePatchUserPlacement(deps *ServerDeps) http.HandlerFunc {
 			return map[string]any{"uid": uid, "managedBy": "cowboy"}, MutationClassification{Outcome: "completed"}, nil
 		})
 	}
+}
+
+func unsettledRestoreRefusal(u *platformstate.PlatformUserRecord) error {
+	if u.Fences.RestoreFence == nil {
+		return nil
+	}
+	return sharedRefusal("restore-in-progress", "a restore for this user has not settled, so their gateway cannot be cleared. Let it finish, or if a schedule restore retry left the fence, confirm its result and call schedule-restore/release")
 }
 
 func holdReleaseBlocker(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, expected string) error {

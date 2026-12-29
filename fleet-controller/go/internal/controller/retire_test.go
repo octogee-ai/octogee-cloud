@@ -46,16 +46,34 @@ func (r *retiringGateway) RemoveInstance(_ context.Context, ns, id string) error
 	return nil
 }
 func (r *retiringGateway) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	gwID := valueOr(r.gateway, "shared-retire")
 	if strings.Contains(req.Path, "/pods") {
 		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"metadata":{"resourceVersion":"11"},"items":[]}`)}, nil
 	}
-	if !strings.Contains(req.Path, valueOr(r.gateway, "shared-retire")) {
+	if req.Method == http.MethodGet && strings.HasSuffix(req.Path, "/secrets") && strings.Contains(req.Query["labelSelector"], gwID) {
+		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"items":[]}`)}, nil
+	}
+	if !strings.Contains(req.Path, gwID) {
 		return nil, errors.New("resource scope changed")
 	}
 	if req.Method == http.MethodGet {
 		if r.gateway != "" && strings.Contains(req.Path, "/persistentvolumeclaims/") {
 			// VM homes are attached disks, never Kubernetes PVCs.
 			return &kube.HTTPResponse{Status: http.StatusNotFound}, nil
+		}
+		if strings.HasSuffix(req.Path, "/secrets/"+kube.DefaultGatewayTurnCapabilitySecretName(gwID)) {
+			body, _ := json.Marshal(map[string]any{
+				"metadata": map[string]any{
+					"name":            kube.DefaultGatewayTurnCapabilitySecretName(gwID),
+					"namespace":       "fixture",
+					"uid":             "test",
+					"resourceVersion": "11",
+					"labels": map[string]string{
+						"octogee.io/gateway-id": gwID,
+					},
+				},
+			})
+			return &kube.HTTPResponse{Status: 200, Body: body}, nil
 		}
 		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"metadata":{"uid":"test","resourceVersion":"11"}}`)}, nil
 	}
@@ -239,7 +257,7 @@ func testRetirement(t *testing.T, db *platformstate.Store) {
 		}
 	}
 
-	if transport.removed != 4 {
+	if transport.removed != 5 {
 		t.Fatalf("missing resource teardown: %d", transport.removed)
 	}
 }
@@ -694,4 +712,211 @@ func TestPostgresRetirePausedClusterIsolatedGatewayWithSinglePod(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeleteRetiredResourcesCustomTurnCapabilitySecretOwnership(t *testing.T) {
+	const (
+		ns           = "fixture"
+		gatewayID    = "gw-retire-custom"
+		customSecret = "custom-turn-signing-key"
+	)
+	customPath := "/api/v1/namespaces/" + ns + "/secrets/" + customSecret
+	defaultPath := "/api/v1/namespaces/" + ns + "/secrets/" + kube.DefaultGatewayTurnCapabilitySecretName(gatewayID)
+
+	t.Run("deletes gateway-owned default and custom signing Secrets", func(t *testing.T) {
+		tr := &vmTurnSecretRaceTransport{
+			secrets: map[string]map[string]any{
+				customPath: {
+					"apiVersion": "v1",
+					"kind":       "Secret",
+					"metadata": map[string]any{
+						"name":            customSecret,
+						"namespace":       ns,
+						"uid":             "custom-uid-1",
+						"resourceVersion": "42",
+						"labels": map[string]any{
+							"octogee.io/gateway-id": gatewayID,
+						},
+					},
+				},
+				defaultPath: {
+					"apiVersion": "v1",
+					"kind":       "Secret",
+					"metadata": map[string]any{
+						"name":            kube.DefaultGatewayTurnCapabilitySecretName(gatewayID),
+						"namespace":       ns,
+						"uid":             "default-uid-1",
+						"resourceVersion": "43",
+						"labels": map[string]any{
+							"octogee.io/gateway-id": gatewayID,
+						},
+					},
+				},
+			},
+		}
+		d := &deploymentReconciler{
+			k8s:       kube.NewClient(ns, tr),
+			namespace: ns,
+			env:       map[string]string{"TURN_CAPABILITY_SECRET_NAME": customSecret},
+		}
+		op := platformstate.OperationRecord{}
+		resolved := d.effectiveCustomTurnCapabilitySecretName(op, gatewayID)
+		if resolved != customSecret {
+			t.Fatalf("effectiveCustomTurnCapabilitySecretName = %q, want %q", resolved, customSecret)
+		}
+		resources := [][2]string{
+			{"OwnedSecret", kube.DefaultGatewayTurnCapabilitySecretName(gatewayID)},
+			{"OwnedSecret", resolved},
+		}
+		if err := d.deleteRetiredResources(t.Context(), gatewayID, true, resources, nil, nil); err != nil {
+			t.Fatalf("deleteRetiredResources err = %v", err)
+		}
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		if _, exists := tr.secrets[customPath]; exists {
+			t.Fatal("expected gateway-owned custom signing Secret to be deleted")
+		}
+		if _, exists := tr.secrets[defaultPath]; exists {
+			t.Fatal("expected gateway-owned default signing Secret to be deleted")
+		}
+	})
+
+	t.Run("preserves unowned or foreign Secret occupying the default signing Secret name", func(t *testing.T) {
+		for labelCase, labels := range map[string]map[string]any{
+			"unlabeled":     {},
+			"other gateway": {"octogee.io/gateway-id": "gw-other"},
+		} {
+			t.Run(labelCase, func(t *testing.T) {
+				tr := &vmTurnSecretRaceTransport{
+					secrets: map[string]map[string]any{
+						defaultPath: {
+							"apiVersion": "v1",
+							"kind":       "Secret",
+							"metadata": map[string]any{
+								"name":            kube.DefaultGatewayTurnCapabilitySecretName(gatewayID),
+								"namespace":       ns,
+								"uid":             "unowned-default-uid",
+								"resourceVersion": "77",
+								"labels":          labels,
+							},
+						},
+					},
+				}
+				d := &deploymentReconciler{
+					k8s:       kube.NewClient(ns, tr),
+					namespace: ns,
+				}
+				resources := [][2]string{
+					{"OwnedSecret", kube.DefaultGatewayTurnCapabilitySecretName(gatewayID)},
+				}
+				if err := d.deleteRetiredResources(t.Context(), gatewayID, true, resources, nil, nil); err != nil {
+					t.Fatalf("deleteRetiredResources err = %v", err)
+				}
+				tr.mu.Lock()
+				defer tr.mu.Unlock()
+				if _, exists := tr.secrets[defaultPath]; !exists {
+					t.Fatalf("%s Secret occupying default signing Secret name must not be deleted", labelCase)
+				}
+				if len(tr.deletePreconds) != 0 {
+					t.Fatalf("expected zero DELETE requests for %s default Secret, got %v", labelCase, tr.deletePreconds)
+				}
+			})
+		}
+	})
+
+	t.Run("discovers and deletes gateway-owned custom signing Secret by label selector without op input or env vars", func(t *testing.T) {
+		tr := &vmTurnSecretRaceTransport{
+			secrets: map[string]map[string]any{
+				customPath: {
+					"apiVersion": "v1",
+					"kind":       "Secret",
+					"metadata": map[string]any{
+						"name":            customSecret,
+						"namespace":       ns,
+						"uid":             "labeled-custom-uid",
+						"resourceVersion": "55",
+						"labels": map[string]any{
+							"octogee.io/gateway-id":  gatewayID,
+							"octogee.io/secret-role": "turn-capability",
+						},
+					},
+				},
+				"/api/v1/namespaces/" + ns + "/secrets/other-gw-custom-turn": {
+					"apiVersion": "v1",
+					"kind":       "Secret",
+					"metadata": map[string]any{
+						"name":            "other-gw-custom-turn",
+						"namespace":       ns,
+						"uid":             "other-gw-uid",
+						"resourceVersion": "56",
+						"labels": map[string]any{
+							"octogee.io/gateway-id":  "gw-other",
+							"octogee.io/secret-role": "turn-capability",
+						},
+					},
+				},
+			},
+		}
+		d := &deploymentReconciler{
+			k8s:       kube.NewClient(ns, tr),
+			namespace: ns,
+		}
+		// Empty op.Input and unset env vars: only default OwnedSecret is passed explicitly.
+		resources := [][2]string{
+			{"OwnedSecret", kube.DefaultGatewayTurnCapabilitySecretName(gatewayID)},
+		}
+		if err := d.deleteRetiredResources(t.Context(), gatewayID, true, resources, nil, nil); err != nil {
+			t.Fatalf("deleteRetiredResources err = %v", err)
+		}
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		if _, exists := tr.secrets[customPath]; exists {
+			t.Fatal("expected label-discovered gateway-owned custom signing Secret to be deleted")
+		}
+		if _, exists := tr.secrets["/api/v1/namespaces/"+ns+"/secrets/other-gw-custom-turn"]; !exists {
+			t.Fatal("other gateway's custom signing Secret must not be deleted")
+		}
+	})
+
+	t.Run("preserves custom signing Secret owned by a different gateway or unlabeled", func(t *testing.T) {
+		for labelCase, labels := range map[string]map[string]any{
+			"other gateway": {"octogee.io/gateway-id": "gw-other"},
+			"unlabeled":     {},
+		} {
+			t.Run(labelCase, func(t *testing.T) {
+				tr := &vmTurnSecretRaceTransport{
+					secrets: map[string]map[string]any{
+						customPath: {
+							"apiVersion": "v1",
+							"kind":       "Secret",
+							"metadata": map[string]any{
+								"name":            customSecret,
+								"namespace":       ns,
+								"uid":             "foreign-uid-1",
+								"resourceVersion": "99",
+								"labels":          labels,
+							},
+						},
+					},
+				}
+				d := &deploymentReconciler{
+					k8s:       kube.NewClient(ns, tr),
+					namespace: ns,
+					env:       map[string]string{"TURN_CAPABILITY_SECRET_NAME": customSecret},
+				}
+				resources := [][2]string{{"OwnedSecret", customSecret}}
+				if err := d.deleteRetiredResources(t.Context(), gatewayID, true, resources, nil, nil); err != nil {
+					t.Fatalf("deleteRetiredResources err = %v", err)
+				}
+				tr.mu.Lock()
+				defer tr.mu.Unlock()
+				if _, exists := tr.secrets[customPath]; !exists {
+					t.Fatalf("%s custom signing Secret must not be deleted", labelCase)
+				}
+				if len(tr.deletePreconds) != 0 {
+					t.Fatalf("expected zero DELETE requests for %s Secret, got %v", labelCase, tr.deletePreconds)
+				}
+			})
+		}
+	})
 }

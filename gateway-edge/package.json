@@ -11,7 +11,7 @@
   "scripts": {
     "build": "cd go && CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o ../dist/octogee-gateway-edge ./cmd/gateway-edge",
     "start": "./dist/octogee-gateway-edge",
-    "test": "cd go && go test -race -timeout 120s ./...",
+    "test": "cd go && go test -race -count=1 -timeout 120s ./...",
     "typecheck": "cd go && test -z \"$(gofmt -l .)\" && go vet ./..."
   },
   "engines": {

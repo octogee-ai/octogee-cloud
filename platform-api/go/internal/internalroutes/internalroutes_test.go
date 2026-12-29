@@ -31,6 +31,9 @@ type mockPlatformStore struct {
 	fleetByID        map[string]*platformstate.FleetRegistryRecord
 	assignments      map[string]*platformstate.GatewayAssignment
 	gatewayRootErr   error
+	turnKeys         map[string]*platformstate.GatewayTurnCapabilityKey
+	turnKeyErr       error
+	turnKeyCalls     int
 	fleetRegistryErr error
 	assignmentErr    error
 	assignmentCalls  int
@@ -138,6 +141,26 @@ func (m *mockPlatformStore) GetGatewayRoot(_ context.Context, gwID string) (*pla
 		return nil, m.gatewayRootErr
 	}
 	return m.gateways[gwID], nil
+}
+func (m *mockPlatformStore) GetGatewayTurnCapabilityKey(_ context.Context, gwID string) (*platformstate.GatewayTurnCapabilityKey, error) {
+	m.turnKeyCalls++
+	if m.turnKeyErr != nil {
+		return nil, m.turnKeyErr
+	}
+	return m.turnKeys[gwID], nil
+}
+func (m *mockPlatformStore) PatchGatewayRoot(_ context.Context, gwID string, patch map[string]any, fence *platformstate.GatewayRootFence) error {
+	root := m.gateways[gwID]
+	if root == nil {
+		return &platformstate.MissingRecordError{}
+	}
+	if fence != nil && fence.Revision != "" && root.Revision != fence.Revision {
+		return &platformstate.FenceMismatchError{}
+	}
+	if ba, ok := patch["builderAccess"].(map[string]any); ok {
+		root.BuilderAccess = ba
+	}
+	return nil
 }
 func (m *mockPlatformStore) PutControlSession(_ context.Context, _ platformstate.ControlSession) error {
 	return nil

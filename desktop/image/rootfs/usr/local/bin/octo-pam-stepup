@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""Step-up authorization for sudo and polkit on a single-user gateway VM.
+
+octo may use sudo and polkit while the VM's user allows passwordless sudo
+(/run/octogee/allow-passwordless-sudo, written by the registration agent) or
+while a grant is live (/run/octogee/sudo-grant.json). The root grant service
+writes a grant after octogee-api POST /api/auth/step-up confirms that a token
+handed over by gateway-edge belongs to the VM's user and to a sign-in less than
+5 minutes old. The token is never stored.
+"""
+import contextlib
+import http.client
+import ipaddress
+import json
+import os
+import socket
+import stat
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_SUDO_MODE_FILE = "/run/octogee/allow-passwordless-sudo"
+DEFAULT_BUILDER_IDENTITY_FILE = "/run/octogee/builder-identity.json"
+DEFAULT_GRANT_FILE = "/run/octogee/sudo-grant.json"
+DEFAULT_GRANT_SOCKET = "/run/octogee-stepup/grant.sock"
+MAX_AUTH_AGE_SECONDS = 300
+GRANT_SECONDS = 900
+CLOCK_SKEW_SECONDS = 30
+MAX_TOKEN_BYTES = 32768
+OCTO_UID = 1000
+MAX_GRANT_CONNECTIONS = 8
+REQUEST_SECONDS = 2.0
+REFUSAL_MESSAGE = (
+    "sudo needs the approval of this VM's user.\n"
+    "Authorize sudo in the app that manages this VM, then run the command again.\n"
+)
+_PRIVATE_HTTP_NETWORKS = tuple(
+    ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+)
+
+
+def _read_verified_file(path, expected_uid=0, max_forbidden_bits=0o022):
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if expected_uid is not None and st.st_uid != expected_uid:
+            return None
+        if (st.st_mode & max_forbidden_bits) != 0:
+            return None
+        chunks = []
+        remaining = 65536
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _root_file(path, default):
+    """Files this program trusts are root's; a test may point it at its own."""
+    if path is None:
+        return default, 0
+    return path, (0 if os.geteuid() == 0 else None)
+
+
+def is_passwordless_enabled(mode_file=None):
+    path, expected_uid = _root_file(mode_file, DEFAULT_SUDO_MODE_FILE)
+    raw = _read_verified_file(path, expected_uid=expected_uid)
+    return raw is not None and raw.strip() == "true"
+
+
+def _is_private_address(host):
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(address in network for network in _PRIVATE_HTTP_NETWORKS)
+
+
+def validate_api_url(api_url, allow_insecure_http=False):
+    if not isinstance(api_url, str):
+        return ""
+    trimmed = api_url.strip().rstrip("/")
+    if not trimmed or any(c.isspace() for c in trimmed):
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(trimmed)
+        parsed.port
+    except ValueError:
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    if not parsed.netloc:
+        return ""
+    if parsed.scheme == "https":
+        return trimmed
+    if parsed.scheme != "http":
+        return ""
+    # The registration agent reaches octogee-api over the private network the
+    # VM boots on, and hands this program the same address.
+    if _is_private_address(parsed.hostname or ""):
+        return trimmed
+    if allow_insecure_http and os.geteuid() != 0:
+        return trimmed
+    return ""
+
+
+def load_builder_identity(identity_file=None, allow_insecure_http=False):
+    path, expected_uid = _root_file(identity_file, DEFAULT_BUILDER_IDENTITY_FILE)
+    raw = _read_verified_file(path, expected_uid=expected_uid)
+    data = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                data = parsed
+        except ValueError:
+            data = {}
+    return {
+        "apiUrl": validate_api_url(data.get("octogeeApiUrl") or data.get("apiUrl") or "", allow_insecure_http=allow_insecure_http),
+        "gatewayId": str(data.get("gatewayId") or "").strip(),
+        "ownerUid": str(data.get("ownerUid") or "").strip(),
+    }
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Refusing HTTP redirect ({code})", headers, fp)
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(req.full_url, code, f"Refusing HTTP redirect ({code})", headers, fp)
+
+    http_error_301 = http_error_302
+    http_error_303 = http_error_302
+    http_error_307 = http_error_302
+    http_error_308 = http_error_302
+
+
+def _no_redirect_urlopen(req, timeout=5):
+    return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout)
+
+
+def _refusal_reason(error):
+    if error.code == 401:
+        return "sign_in_not_recent"
+    if error.code != 403:
+        return "unavailable"
+    try:
+        body = json.loads(error.read(65536).decode("utf-8"))
+    except (ValueError, OSError, AttributeError, http.client.HTTPException):
+        return "not_authorized"
+    if isinstance(body, dict) and body.get("error") == "step_up_required":
+        return "sign_in_not_recent"
+    return "not_authorized"
+
+
+def verify_stepup_token(token, identity, now_fn=time.time, urlopen_fn=_no_redirect_urlopen):
+    """Returns (sign-in time, "") for the VM user's fresh token, else (None, reason)."""
+    if not token or len(token.encode("utf-8")) > MAX_TOKEN_BYTES or any(c.isspace() for c in token):
+        return None, "invalid_token"
+    api_url = identity.get("apiUrl", "")
+    gateway_id = identity.get("gatewayId", "")
+    expected_uid = identity.get("ownerUid", "")
+    if not api_url or not gateway_id or not expected_uid:
+        return None, "unavailable"
+    req = urllib.request.Request(
+        api_url + "/api/auth/step-up",
+        data=json.dumps({"gatewayId": gateway_id}).encode("utf-8"),
+        method="POST",
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urlopen_fn(req, timeout=5) as resp:
+            if resp.status != 200:
+                return None, "unavailable"
+            body = json.loads(resp.read(65536).decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        return None, _refusal_reason(error)
+    except (urllib.error.URLError, http.client.HTTPException, ValueError, OSError):
+        return None, "unavailable"
+
+    if not isinstance(body, dict) or body.get("authorized") is not True:
+        return None, "not_authorized"
+    if body.get("uid") != expected_uid:
+        return None, "not_authorized"
+    auth_time = body.get("authTime")
+    if not isinstance(auth_time, (int, float)) or isinstance(auth_time, bool):
+        return None, "not_authorized"
+    try:
+        auth_sec = int(auth_time)
+        now_sec = int(now_fn())
+    except (OverflowError, ValueError):
+        return None, "not_authorized"
+    if not -CLOCK_SKEW_SECONDS <= now_sec - auth_sec < MAX_AUTH_AGE_SECONDS:
+        return None, "sign_in_not_recent"
+    return auth_sec, ""
+
+
+def read_grant(identity, grant_file=None, now_fn=time.time):
+    """Returns when the live grant for this VM's user ends, or 0."""
+    path, expected_uid = _root_file(grant_file, DEFAULT_GRANT_FILE)
+    raw = _read_verified_file(path, expected_uid=expected_uid)
+    if not raw:
+        return 0
+    try:
+        grant = json.loads(raw)
+    except ValueError:
+        return 0
+    if not isinstance(grant, dict):
+        return 0
+    expires_at = grant.get("expiresAt")
+    if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+        return 0
+    if not identity.get("ownerUid") or not identity.get("gatewayId"):
+        return 0
+    if grant.get("ownerUid") != identity["ownerUid"] or grant.get("gatewayId") != identity["gatewayId"]:
+        return 0
+    now_sec = int(now_fn())
+    if not now_sec < expires_at <= now_sec + GRANT_SECONDS + CLOCK_SKEW_SECONDS:
+        return 0
+    return expires_at
+
+
+_GRANT_WRITE_LOCK = threading.Lock()
+
+
+def write_grant(identity, expires_at, grant_file=None):
+    path = DEFAULT_GRANT_FILE if grant_file is None else grant_file
+    tmp_path = f"{path}.{os.getpid()}.tmp"
+    payload = json.dumps({
+        "ownerUid": identity["ownerUid"],
+        "gatewayId": identity["gatewayId"],
+        "expiresAt": expires_at,
+    }).encode("utf-8") + b"\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        written = 0
+        while written < len(payload):
+            written += os.write(fd, payload[written:])
+    except OSError:
+        os.close(fd)
+        os.unlink(tmp_path)
+        raise
+    os.close(fd)
+    os.replace(tmp_path, path)
+
+
+def grant_from_token(token, identity_file=None, grant_file=None, now_fn=time.time,
+                     allow_insecure_http=False, urlopen_fn=_no_redirect_urlopen):
+    """Verifies a token with octogee-api and records a grant. Returns (end, reason)."""
+    identity = load_builder_identity(identity_file=identity_file, allow_insecure_http=allow_insecure_http)
+    auth_sec, reason = verify_stepup_token(token, identity, now_fn=now_fn, urlopen_fn=urlopen_fn)
+    if auth_sec is None:
+        return 0, reason
+    expires_at = min(auth_sec, int(now_fn())) + GRANT_SECONDS
+    with _GRANT_WRITE_LOCK:
+        current = read_grant(identity, grant_file=grant_file, now_fn=now_fn)
+        if current >= expires_at:
+            return current, ""
+        try:
+            write_grant(identity, expires_at, grant_file=grant_file)
+        except OSError:
+            return 0, "unavailable"
+    return expires_at, ""
+
+
+def sudo_status(mode_file=None, identity_file=None, grant_file=None, now_fn=time.time):
+    identity = load_builder_identity(identity_file=identity_file, allow_insecure_http=True)
+    return {
+        "passwordless": is_passwordless_enabled(mode_file=mode_file),
+        "grantedUntil": read_grant(identity, grant_file=grant_file, now_fn=now_fn),
+    }
+
+
+def grant_end_from_service(grant_socket=None):
+    """Asks the root service, for callers that cannot read the grant themselves."""
+    path = DEFAULT_GRANT_SOCKET if grant_socket is None else grant_socket
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(5.0)
+            conn.connect(path)
+            conn.sendall(b"STATUS\n")
+            with conn.makefile("rb") as answers:
+                answer = json.loads(answers.readline(4096))
+    except (OSError, ValueError):
+        return 0
+    granted_until = answer.get("grantedUntil") if isinstance(answer, dict) else None
+    if not isinstance(granted_until, int) or isinstance(granted_until, bool):
+        return 0
+    return granted_until
+
+
+def evaluate_stepup(mode_file=None, identity_file=None, grant_file=None, now_fn=time.time):
+    status = sudo_status(mode_file=mode_file, identity_file=identity_file, grant_file=grant_file, now_fn=now_fn)
+    return status["passwordless"] or status["grantedUntil"] > 0
+
+
+def _read_request(conn, seconds):
+    deadline = time.monotonic() + seconds
+    chunks = []
+    remaining = MAX_TOKEN_BYTES + 64
+    while remaining > 0:
+        conn.settimeout(max(deadline - time.monotonic(), 0.001))
+        chunk = conn.recv(min(remaining, 8192))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+        if b"\n" in chunk:
+            break
+    try:
+        line = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        return "", ""
+    command, _, argument = line.split("\n", 1)[0].strip().partition(" ")
+    return command, argument.strip()
+
+
+def handle_grant_connection(conn, mode_file=None, identity_file=None, grant_file=None, now_fn=time.time,
+                            allow_insecure_http=False, urlopen_fn=_no_redirect_urlopen):
+    """One request per connection, "STATUS" or "AUTHORIZE <token>", answered with one JSON line.
+
+    Every container on the VM runs as octo, so the caller proves nothing: a
+    grant rests on what octogee-api says about the token."""
+    try:
+        command, argument = _read_request(conn, REQUEST_SECONDS)
+        conn.settimeout(10.0)
+        if command == "STATUS":
+            answer = sudo_status(mode_file=mode_file, identity_file=identity_file, grant_file=grant_file, now_fn=now_fn)
+        elif command == "AUTHORIZE":
+            expires_at, reason = grant_from_token(
+                argument, identity_file=identity_file, grant_file=grant_file, now_fn=now_fn,
+                allow_insecure_http=allow_insecure_http, urlopen_fn=urlopen_fn,
+            )
+            answer = {"grantedUntil": expires_at} if expires_at else {"error": reason}
+        else:
+            answer = {"error": "invalid_request"}
+        conn.sendall(json.dumps(answer).encode("utf-8") + b"\n")
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def _systemd_listen_socket():
+    if os.environ.get("LISTEN_PID", "").strip() != str(os.getpid()):
+        return None
+    try:
+        count = int(os.environ.get("LISTEN_FDS", "").strip())
+    except ValueError:
+        return None
+    if count < 1:
+        return None
+    return socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, fileno=3)
+
+
+def serve_grant_socket(sock=None, max_requests=None, **handler_options):
+    if sock is None:
+        sock = _systemd_listen_socket()
+    if sock is None:
+        return 1
+    slots = threading.BoundedSemaphore(MAX_GRANT_CONNECTIONS)
+
+    def serve(conn):
+        try:
+            handle_grant_connection(conn, **handler_options)
+        finally:
+            slots.release()
+
+    workers = []
+    try:
+        while max_requests is None or len(workers) < max_requests:
+            try:
+                conn, _addr = sock.accept()
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+            slots.acquire()
+            worker = threading.Thread(target=serve, args=(conn,), daemon=True)
+            worker.start()
+            if max_requests is not None:
+                workers.append(worker)
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        for worker in workers:
+            worker.join()
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def main(argv=None, mode_file=None, identity_file=None, grant_file=None, now_fn=time.time, stdout=None,
+         grant_socket=None):
+    args = sys.argv[1:] if argv is None else argv
+    if args == ["--serve-grant"]:
+        return serve_grant_socket(mode_file=mode_file, identity_file=identity_file, grant_file=grant_file, now_fn=now_fn)
+
+    pam_user = os.environ.get("PAM_USER", "").strip()
+    if pam_user and pam_user != "octo":
+        return 1
+    if (os.environ.get("PAM_SERVICE") or os.environ.get("PAM_TYPE")) and pam_user != "octo":
+        return 1
+
+    if args == ["--is-passwordless"]:
+        return 0 if is_passwordless_enabled(mode_file=mode_file) else 1
+    if args == ["--polkit-check"]:
+        if is_passwordless_enabled(mode_file=mode_file):
+            return 0
+        return 0 if grant_end_from_service(grant_socket) > int(now_fn()) else 1
+    if args:
+        return 1
+    if evaluate_stepup(mode_file=mode_file, identity_file=identity_file, grant_file=grant_file, now_fn=now_fn):
+        return 0
+    out = sys.stdout if stdout is None else stdout
+    with contextlib.suppress(OSError):
+        out.write(REFUSAL_MESSAGE)
+        out.flush()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

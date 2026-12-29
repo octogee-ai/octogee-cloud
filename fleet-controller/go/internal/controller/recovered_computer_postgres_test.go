@@ -16,6 +16,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 // recoveredFixture is an owner on Shared whose retained computer resumed for an
@@ -346,5 +347,101 @@ func TestPostgresRecoveredGatewayWithoutComputerRetires(t *testing.T) {
 	}
 	if f.guest() != nil {
 		t.Fatalf("expected fleet registry record deleted after retirement")
+	}
+}
+
+func TestPostgresRecoveredFailedBootAfterReturn(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"retained on Shared", "succeeded"},
+		{"prior return missing", "failed"},
+		{"wrong disk", "failed"},
+		{"different VM", "failed"},
+		{"no retained point", "failed"},
+		{"heartbeat after start", "failed"},
+		{"owner mounted", "failed"},
+		{"low space", "failed"},
+		{"activation started", "failed"},
+		{"active receipt", "failed"},
+		{"different assignment", "failed"},
+		{"another start", "failed"},
+		{"new workload checkpoint", "failed"},
+		{"no failure receipt", "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newRecoveredFixture(t)
+			ctx := t.Context()
+			f.recover()
+			id := f.retire("provisioning-target-paused")
+			rt := f.guest()
+			start := number(rt.VM["startedAt"])
+			hb, boot := rt.Heartbeat, rt.VMBootRecovery
+			hb["lastHeartbeatAt"] = f.requested - 1
+			boot["ready"], boot["bundleVersion"], boot["observedAt"] = false, "unavailable", start+1000
+			home := closingRow{"lastCheckpoint": closingRow{"instanceId": f.vm.state.ID, "completedAt": f.requested - 1, "coverage": "builder-home-v2"}}
+			lease := closingRow{"targetGatewayId": f.id, "failedAt": f.now}
+			disk := f.vm.disks.Home
+			prior := closingRow{"uid": f.uid, "slug": f.slug, "sourceGatewayId": f.id, "sharedGatewayId": f.shared, "returnOperationId": "prior", "migrationId": "handoff", "instanceId": f.vm.state.ID, "instanceName": f.vm.state.Name, "zone": f.vm.state.Zone, "homeDiskId": disk["id"], "homeDiskSource": disk["source"], "cutoverCommittedAt": 2, "completedAt": 3}
+			switch tc.name {
+			case "wrong disk":
+				prior["homeDiskId"] = "881"
+			case "different VM":
+				prior["instanceId"] = "999"
+			case "no retained point":
+				boot["retainedPoints"], boot["currentPointId"] = 0, nil
+			case "heartbeat after start":
+				hb["lastHeartbeatAt"] = start + 10
+			case "owner mounted":
+				hb["mountedCustomers"] = []string{f.slug}
+			case "low space":
+				boot["freeBytes"] = 1
+			case "activation started":
+				lease["activationOperationId"] = "move"
+			case "different assignment":
+				lease["sourceAssignmentEpoch"] = 1
+			case "active receipt":
+				f.check(f.db.Users.CreatePlacementReceipt(ctx, f.uid, closingRow{"kind": "activated", "leaseId": "lease", "generation": 1, "gatewayId": f.id, "builderSlug": f.slug, "operatorTerminated": false, "at": f.now - 1}))
+			case "another start":
+				boot["observedAt"] = start - 1
+			case "new workload checkpoint":
+				home["lastCheckpoint"].(closingRow)["completedAt"] = start + 1
+			}
+			f.patchGuest(closingRow{"vmBootRecovery": boot, "vmHome": home, "heartbeat": hb})
+			f.lease(1, "failed", lease)
+			if tc.name != "no failure receipt" {
+				f.check(f.db.Users.CreatePlacementReceipt(ctx, f.uid, closingRow{"kind": "activation-failed", "leaseId": "lease", "generation": 1, "gatewayId": f.id, "builderSlug": f.slug, "operatorTerminated": false, "at": f.now}))
+			}
+			if tc.name != "prior return missing" {
+				h := closingRow{"uid": f.uid, "slug": f.slug, "fromGatewayId": f.id, "toGatewayId": f.shared, "migrationId": "handoff"}
+				f.check(f.db.Journal.CreateOperation(ctx, closingRow{"id": "prior", "kind": "migrate-user", "inputUid": f.uid, "status": "succeeded", "createdBy": "fixture", "createdAt": 1, "cutoverCommittedAt": 2, "completedAt": 3, "input": h, "schedulerHandoff": h, "steps": []any{}}))
+			}
+			f.check(f.db.Users.SetFence(ctx, f.uid, "pendingNativeSchedulerRetirement", prior, "absent"))
+			op := f.settle(id)
+			if op.Status != tc.want {
+				t.Fatalf("retirement %s: %s, want %s", op.Status, value(op.Error), tc.want)
+			}
+			owner, err := f.db.Users.Get(ctx, f.uid)
+			f.check(err)
+			if owner.Fences.PendingNativeSchedulerRetirement == nil || owner.Home.HomeDisk["id"] != disk["id"] || owner.Gateway.GatewayID != f.shared || f.vm.state.Status != "TERMINATED" {
+				t.Fatal("lost scheduler, home, VM or Shared placement")
+			}
+			assignment, err := f.db.Gateways.GetAssignment(ctx, f.shared, f.uid)
+			f.check(err)
+			drainable, err := migration.ConfirmedSupersededActivation(ctx, f.db, *owner, *assignment, f.now)
+			f.check(err)
+			if drainable != (tc.want == "succeeded") {
+				t.Fatalf("Shared drain allowed=%v after retirement %s", drainable, op.Status)
+			}
+			if tc.want == "succeeded" {
+				if f.guest() != nil || owner.Home.Computer["instanceId"] != f.vm.state.ID {
+					t.Fatal("retirement did not retain the computer")
+				}
+			} else if f.guest() == nil || owner.Home.Computer != nil {
+				t.Fatal("failed retirement changed custody")
+			}
+		})
 	}
 }

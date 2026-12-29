@@ -55,6 +55,8 @@ func TestAuthenticatedRoutesLimitEachUser(t *testing.T) {
 		{http.MethodPost, "/api/g/gw-limits/tools/ticket", 60},
 		{http.MethodGet, "/api/g/gw-limits/computer/egress", 180},
 		{http.MethodPost, "/api/g/gw-limits/computer/sessions/import", 60},
+		{http.MethodGet, "/api/g/gw-limits/computer/sudo", 180},
+		{http.MethodPost, "/api/g/gw-limits/computer/sudo/authorize", 60},
 	} {
 		t.Run(tc.method+" "+strings.SplitN(tc.path, "?", 2)[0], func(t *testing.T) {
 			h := newLimitTestServer(t)

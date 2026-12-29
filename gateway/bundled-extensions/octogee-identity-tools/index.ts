@@ -1,6 +1,6 @@
 import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { setTimeout as sleep } from "node:timers/promises";
-import { bootstrapWorkspaceIdentities } from "@octogee/core/openclaw-workspace-bootstrap";
+import { bootstrapWorkspaceIdentities } from "./bootstrap.js";
 
 export default definePluginEntry({
   id: "octogee-identity-tools",

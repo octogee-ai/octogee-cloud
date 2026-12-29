@@ -120,13 +120,11 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 	if err != nil {
 		return "", err
 	}
-	if source == nil || target == nil || source.RetirementClaim != nil || target.RetirementClaim != nil || source.RuntimeRestartFence != nil || target.RuntimeRestartFence != nil || effectiveShard(source.AgentStoreShardID) != effectiveShard(target.AgentStoreShardID) {
-		return refuse("migration gateway or store cell changed")
-	}
-	if effectiveShard(source.AgentStoreShardID) != effectiveShard(u.AgentStoreShardID) {
-		return hold("user belongs to another store cell")
-	}
 	if m.Drain {
+		superseded := func(msg string) (string, error) { return "", p.refuse("shared-drain-superseded", msg) }
+		if source == nil || source.DesiredStatus != "draining" || source.RuntimeRestartFence != nil || target == nil || target.DesiredStatus != "running" {
+			return superseded("shared drain gateways changed")
+		}
 		scaler, err := tx.ControllerState.GetSharedPoolScaler(ctx)
 		if err != nil {
 			return "", err
@@ -136,15 +134,21 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 			for _, r := range scaler.Replacements {
 				if r["sourceGatewayId"] == m.From {
 					if paired != "" || asString(r["targetGatewayId"]) == "" {
-						return refuse("invalid drain pairing")
+						return superseded("invalid drain pairing")
 					}
 					paired = asString(r["targetGatewayId"])
 				}
 			}
 		}
-		if source.DesiredStatus != "draining" || target.DesiredStatus != "running" || paired != m.Pair || paired != "" && paired != m.To {
-			return refuse("shared drain replacement changed")
+		if paired != m.Pair || paired != "" && paired != m.To {
+			return superseded("shared drain replacement changed")
 		}
+	}
+	if source == nil || target == nil || source.RetirementClaim != nil || target.RetirementClaim != nil || source.RuntimeRestartFence != nil || target.RuntimeRestartFence != nil || effectiveShard(source.AgentStoreShardID) != effectiveShard(target.AgentStoreShardID) {
+		return refuse("migration gateway or store cell changed")
+	}
+	if effectiveShard(source.AgentStoreShardID) != effectiveShard(u.AgentStoreShardID) {
+		return hold("user belongs to another store cell")
 	}
 	input := map[string]any{"uid": m.UID, "userSlug": m.Slug, "fromGatewayId": m.From, "toGatewayId": m.To, "source": m.Source}
 	prior, err := tx.Journal.GetOperation(ctx, m.ID)
@@ -225,7 +229,7 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 	for _, op := range ops {
 		canSupersede := drainSupersede && parkedID != "" && UntouchedBackgroundPrewarm(op, parkedID)
 		if drainSupersede && m.Drain && parkedID == "" && len(ops) == 1 {
-			canSupersede, err = staleDrainPrewarm(ctx, tx, u, op)
+			canSupersede, err = staleDrainPrewarm(ctx, tx, u, op, rows[0], m.Pair != "")
 			if err != nil {
 				return "", err
 			}
@@ -314,6 +318,21 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 			if from == nil || to == nil || !SameGuestImages(from.Payload, to.Payload) {
 				return refuse("migration endpoints not settled")
 			}
+			// Resume the serving guest before transferring its lease. A
+			// returning lease cannot authorize a normal same-owner VM wake.
+			rt, err := tx.FleetRegistry.Get(ctx, m.From)
+			if err != nil {
+				return "", err
+			}
+			if rt != nil && rt.VMHome["idleSleep"] != nil {
+				if err := m.bindReturn(ctx, tx, u, source, rows[0], now, true); err != nil {
+					return "", err
+				}
+				if err := requestReturnWake(ctx, tx, rt, now, dry); err != nil {
+					return "", err
+				}
+				return "awaiting-vm-wake", nil
+			}
 			if err := m.bindReturn(ctx, tx, u, source, rows[0], now, dry); err != nil {
 				return "", err
 			}
@@ -389,6 +408,11 @@ func (m PlacementMove) Enqueue(ctx context.Context, db *platformstate.Store, now
 		outcome, err = m.apply(ctx, tx, now, dry)
 		return err
 	})
+	// Signal the same retryable placement hold for previews and committed wakes without
+	// creating a migration or consuming the serving assignment.
+	if err == nil && outcome == "awaiting-vm-wake" {
+		return nil, (placementRequest{first: true}).refuse("assignment-changed", "migration endpoints not settled")
+	}
 	return map[string]any{"operationId": m.ID, "outcome": outcome}, err
 }
 func handlePlacementMove(deps *ServerDeps) http.HandlerFunc {

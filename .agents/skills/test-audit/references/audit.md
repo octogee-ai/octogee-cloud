@@ -41,7 +41,7 @@ Apply the [retention bar](../SKILL.md#retention-bar). Keep source checks only as
 - Run fast targeted owner and sibling checks locally:
   - Go: `gofmt -l <paths>`, `go vet ./internal/<pkg>`, `go test -race ./internal/<pkg> -run <Test>`.
   - TS: `pnpm --filter <pkg> test`, `pnpm --filter <pkg> run typecheck`, `pnpm run lint` on touched files.
-  - Postgres: use `node scripts/ci/core-postgres.mjs --only=ts|go-other|go-fleet` only when scoped to the changed owner, or let CI run it.
+  - Postgres: use `node scripts/ci/core-postgres.mjs --only=go-other|go-fleet` only when scoped to the changed owner, or let CI run it.
 - Removed source greps/plan assertions: exercise the owning executable or dry-run.
 - Check `git diff --check` and inspect `git diff --numstat`.
 - Verify removed tests did not silently leave orphaned helpers, test-only exports, or unused dependencies before landing.

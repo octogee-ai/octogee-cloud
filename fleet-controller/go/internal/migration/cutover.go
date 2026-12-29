@@ -234,6 +234,35 @@ func completedTask(task *platformstate.MigrationTransferTask, in HandoffRequest)
 		task.CompletedAt != nil && task.StartedAt >= in.ClaimStartedAt &&
 		*task.CompletedAt >= task.StartedAt && task.Error == nil
 }
+
+var ErrWakePending = errors.New("waiting for isolated gateway wake to finish")
+
+// The target can be reachable before its restored Mattermost accounts finish
+// replay. Never let that checkpoint cross a change of serving assignment.
+func checkReplayBoundary(ctx context.Context, tx *platformstate.Store, in HandoffRequest) (*platformstate.GatewaySleepState, error) {
+	var id string
+	switch {
+	case in.BuilderLease != "":
+		id = in.To
+	case in.ReturnLease != "":
+		id = in.From
+	default:
+		return nil, nil
+	}
+	rt, err := tx.FleetRegistry.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if rt != nil && rt.VMHome["idleSleep"] != nil {
+		return nil, ErrWakePending
+	}
+	row, err := tx.SleepState.Get(ctx, id)
+	if err == nil && row != nil && row.SleepState != platformstate.SleepStateAwake {
+		return nil, ErrWakePending
+	}
+	return row, err
+}
+
 func CommitSharedCutover(ctx context.Context, db *platformstate.Store, in HandoffRequest, now int64) error {
 	return commitSharedCutover(ctx, db, in, now, "")
 }
@@ -270,6 +299,10 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 		if err != nil {
 			return err
 		}
+		sleep, err := checkReplayBoundary(ctx, tx, in)
+		if err != nil {
+			return err
+		}
 		if in.ReturnLease != "" {
 			if err := checkTargetCapacity(ctx, tx, in, op); err != nil {
 				return err
@@ -294,7 +327,16 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 				return err
 			}
 		}
-		if err := tx.Users.Patch(ctx, in.UID, map[string]any{"gateway": mirror}, &platformstate.UserFence{Revision: user.Revision, HasGatewayID: true, GatewayID: &in.From}); err != nil {
+		if sleep != nil {
+			if err := tx.SleepState.ResetAssignmentCursor(ctx, sleep.GatewayID, sleep.SleepEpoch, now); err != nil {
+				return err
+			}
+		}
+		patch := map[string]any{"gateway": mirror}
+		if in.BuilderLease != "" && diskless(state.Target) {
+			maps.Copy(patch, carriedCheckpoints(user, prior, next, state.Target.EphemeralWriter["podUid"]))
+		}
+		if err := tx.Users.Patch(ctx, in.UID, patch, &platformstate.UserFence{Revision: user.Revision, HasGatewayID: true, GatewayID: &in.From}); err != nil {
 			return err
 		}
 		if err := tx.Users.SetFence(ctx, in.UID, "migration", platformstate.Clear, user.Fences.Migration); err != nil {
@@ -320,6 +362,25 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 		}
 		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"cutoverCommittedAt": now, "lastProgressAt": now}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
 	})
+}
+
+// carriedCheckpoints keeps the source's last checkpoints usable for recovery
+// until the target reports its own. A gateway without a disk has no other copy.
+func carriedCheckpoints(u platformstate.PlatformUserRecord, prior, next platformstate.GatewayAssignment, pod any) map[string]any {
+	out := map[string]any{}
+	for field, last := range map[string]map[string]any{"workspaceCheckpoint": u.WorkspaceCheckpoint, "scheduleCheckpoint": u.ScheduleCheckpoint} {
+		epoch, ok := jsonNonNegativeInt64(last["assignmentEpoch"])
+		if !ok || epoch != int64(prior.Epoch) || last["gatewayId"] != prior.GatewayID {
+			continue
+		}
+		carried := maps.Clone(last)
+		carried["gatewayId"], carried["assignmentEpoch"] = next.GatewayID, next.Epoch
+		if field == "scheduleCheckpoint" {
+			carried["podUid"] = pod
+		}
+		out[field] = carried
+	}
+	return out
 }
 
 func jsonNonNegativeInt64(v any) (int64, bool) {

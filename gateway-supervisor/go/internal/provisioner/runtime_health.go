@@ -418,6 +418,9 @@ func SnapshotConfigFingerprint(snap *BrokerUserSnapshot) string {
 			"activationId": p.ActivationID,
 			"active":       p.Active(),
 		}
+		if p.StoreGeneration != "" {
+			m["storeGeneration"] = p.StoreGeneration
+		}
 		if p.Identity != nil {
 			m["identity"] = map[string]any{
 				"name":    p.Identity.Name,

@@ -1,5 +1,57 @@
 #!/usr/bin/env bash
 
+# Ensure every cluster script sourcing deployment-target.sh connects via the
+# GKE DNS control-plane endpoint (required once public control-plane :443 closes).
+# Guard against double-sourcing and preserve any caller-defined gcloud function
+# (e.g. enforcing account impersonation) by delegating through it.
+if [ "${_OCTOGEE_GCLOUD_WRAPPER_INSTALLED:-0}" != "1" ] && [ -n "$(type -P gcloud 2>/dev/null || true)" ]; then
+  _OCTOGEE_GCLOUD_DELEGATE_IS_FUNC=false
+  if declare -F gcloud >/dev/null 2>&1; then
+    _octogee_prev_gcloud_def="$(declare -f gcloud)"
+    eval "_octogee_prev_gcloud() $(printf '%s\n' "$_octogee_prev_gcloud_def" | tail -n +2)"
+    unset _octogee_prev_gcloud_def
+    _OCTOGEE_GCLOUD_DELEGATE_IS_FUNC=true
+  fi
+  gcloud() {
+    local arg skip_next=false command_index=0 is_get_credentials=true has_endpoint_flag=false
+    for arg in "$@"; do
+      if "$skip_next"; then
+        skip_next=false
+        continue
+      fi
+      if [ "$arg" = "--dns-endpoint" ] || [ "$arg" = "--internal-ip" ]; then
+        has_endpoint_flag=true
+      fi
+      if [ "$is_get_credentials" = true ] && [ "$command_index" -lt 3 ]; then
+        case "$arg" in
+          --project|--account|--configuration|--impersonate-service-account|--billing-project|--verbosity|--format|--access-token-file)
+            skip_next=true
+            continue
+            ;;
+          --quiet|-q|--log-http|--*=*)
+            continue
+            ;;
+        esac
+        case "$command_index:$arg" in
+          0:container|1:clusters|2:get-credentials) ;;
+          *) is_get_credentials=false ;;
+        esac
+        command_index=$((command_index + 1))
+      fi
+    done
+    local -a extra_args=()
+    if [ "$is_get_credentials" = true ] && [ "$command_index" -eq 3 ] && ! "$has_endpoint_flag"; then
+      extra_args=(--dns-endpoint)
+    fi
+    if [ "${_OCTOGEE_GCLOUD_DELEGATE_IS_FUNC:-false}" = true ]; then
+      _octogee_prev_gcloud "$@" ${extra_args[@]+"${extra_args[@]}"}
+    else
+      command gcloud "$@" ${extra_args[@]+"${extra_args[@]}"}
+    fi
+  }
+  _OCTOGEE_GCLOUD_WRAPPER_INSTALLED=1
+fi
+
 octogee_load_deployment_target() {
   if [ "$#" -ne 1 ]; then
     echo "octogee_load_deployment_target requires one --environment= or --target= selector" >&2
@@ -9,7 +61,7 @@ octogee_load_deployment_target() {
   local helper_dir repo_root output key value
   helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   repo_root="$(cd "$helper_dir/../.." && pwd)"
-  if ! output="$(node "$repo_root/core/dist/resolve-deployment-target.js" "$1")"; then
+  if ! output="$("$repo_root/scripts/distribution/deployment-target.sh" "$1")"; then
     return 1
   fi
   if [ -z "$output" ]; then
@@ -90,7 +142,7 @@ octogee_deployment_target_field() {
   local helper_dir repo_root output value
   helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   repo_root="$(cd "$helper_dir/../.." && pwd)"
-  if ! output="$(node "$repo_root/core/dist/resolve-deployment-target.js" "$1")"; then
+  if ! output="$("$repo_root/scripts/distribution/deployment-target.sh" "$1")"; then
     return 1
   fi
   value="$(printf '%s\n' "$output" | sed -n "s/^$2=//p")"

@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 1,
+  "activeTargets": {
+    "prod": "prod-central",
+    "test": "test-central"
+  },
+  "targets": {
+    "prod-central": {
+      "environment": "prod",
+      "promotionSourceTargetId": "test-central",
+      "lifecycle": "active",
+      "secretNameSuffix": "prod",
+      "clusterProjectId": "example-production",
+      "firebaseProjectId": "example-production",
+      "hostingProjectId": "example-production",
+      "customerHostingProjectId": "example-prod-hosting",
+      "region": "east",
+      "clusterName": "example-cluster",
+      "namespace": "example-production",
+      "projectRunnerApiServerEgressCidrs": [
+        "10.0.0.2/32",
+        "10.200.0.1/32"
+      ],
+      "artifactRegistry": {
+        "projectId": "example-production",
+        "location": "east",
+        "repository": "images"
+      },
+      "cloudSql": {
+        "projectId": "example-production",
+        "region": "east",
+        "instance": "example-pg",
+        "mattermostPasswordSecret": "CHAT_DB_PASSWORD",
+        "giteaPasswordSecret": "git-db-password",
+        "connectionNameSecret": "sql-connection-name",
+        "pointInTimeRecoveryEnabled": false,
+        "platformStateInstance": "example-platform-prod",
+        "agentStoreDatabase": "example_agents_prod"
+      },
+      "kms": {
+        "projectId": "example-production",
+        "location": "east",
+        "keyRing": "example-creds",
+        "key": "integrations"
+      },
+      "storage": {
+        "projectId": "example-production",
+        "location": "east"
+      },
+      "ingress": {
+        "edgeStaticIpName": "edge-ip",
+        "mattermostStaticIpName": "chat-ip",
+        "giteaStaticIpName": "git-ip",
+        "previewStaticIpName": "preview-ip"
+      },
+      "siteOrigin": "https://example.com",
+      "appOrigin": "https://app.example.com",
+      "apiOrigin": "https://api.example.com",
+      "gitOrigin": "https://git.example.com",
+      "mattermostOrigin": "https://chat.example.com",
+      "previewOrigin": "https://preview.example.com",
+      "gatewayValuesFile": "values.prod.yaml",
+      "pinEnvironment": "prod"
+    },
+    "test-central": {
+      "environment": "test",
+      "lifecycle": "active",
+      "secretNameSuffix": "test",
+      "clusterProjectId": "example",
+      "firebaseProjectId": "example",
+      "hostingProjectId": "example",
+      "customerHostingProjectId": "example-test-hosting",
+      "region": "east",
+      "clusterName": "example-cluster",
+      "namespace": "example",
+      "projectRunnerApiServerEgressCidrs": [
+        "10.0.0.87/32",
+        "10.200.0.1/32"
+      ],
+      "artifactRegistry": {
+        "projectId": "example-production",
+        "location": "east",
+        "repository": "images"
+      },
+      "cloudSql": {
+        "projectId": "example",
+        "region": "east",
+        "instance": "example-pg",
+        "mattermostPasswordSecret": "CHAT_DB_PASSWORD",
+        "giteaPasswordSecret": "git-db-password",
+        "connectionNameSecret": "sql-connection-name",
+        "pointInTimeRecoveryEnabled": false,
+        "platformStateInstance": "example-platform-test",
+        "agentStoreDatabase": "example_agents_test"
+      },
+      "kms": {
+        "projectId": "example",
+        "location": "east",
+        "keyRing": "example-creds",
+        "key": "integrations"
+      },
+      "storage": {
+        "projectId": "example",
+        "location": "east"
+      },
+      "ingress": {
+        "edgeStaticIpName": "edge-ip",
+        "mattermostStaticIpName": "chat-ip-test",
+        "giteaStaticIpName": "git-ip-test",
+        "previewStaticIpName": "preview-ip-test"
+      },
+      "siteOrigin": "https://test.example.com",
+      "appOrigin": "https://app.test.example.com",
+      "apiOrigin": "https://api.test.example.com",
+      "gitOrigin": "https://git.test.example.com",
+      "mattermostOrigin": "https://chat.test.example.com",
+      "previewOrigin": "https://preview.test.example.com",
+      "gatewayValuesFile": "values.test.yaml",
+      "pinEnvironment": "test"
+    }
+  }
+}
