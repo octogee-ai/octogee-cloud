@@ -103,9 +103,23 @@ func TestAlertsReachAnOperatorAndWatchEveryEnvironment(t *testing.T) {
 		if charttest.Text(rule, "annotations.summary") == "" || charttest.Text(rule, "annotations.description") == "" {
 			t.Errorf("%s does not say what is wrong", name)
 		}
-		for _, selected := range namespaces.FindAllStringSubmatch(charttest.Text(rule, "expr"), -1) {
-			if selected[1] != "=~" || selected[2] != "prod-ns|test-ns" {
-				t.Errorf("%s watches namespace%s%q", name, selected[1], selected[2])
+		for _, selector := range series.FindAllStringSubmatch(charttest.Text(rule, "expr"), -1) {
+			metric, labels := selector[1], selector[2]
+			watchGateways := strings.HasPrefix(metric, "kube_pod_") && name != "MattermostPodNotReady" ||
+				strings.HasPrefix(metric, "octogee_runner_") || strings.HasPrefix(metric, "kubelet_volume_") ||
+				metric == "container_cpu_usage_seconds_total" || strings.Contains(labels, `job="octogee-gateway"`)
+			selected := namespaces.FindStringSubmatch(labels)
+			if selected == nil {
+				if watchGateways {
+					t.Errorf("%s leaves %s unscoped", name, metric)
+				}
+				continue
+			}
+			match := regexp.MustCompile("^(?:" + selected[2] + ")$").MatchString
+			for _, ns := range []string{"prod-ns", "test-ns"} {
+				if selected[1] != "=~" || !match(ns) || match(ns+"-gateways") != watchGateways || match(ns+"-other") || match("other-gateways") {
+					t.Errorf("%s: %s watches namespace%s%q", name, metric, selected[1], selected[2])
+				}
 			}
 		}
 	}
