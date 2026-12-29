@@ -424,7 +424,11 @@ func (d *deploymentReconciler) retireAccountGateways(ctx context.Context, op pla
 		proofs[home] = proof
 		return false, d.store.Jobs.PatchDeletion(ctx, j.DeletionID, map[string]any{"retiredGatewayProofs": proofs, "updatedAt": d.now().UnixMilli()}, deletionFence(j))
 	}
-	if home != "" && proofs[home]["runtime"] != "gce-vm" || home == "" && (owner.Home.HomeDisk != nil || owner.Home.HomeArchive != nil || owner.Home.Computer != nil) {
+	if home == "" {
+		_, err := d.homeWithoutComputer(ctx, owner, proofs)
+		return err == nil, err
+	}
+	if proofs[home]["runtime"] != "gce-vm" {
 		return false, errDeletionChanged
 	}
 	return true, nil
@@ -595,6 +599,9 @@ func (d *deploymentReconciler) eraseAccount(ctx context.Context, op platformstat
 		default:
 			return errDeletionChanged
 		}
+	}
+	if err := d.eraseHomeWithoutComputer(ctx, op); err != nil {
+		return err
 	}
 	if err := check(); err != nil {
 		return err
