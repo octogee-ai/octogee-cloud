@@ -54,7 +54,10 @@ func (r *rebuildRun) transcriptScope(ctx context.Context) (transcriptScope, erro
 		}
 		if _, exists := r.op.RestoreAttempt["freshRuntimeStoreReceipt"]; exists {
 			receipt := nestedMap(r.op.RestoreAttempt, "freshRuntimeStoreReceipt")
-			if receipt["podUid"] != nestedMap(r.op.Input, "plannedSharedRestore")["targetPodUid"] || !sameAgentSet(roster, receipt["roster"]) || number(receipt["reservedAt"]) < number(r.op.RestoreAttempt["dispatchedAt"]) {
+			// The target reserves stores for the agents it serves. The agent of
+			// an archived project stays excluded at the source and unserved.
+			served, _ := receipt["roster"].([]any)
+			if receipt["podUid"] != nestedMap(r.op.Input, "plannedSharedRestore")["targetPodUid"] || !agentSubset(served, roster) || !slices.Contains(served, any("octogee-"+r.slug+"-coach")) || number(receipt["reservedAt"]) < number(r.op.RestoreAttempt["dispatchedAt"]) {
 				return errRebuildStores
 			}
 			b, err := json.Marshal(receipt["sourceAnchors"])
