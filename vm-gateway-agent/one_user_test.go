@@ -33,7 +33,7 @@ func lastOwner(afs *fakeAgentFs, path string) string {
 	return owner
 }
 
-func TestEverythingOnABuilderRunsAsThePersonsUser(t *testing.T) {
+func TestOnlyTheEdgeHasItsOwnUserOnABuilder(t *testing.T) {
 	for _, desktop := range []string{"omarchy", "x11"} {
 		t.Run(desktop, func(t *testing.T) {
 			b := builderWithDesktop(desktop)
@@ -41,13 +41,20 @@ func TestEverythingOnABuilderRunsAsThePersonsUser(t *testing.T) {
 			if _, err := ConvergeOnce(t.Context(), h.d, InitialAgentState(), nil, nil); err != nil {
 				t.Fatal(err)
 			}
-			plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
+			plan, err := PlanBundle(b, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true, EdgeUser: true})
 			if err != nil {
 				t.Fatal(err)
 			}
+			if edge := h.started(t, EdgeContainer); edge.user != EdgeRuntimeUID || edge.spec != SpecVersion(plan.Services[1]) {
+				t.Errorf("the edge started as %+v; code that the model drives runs as 1000 and must not read its credentials", edge)
+			}
 			for _, spec := range append(plan.Services, *plan.Init) {
-				if spec.Config.User != "1000:1000" {
-					t.Errorf("%s runs as %s; an older VM image blocks the metadata server only for 1000", spec.Name, spec.Config.User)
+				want := "1000:1000"
+				if spec.Name == ContainerName(EdgeContainer) {
+					want = EdgeRuntimeUID
+				}
+				if spec.Config.User != want {
+					t.Errorf("%s runs as %s, want %s; an older VM image blocks the metadata server only for 1000, where the model's code runs", spec.Name, spec.Config.User, want)
 				}
 				wantPid := ""
 				if spec.Name == ContainerName(GatewayDesktopNodeContainer) {
@@ -80,21 +87,37 @@ func TestEverythingOnABuilderRunsAsThePersonsUser(t *testing.T) {
 }
 
 func TestTheGatewayReadsTheDesktopsOwnPasswordFolder(t *testing.T) {
-	plan, err := PlanBundle(builderWithDesktop("omarchy"), PlanContext{StateRoot: "/srv/octogee", InstanceID: "4242", DesktopAuth: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := DockerMount{Type: "bind", Source: "/run/user/1000/octogee-openclaw-vnc", Target: GatewayHostDesktopAuthDir, ReadOnly: true}
-	if mounts := plan.Services[0].Config.HostConfig.Mounts; !slices.ContainsFunc(mounts, func(m DockerMount) bool { return m == want }) {
-		t.Fatalf("gateway mounts = %+v, want %+v", mounts, want)
-	}
-	edge := *plan.Services[1].Config.HostConfig.Binds
-	if !slices.Contains(edge, "/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro") {
-		t.Fatalf("the edge does not get the desktop's control secret: %v", edge)
-	}
-	for _, documents := range []string{"/srv/octogee/desktop-home/Documents", "/home/octo/Documents"} {
-		if bindsReach(edge, documents) {
-			t.Fatalf("the edge reaches the person's Documents: %v", edge)
+	for _, edgeUser := range []bool{false, true} {
+		plan, err := PlanBundle(builderWithDesktop("omarchy"), PlanContext{StateRoot: "/srv/octogee", InstanceID: "4242", DesktopAuth: true, EdgeUser: edgeUser})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := DockerMount{Type: "bind", Source: "/run/user/1000/octogee-openclaw-vnc", Target: GatewayHostDesktopAuthDir, ReadOnly: true}
+		if mounts := plan.Services[0].Config.HostConfig.Mounts; !slices.ContainsFunc(mounts, func(m DockerMount) bool { return m == want }) {
+			t.Fatalf("gateway mounts = %+v, want %+v", mounts, want)
+		}
+		edge := slices.Clone(*plan.Services[1].Config.HostConfig.Binds)
+		secret := "/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro"
+		if edgeUser {
+			secret = EdgeViewRoot + "/desktop-control:/var/run/secrets/octogee-desktop-control:ro"
+			for _, mount := range plan.Services[1].Config.HostConfig.Mounts {
+				if mount.ReadOnly {
+					edge = append(edge, mount.Source+":"+mount.Target+":ro")
+				} else {
+					edge = append(edge, mount.Source+":"+mount.Target)
+				}
+			}
+			if !slices.Contains(plan.Services[1].Views, EdgeView{Name: "desktop-control", Source: "/run/octogee-desktop-control"}) {
+				t.Fatalf("no view of the desktop's control secret: %+v", plan.Services[1].Views)
+			}
+		}
+		if !slices.Contains(edge, secret) {
+			t.Fatalf("the edge does not get the desktop's control secret: %v", edge)
+		}
+		for _, documents := range []string{"/srv/octogee/desktop-home/Documents", "/home/octo/Documents"} {
+			if bindsReach(edge, documents) || slices.ContainsFunc(plan.Services[1].Views, func(v EdgeView) bool { return bindsReach([]string{v.Source}, documents) }) {
+				t.Fatalf("the edge reaches the person's Documents: %v", edge)
+			}
 		}
 	}
 }
@@ -194,9 +217,12 @@ func TestABuilderReturnsFromSeparateUsers(t *testing.T) {
 
 func TestTokensStayReadableWhileUsersChange(t *testing.T) {
 	type user struct{ uid, gid int }
-	users := []*user{nil, {999, 999}, {999, 998}, {998, 998}, {1000, 1000}, {1000, 998}}
+	users := []*user{nil, {999, 999}, {999, 998}, {EdgeUID, EdgeGID}, {1000, 1000}, {1000, 998}}
+	// An edge with its own user reads through its view, as the person's user.
+	// An edge of an earlier version ran as the same user and read directly.
+	throughView := &user{EdgeUID, EdgeGID}
 	for _, gateway := range users {
-		for _, edge := range users {
+		for _, edge := range append(slices.Clone(users), throughView) {
 			for _, starting := range []bool{false, true} {
 				b := homeBundleFixture()
 				b.Volumes = append(b.Volumes, GatewayVmRuntimeVolume{Name: "both", Kind: "identityToken"})
@@ -205,7 +231,12 @@ func TestTokensStayReadableWhileUsersChange(t *testing.T) {
 				for i, running := range []*user{gateway, edge} {
 					b.Containers[i].Mounts = append(b.Containers[i].Mounts, GatewayVmRuntimeMount{Volume: "both", MountPath: "/both"})
 					name := ContainerName(b.Containers[i].Name)
-					if running != nil {
+					if running == throughView {
+						readers = append(readers, user{1000, 1000})
+						h.docker.containers[name] = &fakeContainerEntry{Running: true, Config: map[string]any{"User": EdgeRuntimeUID, "HostConfig": map[string]any{
+							"Mounts": []any{map[string]any{"Type": "bind", "Source": EdgeViewRoot + "/both", "Target": "/both"}},
+						}}}
+					} else if running != nil {
 						readers = append(readers, *running)
 						h.docker.containers[name] = &fakeContainerEntry{Running: true, Config: map[string]any{"User": fmt.Sprintf("%d:%d", running.uid, running.gid)}}
 					} else if starting {

@@ -126,6 +126,10 @@ type VmAgentDeps struct {
 
 	sudoMu         sync.Mutex
 	sudoGeneration uint64
+
+	edgeUserMu sync.Mutex
+	edgeUser   *bool
+	edgeViewMu sync.Mutex
 }
 
 func (d *VmAgentDeps) brokerDeps() BrokerClientDeps {
@@ -566,6 +570,9 @@ func inspectRunningContainerUser(ctx context.Context, engine DockerEngine, name 
 		Config *struct {
 			User string `json:"User,omitempty"`
 		} `json:"Config,omitempty"`
+		HostConfig *struct {
+			Mounts []DockerMount `json:"Mounts,omitempty"`
+		} `json:"HostConfig,omitempty"`
 	}](resp)
 	if err != nil {
 		return 0, 0, false, err
@@ -576,6 +583,12 @@ func inspectRunningContainerUser(ctx context.Context, engine DockerEngine, name 
 	u, g, ok := parseContainerNumericUser(insp.Config.User)
 	if !ok {
 		return 0, 0, false, nil
+	}
+	// A container that reads through the edge's view reads as the person's user.
+	if insp.HostConfig != nil && slices.ContainsFunc(insp.HostConfig.Mounts, func(m DockerMount) bool {
+		return strings.HasPrefix(m.Source, EdgeViewRoot+"/")
+	}) {
+		return DesktopUID, DesktopGID, true, nil
 	}
 	return u, g, true, nil
 }
@@ -684,7 +697,7 @@ func tokenVolumeOwnerIDsWithPending(ctx context.Context, deps *VmAgentDeps, bund
 		case !running:
 		case runUID == DesktopUID:
 			current = &user{runUID, runGID}
-		case c.Name == "gateway-edge":
+		case c.Name == EdgeContainer:
 			oldEdge = &user{runUID, runGID}
 		default:
 			oldOther = &user{runUID, runGID}
@@ -1579,9 +1592,9 @@ func EnsureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 	return ensureVolumes(ctx, deps, bundle, vmID, nil, true)
 }
 
-// ownedByDesktopUser reports whether a folder needs no repair. The repair hands
-// over the folder itself last, so its owner tells whether the contents are done.
-func ownedByDesktopUser(afs AgentFs, stateRoot, dir string) bool {
+// ownedBy reports whether a folder needs no repair. The repair hands over the
+// folder itself last, so its owner tells whether the contents are done.
+func ownedBy(afs AgentFs, stateRoot, dir string, uid, gid int) bool {
 	if preflightHostDir(afs, stateRoot, dir) != nil {
 		return false
 	}
@@ -1590,7 +1603,7 @@ func ownedByDesktopUser(afs AgentFs, stateRoot, dir string) bool {
 		return false
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
-	return ok && st.Uid == DesktopUID && st.Gid == DesktopGID
+	return ok && int(st.Uid) == uid && int(st.Gid) == gid
 }
 
 func handOverFolder(afs AgentFs, stateRoot, dir string) error {
@@ -1693,10 +1706,17 @@ func ensureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 			continue
 		}
 		volName := volume.Name
-		if ownedByDesktopUser(deps.Fs, deps.StateRoot, dir) {
+		uid, gid := DesktopUID, DesktopGID
+		edgeOnly := edgeOwnsVolume(bundle, volume)
+		if plan != nil && plan.EdgeUser && edgeOnly {
+			uid, gid = EdgeUID, EdgeGID
+		}
+		// A folder of the edge alone changes hands in both directions, so its
+		// owner does not tell whether a change that was cut short got through.
+		if !edgeOnly && ownedBy(deps.Fs, deps.StateRoot, dir, uid, gid) {
 			continue
 		}
-		if err := ensureHostDirWithCache(deps.Fs, &deps.hostDirCache, deps.StateRoot, dir, DesktopUID, DesktopGID, 0o700, forceShared, func() error {
+		if err := ensureHostDirWithCache(deps.Fs, &deps.hostDirCache, deps.StateRoot, dir, uid, gid, 0o700, forceShared, func() error {
 			return quiescer.stopConsumers(ctx, []string{volName})
 		}); err != nil {
 			failedVolumes[volName] = true
@@ -1706,7 +1726,7 @@ func ensureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRunt
 	for _, c := range bundle.Containers {
 		if c.Name == "gateway" {
 			documents := deps.StateRoot + "/desktop-home/Documents"
-			if ownedByDesktopUser(deps.Fs, deps.StateRoot, documents) {
+			if ownedBy(deps.Fs, deps.StateRoot, documents, DesktopUID, DesktopGID) {
 				break
 			}
 			err := ensureHostDirWithCache(deps.Fs, &deps.hostDirCache, deps.StateRoot, documents, DesktopUID, DesktopGID, 0o700, forceShared, func() error {
@@ -2433,6 +2453,9 @@ func applyBundle(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntim
 }
 
 func replaceContainersConcurrently(ctx context.Context, deps *VmAgentDeps, version, verb string, services []DockerContainerSpec) error {
+	if err := ensureEdgeViews(ctx, deps, services); err != nil {
+		return err
+	}
 	if len(services) <= 1 {
 		for _, svc := range services {
 			deps.Log(fmt.Sprintf("[vm-agent] %s %s (%s)", verb, svc.Name, version))
@@ -3231,10 +3254,15 @@ func ConvergeOnce(
 		return state, err
 	}
 	next.HostDesktopAuth = &desktopAuth
+	edgeUser, err := deps.edgeUserLayout(ctx)
+	if err != nil {
+		return state, err
+	}
 	plan, err := PlanBundle(bundle, PlanContext{
 		StateRoot:   deps.StateRoot,
 		InstanceID:  identity.InstanceID,
 		DesktopAuth: desktopAuth,
+		EdgeUser:    edgeUser,
 	})
 	if err != nil {
 		return state, err
