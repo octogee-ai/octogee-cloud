@@ -163,8 +163,15 @@ func (c *computerChange) guard(ctx context.Context, write computerWrite) error {
 		} else if f != nil || u.Gateway != nil && u.Gateway.GatewayID != c.id || u.Home.ProjectStorageNativeBoot != nil && *u.Home.ProjectStorageNativeBoot {
 			return errComputerChanged
 		}
-		if !c.bound && !c.force && !c.archive && nestedMap(record, "checkpoint")["outcome"] != "fresh" {
-			return errComputerChanged
+		if !c.bound && !c.parked && !c.archive {
+			if !c.force && nestedMap(record, "checkpoint")["outcome"] != "fresh" {
+				return errComputerChanged
+			}
+			// A detached replacement must still own the checkpoint at
+			// publication, even if the VM has already been deleted.
+			if cp := u.Home.HomeCheckpoint; cp != nil && !adminapi.ValidHomeCheckpoint(cp, c.instance) {
+				return errComputerChanged
+			}
 		}
 		if !c.archive && u.Home.HomeArchive != nil {
 			return errComputerChanged
