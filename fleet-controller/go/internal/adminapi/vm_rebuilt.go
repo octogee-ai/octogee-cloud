@@ -58,7 +58,7 @@ func parkedComputer(ctx context.Context, tx *platformstate.Store, uid string) (g
 		if err != nil {
 			return "", "", err
 		}
-		if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VM == nil {
+		if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VM == nil || expiredRebuildLeftover(root, rt) {
 			continue
 		}
 		if gateway != "" {

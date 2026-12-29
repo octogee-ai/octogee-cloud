@@ -202,7 +202,12 @@ func TestPostgresParkedVMReplacementNeedsAFreshCheckpointOrAnAcknowledgedForce(t
 	}
 	for _, status := range []string{"requested", "provisioning", "activating", "active", "returning"} {
 		refused["lease-"+status] = func(uid, _ string) {
-			p.check(p.db.Users.SetActivationLease(ctx, uid, placementRow{"leaseId": "lease-1", "generation": 1, "status": status}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+			lease := placementRow{"leaseId": "lease-1", "generation": 1, "status": status}
+			if status == "requested" {
+				// Only a start that has no gateway yet may wait for the rebuild.
+				lease["targetGatewayId"] = "gw-target"
+			}
+			p.check(p.db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 		}
 	}
 	for name, seed := range refused {

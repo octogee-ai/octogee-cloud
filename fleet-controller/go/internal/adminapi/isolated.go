@@ -184,7 +184,7 @@ func (deps *ServerDeps) planIsolated(ctx context.Context, tx *platformstate.Stor
 		if err != nil {
 			return plan, err
 		}
-		if rt != nil {
+		if rt != nil && !expiredRebuildLeftover(root, rt) {
 			return refuse("isolated-gateway-retiring", "isolated gateway "+root.GatewayID+" is still retiring", root.GatewayID)
 		}
 	}
