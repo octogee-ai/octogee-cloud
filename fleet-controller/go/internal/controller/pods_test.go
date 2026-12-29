@@ -308,3 +308,35 @@ func TestCurrentSharedTargetPodAndSelection(t *testing.T) {
 		})
 	}
 }
+
+func TestPodObservationOutsideTheWatchedNamespaceDropsDeletedPods(t *testing.T) {
+	const gw = "shared-a"
+	tag := "876d077-oc2026.12.16@sha256:" + strings.Repeat("1", 64)
+	edgeTag := "876d077@sha256:" + strings.Repeat("3", 64)
+	replaced := sharedFixtureRS(gw, "rs-1", "rs-1-uid", "dep-uid", "1", "hash-1")
+	replaced.Spec = map[string]any{"replicas": 0}
+	current := sharedFixtureRS(gw, "rs-2", "rs-2-uid", "dep-uid", "2", "hash-2")
+	current.Status = map[string]any{"replicas": 1}
+	running := sharedFixturePod(gw, "pod-2", "uid-2", "10.0.0.2", "rs-2", "rs-2-uid", "hash-2", tag, edgeTag, true)
+	recorded := []kube.GatewayPodPlacement{
+		{UID: "uid-1", Name: "pod-1", ReplicaSetUID: &replaced.Metadata.UID},
+		{UID: "uid-2", Name: "pod-2", ReplicaSetUID: &current.Metadata.UID},
+	}
+	for _, tc := range []struct {
+		name, rsContinue string
+		recordedPods     int
+	}{
+		{"replica sets listed", "", 1},
+		{"replica set list incomplete", "next-page", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &sharedTopologyTransport{rss: []kube.K8sObject{replaced, current}, pods: []kube.K8sObject{running}, rsContinue: tc.rsContinue}
+			d := &deploymentReconciler{namespace: "watched", k8s: kube.NewClient("ns", tr), now: time.Now}
+			diag := d.podDiagnosticsOutsideCache(t.Context(), "ns", gw, []kube.K8sObject{running})
+			pods, _, losses := kube.NewPodReplacementTracker(0).Reconcile(recorded, nil, diag, time.Now().UnixMilli())
+			if len(pods) != tc.recordedPods || len(losses) != 0 {
+				t.Fatalf("recorded pods %+v, losses %+v", pods, losses)
+			}
+		})
+	}
+}
