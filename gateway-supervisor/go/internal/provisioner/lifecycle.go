@@ -1888,7 +1888,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		for _, v := range mmAccounts {
 			asMap(v)["enabled"] = false
 		}
-		if err := l.registerMountAgents(ctx, snap.Slug, ownerEntries, heldCurrent); err != nil {
+		if err := l.registerMountAgents(ctx, snap.Slug, ownerEntries, heldCurrent, mmAccounts); err != nil {
 			return err
 		}
 	} else if !l.Isolated {
