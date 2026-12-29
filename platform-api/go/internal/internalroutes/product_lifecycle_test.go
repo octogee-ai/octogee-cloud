@@ -1,6 +1,7 @@
 package internalroutes
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
 type agentStore struct {
@@ -202,5 +204,72 @@ func TestSyncProjectAgentAvatarUploadAndPartialIdentity(t *testing.T) {
 	}
 	if uploadedImage != nil || renamedTo != "" {
 		t.Fatalf("expected no Mattermost calls when MattermostUserID is blank")
+	}
+}
+
+func TestMountedPlatformAvatarRoutesAcceptPayloadsAboveDefaultJSONLimit(t *testing.T) {
+	const bot = "ffaohod84tdx5brkg11fsnbhyc"
+	active := "active"
+	mmID := bot
+	p := &platformstate.WorkspaceProject{
+		WorkspaceSlug:     "northpole17x",
+		ProjectSlug:       "wishlight",
+		OwnerUID:          "u1",
+		ProvisioningState: &active,
+		Agent:             map[string]any{"status": "ready", "requestedName": "Octo"},
+	}
+	store := &agentStore{mockPlatformStore: &mockPlatformStore{
+		projs: map[string]*platformstate.WorkspaceProject{"northpole17x/wishlight": p},
+		secrets: map[string]*platformstate.UserSecret{
+			"u1:" + platformstate.ProjectAgentSecretPrefix + "wishlight": {
+				SecretID:         platformstate.ProjectAgentSecretPrefix + "wishlight",
+				Kind:             "project-agent-mattermost",
+				MattermostUserID: &mmID,
+				PersonalToken:    "pat-wishlight",
+			},
+		},
+	}}
+
+	var uploads [][]byte
+	client := &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v4/users/"+bot+"/image" {
+			uploads = append(uploads, bodyBytes)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		}
+		t.Errorf("unexpected Mattermost call %s %s", r.Method, r.URL.Path)
+		return &http.Response{StatusCode: 500, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})}
+
+	mux := http.NewServeMux()
+	mux.Handle("/internal/platform/", http.StripPrefix("/internal/platform", NewPlatformStateAPIHandler(PlatformStateAPIDeps{
+		Store:    store,
+		ChatHost: hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", HTTPClient: client}),
+	})))
+	h := server.BodyLimitMiddleware(nil, mux)
+
+	// 100 KiB raw PNG header + payload (~133 KiB base64 JSON), well above DefaultMaxJSONBodyBytes (64 KiB).
+	rawPNG := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte("A"), 100*1024)...)
+	encoded := base64.StdEncoding.EncodeToString(rawPNG)
+
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodPost, "/internal/platform/mattermost/users/" + bot + "/avatar", `{"imageBase64":"` + encoded + `"}`},
+		{http.MethodPut, "/internal/platform/users/u1/agent-identity", `{"mattermostUserId":"` + bot + `","avatarBase64":"` + encoded + `","syncMattermost":true}`},
+		{http.MethodPost, "/internal/platform/workspaces/northpole17x/projects/wishlight/agent/sync", `{"actorUid":"u1","avatarBase64":"` + encoded + `"}`},
+	} {
+		rec := productCall(h, tc.method, tc.path, tc.body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s returned %d: %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	if len(uploads) != 3 {
+		t.Fatalf("expected 3 Mattermost avatar uploads, got %d", len(uploads))
+	}
+	for i, uploaded := range uploads {
+		if !bytes.Contains(uploaded, rawPNG) {
+			t.Fatalf("upload %d missing expected PNG payload (%d bytes)", i, len(uploaded))
+		}
 	}
 }

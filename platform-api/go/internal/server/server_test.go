@@ -306,7 +306,7 @@ func TestHealthReflectsTenantBinding(t *testing.T) {
 
 func TestChatUploadAndProjectProvisionAcceptBodiesAboveTheJSONDefault(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		n, err := io.Copy(io.Discard, r.Body)
 		if err != nil {
 			WriteError(w, http.StatusRequestEntityTooLarge, "request_too_large")
@@ -315,27 +315,49 @@ func TestChatUploadAndProjectProvisionAcceptBodiesAboveTheJSONDefault(t *testing
 		WriteJSON(w, http.StatusOK, map[string]any{"read": n})
 	})
 	h := Wrap(mux, Options{Logger: servicelogger.New("api", servicelogger.WithWriter(io.Discard)), Metrics: NewMetrics()})
-	post := func(path string, size int64) int {
+	send := func(method, path string, size int64) int {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(strings.Repeat("a", int(size)))))
+		h.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(strings.Repeat("a", int(size)))))
 		return rec.Code
 	}
 	provision := "/internal/platform/workspaces/acme/projects/provision"
+	avatarUpload := "/internal/platform/mattermost/users/abcdefghijklmnopqrstuvwxyz/avatar"
+	agentIdentity := "/internal/platform/users/user-1/agent-identity"
+	agentSync := "/internal/platform/workspaces/acme/projects/p1/agent/sync"
+	projectFiles := "/internal/platform/workspaces/acme/projects/p1/files"
 	for _, tc := range []struct {
-		path string
-		size int64
-		want int
+		method, path string
+		size         int64
+		want         int
 	}{
-		{"/api/v4/files", 5 << 20, http.StatusOK},
-		{"/api/v4/files", (101 << 20) + 1, http.StatusRequestEntityTooLarge},
-		{"/api/mm/files", 5 << 20, http.StatusOK},
-		{"/api/v4/posts", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
-		{provision, 3 << 20, http.StatusOK},
-		{provision, (4 << 20) + 1, http.StatusRequestEntityTooLarge},
-		{"/internal/platform/workspaces/acme/projects/p1/agent/sync", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/api/v4/files", 5 << 20, http.StatusOK},
+		{http.MethodPost, "/api/v4/files", (101 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/api/mm/files", 5 << 20, http.StatusOK},
+		{http.MethodPost, "/api/v4/posts", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, provision, 3 << 20, http.StatusOK},
+		{http.MethodPost, provision, (4 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, avatarUpload, 7 << 20, http.StatusOK},
+		{http.MethodPost, avatarUpload, (8 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPut, agentIdentity, 7 << 20, http.StatusOK},
+		{http.MethodPut, agentIdentity, (8 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, agentSync, 7 << 20, http.StatusOK},
+		{http.MethodPost, agentSync, (8 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/internal/fleet/agent/set-coach-identity", 3 << 20, http.StatusOK},
+		{http.MethodPost, "/internal/fleet/agent/set-coach-identity", (4 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/internal/agent-projects/identity", 3 << 20, http.StatusOK},
+		{http.MethodPost, "/internal/agent-projects/identity", (4 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPut, projectFiles, 1500 << 10, http.StatusOK},
+		{http.MethodPut, projectFiles, (2 << 20) + 1, http.StatusRequestEntityTooLarge},
+		// Negative controls: default 64 KiB JSON limit still applies to other routes and multi-segment paths.
+		{http.MethodPost, "/internal/platform/workspaces/acme/projects/p1/agent/handoff", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/internal/platform/mattermost/users/a/b/avatar", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPut, "/internal/platform/users/a/b/agent-identity", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/internal/platform/workspaces/a/b/projects/provision", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/internal/platform/workspaces/a/b/projects/p1/agent/sync", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodPut, "/internal/platform/workspaces/a/b/projects/p1/files", DefaultMaxJSONBodyBytes + 1, http.StatusRequestEntityTooLarge},
 	} {
-		if got := post(tc.path, tc.size); got != tc.want {
-			t.Fatalf("POST %s with %d bytes: status %d, want %d", tc.path, tc.size, got, tc.want)
+		if got := send(tc.method, tc.path, tc.size); got != tc.want {
+			t.Fatalf("%s %s with %d bytes: status %d, want %d", tc.method, tc.path, tc.size, got, tc.want)
 		}
 	}
 }
