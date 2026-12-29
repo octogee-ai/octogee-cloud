@@ -581,3 +581,20 @@ func TestControlPlaneNamespaceBrokerURLAndInternalAuth(t *testing.T) {
 		})
 	}
 }
+
+func TestCorsMiddlewareAllowsFirebaseAppCheckHeader(t *testing.T) {
+	h := CorsMiddleware([]string{"https://app.octogee.com"}, func(string) string { return "" }, http.NotFoundHandler())
+	req := httptest.NewRequest(http.MethodOptions, "/api/health", nil)
+	req.Header.Set("Origin", "https://app.octogee.com")
+	req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+	req.Header.Set("Access-Control-Request-Headers", "authorization,content-type,x-firebase-appcheck")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("preflight status = %d, want 204", rec.Code)
+	}
+	allowHeaders := rec.Header().Get("Access-Control-Allow-Headers")
+	if !strings.Contains(allowHeaders, "X-Firebase-AppCheck") {
+		t.Fatalf("Access-Control-Allow-Headers missing X-Firebase-AppCheck: %q", allowHeaders)
+	}
+}
