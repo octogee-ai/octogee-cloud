@@ -36,7 +36,8 @@ type sharedPairFake struct {
 	readable                         []string
 	loseRestoreReply, loseReadRevoke bool
 	strayAgent                       string
-	// evicted names the gateway that let go of the import after binding its stores.
+	// evicted names the gateway that let go of the import after binding its
+	// stores. It no longer lists the tenant and refuses a repeated restore.
 	evicted string
 }
 
@@ -128,6 +129,14 @@ func (p *sharedPairFake) attach(t *testing.T, f *autoSharedFixture) {
 				out["agentStoreErasure"] = scope
 			}
 		case "fleet-state":
+			if !onSource {
+				importing := []string{}
+				if path[2] != p.evicted && len(p.target) > 0 {
+					importing = append(importing, f.slug)
+				}
+				out = map[string]any{"gatewayId": path[2], "podUid": f.pods[1].UID, "startedAt": 1, "customers": []string{"neighbor"}, "migratingIn": importing, "status": "ready"}
+				break
+			}
 			customers := append([]string{"neighbor"}, p.otherCustomers...)
 			if len(p.source) > 0 {
 				customers = append(customers, f.slug)

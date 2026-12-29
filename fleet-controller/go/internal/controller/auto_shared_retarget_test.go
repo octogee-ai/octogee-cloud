@@ -35,15 +35,9 @@ func addSpareSharedGateway(t *testing.T, db *platformstate.Store, like, id strin
 	return pod
 }
 
-// recordSharedHeartbeat reports member as mounted. A gateway that reports its
-// imports names the tenants whose import it still holds.
-func recordSharedHeartbeat(t *testing.T, db *platformstate.Store, id, member string, imports []string, now time.Time) {
+func recordSharedHeartbeat(t *testing.T, db *platformstate.Store, id, member string, now time.Time) {
 	t.Helper()
-	beat := map[string]any{"status": "ready", "lastHeartbeatAt": now.UnixMilli(), "mountedCustomers": []string{member}}
-	if imports != nil {
-		beat["migratingIn"] = imports
-	}
-	if err := db.FleetRegistry.RecordHeartbeat(t.Context(), id, beat); err != nil {
+	if err := db.FleetRegistry.RecordHeartbeat(t.Context(), id, map[string]any{"status": "ready", "lastHeartbeatAt": now.UnixMilli(), "mountedCustomers": []string{member}}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -115,7 +109,7 @@ func testSharedRetarget(t *testing.T, d *deploymentReconciler, op platformstate.
 			t.Fatalf("retarget got %d want %d %s", rec.Code, status, rec.Body.String())
 		}
 	}
-	heartbeat := func(id, member string) { recordSharedHeartbeat(t, db, id, member, nil, now) }
+	heartbeat := func(id, member string) { recordSharedHeartbeat(t, db, id, member, now) }
 	post(old, "", 409)
 	heartbeat(old, slug)
 	post(to, "", 409)

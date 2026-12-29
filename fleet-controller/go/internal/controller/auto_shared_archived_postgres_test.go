@@ -103,10 +103,11 @@ func (p *sharedPairFake) parkAfterRestore(t *testing.T, f *autoSharedFixture) {
 
 func TestPostgresParkedSharedMoveOfATenantWithAnArchivedProjectLeavesItsTarget(t *testing.T) {
 	t.Parallel()
-	for name, tc := range map[string]struct{ resume, targetLetGo bool }{
+	for name, tc := range map[string]struct{ resume, targetLetGo, noSpare bool }{
 		"retargeted by the operator":                    {},
 		"resumed after the target let go of the import": {resume: true, targetLetGo: true},
 		"resumed while the target holds the import":     {resume: true},
+		"resumed with no other gateway to take it":      {resume: true, targetLetGo: true, noSpare: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
@@ -133,16 +134,16 @@ func TestPostgresParkedSharedMoveOfATenantWithAnArchivedProjectLeavesItsTarget(t
 
 			const spare = "shared-spare"
 			first := f.to
-			pod := addSpareSharedGateway(t, f.db, first, spare, f.pods[1], f.now)
-			var imports []string
-			if tc.targetLetGo {
-				imports, p.evicted = []string{}, first
-			} else if tc.resume {
-				imports = []string{f.slug}
+			pod := f.pods[1]
+			if !tc.noSpare {
+				pod = addSpareSharedGateway(t, f.db, first, spare, pod, f.now)
 			}
-			recordSharedHeartbeat(t, f.db, first, "neighbor", imports, f.now)
+			recordSharedHeartbeat(t, f.db, first, "neighbor", f.now)
+			if tc.targetLetGo {
+				p.evicted = first
+			}
 			var dropped, revoked []string
-			srv := adminapi.NewServer(adminapi.ServerDeps{Store: f.db, Now: f.d.now, InternalServiceKey: "fixture", CleanupRetargetStores: func(_ context.Context, q adminapi.RetargetStores, current func() error) (map[string]any, error) {
+			srv := adminapi.NewServer(adminapi.ServerDeps{Store: f.db, Now: f.d.now, InternalServiceKey: "fixture", SharedTargetHolds: f.d.sharedTargetHolds, CleanupRetargetStores: func(_ context.Context, q adminapi.RetargetStores, current func() error) (map[string]any, error) {
 				for _, row := range q.Bound {
 					dropped = append(dropped, row.AgentID)
 				}
@@ -163,7 +164,7 @@ func TestPostgresParkedSharedMoveOfATenantWithAnArchivedProjectLeavesItsTarget(t
 				t.Fatalf("operator action returned %d %s", rec.Code, rec.Body)
 			}
 			want, cleaned, stores := spare, [][]string{served, held}, original
-			if tc.resume && !tc.targetLetGo {
+			if tc.resume && (tc.noSpare || !tc.targetLetGo) {
 				want, cleaned, stores = first, [][]string{nil, nil}, bound
 			} else {
 				f.to, f.pods[1], f.endpoints[spare], p.target = spare, pod, pod, nil
@@ -173,6 +174,12 @@ func TestPostgresParkedSharedMoveOfATenantWithAnArchivedProjectLeavesItsTarget(t
 			}
 			if got := recorded(); !reflect.DeepEqual(got, stores) {
 				t.Fatalf("recorded stores after the operator action: %+v; want %+v", got, stores)
+			}
+			if tc.noSpare {
+				if op := f.mustOp(t); op.Input["toGatewayId"] != first || op.StallPark["resumedAt"] == nil {
+					t.Fatalf("move to %v resumed at %v; want a plain resume toward %s", op.Input["toGatewayId"], op.StallPark["resumedAt"], first)
+				}
+				return
 			}
 
 			for _, step := range []string{"resume", "move"} {

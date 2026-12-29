@@ -687,18 +687,13 @@ func handleResumeParkedOperation(deps *ServerDeps) http.HandlerFunc {
 		actorUID := "unknown"
 		if actor, ok := ActorFromRequest(r); ok && actor.UID != "" {
 			actorUID = actor.UID
-			var to string
-			err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.resume-parked.replacement-target", ReadOnly: true}, func(tx *platformstate.Store) error {
-				var e error
-				to, e = replacementSharedTarget(ctx, tx, op, deps.Now().UnixMilli())
-				return e
-			})
+			to, err := replacementSharedTarget(ctx, deps, op)
 			if err != nil {
 				writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 				return
 			}
 			if to != "" {
-				retargetSharedRebuild(w, r, deps, actorUID, id, to, reason)
+				retargetSharedRebuild(w, r, deps, actorUID, id, to, reason, "resume-parked")
 				return
 			}
 		}

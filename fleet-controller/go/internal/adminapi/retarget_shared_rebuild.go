@@ -45,47 +45,45 @@ func sharedEmpty(rt *platformstate.FleetRegistryRecord, slug string) bool {
 	return true
 }
 
-// droppedBy reports whether the target bound this restore's stores and then
-// let go of the import. Its import pin expired, so it evicted the tenant and
-// refuses every repeat of the restore.
-func (s *sharedRetarget) droppedBy(rt *platformstate.FleetRegistryRecord) bool {
-	bound := rollbackNumber(rebuildMap(s.op.RestoreAttempt["freshRuntimeStoreReceipt"])["boundAt"])
-	return bound > 0 && rt != nil && rt.Heartbeat["migratingIn"] != nil && rollbackNumber(rt.Heartbeat["lastHeartbeatAt"]) > bound && sharedEmpty(rt, s.slug)
-}
-
 // replacementSharedTarget names a Shared gateway that can take over a parked
-// rebuild whose target dropped the restore. It is empty when the move can
-// only resume where it is.
-func replacementSharedTarget(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord, now int64) (string, error) {
+// rebuild whose target bound the stores and no longer lists the tenant. A
+// Shared target evicts an import when its pin expires and then refuses every
+// repeat of the restore. It is empty when the move resumes where it is.
+func replacementSharedTarget(ctx context.Context, deps *ServerDeps, op *platformstate.OperationRecord) (string, error) {
 	s := &sharedRetarget{op: op}
-	if s.validate() != nil {
+	if deps.SharedTargetHolds == nil || s.validate() != nil || rollbackNumber(rebuildMap(op.RestoreAttempt["freshRuntimeStoreReceipt"])["boundAt"]) <= 0 {
 		return "", nil
 	}
-	rt, err := tx.FleetRegistry.Get(ctx, s.old)
-	if err != nil || !s.droppedBy(rt) {
-		return "", err
+	pod := asString(rebuildMap(op.Input["plannedSharedRestore"])["targetPodUid"])
+	if holds, err := deps.SharedTargetHolds(ctx, s.old, pod, s.slug); err != nil || holds {
+		return "", nil
 	}
-	roots, err := tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{GatewayClass: "shared"})
-	if err != nil {
-		return "", err
-	}
-	for _, root := range roots {
-		if root.GatewayID == s.from || root.GatewayID == s.old {
-			continue
+	var to string
+	err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "select-shared-rebuild-replacement", ReadOnly: true}, func(tx *platformstate.Store) error {
+		roots, err := tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{GatewayClass: "shared"})
+		if err != nil {
+			return err
 		}
-		_, err := readSharedRetarget(ctx, tx, op.ID, root.GatewayID, now)
-		if err == nil {
-			err = placementRequest{id: root.GatewayID, expected: math.MaxInt64}.checkLoad(ctx, tx, &root, now)
+		now := deps.Now().UnixMilli()
+		for _, root := range roots {
+			if root.GatewayID == s.from || root.GatewayID == s.old {
+				continue
+			}
+			if _, err := readSharedRetarget(ctx, tx, op.ID, root.GatewayID, now); err != nil {
+				var refusal *HTTPRefusalError
+				if !errors.As(err, &refusal) {
+					return err
+				}
+				continue
+			}
+			if (placementRequest{id: root.GatewayID, expected: math.MaxInt64}).checkLoad(ctx, tx, &root, now) == nil {
+				to = root.GatewayID
+				return nil
+			}
 		}
-		if err == nil {
-			return root.GatewayID, nil
-		}
-		var refusal *HTTPRefusalError
-		if !errors.As(err, &refusal) {
-			return "", err
-		}
-	}
-	return "", nil
+		return nil
+	})
+	return to, err
 }
 
 func (s *sharedRetarget) validate() error {
@@ -312,11 +310,13 @@ func handleRetargetSharedRebuild(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, 503, "unavailable", "Store unavailable")
 			return
 		}
-		retargetSharedRebuild(w, r, deps, actor.UID, r.PathValue("id"), to, reason)
+		retargetSharedRebuild(w, r, deps, actor.UID, r.PathValue("id"), to, reason, "")
 	}
 }
 
-func retargetSharedRebuild(w http.ResponseWriter, r *http.Request, deps *ServerDeps, actor, id, to, reason string) {
+// retargetSharedRebuild serves the retarget route. The resume route calls it
+// with via set, which the audit record keeps.
+func retargetSharedRebuild(w http.ResponseWriter, r *http.Request, deps *ServerDeps, actor, id, to, reason, via string) {
 	ctx := r.Context()
 	var s *sharedRetarget
 	err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "preview-shared-rebuild-retarget", ReadOnly: true}, func(tx *platformstate.Store) error {
@@ -337,7 +337,11 @@ func retargetSharedRebuild(w http.ResponseWriter, r *http.Request, deps *ServerD
 	}
 	mutation := maps.Clone(plan)
 	mutation["kind"] = "retarget-shared-rebuild"
-	input := MutationInput{Req: r, What: "retarget a parked automatic Shared rebuild", Why: reason, Target: target, PreActionStatus: map[string]any{"parkedAt": plan["parkedAt"], "toGatewayId": s.old, "targetRelease": plan["oldTargetRelease"]}, Mutation: mutation, IdempotencyScope: fmt.Sprintf("retarget-shared-rebuild:%s:%d:%s", id, rollbackNumber(plan["parkedAt"]), to)}
+	before := map[string]any{"parkedAt": plan["parkedAt"], "toGatewayId": s.old, "targetRelease": plan["oldTargetRelease"]}
+	if via != "" {
+		before["requestedAs"], before["targetListsTenant"] = via, false
+	}
+	input := MutationInput{Req: r, What: "retarget a parked automatic Shared rebuild", Why: reason, Target: target, PreActionStatus: before, Mutation: mutation, IdempotencyScope: fmt.Sprintf("retarget-shared-rebuild:%s:%d:%s", id, rollbackNumber(plan["parkedAt"]), to)}
 	respondMutationOutcome(w, r, deps.Auditor, input, 202, nil, func(claim AuditClaim) (map[string]any, MutationClassification, error) {
 		cleaned, err := s.clean(ctx, deps)
 		if err != nil {
