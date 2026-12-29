@@ -73,6 +73,13 @@ func (v *replacedGuest) Get(ctx context.Context, zone, name string) (*compute.Vm
 	return v.coldVM.Get(ctx, zone, name)
 }
 
+func (v *replacedGuest) List(ctx context.Context, zone string, labels map[string]string) ([]compute.VmDescription, error) {
+	if v.gone {
+		return nil, nil
+	}
+	return v.coldVM.List(ctx, zone, labels)
+}
+
 func (v *replacedGuest) Delete(context.Context, string, string) error {
 	v.gone = true
 	return nil
@@ -159,9 +166,6 @@ func TestPostgresFailedUpdateLeavesARetirableComputer(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f, _ := failedUpdate(t, tc.stopped, tc.report)
-			if code, body := f.forceReplace(); code != http.StatusNotFound {
-				t.Fatalf("replaced a computer still bound to its gateway: %d %s", code, body)
-			}
 			if op := f.retire("?retainData=true"); op.Status != "succeeded" {
 				t.Fatalf("retirement %s: %s", op.Status, value(op.Error))
 			}
@@ -169,6 +173,27 @@ func TestPostgresFailedUpdateLeavesARetirableComputer(t *testing.T) {
 			f.expectReplaceable(parked)
 		})
 	}
+}
+
+func TestPostgresOwnerStartsAfterAFailedUpdateIsRebuilt(t *testing.T) {
+	t.Parallel()
+	f, _ := failedUpdate(t, false, bootFailed)
+	f.demand()
+	if code, body := f.wake("home/prepare"); code != http.StatusConflict {
+		t.Fatalf("started on a computer whose update failed: %d %s", code, body)
+	}
+	op, vm := f.replace()
+	owner, err := f.db.Users.Get(t.Context(), f.uid)
+	f.check(err)
+	retire := textField(op.Output, "retireOperationId")
+	if op.Status != "succeeded" || !vm.gone || retire == "" || owner.Home.HomeDisk["id"] != "33" || owner.ActivationLease["status"] != "requested" {
+		t.Fatalf("rebuild while the owner waits %s: %s %v", op.Status, value(op.Error), owner.Home)
+	}
+	f.check(f.d.advanceOperation(t.Context(), f.op(retire)))
+	if retired := f.op(retire); retired.Status != "succeeded" || f.runtime() != nil {
+		t.Fatalf("retirement %s: %s", retired.Status, value(retired.Error))
+	}
+	f.expectWake()
 }
 
 func TestPostgresForcedReplacementWaitsForTheRetirement(t *testing.T) {

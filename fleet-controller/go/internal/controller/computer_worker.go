@@ -26,7 +26,7 @@ type computerChange struct {
 	d                                  *deploymentReconciler
 	op                                 platformstate.OperationRecord
 	id, uid, name, zone, instance      string
-	archive, force, bound              bool
+	archive, force, bound, parked      bool
 	spec, home, record, recovery, plan map[string]any
 }
 
@@ -82,23 +82,35 @@ func (c *computerChange) guard(ctx context.Context, write computerWrite) error {
 		if !adminapi.ValidRebuildDisk(u.Home.HomeDisk) || u.Home.HomeDisk["projectId"] != c.d.env["GATEWAY_COMPUTE_PROJECT_ID"] {
 			return errComputerChanged
 		}
-		if root != nil && root.RetirementClaim != nil {
+		record := u.Home.Computer
+		// A forced request without a detached record names a computer that
+		// is still bound to its stopped gateway while Shared serves the owner.
+		c.parked = c.force && record == nil
+		if root != nil && root.RetirementClaim != nil && !c.parked {
 			if e := adminapi.DetachedComputer(ctx, tx, u); e != nil {
 				return e
 			}
 		}
-		record := u.Home.Computer
 		spec, recovery := nestedMap(record, "vmSpec"), nestedMap(record, "bootRecovery")
 		if rt != nil && (value(rt.Runtime) != "gce-vm" || rt.VMInstance["ownerUid"] != nil && rt.VMInstance["ownerUid"] != c.uid) {
 			return errComputerChanged
 		}
-		if c.bound || c.archive && rt != nil {
+		if c.bound || c.archive && rt != nil || c.parked {
 			if rt == nil || rt.VM == nil {
 				return errComputerChanged
 			}
 			record, spec, recovery = rt.VM, rt.VMSpec, rt.VMBootRecovery
 		} else if record["gatewayId"] != c.id || rt != nil && rt.VM != nil {
 			return errComputerChanged
+		}
+		if c.parked {
+			empty, e := tx.Gateways.IsEmpty(ctx, c.id)
+			if e != nil {
+				return e
+			}
+			if root == nil || !empty {
+				return errComputerChanged
+			}
 		}
 		if c.bound && (u.Gateway == nil || u.Gateway.GatewayID != c.id || root == nil || root.DesiredStatus != "paused" || root.BuilderSlug == nil || *root.BuilderSlug != value(u.Slug)) {
 			return errComputerChanged
@@ -121,7 +133,11 @@ func (c *computerChange) guard(ctx context.Context, write computerWrite) error {
 		}
 		f := u.Fences.ComputerRecovery
 		if c.archive || c.force {
-			if c.op.Input["expectedGatewayId"] != c.id || c.op.Input["expectedInstanceId"] != c.instance || f["operationId"] != c.op.ID || f["instanceId"] != c.instance || f["gatewayId"] != c.id || u.Gateway == nil || f["sharedGatewayId"] != u.Gateway.GatewayID || f["assignmentEpoch"] == nil || u.ActivationLease != nil && u.ActivationLease["status"] != "parked" && u.ActivationLease["status"] != "failed" {
+			if c.op.Input["expectedGatewayId"] != c.id || c.op.Input["expectedInstanceId"] != c.instance || f["operationId"] != c.op.ID || f["instanceId"] != c.instance || f["gatewayId"] != c.id || u.Gateway == nil || f["sharedGatewayId"] != u.Gateway.GatewayID || f["assignmentEpoch"] == nil {
+				return errComputerChanged
+			}
+			waiting := c.parked && u.ActivationLease["status"] == "requested" && u.ActivationLease["targetGatewayId"] == nil
+			if l := u.ActivationLease; l != nil && l["status"] != "parked" && l["status"] != "failed" && !waiting {
 				return errComputerChanged
 			}
 			s, e := tx.Gateways.GetRoot(ctx, u.Gateway.GatewayID)
@@ -173,7 +189,11 @@ func (c *computerChange) observe(ctx context.Context) (*compute.VmDescription, c
 		return vm, empty, e
 	}
 	env := c.d.releaseEnvironment
-	if env != "test" && env != "prod" || vm.Name != c.name || vm.Zone != c.zone || vm.ID != c.instance || vm.Metadata["gateway-id"] != c.id || vm.Metadata["octogee-owner-uid"] != c.uid || vm.Labels["octogee-owner-uid"] != strings.ToLower(c.uid) || vm.Labels["octogee-environment"] != env || vm.Labels["purpose"] != "octogee-computer" || !slices.Contains([]string{"STOPPED", "TERMINATED", "SUSPENDED", "STOPPING"}, vm.Status) {
+	if env != "test" && env != "prod" || vm.Name != c.name || vm.Zone != c.zone || vm.ID != c.instance || vm.Metadata["gateway-id"] != c.id || vm.Metadata["octogee-owner-uid"] != c.uid || vm.Labels["octogee-owner-uid"] != strings.ToLower(c.uid) || vm.Labels["octogee-environment"] != env || vm.Labels["purpose"] != "octogee-computer" {
+		return nil, empty, errComputerChanged
+	}
+	// An update that never finished can leave a parked computer powered on.
+	if !slices.Contains([]string{"STOPPED", "TERMINATED", "SUSPENDED", "STOPPING"}, vm.Status) && !(c.parked && (vm.Status == "RUNNING" || vm.Status == "SUSPENDING")) {
 		return nil, empty, errComputerChanged
 	}
 	if !c.archive && !c.force {
@@ -206,10 +226,10 @@ func (c *computerChange) advance(ctx context.Context) (map[string]any, error) {
 	}
 	check := func() error { return c.guard(ctx, nil) }
 	if vm != nil {
-		if vm.Status == "STOPPING" {
+		if vm.Status == "STOPPING" || vm.Status == "SUSPENDING" {
 			return nil, nil
 		}
-		if vm.Status == "SUSPENDED" {
+		if vm.Status == "SUSPENDED" || vm.Status == "RUNNING" {
 			if e = check(); e != nil {
 				return nil, e
 			}
@@ -244,6 +264,20 @@ func (c *computerChange) dispose(ctx context.Context, bootID string, check func(
 // resume at any prior step without losing the source identity.
 func (c *computerChange) publish(ctx context.Context, home, output map[string]any) error {
 	return c.guard(ctx, func(tx *platformstate.Store, u *platformstate.PlatformUserRecord, rt *platformstate.FleetRegistryRecord) error {
+		now := c.d.now().UnixMilli()
+		// A new computer starts from the kept disk, never from a backup
+		// that names the computer this request deleted.
+		if saved := u.Home.HomeCheckpoint; c.force && saved["instanceId"] == c.instance {
+			home["homeCheckpoint"] = platformstate.Clear
+			output["homeCheckpoint"] = saved
+		}
+		if c.parked {
+			retire, e := c.retireRebuilt(ctx, tx, now)
+			if e != nil {
+				return e
+			}
+			output["retireOperationId"] = retire
+		}
 		if rt != nil {
 			patch := map[string]any{"vm": platformstate.Clear, "vmInstance": platformstate.Clear, "vmHome": platformstate.Clear, "vmBootRecovery": platformstate.Clear, "vmStopOnPark": platformstate.Clear, "vmImages": platformstate.Clear}
 			if e := tx.FleetRegistry.Patch(ctx, c.id, patch, &platformstate.FleetRegistryFence{Revision: rt.Revision}); e != nil {
@@ -263,10 +297,33 @@ func (c *computerChange) publish(ctx context.Context, home, output map[string]an
 				return e
 			}
 		}
-		now := c.d.now().UnixMilli()
 		step := map[string]any{"name": "vm-" + textField(c.op.Input, "action"), "status": "done", "startedAt": c.op.StartedAt, "completedAt": now}
 		return tx.Journal.PatchOperation(ctx, c.op.ID, map[string]any{"status": "succeeded", "completedAt": now, "lastProgressAt": now, "waitingOn": platformstate.Clear, "steps": append(c.op.Steps, step), "output": output}, opFence(c.op))
 	})
+}
+
+// A gateway without its computer cannot serve or be reused. Retire it with the
+// release of that computer, so the owner's next request starts a new one. A
+// retirement that failed on this computer runs again. Reads come first: the
+// store refuses any read after a write.
+func (c *computerChange) retireRebuilt(ctx context.Context, tx *platformstate.Store, now int64) (string, error) {
+	root, e := tx.Gateways.GetRoot(ctx, c.id)
+	if e != nil {
+		return "", e
+	}
+	if root == nil {
+		return "", errComputerChanged
+	}
+	if root.RetirementClaim == nil {
+		id := "retire-rebuilt-" + c.op.ID
+		return id, adminapi.ClaimRebuiltRetirement(ctx, tx, root, id, value(c.op.CreatedBy), now, c.op.ID)
+	}
+	id := textField(root.RetirementClaim, "operationId")
+	op, e := tx.Journal.GetOperation(ctx, id)
+	if e != nil || op == nil || op.Status != "failed" {
+		return id, e
+	}
+	return id, tx.Journal.PatchOperation(ctx, id, map[string]any{"status": "pending", "completedAt": platformstate.Clear, "error": platformstate.Clear}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"failed"}})
 }
 
 func (c *computerChange) archiveHome(ctx context.Context, vm *compute.VmDescription, disk compute.GuestDisks, check func() error) (map[string]any, error) {
