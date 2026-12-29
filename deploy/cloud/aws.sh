@@ -102,7 +102,7 @@ ensure_database() {
     ensure_database_subnets
     a rds create-db-instance --db-instance-identifier "${DB_INSTANCE}" --engine postgres \
       --engine-version 16 --db-instance-class "${DB_CLASS}" --allocated-storage 50 --storage-type gp3 \
-      --master-username postgres --master-user-password "$(secret_value platform-credentials postgres-password)" \
+      --master-username postgres --master-user-password "file://"<(secret_value platform-credentials postgres-password) \
       --db-subnet-group-name "${CLUSTER_NAME}" --vpc-security-group-ids "${DB_SECURITY_GROUP}" \
       --multi-az --storage-encrypted --no-publicly-accessible \
       --backup-retention-period 7 --deletion-protection >/dev/null
