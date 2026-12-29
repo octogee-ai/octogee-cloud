@@ -518,15 +518,32 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 			Source:  platformstate.GatewayRoot{GatewayID: from, GatewayClass: "shared", DesiredRelease: 1, LiveRelease: &liveRel},
 			Target:  platformstate.GatewayRoot{GatewayID: to, GatewayClass: "isolated", DesiredRelease: 1, LiveRelease: &liveRel},
 		}
-		ok, err := d.builderReleasesCompatible(ctx, state, true, false, true)
+		ok, err := d.builderReleasesCompatible(ctx, state, true, false, strings.Repeat("a", 40), strings.Repeat("b", 40))
 		check(err)
 		if ok {
-			t.Fatal("expected requireCrossBuildProof=true to refuse matching desired releases without upgraded parked builder proof")
+			t.Fatal("expected live-build mismatch on building move to refuse matching desired releases without upgraded parked builder proof")
 		}
-		ok, err = d.builderReleasesCompatible(ctx, state, true, false, false)
+		ok, err = d.builderReleasesCompatible(ctx, state, true, false, "", "")
 		check(err)
 		if !ok {
-			t.Fatal("expected requireCrossBuildProof=false to accept matching desired releases")
+			t.Fatal("expected desired-release check to accept matching desired releases")
+		}
+
+		// Ephemeral return with matching desired releases must also refuse
+		// unexplained live-build drift (where observed builds do not match each release).
+		ephemGiB := 4
+		ephemState := migration.MoveState{
+			Request: migration.HandoffRequest{From: to, To: from, ReturnLease: "lease-xmatch", Diskless: true},
+			Source: platformstate.GatewayRoot{
+				GatewayID: to, GatewayClass: "isolated", DesiredRelease: 1, LiveRelease: &liveRel,
+				Allocation: &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", LeaseID: "lease-xmatch", Generation: 1, ClaimedByUID: "u-xmatch", EphemeralHomeGiB: &ephemGiB},
+			},
+			Target: platformstate.GatewayRoot{GatewayID: from, GatewayClass: "shared", DesiredRelease: 1, LiveRelease: &liveRel},
+		}
+		ok, err = d.builderReleasesCompatible(ctx, ephemState, false, true, strings.Repeat("a", 40), strings.Repeat("b", 40))
+		check(err)
+		if ok {
+			t.Fatal("expected ephemeral return to refuse unexplained live-build drift when desired releases match")
 		}
 	})
 }

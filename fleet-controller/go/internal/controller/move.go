@@ -756,7 +756,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 					allowed := false
 					if building || (returning && s.Request.Diskless) {
 						var rErr error
-						allowed, rErr = d.builderReleasesCompatible(ctx, s, building, returning, true)
+						allowed, rErr = d.builderReleasesCompatible(ctx, s, building, returning, sha, build)
 						if rErr != nil {
 							return rErr
 						}
@@ -797,7 +797,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		}
 		if !migration.RollingBack(s.Operation) {
 			if (building || returning) && !measured {
-				ok, err := d.builderReleasesCompatible(ctx, s, building, returning, false)
+				ok, err := d.builderReleasesCompatible(ctx, s, building, returning, "", "")
 				if err != nil {
 					return err
 				}
@@ -1437,7 +1437,7 @@ func (d *deploymentReconciler) checkUncommittedBuilderTarget(ctx context.Context
 	return nil
 }
 
-func (d *deploymentReconciler) builderReleasesCompatible(ctx context.Context, s migration.MoveState, building, returning, requireCrossBuildProof bool) (bool, error) {
+func (d *deploymentReconciler) builderReleasesCompatible(ctx context.Context, s migration.MoveState, building, returning bool, sourceBuild, targetBuild string) (bool, error) {
 	fromRel, err := d.store.Gateways.GetRelease(ctx, s.Request.From, s.Source.DesiredRelease)
 	if err != nil {
 		return false, err
@@ -1449,11 +1449,13 @@ func (d *deploymentReconciler) builderReleasesCompatible(ctx context.Context, s 
 	if fromRel == nil || toRel == nil {
 		return false, nil
 	}
+	requireCrossBuildProof := sourceBuild != "" && targetBuild != ""
 	if !requireCrossBuildProof && adminapi.SameGuestImages(fromRel.Payload, toRel.Payload) {
 		return true, nil
 	}
 	if returning && s.Request.Diskless && adminapi.EphemeralHomeReturn(s.Source, s.Target) &&
-		adminapi.SameGuestImages(fromRel.Payload, fromRel.Payload) && adminapi.SameGuestImages(toRel.Payload, toRel.Payload) {
+		adminapi.SameGuestImages(fromRel.Payload, fromRel.Payload) && adminapi.SameGuestImages(toRel.Payload, toRel.Payload) &&
+		(!requireCrossBuildProof || fromRel.Payload["openclawSourceSha"] == sourceBuild && toRel.Payload["openclawSourceSha"] == targetBuild && sourceBuild != targetBuild) {
 		return true, nil
 	}
 	if building {
