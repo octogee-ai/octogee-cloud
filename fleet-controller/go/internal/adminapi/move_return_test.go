@@ -30,7 +30,7 @@ func assertReleaseHold(t *testing.T, err error) {
 func TestPostgresLiveReturnAdmission(t *testing.T) {
 	ctx := t.Context()
 	db := postgresAdminFixture(t)
-	for i, scenario := range []string{"idle", "direct", "admin", "legacy-admin", "advance-first", "prepared", "prepared-explicit", "unrequested", "wrong-actor", "wrong-epoch", "wrong-operation", "missing-activation", "wrong-generation", "wrong-target", "target-unready", "release-mismatch", "release-missing"} {
+	for i, scenario := range []string{"idle", "direct", "admin", "legacy-admin", "advance-first", "prepared", "prepared-explicit", "unrequested", "wrong-actor", "wrong-epoch", "wrong-operation", "missing-activation", "wrong-generation", "wrong-target", "target-unready", "release-mismatch", "release-missing", "pod-on-older-build", "pod-on-other-openclaw"} {
 		t.Run(scenario, func(t *testing.T) {
 			suffix := strconv.Itoa(i)
 			uid, slug, from, to := "u-ret-"+suffix, "bob"+suffix, "builder-bob"+suffix, "shared-blue"+suffix
@@ -43,12 +43,29 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 				f.check(f.db.FleetRegistry.Patch(ctx, to, placementRow{"kubernetes": placementRow{"status": "ready", "readyPods": 1, "totalPods": 1, "observedAt": 49000}}, nil))
 			}
 			f.user(uid, slug, "", placementRow{"openclaw": placementRow{"status": "complete"}})
-			f.isolated(from, uid, slug, placementRow{"allocation": placementRow{"leaseId": "lease", "generation": 19, "claimedByUid": uid}})
+			pod := strings.HasPrefix(scenario, "pod-")
+			allocation := placementRow{"leaseId": "lease", "generation": 19, "claimedByUid": uid}
+			builder := placementRow{"allocation": allocation}
+			if pod {
+				allocation["ephemeralHomeGiB"] = 4
+				builder["ephemeralWriter"] = placementRow{"podUid": "pod-" + suffix, "podName": "octogee-gateway-" + from}
+			}
+			f.isolated(from, uid, slug, builder)
+			if pod {
+				f.runtime(from, f.ready(slug), nil)
+			}
 			f.check(f.db.Gateways.CreateInitialRelease(ctx, guestRelease(to, "b")))
 			switch scenario {
 			case "release-missing":
 			case "release-mismatch":
 				f.check(f.db.Gateways.CreateInitialRelease(ctx, guestRelease(from, "c")))
+			case "pod-on-older-build", "pod-on-other-openclaw":
+				older := guestRelease(from, "c")
+				older.Payload["gatewayEdgeImage"] = map[string]any{"imageRepository": "registry.example/edge", "imageTag": "build@sha256:" + strings.Repeat("f", 64)}
+				if scenario == "pod-on-other-openclaw" {
+					older.Payload["openclawSourceSha"] = strings.Repeat("d", 40)
+				}
+				f.check(f.db.Gateways.CreateInitialRelease(ctx, older))
 			default:
 				f.check(f.db.Gateways.CreateInitialRelease(ctx, guestRelease(from, "b")))
 			}
@@ -99,7 +116,7 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 					t.Fatal("changed state on refusal or preview")
 				}
 			}
-			success := scenario == "direct" || scenario == "idle" || scenario == "admin" || scenario == "legacy-admin" || scenario == "advance-first" || scenario == "prepared-explicit"
+			success := scenario == "direct" || scenario == "idle" || scenario == "admin" || scenario == "legacy-admin" || scenario == "advance-first" || scenario == "prepared-explicit" || scenario == "pod-on-older-build"
 			_, err := m.Enqueue(ctx, f.db, f.now, true)
 			if success != (err == nil) {
 				t.Fatal("dry-run", err)
@@ -164,6 +181,9 @@ func TestPostgresLiveReturnAdmission(t *testing.T) {
 					t.Fatal("unsafe return accepted")
 				}
 				assertUnchanged()
+				if scenario == "pod-on-other-openclaw" {
+					assertReleaseHold(t, err)
+				}
 				if scenario == "release-mismatch" {
 					assertReleaseHold(t, err)
 					f.check(f.db.Gateways.ReplaceRelease(ctx, guestRelease(from, "b")))

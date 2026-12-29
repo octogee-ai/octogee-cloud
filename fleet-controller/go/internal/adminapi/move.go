@@ -315,7 +315,7 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 			if err != nil {
 				return "", err
 			}
-			if from == nil || to == nil || !SameGuestImages(from.Payload, to.Payload) {
+			if from == nil || to == nil || !ReturnGuestsMatch(source, from.Payload, to.Payload) {
 				return refuse("migration endpoints not settled")
 			}
 			// Resume the serving guest before transferring its lease. A

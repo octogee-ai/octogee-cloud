@@ -37,6 +37,13 @@ func SameGuestImages(a, b map[string]any) bool {
 	second, peer := GuestImageRefs(b)
 	return first != "" && edge != "" && first == second && edge == peer && sourceSHAPattern.MatchString(asString(a["openclawSourceSha"])) && a["openclawSourceSha"] == b["openclawSourceSha"]
 }
+
+// A pod with an ephemeral home never takes another release, so its return
+// cannot wait for the same images. It needs the same OpenClaw source.
+func ReturnGuestsMatch(source *platformstate.GatewayRoot, from, to map[string]any) bool {
+	pod := source != nil && source.Allocation != nil && source.Allocation.EphemeralHomeGiB != nil
+	return SameGuestImages(from, to) || pod && SameGuestImages(from, from) && SameGuestImages(to, to) && from["openclawSourceSha"] == to["openclawSourceSha"]
+}
 func ParkedCandidate(root *platformstate.GatewayRoot, owner *platformstate.PlatformUserRecord, uid string) bool {
 	return owner != nil && uid != "" && owner.UID == uid && root != nil && root.GatewayClass == "isolated" && ptrStringValue(root.OwnerUID) == uid && root.RetirementClaim == nil && root.RuntimeRestartFence == nil && root.Allocation != nil && root.Allocation.Kind == "disposable-builder" && root.Allocation.ClaimedByUID == uid && (owner.Home.HomeArchive == nil || owner.Home.HomeArchive["phase"] == "restored")
 }

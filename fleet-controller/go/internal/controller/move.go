@@ -819,9 +819,11 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 					return errors.New("isolated release differs from shared guest family")
 				}
 				if !adminapi.SameGuestImages(shared.Payload, isolated.Payload) {
-					ok, err := d.upgradedParkedBuilderFamily(ctx, s, shared.Payload, isolated)
-					if err != nil {
-						return err
+					ok := returning && adminapi.ReturnGuestsMatch(&s.Source, shared.Payload, isolated.Payload)
+					if !ok {
+						if ok, err = d.upgradedParkedBuilderFamily(ctx, s, shared.Payload, isolated); err != nil {
+							return err
+						}
 					}
 					if !ok {
 						return errors.New("isolated release differs from shared guest family")
