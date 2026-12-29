@@ -91,7 +91,15 @@ func (s *sharedRetarget) custody(ctx context.Context, tx *platformstate.Store) (
 	if err != nil {
 		return nil, err
 	}
-	agents, err := SharedRebuildRoster(u, stores)
+	// Binding the target's stores removes the record of an excluded agent
+	// that the target does not serve. The receipt still names its store.
+	known := slices.Clone(stores)
+	replaced, _ := rebuildMap(op.RestoreAttempt["freshRuntimeStoreReceipt"])["sourceAnchors"].([]any)
+	for _, raw := range replaced {
+		row := rebuildMap(raw)
+		known = append(known, platformstate.AgentStoreRecord{Kind: asString(row["kind"]), AgentID: asString(row["agentId"])})
+	}
+	agents, err := SharedRebuildRoster(u, known)
 	if err != nil || rebuildDigest(agents) != rebuildDigest(rebuildMap(attempt["sharedSourceExclusion"])["excludedAgentIds"]) {
 		return nil, rebuildConflict("Shared rebuild agent roster changed")
 	}
