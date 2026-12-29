@@ -110,6 +110,28 @@ export function imagesBundle({ cloudSha, sourceSha }) {
   };
 }
 
+export function aotBundle({ sourceSha, openclawRepo = "ceckert/openclaw", applyCarry = true }) {
+  requireSha(sourceSha, "--source-sha");
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(openclawRepo ?? "")) {
+    throw new Error("--openclaw-repo must be owner/repo");
+  }
+  const apply = typeof applyCarry === "boolean" ? String(applyCarry) : applyCarry;
+  if (apply !== "true" && apply !== "false") {
+    throw new Error("--apply-carry must be true or false");
+  }
+  return {
+    label: "aot",
+    config: "gateway/openclaw-tarball/aot/aot.cloudbuild.yaml",
+    substitutions: {
+      _OPENCLAW_REPO: openclawRepo,
+      _SOURCE_SHA: sourceSha,
+      _APPLY_CARRY: apply,
+      _ARTIFACTS: `${SOURCE_STAGING}/${sourceSha.slice(0, 12)}/aot-artifacts`,
+    },
+    copies: [{ from: join(ROOT, "gateway/openclaw-tarball/aot"), to: "gateway/openclaw-tarball/aot" }],
+  };
+}
+
 export function submitArgs(bundle, directory, { async = false } = {}) {
   const sha = bundle.substitutions._SOURCE_SHA.slice(0, 12);
   const substitutions = Object.entries(bundle.substitutions).map(([key, value]) => `${key}=${value}`).join(",");
@@ -261,6 +283,11 @@ const COMMANDS = {
     const { sourceSha } = JSON.parse(readFileSync(join(ROOT, "gateway/openclaw-tarball/current.json"), "utf8"));
     return submit(imagesBundle({ cloudSha: cleanHead(run), sourceSha }), opts);
   },
+  aot: opts => submit(aotBundle({
+    sourceSha: opts["source-sha"],
+    ...(typeof opts["openclaw-repo"] === "string" ? { openclawRepo: opts["openclaw-repo"] } : {}),
+    ...(opts["apply-carry"] !== undefined ? { applyCarry: opts["apply-carry"] } : {}),
+  }), opts),
   wait: (opts, ids) => waitForBuilds(ids, run),
 };
 
@@ -271,6 +298,7 @@ async function cli([command, ...rest]) {
       "  qualify.mjs installer (--root=<openclaw tgz> --mattermost=<mattermost tgz> | --from-pin [--version=<ver>|--checkout=<dir>]) --source-sha=<sha> [--async] [--dry-run]",
       "  qualify.mjs postgres [--root=<openclaw tgz> | --from-pin] --checkout=<clean OpenClaw checkout> --source-sha=<sha> --previous-object=<name#generation> --previous-sha=<sha> [--async] [--dry-run]",
       "  qualify.mjs images [--async] [--dry-run]   (from a clean octogee-cloud checkout whose current.json names the build)",
+      "  qualify.mjs aot --source-sha=<sha> [--openclaw-repo=ceckert/openclaw] [--apply-carry=true|false] [--async] [--dry-run]",
       "  qualify.mjs wait <build id>...",
     ].join("\n"));
   }
