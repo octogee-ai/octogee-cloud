@@ -126,6 +126,15 @@ func TestSharedEligibilityBetweenRestores(t *testing.T) {
 			synctest.Wait()
 			return out
 		}
+		ordinary := make(chan error, 1)
+		go func() {
+			err := m.Lifecycle.configLock.rlock(ctx, false)
+			if err == nil {
+				m.runlockConfig()
+			}
+			ordinary <- err
+		}()
+		synctest.Wait()
 		first := check(ctx, p)
 		if reading || len(first) != 0 {
 			t.Error("eligibility overlapped an active write")
@@ -150,6 +159,9 @@ func TestSharedEligibilityBetweenRestores(t *testing.T) {
 		if err := <-writer; err != nil {
 			t.Fatal(err)
 		}
+		if len(ordinary) != 0 {
+			t.Error("ordinary reader overtook the second writer")
+		}
 		canceled, cancel := context.WithCancel(ctx)
 		second := check(canceled, late)
 		cancel()
@@ -165,6 +177,9 @@ func TestSharedEligibilityBetweenRestores(t *testing.T) {
 		m.unlockConfig()
 		if err := <-first; err != nil {
 			t.Errorf("valid eligibility failed: %v", err)
+		}
+		if err := <-ordinary; err != nil {
+			t.Errorf("ordinary reader failed: %v", err)
 		}
 		if err := <-lateDone; !errors.Is(err, errPreflight) {
 			t.Errorf("expected rejection after roster change, got %v", err)

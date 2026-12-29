@@ -190,10 +190,11 @@ type configLockWaiter struct {
 }
 
 type configRWLock struct {
-	mu           sync.Mutex
-	readers      int
-	writerActive bool
-	waiters      []configLockWaiter
+	mu               sync.Mutex
+	readers          int
+	writerActive     bool
+	waiters          []configLockWaiter
+	eligibilityReads []chan struct{}
 }
 
 func (l *configRWLock) rlock(ctx context.Context, eligibility bool) error {
@@ -211,7 +212,7 @@ func (l *configRWLock) rlock(ctx context.Context, eligibility bool) error {
 	// share the next gap between writes, never overlap a writer. Once that
 	// group starts, later arrivals queue behind pending writes as usual.
 	if eligibility && l.writerActive {
-		l.waiters = slices.Insert(l.waiters, 0, w)
+		l.eligibilityReads = append(l.eligibilityReads, w.ch)
 	} else {
 		l.waiters = append(l.waiters, w)
 	}
@@ -290,10 +291,19 @@ func (l *configRWLock) unlock() {
 
 func (l *configRWLock) unlockLocked() {
 	l.writerActive = false
+	for _, ch := range l.eligibilityReads {
+		l.readers++
+		close(ch)
+	}
+	l.eligibilityReads = nil
 	l.wakeLocked()
 }
 
 func (l *configRWLock) removeWaiterLocked(ch chan struct{}) bool {
+	if i := slices.Index(l.eligibilityReads, ch); i >= 0 {
+		l.eligibilityReads = slices.Delete(l.eligibilityReads, i, i+1)
+		return true
+	}
 	for i, w := range l.waiters {
 		if w.ch == ch {
 			l.waiters = append(l.waiters[:i], l.waiters[i+1:]...)
