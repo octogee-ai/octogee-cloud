@@ -54,7 +54,7 @@ func (r *recipe) curl(t testing.TB) func(call) reply {
 			return scripttest.Out(`{"name":"op-1","status":"DONE"}`)
 		case strings.HasSuffix(address, "/system/ping"), strings.HasSuffix(address, "/api/healthz"):
 			return scripttest.Out(`{"status":"OK"}`)
-		case strings.HasSuffix(address, "/api/v4/users") && !r.chat["user"] && strings.Contains(c.Stdin, admin):
+		case strings.HasSuffix(address, "/api/v4/users") && !r.chat["user"] && strings.Contains(c.Stdin, `admin@`) && strings.HasSuffix(c.Stdin, `","username":"platformadmin","password":"`+admin+`"}`):
 			r.chat["user"] = true
 			return scripttest.Out(`{"id":"user-id"}`)
 		case strings.HasSuffix(address, "/users/login") && r.chat["user"] && strings.Contains(c.Stdin, admin):

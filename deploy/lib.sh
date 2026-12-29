@@ -239,7 +239,7 @@ ensure_bot_token() {
   bot_token="$(chat_api_as "${session}" \
     -d '{"description":"gateway"}' "${CHAT_API}/users/${bot_id}/tokens" | json_field token)"
   [ -n "${bot_token}" ] || die "Mattermost did not return a bot token"
-  apply_secret gateway-bot --from-file=token=<(printf '%s' "${bot_token}")
+  k create secret generic gateway-bot --from-file=token=<(printf '%s' "${bot_token}") >/dev/null
 }
 
 install_chat() {
