@@ -112,8 +112,11 @@ and all three write-once objects matched on readback.
 | `openclaw-aot-46d70a58.tgz` | `1798520621179430` | `46d70a5850085b28e7cb559615eaf78337c8c9ea88bb78c21be5766e8dbc2c19` |
 
 The December 29 UTC OpenRouter snapshot has 305 tool-capable models.
-Two Google previews left the list. The TypeScript and Go copies matched
-on regeneration. The same 13 deferred direct models are unchanged from
+TypeScript and broker listings dropped from 307 to 305, losing
+`google/gemini-2.5-pro-preview` and `google/gemini-3.1-flash-lite-preview`.
+[Agent selection](../../scripts/go/cmd/refresh-model-catalog/render.go#L75-L88)
+already excluded Flash Lite Preview, so core and preboot fell from 306 to
+305. All four OpenRouter ID sets match after regeneration. The same 13 deferred direct models are unchanged from
 the previous pin. No new IDs or direct pricing changes were added.
 
 Installer and PostgreSQL passed on the first attempt.
@@ -127,7 +130,9 @@ built both images but failed before VM init. The Cloud Build Docker CLI
 rejected `volume-subpath`. The harness now bind-mounts the same paths
 from the live fixture volume. [Image run 5cac88a6-38a7-4622-8044-f8131981aba0](https://console.cloud.google.com/cloud-build/builds;region=us-central1/5cac88a6-38a7-4622-8044-f8131981aba0?project=octogee)
 passed both runtime and health checks and both desktop fixtures as UID
-1000 on `b42a7cc5cf42`. The PR records the final rerun after review.
+1000 on `b42a7cc5cf42`. [Image run 6e17f434-b9c5-47ba-a707-d685dcf49148](https://console.cloud.google.com/cloud-build/builds;region=us-central1/6e17f434-b9c5-47ba-a707-d685dcf49148?project=octogee)
+passed the same checks on `4d8930842dc8` after restoring worker clock
+coverage. The PR records the final run after the reclamation test.
 
 ## Maintaining the pin
 
@@ -737,6 +742,12 @@ exercises the shared clock on both runtimes without changing the upstream
 patch. On December 28 both OpenClaw’s pinned fork `d55c6cad7` and the
 release Bun `1.5.0+9749a871a` kept all 64 alternating worker samples
 inside their owner intervals across a five-second wall-clock rollback.
+
+With dependencies installed in that checkout, run
+`node --import tsx "$CLOUD/gateway/openclaw-tarball/aot/test-reclamation-clock.mjs"`.
+This injects a failure on the clock read between posting and waiting.
+Native allowed late authorization. With 0006 the worker preserved the
+clock error, skipped the wait and withdrew the request.
 
 ### December 26 Bun worker clock and transcript recovery
 
