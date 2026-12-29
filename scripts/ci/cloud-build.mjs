@@ -97,6 +97,10 @@ function cacheFor(cache, name, platform, registry) {
     const extraFrom = name === GATEWAY_BASE ? [ref("installer")] : [];
     return { "cache-from": [ref(name), ...extraFrom], "cache-to": [`${ref(name)},mode=max`] };
   }
+  if (cache === "registry-main") {
+    const ref = target => `type=registry,ref=${registry}/cache/${CACHE_PREFIX}-${target}-${suffix}:buildcache`;
+    return { "cache-from": [ref(name)], "cache-to": [`${ref(name)},mode=max`] };
+  }
   return {};
 }
 
