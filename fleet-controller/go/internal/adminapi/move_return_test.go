@@ -590,6 +590,9 @@ func TestReturnReleasesCompatible(t *testing.T) {
 			}
 		})
 	}
+	if !hasEphemeralHome(&ephemeral) || hasEphemeralHome(&persistent) || hasEphemeralHome(&zeroEphem) || hasEphemeralHome(nil) {
+		t.Fatal("hasEphemeralHome disagreed with positive EphemeralHomeGiB contract")
+	}
 }
 
 func TestPostgresEphemeralHomeCrossBuildReturnAdmission(t *testing.T) {

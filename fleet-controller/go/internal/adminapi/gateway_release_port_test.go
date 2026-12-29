@@ -3,6 +3,7 @@ package adminapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -415,11 +416,19 @@ func TestPostgresGatewayDeployRefusesEphemeralHome(t *testing.T) {
 		t.Fatalf("persistent home deploy: status=%d body=%v rollouts=%d", status, body, p.rollouts(persistentID))
 	}
 
-	// Transactional append guard also rejects ephemeral-home gateways directly.
+	// Transactional append guard rejects ephemeral-home gateways with the
+	// specific refusal code, and accepts persistent-home gateways as a control.
 	err := p.db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.ephemeral-append-guard"}, func(tx *platformstate.Store) error {
 		return checkGatewayReleaseAppend(ctx, tx, ephemeralID, 0)
 	})
-	if err == nil {
-		t.Fatal("checkGatewayReleaseAppend accepted ephemeral-home gateway")
+	var refusal *HTTPRefusalError
+	if !errors.As(err, &refusal) || refusal.Status != 409 || refusal.Body["reasonCode"] != "ephemeral-home-in-place-deploy" || !strings.Contains(asString(refusal.Body["error"]), "return this builder to a shared gateway") {
+		t.Fatalf("checkGatewayReleaseAppend on ephemeral home: got %v, want 409 ephemeral-home-in-place-deploy", err)
+	}
+	err = p.db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.persistent-append-control"}, func(tx *platformstate.Store) error {
+		return checkGatewayReleaseAppend(ctx, tx, persistentID, 0)
+	})
+	if err != nil {
+		t.Fatalf("checkGatewayReleaseAppend on persistent home control failed: %v", err)
 	}
 }

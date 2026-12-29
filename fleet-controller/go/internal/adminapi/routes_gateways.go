@@ -430,7 +430,7 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": errGwNotFound, "gatewayId": id})
 			return
 		}
-		if asString(body["desiredStatus"]) == "paused" && root.Allocation != nil && root.Allocation.EphemeralHomeGiB != nil {
+		if asString(body["desiredStatus"]) == "paused" && hasEphemeralHome(root) {
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"error":     "return this builder to a shared gateway before pausing its ephemeral home",
 				"gatewayId": id,
@@ -701,7 +701,7 @@ func handleRestartGateway(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "cannot restart a retired gateway", "gatewayId": id})
 			return
 		}
-		if root.Allocation != nil && root.Allocation.EphemeralHomeGiB != nil {
+		if hasEphemeralHome(root) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "return this builder to a shared gateway before restarting its ephemeral home", "gatewayId": id})
 			return
 		}
@@ -759,7 +759,7 @@ func checkGatewayReleaseAppend(ctx context.Context, tx *platformstate.Store, id 
 	if root == nil || root.DesiredStatus == "retired" || root.RetirementClaim != nil {
 		return sharedRefusal("gateway-retired", "gateway is retired or missing")
 	}
-	if root.Allocation != nil && root.Allocation.EphemeralHomeGiB != nil {
+	if hasEphemeralHome(root) {
 		return sharedRefusal("ephemeral-home-in-place-deploy", "return this builder to a shared gateway before deploying to its ephemeral home")
 	}
 	if err := refuseDuringRuntimeRestart(ctx, tx, root); err != nil {
@@ -878,7 +878,7 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "cannot deploy to a retired gateway", "gatewayId": id})
 			return
 		}
-		if root.Allocation != nil && root.Allocation.EphemeralHomeGiB != nil {
+		if hasEphemeralHome(root) {
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"error":     "return this builder to a shared gateway before deploying to its ephemeral home",
 				"gatewayId": id,
@@ -1031,7 +1031,7 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": errGwNotFound, "gatewayId": id})
 			return
 		}
-		if root.Allocation != nil && root.Allocation.EphemeralHomeGiB != nil {
+		if hasEphemeralHome(root) {
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"error":     "return this builder to a shared gateway before deploying to its ephemeral home",
 				"gatewayId": id,

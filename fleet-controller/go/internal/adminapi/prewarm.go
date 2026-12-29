@@ -38,6 +38,10 @@ func SameGuestImages(a, b map[string]any) bool {
 	return first != "" && edge != "" && first == second && edge == peer && sourceSHAPattern.MatchString(asString(a["openclawSourceSha"])) && a["openclawSourceSha"] == b["openclawSourceSha"]
 }
 
+func hasEphemeralHome(root *platformstate.GatewayRoot) bool {
+	return root != nil && root.Allocation != nil && ptrIntValue(root.Allocation.EphemeralHomeGiB) > 0
+}
+
 // EphemeralHomeReturn reports whether a move returns an ephemeral-home isolated
 // builder to a shared gateway. Ephemeral-home pods cannot upgrade in place
 // without wiping their emptyDir home, so live return cannot wait for the
@@ -45,9 +49,7 @@ func SameGuestImages(a, b map[string]any) bool {
 func EphemeralHomeReturn(source, target platformstate.GatewayRoot) bool {
 	return source.GatewayClass == "isolated" &&
 		target.GatewayClass == "shared" &&
-		source.Allocation != nil &&
-		source.Allocation.EphemeralHomeGiB != nil &&
-		*source.Allocation.EphemeralHomeGiB > 0
+		hasEphemeralHome(&source)
 }
 
 // ReturnReleasesCompatible reports whether a live builder return from source to

@@ -98,6 +98,12 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 				UID:       podUID,
 				Labels:    map[string]string{"app": "octogee-gateway", "gateway-id": gwID},
 			},
+			Spec: map[string]any{
+				"containers": []any{
+					map[string]any{"name": "gateway", "image": gwImg},
+					map[string]any{"name": "gateway-edge", "image": edgeImg},
+				},
+			},
 			Status: map[string]any{
 				"phase": "Running",
 				"podIP": podIP,
@@ -187,6 +193,12 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			suffix := fmt.Sprintf("c%d", i)
 			uid := "u-xret-" + suffix
 			slug := "xret" + suffix
