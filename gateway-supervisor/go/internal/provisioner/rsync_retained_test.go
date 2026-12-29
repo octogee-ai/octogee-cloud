@@ -375,24 +375,43 @@ func TestRetainedBuilderDetachedLegacyMkdirTempHeldArchive(t *testing.T) {
 	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err != nil {
 		t.Fatalf("rejected detached agent with legacy os.MkdirTemp held anchor: %v", err)
 	}
-	// Conflicting legacy archive for the same agent must still be rejected.
-	conflict := filepath.Join(root, ".octogee-prelaunch-anchors", "held-123456789", id+".sqlite")
-	if err := os.MkdirAll(filepath.Dir(conflict), 0700); err != nil {
+	// Homes that detached before superseded archives were pruned still hold
+	// several generations. Directory order must not decide the outcome.
+	for _, name := range []string{"held-123456789", "held-zzzzzz"} {
+		superseded := filepath.Join(root, ".octogee-prelaunch-anchors", name, id+".sqlite")
+		if err := os.MkdirAll(filepath.Dir(superseded), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := plan.Ops.WriteAnchorTempFile(t.Context(), superseded, runtimerestore.PostgresAnchor{StoreID: "22222222-2222-4222-8222-222222222222", Schema: plan.Anchors[0].Schema}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err != nil {
+		t.Fatalf("rejected a matching held anchor next to superseded ones: %v", err)
+	}
+	damaged := filepath.Join(root, ".octogee-prelaunch-anchors", "held-damage", id+".sqlite")
+	if err := os.MkdirAll(filepath.Dir(damaged), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := plan.Ops.WriteAnchorTempFile(t.Context(), conflict, runtimerestore.PostgresAnchor{StoreID: "22222222-2222-4222-8222-222222222222", Schema: plan.Anchors[0].Schema}); err != nil {
+	if err := os.WriteFile(damaged, []byte("not an anchor"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
-		t.Fatal("accepted conflicting legacy os.MkdirTemp held anchor")
+	if reason, err := plan.VerifyRetainedAgentReason(t.Context(), root, landing, id); err == nil || reason != "held-invalid" {
+		t.Fatalf("expected held-invalid for a damaged held anchor, got reason=%q err=%v", reason, err)
 	}
-	if err := os.RemoveAll(filepath.Dir(conflict)); err != nil {
+	if err := os.RemoveAll(filepath.Dir(damaged)); err != nil {
 		t.Fatal(err)
 	}
-	// Unrecognized directory names must not satisfy held-anchor verification.
 	if err := os.RemoveAll(filepath.Dir(held)); err != nil {
 		t.Fatal(err)
 	}
+	if reason, err := plan.VerifyRetainedAgentReason(t.Context(), root, landing, id); err == nil || reason != "held-mismatch" {
+		t.Fatalf("expected held-mismatch when only superseded anchors remain, got reason=%q err=%v", reason, err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, ".octogee-prelaunch-anchors")); err != nil {
+		t.Fatal(err)
+	}
+	// Unrecognized directory names must not satisfy held-anchor verification.
 	invalid := filepath.Join(root, ".octogee-prelaunch-anchors", "held-notnumeric1", id+".sqlite")
 	if err := os.MkdirAll(filepath.Dir(invalid), 0700); err != nil {
 		t.Fatal(err)
@@ -882,8 +901,6 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 				check(os.MkdirAll(filepath.Dir(stale), 0700))
 				check(os.Rename(heldPath, stale))
 				check(os.Rename(saved, heldPath))
-				reject("conflicting held identities even with a matching archive")
-				check(os.Remove(stale))
 				for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 					check(os.WriteFile(heldPath+suffix, nil, 0600))
 					reject("held anchor with " + suffix)
