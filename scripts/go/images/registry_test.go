@@ -92,7 +92,7 @@ func TestPublishesOneIndexPerImageAndNamesItsDigest(t *testing.T) {
 }
 
 func TestPublishesMergedLaneDigestsForOnePlatform(t *testing.T) {
-	workflow := nodetest.Read(t, scripttest.Path(".github/workflows/build-main.yml"))
+	workflow := nodetest.Read(t, scripttest.Path(".github/workflows/build-main-images.yml"))
 	var lanes [][]string
 	for _, line := range strings.Split(workflow, "\n") {
 		if list, ok := strings.CutPrefix(strings.TrimSpace(line), "images: "); ok {
@@ -100,7 +100,7 @@ func TestPublishesMergedLaneDigestsForOnePlatform(t *testing.T) {
 		}
 	}
 	if len(lanes) != 2 {
-		t.Fatalf("build-main.yml defines %d image lanes, want 2", len(lanes))
+		t.Fatalf("build-main-images.yml defines %d image lanes, want 2", len(lanes))
 	}
 	var partitioned []string
 	directory := t.TempDir()
@@ -114,7 +114,7 @@ func TestPublishesMergedLaneDigestsForOnePlatform(t *testing.T) {
 	}
 	wantImages := slices.Sorted(slices.Values(everyImage()))
 	if got := slices.Sorted(slices.Values(partitioned)); !slices.Equal(got, wantImages) {
-		t.Fatalf("build-main.yml lanes cover %q, want exact partition %q", got, wantImages)
+		t.Fatalf("build-main-images.yml lanes cover %q, want exact partition %q", got, wantImages)
 	}
 	publish := func() scripttest.Result {
 		return cloud(t, func(call scripttest.Call) scripttest.Reply {
