@@ -149,6 +149,10 @@
       "type": "object",
       "properties": {
         "controlUiEnabled": { "type": "boolean" },
+        "allowPasswordlessSudo": {
+          "type": "boolean",
+          "description": "The owner's choice between passwordless and approved sudo on a VM gateway. Stored with the gateway's access settings and applied by the VM agent; the chart renders nothing from it."
+        },
         "controlIdentity": {
           "type": "string",
           "enum": ["shared-operator", "per-user"],

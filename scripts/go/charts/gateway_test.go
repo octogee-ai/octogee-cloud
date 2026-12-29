@@ -219,6 +219,15 @@ func TestGatewayRefusesUnsafeValues(t *testing.T) {
 	}
 }
 
+func TestGatewayRendersWithTheOwnersSudoChoice(t *testing.T) {
+	t.Parallel()
+	for _, allow := range []string{"true", "false"} {
+		t.Run(allow, func(t *testing.T) {
+			gateway(isolated, set{"builderAccess.allowPasswordlessSudo": allow}).Objects(t)
+		})
+	}
+}
+
 func TestGatewayAPIServerAccessIsForIsolatedGateways(t *testing.T) {
 	t.Parallel()
 	endpoint := set{"builderAccess.kubeApiServerEgressCidrs[0]": "172.16.0.2/32"}
