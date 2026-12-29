@@ -690,7 +690,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		}
 		var family string
 		different := surge.ImmutableImage(src.ObservedGatewayImage) != surge.ImmutableImage(dst.ObservedGatewayImage)
-		var sha string
+		var sha, targetBuild string
 		for _, pair := range []struct {
 			root platformstate.GatewayRoot
 			pod  surge.SurgePod
@@ -756,7 +756,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 					allowed := false
 					if building || (returning && s.Request.Diskless) {
 						var rErr error
-						allowed, rErr = d.builderReleasesCompatible(ctx, s, building, returning, sha, build)
+						allowed, rErr = d.builderReleasesCompatible(ctx, s, building, returning, sha, build, true)
 						if rErr != nil {
 							return rErr
 						}
@@ -765,7 +765,11 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 						return migration.ErrRuntimeDifferent
 					}
 				}
-				sha = build
+				if sha == "" {
+					sha = build
+				} else {
+					targetBuild = build
+				}
 				if !measured {
 					rel, err := d.store.Gateways.GetRelease(ctx, pair.root.GatewayID, pair.root.DesiredRelease)
 					if err != nil {
@@ -797,7 +801,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		}
 		if !migration.RollingBack(s.Operation) {
 			if (building || returning) && !measured {
-				ok, err := d.builderReleasesCompatible(ctx, s, building, returning, "", "")
+				ok, err := d.builderReleasesCompatible(ctx, s, building, returning, sha, targetBuild, false)
 				if err != nil {
 					return err
 				}
@@ -1437,7 +1441,7 @@ func (d *deploymentReconciler) checkUncommittedBuilderTarget(ctx context.Context
 	return nil
 }
 
-func (d *deploymentReconciler) builderReleasesCompatible(ctx context.Context, s migration.MoveState, building, returning bool, sourceBuild, targetBuild string) (bool, error) {
+func (d *deploymentReconciler) builderReleasesCompatible(ctx context.Context, s migration.MoveState, building, returning bool, sourceBuild, targetBuild string, liveBuildMismatch bool) (bool, error) {
 	fromRel, err := d.store.Gateways.GetRelease(ctx, s.Request.From, s.Source.DesiredRelease)
 	if err != nil {
 		return false, err
@@ -1449,13 +1453,14 @@ func (d *deploymentReconciler) builderReleasesCompatible(ctx context.Context, s 
 	if fromRel == nil || toRel == nil {
 		return false, nil
 	}
-	requireCrossBuildProof := sourceBuild != "" && targetBuild != ""
-	if !requireCrossBuildProof && adminapi.SameGuestImages(fromRel.Payload, toRel.Payload) {
+	if !liveBuildMismatch && adminapi.SameGuestImages(fromRel.Payload, toRel.Payload) {
 		return true, nil
 	}
 	if returning && s.Request.Diskless && adminapi.EphemeralHomeReturn(s.Source, s.Target) &&
 		adminapi.SameGuestImages(fromRel.Payload, fromRel.Payload) && adminapi.SameGuestImages(toRel.Payload, toRel.Payload) &&
-		(!requireCrossBuildProof || fromRel.Payload["openclawSourceSha"] == sourceBuild && toRel.Payload["openclawSourceSha"] == targetBuild && sourceBuild != targetBuild) {
+		sourceBuild != "" && targetBuild != "" &&
+		fromRel.Payload["openclawSourceSha"] == sourceBuild && toRel.Payload["openclawSourceSha"] == targetBuild &&
+		(!liveBuildMismatch || sourceBuild != targetBuild) {
 		return true, nil
 	}
 	if building {

@@ -562,6 +562,7 @@ func TestReturnReleasesCompatible(t *testing.T) {
 	}
 
 	oldRel := payload("a", "1", "e")
+	newerSHASameImages := payload("b", "1", "e")
 	newerImageSameOC := payload("a", "2", "f")
 	newerBuild := payload("b", "2", "f")
 	malformed := map[string]any{"openclawSourceSha": "not-a-sha"}
@@ -574,7 +575,7 @@ func TestReturnReleasesCompatible(t *testing.T) {
 	}{
 		{"persistent matching", persistent, shared, oldRel, oldRel, true},
 		{"persistent image mismatch", persistent, shared, oldRel, newerImageSameOC, false},
-		{"persistent openclaw sha mismatch", persistent, shared, oldRel, newerBuild, false},
+		{"persistent openclaw sha mismatch", persistent, shared, oldRel, newerSHASameImages, false},
 		{"ephemeral matching", ephemeral, shared, oldRel, oldRel, true},
 		{"ephemeral rolled-ahead image same openclaw", ephemeral, shared, oldRel, newerImageSameOC, true},
 		{"ephemeral rolled-ahead openclaw build", ephemeral, shared, oldRel, newerBuild, true},

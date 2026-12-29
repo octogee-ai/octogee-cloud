@@ -336,6 +336,9 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 				},
 			}
 
+			preparedModes := map[string]bool{}
+			pushedModes := map[string]bool{}
+			finishedModes := map[string]bool{}
 			surgeClient := &surge.SurgeRuntimeClient{
 				PrivateKey: priv,
 				Now:        func() time.Time { return now },
@@ -417,10 +420,32 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 					case "resume":
 						rsp["resumed"] = true
 					case "prepare-rsync-import":
+						if isSource || body["migrationId"] != migID {
+							rec := httptest.NewRecorder()
+							rec.WriteHeader(409)
+							return rec.Result(), nil
+						}
+						preparedModes[textField(body, "mode")] = true
 						rsp["imported"] = true
 						rsp["port"] = 4321
 						rsp["certificatePem"] = "fixture-cert"
-					case "push-rsync-state", "finish-rsync-import":
+					case "push-rsync-state":
+						mode := textField(body, "mode")
+						if !isSource || body["migrationId"] != migID || !preparedModes[mode] {
+							rec := httptest.NewRecorder()
+							rec.WriteHeader(409)
+							return rec.Result(), nil
+						}
+						pushedModes[mode] = true
+						rsp["imported"] = true
+					case "finish-rsync-import":
+						mode := textField(body, "mode")
+						if isSource || body["migrationId"] != migID || !pushedModes[mode] {
+							rec := httptest.NewRecorder()
+							rec.WriteHeader(409)
+							return rec.Result(), nil
+						}
+						finishedModes[mode] = true
 						rsp["imported"] = true
 					case "verify":
 						rsp["ready"] = true
@@ -476,8 +501,9 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 			check(err)
 			row, err := db.Gateways.GetAssignment(ctx, to, uid)
 			check(err)
-			if done.Status != "succeeded" || done.CutoverCommittedAt == nil || row == nil || row.State != "serving" || row.Epoch != 3 {
-				t.Fatalf("ephemeral cross-build live return did not complete: status=%s err=%v cutover=%v row=%+v", done.Status, done.Error, done.CutoverCommittedAt, row)
+			if done.Status != "succeeded" || done.CutoverCommittedAt == nil || row == nil || row.State != "serving" || row.Epoch != 3 ||
+				!pushedModes["keys"] || !pushedModes["pre"] || !pushedModes["final"] || !finishedModes["final"] {
+				t.Fatalf("ephemeral cross-build live return did not complete: status=%s err=%v cutover=%v row=%+v pushed=%v finished=%v", done.Status, done.Error, done.CutoverCommittedAt, row, pushedModes, finishedModes)
 			}
 		})
 	}
@@ -518,18 +544,23 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 			Source:  platformstate.GatewayRoot{GatewayID: from, GatewayClass: "shared", DesiredRelease: 1, LiveRelease: &liveRel},
 			Target:  platformstate.GatewayRoot{GatewayID: to, GatewayClass: "isolated", DesiredRelease: 1, LiveRelease: &liveRel},
 		}
-		ok, err := d.builderReleasesCompatible(ctx, state, true, false, strings.Repeat("a", 40), strings.Repeat("b", 40))
+		ok, err := d.builderReleasesCompatible(ctx, state, true, false, strings.Repeat("a", 40), strings.Repeat("b", 40), true)
 		check(err)
 		if ok {
 			t.Fatal("expected live-build mismatch on building move to refuse matching desired releases without upgraded parked builder proof")
 		}
-		ok, err = d.builderReleasesCompatible(ctx, state, true, false, "", "")
+		ok, err = d.builderReleasesCompatible(ctx, state, true, false, strings.Repeat("a", 40), "", true)
+		check(err)
+		if ok {
+			t.Fatal("expected one-sided empty target build to refuse building move")
+		}
+		ok, err = d.builderReleasesCompatible(ctx, state, true, false, strings.Repeat("a", 40), strings.Repeat("a", 40), false)
 		check(err)
 		if !ok {
 			t.Fatal("expected desired-release check to accept matching desired releases")
 		}
 
-		// Ephemeral return with matching desired releases must also refuse
+		// Ephemeral return with matching or differing desired releases must refuse
 		// unexplained live-build drift (where observed builds do not match each release).
 		ephemGiB := 4
 		ephemState := migration.MoveState{
@@ -540,10 +571,41 @@ func TestPostgresEphemeralHomeCrossBuildLiveReturn(t *testing.T) {
 			},
 			Target: platformstate.GatewayRoot{GatewayID: from, GatewayClass: "shared", DesiredRelease: 1, LiveRelease: &liveRel},
 		}
-		ok, err = d.builderReleasesCompatible(ctx, ephemState, false, true, strings.Repeat("a", 40), strings.Repeat("b", 40))
+		ok, err = d.builderReleasesCompatible(ctx, ephemState, false, true, strings.Repeat("a", 40), strings.Repeat("b", 40), true)
 		check(err)
 		if ok {
 			t.Fatal("expected ephemeral return to refuse unexplained live-build drift when desired releases match")
+		}
+		ok, err = d.builderReleasesCompatible(ctx, ephemState, false, true, strings.Repeat("a", 40), "", true)
+		check(err)
+		if ok {
+			t.Fatal("expected ephemeral return to refuse one-sided empty target build")
+		}
+		// Unmeasured cross-build desired releases (A vs B) must also refuse if target
+		// observed build drifted back to A instead of matching its desired release B.
+		const toNewer = "shared-xmatchb"
+		newerPayload := releasePayload("b", "2", "4", "6", "4b33151-oc2026.12.29")
+		check(db.Gateways.CreateRoot(ctx, map[string]any{
+			"gatewayId": toNewer, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture",
+			"latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running",
+			"configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard",
+		}))
+		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
+			GatewayID: toNewer, Release: 1, CreatedAt: 1, CreatedBy: "fixture",
+			Payload: newerPayload, PayloadHash: helm.CanonicalFingerprint(newerPayload),
+		}))
+		ephemDrift := ephemState
+		ephemDrift.Request.To = toNewer
+		ephemDrift.Target = platformstate.GatewayRoot{GatewayID: toNewer, GatewayClass: "shared", DesiredRelease: 1, LiveRelease: &liveRel}
+		ok, err = d.builderReleasesCompatible(ctx, ephemDrift, false, true, strings.Repeat("a", 40), strings.Repeat("a", 40), false)
+		check(err)
+		if ok {
+			t.Fatal("expected unmeasured ephemeral cross-build return to refuse target build drift from B to A")
+		}
+		ok, err = d.builderReleasesCompatible(ctx, ephemDrift, false, true, strings.Repeat("a", 40), strings.Repeat("b", 40), false)
+		check(err)
+		if !ok {
+			t.Fatal("expected unmeasured ephemeral cross-build return to accept verified builds matching A and B")
 		}
 	})
 }
