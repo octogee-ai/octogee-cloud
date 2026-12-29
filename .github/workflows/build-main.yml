@@ -22,10 +22,20 @@ env:
 
 jobs:
   images:
-    name: Images
+    name: Images (${{ matrix.lane }})
     if: github.repository == 'octogee-ai/octogee-cloud' && !inputs.rescan-latest
     concurrency:
-      group: build-main-images-${{ github.event_name == 'push' && 'automatic' || github.run_id }}
+      group: build-main-images-${{ matrix.lane }}-${{ github.event_name == 'push' && 'automatic' || github.run_id }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - lane: gateway
+            stage_openclaw: true
+            images: gateway-edge,octogee-gateway,octogee-gateway-builder
+          - lane: services
+            stage_openclaw: false
+            images: glm-controller,octogee-api,llm-broker,vm-bridge,provisioning-service,npm-cache-proxy,gateway-router,mattermost-callback-router
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -39,6 +49,7 @@ jobs:
         with:
           node-version: 24.24.0
       - name: Stage the pinned OpenClaw build
+        if: matrix.stage_openclaw
         run: |
           node gateway/openclaw-tarball/fetch-release.mjs --to=gateway/openclaw-tarball
           bash gateway/openclaw-tarball/extract-npm.sh gateway/openclaw-tarball/openclaw-fork.tgz
@@ -51,28 +62,34 @@ jobs:
       - name: Build and push by digest
         env:
           PLATFORM: linux/amd64
+          LANE: ${{ matrix.lane }}
+          IMAGES: ${{ matrix.images }}
         run: |
-          node scripts/ci/cloud-build.mjs plan --registry="$REGISTRY" --sha="$GITHUB_SHA" --platform="$PLATFORM" --cache=registry-main > "$RUNNER_TEMP/bake.json"
+          node scripts/ci/cloud-build.mjs plan --registry="$REGISTRY" --sha="$GITHUB_SHA" --platform="$PLATFORM" --images="$IMAGES" --cache=registry-main > "$RUNNER_TEMP/bake.json"
           docker buildx bake --file="$RUNNER_TEMP/bake.json" --metadata-file="$RUNNER_TEMP/metadata.json"
           mkdir -p "$RUNNER_TEMP/digests"
-          node scripts/ci/cloud-build.mjs digests --platform="$PLATFORM" --metadata="$RUNNER_TEMP/metadata.json" > "$RUNNER_TEMP/digests/amd64.json"
+          node scripts/ci/cloud-build.mjs digests --platform="$PLATFORM" --images="$IMAGES" --metadata="$RUNNER_TEMP/metadata.json" > "$RUNNER_TEMP/digests/amd64-$LANE.json"
       - name: Check the images carry only platform source
         if: ${{ !inputs.benchmark-tripwire }}
-        run: node scripts/ci/cloud-build.mjs tripwire --registry="$REGISTRY" --digests="$RUNNER_TEMP/digests/amd64.json" --root=. --buildkit
+        env:
+          LANE: ${{ matrix.lane }}
+        run: node scripts/ci/cloud-build.mjs tripwire --registry="$REGISTRY" --digests="$RUNNER_TEMP/digests/amd64-$LANE.json" --root=. --buildkit
       - name: Compare image inspection on the same digests
         if: inputs.benchmark-tripwire
-        run: node scripts/ci/benchmark-image-paths.mjs "$RUNNER_TEMP/digests/amd64.json" "$REGISTRY" "$RUNNER_TEMP/inspection"
+        env:
+          LANE: ${{ matrix.lane }}
+        run: node scripts/ci/benchmark-image-paths.mjs "$RUNNER_TEMP/digests/amd64-$LANE.json" "$REGISTRY" "$RUNNER_TEMP/inspection"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() && inputs.benchmark-tripwire }}
         with:
-          name: image-inspection-amd64
+          name: image-inspection-amd64-${{ matrix.lane }}
           path: ${{ runner.temp }}/inspection/
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: digests-amd64
-          path: ${{ runner.temp }}/digests/amd64.json
+          name: digests-amd64-${{ matrix.lane }}
+          path: ${{ runner.temp }}/digests/amd64-${{ matrix.lane }}.json
           if-no-files-found: error
           retention-days: 7
 

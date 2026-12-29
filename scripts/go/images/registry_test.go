@@ -91,6 +91,37 @@ func TestPublishesOneIndexPerImageAndNamesItsDigest(t *testing.T) {
 	publish(digest("2")).Refused(t, "Unexpected digest file")
 }
 
+func TestPublishesMergedLaneDigestsForOnePlatform(t *testing.T) {
+	gateway := map[string]string{
+		"gateway-edge":            digest("1"),
+		"octogee-gateway":         digest("1"),
+		"octogee-gateway-builder": digest("1"),
+	}
+	services := map[string]string{}
+	for _, name := range everyImage() {
+		if _, inGateway := gateway[name]; !inGateway {
+			services[name] = digest("1")
+		}
+	}
+	directory := t.TempDir()
+	nodetest.Write(t, filepath.Join(directory, "amd64-gateway.json"), nodetest.JSON(t, map[string]any{"platform": "linux/amd64", "images": gateway}), 0o600)
+	nodetest.Write(t, filepath.Join(directory, "amd64-services.json"), nodetest.JSON(t, map[string]any{"platform": "linux/amd64", "images": services}), 0o600)
+	publish := func() scripttest.Result {
+		return cloud(t, func(call scripttest.Call) scripttest.Reply {
+			if call.Has("inspect") {
+				return scripttest.Out(`{"digest":"` + digest("2") + `"}`)
+			}
+			return scripttest.Reply{}
+		}, "publish", "--registry="+registry, "--sha="+commit, "--digests="+directory)
+	}
+	manifest := nodetest.Decode[published](t, publish().Succeeded(t).Stdout)
+	if len(manifest.Images) != len(everyImage()) {
+		t.Errorf("merged manifest has %d images, want %d", len(manifest.Images), len(everyImage()))
+	}
+	nodetest.Write(t, filepath.Join(directory, "amd64-dup.json"), nodetest.JSON(t, map[string]any{"platform": "linux/amd64", "images": map[string]string{"gateway-edge": digest("3")}}), 0o600)
+	publish().Refused(t, "Duplicate linux/amd64 digest for gateway-edge")
+}
+
 func TestInstallsThePublishedImagesOfACommit(t *testing.T) {
 	index := `{"manifests":[{"digest":"` + digest("3") + `","platform":{"os":"linux","architecture":"amd64"}}]}`
 	from := func(command, answer, failure string, args ...string) scripttest.Result {
