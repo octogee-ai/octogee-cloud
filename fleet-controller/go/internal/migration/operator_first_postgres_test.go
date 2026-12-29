@@ -81,16 +81,38 @@ func TestPostgresFirstOperatorVM(t *testing.T) {
 			c.readRefuses(t, "first operator guest proof changed")
 			cp["instanceId"] = c.instance
 			f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": row{"homeCheckpoint": cp}}, nil))
-			for _, bad := range []row{
-				{"homeMigration": row{"phase": "complete", "preparedFor": row{"leaseId": "operator-other"}}},
-				{"homeMigration": row{"phase": "copying"}},
-				{"homeDisk": row{"bootImage": row{"id": "1098"}}},
-				{"homeDisk": row{"bootImage": row{"id": "1001", "homeId": "1098"}}},
-				{"homeDisk": row{"bootImage": row{"homeId": "1003", "sourceComputer": row{"instanceId": c.instance}}}},
-			} {
-				f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": bad}, nil))
+			// Each case changes one field of a home that was accepted.
+			f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": row{"homeCheckpoint": platformstate.Clear}}, nil))
+			cases := []struct {
+				path  []string
+				value any
+			}{{[]string{"homeMigration"}, row{"phase": "complete"}}}
+			if tc.kept {
+				cases = append(cases, []struct {
+					path  []string
+					value any
+				}{
+					{[]string{"homeMigration", "phase"}, "copying"},
+					{[]string{"homeMigration", "preparedFor", "leaseId"}, "operator-other"},
+					{[]string{"homeMigration", "preparedFor", "generation"}, 2},
+					{[]string{"homeMigration", "preparedFor", "sizingKey"}, "large"},
+					{[]string{"homeDisk", "bootImage", "id"}, "1098"},
+					{[]string{"homeDisk", "bootImage", "homeId"}, "1098"},
+					{[]string{"homeDisk", "bootImage", "sourceComputer", "instanceId"}, c.instance},
+					{[]string{"homeDisk", "bootImage", "sourceComputer", "instanceId"}, ""},
+				}...)
+			}
+			for _, bad := range cases {
+				changed := maps.Clone(stored)
+				at := changed
+				for _, key := range bad.path[:len(bad.path)-1] {
+					next := maps.Clone(at[key].(row))
+					at[key], at = next, next
+				}
+				at[bad.path[len(bad.path)-1]] = bad.value
+				f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": changed}, nil))
 				c.readRefuses(t, "first operator guest proof changed")
-				f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": row{"homeDisk": platformstate.Clear, "homeMigration": platformstate.Clear}}, nil))
+				f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": row{"homeMigration": platformstate.Clear}}, nil))
 				f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": stored}, nil))
 				c.readAccepts(t)
 			}
