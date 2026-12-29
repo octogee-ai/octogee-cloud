@@ -295,6 +295,7 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 	if v.deletes != 2 || v.erasures != 1 || owner().Home.HomeDisk["id"] != "717" || owner().Home.HomeCheckpoint != nil {
 		t.Fatal("replacement did not keep the protected disk alone")
 	}
+	checkpoint := map[string]any{"name": "20261228T013342Z.tar.gz", "generation": "1798421624257763", "size": 2048, "sha256": strings.Repeat("a", 64), "instanceId": "735", "completedAt": 490, "coverage": "builder-home-v2", "writerProtocol": 2}
 	// A stale owner-parked VM may be replaced only after explicit acceptance
 	// and under the same Shared placement. A failed retry must reuse its claim.
 	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.return"}, func(tx *platformstate.Store) error {
@@ -305,7 +306,7 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 			return e
 		}
 		parked := map[string]any{"gatewayId": id, "instanceId": "735", "instanceName": m.state.Name, "zone": m.state.Zone, "vmSpec": rt.VMSpec, "parkedAt": 600, "checkpoint": map[string]any{"outcome": "stale", "requestedAt": 500, "completedAt": nil}}
-		return tx.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 600}, "home": map[string]any{"computer": parked}}, nil)
+		return tx.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 600}, "home": map[string]any{"computer": parked, "homeCheckpoint": checkpoint}}, nil)
 	}))
 	check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease2", "generation": 2, "status": "parked", "targetGatewayId": id}, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
 	const parked = "users/u-retained/vm/replace"
@@ -321,18 +322,51 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 	}
 	v.gone = false
 	step(recoveryID, "failed")
-	if v.deletes != 2 || owner().Fences.ComputerRecovery == nil {
+	if v.deletes != 2 || owner().Fences.ComputerRecovery == nil || owner().Home.HomeCheckpoint["generation"] != checkpoint["generation"] {
 		t.Fatal("unexpected VM replacement or fence release")
 	}
 	m.state.ID = "735"
-	if request(parked, force, 202) != recoveryID {
-		t.Fatal("force recovery retry changed claim")
+	foreign := maps.Clone(checkpoint)
+	foreign["instanceId"] = "736"
+	setCheckpoint := func(cp map[string]any) {
+		check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeCheckpoint": cp}}, nil))
 	}
+	retry := func() {
+		t.Helper()
+		if request(parked, force, 202) != recoveryID {
+			t.Fatal("force recovery retry changed claim")
+		}
+	}
+	rejectForeign := func(deletes int) {
+		t.Helper()
+		step(recoveryID, "failed")
+		u := owner()
+		if v.deletes != deletes || u.Home.HomeCheckpoint["instanceId"] != "736" || u.Home.Computer["instanceId"] != "735" || u.Fences.ComputerRecovery["operationId"] != recoveryID {
+			t.Fatal("replacement consumed a different guest's checkpoint or lost the original claim")
+		}
+		setCheckpoint(checkpoint)
+		retry()
+	}
+	setCheckpoint(foreign)
+	retry()
+	rejectForeign(2)
 	step(recoveryID, "running")
 	step(recoveryID, "running")
+	if !v.gone || v.deletes != 3 || owner().Home.HomeCheckpoint["instanceId"] != "735" {
+		t.Fatal("expected the original checkpoint to survive VM deletion")
+	}
+	// Publication must recheck custody even after the old VM is gone.
+	setCheckpoint(foreign)
+	rejectForeign(3)
 	step(recoveryID, "succeeded")
 	if v.deletes != 3 || v.erasures != 1 || owner().Home.Computer != nil || owner().Fences.ComputerRecovery != nil {
 		t.Fatal("force recovery convergence failed")
+	}
+
+	replaced, e := db.Journal.GetOperation(ctx, recoveryID)
+	check(e)
+	if owner().Home.HomeCheckpoint != nil || nestedMap(replaced.Output, "homeCheckpoint")["generation"] != checkpoint["generation"] {
+		t.Fatal("replacement did not retire the predecessor checkpoint into the journal")
 	}
 	// The next computer parks while still bound to its gateway, its owner is on
 	// Shared and a background update never finishes. One request rebuilds it
