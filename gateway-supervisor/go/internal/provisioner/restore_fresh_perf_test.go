@@ -163,7 +163,10 @@ func TestSharedEligibilityBetweenRestores(t *testing.T) {
 			t.Error("ordinary reader overtook the second writer")
 		}
 		canceled, cancel := context.WithCancel(ctx)
+		// Cancel the middle of three reads queued during this write.
+		before := check(ctx, late)
 		second := check(canceled, late)
+		after := check(ctx, late)
 		cancel()
 		synctest.Wait()
 		if err := <-second; err != context.Canceled {
@@ -181,8 +184,16 @@ func TestSharedEligibilityBetweenRestores(t *testing.T) {
 		if err := <-ordinary; err != nil {
 			t.Errorf("ordinary reader failed: %v", err)
 		}
-		if err := <-lateDone; !errors.Is(err, errPreflight) {
-			t.Errorf("expected rejection after roster change, got %v", err)
+		synctest.Wait()
+		for _, result := range []<-chan error{lateDone, before, after} {
+			select {
+			case err := <-result:
+				if !errors.Is(err, errPreflight) {
+					t.Errorf("expected rejection after roster change, got %v", err)
+				}
+			default:
+				t.Error("cancellation stranded another eligibility reader")
+			}
 		}
 		if !m.Lifecycle.configLock.tryLock() {
 			t.Fatal("writer stayed blocked")
