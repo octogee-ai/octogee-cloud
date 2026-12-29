@@ -87,7 +87,9 @@ func TestServerHealthReadyzMetricsSecurityHeadersAndCORS(t *testing.T) {
 		t.Fatalf("readyz expected 503 when unhealthy, got %d", recUnready.Code)
 	}
 
-	preflight := httptest.NewRequest(http.MethodOptions, "/echo", nil)
+	preflight := httptest.NewRequest(http.MethodOptions, "/api/features", nil)
+	preflight.Header.Set("Access-Control-Request-Method", "GET")
+	preflight.Header.Set("Access-Control-Request-Headers", "authorization,content-type,x-firebase-appcheck")
 	preflight.Header.Set("Origin", "https://app.octogee.com")
 	recPre := httptest.NewRecorder()
 	h.ServeHTTP(recPre, preflight)
@@ -97,7 +99,17 @@ func TestServerHealthReadyzMetricsSecurityHeadersAndCORS(t *testing.T) {
 		t.Fatalf("CORS preflight failed: code=%d headers=%+v", recPre.Code, recPre.Header())
 	}
 
-	disallowed := httptest.NewRequest(http.MethodOptions, "/echo", nil)
+	allowed := map[string]bool{}
+	for _, name := range strings.Split(recPre.Header().Get("Access-Control-Allow-Headers"), ",") {
+		allowed[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	for _, name := range strings.Split(preflight.Header.Get("Access-Control-Request-Headers"), ",") {
+		if !allowed[name] {
+			t.Errorf("browser cannot fetch feature flags with header %q", name)
+		}
+	}
+
+	disallowed := preflight.Clone(preflight.Context())
 	disallowed.Header.Set("Origin", "https://evil.example.com")
 	recBadOrigin := httptest.NewRecorder()
 	h.ServeHTTP(recBadOrigin, disallowed)
