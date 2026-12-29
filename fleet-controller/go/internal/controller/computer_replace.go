@@ -56,7 +56,17 @@ func (c *computerChange) replaceBoot(ctx context.Context, vm *compute.VmDescript
 			}
 			home := maps.Clone(c.home)
 			home["bootImage"] = pin
-			return tx.Users.Patch(ctx, u.UID, map[string]any{"home": map[string]any{"homeDisk": home}}, &platformstate.UserFence{Revision: u.Revision})
+			patch := map[string]any{"homeDisk": home}
+			// The new pin replaces the only proof that a backup record of
+			// the previously deleted computer is out of date.
+			stale, e := adminapi.ReplacedHomeBackup(ctx, tx, u)
+			if e != nil {
+				return e
+			}
+			if stale {
+				patch["homeCheckpoint"] = platformstate.Clear
+			}
+			return tx.Users.Patch(ctx, u.UID, map[string]any{"home": patch}, &platformstate.UserFence{Revision: u.Revision})
 		})
 	}
 	previous := nestedMap(old, "previous")
@@ -80,5 +90,11 @@ func (c *computerChange) replaceBoot(ctx context.Context, vm *compute.VmDescript
 	if c.force {
 		out["force"] = true
 	}
-	return out, c.publish(ctx, map[string]any{}, out)
+	// The journal expires this operation. The kept disk outlives it, so the
+	// disk carries the proof that its previous computer was deleted.
+	pin := maps.Clone(old)
+	pin["bootDeletedAt"] = c.d.now().UnixMilli()
+	home := maps.Clone(c.home)
+	home["bootImage"] = pin
+	return out, c.publish(ctx, map[string]any{"homeDisk": home}, out)
 }
