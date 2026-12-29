@@ -96,6 +96,23 @@ func sharedComputerOwner(ctx context.Context, tx *platformstate.Store, u *platfo
 	return a, nil
 }
 
+// rebuildableOwner refuses, before anything is written, the owner states in
+// which the replacement could only fail and leave its fence behind.
+func rebuildableOwner(u *platformstate.PlatformUserRecord) error {
+	h, f := u.Home, u.Fences
+	switch {
+	case u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active":
+		return computerConflict("User account is not active")
+	case f.Migration != nil || f.RestoreFence != nil || f.RuntimeResetPending() || len(h.HomeErasure) > 0:
+		return computerConflict("User move, restore, reset or home erasure is unfinished")
+	case h.HomeArchive != nil:
+		return computerConflict("User home still has an archive")
+	case !ValidRebuildDisk(h.HomeDisk):
+		return computerConflict("User has no complete home disk record")
+	}
+	return nil
+}
+
 func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, deps *ServerDeps, dry bool) (string, error) {
 	opID := newUUIDLike()
 	input := map[string]any{"action": "replace"}
@@ -142,6 +159,11 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 		}
 	}
 	input["uid"] = q.owner
+	if q.force {
+		if err = rebuildableOwner(u); err != nil {
+			return "", err
+		}
+	}
 	old := u.Fences.ComputerRecovery
 	// A forced request without a detached record names a computer that is
 	// still bound to its stopped gateway while Shared serves the owner.

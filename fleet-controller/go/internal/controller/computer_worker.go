@@ -188,8 +188,10 @@ func (c *computerChange) observe(ctx context.Context) (*compute.VmDescription, c
 	if e != nil || vm == nil {
 		return vm, empty, e
 	}
+	// A promoted computer keeps its candidate label. A candidate still being
+	// prepared has another home disk, which the disk check below refuses.
 	env := c.d.releaseEnvironment
-	if env != "test" && env != "prod" || vm.Name != c.name || vm.Zone != c.zone || vm.ID != c.instance || vm.Metadata["gateway-id"] != c.id || vm.Metadata["octogee-owner-uid"] != c.uid || vm.Labels["octogee-owner-uid"] != strings.ToLower(c.uid) || vm.Labels["octogee-environment"] != env || vm.Labels["purpose"] != "octogee-computer" {
+	if env != "test" && env != "prod" || vm.Name != c.name || vm.Zone != c.zone || vm.ID != c.instance || vm.Metadata["gateway-id"] != c.id || vm.Metadata["octogee-owner-uid"] != c.uid || vm.Labels["octogee-owner-uid"] != strings.ToLower(c.uid) || vm.Labels["octogee-environment"] != env || vm.Labels["purpose"] != "octogee-computer" && !(c.force && vm.Labels["purpose"] == "octogee-rebuild-candidate") {
 		return nil, empty, errComputerChanged
 	}
 	// An update that never finished can leave a parked computer powered on.
@@ -267,7 +269,7 @@ func (c *computerChange) publish(ctx context.Context, home, output map[string]an
 		now := c.d.now().UnixMilli()
 		// A new computer starts from the kept disk, never from a backup
 		// that names the computer this request deleted.
-		if saved := u.Home.HomeCheckpoint; c.force && saved["instanceId"] == c.instance {
+		if saved := u.Home.HomeCheckpoint; !c.archive && saved["instanceId"] == c.instance {
 			home["homeCheckpoint"] = platformstate.Clear
 			output["homeCheckpoint"] = saved
 		}
@@ -304,7 +306,8 @@ func (c *computerChange) publish(ctx context.Context, home, output map[string]an
 
 // A gateway without its computer cannot serve or be reused. Retire it with the
 // release of that computer, so the owner's next request starts a new one. A
-// retirement that failed on this computer runs again. Reads come first: the
+// retirement that failed on this computer runs again, also when the journal
+// has already expired it. Reads come first: the
 // store refuses any read after a write.
 func (c *computerChange) retireRebuilt(ctx context.Context, tx *platformstate.Store, now int64) (string, error) {
 	root, e := tx.Gateways.GetRoot(ctx, c.id)
@@ -320,8 +323,18 @@ func (c *computerChange) retireRebuilt(ctx context.Context, tx *platformstate.St
 	}
 	id := textField(root.RetirementClaim, "operationId")
 	op, e := tx.Journal.GetOperation(ctx, id)
-	if e != nil || op == nil || op.Status != "failed" {
-		return id, e
+	if e != nil {
+		return "", e
+	}
+	if op == nil {
+		if id == "" {
+			return "", errComputerChanged
+		}
+		return id, tx.Journal.CreateOperation(ctx, map[string]any{"id": id, "kind": "retire-gateway", "status": "pending", "origin": "operator", "createdBy": value(c.op.CreatedBy), "createdAt": now, "gatewayId": c.id, "steps": []any{},
+			"input": map[string]any{"gatewayId": c.id, "retirementClaimVersion": root.RetirementClaim["version"], "reason": "computer-rebuilt", "rebuildOperationId": c.op.ID}})
+	}
+	if op.Status != "failed" {
+		return id, nil
 	}
 	return id, tx.Journal.PatchOperation(ctx, id, map[string]any{"status": "pending", "completedAt": platformstate.Clear, "error": platformstate.Clear}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"failed"}})
 }

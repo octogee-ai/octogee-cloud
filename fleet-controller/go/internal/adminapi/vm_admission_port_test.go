@@ -58,7 +58,8 @@ func (p *vmAdmissionPort) parkedOwner(name string, checkpoint string, computer p
 	uid, gateway = "uid-"+name, "gw-"+name
 	parked := placementRow{"gatewayId": gateway, "instanceName": "octo-" + name, "zone": "us-central1-a", "instanceId": "i-" + name, "status": "SUSPENDED", "parkedAt": 100, "checkpoint": placementRow{"outcome": checkpoint, "requestedAt": 90, "completedAt": 95}}
 	maps.Copy(parked, computer)
-	p.user(uid, name, "shared-a", placementRow{"home": placementRow{"computer": parked}})
+	disk := placementRow{"projectId": "project", "zone": "us-central1-a", "name": "home-" + name, "source": "projects/project/zones/us-central1-a/disks/home-" + name, "id": "33", "sizeGb": 50, "diskType": "pd-balanced"}
+	p.user(uid, name, "shared-a", placementRow{"home": placementRow{"computer": parked, "homeDisk": disk}})
 	return uid, gateway
 }
 

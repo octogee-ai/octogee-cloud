@@ -283,6 +283,7 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 	}))
 	check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
 	m.state.Status = "TERMINATED"
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeCheckpoint": map[string]any{"name": "20261226T222800Z.tar.gz", "instanceId": "731"}}}, nil))
 	replace := request(bound, "{}", 202)
 	request(bound, "{}", 409)
 	step(replace, "running")
@@ -291,8 +292,8 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 	}
 	step(replace, "running")
 	step(replace, "succeeded")
-	if v.deletes != 2 || v.erasures != 1 || owner().Home.HomeDisk["id"] != "717" {
-		t.Fatal("replacement did not retain protected disk")
+	if v.deletes != 2 || v.erasures != 1 || owner().Home.HomeDisk["id"] != "717" || owner().Home.HomeCheckpoint != nil {
+		t.Fatal("replacement did not keep the protected disk alone")
 	}
 	// A stale owner-parked VM may be replaced only after explicit acceptance
 	// and under the same Shared placement. A failed retry must reuse its claim.
