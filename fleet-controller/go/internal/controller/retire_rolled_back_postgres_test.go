@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -194,6 +195,61 @@ func TestPostgresOwnerStartsAfterAFailedUpdateIsRebuilt(t *testing.T) {
 		t.Fatalf("retirement %s: %s", retired.Status, value(retired.Error))
 	}
 	f.expectWake()
+}
+
+// expiredRebuild leaves the records of an unused background rebuild that
+// expired before the controller removed registrations at the end.
+func (f *heldGuestFixture) expiredRebuild(id string, finished bool) {
+	f.t.Helper()
+	type rec = map[string]any
+	const created, claimed = 5, 10
+	f.check(f.db.Gateways.CreateRoot(f.t.Context(), rec{
+		"gatewayId": id, "gatewayClass": "isolated", "ownerUid": f.uid, "builderSlug": f.slug, "desiredStatus": "retired", "desiredRelease": 1, "latestRelease": 1, "liveRelease": 1,
+		"imageProfile": "isolated", "configSchemaVersion": 1, "createdAt": created, "updatedAt": claimed, "createdBy": "fixture", "updatedBy": "fixture", "retirementVersion": 1,
+		"retirementClaim": rec{"operationId": "expired-rebuild-preparation-" + id, "version": 1, "phase": "claimed", "claimedAt": claimed},
+	}))
+	fields := rec{
+		"gatewayId": id, "runtime": "gce-vm", "release": 1, "lifecycle": "failed", "createdAt": created, "heartbeat": rec{"status": "booting"}, "helm": rec{}, "lastError": rec{},
+		"vm": rec{"instanceId": "456", "instanceName": "candidate", "zone": "zone", "status": "TERMINATED"},
+		"vmHome": rec{"durableRebuildCandidate": rec{"uid": f.uid, "phase": "preparing", "instanceId": "456", "home": rec{
+			"id": "457", "name": "candidate-home", "projectId": "project", "zone": "zone", "source": "projects/project/zones/zone/disks/candidate-home", "sizeGb": 40, "diskType": "pd-balanced",
+		}}},
+	}
+	if finished {
+		fields["retiredAt"] = claimed + 1
+	}
+	f.check(f.db.FleetRegistry.Create(f.t.Context(), fields))
+}
+
+func TestPostgresWaitingOwnerWithASetAsideComputerIsRebuilt(t *testing.T) {
+	t.Parallel()
+	for name, finished := range map[string]bool{"after an expired rebuild": true, "while another gateway is retiring": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f, _ := failedUpdate(t, false, bootFailed)
+			if op := f.retire("?retainData=true"); op.Status != "succeeded" {
+				t.Fatalf("retirement %s: %s", op.Status, value(op.Error))
+			}
+			f.expiredRebuild("gw-alice-older", finished)
+			f.demand()
+			op, vm := f.replace()
+			owner, err := f.db.Users.Get(t.Context(), f.uid)
+			f.check(err)
+			if op.Status != "succeeded" || !vm.gone || owner.Home.Computer != nil || owner.Home.HomeDisk["id"] != "33" || owner.Fences.ComputerRecovery != nil || owner.ActivationLease["status"] != "requested" {
+				t.Fatalf("rebuild while the owner waits %s: %s %v", op.Status, value(op.Error), owner.Home)
+			}
+			if finished {
+				f.expectWake()
+				return
+			}
+			if code, body := f.wake("home/prepare"); code != 200 {
+				t.Fatalf("home/prepare: %d %s", code, body)
+			}
+			if code, body := f.wake("isolated-gateway/allocate"); code != http.StatusConflict || !strings.Contains(body, "isolated-gateway-retiring") {
+				t.Fatalf("started beside an unfinished retirement: %d %s", code, body)
+			}
+		})
+	}
 }
 
 func TestPostgresRefusedRebuildLeavesTheOwnerUntouched(t *testing.T) {

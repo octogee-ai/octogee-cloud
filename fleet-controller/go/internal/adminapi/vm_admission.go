@@ -221,7 +221,7 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 			// An owner may be waiting to start. No gateway is theirs yet, and
 			// the fence below holds every start until the rebuild is done.
 			l := u.ActivationLease
-			waiting := q.force && u.Home.Computer == nil && l["status"] == "requested" && l["targetGatewayId"] == nil
+			waiting := q.force && l["status"] == "requested" && l["targetGatewayId"] == nil
 			if l != nil && l["status"] != "parked" && l["status"] != "failed" && !waiting {
 				return "", computerConflict("User activation is in progress")
 			}
@@ -235,9 +235,6 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 					return "", e
 				}
 				parked = rt != nil && rt.VM["instanceId"] == instance
-			}
-			if waiting && !parked {
-				return "", computerConflict("User activation is in progress")
 			}
 			// A failed update can leave the gateway running with nobody on it.
 			if parked && root != nil && root.DesiredStatus == "running" {

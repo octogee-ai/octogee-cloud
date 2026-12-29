@@ -136,7 +136,7 @@ func (c *computerChange) guard(ctx context.Context, write computerWrite) error {
 			if c.op.Input["expectedGatewayId"] != c.id || c.op.Input["expectedInstanceId"] != c.instance || f["operationId"] != c.op.ID || f["instanceId"] != c.instance || f["gatewayId"] != c.id || u.Gateway == nil || f["sharedGatewayId"] != u.Gateway.GatewayID || f["assignmentEpoch"] == nil {
 				return errComputerChanged
 			}
-			waiting := c.parked && u.ActivationLease["status"] == "requested" && u.ActivationLease["targetGatewayId"] == nil
+			waiting := c.force && u.ActivationLease["status"] == "requested" && u.ActivationLease["targetGatewayId"] == nil
 			if l := u.ActivationLease; l != nil && l["status"] != "parked" && l["status"] != "failed" && !waiting {
 				return errComputerChanged
 			}
