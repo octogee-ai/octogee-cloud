@@ -559,11 +559,12 @@ func TestWakeProbeDoesNotInterruptChannelStatus(t *testing.T) {
 }
 
 func TestGatewayRPCClientSerializesSecretsReload(t *testing.T) {
-	t.Run("success", func(t *testing.T) { checkQueuedReloads(t, false) })
-	t.Run("cancel-active", func(t *testing.T) { checkQueuedReloads(t, true) })
+	t.Run("success", func(t *testing.T) { checkQueuedReloads(t, false, false) })
+	t.Run("cancel-active", func(t *testing.T) { checkQueuedReloads(t, true, false) })
+	t.Run("lost-reply", func(t *testing.T) { checkQueuedReloads(t, true, true) })
 }
 
-func checkQueuedReloads(t *testing.T, cancelActive bool) {
+func checkQueuedReloads(t *testing.T, cancelActive, lostReply bool) {
 	id, err := GenerateDeviceIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -580,8 +581,14 @@ func checkQueuedReloads(t *testing.T, cancelActive bool) {
 					if method != "secrets.reload" {
 						return false, nil, "unexpected " + method, false
 					}
-					if calls.Add(1) == 1 {
+					switch calls.Add(1) {
+					case 1:
 						<-blocked
+					case 2:
+						// A request following a timeout may join the old snapshot.
+						if lostReply {
+							return true, map[string]any{"ok": true, "warningCount": 42}, "", false
+						}
 					}
 					return true, map[string]any{"ok": true, "warningCount": 0}, "", false
 				})
@@ -594,7 +601,10 @@ func checkQueuedReloads(t *testing.T, cancelActive bool) {
 		reload := func(ctx context.Context) <-chan error {
 			done := make(chan error, 1)
 			go func() {
-				_, err := rpc.SecretsReload(ctx)
+				got, err := rpc.SecretsReload(ctx)
+				if err == nil && got.WarningCount != 0 {
+					err = errors.New("caller accepted the earlier snapshot after a lost reply")
+				}
 				done <- err
 			}()
 			synctest.Wait()
@@ -641,17 +651,28 @@ func checkQueuedReloads(t *testing.T, cancelActive bool) {
 				t.Fatal("active caller did not unblock on cancellation")
 			}
 		}
-		release()
+		want := int32(2)
+		if lostReply {
+			// Leave the old handler blocked through the client's own timeout.
+			want = 3
+		} else {
+			release()
+		}
 		if !cancelActive {
 			if err := <-first; err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := <-second; err != nil {
-			t.Fatal(err)
+		select {
+		case err := <-second:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(DefaultCallTimeout + time.Second):
+			t.Fatal("queued reload remained blocked after the RPC timeout")
 		}
-		if got := calls.Load(); got != 2 {
-			t.Fatalf("got %d reload calls, want 2", got)
+		if got := calls.Load(); got != want {
+			t.Fatalf("got %d reload calls, want %d", got, want)
 		}
 	})
 }

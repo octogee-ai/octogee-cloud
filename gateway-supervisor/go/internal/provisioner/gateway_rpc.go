@@ -886,6 +886,7 @@ type wsGatewayRPCClient struct {
 	rpcClosed        bool
 	rpcDialMu        sync.Mutex
 	secretsReloadSem chan struct{}
+	reloadUnsettled  bool // protected by secretsReloadSem across connections
 }
 
 func inPodProxyClientAddress() (string, error) {
@@ -1229,6 +1230,18 @@ func (w *wsGatewayRPCClient) call(ctx context.Context, method string, params any
 			return nil, connErr
 		}
 		res, err = conn.request(callCtx, method, params, false)
+		if method == "secrets.reload" {
+			// A lost reply leaves the server free to finish the previous reload.
+			// The first success may have joined it. Only a subsequent request
+			// proves the caller got a fresh snapshot, including on reconnect.
+			if w.reloadUnsettled && err == nil {
+				if callCtx.Err() != nil {
+					return nil, callCtx.Err()
+				}
+				res, err = conn.request(callCtx, method, params, false)
+			}
+			w.reloadUnsettled = err != nil
+		}
 		if err == nil {
 			return res, nil
 		}
