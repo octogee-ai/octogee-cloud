@@ -329,6 +329,20 @@ func TestCommitAndPushWorkspaceRemoteUpdated(t *testing.T) {
 			wantPushCalled: true,
 			wantUpdated:    true,
 		},
+		{
+			name:           "multi-row ls-remote matching exact ref and head does not report update",
+			remoteRefTip:   headSHA,
+			lsRemoteOut:    olderSHA + "\trefs/heads/archive/refs/heads/main\n" + headSHA + "\trefs/heads/main\n",
+			wantPushCalled: false,
+			wantUpdated:    false,
+		},
+		{
+			name:           "multi-row ls-remote with only suffix ref still pushes missing target branch",
+			remoteRefTip:   headSHA,
+			lsRemoteOut:    headSHA + "\trefs/heads/archive/refs/heads/main\n",
+			wantPushCalled: true,
+			wantUpdated:    true,
+		},
 	}
 
 	for _, tc := range cases {

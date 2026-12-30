@@ -1058,14 +1058,14 @@ func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug stri
 			}
 			return PersistenceUser{}, len(projects), committed, pushed, fmt.Errorf("project %s: %s", project, msg)
 		}
-		if err := assertCurrent(); err != nil {
-			return PersistenceUser{}, len(projects), committed, pushed, err
-		}
 		if res.Committed {
 			committed++
 		}
 		if res.Committed || res.RemoteUpdated {
 			pushed++
+		}
+		if err := assertCurrent(); err != nil {
+			return PersistenceUser{}, len(projects), committed, pushed, err
 		}
 		if withCheckpoint {
 			trusted := s.deps.TrustedGitea(dir, repo.repo)

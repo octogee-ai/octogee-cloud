@@ -380,6 +380,31 @@ func TestProjectFlushLogsInfoOnlyWhenChangesPersisted(t *testing.T) {
 	if recoveryRow["severity"] != "INFO" || recoveryRow["committed"] != float64(0) || recoveryRow["pushed"] != float64(1) {
 		t.Fatalf("unexpected retry recovery INFO log row: %+v", recoveryRow)
 	}
+
+	// Post-push authority change after a successful project commit+push must still record
+	// the durable push in the partial INFO log.
+	stdout.Reset()
+	stderr.Reset()
+	pushedOnce := false
+	p.user = func(_ int, slug string) PersistenceUser {
+		return PersistenceUser{UID: "u-builder", Slug: slug, GatewayID: "gw-1", CheckpointEpoch: 4, Projects: []PersistenceProject{
+			siteProject(!pushedOnce),
+		}}
+	}
+	p.commit = func(string, workspace.CommitAndPushOptions) (workspace.CommitAndPushResult, *workspace.GitError) {
+		pushedOnce = true
+		return workspace.CommitAndPushResult{Committed: true, Pushed: true, RemoteUpdated: true, Commit: siteCommit}, nil
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("post-push authority-change flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var postPushRow map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &postPushRow); err != nil {
+		t.Fatalf("expected partial INFO log after post-push authority change, got stdout=%q (%v)", stdout.String(), err)
+	}
+	if postPushRow["severity"] != "INFO" || postPushRow["committed"] != float64(1) || postPushRow["pushed"] != float64(1) || postPushRow["partial"] != true {
+		t.Fatalf("unexpected post-push authority-change INFO log row: %+v", postPushRow)
+	}
 }
 
 func TestProjectFlushRechecksAuthorityAroundTheCommit(t *testing.T) {

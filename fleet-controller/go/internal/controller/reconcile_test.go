@@ -465,6 +465,56 @@ func TestRecordGatewayConvergenceErrorLogsTransientWaitsAtDebugAndFailuresAtWarn
 		})
 	}
 
+	// Higher-priority WARN failures in a pod set must not be masked by an earlier fresh Pending pod.
+	freshPending := kube.K8sObject{
+		Metadata: kube.ObjectMeta{
+			UID:               "u-fresh",
+			Name:              "pod-fresh",
+			CreationTimestamp: time.Now().Add(-10 * time.Second).UTC().Format(time.RFC3339),
+			Labels:            map[string]string{"gateway-id": "gw-pod"},
+		},
+		Status: map[string]any{"phase": "Pending"},
+	}
+	failedPod := kube.K8sObject{
+		Metadata: kube.ObjectMeta{UID: "u-fail", Name: "pod-fail", Labels: map[string]string{"gateway-id": "gw-pod"}},
+		Status:   map[string]any{"phase": "Failed"},
+	}
+	overduePending := kube.K8sObject{
+		Metadata: kube.ObjectMeta{
+			UID:               "u-overdue",
+			Name:              "pod-overdue",
+			CreationTimestamp: time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339),
+			Labels:            map[string]string{"gateway-id": "gw-pod"},
+		},
+		Status: map[string]any{"phase": "Pending"},
+	}
+	for _, tc := range []struct {
+		name string
+		pods []kube.K8sObject
+	}{
+		{"fresh pending before failed pod", []kube.K8sObject{freshPending, failedPod}},
+		{"failed pod before fresh pending", []kube.K8sObject{failedPod, freshPending}},
+		{"fresh pending before overdue pending pod", []kube.K8sObject{freshPending, overduePending}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := observeSurgePods("gw-pod", tc.pods)
+			if err == nil {
+				t.Fatal("expected observeSurgePods error")
+			}
+			var out, errBuf bytes.Buffer
+			l := servicelogger.New("glm-controller", servicelogger.WithWriters(&out, &errBuf), servicelogger.WithLevel(servicelogger.LevelInfo))
+			var ids []string
+			recordGatewayConvergenceError(l, &ids, "gw-pod", "gateway", err)
+			var row map[string]any
+			if uerr := json.Unmarshal(errBuf.Bytes(), &row); uerr != nil {
+				t.Fatalf("expected WARN log for %s, got stderr=%q stdout=%q (%v)", tc.name, errBuf.String(), out.String(), uerr)
+			}
+			if row["severity"] != "WARN" || row["message"] != "gateway convergence failed" {
+				t.Fatalf("unexpected WARN row for %s: %+v", tc.name, row)
+			}
+		})
+	}
+
 	// Missing surge client on a held guest release must log at WARN, while an unavailable
 	// guest IP with a configured surge client stays a transient DEBUG wait.
 	t.Run("held guest release missing surge client logs WARN", func(t *testing.T) {
@@ -500,4 +550,60 @@ func TestRecordGatewayConvergenceErrorLogsTransientWaitsAtDebugAndFailuresAtWarn
 			t.Fatalf("expected unavailable guest IP to stay off INFO/WARN, got stdout=%q stderr=%q", out.String(), errBuf.String())
 		}
 	})
+
+	// Persistently ineligible VM release runtimes (missing record, owner mismatch,
+	// overdue non-serving runtime) must log at WARN, while a fresh provisioning VM
+	// with matching owner identity stays a DEBUG wait.
+	vmRuntime := "gce-vm"
+	builderSlug := "alice"
+	baseRoot := platformstate.GatewayRoot{
+		GatewayID:    "gw-vm",
+		GatewayClass: "isolated",
+		OwnerUID:     &ownerUID,
+		BuilderSlug:  &builderSlug,
+		UpdatedAt:    1_000_000,
+	}
+	matchingVM := &compute.VmDescription{
+		ID:       "vm-1",
+		Status:   "PROVISIONING",
+		Metadata: map[string]string{"gateway-id": "gw-vm", "octogee-owner-uid": ownerUID},
+	}
+	matchingRT := &platformstate.FleetRegistryRecord{
+		GatewayID:  "gw-vm",
+		Runtime:    &vmRuntime,
+		Lifecycle:  "provisioning",
+		VM:         map[string]any{"instanceId": "vm-1", "status": "PROVISIONING", "updatedAt": int64(1_000_000)},
+		VMInstance: map[string]any{"ownerUid": ownerUID, "builderSlug": builderSlug},
+	}
+	for _, tc := range []struct {
+		name     string
+		rt       *platformstate.FleetRegistryRecord
+		vm       *compute.VmDescription
+		now      int64
+		wantWarn bool
+	}{
+		{"missing runtime record", nil, matchingVM, 1_010_000, true},
+		{"owner metadata mismatch", matchingRT, &compute.VmDescription{ID: "vm-1", Status: "RUNNING", Metadata: map[string]string{"gateway-id": "gw-vm", "octogee-owner-uid": "u-other"}}, 1_010_000, true},
+		{"overdue ineligible runtime past wait window", matchingRT, matchingVM, 1_000_000 + (6 * time.Minute).Milliseconds(), true},
+		{"fresh provisioning owned runtime stays DEBUG", matchingRT, matchingVM, 1_000_000 + (30 * time.Second).Milliseconds(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := vmReleaseRuntimeError(baseRoot, tc.rt, tc.vm, tc.now)
+			var out, errBuf bytes.Buffer
+			l := servicelogger.New("glm-controller", servicelogger.WithWriters(&out, &errBuf), servicelogger.WithLevel(servicelogger.LevelInfo))
+			var ids []string
+			recordGatewayConvergenceError(l, &ids, "gw-vm", "gateway", err)
+			if tc.wantWarn {
+				var row map[string]any
+				if uerr := json.Unmarshal(errBuf.Bytes(), &row); uerr != nil {
+					t.Fatalf("expected WARN log for %s, got stderr=%q stdout=%q (%v)", tc.name, errBuf.String(), out.String(), uerr)
+				}
+				if row["severity"] != "WARN" || row["message"] != "gateway convergence failed" {
+					t.Fatalf("unexpected WARN row for %s: %+v", tc.name, row)
+				}
+			} else if out.Len() != 0 || errBuf.Len() != 0 {
+				t.Fatalf("expected %s to stay off INFO/WARN, got stdout=%q stderr=%q", tc.name, out.String(), errBuf.String())
+			}
+		})
+	}
 }

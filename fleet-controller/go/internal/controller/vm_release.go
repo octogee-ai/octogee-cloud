@@ -255,6 +255,27 @@ func (d *deploymentReconciler) verifyHeldGuestRelease(ctx context.Context, root 
 	return nil
 }
 
+func vmReleaseRuntimeError(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription, now int64) error {
+	const msg = "VM release waiting for an active owned runtime"
+	if rt == nil || vm == nil || root.GatewayClass != "isolated" || value(rt.Runtime) != "gce-vm" {
+		return errors.New(msg)
+	}
+	if vm.ID == "" || vm.Metadata["gateway-id"] != root.GatewayID || vm.Metadata["octogee-owner-uid"] != value(root.OwnerUID) || !rt.VMOwnedBy(value(root.OwnerUID), value(root.BuilderSlug)) {
+		return errors.New(msg)
+	}
+	if recordedID := textField(rt.VM, "instanceId"); recordedID != "" && recordedID != vm.ID {
+		return errors.New(msg)
+	}
+	if rt.Lifecycle == "failed" || rt.Lifecycle == "retired" || vmhealth.BootRecoveryBlocked(rt) {
+		return errors.New(msg)
+	}
+	since := max(number(rt.VM["updatedAt"]), root.UpdatedAt, rt.CreatedAt)
+	if since > 0 && now-since >= podConvergenceWaitEscalation.Milliseconds() {
+		return errors.New(msg)
+	}
+	return convergenceWait(msg)
+}
+
 func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platformstate.GatewayRoot, vm *compute.VmDescription) error {
 	if d.chartFP == "" || d.chartFP == "unknown" || value(root.OwnerUID) == "" {
 		return errors.New("VM release waiting for an active owned runtime")
@@ -279,7 +300,7 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 		}
 		if !ok {
 			if !eligibleVM(root, rt, vm) {
-				return convergenceWait("VM release waiting for an active owned runtime")
+				return vmReleaseRuntimeError(root, rt, vm, now)
 			}
 			return convergenceWait("VM release waiting for current lease")
 		}
@@ -292,7 +313,7 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 			currentOwnerVMIdentity(root, live, obs) && vmhealth.UnavailableBootSample(live, ts)
 	}
 	if !validVM(rt, vm, now) {
-		return convergenceWait("VM release waiting for an active owned runtime")
+		return vmReleaseRuntimeError(root, rt, vm, now)
 	}
 	rel, err := d.store.Gateways.GetRelease(ctx, id, root.DesiredRelease)
 	if err != nil {

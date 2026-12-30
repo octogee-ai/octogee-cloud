@@ -8,6 +8,7 @@ import (
 
 const (
 	JournalForwardContainer  = "octo-journal-forward"
+	JournalForwardRole       = "host-journal"
 	JournalForwardCursorFile = "/run/octo-journal-forward.cursor"
 	journalForwardStopWait   = 5
 )
@@ -57,7 +58,7 @@ func PlanJournalForward(gatewayID, image, namespace, builderSlug string) DockerC
 	labels := map[string]string{
 		GatewayIDLabel:     gatewayID,
 		ContainerNameLabel: "journal-forward",
-		ContainerRoleLabel: "host-journal",
+		ContainerRoleLabel: JournalForwardRole,
 	}
 	labelKeys := []string{GatewayIDLabel}
 	if namespace != "" {

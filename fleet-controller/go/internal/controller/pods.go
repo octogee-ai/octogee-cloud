@@ -51,6 +51,7 @@ func podConditionReady(pod kube.K8sObject) bool {
 func observeSurgePods(id string, pods []kube.K8sObject) ([]surge.SurgePod, error) {
 	now := time.Now()
 	out := make([]surge.SurgePod, 0, len(pods))
+	var waitErr error
 	for _, p := range pods {
 		if p.Metadata.UID == "" || p.Metadata.Name == "" || p.Metadata.Labels["gateway-id"] != id {
 			return nil, errors.New("waiting for a stable pod set")
@@ -63,7 +64,10 @@ func observeSurgePods(id string, pods []kube.K8sObject) ([]surge.SurgePod, error
 			if podWaitExceeded(p, now) {
 				return nil, errors.New("waiting for a stable pod set")
 			}
-			return nil, convergenceWait("waiting for a stable pod set")
+			if waitErr == nil {
+				waitErr = convergenceWait("waiting for a stable pod set")
+			}
+			continue
 		}
 		pod := surge.SurgePod{UID: p.Metadata.UID, Name: p.Metadata.Name, PodIP: textField(p.Status, "podIP"), Ready: podConditionReady(p)}
 		containers, _ := p.Spec["containers"].([]any)
@@ -96,9 +100,15 @@ func observeSurgePods(id string, pods []kube.K8sObject) ([]surge.SurgePod, error
 			if podWaitExceeded(p, now) {
 				return nil, fmt.Errorf("waiting for installed container images on %s", pod.Name)
 			}
-			return nil, convergenceWaitf("waiting for installed container images on %s", pod.Name)
+			if waitErr == nil {
+				waitErr = convergenceWaitf("waiting for installed container images on %s", pod.Name)
+			}
+			continue
 		}
 		out = append(out, pod)
+	}
+	if waitErr != nil {
+		return nil, waitErr
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UID < out[j].UID })
 	return out, nil

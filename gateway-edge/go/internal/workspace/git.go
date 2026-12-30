@@ -905,6 +905,20 @@ func GitHeadCommit(ctx context.Context, runner GitRunner, dir string) (string, *
 	return c, nil
 }
 
+func lsRemoteMatchesRef(out, ref, sha string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		gotSHA, gotRef, ok := strings.Cut(line, "\t")
+		if ok && gotRef == ref && gotSHA == sha {
+			return true
+		}
+	}
+	return false
+}
+
 func GitPush(ctx context.Context, runner GitRunner, dir, branch string, setUpstream bool, commit string, repo CheckoutRepository) *GitError {
 	_, gerr := gitPushWithOutcome(ctx, runner, dir, branch, setUpstream, commit, repo)
 	return gerr
@@ -949,7 +963,7 @@ func gitPushWithOutcome(ctx context.Context, runner GitRunner, dir, branch strin
 		if gerr != nil {
 			return false, gerr
 		}
-		if fullCommitHashRe.MatchString(sha) && strings.TrimSpace(remoteOut) == sha+"\trefs/heads/"+branch {
+		if fullCommitHashRe.MatchString(sha) && lsRemoteMatchesRef(remoteOut, "refs/heads/"+branch, sha) {
 			return false, nil
 		}
 		refspec := "HEAD:refs/heads/" + branch
@@ -1300,7 +1314,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 			synced := opts.ExpectedCleanRemoteCommit != "" && oid == opts.ExpectedCleanRemoteCommit
 			if !synced {
 				remOut, lerr := runner(ctx, dir, []string{"ls-remote", endOfOptions, "origin", "refs/heads/" + remoteBranch}, "", DefaultGitPushTimeout)
-				synced = lerr == nil && strings.TrimSpace(remOut) == oid+"\trefs/heads/"+remoteBranch
+				synced = lerr == nil && lsRemoteMatchesRef(remOut, "refs/heads/"+remoteBranch, oid)
 			}
 			if synced {
 				return CommitAndPushResult{
