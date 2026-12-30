@@ -170,6 +170,8 @@ func (s *scheduleTransfer) wait(ids map[string]bool) error {
 	return nil
 }
 
+var errScheduleHeld = errors.New("schedule snapshot held by another claim")
+
 // Keep the last pause intent for this slug, outside the transferred workspace.
 // A lost snapshot reply or rolled-back database write leaves cron jobs disabled.
 // Replaying the same claim must preserve their original enabled flags.
@@ -178,7 +180,7 @@ type scheduleFence struct {
 	Enabled                   map[string]string // job ID to agent
 }
 
-func (m *MigrationHTTPState) scheduleFence(env *SignedMigrationEnvelope, claim string) (string, scheduleFence, error) {
+func (m *MigrationHTTPState) scheduleFence(env *SignedMigrationEnvelope, claim string, jobs []scheduleRow) (string, scheduleFence, error) {
 	path, err := publicationFile(m.OpenClawDir, env.Slug, "schedule-fence.json")
 	var f scheduleFence
 	if err != nil {
@@ -188,6 +190,13 @@ func (m *MigrationHTTPState) scheduleFence(env *SignedMigrationEnvelope, claim s
 		return "", f, err
 	}
 	if f.Gateway != m.GatewayID || f.Migration != env.MigrationID || f.Claim != claim {
+		// A committed move removes the paused jobs and rollback restores them.
+		// Until then, only the original snapshot may refresh this receipt.
+		for _, j := range jobs {
+			if agent, held := f.Enabled[jobText(j, "id")]; held && agent == jobOwner(j) && j["enabled"] == false {
+				return "", f, errScheduleHeld
+			}
+		}
 		f = scheduleFence{m.GatewayID, env.MigrationID, claim, map[string]string{}}
 	} else if f.Enabled == nil {
 		return "", f, errors.New("invalid schedule fence")
@@ -196,7 +205,7 @@ func (m *MigrationHTTPState) scheduleFence(env *SignedMigrationEnvelope, claim s
 }
 
 func (m *MigrationHTTPState) releaseScheduleFence(ctx context.Context, env *SignedMigrationEnvelope, claim string) error {
-	path, f, err := m.scheduleFence(env, claim)
+	path, f, err := m.scheduleFence(env, claim, nil)
 	if err != nil || len(f.Enabled) == 0 {
 		return err
 	}
@@ -564,7 +573,11 @@ func (m *MigrationHTTPState) HandleSchedulesTransfer(w http.ResponseWriter, r *h
 		case "snapshot":
 			var path string
 			var f scheduleFence
-			path, f, err = m.scheduleFence(env, jobText(env.Parsed, "schedulerMigrationId"))
+			path, f, err = m.scheduleFence(env, jobText(env.Parsed, "schedulerMigrationId"), s.jobs)
+			if errors.Is(err, errScheduleHeld) {
+				writeJSON(w, http.StatusConflict, scheduleRow{"error": err.Error(), "retryable": true})
+				return
+			}
 			if err == nil {
 				err = s.snapshot(out, path, f)
 			}

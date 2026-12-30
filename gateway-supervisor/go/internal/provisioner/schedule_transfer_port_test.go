@@ -496,7 +496,52 @@ func TestScheduleSnapshotSurvivesLostAcknowledgment(t *testing.T) {
 		}
 	}
 	snapshot("second")
-	if asMap(recordsByName(snapshot("third"))["Brief on"]["job"])["enabled"] != false {
-		t.Fatal("inherited a previous claim's enabled flag")
+	if status, ack := h.send(scheduleRow{"op": "snapshot", "schedulerMigrationId": "third"}); status != 409 || ack["retryable"] != true {
+		t.Errorf("conflicting claim accepted: %d %v", status, ack)
+	}
+	if err := h.m.releaseScheduleFence(t.Context(), env, "second"); err != nil || gw.job("on")["enabled"] != true || gw.job("off")["enabled"] != false {
+		t.Fatalf("lost the original claim after a conflicting snapshot: %v %v", err, gw.jobs)
+	}
+	snapshot("third")
+	if code, out := h.send(scheduleRow{"op": "remove", "jobIds": []string{"on", "off"}}); code != 200 || len(out["failed"].([]any)) > 0 {
+		t.Fatal(code, out)
+	}
+	if rows := snapshot("next"); len(rows) != 0 {
+		t.Fatal(rows)
+	}
+}
+
+type releasingCron struct {
+	*cronGateway
+	afterEnable func()
+}
+
+func (r *releasingCron) CronRequest(ctx context.Context, method string, args map[string]any) (any, error) {
+	result, err := r.cronGateway.CronRequest(ctx, method, args)
+	if err == nil && method == "cron.update" && asMap(args["patch"])["enabled"] == true {
+		r.afterEnable()
+	}
+	return result, err
+}
+
+func TestScheduleReleaseExcludesSnapshotUntilReceiptRemoval(t *testing.T) {
+	h := newControlHarness(t)
+	h.state.Lifecycle = &LifecycleService{}
+	snapshot := func(claim string) int {
+		code, _ := h.signed("schedules", scheduleRow{"migrationId": "move", "slug": "alice", "op": "snapshot", "schedulerMigrationId": claim})
+		return code
+	}
+	gw := newCronGateway(agentTurn("job", nil))
+	during := 0
+	h.state.RPC = &releasingCron{gw, func() { during = snapshot("next") }}
+	if code := snapshot("first"); code != 200 {
+		t.Fatalf("initial snapshot: %d", code)
+	}
+	code, out := h.signed("resume", scheduleRow{"migrationId": "move", "slug": "alice", "releaseScheduleFence": "first"})
+	if code != 200 || during != 409 || gw.job("job")["enabled"] != true {
+		t.Fatalf("resume %d %v, concurrent snapshot %d, job %v", code, out, during, gw.job("job"))
+	}
+	if code := snapshot("next"); code != 200 || gw.job("job")["enabled"] != false {
+		t.Fatalf("snapshot after release: %d %v", code, gw.job("job"))
 	}
 }
