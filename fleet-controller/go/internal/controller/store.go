@@ -8,15 +8,143 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
+
+var strictPGIdentRe = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
+
+// SchemaAdminDB is satisfied by *pgx.Conn, pgx.Tx, and *pgxpool.Pool.
+type SchemaAdminDB interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+type schemaAdminTxBeginner interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
+func validAuthorizedSchemaIdent(schemaName string) bool {
+	if !strictPGIdentRe.MatchString(schemaName) {
+		return false
+	}
+	if schemaName == "public" || schemaName == "information_schema" || strings.HasPrefix(schemaName, "pg_") {
+		return false
+	}
+	return true
+}
+
+func validAuthorizedOwnerIdent(ownerRole string) bool {
+	if !strictPGIdentRe.MatchString(ownerRole) {
+		return false
+	}
+	switch ownerRole {
+	case "public", "postgres", "cloudsqlsuperuser", "rds_superuser":
+		return false
+	}
+	return !strings.HasPrefix(ownerRole, "pg_")
+}
+
+// EnsureAuthorizedSchema pre-creates a tenant PostgreSQL schema owned by
+// ownerRole over an admin connection so untrusted tenant roles do not need
+// CREATE ON DATABASE. It rejects reserved/unsafe identifiers, verifies
+// ownerRole is a non-login, non-privileged (including NOBYPASSRLS) role managed
+// by current_user, and executes creation + ownership/ACL verification inside an
+// atomic transaction whenever db supports Begin so unexpected grants leave no
+// committed schema behind.
+func EnsureAuthorizedSchema(ctx context.Context, db SchemaAdminDB, schemaName, ownerRole string) error {
+	if db == nil {
+		return errors.New("schema administration connection unavailable")
+	}
+	if !validAuthorizedSchemaIdent(schemaName) {
+		return fmt.Errorf("invalid tenant schema identifier %q", schemaName)
+	}
+	if !validAuthorizedOwnerIdent(ownerRole) {
+		return fmt.Errorf("invalid tenant owner role identifier %q", ownerRole)
+	}
+	if beginner, ok := db.(schemaAdminTxBeginner); ok {
+		tx, err := beginner.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback(context.WithoutCancel(ctx))
+			}
+		}()
+		if err := ensureAuthorizedSchemaInScope(ctx, tx, schemaName, ownerRole); err != nil {
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
+	return ensureAuthorizedSchemaInScope(ctx, db, schemaName, ownerRole)
+}
+
+func ensureAuthorizedSchemaInScope(ctx context.Context, db SchemaAdminDB, schemaName, ownerRole string) error {
+	var eligibleOwner bool
+	if err := db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_catalog.pg_roles r
+			WHERE r.rolname = $1
+			  AND r.rolname <> current_user
+			  AND NOT r.rolsuper
+			  AND NOT r.rolcreaterole
+			  AND NOT r.rolcreatedb
+			  AND NOT r.rolbypassrls
+			  AND NOT r.rolcanlogin
+			  AND pg_catalog.pg_has_role(current_user, r.oid, 'SET')
+		)`, ownerRole).Scan(&eligibleOwner); err != nil {
+		return err
+	}
+	if !eligibleOwner {
+		return fmt.Errorf("owner role %q is missing or ineligible for tenant schema authorization", ownerRole)
+	}
+
+	const checkNamespaceSQL = `
+		SELECT r.rolname::text,
+		       NOT EXISTS (
+		           SELECT 1 FROM pg_catalog.aclexplode(n.nspacl) a
+		           WHERE a.grantee <> n.nspowner
+		       )
+		FROM pg_catalog.pg_namespace n
+		JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
+		WHERE n.nspname = $1`
+
+	var actualOwner string
+	var aclClean bool
+	err := db.QueryRow(ctx, checkNamespaceSQL, schemaName).Scan(&actualOwner, &aclClean)
+	if errors.Is(err, pgx.ErrNoRows) {
+		qSchema := pgx.Identifier{schemaName}.Sanitize()
+		qOwner := pgx.Identifier{ownerRole}.Sanitize()
+		if _, err := db.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS "+qSchema+" AUTHORIZATION "+qOwner); err != nil {
+			return err
+		}
+		err = db.QueryRow(ctx, checkNamespaceSQL, schemaName).Scan(&actualOwner, &aclClean)
+	}
+	if err != nil {
+		return err
+	}
+	if actualOwner != ownerRole {
+		return fmt.Errorf("schema %q is owned by a different role", schemaName)
+	}
+	if !aclClean {
+		return fmt.Errorf("schema %q has unexpected non-owner grants", schemaName)
+	}
+	return nil
+}
 
 const defaultCell = "agent_store_01"
 
@@ -27,14 +155,18 @@ type gatewayStore struct {
 	withholdCreate              bool
 }
 
+func isTruthyStoreEnv(raw string) bool {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	return v == "true" || v == "1"
+}
+
 func resolveStore(root platformstate.GatewayRoot, user *platformstate.PlatformUserRecord, env map[string]string) (gatewayStore, error) {
-	withholdRaw := strings.ToLower(strings.TrimSpace(env["OCTOGEE_WITHHOLD_AGENT_STORE_CREATE"]))
 	s := gatewayStore{
 		id:             root.GatewayID,
 		uid:            value(root.OwnerUID),
 		owner:          "unclaimed",
 		cell:           value(root.AgentStoreShardID),
-		withholdCreate: withholdRaw == "true" || withholdRaw == "1",
+		withholdCreate: isTruthyStoreEnv(env["OCTOGEE_WITHHOLD_AGENT_STORE_CREATE"]),
 	}
 	if s.id == "" || root.RetirementClaim != nil || root.DesiredStatus == "retired" || (s.uid == "") != (value(root.BuilderSlug) == "") {
 		return s, errors.New("gateway retired or missing store identity")
@@ -45,6 +177,9 @@ func resolveStore(root platformstate.GatewayRoot, user *platformstate.PlatformUs
 			return s, errors.New("shared gateway cannot have an isolated owner")
 		}
 		s.owner = "shared"
+		if isTruthyStoreEnv(env["OCTOGEE_WITHHOLD_SHARED_AGENT_STORE_CREATE"]) {
+			s.withholdCreate = true
+		}
 	case "isolated":
 		if s.uid != "" {
 			if user == nil || user.UID != s.uid || value(user.Slug) != value(root.BuilderSlug) {
@@ -209,11 +344,9 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 	}
 	// Refresh only missing owner grants. Inherited rights and PUBLIC access
 	// are not evidence of the explicit privileges required for this role.
-	// Pinned OpenClaw currently creates UUID-suffixed and scratch verification
-	// schemas on startup/project birth over OPENCLAW_AGENT_STORE_DSN, so
-	// OCTOGEE_WITHHOLD_AGENT_STORE_CREATE=true gates revoking CREATE ON DATABASE
-	// until admin/brokered schema pre-creation replaces runtime CREATE SCHEMA.
-	var adopted, hasConnect, hasCreate bool
+	// OCTOGEE_WITHHOLD_AGENT_STORE_CREATE / OCTOGEE_WITHHOLD_SHARED_AGENT_STORE_CREATE
+	// revoke CREATE ON DATABASE once admin schema pre-creation is active.
+	var adopted, hasConnect, hasCreate, hasLoginCreate bool
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM pg_auth_members m
@@ -231,7 +364,12 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 			JOIN pg_roles owner ON owner.oid = a.grantee
 			WHERE d.datname = current_database() AND owner.rolname = $1
 			  AND a.privilege_type = 'CREATE'
-		)`, owner).Scan(&adopted, &hasConnect, &hasCreate); err != nil {
+		), EXISTS (
+			SELECT 1 FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a
+			JOIN pg_roles login ON login.oid = a.grantee
+			WHERE d.datname = current_database() AND login.rolname = $2
+			  AND a.privilege_type = 'CREATE'
+		)`, owner, login).Scan(&adopted, &hasConnect, &hasCreate, &hasLoginCreate); err != nil {
 		return err
 	}
 	if !adopted {
@@ -247,6 +385,11 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 		}
 		if hasCreate {
 			if err := exec("REVOKE CREATE ON DATABASE " + ident(db) + " FROM " + ident(owner)); err != nil {
+				return err
+			}
+		}
+		if hasLoginCreate {
+			if err := exec("REVOKE CREATE ON DATABASE " + ident(db) + " FROM " + ident(login)); err != nil {
 				return err
 			}
 		}

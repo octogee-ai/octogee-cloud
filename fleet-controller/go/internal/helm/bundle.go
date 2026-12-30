@@ -110,6 +110,11 @@ const bootFingerprintEnv = "OCTOGEE_VM_BOOT_FINGERPRINT"
 const desktopDir = "/run/octogee/desktop-node-identity"
 const desktopPath = desktopDir + "/identity.json"
 
+func isZeroGSAServiceAccount(email string) bool {
+	trimmed := strings.TrimSpace(email)
+	return trimmed == "" || strings.EqualFold(trimmed, "none")
+}
+
 func (in RuntimeBundleInput) environment(ctx context.Context, c vmContainer) (map[string]string, error) {
 	env := map[string]string{}
 	for _, v := range c.Env {
@@ -173,9 +178,11 @@ func (in RuntimeBundleInput) environment(ctx context.Context, c vmContainer) (ma
 		env["GATEWAY_COMPUTER_CONTROL_URL"] = "http://127.0.0.1:7777"
 		env["GATEWAY_COMPUTER_VNC_URL"] = "ws://127.0.0.1:6080"
 		env["OCTOGEE_DESKTOP_NODE_IDENTITY_PATH"] = desktopPath
-		env["GATEWAY_COMPUTER_SERVICE_ACCOUNT_EMAIL"] = in.ServiceAccountEmail
-		env["GATEWAY_COMPUTER_PROJECT_ID"] = in.ProjectID
-		env["GATEWAY_COMPUTER_INSTANCE_ID"] = ""
+		if !isZeroGSAServiceAccount(in.ServiceAccountEmail) {
+			env["GATEWAY_COMPUTER_SERVICE_ACCOUNT_EMAIL"] = strings.TrimSpace(in.ServiceAccountEmail)
+			env["GATEWAY_COMPUTER_PROJECT_ID"] = in.ProjectID
+			env["GATEWAY_COMPUTER_INSTANCE_ID"] = ""
+		}
 	}
 	if in.HomeStorageID != "" {
 		env["OCTOGEE_HOME_STORAGE_ID"] = in.HomeStorageID
@@ -213,8 +220,9 @@ func splitVMImage(image string) (string, string) {
 }
 func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered string) (map[string]any, error) {
 	o := in.Options
+	zeroGSA := isZeroGSAServiceAccount(in.ServiceAccountEmail)
 	if o.GatewayID == "" || o.Namespace == "" || in.OwnerUID == "" || !runtimeSlug.MatchString(in.BuilderSlug) || in.LeaseID == "" || in.Generation < 1 ||
-		in.APIHost == "" || in.APIPort == "" || in.CACert == "" || in.BridgeIP == "" || in.ServiceAccountEmail == "" || in.ProjectID == "" || in.RenderedAt <= 0 ||
+		in.APIHost == "" || in.APIPort == "" || in.CACert == "" || in.BridgeIP == "" || strings.EqualFold(strings.TrimSpace(in.ServiceAccountEmail), "default") || in.ProjectID == "" || in.RenderedAt <= 0 ||
 		in.Desktop != "omarchy" && in.Desktop != "x11" || in.HomeStorageID != "" && !storageNumber.MatchString(in.HomeStorageID) || !immutableTagDigestRe.MatchString(o.ImageTag) || !immutableTagDigestRe.MatchString(o.GatewayEdgeImageTag) {
 		return nil, errors.New("invalid VM deployment identity")
 	}
@@ -240,7 +248,9 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 				if source.Token == nil {
 					continue
 				}
-				if source.Token.Audience == "" {
+				if zeroGSA {
+					item["kind"] = "emptyDir"
+				} else if source.Token.Audience == "" {
 					item["kind"] = "kubernetesApi"
 				} else {
 					item["kind"] = "identityToken"
