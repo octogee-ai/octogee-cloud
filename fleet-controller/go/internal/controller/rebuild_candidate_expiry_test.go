@@ -669,6 +669,12 @@ func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
 	if len(vm.deletedVMs) != 1 || len(vm.erasedDisks) != 1 {
 		t.Fatal("expected both resources gone before final retry")
 	}
+	setDeletion("changed-after-disk")
+	failed = advance(retry(failed), "failed", "rebuild candidate")
+	if len(vm.deletedVMs) != 1 || len(vm.erasedDisks) != 1 {
+		t.Fatal("stale retry repeated deletion")
+	}
+	setDeletion(plan.DeletionID)
 	advance(retry(failed), "succeeded", "")
 	if len(vm.deletedVMs) != 1 || vm.deletedVMs[0] != "us-central1-b/octogee-computer-test-rebuild-exp10" || len(vm.erasedDisks) != 1 || vm.erasedDisks[0] != disk["source"] {
 		t.Fatal("expected only the candidate VM and its disk to be removed")
