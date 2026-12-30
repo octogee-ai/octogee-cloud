@@ -1378,6 +1378,31 @@ func TestNativeTurnAttestsOnlyTheCurrentMattermostRun(t *testing.T) {
 						t.Fatalf("expired retry: %d", status)
 					}
 				})
+				t.Run("escalated lost acknowledgement", func(t *testing.T) {
+					isolate(t)
+					send(fields{"runId": "first"})
+					body := fields{"agentId": activityAgent, "turnId": mainID, "taintClass": coreturncap.TaintUntrustedExternal}
+					req := httptest.NewRequest(http.MethodPost, "/taint", bytes.NewReader(canonical(body)))
+					req.RemoteAddr = "127.0.0.1:5522"
+					req.Header.Set("Authorization", "Bearer test-token")
+					w := httptest.NewRecorder()
+					turncap.NewLoopbackHandler(turncap.HandlerDeps{Registry: reg, GatewayToken: "test-token"}).ServeHTTP(w, req)
+					if w.Code != http.StatusOK {
+						t.Fatalf("taint status %d", w.Code)
+					}
+					run := fields{"runId": "second"}
+					_ = post(run, "test-token")
+					for attempt := 0; attempt < 2; attempt++ {
+						if attempt > 0 {
+							if status := post(run, "test-token"); status != http.StatusNoContent {
+								t.Fatalf("retry after escalation: %d", status)
+							}
+						}
+						if claims, ok := lookup(run); !ok || claims.ActorUID != "u-owner" || claims.TaintClass != coreturncap.TaintUntrustedExternal {
+							t.Fatalf("attempt %d lost inherited taint: %+v", attempt, claims)
+						}
+					}
+				})
 				t.Run("actor lookup", func(t *testing.T) {
 					fixture := isolate(t)
 					broker := proxy.cfg.RuntimeBroker.(*HTTPRuntimeBroker)
@@ -1410,6 +1435,23 @@ func TestNativeTurnAttestsOnlyTheCurrentMattermostRun(t *testing.T) {
 								t.Fatal("failed lookup claimed a receipt")
 							}
 						}
+					}
+					// The conventional activity path historically permits only an
+					// external identity during an outage, without a native grant.
+					broker.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						if strings.HasSuffix(req.URL.Path, "/activity/user-by-mm") {
+							return nil, context.DeadlineExceeded
+						}
+						return http.DefaultTransport.RoundTrip(req)
+					})}
+					if status, body := postActivity(t, proxy, startWith(fields{"runId": "conventional-outage", "inputPostId": answerID})); status != http.StatusCreated {
+						t.Fatalf("conventional start: %d %v", status, body)
+					}
+					if _, claims, err := reg.MintForTurnRun(activityAgent, ch, mainID, "conventional-outage"); err != nil || claims.ActorUID != "mm:"+foreignID || claims.IsOwner || claims.TaintClass != coreturncap.TaintUntrustedExternal {
+						t.Fatalf("conventional fallback: %+v %v", claims, err)
+					}
+					if _, ok := lookup(fields{"runId": "conventional-outage", "senderId": foreignID}); ok {
+						t.Fatal("conventional outage issued native access")
 					}
 					broker.client = nil
 					if status, body := postActivity(t, proxy, startWith(fields{"runId": "uid-lookup", "inputPostId": answerID})); status != http.StatusCreated {

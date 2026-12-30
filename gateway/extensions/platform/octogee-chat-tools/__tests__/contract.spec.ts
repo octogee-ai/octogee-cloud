@@ -471,6 +471,97 @@ describe("verified Mattermost run relay", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps a resumed verification alive across the previous attempt deadline", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch, starter } = await setup();
+    const old = Promise.withResolvers<{ authorized: true }>();
+    sessionContext.read.mockReturnValueOnce(old.promise);
+    const first = start({}, ctx);
+    const lifecycle = (phase: string) => emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase } });
+    lifecycle("error");
+    old.resolve({ authorized: true });
+    await first;
+    await vi.advanceTimersByTimeAsync(14_500);
+    const fresh = Promise.withResolvers<{ authorized: true }>();
+    sessionContext.read.mockReturnValueOnce(fresh.promise);
+    const retry = start({}, ctx);
+    lifecycle("start");
+    await vi.advanceTimersByTimeAsync(1_000);
+    fresh.resolve({ authorized: true });
+    await retry;
+    expect(starter()).toBe(senderId);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await service.stop();
+  });
+
+  it("keeps abort authoritative between lifecycle restart and the fresh hook", async () => {
+    const { start, emit, service, fetch, starter } = await setup();
+    const pending = start({}, ctx);
+    for (const phase of ["error", "start", "abort"]) {
+      emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase } });
+    }
+    await pending;
+    await start({}, ctx);
+    expect(starter()).toBeNull();
+    await service.stop();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("suppresses implicit attribution for overflow until that untracked run ends", async () => {
+    const { start, emit, service, origin } = await setup();
+    const other = "m".repeat(26);
+    const otherSession = sessionKey.replace(channel, other);
+    const partial = { ...ctx, channelContext: undefined };
+    await start({}, partial);
+    for (let i = 0; i < 1023; i++) {
+      await start({}, { ...partial, sessionKey: otherSession, chatId: other, runId: "filler" + i });
+    }
+    await start({}, { ...partial, runId: "overflow" });
+    expect(origin(sessionKey)).toEqual({ starterMmUserId: null });
+    expect(origin(sessionKey, ctx.runId)).toEqual({ runId: ctx.runId, starterMmUserId: senderId });
+    emit({ sessionKey: otherSession, runId: "filler0", stream: "lifecycle", data: { phase: "end" } });
+    expect(origin(sessionKey)).toEqual({ starterMmUserId: null });
+    emit({ sessionKey, runId: "overflow", stream: "lifecycle", data: { phase: "end" } });
+    expect(origin(sessionKey)).toEqual({ runId: ctx.runId, starterMmUserId: senderId });
+    await service.stop();
+  });
+
+  it("admits a later complete verified context only for the same starter", async () => {
+    const { start, service, fetch, starter } = await setup();
+    await start({ senderId }, { ...ctx, senderId: undefined });
+    expect(starter()).toBe(senderId);
+    await start({}, { ...ctx, senderId: "x".repeat(26) });
+    await start({}, { ...ctx, channelContext: undefined });
+    expect(fetch).not.toHaveBeenCalled();
+    await start({}, ctx);
+    await start({}, ctx);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toMatchObject({ phase: "started", senderId, inputPostId: root });
+    await service.stop();
+  });
+
+  it.each(["active", "aborted"])("coalesces progress during an in-flight renewal retry when %s", async state => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch } = await setup();
+    await start({}, ctx);
+    const progress = () => emit({ sessionKey, runId: ctx.runId, stream: "tool", data: { phase: "update" } });
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    const retry = Promise.withResolvers<Response>();
+    fetch.mockRejectedValueOnce(new Error("offline")).mockReturnValueOnce(retry.promise);
+    progress();
+    await vi.advanceTimersByTimeAsync(5_000);
+    progress();
+    progress();
+    if (state === "aborted") emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "abort" } });
+    retry.resolve(new Response(null, { status: 503 }));
+    await vi.advanceTimersByTimeAsync(4_999);
+    const count = () => fetch.mock.calls.filter(([, req]) => JSON.parse(String(req?.body)).phase === "touch").length;
+    expect(count()).toBe(2);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(count()).toBe(state === "active" ? 3 : 2);
+    await service.stop();
+  });
+
   it("waits for the in-flight terminal acknowledgement before stopping", async () => {
     const { start, emit, service, fetch } = await setup();
     await start({}, ctx);

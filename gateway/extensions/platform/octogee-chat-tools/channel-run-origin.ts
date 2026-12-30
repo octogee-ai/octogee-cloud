@@ -71,6 +71,20 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
   const closing = new Map<string, Promise<void>>();
   const closed = new Set<string>();
   const pending = new Set<PendingCheck>();
+  // Overflow rows can only suppress implicit attribution. They never provide
+  // a sender or a grant. Even this index is bounded under sustained overload.
+  const omitted = new Map<string, string>();
+  let saturated = false;
+
+  function atCapacity(runId: string, sessionKey: string) {
+    if (omitted.has(runId)) return true;
+    if (live.size + closing.size < MAX_RUNS) return false;
+    if (CHANNEL_SESSION.test(sessionKey)) {
+      if (omitted.size < MAX_RUNS) omitted.set(runId, sessionKey);
+      else saturated = true;
+    }
+    return true;
+  }
 
   function cancelPending(runId: string, sessionKey?: string, graceOnly = false) {
     const before = pending.size;
@@ -87,7 +101,10 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
     const run = live.get(runId);
     if (run && sessionKey && run.sessionKey !== sessionKey) return;
     const cancelled = cancelPending(runId, sessionKey);
-    if (!run && !cancelled) return;
+    const skipped = omitted.get(runId);
+    if (skipped && sessionKey && skipped !== sessionKey) return;
+    if (!run && !cancelled && !skipped) return;
+    omitted.delete(runId);
     // Block late hooks before removing the starter, including while Edge is
     // still acknowledging revocation. Edge retains its own one-time receipt.
     closed.add(runId);
@@ -107,11 +124,18 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
       run.grace ??= setTimeout(() => finish(runId, sessionKey), ERROR_GRACE_MS).unref();
       return;
     }
-    // Verification of this attempt must not register anything, but keep its
-    // identity until abort, grace expiry or a fresh successful verification.
+    deferPending(runId, sessionKey, false);
+  }
+
+  function deferPending(runId: string, sessionKey: string | undefined, restarted: boolean) {
+    // Restart retires the failed attempt's grace deadline, leaving a marker
+    // for aborts until the new hook verifies. Never invalidate the new read.
     for (const check of pending) {
       if (check.runId !== runId || (sessionKey && sessionKey !== check.sessionKey)) continue;
-      check.grace ??= setTimeout(() => finish(runId, sessionKey), ERROR_GRACE_MS).unref();
+      if (restarted && !check.grace) continue;
+      clearTimeout(check.grace);
+      const timeout = restarted ? ORIGIN_IDLE_MS : ERROR_GRACE_MS;
+      check.grace = setTimeout(() => finish(runId, sessionKey), timeout).unref();
     }
   }
 
@@ -122,7 +146,10 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
     if (typeof phase === "string" && TERMINAL.has(phase)) {
       return transientError(data) ? deferError(runId, sessionKey, run) : finish(runId, sessionKey);
     }
-    if (!run) return;
+    if (!run) {
+      if (phase === "start") deferPending(runId, sessionKey, true);
+      return;
+    }
     run.idle.refresh();
     if (phase === "start") resume(run);
     if (!run.grace) run.turn?.touch();
@@ -138,8 +165,9 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
       if (!sameRun(run, ctx, starter)) return;
       run.idle.refresh();
       resume(run);
+      run.turn ??= createNativeTurn(ctx, logger);
     } else {
-      if (live.size + closing.size >= MAX_RUNS) return;
+      if (atCapacity(runId, sessionKey)) return;
       // Event-only senders can identify the original run for channel control,
       // but cannot supply missing identity to a native turn.
       const turn = createNativeTurn(ctx, logger);
@@ -157,6 +185,8 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
       const run = live.get(runId);
       return run?.sessionKey === sessionKey ? { runId, starterMmUserId: run.starter } : undefined;
     }
+    if (saturated) return;
+    for (const skipped of omitted.values()) if (skipped === sessionKey) return;
     let only;
     for (const [id, run] of live) {
       if (run.sessionKey !== sessionKey || run.grace) continue;
@@ -182,6 +212,8 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
     async stop() {
       for (const check of pending) clearTimeout(check.grace);
       pending.clear();
+      omitted.clear();
+      saturated = false;
       for (const runId of live.keys()) finish(runId);
       await Promise.all(closing.values());
     },

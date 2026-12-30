@@ -279,9 +279,11 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 	if !nativeID.MatchString(senderMM) {
 		return
 	}
-	if rec, err := w.humanTurn(senderMM); err == nil {
-		_ = reg.RecordTurn(rec)
-	}
+	// Conventional activity has already committed its receipt. Retain its
+	// restricted external fallback on lookup failure. Native starts must
+	// instead retry the lookup before claiming their receipt.
+	rec, _ := w.humanTurn(senderMM)
+	_ = reg.RecordTurn(rec)
 }
 
 func (w *activityWriter) humanTurn(senderMM string) (turncap.TurnRecord, error) {
@@ -289,14 +291,13 @@ func (w *activityWriter) humanTurn(senderMM string) (turncap.TurnRecord, error) 
 		WorkspaceID: w.slug, AgentID: field(w.ref, "agentId"), ActorMattermostUserID: senderMM,
 		ChannelID: w.channel, TurnID: w.main, RunID: field(w.ref, "runId"),
 	}
+	var lookupErr error
 	if w.ownerMM != "" && senderMM == w.ownerMM && w.ownerUID != "" {
 		rec.ActorUID = w.ownerUID
 	} else if w.broker != nil {
 		uid, ok, err := w.broker.ResolveOctogeeUIDByMMUser(w.ctx, senderMM)
-		if err != nil {
-			return turncap.TurnRecord{}, err
-		}
-		if ok {
+		lookupErr = err
+		if err == nil && ok {
 			rec.ActorUID = uid
 		}
 	}
@@ -310,7 +311,7 @@ func (w *activityWriter) humanTurn(senderMM string) (turncap.TurnRecord, error) 
 	default:
 		rec.TaintClass = coreturncap.TaintCollaborator
 	}
-	return rec, nil
+	return rec, lookupErr
 }
 
 func (w *activityWriter) touchAttestedTurn(reg *turncap.Registry) {

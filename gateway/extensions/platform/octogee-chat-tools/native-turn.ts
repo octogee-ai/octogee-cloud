@@ -98,6 +98,7 @@ function relay(turn: Turn, logger?: Logger) {
   let acknowledged: number | undefined;
   let renewal: NodeJS.Timeout | undefined;
   let renewing = false;
+  let progressDuringRenewal = false;
   let retryAfter = 0;
   let paused = false;
   const idle = setTimeout(() => { void finish(); }, IDLE_MS).unref();
@@ -114,6 +115,7 @@ function relay(turn: Turn, logger?: Logger) {
 
   function pause() {
     paused = true;
+    progressDuringRenewal = false;
     clearTimeout(renewal);
     renewal = undefined;
   }
@@ -137,13 +139,14 @@ function relay(turn: Turn, logger?: Logger) {
     renewal = undefined;
     if (paused || renewing || acknowledged === undefined) return;
     renewing = true;
+    progressDuringRenewal = false;
     if (await send(turn, "touch", 2_500, logger)) {
       acknowledge();
     } else {
       retryAfter = performance.now() + TOUCH_RETRY_MS;
       // A single retry covers brief outages even if the tool goes quiet.
       // Further attempts need new progress, and cannot revive an expired grant.
-      if (!retry && !paused && retryAfter < acknowledged + IDLE_MS) {
+      if ((!retry || progressDuringRenewal) && !paused && retryAfter < acknowledged + IDLE_MS) {
         renewal = setTimeout(() => { void renew(true); }, TOUCH_RETRY_MS).unref();
       }
     }
@@ -154,7 +157,11 @@ function relay(turn: Turn, logger?: Logger) {
   function touch() {
     if (finished) return;
     paused = false;
-    if (renewing || renewal || acknowledged === undefined) return;
+    if (renewing) {
+      progressDuringRenewal = true;
+      return;
+    }
+    if (renewal || acknowledged === undefined) return;
     const now = performance.now();
     if (now - acknowledged < 1_000) return;
     const due = Math.max(acknowledged + TOUCH_INTERVAL_MS, retryAfter);

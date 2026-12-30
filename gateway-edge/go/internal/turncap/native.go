@@ -64,7 +64,14 @@ func (r *Registry) HasActiveNativeRun(rec TurnRecord) bool {
 		return false
 	}
 	entry := slot.runs[rec.RunID]
-	return entry != nil && rec.NativeSessionKey != "" && entry.record == rec && entry.nativeExpiresAt.After(r.now())
+	if entry == nil || rec.NativeSessionKey == "" || !entry.nativeExpiresAt.After(r.now()) {
+		return false
+	}
+	// A sibling may already have escalated the slot. Compare the retry's
+	// local copy at that higher taint, never changing the live grant.
+	taint, err := coreturncap.EscalateTaint(rec.TaintClass, entry.record.TaintClass)
+	rec.TaintClass = taint
+	return err == nil && entry.record == rec
 }
 
 // TouchNativeRun never creates a grant, renews a sibling lookup, or extends
