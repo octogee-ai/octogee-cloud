@@ -31,17 +31,19 @@ var (
 // TurnRecord holds gateway-edge-attested turn metadata.
 // Fields must originate solely from trusted gateway-edge ingress or broker attestation.
 type TurnRecord struct {
-	WorkspaceID           string
-	AgentID               string
-	ActorUID              string
-	ActorMattermostUserID string
-	IsOwner               bool
-	ChannelID             string
-	TurnID                string
-	RunID                 string
-	NativeSessionKey      string
-	NativeInputPostID     string
-	TaintClass            coreturncap.TaintClass
+	WorkspaceID             string
+	AgentID                 string
+	ActorUID                string
+	ActorMattermostUserID   string
+	IsOwner                 bool
+	ChannelID               string
+	TurnID                  string
+	RunID                   string
+	NativeSessionKey        string
+	NativeInputPostID       string
+	FailedLookupSessionKey  string
+	FailedLookupInputPostID string
+	TaintClass              coreturncap.TaintClass
 }
 
 // RegistryConfig configures an in-memory bounded TurnRegistry.
@@ -238,13 +240,15 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 		inheritedTaint = slot.escalatedTaint
 		if existing, ok := slot.runs[rec.RunID]; ok {
 			if existing.record.WorkspaceID != rec.WorkspaceID ||
-				existing.record.ActorUID != rec.ActorUID ||
 				existing.record.ChannelID != rec.ChannelID ||
 				existing.record.IsOwner != rec.IsOwner {
 				return ErrTurnConflict
 			}
 			if (existing.record.NativeSessionKey != "" || rec.NativeSessionKey != "") && existing.record.ActorMattermostUserID != rec.ActorMattermostUserID ||
 				existing.record.NativeSessionKey != "" && rec.NativeSessionKey != "" && (existing.record.NativeSessionKey != rec.NativeSessionKey || existing.record.NativeInputPostID != rec.NativeInputPostID) {
+				return ErrTurnConflict
+			}
+			if existing.record.ActorUID != rec.ActorUID && !matchesFailedLookup(existing.record, rec) && !matchesFailedLookup(rec, existing.record) {
 				return ErrTurnConflict
 			}
 			escalated, err := coreturncap.EscalateTaint(existing.record.TaintClass, rec.TaintClass)
@@ -256,7 +260,11 @@ func (r *Registry) RecordTurn(rec TurnRecord) error {
 					escalated = merged
 				}
 			}
+			if rec.FailedLookupSessionKey == "" {
+				existing.record.FailedLookupSessionKey, existing.record.FailedLookupInputPostID = "", ""
+			}
 			if rec.NativeSessionKey != "" {
+				existing.record.ActorUID = rec.ActorUID
 				existing.record.NativeSessionKey, existing.record.NativeInputPostID = rec.NativeSessionKey, rec.NativeInputPostID
 				existing.nativeExpiresAt = now.Add(r.ttl)
 			} else {

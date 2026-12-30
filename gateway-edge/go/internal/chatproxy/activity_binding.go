@@ -2,6 +2,7 @@ package chatproxy
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"regexp"
 	"strings"
@@ -282,7 +283,17 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 	// Conventional activity has already committed its receipt. Retain its
 	// restricted external fallback on lookup failure. Native starts must
 	// instead retry the lookup before claiming their receipt.
-	rec, _ := w.humanTurn(senderMM)
+	rec, err := w.humanTurn(senderMM)
+	// Only transient lookup failures on verified human inputs can later
+	// reconcile with a native grant. Denials and true misses stay external.
+	var brokerErr *BrokerError
+	if err != nil && origin == "human" && (!errors.As(err, &brokerErr) || brokerErr.Status >= 500) {
+		rec.FailedLookupSessionKey = field(w.ref, "sessionKey")
+		rec.FailedLookupInputPostID = field(w.ref, "inputPostId")
+		if rec.FailedLookupInputPostID == "" {
+			rec.FailedLookupInputPostID = w.main
+		}
+	}
 	_ = reg.RecordTurn(rec)
 }
 

@@ -43,14 +43,24 @@ const RECENT_TERMINALS = 4 * MAX_RUNS;
 
 interface ChannelRun {
   sessionKey: string;
-  starter: string;
+  // Capacity overflow uses the same lifecycle without a sender or grant.
+  starter?: string;
   idle: NodeJS.Timeout;
   turn?: ReturnType<typeof createNativeTurn>;
   grace?: NodeJS.Timeout;
 }
 
 function sameRun(run: ChannelRun, ctx: RunContext, starter: string) {
-  return run.sessionKey === ctx.sessionKey && run.starter === starter && (!run.turn || run.turn.matches(ctx));
+  if (run.sessionKey !== ctx.sessionKey) return false;
+  return !run.starter || (run.starter === starter && (!run.turn || run.turn.matches(ctx)));
+}
+
+function runIdentity(ctx: RunContext, eventSenderId?: unknown) {
+  const { runId, sessionKey } = ctx;
+  const starter = ctx.senderId ?? eventSenderId;
+  if (!validRunId(runId) || typeof sessionKey !== "string" ||
+      typeof starter !== "string" || !MATTERMOST_USER.test(starter)) return;
+  return { runId, sessionKey, starter };
 }
 
 function resume(run: ChannelRun) {
@@ -71,19 +81,13 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
   const closing = new Map<string, Promise<void>>();
   const closed = new Set<string>();
   const pending = new Set<PendingCheck>();
-  // Overflow rows can only suppress implicit attribution. They never provide
-  // a sender or a grant. Even this index is bounded under sustained overload.
-  const omitted = new Map<string, string>();
-  let saturated = false;
+  let attributed = 0;
+  let suppressUntil = 0;
 
-  function atCapacity(runId: string, sessionKey: string) {
-    if (omitted.has(runId)) return true;
-    if (live.size + closing.size < MAX_RUNS) return false;
-    if (CHANNEL_SESSION.test(sessionKey)) {
-      if (omitted.size < MAX_RUNS) omitted.set(runId, sessionKey);
-      else saturated = true;
-    }
-    return true;
+  function suppressImplicit() {
+    // No more room even for a suppression-only row. Fail closed for the
+    // lifetime of an unidentified run, without retaining unbounded IDs.
+    suppressUntil = performance.now() + ORIGIN_IDLE_MS;
   }
 
   function cancelPending(runId: string, sessionKey?: string, graceOnly = false) {
@@ -101,16 +105,14 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
     const run = live.get(runId);
     if (run && sessionKey && run.sessionKey !== sessionKey) return;
     const cancelled = cancelPending(runId, sessionKey);
-    const skipped = omitted.get(runId);
-    if (skipped && sessionKey && skipped !== sessionKey) return;
-    if (!run && !cancelled && !skipped) return;
-    omitted.delete(runId);
+    if (!run && !cancelled) return;
     // Block late hooks before removing the starter, including while Edge is
     // still acknowledging revocation. Edge retains its own one-time receipt.
     closed.add(runId);
     if (closed.size > RECENT_TERMINALS) closed.delete(closed.keys().next().value!);
     if (!run) return;
     live.delete(runId);
+    if (run.starter) attributed--;
     clearTimeout(run.idle);
     clearTimeout(run.grace);
     const done = run.turn?.finish();
@@ -155,42 +157,45 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
     if (!run.grace) run.turn?.touch();
   }
 
-  function verified(ctx: RunContext, deadline: number, eventSenderId?: unknown) {
-    const { runId, sessionKey } = ctx;
-    const starter = ctx.senderId ?? eventSenderId;
-    if (!validRunId(runId) || typeof sessionKey !== "string" || typeof starter !== "string" ||
-        !MATTERMOST_USER.test(starter) || closed.has(runId) || closing.has(runId)) return;
-    let run = live.get(runId);
-    if (run) {
-      if (!sameRun(run, ctx, starter)) return;
-      run.idle.refresh();
-      resume(run);
-      run.turn ??= createNativeTurn(ctx, logger);
-    } else {
-      if (atCapacity(runId, sessionKey)) return;
-      // Event-only senders can identify the original run for channel control,
-      // but cannot supply missing identity to a native turn.
-      const turn = createNativeTurn(ctx, logger);
-      if (!turn && !CHANNEL_SESSION.test(sessionKey)) return;
-      const idle = setTimeout(() => finish(runId, sessionKey), ORIGIN_IDLE_MS).unref();
-      run = { sessionKey, starter, idle, turn };
-      cancelPending(runId, sessionKey, true);
-      live.set(runId, run);
-    }
+  function admit(ctx: RunContext, runId: string, sessionKey: string, starter: string, overflow: boolean) {
+    const omitted = overflow || attributed + closing.size >= MAX_RUNS;
+    // Event-only senders can identify the original run for channel control,
+    // but cannot supply missing identity to a native turn.
+    const turn = omitted ? undefined : createNativeTurn(ctx, logger);
+    if (!turn && !CHANNEL_SESSION.test(sessionKey)) return;
+    if (omitted && live.size - attributed >= MAX_RUNS) return suppressImplicit();
+    const idle = setTimeout(() => finish(runId, sessionKey), ORIGIN_IDLE_MS).unref();
+    const run = { sessionKey, starter: omitted ? undefined : starter, idle, turn };
+    if (run.starter) attributed++;
+    cancelPending(runId, sessionKey, true);
+    live.set(runId, run);
+    return run;
+  }
+
+  function verified(ctx: RunContext, deadline: number, overflow: boolean, eventSenderId?: unknown) {
+    const identity = runIdentity(ctx, eventSenderId);
+    if (!identity || closed.has(identity.runId) || closing.has(identity.runId)) return;
+    const { runId, sessionKey, starter } = identity;
+    const run = live.get(runId);
+    if (!run) return admit(ctx, runId, sessionKey, starter, overflow)?.turn?.start(deadline);
+    if (!sameRun(run, ctx, starter) || (overflow && run.starter)) return;
+    run.idle.refresh();
+    resume(run);
+    if (!run.starter) return;
+    run.turn ??= createNativeTurn(ctx, logger);
     return run.turn?.start(deadline);
   }
 
   function origin(sessionKey: string, runId?: string) {
     if (runId) {
       const run = live.get(runId);
-      return run?.sessionKey === sessionKey ? { runId, starterMmUserId: run.starter } : undefined;
+      return run?.sessionKey === sessionKey && run.starter ? { runId, starterMmUserId: run.starter } : undefined;
     }
-    if (saturated) return;
-    for (const skipped of omitted.values()) if (skipped === sessionKey) return;
+    if (performance.now() < suppressUntil) return;
     let only;
     for (const [id, run] of live) {
       if (run.sessionKey !== sessionKey || run.grace) continue;
-      if (only) return;
+      if (!run.starter || only) return;
       only = { runId: id, starterMmUserId: run.starter };
     }
     return only;
@@ -200,11 +205,15 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
     origin,
     event,
     prepare(ctx: RunContext, deadline: number, eventSenderId?: unknown) {
+      if (!validRunId(ctx.runId) || closed.has(ctx.runId)) return;
+      // The second tier holds only cancellation checks for overflow rows.
+      const overflow = pending.size >= MAX_RUNS;
+      if (pending.size >= MAX_RUNS * 2) return { verified: suppressImplicit, release() {} };
       const check: PendingCheck = { runId: ctx.runId, sessionKey: ctx.sessionKey };
-      if (pending.size < MAX_RUNS && validRunId(ctx.runId) && !closed.has(ctx.runId)) pending.add(check);
+      pending.add(check);
       return {
         verified() {
-          if (!check.grace && pending.delete(check)) return verified(ctx, deadline, eventSenderId);
+          if (!check.grace && pending.delete(check)) return verified(ctx, deadline, overflow, eventSenderId);
         },
         release() { if (!check.grace) pending.delete(check); },
       };
@@ -212,8 +221,7 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
     async stop() {
       for (const check of pending) clearTimeout(check.grace);
       pending.clear();
-      omitted.clear();
-      saturated = false;
+      suppressUntil = 0;
       for (const runId of live.keys()) finish(runId);
       await Promise.all(closing.values());
     },

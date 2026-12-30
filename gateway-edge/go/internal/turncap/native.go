@@ -1,6 +1,7 @@
 package turncap
 
 import (
+	"strings"
 	"time"
 
 	coreturncap "github.com/octogee-ai/octogee-cloud/core/go/turncap"
@@ -47,6 +48,17 @@ func (r *Registry) ConsumeNativeStart(rec TurnRecord, proof string) bool {
 	}
 	delete(r.pendingNative, key)
 	return true
+}
+
+// RecordTurn has already pinned the workspace, agent, channel, turn, run,
+// sender and owner flag. Only a resolved native collaborator can replace
+// a transient conventional fallback, and both keep the stricter taint.
+func matchesFailedLookup(fallback, native TurnRecord) bool {
+	return !native.IsOwner && !strings.HasPrefix(native.ActorUID, "mm:") &&
+		native.NativeSessionKey != "" && native.NativeInputPostID != "" &&
+		fallback.NativeSessionKey == "" && fallback.TaintClass == coreturncap.TaintUntrustedExternal &&
+		fallback.ActorUID == "mm:"+native.ActorMattermostUserID &&
+		fallback.FailedLookupSessionKey == native.NativeSessionKey && fallback.FailedLookupInputPostID == native.NativeInputPostID
 }
 
 func sameNativeRun(a, b TurnRecord) bool {

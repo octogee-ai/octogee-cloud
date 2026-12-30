@@ -1346,10 +1346,10 @@ func TestNativeTurnAttestsOnlyTheCurrentMattermostRun(t *testing.T) {
 				isolate := func(t *testing.T) *countingActivityFixture {
 					originalProxy, originalRegistry := proxy, reg
 					t.Cleanup(func() { proxy, reg = originalProxy, originalRegistry })
-					trial, fixture, _ := newActivityBindingProxy(t, nil)
+					isolatedProxy, fixture, _ := newActivityBindingProxy(t, nil)
 					fixture.posts[mainID] = f.posts[mainID]
 					fixture.posts[answerID] = f.posts[answerID]
-					proxy, reg = trial, turncap.NewRegistry(cfg)
+					proxy, reg = isolatedProxy, turncap.NewRegistry(cfg)
 					proxy.cfg.TurnRegistry = reg
 					return fixture
 				}
@@ -1403,17 +1403,74 @@ func TestNativeTurnAttestsOnlyTheCurrentMattermostRun(t *testing.T) {
 						}
 					}
 				})
+				userLookupResponse := func(status int) *http.Client {
+					return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						if strings.HasSuffix(req.URL.Path, "/activity/user-by-mm") {
+							return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+						}
+						return http.DefaultTransport.RoundTrip(req)
+					})}
+				}
+				for _, tc := range []struct {
+					name                               string
+					status                             int
+					nativeFirst, wrongSession, allowed bool
+				}{
+					{"native first", http.StatusServiceUnavailable, true, false, true},
+					{"conventional first", http.StatusServiceUnavailable, false, false, true},
+					{"different session", http.StatusServiceUnavailable, false, true, false},
+					{"confirmed external", http.StatusNotFound, false, false, false},
+					{"denied", http.StatusForbidden, false, false, false},
+				} {
+					t.Run("mixed "+tc.name, func(t *testing.T) {
+						isolate(t)
+						broker := proxy.cfg.RuntimeBroker.(*HTTPRuntimeBroker)
+						run := fields{"runId": "mixed", "senderId": foreignID, "inputPostId": answerID}
+						if tc.nativeFirst {
+							send(run)
+						}
+						broker.client = userLookupResponse(tc.status)
+						if !tc.nativeFirst && tc.allowed {
+							if got := post(run, "test-token"); got != http.StatusServiceUnavailable {
+								t.Fatalf("native during outage: %d", got)
+							}
+						}
+						ref := fields{"runId": "mixed", "inputPostId": answerID}
+						if tc.wrongSession {
+							ref["sessionKey"] = session + ":thread:" + mainID
+						}
+						if status, body := postActivity(t, proxy, startWith(ref)); status != http.StatusCreated {
+							t.Fatalf("conventional start: %d %v", status, body)
+						}
+						broker.client = nil
+						if !tc.nativeFirst {
+							code := post(run, "test-token")
+							if (code == http.StatusNoContent) != tc.allowed {
+								t.Fatalf("native after lookup recovered: %d", code)
+							}
+						}
+						expected := "mm:" + foreignID
+						if tc.allowed {
+							expected = "u-collab"
+							if got := post(run, "test-token"); got != http.StatusNoContent {
+								t.Fatalf("lost acknowledgement: %d", got)
+							}
+						}
+						claims, ok := lookup(fields{"runId": "mixed", "senderId": foreignID})
+						if ok != tc.allowed || ok && (claims.ActorUID != expected || claims.IsOwner || claims.TaintClass != coreturncap.TaintUntrustedExternal) {
+							t.Fatalf("native authorization: %+v %t", claims, ok)
+						}
+						if _, claims, err := reg.MintForTurnRun(activityAgent, ch, mainID, "mixed"); err != nil || claims.ActorUID != expected || claims.IsOwner || claims.TaintClass != coreturncap.TaintUntrustedExternal {
+							t.Fatalf("conventional authorization: %+v %v", claims, err)
+						}
+					})
+				}
 				t.Run("actor lookup", func(t *testing.T) {
 					fixture := isolate(t)
 					broker := proxy.cfg.RuntimeBroker.(*HTTPRuntimeBroker)
 					reply := fields{"runId": "uid-lookup", "inputPostId": answerID, "senderId": foreignID}
 					for _, status := range []int{http.StatusServiceUnavailable, http.StatusOK, http.StatusNotFound} {
-						broker.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-							if strings.HasSuffix(req.URL.Path, "/activity/user-by-mm") {
-								return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("{}"))}, nil
-							}
-							return http.DefaultTransport.RoundTrip(req)
-						})}
+						broker.client = userLookupResponse(status)
 						if status == http.StatusNotFound {
 							external := maps.Clone(reply)
 							external["runId"] = "external"

@@ -78,3 +78,89 @@ it("issues run controls only to the same-channel owner or verified starter", asy
   expect(await outcome(other, "steer")).toEqual([true, { allowed: false }]);
   expect(await outcome(owner, "steer", sessionKey.replace(/c{26}$/, "f".repeat(26)))).toEqual([true, { allowed: false }]);
 });
+
+function runCapacityFixture() {
+  const service = vi.fn();
+  const method = vi.fn();
+  const listen = vi.fn();
+  const prepare = registerChannelRunOrigin({
+    runtime: { events: { onAgentEvent: listen } }, registerGatewayMethod: method, registerService: service,
+  } as never, { readRunControl: vi.fn() })!;
+  const lifecycle = service.mock.calls[0][0];
+  lifecycle.start();
+  const emit = listen.mock.calls[0][0];
+  const sessionKey = `agent:alice:mattermost:channel:${"c".repeat(26)}`;
+  const other = `agent:alice:mattermost:channel:${"d".repeat(26)}`;
+  const start = (runId: string, session = sessionKey) =>
+    prepare({ sessionKey: session, runId, senderId: "a".repeat(26) }, 0)!.verified();
+  const event = (runId: string, phase: string, session = sessionKey) =>
+    emit({ runId, sessionKey: session, stream: "lifecycle", data: { phase } });
+  const lookup = (runId?: string) => {
+    const respond = vi.fn();
+    method.mock.calls[0][1]({ params: { sessionKey, runId }, respond });
+    return respond.mock.calls[0][1].runId;
+  };
+  start("first");
+  return { start, event, lookup, prepare, other, stop: () => lifecycle.stop() };
+}
+
+it.each(["error", "idle", "resumed"])("expires omitted channel runs on the normal lifecycle (%s)", async outcome => {
+  vi.useFakeTimers();
+  const { start, event, lookup, other, stop } = runCapacityFixture();
+  try {
+    for (let i = 1; i < 1024; i++) start(String(i), other);
+    start("omitted");
+    expect(lookup()).toBeUndefined();
+    expect(lookup("omitted")).toBeUndefined();
+    if (outcome === "idle") {
+      await vi.advanceTimersByTimeAsync(23 * 60 * 60_000);
+      event("first", "start");
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+    } else {
+      event("omitted", "error");
+      if (outcome === "resumed") event("omitted", "start");
+      await vi.advanceTimersByTimeAsync(15_000);
+      if (outcome === "resumed") {
+        expect(lookup()).toBeUndefined();
+        event("omitted", "end");
+      }
+    }
+    expect(lookup()).toBe("first");
+  } finally {
+    await stop();
+    vi.useRealTimers();
+  }
+});
+
+it("recovers implicit attribution after sustained overload ages out", async () => {
+  vi.useFakeTimers();
+  const { start, event, lookup, other, stop } = runCapacityFixture();
+  try {
+    for (let i = 1; i <= 2048; i++) start(String(i), other);
+    expect(lookup()).toBeUndefined();
+    expect(lookup("first")).toBe("first");
+    for (let i = 1; i <= 2048; i++) event(String(i), "end", other);
+    event("first", "end");
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+    start("current");
+    expect(lookup()).toBe("current");
+  } finally {
+    await stop();
+    vi.useRealTimers();
+  }
+});
+
+it("suppresses implicit attribution for a verified run beyond the pending check limit", async () => {
+  const { start, event, lookup, prepare, other, stop } = runCapacityFixture();
+  try {
+    for (let i = 0; i < 1024; i++) prepare({ sessionKey: other, runId: String(i) }, 0);
+    start("omitted");
+    expect(lookup()).toBeUndefined();
+    expect(lookup("omitted")).toBeUndefined();
+    expect(lookup("first")).toBe("first");
+    event("omitted", "end");
+    expect(lookup()).toBe("first");
+  } finally {
+    await stop();
+  }
+});
