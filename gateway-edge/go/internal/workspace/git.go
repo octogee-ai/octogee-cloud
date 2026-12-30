@@ -182,6 +182,7 @@ type CommitAndPushOptions struct {
 type CommitAndPushResult struct {
 	Committed       bool   `json:"committed"`
 	Pushed          bool   `json:"pushed"`
+	RemoteUpdated   bool   `json:"remoteUpdated,omitempty"`
 	NothingToCommit bool   `json:"nothingToCommit"`
 	Commit          string `json:"commit,omitempty"`
 	PushError       string `json:"pushError,omitempty"`
@@ -1425,6 +1426,8 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 			return CommitAndPushResult{}, gerr
 		}
 	}
+	remoteTip, rerr := runner(ctx, dir, []string{"rev-parse", "--verify", "refs/remotes/origin/" + branch}, "", DefaultGitTimeout)
+	remoteUpdated := committed || rerr != nil || strings.TrimSpace(remoteTip) != headCommit
 	if pushErr := GitPush(ctx, runner, dir, branch, false, headCommit, opts.Repository); pushErr != nil {
 		reason := describeGitError(pushErr)
 		if joinFailure != "" && rejectedAsBehind(pushErr) {
@@ -1445,6 +1448,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 	return CommitAndPushResult{
 		Committed:       committed,
 		Pushed:          true,
+		RemoteUpdated:   remoteUpdated,
 		NothingToCommit: !committed,
 		Commit:          headCommit,
 	}, nil

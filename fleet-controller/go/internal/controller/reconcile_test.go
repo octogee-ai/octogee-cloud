@@ -368,4 +368,39 @@ func TestRecordGatewayConvergenceErrorLogsTransientWaitsAtDebugAndFailuresAtWarn
 	if dbgRow["severity"] != "DEBUG" || dbgRow["gatewayId"] != "gw-wait-pod" || dbgRow["error"] != "waiting for a stable pod set" {
 		t.Fatalf("unexpected DEBUG row: %+v", dbgRow)
 	}
+
+	// Missing VM release prerequisites (empty/unknown chart fingerprint or missing owner)
+	// are configuration/ownership failures, not transient guest waits, so they must log at WARN.
+	ownerUID := "u-owner"
+	for _, tc := range []struct {
+		name    string
+		chartFP string
+		owner   *string
+	}{
+		{"unknown chart fingerprint", "unknown", &ownerUID},
+		{"empty chart fingerprint", "", &ownerUID},
+		{"missing owner", "chart-fp-1", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &deploymentReconciler{chartFP: tc.chartFP}
+			err := d.convergeVMRelease(context.Background(), platformstate.GatewayRoot{
+				GatewayID: "gw-vm-prereq",
+				OwnerUID:  tc.owner,
+			}, nil)
+			if err == nil {
+				t.Fatal("expected prerequisite error from convergeVMRelease")
+			}
+			var out, errBuf bytes.Buffer
+			l := servicelogger.New("glm-controller", servicelogger.WithWriters(&out, &errBuf), servicelogger.WithLevel(servicelogger.LevelInfo))
+			var ids []string
+			recordGatewayConvergenceError(l, &ids, "gw-vm-prereq", "gateway", err)
+			var row map[string]any
+			if uerr := json.Unmarshal(errBuf.Bytes(), &row); uerr != nil {
+				t.Fatalf("expected WARN log for %s, got stderr=%q stdout=%q (%v)", tc.name, errBuf.String(), out.String(), uerr)
+			}
+			if row["severity"] != "WARN" || row["message"] != "gateway convergence failed" || row["gatewayId"] != "gw-vm-prereq" {
+				t.Fatalf("unexpected WARN row for %s: %+v", tc.name, row)
+			}
+		})
+	}
 }

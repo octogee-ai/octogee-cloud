@@ -65,6 +65,7 @@ type PersistResult struct {
 	Deferred            bool `json:"deferred,omitempty"`
 	WorkspaceCheckpoint bool `json:"workspaceCheckpoint,omitempty"`
 	committed           int
+	pushed              int
 }
 
 type CheckpointRecordInput struct {
@@ -128,6 +129,9 @@ type PersistenceService struct {
 
 	agentMu          sync.Mutex
 	agentFingerprint map[string]string
+
+	pendingPushMu sync.Mutex
+	pendingPush   map[string]bool
 }
 
 func NewPersistenceService(deps ProjectPersistenceDeps) *PersistenceService {
@@ -142,6 +146,7 @@ func NewPersistenceService(deps ProjectPersistenceDeps) *PersistenceService {
 		lastAutosave:     make(map[string]autosaveState),
 		uidCache:         make(map[string]string),
 		agentFingerprint: make(map[string]string),
+		pendingPush:      make(map[string]bool),
 	}
 	if s.deps.Runner == nil {
 		s.deps.Runner = workspace.DefaultGitRunner
@@ -184,6 +189,25 @@ func NewPersistenceService(deps ProjectPersistenceDeps) *PersistenceService {
 		s.deps.VerifyPinnedBlobs = s.defaultVerifyPinnedBlobs
 	}
 	return s
+}
+
+func (s *PersistenceService) recordPendingPush(dir string) {
+	key := filepath.Clean(dir)
+	s.pendingPushMu.Lock()
+	if s.pendingPush == nil {
+		s.pendingPush = make(map[string]bool)
+	}
+	s.pendingPush[key] = true
+	s.pendingPushMu.Unlock()
+}
+
+func (s *PersistenceService) consumePushOutcome(dir string, res workspace.CommitAndPushResult) bool {
+	key := filepath.Clean(dir)
+	s.pendingPushMu.Lock()
+	hadPending := s.pendingPush[key]
+	delete(s.pendingPush, key)
+	s.pendingPushMu.Unlock()
+	return res.Committed || res.RemoteUpdated || hadPending
 }
 
 func (s *PersistenceService) brokerBase() string {
@@ -714,6 +738,7 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 			commit          string
 			nothingToCommit bool
 			committed       bool
+			pushed          bool
 			err             error
 		}
 		outcomes := make([]saveOutcome, len(targets))
@@ -799,6 +824,9 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 					return
 				}
 				if !res.Pushed || res.Commit == "" {
+					if res.Committed {
+						s.recordPendingPush(tgt.dir)
+					}
 					reason := res.PushError
 					if reason == "" {
 						reason = tgt.repo.repo
@@ -811,6 +839,7 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 					commit:          res.Commit,
 					nothingToCommit: res.NothingToCommit,
 					committed:       res.Committed,
+					pushed:          s.consumePushOutcome(tgt.dir, res),
 				}
 			}(i, t)
 		}
@@ -819,6 +848,7 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 		commits := make(map[string]string, len(outcomes))
 		allClean := true
 		committed := 0
+		pushed := 0
 		for _, o := range outcomes {
 			if o.err != nil {
 				return PersistResult{}, o.err
@@ -827,7 +857,10 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 			if o.committed {
 				committed++
 			}
-			if !o.nothingToCommit || o.committed {
+			if o.pushed {
+				pushed++
+			}
+			if !o.nothingToCommit || o.committed || o.pushed {
 				allClean = false
 			}
 		}
@@ -892,7 +925,7 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 		if err != nil {
 			return PersistResult{}, err
 		}
-		return PersistResult{Projects: len(projects), committed: committed}, nil
+		return PersistResult{Projects: len(projects), committed: committed, pushed: pushed}, nil
 	})
 }
 
@@ -901,8 +934,8 @@ func (s *PersistenceService) PersistUserProjects(ctx context.Context, root, slug
 		return s.deps.PersistProjectsOverride(ctx, root, slug)
 	}
 	return s.serialize(ctx, root, slug, func() (PersistResult, error) {
-		_, n, committed, err := s.persistProjectsOnce(ctx, root, slug, false)
-		return PersistResult{Projects: n, committed: committed}, err
+		_, n, committed, pushed, err := s.persistProjectsOnce(ctx, root, slug, false)
+		return PersistResult{Projects: n, committed: committed, pushed: pushed}, err
 	})
 }
 
@@ -911,8 +944,8 @@ func (s *PersistenceService) ObserveBuilderWorkspaceCheckpoint(ctx context.Conte
 		return s.deps.ObserveBuilderOverride(ctx, root, slug)
 	}
 	return s.serialize(ctx, root, slug, func() (PersistResult, error) {
-		_, n, committed, err := s.persistProjectsOnce(ctx, root, slug, true)
-		return PersistResult{Projects: n, committed: committed}, err
+		_, n, committed, pushed, err := s.persistProjectsOnce(ctx, root, slug, true)
+		return PersistResult{Projects: n, committed: committed, pushed: pushed}, err
 	})
 }
 
@@ -921,36 +954,37 @@ func (s *PersistenceService) PersistBuilderWorkspaceCheckpoint(ctx context.Conte
 		return s.deps.CheckpointOverride(ctx, root, slug)
 	}
 	res, err := s.serialize(ctx, root, slug, func() (PersistResult, error) {
-		_, n, committed, err := s.persistProjectsOnceStrict(ctx, root, slug)
-		return PersistResult{Projects: n, WorkspaceCheckpoint: true, committed: committed}, err
+		_, n, committed, pushed, err := s.persistProjectsOnceStrict(ctx, root, slug)
+		return PersistResult{Projects: n, WorkspaceCheckpoint: true, committed: committed, pushed: pushed}, err
 	})
 	return res, err
 }
 
-func (s *PersistenceService) persistProjectsOnce(ctx context.Context, root, slug string, observe bool) (PersistenceUser, int, int, error) {
+func (s *PersistenceService) persistProjectsOnce(ctx context.Context, root, slug string, observe bool) (PersistenceUser, int, int, int, error) {
 	return s.runProjectSave(ctx, root, slug, observe, false)
 }
 
-func (s *PersistenceService) persistProjectsOnceStrict(ctx context.Context, root, slug string) (PersistenceUser, int, int, error) {
+func (s *PersistenceService) persistProjectsOnceStrict(ctx context.Context, root, slug string) (PersistenceUser, int, int, int, error) {
 	return s.runProjectSave(ctx, root, slug, true, true)
 }
 
-func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug string, withCheckpoint, requireCheckpoint bool) (_ PersistenceUser, _ int, _ int, err error) {
+func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug string, withCheckpoint, requireCheckpoint bool) (_ PersistenceUser, _ int, _ int, _ int, err error) {
 	user, err := s.deps.ReadUser(ctx, slug)
 	if err != nil {
-		return PersistenceUser{}, 0, 0, err
+		return PersistenceUser{}, 0, 0, 0, err
 	}
 	if user.Slug != slug {
-		return PersistenceUser{}, 0, 0, errors.New("Project persistence owner differs")
+		return PersistenceUser{}, 0, 0, 0, errors.New("Project persistence owner differs")
 	}
 	agentErr := s.saveGithubProjectAgents(ctx, root, slug, user)
 	defer func() { err = errors.Join(err, agentErr) }()
 	projects, err := userProjectCheckouts(user)
 	if err != nil {
-		return PersistenceUser{}, 0, 0, err
+		return PersistenceUser{}, 0, 0, 0, err
 	}
 	commits := make(map[string]string)
 	committed := 0
+	pushed := 0
 	type projCheckout struct {
 		repo    string
 		dir     string
@@ -981,20 +1015,20 @@ func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug stri
 			return nil
 		}
 		if err := assertCurrent(); err != nil {
-			return PersistenceUser{}, 0, 0, err
+			return PersistenceUser{}, 0, 0, 0, err
 		}
 		dir, ok := s.deps.ResolveProject(root, slug, project)
 		if !ok {
-			return PersistenceUser{}, 0, 0, fmt.Errorf("project repository unavailable: %s", project)
+			return PersistenceUser{}, 0, 0, 0, fmt.Errorf("project repository unavailable: %s", project)
 		}
 		isCP := workspace.GithubCheckpointBranch(repo.repo) != ""
 		if !isCP {
 			state, err := workspace.ReadProjectRestoreState(dir, slug, project)
 			if err != nil {
-				return PersistenceUser{}, 0, 0, err
+				return PersistenceUser{}, 0, 0, 0, err
 			}
 			if state == "unrestored" {
-				return PersistenceUser{}, 0, 0, fmt.Errorf("project restore is incomplete: %s", project)
+				return PersistenceUser{}, 0, 0, 0, fmt.Errorf("project restore is incomplete: %s", project)
 			}
 		}
 		res, gerr := s.deps.CommitAndPush(ctx, dir, workspace.CommitAndPushOptions{
@@ -1033,20 +1067,26 @@ func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug stri
 			},
 		})
 		if gerr != nil {
-			return PersistenceUser{}, 0, 0, fmt.Errorf("project %s: %s", project, gerr.Code)
+			return PersistenceUser{}, 0, 0, 0, fmt.Errorf("project %s: %s", project, gerr.Code)
 		}
 		if !res.Pushed {
+			if res.Committed {
+				s.recordPendingPush(dir)
+			}
 			msg := res.PushError
 			if msg == "" {
 				msg = "remote push unconfirmed"
 			}
-			return PersistenceUser{}, 0, 0, fmt.Errorf("project %s: %s", project, msg)
+			return PersistenceUser{}, 0, 0, 0, fmt.Errorf("project %s: %s", project, msg)
 		}
 		if err := assertCurrent(); err != nil {
-			return PersistenceUser{}, 0, 0, err
+			return PersistenceUser{}, 0, 0, 0, err
 		}
 		if res.Committed {
 			committed++
+		}
+		if s.consumePushOutcome(dir, res) {
+			pushed++
 		}
 		if withCheckpoint {
 			trusted := s.deps.TrustedGitea(dir, repo.repo)
@@ -1137,14 +1177,14 @@ func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug stri
 		}()
 		if pubErr != nil {
 			if requireCheckpoint {
-				return PersistenceUser{}, 0, 0, pubErr
+				return PersistenceUser{}, 0, 0, 0, pubErr
 			}
 			if s.deps.Logger != nil {
 				s.deps.Logger.Warn("Builder workspace checkpoint unavailable after project save", map[string]any{"error": pubErr.Error()})
 			}
 		}
 	}
-	return user, len(projects), committed, nil
+	return user, len(projects), committed, pushed, nil
 }
 
 func NewProjectPersistenceHandler(svc *PersistenceService) http.Handler {
@@ -1232,11 +1272,12 @@ func NewProjectPersistenceHandler(svc *PersistenceService) http.Handler {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Workspace remote save failed; local work retained"})
 				return
 			}
-			if svc.deps.Logger != nil && res.committed > 0 {
+			if svc.deps.Logger != nil && (res.committed > 0 || res.pushed > 0) {
 				svc.deps.Logger.Info("project flush persisted changes", logging.Fields{
 					"slug":      slug,
 					"projects":  res.Projects,
 					"committed": res.committed,
+					"pushed":    res.pushed,
 				})
 			}
 			writeJSON(w, http.StatusOK, res)

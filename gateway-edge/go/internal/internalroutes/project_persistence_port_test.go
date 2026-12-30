@@ -278,8 +278,67 @@ func TestProjectFlushLogsInfoOnlyWhenChangesPersisted(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &row); err != nil {
 		t.Fatalf("expected structured INFO log on dirty flush, got %q (%v)", stdout.String(), err)
 	}
-	if row["severity"] != "INFO" || row["slug"] != "builder" || row["projects"] != float64(1) || row["committed"] != float64(1) {
+	if row["severity"] != "INFO" || row["slug"] != "builder" || row["projects"] != float64(1) || row["committed"] != float64(1) || row["pushed"] != float64(1) {
 		t.Fatalf("unexpected dirty flush log row: %+v", row)
+	}
+
+	// Failed push after local commit followed by a clean retry that pushes the pending commit
+	// must emit INFO on the recovery pass, and stay silent on the next clean pass.
+	stdout.Reset()
+	stderr.Reset()
+	p.commit = func(string, workspace.CommitAndPushOptions) (workspace.CommitAndPushResult, *workspace.GitError) {
+		return workspace.CommitAndPushResult{Committed: true, Pushed: false, PushError: "remote unavailable", Commit: siteCommit}, nil
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("failed push flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("expected zero INFO logs on failed push flush, got stdout=%q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	p.commit = func(string, workspace.CommitAndPushOptions) (workspace.CommitAndPushResult, *workspace.GitError) {
+		return workspace.CommitAndPushResult{Committed: false, NothingToCommit: true, Pushed: true, Commit: siteCommit}, nil
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusOK {
+		t.Fatalf("retry push flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("unexpected stderr on retry push flush: %q", stderr.String())
+	}
+	var retryRow map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &retryRow); err != nil {
+		t.Fatalf("expected structured INFO log on push-recovery flush, got %q (%v)", stdout.String(), err)
+	}
+	if retryRow["severity"] != "INFO" || retryRow["slug"] != "builder" || retryRow["projects"] != float64(1) || retryRow["committed"] != float64(0) || retryRow["pushed"] != float64(1) {
+		t.Fatalf("unexpected push-recovery flush log row: %+v", retryRow)
+	}
+
+	// Next clean pass after recovery must stay silent at INFO.
+	stdout.Reset()
+	stderr.Reset()
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusOK {
+		t.Fatalf("post-recovery clean flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("expected zero INFO logs after push recovery completed, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	// Pushing a pre-existing unpushed local commit (e.g. after a restart) signals RemoteUpdated=true
+	// and must also emit INFO even without an in-memory pendingPush record.
+	p.commit = func(string, workspace.CommitAndPushOptions) (workspace.CommitAndPushResult, *workspace.GitError) {
+		return workspace.CommitAndPushResult{Committed: false, NothingToCommit: true, Pushed: true, RemoteUpdated: true, Commit: siteCommit}, nil
+	}
+	if rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`); rec.Code != http.StatusOK {
+		t.Fatalf("remote-updated flush status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var remoteRow map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &remoteRow); err != nil {
+		t.Fatalf("expected structured INFO log on remote-updated flush, got %q (%v)", stdout.String(), err)
+	}
+	if remoteRow["severity"] != "INFO" || remoteRow["committed"] != float64(0) || remoteRow["pushed"] != float64(1) {
+		t.Fatalf("unexpected remote-updated flush log row: %+v", remoteRow)
 	}
 }
 

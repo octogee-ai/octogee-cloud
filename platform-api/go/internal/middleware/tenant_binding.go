@@ -887,7 +887,7 @@ func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Han
 			defer func() {
 				record.Status = status()
 				record.ResponseCompleted = record.ResponseCompleted && r.Context().Err() == nil
-				if record.Decision == "admitted" && record.Status == http.StatusNoContent && isRoutineNoContentAccessPath(accessPath) {
+				if record.Decision == "admitted" && record.ResponseCompleted && record.Status == http.StatusNoContent && isRoutineNoContentAccessPath(accessPath) {
 					return
 				}
 				opts.OnAccess(record)

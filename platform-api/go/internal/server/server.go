@@ -599,11 +599,8 @@ func Wrap(handler http.Handler, opts Options) http.Handler {
 }
 
 func isBenignNotFoundRequest(r *http.Request) bool {
-	if r.Method == http.MethodPost && r.URL.Path == "/internal/connectors/access-token" {
-		return true
-	}
 	if r.Pattern != "" {
-		return false
+		return r.Method == http.MethodPost && r.URL.Path == "/internal/connectors/access-token"
 	}
 	lower := strings.ToLower(r.URL.Path)
 	return lower != "/internal" && !strings.HasPrefix(lower, "/internal/")

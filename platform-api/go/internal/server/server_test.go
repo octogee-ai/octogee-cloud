@@ -455,4 +455,21 @@ func TestRequestLogSeverityForRoutinePollsAndBenign404s(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("unmatched connectors access-token 404 stays WARN", func(t *testing.T) {
+		logBuf.Reset()
+		emptyHandler := Wrap(http.NewServeMux(), Options{Logger: log, Metrics: NewMetrics()})
+		rec := httptest.NewRecorder()
+		emptyHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/internal/connectors/access-token", nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", rec.Code)
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(logBuf.String())), &entry); err != nil {
+			t.Fatalf("invalid json log %q: %v", logBuf.String(), err)
+		}
+		if entry["severity"] != "WARN" {
+			t.Fatalf("unmatched POST /internal/connectors/access-token (404): severity = %v, want WARN (entry: %s)", entry["severity"], logBuf.String())
+		}
+	})
 }

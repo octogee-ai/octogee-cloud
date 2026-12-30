@@ -237,13 +237,13 @@ func parkedActivationTarget(ctx context.Context, db *platformstate.Store, root p
 }
 
 func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platformstate.GatewayRoot, vm *compute.VmDescription) error {
+	if d.chartFP == "" || d.chartFP == "unknown" || value(root.OwnerUID) == "" {
+		return errors.New("VM release waiting for an active owned runtime")
+	}
 	id := root.GatewayID
 	rt, err := d.store.FleetRegistry.Get(ctx, id)
 	if err != nil {
 		return err
-	}
-	if d.chartFP == "" || d.chartFP == "unknown" || value(root.OwnerUID) == "" {
-		return convergenceWait("VM release waiting for an active owned runtime")
 	}
 	user, err := d.store.Users.Get(ctx, *root.OwnerUID)
 	if err != nil {

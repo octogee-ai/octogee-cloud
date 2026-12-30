@@ -133,6 +133,30 @@ func TestTenantAccessLogExemptsRoutineNoContentPollsOnly(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("artifact claim 204 with cancelled context stays audited", func(t *testing.T) {
+		var buf bytes.Buffer
+		ctx, cancel := context.WithCancel(context.Background())
+		onAccess := TenantAccessLogger(servicelogger.New("test", servicelogger.WithWriter(&buf)))
+		h := NewTenantEnforcementMiddleware(TenantEnforcementOptions{OnAccess: onAccess}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+			cancel()
+		}))
+		req := httptest.NewRequest(http.MethodPost, "/internal/chat-artifacts/claim", strings.NewReader(`{"workerId":"w1"}`))
+		req = req.WithContext(WithBoundTenant(ctx, *platformTenant("artifact-worker")))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("http status = %d, want 204", rec.Code)
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(buf.String())), &entry); err != nil {
+			t.Fatalf("expected JSON data-access log for incomplete 204, got %q: %v", buf.String(), err)
+		}
+		if entry["category"] != "data-access" || entry["decision"] != "admitted" || entry["status"] != float64(http.StatusNoContent) || entry["responseCompleted"] != false {
+			t.Fatalf("unexpected incomplete data-access entry: %v", entry)
+		}
+	})
 }
 
 func TestTenantBindingPreservesMatchedPatternForRequestLogSeverity(t *testing.T) {
