@@ -479,6 +479,7 @@ func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
 	check(db.Journal.CreateOperation(ctx, map[string]any{
 		"id": declineID, "kind": "migrate-user", "status": "failed", "origin": "automatic", "createdBy": "rollout",
 		"inputUid": uid, "gatewayId": declined.GatewayID, "createdAt": 1_100_000, "startedAt": 1_101_000, "completedAt": 1_104_000, "rolledBack": true,
+		"error": "source flush failed repeatedly before checkpoint, original Builder resumed",
 		"input": map[string]any{
 			"uid": uid, "userSlug": slug, "source": "operator-durable-rebuild", "durableRebuild": true, "environmentBuilderRollout": true,
 			"fromGatewayId": srcID, "toGatewayId": declined.GatewayID, "expectedSourceEpoch": 66,
@@ -524,9 +525,43 @@ func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
 		changed := *receipt
 		changed.Input, changed.Steps = maps.Clone(receipt.Input), cloneOperationSteps(receipt.Steps)
 		alter(&changed)
-		if completedRebuildFlushDecline(changed, resumed, declined.GatewayID, marker, live) {
+		if completedRebuildDecline(changed, resumed, declined.GatewayID, marker, live) {
 			t.Fatalf("unsafe candidate retirement after flush refusal: %s", reason)
 		}
+	}
+	// A later preview can reuse the prepared VM. An approval change after
+	// quiescing records the source resume without a rollback flag.
+	approvalID := "rebuild-" + strings.Repeat("a", 64)
+	approvalInput := maps.Clone(receipt.Input)
+	delete(approvalInput, "environmentBuilderRollout")
+	approvalOutput := map[string]any{"rebuildVersion": "1", "phase": "failed"}
+	check(db.Journal.CreateOperation(ctx, map[string]any{
+		"id": approvalID, "kind": "migrate-user", "status": "failed", "origin": "operator", "createdBy": "operator",
+		"inputUid": uid, "gatewayId": declined.GatewayID, "createdAt": 1_105_000, "startedAt": 1_106_000, "completedAt": 1_109_000,
+		"input": approvalInput, "output": approvalOutput, "error": "durable rebuild input changed since preview",
+		"steps": []any{
+			map[string]any{"name": "reserve-target", "status": "done", "startedAt": 1_106_000, "completedAt": 1_107_000},
+			map[string]any{"name": "quiesce-source", "status": "failed", "startedAt": 1_107_000, "completedAt": 1_108_000},
+			map[string]any{"name": "resume-source", "status": "done", "startedAt": 1_108_000, "completedAt": 1_109_000},
+		},
+	}))
+	for reason, patch := range map[string]map[string]any{
+		"other failure":        {"error": "source flush failed repeatedly before checkpoint, original Builder resumed"},
+		"unfinished":           {"completedAt": platformstate.Clear},
+		"restore started":      {"restoreAttempt": map[string]any{"phase": "dispatched"}},
+		"conflicting rollback": {"rolledBack": true},
+		"unexpected output":    {"output": map[string]any{"rebuildVersion": "1", "phase": "failed", "sourceFlushRefusals": 3}},
+	} {
+		check(db.Journal.PatchOperation(ctx, approvalID, patch, nil))
+		retired, err = d.maybeRetireRebuildCandidate(ctx, *declined, live)
+		check(err)
+		if retired {
+			t.Fatalf("approval decline released the candidate despite %s", reason)
+		}
+		check(db.Journal.PatchOperation(ctx, approvalID, map[string]any{
+			"error": "durable rebuild input changed since preview", "completedAt": 1_109_000, "output": approvalOutput,
+			"rolledBack": platformstate.Clear, "restoreAttempt": platformstate.Clear,
+		}, nil))
 	}
 	check(d.observeVM(ctx, *declined, live))
 	retire, err := db.Journal.GetOperation(ctx, expiredRebuildPreparationOperationID(declined.GatewayID))

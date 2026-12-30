@@ -54,13 +54,21 @@ func matchesFailedRebuild(op platformstate.OperationRecord, owner *platformstate
 		number(cand["sourceAssignmentEpoch"]) > 0 && number(in["expectedSourceEpoch"]) == number(cand["sourceAssignmentEpoch"])
 }
 
-// After a rejected flush the target was only reserved. The terminal receipt
-// is written with the source's serving assignment, after unreserve and resume.
-func completedRebuildFlushDecline(op platformstate.OperationRecord, owner *platformstate.PlatformUserRecord, id string, cand map[string]any, rt *platformstate.FleetRegistryRecord) bool {
+// Both decline paths unreserve the target and resume the source before
+// writing the terminal steps with the source's serving assignment.
+func completedRebuildDecline(op platformstate.OperationRecord, owner *platformstate.PlatformUserRecord, id string, cand map[string]any, rt *platformstate.FleetRegistryRecord) bool {
 	in, out := op.Input, op.Output
 	source := textField(in, "sourceInstanceId")
-	if !matchesFailedRebuild(op, owner, id, cand) || op.RolledBack == nil || !*op.RolledBack ||
-		out["rebuildVersion"] != "1" || out["phase"] != "failed" || out["durableRebuildFlushDeclineCompleted"] != true || out["durableRebuildRollbackCompleted"] != nil ||
+	// Approval changes have an exact two-field output and no rollback flag.
+	// Never infer this outcome from a missing flush receipt.
+	if value(op.Error) == errRebuildApproval.Error() {
+		if op.RolledBack != nil || len(out) != 2 {
+			return false
+		}
+	} else if op.RolledBack == nil || !*op.RolledBack || out["durableRebuildFlushDeclineCompleted"] != true || out["durableRebuildRollbackCompleted"] != nil {
+		return false
+	}
+	if !matchesFailedRebuild(op, owner, id, cand) || out["rebuildVersion"] != "1" || out["phase"] != "failed" ||
 		in["sourcePodUid"] != nil || in["wakeLease"] != nil || !guestID.MatchString(source) || source == cand["instanceId"] ||
 		!guestID.MatchString(textField(cand, "instanceId")) || rt.VM["instanceId"] != cand["instanceId"] || in["userSlug"] != value(owner.Slug) ||
 		op.CutoverCommittedAt != nil || op.SourceRuntimeRecovery != nil || op.RestoreAttempt != nil || op.RestoreRuntimeRecovery != nil ||
@@ -169,8 +177,8 @@ func retirableRebuildCandidate(ctx context.Context, tx *platformstate.Store, roo
 		return false, err
 	}
 	finished := func(op platformstate.OperationRecord) bool {
-		if op.Output["durableRebuildFlushDeclineCompleted"] != nil {
-			return completedRebuildFlushDecline(op, owner, root.GatewayID, cand, rt)
+		if op.Output["durableRebuildFlushDeclineCompleted"] != nil || value(op.Error) == errRebuildApproval.Error() {
+			return completedRebuildDecline(op, owner, root.GatewayID, cand, rt)
 		}
 		return completedDurableRebuildRollback(op, root.GatewayID, cand) || cancelledBeforeRebuild(op, owner, root.GatewayID, cand)
 	}
