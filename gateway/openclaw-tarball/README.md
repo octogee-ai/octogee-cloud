@@ -24,7 +24,9 @@ already clears only the owning broker and passed all four startup tests.
 Native reader admission passed both PostgreSQL controls. Native #217567
 passed all six cold-storage controls, retiring AOT 0005. Six Linux patches
 remain. Retain glob, minimatch and picomatch only in the npm patch.
-Stock passed 8 of 25 controls and the patched distribution passed 25.
+Stock passed 10 of 29 controls. The previous patch passed 25 and included
+a workspace that an ignore rule excluded. Count the remaining path
+components from each globstar group. All 29 controls now pass.
 
 Schedule transfer now uses native #233230 to retire old sign-ins. Preserve
 the requesting profile and scope limit without recapturing credentials.
@@ -51,12 +53,12 @@ lint flags 155 comments against upstream. None of those lines also failed
 the direct comparison against the previous pin. No guard was disabled.
 
 [Linux AOT](https://github.com/octogee-ai/octogee-cloud/actions/runs/52776577312)
-passed with 88 embedded plugins. The [prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-3b167458d007-20261230)
+passed with 88 embedded plugins. The [prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-3b167458d007-20261230-r2)
 and storage readbacks matched.
 
 | Object | Generation | SHA-256 |
 | --- | --- | --- |
-| `openclaw-fork-523d6bb5.tgz` | `1798646377844706` | `523d6bb5608158b5efcea97fcc66711b7c18e9b7e1818301557533e7a8feb361` |
+| `openclaw-fork-d2ff9d47.tgz` | `1798649416363674` | `d2ff9d4747aceb2e783031fbf0b4f3331ecf57dcb62c5abc0632c2f819df836d` |
 | `openclaw-mattermost-479afd68.tgz` | `1798646069060094` | `479afd68771b5d906b3e32c68ccbdfd6da1a2e3dd9bd63aac5cbad23966c7740` |
 | `openclaw-aot-2bb157f7.tgz` | `1798646350821845` | `2bb157f71e82763b8ce1f8010ed00e6fcf5d5bcc01aeaaf9a5869ca5145f8038` |
 
@@ -65,8 +67,13 @@ Qwen3 30B A3B Instruct 2507 now allows 65,536 output tokens, down from
 131,072. TypeScript and Go mirrors are in sync. The same 13 direct models
 remain deferred pending pricing and availability verification.
 
-Installer `1e3e0ae3-5203-4a2c-91da-d9478f506ac3` and PostgreSQL
-`0b9d9a30-1bd8-434e-8f34-2d8c472945d0` passed. The oldest retained
+The first pin passed installer `1e3e0ae3-5203-4a2c-91da-d9478f506ac3`, PostgreSQL
+`0b9d9a30-1bd8-434e-8f34-2d8c472945d0` and images
+`821b1b3e-2494-4071-8948-90d37ae1c2eb`. The workspace exclusion fix
+supersedes that root.
+
+The corrected root passed installer `a8105921-1a39-408f-b5da-ea1e076f36ff`
+and PostgreSQL `e3881011-4864-4002-83c9-59bc24d31b23`. The oldest retained
 pin was `e9c9cd30ff6d`. Both qualified routine catalogs changed only
 their source commit. See the refresh PR for image qualification against
 its final commit.
@@ -226,17 +233,22 @@ Before publication:
   `c63a5bf4e61dbdb81bc41e97dc2616c30acce337` for CVE-2026-112366.
   Versions remain unchanged
   for these backports, so version-only advisory scans still report them.
+  Rebuilding glob with the bundled minimatch also requires its globstar
+  search bound to count the remaining components, including the current
+  group. Without it, npm can include a workspace excluded by a pattern such
+  as `!**/a/b/**/c/**/d`. Retire that correction when the raw and bundled
+  matchers both respect the exclusion.
   Both glob public `index.min.js` bundles are regenerated from the patched closure
   with esbuild 0.27.3 using upstream `scripts/build.sh` options (`--minify
   --platform=node --bundle`, each format's `index.js`, matching `--format=cjs`
   or `--format=esm`), omitting source maps absent from npm's distribution.
   Run `node npm-distribution.test.mjs <npm-root>` against the staged and installed
-  copies. The 24 raw/public CJS/ESM controls and the tinyglobby matcher control
+  copies. The 28 raw/public CJS/ESM controls and the tinyglobby matcher control
   must pass. Reassess this patch against
   each selected npm release; retire each backport when the stock installed closure
   supplies the equivalent fix.
   Platform Dockerfiles stage npm 12.2.3 with this same distribution patch and
-  run the same 25 controls before copying only the patched npm tree into runtimes;
+  run the same 29 controls before copying only the patched npm tree into runtimes;
   the patch and test bytes are platform/site release and per-image fingerprint inputs.
 - Let `qualify.mjs installer` (below) install the exact root and Mattermost
   pair in one isolated npm prefix, verify installed build-info and the nested
@@ -314,7 +326,7 @@ directly from `gs://octogee-openclaw-fork` and verifies the SHA-256 hashes from
 
 - **installer** installs the exact root and Mattermost pair in one npm prefix
   and checks that core reports the source commit and that core, Codex,
-  Parallel and Mattermost report one package version, runs the 25 npm
+  Parallel and Mattermost report one package version, runs the 29 npm
   distribution controls on the staged and on the nested installed npm (a
   missing nested npm fails the build), then builds the real Linux
   `openclaw-full-plugin-installer` target of `gateway/Dockerfile.base`.
