@@ -13,6 +13,7 @@ COPY gateway-supervisor/go/configinvariants/ ./gateway-supervisor/go/configinvar
 COPY gateway-supervisor/go/workspacelease/ ./gateway-supervisor/go/workspacelease/
 COPY gateway-supervisor/go/builderidentity/ ./gateway-supervisor/go/builderidentity/
 COPY gateway-supervisor/go/workspaceidentity/ ./gateway-supervisor/go/workspaceidentity/
+COPY gateway-supervisor/go/fleethttpauth/ ./gateway-supervisor/go/fleethttpauth/
 COPY gateway-supervisor/go/internal/ ./gateway-supervisor/go/internal/
 COPY gateway-edge/go/ ./gateway-edge/go/
 RUN cd gateway-edge/go \
