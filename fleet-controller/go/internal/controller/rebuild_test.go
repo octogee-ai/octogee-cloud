@@ -1150,6 +1150,27 @@ func testReturnFromRebuiltBuilder(t *testing.T, db *platformstate.Store, owner *
 	if verify(s, compute.GatewayVMPodName(from, "999")) == nil {
 		t.Fatal("accepted a different guest")
 	}
+	if rebuild.Input["sourceInstanceId"] != nil {
+		operator := s
+		allocation := *s.Source.Allocation
+		allocation.LeaseID = "operator-rebuilt"
+		operator.Source.Allocation = &allocation
+		operator.Request.ReturnLease = allocation.LeaseID
+		operator.User.ActivationLease = maps.Clone(s.User.ActivationLease)
+		operator.User.ActivationLease["leaseId"] = allocation.LeaseID
+		attempt := maps.Clone(rebuild.RestoreAttempt)
+		scope := maps.Clone(nestedMap(attempt, "rebuildActivationScope"))
+		scope["leaseId"] = allocation.LeaseID
+		attempt["rebuildActivationScope"] = scope
+		check(db.Journal.PatchOperation(ctx, rebuild.ID, map[string]any{"restoreAttempt": attempt}, nil))
+		operator.User.OpenClaw.ManagedBy = "operator"
+		check(verify(operator, pod))
+		operator.User.OpenClaw.ManagedBy = "cowboy"
+		if verify(operator, pod) == nil {
+			t.Fatal("accepted an operator lease for a non-operator assignment")
+		}
+		check(db.Journal.PatchOperation(ctx, rebuild.ID, map[string]any{"restoreAttempt": rebuild.RestoreAttempt}, nil))
+	}
 	other := s
 	other.Assignment.Epoch++
 	other.Request.Epoch++

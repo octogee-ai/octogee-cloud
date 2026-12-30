@@ -309,6 +309,10 @@ func VerifyPreviousBuilderDelivery(ctx context.Context, tx *platformstate.Store,
 	if from == "" || from == a.GatewayID {
 		return deny
 	}
+	operator := strings.HasPrefix(lease.LeaseID, "operator-")
+	if operator && s.User.OpenClaw.ManagedBy != "operator" {
+		return deny
+	}
 	if op.Input["durableRebuild"] == true {
 		if !rebuiltBuilderDelivery(s, op, pod, from, terminal) {
 			return deny
@@ -326,8 +330,8 @@ func VerifyPreviousBuilderDelivery(ctx context.Context, tx *platformstate.Store,
 	if op.RolledBack == nil || *op.RolledBack || *op.CutoverCommittedAt != a.CreatedAt || op.Output["sharedMoveVersion"] != "1" {
 		return deny
 	}
-	if strings.HasPrefix(lease.LeaseID, "operator-") {
-		if op.Input["source"] != "operator-isolated-gateway" || s.User.OpenClaw.ManagedBy != "operator" {
+	if operator {
+		if op.Input["source"] != "operator-isolated-gateway" {
 			return deny
 		}
 	} else if op.ID != fmt.Sprintf("builder-activate-%s-g%d", a.GatewayID, lease.Generation) || op.Input["source"] != "builder-activation-lease" {
