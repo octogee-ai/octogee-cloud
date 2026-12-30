@@ -42,7 +42,7 @@ func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *Broke
 	}
 	if engine != "postgres" {
 		stage = "agent-create"
-		return l.registerMountAgents(ctx, snap.Slug, entries, check)
+		return l.registerMountAgents(ctx, snap.Slug, entries, check, nil)
 	}
 
 	broker := l.Broker.Base
@@ -149,7 +149,7 @@ func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *Broke
 			return err
 		}
 	}
-	if err := l.registerMountAgents(ctx, snap.Slug, entries, check); err != nil {
+	if err := l.registerMountAgents(ctx, snap.Slug, entries, check, nil); err != nil {
 		return err
 	}
 	stage = "anchor-report"

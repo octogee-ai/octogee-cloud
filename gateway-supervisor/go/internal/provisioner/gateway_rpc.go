@@ -59,7 +59,6 @@ const (
 
 var (
 	agentNotFoundRe             = regexp.MustCompile(`^agent "[^"]*" not found$`)
-	agentAlreadyExistsRe        = regexp.MustCompile(`^agent "[^"]*" already exists$`)
 	agentDeletionPendingRe      = regexp.MustCompile(`^agent "([^"]*)" deletion cleanup is still pending$`)
 	gatewayRestartRequiredRe    = regexp.MustCompile(`recovery restart is required|\(applied-restart-required\)`)
 	agentDeletionDrainingRe     = regexp.MustCompile(`(?i)timed out waiting for agent "[^"]+" (?:to drain|deletion preparation)`)
@@ -85,9 +84,9 @@ func (e *OpenclawWireError) Error() string {
 	return e.Message
 }
 
-func IsAgentAlreadyExistsRPCError(err error) bool {
+func IsAgentAlreadyExistsRPCError(err error, agentID string) bool {
 	var wire *OpenclawWireError
-	return errors.As(err, &wire) && wire.Code == "rpc-error" && agentAlreadyExistsRe.MatchString(wire.Message)
+	return errors.As(err, &wire) && wire.Code == "rpc-error" && wire.Message == fmt.Sprintf(`agent %q already exists`, agentID)
 }
 
 func IsAgentDeletionPendingRPCError(err error, agentID string) bool {
