@@ -3360,6 +3360,13 @@ func TestWriteTokensSupersededBundleAndPartialRefreshResilience(t *testing.T) {
 	})
 }
 
+type fixedDiskOsFs struct {
+	osAgentFs
+	disk GatewayVmDiskSample
+}
+
+func (f fixedDiskOsFs) DiskUsage(string) (GatewayVmDiskSample, error) { return f.disk, nil }
+
 func TestSteadyConvergenceRejectsSymlinkedAncestorDir(t *testing.T) {
 	t.Run("steady ConvergeOnce rejects symlinked desktop-home ancestor without mutating external target", func(t *testing.T) {
 		stateRoot := t.TempDir()
@@ -3377,7 +3384,7 @@ func TestSteadyConvergenceRejectsSymlinkedAncestorDir(t *testing.T) {
 		b := homeBundleFixture()
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(b, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
 		h.d.StateRoot = stateRoot
-		h.d.Fs = osAgentFs{}
+		h.d.Fs = fixedDiskOsFs{disk: agentTestDisk}
 		// Mark containers as already running with current spec so ConvergeOnce takes the steady path.
 		plan, err := PlanBundle(b, PlanContext{StateRoot: stateRoot, InstanceID: "4242", DesktopAuth: true})
 		if err != nil {
