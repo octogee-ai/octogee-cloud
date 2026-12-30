@@ -27,6 +27,9 @@ func TestPostgresFirstOperatorVM(t *testing.T) {
 				s.Output["targetPodUid"], s.Ack["targetPodUid"] = c.pod, c.pod
 				proof = row{"operationId": s.OpID, "sourceEpoch": 3, "sourceGatewayId": c.shared, "leaseId": s.AllocLease,
 					"instanceId": c.instance, "bootImageId": "1001", "bootDiskId": "1002", "homeDiskId": "1003", "homeDiskSource": "home"}
+				if tc.kept {
+					proof["replacedInstanceId"] = "1077"
+				}
 				instance = row{"ownerUid": c.uid, "builderSlug": c.slug, "gatewayId": c.iso, "replicas": 1, "firstOperatorHome": proof}
 				s.Registry = row{"gatewayId": c.iso, "release": 1, "lifecycle": "serving", "createdAt": 901, "runtime": "gce-vm", "helm": row{}, "heartbeat": row{}, "lastError": row{},
 					"vm": row{"instanceName": "guest", "instanceId": c.instance, "zone": "z", "status": "RUNNING"}, "vmInstance": instance}
@@ -45,6 +48,24 @@ func TestPostgresFirstOperatorVM(t *testing.T) {
 			f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": stored}, nil))
 			c.stageTo(stage)
 			s := c.readAccepts(t)
+			if tc.kept {
+				// Losing both records must not turn a retained checkout into a new home.
+				clear := row{"homeDisk": platformstate.Clear, "homeMigration": platformstate.Clear}
+				f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": clear}, nil))
+				f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": row{"homeDisk": home}}, nil))
+				c.readRefuses(t, "first operator guest proof changed")
+				f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": stored}, nil))
+				s = c.readAccepts(t)
+				// Both IDs can be malformed in the same persisted record.
+				badID := []any{"1003"}
+				disk := maps.Clone(stored["homeDisk"].(row))
+				image := maps.Clone(disk["bootImage"].(row))
+				image["homeId"], disk["id"], disk["bootImage"] = badID, badID, image
+				f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": row{"homeDisk": disk}}, nil))
+				c.readRefuses(t, "first operator guest proof changed")
+				f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": stored}, nil))
+				s = c.readAccepts(t)
+			}
 			got := s.operatorRebind()
 			if stage == "queued" {
 				if got != nil {
@@ -99,6 +120,7 @@ func TestPostgresFirstOperatorVM(t *testing.T) {
 					{[]string{"homeDisk", "bootImage", "id"}, "1098"},
 					{[]string{"homeDisk", "bootImage", "homeId"}, "1098"},
 					{[]string{"homeDisk", "bootImage", "sourceComputer", "instanceId"}, c.instance},
+					{[]string{"homeDisk", "bootImage", "sourceComputer", "instanceId"}, "1078"},
 					{[]string{"homeDisk", "bootImage", "sourceComputer", "instanceId"}, ""},
 				}...)
 			}

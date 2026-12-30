@@ -21,7 +21,7 @@ var errOperatorGuest = errors.New("returned operator guest proof changed")
 
 // The GCE project mount creates a workspace even on a new computer. A
 // generation-one lease alone is insufficient: a detached guest can also be
-// rebound to a new allocation. Only first boot records this empty-home proof.
+// rebound to a new allocation. Only first boot records the origin of this home.
 func firstOperatorGuest(rt *platformstate.FleetRegistryRecord, op platformstate.OperationRecord, in HandoffRequest, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord) (*operatorGuest, error) {
 	if rt.VMHome["parkRequestedAt"] != nil {
 		return nil, errors.New("first operator guest proof changed")
@@ -40,8 +40,7 @@ func firstOperatorHome(rt *platformstate.FleetRegistryRecord, op platformstate.O
 		op.ID != in.OperationID || p["operationId"] != op.ID || op.CreatedAt != target.CreatedAt || op.CreatedBy == nil || *op.CreatedBy != target.CreatedBy ||
 		op.GatewayID == nil || *op.GatewayID != in.To || op.InputUID == nil || *op.InputUID != in.UID ||
 		op.Input["awaitGuestRelease"] != nil || p["sourceGatewayId"] != in.From || in.Epoch < 0 || p["sourceEpoch"] != float64(in.Epoch) ||
-		u.Fences.PendingNativeSchedulerRetirement != nil || h.Computer != nil || h.HomeArchive != nil || len(h.HomeErasure) != 0 ||
-		!newOperatorHome(h) && !keptOperatorHome(h, target, p) {
+		u.Fences.PendingNativeSchedulerRetirement != nil || h.Computer != nil || h.HomeArchive != nil || len(h.HomeErasure) != 0 {
 		return nil, deny
 	}
 	g := &operatorGuest{instance: retirementText(p, "instanceId"), name: retirementText(rt.VM, "instanceName"), zone: retirementText(rt.VM, "zone"),
@@ -53,6 +52,7 @@ func firstOperatorHome(rt *platformstate.FleetRegistryRecord, op platformstate.O
 		rt.VMHome["restoreCheckpoint"] != nil || rt.VMHome["returnOperationId"] != nil ||
 		g.name == "" || g.zone == "" || g.source == "" || !instanceNumber.MatchString(g.instance) || !instanceNumber.MatchString(g.boot) ||
 		!instanceNumber.MatchString(g.image) || !instanceNumber.MatchString(g.disk) || h.HomeDisk["id"] != g.disk || h.HomeDisk["source"] != g.source ||
+		!g.matchesOperatorHome(h, target, p) ||
 		op.Status == "running" && (in.ClaimStartedAt < op.CreatedAt || op.Output["targetPodUid"] != compute.GatewayVMPodName(in.To, g.instance)) {
 		return nil, deny
 	}
@@ -65,21 +65,20 @@ func firstOperatorHome(rt *platformstate.FleetRegistryRecord, op platformstate.O
 	return g, nil
 }
 
-func newOperatorHome(h platformstate.UserHomeState) bool {
-	return h.HomeMigration == nil && h.HomeDisk["bootImage"] == nil
-}
-
-// A replacement deletes the owner's computer and keeps the home disk. The
-// preparation of that disk and the image pinned on it must belong to this
-// allocation and this boot, and its previous computer must be another one.
-func keptOperatorHome(h platformstate.UserHomeState, target platformstate.GatewayRoot, receipt map[string]any) bool {
+// Before replacement support, only a brand new home received a receipt.
+// A retained home must never fall back to that path if its records disappear.
+func (g operatorGuest) matchesOperatorHome(h platformstate.UserHomeState, target platformstate.GatewayRoot, receipt map[string]any) bool {
+	replaced, kept := receipt["replacedInstanceId"]
+	if !kept {
+		return h.HomeMigration == nil && h.HomeDisk["bootImage"] == nil
+	}
 	prepared, image := retirementObject(h.HomeMigration, "preparedFor"), retirementObject(h.HomeDisk, "bootImage")
 	previous := retirementText(retirementObject(image, "sourceComputer"), "instanceId")
 	return h.HomeMigration["phase"] == "complete" && prepared["leaseId"] == target.Allocation.LeaseID &&
 		retirementTime(prepared, "generation") == int64(target.Allocation.Generation) &&
 		target.SizingProfile != nil && prepared["sizingKey"] == *target.SizingProfile &&
-		image["id"] == receipt["bootImageId"] && image["homeId"] == h.HomeDisk["id"] &&
-		instanceNumber.MatchString(previous) && previous != receipt["instanceId"]
+		image["id"] == g.image && image["homeId"] == g.disk &&
+		instanceNumber.MatchString(previous) && previous == replaced && previous != g.instance
 }
 
 func readOperatorGuest(ctx context.Context, tx *platformstate.Store, move platformstate.OperationRecord, in HandoffRequest, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord) (*operatorGuest, error) {

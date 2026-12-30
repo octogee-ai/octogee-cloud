@@ -473,7 +473,7 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 	}
 	receipt := nestedMap(booted.VMInstance, "firstOperatorHome")
 	if want := (map[string]any{"operationId": moving[0].ID, "leaseId": next.Allocation.LeaseID, "sourceGatewayId": from, "sourceEpoch": float64(assigned.Epoch),
-		"instanceId": "731", "bootDiskId": "88", "bootImageId": "101", "homeDiskId": "717", "homeDiskSource": m.home["source"]}); !reflect.DeepEqual(receipt, want) {
+		"instanceId": "731", "replacedInstanceId": "741", "bootDiskId": "88", "bootImageId": "101", "homeDiskId": "717", "homeDiskSource": m.home["source"]}); !reflect.DeepEqual(receipt, want) {
 		t.Fatalf("the move cannot prove the computer it goes to: %v", receipt)
 	}
 	// That give fails too, the computer parks with an unusable boot disk and
