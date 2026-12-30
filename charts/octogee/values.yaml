@@ -118,8 +118,8 @@ mattermost:
   enabled: true
   image:
     repository: mattermost/mattermost-team-edition
-    tag: "12.0.2"
-    digest: "sha256:08c0b4b93a14196b0850f62faa4a437d2643533f009cac4868a0b793aad61fc3"
+    tag: "12.0.4"
+    digest: "sha256:140e1ece4eed3352a9475a73a4a9635ae4ed9edc61b20bbe2c545971c9c396dc"
   db:
     host: postgres
     port: 5432
