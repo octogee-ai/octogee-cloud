@@ -24,10 +24,18 @@ type gatewayStore struct {
 	id, uid, owner, cell, scope string
 	admin                       string
 	client                      url.URL
+	withholdCreate              bool
 }
 
 func resolveStore(root platformstate.GatewayRoot, user *platformstate.PlatformUserRecord, env map[string]string) (gatewayStore, error) {
-	s := gatewayStore{id: root.GatewayID, uid: value(root.OwnerUID), owner: "unclaimed", cell: value(root.AgentStoreShardID)}
+	withholdRaw := strings.ToLower(strings.TrimSpace(env["OCTOGEE_WITHHOLD_AGENT_STORE_CREATE"]))
+	s := gatewayStore{
+		id:             root.GatewayID,
+		uid:            value(root.OwnerUID),
+		owner:          "unclaimed",
+		cell:           value(root.AgentStoreShardID),
+		withholdCreate: withholdRaw == "true" || withholdRaw == "1",
+	}
 	if s.id == "" || root.RetirementClaim != nil || root.DesiredStatus == "retired" || (s.uid == "") != (value(root.BuilderSlug) == "") {
 		return s, errors.New("gateway retired or missing store identity")
 	}
@@ -201,7 +209,11 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 	}
 	// Refresh only missing owner grants. Inherited rights and PUBLIC access
 	// are not evidence of the explicit privileges required for this role.
-	var adopted, granted bool
+	// Pinned OpenClaw currently creates UUID-suffixed and scratch verification
+	// schemas on startup/project birth over OPENCLAW_AGENT_STORE_DSN, so
+	// OCTOGEE_WITHHOLD_AGENT_STORE_CREATE=true gates revoking CREATE ON DATABASE
+	// until admin/brokered schema pre-creation replaces runtime CREATE SCHEMA.
+	var adopted, hasConnect, hasCreate bool
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM pg_auth_members m
@@ -209,13 +221,17 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 			JOIN pg_roles admin ON admin.oid = m.member
 			WHERE owner.rolname = $1 AND admin.rolname = current_user
 			  AND m.inherit_option AND m.set_option
-		), (
-			SELECT count(DISTINCT a.privilege_type) = 2
-			FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a
+		), EXISTS (
+			SELECT 1 FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a
 			JOIN pg_roles owner ON owner.oid = a.grantee
 			WHERE d.datname = current_database() AND owner.rolname = $1
-			  AND a.privilege_type IN ('CONNECT', 'CREATE')
-		)`, owner).Scan(&adopted, &granted); err != nil {
+			  AND a.privilege_type = 'CONNECT'
+		), EXISTS (
+			SELECT 1 FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a
+			JOIN pg_roles owner ON owner.oid = a.grantee
+			WHERE d.datname = current_database() AND owner.rolname = $1
+			  AND a.privilege_type = 'CREATE'
+		)`, owner).Scan(&adopted, &hasConnect, &hasCreate); err != nil {
 		return err
 	}
 	if !adopted {
@@ -223,7 +239,18 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 			return err
 		}
 	}
-	if !granted {
+	if s.withholdCreate {
+		if !hasConnect {
+			if err := exec("GRANT CONNECT ON DATABASE " + ident(db) + " TO " + ident(owner)); err != nil {
+				return err
+			}
+		}
+		if hasCreate {
+			if err := exec("REVOKE CREATE ON DATABASE " + ident(db) + " FROM " + ident(owner)); err != nil {
+				return err
+			}
+		}
+	} else if !(hasConnect && hasCreate) {
 		if err := exec("GRANT CONNECT,CREATE ON DATABASE " + ident(db) + " TO " + ident(owner)); err != nil {
 			return err
 		}
@@ -234,6 +261,29 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 	} {
 		if err := exec(stmt); err != nil {
 			return err
+		}
+	}
+	// Apply resource guardrails on both owner (role contract) and login
+	// (PostgreSQL applies rolconfig GUCs at connection login time).
+	// temp_file_limit is SUSET and requires explicit SET privilege on the
+	// parameter when the agent-store admin is a non-superuser CREATEROLE role.
+	var canSetTempFileLimit bool
+	if err := tx.QueryRow(ctx, "SELECT has_parameter_privilege(current_user, 'temp_file_limit', 'SET')").Scan(&canSetTempFileLimit); err != nil {
+		return err
+	}
+	guardrails := []string{
+		"statement_timeout = '15s'",
+		"idle_in_transaction_session_timeout = '30s'",
+		"lock_timeout = '5s'",
+	}
+	if canSetTempFileLimit {
+		guardrails = append(guardrails, "temp_file_limit = '64MB'")
+	}
+	for _, role := range []string{ident(owner), ident(login)} {
+		for _, setting := range guardrails {
+			if err := exec("ALTER ROLE " + role + " SET " + setting); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err := s.capLogin(ctx, tx); err != nil {
@@ -249,9 +299,10 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 	return check()
 }
 
-// A Shared replacement has two pods using one login. Upgrade only managed
-// defaults (16 and 40), leaving holds and tighter operator limits intact.
-const connectionsPerGatewayPod = 40
+// A Shared replacement has two pods using one login. Clamp unlimited (-1)
+// and legacy limits (> budget) to budget, leaving holds (0) and existing
+// positive limits <= budget intact.
+const connectionsPerGatewayPod = 8
 
 func (s gatewayStore) capLogin(ctx context.Context, tx pgx.Tx) (int, error) {
 	budget := connectionsPerGatewayPod
@@ -265,7 +316,7 @@ func (s gatewayStore) capLogin(ctx context.Context, tx pgx.Tx) (int, error) {
 		return limit, err
 	}
 	needsChange := func(limit int) bool {
-		return limit < 0 || limit > budget || limit == 16 || (s.owner == "shared" && limit == connectionsPerGatewayPod)
+		return limit < 0 || limit > budget
 	}
 	limit, err := read()
 	if err != nil || !needsChange(limit) {

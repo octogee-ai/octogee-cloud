@@ -472,10 +472,27 @@ func New(cfg Config) (*Server, error) {
 		}, gatewayIDFromContext)
 	}
 
+	tokenReviewer := cfg.InternalTokenReviewer
+	if tokenReviewer == nil {
+		tokenReviewer = auth.NewTokenReviewer(auth.K8sReviewerOptions{Getenv: getenv})
+	}
+	var internalReviewer auth.Reviewer = tokenReviewer.Review
+	if cfg.InternalTokenReviewer == nil {
+		dispatched, revErr := auth.NewGatewayInternalReviewer(getenv, tokenReviewer.Review)
+		if revErr == nil {
+			internalReviewer = dispatched
+		} else {
+			internalReviewer = nil
+		}
+	}
+
 	internalVM := cfg.InternalVMHandler
 	if internalVM == nil {
 		internalAuth := func(next http.Handler) http.Handler {
-			return auth.RequireGatewayInternalAuth(auth.InternalAuthOptions{Getenv: getenv}, next)
+			return auth.RequireGatewayInternalAuth(auth.InternalAuthOptions{
+				Reviewer: internalReviewer,
+				Getenv:   getenv,
+			}, next)
 		}
 		internalVM = vmroutes.NewInternalVMHandler(vmroutes.InternalVMRouterDeps{
 			ControlURL:   vmCtrlURL,
@@ -522,6 +539,7 @@ func New(cfg Config) (*Server, error) {
 			svc = internalroutes.NewPersistenceService(internalroutes.ProjectPersistenceDeps{
 				Getenv:           getenv,
 				Logger:           logger,
+				Reviewer:         internalReviewer,
 				ClaimedOwnerSlug: claimedSlug,
 			})
 		}
@@ -541,6 +559,7 @@ func New(cfg Config) (*Server, error) {
 			Getenv:               getenv,
 			Logger:               logger,
 			TurnSignerConfigured: turnReg.HasSigner,
+			TurnVerifier:         turnReg.Verifier(),
 		})
 	}
 	connectorsH := cfg.ConnectorsHandler
@@ -548,6 +567,7 @@ func New(cfg Config) (*Server, error) {
 		connectorsH = internalroutes.NewInternalConnectorsHandler(internalroutes.ConnectorsDeps{
 			Getenv:           getenv,
 			Logger:           logger,
+			Reviewer:         internalReviewer,
 			ClaimedOwnerSlug: claimedSlug,
 		})
 	}
@@ -750,10 +770,6 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	activity := NewActivityTracker(cfg.Now)
-	tokenReviewer := cfg.InternalTokenReviewer
-	if tokenReviewer == nil {
-		tokenReviewer = auth.NewTokenReviewer(auth.K8sReviewerOptions{Getenv: getenv})
-	}
 	wsRouter.SetOnAccept(activity.TrackWS)
 	cp.SetOnWSOpen(activity.TrackWS)
 
@@ -823,16 +839,10 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	assetLimiter := auth.NewDashboardAssetLimiter(trustHops)
-	lifecycleReviewer := tokenReviewer.Review
-	if cfg.InternalTokenReviewer == nil {
-		if dispatched, err := auth.NewGatewayInternalReviewer(getenv, tokenReviewer.Review); err == nil {
-			lifecycleReviewer = dispatched
-		}
-	}
 	lifecycleInternalAuth := func(next http.Handler) http.Handler {
 		return auth.RequireGatewayInternalAuth(auth.InternalAuthOptions{
 			AllowSharedGateway: true,
-			Reviewer:           lifecycleReviewer,
+			Reviewer:           internalReviewer,
 			Getenv:             getenv,
 		}, next)
 	}

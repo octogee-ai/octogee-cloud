@@ -313,7 +313,12 @@ func main() {
 	}
 	var vm *middleware.GCEIdentityReviewerOptions
 	if vmConfig != nil {
-		vm = &middleware.GCEIdentityReviewerOptions{ProjectID: vmConfig.ProjectID, ServiceAccountEmail: vmConfig.ServiceAccountEmail, Namespace: namespace}
+		vm = &middleware.GCEIdentityReviewerOptions{
+			ProjectID:            vmConfig.ProjectID,
+			ServiceAccountEmail:  vmConfig.ServiceAccountEmail,
+			Namespace:            namespace,
+			DisableSidecarBroker: middleware.RejectGCESidecarBrokerFromEnv(os.Getenv),
+		}
 	}
 	reviewers := middleware.NewGatewayIdentityReviewers(k8sauth.KubernetesTokenReviewerOptions{
 		ReviewerTokenPath: k8sauth.InClusterIdentityTokenPath,

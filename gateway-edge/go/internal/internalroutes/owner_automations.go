@@ -2,6 +2,7 @@ package internalroutes
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,6 +46,7 @@ type OwnerAutomationTenant struct {
 type OwnerAutomationAuthOutcome struct {
 	Kind              string
 	Tenant            OwnerAutomationTenant
+	Tainted           bool
 	RetryAfterSeconds *int
 }
 
@@ -65,6 +67,7 @@ type OwnerAutomationDeps struct {
 	Authorize            func(ctx context.Context, turnToken, agentID, action string) (OwnerAutomationAuthOutcome, error)
 	AuthorizeLegacy      func(ctx context.Context, ts, sig, rawBody, agentID string) (OwnerAutomationAuthOutcome, error)
 	TurnSignerConfigured func() bool
+	TurnVerifier         *turncap.Verifier
 	CallRPC              openclawrpc.LocalRPCCaller
 }
 
@@ -106,11 +109,14 @@ func authorizeOwnerAutomationRequest(ctx context.Context, client *http.Client, g
 		return OwnerAutomationAuthOutcome{}, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusForbidden {
-		return OwnerAutomationAuthOutcome{Kind: "forbidden"}, nil
-	}
 	var body map[string]any
 	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body)
+	if resp.StatusCode == http.StatusForbidden {
+		if errCode, _ := body["error"].(string); errCode == "turn_tainted" {
+			return OwnerAutomationAuthOutcome{Kind: "turn_tainted", Tainted: true}, nil
+		}
+		return OwnerAutomationAuthOutcome{Kind: "forbidden"}, nil
+	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		out := OwnerAutomationAuthOutcome{Kind: "rate_limited"}
 		if r, ok := body["retryAfterSeconds"].(float64); ok {
@@ -428,11 +434,33 @@ func ScanAutomationInventory(ctx context.Context, callRPC openclawrpc.LocalRPCCa
 	return nil, "", &AutomationBrokerError{Status: 409, Code: "automation_inventory_changed"}
 }
 
+func resolveOwnerAutomationTurnVerifier(deps OwnerAutomationDeps, getenv func(string) string) *turncap.Verifier {
+	if deps.TurnVerifier != nil {
+		return deps.TurnVerifier
+	}
+	if pubPEM := strings.TrimSpace(getenv("TURN_CAPABILITY_PUBLIC_KEY")); pubPEM != "" {
+		if v, err := turncap.NewVerifierFromPEM(pubPEM); err == nil {
+			return v
+		}
+	}
+	if privPEM := strings.TrimSpace(getenv("TURN_CAPABILITY_SIGNING_KEY")); privPEM != "" {
+		if priv, err := turncap.ParsePrivateKeyPEM(privPEM); err == nil {
+			if pub, ok := priv.Public().(ed25519.PublicKey); ok {
+				if v, verr := turncap.NewVerifier(map[string]ed25519.PublicKey{turncap.KeyIDFromPublicKey(pub): pub}); verr == nil {
+					return v
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func NewInternalOwnerAutomationsHandler(deps OwnerAutomationDeps) http.Handler {
 	getenv := deps.Getenv
 	if getenv == nil {
 		getenv = os.Getenv
 	}
+	turnVerifier := resolveOwnerAutomationTurnVerifier(deps, getenv)
 	authorize := deps.Authorize
 	authorizeLegacy := deps.AuthorizeLegacy
 	if authorize == nil {
@@ -544,6 +572,18 @@ func NewInternalOwnerAutomationsHandler(deps OwnerAutomationDeps) http.Handler {
 			return
 		}
 
+		if turnVerifier != nil && (hasTurnToken || turnCapabilityEnforced(getenv)) {
+			claims, verr := turnVerifier.Verify(turnToken, strings.TrimSpace(getenv("GATEWAY_ID")))
+			if verr != nil || !claims.IsOwner || (claims.AgentID != "" && claims.AgentID != agentID) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "owner_automation_forbidden"})
+				return
+			}
+			if claims.IsTainted() && action != "list" {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "turn_tainted"})
+				return
+			}
+		}
+
 		legacyTS := strings.TrimSpace(r.Header.Get(proofTimestampHeader))
 		legacySig := strings.TrimSpace(r.Header.Get(proofSignatureHeader))
 		var outcome OwnerAutomationAuthOutcome
@@ -564,7 +604,11 @@ func NewInternalOwnerAutomationsHandler(deps OwnerAutomationDeps) http.Handler {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "owner_automation_unavailable"})
 			return
 		}
-		if outcome.Kind == "forbidden" {
+		if (outcome.Kind == "turn_tainted" || outcome.Tainted) && action != "list" {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "turn_tainted"})
+			return
+		}
+		if outcome.Kind == "forbidden" || outcome.Kind == "turn_tainted" {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "owner_automation_forbidden"})
 			return
 		}

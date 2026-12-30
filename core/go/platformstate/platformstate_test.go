@@ -48,7 +48,7 @@ func TestSettingsFromEnvTCPAndUnixSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SettingsFromEnv DSN unix socket: %v", err)
 	}
-	if dsnSettings.Host != "/tmp/oc-pg-123/socket" || dsnSettings.Database != "octogee_ci" || dsnSettings.User != "octogee_ci_admin" || dsnSettings.SSLMode != SSLDisable {
+	if dsnSettings.Host != "/tmp/oc-pg-123/socket" || dsnSettings.Database != "octogee_ci" || dsnSettings.User != "octogee_ci_admin" || dsnSettings.SSLMode != SSLDisable || dsnSettings.PoolMax != 10 {
 		t.Fatalf("unexpected unix socket DSN settings: %+v", dsnSettings)
 	}
 	poolCfg, err := dsnSettings.PoolConfig("go-test")
@@ -95,6 +95,9 @@ func TestSettingsFromEnvTCPAndUnixSocket(t *testing.T) {
 }
 
 func TestSettingsFromEnvPoolMax(t *testing.T) {
+	if DefaultPoolMax != 10 {
+		t.Fatalf("DefaultPoolMax = %d, want 10 so 10 HPA replicas consume <= 100 connections", DefaultPoolMax)
+	}
 	env := map[string]string{
 		"PLATFORM_DB_HOST":    "/tmp",
 		"PLATFORM_DB_NAME":    "octogee",

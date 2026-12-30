@@ -867,3 +867,167 @@ func TestMiddlewaresReadGatewayNamespaceEnvWithExplicitNamespace(t *testing.T) {
 		t.Fatalf("expected GATEWAY_NAMESPACE env to apply with explicit opts.Namespace, got %d", rec.Code)
 	}
 }
+
+func TestRejectGCESidecarBrokerBlocksMetadataTokensOnSidecarWhileAdmittingK8sAndTenant(t *testing.T) {
+	t.Setenv("OCTOGEE_REJECT_GCE_SIDECAR_BROKER", "true")
+	store := &mockTenantStore{
+		roots:    map[string]*platformstate.GatewayRoot{"gw1": {GatewayID: "gw1", DesiredStatus: "running", GatewayClass: "shared"}},
+		vmLookup: map[string]string{"1234567890123456789": "gw1"},
+	}
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.RawURLEncoding.EncodeToString
+	jwksBody, err := json.Marshal(map[string]any{
+		"keys": []jwk{{Kid: "k", Kty: "RSA", Alg: "RS256", Use: "sig", N: enc(key.N.Bytes()), E: "AQAB"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(bytes.NewReader(jwksBody)),
+			}, nil
+		}),
+	}
+	sign := func(claims map[string]any) []string {
+		header := enc([]byte(`{"alg":"RS256","kid":"k"}`))
+		body, _ := json.Marshal(claims)
+		parts := []string{header, enc(body), ""}
+		digest := sha256.Sum256([]byte(header + "." + parts[1]))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts[2] = enc(sig)
+		return parts
+	}
+	file := filepath.Join(t.TempDir(), "fixture")
+	if err := os.WriteFile(file, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const email = "gw-vm@example.iam.gserviceaccount.com"
+	const clusterIssuer = "https://container.googleapis.com/v1/projects/example/locations/region/clusters/fixture"
+
+	gceClaims := func(aud string) map[string]any {
+		return map[string]any{
+			"iss": "https://accounts.google.com", "aud": aud, "exp": time.Now().Add(time.Hour).Unix(),
+			"email": email, "email_verified": true,
+			"google": map[string]any{"compute_engine": map[string]any{
+				"project_id": "example", "zone": "us-central1-a", "instance_id": "1234567890123456789", "instance_name": "vm-1234567890123456789",
+			}},
+		}
+	}
+	gceTenantTok := strings.Join(sign(gceClaims(k8sauth.TenantBindingAudience)), ".")
+	gceGatewayTok := strings.Join(sign(gceClaims(k8sauth.GatewayCredentialTokenAudience)), ".")
+	gceSidecarTok := strings.Join(sign(gceClaims(k8sauth.SidecarBrokerTokenAudience)), ".")
+	k8sTenantTok := makeWellFormedJWT(clusterIssuer) + "tenant"
+	k8sSidecarTok := makeWellFormedJWT(clusterIssuer) + "sidecar"
+
+	k8sCalls := 0
+	kube := k8sauth.KubernetesTokenReviewerOptions{
+		ReviewerTokenPath: file,
+		CAPath:            file,
+		Transport: func(_ context.Context, req k8sauth.TokenReviewHTTPRequest) (k8sauth.TokenReviewHTTPResponse, error) {
+			k8sCalls++
+			spec := req.Body["spec"].(map[string]any)
+			tok := spec["token"].(string)
+			aud := k8sauth.TenantBindingAudience
+			if tok == k8sSidecarTok {
+				aud = k8sauth.SidecarBrokerTokenAudience
+			}
+			return k8sauth.TokenReviewHTTPResponse{
+				Status: 200,
+				Body: map[string]any{
+					"status": map[string]any{
+						"authenticated": true,
+						"audiences":     []any{aud},
+						"user": map[string]any{
+							"username": "system:serviceaccount:gateway-fixture:octogee-gw-gw1",
+							"extra": map[string]any{
+								"authentication.kubernetes.io/pod-name": []any{"octogee-gateway-gw1-0"},
+								"authentication.kubernetes.io/pod-uid":  []any{"pod-1"},
+							},
+						},
+					},
+				},
+			}, nil
+		},
+	}
+	vm := &GCEIdentityReviewerOptions{
+		Namespace:           "gateway-fixture",
+		ProjectID:           "example",
+		ServiceAccountEmail: email,
+		HTTPClient:          jwksClient,
+		JWKSURL:             "https://jwks.example.internal/certs",
+	}
+	reviewers := NewGatewayIdentityReviewers(kube, vm)
+
+	// 1. GCE metadata token on SidecarBroker route MUST be rejected (403) without dispatching to Kubernetes TokenReview.
+	var diag bytes.Buffer
+	sidecarChain := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
+		Reviewer:  reviewers.Tenant,
+		Store:     store,
+		Namespace: "gateway-fixture",
+		Metrics:   server.NewMetrics(),
+	}, NewGatewayCredentialAuthMiddleware(GatewayCredentialAuthOptions{
+		Reviewer:    reviewers.Sidecar,
+		Store:       store,
+		TokenHeader: k8sauth.SidecarBrokerTokenHeader,
+		Audience:    k8sauth.SidecarBrokerTokenAudience,
+		Namespace:   "gateway-fixture",
+		Logger:      servicelogger.New("fixture", servicelogger.WithWriter(&diag)),
+	}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+
+	reqGCESidecar := httptest.NewRequest(http.MethodPost, "/internal/connectors/access-token", nil)
+	reqGCESidecar.Header.Set(k8sauth.K8sSATokenHeader, gceTenantTok)
+	reqGCESidecar.Header.Set(k8sauth.SidecarBrokerTokenHeader, gceSidecarTok)
+	recGCESidecar := httptest.NewRecorder()
+	sidecarChain.ServeHTTP(recGCESidecar, reqGCESidecar)
+	if recGCESidecar.Code != http.StatusForbidden {
+		t.Fatalf("expected GCE metadata token on SidecarBroker to be rejected with 403, got %d", recGCESidecar.Code)
+	}
+	if k8sCalls != 0 {
+		t.Fatalf("expected GCE rejection on SidecarBroker not to hit Kubernetes TokenReview, got %d calls", k8sCalls)
+	}
+
+	// 2. GCE metadata token on GatewayCredential route still succeeds while VM gateways exist.
+	gatewayChain := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{
+		Reviewer:  reviewers.Tenant,
+		Store:     store,
+		Namespace: "gateway-fixture",
+		Metrics:   server.NewMetrics(),
+	}, NewGatewayCredentialAuthMiddleware(GatewayCredentialAuthOptions{
+		Reviewer:    reviewers.Gateway,
+		Store:       store,
+		TokenHeader: k8sauth.GatewayCredentialTokenHeader,
+		Audience:    k8sauth.GatewayCredentialTokenAudience,
+		Namespace:   "gateway-fixture",
+	}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+	reqGCEGateway := httptest.NewRequest(http.MethodPost, "/internal/fleet/vm-runtime", nil)
+	reqGCEGateway.Header.Set(k8sauth.K8sSATokenHeader, gceTenantTok)
+	reqGCEGateway.Header.Set(k8sauth.GatewayCredentialTokenHeader, gceGatewayTok)
+	recGCEGateway := httptest.NewRecorder()
+	gatewayChain.ServeHTTP(recGCEGateway, reqGCEGateway)
+	if recGCEGateway.Code != http.StatusOK {
+		t.Fatalf("expected GCE metadata token on GatewayCredential route to remain admitted (200), got %d", recGCEGateway.Code)
+	}
+
+	// 3. Kubernetes projected SA token on SidecarBroker route still succeeds (200).
+	reqK8sSidecar := httptest.NewRequest(http.MethodPost, "/internal/connectors/access-token", nil)
+	reqK8sSidecar.Header.Set(k8sauth.K8sSATokenHeader, k8sTenantTok)
+	reqK8sSidecar.Header.Set(k8sauth.SidecarBrokerTokenHeader, k8sSidecarTok)
+	recK8sSidecar := httptest.NewRecorder()
+	sidecarChain.ServeHTTP(recK8sSidecar, reqK8sSidecar)
+	if recK8sSidecar.Code != http.StatusOK {
+		t.Fatalf("expected Kubernetes SA token on SidecarBroker route to succeed (200), got %d", recK8sSidecar.Code)
+	}
+}

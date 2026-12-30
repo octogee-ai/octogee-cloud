@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -91,8 +93,10 @@ func TestPostgresGatewayStoreRefreshLimits(t *testing.T) {
 		owner       string
 		prior, want int
 	}{
-		{"shared", -1, 80}, {"shared", 16, 80}, {"shared", 40, 80}, {"shared", 100, 80}, {"shared", 64, 64},
-		{"shared", 24, 24}, {"shared", 0, 0}, {"unclaimed", 16, 40}, {"unclaimed", 80, 40},
+		{"shared", -1, 16}, {"shared", 16, 16}, {"shared", 40, 16}, {"shared", 80, 16},
+		{"shared", 12, 12}, {"shared", 8, 8}, {"shared", 6, 6}, {"shared", 0, 0},
+		{"unclaimed", -1, 8}, {"unclaimed", 8, 8}, {"unclaimed", 16, 8}, {"unclaimed", 40, 8}, {"unclaimed", 80, 8},
+		{"unclaimed", 4, 4}, {"unclaimed", 0, 0},
 	} {
 		t.Run(fmt.Sprintf("%s/%d", tc.owner, tc.prior), func(t *testing.T) {
 			tx, err := conn.Begin(ctx)
@@ -158,7 +162,7 @@ func TestPostgresGatewayStore(t *testing.T) {
 		}
 	}
 	read()
-	if limit != 80 || owner != storeRole("shared", s.scope+":"+s.id) {
+	if limit != 16 || owner != storeRole("shared", s.scope+":"+s.id) {
 		t.Fatal("gateway role was not scoped to shared slot")
 	}
 	refresh := func(membership, database int) {
@@ -346,5 +350,418 @@ func TestCloudAgentStoreTLS(t *testing.T) {
 	}
 	if cfg.TLSConfig.VerifyPeerCertificate([][]byte{{0}}, nil) == nil {
 		t.Fatal("accepted malformed certificate")
+	}
+}
+
+type simRole struct {
+	canLogin  bool
+	connLimit int
+	parents   []string
+	adopted   bool
+	dbPrivs   map[string]bool
+	config    map[string]string
+}
+
+type simRow struct {
+	vals []any
+}
+
+func (r simRow) Scan(dest ...any) error {
+	for i := range dest {
+		switch d := dest[i].(type) {
+		case *bool:
+			*d = r.vals[i].(bool)
+		case *int:
+			*d = r.vals[i].(int)
+		case *string:
+			*d = r.vals[i].(string)
+		default:
+			return fmt.Errorf("unsupported scan dest %T", dest[i])
+		}
+	}
+	return nil
+}
+
+type simStringRows struct {
+	pgx.Rows
+	items []string
+	idx   int
+}
+
+func (r *simStringRows) Close()                                       {}
+func (r *simStringRows) Err() error                                   { return nil }
+func (r *simStringRows) CommandTag() pgconn.CommandTag                { return pgconn.CommandTag{} }
+func (r *simStringRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (r *simStringRows) Next() bool {
+	r.idx++
+	return r.idx <= len(r.items)
+}
+func (r *simStringRows) Scan(dest ...any) error {
+	*(dest[0].(*string)) = r.items[r.idx-1]
+	return nil
+}
+func (r *simStringRows) Values() ([]any, error) { return []any{r.items[r.idx-1]}, nil }
+func (r *simStringRows) RawValues() [][]byte    { return nil }
+func (r *simStringRows) Conn() *pgx.Conn        { return nil }
+
+type pgCatalogSimTx struct {
+	pgx.Tx
+	db                  string
+	admin               string
+	canSetTempFileLimit bool
+	roles               map[string]*simRole
+}
+
+func newPgCatalogSimTx(db string) *pgCatalogSimTx {
+	return &pgCatalogSimTx{
+		db:                  db,
+		admin:               "octogee_admin",
+		canSetTempFileLimit: true,
+		roles:               map[string]*simRole{},
+	}
+}
+
+func unquoteIdent(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return strings.ReplaceAll(s[1:len(s)-1], `""`, `"`)
+	}
+	return s
+}
+
+func (tx *pgCatalogSimTx) ensureRole(name string) *simRole {
+	r := tx.roles[name]
+	if r == nil {
+		r = &simRole{connLimit: -1, dbPrivs: map[string]bool{}, config: map[string]string{}}
+		tx.roles[name] = r
+	}
+	return r
+}
+
+func (tx *pgCatalogSimTx) Query(_ context.Context, q string, args ...any) (pgx.Rows, error) {
+	if strings.Contains(q, "FROM pg_auth_members") {
+		name := args[0].(string)
+		var parents []string
+		if r := tx.roles[name]; r != nil {
+			parents = slices.Clone(r.parents)
+		}
+		return &simStringRows{items: parents}, nil
+	}
+	return nil, fmt.Errorf("unexpected query: %s", q)
+}
+
+func (tx *pgCatalogSimTx) QueryRow(_ context.Context, q string, args ...any) pgx.Row {
+	switch {
+	case strings.Contains(q, "FROM pg_namespace"):
+		return simRow{vals: []any{false}}
+	case strings.Contains(q, "SELECT current_database(),current_user"):
+		return simRow{vals: []any{tx.db, tx.admin}}
+	case strings.Contains(q, "SELECT EXISTS(SELECT FROM pg_roles WHERE rolname=$1)"):
+		_, ok := tx.roles[args[0].(string)]
+		return simRow{vals: []any{ok}}
+	case strings.Contains(q, "count(DISTINCT a.privilege_type) = 2"):
+		r := tx.ensureRole(args[0].(string))
+		return simRow{vals: []any{r.adopted, r.dbPrivs["CONNECT"] && r.dbPrivs["CREATE"]}}
+	case strings.Contains(q, "privilege_type = 'CONNECT'") && strings.Contains(q, "privilege_type = 'CREATE'"):
+		r := tx.ensureRole(args[0].(string))
+		return simRow{vals: []any{r.adopted, r.dbPrivs["CONNECT"], r.dbPrivs["CREATE"]}}
+	case strings.Contains(q, "has_parameter_privilege"):
+		return simRow{vals: []any{tx.canSetTempFileLimit}}
+	case strings.Contains(q, "SELECT rolconnlimit FROM pg_roles WHERE rolname=$1"):
+		r := tx.ensureRole(args[0].(string))
+		return simRow{vals: []any{r.connLimit}}
+	case strings.Contains(q, "SELECT quote_literal($1::text)"):
+		return simRow{vals: []any{"'" + strings.ReplaceAll(args[0].(string), "'", "''") + "'"}}
+	default:
+		panic("unexpected QueryRow: " + q)
+	}
+}
+
+func (tx *pgCatalogSimTx) Exec(_ context.Context, stmt string, _ ...any) (pgconn.CommandTag, error) {
+	switch {
+	case strings.HasPrefix(stmt, "SET LOCAL "), strings.HasPrefix(stmt, "SELECT pg_advisory_xact_lock"):
+		return pgconn.CommandTag{}, nil
+	case strings.HasPrefix(stmt, "CREATE ROLE "):
+		rest := strings.TrimPrefix(stmt, "CREATE ROLE ")
+		fields := strings.Fields(rest)
+		r := tx.ensureRole(unquoteIdent(fields[0]))
+		r.canLogin = slices.Contains(fields, "LOGIN")
+		for i := 0; i+2 < len(fields); i++ {
+			if fields[i] == "CONNECTION" && fields[i+1] == "LIMIT" {
+				n, _ := strconv.Atoi(fields[i+2])
+				r.connLimit = n
+			}
+		}
+	case strings.HasPrefix(stmt, "GRANT ") && strings.Contains(stmt, " ON DATABASE "):
+		rest := strings.TrimPrefix(stmt, "GRANT ")
+		privPart, afterOn, _ := strings.Cut(rest, " ON DATABASE ")
+		_, grantee, _ := strings.Cut(afterOn, " TO ")
+		r := tx.ensureRole(unquoteIdent(grantee))
+		for _, p := range strings.Split(privPart, ",") {
+			r.dbPrivs[strings.TrimSpace(p)] = true
+		}
+	case strings.HasPrefix(stmt, "REVOKE ") && strings.Contains(stmt, " ON DATABASE "):
+		rest := strings.TrimPrefix(stmt, "REVOKE ")
+		privPart, afterOn, _ := strings.Cut(rest, " ON DATABASE ")
+		_, grantee, _ := strings.Cut(afterOn, " FROM ")
+		r := tx.ensureRole(unquoteIdent(grantee))
+		for _, p := range strings.Split(privPart, ",") {
+			delete(r.dbPrivs, strings.TrimSpace(p))
+		}
+	case strings.HasPrefix(stmt, "GRANT ") && strings.Contains(stmt, " WITH INHERIT TRUE, SET TRUE"):
+		rest := strings.TrimPrefix(stmt, "GRANT ")
+		rolePart, _, _ := strings.Cut(rest, " TO ")
+		tx.ensureRole(unquoteIdent(rolePart)).adopted = true
+	case strings.HasPrefix(stmt, "GRANT "):
+		rest := strings.TrimPrefix(stmt, "GRANT ")
+		parent, member, _ := strings.Cut(rest, " TO ")
+		pName, mName := unquoteIdent(parent), unquoteIdent(member)
+		r := tx.ensureRole(mName)
+		if !slices.Contains(r.parents, pName) {
+			r.parents = append(r.parents, pName)
+		}
+	case strings.HasPrefix(stmt, "REVOKE "):
+		rest := strings.TrimPrefix(stmt, "REVOKE ")
+		parent, member, _ := strings.Cut(rest, " FROM ")
+		pName, mName := unquoteIdent(parent), unquoteIdent(member)
+		if r := tx.roles[mName]; r != nil {
+			r.parents = slices.DeleteFunc(r.parents, func(v string) bool { return v == pName })
+		}
+	case strings.HasPrefix(stmt, "ALTER ROLE "):
+		rest := strings.TrimPrefix(stmt, "ALTER ROLE ")
+		fields := strings.Fields(rest)
+		name := unquoteIdent(fields[0])
+		r := tx.ensureRole(name)
+		if len(fields) == 1 {
+			return pgconn.CommandTag{}, nil
+		}
+		switch {
+		case fields[1] == "SET":
+			_, setExpr, _ := strings.Cut(rest, " SET ")
+			k, v, _ := strings.Cut(setExpr, "=")
+			param := strings.TrimSpace(k)
+			if param == "temp_file_limit" && !tx.canSetTempFileLimit {
+				return pgconn.CommandTag{}, fmt.Errorf(`ERROR: permission denied to set parameter "temp_file_limit" (SQLSTATE 42501)`)
+			}
+			r.config[param] = unquoteIdent(v)
+		case fields[1] == "CONNECTION" && fields[2] == "LIMIT":
+			n, _ := strconv.Atoi(fields[3])
+			r.connLimit = n
+		case fields[1] == "LOGIN":
+			r.canLogin = true
+		}
+	default:
+		return pgconn.CommandTag{}, fmt.Errorf("unexpected Exec: %s", stmt)
+	}
+	return pgconn.CommandTag{}, nil
+}
+
+func TestGatewayStoreHardeningConnectionLimitsTimeoutsAndCreatePrivilege(t *testing.T) {
+	uid, slug := "alice", "alice-builder"
+	isoRoot := platformstate.GatewayRoot{GatewayID: "gw-iso", GatewayClass: "isolated", OwnerUID: &uid, BuilderSlug: &slug}
+	sharedRoot := platformstate.GatewayRoot{GatewayID: "gw-shared", GatewayClass: "shared"}
+	user := &platformstate.PlatformUserRecord{UID: uid, Slug: &slug}
+	baseEnv := map[string]string{
+		"OPENCLAW_AGENT_STORE_ADMIN_DSN":  "postgresql://admin/octogee_agents",
+		"OPENCLAW_AGENT_STORE_CLIENT_DSN": "postgresql://client/octogee_agents?sslmode=require",
+	}
+
+	// 1. Verify connection limits (8 isolated, 16 shared) and role-scoped timeouts/temp_file_limit.
+	tx := newPgCatalogSimTx("octogee_agents")
+	isoStore, err := resolveStore(isoRoot, user, baseEnv)
+	if err != nil {
+		t.Fatalf("resolveStore isolated: %v", err)
+	}
+	sharedStore, err := resolveStore(sharedRoot, nil, baseEnv)
+	if err != nil {
+		t.Fatalf("resolveStore shared: %v", err)
+	}
+	if err := isoStore.issue(t.Context(), tx, "tok-iso", func() error { return nil }); err != nil {
+		t.Fatalf("isolated issue: %v", err)
+	}
+	if err := sharedStore.issue(t.Context(), tx, "tok-shared", func() error { return nil }); err != nil {
+		t.Fatalf("shared issue: %v", err)
+	}
+
+	isoLogin := tx.roles[isoStore.login()]
+	sharedLogin := tx.roles[sharedStore.login()]
+	if isoLogin == nil || isoLogin.connLimit != 8 {
+		t.Fatalf("expected isolated CONNECTION LIMIT 8, got %+v", isoLogin)
+	}
+	if sharedLogin == nil || sharedLogin.connLimit != 16 {
+		t.Fatalf("expected shared CONNECTION LIMIT 16, got %+v", sharedLogin)
+	}
+
+	wantGuardrails := map[string]string{
+		"statement_timeout":                   "15s",
+		"idle_in_transaction_session_timeout": "30s",
+		"lock_timeout":                        "5s",
+		"temp_file_limit":                     "64MB",
+	}
+	for label, roleName := range map[string]string{
+		"isolated owner": isoStore.binding().Owner,
+		"isolated login": isoStore.login(),
+		"shared owner":   sharedStore.binding().Owner,
+		"shared login":   sharedStore.login(),
+	} {
+		role := tx.roles[roleName]
+		if role == nil {
+			t.Fatalf("missing %s role %q", label, roleName)
+		}
+		for k, want := range wantGuardrails {
+			if got := role.config[k]; got != want {
+				t.Fatalf("%s (%s) config[%q] = %q, want %q", label, roleName, k, got, want)
+			}
+		}
+	}
+
+	// 1b. Non-superuser CREATEROLE admin lacking SET privilege on temp_file_limit still configures USERSET timeouts cleanly.
+	txNoTempPriv := newPgCatalogSimTx("octogee_agents")
+	txNoTempPriv.canSetTempFileLimit = false
+	if err := isoStore.issue(t.Context(), txNoTempPriv, "tok-iso-scoped", func() error { return nil }); err != nil {
+		t.Fatalf("scoped CREATEROLE admin issue without temp_file_limit privilege: %v", err)
+	}
+	for label, roleName := range map[string]string{
+		"scoped owner": isoStore.binding().Owner,
+		"scoped login": isoStore.login(),
+	} {
+		role := txNoTempPriv.roles[roleName]
+		if role == nil {
+			t.Fatalf("missing %s role %q", label, roleName)
+		}
+		for k, want := range map[string]string{
+			"statement_timeout":                   "15s",
+			"idle_in_transaction_session_timeout": "30s",
+			"lock_timeout":                        "5s",
+		} {
+			if got := role.config[k]; got != want {
+				t.Fatalf("%s (%s) config[%q] = %q, want %q", label, roleName, k, got, want)
+			}
+		}
+		if _, hasTemp := role.config["temp_file_limit"]; hasTemp {
+			t.Fatalf("%s (%s) unexpectedly set temp_file_limit without parameter privilege: %v", label, roleName, role.config)
+		}
+	}
+
+	// 2. Verify clamping of unlimited (-1) and legacy (40/80) limits while preserving holds (0) and existing positive limits <= budget (including shared connlimit=8).
+	for _, tc := range []struct {
+		store gatewayStore
+		prior int
+		want  int
+	}{
+		{isoStore, -1, 8},
+		{isoStore, 40, 8},
+		{isoStore, 16, 8},
+		{isoStore, 8, 8},
+		{isoStore, 4, 4},
+		{isoStore, 0, 0},
+		{sharedStore, -1, 16},
+		{sharedStore, 80, 16},
+		{sharedStore, 40, 16},
+		{sharedStore, 16, 16},
+		{sharedStore, 12, 12},
+		{sharedStore, 8, 8},
+		{sharedStore, 0, 0},
+	} {
+		txClamp := newPgCatalogSimTx("octogee_agents")
+		txClamp.ensureRole(tc.store.login()).connLimit = tc.prior
+		if err := tc.store.issue(t.Context(), txClamp, "tok-clamp", func() error { return nil }); err != nil {
+			t.Fatalf("clamp %s/%d: %v", tc.store.owner, tc.prior, err)
+		}
+		if got := txClamp.roles[tc.store.login()].connLimit; got != tc.want {
+			t.Fatalf("clamp %s prior=%d: got %d, want %d", tc.store.owner, tc.prior, got, tc.want)
+		}
+	}
+
+	// 3. When OCTOGEE_WITHHOLD_AGENT_STORE_CREATE=true, pre-existing CREATE ON DATABASE is revoked on reconcile while CONNECT is granted.
+	withholdEnv := map[string]string{
+		"OPENCLAW_AGENT_STORE_ADMIN_DSN":      baseEnv["OPENCLAW_AGENT_STORE_ADMIN_DSN"],
+		"OPENCLAW_AGENT_STORE_CLIENT_DSN":     baseEnv["OPENCLAW_AGENT_STORE_CLIENT_DSN"],
+		"OCTOGEE_WITHHOLD_AGENT_STORE_CREATE": "true",
+	}
+	hardenedIso, err := resolveStore(isoRoot, user, withholdEnv)
+	if err != nil {
+		t.Fatalf("resolveStore withholdCreate: %v", err)
+	}
+	isoOwner := hardenedIso.binding().Owner
+	if !tx.roles[isoOwner].dbPrivs["CREATE"] {
+		t.Fatalf("expected baseline owner role to start with CREATE before withhold reconcile")
+	}
+	if err := hardenedIso.issue(t.Context(), tx, "tok-iso-hardened", func() error { return nil }); err != nil {
+		t.Fatalf("hardened issue: %v", err)
+	}
+	if !tx.roles[isoOwner].dbPrivs["CONNECT"] || tx.roles[isoOwner].dbPrivs["CREATE"] {
+		t.Fatalf("expected CONNECT=true and CREATE=false after withhold reconcile, got %v", tx.roles[isoOwner].dbPrivs)
+	}
+}
+
+func TestPostgresGatewayStoreNonSuperuserCreateRoleAdmin(t *testing.T) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
+	}
+	ctx := t.Context()
+	conn, err := connectAgentStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("test database unavailable: %v", err)
+	}
+	defer conn.Close(ctx)
+
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+
+	suffix := fmt.Sprintf("%x", time.Now().UnixNano())
+	scopedAdmin := "octogee_scoped_admin_" + suffix
+	qAdmin := pgx.Identifier{scopedAdmin}.Sanitize()
+	qDB := pgx.Identifier{conn.Config().Database}.Sanitize()
+
+	for _, stmt := range []string{
+		"CREATE ROLE " + qAdmin + " NOLOGIN NOSUPERUSER NOCREATEDB CREATEROLE NOREPLICATION NOBYPASSRLS",
+		"GRANT " + qAdmin + " TO CURRENT_USER WITH SET TRUE",
+		"GRANT CONNECT, CREATE ON DATABASE " + qDB + " TO " + qAdmin + " WITH GRANT OPTION",
+		"SET LOCAL ROLE " + qAdmin,
+	} {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			t.Fatalf("setup scoped CREATEROLE admin (%s): %v", stmt, err)
+		}
+	}
+
+	var isSuper, canCreateRole, canSetTemp bool
+	if err := tx.QueryRow(ctx, `
+		SELECT rolsuper, rolcreaterole, has_parameter_privilege(current_user, 'temp_file_limit', 'SET')
+		FROM pg_roles WHERE rolname = current_user`).Scan(&isSuper, &canCreateRole, &canSetTemp); err != nil {
+		t.Fatal(err)
+	}
+	if isSuper || !canCreateRole || canSetTemp {
+		t.Fatalf("expected non-superuser CREATEROLE without temp_file_limit privilege, got super=%t createrole=%t canSetTemp=%t", isSuper, canCreateRole, canSetTemp)
+	}
+
+	s := gatewayStore{id: "scoped-" + suffix, scope: conn.Config().Database, owner: "shared"}
+	if err := s.issue(ctx, tx, "fixture-scoped-token", func() error { return nil }); err != nil {
+		t.Fatalf("issue under non-superuser CREATEROLE admin failed: %v", err)
+	}
+
+	for _, roleName := range []string{s.binding().Owner, s.login()} {
+		var rolconfig []string
+		if err := tx.QueryRow(ctx, "SELECT COALESCE(rolconfig, '{}'::text[]) FROM pg_roles WHERE rolname = $1", roleName).Scan(&rolconfig); err != nil {
+			t.Fatalf("read rolconfig for %s: %v", roleName, err)
+		}
+		for _, want := range []string{
+			"statement_timeout=15s",
+			"idle_in_transaction_session_timeout=30s",
+			"lock_timeout=5s",
+		} {
+			if !slices.Contains(rolconfig, want) {
+				t.Fatalf("role %s missing %q in rolconfig %v", roleName, want, rolconfig)
+			}
+		}
+		for _, entry := range rolconfig {
+			if strings.HasPrefix(entry, "temp_file_limit=") {
+				t.Fatalf("role %s unexpectedly configured temp_file_limit without parameter privilege: %v", roleName, rolconfig)
+			}
+		}
 	}
 }

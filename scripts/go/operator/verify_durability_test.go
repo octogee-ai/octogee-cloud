@@ -108,9 +108,16 @@ func (d *durable) tools(t *testing.T, cluster deploymentTarget) tools {
 				policies, found := d.disks[words[3]]
 				return reported(object{"resourcePolicies": policies}, found && c.Flag("--zone") == cluster.Region+"-a" && c.Flag("--project") == cluster.ClusterProjectID)
 			case "compute disks add-resource-policies":
+				if len(d.disks[words[3]]) > 0 {
+					return scripttest.Fail("ResourcePoliciesAlreadyAttached")
+				}
 				if !d.stuck {
 					d.disks[words[3]] = append(d.disks[words[3]], cluster.policy(c.Flag("--resource-policies")))
 				}
+				return reply{}
+			case "compute disks remove-resource-policies":
+				targetPolicy := cluster.policy(c.Flag("--resource-policies"))
+				d.disks[words[3]] = slices.DeleteFunc(d.disks[words[3]], func(p string) bool { return p == targetPolicy })
 				return reply{}
 			case "storage cp " + words[2]:
 				d.receipts = append(d.receipts, read(t, words[2]))
@@ -201,6 +208,13 @@ func TestDurableDisksGetTheDailySnapshotSchedule(t *testing.T) {
 		t.Fatal(err)
 	}
 	detach := func(d *durable) { d.disks[first], d.disks[second] = nil, nil }
+	hourlySchedule := func(d *durable, storageLoc string) {
+		d.schedule["snapshotSchedulePolicy"] = object{
+			"schedule":           object{"hourlySchedule": object{"hoursInCycle": 1, "startTime": "00:00"}},
+			"snapshotProperties": object{"storageLocations": []string{storageLoc}},
+			"retentionPolicy":    object{"maxRetentionDays": 7, "onSourceDiskDelete": "APPLY_RETENTION_POLICY"},
+		}
+	}
 	volume := func(d *durable) object {
 		return d.volumes["pv-"+central.Namespace+"-gitea-shared-storage"]["spec"].(object)
 	}
@@ -210,11 +224,36 @@ func TestDurableDisksGetTheDailySnapshotSchedule(t *testing.T) {
 		attached             bool
 		reason               string
 	}{
-		"already attached":         {},
-		"nothing to apply":         {args: "--apply"},
-		"attached to both":         {args: "--apply", arrange: detach, attached: true},
-		"attached to one":          {args: "--apply", arrange: func(d *durable) { d.disks[second] = nil }, attached: true},
-		"second region":            {target: "test-west", policy: "octogee-west-pvc-daily", args: "--apply", arrange: detach, attached: true},
+		"already attached":       {},
+		"nothing to apply":       {args: "--apply"},
+		"attached to both":       {args: "--apply", arrange: detach, attached: true},
+		"attached to one":        {args: "--apply", arrange: func(d *durable) { d.disks[second] = nil }, attached: true},
+		"second region":          {target: "test-west", policy: "octogee-west-pvc-daily", args: "--apply", arrange: detach, attached: true},
+		"hourly multi-region us": {policy: "octogee-central-pvc-hourly", args: "--policy=hourly --apply", arrange: func(d *durable) { detach(d); hourlySchedule(d, "us") }, attached: true},
+		"hourly regional":        {policy: "octogee-central-pvc-hourly", args: "--policy=hourly", arrange: func(d *durable) { hourlySchedule(d, central.Region) }},
+		"daily rejects us storage": {args: "--policy=daily --apply", arrange: func(d *durable) {
+			detach(d)
+			d.schedule["snapshotSchedulePolicy"].(object)["snapshotProperties"] = object{"storageLocations": []string{"us"}}
+		}, reason: "identity or configuration is invalid"},
+		"daily to hourly verify refuses": {policy: "octogee-central-pvc-hourly", args: "--policy=hourly", arrange: func(d *durable) {
+			hourlySchedule(d, "us")
+			d.disks[first] = []string{central.policy("octogee-central-pvc-daily")}
+			d.disks[second] = []string{central.policy("octogee-central-pvc-daily")}
+		}, reason: "octogee-central-pvc-daily"},
+		"daily to hourly transition": {policy: "octogee-central-pvc-hourly", args: "--policy=hourly --apply", arrange: func(d *durable) {
+			hourlySchedule(d, "us")
+			d.disks[first] = []string{central.policy("octogee-central-pvc-daily")}
+			d.disks[second] = []string{central.policy("octogee-central-pvc-daily")}
+		}, attached: true},
+		"hourly to daily verify refuses": {args: "--policy=daily", arrange: func(d *durable) {
+			d.disks[first] = []string{central.policy("octogee-central-pvc-hourly")}
+			d.disks[second] = []string{central.policy("octogee-central-pvc-hourly")}
+		}, reason: "octogee-central-pvc-hourly"},
+		"hourly to daily transition": {args: "--policy=daily --apply", arrange: func(d *durable) {
+			d.disks[first] = []string{central.policy("octogee-central-pvc-hourly")}
+			d.disks[second] = []string{central.policy("octogee-central-pvc-hourly")}
+		}, attached: true},
+		"unsupported cadence":      {args: "--policy=weekly", reason: "Unsupported --policy value"},
 		"not attached":             {arrange: detach, reason: "has no durable PVC snapshot schedule"},
 		"attachment has no effect": {args: "--apply", arrange: func(d *durable) { detach(d); d.stuck = true }, reason: "did not converge"},
 		"no schedule":              {args: "--apply", arrange: func(d *durable) { detach(d); d.schedule = object{} }, reason: "schedule is unavailable"},
@@ -266,6 +305,7 @@ func TestDurableDisksGetTheDailySnapshotSchedule(t *testing.T) {
 				result.Refused(t, tc.reason)
 				if !d.stuck {
 					result.Never(t, "add-resource-policies")
+					result.Never(t, "remove-resource-policies")
 				}
 				if len(d.receipts) != 0 {
 					t.Errorf("recorded a failed run: %s", d.receipts)
@@ -281,7 +321,7 @@ func TestDurableDisksGetTheDailySnapshotSchedule(t *testing.T) {
 			if attached := len(result.Matching("add-resource-policies")) != 0; attached != tc.attached {
 				t.Errorf("attached a schedule: %v", attached)
 			}
-			if applied := tc.args != ""; applied != (len(d.receipts) == 1) || applied && d.receipts[0] != result.Stdout {
+			if applied := strings.Contains(tc.args, "--apply"); applied != (len(d.receipts) == 1) || applied && d.receipts[0] != result.Stdout {
 				t.Errorf("recorded %q, printed %s", d.receipts, result.Stdout)
 			}
 		})

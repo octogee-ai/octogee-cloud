@@ -4,6 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TARGET_SELECTOR=""
 APPLY=false
+POLICY_CADENCE="daily"
 POLICY_NAME=""
 RECEIPT_BUCKET="gs://octogee-terraform-state/receipts/pvc-snapshot-schedules"
 PVC_NAMES=("gitea-shared-storage" "mattermost-data")
@@ -11,6 +12,9 @@ PVC_NAMES=("gitea-shared-storage" "mattermost-data")
 for argument in "$@"; do
   case "${argument}" in
     --target=*) TARGET_SELECTOR="${argument}" ;;
+    --policy=daily) POLICY_CADENCE="daily" ;;
+    --policy=hourly) POLICY_CADENCE="hourly" ;;
+    --policy=*) echo "Unsupported --policy value (expected daily or hourly): ${argument}" >&2; exit 2 ;;
     --apply) APPLY=true ;;
     *) echo "Unknown argument: ${argument}" >&2; exit 2 ;;
   esac
@@ -25,13 +29,18 @@ fi
 source "${REPO_ROOT}/scripts/lib/deployment-target.sh"
 octogee_load_deployment_target "${TARGET_SELECTOR}"
 
+SIBLING_CADENCE="hourly"
+if [[ "${POLICY_CADENCE}" == "hourly" ]]; then
+  SIBLING_CADENCE="daily"
+fi
+
 case "${TARGET_ID}" in
   test-central|prod-central)
-    POLICY_NAME="octogee-central-pvc-daily"
+    POLICY_PREFIX="octogee-central-pvc"
     EXPECTED_REGION="us-central1"
     ;;
   test-west|prod-west)
-    POLICY_NAME="octogee-west-pvc-daily"
+    POLICY_PREFIX="octogee-west-pvc"
     EXPECTED_REGION="us-west1"
     ;;
   *)
@@ -39,6 +48,8 @@ case "${TARGET_ID}" in
     exit 2
     ;;
 esac
+POLICY_NAME="${POLICY_PREFIX}-${POLICY_CADENCE}"
+SIBLING_POLICY_NAME="${POLICY_PREFIX}-${SIBLING_CADENCE}"
 if [[ "${TARGET_REGION}" != "${EXPECTED_REGION}" ]]; then
   echo "Deployment target ${TARGET_ID} does not resolve to ${EXPECTED_REGION}" >&2
   exit 2
@@ -63,6 +74,7 @@ printf '%s\n' '[]' >"${DISKS_JSON}"
 
 EXPECTED_REGION_URI="https://www.googleapis.com/compute/v1/projects/${TARGET_CLUSTER_PROJECT}/regions/${TARGET_REGION}"
 EXPECTED_POLICY_URI="${EXPECTED_REGION_URI}/resourcePolicies/${POLICY_NAME}"
+SIBLING_POLICY_URI="${EXPECTED_REGION_URI}/resourcePolicies/${SIBLING_POLICY_NAME}"
 if ! schedule_json="$(gcloud compute resource-policies describe "${POLICY_NAME}" \
   --project="${TARGET_CLUSTER_PROJECT}" \
   --region="${TARGET_REGION}" \
@@ -73,14 +85,27 @@ fi
 if ! jq -e \
   --arg name "${POLICY_NAME}" \
   --arg region "${EXPECTED_REGION_URI}" \
-  --arg storageRegion "${TARGET_REGION}" '
+  --arg storageRegion "${TARGET_REGION}" \
+  --arg cadence "${POLICY_CADENCE}" '
   .name == $name and
   .region == $region and
-  .snapshotSchedulePolicy.schedule.dailySchedule.daysInCycle == 1 and
-  .snapshotSchedulePolicy.schedule.dailySchedule.startTime == "08:00" and
-  .snapshotSchedulePolicy.retentionPolicy.maxRetentionDays == 14 and
   .snapshotSchedulePolicy.retentionPolicy.onSourceDiskDelete == "APPLY_RETENTION_POLICY" and
-  .snapshotSchedulePolicy.snapshotProperties.storageLocations == [$storageRegion]
+  (
+    if $cadence == "hourly" then
+      (
+        .snapshotSchedulePolicy.snapshotProperties.storageLocations == [$storageRegion] or
+        .snapshotSchedulePolicy.snapshotProperties.storageLocations == ["us"]
+      ) and
+      .snapshotSchedulePolicy.schedule.hourlySchedule.hoursInCycle == 1 and
+      (.snapshotSchedulePolicy.schedule.hourlySchedule.startTime | type == "string" and test("^([01][0-9]|2[0-3]):00$")) and
+      (.snapshotSchedulePolicy.retentionPolicy.maxRetentionDays >= 1 and .snapshotSchedulePolicy.retentionPolicy.maxRetentionDays <= 35)
+    else
+      .snapshotSchedulePolicy.snapshotProperties.storageLocations == [$storageRegion] and
+      .snapshotSchedulePolicy.schedule.dailySchedule.daysInCycle == 1 and
+      .snapshotSchedulePolicy.schedule.dailySchedule.startTime == "08:00" and
+      .snapshotSchedulePolicy.retentionPolicy.maxRetentionDays == 14
+    end
+  )
   ' \
   <<<"${schedule_json}" >/dev/null; then
   echo "Durable PVC snapshot schedule identity or configuration is invalid: ${POLICY_NAME}" >&2
@@ -173,14 +198,30 @@ for pvc_name in "${PVC_NAMES[@]}"; do
     exit 1
   fi
 
-  unexpected_policy="$(jq -r --arg expected "${EXPECTED_POLICY_URI}" '(.resourcePolicies // [])[] | select(. != $expected)' <<<"${disk_json}" | head -n 1)"
+  unexpected_policy="$(jq -r \
+    --arg expected "${EXPECTED_POLICY_URI}" \
+    --arg sibling "${SIBLING_POLICY_URI}" \
+    '(.resourcePolicies // [])[] | select(. != $expected and . != $sibling)' \
+    <<<"${disk_json}" | head -n 1)"
   if [[ -n "${unexpected_policy}" ]]; then
     echo "GCE disk ${disk_name} has unexpected resource policy: ${unexpected_policy}" >&2
     exit 1
   fi
+  has_sibling="$(jq -r --arg sibling "${SIBLING_POLICY_URI}" '((.resourcePolicies // []) | index($sibling)) != null' <<<"${disk_json}")"
+  has_expected="$(jq -r --arg expected "${EXPECTED_POLICY_URI}" '((.resourcePolicies // []) | index($expected)) != null' <<<"${disk_json}")"
   attached_this_run=false
-  policy_count="$(jq '(.resourcePolicies // []) | length' <<<"${disk_json}")"
-  if [[ "${policy_count}" -eq 0 ]]; then
+  if [[ "${has_sibling}" == "true" ]]; then
+    if [[ "${APPLY}" != "true" ]]; then
+      echo "GCE disk ${disk_name} has ${SIBLING_POLICY_NAME} attached instead of ${POLICY_NAME} (re-run with --apply to transition)" >&2
+      exit 1
+    fi
+    gcloud compute disks remove-resource-policies "${disk_name}" \
+      --project="${TARGET_CLUSTER_PROJECT}" \
+      "${location_argument}" \
+      --resource-policies="${SIBLING_POLICY_NAME}" \
+      --quiet >/dev/null
+  fi
+  if [[ "${has_expected}" != "true" ]]; then
     if [[ "${APPLY}" != "true" ]]; then
       echo "GCE disk ${disk_name} has no durable PVC snapshot schedule" >&2
       exit 1
@@ -191,6 +232,8 @@ for pvc_name in "${PVC_NAMES[@]}"; do
       --resource-policies="${POLICY_NAME}" \
       --quiet >/dev/null
     attached_this_run=true
+  fi
+  if [[ "${has_sibling}" == "true" || "${attached_this_run}" == "true" ]]; then
     if ! disk_json="$(gcloud compute disks describe "${disk_name}" \
       --project="${TARGET_CLUSTER_PROJECT}" \
       "${location_argument}" \

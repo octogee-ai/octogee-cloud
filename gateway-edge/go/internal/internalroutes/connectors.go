@@ -56,6 +56,7 @@ type ConnectorsDeps struct {
 	Logger             *logging.Logger
 	Client             *http.Client
 	AuthMW             func(http.Handler) http.Handler
+	Reviewer           auth.Reviewer
 	ClaimedOwnerSlug   func() string
 	ReadRuntimeToken   func(ctx context.Context, connectorID string) (string, bool, error)
 	ReadGithubCloneAcc func(ctx context.Context, projectSlug string) (*GithubProjectCloneAccess, error)
@@ -70,7 +71,10 @@ func NewInternalConnectorsHandler(deps ConnectorsDeps) http.Handler {
 	authMW := deps.AuthMW
 	if authMW == nil {
 		authMW = func(next http.Handler) http.Handler {
-			return auth.RequireGatewayInternalAuth(auth.InternalAuthOptions{Getenv: getenv}, next)
+			return auth.RequireGatewayInternalAuth(auth.InternalAuthOptions{
+				Reviewer: deps.Reviewer,
+				Getenv:   getenv,
+			}, next)
 		}
 	}
 	claimedSlug := deps.ClaimedOwnerSlug

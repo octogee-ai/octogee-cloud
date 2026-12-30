@@ -9,7 +9,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -289,4 +293,169 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestKubernetesTokenReviewerCoalescesConcurrentIdenticalTokens(t *testing.T) {
+	dir := t.TempDir()
+	tokPath := filepath.Join(dir, "reviewer-tok")
+	caPath := filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(tokPath, []byte("reviewer-bearer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caPath, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+
+	reviewer := NewKubernetesTokenReviewer(KubernetesTokenReviewerOptions{
+		ReviewerTokenPath: tokPath,
+		CAPath:            caPath,
+		Transport: func(_ context.Context, _ TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
+			calls.Add(1)
+			once.Do(func() { close(started) })
+			<-release
+			return TokenReviewHTTPResponse{
+				Status: http.StatusOK,
+				Body: map[string]any{
+					"status": map[string]any{
+						"authenticated": true,
+						"audiences":     []any{TenantBindingAudience},
+						"user": map[string]any{
+							"username": "system:serviceaccount:octogee:octogee-gw-gw1",
+						},
+					},
+				},
+			}, nil
+		},
+	})
+
+	jwt := strings.Repeat("a", 20) + "." + strings.Repeat("b", 20) + "." + strings.Repeat("c", 20)
+	const n = 20
+	var wg sync.WaitGroup
+	results := make(chan ReviewResult, n)
+	errs := make(chan error, n)
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := reviewer.Review(t.Context(), jwt)
+			results <- res
+			errs <- err
+		}()
+	}
+	<-started
+	close(release)
+	wg.Wait()
+	close(results)
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Review error: %v", err)
+		}
+	}
+	for res := range results {
+		if !res.Authenticated || res.SAName != "octogee-gw-gw1" {
+			t.Fatalf("unexpected concurrent ReviewResult: %+v", res)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 20 concurrent Review calls to coalesce into 1 TokenReview RPC, got %d", got)
+	}
+}
+
+func TestKubernetesTokenReviewerAtomicCachePublishAndFlightRemoval(t *testing.T) {
+	dir := t.TempDir()
+	tokPath := filepath.Join(dir, "reviewer-tok")
+	caPath := filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(tokPath, []byte("reviewer-bearer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caPath, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Unix(1_800_000_000, 0).UTC()
+	var calls atomic.Int32
+	var transport1Done atomic.Bool
+	var hookFired atomic.Bool
+
+	fresh2Done := make(chan struct{})
+	var fresh2Res ReviewResult
+	var fresh2Err error
+
+	var reviewer *KubernetesTokenReviewer
+	jwt := strings.Repeat("d", 20) + "." + strings.Repeat("e", 20) + "." + strings.Repeat("f", 20)
+
+	reviewer = NewKubernetesTokenReviewer(KubernetesTokenReviewerOptions{
+		ReviewerTokenPath: tokPath,
+		CAPath:            caPath,
+		Now: func() time.Time {
+			if transport1Done.Load() && hookFired.CompareAndSwap(false, true) {
+				entered := make(chan struct{})
+				go func() {
+					defer close(fresh2Done)
+					close(entered)
+					fresh2Res, fresh2Err = reviewer.Review(t.Context(), jwt, ReviewOptions{Fresh: true})
+				}()
+				<-entered
+				for range 2000 {
+					runtime.Gosched()
+				}
+			}
+			return t0
+		},
+		Transport: func(_ context.Context, _ TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				defer transport1Done.Store(true)
+			}
+			return TokenReviewHTTPResponse{
+				Status: http.StatusOK,
+				Body: map[string]any{
+					"status": map[string]any{
+						"authenticated": true,
+						"audiences":     []any{TenantBindingAudience},
+						"user": map[string]any{
+							"username": "system:serviceaccount:octogee:octogee-gw-call-" + strconv.Itoa(int(n)),
+						},
+					},
+				},
+			}, nil
+		},
+	})
+
+	res1, err := reviewer.Review(t.Context(), jwt, ReviewOptions{Fresh: true})
+	if err != nil {
+		t.Fatalf("initial Fresh Review error: %v", err)
+	}
+	if !res1.Authenticated || res1.SAName != "octogee-gw-call-1" {
+		t.Fatalf("unexpected initial Fresh ReviewResult: %+v", res1)
+	}
+
+	<-fresh2Done
+	if fresh2Err != nil {
+		t.Fatalf("concurrent Fresh Review error: %v", fresh2Err)
+	}
+	if !fresh2Res.Authenticated || fresh2Res.SAName != "octogee-gw-call-2" {
+		t.Fatalf("expected Fresh caller arriving during Flight 1 cache publication not to join finishing Flight 1, got %+v (calls=%d)", fresh2Res, calls.Load())
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected 2 distinct TokenReview RPCs, got %d", got)
+	}
+
+	// Subsequent non-fresh Review must hit the populated cache from Flight 2 with 0 extra RPCs.
+	cachedRes, err := reviewer.Review(t.Context(), jwt)
+	if err != nil {
+		t.Fatalf("cached Review error: %v", err)
+	}
+	if !cachedRes.Authenticated || cachedRes.SAName != "octogee-gw-call-2" {
+		t.Fatalf("expected cache to hold call-2 result, got %+v", cachedRes)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected cached Review to hit cache (2 total RPCs), got %d", got)
+	}
 }

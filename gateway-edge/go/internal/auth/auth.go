@@ -261,6 +261,7 @@ type UserIdentityProvider interface {
 
 func FlushGlobalCaches() {
 	googleSigningKeys.Flush()
+	flushDefaultK8sReviewers()
 	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
 		tr.CloseIdleConnections()
 	}
@@ -734,6 +735,12 @@ func postTokenReview(ctx context.Context, client *http.Client, req TokenReviewHT
 	return TokenReviewHTTPResponse{Status: resp.StatusCode, Body: parsed}, nil
 }
 
+type inFlightTokenReview struct {
+	done   chan struct{}
+	result ReviewResult
+	err    error
+}
+
 type TokenReviewer struct {
 	transport  TokenReviewTransport
 	now        func() time.Time
@@ -742,9 +749,11 @@ type TokenReviewer struct {
 	opts       K8sReviewerOptions
 	getenv     func(string) string
 
-	mu    sync.Mutex
-	cache map[string]cachedReview
-	order []string
+	mu         sync.Mutex
+	generation uint64
+	cache      map[string]cachedReview
+	order      []string
+	flights    map[string]*inFlightTokenReview
 }
 
 func NewTokenReviewer(opts K8sReviewerOptions) *TokenReviewer {
@@ -777,50 +786,145 @@ func NewTokenReviewer(opts K8sReviewerOptions) *TokenReviewer {
 		getenv:     getenv,
 		cache:      make(map[string]cachedReview),
 		order:      make([]string, 0),
+		flights:    make(map[string]*inFlightTokenReview),
 	}
+}
+
+func (r *TokenReviewer) removeOrderKeyLocked(key string) {
+	n := 0
+	for _, k := range r.order {
+		if k != key {
+			r.order[n] = k
+			n++
+		}
+	}
+	clear(r.order[n:])
+	r.order = r.order[:n]
 }
 
 func (r *TokenReviewer) Flush() {
 	r.mu.Lock()
+	r.generation++
 	clear(r.cache)
+	clear(r.order)
 	r.order = r.order[:0]
+	clear(r.flights)
 	r.mu.Unlock()
+}
+
+func resolveK8sReviewerEndpoint(opts K8sReviewerOptions, getenv func(string) string) (apiURL, caPath, tokPath string) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	apiHost := strings.TrimSpace(opts.APIHost)
+	if apiHost == "" {
+		apiHost = strings.TrimSpace(getenv("KUBERNETES_SERVICE_HOST"))
+	}
+	if apiHost == "" {
+		apiHost = "kubernetes.default.svc"
+	}
+	apiPort := strings.TrimSpace(opts.APIPort)
+	if apiPort == "" {
+		apiPort = strings.TrimSpace(getenv("KUBERNETES_SERVICE_PORT_HTTPS"))
+	}
+	if apiPort == "" {
+		apiPort = "443"
+	}
+	tokPath = strings.TrimSpace(opts.ReviewerTokenPath)
+	if tokPath == "" {
+		tokPath = strings.TrimSpace(getenv("KUBERNETES_SERVICE_ACCOUNT_TOKEN_PATH"))
+	}
+	if tokPath == "" {
+		tokPath = DefaultK8sSATokenPath
+	}
+	caPath = strings.TrimSpace(opts.CAPath)
+	if caPath == "" {
+		caPath = strings.TrimSpace(getenv("KUBERNETES_CA_CERT_PATH"))
+	}
+	if caPath == "" {
+		caPath = DefaultK8sCAPath
+	}
+	apiURL = fmt.Sprintf("https://%s:%s/apis/authentication.k8s.io/v1/tokenreviews", apiHost, apiPort)
+	return apiURL, caPath, tokPath
 }
 
 func (r *TokenReviewer) Review(ctx context.Context, jwt string) (ReviewResult, error) {
 	sum := sha256.Sum256([]byte(jwt))
 	key := hex.EncodeToString(sum[:])
 	nowMs := r.now().UnixMilli()
+
 	r.mu.Lock()
 	if c, ok := r.cache[key]; ok && nowMs >= c.atMs && nowMs-c.atMs < r.ttlMs {
+		res := c.result
 		r.mu.Unlock()
-		return c.result, nil
+		return res, nil
 	}
-	delete(r.cache, key)
+	if _, existed := r.cache[key]; existed {
+		delete(r.cache, key)
+		r.removeOrderKeyLocked(key)
+	}
+	if flight, ok := r.flights[key]; ok {
+		r.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ReviewResult{}, ctx.Err()
+		case <-flight.done:
+			return flight.result, flight.err
+		}
+	}
+	flight := &inFlightTokenReview{done: make(chan struct{})}
+	r.flights[key] = flight
+	gen := r.generation
 	r.mu.Unlock()
 
-	apiHost := r.opts.APIHost
-	if apiHost == "" {
-		apiHost = r.getenv("KUBERNETES_SERVICE_HOST")
+	go func() {
+		reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+
+		res, err := r.reviewUncached(reqCtx, jwt)
+
+		r.mu.Lock()
+		if r.flights[key] == flight {
+			delete(r.flights, key)
+		}
+		if err == nil && r.generation == gen {
+			if res.Authenticated {
+				delete(r.cache, key)
+				r.removeOrderKeyLocked(key)
+				for len(r.cache) >= r.maxEntries && len(r.order) > 0 {
+					oldest := r.order[0]
+					r.order[0] = ""
+					r.order = r.order[1:]
+					delete(r.cache, oldest)
+				}
+				r.order = append(r.order, key)
+				if cap(r.order) > r.maxEntries*2 && len(r.order) <= r.maxEntries {
+					compacted := make([]string, len(r.order))
+					copy(compacted, r.order)
+					r.order = compacted
+				}
+				r.cache[key] = cachedReview{result: res, atMs: r.now().UnixMilli()}
+			} else {
+				delete(r.cache, key)
+				r.removeOrderKeyLocked(key)
+			}
+		}
+		flight.result = res
+		flight.err = err
+		close(flight.done)
+		r.mu.Unlock()
+	}()
+
+	select {
+	case <-ctx.Done():
+		return ReviewResult{}, ctx.Err()
+	case <-flight.done:
+		return flight.result, flight.err
 	}
-	if apiHost == "" {
-		apiHost = "kubernetes.default.svc"
-	}
-	apiPort := r.opts.APIPort
-	if apiPort == "" {
-		apiPort = r.getenv("KUBERNETES_SERVICE_PORT_HTTPS")
-	}
-	if apiPort == "" {
-		apiPort = "443"
-	}
-	tokPath := r.opts.ReviewerTokenPath
-	if tokPath == "" {
-		tokPath = DefaultK8sSATokenPath
-	}
-	caPath := r.opts.CAPath
-	if caPath == "" {
-		caPath = DefaultK8sCAPath
-	}
+}
+
+func (r *TokenReviewer) reviewUncached(ctx context.Context, jwt string) (ReviewResult, error) {
+	apiURL, caPath, tokPath := resolveK8sReviewerEndpoint(r.opts, r.getenv)
 	bearerBytes, err := os.ReadFile(tokPath)
 	if err != nil {
 		return ReviewResult{}, err
@@ -831,7 +935,7 @@ func (r *TokenReviewer) Review(ctx context.Context, jwt string) (ReviewResult, e
 		ca = string(caBytes)
 	}
 	resp, err := r.transport(ctx, TokenReviewHTTPRequest{
-		URL:         fmt.Sprintf("https://%s:%s/apis/authentication.k8s.io/v1/tokenreviews", apiHost, apiPort),
+		URL:         apiURL,
 		BearerToken: bearer,
 		CA:          ca,
 		Body: map[string]any{
@@ -849,23 +953,55 @@ func (r *TokenReviewer) Review(ctx context.Context, jwt string) (ReviewResult, e
 	if resp.Status < 200 || resp.Status >= 300 {
 		return ReviewResult{}, fmt.Errorf("TokenReview HTTP %d", resp.Status)
 	}
-	res := parseTokenReviewBody(resp.Body)
-	r.mu.Lock()
-	if res.Authenticated {
-		if _, exists := r.cache[key]; !exists {
-			for len(r.cache) >= r.maxEntries && len(r.order) > 0 {
-				oldest := r.order[0]
-				r.order = r.order[1:]
-				delete(r.cache, oldest)
-			}
-			r.order = append(r.order, key)
-		}
-		r.cache[key] = cachedReview{result: res, atMs: r.now().UnixMilli()}
-	} else {
-		delete(r.cache, key)
+	return parseTokenReviewBody(resp.Body), nil
+}
+
+type k8sReviewerCacheKey struct {
+	apiServerURL string
+	caCertPath   string
+	saTokenPath  string
+}
+
+var (
+	defaultK8sReviewersMu sync.Mutex
+	defaultK8sReviewers   = make(map[k8sReviewerCacheKey]*TokenReviewer)
+)
+
+func cachedDefaultKubernetesTokenReviewer(getenv func(string) string) Reviewer {
+	apiURL, caPath, tokPath := resolveK8sReviewerEndpoint(K8sReviewerOptions{}, getenv)
+	key := k8sReviewerCacheKey{
+		apiServerURL: apiURL,
+		caCertPath:   caPath,
+		saTokenPath:  tokPath,
 	}
-	r.mu.Unlock()
-	return res, nil
+	defaultK8sReviewersMu.Lock()
+	reviewer, ok := defaultK8sReviewers[key]
+	if !ok {
+		hostPort := strings.TrimPrefix(apiURL, "https://")
+		hostPort, _, _ = strings.Cut(hostPort, "/")
+		host, port, splitErr := net.SplitHostPort(hostPort)
+		if splitErr != nil {
+			host = hostPort
+		}
+		reviewer = NewTokenReviewer(K8sReviewerOptions{
+			APIHost:           host,
+			APIPort:           port,
+			CAPath:            caPath,
+			ReviewerTokenPath: tokPath,
+		})
+		defaultK8sReviewers[key] = reviewer
+	}
+	defaultK8sReviewersMu.Unlock()
+	return reviewer.Review
+}
+
+func flushDefaultK8sReviewers() {
+	defaultK8sReviewersMu.Lock()
+	for _, r := range defaultK8sReviewers {
+		r.Flush()
+	}
+	clear(defaultK8sReviewers)
+	defaultK8sReviewersMu.Unlock()
 }
 
 func NewKubernetesTokenReviewer(opts K8sReviewerOptions) Reviewer {
@@ -1123,7 +1259,7 @@ func IsValidGatewayInternalAuth(ctx context.Context, provided string, opts Inter
 	reviewer := opts.Reviewer
 	if reviewer == nil {
 		var err error
-		reviewer, err = gatewayInternalReviewer(getenv, NewKubernetesTokenReviewer(K8sReviewerOptions{Getenv: getenv}))
+		reviewer, err = gatewayInternalReviewer(getenv, cachedDefaultKubernetesTokenReviewer(getenv))
 		if err != nil {
 			return false, err
 		}
