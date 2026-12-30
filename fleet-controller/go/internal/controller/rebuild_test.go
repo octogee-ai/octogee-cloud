@@ -144,7 +144,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	var homeID any = "456"
 	vmID, home := "71211", "71212"
 	if mode == "late-report" {
-		uid, slug, id, srcID, vmID, home = "u-late", "late", "gw-late", "767657", "71611", "71612"
+		uid, slug, id, srcID, vmID, home = "u-late", "zlate", "gw-late", "767657", "71611", "71612"
 	}
 	if rollback {
 		uid, slug, id, srcID, vmID, home = "u-undo", "undo", "gw-undo", "767655", "71411", "71412"
@@ -646,6 +646,26 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			"reserved-schema":    func(row *platformstate.AgentStoreRecord) { row.Schema = "public" },
 		} {
 			t.Run(name, func(t *testing.T) { other := fallback; change(&other); rejectExtra(t, other) })
+		}
+		// AgentStores.List orders by store key. The fallback sorts after
+		// _gateway-state and before octogee-zlate-coach, exercising both
+		// collision orders without manufacturing an unsorted result.
+		restored, err := db.AgentStores.List(ctx, uid)
+		check(err)
+		if len(restored) != 2 || restored[0].Kind != "gateway-state" || restored[1].AgentID <= fallback.AgentID {
+			t.Fatal("expected restored stores on both sides of the fallback")
+		}
+		for _, row := range restored {
+			t.Run(row.Kind+"-id-collision", func(t *testing.T) {
+				other := fallback
+				other.StoreID = row.StoreID
+				rejectExtra(t, other)
+			})
+			t.Run(row.Kind+"-schema-collision", func(t *testing.T) {
+				other := fallback
+				other.Schema = row.Schema
+				rejectExtra(t, other)
+			})
 		}
 		check(db.AgentStores.Put(ctx, uid, fallback))
 	}
