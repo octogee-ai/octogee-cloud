@@ -504,14 +504,22 @@ func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
 	resumed, err := db.Users.Get(ctx, uid)
 	check(err)
 	marker := nestedMap(live.VMHome, "durableRebuildCandidate")
+	replaced := *live
+	replaced.VM = maps.Clone(live.VM)
+	replaced.VM["instanceId"] = "5369097349434514293"
+	eligible, err := retirableRebuildCandidate(ctx, db, declined, &replaced, resumed, marker, uid)
+	check(err)
+	if eligible {
+		t.Fatal("the old recovery receipt released a replacement VM")
+	}
 	for reason, alter := range map[string]func(*platformstate.OperationRecord){
-		"partial resume":  func(op *platformstate.OperationRecord) { op.Steps = op.Steps[:2] },
-		"resume failed":   func(op *platformstate.OperationRecord) { op.Steps[2].(map[string]any)["status"] = "failed" },
-		"shared source":   func(op *platformstate.OperationRecord) { op.Input["sourcePodUid"] = "pod" },
-		"target replaced": func(op *platformstate.OperationRecord) { op.Input["targetInstanceId"] = "123" },
-		"source saved":    func(op *platformstate.OperationRecord) { op.SourceRuntimeRecovery = map[string]any{"savedAt": nowMs} },
-		"restore started": func(op *platformstate.OperationRecord) { op.RestoreAttempt = map[string]any{"phase": "dispatched"} },
-		"committed":       func(op *platformstate.OperationRecord) { op.CutoverCommittedAt = &nowMs },
+		"partial resume":       func(op *platformstate.OperationRecord) { op.Steps = op.Steps[:2] },
+		"resume failed":        func(op *platformstate.OperationRecord) { op.Steps[2].(map[string]any)["status"] = "failed" },
+		"shared source":        func(op *platformstate.OperationRecord) { op.Input["sourcePodUid"] = "pod" },
+		"target input changed": func(op *platformstate.OperationRecord) { op.Input["targetInstanceId"] = "123" },
+		"source saved":         func(op *platformstate.OperationRecord) { op.SourceRuntimeRecovery = map[string]any{"savedAt": nowMs} },
+		"restore started":      func(op *platformstate.OperationRecord) { op.RestoreAttempt = map[string]any{"phase": "dispatched"} },
+		"committed":            func(op *platformstate.OperationRecord) { op.CutoverCommittedAt = &nowMs },
 	} {
 		changed := *receipt
 		changed.Input, changed.Steps = maps.Clone(receipt.Input), cloneOperationSteps(receipt.Steps)

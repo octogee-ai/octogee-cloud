@@ -610,6 +610,20 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		journal, err = db.Journal.GetOperation(ctx, opID)
 		check(err)
 		if mode == "flush-refused" && phase == "quiescing" {
+			// A wake lease is valid only on a Shared source. A native VM
+			// with that contradictory input cannot even attempt a flush.
+			nativeInput := journal.Input
+			wakeInput := maps.Clone(nativeInput)
+			wakeInput["wakeLease"] = map[string]any{"leaseId": "wake", "generation": 1}
+			check(db.Journal.PatchOperation(ctx, opID, map[string]any{"input": wakeInput}, opFence(*journal)))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			if err := d.durableRebuildStep(ctx, *journal); !errors.Is(err, errRebuildOwner) || flushCalls != 0 {
+				t.Fatal("native source accepted a wake lease", err)
+			}
+			check(db.Journal.PatchOperation(ctx, opID, map[string]any{"input": nativeInput}, opFence(*journal)))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
 			for range 3 {
 				at = at.Add(time.Second)
 				if err := d.runOperation(ctx, *journal); err == nil {
