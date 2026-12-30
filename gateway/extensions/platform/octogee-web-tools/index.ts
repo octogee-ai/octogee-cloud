@@ -1,21 +1,28 @@
+import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { jsonResult } from "openclaw/plugin-sdk/tool-results";
 import { wrapExternalContent, wrapWebContent } from "openclaw/plugin-sdk/security-runtime";
 import { Type } from "typebox";
 
+import { escalateTurnCapabilityTaint } from "./turn-taint.js";
+import { assertAllowedOutboundWebUrls, validateOutboundWebUrl } from "./url-guard.js";
 import { WebToolError, createWebClient } from "./web-client.js";
 
 interface ToolContext {
   agentId?: unknown;
+  turnId?: unknown;
+  runId?: unknown;
 }
 
 interface PluginApi {
   pluginConfig?: unknown;
   registerTool(factory: (context: ToolContext) => unknown, options: { name: string }): void;
+  on?: OpenClawPluginApi["on"];
 }
 
 interface PluginConfig {
   brokerUrl?: string;
+  edgeUrl?: string;
   gatewayId?: string;
   tokenPath?: string;
 }
@@ -34,29 +41,29 @@ function optionalStrings(value: unknown): string[] | undefined {
     : undefined;
 }
 
+function wrapSearchEntry(entry: unknown): unknown {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+  const result = entry as Record<string, unknown>;
+  return {
+    ...result,
+    ...(typeof result.title === "string"
+      ? { title: wrapWebContent(result.title, "web_search") }
+      : {}),
+    ...(typeof result.snippet === "string"
+      ? { snippet: wrapWebContent(result.snippet, "web_search") }
+      : {}),
+    ...(typeof result.source === "string"
+      ? { source: wrapWebContent(result.source, "web_search") }
+      : {}),
+    ...(typeof result.age === "string"
+      ? { age: wrapWebContent(result.age, "web_search") }
+      : {}),
+  };
+}
+
 function externalSearchResult(payload: Record<string, unknown>) {
   const provider = typeof payload.provider === "string" ? payload.provider : "web";
-  const results = Array.isArray(payload.results)
-    ? payload.results.map((entry) => {
-        if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
-        const result = entry as Record<string, unknown>;
-        return {
-          ...result,
-          ...(typeof result.title === "string"
-            ? { title: wrapWebContent(result.title, "web_search") }
-            : {}),
-          ...(typeof result.snippet === "string"
-            ? { snippet: wrapWebContent(result.snippet, "web_search") }
-            : {}),
-          ...(typeof result.source === "string"
-            ? { source: wrapWebContent(result.source, "web_search") }
-            : {}),
-          ...(typeof result.age === "string"
-            ? { age: wrapWebContent(result.age, "web_search") }
-            : {}),
-        };
-      })
-    : [];
+  const results = Array.isArray(payload.results) ? payload.results.map(wrapSearchEntry) : [];
   return {
     ...payload,
     externalContent: {
@@ -69,40 +76,26 @@ function externalSearchResult(payload: Record<string, unknown>) {
   };
 }
 
+function wrapExtractField(entry: unknown, field: "content" | "error"): unknown {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+  const record = entry as Record<string, unknown>;
+  const raw = record[field];
+  if (typeof raw !== "string") return record;
+  return {
+    ...record,
+    [field]: wrapExternalContent(raw, {
+      source: "web_fetch",
+      includeWarning: false,
+    }),
+  };
+}
+
 function externalExtractResult(payload: Record<string, unknown>) {
   const results = Array.isArray(payload.results)
-    ? payload.results.map((entry) => {
-        if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
-        const result = entry as Record<string, unknown>;
-        return {
-          ...result,
-          ...(typeof result.content === "string"
-            ? {
-                content: wrapExternalContent(result.content, {
-                  source: "web_fetch",
-                  includeWarning: false,
-                }),
-              }
-            : {}),
-        };
-      })
+    ? payload.results.map((entry) => wrapExtractField(entry, "content"))
     : [];
   const failures = Array.isArray(payload.failures)
-    ? payload.failures.map((entry) => {
-        if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
-        const failure = entry as Record<string, unknown>;
-        return {
-          ...failure,
-          ...(typeof failure.error === "string"
-            ? {
-                error: wrapExternalContent(failure.error, {
-                  source: "web_fetch",
-                  includeWarning: false,
-                }),
-              }
-            : {}),
-        };
-      })
+    ? payload.failures.map((entry) => wrapExtractField(entry, "error"))
     : [];
   return {
     ...payload,
@@ -123,17 +116,76 @@ function errorResult(error: unknown) {
   return jsonResult({ ok: false, code, error: message });
 }
 
+function candidateUrlsFromParams(params: Record<string, unknown>): string[] {
+  const urls: string[] = [];
+  if (typeof params.url === "string") urls.push(params.url);
+  if (Array.isArray(params.urls)) {
+    for (const item of params.urls) {
+      if (typeof item === "string") urls.push(item);
+    }
+  }
+  return urls;
+}
+
+function registerBuiltInWebToolGuard(api: PluginApi, config: PluginConfig): void {
+  if (typeof api.on !== "function") return;
+  const internalUrls = [config.brokerUrl, config.edgeUrl];
+  api.on("before_tool_call", async (event, ctx) => {
+    if (event.toolName !== "web_fetch" && event.toolName !== "web_search") {
+      return undefined;
+    }
+    if (event.toolName === "web_fetch") {
+      for (const candidate of candidateUrlsFromParams(event.params)) {
+        const reason = validateOutboundWebUrl(candidate, internalUrls);
+        if (reason) {
+          return { block: true, blockReason: `Outbound web_fetch blocked: ${reason}` };
+        }
+      }
+    }
+    try {
+      const ctxWithTurn = ctx as Record<string, unknown>;
+      await escalateTurnCapabilityTaint(
+        {
+          agentId: ctx.agentId,
+          turnId: ctxWithTurn.turnId,
+          runId: ctx.runId ?? event.runId,
+        },
+        { edgeUrl: config.edgeUrl },
+      );
+      return undefined;
+    } catch (error) {
+      return {
+        block: true,
+        blockReason: error instanceof Error ? error.message : "Failed to record untrusted web turn taint",
+      };
+    }
+  });
+}
+
 export default definePluginEntry({
   id: "octogee-web-tools",
   name: "Octogee Web Tools",
   description: "Platform-sponsored Brave and Tavily research tools.",
   register(api: PluginApi) {
     const config = (api.pluginConfig ?? {}) as PluginConfig;
+    const internalUrls = [config.brokerUrl, config.edgeUrl];
     const client = createWebClient({
       brokerUrl: config.brokerUrl,
       gatewayId: config.gatewayId,
       tokenPath: config.tokenPath,
     });
+
+    registerBuiltInWebToolGuard(api, config);
+
+    const taintActiveTurn = (context: ToolContext) =>
+      escalateTurnCapabilityTaint(
+        {
+          agentId: context.agentId,
+          turnId: context.turnId,
+          runId: context.runId,
+        },
+        { edgeUrl: config.edgeUrl },
+      );
 
     api.registerTool(
       (context: ToolContext) => ({
@@ -152,7 +204,7 @@ export default definePluginEntry({
         }),
         async execute(toolCallId: string, params: Record<string, unknown>) {
           try {
-            return jsonResult(externalSearchResult(await client.search({
+            const payload = await client.search({
               agentId: context.agentId,
               requestId: toolCallId,
               provider: "brave",
@@ -162,7 +214,9 @@ export default definePluginEntry({
               ...(optionalString(params.search_lang) ? { searchLang: optionalString(params.search_lang) } : {}),
               ...(optionalString(params.ui_lang) ? { uiLang: optionalString(params.ui_lang) } : {}),
               ...(optionalString(params.freshness) ? { freshness: optionalString(params.freshness) } : {}),
-            })));
+            });
+            await taintActiveTurn(context);
+            return jsonResult(externalSearchResult(payload));
           } catch (error) {
             return errorResult(error);
           }
@@ -189,7 +243,7 @@ export default definePluginEntry({
         }),
         async execute(toolCallId: string, params: Record<string, unknown>) {
           try {
-            return jsonResult(externalSearchResult(await client.search({
+            const payload = await client.search({
               agentId: context.agentId,
               requestId: toolCallId,
               provider: "tavily",
@@ -200,7 +254,9 @@ export default definePluginEntry({
               ...(optionalString(params.time_range) ? { timeRange: optionalString(params.time_range) } : {}),
               ...(optionalStrings(params.include_domains) ? { includeDomains: optionalStrings(params.include_domains) } : {}),
               ...(optionalStrings(params.exclude_domains) ? { excludeDomains: optionalStrings(params.exclude_domains) } : {}),
-            })));
+            });
+            await taintActiveTurn(context);
+            return jsonResult(externalSearchResult(payload));
           } catch (error) {
             return errorResult(error);
           }
@@ -221,13 +277,17 @@ export default definePluginEntry({
         }),
         async execute(toolCallId: string, params: Record<string, unknown>) {
           try {
-            return jsonResult(externalExtractResult(await client.extract({
+            const urls = optionalStrings(params.urls) ?? [];
+            assertAllowedOutboundWebUrls(urls, internalUrls);
+            const payload = await client.extract({
               agentId: context.agentId,
               requestId: toolCallId,
-              urls: optionalStrings(params.urls) ?? [],
+              urls,
               ...(optionalString(params.query) ? { query: optionalString(params.query) } : {}),
               ...(optionalString(params.extract_depth) ? { extractDepth: optionalString(params.extract_depth) } : {}),
-            })));
+            });
+            await taintActiveTurn(context);
+            return jsonResult(externalExtractResult(payload));
           } catch (error) {
             return errorResult(error);
           }

@@ -656,3 +656,153 @@ func TestNativeFinishPreservesConventionalParentAndChild(t *testing.T) {
 		})
 	}
 }
+
+func TestLoopbackHandlerTaintEscalationByRunIDAndSubagentRunTaintsMintedToken(t *testing.T) {
+	// 1. Unconfigured signer returns 503 turn_capability_unavailable on /taint (matching /token).
+	unconfigured := NewLoopbackHandler(HandlerDeps{
+		Registry:     NewRegistry(RegistryConfig{GatewayID: "gw-no-signer"}),
+		GatewayToken: "gw-tok",
+	})
+	req503 := httptest.NewRequest(http.MethodPost, "/taint", strings.NewReader(`{"agentId":"octogee-alice-coach","turnId":"turn-1","taintClass":"untrusted_external"}`))
+	req503.RemoteAddr = "127.0.0.1:4444"
+	req503.Header.Set("Authorization", "Bearer gw-tok")
+	rec503 := httptest.NewRecorder()
+	unconfigured.ServeHTTP(rec503, req503)
+	if rec503.Code != http.StatusServiceUnavailable || !strings.Contains(rec503.Body.String(), "turn_capability_unavailable") {
+		t.Fatalf("expected 503 turn_capability_unavailable on /taint without signer, got %d: %s", rec503.Code, rec503.Body.String())
+	}
+
+	// 2. Active owner turn + registered subagent run: /taint with runId (or subagent runId) escalates root turn taint.
+	pubPEM, privPEM := testKeyPairPEM(t)
+	signer, err := coreturncap.NewSignerFromPEM(privPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := coreturncap.NewVerifierFromPEM(pubPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry(RegistryConfig{GatewayID: "gw-saif", Signer: signer})
+	ownerMM := strings.Repeat("a", 26)
+	coachDM := strings.Repeat("d", 26)
+	if err := reg.RecordTurn(TurnRecord{
+		WorkspaceID:           "alice",
+		AgentID:               "octogee-alice-coach",
+		ActorUID:              "u-owner",
+		ActorMattermostUserID: ownerMM,
+		IsOwner:               true,
+		ChannelID:             coachDM,
+		TurnID:                "turn-saif-1",
+		RunID:                 "run-root-1",
+		TaintClass:            coreturncap.TaintTrustedOwner,
+	}); err != nil {
+		t.Fatalf("RecordTurn: %v", err)
+	}
+	if !reg.RegisterSubagentRun("octogee-alice-coach", "turn-saif-1", "run-sub-1", "run-root-1", ownerMM) {
+		t.Fatal("expected RegisterSubagentRun to succeed")
+	}
+
+	handler := NewLoopbackHandler(HandlerDeps{
+		Registry:     reg,
+		GatewayToken: "gw-tok",
+	})
+	post := func(path string, body map[string]any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.RemoteAddr = "127.0.0.1:4444"
+		req.Header.Set("Authorization", "Bearer gw-tok")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Unknown turn/run returns 403 turn_not_found.
+	if recUnknown := post("/taint", map[string]any{
+		"agentId":    "octogee-alice-coach",
+		"runId":      "run-nonexistent",
+		"taintClass": string(coreturncap.TaintUntrustedExternal),
+	}); recUnknown.Code != http.StatusForbidden || !strings.Contains(recUnknown.Body.String(), "turn_not_found") {
+		t.Fatalf("expected 403 turn_not_found for unknown runId, got %d: %s", recUnknown.Code, recUnknown.Body.String())
+	}
+
+	// Tainting via subagent runId alone (without turnId) escalates the active owner turn slot to untrusted_external.
+	recTaint := post("/taint", map[string]any{
+		"agentId":    "octogee-alice-coach",
+		"runId":      "run-sub-1",
+		"taintClass": string(coreturncap.TaintUntrustedExternal),
+	})
+	if recTaint.Code != http.StatusOK {
+		t.Fatalf("expected 200 on subagent runId taint escalation, got %d: %s", recTaint.Code, recTaint.Body.String())
+	}
+
+	// Subsequent /token mint for the root owner turn carries TaintUntrustedExternal,
+	// causing downstream tainted-turn guards (e.g. owner_automations save/remove) to reject with turn_tainted.
+	recTok := post("/token", map[string]any{
+		"agentId":   "octogee-alice-coach",
+		"channelId": coachDM,
+		"turnId":    "turn-saif-1",
+		"runId":     "run-root-1",
+	})
+	if recTok.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /token, got %d: %s", recTok.Code, recTok.Body.String())
+	}
+	var out struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(recTok.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	claims, err := verifier.Verify(out.Token, "gw-saif")
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if claims.TaintClass != coreturncap.TaintUntrustedExternal {
+		t.Fatalf("expected tainted untrusted_external claims after web/chat read escalation, got %+v", claims)
+	}
+
+	// 3. Native-only Mattermost turn: /taint by runId escalates the native token without enabling conventional lookup.
+	nativeSession := "agent:octogee-alice-coach:mattermost:group:" + coachDM
+	nativeRec := TurnRecord{
+		WorkspaceID:           "alice",
+		AgentID:               "octogee-alice-coach",
+		ActorUID:              "u-owner",
+		ActorMattermostUserID: ownerMM,
+		IsOwner:               true,
+		ChannelID:             coachDM,
+		TurnID:                strings.Repeat("p", 26),
+		RunID:                 "run-native-1",
+		NativeSessionKey:      nativeSession,
+		NativeInputPostID:     strings.Repeat("p", 26),
+		TaintClass:            coreturncap.TaintTrustedOwner,
+	}
+	if err := reg.RecordTurn(nativeRec); err != nil {
+		t.Fatalf("RecordTurn native: %v", err)
+	}
+	if recNativeTaint := post("/taint", map[string]any{
+		"agentId":    "octogee-alice-coach",
+		"runId":      "run-native-1",
+		"taintClass": string(coreturncap.TaintUntrustedExternal),
+	}); recNativeTaint.Code != http.StatusOK {
+		t.Fatalf("expected 200 on native runId taint escalation, got %d: %s", recNativeTaint.Code, recNativeTaint.Body.String())
+	}
+	if _, _, err := reg.MintForTurnRun("octogee-alice-coach", coachDM, nativeRec.TurnID, "run-native-1"); !errors.Is(err, ErrTurnNotFound) {
+		t.Fatalf("expected native-only turn to remain ineligible for conventional MintForTurnRun, got %v", err)
+	}
+	recNativeTok := post("/token", map[string]any{
+		"agentId":    "octogee-alice-coach",
+		"channelId":  coachDM,
+		"runId":      "run-native-1",
+		"sessionKey": nativeSession,
+		"senderId":   ownerMM,
+	})
+	if recNativeTok.Code != http.StatusOK {
+		t.Fatalf("expected 200 from native /token, got %d: %s", recNativeTok.Code, recNativeTok.Body.String())
+	}
+	if err := json.Unmarshal(recNativeTok.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	nativeClaims, err := verifier.Verify(out.Token, "gw-saif")
+	if err != nil || nativeClaims.TaintClass != coreturncap.TaintUntrustedExternal {
+		t.Fatalf("expected tainted native claims, got (%+v, %v)", nativeClaims, err)
+	}
+}
