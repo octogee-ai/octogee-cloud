@@ -74,6 +74,10 @@ func (c *cronGateway) CronRequest(_ context.Context, method string, b map[string
 		for _, j := range c.jobs {
 			if j["id"] == id {
 				maps.Copy(j, asMap(b["patch"]))
+				if stamp, ok := jsonNumberFloat(j["updatedAtMs"]); ok {
+					j["updatedAtMs"] = stamp + 1
+				}
+				return maps.Clone(j), nil
 			}
 		}
 	case "cron.scratch.get":
@@ -598,6 +602,53 @@ func TestScheduleReleasePreservesSubsequentDisable(t *testing.T) {
 			}
 			if err := restart.m.releaseScheduleFence(t.Context(), env, "first"); err != nil || gw.job("a")["enabled"] != false || gw.job("b")["enabled"] != true {
 				t.Fatalf("release retry lost user edit: %v %v", err, gw.jobs)
+			}
+		})
+	}
+}
+
+func TestScheduleReleaseKeepsEditsAfterPause(t *testing.T) {
+	gw := newCronGateway(agentTurn("edited", nil), agentTurn("paused", nil))
+	h := newScheduleHarness(t, gw)
+	if code, out := h.send(scheduleRow{"op": "snapshot", "schedulerMigrationId": "first"}); code != 200 {
+		t.Fatal(code, out)
+	}
+	for _, enabled := range []bool{true, false} {
+		if _, err := gw.CronRequest(t.Context(), "cron.update", scheduleRow{"id": "edited", "patch": scheduleRow{"enabled": enabled}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := &SignedMigrationEnvelope{MigrationID: "mig-fleet", Slug: "alice"}
+	if err := h.m.releaseScheduleFence(t.Context(), env, "first"); err != nil || gw.job("edited")["enabled"] != false || gw.job("paused")["enabled"] != true {
+		t.Fatalf("original pause no longer matches edited job: %v %v", err, gw.jobs)
+	}
+}
+
+func TestScheduleReleaseClosesOnlyThatClaim(t *testing.T) {
+	for _, captured := range []bool{true, false} {
+		t.Run(fmt.Sprintf("captured=%v", captured), func(t *testing.T) {
+			gw := newCronGateway(agentTurn("on", nil))
+			h := newScheduleHarness(t, gw)
+			request := scheduleRow{"op": "snapshot", "schedulerMigrationId": "first"}
+			if captured {
+				if code, out := h.send(request); code != 200 {
+					t.Fatal(code, out)
+				}
+			}
+			env := &SignedMigrationEnvelope{MigrationID: "mig-fleet", Slug: "alice"}
+			for range 2 {
+				if err := h.m.releaseScheduleFence(t.Context(), env, "first"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			restart := newScheduleHarness(t, gw)
+			restart.m.OpenClawDir = h.m.OpenClawDir
+			if code, _ := restart.send(request); code != 409 || gw.job("on")["enabled"] != true {
+				t.Fatalf("late snapshot reopened a released claim: %d %v", code, gw.jobs)
+			}
+			request["schedulerMigrationId"] = "next"
+			if code, _ := restart.send(request); code != 200 || gw.job("on")["enabled"] != false {
+				t.Fatalf("fresh claim refused: %d %v", code, gw.jobs)
 			}
 		})
 	}

@@ -178,7 +178,8 @@ var errScheduleHeld = errors.New("schedule snapshot held by another claim")
 type scheduleFence struct {
 	Gateway, Migration, Claim string
 	Enabled                   map[string]string  // job ID to agent
-	Releasing                 map[string]float64 // updatedAtMs before the first enable
+	Paused                    map[string]float64 // updatedAtMs from the acknowledged pause
+	Releasing                 map[string]float64 // retained empty after this claim closes
 }
 
 func (f scheduleFence) save(path string) error {
@@ -188,13 +189,14 @@ func (f scheduleFence) save(path string) error {
 	return writeReceipt(path, f)
 }
 
-func (m *MigrationHTTPState) scheduleFence(env *SignedMigrationEnvelope, claim string, jobs []scheduleRow) (string, scheduleFence, error) {
+func (m *MigrationHTTPState) scheduleFence(env *SignedMigrationEnvelope, claim string, snapshot *scheduleTransfer) (string, scheduleFence, error) {
 	path, err := publicationFile(m.OpenClawDir, env.Slug, "schedule-fence.json")
 	var f scheduleFence
 	if err != nil {
 		return "", f, err
 	}
-	if err := readBoundedReceipt(path, &f, SchedulerMaxJSONBodyBytes); err != nil && !errors.Is(err, os.ErrNotExist) {
+	err = readBoundedReceipt(path, &f, SchedulerMaxJSONBodyBytes)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", f, err
 	}
 	// Older controllers signed the migration and slug but omitted the scheduler
@@ -203,11 +205,16 @@ func (m *MigrationHTTPState) scheduleFence(env *SignedMigrationEnvelope, claim s
 		f.Claim = claim
 	}
 	if f.Gateway != m.GatewayID || f.Migration != env.MigrationID || f.Claim != claim {
+		if err == nil && snapshot == nil {
+			return "", f, nil // a stale release cannot close another claim
+		}
 		// A committed move removes the paused jobs and rollback restores them.
 		// Until then, only the original snapshot may refresh this receipt.
-		for _, j := range jobs {
-			if agent, held := f.Enabled[jobText(j, "id")]; held && agent == jobOwner(j) && j["enabled"] == false {
-				return "", f, errScheduleHeld
+		if snapshot != nil {
+			for _, j := range snapshot.jobs {
+				if agent, held := f.Enabled[jobText(j, "id")]; held && agent == jobOwner(j) && j["enabled"] == false {
+					return "", f, errScheduleHeld
+				}
 			}
 		}
 		f = scheduleFence{Gateway: m.GatewayID, Migration: env.MigrationID, Claim: claim, Enabled: map[string]string{}}
@@ -219,8 +226,11 @@ func (m *MigrationHTTPState) scheduleFence(env *SignedMigrationEnvelope, claim s
 
 func (m *MigrationHTTPState) releaseScheduleFence(ctx context.Context, env *SignedMigrationEnvelope, claim string) error {
 	path, f, err := m.scheduleFence(env, claim, nil)
-	if err != nil || len(f.Enabled) == 0 {
+	if err != nil || path == "" {
 		return err
+	}
+	if len(f.Enabled) == 0 {
+		return f.close(path)
 	}
 	scope, err := m.schedulerScope(ctx, env.Slug)
 	if err != nil {
@@ -237,9 +247,14 @@ func (m *MigrationHTTPState) releaseScheduleFence(ctx context.Context, env *Sign
 		for _, j := range s.jobs {
 			id := jobText(j, "id")
 			if agent, held := f.Enabled[id]; held && jobOwner(j) == agent && j["enabled"] == false {
-				f.Releasing[id], _ = jsonNumberFloat(j["updatedAtMs"])
+				stamp := f.Paused[id]
+				if stamp == 0 { // Legacy receipt or interrupted pause.
+					stamp, _ = jsonNumberFloat(j["updatedAtMs"])
+				}
+				f.Releasing[id] = stamp
 			}
 		}
+		f.Paused = nil
 		if err := f.save(path); err != nil {
 			return err
 		}
@@ -262,12 +277,23 @@ func (m *MigrationHTTPState) releaseScheduleFence(ctx context.Context, env *Sign
 			}
 		}
 	}
-	return os.Remove(path)
+	return f.close(path)
+}
+
+// Release is terminal even if it wins the race with the first snapshot.
+func (f scheduleFence) close(path string) error {
+	f.Enabled = map[string]string{}
+	f.Paused = nil
+	f.Releasing = map[string]float64{}
+	return f.save(path)
 }
 
 func (s *scheduleTransfer) snapshot(out scheduleRow, path string, f scheduleFence) error {
 	pending, records, skipped := []scheduleRow{}, []scheduleRow{}, []scheduleRow{}
 	ids := map[string]bool{}
+	if f.Paused == nil {
+		f.Paused = map[string]float64{}
+	}
 	for _, j := range s.jobs {
 		agent, id := jobOwner(j), jobText(j, "id")
 		if !slices.Contains(s.scope, agent) {
@@ -279,6 +305,10 @@ func (s *scheduleTransfer) snapshot(out scheduleRow, path string, f scheduleFenc
 		if reason := unmovableSchedule(j); reason != "" {
 			skipped = append(skipped, scheduleRow{"name": j["name"], "jobId": id, "reason": reason})
 			continue
+		}
+		if stamp, _ := jsonNumberFloat(j["updatedAtMs"]); f.Paused[id] != 0 && f.Paused[id] != stamp {
+			delete(f.Paused, id)
+			delete(f.Enabled, id)
 		}
 		if j["enabled"] != false {
 			f.Enabled[id] = agent
@@ -292,12 +322,20 @@ func (s *scheduleTransfer) snapshot(out scheduleRow, path string, f scheduleFenc
 	for _, row := range pending {
 		id, job := jobText(row, "sourceJobId"), asMap(row["job"])
 		if job["enabled"] != false {
-			if err := s.patch(id, scheduleRow{"enabled": false}); err != nil {
+			paused, err := s.request("update", scheduleRow{"id": id, "patch": scheduleRow{"enabled": false}})
+			if err != nil {
 				skipped = append(skipped, scheduleRow{"name": job["name"], "jobId": id, "reason": err.Error()})
 				delete(ids, id)
+			} else if stamp, ok := jsonNumberFloat(paused["updatedAtMs"]); ok {
+				f.Paused[id] = stamp
 			}
 		} else if f.Enabled[id] == jobText(row, "agentId") {
 			job["enabled"] = true
+		}
+	}
+	if len(f.Paused) > 0 {
+		if err := f.save(path); err != nil {
+			return err
 		}
 	}
 	if err := s.wait(ids); err != nil {
@@ -606,7 +644,7 @@ func (m *MigrationHTTPState) HandleSchedulesTransfer(w http.ResponseWriter, r *h
 		case "snapshot":
 			var path string
 			var f scheduleFence
-			path, f, err = m.scheduleFence(env, jobText(env.Parsed, "schedulerMigrationId"), s.jobs)
+			path, f, err = m.scheduleFence(env, jobText(env.Parsed, "schedulerMigrationId"), &s)
 			if errors.Is(err, errScheduleHeld) || err == nil && f.Releasing != nil {
 				writeJSON(w, http.StatusConflict, scheduleRow{"error": errScheduleHeld.Error(), "retryable": true})
 				return
