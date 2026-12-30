@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -45,6 +46,11 @@ type stateQuerier interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
+type podScan struct {
+	uid     string
+	expires time.Time
+}
+
 type sharedStateCleanup struct {
 	store   *platformstate.Store
 	env     map[string]string
@@ -54,9 +60,10 @@ type sharedStateCleanup struct {
 	live    func(context.Context, surge.SurgePod) (surge.PodStateStore, error)
 	connect func(context.Context, string) (*pgx.Conn, error)
 
-	mu     sync.Mutex
-	logged map[string]bool
-	clean  map[string]string
+	mu          sync.Mutex
+	logged      map[string]bool
+	clean       map[string]podScan
+	lastAttempt sync.Map // gateway ID -> schema OID
 }
 
 func (d *deploymentReconciler) sharedStateCleanup(log func(string)) *sharedStateCleanup {
@@ -86,12 +93,14 @@ func (c *sharedStateCleanup) tick(ctx context.Context) error {
 		return err
 	}
 	var failures []error
-	for _, root := range roots {
-		err := c.settleAudits(ctx, root, unfinished)
-		if err == nil {
-			err = c.gateway(ctx, root)
+	// A committed drop outlives the gateway and its current routing.
+	for _, audit := range unfinished {
+		if err := c.settleAudit(ctx, audit); err != nil {
+			failures = append(failures, fmt.Errorf("settle drop %s: %w", textField(audit, "id"), err))
 		}
-		if err != nil {
+	}
+	for _, root := range roots {
+		if err := c.gateway(ctx, root); err != nil {
 			failures = append(failures, fmt.Errorf("%s state store cleanup: %w", root.GatewayID, err))
 		}
 	}
@@ -106,14 +115,13 @@ func lockGatewayStores(ctx context.Context, tx pgx.Tx, gatewayID string) error {
 	return err
 }
 
-func (c *sharedStateCleanup) settleAudits(ctx context.Context, root platformstate.GatewayRoot, audits []map[string]any) error {
-	audits = slices.DeleteFunc(slices.Clone(audits), func(audit map[string]any) bool {
-		return nestedMap(audit, "target")["gatewayId"] != root.GatewayID
-	})
-	if len(audits) == 0 || root.RetirementClaim != nil || root.DesiredStatus == "retired" {
-		return nil
+func (c *sharedStateCleanup) settleAudit(ctx context.Context, audit map[string]any) error {
+	target := nestedMap(audit, "target")
+	id, cell := textField(target, "gatewayId"), textField(target, "agentStoreShardId")
+	if cell == "" {
+		return errors.New("missing original store shard")
 	}
-	s, err := resolveStore(root, nil, c.env)
+	s, err := resolveStore(platformstate.GatewayRoot{GatewayID: id, GatewayClass: "shared", AgentStoreShardID: &cell}, nil, c.env)
 	if err != nil {
 		return err
 	}
@@ -124,25 +132,20 @@ func (c *sharedStateCleanup) settleAudits(ctx context.Context, root platformstat
 		return errors.New("store administration connection failed")
 	}
 	defer conn.Close(ctx)
-	for _, audit := range audits {
-		var remains bool
-		if err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-			if err := lockGatewayStores(ctx, tx, root.GatewayID); err != nil {
-				return err
-			}
-			return tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE oid = $1::text::oid)", textField(nestedMap(audit, "target"), "namespaceOid")).Scan(&remains)
-		}); err != nil {
+	var remains bool
+	if err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		if err := lockGatewayStores(ctx, tx, id); err != nil {
 			return err
 		}
-		var failure error
-		if remains {
-			failure = errors.New("interrupted before the schema was dropped")
-		}
-		if err := c.finishAudit(ctx, textField(audit, "id"), failure); err != nil {
-			return err
-		}
+		return tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE oid = $1::text::oid)", textField(target, "namespaceOid")).Scan(&remains)
+	}); err != nil {
+		return err
 	}
-	return nil
+	var failure error
+	if remains {
+		failure = errors.New("interrupted before the schema was dropped")
+	}
+	return c.finishAudit(ctx, textField(audit, "id"), failure)
 }
 
 func (c *sharedStateCleanup) finishAudit(ctx context.Context, id string, failure error) error {
@@ -172,19 +175,23 @@ func (c *sharedStateCleanup) skip(gatewayID, reason string) {
 func (c *sharedStateCleanup) cleanPod(gatewayID string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.clean[gatewayID]
+	scan := c.clean[gatewayID]
+	if c.now().Before(scan.expires) {
+		return scan.uid
+	}
+	return ""
 }
 
 func (c *sharedStateCleanup) setCleanPod(gatewayID, podUID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.clean == nil {
-		c.clean = map[string]string{}
+		c.clean = map[string]podScan{}
 	}
 	if podUID == "" {
 		delete(c.clean, gatewayID)
 	} else {
-		c.clean[gatewayID] = podUID
+		c.clean[gatewayID] = podScan{podUID, c.now().Add(sharedStateMinimumAge)}
 	}
 }
 
@@ -239,6 +246,7 @@ func (c *sharedStateCleanup) confirm(ctx context.Context, gatewayID string, pod 
 
 func (c *sharedStateCleanup) gateway(ctx context.Context, root platformstate.GatewayRoot) error {
 	if !sharedStateSettled(root) {
+		c.setCleanPod(root.GatewayID, "")
 		return nil
 	}
 	if uid := c.cleanPod(root.GatewayID); uid != "" {
@@ -317,6 +325,7 @@ func (c *sharedStateCleanup) gateway(ctx context.Context, root platformstate.Gat
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	c.lastAttempt.Store(root.GatewayID, orphan.OID)
 	return c.drop(ctx, tx, root, owner, *orphan, pod, live)
 }
 
@@ -341,7 +350,7 @@ func readStateIdentity(ctx context.Context, q stateQuerier, ns sharedStateSchema
 	var store, role string
 	var agent *string
 	err := q.QueryRow(ctx, `SELECT (SELECT count(*) FROM `+schema+`.openclaw_schema_meta), (SELECT count(*) FROM `+schema+`.schema_meta WHERE meta_key = 'primary'),
-		m.store::text, m.store_id::text, p.role::text, p.agent_id::text, p.created_at::bigint
+		m.store::text, m.store_id::text, p.role::text, p.agent_id::text, COALESCE(p.created_at::bigint, 0)
 		FROM `+schema+`.openclaw_schema_meta m CROSS JOIN `+schema+`.schema_meta p WHERE p.meta_key = 'primary' LIMIT 1`).
 		Scan(&stores, &primaries, &store, &ns.StoreID, &role, &agent, &ns.CreatedAt)
 	var pgErr *pgconn.PgError
@@ -364,7 +373,14 @@ func (c *sharedStateCleanup) pickOrphan(ctx context.Context, gatewayID string, s
 	var liveFound bool
 	var pick *sharedStateSchema
 	others := 0
-	for i, s := range schemas {
+	// Try one orphan per pass. Resume after the last attempt so a blocked
+	// schema cannot monopolize later passes. The input is ordered by OID.
+	slices.SortStableFunc(schemas, func(a, b sharedStateSchema) int { return cmp.Compare(a.CreatedAt, b.CreatedAt) })
+	last, _ := c.lastAttempt.LoadAndDelete(gatewayID)
+	start := 1 + slices.IndexFunc(schemas, func(s sharedStateSchema) bool { return s.OID == last })
+	for offset := range schemas {
+		i := (start + offset) % len(schemas)
+		s := schemas[i]
 		if s.Name == live.Schema || s.StoreID == live.StoreID {
 			liveFound = liveFound || s.Name == live.Schema && s.StoreID == live.StoreID
 			continue
@@ -374,7 +390,7 @@ func (c *sharedStateCleanup) pickOrphan(ctx context.Context, gatewayID string, s
 			c.skip(gatewayID, "schema "+s.Name+" has a creation time that is not milliseconds since 2020")
 			continue
 		}
-		if now-s.CreatedAt < sharedStateMinimumAge.Milliseconds() || pick != nil && s.CreatedAt >= pick.CreatedAt {
+		if now-s.CreatedAt < sharedStateMinimumAge.Milliseconds() || pick != nil {
 			continue
 		}
 		recorded, err := c.store.AgentStores.NamesStore(ctx, s.Name, s.StoreID)
@@ -402,6 +418,11 @@ func (c *sharedStateCleanup) claim(ctx context.Context, tx pgx.Tx, owner string,
 	}
 	if name != claimed || currentOwner != owner {
 		return "", errors.New("state store identity changed before cleanup")
+	}
+	// The rename protects the schema name. Fence writers before reading
+	// metadata and counting pending work in fresh statement snapshots.
+	if _, err := tx.Exec(ctx, "LOCK TABLE "+pgx.Identifier{claimed, "openclaw_schema_meta"}.Sanitize()+", "+pgx.Identifier{claimed, "schema_meta"}.Sanitize()+" IN SHARE MODE NOWAIT"); err != nil {
+		return "", err
 	}
 	current, err := readStateIdentity(ctx, tx, sharedStateSchema{OID: target.OID, Name: claimed})
 	if err != nil {
@@ -449,6 +470,9 @@ func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platforms
 		}
 		var n int64
 		if exists {
+			if _, err := tx.Exec(ctx, "LOCK TABLE "+table+" IN SHARE MODE NOWAIT"); err != nil {
+				return err
+			}
 			if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+table+" WHERE "+w.pending).Scan(&n); err != nil {
 				return fmt.Errorf("count %s: %w", w.table, err)
 			}
@@ -470,7 +494,7 @@ func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platforms
 		"id": auditID, "idempotencyKey": key, "recordType": "audit", "schemaVersion": 1,
 		"actor": "fleet-controller", "forced": false, "what": "drop an orphaned shared gateway state store",
 		"why":             "No running pod of the gateway reports this state store",
-		"target":          map[string]any{"gatewayId": root.GatewayID, "schema": target.Name, "storeId": target.StoreID, "namespaceOid": target.OID, "owner": owner},
+		"target":          map[string]any{"gatewayId": root.GatewayID, "schema": target.Name, "storeId": target.StoreID, "namespaceOid": target.OID, "owner": owner, "agentStoreShardId": valueOr(value(root.AgentStoreShardID), defaultCell)},
 		"preActionStatus": map[string]any{"createdAt": target.CreatedAt}, "mutation": mutation, "mutationFingerprint": helm.CanonicalFingerprint(mutation),
 		"aliasPlan": []any{}, "actionClaimId": auditID, "actionStartedAt": now, "actionRecoveryCount": 0,
 		"status": "in-progress", "lifecycleStage": "action-started", "createdAt": now, "expireAt": platformstate.JournalExpiry(now),
@@ -481,6 +505,12 @@ func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platforms
 	err = c.store.HoldSharedGateway(ctx, root.GatewayID, func(held *platformstate.Store) error {
 		if err := c.assertOrphan(ctx, held, root, target); err != nil {
 			return err
+		}
+		// Bound the final observation while platform writers are fenced.
+		probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if !c.confirm(probe, root.GatewayID, pod, live) {
+			return errors.New("gateway observation changed before cleanup commit")
 		}
 		committing = true
 		err := tx.Commit(ctx)

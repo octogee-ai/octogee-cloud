@@ -385,15 +385,13 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 		if settled("in-progress") != 1 {
 			t.Fatal("an unconfirmed commit must stay unfinished")
 		}
-		root, err := db.Gateways.GetRoot(ctx, gatewayA)
-		check(err)
-		unfinished, err := db.Journal.ListUnfinishedAudits(ctx, sharedStateDropKind)
-		check(err)
-		check(c.settleAudits(ctx, *root, unfinished))
+		delete(pods, gatewayA)
+		check(c.tick(ctx))
+		pods[gatewayA] = []surge.SurgePod{pod}
 		if settled("in-progress") != 0 || settled("completed") != 0 {
 			t.Fatal("a drop that did not happen was not recorded as failed")
 		}
-		_, err = pool.Exec(ctx, "DELETE FROM "+tables+"operation_audits")
+		_, err := pool.Exec(ctx, "DELETE FROM "+tables+"operation_audits")
 		check(err)
 	})
 	t.Run("only the orphan goes", func(t *testing.T) {
@@ -483,6 +481,107 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 			}
 		}
 		expect("standing cost", orphanA)
+	})
+	for _, tc := range []struct{ name, status, shard string }{
+		{"retired", "retired", ""},
+		{"moved shard", "paused", "agent_store_02"},
+	} {
+		t.Run("settle after "+tc.name, func(t *testing.T) {
+			_, err := pool.Exec(ctx, "UPDATE "+tables+"operation_audits SET status = 'in-progress', completed_at = NULL, outcome = NULL")
+			check(err)
+			_, err = pool.Exec(ctx, "UPDATE "+tables+"gateways SET desired_status=$2, agent_store_shard_id=NULLIF($3,'') WHERE gateway_id=$1", gatewayA, tc.status, tc.shard)
+			check(err)
+			if err := c.tick(ctx); err != nil || settled("completed") != 1 {
+				t.Errorf("interrupted audit must settle on its original cell after %s: %v", tc.name, err)
+			}
+		})
+	}
+	t.Run("clean pod is rechecked", func(t *testing.T) {
+		root, err := db.Gateways.GetRoot(ctx, gatewayC)
+		check(err)
+		check(c.gateway(ctx, *root))
+		extra, _ := makeStore(gatewayC, "late", "state", old, false)
+		defer admin.Exec(ctx, "DROP SCHEMA IF EXISTS "+extra+" CASCADE")
+		now := time.Now().Add(2 * time.Hour)
+		c.now = func() time.Time { return now }
+		defer func() { c.now = time.Now }()
+		check(c.gateway(ctx, *root))
+		if present()[extra] || !present()[liveC] {
+			t.Error("unchanged pod hid an orphan past the rescan interval")
+		}
+	})
+	t.Run("unknown creation time", func(t *testing.T) {
+		root, err := db.Gateways.GetRoot(ctx, gatewayC)
+		check(err)
+		c.setCleanPod(gatewayC, "")
+		ns, _ := makeStore(gatewayC, "undated", "legacy", old, false)
+		defer admin.Exec(ctx, "DROP SCHEMA IF EXISTS "+ns+" CASCADE")
+		_, err = admin.Exec(ctx, "UPDATE "+ns+".schema_meta SET created_at=NULL")
+		check(err)
+		if err := c.gateway(ctx, *root); err != nil || !present()[ns] {
+			t.Errorf("undated schema should be skipped: %v", err)
+		}
+	})
+	t.Run("blocked oldest does not starve next orphan", func(t *testing.T) {
+		root, err := db.Gateways.GetRoot(ctx, gatewayB)
+		check(err)
+		live, id := makeStore(gatewayB, "liveb", "state", old, false)
+		next, _ := makeStore(gatewayB, "next", "state", old, false)
+		p := pod
+		p.UID, p.Name = "pod-b", gatewayB+"-0"
+		pods[gatewayB] = []surge.SurgePod{p}
+		reported[p.UID] = surge.PodStateStore{Schema: live, StoreID: id}
+		_, err = admin.Exec(ctx, "CREATE VIEW "+live+".external AS SELECT meta_key FROM "+otherB+".schema_meta")
+		check(err)
+		if err := c.gateway(ctx, *root); err == nil || !present()[next] {
+			t.Fatal("first attempt must stop at the external dependency")
+		}
+		if err := c.gateway(ctx, *root); err != nil || present()[next] || !present()[otherB] || !present()[live] {
+			t.Errorf("second attempt did not advance safely: %v", err)
+		}
+	})
+	for _, tc := range []struct{ name, write string }{
+		{"identity", ".openclaw_schema_meta SET store_id = '" + anchoredStoreA + "'"},
+		{"delivery", ".delivery_queue_entries SET status = 'pending' WHERE id = 'd2'"},
+	} {
+		t.Run("writer changes "+tc.name, func(t *testing.T) {
+			reset()
+			c.setCleanPod(gatewayC, "")
+			root, err := db.Gateways.GetRoot(ctx, gatewayC)
+			check(err)
+			ns, _ := makeStore(gatewayC, tc.name, "state", old-20, true)
+			tx, err := pool.Begin(ctx)
+			check(err)
+			defer tx.Rollback(ctx)
+			_, err = tx.Exec(ctx, "UPDATE "+ns+tc.write)
+			check(err)
+			tracer.before = once("DROP TABLE", func() { check(tx.Commit(ctx)) })
+			if err := c.gateway(ctx, *root); platformstate.SQLState(err) != "55P03" || !present()[ns] {
+				t.Errorf("cleanup did not defer to an active %s writer: %v", tc.name, err)
+			}
+			_ = tx.Rollback(ctx)
+			_, err = admin.Exec(ctx, "DROP SCHEMA IF EXISTS "+ns+" CASCADE")
+			check(err)
+		})
+	}
+	t.Run("surge after audit creation", func(t *testing.T) {
+		reset()
+		c.setCleanPod(gatewayC, "")
+		root, err := db.Gateways.GetRoot(ctx, gatewayC)
+		check(err)
+		ns, _ := makeStore(gatewayC, "surge", "state", old-30, false)
+		before := audits()
+		list := c.pods
+		defer func() { c.pods = list }()
+		c.pods = func(ctx context.Context, id string) ([]surge.SurgePod, error) {
+			if audits() > before {
+				return []surge.SurgePod{podC, pod}, nil
+			}
+			return list(ctx, id)
+		}
+		if err := c.gateway(ctx, *root); err == nil || !present()[ns] || settled("in-progress") != 0 {
+			t.Errorf("cleanup committed or left an open audit during a surge: %v", err)
+		}
 	})
 	if ddl.State != "" {
 		t.Run("pinned state tables", func(t *testing.T) {
