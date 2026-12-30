@@ -46,8 +46,20 @@ func checkFreshStores(ctx context.Context, tx *platformstate.Store, op *platform
 		used[textField(a, "storeId")] = true
 		used[textField(a, "schema")] = true
 	}
+	// Once the isolated target owns the assignment, ordinary allocated
+	// reports carry generation instead of epoch. load checked the serving
+	// assignment's epoch and operation in this transaction. Still require
+	// the acknowledged restore for that epoch and exactly the bound stores.
+	attempt := op.RestoreAttempt
+	allocatedReport := generation != nil && *generation > 0 && op.CutoverCommittedAt != nil &&
+		attempt["phase"] == "acknowledged" && attempt["operationId"] == op.ID &&
+		attempt["gatewayId"] == to && attempt["uid"] == uid && number(attempt["assignmentEpoch"]) == int64(epoch)
 	for _, a := range rows {
-		if value(a.GatewayID) != to || !reflect.DeepEqual(a.Generation, generation) || a.AssignmentEpoch == nil || *a.AssignmentEpoch != epoch || a.StoreID == "" || a.Schema == "" || used[a.StoreID] || used[a.Schema] {
+		validEpoch := a.AssignmentEpoch != nil && *a.AssignmentEpoch == epoch
+		if a.AssignmentEpoch == nil {
+			validEpoch = allocatedReport && a.RecordedAt >= number(receipt["boundAt"])
+		}
+		if value(a.GatewayID) != to || !reflect.DeepEqual(a.Generation, generation) || !validEpoch || a.StoreID == "" || a.Schema == "" || used[a.StoreID] || used[a.Schema] {
 			return errRebuildStores
 		}
 		used[a.StoreID], used[a.Schema] = true, true
