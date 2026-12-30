@@ -791,13 +791,15 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		{"exclude-source", "done"},
 		{"restore-target", "running"},
 	})
+	if shared || mode == "late-report" {
+		// A destination is assigned for restore before ownership cuts over.
+		at = at.Add(time.Second)
+	}
 	if mode == "native" {
 		recovery := d.rebuildRun(*journal)
 		check(recovery.tx(ctx, nil))
 		checkRecoveryObservationOrder(t, recovery, machine)
 	}
-	// A destination is assigned for restore before ownership cuts over.
-	at = at.Add(time.Second)
 	if mode == "late-report" {
 		gen, epoch := 2, 4
 		fallback := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-unmatched-route", GatewayID: &candidate, Generation: &gen, RecordedAt: at.UnixMilli(), StoreID: "12345678-1234-1234-1234-000000009922", Schema: "agent_test_fallback"}
@@ -1207,5 +1209,16 @@ func testReturnFromRebuiltBuilder(t *testing.T, db *platformstate.Store, owner *
 		t.Fatal("accepted another scheduler handoff")
 	}
 	check(db.Journal.PatchOperation(ctx, rebuild.ID, map[string]any{"schedulerHandoff": rebuild.SchedulerHandoff}, nil))
+	check(verify(s, pod))
+	transfer, err := db.ScheduleTransfers.Get(ctx, uid, terminal)
+	check(err)
+	snapshot := nestedMap(transfer.NativeExport, "snapshot")
+	snapshot["operationId"] = terminal + "-other"
+	check(db.ScheduleTransfers.Put(ctx, *transfer))
+	if verify(s, pod) == nil {
+		t.Fatal("accepted a transfer from another rebuild despite a valid journal")
+	}
+	snapshot["operationId"] = terminal
+	check(db.ScheduleTransfers.Put(ctx, *transfer))
 	check(verify(s, pod))
 }
