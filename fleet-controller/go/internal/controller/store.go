@@ -442,15 +442,15 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 	return check()
 }
 
-// A Shared replacement has two pods using one login. Clamp unlimited (-1)
-// and legacy limits (> budget) to budget, leaving holds (0) and existing
-// positive limits <= budget intact.
-const connectionsPerGatewayPod = 8
+// A Shared replacement has two pods using one login. Upgrade only managed
+// defaults (16, 40 on Shared and 8 on isolated), leaving holds and tighter
+// operator limits intact.
+const connectionsPerGatewayPod = 40
 
 func (s gatewayStore) capLogin(ctx context.Context, tx pgx.Tx) (int, error) {
-	budget := connectionsPerGatewayPod
+	budget, previousDefault := connectionsPerGatewayPod, 8
 	if s.owner == "shared" {
-		budget *= 2
+		budget, previousDefault = 2*connectionsPerGatewayPod, connectionsPerGatewayPod
 	}
 	login := pgx.Identifier{s.login()}.Sanitize()
 	read := func() (int, error) {
@@ -459,7 +459,7 @@ func (s gatewayStore) capLogin(ctx context.Context, tx pgx.Tx) (int, error) {
 		return limit, err
 	}
 	needsChange := func(limit int) bool {
-		return limit < 0 || limit > budget
+		return limit < 0 || limit > budget || limit == 16 || limit == previousDefault
 	}
 	limit, err := read()
 	if err != nil || !needsChange(limit) {
