@@ -29,6 +29,7 @@ const (
 	FlagProjectRepoSource  FeatureFlagKey = "release-project-repo-source"
 	FlagVoiceTalk          FeatureFlagKey = "release-voice-talk"
 	FlagCoachReadiness     FeatureFlagKey = "release-coach-readiness"
+	FlagRepoSetup          FeatureFlagKey = "release-repo-setup"
 )
 
 var AllFeatureFlagKeys = []FeatureFlagKey{
@@ -41,6 +42,7 @@ var AllFeatureFlagKeys = []FeatureFlagKey{
 	FlagProjectRepoSource,
 	FlagVoiceTalk,
 	FlagCoachReadiness,
+	FlagRepoSetup,
 }
 
 func IsKnownFeatureFlagKey(key string) bool {

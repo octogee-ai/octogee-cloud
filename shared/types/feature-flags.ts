@@ -8,6 +8,7 @@ export const FEATURE_FLAG_KEYS = [
   "release-project-repo-source",
   "release-voice-talk",
   "release-coach-readiness",
+  "release-repo-setup",
 ] as const;
 
 export type FeatureFlagKey = typeof FEATURE_FLAG_KEYS[number];
@@ -27,6 +28,7 @@ export const FEATURE_FLAGS: Record<FeatureFlagKey, FeatureFlagDefinition> = {
   "release-project-repo-source": { userVisible: true, adminBypass: true },
   "release-voice-talk": { userVisible: true, adminBypass: true },
   "release-coach-readiness": { userVisible: true },
+  "release-repo-setup": { userVisible: true },
 };
 
 export function featureFlagBypassedForAdmin(
