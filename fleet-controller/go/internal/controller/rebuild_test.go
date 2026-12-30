@@ -153,7 +153,8 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		uid, slug, id, srcID, vmID, home = "u-flush", "flush", "gw-flush", "767658", "71711", "71712"
 	}
 	if mode == "late-report" {
-		uid, slug, id, srcID, vmID, home = "u-late", "zlate", "gw-late", "767657", "71611", "71612"
+		suffix := fixtureSuffix()
+		uid, slug, id, srcID, vmID, home = "u-late"+suffix, "zlate"+suffix, "gw-late"+suffix, "767657", "71611", "71612"
 	}
 	if rollback {
 		uid, slug, id, srcID, vmID, home = "u-undo", "undo", "gw-undo", "767655", "71411", "71412"
@@ -561,7 +562,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			state := map[string]any{"storeId": "12345678-1234-1234-1234-000000009901", "schema": "gateway_test_rebuild"}
 			if mode == "late-report" {
 				fresh["storeId"], state["storeId"] = "12345678-1234-1234-1234-000000009920", "12345678-1234-1234-1234-000000009921"
-				fresh["schema"], state["schema"] = "agent_test_late", "gateway_test_late"
+				fresh["schema"], state["schema"] = "agent_test_"+slug, "gateway_test_late"
 			}
 			if shared {
 				fresh["storeId"], state["storeId"] = "12345678-1234-1234-1234-000000009910", "12345678-1234-1234-1234-000000009911"
@@ -990,7 +991,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		api("POST", "prepare", body, 409)
 	}
 	if mode == "late-report" || shared {
-		t.Run("return", func(t *testing.T) { testReturnFromRebuiltBuilder(t, db, owner, journal, vmID) })
+		t.Run("return", func(t *testing.T) { testReturnFromRebuiltBuilder(t, db, owner, journal, machine) })
 	}
 }
 
@@ -1195,7 +1196,8 @@ func rejectStoreChange(t *testing.T, d *deploymentReconciler, uid string, op pla
 	}
 }
 
-func testReturnFromRebuiltBuilder(t *testing.T, db *platformstate.Store, owner *platformstate.PlatformUserRecord, rebuild *platformstate.OperationRecord, instance string) {
+func testReturnFromRebuiltBuilder(t *testing.T, db *platformstate.Store, owner *platformstate.PlatformUserRecord, rebuild *platformstate.OperationRecord, machine *candidateMachine) {
+	instance := machine.vmID
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -1295,4 +1297,7 @@ func testReturnFromRebuiltBuilder(t *testing.T, db *platformstate.Store, owner *
 	snapshot["operationId"] = terminal
 	check(db.ScheduleTransfers.Put(ctx, *transfer))
 	check(verify(s, pod))
+	if rebuild.Input["sourceInstanceId"] != nil {
+		testRebuiltStoreReturn(t, db, machine, rebuild, op)
+	}
 }
