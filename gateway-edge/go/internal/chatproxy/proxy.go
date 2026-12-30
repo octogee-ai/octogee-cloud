@@ -1171,8 +1171,8 @@ func (b *HTTPRuntimeBroker) ResolveOctogeeUIDByMMUser(ctx context.Context, mmUse
 	var res struct {
 		UID string `json:"uid"`
 	}
-	if json.Unmarshal(raw, &res) != nil || res.UID == "" {
-		return "", false, nil
+	if json.Unmarshal(raw, &res) != nil || strings.TrimSpace(res.UID) == "" {
+		return "", false, &BrokerError{Status: http.StatusBadGateway, Message: "malformed user lookup response"}
 	}
 	return res.UID, true, nil
 }

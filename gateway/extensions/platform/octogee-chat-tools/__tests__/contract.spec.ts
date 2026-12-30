@@ -144,11 +144,12 @@ describe("verified Mattermost run relay", () => {
     const start = hooks.find(h => h.name === "before_agent_run")!.handler;
     sessionContext.readRunControl.mockReset().mockResolvedValue({ sessionKey, isOwner: false });
     const [[, lookup], [, control]] = api.registerGatewayMethod.mock.calls;
-    const starter = () => {
+    const origin = (sessionKey: string, runId?: string) => {
       const respond = vi.fn();
-      lookup({ params: { sessionKey, runId: ctx.runId }, respond });
-      return respond.mock.calls[0][1].starterMmUserId;
+      lookup({ params: { sessionKey, runId }, respond });
+      return respond.mock.calls[0][1];
     };
+    const starter = () => origin(sessionKey, ctx.runId).starterMmUserId;
     const authorize = async (mode: "queue" | "steer") => {
       const respond = vi.fn();
       await control({
@@ -158,7 +159,7 @@ describe("verified Mattermost run relay", () => {
       });
       return respond.mock.calls[0][1].allowed;
     };
-    return { start, emit, service, fetch, starter, authorize };
+    return { start, emit, service, fetch, starter, authorize, origin };
   }
 
   it("awaits registration and closes overlapping runs in one thread independently", async () => {
@@ -397,6 +398,77 @@ describe("verified Mattermost run relay", () => {
     emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "end" } });
     await service.stop();
     expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["abort", "expiry", "retry"])("tracks an attempt error during verification through %s", async outcome => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch, starter } = await setup();
+    const read = Promise.withResolvers<{ authorized: true }>();
+    sessionContext.read.mockReturnValueOnce(read.promise);
+    const pending = start({}, ctx);
+    const lifecycle = (phase: string) => emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase } });
+    lifecycle("error");
+    read.resolve({ authorized: true });
+    await pending;
+    expect(starter()).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+    if (outcome === "abort") lifecycle("abort");
+    if (outcome === "expiry") await vi.advanceTimersByTimeAsync(15_000);
+    await start({}, ctx);
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(fetch).toHaveBeenCalledTimes(outcome === "retry" ? 1 : 0);
+    expect(starter()).toBe(outcome === "retry" ? senderId : null);
+    await service.stop();
+  });
+
+  it("selects only a non-grace run for an implicit channel lookup", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, origin } = await setup();
+    await start({}, ctx);
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "error" } });
+    await start({}, { ...ctx, runId: "second" });
+    expect(origin(sessionKey)).toEqual({ runId: "second", starterMmUserId: senderId });
+    expect(origin(sessionKey, ctx.runId)).toEqual({ runId: ctx.runId, starterMmUserId: senderId });
+    emit({ sessionKey, runId: ctx.runId, stream: "lifecycle", data: { phase: "start" } });
+    expect(origin(sessionKey)).toEqual({ starterMmUserId: null });
+    await service.stop();
+  });
+
+  it("retires expired renewals despite continuous progress and retains starter control", async () => {
+    vi.useFakeTimers();
+    const { start, emit, service, fetch, starter } = await setup();
+    await start({}, ctx);
+    const progress = () => emit({ sessionKey, runId: ctx.runId, stream: "tool", data: { phase: "update" } });
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    fetch.mockRejectedValueOnce(new Error("offline")).mockRejectedValueOnce(new Error("still offline"));
+    progress();
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    for (let i = 0; i < 3; i++) {
+      progress();
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    await start({}, ctx);
+    expect(starter()).toBe(senderId);
+    await service.stop();
+    expect(fetch.mock.calls.map(([, req]) => JSON.parse(String(req?.body)).phase))
+      .toEqual(["started", "touch", "touch", "finished"]);
+  });
+
+  it("keeps a global SDK run ID bound to one session for sessionless events", async () => {
+    const { start, emit, service, fetch, origin } = await setup();
+    const other = "m".repeat(26);
+    const otherSession = sessionKey.replace(channel, other);
+    await start({}, ctx);
+    await start({}, {
+      ...ctx, sessionKey: otherSession, chatId: other,
+      channelContext: { chat: { ...ctx.channelContext.chat, id: other } },
+    });
+    expect(origin(otherSession)).toEqual({ starterMmUserId: null });
+    expect(origin(sessionKey)).toEqual({ runId: ctx.runId, starterMmUserId: senderId });
+    emit({ runId: ctx.runId, stream: "lifecycle", data: { phase: "abort" } });
+    expect(origin(sessionKey)).toEqual({ starterMmUserId: null });
+    await service.stop();
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it("waits for the in-flight terminal acknowledgement before stopping", async () => {

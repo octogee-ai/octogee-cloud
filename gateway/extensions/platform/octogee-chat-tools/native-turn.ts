@@ -125,13 +125,20 @@ function relay(turn: Turn, logger?: Logger) {
     return finished;
   }
 
+  // Local activity cannot extend the last lease confirmed by Edge.
+  function acknowledge() {
+    if (finished) return;
+    acknowledged = performance.now();
+    retryAfter = 0;
+    idle.refresh();
+  }
+
   async function renew(retry = false) {
     renewal = undefined;
     if (paused || renewing || acknowledged === undefined) return;
     renewing = true;
     if (await send(turn, "touch", 2_500, logger)) {
-      acknowledged = performance.now();
-      retryAfter = 0;
+      acknowledge();
     } else {
       retryAfter = performance.now() + TOUCH_RETRY_MS;
       // A single retry covers brief outages even if the tool goes quiet.
@@ -147,7 +154,6 @@ function relay(turn: Turn, logger?: Logger) {
   function touch() {
     if (finished) return;
     paused = false;
-    idle.refresh();
     if (renewing || renewal || acknowledged === undefined) return;
     const now = performance.now();
     if (now - acknowledged < 1_000) return;
@@ -162,10 +168,9 @@ function relay(turn: Turn, logger?: Logger) {
     if (startRequest) return startRequest;
     const remaining = Math.floor(deadline - performance.now());
     if (remaining <= 0) return;
-    idle.refresh();
     attempted = true;
     startRequest = send(turn, "started", remaining, logger).then(ok => {
-      if (ok) acknowledged = performance.now();
+      if (ok) acknowledge();
       startRequest = undefined;
     });
     return startRequest;

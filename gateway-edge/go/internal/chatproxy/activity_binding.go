@@ -279,10 +279,12 @@ func (w *activityWriter) recordAttestedTurn(reg *turncap.Registry) {
 	if !nativeID.MatchString(senderMM) {
 		return
 	}
-	_ = reg.RecordTurn(w.humanTurn(senderMM))
+	if rec, err := w.humanTurn(senderMM); err == nil {
+		_ = reg.RecordTurn(rec)
+	}
 }
 
-func (w *activityWriter) humanTurn(senderMM string) turncap.TurnRecord {
+func (w *activityWriter) humanTurn(senderMM string) (turncap.TurnRecord, error) {
 	rec := turncap.TurnRecord{
 		WorkspaceID: w.slug, AgentID: field(w.ref, "agentId"), ActorMattermostUserID: senderMM,
 		ChannelID: w.channel, TurnID: w.main, RunID: field(w.ref, "runId"),
@@ -290,7 +292,11 @@ func (w *activityWriter) humanTurn(senderMM string) turncap.TurnRecord {
 	if w.ownerMM != "" && senderMM == w.ownerMM && w.ownerUID != "" {
 		rec.ActorUID = w.ownerUID
 	} else if w.broker != nil {
-		if uid, ok, err := w.broker.ResolveOctogeeUIDByMMUser(w.ctx, senderMM); err == nil && ok {
+		uid, ok, err := w.broker.ResolveOctogeeUIDByMMUser(w.ctx, senderMM)
+		if err != nil {
+			return turncap.TurnRecord{}, err
+		}
+		if ok {
 			rec.ActorUID = uid
 		}
 	}
@@ -304,7 +310,7 @@ func (w *activityWriter) humanTurn(senderMM string) turncap.TurnRecord {
 	default:
 		rec.TaintClass = coreturncap.TaintCollaborator
 	}
-	return rec
+	return rec, nil
 }
 
 func (w *activityWriter) touchAttestedTurn(reg *turncap.Registry) {

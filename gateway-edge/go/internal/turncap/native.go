@@ -54,6 +54,19 @@ func sameNativeRun(a, b TurnRecord) bool {
 		a.NativeInputPostID == b.NativeInputPostID && a.ActorMattermostUserID == b.ActorMattermostUserID
 }
 
+// HasActiveNativeRun acknowledges a lost start response without extending
+// the grant, changing its taint or recreating an expired registration.
+func (r *Registry) HasActiveNativeRun(rec TurnRecord) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	slot := r.entries[turnKey(rec.AgentID, rec.TurnID)]
+	if slot == nil {
+		return false
+	}
+	entry := slot.runs[rec.RunID]
+	return entry != nil && rec.NativeSessionKey != "" && entry.record == rec && entry.nativeExpiresAt.After(r.now())
+}
+
 // TouchNativeRun never creates a grant, renews a sibling lookup, or extends
 // a conventional activity grant on the same run.
 func (r *Registry) TouchNativeRun(rec TurnRecord) bool {

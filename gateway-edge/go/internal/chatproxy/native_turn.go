@@ -59,6 +59,16 @@ func (p *ChatProxy) nativeTurn(ctx context.Context, b *HTTPRuntimeBroker, in fie
 	if w.senderMM != rec.ActorMattermostUserID {
 		return denied
 	}
+	// Resolve the actor before claiming the receipt. An unavailable lookup
+	// must remain retryable and cannot establish an external identity.
+	var human turncap.TurnRecord
+	if !finish {
+		human, err = w.humanTurn(w.senderMM)
+		if err != nil {
+			return unavailable
+		}
+		human.NativeSessionKey, human.NativeInputPostID = rec.NativeSessionKey, rec.NativeInputPostID
+	}
 	// One committed receipt consumes this run even across an Edge restart.
 	// A finish arriving first consumes the same key and cannot open a turn.
 	w.key = digest(canonical([]string{"native-turn-v1", rec.ChannelID, rec.RunID}))
@@ -86,12 +96,13 @@ func (p *ChatProxy) nativeTurn(ctx context.Context, b *HTTPRuntimeBroker, in fie
 	if w.hasFinalizedReceipt(p) {
 		return conflict
 	}
-	human := w.humanTurn(w.senderMM)
-	human.NativeSessionKey, human.NativeInputPostID = rec.NativeSessionKey, rec.NativeInputPostID
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if !reg.ConsumeNativeStart(rec, proof) {
+		if claim["outcome"] == "duplicate" && reg.HasActiveNativeRun(human) {
+			return nil
+		}
 		return conflict
 	}
 	if err := reg.RecordTurn(human); err != nil {

@@ -58,16 +58,27 @@ function resume(run: ChannelRun) {
   run.grace = undefined;
 }
 
+interface PendingCheck {
+  runId: unknown;
+  sessionKey: unknown;
+  grace?: NodeJS.Timeout;
+}
+
 function trackRuns(logger?: { error?: (message: string) => void }) {
+  // The SDK routes events by global run ID and can omit the session key.
+  // Never admit a conflicting session for the same run.
   const live = new Map<string, ChannelRun>();
   const closing = new Map<string, Promise<void>>();
   const closed = new Set<string>();
-  const pending = new Set<Pick<RunContext, "runId" | "sessionKey">>();
+  const pending = new Set<PendingCheck>();
 
-  function cancelPending(runId: string, sessionKey?: string) {
+  function cancelPending(runId: string, sessionKey?: string, graceOnly = false) {
     const before = pending.size;
     for (const check of pending) {
-      if (check.runId === runId && (!sessionKey || sessionKey === check.sessionKey)) pending.delete(check);
+      if (check.runId !== runId || (sessionKey && sessionKey !== check.sessionKey)) continue;
+      if (graceOnly && !check.grace) continue;
+      clearTimeout(check.grace);
+      pending.delete(check);
     }
     return pending.size !== before;
   }
@@ -89,17 +100,27 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
     if (done) closing.set(runId, done.finally(() => closing.delete(runId)));
   }
 
+  function deferError(runId: string, sessionKey: string | undefined, run?: ChannelRun) {
+    if (run) {
+      cancelPending(runId, sessionKey);
+      run.turn?.pause();
+      run.grace ??= setTimeout(() => finish(runId, sessionKey), ERROR_GRACE_MS).unref();
+      return;
+    }
+    // Verification of this attempt must not register anything, but keep its
+    // identity until abort, grace expiry or a fresh successful verification.
+    for (const check of pending) {
+      if (check.runId !== runId || (sessionKey && sessionKey !== check.sessionKey)) continue;
+      check.grace ??= setTimeout(() => finish(runId, sessionKey), ERROR_GRACE_MS).unref();
+    }
+  }
+
   function event(runId: string, sessionKey: string | undefined, stream: string, data: Record<string, unknown>) {
     const run = live.get(runId);
     if (run && sessionKey && run.sessionKey !== sessionKey) return;
     const phase = stream === "lifecycle" ? data.phase : undefined;
     if (typeof phase === "string" && TERMINAL.has(phase)) {
-      if (!transientError(data)) return finish(runId, sessionKey);
-      cancelPending(runId, sessionKey);
-      if (!run) return;
-      run.turn?.pause();
-      run.grace ??= setTimeout(() => finish(runId, sessionKey), ERROR_GRACE_MS).unref();
-      return;
+      return transientError(data) ? deferError(runId, sessionKey, run) : finish(runId, sessionKey);
     }
     if (!run) return;
     run.idle.refresh();
@@ -125,6 +146,7 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
       if (!turn && !CHANNEL_SESSION.test(sessionKey)) return;
       const idle = setTimeout(() => finish(runId, sessionKey), ORIGIN_IDLE_MS).unref();
       run = { sessionKey, starter, idle, turn };
+      cancelPending(runId, sessionKey, true);
       live.set(runId, run);
     }
     return run.turn?.start(deadline);
@@ -137,7 +159,7 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
     }
     let only;
     for (const [id, run] of live) {
-      if (run.sessionKey !== sessionKey) continue;
+      if (run.sessionKey !== sessionKey || run.grace) continue;
       if (only) return;
       only = { runId: id, starterMmUserId: run.starter };
     }
@@ -148,16 +170,17 @@ function trackRuns(logger?: { error?: (message: string) => void }) {
     origin,
     event,
     prepare(ctx: RunContext, deadline: number, eventSenderId?: unknown) {
-      const check = { runId: ctx.runId, sessionKey: ctx.sessionKey };
+      const check: PendingCheck = { runId: ctx.runId, sessionKey: ctx.sessionKey };
       if (pending.size < MAX_RUNS && validRunId(ctx.runId) && !closed.has(ctx.runId)) pending.add(check);
       return {
         verified() {
-          if (pending.delete(check)) return verified(ctx, deadline, eventSenderId);
+          if (!check.grace && pending.delete(check)) return verified(ctx, deadline, eventSenderId);
         },
-        release() { pending.delete(check); },
+        release() { if (!check.grace) pending.delete(check); },
       };
     },
     async stop() {
+      for (const check of pending) clearTimeout(check.grace);
       pending.clear();
       for (const runId of live.keys()) finish(runId);
       await Promise.all(closing.values());

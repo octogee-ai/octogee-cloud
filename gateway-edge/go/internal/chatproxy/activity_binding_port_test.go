@@ -1343,14 +1343,86 @@ func TestNativeTurnAttestsOnlyTheCurrentMattermostRun(t *testing.T) {
 				// Each lifecycle scenario owns a fresh broker ledger, proxy and
 				// registry. In particular a surviving conventional turn must not
 				// authorize the unkeyed lookup in the native-only scenario below.
-				isolate := func(t *testing.T) {
+				isolate := func(t *testing.T) *countingActivityFixture {
 					originalProxy, originalRegistry := proxy, reg
 					t.Cleanup(func() { proxy, reg = originalProxy, originalRegistry })
 					trial, fixture, _ := newActivityBindingProxy(t, nil)
 					fixture.posts[mainID] = f.posts[mainID]
+					fixture.posts[answerID] = f.posts[answerID]
 					proxy, reg = trial, turncap.NewRegistry(cfg)
 					proxy.cfg.TurnRegistry = reg
+					return fixture
 				}
+				t.Run("lost acknowledgement", func(t *testing.T) {
+					isolate(t)
+					before := now
+					defer func() { now = before }()
+					run := fields{"runId": "unacknowledged"}
+					// The relay lost the first response after Edge had recorded the grant.
+					_ = post(run, "test-token")
+					if _, ok := lookup(run); !ok {
+						t.Fatal("missing original grant")
+					}
+					now = now.Add(10 * time.Minute)
+					if status := post(run, "test-token"); status != http.StatusNoContent {
+						t.Fatalf("identical live retry: %d", status)
+					}
+					if got := post(fields{"runId": run["runId"], "inputPostId": answerID, "senderId": foreignID}, "test-token"); got < 400 {
+						t.Fatal("acknowledged a different sender and input")
+					}
+					now = now.Add(6 * time.Minute)
+					if _, ok := lookup(run); ok {
+						t.Fatal("duplicate extended grant")
+					}
+					if status := post(run, "test-token"); status != http.StatusConflict {
+						t.Fatalf("expired retry: %d", status)
+					}
+				})
+				t.Run("actor lookup", func(t *testing.T) {
+					fixture := isolate(t)
+					broker := proxy.cfg.RuntimeBroker.(*HTTPRuntimeBroker)
+					reply := fields{"runId": "uid-lookup", "inputPostId": answerID, "senderId": foreignID}
+					for _, status := range []int{http.StatusServiceUnavailable, http.StatusOK, http.StatusNotFound} {
+						broker.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							if strings.HasSuffix(req.URL.Path, "/activity/user-by-mm") {
+								return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+							}
+							return http.DefaultTransport.RoundTrip(req)
+						})}
+						if status == http.StatusNotFound {
+							external := maps.Clone(reply)
+							external["runId"] = "external"
+							send(external)
+							claims, ok := lookup(fields{"runId": "external", "senderId": foreignID})
+							if !ok || claims.ActorUID != "mm:"+foreignID || claims.TaintClass != coreturncap.TaintUntrustedExternal || claims.IsOwner {
+								t.Fatalf("not-found fallback %+v", claims)
+							}
+							continue
+						}
+						if code := post(reply, "test-token"); code != http.StatusServiceUnavailable {
+							t.Fatalf("lookup status %d returned %d", status, code)
+						}
+						if _, ok := lookup(fields{"runId": "uid-lookup", "senderId": foreignID}); ok {
+							t.Fatal("failed lookup granted access")
+						}
+						for _, path := range fixture.seen() {
+							if strings.HasSuffix(path, "/write-receipts/claim") {
+								t.Fatal("failed lookup claimed a receipt")
+							}
+						}
+					}
+					broker.client = nil
+					if status, body := postActivity(t, proxy, startWith(fields{"runId": "uid-lookup", "inputPostId": answerID})); status != http.StatusCreated {
+						t.Fatalf("conventional start: %d %v", status, body)
+					}
+					if _, claims, err := reg.MintForTurnRun(activityAgent, ch, mainID, "uid-lookup"); err != nil || claims.ActorUID != "u-collab" {
+						t.Fatalf("conventional retry: %+v %v", claims, err)
+					}
+					send(reply)
+					if claims, ok := lookup(fields{"runId": "uid-lookup", "senderId": foreignID}); !ok || claims.ActorUID != "u-collab" || claims.TaintClass != coreturncap.TaintCollaborator {
+						t.Fatalf("native retry: %+v", claims)
+					}
+				})
 				t.Run("conventional start before native finish", func(t *testing.T) {
 					isolate(t)
 					run := "early"
