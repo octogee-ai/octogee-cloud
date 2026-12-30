@@ -13,6 +13,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
@@ -576,13 +577,9 @@ func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
 	if !ok {
 		t.Fatal("deletion could not retire the unused candidate")
 	}
-	owner.AccountLifecycle.DeletionID = "other"
-	ok, err = canRetire()
-	check(err)
-	if ok {
-		t.Fatal("different deletion authorized retirement")
+	if ok, err := retirableRebuildCandidate(ctx, db, root, rt, nil, cand, uid); err != nil || ok {
+		t.Fatalf("candidate without owner: ok=%t error=%v", ok, err)
 	}
-	owner.AccountLifecycle.DeletionID = plan.DeletionID
 	for name, change := range map[string]func(*platformstate.OperationRecord){
 		"claimed":         func(o *platformstate.OperationRecord) { o.FirstStartedAt = &nowMs },
 		"changed target":  func(o *platformstate.OperationRecord) { o.Input["targetInstanceId"] = "other" },
@@ -608,8 +605,26 @@ func testExpiredRebuildCandidate(t *testing.T, db *platformstate.Store) {
 	if cleanup == nil {
 		t.Fatal("missing candidate retirement")
 	}
+	// Change persisted authority between scheduling and execution.
+	setDeletion := func(deletionID string) {
+		lc := owner.AccountLifecycle
+		check(db.Users.Patch(ctx, uid, map[string]any{"accountLifecycle": map[string]any{
+			"deletionId": deletionID, "status": lc.Status, "suspendedAt": *lc.SuspendedAt, "eraseAfter": *lc.EraseAfter,
+		}}, nil))
+	}
+	setDeletion("another-deletion")
 	check(d.advanceOperation(ctx, *cleanup))
-	if len(vm.deletedVMs) != 1 || len(vm.erasedDisks) != 1 || vm.erasedDisks[0] != disk["source"] {
+	failed, err := db.Journal.GetOperation(ctx, cleanup.ID)
+	check(err)
+	if failed.Status != "failed" || !strings.Contains(value(failed.Error), "rebuild candidate") || len(vm.deletedVMs) != 0 || len(vm.erasedDisks) != 0 {
+		t.Fatalf("stale deletion could retire the candidate: status=%s err=%s", failed.Status, value(failed.Error))
+	}
+	setDeletion(plan.DeletionID)
+	check(db.Journal.PatchOperation(ctx, failed.ID, convergence.RearmRetirementPatch(), &platformstate.OperationFence{Revision: failed.Revision, Statuses: []string{"failed"}}))
+	retry, err := db.Journal.GetOperation(ctx, cleanup.ID)
+	check(err)
+	check(d.advanceOperation(ctx, *retry))
+	if len(vm.deletedVMs) != 1 || vm.deletedVMs[0] != "us-central1-b/octogee-computer-test-rebuild-exp10" || len(vm.erasedDisks) != 1 || vm.erasedDisks[0] != disk["source"] {
 		t.Fatal("expected only the candidate VM and its disk to be removed")
 	}
 }
