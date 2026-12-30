@@ -289,7 +289,11 @@ func (d *deploymentReconciler) suspendAccount(ctx context.Context, op platformst
 			if err != nil {
 				return err
 			}
-			if !retired && !sleeping {
+			pod, err := d.closingPod(ctx, gateway, *j.UID)
+			if err != nil {
+				return err
+			}
+			if !retired && !sleeping && !pod {
 				if err := d.unmountUser(ctx, gateway, op.ID, value(j.Slug)); err != nil {
 					return d.confirmReturnedEviction(ctx, op, j, err)
 				}
