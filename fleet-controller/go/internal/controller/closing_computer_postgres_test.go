@@ -190,6 +190,24 @@ func (f *closingFixture) neverLive() {
 		"heartbeat": initialRegistry(f.id, 1)["heartbeat"]})
 }
 
+// onPod serves the owner from a pod with an ephemeral home, which has no
+// computer and answers no unmount while the owner is mounted.
+func (f *closingFixture) onPod() {
+	f.patchRoot(closingRow{"allocation": closingRow{"leaseId": "lease", "generation": 1, "claimedByUid": f.uid, "ephemeralHomeGiB": 4},
+		"ephemeralWriter": closingRow{"podUid": "pod-" + f.id, "podName": "octogee-gateway-" + f.id}})
+	f.patchGuest(closingRow{"runtime": "cluster", "vm": platformstate.Clear, "vmSpec": platformstate.Clear, "vmInstance": platformstate.Clear, "vmHome": platformstate.Clear, "vmBootRecovery": platformstate.Clear})
+	f.check(f.db.Users.Patch(f.t.Context(), f.uid, closingRow{"home": closingRow{"homeDisk": platformstate.Clear}}, nil))
+	f.vm.hidden = 1000
+}
+
+// lockedOut is the pod once its owner's access is revoked: the workspace is
+// refused, so it reports nobody mounted while the mount stays on its disk.
+func (f *closingFixture) lockedOut() {
+	h := f.guest().Heartbeat
+	h["mountedCustomers"] = []string{}
+	f.patchGuest(closingRow{"heartbeat": h})
+}
+
 func (f *closingFixture) unpublished() {
 	f.neverLive()
 	f.patchGuest(closingRow{"vm": platformstate.Clear, "vmInstance": platformstate.Clear, "vmHome": platformstate.Clear, "vmBootRecovery": platformstate.Clear})
@@ -516,6 +534,17 @@ func TestPostgresClosingAccountRetiresAGatewayWithoutAComputer(t *testing.T) {
 				t.Fatalf("suspension %s, %v: %v", status, f.vm.events, err)
 			}
 		})
+	}
+}
+
+func TestPostgresClosingAccountRetiresThePodThatServesItsOwner(t *testing.T) {
+	t.Parallel()
+	f := newClosingFixture(t)
+	f.onPod()
+	f.close()
+	f.lockedOut()
+	if status, err := f.run(2 * time.Hour); status != "succeeded" || f.guest() != nil || len(f.vm.events) > 0 {
+		t.Fatalf("suspension %s, %v: %v", status, f.vm.events, err)
 	}
 }
 
