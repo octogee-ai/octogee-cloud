@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"maps"
 	"testing"
 
@@ -142,52 +143,91 @@ func TestPostgresAutomaticReturnAcrossSharedDrains(t *testing.T) {
 	})
 }
 
-// With matching releases a customer can wake the same VM directly. The
-// allocation advances one generation before the controller rechecks custody.
+// With matching releases a customer can wake the same VM directly, even
+// when an unused request advanced the lease without claiming the guest.
 func TestPostgresAutomaticReturnWakeAfterSharedDrain(t *testing.T) {
 	t.Parallel()
-	f := automaticReturn(t)
-	f.moveOwner("shared-replacement")
+	for _, generation := range []int{4, 5} {
+		t.Run(fmt.Sprintf("generation-%d", generation), func(t *testing.T) {
+			f := automaticReturn(t)
+			f.moveOwner("shared-replacement")
+			ctx, db := t.Context(), f.db
+			_, err := db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
+				GatewayID: f.source, ExpectedLatestRelease: 1, CreatedAt: f.now, CreatedBy: "fixture", UpdatedBy: "fixture",
+				Payload: f.release(1).Payload, PayloadHash: f.release(1).PayloadHash, Activate: true,
+			})
+			f.check(err)
+			f.check(db.Gateways.PatchRoot(ctx, f.source, map[string]any{"liveRelease": 2}, nil))
+			f.demand()
+			if generation == 4 {
+				f.expectWake()
+			} else {
+				requestAfterUnusedLease(t, f)
+			}
+			root, err := db.Gateways.GetRoot(ctx, f.id)
+			f.check(err)
+			owner, err := db.Users.Get(ctx, f.uid)
+			f.check(err)
+			rt := f.runtime()
+			if root.Allocation.Generation != generation || root.Allocation.LeaseID != fmt.Sprintf("lease-g%d", generation) ||
+				owner.ActivationLease["status"] != "provisioning" || owner.ActivationLease["targetGatewayId"] != f.id {
+				t.Fatal("expected next generation provisioning")
+			}
+			// Reusing the return generation fails even if the lease and allocation agree.
+			root.Allocation.Generation, owner.ActivationLease["generation"] = 3, 3
+			if ok, err := adminapi.FrozenReturn(ctx, db, root, rt, owner, f.now); err != nil || ok {
+				t.Fatalf("reused return generation: allowed=%v, err=%v", ok, err)
+			}
+			root.Allocation.Generation, owner.ActivationLease["generation"] = generation, generation
+			for key, bad := range map[string]any{
+				"leaseId": "another", "targetGatewayId": "gw-other", "sourceGatewayId": "shared-old",
+				"sourceAssignmentEpoch": f.epoch - 1, "generation": generation + 1,
+			} {
+				old := owner.ActivationLease[key]
+				owner.ActivationLease[key] = bad
+				if ok, err := adminapi.FrozenReturn(ctx, db, root, rt, owner, f.now); err != nil || ok {
+					t.Fatalf("wake with a different %s: allowed=%v err=%v", key, ok, err)
+				}
+				owner.ActivationLease[key] = old
+			}
+			f.now += 10
+			f.check(f.d.observeVM(ctx, *root, rt))
+			if f.guest.state.Status != "RUNNING" {
+				t.Fatal("returned VM did not resume")
+			}
+		})
+	}
+}
+
+func requestAfterUnusedLease(t *testing.T, f *heldGuestFixture) {
+	t.Helper()
 	ctx, db := t.Context(), f.db
-	_, err := db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
-		GatewayID: f.source, ExpectedLatestRelease: 1, CreatedAt: f.now, CreatedBy: "fixture", UpdatedBy: "fixture",
-		Payload: f.release(1).Payload, PayloadHash: f.release(1).PayloadHash, Activate: true,
-	})
-	f.check(err)
-	f.check(db.Gateways.PatchRoot(ctx, f.source, map[string]any{"liveRelease": 2}, nil))
-	f.demand()
-	f.expectWake()
-	root, err := db.Gateways.GetRoot(ctx, f.id)
-	f.check(err)
 	owner, err := db.Users.Get(ctx, f.uid)
 	f.check(err)
-	rt := f.runtime()
-	if root.Allocation.Generation != 4 || owner.ActivationLease["status"] != "provisioning" {
-		t.Fatal("expected next generation provisioning")
+	request := owner.ActivationLease
+	fence := platformstate.ActivationLeaseFence{HasGeneration: true, Generation: new(4), HasLeaseID: true, LeaseID: new("lease-g4"), Statuses: []string{"requested"}}
+	// Model Admin cancellation before the request claims a guest.
+	if request["targetGatewayId"] != nil || request["activationOperationId"] != nil {
+		t.Fatal("request already allocated")
 	}
-	// An unused lease can skip generation 4. Reusing the old return's
-	// own generation must fail even when the lease and allocation agree.
-	for gen, want := range map[int]bool{3: false, 5: true} {
-		root.Allocation.Generation, owner.ActivationLease["generation"] = gen, gen
-		if ok, err := adminapi.FrozenReturn(ctx, db, root, rt, owner, f.now); err != nil || ok != want {
-			t.Fatalf("provisioning generation %d: allowed=%v, want %v: %v", gen, ok, want, err)
+	f.now++
+	parked := maps.Clone(request)
+	parked["status"], parked["reason"] = "parked", "admin-cancel"
+	parked["metadata"] = map[string]any{"cancelledAt": f.now, "cancelledBy": "fixture"}
+	f.check(db.Users.SetActivationLease(ctx, f.uid, parked, fence))
+	root, err := db.Gateways.GetRoot(ctx, f.id)
+	f.check(err)
+	if root.Allocation.Generation != 3 || root.DesiredStatus != "paused" || len(f.guest.events) > 0 {
+		t.Fatal("unused request touched the parked guest")
+	}
+	f.now++
+	request["leaseId"], request["generation"], request["requestedAt"] = "lease-g5", 5, f.now
+	fence.Statuses = []string{"parked"}
+	f.check(db.Users.SetActivationLease(ctx, f.uid, request, fence))
+	body := fmt.Sprintf(`{"leaseId":"lease-g5","generation":5,"sourceGatewayId":%q,"sourceAssignmentEpoch":%d,"sizingKey":"retained","sizingTier":"s"}`, f.source, f.epoch)
+	for _, step := range []string{"home/prepare", "isolated-gateway/allocate"} {
+		if code, response := f.post("users/"+f.uid+"/"+step, body); code != 200 {
+			t.Fatalf("%s: %d %s", step, code, response)
 		}
-	}
-	root.Allocation.Generation, owner.ActivationLease["generation"] = 4, 4
-	for key, bad := range map[string]any{
-		"leaseId": "another", "targetGatewayId": "gw-other", "sourceGatewayId": "shared-old",
-		"sourceAssignmentEpoch": f.epoch - 1, "generation": 5,
-	} {
-		old := owner.ActivationLease[key]
-		owner.ActivationLease[key] = bad
-		if ok, err := adminapi.FrozenReturn(ctx, db, root, rt, owner, f.now); err != nil || ok {
-			t.Fatalf("wake with a different %s: allowed=%v err=%v", key, ok, err)
-		}
-		owner.ActivationLease[key] = old
-	}
-	f.now += 10
-	f.check(f.d.observeVM(ctx, *root, rt))
-	if f.guest.state.Status != "RUNNING" {
-		t.Fatal("returned VM did not resume")
 	}
 }
