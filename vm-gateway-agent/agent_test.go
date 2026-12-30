@@ -727,6 +727,68 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 		}
 	})
 
+	t.Run("preserves running labeled journal forwarder across agent restart", func(t *testing.T) {
+		seedLabeledForwarder := func(h *agentTestHarness) {
+			spec := PlanJournalForward(h.d.GatewayID, *h.docker.agentImage, "octogee-staging", "alice")
+			if err := EnsureJournalForward(context.Background(), h.docker, spec, (&logCapture{}).fn()); err != nil {
+				t.Fatal(err)
+			}
+			h.docker.log = nil
+		}
+
+		// Case 1: Agent restarts and converges on the same bundle; labeled forwarder must never be stopped, deleted, or recreated.
+		bundle := bundleFixture()
+		bundle.Namespace = strPtr("octogee-staging")
+		bundle.BuilderIdentity = &RuntimeUserIdentity{OwnerUID: "uid-alice", BuilderSlug: "alice"}
+		var converged atomic.Bool
+		h := newAgentHarness(func() (int, any) {
+			converged.Store(true)
+			return runtimeReplyBody(bundle, nil)
+		}, newAtomicClock(1_000), nil, nil, nil, "")
+		seedLabeledForwarder(h)
+		h.meta.preemptedFn = func(ctx context.Context, _ bool) (bool, error) { <-ctx.Done(); return false, ctx.Err() }
+		RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
+			Sleep: func(context.Context, time.Duration) {},
+			Stop:  converged.Load,
+		})
+		for _, entry := range h.docker.log {
+			if strings.Contains(entry, JournalForwardContainer) && !strings.HasPrefix(entry, "GET ") {
+				t.Fatalf("agent restart unexpectedly mutated labeled journal forwarder: %v", h.docker.log)
+			}
+		}
+		journal := h.docker.containers[JournalForwardContainer]
+		if journal == nil || !journal.Running {
+			t.Fatalf("expected running journal forwarder, got %+v", journal)
+		}
+		labels, _ := journal.Config["Labels"].(map[string]any)
+		if labels[NamespaceLabel] != "octogee-staging" || labels[UserSlugLabel] != "alice" {
+			t.Fatalf("restart lost forwarder labels: %v", labels)
+		}
+
+		// Case 2: Agent restarts while broker is unavailable (bundle stays nil); existing labeled forwarder stays untouched.
+		var polled atomic.Bool
+		h2 := newAgentHarness(func() (int, any) {
+			polled.Store(true)
+			return 500, map[string]any{"error": "unavailable"}
+		}, newAtomicClock(1_000), nil, nil, nil, "")
+		seedLabeledForwarder(h2)
+		h2.meta.preemptedFn = func(ctx context.Context, _ bool) (bool, error) { <-ctx.Done(); return false, ctx.Err() }
+		RunVmGatewayAgent(context.Background(), h2.d, RunAgentOptions{
+			Sleep: func(context.Context, time.Duration) {},
+			Stop:  polled.Load,
+		})
+		for _, entry := range h2.docker.log {
+			if strings.Contains(entry, JournalForwardContainer) && !strings.HasPrefix(entry, "GET ") {
+				t.Fatalf("nil-bundle restart unexpectedly mutated labeled journal forwarder: %v", h2.docker.log)
+			}
+		}
+		journal2 := h2.docker.containers[JournalForwardContainer]
+		labels2, _ := journal2.Config["Labels"].(map[string]any)
+		if !journal2.Running || labels2[NamespaceLabel] != "octogee-staging" || labels2[UserSlugLabel] != "alice" {
+			t.Fatalf("nil-bundle restart clobbered forwarder: running=%v labels=%v", journal2.Running, labels2)
+		}
+	})
+
 	t.Run("refreshes tokens on wall-clock jump and queues overlapping bundle refreshes", func(t *testing.T) {
 		clock := newAtomicClock(1_000)
 		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, clock, nil, nil, nil, "")

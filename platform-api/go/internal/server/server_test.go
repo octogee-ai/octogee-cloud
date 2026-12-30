@@ -472,4 +472,65 @@ func TestRequestLogSeverityForRoutinePollsAndBenign404s(t *testing.T) {
 			t.Fatalf("unmatched POST /internal/connectors/access-token (404): severity = %v, want WARN (entry: %s)", entry["severity"], logBuf.String())
 		}
 	})
+
+	t.Run("StripPrefix preserves WARN for matched 404s and DEBUG for unmatched external probes", func(t *testing.T) {
+		inner := http.NewServeMux()
+		inner.HandleFunc("GET /widgets/{id}", func(w http.ResponseWriter, r *http.Request) {
+			switch r.PathValue("id") {
+			case "json":
+				WriteError(w, http.StatusNotFound, "widget_not_found")
+			case "empty":
+				w.WriteHeader(http.StatusNotFound)
+			default:
+				http.Error(w, "widget missing", http.StatusNotFound)
+			}
+		})
+		stripped := Wrap(http.StripPrefix("/api", inner), Options{Logger: log, Metrics: NewMetrics()})
+
+		for _, tc := range []struct {
+			name         string
+			method, path string
+			wantSeverity string
+		}{
+			{"matched JSON 404 behind StripPrefix stays WARN", http.MethodGet, "/api/widgets/json", "WARN"},
+			{"matched empty 404 behind StripPrefix stays WARN", http.MethodGet, "/api/widgets/empty", "WARN"},
+			{"matched text 404 behind StripPrefix stays WARN", http.MethodGet, "/api/widgets/text", "WARN"},
+			{"unmatched probe behind StripPrefix logs DEBUG", http.MethodGet, "/api/.env", "DEBUG"},
+			{"unmatched path outside StripPrefix logs DEBUG", http.MethodGet, "/.git/config", "DEBUG"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				logBuf.Reset()
+				rec := httptest.NewRecorder()
+				stripped.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+				if rec.Code != http.StatusNotFound {
+					t.Fatalf("status = %d, want 404", rec.Code)
+				}
+				var entry map[string]any
+				if err := json.Unmarshal([]byte(strings.TrimSpace(logBuf.String())), &entry); err != nil {
+					t.Fatalf("invalid json log %q: %v", logBuf.String(), err)
+				}
+				if entry["severity"] != tc.wantSeverity {
+					t.Fatalf("%s %s (404): severity = %v, want %s (entry: %s)", tc.method, tc.path, entry["severity"], tc.wantSeverity, logBuf.String())
+				}
+			})
+		}
+
+		// A mounted /internal/connectors/ prefix whose inner mux has no matching route must still log WARN.
+		outer := http.NewServeMux()
+		outer.Handle("/internal/connectors/", http.StripPrefix("/internal/connectors", http.NewServeMux()))
+		wrappedOuter := Wrap(outer, Options{Logger: log, Metrics: NewMetrics()})
+		logBuf.Reset()
+		rec := httptest.NewRecorder()
+		wrappedOuter.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/internal/connectors/access-token", nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", rec.Code)
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(logBuf.String())), &entry); err != nil {
+			t.Fatalf("invalid json log %q: %v", logBuf.String(), err)
+		}
+		if entry["severity"] != "WARN" {
+			t.Fatalf("unmatched StripPrefix POST /internal/connectors/access-token (404): severity = %v, want WARN (entry: %s)", entry["severity"], logBuf.String())
+		}
+	})
 }

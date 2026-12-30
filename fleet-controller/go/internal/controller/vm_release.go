@@ -236,6 +236,25 @@ func parkedActivationTarget(ctx context.Context, db *platformstate.Store, root p
 	return "mig-" + op.ID, true, nil
 }
 
+func (d *deploymentReconciler) verifyHeldGuestRelease(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, vm *compute.VmDescription, parkedMig string) error {
+	if d.surge == nil {
+		return errors.New("surge client unavailable for held guest release")
+	}
+	if vm == nil || !net.ParseIP(vm.InternalIP).IsPrivate() {
+		return convergenceWait("waiting for installed guest release")
+	}
+	img := isolatedReleaseImage(rel.Payload)
+	pod := surge.SurgePod{UID: compute.GatewayVMPodName(root.GatewayID, vm.ID), PodIP: vm.InternalIP, GatewayContainerRunning: true, Image: textField(img, "imageRepository") + ":" + textField(img, "imageTag")}
+	h, err := d.surge.ReadPodHealth(ctx, pod, root.GatewayID)
+	if err != nil {
+		return err
+	}
+	if !validPrelaunch(root, pod, h, parkedMig) {
+		return convergenceWait("waiting for installed guest release")
+	}
+	return nil
+}
+
 func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platformstate.GatewayRoot, vm *compute.VmDescription) error {
 	if d.chartFP == "" || d.chartFP == "unknown" || value(root.OwnerUID) == "" {
 		return errors.New("VM release waiting for an active owned runtime")
@@ -312,17 +331,8 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 	} else {
 		ready := !vmhealth.BootRecoveryBlocked(rt) && guestReady(root, rt, rel, bundle, now)
 		if !ready && parkedMig != "" && heldGuest(root, rt, rel, bundle, now, parkedMig) {
-			if d.surge == nil || !net.ParseIP(vm.InternalIP).IsPrivate() {
-				return convergenceWait("waiting for installed guest release")
-			}
-			img := isolatedReleaseImage(rel.Payload)
-			pod := surge.SurgePod{UID: compute.GatewayVMPodName(id, vm.ID), PodIP: vm.InternalIP, GatewayContainerRunning: true, Image: textField(img, "imageRepository") + ":" + textField(img, "imageTag")}
-			h, err := d.surge.ReadPodHealth(ctx, pod, id)
-			if err != nil {
+			if err := d.verifyHeldGuestRelease(ctx, root, rel, vm, parkedMig); err != nil {
 				return err
-			}
-			if !validPrelaunch(root, pod, h, parkedMig) {
-				return convergenceWait("waiting for installed guest release")
 			}
 			held = true
 			ready = true

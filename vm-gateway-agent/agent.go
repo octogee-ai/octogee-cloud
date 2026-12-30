@@ -3470,7 +3470,17 @@ func keepJournalForwarded(ctx context.Context, deps *VmAgentDeps) {
 		return
 	}
 	var namespace, builderSlug string
-	if bundle := deps.currentBundle(); bundle != nil {
+	bundle := deps.currentBundle()
+	if bundle == nil {
+		current, err := InspectContainer(ctx, deps.Engine, JournalForwardContainer)
+		if err != nil {
+			deps.Log(fmt.Sprintf("[vm-agent] journal forwarding unavailable: %s", err.Error()))
+			return
+		}
+		if current != nil && current.State != nil && current.State.Running {
+			return
+		}
+	} else {
 		if bundle.Namespace != nil {
 			namespace = strings.TrimSpace(*bundle.Namespace)
 		}

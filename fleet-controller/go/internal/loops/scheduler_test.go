@@ -200,7 +200,11 @@ func TestBackgroundLoopDeduplicatesIdenticalTickErrors(t *testing.T) {
 			t.Fatalf("summary record = %v, want suppressedRepeats=3", recs[2])
 		}
 
-		// Error string change logs immediately.
+		// Error string change after additional suppressed repeats reports previousSuppressedRepeats.
+		for range 2 {
+			time.Sleep(5 * time.Second)
+			_, _ = runner.RunOnce(ctx, "journal-operations")
+		}
 		errDifferent := errors.New("statement timeout")
 		nextErrA = errDifferent
 		time.Sleep(5 * time.Second)
@@ -209,16 +213,28 @@ func TestBackgroundLoopDeduplicatesIdenticalTickErrors(t *testing.T) {
 		if len(recs) != 4 || recs[3]["error"] != errDifferent.Error() {
 			t.Fatalf("changed error did not log immediately: %v", recs)
 		}
+		if recs[3]["previousSuppressedRepeats"] != float64(2) || recs[3]["previousError"] != errSame.Error() {
+			t.Fatalf("changed error did not report prior suppressed repeats: %v", recs[3])
+		}
 
-		// Recovery resets suppression so the next failure logs immediately.
+		// Recovery after suppressed repeats emits INFO reporting the dropped count,
+		// and resets suppression so the next failure logs immediately.
+		for range 2 {
+			time.Sleep(5 * time.Second)
+			_, _ = runner.RunOnce(ctx, "journal-operations")
+		}
 		nextErrA = nil
 		time.Sleep(5 * time.Second)
 		_, _ = runner.RunOnce(ctx, "journal-operations")
+		recs = parseRecords()
+		if len(recs) != 5 || recs[4]["severity"] != "INFO" || recs[4]["suppressedRepeats"] != float64(2) || recs[4]["previousError"] != errDifferent.Error() {
+			t.Fatalf("recovery after suppressed repeats = %v, want INFO with suppressedRepeats=2", recs)
+		}
 		nextErrA = errDifferent
 		time.Sleep(5 * time.Second)
 		_, _ = runner.RunOnce(ctx, "journal-operations")
 		recs = parseRecords()
-		if len(recs) != 5 || recs[4]["error"] != errDifferent.Error() {
+		if len(recs) != 6 || recs[5]["severity"] != "ERROR" || recs[5]["error"] != errDifferent.Error() {
 			t.Fatalf("error after recovery did not log immediately: %v", recs)
 		}
 	})

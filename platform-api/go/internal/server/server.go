@@ -30,6 +30,7 @@ const (
 	LargeUploadBodyBytes       int64 = 10 * 1024 * 1024
 	HugeExportBodyBytes        int64 = 180 * 1024 * 1024
 	corsPreflightMaxAgeSeconds       = "3600"
+	stdlibNotFoundBody               = "404 page not found\n"
 )
 
 var defaultHistogramBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
@@ -215,9 +216,10 @@ type Options struct {
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status   int
-	bytes    int
-	hijacked bool
+	status       int
+	bytes        int
+	hijacked     bool
+	notFoundHead []byte
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
@@ -232,9 +234,21 @@ func (s *statusRecorder) Write(p []byte) (int, error) {
 	if s.Header().Get("Content-Type") == "" {
 		s.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	}
+	if s.status == http.StatusNotFound {
+		if remaining := len(stdlibNotFoundBody) + 1 - len(s.notFoundHead); remaining > 0 {
+			take := min(len(p), remaining)
+			s.notFoundHead = append(s.notFoundHead, p[:take]...)
+		}
+	}
 	n, err := s.ResponseWriter.Write(p)
 	s.bytes += n
 	return n, err
+}
+
+func (s *statusRecorder) isStdlibNotFound() bool {
+	return s.status == http.StatusNotFound &&
+		string(s.notFoundHead) == stdlibNotFoundBody &&
+		strings.HasPrefix(s.Header().Get("Content-Type"), "text/plain")
 }
 
 func (s *statusRecorder) Flush() {
@@ -553,7 +567,7 @@ func Wrap(handler http.Handler, opts Options) http.Handler {
 				if rec.status >= 500 {
 					writeLog = log.ErrorContext
 				} else if rec.status >= 400 {
-					if rec.status == http.StatusNotFound && isBenignNotFoundRequest(r) {
+					if rec.status == http.StatusNotFound && isBenignNotFoundRequest(r, rec) {
 						writeLog = log.DebugContext
 					} else {
 						writeLog = log.WarnContext
@@ -598,12 +612,15 @@ func Wrap(handler http.Handler, opts Options) http.Handler {
 	})
 }
 
-func isBenignNotFoundRequest(r *http.Request) bool {
-	if r.Pattern != "" {
-		return r.Method == http.MethodPost && r.URL.Path == "/internal/connectors/access-token"
+func isBenignNotFoundRequest(r *http.Request, rec *statusRecorder) bool {
+	if rec.isStdlibNotFound() {
+		if r.Pattern != "" {
+			return false
+		}
+		lower := strings.ToLower(r.URL.Path)
+		return lower != "/internal" && !strings.HasPrefix(lower, "/internal/")
 	}
-	lower := strings.ToLower(r.URL.Path)
-	return lower != "/internal" && !strings.HasPrefix(lower, "/internal/")
+	return r.Method == http.MethodPost && r.URL.Path == "/internal/connectors/access-token"
 }
 
 func WriteJSON(w http.ResponseWriter, status int, payload any) {

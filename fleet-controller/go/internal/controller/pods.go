@@ -3,10 +3,12 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
@@ -14,6 +16,23 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
+
+const podConvergenceWaitEscalation = 5 * time.Minute
+
+func podWaitExceeded(p kube.K8sObject, now time.Time) bool {
+	ts := p.Metadata.DeletionTimestamp
+	if ts == "" {
+		ts = p.Metadata.CreationTimestamp
+	}
+	if ts == "" {
+		return false
+	}
+	since, err := time.Parse(time.RFC3339, ts)
+	if err != nil {
+		return false
+	}
+	return now.Sub(since) >= podConvergenceWaitEscalation
+}
 
 func podConditionReady(pod kube.K8sObject) bool {
 	if pod.Metadata.DeletionTimestamp != "" || pod.Status["phase"] != "Running" {
@@ -30,9 +49,20 @@ func podConditionReady(pod kube.K8sObject) bool {
 }
 
 func observeSurgePods(id string, pods []kube.K8sObject) ([]surge.SurgePod, error) {
+	now := time.Now()
 	out := make([]surge.SurgePod, 0, len(pods))
 	for _, p := range pods {
-		if p.Metadata.UID == "" || p.Metadata.Name == "" || p.Metadata.Labels["gateway-id"] != id || p.Metadata.DeletionTimestamp != "" || p.Status["phase"] != "Running" {
+		if p.Metadata.UID == "" || p.Metadata.Name == "" || p.Metadata.Labels["gateway-id"] != id {
+			return nil, errors.New("waiting for a stable pod set")
+		}
+		phase, _ := p.Status["phase"].(string)
+		if p.Metadata.DeletionTimestamp != "" || phase != "Running" {
+			if p.Metadata.DeletionTimestamp == "" && phase != "" && phase != "Pending" {
+				return nil, errors.New("waiting for a stable pod set")
+			}
+			if podWaitExceeded(p, now) {
+				return nil, errors.New("waiting for a stable pod set")
+			}
 			return nil, convergenceWait("waiting for a stable pod set")
 		}
 		pod := surge.SurgePod{UID: p.Metadata.UID, Name: p.Metadata.Name, PodIP: textField(p.Status, "podIP"), Ready: podConditionReady(p)}
@@ -63,6 +93,9 @@ func observeSurgePods(id string, pods []kube.K8sObject) ([]surge.SurgePod, error
 			}
 		}
 		if pod.PodIP == "" || !pod.GatewayContainerRunning || surge.ImmutableImage(pod.Image) == "" || surge.ImmutableImage(pod.Image) != surge.ImmutableImage(pod.ObservedGatewayImage) || surge.ImmutableImage(pod.EdgeImage) == "" || surge.ImmutableImage(pod.EdgeImage) != surge.ImmutableImage(pod.ObservedEdgeImage) {
+			if podWaitExceeded(p, now) {
+				return nil, fmt.Errorf("waiting for installed container images on %s", pod.Name)
+			}
 			return nil, convergenceWaitf("waiting for installed container images on %s", pod.Name)
 		}
 		out = append(out, pod)

@@ -906,60 +906,70 @@ func GitHeadCommit(ctx context.Context, runner GitRunner, dir string) (string, *
 }
 
 func GitPush(ctx context.Context, runner GitRunner, dir, branch string, setUpstream bool, commit string, repo CheckoutRepository) *GitError {
+	_, gerr := gitPushWithOutcome(ctx, runner, dir, branch, setUpstream, commit, repo)
+	return gerr
+}
+
+func gitPushWithOutcome(ctx context.Context, runner GitRunner, dir, branch string, setUpstream bool, commit string, repo CheckoutRepository) (bool, *GitError) {
 	if runner == nil {
 		runner = DefaultGitRunner
 	}
 	if gerr := RequireCheckoutRepository(dir, repo); gerr != nil {
-		return gerr
+		return false, gerr
 	}
 	if repo.requiresPullRequest(dir) {
-		return &GitError{Code: ErrInternal, Message: githubPublishRequiredMsg}
+		return false, &GitError{Code: ErrInternal, Message: githubPublishRequiredMsg}
 	}
 	if cp := checkpointBranchFromDir(dir); cp != "" {
 		if branch != "" && branch != cp {
-			return &GitError{Code: ErrInternal, Message: fmt.Sprintf("Project checkpoint requires branch %s", cp)}
+			return false, &GitError{Code: ErrInternal, Message: fmt.Sprintf("Project checkpoint requires branch %s", cp)}
 		}
 		cur, gerr := runner(ctx, dir, []string{"branch", "--show-current"}, "", DefaultGitTimeout)
 		if gerr != nil {
-			return gerr
+			return false, gerr
 		}
 		if strings.TrimSpace(cur) != cp {
-			return &GitError{Code: ErrInternal, Message: fmt.Sprintf("Project checkpoint requires branch %s", cp)}
+			return false, &GitError{Code: ErrInternal, Message: fmt.Sprintf("Project checkpoint requires branch %s", cp)}
 		}
 		branch = cp
 	}
 	if commit != "" && (branch == "" || !fullCommitHashRe.MatchString(commit)) {
-		return &GitError{Code: ErrInternal, Message: "pinned push requires a branch and a full commit hash"}
+		return false, &GitError{Code: ErrInternal, Message: "pinned push requires a branch and a full commit hash"}
 	}
 	if branch != "" && !setUpstream {
 		sha := commit
 		if sha == "" {
 			headOut, gerr := runner(ctx, dir, []string{"rev-parse", "HEAD"}, "", DefaultGitTimeout)
 			if gerr != nil {
-				return gerr
+				return false, gerr
 			}
 			sha = strings.TrimSpace(headOut)
 		}
 		remoteOut, gerr := runner(ctx, dir, []string{"ls-remote", endOfOptions, "origin", "refs/heads/" + branch}, "", DefaultGitPushTimeout)
 		if gerr != nil {
-			return gerr
+			return false, gerr
 		}
 		if fullCommitHashRe.MatchString(sha) && strings.TrimSpace(remoteOut) == sha+"\trefs/heads/"+branch {
-			return nil
+			return false, nil
 		}
 		refspec := "HEAD:refs/heads/" + branch
 		if commit != "" {
 			refspec = commit + ":refs/heads/" + branch
 		}
-		_, gerr = runner(ctx, dir, []string{"push", endOfOptions, "origin", refspec}, "", DefaultGitPushTimeout)
-		return gerr
+		if _, gerr = runner(ctx, dir, []string{"push", endOfOptions, "origin", refspec}, "", DefaultGitPushTimeout); gerr != nil {
+			return false, gerr
+		}
+		return true, nil
 	}
 	args := []string{"push", endOfOptions}
 	if branch != "" {
 		args = []string{"push", "--set-upstream", endOfOptions, "origin", "HEAD:refs/heads/" + branch}
 	}
-	_, gerr := runner(ctx, dir, args, "", DefaultGitPushTimeout)
-	return gerr
+	out, gerr := runner(ctx, dir, args, "", DefaultGitPushTimeout)
+	if gerr != nil {
+		return false, gerr
+	}
+	return !strings.Contains(out, "Everything up-to-date"), nil
 }
 
 func checkCleanLocalCommit(ctx context.Context, runner GitRunner, dir string, repo CheckoutRepository) (bool, string, string, *GitError) {
@@ -1426,9 +1436,8 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 			return CommitAndPushResult{}, gerr
 		}
 	}
-	remoteTip, rerr := runner(ctx, dir, []string{"rev-parse", "--verify", "refs/remotes/origin/" + branch}, "", DefaultGitTimeout)
-	remoteUpdated := committed || rerr != nil || strings.TrimSpace(remoteTip) != headCommit
-	if pushErr := GitPush(ctx, runner, dir, branch, false, headCommit, opts.Repository); pushErr != nil {
+	remoteUpdated, pushErr := gitPushWithOutcome(ctx, runner, dir, branch, false, headCommit, opts.Repository)
+	if pushErr != nil {
 		reason := describeGitError(pushErr)
 		if joinFailure != "" && rejectedAsBehind(pushErr) {
 			reason = joinFailure

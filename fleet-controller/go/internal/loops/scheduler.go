@@ -109,7 +109,13 @@ func (r *BackgroundLoopRunner) RunOnce(ctx context.Context, name string) (ran bo
 		tickErr = target.Tick(ctx)
 	}()
 	if tickErr == nil {
-		r.resetErrorLogState(name)
+		if prevErr, prevSuppressed := r.resetErrorLogState(name); prevSuppressed > 0 && r.Logger != nil {
+			r.Logger.Info("background loop error streak ended", servicelogger.Fields{
+				"loop":              name,
+				"previousError":     prevErr,
+				"suppressedRepeats": prevSuppressed,
+			})
+		}
 		return true, nil
 	}
 	if r.Logger != nil {
@@ -117,12 +123,19 @@ func (r *BackgroundLoopRunner) RunOnce(ctx context.Context, name string) (ran bo
 		switch {
 		case ctx.Err() != nil && (errors.Is(tickErr, context.Canceled) || errors.Is(tickErr, context.DeadlineExceeded)):
 		case IsRetrying(tickErr):
-			r.resetErrorLogState(name)
+			if prevErr, prevSuppressed := r.resetErrorLogState(name); prevSuppressed > 0 {
+				fields["previousError"] = prevErr
+				fields["previousSuppressedRepeats"] = prevSuppressed
+			}
 			r.Logger.Warn("background loop tick will retry", fields)
 		default:
-			if shouldLog, suppressed := r.recordTerminalError(name, tickErr.Error(), time.Now()); shouldLog {
+			if shouldLog, suppressed, prevErr, prevSuppressed := r.recordTerminalError(name, tickErr.Error(), time.Now()); shouldLog {
 				if suppressed > 0 {
 					fields["suppressedRepeats"] = suppressed
+				}
+				if prevSuppressed > 0 {
+					fields["previousError"] = prevErr
+					fields["previousSuppressedRepeats"] = prevSuppressed
 				}
 				r.Logger.Error("background loop tick failed", fields)
 			}
@@ -131,31 +144,41 @@ func (r *BackgroundLoopRunner) RunOnce(ctx context.Context, name string) (ran bo
 	return true, tickErr
 }
 
-func (r *BackgroundLoopRunner) resetErrorLogState(name string) {
+func (r *BackgroundLoopRunner) resetErrorLogState(name string) (prevErr string, prevSuppressed int) {
 	r.errLogMu.Lock()
+	st, ok := r.errLogState[name]
 	delete(r.errLogState, name)
 	r.errLogMu.Unlock()
+	if !ok {
+		return "", 0
+	}
+	return st.lastErr, st.suppressed
 }
 
-func (r *BackgroundLoopRunner) recordTerminalError(name, errMsg string, now time.Time) (shouldLog bool, suppressed int) {
+func (r *BackgroundLoopRunner) recordTerminalError(name, errMsg string, now time.Time) (shouldLog bool, suppressed int, prevErr string, prevSuppressed int) {
 	r.errLogMu.Lock()
 	defer r.errLogMu.Unlock()
 	if r.errLogState == nil {
 		r.errLogState = map[string]loopErrorLogState{}
 	}
 	st, ok := r.errLogState[name]
-	if !ok || st.lastErr != errMsg {
+	if !ok {
 		r.errLogState[name] = loopErrorLogState{lastErr: errMsg, lastLoggedAt: now}
-		return true, 0
+		return true, 0, "", 0
+	}
+	if st.lastErr != errMsg {
+		prevErr, prevSuppressed = st.lastErr, st.suppressed
+		r.errLogState[name] = loopErrorLogState{lastErr: errMsg, lastLoggedAt: now}
+		return true, 0, prevErr, prevSuppressed
 	}
 	if now.Sub(st.lastLoggedAt) < repeatedTickErrorLogInterval {
 		st.suppressed++
 		r.errLogState[name] = st
-		return false, 0
+		return false, 0, "", 0
 	}
 	suppressed = st.suppressed
 	r.errLogState[name] = loopErrorLogState{lastErr: errMsg, lastLoggedAt: now}
-	return true, suppressed
+	return true, suppressed, "", 0
 }
 
 func (r *BackgroundLoopRunner) Start(parent context.Context) error {

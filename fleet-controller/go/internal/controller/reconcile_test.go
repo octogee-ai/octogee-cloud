@@ -7,14 +7,17 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
 func TestHeartbeatTargetsVmAndCluster(t *testing.T) {
@@ -403,4 +406,98 @@ func TestRecordGatewayConvergenceErrorLogsTransientWaitsAtDebugAndFailuresAtWarn
 			}
 		})
 	}
+
+	// Terminal pod failures, identity/label mismatches, and stale Pending pods must log at WARN.
+	for _, tc := range []struct {
+		name string
+		pod  kube.K8sObject
+	}{
+		{
+			name: "failed pod phase",
+			pod: kube.K8sObject{
+				Metadata: kube.ObjectMeta{UID: "u-fail", Name: "pod-fail", Labels: map[string]string{"gateway-id": "gw-pod"}},
+				Status:   map[string]any{"phase": "Failed"},
+			},
+		},
+		{
+			name: "mismatched gateway-id label",
+			pod: kube.K8sObject{
+				Metadata: kube.ObjectMeta{UID: "u-mis", Name: "pod-mis", Labels: map[string]string{"gateway-id": "gw-other"}},
+				Status:   map[string]any{"phase": "Running"},
+			},
+		},
+		{
+			name: "missing pod uid",
+			pod: kube.K8sObject{
+				Metadata: kube.ObjectMeta{Name: "pod-nouid", Labels: map[string]string{"gateway-id": "gw-pod"}},
+				Status:   map[string]any{"phase": "Running"},
+			},
+		},
+		{
+			name: "stale pending pod past wait window",
+			pod: kube.K8sObject{
+				Metadata: kube.ObjectMeta{
+					UID:               "u-stale",
+					Name:              "pod-stale",
+					CreationTimestamp: time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339),
+					Labels:            map[string]string{"gateway-id": "gw-pod"},
+				},
+				Status: map[string]any{"phase": "Pending"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := observeSurgePods("gw-pod", []kube.K8sObject{tc.pod})
+			if err == nil {
+				t.Fatal("expected observeSurgePods error")
+			}
+			var out, errBuf bytes.Buffer
+			l := servicelogger.New("glm-controller", servicelogger.WithWriters(&out, &errBuf), servicelogger.WithLevel(servicelogger.LevelInfo))
+			var ids []string
+			recordGatewayConvergenceError(l, &ids, "gw-pod", "gateway", err)
+			var row map[string]any
+			if uerr := json.Unmarshal(errBuf.Bytes(), &row); uerr != nil {
+				t.Fatalf("expected WARN log for %s, got stderr=%q stdout=%q (%v)", tc.name, errBuf.String(), out.String(), uerr)
+			}
+			if row["severity"] != "WARN" || row["message"] != "gateway convergence failed" {
+				t.Fatalf("unexpected WARN row for %s: %+v", tc.name, row)
+			}
+		})
+	}
+
+	// Missing surge client on a held guest release must log at WARN, while an unavailable
+	// guest IP with a configured surge client stays a transient DEBUG wait.
+	t.Run("held guest release missing surge client logs WARN", func(t *testing.T) {
+		d := &deploymentReconciler{}
+		err := d.verifyHeldGuestRelease(context.Background(), platformstate.GatewayRoot{GatewayID: "gw-held"}, nil, &compute.VmDescription{InternalIP: "10.0.0.5"}, "mig-1")
+		if err == nil {
+			t.Fatal("expected error when surge client is nil")
+		}
+		var out, errBuf bytes.Buffer
+		l := servicelogger.New("glm-controller", servicelogger.WithWriters(&out, &errBuf), servicelogger.WithLevel(servicelogger.LevelInfo))
+		var ids []string
+		recordGatewayConvergenceError(l, &ids, "gw-held", "gateway", err)
+		var row map[string]any
+		if uerr := json.Unmarshal(errBuf.Bytes(), &row); uerr != nil {
+			t.Fatalf("expected WARN log for missing surge client, got stderr=%q stdout=%q (%v)", errBuf.String(), out.String(), uerr)
+		}
+		if row["severity"] != "WARN" || row["message"] != "gateway convergence failed" {
+			t.Fatalf("unexpected WARN row: %+v", row)
+		}
+	})
+
+	t.Run("held guest release without private IP stays DEBUG wait", func(t *testing.T) {
+		d := &deploymentReconciler{surge: &surge.SurgeRuntimeClient{}}
+		err := d.verifyHeldGuestRelease(context.Background(), platformstate.GatewayRoot{GatewayID: "gw-held"}, nil, &compute.VmDescription{InternalIP: ""}, "mig-1")
+		if err == nil {
+			t.Fatal("expected wait error when guest IP is not yet private")
+		}
+		var out, errBuf bytes.Buffer
+		l := servicelogger.New("glm-controller", servicelogger.WithWriters(&out, &errBuf), servicelogger.WithLevel(servicelogger.LevelInfo))
+		var ids []string
+		recordGatewayConvergenceError(l, &ids, "gw-held", "gateway", err)
+		if out.Len() != 0 || errBuf.Len() != 0 {
+			t.Fatalf("expected unavailable guest IP to stay off INFO/WARN, got stdout=%q stderr=%q", out.String(), errBuf.String())
+		}
+	})
 }
