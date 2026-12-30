@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -55,7 +56,7 @@ func testRejectedIsolatedDepartures(t *testing.T, r *rebuildRun, deleted string)
 				case "duplicate":
 					snap["agentIds"] = []any{coach, deleted, deleted}
 				case "job":
-					snap["jobs"] = []any{map[string]any{"id": "held", "agentId": deleted}}
+					snap["jobs"] = append(slices.Clone(snap["jobs"].([]any)), map[string]any{"id": "extra", "agentId": deleted})
 				case "unknown jobs":
 					delete(snap, "retainedJobIds")
 				case "retained job":

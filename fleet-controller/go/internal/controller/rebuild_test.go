@@ -832,6 +832,26 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		check(recovery.tx(ctx, nil))
 		checkRecoveryObservationOrder(t, recovery, machine)
 	}
+	if mode == "closed-project" {
+		for _, want := range []string{"restored", "staged"} {
+			check(d.durableRebuildStep(ctx, *journal))
+			journal, err = db.Journal.GetOperation(ctx, opID)
+			check(err)
+			if journal.Output["phase"] != want {
+				t.Fatalf("wanted %s before cutover, got %v", want, journal.Output)
+			}
+		}
+		check(db.Users.AddAgents(ctx, uid, []string{deletedAgent}))
+		if err := d.durableRebuildStep(ctx, *journal); !errors.Is(err, errRebuildApproval) {
+			t.Fatalf("re-registered project did not block staged cutover: %v", err)
+		}
+		journal, err = db.Journal.GetOperation(ctx, opID)
+		check(err)
+		if journal.CutoverCommittedAt != nil || journal.Output["phase"] != "staged" {
+			t.Fatal("a blocked cutover advanced the operation")
+		}
+		check(db.Users.RemoveAgents(ctx, uid, []string{deletedAgent}))
+	}
 	if mode == "late-report" {
 		gen, epoch := 2, 4
 		fallback := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-unmatched-route", GatewayID: &candidate, Generation: &gen, RecordedAt: at.UnixMilli(), StoreID: "12345678-1234-1234-1234-000000009922", Schema: "agent_test_fallback"}
