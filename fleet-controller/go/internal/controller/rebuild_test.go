@@ -27,7 +27,7 @@ import (
 
 func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, checks []any) {
 	t.Run("paused-candidate", func(t *testing.T) { testPausedRebuildCandidate(t, d) })
-	for _, name := range []string{"native", "wake", "rollback", "recreate"} {
+	for _, name := range []string{"native", "wake", "late-report", "rollback", "recreate"} {
 		t.Run(name, func(t *testing.T) { testRebuildSource(t, d, payload, checks, name) })
 	}
 }
@@ -143,6 +143,9 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	srcID := "767654"
 	var homeID any = "456"
 	vmID, home := "71211", "71212"
+	if mode == "late-report" {
+		uid, slug, id, srcID, vmID, home = "u-late", "late", "gw-late", "767657", "71611", "71612"
+	}
 	if rollback {
 		uid, slug, id, srcID, vmID, home = "u-undo", "undo", "gw-undo", "767655", "71411", "71412"
 	}
@@ -421,7 +424,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			}
 			if b["phase"] == "activate" {
 				activated = true
-				if !shared {
+				if mode == "native" {
 					// An ordinary allocated report can race the activation acknowledgment.
 					reportAllocatedStores(t, db, uid)
 				}
@@ -507,6 +510,10 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			gen, epoch := 2, 4
 			fresh := map[string]any{"agentId": agent, "storeId": "12345678-1234-1234-1234-000000009900", "schema": "agent_test_rebuild"}
 			state := map[string]any{"storeId": "12345678-1234-1234-1234-000000009901", "schema": "gateway_test_rebuild"}
+			if mode == "late-report" {
+				fresh["storeId"], state["storeId"] = "12345678-1234-1234-1234-000000009920", "12345678-1234-1234-1234-000000009921"
+				fresh["schema"], state["schema"] = "agent_test_late", "gateway_test_late"
+			}
 			if shared {
 				fresh["storeId"], state["storeId"] = "12345678-1234-1234-1234-000000009910", "12345678-1234-1234-1234-000000009911"
 				fresh["schema"], state["schema"] = "agent_test_wake", "gateway_test_wake"
@@ -590,7 +597,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		{"exclude-source", "done"},
 		{"restore-target", "running"},
 	})
-	if shared {
+	if mode == "late-report" {
 		// Cover the second ordering: the ordinary report arrives after
 		// the serving milestone, before the scheduler is released.
 		for _, phase := range []string{"restored", "staged", "acknowledged", "activated", "serving"} {
