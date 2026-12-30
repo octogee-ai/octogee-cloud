@@ -79,6 +79,14 @@ func gatewayLocalStore(row platformstate.AgentStoreRecord) bool {
 	return row.Kind == "gateway-state" || row.Kind == "auxiliary" || row.Kind == "agent" && row.AgentID == "octogee-unmatched-route"
 }
 
+// ValidFallbackStore identifies the isolated gateway's built-in routing
+// agent. Callers must also verify the owning gateway and lease generation.
+func ValidFallbackStore(row platformstate.AgentStoreRecord) bool {
+	return row.Kind == "agent" && row.AgentID == "octogee-unmatched-route" && row.Family == "" &&
+		storeKey.MatchString(row.StoreID) && schemaName.MatchString(row.Schema) &&
+		row.Schema != "public" && !strings.HasPrefix(row.Schema, "pg_")
+}
+
 // Placement already bound the owner, assignment and allocation. A Shared
 // repair can only enter with a Shared root. Check the individual report here.
 func (a *SourceAuthority) currentStore(row platformstate.AgentStoreRecord, archived map[string]bool) bool {

@@ -144,7 +144,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	var homeID any = "456"
 	vmID, home := "71211", "71212"
 	if mode == "late-report" {
-		uid, slug, id, srcID, vmID, home = "u-late", "late", "gw-late", "767657", "71611", "71612"
+		uid, slug, id, srcID, vmID, home = "u-late", "zlate", "gw-late", "767657", "71611", "71612"
 	}
 	if rollback {
 		uid, slug, id, srcID, vmID, home = "u-undo", "undo", "gw-undo", "767655", "71411", "71412"
@@ -598,6 +598,16 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		{"restore-target", "running"},
 	})
 	if mode == "late-report" {
+		gen, epoch := 2, 4
+		fallback := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-unmatched-route", GatewayID: &candidate, Generation: &gen, RecordedAt: at.UnixMilli(), StoreID: "12345678-1234-1234-1234-000000009922", Schema: "agent_test_fallback"}
+		rejectExtra := func(t *testing.T, row platformstate.AgentStoreRecord) {
+			t.Helper()
+			check(db.AgentStores.Put(ctx, uid, row))
+			if err := d.durableRebuildStep(ctx, *journal); !errors.Is(err, errRebuildStores) {
+				t.Fatalf("unexpected store accepted: %v", err)
+			}
+			check(db.AgentStores.Delete(ctx, uid, row.AgentID))
+		}
 		// Cover the second ordering: the ordinary report arrives after
 		// the serving milestone, before the scheduler is released.
 		for _, phase := range []string{"restored", "staged", "acknowledged", "activated", "serving"} {
@@ -608,6 +618,9 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				t.Fatalf("expected %s, got %v", phase, journal.Output)
 			}
 			if phase == "restored" {
+				extra := fallback
+				extra.AssignmentEpoch = &epoch
+				rejectExtra(t, extra)
 				rejectStoreChange(t, d, uid, *journal, func(row *platformstate.AgentStoreRecord) { row.AssignmentEpoch = nil })
 			}
 		}
@@ -622,6 +635,39 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		} {
 			t.Run(name, func(t *testing.T) { rejectStoreChange(t, d, uid, *journal, change) })
 		}
+		// The gateway starts its own fallback agent after activation. It
+		// is absent from the user's restored roster and from the receipt.
+		for name, change := range map[string]func(*platformstate.AgentStoreRecord){
+			"unexpected-project": func(row *platformstate.AgentStoreRecord) { row.AgentID = "octogee-" + slug + "-proj-new-coach" },
+			"other-gateway":      func(row *platformstate.AgentStoreRecord) { row.GatewayID = &id },
+			"other-generation":   func(row *platformstate.AgentStoreRecord) { row.Generation = &wrong },
+			"assignment-bound":   func(row *platformstate.AgentStoreRecord) { row.AssignmentEpoch = &epoch },
+			"stale-fallback":     func(row *platformstate.AgentStoreRecord) { row.RecordedAt-- },
+			"reserved-schema":    func(row *platformstate.AgentStoreRecord) { row.Schema = "public" },
+		} {
+			t.Run(name, func(t *testing.T) { other := fallback; change(&other); rejectExtra(t, other) })
+		}
+		// AgentStores.List orders by store key. The fallback sorts after
+		// _gateway-state and before octogee-zlate-coach, exercising both
+		// collision orders without manufacturing an unsorted result.
+		restored, err := db.AgentStores.List(ctx, uid)
+		check(err)
+		if len(restored) != 2 || restored[0].Kind != "gateway-state" || restored[1].AgentID <= fallback.AgentID {
+			t.Fatal("expected restored stores on both sides of the fallback")
+		}
+		for _, row := range restored {
+			t.Run(row.Kind+"-id-collision", func(t *testing.T) {
+				other := fallback
+				other.StoreID = row.StoreID
+				rejectExtra(t, other)
+			})
+			t.Run(row.Kind+"-schema-collision", func(t *testing.T) {
+				other := fallback
+				other.Schema = row.Schema
+				rejectExtra(t, other)
+			})
+		}
+		check(db.AgentStores.Put(ctx, uid, fallback))
 	}
 	if err := d.advanceOperation(ctx, *journal); err != nil {
 		t.Fatalf("complete rebuild in single tick: %v", err)

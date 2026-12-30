@@ -63,6 +63,12 @@ func checkFreshStores(ctx context.Context, tx *platformstate.Store, op *platform
 			return errRebuildStores
 		}
 		used[a.StoreID], used[a.Schema] = true, true
+		// An ordinary allocated report can add the gateway's own fallback
+		// agent after cutover. It must pass custody and collision checks,
+		// but cannot satisfy any store in the customer's restore receipt.
+		if allocatedReport && a.AssignmentEpoch == nil && a.RecordedAt >= *op.CutoverCommittedAt && migration.ValidFallbackStore(a) {
+			continue
+		}
 		byID[a.StoreID] = a
 	}
 	verify := func(raw any, kind string) bool {
