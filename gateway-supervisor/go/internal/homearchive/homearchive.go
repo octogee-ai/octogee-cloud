@@ -85,7 +85,7 @@ func newValidatedArchiveRequest(ctx context.Context, method, raw string, body io
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("invalid archive URL: %w", err)
+		return nil, errors.New("invalid archive URL")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
@@ -160,7 +160,7 @@ func shouldExcludeRel(rel string, absPath string) bool {
 	if cleaned == ".openclaw/prestop-finished" || strings.HasPrefix(cleaned, ".openclaw/prestop-finished/") {
 		return true
 	}
-	if strings.HasPrefix(cleaned, ".octogee-restore-staging-") {
+	if strings.HasPrefix(cleaned, ".octogee-restore-staging-") || cleaned == ".octogee-restore-committing" {
 		return true
 	}
 	segments := strings.Split(cleaned, "/")
@@ -353,7 +353,18 @@ func UploadHomeArchive(ctx context.Context, homeDir, putURL string, client *http
 		return ArchiveResult{}, err
 	}
 	if client == nil {
-		client = &http.Client{Timeout: defaultUploadTimeout}
+		client = &http.Client{
+			Timeout: defaultUploadTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	} else {
+		cloned := *client
+		cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		client = &cloned
 	}
 
 	type archiveOutcome struct {
@@ -386,12 +397,15 @@ func UploadHomeArchive(ctx context.Context, homeDir, putURL string, client *http
 	bodySnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	_ = resp.Body.Close()
 
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		statusErr := fmt.Errorf("archive PUT failed with HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodySnippet)))
+		_ = pr.CloseWithError(statusErr)
+		<-doneCh
+		return ArchiveResult{}, statusErr
+	}
 	outcome := <-doneCh
 	if outcome.err != nil {
 		return ArchiveResult{}, outcome.err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ArchiveResult{}, fmt.Errorf("archive PUT failed with HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodySnippet)))
 	}
 	return outcome.res, nil
 }
@@ -404,7 +418,18 @@ func DownloadAndExtractHomeArchive(ctx context.Context, downloadURL, destDir str
 		return err
 	}
 	if client == nil {
-		client = &http.Client{Timeout: defaultUploadTimeout}
+		client = &http.Client{
+			Timeout: defaultUploadTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	} else {
+		cloned := *client
+		cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		client = &cloned
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -599,20 +624,24 @@ func ExtractHomeArchive(ctx context.Context, r io.Reader, destDir string) error 
 		if hdr.Typeflag == tar.TypeXHeader || hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeGNULongName || hdr.Typeflag == tar.TypeGNULongLink {
 			continue
 		}
-		cleaned, err := validateCleanRelPath(hdr.Name)
+		rawClean, err := validateCleanRelPath(hdr.Name)
 		if err != nil {
 			return err
 		}
-		if cleaned == "" {
+		if rawClean == "" {
 			continue
 		}
 
-		if err := ensureSafeParentDirsInRoot(root, cleaned); err != nil {
-			return err
-		}
-		target := filepath.Clean(filepath.Join(realDest, cleaned))
+		target := filepath.Clean(filepath.Join(realDest, rawClean))
 		if target == realDest || !strings.HasPrefix(target, realDest+string(os.PathSeparator)) {
 			return fmt.Errorf("archive path escapes destination: %q", hdr.Name)
+		}
+		cleaned, err := filepath.Rel(realDest, target)
+		if err != nil || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+			return fmt.Errorf("archive path escapes destination: %q", hdr.Name)
+		}
+		if err := ensureSafeParentDirsInRoot(root, cleaned); err != nil {
+			return err
 		}
 
 		switch hdr.Typeflag {

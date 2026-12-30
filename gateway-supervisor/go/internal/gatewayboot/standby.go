@@ -321,6 +321,13 @@ func RunStandbyClaim(ctx context.Context, deps *BootDeps, opts StandbyClaimOptio
 	if deps == nil {
 		deps = NewDefaultBootDeps()
 	}
+	initHome := deps.Paths.HomeDir
+	if initHome == "" {
+		initHome = "/home/node"
+	}
+	if _, err := os.Lstat(filepath.Join(initHome, ".octogee-restore-committing")); err == nil {
+		return nil, false, errors.New("standby refused: incomplete prior snapshot commit detected in home directory")
+	}
 	if err := prepareStandbyBaseDirs(deps); err != nil {
 		return nil, false, err
 	}
@@ -565,7 +572,14 @@ func RunStandbyClaim(ctx context.Context, deps *BootDeps, opts StandbyClaimOptio
 						// Live homeDir was never modified; deleting stageDir leaves the pod pristine.
 						_ = os.RemoveAll(stageDir)
 					} else {
-						commitErr = commitStagedHome(stageDir, homeDir)
+						commitMarker := filepath.Join(homeDir, ".octogee-restore-committing")
+						commitErr = os.WriteFile(commitMarker, []byte(req.GatewayID), 0o600)
+						if commitErr == nil {
+							commitErr = commitStagedHome(stageDir, homeDir)
+						}
+						if commitErr == nil {
+							_ = os.Remove(commitMarker)
+						}
 						_ = os.RemoveAll(stageDir)
 					}
 				}
@@ -680,6 +694,9 @@ func RunStandbyClaim(ctx context.Context, deps *BootDeps, opts StandbyClaimOptio
 	mu.Unlock()
 	if finalPoisonErr != nil {
 		return nil, false, finalPoisonErr
+	}
+	if ctx.Err() != nil {
+		return nil, false, nil
 	}
 	if finalEnv == nil {
 		return nil, false, nil

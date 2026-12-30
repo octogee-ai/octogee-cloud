@@ -62,6 +62,13 @@ func (f *fakeWarmPoolTransport) Request(_ context.Context, req kube.HTTPRequest)
 		switch {
 		case strings.HasSuffix(req.Path, "/pods"):
 			src = f.pods
+		case strings.Contains(req.Path, "/pods/"):
+			name := req.Path[strings.LastIndex(req.Path, "/")+1:]
+			if pod, ok := f.pods[name]; ok {
+				raw, _ := json.Marshal(pod)
+				return &kube.HTTPResponse{Status: http.StatusOK, Body: raw}, nil
+			}
+			return &kube.HTTPResponse{Status: http.StatusNotFound, Body: []byte(`{"reason":"NotFound"}`)}, nil
 		case strings.HasSuffix(req.Path, "/serviceaccounts"):
 			src = f.serviceAccts
 		case strings.HasSuffix(req.Path, "/secrets"):
@@ -749,7 +756,12 @@ func TestWarmPoolControllerAmbiguousPodCreateCleansUpPersistedPod(t *testing.T) 
 	// Simulate an ambiguous timeout: the pod WAS persisted server-side before returning 500.
 	tr.onPodCreateCtx = func() {
 		tr.pods["octogee-warm-ambig1"] = map[string]any{
-			"metadata": map[string]any{"name": "octogee-warm-ambig1", "labels": map[string]any{warmPoolTierLabelKey: "s", warmPoolSlotLabelKey: "ambig1"}},
+			"metadata": map[string]any{
+				"name":            "octogee-warm-ambig1",
+				"uid":             "uid-ambig1",
+				"resourceVersion": "7",
+				"labels":          map[string]any{warmPoolTierLabelKey: "s", warmPoolSlotLabelKey: "ambig1", "octogee.ai/pool-state": "standby"},
+			},
 		}
 	}
 	tr.failPodCreateN = 1

@@ -132,11 +132,13 @@ func extractImageTagFromRef(imageRef string) string {
 	if lastSlash >= 0 {
 		tail = trimmed[lastSlash+1:]
 	}
-	if idx := strings.Index(tail, ":"); idx >= 0 {
-		return tail[idx+1:]
+	atIdx := strings.Index(tail, "@")
+	colonIdx := strings.Index(tail, ":")
+	if colonIdx >= 0 && (atIdx < 0 || colonIdx < atIdx) {
+		return tail[colonIdx+1:]
 	}
-	if idx := strings.Index(tail, "@"); idx >= 0 {
-		return tail[idx+1:]
+	if atIdx >= 0 {
+		return tail[atIdx+1:]
 	}
 	return ""
 }
@@ -290,6 +292,24 @@ func computeWarmSpecHash(podSpec map[string]any) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func deletePreconditions(podUID, podRV string) any {
+	precond := map[string]any{}
+	if strings.TrimSpace(podUID) != "" {
+		precond["uid"] = strings.TrimSpace(podUID)
+	}
+	if strings.TrimSpace(podRV) != "" {
+		precond["resourceVersion"] = strings.TrimSpace(podRV)
+	}
+	if len(precond) == 0 {
+		return nil
+	}
+	return map[string]any{
+		"apiVersion":    "v1",
+		"kind":          "DeleteOptions",
+		"preconditions": precond,
+	}
+}
+
 func (c *WarmPoolController) deleteStandbySlot(ctx context.Context, podName, podUID, podRV, slotID string) error {
 	ns := c.cfg.Namespace
 	if podName != "" {
@@ -297,21 +317,7 @@ func (c *WarmPoolController) deleteStandbySlot(ctx context.Context, podName, pod
 		if err != nil {
 			return err
 		}
-		var deleteOpts any
-		precond := map[string]any{}
-		if strings.TrimSpace(podUID) != "" {
-			precond["uid"] = strings.TrimSpace(podUID)
-		}
-		if strings.TrimSpace(podRV) != "" {
-			precond["resourceVersion"] = strings.TrimSpace(podRV)
-		}
-		if len(precond) > 0 {
-			deleteOpts = map[string]any{
-				"apiVersion":    "v1",
-				"kind":          "DeleteOptions",
-				"preconditions": precond,
-			}
-		}
+		deleteOpts := deletePreconditions(podUID, podRV)
 		if _, err := c.cfg.Client.DeleteWithOptions(ctx, podPath, nil, deleteOpts); err != nil && !kube.IsNotFoundError(err) {
 			// Stop immediately on any pod delete failure (including 409 Conflict
 			// from a concurrent claim) so we never destroy an active slot's KSA/Secret.
@@ -362,8 +368,19 @@ func (c *WarmPoolController) createStandbySlot(ctx context.Context, gatewayImage
 			if deletePod {
 				podPath, pathErr := kube.ResourcePath("v1", "Pod", ns, podName)
 				if pathErr == nil {
-					if _, delErr := c.cfg.Client.Delete(cleanupCtx, podPath, nil); delErr != nil && !kube.IsNotFoundError(delErr) {
+					var existingPod kube.K8sObject
+					found, getErr := c.cfg.Client.Get(cleanupCtx, podPath, &existingPod)
+					if getErr != nil {
 						return
+					}
+					if found {
+						if existingPod.Metadata.Labels[sleepdriver.WarmPoolStateLabelKey] != "standby" {
+							return
+						}
+						delOpts := deletePreconditions(existingPod.Metadata.UID, existingPod.Metadata.ResourceVersion)
+						if _, delErr := c.cfg.Client.DeleteWithOptions(cleanupCtx, podPath, nil, delOpts); delErr != nil && !kube.IsNotFoundError(delErr) {
+							return
+						}
 					}
 				}
 			}
@@ -473,6 +490,10 @@ func (c *WarmPoolController) createStandbySlot(ctx context.Context, gatewayImage
 			return err
 		}
 		if err := c.cfg.Client.Create(ctx, podCollPath, podManifest, nil); err != nil {
+			if kube.IsAlreadyExistsError(err) {
+				cleanup(false)
+				continue
+			}
 			cleanup(true)
 			return fmt.Errorf("create warm standby pod %s/%s: %w", ns, podName, err)
 		}

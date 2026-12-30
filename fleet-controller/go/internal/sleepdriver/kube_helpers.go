@@ -540,7 +540,7 @@ func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespa
 		if preferredMatch != nil {
 			return *preferredMatch, nil
 		}
-		return GatewayPodInfo{}, fmt.Errorf("target pod %s/%s not found", ns, preferredPodName)
+		return GatewayPodInfo{}, fmt.Errorf("%w: target pod %s/%s not found", errNoActiveGatewayPod, ns, preferredPodName)
 	}
 	if readyMatch != nil {
 		return *readyMatch, nil
@@ -549,10 +549,12 @@ func resolveActiveGatewayPod(ctx context.Context, client KubeRESTClient, namespa
 		return *fallback, nil
 	}
 	if expectedPodUID != "" {
-		return GatewayPodInfo{}, fmt.Errorf("no active pod with UID %q found for gateway %s in namespace %s", expectedPodUID, gatewayID, ns)
+		return GatewayPodInfo{}, fmt.Errorf("%w: no active pod with UID %q found for gateway %s in namespace %s", errNoActiveGatewayPod, expectedPodUID, gatewayID, ns)
 	}
-	return GatewayPodInfo{}, fmt.Errorf("no active pod found for gateway %s in namespace %s", gatewayID, ns)
+	return GatewayPodInfo{}, fmt.Errorf("%w: no active pod found for gateway %s in namespace %s", errNoActiveGatewayPod, gatewayID, ns)
 }
+
+var errNoActiveGatewayPod = errors.New("no active gateway pod")
 
 func waitForZeroRunningPods(ctx context.Context, client KubeRESTClient, namespace, gatewayID string, pollInterval time.Duration) error {
 	ns := defaultNamespace(namespace)

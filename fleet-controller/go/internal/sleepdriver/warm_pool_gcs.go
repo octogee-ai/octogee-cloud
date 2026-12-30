@@ -739,21 +739,31 @@ func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarge
 	podInfo, err := resolveActiveGatewayPod(ctx, d.client, ns, target.GatewayID, target.PodName, target.PodUID)
 	if err != nil {
 		// If a previous Freeze already uploaded the archive and deleted the pod
-		// before postFreeze or slot cleanup completed, resume and finish cleanly.
-		if exists, sizeBytes, headErr := d.headArchiveObject(ctx, object); headErr == nil && exists {
-			if postFreeze != nil {
-				if pfErr := postFreeze(ctx, target.GatewayID, ""); pfErr != nil {
-					return SnapshotRef{}, fmt.Errorf("post-freeze unbind for %s: %w", target.GatewayID, pfErr)
+		// before postFreeze or slot cleanup completed, resume ONLY when the pod is
+		// confirmed absent (not on transient Kubernetes API errors).
+		if errors.Is(err, errNoActiveGatewayPod) {
+			if exists, sizeBytes, headErr := d.headArchiveObject(ctx, object); headErr == nil && exists {
+				resumedSlotID := ""
+				if trimmedPod := strings.TrimSpace(target.PodName); strings.HasPrefix(trimmedPod, WarmSlotPodPrefix) {
+					resumedSlotID = strings.TrimPrefix(trimmedPod, WarmSlotPodPrefix)
 				}
+				if postFreeze != nil {
+					if pfErr := postFreeze(ctx, target.GatewayID, resumedSlotID); pfErr != nil {
+						return SnapshotRef{}, fmt.Errorf("post-freeze unbind for %s: %w", target.GatewayID, pfErr)
+					}
+				}
+				if delErr := d.deleteSlotResources(ctx, ns, resumedSlotID, "", ""); delErr != nil {
+					return SnapshotRef{}, delErr
+				}
+				return SnapshotRef{
+					Driver:      WarmPoolGCSDriverName,
+					ID:          fmt.Sprintf("gs://%s/%s", d.bucket, object),
+					PayloadHash: target.PayloadHash,
+					Release:     target.Release,
+					CreatedAt:   d.now().UnixMilli(),
+					SizeBytes:   sizeBytes,
+				}, nil
 			}
-			return SnapshotRef{
-				Driver:      WarmPoolGCSDriverName,
-				ID:          fmt.Sprintf("gs://%s/%s", d.bucket, object),
-				PayloadHash: target.PayloadHash,
-				Release:     target.Release,
-				CreatedAt:   d.now().UnixMilli(),
-				SizeBytes:   sizeBytes,
-			}, nil
 		}
 		return SnapshotRef{}, fmt.Errorf("resolve active pod for freeze %s: %w", target.GatewayID, err)
 	}
@@ -829,7 +839,7 @@ func (d *WarmPoolGCSDriver) Freeze(ctx context.Context, target GatewaySleepTarge
 		}
 	}
 
-	if _, err := d.deleteWithUID(ctx, podPath(ns, podInfo.Name), podUID); err != nil && !kube.IsNotFoundError(err) && !kube.IsConflictError(err) {
+	if _, err := d.deleteWithUID(ctx, podPath(ns, podInfo.Name), podUID); err != nil && !kube.IsNotFoundError(err) {
 		return SnapshotRef{}, fmt.Errorf("delete claimed warm pod %s/%s: %w", ns, podInfo.Name, err)
 	}
 
@@ -991,25 +1001,27 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 	var existingList kube.K8sList[kube.K8sObject]
 	if err := d.client.List(ctx, podsCollectionPath(ns), map[string]string{
 		"labelSelector": "gateway-id=" + target.GatewayID + ",gateway-instance=" + revisionID,
-	}, &existingList); err == nil {
-		for i := range existingList.Items {
-			cand := existingList.Items[i]
-			if strings.TrimSpace(cand.Metadata.DeletionTimestamp) != "" {
-				continue
-			}
-			state := cand.Metadata.Labels[WarmPoolStateLabelKey]
-			if state != "claiming" && state != "claimed" {
-				continue
-			}
-			if _, ready := isPodReady(cand); !ready || !podMatchesTargetImages(cand, target) {
-				continue
-			}
-			cp := cand
-			claimedPod = &cp
-			claimedInfo = extractPodInfo(cp)
-			alreadyPromoted = state == "claimed"
-			break
+	}, &existingList); err != nil {
+		return WakeResult{}, fmt.Errorf("list existing warm pods for %s: %w", target.GatewayID, err)
+	}
+	for i := range existingList.Items {
+		cand := existingList.Items[i]
+		if strings.TrimSpace(cand.Metadata.DeletionTimestamp) != "" {
+			continue
 		}
+		state := cand.Metadata.Labels[WarmPoolStateLabelKey]
+		if state != "claiming" && state != "claimed" {
+			continue
+		}
+		if _, ready := isPodReady(cand); !ready || !podMatchesTargetImages(cand, target) {
+			_, _ = d.deleteWithUID(ctx, podPath(ns, cand.Metadata.Name), cand.Metadata.UID)
+			continue
+		}
+		cp := cand
+		claimedPod = &cp
+		claimedInfo = extractPodInfo(cp)
+		alreadyPromoted = state == "claimed"
+		break
 	}
 
 	if claimedPod != nil && alreadyPromoted {
@@ -1106,10 +1118,9 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 		rbCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if _, err := d.deleteWithUID(rbCtx, podPath(ns, claimedInfo.Name), claimedInfo.UID); err != nil && !kube.IsNotFoundError(err) {
-			if kube.IsConflictError(err) {
-				// Pod ownership/UID changed concurrently; do not tear down its KSA or Secret.
-				return
-			}
+			// Do not tear down Postgres binding or slot credentials unless the pod
+			// was confirmed deleted or already absent.
+			return
 		}
 		if unbind {
 			_, pf, _ := d.hooks()
@@ -1269,6 +1280,8 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 	}
 
 	if !alreadyPromoted {
+		// Pin promotion on pod UID without the pre-claim resourceVersion so
+		// intervening kubelet status updates during claim/health do not 409.
 		promoteMeta := map[string]any{
 			"labels": map[string]any{
 				"app":                 "octogee-gateway",
@@ -1278,9 +1291,6 @@ func (d *WarmPoolGCSDriver) Restore(ctx context.Context, target GatewaySleepTarg
 				"tier":                "s",
 				WarmPoolStateLabelKey: "claimed",
 			},
-		}
-		if strings.TrimSpace(claimedPod.Metadata.ResourceVersion) != "" {
-			promoteMeta["resourceVersion"] = claimedPod.Metadata.ResourceVersion
 		}
 		if strings.TrimSpace(claimedInfo.UID) != "" {
 			promoteMeta["uid"] = claimedInfo.UID
