@@ -118,7 +118,7 @@ func TestScheduleSkipEvidence(t *testing.T) {
 		{"policy", []any{row("other", "dormant tool policy cannot be restored by this OpenClaw build")}, "dormant tool policy"},
 		{"unknown", []any{valid, row("other", declared+"; unsupported")}, "capture failure"},
 	} {
-		err := scheduleSkipError([]string{"captured"}, tc.skipped)
+		err := scheduleSkipError(map[string]bool{"captured": true}, tc.skipped)
 		if tc.failure == "" && err != nil || tc.failure != "" && (err == nil || err.Error() != "incomplete schedule snapshot: "+tc.failure) {
 			t.Errorf("%s: %v", tc.name, err)
 		}

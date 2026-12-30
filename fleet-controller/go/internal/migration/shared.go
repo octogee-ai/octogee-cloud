@@ -35,9 +35,27 @@ var namePattern = regexp.MustCompile("^[a-z0-9][a-z0-9-]*$")
 var fingerprint = regexp.MustCompile("^[a-f0-9]{64}$")
 var commitSHA = regexp.MustCompile("^[a-f0-9]{40}$")
 
+func sharedGateway(r platformstate.GatewayRoot) bool {
+	return r.GatewayClass == "shared" && r.OwnerUID == nil && r.BuilderSlug == nil && r.Allocation == nil
+}
+
+func liveRelease(r platformstate.GatewayRoot) bool {
+	return r.RetirementClaim == nil && r.LiveRelease != nil && *r.LiveRelease == r.DesiredRelease && r.DesiredRelease >= 1
+}
+
+func isolatedOwner(r platformstate.GatewayRoot, uid, slug string) bool {
+	a := r.Allocation
+	return r.GatewayClass == "isolated" && a != nil && a.ClaimedByUID == uid && a.LeaseID != "" &&
+		r.OwnerUID != nil && *r.OwnerUID == uid && r.BuilderSlug != nil && *r.BuilderSlug == slug
+}
+
+func assignedUser(u *platformstate.PlatformUserRecord, slug string) bool {
+	return u != nil && u.Slug != nil && *u.Slug == slug && u.Gateway != nil && u.OpenClaw.Status == "complete" && u.Fences.RestoreFence == nil
+}
+
 func (a SourceAuthority) Anchors() ([]SourceAnchor, error) {
 	r := a.Root
-	if r.GatewayID == "" || r.GatewayClass != "shared" || r.OwnerUID != nil || r.BuilderSlug != nil || r.Allocation != nil || r.RetirementClaim != nil || r.DesiredStatus != "running" && r.DesiredStatus != "draining" || r.LiveRelease == nil || *r.LiveRelease < 1 || *r.LiveRelease != r.DesiredRelease || len(a.Assignments) == 0 {
+	if r.GatewayID == "" || !sharedGateway(r) || !liveRelease(r) || r.DesiredStatus != "running" && r.DesiredStatus != "draining" || len(a.Assignments) == 0 {
 		return nil, errors.New("shared source unavailable")
 	}
 	return a.assignmentAnchors(true)
@@ -60,9 +78,7 @@ func sourceStoreCurrent(root platformstate.GatewayRoot, user platformstate.Platf
 	if root.GatewayClass == "shared" && alloc == nil {
 		return *row.GatewayID == a.GatewayID && row.AssignmentEpoch != nil && *row.AssignmentEpoch == a.Epoch
 	}
-	if root.GatewayClass != "isolated" || alloc == nil || alloc.Kind != "disposable-builder" ||
-		alloc.Generation < 1 || alloc.ClaimedByUID != a.UID || alloc.LeaseID == "" ||
-		root.OwnerUID == nil || *root.OwnerUID != a.UID || root.BuilderSlug == nil || *root.BuilderSlug != a.Slug {
+	if !isolatedOwner(root, a.UID, a.Slug) || alloc.Kind != "disposable-builder" || alloc.Generation < 1 {
 		return false
 	}
 	if *row.GatewayID == a.GatewayID {
@@ -95,8 +111,8 @@ func (a SourceAuthority) assignmentAnchors(complete bool) ([]SourceAnchor, error
 	seenAgent, seenSchema, seenStore := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	var out []SourceAnchor
 	for _, row := range a.Assignments {
-		u, ok := a.Users[row.UID]
-		if !ok || row.GatewayID != r.GatewayID || row.State != "serving" || !namePattern.MatchString(row.Slug) || row.Epoch < 0 || row.UID == "" || u.UID != row.UID || u.Slug == nil || *u.Slug != row.Slug || u.Gateway == nil || u.Gateway.GatewayID != r.GatewayID || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil {
+		u := a.Users[row.UID]
+		if row.GatewayID != r.GatewayID || row.State != "serving" || !namePattern.MatchString(row.Slug) || row.Epoch < 0 || row.UID == "" || u.UID != row.UID || !assignedUser(&u, row.Slug) || u.Gateway.GatewayID != r.GatewayID || u.Fences.Migration != nil {
 			return nil, errors.New("source recovery assignment is unavailable")
 		}
 		base := "octogee-" + row.Slug
@@ -321,102 +337,4 @@ type HandoffRequest struct {
 	UID, Slug, OperationID, MigrationID, From, To string
 	Epoch                                         int
 	Anchors                                       []SourceAnchor
-}
-type HandoffActions interface {
-	VerifyPair(context.Context, HandoffRequest) (SharedBuild, SharedBuild, error)
-	CheckClaim(context.Context, HandoffRequest) error
-	Quiesce(context.Context, HandoffRequest) error
-	Snapshot(context.Context, HandoffRequest) (platformstate.ScheduleTransfer, error)
-	Persist(context.Context, platformstate.ScheduleTransfer) error
-	RemoveSchedules(context.Context, HandoffRequest, []string) error
-	TransferHistory(context.Context, HandoffRequest) ([]SourceAnchor, error)
-	CommitCutover(context.Context, HandoffRequest) error
-	RestoreSchedules(context.Context, platformstate.ScheduleTransfer) error
-	UnmountSource(context.Context, HandoffRequest) error
-}
-
-func RunSharedHandoff(ctx context.Context, in HandoffRequest, ops HandoffActions) error {
-	if in.UID == "" || in.Slug == "" || in.OperationID == "" || in.MigrationID == "" || in.From == in.To || in.Epoch < 0 || len(in.Anchors) == 0 {
-		return errors.New("invalid handoff identity")
-	}
-	owned := map[string]bool{}
-	for _, anchor := range in.Anchors {
-		if anchor.UID != in.UID || anchor.Slug != in.Slug || anchor.Epoch != in.Epoch || anchor.AgentID == "" || owned[anchor.AgentID] {
-			return errors.New("invalid handoff anchor")
-		}
-		owned[anchor.AgentID] = true
-	}
-	source, target, err := ops.VerifyPair(ctx, in)
-	if err != nil {
-		return err
-	}
-	if !source.verified() || !target.verified() || source.PodUID == target.PodUID || source.ContainerID == target.ContainerID || source.GatewayID != in.From || target.GatewayID != in.To || source.OpenClawSourceSHA != target.OpenClawSourceSHA || source.LaunchFingerprint != target.LaunchFingerprint || source.RuntimeFingerprint != target.RuntimeFingerprint {
-		return errors.New("Shared runtime comparison is unavailable")
-	}
-	check := func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return ops.CheckClaim(ctx, in)
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	if err := ops.Quiesce(ctx, in); err != nil {
-		return err
-	}
-	snap, err := ops.Snapshot(ctx, in)
-	if err != nil {
-		return err
-	}
-	if snap.UID != in.UID || snap.MigrationID != in.MigrationID || snap.Slug != in.Slug || snap.SourceGatewayID != in.From || snap.TargetGatewayID != in.To || snap.SnapshotAt < 1 || snap.NativeExport != nil {
-		return errors.New("incomplete scheduler export")
-	}
-	ids, err := JobIDs(in, snap.Records)
-	if err != nil {
-		return err
-	}
-	if err := scheduleSkipError(ids, snap.Skipped); err != nil {
-		return err
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	if err := ops.Persist(ctx, snap); err != nil {
-		return err
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	if len(ids) > 0 {
-		if err := ops.RemoveSchedules(ctx, in, ids); err != nil {
-			return err
-		}
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	installed, err := ops.TransferHistory(ctx, in)
-	if err != nil {
-		return err
-	}
-	if !slices.Equal(in.Anchors, installed) {
-		return errors.New("agent store changed during transfer")
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	if err := ops.CommitCutover(ctx, in); err != nil {
-		return err
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	if err := ops.RestoreSchedules(ctx, snap); err != nil {
-		return err
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	return ops.UnmountSource(ctx, in)
 }

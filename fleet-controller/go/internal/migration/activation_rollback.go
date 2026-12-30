@@ -16,8 +16,7 @@ func validRollbackEnvelope(op *platformstate.OperationRecord, in HandoffRequest,
 func releasedRollback(op *platformstate.OperationRecord, in HandoffRequest, source string) bool {
 	if op == nil || op.ID != in.OperationID || op.Kind != "migrate-user" || op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.StartedAt == nil ||
 		*op.StartedAt <= 0 || op.CompletedAt == nil || op.CutoverCommittedAt != nil || op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased ||
-		op.SchedulerHandoffReleasedAt == nil || op.SchedulerHandoffLost != nil || op.SupersededBy != nil || op.UserMigrationV2 != nil || op.SourceTransferExecution != nil ||
-		op.CancellationRequestedAt != nil || op.SourceRuntimeRecovery != nil || op.RestoreAttempt != nil || op.InputUID == nil || *op.InputUID != in.UID ||
+		op.SchedulerHandoffReleasedAt == nil || separateRecovery(op) || op.InputUID == nil || *op.InputUID != in.UID ||
 		op.GatewayID == nil || *op.GatewayID != in.To || len(op.Input) != 5 || op.Input["source"] != source || op.Input["userSlug"] != in.Slug ||
 		op.Output["sharedMoveVersion"] != "1" {
 		return false
@@ -65,8 +64,8 @@ func earlyRollbackSteps(op *platformstate.OperationRecord) bool {
 	return at == *op.CompletedAt && at == *op.SchedulerHandoffReleasedAt
 }
 
-func cancelledActivationRollback(op *platformstate.OperationRecord, in HandoffRequest, instance string) bool {
-	if !validRollbackEnvelope(op, in, instance, "builder-activation-lease") || !cancelledRevert(op.Steps) {
+func cancelledRollbackSteps(op *platformstate.OperationRecord) bool {
+	if !cancelledRevert(op.Steps) {
 		return false
 	}
 	n := len(op.Steps)
@@ -85,7 +84,7 @@ func cancelledActivationRollback(op *platformstate.OperationRecord, in HandoffRe
 	}
 	last, _ := op.Steps[n-1].(map[string]any)
 	cancelled, _ := op.Steps[n-2].(map[string]any)
-	if last["name"] != revertStep || last["status"] != "done" || cancelled["status"] != "failed" || cancelled["error"] != cancelledStep {
+	if last["status"] != "done" {
 		return false
 	}
 	switch cancelled["name"] {
@@ -97,20 +96,8 @@ func cancelledActivationRollback(op *platformstate.OperationRecord, in HandoffRe
 		step, _ := op.Steps[i].(map[string]any)
 		st, _ := step["status"].(string)
 		switch step["name"] {
-		case keysStep, preStep, stopStep, removeStep:
-			if st != "done" {
-				return false
-			}
-		case drainStep:
-			if st != "done" && st != "skipped" {
-				return false
-			}
-		case resumeStep:
-			if st != "done" {
-				return false
-			}
-		case flushStep:
-			if st != "done" && st != "failed" {
+		case keysStep, preStep, stopStep, removeStep, resumeStep, drainStep, flushStep:
+			if st != "done" && !(step["name"] == drainStep && st == "skipped") && !(step["name"] == flushStep && st == "failed") {
 				return false
 			}
 		default:
@@ -130,9 +117,12 @@ func VerifyRolledBackActivation(ctx context.Context, tx *platformstate.Store, u 
 	if err != nil {
 		return err
 	}
-	isEarly := earlyRollback(op, in, instance, "builder-activation-lease")
-	isCancelled := !isEarly && cancelledActivationRollback(op, in, instance)
-	if (!isEarly && !isCancelled) || *op.CompletedAt > now || l["activationOperationId"] != id {
+	if !validRollbackEnvelope(op, in, instance, "builder-activation-lease") || *op.CompletedAt > now || l["activationOperationId"] != id {
+		return errRetirement
+	}
+	// A cancellation can have the exact early shape. The stricter early proof wins.
+	isCancelled := !earlyRollbackSteps(op)
+	if isCancelled && !cancelledRollbackSteps(op) {
 		return errRetirement
 	}
 	in.ClaimStartedAt = *op.StartedAt
@@ -147,10 +137,7 @@ func VerifyRolledBackActivation(ctx context.Context, tx *platformstate.Store, u 
 	} else if p == nil || p.Instance != instance || p.Receipt["instanceId"] != instance || p.Receipt["sourceGatewayId"] != target || p.Receipt["homeDiskId"] != p.HomeID || p.Receipt["homeDiskSource"] != p.HomeSource || op.Output["priorSchedulerDigest"] != p.digest() {
 		return errRetirement
 	}
-	if isCancelled {
-		return verifyCancelledRollbackTransfers(ctx, tx, op, in)
-	}
-	return verifyRollbackTransfers(ctx, tx, op, in)
+	return verifyRollbackTransfers(ctx, tx, op, in, isCancelled)
 }
 
 // VerifyOperatorRebindRollback accepts only the original failed pre-copy.
@@ -173,52 +160,12 @@ func VerifyOperatorRebindRollback(ctx context.Context, tx *platformstate.Store, 
 		return errRetirement
 	}
 	in.ClaimStartedAt = *op.StartedAt
-	return verifyRollbackTransfers(ctx, tx, op, in)
+	return verifyRollbackTransfers(ctx, tx, op, in, false)
 }
 
-func verifyRollbackTransfers(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord, in HandoffRequest) error {
-	transfer, err := tx.ScheduleTransfers.Get(ctx, in.UID, in.MigrationID)
-	if err != nil {
-		return err
-	}
-	if len(op.Steps) == 6 {
-		// advance marks the serving assignment, restoration and completion
-		// together, only after Resume and RestoreJobs both returned success.
-		stop := op.Steps[3].(map[string]any)
-		done := *op.CompletedAt
-		if transfer == nil || transfer.UID != in.UID || transfer.MigrationID != in.MigrationID || transfer.Slug != in.Slug ||
-			transfer.SourceGatewayID != in.From || transfer.TargetGatewayID != in.To || transfer.NativeExport != nil ||
-			transfer.SnapshotAt < retirementTime(stop, "startedAt") || transfer.SnapshotAt > retirementTime(stop, "completedAt") ||
-			transfer.Records == nil || transfer.Skipped == nil || transfer.RestoreFailures == nil || len(transfer.RestoreFailures) != 0 ||
-			transfer.RestoreAttemptedTo != in.From || transfer.RestoredTo != in.From || transfer.RestoreAttemptedAt != done || transfer.RestoredAt != done {
-			return errRetirement
-		}
-	} else if transfer != nil {
-		return errRetirement
-	}
-	for i, mode := range []string{"keys", "pre", "final"} {
-		task, e := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
-		if e != nil {
-			return e
-		}
-		if mode == "final" {
-			if task != nil {
-				return errRetirement
-			}
-			continue
-		}
-		step := op.Steps[i].(map[string]any)
-		if task == nil || task.Kind != "gateway-rsync-transfer" || task.Slug != in.Slug || task.MigrationID != in.MigrationID || task.Mode != mode ||
-			task.SourceGatewayID != in.From || task.TargetGatewayID != in.To || task.StartedAt < retirementTime(step, "startedAt") || task.CompletedAt == nil ||
-			*task.CompletedAt < task.StartedAt || *task.CompletedAt > retirementTime(step, "completedAt") || task.AttemptID == "" || task.Attempt != 1 || task.LeaseOwner != nil || task.LeaseExpiresAt != nil || task.LeasePod != nil || task.LeaseRestartCount != nil ||
-			step["status"] == "done" && !completedTask(task, in) || step["status"] == "failed" && (task.Status != "failed" || task.Error == nil) {
-			return errRetirement
-		}
-	}
-	return verifyIdleOperatorTransfers(ctx, tx, in)
-}
-
-func verifyCancelledRollbackTransfers(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord, in HandoffRequest) error {
+// Both rollback shapes must prove the same restoration and absence of live
+// transfers. Only cancellation permits retries or a step cancelled before claim.
+func verifyRollbackTransfers(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord, in HandoffRequest, cancelled bool) error {
 	transfer, err := tx.ScheduleTransfers.Get(ctx, in.UID, in.MigrationID)
 	if err != nil {
 		return err
@@ -227,17 +174,12 @@ func verifyCancelledRollbackTransfers(ctx context.Context, tx *platformstate.Sto
 	stepByMode := map[string]map[string]any{}
 	for _, raw := range op.Steps {
 		s, _ := raw.(map[string]any)
-		switch s["name"] {
-		case keysStep:
-			stepByMode["keys"] = s
-		case preStep:
-			stepByMode["pre"] = s
-		case finalStep:
-			stepByMode["final"] = s
-		case stopStep:
-			if s["status"] == "done" {
-				stop = s
-			}
+		name, _ := s["name"].(string)
+		if name == stopStep && s["status"] == "done" {
+			stop = s
+		}
+		if mode := transferMode[name]; mode != "" {
+			stepByMode[mode] = s
 		}
 	}
 	done := *op.CompletedAt
@@ -252,39 +194,33 @@ func verifyCancelledRollbackTransfers(ctx context.Context, tx *platformstate.Sto
 	} else if transfer != nil {
 		return errRetirement
 	}
-	for _, mode := range []string{"keys", "pre", "final"} {
-		task, e := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
-		if e != nil {
-			return e
-		}
-		step := stepByMode[mode]
-		if step == nil {
-			if task != nil {
+	modes := in.transferModes()
+	byMode, err := tx.MigrationTasks.GetModes(ctx, in.MigrationID, modes)
+	if err != nil {
+		return err
+	}
+	for _, mode := range modes {
+		step, task := stepByMode[mode], byMode[mode]
+		if task == nil {
+			if step != nil && !(cancelled && step["status"] == "failed") {
 				return errRetirement
 			}
 			continue
 		}
-		if step["status"] == "failed" && task == nil {
-			continue
-		}
-		if task == nil || task.Kind != "gateway-rsync-transfer" || task.Slug != in.Slug || task.MigrationID != in.MigrationID || task.Mode != mode ||
-			task.SourceGatewayID != in.From || task.TargetGatewayID != in.To || task.StartedAt < in.ClaimStartedAt || task.CompletedAt == nil ||
-			*task.CompletedAt < task.StartedAt || *task.CompletedAt > retirementTime(step, "completedAt") || task.AttemptID == "" || task.Attempt < 1 ||
+		if step == nil || !in.matchesTransfer(task) || task.CompletedAt == nil || *task.CompletedAt < task.StartedAt ||
+			*task.CompletedAt > retirementTime(step, "completedAt") || task.AttemptID == "" ||
 			task.LeaseOwner != nil || task.LeaseExpiresAt != nil || task.LeasePod != nil || task.LeaseRestartCount != nil {
 			return errRetirement
 		}
-		if step["status"] == "done" && !completedTask(task, in) {
+		if !cancelled && (task.Attempt != 1 || task.StartedAt < retirementTime(step, "startedAt")) {
 			return errRetirement
 		}
-		if step["status"] == "failed" && (task.Status != "failed" || task.Error == nil) {
+		failed := step["status"] == "failed"
+		if failed != (task.Error != nil) || failed && task.Status != "failed" || !failed && task.Status != "succeeded" {
 			return errRetirement
 		}
 	}
-	return verifyIdleOperatorTransfers(ctx, tx, in)
-}
-
-func verifyIdleOperatorTransfers(ctx context.Context, tx *platformstate.Store, in HandoffRequest) error {
-	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"running", "pending"})
+	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"running"})
 	if err != nil {
 		return err
 	}

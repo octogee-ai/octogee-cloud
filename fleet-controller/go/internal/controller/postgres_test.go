@@ -305,6 +305,30 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 		if err := worker.Run(ctx, move, source, target, mode); err == nil {
 			t.Fatal("duplicate transfer allowed")
 		}
+		if mode == "keys" {
+			before := calls
+			if err := worker.Run(ctx, move, source, target, "final"); err == nil || calls != before {
+				t.Fatal("final transfer skipped the pre-copy")
+			}
+			for _, corrupt := range []string{"kind", "time"} {
+				prior := *task
+				if corrupt == "kind" {
+					prior.Kind = "unrelated-task"
+				} else {
+					early := task.StartedAt - 1
+					prior.CompletedAt = &early
+				}
+				check(db.MigrationTasks.Claim(ctx, prior, task.Revision, false))
+				if err := worker.Run(ctx, move, source, target, "pre"); err == nil || calls != before {
+					t.Fatalf("invalid keys receipt (%s) authorized pre-copy", corrupt)
+				}
+				live, err := db.MigrationTasks.Get(ctx, task.ID)
+				check(err)
+				check(db.MigrationTasks.Claim(ctx, *task, live.Revision, false))
+				task, err = db.MigrationTasks.Get(ctx, task.ID)
+				check(err)
+			}
+		}
 	}
 	if calls != 10 || prepared != 1 {
 		t.Fatalf("calls=%d prepared=%d", calls, prepared)

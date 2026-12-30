@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -71,10 +72,7 @@ func (m *moveSession) identity() string {
 }
 func (m *moveSession) handoffAt(phase string) map[string]any {
 	in := m.Request
-	attempt := 1
-	if m.Operation.Attempts != nil {
-		attempt += *m.Operation.Attempts
-	}
+	attempt := 1 + *cmp.Or(m.Operation.Attempts, new(int))
 	h := map[string]any{"migrationId": fmt.Sprintf("%s:scheduler:%d:claim:%d", in.MigrationID, attempt, in.ClaimStartedAt), "uid": in.UID, "slug": in.Slug, "fromGatewayId": in.From, "toGatewayId": in.To, "scheduleTransfer": true}
 	if in.ReturnInstance != "" {
 		delete(h, "scheduleTransfer")
@@ -89,7 +87,8 @@ func (m *moveSession) handoffAt(phase string) map[string]any {
 	return h
 }
 func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) (MoveState, error) {
-	s, err := readMove(ctx, tx, m.Operation, m.lostDisklessTarget())
+	lost := m.lostDisklessTarget()
+	s, err := readMove(ctx, tx, m.Operation, lost)
 	if err != nil {
 		return s, err
 	}
@@ -104,7 +103,7 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) (MoveSt
 			return s, err
 		}
 	}
-	if m.Request.Diskless && !m.lostDisklessTarget() {
+	if m.Request.Diskless && !lost {
 		root, pod := m.disklessPod()
 		if root.EphemeralWriter["podUid"] != pod.UID || root.EphemeralWriter["podName"] != pod.Name || pod.Terminating || pod.CrashLooping || !pod.GatewayContainerRunning {
 			return s, errDisklessWriter
@@ -115,11 +114,8 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) (MoveSt
 			return s, errors.New("native return home changed")
 		}
 		empty, err := tx.Gateways.IsEmpty(ctx, s.Request.From)
-		if err != nil {
-			return s, err
-		}
-		if !empty {
-			return s, errors.New("native source still assigned")
+		if err != nil || !empty {
+			return s, cmp.Or(err, errors.New("native source still assigned"))
 		}
 	}
 	if m.phase == drainStep || m.phase == stopStep || m.phase == resumeStep {
@@ -203,8 +199,6 @@ func (m *moveSession) claim(ctx context.Context, tx *platformstate.Store, fields
 		}
 	}
 	fields["output"] = out
-	fields["schedulerHandoff"] = m.handoffAt(m.phase)
-	fields["schedulerHandoffReleased"] = false
 	// The broker allows the serving source to converge its activation
 	// manifest during preparation and drain only. Quiescence closes it.
 	return tx.Users.SetFence(ctx, in.UID, "migration", map[string]any{"operationId": op.ID, "state": "preparing", "phase": "preparing", "startedAt": now}, m.ExpectedPreparation())
@@ -266,17 +260,16 @@ func moveProgress(op platformstate.OperationRecord, now int64) map[string]any {
 	return fields
 }
 
+var closingStatus = map[string]string{resumeStep: "skipped", retryNativeStep: "failed", stopNativeStep: "failed", revertStep: "failed"}
+
 // Execution, cancellation and replacement journal the same transition.
 // A claim only opens a step. A terminal transition only closes one.
 func moveSteps(op platformstate.OperationRecord, next string, now int64, note map[string]any) []any {
 	steps := slices.Clone(op.Steps)
 	if op.Status == "running" {
 		last := currentStep(op)
-		status := "done"
-		if next == resumeStep {
-			status = "skipped"
-		}
-		if next == retryNativeStep || next == stopNativeStep || next == revertStep || last["name"] == flushStep && next == flushStep {
+		status := cmp.Or(closingStatus[next], "done")
+		if next == flushStep && last["name"] == flushStep {
 			status = "failed"
 		}
 		done := map[string]any{}
@@ -300,11 +293,8 @@ func (m *moveSession) advance(ctx context.Context, next string, failure error) e
 		// Once a final import exists only its normal recovery path can proceed.
 		if m.phase == finalStep && next == revertStep {
 			task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
-			if err != nil {
-				return err
-			}
-			if task != nil {
-				return ErrWakePending
+			if err != nil || task != nil {
+				return cmp.Or(err, ErrWakePending)
 			}
 		}
 		now := m.Worker.Now().UnixMilli()
@@ -339,7 +329,7 @@ func (m *moveSession) advance(ctx context.Context, next string, failure error) e
 		if m.phase == resumeStep {
 			fields["waitingOn"], fields["nextAttemptAt"] = waitForIdle, now+15_000
 		}
-		if next == finalStep {
+		if m.phase == "" || next == finalStep {
 			fields["schedulerHandoff"] = m.handoffAt(next)
 			fields["schedulerHandoffReleased"] = false
 		}
@@ -360,12 +350,10 @@ func (m *moveSession) advance(ctx context.Context, next string, failure error) e
 		rollingBack := m.phase == revertStep
 		restoreSource := rollingBack && m.Transfer != nil && m.Transfer.RestoredTo == ""
 		pending := restoreSource && m.sourceReplaced() && len(m.Transfer.Records) != 0
+		// The live assignment still belongs to the source on rollback and
+		// belongs to the target before restoration.
 		if m.phase == restoreStep || restoreSource && !pending {
-			at := in.To
-			if rollingBack {
-				at = in.From
-			}
-			if err := m.recordRestoration(ctx, tx, at, now); err != nil {
+			if err := m.recordRestoration(ctx, tx, m.Assignment.GatewayID, now); err != nil {
 				return err
 			}
 		}
@@ -435,7 +423,7 @@ func (m *moveSession) transfer(ctx context.Context) error {
 		if mode != "final" || !verifiesImport(in) {
 			return nil
 		}
-		return w.Client.VerifyTarget(ctx, surge.SurgeUserTransferReq{GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID, SourcePod: m.SharedMove.Source, TargetPod: m.SharedMove.Target})
+		return m.verifyImport(ctx)
 	}
 	if m.first != nil && mode != "keys" {
 		if err := m.first.verify(ctx, m.VM, in, m.SharedMove.Target); err != nil {
@@ -459,13 +447,10 @@ func (m *moveSession) do(ctx context.Context) error {
 
 func (m *moveSession) runStep(ctx context.Context) error {
 	in := m.Request
-	if err := m.check(ctx); err != nil {
-		return err
-	}
-	if in.ReturnInstance != "" && m.Park == nil {
-		return errors.New("native return dependencies missing")
-	}
 	if (m.phase == "" || m.phase == finalStep) && (m.warm != nil || m.retirement != nil) {
+		if err := m.check(ctx); err != nil {
+			return err
+		}
 		// A retained warm guest has no pending scheduler retirement.
 		var err error
 		if m.warm != nil {
@@ -476,9 +461,16 @@ func (m *moveSession) runStep(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := m.check(ctx); err != nil {
-			return err
-		}
+	}
+	// advance revalidates both endpoints and ownership in the write path.
+	if m.run == nil {
+		return m.advance(ctx, m.next, nil)
+	}
+	if err := m.check(ctx); err != nil {
+		return err
+	}
+	if in.ReturnInstance != "" && m.Park == nil {
+		return errors.New("native return dependencies missing")
 	}
 	if m.phase == drainStep && m.sharedPair() {
 		if ready, err := m.nextToLeave(ctx); err != nil || !ready {
@@ -494,28 +486,21 @@ func (m *moveSession) runStep(ctx context.Context) error {
 }
 
 func (m *moveSession) begin(ctx context.Context) error {
-	if m.Request.ReturnInstance != "" {
-		return m.Worker.Client.NativeSourceReady(ctx, m.src)
-	}
-	return nil
+	return m.Worker.Client.NativeSourceReady(ctx, m.src)
 }
 
 var transferMode = map[string]string{keysStep: "keys", preStep: "pre", finalStep: "final"}
 
 func (m *moveSession) earlyCopy(ctx context.Context) error {
 	cause := m.transfer(ctx)
-	if cause == nil {
-		return nil
+	// Every early Shared failure keeps this step running until the
+	// controller spends its retry budget, regardless of the task status.
+	if cause == nil || m.sharedPair() && retirementTime(m.Operation.Output, "retryCount") < earlyCopyRetries {
+		return cause
 	}
-	mode := transferMode[m.phase]
-	task, err := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(m.Request.MigrationID, mode))
+	task, err := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(m.Request.MigrationID, transferMode[m.phase]))
 	if err != nil || !m.Request.matchesTransfer(task) || task.Status != "failed" {
 		return errors.Join(err, cause)
-	}
-	// A failed automatic Shared move ends its drain until an operator repairs it.
-	// Keep this step running: the controller repeats it and counts the failure.
-	if m.sharedPair() && retirementTime(m.Operation.Output, "retryCount") < earlyCopyRetries {
-		return cause
 	}
 	return m.abortOnError(ctx, cause)
 }
@@ -557,10 +542,10 @@ func (m *moveSession) capture(ctx context.Context) error {
 	}
 	records, skipped, err := m.Worker.Client.SnapshotJobs(ctx, m.src, m.scheduler)
 	if err == nil {
-		var ids []string
-		if ids, err = JobIDs(m.Request, records); err == nil {
+		var captured map[string]bool
+		if _, captured, err = m.Request.captureJobs(records); err == nil {
 			m.snapshot = m.newSnapshot(records, skipped, nil)
-			err = scheduleSkipError(ids, skipped)
+			err = scheduleSkipError(captured, skipped)
 		}
 	}
 	return m.abortOnError(ctx, err)
@@ -608,10 +593,7 @@ func (m *moveSession) flush(ctx context.Context) error {
 }
 
 func (m *moveSession) startTarget(ctx context.Context) error {
-	if m.Request.BuilderLease != "" {
-		return m.Worker.Client.Resume(ctx, m.dst, true, "")
-	}
-	return nil
+	return m.Worker.Client.Resume(ctx, m.dst, true, "")
 }
 
 func (m *moveSession) verifyTarget(ctx context.Context) error {
@@ -636,10 +618,15 @@ func (m *moveSession) restoreJobs(ctx context.Context) error {
 	return m.Worker.Client.RestoreJobs(ctx, m.dst, m.Transfer.Records)
 }
 
+func (m *moveSession) verifyImport(ctx context.Context) error {
+	in := m.Request
+	return m.Worker.Client.VerifyTarget(ctx, surge.SurgeUserTransferReq{GatewayID: in.To, MigrationID: in.MigrationID, Slug: in.Slug, TargetPod: m.dst.Pod, SourcePod: m.src.Pod})
+}
+
 func (m *moveSession) cleanup(ctx context.Context) error {
 	in := m.Request
 	if in.ReturnInstance != "" {
-		return m.Worker.Client.VerifyTarget(ctx, surge.SurgeUserTransferReq{GatewayID: in.To, MigrationID: in.MigrationID, Slug: in.Slug, TargetPod: m.dst.Pod, SourcePod: m.src.Pod})
+		return m.verifyImport(ctx)
 	}
 	err := m.Worker.Client.Unmount(ctx, m.src.Pod, in.From, in.MigrationID, in.Slug)
 	if err == nil && in.ReturnLease != "" {
@@ -773,20 +760,17 @@ func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) 
 		}
 		started := sm.Worker.Now()
 		err = run(ctx)
-		waiting := errors.Is(err, errAwaitingCheckpoint)
+		status := "done"
+		if errors.Is(err, errAwaitingCheckpoint) {
+			status = "waiting"
+			err = nil
+		} else if err != nil {
+			status = "failed"
+		}
 		if sm.OnPhase != nil {
-			status := "done"
-			if waiting {
-				status = "waiting"
-			} else if err != nil {
-				status = "failed"
-			}
 			sm.OnPhase(phase, status, max(int64(0), sm.Worker.Now().Sub(started).Milliseconds()))
 		}
-		if waiting {
-			return nil
-		}
-		if err != nil {
+		if status != "done" {
 			return err
 		}
 	}
@@ -870,11 +854,8 @@ func (m *moveSession) rebindSource(ctx context.Context) error {
 	}
 	return m.update(ctx, "migration.rebind-flushed-source", func(tx *platformstate.Store, _ MoveState) error {
 		task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
-		if err != nil {
-			return err
-		}
-		if !completedTask(task, in) {
-			return errMoveCheckpoint
+		if err != nil || !completedTask(task, in) {
+			return cmp.Or(err, errMoveCheckpoint)
 		}
 		if in.BuilderLease != "" {
 			pod := m.SharedMove.Target.UID
@@ -1048,21 +1029,22 @@ func (s MoveState) HasBuilderAncestor(ctx context.Context, tx *platformstate.Sto
 // additionally prove its lineage again inside the write transaction.
 func (m *moveSession) replaceTarget(ctx context.Context, mode, key string, value any, lineage func(*platformstate.Store) error) error {
 	in, target := m.Request, m.SharedMove.Target
-	var task *platformstate.MigrationTransferTask
-	id := platformstate.MigrationTransferTaskID(in.MigrationID, mode)
-	if mode != "" {
-		var err error
-		task, err = m.Worker.DB.MigrationTasks.Get(ctx, id)
-		if err != nil {
-			return err
+	read := func(tx *platformstate.Store) (*platformstate.MigrationTransferTask, error) {
+		if mode == "" {
+			return nil, nil
 		}
-		if task != nil && (mode == "final" || !completedTask(task, in)) {
-			if !in.RecoverableTransfer(task, mode) || m.Worker.Recover == nil {
-				return errMoveCheckpoint
-			}
-			if err := m.Worker.Recover(ctx, *task, target); err != nil {
-				return err
-			}
+		return tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
+	}
+	task, err := read(m.Worker.DB)
+	if err != nil {
+		return err
+	}
+	if task != nil && (mode == "final" || !completedTask(task, in)) {
+		if !in.RecoverableTransfer(task, mode) || m.Worker.Recover == nil {
+			return errMoveCheckpoint
+		}
+		if err := m.Worker.Recover(ctx, *task, target); err != nil {
+			return err
 		}
 	}
 	label := "migration.replace-destination"
@@ -1075,14 +1057,11 @@ func (m *moveSession) replaceTarget(ctx context.Context, mode, key string, value
 				return err
 			}
 		}
-		if mode != "" {
-			live, err := tx.MigrationTasks.Get(ctx, id)
-			if err != nil {
-				return err
-			}
-			if (task == nil) != (live == nil) || live != nil && task.Revision != live.Revision {
-				return errMoveCheckpoint
-			}
+		live, err := read(tx)
+		// A persisted revision is a non-null bigint. The zero value denotes absence.
+		absent := &platformstate.MigrationTransferTask{}
+		if err != nil || cmp.Or(task, absent).Revision != cmp.Or(live, absent).Revision {
+			return cmp.Or(err, errMoveCheckpoint)
 		}
 		return m.recordRebind(ctx, tx, map[string]any{"targetEndpoint": target, key: value})
 	})

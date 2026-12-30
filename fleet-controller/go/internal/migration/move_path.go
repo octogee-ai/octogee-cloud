@@ -12,7 +12,8 @@ import (
 var errMoveCheckpoint = errors.New("migration checkpoint mismatch")
 
 // An edge binds a durable successor to the only work allowed to reach it.
-// A missing edge refuses the checkpoint before any gateway call.
+// A nil action goes straight to the fenced journal write. The zero
+// edge (no action or successor) refuses the checkpoint before any call.
 type moveEdge struct {
 	next string
 	run  func(*moveSession, context.Context) error
@@ -50,7 +51,7 @@ var (
 	startTarget    = checkpoint{finalStep, (*moveSession).startTarget}
 	restoreJobs    = checkpoint{restoreStep, (*moveSession).restoreJobs}
 
-	claimMove    = movePath(keysStep, checkpoint{"", (*moveSession).begin})
+	claimMove    = map[bool]edges{false: movePath(keysStep, checkpoint{"", nil}), true: movePath(keysStep, checkpoint{"", (*moveSession).begin})}
 	prepareMove  = movePath(stopStep, checkpoint{keysStep, (*moveSession).earlyCopy}, checkpoint{preStep, (*moveSession).earlyCopy}, drainSource)
 	prepareVM    = movePath(stopStep, checkpoint{keysStep, (*moveSession).transfer}, drainSource)
 	resumeBusy   = movePath(drainStep, checkpoint{resumeStep, (*moveSession).resume})
@@ -67,7 +68,7 @@ var (
 	stageDisklessReturn = movePath(cutoverDisklessStep, removeJobs, flushSource, finalCopy, verifyTarget, commitDiskless)
 
 	retirePrevious        = movePath(restoreStep, startTarget, checkpoint{retirePriorStep, (*moveSession).retirePrior})
-	finishMove            = movePath(cleanupStep, startTarget, restoreJobs)
+	finishMove            = map[bool]edges{false: movePath(cleanupStep, checkpoint{finalStep, nil}, restoreJobs), true: movePath(cleanupStep, startTarget, restoreJobs)}
 	finishDisklessBuilder = movePath(cleanupStep, startTarget, verifyTarget, restoreJobs)
 	finishDisklessReturn  = movePath(cleanupStep, commitDiskless, restoreJobs)
 	finishVM              = movePath(parkNativeStep, checkpoint{finalStep, (*moveSession).checkpoint}, checkpoint{retireNativeStep, (*moveSession).retireNative}, checkpoint{restoreStep, (*moveSession).activateNative})
@@ -95,7 +96,7 @@ func (m *moveSession) plan() (string, func(context.Context) error) {
 		m.scheduler, _ = op.SchedulerHandoff["migrationId"].(string)
 	}
 	m.moveEdge = m.edge()
-	if m.run == nil {
+	if m.run == nil && m.next == "" {
 		return "", nil
 	}
 	m.src = surge.MoveEndpoint{Pod: m.SharedMove.Source, GatewayID: in.From, MigrationID: in.MigrationID, Slug: in.Slug}
@@ -132,7 +133,7 @@ func (m *moveSession) segment() edges {
 	op, in, tr := m.Operation, m.Request, m.Transfer
 	native := in.ReturnInstance != ""
 	if op.Status == "pending" {
-		return claimMove
+		return claimMove[native]
 	}
 	if op.CutoverCommittedAt != nil {
 		return m.committedPath()
@@ -189,7 +190,7 @@ func (m *moveSession) committedPath() edges {
 	case in.ReturnInstance != "":
 		return activateParked
 	case !in.Diskless:
-		return finishMove
+		return finishMove[in.BuilderLease != ""]
 	case in.BuilderLease == "":
 		return finishDisklessReturn
 	}

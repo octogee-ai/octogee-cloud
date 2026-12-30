@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 
@@ -84,79 +83,70 @@ func (q *qualificationRepair) CommitRepair(_ context.Context, in SharedRepair, p
 	return nil
 }
 
-type qualificationMove struct {
-	state                     CutoverState
-	source, target            SharedBuild
-	events, history, imported []string
-	removed                   bool
+// Qualify the actual Shared move graph without provisioning a database or
+// gateway. Only the durable results of external effects are synthetic.
+func qualifySharedMove(ctx context.Context, in HandoffRequest, state CutoverState, source, target SharedBuild) error {
+	if !source.verified() || !target.verified() || source.PodUID == target.PodUID || source.ContainerID == target.ContainerID || source.GatewayID != in.From || target.GatewayID != in.To || source.OpenClawSourceSHA != target.OpenClawSourceSHA || source.LaunchFingerprint != target.LaunchFingerprint || source.RuntimeFingerprint != target.RuntimeFingerprint {
+		return errQualificationBuild
+	}
+	m := moveSession{MoveState: MoveState{Request: in, Operation: state.Op, Assignment: state.SourceAssignment}}
+	m.Operation.Status = "pending"
+	history := []string{"synthetic agent session", "synthetic prior turn"}
+	var imported []string
+	// Final sync appears twice. Ownership changes before the journal advances.
+	for _, phase := range []string{"", keysStep, preStep, drainStep, stopStep, removeStep, flushStep, finalStep, finalStep, restoreStep, cleanupStep} {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		edge := m.edge()
+		if m.phase != phase || edge.run == nil && edge.next == "" {
+			return fmt.Errorf("shared qualification expected %q, reached %q", phase, m.phase)
+		}
+		switch phase {
+		case "":
+			m.Operation.Status = "running"
+		case drainStep:
+			m.Assignment.State = "quiescing"
+			m.Assignment.UpdatedByOperationID = &in.OperationID
+			state.SourceAssignment = m.Assignment
+			state.User.Fences.Migration = map[string]any{"state": "moving", "operationId": in.OperationID}
+		case stopStep:
+			state.Transfer = platformstate.ScheduleTransfer{UID: in.UID, MigrationID: in.MigrationID, SourceGatewayID: in.From, TargetGatewayID: in.To, Slug: in.Slug, Records: []any{map[string]any{"sourceJobId": "job", "agentId": in.Anchors[0].AgentID, "job": map[string]any{"name": "schedule"}}}, Skipped: []any{}, SnapshotAt: 30}
+			m.Transfer = &state.Transfer
+		case removeStep:
+			ids, err := in.checkJobs(m.Transfer, false)
+			if err != nil || !slices.Equal(ids, []string{"job"}) {
+				return errors.New("schedule removed without durable snapshot")
+			}
+		case finalStep:
+			if m.Operation.CutoverCommittedAt == nil {
+				at := int64(40)
+				next, stores, err := PlanSharedCutover(in, state, at)
+				if err != nil {
+					return err
+				}
+				if len(stores) != 1 || stores[0].StoreID != in.Anchors[0].StoreID || stores[0].Schema != in.Anchors[0].Schema || *stores[0].GatewayID != in.To || *stores[0].AssignmentEpoch != in.Epoch+1 {
+					return errors.New("agent store changed during transfer")
+				}
+				imported = slices.Clone(history)
+				m.Assignment, m.Operation.CutoverCommittedAt = next, &at
+			}
+		case restoreStep:
+			if m.Assignment.GatewayID != in.To || m.Assignment.State != "serving" || !slices.Equal(history, imported) {
+				return errors.New("history or scheduler custody lost at cutover")
+			}
+			m.Transfer.RestoredTo = in.To
+		case cleanupStep:
+			if edge.next != "" || m.Transfer.RestoredTo != in.To {
+				return errors.New("source unmounted before restore")
+			}
+		}
+		m.phase = edge.next
+	}
+	return nil
 }
 
-func (q *qualificationMove) VerifyPair(context.Context, HandoffRequest) (SharedBuild, SharedBuild, error) {
-	return q.source, q.target, nil
-}
-func (q *qualificationMove) CheckClaim(_ context.Context, in HandoffRequest) error {
-	if q.state.Op.ID != in.OperationID || q.state.Op.Status != "running" {
-		return errors.New("claim changed")
-	}
-	return nil
-}
-func (q *qualificationMove) Quiesce(_ context.Context, in HandoffRequest) error {
-	q.events = append(q.events, "quiesce-source")
-	q.state.SourceAssignment.State = "quiescing"
-	q.state.SourceAssignment.UpdatedByOperationID = &in.OperationID
-	q.state.User.Fences.Migration = map[string]any{"state": "moving", "operationId": in.OperationID}
-	return nil
-}
-func (q *qualificationMove) Snapshot(_ context.Context, in HandoffRequest) (platformstate.ScheduleTransfer, error) {
-	return platformstate.ScheduleTransfer{UID: in.UID, MigrationID: in.MigrationID, SourceGatewayID: in.From, TargetGatewayID: in.To, Slug: in.Slug, Records: []any{map[string]any{"sourceJobId": "job", "agentId": in.Anchors[0].AgentID, "job": map[string]any{"name": "schedule"}}}, Skipped: []any{}, SnapshotAt: 30}, nil
-}
-func (q *qualificationMove) Persist(_ context.Context, s platformstate.ScheduleTransfer) error {
-	q.state.Transfer = s
-	return nil
-}
-func (q *qualificationMove) RemoveSchedules(_ context.Context, _ HandoffRequest, ids []string) error {
-	if !slices.Equal(ids, []string{"job"}) || len(q.state.Transfer.Records) != 1 {
-		return errors.New("schedule removed before durable snapshot")
-	}
-	q.removed = true
-	return nil
-}
-func (q *qualificationMove) TransferHistory(_ context.Context, in HandoffRequest) ([]SourceAnchor, error) {
-	if q.state.SourceAssignment.State != "quiescing" {
-		return nil, errors.New("source not quiesced")
-	}
-	q.events = append(q.events, "import-history")
-	q.imported = slices.Clone(q.history)
-	return slices.Clone(in.Anchors), nil
-}
-func (q *qualificationMove) CommitCutover(_ context.Context, in HandoffRequest) error {
-	at := int64(40)
-	a, stores, err := PlanSharedCutover(in, q.state, at)
-	if err != nil {
-		return err
-	}
-	q.state.Stores = stores
-	q.state.TargetAssignment = &a
-	q.state.SourceAssignment = platformstate.GatewayAssignment{}
-	q.state.User.Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: a.GatewayID}
-	q.state.Op.CutoverCommittedAt = &at
-	return nil
-}
-func (q *qualificationMove) RestoreSchedules(_ context.Context, s platformstate.ScheduleTransfer) error {
-	if !q.removed || q.state.User.Gateway.GatewayID != s.TargetGatewayID || !reflect.DeepEqual(s.Records, q.state.Transfer.Records) {
-		return errors.New("schedule restoration crossed ownership boundary")
-	}
-	q.state.Transfer.RestoredTo = s.TargetGatewayID
-	q.state.Transfer.RestoreFailures = []any{}
-	return nil
-}
-func (q *qualificationMove) UnmountSource(_ context.Context, in HandoffRequest) error {
-	if q.state.Transfer.RestoredTo != in.To || q.state.Op.CutoverCommittedAt == nil {
-		return errors.New("source unmounted before cutover")
-	}
-	q.events = append(q.events, "unmount-source")
-	return nil
-}
+var errQualificationBuild = errors.New("Shared runtime comparison is unavailable")
 
 func QualifyLegacySharedRecovery(ctx context.Context) error {
 	source, target, uid, slug := "shared-legacy", "shared-replacement", "synthetic-owner", "legacy-fixture"
@@ -204,26 +194,18 @@ func QualifyLegacySharedRecovery(ctx context.Context) error {
 	start := int64(20)
 	req := HandoffRequest{UID: uid, Slug: slug, OperationID: "move", MigrationID: "mig-move", From: source, To: target, Epoch: epoch, Anchors: anchors, ClaimStartedAt: start, FromRelease: 2, ToRelease: 1}
 	op := platformstate.OperationRecord{ID: req.OperationID, Kind: "migrate-user", Status: "running", StartedAt: &start, Input: map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": source, "toGatewayId": target}}
-	q := qualificationMove{state: CutoverState{Source: root, Target: dest, SourceAssignment: a, User: user, Op: op, Stores: []platformstate.AgentStoreRecord{store}}, history: []string{"synthetic agent session", "synthetic prior turn"}}
-	q.source = SharedBuild{GatewayID: source, PodUID: in.PodUID, ContainerID: "src", Image: image, ObservedImage: surge.ImmutableImage(image), OpenClawSourceSHA: build, RuntimeFingerprint: strings.Repeat("1", 64), LaunchFingerprint: strings.Repeat("2", 64)}
-	q.target = q.source
-	q.target.GatewayID = target
-	q.target.PodUID = "replacement"
-	q.target.ContainerID = "dst"
-	q.target.Image = repo + ":target@sha256:" + strings.Repeat("d", 64)
-	q.target.ObservedImage = surge.ImmutableImage(q.target.Image)
-	q.target.RuntimeFingerprint = strings.Repeat("3", 64)
-	if err := RunSharedHandoff(ctx, req, &q); err == nil || !strings.Contains(err.Error(), "Shared runtime comparison is unavailable") || len(q.events) != 0 || q.state.SourceAssignment.State != "serving" || q.state.TargetAssignment != nil {
+	state := CutoverState{Source: root, Target: dest, SourceAssignment: a, User: user, Op: op, Stores: []platformstate.AgentStoreRecord{store}}
+	src := SharedBuild{GatewayID: source, PodUID: in.PodUID, ContainerID: "src", Image: image, ObservedImage: surge.ImmutableImage(image), OpenClawSourceSHA: build, RuntimeFingerprint: strings.Repeat("1", 64), LaunchFingerprint: strings.Repeat("2", 64)}
+	dst := src
+	dst.GatewayID, dst.PodUID, dst.ContainerID = target, "replacement", "dst"
+	dst.Image = repo + ":target@sha256:" + strings.Repeat("d", 64)
+	dst.ObservedImage = surge.ImmutableImage(dst.Image)
+	dst.RuntimeFingerprint = strings.Repeat("3", 64)
+	if qualifySharedMove(ctx, req, state, src, dst) != errQualificationBuild {
 		return errors.New("mismatched runtime admitted")
 	}
-	q.target.RuntimeFingerprint = q.source.RuntimeFingerprint
-	if err := RunSharedHandoff(ctx, req, &q); err != nil {
-		return err
-	}
-	if !slices.Equal(q.events, []string{"quiesce-source", "import-history", "unmount-source"}) || !slices.Equal(q.history, q.imported) || q.state.TargetAssignment == nil || q.state.TargetAssignment.State != "serving" || q.state.SourceAssignment.UID != "" || q.state.User.Gateway.GatewayID != target || q.state.Transfer.RestoredTo != target || len(q.state.Transfer.RestoreFailures) != 0 || len(q.state.Stores) != 1 || q.state.Stores[0].StoreID != store.StoreID || q.state.Stores[0].Schema != store.Schema || *q.state.Stores[0].GatewayID != target || *q.state.Stores[0].AssignmentEpoch != epoch+1 {
-		return errors.New("history or scheduler custody lost at cutover")
-	}
-	return nil
+	dst.RuntimeFingerprint = src.RuntimeFingerprint
+	return qualifySharedMove(ctx, req, state, src, dst)
 }
 
 func qualifyForwardRecovery(root platformstate.GatewayRoot, a platformstate.GatewayAssignment, u platformstate.PlatformUserRecord, in SharedRepair, q qualificationRepair, repo, tag, build string) error {

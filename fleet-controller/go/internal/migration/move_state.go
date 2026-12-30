@@ -103,7 +103,7 @@ func ReadMoveState(ctx context.Context, tx *platformstate.Store, op *platformsta
 	if err != nil {
 		return state, err
 	}
-	if user == nil || user.Slug == nil || *user.Slug != req.Slug || user.Gateway == nil || user.OpenClaw.Status != "complete" || user.Fences.RestoreFence != nil || user.Fences.ComputerRecovery != nil || user.Fences.RuntimeResetPending() || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
+	if !assignedUser(user, req.Slug) || user.Fences.ComputerRecovery != nil || user.Fences.RuntimeResetPending() || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
 		return state, errMoveScope
 	}
 	state.User = *user
@@ -221,7 +221,7 @@ func ReadMoveState(ctx context.Context, tx *platformstate.Store, op *platformsta
 		}
 		if op.CutoverCommittedAt == nil {
 			if op.Input["awaitGuestRelease"] != nil {
-				state.warm, err = readOperatorGuest(ctx, tx, *op, req, state.Target, *user)
+				state.warm, err = readOperatorGuest(ctx, tx, *op, req, state.Target, *user, rt)
 			} else if req.BuilderLease != "" && rt != nil && state.retirement == nil && state.Target.Allocation.Generation == 1 && rt.VMInstance["firstOperatorHome"] != nil {
 				state.first, err = firstOperatorGuest(rt, *op, req, state.Target, *user)
 			}
@@ -295,9 +295,9 @@ func ReadMoveState(ctx context.Context, tx *platformstate.Store, op *platformsta
 }
 
 func (in HandoffRequest) checkJobs(tr *platformstate.ScheduleTransfer, rollback bool) ([]string, error) {
-	ids, err := JobIDs(in, tr.Records)
+	ids, captured, err := in.captureJobs(tr.Records)
 	if err == nil && !rollback {
-		err = scheduleSkipError(ids, tr.Skipped)
+		err = scheduleSkipError(captured, tr.Skipped)
 	}
 	return ids, err
 }
@@ -416,16 +416,9 @@ func snapshotRollback(op platformstate.OperationRecord) bool {
 
 // Only declarations recreated on the target are safe to omit. Keep exact
 // diagnostics in the transfer, but never put job data or upstream errors in logs.
-func scheduleSkipError(ids []string, skipped []any) error {
+func scheduleSkipError(seen map[string]bool, skipped []any) error {
 	if skipped == nil {
 		return errors.New("incomplete schedule snapshot: missing skip list")
-	}
-	if len(skipped) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(ids)+len(skipped))
-	for _, id := range ids {
-		seen[id] = true
 	}
 	for _, raw := range skipped {
 		row, _ := raw.(map[string]any)
@@ -450,9 +443,9 @@ var skipFailures = map[string]string{
 	"dormant tool policy cannot be restored by this OpenClaw build": "dormant tool policy",
 }
 
-func JobIDs(in HandoffRequest, records []any) ([]string, error) {
+func (in HandoffRequest) captureJobs(records []any) ([]string, map[string]bool, error) {
 	if records == nil {
-		return nil, errors.New("missing schedule records")
+		return nil, nil, errors.New("missing schedule records")
 	}
 	jobs := map[string]bool{}
 	var ids []string
@@ -462,12 +455,12 @@ func JobIDs(in HandoffRequest, records []any) ([]string, error) {
 		agent, _ := m["agentId"].(string)
 		job, _ := m["job"].(map[string]any)
 		if id == "" || jobs[id] || job == nil || !slices.ContainsFunc(in.Anchors, func(a SourceAnchor) bool { return a.AgentID == agent }) || job["agentId"] != nil && job["agentId"] != agent {
-			return nil, errors.New("invalid scheduler snapshot")
+			return nil, nil, errors.New("invalid scheduler snapshot")
 		}
 		jobs[id] = true
 		ids = append(ids, id)
 	}
-	return ids, nil
+	return ids, jobs, nil
 }
 
 // SameGateway reports whether a gateway still has everything a move read from
@@ -479,17 +472,6 @@ func SameGateway(a, b platformstate.GatewayRoot) bool {
 		r.Revision, r.LastError, r.LastPreStopFlush = "", nil, nil
 	}
 	return reflect.DeepEqual(a, b)
-}
-
-func moveGateway(r platformstate.GatewayRoot, in HandoffRequest) bool {
-	switch r.GatewayClass {
-	case "shared":
-		return r.OwnerUID == nil && r.BuilderSlug == nil && r.Allocation == nil
-	case "isolated":
-		a := r.Allocation
-		return r.OwnerUID != nil && *r.OwnerUID == in.UID && r.BuilderSlug != nil && *r.BuilderSlug == in.Slug && a != nil && a.ClaimedByUID == in.UID && a.LeaseID != "" && (!diskless(r) || claimedWriter(r))
-	}
-	return false
 }
 
 func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, op platformstate.OperationRecord, proof *retirementPlan) bool {

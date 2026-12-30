@@ -81,11 +81,11 @@ func (g operatorGuest) matchesOperatorHome(h platformstate.UserHomeState, target
 		instanceNumber.MatchString(previous) && previous == replaced && previous != g.instance
 }
 
-func readOperatorGuest(ctx context.Context, tx *platformstate.Store, move platformstate.OperationRecord, in HandoffRequest, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord) (*operatorGuest, error) {
+func readOperatorGuest(ctx context.Context, tx *platformstate.Store, move platformstate.OperationRecord, in HandoffRequest, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, rt *platformstate.FleetRegistryRecord) (*operatorGuest, error) {
 	warmID := "prepare-" + move.ID
 	a := target.Allocation
 	if move.Input["awaitGuestRelease"] != warmID || target.UpdatedBy != warmID || a == nil || a.Generation < 2 || a.EphemeralHomeGiB != nil ||
-		!strings.HasPrefix(in.BuilderLease, "operator-") || a.LeaseID != in.BuilderLease || u.Fences.PendingNativeSchedulerRetirement != nil ||
+		!strings.HasPrefix(in.BuilderLease, "operator-") || u.Fences.PendingNativeSchedulerRetirement != nil ||
 		move.Input["sourceAssignmentEpoch"] != float64(in.Epoch) || move.CreatedBy == nil || *move.CreatedBy == "" {
 		return nil, errOperatorGuest
 	}
@@ -106,10 +106,6 @@ func readOperatorGuest(ctx context.Context, tx *platformstate.Store, move platfo
 		o["retainedVersion"] != "1" || o["prewarmState"] != "activation-ready" || verified < *warm.StartedAt || verified > *warm.CompletedAt ||
 		move.StartedAt != nil && *move.StartedAt < *warm.CompletedAt {
 		return nil, errOperatorGuest
-	}
-	rt, err := tx.FleetRegistry.Get(ctx, in.To)
-	if err != nil {
-		return nil, err
 	}
 	g := &operatorGuest{prior: retirementText(i, "operatorReturn"), instance: retirementText(i, "instanceId"), boot: retirementText(o, "bootDiskId"), image: retirementText(o, "bootImageId"), disk: retirementText(o, "homeDiskId"), source: retirementText(u.Home.HomeDisk, "source")}
 	if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.Release != in.ToRelease || rt.VM["status"] != "RUNNING" || rt.VM["instanceId"] != g.instance ||

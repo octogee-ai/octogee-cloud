@@ -59,12 +59,14 @@ func Cancelled(op platformstate.OperationRecord) bool {
 	return op.Status == "running" && cancelledRevert(op.Steps)
 }
 
+func forwardOnly(op platformstate.OperationRecord) bool {
+	return op.CutoverCommittedAt != nil || op.SchedulerHandoff["forwardRecovery"] != nil
+}
+
 func RollingBack(op platformstate.OperationRecord) bool {
-	if op.Kind != "migrate-user" || op.Status != "running" || op.CutoverCommittedAt != nil || op.SchedulerHandoff["forwardRecovery"] != nil {
-		return false
-	}
 	last := currentStep(op)
-	return last["name"] == revertStep && last["status"] == "running"
+	return last["name"] == revertStep && last["status"] == "running" && op.Kind == "migrate-user" &&
+		op.Status == "running" && !forwardOnly(op)
 }
 
 func cancelledRevert(steps []any) bool {
@@ -83,7 +85,7 @@ func PlanCancelWithOptions(ctx context.Context, tx *platformstate.Store, op plat
 	if op.Status != "pending" && op.Status != "running" {
 		return refuseCancel("operation-finished", "the operation has already ended")
 	}
-	if op.CutoverCommittedAt != nil || op.SchedulerHandoff["forwardRecovery"] != nil || op.SchedulerHandoff["builderAcknowledgment"] != nil {
+	if forwardOnly(op) || op.SchedulerHandoff["builderAcknowledgment"] != nil {
 		return refuseCancel("move-committed", "the move has committed its cutover or recorded forward recovery; it can only finish forward")
 	}
 	if op.Input["durableRebuild"] != nil || separateRecovery(&op) {

@@ -245,7 +245,8 @@ func (d *deploymentReconciler) verifiedMoveRelease(ctx context.Context, root pla
 			build = textField(rel.Payload, "openclawSourceSha")
 		}
 	}
-	if !healthyBuildRE.MatchString(build) || rel.Payload["openclawSourceSha"] != build || image(gateway) == "" || image(edge) == "" || image(gateway) != surge.ImmutableImage(pod.ObservedGatewayImage) || image(edge) != surge.ImmutableImage(pod.ObservedEdgeImage) {
+	gw, edgeImage := image(gateway), image(edge)
+	if !healthyBuildRE.MatchString(build) || rel.Payload["openclawSourceSha"] != build || gw == "" || edgeImage == "" || gw != surge.ImmutableImage(pod.ObservedGatewayImage) || edgeImage != surge.ImmutableImage(pod.ObservedEdgeImage) {
 		return nil, errors.New("installed shared release not verified")
 	}
 	return rel, nil
@@ -396,8 +397,8 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 		if !(a.Source == "migrate-user" && a.Epoch >= 1) && !(sharedPins && a.Source == "onboarding" && !slices.Contains(h.MigratingIn, a.Slug)) {
 			return unsettled
 		}
-		if live.Request.From != id || !migration.SameGateway(live.Source, source.Source) || !migration.SameGateway(live.Target, source.Target) ||
-			a.Slug != source.Request.Slug || a.UID != source.Request.UID || a.Revision != source.Assignment.Revision ||
+		if !migration.SameGateway(live.Source, source.Source) || !migration.SameGateway(live.Target, source.Target) ||
+			a.Revision != source.Assignment.Revision ||
 			live.Source.GatewayClass == "isolated" && len(rows) != 1 {
 			return unsettled
 		}
@@ -624,8 +625,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			}
 			return proveGone(ctx)
 		}
-		var family string
-		different := surge.ImmutableImage(src.ObservedGatewayImage) != surge.ImmutableImage(dst.ObservedGatewayImage)
+		var families [2]string
 		rollback := migration.RollingBack(s.Operation)
 		var releases [2]*platformstate.GatewayRelease
 		for i, pair := range []struct {
@@ -692,30 +692,23 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				return err
 			}
 			releases[i] = rel
-			if !measured {
-				liveFamily := "none"
-				if nestedMap(rel.Payload, "profileImages") != nil {
-					_, digest, _ := strings.Cut(textField(isolatedReleaseImage(rel.Payload), "imageTag"), "@")
-					if !digestPattern.MatchString(digest) {
-						return errors.New("unverified builder image family")
-					}
-					liveFamily = digest
+			if !measured && nestedMap(rel.Payload, "profileImages") != nil {
+				_, digest, _ := strings.Cut(textField(isolatedReleaseImage(rel.Payload), "imageTag"), "@")
+				if !digestPattern.MatchString(digest) {
+					return errors.New("unverified builder image family")
 				}
-				if family != "" && family != liveFamily {
-					different = true
-				}
-				family = liveFamily
+				families[i] = digest
 			}
 		}
 		if rollback {
 			return nil
 		}
-		// Both builds and images were verified against these releases. Ephemeral
-		// homes can return across builds because they cannot upgrade in place.
 		source, target := releases[0], releases[1]
 		buildChanged := source.Payload["openclawSourceSha"] != target.Payload["openclawSourceSha"]
-		compatibleReturn := returning && adminapi.ReturnReleasesCompatible(s.Source, s.Target, source.Payload, target.Payload)
-		if !compatibleReturn && (buildChanged || !measured && (building || returning) && !adminapi.SameGuestImages(source.Payload, target.Payload)) {
+		isolated := building || returning
+		// This policy handles same-family activations as well. Its only
+		// exception is a return from an ephemeral isolated source.
+		if (buildChanged || !measured && isolated) && !adminapi.ReturnReleasesCompatible(s.Source, s.Target, source.Payload, target.Payload) {
 			ok, err := d.upgradedParkedBuilderFamily(ctx, s, source.Payload, target)
 			if err != nil {
 				return err
@@ -727,7 +720,8 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				return errors.New("isolated release differs from shared guest family")
 			}
 		}
-		if !measured && !building && !returning && (different || repaired && s.Operation.Status == "pending") {
+		if !measured && !isolated && (families[0] != families[1] || repaired && s.Operation.Status == "pending" ||
+			surge.ImmutableImage(src.ObservedGatewayImage) != surge.ImmutableImage(dst.ObservedGatewayImage)) {
 			if err := d.measureSharedPair(ctx, s, src, dst); err != nil {
 				return err
 			}
@@ -924,7 +918,7 @@ func (d *deploymentReconciler) recoverReleasedBuilder(ctx context.Context, s mig
 			return unavailable
 		}
 	}
-	if task.Status == "running" && (task.LeaseOwner == nil || *task.LeaseOwner == "") {
+	if task.Status == "running" && value(task.LeaseOwner) == "" {
 		return errors.New("builder handoff recovery scope changed")
 	}
 	return d.recordBuilderReceipt(ctx, *task, at.Pod, s, 15*time.Second)
@@ -944,7 +938,7 @@ func (d *deploymentReconciler) recordBuilderReceipt(ctx context.Context, task pl
 	in := s.Request
 	// Both discovery paths select an unacknowledged, uncommitted running
 	// Builder. CommitBuilderAck rereads that authority after the RPC.
-	if !in.RecoverableTransfer(&task, "final") || task.Revision == "" ||
+	if !in.RecoverableTransfer(&task, "final") ||
 		s.Assignment.State != "quiescing" || s.Operation.Output["targetPodUid"] != pod.UID || pod.UID == "" {
 		return errors.New("builder handoff recovery scope changed")
 	}
@@ -964,7 +958,7 @@ func (d *deploymentReconciler) recordBuilderReceipt(ctx context.Context, task pl
 			return err
 		}
 		// Every claim and status change assigns a fresh task revision.
-		if liveTask == nil || liveTask.Revision != task.Revision {
+		if liveTask == nil || liveTask.Revision != task.Revision || liveTask.Status != "failed" && value(liveTask.LeaseOwner) == "" {
 			return errors.New("builder transfer claim changed")
 		}
 		if liveTask.Status == "failed" {
@@ -974,9 +968,6 @@ func (d *deploymentReconciler) recordBuilderReceipt(ctx context.Context, task pl
 			if err := tx.MigrationTasks.Claim(ctx, *liveTask, liveTask.Revision, false); err != nil {
 				return err
 			}
-		}
-		if liveTask.LeaseOwner == nil || *liveTask.LeaseOwner == "" {
-			return errors.New("builder transfer claim changed")
 		}
 		claim := platformstate.MigrationTransferClaim{Attempt: liveTask.Attempt, AttemptID: liveTask.AttemptID, LeaseOwner: *liveTask.LeaseOwner}
 		return tx.MigrationTasks.Finish(ctx, liveTask.ID, claim, d.now().UnixMilli(), nil)
@@ -1095,7 +1086,9 @@ func (d *deploymentReconciler) isolatedEndpoint(ctx context.Context, root platfo
 func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.MoveState, stop *compute.GuestDisks, check func(context.Context) error) error {
 	in := s.Request
 	refuse := errors.New("native return guest authority changed")
-	if in.ReturnLease == "" || in.ReturnInstance == "" || s.Operation.CutoverCommittedAt == nil || s.Source.DesiredStatus != "running" || s.Assignment.State != "serving" || s.Assignment.GatewayID != in.To || check == nil {
+	// Only the committed native path calls Park. ReadMove has
+	// already bound its serving assignment and return instance.
+	if s.Source.DesiredStatus != "running" {
 		return refuse
 	}
 	rt, err := d.store.FleetRegistry.Get(ctx, in.From)
@@ -1261,9 +1254,11 @@ func sameUpgradedParkedOpenClaw(sharedPayload, isolatedPayload map[string]any) b
 }
 
 func (d *deploymentReconciler) upgradedParkedBuilderFamily(ctx context.Context, s migration.MoveState, sharedPayload map[string]any, isolated *platformstate.GatewayRelease) (bool, error) {
+	// verifiedMoveRelease fetched this exact gateway/release key.
+	// A pod-backed target includes every diskless Builder.
 	op, in := s.Operation, s.Request
-	if op.Status != "running" || in.BuilderLease == "" || s.TargetPodBacked || in.Diskless ||
-		op.Input["source"] != "builder-activation-lease" || isolated == nil || isolated.GatewayID != in.To || isolated.Release != in.ToRelease ||
+	if in.BuilderLease == "" || s.TargetPodBacked ||
+		op.Input["source"] != "builder-activation-lease" ||
 		!sameUpgradedParkedOpenClaw(sharedPayload, isolated.Payload) {
 		return false, nil
 	}

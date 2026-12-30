@@ -54,8 +54,8 @@ func (in HandoffRequest) matchesClaim(op *platformstate.OperationRecord) bool {
 }
 
 func handoffGateway(r platformstate.GatewayRoot, in HandoffRequest, shard *string, requireLive bool) bool {
-	return moveGateway(r, in) && sameShard(r.AgentStoreShardID, shard) &&
-		(!requireLive || r.RetirementClaim == nil && r.RuntimeRestartFence == nil && r.LiveRelease != nil && *r.LiveRelease == r.DesiredRelease && r.DesiredRelease >= 1)
+	return (sharedGateway(r) || isolatedOwner(r, in.UID, in.Slug) && (!diskless(r) || claimedWriter(r))) &&
+		sameShard(r.AgentStoreShardID, shard) && (!requireLive || liveRelease(r) && r.RuntimeRestartFence == nil)
 }
 
 func quiescedBy(a platformstate.GatewayAssignment, id string) bool {

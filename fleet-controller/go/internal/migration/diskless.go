@@ -173,7 +173,7 @@ func VerifyDisklessReturnRollback(ctx context.Context, tx *platformstate.Store, 
 	if !releasedRollback(op, in, "builder-activation-lease") || !earlyRollbackSteps(op) {
 		return errors.New("diskless return rollback not proven")
 	}
-	return verifyRollbackTransfers(ctx, tx, op, in)
+	return verifyRollbackTransfers(ctx, tx, op, in, false)
 }
 
 // VerifyExcludedDisklessReturnRollback proves that a failed live return rolled

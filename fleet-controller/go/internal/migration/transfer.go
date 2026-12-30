@@ -75,8 +75,10 @@ func verifiesImport(in HandoffRequest) bool {
 }
 
 func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, target surge.SurgePod, mode string) (err error) {
+	modes := in.transferModes()
+	index := slices.Index(modes, mode)
 	if w.Client == nil || w.DB == nil || w.Now == nil || w.Pod.UID == "" || w.Pod.Name == "" || w.RestartCount < 0 || w.Check == nil || w.PrepareStores == nil ||
-		(mode != "keys" && mode != "pre" && mode != "final") || in.OperationID == "" || in.MigrationID != "mig-"+in.OperationID || in.From == in.To || in.UID == "" || in.Epoch < 0 || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 {
+		index < 0 || in.OperationID == "" || in.MigrationID != "mig-"+in.OperationID || in.From == in.To || in.UID == "" || in.Epoch < 0 || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 {
 		return errors.New("missing transfer authority")
 	}
 	if err := w.Check(ctx, in); err != nil {
@@ -119,17 +121,12 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		if op == nil || op.Kind != "migrate-user" || !in.matchesClaim(op) || op.CancellationRequestedAt != nil || RollingBack(*op) {
 			return errors.New("migration claim changed")
 		}
-		if mode != "keys" {
-			previous := "keys"
-			if mode == "final" {
-				modes := in.transferModes()
-				previous = modes[len(modes)-2]
-			}
-			keys, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, previous))
+		if index > 0 {
+			previous, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, modes[index-1]))
 			if err != nil {
 				return err
 			}
-			if keys == nil || keys.Status != "succeeded" || keys.MigrationID != in.MigrationID || keys.StartedAt < in.ClaimStartedAt || keys.CompletedAt == nil || keys.Error != nil || keys.Slug != in.Slug || keys.SourceGatewayID != in.From || keys.TargetGatewayID != in.To {
+			if !completedTask(previous, in) {
 				return errors.New("previous transfer not synchronized")
 			}
 		}
@@ -236,7 +233,7 @@ func (in HandoffRequest) CommitBuilderAck(ctx context.Context, db *platformstate
 			return err
 		}
 		if op == nil || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.Status != "running" || op.CutoverCommittedAt != nil ||
-			!recovering && op.SchedulerHandoff == nil || op.SchedulerHandoff["builderAcknowledgment"] != nil || op.Output["targetPodUid"] != pod {
+			op.SchedulerHandoff["builderAcknowledgment"] != nil || op.Output["targetPodUid"] != pod {
 			return errors.New("builder claim changed")
 		}
 		s, err := ReadMoveState(ctx, tx, op, false)
