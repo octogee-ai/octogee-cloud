@@ -104,6 +104,19 @@ func (r *rebuildRun) reservation(ctx context.Context, release bool) error {
 	}
 	return nil
 }
+func (r *rebuildRun) markMoving(ctx context.Context, tx *platformstate.Store) error {
+	current := r.u.Fences.Migration
+	if current["state"] == "moving" {
+		return nil
+	}
+	if current["operationId"] != r.id || current["state"] != "preparing" {
+		return errRebuildOwner
+	}
+	marker := maps.Clone(current)
+	marker["state"], marker["phase"] = "moving", "transferring"
+	return tx.Users.SetFence(ctx, r.uid, "migration", marker, current)
+}
+
 func (r *rebuildRun) reserve(ctx context.Context) error {
 	if err := r.reservation(ctx, false); err != nil {
 		return err
@@ -116,6 +129,11 @@ func (r *rebuildRun) reserve(ctx context.Context) error {
 			return r.patch(ctx, tx, "releasing", nil)
 		}
 		now := r.d.now().UnixMilli()
+		// Session state drives the composer's queue. Publish the change
+		// atomically with the assignment, only after target reservation.
+		if err := r.markMoving(ctx, tx); err != nil {
+			return err
+		}
 		if err := tx.Gateways.PatchAssignment(ctx, r.from, r.uid, map[string]any{"state": "quiescing", "updatedAt": now, "updatedByOperationId": r.id}, &platformstate.GatewayAssignmentFence{Revision: r.prior.Revision, Epoch: &r.epoch, States: []string{"serving"}}); err != nil {
 			return err
 		}
