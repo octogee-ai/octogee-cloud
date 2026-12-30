@@ -320,6 +320,13 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 					}
 				}
 			case "unmount":
+				if which == "restore" {
+					tr, err := db.ScheduleTransfers.Get(ctx, uid, "mig-"+id)
+					check(err)
+					if tr == nil || tr.RestoredTo != to || sends["restore"] != 2 || req.URL.Path != "/unmount/"+from {
+						t.Fatal("source cleanup preceded a confirmed schedule restore", sends)
+					}
+				}
 				if operator && !builder {
 					// Cluster cleanup restarts only OpenClaw, acknowledging before Ready.
 					delete(operatorPod.pod.Status, "conditions")
@@ -411,6 +418,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 					rsp["removed"] = 1
 					rsp["failed"] = []any{}
 				case "restore":
+					if which == "restore" && (sends["push-rsync-state-final"] != 1 || sends["finish-rsync-import-final"] != 1 || load().CutoverCommittedAt == nil || req.URL.Path != "/schedules/"+to) {
+						t.Fatal("schedule restore preceded the final import and cutover", sends)
+					}
 					records, _ := body["records"].([]any)
 					if which == "ok" {
 						if records == nil || len(records) > 0 || sends["remove"] != 0 {
@@ -554,6 +564,18 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			return err
 		}
 		first := load()
+		if which == "ok" {
+			incompatible := sm
+			incompatible.CheckPair = func(context.Context, migration.MoveState) error {
+				return migration.CompareRuntimeProof(strings.Repeat("1", 64), strings.Repeat("2", 64))
+			}
+			err := incompatible.Run(ctx, first)
+			a, readErr := db.Gateways.GetAssignment(ctx, from, uid)
+			check(readErr)
+			if !errors.Is(err, migration.ErrRuntimeDifferent) || a == nil || a.State != "serving" || load().Revision != first.Revision || len(sends) != 0 {
+				t.Fatal("mismatched runtimes changed the serving source", err, sends)
+			}
+		}
 		if operator {
 			// An upgraded controller can select a pending automatic wait
 			// before the prior deadline, which must not delay the next step.

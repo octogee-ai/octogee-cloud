@@ -83,23 +83,28 @@ func (q *qualificationRepair) CommitRepair(_ context.Context, in SharedRepair, p
 	return nil
 }
 
-// Qualify the actual Shared move graph without provisioning a database or
-// gateway. Only the durable results of external effects are synthetic.
+// Dry-run the planner. The PostgreSQL shared-moves test exercises the actual
+// transfer, restore and cleanup handlers against recording gateways.
 func qualifySharedMove(ctx context.Context, in HandoffRequest, state MoveState, source, target SharedBuild) error {
-	if !source.verified() || !target.verified() || source.PodUID == target.PodUID || source.ContainerID == target.ContainerID || source.GatewayID != in.From || target.GatewayID != in.To || source.OpenClawSourceSHA != target.OpenClawSourceSHA || source.LaunchFingerprint != target.LaunchFingerprint || source.RuntimeFingerprint != target.RuntimeFingerprint {
-		return errQualificationBuild
+	if !source.verified() || !target.verified() || source.PodUID == target.PodUID || source.ContainerID == target.ContainerID || source.GatewayID != in.From || target.GatewayID != in.To || source.OpenClawSourceSHA != target.OpenClawSourceSHA {
+		return errors.New("Shared build identity changed")
+	}
+	if err := CompareRuntimeProof(source.LaunchFingerprint, target.LaunchFingerprint); err != nil {
+		return err
+	}
+	if err := CompareRuntimeProof(source.RuntimeFingerprint, target.RuntimeFingerprint); err != nil {
+		return err
 	}
 	m := moveSession{MoveState: state}
 	m.Operation.Status = "pending"
-	history := []string{"synthetic agent session", "synthetic prior turn"}
-	var imported []string
 	// Final sync appears twice. Ownership changes before the journal advances.
 	for _, phase := range []string{"", keysStep, preStep, drainStep, stopStep, removeStep, flushStep, finalStep, finalStep, restoreStep, cleanupStep} {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		edge := m.edge()
-		if m.phase != phase || edge.run == nil && edge.next == "" {
+		needsAction := phase != "" && !(phase == finalStep && m.Operation.CutoverCommittedAt != nil)
+		if m.phase != phase || (edge.run != nil) != needsAction {
 			return fmt.Errorf("shared qualification expected %q, reached %q", phase, m.phase)
 		}
 		switch phase {
@@ -126,25 +131,26 @@ func qualifySharedMove(ctx context.Context, in HandoffRequest, state MoveState, 
 				if len(stores) != 1 || stores[0].StoreID != in.Anchors[0].StoreID || stores[0].Schema != in.Anchors[0].Schema || *stores[0].GatewayID != in.To || *stores[0].AssignmentEpoch != in.Epoch+1 {
 					return errors.New("agent store changed during transfer")
 				}
-				imported = slices.Clone(history)
 				m.Assignment, m.Operation.CutoverCommittedAt = next, &at
 			}
 		case restoreStep:
-			if m.Assignment.GatewayID != in.To || m.Assignment.State != "serving" || !slices.Equal(history, imported) {
-				return errors.New("history or scheduler custody lost at cutover")
+			if m.Assignment.GatewayID != in.To || m.Assignment.State != "serving" {
+				return errors.New("scheduler custody lost at cutover")
 			}
-			m.Transfer.RestoredTo = in.To
+			// A crash before the restore receipt must leave cleanup unreachable.
+			if _, allowed := m.segment()[cleanupStep]; allowed {
+				return errors.New("source cleanup admitted without a restore receipt")
+			}
+			m.Transfer.RestoredTo = m.Assignment.GatewayID
 		case cleanupStep:
-			if edge.next != "" || m.Transfer.RestoredTo != in.To {
-				return errors.New("source unmounted before restore")
+			if edge.next != "" {
+				return errors.New("unexpected step after source cleanup")
 			}
 		}
 		m.phase = edge.next
 	}
 	return nil
 }
-
-var errQualificationBuild = errors.New("Shared runtime comparison is unavailable")
 
 func QualifyLegacySharedRecovery(ctx context.Context) error {
 	source, target, uid, slug := "shared-legacy", "shared-replacement", "synthetic-owner", "legacy-fixture"
@@ -199,7 +205,7 @@ func QualifyLegacySharedRecovery(ctx context.Context) error {
 	dst.Image = repo + ":target@sha256:" + strings.Repeat("d", 64)
 	dst.ObservedImage = surge.ImmutableImage(dst.Image)
 	dst.RuntimeFingerprint = strings.Repeat("3", 64)
-	if qualifySharedMove(ctx, req, state, src, dst) != errQualificationBuild {
+	if !errors.Is(qualifySharedMove(ctx, req, state, src, dst), ErrRuntimeDifferent) {
 		return errors.New("mismatched runtime admitted")
 	}
 	dst.RuntimeFingerprint = src.RuntimeFingerprint

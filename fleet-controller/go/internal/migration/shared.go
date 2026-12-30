@@ -277,13 +277,24 @@ func CheckComparisonLayers(sizes []int64) error {
 	return nil
 }
 
+// CompareRuntimeProof admits matching launch or runtime measurements.
+func CompareRuntimeProof(source, target string) error {
+	if !fingerprint.MatchString(source) || !fingerprint.MatchString(target) {
+		return errors.New("shared OpenClaw runtime or launch comparison unavailable")
+	}
+	if source != target {
+		return ErrRuntimeDifferent
+	}
+	return nil
+}
+
 type SharedBuild struct {
 	GatewayID, PodUID, ContainerID, Image, ObservedImage, OpenClawSourceSHA, RuntimeFingerprint, LaunchFingerprint string
 }
 
 func (b SharedBuild) verified() bool {
 	ref := surge.ImmutableImage(b.Image)
-	return b.GatewayID != "" && b.PodUID != "" && b.ContainerID != "" && ref != "" && ref == surge.ImmutableImage(b.ObservedImage) && commitSHA.MatchString(b.OpenClawSourceSHA) && fingerprint.MatchString(b.RuntimeFingerprint) && fingerprint.MatchString(b.LaunchFingerprint)
+	return b.GatewayID != "" && b.PodUID != "" && b.ContainerID != "" && ref != "" && ref == surge.ImmutableImage(b.ObservedImage) && commitSHA.MatchString(b.OpenClawSourceSHA)
 }
 
 type HandoffRequest struct {
