@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -789,6 +790,11 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		{"exclude-source", "done"},
 		{"restore-target", "running"},
 	})
+	if mode == "native" {
+		recovery := d.rebuildRun(*journal)
+		check(recovery.tx(ctx, nil))
+		checkRecoveryObservationOrder(t, recovery, machine)
+	}
 	if mode == "late-report" {
 		gen, epoch := 2, 4
 		fallback := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-unmatched-route", GatewayID: &candidate, Generation: &gen, RecordedAt: at.UnixMilli(), StoreID: "12345678-1234-1234-1234-000000009922", Schema: "agent_test_fallback"}
@@ -907,7 +913,49 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	api("POST", "prepare", body, 409)
 }
 
+// Once the original writer has been stopped, its exclusion must be
+// observed after target disk verification, even if that verification stalls.
+func checkRecoveryObservationOrder(t *testing.T, recovery *rebuildRun, machine *candidateMachine) {
+	t.Helper()
+	if recovery.op.SourceRuntimeRecovery == nil || machine.source.Status != "TERMINATED" {
+		t.Fatal("expected checkpointed, stopped source")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var targetStarted, sourceObserved bool
+		machine.onSourceGet = func() { sourceObserved = true }
+		machine.observeDisk = func(name string) error {
+			if name == machine.state.Name {
+				targetStarted = true
+				<-release
+			}
+			return nil
+		}
+		defer func() { machine.onSourceGet, machine.observeDisk = nil, nil }()
+		done := make(chan error, 1)
+		go func() {
+			_, err := recovery.proof(t.Context(), false)
+			done <- err
+		}()
+		synctest.Wait()
+		if !targetStarted {
+			t.Error("target verification never started")
+		}
+		if sourceObserved {
+			t.Error("source observed before target verification completed")
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if !sourceObserved {
+			t.Error("source writer exclusion was never observed")
+		}
+	})
+}
+
 type candidateMachine struct {
+	onSourceGet  func()
 	observeDisk  func(string) error
 	vmID, homeID string
 	boot         time.Time
@@ -925,6 +973,9 @@ type candidateMachine struct {
 }
 
 func (m *candidateMachine) Get(ctx context.Context, zone, name string) (*compute.VmDescription, error) {
+	if name == "original" && m.onSourceGet != nil {
+		m.onSourceGet()
+	}
 	if name == "original" && m.getErr != nil {
 		return nil, m.getErr
 	}
