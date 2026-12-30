@@ -449,9 +449,16 @@ func (c TrustedCatalog) dropBoundSchema(ctx context.Context, tx pgx.Tx, t Erasur
 	if !ok || current != t {
 		return invalid
 	}
+	if err := DropStoreSchema(ctx, tx, t.OID, t.Schema); err != nil {
+		return err
+	}
+	return check()
+}
+
+func DropStoreSchema(ctx context.Context, tx pgx.Tx, oid, schema string) error {
 	var kind, identity string
-	if err := tx.QueryRow(ctx, eraseDependenciesSQL, t.OID, t.Schema).Scan(&kind, &identity); err == nil {
-		return fmt.Errorf("external dependency on store %s", t.Schema)
+	if err := tx.QueryRow(ctx, eraseDependenciesSQL, oid, schema).Scan(&kind, &identity); err == nil {
+		return fmt.Errorf("external dependency on store %s", schema)
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
@@ -463,7 +470,7 @@ func (c TrustedCatalog) dropBoundSchema(ctx context.Context, tx pgx.Tx, t Erasur
 		{"TEXT SEARCH CONFIGURATION", "SELECT cfgname FROM pg_ts_config WHERE cfgnamespace=$1::text::oid ORDER BY oid"},
 	}
 	for _, group := range objects {
-		names, err := storeNames(ctx, tx, group.query, t.OID)
+		names, err := storeNames(ctx, tx, group.query, oid)
 		if err != nil {
 			return err
 		}
@@ -472,7 +479,7 @@ func (c TrustedCatalog) dropBoundSchema(ctx context.Context, tx pgx.Tx, t Erasur
 		}
 		if group.kind != "FUNCTION" {
 			for i, name := range names {
-				names[i] = pgx.Identifier{t.Schema, name}.Sanitize()
+				names[i] = pgx.Identifier{schema, name}.Sanitize()
 			}
 		}
 		if group.kind == "TEXT SEARCH CONFIGURATION" {
@@ -487,8 +494,6 @@ func (c TrustedCatalog) dropBoundSchema(ctx context.Context, tx pgx.Tx, t Erasur
 			return err
 		}
 	}
-	if _, err := tx.Exec(ctx, "DROP SCHEMA "+schemaIdentifier(t.Schema)+" RESTRICT"); err != nil {
-		return err
-	}
-	return check()
+	_, err := tx.Exec(ctx, "DROP SCHEMA "+schemaIdentifier(schema)+" RESTRICT")
+	return err
 }

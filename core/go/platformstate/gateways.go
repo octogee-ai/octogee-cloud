@@ -509,6 +509,28 @@ func (r *GatewaysRepo) GetRootForUpdate(ctx context.Context, gatewayID string) (
 	return decodeGatewayRootRow(rows[0]), nil
 }
 
+// HoldSharedGateway runs fn while the gateway row, its assignments and all agent
+// store registrations are locked against writers. It never queues behind one.
+func (s *Store) HoldSharedGateway(ctx context.Context, gatewayID string, fn func(*Store) error) error {
+	return s.Transaction(ctx, TransactionOptions{readCommitted: true, MaxAttempts: 1, Label: "gateways.holdShared"}, func(tx *Store) error {
+		session := tx.Gateways.session
+		tag, err := session.ExecRaw(ctx, "SELECT 1 FROM $schema.gateways WHERE gateway_id=$1 FOR UPDATE NOWAIT", gatewayID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return &MissingRecordError{Record: RecordKey{Aggregate: "gateway", Key: gatewayID}}
+		}
+		if _, err := session.ExecRaw(ctx, "SELECT 1 FROM $schema.gateway_assignments WHERE gateway_id=$1 FOR SHARE NOWAIT", gatewayID); err != nil {
+			return err
+		}
+		if _, err := session.ExecRaw(ctx, "LOCK TABLE $schema.agent_stores IN SHARE MODE NOWAIT"); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+}
+
 func (r *GatewaysRepo) GetRoots(ctx context.Context, gatewayIDs []string) (map[string]GatewayRoot, error) {
 	out := make(map[string]GatewayRoot)
 	if len(gatewayIDs) == 0 {
