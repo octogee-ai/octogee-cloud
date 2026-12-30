@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 )
 
 type MoveState struct {
+	jobIDs []string // validated against this snapshot and its authorized agents
 	// Native transitions consume the registry revision read in their write transaction.
 	sourceRuntime *platformstate.FleetRegistryRecord
 	retirement    *retirementPlan
@@ -22,6 +24,7 @@ type MoveState struct {
 	// unmount. Never persisted or inferred from an in-progress cleanup step.
 	UnmountedSourcePodUID string
 
+	TargetExcluded  bool // original diskless writer may only be used for rollback
 	QueuedRetry     bool
 	TargetPodBacked bool
 	Request         HandoffRequest
@@ -61,28 +64,38 @@ func separateRecovery(op *platformstate.OperationRecord) bool {
 }
 
 func readMove(ctx context.Context, tx *platformstate.Store, expected platformstate.OperationRecord, targetLost bool) (MoveState, error) {
-	var state MoveState
-	errScope := errors.New("migration scope changed")
 	op, err := tx.Journal.GetOperation(ctx, expected.ID)
 	if err != nil {
-		return state, err
+		return MoveState{}, err
 	}
-	if op == nil || op.Kind != "migrate-user" || op.Revision != expected.Revision || op.Status != "pending" && op.Status != "running" || separateRecovery(op) {
-		return state, errScope
+	if op == nil || op.Revision != expected.Revision {
+		return MoveState{}, errMoveScope
+	}
+	return ReadMoveState(ctx, tx, op, targetLost)
+}
+
+var errMoveScope = errors.New("migration scope changed")
+
+// ReadMoveState completes a move read using the journal row just fetched
+// in this transaction. Callers holding a previous revision must use ReadMove.
+func ReadMoveState(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord, targetLost bool) (MoveState, error) {
+	var state MoveState
+	if op == nil || op.Kind != "migrate-user" || op.Status != "pending" && op.Status != "running" || separateRecovery(op) {
+		return state, errMoveScope
 	}
 	state.Operation = *op
 	req := moveRequest(op)
 	if req.UID == "" || !namePattern.MatchString(req.Slug) || req.From == req.To || op.InputUID != nil && *op.InputUID != req.UID || op.GatewayID != nil && *op.GatewayID != req.To {
-		return state, errScope
+		return state, errMoveScope
 	}
 	if op.Status == "pending" {
 		state.QueuedRetry = op.SchedulerHandoffReleased != nil && *op.SchedulerHandoffReleased && op.SchedulerHandoffReleasedAt != nil
 		if !unclaimedMove(op) || op.CutoverCommittedAt != nil || !state.QueuedRetry && (op.FirstStartedAt != nil || op.SchedulerHandoff != nil || op.SchedulerHandoffReleased != nil || op.SchedulerHandoffReleasedAt != nil) {
-			return state, errScope
+			return state, errMoveScope
 		}
 	} else {
 		if op.SchedulerHandoffReleasedAt != nil || op.SchedulerHandoffReleased != nil && *op.SchedulerHandoffReleased || op.StartedAt == nil || *op.StartedAt < 1 || op.SchedulerHandoff == nil || op.Output["sharedMoveVersion"] != "1" {
-			return state, errScope
+			return state, errMoveScope
 		}
 		req.ClaimStartedAt = *op.StartedAt
 	}
@@ -91,7 +104,7 @@ func readMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		return state, err
 	}
 	if user == nil || user.Slug == nil || *user.Slug != req.Slug || user.Gateway == nil || user.OpenClaw.Status != "complete" || user.Fences.RestoreFence != nil || user.Fences.ComputerRecovery != nil || user.Fences.RuntimeResetPending() || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
-		return state, errScope
+		return state, errMoveScope
 	}
 	state.User = *user
 	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, req.UID)
@@ -99,71 +112,61 @@ func readMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		return state, err
 	}
 	if len(rows) != 1 || rows[0].Slug != req.Slug || rows[0].SharedSurgeForwardRecovery != nil {
-		return state, errScope
+		return state, errMoveScope
 	}
 	state.Assignment = rows[0]
 	if state.QueuedRetry {
 		if user.Gateway.GatewayID != req.From || rows[0].State != "serving" || !queuedBeforeTransport(*op, *user, rows[0]) {
-			return state, errScope
+			return state, errMoveScope
 		}
 		user.Fences.Migration = nil
 	}
+	state.Source, state.Target, err = req.readGateways(ctx, tx)
+	if err != nil {
+		return state, err
+	}
+	if targetLost && op.Status == "running" && op.CutoverCommittedAt == nil {
+		recorded := recordedWriter(&state.Target)
+		state.TargetExcluded, state.Target = recorded != &state.Target, *recorded
+	}
+	// Missing roots have no class and fail handoffGateway. Only the isolated
+	// side can have an allocation and require a runtime record.
+	src, dst := state.Source, state.Target
+	if !handoffGateway(src, req, user.AgentStoreShardID, true) || !handoffGateway(dst, req, user.AgentStoreShardID, true) || src.Allocation != nil && dst.Allocation != nil {
+		return state, errMoveScope
+	}
+	req.FromRelease, req.ToRelease = src.DesiredRelease, dst.DesiredRelease
 	var rt *platformstate.FleetRegistryRecord
-	for _, id := range []string{req.From, req.To} {
-		root, err := tx.Gateways.GetRoot(ctx, id)
+	root := dst
+	if src.Allocation != nil {
+		root, req.ReturnLease = src, src.Allocation.LeaseID
+	}
+	if root.Allocation != nil {
+		rt, err = tx.FleetRegistry.Get(ctx, root.GatewayID)
 		if err != nil {
 			return state, err
 		}
-		if targetLost && id == req.To && op.Status == "running" && op.CutoverCommittedAt == nil {
-			root = recordedWriter(root)
-		}
-		if root == nil || !handoffGateway(*root, req, user.AgentStoreShardID, true) {
-			return state, errScope
-		}
-		if id == req.From {
-			state.Source, req.FromRelease = *root, root.DesiredRelease
-		} else {
-			state.Target, req.ToRelease = *root, root.DesiredRelease
-		}
-		// moveGateway requires an allocation exactly on isolated gateways.
-		// One isolated endpoint means one registry row, even for diskless moves.
-		if root.Allocation == nil {
-			continue
-		}
-		if req.ReturnLease != "" {
-			return state, errScope
-		}
-		rt, err = tx.FleetRegistry.Get(ctx, id)
-		if err != nil {
-			return state, err
-		}
-		req.Diskless = diskless(*root)
+		req.Diskless = diskless(root)
 		if req.Diskless && (root.DesiredStatus != "running" || !currentWriterPod(rt, root.DesiredRelease)) {
 			return state, errDisklessWriter
 		}
-		if id == req.From {
-			req.ReturnLease = root.Allocation.LeaseID
-		} else {
+		if dst.Allocation != nil {
 			req.BuilderLease, state.TargetPodBacked = root.Allocation.LeaseID, currentPodTarget(rt)
 		}
 	}
-	if req.ReturnLease != "" {
-		// A current pod has no boot sample, VM or stop request. Only a VM
-		// can need native recovery or checkpoint validation.
-		if !currentPodSource(rt, req, *op) {
-			if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.VMStopOnPark != nil ||
-				vmhealth.ReturnCheckpointBlocked(rt, op) && (state.Source.DesiredStatus != "running" || !observedNativePark(rt, op)) {
-				return state, errScope
-			}
-			state.sourceRuntime = rt
-			if pinned, exists := op.Output["nativeCleanupSource"]; exists && (!vmhealth.ReleasedReturnCheckpoint(rt, op) || !reflect.DeepEqual(pinned, nativeSourceIdentity(rt, user))) {
-				return state, errScope
-			}
-			req.ReturnInstance, _ = rt.VM["instanceId"].(string)
-			if rt.VMInstance["ownerUid"] != req.UID || rt.VMInstance["builderSlug"] != req.Slug ||
-				req.ReturnInstance == "" || op.Status == "running" && op.Output["returnInstance"] != req.ReturnInstance {
-				return state, errScope
-			}
+	if req.ReturnLease != "" && !currentPodSource(rt, req, *op) {
+		if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.VMStopOnPark != nil ||
+			vmhealth.ReturnCheckpointBlocked(rt, op) && (state.Source.DesiredStatus != "running" || !observedNativePark(rt, op)) {
+			return state, errMoveScope
+		}
+		state.sourceRuntime = rt
+		if pinned, exists := op.Output["nativeCleanupSource"]; exists && (!vmhealth.ReleasedReturnCheckpoint(rt, op) || !reflect.DeepEqual(pinned, nativeSourceIdentity(rt, user))) {
+			return state, errMoveScope
+		}
+		req.ReturnInstance, _ = rt.VM["instanceId"].(string)
+		if rt.VMInstance["ownerUid"] != req.UID || rt.VMInstance["builderSlug"] != req.Slug ||
+			req.ReturnInstance == "" || op.Status == "running" && op.Output["returnInstance"] != req.ReturnInstance {
+			return state, errMoveScope
 		}
 	}
 	if !req.validWriter(state.Source, state.Target, *op, user) {
@@ -171,28 +174,25 @@ func readMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	}
 	parked := req.ReturnInstance != "" && op.CutoverCommittedAt != nil && state.Source.DesiredStatus == "paused" && state.Source.UpdatedBy == op.ID
 	if !parked && state.Source.DesiredStatus != "draining" && state.Source.DesiredStatus != "running" || state.Target.DesiredStatus != "running" {
-		return state, errScope
+		return state, errMoveScope
 	}
-	if op.CutoverCommittedAt == nil {
-		if err := checkTargetCapacity(ctx, tx, req, *op); err != nil {
-			return state, err
-		}
-	}
-	owner := state.Source
+	owner := src
 	a := rows[0]
 	req.Epoch = a.Epoch
 	if op.CutoverCommittedAt != nil {
 		if a.State != "serving" || a.Source != "migrate-user" || a.Epoch < 1 || user.Fences.Migration != nil {
-			return state, errScope
+			return state, errMoveScope
 		}
 		req.Epoch--
-		owner = state.Target
+		owner = dst
+	} else if err := checkTargetCapacity(ctx, tx, req, *op); err != nil {
+		return state, err
 	} else if op.Status == "running" {
 		phase := user.Fences.Migration["state"]
 		preparing := a.State == "serving" && phase == "preparing"
 		moving := quiescedBy(a, op.ID) && phase == "moving"
 		if user.Fences.Migration["operationId"] != op.ID || !(preparing || moving) {
-			return state, errScope
+			return state, errMoveScope
 		}
 		user.Fences.Migration = nil
 		a.State = "serving"
@@ -208,7 +208,7 @@ func readMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 			return state, e
 		}
 		if !ok {
-			return state, errScope
+			return state, errMoveScope
 		}
 	}
 	if op.Input["source"] == "operator-isolated-gateway" {
@@ -233,14 +233,16 @@ func readMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	if req.BuilderLease != "" && user.ActivationLease["status"] == "active" {
 		// validMoveOwner admits an active Builder only after commit. Bind its assignment.
 		if a.CreatedAt != *op.CutoverCommittedAt || user.Gateway.GatewayAssignedAt == nil || *user.Gateway.GatewayAssignedAt != a.CreatedAt {
-			return state, errScope
+			return state, errMoveScope
 		}
 		pod, _ := op.Output["targetPodUid"].(string)
 		if err := VerifyBuilderDelivery(ctx, tx, *op, req, pod); err != nil {
 			return state, err
 		}
 	}
-	projects, err := tx.Workspaces.ListProjects(ctx, req.Slug)
+	// Only returns require the complete project roster. Archived store
+	// exceptions require a returning lease, impossible on an activation.
+	projects, err := moveProjects(ctx, tx, req.Slug, src)
 	if err != nil {
 		return state, err
 	}
@@ -249,7 +251,7 @@ func readMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		return state, err
 	}
 	auth := SourceAuthority{Root: owner, Assignments: []platformstate.GatewayAssignment{a}, Users: map[string]platformstate.PlatformUserRecord{req.UID: *user}, Projects: map[string][]platformstate.WorkspaceProject{req.UID: projects}, Stores: map[string][]platformstate.AgentStoreRecord{req.UID: stores}}
-	anchors, err := auth.assignmentAnchors(state.Source.GatewayClass != "shared")
+	anchors, err := auth.assignmentAnchors(src.Allocation != nil)
 	if err != nil {
 		return state, err
 	}
@@ -258,17 +260,14 @@ func readMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		// restore. Check custody of every row above, then reconstruct the original
 		// ordered roster for the move identity (including each store and schema).
 		ids, _ := raw.([]any)
-		if len(ids) == 0 {
-			return state, errScope
-		}
 		transferred := anchors[:0]
 		for _, anchor := range anchors {
 			if len(transferred) < len(ids) && ids[len(transferred)] == anchor.AgentID {
 				transferred = append(transferred, anchor)
 			}
 		}
-		if len(transferred) != len(ids) {
-			return state, errScope
+		if len(ids) == 0 || len(transferred) != len(ids) {
+			return state, errMoveScope
 		}
 		anchors = transferred
 	}
@@ -283,24 +282,24 @@ func readMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	}
 	if tr != nil {
 		if op.Status == "pending" || !req.matchesSchedule(tr, *op) || tr.SnapshotAt < req.ClaimStartedAt || tr.RestoredTo != "" && tr.RestoredTo != owner.GatewayID {
-			return state, errScope
+			return state, errMoveScope
 		}
-		if err := req.checkJobs(tr, snapshotRollback(*op)); err != nil {
+		if state.jobIDs, err = req.checkJobs(tr, snapshotRollback(*op)); err != nil {
 			return state, err
 		}
 	} else if op.CutoverCommittedAt != nil {
-		return state, errScope
+		return state, errMoveScope
 	}
 	state.Transfer = tr
 	return state, nil
 }
 
-func (in HandoffRequest) checkJobs(tr *platformstate.ScheduleTransfer, rollback bool) error {
+func (in HandoffRequest) checkJobs(tr *platformstate.ScheduleTransfer, rollback bool) ([]string, error) {
 	ids, err := JobIDs(in, tr.Records)
-	if err != nil || rollback {
-		return err
+	if err == nil && !rollback {
+		err = scheduleSkipError(ids, tr.Skipped)
 	}
-	return scheduleSkipError(ids, tr.Skipped)
+	return ids, err
 }
 
 func (in HandoffRequest) matchesSchedule(tr *platformstate.ScheduleTransfer, op platformstate.OperationRecord) bool {
@@ -344,13 +343,8 @@ func SharedLeaseAllowsSharedMove(l platformstate.UserActivationLease, from strin
 // An omitted pin selects the first cell, just as it does during assignment
 // and gateway credential provisioning.
 func sameShard(a, b *string) bool {
-	cell := func(pin *string) string {
-		if pin == nil {
-			return "agent_store_01"
-		}
-		return *pin
-	}
-	return cell(a) == cell(b)
+	first := "agent_store_01"
+	return *cmp.Or(a, &first) == *cmp.Or(b, &first)
 }
 
 func automaticSharedDrain(op *platformstate.OperationRecord) bool {
@@ -442,21 +436,18 @@ func scheduleSkipError(ids []string, skipped []any) error {
 			return errors.New("incomplete schedule snapshot: invalid skip receipt")
 		}
 		seen[id] = true
-		switch reason {
-		case "declared job; the platform recreates it on the target":
-		case "plugin command job":
-			return errors.New("incomplete schedule snapshot: plugin command")
-		case "host-bound process schedule":
-			return errors.New("incomplete schedule snapshot: host-bound process")
-		case "host exec payload":
-			return errors.New("incomplete schedule snapshot: host execution")
-		case "dormant tool policy cannot be restored by this OpenClaw build":
-			return errors.New("incomplete schedule snapshot: dormant tool policy")
-		default:
-			return errors.New("incomplete schedule snapshot: capture failure")
+		if reason != "declared job; the platform recreates it on the target" {
+			return errors.New("incomplete schedule snapshot: " + cmp.Or(skipFailures[reason], "capture failure"))
 		}
 	}
 	return nil
+}
+
+var skipFailures = map[string]string{
+	"plugin command job":          "plugin command",
+	"host-bound process schedule": "host-bound process",
+	"host exec payload":           "host execution",
+	"dormant tool policy cannot be restored by this OpenClaw build": "dormant tool policy",
 }
 
 func JobIDs(in HandoffRequest, records []any) ([]string, error) {

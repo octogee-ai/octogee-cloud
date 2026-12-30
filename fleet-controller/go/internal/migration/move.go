@@ -125,16 +125,7 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) (MoveSt
 	if m.phase == drainStep || m.phase == stopStep || m.phase == resumeStep {
 		// Run pinned the full handoff to this operation revision. The
 		// transfer tasks have independent revisions and must be reread.
-		modes := s.Request.transferModes()
-		for _, mode := range modes[:len(modes)-1] {
-			task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(s.Request.MigrationID, mode))
-			if err != nil {
-				return s, err
-			}
-			if !completedTask(task, s.Request) {
-				return s, errors.New("source drain lost transfer evidence")
-			}
-		}
+		return s, s.Request.verifyTransfers(ctx, tx, s.Operation, false)
 	}
 	return s, nil
 }
@@ -259,10 +250,11 @@ func (m *moveSession) update(ctx context.Context, label string, apply func(*plat
 	}
 	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: label, ReadOnly: apply == nil}, func(tx *platformstate.Store) error {
 		state, err := m.read(ctx, tx)
-		if err != nil || apply == nil {
-			return err
+		if err == nil && apply != nil {
+			return apply(tx, state)
 		}
-		return apply(tx, state)
+		m.sourceRuntime = state.sourceRuntime
+		return err
 	})
 }
 
@@ -559,15 +551,14 @@ func (m *moveSession) capture(ctx context.Context) error {
 		return err
 	}
 	records, skipped, err := m.Worker.Client.SnapshotJobs(ctx, m.src)
-	if err != nil {
-		return m.abortOnError(ctx, err)
+	if err == nil {
+		var ids []string
+		if ids, err = JobIDs(m.Request, records); err == nil {
+			m.snapshot = m.newSnapshot(records, skipped, nil)
+			err = scheduleSkipError(ids, skipped)
+		}
 	}
-	ids, err := JobIDs(m.Request, records)
-	if err != nil {
-		return m.abortOnError(ctx, err)
-	}
-	m.snapshot = m.newSnapshot(records, skipped, nil)
-	return m.abortOnError(ctx, scheduleSkipError(ids, skipped))
+	return m.abortOnError(ctx, err)
 }
 
 func (m *moveSession) newSnapshot(records, skipped []any, export map[string]any) *platformstate.ScheduleTransfer {
@@ -576,11 +567,8 @@ func (m *moveSession) newSnapshot(records, skipped []any, export map[string]any)
 }
 
 func (m *moveSession) removeJobs(ctx context.Context) error {
-	ids, err := JobIDs(m.Request, m.Transfer.Records)
-	if err != nil {
-		return err
-	}
-	if err = m.Worker.Client.RemoveJobs(ctx, m.src, ids); err == nil {
+	err := m.Worker.Client.RemoveJobs(ctx, m.src, m.jobIDs)
+	if err == nil {
 		err = m.Preflight(ctx, m.Request, m.check)
 		var busy *storeLockWaitError
 		if errors.As(err, &busy) {
@@ -744,20 +732,35 @@ func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) 
 	if sm.CheckPair == nil || sm.Preflight == nil || sm.Worker.Now == nil || sm.Worker.Client == nil || sm.Worker.DB == nil || sm.Worker.PrepareStores == nil || sm.Worker.Pod.UID == "" || sm.Worker.Pod.Name == "" {
 		return errors.New("shared migration dependencies missing")
 	}
-	for i := 0; i < 14; i++ {
-		if op.NextAttemptAt != nil && *op.NextAttemptAt > sm.Worker.Now().UnixMilli() {
-			return nil
-		}
+	if op.NextAttemptAt != nil && *op.NextAttemptAt > sm.Worker.Now().UnixMilli() {
+		return nil
+	}
+	const stepLimit = 14
+	for i := 0; ; i++ {
+		// After an effect, decide whether to continue and plan the next
+		// step from one serializable snapshot. Only entry is caller-pinned.
 		var state MoveState
 		err := sm.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.read-move", ReadOnly: true}, func(tx *platformstate.Store) error {
-			var e error
-			state, e = readMove(ctx, tx, op, sm.TargetGone)
-			return e
+			current, err := tx.Journal.GetOperation(ctx, op.ID)
+			if err != nil {
+				return err
+			}
+			if current == nil || i == 0 && current.Revision != op.Revision {
+				return errMoveScope
+			}
+			if i > 0 && (current.Status != "running" || i < stepLimit && current.NextAttemptAt != nil && *current.NextAttemptAt > sm.Worker.Now().UnixMilli()) {
+				state = MoveState{}
+				return nil
+			}
+			if i == stepLimit {
+				return errors.New("migration step limit reached")
+			}
+			state, err = ReadMoveState(ctx, tx, current, sm.TargetGone)
+			return err
 		})
-		if err != nil {
+		if err != nil || state.Operation.ID == "" {
 			return err
 		}
-		op = state.Operation // derive the action from the same read as its ownership proof
 		m := moveSession{SharedMove: sm, MoveState: state}
 		phase, run := m.plan()
 		if run == nil {
@@ -781,19 +784,7 @@ func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) 
 		if err != nil {
 			return err
 		}
-		current, err := sm.Worker.DB.Journal.GetOperation(ctx, op.ID)
-		if err != nil {
-			return err
-		}
-		if current == nil {
-			return errors.New("migration lost")
-		}
-		if current.Status != "running" {
-			return nil
-		}
-		op = *current
 	}
-	return errors.New("migration step limit reached")
 }
 
 func (m *moveSession) sharedPair() bool {
@@ -862,9 +853,11 @@ func (m *moveSession) rebindSource(ctx context.Context) error {
 	if m.MoveState.Source.GatewayClass != "shared" {
 		return errMoveCheckpoint
 	}
+	pod := m.SharedMove.Source
+	fields := map[string]any{"sourceEndpoint": pod, "reboundSourcePodUid": pod.UID}
 	if op.CutoverCommittedAt != nil {
 		return m.update(ctx, "migration.rebind-committed-source", func(tx *platformstate.Store, _ MoveState) error {
-			return m.recordReboundSource(ctx, tx)
+			return m.recordRebind(ctx, tx, fields)
 		})
 	}
 	if m.phase != finalStep || m.targetChanged() || in.BuilderLease != "" && !m.TargetPodBacked {
@@ -885,7 +878,7 @@ func (m *moveSession) rebindSource(ctx context.Context) error {
 				return errMoveCheckpoint
 			}
 		}
-		return m.recordReboundSource(ctx, tx)
+		return m.recordRebind(ctx, tx, fields)
 	})
 }
 
@@ -908,10 +901,11 @@ func (m *moveSession) onlySourceChanged() bool {
 	return op.Output["identity"] == before.identity()
 }
 
-func (m *moveSession) recordReboundSource(ctx context.Context, tx *platformstate.Store) error {
+func (m *moveSession) recordRebind(ctx context.Context, tx *platformstate.Store, changes map[string]any) error {
 	op := m.Operation
 	output := maps.Clone(op.Output)
-	output["identity"], output["sourceEndpoint"], output["reboundSourcePodUid"] = m.identity(), m.SharedMove.Source, m.SharedMove.Source.UID
+	maps.Copy(output, changes)
+	output["identity"] = m.identity()
 	return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"output": output, "lastProgressAt": m.Worker.Now().UnixMilli()}, runningMoveFence(op))
 }
 
@@ -1048,7 +1042,7 @@ func (s MoveState) HasBuilderAncestor(ctx context.Context, tx *platformstate.Sto
 // to be unchanged when the new endpoint is recorded. A release upgrade must
 // additionally prove its lineage again inside the write transaction.
 func (m *moveSession) replaceTarget(ctx context.Context, mode, key string, value any, lineage func(*platformstate.Store) error) error {
-	in, op, target := m.Request, m.Operation, m.SharedMove.Target
+	in, target := m.Request, m.SharedMove.Target
 	var task *platformstate.MigrationTransferTask
 	id := platformstate.MigrationTransferTaskID(in.MigrationID, mode)
 	if mode != "" {
@@ -1085,8 +1079,6 @@ func (m *moveSession) replaceTarget(ctx context.Context, mode, key string, value
 				return errMoveCheckpoint
 			}
 		}
-		output := maps.Clone(op.Output)
-		output["identity"], output["targetEndpoint"], output[key] = m.identity(), target, value
-		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"output": output, "lastProgressAt": m.Worker.Now().UnixMilli()}, runningMoveFence(op))
+		return m.recordRebind(ctx, tx, map[string]any{"targetEndpoint": target, key: value})
 	})
 }

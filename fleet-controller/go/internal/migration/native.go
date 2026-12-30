@@ -2,7 +2,6 @@ package migration
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
@@ -123,21 +122,20 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 		if err := tx.Gateways.PatchRoot(ctx, in.From, map[string]any{"desiredStatus": "paused", "updatedAt": now, "updatedBy": in.OperationID}, &platformstate.GatewayRootFence{Revision: state.Source.Revision}); err != nil {
 			return err
 		}
-		if err := tx.FleetRegistry.Patch(ctx, in.From, patch, fence); err != nil {
-			return err
-		}
-		rt.VMHome = home
 		out := maps.Clone(m.Operation.Output)
 		delete(out, "nativeCleanupSource")
 		out["nativeSourcePark"] = park
 		fields["output"] = out
-	} else if ackWiped {
+		// Both park paths persist the proof here. Cleanup verifies it on reread.
+		return tx.FleetRegistry.Patch(ctx, in.From, patch, fence)
+	}
+	if ackWiped {
 		if err := tx.FleetRegistry.Patch(ctx, in.From, map[string]any{"vmHome": home}, fence); err != nil {
 			return err
 		}
 		rt.VMHome = home
 	}
-	if (next == cleanupStep && m.phase != parkNativeStep) || next == "" {
+	if next == cleanupStep || next == "" {
 		if !vmhealth.ReturnParkMatches(rt, &m.Operation, &m.User) {
 			return refuse
 		}
@@ -184,12 +182,17 @@ func (m *moveSession) flushNative(ctx context.Context) error {
 	return m.Preflight(ctx, m.Request, m.check)
 }
 
-func (m *moveSession) checkpoint(ctx context.Context) error {
-	missed, err := m.returnCheckpointMissed(ctx)
-	if missed {
+// runStep refreshed the registry in m.check. The transition transaction
+// revalidates the checkpoint and the park driver verifies the live VM.
+func (m *moveSession) missedCheckpoint() bool {
+	return m.CanStopReturn() && vmhealth.ReturnCheckpointMissed(m.sourceRuntime, &m.Operation)
+}
+
+func (m *moveSession) checkpoint(context.Context) error {
+	if m.missedCheckpoint() {
 		m.next = stopNativeStep
 	}
-	return err
+	return nil
 }
 
 func (m *moveSession) retireNative(ctx context.Context) error {
@@ -217,19 +220,12 @@ func (m *moveSession) retireNative(ctx context.Context) error {
 }
 
 func (m *moveSession) parkNative(ctx context.Context) error {
-	if m.phase != stopNativeStep {
-		return m.Park(ctx, m.MoveState, nil, m.check)
-	}
-	if !confirmedStop(m.Operation) {
-		missed, err := m.returnCheckpointMissed(ctx)
-		if err != nil {
-			return err
-		}
-		if !missed {
+	if m.phase == stopNativeStep {
+		if !confirmedStop(m.Operation) && !m.missedCheckpoint() {
 			return errors.New("missing repeated native cleanup failure")
 		}
+		m.stopped = &compute.GuestDisks{}
 	}
-	m.stopped = &compute.GuestDisks{}
 	return m.Park(ctx, m.MoveState, m.stopped, m.check)
 }
 
@@ -312,153 +308,97 @@ func confirmedStop(op platformstate.OperationRecord) bool {
 		retried >= failed+cleanupGraceMs && stop["name"] == stopNativeStep && stop["status"] == "running" && retirementTime(stop, "startedAt") == retried
 }
 
-func (m *moveSession) returnCheckpointMissed(ctx context.Context) (bool, error) {
-	if !m.CanStopReturn() {
-		return false, nil
-	}
-	rt, err := m.Worker.DB.FleetRegistry.Get(ctx, m.Request.From)
-	if err != nil {
-		return false, err
-	}
-	return vmhealth.ReturnCheckpointMissed(rt, &m.Operation), nil
-}
-
 func (s MoveState) StoppedParkChosen() bool {
 	last := currentStep(s.Operation)
 	return last["name"] == stopNativeStep && last["status"] == "running"
 }
 
-func nativeStringSlice(v any) ([]string, bool) {
-	switch raw := v.(type) {
-	case nil:
-		return nil, true
-	case []string:
-		if slices.Contains(raw, "") {
+// Native exports and schedule checkpoints are read back from JSONB before
+// restaging. A missing list is legal only for optional retained job IDs.
+func nativeIDs(v any) ([]string, bool) {
+	raw, ok := v.([]any)
+	ids := make([]string, len(raw))
+	for i, item := range raw {
+		ids[i], _ = item.(string)
+		if ids[i] == "" {
 			return nil, false
 		}
-		return slices.Clone(raw), true
-	case []any:
-		out := make([]string, 0, len(raw))
-		for _, item := range raw {
-			s, _ := item.(string)
-			if s == "" {
-				return nil, false
-			}
-			out = append(out, s)
-		}
-		return out, true
-	default:
-		return nil, false
 	}
-}
-
-func nativeInt64(v any) (int64, bool) {
-	switch n := v.(type) {
-	case int64:
-		return n, n >= 0
-	case int:
-		return int64(n), n >= 0
-	case json.Number:
-		i, err := n.Int64()
-		return i, err == nil && i >= 0
-	default:
-		return jsonNonNegativeInt64(v)
-	}
+	return ids, ok || v == nil
 }
 
 func (m *moveSession) nativeRestageSnapshot(scheduler string) ([]string, map[string]any, error) {
-	in := m.Request
 	if m.Transfer == nil || m.Transfer.NativeExport["operationId"] != scheduler {
 		return nil, nil, errors.New("native scheduler export missing")
 	}
-	agentIDs, _ := nativeStringSlice(m.Transfer.NativeExport["agentIds"])
-	if len(agentIDs) == 0 {
+	export := m.Transfer.NativeExport
+	agents, _ := nativeIDs(export["agentIds"])
+	if len(agents) == 0 {
 		return nil, nil, errors.New("native scheduler export scope missing")
 	}
-	wantAgents := slices.Clone(agentIDs)
-	slices.Sort(wantAgents)
 
-	if rawSnap := m.Transfer.NativeExport["snapshot"]; rawSnap != nil {
-		snapMap, ok := rawSnap.(map[string]any)
-		if !ok {
-			return nil, nil, errors.New("native scheduler export snapshot invalid")
+	// Older exports omitted the snapshot. Only the original source at its
+	// exact epoch can supply one. Never use an empty post-cutover snapshot.
+	legacy := export["snapshot"] == nil
+	snap := retirementObject(export, "snapshot")
+	if legacy {
+		cp := m.User.ScheduleCheckpoint
+		if cp["gatewayId"] != m.Request.From {
+			return nil, nil, errors.New("native scheduler snapshot unavailable for replaced target")
 		}
-		snap := maps.Clone(snapMap)
-		if err := validateNativeSnapshot(snap, scheduler, wantAgents); err != nil {
-			return nil, nil, err
+		if epoch, ok := jsonNonNegativeInt64(cp["assignmentEpoch"]); !ok || epoch != int64(m.Request.Epoch) {
+			return nil, nil, errors.New("native scheduler checkpoint epoch mismatch")
 		}
-		return agentIDs, snap, nil
-	}
-
-	// Pre-fix in-flight moves did not persist NativeExport["snapshot"].
-	// Recover only from the source VM's exact matching ScheduleCheckpoint so a
-	// post-cutover empty target checkpoint can never silently drop jobs.
-	cp := m.User.ScheduleCheckpoint
-	if cp["gatewayId"] != in.From {
-		return nil, nil, errors.New("native scheduler snapshot unavailable for replaced target")
-	}
-	epoch, ok := nativeInt64(cp["assignmentEpoch"])
-	if !ok || epoch != int64(in.Epoch) {
-		return nil, nil, errors.New("native scheduler checkpoint epoch mismatch")
-	}
-	cpSnap, _ := cp["snapshot"].(map[string]any)
-	if cpSnap == nil {
-		return nil, nil, errors.New("native scheduler checkpoint snapshot invalid")
-	}
-	snap := maps.Clone(cpSnap)
-	if opID, _ := snap["operationId"].(string); opID == "" {
-		return nil, nil, errors.New("native scheduler checkpoint operation missing")
-	}
-	snap["operationId"] = scheduler
-	if err := validateNativeSnapshot(snap, scheduler, wantAgents); err != nil {
-		return nil, nil, err
+		snap = maps.Clone(retirementObject(cp, "snapshot"))
+		if snap == nil {
+			return nil, nil, errors.New("native scheduler checkpoint snapshot invalid")
+		}
+		if retirementText(snap, "operationId") == "" {
+			return nil, nil, errors.New("native scheduler checkpoint operation missing")
+		}
+		snap["operationId"] = scheduler
+	} else if snap == nil {
+		return nil, nil, errors.New("native scheduler export snapshot invalid")
 	}
 
-	retained := map[string]bool{}
-	for _, src := range []any{m.Transfer.NativeExport["retainedJobIds"], snap["retainedJobIds"]} {
-		ids, ok := nativeStringSlice(src)
-		if !ok {
-			return nil, nil, errors.New("native scheduler retained job ids invalid")
-		}
-		for _, id := range ids {
-			retained[id] = true
-		}
+	if snap["version"] != float64(1) || snap["operationId"] != scheduler {
+		return nil, nil, errors.New("native scheduler snapshot header invalid")
 	}
-	if len(retained) > 0 {
-		// The snapshot is a shallow copy. Filtering must not mutate the
-		// checkpoint's original job or scratch arrays.
-		filter := func(rows, key string) {
-			items := snap[rows].([]any) // validated above
-			snap[rows] = slices.DeleteFunc(slices.Clone(items), func(raw any) bool {
-				row, _ := raw.(map[string]any)
-				id, _ := row[key].(string)
-				return retained[id]
-			})
-		}
-		filter("jobs", "id")
-		filter("scratch", "jobId")
+	scope, _ := nativeIDs(snap["agentIds"])
+	if len(scope) == 0 {
+		return nil, nil, errors.New("native scheduler snapshot scope invalid")
 	}
-	delete(snap, "retainedJobIds")
-	return agentIDs, snap, nil
-}
-
-func validateNativeSnapshot(snap map[string]any, scheduler string, wantAgents []string) error {
-	ver, ok := nativeInt64(snap["version"])
-	if !ok || ver != 1 || snap["operationId"] != scheduler {
-		return errors.New("native scheduler snapshot header invalid")
-	}
-	snapAgents, _ := nativeStringSlice(snap["agentIds"])
-	if len(snapAgents) == 0 {
-		return errors.New("native scheduler snapshot scope invalid")
-	}
-	slices.Sort(snapAgents)
-	if !slices.Equal(snapAgents, wantAgents) {
-		return errors.New("native scheduler snapshot scope mismatch")
+	slices.Sort(scope)
+	if !slices.Equal(scope, slices.Sorted(slices.Values(agents))) {
+		return nil, nil, errors.New("native scheduler snapshot scope mismatch")
 	}
 	jobs, _ := snap["jobs"].([]any)
 	scratch, _ := snap["scratch"].([]any)
 	if jobs == nil || scratch == nil {
-		return errors.New("native scheduler snapshot incomplete")
+		return nil, nil, errors.New("native scheduler snapshot incomplete")
 	}
-	return nil
+	if legacy {
+		retained := map[string]bool{}
+		for _, src := range []any{export["retainedJobIds"], snap["retainedJobIds"]} {
+			ids, ok := nativeIDs(src)
+			if !ok {
+				return nil, nil, errors.New("native scheduler retained job ids invalid")
+			}
+			for _, id := range ids {
+				retained[id] = true
+			}
+		}
+		if len(retained) > 0 {
+			// Filtering must not mutate the checkpoint's original arrays.
+			filter := func(rows []any, key string) []any {
+				return slices.DeleteFunc(slices.Clone(rows), func(raw any) bool {
+					row, _ := raw.(map[string]any)
+					return retained[retirementText(row, key)]
+				})
+			}
+			snap["jobs"], snap["scratch"] = filter(jobs, "id"), filter(scratch, "jobId")
+		}
+		delete(snap, "retainedJobIds")
+	}
+	return agents, snap, nil
 }

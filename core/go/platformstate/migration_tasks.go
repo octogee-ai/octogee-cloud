@@ -158,6 +158,25 @@ func (r *MigrationTasksRepo) Get(ctx context.Context, taskID string) (*Migration
 	return &t, nil
 }
 
+// GetModes reads a move's task keys in one snapshot. IDs normalize punctuation,
+// so a matching row still needs the caller's raw migration identity check.
+func (r *MigrationTasksRepo) GetModes(ctx context.Context, migrationID string, modes []string) (map[string]*MigrationTransferTask, error) {
+	ids := make([]string, len(modes))
+	for i, mode := range modes {
+		ids[i] = MigrationTransferTaskID(migrationID, mode)
+	}
+	rows, err := SelectRecords(ctx, r.session, "migrationTasks.getModes", "SELECT * FROM $schema.migration_transfer_tasks WHERE id = ANY($1::text[])", ids)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]*MigrationTransferTask, len(rows))
+	for _, row := range rows {
+		task := decodeMigrationTaskRow(row)
+		out[task.Mode] = &task
+	}
+	return out, nil
+}
+
 func (r *MigrationTasksRepo) ListByStatus(ctx context.Context, statuses []string) ([]MigrationTransferTask, error) {
 	if len(statuses) == 0 {
 		return []MigrationTransferTask{}, nil

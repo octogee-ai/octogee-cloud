@@ -157,11 +157,16 @@ func (m *moveSession) restoreSource(ctx context.Context) error {
 	if err := m.resume(ctx); err != nil || m.wake == nil && m.Transfer == nil {
 		return err
 	}
-	if err := m.check(ctx); err != nil {
-		return err
-	}
 	if m.wake == nil {
+		if err := m.check(ctx); err != nil {
+			return err
+		}
 		return w.Client.RestoreJobs(ctx, m.src, m.Transfer.Records)
+	}
+	// The reservation transaction below reads the full move under its
+	// own fence. Only the external endpoint check must precede it.
+	if err := m.CheckPair(ctx, m.MoveState); err != nil {
+		return err
 	}
 	// Reserve the transfer across the 330s RPC and final source check.
 	// Roll back the reservation and serving change together. Never retry

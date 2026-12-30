@@ -95,7 +95,7 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 	// A persisted task always has a non-null bigint revision. Empty denotes absence.
 	revision := ""
 	if prior != nil {
-		if w.Recover == nil || prior.Revision == "" || !in.RecoverableTransfer(prior, mode) {
+		if w.Recover == nil || !in.RecoverableTransfer(prior, mode) {
 			return errors.New("prior transfer cannot be reclaimed")
 		}
 		if err := w.Recover(ctx, *prior, target); err != nil {
@@ -239,7 +239,7 @@ func (in HandoffRequest) CommitBuilderAck(ctx context.Context, db *platformstate
 			!recovering && op.SchedulerHandoff == nil || op.SchedulerHandoff["builderAcknowledgment"] != nil || op.Output["targetPodUid"] != pod {
 			return errors.New("builder claim changed")
 		}
-		s, err := ReadMove(ctx, tx, *op)
+		s, err := ReadMoveState(ctx, tx, op, false)
 		if err != nil {
 			return err
 		}

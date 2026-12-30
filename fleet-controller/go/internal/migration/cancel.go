@@ -15,7 +15,6 @@ const (
 	// before any step starts; ApplyCancel also sets rolledBack=true even though
 	// no migration work ran.
 	CancelledBeforeStart      = "migration cancelled by an operator before it started"
-	cancelledBeforeStart      = CancelledBeforeStart
 	cancelledRolledBack       = "migration cancelled by an operator before the final copy"
 	cancelledUncommittedFinal = "migration cancelled by an operator before cutover"
 )
@@ -53,7 +52,7 @@ func Cancelled(op platformstate.OperationRecord) bool {
 		return false
 	}
 	if op.Status == "failed" && op.Error != nil {
-		return *op.Error == cancelledBeforeStart ||
+		return *op.Error == CancelledBeforeStart ||
 			strings.HasPrefix(*op.Error, cancelledRolledBack) ||
 			strings.HasPrefix(*op.Error, cancelledUncommittedFinal)
 	}
@@ -106,7 +105,7 @@ func PlanCancelWithOptions(ctx context.Context, tx *platformstate.Store, op plat
 	if err != nil {
 		return plan, err
 	}
-	if source == nil || target == nil {
+	if source.GatewayID == "" || target.GatewayID == "" {
 		return refuseCancel("move-not-cancellable", "a gateway of the move no longer exists")
 	}
 	if source.GatewayClass != "shared" {
@@ -160,23 +159,23 @@ func PlanCancelWithOptions(ctx context.Context, tx *platformstate.Store, op plat
 // repeats the same check under the write transaction and pins the attempt.
 func (plan CancelPlan) checkTransfers(ctx context.Context, tx *platformstate.Store, migrationID string) (CancelPlan, error) {
 	plan.FinalAttemptID = ""
-	for _, mode := range []string{"keys", "pre", "final"} {
-		task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(migrationID, mode))
-		if err != nil {
-			return plan, err
-		}
-		if task != nil && task.Status == "running" {
+	tasks, err := tx.MigrationTasks.GetModes(ctx, migrationID, []string{"keys", "pre", "final"})
+	if err != nil {
+		return plan, err
+	}
+	for _, task := range tasks {
+		if task.Status == "running" {
 			return refuseCancel("transfer-in-flight", "a copy to the target is running; cancel after it ends")
 		}
-		if task != nil && mode == "final" {
-			if !plan.FinalUncommitted {
-				return finalCopyStarted()
-			}
-			if task.Status != "failed" || task.Error == nil {
-				return refuseCancel("move-committed", "the final copy has completed on the target; the move can only finish forward")
-			}
-			plan.FinalAttemptID = task.AttemptID
+	}
+	if task := tasks["final"]; task != nil {
+		if !plan.FinalUncommitted {
+			return finalCopyStarted()
 		}
+		if task.Status != "failed" || task.Error == nil {
+			return refuseCancel("move-committed", "the final copy has completed on the target; the move can only finish forward")
+		}
+		plan.FinalAttemptID = task.AttemptID
 	}
 	return plan, nil
 }
@@ -190,7 +189,7 @@ func ApplyCancel(ctx context.Context, tx *platformstate.Store, op platformstate.
 		if u, err = tx.Users.Get(ctx, uid); err != nil {
 			return err
 		}
-		err = tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "error": cancelledBeforeStart, "completedAt": now, "rolledBack": true, "nextAttemptAt": platformstate.Clear, "waitingOn": platformstate.Clear},
+		err = tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "error": CancelledBeforeStart, "completedAt": now, "rolledBack": true, "nextAttemptAt": platformstate.Clear, "waitingOn": platformstate.Clear},
 			&platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"pending"}, HasStartedAt: true})
 		if err == nil && u != nil && u.Fences.Migration["operationId"] == op.ID {
 			err = tx.Users.SetFence(ctx, uid, "migration", platformstate.Clear, u.Fences.Migration)

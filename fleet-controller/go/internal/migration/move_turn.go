@@ -30,18 +30,20 @@ func (m *moveSession) nextToLeave(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	now := m.Worker.Now().UnixMilli()
-	since := drainStart(m.Operation)
+	op := m.Operation
+	since := retirementTime(currentStep(op), "startedAt")
 	leaving, ahead := 0, false
 	for _, other := range moves {
-		if other.ID == m.Operation.ID || other.Input["fromGatewayId"] != m.Request.From || other.CutoverCommittedAt != nil || other.CancellationRequestedAt != nil ||
+		if other.ID == op.ID || other.Input["fromGatewayId"] != m.Request.From || other.CutoverCommittedAt != nil || other.CancellationRequestedAt != nil ||
 			other.StallPark != nil && other.StallPark["resumedAt"] == nil ||
 			now-lastSeen(other) >= removalLimit.Milliseconds() {
 			continue
 		}
-		switch currentStep(other)["name"] {
+		step := currentStep(other)
+		switch step["name"] {
 		case drainStep:
-			at := drainStart(other)
-			ahead = ahead || (other.WaitingOn == nil || *other.WaitingOn != waitForIdle) && (at < since || at == since && other.ID < m.Operation.ID)
+			at := retirementTime(step, "startedAt")
+			ahead = ahead || (other.WaitingOn == nil || *other.WaitingOn != waitForIdle) && (at < since || at == since && other.ID < op.ID)
 		case stopStep, removeStep, flushStep:
 			ahead = true
 		case finalStep:
@@ -51,7 +53,6 @@ func (m *moveSession) nextToLeave(ctx context.Context) (bool, error) {
 	if !ahead && leaving < 2 {
 		return true, nil
 	}
-	op := m.Operation
 	return false, m.Worker.DB.Journal.PatchOperation(ctx, op.ID, map[string]any{"waitingOn": waitForRemoval, "nextAttemptAt": now + removalPoll.Milliseconds()},
 		runningMoveFence(op))
 }
@@ -77,8 +78,4 @@ func stepFromEnd(steps []any, n int) map[string]any {
 	}
 	step, _ := steps[len(steps)-n].(map[string]any)
 	return step
-}
-
-func drainStart(op platformstate.OperationRecord) int64 {
-	return retirementTime(currentStep(op), "startedAt")
 }

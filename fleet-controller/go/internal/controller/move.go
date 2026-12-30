@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -69,53 +70,60 @@ func controllerRestart(status map[string]any, requireRunning bool) (int, bool) {
 func (d *deploymentReconciler) movePod(ctx context.Context, id string) (surge.SurgePod, error) {
 	return d.readMovePod(ctx, id, false)
 }
-func (d *deploymentReconciler) moveNamespaces() ([]string, error) {
-	if d.k8s != nil {
-		if ns := d.gatewayNamespaces(); len(ns) > 0 {
-			return ns, nil
+
+// All namespace proofs must include legacy gateways and fail on partial lists.
+func (d *deploymentReconciler) eachMoveNamespace(visit func(string) error) error {
+	if d.k8s == nil {
+		return errors.New("gateway namespace unavailable")
+	}
+	namespaces := d.gatewayNamespaces()
+	if len(namespaces) == 0 {
+		ns := strings.TrimSpace(d.k8s.Namespace)
+		if ns == "" {
+			return errors.New("gateway namespace unavailable")
 		}
-		if ns := strings.TrimSpace(d.k8s.Namespace); ns != "" {
-			return []string{ns}, nil
+		namespaces = []string{ns}
+	}
+	for _, ns := range namespaces {
+		if err := visit(ns); err != nil {
+			return err
 		}
 	}
-	return nil, errors.New("gateway namespace unavailable")
+	return nil
 }
 
-func (d *deploymentReconciler) movePodsIn(ctx context.Context, ns, id string) ([]kube.K8sObject, error) {
-	list, err := d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway,gateway-id="+id)
-	if err != nil {
-		return nil, err
-	}
-	if list.Items == nil || list.Metadata.Continue != "" {
-		return nil, errors.New("incomplete gateway pod observation")
-	}
-	return list.Items, nil
+func (d *deploymentReconciler) eachMovePodList(ctx context.Context, id string, visit func(string, []kube.K8sObject) error) error {
+	return d.eachMoveNamespace(func(ns string) error {
+		list, err := d.k8s.ListResources(ctx, "v1", "Pod", ns, "app=octogee-gateway,gateway-id="+id)
+		if err != nil {
+			return err
+		}
+		if list.Items == nil || list.Metadata.Continue != "" {
+			return errors.New("incomplete gateway pod observation")
+		}
+		if len(list.Items) == 0 {
+			return nil
+		}
+		return visit(ns, list.Items)
+	})
 }
 
 func (d *deploymentReconciler) gatewayPodsAcrossNamespaces(ctx context.Context, id string) ([]kube.K8sObject, string, error) {
-	namespaces, err := d.moveNamespaces()
-	if err != nil {
-		return nil, "", err
-	}
 	var matched []kube.K8sObject
 	matchedNS := ""
-	for _, ns := range namespaces {
-		items, err := d.movePodsIn(ctx, ns, id)
-		if err != nil {
-			return nil, "", err
-		}
-		if len(items) == 0 {
-			continue
-		}
+	err := d.eachMovePodList(ctx, id, func(ns string, items []kube.K8sObject) error {
 		if matchedNS != "" {
-			return nil, "", fmt.Errorf("gateway %s pods exist in multiple namespaces (%s and %s)", id, matchedNS, ns)
+			return fmt.Errorf("gateway %s pods exist in multiple namespaces (%s and %s)", id, matchedNS, ns)
 		}
 		matchedNS, matched = ns, items
 		for i := range matched {
-			if matched[i].Metadata.Namespace == "" {
-				matched[i].Metadata.Namespace = ns
-			}
+			meta := &matched[i].Metadata
+			meta.Namespace = cmp.Or(meta.Namespace, ns)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
 	}
 	return matched, matchedNS, nil
 }
@@ -127,20 +135,14 @@ func (d *deploymentReconciler) resolveGatewayNamespaceForMove(ctx context.Contex
 	}
 	if d.k8s != nil {
 		items, ns, err := d.gatewayPodsAcrossNamespaces(ctx, id)
-		if err != nil {
-			return "", err
-		}
-		if len(items) > 0 {
-			return ns, nil
+		if err != nil || len(items) > 0 {
+			return ns, err
 		}
 	}
 	if d.runner != nil {
 		current, conflicts, err := d.readDeployedInstances(ctx)
-		if err != nil {
+		if err := cmp.Or(err, conflicts[id]); err != nil {
 			return "", err
-		}
-		if conflictErr := conflicts[id]; conflictErr != nil {
-			return "", conflictErr
 		}
 		if inst, ok := current[id]; ok {
 			return d.targetNamespaceFor(&inst), nil
@@ -155,11 +157,8 @@ func (d *deploymentReconciler) readMovePod(ctx context.Context, id string, allow
 		return surge.SurgePod{}, err
 	}
 	pods, err := observeSurgePods(id, items)
-	if err != nil {
-		return surge.SurgePod{}, err
-	}
-	if len(pods) == 0 {
-		return surge.SurgePod{}, errMovePodNotReady
+	if err != nil || len(pods) == 0 {
+		return surge.SurgePod{}, cmp.Or(err, errMovePodNotReady)
 	}
 	if len(pods) != 1 || pods[0].GatewayContainerID == "" || pods[0].EdgeContainerID == "" || !net.ParseIP(pods[0].PodIP).IsPrivate() {
 		return surge.SurgePod{}, errors.New("ambiguous gateway pod identity")
@@ -170,28 +169,22 @@ func (d *deploymentReconciler) readMovePod(ctx context.Context, id string, allow
 	return pods[0], nil
 }
 
-func (d *deploymentReconciler) podsHoldNothing(ctx context.Context, id string) (bool, error) {
-	namespaces, err := d.moveNamespaces()
-	if err != nil {
-		return false, err
-	}
-	for _, ns := range namespaces {
-		pods, err := d.movePodsIn(ctx, ns, id)
-		if err != nil {
-			return false, err
-		}
+var errRollbackPodPresent = errors.New("target gateway pod returned during rollback")
+
+func (d *deploymentReconciler) provePodsEmpty(ctx context.Context, id string) error {
+	return d.eachMovePodList(ctx, id, func(_ string, pods []kube.K8sObject) error {
 		for _, p := range pods {
 			if p.Metadata.Labels["gateway-id"] != id {
-				return false, errors.New("ambiguous gateway pod identity")
+				return errors.New("ambiguous gateway pod identity")
 			}
 			switch p.Status["phase"] {
 			case "Pending", "Failed", "Succeeded":
 			default:
-				return false, nil
+				return errRollbackPodPresent
 			}
 		}
-	}
-	return true, nil
+		return nil
+	})
 }
 
 func (d *deploymentReconciler) checkReturningPod(ctx context.Context, s migration.MoveState, expected surge.SurgePod) error {
@@ -394,9 +387,8 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 			return unsettled
 		}
 		a := live.Assignment
-		// ReadMove binds a pending assignment to the source, with a nonnegative
-		// epoch. A Shared source may carry peer pins. An isolated return may
-		// carry only the owner's own pin and must still be its sole assignment.
+		// ReadMove binds the pending assignment to this source. The unlimited
+		// roster in this same snapshot therefore already contains its revision.
 		sharedPins := live.Source.GatewayClass == "shared" && h.BoundImportPins()
 		if !sharedPins && (!h.OnlyOwnerImportPin(live.Request.Slug) || live.Request.BuilderLease == "" && live.Request.ReturnLease == "") {
 			return unsettled
@@ -406,8 +398,7 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 		}
 		if live.Request.From != id || !migration.SameGateway(live.Source, source.Source) || !migration.SameGateway(live.Target, source.Target) ||
 			a.Slug != source.Request.Slug || a.UID != source.Request.UID || a.Revision != source.Assignment.Revision ||
-			live.Source.GatewayClass == "isolated" && len(rows) != 1 ||
-			!slices.ContainsFunc(rows, func(r platformstate.GatewayAssignment) bool { return r.UID == a.UID && r.Revision == a.Revision }) {
+			live.Source.GatewayClass == "isolated" && len(rows) != 1 {
 			return unsettled
 		}
 		if sharedPins {
@@ -422,29 +413,20 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 	})
 }
 
-func checkMigrationWake(ctx context.Context, tx *platformstate.Store, initial migration.MoveState, gateway platformstate.GatewayRoot, excluded bool) error {
-	read := migration.ReadMove
-	if excluded {
-		read = migration.ReadLostMove
-	}
-	expected := initial.Operation
-	// A successful source recovery may have moved this same claim to
-	// rollback and restored the original assignment to serving.
-	recovering := initial.TargetPodBacked && initial.Assignment.State == "quiescing" && gateway.GatewayID == initial.Request.To
-	if recovering {
-		current, err := tx.Journal.GetOperation(ctx, expected.ID)
-		if err != nil {
-			return err
-		}
-		if current == nil {
-			return errors.New("migration disappeared before wake")
-		}
-		expected = *current
-	}
-	live, err := read(ctx, tx, expected)
+func checkMigrationWake(ctx context.Context, tx *platformstate.Store, initial migration.MoveState, gateway platformstate.GatewayRoot) error {
+	// Recovery may have reopened the source under a newer journal revision.
+	current, err := tx.Journal.GetOperation(ctx, initial.Operation.ID)
 	if err != nil {
 		return err
 	}
+	if current == nil {
+		return errors.New("migration disappeared before wake")
+	}
+	live, err := migration.ReadMoveState(ctx, tx, current, initial.TargetExcluded)
+	if err != nil {
+		return err
+	}
+	recovering := initial.TargetPodBacked && initial.Assignment.State == "quiescing" && gateway.GatewayID == initial.Request.To
 	// Before cutover ReadMove binds the assignment to Request.From and Request.Epoch.
 	restored := recovering && live.Operation.CutoverCommittedAt == nil && live.Assignment.State == "serving" &&
 		reflect.DeepEqual(live.Request, initial.Request)
@@ -456,7 +438,7 @@ func checkMigrationWake(ctx context.Context, tx *platformstate.Store, initial mi
 	return nil
 }
 
-func (d *deploymentReconciler) requestVMWakeForMigration(ctx context.Context, initial migration.MoveState, gateway platformstate.GatewayRoot, excluded bool) error {
+func (d *deploymentReconciler) requestVMWakeForMigration(ctx context.Context, initial migration.MoveState, gateway platformstate.GatewayRoot) error {
 	if gateway.GatewayClass != "isolated" || gateway.DesiredStatus != "running" {
 		return nil
 	}
@@ -469,7 +451,7 @@ func (d *deploymentReconciler) requestVMWakeForMigration(ctx context.Context, in
 		if err != nil || rt == nil || rt.VMHome["idleSleep"] == nil {
 			return err
 		}
-		if err := checkMigrationWake(ctx, tx, initial, gateway, excluded); err != nil {
+		if err := checkMigrationWake(ctx, tx, initial, gateway); err != nil {
 			return err
 		}
 		pending = true
@@ -511,18 +493,12 @@ func (d *deploymentReconciler) ensurePodAwakeForMigration(ctx context.Context, s
 
 func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.OperationRecord) error {
 	var initial migration.MoveState
-	excluded := false
+	// Read once. A recorded exclusion permits rollback only. Database
+	// failures must never be retried as evidence of a lost writer.
 	err := d.store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.prepare-shared"}, func(tx *platformstate.Store) error {
 		var e error
-		if initial, e = migration.ReadMove(ctx, tx, op); e == nil {
-			return nil
-		}
-		lost, lostErr := migration.ReadLostMove(ctx, tx, op)
-		if lostErr != nil {
-			return e
-		}
-		initial, excluded = lost, true
-		return nil
+		initial, e = migration.ReadLostMove(ctx, tx, op)
+		return e
 	})
 	if err != nil {
 		return d.finishExcludedActivation(ctx, op, err)
@@ -539,19 +515,11 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	writer, uncommittedDiskless := initial.DisklessTarget()
 	// Every absence check, including revalidation before effects, uses the
 	// same proof. A diskless move must identify the original writer.
-	present := errors.New("target gateway pod returned during rollback")
+	present := errRollbackPodPresent
+	proveGone := func(ctx context.Context) error { return d.provePodsEmpty(ctx, to) }
 	if uncommittedDiskless {
 		present = errOldDestinationPodPresent
-	}
-	proveGone := func(ctx context.Context) error {
-		if uncommittedDiskless {
-			return d.provePriorDestinationPodGone(ctx, writer)
-		}
-		gone, err := d.podsHoldNothing(ctx, to)
-		if err == nil && !gone {
-			return present
-		}
-		return err
+		proveGone = func(ctx context.Context) error { return d.provePriorDestinationPodGone(ctx, writer) }
 	}
 	rollback := migration.RollingBack(op)
 	targetGone := false
@@ -567,7 +535,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	if activeTarget {
 		// Demand survives a missing or replaced Shared pod. Defer returning the
 		// wait until the original source has had a chance to resume ingress.
-		wakeErr = d.requestVMWakeForMigration(ctx, initial, initial.Target, excluded)
+		wakeErr = d.requestVMWakeForMigration(ctx, initial, initial.Target)
 		if wakeErr != nil && !errors.Is(wakeErr, migration.ErrWakePending) {
 			return wakeErr
 		}
@@ -579,18 +547,16 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		if json.Unmarshal(raw, &src) != nil || src.UID != compute.GatewayVMPodName(from, initial.Request.ReturnInstance) {
 			return errors.New("committed guest identity unavailable")
 		}
-	} else {
-		if err := d.requestVMWakeForMigration(ctx, initial, initial.Source, excluded); err != nil {
+	} else if returning {
+		if err := d.requestVMWakeForMigration(ctx, initial, initial.Source); err != nil {
 			return err
 		}
 		if err := d.ensurePodAwakeForMigration(ctx, initial.Source); err != nil {
 			return err
 		}
-		if returning {
-			src, err = d.isolatedMovePod(ctx, initial.Source, true)
-		} else {
-			src, err = d.movePod(ctx, from)
-		}
+		src, err = d.isolatedMovePod(ctx, initial.Source, true)
+	} else {
+		src, err = d.movePod(ctx, from)
 	}
 	if err == nil && activeTarget {
 		// Restore Shared before any synchronous pod wake can block ingress.
@@ -604,7 +570,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	if activeTarget && wakeErr == nil && (err == nil || initial.TargetPodBacked) {
 		if initial.TargetPodBacked {
 			wakeErr = d.store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.recheck-pod-wake"}, func(tx *platformstate.Store) error {
-				return checkMigrationWake(ctx, tx, initial, initial.Target, excluded)
+				return checkMigrationWake(ctx, tx, initial, initial.Target)
 			})
 		}
 		if wakeErr == nil {
@@ -615,23 +581,20 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		}
 	}
 	if err != nil {
-		if errors.Is(err, migration.ErrWakePending) {
-			return dependencyWaitError{err: err}
-		}
-		return err
+		return migrationWait(err)
+	}
+	if wakeErr != nil {
+		return wakeErr
 	}
 	var dst surge.SurgePod
 	if activeTarget {
-		if wakeErr != nil {
-			return wakeErr
-		}
 		dst, err = d.isolatedEndpoint(ctx, initial.Target, true, initial.Request.MigrationID)
 	} else if !targetGone {
 		dst, err = d.movePod(ctx, to)
 	}
 	// A replacement cannot inherit the diskless writer's home. Other pod
 	// targets may disappear only on rollback after discovery failed.
-	lostWriter := uncommittedDiskless && (excluded || err != nil || dst.UID != writer.UID)
+	lostWriter := uncommittedDiskless && (initial.TargetExcluded || err != nil || dst.UID != writer.UID)
 	failedRollback := err != nil && rollback && !returning && (initial.Target.GatewayClass == "shared" || initial.TargetPodBacked)
 	if !targetGone && (lostWriter || failedRollback) {
 		switch e := proveGone(ctx); {
@@ -832,7 +795,10 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	}, Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, TargetGone: targetGone, TargetHeld: func() bool { return held }, CheckPair: check, Preflight: d.rehearseStores, RevertStores: d.revertStores, OnPhase: func(phase, status string, durationMs int64) {
 		d.recordMigrationPhase(phaseOp, normalizeSharedMovePhase(phase), status, durationMs)
 	}}
-	err = sm.Run(ctx, op)
+	return migrationWait(sm.Run(ctx, op))
+}
+
+func migrationWait(err error) error {
 	if errors.Is(err, migration.ErrWakePending) {
 		return dependencyWaitError{err: err}
 	}
@@ -860,38 +826,13 @@ func (d *deploymentReconciler) provePriorDestinationPodGone(ctx context.Context,
 	if !controllerName.MatchString(prior.Name) || strings.TrimSpace(prior.UID) == "" {
 		return errors.New("invalid old destination")
 	}
-	namespaces, err := d.moveNamespaces()
-	if err != nil {
-		return err
-	}
-	for _, ns := range namespaces {
+	return d.eachMoveNamespace(func(ns string) error {
 		obj, err := d.priorPod(ctx, ns, prior.Name, prior.UID, errOldDestinationPodPresent)
-		if err != nil {
-			return err
-		}
 		if obj != nil && !priorPodVerifiedTerminal(obj) {
 			return errOldDestinationPodPresent
 		}
-	}
-	return nil
-}
-
-func containerStatusVerifiedTerminal(raw any) (string, bool) {
-	c, _ := raw.(map[string]any)
-	name := textField(c, "name")
-	if name == "" {
-		return "", false
-	}
-	state, _ := c["state"].(map[string]any)
-	term, _ := state["terminated"].(map[string]any)
-	if len(state) != 1 || strings.TrimSpace(textField(term, "containerID")) == "" {
-		return "", false
-	}
-	finishedAt, err := time.Parse(time.RFC3339Nano, textField(term, "finishedAt"))
-	if err != nil || finishedAt.IsZero() {
-		return "", false
-	}
-	return name, true
+		return err
+	})
 }
 
 func priorPodVerifiedTerminal(obj map[string]any) bool {
@@ -904,8 +845,12 @@ func priorPodVerifiedTerminal(obj map[string]any) bool {
 		statuses, _ := status[key].([]any)
 		seen := map[string]bool{}
 		for _, raw := range statuses {
-			name, ok := containerStatusVerifiedTerminal(raw)
-			if !ok || seen[name] {
+			c, _ := raw.(map[string]any)
+			name := textField(c, "name")
+			state := nestedMap(c, "state")
+			term := nestedMap(state, "terminated")
+			finished, err := time.Parse(time.RFC3339Nano, textField(term, "finishedAt"))
+			if name == "" || seen[name] || len(state) != 1 || strings.TrimSpace(textField(term, "containerID")) == "" || err != nil || finished.IsZero() {
 				return false
 			}
 			seen[name] = true
@@ -960,7 +905,7 @@ func (d *deploymentReconciler) readBuilderMoveState(ctx context.Context, task pl
 		if err != nil || op == nil || op.Status != "running" || op.CutoverCommittedAt != nil || op.SchedulerHandoff["builderAcknowledgment"] != nil {
 			return err
 		}
-		state, err = migration.ReadMove(ctx, tx, *op)
+		state, err = migration.ReadMoveState(ctx, tx, op, false)
 		return err
 	})
 	return state, err == nil && state.Request.BuilderLease != "" && state.Assignment.State == "quiescing", err
@@ -1036,10 +981,7 @@ func (d *deploymentReconciler) recordBuilderReceipt(ctx context.Context, task pl
 		claim := platformstate.MigrationTransferClaim{Attempt: liveTask.Attempt, AttemptID: liveTask.AttemptID, LeaseOwner: *liveTask.LeaseOwner}
 		return tx.MigrationTasks.Finish(ctx, liveTask.ID, claim, d.now().UnixMilli(), nil)
 	})
-	if err == nil {
-		return errBuilderAckRecovered
-	}
-	return err
+	return cmp.Or(err, errBuilderAckRecovered)
 }
 
 func (d *deploymentReconciler) recoverTransfer(ctx context.Context, task platformstate.MigrationTransferTask, pod surge.SurgePod) error {
@@ -1073,11 +1015,8 @@ func (d *deploymentReconciler) recoverTransfer(ctx context.Context, task platfor
 // refuses every later attempt, so its import has to be used first.
 func (d *deploymentReconciler) useFinishedImport(ctx context.Context, task platformstate.MigrationTransferTask, pod surge.SurgePod) error {
 	s, ok, err := d.readBuilderMoveState(ctx, task)
-	if err != nil {
+	if err != nil || !ok || migration.RollingBack(s.Operation) || s.Operation.Output["targetPodUid"] != pod.UID {
 		return err
-	}
-	if !ok || migration.RollingBack(s.Operation) || s.Operation.Output["targetPodUid"] != pod.UID {
-		return nil
 	}
 	err = d.recordBuilderReceipt(ctx, task, pod, s, 330*time.Second)
 	if noBuilderReceipt(err) {
@@ -1106,11 +1045,8 @@ func (d *deploymentReconciler) isolatedEndpoint(ctx context.Context, root platfo
 	var empty surge.SurgePod
 	id := root.GatewayID
 	rt, err := d.store.FleetRegistry.Get(ctx, id)
-	if err != nil {
-		return empty, err
-	}
-	if rt == nil {
-		return empty, errIsolatedTargetNotDeployed
+	if err != nil || rt == nil {
+		return empty, cmp.Or(err, errIsolatedTargetNotDeployed)
 	}
 	if value(rt.Runtime) == "cluster" && rt.VM == nil && rt.VMInstance == nil {
 		return d.readMovePod(ctx, id, migrationID != "")
@@ -1193,19 +1129,16 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if err := check(ctx); err != nil {
 		return err
 	}
-	if stop != nil {
-		if !guestID.MatchString(proof.BootDiskID) || !guestID.MatchString(proof.BootImageID) {
-			return refuse
-		}
-		if vm.Status != "TERMINATED" {
-			if err := d.vm.Stop(ctx, vm.Zone, vm.Name); err != nil {
-				return err
-			}
-		}
+	if stop != nil && (!guestID.MatchString(proof.BootDiskID) || !guestID.MatchString(proof.BootImageID)) {
+		return refuse
+	}
+	if stop != nil && vm.Status != "TERMINATED" {
+		err = d.vm.Stop(ctx, vm.Zone, vm.Name)
 	} else if vm.Status == "RUNNING" {
-		if err := d.vm.Suspend(ctx, vm.Zone, vm.Name); err != nil {
-			return err
-		}
+		err = d.vm.Suspend(ctx, vm.Zone, vm.Name)
+	}
+	if err != nil {
+		return err
 	}
 	vm, err = operateVM(ctx, d.vm, s.Source, *rt, "observe", nil)
 	if err != nil {
@@ -1237,12 +1170,10 @@ func (d *deploymentReconciler) readBuilderTargetHealth(ctx context.Context, pod 
 	bound := a != nil && in.BuilderLease != "" && a.LeaseID == in.BuilderLease
 	acked := op.SchedulerHandoff["builderAcknowledgment"] != nil
 	at := surge.MoveEndpoint{Pod: pod, GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID}
-	if op.Status != "running" || !bound {
-		return d.surge.ReadPodHealth(ctx, pod, in.To)
-	}
-	if !acked {
+	active := op.Status == "running" && bound
+	if !active || !acked {
 		h, err := d.surge.ReadPodHealth(ctx, pod, in.To)
-		if err == nil || op.CutoverCommittedAt != nil {
+		if err == nil || !active || op.CutoverCommittedAt != nil {
 			return h, err
 		}
 		if !migration.RollingBack(op) {

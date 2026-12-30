@@ -588,7 +588,7 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 		initial, err := migration.ReadMove(ctx, db, a.load())
 		a.check(err)
 		for range 2 {
-			err = d.requestVMWakeForMigration(ctx, initial, *root, false)
+			err = d.requestVMWakeForMigration(ctx, initial, *root)
 			if !errors.Is(err, migration.ErrWakePending) {
 				t.Fatalf("return did not wait for VM wake: %v", err)
 			}

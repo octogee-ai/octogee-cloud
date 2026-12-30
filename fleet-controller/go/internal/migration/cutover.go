@@ -73,23 +73,20 @@ func (s *CutoverState) checkCustody(in HandoffRequest, now int64, rollback bool)
 	if !handoffGateway(s.Source, in, u.AgentStoreShardID, true) || !handoffGateway(target, in, u.AgentStoreShardID, !rollback) {
 		return errors.New("shared release or shard changed")
 	}
-	available := (s.Source.DesiredStatus == "draining" || s.Source.DesiredStatus == "running") && s.Source.DesiredRelease == in.FromRelease
-	if rollback {
-		if !available {
+	if !rollback && !in.validWriter(s.Source, target, op, &u) {
+		return errDisklessWriter
+	}
+	if s.Source.DesiredStatus != "running" && s.Source.DesiredStatus != "draining" || s.Source.DesiredRelease != in.FromRelease ||
+		!rollback && (target.DesiredStatus != "running" || target.DesiredRelease != in.ToRelease) {
+		if rollback {
 			return errors.New("gateway unavailable for rollback")
 		}
-	} else {
-		if !in.validWriter(s.Source, target, op, &u) {
-			return errDisklessWriter
-		}
-		if !available || target.DesiredStatus != "running" || target.DesiredRelease != in.ToRelease {
-			return errors.New("gateway unavailable for cutover")
-		}
+		return errors.New("gateway unavailable for cutover")
 	}
 	if !quiescedBy(a, in.OperationID) || a.Slug != in.Slug || a.Epoch != in.Epoch || s.TargetAssignment != nil {
 		return errors.New("assignment custody changed")
 	}
-	failedSourceAllowed := s.Source.DesiredStatus == "draining" || (s.Source.DesiredStatus == "running" && op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil)
+	failedSourceAllowed := s.Source.DesiredStatus == "draining" || op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil
 	ownerOK := validMoveOwner(in, s.Source, s.Target, u, op, s.retirement) ||
 		s.confirmedFailedDrain && in.BuilderLease == "" && in.ReturnLease == "" && failedSourceAllowed && u.ActivationLease["status"] == "failed"
 	if u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From ||
@@ -130,7 +127,7 @@ func planHandoff(in HandoffRequest, s CutoverState, now int64) (platformstate.Ga
 		return empty, nil, err
 	}
 	tr := s.Transfer
-	if err := in.checkJobs(&tr, false); err != nil {
+	if _, err := in.checkJobs(&tr, false); err != nil {
 		return empty, nil, err
 	}
 	if !in.matchesSchedule(&tr, op) || tr.RestoredTo != "" || tr.SnapshotAt < 1 || snapshotRollback(op) {
@@ -173,13 +170,16 @@ func planHandoff(in HandoffRequest, s CutoverState, now int64) (platformstate.Ga
 	return next, stores, nil
 }
 
-func (in HandoffRequest) readGateways(ctx context.Context, tx *platformstate.Store) (*platformstate.GatewayRoot, *platformstate.GatewayRoot, error) {
-	source, err := tx.Gateways.GetRoot(ctx, in.From)
-	if err != nil {
-		return nil, nil, err
+func (in HandoffRequest) readGateways(ctx context.Context, tx *platformstate.Store) (platformstate.GatewayRoot, platformstate.GatewayRoot, error) {
+	roots, err := tx.Gateways.GetRoots(ctx, []string{in.From, in.To})
+	return roots[in.From], roots[in.To], err
+}
+
+func moveProjects(ctx context.Context, tx *platformstate.Store, slug string, source platformstate.GatewayRoot) ([]platformstate.WorkspaceProject, error) {
+	if source.Allocation == nil {
+		return nil, nil
 	}
-	target, err := tx.Gateways.GetRoot(ctx, in.To)
-	return source, target, err
+	return tx.Workspaces.ListProjects(ctx, slug)
 }
 
 func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffRequest) (CutoverState, error) {
@@ -195,14 +195,15 @@ func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffR
 	if err != nil {
 		return CutoverState{}, err
 	}
-	prior, err := tx.Gateways.GetAssignment(ctx, in.From, in.UID)
+	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, in.UID)
 	if err != nil {
 		return CutoverState{}, err
 	}
-	dst, err := tx.Gateways.GetAssignment(ctx, in.To, in.UID)
-	if err != nil {
-		return CutoverState{}, err
+	byGateway := make(map[string]*platformstate.GatewayAssignment, len(rows))
+	for i := range rows {
+		byGateway[rows[i].GatewayID] = &rows[i]
 	}
+	prior, dst := byGateway[in.From], byGateway[in.To]
 	stores, err := tx.AgentStores.List(ctx, in.UID)
 	if err != nil {
 		return CutoverState{}, err
@@ -211,35 +212,32 @@ func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffR
 	if err != nil {
 		return CutoverState{}, err
 	}
-	if op == nil || user == nil || source == nil || target == nil || prior == nil || transfer == nil {
+	if op == nil || user == nil || source.GatewayID == "" || target.GatewayID == "" || prior == nil || transfer == nil {
 		return CutoverState{}, errors.New("incomplete cutover state")
 	}
 	if RollingBack(*op) {
-		target = recordedWriter(target)
+		target = *recordedWriter(&target)
 	}
 	if in.Diskless {
-		for _, r := range []*platformstate.GatewayRoot{source, target} {
-			if err := CheckDisklessWriter(ctx, tx, *r); err != nil {
+		for _, r := range []platformstate.GatewayRoot{source, target} {
+			if err := CheckDisklessWriter(ctx, tx, r); err != nil {
 				return CutoverState{}, err
 			}
 		}
 	}
-	var projects []platformstate.WorkspaceProject
-	if source.Allocation != nil {
-		projects, err = tx.Workspaces.ListProjects(ctx, in.Slug)
-		if err != nil {
-			return CutoverState{}, err
-		}
+	projects, err := moveProjects(ctx, tx, in.Slug, source)
+	if err != nil {
+		return CutoverState{}, err
 	}
 	proof, err := checkedRetirement(ctx, tx, *user, *op, in)
 	if err != nil {
 		return CutoverState{}, err
 	}
-	failedDrain, err := ConfirmedFailedDrain(ctx, tx, *source, *target, *user, *prior, *op)
+	failedDrain, err := ConfirmedFailedDrain(ctx, tx, source, target, *user, *prior, *op)
 	if err != nil {
 		return CutoverState{}, err
 	}
-	return CutoverState{confirmedFailedDrain: failedDrain, retirement: proof, Source: *source, Target: *target, User: *user, Op: *op, SourceAssignment: *prior, TargetAssignment: dst, Stores: stores, Projects: projects, Transfer: *transfer}, nil
+	return CutoverState{confirmedFailedDrain: failedDrain, retirement: proof, Source: source, Target: target, User: *user, Op: *op, SourceAssignment: *prior, TargetAssignment: dst, Stores: stores, Projects: projects, Transfer: *transfer}, nil
 }
 
 // matchesTransfer checks the persisted receipt, since a normalized task key
@@ -253,6 +251,35 @@ func (in HandoffRequest) matchesTransfer(task *platformstate.MigrationTransferTa
 func completedTask(task *platformstate.MigrationTransferTask, in HandoffRequest) bool {
 	return in.matchesTransfer(task) && task.Status == "succeeded" &&
 		task.CompletedAt != nil && *task.CompletedAt >= task.StartedAt && task.Error == nil
+}
+
+// A drain needs the completed prefix. Cutover additionally needs final
+// delivery and the Builder's receipt for that exact attempt.
+func (in HandoffRequest) verifyTransfers(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, final bool) error {
+	modes := in.transferModes()
+	missing := "missing completed transfer proof"
+	if !final {
+		modes = modes[:len(modes)-1]
+		missing = "source drain lost transfer evidence"
+	}
+	tasks, err := tx.MigrationTasks.GetModes(ctx, in.MigrationID, modes)
+	if err != nil {
+		return err
+	}
+	for _, mode := range modes {
+		task := tasks[mode]
+		if in.BuilderLease != "" && mode == "final" {
+			ack := retirementObject(op.SchedulerHandoff, "builderAcknowledgment")
+			pod := retirementText(op.Output, "targetPodUid")
+			if task == nil || !ValidBuilderAck(ack, in, pod, task.AttemptID) {
+				return errors.New("builder handoff acknowledgment missing")
+			}
+		}
+		if !completedTask(task, in) {
+			return errors.New(missing)
+		}
+	}
+	return nil
 }
 
 type replayBoundary struct {
@@ -299,21 +326,8 @@ func CommitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 		if revision != op.Revision {
 			return errors.New("migration checkpoint changed")
 		}
-		for _, mode := range in.transferModes() {
-			task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
-			if err != nil {
-				return err
-			}
-			if in.BuilderLease != "" && mode == "final" {
-				ack, _ := op.SchedulerHandoff["builderAcknowledgment"].(map[string]any)
-				pod, _ := op.Output["targetPodUid"].(string)
-				if task == nil || !ValidBuilderAck(ack, in, pod, task.AttemptID) {
-					return errors.New("builder handoff acknowledgment missing")
-				}
-			}
-			if !completedTask(task, in) {
-				return errors.New("missing completed transfer proof")
-			}
+		if err := in.verifyTransfers(ctx, tx, op, true); err != nil {
+			return err
 		}
 		next, rebound, err := PlanSharedCutover(in, state, now)
 		if err != nil {
